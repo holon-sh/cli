@@ -20,12 +20,23 @@ from holon.client import Apps as _Apps
 from holon.client import Binding as _Binding
 from holon.client import CallOptions as _CallOptions
 from holon.client import CompleteResult as _CompleteResult
+from holon.client import ToolCall as ToolCall
 from holon.client import ToolResult as _ToolResult`
+
+const PythonOwnTypes = "_own.py"
+
+const pythonOwnHeader = `# mypy: disable-error-code=overload-cannot-match
+from __future__ import annotations
+
+import builtins as _builtins
+import typing as _typing
+
+from holon.client import ToolCall as ToolCall`
 
 // pythonClients creates the clients. The runtime names each method after its tool, so a method named
 // otherwise is added here.
 const pythonClients = `def _clients(bindings: _typing.Mapping[str, _Binding] | None = None) -> _Clients:
-    apps = _Apps(_identity, _contracts, bindings)
+    apps = _Apps(_identity, _contracts, bindings, own=_own)
     for binding in _methods if bindings is None else _methods.keys() & bindings:
         tools = apps[binding].tools
         for tool, method in _methods[binding].items():
@@ -46,14 +57,24 @@ func generatePythonPackage(ctx context.Context, request generateRequest, catalog
 		}
 	}
 	// Go's ASCII quoted literals also evaluate as Python strings.
-	literal := strconv.QuoteToASCII(string(encode([]Value{request.caller(), request.contracts, renamed})))
+	var own Value
+	ownName := ""
+	if request.OwnTools != nil {
+		own, ownName = request.Own, request.Own
+	}
+	literal := strconv.QuoteToASCII(string(encode([]Value{request.caller(), request.contracts, renamed, own})))
+	body, ownTypes := generatePython(catalogs, events, ownName, request.own)
 	module := strings.Join([]string{
 		pythonHeader,
-		generatePython(catalogs, events),
-		fmt.Sprintf("_identity, _contracts, _methods = _json.loads(%s)", literal),
+		body,
+		fmt.Sprintf("_identity, _contracts, _methods, _own = _json.loads(%s)", literal),
 		pythonClients,
 		"apps = _clients()",
 		"def create_apps(bindings: _typing.Mapping[str, _Binding]) -> _Clients:\n    return _clients(bindings)",
 	}, "\n\n")
-	return map[string]string{"__init__.py": module + "\n"}, nil
+	files := map[string]string{"__init__.py": module + "\n"}
+	if ownTypes != "" {
+		files[PythonOwnTypes] = ownTypes
+	}
+	return files, nil
 }

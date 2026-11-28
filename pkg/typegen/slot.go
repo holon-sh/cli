@@ -6,15 +6,23 @@ import (
 	"fmt"
 	"iter"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/holon-sh/cli/pkg/mcpcontract"
+	"github.com/holon-sh/cli/pkg/mcptype"
 )
 
 // slots are the project directories each target's generated clients occupy.
 var slots = map[string]string{TargetTS: "generated/holon-sh", TargetUI: "generated/holon-ui", TargetPy: "holon/apps", TargetGo: "holon"}
+
+var TypeOnly = []string{
+	path.Join(slots[TargetTS], mcptype.TypeScriptDeclarations),
+	path.Join(slots[TargetUI], mcptype.TypeScriptDeclarations),
+	path.Join(slots[TargetPy], mcptype.PythonOwnTypes),
+}
 
 // generatedTemp prefixes the directories a slot is written through, which sources leave out.
 const generatedTemp = ".holon-generated-"

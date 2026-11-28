@@ -23,8 +23,11 @@ func TestModulesPassTheirIdentityAndContractsToTheRuntime(t *testing.T) {
 		t.Fatal(err)
 	}
 	files := map[string][]byte{}
-	for _, module := range []struct{ name, target, own string }{{"plain", "browser", ""}, {"page", "browser", "orders"}, {"server", "node", ""}} {
-		request.Target, request.Own = module.target, module.own
+	for _, module := range []struct {
+		name, target, own string
+		tools             *mcpcontract.Contract
+	}{{"plain", "browser", "", nil}, {"page", "browser", "orders", nil}, {"server", "node", "", nil}, {"owner", "node", "shop", &mcpcontract.Contract{}}} {
+		request.Target, request.Own, request.OwnTools = module.target, module.own, module.tools
 		generated, err := Generate(t.Context(), request)
 		if err != nil {
 			t.Fatal(err)
@@ -32,11 +35,12 @@ func TestModulesPassTheirIdentityAndContractsToTheRuntime(t *testing.T) {
 		files[module.name+".mjs"] = generated[TypeScriptModule]
 	}
 	// A stand-in runtime returns what each of its functions was called with.
-	runtime := []byte("export class ToolCallError extends Error {}\nexport const createApps = (...args) => args, bindApps = createApps, connect = createApps;\n")
+	runtime := []byte("export class ToolCallError extends Error {}\nexport const createApps = (...args) => args, bindApps = createApps, connect = createApps;\nexport const ownClient = name => `own ${name}`;\n")
 	files["main.mjs"] = []byte(`import { apps, createApps, ToolCallError } from "./server.mjs";
+import { apps as owner } from "./owner.mjs";
 import { connect } from "./page.mjs";
 import * as plain from "./plain.mjs";
-console.log(JSON.stringify({ apps, bound: createApps({ orders: { endpoint: "mcp:" } }, { timeout: 1 }), opened: connect({ timeout: 1 }), plainConnects: "connect" in plain }));
+console.log(JSON.stringify({ apps, owner, bound: createApps({ orders: { endpoint: "mcp:" } }, { timeout: 1 }), opened: connect({ timeout: 1 }), plainConnects: "connect" in plain }));
 `)
 	for _, pkg := range []string{"holon-sh", "holon-ui"} {
 		files["node_modules/"+pkg+"/package.json"] = []byte(`{"name":"` + pkg + `","type":"module","exports":{"./runtime":"./runtime.js"}}`)
@@ -52,6 +56,7 @@ console.log(JSON.stringify({ apps, bound: createApps({ orders: { endpoint: "mcp:
 	}
 	var got struct {
 		Apps, Bound, Opened []any
+		Owner               map[string]any
 		PlainConnects       bool
 	}
 	if err := json.Unmarshal(output, &got); err != nil {
@@ -60,6 +65,9 @@ console.log(JSON.stringify({ apps, bound: createApps({ orders: { endpoint: "mcp:
 	want := []any{asJSON(t, map[string]any{"name": identity.Name, "version": identity.Version, "requires": requires}), asJSON(t, request.Contracts)}
 	if diff := cmp.Diff(want, got.Apps); diff != "" {
 		t.Errorf("apps were created with (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(map[string]any{"0": want[0], "1": want[1], "shop": "own shop"}, got.Owner); diff != "" {
+		t.Errorf("apps of a server whose own app is shop (-want +got):\n%s", diff)
 	}
 	options := asJSON(t, map[string]any{"timeout": 1})
 	if diff := cmp.Diff(append(want, asJSON(t, map[string]any{"orders": map[string]any{"endpoint": "mcp:"}}), options), got.Bound); diff != "" {

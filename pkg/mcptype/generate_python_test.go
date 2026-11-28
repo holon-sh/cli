@@ -12,21 +12,24 @@ import (
 	"github.com/holon-sh/cli/pkg/mcpcontract"
 )
 
-func TestPythonModulePassesItsIdentityToTheRuntime(t *testing.T) {
+func TestPythonModulePassesItsIdentityAndOwnAppToTheRuntime(t *testing.T) {
 	python, err := exec.LookPath("python3")
 	if err != nil {
 		t.Skip("python3 is not installed")
 	}
-	identity := mcpcontract.Identity{Name: "a'b\"\\\n\r\t\x00\x1f\x7fé😀 ", Version: "1"}
-	files, err := Generate(t.Context(), GenerateRequest{Target: "python", Identity: identity, App: "caller"})
+	identity := mcpcontract.Identity{Name: "a'b\"\\\n\r\t\x00\x1f\x7fé😀 ", Version: "1"}
+	request := GenerateRequest{Target: "python", Identity: identity, App: "caller", Own: "daily-digest"}
+	if err := json.Unmarshal([]byte(`{"tools": [{"name": "status", "inputSchema": {"type": "object"}}]}`), &request.OwnTools); err != nil {
+		t.Fatal(err)
+	}
+	files, err := Generate(t.Context(), request)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A stand-in runtime prints the identity the generated module constructs its clients with.
 	root := t.TempDir()
 	testfiles.Write(t, root, map[string][]byte{
 		"holon/apps/__init__.py": files["__init__.py"],
-		"holon/client.py":        []byte("import json\nclass Apps:\n    def __init__(self, identity, *rest):\n        print(json.dumps(identity))\ndef __getattr__(name):\n    return object\n"),
+		"holon/client.py":        []byte("import json\nclass Apps:\n    def __init__(self, identity, contracts, bindings, *, own):\n        print(json.dumps({'identity': identity, 'contracts': contracts, 'own': own}))\ndef __getattr__(name):\n    return object\n"),
 	})
 	command := exec.CommandContext(t.Context(), python, "-c", "import holon.apps")
 	command.Dir = root
@@ -34,9 +37,13 @@ func TestPythonModulePassesItsIdentityToTheRuntime(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generated module failed to import: %v\n%s", err, output)
 	}
-	var decoded mcpcontract.Identity
-	if err := json.Unmarshal(output, &decoded); err != nil || decoded != identity {
-		t.Fatalf("runtime received %+v, %v; want %+v", decoded, err, identity)
+	var got struct {
+		Identity  mcpcontract.Identity
+		Contracts map[string]any
+		Own       string
+	}
+	if err := json.Unmarshal(output, &got); err != nil || got.Identity != identity || len(got.Contracts) != 0 || got.Own != "daily-digest" {
+		t.Fatalf("runtime received %s, %v; want identity %+v, no contracts and own app daily-digest", output, err, identity)
 	}
 }
 
@@ -58,6 +65,7 @@ from typing import Any, Generic, TypeVar
 T = TypeVar("T")
 class Binding: ...
 class CallOptions: ...
+class ToolCall: ...
 class CompleteResult(Generic[T]): ...
 class CreateTaskResult: ...
 class DetailedTask: ...
@@ -70,7 +78,7 @@ class _App:
     def __init__(self, contract: dict[str, Any]) -> None:
         self.tools = SimpleNamespace(**{tool["name"]: _method(tool["name"]) for tool in contract["tools"]})
 class Apps:
-    def __init__(self, identity: object, contracts: dict[str, Any], bindings: Any = None) -> None:
+    def __init__(self, identity: object, contracts: dict[str, Any], bindings: Any = None, *, own: str | None = None) -> None:
         self._apps = {name: _App(contract) for name, contract in contracts.items() if bindings is None or name in bindings}
     def __getitem__(self, name: str) -> _App:
         return self._apps[name]
@@ -107,7 +115,7 @@ async def use(request: Inputs.schemas.runtime_run) -> Outputs.schemas.runtime_ru
 		return string(output)
 	}
 	output := run("-m", "mypy", "--strict", "typed.py")
-	if !strings.Contains(output, `typed.py:3: error: Argument "code" to "runtime_run"`) || !strings.Contains(output, "Found 1 error") {
+	if !strings.Contains(output, `typed.py:3: error: Argument "code" to "__call__"`) || !strings.Contains(output, "Found 1 error") {
 		t.Errorf("mypy reported something other than the wrong argument:\n%s", output)
 	}
 	// A client created without a binding that has renamed methods is left alone.
