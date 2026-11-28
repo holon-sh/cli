@@ -91,7 +91,7 @@ func prepareManifestTypes(
 			byApp[app.Name] = typegen.Path{Dir: app.Path, Served: answer}
 			if consumer != nil {
 				if p.unserved {
-					consumer.Server = typegen.Path{}
+					consumer.Server, consumer.ServerUnread = typegen.Path{}, consumer.Server.Dir != ""
 				} else if consumer.Server.Dir == app.Path {
 					consumer.Server.Served = answer
 				}

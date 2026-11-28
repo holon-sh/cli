@@ -2,24 +2,24 @@ package mcptype
 
 import (
 	"fmt"
+	"go/format"
 	"strconv"
 	"strings"
 )
 
 // The generated Go package holon: declarations and one client variable per dependency.
-// clients.go is gofmt-clean by construction; the declarations in types.go are not reformatted.
 
-func generateGoPackage(request generateRequest, catalogs map[string]catalog) map[string]string {
+func generateGoPackage(request generateRequest, catalogs map[string]catalog) (map[string]string, error) {
 	names := map[string]bool{}
 	var declarations, source strings.Builder
 	hasTools := false
 	for _, binding := range sortedKeys(catalogs) {
 		client := unique(names, typeIdentifier(binding))
-		taken := map[string]bool{"CallTool": true}
+		taken := map[string]bool{"CallTool": true, "Prepare": true}
 		tools := catalogs[binding]
 		nameDeclarations(names, binding, tools)
 		var methods strings.Builder
-		fmt.Fprintf(&source, "\nvar %s = _%s{&holon.Dependency{Name: %s, Tools: map[string]holon.ToolSchema{", client, client, strconv.Quote(binding))
+		fmt.Fprintf(&source, "\nvar %s = _%s{_dependency: &holon.Dependency{Name: %s, Tools: map[string]holon.ToolSchema{", client, client, strconv.Quote(binding))
 		if len(tools) > 0 {
 			source.WriteByte('\n')
 			hasTools = true
@@ -46,8 +46,9 @@ func generateGoPackage(request generateRequest, catalogs map[string]catalog) map
 			}
 			fmt.Fprintf(&source, "\t%s: {\n\t\tInput:  %s,\n\t\tOutput: %s,\n\t},\n", strconv.Quote(name), strconv.Quote(string(encode(schema.Input))), output)
 			fmt.Fprintf(&methods, "\nfunc (client _%s) %s(ctx context.Context, input %s) (%s, error) {\n\treturn holon.Call[%s](ctx, client._dependency, %s, input)\n}\n", client, method, symbols[0], symbols[1], symbols[1], strconv.Quote(name))
+			fmt.Fprintf(&methods, "\nfunc (_prepare%s) %s(input %s) holon.ToolCall {\n\treturn holon.ToolCall{App: %s, Name: %s, Arguments: input}\n}\n", client, method, symbols[0], strconv.Quote(binding), strconv.Quote(name))
 		}
-		fmt.Fprintf(&source, "}}}\n\ntype _%s struct{ *_dependency }\n%s", client, methods.String())
+		fmt.Fprintf(&source, "}}}\n\ntype _%[1]s struct {\n\t*_dependency\n\tPrepare _prepare%[1]s\n}\n\ntype _prepare%[1]s struct{}\n%[2]s", client, methods.String())
 	}
 	var imports []string
 	if hasTools {
@@ -65,8 +66,9 @@ func generateGoPackage(request generateRequest, catalogs map[string]catalog) map
 	if strings.Contains(types, "json.") {
 		types = "import \"encoding/json\"\n\n" + types
 	}
+	formatted, err := format.Source([]byte("package holon\n" + header + text))
 	return map[string]string{
 		"types.go":   "package holon\n\n" + types,
-		"clients.go": "package holon\n" + header + text,
-	}
+		"clients.go": string(formatted),
+	}, err
 }

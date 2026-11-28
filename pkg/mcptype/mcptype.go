@@ -44,6 +44,7 @@ type GenerateRequest struct {
 	Requires  map[string]mcpcontract.Identity  `json:"requires,omitempty"`
 	Contracts map[string]*mcpcontract.Contract `json:"contracts,omitempty"`
 	Own       string                           `json:"own,omitempty"`
+	OwnTools  *mcpcontract.Contract            `json:"own_tools,omitempty"`
 	App       string                           `json:"app,omitempty"`
 	GoModule  string                           `json:"go_module,omitempty"`
 }

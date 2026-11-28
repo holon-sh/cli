@@ -32,10 +32,7 @@ func checkoutConsumer(t *testing.T, targets ...string) (Consumer, func(context.C
 	return c, fakeRun(results)
 }
 
-// Server code calls the project's own server only under an alias, and browser code always calls
-// it. Either way it stays the project's own server, not a dependency of itself. Python's bytecode
-// cache beside the clients does not make them someone else's.
-func TestTheOwnServerIsAClientOfBrowserCodeAndUnderAnAliasOfEverySlot(t *testing.T) {
+func TestTheOwnServerIsPreparedByServerCodeAndCalledByBrowserCode(t *testing.T) {
 	c, extract := checkoutConsumer(t, TargetTS, TargetUI, TargetPy)
 	for _, test := range []struct{ alias, key string }{{"", "checkout"}, {"shop", "shop"}} {
 		c.Alias = test.alias
@@ -50,7 +47,7 @@ func TestTheOwnServerIsAClientOfBrowserCodeAndUnderAnAliasOfEverySlot(t *testing
 		// The own server's tool is status; its dependency's is lookup.
 		aliased := test.alias != ""
 		node, python := read(t, stage, "generated/holon-sh/index.d.mts"), read(t, stage, "holon/apps/__init__.py")
-		if !strings.Contains(node, `"lookup"`) || strings.Contains(node, `"`+test.key+`": {`) != aliased || strings.Contains(python, "def status(") != aliased {
+		if !strings.Contains(node, `"lookup"`) || !strings.Contains(node, `readonly "`+test.key+`":`) || !strings.Contains(python, `_typing.Literal["`+test.key+`"]`) {
 			t.Fatalf("server clients under alias %q:\n%s\n%s", test.alias, node, python)
 		}
 		if browser := read(t, stage, "generated/holon-ui/index.d.mts"); !strings.Contains(browser, `"lookup"`) || !strings.Contains(browser, `Connect<Apps["`+test.key+`"]>`) || strings.Contains(browser, `"checkout": {`) == aliased {

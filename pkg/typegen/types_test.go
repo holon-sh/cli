@@ -220,6 +220,74 @@ async def use() -> None:
 	mustReject(t, app, `Argument "id" to "start_task"`, `Argument 1 to "get_task"`, `Missing positional argument "input_responses"`, `Too many positional arguments for "cancel_task"`)
 }
 
+func schedulerMetadata() *mcpcontract.Metadata {
+	return &mcpcontract.Metadata{Identity: mcpcontract.Identity{Name: "example.com/scheduler", Version: "1.0.0"},
+		Schema: &mcpcontract.Contract{Tools: []mcpcontract.Tool{
+			{Name: "schedule", Input: json.RawMessage(`{"type":"object","required":["plan"],"properties":{"plan":{"type":"object"}}}`)},
+		}}}
+}
+
+func preparingConsumer(t *testing.T, app, target, entry string) (Consumer, Options) {
+	put(t, app, "server/"+entry, "")
+	put(t, app, "server/server.json", string(mustJSON(t, map[string]any{"name": "example.com/caller", "version": "1.0.0", "description": "Caller"})))
+	status := mcpcontract.Tool{Name: "status", Input: json.RawMessage(`{"type":"object","additionalProperties":false}`)}
+	c := Consumer{Name: "caller", Dir: app, Targets: []string{target}, Server: Path{Dir: filepath.Join(app, "server", entry)},
+		Sources: []Source{{Server: document(t, ordersMetadata())}, {Server: document(t, schedulerMetadata())}}}
+	return c, Options{Run: fakeRun(map[string]any{"example.com/caller": listing(status)})}
+}
+
+func TestToolsArePreparedAsCallsWithTypedArguments(t *testing.T) {
+	t.Run("typescript", func(t *testing.T) {
+		t.Parallel()
+		app := typeScriptApp(t)
+		c, options := preparingConsumer(t, app, TargetTS, "server.ts")
+		if err := Generate(t.Context(), []Consumer{c}, options); err != nil {
+			t.Fatal(err)
+		}
+		put(t, app, "src/index.ts", `import { apps, type ToolCall } from "#holon-sh";
+const lookup: ToolCall = apps.orders.tools.lookup.prepare({ id: "1" });
+await apps.scheduler.tools.schedule({ plan: { do: [{ lookup }, { status: apps.caller.tools.status.prepare({}) }] } });
+apps.scheduler.tools.schedule.prepare({ plan: {} });
+`)
+		if output, err := check(t, app); err != nil {
+			t.Fatalf("check: %v\n%s", err, output)
+		}
+		put(t, app, "src/index.ts", `import { apps } from "#holon-sh";
+apps.orders.tools.lookup.prepare({ id: 1 });
+apps.orders.tools.lookup.prepare({ ide: "1" });
+apps.orders.tools.lokup.prepare({ id: "1" });
+await apps.caller.tools.status({});
+`)
+		mustReject(t, app, "src/index.ts(2,", "src/index.ts(3,", "src/index.ts(4,", "src/index.ts(5,")
+	})
+	t.Run("python", func(t *testing.T) {
+		t.Parallel()
+		app := pythonApp(t)
+		c, options := preparingConsumer(t, app, TargetPy, "server.py")
+		if err := Generate(t.Context(), []Consumer{c}, options); err != nil {
+			t.Fatal(err)
+		}
+		put(t, app, "main.py", `from holon.apps import ToolCall, apps
+async def use() -> None:
+    lookup: ToolCall = apps.orders.tools.lookup.prepare(id="1")
+    await apps.scheduler.tools.schedule(plan={"do": [{"lookup": lookup}, {"status": apps.caller.tools.status.prepare()}]})
+    apps.scheduler.tools.schedule.prepare(plan={})
+`)
+		if output, err := check(t, app); err != nil {
+			t.Fatalf("check: %v\n%s", err, output)
+		}
+		put(t, app, "main.py", `from holon.apps import apps
+async def use() -> None:
+    apps.orders.tools.lookup.prepare(id=1)
+    apps.orders.tools.lookup.prepare(ide="1")
+    apps.orders.tools.lokup.prepare(id="1")
+    await apps.caller.tools.status()
+    await apps.orders.tools.lookup.prepare(id="1")
+`)
+		mustReject(t, app, "main.py:3:", "main.py:4:", "main.py:5:", "main.py:6:", "main.py:7:")
+	})
+}
+
 // An OpenAPI document's response schemas type the results of the tools om serves for it, whether the generator compiles
 // the document or reads the contract an installation serving it answers.
 func TestOpenAPIResponsesTypeResults(t *testing.T) {
@@ -454,7 +522,7 @@ async def use(walk: Outputs.files.walk, stat: Outputs.files.stat, listed: Output
     await apps.files.tools.stat(fil={"name": "a"})
     await apps.files.tools.nest(a=1)
 `)
-		mustReject(t, app, `has no key "nam"`, `has no key "nme"`, `has no key "rihgt"`, `has no key "lgin"`, `"nma"`, `Unexpected keyword argument "fil"`, `Argument "a" to "nest"`)
+		mustReject(t, app, `has no key "nam"`, `has no key "nme"`, `has no key "rihgt"`, `has no key "lgin"`, `"nma"`, `Unexpected keyword argument "fil"`, `Argument "a" to "__call__"`)
 	})
 	t.Run("go", func(t *testing.T) {
 		t.Parallel()

@@ -138,10 +138,10 @@ type Consumer struct {
 	// Dir is the absolute project directory.
 	Dir string
 	// Server is the consumer's own MCP server, inside Dir, or empty for none. It supplies the
-	// consumer's identity, contract (Metadata) and check configuration. Browser clients call it
-	// under its derived name; an Alias replaces that name and adds the client to every other target.
-	Server Path
-	Alias  string
+	// consumer's identity, contract (Metadata) and check configuration.
+	Server       Path
+	Alias        string
+	ServerUnread bool
 	// Targets are the clients to write.
 	// A server can have no targets when only its contract is needed.
 	Targets []string

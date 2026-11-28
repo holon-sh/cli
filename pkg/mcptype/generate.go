@@ -16,6 +16,7 @@ import (
 type generateRequest struct {
 	GenerateRequest
 	contracts map[string]contract
+	own       catalog
 }
 
 // Generate returns the generated sources by relative path.
@@ -34,6 +35,15 @@ func Generate(ctx context.Context, options GenerateRequest) (map[string][]byte, 
 		}
 		request.contracts[alias] = decoded
 	}
+	if options.OwnTools != nil {
+		decoded, err := decodeContract(*options.OwnTools)
+		if err != nil {
+			return nil, err
+		}
+		if request.own, err = parseCatalog(ctx, decoded.Tools, true, declaresShared[request.Target]); err != nil {
+			return nil, err
+		}
+	}
 	catalogs, err := compileCatalogs(ctx, request, func(c contract) map[string]contractTool { return c.Tools }, request.Target != "go")
 	if err != nil {
 		return nil, err
@@ -45,7 +55,7 @@ func Generate(ctx context.Context, options GenerateRequest) (map[string][]byte, 
 	case "python":
 		generated, err = generatePythonPackage(ctx, request, catalogs)
 	default:
-		generated = generateGoPackage(request, catalogs)
+		generated, err = generateGoPackage(request, catalogs)
 	}
 	if err != nil {
 		return nil, err
@@ -66,6 +76,12 @@ var declaresShared = map[string]func(typ) bool{"node": candidate, "browser": can
 func (r GenerateRequest) validate() error {
 	if declaresShared[r.Target] == nil {
 		return fmt.Errorf("unknown target %q", r.Target)
+	}
+	if r.OwnTools != nil && (r.Own == "" || r.Target != "node" && r.Target != "python") {
+		return errors.New("own_tools needs own, for a node or python client")
+	}
+	if _, taken := r.Contracts[r.Own]; taken && r.OwnTools != nil {
+		return fmt.Errorf("own app %s is also a dependency", r.Own)
 	}
 	for _, identity := range slices.AppendSeq([]mcpcontract.Identity{r.Identity}, maps.Values(r.Requires)) {
 		if err := checkIdentity(identity); err != nil {

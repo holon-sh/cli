@@ -296,7 +296,7 @@ func (p *preparation) prepareConsumer(ctx context.Context, c *preparedConsumer) 
 		p.documents[metadata.Digest] = metadata
 	}
 	for _, target := range c.Targets {
-		files, err := generateTypes(ctx, target, request, c.metadata, c.Alias)
+		files, err := generateTypes(ctx, target, request, c.metadata, c.Alias, c.server != nil || c.ServerUnread)
 		if err != nil {
 			return fmt.Errorf("%s: %w", c.Name, err)
 		}
@@ -311,21 +311,25 @@ func (p *preparation) prepareConsumer(ctx context.Context, c *preparedConsumer) 
 	return nil
 }
 
-// generateTypes generates one target's clients. Browser clients call the own server under its alias
-// or derived name; an alias also makes it a client in every other slot.
-func generateTypes(ctx context.Context, target string, request mcptype.GenerateRequest, own *mcpcontract.Metadata, alias string) (map[string][]byte, error) {
+func generateTypes(ctx context.Context, target string, request mcptype.GenerateRequest, own *mcpcontract.Metadata, alias string, server bool) (map[string][]byte, error) {
 	switch target {
 	case TargetTS:
 		request.Target = "node"
 	case TargetUI:
 		request.Target = "browser"
-		alias = cmp.Or(alias, ServerKey(own.Identity.Name), "app")
 	case TargetPy:
 		request.Target = "python"
 	case TargetGo:
 		request.Target, request.GoModule = "go", GoRuntimeModule
 	}
-	if own.Schema != nil && alias != "" {
+	switch {
+	case server && (target == TargetTS || target == TargetPy):
+		if alias = cmp.Or(alias, request.App); !appName.MatchString(alias) {
+			return nil, fmt.Errorf("cannot derive a client name for the own server from %q; write ALIAS=<own server>", alias)
+		}
+		request.Own, request.OwnTools = alias, cmp.Or(own.Schema, &mcpcontract.Contract{})
+	case target == TargetUI && own.Schema != nil:
+		alias = cmp.Or(alias, ServerKey(own.Identity.Name), "app")
 		if _, exists := request.Contracts[alias]; exists {
 			return nil, fmt.Errorf("own client %s conflicts with a dependency alias", alias)
 		}

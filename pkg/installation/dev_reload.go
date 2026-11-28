@@ -31,6 +31,8 @@ import (
 
 type packedSource struct {
 	overlay ocispec.Descriptor
+	key     digest.Digest
+	root    string
 	file    string
 	upload  *imageUpload
 }
@@ -172,9 +174,9 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 		return errors.New("application removed from the session")
 	}
 	packed, cleanup, err := d.pack(ctx, app)
-	if err == nil && packed.overlay.Digest.String() != d.sent[app.Name] {
+	if err == nil && packed.key.String() != d.sent[app.Name] {
 		d.begin(app.Name)
-		if err = d.send(ctx, app.Name, packed); err == nil {
+		if err = d.send(ctx, app.Name, &packed); err == nil {
 			d.record(app.Name, packed, cleanup)
 			return nil
 		}
@@ -184,12 +186,16 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	return err
 }
 
-func (d *devLoop) send(ctx context.Context, app string, packed packedSource) error {
+func (d *devLoop) send(ctx context.Context, app string, packed *packedSource) error {
+	var err error
+	if packed.overlay, packed.file, err = packOverlay(ctx, packed.root); err != nil {
+		return err
+	}
 	var result protocol.ReloadAppResult
 	if err := d.manager.postOverlay(ctx, d.session.Name, app, "source", packed.file, &result); err != nil {
 		return err
 	}
-	d.sent[app] = packed.overlay.Digest.String()
+	d.sent[app] = packed.key.String()
 	if d.options.output.verbose {
 		_, _ = io.WriteString(d.options.output.writer, result.Output)
 	}
@@ -233,9 +239,26 @@ func packSource(ctx context.Context, app manifestApp, root string, accepted *pre
 	if err := writeHolonFile(root, runtimecontract.PlanFile, plan); err != nil {
 		return packedSource{}, err
 	}
-	var packed packedSource
-	packed.overlay, packed.file, err = packOverlay(ctx, root)
-	return packed, err
+	key, err := sourceKey(ctx, root)
+	return packedSource{key: key, root: root}, err
+}
+
+func sourceKey(ctx context.Context, root string) (digest.Digest, error) {
+	read, err := stableSource(root, typegen.TypeOnly)
+	if err != nil {
+		return "", err
+	}
+	digester := digest.SHA256.Digester()
+	err = fsutil.WriteTar(ctx, read, digester.Hash())
+	return digester.Digest(), err
+}
+
+func stableSource(root string, excluded []string) (fsutil.FS, error) {
+	source, err := fsutil.NewFS(root)
+	if err != nil {
+		return nil, err
+	}
+	return fsutil.NewFilterFS(source, &fsutil.FilterOpt{Map: stableStat, ExcludePatterns: excluded})
 }
 
 func writeHolonFile(root, name string, value any) error {
@@ -252,11 +275,7 @@ func writeSourceFile(root, name string, data []byte) error {
 }
 
 func packOverlay(ctx context.Context, root string) (ocispec.Descriptor, string, error) {
-	source, err := fsutil.NewFS(root)
-	if err != nil {
-		return ocispec.Descriptor{}, "", err
-	}
-	stable, err := fsutil.NewFilterFS(source, &fsutil.FilterOpt{Map: stableStat})
+	stable, err := stableSource(root, nil)
 	if err != nil {
 		return ocispec.Descriptor{}, "", err
 	}
