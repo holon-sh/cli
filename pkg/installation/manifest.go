@@ -175,6 +175,10 @@ func parseManifest(data []byte, file string) (manifestSpec, error) {
 }
 
 func (p *manifestSpec) selectApps(args []string) ([]string, error) {
+	if len(args) == 0 && p.file != "" {
+		return nil, nil
+	}
+	lookup := p.appLookup()
 	var names []string
 	for _, arg := range args {
 		source, err := typegen.ParseSource(arg)
@@ -185,7 +189,7 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 			names = append(names, arg)
 			continue
 		}
-		if slices.ContainsFunc(slices.Concat(p.Apps, p.sources), func(app manifestApp) bool { return app.Name == source.Alias }) {
+		if lookup[source.Alias] != nil {
 			return nil, fmt.Errorf("app %s is declared twice", source.Alias)
 		}
 		app := manifestApp{Name: source.Alias}
@@ -200,12 +204,13 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 			return nil, fmt.Errorf("%s: an OpenAPI document is a source of types only (holon types generate -s)", arg)
 		}
 		p.sources = append(p.sources, app)
+		lookup[app.Name] = &p.sources[len(p.sources)-1]
 		names = append(names, app.Name)
 	}
-	if len(args) == 0 && p.file == "" {
+	if len(args) == 0 {
 		matches, _ := filepath.Glob(filepath.Join("*", "server.json"))
 		for _, match := range matches {
-			app, err := p.app(filepath.Dir(match))
+			app, err := lookup.app(filepath.Dir(match))
 			if err != nil {
 				return nil, err
 			}
@@ -216,20 +221,34 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 		}
 	}
 	for _, name := range names {
-		if _, err := p.app(name); err != nil {
+		if _, err := lookup.app(name); err != nil {
 			return nil, err
 		}
 	}
 	return names, nil
 }
 
-func (p manifestSpec) app(name string) (manifestApp, error) {
+type manifestAppLookup map[string]*manifestApp
+
+func (p manifestSpec) appLookup() manifestAppLookup {
+	lookup := make(manifestAppLookup, len(p.Apps)+len(p.sources))
+	for _, apps := range [][]manifestApp{p.Apps, p.sources} {
+		for i := range apps {
+			app := &apps[i]
+			if lookup[app.Name] == nil {
+				lookup[app.Name] = app
+			}
+		}
+	}
+	return lookup
+}
+
+func (lookup manifestAppLookup) app(name string) (manifestApp, error) {
 	if !protocol.ValidAppName(name) {
 		return manifestApp{}, fmt.Errorf("invalid app name %q", name)
 	}
-	declared := slices.Concat(p.Apps, p.sources)
-	if i := slices.IndexFunc(declared, func(app manifestApp) bool { return app.Name == name }); i >= 0 {
-		return declared[i], nil
+	if app := lookup[name]; app != nil {
+		return *app, nil
 	}
 	path, err := filepath.Abs(name)
 	if _, statErr := os.Stat(filepath.Join(path, "server.json")); err != nil || statErr != nil {
