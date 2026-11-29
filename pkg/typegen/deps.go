@@ -188,9 +188,10 @@ func DeclaredTargets(dir string) ([]string, error) {
 	if declared[PythonRuntime] {
 		targets = append(targets, TargetPy)
 	}
-	data, _ = os.ReadFile(filepath.Join(dir, "go.mod"))
-	if file, err := modfile.ParseLax("go.mod", data, nil); err == nil && slices.ContainsFunc(file.Require, func(require *modfile.Require) bool { return require.Mod.Path == GoRuntimeModule }) {
-		targets = append(targets, TargetGo)
+	if data, err := os.ReadFile(filepath.Join(dir, "go.mod")); err == nil {
+		if file, err := modfile.ParseLax("go.mod", data, nil); err == nil && slices.ContainsFunc(file.Require, func(require *modfile.Require) bool { return require.Mod.Path == GoRuntimeModule }) {
+			targets = append(targets, TargetGo)
+		}
 	}
 	return targets, nil
 }
