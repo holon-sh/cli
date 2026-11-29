@@ -55,6 +55,39 @@ func executeCommandWithInput(ctx context.Context, args []string, stdin io.Reader
 	return command.ExecuteContext(ctx)
 }
 
+func BenchmarkSessionRecordPath(b *testing.B) {
+	baseURL := "https://control.example"
+	manager := &Client{client: &apiClient{baseURL: baseURL}, statePath: filepath.Join("config", "state.json")}
+	for _, count := range []int{0, 1, 16, 128, 512} {
+		b.Run(strconv.Itoa(count), func(b *testing.B) {
+			manifest := manifestSpec{file: "/workspace/holon.yaml", sources: make([]manifestApp, count)}
+			fields := []string{baseURL, manifest.file}
+			var selection []string
+			for i := range manifest.sources {
+				name := fmt.Sprintf("app-%04d", i)
+				path := "services/" + name + "/server"
+				manifest.sources[i] = manifestApp{Name: name, Path: path}
+				fields = append(fields, name, path)
+				if i%2 == 0 {
+					selection = append(selection, name)
+				}
+			}
+			slices.Reverse(selection)
+			fields = append(fields, strings.Join(selection, "\x00"))
+			want := filepath.Join("config", digest.FromString(strings.Join(fields, "\x00")).Encoded()+".dev-session")
+
+			var got string
+			b.ReportAllocs()
+			for b.Loop() {
+				got = manager.sessionRecordPath(manifest, selection)
+			}
+			if got != want {
+				b.Fatalf("session record path = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 func TestRunRejectsInvalidInputs(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()

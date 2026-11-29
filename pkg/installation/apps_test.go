@@ -3,9 +3,11 @@ package installation
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -126,5 +128,39 @@ func TestAppCommandsDefaultToEveryDevelopmentSession(t *testing.T) {
 				t.Fatalf("holon %v: output=%q, want %q", test.args, output, want)
 			}
 		}
+	}
+}
+
+func BenchmarkAccessSummary(b *testing.B) {
+	for _, count := range []int{0, 1, 16, 128, 512} {
+		b.Run(strconv.Itoa(count), func(b *testing.B) {
+			access := &protocol.AppAccess{
+				Server: &protocol.AccessRule{},
+				Tools:  make(map[string]protocol.AccessRule, count),
+			}
+			parts := []string{"public"}
+			for i := range count {
+				name := fmt.Sprintf("tool-%04d", i)
+				if i%2 == 0 {
+					access.Tools[name] = protocol.AccessRule{}
+					parts = append(parts, name+": public")
+				} else {
+					access.Tools[name] = protocol.AccessRule{
+						OAuth: &protocol.OAuthRequirement{Scopes: []string{"app:read", "app:write"}},
+					}
+					parts = append(parts, name+": oauth app:read app:write")
+				}
+			}
+			want := strings.Join(parts, ", ")
+
+			var got string
+			b.ReportAllocs()
+			for b.Loop() {
+				got = accessSummary(access)
+			}
+			if got != want {
+				b.Fatalf("access summary = %q, want %q", got, want)
+			}
+		})
 	}
 }
