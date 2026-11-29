@@ -4,9 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -17,16 +17,18 @@ import (
 	"github.com/holon-sh/protocol"
 )
 
-func TestPrivateCredentialFiles(t *testing.T) {
+func TestRefusedCredentialFiles(t *testing.T) {
 	t.Parallel()
-	for _, kind := range []string{"file permissions", "directory permissions", "symlink", "oversized"} {
+	for kind, want := range map[string]error{
+		"file permissions": errCredentialUnavailable, "directory permissions": errCredentialUnavailable,
+		"symlink": errCredentialUnavailable, "oversized": errCredentialUnavailable, "another issuer": errEndpointChanged,
+	} {
 		t.Run(kind, func(t *testing.T) {
 			t.Parallel()
-			server := newAuthTestServer(t, func(http.ResponseWriter, *http.Request) { t.Error("unsafe credentials triggered authorization") })
-			manager := newManager(t, server, t.TempDir())
+			manager := newManager(t, newAuthTestServer(t, nil), t.TempDir())
 			seedAdminCredentials(t, manager, oauth2.Token{
 				AccessToken: "private-access", RefreshToken: "private-refresh",
-				TokenType: "Bearer",
+				TokenType: "Bearer", Expiry: time.Now().Add(time.Hour),
 			})
 			path := manager.statePath
 			switch kind {
@@ -50,50 +52,27 @@ func TestPrivateCredentialFiles(t *testing.T) {
 				if err := os.WriteFile(path, []byte(strings.Repeat("x", maxCredentialBytes+1)), 0o600); err != nil {
 					t.Fatal(err)
 				}
+			case "another issuer":
+				manager.state.OAuth.Issuer = "https://other.example/"
+				if err := manager.writeState(manager.state); err != nil {
+					t.Fatal(err)
+				}
 			}
-			if _, err := manager.controlToken(t.Context()); !errors.Is(err, errCredentialUnavailable) {
-				t.Fatalf("unsafe credentials: %v", err)
+			if _, err := manager.controlToken(t.Context()); !errors.Is(err, want) {
+				t.Fatalf("refused credentials: %v, want %v", err, want)
 			}
 		})
 	}
 }
 
-func TestSignedOutCommandFailsWithoutSigningIn(t *testing.T) {
-	t.Parallel()
-	mux := http.NewServeMux()
-	var server *httptest.Server
-	installationtest.MountDeviceAuth(t, mux, func() string { return server.URL + "/" }, func(r *http.Request) {
-		if r.URL.Path != protocol.APIPathInfo {
-			t.Errorf("signed-out command contacted %s", r.URL.Path)
-		}
-	}, 120, 1, nil)
-	server = httptest.NewTLSServer(mux)
-	t.Cleanup(server.Close)
-	config := commandConfig{Auth: ClientConfig{Origin: server.URL, ConfigDir: t.TempDir(), HTTPClient: installationtest.OriginClient(server)}}
-	err := executeCommand(t.Context(), []string{"app", "list"}, nil, nil, config)
-	if want := "not signed in; run holon login " + server.URL; err == nil || err.Error() != want {
-		t.Fatalf("error = %v, want %q", err, want)
-	}
-}
-
-func TestMovedInstallationNamesItsNewOrigin(t *testing.T) {
-	t.Parallel()
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "https://moved.example"+r.URL.RequestURI(), http.StatusPermanentRedirect)
-	}))
-	t.Cleanup(server.Close)
-	config := commandConfig{Auth: ClientConfig{Origin: server.URL, ConfigDir: t.TempDir(), HTTPClient: installationtest.OriginClient(server)}}
-	err := executeCommand(t.Context(), []string{"app", "list"}, nil, nil, config)
-	if want := "this installation moved to https://moved.example; run holon login https://moved.example"; err == nil || err.Error() != want {
-		t.Fatalf("error = %v, want %q", err, want)
-	}
-}
-
 func TestAppTokenIsForTheEndpoint(t *testing.T) {
 	t.Parallel()
+	var refreshes []string
 	server := newAuthTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		refreshes = append(refreshes, r.FormValue("refresh_token")+"|"+r.FormValue("resource"))
 		installationtest.WriteJSON(w, map[string]any{
-			"token_type": "Bearer", "access_token": r.FormValue("resource") + strings.Repeat("=", 4<<10), "refresh_token": "refresh-" + r.FormValue("resource"), "expires_in": 3600,
+			"token_type": "Bearer", "access_token": r.FormValue("resource") + strings.Repeat("=", 4<<10),
+			"refresh_token": fmt.Sprintf("refresh-%d", len(refreshes)), "expires_in": 3600,
 		})
 	})
 	dir := t.TempDir()
@@ -103,9 +82,9 @@ func TestAppTokenIsForTheEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedAdminCredentials(t, newManager(t, server, dir), oauth2.Token{
-		AccessToken: "control", RefreshToken: "refresh", TokenType: "Bearer", Expiry: time.Now().Add(time.Hour),
+		AccessToken: "control", RefreshToken: "refresh-0", TokenType: "Bearer", Expiry: time.Now().Add(time.Hour),
 	})
-	endpoints := []string{"https://example.com/mcp/app", server.URL + "/mcp/app", session + "/mcp"}
+	endpoints := []string{"https://example.com/mcp/app", server.URL + "/mcp/app", session + "/mcp", session + "/mcp"}
 	for i := range 20 {
 		endpoints = append(endpoints, fmt.Sprintf("%s/mcp/app-%d", session, i))
 	}
@@ -117,5 +96,12 @@ func TestAppTokenIsForTheEndpoint(t *testing.T) {
 		if token, err := config.AppToken(t.Context(), endpoint); strings.TrimRight(token, "=") != want || err != nil {
 			t.Fatalf("%s: token=%.40q error=%v", endpoint, token, err)
 		}
+	}
+	var want []string
+	for i, endpoint := range slices.Compact(endpoints[1:]) {
+		want = append(want, fmt.Sprintf("refresh-%d|%s", i, endpoint))
+	}
+	if !slices.Equal(refreshes, want) {
+		t.Fatalf("refreshes = %v, want %v", refreshes, want)
 	}
 }

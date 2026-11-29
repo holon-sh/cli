@@ -1,8 +1,8 @@
 package installation
 
 import (
-	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,14 +18,8 @@ import (
 func assertSavedOrigin(t *testing.T, dir, want string) {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(dir, "config.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var config struct {
-		Origin string `json:"origin"`
-	}
-	if err := json.Unmarshal(data, &config); err != nil || config.Origin != want {
-		t.Fatalf("saved client configuration = %s, %v; want origin %s", data, err, want)
+	if want = fmt.Sprintf(`{"origin":%q}`, want); err != nil || string(data) != want {
+		t.Fatalf("saved client configuration = %s, %v; want %s", data, err, want)
 	}
 }
 
