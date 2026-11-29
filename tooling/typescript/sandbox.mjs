@@ -254,10 +254,21 @@ function candidate(path) {
 function mapTarget(exports, subpath, conditions) {
   if (typeof exports === "string" || Array.isArray(exports) || !Object.keys(exports).some(key => /^[.#]/.test(key))) exports = { ".": exports };
   if (Object.hasOwn(exports, subpath)) return conditional(exports[subpath], "", conditions);
-  const patterns = Object.keys(exports).filter(key => key.includes("*")).sort((a, b) => b.indexOf("*") - a.indexOf("*"));
-  for (const key of patterns) {
-    const [prefix, suffix] = key.split("*");
-    if (subpath.startsWith(prefix) && subpath.endsWith(suffix) && subpath.length >= key.length - 1) return conditional(exports[key], subpath.slice(prefix.length, subpath.length - suffix.length), conditions);
+  let bestKey;
+  let bestPrefixLength = -1;
+  let bestSuffixLength = 0;
+  for (const key of Object.keys(exports)) {
+    const prefixLength = key.indexOf("*");
+    if (prefixLength <= bestPrefixLength || subpath.length < key.length - 1) continue;
+    const [prefix, suffix] = key.split("*", 2);
+    if (!subpath.startsWith(prefix) || !subpath.endsWith(suffix)) continue;
+    bestKey = key;
+    bestPrefixLength = prefixLength;
+    bestSuffixLength = suffix.length;
+  }
+  if (bestKey !== undefined) {
+    const match = subpath.slice(bestPrefixLength, subpath.length - bestSuffixLength);
+    return conditional(exports[bestKey], match, conditions);
   }
 }
 
