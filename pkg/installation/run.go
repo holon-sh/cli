@@ -240,11 +240,13 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 }
 
 func (m *Client) sessionRecordPath(manifest manifestSpec, selection []string) string {
-	key := m.client.baseURL + "\x00" + manifest.file
+	fields := make([]string, 0, 3+2*len(manifest.sources))
+	fields = append(fields, m.client.baseURL, manifest.file)
 	for _, app := range manifest.sources {
-		key += "\x00" + app.Name + "\x00" + app.Path
+		fields = append(fields, app.Name, app.Path)
 	}
-	key += "\x00" + strings.Join(selection, "\x00")
+	fields = append(fields, strings.Join(selection, "\x00"))
+	key := strings.Join(fields, "\x00")
 	return filepath.Join(filepath.Dir(m.statePath), digest.FromString(key).Encoded()+".dev-session")
 }
 

@@ -273,11 +273,15 @@ func appSource(app protocol.App) string {
 }
 
 func accessSummary(access *protocol.AppAccess) string {
-	summary := accessRule(*access.Server)
+	var summary strings.Builder
+	summary.WriteString(accessRule(*access.Server))
 	for _, tool := range slices.Sorted(maps.Keys(access.Tools)) {
-		summary += ", " + tool + ": " + accessRule(access.Tools[tool])
+		summary.WriteString(", ")
+		summary.WriteString(tool)
+		summary.WriteString(": ")
+		summary.WriteString(accessRule(access.Tools[tool]))
 	}
-	return summary
+	return summary.String()
 }
 
 func accessRule(rule protocol.AccessRule) string {
