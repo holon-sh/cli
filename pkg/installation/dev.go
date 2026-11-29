@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -90,7 +91,11 @@ func (w *devWatcher) refresh(root string) error {
 	if err != nil {
 		return err
 	}
-	return filepath.WalkDir(root, func(path string, item fs.DirEntry, walkErr error) error {
+	return w.watchTree(root, rules)
+}
+
+func (w *devWatcher) watchTree(start string, rules *typegen.SourceRules) error {
+	return filepath.WalkDir(start, func(path string, item fs.DirEntry, walkErr error) error {
 		if errors.Is(walkErr, fs.ErrNotExist) {
 			return nil
 		}
@@ -114,6 +119,31 @@ func (w *devWatcher) refresh(root string) error {
 	})
 }
 
+func (w *devWatcher) watchCreatedDir(root, path string, rules *typegen.SourceRules) error {
+	if path != root {
+		relative, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		// Check the same ancestors a walk from root would have to descend through.
+		parent := root
+		for part := range strings.SplitSeq(relative, string(filepath.Separator)) {
+			info, err := os.Lstat(parent)
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			if err != nil || !info.IsDir() {
+				return err
+			}
+			if _, below, err := rules.Ignored(parent, true); below || err != nil {
+				return err
+			}
+			parent = filepath.Join(parent, part)
+		}
+	}
+	return w.watchTree(path, rules)
+}
+
 func (w *devWatcher) observe(root, path string, op fsnotify.Op) (bool, error) {
 	rules, err := typegen.ReadSourceRules(root)
 	if err != nil {
@@ -126,8 +156,10 @@ func (w *devWatcher) observe(root, path string, op fsnotify.Op) (bool, error) {
 		return false, err
 	}
 	rule := slices.Contains([]string{dockerignoreFile, ".gitignore"}, filepath.Base(path))
-	if rule || op.Has(fsnotify.Create) && dir {
+	if rule {
 		err = w.refresh(root)
+	} else if op.Has(fsnotify.Create) && dir {
+		err = w.watchCreatedDir(root, path, rules)
 	}
 	return !ignored || rule, err
 }
@@ -165,15 +197,19 @@ func (w *devWatcher) run() {
 			if w.metadata.Has(path) {
 				pending.manifest = true
 			}
-			for root := range w.contexts {
-				if relative, _ := filepath.Rel(root, path); !filepath.IsLocal(relative) {
-					continue
+			for root := path; ; {
+				if w.contexts.Has(root) {
+					changed, err := w.observe(root, path, event.Op)
+					if changed {
+						pending.contexts.Insert(root)
+					}
+					w.output.problem("file watcher", err)
 				}
-				changed, err := w.observe(root, path, event.Op)
-				if changed {
-					pending.contexts.Insert(root)
+				parent := filepath.Dir(root)
+				if parent == root {
+					break
 				}
-				w.output.problem("file watcher", err)
+				root = parent
 			}
 			debounce = w.clock.After(devDebounce)
 		case <-debounce:
