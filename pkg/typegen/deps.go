@@ -6,13 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
-	"strings"
 
 	"github.com/pelletier/go-toml/v2"
 	"golang.org/x/mod/modfile"
@@ -177,11 +175,11 @@ func DeclaredTargets(dir string) ([]string, error) {
 			targets = append(targets, target)
 		}
 	}
-	declared, err := pythonDependencies(dir)
+	declared, err := declaresPythonRuntime(dir)
 	if err != nil {
 		return nil, err
 	}
-	if declared[PythonRuntime] {
+	if declared {
 		targets = append(targets, TargetPy)
 	}
 	if data, err := os.ReadFile(filepath.Join(dir, "go.mod")); err == nil && requiresGoRuntime(data) {
@@ -198,76 +196,98 @@ func requiresGoRuntime(data []byte) bool {
 // PythonRuntime is the Python package that generated Python clients import.
 const PythonRuntime = "holon-sh"
 
-var requirementName = regexp.MustCompile(`^\s*([A-Za-z0-9][A-Za-z0-9._-]*)`)
+var pythonRuntimeRequirement = regexp.MustCompile(`^\s*[Hh][Oo][Ll][Oo][Nn][-_.]+[Ss][Hh](?:[^A-Za-z0-9._-]|$)`)
 
-var nameSeparators = regexp.MustCompile(`[-_.]+`)
-
-func pythonDependencies(dir string) (map[string]bool, error) {
-	declared := map[string]bool{}
-	note := func(requirements ...string) {
-		for _, requirement := range requirements {
-			if match := requirementName.FindStringSubmatch(requirement); match != nil {
-				declared[strings.ToLower(nameSeparators.ReplaceAllString(match[1], "-"))] = true
+func declaresPythonRuntime(dir string) (bool, error) {
+	var declared bool
+	for _, name := range []string{"requirements.txt", "requirements.in"} {
+		if data, err := os.ReadFile(filepath.Join(dir, name)); err == nil && !declared {
+			for line := range bytes.Lines(data) {
+				if pythonRuntimeRequirement.Match(line) {
+					declared = true
+					break
+				}
 			}
 		}
 	}
-	for _, name := range []string{"requirements.txt", "requirements.in"} {
-		if data, err := os.ReadFile(filepath.Join(dir, name)); err == nil {
-			note(strings.Split(string(data), "\n")...)
-		}
-	}
-	data, err := os.ReadFile(filepath.Join(dir, "pyproject.toml"))
+	path := filepath.Join(dir, "pyproject.toml")
+	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return declared, nil
 	}
 	if err != nil {
-		return nil, err
+		return false, err
 	}
-	type poetryTable struct {
-		Dependencies map[string]any `toml:"dependencies"`
-	}
-	var project struct {
-		Project struct {
-			Dependencies         []string            `toml:"dependencies"`
-			OptionalDependencies map[string][]string `toml:"optional-dependencies"`
-		} `toml:"project"`
-		Groups map[string][]any `toml:"dependency-groups"`
-		Tool   struct {
-			UV struct {
-				Dev []string `toml:"dev-dependencies"`
-			} `toml:"uv"`
-			Poetry struct {
-				poetryTable
-				Dev   map[string]any         `toml:"dev-dependencies"`
-				Group map[string]poetryTable `toml:"group"`
-			} `toml:"poetry"`
-			PDM struct {
-				Dev map[string][]string `toml:"dev-dependencies"`
-			} `toml:"pdm"`
-		} `toml:"tool"`
-	}
+	var project pythonProject
 	if err := toml.Unmarshal(data, &project); err != nil {
-		return nil, fmt.Errorf("%s: %w", filepath.Join(dir, "pyproject.toml"), err)
+		return false, fmt.Errorf("%s: %w", path, err)
 	}
-	note(project.Project.Dependencies...)
-	note(project.Tool.UV.Dev...)
-	for _, entries := range project.Groups {
+	return declared || project.declaresRuntime(), nil
+}
+
+type poetryTable struct {
+	Dependencies map[string]any `toml:"dependencies"`
+}
+
+type pythonProject struct {
+	Project struct {
+		Dependencies         []string            `toml:"dependencies"`
+		OptionalDependencies map[string][]string `toml:"optional-dependencies"`
+	} `toml:"project"`
+	Groups map[string][]any `toml:"dependency-groups"`
+	Tool   struct {
+		UV struct {
+			Dev []string `toml:"dev-dependencies"`
+		} `toml:"uv"`
+		Poetry struct {
+			poetryTable
+			Dev   map[string]any         `toml:"dev-dependencies"`
+			Group map[string]poetryTable `toml:"group"`
+		} `toml:"poetry"`
+		PDM struct {
+			Dev map[string][]string `toml:"dev-dependencies"`
+		} `toml:"pdm"`
+	} `toml:"tool"`
+}
+
+func (p *pythonProject) declaresRuntime() bool {
+	matches := pythonRuntimeRequirement.MatchString
+	if slices.ContainsFunc(p.Project.Dependencies, matches) || slices.ContainsFunc(p.Tool.UV.Dev, matches) {
+		return true
+	}
+	for _, entries := range p.Groups {
 		for _, entry := range entries {
-			if requirement, ok := entry.(string); ok {
-				note(requirement)
+			if requirement, ok := entry.(string); ok && matches(requirement) {
+				return true
 			}
 		}
 	}
-	for _, optional := range project.Project.OptionalDependencies {
-		note(optional...)
+	for _, optional := range p.Project.OptionalDependencies {
+		if slices.ContainsFunc(optional, matches) {
+			return true
+		}
 	}
-	for _, dev := range project.Tool.PDM.Dev {
-		note(dev...)
+	for _, dev := range p.Tool.PDM.Dev {
+		if slices.ContainsFunc(dev, matches) {
+			return true
+		}
 	}
-	note(slices.Collect(maps.Keys(project.Tool.Poetry.Dependencies))...)
-	note(slices.Collect(maps.Keys(project.Tool.Poetry.Dev))...)
-	for _, group := range project.Tool.Poetry.Group {
-		note(slices.Collect(maps.Keys(group.Dependencies))...)
+	if poetryDeclaresRuntime(p.Tool.Poetry.Dependencies) || poetryDeclaresRuntime(p.Tool.Poetry.Dev) {
+		return true
 	}
-	return declared, nil
+	for _, group := range p.Tool.Poetry.Group {
+		if poetryDeclaresRuntime(group.Dependencies) {
+			return true
+		}
+	}
+	return false
+}
+
+func poetryDeclaresRuntime(dependencies map[string]any) bool {
+	for name := range dependencies {
+		if pythonRuntimeRequirement.MatchString(name) {
+			return true
+		}
+	}
+	return false
 }
