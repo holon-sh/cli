@@ -54,8 +54,9 @@ func slotDirectory(dir, target string) string {
 }
 
 const (
-	slashBanner = "// " + mcpcontract.Marker + " app="
-	hashBanner  = "# " + mcpcontract.Marker + " app="
+	slashBanner        = "// " + mcpcontract.Marker + " app="
+	hashBanner         = "# " + mcpcontract.Marker + " app="
+	slotReadBufferSize = 32 * 1024
 )
 
 func scanSlotFile(reader *bufio.Reader, content []byte, unchanged bool) (marked, matches bool) {
@@ -63,7 +64,6 @@ func scanSlotFile(reader *bufio.Reader, content []byte, unchanged bool) (marked,
 	if !bytes.HasPrefix(chunk, []byte(slashBanner)) && !bytes.HasPrefix(chunk, []byte(hashBanner)) {
 		return false, false
 	}
-	// Ownership requires a successful read through EOF, even after the contents differ.
 	for {
 		if unchanged {
 			content, unchanged = bytes.CutPrefix(content, chunk)
@@ -77,7 +77,6 @@ func scanSlotFile(reader *bufio.Reader, content []byte, unchanged bool) (marked,
 	}
 }
 
-// scanSlot checks ownership and compares a slot's contents in the same pass.
 func scanSlot(directory string, files map[string][]byte) (generated, unchanged bool, err error) {
 	entries, err := os.ReadDir(directory)
 	if err == nil {
@@ -86,7 +85,7 @@ func scanSlot(directory string, files map[string][]byte) (generated, unchanged b
 		if len(entries) == 0 {
 			return false, unchanged, nil
 		}
-		reader := bufio.NewReaderSize(nil, 32*1024)
+		reader := bufio.NewReaderSize(nil, slotReadBufferSize)
 		unowned := slices.ContainsFunc(entries, func(entry os.DirEntry) bool {
 			if !entry.Type().IsRegular() {
 				return true
@@ -116,7 +115,6 @@ func generatedSlot(dir, target string) bool {
 	return generated
 }
 
-// Only real directories can lead to a writable slot, and Python's holon must stay a namespace package.
 func validateSlot(dir, target string, files map[string][]byte) (bool, error) {
 	if target == TargetPy {
 		for _, name := range []string{"holon.py", filepath.Join("holon", "__init__.py")} {
