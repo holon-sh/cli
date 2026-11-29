@@ -15,10 +15,6 @@ import (
 var version = "dev"
 
 func main() {
-	os.Exit(run())
-}
-
-func run() int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	command := cli.NewCommand(version, installation.ClientConfig{Output: os.Stderr}.AppToken)
@@ -32,7 +28,6 @@ func run() int {
 	err := command.ExecuteContext(ctx)
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "holon: %s\n", err)
-		return 1
+		os.Exit(1)
 	}
-	return 0
 }
