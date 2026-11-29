@@ -50,7 +50,7 @@ type declaration struct {
 	// definition is the name of the definition or title it is declared from, if any.
 	definition string
 	// Once shared, label names the type by its contents within its binding's inputs or outputs, and
-	// key spells them.
+	// key spells them for declarations with the same label.
 	label, key string
 	name       string // Assigned by nameDeclarations.
 }
@@ -85,6 +85,7 @@ type typ struct {
 	extra      extra            // kindTuple rest, kindObject additional properties
 	items      []typ            // kindArray item, kindTuple prefix, kindUnion, kindIntersection
 	ref        *declaration     // kindDeclared
+	structure  int              // Acyclic type ID during sharing.
 }
 
 type extraKind uint8
@@ -97,8 +98,8 @@ const (
 )
 
 type extra struct {
-	kind      extraKind
 	value     *typ // extraOpen
+	kind      extraKind
 	recursive bool // extraOpen: value mentions a recursive type
 }
 

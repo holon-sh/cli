@@ -2,9 +2,9 @@ package mcptype
 
 import (
 	"context"
-	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -49,8 +49,20 @@ func parseCatalog(ctx context.Context, entries map[string]contractTool, files bo
 // shapes have in common and declares accepts, and each recursive type, once however many shapes
 // mention it. Every other type stays where it is used.
 func share(shapes []*shape, declares func(typ) bool) {
-	s := &sharing{shapes: shapes, declares: declares, types: map[string]*sharedType{}, keys: map[*declaration]string{}}
+	s := &sharing{
+		shapes: shapes, declares: declares, types: map[typeKey]*sharedType{},
+		keys: map[*declaration]typeKey{}, labels: map[string]*sharedType{},
+	}
+	index := structureIndex{ids: map[string]int{}}
 	for i, shape := range shapes {
+		index.add(&shape.value)
+		for _, ref := range shape.declared {
+			index.add(&ref.value)
+		}
+		for name, value := range shape.named {
+			index.add(&value)
+			shape.named[name] = value
+		}
 		s.current = i
 		s.count(shape.value, false)
 		for _, name := range sortedKeys(shape.named) {
@@ -79,9 +91,10 @@ func share(shapes []*shape, declares func(typ) bool) {
 type sharing struct {
 	shapes   []*shape
 	declares func(typ) bool
-	current  int                    // The shape being counted.
-	types    map[string]*sharedType // By structure.
-	keys     map[*declaration]string
+	current  int // The shape being counted.
+	types    map[typeKey]*sharedType
+	keys     map[*declaration]typeKey
+	labels   map[string]*sharedType // First attached declaration with each label.
 }
 
 // sharedType is a recursive or named type, or an object that might be shared.
@@ -115,7 +128,7 @@ func (s *sharing) count(value typ, named bool) {
 			return
 		}
 		value = value.ref.value
-	} else if candidate(value) && !s.mention(s.key(value), value, value.definition, false, named) {
+	} else if candidate(value) && !s.mention(keyOf(value), value, value.definition, false, named) {
 		return
 	}
 	for _, item := range value.items {
@@ -130,14 +143,14 @@ func (s *sharing) count(value typ, named bool) {
 }
 
 // mention records a use of the type with key and reports whether it is the first.
-func (s *sharing) mention(key string, source typ, definition string, cyclic, named bool) bool {
+func (s *sharing) mention(key typeKey, source typ, definition string, cyclic, named bool) bool {
 	shared, seen := s.types[key]
 	if !seen {
 		label := definition
 		if label == "" {
 			label = structuralLabel(source)
 		}
-		shared = &sharedType{declaration: &declaration{cyclic: cyclic, definition: definition, label: label, key: key}, source: source, shape: s.current}
+		shared = &sharedType{declaration: &declaration{cyclic: cyclic, definition: definition, label: label, key: key.spelling}, source: source, shape: s.current}
 		s.types[key] = shared
 	}
 	shared.several = shared.several || shared.shape != s.current
@@ -176,7 +189,7 @@ func (s *sharing) rewrite(value typ) typ {
 		return s.reference(s.types[s.recursiveKey(value.ref)])
 	}
 	if candidate(value) {
-		if shared := s.types[s.key(value)]; shared.declared() && (value.definition != "" || s.declares(value)) {
+		if shared := s.types[keyOf(value)]; shared.declared() && (value.definition != "" || s.declares(value)) {
 			return s.reference(shared)
 		}
 	}
@@ -184,7 +197,7 @@ func (s *sharing) rewrite(value typ) typ {
 }
 
 func (s *sharing) rewriteWithin(value typ) typ {
-	value.definition = ""
+	value.definition, value.structure = "", 0
 	value.items = slices.Clone(value.items)
 	for i, item := range value.items {
 		value.items[i] = s.rewrite(item)
@@ -207,6 +220,17 @@ func (s *sharing) attach(shared *sharedType) {
 		shared.attached = true
 		shape := s.shapes[shared.shape]
 		shape.declared = append(shape.declared, shared.declaration)
+		// Only declarations with the same label need spelling to break the tie.
+		label := shared.declaration.label
+		if first := s.labels[label]; first != nil {
+			for _, tied := range [2]*sharedType{first, shared} {
+				if tied.declaration.key == "" {
+					tied.declaration.key = spelling(tied.source)
+				}
+			}
+		} else {
+			s.labels[label] = shared
+		}
 	}
 }
 
@@ -219,56 +243,129 @@ func (s *sharing) reference(shared *sharedType) typ {
 	return typ{kind: kindDeclared, ref: shared.declaration}
 }
 
-func (s *sharing) recursiveKey(ref *declaration) string {
+func (s *sharing) recursiveKey(ref *declaration) typeKey {
 	key, ok := s.keys[ref]
 	if !ok {
-		key = s.key(typ{kind: kindDeclared, ref: ref})
+		key = keyOf(typ{kind: kindDeclared, ref: ref})
 		s.keys[ref] = key
 	}
 	return key
 }
 
-// key spells value so that types spelled alike are equal.
-func (s *sharing) key(value typ) string {
-	var out strings.Builder
-	spell(&out, value, map[*declaration]int{})
-	return out.String()
+// typeKey compares acyclic types by their interned structure, and types that reach a recursive
+// declaration by a spelling that accounts for declaration identity throughout the graph.
+type typeKey struct {
+	structure int
+	spelling  string
 }
 
-// spell writes value with the names its definitions and titles give it, so that types named apart
-// stay apart. A recursive type is spelled out where it is first reached and numbered after that,
-// which spells equal types alike since everything is visited in order.
-func spell(out *strings.Builder, value typ, seen map[*declaration]int) {
-	fmt.Fprintf(out, "(%d%s", value.kind, quoted(value.definition))
-	defer out.WriteByte(')')
+func keyOf(value typ) typeKey {
+	if value.structure != 0 {
+		return typeKey{structure: value.structure}
+	}
+	return typeKey{spelling: spelling(value)}
+}
+
+type structureIndex struct {
+	ids     map[string]int
+	speller typeSpeller
+}
+
+// add interns a node using its local spelling and the IDs of its children. A zero ID means the
+// type reaches a recursive declaration. Its identity depends on the whole graph at the point of use.
+func (index *structureIndex) add(value *typ) {
+	if value.kind == kindDeclared {
+		return
+	}
+	acyclic := true
+	for i := range value.items {
+		item := &value.items[i]
+		index.add(item)
+		acyclic = acyclic && item.structure != 0
+	}
+	for name, member := range value.fields {
+		index.add(&member.value)
+		value.fields[name] = member
+		acyclic = acyclic && member.value.structure != 0
+	}
+	if value.extra.value != nil {
+		index.add(value.extra.value)
+		acyclic = acyclic && value.extra.value.structure != 0
+	}
+	if !acyclic {
+		return
+	}
+	index.speller.out = index.speller.out[:0]
+	index.speller.write(*value)
+	out := index.speller.out
+	id, ok := index.ids[string(out)]
+	if !ok {
+		id = len(index.ids) + 1
+		index.ids[string(out)] = id
+	}
+	value.structure = id
+}
+
+func spelling(value typ) string {
+	speller := typeSpeller{seen: map[*declaration]int{}}
+	speller.write(value)
+	return string(speller.out)
+}
+
+type typeSpeller struct {
+	out  []byte
+	seen map[*declaration]int // When nil, spell children by interned ID.
+}
+
+func (s *typeSpeller) child(value typ) {
+	if s.seen != nil {
+		s.write(value)
+		return
+	}
+	s.out = append(s.out, '(')
+	s.out = strconv.AppendInt(s.out, int64(value.structure), 10)
+	s.out = append(s.out, ')')
+}
+
+// write includes definition names and titles. A recursive declaration is spelled out on its first
+// visit and numbered thereafter, preserving the identity of repeated references.
+func (s *typeSpeller) write(value typ) {
+	s.out = append(s.out, '(')
+	s.out = strconv.AppendInt(s.out, int64(value.kind), 10)
+	s.out = append(s.out, encode(value.definition)...)
 	switch value.kind {
 	case kindDeclared:
-		if number, ok := seen[value.ref]; ok {
-			fmt.Fprintf(out, "#%d", number)
+		if number, ok := s.seen[value.ref]; ok {
+			s.out = append(s.out, '#')
+			s.out = strconv.AppendInt(s.out, int64(number), 10)
+			s.out = append(s.out, ')')
 			return
 		}
-		seen[value.ref] = len(seen)
-		out.WriteString(quoted(value.ref.definition))
-		spell(out, value.ref.value, seen)
+		s.seen[value.ref] = len(s.seen)
+		s.out = append(s.out, encode(value.ref.definition)...)
+		s.child(value.ref.value)
 	case kindLiteral:
-		out.Write(encode(value.literal))
+		s.out = append(s.out, encode(value.literal)...)
 	case kindTuple:
-		fmt.Fprintf(out, "%d", value.min)
+		s.out = strconv.AppendInt(s.out, int64(value.min), 10)
 	}
 	for _, item := range value.items {
-		spell(out, item, seen)
+		s.child(item)
 	}
 	for _, name := range sortedKeys(value.fields) {
 		member := value.fields[name]
-		fmt.Fprintf(out, "%s%t", quoted(name), member.required)
-		spell(out, member.value, seen)
+		s.out = append(s.out, encode(name)...)
+		s.out = strconv.AppendBool(s.out, member.required)
+		s.child(member.value)
 	}
 	if value.kind == kindTuple || value.kind == kindObject {
-		fmt.Fprintf(out, "%d%t", value.extra.kind, value.extra.recursive)
+		s.out = strconv.AppendInt(s.out, int64(value.extra.kind), 10)
+		s.out = strconv.AppendBool(s.out, value.extra.recursive)
 		if value.extra.value != nil {
-			spell(out, *value.extra.value, seen)
+			s.child(*value.extra.value)
 		}
 	}
+	s.out = append(s.out, ')')
 }
 
 func compileCatalogs(ctx context.Context, request generateRequest, entries func(contract) map[string]contractTool, files bool) (map[string]catalog, error) {
