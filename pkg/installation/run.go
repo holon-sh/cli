@@ -1,6 +1,7 @@
 package installation
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"context"
@@ -360,34 +361,67 @@ func runDeploy(ctx context.Context, selection []string, stdout io.Writer, config
 //
 // [git status porcelain v2]: https://git-scm.com/docs/git-status#_porcelain_format_version_2
 func sourceRevision(ctx context.Context, apps []manifestApp) (*protocol.Revision, error) {
-	var paths, checkouts []string
+	var checkout string
+	var paths []string
 	for _, app := range apps {
-		if app.Path != "" {
-			paths, checkouts = append(paths, app.Path), append(checkouts, typegen.CheckoutRoot(app.Path))
+		if app.Path == "" {
+			continue
 		}
+		root := typegen.CheckoutRoot(app.Path)
+		if root == "" || checkout != "" && root != checkout {
+			return nil, nil
+		}
+		checkout = root
+		paths = append(paths, app.Path)
 	}
-	slices.Sort(checkouts)
-	if checkouts = slices.Compact(checkouts); len(checkouts) != 1 || checkouts[0] == "" {
+	if checkout == "" {
 		return nil, nil
 	}
 	var stderr bytes.Buffer
-	command := exec.CommandContext(ctx, "git", slices.Concat([]string{"-C", checkouts[0], "status", "--porcelain=v2", "--branch", "--untracked-files=normal", "--"}, paths)...)
+	command := exec.CommandContext(ctx, "git", slices.Concat([]string{"-C", checkout, "status", "--porcelain=v2", "--branch", "--untracked-files=normal", "--"}, paths)...)
 	command.Stderr = &stderr
-	status, err := command.Output()
+	revision, err := gitStatusRevision(command)
 	if err != nil {
 		return nil, fmt.Errorf("git status: %w: %s", err, bytes.TrimSpace(stderr.Bytes()))
-	}
-	var revision protocol.Revision
-	for line := range strings.Lines(string(status)) {
-		if commit, ok := strings.CutPrefix(line, "# branch.oid "); ok {
-			revision.Commit = strings.TrimSpace(commit)
-		}
-		revision.Dirty = revision.Dirty || !strings.HasPrefix(line, "# ")
 	}
 	if revision.Commit == "(initial)" {
 		return nil, nil
 	}
 	return &revision, nil
+}
+
+func gitStatusRevision(command *exec.Cmd) (protocol.Revision, error) {
+	stdout, err := command.StdoutPipe()
+	if err != nil {
+		return protocol.Revision{}, err
+	}
+	if err := command.Start(); err != nil {
+		return protocol.Revision{}, err
+	}
+	const oidPrefix = "# branch.oid "
+	status := bufio.NewReader(stdout)
+	var revision protocol.Revision
+	for err == nil {
+		prefix, _ := status.Peek(len(oidPrefix))
+		if bytes.HasPrefix(prefix, []byte(oidPrefix)) {
+			var line string
+			line, err = status.ReadString('\n')
+			revision.Commit = strings.TrimSpace(line[len(oidPrefix):])
+		} else {
+			var line []byte
+			line, err = status.ReadSlice('\n')
+			revision.Dirty = revision.Dirty || len(line) != 0 && !bytes.HasPrefix(line, []byte("# "))
+			for err == bufio.ErrBufferFull {
+				_, err = status.ReadSlice('\n')
+			}
+		}
+	}
+	if err == io.EOF {
+		err = nil
+	} else {
+		_ = stdout.Close()
+	}
+	return revision, cmp.Or(command.Wait(), err)
 }
 
 func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.SessionResponse, output *progressOutput) (protocol.SessionResponse, error) {
