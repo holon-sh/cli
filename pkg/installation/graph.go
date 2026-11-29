@@ -29,17 +29,17 @@ func resolveManifestGraph(ctx context.Context, manifest manifestSpec, apps ...st
 	}
 	resolved := manifest
 	resolved.Apps = nil
-	resolvedNames := make(map[string]bool, len(apps))
+	resolvedFromRequirement := make(map[string]bool, len(apps))
 	requirements := map[string]mcpregistry.Requirement{}
-	added := map[string]mcpregistry.Requirement{}
 	for len(apps) > 0 {
 		name := apps[0]
 		apps = apps[1:]
-		if resolvedNames[name] {
+		if _, done := resolvedFromRequirement[name]; done {
 			continue
 		}
 		app, err := lookup.app(name)
-		if err != nil {
+		fromRequirement := err != nil
+		if fromRequirement {
 			source, required := requirements[name]
 			if !required {
 				return manifestSpec{}, err
@@ -47,10 +47,11 @@ func resolveManifestGraph(ctx context.Context, manifest manifestSpec, apps ...st
 			if _, runs := manifest.deployed[name]; runs || source == (mcpregistry.Requirement{}) {
 				continue
 			}
-			added[name] = source
-			app, err = manifestApp{Name: name, Registry: &protocol.RegistrySource{RegistryRef: source.RegistryRef}}, nil
+			app, err = manifestApp{Name: name}, nil
 			if source.URL != "" {
-				app = manifestApp{Name: name, Remote: &manifestRemote{URL: source.URL}}
+				app.Remote = &manifestRemote{URL: source.URL}
+			} else {
+				app.Registry = &protocol.RegistrySource{RegistryRef: source.RegistryRef}
 			}
 		}
 		access := cmp.Or(app.Access, manifest.access, manifest.deployed[name].Access)
@@ -79,26 +80,27 @@ func resolveManifestGraph(ctx context.Context, manifest manifestSpec, apps ...st
 		if err != nil {
 			return manifestSpec{}, fmt.Errorf("%s descriptor: %w", app.Name, err)
 		}
-		if app.resolved.descriptor != nil {
-			app.resolved.descriptor.Declare(&app.resolved.BuildRuntime)
+		if descriptor := app.resolved.descriptor; descriptor != nil {
+			descriptor.Declare(&app.resolved.BuildRuntime)
+			for name, source := range descriptor.Requires {
+				requirements[name] = cmp.Or(requirements[name], source)
+			}
 		}
 		if err := cmp.Or(resolveApp(&app), app.resolved.OAuth.Validate(app.resolved.Env), app.resolved.Egress.Validate(app.resolved.Env)); err != nil {
 			return manifestSpec{}, fmt.Errorf("%s: %w", name, err)
 		}
 		resolved.Apps = append(resolved.Apps, app)
-		resolvedNames[name] = true
-		for _, name := range app.resolved.Requires {
-			if requirements[name] == (mcpregistry.Requirement{}) {
-				requirements[name] = app.resolved.descriptor.Requires[name]
-			}
-		}
+		resolvedFromRequirement[name] = fromRequirement
 		apps = append(apps, app.resolved.Requires...)
 	}
 	slices.SortFunc(resolved.Apps, func(a, b manifestApp) int { return strings.Compare(a.Name, b.Name) })
 	for _, app := range resolved.Apps {
 		for _, name := range app.resolved.Requires {
+			if !resolvedFromRequirement[name] {
+				continue
+			}
 			source := app.resolved.descriptor.Requires[name]
-			if chosen, ok := added[name]; ok && source != chosen && source != (mcpregistry.Requirement{}) {
+			if source != (mcpregistry.Requirement{}) && source != requirements[name] {
 				return manifestSpec{}, fmt.Errorf("apps name different sources for %s; declare it in holon.yaml", name)
 			}
 		}
