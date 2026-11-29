@@ -187,8 +187,7 @@ func (e *pythonEmitter) render(value typ, name string) string {
 			if item.kind != kindObject {
 				return "_builtins.object"
 			}
-			for _, key := range sortedKeys(item.fields) {
-				member := item.fields[key]
+			for key, member := range item.fields {
 				if previous, ok := combined[key]; ok && !reflect.DeepEqual(previous, member) {
 					return "_builtins.object"
 				}

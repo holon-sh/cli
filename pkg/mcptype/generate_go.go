@@ -50,23 +50,18 @@ func generateGoPackage(request generateRequest, catalogs map[string]catalog) (ma
 		}
 		fmt.Fprintf(&source, "}}}\n\ntype _%[1]s struct {\n\t*_dependency\n\tPrepare _prepare%[1]s\n}\n\ntype _prepare%[1]s struct{}\n%[2]s", client, methods.String())
 	}
-	var imports []string
-	if hasTools {
-		imports = append(imports, "\t\"context\"\n")
-	}
 	text, types := source.String(), declarations.String()
 	if len(catalogs) > 0 {
-		imports = append(imports, fmt.Sprintf("\tholon %s\n", strconv.Quote(request.GoModule)))
-		text = "\ntype _dependency = holon.Dependency\n" + text
-	}
-	header := ""
-	if len(imports) > 0 {
-		header = fmt.Sprintf("\nimport (\n%s)\n", strings.Join(imports, "\n"))
+		imports := fmt.Sprintf("\tholon %s\n", strconv.Quote(request.GoModule))
+		if hasTools {
+			imports = "\t\"context\"\n\n" + imports
+		}
+		text = fmt.Sprintf("\nimport (\n%s)\n\ntype _dependency = holon.Dependency\n", imports) + text
 	}
 	if strings.Contains(types, "json.") {
 		types = "import \"encoding/json\"\n\n" + types
 	}
-	formatted, err := format.Source([]byte("package holon\n" + header + text))
+	formatted, err := format.Source([]byte("package holon\n" + text))
 	return map[string]string{
 		"types.go":   "package holon\n\n" + types,
 		"clients.go": string(formatted),
