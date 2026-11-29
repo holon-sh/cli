@@ -377,7 +377,7 @@ func Generate(ctx context.Context, consumers []Consumer, options Options) error 
 func (p *Prepared) Write(stdout io.Writer) error {
 	for _, c := range p.consumers {
 		for _, target := range c.Targets {
-			if err := validateSlot(c.Dir, target); err != nil {
+			if _, err := validateSlot(c.Dir, target, nil); err != nil {
 				return fmt.Errorf("%s: %w", c.Name, err)
 			}
 		}

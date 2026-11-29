@@ -53,12 +53,6 @@ func slotDirectory(dir, target string) string {
 	return filepath.Join(dir, filepath.FromSlash(slots[target]))
 }
 
-// slotEntries lists a slot's entries other than Python's bytecode cache.
-func slotEntries(directory string) ([]os.DirEntry, error) {
-	entries, err := os.ReadDir(directory)
-	return slices.DeleteFunc(entries, func(entry os.DirEntry) bool { return entry.Name() == "__pycache__" }), err
-}
-
 const (
 	slashBanner = "// " + mcpcontract.Marker + " app="
 	hashBanner  = "# " + mcpcontract.Marker + " app="
@@ -83,52 +77,47 @@ func scanSlotFile(reader *bufio.Reader, content []byte, unchanged bool) (marked,
 	}
 }
 
-func scanSlotEntries(directory string, entries []os.DirEntry, files map[string][]byte) (marked, unchanged bool) {
-	unchanged = len(entries) == len(files)
-	if len(entries) == 0 {
-		return true, unchanged
+// scanSlot checks ownership and compares a slot's contents in the same pass.
+func scanSlot(directory string, files map[string][]byte) (generated, unchanged bool, err error) {
+	entries, err := os.ReadDir(directory)
+	if err == nil {
+		entries = slices.DeleteFunc(entries, func(entry os.DirEntry) bool { return entry.Name() == "__pycache__" })
+		unchanged = len(entries) == len(files)
+		if len(entries) == 0 {
+			return false, unchanged, nil
+		}
+		reader := bufio.NewReaderSize(nil, 32*1024)
+		unowned := slices.ContainsFunc(entries, func(entry os.DirEntry) bool {
+			if !entry.Type().IsRegular() {
+				return true
+			}
+			file, err := os.Open(filepath.Join(directory, entry.Name()))
+			if err != nil {
+				return true
+			}
+			defer file.Close()
+			reader.Reset(file)
+			content, exists := files[entry.Name()]
+			var marked bool
+			marked, unchanged = scanSlotFile(reader, content, unchanged && exists)
+			return !marked
+		})
+		if !unowned {
+			return true, unchanged, nil
+		}
 	}
-	reader := bufio.NewReaderSize(nil, 32*1024)
-	for _, entry := range entries {
-		if !entry.Type().IsRegular() {
-			return false, false
-		}
-		name := entry.Name()
-		file, err := os.Open(filepath.Join(directory, name))
-		if err != nil {
-			return false, false
-		}
-		reader.Reset(file)
-		content, ok := files[name]
-		marked, unchanged = scanSlotFile(reader, content, unchanged && ok)
-		_ = file.Close()
-		if !marked {
-			return false, false
-		}
-	}
-	return true, unchanged
+	return false, false, fmt.Errorf("refusing to overwrite unmarked %s", directory)
 }
 
 // generatedSlot reports whether the project at dir holds a target's generated clients: regular files
 // that each carry the generated banner.
 func generatedSlot(dir, target string) bool {
-	directory := slotDirectory(dir, target)
-	entries, err := slotEntries(directory)
-	if err != nil || len(entries) == 0 {
-		return false
-	}
-	marked, _ := scanSlotEntries(directory, entries, nil)
-	return marked
+	generated, _, _ := scanSlot(slotDirectory(dir, target), nil)
+	return generated
 }
 
-func validateSlot(dir, target string) error {
-	_, err := matchSlot(dir, target, nil)
-	return err
-}
-
-// matchSlot checks ownership and compares a slot's contents in the same pass.
 // Only real directories can lead to a writable slot, and Python's holon must stay a namespace package.
-func matchSlot(dir, target string, files map[string][]byte) (bool, error) {
+func validateSlot(dir, target string, files map[string][]byte) (bool, error) {
 	if target == TargetPy {
 		for _, name := range []string{"holon.py", filepath.Join("holon", "__init__.py")} {
 			if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
@@ -152,18 +141,12 @@ func matchSlot(dir, target string, files map[string][]byte) (bool, error) {
 			return false, fmt.Errorf("refusing to write generated clients through %s, which is not a directory", path)
 		}
 	}
-	entries, err := slotEntries(path)
-	if err == nil {
-		marked, unchanged := scanSlotEntries(path, entries, files)
-		if marked {
-			return unchanged, nil
-		}
-	}
-	return false, fmt.Errorf("refusing to overwrite unmarked %s", path)
+	_, unchanged, err := scanSlot(path, files)
+	return unchanged, err
 }
 
 func writeSlot(dir, target string, files map[string][]byte) error {
-	if unchanged, err := matchSlot(dir, target, files); err != nil || unchanged {
+	if unchanged, err := validateSlot(dir, target, files); err != nil || unchanged {
 		return err
 	}
 	directory := slotDirectory(dir, target)
