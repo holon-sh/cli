@@ -51,12 +51,12 @@ var shared = []string{"package.json", ".gitignore", "tsconfig.json", "pyproject.
 // Detect reports whether dir holds a project, and the languages an app there can be written in: any
 // into an empty or absent directory, and otherwise the languages whose manifests dir has.
 func Detect(dir string) (languages []string, existing bool, err error) {
-	hasEntries, err := hasDirectoryEntries(dir)
-	if errors.Is(err, fs.ErrNotExist) || err == nil && !hasEntries {
-		return Languages, false, nil
-	}
+	hasEntries, err := projectExists(dir)
 	if err != nil {
 		return nil, false, err
+	}
+	if !hasEntries {
+		return Languages, false, nil
 	}
 	for _, language := range Languages {
 		if isFile(filepath.Join(dir, typegen.Manifests[language])) {
@@ -66,10 +66,18 @@ func Detect(dir string) (languages []string, existing bool, err error) {
 	return languages, true, nil
 }
 
+func projectExists(dir string) (bool, error) {
+	hasEntries, err := hasDirectoryEntries(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return hasEntries, err
+}
+
 // Check reports why the app cannot be written: in an existing project, a file the app adds that is
 // already there, another server entry, or a project Holon would not run the server of.
 func (p Project) Check() error {
-	_, existing, err := Detect(p.Dir)
+	existing, err := projectExists(p.Dir)
 	if err != nil || !existing {
 		return err
 	}
