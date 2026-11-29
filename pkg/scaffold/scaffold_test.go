@@ -19,7 +19,7 @@ func TestCheckRefusesToOverwrite(t *testing.T) {
 			if _, _, _, err := project.Write(); err != nil {
 				t.Fatal(err)
 			}
-			if err := project.Check(); err == nil || !strings.Contains(err.Error(), "orders already has") {
+			if err := project.Check(); err == nil || !strings.Contains(err.Error(), "orders already has server."+language) || !strings.Contains(err.Error(), ", ui, vite.config.ts; create") {
 				t.Errorf("Check after Write = %v, want the files it would overwrite", err)
 			}
 		})
