@@ -1,6 +1,7 @@
 package installation
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -52,15 +53,22 @@ func newLogsCommand(config *commandConfig) *cobra.Command {
 			if err := manager.Call(cmd.Context(), ControlPlane(input.Session), protocol.ToolGetLogs, input, &logs); err != nil {
 				return err
 			}
-			var lines strings.Builder
+			out := cmd.OutOrStdout()
+			if len(logs.Records) == 0 {
+				_, err := io.WriteString(out, "")
+				return err
+			}
+			var lines bufio.Writer
+			lines.Reset(out)
 			for _, r := range logs.Records {
 				if at, err := time.Parse(time.RFC3339Nano, r.Time); err == nil {
 					r.Time = logTime(at)
 				}
-				lines.WriteString(r.Line())
+				if _, err := lines.WriteString(r.Line()); err != nil {
+					return err
+				}
 			}
-			_, err = io.WriteString(cmd.OutOrStdout(), lines.String())
-			return err
+			return lines.Flush()
 		})
 	cmd.Flags().StringVar(&since, "since", "", "Start this duration ago or at this RFC 3339 time (default 15m)")
 	cmd.Flags().BoolVarP(&follow, "follow", "f", false, "Keep showing logs as they arrive")
