@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -123,7 +122,7 @@ func (o *progressOutput) show(name, message string, state progressState) {
 		o.started[name] = o.clock.Now()
 	}
 	o.statuses[name] = status
-	o.publish(ansi.SetProgramStatus(status), name, message)
+	o.publish(status, ansi.SetProgramStatus(status), name, message)
 }
 
 // problem shows err on the named row, or removes the row when err is nil. A task that never failed stays silent;
@@ -142,20 +141,18 @@ func (o *progressOutput) problem(name string, err error) {
 		return
 	}
 	delete(o.statuses, name)
-	o.publish(ansi.ClearProgramStatusID(progressStatusID(name)), name, "ok")
+	o.publish(progressRemove(name), ansi.ClearProgramStatusID(progressStatusID(name)), name, "ok")
 }
 
-// publish renders a status change: the rows and an OSC report on a terminal, or one line of plain output.
-func (o *progressOutput) publish(report, name, message string) {
+// publish sends a row change and an OSC report on a terminal, or prints one line of plain output.
+func (o *progressOutput) publish(change tea.Msg, report, name, message string) {
 	if o.program == nil {
 		if message != "" {
 			_, _ = fmt.Fprintln(o.writer, strings.TrimSpace(name+" "+message))
 		}
 		return
 	}
-	o.program.Send(slices.SortedFunc(maps.Values(o.statuses), func(a, b tea.ProgramStatus) int {
-		return strings.Compare(a.Title, b.Title)
-	}))
+	o.program.Send(change)
 	o.program.Send(tea.RawMsg{Msg: report})
 }
 
@@ -167,6 +164,8 @@ func progressStatusID(title string) string {
 }
 
 type progressPreview string
+type progressRemove string
+type progressFinished tea.ProgramStatus
 
 func (o *progressOutput) endpoints(
 	stdout io.Writer, heading string, manager *Client, name string, apps []manifestApp, provisional bool,
@@ -202,7 +201,6 @@ func (o *progressOutput) finish(err error, message string) error {
 			_, _ = o.Write([]byte(o.preview))
 			o.program.Send(progressPreview(""))
 		}
-		o.mu.Unlock()
 		state := progressDone
 		if err != nil {
 			state, message = progressError, err.Error()
@@ -210,16 +208,11 @@ func (o *progressOutput) finish(err error, message string) error {
 				state, message = progressIdle, "Canceled"
 			}
 		}
-		delete(o.statuses, "")
-		for name, item := range o.statuses {
-			if item.State == progressWorking {
-				item.State, item.Message = progressIdle, "not updated"
-				o.statuses[name] = item
-			}
-		}
+		status := tea.ProgramStatus{App: "holon", ID: progressStatusID(""), Message: message, State: state}
 		o.program.Send(tea.RawMsg{Msg: ansi.ClearProgramStatusID(progressItemsID)})
-		o.headline(message, state)
+		o.publish(progressFinished(status), ansi.SetProgramStatus(status), "", message)
 		o.program.Send(tea.Quit())
+		o.mu.Unlock()
 	}
 	return o.renderer.Wait()
 }
@@ -243,39 +236,69 @@ func (o *progressOutput) measure(name, phase string) func() {
 
 type progressModel struct {
 	preview string
-	items   []tea.ProgramStatus
-	status  tea.ProgramStatus
+	rows    []tea.ProgramStatus // Title order, including the headline with an empty title.
 	spinner spinner.Model
 }
 
-func newProgressModel() progressModel {
-	return progressModel{spinner: spinner.New(spinner.WithSpinner(spinner.MiniDot))}
+func newProgressModel() *progressModel {
+	return &progressModel{
+		rows:    []tea.ProgramStatus{{}},
+		spinner: spinner.New(spinner.WithSpinner(spinner.MiniDot)),
+	}
 }
 
-func (m progressModel) Init() tea.Cmd { return nil }
+func (m *progressModel) Init() tea.Cmd { return nil }
 
-func (m progressModel) Update(message tea.Msg) (tea.Model, tea.Cmd) {
-	if preview, ok := message.(progressPreview); ok {
-		m.preview = string(preview)
+func (m *progressModel) Update(message tea.Msg) (tea.Model, tea.Cmd) {
+	switch change := message.(type) {
+	case progressPreview:
+		m.preview = string(change)
 		return m, nil
+	case tea.ProgramStatus:
+		m.setRow(change)
+	case progressRemove:
+		if index, found := m.findRow(string(change)); found {
+			m.rows = slices.Delete(m.rows, index, index+1)
+		}
+	case progressFinished:
+		m.setRow(tea.ProgramStatus(change))
+		for i := 1; i < len(m.rows); i++ {
+			row := &m.rows[i]
+			if row.State == progressWorking {
+				row.State, row.Message = progressIdle, "not updated"
+			}
+		}
+	default:
+		var command tea.Cmd
+		m.spinner, command = m.spinner.Update(message)
+		if command != nil && !m.working() {
+			command = nil
+		}
+		return m, command
 	}
-	if statuses, ok := message.([]tea.ProgramStatus); ok {
-		m.status, m.items = statuses[0], statuses[1:]
-		return m, m.spinner.Tick
-	}
-	var command tea.Cmd
-	m.spinner, command = m.spinner.Update(message)
-	if !m.working() {
-		command = nil
-	}
-	return m, command
+	return m, m.spinner.Tick
 }
 
-func (m progressModel) working() bool {
-	return m.status.State == progressWorking || slices.ContainsFunc(m.items, func(s tea.ProgramStatus) bool { return s.State == progressWorking })
+func (m *progressModel) findRow(title string) (int, bool) {
+	return slices.BinarySearchFunc(m.rows, title, func(row tea.ProgramStatus, title string) int {
+		return strings.Compare(row.Title, title)
+	})
 }
 
-func (m progressModel) indicator(state progressState) string {
+func (m *progressModel) setRow(status tea.ProgramStatus) {
+	index, found := m.findRow(status.Title)
+	if found {
+		m.rows[index] = status
+	} else {
+		m.rows = slices.Insert(m.rows, index, status)
+	}
+}
+
+func (m *progressModel) working() bool {
+	return slices.ContainsFunc(m.rows, func(s tea.ProgramStatus) bool { return s.State == progressWorking })
+}
+
+func (m *progressModel) indicator(state progressState) string {
 	switch state {
 	case progressWorking:
 		return m.spinner.View()
@@ -288,14 +311,18 @@ func (m progressModel) indicator(state progressState) string {
 	}
 }
 
-func (m progressModel) View() tea.View {
+func (m *progressModel) View() tea.View {
+	if len(m.rows) == 0 {
+		return tea.NewView(m.preview)
+	}
 	var content strings.Builder
 	content.WriteString(m.preview)
-	for _, item := range m.items {
+	for _, item := range m.rows[1:] {
 		_, _ = fmt.Fprintf(&content, "  %s %s  %s\n", m.indicator(item.State), item.Title, item.Message)
 	}
-	if m.status.Message != "" {
-		_, _ = fmt.Fprintf(&content, "%s %s", m.indicator(m.status.State), m.status.Message)
+	headline := m.rows[0]
+	if headline.Message != "" {
+		_, _ = fmt.Fprintf(&content, "%s %s", m.indicator(headline.State), headline.Message)
 	}
 	return tea.NewView(content.String())
 }
