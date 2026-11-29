@@ -23,28 +23,38 @@ type RunConfig struct {
 // SelectPackage returns the one OCI, npm or PyPI package in d that matches selection,
 // whose empty fields match any package.
 func SelectPackage(d *Descriptor, selection protocol.PackageSelection) (Package, error) {
-	var matches []Package
-	for _, pkg := range d.Packages {
-		if slices.Contains([]string{"oci", "npm", "pypi"}, pkg.RegistryType) && (selection.RegistryType == "" || selection.RegistryType == pkg.RegistryType) &&
-			(selection.Identifier == "" || selection.Identifier == pkg.Identifier) {
-			matches = append(matches, pkg)
+	var match *Package
+	for i := range d.Packages {
+		pkg := &d.Packages[i]
+		if !slices.Contains([]string{"oci", "npm", "pypi"}, pkg.RegistryType) ||
+			selection.RegistryType != "" && selection.RegistryType != pkg.RegistryType ||
+			selection.Identifier != "" && selection.Identifier != pkg.Identifier {
+			continue
 		}
+		if match != nil {
+			return Package{}, errors.New("ambiguous package; select one with registry.package and its published identifier")
+		}
+		match = pkg
 	}
+	if match != nil {
+		return *match, nil
+	}
+
 	var remotes []string
+	seen := map[string]bool{}
 	for _, remote := range d.Remotes {
-		if _, err := protocol.RemoteURL(remote.URL); err == nil && remote.Type == "streamable-http" && !slices.Contains(remotes, remote.URL) {
+		if remote.Type != "streamable-http" || seen[remote.URL] {
+			continue
+		}
+		if _, err := protocol.RemoteURL(remote.URL); err == nil {
+			seen[remote.URL] = true
 			remotes = append(remotes, remote.URL)
 		}
 	}
-	switch {
-	case len(matches) > 1:
-		return Package{}, errors.New("ambiguous package; select one with registry.package and its published identifier")
-	case len(matches) == 0 && len(remotes) != 0:
+	if len(remotes) != 0 {
 		return Package{}, fmt.Errorf("server publishes no matching OCI, npm or PyPI package; for its remote endpoint, declare the app with remote.url %s", strings.Join(remotes, " or "))
-	case len(matches) == 0:
-		return Package{}, errors.New("server publishes no matching OCI, npm or PyPI package")
 	}
-	return matches[0], nil
+	return Package{}, errors.New("server publishes no matching OCI, npm or PyPI package")
 }
 
 func (p Package) environmentInputs() (map[string]protocol.Input, map[string]string, error) {
