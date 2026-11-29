@@ -18,33 +18,40 @@ import (
 )
 
 func resolveManifestGraph(ctx context.Context, manifest manifestSpec, apps ...string) (manifestSpec, error) {
+	lookup := manifest.appLookup()
 	if len(apps) == 0 {
-		for _, app := range slices.Concat(manifest.Apps, manifest.sources) {
-			apps = append(apps, app.Name)
+		apps = make([]string, 0, len(manifest.Apps)+len(manifest.sources))
+		for _, declared := range [][]manifestApp{manifest.Apps, manifest.sources} {
+			for _, app := range declared {
+				apps = append(apps, app.Name)
+			}
 		}
 	}
 	resolved := manifest
 	resolved.Apps = nil
-	added := map[string]mcpregistry.Requirement{}
+	resolvedFromRequirement := make(map[string]bool, len(apps))
+	requirements := map[string]mcpregistry.Requirement{}
 	for len(apps) > 0 {
 		name := apps[0]
 		apps = apps[1:]
-		if slices.ContainsFunc(resolved.Apps, func(app manifestApp) bool { return app.Name == name }) {
+		if _, done := resolvedFromRequirement[name]; done {
 			continue
 		}
-		app, err := manifest.app(name)
-		if err != nil {
-			source, required := resolved.requirement(name)
+		app, err := lookup.app(name)
+		fromRequirement := err != nil
+		if fromRequirement {
+			source, required := requirements[name]
 			if !required {
 				return manifestSpec{}, err
 			}
 			if _, runs := manifest.deployed[name]; runs || source == (mcpregistry.Requirement{}) {
 				continue
 			}
-			added[name] = source
-			app, err = manifestApp{Name: name, Registry: &protocol.RegistrySource{RegistryRef: source.RegistryRef}}, nil
+			app, err = manifestApp{Name: name}, nil
 			if source.URL != "" {
-				app = manifestApp{Name: name, Remote: &manifestRemote{URL: source.URL}}
+				app.Remote = &manifestRemote{URL: source.URL}
+			} else {
+				app.Registry = &protocol.RegistrySource{RegistryRef: source.RegistryRef}
 			}
 		}
 		access := cmp.Or(app.Access, manifest.access, manifest.deployed[name].Access)
@@ -73,20 +80,27 @@ func resolveManifestGraph(ctx context.Context, manifest manifestSpec, apps ...st
 		if err != nil {
 			return manifestSpec{}, fmt.Errorf("%s descriptor: %w", app.Name, err)
 		}
-		if app.resolved.descriptor != nil {
-			app.resolved.descriptor.Declare(&app.resolved.BuildRuntime)
+		if descriptor := app.resolved.descriptor; descriptor != nil {
+			descriptor.Declare(&app.resolved.BuildRuntime)
+			for name, source := range descriptor.Requires {
+				requirements[name] = cmp.Or(requirements[name], source)
+			}
 		}
 		if err := cmp.Or(resolveApp(&app), app.resolved.OAuth.Validate(app.resolved.Env), app.resolved.Egress.Validate(app.resolved.Env)); err != nil {
 			return manifestSpec{}, fmt.Errorf("%s: %w", name, err)
 		}
 		resolved.Apps = append(resolved.Apps, app)
+		resolvedFromRequirement[name] = fromRequirement
 		apps = append(apps, app.resolved.Requires...)
 	}
 	slices.SortFunc(resolved.Apps, func(a, b manifestApp) int { return strings.Compare(a.Name, b.Name) })
 	for _, app := range resolved.Apps {
 		for _, name := range app.resolved.Requires {
+			if !resolvedFromRequirement[name] {
+				continue
+			}
 			source := app.resolved.descriptor.Requires[name]
-			if chosen, ok := added[name]; ok && source != chosen && source != (mcpregistry.Requirement{}) {
+			if source != (mcpregistry.Requirement{}) && source != requirements[name] {
 				return manifestSpec{}, fmt.Errorf("apps name different sources for %s; declare it in holon.yaml", name)
 			}
 		}
@@ -105,26 +119,20 @@ func resolveManifestGraph(ctx context.Context, manifest manifestSpec, apps ...st
 }
 
 func (p manifestSpec) installed() []string {
+	seen := make(map[string]bool, len(p.Apps))
+	for _, app := range p.Apps {
+		seen[app.Name] = true
+	}
 	var names []string
 	for _, app := range p.Apps {
 		for _, name := range app.resolved.Requires {
-			if !slices.Contains(names, name) && !slices.ContainsFunc(p.Apps, func(declared manifestApp) bool { return declared.Name == name }) {
+			if !seen[name] {
 				names = append(names, name)
+				seen[name] = true
 			}
 		}
 	}
 	return names
-}
-
-func (p manifestSpec) requirement(name string) (mcpregistry.Requirement, bool) {
-	var source mcpregistry.Requirement
-	required := false
-	for _, app := range p.Apps {
-		if slices.Contains(app.resolved.Requires, name) {
-			source, required = cmp.Or(source, app.resolved.descriptor.Requires[name]), true
-		}
-	}
-	return source, required
 }
 
 func resolveApp(app *manifestApp) error {

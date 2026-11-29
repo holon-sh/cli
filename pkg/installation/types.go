@@ -161,8 +161,9 @@ func prepareManifestTypes(
 		reported = append(reported, fmt.Errorf("%s: %w", name, unread[name]))
 	}
 	options.output.problem("MCP contracts", errors.Join(reported...))
+	lookup := manifest.appLookup()
 	for i := range consumers {
-		app, _ := manifest.app(consumers[i].Name)
+		app := lookup[consumers[i].Name]
 		for _, name := range app.resolved.Requires {
 			if server, ok := byApp[name]; ok {
 				consumers[i].Sources = append(consumers[i].Sources, typegen.Source{Alias: name, Server: server})
@@ -199,7 +200,7 @@ func prepareManifestTypes(
 	}
 	for _, app := range manifest.Apps {
 		for _, name := range slices.Sorted(maps.Keys(app.resolved.expects)) {
-			if dependency, err := manifest.app(name); unread[name] != nil || err == nil && dependency.Path == "" {
+			if dependency := lookup[name]; unread[name] != nil || dependency != nil && dependency.Path == "" {
 				continue
 			}
 			changes, err := mcptype.Changes(app.resolved.expects[name], metadata[name])
