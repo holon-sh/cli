@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/clock"
 	"k8s.io/utils/ptr"
@@ -154,7 +155,7 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 	if config.jsonOutput {
 		stdout = stderr
 	}
-	config.output.headline(deployingApps, progressWorking)
+	config.output.headline(deployingApps, tea.ProgramStateWorking)
 	manager, err := NewClient(ctx, config.Auth)
 	if err != nil {
 		return err
@@ -194,7 +195,7 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 	}
 	request.Session, request.TTLSeconds = config.devSession, config.devTTLSeconds
 	if dev.session.Name != "" {
-		err = dev.update(ctx, request, removedApps(dev.session.Apps, request.Apps)...)
+		err = dev.update(ctx, request)
 	} else if err = manager.Call(ctx, protocol.DevHost, protocol.ToolCreateSession, request, &dev.session); err == nil {
 		dev.rollout = true
 		for _, app := range request.Apps {
@@ -310,7 +311,7 @@ func terminalCondition(condition protocol.Condition) bool {
 func runDeploy(ctx context.Context, selection []string, stdout io.Writer, config commandConfig) error {
 	finish := config.output.measure("production", "deploy")
 	defer finish()
-	config.output.headline(deployingApps, progressWorking)
+	config.output.headline(deployingApps, tea.ProgramStateWorking)
 	manifest := config.manifest
 	manager, err := NewClient(ctx, config.Auth)
 	if err != nil {
@@ -398,7 +399,7 @@ func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.Se
 		if session.UID != accepted.UID || len(protocol.ChangedApps(session.Apps, accepted.Apps)) != 0 || session.Generation < accepted.Generation {
 			return session, errors.New("deployment was superseded")
 		}
-		reportSessionProgress(session, output, deployingApps, progressWorking)
+		reportSessionProgress(session, output, true)
 		if err := manager.authorizeOperation(ctx, session); err != nil {
 			return session, err
 		}
@@ -415,13 +416,12 @@ func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.Se
 
 const deployingApps = "Deploying apps"
 
-func reportSessionProgress(session protocol.SessionResponse, output *progressOutput, headline string, state progressState) {
-	if lifecyclePending(session) {
-		lifecycle := ptr.Deref(session.Lifecycle, protocol.LifecycleStatus{})
-		headline, state = deployingApps, progressWorking
-		if lifecycle.Hook != "" {
-			headline = strings.TrimSuffix("Running "+lifecycle.Hook+" for "+lifecycle.App, " for ")
-		}
+func reportSessionProgress(session protocol.SessionResponse, output *progressOutput, rollout bool) {
+	headline, state := watching, tea.ProgramStateIdle
+	if lifecycle := ptr.Deref(session.Lifecycle, protocol.LifecycleStatus{}); lifecyclePending(session) && lifecycle.Hook != "" {
+		headline, state = strings.TrimSuffix("Running "+lifecycle.Hook+" for "+lifecycle.App, " for "), tea.ProgramStateWorking
+	} else if rollout || lifecyclePending(session) {
+		headline, state = deployingApps, tea.ProgramStateWorking
 	}
 	output.headline(headline, state)
 }
