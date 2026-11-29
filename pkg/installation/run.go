@@ -538,23 +538,28 @@ func logTime(at time.Time) string {
 }
 
 func (w *resumingWriter) Write(p []byte) (int, error) {
-	w.partial = append(w.partial, p...)
-	end := bytes.LastIndexByte(w.partial, '\n') + 1
 	var kept []byte
-	for line := range bytes.Lines(w.partial[:end]) {
+	for line := range bytes.Lines(p) {
+		if line[len(line)-1] != '\n' {
+			w.partial = append(w.partial, line...)
+			break
+		}
+		if len(w.partial) > 0 {
+			line = append(w.partial, line...)
+			w.partial = line[:0]
+		}
 		token, _, _ := bytes.Cut(bytes.TrimSpace(line), []byte(" "))
 		if at, err := time.Parse(time.RFC3339Nano, string(token)); err == nil {
 			w.drop = !at.After(w.last)
 			if !w.drop {
 				w.last = at
+				line = bytes.Replace(line, token, []byte(logTime(at)), 1)
 			}
-			line = bytes.Replace(line, token, []byte(logTime(at)), 1)
 		}
 		if !w.drop {
 			kept = append(kept, line...)
 		}
 	}
-	w.partial = append(w.partial[:0], w.partial[end:]...)
 	if len(kept) > 0 {
 		if _, w.err = w.out.Write(kept); w.err != nil {
 			return 0, w.err
