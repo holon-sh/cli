@@ -16,7 +16,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"text/template"
 
 	"github.com/holon-sh/cli/pkg/typegen"
 )
@@ -98,10 +97,6 @@ func (p Project) Check() error {
 			return fmt.Errorf("%s's package.json has main or a start script, which Holon would run instead of server.ts; create the app in its own directory instead, such as holon init %s", base, p.beside())
 		}
 	}
-	files, err := p.templates()
-	if err != nil {
-		return err
-	}
 	var conflicts []string
 	if entry, err := typegen.SourceEntry(p.Dir); err != nil || entry != "" {
 		conflicts = append(conflicts, cmp.Or(entry, "server entries"))
@@ -116,9 +111,9 @@ func (p Project) Check() error {
 			conflicts = append(conflicts, filepath.Base(match))
 		}
 	}
-	for name := range files {
+	for name := range p.render() {
 		top, _, _ := strings.Cut(name, "/")
-		if !slices.Contains(shared, name) && exists(filepath.Join(p.Dir, top)) {
+		if _, err := os.Lstat(filepath.Join(p.Dir, top)); err == nil && !slices.Contains(shared, name) {
 			conflicts = append(conflicts, top)
 		}
 	}
@@ -151,10 +146,7 @@ func Relative(path string) string {
 // project may still need.
 func (p Project) Write() (created, changed, notes []string, err error) {
 	existing := isFile(filepath.Join(p.Dir, typegen.Manifests[p.Language]))
-	files, err := p.render()
-	if err != nil {
-		return nil, nil, nil, err
-	}
+	files := p.render()
 	for _, name := range slices.Sorted(maps.Keys(files)) {
 		data, target := files[name], filepath.Join(p.Dir, filepath.FromSlash(name))
 		current, err := os.ReadFile(target)
@@ -197,13 +189,14 @@ func (p Project) Write() (created, changed, notes []string, err error) {
 	return created, changed, notes, nil
 }
 
-// templates maps each file of the app to the template it is rendered from: the language's own, and
-// the view's that the language has none for. Go files are kept as .tmpl, so that a go.mod leaves no
-// directory out of the embed and no .go file builds with the CLI; dotfiles are kept as _name.
-func (p Project) templates() (map[string]string, error) {
-	files := map[string]string{}
+// render fills in the app's templates, by the paths of their files in the project: the language's
+// own, and the view's that the language has none for. Go files are kept as .tmpl, so that a go.mod
+// leaves no directory out of the embed and no .go file builds with the CLI; dotfiles are kept as _name.
+func (p Project) render() map[string][]byte {
+	fill := strings.NewReplacer("{{.App}}", AppName(p.Dir), "{{.Name}}", p.Name, "{{.Key}}", typegen.ServerKey(p.Name))
+	files := map[string][]byte{}
 	for _, root := range []string{"templates/" + p.Language, "templates/ui"} {
-		err := fs.WalkDir(templates, root, func(name string, entry fs.DirEntry, err error) error {
+		_ = fs.WalkDir(templates, root, func(name string, entry fs.DirEntry, err error) error {
 			if err != nil || entry.IsDir() {
 				return err
 			}
@@ -212,41 +205,13 @@ func (p Project) templates() (map[string]string, error) {
 				relative = path.Join(path.Dir(relative), "."+base[1:])
 			}
 			if _, ok := files[relative]; !ok {
-				files[relative] = name
+				source, _ := templates.ReadFile(name)
+				files[relative] = []byte(fill.Replace(string(source)))
 			}
 			return nil
 		})
-		if err != nil {
-			return nil, err
-		}
 	}
-	return files, nil
-}
-
-// render executes the app's templates, by the paths of their files in the project.
-func (p Project) render() (map[string][]byte, error) {
-	sources, err := p.templates()
-	if err != nil {
-		return nil, err
-	}
-	data := struct{ App, Name, Key string }{AppName(p.Dir), p.Name, typegen.ServerKey(p.Name)}
-	files := map[string][]byte{}
-	for relative, name := range sources {
-		source, err := templates.ReadFile(name)
-		if err != nil {
-			return nil, err
-		}
-		parsed, err := template.New(name).Parse(string(source))
-		if err != nil {
-			return nil, err
-		}
-		var rendered bytes.Buffer
-		if err := parsed.Execute(&rendered, data); err != nil {
-			return nil, err
-		}
-		files[relative] = rendered.Bytes()
-	}
-	return files, nil
+	return files
 }
 
 // addPackages adds the npm packages the app needs to package.json data, keeping any version the
@@ -335,9 +300,4 @@ func create(target string, data []byte) error {
 func isFile(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && info.Mode().IsRegular()
-}
-
-func exists(path string) bool {
-	_, err := os.Lstat(path)
-	return err == nil
 }

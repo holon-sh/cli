@@ -2,7 +2,6 @@
 package cli
 
 import (
-	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
@@ -158,16 +157,14 @@ func printContract(cmd *cobra.Command, arg, output string) error {
 	if err != nil {
 		return err
 	}
-	var data bytes.Buffer
-	encoder := json.NewEncoder(&data)
-	encoder.SetIndent("", "  ")
-	if err := encoder.Encode(document.Metadata); err != nil {
+	data, err := json.MarshalIndent(document.Metadata, "", "  ")
+	if err != nil {
 		return err
 	}
 	if output != "" {
-		return os.WriteFile(output, data.Bytes(), 0o644)
+		return os.WriteFile(output, append(data, '\n'), 0o644)
 	}
-	_, err = cmd.OutOrStdout().Write(data.Bytes())
+	_, err = cmd.OutOrStdout().Write(append(data, '\n'))
 	return err
 }
 

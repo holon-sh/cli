@@ -28,9 +28,7 @@ func run() int {
 	if cmd, _, err := command.Find(os.Args[1:]); err == nil && cmd != update {
 		selfupdate.Start()
 	}
-	command.SetIn(os.Stdin)
 	command.SetOut(os.Stdout)
-	command.SetErr(os.Stderr)
 	err := command.ExecuteContext(ctx)
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "holon: %s\n", err)
