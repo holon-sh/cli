@@ -339,18 +339,44 @@ func overlayPlan(root, entry string, page bool) (runtimecontract.Plan, error) {
 		return runtimecontract.Plan{}, err
 	}
 	inputs := digest.SHA256.Digester()
+	var buffer [32 * 1024]byte
 	for _, name := range steps.Inputs {
-		data, err := fs.ReadFile(source, name)
-		if err != nil {
+		if err := hashOverlayInput(source, name, inputs.Hash(), buffer[:]); err != nil {
+			if pathErr, ok := err.(*fs.PathError); ok {
+				pathErr.Path = name
+				if pathErr.Op == "open" && pathErr.Err == fs.ErrInvalid {
+					pathErr.Op = "readfile"
+				}
+			}
 			return runtimecontract.Plan{}, err
 		}
-		_, _ = fmt.Fprintf(inputs.Hash(), "%s\x00%d\x00%s", name, len(data), data)
 	}
 	plan := runtimecontract.Plan{Install: runtimecontract.Install{Inputs: inputs.Digest().String(), Commands: steps.Install}, Start: slices.Concat(steps.Serve, []string{entry})}
 	if page {
 		plan.Prepare = steps.Build
 	}
 	return plan, nil
+}
+
+func hashOverlayInput(source fs.FS, name string, hash io.Writer, buffer []byte) error {
+	file, err := source.Open(name)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	// packSource finishes writing the private source snapshot before planning the overlay.
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	size := info.Size()
+	_, _ = fmt.Fprintf(hash, "%s\x00%d\x00", name, size)
+	n, err := io.CopyBuffer(hash, struct{ io.Reader }{file}, buffer)
+	if err == nil && n != size {
+		return &fs.PathError{Op: "read", Path: name, Err: fmt.Errorf("input size changed from %d to %d bytes", size, n)}
+	}
+	return err
 }
 
 func (p packedSource) publish(ctx context.Context, app, session string) error {
