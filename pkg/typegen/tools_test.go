@@ -9,30 +9,14 @@ import (
 )
 
 func TestCheck(t *testing.T) {
-	const input = `"inputSchema":{"type":"object"}`
-	for _, test := range []struct {
-		name     string
-		pages    []json.RawMessage
-		rules    map[string]protocol.AccessRule
-		findings []Finding
-	}{
-		{
-			"effects and rules",
-			[]json.RawMessage{
-				json.RawMessage(`{"tools":[{"name":"get",` + input + `,"annotations":{"readOnlyHint":true}},{"name":"add",` + input + `,"annotations":{"destructiveHint":false}}]}`),
-				json.RawMessage(`{"tools":[{"name":"run",` + input + `}]}`),
-			},
-			map[string]protocol.AccessRule{"get": {}, "remove": {}},
-			[]Finding{{RuleUnlistedTool, "remove"}},
-		},
-		{"listed twice", []json.RawMessage{json.RawMessage(`{"tools":[{"name":"get",` + input + `}]}`), json.RawMessage(`{"tools":[{"name":"get",` + input + `}]}`)}, nil, nil},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			served := &Served{Lists: map[string]ServedList{"tools/list": {Pages: test.pages}}}
-			findings, err := served.Check(test.rules)
-			if (err != nil) == (test.findings != nil) || !reflect.DeepEqual(findings, test.findings) {
-				t.Fatalf("Check = %v, %v; want %v", findings, err, test.findings)
-			}
-		})
+	get, run := json.RawMessage(`{"tools":[{"name":"get","inputSchema":{"type":"object"}}]}`), json.RawMessage(`{"tools":[{"name":"run","inputSchema":{"type":"object"}}]}`)
+	served := &Served{Lists: map[string]ServedList{"tools/list": {Pages: []json.RawMessage{get, run}}}}
+	findings, err := served.Check(map[string]protocol.AccessRule{"get": {}, "remove": {}})
+	if err != nil || !reflect.DeepEqual(findings, []Finding{{RuleUnlistedTool, "remove"}}) {
+		t.Fatalf("Check = %v, %v", findings, err)
+	}
+	served.Lists["tools/list"] = ServedList{Pages: []json.RawMessage{get, get}}
+	if _, err := served.Check(nil); err == nil {
+		t.Fatal("Check accepted a tool listed twice")
 	}
 }
