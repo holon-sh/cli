@@ -94,13 +94,13 @@ func (s *SourceRules) gitignored(path string, dir bool) (bool, error) {
 		return true, nil
 	}
 	var patterns []gitignore.Pattern
-	for i := range parts {
-		folder := filepath.Join(s.top, filepath.Join(parts[:i]...))
+	for i, folder := 0, filepath.Clean(s.top); i < len(parts); i, folder = i+1, filepath.Join(folder, parts[i]) {
 		if _, read := s.patterns[folder]; !read {
 			data, err := os.ReadFile(filepath.Join(folder, ".gitignore"))
 			if err != nil && !errors.Is(err, fs.ErrNotExist) {
 				return false, err
 			}
+			s.patterns[folder] = nil
 			for line := range strings.Lines(string(data)) {
 				if line = strings.TrimRight(line, "\r\n"); strings.TrimSpace(line) != "" && !strings.HasPrefix(line, "#") {
 					s.patterns[folder] = append(s.patterns[folder], gitignore.ParsePattern(line, parts[:i]))
