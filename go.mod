@@ -13,7 +13,7 @@ require (
 	github.com/gofrs/flock v0.13.1
 	github.com/google/go-cmp v0.7.0
 	github.com/holon-sh/mcp-bridge v0.0.16
-	github.com/holon-sh/om v0.0.14-0.20261129143625-e4ad37e2db97
+	github.com/holon-sh/om v0.0.14
 	github.com/holon-sh/protocol v0.0.1-dev.26.0.20261125011422-45c14147617e
 	github.com/klauspost/compress v1.19.2
 	github.com/moby/patternmatcher v0.6.1
