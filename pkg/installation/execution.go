@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"net/http"
-	"slices"
 	"strings"
 
 	"github.com/holon-sh/protocol"
@@ -18,10 +17,6 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 ) (protocol.SessionResponse, error) {
 	current := baseline
 	desired.RequestID = cmp.Or(desired.RequestID, strings.ToLower(rand.Text()))
-	named := slices.Clone(remove)
-	for _, app := range desired.Apps {
-		named = append(named, app.Name)
-	}
 	for range 3 {
 		token, err := manager.controlToken(ctx)
 		if err != nil {
@@ -49,7 +44,12 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		if current.UID != "" && latest.UID != current.UID {
 			return protocol.SessionResponse{}, errors.New("execution identity changed")
 		}
-		latestNamed := namedApps(latest.Apps, named)
+		names := make(sets.Set[string], len(remove)+len(desired.Apps))
+		names.Insert(remove...)
+		for _, app := range desired.Apps {
+			names.Insert(app.Name)
+		}
+		latestNamed := namedApps(latest.Apps, names)
 		if len(protocol.ChangedApps(latestNamed, desired.Apps)) == 0 {
 			return retryOperation(ctx, manager, latest)
 		}
@@ -59,7 +59,7 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		if baseline.Revision == "" {
 			return protocol.SessionResponse{}, errors.New("execution was created concurrently")
 		}
-		if concurrent := protocol.ChangedApps(namedApps(baseline.Apps, named), latestNamed); len(concurrent) != 0 {
+		if concurrent := protocol.ChangedApps(namedApps(baseline.Apps, names), latestNamed); len(concurrent) != 0 {
 			return protocol.SessionResponse{}, errors.New("application " + concurrent[0] + " changed concurrently")
 		}
 		current = latest
@@ -67,14 +67,10 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 	return protocol.SessionResponse{}, errors.New("execution kept changing after three write attempts")
 }
 
-func namedApps(apps []protocol.App, names []string) []protocol.App {
-	if apps == nil {
-		return nil
-	}
-	named := sets.New(names...)
-	selected := make([]protocol.App, 0, min(len(apps), len(named)))
+func namedApps(apps []protocol.App, names sets.Set[string]) []protocol.App {
+	selected := make([]protocol.App, 0, min(len(apps), len(names)))
 	for _, app := range apps {
-		if named.Has(app.Name) {
+		if names.Has(app.Name) {
 			selected = append(selected, app)
 		}
 	}

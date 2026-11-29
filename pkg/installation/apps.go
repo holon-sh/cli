@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"slices"
 	"strconv"
@@ -33,7 +32,33 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				return writeAppList(cmd.OutOrStdout(), sessions, config.clock().Now())
+				now := config.clock().Now()
+				table := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
+				_, _ = fmt.Fprintln(table, "SESSION\tEXPIRES\tAPP\tURL\tSOURCE\tACCESS\tEGRESS\tRESTRICTED")
+				for _, session := range sessions {
+					expires := expiresIn(session.ExpiresAt, now)
+					if len(session.Apps) == 0 {
+						_, _ = fmt.Fprintf(table, "%s\t%s\t-\n", session.Name, expires)
+						continue
+					}
+					urls := make(map[string]string, len(session.Endpoints))
+					for _, endpoint := range slices.Backward(session.Endpoints) {
+						urls[endpoint.Name] = endpoint.URL
+					}
+					restricted := make(map[string]protocol.Egress, len(session.DeniedEgress))
+					for _, denied := range slices.Backward(session.DeniedEgress) {
+						restricted[denied.App] = denied.Egress
+					}
+					for _, app := range session.Apps {
+						url, exists := urls[app.Name]
+						if !exists {
+							url = "-"
+						}
+						_, _ = fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", session.Name, expires, app.Name, url,
+							appSource(app), accessSummary(app.Access), egressSummary(app), egressDestinations(restricted[app.Name]))
+					}
+				}
+				return table.Flush()
 			}),
 		withScope(&cobra.Command{Use: "get APP", Short: "Print an app's declaration as YAML", Args: cobra.ExactArgs(1),
 			Long:    "Print an app's declaration. " + everyDevelopmentSession,
@@ -226,39 +251,6 @@ func sessionApps(cmd *cobra.Command, config *commandConfig, scope configurationS
 		return nil, nil, fmt.Errorf("app %s is not in %s", name, where)
 	}
 	return manager, targets, nil
-}
-
-func writeAppList(out io.Writer, sessions []protocol.SessionResponse, now time.Time) error {
-	table := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintln(table, "SESSION\tEXPIRES\tAPP\tURL\tSOURCE\tACCESS\tEGRESS\tRESTRICTED")
-	for _, session := range sessions {
-		expires := expiresIn(session.ExpiresAt, now)
-		if len(session.Apps) == 0 {
-			_, _ = fmt.Fprintf(table, "%s\t%s\t-\n", session.Name, expires)
-			continue
-		}
-		urls := make(map[string]string, len(session.Endpoints))
-		for _, endpoint := range session.Endpoints {
-			if _, exists := urls[endpoint.Name]; !exists {
-				urls[endpoint.Name] = endpoint.URL
-			}
-		}
-		restricted := make(map[string]protocol.Egress, len(session.DeniedEgress))
-		for _, denied := range session.DeniedEgress {
-			if _, exists := restricted[denied.App]; !exists {
-				restricted[denied.App] = denied.Egress
-			}
-		}
-		for _, app := range session.Apps {
-			url, exists := urls[app.Name]
-			if !exists {
-				url = "-"
-			}
-			_, _ = fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", session.Name, expires, app.Name, url,
-				appSource(app), accessSummary(app.Access), egressSummary(app), egressDestinations(restricted[app.Name]))
-		}
-	}
-	return table.Flush()
 }
 
 // expiresIn is how long a development session has left, at least a minute; production never expires.

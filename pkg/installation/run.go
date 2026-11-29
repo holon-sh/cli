@@ -194,7 +194,7 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 	}
 	request.Session, request.TTLSeconds = config.devSession, config.devTTLSeconds
 	if dev.session.Name != "" {
-		err = dev.update(ctx, request, removedApps(dev.session.Apps, request.Apps)...)
+		err = dev.update(ctx, request)
 	} else if err = manager.Call(ctx, protocol.DevHost, protocol.ToolCreateSession, request, &dev.session); err == nil {
 		dev.rollout = true
 		for _, app := range request.Apps {

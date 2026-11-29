@@ -434,14 +434,15 @@ func (d *devLoop) apply(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if err := d.update(ctx, request, removedApps(d.session.Apps, request.Apps)...); err != nil {
+	if err := d.update(ctx, request); err != nil {
 		return false, err
 	}
 	d.manifest = resolved
 	return true, nil
 }
 
-func (d *devLoop) update(ctx context.Context, desired protocol.AppsRequest, remove ...string) error {
+func (d *devLoop) update(ctx context.Context, desired protocol.AppsRequest) error {
+	remove := removedApps(d.session.Apps, desired.Apps)
 	updated, err := replaceExecution(ctx, d.manager, d.session.Name, d.session, desired, remove...)
 	if err != nil {
 		return err
