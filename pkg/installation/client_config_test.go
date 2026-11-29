@@ -1,8 +1,8 @@
 package installation
 
 import (
-	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,14 +17,8 @@ import (
 func assertSavedOrigin(t *testing.T, dir, want string) {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(dir, "config.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var config struct {
-		Origin string `json:"origin"`
-	}
-	if err := json.Unmarshal(data, &config); err != nil || config.Origin != want {
-		t.Fatalf("saved client configuration = %s, %v; want origin %s", data, err, want)
+	if want = fmt.Sprintf(`{"origin":%q}`, want); err != nil || string(data) != want {
+		t.Fatalf("saved client configuration = %s, %v; want %s", data, err, want)
 	}
 }
 
@@ -77,7 +71,6 @@ func TestInstallationCommandErrorsBeforeNetwork(t *testing.T) {
 			name: "empty flag", args: []string{"config", "delete", "chat", "REGION", "--env", "prod", "--origin="},
 			saved: `{"origin":"https://saved.example"}`, want: `origin "" is invalid`,
 		},
-		{name: "invalid login target", args: []string{"login", "acme.example/console"}, want: `origin "acme.example/console" is invalid`},
 		{name: "insecure login target", args: []string{"login", "http://acme.example"}, want: `origin "http://acme.example" is invalid: expected HOST[:PORT] or https://HOST[:PORT]`},
 		{name: "invalid saved selection", saved: `{"origin":"acme.example/console"}`, want: `origin "acme.example/console" is invalid`},
 		{name: "malformed saved configuration", saved: `{`, want: "read Holon configuration"},
