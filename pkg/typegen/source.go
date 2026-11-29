@@ -25,7 +25,7 @@ import (
 type SourceRules struct {
 	root, top  string
 	docker     *patternmatcher.PatternMatcher
-	submodules []string
+	submodules map[string]bool
 	patterns   map[string][]gitignore.Pattern
 }
 
@@ -44,8 +44,10 @@ func ReadSourceRules(root string) (*SourceRules, error) {
 	if err := config.NewDecoder(bytes.NewReader(data)).Decode(modules); err != nil {
 		return nil, err
 	}
-	for _, module := range modules.Section("submodule").Subsections {
-		s.submodules = append(s.submodules, module.Option("path"))
+	submodules := modules.Section("submodule").Subsections
+	s.submodules = make(map[string]bool, len(submodules))
+	for _, module := range submodules {
+		s.submodules[module.Option("path")] = true
 	}
 	return s, nil
 }
@@ -81,27 +83,64 @@ func (s *SourceRules) Ignored(path string, dir bool) (ignored, below bool, err e
 
 func (s *SourceRules) gitignored(path string, dir bool) (bool, error) {
 	relative, _ := filepath.Rel(s.top, path)
-	parts := strings.Split(filepath.ToSlash(relative), "/")
-	if _, err := os.Lstat(filepath.Join(path, ".git")); dir && err == nil && !slices.Contains(s.submodules, filepath.ToSlash(relative)) {
-		return true, nil
+	relative = filepath.ToSlash(relative)
+	if dir {
+		if _, err := os.Lstat(filepath.Join(path, ".git")); err == nil && !s.submodules[relative] {
+			return true, nil
+		}
 	}
-	var patterns []gitignore.Pattern
-	for i := range parts {
-		folder := filepath.Join(s.top, filepath.Join(parts[:i]...))
-		if _, read := s.patterns[folder]; !read {
-			data, err := os.ReadFile(filepath.Join(folder, ".gitignore"))
-			if err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return false, err
-			}
-			for line := range strings.Lines(string(data)) {
-				if line = strings.TrimRight(line, "\r\n"); strings.TrimSpace(line) != "" && !strings.HasPrefix(line, "#") {
-					s.patterns[folder] = append(s.patterns[folder], gitignore.ParsePattern(line, parts[:i]))
-				}
+
+	type scope struct {
+		depth    int
+		patterns []gitignore.Pattern
+	}
+	parts := strings.Split(relative, "/")
+	var buffer [8]scope
+	scopes := buffer[:0]
+	prefixLen := 0
+	// Read from the checkout root down so errors surface in path order.
+	for depth, part := range parts {
+		folder := strings.TrimSuffix(relative[:prefixLen], "/")
+		patterns, err := s.gitignorePatterns(folder)
+		if err != nil {
+			return false, err
+		}
+		if len(patterns) > 0 {
+			scopes = append(scopes, scope{depth, patterns})
+		}
+		prefixLen += len(part) + 1
+	}
+
+	// The deepest file and the last matching line within it take precedence.
+	for _, scope := range slices.Backward(scopes) {
+		for _, pattern := range slices.Backward(scope.patterns) {
+			if match := pattern.Match(parts[scope.depth:], dir); match != gitignore.NoMatch {
+				return match == gitignore.Exclude, nil
 			}
 		}
-		patterns = append(patterns, s.patterns[folder]...)
 	}
-	return gitignore.NewMatcher(patterns).Match(parts, dir), nil
+	return false, nil
+}
+
+func (s *SourceRules) gitignorePatterns(folder string) ([]gitignore.Pattern, error) {
+	if patterns := s.patterns[folder]; len(patterns) > 0 {
+		return patterns, nil
+	}
+	data, err := os.ReadFile(filepath.Join(s.top, filepath.FromSlash(folder), ".gitignore"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	var patterns []gitignore.Pattern
+	for line := range strings.Lines(string(data)) {
+		if line = strings.TrimRight(line, "\r\n"); strings.TrimSpace(line) != "" && !strings.HasPrefix(line, "#") {
+			patterns = append(patterns, gitignore.ParsePattern(line, nil))
+		}
+	}
+	// Check absent or empty rule files again on the next evaluation.
+	if len(patterns) > 0 {
+		s.patterns[strings.Clone(folder)] = patterns
+	}
+	return patterns, nil
 }
 
 func sourceMatcher(root string) (*patternmatcher.PatternMatcher, error) {
