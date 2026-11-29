@@ -30,14 +30,12 @@ function unpackTooling(t) {
   return { root, check, extract };
 }
 
-// installCompiler gives app a compiler package that exposes bin.tsc without a JavaScript API, as
+// compiler is the files of a compiler package that exposes bin.tsc without a JavaScript API, as
 // TypeScript 7 does.
-function installCompiler(app) {
-  const compiler = join(app, "node_modules/typescript");
-  mkdirSync(compiler, { recursive: true });
-  writeFileSync(join(compiler, "package.json"), JSON.stringify({ bin: { tsc: "compiler.cjs" }, exports: { "./package.json": "./package.json" } }));
-  writeFileSync(join(compiler, "compiler.cjs"), `require(${JSON.stringify(fileURLToPath(new URL("../node_modules/typescript/bin/tsc", import.meta.url)))});`);
-}
+const compiler = {
+  "node_modules/typescript/package.json": JSON.stringify({ bin: { tsc: "compiler.cjs" }, exports: { "./package.json": "./package.json" } }),
+  "node_modules/typescript/compiler.cjs": `require(${JSON.stringify(fileURLToPath(new URL("../node_modules/typescript/bin/tsc", import.meta.url)))});`,
+};
 
 // An application directory holding files, including any node_modules it has installed.
 function application(root, files) {
@@ -49,49 +47,28 @@ function application(root, files) {
   return app;
 }
 
-test("a server with only schema imports extracts with nothing installed", t => {
-  const { root, extract } = unpackTooling(t);
-  const app = application(root, {
-    "package.json": '{"type":"module"}',
-    "tsconfig.json": JSON.stringify({ compilerOptions: { baseUrl: ".", paths: { "@schemas/*": ["./schemas/*"] } } }),
-    "schemas/order.ts": 'import { z } from "zod"; export const status = z.enum(["open", "closed"]); export const order = z.object({ id: z.string(), status });',
-    "meta.json": '{"description": "Read an order"}',
-    "tools.ts": `import { z } from "zod";
-import { order, status } from "@schemas/order";
-import meta from "./meta.json" with { type: "json" };
-export const read = { description: meta.description, inputSchema: z.object({ id: z.string() }), outputSchema: order };
-export const list = { inputSchema: z.object({ status }) };`,
-    "server.ts": `import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
-import { list, read } from "./tools.js";
-export default createMcpHandler(() => {
-  const server = new McpServer({ name: "orders", version: "1" });
-  server.registerTool("read", read, () => { throw new Error("not called"); });
-  server.registerTool("list", list, () => ({ content: [] }));
-  return server;
-}, { legacy: "reject" });`,
-  });
-  const extracted = extract([{ name: "orders", path: app, entry: "server.ts" }]);
-  const [read, list] = extracted.orders.tools;
-  assert.deepEqual([read.name, read.description, list.name], ["read", "Read an order", "list"]);
-  assert.deepEqual(Object.keys(read.outputSchema.properties), ["id", "status"]);
-});
-
-test("extraction uses the paths of a tsconfig in a parent directory, relative to that config", t => {
+test("a server with only schema imports extracts with nothing installed, through the paths of a tsconfig in a parent directory", t => {
   const { root, extract } = unpackTooling(t);
   const app = application(root, {
     "tsconfig.json": JSON.stringify({ compilerOptions: { paths: { "@schemas/*": ["./packages/schemas/*"] } } }),
-    "packages/schemas/order.ts": 'import { z } from "zod"; export const order = z.object({ id: z.string() });',
+    "packages/schemas/order.ts": 'import { z } from "zod"; export const order = z.object({ id: z.string(), status: z.enum(["open", "closed"]) });',
     "packages/api/package.json": '{"type":"module"}',
-    "packages/api/server.ts": `import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
+    "packages/api/meta.json": '{"description": "Read an order"}',
+    "packages/api/tools.ts": `import { z } from "zod";
 import { order } from "@schemas/order";
+import meta from "./meta.json" with { type: "json" };
+export const read = { description: meta.description, inputSchema: z.object({ id: z.string() }), outputSchema: order };`,
+    "packages/api/server.ts": `import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
+import { read } from "./tools.js";
 export default createMcpHandler(() => {
   const server = new McpServer({ name: "orders", version: "1" });
-  server.registerTool("read", { inputSchema: order }, () => ({ content: [] }));
+  server.registerTool("read", read, () => { throw new Error("not called"); });
   return server;
 }, { legacy: "reject" });`,
   });
   const { api } = extract([{ name: "api", path: join(app, "packages", "api"), entry: "server.ts" }]);
-  assert.deepEqual(Object.keys(api.tools?.[0].inputSchema.properties ?? {}), ["id"], api.diagnostic);
+  assert.deepEqual([api.tools?.[0].name, api.tools?.[0].description], ["read", "Read an order"], api.diagnostic);
+  assert.deepEqual(Object.keys(api.tools[0].outputSchema.properties), ["id", "status"]);
 });
 
 test("installed packages resolve from the application: its own Zod, CommonJS packages and the MCP client", t => {
@@ -180,27 +157,17 @@ test("module-scope effects fail with the capability, file and line", t => {
   assert.match(extracted.fs.diagnostic, /no filesystem[\s\S]*\/fs\.ts:2:/);
 });
 
-test("check uses the application's compiler CLI and honors project file selection", t => {
+test("check uses the application's compiler CLI, finds a tsconfig as tsc does, and needs one unless it is named an entry", t => {
   const { root, check } = unpackTooling(t);
-  const app = join(root, "application");
-  mkdirSync(app);
-  writeFileSync(join(app, "package.json"), '{"type":"module"}');
-  installCompiler(app);
-  writeFileSync(join(app, "check.ts"), "export const total = 1;");
-  writeFileSync(join(app, "tsconfig.json"), JSON.stringify({ compilerOptions: { target: "ES2023", module: "ESNext", moduleResolution: "Bundler", strict: true }, files: ["check.ts"] }));
-  // The application's file selection takes precedence over entry/discovery.
-  writeFileSync(join(app, "excluded.ts"), 'export const wrong: number = "excluded";');
-  check(app, "excluded.ts");
-});
-
-test("check finds a tsconfig as tsc does, and needs one unless it is named an entry", t => {
-  const { root, check } = unpackTooling(t);
-  const app = application(root, { "package.json": '{"type":"module"}', "packages/api/package.json": '{"type":"module"}', "packages/api/wrong.ts": 'export const wrong: number = "wrong";' });
-  installCompiler(app);
+  const app = application(root, { ...compiler, "package.json": '{"type":"module"}', "packages/api/package.json": '{"type":"module"}', "packages/api/check.ts": "export const total = 1;", "packages/api/wrong.ts": 'export const wrong: number = "wrong";' });
   const project = join(app, "packages", "api");
   const reportsWrong = error => error.stdout.includes("wrong.ts");
+  const compilerOptions = { strict: true, target: "ES2023", module: "NodeNext", moduleResolution: "NodeNext", types: [] };
   assert.throws(() => check(project, ""), error => error.stderr.includes("no tsconfig.json"));
   assert.throws(() => check(project, "wrong.ts"), reportsWrong);
-  writeFileSync(join(app, "tsconfig.json"), JSON.stringify({ compilerOptions: { strict: true, target: "ES2023", module: "NodeNext", moduleResolution: "NodeNext", types: [] } }));
+  writeFileSync(join(app, "tsconfig.json"), JSON.stringify({ compilerOptions }));
   assert.throws(() => check(project, ""), reportsWrong);
+  // The application's file selection takes precedence over entry/discovery.
+  writeFileSync(join(app, "tsconfig.json"), JSON.stringify({ compilerOptions, files: ["packages/api/check.ts"] }));
+  check(project, "wrong.ts");
 });

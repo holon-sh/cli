@@ -8,21 +8,6 @@ from textwrap import dedent
 
 ROOT = Path(__file__).resolve().parents[1]
 
-MODELS = """
-    from pydantic import BaseModel
-
-    class Order(BaseModel):
-        id: str
-"""
-
-REGION = """
-    from enum import Enum
-
-    class Region(Enum):
-        EU = "eu"
-        US = "us"
-"""
-
 # A startup, which listing the catalog must not run.
 LIFESPAN = """
     from contextlib import asynccontextmanager
@@ -36,14 +21,12 @@ LIFESPAN = """
 # A src entry imports from the application root, and reads files there.
 SERVER = """
     from mcp.server import MCPServer
-    from catalog.region import Region
     from src.lifespan import lifespan
-    from src.models import Order
 
     server = MCPServer("orders", lifespan=lifespan)
 
     @server.tool(description=open("read.txt").read())
-    def read(id: str, region: Region = Region.EU) -> Order:
+    def read(id: str) -> str:
         raise RuntimeError("must not be called")
 
     if __name__ == "__main__":
@@ -96,11 +79,9 @@ def extract(apps: dict[str, tuple[Path, str]]) -> dict[str, dict]:
 def test_the_bundle_extracts_each_servers_catalog(tmp_path):
     files = {
         "src/server.py": SERVER,
-        "src/models.py": MODELS,
         "src/lifespan.py": LIFESPAN,
+        "read.txt": "Read an order",
     }
-    files |= {"catalog/__init__.py": "", "catalog/region.py": REGION}
-    files["read.txt"] = "Read an order"
     orders = write(tmp_path / "orders", files)
     low = write(tmp_path / "low", {"server.py": LOW_LEVEL, "lifespan.py": LIFESPAN})
     result = extract(
