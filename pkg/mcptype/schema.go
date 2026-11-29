@@ -385,7 +385,6 @@ func (p *parser) parse(schema Value, depth int) (typ, error) {
 	}
 	_, hasProperties := object["properties"]
 	if kind == "object" || !isString && hasProperties {
-		required, _ := object["required"].([]Value)
 		fields := map[string]field{}
 		properties, _ := object["properties"].(Object)
 		for _, key := range sortedKeys(properties) {
@@ -393,7 +392,18 @@ func (p *parser) parse(schema Value, depth int) (typ, error) {
 			if err != nil {
 				return typ{}, err
 			}
-			fields[key] = field{value: value, required: slices.Contains(required, Value(key))}
+			fields[key] = field{value: value}
+		}
+		if len(fields) > 0 {
+			required, _ := object["required"].([]Value)
+			for _, entry := range required {
+				if name, ok := entry.(string); ok {
+					if property, exists := fields[name]; exists {
+						property.required = true
+						fields[name] = property
+					}
+				}
+			}
 		}
 		additional, declared := object["additionalProperties"]
 		extra, err := p.extra(additional, declared, depth)
