@@ -1,9 +1,11 @@
 package typegen
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"os"
 	"path"
@@ -57,14 +59,54 @@ func slotEntries(directory string) ([]os.DirEntry, error) {
 	return slices.DeleteFunc(entries, func(entry os.DirEntry) bool { return entry.Name() == "__pycache__" }), err
 }
 
-// owned reports whether data opens with the banner mcptype writes after a // or # comment leader.
-func owned(data []byte) bool {
-	for _, leader := range []string{"// ", "# "} {
-		if rest, ok := bytes.CutPrefix(data, []byte(leader)); ok {
-			return bytes.HasPrefix(rest, []byte(mcpcontract.Marker+" app="))
+const (
+	slashBanner = "// " + mcpcontract.Marker + " app="
+	hashBanner  = "# " + mcpcontract.Marker + " app="
+)
+
+func scanSlotFile(reader *bufio.Reader, content []byte, unchanged bool) (marked, matches bool) {
+	chunk, err := reader.Peek(reader.Size())
+	if !bytes.HasPrefix(chunk, []byte(slashBanner)) && !bytes.HasPrefix(chunk, []byte(hashBanner)) {
+		return false, false
+	}
+	// Ownership requires a successful read through EOF, even after the contents differ.
+	for {
+		if unchanged {
+			content, unchanged = bytes.CutPrefix(content, chunk)
+		}
+		if err != nil {
+			marked := err == io.EOF
+			return marked, marked && unchanged && len(content) == 0
+		}
+		_, _ = reader.Discard(len(chunk))
+		chunk, err = reader.Peek(reader.Size())
+	}
+}
+
+func scanSlotEntries(directory string, entries []os.DirEntry, files map[string][]byte) (marked, unchanged bool) {
+	unchanged = len(entries) == len(files)
+	if len(entries) == 0 {
+		return true, unchanged
+	}
+	reader := bufio.NewReaderSize(nil, 32*1024)
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() {
+			return false, false
+		}
+		name := entry.Name()
+		file, err := os.Open(filepath.Join(directory, name))
+		if err != nil {
+			return false, false
+		}
+		reader.Reset(file)
+		content, ok := files[name]
+		marked, unchanged = scanSlotFile(reader, content, unchanged && ok)
+		_ = file.Close()
+		if !marked {
+			return false, false
 		}
 	}
-	return false
+	return true, unchanged
 }
 
 // generatedSlot reports whether the project at dir holds a target's generated clients: regular files
@@ -75,22 +117,24 @@ func generatedSlot(dir, target string) bool {
 	if err != nil || len(entries) == 0 {
 		return false
 	}
-	return !slices.ContainsFunc(entries, func(entry os.DirEntry) bool {
-		data, err := os.ReadFile(filepath.Join(directory, entry.Name()))
-		return !entry.Type().IsRegular() || err != nil || !owned(data)
-	})
+	marked, _ := scanSlotEntries(directory, entries, nil)
+	return marked
 }
 
-// validateSlot accepts a target's slot in the project at dir when it is absent, empty or generated,
-// and reached through real directories rather than symlinks that could lead out of the project.
-// Python's holon must also stay a namespace package.
 func validateSlot(dir, target string) error {
+	_, err := matchSlot(dir, target, nil)
+	return err
+}
+
+// matchSlot checks ownership and compares a slot's contents in the same pass.
+// Only real directories can lead to a writable slot, and Python's holon must stay a namespace package.
+func matchSlot(dir, target string, files map[string][]byte) (bool, error) {
 	if target == TargetPy {
 		for _, name := range []string{"holon.py", filepath.Join("holon", "__init__.py")} {
 			if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
-				return fmt.Errorf("%s shadows the holon namespace package; remove it before generating types", name)
+				return false, fmt.Errorf("%s shadows the holon namespace package; remove it before generating types", name)
 			} else if !errors.Is(err, os.ErrNotExist) {
-				return err
+				return false, err
 			}
 		}
 	}
@@ -99,34 +143,30 @@ func validateSlot(dir, target string) error {
 		path = filepath.Join(path, name)
 		info, err := os.Lstat(path)
 		if errors.Is(err, os.ErrNotExist) {
-			return nil
+			return false, nil
 		}
 		if err != nil {
-			return err
+			return false, err
 		}
 		if !info.IsDir() {
-			return fmt.Errorf("refusing to write generated clients through %s, which is not a directory", path)
+			return false, fmt.Errorf("refusing to write generated clients through %s, which is not a directory", path)
 		}
 	}
-	if entries, err := slotEntries(path); err != nil || len(entries) != 0 && !generatedSlot(dir, target) {
-		return fmt.Errorf("refusing to overwrite unmarked %s", path)
+	entries, err := slotEntries(path)
+	if err == nil {
+		marked, unchanged := scanSlotEntries(path, entries, files)
+		if marked {
+			return unchanged, nil
+		}
 	}
-	return nil
+	return false, fmt.Errorf("refusing to overwrite unmarked %s", path)
 }
 
 func writeSlot(dir, target string, files map[string][]byte) error {
-	if err := validateSlot(dir, target); err != nil {
+	if unchanged, err := matchSlot(dir, target, files); err != nil || unchanged {
 		return err
 	}
 	directory := slotDirectory(dir, target)
-	entries, err := slotEntries(directory)
-	if err == nil && len(entries) == len(files) && !slices.ContainsFunc(entries, func(entry os.DirEntry) bool {
-		old, err := os.ReadFile(filepath.Join(directory, entry.Name()))
-		content, ok := files[entry.Name()]
-		return err != nil || !ok || !bytes.Equal(old, content)
-	}) {
-		return nil
-	}
 	parent := filepath.Dir(directory)
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return err
