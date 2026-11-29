@@ -33,7 +33,7 @@ func TestRegistryDeploymentSelection(t *testing.T) {
 		rejected string
 	}{
 		{name: "npm", packages: []json.RawMessage{oci}, selector: protocol.RegistrySource{Package: &protocol.PackageSelection{RegistryType: "npm"}}, rejected: "no matching OCI, npm or PyPI package"},
-		{name: "infer HTTP OCI", packages: []json.RawMessage{httpOCI}, want: &deployment{image: "ghcr.io/acme/example:1.0.0", port: 8082}},
+		{name: "infer HTTP OCI", packages: []json.RawMessage{httpOCI}, remotes: []mcpregistry.Transport{remote}, want: &deployment{image: "ghcr.io/acme/example:1.0.0", port: 8082}},
 		{name: "HTTP endpoint Holon cannot reach", packages: []json.RawMessage{invalidHTTP}, rejected: "transport.url must be"},
 		{name: "invalid HTTP package is still a candidate", packages: []json.RawMessage{invalidHTTP, oci}, rejected: "ambiguous"},
 		{name: "remotes only", remotes: []mcpregistry.Transport{remote}, rejected: remote.URL},

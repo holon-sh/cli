@@ -620,6 +620,9 @@ func TestDevSendsClientsAndPagesOnFirstStart(t *testing.T) {
 					overlay := overlayEntries(t, reload.body)
 					var plan runtimecontract.Plan
 					_ = json.Unmarshal(overlay[runtimecontract.PlanFile], &plan)
+					if _, browser := overlay["generated/holon-ui/index.mjs"]; plan.Prepare != nil && !browser {
+						t.Error("page build requested without the browser client in the overlay")
+					}
 					sends = append(sends, send{clients: strings.Contains(string(overlay[client]), "lookup"), page: plan.Prepare != nil})
 				}
 			}
