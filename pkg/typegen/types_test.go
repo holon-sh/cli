@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/holon-sh/cli/pkg/mcpcontract"
-	"github.com/holon-sh/om/compile"
+	"github.com/holon-sh/om"
 )
 
 // fileInfo is a recursive entry holding an owner. Tools walk and stat both define it, in their inputs
@@ -395,7 +395,7 @@ func TestDecodesResults(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		compiled, err := compile.Compile(t.Context(), []byte(pets), nil)
+		compiled, err := om.Compile(t.Context(), om.OpenAPI{Data: []byte(pets)})
 		if err != nil {
 			t.Fatal(err)
 		}
