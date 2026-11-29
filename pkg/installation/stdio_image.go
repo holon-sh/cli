@@ -16,10 +16,7 @@ import (
 var bridgePayloads embed.FS
 
 var loadBridges = sync.OnceValues(func() (ociimage.Bridges, error) {
-	payloads, err := fs.Sub(bridgePayloads, "bridge-payloads")
-	if err != nil {
-		return nil, err
-	}
+	payloads, _ := fs.Sub(bridgePayloads, "bridge-payloads")
 	return ociimage.LoadBridges(payloads)
 })
 
