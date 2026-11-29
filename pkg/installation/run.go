@@ -398,22 +398,17 @@ func gitStatusRevision(command *exec.Cmd) (protocol.Revision, error) {
 	if err := command.Start(); err != nil {
 		return protocol.Revision{}, err
 	}
-	const oidPrefix = "# branch.oid "
 	status := bufio.NewReader(stdout)
 	var revision protocol.Revision
 	for err == nil {
-		prefix, _ := status.Peek(len(oidPrefix))
-		if bytes.HasPrefix(prefix, []byte(oidPrefix)) {
-			var line string
-			line, err = status.ReadString('\n')
-			revision.Commit = strings.TrimSpace(line[len(oidPrefix):])
-		} else {
-			var line []byte
-			line, err = status.ReadSlice('\n')
-			revision.Dirty = revision.Dirty || len(line) != 0 && !bytes.HasPrefix(line, []byte("# "))
-			for err == bufio.ErrBufferFull {
-				_, err = status.ReadSlice('\n')
-			}
+		var line []byte
+		line, err = status.ReadSlice('\n')
+		if commit, ok := bytes.CutPrefix(line, []byte("# branch.oid ")); ok {
+			revision.Commit = string(bytes.TrimSpace(commit))
+		}
+		revision.Dirty = revision.Dirty || len(line) != 0 && !bytes.HasPrefix(line, []byte("# "))
+		for err == bufio.ErrBufferFull {
+			_, err = status.ReadSlice('\n')
 		}
 	}
 	if err == io.EOF {
