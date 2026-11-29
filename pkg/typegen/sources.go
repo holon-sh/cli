@@ -7,7 +7,6 @@
 package typegen
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -79,16 +78,6 @@ func (Registry) server()           {}
 func (OpenAPI) server()            {}
 func (*Document) server()          {}
 
-// NewEndpoint accepts an HTTP(S) MCP URL without credentials or a fragment.
-func NewEndpoint(url string) (Endpoint, error) {
-	return Endpoint(url), mcpregistry.ValidateEndpoint(url)
-}
-
-// NewRegistry accepts a registry server version with a namespaced name and an exact version.
-func NewRegistry(ref protocol.RegistryRef) (Registry, error) {
-	return Registry(ref), validRegistryRef(ref)
-}
-
 var registryPath = regexp.MustCompile(`^/v0(?:\.1)?/servers/([^/]+)/versions/([^/]+)$`)
 
 // ParseSource reads one [ALIAS=]PATH or URL argument. Paths are resolved against the working directory.
@@ -111,9 +100,10 @@ func ParseSource(arg string) (Source, error) {
 		if m := registryPath.FindStringSubmatch(u.EscapedPath()); m != nil {
 			name, _ := url.PathUnescape(m[1])
 			version, _ := url.PathUnescape(m[2])
-			source.Server, err = NewRegistry(protocol.RegistryRef{Name: name, Version: version, Registry: u.Scheme + "://" + u.Host})
+			ref := protocol.RegistryRef{Name: name, Version: version, Registry: u.Scheme + "://" + u.Host}
+			source.Server, err = Registry(ref), validRegistryRef(ref)
 		} else {
-			source.Server, err = NewEndpoint(arg)
+			source.Server, err = Endpoint(arg), mcpregistry.ValidateEndpoint(arg)
 		}
 	}
 	if len(source.Alias) > 49 {
@@ -149,18 +139,6 @@ type Consumer struct {
 	Sources []Source
 }
 
-func (c Consumer) installed(target string) error {
-	switch target {
-	case TargetTS, TargetUI:
-		return installedRuntime(c.Dir, NodePackages[target])
-	case TargetPy:
-		if pythonEnvironment(c.Dir) == "" {
-			return fmt.Errorf("%s has no Python environment", c.Dir)
-		}
-	}
-	return nil
-}
-
 // serverEntry resolves a path source: path is an entry file, or a directory holding exactly one of
 // server.py, src/server.py, server.ts, src/server.ts, server.js, src/server.js (and server.go).
 // It returns the application root (the directory above src/), the entry relative to it, and its language.
@@ -191,16 +169,10 @@ func serverEntry(path string) (root, entry, language string, err error) {
 			return "", "", "", fmt.Errorf("%s is not a server entry: expected one of %s", path, strings.Join(entryFiles, ", "))
 		}
 	}
-	switch filepath.Ext(entry) {
-	case ".py":
-		language = "python"
-	case ".ts", ".js":
-		language = "typescript"
-	case ".go":
-		language = "go"
-	}
-	return root, filepath.ToSlash(entry), language, nil
+	return root, filepath.ToSlash(entry), entryLanguages[filepath.Ext(entry)], nil
 }
+
+var entryLanguages = map[string]string{".py": "python", ".ts": "typescript", ".js": "typescript", ".go": "go"}
 
 var notKey = regexp.MustCompile(`[^a-z0-9-]+`)
 
@@ -212,13 +184,6 @@ func ServerKey(serverName string) string {
 	return strings.TrimRight(key[:min(len(key), 49)], "-")
 }
 
-func readTypeJSON(path string, out any) error {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	return json.Unmarshal(data, out)
-}
 func lexicallyInside(path, root string) bool {
 	relative, err := filepath.Rel(root, path)
 	return err == nil && filepath.IsLocal(relative)

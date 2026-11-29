@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -101,7 +102,9 @@ func fakeRun(results map[string]any) func(context.Context, string, string, []str
 			return fmt.Errorf("runner asked %q", args[3:])
 		}
 		var descriptor struct{ Name string }
-		if err := readTypeJSON(filepath.Join(args[1], "server.json"), &descriptor); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if data, err := os.ReadFile(filepath.Join(args[1], "server.json")); err == nil {
+			_ = json.Unmarshal(data, &descriptor)
+		} else if !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
 		switch result := results[descriptor.Name].(type) {
