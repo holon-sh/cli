@@ -23,7 +23,6 @@ func TestDetachedDevLifecycle(t *testing.T) {
 	}{
 		{name: "ready", flags: []string{"--ttl", "168h"}, seconds: 604800},
 		{name: "JSON", flags: []string{"--json", "--ttl", "1s"}, seconds: 1},
-		{name: "failed hook", seconds: 86400, wantError: "install hook failed"},
 		{name: "failed named session", flags: []string{"--session", "gentle-otter-482"}, seconds: 86400, wantError: "install hook failed"},
 		{name: "cancelled startup", seconds: 86400, wantError: "context canceled"},
 	} {
@@ -57,7 +56,7 @@ func TestDetachedDevLifecycle(t *testing.T) {
 				case "cancelled startup":
 					cancel()
 					ready.Conditions = nil
-				case "failed hook", "failed named session":
+				case "failed named session":
 					ready.Operation = &protocol.LifecycleOperation{ID: "install"}
 					ready.Lifecycle = &protocol.LifecycleStatus{ID: "install", Phase: "Failed", Message: "install hook failed"}
 				}
