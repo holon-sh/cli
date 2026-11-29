@@ -74,7 +74,7 @@ func projectRecipe(dir string) (recipe.Recipe, error) {
 	if err != nil {
 		return recipe.Recipe{}, err
 	}
-	if _, err := snapshotSource(filepath.Base(dir), resolved, root, false); err != nil {
+	if _, err := snapshotSource(filepath.Base(dir), resolved, root, nil); err != nil {
 		return recipe.Recipe{}, err
 	}
 	return recipe.Read(os.DirFS(root))

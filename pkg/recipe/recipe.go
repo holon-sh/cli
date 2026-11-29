@@ -103,8 +103,10 @@ func node(source fs.FS, files []string) (Recipe, error) {
 	if !slices.Contains(files, "package.json") {
 		return Recipe{}, nil
 	}
-	if other := keep(otherNodeLocks, func(name string) bool { return slices.Contains(files, name) }); len(other) > 0 {
-		return Recipe{}, fmt.Errorf("found %s: Node.js projects install with npm or pnpm", other[0])
+	for _, lock := range otherNodeLocks {
+		if slices.Contains(files, lock) {
+			return Recipe{}, fmt.Errorf("found %s: Node.js projects install with npm or pnpm", lock)
+		}
 	}
 	data, err := fs.ReadFile(source, "package.json")
 	if err != nil {
@@ -129,7 +131,8 @@ func node(source fs.FS, files []string) (Recipe, error) {
 		return Recipe{}, fmt.Errorf("package.json declares the package managers %s", strings.Join(declared, " and "))
 	}
 	manager := "npm"
-	if slices.Contains(files, "pnpm-lock.yaml") || slices.Contains(files, "pnpm-workspace.yaml") {
+	locked := slices.Contains(files, "pnpm-lock.yaml")
+	if locked || slices.Contains(files, "pnpm-workspace.yaml") {
 		manager = "pnpm"
 	}
 	if len(declared) == 1 {
@@ -148,7 +151,7 @@ func node(source fs.FS, files []string) (Recipe, error) {
 	recipe.Deploy.Build = recipe.Build
 	if manager == "pnpm" {
 		recipe.Deploy.Build = slices.Concat(recipe.Build, [][]string{{"rm", "-f", "node_modules/.modules.yaml", "node_modules/.pnpm-workspace-state-v1.json"}})
-		if slices.Contains(files, "pnpm-lock.yaml") {
+		if locked {
 			recipe.Deploy.Install = [][]string{{"pnpm", "install", "--frozen-lockfile"}}
 		}
 	}

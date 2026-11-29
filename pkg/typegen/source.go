@@ -136,10 +136,10 @@ func generatedSource(root, path string) bool {
 // SnapshotSource copies dir's source into destination, or only fingerprints it when destination is
 // empty.
 func SnapshotSource(name, dir, destination string) (string, error) {
-	return snapshotSource(name, dir, destination, true)
+	return snapshotSource(name, dir, destination, sha256.New())
 }
 
-func snapshotSource(name, dir, destination string, fingerprint bool) (string, error) {
+func snapshotSource(name, dir, destination string, digest hash.Hash) (string, error) {
 	info, err := os.Lstat(dir)
 	if err != nil {
 		return "", fmt.Errorf("build context for %s: %w", name, err)
@@ -154,10 +154,6 @@ func snapshotSource(name, dir, destination string, fingerprint bool) (string, er
 	rules, err := ReadSourceRules(root)
 	if err != nil {
 		return "", err
-	}
-	var digest hash.Hash
-	if fingerprint {
-		digest = sha256.New()
 	}
 	var buffer []byte
 	err = filepath.WalkDir(root, func(path string, item fs.DirEntry, walkErr error) error {
