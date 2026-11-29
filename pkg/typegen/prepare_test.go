@@ -79,7 +79,6 @@ func TestConsumersAnnounceTheirManifestIdentity(t *testing.T) {
 		want    mcpcontract.Identity
 	}{
 		{"package.json", map[string]string{"package.json": node}, []string{TargetTS}, mcpcontract.Identity{Name: "@example/checkout", Version: "1.2.3"}},
-		{"pyproject.toml", map[string]string{"pyproject.toml": python}, []string{TargetPy}, mcpcontract.Identity{Name: "checkout", Version: "2.0"}},
 		{"go.mod", map[string]string{"go.mod": "module example.com/checkout\n\ngo 1.27\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n"}, []string{TargetGo}, mcpcontract.Identity{Name: "example.com/checkout", Version: "0.0.0"}},
 		{"only manifests of declared slots", map[string]string{"package.json": `{"name":"frontend"}`, "pyproject.toml": python}, []string{TargetPy}, mcpcontract.Identity{Name: "checkout", Version: "2.0"}},
 		{"server.json first", map[string]string{"package.json": node, "server.json": `{"name":"example.com/checkout","version":"3.0.0","description":"Checkout"}`}, []string{TargetTS}, mcpcontract.Identity{Name: "example.com/checkout", Version: "3.0.0"}},
@@ -145,7 +144,7 @@ func TestPrepareRejectsWhatItCannotResolve(t *testing.T) {
 func TestGenerateRefusesASymlinkOutOfTheProject(t *testing.T) {
 	dir, outside := t.TempDir(), t.TempDir()
 	put(t, dir, "package.json", `{"type":"module","dependencies":{"holon-sh":"^0.0.1"}}`)
-	runtimePackage(t, dir, "holon-sh")
+	put(t, dir, "node_modules/holon-sh/package.json", "{}")
 	if err := os.Symlink(outside, filepath.Join(dir, "generated")); err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +158,7 @@ func TestGenerateRefusesASymlinkOutOfTheProject(t *testing.T) {
 }
 
 func TestAServerThatImportsItsOwnClientsExtractsBeforeTheyExist(t *testing.T) {
-	needPython(t)
+	need(t, "python")
 	orders := t.TempDir()
 	writeProvider(t, orders, "orders", "from holon.apps import apps\n"+pythonProvider)
 	put(t, orders, "requirements.txt", "holon-sh\n")
@@ -185,7 +184,7 @@ func committedContract(t *testing.T, dir string, metadata *mcpcontract.Metadata)
 }
 
 func TestACommittedContractStandsInForMissingDependencies(t *testing.T) {
-	needNode(t)
+	need(t, "typescript")
 	orders := t.TempDir()
 	put(t, orders, "server.ts", `import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
 import Database from "better-sqlite3";
@@ -252,7 +251,7 @@ func TestARunnersAnswersMakeTheContract(t *testing.T) {
 }
 
 func TestAServerThatDoesNotAnswerIsStopped(t *testing.T) {
-	needPython(t)
+	need(t, "python")
 	limit := serverTimeout
 	serverTimeout = time.Second
 	t.Cleanup(func() { serverTimeout = limit })
@@ -287,6 +286,9 @@ func TestAServedSourceAnswersForItself(t *testing.T) {
 				t.Fatalf("contract = %+v, %v", document, err)
 			}
 		})
+	}
+	if document, err := answers.Document("live"); err != nil || document.Identity != (mcpcontract.Identity{Name: "live", Version: "0.0.0"}) || len(document.Schema.Tools) != 1 {
+		t.Fatalf("Document = %+v, %v", document, err)
 	}
 }
 

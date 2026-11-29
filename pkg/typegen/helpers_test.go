@@ -9,9 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
-	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -65,55 +63,9 @@ func writeProvider(t *testing.T, root, name, source string) {
 	put(t, root, "server.json", string(mustJSON(t, map[string]any{"name": "example.com/" + name, "version": "1.0.0", "description": name})))
 }
 
-// runtimePackage marks an SDK as installed for filesystem tests.
-func runtimePackage(t *testing.T, app, pkg string) string {
+func need(t *testing.T, language string) {
 	t.Helper()
-	dir := filepath.Join(app, "node_modules", pkg)
-	put(t, dir, "package.json", `{"name":"`+pkg+`","version":"0.0.1","exports":{"./runtime":{"types":"./runtime.d.ts"}}}`)
-	return dir
-}
-
-// typeScriptApp checks generated clients against the installed SDK and compiler.
-func typeScriptApp(t *testing.T) string {
-	t.Helper()
-	needNode(t)
-	app := t.TempDir()
-	put(t, app, "package.json", `{"type":"module","dependencies":{"holon-sh":"^0.0.1"}}`)
-	put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","allowImportingTsExtensions":true}}`)
-	modules, err := filepath.Abs("../../tooling/typescript/node_modules")
-	if err == nil {
-		err = os.Symlink(modules, filepath.Join(app, "node_modules"))
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	return app
-}
-
-// pythonApp checks generated clients against the installed SDK and mypy.
-func pythonApp(t *testing.T) string {
-	t.Helper()
-	app := t.TempDir()
-	venv, err := filepath.Abs("../../tooling/python/.venv")
-	if err == nil {
-		err = os.Symlink(venv, filepath.Join(app, ".venv"))
-	}
-	if err != nil || exec.CommandContext(t.Context(), pythonEnvironment(app), "-c", "import mypy").Run() != nil {
-		t.Skip("mypy is not installed in tooling/python/.venv")
-	}
-	put(t, app, "pyproject.toml", "[project]\nname = \"caller\"\nversion = \"1\"\ndependencies = [\"holon-sh\"]\n")
-	return app
-}
-
-func needPython(t *testing.T) {
-	t.Helper()
-	if _, err := typeLanguages["python"].localProgram(context.Background()); err != nil {
-		t.Skip(err)
-	}
-}
-func needNode(t *testing.T) {
-	t.Helper()
-	if _, err := typeLanguages["typescript"].localProgram(context.Background()); err != nil {
+	if _, err := typeLanguages[language].localProgram(context.Background()); err != nil {
 		t.Skip(err)
 	}
 }
@@ -208,20 +160,4 @@ func authenticatedRegistry(t *testing.T, metadata *mcpcontract.Metadata) *http.C
 		}
 		return inner.RoundTrip(request)
 	})}
-}
-
-// registryImageSource resolves the test OCI package through the public registry source API.
-func registryImageSource(t *testing.T, image *http.Client) (Source, *http.Client) {
-	t.Helper()
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"server":{"name":"example.com/orders","version":"1.0.0","description":"Orders","packages":[{"registryType":"oci","identifier":"images.example/orders:1.0.0"}]}}`))
-	}))
-	t.Cleanup(server.Close)
-	source := Source{Server: Registry{Name: "example.com/orders", Version: "1.0.0", Registry: server.URL}}
-	client := &http.Client{Transport: hostTransport{
-		strings.TrimPrefix(server.URL, "https://"): server.Client().Transport,
-		"images.example": image.Transport,
-	}}
-	return source, client
 }

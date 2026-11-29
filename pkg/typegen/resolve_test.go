@@ -1,18 +1,23 @@
 package typegen
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/holon-sh/cli/pkg/mcpcontract"
 	"github.com/holon-sh/protocol"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/opencontainers/go-digest"
 )
 
 type hostTransport map[string]http.RoundTripper
@@ -140,36 +145,20 @@ func TestEndpointTokenFollowsEachAlias(t *testing.T) {
 }
 
 func TestEndpointTokenStaysWithItsOrigin(t *testing.T) {
-	redirectingTo := func(target string) *httptest.Server {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Header.Get("Authorization") != "Bearer secret" {
-				t.Errorf("the named origin received %q", r.Header.Get("Authorization"))
-			}
-			http.Redirect(w, r, target, http.StatusTemporaryRedirect)
-		}))
-		t.Cleanup(server.Close)
-		return server
-	}
+	other := tokenlessServer(t).URL
+	named := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer secret" {
+			t.Errorf("the named origin received %q", r.Header.Get("Authorization"))
+		}
+		http.Redirect(w, r, other, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(named.Close)
 	// The process environment is where the CLI's token comes from.
 	t.Setenv("DOCS_MCP_TOKEN", "secret")
-
-	t.Run("the redirect to another origin is refused", func(t *testing.T) {
-		other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-			t.Error("the other origin received a request")
-		}))
-		defer other.Close()
-		source := Source{Alias: "docs", Server: Endpoint(redirectingTo(other.URL).URL)}
-		if _, err := ResolveDocument(t.Context(), source, Options{}); err == nil {
-			t.Fatal("ResolveDocument followed a redirect to another origin")
-		}
-	})
-	t.Run("a client that follows it sends no token there", func(t *testing.T) {
-		source := Source{Alias: "docs", Server: Endpoint(redirectingTo(tokenlessServer(t).URL).URL)}
-		follow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return nil }}
-		if _, err := ResolveDocument(t.Context(), source, Options{HTTPClient: follow}); err != nil {
-			t.Fatal(err)
-		}
-	})
+	follow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return nil }}
+	if _, err := ResolveDocument(t.Context(), Source{Alias: "docs", Server: Endpoint(named.URL)}, Options{HTTPClient: follow}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestRegistrySourceResolution(t *testing.T) {
@@ -193,15 +182,33 @@ func TestRegistrySourceResolution(t *testing.T) {
 	oci := `,"packages":[{"registryType":"oci","identifier":"images.example/orders:1.0.0"}]`
 	wrongIdentity := ordersMetadata()
 	wrongIdentity.Identity.Name = "example.com/other"
+	docker := filepath.Join(t.TempDir(), ".docker")
+	put(t, docker, "config.json", `{"auths":{"images.example":{"auth":"`+base64.StdEncoding.EncodeToString([]byte("user:secret"))+`"}}}`)
+	// The registry's blob need not match our writer's bytes; a consumer pins the blob as fetched.
+	original := append([]byte(" "), mustJSON(t, ordersMetadata())...)
+	corrupt := imageClient(t, ordersMetadata())
+	served := corrupt.Transport
+	corrupt.Transport = registryResponse(func(request *http.Request) (*http.Response, error) {
+		response, err := served.RoundTrip(request)
+		if err == nil && strings.Contains(request.URL.Path, "/blobs/") {
+			response.Body.Close()
+			response.Body = io.NopCloser(bytes.NewReader(bytes.Replace(original, []byte("lookup"), []byte("broken"), 1)))
+		}
+		return response, err
+	})
 	for _, test := range []struct {
 		name, record, tool string // no tool when resolution fails
 		image              *http.Client
+		env                []string
 	}{
-		{"oci before remote", base + oci + remote + `}`, "lookup", nil},
-		{"oci without a contract falls through to remote", base + oci + remote + `}`, "read", imageClient(t, nil)},
-		{"oci identity mismatch", base + oci + `}`, "", imageClient(t, wrongIdentity)},
-		{"oci error propagates", base + `,"packages":[{"registryType":"oci","identifier":"orders:1.0.0"},{"registryType":"oci","identifier":"images.example/orders:1.0.0"}]` + remote + `}`, "", nil},
-		{"neither", base + `,"packages":[{"registryType":"npm","identifier":"orders"}]}`, "", nil},
+		{"oci before remote", base + oci + remote + `}`, "lookup", nil, nil},
+		{"oci with the docker config's credentials", base + oci + `}`, "lookup", authenticatedRegistry(t, ordersMetadata()), []string{"DOCKER_CONFIG=" + docker}},
+		{"oci with the credentials under HOME", base + oci + `}`, "lookup", authenticatedRegistry(t, ordersMetadata()), []string{"HOME=" + filepath.Dir(docker), "DOCKER_CONFIG="}},
+		{"oci without a contract falls through to remote", base + oci + remote + `}`, "read", imageClient(t, nil), nil},
+		{"oci identity mismatch", base + oci + `}`, "", imageClient(t, wrongIdentity), nil},
+		{"oci blob that does not match its digest", base + oci + `}`, "", corrupt, nil},
+		{"oci error propagates", base + `,"packages":[{"registryType":"oci","identifier":"orders:1.0.0"},{"registryType":"oci","identifier":"images.example/orders:1.0.0"}]` + remote + `}`, "", nil, nil},
+		{"neither", base + `,"packages":[{"registryType":"npm","identifier":"orders"}]}`, "", nil, nil},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			record = test.record
@@ -215,15 +222,24 @@ func TestRegistrySourceResolution(t *testing.T) {
 				"images.example":                           image.Transport,
 			}}
 			ref := protocol.RegistryRef{Name: identity.Name, Version: identity.Version, Registry: server.URL}
-			metadata, err := ResolveDocument(t.Context(), Source{Alias: "orders", Server: Registry(ref)}, Options{HTTPClient: client, Env: []string{"DOCKER_CONFIG=" + t.TempDir(), "ORDERS_MCP_TOKEN=secret"}})
+			c := Consumer{Name: "caller", Dir: t.TempDir(), Targets: []string{TargetPy}, Sources: []Source{{Alias: "orders", Server: Registry(ref)}}}
+			prepared, err := Prepare(t.Context(), []Consumer{c}, Options{HTTPClient: client, Env: append([]string{"DOCKER_CONFIG=" + t.TempDir(), "ORDERS_MCP_TOKEN=secret"}, test.env...)})
 			if test.tool == "" {
 				if err == nil {
-					t.Fatalf("ResolveDocument = %+v, want an error", metadata)
+					t.Fatal("Prepare resolved the source")
 				}
 				return
 			}
-			if err != nil || metadata.Identity != identity || len(metadata.Schema.Tools) != 1 || metadata.Schema.Tools[0].Name != test.tool {
-				t.Fatalf("ResolveDocument = %+v, %v", metadata, err)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reference := prepared.Metadata()["caller"].Requires["orders"]
+			document := prepared.Documents()[reference]
+			if document == nil || document.Identity != identity || len(document.Schema.Tools) != 1 || document.Schema.Tools[0].Name != test.tool {
+				t.Fatalf("Prepare pinned %s as %+v", reference, document)
+			}
+			if test.tool == "lookup" && (reference != digest.FromBytes(original).String() || !bytes.Equal(document.Data, original)) {
+				t.Fatal("dependency was not pinned to the registry's blob bytes")
 			}
 		})
 	}

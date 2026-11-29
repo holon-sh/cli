@@ -66,11 +66,7 @@ func TestServerDescribesItself(t *testing.T) {
 		"server.ts": "import { McpServer } from \"@modelcontextprotocol/server\";\nconst server = new McpServer({ name: \"example.com/checkout\", version: \"1.2.3\", description: \"Checkout\" });\nserver.registerTool(\"read\", {}, () => ({ content: [] }));\nexport default server;\n",
 	} {
 		t.Run(entry, func(t *testing.T) {
-			if entry == "server.py" {
-				needPython(t)
-			} else {
-				needNode(t)
-			}
+			need(t, entryLanguages[filepath.Ext(entry)])
 			root := t.TempDir()
 			put(t, root, entry, source)
 			want := mcpcontract.Identity{Name: "example.com/checkout", Version: "1.2.3"}

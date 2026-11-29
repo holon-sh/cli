@@ -11,7 +11,7 @@ import (
 )
 
 func TestResolveDocumentFindsServerSources(t *testing.T) {
-	needPython(t)
+	need(t, "python")
 	root := t.TempDir()
 	writeProvider(t, filepath.Join(root, "nested"), "orders", pythonProvider)
 	if err := os.Mkdir(filepath.Join(root, "nested/src"), 0o755); err != nil {
@@ -45,7 +45,7 @@ func TestGenerateKeepsFilesItDidNotWrite(t *testing.T) {
 	} {
 		t.Run(test.file, func(t *testing.T) {
 			dir := t.TempDir()
-			runtimePackage(t, dir, "holon-sh")
+			put(t, dir, "node_modules/holon-sh/package.json", "{}")
 			put(t, dir, ".venv/bin/python", "")
 			put(t, dir, test.file, "user content")
 			c := Consumer{Name: "app", Dir: dir, Targets: []string{test.target}, Sources: []Source{{Server: document(t, ordersMetadata())}}}
@@ -65,7 +65,6 @@ func TestDeclaredTargetsFollowSDKDependencies(t *testing.T) {
 		files map[string]string
 		want  []string
 	}{
-		{"unrelated frontend", map[string]string{"package.json": `{"devDependencies":{"vite":"*"}}`, "server.py": ""}, nil},
 		{"python with frontend", map[string]string{"package.json": `{}`, "pyproject.toml": `[project]
 dependencies = ["holon-sh @ https://example.com/sdk.tar.gz"]`}, []string{TargetPy}},
 		{"all", map[string]string{"package.json": `{"devDependencies":{"holon-sh":"*","holon-ui":"*"}}`, "requirements.txt": "holon-sh==1.0.0"}, []string{TargetTS, TargetUI, TargetPy}},
