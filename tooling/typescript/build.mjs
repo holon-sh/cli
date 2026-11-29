@@ -1,7 +1,7 @@
 // Bundle the standalone extractor and check runner into the archive pkg/tooling embeds.
 // Type checking uses the consumer's installed compiler and standard declarations.
 // The output is byte-for-byte reproducible from package-lock.json.
-import { closeSync, createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -36,7 +36,7 @@ for (const directory of [...packages].sort()) {
 
 const files = [
   ["runner.mjs", outputFiles[0].contents],
-  ["check.mjs", join(root, "check.mjs")],
+  ["check.mjs", readFileSync(join(root, "check.mjs"))],
   ["THIRD-PARTY-NOTICES.txt", Buffer.from(notices.join("\n\n"))],
 ];
 for (const directory of vendored) {
@@ -46,13 +46,13 @@ for (const directory of vendored) {
 }
 files.sort(([a], [b]) => a.localeCompare(b));
 
-function writeArchive(fd, files) {
-  const mtime = new Date(1980, 0, 1);
+function* archiveChunks(files) {
+  const options = { level: 9, mtime: new Date(1980, 0, 1) };
   const directory = [];
   let offset = 0;
   for (const [name, source] of files) {
     const data = typeof source === "string" ? readFileSync(source) : source;
-    const zip = zipSync({ [name]: [data, { mtime }] }, { level: 9 });
+    const zip = zipSync({ [name]: data }, options);
     const entry = Buffer.from(zip.buffer, zip.byteOffset, zip.byteLength);
 
     // A one-file ZIP ends with a central directory record and a 22-byte footer.
@@ -62,7 +62,7 @@ function writeArchive(fd, files) {
     const record = Buffer.from(entry.subarray(directoryStart, footerStart));
     record.writeUInt32LE(offset, 42); // Offset of the local file header.
     directory.push(record);
-    writeFileSync(fd, entry.subarray(0, directoryStart));
+    yield entry.subarray(0, directoryStart);
     offset += directoryStart;
   }
   const records = Buffer.concat(directory);
@@ -72,20 +72,15 @@ function writeArchive(fd, files) {
   footer.writeUInt16LE(files.length, 10);
   footer.writeUInt32LE(records.length, 12);
   footer.writeUInt32LE(offset, 16);
-  writeFileSync(fd, records);
-  writeFileSync(fd, footer);
+  yield records;
+  yield footer;
 }
 
 const archive = join(destination, "cli-tooling-ts.zip");
 const temporary = mkdtempSync(join(tmpdir(), "holon-tooling-"));
 try {
   const pending = join(temporary, "archive.zip");
-  const fd = openSync(pending, "w");
-  try {
-    writeArchive(fd, files);
-  } finally {
-    closeSync(fd);
-  }
+  await pipeline(archiveChunks(files), createWriteStream(pending));
   mkdirSync(destination, { recursive: true });
   await pipeline(createReadStream(pending), createWriteStream(archive));
 } finally {
