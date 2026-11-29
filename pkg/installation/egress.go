@@ -26,7 +26,7 @@ func newEgressCommand(config *commandConfig) *cobra.Command {
   holon egress get '*'`,
 			Args: cobra.ExactArgs(1),
 			RunE: func(cmd *cobra.Command, args []string) error {
-				return runEgress(cmd, config, args[0], false, nil)
+				return runEgress(cmd, config, args[0], nil)
 			},
 		},
 		&cobra.Command{
@@ -46,7 +46,7 @@ func newEgressCommand(config *commandConfig) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				return runEgress(cmd, config, args[0], true, allow)
+				return runEgress(cmd, config, args[0], &protocol.AppEgressPolicy{Allow: allow})
 			},
 		},
 		&cobra.Command{
@@ -59,13 +59,13 @@ func newEgressCommand(config *commandConfig) *cobra.Command {
   holon egress delete '*'`,
 			Args: cobra.ExactArgs(1),
 			RunE: func(cmd *cobra.Command, args []string) error {
-				return runEgress(cmd, config, args[0], true, nil)
+				return runEgress(cmd, config, args[0], &protocol.AppEgressPolicy{})
 			},
 		},
 	)
 }
 
-func runEgress(cmd *cobra.Command, config *commandConfig, app string, set bool, allow protocol.Egress) error {
+func runEgress(cmd *cobra.Command, config *commandConfig, app string, policy *protocol.AppEgressPolicy) error {
 	if app != egressAllApps && !protocol.ValidAppName(app) {
 		return fmt.Errorf("invalid app name %q", app)
 	}
@@ -76,11 +76,11 @@ func runEgress(cmd *cobra.Command, config *commandConfig, app string, set bool, 
 	}
 	var result protocol.EgressResponse
 	err = client.Call(ctx, protocol.AdminHost, protocol.ToolGetEgress, protocol.EgressRequest{App: app}, &result)
-	if err == nil && set {
+	if err == nil && policy != nil {
 		input := protocol.SetEgressRequest{
 			EgressRequest:     protocol.EgressRequest{App: app},
 			WritePrecondition: protocol.WritePrecondition{ExpectedRevision: result.Revision, CreateOnly: result.Revision == ""},
-			Policy:            protocol.AppEgressPolicy{Allow: allow},
+			Policy:            *policy,
 		}
 		result = protocol.EgressResponse{}
 		err = client.Call(ctx, protocol.AdminHost, protocol.ToolSetEgress, input, &result)
