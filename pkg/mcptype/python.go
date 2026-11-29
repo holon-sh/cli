@@ -81,7 +81,7 @@ func pythonOverloaded(lines []string) []string {
 
 type pythonEmitter struct {
 	shapes  []string
-	names   *nameAllocator
+	names   nameAllocator
 	emitted map[*declaration]bool // Shared types already written.
 	events  bool
 	// Python evaluates TypedDict fields and alias values on import, so while a shape's recursive
@@ -245,7 +245,7 @@ func (e *pythonEmitter) input(value typ, name string) (string, []string) {
 		return strings.Join(inputs, " | "), arguments
 	}
 	input, argument := e.render(value, name), "_builtins.object"
-	if e.names.used[input] {
+	if e.names[input] != 0 {
 		argument = "_typing.Unpack[" + input + "]"
 	} else if item, ok := strings.CutPrefix(input, "_builtins.dict[_builtins.str, "); ok {
 		argument = strings.TrimSuffix(item, "]")

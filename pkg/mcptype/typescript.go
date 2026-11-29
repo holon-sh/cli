@@ -99,7 +99,7 @@ func joinTypeScript(items []typ, separator string) string {
 // generateTypeScript writes the declared types, then the interfaces of inputs, outputs, input
 // definitions and output definitions under the names given, leaving out any named "". Declared types
 // take identifiers that names does not hold yet, and names keeps them.
-func generateTypeScript(contracts map[string]catalog, names *nameAllocator, interfaces [4]string) string {
+func generateTypeScript(contracts map[string]catalog, names nameAllocator, interfaces [4]string) string {
 	var out strings.Builder
 	exports := make([]strings.Builder, 4)
 	for i, name := range interfaces {

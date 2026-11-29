@@ -24,19 +24,21 @@ type shape struct {
 // never depends on which tools share it. Inputs and outputs are named apart, each as the binding's
 // name, Input or Output, and the declaration's label. Declarations with one label take it in the
 // order of their keys, the second and later ones with a number.
-func nameDeclarations(names *nameAllocator, binding string, tools catalog) {
-	for _, direction := range []string{"Input", "Output"} {
-		var refs []*declaration
-		for _, name := range sortedKeys(tools) {
-			declared := tools[name].input
-			if direction == "Output" {
-				declared = tools[name].output
-			}
-			refs = append(refs, declared.declared...)
-		}
-		slices.SortFunc(refs, func(a, b *declaration) int { return cmp.Or(cmp.Compare(a.label, b.label), cmp.Compare(a.key, b.key)) })
-		for _, ref := range refs {
-			ref.name = names.unique(typeIdentifier(binding) + direction + typeIdentifier(ref.label))
+func nameDeclarations(names nameAllocator, binding string, tools catalog) {
+	var inputs, outputs []*declaration
+	for _, tool := range tools {
+		inputs = append(inputs, tool.input.declared...)
+		outputs = append(outputs, tool.output.declared...)
+	}
+	bindingName := typeIdentifier(binding)
+	for _, group := range []struct {
+		direction string
+		refs      []*declaration
+	}{{"Input", inputs}, {"Output", outputs}} {
+		slices.SortFunc(group.refs, func(a, b *declaration) int { return cmp.Or(cmp.Compare(a.label, b.label), cmp.Compare(a.key, b.key)) })
+		prefix := bindingName + group.direction
+		for _, ref := range group.refs {
+			ref.name = names.unique(prefix + typeIdentifier(ref.label))
 		}
 	}
 }
