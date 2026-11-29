@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/fsnotify/fsnotify"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -268,11 +269,7 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 		if err := d.settle(ctx, stdout); err != nil {
 			return err
 		}
-		if d.rollout {
-			reportSessionProgress(d.session, d.options.output, deployingApps, progressWorking)
-		} else {
-			reportSessionProgress(d.session, d.options.output, watching, progressIdle)
-		}
+		reportSessionProgress(d.session, d.options.output, d.rollout)
 		changes := watcher.changes
 		if lifecyclePending(d.session) {
 			changes = nil
@@ -429,7 +426,7 @@ func (d *devLoop) apply(ctx context.Context) (bool, error) {
 	if err != nil || reflect.DeepEqual(resolved.Apps, d.manifest.Apps) {
 		return false, err
 	}
-	d.options.output.headline(deployingApps, progressWorking)
+	d.options.output.headline(deployingApps, tea.ProgramStateWorking)
 	d.unlock()
 	if d.unlock, err = lockSources(resolved); err != nil {
 		d.unlock = func() {}
@@ -447,7 +444,12 @@ func (d *devLoop) apply(ctx context.Context) (bool, error) {
 }
 
 func (d *devLoop) update(ctx context.Context, desired protocol.AppsRequest) error {
-	remove := removedApps(d.session.Apps, desired.Apps)
+	var remove []string
+	for _, app := range d.session.Apps {
+		if !app.Inherited && !slices.ContainsFunc(desired.Apps, func(kept protocol.App) bool { return kept.Name == app.Name }) {
+			remove = append(remove, app.Name)
+		}
+	}
 	updated, err := replaceExecution(ctx, d.manager, d.session.Name, d.session, desired, remove...)
 	if err != nil {
 		return err
@@ -456,22 +458,8 @@ func (d *devLoop) update(ctx context.Context, desired protocol.AppsRequest) erro
 		d.begin(app.Name)
 	}
 	for _, name := range remove {
-		d.options.output.removed(name)
+		d.options.output.status(name, "removed", tea.ProgramStateDone)
 	}
 	d.session, d.rollout = updated, true
 	return nil
-}
-
-func removedApps(running, desired []protocol.App) []string {
-	kept := make(sets.Set[string], len(desired))
-	for _, app := range desired {
-		kept.Insert(app.Name)
-	}
-	var removed []string
-	for _, app := range running {
-		if !app.Inherited && !kept.Has(app.Name) {
-			removed = append(removed, app.Name)
-		}
-	}
-	return removed
 }
