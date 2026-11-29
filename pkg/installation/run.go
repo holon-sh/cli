@@ -239,20 +239,14 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 }
 
 func (m *Client) sessionRecordPath(manifest manifestSpec, selection []string) string {
-	var key strings.Builder
-	key.Grow(len(m.client.baseURL) + len(manifest.file) + 2)
-	key.WriteString(m.client.baseURL)
-	key.WriteByte(0)
-	key.WriteString(manifest.file)
+	fields := make([]string, 0, 3+2*len(manifest.sources))
+	fields = append(fields, m.client.baseURL, manifest.file)
 	for _, app := range manifest.sources {
-		key.WriteByte(0)
-		key.WriteString(app.Name)
-		key.WriteByte(0)
-		key.WriteString(app.Path)
+		fields = append(fields, app.Name, app.Path)
 	}
-	key.WriteByte(0)
-	key.WriteString(strings.Join(selection, "\x00"))
-	return filepath.Join(filepath.Dir(m.statePath), digest.FromString(key.String()).Encoded()+".dev-session")
+	fields = append(fields, strings.Join(selection, "\x00"))
+	key := strings.Join(fields, "\x00")
+	return filepath.Join(filepath.Dir(m.statePath), digest.FromString(key).Encoded()+".dev-session")
 }
 
 func previousSession(ctx context.Context, manager *Client, recordPath string) protocol.SessionResponse {
