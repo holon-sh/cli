@@ -197,7 +197,7 @@ def freeze(finder: Finder) -> None:
 
 def forbid(owner: ModuleType, names: str, capability: str) -> None:
     for name in names.split():
-        real = getattr(owner, name, None)
+        real = getattr(owner, name)
         fail = unavailable(f"{owner.__name__}.{name}", capability)
         if isinstance(real, type):
             # A class stays a class, so annotations such as subprocess.Popen[bytes] still evaluate.
@@ -206,8 +206,7 @@ def forbid(owner: ModuleType, names: str, capability: str) -> None:
                 (real,),
                 {"__init__": fail, "__module__": real.__module__},
             )
-        if real is not None:
-            setattr(owner, name, fail)
+        setattr(owner, name, fail)
 
 
 class Loop(asyncio.SelectorEventLoop):
@@ -277,9 +276,7 @@ async def catalog(
         info, capabilities = client.server_info, client.server_capabilities
     return {
         "serverInfo": info.model_dump(by_alias=True, exclude_none=True) if info else {},
-        "capabilities": capabilities.model_dump(by_alias=True, exclude_none=True)
-        if capabilities
-        else {},
+        "capabilities": capabilities.model_dump(by_alias=True, exclude_none=True),
         "lists": lists,
     }
 
@@ -335,9 +332,7 @@ def contract(
 
 
 if __name__ == "__main__":
-    mode, root, entry, extensions, *methods = sys.argv[1:]
-    if mode != "contract":
-        sys.exit(f"unknown operation {mode}")
+    root, entry, extensions, *methods = sys.argv[2:]
     if not sys.flags.no_site:
         # Without site packages, the caller's environment or bytecode beside the sources, and with
         # the same string hashes, so set order does not vary between runs.

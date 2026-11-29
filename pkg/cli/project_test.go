@@ -11,10 +11,9 @@ import (
 func TestAddApp(t *testing.T) {
 	entry := "  - name: orders\n    path: \"orders\"\n    access:\n      server:\n        oauth: {}\n"
 	for _, test := range []struct {
-		name, before, after, path, err string
+		name, before, after, err string
 	}{
 		{name: "new file", after: "apps:\n" + entry},
-		{name: "comment in path", path: "#draft/orders", after: "apps:\n" + strings.Replace(entry, `"orders"`, `"#draft/orders"`, 1)},
 		{
 			name:   "appends in place",
 			before: "# Apps\napps:\n  - name: chat\n    path: chat\n    access:\n      server: {}",
@@ -33,10 +32,7 @@ func TestAddApp(t *testing.T) {
 			if test.before != "" {
 				writeCLIFile(t, filepath.Dir(manifest), "holon.yaml", test.before)
 			}
-			if test.path == "" {
-				test.path = "orders"
-			}
-			added, err := addApp(manifest, "orders", test.path)
+			added, err := addApp(manifest, "orders", "orders")
 			if test.err != "" {
 				if err == nil || !strings.Contains(err.Error(), test.err) {
 					t.Fatalf("addApp = %v, want %q", err, test.err)

@@ -12,41 +12,6 @@ import (
 	"github.com/holon-sh/cli/pkg/mcpcontract"
 )
 
-func TestPythonModulePassesItsIdentityAndOwnAppToTheRuntime(t *testing.T) {
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 is not installed")
-	}
-	identity := mcpcontract.Identity{Name: "a'b\"\\\n\r\t\x00\x1f\x7fé😀 ", Version: "1"}
-	request := GenerateRequest{Target: "python", Identity: identity, App: "caller", Own: "daily-digest"}
-	if err := json.Unmarshal([]byte(`{"tools": [{"name": "status", "inputSchema": {"type": "object"}}]}`), &request.OwnTools); err != nil {
-		t.Fatal(err)
-	}
-	files, err := Generate(t.Context(), request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	root := t.TempDir()
-	testfiles.Write(t, root, map[string][]byte{
-		"holon/apps/__init__.py": files["__init__.py"],
-		"holon/client.py":        []byte("import json\nclass Apps:\n    def __init__(self, identity, contracts, bindings, *, own):\n        print(json.dumps({'identity': identity, 'contracts': contracts, 'own': own}))\ndef __getattr__(name):\n    return object\n"),
-	})
-	command := exec.CommandContext(t.Context(), python, "-c", "import holon.apps")
-	command.Dir = root
-	output, err := command.CombinedOutput()
-	if err != nil {
-		t.Fatalf("generated module failed to import: %v\n%s", err, output)
-	}
-	var got struct {
-		Identity  mcpcontract.Identity
-		Contracts map[string]any
-		Own       string
-	}
-	if err := json.Unmarshal(output, &got); err != nil || got.Identity != identity || len(got.Contracts) != 0 || got.Own != "daily-digest" {
-		t.Fatalf("runtime received %s, %v; want identity %+v, no contracts and own app daily-digest", output, err, identity)
-	}
-}
-
 // orderContract has a tool, a tool named like a Promise method, a resource and an event.
 const orderContract = `{"tools": [
         {"name": "get_order", "inputSchema": {"type": "object", "additionalProperties": false,
@@ -79,14 +44,18 @@ class _App:
         self.tools = SimpleNamespace(**{tool["name"]: _method(tool["name"]) for tool in contract["tools"]})
 class Apps:
     def __init__(self, identity: object, contracts: dict[str, Any], bindings: Any = None, *, own: str | None = None) -> None:
+        self.identity, self.own = identity, own
         self._apps = {name: _App(contract) for name, contract in contracts.items() if bindings is None or name in bindings}
     def __getitem__(self, name: str) -> _App:
         return self._apps[name]
 `
 
 // A tool that is not named as an identifier has a method that is typed like any other and calls it,
-// in a module that passes mypy.
+// in a module that passes mypy and hands the runtime its identity and own app.
 func TestPythonMethodsCallToolsNamedOtherwise(t *testing.T) {
+	if plain, err := generate(t, `{"target": "python", "identity": {"name": "a", "version": "1"}, "app": "a"}`); err != nil || plain[PythonOwnTypes] != nil {
+		t.Fatalf("a client without an own app: %v, with %s", err, plain[PythonOwnTypes])
+	}
 	python := "python3"
 	if environment := os.Getenv("VIRTUAL_ENV"); environment != "" {
 		python = filepath.Join(environment, "bin", "python")
@@ -94,13 +63,14 @@ func TestPythonMethodsCallToolsNamedOtherwise(t *testing.T) {
 	if exec.CommandContext(t.Context(), python, "-c", "import mypy").Run() != nil {
 		t.Skip("mypy is not installed")
 	}
-	nested := testfiles.Read(t, "testdata", "nested-types.json")
-	files, err := generationCase{input: `{"target": "python", "identity": {"name": "checkout", "version": "1.0.0"}, "app": "checkout", "requires": {"orders": {"name": "orders", "version": "1.0.0"}},
-		"contracts": {"orders": ` + orderContract + `, "with-hyphen": ` + orderContract + `, "mysql": ` + nested + `, "empty": {"tools": []}, "schemas": ` + kitchenSink + `}}`}.run(t)
+	identity := mcpcontract.Identity{Name: "a'b\"\\\n\r\t\x00\x1f\x7fé😀 ", Version: "1"}
+	files, err := generate(t, `{"target": "python", "identity": {"name": "a'b\"\\\n\r\t\u0000\u001f\u007fé😀 ", "version": "1"}, "app": "checkout", "requires": {"orders": {"name": "orders", "version": "1.0.0"}},
+		"own": "daily-digest", "own_tools": {"tools": [{"name": "status", "inputSchema": {"type": "object"}}]},
+		"contracts": {"orders": `+orderContract+`, "with-hyphen": `+orderContract+`, "empty": {"tools": []}, "schemas": `+kitchenSink+`}}`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	files = map[string][]byte{"holon/apps/__init__.py": files["__init__.py"], "holon/client.py": []byte(pythonRuntime), "holon/ext/files.py": []byte("class File: ...\n"), "mcp/types.py": []byte("class InputResponses: ...\n"), "holon/ext/events.py": []byte("from typing import Generic, TypeVar\nD = TypeVar(\"D\")\nclass Subscription(Generic[D]): ...\n")}
+	files = map[string][]byte{"holon/apps/__init__.py": files["__init__.py"], "holon/apps/_own.py": files[PythonOwnTypes], "holon/client.py": []byte(pythonRuntime), "holon/ext/files.py": []byte("class File: ...\n"), "mcp/types.py": []byte("class InputResponses: ...\n"), "holon/ext/events.py": []byte("from typing import Generic, TypeVar\nD = TypeVar(\"D\")\nclass Subscription(Generic[D]): ...\n")}
 	files["typed.py"] = []byte(`from holon.apps import Inputs, Outputs, apps
 async def use(request: Inputs.schemas.runtime_run) -> Outputs.schemas.runtime_run:
     await apps.schemas.tools.runtime_run(code=1)
@@ -119,8 +89,12 @@ async def use(request: Inputs.schemas.runtime_run) -> Outputs.schemas.runtime_ru
 		t.Errorf("mypy reported something other than the wrong argument:\n%s", output)
 	}
 	// A client created without a binding that has renamed methods is left alone.
-	output = run("-c", `import asyncio; from holon.apps import apps, create_apps; create_apps({"orders": {}}); print(asyncio.run(apps["schemas"].tools.runtime_run()))`)
-	if output != "runtime.run\n" {
-		t.Fatalf("runtime_run called %q, want runtime.run", output)
+	output = run("-c", `import asyncio, json; from holon.apps import apps, create_apps; create_apps({"orders": {}}); print(json.dumps({"identity": apps.identity, "own": apps.own, "called": asyncio.run(apps["schemas"].tools.runtime_run())}))`)
+	var got struct {
+		Identity    mcpcontract.Identity
+		Own, Called string
+	}
+	if err := json.Unmarshal([]byte(output), &got); err != nil || got.Identity != identity || got.Own != "daily-digest" || got.Called != "runtime.run" {
+		t.Fatalf("runtime received %s, %v; want identity %+v, own app daily-digest and a call of runtime.run", output, err, identity)
 	}
 }

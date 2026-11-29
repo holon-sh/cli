@@ -71,9 +71,8 @@ type ClientConfig struct {
 	ConfigDir string
 	Output    io.Writer
 	// Interactive reports that a person reads Output, so a command may wait for them to sign in.
-	Interactive    bool
-	HTTPClient     *http.Client
-	RequestTimeout time.Duration
+	Interactive bool
+	HTTPClient  *http.Client
 }
 
 type authState struct {
@@ -145,7 +144,7 @@ func newLocalAuthManager(config ClientConfig) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	manager.client = newAPIClient(origin, config.HTTPClient, config.RequestTimeout)
+	manager.client = newAPIClient(origin, config.HTTPClient)
 	manager.statePath = filepath.Join(dir, "remotes", digest.FromBytes([]byte(manager.client.baseURL)).Encoded()+".tokens.json")
 	return manager, nil
 }
@@ -186,7 +185,7 @@ func (m *Client) token(ctx context.Context, audience string) (*oauth2.Token, err
 	if cached := m.state.Access[audience]; cached != nil && time.Until(cached.Expiry) > accessSafety {
 		return cached, nil
 	}
-	config, err := m.oauthConfig(ctx)
+	config, _, err := m.discover(ctx, *m.info.OAuth)
 	if err != nil {
 		return nil, err
 	}
@@ -289,18 +288,14 @@ func (m *Client) revokeRefreshTokens(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	_, revocation, err := m.discover(ctx, state.OAuth.Issuer, state.OAuth.CLIClientID)
+	_, endpoint, err := m.discover(ctx, state.OAuth)
 	if err != nil {
 		return err
 	}
-	return m.revoke(ctx, revocation, state.OAuth.CLIClientID, state.Refresh)
-}
-
-func (m *Client) revoke(ctx context.Context, endpoint, clientID, token string) error {
 	if endpoint == "" {
 		return fmt.Errorf("%w: issuer does not advertise a revocation endpoint", errOAuthFailed)
 	}
-	form := url.Values{"token": {token}, "token_type_hint": {"refresh_token"}, "client_id": {clientID}}
+	form := url.Values{"token": {state.Refresh}, "token_type_hint": {"refresh_token"}, "client_id": {state.OAuth.CLIClientID}}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		return err
@@ -320,8 +315,8 @@ func (m *Client) revoke(ctx context.Context, endpoint, clientID, token string) e
 // and returns its revocation endpoint beside the client configuration.
 //
 // [OIDC Discovery §4]: https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderConfig
-func (m *Client) discover(ctx context.Context, issuer, clientID string) (*oauth2.Config, string, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(issuer, "/")+"/.well-known/openid-configuration", nil)
+func (m *Client) discover(ctx context.Context, oauth protocol.OAuthInfo) (*oauth2.Config, string, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(oauth.Issuer, "/")+"/.well-known/openid-configuration", nil)
 	if err != nil {
 		return nil, "", fmt.Errorf("OIDC discovery: %w", errOAuthFailed)
 	}
@@ -332,22 +327,17 @@ func (m *Client) discover(ctx context.Context, issuer, clientID string) (*oauth2
 		Revocation string `json:"revocation_endpoint"`
 	}
 	status, body, err := m.identityRequest(request)
-	if err != nil || status != http.StatusOK || json.Unmarshal(body, &metadata) != nil || metadata.Issuer != issuer {
+	if err != nil || status != http.StatusOK || json.Unmarshal(body, &metadata) != nil || metadata.Issuer != oauth.Issuer {
 		return nil, "", cmp.Or(ctx.Err(), fmt.Errorf("OIDC discovery: %w", errOAuthFailed))
 	}
 	if !httpsURL(metadata.Token) || metadata.Device != "" && !httpsURL(metadata.Device) || metadata.Revocation != "" && !httpsURL(metadata.Revocation) {
 		return nil, "", errMalformedResponse
 	}
 	return &oauth2.Config{
-		ClientID: clientID,
+		ClientID: oauth.CLIClientID,
 		Scopes:   []string{"openid", "offline_access"},
 		Endpoint: oauth2.Endpoint{TokenURL: metadata.Token, DeviceAuthURL: metadata.Device, AuthStyle: oauth2.AuthStyleInParams},
 	}, metadata.Revocation, nil
-}
-
-func (m *Client) oauthConfig(ctx context.Context) (*oauth2.Config, error) {
-	config, _, err := m.discover(ctx, m.info.OAuth.Issuer, m.info.OAuth.CLIClientID)
-	return config, err
 }
 
 // identityRequest sends request to the identity provider and reads at most maxDiscoveryBytes of the response.
@@ -365,7 +355,7 @@ func (m *Client) identityRequest(request *http.Request) (int, []byte, error) {
 
 func (m *Client) oauthContext(ctx context.Context) context.Context {
 	client := *m.client.client
-	client.Timeout = m.client.timeout
+	client.Timeout = defaultHTTPTimeout
 	return context.WithValue(ctx, oauth2.HTTPClient, &client)
 }
 
@@ -456,7 +446,7 @@ func writePrivateFile(path string, data []byte) error {
 }
 
 func (m *Client) deviceToken(ctx context.Context) (string, error) {
-	config, err := m.oauthConfig(ctx)
+	config, _, err := m.discover(ctx, *m.info.OAuth)
 	if err != nil {
 		return "", err
 	}
@@ -530,7 +520,7 @@ func (m *Client) machineToken(ctx context.Context, audience string) (*oauth2.Tok
 	if cached := m.state.Access[audience]; cached != nil && time.Until(cached.Expiry) > accessSafety {
 		return cached, nil
 	}
-	config, err := m.oauthConfig(ctx)
+	config, _, err := m.discover(ctx, *m.info.OAuth)
 	if err != nil {
 		return nil, err
 	}

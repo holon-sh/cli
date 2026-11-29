@@ -121,6 +121,9 @@ func (e *pythonEmitter) emit(ref *declaration) {
 }
 
 func (e *pythonEmitter) render(value typ, name string) string {
+	if spelling := spelled[value.kind].python; spelling != "" {
+		return spelling
+	}
 	switch value.kind {
 	case kindDeclared:
 		if !value.ref.cyclic && !e.emitted[value.ref] {
@@ -130,21 +133,9 @@ func (e *pythonEmitter) render(value typ, name string) string {
 			return quoted(value.ref.name)
 		}
 		return value.ref.name
-	case kindNever:
-		return "_typing.Never"
-	case kindString:
-		return "_builtins.str"
-	case kindInteger:
-		return "_builtins.int"
-	case kindNumber:
-		return "_builtins.float"
-	case kindBoolean:
-		return "_builtins.bool"
 	case kindFile:
 		e.files = true
 		return "_File"
-	case kindNull:
-		return "None"
 	case kindLiteral:
 		switch literal := value.literal.(type) {
 		case string:
@@ -196,8 +187,7 @@ func (e *pythonEmitter) render(value typ, name string) string {
 			if item.kind != kindObject {
 				return "_builtins.object"
 			}
-			for _, key := range sortedKeys(item.fields) {
-				member := item.fields[key]
+			for key, member := range item.fields {
 				if previous, ok := combined[key]; ok && !reflect.DeepEqual(previous, member) {
 					return "_builtins.object"
 				}
@@ -335,18 +325,14 @@ func generatePython(contracts, events map[string]catalog, own string, ownTools c
 			subscriptions = append(subscriptions, fmt.Sprintf("    def subscribe(self, name: _typing.Literal[%s], arguments: %s, /, *, cursor: _builtins.str | None = ..., max_age: _builtins.float | None = ..., delivery: _typing.Literal[\"poll\", \"push\"] | None = ..., on_gap: _typing.Callable[[], _builtins.object] | None = ...) -> _Subscription[%s]: ...", quoted(name), arguments, data))
 		}
 		eventMethods := append([]string{"    async def list(self) -> _builtins.list[_builtins.dict[_builtins.str, _typing.Any]]: ..."}, pythonOverloaded(subscriptions)...)
-		var app []string
 		clients = append(clients, pythonBlock(fmt.Sprintf("class %s(_typing.Protocol):", toolsName), methods, "    "))
 		clients = append(clients, pythonBlock(fmt.Sprintf("class %s(_typing.Protocol):", eventsName), eventMethods, "    "))
 		clients = append(clients, pythonBlock(fmt.Sprintf("class %s(_typing.Protocol):", extName), []string{"    events: " + eventsName}, "    "))
-		app = append(app, "    tools: "+toolsName, "    ext: "+extName)
-		app = append(app, pythonOverloaded(calls)...)
-		app = append(app, pythonOverloaded(starts)...)
-		app = append(app,
+		app := slices.Concat([]string{"    tools: " + toolsName, "    ext: " + extName}, pythonOverloaded(calls), pythonOverloaded(starts), []string{
 			"    async def get_task(self, task_id: _builtins.str, *, timeout: _builtins.float | None = ...) -> _DetailedTask: ...",
 			"    async def update_task(self, task_id: _builtins.str, input_responses: _InputResponses, *, timeout: _builtins.float | None = ...) -> None: ...",
 			"    async def cancel_task(self, task_id: _builtins.str, *, timeout: _builtins.float | None = ...) -> None: ...",
-		)
+		})
 		clients = append(clients, pythonBlock(fmt.Sprintf("class %s(_typing.Protocol):", appName), app, "    "))
 		if pythonIdentifier(binding) {
 			fields = append(fields, fmt.Sprintf("    %s: %s", binding, appName))
@@ -356,8 +342,9 @@ func generatePython(contracts, events map[string]catalog, own string, ownTools c
 		}
 		indices = append(indices, fmt.Sprintf("    def __getitem__(self, name: _typing.Literal[%s]) -> %s: ...", quoted(binding), appName))
 	}
-	ownEmitter, owned, ownImport := &pythonEmitter{names: emitter.names, emitted: map[*declaration]bool{}}, []string(nil), ""
+	ownImport, ownModule := "", ""
 	if own != "" {
+		ownEmitter, owned := &pythonEmitter{names: emitter.names, emitted: map[*declaration]bool{}}, []string{pythonOwnHeader}
 		appName := unique(emitter.names, typeIdentifier(own)+"App")
 		toolsName := unique(emitter.names, typeIdentifier(own)+"Tools")
 		nameDeclarations(emitter.names, own, ownTools)
@@ -374,6 +361,10 @@ func generatePython(contracts, events map[string]catalog, own string, ownTools c
 		owned = append(owned, pythonBlock(fmt.Sprintf("class %s(_typing.Protocol):", toolsName), methods, "    "))
 		owned = append(owned, pythonBlock(fmt.Sprintf("class %s(_typing.Protocol):", appName), []string{"    tools: " + toolsName}, "    "))
 		ownImport = "\n    from ._own import " + appName
+		if ownEmitter.files {
+			owned[0] += "\nfrom holon.ext.files import File as _File"
+		}
+		ownModule = strings.Join(slices.Insert(owned, 1, ownEmitter.shapes...), "\n\n") + "\n"
 		if pythonIdentifier(own) {
 			fields = append(fields, fmt.Sprintf("    %s: %s", own, appName))
 		}
@@ -398,12 +389,5 @@ func generatePython(contracts, events map[string]catalog, own string, ownTools c
 	sections = append(sections, clients...)
 	fields = append(fields, pythonOverloaded(indices)...)
 	sections = append(sections, pythonBlock("class _Clients(_typing.Protocol):", fields, "    "))
-	if own == "" {
-		return strings.Join(sections, "\n\n") + "\n", ""
-	}
-	imports = pythonOwnHeader
-	if ownEmitter.files {
-		imports += "\nfrom holon.ext.files import File as _File"
-	}
-	return strings.Join(sections, "\n\n") + "\n", strings.Join(slices.Concat([]string{imports}, ownEmitter.shapes, owned), "\n\n") + "\n"
+	return strings.Join(sections, "\n\n") + "\n", ownModule
 }

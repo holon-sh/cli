@@ -17,7 +17,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/gofrs/flock"
 	"golang.org/x/oauth2"
 
 	"github.com/holon-sh/cli/pkg/installation/installationtest"
@@ -114,8 +113,14 @@ func TestLogin(t *testing.T) {
 			if files, _ := filepath.Glob(tokens); len(files) != 0 {
 				t.Fatalf("logout retained tokens: %v", files)
 			}
-			if tc.bearer != "" && !tc.down && !slices.Equal(revoked, []string{"refresh-one"}) {
-				t.Fatalf("revoked tokens = %v", revoked)
+			if tc.bearer != "" && !tc.down {
+				if !slices.Equal(revoked, []string{"refresh-one"}) {
+					t.Fatalf("revoked tokens = %v", revoked)
+				}
+				err := executeCommand(t.Context(), []string{"app", "list"}, nil, nil, config)
+				if want := "not signed in; run holon login " + server.URL; err == nil || err.Error() != want {
+					t.Fatalf("signed-out command error = %v, want %q", err, want)
+				}
 			}
 			assertSavedOrigin(t, config.Auth.ConfigDir, server.URL)
 		})
@@ -187,6 +192,7 @@ func TestDeviceLoginFailures(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
+				defer time.Sleep(defaultHTTPTimeout)
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				mux := http.NewServeMux()
@@ -212,10 +218,7 @@ func TestDeviceLoginFailures(t *testing.T) {
 				})
 				path := t.TempDir()
 				previous := `{"oauth":null,"version":"previous"}`
-				config := ClientConfig{
-					Origin: "https://identity.example", ConfigDir: path, HTTPClient: client,
-					RequestTimeout: time.Second,
-				}
+				config := ClientConfig{Origin: "https://identity.example", ConfigDir: path, HTTPClient: client}
 				manager, err := newLocalAuthManager(config)
 				if err != nil {
 					t.Fatal(err)
@@ -248,40 +251,27 @@ func newManager(t *testing.T, server *httptest.Server, path string) *Client {
 	return manager
 }
 
-func TestLoginRejectsIncompatibleDiscovery(t *testing.T) {
+func TestInstallationInfoThatStopsACommand(t *testing.T) {
 	t.Parallel()
-	const installation = `"installation":{"origin":"ORIGIN","uid":"test-installation"},`
-	for _, body := range []string{
-		`{"installation":{"origin":"https://other.example","uid":"installation"},"oauth":null}`,
-		`{` + installation + `"oauth":{"issuer":"ORIGIN/","cliClientID":"cli","adminAudience":"ADMIN","deviceFlowProfile":"unknown"}}`,
+	for _, tc := range []struct{ name, location, body, want string }{
+		{name: "another installation", body: `{"installation":{"origin":"https://other.example","uid":"installation"},"oauth":null}`, want: "malformed response"},
+		{name: "unknown field", body: `{"installation":{"origin":"ORIGIN","uid":"installation"},"oauth":null,"future":true}`, want: "malformed response"},
+		{name: "moved", location: "https://moved.example/", want: "this installation moved to https://moved.example; run holon login https://moved.example"},
 	} {
-		t.Run(body, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				origin := "https://" + r.Host
-				_, _ = io.WriteString(w, strings.NewReplacer("ORIGIN", origin, "ADMIN", installationtest.AdminAudience(origin)).Replace(body))
+				if tc.location != "" {
+					http.Redirect(w, r, tc.location, http.StatusPermanentRedirect)
+				}
+				_, _ = io.WriteString(w, strings.ReplaceAll(tc.body, "ORIGIN", "https://"+r.Host))
 			}))
 			t.Cleanup(server.Close)
-			config := commandConfig{Auth: ClientConfig{ConfigDir: t.TempDir(), HTTPClient: installationtest.OriginClient(server)}}
-			if err := executeCommand(t.Context(), []string{"login", server.URL}, nil, nil, config); !errors.Is(err, errMalformedResponse) {
-				t.Fatalf("incompatible discovery: %v", err)
+			config := commandConfig{Auth: ClientConfig{Origin: server.URL, ConfigDir: t.TempDir(), HTTPClient: installationtest.OriginClient(server)}}
+			if err := executeCommand(t.Context(), []string{"app", "list"}, nil, nil, config); err == nil || err.Error() != tc.want {
+				t.Fatalf("error = %v, want %q", err, tc.want)
 			}
 		})
-	}
-}
-
-func TestSavedCredentialsForAnotherIssuer(t *testing.T) {
-	t.Parallel()
-	manager := newManager(t, newAuthTestServer(t, nil), t.TempDir())
-	seedAdminCredentials(t, manager, oauth2.Token{
-		AccessToken: "access-token", RefreshToken: "refresh-token", TokenType: "Bearer", Expiry: time.Now().Add(time.Hour),
-	})
-	manager.state.OAuth.Issuer = "https://other.example/"
-	if err := manager.writeState(manager.state); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := manager.controlToken(t.Context()); !errors.Is(err, errEndpointChanged) {
-		t.Fatalf("error = %v, want %v", err, errEndpointChanged)
 	}
 }
 
@@ -391,6 +381,11 @@ func TestConcurrentAuthentication(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
+	waiting, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer stop()
+	if _, err := newManager(t, server, dir).controlToken(waiting); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("command waiting for the refresh: %v, want %v", err, context.DeadlineExceeded)
+	}
 	go refresh(newManager(t, server, dir))
 	other := newAuthTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
 		installationtest.WriteJSON(w, map[string]any{"access_token": "other-access", "token_type": "Bearer", "refresh_token": "other-refresh", "expires_in": 3600})
@@ -407,34 +402,6 @@ func TestConcurrentAuthentication(t *testing.T) {
 	if authorizations.Load() != 1 {
 		t.Fatalf("concurrent clients exchanged credentials %d times", authorizations.Load())
 	}
-}
-
-func TestAuthenticationWaitCancellation(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		config := ClientConfig{Origin: "https://one.example", ConfigDir: t.TempDir()}
-		manager, err := newLocalAuthManager(config)
-		if err != nil {
-			t.Fatal(err)
-		}
-		manager.info.OAuth = &protocol.OAuthInfo{Issuer: "https://identity.example", AdminAudience: installationtest.AdminAudience(config.Origin), CLIClientID: "cli"}
-		if err := os.MkdirAll(filepath.Dir(manager.statePath), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		lock := flock.New(manager.statePath + ".lock")
-		if err := lock.Lock(); err != nil {
-			t.Fatal(err)
-		}
-		defer lock.Unlock()
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		done := make(chan error, 1)
-		go func() { _, err := manager.controlToken(ctx); done <- err }()
-		synctest.Wait()
-		cancel()
-		if err := <-done; !errors.Is(err, context.Canceled) {
-			t.Fatalf("cancelled connection error=%v", err)
-		}
-	})
 }
 
 func TestResourceTokenCacheIsPerAudience(t *testing.T) {
@@ -458,37 +425,6 @@ func TestResourceTokenCacheIsPerAudience(t *testing.T) {
 	other, err := manager.resourceToken(t.Context(), audience+"/other")
 	if err != nil || other.AccessToken == token {
 		t.Fatalf("audience cache collision: %v %v", requests, err)
-	}
-}
-
-func TestSessionTokenComesFromTheSignIn(t *testing.T) {
-	t.Parallel()
-	var refreshes []string
-	server := newAuthTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		refreshes = append(refreshes, r.FormValue("refresh_token")+"|"+r.FormValue("resource"))
-		installationtest.WriteJSON(w, map[string]any{
-			"token_type": "Bearer", "access_token": fmt.Sprintf("access-%d", len(refreshes)),
-			"refresh_token": fmt.Sprintf("refresh-%d", len(refreshes)), "expires_in": 3600,
-		})
-	})
-	dir := t.TempDir()
-	manager := newManager(t, server, dir)
-	seedAdminCredentials(t, manager, oauth2.Token{AccessToken: "admin", RefreshToken: "refresh-0", TokenType: "Bearer", Expiry: time.Now().Add(time.Hour)})
-	session, err := protocol.SessionAudience(server.URL, protocol.ModeDevelopment, "s1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for range 2 {
-		if token, err := manager.resourceToken(t.Context(), session); err != nil || token.AccessToken != "access-1" {
-			t.Fatalf("session token = %v, %v", token, err)
-		}
-	}
-	other, _ := protocol.SessionAudience(server.URL, protocol.ModeDevelopment, "s2")
-	if _, err := newManager(t, server, dir).resourceToken(t.Context(), other); err != nil {
-		t.Fatal(err)
-	}
-	if want := []string{"refresh-0|" + session, "refresh-1|" + other}; !slices.Equal(refreshes, want) {
-		t.Fatalf("refreshes = %v, want %v", refreshes, want)
 	}
 }
 

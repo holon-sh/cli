@@ -16,10 +16,7 @@ import (
 var bridgePayloads embed.FS
 
 var loadBridges = sync.OnceValues(func() (ociimage.Bridges, error) {
-	payloads, err := fs.Sub(bridgePayloads, "bridge-payloads")
-	if err != nil {
-		return nil, err
-	}
+	payloads, _ := fs.Sub(bridgePayloads, "bridge-payloads")
 	return ociimage.LoadBridges(payloads)
 })
 
@@ -30,7 +27,10 @@ func adaptStdio(ctx context.Context, repository *remote.Repository, image ocispe
 	if err != nil {
 		return ocispec.Descriptor{}, err
 	}
-	return ociimage.AdaptImage(ctx, repository, image, ociimage.AdaptOptions{
+	options := ociimage.AdaptOptions{
 		Origin: origin, Source: repository.Reference.String() + "@" + image.Digest.String(), CheckedLayers: &checkedLayers, Bridges: bridges,
+	}
+	return ociimage.Rewrite(ctx, repository, image, func(config *ociimage.Image) error {
+		return ociimage.AdaptRuntime(ctx, repository, config, options)
 	})
 }

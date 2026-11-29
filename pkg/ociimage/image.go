@@ -12,7 +12,6 @@ import (
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2"
-	"oras.land/oras-go/v2/content"
 )
 
 func Copy(
@@ -35,14 +34,20 @@ func Copy(
 		if err := json.Unmarshal(document["manifests"], &children); err != nil {
 			return ocispec.Descriptor{}, err
 		}
-	default:
-		platform, err := imagePlatform(ctx, source, descriptor)
-		if err != nil {
+	case images.IsManifestType(descriptor.MediaType):
+		var manifest ocispec.Manifest
+		if err := FetchJSON(ctx, source, descriptor, &manifest); err != nil {
+			return ocispec.Descriptor{}, err
+		}
+		var config ocispec.Image
+		if err := FetchJSON(ctx, source, manifest.Config, &config); err != nil {
 			return ocispec.Descriptor{}, err
 		}
 		child := descriptor
-		child.Platform = &platform
+		child.Platform = &config.Platform
 		children = []ocispec.Descriptor{child}
+	default:
+		return ocispec.Descriptor{}, fmt.Errorf("unsupported image manifest %q", descriptor.MediaType)
 	}
 	architectures := map[string]bool{}
 	for _, child := range children {
@@ -80,21 +85,6 @@ func Copy(
 	document["manifests"], _ = json.Marshal(selected)
 	data, _ := json.Marshal(document)
 	return oras.PushBytes(ctx, destination, descriptor.MediaType, data)
-}
-
-func imagePlatform(ctx context.Context, source content.Fetcher, descriptor ocispec.Descriptor) (ocispec.Platform, error) {
-	if !images.IsManifestType(descriptor.MediaType) {
-		return ocispec.Platform{}, fmt.Errorf("unsupported image manifest %q", descriptor.MediaType)
-	}
-	var manifest ocispec.Manifest
-	if err := FetchJSON(ctx, source, descriptor, &manifest); err != nil {
-		return ocispec.Platform{}, err
-	}
-	var config ocispec.Image
-	if err := FetchJSON(ctx, source, manifest.Config, &config); err != nil {
-		return ocispec.Platform{}, err
-	}
-	return config.Platform, nil
 }
 
 func copyGraph(ctx context.Context, source oras.ReadOnlyTarget, destination oras.Target, descriptor ocispec.Descriptor) error {

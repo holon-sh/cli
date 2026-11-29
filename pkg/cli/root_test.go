@@ -21,6 +21,7 @@ func run(t *testing.T, wantErr string, args ...string) string {
 	var output bytes.Buffer
 	command := NewCommand("test", func(context.Context, string) (string, error) { return "signed-in", nil })
 	command.SetArgs(args)
+	command.SetIn(strings.NewReader(""))
 	command.SetOut(&output)
 	command.SetErr(new(bytes.Buffer))
 	err := command.Execute()
@@ -39,13 +40,6 @@ func run(t *testing.T, wantErr string, args ...string) string {
 func writeCLIFile(t *testing.T, root, name, content string) {
 	t.Helper()
 	testfiles.Write(t, root, map[string]string{name: content})
-}
-
-func installCLIRuntime(t *testing.T, root string) {
-	t.Helper()
-	for _, pkg := range []string{"holon-sh", "holon-ui"} {
-		writeCLIFile(t, root, "node_modules/"+pkg+"/package.json", `{"name":"`+pkg+`"}`)
-	}
 }
 
 func TestConsumerSelectsTheOwnServer(t *testing.T) {
@@ -107,7 +101,7 @@ func TestProjectRunsForEachApp(t *testing.T) {
 `)
 	view := filepath.Join(root, "view")
 	writeCLIFile(t, view, "package.json", `{"dependencies":{"holon-sh":"^0.0.1"}}`)
-	installCLIRuntime(t, view)
+	writeCLIFile(t, view, "node_modules/holon-sh/package.json", `{"name":"holon-sh"}`)
 	requires := `"docs":{},"orders":{},"search":{"name":"example.com/search","version":"1.0.0"}`
 	writeCLIFile(t, view, "server.json", `{"name":"example.com/view","version":"1.0.0","description":"View","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{`+requires+`}}}}}`)
 	writeCLIFile(t, root, "orders/server.py", pythonServer)
@@ -178,19 +172,12 @@ func TestErrorsNameTheAppAndItsServer(t *testing.T) {
 func TestUsageErrors(t *testing.T) {
 	root := t.TempDir()
 	t.Chdir(root)
-	for _, test := range []struct {
-		args []string
-		want string
-	}{
-		{[]string{"check", "missing-dir"}, "is not a directory"},
-		{[]string{"types", "generate", "--contract", "a", "-s", "b"}, "takes one SERVER and nothing else"},
-		{[]string{"types", "generate", "-o", "contract.json"}, "--output writes a --contract document"},
-	} {
-		run(t, test.want, test.args...)
-	}
+	run(t, "is not a directory", "check", "missing-dir")
+	run(t, "takes one SERVER and nothing else", "types", "generate", "--contract", "a", "-s", "b")
+	run(t, "--output writes a --contract document", "types", "generate", "-o", "contract.json")
 	writeCLIFile(t, root, "package.json", `{"dependencies":{"holon-sh":"^0.0.1"}}`)
 	run(t, "holon-sh is not installed", "check")
-	installCLIRuntime(t, root)
+	writeCLIFile(t, root, "node_modules/holon-sh/package.json", `{"name":"holon-sh"}`)
 	writeCLIFile(t, root, "server.json", `{"name":"example.com/checkout","version":"1.0.0","description":"Checkout"`+requiresOrders)
 	run(t, "example.com/orders@1.0.0", "types", "generate")
 }
@@ -213,14 +200,7 @@ func TestInitRefusals(t *testing.T) {
 	} {
 		t.Run(strings.Join(test.args, " "), func(t *testing.T) {
 			t.Chdir(t.TempDir())
-			cmd := newInit()
-			cmd.SetIn(strings.NewReader(""))
-			cmd.SetOut(new(bytes.Buffer))
-			cmd.SetErr(new(bytes.Buffer))
-			cmd.SetArgs(test.args)
-			if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), test.err) {
-				t.Fatalf("init = %v, want %q", err, test.err)
-			}
+			run(t, test.err, append([]string{"init"}, test.args...)...)
 			if files, err := os.ReadDir("."); err != nil || len(files) != 0 {
 				t.Fatalf("init wrote files: %v, %v", files, err)
 			}

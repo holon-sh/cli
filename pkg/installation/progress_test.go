@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 	"k8s.io/utils/clock"
@@ -26,7 +27,7 @@ func TestProgressTransitions(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var stream bytes.Buffer
 			output, _, _ := newProgressOutput(io.Discard, &stream, false, clock.RealClock{})
-			output.program = tea.NewProgram(newProgressModel(), tea.WithOutput(&stream), tea.WithInput(nil),
+			output.program = tea.NewProgram(progressModel{spinner: spinner.New(spinner.WithSpinner(spinner.MiniDot))}, tea.WithOutput(&stream), tea.WithInput(nil),
 				tea.WithoutSignalHandler(), tea.WithEnvironment([]string{"TERM=xterm-256color"}), tea.WithWindowSize(120, 40))
 			output.renderer.Go(func() error {
 				_, err := output.program.Run()
@@ -35,7 +36,7 @@ func TestProgressTransitions(t *testing.T) {
 			for range 2 {
 				output.working("alpha")
 				output.problem("editor imports", errors.New("write failed"))
-				output.headline("Watching for changes", progressIdle)
+				output.headline("Watching for changes", tea.ProgramStateIdle)
 			}
 			output.problem("editor imports", nil)
 			output.problem("never reported", nil)

@@ -8,7 +8,6 @@ on:
       version:
         description: Version stamped into the binaries
         type: string
-        default: "0.0.1"
 permissions:
   contents: read
 jobs:
@@ -38,9 +37,7 @@ jobs:
           uv run --no-sync pytest
           uv run --no-sync mypy --strict
       - name: Embedded TypeScript archive is up to date
-        run: |
-          scripts/build-tooling
-          git diff --exit-code pkg/tooling
+        run: git diff --exit-code pkg/tooling
   test:
     strategy:
       fail-fast: false

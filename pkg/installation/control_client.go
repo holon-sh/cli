@@ -28,10 +28,10 @@ func (c *apiClient) Call(ctx context.Context, host protocol.Host, token, tool st
 	if len(data) > maxRequestBody {
 		return clientutil.ErrContentTooLarge
 	}
-	timeout := c.timeout
+	timeout := defaultHTTPTimeout
 	switch tool {
 	case protocol.ToolCreateSession, protocol.ToolUpdateSession, protocol.ToolDeleteSession:
-		timeout = max(timeout, 5*time.Minute)
+		timeout = 5 * time.Minute
 	}
 	if request, ok := input.(protocol.GetSessionRequest); ok && request.Revision != "" {
 		timeout = max(timeout, sessionWait+15*time.Second)

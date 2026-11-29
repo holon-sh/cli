@@ -57,10 +57,6 @@ func (r *imageRegistry) authorize(w http.ResponseWriter, request *http.Request) 
 	defer r.mu.Unlock()
 	if request.URL.Path == "/token" {
 		scope := strings.Split(request.URL.Query().Get("scope"), ":")
-		if len(scope) != 3 || scope[0] != "repository" {
-			w.WriteHeader(http.StatusBadRequest)
-			return false
-		}
 		user, password, ok := request.BasicAuth()
 		prefix, _, _ := strings.Cut(scope[1], "/")
 		want := r.credentials[prefix]
@@ -89,12 +85,8 @@ func (r *imageRegistry) authorize(w http.ResponseWriter, request *http.Request) 
 			}
 			r.credentialLeak = true
 		}
-		actions := "pull"
-		if request.Method != http.MethodGet && request.Method != http.MethodHead {
-			actions += ",push"
-		}
-		w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm="https://%s/token",service="fixture",scope="repository:%s:%s"`,
-			request.Host, repository, actions))
+		w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm="https://%s/token",service="fixture",scope="repository:%s:pull,push"`,
+			request.Host, repository))
 	} else {
 		user, password, ok := request.BasicAuth()
 		if ok && user == want.username && password == want.password {
@@ -110,21 +102,13 @@ func (r *imageRegistry) ServeHTTP(w http.ResponseWriter, request *http.Request) 
 	if !r.authorize(w, request) {
 		return
 	}
-	if request.URL.Path == "/v2/" {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
 	path := strings.TrimPrefix(request.URL.Path, "/v2/")
 	if strings.Contains(path, "/blobs/uploads/") || strings.HasSuffix(path, "/blobs/uploads") {
 		r.upload(w, request)
 		return
 	}
 	if request.Method == http.MethodPut && strings.Contains(path, "/manifests/") {
-		body, err := io.ReadAll(request.Body)
-		if err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
+		body, _ := io.ReadAll(request.Body)
 		digest := digest.FromBytes(body).String()
 		repository, _, _ := strings.Cut(path, "/manifests/")
 		item := registryItem{mediaType: request.Header.Get("Content-Type"), data: body}
@@ -154,10 +138,6 @@ func (r *imageRegistry) ServeHTTP(w http.ResponseWriter, request *http.Request) 
 	w.Header().Set("Content-Type", item.mediaType)
 	w.Header().Set("Content-Length", strconv.Itoa(len(item.data)))
 	w.Header().Set("Docker-Content-Digest", digest.FromBytes(item.data).String())
-	if request.Method == http.MethodHead {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
 	_, _ = w.Write(item.data)
 }
 
@@ -182,32 +162,15 @@ func (r *imageRegistry) upload(w http.ResponseWriter, request *http.Request) {
 		r.uploads[path] = nil
 		r.mu.Unlock()
 		w.Header().Set("Location", "/v2/"+path)
-		w.Header().Set("Docker-Upload-Uuid", id)
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
-	if request.Method == http.MethodPatch || request.Method == http.MethodPut {
-		body, err := io.ReadAll(request.Body)
-		if err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		r.mu.Lock()
-		r.uploads[path] = append(r.uploads[path], body...)
-		data := r.uploads[path]
-		if request.Method == http.MethodPut {
-			r.items[repository+"/blobs/"+request.URL.Query().Get("digest")] = registryItem{data: data}
-		}
-		r.mu.Unlock()
-		w.Header().Set("Location", "/v2/"+path)
-		if request.Method == http.MethodPut {
-			w.WriteHeader(http.StatusCreated)
-		} else {
-			w.WriteHeader(http.StatusAccepted)
-		}
-		return
-	}
-	w.WriteHeader(http.StatusMethodNotAllowed)
+	body, _ := io.ReadAll(request.Body)
+	r.mu.Lock()
+	r.items[repository+"/blobs/"+request.URL.Query().Get("digest")] = registryItem{data: body}
+	r.mu.Unlock()
+	w.Header().Set("Location", "/v2/"+path)
+	w.WriteHeader(http.StatusCreated)
 }
 
 func addTestIndex(registry *imageRegistry, children ...ocispec.Descriptor) ocispec.Descriptor {

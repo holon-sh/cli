@@ -101,10 +101,10 @@ func (r GenerateRequest) validate() error {
 }
 
 // caller is the identity a generated client announces, with the aliases its app declares.
-func (r generateRequest) caller() Object {
-	requires := make(Object, len(r.Requires))
+func (r generateRequest) caller() map[string]any {
+	requires := make(map[string]any, len(r.Requires))
 	for alias, identity := range r.Requires {
 		requires[alias] = identity
 	}
-	return Object{"name": r.Identity.Name, "requires": requires, "version": r.Identity.Version}
+	return map[string]any{"name": r.Identity.Name, "requires": requires, "version": r.Identity.Version}
 }

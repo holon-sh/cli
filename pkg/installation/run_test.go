@@ -30,6 +30,7 @@ import (
 	"golang.org/x/oauth2"
 
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/utils/clock"
 	testingclock "k8s.io/utils/clock/testing"
 
 	"github.com/holon-sh/cli/pkg/appartifact"
@@ -234,12 +235,6 @@ const servedContract = `{"serverInfo":{"name":"example.com/alpha","version":"1",
 
 func (h *runHarness) start(t *testing.T) {
 	t.Helper()
-	h.mux.HandleFunc("GET /sessions/{id}/logs", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set(protocol.HeaderContentType, protocol.MIMETextPlain)
-		w.WriteHeader(http.StatusOK)
-		_ = http.NewResponseController(w).Flush()
-		<-r.Context().Done()
-	})
 	h.server = httptest.NewTLSServer(h.mux)
 	t.Cleanup(h.server.Close)
 	h.baseHost = strings.TrimPrefix(h.server.URL, "https://")
@@ -289,37 +284,20 @@ func startDev(t *testing.T, config commandConfig, args ...string) (stdout, stder
 }
 
 func TestDevDeploymentStatusTransitions(t *testing.T) {
-	h := newRunHarness(t)
-	h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
-		installationtest.WriteJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: h.server.URL, UID: "test-installation"}})
-	})
-	responses := make(chan protocol.SessionResponse, 1)
-	h.control.Handle([]string{protocol.ToolGetSession}, nil, func(w http.ResponseWriter, _ *http.Request) {
-		installationtest.WriteJSON(w, <-responses)
-	})
-	h.start(t)
-	manager, err := NewClient(t.Context(), h.run.Auth)
-	if err != nil {
-		t.Fatal(err)
-	}
 	var stream bytes.Buffer
-	output, _, _ := newProgressOutput(io.Discard, &stream, false, h.run.clock())
-	dev := devLoop{
-		manager: manager, clock: h.run.clock(),
-		options: buildOptions{output: output},
-	}
+	output, _, _ := newProgressOutput(io.Discard, &stream, false, clock.RealClock{})
+	dev := devLoop{clock: clock.RealClock{}, options: buildOptions{output: output}}
 	for _, ready := range []string{"False", "True"} {
-		responses <- protocol.SessionResponse{Generation: 1, Conditions: []protocol.Condition{
+		if err := dev.poll(protocol.SessionResponse{Generation: 1, Conditions: []protocol.Condition{
 			{Type: protocol.ConditionReady, Status: ready, Reason: protocol.ReasonProgressDeadline, Message: "rollout failed"},
 			{Type: protocol.ConditionAvailable, Status: "True"},
-		}}
-		if err := dev.poll(manager.Session(t.Context(), "gentle-otter-482")); err != nil {
+		}}, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
 	want := "remote deployment remote update failed; existing service remains available (generation 1): ProgressDeadlineExceeded: rollout failed\n" +
 		"remote deployment ok\n"
-	if !strings.HasSuffix(stream.String(), want) {
+	if stream.String() != want {
 		t.Fatalf("deployment reports = %q, want %q", stream.String(), want)
 	}
 }
@@ -455,14 +433,6 @@ func TestRunDeployLifecycle(t *testing.T) {
 `), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
-		installationtest.WriteJSON(w, protocol.Info{
-			Installation: protocol.InstallationReference{Origin: h.server.URL, UID: "test-installation"},
-			Version:      "test", OAuth: &protocol.OAuthInfo{
-				Issuer: h.server.URL + "/", AdminAudience: installationtest.AdminAudience(h.server.URL), CLIClientID: "cli-test",
-			},
-		})
-	})
 	builds := serveBuilds(t, h)
 	builds.duringFreeze = func() { buildClock.Step(2 * time.Second) }
 	h.control.Handle([]string{protocol.ToolUploadGrant}, nil, func(w http.ResponseWriter, r *http.Request) {

@@ -103,10 +103,12 @@ var listItem = regexp.MustCompile(`^(\s*)- `)
 // which it creates when there is none. It appends to an existing file's apps list in place, keeping
 // the rest of the file as written, and fails when that list does not end the file.
 func addApp(file, app, path string) ([]byte, error) {
-	entry := fmt.Sprintf("- name: %s\n  path: %q\n  access:\n    server:\n      oauth: {}\n", app, path)
+	entry := func(prefix string) string {
+		return fmt.Sprintf("%[1]s- name: %[2]s\n%[1]s  path: %[3]q\n%[1]s  access:\n%[1]s    server:\n%[1]s      oauth: {}\n", prefix, app, path)
+	}
 	data, err := os.ReadFile(file)
 	if errors.Is(err, fs.ErrNotExist) {
-		return []byte("apps:\n" + indent(entry, "  ")), nil
+		return []byte("apps:\n" + entry("  ")), nil
 	}
 	if err != nil {
 		return nil, err
@@ -118,7 +120,7 @@ func addApp(file, app, path string) ([]byte, error) {
 	if slices.Contains(before, app) {
 		return nil, fmt.Errorf("%s already has an app named %s", file, app)
 	}
-	failed := fmt.Errorf("could not add %s to the apps list in %s; add it there:\n%s", app, file, indent(entry, "  "))
+	failed := fmt.Errorf("could not add %s to the apps list in %s; add it there:\n%s", app, file, entry("  "))
 	text := strings.TrimRight(string(data), "\n")
 	lines := strings.Split(text, "\n")
 	start := slices.IndexFunc(lines, func(line string) bool { return strings.TrimRight(line, " ") == "apps:" })
@@ -132,7 +134,7 @@ func addApp(file, app, path string) ([]byte, error) {
 			break
 		}
 	}
-	updated := []byte(text + "\n" + indent(entry, prefix))
+	updated := []byte(text + "\n" + entry(prefix))
 	if after, err := appNames(updated); err != nil || !slices.Equal(after, append(before, app)) {
 		return nil, failed
 	}
@@ -149,14 +151,4 @@ func appNames(data []byte) ([]string, error) {
 		names = append(names, app.Name)
 	}
 	return names, nil
-}
-
-func indent(text, prefix string) string {
-	lines := strings.SplitAfter(text, "\n")
-	for i, line := range lines {
-		if line != "" {
-			lines[i] = prefix + line
-		}
-	}
-	return strings.Join(lines, "")
 }

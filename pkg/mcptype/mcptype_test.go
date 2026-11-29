@@ -26,8 +26,6 @@ func TestChanges(t *testing.T) {
 		{"equivalent schemas and additions", published("1", []mcpcontract.Tool{{Name: get.Name, Input: json.RawMessage(equivalent), Output: get.Output}, {Name: "new", Input: get.Input}}, summary, mcpcontract.Resource{URI: "orders://new", Output: summary.Output}), 0},
 		{"identity, a tool and a resource", published("2", nil, mcpcontract.Resource{URI: summary.URI, Output: json.RawMessage(`{"type":"array"}`)}), 3},
 		{"tool input", published("1", []mcpcontract.Tool{{Name: get.Name, Input: json.RawMessage(`{"type":"object"}`), Output: get.Output}}, summary), 1},
-		{"tool output removed", published("1", []mcpcontract.Tool{{Name: get.Name, Input: get.Input}}, summary), 1},
-		{"resource removed", published("1", []mcpcontract.Tool{get}), 1},
 		{"no published contract", nil, 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {

@@ -205,7 +205,7 @@ func buildSource(ctx context.Context, app manifestApp, upload *imageUpload, opti
 		entries := []ocispec.Descriptor{manifest}
 		annotations := map[string]string{}
 		if p.metadata != nil {
-			metadata, ownDigest, err := pushTypeMetadata(ctx, repository, p.metadata, p.documents)
+			metadata, ownDigest, err := pushTypeMetadata(ctx, repository, p.metadata, p.prepared.Documents())
 			if err != nil {
 				return ocispec.Descriptor{}, err
 			}

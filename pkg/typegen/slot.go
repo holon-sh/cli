@@ -59,12 +59,8 @@ func slotEntries(directory string) ([]os.DirEntry, error) {
 
 // owned reports whether data opens with the banner mcptype writes after a // or # comment leader.
 func owned(data []byte) bool {
-	for _, leader := range []string{"// ", "# "} {
-		if rest, ok := bytes.CutPrefix(data, []byte(leader)); ok {
-			return bytes.HasPrefix(rest, []byte(mcpcontract.Marker+" app="))
-		}
-	}
-	return false
+	banner := mcpcontract.Marker + " app="
+	return bytes.HasPrefix(data, []byte("// "+banner)) || bytes.HasPrefix(data, []byte("# "+banner))
 }
 
 // generatedSlot reports whether the project at dir holds a target's generated clients: regular files

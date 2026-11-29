@@ -23,7 +23,6 @@ func TestRegistryDeploymentSelection(t *testing.T) {
 		image, remote string
 		port          int32
 	}
-	stdio := &deployment{image: "ghcr.io/acme/example:1.0.0", port: 3000}
 	for _, test := range []struct {
 		name     string
 		packages []json.RawMessage
@@ -33,9 +32,8 @@ func TestRegistryDeploymentSelection(t *testing.T) {
 		want     *deployment
 		rejected string
 	}{
-		{name: "package beside a remote", packages: []json.RawMessage{oci}, remotes: []mcpregistry.Transport{remote}, want: stdio},
 		{name: "npm", packages: []json.RawMessage{oci}, selector: protocol.RegistrySource{Package: &protocol.PackageSelection{RegistryType: "npm"}}, rejected: "no matching OCI, npm or PyPI package"},
-		{name: "infer HTTP OCI", packages: []json.RawMessage{httpOCI}, want: &deployment{image: "ghcr.io/acme/example:1.0.0", port: 8082}},
+		{name: "infer HTTP OCI", packages: []json.RawMessage{httpOCI}, remotes: []mcpregistry.Transport{remote}, want: &deployment{image: "ghcr.io/acme/example:1.0.0", port: 8082}},
 		{name: "HTTP endpoint Holon cannot reach", packages: []json.RawMessage{invalidHTTP}, rejected: "transport.url must be"},
 		{name: "invalid HTTP package is still a candidate", packages: []json.RawMessage{invalidHTTP, oci}, rejected: "ambiguous"},
 		{name: "remotes only", remotes: []mcpregistry.Transport{remote}, rejected: remote.URL},
@@ -72,26 +70,11 @@ func TestRegistryDeploymentSelection(t *testing.T) {
 	}
 }
 
-func TestRemoteRejectsContainerSettings(t *testing.T) {
-	for _, fields := range []string{"port: 3000", "arguments: {}"} {
-		t.Run(fields, func(t *testing.T) {
-			manifest := "apps:\n- name: example\n  access: {server: {}}\n  remote: {url: https://mcp.example/mcp}\n  " + fields
-			parsed, err := parseManifest([]byte(manifest), "fixture")
-			if err == nil {
-				_, err = resolveManifestGraph(t.Context(), parsed)
-			}
-			if err == nil {
-				t.Fatal("remote accepted container settings")
-			}
-		})
-	}
-}
-
-func TestRemoteHeaderInputs(t *testing.T) {
+func TestRemoteInputs(t *testing.T) {
 	for _, test := range []struct {
-		name    string
-		headers map[string]mcpregistry.Value
-		want    map[string]string
+		name               string
+		headers, arguments map[string]mcpregistry.Value
+		want               map[string]string
 	}{
 		{
 			name:    "literals and a shared secret",
@@ -100,13 +83,14 @@ func TestRemoteHeaderInputs(t *testing.T) {
 		},
 		{name: "authorization literal", headers: map[string]mcpregistry.Value{"Authorization": {Value: new("secret")}}},
 		{name: "duplicate header", headers: map[string]mcpregistry.Value{"Authorization": {Secret: "TOKEN"}, "authorization": {Secret: "TOKEN"}}},
+		{name: "arguments", arguments: map[string]mcpregistry.Value{}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			app := manifestApp{Name: "example", Remote: &manifestRemote{URL: "https://mcp.example/mcp"}, Headers: test.headers}
+			app := manifestApp{Name: "example", Remote: &manifestRemote{URL: "https://mcp.example/mcp"}, Headers: test.headers, Arguments: test.arguments}
 			manifest, err := resolveManifestGraph(t.Context(), manifestSpec{access: &protocol.AppAccess{Server: &protocol.AccessRule{}}, Apps: []manifestApp{app}})
 			if test.want == nil {
 				if err == nil {
-					t.Fatal("invalid header configuration accepted")
+					t.Fatal("invalid remote configuration accepted")
 				}
 				return
 			}

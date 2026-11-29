@@ -132,9 +132,7 @@ func (d *devLoop) reload(ctx context.Context, apps []manifestApp) bool {
 			reason := err.Error()
 			if failure, ok := errors.AsType[*httpError](err); ok && failure.Message != "" {
 				reason = failure.Message
-				if d.options.output.verbose {
-					_, _ = io.WriteString(d.options.output.writer, failure.Output)
-				}
+				_, _ = io.WriteString(d.options.output.logs(), failure.Output)
 			}
 			d.fail(app.Name, reason)
 			reloaded = false
@@ -196,9 +194,7 @@ func (d *devLoop) send(ctx context.Context, app string, packed *packedSource) er
 		return err
 	}
 	d.sent[app] = packed.key.String()
-	if d.options.output.verbose {
-		_, _ = io.WriteString(d.options.output.writer, result.Output)
-	}
+	_, _ = io.WriteString(d.options.output.logs(), result.Output)
 	return nil
 }
 
@@ -239,18 +235,13 @@ func packSource(ctx context.Context, app manifestApp, root string, accepted *pre
 	if err := writeHolonFile(root, runtimecontract.PlanFile, plan); err != nil {
 		return packedSource{}, err
 	}
-	key, err := sourceKey(ctx, root)
-	return packedSource{key: key, root: root}, err
-}
-
-func sourceKey(ctx context.Context, root string) (digest.Digest, error) {
 	read, err := stableSource(root, typegen.TypeOnly)
 	if err != nil {
-		return "", err
+		return packedSource{}, err
 	}
 	digester := digest.SHA256.Digester()
 	err = fsutil.WriteTar(ctx, read, digester.Hash())
-	return digester.Digest(), err
+	return packedSource{key: digester.Digest(), root: root}, err
 }
 
 func stableSource(root string, excluded []string) (fsutil.FS, error) {

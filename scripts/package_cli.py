@@ -132,16 +132,11 @@ def write_npm_package(dist: Path, manifest: dict, source: Path, executable: str,
 
 def write_launchers(dist: Path, version: str) -> None:
     """Write the packages without a binary: holon-types on npm, and create-holon-app on npm and PyPI."""
-    source = ROOT / "packaging/npm/launcher"
-    manifest = json.loads((source / "package.json").read_text())
-    manifest["version"] = version
-    manifest["optionalDependencies"] = {target.npm_name: version for target in TARGETS}
-    write_npm_package(dist, manifest, source / "bin/holon.js", "holon.js", ROOT / "README.md")
-    source = ROOT / "packaging/npm/create"
-    manifest = json.loads((source / "package.json").read_text())
-    manifest["version"] = version
-    manifest["dependencies"] = {"holon-types": version}
-    write_npm_package(dist, manifest, source / "bin/create-holon-app.js", "create-holon-app.js", source / "README.md")
+    platforms = {"optionalDependencies": {target.npm_name: version for target in TARGETS}}
+    for name, executable, readme, dependencies in (("launcher", "holon.js", ROOT, platforms), ("create", "create-holon-app.js", ROOT / "packaging/npm/create", {"dependencies": {"holon-types": version}})):
+        source = ROOT / "packaging/npm" / name
+        manifest = json.loads((source / "package.json").read_text()) | {"version": version} | dependencies
+        write_npm_package(dist, manifest, source / "bin" / executable, executable, readme / "README.md")
     with tempfile.TemporaryDirectory(prefix="holon-wheel-") as directory:
         package = Path(directory)
         shutil.copytree(ROOT / "packaging/pypi/create", package, dirs_exist_ok=True)
@@ -165,7 +160,6 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", default="0.0.1")
     parser.add_argument("--target", choices=[target.platform for target in TARGETS])
-    parser.add_argument("--binary", type=Path, help="Package a prebuilt binary instead of building one")
     parser.add_argument("--format", action="append", choices=["tarball", "wheel", "npm-platform", "launcher"], dest="formats")
     parser.add_argument("--out", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
@@ -182,9 +176,8 @@ def main() -> None:
         return
     target = Target(*args.target.split("_"))
     with tempfile.TemporaryDirectory(prefix="holon-package-") as directory:
-        binary = args.binary or Path(directory) / "holon"
-        if args.binary is None:
-            build_binary(binary, target, args.version)
+        binary = Path(directory) / "holon"
+        build_binary(binary, target, args.version)
         tags = verify_binary(binary, target)
         if "tarball" in formats:
             write_tarball(dist / f"holon_{args.version}_{target.platform}.tar.gz", binary)

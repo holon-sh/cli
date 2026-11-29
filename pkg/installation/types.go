@@ -27,7 +27,6 @@ type preparedTypes struct {
 	root        string
 	fingerprint string
 	metadata    *mcpcontract.Metadata
-	documents   map[string]*typegen.Document
 	unserved    bool
 }
 
@@ -174,7 +173,6 @@ func prepareManifestTypes(
 		return manifestSpec{}, nil, err
 	}
 	metadata := prepared.Metadata()
-	documents := prepared.Documents()
 	servers := prepared.Servers()
 	for name, server := range byApp {
 		if document, ok := server.(*typegen.Document); ok {
@@ -184,7 +182,6 @@ func prepareManifestTypes(
 	for _, app := range pathApps {
 		p := app.resolved.types
 		p.prepared = prepared
-		p.documents = documents
 		p.metadata = metadata[app.Name]
 		app.resolved.descriptor = cmp.Or(app.resolved.descriptor, servers[app.Name])
 		if d := app.resolved.descriptor; d != nil && p.metadata == nil {
@@ -232,14 +229,9 @@ func currentTypeSources(manifest manifestSpec) error {
 }
 
 func checkAccess(served *typegen.Served, access *protocol.AppAccess) error {
-	findings, err := served.Check(access.Tools)
-	if err != nil {
-		return err
+	unlisted, err := served.Check(access.Tools)
+	if err == nil && len(unlisted) > 0 {
+		err = fmt.Errorf("access.tools[%s] names a tool the app does not list", unlisted[0])
 	}
-	for _, finding := range findings {
-		if finding.Rule == typegen.RuleUnlistedTool {
-			return fmt.Errorf("access.tools[%s] names a tool the app does not list", finding.Tool)
-		}
-	}
-	return nil
+	return err
 }
