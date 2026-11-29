@@ -522,8 +522,8 @@ func (w *resumingWriter) Write(p []byte) (int, error) {
 			w.drop = !at.After(w.last)
 			if !w.drop {
 				w.last = at
+				line = bytes.Replace(line, token, []byte(logTime(at)), 1)
 			}
-			line = bytes.Replace(line, token, []byte(logTime(at)), 1)
 		}
 		if !w.drop {
 			kept = append(kept, line...)
