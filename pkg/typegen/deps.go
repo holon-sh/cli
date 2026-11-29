@@ -218,66 +218,60 @@ func declaresPythonRuntime(dir string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	var project pythonProject
+	type poetryTable struct {
+		Dependencies map[string]any `toml:"dependencies"`
+	}
+	var project struct {
+		Project struct {
+			Dependencies         []string            `toml:"dependencies"`
+			OptionalDependencies map[string][]string `toml:"optional-dependencies"`
+		} `toml:"project"`
+		Groups map[string][]any `toml:"dependency-groups"`
+		Tool   struct {
+			UV struct {
+				Dev []string `toml:"dev-dependencies"`
+			} `toml:"uv"`
+			Poetry struct {
+				poetryTable
+				Dev   map[string]any         `toml:"dev-dependencies"`
+				Group map[string]poetryTable `toml:"group"`
+			} `toml:"poetry"`
+			PDM struct {
+				Dev map[string][]string `toml:"dev-dependencies"`
+			} `toml:"pdm"`
+		} `toml:"tool"`
+	}
 	if err := toml.Unmarshal(data, &project); err != nil {
 		return false, fmt.Errorf("%s: %w", path, err)
 	}
-	return declared || project.declaresRuntime(), nil
-}
-
-type poetryTable struct {
-	Dependencies map[string]any `toml:"dependencies"`
-}
-
-type pythonProject struct {
-	Project struct {
-		Dependencies         []string            `toml:"dependencies"`
-		OptionalDependencies map[string][]string `toml:"optional-dependencies"`
-	} `toml:"project"`
-	Groups map[string][]any `toml:"dependency-groups"`
-	Tool   struct {
-		UV struct {
-			Dev []string `toml:"dev-dependencies"`
-		} `toml:"uv"`
-		Poetry struct {
-			poetryTable
-			Dev   map[string]any         `toml:"dev-dependencies"`
-			Group map[string]poetryTable `toml:"group"`
-		} `toml:"poetry"`
-		PDM struct {
-			Dev map[string][]string `toml:"dev-dependencies"`
-		} `toml:"pdm"`
-	} `toml:"tool"`
-}
-
-func (p *pythonProject) declaresRuntime() bool {
 	matches := pythonRuntimeRequirement.MatchString
-	if slices.ContainsFunc(p.Project.Dependencies, matches) || slices.ContainsFunc(p.Tool.UV.Dev, matches) {
-		return true
+	if declared || slices.ContainsFunc(project.Project.Dependencies, matches) ||
+		slices.ContainsFunc(project.Tool.UV.Dev, matches) {
+		return true, nil
 	}
-	for _, entries := range p.Groups {
+	for _, entries := range project.Groups {
 		for _, entry := range entries {
 			if requirement, ok := entry.(string); ok && matches(requirement) {
-				return true
+				return true, nil
 			}
 		}
 	}
-	for _, groups := range []map[string][]string{p.Project.OptionalDependencies, p.Tool.PDM.Dev} {
+	for _, groups := range []map[string][]string{project.Project.OptionalDependencies, project.Tool.PDM.Dev} {
 		for _, dependencies := range groups {
 			if slices.ContainsFunc(dependencies, matches) {
-				return true
+				return true, nil
 			}
 		}
 	}
-	if poetryDeclaresRuntime(p.Tool.Poetry.Dependencies) || poetryDeclaresRuntime(p.Tool.Poetry.Dev) {
-		return true
+	if poetryDeclaresRuntime(project.Tool.Poetry.Dependencies) || poetryDeclaresRuntime(project.Tool.Poetry.Dev) {
+		return true, nil
 	}
-	for _, group := range p.Tool.Poetry.Group {
+	for _, group := range project.Tool.Poetry.Group {
 		if poetryDeclaresRuntime(group.Dependencies) {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 func poetryDeclaresRuntime(dependencies map[string]any) bool {
