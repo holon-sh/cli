@@ -24,7 +24,7 @@ type shape struct {
 // never depends on which tools share it. Inputs and outputs are named apart, each as the binding's
 // name, Input or Output, and the declaration's label. Declarations with one label take it in the
 // order of their keys, the second and later ones with a number.
-func nameDeclarations(names map[string]bool, binding string, tools catalog) {
+func nameDeclarations(names *nameAllocator, binding string, tools catalog) {
 	for _, direction := range []string{"Input", "Output"} {
 		var refs []*declaration
 		for _, name := range sortedKeys(tools) {
@@ -36,7 +36,7 @@ func nameDeclarations(names map[string]bool, binding string, tools catalog) {
 		}
 		slices.SortFunc(refs, func(a, b *declaration) int { return cmp.Or(cmp.Compare(a.label, b.label), cmp.Compare(a.key, b.key)) })
 		for _, ref := range refs {
-			ref.name = unique(names, typeIdentifier(binding)+direction+typeIdentifier(ref.label))
+			ref.name = names.unique(typeIdentifier(binding) + direction + typeIdentifier(ref.label))
 		}
 	}
 }

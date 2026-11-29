@@ -81,7 +81,7 @@ func pythonOverloaded(lines []string) []string {
 
 type pythonEmitter struct {
 	shapes  []string
-	names   map[string]bool
+	names   *nameAllocator
 	emitted map[*declaration]bool // Shared types already written.
 	events  bool
 	// Python evaluates TypedDict fields and alias values on import, so while a shape's recursive
@@ -112,7 +112,7 @@ func (e *pythonEmitter) declare(s shape) {
 func (e *pythonEmitter) emit(ref *declaration) {
 	e.emitted[ref] = true
 	if pythonTypedDict(ref.value) {
-		delete(e.names, ref.name) // Rendering the TypedDict claims its name back.
+		e.names.release(ref.name) // Rendering the TypedDict claims its name back.
 		e.render(ref.value, ref.name)
 	} else {
 		rendered := e.render(ref.value, ref.name)
@@ -222,7 +222,7 @@ func (e *pythonEmitter) render(value typ, name string) string {
 			}
 			fields = append(fields, fmt.Sprintf("%s: %s", quoted(key), rendered))
 		}
-		name = unique(e.names, name)
+		name = e.names.unique(name)
 		e.shapes = append(e.shapes, fmt.Sprintf("%s = _typing.TypedDict(%q, {%s})", name, name, strings.Join(fields, ", ")))
 		return name
 	}
@@ -245,7 +245,7 @@ func (e *pythonEmitter) input(value typ, name string) (string, []string) {
 		return strings.Join(inputs, " | "), arguments
 	}
 	input, argument := e.render(value, name), "_builtins.object"
-	if e.names[input] {
+	if e.names.used[input] {
 		argument = "_typing.Unpack[" + input + "]"
 	} else if item, ok := strings.CutPrefix(input, "_builtins.dict[_builtins.str, "); ok {
 		argument = strings.TrimSuffix(item, "]")
@@ -262,21 +262,21 @@ func pythonPrepares(arguments []string) []string {
 }
 
 func (e *pythonEmitter) tool(clients *[]string, prefix string, signatures []string, method string) string {
-	protocol := unique(e.names, prefix+"Tool")
+	protocol := e.names.unique(prefix + "Tool")
 	*clients = append(*clients, pythonBlock(fmt.Sprintf("class %s(_typing.Protocol):", protocol), signatures, "    "))
 	return fmt.Sprintf("    %s: %s", method, protocol)
 }
 
 // generatePython writes the typing-only module body: shapes, export classes, protocols and _Clients.
 func generatePython(contracts, events map[string]catalog, own string, ownTools catalog) (string, string) {
-	emitter := &pythonEmitter{names: map[string]bool{"Inputs": true, "Outputs": true, "InputTypes": true, "OutputTypes": true, "ToolCall": true}, emitted: map[*declaration]bool{}}
+	emitter := &pythonEmitter{names: newNameAllocator("Inputs", "Outputs", "InputTypes", "OutputTypes", "ToolCall"), emitted: map[*declaration]bool{}}
 	var clients []string
 	exportNames := []string{"Inputs", "Outputs", "InputTypes", "OutputTypes"}
 	exports := make([][]string, 4)
 	var fields, indices []string
 	for _, binding := range sortedKeys(contracts) {
-		appName := unique(emitter.names, typeIdentifier(binding)+"App")
-		toolsName := unique(emitter.names, typeIdentifier(binding)+"Tools")
+		appName := emitter.names.unique(typeIdentifier(binding) + "App")
+		toolsName := emitter.names.unique(typeIdentifier(binding) + "Tools")
 		var methods, calls, starts []string
 		appExports := make([][]string, 4)
 		tools := contracts[binding]
@@ -319,8 +319,8 @@ func generatePython(contracts, events map[string]catalog, own string, ownTools c
 				appExports[i+2] = append(appExports[i+2], pythonBlock(fmt.Sprintf("        class %s:", method), types, "            "))
 			}
 		}
-		eventsName := unique(emitter.names, typeIdentifier(binding)+"Events")
-		extName := unique(emitter.names, typeIdentifier(binding)+"Ext")
+		eventsName := emitter.names.unique(typeIdentifier(binding) + "Events")
+		extName := emitter.names.unique(typeIdentifier(binding) + "Ext")
 		appEvents := events[binding]
 		nameDeclarations(emitter.names, binding, appEvents)
 		var subscriptions []string
@@ -358,8 +358,8 @@ func generatePython(contracts, events map[string]catalog, own string, ownTools c
 	}
 	ownEmitter, owned, ownImport := &pythonEmitter{names: emitter.names, emitted: map[*declaration]bool{}}, []string(nil), ""
 	if own != "" {
-		appName := unique(emitter.names, typeIdentifier(own)+"App")
-		toolsName := unique(emitter.names, typeIdentifier(own)+"Tools")
+		appName := emitter.names.unique(typeIdentifier(own) + "App")
+		toolsName := emitter.names.unique(typeIdentifier(own) + "Tools")
 		nameDeclarations(emitter.names, own, ownTools)
 		var methods []string
 		for _, name := range sortedKeys(ownTools) {

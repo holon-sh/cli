@@ -10,12 +10,12 @@ import (
 // The generated Go package holon: declarations and one client variable per dependency.
 
 func generateGoPackage(request generateRequest, catalogs map[string]catalog) (map[string]string, error) {
-	names := map[string]bool{}
+	names := newNameAllocator()
 	var declarations, source strings.Builder
 	hasTools := false
 	for _, binding := range sortedKeys(catalogs) {
-		client := unique(names, typeIdentifier(binding))
-		taken := map[string]bool{"CallTool": true, "Prepare": true}
+		client := names.unique(typeIdentifier(binding))
+		methodNames := newNameAllocator("CallTool", "Prepare")
 		tools := catalogs[binding]
 		nameDeclarations(names, binding, tools)
 		var methods strings.Builder
@@ -26,8 +26,8 @@ func generateGoPackage(request generateRequest, catalogs map[string]catalog) (ma
 		}
 		for _, name := range sortedKeys(tools) {
 			tool, schema := tools[name], request.contracts[binding].Tools[name]
-			method := unique(taken, typeIdentifier(name))
-			symbols := []string{unique(names, client+method+"Input"), unique(names, client+method+"Output")}
+			method := methodNames.unique(typeIdentifier(name))
+			symbols := []string{names.unique(client + method + "Input"), names.unique(client + method + "Output")}
 			for i, shape := range []shape{tool.input, tool.output} {
 				for _, ref := range shape.declared {
 					// Only a defined type can contain itself, but one defined from json.RawMessage would
