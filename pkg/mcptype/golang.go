@@ -52,18 +52,15 @@ func goRawJSON(value typ) bool {
 }
 
 func renderGo(value typ) string {
+	if spelling := spelled[value.kind].golang; spelling != "" {
+		return spelling
+	}
 	switch value.kind {
 	case kindDeclared:
 		if value.ref.cyclic && !goRecursive(value.ref.value) {
 			return "json.RawMessage"
 		}
 		return value.ref.name
-	case kindString:
-		return "string"
-	case kindInteger, kindNumber:
-		return "json.Number"
-	case kindBoolean:
-		return "bool"
 	case kindLiteral:
 		switch value.literal.(type) {
 		case string:

@@ -13,7 +13,7 @@ import (
 
 // contractTool is the schemas of one tool, resource or event. A resource has no Input, and Output is
 // nil when a tool declares no outputSchema.
-type contractTool struct{ Input, Output Object }
+type contractTool struct{ Input, Output map[string]any }
 
 type contract struct{ Tools, Resources, Events map[string]contractTool }
 
@@ -25,20 +25,17 @@ func checkIdentity(identity mcpcontract.Identity) error {
 	return nil
 }
 
-func objectOf(raw json.RawMessage) Object {
-	if len(raw) == 0 {
-		return nil
-	}
+func objectOf(raw json.RawMessage) map[string]any {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
-	var object Object
+	var object map[string]any
 	if decoder.Decode(&object) != nil {
 		return nil
 	}
 	return object
 }
 
-func decodeSchema(member string, raw json.RawMessage) (Object, error) {
+func decodeSchema(member string, raw json.RawMessage) (map[string]any, error) {
 	if len(raw) == 0 {
 		return nil, fmt.Errorf("missing field `%s`", member)
 	}
@@ -135,27 +132,27 @@ func decodeMetadata(document *mcpcontract.Metadata) (*contract, error) {
 
 // MarshalJSON writes the contract as a runtime reads it: tools, resources and events sorted by name or URI.
 func (c contract) MarshalJSON() ([]byte, error) {
-	tools := make([]Value, 0, len(c.Tools))
+	tools := make([]any, 0, len(c.Tools))
 	for _, name := range sortedKeys(c.Tools) {
 		tool := c.Tools[name]
-		entry := Object{"name": name, "inputSchema": tool.Input}
+		entry := map[string]any{"name": name, "inputSchema": tool.Input}
 		if tool.Output != nil {
 			entry["outputSchema"] = tool.Output
 		}
 		tools = append(tools, entry)
 	}
-	wire := Object{"tools": tools}
+	wire := map[string]any{"tools": tools}
 	if len(c.Resources) > 0 {
-		resources := make([]Value, 0, len(c.Resources))
+		resources := make([]any, 0, len(c.Resources))
 		for _, uri := range sortedKeys(c.Resources) {
-			resources = append(resources, Object{"uri": uri, "outputSchema": c.Resources[uri].Output})
+			resources = append(resources, map[string]any{"uri": uri, "outputSchema": c.Resources[uri].Output})
 		}
 		wire["resources"] = resources
 	}
 	if len(c.Events) > 0 {
-		events := make([]Value, 0, len(c.Events))
+		events := make([]any, 0, len(c.Events))
 		for _, name := range sortedKeys(c.Events) {
-			events = append(events, Object{"name": name, "inputSchema": c.Events[name].Input, "payloadSchema": c.Events[name].Output})
+			events = append(events, map[string]any{"name": name, "inputSchema": c.Events[name].Input, "payloadSchema": c.Events[name].Output})
 		}
 		wire["events"] = events
 	}

@@ -15,50 +15,35 @@ var (
 func canonicalContract(contract contract) {
 	for _, part := range parts {
 		for _, entry := range part.entries(contract) {
-			normalizeObject(entry.Input)
-			normalizeObject(entry.Output)
+			normalize(entry.Input)
+			normalize(entry.Output)
 		}
 	}
 }
 
-func normalize(value Value) {
+func normalize(value any) {
 	switch value := value.(type) {
-	case Object:
-		normalizeObject(value)
-	case []Value:
+	case []any:
 		for _, item := range value {
 			normalize(item)
 		}
-	}
-}
-
-func normalizeObject(object Object) {
-	for _, key := range annotations {
-		delete(object, key)
-	}
-	for key, item := range object {
-		switch {
-		case slices.Contains(unordered, key):
-			items, _ := item.([]Value)
-			type encodedItem struct {
-				value Value
-				key   []byte
+	case map[string]any:
+		for _, key := range annotations {
+			delete(value, key)
+		}
+		for key, item := range value {
+			switch {
+			case slices.Contains(unordered, key):
+				items, _ := item.([]any)
+				slices.SortStableFunc(items, func(a, b any) int { return bytes.Compare(encode(a), encode(b)) })
+			case slices.Contains(schemaMaps, key):
+				schemas, _ := item.(map[string]any)
+				for _, schema := range schemas {
+					normalize(schema)
+				}
+			case slices.Contains(schemaValues, key):
+				normalize(item)
 			}
-			ordered := make([]encodedItem, len(items))
-			for i, item := range items {
-				ordered[i] = encodedItem{item, encode(item)}
-			}
-			slices.SortStableFunc(ordered, func(a, b encodedItem) int { return bytes.Compare(a.key, b.key) })
-			for i, item := range ordered {
-				items[i] = item.value
-			}
-		case slices.Contains(schemaMaps, key):
-			schemas, _ := item.(Object)
-			for _, schema := range schemas {
-				normalize(schema)
-			}
-		case slices.Contains(schemaValues, key):
-			normalize(item)
 		}
 	}
 }

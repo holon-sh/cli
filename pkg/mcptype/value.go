@@ -8,15 +8,8 @@ import (
 	"strings"
 )
 
-// Value is a JSON value: nil, bool, json.Number, string, []Value or Object.
-// Objects are unordered and serialize with sorted keys.
-type Value = any
-
-// Object is a JSON object.
-type Object = map[string]Value
-
 // encode writes compact JSON with sorted object keys using the standard encoder.
-func encode(value Value) []byte {
+func encode(value any) []byte {
 	data, err := json.Marshal(value)
 	if err != nil {
 		panic(err) // Values come from validated JSON or the compiler's own wire types.
@@ -36,24 +29,21 @@ func unescape(token string) string {
 }
 
 // pointer resolves a JSON pointer as serde_json's Value::pointer does.
-func pointer(root Value, path string) (Value, bool) {
-	if path == "" {
-		return root, true
-	}
-	if !strings.HasPrefix(path, "/") {
+func pointer(root any, path string) (any, bool) {
+	if path != "" && !strings.HasPrefix(path, "/") {
 		return nil, false
 	}
 	target := root
 	for _, token := range strings.Split(path, "/")[1:] {
 		token = unescape(token)
 		switch current := target.(type) {
-		case Object:
+		case map[string]any:
 			next, ok := current[token]
 			if !ok {
 				return nil, false
 			}
 			target = next
-		case []Value:
+		case []any:
 			if strings.HasPrefix(token, "+") || (strings.HasPrefix(token, "0") && len(token) != 1) {
 				return nil, false
 			}

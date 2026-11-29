@@ -43,7 +43,7 @@ func generateTypeScriptPackage(ctx context.Context, request generateRequest, cat
 	events := generateTypeScript(catalogs, names, [4]string{"EventArguments", "EventData"}) + eventTypes
 	runtime := runtimes[request.Target]
 	types, apps := "ToolClient, EndpointBinding, CreateOptions", "export type Apps = { readonly [A in keyof Inputs]: ToolClient<Inputs[A], Outputs[A], Resources[A], Events[A]> }"
-	bound := fmt.Sprintf("const [identity, contracts] = JSON.parse(%s);\nexport function createApps(bindings,options){return bindApps(identity,contracts,bindings,options)}\n", quoted(string(encode([]Value{request.caller(), request.contracts}))))
+	bound := fmt.Sprintf("const [identity, contracts] = JSON.parse(%s);\nexport function createApps(bindings,options){return bindApps(identity,contracts,bindings,options)}\n", quoted(string(encode([]any{request.caller(), request.contracts}))))
 	imports, module, declarations := "bindApps", bound, ""
 	if request.Target == "node" {
 		types += ", ToolCall"

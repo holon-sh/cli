@@ -75,10 +75,19 @@ const (
 	kindFile
 )
 
+var spelled = map[typeKind]struct{ typeScript, python, golang string }{
+	kindNever:   {"never", "_typing.Never", ""},
+	kindString:  {"string", "_builtins.str", "string"},
+	kindInteger: {"number", "_builtins.int", "json.Number"},
+	kindNumber:  {"number", "_builtins.float", "json.Number"},
+	kindBoolean: {"boolean", "_builtins.bool", "bool"},
+	kindNull:    {"null", "None", ""},
+}
+
 // typ is the type a schema describes.
 type typ struct {
 	kind       typeKind
-	literal    Value            // kindLiteral
+	literal    any              // kindLiteral
 	min        int              // kindTuple: required prefix length
 	fields     map[string]field // kindObject
 	definition string           // The definition or title that names it, until shared
@@ -119,7 +128,7 @@ func objectType(fields map[string]field, extra extra) typ {
 	return typ{kind: kindObject, fields: fields, extra: extra}
 }
 
-func parseShape(ctx context.Context, schema Object, files bool) (shape, error) {
+func parseShape(ctx context.Context, schema map[string]any, files bool) (shape, error) {
 	parser := &parser{ctx: ctx, root: schema, files: files, references: map[string]*declaration{}}
 	value, err := parser.reference("#", schema, 0)
 	if err != nil {
@@ -127,7 +136,7 @@ func parseShape(ctx context.Context, schema Object, files bool) (shape, error) {
 	}
 	result := shape{value: value, named: map[string]typ{}}
 	for _, section := range []string{"definitions", "$defs"} {
-		definitions, _ := schema[section].(Object)
+		definitions, _ := schema[section].(map[string]any)
 		for _, name := range sortedKeys(definitions) {
 			pointer := "#/" + section + "/" + strings.NewReplacer("~", "~0", "/", "~1").Replace(name)
 			if result.named[name], err = parser.reference(pointer, definitions[name], 0); err != nil {
@@ -143,14 +152,14 @@ func parseShape(ctx context.Context, schema Object, files bool) (shape, error) {
 
 type parser struct {
 	ctx        context.Context
-	root       Value
+	root       any
 	files      bool
 	references map[string]*declaration // Being parsed, or found to be recursive.
 	mentions   int                     // Times a recursive type has been named.
 }
 
 // resolve finds the schema a reference points at.
-func (p *parser) resolve(reference string) (Value, error) {
+func (p *parser) resolve(reference string) (any, error) {
 	path, ok := strings.CutPrefix(reference, "#")
 	if !ok {
 		return nil, fmt.Errorf("external schema reference is unsupported: %s", reference)
@@ -164,7 +173,7 @@ func (p *parser) resolve(reference string) (Value, error) {
 
 // reference returns the type a reference resolves to. Its target is inlined unless it reaches
 // itself, in which case it is declared once and every mention of it names that declaration.
-func (p *parser) reference(reference string, target Value, depth int) (typ, error) {
+func (p *parser) reference(reference string, target any, depth int) (typ, error) {
 	if known, ok := p.references[reference]; ok {
 		known.cyclic = true
 		p.mentions++
@@ -182,9 +191,7 @@ func (p *parser) reference(reference string, target Value, depth int) (typ, erro
 	if err != nil {
 		return typ{}, err
 	}
-	if value.kind != kindDeclared {
-		value.definition = cmp.Or(current.definition, value.definition)
-	}
+	value.definition = cmp.Or(current.definition, value.definition)
 	if !current.cyclic {
 		delete(p.references, reference)
 		return value, nil
@@ -207,8 +214,8 @@ func definitionName(reference string) string {
 
 // selfDefined reports whether schema reaches reference through other references and combinators
 // alone. With no array or object in between, as in `type T = T | string`, no language can declare it.
-func (p *parser) selfDefined(schema Value, reference string, seen map[string]bool) bool {
-	object, _ := schema.(Object)
+func (p *parser) selfDefined(schema any, reference string, seen map[string]bool) bool {
+	object, _ := schema.(map[string]any)
 	if next, ok := object["$ref"].(string); ok {
 		if next == reference {
 			return true
@@ -221,21 +228,21 @@ func (p *parser) selfDefined(schema Value, reference string, seen map[string]boo
 		return err == nil && p.selfDefined(target, reference, seen) // parse reports the error.
 	}
 	for _, combinator := range combinators {
-		if items, ok := object[combinator.key].([]Value); ok {
-			return slices.ContainsFunc(items, func(item Value) bool { return p.selfDefined(item, reference, seen) })
+		if items, ok := object[combinator.key].([]any); ok {
+			return slices.ContainsFunc(items, func(item any) bool { return p.selfDefined(item, reference, seen) })
 		}
 	}
 	return false
 }
 
 // alias reports whether schema only names another schema: a reference, or a combinator of one.
-func alias(schema Value) bool {
-	object, _ := schema.(Object)
+func alias(schema any) bool {
+	object, _ := schema.(map[string]any)
 	if _, ok := object["$ref"].(string); ok {
 		return true
 	}
 	for _, combinator := range combinators {
-		if items, ok := object[combinator.key].([]Value); ok {
+		if items, ok := object[combinator.key].([]any); ok {
 			return len(items) == 1 && alias(items[0])
 		}
 	}
@@ -247,7 +254,9 @@ var combinators = []struct {
 	kind typeKind
 }{{"anyOf", kindUnion}, {"oneOf", kindUnion}, {"allOf", kindIntersection}}
 
-func (p *parser) extra(value Value, present bool, depth int) (extra, error) {
+var primitives = map[string]typeKind{"string": kindString, "integer": kindInteger, "number": kindNumber, "boolean": kindBoolean, "null": kindNull}
+
+func (p *parser) extra(value any, present bool, depth int) (extra, error) {
 	if !present {
 		return extra{kind: extraImplicit}, nil
 	}
@@ -262,7 +271,7 @@ func (p *parser) extra(value Value, present bool, depth int) (extra, error) {
 	return extra{kind: extraOpen, value: &item, recursive: p.mentions > before}, nil
 }
 
-func (p *parser) parseAll(items []Value, depth int) ([]typ, error) {
+func (p *parser) parseAll(items []any, depth int) ([]typ, error) {
 	types := make([]typ, len(items))
 	for i, item := range items {
 		value, err := p.parse(item, depth+1)
@@ -274,14 +283,14 @@ func (p *parser) parseAll(items []Value, depth int) ([]typ, error) {
 	return types, nil
 }
 
-func (p *parser) parse(schema Value, depth int) (typ, error) {
+func (p *parser) parse(schema any, depth int) (typ, error) {
 	if err := p.ctx.Err(); err != nil {
 		return typ{}, err
 	}
 	if depth > 128 {
 		return typ{kind: kindUnknown}, nil
 	}
-	object, ok := schema.(Object)
+	object, ok := schema.(map[string]any)
 	if !ok {
 		switch schema {
 		case false:
@@ -302,7 +311,7 @@ func (p *parser) parse(schema Value, depth int) (typ, error) {
 		return p.reference(reference, target, depth+1)
 	}
 	for _, combinator := range combinators {
-		if items, ok := object[combinator.key].([]Value); ok {
+		if items, ok := object[combinator.key].([]any); ok {
 			types, err := p.parseAll(items, depth)
 			if err != nil {
 				return typ{}, err
@@ -316,14 +325,14 @@ func (p *parser) parse(schema Value, depth int) (typ, error) {
 	if value, ok := object["const"]; ok {
 		return typ{kind: kindLiteral, literal: value}, nil
 	}
-	if values, ok := object["enum"].([]Value); ok {
+	if values, ok := object["enum"].([]any); ok {
 		types := make([]typ, len(values))
 		for i, value := range values {
 			types[i] = typ{kind: kindLiteral, literal: value}
 		}
 		return typ{kind: kindUnion, items: types}, nil
 	}
-	if kinds, ok := object["type"].([]Value); ok {
+	if kinds, ok := object["type"].([]any); ok {
 		types := make([]typ, len(kinds))
 		for i, kind := range kinds {
 			variant := maps.Clone(object)
@@ -337,30 +346,18 @@ func (p *parser) parse(schema Value, depth int) (typ, error) {
 		return typ{kind: kindUnion, items: types}, nil
 	}
 	kind, isString := object["type"].(string)
-	switch kind {
-	case "string":
-		return typ{kind: kindString}, nil
-	case "integer":
-		return typ{kind: kindInteger}, nil
-	case "number":
-		return typ{kind: kindNumber}, nil
-	case "boolean":
-		return typ{kind: kindBoolean}, nil
-	case "null":
-		return typ{kind: kindNull}, nil
-	case "array":
-		prefix, ok := object["prefixItems"].([]Value)
+	if primitive, ok := primitives[kind]; ok {
+		return typ{kind: primitive}, nil
+	}
+	if kind == "array" {
+		prefixKey, restKey := "prefixItems", "items"
 		if _, declared := object["prefixItems"]; !declared {
-			prefix, ok = object["items"].([]Value)
+			prefixKey, restKey = "items", "additionalItems"
 		}
-		if ok {
+		if prefix, ok := object[prefixKey].([]any); ok {
 			items, err := p.parseAll(prefix, depth)
 			if err != nil {
 				return typ{}, err
-			}
-			restKey := "additionalItems"
-			if _, declared := object["prefixItems"]; declared {
-				restKey = "items"
 			}
 			rest, declared := object[restKey]
 			extra, err := p.extra(rest, declared, depth)
@@ -383,15 +380,15 @@ func (p *parser) parse(schema Value, depth int) (typ, error) {
 	}
 	_, hasProperties := object["properties"]
 	if kind == "object" || !isString && hasProperties {
-		required, _ := object["required"].([]Value)
+		required, _ := object["required"].([]any)
 		fields := map[string]field{}
-		properties, _ := object["properties"].(Object)
+		properties, _ := object["properties"].(map[string]any)
 		for _, key := range sortedKeys(properties) {
 			value, err := p.parse(properties[key], depth+1)
 			if err != nil {
 				return typ{}, err
 			}
-			fields[key] = field{value: value, required: slices.Contains(required, Value(key))}
+			fields[key] = field{value: value, required: slices.Contains(required, any(key))}
 		}
 		additional, declared := object["additionalProperties"]
 		extra, err := p.extra(additional, declared, depth)

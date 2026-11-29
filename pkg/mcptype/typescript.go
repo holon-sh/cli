@@ -8,24 +8,17 @@ import (
 // renderTypeScript writes a type. A free-form object is an index signature of unknown, and so is an
 // open object that names fields, which would otherwise have to fit the signature's type.
 func renderTypeScript(value typ) string {
+	if spelling := spelled[value.kind].typeScript; spelling != "" {
+		return spelling
+	}
 	switch value.kind {
 	case kindDeclared:
 		return value.ref.name
-	case kindNever:
-		return "never"
-	case kindString:
-		return "string"
-	case kindInteger, kindNumber:
-		return "number"
-	case kindBoolean:
-		return "boolean"
 	case kindFile:
 		return "Blob" // A browser's File is one, and so is what Node's fs.openAsBlob returns.
-	case kindNull:
-		return "null"
 	case kindLiteral:
 		switch value.literal.(type) {
-		case []Value, Object:
+		case []any, map[string]any:
 			return "unknown"
 		}
 		return string(encode(value.literal))

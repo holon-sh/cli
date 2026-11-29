@@ -57,12 +57,12 @@ func generatePythonPackage(ctx context.Context, request generateRequest, catalog
 		}
 	}
 	// Go's ASCII quoted literals also evaluate as Python strings.
-	var own Value
+	var own any
 	ownName := ""
 	if request.OwnTools != nil {
 		own, ownName = request.Own, request.Own
 	}
-	literal := strconv.QuoteToASCII(string(encode([]Value{request.caller(), request.contracts, renamed, own})))
+	literal := strconv.QuoteToASCII(string(encode([]any{request.caller(), request.contracts, renamed, own})))
 	body, ownTypes := generatePython(catalogs, events, ownName, request.own)
 	module := strings.Join([]string{
 		pythonHeader,

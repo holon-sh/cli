@@ -1,6 +1,7 @@
 package mcptype
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
@@ -9,7 +10,7 @@ import (
 )
 
 // catalog is one binding's compiled tools.
-type catalog map[string]compiledTool
+type catalog map[string]*compiledTool
 
 type compiledTool struct {
 	input, output shape
@@ -17,31 +18,23 @@ type compiledTool struct {
 }
 
 func parseCatalog(ctx context.Context, entries map[string]contractTool, files bool, declares func(typ) bool) (catalog, error) {
-	names := sortedKeys(entries)
-	tools := make([]compiledTool, len(names))
-	inputs, outputs := make([]*shape, len(names)), make([]*shape, len(names))
-	for i, name := range names {
-		tool := entries[name]
-		input, err := parseShape(ctx, tool.Input, files)
-		if err != nil {
-			return catalog{}, err
+	result := catalog{}
+	var inputs, outputs []*shape
+	for _, name := range sortedKeys(entries) {
+		tool := &compiledTool{structured: entries[name].Output != nil}
+		var err error
+		if tool.input, err = parseShape(ctx, entries[name].Input, files); err != nil {
+			return nil, err
 		}
-		output := shape{named: map[string]typ{}}
-		if tool.Output != nil {
-			if output, err = parseShape(ctx, tool.Output, false); err != nil {
-				return catalog{}, err
-			}
+		if tool.output, err = parseShape(ctx, entries[name].Output, false); err != nil {
+			return nil, err
 		}
-		tools[i] = compiledTool{input: input, output: output, structured: tool.Output != nil}
-		inputs[i], outputs[i] = &tools[i].input, &tools[i].output
+		result[name] = tool
+		inputs, outputs = append(inputs, &tool.input), append(outputs, &tool.output)
 	}
 	// Inputs and outputs are named apart, so each shares only with its own kind.
 	share(inputs, declares)
 	share(outputs, declares)
-	result := make(catalog, len(names))
-	for i, name := range names {
-		result[name] = tools[i]
-	}
 	return result, nil
 }
 
@@ -49,7 +42,7 @@ func parseCatalog(ctx context.Context, entries map[string]contractTool, files bo
 // shapes have in common and declares accepts, and each recursive type, once however many shapes
 // mention it. Every other type stays where it is used.
 func share(shapes []*shape, declares func(typ) bool) {
-	s := &sharing{shapes: shapes, declares: declares, types: map[string]*sharedType{}, keys: map[*declaration]string{}}
+	s := &sharing{shapes: shapes, declares: declares, types: map[string]*sharedType{}}
 	for i, shape := range shapes {
 		s.current = i
 		s.count(shape.value, false)
@@ -68,11 +61,9 @@ func share(shapes []*shape, declares func(typ) bool) {
 			s.reference(s.types[s.recursiveKey(ref)])
 		}
 		shape.value = s.rewrite(shape.value)
-		named := make(map[string]typ, len(shape.named))
 		for _, name := range sortedKeys(shape.named) {
-			named[name] = s.rewrite(shape.named[name])
+			shape.named[name] = s.rewrite(shape.named[name])
 		}
-		shape.named = named
 	}
 }
 
@@ -81,7 +72,6 @@ type sharing struct {
 	declares func(typ) bool
 	current  int                    // The shape being counted.
 	types    map[string]*sharedType // By structure.
-	keys     map[*declaration]string
 }
 
 // sharedType is a recursive or named type, or an object that might be shared.
@@ -91,15 +81,15 @@ type sharedType struct {
 	shape       int // The first shape that mentions it, which declares it.
 	// Mentions, counting a type's contents once. A tool's definitions only repeat its own types
 	// to index them, so they share a type only with other tools.
-	uses, values int
-	several      bool // Whether other shapes mention it.
-	attached     bool
-	built        bool
+	values   int
+	several  bool // Whether other shapes mention it.
+	attached bool
+	built    bool
 }
 
 // declared reports whether the type is declared rather than written where it is used.
 func (t *sharedType) declared() bool {
-	return t.declaration.cyclic || t.declaration.definition != "" || t.values > 1 || t.uses > 1 && t.several
+	return t.declaration.cyclic || t.declaration.definition != "" || t.values > 1 || t.several
 }
 
 // candidate reports whether a type that is not recursive might be declared.
@@ -133,15 +123,10 @@ func (s *sharing) count(value typ, named bool) {
 func (s *sharing) mention(key string, source typ, definition string, cyclic, named bool) bool {
 	shared, seen := s.types[key]
 	if !seen {
-		label := definition
-		if label == "" {
-			label = structuralLabel(source)
-		}
-		shared = &sharedType{declaration: &declaration{cyclic: cyclic, definition: definition, label: label, key: key}, source: source, shape: s.current}
+		shared = &sharedType{declaration: &declaration{cyclic: cyclic, definition: definition, label: cmp.Or(definition, structuralLabel(source)), key: key}, source: source, shape: s.current}
 		s.types[key] = shared
 	}
 	shared.several = shared.several || shared.shape != s.current
-	shared.uses++
 	if !named {
 		shared.values++
 	}
@@ -220,12 +205,10 @@ func (s *sharing) reference(shared *sharedType) typ {
 }
 
 func (s *sharing) recursiveKey(ref *declaration) string {
-	key, ok := s.keys[ref]
-	if !ok {
-		key = s.key(typ{kind: kindDeclared, ref: ref})
-		s.keys[ref] = key
+	if ref.key == "" {
+		ref.key = s.key(typ{kind: kindDeclared, ref: ref})
 	}
-	return key
+	return ref.key
 }
 
 // key spells value so that types spelled alike are equal.
