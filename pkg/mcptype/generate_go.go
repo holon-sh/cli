@@ -32,13 +32,9 @@ func generateGoPackage(request generateRequest, catalogs map[string]catalog) (ma
 				for _, ref := range shape.declared {
 					// Only a defined type can contain itself, but one defined from json.RawMessage would
 					// lose its methods.
-					format := "type %s = %s\n\n"
-					if ref.cyclic && goRecursive(ref.value) {
-						format = "type %s %s\n\n"
-					}
-					fmt.Fprintf(&declarations, format, ref.name, renderGo(ref.value))
+					writeGoDeclaration(&declarations, ref.name, ref.value, ref.cyclic && goComposite(ref.value))
 				}
-				fmt.Fprintf(&declarations, "type %s = %s\n\n", symbols[i], renderGo(shape.value))
+				writeGoDeclaration(&declarations, symbols[i], shape.value, false)
 			}
 			output := `""`
 			if schema.Output != nil {
@@ -71,4 +67,15 @@ func generateGoPackage(request generateRequest, catalogs map[string]catalog) (ma
 		"types.go":   "package holon\n\n" + types,
 		"clients.go": string(formatted),
 	}, err
+}
+
+func writeGoDeclaration(out *strings.Builder, name string, value typ, defined bool) {
+	out.WriteString("type ")
+	out.WriteString(name)
+	out.WriteByte(' ')
+	if !defined {
+		out.WriteString("= ")
+	}
+	writeGo(out, value)
+	out.WriteString("\n\n")
 }

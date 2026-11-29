@@ -3,7 +3,6 @@ package mcptype
 import (
 	"cmp"
 	"encoding/json"
-	"fmt"
 	"regexp"
 	"strings"
 )
@@ -26,27 +25,46 @@ func typeIdentifier(value string) string {
 	return cmp.Or(name, "Value")
 }
 
-// goRecursive reports whether a recursive type keeps its recursion in Go, which arrays and objects
-// do. The others are unions, intersections and tuples, which decode as raw JSON as usual.
-func goRecursive(value typ) bool {
+// Arrays and objects have composite representations in Go and can keep their recursion.
+func goComposite(value typ) bool {
 	return value.kind == kindArray || value.kind == kindObject
 }
 
-func goStruct(value typ) bool { return strings.HasPrefix(renderGo(value), "struct") }
+func goStruct(value typ) bool {
+	if value.kind != kindObject || len(value.fields) == 0 || value.extra.kind == extraOpen {
+		return false
+	}
+	for name := range value.fields {
+		if name == "-" || !goTagName.MatchString(name) {
+			return false
+		}
+	}
+	return true
+}
 
-// goRawJSON reports whether a type decodes as raw JSON, by whatever name.
+const goRawMessage = "json.RawMessage"
+
+// goRawJSON follows a field's aliases before checking how its type is spelled.
 func goRawJSON(value typ) bool {
 	for value.kind == kindDeclared && !value.ref.cyclic {
 		value = value.ref.value
 	}
-	return renderGo(value) == "json.RawMessage"
+	value = unwrapGo(value)
+	return !goComposite(value) && goTypeName(value) == goRawMessage
 }
 
-func renderGo(value typ) string {
+func unwrapGo(value typ) typ {
+	for (value.kind == kindUnion || value.kind == kindIntersection) && len(value.items) == 1 {
+		value = value.items[0]
+	}
+	return value
+}
+
+func goTypeName(value typ) string {
 	switch value.kind {
 	case kindDeclared:
-		if value.ref.cyclic && !goRecursive(value.ref.value) {
-			return "json.RawMessage"
+		if value.ref.cyclic && !goComposite(value.ref.value) {
+			return goRawMessage
 		}
 		return value.ref.name
 	case kindString:
@@ -64,44 +82,53 @@ func renderGo(value typ) string {
 		case json.Number:
 			return "json.Number"
 		}
-	case kindUnion, kindIntersection:
-		if len(value.items) == 1 {
-			return renderGo(value.items[0])
-		}
-	case kindArray:
-		return "[]" + renderGo(value.items[0])
-	case kindObject:
-		if len(value.fields) == 0 {
-			item := "json.RawMessage"
-			if value.extra.kind == extraOpen {
-				item = renderGo(*value.extra.value)
-			}
-			return "map[string]" + item
-		}
-		if value.extra.kind == extraOpen {
-			return "map[string]json.RawMessage"
-		}
-		names := newNameAllocator()
-		var out strings.Builder
-		out.WriteString("struct {\n")
-		for _, name := range sortedKeys(value.fields) {
-			if name == "-" || !goTagName.MatchString(name) {
-				return "map[string]json.RawMessage"
-			}
-			member := value.fields[name]
-			rendered := renderGo(member.value)
-			tagName := name
-			// A struct cannot contain a recursive type by value, since that type may contain the struct.
-			if (!member.required || member.value.kind == kindDeclared && member.value.ref.cyclic) && !goRawJSON(member.value) {
-				rendered = "*" + rendered
-			}
-			if !member.required {
-				tagName += ",omitempty"
-			}
-			fmt.Fprintf(&out, "\t%s %s %s\n", names.unique(typeIdentifier(name)), rendered, quoted("json:"+quoted(tagName)))
-		}
-		out.WriteString("}")
-		return out.String()
 	}
-	return "json.RawMessage"
+	return goRawMessage
+}
+
+func writeGo(out *strings.Builder, value typ) {
+	value = unwrapGo(value)
+	switch value.kind {
+	case kindArray:
+		out.WriteString("[]")
+		writeGo(out, value.items[0])
+	case kindObject:
+		if goStruct(value) {
+			writeGoStruct(out, value.fields)
+			return
+		}
+		out.WriteString("map[string]")
+		if len(value.fields) == 0 && value.extra.kind == extraOpen {
+			writeGo(out, *value.extra.value)
+		} else {
+			out.WriteString(goRawMessage)
+		}
+	default:
+		out.WriteString(goTypeName(value))
+	}
+}
+
+func writeGoStruct(out *strings.Builder, fields map[string]field) {
+	names := newNameAllocator()
+	out.WriteString("struct {\n")
+	for _, name := range sortedKeys(fields) {
+		member := fields[name]
+		tagName := name
+		if !member.required {
+			tagName += ",omitempty"
+		}
+		out.WriteByte('\t')
+		out.WriteString(names.unique(typeIdentifier(name)))
+		out.WriteByte(' ')
+		// A struct cannot contain a recursive type by value, since that type may contain the struct.
+		pointer := !member.required || member.value.kind == kindDeclared && member.value.ref.cyclic
+		if pointer && !goRawJSON(member.value) {
+			out.WriteByte('*')
+		}
+		writeGo(out, member.value)
+		out.WriteByte(' ')
+		out.WriteString(quoted("json:" + quoted(tagName)))
+		out.WriteByte('\n')
+	}
+	out.WriteByte('}')
 }
