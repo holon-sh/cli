@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 )
@@ -121,7 +122,7 @@ func objectType(fields map[string]field, extra extra) typ {
 
 func parseShape(ctx context.Context, schema Object, files bool) (shape, error) {
 	parser := &parser{ctx: ctx, root: schema, files: files, references: map[string]*schemaReference{}}
-	value, err := parser.reference(parser.resolve("#"), 0)
+	value, err := parser.reference("#", 0)
 	if err != nil {
 		return shape{}, err
 	}
@@ -130,7 +131,7 @@ func parseShape(ctx context.Context, schema Object, files bool) (shape, error) {
 		definitions, _ := schema[section].(Object)
 		for _, name := range sortedKeys(definitions) {
 			pointer := "#/" + section + "/" + escapePointerToken.Replace(name)
-			if result.named[name], err = parser.reference(parser.resolve(pointer), 0); err != nil {
+			if result.named[name], err = parser.reference(pointer, 0); err != nil {
 				return shape{}, err
 			}
 		}
@@ -166,18 +167,17 @@ type parser struct {
 }
 
 type schemaReference struct {
-	name   string
 	target Value
 	err    error
 
 	index       int // Zero until the cycle search visits this node.
 	onStack     bool
 	selfDefined bool
+	alias       bool
 
 	parsing     bool
 	declaration *declaration
-	cached      bool
-	height      int // Additional parse depth needed by the cached value.
+	span        int // Number of parse levels in a reusable expansion, or zero.
 	value       typ
 }
 
@@ -186,7 +186,7 @@ func (p *parser) resolve(name string) *schemaReference {
 	if ref := p.references[name]; ref != nil {
 		return ref
 	}
-	ref := &schemaReference{name: name}
+	ref := &schemaReference{}
 	path, local := strings.CutPrefix(name, "#")
 	if !local {
 		ref.err = fmt.Errorf("external schema reference is unsupported: %s", name)
@@ -201,7 +201,8 @@ func (p *parser) resolve(name string) *schemaReference {
 
 // reference inlines a target unless it reaches itself through an array or object, in which case
 // it is declared once and every mention of it names that declaration.
-func (p *parser) reference(ref *schemaReference, depth int) (typ, error) {
+func (p *parser) reference(name string, depth int) (typ, error) {
+	ref := p.resolve(name)
 	if ref.err != nil {
 		return typ{}, ref.err
 	}
@@ -218,12 +219,11 @@ func (p *parser) reference(ref *schemaReference, depth int) (typ, error) {
 	if ref.selfDefined {
 		return typ{kind: kindUnknown}, nil
 	}
-	if ref.cached && depth+ref.height <= schemaDepthLimit {
-		p.deepest = max(p.deepest, depth+ref.height)
+	if peak := depth + ref.span - 1; ref.span != 0 && peak <= schemaDepthLimit {
+		p.deepest = max(p.deepest, peak)
 		return ref.value, p.ctx.Err()
 	}
-	isAlias := alias(ref.target)
-	ref.parsing = !isAlias
+	ref.parsing = !ref.alias
 	before, outerDepth := p.mentions, p.deepest
 	p.deepest = depth
 	value, err := p.parse(ref.target, depth)
@@ -233,8 +233,8 @@ func (p *parser) reference(ref *schemaReference, depth int) (typ, error) {
 	if err != nil {
 		return typ{}, err
 	}
-	if !isAlias && value.kind != kindDeclared {
-		value.definition = cmp.Or(definitionName(ref.name), value.definition)
+	if !ref.alias {
+		value.definition = cmp.Or(definitionName(name), value.definition)
 	}
 	if ref.declaration != nil {
 		ref.declaration.definition, value.definition = value.definition, ""
@@ -244,7 +244,7 @@ func (p *parser) reference(ref *schemaReference, depth int) (typ, error) {
 	// An expansion that reached neither a declaration nor the depth cutoff is independent of the
 	// caller's active references. Its containers can be shared until the compiler rewrites them.
 	if p.mentions == before && peak <= schemaDepthLimit {
-		ref.value, ref.height, ref.cached = value, peak-depth, true
+		ref.value, ref.span = value, peak-depth+1
 	}
 	return value, nil
 }
@@ -260,31 +260,28 @@ func definitionName(reference string) string {
 	return ""
 }
 
-// connectReferences uses Tarjan's algorithm to identify cycles of references and combinators.
-// A cycle without an array or object, as in `type T = T | string`, cannot be declared.
+// connectReferences finds cycles of references and combinators with Tarjan's algorithm. It returns
+// the earliest index reached by a back edge. A cycle such as `type T = T | string` cannot be declared.
 func (p *parser) connectReferences(ref *schemaReference) int {
 	p.nextIndex++
 	ref.index = p.nextIndex
 	ref.onStack = true
 	p.open = append(p.open, ref)
 
-	low := ref.index
-	self := false
-	transparentReferences(ref.target, func(name string) {
+	low := math.MaxInt
+	ref.alias = transparentReferences(ref.target, func(name string) {
 		next := p.resolve(name)
 		switch {
 		case next.err != nil:
 			// The ordered parse reports errors, including whether it reaches this reference.
-		case next == ref:
-			self = true
 		case next.index == 0:
 			low = min(low, p.connectReferences(next))
 		case next.onStack:
 			low = min(low, next.index)
 		}
 	})
-	if low == ref.index {
-		cyclic := self || p.open[len(p.open)-1] != ref
+	if low >= ref.index {
+		cyclic := low == ref.index
 		for {
 			last := len(p.open) - 1
 			member := p.open[last]
@@ -299,33 +296,20 @@ func (p *parser) connectReferences(ref *schemaReference) int {
 	return low
 }
 
-// transparentReferences follows the first applicable combinator and stops at structural schemas.
-func transparentReferences(schema Value, visit func(string)) {
+// transparentReferences follows references through the first applicable combinator and reports
+// whether the schema is an alias, a reference wrapped only by singleton combinators.
+func transparentReferences(schema Value, visit func(string)) bool {
 	object, _ := schema.(Object)
 	if next, ok := object["$ref"].(string); ok {
 		visit(next)
-		return
-	}
-	for _, combinator := range combinators {
-		if items, ok := object[combinator.key].([]Value); ok {
-			for _, item := range items {
-				transparentReferences(item, visit)
-			}
-			return
-		}
-	}
-}
-
-// alias reports whether schema only names another schema: a reference, or a combinator of one.
-func alias(schema Value) bool {
-	object, _ := schema.(Object)
-	if _, ok := object["$ref"].(string); ok {
 		return true
 	}
-	for _, combinator := range combinators {
-		if items, ok := object[combinator.key].([]Value); ok {
-			return len(items) == 1 && alias(items[0])
-		}
+	_, items := schemaCombinator(object)
+	if len(items) == 1 {
+		return transparentReferences(items[0], visit)
+	}
+	for _, item := range items {
+		transparentReferences(item, visit)
 	}
 	return false
 }
@@ -334,6 +318,15 @@ var combinators = []struct {
 	key  string
 	kind typeKind
 }{{"anyOf", kindUnion}, {"oneOf", kindUnion}, {"allOf", kindIntersection}}
+
+func schemaCombinator(object Object) (typeKind, []Value) {
+	for _, combinator := range combinators {
+		if items, ok := object[combinator.key].([]Value); ok {
+			return combinator.kind, items
+		}
+	}
+	return kindUnknown, nil
+}
 
 func (p *parser) extra(value Value, present bool, depth int) (extra, error) {
 	if !present {
@@ -384,19 +377,17 @@ func (p *parser) parse(schema Value, depth int) (typ, error) {
 		return typ{kind: kindFile}, nil
 	}
 	if reference, ok := object["$ref"].(string); ok {
-		return p.reference(p.resolve(reference), depth+1)
+		return p.reference(reference, depth+1)
 	}
-	for _, combinator := range combinators {
-		if items, ok := object[combinator.key].([]Value); ok {
-			types, err := p.parseAll(items, depth)
-			if err != nil {
-				return typ{}, err
-			}
-			if len(types) == 1 && types[0].kind == kindDeclared {
-				return types[0], nil
-			}
-			return typ{kind: combinator.kind, items: types}, nil
+	if kind, items := schemaCombinator(object); kind != kindUnknown {
+		types, err := p.parseAll(items, depth)
+		if err != nil {
+			return typ{}, err
 		}
+		if len(types) == 1 && types[0].kind == kindDeclared {
+			return types[0], nil
+		}
+		return typ{kind: kind, items: types}, nil
 	}
 	if value, ok := object["const"]; ok {
 		return typ{kind: kindLiteral, literal: value}, nil
