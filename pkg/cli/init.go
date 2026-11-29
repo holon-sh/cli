@@ -120,9 +120,7 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 	if err != nil {
 		return err
 	}
-	if len(created) > 0 {
-		fmt.Fprintf(stderr, "%s: wrote %s\n", app, strings.Join(created, ", "))
-	}
+	fmt.Fprintf(stderr, "%s: wrote %s\n", app, strings.Join(created, ", "))
 	if len(changed) > 0 {
 		fmt.Fprintf(stderr, "%s: updated %s\n", app, strings.Join(changed, ", "))
 	}
