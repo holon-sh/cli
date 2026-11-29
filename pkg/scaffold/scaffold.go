@@ -51,8 +51,8 @@ var shared = []string{"package.json", ".gitignore", "tsconfig.json", "pyproject.
 // Detect reports whether dir holds a project, and the languages an app there can be written in: any
 // into an empty or absent directory, and otherwise the languages whose manifests dir has.
 func Detect(dir string) (languages []string, existing bool, err error) {
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) || err == nil && len(entries) == 0 {
+	hasEntries, err := hasDirectoryEntries(dir)
+	if errors.Is(err, fs.ErrNotExist) || err == nil && !hasEntries {
 		return Languages, false, nil
 	}
 	if err != nil {
