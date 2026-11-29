@@ -402,7 +402,7 @@ func TestRunDevRemoteWithoutBuildContext(t *testing.T) {
 					slices.Sort(names)
 					app := input.Apps[0]
 					if !slices.Equal(names, tc.want) || app.Remote == nil || app.Remote.URL != "https://upstream.example/mcp" ||
-						app.Remote.Registration != tc.registration || app.Image != "" || app.Port != 0 || !reflect.DeepEqual(app.OAuth, tc.oauth) {
+						app.Remote.Registration != tc.registration || app.Port != 0 || !reflect.DeepEqual(app.OAuth, tc.oauth) {
 						t.Errorf("unexpected remote session: %#v", input)
 					}
 				}

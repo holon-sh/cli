@@ -138,9 +138,6 @@ func parseManifest(data []byte, file string) (manifestSpec, error) {
 			if _, err := protocol.RemoteURL(a.Remote.URL); err != nil {
 				errs = append(errs, label+".remote: "+err.Error())
 			}
-			if a.Remote.Registration != "" && a.OAuth != nil {
-				errs = append(errs, label+": an app signs in with its own OAuth client or a registration, not both")
-			}
 		}
 		if a.Image != "" && !protocol.IsValidDigestImage(a.Image) {
 			errs = append(errs, label+".image must use an explicit registry and sha256 digest")
