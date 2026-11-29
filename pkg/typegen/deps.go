@@ -158,7 +158,7 @@ func AddPackageMember(data []byte, object, name, value string) ([]byte, error) {
 }
 
 // ErrNoRuntime identifies a project without a declared Holon SDK runtime.
-var ErrNoRuntime = errors.New("declares no runtime: depend on holon-sh or holon-ui in package.json, on holon-sh in pyproject.toml, or on " + GoRuntimeModule + " in go.mod")
+var ErrNoRuntime = errors.New("declares no runtime: depend on holon-sh or holon-ui in package.json, on " + PythonRuntime + " in pyproject.toml, or on " + GoRuntimeModule + " in go.mod")
 
 // GoRuntimeModule is the runtime module that generated Go clients import.
 const GoRuntimeModule = "github.com/holon-sh/sdk-go"
@@ -262,14 +262,11 @@ func (p *pythonProject) declaresRuntime() bool {
 			}
 		}
 	}
-	for _, optional := range p.Project.OptionalDependencies {
-		if slices.ContainsFunc(optional, matches) {
-			return true
-		}
-	}
-	for _, dev := range p.Tool.PDM.Dev {
-		if slices.ContainsFunc(dev, matches) {
-			return true
+	for _, groups := range []map[string][]string{p.Project.OptionalDependencies, p.Tool.PDM.Dev} {
+		for _, dependencies := range groups {
+			if slices.ContainsFunc(dependencies, matches) {
+				return true
+			}
 		}
 	}
 	if poetryDeclaresRuntime(p.Tool.Poetry.Dependencies) || poetryDeclaresRuntime(p.Tool.Poetry.Dev) {
