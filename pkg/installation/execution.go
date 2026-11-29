@@ -44,7 +44,7 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		if current.UID != "" && latest.UID != current.UID {
 			return protocol.SessionResponse{}, errors.New("execution identity changed")
 		}
-		names := make(sets.Set[string], len(remove)+len(desired.Apps))
+		names := make(sets.Set[string], max(len(remove), len(desired.Apps)))
 		names.Insert(remove...)
 		for _, app := range desired.Apps {
 			names.Insert(app.Name)
