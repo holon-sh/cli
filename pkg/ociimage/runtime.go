@@ -12,7 +12,6 @@ import (
 	"io/fs"
 	"maps"
 	"path"
-	"slices"
 	"strings"
 	"sync"
 
@@ -77,7 +76,7 @@ func AdaptRuntime(ctx context.Context, repository oras.Target, image *Image, opt
 	launcher := []string{
 		BridgePath, "serve", "--listen", ":3000", "--protocol-version", mcpbridge.ProtocolVersion, "--allow-origin", options.Origin, "--",
 	}
-	if child := slices.Concat(image.Config.Entrypoint, image.Config.Cmd); len(child) == 0 || child[0] == "" {
+	if firstRuntimeArg(image.Config.Entrypoint, image.Config.Cmd) == "" {
 		return errors.New("stdio image has no executable entrypoint or command")
 	}
 	image.Runtime["Entrypoint"], _ = json.Marshal(append(launcher, image.Config.Entrypoint...))
@@ -96,6 +95,16 @@ func AdaptRuntime(ctx context.Context, repository oras.Target, image *Image, opt
 	}
 	image.AppendLayer(layer, payload.diffID, "holon stdio bridge")
 	return nil
+}
+
+func firstRuntimeArg(entrypoint, cmd []string) string {
+	if len(entrypoint) != 0 {
+		return entrypoint[0]
+	}
+	if len(cmd) != 0 {
+		return cmd[0]
+	}
+	return ""
 }
 
 func bridgeLayer(binary []byte) bridgePayload {
