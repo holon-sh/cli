@@ -69,9 +69,7 @@ func newSecretCommand(config *commandConfig) *cobra.Command {
   # Pipe the value in from a script or CI
   printenv API_KEY | holon secret set chat API_KEY`,
 		Args: cobra.ExactArgs(2),
-	}, func(cmd *cobra.Command, args []string) (string, error) {
-		return readSecret(cmd, args[1])
-	})
+	}, readSecret)
 }
 
 func newConfigCommand(config *commandConfig) *cobra.Command {
@@ -141,13 +139,13 @@ func newValueCommand(kind string, cmd *cobra.Command, value func(*cobra.Command,
 
 // readSecret prompts without echo on a terminal and otherwise reads standard
 // input, so scripts can pipe the value in.
-func readSecret(cmd *cobra.Command, variable string) (string, error) {
+func readSecret(cmd *cobra.Command, args []string) (string, error) {
 	in := cmd.InOrStdin()
 	var secret []byte
 	var err error
 	if file, ok := terminalFile(in); ok {
 		stderr := cmd.ErrOrStderr()
-		if _, err := fmt.Fprintf(stderr, "Paste %s: ", variable); err != nil {
+		if _, err := fmt.Fprintf(stderr, "Paste %s: ", args[1]); err != nil {
 			return "", err
 		}
 		secret, err = term.ReadPassword(int(file.Fd()))
