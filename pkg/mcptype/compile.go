@@ -152,12 +152,22 @@ func (s *sharing) mention(key string, source typ, definition string, cyclic, nam
 // key order, then Etc if it has more. A field is named by the definition or title that names its
 // type, or else by its own name.
 func structuralLabel(value typ) string {
-	var label strings.Builder
-	for i, name := range sortedKeys(value.fields) {
-		if i == 3 {
-			label.WriteString("Etc")
-			break
+	var first [3]string
+	names := first[:0]
+	for name := range value.fields {
+		i, _ := slices.BinarySearch(names, name)
+		if i == len(first) {
+			continue
 		}
+		if len(names) < len(first) {
+			names = names[:len(names)+1]
+		}
+		copy(names[i+1:], names[i:])
+		names[i] = name
+	}
+
+	var label strings.Builder
+	for _, name := range names {
 		member := value.fields[name].value
 		switch {
 		case member.kind == kindDeclared && member.ref.definition != "":
@@ -166,6 +176,9 @@ func structuralLabel(value typ) string {
 			name = member.definition
 		}
 		label.WriteString(typeIdentifier(name))
+	}
+	if len(value.fields) > len(first) {
+		label.WriteString("Etc")
 	}
 	return label.String()
 }
