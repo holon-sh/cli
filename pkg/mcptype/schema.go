@@ -49,10 +49,10 @@ type declaration struct {
 	cyclic bool
 	// definition is the name of the definition or title it is declared from, if any.
 	definition string
-	// Once shared, label names the type by its contents within its binding's inputs or outputs, and
-	// key spells them for declarations with the same label.
-	label, key string
-	name       string // Assigned by nameDeclarations.
+	// Once shared, label names the type by its contents within its binding's inputs or outputs.
+	label string
+	key   string // The spelling of a recursive type or a type with a tied label.
+	name  string // Assigned by nameDeclarations.
 }
 
 type typeKind uint8

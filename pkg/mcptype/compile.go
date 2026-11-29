@@ -26,7 +26,7 @@ func parseCatalog(ctx context.Context, entries map[string]contractTool, files bo
 		if err != nil {
 			return catalog{}, err
 		}
-		output := shape{named: map[string]typ{}}
+		var output shape
 		if tool.Output != nil {
 			if output, err = parseShape(ctx, tool.Output, false); err != nil {
 				return catalog{}, err
@@ -50,8 +50,7 @@ func parseCatalog(ctx context.Context, entries map[string]contractTool, files bo
 // mention it. Every other type stays where it is used.
 func share(shapes []*shape, declares func(typ) bool) {
 	s := &sharing{
-		shapes: shapes, declares: declares, types: map[typeKey]*sharedType{},
-		keys: map[*declaration]typeKey{}, labels: map[string]*sharedType{},
+		shapes: shapes, declares: declares, types: map[typeKey]*sharedType{}, labels: map[string]*sharedType{},
 	}
 	index := structureIndex{ids: map[string]int{}}
 	for i, shape := range shapes {
@@ -59,14 +58,13 @@ func share(shapes []*shape, declares func(typ) bool) {
 		for _, ref := range shape.declared {
 			index.add(&ref.value)
 		}
-		for name, value := range shape.named {
-			index.add(&value)
-			shape.named[name] = value
-		}
 		s.current = i
 		s.count(shape.value, false)
 		for _, name := range sortedKeys(shape.named) {
-			s.count(shape.named[name], true)
+			value := shape.named[name]
+			index.add(&value)
+			shape.named[name] = value
+			s.count(value, true)
 		}
 	}
 	for _, shape := range shapes {
@@ -74,17 +72,15 @@ func share(shapes []*shape, declares func(typ) bool) {
 		shape.declared = nil
 		// Recursive types come first, in the order they were parsed.
 		for _, ref := range recursive {
-			s.attach(s.types[s.recursiveKey(ref)])
+			s.attach(s.types[recursiveKey(ref)])
 		}
 		for _, ref := range recursive {
-			s.reference(s.types[s.recursiveKey(ref)])
+			s.reference(s.types[recursiveKey(ref)])
 		}
 		shape.value = s.rewrite(shape.value)
-		named := make(map[string]typ, len(shape.named))
 		for _, name := range sortedKeys(shape.named) {
-			named[name] = s.rewrite(shape.named[name])
+			shape.named[name] = s.rewrite(shape.named[name])
 		}
-		shape.named = named
 	}
 }
 
@@ -93,7 +89,6 @@ type sharing struct {
 	declares func(typ) bool
 	current  int // The shape being counted.
 	types    map[typeKey]*sharedType
-	keys     map[*declaration]typeKey
 	labels   map[string]*sharedType // First attached declaration with each label.
 }
 
@@ -104,15 +99,15 @@ type sharedType struct {
 	shape       int // The first shape that mentions it, which declares it.
 	// Mentions, counting a type's contents once. A tool's definitions only repeat its own types
 	// to index them, so they share a type only with other tools.
-	uses, values int
-	several      bool // Whether other shapes mention it.
-	attached     bool
-	built        bool
+	values   int
+	several  bool // Whether other shapes mention it.
+	attached bool
+	built    bool
 }
 
 // declared reports whether the type is declared rather than written where it is used.
 func (t *sharedType) declared() bool {
-	return t.declaration.cyclic || t.declaration.definition != "" || t.values > 1 || t.uses > 1 && t.several
+	return t.declaration.cyclic || t.declaration.definition != "" || t.values > 1 || t.several
 }
 
 // candidate reports whether a type that is not recursive might be declared.
@@ -124,7 +119,7 @@ func candidate(value typ) bool {
 // values.
 func (s *sharing) count(value typ, named bool) {
 	if value.kind == kindDeclared {
-		if !s.mention(s.recursiveKey(value.ref), value.ref.value, value.ref.definition, true, named) {
+		if !s.mention(recursiveKey(value.ref), value.ref.value, value.ref.definition, true, named) {
 			return
 		}
 		value = value.ref.value
@@ -154,7 +149,6 @@ func (s *sharing) mention(key typeKey, source typ, definition string, cyclic, na
 		s.types[key] = shared
 	}
 	shared.several = shared.several || shared.shape != s.current
-	shared.uses++
 	if !named {
 		shared.values++
 	}
@@ -186,7 +180,7 @@ func structuralLabel(value typ) string {
 // rewrite copies value, naming each shared type it contains.
 func (s *sharing) rewrite(value typ) typ {
 	if value.kind == kindDeclared {
-		return s.reference(s.types[s.recursiveKey(value.ref)])
+		return s.reference(s.types[recursiveKey(value.ref)])
 	}
 	if candidate(value) {
 		if shared := s.types[keyOf(value)]; shared.declared() && (value.definition != "" || s.declares(value)) {
@@ -243,13 +237,11 @@ func (s *sharing) reference(shared *sharedType) typ {
 	return typ{kind: kindDeclared, ref: shared.declaration}
 }
 
-func (s *sharing) recursiveKey(ref *declaration) typeKey {
-	key, ok := s.keys[ref]
-	if !ok {
-		key = keyOf(typ{kind: kindDeclared, ref: ref})
-		s.keys[ref] = key
+func recursiveKey(ref *declaration) typeKey {
+	if ref.key == "" {
+		ref.key = spelling(typ{kind: kindDeclared, ref: ref})
 	}
-	return key
+	return typeKey{spelling: ref.key}
 }
 
 // typeKey compares acyclic types by their interned structure, and types that reach a recursive
