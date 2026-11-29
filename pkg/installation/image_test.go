@@ -167,6 +167,7 @@ func (r *imageRegistry) upload(w http.ResponseWriter, request *http.Request) {
 	}
 	body, _ := io.ReadAll(request.Body)
 	r.mu.Lock()
+	r.uploads[path] = body
 	r.items[repository+"/blobs/"+request.URL.Query().Get("digest")] = registryItem{data: body}
 	r.mu.Unlock()
 	w.Header().Set("Location", "/v2/"+path)
