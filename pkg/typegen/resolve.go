@@ -15,7 +15,7 @@ import (
 	"github.com/holon-sh/cli/internal/commandenv"
 	"github.com/holon-sh/cli/pkg/mcpcontract"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
-	"github.com/holon-sh/om/compile"
+	"github.com/holon-sh/om"
 	"github.com/holon-sh/protocol"
 )
 
@@ -60,7 +60,7 @@ func compileOpenAPI(ctx context.Context, path string) (*Document, error) {
 	if err != nil {
 		return nil, err
 	}
-	compiled, err := compile.Compile(ctx, data, nil)
+	compiled, err := om.Compile(ctx, om.OpenAPI{Data: data})
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
