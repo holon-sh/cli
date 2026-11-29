@@ -109,8 +109,13 @@ func (m *missingPackage) Error() string { return m.name + " is not installed" }
 // committed ContractFile when a package the server imports is not installed. With drift, a
 // committed contract that differs from what the server answers is an error.
 func extractSources(ctx context.Context, root string, sources []*preparedSource, o Options, drift bool) error {
-	var run []*preparedSource
-	committed := map[*preparedSource]*Document{}
+	type extraction struct {
+		source    *preparedSource
+		committed *Document
+		served    *Served
+		err       error
+	}
+	var jobs []extraction
 	for _, s := range sources {
 		if s.language == "go" || s.metadata.Schema != nil {
 			continue
@@ -119,41 +124,40 @@ func extractSources(ctx context.Context, root string, sources []*preparedSource,
 		if err != nil {
 			return err
 		}
-		committed[s] = document
-		run = append(run, s)
+		jobs = append(jobs, extraction{source: s, committed: document})
+	}
+	if len(jobs) == 0 {
+		return nil
 	}
 	toolingDir := filepath.Join(root, "tooling")
-	if len(run) != 0 {
-		if err := tooling.Unpack(toolingDir); err != nil {
-			return err
-		}
+	if err := tooling.Unpack(toolingDir); err != nil {
+		return err
 	}
-	results := make([]*Served, len(run))
-	failures := make([]error, len(run))
 	// Keep results in source order so each diagnostic and committed fallback is handled in order.
 	var group errgroup.Group
 	group.SetLimit(contractRunnerWorkers)
-	for i, s := range run {
+	for i := range jobs {
+		job := &jobs[i]
 		group.Go(func() error {
-			results[i], failures[i] = runServer(ctx, toolingDir, s, o)
+			job.served, job.err = runServer(ctx, toolingDir, job.source, o)
 			return nil
 		})
 	}
 	_ = group.Wait()
-	for i, s := range run {
-		document := committed[s]
+	for _, job := range jobs {
+		s, document := job.source, job.committed
 		var missing *missingPackage
-		if errors.As(failures[i], &missing) {
+		if errors.As(job.err, &missing) {
 			if document == nil {
 				return fmt.Errorf("%s: %s is not installed; install the application's dependencies, or commit its contract (holon types generate --contract %s -o %s)\n%s", s.origin, missing.name, s.origin, filepath.Join(s.origin, ContractFile), missing.diagnostic)
 			}
 			s.metadata.Identity, s.metadata.Schema = document.Identity, document.Schema
 			continue
 		}
-		if failures[i] != nil {
-			return failures[i]
+		if job.err != nil {
+			return job.err
 		}
-		if err := s.extract(results[i]); err != nil {
+		if err := s.extract(job.served); err != nil {
 			return err
 		}
 		if drift && document != nil {

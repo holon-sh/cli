@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -96,42 +97,35 @@ type fetch struct {
 	err      error
 }
 
-// fetchSources resolves each distinct registry and endpoint source concurrently. The returned
-// function waits for every resolution and returns them by source key.
-func fetchSources(ctx context.Context, consumers []Consumer, o Options) func() map[string]*fetch {
+// fetchSources resolves each distinct registry and endpoint source concurrently.
+func fetchSources(ctx context.Context, consumers []Consumer, o Options) map[string]*fetch {
 	fetched := map[string]*fetch{}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		// Admission can block when the workers are busy; keep it concurrent with path extraction.
-		var group errgroup.Group
-		group.SetLimit(sourceFetchWorkers)
-		for _, c := range consumers {
-			for _, source := range c.Sources {
-				switch source.Server.(type) {
-				case Registry, Endpoint:
-					key := source.key()
-					if _, started := fetched[key]; started {
-						continue
-					}
-					result := &fetch{}
-					fetched[key] = result
-					group.Go(func() error {
-						result.err = ctx.Err()
-						if result.err == nil {
-							result.document, result.err = ResolveDocument(ctx, source, o)
-						}
-						return nil
-					})
-				}
+	var group errgroup.Group
+	group.SetLimit(sourceFetchWorkers)
+	for _, c := range consumers {
+		for _, source := range c.Sources {
+			switch source.Server.(type) {
+			case Registry, Endpoint:
+			default:
+				continue
 			}
+			key := source.key()
+			if _, started := fetched[key]; started {
+				continue
+			}
+			result := &fetch{}
+			fetched[key] = result
+			group.Go(func() error {
+				result.err = ctx.Err()
+				if result.err == nil {
+					result.document, result.err = ResolveDocument(ctx, source, o)
+				}
+				return nil
+			})
 		}
-		_ = group.Wait()
-	}()
-	return func() map[string]*fetch {
-		<-done
-		return fetched
 	}
+	_ = group.Wait()
+	return fetched
 }
 
 // Metadata returns each consumer's own contract document (identity, extracted contract and the
@@ -202,8 +196,9 @@ func Prepare(ctx context.Context, consumers []Consumer, options Options) (*Prepa
 	// Registry and endpoint sources are fetched while path sources are extracted, and stopped when
 	// preparation fails.
 	ctx, cancel := context.WithCancel(ctx)
-	fetched := fetchSources(ctx, consumers, o)
-	defer fetched()
+	var fetches sync.WaitGroup
+	fetches.Go(func() { p.fetched = fetchSources(ctx, consumers, o) })
+	defer fetches.Wait()
 	defer cancel()
 	var paths []*preparedSource
 	for _, c := range consumers {
@@ -226,7 +221,7 @@ func Prepare(ctx context.Context, consumers []Consumer, options Options) (*Prepa
 	if err = extractSources(ctx, root, paths, o, true); err != nil {
 		return nil, err
 	}
-	p.fetched = fetched()
+	fetches.Wait()
 	for _, c := range p.consumers {
 		if err = p.prepareConsumer(ctx, c); err != nil {
 			return nil, err

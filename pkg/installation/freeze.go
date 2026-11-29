@@ -261,26 +261,21 @@ func assembleImage(
 		return ocispec.Descriptor{}, err
 	}
 	assembled, err := ociimage.Edit(ctx, development, repository, child.MediaType, data, func(image *ociimage.Image) error {
-		layers := image.Layers
-		mounted := make(chan error, 1)
-		go func() {
-			mounts, mountCtx := errgroup.WithContext(ctx)
-			mounts.SetLimit(layerMountWorkers)
-			for _, layer := range layers {
-				mounts.Go(func() error {
-					if err := mountCtx.Err(); err != nil {
-						return err
-					}
-					return repository.Mount(mountCtx, layer, development.Reference.Repository, func() (io.ReadCloser, error) { return nil, missing })
-				})
-			}
-			mounted <- mounts.Wait()
-		}()
+		mounts, mountCtx := errgroup.WithContext(ctx)
+		mounts.SetLimit(layerMountWorkers)
+		for _, layer := range image.Layers {
+			mounts.Go(func() error {
+				if err := mountCtx.Err(); err != nil {
+					return err
+				}
+				return repository.Mount(mountCtx, layer, development.Reference.Repository, func() (io.ReadCloser, error) { return nil, missing })
+			})
+		}
 		configureImage(image, frozenConfig.Config.WorkingDir, start, labels)
 		for i, layer := range frozenManifest.Layers {
 			image.AppendLayer(layer, frozenConfig.RootFS.DiffIDs[i], appartifact.FrozenBy)
 		}
-		return <-mounted
+		return mounts.Wait()
 	})
 	if err != nil {
 		return ocispec.Descriptor{}, err
