@@ -35,7 +35,10 @@ import (
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
-const buildSessionSeconds = 60 * 60
+const (
+	buildSessionSeconds = 60 * 60
+	layerMountWorkers   = 4 // Per image, within an app build.
+)
 
 var contractRunners = map[string]struct {
 	program string
@@ -258,17 +261,26 @@ func assembleImage(
 		return ocispec.Descriptor{}, err
 	}
 	assembled, err := ociimage.Edit(ctx, development, repository, child.MediaType, data, func(image *ociimage.Image) error {
-		mounts, mountCtx := errgroup.WithContext(ctx)
-		for _, layer := range image.Layers {
-			mounts.Go(func() error {
-				return repository.Mount(mountCtx, layer, development.Reference.Repository, func() (io.ReadCloser, error) { return nil, missing })
-			})
-		}
+		layers := image.Layers
+		mounted := make(chan error, 1)
+		go func() {
+			mounts, mountCtx := errgroup.WithContext(ctx)
+			mounts.SetLimit(layerMountWorkers)
+			for _, layer := range layers {
+				mounts.Go(func() error {
+					if err := mountCtx.Err(); err != nil {
+						return err
+					}
+					return repository.Mount(mountCtx, layer, development.Reference.Repository, func() (io.ReadCloser, error) { return nil, missing })
+				})
+			}
+			mounted <- mounts.Wait()
+		}()
 		configureImage(image, frozenConfig.Config.WorkingDir, start, labels)
 		for i, layer := range frozenManifest.Layers {
 			image.AppendLayer(layer, frozenConfig.RootFS.DiffIDs[i], appartifact.FrozenBy)
 		}
-		return mounts.Wait()
+		return <-mounted
 	})
 	if err != nil {
 		return ocispec.Descriptor{}, err

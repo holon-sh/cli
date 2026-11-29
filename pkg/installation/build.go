@@ -22,6 +22,8 @@ import (
 	"github.com/holon-sh/protocol"
 )
 
+const appBuildWorkers = 4
+
 type buildOptions struct {
 	manager    *Client
 	host       protocol.Host
@@ -35,12 +37,16 @@ type buildOptions struct {
 func shipApps(ctx context.Context, manifest manifestSpec, upload *imageUpload, options buildOptions) (manifestSpec, error) {
 	manifest.Apps = slices.Clone(manifest.Apps)
 	group, ctx := errgroup.WithContext(ctx)
+	group.SetLimit(appBuildWorkers)
 	for i := range manifest.Apps {
 		app := &manifest.Apps[i]
 		if app.Path != "" || app.resolved.Remote != nil {
 			continue
 		}
 		group.Go(func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			defer options.output.measure(app.Name, "build and upload")()
 			if app.resolved.pkg != nil {
 				build, err := importRegistryBuild(ctx, options.manager, options.host, *app)
@@ -72,6 +78,7 @@ func shipApps(ctx context.Context, manifest manifestSpec, upload *imageUpload, o
 func buildSources(ctx context.Context, manifest manifestSpec, upload *imageUpload, options buildOptions) (manifestSpec, error) {
 	manifest.Apps = slices.Clone(manifest.Apps)
 	group, ctx := errgroup.WithContext(ctx)
+	group.SetLimit(appBuildWorkers)
 	for i := range manifest.Apps {
 		app := &manifest.Apps[i]
 		if app.Path == "" {
@@ -85,6 +92,9 @@ func buildSources(ctx context.Context, manifest manifestSpec, upload *imageUploa
 			continue
 		}
 		group.Go(func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			defer options.output.measure(app.Name, "build and upload")()
 			var err error
 			app.resolved.Image, err = buildSource(ctx, *app, upload, options)

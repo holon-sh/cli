@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/holon-sh/cli/internal/commandenv"
@@ -22,6 +21,7 @@ import (
 	"github.com/holon-sh/cli/pkg/tooling"
 	"github.com/holon-sh/protocol/runtimecontract"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"golang.org/x/sync/errgroup"
 )
 
 // Served is what a running server answers to initialize and to each catalog list.
@@ -55,6 +55,8 @@ type RunnerError struct {
 func (e *RunnerError) Error() string {
 	return fmt.Sprintf("contract runner exited with status %d: %s", e.Status, strings.TrimSpace(e.Stderr))
 }
+
+const contractRunnerWorkers = 4
 
 // serverTimeout is how long a server may take to answer.
 var serverTimeout = 30 * time.Second
@@ -120,18 +122,24 @@ func extractSources(ctx context.Context, root string, sources []*preparedSource,
 		committed[s] = document
 		run = append(run, s)
 	}
+	toolingDir := filepath.Join(root, "tooling")
 	if len(run) != 0 {
-		if err := tooling.Unpack(filepath.Join(root, "tooling")); err != nil {
+		if err := tooling.Unpack(toolingDir); err != nil {
 			return err
 		}
 	}
 	results := make([]*Served, len(run))
 	failures := make([]error, len(run))
-	var group sync.WaitGroup
+	// Keep results in source order so each diagnostic and committed fallback is handled in order.
+	var group errgroup.Group
+	group.SetLimit(contractRunnerWorkers)
 	for i, s := range run {
-		group.Go(func() { results[i], failures[i] = runServer(ctx, filepath.Join(root, "tooling"), s, o) })
+		group.Go(func() error {
+			results[i], failures[i] = runServer(ctx, toolingDir, s, o)
+			return nil
+		})
 	}
-	group.Wait()
+	_ = group.Wait()
 	for i, s := range run {
 		document := committed[s]
 		var missing *missingPackage
@@ -186,6 +194,9 @@ func (s *preparedSource) committedContract() (*Document, error) {
 }
 
 func runServer(ctx context.Context, tooling string, s *preparedSource, o Options) (*Served, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("%s: %w", s.origin, err)
+	}
 	extensions, _ := json.Marshal(clientExtensions)
 	args := append([]string{"contract", s.origin, s.entry, string(extensions)}, runtimecontract.CatalogMethods...)
 	var stdout bytes.Buffer

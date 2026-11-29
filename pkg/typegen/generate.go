@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -19,10 +18,13 @@ import (
 	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/mcptype"
 	"github.com/opencontainers/go-digest"
+	"golang.org/x/sync/errgroup"
 )
 
 // unversioned stands in when no source names a version.
 const unversioned = "0.0.0"
+
+const sourceFetchWorkers = 8
 
 type SignIn func(ctx context.Context, resource string) (string, error)
 
@@ -98,21 +100,36 @@ type fetch struct {
 // function waits for every resolution and returns them by source key.
 func fetchSources(ctx context.Context, consumers []Consumer, o Options) func() map[string]*fetch {
 	fetched := map[string]*fetch{}
-	var group sync.WaitGroup
-	for _, c := range consumers {
-		for _, source := range c.Sources {
-			switch source.Server.(type) {
-			case Registry, Endpoint:
-				if _, started := fetched[source.key()]; !started {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// Admission can block when the workers are busy; keep it concurrent with path extraction.
+		var group errgroup.Group
+		group.SetLimit(sourceFetchWorkers)
+		for _, c := range consumers {
+			for _, source := range c.Sources {
+				switch source.Server.(type) {
+				case Registry, Endpoint:
+					key := source.key()
+					if _, started := fetched[key]; started {
+						continue
+					}
 					result := &fetch{}
-					fetched[source.key()] = result
-					group.Go(func() { result.document, result.err = ResolveDocument(ctx, source, o) })
+					fetched[key] = result
+					group.Go(func() error {
+						result.err = ctx.Err()
+						if result.err == nil {
+							result.document, result.err = ResolveDocument(ctx, source, o)
+						}
+						return nil
+					})
 				}
 			}
 		}
-	}
+		_ = group.Wait()
+	}()
 	return func() map[string]*fetch {
-		group.Wait()
+		<-done
 		return fetched
 	}
 }
