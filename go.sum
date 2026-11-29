@@ -85,8 +85,8 @@ github.com/google/jsonschema-go v0.4.3 h1:/DBOLZTfDow7pe2GmaJNhltueGTtDKICi8V8p+
 github.com/google/jsonschema-go v0.4.3/go.mod h1:r5quNTdLOYEz95Ru18zA0ydNbBuYoo9tgaYcxEYhJVE=
 github.com/holon-sh/mcp-bridge v0.0.16 h1:WULAI3NMlIZ75wNKWKap8C724nNP0bPqVki4iQbdLxE=
 github.com/holon-sh/mcp-bridge v0.0.16/go.mod h1:4Zj3W5TYQhZ4kENbZhXMZmspaqnXmQYYxaLw9GHIYVM=
-github.com/holon-sh/om v0.0.13-0.20261129141749-ef96dcea1870 h1:CcNbB59CdTsQPLkKR1mnBrliyWpJZEUBgZ+Jw/AkfaM=
-github.com/holon-sh/om v0.0.13-0.20261129141749-ef96dcea1870/go.mod h1:BKQ+XVNXf+SVvWEMiXteYULxEzgZpSUDOIJmEiukzUY=
+github.com/holon-sh/om v0.0.14-0.20261129143625-e4ad37e2db97 h1:zqB3/gNhpZUGRvLlsKrsWwk1utlEs32pRRm1nbxtg8Y=
+github.com/holon-sh/om v0.0.14-0.20261129143625-e4ad37e2db97/go.mod h1:BKQ+XVNXf+SVvWEMiXteYULxEzgZpSUDOIJmEiukzUY=
 github.com/holon-sh/protocol v0.0.1-dev.26.0.20261125011422-45c14147617e h1:JHDxVdISP6NqYNpYf2myvvWL+NPHpXS7+gU9DcF7xh4=
 github.com/holon-sh/protocol v0.0.1-dev.26.0.20261125011422-45c14147617e/go.mod h1:evk5shdLw43mGrC3s5hg1HLXc1CbieOYRccFy5NgRVI=
 github.com/iancoleman/orderedmap v0.3.0 h1:5cbR2grmZR/DiVt+VJopEhtVs9YGInGIxAoMJn+Ichc=
