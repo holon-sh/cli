@@ -31,12 +31,20 @@ type SourceRules struct {
 
 // ReadSourceRules reads the source rules of the application at root.
 func ReadSourceRules(root string) (*SourceRules, error) {
-	docker, err := sourceMatcher(root)
+	data, err := os.ReadFile(filepath.Join(root, dockerignoreFile))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	patterns, err := ignorefile.ReadAll(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	docker, err := patternmatcher.New(patterns)
 	if err != nil {
 		return nil, err
 	}
 	s := &SourceRules{root: root, top: cmp.Or(CheckoutRoot(root), root), docker: docker, patterns: map[string][]gitignore.Pattern{}}
-	data, err := os.ReadFile(filepath.Join(s.top, ".gitmodules"))
+	data, err = os.ReadFile(filepath.Join(s.top, ".gitmodules"))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
@@ -102,18 +110,6 @@ func (s *SourceRules) gitignored(path string, dir bool) (bool, error) {
 		patterns = append(patterns, s.patterns[folder]...)
 	}
 	return gitignore.NewMatcher(patterns).Match(parts, dir), nil
-}
-
-func sourceMatcher(root string) (*patternmatcher.PatternMatcher, error) {
-	data, err := os.ReadFile(filepath.Join(root, dockerignoreFile))
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return nil, err
-	}
-	patterns, err := ignorefile.ReadAll(bytes.NewReader(data))
-	if err != nil {
-		return nil, err
-	}
-	return patternmatcher.New(patterns)
 }
 
 func generatedSource(root, path string) bool {
