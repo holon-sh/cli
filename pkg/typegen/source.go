@@ -71,55 +71,52 @@ func (s *SourceRules) Ignored(path string, dir bool) (ignored, below bool, err e
 	if relative == "." || relative == dockerignoreFile {
 		return false, false, nil
 	}
-	if slices.Contains(strings.Split(filepath.ToSlash(relative), "/"), ".git") || generatedSource(s.root, path) {
+	relative = filepath.ToSlash(relative)
+	if slices.ContainsFunc(strings.Split(relative, "/"), func(part string) bool {
+		return part == ".git" || strings.HasPrefix(part, generatedTemp)
+	}) || inGeneratedSlot(s.root, path) {
 		return true, true, nil
 	}
 	if ignored, err := s.gitignored(path, dir); ignored || err != nil {
 		return ignored, true, err
 	}
-	ignored, err = s.docker.MatchesOrParentMatches(filepath.ToSlash(relative))
+	ignored, err = s.docker.MatchesOrParentMatches(relative)
 	return ignored, ignored && !s.docker.Exclusions(), err
 }
 
 func (s *SourceRules) gitignored(path string, dir bool) (bool, error) {
 	relative, _ := filepath.Rel(s.top, path)
 	relative = filepath.ToSlash(relative)
-	if dir {
-		if _, err := os.Lstat(filepath.Join(path, ".git")); err == nil && !s.submodules[relative] {
+	if dir && !s.submodules[relative] {
+		if _, err := os.Lstat(filepath.Join(path, ".git")); err == nil {
 			return true, nil
 		}
 	}
+	match, err := s.matchGitignore(relative, strings.Split(relative, "/"), 0, dir)
+	return match == gitignore.Exclude, err
+}
 
-	type scope struct {
-		depth    int
-		patterns []gitignore.Pattern
-	}
-	parts := strings.Split(relative, "/")
-	var buffer [8]scope
-	scopes := buffer[:0]
-	prefixLen := 0
+func (s *SourceRules) matchGitignore(relative string, parts []string, prefixLen int, dir bool) (gitignore.MatchResult, error) {
 	// Read from the checkout root down so errors surface in path order.
-	for depth, part := range parts {
-		folder := strings.TrimSuffix(relative[:prefixLen], "/")
-		patterns, err := s.gitignorePatterns(folder)
-		if err != nil {
-			return false, err
+	folder := strings.TrimSuffix(relative[:prefixLen], "/")
+	patterns, err := s.gitignorePatterns(folder)
+	if err != nil {
+		return gitignore.NoMatch, err
+	}
+	if len(parts) > 1 {
+		match, err := s.matchGitignore(relative, parts[1:], prefixLen+len(parts[0])+1, dir)
+		if err != nil || match != gitignore.NoMatch {
+			return match, err
 		}
-		if len(patterns) > 0 {
-			scopes = append(scopes, scope{depth, patterns})
-		}
-		prefixLen += len(part) + 1
 	}
 
 	// The deepest file and the last matching line within it take precedence.
-	for _, scope := range slices.Backward(scopes) {
-		for _, pattern := range slices.Backward(scope.patterns) {
-			if match := pattern.Match(parts[scope.depth:], dir); match != gitignore.NoMatch {
-				return match == gitignore.Exclude, nil
-			}
+	for _, pattern := range slices.Backward(patterns) {
+		if match := pattern.Match(parts, dir); match != gitignore.NoMatch {
+			return match, nil
 		}
 	}
-	return false, nil
+	return gitignore.NoMatch, nil
 }
 
 func (s *SourceRules) gitignorePatterns(folder string) ([]gitignore.Pattern, error) {
@@ -159,13 +156,7 @@ func sourceMatcher(root string) (*patternmatcher.PatternMatcher, error) {
 	return patternmatcher.New(patterns)
 }
 
-func generatedSource(root, path string) bool {
-	relative, _ := filepath.Rel(root, path)
-	if slices.ContainsFunc(strings.Split(filepath.ToSlash(relative), "/"), func(part string) bool {
-		return strings.HasPrefix(part, generatedTemp)
-	}) {
-		return true
-	}
+func inGeneratedSlot(root, path string) bool {
 	return slices.ContainsFunc(targets, func(target string) bool {
 		return lexicallyInside(path, slotDirectory(root, target)) && generatedSlot(root, target)
 	})
