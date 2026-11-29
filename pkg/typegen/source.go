@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"io/fs"
 	"os"
@@ -135,6 +136,10 @@ func generatedSource(root, path string) bool {
 // SnapshotSource copies dir's source into destination, or only fingerprints it when destination is
 // empty.
 func SnapshotSource(name, dir, destination string) (string, error) {
+	return snapshotSource(name, dir, destination, true)
+}
+
+func snapshotSource(name, dir, destination string, fingerprint bool) (string, error) {
 	info, err := os.Lstat(dir)
 	if err != nil {
 		return "", fmt.Errorf("build context for %s: %w", name, err)
@@ -150,7 +155,11 @@ func SnapshotSource(name, dir, destination string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	hash := sha256.New()
+	var digest hash.Hash
+	if fingerprint {
+		digest = sha256.New()
+	}
+	var buffer []byte
 	err = filepath.WalkDir(root, func(path string, item fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -182,7 +191,9 @@ func SnapshotSource(name, dir, destination string) (string, error) {
 				return err
 			}
 		}
-		_, _ = fmt.Fprintf(hash, "%s\x00%d\x00%d\x00", filepath.ToSlash(relative), info.Mode(), info.Size())
+		if digest != nil {
+			_, _ = fmt.Fprintf(digest, "%s\x00%d\x00%d\x00", filepath.ToSlash(relative), info.Mode(), info.Size())
+		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			resolved, err := filepath.EvalSymlinks(path)
 			if err != nil {
@@ -203,7 +214,9 @@ func SnapshotSource(name, dir, destination string) (string, error) {
 				return fmt.Errorf("source symlink targets an excluded file: %s", relative)
 			}
 			link, _ := filepath.Rel(filepath.Dir(path), resolved)
-			_, _ = io.WriteString(hash, link)
+			if digest != nil {
+				_, _ = io.WriteString(digest, link)
+			}
 			if destination == "" {
 				return nil
 			}
@@ -217,28 +230,39 @@ func SnapshotSource(name, dir, destination string) (string, error) {
 			return err
 		}
 		defer input.Close()
+		if buffer == nil {
+			buffer = make([]byte, 32*1024)
+		}
+		// Use the same buffer for each file, bypassing the file copy fast paths.
+		reader := struct{ io.Reader }{input}
 		if destination == "" {
-			_, err := io.Copy(hash, input)
+			_, err := io.CopyBuffer(digest, reader, buffer)
 			return err
 		}
 		output, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, info.Mode().Perm())
 		if err != nil {
 			return err
 		}
-		_, copyErr := io.Copy(io.MultiWriter(output, hash), input)
+		var writer io.Writer = struct{ io.Writer }{output}
+		if digest != nil {
+			writer = io.MultiWriter(output, digest)
+		}
+		_, copyErr := io.CopyBuffer(writer, reader, buffer)
 		return errors.Join(copyErr, output.Close(), os.Chtimes(target, info.ModTime(), info.ModTime()))
 	})
 	if err != nil {
 		return "", err
 	}
-	if destination == "" {
-		return hex.EncodeToString(hash.Sum(nil)), nil
+	if destination != "" {
+		err = os.Remove(filepath.Join(destination, dockerignoreFile))
+		if errors.Is(err, fs.ErrNotExist) {
+			err = nil
+		}
 	}
-	err = os.Remove(filepath.Join(destination, dockerignoreFile))
-	if errors.Is(err, fs.ErrNotExist) {
-		err = nil
+	if digest == nil {
+		return "", err
 	}
-	return hex.EncodeToString(hash.Sum(nil)), err
+	return hex.EncodeToString(digest.Sum(nil)), err
 }
 
 // entryFiles are the server entry locations, relative to the application root.

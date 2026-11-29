@@ -29,11 +29,14 @@ type Deploy struct {
 	Freeze  runtimecontract.Freeze
 }
 
+var pythonMarkers = []string{"pyproject.toml", "requirements.txt", "poetry.lock", "pdm.lock", "uv.lock"}
+var otherNodeLocks = []string{"bun.lock", "bun.lockb", ".bun-version", "yarn.lock"}
+
 // Read returns the recipe of the npm, pnpm or uv project in source.
 func Read(source fs.FS) (Recipe, error) {
 	var files []string
 	err := fs.WalkDir(source, ".", func(name string, entry fs.DirEntry, err error) error {
-		if err == nil && !entry.IsDir() {
+		if err == nil && !entry.IsDir() && recipeFile(name) {
 			files = append(files, name)
 		}
 		return err
@@ -41,10 +44,7 @@ func Read(source fs.FS) (Recipe, error) {
 	if err != nil {
 		return Recipe{}, err
 	}
-	found := func(names ...string) []string {
-		return keep(names, func(name string) bool { return slices.Contains(files, name) })
-	}
-	if python := found("pyproject.toml", "requirements.txt", "poetry.lock", "pdm.lock", "uv.lock"); len(python) > 0 {
+	if python := keep(pythonMarkers, func(name string) bool { return slices.Contains(files, name) }); len(python) > 0 {
 		if !slices.Contains(files, "uv.lock") {
 			return Recipe{}, fmt.Errorf("found %s but no uv.lock: Python projects install with uv from a pyproject.toml and its uv.lock", strings.Join(python, ", "))
 		}
@@ -103,7 +103,7 @@ func node(source fs.FS, files []string) (Recipe, error) {
 	if !slices.Contains(files, "package.json") {
 		return Recipe{}, nil
 	}
-	if other := keep([]string{"bun.lock", "bun.lockb", ".bun-version", "yarn.lock"}, func(name string) bool { return slices.Contains(files, name) }); len(other) > 0 {
+	if other := keep(otherNodeLocks, func(name string) bool { return slices.Contains(files, name) }); len(other) > 0 {
 		return Recipe{}, fmt.Errorf("found %s: Node.js projects install with npm or pnpm", other[0])
 	}
 	data, err := fs.ReadFile(source, "package.json")
@@ -157,6 +157,10 @@ func node(source fs.FS, files []string) (Recipe, error) {
 
 func keep(names []string, wanted func(name string) bool) []string {
 	return slices.DeleteFunc(slices.Clone(names), func(name string) bool { return !wanted(name) })
+}
+
+func recipeFile(name string) bool {
+	return nodeInput(name) || pythonInput(name) || slices.Contains(pythonMarkers, name) || slices.Contains(otherNodeLocks, name)
 }
 
 func pythonInput(name string) bool {
