@@ -20,6 +20,7 @@ import (
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/tonistiigi/fsutil"
 	fstypes "github.com/tonistiigi/fsutil/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/registry/remote"
 
@@ -91,13 +92,13 @@ func (d *devLoop) generate(ctx context.Context) error {
 	}
 	d.options.session = d.session.Name
 	for {
-		last := !slices.ContainsFunc(d.manifest.Apps, d.unsent)
 		served, err := d.served(ctx)
 		if err != nil {
 			return err
 		}
 		manifest := d.manifest
-		manifest.Apps = slices.DeleteFunc(slices.Clone(manifest.Apps), d.waiting)
+		apps, last := d.readyApps()
+		manifest.Apps = apps
 		prepared, cleanup, err := prepareManifestTypes(ctx, manifest, d.options, served)
 		if err != nil {
 			seeded := len(d.sent)
@@ -123,12 +124,25 @@ func (d *devLoop) generate(ctx context.Context) error {
 }
 
 func (d *devLoop) reload(ctx context.Context, apps []manifestApp) bool {
+	removed := sets.New[string]()
+	for _, app := range apps {
+		if app.Path != "" {
+			removed.Insert(app.Name)
+		}
+	}
+	if len(removed) == 0 {
+		return true
+	}
+	for _, current := range d.session.Apps {
+		removed.Delete(current.Name)
+	}
+
 	reloaded := true
 	for _, app := range apps {
 		if app.Path == "" {
 			continue
 		}
-		if err := d.reloadApp(ctx, app); err != nil {
+		if err := d.reloadApp(ctx, app, removed.Has(app.Name)); err != nil {
 			reason := err.Error()
 			if failure, ok := errors.AsType[*httpError](err); ok && failure.Message != "" {
 				reason = failure.Message
@@ -143,14 +157,20 @@ func (d *devLoop) reload(ctx context.Context, apps []manifestApp) bool {
 	return reloaded
 }
 
-func (d *devLoop) unsent(app manifestApp) bool {
-	return app.Path != "" && d.sent[app.Name] == ""
-}
-
-func (d *devLoop) waiting(app manifestApp) bool {
-	return slices.ContainsFunc(d.manifest.Apps, func(required manifestApp) bool {
-		return d.unsent(required) && slices.Contains(app.resolved.Requires, required.Name)
+func (d *devLoop) readyApps() ([]manifestApp, bool) {
+	pending := sets.New[string]()
+	for _, app := range d.manifest.Apps {
+		if app.Path != "" && d.sent[app.Name] == "" {
+			pending.Insert(app.Name)
+		}
+	}
+	if len(pending) == 0 {
+		return d.manifest.Apps, true
+	}
+	apps := slices.DeleteFunc(slices.Clone(d.manifest.Apps), func(app manifestApp) bool {
+		return pending.HasAny(app.resolved.Requires...)
 	})
+	return apps, false
 }
 
 func (d *devLoop) pack(ctx context.Context, app manifestApp) (packedSource, func(), error) {
@@ -168,9 +188,9 @@ func (d *devLoop) pack(ctx context.Context, app manifestApp) (packedSource, func
 	return packed, cleanup, err
 }
 
-func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
+func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, removed bool) error {
 	defer d.options.output.measure(app.Name, "reload")()
-	if !slices.ContainsFunc(d.session.Apps, func(current protocol.App) bool { return current.Name == app.Name }) {
+	if removed {
 		return errors.New("application removed from the session")
 	}
 	packed, cleanup, err := d.pack(ctx, app)
