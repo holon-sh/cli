@@ -356,7 +356,7 @@ func apiSession(names ...string) map[string]any {
 }
 
 func TestRunDevRemoteWithoutBuildContext(t *testing.T) {
-	remote := "apps:\n- name: alpha\n  remote: {url: https://upstream.example/mcp}\n  access: {server: {}}\n"
+	remote := "apps:\n- name: alpha\n  access: {server: {}}\n  remote:\n    url: https://upstream.example/mcp\n"
 	selection := "apps:\n- name: unused\n  path: ./not-checked-out\n  access: {server: {}}\n" +
 		"- name: beta\n  remote: {url: https://upstream.example/mcp}\n  access: {server: {}}\n"
 	for _, tc := range []struct {
@@ -371,11 +371,10 @@ func TestRunDevRemoteWithoutBuildContext(t *testing.T) {
 			oauth:    &protocol.OAuthClient{ClientID: "{CLIENT_ID}", ClientSecret: "CLIENT_SECRET"},
 		},
 		{
-			name: "shared sign-in client registration", file: manifestFileName, want: []string{"alpha"},
-			manifest:     strings.Replace(remote, "/mcp}", "/mcp, registration: read-only}", 1),
+			name: "yml fallback with shared sign-in client", file: "holon.yml", want: []string{"alpha"},
+			manifest:     remote + "    registration: read-only\n",
 			registration: "read-only",
 		},
-		{name: "yml fallback", file: "holon.yml", manifest: remote, want: []string{"alpha"}},
 		{
 			name: "command-line sources, file apps and repeated names", file: manifestFileName, manifest: selection,
 			apps: []string{"delta=https://upstream.example/mcp", "alpha=https://upstream.example/mcp", "delta", "beta", "--public"},
@@ -402,7 +401,7 @@ func TestRunDevRemoteWithoutBuildContext(t *testing.T) {
 					slices.Sort(names)
 					app := input.Apps[0]
 					if !slices.Equal(names, tc.want) || app.Remote == nil || app.Remote.URL != "https://upstream.example/mcp" ||
-						app.Remote.Registration != tc.registration || app.Port != 0 || !reflect.DeepEqual(app.OAuth, tc.oauth) {
+						app.Image != "" || app.Port != 0 || app.Remote.Registration != tc.registration || !reflect.DeepEqual(app.OAuth, tc.oauth) {
 						t.Errorf("unexpected remote session: %#v", input)
 					}
 				}
