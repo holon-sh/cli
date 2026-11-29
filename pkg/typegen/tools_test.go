@@ -23,7 +23,7 @@ func TestCheck(t *testing.T) {
 				json.RawMessage(`{"tools":[{"name":"run",` + input + `}]}`),
 			},
 			map[string]protocol.AccessRule{"get": {}, "remove": {}},
-			[]Finding{{RuleUndeclaredEffect, "run"}, {RuleUnlistedTool, "remove"}},
+			[]Finding{{RuleUnlistedTool, "remove"}},
 		},
 		{"listed twice", []json.RawMessage{json.RawMessage(`{"tools":[{"name":"get",` + input + `}]}`), json.RawMessage(`{"tools":[{"name":"get",` + input + `}]}`)}, nil, nil},
 	} {

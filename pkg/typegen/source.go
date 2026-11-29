@@ -105,15 +105,11 @@ func (s *SourceRules) gitignored(path string, dir bool) (bool, error) {
 }
 
 func sourceMatcher(root string) (*patternmatcher.PatternMatcher, error) {
-	file, err := os.Open(filepath.Join(root, dockerignoreFile))
-	if errors.Is(err, fs.ErrNotExist) {
-		return patternmatcher.New(nil)
-	}
-	if err != nil {
+	data, err := os.ReadFile(filepath.Join(root, dockerignoreFile))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
-	defer func() { _ = file.Close() }()
-	patterns, err := ignorefile.ReadAll(file)
+	patterns, err := ignorefile.ReadAll(bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}

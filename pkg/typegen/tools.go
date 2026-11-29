@@ -1,7 +1,6 @@
 package typegen
 
 import (
-	"cmp"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -18,10 +17,7 @@ type Finding struct {
 	Tool string `json:"tool"`
 }
 
-const (
-	RuleUnlistedTool     = "unlisted-tool"
-	RuleUndeclaredEffect = "undeclared-effect"
-)
+const RuleUnlistedTool = "unlisted-tool"
 
 type ListedTools map[string]bool
 
@@ -49,10 +45,7 @@ func (l ListedTools) Decode(listed json.RawMessage) (*mcp.Tool, error) {
 	return &fields.Tool, nil
 }
 
-// Check finds the tools whose [MCP ToolAnnotations] declare neither readOnlyHint nor destructiveHint, and the tool
-// rules that name a tool s does not list.
-//
-// [MCP ToolAnnotations]: https://modelcontextprotocol.io/specification/2026-07-28/schema#toolannotations
+// Check finds the tool rules that name a tool s does not list.
 func (s *Served) Check(rules map[string]protocol.AccessRule) ([]Finding, error) {
 	pages, err := s.pages("tools/list")
 	if err != nil {
@@ -65,12 +58,8 @@ func (s *Served) Check(rules map[string]protocol.AccessRule) ([]Finding, error) 
 			return nil, fmt.Errorf("tools/list: %w", err)
 		}
 		for _, raw := range page.Tools {
-			tool, err := listed.Decode(raw)
-			if err != nil {
+			if _, err := listed.Decode(raw); err != nil {
 				return nil, err
-			}
-			if annotations := cmp.Or(tool.Annotations, &mcp.ToolAnnotations{}); !annotations.ReadOnlyHint && annotations.DestructiveHint == nil {
-				findings = append(findings, Finding{RuleUndeclaredEffect, tool.Name})
 			}
 		}
 	}

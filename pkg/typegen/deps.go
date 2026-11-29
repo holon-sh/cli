@@ -169,7 +169,11 @@ const GoRuntimeModule = "github.com/holon-sh/sdk-go"
 func DeclaredTargets(dir string) ([]string, error) {
 	var targets []string
 	var manifest PackageJSON
-	if err := readTypeJSON(filepath.Join(dir, "package.json"), &manifest); err != nil && !errors.Is(err, os.ErrNotExist) {
+	data, err := os.ReadFile(filepath.Join(dir, "package.json"))
+	if err == nil {
+		err = json.Unmarshal(data, &manifest)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	for _, target := range []string{TargetTS, TargetUI} {
@@ -184,15 +188,11 @@ func DeclaredTargets(dir string) ([]string, error) {
 	if declared[PythonRuntime] {
 		targets = append(targets, TargetPy)
 	}
-	if data, err := os.ReadFile(filepath.Join(dir, "go.mod")); err == nil && requiresGoRuntime(data) {
+	data, _ = os.ReadFile(filepath.Join(dir, "go.mod"))
+	if file, err := modfile.ParseLax("go.mod", data, nil); err == nil && slices.ContainsFunc(file.Require, func(require *modfile.Require) bool { return require.Mod.Path == GoRuntimeModule }) {
 		targets = append(targets, TargetGo)
 	}
 	return targets, nil
-}
-
-func requiresGoRuntime(data []byte) bool {
-	file, err := modfile.ParseLax("go.mod", data, nil)
-	return err == nil && slices.ContainsFunc(file.Require, func(require *modfile.Require) bool { return require.Mod.Path == GoRuntimeModule })
 }
 
 // PythonRuntime is the Python package that generated Python clients import.
@@ -217,10 +217,7 @@ func pythonDependencies(dir string) (map[string]bool, error) {
 		}
 	}
 	data, err := os.ReadFile(filepath.Join(dir, "pyproject.toml"))
-	if errors.Is(err, os.ErrNotExist) {
-		return declared, nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	type poetryTable struct {

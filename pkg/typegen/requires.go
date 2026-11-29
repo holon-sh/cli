@@ -69,9 +69,9 @@ func RequiredSource(alias string, r mcpregistry.Requirement, path Path) (Source,
 	case path.Dir != "":
 		source.Server = path
 	case r.URL != "":
-		source.Server, err = NewEndpoint(r.URL)
+		source.Server, err = Endpoint(r.URL), mcpregistry.ValidateEndpoint(r.URL)
 	case r.Name != "":
-		source.Server, err = NewRegistry(r.RegistryRef)
+		source.Server, err = Registry(r.RegistryRef), validRegistryRef(r.RegistryRef)
 	default:
 		return source, fmt.Errorf("dependency %s has no server to read outside holon dev and holon deploy, which read it from the installation: make it a path, remote or registry app in holon.yaml, or give it a published version or url in server.json", alias)
 	}

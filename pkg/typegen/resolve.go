@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -17,6 +18,7 @@ import (
 	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/om/compile"
 	"github.com/holon-sh/protocol"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // ResolveDocument returns one source's contract document without writing anything: a path source
@@ -201,17 +203,45 @@ func resolveRegistry(ctx context.Context, ref Registry, o Options) (*Document, e
 
 // liveContract initializes an MCP session and retrieves its advertised schemas. With a nil identity
 // the server's own serverInfo names the contract; a registry source supplies its record's identity.
+// MCP allows an empty serverInfo version, which SDKs report for a server that does not set one.
+// It talks to the server under a context of its own that ends with ctx: go-sdk takes the protocol
+// version of an MCP request it serves from the context, which a listing made inside a tool call
+// would otherwise send.
 func liveContract(ctx context.Context, location string, identity *mcpcontract.Identity, client *http.Client) (*Document, error) {
-	served, contract, err := listServer(ctx, location, client)
+	own, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	defer context.AfterFunc(ctx, cancel)()
+	session, err := dial(own, location, client)
 	if err != nil {
 		return nil, err
 	}
-	if identity == nil {
-		document, err := served.advertised()
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w; give the client an alias", location, err)
-		}
-		return document, nil
+	defer func() { _ = session.Close() }()
+	initialized := session.InitializeResult()
+	contract, err := listCatalog(initialized.Capabilities, func(method string) ([]json.RawMessage, error) {
+		return paged(func(cursor string) (any, error) {
+			switch method {
+			case "tools/list":
+				return session.ListTools(own, &mcp.ListToolsParams{Cursor: cursor})
+			case "resources/list":
+				return session.ListResources(own, &mcp.ListResourcesParams{Cursor: cursor})
+			}
+			return mcp.CallCustomMethod[*listEventsParams, *listEventsResult](own, session, method, &listEventsParams{Cursor: cursor})
+		})
+	})
+	if err != nil {
+		return nil, err
 	}
-	return NewDocument(&mcpcontract.Metadata{Identity: *identity, Schema: contract})
+	if identity != nil {
+		return NewDocument(&mcpcontract.Metadata{Identity: *identity, Schema: contract})
+	}
+	info := cmp.Or(initialized.ServerInfo, &mcp.Implementation{})
+	err = errors.New("the server does not report its name")
+	var document *Document
+	if info.Name != "" {
+		document, err = NewDocument(&mcpcontract.Metadata{Identity: mcpcontract.Identity{Name: info.Name, Version: cmp.Or(info.Version, unversioned)}, Schema: contract})
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w; give the client an alias", location, err)
+	}
+	return document, nil
 }

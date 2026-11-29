@@ -46,9 +46,9 @@ func (o Options) defaults() Options {
 }
 
 type preparedSource struct {
-	origin, name, entry, language string
-	metadata                      *mcpcontract.Metadata
-	server                        *mcpregistry.Descriptor
+	origin, entry, language string
+	metadata                *mcpcontract.Metadata
+	server                  *mcpregistry.Descriptor
 }
 
 func (s *preparedSource) extract(result *Served) error {
@@ -80,11 +80,7 @@ type preparedConsumer struct {
 type Prepared struct {
 	consumers []*preparedConsumer
 	documents map[string]*Document
-}
-
-type preparation struct {
-	*Prepared
-	paths map[string]*preparedSource
+	paths     map[string]*preparedSource
 	// fetched holds each registry and endpoint source's resolution, keyed by source.
 	fetched map[string]*fetch
 }
@@ -95,26 +91,22 @@ type fetch struct {
 }
 
 // fetchSources resolves each distinct registry and endpoint source concurrently. The returned
-// function waits for every resolution and returns them by source key.
-func fetchSources(ctx context.Context, consumers []Consumer, o Options) func() map[string]*fetch {
-	fetched := map[string]*fetch{}
+// function waits for every resolution.
+func (p *Prepared) fetchSources(ctx context.Context, consumers []Consumer, o Options) func() {
 	var group sync.WaitGroup
 	for _, c := range consumers {
 		for _, source := range c.Sources {
 			switch source.Server.(type) {
 			case Registry, Endpoint:
-				if _, started := fetched[source.key()]; !started {
+				if _, started := p.fetched[source.key()]; !started {
 					result := &fetch{}
-					fetched[source.key()] = result
+					p.fetched[source.key()] = result
 					group.Go(func() { result.document, result.err = ResolveDocument(ctx, source, o) })
 				}
 			}
 		}
 	}
-	return func() map[string]*fetch {
-		group.Wait()
-		return fetched
-	}
+	return group.Wait
 }
 
 // Metadata returns each consumer's own contract document (identity, extracted contract and the
@@ -155,7 +147,7 @@ func prepareSource(name string, path Path) (*preparedSource, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &preparedSource{origin: origin, name: name, entry: entry, language: language, metadata: &mcpcontract.Metadata{}}
+	s := &preparedSource{origin: origin, entry: entry, language: language, metadata: &mcpcontract.Metadata{}}
 	descriptor, err := readDescriptor(origin)
 	switch {
 	case err != nil:
@@ -181,11 +173,11 @@ func Prepare(ctx context.Context, consumers []Consumer, options Options) (*Prepa
 		return nil, err
 	}
 	defer os.RemoveAll(root)
-	p := &preparation{Prepared: &Prepared{documents: map[string]*Document{}}, paths: map[string]*preparedSource{}}
+	p := &Prepared{documents: map[string]*Document{}, paths: map[string]*preparedSource{}, fetched: map[string]*fetch{}}
 	// Registry and endpoint sources are fetched while path sources are extracted, and stopped when
 	// preparation fails.
 	ctx, cancel := context.WithCancel(ctx)
-	fetched := fetchSources(ctx, consumers, o)
+	fetched := p.fetchSources(ctx, consumers, o)
 	defer fetched()
 	defer cancel()
 	var paths []*preparedSource
@@ -209,16 +201,16 @@ func Prepare(ctx context.Context, consumers []Consumer, options Options) (*Prepa
 	if err = extractSources(ctx, root, paths, o, true); err != nil {
 		return nil, err
 	}
-	p.fetched = fetched()
+	fetched()
 	for _, c := range p.consumers {
 		if err = p.prepareConsumer(ctx, c); err != nil {
 			return nil, err
 		}
 	}
-	return p.Prepared, nil
+	return p, nil
 }
 
-func (p *preparation) resolve(ctx context.Context, source Source) (*Document, error) {
+func (p *Prepared) resolve(ctx context.Context, source Source) (*Document, error) {
 	switch server := source.Server.(type) {
 	case Path:
 		dependency := p.paths[server.Dir]
@@ -244,7 +236,7 @@ func (p *preparation) resolve(ctx context.Context, source Source) (*Document, er
 	return fetched.document, nil
 }
 
-func (p *preparation) prepareConsumer(ctx context.Context, c *preparedConsumer) error {
+func (p *Prepared) prepareConsumer(ctx context.Context, c *preparedConsumer) error {
 	if c.document != nil {
 		return nil
 	}
@@ -311,17 +303,10 @@ func (p *preparation) prepareConsumer(ctx context.Context, c *preparedConsumer) 
 	return nil
 }
 
+var generators = map[string]string{TargetTS: "node", TargetUI: "browser", TargetPy: "python", TargetGo: "go"}
+
 func generateTypes(ctx context.Context, target string, request mcptype.GenerateRequest, own *mcpcontract.Metadata, alias string, server bool) (map[string][]byte, error) {
-	switch target {
-	case TargetTS:
-		request.Target = "node"
-	case TargetUI:
-		request.Target = "browser"
-	case TargetPy:
-		request.Target = "python"
-	case TargetGo:
-		request.Target, request.GoModule = "go", GoRuntimeModule
-	}
+	request.Target, request.GoModule = generators[target], GoRuntimeModule
 	switch {
 	case server && (target == TargetTS || target == TargetPy):
 		if alias = cmp.Or(alias, request.App); !appName.MatchString(alias) {
@@ -353,15 +338,15 @@ func Generate(ctx context.Context, consumers []Consumer, options Options) error 
 	}
 	for _, c := range consumers {
 		for _, target := range c.Targets {
-			if c.installed(target) == nil {
-				continue
-			}
-			_, err := Install(ctx, c.Dir, options)
-			if target != TargetPy {
-				err = cmp.Or(err, c.installed(target))
-			}
-			if err != nil {
-				return fmt.Errorf("%s: %w", c.Name, err)
+			pkg, node := NodePackages[target]
+			if node && installedRuntime(c.Dir, pkg) != nil || target == TargetPy && pythonEnvironment(c.Dir) == "" {
+				_, err := Install(ctx, c.Dir, options)
+				if node {
+					err = cmp.Or(err, installedRuntime(c.Dir, pkg))
+				}
+				if err != nil {
+					return fmt.Errorf("%s: %w", c.Name, err)
+				}
 			}
 		}
 	}

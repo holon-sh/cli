@@ -2,11 +2,8 @@ package typegen
 
 import (
 	"cmp"
-	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"net/http"
 	"slices"
 
 	"github.com/holon-sh/cli/pkg/mcpcontract"
@@ -89,71 +86,11 @@ func paged(list func(cursor string) (any, error)) ([]json.RawMessage, error) {
 	}
 }
 
-func sessionPages(ctx context.Context, session *mcp.ClientSession) func(method string) ([]json.RawMessage, error) {
-	return func(method string) ([]json.RawMessage, error) {
-		return paged(func(cursor string) (any, error) {
-			switch method {
-			case "tools/list":
-				return session.ListTools(ctx, &mcp.ListToolsParams{Cursor: cursor})
-			case "resources/list":
-				return session.ListResources(ctx, &mcp.ListResourcesParams{Cursor: cursor})
-			}
-			return mcp.CallCustomMethod[*listEventsParams, *listEventsResult](ctx, session, method, &listEventsParams{Cursor: cursor})
-		})
-	}
-}
-
-// ServedContract lists what the server at endpoint serves: its serverInfo, capabilities and every page of
-// each catalog it declares.
-func ServedContract(ctx context.Context, endpoint string, client *http.Client) (*Served, error) {
-	served, _, err := listServer(ctx, endpoint, client)
-	return served, err
-}
-
 // Document is the contract s describes, under name.
 func (s *Served) Document(name string) (*Document, error) {
-	return s.identified(mcpcontract.Identity{Name: name, Version: unversioned})
-}
-
-// advertised is the contract s describes, under the name and version its serverInfo reports. MCP allows an empty
-// serverInfo version, which SDKs report for a server that does not set one.
-func (s *Served) advertised() (*Document, error) {
-	var info struct{ Name, Version string }
-	_ = json.Unmarshal(s.ServerInfo, &info)
-	if info.Name == "" {
-		return nil, errors.New("the server does not report its name")
-	}
-	return s.identified(mcpcontract.Identity{Name: info.Name, Version: cmp.Or(info.Version, unversioned)})
-}
-
-func (s *Served) identified(identity mcpcontract.Identity) (*Document, error) {
 	contract, err := listCatalog(s.Capabilities, s.pages)
 	if err != nil {
 		return nil, err
 	}
-	return NewDocument(&mcpcontract.Metadata{Identity: identity, Schema: contract})
-}
-
-// listServer lists what the server at endpoint serves, and the contract that makes. It talks to the server under a
-// context of its own that ends with ctx: go-sdk takes the protocol version of an MCP request it serves from the
-// context, which a listing made inside a tool call would otherwise send.
-func listServer(ctx context.Context, endpoint string, client *http.Client) (*Served, *mcpcontract.Contract, error) {
-	own, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	defer context.AfterFunc(ctx, cancel)()
-	session, err := dial(own, endpoint, client)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer func() { _ = session.Close() }()
-	initialized := session.InitializeResult()
-	info, _ := json.Marshal(initialized.ServerInfo)
-	served := &Served{ServerInfo: info, Capabilities: initialized.Capabilities, Lists: map[string]ServedList{}}
-	pages := sessionPages(own, session)
-	contract, err := listCatalog(initialized.Capabilities, func(method string) ([]json.RawMessage, error) {
-		list, err := pages(method)
-		served.Lists[method] = ServedList{Pages: list}
-		return list, err
-	})
-	return served, contract, err
+	return NewDocument(&mcpcontract.Metadata{Identity: mcpcontract.Identity{Name: name, Version: unversioned}, Schema: contract})
 }
