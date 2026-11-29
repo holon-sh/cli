@@ -12,7 +12,6 @@ import (
 	"io/fs"
 	"maps"
 	"path"
-	"slices"
 	"strings"
 	"sync"
 
@@ -77,7 +76,14 @@ func AdaptRuntime(ctx context.Context, repository oras.Target, image *Image, opt
 	launcher := []string{
 		BridgePath, "serve", "--listen", ":3000", "--protocol-version", mcpbridge.ProtocolVersion, "--allow-origin", options.Origin, "--",
 	}
-	if child := slices.Concat(image.Config.Entrypoint, image.Config.Cmd); len(child) == 0 || child[0] == "" {
+	var executable string
+	for _, args := range [][]string{image.Config.Entrypoint, image.Config.Cmd} {
+		if len(args) != 0 {
+			executable = args[0]
+			break
+		}
+	}
+	if executable == "" {
 		return errors.New("stdio image has no executable entrypoint or command")
 	}
 	image.Runtime["Entrypoint"], _ = json.Marshal(append(launcher, image.Config.Entrypoint...))
