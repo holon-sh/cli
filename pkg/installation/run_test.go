@@ -363,11 +363,17 @@ func TestRunDevRemoteWithoutBuildContext(t *testing.T) {
 		name, file, manifest string
 		apps, want           []string
 		oauth                *protocol.OAuthClient
+		registration         string
 	}{
 		{
 			name: "default manifest with OAuth client", file: manifestFileName, want: []string{"alpha"},
 			manifest: remote + "  oauth: {clientID: '{CLIENT_ID}', clientSecret: {secret: CLIENT_SECRET}}\n",
 			oauth:    &protocol.OAuthClient{ClientID: "{CLIENT_ID}", ClientSecret: "CLIENT_SECRET"},
+		},
+		{
+			name: "shared sign-in client registration", file: manifestFileName, want: []string{"alpha"},
+			manifest:     strings.Replace(remote, "/mcp}", "/mcp, registration: read-only}", 1),
+			registration: "read-only",
 		},
 		{name: "yml fallback", file: "holon.yml", manifest: remote, want: []string{"alpha"}},
 		{
@@ -396,7 +402,7 @@ func TestRunDevRemoteWithoutBuildContext(t *testing.T) {
 					slices.Sort(names)
 					app := input.Apps[0]
 					if !slices.Equal(names, tc.want) || app.Remote == nil || app.Remote.URL != "https://upstream.example/mcp" ||
-						app.Image != "" || app.Port != 0 || !reflect.DeepEqual(app.OAuth, tc.oauth) {
+						app.Remote.Registration != tc.registration || app.Image != "" || app.Port != 0 || !reflect.DeepEqual(app.OAuth, tc.oauth) {
 						t.Errorf("unexpected remote session: %#v", input)
 					}
 				}

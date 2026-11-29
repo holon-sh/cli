@@ -44,7 +44,8 @@ type manifestTransport struct {
 }
 
 type manifestRemote struct {
-	URL string `description:"Remote Streamable HTTP MCP endpoint." format:"uri" json:"url" minLength:"1" pattern:"^https://" required:"true"`
+	URL          string `description:"Remote Streamable HTTP MCP endpoint." format:"uri" json:"url" minLength:"1" pattern:"^https://" required:"true"`
+	Registration string `description:"Named shared sign-in client for the endpoint's authorization server; cannot combine with oauth." json:"registration,omitempty"`
 }
 
 type secretReference mcpregistry.Value
@@ -136,6 +137,9 @@ func parseManifest(data []byte, file string) (manifestSpec, error) {
 		if a.Remote != nil {
 			if _, err := protocol.RemoteURL(a.Remote.URL); err != nil {
 				errs = append(errs, label+".remote: "+err.Error())
+			}
+			if a.Remote.Registration != "" && a.OAuth != nil {
+				errs = append(errs, label+": an app signs in with its own OAuth client or a registration, not both")
 			}
 		}
 		if a.Image != "" && !protocol.IsValidDigestImage(a.Image) {

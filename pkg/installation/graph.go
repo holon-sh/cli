@@ -133,7 +133,7 @@ func resolveApp(app *manifestApp) error {
 			return errors.New("remote apps cannot declare arguments")
 		}
 		var err error
-		app.resolved.Remote, app.resolved.Env, err = remoteApp(app.Remote.URL, app.Headers)
+		app.resolved.Remote, app.resolved.Env, err = remoteApp(*app.Remote, app.Headers)
 		return err
 	}
 	if len(app.Headers) != 0 {
@@ -186,8 +186,8 @@ func resolveApp(app *manifestApp) error {
 	return nil
 }
 
-func remoteApp(url string, headers map[string]mcpregistry.Value) (*protocol.Remote, map[string]protocol.Input, error) {
-	remote := &protocol.Remote{URL: url, Headers: map[string]string{}}
+func remoteApp(declared manifestRemote, headers map[string]mcpregistry.Value) (*protocol.Remote, map[string]protocol.Input, error) {
+	remote := &protocol.Remote{URL: declared.URL, Registration: declared.Registration, Headers: map[string]string{}}
 	env := map[string]protocol.Input{}
 	for name, value := range headers {
 		canonical := http.CanonicalHeaderKey(name)
