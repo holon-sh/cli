@@ -229,14 +229,9 @@ func currentTypeSources(manifest manifestSpec) error {
 }
 
 func checkAccess(served *typegen.Served, access *protocol.AppAccess) error {
-	findings, err := served.Check(access.Tools)
-	if err != nil {
-		return err
+	unlisted, err := served.Check(access.Tools)
+	if err == nil && len(unlisted) > 0 {
+		err = fmt.Errorf("access.tools[%s] names a tool the app does not list", unlisted[0])
 	}
-	for _, finding := range findings {
-		if finding.Rule == typegen.RuleUnlistedTool {
-			return fmt.Errorf("access.tools[%s] names a tool the app does not list", finding.Tool)
-		}
-	}
-	return nil
+	return err
 }

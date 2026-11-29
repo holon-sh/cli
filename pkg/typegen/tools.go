@@ -12,13 +12,6 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-type Finding struct {
-	Rule string `json:"rule"`
-	Tool string `json:"tool"`
-}
-
-const RuleUnlistedTool = "unlisted-tool"
-
 type ListedTools map[string]bool
 
 func (l ListedTools) Decode(listed json.RawMessage) (*mcp.Tool, error) {
@@ -46,12 +39,12 @@ func (l ListedTools) Decode(listed json.RawMessage) (*mcp.Tool, error) {
 }
 
 // Check finds the tool rules that name a tool s does not list.
-func (s *Served) Check(rules map[string]protocol.AccessRule) ([]Finding, error) {
+func (s *Served) Check(rules map[string]protocol.AccessRule) ([]string, error) {
 	pages, err := s.pages("tools/list")
 	if err != nil {
 		return nil, err
 	}
-	listed, findings := ListedTools{}, []Finding{}
+	listed, unlisted := ListedTools{}, []string{}
 	for _, data := range pages {
 		var page struct{ Tools []json.RawMessage }
 		if err := json.Unmarshal(data, &page); err != nil {
@@ -65,8 +58,8 @@ func (s *Served) Check(rules map[string]protocol.AccessRule) ([]Finding, error) 
 	}
 	for _, name := range slices.Sorted(maps.Keys(rules)) {
 		if !listed[name] {
-			findings = append(findings, Finding{RuleUnlistedTool, name})
+			unlisted = append(unlisted, name)
 		}
 	}
-	return findings, nil
+	return unlisted, nil
 }
