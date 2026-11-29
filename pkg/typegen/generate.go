@@ -227,7 +227,7 @@ func (p *Prepared) resolve(ctx context.Context, source Source) (*Document, error
 	case *Document:
 		return server, nil
 	case OpenAPI:
-		return compileOpenAPI(ctx, string(server))
+		return compileOpenAPI(ctx, server)
 	}
 	fetched := p.fetched[source.key()]
 	if fetched.err != nil {
