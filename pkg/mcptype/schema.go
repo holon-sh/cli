@@ -138,13 +138,13 @@ func parseShape(ctx context.Context, schema Object, files bool) (shape, error) {
 	}
 	var recursive []string
 	for name, ref := range parser.references {
-		if ref.declaration != nil {
+		if ref.value.kind == kindDeclared {
 			recursive = append(recursive, name)
 		}
 	}
 	slices.Sort(recursive)
 	for _, name := range recursive {
-		result.declared = append(result.declared, parser.references[name].declaration)
+		result.declared = append(result.declared, parser.references[name].value.ref)
 	}
 	return result, nil
 }
@@ -160,25 +160,30 @@ type parser struct {
 	root       Value
 	files      bool
 	references map[string]*schemaReference
-	nextIndex  int
 	open       []*schemaReference // References awaiting a strongly connected component.
 	deepest    int                // Deepest parse in the current expansion.
 	mentions   int                // Times a recursive type has been named.
 }
 
+type referenceState uint8
+
+const (
+	referenceUnchecked referenceState = iota
+	referenceTarget
+	referenceAlias
+	referenceSelfDefined
+	referenceExpanding
+)
+
 type schemaReference struct {
 	target Value
 	err    error
 
-	index       int // Zero until the cycle search visits this node.
-	onStack     bool
-	selfDefined bool
-	alias       bool
+	state      referenceState
+	stackIndex int // One-based position on the component stack, or zero.
 
-	parsing     bool
-	declaration *declaration
-	span        int // Number of parse levels in a reusable expansion, or zero.
-	value       typ
+	value typ
+	span  int // Number of parse levels in a reusable inline value, or zero.
 }
 
 // resolve looks up each pointer once. Its error is reported only if parsing actually uses it.
@@ -206,40 +211,45 @@ func (p *parser) reference(name string, depth int) (typ, error) {
 	if ref.err != nil {
 		return typ{}, ref.err
 	}
-	if ref.parsing || ref.declaration != nil {
-		if ref.declaration == nil {
-			ref.declaration = &declaration{cyclic: true}
-		}
-		p.mentions++
-		return typ{kind: kindDeclared, ref: ref.declaration}, nil
+	if ref.state == referenceExpanding && ref.value.kind != kindDeclared {
+		ref.value = typ{kind: kindDeclared, ref: &declaration{cyclic: true}}
+		ref.span = 0
 	}
-	if ref.index == 0 {
+	if ref.value.kind == kindDeclared {
+		p.mentions++
+		return ref.value, nil
+	}
+	if ref.state == referenceUnchecked {
 		p.connectReferences(ref)
 	}
-	if ref.selfDefined {
+	if ref.state == referenceSelfDefined {
 		return typ{kind: kindUnknown}, nil
 	}
 	if peak := depth + ref.span - 1; ref.span != 0 && peak <= schemaDepthLimit {
 		p.deepest = max(p.deepest, peak)
 		return ref.value, p.ctx.Err()
 	}
-	ref.parsing = !ref.alias
+	state := ref.state
+	if state == referenceTarget {
+		ref.state = referenceExpanding
+	}
 	before, outerDepth := p.mentions, p.deepest
 	p.deepest = depth
 	value, err := p.parse(ref.target, depth)
 	peak := p.deepest
 	p.deepest = max(outerDepth, peak)
-	ref.parsing = false
+	ref.state = state
 	if err != nil {
 		return typ{}, err
 	}
-	if !ref.alias {
+	if state == referenceTarget {
 		value.definition = cmp.Or(definitionName(name), value.definition)
 	}
-	if ref.declaration != nil {
-		ref.declaration.definition, value.definition = value.definition, ""
-		ref.declaration.value = value
-		return typ{kind: kindDeclared, ref: ref.declaration}, nil
+	if ref.value.kind == kindDeclared {
+		declared := ref.value.ref
+		declared.definition, value.definition = value.definition, ""
+		declared.value = value
+		return ref.value, nil
 	}
 	// An expansion that reached neither a declaration nor the depth cutoff is independent of the
 	// caller's active references. Its containers can be shared until the compiler rewrites them.
@@ -263,35 +273,34 @@ func definitionName(reference string) string {
 // connectReferences finds cycles of references and combinators with Tarjan's algorithm. It returns
 // the earliest index reached by a back edge. A cycle such as `type T = T | string` cannot be declared.
 func (p *parser) connectReferences(ref *schemaReference) int {
-	p.nextIndex++
-	ref.index = p.nextIndex
-	ref.onStack = true
 	p.open = append(p.open, ref)
+	index := len(p.open)
+	ref.stackIndex = index
 
 	low := math.MaxInt
-	ref.alias = transparentReferences(ref.target, func(name string) {
+	alias := transparentReferences(ref.target, func(name string) {
 		next := p.resolve(name)
 		switch {
 		case next.err != nil:
 			// The ordered parse reports errors, including whether it reaches this reference.
-		case next.index == 0:
+		case next.stackIndex != 0:
+			low = min(low, next.stackIndex)
+		case next.state == referenceUnchecked:
 			low = min(low, p.connectReferences(next))
-		case next.onStack:
-			low = min(low, next.index)
 		}
 	})
-	if low >= ref.index {
-		cyclic := low == ref.index
-		for {
-			last := len(p.open) - 1
-			member := p.open[last]
-			p.open = p.open[:last]
-			member.onStack = false
-			member.selfDefined = cyclic
-			if member == ref {
-				break
-			}
+	if low >= index {
+		state := referenceTarget
+		switch {
+		case low == index:
+			state = referenceSelfDefined
+		case alias:
+			state = referenceAlias
 		}
+		for _, member := range p.open[index-1:] {
+			member.state, member.stackIndex = state, 0
+		}
+		p.open = p.open[:index-1]
 	}
 	return low
 }
