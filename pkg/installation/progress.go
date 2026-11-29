@@ -47,7 +47,7 @@ type progressOutput struct {
 func newProgressOutput(stdout, stderr io.Writer, verbose bool, clock clock.PassiveClock) (*progressOutput, io.Writer, io.Writer) {
 	output := &progressOutput{
 		writer: &buildLog{writer: stderr}, verbose: verbose, clock: clock,
-		statuses: map[string]tea.ProgramStatus{"": {}}, started: map[string]time.Time{},
+		statuses: map[string]tea.ProgramStatus{}, started: map[string]time.Time{},
 	}
 	_, outTerminal := terminalFile(stdout)
 	_, errTerminal := terminalFile(stderr)
@@ -113,14 +113,14 @@ func (o *progressOutput) status(name, message string, state progressState) {
 }
 
 func (o *progressOutput) show(name, message string, state progressState) {
-	status := tea.ProgramStatus{App: "holon", ID: progressStatusID(name), Title: name, Message: message, State: state}
 	previous, shown := o.statuses[name]
-	if shown && previous == status {
+	if shown && previous.Message == message && previous.State == state {
 		return
 	}
-	if state == progressWorking && (!shown || previous.State != progressWorking) {
+	if state == progressWorking && previous.State != progressWorking {
 		o.started[name] = o.clock.Now()
 	}
+	status := newProgressStatus(name, message, state)
 	o.statuses[name] = status
 	o.publish(status, ansi.SetProgramStatus(status), name, message)
 }
@@ -163,6 +163,10 @@ func progressStatusID(title string) string {
 	return progressItemsID + "/" + digest.FromBytes([]byte(title)).Encoded()[:16]
 }
 
+func newProgressStatus(title, message string, state progressState) tea.ProgramStatus {
+	return tea.ProgramStatus{App: "holon", ID: progressStatusID(title), Title: title, Message: message, State: state}
+}
+
 type progressPreview string
 type progressRemove string
 type progressFinished tea.ProgramStatus
@@ -196,11 +200,6 @@ func (o *progressOutput) endpoints(
 
 func (o *progressOutput) finish(err error, message string) error {
 	if o.program != nil {
-		o.mu.Lock()
-		if o.preview != "" {
-			_, _ = o.Write([]byte(o.preview))
-			o.program.Send(progressPreview(""))
-		}
 		state := progressDone
 		if err != nil {
 			state, message = progressError, err.Error()
@@ -208,10 +207,15 @@ func (o *progressOutput) finish(err error, message string) error {
 				state, message = progressIdle, "Canceled"
 			}
 		}
-		status := tea.ProgramStatus{App: "holon", ID: progressStatusID(""), Message: message, State: state}
+		status := newProgressStatus("", message, state)
+		o.mu.Lock()
+		if o.preview != "" {
+			_, _ = o.Write([]byte(o.preview))
+			o.program.Send(progressPreview(""))
+		}
 		o.program.Send(tea.RawMsg{Msg: ansi.ClearProgramStatusID(progressItemsID)})
 		o.publish(progressFinished(status), ansi.SetProgramStatus(status), "", message)
-		o.program.Send(tea.Quit())
+		o.program.Quit()
 		o.mu.Unlock()
 	}
 	return o.renderer.Wait()
@@ -236,15 +240,13 @@ func (o *progressOutput) measure(name, phase string) func() {
 
 type progressModel struct {
 	preview string
-	rows    []tea.ProgramStatus // Title order, including the headline with an empty title.
+	items   []tea.ProgramStatus
+	status  tea.ProgramStatus
 	spinner spinner.Model
 }
 
 func newProgressModel() *progressModel {
-	return &progressModel{
-		rows:    []tea.ProgramStatus{{}},
-		spinner: spinner.New(spinner.WithSpinner(spinner.MiniDot)),
-	}
+	return &progressModel{spinner: spinner.New(spinner.WithSpinner(spinner.MiniDot))}
 }
 
 func (m *progressModel) Init() tea.Cmd { return nil }
@@ -255,19 +257,26 @@ func (m *progressModel) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		m.preview = string(change)
 		return m, nil
 	case tea.ProgramStatus:
-		m.setRow(change)
+		if change.Title == "" {
+			m.status = change
+		} else if index, found := m.findRow(change.Title); found {
+			m.items[index] = change
+		} else {
+			m.items = slices.Insert(m.items, index, change)
+		}
 	case progressRemove:
 		if index, found := m.findRow(string(change)); found {
-			m.rows = slices.Delete(m.rows, index, index+1)
+			m.items = slices.Delete(m.items, index, index+1)
 		}
 	case progressFinished:
-		m.setRow(tea.ProgramStatus(change))
-		for i := 1; i < len(m.rows); i++ {
-			row := &m.rows[i]
+		m.status = tea.ProgramStatus(change)
+		for i := range m.items {
+			row := &m.items[i]
 			if row.State == progressWorking {
 				row.State, row.Message = progressIdle, "not updated"
 			}
 		}
+		return m, nil
 	default:
 		var command tea.Cmd
 		m.spinner, command = m.spinner.Update(message)
@@ -280,22 +289,13 @@ func (m *progressModel) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *progressModel) findRow(title string) (int, bool) {
-	return slices.BinarySearchFunc(m.rows, title, func(row tea.ProgramStatus, title string) int {
+	return slices.BinarySearchFunc(m.items, title, func(row tea.ProgramStatus, title string) int {
 		return strings.Compare(row.Title, title)
 	})
 }
 
-func (m *progressModel) setRow(status tea.ProgramStatus) {
-	index, found := m.findRow(status.Title)
-	if found {
-		m.rows[index] = status
-	} else {
-		m.rows = slices.Insert(m.rows, index, status)
-	}
-}
-
 func (m *progressModel) working() bool {
-	return slices.ContainsFunc(m.rows, func(s tea.ProgramStatus) bool { return s.State == progressWorking })
+	return m.status.State == progressWorking || slices.ContainsFunc(m.items, func(s tea.ProgramStatus) bool { return s.State == progressWorking })
 }
 
 func (m *progressModel) indicator(state progressState) string {
@@ -312,17 +312,13 @@ func (m *progressModel) indicator(state progressState) string {
 }
 
 func (m *progressModel) View() tea.View {
-	if len(m.rows) == 0 {
-		return tea.NewView(m.preview)
-	}
 	var content strings.Builder
 	content.WriteString(m.preview)
-	for _, item := range m.rows[1:] {
+	for _, item := range m.items {
 		_, _ = fmt.Fprintf(&content, "  %s %s  %s\n", m.indicator(item.State), item.Title, item.Message)
 	}
-	headline := m.rows[0]
-	if headline.Message != "" {
-		_, _ = fmt.Fprintf(&content, "%s %s", m.indicator(headline.State), headline.Message)
+	if m.status.Message != "" {
+		_, _ = fmt.Fprintf(&content, "%s %s", m.indicator(m.status.State), m.status.Message)
 	}
 	return tea.NewView(content.String())
 }
