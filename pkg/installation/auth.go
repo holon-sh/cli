@@ -71,9 +71,8 @@ type ClientConfig struct {
 	ConfigDir string
 	Output    io.Writer
 	// Interactive reports that a person reads Output, so a command may wait for them to sign in.
-	Interactive    bool
-	HTTPClient     *http.Client
-	RequestTimeout time.Duration
+	Interactive bool
+	HTTPClient  *http.Client
 }
 
 type authState struct {
@@ -145,7 +144,7 @@ func newLocalAuthManager(config ClientConfig) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	manager.client = newAPIClient(origin, config.HTTPClient, config.RequestTimeout)
+	manager.client = newAPIClient(origin, config.HTTPClient)
 	manager.statePath = filepath.Join(dir, "remotes", digest.FromBytes([]byte(manager.client.baseURL)).Encoded()+".tokens.json")
 	return manager, nil
 }
@@ -356,7 +355,7 @@ func (m *Client) identityRequest(request *http.Request) (int, []byte, error) {
 
 func (m *Client) oauthContext(ctx context.Context) context.Context {
 	client := *m.client.client
-	client.Timeout = m.client.timeout
+	client.Timeout = defaultHTTPTimeout
 	return context.WithValue(ctx, oauth2.HTTPClient, &client)
 }
 

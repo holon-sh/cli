@@ -187,6 +187,7 @@ func TestDeviceLoginFailures(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
+				defer time.Sleep(defaultHTTPTimeout)
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				mux := http.NewServeMux()
@@ -212,10 +213,7 @@ func TestDeviceLoginFailures(t *testing.T) {
 				})
 				path := t.TempDir()
 				previous := `{"oauth":null,"version":"previous"}`
-				config := ClientConfig{
-					Origin: "https://identity.example", ConfigDir: path, HTTPClient: client,
-					RequestTimeout: time.Second,
-				}
+				config := ClientConfig{Origin: "https://identity.example", ConfigDir: path, HTTPClient: client}
 				manager, err := newLocalAuthManager(config)
 				if err != nil {
 					t.Fatal(err)

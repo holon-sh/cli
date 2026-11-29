@@ -56,7 +56,7 @@ func TestAPIClientRequestAndResponse(t *testing.T) {
 				_, _ = io.WriteString(response, tc.body)
 				return response.Result(), nil
 			})
-			client := newAPIClient("https://apps.example.test", transport, 0)
+			client := newAPIClient("https://apps.example.test", transport)
 			var body struct {
 				Content string `json:"content"`
 			}
@@ -89,7 +89,7 @@ func TestAPIClientTimeouts(t *testing.T) {
 		duration time.Duration
 		want     error
 	}{
-		{name: "request", duration: time.Second, want: context.DeadlineExceeded},
+		{name: "request", duration: defaultHTTPTimeout, want: context.DeadlineExceeded},
 		{name: "stream", stream: true, duration: 2 * defaultHTTPTimeout, want: context.Canceled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -108,15 +108,14 @@ func TestAPIClientTimeouts(t *testing.T) {
 					<-r.Context().Done()
 					return nil, r.Context().Err()
 				})
-				transport.Timeout = time.Second
-				client := newAPIClient("https://api.example", transport, time.Second)
 				request := apiRequest{Host: protocol.DevHost}
 				if tc.stream {
+					transport.Timeout = time.Second
 					request.Stream = io.Discard
 					defer time.AfterFunc(tc.duration, cancel).Stop()
 				}
 				start := time.Now()
-				err := client.send(ctx, "/me", request, nil)
+				err := newAPIClient("https://api.example", transport).send(ctx, "/me", request, nil)
 				if elapsed := time.Since(start); elapsed != tc.duration || !errors.Is(err, tc.want) {
 					t.Fatalf("request took %v with error %v, want %v and %v", elapsed, err, tc.duration, tc.want)
 				}
