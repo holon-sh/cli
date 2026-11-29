@@ -30,7 +30,10 @@ func adaptStdio(ctx context.Context, repository *remote.Repository, image ocispe
 	if err != nil {
 		return ocispec.Descriptor{}, err
 	}
-	return ociimage.AdaptImage(ctx, repository, image, ociimage.AdaptOptions{
+	options := ociimage.AdaptOptions{
 		Origin: origin, Source: repository.Reference.String() + "@" + image.Digest.String(), CheckedLayers: &checkedLayers, Bridges: bridges,
+	}
+	return ociimage.Rewrite(ctx, repository, image, func(config *ociimage.Image) error {
+		return ociimage.AdaptRuntime(ctx, repository, config, options)
 	})
 }

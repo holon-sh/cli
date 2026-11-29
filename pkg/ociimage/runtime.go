@@ -51,12 +51,6 @@ type AdaptOptions struct {
 	Bridges       Bridges
 }
 
-func AdaptImage(ctx context.Context, repository oras.Target, descriptor ocispec.Descriptor, options AdaptOptions) (ocispec.Descriptor, error) {
-	return Rewrite(ctx, repository, descriptor, func(image *Image) error {
-		return AdaptRuntime(ctx, repository, image, options)
-	})
-}
-
 // AdaptRuntime starts a stdio image's entrypoint and command under mcp-bridge, which serves them over HTTP on port 3000.
 func AdaptRuntime(ctx context.Context, repository oras.Target, image *Image, options AdaptOptions) error {
 	if image.OS != "linux" || image.platform != nil && image.platform.Architecture != image.Architecture {
