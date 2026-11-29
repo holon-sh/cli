@@ -124,19 +124,17 @@ func (d *devLoop) generate(ctx context.Context) error {
 }
 
 func (d *devLoop) reload(ctx context.Context, apps []manifestApp) bool {
-	present := map[string]bool{}
+	removed := sets.New[string]()
 	for _, app := range apps {
 		if app.Path != "" {
-			present[app.Name] = false
+			removed.Insert(app.Name)
 		}
 	}
-	if len(present) == 0 {
+	if len(removed) == 0 {
 		return true
 	}
 	for _, current := range d.session.Apps {
-		if _, requested := present[current.Name]; requested {
-			present[current.Name] = true
-		}
+		removed.Delete(current.Name)
 	}
 
 	reloaded := true
@@ -144,7 +142,7 @@ func (d *devLoop) reload(ctx context.Context, apps []manifestApp) bool {
 		if app.Path == "" {
 			continue
 		}
-		if err := d.reloadApp(ctx, app, present[app.Name]); err != nil {
+		if err := d.reloadApp(ctx, app, removed.Has(app.Name)); err != nil {
 			reason := err.Error()
 			if failure, ok := errors.AsType[*httpError](err); ok && failure.Message != "" {
 				reason = failure.Message
@@ -170,12 +168,7 @@ func (d *devLoop) readyApps() ([]manifestApp, bool) {
 		return d.manifest.Apps, true
 	}
 	apps := slices.DeleteFunc(slices.Clone(d.manifest.Apps), func(app manifestApp) bool {
-		for _, name := range app.resolved.Requires {
-			if pending.Has(name) {
-				return true
-			}
-		}
-		return false
+		return pending.HasAny(app.resolved.Requires...)
 	})
 	return apps, false
 }
@@ -195,9 +188,9 @@ func (d *devLoop) pack(ctx context.Context, app manifestApp) (packedSource, func
 	return packed, cleanup, err
 }
 
-func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, present bool) error {
+func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, removed bool) error {
 	defer d.options.output.measure(app.Name, "reload")()
-	if !present {
+	if removed {
 		return errors.New("application removed from the session")
 	}
 	packed, cleanup, err := d.pack(ctx, app)
