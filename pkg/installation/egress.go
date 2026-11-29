@@ -1,9 +1,7 @@
 package installation
 
 import (
-	"context"
 	"fmt"
-	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -28,7 +26,7 @@ func newEgressCommand(config *commandConfig) *cobra.Command {
   holon egress get '*'`,
 			Args: cobra.ExactArgs(1),
 			RunE: func(cmd *cobra.Command, args []string) error {
-				return runEgressGet(cmd, config, args[0])
+				return runEgress(cmd, config, args[0], false, nil)
 			},
 		},
 		&cobra.Command{
@@ -48,7 +46,7 @@ func newEgressCommand(config *commandConfig) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				return runEgressSet(cmd, config, args[0], allow)
+				return runEgress(cmd, config, args[0], true, allow)
 			},
 		},
 		&cobra.Command{
@@ -61,64 +59,39 @@ func newEgressCommand(config *commandConfig) *cobra.Command {
   holon egress delete '*'`,
 			Args: cobra.ExactArgs(1),
 			RunE: func(cmd *cobra.Command, args []string) error {
-				return runEgressSet(cmd, config, args[0], nil)
+				return runEgress(cmd, config, args[0], true, nil)
 			},
 		},
 	)
 }
 
-func validEgressApp(app string) error {
+func runEgress(cmd *cobra.Command, config *commandConfig, app string, set bool, allow protocol.Egress) error {
 	if app != egressAllApps && !protocol.ValidAppName(app) {
 		return fmt.Errorf("invalid app name %q", app)
 	}
-	return nil
-}
-
-func runEgressGet(cmd *cobra.Command, config *commandConfig, app string) error {
-	if err := validEgressApp(app); err != nil {
-		return err
-	}
 	ctx := cmd.Context()
 	client, err := NewClient(ctx, config.Auth)
 	if err != nil {
 		return err
 	}
-	result, err := getEgress(ctx, client, app)
-	if err != nil {
-		return err
-	}
-	return writeEgress(cmd.OutOrStdout(), result)
-}
-
-func getEgress(ctx context.Context, client *Client, app string) (protocol.EgressResponse, error) {
 	var result protocol.EgressResponse
-	err := client.Call(ctx, protocol.AdminHost, protocol.ToolGetEgress, protocol.EgressRequest{App: app}, &result)
-	return result, err
-}
-
-func runEgressSet(cmd *cobra.Command, config *commandConfig, app string, allow protocol.Egress) error {
-	if err := validEgressApp(app); err != nil {
-		return err
+	err = client.Call(ctx, protocol.AdminHost, protocol.ToolGetEgress, protocol.EgressRequest{App: app}, &result)
+	if err == nil && set {
+		input := protocol.SetEgressRequest{
+			EgressRequest:     protocol.EgressRequest{App: app},
+			WritePrecondition: protocol.WritePrecondition{ExpectedRevision: result.Revision, CreateOnly: result.Revision == ""},
+			Policy:            protocol.AppEgressPolicy{Allow: allow},
+		}
+		result = protocol.EgressResponse{}
+		err = client.Call(ctx, protocol.AdminHost, protocol.ToolSetEgress, input, &result)
 	}
-	ctx := cmd.Context()
-	client, err := NewClient(ctx, config.Auth)
 	if err != nil {
 		return err
 	}
-	current, err := getEgress(ctx, client, app)
-	if err != nil {
-		return err
-	}
-	input := protocol.SetEgressRequest{
-		EgressRequest:     protocol.EgressRequest{App: app},
-		WritePrecondition: protocol.WritePrecondition{ExpectedRevision: current.Revision, CreateOnly: current.Revision == ""},
-		Policy:            protocol.AppEgressPolicy{Allow: allow},
-	}
-	var result protocol.EgressResponse
-	if err := client.Call(ctx, protocol.AdminHost, protocol.ToolSetEgress, input, &result); err != nil {
-		return err
-	}
-	return writeEgress(cmd.OutOrStdout(), result)
+	table := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
+	_, _ = fmt.Fprintln(table, "APP\tCEILING\tSTATUS")
+	_, _ = fmt.Fprintf(table, "%s\t%s\t%s\n", result.App, ceilingSummary(result.Allow), statusSummary(result.Status))
+	return table.Flush()
 }
 
 func parseEgressDestinations(destinations []string) (protocol.Egress, error) {
@@ -135,13 +108,6 @@ func parseEgressDestinations(destinations []string) (protocol.Egress, error) {
 		allow = append(allow, protocol.EgressDestination{Host: host, Ports: []int32{int32(number)}})
 	}
 	return allow.Normalize()
-}
-
-func writeEgress(output io.Writer, result protocol.EgressResponse) error {
-	table := tabwriter.NewWriter(output, 0, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintln(table, "APP\tCEILING\tSTATUS")
-	_, _ = fmt.Fprintf(table, "%s\t%s\t%s\n", result.App, ceilingSummary(result.Allow), statusSummary(result.Status))
-	return table.Flush()
 }
 
 func ceilingSummary(allow protocol.Egress) string {
