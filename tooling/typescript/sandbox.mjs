@@ -252,12 +252,13 @@ function candidate(path) {
 
 // mapTarget is the target a package's exports or imports give subpath, through patterns and conditions.
 function mapTarget(exports, subpath, conditions) {
-  if (typeof exports === "string" || Array.isArray(exports) || !Object.keys(exports).some(key => /^[.#]/.test(key))) exports = { ".": exports };
+  const keys = typeof exports === "string" || Array.isArray(exports) ? [] : Object.keys(exports);
+  if (!keys.some(key => /^[.#]/.test(key))) return subpath === "." ? conditional(exports, "", conditions) : undefined;
   if (Object.hasOwn(exports, subpath)) return conditional(exports[subpath], "", conditions);
   let bestKey;
   let bestPrefixLength = -1;
   let bestSuffixLength = 0;
-  for (const key of Object.keys(exports)) {
+  for (const key of keys) {
     const prefixLength = key.indexOf("*");
     if (prefixLength <= bestPrefixLength || subpath.length < key.length - 1) continue;
     const [prefix, suffix] = key.split("*", 2);
