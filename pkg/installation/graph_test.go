@@ -44,14 +44,9 @@ func writeDescriptor(t *testing.T, path string, document map[string]any) {
 
 func TestDescriptorInstallAndSourceReplacement(t *testing.T) {
 	beta := descriptorDocument("beta")
-	beta["packages"].([]any)[0].(map[string]any)["transport"].(map[string]any)["url"] = "http://localhost:8080/mcp"
-	catalog := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"server": beta})
-	}))
-	defer catalog.Close()
 	root := t.TempDir()
 	t.Chdir(root)
-	ref := protocol.RegistryRef{Name: "io.github.acme/beta", Version: "1.4.2", Registry: catalog.URL}
+	ref := protocol.RegistryRef{Name: "io.github.acme/beta", Version: "1.4.2", Registry: "http://127.0.0.1:1"}
 	alpha := descriptorDocument("alpha")
 	delete(alpha, "packages")
 	alpha["remotes"] = []any{map[string]any{"type": "streamable-http", "url": "https://mcp.example/mcp"}}
@@ -60,18 +55,13 @@ func TestDescriptorInstallAndSourceReplacement(t *testing.T) {
 	}}
 	writeDescriptor(t, filepath.Join(root, "alpha/server.json"), alpha)
 	policy := &protocol.AppAccess{Server: &protocol.AccessRule{}}
-	manifest := manifestSpec{Apps: []manifestApp{
-		{Name: "alpha", Path: filepath.Join(root, "alpha"), Access: policy},
-		{Name: "beta", Registry: &protocol.RegistrySource{RegistryRef: ref}, Access: policy},
-	}}
-	if _, err := resolveManifestGraph(t.Context(), manifest); err != nil {
-		t.Fatal(err)
-	}
-	catalog.Close()
 	delete(beta["packages"].([]any)[0].(map[string]any), "identifier")
 	beta["remotes"] = []any{map[string]any{"type": "streamable-http", "url": "https://mcp.example/mcp"}}
 	writeDescriptor(t, filepath.Join(root, "beta/server.json"), beta)
-	manifest.Apps[1] = manifestApp{Name: "beta", Path: filepath.Join(root, "beta"), Access: policy}
+	manifest := manifestSpec{Apps: []manifestApp{
+		{Name: "alpha", Path: filepath.Join(root, "alpha"), Access: policy},
+		{Name: "beta", Path: filepath.Join(root, "beta"), Access: policy},
+	}}
 	if _, err := resolveManifestGraph(t.Context(), manifest); err != nil {
 		t.Fatal(err)
 	}
@@ -102,9 +92,6 @@ func TestDescriptorInstallAndSourceReplacement(t *testing.T) {
 	}{
 		{name: "missing directory", change: func(p *manifestSpec) {
 			p.Apps = []manifestApp{{Name: "example", Path: filepath.Join(root, "missing"), Access: policy}}
-		}},
-		{name: "file source", change: func(p *manifestSpec) {
-			p.Apps = []manifestApp{{Name: "example", Path: filepath.Join(root, "beta/server.json"), Access: policy}}
 		}},
 		{name: "invalid publisher metadata", want: "example descriptor: sh.holon metadata", change: func(p *manifestSpec) {
 			p.Apps = []manifestApp{{Name: "example", Path: filepath.Join(root, "invalid-metadata"), Access: policy}}

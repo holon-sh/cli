@@ -33,27 +33,6 @@ func buildRegistry(t *testing.T) (*imageRegistry, *httptest.Server) {
 	return fixture, server
 }
 
-func buildManifest(t *testing.T, root string) manifestSpec {
-	t.Helper()
-	sourceFiles(t, root, map[string]string{"package.json": sourcePackage, "server.js": "console.log(1)"})
-	manifest := manifestSpec{
-		Apps: []manifestApp{
-			{
-				Name: "alpha",
-				Path: root,
-				Access: &protocol.AppAccess{
-					Server: &protocol.AccessRule{},
-				},
-			},
-		},
-	}
-	resolved, err := resolveManifestGraph(t.Context(), manifest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return resolved
-}
-
 func buildGrant(server *httptest.Server) protocol.UploadGrant {
 	return protocol.UploadGrant{Grant: "grant-secret", Registry: strings.TrimPrefix(server.URL, "https://"), Repositories: map[string]string{"alpha": "holon/upload/alpha"}}
 }
@@ -221,7 +200,7 @@ func assembledImage(t *testing.T, registry *imageRegistry, image string) (ocispe
 
 func TestSourceRejectsEscapingSymlinks(t *testing.T) {
 	root, outside := t.TempDir(), t.TempDir()
-	manifest := buildManifest(t, root)
+	manifest := manifestSpec{Apps: []manifestApp{{Name: "alpha", Path: root}}}
 	sourceFiles(t, outside, map[string]string{"file": ""})
 	if err := os.Symlink(filepath.Join(outside, "file"), filepath.Join(root, "outside")); err != nil {
 		t.Fatal(err)
