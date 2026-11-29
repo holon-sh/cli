@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"strconv"
@@ -32,20 +33,7 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				now := config.clock().Now()
-				table := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
-				_, _ = fmt.Fprintln(table, "SESSION\tEXPIRES\tAPP\tURL\tSOURCE\tACCESS\tEGRESS\tRESTRICTED")
-				for _, session := range sessions {
-					expires := expiresIn(session.ExpiresAt, now)
-					if len(session.Apps) == 0 {
-						_, _ = fmt.Fprintf(table, "%s\t%s\t-\n", session.Name, expires)
-					}
-					for _, app := range session.Apps {
-						_, _ = fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", session.Name, expires, app.Name, appURL(session, app.Name),
-							appSource(app), accessSummary(app.Access), egressSummary(app), deniedEgress(session, app.Name))
-					}
-				}
-				return table.Flush()
+				return writeAppList(cmd.OutOrStdout(), sessions, config.clock().Now())
 			}),
 		withScope(&cobra.Command{Use: "get APP", Short: "Print an app's declaration as YAML", Args: cobra.ExactArgs(1),
 			Long:    "Print an app's declaration. " + everyDevelopmentSession,
@@ -240,6 +228,39 @@ func sessionApps(cmd *cobra.Command, config *commandConfig, scope configurationS
 	return manager, targets, nil
 }
 
+func writeAppList(out io.Writer, sessions []protocol.SessionResponse, now time.Time) error {
+	table := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	_, _ = fmt.Fprintln(table, "SESSION\tEXPIRES\tAPP\tURL\tSOURCE\tACCESS\tEGRESS\tRESTRICTED")
+	for _, session := range sessions {
+		expires := expiresIn(session.ExpiresAt, now)
+		if len(session.Apps) == 0 {
+			_, _ = fmt.Fprintf(table, "%s\t%s\t-\n", session.Name, expires)
+			continue
+		}
+		urls := make(map[string]string, len(session.Endpoints))
+		for _, endpoint := range session.Endpoints {
+			if _, exists := urls[endpoint.Name]; !exists {
+				urls[endpoint.Name] = endpoint.URL
+			}
+		}
+		restricted := make(map[string]protocol.Egress, len(session.DeniedEgress))
+		for _, denied := range session.DeniedEgress {
+			if _, exists := restricted[denied.App]; !exists {
+				restricted[denied.App] = denied.Egress
+			}
+		}
+		for _, app := range session.Apps {
+			url, exists := urls[app.Name]
+			if !exists {
+				url = "-"
+			}
+			_, _ = fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", session.Name, expires, app.Name, url,
+				appSource(app), accessSummary(app.Access), egressSummary(app), egressDestinations(restricted[app.Name]))
+		}
+	}
+	return table.Flush()
+}
+
 // expiresIn is how long a development session has left, at least a minute; production never expires.
 func expiresIn(expiresAt string, now time.Time) string {
 	expiry, err := time.Parse(time.RFC3339, expiresAt)
@@ -247,16 +268,6 @@ func expiresIn(expiresAt string, now time.Time) string {
 		return "-"
 	}
 	return strings.TrimSuffix(max(expiry.Sub(now), time.Minute).Round(time.Minute).String(), "0s")
-}
-
-// appURL is the app's MCP endpoint once the session serves it.
-func appURL(session protocol.SessionResponse, app string) string {
-	for _, endpoint := range session.Endpoints {
-		if endpoint.Name == app {
-			return endpoint.URL
-		}
-	}
-	return "-"
 }
 
 func appSource(app protocol.App) string {

@@ -457,9 +457,13 @@ func (d *devLoop) update(ctx context.Context, desired protocol.AppsRequest, remo
 }
 
 func removedApps(running, desired []protocol.App) []string {
+	kept := make(sets.Set[string], len(desired))
+	for _, app := range desired {
+		kept.Insert(app.Name)
+	}
 	var removed []string
 	for _, app := range running {
-		if !app.Inherited && !slices.ContainsFunc(desired, func(kept protocol.App) bool { return kept.Name == app.Name }) {
+		if !app.Inherited && !kept.Has(app.Name) {
 			removed = append(removed, app.Name)
 		}
 	}

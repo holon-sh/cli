@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/holon-sh/protocol"
+	"k8s.io/apimachinery/pkg/util/sets"
 )
 
 func replaceExecution(ctx context.Context, manager *Client, name string,
@@ -48,7 +49,8 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		if current.UID != "" && latest.UID != current.UID {
 			return protocol.SessionResponse{}, errors.New("execution identity changed")
 		}
-		if len(protocol.ChangedApps(namedApps(latest.Apps, named), desired.Apps)) == 0 {
+		latestNamed := namedApps(latest.Apps, named)
+		if len(protocol.ChangedApps(latestNamed, desired.Apps)) == 0 {
 			return retryOperation(ctx, manager, latest)
 		}
 		if !precondition {
@@ -57,7 +59,7 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		if baseline.Revision == "" {
 			return protocol.SessionResponse{}, errors.New("execution was created concurrently")
 		}
-		if concurrent := protocol.ChangedApps(namedApps(baseline.Apps, named), namedApps(latest.Apps, named)); len(concurrent) != 0 {
+		if concurrent := protocol.ChangedApps(namedApps(baseline.Apps, named), latestNamed); len(concurrent) != 0 {
 			return protocol.SessionResponse{}, errors.New("application " + concurrent[0] + " changed concurrently")
 		}
 		current = latest
@@ -66,5 +68,15 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 }
 
 func namedApps(apps []protocol.App, names []string) []protocol.App {
-	return slices.DeleteFunc(slices.Clone(apps), func(app protocol.App) bool { return !slices.Contains(names, app.Name) })
+	if apps == nil {
+		return nil
+	}
+	named := sets.New(names...)
+	selected := make([]protocol.App, 0, min(len(apps), len(named)))
+	for _, app := range apps {
+		if named.Has(app.Name) {
+			selected = append(selected, app)
+		}
+	}
+	return selected
 }
