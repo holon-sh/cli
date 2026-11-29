@@ -39,10 +39,23 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 					expires := expiresIn(session.ExpiresAt, now)
 					if len(session.Apps) == 0 {
 						_, _ = fmt.Fprintf(table, "%s\t%s\t-\n", session.Name, expires)
+						continue
+					}
+					urls := make(map[string]string, len(session.Endpoints))
+					for _, endpoint := range slices.Backward(session.Endpoints) {
+						urls[endpoint.Name] = endpoint.URL
+					}
+					restricted := make(map[string]protocol.Egress, len(session.DeniedEgress))
+					for _, denied := range slices.Backward(session.DeniedEgress) {
+						restricted[denied.App] = denied.Egress
 					}
 					for _, app := range session.Apps {
-						_, _ = fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", session.Name, expires, app.Name, appURL(session, app.Name),
-							appSource(app), accessSummary(app.Access), egressSummary(app), deniedEgress(session, app.Name))
+						url, exists := urls[app.Name]
+						if !exists {
+							url = "-"
+						}
+						_, _ = fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", session.Name, expires, app.Name, url,
+							appSource(app), accessSummary(app.Access), egressSummary(app), egressDestinations(restricted[app.Name]))
 					}
 				}
 				return table.Flush()
@@ -249,16 +262,6 @@ func expiresIn(expiresAt string, now time.Time) string {
 	return strings.TrimSuffix(max(expiry.Sub(now), time.Minute).Round(time.Minute).String(), "0s")
 }
 
-// appURL is the app's MCP endpoint once the session serves it.
-func appURL(session protocol.SessionResponse, app string) string {
-	for _, endpoint := range session.Endpoints {
-		if endpoint.Name == app {
-			return endpoint.URL
-		}
-	}
-	return "-"
-}
-
 func appSource(app protocol.App) string {
 	switch {
 	case app.Remote != nil:
@@ -273,11 +276,15 @@ func appSource(app protocol.App) string {
 }
 
 func accessSummary(access *protocol.AppAccess) string {
-	summary := accessRule(*access.Server)
+	var summary strings.Builder
+	summary.WriteString(accessRule(*access.Server))
 	for _, tool := range slices.Sorted(maps.Keys(access.Tools)) {
-		summary += ", " + tool + ": " + accessRule(access.Tools[tool])
+		summary.WriteString(", ")
+		summary.WriteString(tool)
+		summary.WriteString(": ")
+		summary.WriteString(accessRule(access.Tools[tool]))
 	}
-	return summary
+	return summary.String()
 }
 
 func accessRule(rule protocol.AccessRule) string {

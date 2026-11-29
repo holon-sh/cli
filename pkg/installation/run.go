@@ -1,6 +1,7 @@
 package installation
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"context"
@@ -194,7 +195,7 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 	}
 	request.Session, request.TTLSeconds = config.devSession, config.devTTLSeconds
 	if dev.session.Name != "" {
-		err = dev.update(ctx, request, removedApps(dev.session.Apps, request.Apps)...)
+		err = dev.update(ctx, request)
 	} else if err = manager.Call(ctx, protocol.DevHost, protocol.ToolCreateSession, request, &dev.session); err == nil {
 		dev.rollout = true
 		for _, app := range request.Apps {
@@ -239,11 +240,13 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 }
 
 func (m *Client) sessionRecordPath(manifest manifestSpec, selection []string) string {
-	key := m.client.baseURL + "\x00" + manifest.file
+	fields := make([]string, 0, 3+2*len(manifest.sources))
+	fields = append(fields, m.client.baseURL, manifest.file)
 	for _, app := range manifest.sources {
-		key += "\x00" + app.Name + "\x00" + app.Path
+		fields = append(fields, app.Name, app.Path)
 	}
-	key += "\x00" + strings.Join(selection, "\x00")
+	fields = append(fields, strings.Join(selection, "\x00"))
+	key := strings.Join(fields, "\x00")
 	return filepath.Join(filepath.Dir(m.statePath), digest.FromString(key).Encoded()+".dev-session")
 }
 
@@ -360,34 +363,62 @@ func runDeploy(ctx context.Context, selection []string, stdout io.Writer, config
 //
 // [git status porcelain v2]: https://git-scm.com/docs/git-status#_porcelain_format_version_2
 func sourceRevision(ctx context.Context, apps []manifestApp) (*protocol.Revision, error) {
-	var paths, checkouts []string
+	var checkout string
+	var paths []string
 	for _, app := range apps {
-		if app.Path != "" {
-			paths, checkouts = append(paths, app.Path), append(checkouts, typegen.CheckoutRoot(app.Path))
+		if app.Path == "" {
+			continue
 		}
+		root := typegen.CheckoutRoot(app.Path)
+		if root == "" || checkout != "" && root != checkout {
+			return nil, nil
+		}
+		checkout = root
+		paths = append(paths, app.Path)
 	}
-	slices.Sort(checkouts)
-	if checkouts = slices.Compact(checkouts); len(checkouts) != 1 || checkouts[0] == "" {
+	if checkout == "" {
 		return nil, nil
 	}
 	var stderr bytes.Buffer
-	command := exec.CommandContext(ctx, "git", slices.Concat([]string{"-C", checkouts[0], "status", "--porcelain=v2", "--branch", "--untracked-files=normal", "--"}, paths)...)
+	command := exec.CommandContext(ctx, "git", slices.Concat([]string{"-C", checkout, "status", "--porcelain=v2", "--branch", "--untracked-files=normal", "--"}, paths)...)
 	command.Stderr = &stderr
-	status, err := command.Output()
+	revision, err := gitStatusRevision(command)
 	if err != nil {
 		return nil, fmt.Errorf("git status: %w: %s", err, bytes.TrimSpace(stderr.Bytes()))
-	}
-	var revision protocol.Revision
-	for line := range strings.Lines(string(status)) {
-		if commit, ok := strings.CutPrefix(line, "# branch.oid "); ok {
-			revision.Commit = strings.TrimSpace(commit)
-		}
-		revision.Dirty = revision.Dirty || !strings.HasPrefix(line, "# ")
 	}
 	if revision.Commit == "(initial)" {
 		return nil, nil
 	}
 	return &revision, nil
+}
+
+func gitStatusRevision(command *exec.Cmd) (protocol.Revision, error) {
+	stdout, err := command.StdoutPipe()
+	if err != nil {
+		return protocol.Revision{}, err
+	}
+	if err := command.Start(); err != nil {
+		return protocol.Revision{}, err
+	}
+	status := bufio.NewReader(stdout)
+	var revision protocol.Revision
+	for err == nil {
+		var line []byte
+		line, err = status.ReadSlice('\n')
+		if commit, ok := bytes.CutPrefix(line, []byte("# branch.oid ")); ok {
+			revision.Commit = string(bytes.TrimSpace(commit))
+		}
+		revision.Dirty = revision.Dirty || len(line) != 0 && !bytes.HasPrefix(line, []byte("# "))
+		for err == bufio.ErrBufferFull {
+			_, err = status.ReadSlice('\n')
+		}
+	}
+	if err == io.EOF {
+		err = nil
+	} else {
+		_ = stdout.Close()
+	}
+	return revision, cmp.Or(command.Wait(), err)
 }
 
 func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.SessionResponse, output *progressOutput) (protocol.SessionResponse, error) {
@@ -507,23 +538,28 @@ func logTime(at time.Time) string {
 }
 
 func (w *resumingWriter) Write(p []byte) (int, error) {
-	w.partial = append(w.partial, p...)
-	end := bytes.LastIndexByte(w.partial, '\n') + 1
 	var kept []byte
-	for line := range bytes.Lines(w.partial[:end]) {
+	for line := range bytes.Lines(p) {
+		if line[len(line)-1] != '\n' {
+			w.partial = append(w.partial, line...)
+			break
+		}
+		if len(w.partial) > 0 {
+			line = append(w.partial, line...)
+			w.partial = line[:0]
+		}
 		token, _, _ := bytes.Cut(bytes.TrimSpace(line), []byte(" "))
 		if at, err := time.Parse(time.RFC3339Nano, string(token)); err == nil {
 			w.drop = !at.After(w.last)
 			if !w.drop {
 				w.last = at
+				line = bytes.Replace(line, token, []byte(logTime(at)), 1)
 			}
-			line = bytes.Replace(line, token, []byte(logTime(at)), 1)
 		}
 		if !w.drop {
 			kept = append(kept, line...)
 		}
 	}
-	w.partial = append(w.partial[:0], w.partial[end:]...)
 	if len(kept) > 0 {
 		if _, w.err = w.out.Write(kept); w.err != nil {
 			return 0, w.err

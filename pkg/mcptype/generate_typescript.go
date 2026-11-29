@@ -26,7 +26,7 @@ var runtimes = map[string]string{"node": quoted("holon-sh/runtime"), "browser": 
 
 func generateTypeScriptPackage(ctx context.Context, request generateRequest, catalogs map[string]catalog) (map[string]string, error) {
 	// Resources take names that tools left free, in the same declarations.
-	names := map[string]bool{}
+	names := newNameAllocator()
 	tools := generateTypeScript(catalogs, names, [4]string{"Inputs", "Outputs", "InputTypes", "OutputTypes"})
 	if request.OwnTools != nil {
 		tools += generateTypeScript(map[string]catalog{request.Own: request.own}, names, [4]string{"OwnInputs"})

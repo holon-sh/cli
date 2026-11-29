@@ -78,13 +78,15 @@ type preparedConsumer struct {
 // Prepared holds each consumer's generated clients and the documents they pin; preparation never
 // modifies consumers.
 type Prepared struct {
-	consumers []*preparedConsumer
-	documents map[string]*Document
+	consumers   []*preparedConsumer
+	firstByName map[string]*preparedConsumer
+	documents   map[string]*Document
 }
 
 type preparation struct {
 	*Prepared
-	paths map[string]*preparedSource
+	paths         map[string]*preparedSource
+	firstByOrigin map[string]*preparedConsumer
 	// fetched holds each registry and endpoint source's resolution, keyed by source.
 	fetched map[string]*fetch
 }
@@ -141,15 +143,6 @@ func (p *Prepared) Servers() map[string]*mcpregistry.Descriptor {
 // Documents returns the own and dependency documents by digest, preserving fetched bytes.
 func (p *Prepared) Documents() map[string]*Document { return maps.Clone(p.documents) }
 
-func (p *Prepared) consumer(name string) *preparedConsumer {
-	for _, c := range p.consumers {
-		if c.Name == name {
-			return c
-		}
-	}
-	return nil
-}
-
 func prepareSource(name string, path Path) (*preparedSource, error) {
 	origin, entry, language, err := serverEntry(path.Dir)
 	if err != nil {
@@ -181,7 +174,15 @@ func Prepare(ctx context.Context, consumers []Consumer, options Options) (*Prepa
 		return nil, err
 	}
 	defer os.RemoveAll(root)
-	p := &preparation{Prepared: &Prepared{documents: map[string]*Document{}}, paths: map[string]*preparedSource{}}
+	p := &preparation{
+		Prepared: &Prepared{
+			consumers:   make([]*preparedConsumer, 0, len(consumers)),
+			firstByName: make(map[string]*preparedConsumer, len(consumers)),
+			documents:   map[string]*Document{},
+		},
+		paths:         map[string]*preparedSource{},
+		firstByOrigin: map[string]*preparedConsumer{},
+	}
 	// Registry and endpoint sources are fetched while path sources are extracted, and stopped when
 	// preparation fails.
 	ctx, cancel := context.WithCancel(ctx)
@@ -192,6 +193,9 @@ func Prepare(ctx context.Context, consumers []Consumer, options Options) (*Prepa
 	for _, c := range consumers {
 		pc := &preparedConsumer{Consumer: c, packages: map[string]map[string][]byte{}}
 		p.consumers = append(p.consumers, pc)
+		if p.firstByName[c.Name] == nil {
+			p.firstByName[c.Name] = pc
+		}
 		for _, source := range append([]Source{{Server: c.Server}}, c.Sources...) {
 			path, _ := source.Server.(Path)
 			if _, done := p.paths[path.Dir]; path.Dir == "" || done {
@@ -204,6 +208,10 @@ func Prepare(ctx context.Context, consumers []Consumer, options Options) (*Prepa
 			}
 			p.paths[path.Dir] = s
 			paths = append(paths, s)
+		}
+		pc.server = p.paths[c.Server.Dir]
+		if server := pc.server; server != nil && p.firstByOrigin[server.origin] == nil {
+			p.firstByOrigin[server.origin] = pc
 		}
 	}
 	if err = extractSources(ctx, root, paths, o, true); err != nil {
@@ -222,10 +230,7 @@ func (p *preparation) resolve(ctx context.Context, source Source) (*Document, er
 	switch server := source.Server.(type) {
 	case Path:
 		dependency := p.paths[server.Dir]
-		for _, consumer := range p.consumers {
-			if consumer.Server.Dir == "" || p.paths[consumer.Server.Dir].origin != dependency.origin {
-				continue
-			}
+		if consumer := p.firstByOrigin[dependency.origin]; consumer != nil {
 			if err := p.prepareConsumer(ctx, consumer); err != nil {
 				return nil, err
 			}
@@ -253,12 +258,12 @@ func (p *preparation) prepareConsumer(ctx context.Context, c *preparedConsumer) 
 		return fmt.Errorf("contract dependency cycle at %s", c.Name)
 	}
 	identity := mcpcontract.Identity{Name: c.Name, Version: unversioned}
-	if c.Server.Dir != "" {
-		c.server = p.paths[c.Server.Dir]
+	var schema *mcpcontract.Contract
+	if c.server != nil {
 		if !lexicallyInside(c.server.origin, c.Dir) {
 			return fmt.Errorf("%s: own server %s is outside %s", c.Name, c.server.origin, c.Dir)
 		}
-		identity = c.server.metadata.Identity
+		identity, schema = c.server.metadata.Identity, c.server.metadata.Schema
 	} else if descriptor, err := readDescriptor(c.Dir); err != nil {
 		return err
 	} else if descriptor != nil {
@@ -268,10 +273,7 @@ func (p *preparation) prepareConsumer(ctx context.Context, c *preparedConsumer) 
 	} else if manifest.Name != "" {
 		identity = manifest
 	}
-	c.metadata = &mcpcontract.Metadata{Identity: identity, Requires: map[string]string{}}
-	if c.server != nil {
-		c.metadata.Schema = c.server.metadata.Schema
-	}
+	c.metadata = &mcpcontract.Metadata{Identity: identity, Schema: schema, Requires: map[string]string{}}
 	request := mcptype.GenerateRequest{Identity: identity, Requires: map[string]mcpcontract.Identity{}, Contracts: map[string]*mcpcontract.Contract{}, App: c.Name}
 	aliases := map[string]Server{}
 	for _, source := range c.Sources {
@@ -396,7 +398,7 @@ func (p *Prepared) Write(stdout io.Writer) error {
 // WriteClients writes a consumer's clients into dir, and nothing for an unknown one. It refuses to
 // overwrite files it did not generate.
 func (p *Prepared) WriteClients(consumer, dir string) error {
-	if c := p.consumer(consumer); c != nil {
+	if c := p.firstByName[consumer]; c != nil {
 		return c.write(dir)
 	}
 	return nil

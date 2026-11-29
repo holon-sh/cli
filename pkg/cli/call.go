@@ -222,10 +222,19 @@ func writeSection[T any](w io.Writer, title string, items []T, line func(T) (hea
 func signature(schema any) string {
 	object, _ := schema.(map[string]any)
 	properties, _ := object["properties"].(map[string]any)
+	if len(properties) == 0 {
+		return ""
+	}
 	required, _ := object["required"].([]any)
+	requiredNames := make(map[string]bool, min(len(properties), len(required)))
+	for _, entry := range required {
+		if name, ok := entry.(string); ok {
+			requiredNames[name] = true
+		}
+	}
 	var first, rest []string
 	for _, name := range slices.Sorted(maps.Keys(properties)) {
-		if slices.Contains(required, any(name)) {
+		if requiredNames[name] {
 			first = append(first, name)
 		} else {
 			rest = append(rest, name+"?")

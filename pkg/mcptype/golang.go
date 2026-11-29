@@ -3,7 +3,6 @@ package mcptype
 import (
 	"cmp"
 	"encoding/json"
-	"fmt"
 	"regexp"
 	"strings"
 )
@@ -24,15 +23,6 @@ func typeIdentifier(value string) string {
 		name = "X" + name
 	}
 	return cmp.Or(name, "Value")
-}
-
-func unique(names map[string]bool, preferred string) string {
-	name := preferred
-	for suffix := 2; names[name]; suffix++ {
-		name = fmt.Sprintf("%s%d", preferred, suffix)
-	}
-	names[name] = true
-	return name
 }
 
 // Arrays and objects have composite representations in Go and can keep their recursion.
@@ -119,7 +109,7 @@ func writeGo(out *strings.Builder, value typ) {
 }
 
 func writeGoStruct(out *strings.Builder, fields map[string]field) {
-	names := map[string]bool{}
+	names := newNameAllocator()
 	out.WriteString("struct {\n")
 	for _, name := range sortedKeys(fields) {
 		member := fields[name]
@@ -128,7 +118,7 @@ func writeGoStruct(out *strings.Builder, fields map[string]field) {
 			tagName += ",omitempty"
 		}
 		out.WriteByte('\t')
-		out.WriteString(unique(names, typeIdentifier(name)))
+		out.WriteString(names.unique(typeIdentifier(name)))
 		out.WriteByte(' ')
 		// A struct cannot contain a recursive type by value, since that type may contain the struct.
 		pointer := !member.required || member.value.kind == kindDeclared && member.value.ref.cyclic

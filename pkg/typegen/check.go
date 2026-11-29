@@ -72,7 +72,7 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 // type check against the dependencies installed in its image. It reports false for consumers without an
 // extracted server.
 func (p *Prepared) CheckEntry(consumer string) (entry, language string, ok bool) {
-	c := p.consumer(consumer)
+	c := p.firstByName[consumer]
 	if c == nil || c.server == nil || c.server.metadata.Schema == nil {
 		return "", "", false
 	}

@@ -20,6 +20,7 @@ import (
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/tonistiigi/fsutil"
 	fstypes "github.com/tonistiigi/fsutil/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/registry/remote"
 
@@ -91,13 +92,13 @@ func (d *devLoop) generate(ctx context.Context) error {
 	}
 	d.options.session = d.session.Name
 	for {
-		last := !slices.ContainsFunc(d.manifest.Apps, d.unsent)
 		served, err := d.served(ctx)
 		if err != nil {
 			return err
 		}
 		manifest := d.manifest
-		manifest.Apps = slices.DeleteFunc(slices.Clone(manifest.Apps), d.waiting)
+		apps, last := d.readyApps()
+		manifest.Apps = apps
 		prepared, cleanup, err := prepareManifestTypes(ctx, manifest, d.options, served)
 		if err != nil {
 			seeded := len(d.sent)
@@ -123,12 +124,25 @@ func (d *devLoop) generate(ctx context.Context) error {
 }
 
 func (d *devLoop) reload(ctx context.Context, apps []manifestApp) bool {
+	removed := sets.New[string]()
+	for _, app := range apps {
+		if app.Path != "" {
+			removed.Insert(app.Name)
+		}
+	}
+	if len(removed) == 0 {
+		return true
+	}
+	for _, current := range d.session.Apps {
+		removed.Delete(current.Name)
+	}
+
 	reloaded := true
 	for _, app := range apps {
 		if app.Path == "" {
 			continue
 		}
-		if err := d.reloadApp(ctx, app); err != nil {
+		if err := d.reloadApp(ctx, app, removed.Has(app.Name)); err != nil {
 			reason := err.Error()
 			if failure, ok := errors.AsType[*httpError](err); ok && failure.Message != "" {
 				reason = failure.Message
@@ -143,14 +157,20 @@ func (d *devLoop) reload(ctx context.Context, apps []manifestApp) bool {
 	return reloaded
 }
 
-func (d *devLoop) unsent(app manifestApp) bool {
-	return app.Path != "" && d.sent[app.Name] == ""
-}
-
-func (d *devLoop) waiting(app manifestApp) bool {
-	return slices.ContainsFunc(d.manifest.Apps, func(required manifestApp) bool {
-		return d.unsent(required) && slices.Contains(app.resolved.Requires, required.Name)
+func (d *devLoop) readyApps() ([]manifestApp, bool) {
+	pending := sets.New[string]()
+	for _, app := range d.manifest.Apps {
+		if app.Path != "" && d.sent[app.Name] == "" {
+			pending.Insert(app.Name)
+		}
+	}
+	if len(pending) == 0 {
+		return d.manifest.Apps, true
+	}
+	apps := slices.DeleteFunc(slices.Clone(d.manifest.Apps), func(app manifestApp) bool {
+		return pending.HasAny(app.resolved.Requires...)
 	})
+	return apps, false
 }
 
 func (d *devLoop) pack(ctx context.Context, app manifestApp) (packedSource, func(), error) {
@@ -168,9 +188,9 @@ func (d *devLoop) pack(ctx context.Context, app manifestApp) (packedSource, func
 	return packed, cleanup, err
 }
 
-func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
+func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, removed bool) error {
 	defer d.options.output.measure(app.Name, "reload")()
-	if !slices.ContainsFunc(d.session.Apps, func(current protocol.App) bool { return current.Name == app.Name }) {
+	if removed {
 		return errors.New("application removed from the session")
 	}
 	packed, cleanup, err := d.pack(ctx, app)
@@ -319,18 +339,44 @@ func overlayPlan(root, entry string, page bool) (runtimecontract.Plan, error) {
 		return runtimecontract.Plan{}, err
 	}
 	inputs := digest.SHA256.Digester()
+	var buffer [32 * 1024]byte
 	for _, name := range steps.Inputs {
-		data, err := fs.ReadFile(source, name)
-		if err != nil {
+		if err := hashOverlayInput(source, name, inputs.Hash(), buffer[:]); err != nil {
+			if pathErr, ok := err.(*fs.PathError); ok {
+				pathErr.Path = name
+				if pathErr.Op == "open" && pathErr.Err == fs.ErrInvalid {
+					pathErr.Op = "readfile"
+				}
+			}
 			return runtimecontract.Plan{}, err
 		}
-		_, _ = fmt.Fprintf(inputs.Hash(), "%s\x00%d\x00%s", name, len(data), data)
 	}
 	plan := runtimecontract.Plan{Install: runtimecontract.Install{Inputs: inputs.Digest().String(), Commands: steps.Install}, Start: slices.Concat(steps.Serve, []string{entry})}
 	if page {
 		plan.Prepare = steps.Build
 	}
 	return plan, nil
+}
+
+func hashOverlayInput(source fs.FS, name string, hash io.Writer, buffer []byte) error {
+	file, err := source.Open(name)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	// packSource finishes writing the private source snapshot before planning the overlay.
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	size := info.Size()
+	_, _ = fmt.Fprintf(hash, "%s\x00%d\x00", name, size)
+	n, err := io.CopyBuffer(hash, struct{ io.Reader }{file}, buffer)
+	if err == nil && n != size {
+		return &fs.PathError{Op: "read", Path: name, Err: fmt.Errorf("input size changed from %d to %d bytes", size, n)}
+	}
+	return err
 }
 
 func (p packedSource) publish(ctx context.Context, app, session string) error {
