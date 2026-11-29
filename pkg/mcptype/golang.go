@@ -26,15 +26,6 @@ func typeIdentifier(value string) string {
 	return cmp.Or(name, "Value")
 }
 
-func unique(names map[string]bool, preferred string) string {
-	name := preferred
-	for suffix := 2; names[name]; suffix++ {
-		name = fmt.Sprintf("%s%d", preferred, suffix)
-	}
-	names[name] = true
-	return name
-}
-
 // goRecursive reports whether a recursive type keeps its recursion in Go, which arrays and objects
 // do. The others are unions, intersections and tuples, which decode as raw JSON as usual.
 func goRecursive(value typ) bool {
@@ -90,7 +81,7 @@ func renderGo(value typ) string {
 		if value.extra.kind == extraOpen {
 			return "map[string]json.RawMessage"
 		}
-		names := map[string]bool{}
+		names := newNameAllocator()
 		var out strings.Builder
 		out.WriteString("struct {\n")
 		for _, name := range sortedKeys(value.fields) {
@@ -107,7 +98,7 @@ func renderGo(value typ) string {
 			if !member.required {
 				tagName += ",omitempty"
 			}
-			fmt.Fprintf(&out, "\t%s %s %s\n", unique(names, typeIdentifier(name)), rendered, quoted("json:"+quoted(tagName)))
+			fmt.Fprintf(&out, "\t%s %s %s\n", names.unique(typeIdentifier(name)), rendered, quoted("json:"+quoted(tagName)))
 		}
 		out.WriteString("}")
 		return out.String()
