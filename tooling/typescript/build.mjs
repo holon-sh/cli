@@ -1,8 +1,10 @@
 // Bundle the standalone extractor and check runner into the archive pkg/tooling embeds.
 // Type checking uses the consumer's installed compiler and standard declarations.
 // The output is byte-for-byte reproducible from package-lock.json.
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { zipSync } from "fflate";
@@ -32,14 +34,61 @@ for (const directory of [...packages].sort()) {
   notices.push(`${pkg.name ?? relative(root, directory)} ${pkg.version ?? ""}\n${licenses.sort().map(name => readFileSync(join(licenseDirectory, name), "utf8")).join("\n")}`);
 }
 
-const files = { "runner.mjs": outputFiles[0].contents, "check.mjs": readFileSync(join(root, "check.mjs")), "THIRD-PARTY-NOTICES.txt": Buffer.from(notices.join("\n\n")) };
+const files = [
+  ["runner.mjs", outputFiles[0].contents],
+  ["check.mjs", join(root, "check.mjs")],
+  ["THIRD-PARTY-NOTICES.txt", Buffer.from(notices.join("\n\n"))],
+];
 for (const directory of vendored) {
   for (const file of readdirSync(directory, { recursive: true })) {
-    if (/(^|\/)(package\.json|[^/]*\.m?js|licen[sc]e[^/]*)$/i.test(file) && !file.startsWith("src/")) files[`vendor/${relative(root, directory)}/${file}`] = readFileSync(join(directory, file));
+    if (/(^|\/)(package\.json|[^/]*\.m?js|licen[sc]e[^/]*)$/i.test(file) && !file.startsWith("src/")) files.push([`vendor/${relative(root, directory)}/${file}`, join(directory, file)]);
   }
 }
-const bytes = zipSync(Object.fromEntries(Object.entries(files).sort(([a], [b]) => a.localeCompare(b)).map(([name, data]) => [name, [new Uint8Array(data), { mtime: new Date(1980, 0, 1) }]])), { level: 9 });
-mkdirSync(destination, { recursive: true });
+files.sort(([a], [b]) => a.localeCompare(b));
+
+function writeArchive(fd, files) {
+  const mtime = new Date(1980, 0, 1);
+  const directory = [];
+  let offset = 0;
+  for (const [name, source] of files) {
+    const data = typeof source === "string" ? readFileSync(source) : source;
+    const zip = zipSync({ [name]: [data, { mtime }] }, { level: 9 });
+    const entry = Buffer.from(zip.buffer, zip.byteOffset, zip.byteLength);
+
+    // A one-file ZIP ends with a central directory record and a 22-byte footer.
+    // Copy the record so the compressed entry can be released after writing it.
+    const footerStart = entry.length - 22;
+    const directoryStart = entry.readUInt32LE(footerStart + 16);
+    const record = Buffer.from(entry.subarray(directoryStart, footerStart));
+    record.writeUInt32LE(offset, 42); // Offset of the local file header.
+    directory.push(record);
+    writeFileSync(fd, entry.subarray(0, directoryStart));
+    offset += directoryStart;
+  }
+  const records = Buffer.concat(directory);
+  const footer = Buffer.alloc(22);
+  footer.writeUInt32LE(0x06054b50, 0); // End of central directory signature.
+  footer.writeUInt16LE(files.length, 8);
+  footer.writeUInt16LE(files.length, 10);
+  footer.writeUInt32LE(records.length, 12);
+  footer.writeUInt32LE(offset, 16);
+  writeFileSync(fd, records);
+  writeFileSync(fd, footer);
+}
+
 const archive = join(destination, "cli-tooling-ts.zip");
-writeFileSync(archive, bytes);
+const temporary = mkdtempSync(join(tmpdir(), "holon-tooling-"));
+try {
+  const pending = join(temporary, "archive.zip");
+  const fd = openSync(pending, "w");
+  try {
+    writeArchive(fd, files);
+  } finally {
+    closeSync(fd);
+  }
+  mkdirSync(destination, { recursive: true });
+  await pipeline(createReadStream(pending), createWriteStream(archive));
+} finally {
+  rmSync(temporary, { recursive: true, force: true });
+}
 console.log(relative(process.cwd(), archive));
