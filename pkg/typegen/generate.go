@@ -209,7 +209,8 @@ func Prepare(ctx context.Context, consumers []Consumer, options Options) (*Prepa
 			p.paths[path.Dir] = s
 			paths = append(paths, s)
 		}
-		if server := p.paths[c.Server.Dir]; server != nil && p.firstByOrigin[server.origin] == nil {
+		pc.server = p.paths[c.Server.Dir]
+		if server := pc.server; server != nil && p.firstByOrigin[server.origin] == nil {
 			p.firstByOrigin[server.origin] = pc
 		}
 	}
@@ -257,12 +258,12 @@ func (p *preparation) prepareConsumer(ctx context.Context, c *preparedConsumer) 
 		return fmt.Errorf("contract dependency cycle at %s", c.Name)
 	}
 	identity := mcpcontract.Identity{Name: c.Name, Version: unversioned}
-	if c.Server.Dir != "" {
-		c.server = p.paths[c.Server.Dir]
+	var schema *mcpcontract.Contract
+	if c.server != nil {
 		if !lexicallyInside(c.server.origin, c.Dir) {
 			return fmt.Errorf("%s: own server %s is outside %s", c.Name, c.server.origin, c.Dir)
 		}
-		identity = c.server.metadata.Identity
+		identity, schema = c.server.metadata.Identity, c.server.metadata.Schema
 	} else if descriptor, err := readDescriptor(c.Dir); err != nil {
 		return err
 	} else if descriptor != nil {
@@ -272,10 +273,7 @@ func (p *preparation) prepareConsumer(ctx context.Context, c *preparedConsumer) 
 	} else if manifest.Name != "" {
 		identity = manifest
 	}
-	c.metadata = &mcpcontract.Metadata{Identity: identity, Requires: map[string]string{}}
-	if c.server != nil {
-		c.metadata.Schema = c.server.metadata.Schema
-	}
+	c.metadata = &mcpcontract.Metadata{Identity: identity, Schema: schema, Requires: map[string]string{}}
 	request := mcptype.GenerateRequest{Identity: identity, Requires: map[string]mcpcontract.Identity{}, Contracts: map[string]*mcpcontract.Contract{}, App: c.Name}
 	aliases := map[string]Server{}
 	for _, source := range c.Sources {
