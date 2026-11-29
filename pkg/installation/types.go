@@ -25,7 +25,6 @@ type preparedTypes struct {
 	root        string
 	fingerprint string
 	metadata    *typegen.Metadata
-	documents   map[string]*typegen.Document
 	unserved    bool
 }
 
@@ -179,7 +178,6 @@ func prepareManifestTypes(
 		return manifestSpec{}, nil, err
 	}
 	metadata := prepared.Metadata()
-	documents := prepared.Documents()
 	servers := prepared.Servers()
 	for name, server := range byApp {
 		if document, ok := server.(*typegen.Document); ok {
@@ -189,7 +187,6 @@ func prepareManifestTypes(
 	for _, app := range pathApps {
 		p := app.resolved.types
 		p.prepared = prepared
-		p.documents = documents
 		p.metadata = metadata[app.Name]
 		app.resolved.descriptor = cmp.Or(app.resolved.descriptor, servers[app.Name])
 		if d := app.resolved.descriptor; d != nil && p.metadata == nil {
