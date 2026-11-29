@@ -51,10 +51,11 @@ func SelectPackage(d *Descriptor, selection protocol.PackageSelection) (Package,
 			remotes = append(remotes, remote.URL)
 		}
 	}
+	message := "server publishes no matching OCI, npm or PyPI package"
 	if len(remotes) != 0 {
-		return Package{}, fmt.Errorf("server publishes no matching OCI, npm or PyPI package; for its remote endpoint, declare the app with remote.url %s", strings.Join(remotes, " or "))
+		message = message + "; for its remote endpoint, declare the app with remote.url " + strings.Join(remotes, " or ")
 	}
-	return Package{}, errors.New("server publishes no matching OCI, npm or PyPI package")
+	return Package{}, errors.New(message)
 }
 
 func (p Package) environmentInputs() (map[string]protocol.Input, map[string]string, error) {
