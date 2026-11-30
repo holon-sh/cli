@@ -90,9 +90,6 @@ export function createSandbox(root, vendor) {
     throw new MissingPackage(`Cannot find package ${name} imported from ${referrer}; install the application's dependencies or commit holon-contract.json`, { cause: name });
   }
 
-  // A server that calls other servers imports the clients holon generates into its project, which a
-  // snapshot leaves out and a first generation has not written. Like Python's holon.apps, they are then
-  // a module with no clients.
   function emptyClients(target) {
     if (!/[\\/]generated[\\/]holon-sh[\\/]index\.mjs$/.test(target) || target.split(sep).includes("node_modules")) return;
     generated.add(target);
