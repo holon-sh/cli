@@ -232,11 +232,7 @@ func (p Project) render() (map[string][]byte, error) {
 	data := struct{ App, Name, Key string }{AppName(p.Dir), p.Name, typegen.ServerKey(p.Name)}
 	files := map[string][]byte{}
 	for relative, name := range sources {
-		source, err := templates.ReadFile(name)
-		if err != nil {
-			return nil, err
-		}
-		parsed, err := template.New(name).Parse(string(source))
+		parsed, err := template.ParseFS(templates, name)
 		if err != nil {
 			return nil, err
 		}
