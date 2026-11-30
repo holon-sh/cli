@@ -127,11 +127,11 @@ func install(ctx context.Context, base, version, path string) error {
 	}
 	defer os.Remove(download.Name())
 	defer download.Close()
-	sum := sha256.New()
-	if err := clientutil.Download(ctx, client, base+"/v"+version+"/"+archive, maxBytes, io.MultiWriter(download, sum)); err != nil {
+	hash := sha256.New()
+	if err := clientutil.Download(ctx, client, base+"/v"+version+"/"+archive, maxBytes, io.MultiWriter(download, hash)); err != nil {
 		return err
 	}
-	if !slices.Contains(strings.Split(string(sums), "\n"), hex.EncodeToString(sum.Sum(nil))+"  "+archive) {
+	if !slices.Contains(strings.Split(string(sums), "\n"), hex.EncodeToString(hash.Sum(nil))+"  "+archive) {
 		return fmt.Errorf("%s does not match its SHA256SUMS entry", archive)
 	}
 	if _, err := download.Seek(0, io.SeekStart); err != nil {

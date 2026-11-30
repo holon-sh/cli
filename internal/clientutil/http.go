@@ -2,7 +2,6 @@ package clientutil
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -41,8 +40,8 @@ func Download(ctx context.Context, client *http.Client, location string, limit i
 	if response.StatusCode != http.StatusOK {
 		return fmt.Errorf("GET %s: HTTP %d", location, response.StatusCode)
 	}
-	if copied, err := io.Copy(destination, io.LimitReader(response.Body, limit+1)); err != nil || copied > limit {
-		return fmt.Errorf("GET %s: %w", location, cmp.Or(err, ErrContentTooLarge))
+	if err := CopyLimited(destination, response.Body, limit); err != nil {
+		return fmt.Errorf("GET %s: %w", location, err)
 	}
 	return nil
 }
