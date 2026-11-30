@@ -3,6 +3,7 @@ package typegen
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/holon-sh/protocol"
@@ -45,6 +46,31 @@ func TestCheck(t *testing.T) {
 			}
 			if message != test.err || !reflect.DeepEqual(findings, test.findings) {
 				t.Fatalf("Check = %v, %v; want %v, %q", findings, err, test.findings, test.err)
+			}
+		})
+	}
+}
+
+func TestDecodeRefusesExactlyTheNamesProtocolRefuses(t *testing.T) {
+	for _, test := range []struct{ name, token string }{
+		{"empty", `""`},
+		{"1024 bytes", `"` + strings.Repeat("a", 1024) + `"`},
+		{"1025 bytes in 1024 characters", `"` + strings.Repeat("a", 1023) + `é"`},
+		{"NUL", `"a\u0000b"`},
+		{"CR", `"a\rb"`},
+		{"LF", `"a\nb"`},
+		{"tab", `"a\tb"`},
+		{"line separator", `"a\u2028b"`},
+		{"invalid UTF-8 in the page", "\"a\xffb\""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var name string
+			if err := json.Unmarshal([]byte(test.token), &name); err != nil {
+				t.Fatal(err)
+			}
+			_, err := ListedTools{}.Decode([]json.RawMessage{json.RawMessage(`{"name":` + test.token + `,"inputSchema":{"type":"object"}}`)})
+			if valid := protocol.ValidMCPName(name); (err == nil) != valid {
+				t.Fatalf("Decode = %v; protocol.ValidMCPName = %t", err, valid)
 			}
 		})
 	}
