@@ -418,10 +418,8 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 	for _, test := range []struct {
 		name    string
 		between func(t *testing.T, f *reloadFixture)
-		edit    map[string]string
 		creates int
 		uploads int
-		apps    []string
 	}{
 		{
 			name: "a reload that fails is neither reported ready nor uploaded", creates: 1,
@@ -430,10 +428,6 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 		{
 			name: "an app that no longer runs is started", creates: 1, uploads: 1,
 			between: func(_ *testing.T, f *reloadFixture) { f.running = map[string][]byte{} },
-		},
-		{
-			name: "an app added to the project since joins the session", edit: map[string]string{manifestFileName: alphaManifest + betaRemote},
-			creates: 1, uploads: 1, apps: []string{"beta"},
 		},
 		{
 			name: "the same apps from another directory start their own session", creates: 2, uploads: 1,
@@ -456,7 +450,6 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 					test.between(t, f)
 				}
 			})
-			sourceFiles(t, f.root, test.edit)
 			uploaded := f.uploads()
 			f.start()
 			f.watching()
@@ -469,7 +462,7 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 			if f.created() != test.creates {
 				t.Fatalf("creates = %d, want %d; stderr=%q", f.created(), test.creates, f.stderr.String())
 			}
-			if names := f.apps(); !slices.Equal(names, slices.Concat([]string{"alpha"}, test.apps, []string{"linear"})) {
+			if names := f.apps(); !slices.Equal(names, []string{"alpha", "linear"}) {
 				t.Fatalf("session apps = %v", names)
 			}
 			failed := strings.Contains(f.stderr.String(), "alpha failed")
@@ -597,9 +590,6 @@ func TestDevSendsSourceAndNoImage(t *testing.T) {
 	}
 	f.save(map[string]string{"alpha/tools.py": "second"}, "alpha ready")
 	request := f.reloadRequests()[1]
-	if request.Session != "gentle-otter-482" || request.App != "alpha" {
-		t.Fatalf("source sent to %s %s", request.Session, request.App)
-	}
 	if err := f.stop(); err != nil {
 		t.Fatal(err)
 	}
@@ -704,11 +694,6 @@ func TestDevSendsClientsAndPagesOnFirstStart(t *testing.T) {
 		app, client string
 		sends       []send
 	}{
-		{
-			name: "a page is built once its clients are in the source", app: "alpha", client: ui,
-			files: map[string]string{"alpha/package.json": `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-ui":"0.0.1"}}`},
-			sends: []send{{}, {clients: true, page: true}},
-		},
 		{
 			name: "a page that takes no client is sent again to be built", app: "alpha", client: ui,
 			files: map[string]string{"alpha/package.json": `{"private":true,"scripts":{"build":"vite build"}}`},

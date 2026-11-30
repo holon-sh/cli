@@ -46,16 +46,6 @@ func prepareManifestTypes(
 ) (_ manifestSpec, _ func(), err error) {
 	finish := options.output.measure("apps", "prepare contracts")
 	defer finish()
-	parent, err := os.MkdirTemp("", "holon-types-")
-	if err != nil {
-		return manifestSpec{}, nil, err
-	}
-	remove := func() { _ = os.RemoveAll(parent) }
-	defer func() {
-		if err != nil {
-			remove()
-		}
-	}()
 	manifest.Apps = slices.Clone(manifest.Apps)
 	byApp := map[string]typegen.Server{}
 	var consumers []typegen.Consumer
@@ -69,16 +59,13 @@ func prepareManifestTypes(
 	for i := range manifest.Apps {
 		app := &manifest.Apps[i]
 		if app.Path != "" {
-			if clientutil.PathInside(parent, app.Path) {
-				return manifestSpec{}, nil, fmt.Errorf("%s: build metadata must be outside application source", app.Name)
-			}
 			answer, ok := served[app.Name]
 			if ok {
 				if err := checkAccess(answer, app.resolved.Access); err != nil {
 					return manifestSpec{}, nil, fmt.Errorf("%s: %w", app.Name, err)
 				}
 			}
-			p := &preparedTypes{root: filepath.Join(parent, "sources", app.Name), unserved: served != nil && !ok}
+			p := &preparedTypes{unserved: served != nil && !ok}
 			app.resolved.types = p
 			consumer, err := typegen.AppConsumer(app.Name, app.Path)
 			if err == nil && consumer != nil && !slices.Contains([]string{"", app.Path}, consumer.Server.Dir) {
@@ -107,14 +94,31 @@ func prepareManifestTypes(
 			return manifestSpec{}, nil, err
 		}
 	}
-	for _, app := range pathApps {
-		p := app.resolved.types
-		if p.fingerprint, err = snapshotSource(*app, p.root); err != nil {
+	remove := func() {}
+	if served == nil {
+		var parent string
+		if parent, err = os.MkdirTemp("", "holon-types-"); err != nil {
 			return manifestSpec{}, nil, err
 		}
-	}
-	if options.host == protocol.DevHost && served == nil {
-		return manifest, remove, nil
+		remove = func() { _ = os.RemoveAll(parent) }
+		defer func() {
+			if err != nil {
+				remove()
+			}
+		}()
+		for _, app := range pathApps {
+			if clientutil.PathInside(parent, app.Path) {
+				return manifestSpec{}, nil, fmt.Errorf("%s: build metadata must be outside application source", app.Name)
+			}
+			p := app.resolved.types
+			p.root = filepath.Join(parent, "sources", app.Name)
+			if p.fingerprint, err = snapshotSource(*app, p.root); err != nil {
+				return manifestSpec{}, nil, err
+			}
+		}
+		if options.host == protocol.DevHost {
+			return manifest, remove, nil
+		}
 	}
 	var started []protocol.App
 	needed := maps.Clone(typed)

@@ -99,7 +99,7 @@ func (d *devLoop) generate(ctx context.Context) error {
 		manifest := d.manifest
 		apps, last := d.readyApps()
 		manifest.Apps = apps
-		prepared, cleanup, err := prepareManifestTypes(ctx, manifest, d.options, served)
+		prepared, _, err := prepareManifestTypes(ctx, manifest, d.options, served)
 		if err != nil {
 			seeded := len(d.sent)
 			maps.DeleteFunc(d.sent, func(_, sent string) bool { return sent == "" })
@@ -108,7 +108,6 @@ func (d *devLoop) generate(ctx context.Context) error {
 			}
 			return err
 		}
-		cleanup()
 		for _, app := range prepared.Apps {
 			if p := app.resolved.types; p != nil {
 				d.accepted[app.Name] = p
