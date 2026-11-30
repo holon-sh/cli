@@ -199,8 +199,7 @@ type schemaReference struct {
 
 	declared         *declaration
 	value            typ
-	expanded         bool
-	span             int // Number of parse levels in the expanded value.
+	span             int // Number of parse levels in the expanded value, or zero.
 	index, low, mark int
 }
 
@@ -232,7 +231,6 @@ func (p *parser) reference(name string, depth int) (typ, error) {
 	if ref.state == referenceExpanding && ref.declared == nil {
 		ref.declared = &declaration{cyclic: true}
 		ref.value = typ{kind: kindDeclared, ref: ref.declared, key: &typeKey{unkeyed: []*schemaReference{ref}, recursive: true}}
-		p.waiting = append(p.waiting, ref.value)
 	}
 	if ref.declared != nil {
 		return ref.value, nil
@@ -243,7 +241,7 @@ func (p *parser) reference(name string, depth int) (typ, error) {
 	if ref.state == referenceSelfDefined {
 		return typ{kind: kindUnknown}, nil
 	}
-	if ref.expanded {
+	if ref.span > 0 {
 		peak := depth + ref.span - 1
 		if peak > schemaDepthLimit {
 			return typ{}, errTooDeep
@@ -260,8 +258,8 @@ func (p *parser) reference(name string, depth int) (typ, error) {
 	outerDepth := p.deepest
 	p.deepest = depth
 	value, err := p.parse(ref.target, depth)
-	ref.span = p.deepest - depth + 1
-	p.deepest = max(outerDepth, p.deepest)
+	peak := p.deepest
+	p.deepest = max(outerDepth, peak)
 	ref.state = state
 	if err != nil {
 		return typ{}, err
@@ -275,7 +273,7 @@ func (p *parser) reference(name string, depth int) (typ, error) {
 		p.settle(ref)
 		return ref.value, nil
 	}
-	ref.value, ref.expanded = value, true
+	ref.value, ref.span = value, peak-depth+1
 	return value, nil
 }
 
@@ -286,12 +284,16 @@ func (p *parser) settle(ref *schemaReference) {
 	if ref.low < ref.index {
 		return
 	}
-	_, members := declarationKey(ref)
-	for _, member := range members {
-		member.declared.key, _ = declarationKey(member)
+	key, members := declarationKey(ref)
+	for i, member := range members {
+		if i > 0 {
+			key, _ = declarationKey(member)
+		}
+		member.declared.key = key
+		*member.value.key = typeKey{digest: key, recursive: true}
 	}
 	for _, value := range p.waiting[ref.mark:] {
-		*value.key = *p.keyOf(value)
+		*value.key = *keyOf(value)
 	}
 	p.waiting = p.waiting[:ref.mark]
 }
@@ -316,10 +318,7 @@ func declarationKey(root *schemaReference) (string, []*schemaReference) {
 	return hashKey(encoding), members
 }
 
-func (p *parser) keyOf(value typ) *typeKey {
-	if value.kind == kindDeclared {
-		return &typeKey{digest: value.ref.key, recursive: true}
-	}
+func keyOf(value typ) *typeKey {
 	key := &typeKey{}
 	encoding := []byte{byte(value.kind)}
 	member := func(member typ) {
@@ -346,9 +345,10 @@ func (p *parser) keyOf(value typ) *typeKey {
 	}
 	encoding = binary.AppendUvarint(encoding, uint64(len(value.fields)))
 	for _, name := range sortedKeys(value.fields) {
+		field := value.fields[name]
 		encoding = appendString(encoding, name)
-		encoding = strconv.AppendBool(encoding, value.fields[name].required)
-		member(value.fields[name].value)
+		encoding = strconv.AppendBool(encoding, field.required)
+		member(field.value)
 	}
 	encoding = append(encoding, byte(value.extra.kind))
 	if value.extra.value != nil {
@@ -485,7 +485,7 @@ func (p *parser) parse(schema Value, depth int) (typ, error) {
 	if err != nil || value.key != nil {
 		return value, err
 	}
-	value.key = p.keyOf(value)
+	value.key = keyOf(value)
 	if len(value.key.unkeyed) > 0 {
 		p.waiting = append(p.waiting, value)
 	}
@@ -533,7 +533,7 @@ func (p *parser) build(schema Value, depth int) (typ, error) {
 		types := make([]typ, len(values))
 		for i, value := range values {
 			types[i] = typ{kind: kindLiteral, literal: value}
-			types[i].key = p.keyOf(types[i])
+			types[i].key = keyOf(types[i])
 		}
 		return typ{kind: kindUnion, items: types}, nil
 	}

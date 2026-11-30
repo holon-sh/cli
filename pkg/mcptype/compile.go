@@ -230,9 +230,6 @@ func (s *sharing) reference(shared *sharedType) typ {
 }
 
 func key(value typ) string {
-	if value.kind == kindDeclared {
-		return value.ref.key
-	}
 	return value.definition + value.key.digest
 }
 
