@@ -14,6 +14,7 @@ import (
 	"sync"
 
 	"github.com/holon-sh/cli/pkg/typegen"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/spf13/cobra"
 )
@@ -157,7 +158,12 @@ func listCatalog(ctx context.Context, session *mcp.ClientSession) (*catalog, err
 	}
 	if capabilities.Resources != nil {
 		group.Go(func() { c.Resources, errs[2] = collect(session.Resources(ctx, nil)) })
-		group.Go(func() { c.ResourceTemplates, errs[3] = collect(session.ResourceTemplates(ctx, nil)) })
+		group.Go(func() {
+			c.ResourceTemplates, errs[3] = collect(session.ResourceTemplates(ctx, nil))
+			if len(c.ResourceTemplates) == 0 && errors.Is(errs[3], &jsonrpc.Error{Code: jsonrpc.CodeMethodNotFound}) {
+				errs[3] = nil
+			}
+		})
 	}
 	group.Wait()
 	return c, errors.Join(errs...)
@@ -167,7 +173,7 @@ func collect[T any](items iter.Seq2[T, error]) ([]T, error) {
 	all := []T{}
 	for item, err := range items {
 		if err != nil {
-			return nil, err
+			return all, err
 		}
 		all = append(all, item)
 	}
