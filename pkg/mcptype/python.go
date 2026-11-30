@@ -203,7 +203,10 @@ func (e *pythonEmitter) render(value typ, name string) string {
 				combined[member.name] = member
 			}
 		}
-		fields := slices.SortedFunc(maps.Values(combined), byName)
+		fields := make([]field, 0, len(combined))
+		for _, key := range sortedKeys(combined) {
+			fields = append(fields, combined[key])
+		}
 		return e.render(objectType(fields, extra{kind: extraImplicit}), name)
 	case kindObject:
 		if !pythonTypedDict(value) {
@@ -266,9 +269,9 @@ func (e *pythonEmitter) tool(clients *[]string, prefix string, signatures []stri
 	return fmt.Sprintf("    %s: %s", method, protocol)
 }
 
-// generatePython writes the typing-only module body: shapes, export classes, protocols and _Clients.
-func generatePython(contracts, events map[string]catalog, own string, ownTools catalog) (string, string) {
+func generatePython(contracts, events map[string]catalog, own string, ownTools catalog) (string, string, map[string]map[string]string) {
 	emitter := &pythonEmitter{names: newNameAllocator("Inputs", "Outputs", "InputTypes", "OutputTypes", "ToolCall"), emitted: map[*declaration]bool{}}
+	renamed := map[string]map[string]string{}
 	var clients []string
 	exportNames := []string{"Inputs", "Outputs", "InputTypes", "OutputTypes"}
 	exports := make([][]string, 4)
@@ -317,6 +320,10 @@ func generatePython(contracts, events map[string]catalog, own string, ownTools c
 				}
 				appExports[i+2] = append(appExports[i+2], pythonBlock(fmt.Sprintf("        class %s:", method), types, "            "))
 			}
+		}
+		maps.DeleteFunc(toolMethods, func(tool, method string) bool { return tool == method })
+		if len(toolMethods) > 0 {
+			renamed[binding] = toolMethods
 		}
 		eventsName := emitter.names.unique(typeIdentifier(binding) + "Events")
 		extName := emitter.names.unique(typeIdentifier(binding) + "Ext")
@@ -398,11 +405,11 @@ func generatePython(contracts, events map[string]catalog, own string, ownTools c
 	fields = append(fields, pythonOverloaded(indices)...)
 	sections = append(sections, pythonBlock("class _Clients(_typing.Protocol):", fields, "    "))
 	if own == "" {
-		return strings.Join(sections, "\n\n") + "\n", ""
+		return strings.Join(sections, "\n\n") + "\n", "", renamed
 	}
 	imports = pythonOwnHeader
 	if ownEmitter.files {
 		imports += "\nfrom holon.ext.files import File as _File"
 	}
-	return strings.Join(sections, "\n\n") + "\n", strings.Join(slices.Concat([]string{imports}, ownEmitter.shapes, owned), "\n\n") + "\n"
+	return strings.Join(sections, "\n\n") + "\n", strings.Join(slices.Concat([]string{imports}, ownEmitter.shapes, owned), "\n\n") + "\n", renamed
 }

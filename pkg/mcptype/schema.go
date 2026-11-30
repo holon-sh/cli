@@ -156,8 +156,6 @@ func parseShape(ctx context.Context, schema Object, files bool) (shape, error) {
 	return result, nil
 }
 
-func byName(a, b field) int { return strings.Compare(a.name, b.name) }
-
 var escapePointerToken = strings.NewReplacer("~", "~0", "/", "~1")
 
 const schemaDepthLimit = 128
@@ -478,19 +476,22 @@ func (p *parser) parse(schema Value, depth int) (typ, error) {
 	_, hasProperties := object["properties"]
 	if kind == "object" || !isString && hasProperties {
 		properties, _ := object["properties"].(Object)
+		keys := sortedKeys(properties)
 		fields := make([]field, 0, len(properties))
-		for _, key := range sortedKeys(properties) {
+		for _, key := range keys {
 			value, err := p.parse(properties[key], depth+1)
 			if err != nil {
 				return typ{}, err
 			}
 			fields = append(fields, field{name: key, value: value})
 		}
-		required, _ := object["required"].([]Value)
-		for _, entry := range required {
-			if name, ok := entry.(string); ok {
-				if i, exists := slices.BinarySearchFunc(fields, field{name: name}, byName); exists {
-					fields[i].required = true
+		if len(fields) > 0 {
+			required, _ := object["required"].([]Value)
+			for _, entry := range required {
+				if name, ok := entry.(string); ok {
+					if i, exists := slices.BinarySearch(keys, name); exists {
+						fields[i].required = true
+					}
 				}
 			}
 		}
