@@ -275,6 +275,7 @@ func (p *parser) reference(name string, depth int) (typ, error) {
 	if declared := ref.declared; declared != nil {
 		declared.definition, value.definition = value.definition, ""
 		declared.value = value
+		p.deepest = outerDepth
 		p.settle(ref)
 		return ref.value, nil
 	}

@@ -119,8 +119,8 @@ func TestGenerateRejectsInvalidRequests(t *testing.T) {
 }
 
 // Forty definitions that each refer twice to the next, the last back to the first and to a tree,
-// generate as quickly as their size allows.
-func TestSchemasGenerateInLinearTime(t *testing.T) {
+// generate as quickly as their size allows, and a recursive type named deep down need not fit there.
+func TestSchemasWithinTheLimitsGenerate(t *testing.T) {
 	definitions := []string{`"Tree": {"type": "object", "properties": {"children": {"type": "array", "items": {"$ref": "#/$defs/Tree"}}}}`}
 	for i := range 40 {
 		next := fmt.Sprintf(`{"$ref": "#/$defs/L%d"}`, i+1)
@@ -130,8 +130,16 @@ func TestSchemasGenerateInLinearTime(t *testing.T) {
 		}
 		definitions = append(definitions, fmt.Sprintf(`"L%d": {"type": "object", "properties": {"child": %s, "other": %s}}`, i, next, other))
 	}
-	schema := `{"type": "object", "properties": {"root": {"$ref": "#/$defs/L0"}}, "$defs": {` + strings.Join(definitions, ", ") + `}}`
-	if _, err := (generationCase{input: `{"target": "node", "identity": {"name": "a", "version": "1"}, "app": "a", "contracts": {"x": {"tools": [{"name": "t", "inputSchema": ` + schema + `}]}}}`}).run(t); err != nil {
-		t.Fatal(err)
+	chain := `{"type": "object", "properties": {"root": {"$ref": "#/$defs/L0"}}, "$defs": {` + strings.Join(definitions, ", ") + `}}`
+	arrays := func(depth int, items string) string {
+		return strings.Repeat(`{"type": "array", "items": `, depth) + items + strings.Repeat(`}`, depth)
+	}
+	deep := `{"type": "object", "properties": {"a": {"$ref": "#/$defs/Bridge"}, "z": ` + arrays(64, `{"$ref": "#/$defs/Bridge"}`) + `}, "$defs": {
+		"Bridge": {"type": "object", "properties": {"node": {"$ref": "#/$defs/Node"}}},
+		"Node": {"type": "object", "properties": {"next": ` + arrays(64, `{"$ref": "#/$defs/Node"}`) + `}}}}`
+	for _, schema := range []string{chain, deep} {
+		if _, err := (generationCase{input: `{"target": "node", "identity": {"name": "a", "version": "1"}, "app": "a", "contracts": {"x": {"tools": [{"name": "t", "inputSchema": ` + schema + `}]}}}`}).run(t); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
