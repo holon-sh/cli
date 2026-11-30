@@ -3,6 +3,8 @@ package mcptype
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -52,8 +54,8 @@ type declaration struct {
 	cyclic bool
 	// definition is the name of the definition or title it is declared from, if any.
 	definition string
-	// Once shared, label names the type by its contents within its binding's inputs or outputs, and
-	// key spells them.
+	// key identifies the type by its contents. Once shared, label names the type by them within its
+	// binding's inputs or outputs.
 	label, key string
 	name       string // Assigned by nameDeclarations.
 }
@@ -88,6 +90,24 @@ type typ struct {
 	extra      extra            // kindTuple rest, kindObject additional properties
 	items      []typ            // kindArray item, kindTuple prefix, kindUnion, kindIntersection
 	ref        *declaration     // kindDeclared
+	key        *typeKey         // Set by the parser.
+}
+
+// typeKey identifies a parsed type by its contents, so that equal types have equal keys wherever
+// they are parsed. Until the keys of the recursive types it names are known, digest numbers them in
+// pending, and the parser keys the type again once they are.
+type typeKey struct {
+	digest    string
+	pending   []*schemaReference // In order of first mention.
+	recursive bool               // Whether the type names a recursive type.
+}
+
+// key identifies a parsed type with the definition or title that names it.
+func key(value typ) string {
+	if value.kind == kindDeclared {
+		return value.ref.key
+	}
+	return value.definition + value.key.digest
 }
 
 type extraKind uint8
@@ -166,7 +186,8 @@ type parser struct {
 	references map[string]*schemaReference
 	open       []*schemaReference // References awaiting a strongly connected component.
 	deepest    int                // Deepest parse in the current expansion.
-	mentions   int                // Times a recursive type has been named.
+	expansions int
+	pending    []typ // Types whose keys wait for those of the recursive types they name.
 }
 
 type referenceState uint8
@@ -186,11 +207,13 @@ type schemaReference struct {
 	state      referenceState
 	stackIndex int // One-based position on the component stack, or zero.
 
-	declared  *declaration // Set once the target reaches itself.
-	value     typ          // Once expanded, the target's type, or the type naming its declaration.
-	expanded  bool
-	span      int  // Number of parse levels in the expanded value.
-	recursive bool // Whether the expanded value names a recursive type.
+	declared *declaration // Set once the target reaches itself.
+	value    typ          // Once expanded, the target's type, or the type naming its declaration.
+	expanded bool
+	span     int // Number of parse levels in the expanded value.
+	// The expansion's position among all expansions; the earliest expansion it reaches whose
+	// recursive types are not yet keyed; and the number of types pending when it began.
+	index, low, mark int
 }
 
 // resolve looks up each pointer once. Its error is reported only if parsing actually uses it.
@@ -220,10 +243,10 @@ func (p *parser) reference(name string, depth int) (typ, error) {
 	}
 	if ref.state == referenceExpanding && ref.declared == nil {
 		ref.declared = &declaration{cyclic: true}
-		ref.value = typ{kind: kindDeclared, ref: ref.declared}
+		ref.value = typ{kind: kindDeclared, ref: ref.declared, key: &typeKey{pending: []*schemaReference{ref}, recursive: true}}
+		p.pending = append(p.pending, ref.value)
 	}
 	if ref.declared != nil {
-		p.mentions++
 		return ref.value, nil
 	}
 	if ref.state == referenceUnchecked {
@@ -238,16 +261,15 @@ func (p *parser) reference(name string, depth int) (typ, error) {
 			return typ{}, errTooDeep
 		}
 		p.deepest = max(p.deepest, peak)
-		if ref.recursive {
-			p.mentions++
-		}
 		return ref.value, nil
 	}
 	state := ref.state
 	if state == referenceTarget {
 		ref.state = referenceExpanding
 	}
-	before, outerDepth := p.mentions, p.deepest
+	p.expansions++
+	ref.index, ref.low, ref.mark = p.expansions, p.expansions, len(p.pending)
+	outerDepth := p.deepest
 	p.deepest = depth
 	value, err := p.parse(ref.target, depth)
 	ref.span = p.deepest - depth + 1
@@ -262,10 +284,118 @@ func (p *parser) reference(name string, depth int) (typ, error) {
 	if declared := ref.declared; declared != nil {
 		declared.definition, value.definition = value.definition, ""
 		declared.value = value
+		p.settle(ref)
 		return ref.value, nil
 	}
-	ref.value, ref.expanded, ref.recursive = value, true, p.mentions > before
+	ref.value, ref.expanded = value, true
 	return value, nil
+}
+
+// settle keys the recursive types that reach one another once the first of them is expanded. Each
+// is keyed by the component as it sees it, and then every type that named them is keyed again.
+func (p *parser) settle(ref *schemaReference) {
+	for _, member := range ref.declared.value.key.pending {
+		ref.low = min(ref.low, member.low)
+	}
+	if ref.low < ref.index {
+		return
+	}
+	_, members := declarationKey(ref)
+	keys := make([]string, len(members))
+	for i, member := range members {
+		keys[i], _ = declarationKey(member)
+	}
+	for i, member := range members {
+		member.declared.key = keys[i]
+	}
+	for _, value := range p.pending[ref.mark:] {
+		*value.key = *p.key(value)
+	}
+	p.pending = p.pending[:ref.mark]
+}
+
+// declarationKey keys a recursive type by the recursive types it reaches before their keys are
+// known, numbered in the order it reaches them, and returns them in that order.
+func declarationKey(root *schemaReference) (string, []*schemaReference) {
+	members := []*schemaReference{root}
+	numbers := map[*schemaReference]int{root: 0}
+	encoding := []byte{byte(kindDeclared)}
+	for i := 0; i < len(members); i++ {
+		declared := members[i].declared
+		encoding = appendString(encoding, declared.definition)
+		encoding = appendKey(encoding, declared.value.key, func(ref *schemaReference) int {
+			number, seen := numbers[ref]
+			if !seen {
+				number = len(members)
+				numbers[ref] = number
+				members = append(members, ref)
+			}
+			return number
+		})
+	}
+	return hashKey(encoding), members
+}
+
+// key hashes a type's contents with its members' keys. A member's definition is part of the type's
+// key, but the type's own definition is not.
+func (p *parser) key(value typ) *typeKey {
+	if value.kind == kindDeclared {
+		return &typeKey{digest: value.ref.key, recursive: true}
+	}
+	key := &typeKey{}
+	encoding := []byte{byte(value.kind)}
+	member := func(member typ) {
+		key.recursive = key.recursive || member.key.recursive
+		encoding = appendString(encoding, member.definition)
+		encoding = appendKey(encoding, member.key, func(ref *schemaReference) int {
+			number := slices.Index(key.pending, ref)
+			if number < 0 {
+				number = len(key.pending)
+				key.pending = append(key.pending, ref)
+			}
+			return number
+		})
+	}
+	switch value.kind {
+	case kindLiteral:
+		encoding = appendString(encoding, string(encode(value.literal)))
+	case kindTuple:
+		encoding = binary.AppendUvarint(encoding, uint64(value.min))
+	}
+	encoding = binary.AppendUvarint(encoding, uint64(len(value.items)))
+	for _, item := range value.items {
+		member(item)
+	}
+	encoding = binary.AppendUvarint(encoding, uint64(len(value.fields)))
+	for _, name := range sortedKeys(value.fields) {
+		encoding = appendString(encoding, name)
+		encoding = binary.AppendUvarint(encoding, map[bool]uint64{false: 0, true: 1}[value.fields[name].required])
+		member(value.fields[name].value)
+	}
+	encoding = append(encoding, byte(value.extra.kind))
+	if value.extra.value != nil {
+		member(*value.extra.value)
+	}
+	key.digest = hashKey(encoding)
+	return key
+}
+
+func appendKey(encoding []byte, key *typeKey, number func(*schemaReference) int) []byte {
+	encoding = appendString(encoding, key.digest)
+	encoding = binary.AppendUvarint(encoding, uint64(len(key.pending)))
+	for _, ref := range key.pending {
+		encoding = binary.AppendUvarint(encoding, uint64(number(ref)))
+	}
+	return encoding
+}
+
+func appendString(encoding []byte, text string) []byte {
+	return append(binary.AppendUvarint(encoding, uint64(len(text))), text...)
+}
+
+func hashKey(encoding []byte) string {
+	sum := sha256.Sum256(encoding)
+	return string(sum[:])
 }
 
 // definitionName is the name a reference gives its target: its key in the root's definitions or
@@ -353,12 +483,11 @@ func (p *parser) extra(value Value, present bool, depth int) (extra, error) {
 	if value == false {
 		return extra{kind: extraClosed}, nil
 	}
-	before := p.mentions
 	item, err := p.parse(value, depth+1)
 	if err != nil {
 		return extra{}, err
 	}
-	return extra{kind: extraOpen, value: &item, recursive: p.mentions > before}, nil
+	return extra{kind: extraOpen, value: &item, recursive: item.key.recursive}, nil
 }
 
 func (p *parser) parseAll(items []Value, depth int) ([]typ, error) {
@@ -373,7 +502,21 @@ func (p *parser) parseAll(items []Value, depth int) ([]typ, error) {
 	return types, nil
 }
 
+// parse keys each type it builds. A type naming recursive types whose keys are not yet known waits
+// for them.
 func (p *parser) parse(schema Value, depth int) (typ, error) {
+	value, err := p.build(schema, depth)
+	if err != nil || value.key != nil {
+		return value, err
+	}
+	value.key = p.key(value)
+	if len(value.key.pending) > 0 {
+		p.pending = append(p.pending, value)
+	}
+	return value, nil
+}
+
+func (p *parser) build(schema Value, depth int) (typ, error) {
 	if err := p.ctx.Err(); err != nil {
 		return typ{}, err
 	}
@@ -414,6 +557,7 @@ func (p *parser) parse(schema Value, depth int) (typ, error) {
 		types := make([]typ, len(values))
 		for i, value := range values {
 			types[i] = typ{kind: kindLiteral, literal: value}
+			types[i].key = p.key(types[i])
 		}
 		return typ{kind: kindUnion, items: types}, nil
 	}
