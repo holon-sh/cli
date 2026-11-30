@@ -130,28 +130,18 @@ func parseShape(ctx context.Context, schema Object, files bool) (shape, error) {
 		return shape{}, err
 	}
 	result := shape{value: value}
-	sections := [...]string{"definitions", "$defs"}
-	named := map[string]struct{}{}
-	for _, section := range sections {
+	named := map[string]typ{}
+	for _, section := range []string{"definitions", "$defs"} {
 		definitions, _ := schema[section].(Object)
-		for name := range definitions {
-			named[name] = struct{}{}
-		}
-	}
-	for _, name := range sortedKeys(named) {
-		result.named = append(result.named, field{name: name, required: true})
-	}
-	for _, section := range sections {
-		definitions, _ := schema[section].(Object)
-		for i, member := range result.named {
-			if _, ok := definitions[member.name]; !ok {
-				continue
-			}
-			pointer := "#/" + section + "/" + escapePointerToken.Replace(member.name)
-			if result.named[i].value, err = parser.reference(pointer, 0); err != nil {
+		for _, name := range sortedKeys(definitions) {
+			pointer := "#/" + section + "/" + escapePointerToken.Replace(name)
+			if named[name], err = parser.reference(pointer, 0); err != nil {
 				return shape{}, err
 			}
 		}
+	}
+	for _, name := range sortedKeys(named) {
+		result.named = append(result.named, field{name: name, value: named[name], required: true})
 	}
 	var recursive []string
 	for name, ref := range parser.references {
