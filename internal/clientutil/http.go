@@ -1,8 +1,10 @@
 package clientutil
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 )
 
@@ -17,21 +19,29 @@ func Bearer(request *http.Request, origin, token string) *http.Request {
 
 // Get reads at most limit bytes of the 200 response to a GET of location.
 func Get(ctx context.Context, client *http.Client, location string, limit int64) ([]byte, error) {
+	var data bytes.Buffer
+	if err := Download(ctx, client, location, limit, &data); err != nil {
+		return nil, err
+	}
+	return data.Bytes(), nil
+}
+
+// Download copies at most limit bytes of the 200 response to a GET of location into destination.
+func Download(ctx context.Context, client *http.Client, location string, limit int64, destination io.Writer) error {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, location, nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GET %s: HTTP %d", location, response.StatusCode)
+		return fmt.Errorf("GET %s: HTTP %d", location, response.StatusCode)
 	}
-	data, err := ReadLimited(response.Body, limit)
-	if err != nil {
-		return nil, fmt.Errorf("GET %s: %w", location, err)
+	if err := CopyLimited(destination, response.Body, limit); err != nil {
+		return fmt.Errorf("GET %s: %w", location, err)
 	}
-	return data, nil
+	return nil
 }
