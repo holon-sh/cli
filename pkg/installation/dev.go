@@ -69,7 +69,11 @@ func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), clk
 		}
 		result.metadata.Insert(filepath.Join(app.Path, "server.json"))
 		result.contexts.Insert(app.Path)
-		if _, err := result.observe(app.Path, app.Path, fsnotify.Create); err != nil {
+		rules, err := typegen.ReadSourceRules(app.Path)
+		if err == nil {
+			err = result.watchTree(rules, app.Path)
+		}
+		if err != nil {
 			_ = watcher.Close()
 			return nil, err
 		}
@@ -85,7 +89,7 @@ func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), clk
 	return result, nil
 }
 
-func (w *devWatcher) watch(rules *typegen.SourceRules, dir string) error {
+func (w *devWatcher) watchTree(rules *typegen.SourceRules, dir string) error {
 	return filepath.WalkDir(dir, func(path string, item fs.DirEntry, walkErr error) error {
 		if errors.Is(walkErr, fs.ErrNotExist) {
 			return nil
@@ -123,9 +127,9 @@ func (w *devWatcher) observe(root, path string, op fsnotify.Op) (bool, error) {
 	}
 	rule := slices.Contains([]string{dockerignoreFile, ".gitignore"}, filepath.Base(path))
 	if rule {
-		err = w.watch(rules, root)
+		err = w.watchTree(rules, filepath.Dir(path))
 	} else if op.Has(fsnotify.Create) && dir {
-		err = w.watch(rules, path)
+		err = w.watchTree(rules, path)
 	}
 	return !ignored || rule, err
 }
