@@ -23,6 +23,7 @@ import (
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/utils/clock"
 	testingclock "k8s.io/utils/clock/testing"
 
 	"github.com/holon-sh/cli/internal/testfiles"
@@ -309,6 +310,36 @@ func (f *reloadFixture) created() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.creates
+}
+
+func TestDevWatchesDirectoriesCreatedWhileRunning(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := manifestSpec{file: filepath.Join(root, "holon.yaml"), Apps: []manifestApp{{Path: root}}}
+	watcher, err := newDevWatcher(manifest, watchFiles, clock.RealClock{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = watcher.Close() }()
+	changed := func() {
+		t.Helper()
+		select {
+		case change := <-watcher.changes:
+			if !change.contexts.Has(root) {
+				t.Fatalf("change = %v, want %s", change, root)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("no change")
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(root, "new", "deep"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	changed()
+	testfiles.Write(t, root, map[string]string{"new/deep/server.ts": "// saved"})
+	changed()
 }
 
 func TestDevSaves(t *testing.T) {
