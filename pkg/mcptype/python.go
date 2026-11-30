@@ -310,9 +310,9 @@ func generatePython(contracts, events map[string]catalog, own string, ownTools c
 				}
 				appExports[i] = append(appExports[i], fmt.Sprintf("        %s: _typing.TypeAlias = %s", method, rendered))
 				var types []string
-				for _, definition := range sortedKeys(shapes[i].named) {
-					if pythonIdentifier(definition) {
-						types = append(types, fmt.Sprintf("            %s: _typing.TypeAlias = %s", definition, emitter.render(shapes[i].named[definition], prefix+exportNames[i]+typeIdentifier(definition))))
+				for _, member := range shapes[i].named {
+					if pythonIdentifier(member.name) {
+						types = append(types, fmt.Sprintf("            %s: _typing.TypeAlias = %s", member.name, emitter.render(member.value, prefix+exportNames[i]+typeIdentifier(member.name))))
 					}
 				}
 				appExports[i+2] = append(appExports[i+2], pythonBlock(fmt.Sprintf("        class %s:", method), types, "            "))

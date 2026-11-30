@@ -25,7 +25,7 @@ func parseCatalog(ctx context.Context, entries map[string]contractTool, files bo
 		if err != nil {
 			return catalog{}, err
 		}
-		output := shape{named: map[string]typ{}}
+		var output shape
 		if tool.Output != nil {
 			if output, err = parseShape(ctx, tool.Output, false); err != nil {
 				return catalog{}, err
@@ -52,8 +52,8 @@ func share(shapes []*shape, declares func(typ) bool) {
 	for i, shape := range shapes {
 		s.current = i
 		s.count(shape.value, false)
-		for _, name := range sortedKeys(shape.named) {
-			s.count(shape.named[name], true)
+		for _, member := range shape.named {
+			s.count(member.value, true)
 		}
 	}
 	for _, shape := range shapes {
@@ -67,11 +67,9 @@ func share(shapes []*shape, declares func(typ) bool) {
 			s.reference(s.types[s.recursiveKey(ref)])
 		}
 		shape.value = s.rewrite(shape.value)
-		named := make(map[string]typ, len(shape.named))
-		for _, name := range sortedKeys(shape.named) {
-			named[name] = s.rewrite(shape.named[name])
+		for i, member := range shape.named {
+			shape.named[i].value = s.rewrite(member.value)
 		}
-		shape.named = named
 	}
 }
 

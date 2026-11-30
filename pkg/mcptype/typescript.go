@@ -145,11 +145,7 @@ func generateTypeScript(contracts map[string]catalog, names nameAllocator, inter
 					writeTypeScript(&out, ref.value)
 					out.WriteString(";\n")
 				}
-				named := typ{kind: kindObject, extra: extra{kind: extraClosed}}
-				for _, definition := range sortedKeys(shape.named) {
-					named.fields = append(named.fields, field{name: definition, value: shape.named[definition], required: true})
-				}
-				for i, value := range []typ{shape.value, named} {
+				for i, value := range []typ{shape.value, objectType(shape.named, extra{kind: extraClosed})} {
 					fmt.Fprintf(&exports[index+2*i], "    %s: ", quoted(name))
 					writeTypeScript(&exports[index+2*i], value)
 					exports[index+2*i].WriteString(";\n")

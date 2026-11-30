@@ -17,7 +17,7 @@ import (
 // rendered by name that its binding uses first here.
 type shape struct {
 	value    typ
-	named    map[string]typ
+	named    []field
 	declared []*declaration
 }
 
@@ -129,12 +129,26 @@ func parseShape(ctx context.Context, schema Object, files bool) (shape, error) {
 	if err != nil {
 		return shape{}, err
 	}
-	result := shape{value: value, named: map[string]typ{}}
-	for _, section := range []string{"definitions", "$defs"} {
+	result := shape{value: value}
+	sections := [...]string{"definitions", "$defs"}
+	named := map[string]struct{}{}
+	for _, section := range sections {
 		definitions, _ := schema[section].(Object)
-		for _, name := range sortedKeys(definitions) {
-			pointer := "#/" + section + "/" + escapePointerToken.Replace(name)
-			if result.named[name], err = parser.reference(pointer, 0); err != nil {
+		for name := range definitions {
+			named[name] = struct{}{}
+		}
+	}
+	for _, name := range sortedKeys(named) {
+		result.named = append(result.named, field{name: name, required: true})
+	}
+	for _, section := range sections {
+		definitions, _ := schema[section].(Object)
+		for i, member := range result.named {
+			if _, ok := definitions[member.name]; !ok {
+				continue
+			}
+			pointer := "#/" + section + "/" + escapePointerToken.Replace(member.name)
+			if result.named[i].value, err = parser.reference(pointer, 0); err != nil {
 				return shape{}, err
 			}
 		}
