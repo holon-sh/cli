@@ -89,15 +89,15 @@ type sharedType struct {
 	shape       int // The first shape that mentions it, which declares it.
 	// Mentions, counting a type's contents once. A tool's definitions only repeat its own types
 	// to index them, so they share a type only with other tools.
-	uses, values int
-	several      bool // Whether other shapes mention it.
-	attached     bool
-	built        bool
+	values   int
+	several  bool // Whether other shapes mention it.
+	attached bool
+	built    bool
 }
 
 // declared reports whether the type is declared rather than written where it is used.
 func (t *sharedType) declared() bool {
-	return t.declaration.cyclic || t.declaration.definition != "" || t.values > 1 || t.uses > 1 && t.several
+	return t.declaration.cyclic || t.declaration.definition != "" || t.values > 1 || t.several
 }
 
 // candidate reports whether a type that is not recursive might be declared.
@@ -139,7 +139,6 @@ func (s *sharing) mention(key string, source typ, definition string, cyclic, nam
 		s.types[key] = shared
 	}
 	shared.several = shared.several || shared.shape != s.current
-	shared.uses++
 	if !named {
 		shared.values++
 	}

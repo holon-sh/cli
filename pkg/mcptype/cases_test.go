@@ -1,12 +1,10 @@
 package mcptype
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
-	"time"
 )
 
 // generationCase is one package-generation request in its JSON wire form.
@@ -110,6 +108,7 @@ func TestGenerateRejectsInvalidRequests(t *testing.T) {
 		{"external-ref-in-cycle", `"contracts": {"x": {"tools": [{"name": "t", "inputSchema": {"type": "object", "properties": {"p": {"$ref": "#/$defs/A"}}, "$defs": {"A": {"anyOf": [{"$ref": "/$defs/B"}]}, "B": {"$ref": "#/$defs/A"}}}}]}}`},
 		{"schema-number", `"contracts": {"x": {"tools": [{"name": "t", "inputSchema": {"type": "object", "properties": {"p": 5}}}]}}`},
 		{"schema-too-deep", `"contracts": {"x": {"tools": [{"name": "t", "inputSchema": {"type": "object", "properties": {"p": ` + strings.Repeat(`{"type": "array", "items": `, 130) + `{}` + strings.Repeat(`}`, 130) + `}}}]}}`},
+		{"schema-too-deep-through-ref", `"contracts": {"x": {"tools": [{"name": "t", "inputSchema": {"type": "object", "properties": {"direct": {"$ref": "#/$defs/D"}, "nested": ` + strings.Repeat(`{"type": "array", "items": `, 70) + `{"$ref": "#/$defs/D"}` + strings.Repeat(`}`, 70) + `}, "$defs": {"D": ` + strings.Repeat(`{"type": "array", "items": `, 70) + `{}` + strings.Repeat(`}`, 70) + `}}}]}}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if _, err := (generationCase{input: `{"target": "node", "identity": {"name": "a", "version": "1"}, "app": "a", "go_module": "example.com/runtime", ` + test.patch + `}`}).run(t); err == nil {
@@ -132,13 +131,7 @@ func TestSchemasGenerateInLinearTime(t *testing.T) {
 		definitions = append(definitions, fmt.Sprintf(`"L%d": {"type": "object", "properties": {"child": %s, "other": %s}}`, i, next, other))
 	}
 	schema := `{"type": "object", "properties": {"root": {"$ref": "#/$defs/L0"}}, "$defs": {` + strings.Join(definitions, ", ") + `}}`
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	var request GenerateRequest
-	if err := json.Unmarshal([]byte(`{"target": "node", "identity": {"name": "a", "version": "1"}, "app": "a", "contracts": {"x": {"tools": [{"name": "t", "inputSchema": `+schema+`}]}}}`), &request); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Generate(ctx, request); err != nil {
+	if _, err := (generationCase{input: `{"target": "node", "identity": {"name": "a", "version": "1"}, "app": "a", "contracts": {"x": {"tools": [{"name": "t", "inputSchema": ` + schema + `}]}}}`}).run(t); err != nil {
 		t.Fatal(err)
 	}
 }
