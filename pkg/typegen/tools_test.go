@@ -28,8 +28,7 @@ func TestCheck(t *testing.T) {
 			[]Finding{{RuleUndeclaredEffect, "run"}, {RuleUnlistedTool, "remove"}},
 			"",
 		},
-		{"listed twice", []string{get, get}, nil, nil, "tool get is listed twice"},
-		{"listed twice before an invalid tool", []string{get + `,` + get + `,` + invalid}, nil, nil, "tool get is listed twice"},
+		{"listed twice before an invalid tool", []string{get, get + `,` + invalid}, nil, nil, "tool get is listed twice"},
 		{"invalid and listed twice", []string{get + `,` + invalid}, nil, nil, "get: inputSchema must have type object"},
 		{"invalid before undecodable", []string{invalid + `,{"name":5}`}, nil, nil, "get: inputSchema must have type object"},
 	} {

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/installation/installationtest"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/ociimage"
@@ -78,7 +79,7 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 			if test.declared {
 				manifest += "- name: pokeapi\n  remote: {url: https://pokeapi.example/mcp}\n  access: {server: {}}\n"
 			}
-			sourceFiles(t, root, map[string]string{manifestFileName: manifest})
+			testfiles.Write(t, root, map[string]string{manifestFileName: manifest})
 			h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
 				installationtest.WriteJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: h.server.URL, UID: "test-installation"}})
 			})

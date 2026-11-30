@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+	"github.com/holon-sh/cli/internal/testfiles"
 	sharedcli "github.com/holon-sh/cli/pkg/cli"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/opencontainers/go-digest"
@@ -60,7 +61,7 @@ func TestRunRejectsInvalidInputs(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
 	project := filepath.Join(root, manifestFileName)
-	sourceFiles(t, root, map[string]string{manifestFileName: manifestFixture})
+	testfiles.Write(t, root, map[string]string{manifestFileName: manifestFixture})
 	for _, tc := range []struct {
 		want string
 		args []string
@@ -123,13 +124,13 @@ func TestRunPreparationFailures(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			root := t.TempDir()
-			sourceFiles(t, root, map[string]string{"package.json": cmp.Or(tc.pkg, sourcePackage), "server.js": `export const mcp = 1`})
-			sourceFiles(t, root, tc.files)
+			testfiles.Write(t, root, map[string]string{"package.json": cmp.Or(tc.pkg, sourcePackage), "server.js": `export const mcp = 1`})
+			testfiles.Write(t, root, tc.files)
 			h := newRunHarness(t)
 			builds := serveBuilds(t, h)
 			builds.failure, builds.contractRan, builds.checkRan = tc.failure, tc.contractRan, tc.checkRan
 			if tc.edit != "" {
-				builds.duringFreeze = func() { sourceFiles(t, root, map[string]string{tc.edit: "edited"}) }
+				builds.duringFreeze = func() { testfiles.Write(t, root, map[string]string{tc.edit: "edited"}) }
 			}
 			if tc.base != nil {
 				builds.base = *tc.base
@@ -202,7 +203,7 @@ func (f *fakeFiles) watch() (fileWatcher, error) {
 
 func (f *fakeFiles) save(t *testing.T, root string, files map[string]string) {
 	t.Helper()
-	sourceFiles(t, root, files)
+	testfiles.Write(t, root, files)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for name := range files {
@@ -256,7 +257,7 @@ func (h *runHarness) start(t *testing.T) {
 			TokenType: "Bearer", Expiry: time.Now().Add(time.Hour),
 		})
 	}
-	sourceFiles(t, stateDir, map[string]string{"config.json": fmt.Sprintf(`{"origin":%q}`, h.server.URL)})
+	testfiles.Write(t, stateDir, map[string]string{"config.json": fmt.Sprintf(`{"origin":%q}`, h.server.URL)})
 	registry := h.registryServer
 	registryHost := strings.TrimPrefix(registry.URL, "https://")
 	h.run = commandConfig{
@@ -380,8 +381,8 @@ func TestRunDevRemoteWithoutBuildContext(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			t.Chdir(root)
-			sourceFiles(t, root, map[string]string{"holon.yml": "invalid manifest"})
-			sourceFiles(t, root, map[string]string{tc.file: tc.manifest})
+			testfiles.Write(t, root, map[string]string{"holon.yml": "invalid manifest"})
+			testfiles.Write(t, root, map[string]string{tc.file: tc.manifest})
 			h := newRunHarness(t)
 			h.control.Handle([]string{protocol.ToolCreateSession, protocol.ToolGetSession}, nil, func(w http.ResponseWriter, r *http.Request) {
 				switch installationtest.ToolName(r) {
@@ -426,7 +427,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 	}
 	document["_meta"] = map[string]any{mcpregistry.PublisherMetadata: map[string]any{"sh.holon": map[string]any{"requires": map[string]any{"worker": map[string]any{}}}}}
 	writeDescriptor(t, filepath.Join(root, "server.json"), document)
-	sourceFiles(t, root, map[string]string{
+	testfiles.Write(t, root, map[string]string{
 		"server.js": "export const mcp = 1", "pnpm-lock.yaml": "", ".holon/app.txt": "application file", ".holon/build.json": "{}",
 		"package.json": `{"private":true,"packageManager":"pnpm@10.34.9","scripts":{"build":"vite build"},"dependencies":{"holon-sh":"^0.0.1"}}`,
 	})
@@ -651,7 +652,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 	git("add", ".")
 	git("commit", "-m", "deploy")
 	head := git("rev-parse", "HEAD")
-	sourceFiles(t, checkout, map[string]string{"notes.md": "outside the app"})
+	testfiles.Write(t, checkout, map[string]string{"notes.md": "outside the app"})
 	mu.Lock()
 	desired.Apps[1].Image = strings.Replace(initial[1].Image, "registry.example/holon/upload/prod", "old-registry.example/prod", 1)
 	mu.Unlock()
@@ -671,7 +672,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 	}
 	forceConflict = true
 	mu.Unlock()
-	sourceFiles(t, root, map[string]string{"notes.md": "inside the app"})
+	testfiles.Write(t, root, map[string]string{"notes.md": "inside the app"})
 	err = executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, runConfig)
 	if err == nil || !strings.Contains(err.Error(), "concurrently") {
 		t.Fatalf("conditional conflict = %v", err)

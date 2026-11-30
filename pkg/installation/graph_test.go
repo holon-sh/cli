@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 
+	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/protocol"
 )
@@ -39,7 +40,7 @@ func descriptorRegistry(t *testing.T, document map[string]any) *protocol.Registr
 func writeDescriptor(t *testing.T, path string, document map[string]any) {
 	t.Helper()
 	data, _ := json.Marshal(document)
-	sourceFiles(t, filepath.Dir(path), map[string]string{filepath.Base(path): string(data)})
+	testfiles.Write(t, filepath.Dir(path), map[string]string{filepath.Base(path): string(data)})
 }
 
 func TestDescriptorInstallAndSourceReplacement(t *testing.T) {
@@ -186,7 +187,7 @@ func TestDescriptorMetadata(t *testing.T) {
 			}
 			path := filepath.Join(t.TempDir(), "server.json")
 			writeDescriptor(t, path, document)
-			sourceFiles(t, filepath.Dir(path), map[string]string{manifestFileName: "apps:\n- name: alpha\n  path: .\n  access: {server: {}}\n"})
+			testfiles.Write(t, filepath.Dir(path), map[string]string{manifestFileName: "apps:\n- name: alpha\n  path: .\n  access: {server: {}}\n"})
 			parsed, err := resolveManifestFile(filepath.Join(filepath.Dir(path), manifestFileName))
 			if err != nil {
 				t.Fatal(err)
