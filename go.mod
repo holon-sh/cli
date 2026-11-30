@@ -15,7 +15,7 @@ require (
 	github.com/holon-sh/mcp-bridge v0.0.16
 	github.com/holon-sh/om v0.0.14
 	github.com/holon-sh/protocol v0.0.1-dev.26.0.20261125011422-45c14147617e
-	github.com/holon-sh/typ v0.0.2
+	github.com/holon-sh/typ v0.0.3
 	github.com/klauspost/compress v1.19.2
 	github.com/moby/patternmatcher v0.6.1
 	github.com/modelcontextprotocol/go-sdk v1.9.0-pre.1
