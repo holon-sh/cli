@@ -3,7 +3,6 @@ package selfupdate
 
 import (
 	"archive/tar"
-	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -122,15 +121,23 @@ func install(ctx context.Context, base, version, path string) error {
 	if err != nil {
 		return err
 	}
-	data, err := clientutil.Get(ctx, client, base+"/v"+version+"/"+archive, maxBytes)
+	download, err := os.CreateTemp(filepath.Dir(path), ".holon-")
 	if err != nil {
 		return err
 	}
-	sum := sha256.Sum256(data)
-	if !slices.Contains(strings.Split(string(sums), "\n"), hex.EncodeToString(sum[:])+"  "+archive) {
+	defer os.Remove(download.Name())
+	defer download.Close()
+	sum := sha256.New()
+	if err := clientutil.Download(ctx, client, base+"/v"+version+"/"+archive, maxBytes, io.MultiWriter(download, sum)); err != nil {
+		return err
+	}
+	if !slices.Contains(strings.Split(string(sums), "\n"), hex.EncodeToString(sum.Sum(nil))+"  "+archive) {
 		return fmt.Errorf("%s does not match its SHA256SUMS entry", archive)
 	}
-	gz, err := gzip.NewReader(bytes.NewReader(data))
+	if _, err := download.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	gz, err := gzip.NewReader(download)
 	if err != nil {
 		return fmt.Errorf("%s: %w", archive, err)
 	}
