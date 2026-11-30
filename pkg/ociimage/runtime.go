@@ -75,8 +75,11 @@ func AdaptRuntime(ctx context.Context, repository oras.Target, image *Image, opt
 	if errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("unsupported bridge architecture %q", image.Architecture)
 	}
+	if err != nil {
+		return err
+	}
 	var payload bridge
-	if err := errors.Join(err, json.Unmarshal(metadata, &payload)); err != nil {
+	if err := json.Unmarshal(metadata, &payload); err != nil {
 		return err
 	}
 	for _, layer := range image.Layers {
