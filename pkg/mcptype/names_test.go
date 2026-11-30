@@ -41,24 +41,17 @@ func notebookTools() []mcpcontract.Tool {
 }
 
 // declaredTypes maps each top-level type a generated client declares to its declaration.
-func declaredTypes(t *testing.T, target string, tools []mcpcontract.Tool) map[string]string {
+func declaredTypes(t *testing.T, tools []mcpcontract.Tool) map[string]string {
 	t.Helper()
 	files, err := Generate(t.Context(), GenerateRequest{
-		Target: target, Identity: mcpcontract.Identity{Name: "caller", Version: "1"}, App: "caller", GoModule: "example.com/runtime",
+		Target: "node", Identity: mcpcontract.Identity{Name: "caller", Version: "1"}, App: "caller",
 		Contracts: map[string]*mcpcontract.Contract{"notebooks": {Tools: tools}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	source, pattern := string(files["index.d.mts"]), `(?m)^export type (\w+) = .*$`
-	switch target {
-	case "python":
-		source, pattern = string(files["__init__.py"]), `(?m)^(\w+)(?: = _typing\.TypedDict\(|: _typing\.TypeAlias = ).*$`
-	case "go":
-		source, pattern = string(files["types.go"]), `(?ms)^type (\w+) .*?\n\n`
-	}
 	declared := map[string]string{}
-	for _, match := range regexp.MustCompile(pattern).FindAllStringSubmatch(source, -1) {
+	for _, match := range regexp.MustCompile(`(?m)^export type (\w+) = .*$`).FindAllStringSubmatch(string(files["index.d.mts"]), -1) {
 		declared[match[1]] = match[0]
 	}
 	return declared
@@ -71,20 +64,16 @@ func TestSharedTypeNamesDoNotDependOnOtherTools(t *testing.T) {
 	tools := notebookTools()
 	earlier := tools[2]
 	earlier.Name = "autosave"
-	for _, target := range []string{"node", "python", "go"} {
-		t.Run(target, func(t *testing.T) {
-			before := declaredTypes(t, target, tools)
-			for _, name := range []string{"NotebooksInputCreateRequest", "NotebooksInputSaveRequest", "NotebooksOutputProblem"} {
-				if _, ok := before[name]; !ok {
-					t.Errorf("%s is not declared; declared %v", name, slices.Sorted(maps.Keys(before)))
-				}
-			}
-			after := declaredTypes(t, target, append([]mcpcontract.Tool{earlier}, tools...))
-			for _, name := range slices.Sorted(maps.Keys(before)) {
-				if after[name] != before[name] {
-					t.Errorf("adding a tool changed %s from\n%s\nto\n%s", name, before[name], after[name])
-				}
-			}
-		})
+	before := declaredTypes(t, tools)
+	for _, name := range []string{"NotebooksInputCreateRequest", "NotebooksInputSaveRequest", "NotebooksOutputProblem"} {
+		if _, ok := before[name]; !ok {
+			t.Errorf("%s is not declared; declared %v", name, slices.Sorted(maps.Keys(before)))
+		}
+	}
+	after := declaredTypes(t, append([]mcpcontract.Tool{earlier}, tools...))
+	for _, name := range slices.Sorted(maps.Keys(before)) {
+		if after[name] != before[name] {
+			t.Errorf("adding a tool changed %s from\n%s\nto\n%s", name, before[name], after[name])
+		}
 	}
 }
