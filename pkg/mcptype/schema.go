@@ -140,13 +140,13 @@ func parseShape(ctx context.Context, schema Object, files bool) (shape, error) {
 	}
 	var recursive []string
 	for name, ref := range parser.references {
-		if ref.value.kind == kindDeclared {
+		if ref.declared != nil {
 			recursive = append(recursive, name)
 		}
 	}
 	slices.Sort(recursive)
 	for _, name := range recursive {
-		result.declared = append(result.declared, parser.references[name].value.ref)
+		result.declared = append(result.declared, parser.references[name].declared)
 	}
 	return result, nil
 }
@@ -154,6 +154,8 @@ func parseShape(ctx context.Context, schema Object, files bool) (shape, error) {
 var escapePointerToken = strings.NewReplacer("~", "~0", "/", "~1")
 
 const schemaDepthLimit = 128
+
+var errTooDeep = fmt.Errorf("schema nests deeper than %d levels", schemaDepthLimit)
 
 // The parser owns a graph for one schema. Edges use the original reference string, so equivalent
 // JSON Pointer spellings keep their own declarations and cycle membership.
@@ -184,8 +186,11 @@ type schemaReference struct {
 	state      referenceState
 	stackIndex int // One-based position on the component stack, or zero.
 
-	value typ
-	span  int // Number of parse levels in a reusable inline value, or zero.
+	declared  *declaration // Set once the target reaches itself.
+	value     typ          // Once expanded, the target's type, or the type naming its declaration.
+	expanded  bool
+	span      int  // Number of parse levels in the expanded value.
+	recursive bool // Whether the expanded value names a recursive type.
 }
 
 // resolve looks up each pointer once. Its error is reported only if parsing actually uses it.
@@ -207,17 +212,17 @@ func (p *parser) resolve(name string) *schemaReference {
 }
 
 // reference inlines a target unless it reaches itself through an array or object, in which case
-// it is declared once and every mention of it names that declaration.
+// it is declared once and every mention of it names that declaration. Each target is parsed once.
 func (p *parser) reference(name string, depth int) (typ, error) {
 	ref := p.resolve(name)
 	if ref.err != nil {
 		return typ{}, ref.err
 	}
-	if ref.state == referenceExpanding && ref.value.kind != kindDeclared {
-		ref.value = typ{kind: kindDeclared, ref: &declaration{cyclic: true}}
-		ref.span = 0
+	if ref.state == referenceExpanding && ref.declared == nil {
+		ref.declared = &declaration{cyclic: true}
+		ref.value = typ{kind: kindDeclared, ref: ref.declared}
 	}
-	if ref.value.kind == kindDeclared {
+	if ref.declared != nil {
 		p.mentions++
 		return ref.value, nil
 	}
@@ -227,9 +232,16 @@ func (p *parser) reference(name string, depth int) (typ, error) {
 	if ref.state == referenceSelfDefined {
 		return typ{kind: kindUnknown}, nil
 	}
-	if peak := depth + ref.span - 1; ref.span != 0 && peak <= schemaDepthLimit {
+	if ref.expanded {
+		peak := depth + ref.span - 1
+		if peak > schemaDepthLimit {
+			return typ{}, errTooDeep
+		}
 		p.deepest = max(p.deepest, peak)
-		return ref.value, p.ctx.Err()
+		if ref.recursive {
+			p.mentions++
+		}
+		return ref.value, nil
 	}
 	state := ref.state
 	if state == referenceTarget {
@@ -238,8 +250,8 @@ func (p *parser) reference(name string, depth int) (typ, error) {
 	before, outerDepth := p.mentions, p.deepest
 	p.deepest = depth
 	value, err := p.parse(ref.target, depth)
-	peak := p.deepest
-	p.deepest = max(outerDepth, peak)
+	ref.span = p.deepest - depth + 1
+	p.deepest = max(outerDepth, p.deepest)
 	ref.state = state
 	if err != nil {
 		return typ{}, err
@@ -247,17 +259,12 @@ func (p *parser) reference(name string, depth int) (typ, error) {
 	if state == referenceTarget {
 		value.definition = cmp.Or(definitionName(name), value.definition)
 	}
-	if ref.value.kind == kindDeclared {
-		declared := ref.value.ref
+	if declared := ref.declared; declared != nil {
 		declared.definition, value.definition = value.definition, ""
 		declared.value = value
 		return ref.value, nil
 	}
-	// An expansion that reached neither a declaration nor the depth cutoff is independent of the
-	// caller's active references. Its containers can be shared until the compiler rewrites them.
-	if p.mentions == before && peak <= schemaDepthLimit {
-		ref.value, ref.span = value, peak-depth+1
-	}
+	ref.value, ref.expanded, ref.recursive = value, true, p.mentions > before
 	return value, nil
 }
 
@@ -372,7 +379,7 @@ func (p *parser) parse(schema Value, depth int) (typ, error) {
 	}
 	p.deepest = max(p.deepest, depth)
 	if depth > schemaDepthLimit {
-		return typ{kind: kindUnknown}, nil
+		return typ{}, errTooDeep
 	}
 	object, ok := schema.(Object)
 	if !ok {
