@@ -2,7 +2,6 @@ package mcptype
 
 import (
 	"context"
-	"fmt"
 	"slices"
 	"strings"
 )
@@ -48,7 +47,7 @@ func parseCatalog(ctx context.Context, entries map[string]contractTool, files bo
 // shapes have in common and declares accepts, and each recursive type, once however many shapes
 // mention it. Every other type stays where it is used.
 func share(shapes []*shape, declares func(typ) bool) {
-	s := &sharing{shapes: shapes, declares: declares, types: map[string]*sharedType{}, keys: map[*declaration]string{}}
+	s := &sharing{shapes: shapes, declares: declares, types: map[string]*sharedType{}}
 	for i, shape := range shapes {
 		s.current = i
 		s.count(shape.value, false)
@@ -61,10 +60,10 @@ func share(shapes []*shape, declares func(typ) bool) {
 		shape.declared = nil
 		// Recursive types come first, in the order they were parsed.
 		for _, ref := range recursive {
-			s.attach(s.types[s.recursiveKey(ref)])
+			s.attach(s.types[ref.key])
 		}
 		for _, ref := range recursive {
-			s.reference(s.types[s.recursiveKey(ref)])
+			s.reference(s.types[ref.key])
 		}
 		shape.value = s.rewrite(shape.value)
 		for i, member := range shape.named {
@@ -77,8 +76,7 @@ type sharing struct {
 	shapes   []*shape
 	declares func(typ) bool
 	current  int                    // The shape being counted.
-	types    map[string]*sharedType // By structure.
-	keys     map[*declaration]string
+	types    map[string]*sharedType // By key.
 }
 
 // sharedType is a recursive or named type, or an object that might be shared.
@@ -88,15 +86,15 @@ type sharedType struct {
 	shape       int // The first shape that mentions it, which declares it.
 	// Mentions, counting a type's contents once. A tool's definitions only repeat its own types
 	// to index them, so they share a type only with other tools.
-	uses, values int
-	several      bool // Whether other shapes mention it.
-	attached     bool
-	built        bool
+	values   int
+	several  bool // Whether other shapes mention it.
+	attached bool
+	built    bool
 }
 
 // declared reports whether the type is declared rather than written where it is used.
 func (t *sharedType) declared() bool {
-	return t.declaration.cyclic || t.declaration.definition != "" || t.values > 1 || t.uses > 1 && t.several
+	return t.declaration.cyclic || t.declaration.definition != "" || t.values > 1 || t.several
 }
 
 // candidate reports whether a type that is not recursive might be declared.
@@ -108,11 +106,11 @@ func candidate(value typ) bool {
 // values.
 func (s *sharing) count(value typ, named bool) {
 	if value.kind == kindDeclared {
-		if !s.mention(s.recursiveKey(value.ref), value.ref.value, value.ref.definition, true, named) {
+		if !s.mention(key(value), value.ref.value, value.ref.definition, true, named) {
 			return
 		}
 		value = value.ref.value
-	} else if candidate(value) && !s.mention(s.key(value), value, value.definition, false, named) {
+	} else if candidate(value) && !s.mention(key(value), value, value.definition, false, named) {
 		return
 	}
 	for _, item := range value.items {
@@ -138,7 +136,6 @@ func (s *sharing) mention(key string, source typ, definition string, cyclic, nam
 		s.types[key] = shared
 	}
 	shared.several = shared.several || shared.shape != s.current
-	shared.uses++
 	if !named {
 		shared.values++
 	}
@@ -169,10 +166,10 @@ func structuralLabel(value typ) string {
 // rewrite copies value, naming each shared type it contains.
 func (s *sharing) rewrite(value typ) typ {
 	if value.kind == kindDeclared {
-		return s.reference(s.types[s.recursiveKey(value.ref)])
+		return s.reference(s.types[key(value)])
 	}
 	if candidate(value) {
-		if shared := s.types[s.key(value)]; shared.declared() && (value.definition != "" || s.declares(value)) {
+		if shared := s.types[key(value)]; shared.declared() && (value.definition != "" || s.declares(value)) {
 			return s.reference(shared)
 		}
 	}
@@ -180,7 +177,7 @@ func (s *sharing) rewrite(value typ) typ {
 }
 
 func (s *sharing) rewriteWithin(value typ) typ {
-	value.definition = ""
+	value.definition, value.key = "", nil
 	value.items = slices.Clone(value.items)
 	for i, item := range value.items {
 		value.items[i] = s.rewrite(item)
@@ -214,55 +211,8 @@ func (s *sharing) reference(shared *sharedType) typ {
 	return typ{kind: kindDeclared, ref: shared.declaration}
 }
 
-func (s *sharing) recursiveKey(ref *declaration) string {
-	key, ok := s.keys[ref]
-	if !ok {
-		key = s.key(typ{kind: kindDeclared, ref: ref})
-		s.keys[ref] = key
-	}
-	return key
-}
-
-// key spells value so that types spelled alike are equal.
-func (s *sharing) key(value typ) string {
-	var out strings.Builder
-	spell(&out, value, map[*declaration]int{})
-	return out.String()
-}
-
-// spell writes value with the names its definitions and titles give it, so that types named apart
-// stay apart. A recursive type is spelled out where it is first reached and numbered after that,
-// which spells equal types alike since everything is visited in order.
-func spell(out *strings.Builder, value typ, seen map[*declaration]int) {
-	fmt.Fprintf(out, "(%d%s", value.kind, quoted(value.definition))
-	defer out.WriteByte(')')
-	switch value.kind {
-	case kindDeclared:
-		if number, ok := seen[value.ref]; ok {
-			fmt.Fprintf(out, "#%d", number)
-			return
-		}
-		seen[value.ref] = len(seen)
-		out.WriteString(quoted(value.ref.definition))
-		spell(out, value.ref.value, seen)
-	case kindLiteral:
-		out.Write(encode(value.literal))
-	case kindTuple:
-		fmt.Fprintf(out, "%d", value.min)
-	}
-	for _, item := range value.items {
-		spell(out, item, seen)
-	}
-	for _, member := range value.fields {
-		fmt.Fprintf(out, "%s%t", quoted(member.name), member.required)
-		spell(out, member.value, seen)
-	}
-	if value.kind == kindTuple || value.kind == kindObject {
-		fmt.Fprintf(out, "%d%t", value.extra.kind, value.extra.recursive)
-		if value.extra.value != nil {
-			spell(out, *value.extra.value, seen)
-		}
-	}
+func key(value typ) string {
+	return value.definition + value.key.digest
 }
 
 func compileCatalogs(ctx context.Context, request generateRequest, entries func(contract) map[string]contractTool, files bool) (map[string]catalog, error) {
