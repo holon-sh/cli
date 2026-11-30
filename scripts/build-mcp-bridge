@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
+unset GOOS GOARCH
 payloads=pkg/installation/bridge-payloads
 binaries=$(mktemp -d)
 trap 'rm -rf "$binaries"' EXIT
@@ -9,4 +10,4 @@ for arch in amd64 arm64; do
     -ldflags='-s -w' -o "$binaries/linux-$arch" github.com/holon-sh/mcp-bridge/cmd/mcp-bridge
 done
 rm -f "$payloads"/linux-*
-go run ./scripts/bridgelayer "$payloads" "$binaries"/linux-*
+go run ./scripts/bridgelayer "$payloads" "$binaries"

@@ -32,24 +32,33 @@ type bridge struct {
 	Binary digest.Digest      `json:"binary"`
 }
 
-// WriteBridge writes the mcp-bridge executable at binary as an image layer, named after it, in dir.
-func WriteBridge(dir, binary string) error {
-	executable, err := os.ReadFile(binary)
+// WriteBridges writes each linux-<architecture> mcp-bridge executable in binaries into dir as the image layer AdaptOptions.Bridges reads.
+func WriteBridges(dir string, binaries fs.FS) error {
+	names, err := fs.Glob(binaries, "linux-*")
 	if err != nil {
 		return err
 	}
-	var compressed bytes.Buffer
-	zipper := gzip.NewWriter(&compressed)
-	diffID := digest.Canonical.Digester()
-	writer := tar.NewWriter(io.MultiWriter(zipper, diffID.Hash()))
-	header := &tar.Header{Name: strings.TrimPrefix(BridgePath, "/"), Mode: 0o755, Size: int64(len(executable)), Typeflag: tar.TypeReg}
-	_ = writer.WriteHeader(header)
-	_, _ = writer.Write(executable)
-	_ = writer.Close()
-	_ = zipper.Close()
-	metadata, _ := json.Marshal(bridge{Layer: content.NewDescriptorFromBytes(ocispec.MediaTypeImageLayerGzip, compressed.Bytes()), DiffID: diffID.Digest(), Binary: digest.FromBytes(executable)})
-	name := filepath.Join(dir, filepath.Base(binary))
-	return errors.Join(os.WriteFile(name+".tar.gz", compressed.Bytes(), 0o644), os.WriteFile(name+".json", metadata, 0o644))
+	for _, name := range names {
+		executable, err := fs.ReadFile(binaries, name)
+		if err != nil {
+			return err
+		}
+		var compressed bytes.Buffer
+		zipper := gzip.NewWriter(&compressed)
+		diffID := digest.Canonical.Digester()
+		writer := tar.NewWriter(io.MultiWriter(zipper, diffID.Hash()))
+		header := &tar.Header{Name: strings.TrimPrefix(BridgePath, "/"), Mode: 0o755, Size: int64(len(executable)), Typeflag: tar.TypeReg}
+		_ = writer.WriteHeader(header)
+		_, _ = writer.Write(executable)
+		_ = writer.Close()
+		_ = zipper.Close()
+		metadata, _ := json.Marshal(bridge{Layer: content.NewDescriptorFromBytes(ocispec.MediaTypeImageLayerGzip, compressed.Bytes()), DiffID: diffID.Digest(), Binary: digest.FromBytes(executable)})
+		path := filepath.Join(dir, name)
+		if err := errors.Join(os.WriteFile(path+".tar.gz", compressed.Bytes(), 0o644), os.WriteFile(path+".json", metadata, 0o644)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type AdaptOptions struct {

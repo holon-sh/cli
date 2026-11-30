@@ -1,4 +1,4 @@
-// Command bridgelayer writes each mcp-bridge executable it is given as an image layer, with its digests, into the directory named first.
+// Command bridgelayer writes the mcp-bridge executables in the directory named second as the image layers the CLI embeds, into the directory named first.
 package main
 
 import (
@@ -9,9 +9,7 @@ import (
 )
 
 func main() {
-	for _, binary := range os.Args[2:] {
-		if err := ociimage.WriteBridge(os.Args[1], binary); err != nil {
-			log.Fatal(err)
-		}
+	if err := ociimage.WriteBridges(os.Args[1], os.DirFS(os.Args[2])); err != nil {
+		log.Fatal(err)
 	}
 }
