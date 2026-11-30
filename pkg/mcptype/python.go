@@ -196,15 +196,15 @@ func (e *pythonEmitter) render(value typ, name string) string {
 			if item.kind != kindObject {
 				return "_builtins.object"
 			}
-			for _, key := range sortedKeys(item.fields) {
-				member := item.fields[key]
-				if previous, ok := combined[key]; ok && !reflect.DeepEqual(previous, member) {
+			for _, member := range item.fields {
+				if previous, ok := combined[member.name]; ok && !reflect.DeepEqual(previous, member) {
 					return "_builtins.object"
 				}
-				combined[key] = member
+				combined[member.name] = member
 			}
 		}
-		return e.render(objectType(combined, extra{kind: extraImplicit}), name)
+		fields := slices.SortedFunc(maps.Values(combined), func(a, b field) int { return byName(a, b.name) })
+		return e.render(objectType(fields, extra{kind: extraImplicit}), name)
 	case kindObject:
 		if !pythonTypedDict(value) {
 			rendered := "_builtins.object"
@@ -214,13 +214,12 @@ func (e *pythonEmitter) render(value typ, name string) string {
 			return fmt.Sprintf("_builtins.dict[_builtins.str, %s]", rendered)
 		}
 		fields := make([]string, 0, len(value.fields))
-		for _, key := range sortedKeys(value.fields) {
-			member := value.fields[key]
-			rendered := e.render(member.value, name+typeIdentifier(key))
+		for _, member := range value.fields {
+			rendered := e.render(member.value, name+typeIdentifier(member.name))
 			if !member.required {
 				rendered = fmt.Sprintf("_typing.NotRequired[%s]", rendered)
 			}
-			fields = append(fields, fmt.Sprintf("%s: %s", quoted(key), rendered))
+			fields = append(fields, fmt.Sprintf("%s: %s", quoted(member.name), rendered))
 		}
 		name = e.names.unique(name)
 		e.shapes = append(e.shapes, fmt.Sprintf("%s = _typing.TypedDict(%q, {%s})", name, name, strings.Join(fields, ", ")))

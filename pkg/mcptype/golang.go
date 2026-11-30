@@ -34,8 +34,8 @@ func goStruct(value typ) bool {
 	if value.kind != kindObject || len(value.fields) == 0 || value.extra.kind == extraOpen {
 		return false
 	}
-	for name := range value.fields {
-		if name == "-" || !goTagName.MatchString(name) {
+	for _, member := range value.fields {
+		if member.name == "-" || !goTagName.MatchString(member.name) {
 			return false
 		}
 	}
@@ -108,17 +108,16 @@ func writeGo(out *strings.Builder, value typ) {
 	}
 }
 
-func writeGoStruct(out *strings.Builder, fields map[string]field) {
+func writeGoStruct(out *strings.Builder, fields []field) {
 	names := newNameAllocator()
 	out.WriteString("struct {\n")
-	for _, name := range sortedKeys(fields) {
-		member := fields[name]
-		tagName := name
+	for _, member := range fields {
+		tagName := member.name
 		if !member.required {
 			tagName += ",omitempty"
 		}
 		out.WriteByte('\t')
-		out.WriteString(names.unique(typeIdentifier(name)))
+		out.WriteString(names.unique(typeIdentifier(member.name)))
 		out.WriteByte(' ')
 		// A struct cannot contain a recursive type by value, since that type may contain the struct.
 		pointer := !member.required || member.value.kind == kindDeclared && member.value.ref.cyclic

@@ -81,13 +81,13 @@ const (
 // typ is the type a schema describes.
 type typ struct {
 	kind       typeKind
-	literal    Value            // kindLiteral
-	min        int              // kindTuple: required prefix length
-	fields     map[string]field // kindObject
-	definition string           // The definition or title that names it, until shared
-	extra      extra            // kindTuple rest, kindObject additional properties
-	items      []typ            // kindArray item, kindTuple prefix, kindUnion, kindIntersection
-	ref        *declaration     // kindDeclared
+	literal    Value        // kindLiteral
+	min        int          // kindTuple: required prefix length
+	fields     []field      // kindObject, by name
+	definition string       // The definition or title that names it, until shared
+	extra      extra        // kindTuple rest, kindObject additional properties
+	items      []typ        // kindArray item, kindTuple prefix, kindUnion, kindIntersection
+	ref        *declaration // kindDeclared
 }
 
 type extraKind uint8
@@ -106,6 +106,7 @@ type extra struct {
 }
 
 type field struct {
+	name     string
 	value    typ
 	required bool
 }
@@ -115,7 +116,7 @@ type field struct {
 // misspelled argument fails excess-property checks rather than reaching a server that ignores it,
 // and a result keeps its fields under Omit, which an index signature would reduce to unknown. An
 // implicit object therefore names no fields.
-func objectType(fields map[string]field, extra extra) typ {
+func objectType(fields []field, extra extra) typ {
 	if len(fields) > 0 && extra.kind == extraImplicit {
 		extra.kind = extraClosed
 	}
@@ -150,6 +151,8 @@ func parseShape(ctx context.Context, schema Object, files bool) (shape, error) {
 	}
 	return result, nil
 }
+
+func byName(member field, name string) int { return strings.Compare(member.name, name) }
 
 var escapePointerToken = strings.NewReplacer("~", "~0", "/", "~1")
 
@@ -470,23 +473,20 @@ func (p *parser) parse(schema Value, depth int) (typ, error) {
 	}
 	_, hasProperties := object["properties"]
 	if kind == "object" || !isString && hasProperties {
-		fields := map[string]field{}
 		properties, _ := object["properties"].(Object)
+		fields := make([]field, 0, len(properties))
 		for _, key := range sortedKeys(properties) {
 			value, err := p.parse(properties[key], depth+1)
 			if err != nil {
 				return typ{}, err
 			}
-			fields[key] = field{value: value}
+			fields = append(fields, field{name: key, value: value})
 		}
-		if len(fields) > 0 {
-			required, _ := object["required"].([]Value)
-			for _, entry := range required {
-				if name, ok := entry.(string); ok {
-					if property, exists := fields[name]; exists {
-						property.required = true
-						fields[name] = property
-					}
+		required, _ := object["required"].([]Value)
+		for _, entry := range required {
+			if name, ok := entry.(string); ok {
+				if i, exists := slices.BinarySearchFunc(fields, name, byName); exists {
+					fields[i].required = true
 				}
 			}
 		}

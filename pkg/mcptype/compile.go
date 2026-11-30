@@ -3,7 +3,6 @@ package mcptype
 import (
 	"context"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 )
@@ -121,8 +120,8 @@ func (s *sharing) count(value typ, named bool) {
 	for _, item := range value.items {
 		s.count(item, false)
 	}
-	for _, name := range sortedKeys(value.fields) {
-		s.count(value.fields[name].value, false)
+	for _, member := range value.fields {
+		s.count(member.value, false)
 	}
 	if value.extra.value != nil {
 		s.count(*value.extra.value, false)
@@ -152,31 +151,18 @@ func (s *sharing) mention(key string, source typ, definition string, cyclic, nam
 // key order, then Etc if it has more. A field is named by the definition or title that names its
 // type, or else by its own name.
 func structuralLabel(value typ) string {
-	names := make([]string, 0, 3)
-	for name := range value.fields {
-		switch {
-		case len(names) < cap(names):
-			names = append(names, name)
-		case name < names[len(names)-1]:
-			names[len(names)-1] = name
-		default:
-			continue
-		}
-		slices.Sort(names)
-	}
-
 	var label strings.Builder
-	for _, name := range names {
-		member := value.fields[name].value
+	for _, member := range value.fields[:min(3, len(value.fields))] {
+		name := member.name
 		switch {
-		case member.kind == kindDeclared && member.ref.definition != "":
-			name = member.ref.definition
-		case member.definition != "":
-			name = member.definition
+		case member.value.kind == kindDeclared && member.value.ref.definition != "":
+			name = member.value.ref.definition
+		case member.value.definition != "":
+			name = member.value.definition
 		}
 		label.WriteString(typeIdentifier(name))
 	}
-	if len(value.fields) > len(names) {
+	if len(value.fields) > 3 {
 		label.WriteString("Etc")
 	}
 	return label.String()
@@ -201,10 +187,9 @@ func (s *sharing) rewriteWithin(value typ) typ {
 	for i, item := range value.items {
 		value.items[i] = s.rewrite(item)
 	}
-	value.fields = maps.Clone(value.fields)
-	for _, name := range sortedKeys(value.fields) {
-		member := value.fields[name]
-		value.fields[name] = field{value: s.rewrite(member.value), required: member.required}
+	value.fields = slices.Clone(value.fields)
+	for i, member := range value.fields {
+		value.fields[i].value = s.rewrite(member.value)
 	}
 	if value.extra.value != nil {
 		item := s.rewrite(*value.extra.value)
@@ -270,9 +255,8 @@ func spell(out *strings.Builder, value typ, seen map[*declaration]int) {
 	for _, item := range value.items {
 		spell(out, item, seen)
 	}
-	for _, name := range sortedKeys(value.fields) {
-		member := value.fields[name]
-		fmt.Fprintf(out, "%s%t", quoted(name), member.required)
+	for _, member := range value.fields {
+		fmt.Fprintf(out, "%s%t", quoted(member.name), member.required)
 		spell(out, member.value, seen)
 	}
 	if value.kind == kindTuple || value.kind == kindObject {

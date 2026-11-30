@@ -65,13 +65,12 @@ func renderTypeScript(value typ) string {
 		return "[" + strings.Join(items, ", ") + "]"
 	case kindObject:
 		entries := make([]string, 0, len(value.fields)+1)
-		for _, name := range sortedKeys(value.fields) {
-			field := value.fields[name]
+		for _, member := range value.fields {
 			optional := ""
-			if !field.required {
+			if !member.required {
 				optional = "?"
 			}
-			entries = append(entries, fmt.Sprintf("%s%s: %s;", quoted(name), optional, renderTypeScript(field.value)))
+			entries = append(entries, fmt.Sprintf("%s%s: %s;", quoted(member.name), optional, renderTypeScript(member.value)))
 		}
 		switch value.extra.kind {
 		case extraImplicit:
