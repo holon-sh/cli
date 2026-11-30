@@ -22,10 +22,10 @@ func TestCheck(t *testing.T) {
 			"effects and rules",
 			[]string{
 				`{"name":"get",` + input + `,"annotations":{"readOnlyHint":true}},{"name":"add",` + input + `,"annotations":{"destructiveHint":false}}`,
-				`{"name":"run",` + input + `}`,
+				`{"name":"run",` + input + `},{"name":"stop",` + input + `}`,
 			},
 			map[string]protocol.AccessRule{"get": {}, "remove": {}},
-			[]Finding{{RuleUndeclaredEffect, "run"}, {RuleUnlistedTool, "remove"}},
+			[]Finding{{RuleUndeclaredEffect, "run"}, {RuleUndeclaredEffect, "stop"}, {RuleUnlistedTool, "remove"}},
 			"",
 		},
 		{"listed twice before an invalid tool", []string{get, get + `,` + invalid}, nil, nil, "tool get is listed twice"},
