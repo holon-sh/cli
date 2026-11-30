@@ -3,7 +3,6 @@ package mcptype
 import (
 	"context"
 	"fmt"
-	"maps"
 	"strconv"
 	"strings"
 )
@@ -48,22 +47,14 @@ func generatePythonPackage(ctx context.Context, request generateRequest, catalog
 	if err != nil {
 		return nil, err
 	}
-	renamed := map[string]map[string]string{}
-	for binding, tools := range catalogs {
-		methods := pythonMethods(tools)
-		maps.DeleteFunc(methods, func(tool, method string) bool { return tool == method })
-		if len(methods) > 0 {
-			renamed[binding] = methods
-		}
-	}
 	// Go's ASCII quoted literals also evaluate as Python strings.
 	var own Value
 	ownName := ""
 	if request.OwnTools != nil {
 		own, ownName = request.Own, request.Own
 	}
+	body, ownTypes, renamed := generatePython(catalogs, events, ownName, request.own)
 	literal := strconv.QuoteToASCII(string(encode([]Value{request.caller(), request.contracts, renamed, own})))
-	body, ownTypes := generatePython(catalogs, events, ownName, request.own)
 	module := strings.Join([]string{
 		pythonHeader,
 		body,

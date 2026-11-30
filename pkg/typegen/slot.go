@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"os"
 	"path"
@@ -57,14 +58,18 @@ func slotEntries(directory string) ([]os.DirEntry, error) {
 	return slices.DeleteFunc(entries, func(entry os.DirEntry) bool { return entry.Name() == "__pycache__" }), err
 }
 
-// owned reports whether data opens with the banner mcptype writes after a // or # comment leader.
-func owned(data []byte) bool {
-	for _, leader := range []string{"// ", "# "} {
-		if rest, ok := bytes.CutPrefix(data, []byte(leader)); ok {
-			return bytes.HasPrefix(rest, []byte(mcpcontract.Marker+" app="))
-		}
+// owned reports whether the file at name opens with the banner mcptype writes after a // or # comment leader.
+func owned(name string) bool {
+	file, err := os.Open(name)
+	if err != nil {
+		return false
 	}
-	return false
+	defer func() { _ = file.Close() }()
+	const banner = mcpcontract.Marker + " app="
+	head := make([]byte, len("// "+banner))
+	n, _ := io.ReadFull(file, head)
+	prefix := string(head[:n])
+	return strings.HasPrefix(prefix, "// "+banner) || strings.HasPrefix(prefix, "# "+banner)
 }
 
 // generatedSlot reports whether the project at dir holds a target's generated clients: regular files
@@ -76,8 +81,7 @@ func generatedSlot(dir, target string) bool {
 		return false
 	}
 	return !slices.ContainsFunc(entries, func(entry os.DirEntry) bool {
-		data, err := os.ReadFile(filepath.Join(directory, entry.Name()))
-		return !entry.Type().IsRegular() || err != nil || !owned(data)
+		return !entry.Type().IsRegular() || !owned(filepath.Join(directory, entry.Name()))
 	})
 }
 

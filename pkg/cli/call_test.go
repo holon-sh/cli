@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -48,6 +49,36 @@ func TestListPrintsTheHandshakeAndEachListing(t *testing.T) {
 	}
 	if strings.Contains(got, "Resources") {
 		t.Errorf("list printed resources the server does not advertise:\n%s", got)
+	}
+}
+
+func TestListWithUnsupportedResourceTemplates(t *testing.T) {
+	for _, tc := range []struct {
+		code    int64
+		wantErr string
+	}{
+		{jsonrpc.CodeMethodNotFound, ""},
+		{jsonrpc.CodeInternalError, "template listing failed"},
+	} {
+		server := mcp.NewServer(&mcp.Implementation{Name: "catalog", Version: "1"}, nil)
+		server.AddResource(&mcp.Resource{URI: "file:///orders", Name: "orders"}, nil)
+		server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+			return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+				if method == "resources/templates/list" {
+					return nil, &jsonrpc.Error{Code: tc.code, Message: "template listing failed"}
+				}
+				return next(ctx, method, req)
+			}
+		})
+		live := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+		t.Cleanup(live.Close)
+		got := run(t, tc.wantErr, "list", live.URL, "--json")
+		if tc.wantErr == "" {
+			var c catalog
+			if err := json.Unmarshal([]byte(got), &c); err != nil || len(c.Resources) != 1 || c.Resources[0].Name != "orders" || c.ResourceTemplates == nil || len(c.ResourceTemplates) != 0 {
+				t.Fatalf("unexpected catalog: %s", got)
+			}
+		}
 	}
 }
 

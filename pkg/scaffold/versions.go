@@ -49,7 +49,7 @@ func (r registries) resolve(ctx context.Context, language, cliVersion string) (V
 			})
 		}
 	}
-	npm := func(pin *string, pkg string) { lookup(pin, "npm "+pkg, r.npm+"/"+url.PathEscape(pkg)) }
+	npm := func(pin *string, pkg string) { lookup(pin, "npm "+pkg, r.npm+"/"+url.PathEscape(pkg)+"/latest") }
 	pypi := func(pin *string, pkg string) { lookup(pin, "PyPI "+pkg, r.pypi+"/pypi/"+url.PathEscape(pkg)+"/json") }
 	npm(&v.UI, typegen.NodePackages[typegen.TargetUI])
 	switch language {
@@ -69,13 +69,13 @@ func newest(ctx context.Context, location string) (string, error) {
 		return "", err
 	}
 	var document struct {
-		DistTags struct{ Latest string } `json:"dist-tags"`
-		Info     struct{ Version string }
+		Version string
+		Info    struct{ Version string }
 	}
 	if err := json.Unmarshal(data, &document); err != nil {
 		return "", err
 	}
-	if version := cmp.Or(document.DistTags.Latest, document.Info.Version); version != "" {
+	if version := cmp.Or(document.Version, document.Info.Version); version != "" {
 		return version, nil
 	}
 	return "", errors.New("no release")
