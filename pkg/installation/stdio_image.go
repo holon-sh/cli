@@ -12,7 +12,7 @@ import (
 	"github.com/holon-sh/cli/pkg/ociimage"
 )
 
-//go:embed bridge-payloads/*
+//go:embed bridge-payloads/*.*
 var bridgePayloads embed.FS
 
 var bridges, _ = fs.Sub(bridgePayloads, "bridge-payloads")

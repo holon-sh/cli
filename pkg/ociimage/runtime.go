@@ -70,17 +70,20 @@ func AdaptRuntime(ctx context.Context, repository oras.Target, image *Image, opt
 	if image.OS != "linux" || image.platform != nil && image.platform.Architecture != image.Architecture {
 		return errors.New("stdio image platform does not match Linux image configuration")
 	}
-	name := "linux-" + image.Architecture
-	metadata, err := fs.ReadFile(options.Bridges, name+".json")
-	if errors.Is(err, fs.ErrNotExist) {
+	if !SupportedPlatform(ocispec.Platform{OS: image.OS, Architecture: image.Architecture}) {
 		return fmt.Errorf("unsupported bridge architecture %q", image.Architecture)
 	}
+	name := "linux-" + image.Architecture
+	metadata, err := fs.ReadFile(options.Bridges, name+".json")
 	if err != nil {
 		return err
 	}
 	var payload bridge
 	if err := json.Unmarshal(metadata, &payload); err != nil {
 		return err
+	}
+	if image.RootFS.Type != "layers" || len(image.RootFS.DiffIDs) != len(image.Layers)+len(image.appended) {
+		return errors.New("image rootfs does not match its layers")
 	}
 	for _, layer := range image.Layers {
 		if err := checkLayer(ctx, repository, options.CheckedLayers, layer); err != nil {
@@ -93,14 +96,11 @@ func AdaptRuntime(ctx context.Context, repository oras.Target, image *Image, opt
 	launcher := []string{
 		BridgePath, "serve", "--listen", ":3000", "--protocol-version", mcpbridge.ProtocolVersion, "--allow-origin", options.Origin, "--",
 	}
-	var executable string
-	for _, args := range [][]string{image.Config.Entrypoint, image.Config.Cmd} {
-		if len(args) != 0 {
-			executable = args[0]
-			break
-		}
+	args := image.Config.Entrypoint
+	if len(args) == 0 {
+		args = image.Config.Cmd
 	}
-	if executable == "" {
+	if len(args) == 0 || args[0] == "" {
 		return errors.New("stdio image has no executable entrypoint or command")
 	}
 	image.Runtime["Entrypoint"], _ = json.Marshal(append(launcher, image.Config.Entrypoint...))
@@ -124,9 +124,6 @@ func AdaptRuntime(ctx context.Context, repository oras.Target, image *Image, opt
 		if err := repository.Push(ctx, layer, bytes.NewReader(data)); err != nil {
 			return err
 		}
-	}
-	if image.RootFS.Type != "layers" || len(image.RootFS.DiffIDs) != len(image.Layers)+len(image.appended) {
-		return errors.New("image rootfs does not match its layers")
 	}
 	image.AppendLayer(layer, payload.DiffID, "holon stdio bridge")
 	return nil

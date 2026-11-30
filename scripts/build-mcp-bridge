@@ -8,5 +8,4 @@ for arch in amd64 arm64; do
   CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -buildvcs=false \
     -ldflags='-s -w' -o "$binaries/linux-$arch" github.com/holon-sh/mcp-bridge/cmd/mcp-bridge
 done
-rm -f "$payloads"/linux-*
-go run ./scripts/bridgelayer "$payloads" "$binaries"/linux-*
+GOOS="$(go env GOHOSTOS)" GOARCH="$(go env GOHOSTARCH)" go run ./scripts/bridgelayer "$payloads" "$binaries"/linux-*
