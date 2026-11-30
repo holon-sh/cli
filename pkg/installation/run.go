@@ -125,8 +125,10 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, options buildOpt
 	if err != nil {
 		return protocol.AppsRequest{}, err
 	}
-	if err := currentTypeSources(prepared); err != nil {
-		return protocol.AppsRequest{}, err
+	if options.host != protocol.DevHost {
+		if err := currentTypeSources(prepared); err != nil {
+			return protocol.AppsRequest{}, err
+		}
 	}
 	return protocol.AppsRequest{RequestID: strings.ToLower(rand.Text()), Apps: built.declarations()}, nil
 }
