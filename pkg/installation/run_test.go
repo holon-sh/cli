@@ -39,7 +39,6 @@ import (
 	"github.com/holon-sh/cli/pkg/recipe"
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
-	"github.com/holon-sh/typ"
 )
 
 func executeCommand(ctx context.Context, args []string, stdout, stderr io.Writer, config commandConfig) error {
@@ -593,7 +592,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 	if !reflect.DeepEqual(config.Config, wantConfig) || labels["io.modelcontextprotocol.server.name"] != "io.github.acme/prod" {
 		t.Fatalf("image config %+v, labels %v", config.Config, labels)
 	}
-	if len(index.Manifests) != 2 || index.Manifests[1].ArtifactType != typ.MediaType || index.Annotations[ociimage.DigestAnnotation] == "" {
+	if len(index.Manifests) != 2 || index.Manifests[1].ArtifactType != ociimage.ContractMediaType || index.Annotations[ociimage.DigestAnnotation] == "" {
 		t.Fatalf("image index %+v", index)
 	}
 	repository, err := imageRepository(strings.TrimPrefix(h.registryServer.URL, "https://")+"/holon/upload/prod", "grant-secret", h.registryServer.Client())

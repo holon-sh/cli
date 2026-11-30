@@ -577,5 +577,8 @@ func TestDecodesEveryDepth(t *testing.T) {
 		if output, err := compile.CombinedOutput(); err != nil {
 			t.Fatalf("generated types do not compile and decode: %v\n%s", err, output)
 		}
+		if clients := read(t, app, "holon/clients.go"); !strings.Contains(clients, `"`+GoRuntimeModule+`"`) {
+			t.Fatalf("generated clients do not import %s:\n%s", GoRuntimeModule, clients)
+		}
 	})
 }

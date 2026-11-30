@@ -7,7 +7,6 @@ import (
 	"fmt"
 
 	"github.com/containerd/containerd/v2/core/images"
-	"github.com/holon-sh/typ"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2"
@@ -58,7 +57,7 @@ func rewrite(
 		manifests := make([]ocispec.Descriptor, 0, len(children))
 		executable := false
 		for _, child := range children {
-			if child.ArtifactType == typ.MediaType {
+			if child.ArtifactType == ContractMediaType {
 				manifests = append(manifests, child)
 				continue
 			}
