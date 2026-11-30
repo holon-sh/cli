@@ -78,8 +78,8 @@ func TestCheckRefusesWhatHolonWouldNotRun(t *testing.T) {
 
 func TestResolve(t *testing.T) {
 	bodies := map[string]string{
-		"/holon-ui":              `{"dist-tags": {"latest": "0.0.1-dev.11"}}`,
-		"/holon-sh":              `{"dist-tags": {"latest": "0.0.1-dev.6"}}`,
+		"/holon-ui/latest":       `{"version": "0.0.1-dev.11"}`,
+		"/holon-sh/latest":       `{"version": "0.0.1-dev.6"}`,
 		"/pypi/holon-sh/json":    `{"info": {"version": "0.0.1.dev5"}}`,
 		"/pypi/holon-types/json": `{"info": {"version": "0.0.1.dev20"}}`,
 	}
