@@ -125,7 +125,7 @@ func (w *devWatcher) observe(root, path string, op fsnotify.Op) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if base := filepath.Base(path); base == dockerignoreFile || base == ".gitignore" {
+	if slices.Contains([]string{dockerignoreFile, ".gitignore", ".gitmodules", ".git"}, filepath.Base(path)) {
 		return true, w.watchTree(rules, filepath.Dir(path))
 	}
 	if dir && !below && op.Has(fsnotify.Create) {

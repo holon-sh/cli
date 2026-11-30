@@ -312,11 +312,13 @@ func (f *reloadFixture) created() int {
 	return f.creates
 }
 
-func TestDevWatchesDirectoriesCreatedWhileRunning(t *testing.T) {
-	root, err := filepath.EvalSymlinks(t.TempDir())
+func TestDevWatchesWhatBecomesSourceWhileRunning(t *testing.T) {
+	checkout, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
+	testfiles.Write(t, checkout, map[string]string{".git/HEAD": "", ".gitignore": "/app/plugins/\n", "app/plugins/tool.py": ""})
+	root := filepath.Join(checkout, "app")
 	manifest := manifestSpec{file: filepath.Join(root, "holon.yaml"), Apps: []manifestApp{{Path: root}}}
 	watcher, err := newDevWatcher(manifest, watchFiles, clock.RealClock{}, nil)
 	if err != nil {
@@ -339,6 +341,12 @@ func TestDevWatchesDirectoriesCreatedWhileRunning(t *testing.T) {
 	}
 	changed()
 	testfiles.Write(t, root, map[string]string{"new/deep/server.ts": "// saved"})
+	changed()
+	if err := os.Mkdir(filepath.Join(root, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	changed()
+	testfiles.Write(t, root, map[string]string{"plugins/tool.py": "# saved"})
 	changed()
 }
 
