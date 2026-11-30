@@ -211,11 +211,13 @@ func TestStdioMultiArchitectureBuild(t *testing.T) {
 	if len(result.Manifests) != 2 {
 		t.Fatal("multi-architecture index lost")
 	}
+	var bridgeLayers []digest.Digest
 	for i, child := range result.Manifests {
 		if !cmp.Equal(child.Platform, children[i].Platform) {
 			t.Fatalf("child platform changed: %#v", child)
 		}
 		manifest, config := preparedConfig(t, registry, host+"/holon/upload/echo@"+child.Digest.String())
+		bridgeLayers = append(bridgeLayers, manifest.Layers[1].Digest)
 		zipper, err := gzip.NewReader(bytes.NewReader(registry.items["holon/upload/echo/blobs/"+manifest.Layers[1].Digest.String()].data))
 		if err != nil {
 			t.Fatal(err)
@@ -248,5 +250,19 @@ func TestStdioMultiArchitectureBuild(t *testing.T) {
 		if _, err := archive.Next(); err != io.EOF {
 			t.Fatalf("unexpected bridge files: %v", err)
 		}
+	}
+	if _, err := shipApps(t.Context(), manifestSpec{Apps: []manifestApp{app}}, &imageUpload{grant: grant, client: options.HTTPClient}, options); err != nil {
+		t.Fatal(err)
+	}
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	uploaded := 0
+	for _, data := range registry.uploads {
+		if slices.Contains(bridgeLayers, digest.FromBytes(data)) {
+			uploaded++
+		}
+	}
+	if uploaded != len(bridgeLayers) {
+		t.Fatalf("bridge layers uploaded %d times over two deploys, want once each", uploaded)
 	}
 }
