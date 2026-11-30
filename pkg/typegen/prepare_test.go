@@ -301,8 +301,11 @@ func TestASourceThatLinksOutsideItselfIsRefused(t *testing.T) {
 	if err := os.Symlink(filepath.Join(outside, "hosts"), filepath.Join(orders, "hosts")); err != nil {
 		t.Fatal(err)
 	}
-	answers := &Served{ServerInfo: json.RawMessage(`{"name":"example.com/orders","version":"1.0.0"}`)}
-	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: orders, Served: answers}}, Options{}); err == nil {
+	source := Path{Dir: orders, Served: &Served{ServerInfo: json.RawMessage(`{"name":"example.com/orders","version":"1.0.0"}`)}}
+	if _, err := ResolveDocument(t.Context(), Source{Server: source}, Options{}); err == nil {
 		t.Fatal("ResolveDocument accepted a link out of the source")
+	}
+	if err := Generate(t.Context(), []Consumer{{Name: "orders", Dir: orders, Server: source}}, Options{}); err == nil {
+		t.Fatal("Generate accepted a link out of the source")
 	}
 }

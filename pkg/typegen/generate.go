@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"sync"
 	"time"
 
@@ -46,9 +45,9 @@ func (o Options) defaults() Options {
 }
 
 type preparedSource struct {
-	origin, name, entry, language string
-	metadata                      *mcpcontract.Metadata
-	server                        *mcpregistry.Descriptor
+	origin, entry, language string
+	metadata                *mcpcontract.Metadata
+	server                  *mcpregistry.Descriptor
 }
 
 func (s *preparedSource) extract(result *Served) error {
@@ -143,12 +142,12 @@ func (p *Prepared) Servers() map[string]*mcpregistry.Descriptor {
 // Documents returns the own and dependency documents by digest, preserving fetched bytes.
 func (p *Prepared) Documents() map[string]*Document { return maps.Clone(p.documents) }
 
-func prepareSource(name string, path Path) (*preparedSource, error) {
+func prepareSource(path Path) (*preparedSource, error) {
 	origin, entry, language, err := serverEntry(path.Dir)
 	if err != nil {
 		return nil, err
 	}
-	s := &preparedSource{origin: origin, name: name, entry: entry, language: language, metadata: &mcpcontract.Metadata{}}
+	s := &preparedSource{origin: origin, entry: entry, language: language, metadata: &mcpcontract.Metadata{}}
 	descriptor, err := readDescriptor(origin)
 	switch {
 	case err != nil:
@@ -158,8 +157,7 @@ func prepareSource(name string, path Path) (*preparedSource, error) {
 	case language == "go":
 		return nil, fmt.Errorf("%s: a Go server source needs a server.json beside its entry", origin)
 	}
-	_, err = SnapshotSource(name, origin, "")
-	if err == nil && path.Served != nil && language != "go" {
+	if path.Served != nil && language != "go" {
 		err = s.extract(path.Served)
 	}
 	return s, err
@@ -201,8 +199,7 @@ func Prepare(ctx context.Context, consumers []Consumer, options Options) (*Prepa
 			if _, done := p.paths[path.Dir]; path.Dir == "" || done {
 				continue
 			}
-			name := strconv.Itoa(len(p.paths))
-			s, err := prepareSource(name, path)
+			s, err := prepareSource(path)
 			if err != nil {
 				return nil, err
 			}
@@ -343,7 +340,8 @@ func generateTypes(ctx context.Context, target string, request mcptype.GenerateR
 }
 
 // Generate maps #holon-sh and #holon-ui to the clients in package.json, installs missing declared
-// SDK runtimes with the project's package manager, prepares clients, and writes the project slots.
+// SDK runtimes with the project's package manager, refuses a path source that links outside itself,
+// prepares clients, and writes the project slots.
 func Generate(ctx context.Context, consumers []Consumer, options Options) error {
 	release, err := AcquireLocks(consumers)
 	if err != nil {
@@ -364,6 +362,23 @@ func Generate(ctx context.Context, consumers []Consumer, options Options) error 
 			}
 			if err != nil {
 				return fmt.Errorf("%s: %w", c.Name, err)
+			}
+		}
+	}
+	checked := map[string]bool{}
+	for _, c := range consumers {
+		for _, source := range append([]Source{{Server: c.Server}}, c.Sources...) {
+			path, _ := source.Server.(Path)
+			if path.Dir == "" || checked[path.Dir] {
+				continue
+			}
+			checked[path.Dir] = true
+			origin, _, _, err := serverEntry(path.Dir)
+			if err == nil {
+				_, err = SnapshotSource(origin, origin, "")
+			}
+			if err != nil {
+				return err
 			}
 		}
 	}

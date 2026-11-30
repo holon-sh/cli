@@ -26,7 +26,10 @@ func ResolveDocument(ctx context.Context, source Source, options Options) (*Docu
 	o := options.defaults()
 	switch server := source.Server.(type) {
 	case Path:
-		prepared, err := prepareSource("source", server)
+		prepared, err := prepareSource(server)
+		if err == nil {
+			_, err = SnapshotSource(prepared.origin, prepared.origin, "")
+		}
 		if err != nil {
 			return nil, err
 		}
