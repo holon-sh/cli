@@ -121,17 +121,17 @@ func (w *devWatcher) observe(root, path string, op fsnotify.Op) (bool, error) {
 	}
 	info, statErr := os.Stat(path)
 	dir := statErr == nil && info.IsDir()
-	ignored, _, err := rules.Ignored(path, dir)
+	ignored, below, err := rules.Ignored(path, dir)
 	if err != nil {
 		return false, err
 	}
-	rule := slices.Contains([]string{dockerignoreFile, ".gitignore"}, filepath.Base(path))
-	if rule {
-		err = w.watchTree(rules, filepath.Dir(path))
-	} else if op.Has(fsnotify.Create) && dir {
+	if base := filepath.Base(path); base == dockerignoreFile || base == ".gitignore" {
+		return true, w.watchTree(rules, filepath.Dir(path))
+	}
+	if dir && !below && op.Has(fsnotify.Create) {
 		err = w.watchTree(rules, path)
 	}
-	return !ignored || rule, err
+	return !ignored, err
 }
 
 // editorFiles are what editors write beside a file while saving it: backups, vim's write test and swap
