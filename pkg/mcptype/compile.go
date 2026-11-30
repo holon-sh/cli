@@ -229,6 +229,13 @@ func (s *sharing) reference(shared *sharedType) typ {
 	return typ{kind: kindDeclared, ref: shared.declaration}
 }
 
+func key(value typ) string {
+	if value.kind == kindDeclared {
+		return value.ref.key
+	}
+	return value.definition + value.key.digest
+}
+
 func compileCatalogs(ctx context.Context, request generateRequest, entries func(contract) map[string]contractTool, files bool) (map[string]catalog, error) {
 	catalogs := make(map[string]catalog, len(request.contracts))
 	for _, name := range sortedKeys(request.contracts) {
