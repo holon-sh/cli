@@ -58,7 +58,7 @@ func buildGrant(server *httptest.Server) protocol.UploadGrant {
 	return protocol.UploadGrant{Grant: "grant-secret", Registry: strings.TrimPrefix(server.URL, "https://"), Repositories: map[string]string{"alpha": "holon/upload/alpha"}}
 }
 
-var sourceFiles = testfiles.Write[string]
+var sourceFiles = testfiles.Write
 
 const sourcePackage = `{"private":true,"engines":{"node":">=22.20.0 <23"}}`
 

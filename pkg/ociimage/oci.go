@@ -15,6 +15,8 @@ import (
 // BridgePath is where an adapted stdio image holds the mcp-bridge binary that serves it over HTTP.
 const BridgePath = "/mcp-bridge"
 
+const DigestAnnotation = "sh.holon.contract.digest"
+
 // FetchJSON decodes registry metadata, refusing documents larger than 4 MiB.
 func FetchJSON(ctx context.Context, source content.Fetcher, descriptor ocispec.Descriptor, value any) error {
 	if descriptor.Size <= 0 || descriptor.Size > 4<<20 {

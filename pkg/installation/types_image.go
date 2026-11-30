@@ -6,8 +6,8 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/holon-sh/cli/pkg/mcpcontract"
 	"github.com/holon-sh/cli/pkg/typegen"
+	"github.com/holon-sh/typ"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/registry/remote"
@@ -16,7 +16,7 @@ import (
 // pushTypeMetadata keeps every direct dependency blob alive in this repository.
 // The returned digest names the own document, not its liveness manifest.
 func pushTypeMetadata(
-	ctx context.Context, repository *remote.Repository, metadata *mcpcontract.Metadata, documents map[string]*typegen.Document,
+	ctx context.Context, repository *remote.Repository, metadata *typ.Metadata, documents map[string]*typegen.Document,
 ) (ocispec.Descriptor, string, error) {
 	own, err := typegen.NewDocument(metadata)
 	if err != nil {
@@ -28,13 +28,13 @@ func pushTypeMetadata(
 	}
 	layers := make([]ocispec.Descriptor, 0, len(blobs))
 	for _, blob := range blobs {
-		layer, err := oras.PushBytes(ctx, repository, mcpcontract.MediaType, blob.Data)
+		layer, err := oras.PushBytes(ctx, repository, typ.MediaType, blob.Data)
 		if err != nil {
 			return ocispec.Descriptor{}, "", err
 		}
 		layers = append(layers, layer)
 	}
-	descriptor, err := oras.PackManifest(ctx, repository, oras.PackManifestVersion1_1, mcpcontract.MediaType, oras.PackManifestOptions{
+	descriptor, err := oras.PackManifest(ctx, repository, oras.PackManifestVersion1_1, typ.MediaType, oras.PackManifestOptions{
 		Layers:              layers,
 		ManifestAnnotations: map[string]string{ocispec.AnnotationCreated: "1970-01-01T00:00:00Z"},
 	})
@@ -42,7 +42,7 @@ func pushTypeMetadata(
 	return descriptor, own.Digest, err
 }
 
-func imageExpectations(ctx context.Context, image string, options buildOptions) (string, map[string]*mcpcontract.Metadata, error) {
+func imageExpectations(ctx context.Context, image string, options buildOptions) (string, map[string]*typ.Metadata, error) {
 	repository, err := sourceRepository(image, options.HTTPClient)
 	if err != nil {
 		return "", nil, err
@@ -56,7 +56,7 @@ func imageExpectations(ctx context.Context, image string, options buildOptions) 
 	if own == nil || err != nil {
 		return pinned, nil, err
 	}
-	expects := map[string]*mcpcontract.Metadata{}
+	expects := map[string]*typ.Metadata{}
 	for alias, reference := range own.Requires {
 		expected, err := typegen.FetchDocument(ctx, repository.Blobs(), reference)
 		if err != nil {

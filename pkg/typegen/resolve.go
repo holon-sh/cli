@@ -13,10 +13,10 @@ import (
 
 	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/commandenv"
-	"github.com/holon-sh/cli/pkg/mcpcontract"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/om"
 	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/typ"
 )
 
 // ResolveDocument returns one source's contract document without writing anything: a path source
@@ -77,8 +77,8 @@ func compileOpenAPI(ctx context.Context, path OpenAPI) (*Document, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	identity := mcpcontract.Identity{Name: server.Name, Version: cmp.Or(server.Version, unversioned)}
-	return NewDocument(&mcpcontract.Metadata{Identity: identity, Schema: contract})
+	identity := typ.Identity{Name: server.Name, Version: cmp.Or(server.Version, unversioned)}
+	return NewDocument(&typ.Metadata{Identity: identity, Schema: contract})
 }
 
 func endpointClient(alias string, location Endpoint, o Options) *http.Client {
@@ -204,7 +204,7 @@ func resolveRegistry(ctx context.Context, ref Registry, o Options) (*Document, e
 
 // liveContract initializes an MCP session and retrieves its advertised schemas. With a nil identity
 // the server's own serverInfo names the contract; a registry source supplies its record's identity.
-func liveContract(ctx context.Context, location string, identity *mcpcontract.Identity, client *http.Client) (*Document, error) {
+func liveContract(ctx context.Context, location string, identity *typ.Identity, client *http.Client) (*Document, error) {
 	served, contract, err := listServer(ctx, location, client)
 	if err != nil {
 		return nil, err
@@ -216,5 +216,5 @@ func liveContract(ctx context.Context, location string, identity *mcpcontract.Id
 		}
 		return document, nil
 	}
-	return NewDocument(&mcpcontract.Metadata{Identity: *identity, Schema: contract})
+	return NewDocument(&typ.Metadata{Identity: *identity, Schema: contract})
 }

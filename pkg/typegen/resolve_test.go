@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/holon-sh/cli/pkg/mcpcontract"
 	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/typ"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -35,8 +35,8 @@ func liveServer(t *testing.T, name, version string, events bool) *httptest.Serve
 	server := mcp.NewServer(&mcp.Implementation{Name: name, Version: version, Description: name}, options)
 	if options != nil {
 		pages := map[string]*listEventsResult{
-			"":  {Events: []mcpcontract.Event{{Name: "order.shipped", Input: json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}}}`), Payload: json.RawMessage(`{"type":"string"}`)}}, NextCursor: "2"},
-			"2": {Events: []mcpcontract.Event{{Name: "order.opened", Input: json.RawMessage(`{"type":"object"}`), Payload: json.RawMessage(`{}`)}}},
+			"":  {Events: []typ.Event{{Name: "order.shipped", Input: json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}}}`), Payload: json.RawMessage(`{"type":"string"}`)}}, NextCursor: "2"},
+			"2": {Events: []typ.Event{{Name: "order.opened", Input: json.RawMessage(`{"type":"object"}`), Payload: json.RawMessage(`{}`)}}},
 		}
 		if err := mcp.AddReceivingCustomMethod(server, "events/list", func(_ context.Context, _ *mcp.ServerSession, params *listEventsParams) (*listEventsResult, error) {
 			return pages[params.Cursor], nil
@@ -173,7 +173,7 @@ func TestEndpointTokenStaysWithItsOrigin(t *testing.T) {
 }
 
 func TestRegistrySourceResolution(t *testing.T) {
-	identity := mcpcontract.Identity{Name: "example.com/orders", Version: "1.0.0"}
+	identity := typ.Identity{Name: "example.com/orders", Version: "1.0.0"}
 	// A registry record's remote gets no token, even under an alias whose variable is set.
 	live := tokenlessServer(t)
 	mux := http.NewServeMux()
@@ -236,13 +236,13 @@ func TestEndpointSourcesAreNamedByTheServer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if metadata.Identity != (mcpcontract.Identity{Name: "Orders Live", Version: "99"}) {
+	if metadata.Identity != (typ.Identity{Name: "Orders Live", Version: "99"}) {
 		t.Fatalf("live contract = %+v", metadata)
 	}
 	bareServer := liveServer(t, "bare", "", false)
 	defer bareServer.Close()
 	bare, err := ResolveDocument(t.Context(), Source{Server: Endpoint(bareServer.URL)}, Options{HTTPClient: bareServer.Client()})
-	if err != nil || bare.Identity != (mcpcontract.Identity{Name: "bare", Version: "0.0.0"}) {
+	if err != nil || bare.Identity != (typ.Identity{Name: "bare", Version: "0.0.0"}) {
 		t.Fatalf("unversioned contract = %+v, %v", bare, err)
 	}
 	outputs := map[string]string{}

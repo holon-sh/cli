@@ -17,10 +17,9 @@ import (
 	"time"
 
 	"github.com/holon-sh/cli/internal/commandenv"
-	"github.com/holon-sh/cli/pkg/mcpcontract"
-	"github.com/holon-sh/cli/pkg/mcptype"
 	"github.com/holon-sh/cli/pkg/tooling"
 	"github.com/holon-sh/protocol/runtimecontract"
+	"github.com/holon-sh/typ"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -149,7 +148,7 @@ func extractSources(ctx context.Context, root string, sources []*preparedSource,
 			return err
 		}
 		if drift && document != nil {
-			same, err := mcptype.SameContract(s.metadata.Schema, document.Schema)
+			same, err := typ.SameContract(s.metadata.Schema, document.Schema)
 			if err != nil {
 				return err
 			}
@@ -179,7 +178,7 @@ func (s *preparedSource) committedContract() (*Document, error) {
 	if document.Schema == nil {
 		return nil, fmt.Errorf("%s has no contract", path)
 	}
-	if s.metadata.Identity != (mcpcontract.Identity{}) && document.Identity != s.metadata.Identity {
+	if s.metadata.Identity != (typ.Identity{}) && document.Identity != s.metadata.Identity {
 		return nil, fmt.Errorf("%s describes %s@%s but server.json names %s@%s", path, document.Identity.Name, document.Identity.Version, s.metadata.Identity.Name, s.metadata.Identity.Version)
 	}
 	return document, nil

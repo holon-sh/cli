@@ -6,8 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/holon-sh/cli/pkg/mcpcontract"
-	"github.com/holon-sh/cli/pkg/mcptype"
+	"github.com/holon-sh/typ"
 	"github.com/opencontainers/go-digest"
 	"oras.land/oras-go/v2/content"
 	"oras.land/oras-go/v2/registry"
@@ -19,7 +18,7 @@ const MaxContractBytes = 16 << 20
 // Document retains the bytes a registry digest names. Copy Data when publishing;
 // marshaling Metadata again would give a different digest for some valid documents.
 type Document struct {
-	*mcpcontract.Metadata
+	*typ.Metadata
 	Data   []byte
 	Digest string
 }
@@ -29,7 +28,7 @@ func ParseDocument(data []byte) (*Document, error) {
 	if len(data) > MaxContractBytes {
 		return nil, fmt.Errorf("contract document exceeds %d bytes", MaxContractBytes)
 	}
-	metadata, err := mcptype.ParseMetadata(data)
+	metadata, err := typ.ParseMetadata(data)
 	if err != nil {
 		return nil, err
 	}
@@ -37,7 +36,7 @@ func ParseDocument(data []byte) (*Document, error) {
 }
 
 // NewDocument serializes a newly observed contract. Schema numbers retain their precision.
-func NewDocument(metadata *mcpcontract.Metadata) (*Document, error) {
+func NewDocument(metadata *typ.Metadata) (*Document, error) {
 	data, err := json.Marshal(metadata)
 	if err != nil {
 		return nil, err

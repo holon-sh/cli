@@ -19,7 +19,8 @@ import (
 	"testing"
 
 	"github.com/holon-sh/cli/internal/testfiles"
-	"github.com/holon-sh/cli/pkg/mcpcontract"
+	"github.com/holon-sh/cli/pkg/ociimage"
+	"github.com/holon-sh/typ"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -28,16 +29,16 @@ import (
 
 const pythonProvider = "from mcp.server import MCPServer\nserver = MCPServer(\"provider\")\n@server.tool()\ndef read(id: str) -> str:\n    return id\n"
 
-var lookupTool = mcpcontract.Tool{Name: "lookup", Input: json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}`),
+var lookupTool = typ.Tool{Name: "lookup", Input: json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}`),
 	Output: json.RawMessage(`{"type":"object","properties":{"total":{"type":"number"}},"required":["total"],"additionalProperties":false}`)}
 
-func ordersMetadata() *mcpcontract.Metadata {
-	return &mcpcontract.Metadata{Identity: mcpcontract.Identity{Name: "example.com/orders", Version: "1.0.0"},
-		Schema: &mcpcontract.Contract{Tools: []mcpcontract.Tool{lookupTool}}}
+func ordersMetadata() *typ.Metadata {
+	return &typ.Metadata{Identity: typ.Identity{Name: "example.com/orders", Version: "1.0.0"},
+		Schema: &typ.Contract{Tools: []typ.Tool{lookupTool}}}
 }
 
 // document supplies metadata as a source document: its bytes as marshaled, validated only when resolved.
-func document(t *testing.T, metadata *mcpcontract.Metadata) *Document {
+func document(t *testing.T, metadata *typ.Metadata) *Document {
 	t.Helper()
 	data := mustJSON(t, metadata)
 	return &Document{Metadata: metadata, Data: data, Digest: digest.FromBytes(data).String()}
@@ -118,10 +119,10 @@ func needNode(t *testing.T) {
 	}
 }
 
-func listing(tools ...mcpcontract.Tool) Served {
+func listing(tools ...typ.Tool) Served {
 	var pages []json.RawMessage
 	for _, tool := range tools {
-		page, _ := json.Marshal(map[string]any{"tools": []mcpcontract.Tool{tool}})
+		page, _ := json.Marshal(map[string]any{"tools": []typ.Tool{tool}})
 		pages = append(pages, page)
 	}
 	return Served{Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}, Lists: map[string]ServedList{"tools/list": {Pages: pages}}}
@@ -156,7 +157,7 @@ func (response registryResponse) RoundTrip(request *http.Request) (*http.Respons
 }
 
 // imageClient serves an index annotated with its document blob; nil metadata leaves the index without a contract.
-func imageClient(t *testing.T, metadata *mcpcontract.Metadata) *http.Client {
+func imageClient(t *testing.T, metadata *typ.Metadata) *http.Client {
 	t.Helper()
 	type document struct {
 		descriptor ocispec.Descriptor
@@ -171,8 +172,8 @@ func imageClient(t *testing.T, metadata *mcpcontract.Metadata) *http.Client {
 	}
 	index := ocispec.Index{Manifests: []ocispec.Descriptor{}}
 	if metadata != nil {
-		layer := add(mcpcontract.MediaType, metadata)
-		index.Annotations = map[string]string{mcpcontract.DigestAnnotation: layer.Digest.String()}
+		layer := add(typ.MediaType, metadata)
+		index.Annotations = map[string]string{ociimage.DigestAnnotation: layer.Digest.String()}
 	}
 	index.SchemaVersion = 2
 	descriptor := add(ocispec.MediaTypeImageIndex, index)
@@ -195,7 +196,7 @@ func imageClient(t *testing.T, metadata *mcpcontract.Metadata) *http.Client {
 }
 
 // authenticatedRegistry serves imageClient's documents only with HTTP basic credentials user:secret.
-func authenticatedRegistry(t *testing.T, metadata *mcpcontract.Metadata) *http.Client {
+func authenticatedRegistry(t *testing.T, metadata *typ.Metadata) *http.Client {
 	t.Helper()
 	inner := imageClient(t, metadata).Transport
 	return &http.Client{Transport: registryResponse(func(request *http.Request) (*http.Response, error) {

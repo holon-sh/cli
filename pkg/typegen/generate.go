@@ -14,9 +14,8 @@ import (
 	"time"
 
 	"github.com/gofrs/flock"
-	"github.com/holon-sh/cli/pkg/mcpcontract"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
-	"github.com/holon-sh/cli/pkg/mcptype"
+	"github.com/holon-sh/typ"
 	"github.com/opencontainers/go-digest"
 )
 
@@ -46,7 +45,7 @@ func (o Options) defaults() Options {
 
 type preparedSource struct {
 	origin, entry, language string
-	metadata                *mcpcontract.Metadata
+	metadata                *typ.Metadata
 	server                  *mcpregistry.Descriptor
 }
 
@@ -56,7 +55,7 @@ func (s *preparedSource) extract(result *Served) error {
 		return fmt.Errorf("%s: %w", s.origin, err)
 	}
 	s.metadata.Schema = contract
-	if s.metadata.Identity == (mcpcontract.Identity{}) {
+	if s.metadata.Identity == (typ.Identity{}) {
 		descriptor, err := parseDescriptor(result.ServerInfo)
 		if err != nil {
 			return fmt.Errorf("%s: %w; declare the server's name, version and description in its MCP constructor, or add a server.json", s.origin, err)
@@ -69,7 +68,7 @@ func (s *preparedSource) extract(result *Served) error {
 type preparedConsumer struct {
 	Consumer
 	server   *preparedSource
-	metadata *mcpcontract.Metadata
+	metadata *typ.Metadata
 	packages map[string]map[string][]byte // files by target
 	document *Document
 }
@@ -120,8 +119,8 @@ func fetchSources(ctx context.Context, consumers []Consumer, o Options) func() m
 
 // Metadata returns each consumer's own contract document (identity, extracted contract and the
 // expectations it holds of its sources) by consumer name.
-func (p *Prepared) Metadata() map[string]*mcpcontract.Metadata {
-	result := map[string]*mcpcontract.Metadata{}
+func (p *Prepared) Metadata() map[string]*typ.Metadata {
+	result := map[string]*typ.Metadata{}
 	for _, c := range p.consumers {
 		result[c.Name] = c.metadata
 	}
@@ -147,7 +146,7 @@ func prepareSource(path Path) (*preparedSource, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &preparedSource{origin: origin, entry: entry, language: language, metadata: &mcpcontract.Metadata{}}
+	s := &preparedSource{origin: origin, entry: entry, language: language, metadata: &typ.Metadata{}}
 	descriptor, err := readDescriptor(origin)
 	switch {
 	case err != nil:
@@ -254,8 +253,8 @@ func (p *preparation) prepareConsumer(ctx context.Context, c *preparedConsumer) 
 	if c.metadata != nil {
 		return fmt.Errorf("contract dependency cycle at %s", c.Name)
 	}
-	identity := mcpcontract.Identity{Name: c.Name, Version: unversioned}
-	var schema *mcpcontract.Contract
+	identity := typ.Identity{Name: c.Name, Version: unversioned}
+	var schema *typ.Contract
 	if c.server != nil {
 		if !lexicallyInside(c.server.origin, c.Dir) {
 			return fmt.Errorf("%s: own server %s is outside %s", c.Name, c.server.origin, c.Dir)
@@ -270,8 +269,8 @@ func (p *preparation) prepareConsumer(ctx context.Context, c *preparedConsumer) 
 	} else if manifest.Name != "" {
 		identity = manifest
 	}
-	c.metadata = &mcpcontract.Metadata{Identity: identity, Schema: schema, Requires: map[string]string{}}
-	request := mcptype.GenerateRequest{Identity: identity, Requires: map[string]mcpcontract.Identity{}, Contracts: map[string]*mcpcontract.Contract{}, App: c.Name}
+	c.metadata = &typ.Metadata{Identity: identity, Schema: schema, Requires: map[string]string{}}
+	request := typ.GenerateRequest{Identity: identity, Requires: map[string]typ.Identity{}, Contracts: map[string]*typ.Contract{}, App: c.Name}
 	aliases := map[string]Server{}
 	for _, source := range c.Sources {
 		metadata, err := p.resolve(ctx, source)
@@ -310,7 +309,7 @@ func (p *preparation) prepareConsumer(ctx context.Context, c *preparedConsumer) 
 	return nil
 }
 
-func generateTypes(ctx context.Context, target string, request mcptype.GenerateRequest, own *mcpcontract.Metadata, alias string, server bool) (map[string][]byte, error) {
+func generateTypes(ctx context.Context, target string, request typ.GenerateRequest, own *typ.Metadata, alias string, server bool) (map[string][]byte, error) {
 	switch target {
 	case TargetTS:
 		request.Target = "node"
@@ -326,7 +325,7 @@ func generateTypes(ctx context.Context, target string, request mcptype.GenerateR
 		if alias = cmp.Or(alias, request.App); !appName.MatchString(alias) {
 			return nil, fmt.Errorf("cannot derive a client name for the own server from %q; write ALIAS=<own server>", alias)
 		}
-		request.Own, request.OwnTools = alias, cmp.Or(own.Schema, &mcpcontract.Contract{})
+		request.Own, request.OwnTools = alias, cmp.Or(own.Schema, &typ.Contract{})
 	case target == TargetUI && own.Schema != nil:
 		alias = cmp.Or(alias, ServerKey(own.Identity.Name), "app")
 		if _, exists := request.Contracts[alias]; exists {
@@ -336,7 +335,7 @@ func generateTypes(ctx context.Context, target string, request mcptype.GenerateR
 		request.Requires, request.Contracts = maps.Clone(request.Requires), maps.Clone(request.Contracts)
 		request.Requires[alias], request.Contracts[alias] = own.Identity, own.Schema
 	}
-	return mcptype.Generate(ctx, request)
+	return typ.Generate(ctx, request)
 }
 
 // Generate maps #holon-sh and #holon-ui to the clients in package.json, installs missing declared

@@ -26,7 +26,6 @@ import (
 	"oras.land/oras-go/v2/registry/remote/auth"
 
 	"github.com/holon-sh/cli/pkg/appartifact"
-	"github.com/holon-sh/cli/pkg/mcpcontract"
 	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/cli/pkg/recipe"
 	"github.com/holon-sh/cli/pkg/tooling"
@@ -208,7 +207,7 @@ func buildSource(ctx context.Context, app manifestApp, upload *imageUpload, opti
 				return ocispec.Descriptor{}, err
 			}
 			entries = append(entries, metadata)
-			annotations[mcpcontract.DigestAnnotation] = ownDigest
+			annotations[ociimage.DigestAnnotation] = ownDigest
 		}
 		data, _ := json.Marshal(ocispec.Index{
 			Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageIndex,

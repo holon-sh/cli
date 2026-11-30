@@ -9,7 +9,7 @@ import (
 	"net/url"
 	"slices"
 
-	"github.com/holon-sh/cli/pkg/mcpcontract"
+	"github.com/holon-sh/typ"
 
 	wire "github.com/holon-sh/protocol"
 )
@@ -106,8 +106,8 @@ func (d *Descriptor) StreamableRemote() string {
 	return ""
 }
 
-func (d *Descriptor) Identity() mcpcontract.Identity {
-	return mcpcontract.Identity{Name: d.Name, Version: d.Version}
+func (d *Descriptor) Identity() typ.Identity {
+	return typ.Identity{Name: d.Name, Version: d.Version}
 }
 
 func (d *Descriptor) Declare(runtime *wire.BuildRuntime) {

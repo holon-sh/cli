@@ -7,7 +7,7 @@ import (
 )
 
 // Write writes files, keyed by slash-separated paths under root, creating the directories they need.
-func Write[T string | []byte](t *testing.T, root string, files map[string]T) {
+func Write(t *testing.T, root string, files map[string]string) {
 	t.Helper()
 	for name, content := range files {
 		path := filepath.Join(root, filepath.FromSlash(name))

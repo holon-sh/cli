@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/holon-sh/cli/pkg/mcpcontract"
 	"github.com/holon-sh/om"
+	"github.com/holon-sh/typ"
 )
 
 // fileInfo is a recursive entry holding an owner. Tools walk and stat both define it, in their inputs
@@ -72,16 +72,16 @@ const openFileTree = `{"$ref":"#/$defs/FileInfo",` + openFileInfo + `}`
 // theirs, so the two declarations would take the same name.
 func generateFiles(t *testing.T, app, target string) {
 	t.Helper()
-	source := Source{Server: document(t, &mcpcontract.Metadata{
-		Identity: mcpcontract.Identity{Name: "example.com/files", Version: "1.0.0"},
-		Schema: &mcpcontract.Contract{
-			Tools: []mcpcontract.Tool{
+	source := Source{Server: document(t, &typ.Metadata{
+		Identity: typ.Identity{Name: "example.com/files", Version: "1.0.0"},
+		Schema: &typ.Contract{
+			Tools: []typ.Tool{
 				{Name: "walk", Input: json.RawMessage(recursiveSchema), Output: json.RawMessage(recursiveSchema)},
 				{Name: "stat", Input: json.RawMessage(statInput), Output: json.RawMessage(`{"type":"object","additionalProperties":false,"required":["file"],"properties":{"file":{"$ref":"#/$defs/FileInfo"}},"$defs":{` + fileInfo + `}}`)},
 				{Name: "list", Input: json.RawMessage(`{"type":"object","additionalProperties":false}`), Output: json.RawMessage(`{"type":"object","required":["files"],"properties":{"files":{"type":"array","items":{"$ref":"#/$defs/FileInfo"}}},` + openFileInfo + `}`)},
 				{Name: "nest", Input: json.RawMessage(`{"type":"object","additionalProperties":{"anyOf":[{"$ref":"#"},{"type":"null"}]}}`)},
 			},
-			Resources: []mcpcontract.Resource{
+			Resources: []typ.Resource{
 				{URI: "files://root", Output: json.RawMessage(openFileTree)},
 				{URI: "files://home", Output: json.RawMessage(openFileTree)},
 			},
@@ -128,7 +128,7 @@ const editsSchema = `{"type":"object","required":["edits"],"properties":{"edits"
 // are still checked.
 func TestEventsAreSubscribedToByNameWithTypedData(t *testing.T) {
 	orders := ordersMetadata()
-	orders.Schema.Events = []mcpcontract.Event{{Name: "cells.edited",
+	orders.Schema.Events = []typ.Event{{Name: "cells.edited",
 		Input:   json.RawMessage(`{"type":"object","properties":{"notebook":{"type":"string"}},"required":["notebook"],"additionalProperties":false}`),
 		Payload: json.RawMessage(editsSchema)}}
 	t.Run("typescript", func(t *testing.T) {
@@ -220,9 +220,9 @@ async def use() -> None:
 	mustReject(t, app, `Argument "id" to "start_task"`, `Argument 1 to "get_task"`, `Missing positional argument "input_responses"`, `Too many positional arguments for "cancel_task"`)
 }
 
-func schedulerMetadata() *mcpcontract.Metadata {
-	return &mcpcontract.Metadata{Identity: mcpcontract.Identity{Name: "example.com/scheduler", Version: "1.0.0"},
-		Schema: &mcpcontract.Contract{Tools: []mcpcontract.Tool{
+func schedulerMetadata() *typ.Metadata {
+	return &typ.Metadata{Identity: typ.Identity{Name: "example.com/scheduler", Version: "1.0.0"},
+		Schema: &typ.Contract{Tools: []typ.Tool{
 			{Name: "schedule", Input: json.RawMessage(`{"type":"object","required":["plan"],"properties":{"plan":{"type":"object"}}}`)},
 		}}}
 }
@@ -230,7 +230,7 @@ func schedulerMetadata() *mcpcontract.Metadata {
 func preparingConsumer(t *testing.T, app, target, entry string) (Consumer, Options) {
 	put(t, app, "server/"+entry, "")
 	put(t, app, "server/server.json", string(mustJSON(t, map[string]any{"name": "example.com/caller", "version": "1.0.0", "description": "Caller"})))
-	status := mcpcontract.Tool{Name: "status", Input: json.RawMessage(`{"type":"object","additionalProperties":false}`)}
+	status := typ.Tool{Name: "status", Input: json.RawMessage(`{"type":"object","additionalProperties":false}`)}
 	c := Consumer{Name: "caller", Dir: app, Targets: []string{target}, Server: Path{Dir: filepath.Join(app, "server", entry)},
 		Sources: []Source{{Server: document(t, ordersMetadata())}, {Server: document(t, schedulerMetadata())}}}
 	return c, Options{Run: fakeRun(map[string]any{"example.com/caller": listing(status)})}

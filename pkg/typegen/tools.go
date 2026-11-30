@@ -7,9 +7,8 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/holon-sh/cli/pkg/mcpcontract"
-	"github.com/holon-sh/cli/pkg/mcptype"
 	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/typ"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -25,28 +24,35 @@ const (
 
 type ListedTools map[string]bool
 
-func (l ListedTools) Decode(listed json.RawMessage) (*mcp.Tool, error) {
-	var fields struct {
-		mcp.Tool
+func (l ListedTools) Decode(page []json.RawMessage) ([]*mcp.Tool, error) {
+	checked, decoded := make([]typ.Tool, 0, len(page)), make([]*mcp.Tool, 0, len(page))
+	var refused error
+	for _, listed := range page {
+		var fields struct {
+			mcp.Tool
 
-		InputSchema  json.RawMessage `json:"inputSchema"`
-		OutputSchema json.RawMessage `json:"outputSchema"`
+			InputSchema  json.RawMessage `json:"inputSchema"`
+			OutputSchema json.RawMessage `json:"outputSchema"`
+		}
+		if refused = json.Unmarshal(listed, &fields); refused != nil {
+			break
+		}
+		checked = append(checked, typ.Tool{Name: fields.Name, Input: fields.InputSchema, Output: fields.OutputSchema})
+		if l[fields.Name] {
+			refused = fmt.Errorf("tool %s is listed twice", fields.Name)
+			break
+		}
+		l[fields.Name] = true
+		fields.Tool.InputSchema = fields.InputSchema
+		if fields.OutputSchema != nil {
+			fields.Tool.OutputSchema = fields.OutputSchema
+		}
+		decoded = append(decoded, &fields.Tool)
 	}
-	if err := json.Unmarshal(listed, &fields); err != nil {
+	if err := cmp.Or(typ.CheckTools(checked), refused); err != nil {
 		return nil, err
 	}
-	if err := mcptype.CheckTool(mcpcontract.Tool{Name: fields.Name, Input: fields.InputSchema, Output: fields.OutputSchema}); err != nil {
-		return nil, err
-	}
-	if l[fields.Name] {
-		return nil, fmt.Errorf("tool %s is listed twice", fields.Name)
-	}
-	l[fields.Name] = true
-	fields.Tool.InputSchema = fields.InputSchema
-	if fields.OutputSchema != nil {
-		fields.Tool.OutputSchema = fields.OutputSchema
-	}
-	return &fields.Tool, nil
+	return decoded, nil
 }
 
 // Check finds the tools whose [MCP ToolAnnotations] declare neither readOnlyHint nor destructiveHint, and the tool
@@ -64,11 +70,11 @@ func (s *Served) Check(rules map[string]protocol.AccessRule) ([]Finding, error) 
 		if err := json.Unmarshal(data, &page); err != nil {
 			return nil, fmt.Errorf("tools/list: %w", err)
 		}
-		for _, raw := range page.Tools {
-			tool, err := listed.Decode(raw)
-			if err != nil {
-				return nil, err
-			}
+		tools, err := listed.Decode(page.Tools)
+		if err != nil {
+			return nil, err
+		}
+		for _, tool := range tools {
 			if annotations := cmp.Or(tool.Annotations, &mcp.ToolAnnotations{}); !annotations.ReadOnlyHint && annotations.DestructiveHint == nil {
 				findings = append(findings, Finding{RuleUndeclaredEffect, tool.Name})
 			}
