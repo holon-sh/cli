@@ -120,7 +120,7 @@ func (s *SourceRules) matchGitignore(relative string, parts []string, prefixLen 
 }
 
 func (s *SourceRules) gitignorePatterns(folder string) ([]gitignore.Pattern, error) {
-	if patterns := s.patterns[folder]; len(patterns) > 0 {
+	if patterns, ok := s.patterns[folder]; ok {
 		return patterns, nil
 	}
 	data, err := os.ReadFile(filepath.Join(s.top, filepath.FromSlash(folder), ".gitignore"))
@@ -133,10 +133,7 @@ func (s *SourceRules) gitignorePatterns(folder string) ([]gitignore.Pattern, err
 			patterns = append(patterns, gitignore.ParsePattern(line, nil))
 		}
 	}
-	// Check absent or empty rule files again on the next evaluation.
-	if len(patterns) > 0 {
-		s.patterns[strings.Clone(folder)] = patterns
-	}
+	s.patterns[strings.Clone(folder)] = patterns
 	return patterns, nil
 }
 
