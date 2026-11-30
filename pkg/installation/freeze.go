@@ -118,11 +118,12 @@ func (b *buildSession) extract(ctx context.Context, language, toolingDir string,
 		return err
 	}
 	defer func() { _ = os.RemoveAll(directory) }()
-	if err := os.CopyFS(filepath.Join(directory, ".holon", "tooling"), os.DirFS(filepath.Join(toolingDir, language))); err != nil {
+	holon := filepath.Join(directory, "holon")
+	if err := os.CopyFS(filepath.Join(holon, ".holon", "tooling"), os.DirFS(filepath.Join(toolingDir, language))); err != nil {
 		return err
 	}
 	command := slices.Concat([]string{contractRunners[language].program}, typegen.RunnerCommand(language, path.Join(".holon", "tooling")), []string{args[0], "."}, args[2:])
-	reply, err := b.build(ctx, source.app.Name, []string{directory, source.app.resolved.types.root}, source.plan(nil), runtimecontract.Build{Run: command})
+	reply, err := b.build(ctx, source.app.Name, []string{holon, source.app.resolved.types.root}, source.plan(nil), runtimecontract.Build{Run: command})
 	if err != nil {
 		return err
 	}
