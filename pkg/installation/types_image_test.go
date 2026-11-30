@@ -7,10 +7,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/installation/installationtest"
-	"github.com/holon-sh/cli/pkg/mcpcontract"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
+	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/cli/pkg/typegen"
+	"github.com/holon-sh/typ"
 	"github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2"
@@ -54,8 +56,8 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 			t.Parallel()
 			h := newRunHarness(t)
 			document := descriptorDocument("checkout")
-			identity := mcpcontract.Identity{Name: document["name"].(string), Version: document["version"].(string)}
-			metadata := &mcpcontract.Metadata{Identity: identity, Requires: map[string]string{"pokeapi": pinned.Digest}}
+			identity := typ.Identity{Name: document["name"].(string), Version: document["version"].(string)}
+			metadata := &typ.Metadata{Identity: identity, Requires: map[string]string{"pokeapi": pinned.Digest}}
 			documents := map[string]*typegen.Document{pinned.Digest: pinned}
 			if test.untyped {
 				metadata.Requires, documents = nil, nil
@@ -77,7 +79,7 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 			if test.declared {
 				manifest += "- name: pokeapi\n  remote: {url: https://pokeapi.example/mcp}\n  access: {server: {}}\n"
 			}
-			sourceFiles(t, root, map[string]string{manifestFileName: manifest})
+			testfiles.Write(t, root, map[string]string{manifestFileName: manifest})
 			h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
 				installationtest.WriteJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: h.server.URL, UID: "test-installation"}})
 			})
@@ -106,7 +108,7 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 }
 
 func publishTypeMetadata(
-	t *testing.T, fixture *imageRegistry, image string, metadata *mcpcontract.Metadata, options buildOptions, documents map[string]*typegen.Document,
+	t *testing.T, fixture *imageRegistry, image string, metadata *typ.Metadata, options buildOptions, documents map[string]*typegen.Document,
 ) string {
 	t.Helper()
 	repository, err := imageRepository(image, "", options.HTTPClient)
@@ -130,7 +132,7 @@ func publishTypeMetadata(
 	fixture.mu.Unlock()
 	data, _ := json.Marshal(ocispec.Index{
 		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageIndex,
-		Manifests: []ocispec.Descriptor{platform, artifact}, Annotations: map[string]string{mcpcontract.DigestAnnotation: ownDigest},
+		Manifests: []ocispec.Descriptor{platform, artifact}, Annotations: map[string]string{ociimage.DigestAnnotation: ownDigest},
 	})
 	index, err := oras.PushBytes(t.Context(), repository, ocispec.MediaTypeImageIndex, data)
 	if err != nil {

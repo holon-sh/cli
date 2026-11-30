@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/installation/installationtest"
 	"github.com/holon-sh/protocol"
 )
@@ -29,7 +30,7 @@ func TestDetachedDevLifecycle(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
-			sourceFiles(t, root, map[string]string{manifestFileName: `apps:
+			testfiles.Write(t, root, map[string]string{manifestFileName: `apps:
   - name: echo
     remote: {url: https://upstream.example/mcp}
     access: {server: {}}

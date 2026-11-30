@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/installation/installationtest"
 	"github.com/holon-sh/protocol"
 )
@@ -16,7 +17,7 @@ import (
 func TestConfigurationCommands(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
-	sourceFiles(t, dir, map[string]string{manifestFileName: "invalid: project"})
+	testfiles.Write(t, dir, map[string]string{manifestFileName: "invalid: project"})
 	h := newRunHarness(t)
 	var sent []string
 	h.control.Handle([]string{protocol.ToolSetValue, protocol.ToolDeleteValue}, nil, func(w http.ResponseWriter, r *http.Request) {

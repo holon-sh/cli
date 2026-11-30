@@ -104,12 +104,12 @@ func (f *reloadFixture) reloadRequests() []sentSource {
 func startReloadFixture(t *testing.T, ready bool, files ...map[string]string) *reloadFixture {
 	t.Helper()
 	f := &reloadFixture{t: t, root: t.TempDir(), ready: ready, changed: make(chan struct{})}
-	sourceFiles(t, f.root, map[string]string{
+	testfiles.Write(t, f.root, map[string]string{
 		manifestFileName:  alphaManifest,
 		"alpha/server.py": "app = None", "alpha/tools.py": "first", "alpha/pyproject.toml": alphaProject, "alpha/uv.lock": alphaLock,
 	})
 	for _, more := range files {
-		sourceFiles(t, f.root, more)
+		testfiles.Write(t, f.root, more)
 	}
 	f.registry = newImageRegistry()
 	registry := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -481,7 +481,7 @@ func TestDevResumesTheAppsAnEarlierRunStarted(t *testing.T) {
 			t.Fatal(err)
 		}
 		before = f.reloadRequests()
-		sourceFiles(t, f.root, map[string]string{"alpha/tools.py": tools})
+		testfiles.Write(t, f.root, map[string]string{"alpha/tools.py": tools})
 		f.start()
 		f.watching()
 		return before, f.reloadRequests()[len(before):]
@@ -539,7 +539,7 @@ func TestDevSessionLifecycle(t *testing.T) {
 		"beta/pyproject.toml": strings.ReplaceAll(alphaProject, "alpha", "beta"), "beta/uv.lock": strings.ReplaceAll(alphaLock, "alpha", "beta"),
 	})
 	config := f.harness.run.Auth.ConfigDir
-	sourceFiles(t, config, map[string]string{"config.json": `{"origin":"https://other.example"}`})
+	testfiles.Write(t, config, map[string]string{"config.json": `{"origin":"https://other.example"}`})
 	f.save(map[string]string{"alpha/tools.py": "second"}, "alpha ready in")
 	f.update(func() { f.outage = sets.New[string]() })
 	stepUntil(t, f.clock, renewalInterval, func() bool {
@@ -560,7 +560,7 @@ func TestDevSessionLifecycle(t *testing.T) {
 		t.Fatalf("updates = %d, reloads = %v, stdout=%q", f.updates, reloads, f.stdout.String())
 	}
 	f.mu.Unlock()
-	sourceFiles(t, config, map[string]string{"config.json": `{"origin":"` + f.harness.server.URL + `"}`})
+	testfiles.Write(t, config, map[string]string{"config.json": `{"origin":"` + f.harness.server.URL + `"}`})
 	f.update(func() { f.ambiguous = true })
 	f.start("--detach")
 	f.await(func() bool { return f.created() == 2 })

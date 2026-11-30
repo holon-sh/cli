@@ -14,10 +14,9 @@ import (
 	"strings"
 
 	"github.com/holon-sh/cli/internal/clientutil"
-	"github.com/holon-sh/cli/pkg/mcpcontract"
-	"github.com/holon-sh/cli/pkg/mcptype"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/typ"
 )
 
 // preparedTypes is one path app's share of a typegen preparation: the snapshot its image is built
@@ -26,7 +25,7 @@ type preparedTypes struct {
 	prepared    *typegen.Prepared
 	root        string
 	fingerprint string
-	metadata    *mcpcontract.Metadata
+	metadata    *typ.Metadata
 	documents   map[string]*typegen.Document
 	unserved    bool
 }
@@ -193,7 +192,7 @@ func prepareManifestTypes(
 		p.metadata = metadata[app.Name]
 		app.resolved.descriptor = cmp.Or(app.resolved.descriptor, servers[app.Name])
 		if d := app.resolved.descriptor; d != nil && p.metadata == nil {
-			p.metadata = &mcpcontract.Metadata{Identity: d.Identity()}
+			p.metadata = &typ.Metadata{Identity: d.Identity()}
 		}
 		metadata[app.Name] = p.metadata
 	}
@@ -207,7 +206,7 @@ func prepareManifestTypes(
 			if dependency := lookup[name]; unread[name] != nil || dependency != nil && dependency.Path == "" {
 				continue
 			}
-			changes, err := mcptype.Changes(app.resolved.expects[name], metadata[name])
+			changes, err := typ.Changes(app.resolved.expects[name], metadata[name])
 			if err != nil {
 				return manifestSpec{}, nil, err
 			}

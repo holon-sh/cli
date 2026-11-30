@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/holon-sh/cli/internal/clientutil"
-	"github.com/holon-sh/cli/pkg/mcpcontract"
 	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/typ"
 )
 
 func Fetch(ctx context.Context, httpClient *http.Client, ref protocol.RegistryRef) (*Descriptor, error) {
@@ -39,7 +39,7 @@ func Fetch(ctx context.Context, httpClient *http.Client, ref protocol.RegistryRe
 	if err != nil {
 		return nil, err
 	}
-	if descriptor.Identity() != (mcpcontract.Identity{Name: ref.Name, Version: ref.Version}) {
+	if descriptor.Identity() != (typ.Identity{Name: ref.Name, Version: ref.Version}) {
 		return nil, errors.New("MCP registry returned a different server name or version")
 	}
 	return descriptor, nil

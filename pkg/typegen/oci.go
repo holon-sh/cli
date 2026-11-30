@@ -8,7 +8,6 @@ import (
 
 	"github.com/containerd/containerd/v2/core/images"
 	"github.com/holon-sh/cli/internal/commandenv"
-	"github.com/holon-sh/cli/pkg/mcpcontract"
 	"github.com/holon-sh/cli/pkg/ociimage"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2/registry/remote"
@@ -49,7 +48,7 @@ func ReadDocument(ctx context.Context, repository *remote.Repository, descriptor
 	if err := ociimage.FetchJSON(ctx, repository, descriptor, &index); err != nil {
 		return nil, err
 	}
-	reference := index.Annotations[mcpcontract.DigestAnnotation]
+	reference := index.Annotations[ociimage.DigestAnnotation]
 	if reference == "" {
 		return nil, nil
 	}

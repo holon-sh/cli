@@ -8,7 +8,7 @@ import (
 	"slices"
 
 	"github.com/containerd/containerd/v2/core/images"
-	"github.com/holon-sh/cli/pkg/mcpcontract"
+	"github.com/holon-sh/typ"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2"
@@ -47,7 +47,7 @@ func Copy(
 	architectures := map[string]bool{}
 	for _, child := range children {
 		switch {
-		case child.ArtifactType == mcpcontract.MediaType:
+		case child.ArtifactType == typ.MediaType:
 		case child.ArtifactType == "" && child.Platform != nil && SupportedPlatform(*child.Platform):
 			if architectures[child.Platform.Architecture] {
 				return ocispec.Descriptor{}, errors.New("duplicate image architecture")

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/installation/installationtest"
 	"github.com/holon-sh/protocol"
 )
@@ -52,7 +53,7 @@ func TestClientOriginPrecedence(t *testing.T) {
 				Env:       []string{"HOLON_ORIGIN=" + strings.ReplaceAll(tc.environment, "SELECTED", server.URL)},
 				ConfigDir: t.TempDir(), HTTPClient: installationtest.OriginClient(server),
 			}}
-			sourceFiles(t, config.Auth.ConfigDir, map[string]string{"config.json": "invalid"})
+			testfiles.Write(t, config.Auth.ConfigDir, map[string]string{"config.json": "invalid"})
 			args := []string{"config", "delete", "chat", "REGION", "--env", "prod"}
 			if tc.flag {
 				args = append(args, "--origin", strings.TrimPrefix(server.URL, "https://"))
@@ -97,7 +98,7 @@ func TestInstallationCommandErrorsBeforeNetwork(t *testing.T) {
 				},
 			}
 			if tc.saved != "" {
-				sourceFiles(t, config.Auth.ConfigDir, map[string]string{"config.json": tc.saved})
+				testfiles.Write(t, config.Auth.ConfigDir, map[string]string{"config.json": tc.saved})
 			}
 			args := tc.args
 			if args == nil {

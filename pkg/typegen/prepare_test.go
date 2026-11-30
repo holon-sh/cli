@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/holon-sh/cli/internal/testfiles"
-	"github.com/holon-sh/cli/pkg/mcpcontract"
+	"github.com/holon-sh/typ"
 )
 
 func checkoutConsumer(t *testing.T, targets ...string) (Consumer, func(context.Context, string, string, []string, io.Writer) error) {
@@ -23,7 +23,7 @@ func checkoutConsumer(t *testing.T, targets ...string) (Consumer, func(context.C
 	put(t, checkout, "package.json", `{"type":"module","dependencies":{"holon-sh":"^0.0.1"}}`)
 	put(t, checkout, "server.ts", "export default {};\n")
 	put(t, checkout, "server.json", string(mustJSON(t, map[string]any{"name": "example.com/checkout", "version": "1.0.0", "description": "Checkout"})))
-	own := mcpcontract.Tool{Name: "status", Input: json.RawMessage(`{"type":"object","additionalProperties":false}`)}
+	own := typ.Tool{Name: "status", Input: json.RawMessage(`{"type":"object","additionalProperties":false}`)}
 	results := map[string]any{
 		"example.com/checkout": listing(own),
 		"example.com/orders":   listing(lookupTool),
@@ -76,14 +76,14 @@ func TestConsumersAnnounceTheirManifestIdentity(t *testing.T) {
 		name    string
 		files   map[string]string
 		targets []string
-		want    mcpcontract.Identity
+		want    typ.Identity
 	}{
-		{"package.json", map[string]string{"package.json": node}, []string{TargetTS}, mcpcontract.Identity{Name: "@example/checkout", Version: "1.2.3"}},
-		{"pyproject.toml", map[string]string{"pyproject.toml": python}, []string{TargetPy}, mcpcontract.Identity{Name: "checkout", Version: "2.0"}},
-		{"go.mod", map[string]string{"go.mod": "module example.com/checkout\n\ngo 1.27\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n"}, []string{TargetGo}, mcpcontract.Identity{Name: "example.com/checkout", Version: "0.0.0"}},
-		{"only manifests of declared slots", map[string]string{"package.json": `{"name":"frontend"}`, "pyproject.toml": python}, []string{TargetPy}, mcpcontract.Identity{Name: "checkout", Version: "2.0"}},
-		{"server.json first", map[string]string{"package.json": node, "server.json": `{"name":"example.com/checkout","version":"3.0.0","description":"Checkout"}`}, []string{TargetTS}, mcpcontract.Identity{Name: "example.com/checkout", Version: "3.0.0"}},
-		{"an unnamed project", map[string]string{"package.json": `{"private":true}`}, []string{TargetTS}, mcpcontract.Identity{Name: "app", Version: "0.0.0"}},
+		{"package.json", map[string]string{"package.json": node}, []string{TargetTS}, typ.Identity{Name: "@example/checkout", Version: "1.2.3"}},
+		{"pyproject.toml", map[string]string{"pyproject.toml": python}, []string{TargetPy}, typ.Identity{Name: "checkout", Version: "2.0"}},
+		{"go.mod", map[string]string{"go.mod": "module example.com/checkout\n\ngo 1.27\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n"}, []string{TargetGo}, typ.Identity{Name: "example.com/checkout", Version: "0.0.0"}},
+		{"only manifests of declared slots", map[string]string{"package.json": `{"name":"frontend"}`, "pyproject.toml": python}, []string{TargetPy}, typ.Identity{Name: "checkout", Version: "2.0"}},
+		{"server.json first", map[string]string{"package.json": node, "server.json": `{"name":"example.com/checkout","version":"3.0.0","description":"Checkout"}`}, []string{TargetTS}, typ.Identity{Name: "example.com/checkout", Version: "3.0.0"}},
+		{"an unnamed project", map[string]string{"package.json": `{"private":true}`}, []string{TargetTS}, typ.Identity{Name: "app", Version: "0.0.0"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -175,7 +175,7 @@ func TestAServerThatImportsItsOwnClientsExtractsBeforeTheyExist(t *testing.T) {
 }
 
 // committedContract writes metadata as holon types generate --contract prints it.
-func committedContract(t *testing.T, dir string, metadata *mcpcontract.Metadata) {
+func committedContract(t *testing.T, dir string, metadata *typ.Metadata) {
 	t.Helper()
 	data, err := json.MarshalIndent(metadata, "", "  ")
 	if err != nil {
@@ -236,7 +236,7 @@ func TestACommittedContractThatDiffersFromTheServerIsStale(t *testing.T) {
 func TestARunnersAnswersMakeTheContract(t *testing.T) {
 	orders := t.TempDir()
 	writeProvider(t, orders, "orders", pythonProvider)
-	answers := listing(mcpcontract.Tool{Name: "read", Input: json.RawMessage(`{"type":"object"}`)}, lookupTool)
+	answers := listing(typ.Tool{Name: "read", Input: json.RawMessage(`{"type":"object"}`)}, lookupTool)
 	answers.Lists["resources/list"] = ServedList{Error: "Method not found"}
 	answers.Lists["events/list"] = ServedList{Error: "events are broken"}
 	answers.Capabilities.AddExtension(eventsExtension, nil)
@@ -272,10 +272,10 @@ func TestAServedSourceAnswersForItself(t *testing.T) {
 	}
 	for _, test := range []struct {
 		name, descriptor string
-		want             mcpcontract.Identity
+		want             typ.Identity
 	}{
-		{"the running server names a source without a server.json", "", mcpcontract.Identity{Name: "example.com/live", Version: "99"}},
-		{"a server.json keeps naming its source", `{"name":"example.com/orders","version":"1.0.0","description":"orders"}`, mcpcontract.Identity{Name: "example.com/orders", Version: "1.0.0"}},
+		{"the running server names a source without a server.json", "", typ.Identity{Name: "example.com/live", Version: "99"}},
+		{"a server.json keeps naming its source", `{"name":"example.com/orders","version":"1.0.0","description":"orders"}`, typ.Identity{Name: "example.com/orders", Version: "1.0.0"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			orders := t.TempDir()

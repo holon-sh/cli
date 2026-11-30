@@ -12,11 +12,11 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/yaml"
 
-	"github.com/holon-sh/cli/pkg/mcpcontract"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/scaffold"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/typ"
 )
 
 const (
@@ -69,7 +69,7 @@ type resolvedApp struct {
 	descriptor *mcpregistry.Descriptor
 	stdio      bool
 	catalogEnv map[string]protocol.Input
-	expects    map[string]*mcpcontract.Metadata
+	expects    map[string]*typ.Metadata
 }
 
 type manifestApp struct {

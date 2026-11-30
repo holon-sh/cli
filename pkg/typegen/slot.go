@@ -12,17 +12,16 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/holon-sh/cli/pkg/mcpcontract"
-	"github.com/holon-sh/cli/pkg/mcptype"
+	"github.com/holon-sh/typ"
 )
 
 // slots are the project directories each target's generated clients occupy.
 var slots = map[string]string{TargetTS: "generated/holon-sh", TargetUI: "generated/holon-ui", TargetPy: "holon/apps", TargetGo: "holon"}
 
 var TypeOnly = []string{
-	path.Join(slots[TargetTS], mcptype.TypeScriptDeclarations),
-	path.Join(slots[TargetUI], mcptype.TypeScriptDeclarations),
-	path.Join(slots[TargetPy], mcptype.PythonOwnTypes),
+	path.Join(slots[TargetTS], typ.TypeScriptDeclarations),
+	path.Join(slots[TargetUI], typ.TypeScriptDeclarations),
+	path.Join(slots[TargetPy], typ.PythonOwnTypes),
 }
 
 // generatedTemp prefixes the directories a slot is written through, which sources leave out.
@@ -58,14 +57,13 @@ func slotEntries(directory string) ([]os.DirEntry, error) {
 	return slices.DeleteFunc(entries, func(entry os.DirEntry) bool { return entry.Name() == "__pycache__" }), err
 }
 
-// owned reports whether the file at name opens with the banner mcptype writes after a // or # comment leader.
 func owned(name string) bool {
 	file, err := os.Open(name)
 	if err != nil {
 		return false
 	}
 	defer func() { _ = file.Close() }()
-	const banner = mcpcontract.Marker + " app="
+	const banner = typ.Marker + " app="
 	head := make([]byte, len("// "+banner))
 	n, _ := io.ReadFull(file, head)
 	prefix := string(head[:n])

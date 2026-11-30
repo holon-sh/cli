@@ -20,6 +20,7 @@ import (
 	"github.com/gofrs/flock"
 	"golang.org/x/oauth2"
 
+	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/installation/installationtest"
 	"github.com/holon-sh/protocol"
 )
@@ -223,7 +224,7 @@ func TestDeviceLoginFailures(t *testing.T) {
 				if err := writePrivateFile(manager.statePath, []byte(previous)); err != nil {
 					t.Fatal(err)
 				}
-				sourceFiles(t, path, map[string]string{"config.json": `{"origin":"https://previous.example"}`})
+				testfiles.Write(t, path, map[string]string{"config.json": `{"origin":"https://previous.example"}`})
 				err = executeCommand(ctx, []string{"login", "https://identity.example"}, nil, nil, commandConfig{Auth: config})
 				if !errors.Is(err, test.want) || strings.Contains(err.Error(), "refresh-secret") {
 					t.Fatalf("login error = %v, want %v", err, test.want)
