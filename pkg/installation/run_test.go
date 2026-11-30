@@ -426,7 +426,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 	document["_meta"] = map[string]any{mcpregistry.PublisherMetadata: map[string]any{"sh.holon": map[string]any{"requires": map[string]any{"worker": map[string]any{}}}}}
 	writeDescriptor(t, filepath.Join(root, "server.json"), document)
 	sourceFiles(t, root, map[string]string{
-		"server.js": "export const mcp = 1", "pnpm-lock.yaml": "", ".holon/app.txt": "application file",
+		"server.js": "export const mcp = 1", "pnpm-lock.yaml": "", ".holon/app.txt": "application file", ".holon/build.json": "{}",
 		"package.json": `{"private":true,"packageManager":"pnpm@10.34.9","scripts":{"build":"vite build"},"dependencies":{"holon-sh":"^0.0.1"}}`,
 	})
 	buildClock := testingclock.NewFakeClock(time.Unix(100, 0))
@@ -569,7 +569,10 @@ func TestRunDeployLifecycle(t *testing.T) {
 	build := builds.calls[slices.IndexFunc(builds.calls, func(call buildCall) bool { return call.build.Freeze != nil })]
 	wantPlan := runtimecontract.Plan{Install: runtimecontract.Install{Commands: steps.Deploy.Install}, Prepare: steps.Deploy.Build}
 	if builds.sessions != 1 || builds.deleted != 1 || !reflect.DeepEqual(build.plan, wantPlan) || string(build.files[".holon/app.txt"]) != "application file" || !bytes.Contains(build.files["generated/holon-sh/index.mjs"], []byte("lookup")) ||
-		slices.ContainsFunc(builds.calls, func(call buildCall) bool { return call.build.Freeze == nil && call.plan.Prepare != nil }) {
+		slices.ContainsFunc(builds.calls, func(call buildCall) bool { return call.build.Freeze == nil && call.plan.Prepare != nil }) ||
+		!slices.ContainsFunc(builds.calls, func(call buildCall) bool {
+			return call.build.Freeze == nil && call.build.Run != nil && string(call.files[".holon/app.txt"]) == "application file"
+		}) {
 		t.Fatalf("%d build sessions, deleted %d times, build calls %+v", builds.sessions, builds.deleted, builds.calls)
 	}
 	builds.mu.Unlock()
