@@ -293,12 +293,19 @@ func writeSourceFile(root, name string, data []byte) error {
 	return os.WriteFile(target, data, 0o644)
 }
 
-func packOverlay(ctx context.Context, root string) (ocispec.Descriptor, string, error) {
-	stable, err := stableSource(root, nil)
-	if err != nil {
-		return ocispec.Descriptor{}, "", err
+func packOverlay(ctx context.Context, roots ...string) (ocispec.Descriptor, string, error) {
+	var stable fsutil.FS
+	for _, root := range slices.Backward(roots) {
+		layer, err := stableSource(root, nil)
+		if err != nil {
+			return ocispec.Descriptor{}, "", err
+		}
+		if stable != nil {
+			layer = overlayFS{upper: layer, lower: stable}
+		}
+		stable = layer
 	}
-	name := root + ".tar.zst"
+	name := roots[0] + ".tar.zst"
 	file, err := os.Create(name)
 	if err != nil {
 		return ocispec.Descriptor{}, "", err
@@ -315,6 +322,32 @@ func packOverlay(ctx context.Context, root string) (ocispec.Descriptor, string, 
 	overlay := ocispec.Descriptor{MediaType: runtimecontract.OverlayMediaType, Digest: digester.Digest()}
 	overlay.Size, err = file.Seek(0, io.SeekCurrent)
 	return overlay, name, err
+}
+
+type overlayFS struct{ upper, lower fsutil.FS }
+
+func (o overlayFS) Walk(ctx context.Context, target string, fn fs.WalkDirFunc) error {
+	upper := sets.New[string]()
+	if err := o.upper.Walk(ctx, target, func(path string, entry fs.DirEntry, err error) error {
+		upper.Insert(path)
+		return fn(path, entry, err)
+	}); err != nil {
+		return err
+	}
+	return o.lower.Walk(ctx, target, func(path string, entry fs.DirEntry, err error) error {
+		if upper.Has(path) {
+			return nil
+		}
+		return fn(path, entry, err)
+	})
+}
+
+func (o overlayFS) Open(path string) (io.ReadCloser, error) {
+	file, err := o.upper.Open(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return o.lower.Open(path)
+	}
+	return file, err
 }
 
 func (m *Client) postOverlay(ctx context.Context, session, app, route, overlay string, result any) error {

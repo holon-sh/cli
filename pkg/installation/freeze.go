@@ -118,14 +118,11 @@ func (b *buildSession) extract(ctx context.Context, language, toolingDir string,
 		return err
 	}
 	defer func() { _ = os.RemoveAll(directory) }()
-	root := filepath.Join(directory, "source")
-	if err := errors.Join(
-		os.CopyFS(root, os.DirFS(source.app.resolved.types.root)), os.CopyFS(filepath.Join(root, ".holon", "tooling"), os.DirFS(filepath.Join(toolingDir, language))),
-	); err != nil {
+	if err := os.CopyFS(filepath.Join(directory, ".holon", "tooling"), os.DirFS(filepath.Join(toolingDir, language))); err != nil {
 		return err
 	}
 	command := slices.Concat([]string{contractRunners[language].program}, typegen.RunnerCommand(language, path.Join(".holon", "tooling")), []string{args[0], "."}, args[2:])
-	reply, err := b.build(ctx, source.app.Name, root, source.plan(nil), runtimecontract.Build{Run: command})
+	reply, err := b.build(ctx, source.app.Name, []string{directory, source.app.resolved.types.root}, source.plan(nil), runtimecontract.Build{Run: command})
 	if err != nil {
 		return err
 	}
@@ -137,12 +134,12 @@ func (b *buildSession) extract(ctx context.Context, language, toolingDir string,
 }
 
 func (b *buildSession) build(
-	ctx context.Context, app, root string, plan runtimecontract.Plan, build runtimecontract.Build,
+	ctx context.Context, app string, roots []string, plan runtimecontract.Plan, build runtimecontract.Build,
 ) (runtimecontract.BuildReply, error) {
-	if err := errors.Join(writeHolonFile(root, runtimecontract.PlanFile, plan), writeHolonFile(root, runtimecontract.BuildFile, build)); err != nil {
+	if err := errors.Join(writeHolonFile(roots[0], runtimecontract.PlanFile, plan), writeHolonFile(roots[0], runtimecontract.BuildFile, build)); err != nil {
 		return runtimecontract.BuildReply{}, err
 	}
-	_, file, err := packOverlay(ctx, root)
+	_, file, err := packOverlay(ctx, roots...)
 	if err != nil {
 		return runtimecontract.BuildReply{}, err
 	}
@@ -177,7 +174,7 @@ func buildSource(ctx context.Context, app manifestApp, upload *imageUpload, opti
 		build.Run = slices.Concat(contractRunners[language].check, []string{path.Join(".holon", checker), "check", checked})
 	}
 	built := options.output.measure(app.Name, "build")
-	reply, err := options.build.build(ctx, app.Name, p.root, source.plan(source.recipe.Deploy.Build), build)
+	reply, err := options.build.build(ctx, app.Name, []string{p.root}, source.plan(source.recipe.Deploy.Build), build)
 	built()
 	if err != nil {
 		return "", err
