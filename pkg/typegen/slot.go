@@ -65,10 +65,11 @@ func owned(name string) bool {
 		return false
 	}
 	defer func() { _ = file.Close() }()
-	banner := mcpcontract.Marker + " app="
-	data := make([]byte, len("// "+banner))
-	n, _ := io.ReadFull(file, data)
-	return bytes.HasPrefix(data[:n], []byte("// "+banner)) || bytes.HasPrefix(data[:n], []byte("# "+banner))
+	const banner = mcpcontract.Marker + " app="
+	head := make([]byte, len("// "+banner))
+	n, _ := io.ReadFull(file, head)
+	prefix := string(head[:n])
+	return strings.HasPrefix(prefix, "// "+banner) || strings.HasPrefix(prefix, "# "+banner)
 }
 
 // generatedSlot reports whether the project at dir holds a target's generated clients: regular files
