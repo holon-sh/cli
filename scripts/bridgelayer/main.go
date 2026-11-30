@@ -12,11 +12,12 @@ import (
 )
 
 func main() {
+	dir := os.Args[1]
 	binaries, err := os.MkdirTemp("", "mcp-bridge")
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := errors.Join(write(os.Args[1], binaries), os.RemoveAll(binaries)); err != nil {
+	if err := errors.Join(write(dir, binaries), os.RemoveAll(binaries)); err != nil {
 		log.Fatal(err)
 	}
 }
