@@ -21,7 +21,7 @@ import (
 	"github.com/moby/patternmatcher/ignorefile"
 )
 
-// SourceRules decide which files in an application directory are its source, reading each rule file once.
+// SourceRules decide which files in an application directory are its source.
 type SourceRules struct {
 	root, top  string
 	docker     *patternmatcher.PatternMatcher
