@@ -203,7 +203,7 @@ func (e *pythonEmitter) render(value typ, name string) string {
 				combined[member.name] = member
 			}
 		}
-		fields := slices.SortedFunc(maps.Values(combined), func(a, b field) int { return byName(a, b.name) })
+		fields := slices.SortedFunc(maps.Values(combined), byName)
 		return e.render(objectType(fields, extra{kind: extraImplicit}), name)
 	case kindObject:
 		if !pythonTypedDict(value) {

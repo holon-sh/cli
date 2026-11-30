@@ -57,20 +57,20 @@ func writeTypeScript(out *strings.Builder, value typ) {
 				out.WriteByte('?')
 			}
 		}
-		if value.extra.kind != extraClosed && len(value.items) > 0 {
-			out.WriteString(", ")
-		}
-		switch value.extra.kind {
-		case extraImplicit:
-			out.WriteString("...unknown[]")
-		case extraOpen:
-			if value.extra.recursive {
+		if value.extra.kind != extraClosed {
+			if len(value.items) > 0 {
+				out.WriteString(", ")
+			}
+			out.WriteString("...")
+			switch {
+			case value.extra.kind == extraImplicit:
+				out.WriteString("unknown[]")
+			case value.extra.recursive:
 				// tsc rejects `type T = [A, ...Array<T>]` but accepts this spelling.
-				out.WriteString("...")
 				writeTypeScript(out, *value.extra.value)
 				out.WriteString("[]")
-			} else {
-				out.WriteString("...Array<")
+			default:
+				out.WriteString("Array<")
 				writeTypeScript(out, *value.extra.value)
 				out.WriteByte('>')
 			}
@@ -145,20 +145,15 @@ func generateTypeScript(contracts map[string]catalog, names nameAllocator, inter
 					writeTypeScript(&out, ref.value)
 					out.WriteString(";\n")
 				}
-				fmt.Fprintf(&exports[index], "    %s: ", quoted(name))
-				writeTypeScript(&exports[index], shape.value)
-				exports[index].WriteString(";\n")
-				named := &exports[index+2]
-				fmt.Fprintf(named, "    %s: { ", quoted(name))
-				for i, definition := range sortedKeys(shape.named) {
-					if i > 0 {
-						named.WriteByte(' ')
-					}
-					fmt.Fprintf(named, "%s: ", quoted(definition))
-					writeTypeScript(named, shape.named[definition])
-					named.WriteByte(';')
+				named := typ{kind: kindObject, extra: extra{kind: extraClosed}}
+				for _, definition := range sortedKeys(shape.named) {
+					named.fields = append(named.fields, field{name: definition, value: shape.named[definition], required: true})
 				}
-				named.WriteString(" };\n")
+				for i, value := range []typ{shape.value, named} {
+					fmt.Fprintf(&exports[index+2*i], "    %s: ", quoted(name))
+					writeTypeScript(&exports[index+2*i], value)
+					exports[index+2*i].WriteString(";\n")
+				}
 			}
 		}
 		for i := range exports {

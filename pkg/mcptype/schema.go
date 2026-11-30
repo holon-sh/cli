@@ -152,7 +152,7 @@ func parseShape(ctx context.Context, schema Object, files bool) (shape, error) {
 	return result, nil
 }
 
-func byName(member field, name string) int { return strings.Compare(member.name, name) }
+func byName(a, b field) int { return strings.Compare(a.name, b.name) }
 
 var escapePointerToken = strings.NewReplacer("~", "~0", "/", "~1")
 
@@ -485,7 +485,7 @@ func (p *parser) parse(schema Value, depth int) (typ, error) {
 		required, _ := object["required"].([]Value)
 		for _, entry := range required {
 			if name, ok := entry.(string); ok {
-				if i, exists := slices.BinarySearchFunc(fields, name, byName); exists {
+				if i, exists := slices.BinarySearchFunc(fields, field{name: name}, byName); exists {
 					fields[i].required = true
 				}
 			}
