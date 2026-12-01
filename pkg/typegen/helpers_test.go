@@ -98,7 +98,7 @@ func listing(tools ...typ.Tool) Served {
 // server's server.json name, printing an extraction or returning an error as the runner's failure.
 func fakeRun(results map[string]any) func(context.Context, string, string, []string, io.Writer) error {
 	return func(_ context.Context, _, _ string, args []string, stdout io.Writer) error {
-		if !strings.Contains(args[3], `"io.modelcontextprotocol/files"`) || !slices.Equal(args[4:], []string{"tools/list", "resources/list", "events/list"}) {
+		if !strings.Contains(args[3], `"io.modelcontextprotocol/files"`) || !slices.Equal(args[5:], []string{"tools/list", "resources/list", "events/list"}) {
 			return fmt.Errorf("runner asked %q", args[3:])
 		}
 		var descriptor struct{ Name string }

@@ -1,6 +1,6 @@
 """Run an application's MCP server and record what it answers to the list requests the CLI names.
 
-Usage: extract.py contract ROOT ENTRY EXTENSIONS METHOD... The server's description and
+The server's description and
 capabilities, and its pages or error for each list METHOD, asked by a client that advertises the
 EXTENSIONS JSON object, are printed on stdout; a failure is a diagnostic on stderr with status 2,
 or status 3 with the uninstalled package's name as the last line. The runner re-runs itself without
@@ -64,12 +64,18 @@ def unavailable(name: str, capability: str) -> Callable[..., NoReturn]:
 class Finder(importlib.abc.MetaPathFinder):
     """Serves the application's files and installed packages."""
 
-    def __init__(self, root: Path, entry: Path) -> None:
+    def __init__(self, root: Path, entry: Path, clients: dict[str, str]) -> None:
         self.root = root
         self.packages = installed()
         self.search = list(
             dict.fromkeys([str(root), str(entry.parent), *self.packages])
         )
+        self.clients = {
+            ".".join(Path(path).with_suffix("").parts).removesuffix(
+                ".__init__"
+            ): Clients(root / path, source)
+            for path, source in clients.items()
+        }
         # importlib.metadata finds distributions on sys.path; imports still go through find_spec.
         sys.path.extend(
             directory for directory in self.packages if directory not in sys.path
@@ -82,8 +88,8 @@ class Finder(importlib.abc.MetaPathFinder):
             return None
         search = self.search if path is None else path
         spec = importlib.machinery.PathFinder.find_spec(name, search, target)
-        if name == "holon.apps" and (spec is None or spec.origin is None):
-            return importlib.machinery.ModuleSpec(name, EmptyApps())
+        if name in self.clients and (spec is None or spec.origin is None):
+            return importlib.machinery.ModuleSpec(name, self.clients[name])
         if spec is None and path is None:
             raise MissingModule(
                 f"No module named {name!r}; install the application's dependencies "
@@ -93,13 +99,15 @@ class Finder(importlib.abc.MetaPathFinder):
         return spec
 
 
-class EmptyApps(importlib.abc.Loader):
-    def exec_module(self, module: ModuleType) -> None:
-        apps = importlib.import_module("holon.client").Apps
-        vars(module).update(
-            apps=apps({"requires": {}}, {}),
-            create_apps=lambda bindings: apps({"requires": {}}, {}, bindings),
-        )
+class Clients(importlib.abc.SourceLoader):
+    def __init__(self, path: Path, source: str) -> None:
+        self.path, self.source = path, source
+
+    def get_filename(self, name: str) -> str:
+        return str(self.path)
+
+    def get_data(self, path: str) -> bytes:
+        return self.source.encode()
 
 
 def installed() -> list[str]:
@@ -303,13 +311,14 @@ def contract(
     root: Path,
     entry: str,
     extensions: dict[str, Any],
+    clients: dict[str, str],
     methods: list[str],
     stdout: TextIO,
 ) -> int:
     """Run one entry, ask its server for each method's pages and print them; return the exit status."""
     os.chdir(root)  # relative paths name application files, wherever the runner started
     path = root / entry
-    finder = Finder(root, path)
+    finder = Finder(root, path, clients)
     sys.meta_path.insert(0, finder)
     loop = Loop()  # before freezing: its wakeup channel is a socket pair
     try:
@@ -335,7 +344,7 @@ def contract(
 
 
 if __name__ == "__main__":
-    mode, root, entry, extensions, *methods = sys.argv[1:]
+    mode, root, entry, extensions, clients, *methods = sys.argv[1:]
     if mode != "contract":
         sys.exit(f"unknown operation {mode}")
     if not sys.flags.no_site:
@@ -347,5 +356,12 @@ if __name__ == "__main__":
     stdout = os.fdopen(os.dup(1), "w")
     os.dup2(2, 1)
     sys.exit(
-        contract(Path(root).resolve(), entry, json.loads(extensions), methods, stdout)
+        contract(
+            Path(root).resolve(),
+            entry,
+            json.loads(extensions),
+            json.loads(clients),
+            methods,
+            stdout,
+        )
     )

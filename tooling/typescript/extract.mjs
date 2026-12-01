@@ -13,9 +13,9 @@ const anything = { "~standard": { version: 1, vendor: "holon", validate: value =
 
 // contract evaluates one entry in the sandbox, connects to its server as a client with extensions,
 // and pages through each method: the server's info and capabilities, and each method's pages or error.
-export async function contract(root, entry, extensions, methods) {
+export async function contract(root, entry, extensions, clients, methods) {
   const vendor = join(dirname(realpathSync(process.argv[1])), "vendor", "node_modules");
-  const sandbox = createSandbox(root, vendor);
+  const sandbox = createSandbox(root, vendor, clients);
   try {
     const file = join(root, entry);
     const exported = (await sandbox.import(file)).default;

@@ -168,18 +168,49 @@ func TestGenerateRefusesASymlinkOutOfTheProject(t *testing.T) {
 }
 
 func TestAServerThatImportsItsOwnClientsExtractsBeforeTheyExist(t *testing.T) {
-	needPython(t)
-	orders := t.TempDir()
-	writeProvider(t, orders, "orders", "from holon.apps import apps\n"+pythonProvider)
-	put(t, orders, "requirements.txt", "holon-sh\n")
-	// Stands in for the installed holon-sh package that generated clients import.
-	put(t, orders, "holon/client.py", "class Apps:\n    def __init__(self, *args):\n        pass\ndef __getattr__(name):\n    return object\n")
-	contract, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: orders}}, Options{})
-	if err != nil || len(contract.Schema.Tools) != 1 || contract.Schema.Tools[0].Name != "read" {
-		t.Fatalf("ResolveDocument = %+v, %v", contract, err)
-	}
-	if _, err := os.Stat(filepath.Join(orders, "holon/apps")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("extraction wrote the generated slot: %v", err)
+	for _, test := range []struct {
+		target typ.Target
+		slot   string
+		files  map[string]string
+	}{
+		{typ.TargetPython, "holon/apps", map[string]string{
+			"server.py": "import holon.apps\nfrom mcp.server import MCPServer\nserver = MCPServer(\"example.com/orders\", version=\"1.0.0\", description=\"Orders\")\n@server.tool(name=\"_\".join(sorted(name for name in vars(holon.apps) if not name.startswith(\"_\"))))\ndef read(id: str) -> str:\n    return id\n",
+			// Stands in for the installed holon-sh package that generated clients import.
+			"holon/client.py": "class Apps:\n    def __init__(self, *args, **kwargs):\n        pass\ndef __getattr__(name):\n    return object\n",
+		}},
+		{typ.TargetNode, "generated/holon-sh", map[string]string{
+			"server.ts":                          "import { McpServer } from \"@modelcontextprotocol/server\";\nimport * as clients from \"./generated/holon-sh/index.mjs\";\nconst server = new McpServer({ name: \"example.com/orders\", version: \"1.0.0\", description: \"Orders\" });\nserver.registerTool(Object.keys(clients).sort().join(\"_\"), {}, () => ({ content: [] }));\nexport default server;\n",
+			"node_modules/holon-sh/package.json": `{"name":"holon-sh","type":"module","exports":{"./runtime":"./runtime.mjs"}}`,
+			"node_modules/holon-sh/runtime.mjs":  "export const createApps = () => ({});\nexport const bindApps = createApps;\nexport class ToolCallError extends Error {}\n",
+		}},
+	} {
+		t.Run(string(test.target), func(t *testing.T) {
+			if test.target == typ.TargetPython {
+				needPython(t)
+			} else {
+				needNode(t)
+			}
+			orders := t.TempDir()
+			testfiles.Write(t, orders, test.files)
+			before, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: orders}}, Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(orders, test.slot)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("extraction wrote the generated slot: %v", err)
+			}
+			clients, err := typ.Generate(typ.GenerateRequest{Target: test.target, Identity: typ.Identity{Name: "example.com/orders", Version: "1.0.0"}, App: "orders"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for name, text := range clients {
+				put(t, orders, filepath.Join(test.slot, name), string(text))
+			}
+			after, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: orders}}, Options{})
+			if err != nil || len(before.Schema.Tools) != 1 || len(after.Schema.Tools) != 1 || before.Schema.Tools[0].Name != after.Schema.Tools[0].Name {
+				t.Fatalf("before its clients exist the server lists %+v; with them %+v, %v", before.Schema.Tools, after.Schema.Tools, err)
+			}
+		})
 	}
 }
 

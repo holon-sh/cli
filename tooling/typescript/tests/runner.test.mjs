@@ -20,8 +20,8 @@ function unpackTooling(t) {
   }
   const check = (cwd, entry) => execFileSync(process.execPath, [join(tooling, "check.mjs"), "check", entry], { cwd, encoding: "utf8", stdio: "pipe" });
   // extract returns the tools each app's server lists, or its diagnostic.
-  const extract = (apps, env = process.env) => Object.fromEntries(apps.map(({ name, path, entry }) => {
-    const { status, stdout, stderr } = spawnSync(process.execPath, [join(tooling, "runner.mjs"), "contract", path, entry, "{}", "tools/list"], { encoding: "utf8", env });
+  const extract = (apps, env = process.env) => Object.fromEntries(apps.map(({ name, path, entry, clients = {} }) => {
+    const { status, stdout, stderr } = spawnSync(process.execPath, [join(tooling, "runner.mjs"), "contract", path, entry, "{}", JSON.stringify(clients), "tools/list"], { encoding: "utf8", env });
     assert.ok([0, 2, 3].includes(status), stderr);
     if (status !== 0) return [name, { diagnostic: stderr }];
     const { pages, error } = JSON.parse(stdout).lists["tools/list"];
@@ -133,9 +133,7 @@ test("a server that imports its generated clients extracts before holon has writ
     "node_modules/holon-sh/package.json": '{"name":"holon-sh","type":"module","exports":{"./runtime":"./runtime.mjs"}}',
     "node_modules/holon-sh/runtime.mjs": `import { AsyncLocalStorage } from "node:async_hooks";
 const holder = new AsyncLocalStorage();
-export class ToolCallError extends Error {}
-export const createApps = (identity, contracts) => Object.freeze(Object.fromEntries(Object.keys(contracts).map(name => [name, {}])));
-export const bindApps = (identity, contracts, bindings) => createApps(identity, contracts);`,
+export class ToolCallError extends Error {}`,
     "src/server.ts": `import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
 import { apps, ToolCallError } from "../generated/holon-sh/index.mjs";
 import { createApps } from "@/generated/holon-sh/index.mjs";
@@ -146,7 +144,8 @@ export default createMcpHandler(() => {
   return server;
 }, { legacy: "reject" });`,
   });
-  const { caller } = extract([{ name: "caller", path: app, entry: "src/server.ts" }]);
+  const clients = { "generated/holon-sh/index.mjs": 'export { ToolCallError } from "holon-sh/runtime"; export const apps = {}; export const createApps = () => ({});' };
+  const { caller } = extract([{ name: "caller", path: app, entry: "src/server.ts", clients }]);
   assert.deepEqual(caller.tools?.map(tool => tool.name), ["relay"], caller.diagnostic);
 });
 

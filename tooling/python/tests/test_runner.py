@@ -76,7 +76,7 @@ def extract(apps: dict[str, tuple[Path, str]]) -> dict[str, dict]:
     results = {}
     for name, (root, entry) in apps.items():
         run = subprocess.run(
-            [*extractor, str(root), entry, "{}", "tools/list"],
+            [*extractor, str(root), entry, "{}", "{}", "tools/list"],
             capture_output=True,
             text=True,
             check=False,
