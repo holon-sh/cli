@@ -12,10 +12,10 @@ import (
 	"time"
 
 	"github.com/holon-sh/cli/internal/testfiles"
-	"github.com/holon-sh/typ"
+	flong "github.com/holon-sh/flong/go"
 )
 
-var statusTool = typ.Tool{Name: "status", Input: json.RawMessage(`{"type":"object","additionalProperties":false}`)}
+var statusTool = flong.Tool{Name: "status", Input: json.RawMessage(`{"type":"object","additionalProperties":false}`)}
 
 func checkoutConsumer(t *testing.T, targets ...string) (Consumer, func(context.Context, string, string, []string, io.Writer) error) {
 	t.Helper()
@@ -35,7 +35,7 @@ func checkoutConsumer(t *testing.T, targets ...string) (Consumer, func(context.C
 
 func TestTheOwnServerIsPreparedByServerCodeAndCalledByBrowserCode(t *testing.T) {
 	c, extract := checkoutConsumer(t, TargetTS, TargetUI, TargetPy)
-	checkout, status, orders := typ.Identity{Name: "example.com/checkout", Version: "1.0.0"}, &typ.Contract{Tools: []typ.Tool{statusTool}}, ordersMetadata()
+	checkout, status, orders := flong.Identity{Name: "example.com/checkout", Version: "1.0.0"}, &flong.Contract{Tools: []flong.Tool{statusTool}}, ordersMetadata()
 	for _, test := range []struct{ alias, key string }{{"", "checkout"}, {"shop", "shop"}} {
 		c.Alias = test.alias
 		prepared, err := Prepare(t.Context(), []Consumer{c}, Options{Run: extract})
@@ -46,19 +46,19 @@ func TestTheOwnServerIsPreparedByServerCodeAndCalledByBrowserCode(t *testing.T) 
 		if err := prepared.WriteClients("checkout", stage); err != nil {
 			t.Fatal(err)
 		}
-		node := typ.GenerateRequest{Target: typ.TargetNode, Identity: checkout, Requires: map[string]typ.Identity{"orders": orders.Identity}, Contracts: map[string]*typ.Contract{"orders": orders.Schema}, Own: test.key, OwnTools: status, App: "checkout"}
+		node := flong.GenerateRequest{Target: flong.TargetNode, Identity: checkout, Requires: map[string]flong.Identity{"orders": orders.Identity}, Contracts: map[string]*flong.Contract{"orders": orders.Schema}, Own: test.key, OwnTools: status, App: "checkout"}
 		python := node
-		python.Target = typ.TargetPython
-		browser := typ.GenerateRequest{Target: typ.TargetBrowser, Identity: checkout, Requires: map[string]typ.Identity{"orders": orders.Identity, test.key: checkout},
-			Contracts: map[string]*typ.Contract{"orders": orders.Schema, test.key: status}, Own: test.key, App: "checkout", Endpoint: "/mcp/checkout"}
-		for slot, request := range map[string]typ.GenerateRequest{"generated/holon-sh": node, "generated/holon-ui": browser, "holon/apps": python} {
-			files, err := typ.Generate(request)
+		python.Target = flong.TargetPython
+		browser := flong.GenerateRequest{Target: flong.TargetBrowser, Identity: checkout, Requires: map[string]flong.Identity{"orders": orders.Identity, test.key: checkout},
+			Contracts: map[string]*flong.Contract{"orders": orders.Schema, test.key: status}, Own: test.key, App: "checkout", Endpoint: "/mcp/checkout"}
+		for slot, request := range map[string]flong.GenerateRequest{"generated/holon-sh": node, "generated/holon-ui": browser, "holon/apps": python} {
+			files, err := flong.Generate(request)
 			if err != nil {
 				t.Fatal(err)
 			}
 			for name, content := range files {
 				if read(t, stage, slot+"/"+name) != string(content) {
-					t.Fatalf("%s under alias %q differs from what typ generates for %+v", slot+"/"+name, test.alias, request)
+					t.Fatalf("%s under alias %q differs from what flong generates for %+v", slot+"/"+name, test.alias, request)
 				}
 			}
 		}
@@ -85,14 +85,14 @@ func TestConsumersAnnounceTheirManifestIdentity(t *testing.T) {
 		name    string
 		files   map[string]string
 		targets []string
-		want    typ.Identity
+		want    flong.Identity
 	}{
-		{"package.json", map[string]string{"package.json": node}, []string{TargetTS}, typ.Identity{Name: "@example/checkout", Version: "1.2.3"}},
-		{"pyproject.toml", map[string]string{"pyproject.toml": python}, []string{TargetPy}, typ.Identity{Name: "checkout", Version: "2.0"}},
-		{"go.mod", map[string]string{"go.mod": "module example.com/checkout\n\ngo 1.27\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n"}, []string{TargetGo}, typ.Identity{Name: "example.com/checkout", Version: "0.0.0"}},
-		{"only manifests of declared slots", map[string]string{"package.json": `{"name":"frontend"}`, "pyproject.toml": python}, []string{TargetPy}, typ.Identity{Name: "checkout", Version: "2.0"}},
-		{"server.json first", map[string]string{"package.json": node, "server.json": `{"name":"example.com/checkout","version":"3.0.0","description":"Checkout"}`}, []string{TargetTS}, typ.Identity{Name: "example.com/checkout", Version: "3.0.0"}},
-		{"an unnamed project", map[string]string{"package.json": `{"private":true}`}, []string{TargetTS}, typ.Identity{Name: "app", Version: "0.0.0"}},
+		{"package.json", map[string]string{"package.json": node}, []string{TargetTS}, flong.Identity{Name: "@example/checkout", Version: "1.2.3"}},
+		{"pyproject.toml", map[string]string{"pyproject.toml": python}, []string{TargetPy}, flong.Identity{Name: "checkout", Version: "2.0"}},
+		{"go.mod", map[string]string{"go.mod": "module example.com/checkout\n\ngo 1.27\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n"}, []string{TargetGo}, flong.Identity{Name: "example.com/checkout", Version: "0.0.0"}},
+		{"only manifests of declared slots", map[string]string{"package.json": `{"name":"frontend"}`, "pyproject.toml": python}, []string{TargetPy}, flong.Identity{Name: "checkout", Version: "2.0"}},
+		{"server.json first", map[string]string{"package.json": node, "server.json": `{"name":"example.com/checkout","version":"3.0.0","description":"Checkout"}`}, []string{TargetTS}, flong.Identity{Name: "example.com/checkout", Version: "3.0.0"}},
+		{"an unnamed project", map[string]string{"package.json": `{"private":true}`}, []string{TargetTS}, flong.Identity{Name: "app", Version: "0.0.0"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -169,23 +169,23 @@ func TestGenerateRefusesASymlinkOutOfTheProject(t *testing.T) {
 
 func TestAServerThatImportsItsOwnClientsExtractsBeforeTheyExist(t *testing.T) {
 	for _, test := range []struct {
-		target typ.Target
+		target flong.Target
 		slot   string
 		files  map[string]string
 	}{
-		{typ.TargetPython, "holon/apps", map[string]string{
+		{flong.TargetPython, "holon/apps", map[string]string{
 			"server.py": "import holon.apps\nfrom mcp.server import MCPServer\nserver = MCPServer(\"example.com/orders\", version=\"1.0.0\", description=\"Orders\")\n@server.tool(name=\"_\".join(sorted(name for name in vars(holon.apps) if not name.startswith(\"_\"))))\ndef read(id: str) -> str:\n    return id\n",
 			// Stands in for the installed holon-sh package that generated clients import.
 			"holon/client.py": "class Apps:\n    def __init__(self, *args, **kwargs):\n        pass\ndef __getattr__(name):\n    return object\n",
 		}},
-		{typ.TargetNode, "generated/holon-sh", map[string]string{
+		{flong.TargetNode, "generated/holon-sh", map[string]string{
 			"server.ts":                          "import { McpServer } from \"@modelcontextprotocol/server\";\nimport * as clients from \"./generated/holon-sh/index.mjs\";\nconst server = new McpServer({ name: \"example.com/orders\", version: \"1.0.0\", description: \"Orders\" });\nserver.registerTool(Object.keys(clients).sort().join(\"_\"), {}, () => ({ content: [] }));\nexport default server;\n",
 			"node_modules/holon-sh/package.json": `{"name":"holon-sh","type":"module","exports":{"./runtime":"./runtime.mjs"}}`,
 			"node_modules/holon-sh/runtime.mjs":  "export const createApps = () => ({});\nexport const bindApps = createApps;\nexport class ToolCallError extends Error {}\n",
 		}},
 	} {
 		t.Run(string(test.target), func(t *testing.T) {
-			if test.target == typ.TargetPython {
+			if test.target == flong.TargetPython {
 				needPython(t)
 			} else {
 				needNode(t)
@@ -199,7 +199,7 @@ func TestAServerThatImportsItsOwnClientsExtractsBeforeTheyExist(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(orders, test.slot)); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("extraction wrote the generated slot: %v", err)
 			}
-			clients, err := typ.Generate(typ.GenerateRequest{Target: test.target, Identity: typ.Identity{Name: "example.com/orders", Version: "1.0.0"}, App: "orders"})
+			clients, err := flong.Generate(flong.GenerateRequest{Target: test.target, Identity: flong.Identity{Name: "example.com/orders", Version: "1.0.0"}, App: "orders"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -215,7 +215,7 @@ func TestAServerThatImportsItsOwnClientsExtractsBeforeTheyExist(t *testing.T) {
 }
 
 // committedContract writes metadata as holon types generate --contract prints it.
-func committedContract(t *testing.T, dir string, metadata *typ.Metadata) {
+func committedContract(t *testing.T, dir string, metadata *flong.Metadata) {
 	t.Helper()
 	data, err := json.MarshalIndent(metadata, "", "  ")
 	if err != nil {
@@ -276,7 +276,7 @@ func TestACommittedContractThatDiffersFromTheServerIsStale(t *testing.T) {
 func TestARunnersAnswersMakeTheContract(t *testing.T) {
 	orders := t.TempDir()
 	writeProvider(t, orders, "orders", pythonProvider)
-	answers := listing(typ.Tool{Name: "read", Input: json.RawMessage(`{"type":"object"}`)}, lookupTool)
+	answers := listing(flong.Tool{Name: "read", Input: json.RawMessage(`{"type":"object"}`)}, lookupTool)
 	answers.Lists["resources/list"] = ServedList{Error: "Method not found"}
 	answers.Lists["events/list"] = ServedList{Error: "events are broken"}
 	answers.Capabilities.AddExtension(eventsExtension, nil)
@@ -312,10 +312,10 @@ func TestAServedSourceAnswersForItself(t *testing.T) {
 	}
 	for _, test := range []struct {
 		name, descriptor string
-		want             typ.Identity
+		want             flong.Identity
 	}{
-		{"the running server names a source without a server.json", "", typ.Identity{Name: "example.com/live", Version: "99"}},
-		{"a server.json keeps naming its source", `{"name":"example.com/orders","version":"1.0.0","description":"orders"}`, typ.Identity{Name: "example.com/orders", Version: "1.0.0"}},
+		{"the running server names a source without a server.json", "", flong.Identity{Name: "example.com/live", Version: "99"}},
+		{"a server.json keeps naming its source", `{"name":"example.com/orders","version":"1.0.0","description":"orders"}`, flong.Identity{Name: "example.com/orders", Version: "1.0.0"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			orders := t.TempDir()

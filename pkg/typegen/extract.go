@@ -19,8 +19,8 @@ import (
 
 	"github.com/holon-sh/cli/internal/commandenv"
 	"github.com/holon-sh/cli/pkg/tooling"
+	flong "github.com/holon-sh/flong/go"
 	"github.com/holon-sh/protocol/runtimecontract"
-	"github.com/holon-sh/typ"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -150,7 +150,7 @@ func extractSources(ctx context.Context, root string, sources []*preparedSource,
 			return err
 		}
 		if drift && document != nil {
-			same, err := typ.SameContract(s.metadata.Schema, document.Schema)
+			same, err := flong.SameContract(s.metadata.Schema, document.Schema)
 			if err != nil {
 				return err
 			}
@@ -180,7 +180,7 @@ func (s *preparedSource) committedContract() (*Document, error) {
 	if document.Schema == nil {
 		return nil, fmt.Errorf("%s has no contract", path)
 	}
-	if s.metadata.Identity != (typ.Identity{}) && document.Identity != s.metadata.Identity {
+	if s.metadata.Identity != (flong.Identity{}) && document.Identity != s.metadata.Identity {
 		return nil, fmt.Errorf("%s describes %s@%s but server.json names %s@%s", path, document.Identity.Name, document.Identity.Version, s.metadata.Identity.Name, s.metadata.Identity.Version)
 	}
 	return document, nil
@@ -218,7 +218,7 @@ func runServer(ctx context.Context, tooling string, s *preparedSource, o Options
 
 func emptyClients(language string) ([]byte, error) {
 	target := typeLanguages[language].target
-	files, err := typ.Generate(typ.GenerateRequest{Target: typTargets[target], Identity: typ.Identity{Name: "holon-contract", Version: unversioned}, App: "holon-contract"})
+	files, err := flong.Generate(flong.GenerateRequest{Target: typTargets[target], Identity: flong.Identity{Name: "holon-contract", Version: unversioned}, App: "holon-contract"})
 	if err != nil {
 		return nil, err
 	}

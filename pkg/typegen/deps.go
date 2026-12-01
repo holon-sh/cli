@@ -19,7 +19,7 @@ import (
 
 	"github.com/holon-sh/cli/internal/commandenv"
 	"github.com/holon-sh/cli/pkg/recipe"
-	"github.com/holon-sh/typ"
+	flong "github.com/holon-sh/flong/go"
 )
 
 // PackageJSON is what Holon reads of a package.json.
@@ -92,7 +92,7 @@ func mapClients(dir, target string, o Options) error {
 		return err
 	}
 	name := "#" + NodePackages[target]
-	if data, err = AddPackageMember(data, "imports", name, "./"+slots[target]+"/"+typ.TypeScriptModule); err != nil || data == nil {
+	if data, err = AddPackageMember(data, "imports", name, "./"+slots[target]+"/"+flong.TypeScriptModule); err != nil || data == nil {
 		return err
 	}
 	fmt.Fprintf(o.Stderr, "%s: mapped %s in package.json\n", filepath.Base(dir), name)

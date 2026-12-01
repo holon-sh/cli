@@ -7,8 +7,8 @@ import (
 	"maps"
 	"slices"
 
+	flong "github.com/holon-sh/flong/go"
 	"github.com/holon-sh/protocol"
-	"github.com/holon-sh/typ"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -25,7 +25,7 @@ const (
 type ListedTools map[string]bool
 
 func (l ListedTools) Decode(page []json.RawMessage) ([]*mcp.Tool, error) {
-	checked, decoded := make([]typ.Tool, 0, len(page)), make([]*mcp.Tool, 0, len(page))
+	checked, decoded := make([]flong.Tool, 0, len(page)), make([]*mcp.Tool, 0, len(page))
 	var refused error
 	for _, listed := range page {
 		var fields struct {
@@ -37,7 +37,7 @@ func (l ListedTools) Decode(page []json.RawMessage) ([]*mcp.Tool, error) {
 		if refused = json.Unmarshal(listed, &fields); refused != nil {
 			break
 		}
-		checked = append(checked, typ.Tool{Name: fields.Name, Input: fields.InputSchema, Output: fields.OutputSchema})
+		checked = append(checked, flong.Tool{Name: fields.Name, Input: fields.InputSchema, Output: fields.OutputSchema})
 		if l[fields.Name] {
 			refused = fmt.Errorf("tool %s is listed twice", fields.Name)
 			break
@@ -49,7 +49,7 @@ func (l ListedTools) Decode(page []json.RawMessage) ([]*mcp.Tool, error) {
 		}
 		decoded = append(decoded, &fields.Tool)
 	}
-	if err := cmp.Or(typ.CheckTools(checked), refused); err != nil {
+	if err := cmp.Or(flong.CheckTools(checked), refused); err != nil {
 		return nil, err
 	}
 	return decoded, nil

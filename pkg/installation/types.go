@@ -15,8 +15,8 @@ import (
 
 	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/pkg/typegen"
+	flong "github.com/holon-sh/flong/go"
 	"github.com/holon-sh/protocol"
-	"github.com/holon-sh/typ"
 )
 
 // preparedTypes is one path app's share of a typegen preparation: the snapshot its image is built
@@ -25,7 +25,7 @@ type preparedTypes struct {
 	prepared    *typegen.Prepared
 	root        string
 	fingerprint string
-	metadata    *typ.Metadata
+	metadata    *flong.Metadata
 	documents   map[string]*typegen.Document
 	unserved    bool
 }
@@ -192,7 +192,7 @@ func prepareManifestTypes(
 		p.metadata = metadata[app.Name]
 		app.resolved.descriptor = cmp.Or(app.resolved.descriptor, servers[app.Name])
 		if d := app.resolved.descriptor; d != nil && p.metadata == nil {
-			p.metadata = &typ.Metadata{Identity: typ.Identity{Name: d.Name, Version: d.Version}}
+			p.metadata = &flong.Metadata{Identity: flong.Identity{Name: d.Name, Version: d.Version}}
 		}
 		metadata[app.Name] = p.metadata
 	}
@@ -206,7 +206,7 @@ func prepareManifestTypes(
 			if dependency := lookup[name]; unread[name] != nil || dependency != nil && dependency.Path == "" {
 				continue
 			}
-			changes, err := typ.Changes(app.resolved.expects[name], metadata[name])
+			changes, err := flong.Changes(app.resolved.expects[name], metadata[name])
 			if err != nil {
 				return manifestSpec{}, nil, err
 			}
