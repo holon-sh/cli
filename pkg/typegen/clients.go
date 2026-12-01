@@ -5,8 +5,8 @@ import (
 	"cmp"
 	"fmt"
 	"maps"
-	"path"
-	"regexp"
+	"slices"
+	"strings"
 	"text/template"
 
 	flong "github.com/holon-sh/flong/go"
@@ -27,29 +27,17 @@ func newSlotFiles(target string) slotFiles {
 	return slotFiles{target, map[string][]byte{}, map[string]string{}}
 }
 
-func generate(target flong.Target, name, list string, tools []Tool) (map[string][]byte, error) {
-	generated, err := flong.Generate(flong.GenerateRequest{Target: target, Name: name, Tools: listed(tools)})
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", list, err)
-	}
-	return generated, nil
-}
-
-func declared(name *regexp.Regexp, text []byte, list string) (string, error) {
-	match := name.FindSubmatch(text)
-	if match == nil {
-		return "", fmt.Errorf("%s: the generated code does not match %s", list, name)
-	}
-	return string(match[1]), nil
-}
-
-func (s slotFiles) place(directory, list string, generated map[string][]byte) error {
+func (s slotFiles) add(directory, name, list string, tools []Tool) error {
 	if other, taken := s.lists[directory]; taken {
-		return fmt.Errorf("%s and %s both become %s; write ALIAS= for one of them", other, list, path.Join(slots[s.target].directory, directory))
+		return fmt.Errorf("%s and %s both become %s/%s; write ALIAS= for one of them", other, list, slots[s.target].directory, directory)
+	}
+	generated, err := flong.Generate(flong.GenerateRequest{Target: slots[s.target].language, Name: name, Tools: listed(tools)})
+	if err != nil {
+		return fmt.Errorf("%s: %w", list, err)
 	}
 	s.lists[directory] = list
-	for name, text := range generated {
-		s.files[path.Join(directory, name)] = text
+	for file, text := range generated {
+		s.files[directory+"/"+file] = text
 	}
 	return nil
 }
@@ -91,4 +79,14 @@ func (c *preparedConsumer) clients(target string, dependencies map[string]*Contr
 		return pythonSlot(c.metadata.Identity, own, c.ServerUnread, apps)
 	}
 	return typeScriptSlot(target, c.metadata.Identity, c.Name, own, apps)
+}
+
+func goSlot(contracts map[string]*Contract) (map[string][]byte, error) {
+	slot := newSlotFiles(TargetGo)
+	for _, alias := range slices.Sorted(maps.Keys(contracts)) {
+		if err := slot.add(strings.ReplaceAll(alias, "-", ""), alias, "the tools of alias "+alias, contracts[alias].Tools); err != nil {
+			return nil, err
+		}
+	}
+	return slot.files, nil
 }

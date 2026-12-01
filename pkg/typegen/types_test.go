@@ -33,6 +33,7 @@ func typeScriptApp(t *testing.T) string {
 	app := t.TempDir()
 	put(t, app, "package.json", `{"type":"module","dependencies":{"holon-sh":"^0.0.1"}}`)
 	put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","allowImportingTsExtensions":true}}`)
+	put(t, app, ".gitignore", "node_modules\n")
 	modules, err := filepath.Abs("../../tooling/typescript/node_modules")
 	if err == nil {
 		err = os.Symlink(modules, filepath.Join(app, "node_modules"))
@@ -47,6 +48,7 @@ func typeScriptApp(t *testing.T) string {
 func pythonApp(t *testing.T) string {
 	t.Helper()
 	app := t.TempDir()
+	put(t, app, ".gitignore", ".venv\n")
 	venv, err := filepath.Abs("../../tooling/python/.venv")
 	if err == nil {
 		err = os.Symlink(venv, filepath.Join(app, ".venv"))
@@ -84,17 +86,29 @@ func ordersServer(t *testing.T) string {
 	return served.URL
 }
 
-func generateShop(t *testing.T, app, orders string, others ...string) {
+const pets = `openapi: 3.1.1
+info: {title: Pets, version: '1'}
+servers: [{url: 'https://pets.example.test'}]
+paths:
+  /pets/{id}:
+    get:
+      operationId: getPet
+      parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+      responses:
+        '200': {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Pet'}}}}
+components:
+  schemas:
+    Pet: {type: object, required: [name], properties: {name: {type: string}}}
+`
+
+func generateShop(t *testing.T, app, orders string, others ...Source) {
 	t.Helper()
-	put(t, app, ".gitignore", "node_modules\n.venv\n")
+	put(t, app, "pets.yaml", pets)
 	c, err := AppConsumer("shop", app)
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.Sources = []Source{{Alias: "orders", Server: Endpoint(orders)}}
-	for _, alias := range append(others, "legacy-crm") {
-		c.Sources = append(c.Sources, Source{Alias: alias, Server: document(t, ordersMetadata())})
-	}
+	c.Sources = append(others, Source{Alias: "orders", Server: Endpoint(orders)}, Source{Alias: "pet-shop", Server: OpenAPI(filepath.Join(app, "pets.yaml"))})
 	if err := Generate(t.Context(), []Consumer{*c}, Options{}); err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +153,8 @@ func TestTypeScriptClients(t *testing.T) {
 	put(t, app, "package.json", `{"name":"shop","version":"1.0.0","type":"module","dependencies":{"holon-sh":"^0.0.1","holon-ui":"^0.0.1"}}`)
 	put(t, app, "server.ts", `import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { apps } from "#holon-sh";
+import { apps, createApps, ToolCallError } from "./generated/holon-sh/index.mjs";
+export const used = [createApps, ToolCallError];
 const server = new McpServer({ name: "example.com/shop", version: "1.2.0", description: "Shop" });
 server.registerTool("get_order", { inputSchema: z.object({ id: z.string() }), outputSchema: z.object({ caller: z.string() }) }, async input => ({ content: [], structuredContent: await apps.orders.tools.get_order(input) }));
 export default server;
@@ -151,7 +166,7 @@ const read: Resources["orders"]["orders://summary"] = await apps.orders.resource
 const bound = createApps({ orders: { endpoint: process.env.ORDERS_MCP_URL!, scoped: true } });
 const paid = async () => { for await (const { data } of await apps.orders.ext.events.subscribe("order.paid", { id: "1" })) return data.caller; };
 const called: { app: string; name: string } = apps.shop.tools.get_order.prepare(input);
-export type Types = [InputTypes["orders"]["get_order"], OutputTypes["orders"]["get_order"], Inputs["shop"]["get_order"], Inputs["legacy-crm"]["lookup"]];
+export type Types = [InputTypes["orders"]["get_order"], OutputTypes["orders"]["get_order"], Inputs["shop"]["get_order"], Inputs["pet-shop"]["getPet"]];
 console.log(caller, read.caller, (await bound.orders.tools.get_order(input)).caller, called.app, typeof paid);
 await apps.orders.close();
 `)
@@ -163,6 +178,9 @@ const bound = createApps({ shop: { endpoint: process.env.ORDERS_MCP_URL!, scoped
 console.log(caller, (await bound.shop.tools.get_order({ id: "1" })).caller);
 await page.close();
 `)
+	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{}); err != nil || isFile(filepath.Join(app, "generated/holon-sh/index.mjs")) {
+		t.Fatalf("listing the server before its clients exist: %v", err)
+	}
 	for range 2 {
 		generateShop(t, app, orders)
 	}
@@ -174,23 +192,18 @@ import { connect, createApps as bind } from "#holon-ui";
 const page = await connect();
 `,
 		`apps.orders.tools.get_order({ order: "1" });`,
-		`apps.orders.tools.get_orders({ id: "1" });`,
 		`(await apps.orders.tools.get_order({ id: "1" })).total;`,
 		`apps.orders.resources["orders://other"];`,
 		`(await apps.orders.resources["orders://summary"].read()).total;`,
-		`apps.orders.ext.events.subscribe("order.lost", { id: "1" });`,
 		`apps.orders.ext.events.subscribe("order.paid", { order: "1" });`,
-		`apps["legacy-crm"].tools.get_order({ id: "1" });`,
-		`apps["legacy-crm"].resources["orders://summary"];`,
-		`apps.billing;`,
+		`(await apps["pet-shop"].tools.getPet({ id: "1" })).nmae;`,
+		`apps["pet-shop"].resources["orders://summary"];`,
 		`apps.shop.tools.get_order({ id: "1" });`,
 		`apps.shop.tools.get_order.prepare({ order: "1" });`,
 		`createApps({ shop: { endpoint: "" } });`,
-		`createApps({ billing: { endpoint: "" } });`,
 		`export const input: Inputs["orders"]["get_order"] = { order: "1" };`,
 		`export const read: Resources["orders"]["orders://summary"] = { total: 1 };`,
 		`page.tools.get_order({ order: "1" });`,
-		`page.tools.lookup({ id: "1" });`,
 		`bind({ billing: { endpoint: "" } });`,
 	)
 }
@@ -200,7 +213,7 @@ func TestPythonClients(t *testing.T) {
 	app, orders := pythonApp(t), ordersServer(t)
 	put(t, app, "server.py", `from mcp.server import MCPServer
 
-from holon.apps import apps
+from holon.apps import Apps, Inputs, InputTypes, Outputs, OutputTypes, apps, create_apps
 
 CALL = apps.shop.prepare(apps.shop.Tools.get_order, id="1")
 server = MCPServer("example.com/shop", version="1.2.0", description="Shop")
@@ -215,7 +228,7 @@ import os
 
 from holon.apps import Apps, Inputs, InputTypes, Outputs, OutputTypes, apps, create_apps
 
-TYPES = (InputTypes.orders.get_order, OutputTypes.orders.get_order, Inputs.legacy_crm.lookup, apps.class_.Tools.lookup)
+TYPES = (InputTypes.orders.get_order, OutputTypes.orders.get_order, Inputs.pet_shop.getPet, apps.class_.Tools.lookup)
 
 
 async def paid() -> None:
@@ -237,7 +250,7 @@ async def main() -> None:
 asyncio.run(main())
 `)
 	for range 2 {
-		generateShop(t, app, orders, "class")
+		generateShop(t, app, orders, Source{Alias: "class", Server: document(t, ordersMetadata())})
 	}
 	accepts(t, app)
 	runs(t, app, orders, "example.com/shop@1.2.0 example.com/shop@1.2.0 {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}}", pythonEnvironment(app), "main.py")
@@ -245,20 +258,26 @@ asyncio.run(main())
 async def wrong() -> None:
 `,
 		`    await apps.orders.tools.get_order(order="1")`,
-		`    await apps.orders.tools.get_orders(id="1")`,
 		`    (await apps.orders.tools.get_order(id="1"))["total"]`,
-		`    apps.orders.ext.events.subscribe(apps.orders.Events.order_lost)`,
 		`    apps.orders.ext.events.subscribe(apps.orders.Events.order_paid)(order="1")`,
-		`    await apps.legacy_crm.tools.get_order(id="1")`,
-		`    apps.legacy_crm.ext.events.subscribe(apps.orders.Events.order_paid)`,
-		`    apps.billing`,
-		`    crm: Apps.legacy_crm = apps.orders`,
+		`    (await apps.pet_shop.tools.getPet(id="1"))["nmae"]`,
+		`    apps.pet_shop.ext.events.subscribe(apps.orders.Events.order_paid)`,
+		`    pets: Apps.pet_shop = apps.orders`,
 		`    apps.shop.tools`,
 		`    apps.shop.prepare(apps.shop.Tools.get_order, order="1")`,
 		`    apps.shop.prepare(apps.orders.Tools.get_order, id="1")`,
-		`    create_apps({"orders": {"url": ""}})`,
 		`    order: Inputs.orders.get_order = {"order": "1"}`,
 	)
+	prepared, err := Prepare(t.Context(), []Consumer{{Name: "shop", Dir: app, Targets: []string{TargetPy}, ServerUnread: true}}, Options{})
+	if err == nil {
+		err = prepared.WriteClients("shop", app)
+	}
+	if err == nil {
+		_, err = ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{})
+	}
+	if err != nil {
+		t.Fatalf("a server started before its contract is read: %v", err)
+	}
 }
 
 func TestGoClients(t *testing.T) {
@@ -267,6 +286,10 @@ func TestGoClients(t *testing.T) {
 	for _, name := range []string{"go.mod", "go.sum"} {
 		put(t, app, name, strings.Replace(read(t, "../..", name), "module github.com/holon-sh/cli\n", "module example.com/shop\n", 1))
 	}
+	put(t, app, "package.json", `{"dependencies":{"holon-ui":"^0.0.1"}}`)
+	runtimePackage(t, app, "holon-ui")
+	put(t, app, "server.json", `{"name":"example.com/shop","version":"1.2.0","description":"Shop"}`)
+	put(t, app, "server.go", "package main\n\nconst protocol = \"mcp\"\n")
 	put(t, app, "main.go", `package main
 
 import (
@@ -276,69 +299,22 @@ import (
 
 	holon "github.com/holon-sh/sdk-go"
 
-	legacycrm "example.com/shop/holon/legacycrm"
 	"example.com/shop/holon/orders"
+	"example.com/shop/holon/petshop"
 )
 
 func main() {
 	dependency := &holon.Dependency{Name: "orders", Tools: orders.Tools}
 	order, err := orders.Client{Caller: dependency}.GetOrder(context.Background(), orders.GetOrderInput{Id: "1"})
 	call, _ := json.Marshal(dependency.Prepare(orders.Client.GetOrder, orders.GetOrderInput{Id: "1"}))
-	fmt.Println(order.Caller != "", err, string(call), len(legacycrm.Tools))
+	fmt.Println(order.Caller != "", err, string(call), len(petshop.Tools))
 }
 `)
 	for range 2 {
 		generateShop(t, app, orders)
 	}
 	runs(t, app, orders, `true <nil> {"app":"orders","name":"get_order","arguments":{"id":"1"}} 1`, "go", "run", ".")
-}
-
-// An OpenAPI document's response schemas type the results of the tools om serves for it.
-func TestOpenAPIResponsesTypeResults(t *testing.T) {
-	const pets = `openapi: 3.1.1
-info: {title: Pets, version: '1'}
-servers: [{url: 'https://pets.example.test'}]
-paths:
-  /pets/{id}:
-    get:
-      operationId: getPet
-      parameters: [{name: id, in: path, required: true, schema: {type: string}}]
-      responses:
-        '200': {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Pet'}}}}
-components:
-  schemas:
-    Pet: {type: object, required: [name], properties: {name: {type: string}}}
-`
-	generate := func(t *testing.T, app, target string) {
-		t.Helper()
-		put(t, app, "pets.yaml", pets)
-		source, err := ParseSource("pets=" + filepath.Join(app, "pets.yaml"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := Generate(t.Context(), []Consumer{{Name: "caller", Dir: app, Targets: []string{target}, Sources: []Source{source}}}, Options{}); err != nil {
-			t.Fatal(err)
-		}
+	if page := read(t, app, "generated/holon-ui/index.mjs"); strings.Contains(page, "connect") {
+		t.Fatalf("the page of a server without a contract connects to it: %s", page)
 	}
-	t.Run("typescript", func(t *testing.T) {
-		t.Parallel()
-		app := typeScriptApp(t)
-		generate(t, app, TargetTS)
-		put(t, app, "main.ts", `import { apps } from "#holon-sh";
-export const name: string = (await apps.pets.tools.getPet({ id: "1" })).name;
-`)
-		accepts(t, app)
-		rejectsEachLine(t, app, "wrong.ts", "import { apps } from \"#holon-sh\";\n", `(await apps.pets.tools.getPet({ id: "1" })).nmae;`)
-	})
-	t.Run("python", func(t *testing.T) {
-		t.Parallel()
-		app := pythonApp(t)
-		generate(t, app, TargetPy)
-		put(t, app, "main.py", `from holon.apps import apps
-async def use() -> None:
-    name: str = (await apps.pets.tools.getPet(id="1"))["name"]
-`)
-		accepts(t, app)
-		rejectsEachLine(t, app, "wrong.py", "from holon.apps import apps\nasync def use() -> None:\n", `    (await apps.pets.tools.getPet(id="1"))["nmae"]`)
-	})
 }

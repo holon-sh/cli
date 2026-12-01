@@ -4,12 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 )
-
-type schemas struct{ input, output string }
 
 var (
 	annotations  = []string{"description", "title", "$comment", "examples"}
@@ -61,17 +58,6 @@ func encoded(value any) string {
 	return string(data)
 }
 
-func (c *Contract) normalized() [len(kinds)]map[string]schemas {
-	var normal [len(kinds)]map[string]schemas
-	for i, tools := range c.lists() {
-		normal[i] = make(map[string]schemas, len(tools))
-		for _, tool := range tools {
-			normal[i][tool.Name] = schemas{normalized(tool.Input), normalized(tool.Output)}
-		}
-	}
-	return normal
-}
-
 func Changes(expected, published *Metadata) []string {
 	switch {
 	case expected.Schema == nil:
@@ -83,19 +69,21 @@ func Changes(expected, published *Metadata) []string {
 	if expected.Identity != published.Identity {
 		changes = append(changes, fmt.Sprintf("identity %s expected, %s published", expected.Identity, published.Identity))
 	}
-	before, after := expected.Schema.normalized(), published.Schema.normalized()
+	lists := published.Schema.lists()
 	for i, kind := range kinds {
-		for _, name := range slices.Sorted(maps.Keys(before[i])) {
-			was := before[i][name]
-			now, listed := after[i][name]
+		for _, was := range slices.SortedFunc(slices.Values(expected.Schema.lists()[i]), byName) {
+			change, now := "", slices.IndexFunc(lists[i], func(tool Tool) bool { return tool.Name == was.Name })
 			switch {
-			case !listed:
-				changes = append(changes, fmt.Sprintf("%s %s removed", kind.name, name))
-			case was.input != now.input:
-				changes = append(changes, fmt.Sprintf("%s %s %s changed", kind.name, name, kind.input))
-			case was.output != now.output:
-				changes = append(changes, fmt.Sprintf("%s %s %s changed", kind.name, name, kind.output))
+			case now < 0:
+				change = " removed"
+			case normalized(was.Input) != normalized(lists[i][now].Input):
+				change = " " + kind.input + " changed"
+			case normalized(was.Output) != normalized(lists[i][now].Output):
+				change = " " + kind.output + " changed"
+			default:
+				continue
 			}
+			changes = append(changes, kind.name+" "+was.Name+change)
 		}
 	}
 	return changes

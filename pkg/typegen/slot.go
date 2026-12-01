@@ -10,14 +10,19 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	flong "github.com/holon-sh/flong/go"
 )
 
 // slots are the project directories each target's generated clients occupy.
-var slots = map[string]struct{ directory, comment string }{
-	TargetTS: {"generated/holon-sh", "//"},
-	TargetUI: {"generated/holon-ui", "//"},
-	TargetPy: {"holon/apps", "#"},
-	TargetGo: {"holon", "//"},
+var slots = map[string]struct {
+	directory, comment string
+	language           flong.Target
+}{
+	TargetTS: {"generated/holon-sh", "//", flong.TargetTypeScript},
+	TargetUI: {"generated/holon-ui", "//", flong.TargetTypeScript},
+	TargetPy: {"holon/apps", "#", flong.TargetPython},
+	TargetGo: {"holon", "//", flong.TargetGo},
 }
 
 var TypeOnly = []string{

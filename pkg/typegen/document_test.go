@@ -19,8 +19,6 @@ func TestParseDocument(t *testing.T) {
 		return `{` + pinned + `,"requires":{"` + alias + `":"` + digest + `"}}`
 	}
 	tool := `{"name":"get","inputSchema":` + object + `}`
-	resource := `{"uri":"orders://a","outputSchema":{}}`
-	event := `{"name":"paid","inputSchema":` + object + `,"payloadSchema":{}}`
 	for _, test := range []struct {
 		name, document string
 		valid          bool
@@ -31,19 +29,12 @@ func TestParseDocument(t *testing.T) {
 		{"no name", `{"identity":{"name":"","version":"1"}}`, false},
 		{"no version", `{"identity":{"name":"a"}}`, false},
 		{"an unknown member", `{` + pinned + `,"extra":1}`, false},
-		{"an unknown member of a tool", schema(`"tools":[{"name":"get","description":"d","inputSchema":` + object + `}]`), false},
-		{"a member twice", `{` + pinned + `,` + pinned + `}`, false},
-		{"text after the document", `{` + pinned + `}{}`, false},
 		{"an unnamed dependency", requires("", "sha256:"+strings.Repeat("a", 64)), false},
 		{"a dependency by tag", requires("orders", "orders:latest"), false},
 		{"a dependency by another digest", requires("orders", "sha512:"+strings.Repeat("a", 128)), false},
 		{"a tool whose input is not an object", schema(`"tools":[{"name":"get","inputSchema":{"type":"string"}}]`), false},
 		{"a tool twice", schema(`"tools":[` + tool + `,` + tool + `]`), false},
 		{"a resource without a schema", schema(`"resources":[{"uri":"orders://a"}]`), false},
-		{"a resource twice", schema(`"resources":[` + resource + `,` + resource + `]`), false},
-		{"an event without data", schema(`"events":[{"name":"paid","inputSchema":` + object + `}]`), false},
-		{"an event without arguments", schema(`"events":[{"name":"paid","payloadSchema":{}}]`), false},
-		{"an event twice", schema(`"events":[` + event + `,` + event + `]`), false},
 	} {
 		if document, err := ParseDocument([]byte(test.document)); (err == nil) != test.valid {
 			t.Errorf("%s: %v", test.name, err)

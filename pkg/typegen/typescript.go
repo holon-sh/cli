@@ -5,7 +5,6 @@ import (
 	"maps"
 	"slices"
 
-	flong "github.com/holon-sh/flong/go"
 	"github.com/holon-sh/protocol"
 )
 
@@ -69,16 +68,12 @@ func typeScriptSlot(target string, identity Identity, app, own string, contracts
 				continue
 			}
 			kind := kinds[j].name + "s"
-			list := fmt.Sprintf("the %s of alias %s", kind, alias)
-			generated, err := generate(flong.TargetTypeScript, alias, list, tools)
-			if err != nil {
+			directory := kind + "/" + alias
+			if err := slot.add(directory, alias, "the "+kind+" of alias "+alias, tools); err != nil {
 				return nil, err
 			}
 			if entry.Prepared {
-				delete(generated, typeScriptModule)
-			}
-			if err := slot.place(kind+"/"+alias, list, generated); err != nil {
-				return nil, err
+				delete(slot.files, directory+"/"+typeScriptModule)
 			}
 			entry.Kinds = append(entry.Kinds, kind)
 		}

@@ -65,7 +65,7 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 			}
 		}
 	}
-	slices.SortFunc(contract.Tools, func(a, b Tool) int { return cmp.Compare(a.Name, b.Name) })
+	slices.SortFunc(contract.Tools, byName)
 	slices.SortFunc(contract.Resources, func(a, b Resource) int { return cmp.Compare(a.URI, b.URI) })
 	slices.SortFunc(contract.Events, func(a, b Event) int { return cmp.Compare(a.Name, b.Name) })
 	return contract, nil

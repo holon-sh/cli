@@ -1,6 +1,7 @@
 package typegen
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -20,6 +21,8 @@ type Tool struct {
 	Input  json.RawMessage `json:"inputSchema"`
 	Output json.RawMessage `json:"outputSchema,omitempty"`
 }
+
+func byName(a, b Tool) int { return cmp.Compare(a.Name, b.Name) }
 
 type Resource struct {
 	URI    string          `json:"uri"`

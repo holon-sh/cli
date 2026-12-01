@@ -5,8 +5,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-
-	flong "github.com/holon-sh/flong/go"
 )
 
 const pythonModule = "__init__.py"
@@ -78,15 +76,10 @@ func pythonPackage(alias string) string {
 }
 
 func (s slotFiles) pythonClient(directory, name, list string, tools []Tool) (string, error) {
-	generated, err := generate(flong.TargetPython, name, list, tools)
-	if err != nil {
+	if err := s.add(directory, name, list, tools); err != nil {
 		return "", err
 	}
-	class, err := declared(pythonClass, generated[pythonModule], list)
-	if err != nil {
-		return "", err
-	}
-	return class, s.place(directory, list, generated)
+	return string(pythonClass.FindSubmatch(s.files[directory+"/"+pythonModule])[1]), nil
 }
 
 func pythonSlot(identity Identity, own string, unread bool, contracts map[string]*Contract) (map[string][]byte, error) {
