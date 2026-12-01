@@ -12,16 +12,16 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/holon-sh/typ"
+	flong "github.com/holon-sh/flong/go"
 )
 
 // slots are the project directories each target's generated clients occupy.
 var slots = map[string]string{TargetTS: "generated/holon-sh", TargetUI: "generated/holon-ui", TargetPy: "holon/apps", TargetGo: "holon"}
 
 var TypeOnly = []string{
-	path.Join(slots[TargetTS], typ.TypeScriptDeclarations),
-	path.Join(slots[TargetUI], typ.TypeScriptDeclarations),
-	path.Join(slots[TargetPy], typ.PythonOwnTypes),
+	path.Join(slots[TargetTS], flong.TypeScriptDeclarations),
+	path.Join(slots[TargetUI], flong.TypeScriptDeclarations),
+	path.Join(slots[TargetPy], flong.PythonOwnTypes),
 }
 
 // generatedTemp prefixes the directories a slot is written through, which sources leave out.
@@ -63,7 +63,7 @@ func owned(name string) bool {
 		return false
 	}
 	defer func() { _ = file.Close() }()
-	const banner = typ.Marker + " app="
+	const banner = flong.Marker + " app="
 	head := make([]byte, len("// "+banner))
 	n, _ := io.ReadFull(file, head)
 	prefix := string(head[:n])

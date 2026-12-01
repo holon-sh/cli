@@ -15,8 +15,8 @@ import (
 
 	"github.com/gofrs/flock"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
+	flong "github.com/holon-sh/flong/go"
 	"github.com/holon-sh/protocol"
-	"github.com/holon-sh/typ"
 	"github.com/opencontainers/go-digest"
 )
 
@@ -46,7 +46,7 @@ func (o Options) defaults() Options {
 
 type preparedSource struct {
 	origin, entry, language string
-	metadata                *typ.Metadata
+	metadata                *flong.Metadata
 	server                  *mcpregistry.Descriptor
 }
 
@@ -56,12 +56,12 @@ func (s *preparedSource) extract(result *Served) error {
 		return fmt.Errorf("%s: %w", s.origin, err)
 	}
 	s.metadata.Schema = contract
-	if s.metadata.Identity == (typ.Identity{}) {
+	if s.metadata.Identity == (flong.Identity{}) {
 		descriptor, err := parseDescriptor(result.ServerInfo)
 		if err != nil {
 			return fmt.Errorf("%s: %w; declare the server's name, version and description in its MCP constructor, or add a server.json", s.origin, err)
 		}
-		s.metadata.Identity, s.server = typ.Identity{Name: descriptor.Name, Version: descriptor.Version}, descriptor
+		s.metadata.Identity, s.server = flong.Identity{Name: descriptor.Name, Version: descriptor.Version}, descriptor
 	}
 	return nil
 }
@@ -69,7 +69,7 @@ func (s *preparedSource) extract(result *Served) error {
 type preparedConsumer struct {
 	Consumer
 	server   *preparedSource
-	metadata *typ.Metadata
+	metadata *flong.Metadata
 	packages map[string]map[string][]byte // files by target
 	document *Document
 }
@@ -120,8 +120,8 @@ func fetchSources(ctx context.Context, consumers []Consumer, o Options) func() m
 
 // Metadata returns each consumer's own contract document (identity, extracted contract and the
 // expectations it holds of its sources) by consumer name.
-func (p *Prepared) Metadata() map[string]*typ.Metadata {
-	result := map[string]*typ.Metadata{}
+func (p *Prepared) Metadata() map[string]*flong.Metadata {
+	result := map[string]*flong.Metadata{}
 	for _, c := range p.consumers {
 		result[c.Name] = c.metadata
 	}
@@ -147,13 +147,13 @@ func prepareSource(path Path) (*preparedSource, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &preparedSource{origin: origin, entry: entry, language: language, metadata: &typ.Metadata{}}
+	s := &preparedSource{origin: origin, entry: entry, language: language, metadata: &flong.Metadata{}}
 	descriptor, err := readDescriptor(origin)
 	switch {
 	case err != nil:
 		return nil, err
 	case descriptor != nil:
-		s.metadata.Identity, s.server = typ.Identity{Name: descriptor.Name, Version: descriptor.Version}, descriptor
+		s.metadata.Identity, s.server = flong.Identity{Name: descriptor.Name, Version: descriptor.Version}, descriptor
 	case language == "go":
 		return nil, fmt.Errorf("%s: a Go server source needs a server.json beside its entry", origin)
 	}
@@ -254,8 +254,8 @@ func (p *preparation) prepareConsumer(ctx context.Context, c *preparedConsumer) 
 	if c.metadata != nil {
 		return fmt.Errorf("contract dependency cycle at %s", c.Name)
 	}
-	identity := typ.Identity{Name: c.Name, Version: unversioned}
-	var schema *typ.Contract
+	identity := flong.Identity{Name: c.Name, Version: unversioned}
+	var schema *flong.Contract
 	if c.server != nil {
 		if !lexicallyInside(c.server.origin, c.Dir) {
 			return fmt.Errorf("%s: own server %s is outside %s", c.Name, c.server.origin, c.Dir)
@@ -264,14 +264,14 @@ func (p *preparation) prepareConsumer(ctx context.Context, c *preparedConsumer) 
 	} else if descriptor, err := readDescriptor(c.Dir); err != nil {
 		return err
 	} else if descriptor != nil {
-		identity = typ.Identity{Name: descriptor.Name, Version: descriptor.Version}
+		identity = flong.Identity{Name: descriptor.Name, Version: descriptor.Version}
 	} else if manifest, err := manifestIdentity(c.Dir, c.Targets); err != nil {
 		return err
 	} else if manifest.Name != "" {
 		identity = manifest
 	}
-	c.metadata = &typ.Metadata{Identity: identity, Schema: schema, Requires: map[string]string{}}
-	request := typ.GenerateRequest{Identity: identity, Requires: map[string]typ.Identity{}, Contracts: map[string]*typ.Contract{}, App: c.Name}
+	c.metadata = &flong.Metadata{Identity: identity, Schema: schema, Requires: map[string]string{}}
+	request := flong.GenerateRequest{Identity: identity, Requires: map[string]flong.Identity{}, Contracts: map[string]*flong.Contract{}, App: c.Name}
 	aliases := map[string]Server{}
 	for _, source := range c.Sources {
 		metadata, err := p.resolve(ctx, source)
@@ -310,16 +310,16 @@ func (p *preparation) prepareConsumer(ctx context.Context, c *preparedConsumer) 
 	return nil
 }
 
-var typTargets = map[string]typ.Target{TargetTS: typ.TargetNode, TargetUI: typ.TargetBrowser, TargetPy: typ.TargetPython, TargetGo: typ.TargetGo}
+var typTargets = map[string]flong.Target{TargetTS: flong.TargetNode, TargetUI: flong.TargetBrowser, TargetPy: flong.TargetPython, TargetGo: flong.TargetGo}
 
-func generateTypes(target string, request typ.GenerateRequest, own *typ.Metadata, alias string, server bool) (map[string][]byte, error) {
+func generateTypes(target string, request flong.GenerateRequest, own *flong.Metadata, alias string, server bool) (map[string][]byte, error) {
 	request.Target = typTargets[target]
 	switch {
 	case server && (target == TargetTS || target == TargetPy):
 		if alias = cmp.Or(alias, request.App); !appName.MatchString(alias) {
 			return nil, fmt.Errorf("cannot derive a client name for the own server from %q; write ALIAS=<own server>", alias)
 		}
-		request.Own, request.OwnTools = alias, cmp.Or(own.Schema, &typ.Contract{})
+		request.Own, request.OwnTools = alias, cmp.Or(own.Schema, &flong.Contract{})
 	case target == TargetUI && own.Schema != nil:
 		alias = cmp.Or(alias, ServerKey(own.Identity.Name), "app")
 		if _, exists := request.Contracts[alias]; exists {
@@ -329,7 +329,7 @@ func generateTypes(target string, request typ.GenerateRequest, own *typ.Metadata
 		request.Requires, request.Contracts = maps.Clone(request.Requires), maps.Clone(request.Contracts)
 		request.Requires[alias], request.Contracts[alias] = own.Identity, own.Schema
 	}
-	return typ.Generate(request)
+	return flong.Generate(request)
 }
 
 // Generate maps #holon-sh and #holon-ui to the clients in package.json, installs missing declared
