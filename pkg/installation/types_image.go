@@ -8,7 +8,6 @@ import (
 
 	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/cli/pkg/typegen"
-	flong "github.com/holon-sh/flong/go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/registry/remote"
@@ -17,7 +16,7 @@ import (
 // pushTypeMetadata keeps every direct dependency blob alive in this repository.
 // The returned digest names the own document, not its liveness manifest.
 func pushTypeMetadata(
-	ctx context.Context, repository *remote.Repository, metadata *flong.Metadata, documents map[string]*typegen.Document,
+	ctx context.Context, repository *remote.Repository, metadata *typegen.Metadata, documents map[string]*typegen.Document,
 ) (ocispec.Descriptor, string, error) {
 	own, err := typegen.NewDocument(metadata)
 	if err != nil {
@@ -43,7 +42,7 @@ func pushTypeMetadata(
 	return descriptor, own.Digest, err
 }
 
-func imageExpectations(ctx context.Context, image string, options buildOptions) (string, map[string]*flong.Metadata, error) {
+func imageExpectations(ctx context.Context, image string, options buildOptions) (string, map[string]*typegen.Metadata, error) {
 	repository, err := sourceRepository(image, options.HTTPClient)
 	if err != nil {
 		return "", nil, err
@@ -57,7 +56,7 @@ func imageExpectations(ctx context.Context, image string, options buildOptions) 
 	if own == nil || err != nil {
 		return pinned, nil, err
 	}
-	expects := map[string]*flong.Metadata{}
+	expects := map[string]*typegen.Metadata{}
 	for alias, reference := range own.Requires {
 		expected, err := typegen.FetchDocument(ctx, repository.Blobs(), reference)
 		if err != nil {

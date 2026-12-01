@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 
-	flong "github.com/holon-sh/flong/go"
 	"github.com/pelletier/go-toml/v2"
 	"golang.org/x/mod/modfile"
 )
@@ -17,18 +16,18 @@ import (
 // manifestIdentity is the name and version that the manifest of the project's first target with one
 // names it by: package.json for Node slots, pyproject.toml's [project] table for Python and go.mod's
 // module path, which has no version, for Go. It is zero when no manifest names the project.
-func manifestIdentity(dir string, targets []string) (flong.Identity, error) {
+func manifestIdentity(dir string, targets []string) (Identity, error) {
 	for _, target := range targets {
 		file := filepath.Join(dir, Manifests[target])
 		data, err := os.ReadFile(file)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
-		var identity flong.Identity
+		var identity Identity
 		if err == nil {
 			switch target {
 			case TargetPy:
-				var manifest struct{ Project flong.Identity }
+				var manifest struct{ Project Identity }
 				err = toml.Unmarshal(data, &manifest)
 				identity = manifest.Project
 			case TargetGo:
@@ -36,16 +35,16 @@ func manifestIdentity(dir string, targets []string) (flong.Identity, error) {
 			default:
 				var manifest PackageJSON
 				err = json.Unmarshal(data, &manifest)
-				identity = flong.Identity{Name: manifest.Name, Version: manifest.Version}
+				identity = Identity{Name: manifest.Name, Version: manifest.Version}
 			}
 		}
 		if err != nil {
-			return flong.Identity{}, fmt.Errorf("%s: %w", file, err)
+			return Identity{}, fmt.Errorf("%s: %w", file, err)
 		}
 		if identity.Name != "" {
 			identity.Version = cmp.Or(identity.Version, unversioned)
 			return identity, nil
 		}
 	}
-	return flong.Identity{}, nil
+	return Identity{}, nil
 }

@@ -15,7 +15,6 @@ import (
 
 	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/pkg/typegen"
-	flong "github.com/holon-sh/flong/go"
 	"github.com/holon-sh/protocol"
 )
 
@@ -25,7 +24,7 @@ type preparedTypes struct {
 	prepared    *typegen.Prepared
 	root        string
 	fingerprint string
-	metadata    *flong.Metadata
+	metadata    *typegen.Metadata
 	documents   map[string]*typegen.Document
 	unserved    bool
 }
@@ -192,7 +191,7 @@ func prepareManifestTypes(
 		p.metadata = metadata[app.Name]
 		app.resolved.descriptor = cmp.Or(app.resolved.descriptor, servers[app.Name])
 		if d := app.resolved.descriptor; d != nil && p.metadata == nil {
-			p.metadata = &flong.Metadata{Identity: flong.Identity{Name: d.Name, Version: d.Version}}
+			p.metadata = &typegen.Metadata{Identity: typegen.Identity{Name: d.Name, Version: d.Version}}
 		}
 		metadata[app.Name] = p.metadata
 	}
@@ -206,11 +205,7 @@ func prepareManifestTypes(
 			if dependency := lookup[name]; unread[name] != nil || dependency != nil && dependency.Path == "" {
 				continue
 			}
-			changes, err := flong.Changes(app.resolved.expects[name], metadata[name])
-			if err != nil {
-				return manifestSpec{}, nil, err
-			}
-			if len(changes) != 0 {
+			if changes := typegen.Changes(app.resolved.expects[name], metadata[name]); len(changes) != 0 {
 				return manifestSpec{}, nil, fmt.Errorf("%s has changed the typed contract expected by %s (%s); rebuild and publish the caller", name, app.Name, strings.Join(changes, ", "))
 			}
 		}

@@ -15,7 +15,6 @@ import (
 	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/scaffold"
 	"github.com/holon-sh/cli/pkg/typegen"
-	flong "github.com/holon-sh/flong/go"
 	"github.com/holon-sh/protocol"
 )
 
@@ -69,7 +68,7 @@ type resolvedApp struct {
 	descriptor *mcpregistry.Descriptor
 	stdio      bool
 	catalogEnv map[string]protocol.Input
-	expects    map[string]*flong.Metadata
+	expects    map[string]*typegen.Metadata
 }
 
 type manifestApp struct {

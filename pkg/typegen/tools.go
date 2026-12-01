@@ -25,7 +25,7 @@ const (
 type ListedTools map[string]bool
 
 func (l ListedTools) Decode(page []json.RawMessage) ([]*mcp.Tool, error) {
-	checked, decoded := make([]flong.Tool, 0, len(page)), make([]*mcp.Tool, 0, len(page))
+	decoded := make([]*mcp.Tool, 0, len(page))
 	var refused error
 	for _, listed := range page {
 		var fields struct {
@@ -37,7 +37,7 @@ func (l ListedTools) Decode(page []json.RawMessage) ([]*mcp.Tool, error) {
 		if refused = json.Unmarshal(listed, &fields); refused != nil {
 			break
 		}
-		checked = append(checked, flong.Tool{Name: fields.Name, Input: fields.InputSchema, Output: fields.OutputSchema})
+		decoded = append(decoded, &fields.Tool)
 		if l[fields.Name] {
 			refused = fmt.Errorf("tool %s is listed twice", fields.Name)
 			break
@@ -47,9 +47,8 @@ func (l ListedTools) Decode(page []json.RawMessage) ([]*mcp.Tool, error) {
 		if fields.OutputSchema != nil {
 			fields.Tool.OutputSchema = fields.OutputSchema
 		}
-		decoded = append(decoded, &fields.Tool)
 	}
-	if err := cmp.Or(flong.CheckTools(checked), refused); err != nil {
+	if err := cmp.Or(flong.Check(page[:len(decoded)]), refused); err != nil {
 		return nil, err
 	}
 	return decoded, nil

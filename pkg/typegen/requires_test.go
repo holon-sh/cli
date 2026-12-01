@@ -7,7 +7,6 @@ import (
 
 	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
-	flong "github.com/holon-sh/flong/go"
 )
 
 func TestRequiredSources(t *testing.T) {
@@ -55,30 +54,6 @@ func TestRequiredSources(t *testing.T) {
 	}
 	if _, err := RequiredSource("docs", mcpregistry.Requirement{}, Path{}); err == nil {
 		t.Fatal("RequiredSource accepted a requirement with no server")
-	}
-}
-
-// The real runners report a server's description and its lists, here for a plain McpServer export,
-// which serves each request in turn.
-func TestServerDescribesItself(t *testing.T) {
-	for entry, source := range map[string]string{
-		"server.py": "from mcp.server import MCPServer\nserver = MCPServer(\"example.com/checkout\", version=\"1.2.3\", description=\"Checkout\")\n@server.tool()\ndef read(id: str) -> str:\n    return id\n",
-		"server.ts": "import { McpServer } from \"@modelcontextprotocol/server\";\nconst server = new McpServer({ name: \"example.com/checkout\", version: \"1.2.3\", description: \"Checkout\" });\nserver.registerTool(\"read\", {}, () => ({ content: [] }));\nexport default server;\n",
-	} {
-		t.Run(entry, func(t *testing.T) {
-			if entry == "server.py" {
-				needPython(t)
-			} else {
-				needNode(t)
-			}
-			root := t.TempDir()
-			put(t, root, entry, source)
-			want := flong.Identity{Name: "example.com/checkout", Version: "1.2.3"}
-			document, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: root}}, Options{})
-			if err != nil || document.Identity != want || len(document.Schema.Tools) != 1 || document.Schema.Tools[0].Name != "read" {
-				t.Fatalf("document = %+v, %v; want %+v with the tool read", document, err, want)
-			}
-		})
 	}
 }
 

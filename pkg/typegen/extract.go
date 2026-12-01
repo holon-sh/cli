@@ -19,7 +19,6 @@ import (
 
 	"github.com/holon-sh/cli/internal/commandenv"
 	"github.com/holon-sh/cli/pkg/tooling"
-	flong "github.com/holon-sh/flong/go"
 	"github.com/holon-sh/protocol/runtimecontract"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -149,15 +148,9 @@ func extractSources(ctx context.Context, root string, sources []*preparedSource,
 		if err := s.extract(results[i]); err != nil {
 			return err
 		}
-		if drift && document != nil {
-			same, err := flong.SameContract(s.metadata.Schema, document.Schema)
-			if err != nil {
-				return err
-			}
-			if !same || document.Identity != s.metadata.Identity {
-				contract := filepath.Join(s.origin, ContractFile)
-				return fmt.Errorf("%s is stale: the server answers a different contract; regenerate it with holon types generate --contract %s -o %s", contract, s.origin, contract)
-			}
+		if drift && document != nil && len(Changes(document.Metadata, s.metadata))+len(Changes(s.metadata, document.Metadata)) != 0 {
+			contract := filepath.Join(s.origin, ContractFile)
+			return fmt.Errorf("%s is stale: the server answers a different contract; regenerate it with holon types generate --contract %s -o %s", contract, s.origin, contract)
 		}
 	}
 	return nil
@@ -180,20 +173,17 @@ func (s *preparedSource) committedContract() (*Document, error) {
 	if document.Schema == nil {
 		return nil, fmt.Errorf("%s has no contract", path)
 	}
-	if s.metadata.Identity != (flong.Identity{}) && document.Identity != s.metadata.Identity {
-		return nil, fmt.Errorf("%s describes %s@%s but server.json names %s@%s", path, document.Identity.Name, document.Identity.Version, s.metadata.Identity.Name, s.metadata.Identity.Version)
+	if s.metadata.Identity != (Identity{}) && document.Identity != s.metadata.Identity {
+		return nil, fmt.Errorf("%s describes %s but server.json names %s", path, document.Identity, s.metadata.Identity)
 	}
 	return document, nil
 }
 
 func runServer(ctx context.Context, tooling string, s *preparedSource, o Options) (*Served, error) {
 	extensions, _ := json.Marshal(clientExtensions)
-	clients, err := emptyClients(s.language)
-	if err != nil {
-		return nil, err
-	}
-	args := append([]string{"contract", s.origin, s.entry, string(extensions), string(clients)}, runtimecontract.CatalogMethods...)
+	args := append([]string{"contract", s.origin, s.entry, string(extensions), string(emptyClients(s.language))}, runtimecontract.CatalogMethods...)
 	var stdout bytes.Buffer
+	var err error
 	if o.Run != nil {
 		err = o.Run(ctx, s.language, tooling, args, &stdout)
 	} else {
@@ -216,17 +206,15 @@ func runServer(ctx context.Context, tooling string, s *preparedSource, o Options
 	return result, nil
 }
 
-func emptyClients(language string) ([]byte, error) {
+func emptyClients(language string) []byte {
 	target := typeLanguages[language].target
-	files, err := flong.Generate(flong.GenerateRequest{Target: typTargets[target], Identity: flong.Identity{Name: "holon-contract", Version: unversioned}, App: "holon-contract"})
-	if err != nil {
-		return nil, err
+	name, text := pythonModule, pythonEmpty
+	if target == TargetTS {
+		files, _ := typeScriptSlot(target, Identity{"holon-contract", unversioned}, "", "", nil)
+		name, text = typeScriptModule, string(files[typeScriptModule])
 	}
-	clients := make(map[string]string, len(files))
-	for name, text := range files {
-		clients[path.Join(slots[target], name)] = string(text)
-	}
-	return json.Marshal(clients)
+	clients, _ := json.Marshal(map[string]string{path.Join(slots[target].directory, name): text})
+	return clients
 }
 
 func runLocal(ctx context.Context, tooling, language string, args []string, stdout io.Writer, env []string) error {

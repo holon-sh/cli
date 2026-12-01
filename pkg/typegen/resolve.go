@@ -14,7 +14,6 @@ import (
 	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/commandenv"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
-	flong "github.com/holon-sh/flong/go"
 	"github.com/holon-sh/om"
 	"github.com/holon-sh/protocol"
 )
@@ -77,8 +76,8 @@ func compileOpenAPI(ctx context.Context, path OpenAPI) (*Document, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	identity := flong.Identity{Name: server.Name, Version: cmp.Or(server.Version, unversioned)}
-	return NewDocument(&flong.Metadata{Identity: identity, Schema: contract})
+	identity := Identity{Name: server.Name, Version: cmp.Or(server.Version, unversioned)}
+	return NewDocument(&Metadata{Identity: identity, Schema: contract})
 }
 
 func endpointClient(alias string, location Endpoint, o Options) *http.Client {
@@ -175,7 +174,7 @@ func resolveRegistry(ctx context.Context, ref Registry, o Options) (*Document, e
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", label, err)
 	}
-	identity := flong.Identity{Name: d.Name, Version: d.Version}
+	identity := Identity{Name: d.Name, Version: d.Version}
 	for _, pkg := range d.Packages {
 		if pkg.RegistryType != "oci" {
 			continue
@@ -188,7 +187,7 @@ func resolveRegistry(ctx context.Context, ref Registry, o Options) (*Document, e
 			break
 		}
 		if metadata.Identity != identity {
-			return nil, fmt.Errorf("%s: its contract document belongs to %s@%s", label, metadata.Identity.Name, metadata.Identity.Version)
+			return nil, fmt.Errorf("%s: its contract document belongs to %s", label, metadata.Identity)
 		}
 		return metadata, nil
 	}
@@ -204,7 +203,7 @@ func resolveRegistry(ctx context.Context, ref Registry, o Options) (*Document, e
 
 // liveContract initializes an MCP session and retrieves its advertised schemas. With a nil identity
 // the server's own serverInfo names the contract; a registry source supplies its record's identity.
-func liveContract(ctx context.Context, location string, identity *flong.Identity, client *http.Client) (*Document, error) {
+func liveContract(ctx context.Context, location string, identity *Identity, client *http.Client) (*Document, error) {
 	served, contract, err := listServer(ctx, location, client)
 	if err != nil {
 		return nil, err
@@ -216,5 +215,5 @@ func liveContract(ctx context.Context, location string, identity *flong.Identity
 		}
 		return document, nil
 	}
-	return NewDocument(&flong.Metadata{Identity: *identity, Schema: contract})
+	return NewDocument(&Metadata{Identity: *identity, Schema: contract})
 }
