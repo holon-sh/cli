@@ -67,6 +67,7 @@ jobs:
           uv sync --project tooling/python
           echo "$PWD/tooling/python/.venv/bin" >> "$GITHUB_PATH"
       - run: npm ci --prefix tooling/typescript
+      - run: go run ./scripts/flong internal/flong/lib
       - run: go test -trimpath -vet=all -tags="${{ runner.os == 'Linux' && 'docker' || '' }}" ./...
   test-package:
     name: test-package (${{ matrix.target }})

@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	flong "github.com/holon-sh/flong/go"
+	"github.com/holon-sh/cli/internal/flong"
 )
 
 // slots are the project directories each target's generated clients occupy.

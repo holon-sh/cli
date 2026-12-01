@@ -9,7 +9,7 @@ import (
 	"strings"
 	"text/template"
 
-	flong "github.com/holon-sh/flong/go"
+	"github.com/holon-sh/cli/internal/flong"
 )
 
 const (
