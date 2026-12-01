@@ -1,4 +1,5 @@
 dist/
+/internal/flong/lib/
 .venv/
 __pycache__/
 node_modules/

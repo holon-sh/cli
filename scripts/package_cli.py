@@ -85,8 +85,12 @@ def verify_binary(binary: Path, target: Target) -> list[str]:
 
 
 def build_binary(binary: Path, target: Target, version: str) -> None:
-    env = os.environ | {"CGO_ENABLED": "0", "GOOS": target.goos, "GOARCH": target.goarch}
-    subprocess.run(["go", "build", "-trimpath", "-buildvcs=false", "-ldflags", f"-s -w -X main.version={version}", "-o", str(binary), "./cmd/holon"], cwd=ROOT, env=env, check=True)
+    env = os.environ | {"CGO_ENABLED": "1", "GOOS": target.goos, "GOARCH": target.goarch, "MACOSX_DEPLOYMENT_TARGET": "13.0"}
+    ldflags, tags = f"-s -w -X main.version={version}", ""
+    if target.goos == "linux":
+        ldflags, tags = f"{ldflags} -extldflags -static", "netgo,osusergo"
+    subprocess.run(["go", "run", "./scripts/flong", "internal/flong/lib", target.platform], cwd=ROOT, check=True)
+    subprocess.run(["go", "build", "-trimpath", "-buildvcs=false", "-tags", tags, "-ldflags", ldflags, "-o", str(binary), "./cmd/holon"], cwd=ROOT, env=env, check=True)
 
 
 def build_pdm_wheel(package: Path, dist: Path, metadata: dict, settings: dict) -> None:

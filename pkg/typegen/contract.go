@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"slices"
 
-	flong "github.com/holon-sh/flong/go"
+	"github.com/holon-sh/cli/internal/flong"
 )
 
 type Identity struct {
