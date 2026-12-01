@@ -593,7 +593,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 		t.Fatalf("image config %+v, labels %v", config.Config, labels)
 	}
 	if len(index.Manifests) != 2 || index.Manifests[1].ArtifactType != ociimage.ContractMediaType || index.Annotations[ociimage.DigestAnnotation] == "" ||
-		index.Manifests[1].Platform == nil || index.Manifests[1].Platform.OS != "unknown" || index.Manifests[1].Platform.Architecture != "unknown" {
+		!reflect.DeepEqual(index.Manifests[1].Platform, &ocispec.Platform{OS: "unknown", Architecture: "unknown"}) {
 		t.Fatalf("image index %+v", index)
 	}
 	repository, err := imageRepository(strings.TrimPrefix(h.registryServer.URL, "https://")+"/holon/upload/prod", "grant-secret", h.registryServer.Client())

@@ -251,7 +251,7 @@ func newManager(t *testing.T, server *httptest.Server, path string) *Client {
 
 func TestLoginRejectsIncompatibleDiscovery(t *testing.T) {
 	t.Parallel()
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, `{"installation":{"origin":"https://other.example","uid":"installation"},"oauth":null}`)
 	}))
 	t.Cleanup(server.Close)
