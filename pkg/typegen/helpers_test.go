@@ -172,7 +172,7 @@ func imageClient(t *testing.T, metadata *typ.Metadata) *http.Client {
 	}
 	index := ocispec.Index{Manifests: []ocispec.Descriptor{}}
 	if metadata != nil {
-		layer := add(typ.MediaType, metadata)
+		layer := add(ociimage.ContractMediaType, metadata)
 		index.Annotations = map[string]string{ociimage.DigestAnnotation: layer.Digest.String()}
 	}
 	index.SchemaVersion = 2

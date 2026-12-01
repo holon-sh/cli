@@ -15,6 +15,7 @@ import (
 
 	"github.com/gofrs/flock"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
+	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/typ"
 	"github.com/opencontainers/go-digest"
 )
@@ -294,7 +295,7 @@ func (p *preparation) prepareConsumer(ctx context.Context, c *preparedConsumer) 
 		p.documents[metadata.Digest] = metadata
 	}
 	for _, target := range c.Targets {
-		files, err := generateTypes(ctx, target, request, c.metadata, c.Alias, c.server != nil || c.ServerUnread)
+		files, err := generateTypes(target, request, c.metadata, c.Alias, c.server != nil || c.ServerUnread)
 		if err != nil {
 			return fmt.Errorf("%s: %w", c.Name, err)
 		}
@@ -309,17 +310,10 @@ func (p *preparation) prepareConsumer(ctx context.Context, c *preparedConsumer) 
 	return nil
 }
 
-func generateTypes(ctx context.Context, target string, request typ.GenerateRequest, own *typ.Metadata, alias string, server bool) (map[string][]byte, error) {
-	switch target {
-	case TargetTS:
-		request.Target = "node"
-	case TargetUI:
-		request.Target = "browser"
-	case TargetPy:
-		request.Target = "python"
-	case TargetGo:
-		request.Target, request.GoModule = "go", GoRuntimeModule
-	}
+var typTargets = map[string]typ.Target{TargetTS: typ.TargetNode, TargetUI: typ.TargetBrowser, TargetPy: typ.TargetPython, TargetGo: typ.TargetGo}
+
+func generateTypes(target string, request typ.GenerateRequest, own *typ.Metadata, alias string, server bool) (map[string][]byte, error) {
+	request.Target = typTargets[target]
 	switch {
 	case server && (target == TargetTS || target == TargetPy):
 		if alias = cmp.Or(alias, request.App); !appName.MatchString(alias) {
@@ -331,11 +325,11 @@ func generateTypes(ctx context.Context, target string, request typ.GenerateReque
 		if _, exists := request.Contracts[alias]; exists {
 			return nil, fmt.Errorf("own client %s conflicts with a dependency alias", alias)
 		}
-		request.Own = alias
+		request.Own, request.Endpoint = alias, protocol.AppPath(request.App)
 		request.Requires, request.Contracts = maps.Clone(request.Requires), maps.Clone(request.Contracts)
 		request.Requires[alias], request.Contracts[alias] = own.Identity, own.Schema
 	}
-	return typ.Generate(ctx, request)
+	return typ.Generate(request)
 }
 
 // Generate maps #holon-sh and #holon-ui to the clients in package.json, installs missing declared

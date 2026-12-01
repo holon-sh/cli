@@ -17,6 +17,8 @@ const BridgePath = "/mcp-bridge"
 
 const DigestAnnotation = "sh.holon.contract.digest"
 
+const ContractMediaType = "application/vnd.holon.mcp-contract.v1+json"
+
 // FetchJSON decodes registry metadata, refusing documents larger than 4 MiB.
 func FetchJSON(ctx context.Context, source content.Fetcher, descriptor ocispec.Descriptor, value any) error {
 	if descriptor.Size <= 0 || descriptor.Size > 4<<20 {

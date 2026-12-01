@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/typ"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -28,13 +29,13 @@ func pushTypeMetadata(
 	}
 	layers := make([]ocispec.Descriptor, 0, len(blobs))
 	for _, blob := range blobs {
-		layer, err := oras.PushBytes(ctx, repository, typ.MediaType, blob.Data)
+		layer, err := oras.PushBytes(ctx, repository, ociimage.ContractMediaType, blob.Data)
 		if err != nil {
 			return ocispec.Descriptor{}, "", err
 		}
 		layers = append(layers, layer)
 	}
-	descriptor, err := oras.PackManifest(ctx, repository, oras.PackManifestVersion1_1, typ.MediaType, oras.PackManifestOptions{
+	descriptor, err := oras.PackManifest(ctx, repository, oras.PackManifestVersion1_1, ociimage.ContractMediaType, oras.PackManifestOptions{
 		Layers:              layers,
 		ManifestAnnotations: map[string]string{ocispec.AnnotationCreated: "1970-01-01T00:00:00Z"},
 	})
