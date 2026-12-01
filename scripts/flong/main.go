@@ -13,15 +13,15 @@ import (
 	"runtime"
 )
 
-const version = "v0.0.1-dev.6"
+const version = "v0.0.1-dev.7"
 
 type library struct{ target, sha256 string }
 
 var libraries = map[string]library{
-	"darwin_amd64": {"x86_64-apple-darwin", "31d5aa0627a2f5ffa04fac5327502cee392840e9af259d4306dc5bd5c2cb5836"},
-	"darwin_arm64": {"aarch64-apple-darwin", "c02f39113cbd4ae86769e9d6e3cb2d0031e43890daea181386aa2fc0345e30b9"},
-	"linux_amd64":  {"x86_64-unknown-linux-gnu", "13ee35b16cf1c4ea19c3a9b46f5aa0927b2ca8ff2085f17494403b981bde6341"},
-	"linux_arm64":  {"aarch64-unknown-linux-gnu", "856eb1113a49eee0d496aab177ea8a04e4e443c582ce62107bac0738afddd71a"},
+	"darwin_amd64": {"x86_64-apple-darwin", "9f0edd87a13e08fae79edad4bbd45f7e661321efe4193c210db23f7cd5764072"},
+	"darwin_arm64": {"aarch64-apple-darwin", "f90f6a767c58e9cd9d60f256e782f8117dcba3d780d3310978bcb40132e93647"},
+	"linux_amd64":  {"x86_64-unknown-linux-gnu", "a05c01f1b08cf94c45d242b05263ae101ebe97f231babb0578b21d13e268d503"},
+	"linux_arm64":  {"aarch64-unknown-linux-gnu", "6228155b741f6fdca8bb8c355a7164c6737946a0b74117f9ceacafe54da3cdb5"},
 }
 
 func main() {
