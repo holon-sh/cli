@@ -7,7 +7,6 @@ package flong
 // #cgo darwin,arm64 LDFLAGS: -lflong-aarch64-apple-darwin
 // #cgo linux,amd64 LDFLAGS: -lflong-x86_64-unknown-linux-gnu
 // #cgo linux,arm64 LDFLAGS: -lflong-aarch64-unknown-linux-gnu
-// #cgo linux LDFLAGS: -lm
 // #include "flong.h"
 import "C"
 
