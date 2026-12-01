@@ -175,7 +175,7 @@ func resolveRegistry(ctx context.Context, ref Registry, o Options) (*Document, e
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", label, err)
 	}
-	identity := d.Identity()
+	identity := typ.Identity{Name: d.Name, Version: d.Version}
 	for _, pkg := range d.Packages {
 		if pkg.RegistryType != "oci" {
 			continue

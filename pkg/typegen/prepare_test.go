@@ -15,6 +15,8 @@ import (
 	"github.com/holon-sh/typ"
 )
 
+var statusTool = typ.Tool{Name: "status", Input: json.RawMessage(`{"type":"object","additionalProperties":false}`)}
+
 func checkoutConsumer(t *testing.T, targets ...string) (Consumer, func(context.Context, string, string, []string, io.Writer) error) {
 	t.Helper()
 	root := t.TempDir()
@@ -23,9 +25,8 @@ func checkoutConsumer(t *testing.T, targets ...string) (Consumer, func(context.C
 	put(t, checkout, "package.json", `{"type":"module","dependencies":{"holon-sh":"^0.0.1"}}`)
 	put(t, checkout, "server.ts", "export default {};\n")
 	put(t, checkout, "server.json", string(mustJSON(t, map[string]any{"name": "example.com/checkout", "version": "1.0.0", "description": "Checkout"})))
-	own := typ.Tool{Name: "status", Input: json.RawMessage(`{"type":"object","additionalProperties":false}`)}
 	results := map[string]any{
-		"example.com/checkout": listing(own),
+		"example.com/checkout": listing(statusTool),
 		"example.com/orders":   listing(lookupTool),
 	}
 	c := Consumer{Name: "checkout", Dir: checkout, Targets: targets, Server: Path{Dir: filepath.Join(checkout, "server.ts")}, Sources: []Source{{Server: Path{Dir: orders}}}}
@@ -34,6 +35,7 @@ func checkoutConsumer(t *testing.T, targets ...string) (Consumer, func(context.C
 
 func TestTheOwnServerIsPreparedByServerCodeAndCalledByBrowserCode(t *testing.T) {
 	c, extract := checkoutConsumer(t, TargetTS, TargetUI, TargetPy)
+	checkout, status, orders := typ.Identity{Name: "example.com/checkout", Version: "1.0.0"}, &typ.Contract{Tools: []typ.Tool{statusTool}}, ordersMetadata()
 	for _, test := range []struct{ alias, key string }{{"", "checkout"}, {"shop", "shop"}} {
 		c.Alias = test.alias
 		prepared, err := Prepare(t.Context(), []Consumer{c}, Options{Run: extract})
@@ -44,17 +46,21 @@ func TestTheOwnServerIsPreparedByServerCodeAndCalledByBrowserCode(t *testing.T) 
 		if err := prepared.WriteClients("checkout", stage); err != nil {
 			t.Fatal(err)
 		}
-		// The own server's tool is status; its dependency's is lookup.
-		aliased := test.alias != ""
-		node, python := read(t, stage, "generated/holon-sh/index.d.mts"), read(t, stage, "holon/apps/__init__.py")
-		if !strings.Contains(node, `"lookup"`) || !strings.Contains(node, `readonly "`+test.key+`":`) || !strings.Contains(python, `_typing.Literal["`+test.key+`"]`) {
-			t.Fatalf("server clients under alias %q:\n%s\n%s", test.alias, node, python)
-		}
-		if browser := read(t, stage, "generated/holon-ui/index.d.mts"); !strings.Contains(browser, `"lookup"`) || !strings.Contains(browser, `Connect<Apps["`+test.key+`"]>`) || strings.Contains(browser, `"checkout": {`) == aliased {
-			t.Fatalf("browser client under alias %q:\n%s", test.alias, browser)
-		}
-		if module := read(t, stage, "generated/holon-ui/index.mjs"); !strings.Contains(module, `endpoint: "/mcp/checkout"`) {
-			t.Fatalf("browser client under alias %q connects elsewhere:\n%s", test.alias, module)
+		node := typ.GenerateRequest{Target: typ.TargetNode, Identity: checkout, Requires: map[string]typ.Identity{"orders": orders.Identity}, Contracts: map[string]*typ.Contract{"orders": orders.Schema}, Own: test.key, OwnTools: status, App: "checkout"}
+		python := node
+		python.Target = typ.TargetPython
+		browser := typ.GenerateRequest{Target: typ.TargetBrowser, Identity: checkout, Requires: map[string]typ.Identity{"orders": orders.Identity, test.key: checkout},
+			Contracts: map[string]*typ.Contract{"orders": orders.Schema, test.key: status}, Own: test.key, App: "checkout", Endpoint: "/mcp/checkout"}
+		for slot, request := range map[string]typ.GenerateRequest{"generated/holon-sh": node, "generated/holon-ui": browser, "holon/apps": python} {
+			files, err := typ.Generate(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for name, content := range files {
+				if read(t, stage, slot+"/"+name) != string(content) {
+					t.Fatalf("%s under alias %q differs from what typ generates for %+v", slot+"/"+name, test.alias, request)
+				}
+			}
 		}
 		if requires := prepared.Metadata()["checkout"].Requires; len(requires) != 1 {
 			t.Fatalf("requires = %v", requires)

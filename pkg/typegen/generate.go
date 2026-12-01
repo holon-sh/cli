@@ -61,7 +61,7 @@ func (s *preparedSource) extract(result *Served) error {
 		if err != nil {
 			return fmt.Errorf("%s: %w; declare the server's name, version and description in its MCP constructor, or add a server.json", s.origin, err)
 		}
-		s.metadata.Identity, s.server = descriptor.Identity(), descriptor
+		s.metadata.Identity, s.server = typ.Identity{Name: descriptor.Name, Version: descriptor.Version}, descriptor
 	}
 	return nil
 }
@@ -153,7 +153,7 @@ func prepareSource(path Path) (*preparedSource, error) {
 	case err != nil:
 		return nil, err
 	case descriptor != nil:
-		s.metadata.Identity, s.server = descriptor.Identity(), descriptor
+		s.metadata.Identity, s.server = typ.Identity{Name: descriptor.Name, Version: descriptor.Version}, descriptor
 	case language == "go":
 		return nil, fmt.Errorf("%s: a Go server source needs a server.json beside its entry", origin)
 	}
@@ -264,7 +264,7 @@ func (p *preparation) prepareConsumer(ctx context.Context, c *preparedConsumer) 
 	} else if descriptor, err := readDescriptor(c.Dir); err != nil {
 		return err
 	} else if descriptor != nil {
-		identity = descriptor.Identity()
+		identity = typ.Identity{Name: descriptor.Name, Version: descriptor.Version}
 	} else if manifest, err := manifestIdentity(c.Dir, c.Targets); err != nil {
 		return err
 	} else if manifest.Name != "" {

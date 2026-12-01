@@ -192,7 +192,7 @@ func prepareManifestTypes(
 		p.metadata = metadata[app.Name]
 		app.resolved.descriptor = cmp.Or(app.resolved.descriptor, servers[app.Name])
 		if d := app.resolved.descriptor; d != nil && p.metadata == nil {
-			p.metadata = &typ.Metadata{Identity: d.Identity()}
+			p.metadata = &typ.Metadata{Identity: typ.Identity{Name: d.Name, Version: d.Version}}
 		}
 		metadata[app.Name] = p.metadata
 	}
