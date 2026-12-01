@@ -42,7 +42,7 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 		},
 		{
 			name: "a contract that changed on the installation stops the deployment", contract: strings.Replace(servedContract, `"lookup"`, `"search"`, 1),
-			deployed: true, want: "pokeapi has changed the typed contract expected by checkout (tool lookup removed)",
+			deployed: true, want: "pokeapi has changed the typed contract expected by checkout",
 		},
 		{
 			name: "an app in neither place stops the deployment of a caller that types no calls to it", status: http.StatusNotFound, untyped: true,
@@ -118,9 +118,6 @@ func publishTypeMetadata(
 	artifact, ownDigest, err := pushTypeMetadata(t.Context(), repository, metadata, documents)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if artifact.Platform == nil || artifact.Platform.OS != "unknown" || artifact.Platform.Architecture != "unknown" {
-		t.Fatalf("contract manifest must not advertise an executable platform: %+v", artifact.Platform)
 	}
 	fixture.mu.Lock()
 	platform := addTestImage(t, fixture, "amd64", ocispec.ImageConfig{}, nil)

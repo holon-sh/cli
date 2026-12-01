@@ -53,11 +53,11 @@ func TestProgressTransitions(t *testing.T) {
 			reports := strings.Join(regexp.MustCompile("\x1b]7501;[^\x07]*\x07").FindAllString(stream.String(), -1), "")
 			var want strings.Builder
 			for _, report := range []string{
-				ansi.SetProgramStatus(tea.ProgramStatus{App: "holon", ID: progressStatusID("alpha"), Title: "alpha", State: tea.ProgramStateWorking}),
-				ansi.SetProgramStatus(tea.ProgramStatus{App: "holon", ID: progressStatusID("editor imports"), Title: "editor imports", Message: "write failed", State: tea.ProgramStateError}),
+				ansi.SetProgramStatus(tea.ProgramStatus{App: "holon", ID: "holon/items/8ed3f6ad685b959e", Title: "alpha", State: tea.ProgramStateWorking}),
+				ansi.SetProgramStatus(tea.ProgramStatus{App: "holon", ID: "holon/items/9bc75227413e7819", Title: "editor imports", Message: "write failed", State: tea.ProgramStateError}),
 				ansi.SetProgramStatus(tea.ProgramStatus{App: "holon", ID: "holon", Message: "Watching for changes", State: tea.ProgramStateIdle}),
-				ansi.ClearProgramStatusID(progressStatusID("editor imports")),
-				ansi.SetProgramStatus(tea.ProgramStatus{App: "holon", ID: progressStatusID("remote deployment"), Title: "remote deployment", Message: "update failed", State: tea.ProgramStateError}),
+				ansi.ClearProgramStatusID("holon/items/9bc75227413e7819"),
+				ansi.SetProgramStatus(tea.ProgramStatus{App: "holon", ID: "holon/items/19f0c1dff4fa16b3", Title: "remote deployment", Message: "update failed", State: tea.ProgramStateError}),
 			} {
 				want.WriteString(report)
 			}
