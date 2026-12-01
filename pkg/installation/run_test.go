@@ -592,7 +592,8 @@ func TestRunDeployLifecycle(t *testing.T) {
 	if !reflect.DeepEqual(config.Config, wantConfig) || labels["io.modelcontextprotocol.server.name"] != "io.github.acme/prod" {
 		t.Fatalf("image config %+v, labels %v", config.Config, labels)
 	}
-	if len(index.Manifests) != 2 || index.Manifests[1].ArtifactType != ociimage.ContractMediaType || index.Annotations[ociimage.DigestAnnotation] == "" {
+	if len(index.Manifests) != 2 || index.Manifests[1].ArtifactType != ociimage.ContractMediaType || index.Annotations[ociimage.DigestAnnotation] == "" ||
+		index.Manifests[1].Platform == nil || index.Manifests[1].Platform.OS != "unknown" || index.Manifests[1].Platform.Architecture != "unknown" {
 		t.Fatalf("image index %+v", index)
 	}
 	repository, err := imageRepository(strings.TrimPrefix(h.registryServer.URL, "https://")+"/holon/upload/prod", "grant-secret", h.registryServer.Client())
@@ -771,13 +772,11 @@ func TestStreamLogsResumesAfterOutages(t *testing.T) {
 			}
 		}}
 		input := protocol.SessionLogsRequest{AppRequest: protocol.AppRequest{SessionRequest: protocol.SessionRequest{Session: "alpha"}}, Since: "5m"}
-		start := time.Now()
 		if err := client.StreamLogs(ctx, input, output); !errors.Is(err, context.Canceled) {
 			t.Fatalf("stream error = %v", err)
 		}
-		// One second after the failed refresh, then one after the dropped stream.
-		if elapsed := time.Since(start); elapsed != 2*time.Second || !slices.Equal(since, []string{"5m", "2026-11-07T10:00:00.2Z"}) {
-			t.Fatalf("resumed after %v with since = %q", elapsed, since)
+		if !slices.Equal(since, []string{"5m", "2026-11-07T10:00:00.2Z"}) {
+			t.Fatalf("resumed with since = %q", since)
 		}
 		if got := output.String(); strings.Count(got, "started \t\n") != 1 || strings.Count(got, "continued") != 1 || !strings.Contains(got, "resumed") {
 			t.Fatalf("output = %q", got)

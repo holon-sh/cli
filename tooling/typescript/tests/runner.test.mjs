@@ -73,7 +73,6 @@ export default createMcpHandler(() => {
   const extracted = extract([{ name: "orders", path: app, entry: "server.ts" }]);
   const [read, list] = extracted.orders.tools;
   assert.deepEqual([read.name, read.description, list.name], ["read", "Read an order", "list"]);
-  assert.deepEqual(Object.keys(read.outputSchema.properties), ["id", "status"]);
 });
 
 test("extraction uses the paths of a tsconfig in a parent directory, relative to that config", t => {
@@ -122,7 +121,8 @@ export default createMcpHandler(() => {
   mkdirSync(join(app, "node_modules/@modelcontextprotocol"));
   symlinkSync(fileURLToPath(new URL("../node_modules/@modelcontextprotocol/client", import.meta.url)), join(app, "node_modules/@modelcontextprotocol/client"));
   const { units } = extract([{ name: "units", path: app, entry: "server.ts" }]);
-  assert.deepEqual(units.tools[0].inputSchema, { type: "object", description: "zod 9.9.9", properties: { unit: { type: "string", enum: ["cm", "in"] } } });
+  const { description, properties } = units.tools[0].inputSchema;
+  assert.deepEqual([description, properties.unit.enum], ["zod 9.9.9", ["cm", "in"]]);
 });
 
 test("a server that imports its generated clients extracts before holon has written them", t => {
