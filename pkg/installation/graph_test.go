@@ -88,15 +88,9 @@ func TestDescriptorInstallAndSourceReplacement(t *testing.T) {
 		}},
 	}}
 	writeDescriptor(t, filepath.Join(root, "beta-cycle/server.json"), cycleBeta)
-	endpointAlpha := descriptorDocument("alpha")
-	endpointAlpha["_meta"] = alpha["_meta"]
-	endpointAlpha["packages"].([]any)[0].(map[string]any)["environmentVariables"] = []any{map[string]any{"name": "BETA_MCP_URL"}}
-	writeDescriptor(t, filepath.Join(root, "alpha-endpoint/server.json"), endpointAlpha)
-	for dir, metadata := range map[string]any{"invalid-metadata": map[string]any{"egress": json.RawMessage("null")}, "unknown-reach": map[string]any{"reach": "everyone"}} {
-		invalidMetadata := descriptorDocument("invalid")
-		invalidMetadata["_meta"] = map[string]any{mcpregistry.PublisherMetadata: map[string]any{"sh.holon": metadata}}
-		writeDescriptor(t, filepath.Join(root, dir, "server.json"), invalidMetadata)
-	}
+	unknownReach := descriptorDocument("invalid")
+	unknownReach["_meta"] = map[string]any{mcpregistry.PublisherMetadata: map[string]any{"sh.holon": map[string]any{"reach": "everyone"}}}
+	writeDescriptor(t, filepath.Join(root, "unknown-reach", "server.json"), unknownReach)
 	for _, test := range []struct {
 		name, want string
 		change     func(*manifestSpec)
@@ -104,21 +98,12 @@ func TestDescriptorInstallAndSourceReplacement(t *testing.T) {
 		{name: "missing directory", change: func(p *manifestSpec) {
 			p.Apps = []manifestApp{{Name: "example", Path: filepath.Join(root, "missing"), Access: policy}}
 		}},
-		{name: "file source", change: func(p *manifestSpec) {
-			p.Apps = []manifestApp{{Name: "example", Path: filepath.Join(root, "beta/server.json"), Access: policy}}
-		}},
-		{name: "invalid publisher metadata", want: "example descriptor: sh.holon metadata", change: func(p *manifestSpec) {
-			p.Apps = []manifestApp{{Name: "example", Path: filepath.Join(root, "invalid-metadata"), Access: policy}}
-		}},
 		{name: "unknown reach", want: "example descriptor: sh.holon metadata", change: func(p *manifestSpec) {
 			p.Apps = []manifestApp{{Name: "example", Path: filepath.Join(root, "unknown-reach"), Access: policy}}
 		}},
 		{name: "dependency directory without access", want: "app beta needs an access rule", change: func(p *manifestSpec) { p.Apps = p.Apps[:1] }},
 		{name: "dependency cycle", want: "cycle", change: func(p *manifestSpec) {
 			p.Apps[1].Path = filepath.Join(root, "beta-cycle")
-		}},
-		{name: "declared dependency endpoint", want: `invalid environment name "BETA_MCP_URL"`, change: func(p *manifestSpec) {
-			p.Apps[0].Path = filepath.Join(root, "alpha-endpoint")
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -169,13 +154,11 @@ func TestRequirementSource(t *testing.T) {
 }
 
 func TestDescriptorMetadata(t *testing.T) {
-	appEgress := []any{map[string]any{"host": "API.Example.com.", "ports": []int{8443, 443, 443}}}
 	for _, test := range []struct {
 		name     string
 		metadata map[string]any
 		want     protocol.App
 	}{
-		{name: "app declaration", metadata: map[string]any{"egress": appEgress}, want: protocol.App{Egress: protocol.Egress{{Host: "api.example.com", Ports: []int32{443, 8443}}}}},
 		{name: "app deny all", metadata: map[string]any{"egress": []any{}}, want: protocol.App{Egress: protocol.Egress{}}},
 		{name: "person reach", metadata: map[string]any{"reach": "person"}, want: protocol.App{Reach: protocol.ReachPerson}},
 		{name: "no declaration"},

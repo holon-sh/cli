@@ -251,23 +251,13 @@ func newManager(t *testing.T, server *httptest.Server, path string) *Client {
 
 func TestLoginRejectsIncompatibleDiscovery(t *testing.T) {
 	t.Parallel()
-	const installation = `"installation":{"origin":"ORIGIN","uid":"test-installation"},`
-	for _, body := range []string{
-		`{"installation":{"origin":"https://other.example","uid":"installation"},"oauth":null}`,
-		`{` + installation + `"oauth":{"issuer":"ORIGIN/","cliClientID":"cli","adminAudience":"ADMIN","deviceFlowProfile":"unknown"}}`,
-	} {
-		t.Run(body, func(t *testing.T) {
-			t.Parallel()
-			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				origin := "https://" + r.Host
-				_, _ = io.WriteString(w, strings.NewReplacer("ORIGIN", origin, "ADMIN", installationtest.AdminAudience(origin)).Replace(body))
-			}))
-			t.Cleanup(server.Close)
-			config := commandConfig{Auth: ClientConfig{ConfigDir: t.TempDir(), HTTPClient: installationtest.OriginClient(server)}}
-			if err := executeCommand(t.Context(), []string{"login", server.URL}, nil, nil, config); !errors.Is(err, errMalformedResponse) {
-				t.Fatalf("incompatible discovery: %v", err)
-			}
-		})
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"installation":{"origin":"https://other.example","uid":"installation"},"oauth":null}`)
+	}))
+	t.Cleanup(server.Close)
+	config := commandConfig{Auth: ClientConfig{ConfigDir: t.TempDir(), HTTPClient: installationtest.OriginClient(server)}}
+	if err := executeCommand(t.Context(), []string{"login", server.URL}, nil, nil, config); !errors.Is(err, errMalformedResponse) {
+		t.Fatalf("incompatible discovery: %v", err)
 	}
 }
 

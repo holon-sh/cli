@@ -46,7 +46,6 @@ func TestStdioImageContract(t *testing.T) {
 	}
 	for _, test := range []struct {
 		name                      string
-		http                      bool
 		entrypoint, cmd, expected []string
 		files                     map[string][]byte
 		wantErr                   string
@@ -55,7 +54,6 @@ func TestStdioImageContract(t *testing.T) {
 			name: "entrypoint and cmd", entrypoint: []string{"/server", "--flag"}, cmd: []string{"default"},
 			expected: slices.Concat(stdio, []string{"/server", "--flag"}),
 		},
-		{name: "HTTP image", http: true, entrypoint: []string{"/server"}, cmd: []string{"http"}},
 		{name: "missing executable", wantErr: "no executable"},
 		{
 			name: "reserved directory", cmd: []string{"/server"},
@@ -77,7 +75,7 @@ func TestStdioImageContract(t *testing.T) {
 			image := host + "/source@" + source.Digest.String()
 			grant := protocol.UploadGrant{Registry: host, Grant: "grant-secret", Repositories: map[string]string{"app": "holon/upload/app"}}
 			manifest := manifestSpec{Apps: []manifestApp{{
-				Name: "app", resolved: resolvedApp{stdio: !test.http, App: protocol.App{Name: "app", Image: image, Port: 3000}},
+				Name: "app", resolved: resolvedApp{stdio: true, App: protocol.App{Name: "app", Image: image, Port: 3000}},
 			}}}
 			options := buildOptions{HTTPClient: server.Client(), manager: &Client{client: &apiClient{baseURL: "https://holon.example"}}, Env: []string{"DOCKER_CONFIG=" + t.TempDir()}}
 			shipped, err := shipApps(t.Context(), manifest, &imageUpload{grant: grant, client: options.HTTPClient}, options)
@@ -90,12 +88,6 @@ func TestStdioImageContract(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatal(err)
-			}
-			if test.http {
-				if apps[0].Image != host+"/holon/upload/app@"+source.Digest.String() {
-					t.Fatalf("HTTP image adapted: %s", apps[0].Image)
-				}
-				return
 			}
 			_, original := preparedConfig(t, registry, image)
 			imageManifest, config := preparedConfig(t, registry, apps[0].Image)

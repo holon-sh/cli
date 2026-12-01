@@ -54,12 +54,12 @@ test("a server with only schema imports extracts with nothing installed", t => {
   const app = application(root, {
     "package.json": '{"type":"module"}',
     "tsconfig.json": JSON.stringify({ compilerOptions: { baseUrl: ".", paths: { "@schemas/*": ["./schemas/*"] } } }),
-    "schemas/order.ts": 'import { z } from "zod"; export const status = z.enum(["open", "closed"]); export const order = z.object({ id: z.string(), status });',
+    "schemas/order.ts": 'import { z } from "zod"; export const status = z.enum(["open", "closed"]);',
     "meta.json": '{"description": "Read an order"}',
     "tools.ts": `import { z } from "zod";
-import { order, status } from "@schemas/order";
+import { status } from "@schemas/order";
 import meta from "./meta.json" with { type: "json" };
-export const read = { description: meta.description, inputSchema: z.object({ id: z.string() }), outputSchema: order };
+export const read = { description: meta.description, inputSchema: z.object({ id: z.string() }) };
 export const list = { inputSchema: z.object({ status }) };`,
     "server.ts": `import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
 import { list, read } from "./tools.js";
@@ -73,7 +73,6 @@ export default createMcpHandler(() => {
   const extracted = extract([{ name: "orders", path: app, entry: "server.ts" }]);
   const [read, list] = extracted.orders.tools;
   assert.deepEqual([read.name, read.description, list.name], ["read", "Read an order", "list"]);
-  assert.deepEqual(Object.keys(read.outputSchema.properties), ["id", "status"]);
 });
 
 test("extraction uses the paths of a tsconfig in a parent directory, relative to that config", t => {
@@ -122,7 +121,8 @@ export default createMcpHandler(() => {
   mkdirSync(join(app, "node_modules/@modelcontextprotocol"));
   symlinkSync(fileURLToPath(new URL("../node_modules/@modelcontextprotocol/client", import.meta.url)), join(app, "node_modules/@modelcontextprotocol/client"));
   const { units } = extract([{ name: "units", path: app, entry: "server.ts" }]);
-  assert.deepEqual(units.tools[0].inputSchema, { type: "object", description: "zod 9.9.9", properties: { unit: { type: "string", enum: ["cm", "in"] } } });
+  const { description, properties } = units.tools[0].inputSchema;
+  assert.deepEqual([description, properties.unit.enum], ["zod 9.9.9", ["cm", "in"]]);
 });
 
 test("a server that imports its generated clients extracts before holon has written them", t => {

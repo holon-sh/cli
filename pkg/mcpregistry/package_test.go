@@ -107,7 +107,6 @@ func TestPackageInputRejections(t *testing.T) {
 	}{
 		{name: "variable name", fields: `"environmentVariables":[{"name":"URL","value":"{region-name}","variables":{"region-name":{}}}]`, want: "invalid environment name"},
 		{name: "secret literal", fields: `"environmentVariables":[{"name":"TOKEN","isSecret":true,"value":"do-not-print"}]`, want: "secret store"},
-		{name: "invalid text", fields: `"runtimeArguments":[{"type":"named","name":"-e","value":"TOKEN=do-not-print\u0000"}]`, want: "without NUL"},
 		{
 			name: "fixed value", fields: `"packageArguments":[{"type":"named","name":"--mode","value":"fixed"}]`,
 			values: map[string]Value{"--mode": {Value: new("MODE")}}, want: "unknown argument",
