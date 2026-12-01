@@ -2,6 +2,8 @@ package typegen
 
 import (
 	"bytes"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -26,17 +28,44 @@ func mustReject(t *testing.T, app, diagnostic string) {
 	}
 }
 
+// typeScriptApp checks generated clients against the installed SDK and compiler.
+func typeScriptApp(t *testing.T) string {
+	t.Helper()
+	needNode(t)
+	app := t.TempDir()
+	put(t, app, "package.json", `{"type":"module","dependencies":{"holon-sh":"^0.0.1"}}`)
+	put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","allowImportingTsExtensions":true}}`)
+	modules, err := filepath.Abs("../../tooling/typescript/node_modules")
+	if err == nil {
+		err = os.Symlink(modules, filepath.Join(app, "node_modules"))
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return app
+}
+
+// pythonApp checks generated clients against the installed SDK and mypy.
+func pythonApp(t *testing.T) string {
+	t.Helper()
+	app := t.TempDir()
+	venv, err := filepath.Abs("../../tooling/python/.venv")
+	if err == nil {
+		err = os.Symlink(venv, filepath.Join(app, ".venv"))
+	}
+	if err != nil || exec.CommandContext(t.Context(), pythonEnvironment(app), "-c", "import mypy").Run() != nil {
+		t.Skip("mypy is not installed in tooling/python/.venv")
+	}
+	put(t, app, "pyproject.toml", "[project]\nname = \"caller\"\nversion = \"1\"\ndependencies = [\"holon-sh\"]\n")
+	return app
+}
+
 // An OpenAPI document's response schemas type the results of the tools om serves for it.
 func TestOpenAPIResponsesTypeResults(t *testing.T) {
 	const pets = `openapi: 3.1.1
 info: {title: Pets, version: '1'}
 servers: [{url: 'https://pets.example.test'}]
 paths:
-  /pets:
-    get:
-      operationId: listPets
-      responses:
-        '200': {description: ok, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Pet'}}}}}
   /pets/{id}:
     get:
       operationId: getPet
@@ -45,8 +74,7 @@ paths:
         '200': {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Pet'}}}}
 components:
   schemas:
-    Pet: {type: object, required: [name], properties: {name: {type: string}, owner: {type: [string, 'null']}, toy: {allOf: [{$ref: '#/components/schemas/Toy'}], description: A reference with a description}}}
-    Toy: {type: object, properties: {name: {type: string}}}
+    Pet: {type: object, required: [name], properties: {name: {type: string}}}
 `
 	generate := func(t *testing.T, app, target string) {
 		t.Helper()

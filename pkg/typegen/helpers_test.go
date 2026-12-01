@@ -10,8 +10,6 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -72,38 +70,6 @@ func runtimePackage(t *testing.T, app, pkg string) string {
 	dir := filepath.Join(app, "node_modules", pkg)
 	put(t, dir, "package.json", `{"name":"`+pkg+`","version":"0.0.1","exports":{"./runtime":{"types":"./runtime.d.ts"}}}`)
 	return dir
-}
-
-// typeScriptApp checks generated clients against the installed SDK and compiler.
-func typeScriptApp(t *testing.T) string {
-	t.Helper()
-	needNode(t)
-	app := t.TempDir()
-	put(t, app, "package.json", `{"type":"module","dependencies":{"holon-sh":"^0.0.1"}}`)
-	put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","allowImportingTsExtensions":true}}`)
-	modules, err := filepath.Abs("../../tooling/typescript/node_modules")
-	if err == nil {
-		err = os.Symlink(modules, filepath.Join(app, "node_modules"))
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	return app
-}
-
-// pythonApp checks generated clients against the installed SDK and mypy.
-func pythonApp(t *testing.T) string {
-	t.Helper()
-	app := t.TempDir()
-	venv, err := filepath.Abs("../../tooling/python/.venv")
-	if err == nil {
-		err = os.Symlink(venv, filepath.Join(app, ".venv"))
-	}
-	if err != nil || exec.CommandContext(t.Context(), pythonEnvironment(app), "-c", "import mypy").Run() != nil {
-		t.Skip("mypy is not installed in tooling/python/.venv")
-	}
-	put(t, app, "pyproject.toml", "[project]\nname = \"caller\"\nversion = \"1\"\ndependencies = [\"holon-sh\"]\n")
-	return app
 }
 
 func needPython(t *testing.T) {

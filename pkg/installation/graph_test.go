@@ -98,6 +98,9 @@ func TestDescriptorInstallAndSourceReplacement(t *testing.T) {
 		{name: "missing directory", change: func(p *manifestSpec) {
 			p.Apps = []manifestApp{{Name: "example", Path: filepath.Join(root, "missing"), Access: policy}}
 		}},
+		{name: "file source", want: "example path must be a directory", change: func(p *manifestSpec) {
+			p.Apps = []manifestApp{{Name: "example", Path: filepath.Join(root, "beta/server.json"), Access: policy}}
+		}},
 		{name: "unknown reach", want: "example descriptor: sh.holon metadata", change: func(p *manifestSpec) {
 			p.Apps = []manifestApp{{Name: "example", Path: filepath.Join(root, "unknown-reach"), Access: policy}}
 		}},

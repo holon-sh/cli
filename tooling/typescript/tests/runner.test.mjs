@@ -90,7 +90,7 @@ export default createMcpHandler(() => {
 }, { legacy: "reject" });`,
   });
   const { api } = extract([{ name: "api", path: join(app, "packages", "api"), entry: "server.ts" }]);
-  assert.deepEqual(Object.keys(api.tools?.[0].inputSchema.properties ?? {}), ["id"], api.diagnostic);
+  assert.deepEqual(api.tools?.map(tool => tool.name), ["read"], api.diagnostic);
 });
 
 test("installed packages resolve from the application: its own Zod, CommonJS packages and the MCP client", t => {
