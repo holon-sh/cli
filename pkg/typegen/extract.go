@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -62,14 +63,15 @@ var serverTimeout = 30 * time.Second
 // script, the checker script, relative to the language's tooling directory, and the host
 // interpreters that can run them.
 type typeLanguage struct {
+	target          string
 	flags           []string
 	runner, checker string
 	programs, probe []string
 }
 
 var typeLanguages = map[string]typeLanguage{
-	"typescript": {[]string{"--experimental-vm-modules", "--no-warnings"}, "runner.mjs", "check.mjs", []string{"node"}, []string{"-e", "process.exit(Number(process.versions.node.split('.')[0]) < 22 ? 1 : 0)"}},
-	"python":     {nil, "extract.py", "runner.py", []string{"python3", "python3.15", "python3.14", "python3.13", "python3.12", "python3.11"}, []string{"-I", "-c", "import sys; sys.exit(sys.version_info < (3, 11))"}},
+	"typescript": {TargetTS, []string{"--experimental-vm-modules", "--no-warnings"}, "runner.mjs", "check.mjs", []string{"node"}, []string{"-e", "process.exit(Number(process.versions.node.split('.')[0]) < 22 ? 1 : 0)"}},
+	"python":     {TargetPy, nil, "extract.py", "runner.py", []string{"python3", "python3.15", "python3.14", "python3.13", "python3.12", "python3.11"}, []string{"-I", "-c", "import sys; sys.exit(sys.version_info < (3, 11))"}},
 }
 
 // RunnerCommand is the interpreter arguments that run language's contract runner from dir, its tooling directory.
@@ -186,9 +188,12 @@ func (s *preparedSource) committedContract() (*Document, error) {
 
 func runServer(ctx context.Context, tooling string, s *preparedSource, o Options) (*Served, error) {
 	extensions, _ := json.Marshal(clientExtensions)
-	args := append([]string{"contract", s.origin, s.entry, string(extensions)}, runtimecontract.CatalogMethods...)
+	clients, err := emptyClients(s.language)
+	if err != nil {
+		return nil, err
+	}
+	args := append([]string{"contract", s.origin, s.entry, string(extensions), string(clients)}, runtimecontract.CatalogMethods...)
 	var stdout bytes.Buffer
-	var err error
 	if o.Run != nil {
 		err = o.Run(ctx, s.language, tooling, args, &stdout)
 	} else {
@@ -209,6 +214,19 @@ func runServer(ctx context.Context, tooling string, s *preparedSource, o Options
 		return nil, fmt.Errorf("%s: the contract runner printed no answers: %w", s.origin, err)
 	}
 	return result, nil
+}
+
+func emptyClients(language string) ([]byte, error) {
+	target := typeLanguages[language].target
+	files, err := typ.Generate(typ.GenerateRequest{Target: typTargets[target], Identity: typ.Identity{Name: "holon-contract", Version: unversioned}, App: "holon-contract"})
+	if err != nil {
+		return nil, err
+	}
+	clients := make(map[string]string, len(files))
+	for name, text := range files {
+		clients[path.Join(slots[target], name)] = string(text)
+	}
+	return json.Marshal(clients)
 }
 
 func runLocal(ctx context.Context, tooling, language string, args []string, stdout io.Writer, env []string) error {

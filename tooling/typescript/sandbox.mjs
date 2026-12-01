@@ -24,14 +24,7 @@ const extensions = ["", ".ts", ".tsx", ".mts", ".js", ".mjs", ".cjs", ".json", "
 
 export class MissingPackage extends Error {}
 
-const emptyClientsModule = `import { createApps as create, bindApps } from "holon-sh/runtime";
-export { ToolCallError } from "holon-sh/runtime";
-const identity = { name: "holon-contract", version: "0", requires: {} };
-export const apps = create(identity, {});
-export function createApps(bindings, options) { return bindApps(identity, {}, bindings, options); }
-`;
-
-export function createSandbox(root, vendor) {
+export function createSandbox(root, vendor, clients) {
   root = realpathSync(root);
   // Whatever the application logs goes to stderr: stdout carries only the contract.
   const context = vm.createContext({ console: new console.Console(process.stderr) });
@@ -60,7 +53,7 @@ export function createSandbox(root, vendor) {
     globalThis.process = Object.freeze({ env: {}, platform: "linux", arch: "x64", versions: Object.freeze({ node }), cwd: () => cwd, exit: control("exit"), on: control("on"), nextTick: control("nextTick") });
   }`, context, { filename: "holon:stub" })(stub, root, process.versions.node);
   const parse = vm.runInContext("JSON.parse", context);
-  const modules = new Map(), files = new Map(), commonjs = new Map(), builtins = new Map(), maps = new Map(), generated = new Set();
+  const modules = new Map(), files = new Map(), commonjs = new Map(), builtins = new Map(), maps = new Map(), generated = new Map();
   const paths = tsconfigPaths(root);
 
   function resolveSpecifier(specifier, referrer, conditions) {
@@ -91,8 +84,9 @@ export function createSandbox(root, vendor) {
   }
 
   function emptyClients(target) {
-    if (!/[\\/]generated[\\/]holon-sh[\\/]index\.mjs$/.test(target) || target.split(sep).includes("node_modules")) return;
-    generated.add(target);
+    const client = Object.keys(clients).find(path => target.endsWith(sep + join(path)));
+    if (client === undefined || target.split(sep).includes("node_modules")) return;
+    generated.set(target, clients[client]);
     return target;
   }
 
@@ -132,7 +126,7 @@ export function createSandbox(root, vendor) {
   }
 
   function source(file, url, kind) {
-    const text = generated.has(file) ? emptyClientsModule : readFileSync(file, "utf8");
+    const text = generated.get(file) ?? readFileSync(file, "utf8");
     if (!/\.[mc]?tsx?$/.test(file)) return text;
     const { outputText, sourceMapText } = ts.transpileModule(text, { fileName: file, compilerOptions: { module: kind, target: ts.ScriptTarget.ES2022, sourceMap: true, jsx: ts.JsxEmit.ReactJSX, experimentalDecorators: true, esModuleInterop: true } });
     maps.set(url, new module.SourceMap(JSON.parse(sourceMapText)));
