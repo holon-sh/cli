@@ -18,7 +18,6 @@ import (
 
 	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/ociimage"
-	flong "github.com/holon-sh/flong/go"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -27,16 +26,16 @@ import (
 
 const pythonProvider = "from mcp.server import MCPServer\nserver = MCPServer(\"provider\")\n@server.tool()\ndef read(id: str) -> str:\n    return id\n"
 
-var lookupTool = flong.Tool{Name: "lookup", Input: json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}`),
+var lookupTool = Tool{Name: "lookup", Input: json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}`),
 	Output: json.RawMessage(`{"type":"object","properties":{"total":{"type":"number"}},"required":["total"],"additionalProperties":false}`)}
 
-func ordersMetadata() *flong.Metadata {
-	return &flong.Metadata{Identity: flong.Identity{Name: "example.com/orders", Version: "1.0.0"},
-		Schema: &flong.Contract{Tools: []flong.Tool{lookupTool}}}
+func ordersMetadata() *Metadata {
+	return &Metadata{Identity: Identity{Name: "example.com/orders", Version: "1.0.0"},
+		Schema: &Contract{Tools: []Tool{lookupTool}}}
 }
 
 // document supplies metadata as a source document: its bytes as marshaled, validated only when resolved.
-func document(t *testing.T, metadata *flong.Metadata) *Document {
+func document(t *testing.T, metadata *Metadata) *Document {
 	t.Helper()
 	data := mustJSON(t, metadata)
 	return &Document{Metadata: metadata, Data: data, Digest: digest.FromBytes(data).String()}
@@ -85,10 +84,10 @@ func needNode(t *testing.T) {
 	}
 }
 
-func listing(tools ...flong.Tool) Served {
+func listing(tools ...Tool) Served {
 	var pages []json.RawMessage
 	for _, tool := range tools {
-		page, _ := json.Marshal(map[string]any{"tools": []flong.Tool{tool}})
+		page, _ := json.Marshal(map[string]any{"tools": []Tool{tool}})
 		pages = append(pages, page)
 	}
 	return Served{Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}, Lists: map[string]ServedList{"tools/list": {Pages: pages}}}
@@ -123,7 +122,7 @@ func (response registryResponse) RoundTrip(request *http.Request) (*http.Respons
 }
 
 // imageClient serves an index annotated with its document blob; nil metadata leaves the index without a contract.
-func imageClient(t *testing.T, metadata *flong.Metadata) *http.Client {
+func imageClient(t *testing.T, metadata *Metadata) *http.Client {
 	t.Helper()
 	type document struct {
 		descriptor ocispec.Descriptor
@@ -162,7 +161,7 @@ func imageClient(t *testing.T, metadata *flong.Metadata) *http.Client {
 }
 
 // authenticatedRegistry serves imageClient's documents only with HTTP basic credentials user:secret.
-func authenticatedRegistry(t *testing.T, metadata *flong.Metadata) *http.Client {
+func authenticatedRegistry(t *testing.T, metadata *Metadata) *http.Client {
 	t.Helper()
 	inner := imageClient(t, metadata).Transport
 	return &http.Client{Transport: registryResponse(func(request *http.Request) (*http.Response, error) {

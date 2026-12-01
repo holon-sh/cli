@@ -72,7 +72,7 @@ type OpenAPI string
 
 func (p Path) String() string      { return p.Dir }
 func (r Registry) String() string  { return r.Name + "@" + r.Version }
-func (d *Document) String() string { return d.Identity.Name + "@" + d.Identity.Version }
+func (d *Document) String() string { return d.Identity.String() }
 func (Path) server()               {}
 func (Endpoint) server()           {}
 func (Registry) server()           {}
@@ -133,7 +133,7 @@ func (s Source) key() string {
 
 // Consumer is a project directory that receives typed clients.
 type Consumer struct {
-	// Name signs the generated files' banners and labels output.
+	// Name labels output, and names the consumer's endpoint and, without an Alias, its own client.
 	Name string
 	// Dir is the absolute project directory.
 	Dir string

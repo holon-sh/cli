@@ -569,7 +569,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 	builds.mu.Lock()
 	build := builds.calls[slices.IndexFunc(builds.calls, func(call buildCall) bool { return call.build.Freeze != nil })]
 	wantPlan := runtimecontract.Plan{Install: runtimecontract.Install{Commands: steps.Deploy.Install}, Prepare: steps.Deploy.Build}
-	if builds.sessions != 1 || builds.deleted != 1 || !reflect.DeepEqual(build.plan, wantPlan) || string(build.files[".holon/app.txt"]) != "application file" || !bytes.Contains(build.files["generated/holon-sh/index.mjs"], []byte("lookup")) ||
+	if builds.sessions != 1 || builds.deleted != 1 || !reflect.DeepEqual(build.plan, wantPlan) || string(build.files[".holon/app.txt"]) != "application file" || !bytes.Contains(build.files["generated/holon-sh/tools/worker/index.mjs"], []byte("lookup")) ||
 		slices.ContainsFunc(builds.calls, func(call buildCall) bool { return call.build.Freeze == nil && call.plan.Prepare != nil }) ||
 		!slices.ContainsFunc(builds.calls, func(call buildCall) bool {
 			return call.build.Freeze == nil && call.build.Run != nil && string(call.files[".holon/app.txt"]) == "application file"

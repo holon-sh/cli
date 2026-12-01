@@ -498,7 +498,7 @@ func TestDevResumesTheAppsAnEarlierRunStarted(t *testing.T) {
 		f.mu.Lock()
 		running := overlayEntries(t, f.running["alpha"])
 		f.mu.Unlock()
-		if client := string(running["generated/holon-ui/index.mjs"]); string(running["tools.py"]) != tools || !strings.Contains(client, "lookup_"+tools) {
+		if client := string(running["generated/holon-ui/tools/alpha/index.mjs"]); string(running["tools.py"]) != tools || !strings.Contains(client, "lookup_"+tools) {
 			t.Fatalf("after an edit to %q alpha runs %q with the clients %q", tools, running["tools.py"], client)
 		}
 	}
@@ -700,7 +700,7 @@ func TestDevSendsClientsAndPagesOnFirstStart(t *testing.T) {
 			sends: []send{{}, {page: true}},
 		},
 		{
-			name: "a dependency chain starts each server with the clients of the apps it requires, its session's own among them", app: "gamma", client: "generated/holon-sh/index.mjs",
+			name: "a dependency chain starts each server with the clients of the apps it requires, its session's own among them", app: "gamma", client: "generated/holon-sh/tools/beta/index.mjs",
 			files: map[string]string{
 				manifestFileName:     gammaManifest + "- name: beta\n  access: {server: {}}\n  path: ./beta\n",
 				"beta/server.json":   strings.ReplaceAll(requiresAlpha, "/gamma", "/beta"),
@@ -713,7 +713,7 @@ func TestDevSendsClientsAndPagesOnFirstStart(t *testing.T) {
 			sends: []send{{clients: true}, {clients: true, page: true}},
 		},
 		{
-			name: "a server starts with the clients it can read when a required app's contract cannot be read", app: "gamma", client: "generated/holon-sh/index.mjs",
+			name: "a server starts with the clients it can read when a required app's contract cannot be read", app: "gamma", client: "generated/holon-sh/tools/alpha/index.mjs",
 			files: map[string]string{
 				manifestFileName:     gammaManifest + betaRemote,
 				"gamma/server.json":  strings.ReplaceAll(requiresAlpha, `"alpha":{}`, `"alpha":{},"beta":{},"delta":{}`),

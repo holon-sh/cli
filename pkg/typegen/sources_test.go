@@ -38,27 +38,6 @@ func TestResolveDocumentFindsServerSources(t *testing.T) {
 	}
 }
 
-func TestGenerateKeepsFilesItDidNotWrite(t *testing.T) {
-	for _, test := range []struct{ target, file string }{
-		{TargetTS, "generated/holon-sh/index.mjs"},
-		{TargetPy, "holon/__init__.py"},
-	} {
-		t.Run(test.file, func(t *testing.T) {
-			dir := t.TempDir()
-			runtimePackage(t, dir, "holon-sh")
-			put(t, dir, ".venv/bin/python", "")
-			put(t, dir, test.file, "user content")
-			c := Consumer{Name: "app", Dir: dir, Targets: []string{test.target}, Sources: []Source{{Server: document(t, ordersMetadata())}}}
-			if err := Generate(t.Context(), []Consumer{c}, Options{}); err == nil {
-				t.Fatal("generated over a file it did not write")
-			}
-			if got := read(t, dir, test.file); got != "user content" {
-				t.Fatalf("user file changed: %s", got)
-			}
-		})
-	}
-}
-
 func TestDeclaredTargetsFollowSDKDependencies(t *testing.T) {
 	for _, test := range []struct {
 		name  string

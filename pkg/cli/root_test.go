@@ -12,7 +12,6 @@ import (
 
 	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/typegen"
-	flong "github.com/holon-sh/flong/go"
 )
 
 // run returns stdout on success or the expected error's text on failure.
@@ -257,7 +256,7 @@ func TestContractOfAPathSource(t *testing.T) {
 	writeCLIFile(t, dir, "server.json", `{"name":"example.com/provider","version":"1.0.0","description":"Provider"}`)
 	writeCLIFile(t, dir, "server.py", pythonServer)
 	output := run(t, "", "types", "generate", "--contract", filepath.Join(dir, "server.py"))
-	var metadata flong.Metadata
+	var metadata typegen.Metadata
 	if err := json.Unmarshal([]byte(output), &metadata); err != nil {
 		t.Fatal(err)
 	}

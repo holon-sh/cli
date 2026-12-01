@@ -7,7 +7,6 @@ import (
 
 	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
-	flong "github.com/holon-sh/flong/go"
 )
 
 func TestRequiredSources(t *testing.T) {
@@ -73,7 +72,7 @@ func TestServerDescribesItself(t *testing.T) {
 			}
 			root := t.TempDir()
 			put(t, root, entry, source)
-			want := flong.Identity{Name: "example.com/checkout", Version: "1.2.3"}
+			want := Identity{Name: "example.com/checkout", Version: "1.2.3"}
 			document, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: root}}, Options{})
 			if err != nil || document.Identity != want || len(document.Schema.Tools) != 1 || document.Schema.Tools[0].Name != "read" {
 				t.Fatalf("document = %+v, %v; want %+v with the tool read", document, err, want)

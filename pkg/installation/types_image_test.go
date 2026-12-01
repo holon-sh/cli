@@ -12,7 +12,6 @@ import (
 	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/cli/pkg/typegen"
-	flong "github.com/holon-sh/flong/go"
 	"github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2"
@@ -56,8 +55,8 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 			t.Parallel()
 			h := newRunHarness(t)
 			document := descriptorDocument("checkout")
-			identity := flong.Identity{Name: document["name"].(string), Version: document["version"].(string)}
-			metadata := &flong.Metadata{Identity: identity, Requires: map[string]string{"pokeapi": pinned.Digest}}
+			identity := typegen.Identity{Name: document["name"].(string), Version: document["version"].(string)}
+			metadata := &typegen.Metadata{Identity: identity, Requires: map[string]string{"pokeapi": pinned.Digest}}
 			documents := map[string]*typegen.Document{pinned.Digest: pinned}
 			if test.untyped {
 				metadata.Requires, documents = nil, nil
@@ -108,7 +107,7 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 }
 
 func publishTypeMetadata(
-	t *testing.T, fixture *imageRegistry, image string, metadata *flong.Metadata, options buildOptions, documents map[string]*typegen.Document,
+	t *testing.T, fixture *imageRegistry, image string, metadata *typegen.Metadata, options buildOptions, documents map[string]*typegen.Document,
 ) string {
 	t.Helper()
 	repository, err := imageRepository(image, "", options.HTTPClient)

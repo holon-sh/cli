@@ -4,24 +4,25 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
+	"io/fs"
 	"iter"
+	"maps"
 	"os"
-	"path"
 	"path/filepath"
-	"slices"
 	"strings"
-
-	flong "github.com/holon-sh/flong/go"
 )
 
 // slots are the project directories each target's generated clients occupy.
-var slots = map[string]string{TargetTS: "generated/holon-sh", TargetUI: "generated/holon-ui", TargetPy: "holon/apps", TargetGo: "holon"}
+var slots = map[string]struct{ directory, comment string }{
+	TargetTS: {"generated/holon-sh", "//"},
+	TargetUI: {"generated/holon-ui", "//"},
+	TargetPy: {"holon/apps", "#"},
+	TargetGo: {"holon", "//"},
+}
 
 var TypeOnly = []string{
-	path.Join(slots[TargetTS], flong.TypeScriptDeclarations),
-	path.Join(slots[TargetUI], flong.TypeScriptDeclarations),
-	path.Join(slots[TargetPy], flong.PythonOwnTypes),
+	slots[TargetTS].directory + "/**/" + typeScriptDeclarations,
+	slots[TargetUI].directory + "/**/" + typeScriptDeclarations,
 }
 
 // generatedTemp prefixes the directories a slot is written through, which sources leave out.
@@ -48,87 +49,83 @@ func installedRuntime(root, pkg string) error {
 
 // slotDirectory is the directory a target's generated clients occupy in the project at dir.
 func slotDirectory(dir, target string) string {
-	return filepath.Join(dir, filepath.FromSlash(slots[target]))
+	return filepath.Join(dir, filepath.FromSlash(slots[target].directory))
 }
 
-// slotEntries lists a slot's entries other than Python's bytecode cache.
-func slotEntries(directory string) ([]os.DirEntry, error) {
-	entries, err := os.ReadDir(directory)
-	return slices.DeleteFunc(entries, func(entry os.DirEntry) bool { return entry.Name() == "__pycache__" }), err
-}
-
-func owned(name string) bool {
-	file, err := os.Open(name)
-	if err != nil {
-		return false
-	}
-	defer func() { _ = file.Close() }()
-	const banner = flong.Marker + " app="
-	head := make([]byte, len("// "+banner))
-	n, _ := io.ReadFull(file, head)
-	prefix := string(head[:n])
-	return strings.HasPrefix(prefix, "// "+banner) || strings.HasPrefix(prefix, "# "+banner)
-}
-
-// generatedSlot reports whether the project at dir holds a target's generated clients: regular files
-// that each carry the generated banner.
-func generatedSlot(dir, target string) bool {
+func readSlot(dir, target string) (map[string][]byte, error) {
 	directory := slotDirectory(dir, target)
-	entries, err := slotEntries(directory)
-	if err != nil || len(entries) == 0 {
-		return false
-	}
-	return !slices.ContainsFunc(entries, func(entry os.DirEntry) bool {
-		return !entry.Type().IsRegular() || !owned(filepath.Join(directory, entry.Name()))
+	files := map[string][]byte{}
+	err := filepath.WalkDir(directory, func(path string, entry fs.DirEntry, err error) error {
+		switch {
+		case err != nil:
+			return err
+		case entry.IsDir() && entry.Name() == "__pycache__":
+			return fs.SkipDir
+		case entry.IsDir():
+			return nil
+		}
+		var text []byte
+		if entry.Type().IsRegular() {
+			if text, err = os.ReadFile(path); err != nil {
+				return err
+			}
+		}
+		line, _, _ := bytes.Cut(text, []byte("\n"))
+		if by, ok := strings.CutPrefix(string(line), slots[target].comment+" "); !ok || by != header && by != flongHeader {
+			return fmt.Errorf("refusing to overwrite %s, which has no generated-code header; move or delete it", path)
+		}
+		name, _ := filepath.Rel(directory, path)
+		files[filepath.ToSlash(name)] = text
+		return nil
 	})
+	return files, err
+}
+
+// generatedSlot reports whether the project at dir holds a target's generated clients and nothing else there.
+func generatedSlot(dir, target string) bool {
+	files, err := readSlot(dir, target)
+	return err == nil && len(files) != 0
 }
 
 // validateSlot accepts a target's slot in the project at dir when it is absent, empty or generated,
 // and reached through real directories rather than symlinks that could lead out of the project.
 // Python's holon must also stay a namespace package.
-func validateSlot(dir, target string) error {
+func validateSlot(dir, target string) (map[string][]byte, error) {
 	if target == TargetPy {
 		for _, name := range []string{"holon.py", filepath.Join("holon", "__init__.py")} {
 			if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
-				return fmt.Errorf("%s shadows the holon namespace package; remove it before generating types", name)
+				return nil, fmt.Errorf("%s shadows the holon namespace package; remove it before generating types", name)
 			} else if !errors.Is(err, os.ErrNotExist) {
-				return err
+				return nil, err
 			}
 		}
 	}
 	path := dir
-	for _, name := range strings.Split(slots[target], "/") {
+	for _, name := range strings.Split(slots[target].directory, "/") {
 		path = filepath.Join(path, name)
 		info, err := os.Lstat(path)
 		if errors.Is(err, os.ErrNotExist) {
-			return nil
+			return nil, nil
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if !info.IsDir() {
-			return fmt.Errorf("refusing to write generated clients through %s, which is not a directory", path)
+			return nil, fmt.Errorf("refusing to write generated clients through %s, which is not a directory", path)
 		}
 	}
-	if entries, err := slotEntries(path); err != nil || len(entries) != 0 && !generatedSlot(dir, target) {
-		return fmt.Errorf("refusing to overwrite unmarked %s", path)
-	}
-	return nil
+	return readSlot(dir, target)
 }
 
 func writeSlot(dir, target string, files map[string][]byte) error {
-	if err := validateSlot(dir, target); err != nil {
+	written, err := validateSlot(dir, target)
+	if err != nil {
 		return err
 	}
-	directory := slotDirectory(dir, target)
-	entries, err := slotEntries(directory)
-	if err == nil && len(entries) == len(files) && !slices.ContainsFunc(entries, func(entry os.DirEntry) bool {
-		old, err := os.ReadFile(filepath.Join(directory, entry.Name()))
-		content, ok := files[entry.Name()]
-		return err != nil || !ok || !bytes.Equal(old, content)
-	}) {
+	if maps.EqualFunc(written, files, bytes.Equal) {
 		return nil
 	}
+	directory := slotDirectory(dir, target)
 	parent := filepath.Dir(directory)
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return err
@@ -142,7 +139,11 @@ func writeSlot(dir, target string, files map[string][]byte) error {
 		return err
 	}
 	for name, content := range files {
-		if err := os.WriteFile(filepath.Join(temp, name), content, 0o644); err != nil {
+		file := filepath.Join(temp, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(file, content, 0o644); err != nil {
 			return err
 		}
 	}

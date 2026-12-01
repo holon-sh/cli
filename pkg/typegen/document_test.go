@@ -12,10 +12,44 @@ import (
 	"github.com/opencontainers/go-digest"
 )
 
-func TestParseDocumentRejectsInvalidDocuments(t *testing.T) {
-	invalid := `{"identity":{"name":"a","version":"1"},"schema":{"tools":[{"name":"get","inputSchema":{"type":"string"}}]}}`
-	if _, err := ParseDocument([]byte(invalid)); err == nil {
-		t.Fatalf("accepted %s", invalid)
+func TestParseDocument(t *testing.T) {
+	const object, pinned = `{"type":"object"}`, `"identity":{"name":"a","version":"1"}`
+	schema := func(lists string) string { return `{` + pinned + `,"schema":{` + lists + `}}` }
+	requires := func(alias, digest string) string {
+		return `{` + pinned + `,"requires":{"` + alias + `":"` + digest + `"}}`
+	}
+	tool := `{"name":"get","inputSchema":` + object + `}`
+	resource := `{"uri":"orders://a","outputSchema":{}}`
+	event := `{"name":"paid","inputSchema":` + object + `,"payloadSchema":{}}`
+	for _, test := range []struct {
+		name, document string
+		valid          bool
+	}{
+		{"an identity alone", `{` + pinned + `}`, true},
+		{"a dependency", requires("orders", "sha256:"+strings.Repeat("a", 64)), true},
+		{"a tool, a resource and an event of one name", schema(`"tools":[` + tool + `],"resources":[{"uri":"get","outputSchema":{}}],"events":[{"name":"get","inputSchema":` + object + `,"payloadSchema":{}}]`), true},
+		{"no name", `{"identity":{"name":"","version":"1"}}`, false},
+		{"no version", `{"identity":{"name":"a"}}`, false},
+		{"an unknown member", `{` + pinned + `,"extra":1}`, false},
+		{"an unknown member of a tool", schema(`"tools":[{"name":"get","description":"d","inputSchema":` + object + `}]`), false},
+		{"a member twice", `{` + pinned + `,` + pinned + `}`, false},
+		{"text after the document", `{` + pinned + `}{}`, false},
+		{"an unnamed dependency", requires("", "sha256:"+strings.Repeat("a", 64)), false},
+		{"a dependency by tag", requires("orders", "orders:latest"), false},
+		{"a dependency by another digest", requires("orders", "sha512:"+strings.Repeat("a", 128)), false},
+		{"a tool whose input is not an object", schema(`"tools":[{"name":"get","inputSchema":{"type":"string"}}]`), false},
+		{"a tool twice", schema(`"tools":[` + tool + `,` + tool + `]`), false},
+		{"a resource without a schema", schema(`"resources":[{"uri":"orders://a"}]`), false},
+		{"a resource twice", schema(`"resources":[` + resource + `,` + resource + `]`), false},
+		{"an event without data", schema(`"events":[{"name":"paid","inputSchema":` + object + `}]`), false},
+		{"an event without arguments", schema(`"events":[{"name":"paid","payloadSchema":{}}]`), false},
+		{"an event twice", schema(`"events":[` + event + `,` + event + `]`), false},
+	} {
+		if document, err := ParseDocument([]byte(test.document)); (err == nil) != test.valid {
+			t.Errorf("%s: %v", test.name, err)
+		} else if err == nil && string(document.Data) != test.document {
+			t.Errorf("%s: kept %s", test.name, document.Data)
+		}
 	}
 }
 

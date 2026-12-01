@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"slices"
 
-	flong "github.com/holon-sh/flong/go"
 	"github.com/holon-sh/protocol/runtimecontract"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -27,15 +26,15 @@ type listEventsParams struct {
 
 type listEventsResult struct {
 	mcp.ResultBase
-	Events     []flong.Event `json:"events"`
-	NextCursor string        `json:"nextCursor,omitempty"`
+	Events     []Event `json:"events"`
+	NextCursor string  `json:"nextCursor,omitempty"`
 }
 
-func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string) ([]json.RawMessage, error)) (*flong.Contract, error) {
+func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string) ([]json.RawMessage, error)) (*Contract, error) {
 	capabilities = cmp.Or(capabilities, &mcp.ServerCapabilities{})
 	_, events := capabilities.Extensions[eventsExtension]
 	declared := map[string]bool{"tools/list": capabilities.Tools != nil, "resources/list": capabilities.Resources != nil, "events/list": events}
-	contract := &flong.Contract{Tools: []flong.Tool{}}
+	contract := &Contract{Tools: []Tool{}}
 	for _, method := range runtimecontract.CatalogMethods {
 		if !declared[method] {
 			continue
@@ -46,12 +45,12 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 		}
 		for _, data := range listed {
 			var page struct {
-				Tools     []flong.Tool
+				Tools     []Tool
 				Resources []struct {
 					URI  string
 					Meta map[string]json.RawMessage `json:"_meta"`
 				}
-				Events []flong.Event
+				Events []Event
 			}
 			if err := json.Unmarshal(data, &page); err != nil {
 				return nil, fmt.Errorf("%s: %w", method, err)
@@ -62,13 +61,13 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 				if !ok {
 					output = json.RawMessage(`{}`)
 				}
-				contract.Resources = append(contract.Resources, flong.Resource{URI: resource.URI, Output: output})
+				contract.Resources = append(contract.Resources, Resource{URI: resource.URI, Output: output})
 			}
 		}
 	}
-	slices.SortFunc(contract.Tools, func(a, b flong.Tool) int { return cmp.Compare(a.Name, b.Name) })
-	slices.SortFunc(contract.Resources, func(a, b flong.Resource) int { return cmp.Compare(a.URI, b.URI) })
-	slices.SortFunc(contract.Events, func(a, b flong.Event) int { return cmp.Compare(a.Name, b.Name) })
+	slices.SortFunc(contract.Tools, func(a, b Tool) int { return cmp.Compare(a.Name, b.Name) })
+	slices.SortFunc(contract.Resources, func(a, b Resource) int { return cmp.Compare(a.URI, b.URI) })
+	slices.SortFunc(contract.Events, func(a, b Event) int { return cmp.Compare(a.Name, b.Name) })
 	return contract, nil
 }
 
@@ -112,7 +111,7 @@ func ServedContract(ctx context.Context, endpoint string, client *http.Client) (
 
 // Document is the contract s describes, under name.
 func (s *Served) Document(name string) (*Document, error) {
-	return s.identified(flong.Identity{Name: name, Version: unversioned})
+	return s.identified(Identity{Name: name, Version: unversioned})
 }
 
 // advertised is the contract s describes, under the name and version its serverInfo reports. MCP allows an empty
@@ -123,21 +122,21 @@ func (s *Served) advertised() (*Document, error) {
 	if info.Name == "" {
 		return nil, errors.New("the server does not report its name")
 	}
-	return s.identified(flong.Identity{Name: info.Name, Version: cmp.Or(info.Version, unversioned)})
+	return s.identified(Identity{Name: info.Name, Version: cmp.Or(info.Version, unversioned)})
 }
 
-func (s *Served) identified(identity flong.Identity) (*Document, error) {
+func (s *Served) identified(identity Identity) (*Document, error) {
 	contract, err := listCatalog(s.Capabilities, s.pages)
 	if err != nil {
 		return nil, err
 	}
-	return NewDocument(&flong.Metadata{Identity: identity, Schema: contract})
+	return NewDocument(&Metadata{Identity: identity, Schema: contract})
 }
 
 // listServer lists what the server at endpoint serves, and the contract that makes. It talks to the server under a
 // context of its own that ends with ctx: go-sdk takes the protocol version of an MCP request it serves from the
 // context, which a listing made inside a tool call would otherwise send.
-func listServer(ctx context.Context, endpoint string, client *http.Client) (*Served, *flong.Contract, error) {
+func listServer(ctx context.Context, endpoint string, client *http.Client) (*Served, *Contract, error) {
 	own, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	defer context.AfterFunc(ctx, cancel)()
