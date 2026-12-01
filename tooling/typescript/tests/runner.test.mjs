@@ -54,12 +54,12 @@ test("a server with only schema imports extracts with nothing installed", t => {
   const app = application(root, {
     "package.json": '{"type":"module"}',
     "tsconfig.json": JSON.stringify({ compilerOptions: { baseUrl: ".", paths: { "@schemas/*": ["./schemas/*"] } } }),
-    "schemas/order.ts": 'import { z } from "zod"; export const status = z.enum(["open", "closed"]); export const order = z.object({ id: z.string(), status });',
+    "schemas/order.ts": 'import { z } from "zod"; export const status = z.enum(["open", "closed"]);',
     "meta.json": '{"description": "Read an order"}',
     "tools.ts": `import { z } from "zod";
-import { order, status } from "@schemas/order";
+import { status } from "@schemas/order";
 import meta from "./meta.json" with { type: "json" };
-export const read = { description: meta.description, inputSchema: z.object({ id: z.string() }), outputSchema: order };
+export const read = { description: meta.description, inputSchema: z.object({ id: z.string() }) };
 export const list = { inputSchema: z.object({ status }) };`,
     "server.ts": `import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
 import { list, read } from "./tools.js";

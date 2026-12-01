@@ -15,17 +15,14 @@ func check(t *testing.T, app string) (string, error) {
 	return output.String(), err
 }
 
-// mustReject fails unless holon types check rejects app, reporting every expected diagnostic.
-func mustReject(t *testing.T, app string, diagnostics ...string) {
+func mustReject(t *testing.T, app, diagnostic string) {
 	t.Helper()
 	output, err := check(t, app)
 	if err == nil || !strings.Contains(err.Error(), "does not type-check") {
 		t.Fatalf("accepted wrong uses: %v\n%s", err, output)
 	}
-	for _, diagnostic := range diagnostics {
-		if !strings.Contains(output, diagnostic) {
-			t.Errorf("rejected without %q: %v\n%s", diagnostic, err, output)
-		}
+	if !strings.Contains(output, diagnostic) {
+		t.Errorf("rejected without %q: %v\n%s", diagnostic, err, output)
 	}
 }
 
