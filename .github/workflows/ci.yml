@@ -41,6 +41,20 @@ jobs:
         run: |
           scripts/build-tooling
           git diff --exit-code pkg/tooling
+  models:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Download TLC
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/tla2tools.jar" https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          echo "05d7411488abe0abaa2a9f6c8cbb2a1cfa5003e25775b3b8e4c80999bb32f63e  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c
+      - name: Model-check every model, its faults and its findings
+        run: HOLON_TLA2TOOLS="$RUNNER_TEMP/tla2tools.jar" go test -count=1 -v -run TestModelCheck ./verification
   test:
     strategy:
       fail-fast: false

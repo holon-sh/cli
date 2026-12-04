@@ -2,7 +2,13 @@
 \* holon deploy of one source app, from the build call to the release tag, for
 \* deploys of the same app by one person that share its repository. The CLI
 \* code is pkg/installation/freeze.go and build.go; the build pods, the
-\* controller and the registry are described from the commits SKILL.md names.
+\* controller and the registry are described from runtime 17a0898, holon
+\* d54b3963 (with holon#434, #435) and protocol c2efee5.
+\* A pass assumes: the registry refuses a manifest whose layers the repository
+\* lacks (distribution 3.1.1) and a collection removes what no tag reaches; the
+\* pod's HOLON_BASE_IMAGE is the image it runs (the pod guardrail admits no other);
+\* reading the base and mounting it, and pushing and tagging, are one step each.
+\* Not covered: apps that require apps, several apps per deploy, time, rollout.
 EXTENDS Naturals, FiniteSets, TLC
 
 CONSTANTS
@@ -10,7 +16,7 @@ CONSTANTS
     Old, New,        \* the development image before and after a platform upgrade
     MaxCollections,  \* registry maintenance runs
     MaxRestarts,     \* build pod restarts, the upgrade's roll included
-    Fault            \* "none", or one deliberate break of the code (see SKILL.md)
+    Fault            \* "none", or one deliberate break of the code (see faults/)
 
 VARIABLES
     pc,           \* where each deploy is
@@ -59,6 +65,7 @@ Init ==
 
 \* buildSession.start creates the session, whose pod runs the controller's
 \* image, and buildSource sends the build call: the pod installs and builds.
+\* code: installation.buildSession.start installation.buildSource
 Start(d) ==
     /\ pc[d] = "start"
     /\ pc' = [pc EXCEPT ![d] = "building"]
@@ -86,6 +93,7 @@ Answer(d) ==
 \* assembleImage takes the development image from the frozen manifest's base
 \* annotation, reads its index from development and mounts its layers into
 \* the app's repository.
+\* code: installation.assembleImage
 Mount(d) ==
     /\ pc[d] = "mount"
     /\ LET b == IF Fault = "assemble_on_retained" THEN tagged ELSE pod[d] IN
@@ -98,6 +106,7 @@ Mount(d) ==
 \* ociimage.Edit pushes the image, which the registry refuses unless the
 \* repository holds every layer it names, and appartifact.Publish tags the
 \* release.
+\* code: ociimage.Edit appartifact.Publish
 Publish(d) ==
     /\ pc[d] = "publish"
     /\ Needs(Assembled(d)) \subseteq blobs

@@ -4,14 +4,20 @@
 \* records it in the registry so that a restarted app still runs it. The code is
 \* pkg/installation/dev.go and dev_reload.go. Every action names what it stands
 \* for. The runtime and the registry are the environment, described from the
-\* platform and runtime repositories at the commits SKILL.md names.
+\* platform at 818db651 and the runtime at 17a0898 (runtime-private#11).
+\* A pass assumes: pack reads the source at one instant; a source request and its
+\* reply are one step, delivered in the order sent; a cancelled tag request never
+\* lands (findings/cancelled_tag_lands.cfg drops this); the pod does not restart
+\* between a save being served and its upload ending (findings/restart_while_
+\* uploading.cfg drops this). Not covered: regenerate's second reload, apps that
+\* require other apps, holon.yaml changes, rollouts, the lease, more than one app.
 EXTENDS Naturals
 
 CONSTANTS
     Contents,             \* what the source can hold; a save changes it to another
     Start,                \* the source the session started from, already recorded
     MaxSaves,             \* saves the person makes
-    Fault,                \* "none", or one deliberate break of the code (see SKILL.md)
+    Fault,                \* "none", or one deliberate break of the code (see faults/)
     CancelledTagMayLand,  \* a tag request the CLI cancelled can still reach the registry
     RestartWhileUploading \* the app's pod can restart before a save is recorded
 
@@ -66,6 +72,7 @@ InFlight(i) == rec[i].stage \in {"uploading", "tag_sent"}
 
 \* The person saves the file. fsnotify reports it, and run marks the app's
 \* context as pending and restarts the debounce timer.
+\* code: installation.devWatcher.run
 Save(c) ==
     /\ saves < MaxSaves
     /\ c # disk
@@ -88,6 +95,7 @@ DebounceFires ==
 \* devLoop.run, rebuild, reload, reloadApp, send (dev.go, dev_reload.go).
 
 \* case change := <-changes in run: the loop takes the change.
+\* code: installation.devLoop.run installation.devLoop.rebuild
 LoopTakes ==
     /\ pc = "select"
     /\ offer
@@ -97,6 +105,7 @@ LoopTakes ==
     /\ UNCHANGED <<disk, saves, armed, packed, sent, shown, rec, gen, served, tag, wire, tried, triedOk>>
 
 \* reloadApp packs the source and skips an overlay equal to d.sent.
+\* code: installation.devLoop.reload installation.devLoop.reloadApp installation.devLoop.pack installation.devLoop.sent installation.devLoop.begin
 Pack ==
     /\ pc = "pack"
     /\ packed' = disk
@@ -106,6 +115,7 @@ Pack ==
     /\ UNCHANGED <<disk, saves, pending, armed, offer, sent, rec, gen, served, tag, wire, tried, triedOk>>
 
 \* send: the platform answers 200 once the runtime serves the overlay.
+\* code: installation.devLoop.send
 SendServed ==
     /\ pc = "send"
     /\ served' = packed
@@ -117,6 +127,7 @@ SendServed ==
 
 \* send fails: the runtime could not be reached, or it stopped the old app and
 \* the new one did not start. reloadApp deletes d.sent and reload calls fail.
+\* code: installation.devLoop.fail
 SendRefused ==
     /\ pc = "send"
     /\ served' \in {served, "none"}
@@ -128,6 +139,7 @@ SendRefused ==
     /\ UNCHANGED <<disk, saves, pending, armed, offer, packed, rec, gen, tag, wire>>
 
 \* record cancels the previous recording as superseded and starts a new one.
+\* code: installation.devLoop.record installation.devLoop.recording installation.errSourceSuperseded
 Record ==
     /\ pc = "record"
     /\ gen' = gen + 1
@@ -145,6 +157,7 @@ Record ==
 
 \* regenerate has run, and finish calls output.ready, which leaves an error on
 \* the app's row.
+\* code: installation.devLoop.finish installation.progressOutput.ready
 Finish ==
     /\ pc = "finish"
     /\ shown' = IF shown = "unrecorded" /\ Fault # "ready_over_warning" THEN shown ELSE "ready"
@@ -156,6 +169,7 @@ Finish ==
 \* The goroutine devLoop.record starts, running packedSource.publish.
 
 \* publish has pushed the blob and the manifest and sends the tag request.
+\* code: installation.packedSource.publish
 RecSendsTag(i) ==
     /\ rec[i].stage = "uploading"
     /\ rec[i].cancel = "none"
@@ -182,6 +196,7 @@ RecSucceeds(i) ==
                    served, tag, wire, tried, triedOk>>
 
 \* The one-minute AfterFunc cancels the recording with errSourceUnrecorded.
+\* code: installation.errSourceUnrecorded
 RecTimesOut(i) ==
     /\ InFlight(i)
     /\ rec[i].cancel = "none"
@@ -193,6 +208,7 @@ RecTimesOut(i) ==
 \* publish returns an error: a failed request, or the cancelled context. Unless
 \* the cause is errSourceSuperseded the goroutine calls output.unrecorded, which
 \* leaves an error on the app's row.
+\* code: installation.progressOutput.unrecorded
 RecEndsWithError(i) ==
     /\ InFlight(i)
     /\ rec' = [rec EXCEPT ![i].stage = "ended"]

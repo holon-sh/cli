@@ -2,13 +2,20 @@
 \* Several holon processes sharing one credential file, as pkg/installation/auth.go
 \* and credentials.go keep it. Every action names the code it stands for. A step
 \* here is one file read, one atomic rename, or one identity provider request.
+\* A pass assumes: the flock excludes every other process; a rename replaces the
+\* file in one step; no process dies between the provider's answer to a renewal and
+\* the rename that saves it (then the file keeps a spent token and
+\* StoredTokensAreLive fails; the code cannot make those one step); the provider
+\* always rotates on renewal and never expires tokens by age. Not covered:
+\* goroutines sharing one Client (mu), lock wait times, service-account tokens,
+\* file permissions, a file for another installation or issuer, the device flow.
 EXTENDS Naturals
 
 CONSTANTS
     Procs,      \* holon processes that share one credential file
     MaxLogins,  \* a sign-in may begin until this many have completed
     MaxTokens,  \* refresh tokens the identity provider may issue
-    Fault       \* "none", or one deliberate break of the code (see SKILL.md)
+    Fault       \* "none", or one deliberate break of the code (see faults/)
 
 VARIABLES
     file,         \* the credential file: authState's version and refresh token, None when absent
@@ -51,6 +58,7 @@ Init ==
 Go(p, to) == pc' = [pc EXCEPT ![p] = to]
 
 \* loadCredentials refuses a file another sign-in wrote (errCredentialChanged).
+\* code: installation.Client.loadCredentials installation.errCredentialChanged
 Mismatch(p) ==
     /\ Fault # "no_version_check"
     /\ mem[p].version # None
@@ -59,6 +67,7 @@ Mismatch(p) ==
 \* loadCredentials succeeds: the file exists and is this process's sign-in.
 Loadable(p) == file.version # None /\ ~Mismatch(p)
 
+\* code: installation.Client.readState installation.readCredentialFile
 Load(p) ==
     /\ mem' = [mem EXCEPT ![p] = file]
     /\ identity' = [identity EXCEPT ![p] = IF mem[p].version = None THEN file.version ELSE @]
@@ -67,6 +76,7 @@ Load(p) ==
 \* resourceToken: withLock around token (auth.go).
 
 \* withLock takes the flock for token, for any resource: one refresh token serves them all.
+\* code: installation.Client.withLock installation.Client.resourceToken
 TokenLock(p) ==
     /\ pc[p] = "idle"
     /\ IF Fault = "renew_unlocked" THEN UNCHANGED lock ELSE lock = "free" /\ lock' = p
@@ -75,6 +85,7 @@ TokenLock(p) ==
                    identity, served, started, spent, stale>>
 
 \* token calls loadCredentials.
+\* code: installation.Client.token
 TokenLoad(p) ==
     /\ pc[p] = "token_load"
     /\ IF ~Loadable(p)
@@ -94,6 +105,7 @@ TokenCached(p) ==
 \* renewToken presents the refresh token for the resource. The identity provider
 \* rotates it, or refuses one it has already rotated or revoked
 \* (errReauthenticationRequired).
+\* code: installation.Client.renewToken
 TokenRenew(p) ==
     /\ pc[p] = "token_use"
     /\ LET old == mem[p].refresh IN
@@ -111,6 +123,7 @@ TokenRenew(p) ==
                    started, stale>>
 
 \* token saves the whole state with writeState, an atomic rename.
+\* code: installation.Client.writeState installation.writeAtomicFile
 TokenWrite(p) ==
     /\ pc[p] = "token_write"
     /\ file' = mem[p]
@@ -123,6 +136,7 @@ TokenWrite(p) ==
 \* loginInteractive (holon login, or the sign-in a signed-out command starts).
 
 \* before, _ := m.readState(), without the lock.
+\* code: installation.Client.loginInteractive
 LoginBefore(p) ==
     /\ pc[p] = "idle"
     /\ nextVersion <= MaxLogins
@@ -176,6 +190,7 @@ LoginWrite(p) ==
 ----------------------------------------------------------------------------
 \* logout: withLock around revokeRefreshTokens and removeCredentialFile.
 
+\* code: installation.Client.logout
 LogoutLock(p) ==
     /\ pc[p] = "idle"
     /\ lock = "free"
@@ -185,6 +200,7 @@ LogoutLock(p) ==
                    identity, served, started, spent, stale>>
 
 \* revokeRefreshTokens revokes the refresh token in the file, or fails.
+\* code: installation.Client.revokeRefreshTokens
 LogoutRevoke(p) ==
     /\ pc[p] = "logout_revoke"
     /\ live' \in {live, live \ {file.refresh}}
@@ -193,6 +209,7 @@ LogoutRevoke(p) ==
                    identity, served, started, spent, stale>>
 
 \* removeCredentialFile.
+\* code: installation.removeCredentialFile
 LogoutRemove(p) ==
     /\ pc[p] = "logout_remove"
     /\ file' = Empty
@@ -213,6 +230,7 @@ Unlock(p) ==
     /\ UNCHANGED <<file, live, mem, nextVersion, nextToken, identity, served, spent, stale>>
 
 \* The process exits and a new holon starts: NewClient with an empty state.
+\* code: installation.NewClient installation.Client.state
 Restart(p) ==
     /\ pc[p] = "idle"
     /\ mem[p] # Empty \/ identity[p] # None \/ served[p] # None
