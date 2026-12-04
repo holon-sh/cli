@@ -332,18 +332,27 @@ func TestParseTLC(t *testing.T) {
 	}
 }
 
-func runTLC(t *testing.T, jar, dir, tla, cfg string, checkDeadlock bool) tlcResult {
+// runTLC checks a copy of the model in a temporary directory, so that the traces TLC writes beside a spec never
+// land in the repository.
+func runTLC(t *testing.T, jar, tla, cfg string, checkDeadlock bool) tlcResult {
 	t.Helper()
-	cfgPath := filepath.Join(t.TempDir(), "run.cfg")
-	if err := os.WriteFile(cfgPath, []byte(cfg), 0o644); err != nil {
+	work := t.TempDir()
+	spec, err := os.ReadFile(tla)
+	if err != nil {
 		t.Fatal(err)
 	}
-	args := []string{"-XX:+UseParallelGC", "-cp", jar, "tlc2.TLC", "-workers", "auto", "-metadir", t.TempDir(), "-config", cfgPath}
+	if err := os.WriteFile(filepath.Join(work, filepath.Base(tla)), spec, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "run.cfg"), []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"-XX:+UseParallelGC", "-cp", jar, "tlc2.TLC", "-workers", "auto", "-metadir", t.TempDir(), "-config", "run.cfg"}
 	if !checkDeadlock {
 		args = append(args, "-deadlock")
 	}
 	cmd := exec.Command("java", append(args, filepath.Base(tla))...)
-	cmd.Dir = dir
+	cmd.Dir = work
 	out, _ := cmd.CombinedOutput()
 	r := parseTLC(string(out))
 	if !r.passed && !r.deadlock && len(r.violated) == 0 {
@@ -369,7 +378,7 @@ func TestModelCheck(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if r := runTLC(t, jar, dir, tla, string(cfg), true); !r.passed {
+			if r := runTLC(t, jar, tla, string(cfg), true); !r.passed {
 				t.Errorf("%s.cfg: rules broke %v (deadlock %v). Replay the trace against the code: if a step cannot happen the model is wrong; if every step can, it is a bug in the code. Do not weaken the rule or the bounds.", name, r.violated, r.deadlock)
 			}
 			others, _ := filepath.Glob(filepath.Join(dir, "faults", "*.cfg"))
@@ -385,7 +394,7 @@ func TestModelCheck(t *testing.T) {
 					continue
 				}
 				for _, rule := range strings.Fields(m[1]) {
-					if r := runTLC(t, jar, dir, tla, onlyInvariant(string(data), rule), false); !slices.Contains(r.violated, rule) {
+					if r := runTLC(t, jar, tla, onlyInvariant(string(data), rule), false); !slices.Contains(r.violated, rule) {
 						kind := "fault: the model can no longer catch the code edit this config stands for"
 						if strings.Contains(path, "findings") {
 							kind = "finding: the code or the model changed. If the code closed it, fold its setting into " + name + ".cfg and delete the config"
