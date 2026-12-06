@@ -46,11 +46,15 @@ type preparedSource struct {
 	origin, entry, language string
 	metadata                *Metadata
 	server                  *mcpregistry.Descriptor
+	findings                []Finding
 }
 
 func (s *preparedSource) extract(result *Served) error {
 	contract, err := listCatalog(result.Capabilities, result.pages)
 	if err != nil {
+		return fmt.Errorf("%s: %w", s.origin, err)
+	}
+	if s.findings, err = result.Check(nil); err != nil {
 		return fmt.Errorf("%s: %w", s.origin, err)
 	}
 	s.metadata.Schema = contract

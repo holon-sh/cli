@@ -88,5 +88,6 @@ func (c *Contract) check() error {
 			}
 		}
 	}
-	return flong.Check(listed(slices.Concat(lists[:]...)))
+	_, err := flong.Check(listed(slices.Concat(lists[:]...)))
+	return err
 }

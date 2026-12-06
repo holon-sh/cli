@@ -2,7 +2,7 @@ package typegen
 
 import (
 	"encoding/json"
-	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/holon-sh/protocol"
@@ -11,24 +11,26 @@ import (
 func TestCheck(t *testing.T) {
 	const input = `"inputSchema":{"type":"object"}`
 	const get, invalid = `{"name":"get",` + input + `}`, `{"name":"get","inputSchema":{"type":"string"}}`
-	const twice, refused = "tool get is listed twice", "refused"
+	const output, hints = `"outputSchema":{"type":"object"}`, `"annotations":{"readOnlyHint":true}`
+	const twice, refused, unlisted = "tool get is listed twice", "refused", "access.tools[remove] names a tool the app does not list"
 	for _, test := range []struct {
 		name     string
 		pages    []string
 		rules    map[string]protocol.AccessRule
-		findings []Finding
+		findings []string
 		err      string
 	}{
 		{
-			"effects and rules",
+			"findings of every page",
 			[]string{
-				`{"name":"get",` + input + `,"annotations":{"readOnlyHint":true}},{"name":"add",` + input + `,"annotations":{"destructiveHint":false}}`,
-				`{"name":"run",` + input + `},{"name":"stop",` + input + `}`,
+				`{"name":"get",` + input + `,` + output + `,` + hints + `},{"name":"add",` + input + `,` + output + `}`,
+				`{"name":"run",` + input + `,` + hints + `}`,
 			},
-			map[string]protocol.AccessRule{"get": {}, "remove": {}},
-			[]Finding{{RuleUndeclaredEffect, "run"}, {RuleUndeclaredEffect, "stop"}, {RuleUnlistedTool, "remove"}},
+			map[string]protocol.AccessRule{"get": {}, "run": {}},
+			[]string{"behavior-hints add", "output-schema run"},
 			"",
 		},
+		{"rule for an unlisted tool", []string{get}, map[string]protocol.AccessRule{"get": {}, "remove": {}}, nil, unlisted},
 		{"listed twice before an invalid tool", []string{get, get + `,` + invalid}, nil, nil, twice},
 		{"invalid and listed twice", []string{get + `,` + invalid}, nil, nil, refused},
 		{"undecodable", []string{get + `,{"name":5}`}, nil, nil, refused},
@@ -39,17 +41,21 @@ func TestCheck(t *testing.T) {
 				pages = append(pages, json.RawMessage(`{"tools":[`+page+`]}`))
 			}
 			served := &Served{Lists: map[string]ServedList{"tools/list": {Pages: pages}}}
-			findings, err := served.Check(test.rules)
+			found, err := served.Check(test.rules)
 			var message string
 			switch {
 			case err == nil:
-			case err.Error() == twice:
-				message = twice
+			case slices.Contains([]string{twice, unlisted}, err.Error()):
+				message = err.Error()
 			default:
 				message = refused
 			}
-			if message != test.err || !reflect.DeepEqual(findings, test.findings) {
-				t.Fatalf("Check = %v, %v; want %v, %q", findings, err, test.findings, test.err)
+			var findings []string
+			for _, finding := range found {
+				findings = append(findings, finding.Rule+" "+finding.Tool)
+			}
+			if message != test.err || !slices.Equal(findings, test.findings) {
+				t.Fatalf("Check = %v, %v; want %v, %q", found, err, test.findings, test.err)
 			}
 		})
 	}

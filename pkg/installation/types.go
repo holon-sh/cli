@@ -59,9 +59,11 @@ func prepareManifestTypes(
 		if app.Path != "" {
 			answer, ok := served[app.Name]
 			if ok {
-				if err := checkAccess(answer, app.resolved.Access); err != nil {
+				findings, err := answer.Check(app.resolved.Access.Tools)
+				if err != nil {
 					return manifestSpec{}, nil, fmt.Errorf("%s: %w", app.Name, err)
 				}
+				options.output.findings(app.Name, findings)
 			}
 			p := &preparedTypes{unserved: served != nil && !ok}
 			app.resolved.types = p
@@ -225,19 +227,6 @@ func currentTypeSources(manifest manifestSpec) error {
 		}
 		if fingerprint != p.fingerprint {
 			return errors.New("application source changed during preparation; discarding the superseded update")
-		}
-	}
-	return nil
-}
-
-func checkAccess(served *typegen.Served, access *protocol.AppAccess) error {
-	findings, err := served.Check(access.Tools)
-	if err != nil {
-		return err
-	}
-	for _, finding := range findings {
-		if finding.Rule == typegen.RuleUnlistedTool {
-			return fmt.Errorf("access.tools[%s] names a tool the app does not list", finding.Tool)
 		}
 	}
 	return nil

@@ -22,7 +22,7 @@ const (
 )
 
 type greetInput struct {
-	Name string `json:"name"`
+	Name string `json:"name" jsonschema:"Who to greet."`
 }
 
 type greetOutput struct {
@@ -38,6 +38,7 @@ func main() {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "greet",
 		Description: "Greet someone by name.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		Meta:        mcp.Meta{"ui": map[string]any{"resourceUri": view}},
 	}, greet)
 	server.AddResource(&mcp.Resource{URI: view, Name: "View", MIMEType: mimeType},

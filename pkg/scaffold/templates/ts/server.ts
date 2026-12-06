@@ -11,8 +11,9 @@ function createServer() {
     "greet",
     {
       description: "Greet someone by name.",
-      inputSchema: z.strictObject({ name: z.string() }),
+      inputSchema: z.strictObject({ name: z.string().describe("Who to greet.") }),
       outputSchema: z.strictObject({ result: z.string() }),
+      annotations: { readOnlyHint: true },
       _meta: page.meta,
     },
     ({ name }) => {

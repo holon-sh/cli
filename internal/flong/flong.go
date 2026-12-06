@@ -33,8 +33,16 @@ type GenerateRequest struct {
 	Tools  []json.RawMessage `json:"tools"`
 }
 
-func Check(tools []json.RawMessage) error {
-	return run("check", tools, nil)
+type Finding struct {
+	Rule    string `json:"rule"`
+	Tool    string `json:"tool"`
+	Message string `json:"message"`
+	Spec    string `json:"spec"`
+}
+
+func Check(tools []json.RawMessage) ([]Finding, error) {
+	var findings []Finding
+	return findings, run("check", tools, &findings)
 }
 
 func Generate(request GenerateRequest) (map[string][]byte, error) {

@@ -2,9 +2,11 @@ package typegen
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
+	"os"
 	"slices"
 
 	"github.com/holon-sh/protocol"
@@ -13,19 +15,16 @@ import (
 	"github.com/holon-sh/cli/internal/flong"
 )
 
-type Finding struct {
-	Rule string `json:"rule"`
-	Tool string `json:"tool"`
-}
-
-const (
-	RuleUnlistedTool     = "unlisted-tool"
-	RuleUndeclaredEffect = "undeclared-effect"
-)
+type Finding = flong.Finding
 
 type ListedTools map[string]bool
 
 func (l ListedTools) Decode(page []json.RawMessage) ([]*mcp.Tool, error) {
+	decoded, _, err := l.check(page)
+	return decoded, err
+}
+
+func (l ListedTools) check(page []json.RawMessage) ([]*mcp.Tool, []Finding, error) {
 	decoded := make([]*mcp.Tool, 0, len(page))
 	var refused error
 	for _, listed := range page {
@@ -49,16 +48,13 @@ func (l ListedTools) Decode(page []json.RawMessage) ([]*mcp.Tool, error) {
 			fields.Tool.OutputSchema = fields.OutputSchema
 		}
 	}
-	if err := cmp.Or(flong.Check(page[:len(decoded)]), refused); err != nil {
-		return nil, err
+	findings, err := flong.Check(page[:len(decoded)])
+	if err := cmp.Or(err, refused); err != nil {
+		return nil, nil, err
 	}
-	return decoded, nil
+	return decoded, findings, nil
 }
 
-// Check finds the tools whose [MCP ToolAnnotations] declare neither readOnlyHint nor destructiveHint, and the tool
-// rules that name a tool s does not list.
-//
-// [MCP ToolAnnotations]: https://modelcontextprotocol.io/specification/2026-07-28/schema#toolannotations
 func (s *Served) Check(rules map[string]protocol.AccessRule) ([]Finding, error) {
 	pages, err := s.pages("tools/list")
 	if err != nil {
@@ -70,20 +66,32 @@ func (s *Served) Check(rules map[string]protocol.AccessRule) ([]Finding, error) 
 		if err := json.Unmarshal(data, &page); err != nil {
 			return nil, fmt.Errorf("tools/list: %w", err)
 		}
-		tools, err := listed.Decode(page.Tools)
+		_, found, err := listed.check(page.Tools)
 		if err != nil {
 			return nil, err
 		}
-		for _, tool := range tools {
-			if annotations := cmp.Or(tool.Annotations, &mcp.ToolAnnotations{}); !annotations.ReadOnlyHint && annotations.DestructiveHint == nil {
-				findings = append(findings, Finding{RuleUndeclaredEffect, tool.Name})
-			}
-		}
+		findings = append(findings, found...)
 	}
 	for _, name := range slices.Sorted(maps.Keys(rules)) {
 		if !listed[name] {
-			findings = append(findings, Finding{RuleUnlistedTool, name})
+			return nil, fmt.Errorf("access.tools[%s] names a tool the app does not list", name)
 		}
 	}
 	return findings, nil
+}
+
+func Findings(ctx context.Context, server Path, options Options) ([]Finding, error) {
+	root, err := os.MkdirTemp("", "holon-types-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(root)
+	s, err := prepareSource(server)
+	if err == nil {
+		err = extractSources(ctx, root, []*preparedSource{s}, options.defaults(), false)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.findings, nil
 }

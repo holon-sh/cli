@@ -176,8 +176,8 @@ func printContract(cmd *cobra.Command, arg, output string) error {
 // It only reads, so it runs beside holon dev, which holds the clients' lock.
 func newCheck(short string) *cobra.Command {
 	return &cobra.Command{Use: "check [DIR]", Short: short,
-		Long: "Type-check the project's calls to the MCP servers it requires, using the clients that holon types generate or holon dev wrote. " +
-			"It reads only: no network, no installs, no writes.\n\n" +
+		Long: "Type-check the project's calls to the MCP servers it requires, using the clients that holon types generate or holon dev wrote, " +
+			"and print flong's findings in the tools its own server lists. It reads only: no network, no installs, no writes.\n\n" +
 			"In a directory with a holon.yaml, checks each of its path apps.",
 		Example: `  # Type-check the current project
   holon types check
@@ -188,12 +188,22 @@ func newCheck(short string) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			options := typegen.Options{Stdout: cmd.OutOrStdout(), Stderr: cmd.ErrOrStderr()}
 			for _, c := range consumers {
+				if c.Server.Dir != "" {
+					findings, err := typegen.Findings(cmd.Context(), c.Server, options)
+					if err != nil {
+						return err
+					}
+					for _, finding := range findings {
+						fmt.Fprintf(cmd.ErrOrStderr(), "%s: %s\n", c.Name, finding.Message)
+					}
+				}
 				// An app with only its own server makes no calls to check.
 				if len(c.Targets) == 0 {
 					continue
 				}
-				if err := typegen.Check(cmd.Context(), c, typegen.Options{Stdout: cmd.OutOrStdout(), Stderr: cmd.ErrOrStderr()}); err != nil {
+				if err := typegen.Check(cmd.Context(), c, options); err != nil {
 					return err
 				}
 			}
