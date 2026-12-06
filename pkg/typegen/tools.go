@@ -13,6 +13,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/holon-sh/cli/internal/flong"
+	"github.com/holon-sh/cli/pkg/tooling"
 )
 
 type Finding = flong.Finding
@@ -81,17 +82,21 @@ func (s *Served) Check(rules map[string]protocol.AccessRule) ([]Finding, error) 
 }
 
 func Findings(ctx context.Context, server Path, options Options) ([]Finding, error) {
+	origin, entry, language, err := serverEntry(server.Dir)
+	if err != nil || language == "go" {
+		return nil, err
+	}
 	root, err := os.MkdirTemp("", "holon-types-")
 	if err != nil {
 		return nil, err
 	}
 	defer os.RemoveAll(root)
-	s, err := prepareSource(server)
-	if err == nil {
-		err = extractSources(ctx, root, []*preparedSource{s}, options.defaults(), false)
-	}
-	if err != nil {
+	if err := tooling.Unpack(root); err != nil {
 		return nil, err
 	}
-	return s.findings, nil
+	served, err := runServer(ctx, root, &preparedSource{origin: origin, entry: entry, language: language}, options.defaults())
+	if err != nil || served.Capabilities == nil || served.Capabilities.Tools == nil {
+		return nil, err
+	}
+	return served.Check(nil)
 }

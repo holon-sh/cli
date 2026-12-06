@@ -171,8 +171,6 @@ func printContract(cmd *cobra.Command, arg, output string) error {
 	return err
 }
 
-type projectCheck func(cmd *cobra.Command, c typegen.Consumer) error
-
 func checkTypes(cmd *cobra.Command, c typegen.Consumer) error {
 	// An app with only its own server makes no calls to check.
 	if len(c.Targets) == 0 {
@@ -192,7 +190,7 @@ func checkTools(cmd *cobra.Command, c typegen.Consumer) error {
 	return err
 }
 
-func newCheck(short, long, example string, checks ...projectCheck) *cobra.Command {
+func newCheck(short, long, example string, checks ...func(*cobra.Command, typegen.Consumer) error) *cobra.Command {
 	return &cobra.Command{Use: "check [DIR]", Short: short, Long: long + "\n\nIn a directory with a holon.yaml, checks each of its path apps.",
 		Example: example, Args: cobra.MaximumNArgs(1), RunE: func(cmd *cobra.Command, _ []string) error {
 			consumers, err := selectConsumers(cmd, nil, false)

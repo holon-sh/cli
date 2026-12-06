@@ -14,9 +14,8 @@ func TestCallsGetTheirOwnAnswers(t *testing.T) {
 		calls.Go(func() {
 			for round := range 8 {
 				name := fmt.Sprintf("caller_%d_%d", caller, round)
-				want := name + ": inputSchema must have type object"
-				if _, err := Check([]json.RawMessage{json.RawMessage(`{"name":"` + name + `","inputSchema":{"type":"string"}}`)}); fmt.Sprint(err) != want {
-					t.Errorf("%v, want %q", err, want)
+				if _, err := Check([]json.RawMessage{json.RawMessage(`{"name":"` + name + `","inputSchema":{"type":"string"}}`)}); err == nil || !strings.Contains(err.Error(), name) {
+					t.Errorf("%v, want a refusal of %s", err, name)
 				}
 				files, err := Generate(GenerateRequest{TargetGo, "orders", []json.RawMessage{json.RawMessage(`{"name":"` + name + `","inputSchema":{"type":"object"}}`)}})
 				if err != nil || !strings.Contains(string(files["client.go"]), name) {

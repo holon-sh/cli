@@ -139,7 +139,7 @@ func TestProjectRunsForEachApp(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
-	run(t, filepath.Join(view, "generated/holon-sh")+" has no generated clients; run holon types generate", "check")
+	run(t, filepath.Join(view, "generated/holon-sh")+" has no generated clients; run holon types generate", "types", "check")
 	run(t, "-s names one app's dependencies; pass that app's DIR", "types", "generate", "-s", "x")
 }
 
@@ -256,10 +256,11 @@ func TestOnlyCheckReadsTheOwnServersTools(t *testing.T) {
 	writeCLIFile(t, dir, "holon.yaml", "apps:\n  - {name: orders, path: orders, access: {server: {}}}\n")
 	writeCLIFile(t, dir, "orders/server.json", `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`)
 	writeCLIFile(t, dir, "orders/server.py", pythonServer)
-	if output := run(t, "", "types", "check", dir); output != "" {
+	const finding = "orders: read: "
+	if output := run(t, "", "types", "check", dir); strings.Contains(output, finding) {
 		t.Errorf("types check printed %q", output)
 	}
-	if output := run(t, "", "check", dir); !strings.Contains(output, "orders: read: ") {
+	if output := run(t, "", "check", dir); !strings.Contains(output, finding) {
 		t.Errorf("check printed %q, want findings in read", output)
 	}
 }

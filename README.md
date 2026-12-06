@@ -53,12 +53,6 @@ holon types generate
 holon types check
 ```
 
-`holon check` type-checks too, and first checks the tools the project's own MCP server lists with [flong](https://github.com/holon-sh/flong), printing its findings. `holon dev` does the same on every change.
-
-```sh
-holon check
-```
-
 Or name the servers yourself. Any `-s` replaces the whole `requires` list, so `server.json` is not needed.
 
 ```sh
