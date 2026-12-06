@@ -171,52 +171,56 @@ func printContract(cmd *cobra.Command, arg, output string) error {
 	return err
 }
 
-// newCheck builds the check command; it is registered as "holon types check" and as the
-// "holon check" shortcut (a cobra command has one parent, so each gets its own instance).
-// It only reads, so it runs beside holon dev, which holds the clients' lock.
-func newCheck(short string) *cobra.Command {
-	return &cobra.Command{Use: "check [DIR]", Short: short,
-		Long: "Type-check the project's calls to the MCP servers it requires, using the clients that holon types generate or holon dev wrote, " +
-			"and print flong's findings in the tools its own server lists. It reads only: no network, no installs, no writes.\n\n" +
-			"In a directory with a holon.yaml, checks each of its path apps.",
-		Example: `  # Type-check the current project
-  holon types check
+type projectCheck func(cmd *cobra.Command, c typegen.Consumer) error
 
-  # After changing its dependencies, generate the clients first
-  holon types generate && holon types check`, Args: cobra.MaximumNArgs(1), RunE: func(cmd *cobra.Command, _ []string) error {
+func checkTypes(cmd *cobra.Command, c typegen.Consumer) error {
+	// An app with only its own server makes no calls to check.
+	if len(c.Targets) == 0 {
+		return nil
+	}
+	return typegen.Check(cmd.Context(), c, typegen.Options{Stdout: cmd.OutOrStdout(), Stderr: cmd.ErrOrStderr()})
+}
+
+func checkTools(cmd *cobra.Command, c typegen.Consumer) error {
+	if c.Server.Dir == "" {
+		return nil
+	}
+	findings, err := typegen.Findings(cmd.Context(), c.Server, typegen.Options{Stderr: cmd.ErrOrStderr()})
+	for _, finding := range findings {
+		fmt.Fprintf(cmd.OutOrStdout(), "%s: %s\n", c.Name, finding.Message)
+	}
+	return err
+}
+
+func newCheck(short, long, example string, checks ...projectCheck) *cobra.Command {
+	return &cobra.Command{Use: "check [DIR]", Short: short, Long: long + "\n\nIn a directory with a holon.yaml, checks each of its path apps.",
+		Example: example, Args: cobra.MaximumNArgs(1), RunE: func(cmd *cobra.Command, _ []string) error {
 			consumers, err := selectConsumers(cmd, nil, false)
 			if err != nil {
 				return err
 			}
-			options := typegen.Options{Stdout: cmd.OutOrStdout(), Stderr: cmd.ErrOrStderr()}
 			for _, c := range consumers {
-				if c.Server.Dir != "" {
-					findings, err := typegen.Findings(cmd.Context(), c.Server, options)
-					if err != nil {
+				for _, check := range checks {
+					if err := check(cmd, c); err != nil {
 						return err
 					}
-					for _, finding := range findings {
-						fmt.Fprintf(cmd.ErrOrStderr(), "%s: %s\n", c.Name, finding.Message)
-					}
-				}
-				// An app with only its own server makes no calls to check.
-				if len(c.Targets) == 0 {
-					continue
-				}
-				if err := typegen.Check(cmd.Context(), c, options); err != nil {
-					return err
 				}
 			}
 			return nil
 		}}
 }
 
-// NewCommand builds the standalone CLI, including the check shortcut.
+// NewCommand builds the standalone CLI.
 func NewCommand(version string, signIn typegen.SignIn) *cobra.Command {
 	root := &cobra.Command{Use: "holon", Short: "MCP developer client", Version: version, SilenceUsage: true, SilenceErrors: true}
 	root.CompletionOptions.DisableDefaultCmd = true
 	root.SetVersionTemplate("holon {{.Version}}\n")
-	root.AddCommand(newInit(), newTypes(), newCheck("Shortcut for holon types check"), newList(signIn), newCall(signIn))
+	check := newCheck("Check the project's MCP tools and its calls to MCP servers",
+		"Check the tools the project's own MCP server lists with flong, print flong's findings in them, and type-check the project's calls "+
+			"to the MCP servers it requires, as holon types check does. holon dev does the same on every change.",
+		`  # Check the current project
+  holon check`, checkTools, checkTypes)
+	root.AddCommand(newInit(), newTypes(), check, newList(signIn), newCall(signIn))
 	return root
 }
 
@@ -250,7 +254,14 @@ func newTypes() *cobra.Command {
 	generate.Flags().StringVarP(&output, "output", "o", "", "Write the --contract document to FILE, such as holon-contract.json")
 	generate.Flags().StringArrayVarP(&servers, "server", "s", nil, "A dependency, [ALIAS=]PATH or URL, paths relative to the working directory")
 	generate.Flags().BoolVarP(&verbose, "verbose", "v", false, "Show generation details")
-	types.AddCommand(generate, newCheck("Type-check the project's calls to MCP servers"))
+	types.AddCommand(generate, newCheck("Type-check the project's calls to MCP servers",
+		"Type-check the project's calls to the MCP servers it requires, using the clients that holon types generate or holon dev wrote. "+
+			"It reads only: no network, no installs, no writes, so it runs beside holon dev, which holds the clients' lock.",
+		`  # Type-check the current project
+  holon types check
+
+  # After changing its dependencies, generate the clients first
+  holon types generate && holon types check`, checkTypes))
 
 	return types
 }

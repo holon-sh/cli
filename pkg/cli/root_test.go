@@ -251,6 +251,19 @@ func TestInitManifest(t *testing.T) {
 	}
 }
 
+func TestOnlyCheckReadsTheOwnServersTools(t *testing.T) {
+	dir := t.TempDir()
+	writeCLIFile(t, dir, "holon.yaml", "apps:\n  - {name: orders, path: orders, access: {server: {}}}\n")
+	writeCLIFile(t, dir, "orders/server.json", `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`)
+	writeCLIFile(t, dir, "orders/server.py", pythonServer)
+	if output := run(t, "", "types", "check", dir); output != "" {
+		t.Errorf("types check printed %q", output)
+	}
+	if output := run(t, "", "check", dir); !strings.Contains(output, "orders: read: ") {
+		t.Errorf("check printed %q, want findings in read", output)
+	}
+}
+
 func TestContractOfAPathSource(t *testing.T) {
 	dir := t.TempDir()
 	writeCLIFile(t, dir, "server.json", `{"name":"example.com/provider","version":"1.0.0","description":"Provider"}`)
