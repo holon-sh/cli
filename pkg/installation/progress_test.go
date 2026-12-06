@@ -11,6 +11,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/holon-sh/cli/pkg/typegen"
 	"k8s.io/utils/clock"
 )
 
@@ -78,5 +79,17 @@ func TestAnUploadThatFailsBeforeReadinessStaysReported(t *testing.T) {
 	output.ready("alpha")
 	if shown := stream.String(); !strings.Contains(shown, "a restart loses it: refused") || strings.Contains(shown, "ready") {
 		t.Fatalf("status lines = %q", shown)
+	}
+}
+
+func TestFindingsPrintWhenTheyChange(t *testing.T) {
+	var stream bytes.Buffer
+	output, _, _ := newProgressOutput(io.Discard, &stream, false, clock.RealClock{})
+	found := []typegen.Finding{{Message: "get: has no outputSchema"}}
+	for _, findings := range [][]typegen.Finding{found, found, nil, found} {
+		output.findings("orders", findings)
+	}
+	if want := strings.Repeat("orders: get: has no outputSchema\n", 2); stream.String() != want {
+		t.Fatalf("printed %q, want %q", stream.String(), want)
 	}
 }

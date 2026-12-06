@@ -14,6 +14,7 @@ import (
 	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/opencontainers/go-digest"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/term"
@@ -40,6 +41,7 @@ type progressOutput struct {
 	renderer errgroup.Group
 	statuses map[string]tea.ProgramStatus
 	started  map[string]time.Time
+	found    map[string]string
 	preview  string
 	printed  string
 }
@@ -47,7 +49,7 @@ type progressOutput struct {
 func newProgressOutput(stdout, stderr io.Writer, verbose bool, clock clock.PassiveClock) (*progressOutput, io.Writer, io.Writer) {
 	output := &progressOutput{
 		writer: &buildLog{writer: stderr}, verbose: verbose, clock: clock,
-		statuses: map[string]tea.ProgramStatus{}, started: map[string]time.Time{},
+		statuses: map[string]tea.ProgramStatus{}, started: map[string]time.Time{}, found: map[string]string{},
 	}
 	_, outTerminal := terminalFile(stdout)
 	_, errTerminal := terminalFile(stderr)
@@ -142,6 +144,22 @@ func (o *progressOutput) problem(name string, err error) {
 	}
 	delete(o.statuses, name)
 	o.publish(progressRemove(name), ansi.ClearProgramStatusID(progressStatusID(name)), name, "ok")
+}
+
+func (o *progressOutput) findings(app string, findings []typegen.Finding) {
+	if o == nil {
+		return
+	}
+	var text strings.Builder
+	for _, finding := range findings {
+		fmt.Fprintf(&text, "%s: %s\n", app, finding.Message)
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.found[app] != text.String() {
+		o.found[app] = text.String()
+		_, _ = io.WriteString(o.writer, text.String())
+	}
 }
 
 // publish sends a row change and an OSC report on a terminal, or prints one line of plain output.
