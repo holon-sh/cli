@@ -166,7 +166,7 @@ const read: Resources["orders"]["orders://summary"] = await apps.orders.resource
 const bound = createApps({ orders: { endpoint: process.env.ORDERS_MCP_URL!, scoped: true } });
 const paid = async () => { for await (const { data } of await apps.orders.ext.events.subscribe("order.paid", { id: "1" })) return data.caller; };
 const called: { app: string; name: string } = apps.shop.tools.get_order.prepare(input);
-export type Types = [InputTypes["orders"]["get_order"], OutputTypes["orders"]["get_order"], Inputs["shop"]["get_order"], Inputs["pet-shop"]["getPet"]];
+export type Types = [InputTypes["orders"], OutputTypes["orders"], Inputs["shop"]["get_order"], Inputs["pet-shop"]["getPet"]];
 console.log(caller, read.caller, (await bound.orders.tools.get_order(input)).caller, called.app, typeof paid);
 await apps.orders.close();
 `)
@@ -228,7 +228,7 @@ import os
 
 from holon.apps import Apps, Inputs, InputTypes, Outputs, OutputTypes, apps, create_apps
 
-TYPES = (InputTypes.orders.get_order, OutputTypes.orders.get_order, Inputs.pet_shop.getPet, apps.class_.Tools.lookup)
+TYPES = (InputTypes.orders, OutputTypes.orders, Inputs.pet_shop.getPet, apps.class_.Tools.lookup)
 
 
 async def paid() -> None:
