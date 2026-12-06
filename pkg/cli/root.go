@@ -184,10 +184,13 @@ func checkTools(cmd *cobra.Command, c typegen.Consumer) error {
 		return nil
 	}
 	findings, err := typegen.Findings(cmd.Context(), c.Server, typegen.Options{Stderr: cmd.ErrOrStderr()})
+	if err != nil {
+		return fmt.Errorf("%s: %w", c.Name, err)
+	}
 	for _, finding := range findings {
 		fmt.Fprintf(cmd.OutOrStdout(), "%s: %s\n", c.Name, finding.Message)
 	}
-	return err
+	return nil
 }
 
 func newCheck(short, long, example string, checks ...func(*cobra.Command, typegen.Consumer) error) *cobra.Command {
