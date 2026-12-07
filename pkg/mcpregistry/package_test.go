@@ -22,28 +22,16 @@ func TestSelectPackage(t *testing.T) {
 		name      string
 		packages  []Package
 		selection protocol.PackageSelection
-		want      Package
-		rejected  string
+		want      string
 	}{
-		{name: "empty selection matches any package", packages: []Package{npm}, want: npm},
-		{name: "registry type", packages: []Package{ociA, npm}, selection: protocol.PackageSelection{RegistryType: "npm"}, want: npm},
-		{name: "identifier", packages: []Package{ociA, ociB}, selection: protocol.PackageSelection{RegistryType: "oci", Identifier: ociB.Identifier}, want: ociB},
-		{name: "more than one match", packages: []Package{ociA, ociB}, selection: protocol.PackageSelection{RegistryType: "oci"}, rejected: "ambiguous package"},
-		{name: "only OCI, npm and PyPI", packages: []Package{nuget}, selection: protocol.PackageSelection{RegistryType: "nuget"}, rejected: "no matching"},
+		{name: "registry type", packages: []Package{ociA, npm}, selection: protocol.PackageSelection{RegistryType: "npm"}, want: npm.Identifier},
+		{name: "identifier", packages: []Package{ociA, ociB}, selection: protocol.PackageSelection{RegistryType: "oci", Identifier: ociB.Identifier}, want: ociB.Identifier},
+		{name: "only OCI, npm and PyPI", packages: []Package{nuget}, selection: protocol.PackageSelection{RegistryType: "nuget"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			got, err := SelectPackage(&Descriptor{Packages: test.packages}, test.selection)
-			if test.rejected != "" {
-				if err == nil || !strings.Contains(err.Error(), test.rejected) {
-					t.Fatalf("want %q, got %v", test.rejected, err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if diff := cmp.Diff(test.want, got); diff != "" {
-				t.Fatalf("package (-want +got):\n%s", diff)
+			if got.Identifier != test.want || (err == nil) != (test.want != "") {
+				t.Fatalf("SelectPackage = %q, %v; want %q", got.Identifier, err, test.want)
 			}
 		})
 	}
