@@ -26,12 +26,14 @@ func TestAppCommandsDefaultToEveryDevelopmentSession(t *testing.T) {
 			Access: &protocol.AppAccess{Server: &protocol.AccessRule{}},
 		}
 	}
+	called := app("chat")
+	called.Access = &protocol.AppAccess{Server: &protocol.AccessRule{Callers: []string{"other"}}}
 	sessions := []protocol.SessionResponse{
 		{
 			Name: "s-one", Revision: "1", Apps: []protocol.App{app("chat"), app("other")}, ExpiresAt: "2026-11-10T12:08:20Z",
 			Endpoints: []protocol.SessionEndpoint{{Name: "chat", URL: "https://s-one.example/chat/mcp"}},
 		},
-		{Name: "s-two", Revision: "1", Apps: []protocol.App{app("chat"), {
+		{Name: "s-two", Revision: "1", Apps: []protocol.App{called, {
 			Name: "draft", Source: true, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}},
 		}}},
 		{Name: "s-three", Revision: "1", Apps: []protocol.App{app("other"), {
@@ -91,7 +93,7 @@ func TestAppCommandsDefaultToEveryDevelopmentSession(t *testing.T) {
 		},
 		{
 			args:    []string{"access", "set", "chat", "oauth", "app:chat:read"},
-			updates: []string{"s-one remove= chat:oauth app:chat:read", "s-two remove= chat:oauth app:chat:read"},
+			updates: []string{"s-one remove= chat:oauth app:chat:read", "s-two remove= chat:oauth app:chat:read (callers: other)"},
 			output:  []string{"chat access in dev session s-one: ", "chat access in dev session s-two: "},
 		},
 		{
@@ -105,8 +107,20 @@ func TestAppCommandsDefaultToEveryDevelopmentSession(t *testing.T) {
 		},
 		{
 			args:    []string{"access", "set", "chat", "public", "--session", "s-two"},
-			updates: []string{"s-two remove= chat:public"},
-			output:  []string{"chat access in dev session s-two: "},
+			updates: []string{"s-two remove= chat:public (callers: other)"},
+			output:  []string{"chat access in dev session s-two: public (callers: other)"},
+		},
+		{
+			args:    []string{"access", "set", "chat", "public", "--callers", "finance,live"},
+			updates: []string{"s-one remove= chat:public (callers: finance live)", "s-two remove= chat:public (callers: finance live)"},
+		},
+		{
+			args:    []string{"access", "set", "chat", "public", "--session", "s-two", "--callers", ""},
+			updates: []string{"s-two remove= chat:public (callers: none)"},
+		},
+		{
+			args:    []string{"access", "set", "chat", "oauth", "--session", "s-two", "--any-caller"},
+			updates: []string{"s-two remove= chat:oauth"},
 		},
 		{args: []string{"app", "get", "missing"}, err: "app missing is not in any development session"},
 		{args: []string{"access", "delete", "chat/send_message"}, err: "dev session s-one: chat/send_message has no rule"},

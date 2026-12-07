@@ -116,13 +116,15 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 }
 
 func newAccessCommand(config *commandConfig) *cobra.Command {
-	return commandGroup("access", "Set the access rules of deployed apps",
-		withScope(&cobra.Command{
-			Use:   "set APP[/TOOL] public|oauth [SCOPE...]",
-			Short: "Replace an app's server rule, or one tool's rule",
-			Long:  "Replace the server rule of APP, or the rule of APP/TOOL. A tool rule replaces the server rule for that tool. " + everyDevelopmentSession,
-			Args:  cobra.MinimumNArgs(2),
-			Example: `  # Require sign-in for an app in every development session, with or without scopes
+	var callers []string
+	var anyCaller bool
+	set := withScope(&cobra.Command{
+		Use:   "set APP[/TOOL] public|oauth [SCOPE...]",
+		Short: "Replace an app's server rule, or one tool's rule",
+		Long: "Replace the server rule of APP, or the rule of APP/TOOL. A tool rule replaces the server rule for that tool. " +
+			"The rule keeps the apps that may call it unless --callers or --any-caller names them again. " + everyDevelopmentSession,
+		Args: cobra.MinimumNArgs(2),
+		Example: `  # Require sign-in for an app in every development session, with or without scopes
   holon access set chat oauth
   holon access set chat oauth app:chat:read
 
@@ -132,31 +134,50 @@ func newAccessCommand(config *commandConfig) *cobra.Command {
   # Replace the rule of one tool
   holon access set chat/send_message oauth app:chat:write
 
+  # Let only the finance app call agent; --callers '' lets no app call, --any-caller lets every app call
+  holon access set agent public --callers finance
+
   # Production, or one development session
   holon access set chat oauth --env prod
   holon access set chat oauth --session my-session`,
-		}, func(cmd *cobra.Command, args []string, scope configurationScope) error {
-			rule := protocol.AccessRule{}
-			switch {
-			case args[1] == "oauth":
-				rule.OAuth = &protocol.OAuthRequirement{Scopes: args[2:]}
-			case args[1] != "public":
-				return errors.New("access must be public or oauth")
-			case len(args) > 2:
-				return errors.New("public access takes no scopes")
-			}
-			return updateAccess(cmd, config, scope, args[0], func(access *protocol.AppAccess, tool string) error {
-				if tool == "" {
-					access.Server = &rule
-					return nil
+	}, func(cmd *cobra.Command, args []string, scope configurationScope) error {
+		rule := protocol.AccessRule{}
+		switch {
+		case args[1] == "oauth":
+			rule.OAuth = &protocol.OAuthRequirement{Scopes: args[2:]}
+		case args[1] != "public":
+			return errors.New("access must be public or oauth")
+		case len(args) > 2:
+			return errors.New("public access takes no scopes")
+		}
+		named := cmd.Flags().Changed("callers") || anyCaller
+		if cmd.Flags().Changed("callers") {
+			rule.Callers = callers
+		}
+		return updateAccess(cmd, config, scope, args[0], func(access *protocol.AppAccess, tool string) error {
+			replaced := rule
+			if tool == "" {
+				if !named {
+					replaced.Callers = access.Server.Callers
 				}
-				if access.Tools == nil {
-					access.Tools = map[string]protocol.AccessRule{}
-				}
-				access.Tools[tool] = rule
+				access.Server = &replaced
 				return nil
-			})
-		}),
+			}
+			if !named {
+				replaced.Callers = access.Tools[tool].Callers
+			}
+			if access.Tools == nil {
+				access.Tools = map[string]protocol.AccessRule{}
+			}
+			access.Tools[tool] = replaced
+			return nil
+		})
+	})
+	set.Flags().StringSliceVar(&callers, "callers", nil, "Let only these apps call: APP,...; '' lets no app call")
+	set.Flags().BoolVar(&anyCaller, "any-caller", false, "Let every app call")
+	set.MarkFlagsMutuallyExclusive("callers", "any-caller")
+	return commandGroup("access", "Set the access rules of deployed apps",
+		set,
 		withScope(&cobra.Command{
 			Use:     "delete APP/TOOL",
 			Short:   "Delete a tool rule so the tool follows the server rule",
@@ -288,10 +309,17 @@ func accessSummary(access *protocol.AppAccess) string {
 }
 
 func accessRule(rule protocol.AccessRule) string {
-	if rule.OAuth == nil {
-		return "public"
+	text := "public"
+	if rule.OAuth != nil {
+		text = strings.Join(append([]string{"oauth"}, rule.OAuth.Scopes...), " ")
 	}
-	return strings.Join(append([]string{"oauth"}, rule.OAuth.Scopes...), " ")
+	switch {
+	case rule.Callers == nil:
+		return text
+	case len(rule.Callers) == 0:
+		return text + " (callers: none)"
+	}
+	return text + " (callers: " + strings.Join(rule.Callers, " ") + ")"
 }
 
 func remoteHost(remote protocol.Remote) string {
