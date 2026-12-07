@@ -49,7 +49,7 @@ type manifestApp struct {
 
 	Access *protocol.AppAccess `description:"Server and tool authorization: server: {} is public, oauth: {} requires sign-in. Development sessions admit only signed-in developers." json:"access" required:"true"`
 
-	Registries []string `description:"MCP registries that list the app in production, such as https://registry.modelcontextprotocol.io. Omit to list a public app in every registry the installation lists in; [] lists it nowhere." json:"registries,omitzero" maxItems:"16" uniqueItems:"true"`
+	Registries []string `description:"MCP registries that list the app in production, such as https://registry.modelcontextprotocol.io. Omit to list a public app in every registry the installation lists in; [] lists it nowhere." items.maxLength:"2048" json:"registries,omitzero" maxItems:"16" uniqueItems:"true"`
 
 	Name string `description:"Unique app DNS label." json:"name,omitempty" required:"true"`
 

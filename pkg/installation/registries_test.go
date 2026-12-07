@@ -3,7 +3,9 @@ package installation
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -21,9 +23,15 @@ func TestRegistriesCommandsActOnProduction(t *testing.T) {
 			Access: &protocol.AppAccess{Server: &protocol.AccessRule{}},
 		}
 	}
+	demo := app("demo")
+	demo.Release = &protocol.Release{Name: "com.example/demo", Version: "1.0.0"}
+	demo.Registries = []string{acme}
 	production := protocol.SessionResponse{
-		Name: protocol.ProductionName, Revision: "1", Apps: []protocol.App{app("weather"), app("demo")},
-		Listings: []protocol.Listing{{App: "weather", Name: "com.example/weather", Version: "1.2.0", Registries: []string{official, acme}}},
+		Name: protocol.ProductionName, Revision: "1", Apps: []protocol.App{app("weather"), demo, app("unlisted")},
+		Listings: []protocol.Listing{
+			{App: "weather", Name: "com.example/weather", Version: "1.2.0", Registries: []string{official, acme}},
+			{App: "unlisted", Name: "com.example/unlisted", Version: "0.1.0"},
+		},
 	}
 	h := newRunHarness(t)
 	var updates []string
@@ -35,14 +43,39 @@ func TestRegistriesCommandsActOnProduction(t *testing.T) {
 		installationtest.WriteJSON(w, production)
 	})
 	h.control.Handle([]string{protocol.ToolUpdateSession}, nil, func(w http.ResponseWriter, r *http.Request) {
-		var input protocol.UpdateSessionRequest
-		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
 			t.Error(err)
 			return
 		}
-		registries, _ := json.Marshal(input.Desired.Apps[0].Registries)
-		updates = append(updates, input.Session+" "+input.Desired.Apps[0].Name+" "+string(registries))
-		installationtest.WriteJSON(w, protocol.SessionResponse{Name: input.Session, Revision: "2"})
+		var input protocol.UpdateSessionRequest
+		var raw struct {
+			Desired struct {
+				Apps []map[string]json.RawMessage `json:"apps"`
+			} `json:"desired"`
+		}
+		if err := json.Unmarshal(body, &input); err != nil || json.Unmarshal(body, &raw) != nil {
+			t.Error(err)
+			return
+		}
+		if input.ExpectedRevision != "1" || len(input.Remove) != 0 || len(input.Desired.Apps) != 1 {
+			t.Errorf("update_session = %+v", input)
+			return
+		}
+		got := input.Desired.Apps[0]
+		if got.Image != demo.Image || !reflect.DeepEqual(got.Access, demo.Access) || got.Release != nil {
+			t.Errorf("updated app = %+v", got)
+		}
+		field := "omitted"
+		if value, ok := raw.Desired.Apps[0]["registries"]; ok {
+			field = string(value)
+		}
+		updates = append(updates, input.Session+" "+got.Name+" "+field)
+		var listings []protocol.Listing
+		if got.Registries == nil {
+			listings = []protocol.Listing{{App: got.Name, Name: "com.example/demo", Version: "1.0.0", Registries: []string{official}}}
+		}
+		installationtest.WriteJSON(w, protocol.SessionResponse{Name: input.Session, Revision: "2", Listings: listings})
 	})
 	h.start(t)
 	for _, test := range []struct {
@@ -57,12 +90,22 @@ func TestRegistriesCommandsActOnProduction(t *testing.T) {
 			output: []string{"weather com.example/weather 1.2.0 " + official + "\n", "weather com.example/weather 1.2.0 " + acme + "\n"},
 		},
 		{name: "an app no registry lists", args: []string{"registries", "get", "demo"}, output: []string{"demo - - -\n"}},
+		{name: "a listing with no registries", args: []string{"registries", "get", "unlisted"}, output: []string{"unlisted com.example/unlisted 0.1.0 -\n"}},
 		{
 			name: "registries named for an app", args: []string{"registries", "set", "demo", official, acme},
 			updates: []string{`production demo ["` + official + `","` + acme + `"]`},
+			output:  []string{"demo - - -\n"},
 		},
-		{name: "no registry named for an app", args: []string{"registries", "set", "demo"}, updates: []string{"production demo []"}},
-		{name: "an app's registries removed", args: []string{"registries", "delete", "demo"}, updates: []string{"production demo null"}},
+		{
+			name: "no registry named for an app", args: []string{"registries", "set", "demo"},
+			updates: []string{"production demo []"},
+			output:  []string{"demo - - -\n"},
+		},
+		{
+			name: "an app's registries removed", args: []string{"registries", "delete", "demo"},
+			updates: []string{"production demo omitted"},
+			output:  []string{"demo com.example/demo 1.0.0 " + official + "\n"},
+		},
 		{name: "a registry that is not HTTPS", args: []string{"registries", "set", "demo", "http://registry.acme.example"}, err: "HTTPS"},
 	} {
 		t.Run(test.name, func(t *testing.T) {

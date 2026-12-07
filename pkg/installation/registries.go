@@ -61,9 +61,9 @@ func setRegistries(cmd *cobra.Command, config *commandConfig, name string, regis
 	if err != nil {
 		return err
 	}
-	app := protocol.WritableApps([]protocol.App{targets[0].app})[0]
+	app := targets[0].app
 	app.Registries = registries
-	accepted, err := replaceExecution(cmd.Context(), manager, protocol.ProductionName, targets[0].session, protocol.AppsRequest{Apps: []protocol.App{app}})
+	accepted, err := targets[0].replace(cmd.Context(), manager, app)
 	if err != nil {
 		return err
 	}
