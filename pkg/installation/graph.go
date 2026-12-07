@@ -46,8 +46,12 @@ func resolveManifestGraph(ctx context.Context, manifest manifestSpec, apps ...st
 		if access == nil {
 			return manifestSpec{}, fmt.Errorf("app %s needs an access rule: pass --public or --oauth", name)
 		}
+		registries := app.Registries
+		if !slices.ContainsFunc(manifest.Apps, func(declared manifestApp) bool { return declared.Name == name }) {
+			registries = manifest.deployed[name].Registries
+		}
 		app.resolved = resolvedApp{App: protocol.App{
-			Name: app.Name, Mount: app.Mount, Image: app.Image, Access: access, Registries: app.Registries,
+			Name: app.Name, Mount: app.Mount, Image: app.Image, Access: access, Registries: registries,
 		}}
 		if app.Path != "" {
 			info, statErr := os.Stat(app.Path)
