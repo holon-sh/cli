@@ -13,6 +13,42 @@ import (
 	"github.com/holon-sh/protocol"
 )
 
+func TestSelectPackage(t *testing.T) {
+	ociA := Package{RegistryType: "oci", Identifier: "ghcr.io/acme/a:1.0.0"}
+	ociB := Package{RegistryType: "oci", Identifier: "ghcr.io/acme/b:1.0.0"}
+	npm := Package{RegistryType: "npm", Identifier: "@acme/a"}
+	nuget := Package{RegistryType: "nuget", Identifier: "Acme.A"}
+	for _, test := range []struct {
+		name      string
+		packages  []Package
+		selection protocol.PackageSelection
+		want      Package
+		rejected  string
+	}{
+		{name: "empty selection matches any package", packages: []Package{npm}, want: npm},
+		{name: "registry type", packages: []Package{ociA, npm}, selection: protocol.PackageSelection{RegistryType: "npm"}, want: npm},
+		{name: "identifier", packages: []Package{ociA, ociB}, selection: protocol.PackageSelection{RegistryType: "oci", Identifier: ociB.Identifier}, want: ociB},
+		{name: "more than one match", packages: []Package{ociA, ociB}, selection: protocol.PackageSelection{RegistryType: "oci"}, rejected: "ambiguous package"},
+		{name: "only OCI, npm and PyPI", packages: []Package{nuget}, selection: protocol.PackageSelection{RegistryType: "nuget"}, rejected: "no matching"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := SelectPackage(&Descriptor{Packages: test.packages}, test.selection)
+			if test.rejected != "" {
+				if err == nil || !strings.Contains(err.Error(), test.rejected) {
+					t.Fatalf("want %q, got %v", test.rejected, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(test.want, got); diff != "" {
+				t.Fatalf("package (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestPackageTemplates(t *testing.T) {
 	var pkg Package
 	err := json.Unmarshal([]byte(`{"registryType":"oci","transport":{"type":"streamable-http","url":"http://{HOST}:{--port}/mcp"},
