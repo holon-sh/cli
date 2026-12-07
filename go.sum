@@ -87,8 +87,8 @@ github.com/holon-sh/mcp-bridge v0.0.16 h1:WULAI3NMlIZ75wNKWKap8C724nNP0bPqVki4iQ
 github.com/holon-sh/mcp-bridge v0.0.16/go.mod h1:4Zj3W5TYQhZ4kENbZhXMZmspaqnXmQYYxaLw9GHIYVM=
 github.com/holon-sh/om v0.0.14 h1:ueV6OupP6M4BDST/U1dYIj2SQpt6wrxMjfY4kKWk8rc=
 github.com/holon-sh/om v0.0.14/go.mod h1:BKQ+XVNXf+SVvWEMiXteYULxEzgZpSUDOIJmEiukzUY=
-github.com/holon-sh/protocol v0.0.1-dev.26.0.20261125011422-45c14147617e h1:JHDxVdISP6NqYNpYf2myvvWL+NPHpXS7+gU9DcF7xh4=
-github.com/holon-sh/protocol v0.0.1-dev.26.0.20261125011422-45c14147617e/go.mod h1:evk5shdLw43mGrC3s5hg1HLXc1CbieOYRccFy5NgRVI=
+github.com/holon-sh/protocol v0.0.1-dev.26.0.20261207162951-e14baf1e2e99 h1:Z3pfcSIfnADD4xAmBG3yDunBaeOF78sXNe+4J1Q+2zk=
+github.com/holon-sh/protocol v0.0.1-dev.26.0.20261207162951-e14baf1e2e99/go.mod h1:evk5shdLw43mGrC3s5hg1HLXc1CbieOYRccFy5NgRVI=
 github.com/holon-sh/sdk-go v0.0.1-dev.10 h1:NqG0AUsHsp/N//Vah69nERc9oZglrGw7qRSrDJRrPDk=
 github.com/holon-sh/sdk-go v0.0.1-dev.10/go.mod h1:hs4y5SZvMg67ebg9NCM8CGDJ+Do/FlXpf2GMQAEXl1A=
 github.com/iancoleman/orderedmap v0.3.0 h1:5cbR2grmZR/DiVt+VJopEhtVs9YGInGIxAoMJn+Ichc=

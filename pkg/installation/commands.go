@@ -88,6 +88,7 @@ func newCommands(config commandConfig) []*cobra.Command {
 		newAppCommand(&config),
 		newAccessCommand(&config),
 		newEgressCommand(&config),
+		newRegistriesCommand(&config),
 	}
 	for _, cmd := range installationCommands {
 		cmd.PersistentFlags().StringVar(&config.Auth.Origin, "origin", config.Auth.Origin, "Holon installation origin (default HOLON_ORIGIN or saved selection)")

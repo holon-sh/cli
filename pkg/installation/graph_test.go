@@ -180,3 +180,30 @@ func TestDescriptorMetadata(t *testing.T) {
 		})
 	}
 }
+
+func TestManifestRegistries(t *testing.T) {
+	for _, test := range []struct {
+		name, field string
+		want        []string
+	}{
+		{name: "named registries", field: "\n  registries: [" + protocol.MCPRegistryOrigin + "]", want: []string{protocol.MCPRegistryOrigin}},
+		{name: "no registry", field: "\n  registries: []", want: []string{}},
+		{name: "registries left out"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			testfiles.Write(t, dir, map[string]string{manifestFileName: "apps:\n- name: alpha\n  path: .\n  access: {server: {}}" + test.field + "\n"})
+			parsed, err := resolveManifestFile(filepath.Join(dir, manifestFileName))
+			if err != nil {
+				t.Fatal(err)
+			}
+			resolved, err := resolveManifestGraph(t.Context(), parsed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := resolved.Apps[0].resolved.Registries; !cmp.Equal(got, test.want) {
+				t.Fatalf("registries = %#v, want %#v", got, test.want)
+			}
+		})
+	}
+}

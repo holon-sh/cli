@@ -49,6 +49,8 @@ type manifestApp struct {
 
 	Access *protocol.AppAccess `description:"Server and tool authorization: server: {} is public, oauth: {} requires sign-in. Development sessions admit only signed-in developers." json:"access" required:"true"`
 
+	Registries []string `description:"MCP registries that list the app in production, such as https://registry.modelcontextprotocol.io. Omit to list a public app in every registry the installation lists in; [] lists it nowhere." json:"registries,omitzero" maxItems:"16" uniqueItems:"true"`
+
 	Name string `description:"Unique app DNS label." json:"name,omitempty" required:"true"`
 
 	Image string `description:"SHA-256-pinned OCI image." json:"image,omitempty"`
@@ -88,6 +90,9 @@ func parseManifest(data []byte, file string) (manifestSpec, error) {
 		}
 		if err := protocol.ValidateAccess(a.Access); err != nil {
 			errs = append(errs, label+": "+err.Error())
+		}
+		if err := protocol.ValidateRegistries(a.Registries); err != nil {
+			errs = append(errs, label+".registries: "+err.Error())
 		}
 		if (a.Path == "") == (a.Image == "") {
 			errs = append(errs, label+": declare exactly one of path or image")

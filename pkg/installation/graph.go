@@ -47,7 +47,7 @@ func resolveManifestGraph(ctx context.Context, manifest manifestSpec, apps ...st
 			return manifestSpec{}, fmt.Errorf("app %s needs an access rule: pass --public or --oauth", name)
 		}
 		app.resolved = resolvedApp{App: protocol.App{
-			Name: app.Name, Mount: app.Mount, Image: app.Image, Access: access,
+			Name: app.Name, Mount: app.Mount, Image: app.Image, Access: access, Registries: app.Registries,
 		}}
 		if app.Path != "" {
 			info, statErr := os.Stat(app.Path)
