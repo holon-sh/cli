@@ -208,7 +208,7 @@ func updateAccess(
 		return err
 	}
 	for i, target := range targets {
-		app := protocol.WritableApps([]protocol.App{target.app})[0]
+		app := target.app
 		access := *app.Access
 		access.Tools = maps.Clone(access.Tools)
 		app.Access = &access
@@ -218,8 +218,7 @@ func updateAccess(
 		targets[i].app = app
 	}
 	for _, target := range targets {
-		if _, err := replaceExecution(cmd.Context(), manager, target.session.Name, target.session,
-			protocol.AppsRequest{Apps: []protocol.App{target.app}}); err != nil {
+		if _, err := target.replace(cmd.Context(), manager, target.app); err != nil {
 			return err
 		}
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s access in %s: %s\n", name, target.label(), accessSummary(target.app.Access))
@@ -234,6 +233,11 @@ type sessionTarget struct {
 
 func (target sessionTarget) label() string {
 	return configurationScope(target.session.Name).label()
+}
+
+func (target sessionTarget) replace(ctx context.Context, manager *Client, app protocol.App) (protocol.SessionResponse, error) {
+	return replaceExecution(ctx, manager, target.session.Name, target.session,
+		protocol.AppsRequest{Apps: protocol.WritableApps([]protocol.App{app})})
 }
 
 func scopeSessions(ctx context.Context, manager *Client, scope configurationScope) ([]protocol.SessionResponse, error) {
