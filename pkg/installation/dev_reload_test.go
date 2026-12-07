@@ -35,11 +35,16 @@ import (
 const (
 	alphaProject  = "[project]\nname = \"alpha\"\nversion = \"1\"\n"
 	alphaManifest = "apps:\n- name: alpha\n  access: {server: {}}\n  path: ./alpha\n"
-	betaRemote    = "- name: beta\n  access: {server: {}}\n  remote: {url: https://upstream.example/mcp}\n"
+	betaApp       = "- name: beta\n  access: {server: {}}\n  path: ./beta\n"
 	alphaLock     = "version = 1\n\n[[package]]\nname = \"alpha\"\nversion = \"1\"\nsource = { virtual = \".\" }\n"
 	requiresAlpha = `{"name":"example.com/gamma","version":"1","description":"gamma","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"alpha":{}}}}}}`
 	gammaManifest = alphaManifest + "- name: gamma\n  access: {server: {}}\n  path: ./gamma\n"
 )
+
+var betaFiles = map[string]string{
+	"beta/server.py": "app = None", "beta/tools.py": "first",
+	"beta/pyproject.toml": strings.ReplaceAll(alphaProject, "alpha", "beta"), "beta/uv.lock": strings.ReplaceAll(alphaLock, "alpha", "beta"),
+}
 
 const installed = "added 1 package\n"
 const installFailure = `{"error":{"code":"invalid_request","message":"npm install: exit status 1"},"output":"npm error 404\nnot found\n"}`
@@ -509,13 +514,13 @@ func TestDevResumesTheAppsAnEarlierRunStarted(t *testing.T) {
 }
 
 func TestDevAppliesProjectChanges(t *testing.T) {
-	f := startReloadFixture(t, true)
+	f := startReloadFixture(t, true, betaFiles)
 	for _, step := range []struct {
 		files        map[string]string
 		fail         bool
 		line, served string
 	}{
-		{files: map[string]string{manifestFileName: alphaManifest + betaRemote}, fail: true, line: "manifest replacement outcome conflicts", served: "alpha linear"},
+		{files: map[string]string{manifestFileName: alphaManifest + betaApp}, fail: true, line: "manifest replacement outcome conflicts", served: "alpha linear"},
 		{files: map[string]string{"alpha/tools.py": "second"}, line: "beta ready", served: "alpha beta linear"},
 		{files: map[string]string{manifestFileName: alphaManifest}, line: "beta removed", served: "alpha linear"},
 	} {
@@ -533,11 +538,7 @@ func TestDevAppliesProjectChanges(t *testing.T) {
 }
 
 func TestDevSessionLifecycle(t *testing.T) {
-	f := startReloadFixture(t, true, map[string]string{
-		manifestFileName: alphaManifest + "- name: beta\n  access: {server: {}}\n  path: ./beta\n",
-		"beta/server.py": "app = None", "beta/tools.py": "first",
-		"beta/pyproject.toml": strings.ReplaceAll(alphaProject, "alpha", "beta"), "beta/uv.lock": strings.ReplaceAll(alphaLock, "alpha", "beta"),
-	})
+	f := startReloadFixture(t, true, betaFiles, map[string]string{manifestFileName: alphaManifest + betaApp})
 	config := f.harness.run.Auth.ConfigDir
 	testfiles.Write(t, config, map[string]string{"config.json": `{"origin":"https://other.example"}`})
 	f.save(map[string]string{"alpha/tools.py": "second"}, "alpha ready in")
@@ -702,7 +703,7 @@ func TestDevSendsClientsAndPagesOnFirstStart(t *testing.T) {
 		{
 			name: "a dependency chain starts each server with the clients of the apps it requires, its session's own among them", app: "gamma", client: "generated/holon-sh/tools/beta/index.mjs",
 			files: map[string]string{
-				manifestFileName:     gammaManifest + "- name: beta\n  access: {server: {}}\n  path: ./beta\n",
+				manifestFileName:     gammaManifest + betaApp,
 				"beta/server.json":   strings.ReplaceAll(requiresAlpha, "/gamma", "/beta"),
 				"beta/server.ts":     "import { apps } from \"#holon-sh\";\nimport { McpServer } from \"@modelcontextprotocol/server\";\n",
 				"beta/package.json":  `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`,
@@ -715,8 +716,8 @@ func TestDevSendsClientsAndPagesOnFirstStart(t *testing.T) {
 		{
 			name: "a server starts with the clients it can read when a required app's contract cannot be read", app: "gamma", client: "generated/holon-sh/tools/alpha/index.mjs",
 			files: map[string]string{
-				manifestFileName:     gammaManifest + betaRemote,
-				"gamma/server.json":  strings.ReplaceAll(requiresAlpha, `"alpha":{}`, `"alpha":{},"beta":{},"delta":{}`),
+				manifestFileName:     gammaManifest,
+				"gamma/server.json":  strings.ReplaceAll(requiresAlpha, `"alpha":{}`, `"alpha":{},"delta":{}`),
 				"gamma/server.ts":    "import { apps } from \"#holon-sh\";\nimport { McpServer } from \"@modelcontextprotocol/server\";\n",
 				"gamma/package.json": `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`,
 			},

@@ -15,11 +15,6 @@ import (
 	"github.com/holon-sh/protocol"
 )
 
-type RunConfig struct {
-	Args []string
-	Env  map[string]Value
-}
-
 // SelectPackage returns the one OCI, npm or PyPI package in d that matches selection,
 // whose empty fields match any package.
 func SelectPackage(d *Descriptor, selection protocol.PackageSelection) (Package, error) {
@@ -32,7 +27,7 @@ func SelectPackage(d *Descriptor, selection protocol.PackageSelection) (Package,
 			continue
 		}
 		if match != nil {
-			return Package{}, errors.New("ambiguous package; select one with registry.package and its published identifier")
+			return Package{}, errors.New("ambiguous package: the server publishes more than one OCI, npm or PyPI package")
 		}
 		match = pkg
 	}
@@ -115,7 +110,7 @@ func (p Package) publishedValue(name string) (string, bool) {
 	return "", false
 }
 
-func (p Package) App(values map[string]Value, run RunConfig) (protocol.App, error) {
+func (p Package) App(values map[string]Value) (protocol.App, error) {
 	env, templates, err := p.environmentInputs()
 	if err != nil {
 		return protocol.App{}, err
@@ -182,16 +177,6 @@ func (p Package) App(values map[string]Value, run RunConfig) (protocol.App, erro
 			args = append(args, spec.Name+"="+value)
 		}
 	}
-	for name, value := range run.Env {
-		if value.Secret != "" && value.Secret != name {
-			return protocol.App{}, fmt.Errorf("run.env.%s secret key must match the environment name", name)
-		}
-		input := protocol.Input{Value: value.Value, IsSecret: value.Secret != "", IsRequired: value.Secret != ""}
-		if err := mergeInput(env, name, input); err != nil {
-			return protocol.App{}, fmt.Errorf("run.env.%s: %w", name, err)
-		}
-	}
-	args = append(args, run.Args...)
 	for id := range values {
 		if !used[id] {
 			return protocol.App{}, fmt.Errorf("unknown argument %s", id)

@@ -17,27 +17,16 @@ import (
 	"github.com/holon-sh/protocol"
 )
 
-func registryPackageManifest(t *testing.T, registryType string) manifestSpec {
+func registryPackageManifest(t *testing.T) manifestSpec {
 	t.Helper()
-	manifest, err := parseManifest([]byte(`apps:
-- name: echo
-  registry:
-    name: com.example/echo
-    version: "1.0.0"
-    package: {registryType: `+registryType+`}
-  arguments:
-    --workspace: legal
-    --api-key: {secret: API_KEY}
-  access: {server: {}}
-`), "holon.yaml")
-	if err != nil {
-		t.Fatal(err)
+	app := manifestApp{
+		Name: "echo", registry: &protocol.RegistryRef{Name: "com.example/echo", Version: "1.0.0"},
+		Access: &protocol.AppAccess{Server: &protocol.AccessRule{}},
 	}
-	app := &manifest.Apps[0]
 	app.resolved.App = protocol.App{Name: app.Name, Access: app.Access}
 	app.resolved.descriptor = &mcpregistry.Descriptor{
-		Name: app.Registry.Name, Version: app.Registry.Version, Description: "Echo tools", Packages: []mcpregistry.Package{{
-			RegistryType: registryType, Identifier: "echo", Version: "1.2.3", Transport: mcpregistry.Transport{Type: "stdio"},
+		Name: app.registry.Name, Version: app.registry.Version, Description: "Echo tools", Packages: []mcpregistry.Package{{
+			RegistryType: "npm", Identifier: "echo", Version: "1.2.3", Transport: mcpregistry.Transport{Type: "stdio"},
 			Environment: []mcpregistry.DescriptorInput{{Name: "API_TOKEN", InputFields: mcpregistry.InputFields{IsSecret: true, IsRequired: true}}},
 			PackageArguments: []mcpregistry.DescriptorInput{
 				{Type: "named", Name: "--workspace", InputFields: mcpregistry.InputFields{IsRequired: true}},
@@ -45,14 +34,14 @@ func registryPackageManifest(t *testing.T, registryType string) manifestSpec {
 			},
 		}},
 	}
-	if err := resolveApp(app); err != nil {
+	if err := resolveApp(&app); err != nil {
 		t.Fatal(err)
 	}
-	return manifest
+	return manifestSpec{Apps: []manifestApp{app}}
 }
 
-func TestRegistryPackagesImportOnTheServerAndBindArguments(t *testing.T) {
-	manifest := registryPackageManifest(t, "npm")
+func TestRegistryPackagesImportOnTheServer(t *testing.T) {
+	manifest := registryPackageManifest(t)
 	h := newRunHarness(t)
 	ref := protocol.AppBuildRef{Repository: "holon/importer/echo", ArtifactDigest: "sha256:" + strings.Repeat("a", 64)}
 	image := "registry.example/holon/importer/echo@sha256:" + strings.Repeat("b", 64)
@@ -99,7 +88,7 @@ func TestRegistryPackagesImportOnTheServerAndBindArguments(t *testing.T) {
 		Name: "echo", Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}, Image: image, Port: 8080,
 		Args: []protocol.Template{"--workspace={WORKSPACE}", "--api-key={API_KEY}"},
 		Env: map[string]protocol.Input{
-			"API_TOKEN": {IsSecret: true, IsRequired: true}, "WORKSPACE": {Value: new("legal")}, "API_KEY": {IsRequired: true, IsSecret: true},
+			"API_TOKEN": {IsSecret: true, IsRequired: true}, "WORKSPACE": {IsRequired: true}, "API_KEY": {IsRequired: true, IsSecret: true},
 		},
 	}
 	if len(apps) != 1 {
@@ -113,7 +102,7 @@ func TestRegistryPackagesImportOnTheServerAndBindArguments(t *testing.T) {
 func TestRegistryPackageImportFailureAndCancellation(t *testing.T) {
 	for _, phase := range []string{"Failed", "Running"} {
 		t.Run(phase, func(t *testing.T) {
-			manifest := registryPackageManifest(t, "npm")
+			manifest := registryPackageManifest(t)
 			h := newRunHarness(t)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()

@@ -357,61 +357,36 @@ func apiSession(names ...string) map[string]any {
 }
 
 func TestRunDevRemoteWithoutBuildContext(t *testing.T) {
-	remote := "apps:\n- name: alpha\n  remote: {url: https://upstream.example/mcp}\n  access: {server: {}}\n"
-	selection := "apps:\n- name: unused\n  path: ./not-checked-out\n  access: {server: {}}\n" +
-		"- name: beta\n  remote: {url: https://upstream.example/mcp}\n  access: {server: {}}\n"
-	for _, tc := range []struct {
-		name, file, manifest string
-		apps, want           []string
-		oauth                *protocol.OAuthClient
-	}{
-		{
-			name: "default manifest with OAuth client", file: manifestFileName, want: []string{"alpha"},
-			manifest: remote + "  oauth: {clientID: '{CLIENT_ID}', clientSecret: {secret: CLIENT_SECRET}}\n",
-			oauth:    &protocol.OAuthClient{ClientID: "{CLIENT_ID}", ClientSecret: "CLIENT_SECRET"},
-		},
-		{name: "yml fallback", file: "holon.yml", manifest: remote, want: []string{"alpha"}},
-		{
-			name: "command-line sources, file apps and repeated names", file: manifestFileName, manifest: selection,
-			apps: []string{"delta=https://upstream.example/mcp", "alpha=https://upstream.example/mcp", "delta", "beta", "--public"},
-			want: []string{"alpha", "beta", "delta"},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			root := t.TempDir()
-			t.Chdir(root)
-			testfiles.Write(t, root, map[string]string{"holon.yml": "invalid manifest"})
-			testfiles.Write(t, root, map[string]string{tc.file: tc.manifest})
-			h := newRunHarness(t)
-			h.control.Handle([]string{protocol.ToolCreateSession, protocol.ToolGetSession}, nil, func(w http.ResponseWriter, r *http.Request) {
-				switch installationtest.ToolName(r) {
-				case protocol.ToolCreateSession:
-					var input protocol.AppsRequest
-					if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-						t.Error(err)
-					}
-					var names []string
-					for _, app := range input.Apps {
-						names = append(names, app.Name)
-					}
-					slices.Sort(names)
-					app := input.Apps[0]
-					if !slices.Equal(names, tc.want) || app.Remote == nil || app.Remote.URL != "https://upstream.example/mcp" ||
-						app.Image != "" || app.Port != 0 || !reflect.DeepEqual(app.OAuth, tc.oauth) {
-						t.Errorf("unexpected remote session: %#v", input)
-					}
-				}
-				installationtest.WriteJSON(w, apiSession(tc.want...))
-			})
-			h.start(t)
-			fc := testingclock.NewFakeClock(time.Now())
-			h.run.Clock = fc
-			stdout, _, stop := startDev(t, h.run, tc.apps...)
-			stepUntil(t, fc, workflowPoll, func() bool { return strings.Contains(stdout.String(), "/mcp/alpha") })
-			if err := stop(); err != nil {
-				t.Fatal(err)
+	root := t.TempDir()
+	t.Chdir(root)
+	testfiles.Write(t, root, map[string]string{manifestFileName: "apps:\n- name: unused\n  path: ./not-checked-out\n  access: {server: {}}\n"})
+	want := []string{"alpha", "delta"}
+	h := newRunHarness(t)
+	h.control.Handle([]string{protocol.ToolCreateSession, protocol.ToolGetSession}, nil, func(w http.ResponseWriter, r *http.Request) {
+		if installationtest.ToolName(r) == protocol.ToolCreateSession {
+			var input protocol.AppsRequest
+			if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+				t.Error(err)
 			}
-		})
+			var names []string
+			for _, app := range input.Apps {
+				names = append(names, app.Name)
+			}
+			slices.Sort(names)
+			app := input.Apps[0]
+			if !slices.Equal(names, want) || app.Remote == nil || app.Remote.URL != "https://upstream.example/mcp" || app.Image != "" || app.Port != 0 {
+				t.Errorf("unexpected remote session: %#v", input)
+			}
+		}
+		installationtest.WriteJSON(w, apiSession(want...))
+	})
+	h.start(t)
+	fc := testingclock.NewFakeClock(time.Now())
+	h.run.Clock = fc
+	stdout, _, stop := startDev(t, h.run, "delta=https://upstream.example/mcp", "alpha=https://upstream.example/mcp", "delta", "--public")
+	stepUntil(t, fc, workflowPoll, func() bool { return strings.Contains(stdout.String(), "/mcp/alpha") })
+	if err := stop(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -443,9 +418,6 @@ func TestRunDeployLifecycle(t *testing.T) {
 	worker := addTestIndex(h.registry, addTestImage(t, h.registry, "amd64", ocispec.ImageConfig{}, nil))
 	manifestPath := filepath.Join(root, "holon.yaml")
 	if err := os.WriteFile(manifestPath, []byte(`apps:
-  - name: hosted
-    remote: {url: https://mcp.example/mcp}
-    access: {server: {}}
   - name: prod
     mount: /
     access: {server: {}}
@@ -556,7 +528,8 @@ func TestRunDeployLifecycle(t *testing.T) {
 	runConfig := h.run
 	runConfig.Clock = buildClock
 	var output, diagnostics bytes.Buffer
-	if err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, &diagnostics, runConfig); err != nil {
+	deploy := []string{"deploy", "--file", manifestPath, "hosted=https://mcp.example/mcp", "prod", "worker", "--public"}
+	if err := executeCommand(t.Context(), deploy, &output, &diagnostics, runConfig); err != nil {
 		t.Fatal(err)
 	}
 	mu.Lock()

@@ -31,34 +31,7 @@ type manifestSpec struct {
 	deployed map[string]protocol.App
 }
 
-type packageRun struct {
-	Transport manifestTransport            `json:"transport"      required:"true"`
-	Args      []string                     `json:"args,omitempty"`
-	Env       map[string]mcpregistry.Value `json:"env,omitempty"`
-}
-
-type manifestTransport struct {
-	Type string `description:"stdio or streamable-http."                                       enum:"stdio,streamable-http" json:"type" required:"true"`
-	URL  string `description:"For streamable-http, http://localhost:PORT/mcp. Omit for stdio." json:"url,omitempty"`
-}
-
-type manifestRemote struct {
-	URL string `description:"Remote Streamable HTTP MCP endpoint." format:"uri" json:"url" minLength:"1" pattern:"^https://" required:"true"`
-}
-
 type secretReference mcpregistry.Value
-
-type manifestOAuth struct {
-	ClientID     protocol.Template `description:"Client ID; {NAME} stands for a configuration input." json:"clientID" required:"true"`
-	ClientSecret secretReference   `json:"clientSecret,omitempty"`
-}
-
-func (c *manifestOAuth) client() *protocol.OAuthClient {
-	if c == nil {
-		return nil
-	}
-	return &protocol.OAuthClient{ClientID: c.ClientID, ClientSecret: c.ClientSecret.Secret}
-}
 
 type resolvedApp struct {
 	protocol.App
@@ -74,10 +47,6 @@ type resolvedApp struct {
 type manifestApp struct {
 	Mount string `description:"Browser path; defaults to /APP. Use / for the origin root." json:"mount,omitempty"`
 
-	Remote  *manifestRemote              `json:"remote,omitempty"`
-	OAuth   *manifestOAuth               `description:"OAuth client registration and secret configuration."        json:"oauth,omitempty"`
-	Headers map[string]mcpregistry.Value `description:"Remote header values may be literals or secret references." json:"headers,omitempty"`
-
 	Access *protocol.AppAccess `description:"Server and tool authorization: server: {} is public, oauth: {} requires sign-in. Development sessions admit only signed-in developers." json:"access" required:"true"`
 
 	Name string `description:"Unique app DNS label." json:"name,omitempty" required:"true"`
@@ -87,9 +56,9 @@ type manifestApp struct {
 	Port *int `description:"HTTP port for image apps only; defaults to 3000." json:"port,omitempty" maximum:"65535" minimum:"1"`
 
 	Path      string                       `description:"Relative source directory."                                              json:"path,omitempty"`
-	Registry  *protocol.RegistrySource     `description:"MCP Registry server whose OCI, npm or PyPI package Holon runs; the package may be inferred. Name a remote endpoint with remote." json:"registry,omitempty"`
-	Run       *packageRun                  `description:"Registry runtime arguments; cannot combine with arguments or headers."   json:"run,omitempty"`
 	Arguments map[string]mcpregistry.Value `description:"Argument literals, or secrets named for the input (--api-key: API_KEY)." json:"arguments,omitempty"`
+	registry  *protocol.RegistryRef
+	remote    string
 	resolved  resolvedApp
 }
 
@@ -117,41 +86,14 @@ func parseManifest(data []byte, file string) (manifestSpec, error) {
 		if a.Port != nil && a.Image == "" {
 			errs = append(errs, label+".port requires image")
 		}
-		if err := a.OAuth.client().Validate(nil); err != nil {
-			errs = append(errs, label+".oauth: "+err.Error())
-		}
 		if err := protocol.ValidateAccess(a.Access); err != nil {
 			errs = append(errs, label+": "+err.Error())
 		}
-		sources := 0
-		for _, present := range []bool{a.Path != "", a.Image != "", a.Registry != nil, a.Remote != nil} {
-			if present {
-				sources++
-			}
-		}
-		if sources != 1 {
-			errs = append(errs, label+": declare exactly one of path, image, registry, or remote")
-		}
-		if a.Remote != nil {
-			if _, err := protocol.RemoteURL(a.Remote.URL); err != nil {
-				errs = append(errs, label+".remote: "+err.Error())
-			}
+		if (a.Path == "") == (a.Image == "") {
+			errs = append(errs, label+": declare exactly one of path or image")
 		}
 		if a.Image != "" && !protocol.IsValidDigestImage(a.Image) {
 			errs = append(errs, label+".image must use an explicit registry and sha256 digest")
-		}
-		if a.Registry != nil {
-			if err := a.Registry.Validate(); err != nil {
-				errs = append(errs, label+".registry: "+err.Error())
-			}
-		}
-		if a.Run != nil {
-			if a.Registry == nil || a.Registry.Package == nil || a.Registry.Package.RegistryType != "oci" {
-				errs = append(errs, label+".run requires a registry OCI package")
-			}
-			if len(a.Arguments) != 0 || len(a.Headers) != 0 {
-				errs = append(errs, label+".run cannot be combined with arguments or headers")
-			}
 		}
 		if !protocol.ValidAppName(a.Name) {
 			errs = append(errs, label+".name must be a non-reserved DNS label of at most 49 characters")
@@ -196,9 +138,9 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 		case typegen.Path:
 			app.Path = server.Dir
 		case typegen.Registry:
-			app.Registry = &protocol.RegistrySource{RegistryRef: protocol.RegistryRef(server)}
+			app.registry = new(protocol.RegistryRef(server))
 		case typegen.Endpoint:
-			app.Remote = &manifestRemote{URL: string(server)}
+			app.remote = string(server)
 		case typegen.OpenAPI:
 			return nil, fmt.Errorf("%s: an OpenAPI document is a source of types only (holon types generate -s)", arg)
 		}

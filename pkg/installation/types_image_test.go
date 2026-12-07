@@ -3,11 +3,10 @@ package installation
 import (
 	"encoding/json"
 	"net/http"
-	"path/filepath"
+	"net/url"
 	"strings"
 	"testing"
 
-	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/installation/installationtest"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/ociimage"
@@ -49,7 +48,7 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 		},
 		{name: "an app the deployment runs is not read when the caller types no calls to it", status: http.StatusNotFound, untyped: true, deployed: true},
 		{name: "a contract the deployer cannot read does not stop the deployment", status: http.StatusForbidden, deployed: true},
-		{name: "a remote the project declares never stops the deployment of a caller built against it", declared: true},
+		{name: "a remote the deployment names never stops the deployment of a caller built against it", declared: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -72,13 +71,10 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 				strings.TrimPrefix(h.registryServer.URL, "https://")+"/checkout", metadata, buildOptions{HTTPClient: h.registryServer.Client()}, documents)
 			document["_meta"] = map[string]any{mcpregistry.PublisherMetadata: map[string]any{"sh.holon": map[string]any{"requires": map[string]any{"pokeapi": map[string]any{}}}}}
 			catalog := descriptorRegistry(t, document)
-			root := t.TempDir()
-			manifest := "apps:\n- name: checkout\n  access: {server: {}}\n" +
-				"  registry: {name: " + identity.Name + ", version: " + identity.Version + ", registry: '" + catalog.Registry + "'}\n"
+			args := []string{"deploy", "--public", "checkout=" + catalog.Registry + "/v0.1/servers/" + url.PathEscape(catalog.Name) + "/versions/" + catalog.Version}
 			if test.declared {
-				manifest += "- name: pokeapi\n  remote: {url: https://pokeapi.example/mcp}\n  access: {server: {}}\n"
+				args = append(args, "pokeapi=https://pokeapi.example/mcp")
 			}
-			testfiles.Write(t, root, map[string]string{manifestFileName: manifest})
 			h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
 				installationtest.WriteJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: h.server.URL, UID: "test-installation"}})
 			})
@@ -98,7 +94,7 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 			h.control.Handle([]string{protocol.ToolGetSession, protocol.ToolUpdateSession}, map[string]string{"session": protocol.ProductionName},
 				func(w http.ResponseWriter, _ *http.Request) { installationtest.WriteJSON(w, production) })
 			h.start(t)
-			err := executeCommand(t.Context(), []string{"deploy", "--file", filepath.Join(root, manifestFileName)}, nil, nil, h.run)
+			err := executeCommand(t.Context(), args, nil, nil, h.run)
 			if (err == nil) != (test.want == "") || err != nil && !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("deploy = %v, want %q", err, test.want)
 			}

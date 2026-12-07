@@ -1,8 +1,11 @@
 package installation
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/holon-sh/cli/internal/testfiles"
 )
 
 const manifestFixture = `
@@ -20,9 +23,8 @@ func TestManifestRejectsInvalidDeclarations(t *testing.T) {
 	for _, test := range []struct{ name, fields string }{
 		{name: "missing source", fields: "path: ''"},
 		{name: "absolute path", fields: "path: /app"},
-		{name: "insecure registry", fields: "registry: {name: io.github.acme/app, version: '1.0.0', registry: 'http://registry.example'}"},
-		{name: "run with npm", fields: `registry: {name: io.github.acme/app, version: '1.0.0', package: {registryType: npm}}
-run: {transport: {type: stdio}}`},
+		{name: "registry source", fields: "registry: {name: io.github.acme/app, version: '1.0.0'}"},
+		{name: "remote source", fields: "remote: {url: https://mcp.example/mcp}"},
 		{name: "tagged image", fields: "image: ghcr.io/acme/alpha:latest\nport: 3000"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -35,5 +37,27 @@ run: {transport: {type: stdio}}`},
 	}
 	if _, err := parseManifest([]byte(strings.Replace(manifestFixture, "name: alpha", "name: api", 1)), "fixture"); err == nil {
 		t.Fatal("accepted a reserved app name")
+	}
+}
+
+func TestManifestFileDefaults(t *testing.T) {
+	for _, test := range []struct {
+		files []string
+		want  string
+	}{
+		{files: []string{manifestFileName, "holon.yml"}, want: manifestFileName},
+		{files: []string{"holon.yml"}, want: "holon.yml"},
+	} {
+		t.Run(test.want, func(t *testing.T) {
+			root := t.TempDir()
+			t.Chdir(root)
+			for _, file := range test.files {
+				testfiles.Write(t, root, map[string]string{file: manifestFixture})
+			}
+			manifest, err := resolveManifestFile("")
+			if err != nil || filepath.Base(manifest.file) != test.want {
+				t.Fatalf("read %q: %v, want %s", manifest.file, err, test.want)
+			}
+		})
 	}
 }

@@ -31,7 +31,7 @@ func TestPackageTemplates(t *testing.T) {
 	if port, err := pkg.Port(); err != nil || port != 9001 {
 		t.Fatalf("port = %d, %v", port, err)
 	}
-	app, err := pkg.App(nil, RunConfig{})
+	app, err := pkg.App(nil)
 	env := app.Env
 	if err != nil || !env["tenant"].IsRequired || !env["token"].IsSecret || *env["region"].Default != "us-east-1" || *env["PORT"].Default != "9001" {
 		t.Fatalf("variables = %v, %v", env, err)
@@ -87,7 +87,7 @@ func TestPackageInputs(t *testing.T) {
 			"API_TOKEN": {IsRequired: true, IsSecret: true}, "ZONE": {}, "UNUSED": {}, "P": {IsRequired: true}, "REPO_ROOT": {IsRequired: true},
 		}
 		maps.Copy(want, test.inputs)
-		app, err := pkg.App(test.values, RunConfig{})
+		app, err := pkg.App(test.values)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -135,7 +135,7 @@ func TestPackageInputRejections(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := descriptorPackage(t, test.fields).App(test.values, RunConfig{})
+			_, err := descriptorPackage(t, test.fields).App(test.values)
 			if err == nil || !strings.Contains(err.Error(), test.want) || strings.Contains(err.Error(), "do-not-print") {
 				t.Fatalf("expected %s without values: %v", test.want, err)
 			}

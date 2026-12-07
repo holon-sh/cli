@@ -12,9 +12,7 @@ import (
 
 	"sigs.k8s.io/yaml"
 
-	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/typegen"
-	"github.com/holon-sh/protocol"
 )
 
 // projectFiles are the project manifests holon dev reads by default, in order. Only the fields that
@@ -22,18 +20,13 @@ import (
 var projectFiles = []string{"holon.yaml", "holon.yml"}
 
 type projectApp struct {
-	Name   string `json:"name"`
-	Path   string `json:"path"`
-	Remote *struct {
-		URL string `json:"url"`
-	} `json:"remote"`
-	Registry *protocol.RegistryRef `json:"registry"`
+	Name string `json:"name"`
+	Path string `json:"path"`
 }
 
 // projectConsumers reads the project manifest in dir and returns the appConsumer of each path app.
-// A dependency is the manifest's app of that name: a path app's source, a remote app's endpoint or a
-// registry app's version. Other dependencies keep what sh.holon.requires says. Without a manifest it
-// returns nil.
+// A dependency named after a path app reads that app's source; other dependencies keep what
+// sh.holon.requires says. Without a manifest it returns nil.
 func projectConsumers(dir string, resolve bool) ([]typegen.Consumer, error) {
 	file := projectFile(dir)
 	if file == "" {
@@ -49,9 +42,7 @@ func projectConsumers(dir string, resolve bool) ([]typegen.Consumer, error) {
 	if err := yaml.Unmarshal(data, &project); err != nil {
 		return nil, fmt.Errorf("%s: %w", file, err)
 	}
-	// The apps a dependency can name: each path app's resolved directory, a remote app's endpoint or a
-	// registry app's version.
-	paths, remotes := map[string]typegen.Path{}, map[string]mcpregistry.Requirement{}
+	paths := map[string]typegen.Path{}
 	for _, app := range project.Apps {
 		switch {
 		case filepath.IsAbs(app.Path):
@@ -62,10 +53,6 @@ func projectConsumers(dir string, resolve bool) ([]typegen.Consumer, error) {
 				return nil, fmt.Errorf("%s: %s: %w", file, app.Name, err)
 			}
 			paths[app.Name] = typegen.Path{Dir: path}
-		case app.Remote != nil:
-			remotes[app.Name] = mcpregistry.Requirement{URL: app.Remote.URL}
-		case app.Registry != nil:
-			remotes[app.Name] = mcpregistry.Requirement{RegistryRef: *app.Registry}
 		}
 	}
 	var consumers []typegen.Consumer
@@ -73,7 +60,7 @@ func projectConsumers(dir string, resolve bool) ([]typegen.Consumer, error) {
 		if app.Path == "" {
 			continue
 		}
-		switch c, err := appConsumer(app.Name, paths[app.Name].Dir, paths, remotes, resolve); {
+		switch c, err := appConsumer(app.Name, paths[app.Name].Dir, paths, resolve); {
 		case err != nil:
 			return nil, fmt.Errorf("%s: %w", app.Name, err)
 		case c != nil && app.Name == "" && resolve:

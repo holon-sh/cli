@@ -26,15 +26,13 @@ func descriptorDocument(name string) map[string]any {
 	}
 }
 
-func descriptorRegistry(t *testing.T, document map[string]any) *protocol.RegistrySource {
+func descriptorRegistry(t *testing.T, document map[string]any) protocol.RegistryRef {
 	t.Helper()
 	catalog := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"server": document})
 	}))
 	t.Cleanup(catalog.Close)
-	return &protocol.RegistrySource{RegistryRef: protocol.RegistryRef{
-		Name: document["name"].(string), Version: document["version"].(string), Registry: catalog.URL,
-	}}
+	return protocol.RegistryRef{Name: document["name"].(string), Version: document["version"].(string), Registry: catalog.URL}
 }
 
 func writeDescriptor(t *testing.T, path string, document map[string]any) {
@@ -63,7 +61,7 @@ func TestDescriptorInstallAndSourceReplacement(t *testing.T) {
 	policy := &protocol.AppAccess{Server: &protocol.AccessRule{}}
 	manifest := manifestSpec{Apps: []manifestApp{
 		{Name: "alpha", Path: filepath.Join(root, "alpha"), Access: policy},
-		{Name: "beta", Registry: &protocol.RegistrySource{RegistryRef: ref}, Access: policy},
+		{Name: "beta", registry: &ref, Access: policy},
 	}}
 	if _, err := resolveManifestGraph(t.Context(), manifest); err != nil {
 		t.Fatal(err)
@@ -76,7 +74,7 @@ func TestDescriptorInstallAndSourceReplacement(t *testing.T) {
 	if _, err := resolveManifestGraph(t.Context(), manifest); err != nil {
 		t.Fatal(err)
 	}
-	manifest.Apps[1] = manifestApp{Name: "beta", Remote: &manifestRemote{URL: "https://beta.example/mcp"}, Access: policy}
+	manifest.Apps[1] = manifestApp{Name: "beta", remote: "https://beta.example/mcp", Access: policy}
 	if _, err := resolveManifestGraph(t.Context(), manifest); err != nil {
 		t.Fatal(err)
 	}

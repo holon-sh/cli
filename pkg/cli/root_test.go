@@ -100,21 +100,20 @@ func TestProjectRunsForEachApp(t *testing.T) {
 	writeCLIFile(t, root, "holon.yaml", `apps:
   - {name: view, path: view, access: {server: {}}}
   - {name: orders, path: orders, access: {server: {}}}
-  - {name: docs, remote: {url: "https://docs.example/mcp"}, access: {server: {}}}
   - {name: site, path: site, access: {server: {}}}
-  - {name: search, registry: {name: example.com/search, version: "2.0.0"}, access: {server: {}}}
 `)
 	view := filepath.Join(root, "view")
 	writeCLIFile(t, view, "package.json", `{"dependencies":{"holon-sh":"^0.0.1"}}`)
 	installCLIRuntime(t, view)
-	requires := `"docs":{},"orders":{},"search":{"name":"example.com/search","version":"1.0.0"}`
+	requires := `"orders":{"name":"example.com/orders","version":"1.0.0"},"search":{"name":"example.com/search","version":"1.0.0"}`
 	writeCLIFile(t, view, "server.json", `{"name":"example.com/view","version":"1.0.0","description":"View","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{`+requires+`}}}}}`)
 	writeCLIFile(t, root, "orders/server.py", pythonServer)
 	writeCLIFile(t, root, "orders/server.json", `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`)
 	writeCLIFile(t, root, "site/index.html", "<p>no runtime and no MCP server</p>")
 
 	// The apps holon dev builds and checks: a client, and a server that makes no calls; not the site.
-	// A dependency is the file's app of that name, even where server.json pins another version.
+	// A dependency is the file's path app of that name, even where server.json pins a version; any other
+	// keeps the source server.json names.
 	consumers, err := projectConsumers(root, true)
 	if err != nil {
 		t.Fatal(err)
@@ -127,8 +126,8 @@ func TestProjectRunsForEachApp(t *testing.T) {
 		t.Fatalf("consumers = %+v", consumers)
 	}
 	sources := consumers[0].Sources
-	if len(sources) != 3 || sources[0].Server != typegen.Endpoint("https://docs.example/mcp") || sources[1].Server != (typegen.Path{Dir: filepath.Join(root, "orders")}) ||
-		sources[2].Server != (typegen.Registry{Name: "example.com/search", Version: "2.0.0"}) {
+	if len(sources) != 2 || sources[0].Server != (typegen.Path{Dir: filepath.Join(root, "orders")}) ||
+		sources[1].Server != (typegen.Registry{Name: "example.com/search", Version: "1.0.0"}) {
 		t.Fatalf("view sources = %+v", sources)
 	}
 
@@ -144,11 +143,15 @@ func TestProjectRunsForEachApp(t *testing.T) {
 }
 
 func TestErrorsNameTheAppAndItsServer(t *testing.T) {
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	view := filepath.Join(root, "view")
-	unused := "  - {name: private, remote: {url: \"https://user:secret@private.example/mcp\"}, access: {server: {}}}\n  - {path: nameless, access: {server: {}}}\n"
+	unused := "  - {path: nameless, access: {server: {}}}\n"
 	testfiles.Write(t, root, map[string]string{
-		"holon.yaml":            "apps:\n  - {name: view, path: view, access: {server: {}}}\n  - {name: 9docs, remote: {url: \"https://docs.example/mcp\"}, access: {server: {}}}\n" + unused,
+		"holon.yaml":            "apps:\n  - {name: view, path: view, access: {server: {}}}\n  - {name: 9docs, path: docs, access: {server: {}}}\n" + unused,
+		"docs/server.py":        pythonServer,
 		"view/package.json":     `{"dependencies":{"holon-sh":"^0.0.1"}}`,
 		"view/server.json":      `{"name":"example.com/view","version":"1.0.0","description":"View","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"9docs":{}}}}}}`,
 		"nameless/package.json": `{"dependencies":{"holon-sh":"^0.0.1"}}`,
@@ -156,7 +159,7 @@ func TestErrorsNameTheAppAndItsServer(t *testing.T) {
 	if _, err := projectConsumers(root, false); err != nil {
 		t.Fatalf("check: %v", err)
 	}
-	if _, err := projectConsumers(root, true); err == nil || !strings.HasPrefix(err.Error(), `view: https://docs.example/mcp: alias "9docs" must be a DNS label`) {
+	if _, err := projectConsumers(root, true); err == nil || !strings.HasPrefix(err.Error(), "view: "+filepath.Join(root, "docs")+`: alias "9docs" must be a DNS label`) {
 		t.Errorf("generate with a sibling alias that is no client name = %v", err)
 	}
 	for want, servers := range map[string][]string{
