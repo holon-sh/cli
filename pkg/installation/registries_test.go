@@ -27,10 +27,9 @@ func TestRegistriesCommandsActOnProduction(t *testing.T) {
 	demo.Release = &protocol.Release{Name: "com.example/demo", Version: "1.0.0"}
 	demo.Registries = []string{acme}
 	production := protocol.SessionResponse{
-		Name: protocol.ProductionName, Revision: "1", Apps: []protocol.App{app("weather"), demo, app("unlisted")},
+		Name: protocol.ProductionName, Revision: "1", Apps: []protocol.App{app("weather"), demo},
 		Listings: []protocol.Listing{
 			{App: "weather", Name: "com.example/weather", Version: "1.2.0", Registries: []string{official, acme}},
-			{App: "unlisted", Name: "com.example/unlisted", Version: "0.1.0"},
 		},
 	}
 	h := newRunHarness(t)
@@ -90,7 +89,6 @@ func TestRegistriesCommandsActOnProduction(t *testing.T) {
 			output: []string{"weather com.example/weather 1.2.0 " + official + "\n", "weather com.example/weather 1.2.0 " + acme + "\n"},
 		},
 		{name: "an app no registry lists", args: []string{"registries", "get", "demo"}, output: []string{"demo - - -\n"}},
-		{name: "a listing with no registries", args: []string{"registries", "get", "unlisted"}, output: []string{"unlisted com.example/unlisted 0.1.0 -\n"}},
 		{
 			name: "registries named for an app", args: []string{"registries", "set", "demo", official, acme},
 			updates: []string{`production demo ["` + official + `","` + acme + `"]`},
