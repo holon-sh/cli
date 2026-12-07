@@ -20,18 +20,21 @@ apps:
 
 func TestManifestRejectsInvalidDeclarations(t *testing.T) {
 	t.Parallel()
-	for _, test := range []struct{ name, fields string }{
-		{name: "missing source", fields: "path: ''"},
-		{name: "absolute path", fields: "path: /app"},
-		{name: "registry source", fields: "registry: {name: io.github.acme/app, version: '1.0.0'}"},
-		{name: "remote source", fields: "remote: {url: https://mcp.example/mcp}"},
-		{name: "tagged image", fields: "image: ghcr.io/acme/alpha:latest\nport: 3000"},
+	for _, test := range []struct{ name, fields, want string }{
+		{name: "missing source", fields: "path: ''", want: "declare exactly one of path or image"},
+		{name: "absolute path", fields: "path: /app", want: "relative directory"},
+		{name: "registry source", fields: "path: ./alpha\nregistry: {name: io.github.acme/app, version: '1.0.0'}", want: "unknown field registry"},
+		{name: "remote source", fields: "path: ./alpha\nremote: {url: https://mcp.example/mcp}", want: "unknown field remote"},
+		{name: "run field", fields: "path: ./alpha\nrun: {transport: {type: stdio}}", want: "unknown field run"},
+		{name: "headers field", fields: "path: ./alpha\nheaders: {Authorization: secret}", want: "unknown field headers"},
+		{name: "oauth field", fields: "path: ./alpha\noauth: {clientID: id}", want: "unknown field oauth"},
+		{name: "tagged image", fields: "image: ghcr.io/acme/alpha:latest\nport: 3000", want: "sha256 digest"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			manifest := "apps:\n  - name: alpha\n    access: {server: {}}\n    " +
 				strings.ReplaceAll(test.fields, "\n", "\n    ")
-			if _, err := parseManifest([]byte(manifest), "fixture"); err == nil {
-				t.Fatal("accepted an invalid declaration")
+			if _, err := parseManifest([]byte(manifest), "fixture"); err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("parseManifest = %v, want %q", err, test.want)
 			}
 		})
 	}

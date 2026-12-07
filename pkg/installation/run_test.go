@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -360,7 +361,7 @@ func TestRunDevRemoteWithoutBuildContext(t *testing.T) {
 	root := t.TempDir()
 	t.Chdir(root)
 	testfiles.Write(t, root, map[string]string{manifestFileName: "apps:\n- name: unused\n  path: ./not-checked-out\n  access: {server: {}}\n"})
-	want := []string{"alpha", "delta"}
+	want := map[string]string{"alpha": "https://alpha.example/mcp", "delta": "https://delta.example/mcp"}
 	h := newRunHarness(t)
 	h.control.Handle([]string{protocol.ToolCreateSession, protocol.ToolGetSession}, nil, func(w http.ResponseWriter, r *http.Request) {
 		if installationtest.ToolName(r) == protocol.ToolCreateSession {
@@ -368,22 +369,24 @@ func TestRunDevRemoteWithoutBuildContext(t *testing.T) {
 			if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 				t.Error(err)
 			}
-			var names []string
+			got := map[string]string{}
 			for _, app := range input.Apps {
-				names = append(names, app.Name)
+				if app.Remote == nil || app.Image != "" || app.Port != 0 {
+					t.Errorf("unexpected remote app: %#v", app)
+				} else {
+					got[app.Name] = app.Remote.URL
+				}
 			}
-			slices.Sort(names)
-			app := input.Apps[0]
-			if !slices.Equal(names, want) || app.Remote == nil || app.Remote.URL != "https://upstream.example/mcp" || app.Image != "" || app.Port != 0 {
-				t.Errorf("unexpected remote session: %#v", input)
+			if len(input.Apps) != len(want) || !maps.Equal(got, want) {
+				t.Errorf("remote session = %v, want %v", got, want)
 			}
 		}
-		installationtest.WriteJSON(w, apiSession(want...))
+		installationtest.WriteJSON(w, apiSession("alpha", "delta"))
 	})
 	h.start(t)
 	fc := testingclock.NewFakeClock(time.Now())
 	h.run.Clock = fc
-	stdout, _, stop := startDev(t, h.run, "delta=https://upstream.example/mcp", "alpha=https://upstream.example/mcp", "delta", "--public")
+	stdout, _, stop := startDev(t, h.run, "delta=https://delta.example/mcp", "alpha=https://alpha.example/mcp", "delta", "--public")
 	stepUntil(t, fc, workflowPoll, func() bool { return strings.Contains(stdout.String(), "/mcp/alpha") })
 	if err := stop(); err != nil {
 		t.Fatal(err)

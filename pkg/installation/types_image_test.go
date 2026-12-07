@@ -69,7 +69,7 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 			}
 			document["packages"].([]any)[0].(map[string]any)["identifier"] = publishTypeMetadata(t, h.registry,
 				strings.TrimPrefix(h.registryServer.URL, "https://")+"/checkout", metadata, buildOptions{HTTPClient: h.registryServer.Client()}, documents)
-			document["_meta"] = map[string]any{mcpregistry.PublisherMetadata: map[string]any{"sh.holon": map[string]any{"requires": map[string]any{"pokeapi": map[string]any{}}}}}
+			document["_meta"] = map[string]any{mcpregistry.PublisherMetadata: map[string]any{"sh.holon": map[string]any{"requires": map[string]any{"pokeapi": map[string]any{"url": "https://pokeapi.example/mcp"}}}}}
 			catalog := descriptorRegistry(t, document)
 			args := []string{"deploy", "--public", "checkout=" + catalog.Registry + "/v0.1/servers/" + url.PathEscape(catalog.Name) + "/versions/" + catalog.Version}
 			if test.declared {
@@ -92,7 +92,17 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 				installationtest.WriteJSON(w, grant)
 			})
 			h.control.Handle([]string{protocol.ToolGetSession, protocol.ToolUpdateSession}, map[string]string{"session": protocol.ProductionName},
-				func(w http.ResponseWriter, _ *http.Request) { installationtest.WriteJSON(w, production) })
+				func(w http.ResponseWriter, r *http.Request) {
+					if installationtest.ToolName(r) == protocol.ToolUpdateSession && !test.declared {
+						var input protocol.UpdateSessionRequest
+						if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+							t.Error(err)
+						} else if len(input.Desired.Apps) != 1 || input.Desired.Apps[0].Name != "checkout" {
+							t.Errorf("updated apps = %+v, want only checkout", input.Desired.Apps)
+						}
+					}
+					installationtest.WriteJSON(w, production)
+				})
 			h.start(t)
 			err := executeCommand(t.Context(), args, nil, nil, h.run)
 			if (err == nil) != (test.want == "") || err != nil && !strings.Contains(err.Error(), test.want) {

@@ -28,16 +28,16 @@ func resolveManifestGraph(ctx context.Context, manifest manifestSpec, apps ...st
 	}
 	resolved := manifest
 	resolved.Apps = nil
-	done, required := make(map[string]bool, len(apps)), map[string]bool{}
-	for len(apps) > 0 {
-		name := apps[0]
-		apps = apps[1:]
+	done, roots := make(map[string]bool, len(apps)), len(apps)
+	for i := 0; i < len(apps); i++ {
+		name := apps[i]
 		if done[name] {
 			continue
 		}
 		app, err := lookup.app(name)
 		if err != nil {
-			if required[name] {
+			if i >= roots || slices.Contains(apps[roots:], name) {
+				done[name] = true
 				continue
 			}
 			return manifestSpec{}, err
@@ -75,9 +75,6 @@ func resolveManifestGraph(ctx context.Context, manifest manifestSpec, apps ...st
 		}
 		resolved.Apps = append(resolved.Apps, app)
 		done[name] = true
-		for _, name := range app.resolved.Requires {
-			required[name] = true
-		}
 		apps = append(apps, app.resolved.Requires...)
 	}
 	slices.SortFunc(resolved.Apps, func(a, b manifestApp) int { return strings.Compare(a.Name, b.Name) })
@@ -119,12 +116,12 @@ func resolveApp(app *manifestApp) error {
 	d := app.resolved.descriptor
 	pkg, port := mcpregistry.Package{}, 0
 	if d != nil && (len(d.Packages) != 0 || app.registry != nil) {
-		selection := protocol.PackageSelection{RegistryType: "oci"}
+		registryType := "oci"
 		if app.registry != nil {
-			selection = protocol.PackageSelection{}
+			registryType = ""
 		}
 		var err error
-		if pkg, err = mcpregistry.SelectPackage(d, selection); err != nil {
+		if pkg, err = mcpregistry.SelectPackage(d, registryType); err != nil {
 			return err
 		}
 		if port, err = pkg.Port(); err != nil {
@@ -144,9 +141,11 @@ func resolveApp(app *manifestApp) error {
 		return err
 	}
 	app.resolved.catalogEnv = catalog.Env
-	declared, err := pkg.App(app.Arguments)
-	if err != nil {
-		return err
+	declared := catalog
+	if len(app.Arguments) != 0 {
+		if declared, err = pkg.App(app.Arguments); err != nil {
+			return err
+		}
 	}
 	app.resolved.Env, app.resolved.EnvTemplates, app.resolved.Args = declared.Env, declared.EnvTemplates, declared.Args
 	app.resolved.Port = int32(cmp.Or(port, ptr.Deref(app.Port, 0), 3000))

@@ -17,8 +17,8 @@ func TestRegistryDeploymentSelection(t *testing.T) {
 "transport":{"type":"streamable-http","url":"http://localhost:8082/mcp?tenant=west"}}`)
 	remote := mcpregistry.Transport{Type: "streamable-http", URL: "https://mcp.example/mcp"}
 	type deployment struct {
-		image, remote string
-		port          int32
+		image string
+		port  int32
 	}
 	stdio := &deployment{image: "ghcr.io/acme/example:1.0.0", port: 3000}
 	for _, test := range []struct {
@@ -50,9 +50,6 @@ func TestRegistryDeploymentSelection(t *testing.T) {
 			}
 			app := manifest.Apps[0].resolved
 			got := deployment{image: app.Image, port: app.Port}
-			if app.Remote != nil {
-				got.remote = app.Remote.URL
-			}
 			if got != *test.want {
 				t.Fatalf("deployment = %+v, want %+v", got, *test.want)
 			}

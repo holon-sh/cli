@@ -15,15 +15,14 @@ import (
 	"github.com/holon-sh/protocol"
 )
 
-// SelectPackage returns the one OCI, npm or PyPI package in d that matches selection,
-// whose empty fields match any package.
-func SelectPackage(d *Descriptor, selection protocol.PackageSelection) (Package, error) {
+// SelectPackage returns the one OCI, npm or PyPI package in d that matches registryType,
+// or any supported package when registryType is empty.
+func SelectPackage(d *Descriptor, registryType string) (Package, error) {
 	var match *Package
 	for i := range d.Packages {
 		pkg := &d.Packages[i]
 		if !slices.Contains([]string{"oci", "npm", "pypi"}, pkg.RegistryType) ||
-			selection.RegistryType != "" && selection.RegistryType != pkg.RegistryType ||
-			selection.Identifier != "" && selection.Identifier != pkg.Identifier {
+			registryType != "" && registryType != pkg.RegistryType {
 			continue
 		}
 		if match != nil {
@@ -48,7 +47,7 @@ func SelectPackage(d *Descriptor, selection protocol.PackageSelection) (Package,
 	}
 	message := "server publishes no matching OCI, npm or PyPI package"
 	if len(remotes) != 0 {
-		message = message + "; for its remote endpoint, declare the app with remote.url " + strings.Join(remotes, " or ")
+		message = message + "; for its remote endpoint, name it as APP=" + strings.Join(remotes, " or ")
 	}
 	return Package{}, errors.New(message)
 }

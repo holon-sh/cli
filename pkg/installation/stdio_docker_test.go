@@ -39,7 +39,7 @@ func TestDockerTransportContract(t *testing.T) {
 	}
 	registry, server := buildRegistry(t)
 	source := addTestImage(t, registry, runtime.GOARCH, ocispec.ImageConfig{
-		Entrypoint: []string{"/server"}, Cmd: []string{"stdio"},
+		Entrypoint: []string{"/server"},
 	}, map[string][]byte{"server": payload})
 	host := strings.TrimPrefix(server.URL, "https://")
 	document := descriptorDocument("echo")
@@ -84,13 +84,21 @@ func TestDockerTransportContract(t *testing.T) {
 		"run", "--platform", "linux/" + runtime.GOARCH, "--detach", "--read-only", "--user", "10001:10001", "--cap-drop", "ALL",
 		"--security-opt", "no-new-privileges", "--tmpfs", "/tmp:rw,nosuid,nodev,size=16m", "-p", "127.0.0.1::3000",
 	}
+	if !apps[0].Env["PROJECT"].IsRequired || !apps[0].Env["TOKEN"].IsRequired || !apps[0].Env["TOKEN"].IsSecret {
+		t.Fatalf("declared env = %+v", apps[0].Env)
+	}
 	configured := map[string]string{"PROJECT": "two words; $(no-shell)", "TOKEN": "runtime-secret", "EMPTY": ""}
-	for name, value := range configured {
-		runArgs = append(runArgs, "--env", name+"="+value)
+	for name := range apps[0].Env {
+		if value, ok := configured[name]; ok {
+			runArgs = append(runArgs, "--env", name+"="+value)
+		}
 	}
 	runArgs = append(runArgs, image)
 	for _, arg := range apps[0].Args {
 		if expanded, complete := protocol.Expand(arg, func(name string) (string, bool) {
+			if _, declared := apps[0].Env[name]; !declared {
+				return "", false
+			}
 			value, present := configured[name]
 			return value, present
 		}); complete {
@@ -131,7 +139,7 @@ func TestDockerTransportContract(t *testing.T) {
 		t.Fatalf("echo: %#v %v", result, err)
 	}
 	if diff := cmp.Diff(map[string]any{
-		"value": "hello", "injected": "", "token": "runtime-secret",
+		"value": "hello", "token": "runtime-secret",
 		"arguments": []any{"--project=two words; $(no-shell)", "--token=runtime-secret", "--empty=", "fixed"},
 	}, result.StructuredContent); diff != "" {
 		t.Fatalf("session configuration (-want +got):\n%s", diff)
