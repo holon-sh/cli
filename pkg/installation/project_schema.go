@@ -38,7 +38,7 @@ func ProjectJSONSchema() ([]byte, error) {
 }
 
 func (manifestApp) Description() string {
-	return "Declare exactly one source: path, image, registry, or remote."
+	return "Declare exactly one source: path or image."
 }
 
 var projectSchema = sync.OnceValues(func() (*validator.Compiler, *validator.Schema) {

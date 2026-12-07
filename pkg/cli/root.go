@@ -14,7 +14,6 @@ import (
 	"slices"
 
 	"github.com/holon-sh/cli/internal/clientutil"
-	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/spf13/cobra"
 )
@@ -81,7 +80,7 @@ func selectConsumers(cmd *cobra.Command, servers []string, resolve bool) ([]type
 // consumer is the app kept in dir, with -s in place of its declared dependencies. A -s path inside
 // dir names the app's own server instead, which supplies its identity and contract.
 func consumer(dir string, servers []string, resolve bool) (typegen.Consumer, error) {
-	c, err := appConsumer(filepath.Base(dir), dir, nil, nil, resolve && len(servers) == 0)
+	c, err := appConsumer(filepath.Base(dir), dir, nil, resolve && len(servers) == 0)
 	switch {
 	case c == nil && err == nil, c != nil && len(c.Targets) == 0:
 		return typegen.Consumer{}, fmt.Errorf("%s %w", dir, typegen.ErrNoRuntime)
@@ -116,7 +115,7 @@ func consumer(dir string, servers []string, resolve bool) (typegen.Consumer, err
 // appConsumer is the app kept in dir (see typegen.AppConsumer) with the dependencies sh.holon.requires
 // declares beside it and beside its own server, read always and resolved when resolve is set.
 func appConsumer(
-	name, dir string, paths map[string]typegen.Path, remotes map[string]mcpregistry.Requirement, resolve bool,
+	name, dir string, paths map[string]typegen.Path, resolve bool,
 ) (*typegen.Consumer, error) {
 	c, err := typegen.AppConsumer(name, dir)
 	if err != nil || c == nil {
@@ -135,7 +134,7 @@ func appConsumer(
 			continue
 		}
 		for _, alias := range slices.Sorted(maps.Keys(requires)) {
-			source, err := typegen.RequiredSource(alias, cmp.Or(remotes[alias], requires[alias]), paths[alias])
+			source, err := typegen.RequiredSource(alias, requires[alias], paths[alias])
 			if err != nil && source.Server != nil {
 				err = fmt.Errorf("%s: %w", source.Server, err)
 			}

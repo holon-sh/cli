@@ -5,12 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 
-	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/installation/installationtest"
 	"github.com/holon-sh/protocol"
 )
@@ -29,12 +27,6 @@ func TestDetachedDevLifecycle(t *testing.T) {
 		{name: "cancelled startup", seconds: 86400, wantError: "context canceled"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			root := t.TempDir()
-			testfiles.Write(t, root, map[string]string{manifestFileName: `apps:
-  - name: echo
-    remote: {url: https://upstream.example/mcp}
-    access: {server: {}}
-`})
 			h := newRunHarness(t)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -72,7 +64,7 @@ func TestDetachedDevLifecycle(t *testing.T) {
 				installationtest.WriteJSON(w, protocol.DeleteSessionResult{Deleted: true})
 			})
 			h.start(t)
-			args := []string{"dev", "-f", filepath.Join(root, manifestFileName), "--detach"}
+			args := []string{"dev", "echo=https://upstream.example/mcp", "--public", "--detach"}
 			args = append(args, tc.flags...)
 			var output bytes.Buffer
 			err := executeCommand(ctx, args, &output, nil, h.run)

@@ -4,9 +4,7 @@ package installation
 
 import (
 	"context"
-	"fmt"
 	"io"
-	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,170 +37,112 @@ func TestDockerTransportContract(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	published := map[string]any{
-		"runtimeArguments": []any{
-			map[string]any{"type": "named", "name": "-p", "value": "8085:8085"},
-			map[string]any{"type": "named", "name": "-e", "value": "INJECTED_VALUE=published"},
-		},
-		"packageArguments":     []any{map[string]any{"type": "positional", "value": "published"}},
-		"environmentVariables": []any{map[string]any{"name": "INJECTED_VALUE", "value": "published"}},
+	registry, server := buildRegistry(t)
+	source := addTestImage(t, registry, runtime.GOARCH, ocispec.ImageConfig{
+		Entrypoint: []string{"/server"},
+	}, map[string][]byte{"server": payload})
+	host := strings.TrimPrefix(server.URL, "https://")
+	document := descriptorDocument("echo")
+	pkg := document["packages"].([]any)[0].(map[string]any)
+	pkg["identifier"] = host + "/source@" + source.Digest.String()
+	pkg["transport"] = map[string]any{"type": "stdio"}
+	pkg["packageArguments"] = []any{
+		map[string]any{"type": "named", "name": "--project", "isRequired": true},
+		map[string]any{"type": "named", "name": "--token", "isRequired": true, "isSecret": true},
+		map[string]any{"type": "named", "name": "--optional", "isSecret": true},
+		map[string]any{"type": "named", "name": "--empty"},
+		map[string]any{"type": "positional", "value": "fixed"},
 	}
-	for _, test := range []struct {
-		name, command   string
-		pkg             map[string]any
-		app             string
-		injected, token string
-		arguments       []any
-	}{
-		{
-			name: "stdio", command: "stdio",
-			pkg: map[string]any{"packageArguments": []any{
-				map[string]any{"type": "named", "name": "--project", "isRequired": true},
-				map[string]any{"type": "named", "name": "--token", "isRequired": true, "isSecret": true},
-				map[string]any{"type": "named", "name": "--optional", "isSecret": true},
-				map[string]any{"type": "named", "name": "--empty"},
-				map[string]any{"type": "positional", "value": "fixed"},
-			}},
-			app: `    arguments:
-      --project: "two words; $(no-shell)"
-      --token: {secret: TOKEN}
-      --optional: {secret: OPTIONAL}
-      --empty: ""
-`,
-			token:     "runtime-secret",
-			arguments: []any{"--project=two words; $(no-shell)", "--token=runtime-secret", "--empty=", "fixed"},
-		},
-		{
-			name: "run-http-replaced-inputs", command: "stdio", pkg: published,
-			app: `    run:
-      transport: {type: streamable-http, url: http://localhost:3000/mcp}
-      args: [http]
-      env:
-        INJECTED_VALUE: literal-run
-        TOKEN: {secret: TOKEN}
-`,
-			injected: "literal-run", token: "runtime-secret", arguments: []any{"http"},
-		},
-		{
-			name: "run-stdio-replaced-no-env", command: "http", pkg: published,
-			app: `    run:
-      transport: {type: stdio}
-      args: [stdio]
-`,
-			arguments: []any{"stdio"},
-		},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			registry, server := buildRegistry(t)
-			source := addTestImage(t, registry, runtime.GOARCH, ocispec.ImageConfig{
-				Entrypoint: []string{"/server"}, Cmd: []string{test.command},
-			}, map[string][]byte{"server": payload})
-			host := strings.TrimPrefix(server.URL, "https://")
-			document := descriptorDocument("echo")
-			pkg := document["packages"].([]any)[0].(map[string]any)
-			pkg["identifier"] = host + "/source@" + source.Digest.String()
-			pkg["transport"] = map[string]any{"type": "stdio"}
-			maps.Copy(pkg, test.pkg)
-			catalog := descriptorRegistry(t, document).RegistryRef
-			manifest, err := parseManifest([]byte(fmt.Sprintf(`apps:
-  - name: echo
-    registry:
-      name: %s
-      registry: %s
-      version: %s
-      package: {registryType: oci}
-%s    access: {server: {}}
-`, catalog.Name, catalog.Registry, catalog.Version, test.app)), "holon.yaml")
-			if err != nil {
-				t.Fatal(err)
+	catalog := descriptorRegistry(t, document)
+	manifest, err := resolveManifestGraph(t.Context(), manifestSpec{
+		access: &protocol.AppAccess{Server: &protocol.AccessRule{}}, Apps: []manifestApp{{Name: "echo", registry: &catalog}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant := protocol.UploadGrant{Registry: host, Grant: "grant-secret", Repositories: map[string]string{"echo": "holon/upload/echo"}}
+	shipped, err := shipApps(t.Context(), manifest, &imageUpload{grant: grant, client: server.Client()}, buildOptions{
+		HTTPClient: server.Client(),
+		manager:    &Client{client: &apiClient{baseURL: "https://holon.example"}},
+		Env:        []string{"DOCKER_CONFIG=" + t.TempDir()},
+	})
+	apps := shipped.declarations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	repository, err := imageRepository(host+"/holon/upload/echo", grant.Grant, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	descriptor, err := repository.Resolve(t.Context(), apps[0].Image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	image := "holon-bridge-contract:" + descriptor.Digest.Encoded()
+	loadDockerImage(t, repository, descriptor, image)
+	runArgs := []string{
+		"run", "--platform", "linux/" + runtime.GOARCH, "--detach", "--read-only", "--user", "10001:10001", "--cap-drop", "ALL",
+		"--security-opt", "no-new-privileges", "--tmpfs", "/tmp:rw,nosuid,nodev,size=16m", "-p", "127.0.0.1::3000",
+	}
+	if !apps[0].Env["PROJECT"].IsRequired || !apps[0].Env["TOKEN"].IsRequired || !apps[0].Env["TOKEN"].IsSecret {
+		t.Fatalf("declared env = %+v", apps[0].Env)
+	}
+	configured := map[string]string{"PROJECT": "two words; $(no-shell)", "TOKEN": "runtime-secret", "EMPTY": ""}
+	for name := range apps[0].Env {
+		if value, ok := configured[name]; ok {
+			runArgs = append(runArgs, "--env", name+"="+value)
+		}
+	}
+	runArgs = append(runArgs, image)
+	for _, arg := range apps[0].Args {
+		if expanded, complete := protocol.Expand(arg, func(name string) (string, bool) {
+			if _, declared := apps[0].Env[name]; !declared {
+				return "", false
 			}
-			manifest, err = resolveManifestGraph(t.Context(), manifest)
-			if err != nil {
-				t.Fatal(err)
-			}
-			grant := protocol.UploadGrant{Registry: host, Grant: "grant-secret", Repositories: map[string]string{"echo": "holon/upload/echo"}}
-			shipped, err := shipApps(t.Context(), manifest, &imageUpload{grant: grant, client: server.Client()}, buildOptions{
-				HTTPClient: server.Client(),
-				manager:    &Client{client: &apiClient{baseURL: "https://holon.example"}},
-				Env:        []string{"DOCKER_CONFIG=" + t.TempDir()},
-			})
-			apps := shipped.declarations()
-			if err != nil {
-				t.Fatal(err)
-			}
-			repository, err := imageRepository(host+"/holon/upload/echo", grant.Grant, server.Client())
-			if err != nil {
-				t.Fatal(err)
-			}
-			descriptor, err := repository.Resolve(t.Context(), apps[0].Image)
-			if err != nil {
-				t.Fatal(err)
-			}
-			image := "holon-bridge-contract:" + descriptor.Digest.Encoded()
-			loadDockerImage(t, repository, descriptor, image)
-			runArgs := []string{
-				"run", "--platform", "linux/" + runtime.GOARCH, "--detach", "--read-only", "--user", "10001:10001", "--cap-drop", "ALL",
-				"--security-opt", "no-new-privileges", "--tmpfs", "/tmp:rw,nosuid,nodev,size=16m", "-p", "127.0.0.1::3000",
-			}
-			configured := map[string]string{}
-			for name, input := range apps[0].Env {
-				if input.Value != nil {
-					configured[name] = *input.Value
-				} else if name == "TOKEN" {
-					configured[name] = "runtime-secret"
-				}
-			}
-			for name, value := range configured {
-				runArgs = append(runArgs, "--env", name+"="+value)
-			}
-			runArgs = append(runArgs, image)
-			for _, arg := range apps[0].Args {
-				if expanded, complete := protocol.Expand(arg, func(name string) (string, bool) {
-					value, present := configured[name]
-					return value, present
-				}); complete {
-					runArgs = append(runArgs, expanded)
-				}
-			}
-			container := dockerTest(t, runArgs...)
-			t.Cleanup(func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				defer cancel()
-				if t.Failed() {
-					logs, _ := exec.CommandContext(ctx, "docker", "logs", container).CombinedOutput()
-					t.Log(string(logs))
-				}
-				_ = exec.CommandContext(ctx, "docker", "rm", "--force", container).Run()
-			})
-			address := dockerTest(t, "port", container, "3000/tcp")
-			endpoint := "http://" + address + "/mcp"
-			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-			defer cancel()
-			var session *mcp.ClientSession
-			for {
-				client := mcp.NewClient(&mcp.Implementation{Name: "contract", Version: "1"}, nil)
-				session, err = client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: endpoint}, nil)
-				if err == nil {
-					break
-				}
-				select {
-				case <-ctx.Done():
-					t.Fatalf("not ready: %v", err)
-				case <-time.After(100 * time.Millisecond):
-				}
-			}
-			defer session.Close()
+			value, present := configured[name]
+			return value, present
+		}); complete {
+			runArgs = append(runArgs, expanded)
+		}
+	}
+	container := dockerTest(t, runArgs...)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if t.Failed() {
+			logs, _ := exec.CommandContext(ctx, "docker", "logs", container).CombinedOutput()
+			t.Log(string(logs))
+		}
+		_ = exec.CommandContext(ctx, "docker", "rm", "--force", container).Run()
+	})
+	address := dockerTest(t, "port", container, "3000/tcp")
+	endpoint := "http://" + address + "/mcp"
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	var session *mcp.ClientSession
+	for {
+		client := mcp.NewClient(&mcp.Implementation{Name: "contract", Version: "1"}, nil)
+		session, err = client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: endpoint}, nil)
+		if err == nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("not ready: %v", err)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	defer session.Close()
 
-			result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "echo", Arguments: map[string]any{"value": "hello"}})
-			if err != nil || result.IsError {
-				t.Fatalf("echo: %#v %v", result, err)
-			}
-			if diff := cmp.Diff(map[string]any{
-				"value": "hello", "injected": test.injected, "token": test.token, "arguments": test.arguments,
-			}, result.StructuredContent); diff != "" {
-				t.Fatalf("session configuration (-want +got):\n%s", diff)
-			}
-		})
+	result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "echo", Arguments: map[string]any{"value": "hello"}})
+	if err != nil || result.IsError {
+		t.Fatalf("echo: %#v %v", result, err)
+	}
+	if diff := cmp.Diff(map[string]any{
+		"value": "hello", "token": "runtime-secret",
+		"arguments": []any{"--project=two words; $(no-shell)", "--token=runtime-secret", "--empty=", "fixed"},
+	}, result.StructuredContent); diff != "" {
+		t.Fatalf("session configuration (-want +got):\n%s", diff)
 	}
 }
 
