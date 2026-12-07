@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -118,39 +119,31 @@ func TestDescriptorInstallAndSourceReplacement(t *testing.T) {
 	}
 }
 
-func TestRequirementSource(t *testing.T) {
-	for _, test := range []struct {
-		name       string
-		production map[string]protocol.App
-		want       map[string][]string
-	}{
-		{name: "the source a requirement names is added", want: map[string][]string{"alpha": nil, "beta": {"zeta"}, "zeta": nil}},
-		{name: "an app production runs is left as it is", production: map[string]protocol.App{"zeta": {Name: "zeta"}}, want: map[string][]string{"alpha": nil, "beta": {"zeta"}}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			root := t.TempDir()
-			for name, requirement := range map[string]any{"alpha": map[string]string{"url": "https://zeta.example/mcp"}, "beta": map[string]bool{"mayAct": true}} {
-				document := descriptorDocument(name)
-				document["_meta"] = map[string]any{mcpregistry.PublisherMetadata: map[string]any{
-					"sh.holon": map[string]any{"requires": map[string]any{"zeta": requirement}},
-				}}
-				writeDescriptor(t, filepath.Join(root, name, "server.json"), document)
-			}
-			resolved, err := resolveManifestGraph(t.Context(), manifestSpec{
-				access: &protocol.AppAccess{Server: &protocol.AccessRule{}}, deployed: test.production,
-				Apps: []manifestApp{{Name: "beta", Path: filepath.Join(root, "beta")}, {Name: "alpha", Path: filepath.Join(root, "alpha")}},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			mayAct := map[string][]string{}
-			for _, app := range resolved.Apps {
-				mayAct[app.Name] = app.resolved.MayAct
-			}
-			if diff := cmp.Diff(test.want, mayAct); diff != "" {
-				t.Fatalf("resolved apps and who may act for them (-want +got):\n%s", diff)
-			}
-		})
+func TestRequirementsNeverAddApps(t *testing.T) {
+	root := t.TempDir()
+	for name, requirement := range map[string]any{"alpha": map[string]string{"url": "https://zeta.example/mcp"}, "beta": map[string]bool{"mayAct": true}} {
+		document := descriptorDocument(name)
+		document["_meta"] = map[string]any{mcpregistry.PublisherMetadata: map[string]any{
+			"sh.holon": map[string]any{"requires": map[string]any{"zeta": requirement}},
+		}}
+		writeDescriptor(t, filepath.Join(root, name, "server.json"), document)
+	}
+	resolved, err := resolveManifestGraph(t.Context(), manifestSpec{
+		access: &protocol.AppAccess{Server: &protocol.AccessRule{}},
+		Apps:   []manifestApp{{Name: "beta", Path: filepath.Join(root, "beta")}, {Name: "alpha", Path: filepath.Join(root, "alpha")}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mayAct := map[string][]string{}
+	for _, app := range resolved.Apps {
+		mayAct[app.Name] = app.resolved.MayAct
+	}
+	if diff := cmp.Diff(map[string][]string{"alpha": nil, "beta": {"zeta"}}, mayAct); diff != "" {
+		t.Fatalf("resolved apps and who may act for them (-want +got):\n%s", diff)
+	}
+	if installed := resolved.installed(); !slices.Equal(installed, []string{"zeta"}) {
+		t.Fatalf("apps left to the installation = %v", installed)
 	}
 }
 

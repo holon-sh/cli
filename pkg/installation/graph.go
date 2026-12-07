@@ -28,28 +28,19 @@ func resolveManifestGraph(ctx context.Context, manifest manifestSpec, apps ...st
 	}
 	resolved := manifest
 	resolved.Apps = nil
-	resolvedFromRequirement := make(map[string]bool, len(apps))
-	requirements := map[string]mcpregistry.Requirement{}
+	done, required := make(map[string]bool, len(apps)), map[string]bool{}
 	for len(apps) > 0 {
 		name := apps[0]
 		apps = apps[1:]
-		if _, done := resolvedFromRequirement[name]; done {
+		if done[name] {
 			continue
 		}
 		app, err := lookup.app(name)
-		fromRequirement := err != nil
-		if fromRequirement {
-			source, required := requirements[name]
-			if !required {
-				return manifestSpec{}, err
-			}
-			if _, runs := manifest.deployed[name]; runs || source == (mcpregistry.Requirement{}) {
+		if err != nil {
+			if required[name] {
 				continue
 			}
-			app, err = manifestApp{Name: name, remote: source.URL}, nil
-			if source.URL == "" {
-				app.registry = &source.RegistryRef
-			}
+			return manifestSpec{}, err
 		}
 		access := cmp.Or(app.Access, manifest.access, manifest.deployed[name].Access)
 		if access == nil {
@@ -78,29 +69,18 @@ func resolveManifestGraph(ctx context.Context, manifest manifestSpec, apps ...st
 		}
 		if descriptor := app.resolved.descriptor; descriptor != nil {
 			descriptor.Declare(&app.resolved.BuildRuntime)
-			for name, source := range descriptor.Requires {
-				requirements[name] = cmp.Or(requirements[name], source)
-			}
 		}
 		if err := cmp.Or(resolveApp(&app), app.resolved.Egress.Validate(app.resolved.Env)); err != nil {
 			return manifestSpec{}, fmt.Errorf("%s: %w", name, err)
 		}
 		resolved.Apps = append(resolved.Apps, app)
-		resolvedFromRequirement[name] = fromRequirement
+		done[name] = true
+		for _, name := range app.resolved.Requires {
+			required[name] = true
+		}
 		apps = append(apps, app.resolved.Requires...)
 	}
 	slices.SortFunc(resolved.Apps, func(a, b manifestApp) int { return strings.Compare(a.Name, b.Name) })
-	for _, app := range resolved.Apps {
-		for _, name := range app.resolved.Requires {
-			if !resolvedFromRequirement[name] {
-				continue
-			}
-			source := app.resolved.descriptor.Requires[name]
-			if source != (mcpregistry.Requirement{}) && source != requirements[name] {
-				return manifestSpec{}, fmt.Errorf("apps name different sources for %s; add it to the installation", name)
-			}
-		}
-	}
 	declared := resolved.declarations()
 	if err := protocol.ValidateAppMounts(declared); err != nil {
 		return manifestSpec{}, err
