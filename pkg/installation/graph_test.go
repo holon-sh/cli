@@ -182,21 +182,33 @@ func TestDescriptorMetadata(t *testing.T) {
 }
 
 func TestManifestRegistries(t *testing.T) {
+	const acme = "https://registry.acme.example"
 	for _, test := range []struct {
 		name, field string
+		source      bool
 		want        []string
 	}{
 		{name: "named registries", field: "\n  registries: [" + protocol.MCPRegistryOrigin + "]", want: []string{protocol.MCPRegistryOrigin}},
 		{name: "no registry", field: "\n  registries: []", want: []string{}},
 		{name: "registries left out"},
+		{name: "APP=SOURCE keeps the production app's registries", source: true, want: []string{acme}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()
-			testfiles.Write(t, dir, map[string]string{manifestFileName: "apps:\n- name: alpha\n  path: .\n  access: {server: {}}" + test.field + "\n"})
-			parsed, err := resolveManifestFile(filepath.Join(dir, manifestFileName))
+			var parsed manifestSpec
+			var err error
+			if test.source {
+				_, err = parsed.selectApps([]string{"alpha=" + dir})
+			} else {
+				testfiles.Write(t, dir, map[string]string{manifestFileName: "apps:\n- name: alpha\n  path: .\n  access: {server: {}}" + test.field + "\n"})
+				parsed, err = resolveManifestFile(filepath.Join(dir, manifestFileName))
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
+			parsed.deployed = map[string]protocol.App{"alpha": {
+				Name: "alpha", Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}, Registries: []string{acme},
+			}}
 			resolved, err := resolveManifestGraph(t.Context(), parsed)
 			if err != nil {
 				t.Fatal(err)
