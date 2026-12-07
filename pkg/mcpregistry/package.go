@@ -15,18 +15,19 @@ import (
 	"github.com/holon-sh/protocol"
 )
 
-// SelectPackage returns the one OCI, npm or PyPI package in d that matches registryType,
-// or any supported package when registryType is empty.
-func SelectPackage(d *Descriptor, registryType string) (Package, error) {
+// SelectPackage returns the one OCI, npm or PyPI package in d that matches selection,
+// whose empty fields match any package.
+func SelectPackage(d *Descriptor, selection protocol.PackageSelection) (Package, error) {
 	var match *Package
 	for i := range d.Packages {
 		pkg := &d.Packages[i]
 		if !slices.Contains([]string{"oci", "npm", "pypi"}, pkg.RegistryType) ||
-			registryType != "" && registryType != pkg.RegistryType {
+			selection.RegistryType != "" && selection.RegistryType != pkg.RegistryType ||
+			selection.Identifier != "" && selection.Identifier != pkg.Identifier {
 			continue
 		}
 		if match != nil {
-			return Package{}, errors.New("ambiguous package: the server publishes more than one OCI, npm or PyPI package")
+			return Package{}, errors.New("ambiguous package: the server publishes more than one matching OCI, npm or PyPI package")
 		}
 		match = pkg
 	}

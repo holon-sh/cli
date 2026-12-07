@@ -121,7 +121,7 @@ func resolveApp(app *manifestApp) error {
 			registryType = ""
 		}
 		var err error
-		if pkg, err = mcpregistry.SelectPackage(d, registryType); err != nil {
+		if pkg, err = mcpregistry.SelectPackage(d, protocol.PackageSelection{RegistryType: registryType}); err != nil {
 			return err
 		}
 		if port, err = pkg.Port(); err != nil {

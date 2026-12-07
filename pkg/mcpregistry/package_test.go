@@ -13,6 +13,30 @@ import (
 	"github.com/holon-sh/protocol"
 )
 
+func TestSelectPackage(t *testing.T) {
+	ociA := Package{RegistryType: "oci", Identifier: "ghcr.io/acme/a:1.0.0"}
+	ociB := Package{RegistryType: "oci", Identifier: "ghcr.io/acme/b:1.0.0"}
+	npm := Package{RegistryType: "npm", Identifier: "@acme/a"}
+	nuget := Package{RegistryType: "nuget", Identifier: "Acme.A"}
+	for _, test := range []struct {
+		name      string
+		packages  []Package
+		selection protocol.PackageSelection
+		want      string
+	}{
+		{name: "registry type", packages: []Package{ociA, npm}, selection: protocol.PackageSelection{RegistryType: "npm"}, want: npm.Identifier},
+		{name: "identifier", packages: []Package{ociA, ociB}, selection: protocol.PackageSelection{RegistryType: "oci", Identifier: ociB.Identifier}, want: ociB.Identifier},
+		{name: "only OCI, npm and PyPI", packages: []Package{nuget}, selection: protocol.PackageSelection{RegistryType: "nuget"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := SelectPackage(&Descriptor{Packages: test.packages}, test.selection)
+			if got.Identifier != test.want || (err == nil) != (test.want != "") {
+				t.Fatalf("SelectPackage = %q, %v; want %q", got.Identifier, err, test.want)
+			}
+		})
+	}
+}
+
 func TestPackageTemplates(t *testing.T) {
 	var pkg Package
 	err := json.Unmarshal([]byte(`{"registryType":"oci","transport":{"type":"streamable-http","url":"http://{HOST}:{--port}/mcp"},
