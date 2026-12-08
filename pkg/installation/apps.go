@@ -328,6 +328,7 @@ func accessRule(rule protocol.AccessRule) string {
 
 func remoteHost(remote protocol.Remote) string {
 	host, _, _ := strings.Cut(strings.TrimPrefix(remote.URL, "https://"), "/")
+	host, _, _ = strings.Cut(host, "?")
 	return host
 }
 
