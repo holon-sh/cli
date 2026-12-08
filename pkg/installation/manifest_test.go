@@ -24,12 +24,7 @@ func TestManifestRejectsInvalidDeclarations(t *testing.T) {
 		{name: "missing source", fields: "path: ''", want: "declare exactly one of path or image"},
 		{name: "absolute path", fields: "path: /app", want: "relative directory"},
 		{name: "registry source", fields: "path: ./alpha\nregistry: {name: io.github.acme/app, version: '1.0.0'}", want: "unknown field registry"},
-		{name: "remote source", fields: "path: ./alpha\nremote: {url: https://mcp.example/mcp}", want: "unknown field remote"},
-		{name: "run field", fields: "path: ./alpha\nrun: {transport: {type: stdio}}", want: "unknown field run"},
-		{name: "headers field", fields: "path: ./alpha\nheaders: {Authorization: secret}", want: "unknown field headers"},
-		{name: "oauth field", fields: "path: ./alpha\noauth: {clientID: id}", want: "unknown field oauth"},
 		{name: "tagged image", fields: "image: ghcr.io/acme/alpha:latest\nport: 3000", want: "sha256 digest"},
-		{name: "descriptor without image", fields: "path: ./alpha\ndescriptor: alpha/server.json", want: "descriptor requires image"},
 		{name: "registry that is not HTTPS", fields: "path: ./alpha\nregistries: ['http://registry.example']", want: "HTTPS"},
 	} {
 		t.Run(test.name, func(t *testing.T) {

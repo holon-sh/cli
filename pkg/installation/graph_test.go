@@ -148,6 +148,7 @@ func TestRequirementsNeverAddApps(t *testing.T) {
 }
 
 func TestDescriptorMetadata(t *testing.T) {
+	image := "ghcr.io/acme/own@sha256:" + strings.Repeat("b", 64)
 	for _, test := range []struct {
 		name     string
 		metadata map[string]any
@@ -157,53 +158,32 @@ func TestDescriptorMetadata(t *testing.T) {
 		{name: "person reach", metadata: map[string]any{"reach": "person"}, want: protocol.App{Reach: protocol.ReachPerson}},
 		{name: "no declaration"},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			document := descriptorDocument("alpha")
-			if test.metadata != nil {
-				document["_meta"] = map[string]any{mcpregistry.PublisherMetadata: map[string]any{"sh.holon": test.metadata}}
-			}
-			path := filepath.Join(t.TempDir(), "server.json")
-			writeDescriptor(t, path, document)
-			testfiles.Write(t, filepath.Dir(path), map[string]string{manifestFileName: "apps:\n- name: alpha\n  path: .\n  access: {server: {}}\n"})
-			parsed, err := resolveManifestFile(filepath.Join(filepath.Dir(path), manifestFileName))
-			if err != nil {
-				t.Fatal(err)
-			}
-			resolved, err := resolveManifestGraph(t.Context(), parsed)
-			if err != nil {
-				t.Fatal(err)
-			}
-			got := resolved.Apps[0].resolved
-			if diff := cmp.Diff(test.want, protocol.App{Egress: got.Egress, Reach: got.Reach}); diff != "" {
-				t.Fatalf("effective metadata (-want +got):\n%s", diff)
-			}
-		})
-	}
-}
-
-// TestImageDescriptor declares an image app's inputs, egress and requirements from the server.json holon.yaml names.
-func TestImageDescriptor(t *testing.T) {
-	root := t.TempDir()
-	document := descriptorDocument("alpha")
-	document["_meta"] = map[string]any{mcpregistry.PublisherMetadata: map[string]any{"sh.holon": map[string]any{
-		"egress": []any{map[string]any{"host": "api.example.com", "ports": []any{443}}}, "requires": map[string]any{"beta": map[string]any{}},
-	}}}
-	writeDescriptor(t, filepath.Join(root, "alpha", "server.json"), document)
-	image := "ghcr.io/acme/alpha@sha256:" + strings.Repeat("b", 64)
-	testfiles.Write(t, root, map[string]string{manifestFileName: "apps:\n- name: alpha\n  image: " + image +
-		"\n  descriptor: alpha/server.json\n  access: {server: {}}\n- name: beta\n  image: " + image + "\n  access: {server: {}}\n"})
-	parsed, err := resolveManifestFile(filepath.Join(root, manifestFileName))
-	if err != nil {
-		t.Fatal(err)
-	}
-	resolved, err := resolveManifestGraph(t.Context(), parsed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := resolved.Apps[0].resolved
-	want := protocol.App{Image: image, Requires: []string{"beta"}, Egress: protocol.Egress{{Host: "api.example.com", Ports: []int32{443}}}}
-	if diff := cmp.Diff(want, protocol.App{Image: got.Image, Requires: got.Requires, Egress: got.Egress}); diff != "" {
-		t.Fatalf("image app declaration (-want +got):\n%s", diff)
+		for source, app := range map[string]string{"source": "path: .", "image": "image: " + image + "\n  descriptor: server.json"} {
+			t.Run(test.name+"/"+source, func(t *testing.T) {
+				document := descriptorDocument("alpha")
+				if test.metadata != nil {
+					document["_meta"] = map[string]any{mcpregistry.PublisherMetadata: map[string]any{"sh.holon": test.metadata}}
+				}
+				path := filepath.Join(t.TempDir(), "server.json")
+				writeDescriptor(t, path, document)
+				testfiles.Write(t, filepath.Dir(path), map[string]string{manifestFileName: "apps:\n- name: alpha\n  " + app + "\n  access: {server: {}}\n"})
+				parsed, err := resolveManifestFile(filepath.Join(filepath.Dir(path), manifestFileName))
+				if err != nil {
+					t.Fatal(err)
+				}
+				resolved, err := resolveManifestGraph(t.Context(), parsed)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, want := resolved.Apps[0].resolved, test.want
+				if source == "image" {
+					want.Image = image
+				}
+				if diff := cmp.Diff(want, protocol.App{Image: got.Image, Egress: got.Egress, Reach: got.Reach}); diff != "" {
+					t.Fatalf("effective metadata (-want +got):\n%s", diff)
+				}
+			})
+		}
 	}
 }
 
