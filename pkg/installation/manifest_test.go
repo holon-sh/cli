@@ -30,6 +30,8 @@ func TestManifestRejectsInvalidDeclarations(t *testing.T) {
 		{name: "oauth field", fields: "path: ./alpha\noauth: {clientID: id}", want: "unknown field oauth"},
 		{name: "tagged image", fields: "image: ghcr.io/acme/alpha:latest\nport: 3000", want: "sha256 digest"},
 		{name: "registry that is not HTTPS", fields: "path: ./alpha\nregistries: ['http://registry.example']", want: "HTTPS"},
+		{name: "env without image", fields: "path: ./alpha\nenv: {API_KEY: {secret: API_KEY}}", want: "env requires image"},
+		{name: "env secret named for another variable", fields: "image: ghcr.io/acme/alpha@sha256:" + strings.Repeat("a", 64) + "\nenv: {API_KEY: {secret: TOKEN}}", want: "env.API_KEY secret must be API_KEY"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			manifest := "apps:\n  - name: alpha\n    access: {server: {}}\n    " +

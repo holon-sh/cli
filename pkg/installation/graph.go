@@ -118,7 +118,7 @@ func resolveApp(app *manifestApp) error {
 		return app.resolved.Remote.Validate(nil)
 	}
 	d := app.resolved.descriptor
-	pkg, port := mcpregistry.Package{}, 0
+	pkg, port := mcpregistry.Package{Environment: app.environment()}, 0
 	if d != nil && (len(d.Packages) != 0 || app.registry != nil) {
 		registryType := "oci"
 		if app.registry != nil {
@@ -154,6 +154,19 @@ func resolveApp(app *manifestApp) error {
 	app.resolved.Env, app.resolved.EnvTemplates, app.resolved.Args = declared.Env, declared.EnvTemplates, declared.Args
 	app.resolved.Port = int32(cmp.Or(port, ptr.Deref(app.Port, 0), 3000))
 	return nil
+}
+
+// environment declares an image app's env as package environment variables: a
+// literal sets the variable, and a secret is a required input of the same name.
+func (a manifestApp) environment() []mcpregistry.DescriptorInput {
+	inputs := make([]mcpregistry.DescriptorInput, 0, len(a.Env))
+	for name, value := range a.Env {
+		secret := value.Secret != ""
+		inputs = append(inputs, mcpregistry.DescriptorInput{
+			Name: name, InputFields: mcpregistry.InputFields{Value: value.Value, IsSecret: secret, IsRequired: secret},
+		})
+	}
+	return inputs
 }
 
 func (p manifestSpec) declarations() []protocol.App {

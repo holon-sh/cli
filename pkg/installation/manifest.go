@@ -57,6 +57,8 @@ type manifestApp struct {
 
 	Port *int `description:"HTTP port for image apps only; defaults to 3000." json:"port,omitempty" maximum:"65535" minimum:"1"`
 
+	Env map[string]mcpregistry.Value `description:"Environment variables for image apps only: literals, or secrets named for the variable (API_KEY: {secret: API_KEY})." json:"env,omitempty"`
+
 	Path      string                       `description:"Relative source directory."                                              json:"path,omitempty"`
 	Arguments map[string]mcpregistry.Value `description:"Argument literals, or secrets named for the input (--api-key: API_KEY)." json:"arguments,omitempty"`
 	registry  *protocol.RegistryRef
@@ -87,6 +89,14 @@ func parseManifest(data []byte, file string) (manifestSpec, error) {
 		a := &p.Apps[i]
 		if a.Port != nil && a.Image == "" {
 			errs = append(errs, label+".port requires image")
+		}
+		if len(a.Env) != 0 && a.Image == "" {
+			errs = append(errs, label+".env requires image")
+		}
+		for name, value := range a.Env {
+			if value.Secret != "" && value.Secret != name {
+				errs = append(errs, fmt.Sprintf("%s.env.%s secret must be %s", label, name, name))
+			}
 		}
 		if err := protocol.ValidateAccess(a.Access); err != nil {
 			errs = append(errs, label+": "+err.Error())
