@@ -53,6 +53,7 @@ func resolveManifestGraph(ctx context.Context, manifest manifestSpec, apps ...st
 		app.resolved = resolvedApp{App: protocol.App{
 			Name: app.Name, Mount: app.Mount, Image: app.Image, Access: access, Registries: registries,
 		}}
+		descriptorPath := app.Descriptor
 		if app.Path != "" {
 			info, statErr := os.Stat(app.Path)
 			if statErr != nil {
@@ -61,16 +62,14 @@ func resolveManifestGraph(ctx context.Context, manifest manifestSpec, apps ...st
 			if !info.IsDir() {
 				return manifestSpec{}, fmt.Errorf("%s path must be a directory", app.Name)
 			}
-			app.resolved.descriptor, err = readServerDescriptor(filepath.Join(app.Path, "server.json"))
-			if errors.Is(err, os.ErrNotExist) {
-				err = nil
-			}
-		} else if app.Descriptor != "" {
-			app.resolved.descriptor, err = readServerDescriptor(app.Descriptor)
+			descriptorPath = filepath.Join(app.Path, "server.json")
+		}
+		if descriptorPath != "" {
+			app.resolved.descriptor, err = readServerDescriptor(descriptorPath)
 		} else if app.registry != nil {
 			app.resolved.descriptor, err = mcpregistry.Fetch(ctx, nil, *app.registry)
 		}
-		if err != nil {
+		if err != nil && (app.Path == "" || !errors.Is(err, os.ErrNotExist)) {
 			return manifestSpec{}, fmt.Errorf("%s descriptor: %w", app.Name, err)
 		}
 		if descriptor := app.resolved.descriptor; descriptor != nil {
