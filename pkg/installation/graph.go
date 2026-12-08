@@ -65,6 +65,8 @@ func resolveManifestGraph(ctx context.Context, manifest manifestSpec, apps ...st
 			if errors.Is(err, os.ErrNotExist) {
 				err = nil
 			}
+		} else if app.Descriptor != "" {
+			app.resolved.descriptor, err = readServerDescriptor(app.Descriptor)
 		} else if app.registry != nil {
 			app.resolved.descriptor, err = mcpregistry.Fetch(ctx, nil, *app.registry)
 		}
@@ -152,7 +154,7 @@ func resolveApp(app *manifestApp) error {
 		}
 	}
 	app.resolved.Env, app.resolved.EnvTemplates, app.resolved.Args = declared.Env, declared.EnvTemplates, declared.Args
-	app.resolved.Port = int32(cmp.Or(port, ptr.Deref(app.Port, 0), 3000))
+	app.resolved.Port = int32(cmp.Or(ptr.Deref(app.Port, 0), port, 3000))
 	return nil
 }
 
