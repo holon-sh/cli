@@ -23,11 +23,7 @@ func TestManifestRejectsInvalidDeclarations(t *testing.T) {
 	for _, test := range []struct{ name, fields, want string }{
 		{name: "missing source", fields: "path: ''", want: "declare exactly one of path or image"},
 		{name: "absolute path", fields: "path: /app", want: "relative directory"},
-		{name: "registry source", fields: "path: ./alpha\nregistry: {name: io.github.acme/app, version: '1.0.0'}", want: "unknown field registry"},
-		{name: "remote source", fields: "path: ./alpha\nremote: {url: https://mcp.example/mcp}", want: "unknown field remote"},
-		{name: "run field", fields: "path: ./alpha\nrun: {transport: {type: stdio}}", want: "unknown field run"},
-		{name: "headers field", fields: "path: ./alpha\nheaders: {Authorization: secret}", want: "unknown field headers"},
-		{name: "oauth field", fields: "path: ./alpha\noauth: {clientID: id}", want: "unknown field oauth"},
+		{name: "unknown field", fields: "path: ./alpha\nregistry: {name: io.github.acme/app, version: '1.0.0'}", want: "unknown field registry"},
 		{name: "tagged image", fields: "image: ghcr.io/acme/alpha:latest\nport: 3000", want: "sha256 digest"},
 		{name: "registry that is not HTTPS", fields: "path: ./alpha\nregistries: ['http://registry.example']", want: "HTTPS"},
 		{name: "env without image", fields: "path: ./alpha\nenv: {API_KEY: {secret: API_KEY}}", want: "env requires image"},

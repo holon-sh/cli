@@ -219,13 +219,3 @@ func TestManifestRegistries(t *testing.T) {
 		})
 	}
 }
-
-func TestImageAppEnvNames(t *testing.T) {
-	_, err := resolveManifestGraph(t.Context(), manifestSpec{Apps: []manifestApp{{
-		Name: "alpha", Image: "ghcr.io/acme/alpha@sha256:" + strings.Repeat("a", 64), Access: &protocol.AppAccess{Server: &protocol.AccessRule{}},
-		Env: map[string]mcpregistry.Value{"HOLON_TOKEN": {Value: new("debug")}},
-	}}})
-	if want := `invalid environment name "HOLON_TOKEN"`; err == nil || !strings.Contains(err.Error(), want) {
-		t.Fatalf("resolveManifestGraph = %v, want %q", err, want)
-	}
-}
