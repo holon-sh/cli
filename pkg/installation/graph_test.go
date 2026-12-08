@@ -220,39 +220,12 @@ func TestManifestRegistries(t *testing.T) {
 	}
 }
 
-func TestImageAppEnv(t *testing.T) {
-	for _, test := range []struct {
-		name, env string
-		want      map[string]protocol.Input
-		err       string
-	}{
-		{
-			name: "literal and secret", env: "API_KEY: {secret: API_KEY}\n    LOG_LEVEL: debug",
-			want: map[string]protocol.Input{"API_KEY": {IsSecret: true, IsRequired: true}, "LOG_LEVEL": {Value: new("debug")}},
-		},
-		{name: "reserved name", env: "HOLON_TOKEN: debug", err: `invalid environment name "HOLON_TOKEN"`},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			dir := t.TempDir()
-			testfiles.Write(t, dir, map[string]string{manifestFileName: "apps:\n- name: alpha\n  image: ghcr.io/acme/alpha@sha256:" + strings.Repeat("a", 64) +
-				"\n  access: {server: {}}\n  env:\n    " + test.env + "\n"})
-			parsed, err := resolveManifestFile(filepath.Join(dir, manifestFileName))
-			if err != nil {
-				t.Fatal(err)
-			}
-			resolved, err := resolveManifestGraph(t.Context(), parsed)
-			if test.err != "" {
-				if err == nil || !strings.Contains(err.Error(), test.err) {
-					t.Fatalf("resolveManifestGraph = %v, want %q", err, test.err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if diff := cmp.Diff(test.want, resolved.Apps[0].resolved.Env); diff != "" {
-				t.Fatalf("image app env (-want +got):\n%s", diff)
-			}
-		})
+func TestImageAppEnvNames(t *testing.T) {
+	_, err := resolveManifestGraph(t.Context(), manifestSpec{Apps: []manifestApp{{
+		Name: "alpha", Image: "ghcr.io/acme/alpha@sha256:" + strings.Repeat("a", 64), Access: &protocol.AppAccess{Server: &protocol.AccessRule{}},
+		Env: map[string]mcpregistry.Value{"HOLON_TOKEN": {Value: new("debug")}},
+	}}})
+	if want := `invalid environment name "HOLON_TOKEN"`; err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("resolveManifestGraph = %v, want %q", err, want)
 	}
 }

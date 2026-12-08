@@ -602,7 +602,6 @@ func TestRunDeployLifecycle(t *testing.T) {
 	if input := record.Runtime.Env["TOKEN"]; !input.IsSecret || !input.IsRequired {
 		t.Fatal("secret declaration was lost")
 	}
-	// The installation fills a declared secret from its stored value in the app's container.
 	deployedWorker := initial[slices.IndexFunc(initial, func(app protocol.App) bool { return app.Name == "worker" })]
 	if want := map[string]protocol.Input{"API_KEY": {IsSecret: true, IsRequired: true}, "LOG_LEVEL": {Value: new("debug")}}; !reflect.DeepEqual(deployedWorker.Env, want) {
 		t.Fatalf("deployed image app env = %+v, want %+v", deployedWorker.Env, want)
