@@ -181,6 +181,32 @@ func TestDescriptorMetadata(t *testing.T) {
 	}
 }
 
+// TestImageDescriptor declares an image app's inputs, egress and requirements from the server.json holon.yaml names.
+func TestImageDescriptor(t *testing.T) {
+	root := t.TempDir()
+	document := descriptorDocument("alpha")
+	document["_meta"] = map[string]any{mcpregistry.PublisherMetadata: map[string]any{"sh.holon": map[string]any{
+		"egress": []any{map[string]any{"host": "api.example.com", "ports": []any{443}}}, "requires": map[string]any{"beta": map[string]any{}},
+	}}}
+	writeDescriptor(t, filepath.Join(root, "alpha", "server.json"), document)
+	image := "ghcr.io/acme/alpha@sha256:" + strings.Repeat("b", 64)
+	testfiles.Write(t, root, map[string]string{manifestFileName: "apps:\n- name: alpha\n  image: " + image +
+		"\n  descriptor: alpha/server.json\n  access: {server: {}}\n- name: beta\n  image: " + image + "\n  access: {server: {}}\n"})
+	parsed, err := resolveManifestFile(filepath.Join(root, manifestFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := resolveManifestGraph(t.Context(), parsed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := resolved.Apps[0].resolved
+	want := protocol.App{Image: image, Requires: []string{"beta"}, Egress: protocol.Egress{{Host: "api.example.com", Ports: []int32{443}}}}
+	if diff := cmp.Diff(want, protocol.App{Image: got.Image, Requires: got.Requires, Egress: got.Egress}); diff != "" {
+		t.Fatalf("image app declaration (-want +got):\n%s", diff)
+	}
+}
+
 func TestManifestRegistries(t *testing.T) {
 	const acme = "https://registry.acme.example"
 	for _, test := range []struct {

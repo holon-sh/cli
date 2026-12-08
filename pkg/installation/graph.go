@@ -65,6 +65,8 @@ func resolveManifestGraph(ctx context.Context, manifest manifestSpec, apps ...st
 			if errors.Is(err, os.ErrNotExist) {
 				err = nil
 			}
+		} else if app.Descriptor != "" {
+			app.resolved.descriptor, err = readServerDescriptor(app.Descriptor)
 		} else if app.registry != nil {
 			app.resolved.descriptor, err = mcpregistry.Fetch(ctx, nil, *app.registry)
 		}

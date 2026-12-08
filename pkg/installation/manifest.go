@@ -57,6 +57,8 @@ type manifestApp struct {
 
 	Port *int `description:"HTTP port for image apps only; defaults to 3000." json:"port,omitempty" maximum:"65535" minimum:"1"`
 
+	Descriptor string `description:"Image apps only: relative path of the image's server.json, which declares its inputs, egress and the apps it requires." json:"descriptor,omitempty"`
+
 	Path      string                       `description:"Relative source directory."                                              json:"path,omitempty"`
 	Arguments map[string]mcpregistry.Value `description:"Argument literals, or secrets named for the input (--api-key: API_KEY)." json:"arguments,omitempty"`
 	registry  *protocol.RegistryRef
@@ -88,6 +90,9 @@ func parseManifest(data []byte, file string) (manifestSpec, error) {
 		if a.Port != nil && a.Image == "" {
 			errs = append(errs, label+".port requires image")
 		}
+		if a.Descriptor != "" && a.Image == "" {
+			errs = append(errs, label+".descriptor requires image")
+		}
 		if err := protocol.ValidateAccess(a.Access); err != nil {
 			errs = append(errs, label+": "+err.Error())
 		}
@@ -111,6 +116,11 @@ func parseManifest(data []byte, file string) (manifestSpec, error) {
 			errs = append(errs, label+".path must be a relative directory")
 		} else if a.Path != "" {
 			a.Path = filepath.Join(filepath.Dir(file), a.Path)
+		}
+		if filepath.IsAbs(a.Descriptor) {
+			errs = append(errs, label+".descriptor must be a relative path")
+		} else if a.Descriptor != "" {
+			a.Descriptor = filepath.Join(filepath.Dir(file), a.Descriptor)
 		}
 	}
 	if len(errs) > 0 {

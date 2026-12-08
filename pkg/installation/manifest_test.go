@@ -29,6 +29,7 @@ func TestManifestRejectsInvalidDeclarations(t *testing.T) {
 		{name: "headers field", fields: "path: ./alpha\nheaders: {Authorization: secret}", want: "unknown field headers"},
 		{name: "oauth field", fields: "path: ./alpha\noauth: {clientID: id}", want: "unknown field oauth"},
 		{name: "tagged image", fields: "image: ghcr.io/acme/alpha:latest\nport: 3000", want: "sha256 digest"},
+		{name: "descriptor without image", fields: "path: ./alpha\ndescriptor: alpha/server.json", want: "descriptor requires image"},
 		{name: "registry that is not HTTPS", fields: "path: ./alpha\nregistries: ['http://registry.example']", want: "HTTPS"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
