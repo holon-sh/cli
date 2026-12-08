@@ -64,6 +64,9 @@ func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), clk
 		changes: make(chan devChange), output: output, done: make(chan struct{}), clock: clk,
 	}
 	for _, app := range manifest.Apps {
+		if app.Descriptor != "" {
+			result.metadata.Insert(app.Descriptor)
+		}
 		if app.Path == "" {
 			continue
 		}
