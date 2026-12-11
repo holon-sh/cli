@@ -28,7 +28,7 @@ import (
 
 const (
 	script    = "https://holonlabs.ai/install.sh"
-	releases  = "https://api.github.com/repos/holon-sh/cli/releases?per_page=1"
+	latest    = "https://api.github.com/repos/holon-sh/cli/releases/latest"
 	downloads = "https://github.com/holon-sh/cli/releases/download"
 	interval  = time.Hour
 	maxBytes  = 256 << 20
@@ -43,19 +43,7 @@ func Command(version string) *cobra.Command {
 		if err != nil {
 			return err
 		}
-		newest, err := newestRelease(cmd.Context())
-		if err != nil {
-			return err
-		}
-		if newest == version {
-			_, err = fmt.Fprintf(cmd.OutOrStdout(), "holon %s is the newest release\n", version)
-			return err
-		}
-		if err := install(cmd.Context(), downloads, newest, path); err != nil {
-			return err
-		}
-		_, err = fmt.Fprintf(cmd.OutOrStdout(), "Updated holon %s to %s\n", version, newest)
-		return err
+		return update(cmd.Context(), cmd.OutOrStdout(), latest, downloads, version, path)
 	}}
 }
 
@@ -98,21 +86,34 @@ func installed() (string, error) {
 	return exe, nil
 }
 
-func newestRelease(ctx context.Context) (string, error) {
-	body, err := clientutil.Get(ctx, client, releases, maxBytes)
+func update(ctx context.Context, out io.Writer, latest, base, version, path string) error {
+	newest, err := newestRelease(ctx, latest)
+	if err != nil {
+		return err
+	}
+	if newest == version {
+		_, err = fmt.Fprintf(out, "holon %s is the newest release\n", version)
+		return err
+	}
+	if err := install(ctx, base, newest, path); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(out, "Updated holon %s to %s\n", version, newest)
+	return err
+}
+
+func newestRelease(ctx context.Context, latest string) (string, error) {
+	body, err := clientutil.Get(ctx, client, latest, maxBytes)
 	if err != nil {
 		return "", err
 	}
-	var list []struct {
+	var release struct {
 		TagName string `json:"tag_name"`
 	}
-	if err := json.Unmarshal(body, &list); err != nil {
-		return "", fmt.Errorf("%s: %w", releases, err)
+	if err := json.Unmarshal(body, &release); err != nil {
+		return "", fmt.Errorf("%s: %w", latest, err)
 	}
-	if len(list) == 0 {
-		return "", fmt.Errorf("%s lists no release", releases)
-	}
-	return strings.TrimPrefix(list[0].TagName, "v"), nil
+	return strings.TrimPrefix(release.TagName, "v"), nil
 }
 
 func install(ctx context.Context, base, version, path string) error {
