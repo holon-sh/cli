@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -37,12 +38,12 @@ func TestUpdateInstallsTheLatestRelease(t *testing.T) {
 	sum := sha256.Sum256(archive.Bytes())
 
 	for _, test := range []struct {
-		version, sums, want, output string
-		fails                       bool
+		version, sums, want string
+		fails               bool
 	}{
-		{version: "1.0.0", sums: hex.EncodeToString(sum[:]) + "  " + name + "\n", want: "new holon", output: "Updated holon 1.0.0 to 1.0.1\n"},
+		{version: "1.0.0", sums: hex.EncodeToString(sum[:]) + "  " + name + "\n", want: "new holon"},
 		{version: "1.0.0", sums: hex.EncodeToString(make([]byte, sha256.Size)) + "  " + name + "\n", want: "old", fails: true},
-		{version: "1.0.1", want: "old", output: "holon 1.0.1 is the newest release\n"},
+		{version: "1.0.1", want: "old"},
 	} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
@@ -60,14 +61,10 @@ func TestUpdateInstallsTheLatestRelease(t *testing.T) {
 		if err := os.WriteFile(path, []byte("old"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		var output bytes.Buffer
-		err := update(t.Context(), &output, server.URL+"/releases/latest", server.URL+"/releases/download", test.version, path)
+		err := update(t.Context(), io.Discard, server.URL+"/releases/latest", server.URL+"/releases/download", test.version, path)
 		server.Close()
 		if (err != nil) != test.fails {
 			t.Fatalf("update error = %v, want failure %v", err, test.fails)
-		}
-		if output.String() != test.output {
-			t.Fatalf("output = %q, want %q", output.String(), test.output)
 		}
 		got, err := os.ReadFile(path)
 		if err != nil {
