@@ -38,6 +38,7 @@ type Descriptor struct {
 	MayAct   []string               `json:"-"`
 	Egress   wire.Egress            `json:"-"`
 	Reach    wire.Reach             `json:"-"`
+	Bindable bool                   `json:"-"`
 }
 
 type HolonMetadata struct {
@@ -46,6 +47,8 @@ type HolonMetadata struct {
 	Egress wire.Egress `description:"Outbound TCP destinations: DNS names or IP addresses; {NAME} is a non-secret input." json:"egress,omitzero" nullable:"false"`
 
 	Reach wire.Reach `description:"How far the calls this server makes for a person go: without it, the apps it requires; person asks each person to let it act as them on any app they can use." enum:"person" json:"reach,omitempty"`
+
+	Bindable bool `description:"Whether Holon calls this server's bind tool for each app that requires it, gives that app the credentials bind answers as environment variables, and calls unbind once the app is gone." json:"bindable,omitempty"`
 }
 
 // Requirement is one sh.holon.requires entry: empty, a published name and version, or a URL.
@@ -105,7 +108,7 @@ func (d *Descriptor) StreamableRemote() string {
 }
 
 func (d *Descriptor) Declare(runtime *wire.BuildRuntime) {
-	runtime.Icons, runtime.Egress, runtime.MayAct, runtime.Reach = d.Icons, d.Egress, d.MayAct, d.Reach
+	runtime.Icons, runtime.Egress, runtime.MayAct, runtime.Reach, runtime.Bindable = d.Icons, d.Egress, d.MayAct, d.Reach, d.Bindable
 	runtime.Requires = slices.Sorted(maps.Keys(d.Requires))
 }
 
@@ -138,7 +141,7 @@ func parseDescriptor(data []byte, decode func([]byte, any) error) (*Descriptor, 
 		if holon.Reach != "" && holon.Reach != wire.ReachPerson {
 			return &descriptor, fmt.Errorf("sh.holon metadata: reach %q is not %q", holon.Reach, wire.ReachPerson)
 		}
-		descriptor.Requires, descriptor.Egress, descriptor.Reach = holon.Requires, holon.Egress, holon.Reach
+		descriptor.Requires, descriptor.Egress, descriptor.Reach, descriptor.Bindable = holon.Requires, holon.Egress, holon.Reach, holon.Bindable
 	}
 	for name, ref := range descriptor.Requires {
 		if !wire.ValidAppName(name) {

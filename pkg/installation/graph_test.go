@@ -156,6 +156,7 @@ func TestDescriptorMetadata(t *testing.T) {
 	}{
 		{name: "app deny all", metadata: map[string]any{"egress": []any{}}, want: protocol.App{Egress: protocol.Egress{}}},
 		{name: "person reach", metadata: map[string]any{"reach": "person"}, want: protocol.App{Reach: protocol.ReachPerson}},
+		{name: "bindable", metadata: map[string]any{"bindable": true}, want: protocol.App{Bindable: true}},
 		{name: "no declaration"},
 	} {
 		for source, app := range map[string]string{"source": "path: .", "image": "image: " + image + "\n  descriptor: server.json"} {
@@ -179,7 +180,7 @@ func TestDescriptorMetadata(t *testing.T) {
 				if source == "image" {
 					want.Image = image
 				}
-				if diff := cmp.Diff(want, protocol.App{Image: got.Image, Egress: got.Egress, Reach: got.Reach}); diff != "" {
+				if diff := cmp.Diff(want, protocol.App{Image: got.Image, Egress: got.Egress, Reach: got.Reach, Bindable: got.Bindable}); diff != "" {
 					t.Fatalf("effective metadata (-want +got):\n%s", diff)
 				}
 			})

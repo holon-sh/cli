@@ -93,6 +93,8 @@ github.com/holon-sh/protocol v0.0.1-dev.26.0.20261208232638-68599fe3582f h1:vx/k
 github.com/holon-sh/protocol v0.0.1-dev.26.0.20261208232638-68599fe3582f/go.mod h1:evk5shdLw43mGrC3s5hg1HLXc1CbieOYRccFy5NgRVI=
 github.com/holon-sh/protocol v0.0.1-dev.26.0.20261208233337-a18bed4bcff8 h1:tirTW3iCrjPnSznzR/NHRipu2V0nklM/442BZP72awM=
 github.com/holon-sh/protocol v0.0.1-dev.26.0.20261208233337-a18bed4bcff8/go.mod h1:evk5shdLw43mGrC3s5hg1HLXc1CbieOYRccFy5NgRVI=
+github.com/holon-sh/protocol v0.0.1-dev.26.0.20261215184730-a9f96fdb5f01 h1:r0XYLktD5DsJ42+JckCne1OIEYYgYeSfJ5vIXOqKP3U=
+github.com/holon-sh/protocol v0.0.1-dev.26.0.20261215184730-a9f96fdb5f01/go.mod h1:evk5shdLw43mGrC3s5hg1HLXc1CbieOYRccFy5NgRVI=
 github.com/holon-sh/sdk-go v0.0.1-dev.10 h1:NqG0AUsHsp/N//Vah69nERc9oZglrGw7qRSrDJRrPDk=
 github.com/holon-sh/sdk-go v0.0.1-dev.10/go.mod h1:hs4y5SZvMg67ebg9NCM8CGDJ+Do/FlXpf2GMQAEXl1A=
 github.com/iancoleman/orderedmap v0.3.0 h1:5cbR2grmZR/DiVt+VJopEhtVs9YGInGIxAoMJn+Ichc=
