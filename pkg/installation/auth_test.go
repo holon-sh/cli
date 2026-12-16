@@ -345,6 +345,15 @@ func TestMachineCredentials(t *testing.T) {
 		!strings.Contains(err.Error(), "requires an identity-enabled installation") {
 		t.Fatalf("machine authentication on anonymous installation: %v", err)
 	}
+	github := ClientConfig{
+		Env:        []string{"HOLON_ORIGIN=" + server.URL, "ACTIONS_ID_TOKEN_REQUEST_URL=https://github.example/token?v=1"},
+		HTTPClient: installationtest.OriginClient(server), ConfigDir: t.TempDir(),
+	}
+	if manager, err := NewClient(t.Context(), github); err != nil {
+		t.Fatalf("GitHub Actions token on anonymous installation: %v", err)
+	} else if token, err := manager.controlToken(t.Context()); token != "" || err != nil {
+		t.Fatalf("anonymous installation token = %q, %v", token, err)
+	}
 	if err := executeCommand(t.Context(), []string{"logout"}, nil, nil, machineTestConfig(t, server)); err == nil {
 		t.Fatalf("machine logout = %v", err)
 	}

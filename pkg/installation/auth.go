@@ -115,7 +115,7 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		return nil, err
 	}
 	manager.client.installationUID = manager.info.Installation.UID
-	if manager.machine != nil && manager.info.OAuth == nil {
+	if manager.machine != nil && manager.github == nil && manager.info.OAuth == nil {
 		return nil, errors.New("service-account authentication requires an identity-enabled installation")
 	}
 	return manager, nil
