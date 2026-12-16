@@ -41,6 +41,8 @@ jobs:
         run: |
           scripts/build-tooling
           git diff --exit-code pkg/tooling
+      - name: Test the preview Action
+        run: node --test preview/index.test.mjs
   test:
     strategy:
       fail-fast: false
