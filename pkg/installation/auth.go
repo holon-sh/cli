@@ -551,7 +551,7 @@ func (m *Client) machineToken(ctx context.Context, audience string) (*oauth2.Tok
 		credentials.EndpointParams.Set("client_assertion", assertion)
 	}
 	token, err := credentials.Token(m.oauthContext(ctx))
-	if _, refused := errors.AsType[*oauth2.RetrieveError](err); refused && m.github != nil {
+	if failure, ok := errors.AsType[*oauth2.RetrieveError](err); ok && failure.ErrorCode == "invalid_client" && m.github != nil {
 		return nil, m.githubRefused(assertion)
 	}
 	if err != nil {

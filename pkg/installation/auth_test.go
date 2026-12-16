@@ -353,7 +353,7 @@ func TestMachineCredentials(t *testing.T) {
 func TestGitHubActionsSignIn(t *testing.T) {
 	t.Parallel()
 	const trusted = "repo:acme/website:pull_request"
-	subject := trusted
+	subject, unavailable := trusted, false
 	var audiences, issued, exchanged []string
 	server := installationtest.MachineAuthServer(t, func(w http.ResponseWriter, r *http.Request) {
 		assertion := r.PostFormValue("client_assertion")
@@ -362,12 +362,16 @@ func TestGitHubActionsSignIn(t *testing.T) {
 			t.Errorf("token request %v", r.PostForm)
 		}
 		exchanged = append(exchanged, assertion)
-		if subject != trusted {
+		switch {
+		case unavailable:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case subject != trusted:
+			w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
 			w.WriteHeader(http.StatusUnauthorized)
-			installationtest.WriteJSON(w, map[string]string{"error": "invalid_client"})
-			return
+			_, _ = io.WriteString(w, `{"error":"invalid_client"}`)
+		default:
+			installationtest.WriteJSON(w, map[string]any{"access_token": "token-for-" + r.PostFormValue("resource"), "token_type": "Bearer", "expires_in": 300})
 		}
-		installationtest.WriteJSON(w, map[string]any{"access_token": "token-for-" + r.PostFormValue("resource"), "token_type": "Bearer", "expires_in": 300})
 	})
 	server.Config.Handler.(*http.ServeMux).HandleFunc("/token-request", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get(protocol.HeaderAuthorization) != "Bearer runner-secret" {
@@ -404,6 +408,10 @@ func TestGitHubActionsSignIn(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), subject) || !strings.Contains(err.Error(), link) ||
 		strings.Contains(err.Error(), issued[2]) || strings.Contains(err.Error(), "runner-secret") {
 		t.Fatalf("refused subject: %v", err)
+	}
+	subject, unavailable = trusted, true
+	if _, err := manager.resourceToken(t.Context(), admin+"/unavailable"); !errors.Is(err, errOAuthFailed) || strings.Contains(err.Error(), "holonlabs.io") {
+		t.Fatalf("unavailable sign-in server: %v", err)
 	}
 }
 
