@@ -2,11 +2,14 @@ package installation
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -298,7 +301,10 @@ func TestMachineCredentials(t *testing.T) {
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			t.Parallel()
-			server := installationtest.MachineAuthServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			server := installationtest.MachineAuthServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if id, secret, _ := r.BasicAuth(); id != "ci-deployer" || secret != "ci-secret" || r.PostFormValue("client_assertion") != "" {
+					t.Error("incorrect machine token request")
+				}
 				w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
 				w.WriteHeader(scenario.status)
 				_, _ = io.WriteString(w, scenario.body)
@@ -310,6 +316,7 @@ func TestMachineCredentials(t *testing.T) {
 				installationtest.WriteJSON(w, struct{}{})
 			})
 			config := machineTestConfig(t, server)
+			config.Auth.Env = append(config.Auth.Env, "ACTIONS_ID_TOKEN_REQUEST_URL=https://github.example/token?v=1")
 			var output strings.Builder
 			err := executeCommand(t.Context(), []string{"config", "delete", "chat", "REGION", "--env", "prod"}, &output, &output, config)
 			if !errors.Is(err, scenario.want) || strings.Contains(fmt.Sprint(err)+output.String(), "ci-secret") || strings.Contains(output.String(), "machine-token") {
@@ -340,6 +347,63 @@ func TestMachineCredentials(t *testing.T) {
 	}
 	if err := executeCommand(t.Context(), []string{"logout"}, nil, nil, machineTestConfig(t, server)); err == nil {
 		t.Fatalf("machine logout = %v", err)
+	}
+}
+
+func TestGitHubActionsSignIn(t *testing.T) {
+	t.Parallel()
+	const trusted = "repo:acme/website:pull_request"
+	subject := trusted
+	var audiences, issued, exchanged []string
+	server := installationtest.MachineAuthServer(t, func(w http.ResponseWriter, r *http.Request) {
+		assertion := r.PostFormValue("client_assertion")
+		if _, _, basic := r.BasicAuth(); basic || r.PostForm.Has("client_id") || r.PostForm.Has("client_secret") ||
+			r.PostFormValue("client_assertion_type") != "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" || slices.Contains(exchanged, assertion) {
+			t.Errorf("token request %v", r.PostForm)
+		}
+		exchanged = append(exchanged, assertion)
+		if subject != trusted {
+			w.WriteHeader(http.StatusUnauthorized)
+			installationtest.WriteJSON(w, map[string]string{"error": "invalid_client"})
+			return
+		}
+		installationtest.WriteJSON(w, map[string]any{"access_token": "token-for-" + r.PostFormValue("resource"), "token_type": "Bearer", "expires_in": 300})
+	})
+	server.Config.Handler.(*http.ServeMux).HandleFunc("/token-request", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(protocol.HeaderAuthorization) != "Bearer runner-secret" {
+			t.Error("GitHub token request without the runner's token")
+		}
+		audiences = append(audiences, r.URL.Query().Get("audience"))
+		claims, _ := json.Marshal(map[string]any{"sub": subject, "jti": len(issued)})
+		issued = append(issued, "e30."+base64.RawURLEncoding.EncodeToString(claims)+".c2ln")
+		installationtest.WriteJSON(w, map[string]string{"value": issued[len(issued)-1]})
+	})
+	manager, err := NewClient(t.Context(), ClientConfig{
+		Env: []string{
+			"HOLON_ORIGIN=" + server.URL, "ACTIONS_ID_TOKEN_REQUEST_URL=https://github.example/token-request?api-version=2.0",
+			"ACTIONS_ID_TOKEN_REQUEST_TOKEN=runner-secret",
+		},
+		HTTPClient: installationtest.OriginClient(server), ConfigDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := installationtest.AdminAudience(server.URL)
+	for _, audience := range []string{admin, admin + "/other"} {
+		if token, err := manager.resourceToken(t.Context(), audience); err != nil || token.AccessToken != "token-for-"+audience {
+			t.Fatalf("%s: %v %v", audience, token, err)
+		}
+	}
+	if want := []string{"https://identity.example/realm", "https://identity.example/realm"}; !slices.Equal(audiences, want) || len(exchanged) != 2 {
+		t.Fatalf("GitHub tokens for %v exchanged %d times, want one for the issuer the installation names per exchange", audiences, len(exchanged))
+	}
+	subject = "repo:mallory/website:pull_request"
+	_, err = manager.resourceToken(t.Context(), admin+"/refused")
+	host := strings.TrimPrefix(server.URL, "https://")
+	link := "https://holonlabs.io/cloud/?connect=" + url.QueryEscape(host) + "&subject=repo%3Amallory%2Fwebsite%3Apull_request"
+	if err == nil || !strings.Contains(err.Error(), subject) || !strings.Contains(err.Error(), link) ||
+		strings.Contains(err.Error(), issued[2]) || strings.Contains(err.Error(), "runner-secret") {
+		t.Fatalf("refused subject: %v", err)
 	}
 }
 

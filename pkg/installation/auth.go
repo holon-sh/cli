@@ -91,6 +91,7 @@ func credentialTarget(info *protocol.OAuthInfo) protocol.OAuthInfo {
 type Client struct {
 	hookSent    map[string]time.Time
 	machine     *clientcredentials.Config
+	github      *githubIdentity
 	output      io.Writer
 	interactive bool
 
@@ -137,12 +138,15 @@ func newLocalAuthManager(config ClientConfig) (*Client, error) {
 		manager.machine = &clientcredentials.Config{
 			ClientID: id, ClientSecret: secret, AuthStyle: oauth2.AuthStyleInHeader,
 		}
+	} else if request := commandenv.Value(env, "ACTIONS_ID_TOKEN_REQUEST_URL"); request != "" {
+		manager.machine = &clientcredentials.Config{AuthStyle: oauth2.AuthStyleInParams}
+		manager.github = &githubIdentity{url: request, token: commandenv.Value(env, "ACTIONS_ID_TOKEN_REQUEST_TOKEN")}
 	}
 	dir, err := clientConfigDir(config.ConfigDir)
 	if err != nil {
 		return nil, err
 	}
-	origin, err := resolveOrigin(config, manager.machine != nil, dir, env)
+	origin, err := resolveOrigin(config, manager.machine != nil && manager.github == nil, dir, env)
 	if err != nil {
 		return nil, err
 	}
@@ -538,7 +542,18 @@ func (m *Client) machineToken(ctx context.Context, audience string) (*oauth2.Tok
 	credentials := *m.machine
 	credentials.TokenURL = config.Endpoint.TokenURL
 	credentials.EndpointParams = url.Values{"resource": {audience}}
+	var assertion string
+	if m.github != nil {
+		if assertion, err = m.githubAssertion(ctx); err != nil {
+			return nil, err
+		}
+		credentials.EndpointParams.Set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
+		credentials.EndpointParams.Set("client_assertion", assertion)
+	}
 	token, err := credentials.Token(m.oauthContext(ctx))
+	if _, refused := errors.AsType[*oauth2.RetrieveError](err); refused && m.github != nil {
+		return nil, m.githubRefused(assertion)
+	}
 	if err != nil {
 		return nil, cmp.Or(ctx.Err(), errOAuthFailed)
 	}

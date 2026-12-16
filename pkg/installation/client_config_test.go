@@ -83,6 +83,7 @@ func TestProjectOrigin(t *testing.T) {
 		{name: "--origin before holon.yaml", files: project, args: append(configDelete, "--origin", "flag.example"), host: "flag.example"},
 		{name: "holon list and holon call", files: project, resource: session + "/mcp", host: "project.example"},
 		{name: "HOLON_CLIENT_* with only holon.yaml", files: project, args: configDelete, env: []string{"HOLON_CLIENT_ID=ci", "HOLON_CLIENT_SECRET=ci-secret"}, err: "set HOLON_ORIGIN"},
+		{name: "GitHub Actions token with only holon.yaml", files: project, args: configDelete, env: []string{"ACTIONS_ID_TOKEN_REQUEST_URL=https://github.example/token?v=1"}, host: "project.example"},
 		{name: "invalid origin in holon.yaml", files: map[string]string{manifestFileName: "origin: http://project.example\n" + alphaManifest}, args: configDelete, err: `holon.yaml: origin "http://project.example" is invalid`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
