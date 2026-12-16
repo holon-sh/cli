@@ -9,21 +9,22 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 const dir = mkdtempSync(join(tmpdir(), "preview-"));
-const people = [{ id: 1, user: { login: "someone" }, body: "<!-- holon-preview --> quoted" }];
-const comments = [...people, ...Array.from({ length: 99 }, (_, i) => ({ id: 2 + i, user: { login: "dependabot[bot]" }, body: "hi" }))];
+const comments = Array.from({ length: 100 }, (_, i) => ({ id: i, user: { login: "dependabot[bot]" }, body: "hi" }));
+let current;
 const server = createServer((request, response) => {
   let data = "";
   request.on("data", (chunk) => (data += chunk)).on("end", () => {
     const url = new URL(request.url, "http://localhost");
     const reply = (status, body) => response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
-    if (!url.pathname.startsWith("/repos/")) return response.writeHead({ "/": 200, "/docs/": 303 }[url.pathname] ?? 404).end();
+    if (!url.pathname.startsWith("/repos/")) return response.writeHead({ "/": 200, "/docs/": 303, "/agent/": 405 }[url.pathname] ?? 404).end();
     if (request.headers.authorization !== "Bearer token") return reply(401, {});
+    if (url.pathname === "/repos/acme/website/pulls/7") return reply(200, current);
     if (url.pathname === "/repos/acme/website/issues/7/comments" && request.method === "GET") {
       const size = Number(url.searchParams.get("per_page"));
       return reply(200, comments.slice((url.searchParams.get("page") - 1) * size, url.searchParams.get("page") * size));
     }
     if (url.pathname === "/repos/acme/website/issues/7/comments" && request.method === "POST") {
-      comments.push({ id: 1000 + comments.length, user: { login: "github-actions[bot]" }, body: JSON.parse(data).body });
+      comments.push({ id: 1000 + comments.length, user: { login: "acme-deployer" }, body: JSON.parse(data).body });
       return reply(201, {});
     }
     const comment = comments.find(({ id }) => url.pathname === `/repos/acme/website/issues/comments/${id}`);
@@ -46,7 +47,8 @@ writeFileSync(join(dir, "session.json"), JSON.stringify({
 writeFileSync(join(dir, "npx"), `#!/bin/sh\necho "$*" >> "${dir}/calls"\ncase "$*" in *" dev "*) cat "${dir}/session.json";; esac\n`);
 chmodSync(join(dir, "npx"), 0o755);
 
-async function run({ state = "open", sha = "abc", fork = "acme/website", ref = "main", apps = "" } = {}) {
+async function run({ state = "open", sha = "abc", fork = "acme/website", ref = "main", apps = "", now = { state, head: { sha } } } = {}) {
+  current = now;
   writeFileSync(join(dir, "event.json"), JSON.stringify({ repository: { name: "website" }, pull_request: { number: 7, id: 123, state, head: { sha, repo: { full_name: fork } } } }));
   writeFileSync(join(dir, "calls"), "");
   await promisify(execFile)(process.execPath, [fileURLToPath(new URL("index.mjs", import.meta.url))], {
@@ -58,7 +60,7 @@ async function run({ state = "open", sha = "abc", fork = "acme/website", ref = "
   return readFileSync(join(dir, "calls"), "utf8");
 }
 
-const previews = () => comments.filter(({ user }) => user.login === "github-actions[bot]");
+const previews = () => comments.filter(({ body }) => body.startsWith("<!-- holon-preview -->"));
 
 test("opened creates one comment linking the pages that open", async () => {
   assert.equal(await run(), "--yes holon-types@latest dev --detach --json --session website-pr-7-123 --ttl 168h\n");
@@ -71,7 +73,13 @@ test("a push edits that comment", async () => {
   await run({ sha: "def" });
   assert.deepEqual(previews().map(({ id }) => id), [comment.id]);
   assert.match(comment.body, /At def\./);
-  assert.deepEqual(comments.slice(0, 1), people);
+});
+
+test("an event the pull request has moved past does nothing", async () => {
+  const before = JSON.stringify(comments);
+  assert.equal(await run({ sha: "abc", now: { state: "open", head: { sha: "def" } } }), "");
+  assert.equal(await run({ state: "closed", sha: "def", now: { state: "open", head: { sha: "def" } } }), "");
+  assert.equal(JSON.stringify(comments), before);
 });
 
 test("closed deletes the session and writes nothing", async () => {

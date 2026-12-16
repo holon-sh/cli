@@ -23,6 +23,8 @@ async function github(method, path, body) {
 
 async function main() {
   if (pull.head.repo?.full_name !== process.env.GITHUB_REPOSITORY) return console.log("Pull requests from forks get no preview.");
+  const current = await github("GET", `pulls/${pull.number}`);
+  if (current.state !== pull.state || current.head.sha !== pull.head.sha) return console.log("The pull request has changed since this event.");
   if (pull.state === "closed") return holon("session", "delete", session);
   const selected = process.env.INPUT_APPS.split(/\s+/).filter(Boolean);
   const { apps, endpoints } = JSON.parse(holon("dev", ...selected, "--detach", "--json", "--session", session, "--ttl", "168h"));
@@ -31,13 +33,13 @@ async function main() {
   for (const app of apps.filter((app) => app.source)) {
     const url = `${origin}${(app.mount ?? `/${app.name}`).replace(/\/$/, "")}/`;
     const response = await fetch(url, { headers: { Accept: "text/html" }, redirect: "manual" });
-    if (response.status !== 404) pages.push(`- [${app.name}](${url})`);
+    if (response.status < 400) pages.push(`- [${app.name}](${url})`);
   }
   const body = [marker, "### Holon preview", pages.join("\n"), `At ${pull.head.sha}. Updated on every push and removed when the pull request closes.`].join("\n\n");
   let mine;
   for (let page = 1, batch = []; !mine && (page === 1 || batch.length === 100); page++) {
     batch = await github("GET", `issues/${pull.number}/comments?per_page=100&page=${page}`);
-    mine = batch.find((comment) => comment.user.login === "github-actions[bot]" && comment.body.startsWith(marker));
+    mine = batch.find((comment) => comment.body.startsWith(marker));
   }
   await (mine ? github("PATCH", `issues/comments/${mine.id}`, { body }) : github("POST", `issues/${pull.number}/comments`, { body }));
 }
