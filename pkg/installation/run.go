@@ -40,7 +40,6 @@ const (
 
 type commandConfig struct {
 	manifest           manifestSpec
-	file               string
 	apps               []string
 	devTTLSeconds      *int64
 	devSession         string

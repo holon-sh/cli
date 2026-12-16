@@ -24,6 +24,7 @@ const (
 )
 
 type manifestSpec struct {
+	Origin   string        `description:"Installation this project runs on, such as acme.holonlabs.io. --origin and HOLON_ORIGIN override it." json:"origin,omitempty"`
 	Apps     []manifestApp `description:"Applications in this project." json:"apps,omitempty"`
 	file     string
 	sources  []manifestApp
@@ -80,6 +81,9 @@ func parseManifest(data []byte, file string) (manifestSpec, error) {
 		return manifestSpec{}, fmt.Errorf("%s: %w", sourceName, err)
 	}
 	var errs []string
+	if _, err := canonicalOrigin(p.Origin); p.Origin != "" && err != nil {
+		errs = append(errs, sourceName+": "+err.Error())
+	}
 	if len(p.Apps) == 0 {
 		errs = append(errs, sourceName+": apps must contain at least one entry")
 	}
