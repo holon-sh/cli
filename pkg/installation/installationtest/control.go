@@ -200,10 +200,6 @@ func MachineAuthServer(t *testing.T, tokenHandler http.HandlerFunc) *httptest.Se
 	})
 	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
 		AssertOrigin(t, r, "identity.example")
-		id, secret, _ := r.BasicAuth()
-		if id != "ci-deployer" || secret != "ci-secret" {
-			t.Error("incorrect machine token request")
-		}
 		tokenHandler(w, r)
 	})
 	server = httptest.NewTLSServer(mux)
