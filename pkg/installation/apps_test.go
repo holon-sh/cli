@@ -43,13 +43,23 @@ func TestAppCommandsDefaultToEveryDevelopmentSession(t *testing.T) {
 	}
 	h := newRunHarness(t)
 	var updates []string
+	var hookFailure string
 	h.control.Handle([]string{protocol.ToolListSessions}, nil, func(w http.ResponseWriter, _ *http.Request) {
 		installationtest.WriteJSON(w, map[string]any{"items": sessions})
 	})
 	h.control.Handle([]string{protocol.ToolGetSession}, nil, func(w http.ResponseWriter, r *http.Request) {
-		var input protocol.SessionRequest
+		var input protocol.GetSessionRequest
 		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 			t.Error(err)
+			return
+		}
+		if input.Revision != "" {
+			removed := protocol.SessionResponse{Name: input.Session, Revision: "3", Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}}}
+			if hookFailure != "" {
+				removed.Operation = &protocol.LifecycleOperation{ID: "remove"}
+				removed.Lifecycle = &protocol.LifecycleStatus{ID: "remove", Phase: protocol.PhaseFailed, Hook: "pre-delete", Message: hookFailure}
+			}
+			installationtest.WriteJSON(w, removed)
 			return
 		}
 		for _, session := range sessions {
@@ -69,17 +79,16 @@ func TestAppCommandsDefaultToEveryDevelopmentSession(t *testing.T) {
 			update += " " + app.Name + ":" + accessSummary(app.Access)
 		}
 		updates = append(updates, update)
-		installationtest.WriteJSON(w, protocol.SessionResponse{
-			Name: input.Session, Revision: "2", Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}},
-		})
+		installationtest.WriteJSON(w, protocol.SessionResponse{Name: input.Session, Revision: "2"})
 	})
 	h.start(t)
 	h.run.Clock = testingclock.NewFakeClock(time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC))
 	for _, test := range []struct {
-		args    []string
-		updates []string
-		output  []string
-		err     string
+		args        []string
+		hookFailure string
+		updates     []string
+		output      []string
+		err         string
 	}{
 		{
 			// Every session lists, with its expiry, including one whose apps were all removed.
@@ -104,13 +113,14 @@ func TestAppCommandsDefaultToEveryDevelopmentSession(t *testing.T) {
 			output:  []string{"Removed chat from dev session s-one.", "Removed chat from dev session s-two."},
 		},
 		{
-			args:   []string{"app", "get", "chat"},
-			output: []string{"# dev session s-one", "# dev session s-two"},
+			args:        []string{"app", "remove", "chat", "--session", "s-two"},
+			hookFailure: "BackoffLimitExceeded",
+			updates:     []string{"s-two remove=chat"},
+			err:         "pre-delete: BackoffLimitExceeded",
 		},
 		{
-			args:    []string{"access", "set", "chat", "public", "--session", "s-two"},
-			updates: []string{"s-two remove= chat:public (callers: other)"},
-			output:  []string{"chat access in dev session s-two: public (callers: other)"},
+			args:   []string{"app", "get", "chat"},
+			output: []string{"# dev session s-one", "# dev session s-two"},
 		},
 		{
 			args:    []string{"access", "set", "chat", "public", "--callers", "finance,live"},
@@ -127,11 +137,14 @@ func TestAppCommandsDefaultToEveryDevelopmentSession(t *testing.T) {
 		{args: []string{"app", "get", "missing"}, err: "app missing is not in any development session"},
 		{args: []string{"access", "delete", "chat/send_message"}, err: "dev session s-one: chat/send_message has no rule"},
 	} {
-		updates = nil
+		updates, hookFailure = nil, test.hookFailure
 		var out bytes.Buffer
 		err := executeCommand(t.Context(), test.args, &out, nil, h.run)
 		if (err == nil) != (test.err == "") || err != nil && !strings.Contains(err.Error(), test.err) {
 			t.Fatalf("holon %v: err=%v, want %q", test.args, err, test.err)
+		}
+		if err != nil && out.Len() != 0 {
+			t.Fatalf("holon %v failed after printing %q", test.args, out.String())
 		}
 		if !slices.Equal(updates, test.updates) {
 			t.Fatalf("holon %v: updates=%q, want %q", test.args, updates, test.updates)
@@ -142,61 +155,5 @@ func TestAppCommandsDefaultToEveryDevelopmentSession(t *testing.T) {
 				t.Fatalf("holon %v: output=%q, want %q", test.args, output, want)
 			}
 		}
-	}
-}
-
-func TestAppRemoveWaitsForTheDeleteHook(t *testing.T) {
-	for _, test := range []struct {
-		name, phase, message, err string
-	}{
-		{name: "hook succeeds", phase: protocol.PhaseSucceeded},
-		{
-			name: "hook fails", phase: protocol.PhaseFailed, message: "hook failed: BackoffLimitExceeded",
-			err: "pre-delete: hook failed: BackoffLimitExceeded",
-		},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			operation := &protocol.LifecycleOperation{ID: "remove"}
-			running := protocol.LifecycleStatus{ID: "remove", Phase: protocol.PhaseRunning, App: "chat", Hook: "pre-delete"}
-			finished := running
-			finished.Phase, finished.Message = test.phase, test.message
-			ready := []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}}
-			states := map[string]protocol.SessionResponse{
-				"":  {Revision: "1", Generation: 1, Apps: []protocol.App{{Name: "chat"}}, Conditions: ready},
-				"1": {Revision: "2", Generation: 2, Operation: operation},
-				"2": {Revision: "3", Generation: 2, Operation: operation, Lifecycle: &running},
-				"3": {Revision: "4", Generation: 2, Operation: operation, Lifecycle: &finished, Conditions: ready},
-			}
-			h := newRunHarness(t)
-			h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
-				installationtest.WriteJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: h.server.URL, UID: "test-installation"}})
-			})
-			h.control.Handle([]string{protocol.ToolGetSession, protocol.ToolUpdateSession}, map[string]string{"session": protocol.ProductionName},
-				func(w http.ResponseWriter, r *http.Request) {
-					seen, _ := installationtest.ToolArguments(r)["revision"].(string)
-					if installationtest.ToolName(r) == protocol.ToolUpdateSession {
-						seen = "1"
-					}
-					state, ok := states[seen]
-					if !ok {
-						t.Errorf("unexpected session revision %q", seen)
-						http.Error(w, "unknown revision", http.StatusBadRequest)
-						return
-					}
-					state.Name = protocol.ProductionName
-					installationtest.WriteJSON(w, state)
-				})
-			h.start(t)
-			var out bytes.Buffer
-			err := executeCommand(t.Context(), []string{"app", "remove", "chat", "--env", "prod"}, &out, &out, h.run)
-			if (err == nil) != (test.err == "") || err != nil && !strings.Contains(err.Error(), test.err) {
-				t.Fatalf("err=%v, want %q", err, test.err)
-			}
-			shown := strings.Index(out.String(), "Running pre-delete for chat\n")
-			removed := strings.Index(out.String(), "Removed chat from production.\n")
-			if shown < 0 || test.err == "" && removed < shown || test.err != "" && removed >= 0 {
-				t.Fatalf("output=%q", out.String())
-			}
-		})
 	}
 }

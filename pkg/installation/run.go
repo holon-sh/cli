@@ -347,7 +347,11 @@ func runDeploy(ctx context.Context, selection []string, stdout io.Writer, config
 	for _, app := range desired.Apps {
 		config.output.working(app.Name)
 	}
-	ready, err := replaceExecutionAndWait(ctx, manager, config.output, protocol.ProductionName, current, desired)
+	accepted, err := replaceExecution(ctx, manager, protocol.ProductionName, current, desired)
+	if err != nil {
+		return err
+	}
+	ready, err := waitSessionReady(ctx, manager, accepted, config.output)
 	if err != nil {
 		return err
 	}
@@ -417,16 +421,6 @@ func gitStatusRevision(command *exec.Cmd) (protocol.Revision, error) {
 		_ = stdout.Close()
 	}
 	return revision, cmp.Or(command.Wait(), err)
-}
-
-func replaceExecutionAndWait(ctx context.Context, manager *Client, output *progressOutput, name string,
-	baseline protocol.SessionResponse, desired protocol.AppsRequest, remove ...string,
-) (protocol.SessionResponse, error) {
-	accepted, err := replaceExecution(ctx, manager, name, baseline, desired, remove...)
-	if err != nil {
-		return accepted, err
-	}
-	return waitSessionReady(ctx, manager, accepted, output)
 }
 
 func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.SessionResponse, output *progressOutput) (protocol.SessionResponse, error) {

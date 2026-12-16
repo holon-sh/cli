@@ -102,8 +102,11 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 					return err
 				}
 				for _, target := range targets {
-					if _, err := replaceExecutionAndWait(cmd.Context(), manager, config.output, target.session.Name, target.session,
-						protocol.AppsRequest{Apps: []protocol.App{}}, args...); err != nil {
+					accepted, err := target.replace(cmd.Context(), manager, []protocol.App{}, args...)
+					if err == nil {
+						_, err = waitSessionReady(cmd.Context(), manager, accepted, config.output)
+					}
+					if err != nil {
 						return err
 					}
 					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Removed %s from %s.\n", args[0], target.label())
@@ -216,7 +219,7 @@ func updateAccess(
 		targets[i].app = app
 	}
 	for _, target := range targets {
-		if _, err := target.replace(cmd.Context(), manager, target.app); err != nil {
+		if _, err := target.replace(cmd.Context(), manager, []protocol.App{target.app}); err != nil {
 			return err
 		}
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s access in %s: %s\n", name, target.label(), accessSummary(target.app.Access))
@@ -233,9 +236,8 @@ func (target sessionTarget) label() string {
 	return configurationScope(target.session.Name).label()
 }
 
-func (target sessionTarget) replace(ctx context.Context, manager *Client, app protocol.App) (protocol.SessionResponse, error) {
-	return replaceExecution(ctx, manager, target.session.Name, target.session,
-		protocol.AppsRequest{Apps: protocol.WritableApps([]protocol.App{app})})
+func (target sessionTarget) replace(ctx context.Context, manager *Client, apps []protocol.App, remove ...string) (protocol.SessionResponse, error) {
+	return replaceExecution(ctx, manager, target.session.Name, target.session, protocol.AppsRequest{Apps: protocol.WritableApps(apps)}, remove...)
 }
 
 func scopeSessions(ctx context.Context, manager *Client, scope configurationScope) ([]protocol.SessionResponse, error) {
