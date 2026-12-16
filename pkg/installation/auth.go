@@ -74,6 +74,7 @@ type ClientConfig struct {
 	Interactive    bool
 	HTTPClient     *http.Client
 	RequestTimeout time.Duration
+	project        func() (string, error)
 }
 
 type authState struct {
@@ -141,7 +142,7 @@ func newLocalAuthManager(config ClientConfig) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	origin, err := resolveOrigin(config.Origin, dir, env)
+	origin, err := resolveOrigin(config, dir, env)
 	if err != nil {
 		return nil, err
 	}

@@ -44,8 +44,16 @@ func canonicalOrigin(raw string) (string, error) {
 	return canonical, nil
 }
 
-func resolveOrigin(origin, dir string, env []string) (string, error) {
-	if origin = cmp.Or(origin, commandenv.Value(env, "HOLON_ORIGIN")); origin != "" {
+func resolveOrigin(auth ClientConfig, dir string, env []string) (string, error) {
+	origin := cmp.Or(auth.Origin, commandenv.Value(env, "HOLON_ORIGIN"))
+	if origin == "" && auth.project != nil {
+		project, err := auth.project()
+		if err != nil {
+			return "", err
+		}
+		origin = project
+	}
+	if origin != "" {
 		return canonicalOrigin(origin)
 	}
 	path := filepath.Join(dir, "config.json")
