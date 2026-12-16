@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -162,11 +161,11 @@ func TestAppRemoveWaitsForTheDeleteHook(t *testing.T) {
 			finished := running
 			finished.Phase, finished.Message = test.phase, test.message
 			ready := []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}}
-			states := []protocol.SessionResponse{
-				{Revision: "1", Generation: 1, Apps: []protocol.App{{Name: "chat"}}, Conditions: ready},
-				{Revision: "2", Generation: 2, Operation: operation},
-				{Revision: "3", Generation: 2, Operation: operation, Lifecycle: &running},
-				{Revision: "4", Generation: 2, Operation: operation, Lifecycle: &finished, Conditions: ready},
+			states := map[string]protocol.SessionResponse{
+				"":  {Revision: "1", Generation: 1, Apps: []protocol.App{{Name: "chat"}}, Conditions: ready},
+				"1": {Revision: "2", Generation: 2, Operation: operation},
+				"2": {Revision: "3", Generation: 2, Operation: operation, Lifecycle: &running},
+				"3": {Revision: "4", Generation: 2, Operation: operation, Lifecycle: &finished, Conditions: ready},
 			}
 			h := newRunHarness(t)
 			h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
@@ -175,11 +174,15 @@ func TestAppRemoveWaitsForTheDeleteHook(t *testing.T) {
 			h.control.Handle([]string{protocol.ToolGetSession, protocol.ToolUpdateSession}, map[string]string{"session": protocol.ProductionName},
 				func(w http.ResponseWriter, r *http.Request) {
 					seen, _ := installationtest.ToolArguments(r)["revision"].(string)
-					next, _ := strconv.Atoi(seen)
 					if installationtest.ToolName(r) == protocol.ToolUpdateSession {
-						next = 1
+						seen = "1"
 					}
-					state := states[next]
+					state, ok := states[seen]
+					if !ok {
+						t.Errorf("unexpected session revision %q", seen)
+						http.Error(w, "unknown revision", http.StatusBadRequest)
+						return
+					}
 					state.Name = protocol.ProductionName
 					installationtest.WriteJSON(w, state)
 				})

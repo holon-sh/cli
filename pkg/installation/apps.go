@@ -102,11 +102,8 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 					return err
 				}
 				for _, target := range targets {
-					accepted, err := replaceExecution(cmd.Context(), manager, target.session.Name, target.session, protocol.AppsRequest{Apps: []protocol.App{}}, args...)
-					if err == nil {
-						_, err = waitSessionReady(cmd.Context(), manager, accepted, config.output)
-					}
-					if err != nil {
+					if _, err := replaceExecutionAndWait(cmd.Context(), manager, config.output, target.session.Name, target.session,
+						protocol.AppsRequest{Apps: []protocol.App{}}, args...); err != nil {
 						return err
 					}
 					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Removed %s from %s.\n", args[0], target.label())
