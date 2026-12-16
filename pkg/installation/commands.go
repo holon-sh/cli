@@ -90,10 +90,6 @@ func newCommands(config commandConfig) []*cobra.Command {
 		newEgressCommand(&config),
 		newRegistriesCommand(&config),
 	}
-	config.Auth.project = func() (string, error) {
-		manifest, err := resolveManifestFile(config.file)
-		return manifest.Origin, err
-	}
 	for _, cmd := range installationCommands {
 		cmd.PersistentFlags().StringVar(&config.Auth.Origin, "origin", config.Auth.Origin, "Holon installation origin (default HOLON_ORIGIN, then origin in holon.yaml, then the saved selection)")
 		cmd.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
@@ -202,7 +198,7 @@ func newDeployCommand(config *commandConfig) *cobra.Command {
 func withProject(cmd *cobra.Command, config *commandConfig) *cobra.Command {
 	var public bool
 	var oauth *protocol.OAuthRequirement
-	cmd.Flags().StringVarP(&config.file, "file", "f", config.file, "App manifest file (default holon.yaml or holon.yml)")
+	cmd.Flags().StringVarP(&config.Auth.file, "file", "f", config.Auth.file, "App manifest file (default holon.yaml or holon.yml)")
 	cmd.Flags().BoolVar(&public, "public", false, "Let anyone call the apps outside holon.yaml")
 	cmd.Flags().BoolFunc("oauth", "Require sign-in for the apps outside holon.yaml; --oauth=SCOPE,... also requires the scopes", func(value string) error {
 		oauth = &protocol.OAuthRequirement{}
@@ -213,7 +209,7 @@ func withProject(cmd *cobra.Command, config *commandConfig) *cobra.Command {
 	})
 	cmd.MarkFlagsMutuallyExclusive("public", "oauth")
 	cmd.PreRunE = func(_ *cobra.Command, args []string) error {
-		manifest, err := resolveManifestFile(config.file)
+		manifest, err := resolveManifestFile(config.Auth.file)
 		if err != nil {
 			return err
 		}

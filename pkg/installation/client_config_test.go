@@ -71,15 +71,18 @@ func TestClientOriginPrecedence(t *testing.T) {
 func TestProjectOrigin(t *testing.T) {
 	project := map[string]string{manifestFileName: "origin: project.example\n" + alphaManifest, "other.yaml": "origin: https://other.example/\n" + alphaManifest}
 	configDelete := []string{"config", "delete", "alpha", "REGION"}
+	session, _ := protocol.SessionAudience("https://project.example", protocol.ModeDevelopment, "s1")
 	for _, tc := range []struct {
-		name, host, err string
-		files           map[string]string
-		args, env       []string
+		name, host, err, resource string
+		files                     map[string]string
+		args, env                 []string
 	}{
 		{name: "holon.yaml before the saved selection", files: project, args: configDelete, host: "project.example"},
 		{name: "the file named by --file", files: project, args: []string{"deploy", "--file", "other.yaml"}, host: "other.example"},
 		{name: "HOLON_ORIGIN before holon.yaml", files: project, args: configDelete, env: []string{"HOLON_ORIGIN=env.example"}, host: "env.example"},
 		{name: "--origin before holon.yaml", files: project, args: append(configDelete, "--origin", "flag.example"), host: "flag.example"},
+		{name: "holon list and holon call", files: project, resource: session + "/mcp", host: "project.example"},
+		{name: "HOLON_CLIENT_* with only holon.yaml", files: project, args: configDelete, env: []string{"HOLON_CLIENT_ID=ci", "HOLON_CLIENT_SECRET=ci-secret"}, err: "set HOLON_ORIGIN"},
 		{name: "invalid origin in holon.yaml", files: map[string]string{manifestFileName: "origin: http://project.example\n" + alphaManifest}, args: configDelete, err: `holon.yaml: origin "http://project.example" is invalid`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -95,7 +98,12 @@ func TestProjectOrigin(t *testing.T) {
 				}),
 			}}
 			testfiles.Write(t, config.Auth.ConfigDir, map[string]string{"config.json": `{"origin":"https://saved.example"}`})
-			err := executeCommand(t.Context(), tc.args, nil, nil, config)
+			var err error
+			if tc.resource != "" {
+				_, err = config.Auth.AppToken(t.Context(), tc.resource)
+			} else {
+				err = executeCommand(t.Context(), tc.args, nil, nil, config)
+			}
 			if contacted != tc.host || tc.err != "" && (err == nil || !strings.Contains(err.Error(), tc.err)) {
 				t.Fatalf("contacted %q, err %v; want %q, %q", contacted, err, tc.host, tc.err)
 			}
