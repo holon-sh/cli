@@ -70,7 +70,9 @@ func TestAppCommandsDefaultToEveryDevelopmentSession(t *testing.T) {
 			update += " " + app.Name + ":" + accessSummary(app.Access)
 		}
 		updates = append(updates, update)
-		installationtest.WriteJSON(w, protocol.SessionResponse{Name: input.Session, Revision: "2"})
+		installationtest.WriteJSON(w, protocol.SessionResponse{
+			Name: input.Session, Revision: "2", Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}},
+		})
 	})
 	h.start(t)
 	h.run.Clock = testingclock.NewFakeClock(time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC))

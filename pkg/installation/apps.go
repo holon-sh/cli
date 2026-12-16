@@ -86,7 +86,7 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 				}
 				return nil
 			}),
-		withScope(&cobra.Command{Use: "remove APP", Short: "Remove an app from a deployment", Args: cobra.ExactArgs(1),
+		withProgress(withScope(&cobra.Command{Use: "remove APP", Short: "Remove an app from a deployment", Args: cobra.ExactArgs(1),
 			Long: "Remove an app. " + everyDevelopmentSession,
 			Example: `  # Remove an app from every development session
   holon app remove chat
@@ -102,16 +102,17 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 					return err
 				}
 				for _, target := range targets {
-					request := protocol.UpdateSessionRequest{Remove: args}
-					request.Session, request.ExpectedRevision = target.session.Name, target.session.Revision
-					request.Desired.Apps = []protocol.App{}
-					if err := manager.Call(cmd.Context(), ControlPlane(target.session.Name), protocol.ToolUpdateSession, request, nil); err != nil {
+					accepted, err := replaceExecution(cmd.Context(), manager, target.session.Name, target.session, protocol.AppsRequest{Apps: []protocol.App{}}, args...)
+					if err == nil {
+						_, err = waitSessionReady(cmd.Context(), manager, accepted, config.output)
+					}
+					if err != nil {
 						return err
 					}
 					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Removed %s from %s.\n", args[0], target.label())
 				}
 				return nil
-			}),
+			}), config, "Done"),
 	)
 }
 
