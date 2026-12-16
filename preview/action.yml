@@ -1,0 +1,12 @@
+name: Holon preview
+description: Keep one Holon development session per pull request, link its pages in one comment, and delete it when the pull request closes.
+inputs:
+  apps:
+    description: Apps to preview, separated by spaces. Every app in holon.yaml by default.
+    default: ""
+  github-token:
+    description: GitHub token that can write pull request comments.
+    default: ${{ github.token }}
+runs:
+  using: node24
+  main: index.mjs
