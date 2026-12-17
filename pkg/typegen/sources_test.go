@@ -11,7 +11,7 @@ import (
 )
 
 func TestResolveDocumentFindsServerSources(t *testing.T) {
-	needPython(t)
+	need(t, "python")
 	root := t.TempDir()
 	writeProvider(t, filepath.Join(root, "nested"), "orders", pythonProvider)
 	if err := os.Mkdir(filepath.Join(root, "nested/src"), 0o755); err != nil {

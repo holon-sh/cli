@@ -9,7 +9,6 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -65,22 +64,14 @@ func writeProvider(t *testing.T, root, name, source string) {
 }
 
 // runtimePackage marks an SDK as installed for filesystem tests.
-func runtimePackage(t *testing.T, app, pkg string) string {
+func runtimePackage(t *testing.T, app, pkg string) {
 	t.Helper()
-	dir := filepath.Join(app, "node_modules", pkg)
-	put(t, dir, "package.json", `{"name":"`+pkg+`","version":"0.0.1","exports":{"./runtime":{"types":"./runtime.d.ts"}}}`)
-	return dir
+	put(t, filepath.Join(app, "node_modules", pkg), "package.json", `{"name":"`+pkg+`","version":"0.0.1"}`)
 }
 
-func needPython(t *testing.T) {
+func need(t *testing.T, language string) {
 	t.Helper()
-	if _, err := typeLanguages["python"].localProgram(context.Background()); err != nil {
-		t.Skip(err)
-	}
-}
-func needNode(t *testing.T) {
-	t.Helper()
-	if _, err := typeLanguages["typescript"].localProgram(context.Background()); err != nil {
+	if _, err := typeLanguages[language].localProgram(context.Background()); err != nil {
 		t.Skip(err)
 	}
 }
@@ -175,20 +166,4 @@ func authenticatedRegistry(t *testing.T, metadata *Metadata) *http.Client {
 		}
 		return inner.RoundTrip(request)
 	})}
-}
-
-// registryImageSource resolves the test OCI package through the public registry source API.
-func registryImageSource(t *testing.T, image *http.Client) (Source, *http.Client) {
-	t.Helper()
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"server":{"name":"example.com/orders","version":"1.0.0","description":"Orders","packages":[{"registryType":"oci","identifier":"images.example/orders:1.0.0"}]}}`))
-	}))
-	t.Cleanup(server.Close)
-	source := Source{Server: Registry{Name: "example.com/orders", Version: "1.0.0", Registry: server.URL}}
-	client := &http.Client{Transport: hostTransport{
-		strings.TrimPrefix(server.URL, "https://"): server.Client().Transport,
-		"images.example": image.Transport,
-	}}
-	return source, client
 }

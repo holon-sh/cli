@@ -218,7 +218,7 @@ func committedContract(t *testing.T, dir string, metadata *Metadata) {
 }
 
 func TestACommittedContractStandsInForMissingDependencies(t *testing.T) {
-	needNode(t)
+	need(t, "typescript")
 	orders := t.TempDir()
 	put(t, orders, "server.ts", `import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
 import Database from "better-sqlite3";
@@ -287,7 +287,7 @@ func TestARunnersAnswersMakeTheContract(t *testing.T) {
 }
 
 func TestAServerThatDoesNotAnswerIsStopped(t *testing.T) {
-	needPython(t)
+	need(t, "python")
 	limit := serverTimeout
 	serverTimeout = time.Second
 	t.Cleanup(func() { serverTimeout = limit })

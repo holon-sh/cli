@@ -34,10 +34,7 @@ type GenerateRequest struct {
 }
 
 type Finding struct {
-	Rule    string `json:"rule"`
-	Tool    string `json:"tool"`
 	Message string `json:"message"`
-	Spec    string `json:"spec"`
 }
 
 func Check(tools []json.RawMessage) ([]Finding, error) {
