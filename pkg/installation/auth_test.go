@@ -413,13 +413,13 @@ func TestGitHubActionsSignIn(t *testing.T) {
 	subject = "repo:mallory/website:pull_request"
 	_, err = manager.resourceToken(t.Context(), admin+"/refused")
 	host := strings.TrimPrefix(server.URL, "https://")
-	link := "https://holonlabs.io/cloud/?connect=" + url.QueryEscape(host) + "&subject=repo%3Amallory%2Fwebsite%3Apull_request"
+	link := "https://holon.tools/cloud/?connect=" + url.QueryEscape(host) + "&subject=repo%3Amallory%2Fwebsite%3Apull_request"
 	if err == nil || !strings.Contains(err.Error(), subject) || !strings.Contains(err.Error(), link) ||
 		strings.Contains(err.Error(), issued[2]) || strings.Contains(err.Error(), "runner-secret") {
 		t.Fatalf("refused subject: %v", err)
 	}
 	subject, unavailable = trusted, true
-	if _, err := manager.resourceToken(t.Context(), admin+"/unavailable"); !errors.Is(err, errOAuthFailed) || strings.Contains(err.Error(), "holonlabs.io") {
+	if _, err := manager.resourceToken(t.Context(), admin+"/unavailable"); !errors.Is(err, errOAuthFailed) || strings.Contains(err.Error(), "holon.tools") {
 		t.Fatalf("unavailable sign-in server: %v", err)
 	}
 }
