@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -35,6 +36,20 @@ func TestWriteBesideAProject(t *testing.T) {
 	}
 	if len(notes) != 1 {
 		t.Errorf("notes = %v", notes)
+	}
+}
+
+func TestWriteRejectsAnUnsupportedLanguage(t *testing.T) {
+	project := Project{Dir: t.TempDir(), Language: "unsupported", Name: "com.example/billing"}
+	if _, _, _, err := project.Write(); err == nil {
+		t.Fatal("wrote an app for an unsupported language")
+	}
+	entries, err := os.ReadDir(project.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("unsupported language wrote files: %v", entries)
 	}
 }
 
