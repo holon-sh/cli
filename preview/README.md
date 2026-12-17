@@ -5,7 +5,7 @@ Every pull request gets its own Holon development session, linked from one comme
 Name the installation in `holon.yaml`:
 
 ```yaml
-origin: acme.holonlabs.io
+origin: acme.holon.tools
 ```
 
 Add `.github/workflows/preview.yml`:

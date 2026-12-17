@@ -13,7 +13,7 @@ import (
 	"github.com/holon-sh/protocol"
 )
 
-var errNoInstallation = errors.New("no Holon installation selected; run holon login <team>.holonlabs.io")
+var errNoInstallation = errors.New("no Holon installation selected; run holon login <team>.holon.tools")
 
 type clientConfig struct {
 	Origin string `json:"origin"`

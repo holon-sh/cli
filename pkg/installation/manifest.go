@@ -24,7 +24,7 @@ const (
 )
 
 type manifestSpec struct {
-	Origin   string        `description:"Installation this project runs on, such as acme.holonlabs.io. --origin and HOLON_ORIGIN override it." json:"origin,omitempty"`
+	Origin   string        `description:"Installation this project runs on, such as acme.holon.tools. --origin and HOLON_ORIGIN override it." json:"origin,omitempty"`
 	Apps     []manifestApp `description:"Applications in this project." json:"apps,omitempty"`
 	file     string
 	sources  []manifestApp

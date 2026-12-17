@@ -33,6 +33,6 @@ func (m *Client) githubRefused(assertion string) error {
 	var claims struct{ Sub string }
 	_ = runtimecontract.DecodeContextClaims(assertion, &claims)
 	host := strings.TrimPrefix(m.client.baseURL, protocol.HTTPSPrefix)
-	link := "https://holonlabs.io/cloud/?" + url.Values{"connect": {host}, "subject": {claims.Sub}}.Encode()
+	link := "https://holon.tools/cloud/?" + url.Values{"connect": {host}, "subject": {claims.Sub}}.Encode()
 	return fmt.Errorf("%s does not trust GitHub Actions subject %s; connect it at %s", host, claims.Sub, link)
 }
