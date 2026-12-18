@@ -41,9 +41,8 @@ func TestProjectOrigin(t *testing.T) {
 		{name: "invalid origin in holon.yaml", files: map[string]string{manifestFileName: "origin: http://project.example\n" + alphaManifest}, args: configDelete, err: `holon.yaml: origin "http://project.example" is invalid`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			t.Chdir(dir)
-			testfiles.Write(t, dir, tc.files)
+			t.Chdir(t.TempDir())
+			testfiles.Write(t, ".", tc.files)
 			var contacted string
 			config := commandConfig{Auth: ClientConfig{
 				Env: tc.env, ConfigDir: t.TempDir(),

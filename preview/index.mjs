@@ -7,9 +7,7 @@ const suffix = `-pr-${pull.number}-${pull.id}`;
 const session = repository.name.toLowerCase().replaceAll(/[^a-z0-9]+/g, "-").slice(0, 63 - suffix.length).replaceAll(/^-+|-+$/g, "") + suffix;
 const version = /^v(\d.*)$/.exec(process.env.GITHUB_ACTION_REF)?.[1] ?? "latest";
 
-function holon(...args) {
-  return execFileSync("npx", ["--yes", `holon-types@${version}`, ...args], { stdio: ["ignore", "pipe", "inherit"], encoding: "utf8" });
-}
+const holon = (...args) => execFileSync("npx", ["--yes", `holon-types@${version}`, ...args], { stdio: ["ignore", "pipe", "inherit"], encoding: "utf8" });
 
 async function github(method, path, body) {
   const response = await fetch(`${process.env.GITHUB_API_URL}/repos/${process.env.GITHUB_REPOSITORY}/${path}`, {
@@ -44,7 +42,7 @@ async function main() {
   await (mine ? github("PATCH", `issues/comments/${mine.id}`, { body }) : github("POST", `issues/${pull.number}/comments`, { body }));
 }
 
-main().catch((error) => {
+await main().catch((error) => {
   console.error(error.message);
   process.exitCode = 1;
 });

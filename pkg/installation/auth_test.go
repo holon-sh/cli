@@ -345,10 +345,8 @@ func TestMachineCredentials(t *testing.T) {
 		!strings.Contains(err.Error(), "requires an identity-enabled installation") {
 		t.Fatalf("machine authentication on anonymous installation: %v", err)
 	}
-	github := ClientConfig{
-		Env:        []string{"HOLON_ORIGIN=" + server.URL, "ACTIONS_ID_TOKEN_REQUEST_URL=https://github.example/token?v=1"},
-		HTTPClient: installationtest.OriginClient(server), ConfigDir: t.TempDir(),
-	}
+	github := machineTestConfig(t, server).Auth
+	github.Env = append(github.Env[:1], "ACTIONS_ID_TOKEN_REQUEST_URL=https://github.example/token?v=1")
 	if manager, err := NewClient(t.Context(), github); err != nil {
 		t.Fatalf("GitHub Actions token on anonymous installation: %v", err)
 	} else if token, err := manager.controlToken(t.Context()); token != "" || err != nil {
@@ -361,43 +359,35 @@ func TestMachineCredentials(t *testing.T) {
 
 func TestGitHubActionsSignIn(t *testing.T) {
 	t.Parallel()
-	const trusted = "repo:acme/website:pull_request"
-	subject, unavailable := trusted, false
-	var audiences, issued, exchanged []string
+	const subject = "repo:acme/website:pull_request"
+	var issued []string
+	exchanged, status, refusal := 0, http.StatusOK, ""
 	server := installationtest.MachineAuthServer(t, func(w http.ResponseWriter, r *http.Request) {
 		assertion := r.PostFormValue("client_assertion")
-		if _, _, basic := r.BasicAuth(); basic || r.PostForm.Has("client_id") || r.PostForm.Has("client_secret") ||
-			r.PostFormValue("client_assertion_type") != "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" || slices.Contains(exchanged, assertion) {
-			t.Errorf("token request %v", r.PostForm)
+		if _, _, basic := r.BasicAuth(); basic || r.PostForm.Has("client_id") || r.PostForm.Has("client_secret") || len(issued) != exchanged+1 ||
+			assertion != issued[exchanged] || r.PostFormValue("client_assertion_type") != "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" {
+			t.Errorf("token request %v, want only the GitHub token issued since the last exchange", r.PostForm)
 		}
-		exchanged = append(exchanged, assertion)
-		switch {
-		case unavailable:
-			w.WriteHeader(http.StatusServiceUnavailable)
-		case subject != trusted:
-			w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = io.WriteString(w, `{"error":"invalid_client"}`)
-		default:
+		exchanged++
+		if status == http.StatusOK {
 			installationtest.WriteJSON(w, map[string]any{"access_token": "token-for-" + r.PostFormValue("resource"), "token_type": "Bearer", "expires_in": 300})
+			return
 		}
+		w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, refusal)
 	})
 	server.Config.Handler.(*http.ServeMux).HandleFunc("/token-request", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get(protocol.HeaderAuthorization) != "Bearer runner-secret" {
-			t.Error("GitHub token request without the runner's token")
+		if r.Header.Get(protocol.HeaderAuthorization) != "Bearer runner-secret" || r.URL.Query().Get("audience") != "https://identity.example/realm" {
+			t.Error("GitHub token request without the runner's token or the issuer as audience")
 		}
-		audiences = append(audiences, r.URL.Query().Get("audience"))
 		claims, _ := json.Marshal(map[string]any{"sub": subject, "jti": len(issued)})
 		issued = append(issued, "e30."+base64.RawURLEncoding.EncodeToString(claims)+".c2ln")
 		installationtest.WriteJSON(w, map[string]string{"value": issued[len(issued)-1]})
 	})
-	manager, err := NewClient(t.Context(), ClientConfig{
-		Env: []string{
-			"HOLON_ORIGIN=" + server.URL, "ACTIONS_ID_TOKEN_REQUEST_URL=https://github.example/token-request?api-version=2.0",
-			"ACTIONS_ID_TOKEN_REQUEST_TOKEN=runner-secret",
-		},
-		HTTPClient: installationtest.OriginClient(server), ConfigDir: t.TempDir(),
-	})
+	config := machineTestConfig(t, server).Auth
+	config.Env = append(config.Env[:1], "ACTIONS_ID_TOKEN_REQUEST_URL=https://github.example/token-request?api-version=2.0", "ACTIONS_ID_TOKEN_REQUEST_TOKEN=runner-secret")
+	manager, err := NewClient(t.Context(), config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -407,18 +397,14 @@ func TestGitHubActionsSignIn(t *testing.T) {
 			t.Fatalf("%s: %v %v", audience, token, err)
 		}
 	}
-	if want := []string{"https://identity.example/realm", "https://identity.example/realm"}; !slices.Equal(audiences, want) || len(exchanged) != 2 {
-		t.Fatalf("GitHub tokens for %v exchanged %d times, want one for the issuer the installation names per exchange", audiences, len(exchanged))
-	}
-	subject = "repo:mallory/website:pull_request"
+	status, refusal = http.StatusUnauthorized, `{"error":"invalid_client"}`
 	_, err = manager.resourceToken(t.Context(), admin+"/refused")
-	host := strings.TrimPrefix(server.URL, "https://")
-	link := "https://holon.tools/cloud/?connect=" + url.QueryEscape(host) + "&subject=repo%3Amallory%2Fwebsite%3Apull_request"
-	if err == nil || !strings.Contains(err.Error(), subject) || !strings.Contains(err.Error(), link) ||
+	link := "https://holon.tools/cloud/?connect=" + url.QueryEscape(strings.TrimPrefix(server.URL, "https://")) + "&subject=" + url.QueryEscape(subject)
+	if err == nil || !strings.Contains(err.Error(), "subject "+subject+";") || !strings.Contains(err.Error(), link) ||
 		strings.Contains(err.Error(), issued[2]) || strings.Contains(err.Error(), "runner-secret") {
 		t.Fatalf("refused subject: %v", err)
 	}
-	subject, unavailable = trusted, true
+	status, refusal = http.StatusServiceUnavailable, ""
 	if _, err := manager.resourceToken(t.Context(), admin+"/unavailable"); !errors.Is(err, errOAuthFailed) || strings.Contains(err.Error(), "holon.tools") {
 		t.Fatalf("unavailable sign-in server: %v", err)
 	}
