@@ -4,7 +4,6 @@ import { promisify } from "node:util";
 
 const marker = "<!-- holon-preview";
 const ttl = 168;
-const keptTtl = 24;
 const { pull_request: pull, repository } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
 const run = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
 const version = /^v(\d.*)$/.exec(process.env.GITHUB_ACTION_REF)?.[1] ?? "latest";
@@ -34,7 +33,6 @@ const deploy = (path, body) =>
   });
 
 const status = (id, state, url) => id && deploy(`deployments/${id}/statuses`, { state, environment_url: url, log_url: run, auto_inactive: false });
-const ours = (comment) => comment.user.type === "Bot" && comment.body.startsWith(marker);
 const stateOf = (comment) => JSON.parse(new RegExp(`^${marker} (.*?) -->`).exec(comment.body)?.[1] ?? "{}");
 const body = (state, headline, ...lines) => [`${marker} ${JSON.stringify(state)} -->`, `**Holon preview** · ${headline}`, ...lines].join("\n\n");
 const time = (iso) => new Date(iso).toISOString().slice(0, 16).replace("T", " ") + " UTC";
@@ -42,7 +40,7 @@ const time = (iso) => new Date(iso).toISOString().slice(0, 16).replace("T", " ")
 async function* comments(path, query = "") {
   for (let page = 1, batch = []; page === 1 || batch.length === 100; page++) {
     batch = await github("GET", `${path}?${query}per_page=100&page=${page}`);
-    yield* batch.filter(ours);
+    yield* batch.filter((comment) => comment.user.type === "Bot" && comment.body.startsWith(marker));
   }
 }
 
@@ -70,8 +68,7 @@ async function main() {
     const update = { body: body(state, ...lines) };
     comment = await (comment ? github("PATCH", `issues/comments/${comment.id}`, update) : github("POST", `issues/${pull.number}/comments`, update));
   };
-  const readyBeforeMerge = Date.parse(state.ready) < Date.parse(pull.merged_at);
-  const kept = pull.merged && !readyBeforeMerge;
+  const kept = pull.merged && !(Date.parse(state.ready) < Date.parse(pull.merged_at));
   if (pull.state === "closed" && !kept) {
     await holon("session", "delete", session);
     await status(state.deployment, "inactive");
@@ -88,7 +85,7 @@ async function main() {
   let dev;
   try {
     if (kept) await holon("session", "delete", session);
-    const [target, hours] = kept ? [named(`${pr}-merged`), keptTtl] : [session, ttl];
+    const [target, hours] = kept ? [named(`${pr}-merged`), 24] : [session, ttl];
     dev = JSON.parse(await holon("dev", ...process.env.INPUT_APPS.split(/\s+/).filter(Boolean), "--detach", "--json", "--session", target, "--ttl", `${hours}h`));
   } catch (error) {
     const lines = (error.stderr || error.message).trim().split("\n");
@@ -109,15 +106,14 @@ async function main() {
   const others = apps.filter((app) => !app.url);
   state.ready ??= new Date().toISOString();
   state.expires = dev.expiresAt;
-  const links = [
-    pages.length && `- **Pages** ${pages.map(({ name, url }) => `[${name}](${url})`).join(" · ")}`,
-    others.length && `- **Also running** ${others.map((app) => app.name).join(" · ")}`,
-    `- **MCP** \`${origin}/mcp\``,
-  ];
   await status(id, "success", pages[0]?.url);
   await write(
     `Ready at ${sha} · [Log](${run})`,
-    links.filter(Boolean).join("\n"),
+    [
+      pages.length && `- **Pages** ${pages.map(({ name, url }) => `[${name}](${url})`).join(" · ")}`,
+      others.length && `- **Also running** ${others.map((app) => app.name).join(" · ")}`,
+      `- **MCP** \`${origin}/mcp\``,
+    ].filter(Boolean).join("\n"),
     kept ? `Merged before its preview was ready, so it stays until ${time(state.expires)}.` : `Deleted when the pull request closes, or at ${time(state.expires)} unless a push renews it.`,
   );
 }

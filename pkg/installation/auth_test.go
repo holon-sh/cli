@@ -302,7 +302,7 @@ func TestMachineCredentials(t *testing.T) {
 		t.Run(scenario.name, func(t *testing.T) {
 			t.Parallel()
 			server := installationtest.MachineAuthServer(t, func(w http.ResponseWriter, r *http.Request) {
-				if id, secret, _ := r.BasicAuth(); id != "ci-deployer" || secret != "ci-secret" || r.PostFormValue("client_assertion") != "" {
+				if id, secret, _ := r.BasicAuth(); id != "ci-deployer" || secret != "ci-secret" || r.PostFormValue("client_assertion") != "" || r.PostFormValue("scope") != "" {
 					t.Error("incorrect machine token request")
 				}
 				w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
@@ -392,10 +392,13 @@ func TestGitHubActionsSignIn(t *testing.T) {
 		t.Fatal(err)
 	}
 	admin := installationtest.AdminAudience(server.URL)
-	for _, audience := range []string{admin, admin + "/other"} {
+	for _, audience := range []string{admin, admin, admin + "/other"} {
 		if token, err := manager.resourceToken(t.Context(), audience); err != nil || token.AccessToken != "token-for-"+audience {
 			t.Fatalf("%s: %v %v", audience, token, err)
 		}
+	}
+	if exchanged != 2 {
+		t.Fatalf("exchanged = %d, want 2", exchanged)
 	}
 	status, refusal = http.StatusServiceUnavailable, ""
 	if _, err := manager.resourceToken(t.Context(), admin+"/unavailable"); !errors.Is(err, errOAuthFailed) {
@@ -499,30 +502,6 @@ func TestConcurrentAuthentication(t *testing.T) {
 	}
 	if authorizations.Load() != 1 {
 		t.Fatalf("concurrent clients exchanged credentials %d times", authorizations.Load())
-	}
-}
-
-func TestResourceTokenCacheIsPerAudience(t *testing.T) {
-	var requests []string
-	server := installationtest.MachineAuthServer(t, func(w http.ResponseWriter, r *http.Request) {
-		requests = append(requests, r.FormValue("resource")+"|"+r.FormValue("scope"))
-		installationtest.WriteJSON(w, map[string]any{"access_token": fmt.Sprintf("token-%d", len(requests)), "token_type": "Bearer", "expires_in": 3600})
-	})
-	manager, err := NewClient(t.Context(), machineTestConfig(t, server).Auth)
-	if err != nil {
-		t.Fatal(err)
-	}
-	audience := installationtest.AdminAudience(server.URL)
-	token, err := manager.controlToken(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if requests[0] != audience+"|" {
-		t.Fatalf("wrong control token request: %s", requests[0])
-	}
-	other, err := manager.resourceToken(t.Context(), audience+"/other")
-	if err != nil || other.AccessToken == token {
-		t.Fatalf("audience cache collision: %v %v", requests, err)
 	}
 }
 
