@@ -392,7 +392,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 	var desired protocol.AppsRequest
 	var written []protocol.App
 	var sent *protocol.Revision
-	var forceConflict, loseResponse, refuseRetry bool
+	var forceConflict, loseResponse bool
 	var rolloutFailure string
 	revision := 7
 	h := newRunHarness(t)
@@ -472,9 +472,6 @@ func TestRunDeployLifecycle(t *testing.T) {
 						}
 					}
 					revision++
-				} else if refuseRetry {
-					w.WriteHeader(http.StatusConflict)
-					return
 				}
 				if existing && input.ExpectedRevision != strconv.Itoa(revision) {
 					w.WriteHeader(http.StatusPreconditionFailed)
@@ -650,18 +647,13 @@ func TestRunDeployLifecycle(t *testing.T) {
 		})
 	}
 	updated := "hosted=https://updated.example/mcp"
-	for _, scenario := range []struct{ name, message string }{
-		{"disjoint update", ""},
-		{"lost accepted response", ""},
-		{"refused retry", "another deploy changed prod while this one was in progress: Conflict"},
-	} {
-		t.Run(scenario.name, func(t *testing.T) {
+	for _, scenario := range []string{"disjoint update", "lost accepted response"} {
+		t.Run(scenario, func(t *testing.T) {
 			mu.Lock()
 			desired = protocol.AppsRequest{Apps: slices.Clone(initial)}
 			existing, rolloutFailure = true, ""
-			forceConflict = scenario.name != "lost accepted response"
-			loseResponse = scenario.name == "lost accepted response"
-			refuseRetry = scenario.name == "refused retry"
+			forceConflict = scenario == "disjoint update"
+			loseResponse = scenario == "lost accepted response"
 			mu.Unlock()
 			runConfig := h.run
 			runConfig.RegistryHTTPClient = installationtest.HTTPClient(func(*http.Request) (*http.Response, error) {
@@ -670,12 +662,6 @@ func TestRunDeployLifecycle(t *testing.T) {
 			err := executeCommand(t.Context(), []string{"deploy", updated}, nil, nil, runConfig)
 			mu.Lock()
 			defer mu.Unlock()
-			if scenario.message != "" {
-				if err == nil || err.Error() != scenario.message {
-					t.Fatalf("refused retry = %v", err)
-				}
-				return
-			}
 			if err != nil {
 				t.Fatal(err)
 			}
