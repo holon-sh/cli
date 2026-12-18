@@ -1,6 +1,0 @@
-#!/bin/sh
-# Build the embedded TypeScript tooling archive in pkg/tooling.
-# Requires `npm ci` in tooling/typescript (Node 22+). The Python runner is embedded as is.
-set -eu
-cd "$(dirname "$0")/../tooling/typescript"
-node build.mjs

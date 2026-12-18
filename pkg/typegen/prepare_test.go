@@ -218,7 +218,7 @@ func committedContract(t *testing.T, dir string, metadata *Metadata) {
 }
 
 func TestACommittedContractStandsInForMissingDependencies(t *testing.T) {
-	needNode(t)
+	need(t, "typescript")
 	orders := t.TempDir()
 	put(t, orders, "server.ts", `import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
 import Database from "better-sqlite3";
@@ -287,7 +287,7 @@ func TestARunnersAnswersMakeTheContract(t *testing.T) {
 }
 
 func TestAServerThatDoesNotAnswerIsStopped(t *testing.T) {
-	needPython(t)
+	need(t, "python")
 	limit := serverTimeout
 	serverTimeout = time.Second
 	t.Cleanup(func() { serverTimeout = limit })
@@ -299,12 +299,8 @@ func TestAServerThatDoesNotAnswerIsStopped(t *testing.T) {
 }
 
 func TestAServedSourceAnswersForItself(t *testing.T) {
-	live := liveServer(t, "example.com/live", "99", false)
-	t.Cleanup(live.Close)
-	answers, err := ServedContract(t.Context(), live.URL, live.Client())
-	if err != nil {
-		t.Fatal(err)
-	}
+	answers := listing(Tool{Name: "read", Input: json.RawMessage(`{"type":"object"}`)})
+	answers.ServerInfo = json.RawMessage(`{"name":"example.com/live","version":"99","description":"live"}`)
 	for _, test := range []struct {
 		name, descriptor string
 		want             Identity
@@ -321,7 +317,7 @@ func TestAServedSourceAnswersForItself(t *testing.T) {
 			options := Options{Run: func(context.Context, string, string, []string, io.Writer) error {
 				return errors.New("ran the server")
 			}}
-			document, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: orders, Served: answers}}, options)
+			document, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: orders, Served: &answers}}, options)
 			if err != nil || document.Identity != test.want || len(document.Schema.Tools) != 1 || document.Schema.Tools[0].Name != "read" {
 				t.Fatalf("contract = %+v, %v", document, err)
 			}

@@ -17,8 +17,7 @@ import (
 	"github.com/holon-sh/protocol"
 )
 
-func registryPackageManifest(t *testing.T) manifestSpec {
-	t.Helper()
+func TestRegistryPackagesImportOnTheServer(t *testing.T) {
 	app := manifestApp{
 		Name: "echo", registry: &protocol.RegistryRef{Name: "com.example/echo", Version: "1.0.0"},
 		Access: &protocol.AppAccess{Server: &protocol.AccessRule{}},
@@ -37,96 +36,76 @@ func registryPackageManifest(t *testing.T) manifestSpec {
 	if err := resolveApp(&app); err != nil {
 		t.Fatal(err)
 	}
-	return manifestSpec{Apps: []manifestApp{app}}
-}
-
-func TestRegistryPackagesImportOnTheServer(t *testing.T) {
-	manifest := registryPackageManifest(t)
-	h := newRunHarness(t)
+	manifest := manifestSpec{Apps: []manifestApp{app}}
 	ref := protocol.AppBuildRef{Repository: "holon/importer/echo", ArtifactDigest: "sha256:" + strings.Repeat("a", 64)}
 	image := "registry.example/holon/importer/echo@sha256:" + strings.Repeat("b", 64)
-	h.control.Handle([]string{protocol.ToolImportRegistryPackage}, nil, func(w http.ResponseWriter, r *http.Request) {
-		installationtest.AssertOrigin(t, r, "dev."+h.baseHost)
-		var input protocol.ImportRegistryPackageRequest
-		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-			t.Error(err)
-		}
-		selection := &protocol.PackageSelection{RegistryType: "npm", Identifier: "echo"}
-		if input.App != "echo" || input.Registry.Name != "com.example/echo" || input.Registry.Version != "1.0.0" ||
-			!reflect.DeepEqual(input.Registry.Package, selection) {
-			t.Errorf("import request = %+v", input)
-		}
-		installationtest.WriteJSON(w, protocol.Import{ID: "12ab34cd", Phase: "Pending"})
-	})
-	h.control.Handle([]string{protocol.ToolGetImport}, map[string]string{"id": "12ab34cd"}, func(w http.ResponseWriter, r *http.Request) {
-		installationtest.AssertOrigin(t, r, "dev."+h.baseHost)
-		installationtest.WriteJSON(w, protocol.Import{ID: "12ab34cd", Phase: "Succeeded", Build: &ref})
-	})
-	h.control.Handle([]string{protocol.ToolResolveAppBuild}, nil, func(w http.ResponseWriter, r *http.Request) {
-		var input protocol.AppBuildRef
-		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-			t.Error(err)
-		}
-		if input != ref {
-			t.Errorf("resolve build = %+v", input)
-		}
-		installationtest.WriteJSON(w, protocol.ResolvedAppBuild{AppBuildRef: ref, Image: image, BuildRecord: protocol.BuildRecord{
-			Runtime: protocol.BuildRuntime{Port: 8080},
-		}})
-	})
-	h.start(t)
-	manager, err := NewClient(t.Context(), h.run.Auth)
-	if err != nil {
-		t.Fatal(err)
-	}
-	shipped, err := shipApps(t.Context(), manifest, nil, buildOptions{manager: manager, host: protocol.DevHost})
-	apps := shipped.declarations()
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := protocol.App{
-		Name: "echo", Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}, Image: image, Port: 8080,
-		Args: []protocol.Template{"--workspace={WORKSPACE}", "--api-key={API_KEY}"},
-		Env: map[string]protocol.Input{
-			"API_TOKEN": {IsSecret: true, IsRequired: true}, "WORKSPACE": {IsRequired: true}, "API_KEY": {IsRequired: true, IsSecret: true},
-		},
-	}
-	if len(apps) != 1 {
-		t.Fatalf("deployed apps = %+v", apps)
-	}
-	if diff := cmp.Diff(want, apps[0], cmpopts.EquateEmpty()); diff != "" {
-		t.Fatalf("deployed app (-want +got):\n%s", diff)
-	}
-}
-
-func TestRegistryPackageImportFailureAndCancellation(t *testing.T) {
-	for _, phase := range []string{"Failed", "Running"} {
+	for _, phase := range []string{"Succeeded", "Failed", "Running"} {
 		t.Run(phase, func(t *testing.T) {
-			manifest := registryPackageManifest(t)
 			h := newRunHarness(t)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			h.control.Handle([]string{protocol.ToolImportRegistryPackage}, nil, func(w http.ResponseWriter, _ *http.Request) {
+			h.control.Handle([]string{protocol.ToolImportRegistryPackage}, nil, func(w http.ResponseWriter, r *http.Request) {
+				installationtest.AssertOrigin(t, r, "dev."+h.baseHost)
+				var input protocol.ImportRegistryPackageRequest
+				if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+					t.Error(err)
+				}
+				selection := &protocol.PackageSelection{RegistryType: "npm", Identifier: "echo"}
+				if input.App != "echo" || input.Registry.Name != "com.example/echo" || input.Registry.Version != "1.0.0" ||
+					!reflect.DeepEqual(input.Registry.Package, selection) {
+					t.Errorf("import request = %+v", input)
+				}
 				installationtest.WriteJSON(w, protocol.Import{ID: "12ab34cd", Phase: "Pending"})
 			})
-			h.control.Handle([]string{protocol.ToolGetImport}, nil, func(w http.ResponseWriter, _ *http.Request) {
-				installationtest.WriteJSON(w, protocol.Import{ID: "12ab34cd", Phase: phase, Message: "native-package runs an install script"})
-				if phase != "Failed" {
+			h.control.Handle([]string{protocol.ToolGetImport}, map[string]string{"id": "12ab34cd"}, func(w http.ResponseWriter, r *http.Request) {
+				installationtest.AssertOrigin(t, r, "dev."+h.baseHost)
+				status := protocol.Import{ID: "12ab34cd", Phase: phase, Message: "native-package runs an install script"}
+				if phase == "Succeeded" {
+					status.Build = &ref
+				}
+				installationtest.WriteJSON(w, status)
+				if phase == "Running" {
 					cancel()
 				}
+			})
+			h.control.Handle([]string{protocol.ToolResolveAppBuild}, nil, func(w http.ResponseWriter, r *http.Request) {
+				var input protocol.AppBuildRef
+				if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+					t.Error(err)
+				}
+				if input != ref {
+					t.Errorf("resolve build = %+v", input)
+				}
+				installationtest.WriteJSON(w, protocol.ResolvedAppBuild{AppBuildRef: ref, Image: image, BuildRecord: protocol.BuildRecord{
+					Runtime: protocol.BuildRuntime{Port: 8080},
+				}})
 			})
 			h.start(t)
 			manager, err := NewClient(t.Context(), h.run.Auth)
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = shipApps(ctx, manifest, nil, buildOptions{manager: manager, host: protocol.DevHost})
-			if phase == "Failed" {
+			shipped, err := shipApps(ctx, manifest, nil, buildOptions{manager: manager, host: protocol.DevHost})
+			switch phase {
+			case "Failed":
 				if err == nil || !strings.Contains(err.Error(), "native-package runs an install script") {
 					t.Fatalf("failure = %v", err)
 				}
-			} else if !errors.Is(err, context.Canceled) {
-				t.Fatalf("cancellation = %v", err)
+			case "Running":
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("cancellation = %v", err)
+				}
+			default:
+				want := []protocol.App{{
+					Name: "echo", Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}, Image: image, Port: 8080,
+					Args: []protocol.Template{"--workspace={WORKSPACE}", "--api-key={API_KEY}"},
+					Env: map[string]protocol.Input{
+						"API_TOKEN": {IsSecret: true, IsRequired: true}, "WORKSPACE": {IsRequired: true}, "API_KEY": {IsRequired: true, IsSecret: true},
+					},
+				}}
+				if diff := cmp.Diff(want, shipped.declarations(), cmpopts.EquateEmpty()); err != nil || diff != "" {
+					t.Fatalf("deployed apps: %v (-want +got):\n%s", err, diff)
+				}
 			}
 		})
 	}

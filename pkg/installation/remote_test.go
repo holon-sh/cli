@@ -20,7 +20,6 @@ func TestRegistryDeploymentSelection(t *testing.T) {
 		image string
 		port  int32
 	}
-	stdio := &deployment{image: "ghcr.io/acme/example:1.0.0", port: 3000}
 	for _, test := range []struct {
 		name     string
 		packages []json.RawMessage
@@ -28,7 +27,7 @@ func TestRegistryDeploymentSelection(t *testing.T) {
 		want     *deployment
 		rejected string
 	}{
-		{name: "package beside a remote", packages: []json.RawMessage{oci}, remotes: []mcpregistry.Transport{remote}, want: stdio},
+		{name: "package beside a remote", packages: []json.RawMessage{oci}, remotes: []mcpregistry.Transport{remote}, want: &deployment{image: "ghcr.io/acme/example:1.0.0", port: 3000}},
 		{name: "infer HTTP OCI", packages: []json.RawMessage{httpOCI}, want: &deployment{image: "ghcr.io/acme/example:1.0.0", port: 8082}},
 		{name: "HTTP endpoint Holon cannot reach", packages: []json.RawMessage{invalidHTTP}, rejected: "transport.url must be"},
 		{name: "invalid HTTP package is still a candidate", packages: []json.RawMessage{invalidHTTP, oci}, rejected: "ambiguous"},

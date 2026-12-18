@@ -1,10 +1,9 @@
 package installation
 
 import (
-	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,53 +17,8 @@ import (
 func assertSavedOrigin(t *testing.T, dir, want string) {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(dir, "config.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var config struct {
-		Origin string `json:"origin"`
-	}
-	if err := json.Unmarshal(data, &config); err != nil || config.Origin != want {
-		t.Fatalf("saved client configuration = %s, %v; want origin %s", data, err, want)
-	}
-}
-
-func TestClientOriginPrecedence(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name, environment string
-		flag              bool
-	}{
-		{name: "flag bare host", flag: true, environment: "invalid"},
-		{name: "environment with a trailing slash", environment: "SELECTED/"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			mux := http.NewServeMux()
-			server := httptest.NewTLSServer(mux)
-			t.Cleanup(server.Close)
-			mux.HandleFunc(protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
-				installationtest.WriteJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: server.URL, UID: "installation"}})
-			})
-			installationtest.NewControlFixtures(t, mux).Handle([]string{protocol.ToolDeleteValue}, nil, func(w http.ResponseWriter, _ *http.Request) {
-				installationtest.WriteJSON(w, struct{}{})
-			})
-			config := commandConfig{Auth: ClientConfig{
-				Env:       []string{"HOLON_ORIGIN=" + strings.ReplaceAll(tc.environment, "SELECTED", server.URL)},
-				ConfigDir: t.TempDir(), HTTPClient: installationtest.OriginClient(server),
-			}}
-			testfiles.Write(t, config.Auth.ConfigDir, map[string]string{"config.json": "invalid"})
-			args := []string{"config", "delete", "chat", "REGION", "--env", "prod"}
-			if tc.flag {
-				args = append(args, "--origin", strings.TrimPrefix(server.URL, "https://"))
-			}
-			if err := executeCommand(t.Context(), args, nil, nil, config); err != nil {
-				t.Fatal(err)
-			}
-			if data, err := os.ReadFile(filepath.Join(config.Auth.ConfigDir, "config.json")); err != nil || string(data) != "invalid" {
-				t.Fatalf("ordinary command changed selection: %s, %v", data, err)
-			}
-		})
+	if want = fmt.Sprintf(`{"origin":%q}`, want); err != nil || string(data) != want {
+		t.Fatalf("saved client configuration = %s, %v; want %s", data, err, want)
 	}
 }
 
@@ -79,8 +33,8 @@ func TestProjectOrigin(t *testing.T) {
 	}{
 		{name: "holon.yaml before the saved selection", files: project, args: configDelete, host: "project.example"},
 		{name: "the file named by --file", files: project, args: []string{"deploy", "--file", "other.yaml"}, host: "other.example"},
-		{name: "HOLON_ORIGIN before holon.yaml", files: project, args: configDelete, env: []string{"HOLON_ORIGIN=env.example"}, host: "env.example"},
-		{name: "--origin before holon.yaml", files: project, args: append(configDelete, "--origin", "flag.example"), host: "flag.example"},
+		{name: "HOLON_ORIGIN before holon.yaml", files: project, args: configDelete, env: []string{"HOLON_ORIGIN=https://env.example/"}, host: "env.example"},
+		{name: "--origin before HOLON_ORIGIN and holon.yaml", files: project, args: append(configDelete, "--origin", "flag.example"), env: []string{"HOLON_ORIGIN=env.example"}, host: "flag.example"},
 		{name: "holon list and holon call", files: project, resource: session + "/mcp", host: "project.example"},
 		{name: "HOLON_CLIENT_* with only holon.yaml", files: project, args: configDelete, env: []string{"HOLON_CLIENT_ID=ci", "HOLON_CLIENT_SECRET=ci-secret"}, err: "set HOLON_ORIGIN"},
 		{name: "GitHub Actions token with only holon.yaml", files: project, args: configDelete, env: []string{"ACTIONS_ID_TOKEN_REQUEST_URL=https://github.example/token?v=1"}, host: "project.example"},
@@ -107,6 +61,9 @@ func TestProjectOrigin(t *testing.T) {
 			}
 			if contacted != tc.host || tc.err != "" && (err == nil || !strings.Contains(err.Error(), tc.err)) {
 				t.Fatalf("contacted %q, err %v; want %q, %q", contacted, err, tc.host, tc.err)
+			}
+			if saved := testfiles.Read(t, config.Auth.ConfigDir, "config.json"); saved != `{"origin":"https://saved.example"}` {
+				t.Fatalf("a command other than login changed the selection to %s", saved)
 			}
 		})
 	}

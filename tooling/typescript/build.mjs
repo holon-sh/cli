@@ -1,10 +1,10 @@
 // Bundle the standalone extractor and check runner into the archive pkg/tooling embeds.
 // Type checking uses the consumer's installed compiler and standard declarations.
 // The output is byte-for-byte reproducible from package-lock.json.
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { build } from "esbuild";
+import { build } from "esbuild-wasm";
 import { zipSync } from "fflate";
 
 const root = dirname(fileURLToPath(import.meta.url));
@@ -39,7 +39,6 @@ for (const directory of vendored) {
   }
 }
 const bytes = zipSync(Object.fromEntries(Object.entries(files).sort(([a], [b]) => a.localeCompare(b)).map(([name, data]) => [name, [new Uint8Array(data), { mtime: new Date(1980, 0, 1) }]])), { level: 9 });
-mkdirSync(destination, { recursive: true });
 const archive = join(destination, "cli-tooling-ts.zip");
 writeFileSync(archive, bytes);
 console.log(relative(process.cwd(), archive));

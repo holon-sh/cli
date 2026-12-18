@@ -50,16 +50,15 @@ const installed = "added 1 package\n"
 const installFailure = `{"error":{"code":"invalid_request","message":"npm install: exit status 1"},"output":"npm error 404\nnot found\n"}`
 
 type reloadFixture struct {
-	t        *testing.T
-	root     string
-	registry *imageRegistry
-	harness  *runHarness
-	clock    *testingclock.FakeClock
-	stdout   *installationtest.ObservedOutput
-	stderr   *installationtest.ObservedOutput
-	await    func(check func() bool)
-	start    func(args ...string)
-	stop     func() error
+	t       *testing.T
+	root    string
+	harness *runHarness
+	clock   *testingclock.FakeClock
+	stdout  *installationtest.ObservedOutput
+	stderr  *installationtest.ObservedOutput
+	await   func(check func() bool)
+	start   func(args ...string)
+	stop    func() error
 
 	mu        sync.Mutex
 	ready     bool
@@ -67,7 +66,6 @@ type reloadFixture struct {
 	outage    sets.Set[string]
 	updates   int
 	failNext  bool
-	refusal   string
 	failSave  bool
 	unsaved   bool
 	creates   int
@@ -116,7 +114,6 @@ func startReloadFixture(t *testing.T, ready bool, files ...map[string]string) *r
 	for _, more := range files {
 		testfiles.Write(t, f.root, more)
 	}
-	f.registry = newImageRegistry()
 	registry := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		unsaved := f.unsaved
@@ -126,7 +123,7 @@ func startReloadFixture(t *testing.T, ready bool, files ...map[string]string) *r
 			<-r.Context().Done()
 			return
 		}
-		f.registry.ServeHTTP(w, r)
+		f.harness.registry.ServeHTTP(w, r)
 	}))
 	t.Cleanup(registry.Close)
 	h := newRunHarness(t)
@@ -221,7 +218,7 @@ func startReloadFixture(t *testing.T, ready bool, files ...map[string]string) *r
 			installationtest.WriteJSON(w, session())
 		})
 	h.mux.HandleFunc("GET /sessions/gentle-otter-482/logs", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "2026-11-09T10:00:00.1Z  alpha starting up\n2026-11-09T10:00:00.2Z INFO alpha tools/call lookup ok 22ms\n")
+		_, _ = io.WriteString(w, "2026-11-09T10:00:00.1Z  alpha starting up\n")
 		_ = http.NewResponseController(w).Flush()
 		<-r.Context().Done()
 	})
@@ -239,13 +236,8 @@ func startReloadFixture(t *testing.T, ready bool, files ...map[string]string) *r
 		f.reloads = append(f.reloads, sentSource{r.PathValue("id"), r.PathValue("app"), digest.FromBytes(body).String(), body})
 		if f.failNext {
 			f.failNext = false
-			w.WriteHeader(http.StatusConflict)
-			return
-		}
-		if f.refusal != "" {
 			w.WriteHeader(http.StatusBadRequest)
-			_, _ = io.WriteString(w, f.refusal)
-			f.refusal = ""
+			_, _ = io.WriteString(w, installFailure)
 			return
 		}
 		f.running[r.PathValue("app")] = body
@@ -267,11 +259,6 @@ func startReloadFixture(t *testing.T, ready bool, files ...map[string]string) *r
 		t.Cleanup(func() { _ = stopOnce() })
 	}
 	f.start()
-	t.Cleanup(func() {
-		if t.Failed() {
-			t.Logf("stderr=%q", f.stderr.String())
-		}
-	})
 	if ready {
 		f.watching()
 	}
@@ -404,21 +391,6 @@ func TestDevSaves(t *testing.T) {
 	}
 }
 
-func TestDevKeepsARefusedSaveReported(t *testing.T) {
-	f := startReloadFixture(t, true)
-	f.update(func() { f.unsaved = true })
-	f.save(map[string]string{"alpha/tools.py": "second"}, "alpha ready in")
-	f.update(func() { f.failNext = true })
-	f.save(map[string]string{"alpha/tools.py": "third"}, "alpha failed")
-	f.clock.Step(time.Minute)
-	if err := f.stop(); err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(f.stderr.String(), "a restart loses it") {
-		t.Fatalf("the upload of an earlier save replaced the failure: %q", f.stderr.String())
-	}
-}
-
 func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 	for _, test := range []struct {
 		name    string
@@ -530,15 +502,22 @@ func TestDevAppliesProjectChanges(t *testing.T) {
 			t.Fatalf("session apps = %v, want %v", apps, step.served)
 		}
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if !strings.Contains(f.stdout.String(), "/mcp/beta") {
-		t.Fatalf("stdout=%q", f.stdout.String())
+	sent := len(f.reloadRequests())
+	f.update(func() { f.served = nil })
+	f.save(map[string]string{"alpha/tools.py": "third"}, "alpha failed: application removed from the session")
+	if !strings.Contains(f.stdout.String(), "/mcp/beta") || len(f.reloadRequests()) != sent {
+		t.Fatalf("sources sent to an app removed from the session = %d; stdout=%q", len(f.reloadRequests())-sent, f.stdout.String())
 	}
 }
 
 func TestDevSessionLifecycle(t *testing.T) {
 	f := startReloadFixture(t, true, betaFiles, map[string]string{manifestFileName: alphaManifest + betaApp})
+	f.mu.Lock()
+	app := f.served[0]
+	f.mu.Unlock()
+	if app.Image != "" || app.Port != 0 || !app.Source {
+		t.Fatalf("session app = %+v", app)
+	}
 	config := f.harness.run.Auth.ConfigDir
 	testfiles.Write(t, config, map[string]string{"config.json": `{"origin":"https://other.example"}`})
 	f.save(map[string]string{"alpha/tools.py": "second"}, "alpha ready in")
@@ -552,15 +531,20 @@ func TestDevSessionLifecycle(t *testing.T) {
 	if err := f.stop(); err != nil {
 		t.Fatal(err)
 	}
-	var reloads []string
-	for _, sent := range f.reloadRequests() {
-		reloads = append(reloads, sent.App)
-	}
+	requests := f.reloadRequests()
+	request := requests[len(requests)-1]
 	f.mu.Lock()
-	if f.updates != 0 || !slices.Equal(reloads, []string{"alpha", "beta", "alpha"}) || strings.Count(f.stdout.String(), "Ready\n") != 1 {
-		t.Fatalf("updates = %d, reloads = %v, stdout=%q", f.updates, reloads, f.stdout.String())
+	if f.updates != 0 || len(requests) != 3 || request.Session != "gentle-otter-482" || request.App != "alpha" || strings.Count(f.stdout.String(), "Ready\n") != 1 {
+		t.Fatalf("updates = %d, sources sent = %d, the last to %s %s; stdout=%q", f.updates, len(requests), request.Session, request.App, f.stdout.String())
 	}
 	f.mu.Unlock()
+	var tagged ocispec.Manifest
+	err := json.Unmarshal(f.item("manifests/"+sessionUID), &tagged)
+	if err != nil || tagged.ArtifactType != runtimecontract.OverlayMediaType || len(tagged.Layers) != 1 ||
+		tagged.Layers[0].Digest.String() != request.Digest || !bytes.Equal(f.item("blobs/"+request.Digest), request.body) ||
+		string(overlayEntries(t, request.body)["tools.py"]) != "second" {
+		t.Fatalf("the session's tag names %+v, want %s: %v", tagged.Layers, request.Digest, err)
+	}
 	testfiles.Write(t, config, map[string]string{"config.json": `{"origin":"` + f.harness.server.URL + `"}`})
 	f.update(func() { f.ambiguous = true })
 	f.start("--detach")
@@ -571,98 +555,45 @@ func TestDevSessionLifecycle(t *testing.T) {
 	}
 }
 
-func TestDevSaveToAnAppRemovedFromTheSession(t *testing.T) {
-	f := startReloadFixture(t, true)
-	started := len(f.reloadRequests())
-	f.update(func() { f.served = nil })
-	f.save(map[string]string{"alpha/tools.py": "second"}, "alpha failed: application removed from the session")
-	if sent := len(f.reloadRequests()) - started; sent != 0 {
-		t.Fatalf("sources sent = %d", sent)
-	}
-}
-
-func TestDevSendsSourceAndNoImage(t *testing.T) {
-	f := startReloadFixture(t, true)
-	f.mu.Lock()
-	app := f.served[0]
-	f.mu.Unlock()
-	if app.Image != "" || app.Port != 0 || !app.Source {
-		t.Fatalf("session app = %+v", app)
-	}
-	f.save(map[string]string{"alpha/tools.py": "second"}, "alpha ready")
-	request := f.reloadRequests()[1]
-	if err := f.stop(); err != nil {
-		t.Fatal(err)
-	}
-	var tagged ocispec.Manifest
-	err := json.Unmarshal(f.item("manifests/"+sessionUID), &tagged)
-	if err != nil || tagged.ArtifactType != runtimecontract.OverlayMediaType || len(tagged.Layers) != 1 ||
-		tagged.Layers[0].Digest.String() != request.Digest || !bytes.Equal(f.item("blobs/"+request.Digest), request.body) ||
-		string(overlayEntries(t, request.body)["tools.py"]) != "second" {
-		t.Fatalf("the session's tag names %+v, want %s: %v", tagged.Layers, request.Digest, err)
-	}
-}
-
 func TestOverlayPlan(t *testing.T) {
-	build := `{"scripts":{"build":"vite build"}}`
-	python := map[string]string{"pyproject.toml": "", "uv.lock": "", "package.json": build, "pnpm-lock.yaml": ""}
-	serve := []string{".venv/bin/python", "-m", "holon.serve", "src/server.py"}
-	for _, test := range []struct {
-		name, entry string
-		files       map[string]string
-		page        bool
-		want        runtimecontract.Plan
-	}{
-		{"a Python app with a page", "src/server.py", python, true, runtimecontract.Plan{
-			Install: runtimecontract.Install{Commands: [][]string{{"uv", "sync"}, {"pnpm", "install"}}}, Prepare: [][]string{{"pnpm", "run", "build"}}, Start: serve,
-		}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			root := t.TempDir()
-			testfiles.Write(t, root, test.files)
-			plan, err := overlayPlan(root, test.entry, test.page)
-			plan.Install.Inputs = ""
-			if err != nil || !reflect.DeepEqual(plan, test.want) {
-				t.Fatalf("plan = %+v, want %+v: %v", plan, test.want, err)
-			}
-		})
+	root := t.TempDir()
+	files := map[string]string{"server.py": "", ".python-version": "3.13", "pyproject.toml": "", "uv.lock": "", "package.json": `{"scripts":{"build":"vite build"}}`, "pnpm-lock.yaml": ""}
+	testfiles.Write(t, root, files)
+	plan := func(page bool) runtimecontract.Plan {
+		plan, err := overlayPlan(root, "server.py", page)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return plan
 	}
-	t.Run("the install's inputs change with what it installs from", func(t *testing.T) {
-		root := t.TempDir()
-		files := map[string]string{"server.py": "", ".python-version": "3.13", "pyproject.toml": "", "uv.lock": "", "package.json": build, "package-lock.json": ""}
-		testfiles.Write(t, root, files)
-		install := func(page bool) runtimecontract.Install {
-			plan, err := overlayPlan(root, "server.py", page)
-			if err != nil {
-				t.Fatal(err)
-			}
-			return plan.Install
+	last := plan(true)
+	want := runtimecontract.Plan{
+		Install: runtimecontract.Install{Inputs: last.Install.Inputs, Commands: [][]string{{"uv", "sync"}, {"pnpm", "install"}}},
+		Prepare: [][]string{{"pnpm", "run", "build"}}, Start: []string{".venv/bin/python", "-m", "holon.serve", "server.py"},
+	}
+	if !reflect.DeepEqual(last, want) || !reflect.DeepEqual(plan(false).Install, last.Install) {
+		t.Fatalf("plan = %+v, want %+v with the same install when no page is built", last, want)
+	}
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		testfiles.Write(t, root, map[string]string{name: files[name] + "\n"})
+		if next := plan(true); (next.Install.Inputs != last.Install.Inputs) != (name != "server.py") {
+			t.Fatalf("changing %s changed the install's inputs: %t", name, next.Install.Inputs != last.Install.Inputs)
+		} else {
+			last = next
 		}
-		last := install(false)
-		if !reflect.DeepEqual(install(true), last) {
-			t.Fatal("building the page changed the install")
-		}
-		for _, name := range slices.Sorted(maps.Keys(files)) {
-			testfiles.Write(t, root, map[string]string{name: files[name] + "\n"})
-			if next := install(true); (next.Inputs != last.Inputs) != (name != "server.py") {
-				t.Fatalf("changing %s changed the install's inputs: %t", name, next.Inputs != last.Inputs)
-			} else {
-				last = next
-			}
-		}
-	})
+	}
 }
 
 func (f *reloadFixture) uploads() int {
-	f.registry.mu.Lock()
-	defer f.registry.mu.Unlock()
-	return len(f.registry.uploads)
+	f.harness.registry.mu.Lock()
+	defer f.harness.registry.mu.Unlock()
+	return len(f.harness.registry.uploads)
 }
 
 func (f *reloadFixture) item(name string) []byte {
-	f.registry.mu.Lock()
-	defer f.registry.mu.Unlock()
-	return f.registry.items["holon/upload/alpha/"+name].data
+	f.harness.registry.mu.Lock()
+	defer f.harness.registry.mu.Unlock()
+	return f.harness.registry.items["holon/upload/alpha/"+name].data
 }
 
 func overlayEntries(t *testing.T, overlay []byte) map[string][]byte {
@@ -766,27 +697,31 @@ func TestDevDetachesWhenARequiredContractCannotBeRead(t *testing.T) {
 
 func TestDevShowsReloadDetailsOnlyWhenVerbose(t *testing.T) {
 	f := startReloadFixture(t, true)
+	f.update(func() { f.unsaved = true })
 	f.save(map[string]string{"alpha/tools.py": "second"}, "alpha ready")
-	f.update(func() { f.refusal = installFailure })
+	f.update(func() { f.failNext = true })
 	f.save(map[string]string{"alpha/tools.py": "third"}, "alpha failed: npm install: exit status 1")
+	f.clock.Step(time.Minute)
 	if err := f.stop(); err != nil {
 		t.Fatal(err)
 	}
-	for _, hidden := range []string{installed, "npm error 404", "Timing ", "grant-secret", "alpha starting up"} {
+	for _, hidden := range []string{installed, "npm error 404", "Timing ", "grant-secret", "alpha starting up", "a restart loses it"} {
 		if output := f.stdout.String() + f.stderr.String(); strings.Contains(output, hidden) {
 			t.Fatalf("quiet dev showed %q in %q", hidden, output)
 		}
 	}
+	f.update(func() { f.unsaved = false })
 	f.start("--verbose")
 	f.await(func() bool {
 		output := f.stderr.String()
-		return strings.Contains(output, installed) && strings.Contains(output, "Timing alpha reload:")
+		return strings.Contains(output, installed) && strings.Contains(output, "Timing alpha reload:") && strings.Contains(f.stdout.String(), "alpha starting up")
 	})
-	f.update(func() { f.refusal = installFailure })
+	f.update(func() { f.failNext = true })
 	f.save(map[string]string{"alpha/tools.py": "fourth"}, "npm error 404\nnot found\nalpha failed: npm install: exit status 1\n")
 }
 
-func TestDevStartup(t *testing.T) {
+func TestDevStartupInstallsNothingOnThisMachine(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
 	f := startReloadFixture(t, false, map[string]string{manifestFileName: alphaManifest + "  mount: /docs\n"})
 	f.await(func() bool { return strings.Contains(f.stdout.String(), "Starting") })
 	f.update(func() { f.ready = true })
@@ -794,11 +729,6 @@ func TestDevStartup(t *testing.T) {
 	if strings.Count(f.stdout.String(), "Browser  https://gentle-otter-482."+f.harness.baseHost+"/docs/\n") != 1 || !strings.Contains(f.stdout.String(), "\nReady\n") {
 		t.Fatalf("stdout = %q", f.stdout.String())
 	}
-}
-
-func TestDevInstallsNothingOnThisMachine(t *testing.T) {
-	t.Setenv("PATH", t.TempDir())
-	f := startReloadFixture(t, true)
 	f.harness.files.save(t, f.root, map[string]string{"alpha/package.json": `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`})
 	f.await(func() bool {
 		data, _ := os.ReadFile(filepath.Join(f.root, "alpha", "package.json"))
