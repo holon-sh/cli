@@ -12,9 +12,9 @@ function fakeHolon(dir, args) {
   const flag = (name) => args[args.indexOf(name) + 1];
   fs.appendFileSync(file("calls"), args.join(" ") + "\n");
   const sessions = JSON.parse(fs.readFileSync(file("sessions.json"), "utf8"));
-  if (args[2] === "session") delete sessions[args[4]];
+  if (args[2] === "session" && sessions[args[4]]) sessions[args[4]] = "deleting";
   if (args[2] === "dev") {
-    const failure = fs.readFileSync(file("fail"), "utf8");
+    const failure = sessions[flag("--session")] === "deleting" ? "holon: execution cannot be updated\n" : fs.readFileSync(file("fail"), "utf8");
     if (failure) {
       process.stderr.write(failure);
       process.exitCode = 1;
@@ -90,7 +90,7 @@ async function act({ state = "open", sha = "abc", fork = "acme/website", ref = "
 const dev = "--yes holon-types@latest dev --detach --json --session website-pr-7-123 --ttl 168h";
 const remove = "--yes holon-types@latest session delete website-pr-7-123";
 const preview = () => gh.comments.filter((comment) => comment.user.type === "Bot");
-const expiry = () => JSON.parse(readFileSync(join(dir, "sessions.json"), "utf8"))["website-pr-7-123"];
+const sessions = () => JSON.parse(readFileSync(join(dir, "sessions.json"), "utf8"));
 const states = (deployment) => deployment.statuses.map(({ state }) => state);
 const shown = (body) => body.slice(body.indexOf(" -->\n\n") + 6);
 const readyAt = (sha) => `**Holon preview** · Ready at ${sha} · [Log](${log})\n\n${ready}\n\n`;
@@ -144,17 +144,18 @@ test("closing after the preview was ready deletes it, retires the deployment and
 test("a pull request merged before its first run gets a preview that stays for 24 hours", async () => {
   gh.pull = { state: "closed", head: { sha: "abc" } };
   await act({ state: "closed", merged_at: "2026-12-17T10:00:00Z" });
-  assert.equal(expiry(), "2026-12-18T18:03:00.000Z");
+  assert.deepEqual(sessions(), { "website-pr-7-123-merged": "2026-12-18T18:03:00.000Z" });
   assert.equal(shown(preview()[0].body), readyAt("abc") + "Merged before its preview was ready, so it stays until 2026-12-18 18:03 UTC.");
   assert.deepEqual(states(gh.deployments[0]), ["in_progress", "success"]);
 });
 
 test("a pull request merged while its first preview was building keeps it for 24 hours, not the 7 days that build gave it", async () => {
   await act();
-  assert.equal(expiry(), "2026-12-24T18:03:00.000Z");
+  assert.deepEqual(sessions(), { "website-pr-7-123": "2026-12-24T18:03:00.000Z" });
   gh.pull = { state: "closed", head: { sha: "abc" } };
   await act({ state: "closed", merged_at: "2026-12-17T10:00:00Z" });
-  assert.equal(expiry(), "2026-12-18T18:03:00.000Z");
+  assert.equal(process.exitCode, undefined);
+  assert.deepEqual(sessions(), { "website-pr-7-123": "deleting", "website-pr-7-123-merged": "2026-12-18T18:03:00.000Z" });
   assert.ok(shown(preview()[0].body).endsWith("Merged before its preview was ready, so it stays until 2026-12-18 18:03 UTC."));
 });
 

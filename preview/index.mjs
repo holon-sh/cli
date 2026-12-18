@@ -61,8 +61,9 @@ async function main() {
   if (pull.head.repo?.full_name !== process.env.GITHUB_REPOSITORY) return console.log("Pull requests from forks get no preview.");
   const current = await github("GET", `pulls/${pull.number}`);
   if (current.state !== pull.state || current.head.sha !== pull.head.sha) return console.log("The pull request has changed since this event.");
-  const suffix = `-pr-${pull.number}-${pull.id}`;
-  const session = repository.name.toLowerCase().replaceAll(/[^a-z0-9]+/g, "-").slice(0, 63 - suffix.length).replaceAll(/^-+|-+$/g, "") + suffix;
+  const pr = `-pr-${pull.number}-${pull.id}`;
+  const named = (suffix) => repository.name.toLowerCase().replaceAll(/[^a-z0-9]+/g, "-").slice(0, 63 - suffix.length).replaceAll(/^-+|-+$/g, "") + suffix;
+  const session = named(pr);
   let { value: comment } = await comments(`issues/${pull.number}/comments`).next();
   const state = comment ? stateOf(comment) : {};
   const write = async (...lines) => {
@@ -86,9 +87,11 @@ async function main() {
   await write(`Building ${sha} · [Log](${run})`);
   let dev;
   try {
-    // A session's expiry only ever moves later, so a kept preview starts a new one to last just keptTtl.
+    // A session's expiry only ever moves later, and a deleted session holds its name until it is gone,
+    // so a kept preview replaces the pull request's session with one of its own.
     if (kept) await holon("session", "delete", session);
-    dev = JSON.parse(await holon("dev", ...process.env.INPUT_APPS.split(/\s+/).filter(Boolean), "--detach", "--json", "--session", session, "--ttl", `${kept ? keptTtl : ttl}h`));
+    const [target, hours] = kept ? [named(`${pr}-merged`), keptTtl] : [session, ttl];
+    dev = JSON.parse(await holon("dev", ...process.env.INPUT_APPS.split(/\s+/).filter(Boolean), "--detach", "--json", "--session", target, "--ttl", `${hours}h`));
   } catch (error) {
     const lines = (error.stderr || error.message).trim().split("\n");
     const last = lines.findLastIndex((line) => line.startsWith("holon: "));
