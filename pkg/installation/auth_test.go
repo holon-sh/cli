@@ -346,7 +346,7 @@ func TestMachineCredentials(t *testing.T) {
 		t.Fatalf("machine authentication on anonymous installation: %v", err)
 	}
 	github := machineTestConfig(t, server).Auth
-	github.Env = append(github.Env[:1:1], "ACTIONS_ID_TOKEN_REQUEST_URL=https://github.example/token?v=1")
+	github.Env = append(github.Env[:1], "ACTIONS_ID_TOKEN_REQUEST_URL=https://github.example/token?v=1")
 	if manager, err := NewClient(t.Context(), github); err != nil {
 		t.Fatalf("GitHub Actions token on anonymous installation: %v", err)
 	} else if token, err := manager.controlToken(t.Context()); token != "" || err != nil {
@@ -385,10 +385,9 @@ func TestGitHubActionsSignIn(t *testing.T) {
 		issued = append(issued, "e30."+base64.RawURLEncoding.EncodeToString(claims)+".c2ln")
 		installationtest.WriteJSON(w, map[string]string{"value": issued[len(issued)-1]})
 	})
-	manager, err := NewClient(t.Context(), ClientConfig{
-		Env:        []string{"HOLON_ORIGIN=" + server.URL, "ACTIONS_ID_TOKEN_REQUEST_URL=https://github.example/token-request?api-version=2.0", "ACTIONS_ID_TOKEN_REQUEST_TOKEN=runner-secret"},
-		HTTPClient: installationtest.OriginClient(server), ConfigDir: t.TempDir(),
-	})
+	config := machineTestConfig(t, server).Auth
+	config.Env = append(config.Env[:1], "ACTIONS_ID_TOKEN_REQUEST_URL=https://github.example/token-request?api-version=2.0", "ACTIONS_ID_TOKEN_REQUEST_TOKEN=runner-secret")
+	manager, err := NewClient(t.Context(), config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -400,7 +399,7 @@ func TestGitHubActionsSignIn(t *testing.T) {
 	}
 	status, refusal = http.StatusUnauthorized, `{"error":"invalid_client"}`
 	_, err = manager.resourceToken(t.Context(), admin+"/refused")
-	link := "https://holon.tools/cloud/?connect=" + url.QueryEscape(strings.TrimPrefix(server.URL, "https://")) + "&subject=repo%3Aacme%2Fwebsite%3Apull_request"
+	link := "https://holon.tools/cloud/?connect=" + url.QueryEscape(strings.TrimPrefix(server.URL, "https://")) + "&subject=" + url.QueryEscape(subject)
 	if err == nil || !strings.Contains(err.Error(), "subject "+subject+";") || !strings.Contains(err.Error(), link) ||
 		strings.Contains(err.Error(), issued[2]) || strings.Contains(err.Error(), "runner-secret") {
 		t.Fatalf("refused subject: %v", err)

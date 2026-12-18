@@ -92,7 +92,8 @@ func credentialTarget(info *protocol.OAuthInfo) protocol.OAuthInfo {
 type Client struct {
 	hookSent    map[string]time.Time
 	machine     *clientcredentials.Config
-	github      *githubIdentity
+	githubURL   string
+	githubToken string
 	output      io.Writer
 	interactive bool
 
@@ -116,7 +117,7 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		return nil, err
 	}
 	manager.client.installationUID = manager.info.Installation.UID
-	if manager.machine != nil && manager.github == nil && manager.info.OAuth == nil {
+	if manager.machine != nil && manager.githubURL == "" && manager.info.OAuth == nil {
 		return nil, errors.New("service-account authentication requires an identity-enabled installation")
 	}
 	return manager, nil
@@ -141,7 +142,7 @@ func newLocalAuthManager(config ClientConfig) (*Client, error) {
 		}
 	} else if request := commandenv.Value(env, "ACTIONS_ID_TOKEN_REQUEST_URL"); request != "" {
 		manager.machine = &clientcredentials.Config{AuthStyle: oauth2.AuthStyleInParams}
-		manager.github = &githubIdentity{url: request, token: commandenv.Value(env, "ACTIONS_ID_TOKEN_REQUEST_TOKEN")}
+		manager.githubURL, manager.githubToken = request, commandenv.Value(env, "ACTIONS_ID_TOKEN_REQUEST_TOKEN")
 	}
 	dir, err := clientConfigDir(config.ConfigDir)
 	if err != nil {
@@ -544,7 +545,7 @@ func (m *Client) machineToken(ctx context.Context, audience string) (*oauth2.Tok
 	credentials.TokenURL = config.Endpoint.TokenURL
 	credentials.EndpointParams = url.Values{"resource": {audience}}
 	var assertion string
-	if m.github != nil {
+	if m.githubURL != "" {
 		if assertion, err = m.githubAssertion(ctx); err != nil {
 			return nil, err
 		}
@@ -552,7 +553,7 @@ func (m *Client) machineToken(ctx context.Context, audience string) (*oauth2.Tok
 		credentials.EndpointParams.Set("client_assertion", assertion)
 	}
 	token, err := credentials.Token(m.oauthContext(ctx))
-	if failure, ok := errors.AsType[*oauth2.RetrieveError](err); ok && failure.ErrorCode == "invalid_client" && m.github != nil {
+	if failure, ok := errors.AsType[*oauth2.RetrieveError](err); ok && failure.ErrorCode == "invalid_client" && m.githubURL != "" {
 		var claims struct{ Sub string }
 		_ = runtimecontract.DecodeContextClaims(assertion, &claims)
 		host := strings.TrimPrefix(m.client.baseURL, protocol.HTTPSPrefix)
@@ -569,14 +570,12 @@ func (m *Client) machineToken(ctx context.Context, audience string) (*oauth2.Tok
 	return token, nil
 }
 
-type githubIdentity struct{ url, token string }
-
 func (m *Client) githubAssertion(ctx context.Context) (string, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, m.github.url+"&audience="+url.QueryEscape(m.info.OAuth.Issuer), nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, m.githubURL+"&audience="+url.QueryEscape(m.info.OAuth.Issuer), nil)
 	if err != nil {
 		return "", err
 	}
-	request.Header.Set(protocol.HeaderAuthorization, "Bearer "+m.github.token)
+	request.Header.Set(protocol.HeaderAuthorization, "Bearer "+m.githubToken)
 	status, body, err := m.identityRequest(request)
 	var issued struct{ Value string }
 	if err != nil || status != http.StatusOK || json.Unmarshal(body, &issued) != nil || issued.Value == "" {
