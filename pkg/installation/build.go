@@ -109,7 +109,7 @@ func (u *imageUpload) push(
 		if options.host == protocol.AdminHost && grant.Grant != "" {
 			ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 			defer cancel()
-			record := mcpregistry.BuildRecord(app.resolved.App, app.resolved.Env, app.resolved.descriptor)
+			record := mcpregistry.BuildRecord(app.resolved.App, app.resolved.descriptor)
 			if _, err = appartifact.Publish(ctx, repository, pushed, record, options.host); err != nil {
 				return err
 			}

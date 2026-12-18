@@ -261,7 +261,9 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 func appsByName(apps []protocol.App) map[string]protocol.App {
 	byName := make(map[string]protocol.App, len(apps))
 	for _, app := range apps {
-		byName[app.Name] = app
+		if !app.Inherited {
+			byName[app.Name] = app
+		}
 	}
 	return byName
 }

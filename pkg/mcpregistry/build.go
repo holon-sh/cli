@@ -6,16 +6,10 @@ import (
 	"github.com/holon-sh/protocol"
 )
 
-func BuildRecord(app protocol.App, catalogEnv map[string]protocol.Input, descriptor *Descriptor) protocol.BuildRecord {
+func BuildRecord(app protocol.App, descriptor *Descriptor) protocol.BuildRecord {
 	record := protocol.BuildRecord{SchemaVersion: 1, AppName: app.Name, Runtime: app.BuildRuntime, UnsupportedReasons: []string{}}
 	record.Runtime.Env = map[string]protocol.Input{}
-	maps.Copy(record.Runtime.Env, catalogEnv)
-	for name, input := range app.Env {
-		if _, declared := record.Runtime.Env[name]; declared {
-			continue
-		}
-		record.Runtime.Env[name] = protocol.Input{IsRequired: input.IsRequired || input.Value != nil, IsSecret: input.IsSecret}
-	}
+	maps.Copy(record.Runtime.Env, app.Env)
 	if app.OAuth != nil {
 		record.UnsupportedReasons = append(record.UnsupportedReasons, "This build requires deployment OAuth configuration; deploy it with the CLI.")
 	}

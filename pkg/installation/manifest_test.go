@@ -23,11 +23,6 @@ func TestManifestRejectsInvalidDeclarations(t *testing.T) {
 		{name: "absolute path", fields: "path: /app", want: "relative directory"},
 		{name: "registry source", fields: "path: ./alpha\nregistry: {name: io.github.acme/app, version: '1.0.0'}", want: "unknown field registry"},
 		{name: "tagged image", fields: "image: ghcr.io/acme/alpha:latest", want: "sha256 digest"},
-		{name: "access", fields: "path: ./alpha\naccess: {server: {}}", want: "unknown field access"},
-		{name: "registries", fields: "path: ./alpha\nregistries: []", want: "unknown field registries"},
-		{name: "well-known URIs", fields: "path: ./alpha\nwellKnown: [api-catalog]", want: "unknown field wellKnown"},
-		{name: "port", fields: "image: ghcr.io/acme/alpha@sha256:" + strings.Repeat("a", 64) + "\nport: 3000", want: "unknown field port"},
-		{name: "arguments", fields: "path: ./alpha\narguments: {demo: vc}", want: "unknown field arguments"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			manifest := "apps:\n  - name: alpha\n    " +

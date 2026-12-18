@@ -347,6 +347,8 @@ func TestDevSaves(t *testing.T) {
 		name       string
 		files      map[string]string
 		rule       *protocol.AppAccess
+		inherited  bool
+		want       *protocol.AppAccess
 		failReload bool
 		unsaved    bool
 		saves      []map[string]string
@@ -371,8 +373,17 @@ func TestDevSaves(t *testing.T) {
 		{
 			name:  "a holon.yaml change keeps the session's rule, whose tool rule for a tool the app stops listing is reported",
 			rule:  &protocol.AppAccess{Server: &protocol.AccessRule{}, Tools: map[string]protocol.AccessRule{"lookup_first": {}}},
+			want:  &protocol.AppAccess{Server: &protocol.AccessRule{}, Tools: map[string]protocol.AccessRule{"lookup_first": {}}},
 			saves: []map[string]string{{manifestFileName: alphaManifest + "# comment\n"}, {"alpha/tools.py": "second"}},
 			lines: []string{"alpha ready", "alpha: access.tools[lookup_first]"}, reloads: 1,
+		},
+		{
+			name:      "a holon.yaml change sends an app the session only inherits with the sign-in default, not production's rule",
+			rule:      &protocol.AppAccess{Server: &protocol.AccessRule{}},
+			inherited: true,
+			want:      &protocol.AppAccess{Server: &protocol.AccessRule{OAuth: &protocol.OAuthRequirement{}}},
+			saves:     []map[string]string{{manifestFileName: alphaManifest + "  mount: /notes\n"}},
+			lines:     []string{"alpha ready"},
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -382,7 +393,7 @@ func TestDevSaves(t *testing.T) {
 			f.update(func() {
 				f.failNext, f.unsaved, updates = test.failReload, test.unsaved, f.updates
 				if test.rule != nil {
-					f.served[0].Access = test.rule
+					f.served[0].Access, f.served[0].Inherited = test.rule, test.inherited
 				}
 			})
 			for i, files := range test.saves {
@@ -396,8 +407,8 @@ func TestDevSaves(t *testing.T) {
 			}
 			f.mu.Lock()
 			defer f.mu.Unlock()
-			if test.rule != nil && (f.updates == updates || !reflect.DeepEqual(f.served[0].Access, test.rule)) {
-				t.Fatalf("after %d updates the session's alpha access is %+v, want %+v", f.updates-updates, f.served[0].Access, test.rule)
+			if test.want != nil && (f.updates == updates || !reflect.DeepEqual(f.served[0].Access, test.want)) {
+				t.Fatalf("after %d updates the session's alpha access is %+v, want %+v", f.updates-updates, f.served[0].Access, test.want)
 			}
 		})
 	}
