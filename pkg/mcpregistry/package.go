@@ -110,13 +110,12 @@ func (p Package) publishedValue(name string) (string, bool) {
 	return "", false
 }
 
-func (p Package) App(values map[string]Value) (protocol.App, error) {
+func (p Package) App() (protocol.App, error) {
 	env, templates, err := p.environmentInputs()
 	if err != nil {
 		return protocol.App{}, err
 	}
 	args := []protocol.Template{}
-	used := map[string]bool{}
 	for index, spec := range p.PackageArguments {
 		input, variables, err := spec.Parse()
 		if err == nil {
@@ -146,26 +145,8 @@ func (p Package) App(values map[string]Value) (protocol.App, error) {
 			if _, exists := env[key]; exists || !protocol.ValidEnvName(key) {
 				return protocol.App{}, fmt.Errorf("argument %s must convert to a unique environment name, not %q", id, key)
 			}
-			used[id] = true
 			input.IsRequired = input.IsRequired || separate || spec.Type == "positional" && index != len(p.PackageArguments)-1
 			env[key] = input
-			if bound, supplied := values[id]; supplied {
-				switch {
-				case bound.Value != nil && input.IsSecret:
-					err = errors.New("input requires a secret reference, not a literal")
-				case bound.Value != nil && !protocol.ValidInputValue(*bound.Value):
-					err = errors.New("input must be single-line text without NUL characters")
-				case bound.Value != nil:
-					env[key] = protocol.Input{Value: bound.Value}
-				case !input.IsSecret:
-					err = errors.New("secret references require isSecret in their declaration")
-				case bound.Secret != key:
-					err = fmt.Errorf("secret reference must name the input %s", key)
-				}
-				if err != nil {
-					return protocol.App{}, fmt.Errorf("argument %s: %w", id, err)
-				}
-			}
 			value = "{" + key + "}"
 		}
 		switch {
@@ -175,11 +156,6 @@ func (p Package) App(values map[string]Value) (protocol.App, error) {
 			args = append(args, spec.Name, value)
 		default:
 			args = append(args, spec.Name+"="+value)
-		}
-	}
-	for id := range values {
-		if !used[id] {
-			return protocol.App{}, fmt.Errorf("unknown argument %s", id)
 		}
 	}
 	if !protocol.ValidArgs(env, args) || !protocol.ValidEnvTemplates(env, templates) {

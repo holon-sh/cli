@@ -10,8 +10,6 @@ import (
 	"slices"
 	"strings"
 
-	"k8s.io/utils/ptr"
-
 	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/protocol"
 )
@@ -42,16 +40,9 @@ func resolveManifestGraph(ctx context.Context, manifest manifestSpec, apps ...st
 			}
 			return manifestSpec{}, err
 		}
-		access := cmp.Or(app.Access, manifest.access, manifest.deployed[name].Access)
-		if access == nil {
-			return manifestSpec{}, fmt.Errorf("app %s needs an access rule: pass --public or --oauth", name)
-		}
-		registries := app.Registries
-		if !slices.ContainsFunc(manifest.Apps, func(declared manifestApp) bool { return declared.Name == name }) {
-			registries = manifest.deployed[name].Registries
-		}
+		stored := manifest.deployed[name]
 		app.resolved = resolvedApp{App: protocol.App{
-			Name: app.Name, Mount: app.Mount, Image: app.Image, Access: access, Registries: registries, WellKnown: app.WellKnown,
+			Name: app.Name, Mount: app.Mount, Image: app.Image, Access: stored.Access, Registries: stored.Registries,
 		}}
 		if app.Path != "" {
 			info, statErr := os.Stat(app.Path)
@@ -75,6 +66,7 @@ func resolveManifestGraph(ctx context.Context, manifest manifestSpec, apps ...st
 		}
 		if descriptor := app.resolved.descriptor; descriptor != nil {
 			descriptor.Declare(&app.resolved.BuildRuntime)
+			app.resolved.WellKnown = descriptor.WellKnown
 		}
 		if err := cmp.Or(resolveApp(&app), app.resolved.Egress.Validate(app.resolved.Env)); err != nil {
 			return manifestSpec{}, fmt.Errorf("%s: %w", name, err)
@@ -142,19 +134,12 @@ func resolveApp(app *manifestApp) error {
 		}
 	}
 	app.resolved.stdio = pkg.Transport.Type == "stdio"
-	catalog, err := pkg.App(nil)
+	catalog, err := pkg.App()
 	if err != nil {
 		return err
 	}
-	app.resolved.catalogEnv = catalog.Env
-	declared := catalog
-	if len(app.Arguments) != 0 {
-		if declared, err = pkg.App(app.Arguments); err != nil {
-			return err
-		}
-	}
-	app.resolved.Env, app.resolved.EnvTemplates, app.resolved.Args = declared.Env, declared.EnvTemplates, declared.Args
-	app.resolved.Port = int32(cmp.Or(ptr.Deref(app.Port, 0), port, 3000))
+	app.resolved.Env, app.resolved.EnvTemplates, app.resolved.Args = catalog.Env, catalog.EnvTemplates, catalog.Args
+	app.resolved.Port = int32(cmp.Or(port, 3000))
 	return nil
 }
 

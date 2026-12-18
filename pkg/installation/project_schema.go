@@ -17,13 +17,10 @@ import (
 	"github.com/swaggest/refl"
 	"golang.org/x/text/language"
 	"golang.org/x/text/message"
-
-	"github.com/holon-sh/cli/pkg/mcpregistry"
 )
 
 func ProjectJSONSchema() ([]byte, error) {
 	reflector := configurationReflector()
-	reflector.AddTypeMapping(mcpregistry.Value{}, jsonschema.OneOf("", secretReference{}))
 	reflected, err := reflector.Reflect(manifestSpec{}, jsonschema.InterceptNullability(func(p jsonschema.InterceptNullabilityParams) {
 		p.Schema.RemoveType(jsonschema.Null)
 	}))

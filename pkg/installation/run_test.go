@@ -91,13 +91,12 @@ func TestRunRejectsInvalidInputs(t *testing.T) {
 func TestRunPreparationFailures(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name, command, access, pkg, prefix, edit, failure, want string
-		files                                                   map[string]string
-		contractRan, checkRan                                   *runtimecontract.Ran
-		base                                                    *digest.Digest
-		session                                                 bool
+		name, command, pkg, prefix, edit, failure, want string
+		files                                           map[string]string
+		contractRan, checkRan                           *runtimecontract.Ran
+		base                                            *digest.Digest
+		session                                         bool
 	}{
-		{name: "oauth without identity", command: "dev", access: "--oauth", want: "requires a configured identity provider"},
 		{name: "start script", command: "dev", pkg: `{"private":true,"main":"index.js"}`, want: "ship it as an image: app"},
 		{name: "registry off", command: "deploy", prefix: "registry.example/apps", want: "ship it as an image: app"},
 		{name: "unsupported recipe", command: "deploy", files: map[string]string{"bun.lock": ""}, want: "ship it as an image: app"},
@@ -153,7 +152,7 @@ func TestRunPreparationFailures(t *testing.T) {
 			})
 			h.start(t)
 			var stderr bytes.Buffer
-			err := executeCommand(t.Context(), []string{tc.command, "alpha=" + root, cmp.Or(tc.access, "--public")}, nil, &stderr, h.run)
+			err := executeCommand(t.Context(), []string{tc.command, "alpha=" + root}, nil, &stderr, h.run)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error=%v stderr=%q, want %q", err, stderr.String(), tc.want)
 			}
@@ -338,7 +337,7 @@ func apiSession(names ...string) map[string]any {
 func TestRunDevRemoteWithoutBuildContext(t *testing.T) {
 	root := t.TempDir()
 	t.Chdir(root)
-	testfiles.Write(t, root, map[string]string{manifestFileName: "apps:\n- name: unused\n  path: ./not-checked-out\n  access: {server: {}}\n"})
+	testfiles.Write(t, root, map[string]string{manifestFileName: "apps:\n- name: unused\n  path: ./not-checked-out\n"})
 	want := map[string]string{"alpha": "https://alpha.example/mcp", "delta": "https://delta.example/mcp"}
 	h := newRunHarness(t)
 	h.control.Handle([]string{protocol.ToolCreateSession, protocol.ToolGetSession}, nil, func(w http.ResponseWriter, r *http.Request) {
@@ -364,10 +363,69 @@ func TestRunDevRemoteWithoutBuildContext(t *testing.T) {
 	h.start(t)
 	fc := testingclock.NewFakeClock(time.Now())
 	h.run.Clock = fc
-	stdout, _, stop := startDev(t, h.run, "delta=https://delta.example/mcp", "alpha=https://alpha.example/mcp", "delta", "--public")
+	stdout, _, stop := startDev(t, h.run, "delta=https://delta.example/mcp", "alpha=https://alpha.example/mcp", "delta")
 	stepUntil(t, fc, workflowPoll, func() bool { return strings.Contains(stdout.String(), "/mcp/alpha") })
 	if err := stop(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDeployAccessAndRegistries(t *testing.T) {
+	signIn := &protocol.AppAccess{Server: &protocol.AccessRule{OAuth: &protocol.OAuthRequirement{}}}
+	stored := protocol.App{
+		Name: "hosted", Remote: &protocol.Remote{URL: "https://mcp.example/mcp"}, Registries: []string{},
+		Access: &protocol.AppAccess{Server: &protocol.AccessRule{OAuth: &protocol.OAuthRequirement{Scopes: []string{"app:hosted:read"}}}},
+	}
+	for _, test := range []struct {
+		name     string
+		stored   []protocol.App
+		identity bool
+		want     protocol.App
+	}{
+		{
+			name: "an app in production keeps its rule and registries", stored: []protocol.App{stored}, identity: true,
+			want: protocol.App{Access: stored.Access, Registries: stored.Registries},
+		},
+		{name: "a new app requires sign-in", identity: true, want: protocol.App{Access: signIn}},
+		{name: "a new app is public without an identity provider", want: protocol.App{Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := newRunHarness(t)
+			if !test.identity {
+				h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
+					installationtest.WriteJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: h.server.URL, UID: "test-installation"}})
+				})
+			}
+			var sent []protocol.App
+			h.control.Handle([]string{protocol.ToolGetSession, protocol.ToolUpdateSession}, map[string]string{"session": "production"},
+				func(w http.ResponseWriter, r *http.Request) {
+					apps := test.stored
+					if installationtest.ToolName(r) == protocol.ToolUpdateSession {
+						var input protocol.UpdateSessionRequest
+						if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+							t.Error(err)
+						}
+						sent, apps = input.Desired.Apps, input.Desired.Apps
+					} else if apps == nil {
+						http.NotFound(w, r)
+						return
+					}
+					installationtest.WriteJSON(w, protocol.SessionResponse{
+						Name: "production", UID: "production-uid", Revision: "1", Apps: apps,
+						Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}},
+					})
+				})
+			h.start(t)
+			if err := executeCommand(t.Context(), []string{"deploy", "hosted=https://mcp.example/mcp"}, nil, nil, h.run); err != nil {
+				t.Fatal(err)
+			}
+			if len(sent) != 1 {
+				t.Fatalf("deployed apps = %+v", sent)
+			}
+			if got := (protocol.App{Access: sent[0].Access, Registries: sent[0].Registries}); !reflect.DeepEqual(got, test.want) {
+				t.Fatalf("access and registries = %+v, %#v; want %+v, %#v", got.Access.Server, got.Registries, test.want.Access.Server, test.want.Registries)
+			}
+		})
 	}
 }
 
@@ -401,11 +459,9 @@ func TestRunDeployLifecycle(t *testing.T) {
 	if err := os.WriteFile(manifestPath, []byte(`apps:
   - name: prod
     mount: /
-    access: {server: {}}
     path: .
   - name: worker
     image: registry.example/source@`+worker.Digest.String()+`
-    access: {server: {}}
 `), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -501,7 +557,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 	runConfig := h.run
 	runConfig.Clock = buildClock
 	var output, diagnostics bytes.Buffer
-	deploy := []string{"deploy", "--file", manifestPath, "hosted=https://mcp.example/mcp", "prod", "worker", "--public"}
+	deploy := []string{"deploy", "--file", manifestPath, "hosted=https://mcp.example/mcp", "prod", "worker"}
 	if err := executeCommand(t.Context(), deploy, &output, &diagnostics, runConfig); err != nil {
 		t.Fatal(err)
 	}

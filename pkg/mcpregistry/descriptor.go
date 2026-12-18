@@ -34,10 +34,11 @@ type Descriptor struct {
 			Holon json.RawMessage `json:"sh.holon"`
 		} `json:"io.modelcontextprotocol.registry/publisher-provided"`
 	} `json:"_meta"`
-	Requires map[string]Requirement `json:"-"`
-	MayAct   []string               `json:"-"`
-	Egress   wire.Egress            `json:"-"`
-	Reach    wire.Reach             `json:"-"`
+	Requires  map[string]Requirement `json:"-"`
+	MayAct    []string               `json:"-"`
+	Egress    wire.Egress            `json:"-"`
+	Reach     wire.Reach             `json:"-"`
+	WellKnown []string               `json:"-"`
 }
 
 type HolonMetadata struct {
@@ -46,6 +47,8 @@ type HolonMetadata struct {
 	Egress wire.Egress `description:"Outbound TCP destinations: DNS names or IP addresses; {NAME} is a non-secret input." json:"egress,omitzero" nullable:"false"`
 
 	Reach wire.Reach `description:"How far the calls this server makes for a person go: without it, the apps it requires; person asks each person to let it act as them on any app they can use." enum:"person" json:"reach,omitempty"`
+
+	WellKnown []string `description:"Well-known URIs that an app mounted at / answers itself, by name: oauth-protected-resource is /.well-known/oauth-protected-resource. The installation answers the rest." items.maxLength:"128" items.pattern:"^[a-z0-9]([-._a-z0-9]*[a-z0-9])?$" json:"wellKnown,omitempty" maxItems:"16" uniqueItems:"true"`
 }
 
 // Requirement is one sh.holon.requires entry: empty, a published name and version, or a URL.
@@ -138,7 +141,7 @@ func parseDescriptor(data []byte, decode func([]byte, any) error) (*Descriptor, 
 		if holon.Reach != "" && holon.Reach != wire.ReachPerson {
 			return &descriptor, fmt.Errorf("sh.holon metadata: reach %q is not %q", holon.Reach, wire.ReachPerson)
 		}
-		descriptor.Requires, descriptor.Egress, descriptor.Reach = holon.Requires, holon.Egress, holon.Reach
+		descriptor.Requires, descriptor.Egress, descriptor.Reach, descriptor.WellKnown = holon.Requires, holon.Egress, holon.Reach, holon.WellKnown
 	}
 	for name, ref := range descriptor.Requires {
 		if !wire.ValidAppName(name) {
