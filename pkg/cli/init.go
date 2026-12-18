@@ -94,7 +94,7 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 	if !typegen.ValidServerName(name) || typegen.ServerKey(name) == "" {
 		return fmt.Errorf("%s is not an MCP server name such as io.github.acme/%s", name, app)
 	}
-	if tool := tools[language]; tool != "" {
+	if tool := map[string]string{typegen.TargetGo: "go", typegen.TargetPy: "uv"}[language]; tool != "" {
 		if _, err := exec.LookPath(tool); err != nil {
 			return fmt.Errorf("a %s app needs %s; install it and run holon init again", language, tool)
 		}
@@ -120,9 +120,7 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 	if err != nil {
 		return err
 	}
-	if len(created) > 0 {
-		fmt.Fprintf(stderr, "%s: wrote %s\n", app, strings.Join(created, ", "))
-	}
+	fmt.Fprintf(stderr, "%s: wrote %s\n", app, strings.Join(created, ", "))
 	if len(changed) > 0 {
 		fmt.Fprintf(stderr, "%s: updated %s\n", app, strings.Join(changed, ", "))
 	}
@@ -180,9 +178,6 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 	}
 	return nil
 }
-
-// tools are the toolchains an app in a language needs besides its Node.js package manager.
-var tools = map[string]string{typegen.TargetGo: "go", typegen.TargetPy: "uv"}
 
 // manifestFor is the holon.yaml an app in dir joins, and the app's path in it: the working
 // directory's when dir is inside it, or else dir's.

@@ -64,15 +64,14 @@ type apiClient struct {
 	baseURL         string
 	installationUID string
 	client          *http.Client
-	timeout         time.Duration
 }
 
-func newAPIClient(origin string, transport *http.Client, timeout time.Duration) *apiClient {
+func newAPIClient(origin string, transport *http.Client) *apiClient {
 	client := *cmp.Or(transport, http.DefaultClient)
 	client.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
-	return &apiClient{baseURL: origin, client: &client, timeout: cmp.Or(timeout, defaultHTTPTimeout)}
+	return &apiClient{baseURL: origin, client: &client}
 }
 
 func (c *apiClient) send(ctx context.Context, path string, request apiRequest, result any) error {
@@ -83,12 +82,12 @@ func (c *apiClient) send(ctx context.Context, path string, request apiRequest, r
 	case request.Body != nil:
 		method = http.MethodPost
 		var cancel context.CancelFunc
-		reqCtx, cancel = context.WithTimeout(ctx, max(c.timeout, 5*time.Minute))
+		reqCtx, cancel = context.WithTimeout(ctx, 5*time.Minute)
 		defer cancel()
 		client.Timeout = 0
 	case request.Stream == nil:
 		var cancel context.CancelFunc
-		reqCtx, cancel = context.WithTimeout(ctx, c.timeout)
+		reqCtx, cancel = context.WithTimeout(ctx, defaultHTTPTimeout)
 		defer cancel()
 	default:
 		client.Timeout = 0

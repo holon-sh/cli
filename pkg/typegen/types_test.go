@@ -29,7 +29,7 @@ func check(t *testing.T, app string) (string, error) {
 // typeScriptApp checks generated clients against the installed SDK and compiler.
 func typeScriptApp(t *testing.T) string {
 	t.Helper()
-	needNode(t)
+	need(t, "typescript")
 	app := t.TempDir()
 	put(t, app, "package.json", `{"type":"module","dependencies":{"holon-sh":"^0.0.1"}}`)
 	put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","allowImportingTsExtensions":true}}`)

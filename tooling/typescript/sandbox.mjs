@@ -107,9 +107,7 @@ export function createSandbox(root, vendor, clients) {
       const value = parse(readFileSync(file, "utf8"));
       created = new vm.SyntheticModule(["default"], function () { this.setExport("default", value); }, { identifier: url, context });
     } else if (format === "commonjs") {
-      const exports = require(file);
-      const names = [...new Set(["default", ...Object.keys(Object(exports))])];
-      created = new vm.SyntheticModule(names, function () { for (const name of names) this.setExport(name, name === "default" ? exports : exports[name]); }, { identifier: url, context });
+      created = synthetic(url, require(file));
     } else {
       created = new vm.SourceTextModule(source(file, url, ts.ModuleKind.ESNext), {
         identifier: url, context,
@@ -147,12 +145,13 @@ export function createSandbox(root, vendor, clients) {
 
   function builtin(name) {
     const key = `node:${name}`;
-    if (!modules.has(key)) {
-      const exported = stubs(name);
-      const names = ["default", ...Object.keys(exported)];
-      modules.set(key, new vm.SyntheticModule(names, function () { for (const n of names) this.setExport(n, n === "default" ? exported : exported[n]); }, { identifier: key, context }));
-    }
+    if (!modules.has(key)) modules.set(key, synthetic(key, stubs(name)));
     return modules.get(key);
+  }
+
+  function synthetic(identifier, exported) {
+    const names = [...new Set(["default", ...Object.keys(Object(exported))])];
+    return new vm.SyntheticModule(names, function () { for (const name of names) this.setExport(name, name === "default" ? exported : exported[name]); }, { identifier, context });
   }
 
   // require evaluates a CommonJS file in the context, resolving its requires through the loader.
@@ -188,7 +187,6 @@ export function createSandbox(root, vendor, clients) {
   }
 
   return {
-    context,
     import: async file => (await evaluate(load(realpathSync(file)))).namespace,
     resolve: (specifier, referrer) => resolveSpecifier(specifier, realpathSync(referrer), ["import", "node"]).file,
     // diagnostic rewrites transpiled positions to the original source and names missing capabilities.

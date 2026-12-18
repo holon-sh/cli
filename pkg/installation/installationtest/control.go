@@ -1,11 +1,9 @@
 package installationtest
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -39,11 +37,7 @@ func NewControlFixtures(t *testing.T, mux *http.ServeMux) *ControlFixtures {
 				Arguments json.RawMessage `json:"arguments"`
 			} `json:"params"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-			t.Error(err)
-			http.Error(w, "invalid MCP", http.StatusBadRequest)
-			return
-		}
+		_ = json.NewDecoder(r.Body).Decode(&request)
 		if request.Method == "server/discover" {
 			WriteJSON(w, map[string]any{
 				"jsonrpc": "2.0", "id": request.ID,
@@ -67,10 +61,7 @@ func NewControlFixtures(t *testing.T, mux *http.ServeMux) *ControlFixtures {
 			t.Error("missing MCP routing metadata")
 		}
 		var arguments map[string]any
-		if err := json.Unmarshal(request.Params.Arguments, &arguments); err != nil {
-			t.Error(err)
-			return
-		}
+		_ = json.Unmarshal(request.Params.Arguments, &arguments)
 		for _, fixture := range fixtures.entries {
 			matches := slices.Contains(fixture.tools, request.Params.Name)
 			for key, value := range fixture.match {
@@ -80,11 +71,8 @@ func NewControlFixtures(t *testing.T, mux *http.ServeMux) *ControlFixtures {
 				continue
 			}
 			r.Body = io.NopCloser(bytes.NewReader(request.Params.Arguments))
-			recorder := &controlRecorder{ResponseRecorder: httptest.NewRecorder(), writer: w}
+			recorder := httptest.NewRecorder()
 			fixture.handler(recorder, r)
-			if recorder.hijacked {
-				return
-			}
 			if recorder.Code == 401 || recorder.Code == 503 {
 				w.WriteHeader(recorder.Code)
 				_, _ = w.Write(recorder.Body.Bytes())
@@ -108,10 +96,7 @@ func NewControlFixtures(t *testing.T, mux *http.ServeMux) *ControlFixtures {
 				http.Error(w, "fixture", http.StatusInternalServerError)
 				return
 			}
-			WriteJSON(w, map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": mcp.CallToolResult{
-				StructuredContent: output,
-				Content:           []mcp.Content{&mcp.TextContent{Text: recorder.Body.String()}},
-			}})
+			WriteJSON(w, map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": mcp.CallToolResult{StructuredContent: output}})
 			return
 		}
 		t.Errorf("unexpected tool %s: %s", request.Params.Name, request.Params.Arguments)
@@ -122,18 +107,6 @@ func NewControlFixtures(t *testing.T, mux *http.ServeMux) *ControlFixtures {
 
 func (f *ControlFixtures) Handle(tools []string, match map[string]string, handler http.HandlerFunc) {
 	f.entries = append(f.entries, controlFixture{tools: tools, match: match, handler: handler})
-}
-
-type controlRecorder struct {
-	*httptest.ResponseRecorder
-
-	writer   http.ResponseWriter
-	hijacked bool
-}
-
-func (w *controlRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	w.hijacked = true
-	return w.writer.(http.Hijacker).Hijack()
 }
 
 func ToolName(r *http.Request) string { return r.Header.Get("Mcp-Name") }
@@ -155,16 +128,13 @@ func HTTPClient(roundTrip func(*http.Request) (*http.Response, error)) *http.Cli
 }
 
 func OriginClient(server *httptest.Server) *http.Client {
-	base := server.Client()
-	transport := base.Transport
-	client := HTTPClient(func(request *http.Request) (*http.Response, error) {
+	transport := server.Client().Transport
+	return HTTPClient(func(request *http.Request) (*http.Response, error) {
 		clone := request.Clone(request.Context())
 		clone.Host = request.URL.Host
 		clone.URL.Host = server.Listener.Addr().String()
 		return transport.RoundTrip(clone)
 	})
-	client.Timeout = base.Timeout
-	return client
 }
 
 func AssertOrigin(t *testing.T, request *http.Request, expected string) {

@@ -20,7 +20,10 @@ var bridges, _ = fs.Sub(bridgePayloads, "bridge-payloads")
 var checkedLayers sync.Map
 
 func adaptStdio(ctx context.Context, repository *remote.Repository, image ocispec.Descriptor, origin string) (ocispec.Descriptor, error) {
-	return ociimage.AdaptImage(ctx, repository, image, ociimage.AdaptOptions{
+	options := ociimage.AdaptOptions{
 		Origin: origin, Source: repository.Reference.String() + "@" + image.Digest.String(), CheckedLayers: &checkedLayers, Bridges: bridges,
+	}
+	return ociimage.Rewrite(ctx, repository, image, func(config *ociimage.Image) error {
+		return ociimage.AdaptRuntime(ctx, repository, config, options)
 	})
 }

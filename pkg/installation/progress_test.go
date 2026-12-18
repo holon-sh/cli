@@ -36,7 +36,7 @@ func TestProgressTransitions(t *testing.T) {
 			for range 2 {
 				output.working("alpha")
 				output.problem("editor imports", errors.New("write failed"))
-				output.headline("Watching for changes", progressIdle)
+				output.headline("Watching for changes", tea.ProgramStateIdle)
 			}
 			output.problem("editor imports", nil)
 			output.problem("never reported", nil)

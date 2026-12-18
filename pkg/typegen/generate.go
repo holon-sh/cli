@@ -75,13 +75,9 @@ type preparedConsumer struct {
 // Prepared holds each consumer's generated clients and the documents they pin; preparation never
 // modifies consumers.
 type Prepared struct {
-	consumers   []*preparedConsumer
-	firstByName map[string]*preparedConsumer
-	documents   map[string]*Document
-}
-
-type preparation struct {
-	*Prepared
+	consumers     []*preparedConsumer
+	firstByName   map[string]*preparedConsumer
+	documents     map[string]*Document
 	paths         map[string]*preparedSource
 	firstByOrigin map[string]*preparedConsumer
 	// fetched holds each registry and endpoint source's resolution, keyed by source.
@@ -94,26 +90,22 @@ type fetch struct {
 }
 
 // fetchSources resolves each distinct registry and endpoint source concurrently. The returned
-// function waits for every resolution and returns them by source key.
-func fetchSources(ctx context.Context, consumers []Consumer, o Options) func() map[string]*fetch {
-	fetched := map[string]*fetch{}
+// function waits for every resolution.
+func (p *Prepared) fetchSources(ctx context.Context, consumers []Consumer, o Options) func() {
 	var group sync.WaitGroup
 	for _, c := range consumers {
 		for _, source := range c.Sources {
 			switch source.Server.(type) {
 			case Registry, Endpoint:
-				if _, started := fetched[source.key()]; !started {
+				if _, started := p.fetched[source.key()]; !started {
 					result := &fetch{}
-					fetched[source.key()] = result
+					p.fetched[source.key()] = result
 					group.Go(func() { result.document, result.err = ResolveDocument(ctx, source, o) })
 				}
 			}
 		}
 	}
-	return func() map[string]*fetch {
-		group.Wait()
-		return fetched
-	}
+	return group.Wait
 }
 
 // Metadata returns each consumer's own contract document (identity, extracted contract and the
@@ -170,19 +162,18 @@ func Prepare(ctx context.Context, consumers []Consumer, options Options) (*Prepa
 		return nil, err
 	}
 	defer os.RemoveAll(root)
-	p := &preparation{
-		Prepared: &Prepared{
-			consumers:   make([]*preparedConsumer, 0, len(consumers)),
-			firstByName: make(map[string]*preparedConsumer, len(consumers)),
-			documents:   map[string]*Document{},
-		},
+	p := &Prepared{
+		consumers:     make([]*preparedConsumer, 0, len(consumers)),
+		firstByName:   make(map[string]*preparedConsumer, len(consumers)),
+		documents:     map[string]*Document{},
 		paths:         map[string]*preparedSource{},
 		firstByOrigin: map[string]*preparedConsumer{},
+		fetched:       map[string]*fetch{},
 	}
 	// Registry and endpoint sources are fetched while path sources are extracted, and stopped when
 	// preparation fails.
 	ctx, cancel := context.WithCancel(ctx)
-	fetched := fetchSources(ctx, consumers, o)
+	fetched := p.fetchSources(ctx, consumers, o)
 	defer fetched()
 	defer cancel()
 	var paths []*preparedSource
@@ -212,16 +203,16 @@ func Prepare(ctx context.Context, consumers []Consumer, options Options) (*Prepa
 	if err = extractSources(ctx, root, paths, o, true); err != nil {
 		return nil, err
 	}
-	p.fetched = fetched()
+	fetched()
 	for _, c := range p.consumers {
 		if err = p.prepareConsumer(ctx, c); err != nil {
 			return nil, err
 		}
 	}
-	return p.Prepared, nil
+	return p, nil
 }
 
-func (p *preparation) resolve(ctx context.Context, source Source) (*Document, error) {
+func (p *Prepared) resolve(ctx context.Context, source Source) (*Document, error) {
 	switch server := source.Server.(type) {
 	case Path:
 		dependency := p.paths[server.Dir]
@@ -244,7 +235,7 @@ func (p *preparation) resolve(ctx context.Context, source Source) (*Document, er
 	return fetched.document, nil
 }
 
-func (p *preparation) prepareConsumer(ctx context.Context, c *preparedConsumer) error {
+func (p *Prepared) prepareConsumer(ctx context.Context, c *preparedConsumer) error {
 	if c.document != nil {
 		return nil
 	}
@@ -320,15 +311,15 @@ func Generate(ctx context.Context, consumers []Consumer, options Options) error 
 	}
 	for _, c := range consumers {
 		for _, target := range c.Targets {
-			if c.installed(target) == nil {
-				continue
-			}
-			_, err := Install(ctx, c.Dir, options)
-			if target != TargetPy {
-				err = cmp.Or(err, c.installed(target))
-			}
-			if err != nil {
-				return fmt.Errorf("%s: %w", c.Name, err)
+			pkg, node := NodePackages[target]
+			if node && installedRuntime(c.Dir, pkg) != nil || target == TargetPy && pythonEnvironment(c.Dir) == "" {
+				_, err := Install(ctx, c.Dir, options)
+				if node {
+					err = cmp.Or(err, installedRuntime(c.Dir, pkg))
+				}
+				if err != nil {
+					return fmt.Errorf("%s: %w", c.Name, err)
+				}
 			}
 		}
 	}
