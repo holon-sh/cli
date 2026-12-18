@@ -620,7 +620,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 	mu.Unlock()
 	testfiles.Write(t, root, map[string]string{"notes.md": "inside the app"})
 	err = executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, runConfig)
-	if err == nil || !strings.Contains(err.Error(), "concurrently") {
+	if err == nil || err.Error() != "another deploy changed prod while this one was in progress" {
 		t.Fatalf("conditional conflict = %v", err)
 	}
 	mu.Lock()
