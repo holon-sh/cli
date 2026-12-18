@@ -553,7 +553,11 @@ func (m *Client) machineToken(ctx context.Context, audience string) (*oauth2.Tok
 	}
 	token, err := credentials.Token(m.oauthContext(ctx))
 	if failure, ok := errors.AsType[*oauth2.RetrieveError](err); ok && failure.ErrorCode == "invalid_client" && m.github != nil {
-		return nil, m.githubRefused(assertion)
+		var claims struct{ Sub string }
+		_ = runtimecontract.DecodeContextClaims(assertion, &claims)
+		host := strings.TrimPrefix(m.client.baseURL, protocol.HTTPSPrefix)
+		link := "https://holon.tools/cloud/?" + url.Values{"connect": {host}, "subject": {claims.Sub}}.Encode()
+		return nil, fmt.Errorf("%s does not trust GitHub Actions subject %s; connect it at %s", host, claims.Sub, link)
 	}
 	if err != nil {
 		return nil, cmp.Or(ctx.Err(), errOAuthFailed)
@@ -579,14 +583,6 @@ func (m *Client) githubAssertion(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("GitHub Actions issued no identity token: %w", cmp.Or(ctx.Err(), err, fmt.Errorf("HTTP %d", status)))
 	}
 	return issued.Value, nil
-}
-
-func (m *Client) githubRefused(assertion string) error {
-	var claims struct{ Sub string }
-	_ = runtimecontract.DecodeContextClaims(assertion, &claims)
-	host := strings.TrimPrefix(m.client.baseURL, protocol.HTTPSPrefix)
-	link := "https://holon.tools/cloud/?" + url.Values{"connect": {host}, "subject": {claims.Sub}}.Encode()
-	return fmt.Errorf("%s does not trust GitHub Actions subject %s; connect it at %s", host, claims.Sub, link)
 }
 
 func (m *Client) Call(ctx context.Context, host protocol.Host, tool string, input, output any) error {
