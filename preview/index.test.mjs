@@ -70,13 +70,15 @@ const dev = "--yes holon-types@latest dev --detach --json --session website-pr-7
 const remove = "--yes holon-types@latest session delete website-pr-7-123";
 const preview = () => gh.comments.filter((comment) => comment.user.type === "Bot");
 const states = (deployment) => deployment.statuses.map(({ state }) => state);
+const shown = (body) => body.slice(body.indexOf(" -->\n\n") + 6);
+const readyAt = (sha) => `**Holon preview** · Ready at ${sha} · [Log](${log})\n\n${ready}\n\n`;
 
 test("opened says it is building, then links every app, the MCP endpoint and the expiry, and deploys", async () => {
   assert.deepEqual(await act(), [dev]);
   assert.equal(process.exitCode, undefined);
   const [comment] = preview();
-  assert.ok(comment.bodies[0].includes(`Building abc · [Log](${log})`), comment.bodies[0]);
-  assert.ok(comment.body.includes(`Ready at abc · [Log](${log})\n\n${ready}\n\nDeleted when the pull request closes, or at 2026-12-24 18:03 UTC unless a push renews it.`), comment.body);
+  assert.equal(shown(comment.bodies[0]), `**Holon preview** · Building abc · [Log](${log})`);
+  assert.equal(shown(comment.body), readyAt("abc") + "Deleted when the pull request closes, or at 2026-12-24 18:03 UTC unless a push renews it.");
   assert.deepEqual(gh.deployments.map(({ ref, environment, required_contexts }) => ({ ref, environment, required_contexts })), [{ ref: "abc", environment: "Holon preview", required_contexts: [] }]);
   assert.deepEqual(gh.deployments[0].statuses.map(({ state, environment_url, log_url }) => [state, environment_url, log_url]), [["in_progress", undefined, log], ["success", "https://preview.test/", log]]);
 });
@@ -86,7 +88,7 @@ test("a push edits the same comment and retires the previous deployment", async 
   gh.pull.head.sha = "def";
   await act({ sha: "def" });
   assert.equal(preview().length, 1);
-  assert.ok(preview()[0].body.includes("Ready at def"));
+  assert.ok(shown(preview()[0].body).startsWith(readyAt("def")));
   assert.deepEqual(gh.deployments.map(states), [["in_progress", "success", "inactive"], ["in_progress", "success"]]);
 });
 
@@ -97,10 +99,7 @@ test("a failed push shows the reason and the log instead of the old links, and f
   await act({ sha: "def" });
   assert.equal(process.exitCode, 1);
   process.exitCode = undefined;
-  const { body } = preview()[0];
-  assert.ok(body.includes(`Failed at def · [Log](${log})`), body);
-  assert.ok(body.includes("```\nwebsite failed: control API request returned status 503\nholon: an app did not start from its source\n```"), body);
-  assert.ok(!body.includes("https://preview.test"), body);
+  assert.equal(shown(preview()[0].body), `**Holon preview** · Failed at def · [Log](${log})\n\n\`\`\`\nwebsite failed: control API request returned status 503\nholon: an app did not start from its source\n\`\`\``);
   assert.deepEqual(states(gh.deployments[1]), ["in_progress", "failure"]);
 });
 
@@ -108,17 +107,14 @@ test("closing after the preview was ready deletes it, retires the deployment and
   await act();
   gh.pull = { state: "closed", head: { sha: "abc" } };
   assert.deepEqual(await act({ state: "closed", merged_at: new Date(Date.now() + 1000).toISOString() }), [remove]);
-  const { body } = preview()[0];
-  assert.ok(body.includes("Deleted when the pull request closed"), body);
-  assert.ok(!body.includes("https://preview.test"), body);
+  assert.equal(shown(preview()[0].body), "**Holon preview** · Deleted when the pull request closed");
   assert.deepEqual(states(gh.deployments[0]), ["in_progress", "success", "inactive"]);
 });
 
 test("a pull request merged before its preview was ready gets one that stays until it expires", async () => {
   gh.pull = { state: "closed", head: { sha: "abc" } };
   assert.deepEqual(await act({ state: "closed", merged_at: "2026-12-17T10:00:00Z" }), [dev]);
-  const { body } = preview()[0];
-  assert.ok(body.includes(`Ready at abc · [Log](${log})\n\n${ready}\n\nMerged before its preview was ready, so it stays until 2026-12-24 18:03 UTC.`), body);
+  assert.equal(shown(preview()[0].body), readyAt("abc") + "Merged before its preview was ready, so it stays until 2026-12-24 18:03 UTC.");
   assert.deepEqual(states(gh.deployments[0]), ["in_progress", "success"]);
 });
 
@@ -132,7 +128,7 @@ test("without deployments: write the comment still shows the preview", async () 
   gh.denied = true;
   await act();
   assert.equal(process.exitCode, undefined);
-  assert.ok(preview()[0].body.includes(ready));
+  assert.ok(shown(preview()[0].body).startsWith(readyAt("abc")));
 });
 
 test("a scheduled run marks expired previews and leaves the rest alone", async () => {
@@ -146,8 +142,7 @@ test("a scheduled run marks expired previews and leaves the rest alone", async (
   );
   assert.deepEqual(await act({ event: "schedule" }), []);
   const [expired, live, forged] = gh.comments.slice(-3).map(({ body }) => body);
-  assert.ok(expired.includes(`Expired at 2026-01-01 00:00 UTC · [Re-run the job](${log}) to bring it back`), expired);
-  assert.ok(!expired.includes("links"), expired);
+  assert.equal(shown(expired), `**Holon preview** · Expired at 2026-01-01 00:00 UTC · [Re-run the job](${log}) to bring it back`);
   assert.ok(live.includes("links") && forged.includes("links"));
   assert.deepEqual(gh.deployments.map(states), [["inactive"], []]);
 });
