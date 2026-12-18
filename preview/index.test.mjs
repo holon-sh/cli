@@ -41,29 +41,17 @@ async function run({ state = "open", sha = "abc", fork = "acme/website", ref = "
 
 const dev = "--yes holon-types@latest dev --detach --json --session website-pr-7-123 --ttl 168h";
 
-test("opened creates one comment linking the pages that open", async () => {
-  assert.deepEqual(await run(), [dev, "POST issues/7/comments"]);
-  assert.deepEqual([...comments[100].body.matchAll(/\[(.+?)\]\((.+?)\)/g)].map(([, name, url]) => [name, url]), [["website", "https://preview.test/"], ["docs", "https://preview.test/docs/"]]);
-});
-
-test("a push edits that comment", async () => {
-  assert.deepEqual(await run({ sha: "def" }), [dev, "PATCH issues/comments/100"]);
-  assert.match(comments[100].body, /At def\./);
-});
-
-test("an event the pull request has moved past does nothing", async () => {
-  assert.deepEqual(await run({ now: { state: "open", head: { sha: "def" } } }), []);
-  assert.deepEqual(await run({ state: "closed", sha: "def", now: { state: "open", head: { sha: "def" } } }), []);
-});
-
-test("closed deletes the session and writes nothing", async () => {
-  assert.deepEqual(await run({ state: "closed" }), ["--yes holon-types@latest session delete website-pr-7-123"]);
-});
-
-test("a fork does nothing", async () => {
-  assert.deepEqual(await run({ fork: "mallory/website" }), []);
-});
-
-test("apps reach holon dev and a v tag picks that CLI", async () => {
-  assert.deepEqual(await run({ apps: " website  docs ", ref: "v0.0.1-dev.104" }), [dev.replace("latest dev", "0.0.1-dev.104 dev website docs"), "PATCH issues/comments/100"]);
-});
+for (const [name, options, want, body] of [
+  ["opened creates one comment linking the pages that open", {}, [dev, "POST issues/7/comments"], "\n\n- [website](https://preview.test/)\n- [docs](https://preview.test/docs/)\n\nAt abc."],
+  ["a push edits that comment", { sha: "def" }, [dev, "PATCH issues/comments/100"], "\n\nAt def."],
+  ["an event the pull request has moved past does nothing", { now: { state: "open", head: { sha: "def" } } }, []],
+  ["a closed event for a reopened pull request does nothing", { state: "closed", sha: "def", now: { state: "open", head: { sha: "def" } } }, []],
+  ["closed deletes the session and writes nothing", { state: "closed" }, ["--yes holon-types@latest session delete website-pr-7-123"]],
+  ["a fork does nothing", { fork: "mallory/website" }, []],
+  ["apps reach holon dev and a v tag picks that CLI", { apps: " website  docs ", ref: "v0.0.1-dev.104" }, [dev.replace("latest dev", "0.0.1-dev.104 dev website docs"), "PATCH issues/comments/100"]],
+]) {
+  test(name, async () => {
+    assert.deepEqual(await run(options), want);
+    if (body) assert.ok(comments[100].body.includes(body), comments[100].body);
+  });
+}
