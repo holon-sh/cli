@@ -408,6 +408,7 @@ func TestRefusedGitHubSubjectSaysWhereToTrustIt(t *testing.T) {
 	const subject, token = "repo:acme/website:pull_request", "e30.eyJzdWIiOiJyZXBvOmFjbWUvd2Vic2l0ZTpwdWxsX3JlcXVlc3QifQ.c2ln"
 	for trust, next := range map[string]string{
 		"":                                      "; the installation's administrator must trust it",
+		"http://trust.example/connect/":         "; the installation's administrator must trust it",
 		"https://trust.example/connect/?team=a": "; connect it at https://trust.example/connect/?connect=HOST&subject=repo%3Aacme%2Fwebsite%3Apull_request&team=a",
 	} {
 		server := installationtest.TrustingMachineAuthServer(t, trust, func(w http.ResponseWriter, _ *http.Request) {
@@ -428,16 +429,6 @@ func TestRefusedGitHubSubjectSaysWhereToTrustIt(t *testing.T) {
 		want := "subject " + subject + strings.ReplaceAll(next, "HOST", url.QueryEscape(strings.TrimPrefix(server.URL, "https://")))
 		if err == nil || !strings.HasSuffix(err.Error(), want) || strings.Contains(err.Error(), token) || strings.Contains(err.Error(), "runner-secret") {
 			t.Errorf("trust page %q: %v", trust, err)
-		}
-	}
-}
-
-func TestInstallationNamingAMalformedTrustPageIsRefused(t *testing.T) {
-	t.Parallel()
-	for _, trust := range []string{"http://trust.example/connect/", "https://user@trust.example/connect/", "https://trust.example/connect/#a", "/connect/"} {
-		server := installationtest.TrustingMachineAuthServer(t, trust, func(http.ResponseWriter, *http.Request) {})
-		if _, err := NewClient(t.Context(), machineTestConfig(t, server).Auth); !errors.Is(err, errMalformedResponse) {
-			t.Errorf("%s: %v", trust, err)
 		}
 	}
 }

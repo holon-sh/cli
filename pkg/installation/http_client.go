@@ -231,9 +231,6 @@ func validateInfo(info protocol.Info) error {
 		issuer.RawQuery != "" || issuer.RawPath != "" {
 		return errInvalidIssuer
 	}
-	if oauth.TrustURL != "" && (!httpsURL(oauth.TrustURL) || len(oauth.TrustURL) > maxInfoField) {
-		return errMalformedResponse
-	}
 	return nil
 }
 
