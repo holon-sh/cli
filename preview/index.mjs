@@ -89,9 +89,9 @@ async function main() {
   } catch (error) {
     const lines = (error.stderr || error.message).trim().split("\n");
     const last = lines.findLastIndex((line) => line.startsWith("holon: "));
-    const reason = lines.filter((line, index) => /^[\w-]+ failed(: |$)/.test(line) || index >= (last < 0 ? lines.length - 1 : last));
+    const reason = lines.filter((line, index) => /^[\w-]+ failed(: |$)/.test(line) || index >= (last < 0 ? lines.length - 1 : last)).join("\n");
     await status(id, "failure");
-    await write(`Failed at ${sha} · [Log](${run})`, "```\n" + reason.join("\n") + "\n```");
+    await write(`Failed at ${sha} · [Log](${run})`, "```\n" + reason + "\n```", ...[...reason.matchAll(/ at (https:\/\/\S+)/g)].map(([, url]) => url));
     process.exitCode = 1;
     return;
   }

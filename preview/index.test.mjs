@@ -103,6 +103,14 @@ test("a failed push shows the reason and the log instead of the old links, and f
   assert.deepEqual(states(gh.deployments[1]), ["in_progress", "failure"]);
 });
 
+test("a refused first run links the page that connects the repository", async () => {
+  const refusal = "holon: acme.holon.tools does not trust subject repo:acme/website:pull_request from https://token.actions.githubusercontent.com; connect it at https://holon.tools/cloud/?connect=acme.holon.tools&subject=repo";
+  writeFileSync(join(dir, "fail"), refusal + "\n");
+  await act();
+  process.exitCode = undefined;
+  assert.equal(shown(preview()[0].body), `**Holon preview** · Failed at abc · [Log](${log})\n\n\`\`\`\n${refusal}\n\`\`\`\n\nhttps://holon.tools/cloud/?connect=acme.holon.tools&subject=repo`);
+});
+
 test("closing after the preview was ready deletes it, retires the deployment and drops the links", async () => {
   await act();
   gh.pull = { state: "closed", head: { sha: "abc" } };
