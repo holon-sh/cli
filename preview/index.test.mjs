@@ -1,4 +1,4 @@
-import { after, test } from "node:test";
+import { after, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,46 +6,165 @@ import { join } from "node:path";
 
 const dir = mkdtempSync(join(tmpdir(), "preview-"));
 after(() => rmSync(dir, { recursive: true }));
-const comments = Array.from({ length: 100 }, (_, id) => ({ id, body: "hi" }));
-let current, writes;
+writeFileSync(join(dir, "npx"), `#!/bin/sh\necho "$*" >> "${dir}/calls"\ncase "$*" in *" dev "*) [ -s "${dir}/fail" ] && { cat "${dir}/fail" >&2; exit 1; }; cat "${dir}/session.json";; esac\n`, { mode: 0o755 });
+Object.assign(process.env, { PATH: `${dir}:${process.env.PATH}`, GITHUB_EVENT_PATH: join(dir, "event.json"), GITHUB_REPOSITORY: "acme/website", GITHUB_API_URL: "https://api.github.test", GITHUB_SERVER_URL: "https://github.test", GITHUB_RUN_ID: "9", "INPUT_GITHUB-TOKEN": "token" });
+
+const log = "https://github.test/acme/website/actions/runs/9";
+const session = {
+  apps: [{ name: "website", mount: "/" }, { name: "docs" }, { name: "agent" }, { name: "github" }],
+  endpoints: [{ name: "website", url: "https://preview.test/mcp/website" }],
+  expiresAt: "2026-12-24T18:03:00Z",
+};
+const ready = [
+  "- **Pages** [website](https://preview.test/) · [docs](https://preview.test/docs/)",
+  "- **Also running** agent · github",
+  "- **MCP** `https://preview.test/mcp`",
+].join("\n");
+
+let gh;
+beforeEach(() => {
+  gh = { pull: { state: "open", head: { sha: "abc" } }, comments: [], deployments: [], writes: 0, denied: false };
+  for (let id = 0; id < 100; id++) gh.comments.push({ id, issue: 7, user: { type: "User" }, body: "hi", bodies: [], updated_at: "2026-12-01T00:00:00Z" });
+  writeFileSync(join(dir, "session.json"), JSON.stringify(session));
+  writeFileSync(join(dir, "fail"), "");
+});
+
 globalThis.fetch = async (url, { method = "GET", headers, body }) => {
   const { origin, pathname, searchParams } = new URL(url);
-  if (origin !== "https://api.github.test") return new Response(null, { status: { "/": 200, "/docs/": 303, "/agent/": 405, "/github/": 200 }[pathname] ?? 404 });
+  if (origin === "https://preview.test") return new Response(null, { status: { "/": 200, "/docs/": 303, "/agent/": 405 }[pathname] ?? 404 });
   if (new Headers(headers).get("authorization") !== "Bearer token") return Response.json({}, { status: 401 });
   const path = pathname.replace("/repos/acme/website/", "");
-  if (method !== "GET") writes.push(`${method} ${path}`);
-  const [page, size] = [searchParams.get("page"), searchParams.get("per_page")];
-  if (path === "pulls/7") return Response.json(current);
-  if (path === "issues/7/comments" && method === "GET") return Response.json(comments.slice((page - 1) * size, page * size));
-  if (path === "issues/7/comments" && method === "POST") return Response.json(comments.push({ id: comments.length, body: JSON.parse(body).body }), { status: 201 });
-  const comment = comments.find(({ id }) => path === `issues/comments/${id}`);
-  if (comment && method === "PATCH") return Response.json(Object.assign(comment, JSON.parse(body)));
+  const input = body && JSON.parse(body);
+  const page = (list) => Response.json(list.slice((searchParams.get("page") - 1) * 100, searchParams.get("page") * 100));
+  if (method !== "GET") gh.writes++;
+  if (path === "pulls/7") return Response.json(gh.pull);
+  if (path === "issues/7/comments" && method === "GET") return page(gh.comments.filter((comment) => comment.issue === 7));
+  if (path === "issues/7/comments") {
+    gh.comments.push({ id: gh.comments.length, issue: 7, user: { type: "Bot" }, body: input.body, bodies: [input.body] });
+    return Response.json(gh.comments.at(-1), { status: 201 });
+  }
+  if (path === "issues/comments") return page(gh.comments.filter((comment) => comment.updated_at >= searchParams.get("since")));
+  const comment = gh.comments.find(({ id }) => path === `issues/comments/${id}`);
+  if (comment) return Response.json(Object.assign(comment, input, { bodies: [...comment.bodies, input.body] }));
+  if (gh.denied && path.startsWith("deployments")) return Response.json({}, { status: 403 });
+  if (path === "deployments") {
+    gh.deployments.push({ id: 500 + gh.deployments.length, statuses: [], ...input });
+    return Response.json(gh.deployments.at(-1), { status: 201 });
+  }
+  const deployment = gh.deployments.find(({ id }) => path === `deployments/${id}/statuses`);
+  if (deployment) return Response.json(deployment.statuses.push(input), { status: 201 });
   return Response.json({}, { status: 404 });
 };
 
-const session = { apps: [{ name: "website", mount: "/", source: true }, { name: "docs", source: true }, { name: "agent", source: true }, { name: "github" }], endpoints: [{ url: "https://preview.test/mcp/website" }] };
-writeFileSync(join(dir, "npx"), `#!/bin/sh\necho "$*" >> "${dir}/calls"\ncase "$*" in *" dev "*) echo '${JSON.stringify(session)}';; esac\n`, { mode: 0o755 });
-Object.assign(process.env, { PATH: `${dir}:${process.env.PATH}`, GITHUB_EVENT_PATH: join(dir, "event.json"), GITHUB_REPOSITORY: "acme/website", GITHUB_API_URL: "https://api.github.test", "INPUT_GITHUB-TOKEN": "token" });
-
+let imports = 0;
+async function act({ state = "open", sha = "abc", fork = "acme/website", ref = "main", apps = "", merged_at = null, event = "pull_request" } = {}) {
+  Object.assign(process.env, { GITHUB_ACTION_REF: ref, INPUT_APPS: apps });
+  const pull = { number: 7, id: 123, state, merged: Boolean(merged_at), merged_at, head: { sha, repo: { full_name: fork } } };
+  writeFileSync(join(dir, "event.json"), JSON.stringify(event === "pull_request" ? { repository: { name: "website" }, pull_request: pull } : { schedule: "0 6 * * *" }));
+  writeFileSync(join(dir, "calls"), "");
+  process.exitCode = undefined;
+  await import(`./index.mjs?${imports++}`);
+  return readFileSync(join(dir, "calls"), "utf8").split("\n").filter(Boolean);
+}
 const dev = "--yes holon-types@latest dev --detach --json --session website-pr-7-123 --ttl 168h";
-for (const [name, { state = "open", sha = "abc", fork = "acme/website", ref = "main", apps = "", now = { state, head: { sha } } }, want, body] of [
-  ["opened creates one comment linking the pages that open", {}, [dev, "POST issues/7/comments"], "\n\n- [website](https://preview.test/)\n- [docs](https://preview.test/docs/)\n\nAt abc."],
-  ["a push edits that comment", { sha: "def" }, [dev, "PATCH issues/comments/100"], "\n\nAt def."],
-  ["an event the pull request has moved past does nothing", { now: { state: "open", head: { sha: "def" } } }, []],
-  ["a closed event for a reopened pull request does nothing", { state: "closed", sha: "def", now: { state: "open", head: { sha: "def" } } }, []],
-  ["closed deletes the session and writes nothing", { state: "closed" }, ["--yes holon-types@latest session delete website-pr-7-123"]],
-  ["a fork does nothing", { fork: "mallory/website" }, []],
-  ["apps reach holon dev and a v tag picks that CLI", { apps: " website  docs ", ref: "v0.0.1-dev.104" }, [dev.replace("latest dev", "0.0.1-dev.104 dev website docs"), "PATCH issues/comments/100"]],
+const remove = "--yes holon-types@latest session delete website-pr-7-123";
+const preview = () => gh.comments.filter((comment) => comment.user.type === "Bot");
+const states = (deployment) => deployment.statuses.map(({ state }) => state);
+
+test("opened says it is building, then links every app, the MCP endpoint and the expiry, and deploys", async () => {
+  assert.deepEqual(await act(), [dev]);
+  assert.equal(process.exitCode, undefined);
+  const [comment] = preview();
+  assert.ok(comment.bodies[0].includes(`Building abc · [Log](${log})`), comment.bodies[0]);
+  assert.ok(comment.body.includes(`Ready at abc · [Log](${log})\n\n${ready}\n\nDeleted when the pull request closes, or at 2026-12-24 18:03 UTC unless a push renews it.`), comment.body);
+  assert.deepEqual(gh.deployments.map(({ ref, environment, required_contexts }) => ({ ref, environment, required_contexts })), [{ ref: "abc", environment: "Holon preview", required_contexts: [] }]);
+  assert.deepEqual(gh.deployments[0].statuses.map(({ state, environment_url, log_url }) => [state, environment_url, log_url]), [["in_progress", undefined, log], ["success", "https://preview.test/", log]]);
+});
+
+test("a push edits the same comment and retires the previous deployment", async () => {
+  await act();
+  gh.pull.head.sha = "def";
+  await act({ sha: "def" });
+  assert.equal(preview().length, 1);
+  assert.ok(preview()[0].body.includes("Ready at def"));
+  assert.deepEqual(gh.deployments.map(states), [["in_progress", "success", "inactive"], ["in_progress", "success"]]);
+});
+
+test("a failed push shows the reason and the log instead of the old links, and fails the job", async () => {
+  await act();
+  gh.pull.head.sha = "def";
+  writeFileSync(join(dir, "fail"), "docs ready\nwebsite failed: control API request returned status 503\nholon: an app did not start from its source\n");
+  await act({ sha: "def" });
+  assert.equal(process.exitCode, 1);
+  process.exitCode = undefined;
+  const { body } = preview()[0];
+  assert.ok(body.includes(`Failed at def · [Log](${log})`), body);
+  assert.ok(body.includes("```\nwebsite failed: control API request returned status 503\nholon: an app did not start from its source\n```"), body);
+  assert.ok(!body.includes("https://preview.test"), body);
+  assert.deepEqual(states(gh.deployments[1]), ["in_progress", "failure"]);
+});
+
+test("closing after the preview was ready deletes it, retires the deployment and drops the links", async () => {
+  await act();
+  gh.pull = { state: "closed", head: { sha: "abc" } };
+  assert.deepEqual(await act({ state: "closed", merged_at: new Date(Date.now() + 1000).toISOString() }), [remove]);
+  const { body } = preview()[0];
+  assert.ok(body.includes("Deleted when the pull request closed"), body);
+  assert.ok(!body.includes("https://preview.test"), body);
+  assert.deepEqual(states(gh.deployments[0]), ["in_progress", "success", "inactive"]);
+});
+
+test("a pull request merged before its preview was ready gets one that stays until it expires", async () => {
+  gh.pull = { state: "closed", head: { sha: "abc" } };
+  assert.deepEqual(await act({ state: "closed", merged_at: "2026-12-17T10:00:00Z" }), [dev]);
+  const { body } = preview()[0];
+  assert.ok(body.includes(`Ready at abc · [Log](${log})\n\n${ready}\n\nMerged before its preview was ready, so it stays until 2026-12-24 18:03 UTC.`), body);
+  assert.deepEqual(states(gh.deployments[0]), ["in_progress", "success"]);
+});
+
+test("a pull request closed unmerged before its preview was ready gets no comment", async () => {
+  gh.pull = { state: "closed", head: { sha: "abc" } };
+  assert.deepEqual(await act({ state: "closed" }), [remove]);
+  assert.equal(gh.writes, 0);
+});
+
+test("without deployments: write the comment still shows the preview", async () => {
+  gh.denied = true;
+  await act();
+  assert.equal(process.exitCode, undefined);
+  assert.ok(preview()[0].body.includes(ready));
+});
+
+test("a scheduled run marks expired previews and leaves the rest alone", async () => {
+  const at = (state) => `<!-- holon-preview ${JSON.stringify(state)} -->\n\nlinks`;
+  const recent = new Date().toISOString();
+  gh.deployments.push({ id: 500, statuses: [] }, { id: 501, statuses: [] });
+  gh.comments.push(
+    { id: 200, issue: 7, user: { type: "Bot" }, bodies: [], updated_at: recent, body: at({ ready: recent, run: log, deployment: 500, expires: "2026-01-01T00:00:00Z" }) },
+    { id: 201, issue: 8, user: { type: "Bot" }, bodies: [], updated_at: recent, body: at({ ready: recent, run: log, deployment: 501, expires: "2999-01-01T00:00:00Z" }) },
+    { id: 202, issue: 9, user: { type: "User" }, bodies: [], updated_at: recent, body: at({ deployment: 501, expires: "2026-01-01T00:00:00Z" }) },
+  );
+  assert.deepEqual(await act({ event: "schedule" }), []);
+  const [expired, live, forged] = gh.comments.slice(-3).map(({ body }) => body);
+  assert.ok(expired.includes(`Expired at 2026-01-01 00:00 UTC · [Re-run the job](${log}) to bring it back`), expired);
+  assert.ok(!expired.includes("links"), expired);
+  assert.ok(live.includes("links") && forged.includes("links"));
+  assert.deepEqual(gh.deployments.map(states), [["inactive"], []]);
+});
+
+for (const [name, options, current] of [
+  ["an event the pull request has moved past does nothing", {}, { state: "open", head: { sha: "def" } }],
+  ["a closed event for a reopened pull request does nothing", { state: "closed", sha: "def" }, { state: "open", head: { sha: "def" } }],
+  ["an opened event for a pull request already merged does nothing", {}, { state: "closed", head: { sha: "abc" } }],
+  ["a fork does nothing", { fork: "mallory/website" }, undefined],
 ]) {
   test(name, async () => {
-    current = now;
-    writes = [];
-    Object.assign(process.env, { GITHUB_ACTION_REF: ref, INPUT_APPS: apps });
-    writeFileSync(join(dir, "event.json"), JSON.stringify({ repository: { name: "website" }, pull_request: { number: 7, id: 123, state, head: { sha, repo: { full_name: fork } } } }));
-    writeFileSync(join(dir, "calls"), "");
-    await import(`./index.mjs?${name}`);
-    assert.equal(process.exitCode, undefined);
-    assert.deepEqual([...readFileSync(join(dir, "calls"), "utf8").split("\n").filter(Boolean), ...writes], want);
-    if (body) assert.ok(comments[100].body.includes(body), comments[100].body);
+    gh.pull = current ?? gh.pull;
+    assert.deepEqual(await act(options), []);
+    assert.equal(gh.writes, 0);
   });
 }
+
+test("apps reach holon dev and a v tag picks that CLI", async () => {
+  assert.deepEqual(await act({ apps: " website  docs ", ref: "v0.0.1-dev.104" }), [dev.replace("latest dev", "0.0.1-dev.104 dev website docs")]);
+});
