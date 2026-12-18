@@ -51,12 +51,8 @@ func resolveOrigin(auth ClientConfig, dir string, env []string) (string, error) 
 		if err != nil {
 			return "", err
 		}
-		if manifest.Origin != "" {
-			for _, credential := range []string{"HOLON_CLIENT_SECRET", "HOLON_ID_TOKEN"} {
-				if commandenv.Value(env, credential) != "" {
-					return "", errors.New(credential + " goes only to the installation HOLON_ORIGIN or --origin names, not to the origin in holon.yaml; set HOLON_ORIGIN")
-				}
-			}
+		if manifest.Origin != "" && (commandenv.Value(env, "HOLON_CLIENT_SECRET") != "" || commandenv.Value(env, "HOLON_ID_TOKEN") != "") {
+			return "", errors.New("HOLON_CLIENT_* and HOLON_ID_TOKEN go only to the installation HOLON_ORIGIN or --origin names, not to the origin in holon.yaml; set HOLON_ORIGIN")
 		}
 		origin = manifest.Origin
 	}
