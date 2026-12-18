@@ -9,15 +9,15 @@ import (
 )
 
 func TestAddApp(t *testing.T) {
-	entry := "  - name: orders\n    path: \"orders\"\n    access:\n      server:\n        oauth: {}\n"
+	entry := "  - name: orders\n    path: \"orders\"\n"
 	for _, test := range []struct {
 		name, before, after, err string
 	}{
 		{name: "new file", after: "apps:\n" + entry},
 		{
 			name:   "appends in place",
-			before: "# Apps\napps:\n  - name: chat\n    path: chat\n    access:\n      server: {}",
-			after:  "# Apps\napps:\n  - name: chat\n    path: chat\n    access:\n      server: {}\n" + entry,
+			before: "# Apps\napps:\n  - name: chat\n    path: chat",
+			after:  "# Apps\napps:\n  - name: chat\n    path: chat\n" + entry,
 		},
 		{
 			name:   "indentless list",

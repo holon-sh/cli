@@ -95,7 +95,16 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 	if err != nil {
 		return manifestSpec{}, err
 	}
-	if err := protocol.AccessPolicy(resolved.declarations(), options.manager.info.OAuth != nil); err != nil {
+	identity := options.manager.info.OAuth != nil
+	for i := range resolved.Apps {
+		if app := &resolved.Apps[i].resolved; app.Access == nil {
+			app.Access = &protocol.AppAccess{Server: &protocol.AccessRule{}}
+			if identity {
+				app.Access.Server.OAuth = &protocol.OAuthRequirement{}
+			}
+		}
+	}
+	if err := protocol.AccessPolicy(resolved.declarations(), identity); err != nil {
 		return manifestSpec{}, err
 	}
 	for i := range resolved.Apps {
@@ -163,14 +172,25 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 		return err
 	}
 	options := config.buildOptions(manager, protocol.DevHost)
-	resolved, err := resolveManifest(ctx, options, config.manifest, apps...)
+	recordPath := manager.sessionRecordPath(config.manifest, apps)
+	var session, stored protocol.SessionResponse
+	if config.devTTLSeconds == nil {
+		session = previousSession(ctx, manager, recordPath)
+		stored = session
+	} else if config.devSession != "" {
+		if stored, err = manager.Session(ctx, config.devSession); err != nil && HTTPStatus(err) != http.StatusNotFound {
+			return err
+		}
+	}
+	manifest := config.manifest
+	manifest.deployed = appsByName(stored.Apps)
+	resolved, err := resolveManifest(ctx, options, manifest, apps...)
 	if err != nil {
 		return err
 	}
-	recordPath := manager.sessionRecordPath(config.manifest, apps)
 	dev := &devLoop{
 		manager: manager, manifest: resolved, apps: apps, clock: config.clock(), watch: config.watch, started: config.clock().Now(), options: options,
-		updating: sets.New[string](), sent: map[string]string{},
+		session: session, updating: sets.New[string](), sent: map[string]string{},
 		background: context.WithoutCancel(ctx), recording: map[string]context.CancelCauseFunc{}, accepted: map[string]*preparedTypes{},
 	}
 	if dev.unlock, err = lockSources(resolved); err != nil {
@@ -178,12 +198,9 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 	}
 	defer func() { dev.unlock() }()
 	defer dev.records.Wait()
-	if config.devTTLSeconds == nil {
-		dev.session = previousSession(ctx, manager, recordPath)
-		for _, app := range dev.session.Apps {
-			if app.Source {
-				dev.sent[app.Name] = ""
-			}
+	for _, app := range dev.session.Apps {
+		if app.Source {
+			dev.sent[app.Name] = ""
 		}
 	}
 	if dev.session.Name != "" {
@@ -239,6 +256,16 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 	err = dev.run(ctx, stdout)
 	_ = writePrivateFile(recordPath, []byte(dev.session.Name))
 	return err
+}
+
+func appsByName(apps []protocol.App) map[string]protocol.App {
+	byName := make(map[string]protocol.App, len(apps))
+	for _, app := range apps {
+		if !app.Inherited {
+			byName[app.Name] = app
+		}
+	}
+	return byName
 }
 
 func (m *Client) sessionRecordPath(manifest manifestSpec, selection []string) string {
@@ -325,10 +352,7 @@ func runDeploy(ctx context.Context, selection []string, stdout io.Writer, config
 	if err != nil && HTTPStatus(err) != http.StatusNotFound {
 		return err
 	}
-	manifest.deployed = map[string]protocol.App{}
-	for _, app := range current.Apps {
-		manifest.deployed[app.Name] = app
-	}
+	manifest.deployed = appsByName(current.Apps)
 	options := config.buildOptions(manager, protocol.AdminHost)
 	resolved, err := resolveManifest(ctx, options, manifest, selection...)
 	if err != nil {

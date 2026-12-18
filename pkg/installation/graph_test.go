@@ -54,22 +54,21 @@ func TestDescriptorInstallAndSourceReplacement(t *testing.T) {
 		"sh.holon": map[string]any{"requires": map[string]protocol.RegistryRef{"beta": ref}},
 	}}
 	writeDescriptor(t, filepath.Join(root, "alpha/server.json"), alpha)
-	policy := &protocol.AppAccess{Server: &protocol.AccessRule{}}
 	delete(beta["packages"].([]any)[0].(map[string]any), "identifier")
 	beta["remotes"] = []any{map[string]any{"type": "streamable-http", "url": "https://mcp.example/mcp"}}
 	writeDescriptor(t, filepath.Join(root, "beta/server.json"), beta)
 	manifest := manifestSpec{Apps: []manifestApp{
-		{Name: "alpha", Path: filepath.Join(root, "alpha"), Access: policy},
-		{Name: "beta", Path: filepath.Join(root, "beta"), Access: policy},
+		{Name: "alpha", Path: filepath.Join(root, "alpha")},
+		{Name: "beta", Path: filepath.Join(root, "beta")},
 	}}
 	if _, err := resolveManifestGraph(t.Context(), manifest); err != nil {
 		t.Fatal(err)
 	}
-	manifest.Apps[1] = manifestApp{Name: "beta", remote: "https://beta.example/mcp", Access: policy}
+	manifest.Apps[1] = manifestApp{Name: "beta", remote: "https://beta.example/mcp"}
 	if _, err := resolveManifestGraph(t.Context(), manifest); err != nil {
 		t.Fatal(err)
 	}
-	manifest.Apps[1] = manifestApp{Name: "beta", Path: filepath.Join(root, "beta"), Access: policy}
+	manifest.Apps[1] = manifestApp{Name: "beta", Path: filepath.Join(root, "beta")}
 	cycleBeta := descriptorDocument("beta")
 	cycleBeta["_meta"] = map[string]any{mcpregistry.PublisherMetadata: map[string]any{
 		"sh.holon": map[string]any{"requires": map[string]protocol.RegistryRef{
@@ -85,15 +84,14 @@ func TestDescriptorInstallAndSourceReplacement(t *testing.T) {
 		change     func(*manifestSpec)
 	}{
 		{name: "missing directory", change: func(p *manifestSpec) {
-			p.Apps = []manifestApp{{Name: "example", Path: filepath.Join(root, "missing"), Access: policy}}
+			p.Apps = []manifestApp{{Name: "example", Path: filepath.Join(root, "missing")}}
 		}},
 		{name: "file source", want: "example path must be a directory", change: func(p *manifestSpec) {
-			p.Apps = []manifestApp{{Name: "example", Path: filepath.Join(root, "beta/server.json"), Access: policy}}
+			p.Apps = []manifestApp{{Name: "example", Path: filepath.Join(root, "beta/server.json")}}
 		}},
 		{name: "unknown reach", want: "example descriptor: sh.holon metadata", change: func(p *manifestSpec) {
-			p.Apps = []manifestApp{{Name: "example", Path: filepath.Join(root, "unknown-reach"), Access: policy}}
+			p.Apps = []manifestApp{{Name: "example", Path: filepath.Join(root, "unknown-reach")}}
 		}},
-		{name: "dependency directory without access", want: "app beta needs an access rule", change: func(p *manifestSpec) { p.Apps = p.Apps[:1] }},
 		{name: "dependency cycle", want: "cycle", change: func(p *manifestSpec) {
 			p.Apps[1].Path = filepath.Join(root, "beta-cycle")
 		}},
@@ -119,8 +117,7 @@ func TestRequirementsNeverAddApps(t *testing.T) {
 		writeDescriptor(t, filepath.Join(root, name, "server.json"), document)
 	}
 	resolved, err := resolveManifestGraph(t.Context(), manifestSpec{
-		access: &protocol.AppAccess{Server: &protocol.AccessRule{}},
-		Apps:   []manifestApp{{Name: "beta", Path: filepath.Join(root, "beta")}, {Name: "alpha", Path: filepath.Join(root, "alpha")}},
+		Apps: []manifestApp{{Name: "beta", Path: filepath.Join(root, "beta")}, {Name: "alpha", Path: filepath.Join(root, "alpha")}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -140,12 +137,19 @@ func TestRequirementsNeverAddApps(t *testing.T) {
 func TestDescriptorMetadata(t *testing.T) {
 	image := "ghcr.io/acme/own@sha256:" + strings.Repeat("b", 64)
 	for _, test := range []struct {
-		name     string
-		metadata map[string]any
-		want     protocol.App
+		name, mount, problem string
+		metadata             map[string]any
+		want                 protocol.App
 	}{
 		{name: "app deny all", metadata: map[string]any{"egress": []any{}}, want: protocol.App{Egress: protocol.Egress{}}},
 		{name: "person reach", metadata: map[string]any{"reach": "person"}, want: protocol.App{Reach: protocol.ReachPerson}},
+		{
+			name: "well-known URIs of an app at /", mount: "/", metadata: map[string]any{"wellKnown": []string{"oauth-protected-resource", "oauth-authorization-server"}},
+			want: protocol.App{WellKnown: []string{"oauth-protected-resource", "oauth-authorization-server"}},
+		},
+		{name: "well-known URIs of an app elsewhere", metadata: map[string]any{"wellKnown": []string{"api-catalog"}}, problem: "serves well-known URIs only when mounted at /"},
+		{name: "well-known path", mount: "/", metadata: map[string]any{"wellKnown": []string{"oauth-protected-resource/mcp"}}, problem: "one lowercase path segment"},
+		{name: "the installation's well-known URI", mount: "/", metadata: map[string]any{"wellKnown": []string{"holon"}}, problem: "describes the installation"},
 		{name: "no declaration"},
 	} {
 		for source, app := range map[string]string{"source": "path: .", "image": "image: " + image + "\n  descriptor: server.json"} {
@@ -156,12 +160,21 @@ func TestDescriptorMetadata(t *testing.T) {
 				}
 				path := filepath.Join(t.TempDir(), "server.json")
 				writeDescriptor(t, path, document)
-				testfiles.Write(t, filepath.Dir(path), map[string]string{manifestFileName: "apps:\n- name: alpha\n  " + app + "\n  access: {server: {}}\n"})
+				if test.mount != "" {
+					app += "\n  mount: " + test.mount
+				}
+				testfiles.Write(t, filepath.Dir(path), map[string]string{manifestFileName: "apps:\n- name: alpha\n  " + app + "\n"})
 				parsed, err := resolveManifestFile(filepath.Join(filepath.Dir(path), manifestFileName))
 				if err != nil {
 					t.Fatal(err)
 				}
 				resolved, err := resolveManifestGraph(t.Context(), parsed)
+				if test.problem != "" {
+					if err == nil || !strings.Contains(err.Error(), test.problem) {
+						t.Fatalf("error = %v, want one naming %q", err, test.problem)
+					}
+					return
+				}
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -169,87 +182,10 @@ func TestDescriptorMetadata(t *testing.T) {
 				if source == "image" {
 					want.Image = image
 				}
-				if diff := cmp.Diff(want, protocol.App{Image: got.Image, Egress: got.Egress, Reach: got.Reach}); diff != "" {
+				if diff := cmp.Diff(want, protocol.App{Image: got.Image, Egress: got.Egress, Reach: got.Reach, WellKnown: got.WellKnown}); diff != "" {
 					t.Fatalf("effective metadata (-want +got):\n%s", diff)
 				}
 			})
 		}
-	}
-}
-
-func TestManifestRegistries(t *testing.T) {
-	const acme = "https://registry.acme.example"
-	for _, test := range []struct {
-		name, field string
-		source      bool
-		want        []string
-	}{
-		{name: "named registries", field: "\n  registries: [" + protocol.MCPRegistryOrigin + "]", want: []string{protocol.MCPRegistryOrigin}},
-		{name: "no registry", field: "\n  registries: []", want: []string{}},
-		{name: "registries left out"},
-		{name: "APP=SOURCE keeps the production app's registries", source: true, want: []string{acme}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			dir := t.TempDir()
-			var parsed manifestSpec
-			var err error
-			if test.source {
-				_, err = parsed.selectApps([]string{"alpha=" + dir})
-			} else {
-				testfiles.Write(t, dir, map[string]string{manifestFileName: "apps:\n- name: alpha\n  path: .\n  access: {server: {}}" + test.field + "\n"})
-				parsed, err = resolveManifestFile(filepath.Join(dir, manifestFileName))
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			parsed.deployed = map[string]protocol.App{"alpha": {
-				Name: "alpha", Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}, Registries: []string{acme},
-			}}
-			resolved, err := resolveManifestGraph(t.Context(), parsed)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := resolved.Apps[0].resolved.Registries; !cmp.Equal(got, test.want) {
-				t.Fatalf("registries = %#v, want %#v", got, test.want)
-			}
-		})
-	}
-}
-
-func TestManifestWellKnown(t *testing.T) {
-	for _, test := range []struct {
-		name, fields, problem string
-		want                  []string
-	}{
-		{
-			name: "named by an app at /", fields: "\n  mount: /\n  wellKnown: [oauth-protected-resource, oauth-authorization-server]",
-			want: []string{"oauth-protected-resource", "oauth-authorization-server"},
-		},
-		{name: "left out", fields: "\n  mount: /"},
-		{name: "named by an app elsewhere", fields: "\n  wellKnown: [api-catalog]", problem: "serves well-known URIs only when mounted at /"},
-		{name: "a path", fields: "\n  mount: /\n  wellKnown: [oauth-protected-resource/mcp]", problem: "wellKnown"},
-		{name: "the installation's", fields: "\n  mount: /\n  wellKnown: [holon]", problem: "describes the installation"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			dir := t.TempDir()
-			testfiles.Write(t, dir, map[string]string{manifestFileName: "apps:\n- name: alpha\n  path: .\n  access: {server: {}}" + test.fields + "\n"})
-			parsed, err := resolveManifestFile(filepath.Join(dir, manifestFileName))
-			var resolved manifestSpec
-			if err == nil {
-				resolved, err = resolveManifestGraph(t.Context(), parsed)
-			}
-			if test.problem != "" {
-				if err == nil || !strings.Contains(err.Error(), test.problem) {
-					t.Fatalf("error = %v, want one naming %q", err, test.problem)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := resolved.declarations()[0].WellKnown; !cmp.Equal(got, test.want) {
-				t.Fatalf("wellKnown = %#v, want %#v", got, test.want)
-			}
-		})
 	}
 }

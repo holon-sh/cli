@@ -59,9 +59,7 @@ func TestPackageInputs(t *testing.T) {
 	if port, err := pkg.Port(); err != nil || port != 9001 {
 		t.Fatalf("port = %d, %v", port, err)
 	}
-	app, err := pkg.App(map[string]Value{
-		"--project": {Value: new("two words; $(no-shell)")}, "--api-token": {Secret: "API_TOKEN"}, "--zone": {Value: new("")},
-	})
+	app, err := pkg.App()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +68,7 @@ func TestPackageInputs(t *testing.T) {
 			"TOKEN": {IsSecret: true}, "REGION": {IsRequired: true}, "HOST": {Default: new("0.0.0.0")}, "KEY_FILE": {},
 			"MODE": {Value: new("stdio")}, "EMPTY": {Default: new("")}, "RUNTIME_CONFIG": {Value: new(`{"mode":"readonly"}`)},
 			"tenant": {IsRequired: true}, "session": {IsSecret: true}, "region": {Default: new("us-east-1")},
-			"PROJECT": {Value: new("two words; $(no-shell)")}, "API_TOKEN": {IsRequired: true, IsSecret: true}, "ZONE": {Value: new("")},
+			"PROJECT": {IsRequired: true}, "API_TOKEN": {IsRequired: true, IsSecret: true}, "ZONE": {},
 			"PORT": {IsRequired: true, Default: new("9001")}, "UNUSED": {}, "P": {IsRequired: true}, "REPO_ROOT": {IsRequired: true},
 			"SUFFIX": {Default: new("")},
 		},
@@ -92,40 +90,19 @@ func TestPackageInputs(t *testing.T) {
 func TestPackageInputRejections(t *testing.T) {
 	for _, test := range []struct {
 		name, fields, want string
-		values             map[string]Value
 	}{
 		{name: "variable name", fields: `"environmentVariables":[{"name":"URL","value":"{region-name}","variables":{"region-name":{}}}]`, want: "invalid environment name"},
 		{name: "secret literal", fields: `"environmentVariables":[{"name":"TOKEN","isSecret":true,"value":"do-not-print"}]`, want: "secret store"},
 		{name: "invalid runtime environment value", fields: `"runtimeArguments":[{"type":"named","name":"-e","value":"TOKEN=do-not-print\u0000"}]`, want: "without NUL"},
-		{
-			name: "fixed value", fields: `"packageArguments":[{"type":"named","name":"--mode","value":"fixed"}]`,
-			values: map[string]Value{"--mode": {Value: new("MODE")}}, want: "unknown argument",
-		},
 		{name: "undeclared placeholder", fields: `"packageArguments":[{"type":"positional","value":"{UNDECLARED}"}]`, want: "declared inputs"},
 		{name: "positional without hint", fields: `"packageArguments":[{"type":"positional","default":"unresolved"}]`, want: "requires valueHint"},
-		{
-			name: "secret argument", fields: `"packageArguments":[{"type":"named","name":"--token","isSecret":true}]`,
-			values: map[string]Value{"--token": {Value: new("do-not-print")}}, want: "requires a secret reference",
-		},
-		{
-			name: "invalid argument text", fields: `"packageArguments":[{"type":"named","name":"--text"}]`,
-			values: map[string]Value{"--text": {Value: new("do-not-print\n")}}, want: "single-line",
-		},
-		{
-			name: "secret reference for non-secret input", fields: `"packageArguments":[{"type":"named","name":"--token"}]`,
-			values: map[string]Value{"--token": {Secret: "TOKEN"}}, want: "isSecret",
-		},
 		{
 			name: "argument input conflicts with environment", fields: `"environmentVariables":[{"name":"TOKEN"}],"packageArguments":[{"type":"named","name":"--token","isSecret":true}]`,
 			want: "unique environment name",
 		},
-		{
-			name: "secret reference to another input", fields: `"packageArguments":[{"type":"named","name":"--token","isSecret":true}]`,
-			values: map[string]Value{"--token": {Secret: "OTHER"}}, want: "must name the input TOKEN",
-		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := descriptorPackage(t, test.fields).App(test.values)
+			_, err := descriptorPackage(t, test.fields).App()
 			if err == nil || !strings.Contains(err.Error(), test.want) || strings.Contains(err.Error(), "do-not-print") {
 				t.Fatalf("expected %s without values: %v", test.want, err)
 			}

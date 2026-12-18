@@ -60,7 +60,7 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 			return protocol.SessionResponse{}, errors.New("execution was created concurrently")
 		}
 		if concurrent := protocol.ChangedApps(namedApps(baseline.Apps, names), latestNamed); len(concurrent) != 0 {
-			return protocol.SessionResponse{}, errors.New("application " + concurrent[0] + " changed concurrently")
+			return protocol.SessionResponse{}, errors.New("another deploy changed " + strings.Join(concurrent, ", ") + " while this one was in progress")
 		}
 		current = latest
 	}

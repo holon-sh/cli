@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -16,7 +15,8 @@ import (
 const appsHelp = "APP is an app in holon.yaml (or -f FILE), else the directory ./APP with a server.json. " +
 	"APP=SOURCE names an app's source: a directory, an MCP Registry server version URL, or an https MCP endpoint. " +
 	"Without APP arguments, every app in holon.yaml runs, or without one every ./*/server.json directory.\n\n" +
-	"Apps outside holon.yaml take --public or --oauth; one already in production keeps its access rules without them."
+	"An app keeps the access rule and registries its session already has. " +
+	"A new app requires sign-in, or is public on an installation without an identity provider; holon access set changes it."
 
 func Commands() []*cobra.Command {
 	return newCommands(commandConfig{watch: watchFiles})
@@ -182,12 +182,9 @@ func newDeployCommand(config *commandConfig) *cobra.Command {
   # Deploy an app and the apps it requires
   holon deploy chat
 
-  # Deploy an app outside holon.yaml that requires sign-in, with or without scopes
-  holon deploy notes --oauth
-  holon deploy notes --oauth=app:notes:read
-
-  # Deploy an app outside holon.yaml that anyone can call
-  holon deploy notes --public`,
+  # Deploy an app from a directory, then let anyone call it
+  holon deploy notes=../notes
+  holon access set notes public --env prod`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runDeploy(cmd.Context(), config.apps, cmd.OutOrStdout(), *config)
 		},
@@ -196,25 +193,11 @@ func newDeployCommand(config *commandConfig) *cobra.Command {
 }
 
 func withProject(cmd *cobra.Command, config *commandConfig) *cobra.Command {
-	var public bool
-	var oauth *protocol.OAuthRequirement
 	cmd.Flags().StringVarP(&config.Auth.file, "file", "f", config.Auth.file, "App manifest file (default holon.yaml or holon.yml)")
-	cmd.Flags().BoolVar(&public, "public", false, "Let anyone call the apps outside holon.yaml")
-	cmd.Flags().BoolFunc("oauth", "Require sign-in for the apps outside holon.yaml; --oauth=SCOPE,... also requires the scopes", func(value string) error {
-		oauth = &protocol.OAuthRequirement{}
-		if value != "true" {
-			oauth.Scopes = strings.Split(value, ",")
-		}
-		return nil
-	})
-	cmd.MarkFlagsMutuallyExclusive("public", "oauth")
 	cmd.PreRunE = func(_ *cobra.Command, args []string) error {
 		manifest, err := resolveManifestFile(config.Auth.file)
 		if err != nil {
 			return err
-		}
-		if public || oauth != nil {
-			manifest.access = &protocol.AppAccess{Server: &protocol.AccessRule{OAuth: oauth}}
 		}
 		config.apps, err = manifest.selectApps(args)
 		config.manifest = manifest
