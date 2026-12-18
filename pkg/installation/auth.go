@@ -139,9 +139,6 @@ func newLocalAuthManager(config ClientConfig) (*Client, error) {
 			ClientID: id, ClientSecret: secret, AuthStyle: oauth2.AuthStyleInHeader,
 		}
 	} else if token := commandenv.Value(env, "HOLON_ID_TOKEN"); token != "" {
-		if !validToken(token) {
-			return nil, errors.New("HOLON_ID_TOKEN must hold one OIDC token")
-		}
 		manager.assertion = func(context.Context) (string, error) { return token, nil }
 	} else if request := commandenv.Value(env, "ACTIONS_ID_TOKEN_REQUEST_URL"); request != "" {
 		runner := commandenv.Value(env, "ACTIONS_ID_TOKEN_REQUEST_TOKEN")
@@ -555,8 +552,8 @@ func (m *Client) machineToken(ctx context.Context, audience string) (*oauth2.Tok
 		_ = runtimecontract.DecodeContextClaims(assertion, &claims)
 		host := strings.TrimPrefix(m.client.baseURL, protocol.HTTPSPrefix)
 		next := "the installation's administrator must trust it"
-		if m.info.OAuth.TrustURL != "" {
-			link, _ := url.Parse(m.info.OAuth.TrustURL)
+		if trust := m.info.OAuth.TrustURL; httpsURL(trust) {
+			link, _ := url.Parse(trust)
 			query := link.Query()
 			query.Set("connect", host)
 			query.Set("issuer", claims.Iss)
