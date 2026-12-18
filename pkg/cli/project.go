@@ -91,7 +91,7 @@ var listItem = regexp.MustCompile(`^(\s*)- `)
 // the rest of the file as written, and fails when that list does not end the file.
 func addApp(file, app, path string) ([]byte, error) {
 	entry := func(prefix string) string {
-		return fmt.Sprintf("%[1]s- name: %[2]s\n%[1]s  path: %[3]q\n%[1]s  access:\n%[1]s    server:\n%[1]s      oauth: {}\n", prefix, app, path)
+		return fmt.Sprintf("%[1]s- name: %[2]s\n%[1]s  path: %[3]q\n", prefix, app, path)
 	}
 	data, err := os.ReadFile(file)
 	if errors.Is(err, fs.ErrNotExist) {

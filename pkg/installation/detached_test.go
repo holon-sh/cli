@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -18,11 +19,15 @@ func TestDetachedDevLifecycle(t *testing.T) {
 		name      string
 		flags     []string
 		seconds   int64
+		stored    *protocol.AppAccess
 		wantError string
 	}{
 		{name: "ready", flags: []string{"--ttl", "168h"}, seconds: 604800},
 		{name: "JSON", flags: []string{"--json", "--ttl", "1s"}, seconds: 1},
-		{name: "failed named session", flags: []string{"--session", "gentle-otter-482"}, seconds: 86400, wantError: "install hook failed"},
+		{
+			name: "failed named session", flags: []string{"--session", "gentle-otter-482"}, seconds: 86400, wantError: "install hook failed",
+			stored: &protocol.AppAccess{Server: &protocol.AccessRule{}},
+		},
 		{name: "cancelled startup", seconds: 86400, wantError: "context canceled"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -33,9 +38,15 @@ func TestDetachedDevLifecycle(t *testing.T) {
 			created := protocol.SessionResponse{
 				Name: "gentle-otter-482", UID: "preview-uid", Revision: "1", Generation: 1, ExpiresAt: "2030-01-02T00:00:00Z",
 			}
+			access := &protocol.AppAccess{Server: &protocol.AccessRule{OAuth: &protocol.OAuthRequirement{}}}
+			if tc.stored != nil {
+				access = tc.stored
+				created.Apps = []protocol.App{{Name: "echo", Remote: &protocol.Remote{URL: "https://upstream.example/mcp"}, Access: tc.stored}}
+			}
 			h.control.Handle([]string{protocol.ToolCreateSession}, nil, func(w http.ResponseWriter, r *http.Request) {
 				var request protocol.AppsRequest
-				if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.TTLSeconds == nil || *request.TTLSeconds != tc.seconds {
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.TTLSeconds == nil || *request.TTLSeconds != tc.seconds ||
+					len(request.Apps) != 1 || !reflect.DeepEqual(request.Apps[0].Access, access) {
 					t.Errorf("detached request: %#v, %v", request, err)
 				}
 				created.Apps = request.Apps
@@ -63,7 +74,7 @@ func TestDetachedDevLifecycle(t *testing.T) {
 				installationtest.WriteJSON(w, protocol.DeleteSessionResult{Deleted: true})
 			})
 			h.start(t)
-			args := []string{"dev", "echo=https://upstream.example/mcp", "--public", "--detach"}
+			args := []string{"dev", "echo=https://upstream.example/mcp", "--detach"}
 			args = append(args, tc.flags...)
 			var output bytes.Buffer
 			err := executeCommand(ctx, args, &output, nil, h.run)

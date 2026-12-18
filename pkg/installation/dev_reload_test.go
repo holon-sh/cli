@@ -34,11 +34,11 @@ import (
 
 const (
 	alphaProject  = "[project]\nname = \"alpha\"\nversion = \"1\"\n"
-	alphaManifest = "apps:\n- name: alpha\n  access: {server: {}}\n  path: ./alpha\n"
-	betaApp       = "- name: beta\n  access: {server: {}}\n  path: ./beta\n"
+	alphaManifest = "apps:\n- name: alpha\n  path: ./alpha\n"
+	betaApp       = "- name: beta\n  path: ./beta\n"
 	alphaLock     = "version = 1\n\n[[package]]\nname = \"alpha\"\nversion = \"1\"\nsource = { virtual = \".\" }\n"
 	requiresAlpha = `{"name":"example.com/gamma","version":"1","description":"gamma","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"alpha":{}}}}}}`
-	gammaManifest = alphaManifest + "- name: gamma\n  access: {server: {}}\n  path: ./gamma\n"
+	gammaManifest = alphaManifest + "- name: gamma\n  path: ./gamma\n"
 )
 
 var betaFiles = map[string]string{
@@ -346,6 +346,9 @@ func TestDevSaves(t *testing.T) {
 	for _, test := range []struct {
 		name       string
 		files      map[string]string
+		rule       *protocol.AppAccess
+		inherited  bool
+		want       *protocol.AppAccess
 		failReload bool
 		unsaved    bool
 		saves      []map[string]string
@@ -368,16 +371,31 @@ func TestDevSaves(t *testing.T) {
 			lines: []string{"alpha ready in", "alpha serves this save, but a restart loses it: no answer within a minute"}, reloads: 2,
 		},
 		{
-			name:  "a tool rule for a tool the app stops listing is reported",
-			files: map[string]string{manifestFileName: strings.Replace(alphaManifest, "{server: {}}", "{server: {}, tools: {lookup_first: {}}}", 1)},
-			saves: []map[string]string{{"alpha/tools.py": "second"}},
-			lines: []string{"alpha: access.tools[lookup_first]"}, reloads: 1,
+			name:  "a holon.yaml change keeps the session's rule, whose tool rule for a tool the app stops listing is reported",
+			rule:  &protocol.AppAccess{Server: &protocol.AccessRule{}, Tools: map[string]protocol.AccessRule{"lookup_first": {}}},
+			want:  &protocol.AppAccess{Server: &protocol.AccessRule{}, Tools: map[string]protocol.AccessRule{"lookup_first": {}}},
+			saves: []map[string]string{{manifestFileName: alphaManifest + "# comment\n"}, {"alpha/tools.py": "second"}},
+			lines: []string{"alpha ready", "alpha: access.tools[lookup_first]"}, reloads: 1,
+		},
+		{
+			name:      "a holon.yaml change sends an app the session only inherits with the sign-in default, not production's rule",
+			rule:      &protocol.AppAccess{Server: &protocol.AccessRule{}},
+			inherited: true,
+			want:      &protocol.AppAccess{Server: &protocol.AccessRule{OAuth: &protocol.OAuthRequirement{}}},
+			saves:     []map[string]string{{manifestFileName: alphaManifest + "  mount: /notes\n"}},
+			lines:     []string{"alpha ready"},
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := startReloadFixture(t, true, test.files)
 			started := len(f.reloadRequests())
-			f.update(func() { f.failNext, f.unsaved = test.failReload, test.unsaved })
+			var updates int
+			f.update(func() {
+				f.failNext, f.unsaved, updates = test.failReload, test.unsaved, f.updates
+				if test.rule != nil {
+					f.served[0].Access, f.served[0].Inherited = test.rule, test.inherited
+				}
+			})
 			for i, files := range test.saves {
 				f.save(files, test.lines[i])
 			}
@@ -386,6 +404,11 @@ func TestDevSaves(t *testing.T) {
 			}
 			if strings.Contains(f.stderr.String(), errSourceSuperseded.Error()) {
 				t.Fatalf("a replaced source was reported: %q", f.stderr.String())
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if test.want != nil && (f.updates == updates || !reflect.DeepEqual(f.served[0].Access, test.want)) {
+				t.Fatalf("after %d updates the session's alpha access is %+v, want %+v", f.updates-updates, f.served[0].Access, test.want)
 			}
 		})
 	}

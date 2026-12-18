@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/holon-sh/cli/pkg/mcpregistry"
-	"github.com/holon-sh/protocol"
 )
 
 func TestRegistryDeploymentSelection(t *testing.T) {
@@ -37,7 +36,7 @@ func TestRegistryDeploymentSelection(t *testing.T) {
 			document := descriptorDocument("example")
 			document["packages"], document["remotes"] = test.packages, test.remotes
 			source := descriptorRegistry(t, document)
-			manifest, err := resolveManifestGraph(t.Context(), manifestSpec{access: &protocol.AppAccess{Server: &protocol.AccessRule{}}, Apps: []manifestApp{{Name: "example", registry: &source}}})
+			manifest, err := resolveManifestGraph(t.Context(), manifestSpec{Apps: []manifestApp{{Name: "example", registry: &source}}})
 			if test.want == nil {
 				if err == nil || !strings.Contains(err.Error(), test.rejected) {
 					t.Fatalf("want %q, got %v", test.rejected, err)

@@ -54,9 +54,7 @@ func TestDockerTransportContract(t *testing.T) {
 		map[string]any{"type": "positional", "value": "fixed"},
 	}
 	catalog := descriptorRegistry(t, document)
-	manifest, err := resolveManifestGraph(t.Context(), manifestSpec{
-		access: &protocol.AppAccess{Server: &protocol.AccessRule{}}, Apps: []manifestApp{{Name: "echo", registry: &catalog}},
-	})
+	manifest, err := resolveManifestGraph(t.Context(), manifestSpec{Apps: []manifestApp{{Name: "echo", registry: &catalog}}})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -18,11 +18,9 @@ import (
 )
 
 func TestRegistryPackagesImportOnTheServer(t *testing.T) {
-	app := manifestApp{
-		Name: "echo", registry: &protocol.RegistryRef{Name: "com.example/echo", Version: "1.0.0"},
-		Access: &protocol.AppAccess{Server: &protocol.AccessRule{}},
-	}
-	app.resolved.App = protocol.App{Name: app.Name, Access: app.Access}
+	access := &protocol.AppAccess{Server: &protocol.AccessRule{}}
+	app := manifestApp{Name: "echo", registry: &protocol.RegistryRef{Name: "com.example/echo", Version: "1.0.0"}}
+	app.resolved.App = protocol.App{Name: app.Name, Access: access}
 	app.resolved.descriptor = &mcpregistry.Descriptor{
 		Name: app.registry.Name, Version: app.registry.Version, Description: "Echo tools", Packages: []mcpregistry.Package{{
 			RegistryType: "npm", Identifier: "echo", Version: "1.2.3", Transport: mcpregistry.Transport{Type: "stdio"},
@@ -97,7 +95,7 @@ func TestRegistryPackagesImportOnTheServer(t *testing.T) {
 				}
 			default:
 				want := []protocol.App{{
-					Name: "echo", Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}, Image: image, Port: 8080,
+					Name: "echo", Access: access, Image: image, Port: 8080,
 					Args: []protocol.Template{"--workspace={WORKSPACE}", "--api-key={API_KEY}"},
 					Env: map[string]protocol.Input{
 						"API_TOKEN": {IsSecret: true, IsRequired: true}, "WORKSPACE": {IsRequired: true}, "API_KEY": {IsRequired: true, IsSecret: true},

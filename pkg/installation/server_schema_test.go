@@ -44,6 +44,8 @@ func TestServerJSONSchema(t *testing.T) {
 		{"unknown Holon field", strings.Replace(descriptor, `"sh.holon":{`, `"sh.holon":{"unknown":true,`, 1), false},
 		{"person reach", strings.Replace(descriptor, `"sh.holon":{`, `"sh.holon":{"reach":"person",`, 1), true},
 		{"unknown reach", strings.Replace(descriptor, `"sh.holon":{`, `"sh.holon":{"reach":"everyone",`, 1), false},
+		{"well-known URIs", strings.Replace(descriptor, `"sh.holon":{`, `"sh.holon":{"wellKnown":["oauth-protected-resource"],`, 1), true},
+		{"well-known path", strings.Replace(descriptor, `"sh.holon":{`, `"sh.holon":{"wellKnown":["oauth-protected-resource/mcp"],`, 1), false},
 		{"missing dependency version", strings.Replace(descriptor,
 			`"orders":{"name":"io.github.acme/orders","version":"1.0.0"}`, `"orders":{"name":"io.github.acme/orders"}`, 1), false},
 		{"project app", strings.Replace(descriptor, `"orders":{"name":"io.github.acme/orders","version":"1.0.0"}`, `"orders":{}`, 1), true},

@@ -28,11 +28,8 @@ type manifestSpec struct {
 	Apps     []manifestApp `description:"Applications in this project." json:"apps,omitempty"`
 	file     string
 	sources  []manifestApp
-	access   *protocol.AppAccess
 	deployed map[string]protocol.App
 }
-
-type secretReference mcpregistry.Value
 
 type resolvedApp struct {
 	protocol.App
@@ -41,32 +38,22 @@ type resolvedApp struct {
 	types      *preparedTypes
 	descriptor *mcpregistry.Descriptor
 	stdio      bool
-	catalogEnv map[string]protocol.Input
 	expects    map[string]*typegen.Metadata
 }
 
 type manifestApp struct {
 	Mount string `description:"Browser path; defaults to /APP. Use / for the origin root." json:"mount,omitempty"`
 
-	Access *protocol.AppAccess `description:"Server and tool authorization: server: {} is public, oauth: {} requires sign-in. Development sessions admit only signed-in developers." json:"access" required:"true"`
-
-	Registries []string `description:"MCP registries that list the app in production, such as https://registry.modelcontextprotocol.io. Omit to list a public app in every registry the installation lists in; [] lists it nowhere." items.maxLength:"2048" json:"registries,omitzero" maxItems:"16" uniqueItems:"true"`
-
-	WellKnown []string `description:"Well-known URIs that an app mounted at / answers itself, by name: oauth-protected-resource is /.well-known/oauth-protected-resource. The installation answers the rest." items.maxLength:"128" items.pattern:"^[a-z0-9]([-._a-z0-9]*[a-z0-9])?$" json:"wellKnown,omitempty" maxItems:"16" uniqueItems:"true"`
-
 	Name string `description:"Unique app DNS label." json:"name,omitempty" required:"true"`
 
 	Image string `description:"SHA-256-pinned OCI image." json:"image,omitempty"`
 
-	Port *int `description:"HTTP port for image apps only; defaults to 3000." json:"port,omitempty" maximum:"65535" minimum:"1"`
-
 	Descriptor string `description:"Image apps only: relative path of the image's server.json, which declares its inputs, egress and the apps it requires." json:"descriptor,omitempty"`
 
-	Path      string                       `description:"Relative source directory."                                              json:"path,omitempty"`
-	Arguments map[string]mcpregistry.Value `description:"Argument literals, or secrets named for the input (--api-key: API_KEY)." json:"arguments,omitempty"`
-	registry  *protocol.RegistryRef
-	remote    string
-	resolved  resolvedApp
+	Path     string `description:"Relative source directory." json:"path,omitempty"`
+	registry *protocol.RegistryRef
+	remote   string
+	resolved resolvedApp
 }
 
 func parseManifest(data []byte, file string) (manifestSpec, error) {
@@ -93,17 +80,8 @@ func parseManifest(data []byte, file string) (manifestSpec, error) {
 	for i := range p.Apps {
 		label := fmt.Sprintf("%s: apps.%d", sourceName, i)
 		a := &p.Apps[i]
-		if a.Port != nil && a.Image == "" {
-			errs = append(errs, label+".port requires image")
-		}
 		if a.Descriptor != "" && a.Image == "" {
 			errs = append(errs, label+".descriptor requires image")
-		}
-		if err := protocol.ValidateAccess(a.Access); err != nil {
-			errs = append(errs, label+": "+err.Error())
-		}
-		if err := protocol.ValidateRegistries(a.Registries); err != nil {
-			errs = append(errs, label+".registries: "+err.Error())
 		}
 		if (a.Path == "") == (a.Image == "") {
 			errs = append(errs, label+": declare exactly one of path or image")

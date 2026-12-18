@@ -1,9 +1,6 @@
 package mcpregistry
 
 import (
-	"bytes"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"reflect"
 
@@ -42,25 +39,6 @@ func MergeInputs(env, inputs map[string]protocol.Input) error {
 		if err := mergeInput(env, name, input); err != nil {
 			return err
 		}
-	}
-	return nil
-}
-
-type Value struct {
-	Value  *string `json:"-"`
-	Secret string  `json:"secret,omitempty" minLength:"1" pattern:"^[A-Za-z_][A-Za-z0-9_]*$" required:"true"`
-}
-
-func (a *Value) UnmarshalJSON(data []byte) error {
-	if bytes.HasPrefix(data, []byte(`"`)) {
-		return json.Unmarshal(data, &a.Value)
-	}
-	type reference Value
-	if err := protocol.DecodeJSONNonNull(data, (*reference)(a)); err != nil {
-		return err
-	}
-	if !protocol.ValidEnvName(a.Secret) {
-		return errors.New("argument secret reference requires a valid secret key")
 	}
 	return nil
 }

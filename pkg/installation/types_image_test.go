@@ -71,7 +71,7 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 				strings.TrimPrefix(h.registryServer.URL, "https://")+"/checkout", metadata, buildOptions{HTTPClient: h.registryServer.Client()}, documents)
 			document["_meta"] = map[string]any{mcpregistry.PublisherMetadata: map[string]any{"sh.holon": map[string]any{"requires": map[string]any{"pokeapi": map[string]any{"url": "https://pokeapi.example/mcp"}}}}}
 			catalog := descriptorRegistry(t, document)
-			args := []string{"deploy", "--public", "checkout=" + catalog.Registry + "/v0.1/servers/" + url.PathEscape(catalog.Name) + "/versions/" + catalog.Version}
+			args := []string{"deploy", "checkout=" + catalog.Registry + "/v0.1/servers/" + url.PathEscape(catalog.Name) + "/versions/" + catalog.Version}
 			if test.declared {
 				args = append(args, "pokeapi=https://pokeapi.example/mcp")
 			}

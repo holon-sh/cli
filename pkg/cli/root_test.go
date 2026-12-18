@@ -92,9 +92,9 @@ func TestProjectRunsForEachApp(t *testing.T) {
 	}
 	t.Chdir(root)
 	writeCLIFile(t, root, "holon.yaml", `apps:
-  - {name: view, path: view, access: {server: {}}}
-  - {name: orders, path: orders, access: {server: {}}}
-  - {name: site, path: site, access: {server: {}}}
+  - {name: view, path: view}
+  - {name: orders, path: orders}
+  - {name: site, path: site}
 `)
 	view := filepath.Join(root, "view")
 	writeCLIFile(t, view, "package.json", `{"dependencies":{"holon-sh":"^0.0.1"}}`)
@@ -142,9 +142,9 @@ func TestErrorsNameTheAppAndItsServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	view := filepath.Join(root, "view")
-	unused := "  - {path: nameless, access: {server: {}}}\n"
+	unused := "  - {path: nameless}\n"
 	testfiles.Write(t, root, map[string]string{
-		"holon.yaml":            "apps:\n  - {name: view, path: view, access: {server: {}}}\n  - {name: 9docs, path: docs, access: {server: {}}}\n" + unused,
+		"holon.yaml":            "apps:\n  - {name: view, path: view}\n  - {name: 9docs, path: docs}\n" + unused,
 		"docs/server.py":        pythonServer,
 		"view/package.json":     `{"dependencies":{"holon-sh":"^0.0.1"}}`,
 		"view/server.json":      `{"name":"example.com/view","version":"1.0.0","description":"View","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"9docs":{}}}}}}`,
@@ -236,7 +236,7 @@ func TestInitManifest(t *testing.T) {
 
 func TestOnlyCheckReadsTheOwnServersTools(t *testing.T) {
 	dir := t.TempDir()
-	writeCLIFile(t, dir, "holon.yaml", "apps:\n  - {name: orders, path: orders, access: {server: {}}}\n")
+	writeCLIFile(t, dir, "holon.yaml", "apps:\n  - {name: orders, path: orders}\n")
 	writeCLIFile(t, dir, "orders/server.json", `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`)
 	writeCLIFile(t, dir, "orders/server.py", pythonServer)
 	const finding = "orders: read: "

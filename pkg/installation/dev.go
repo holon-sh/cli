@@ -421,7 +421,7 @@ func (d *devLoop) apply(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	manifest.sources, manifest.access = d.manifest.sources, d.manifest.access
+	manifest.sources, manifest.deployed = d.manifest.sources, appsByName(d.session.Apps)
 	resolved, err := resolveManifest(ctx, d.options, manifest, d.apps...)
 	if err != nil || reflect.DeepEqual(resolved.Apps, d.manifest.Apps) {
 		return false, err
