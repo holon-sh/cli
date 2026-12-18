@@ -397,16 +397,39 @@ func TestGitHubActionsSignIn(t *testing.T) {
 			t.Fatalf("%s: %v %v", audience, token, err)
 		}
 	}
-	status, refusal = http.StatusUnauthorized, `{"error":"invalid_client"}`
-	_, err = manager.resourceToken(t.Context(), admin+"/refused")
-	link := "https://holon.tools/cloud/?connect=" + url.QueryEscape(strings.TrimPrefix(server.URL, "https://")) + "&subject=" + url.QueryEscape(subject)
-	if err == nil || !strings.Contains(err.Error(), "subject "+subject+";") || !strings.Contains(err.Error(), link) ||
-		strings.Contains(err.Error(), issued[2]) || strings.Contains(err.Error(), "runner-secret") {
-		t.Fatalf("refused subject: %v", err)
-	}
 	status, refusal = http.StatusServiceUnavailable, ""
-	if _, err := manager.resourceToken(t.Context(), admin+"/unavailable"); !errors.Is(err, errOAuthFailed) || strings.Contains(err.Error(), "holon.tools") {
+	if _, err := manager.resourceToken(t.Context(), admin+"/unavailable"); !errors.Is(err, errOAuthFailed) {
 		t.Fatalf("unavailable sign-in server: %v", err)
+	}
+}
+
+func TestRefusedGitHubSubjectSaysWhereToTrustIt(t *testing.T) {
+	t.Parallel()
+	const subject, token = "repo:acme/website:pull_request", "e30.eyJzdWIiOiJyZXBvOmFjbWUvd2Vic2l0ZTpwdWxsX3JlcXVlc3QifQ.c2ln"
+	for trust, next := range map[string]string{
+		"":                                      "; the installation's administrator must trust it",
+		"http://trust.example/connect/":         "; the installation's administrator must trust it",
+		"https://trust.example/connect/?team=a": "; connect it at https://trust.example/connect/?connect=HOST&subject=repo%3Aacme%2Fwebsite%3Apull_request&team=a",
+	} {
+		server := installationtest.TrustingMachineAuthServer(t, trust, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"error":"invalid_client"}`)
+		})
+		server.Config.Handler.(*http.ServeMux).HandleFunc("/token-request", func(w http.ResponseWriter, _ *http.Request) {
+			installationtest.WriteJSON(w, map[string]string{"value": token})
+		})
+		config := machineTestConfig(t, server).Auth
+		config.Env = append(config.Env[:1], "ACTIONS_ID_TOKEN_REQUEST_URL=https://github.example/token-request?api-version=2.0", "ACTIONS_ID_TOKEN_REQUEST_TOKEN=runner-secret")
+		manager, err := NewClient(t.Context(), config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = manager.controlToken(t.Context())
+		want := "subject " + subject + strings.ReplaceAll(next, "HOST", url.QueryEscape(strings.TrimPrefix(server.URL, "https://")))
+		if err == nil || !strings.HasSuffix(err.Error(), want) || strings.Contains(err.Error(), token) || strings.Contains(err.Error(), "runner-secret") {
+			t.Errorf("trust page %q: %v", trust, err)
+		}
 	}
 }
 

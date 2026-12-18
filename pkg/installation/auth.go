@@ -547,8 +547,16 @@ func (m *Client) machineToken(ctx context.Context, audience string) (*oauth2.Tok
 		var claims struct{ Sub string }
 		_ = runtimecontract.DecodeContextClaims(assertion, &claims)
 		host := strings.TrimPrefix(m.client.baseURL, protocol.HTTPSPrefix)
-		link := "https://holon.tools/cloud/?" + url.Values{"connect": {host}, "subject": {claims.Sub}}.Encode()
-		return nil, fmt.Errorf("%s does not trust GitHub Actions subject %s; connect it at %s", host, claims.Sub, link)
+		next := "the installation's administrator must trust it"
+		if trust := m.info.OAuth.TrustURL; httpsURL(trust) {
+			link, _ := url.Parse(trust)
+			query := link.Query()
+			query.Set("connect", host)
+			query.Set("subject", claims.Sub)
+			link.RawQuery = query.Encode()
+			next = "connect it at " + link.String()
+		}
+		return nil, fmt.Errorf("%s does not trust GitHub Actions subject %s; %s", host, claims.Sub, next)
 	}
 	if err != nil {
 		return nil, cmp.Or(ctx.Err(), errOAuthFailed)

@@ -155,13 +155,18 @@ func SessionResponse(resource, endpoint string) map[string]any {
 
 func MachineAuthServer(t *testing.T, tokenHandler http.HandlerFunc) *httptest.Server {
 	t.Helper()
+	return TrustingMachineAuthServer(t, "", tokenHandler)
+}
+
+func TrustingMachineAuthServer(t *testing.T, trustURL string, tokenHandler http.HandlerFunc) *httptest.Server {
+	t.Helper()
 	var server *httptest.Server
 	mux := http.NewServeMux()
 	mux.HandleFunc(protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
 		AssertOrigin(t, r, strings.TrimPrefix(server.URL, "https://"))
 		WriteJSON(w, protocol.Info{
 			Installation: protocol.InstallationReference{Origin: server.URL, UID: "test-installation"}, Version: "test",
-			OAuth: &protocol.OAuthInfo{Issuer: "https://identity.example/realm", AdminAudience: AdminAudience(server.URL), CLIClientID: "human-cli"},
+			OAuth: &protocol.OAuthInfo{Issuer: "https://identity.example/realm", AdminAudience: AdminAudience(server.URL), CLIClientID: "human-cli", TrustURL: trustURL},
 		})
 	})
 	mux.HandleFunc("/realm/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
