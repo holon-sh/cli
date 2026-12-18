@@ -87,8 +87,6 @@ async function main() {
   await write(`Building ${sha} · [Log](${run})`);
   let dev;
   try {
-    // A session's expiry only ever moves later, and a deleted session holds its name until it is gone,
-    // so a kept preview replaces the pull request's session with one of its own.
     if (kept) await holon("session", "delete", session);
     const [target, hours] = kept ? [named(`${pr}-merged`), keptTtl] : [session, ttl];
     dev = JSON.parse(await holon("dev", ...process.env.INPUT_APPS.split(/\s+/).filter(Boolean), "--detach", "--json", "--session", target, "--ttl", `${hours}h`));
