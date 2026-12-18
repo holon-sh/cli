@@ -51,7 +51,7 @@ func resolveManifestGraph(ctx context.Context, manifest manifestSpec, apps ...st
 			registries = manifest.deployed[name].Registries
 		}
 		app.resolved = resolvedApp{App: protocol.App{
-			Name: app.Name, Mount: app.Mount, Image: app.Image, Access: access, Registries: registries,
+			Name: app.Name, Mount: app.Mount, Image: app.Image, Access: access, Registries: registries, WellKnown: app.WellKnown,
 		}}
 		if app.Path != "" {
 			info, statErr := os.Stat(app.Path)
