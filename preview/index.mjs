@@ -4,6 +4,7 @@ import { promisify } from "node:util";
 
 const marker = "<!-- holon-preview";
 const ttl = 168;
+const keptTtl = 24;
 const { pull_request: pull, repository } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
 const run = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
 const version = /^v(\d.*)$/.exec(process.env.GITHUB_ACTION_REF)?.[1] ?? "latest";
@@ -85,7 +86,7 @@ async function main() {
   await write(`Building ${sha} · [Log](${run})`);
   let dev;
   try {
-    dev = JSON.parse(await holon("dev", ...process.env.INPUT_APPS.split(/\s+/).filter(Boolean), "--detach", "--json", "--session", session, "--ttl", `${ttl}h`));
+    dev = JSON.parse(await holon("dev", ...process.env.INPUT_APPS.split(/\s+/).filter(Boolean), "--detach", "--json", "--session", session, "--ttl", `${kept ? keptTtl : ttl}h`));
   } catch (error) {
     const lines = (error.stderr || error.message).trim().split("\n");
     const last = lines.findLastIndex((line) => line.startsWith("holon: "));

@@ -119,9 +119,9 @@ test("closing after the preview was ready deletes it, retires the deployment and
   assert.deepEqual(states(gh.deployments[0]), ["in_progress", "success", "inactive"]);
 });
 
-test("a pull request merged before its preview was ready gets one that stays until it expires", async () => {
+test("a pull request merged before its preview was ready gets one that stays for 24 hours", async () => {
   gh.pull = { state: "closed", head: { sha: "abc" } };
-  assert.deepEqual(await act({ state: "closed", merged_at: "2026-12-17T10:00:00Z" }), [dev]);
+  assert.deepEqual(await act({ state: "closed", merged_at: "2026-12-17T10:00:00Z" }), [dev.replace("--ttl 168h", "--ttl 24h")]);
   assert.equal(shown(preview()[0].body), readyAt("abc") + "Merged before its preview was ready, so it stays until 2026-12-24 18:03 UTC.");
   assert.deepEqual(states(gh.deployments[0]), ["in_progress", "success"]);
 });

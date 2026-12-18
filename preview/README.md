@@ -2,7 +2,7 @@
 
 Every pull request gets its own Holon development session. One comment, edited in place, says whether it is building, ready or failed, with the run's log, the commit it serves, a link to each app's page, every other app it runs, and its MCP endpoint. GitHub also shows it as a deployment to the `Holon preview` environment, with a link to its page.
 
-Closing the pull request deletes the session, unless the pull request merged before its preview was ready: that preview stays until it expires, so the change can still be reviewed. A preview also expires 7 days after its last push. Pull requests from forks get none.
+Closing the pull request deletes the session, unless the pull request merged before its preview was ready: that preview stays for 24 hours, so the change can still be reviewed. Any other preview expires 7 days after its last push. Pull requests from forks get none.
 
 Name the installation in `holon.yaml`:
 
