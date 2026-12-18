@@ -44,14 +44,14 @@ func canonicalOrigin(raw string) (string, error) {
 	return canonical, nil
 }
 
-func resolveOrigin(auth ClientConfig, secret bool, dir string, env []string) (string, error) {
+func resolveOrigin(auth ClientConfig, dir string, env []string) (string, error) {
 	origin := cmp.Or(auth.Origin, commandenv.Value(env, "HOLON_ORIGIN"))
 	if origin == "" {
 		manifest, err := resolveManifestFile(auth.file)
 		if err != nil {
 			return "", err
 		}
-		if manifest.Origin != "" && secret {
+		if manifest.Origin != "" && commandenv.Value(env, "HOLON_CLIENT_SECRET") != "" {
 			return "", errors.New("HOLON_CLIENT_ID and HOLON_CLIENT_SECRET go only to the installation HOLON_ORIGIN or --origin names, not to the origin in holon.yaml; set HOLON_ORIGIN")
 		}
 		origin = manifest.Origin

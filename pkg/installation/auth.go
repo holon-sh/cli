@@ -26,6 +26,7 @@ import (
 	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/commandenv"
 	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/protocol/runtimecontract"
 )
 
 const (
@@ -146,7 +147,7 @@ func newLocalAuthManager(config ClientConfig) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	origin, err := resolveOrigin(config, manager.machine != nil && manager.github == nil, dir, env)
+	origin, err := resolveOrigin(config, dir, env)
 	if err != nil {
 		return nil, err
 	}
@@ -562,6 +563,30 @@ func (m *Client) machineToken(ctx context.Context, audience string) (*oauth2.Tok
 	}
 	m.state.Access[audience] = token
 	return token, nil
+}
+
+type githubIdentity struct{ url, token string }
+
+func (m *Client) githubAssertion(ctx context.Context) (string, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, m.github.url+"&audience="+url.QueryEscape(m.info.OAuth.Issuer), nil)
+	if err != nil {
+		return "", err
+	}
+	request.Header.Set(protocol.HeaderAuthorization, "Bearer "+m.github.token)
+	status, body, err := m.identityRequest(request)
+	var issued struct{ Value string }
+	if err != nil || status != http.StatusOK || json.Unmarshal(body, &issued) != nil || issued.Value == "" {
+		return "", fmt.Errorf("GitHub Actions issued no identity token: %w", cmp.Or(ctx.Err(), err, fmt.Errorf("HTTP %d", status)))
+	}
+	return issued.Value, nil
+}
+
+func (m *Client) githubRefused(assertion string) error {
+	var claims struct{ Sub string }
+	_ = runtimecontract.DecodeContextClaims(assertion, &claims)
+	host := strings.TrimPrefix(m.client.baseURL, protocol.HTTPSPrefix)
+	link := "https://holon.tools/cloud/?" + url.Values{"connect": {host}, "subject": {claims.Sub}}.Encode()
+	return fmt.Errorf("%s does not trust GitHub Actions subject %s; connect it at %s", host, claims.Sub, link)
 }
 
 func (m *Client) Call(ctx context.Context, host protocol.Host, tool string, input, output any) error {
