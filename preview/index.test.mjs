@@ -6,14 +6,34 @@ import { join } from "node:path";
 
 const dir = mkdtempSync(join(tmpdir(), "preview-"));
 after(() => rmSync(dir, { recursive: true }));
-writeFileSync(join(dir, "npx"), `#!/bin/sh\necho "$*" >> "${dir}/calls"\ncase "$*" in *" dev "*) [ -s "${dir}/fail" ] && { cat "${dir}/fail" >&2; exit 1; }; cat "${dir}/session.json";; esac\n`, { mode: 0o755 });
+function fakeHolon(dir, args) {
+  const fs = require("node:fs");
+  const file = (name) => `${dir}/${name}`;
+  const flag = (name) => args[args.indexOf(name) + 1];
+  fs.appendFileSync(file("calls"), args.join(" ") + "\n");
+  const sessions = JSON.parse(fs.readFileSync(file("sessions.json"), "utf8"));
+  if (args[2] === "session") delete sessions[args[4]];
+  if (args[2] === "dev") {
+    const failure = fs.readFileSync(file("fail"), "utf8");
+    if (failure) {
+      process.stderr.write(failure);
+      process.exitCode = 1;
+      return;
+    }
+    const name = flag("--session");
+    const until = new Date(Date.parse("2026-12-17T18:03:00Z") + parseInt(flag("--ttl")) * 3600 * 1000).toISOString();
+    if (!(sessions[name] > until)) sessions[name] = until;
+    process.stdout.write(JSON.stringify({ ...JSON.parse(fs.readFileSync(file("session.json"), "utf8")), expiresAt: sessions[name] }));
+  }
+  fs.writeFileSync(file("sessions.json"), JSON.stringify(sessions));
+}
+writeFileSync(join(dir, "npx"), `#!/usr/bin/env node\n(${fakeHolon})(${JSON.stringify(dir)}, process.argv.slice(2));\n`, { mode: 0o755 });
 Object.assign(process.env, { PATH: `${dir}:${process.env.PATH}`, GITHUB_EVENT_PATH: join(dir, "event.json"), GITHUB_REPOSITORY: "acme/website", GITHUB_API_URL: "https://api.github.test", GITHUB_SERVER_URL: "https://github.test", GITHUB_RUN_ID: "9", "INPUT_GITHUB-TOKEN": "token" });
 
 const log = "https://github.test/acme/website/actions/runs/9";
 const session = {
   apps: [{ name: "website", mount: "/" }, { name: "docs" }, { name: "agent" }, { name: "github" }],
   endpoints: [{ name: "website", url: "https://preview.test/mcp/website" }],
-  expiresAt: "2026-12-24T18:03:00Z",
 };
 const ready = [
   "- **Pages** [website](https://preview.test/) · [docs](https://preview.test/docs/)",
@@ -26,6 +46,7 @@ beforeEach(() => {
   gh = { pull: { state: "open", head: { sha: "abc" } }, comments: [], deployments: [], writes: 0, denied: false };
   for (let id = 0; id < 100; id++) gh.comments.push({ id, issue: 7, user: { type: "User" }, body: "hi", bodies: [], updated_at: "2026-12-01T00:00:00Z" });
   writeFileSync(join(dir, "session.json"), JSON.stringify(session));
+  writeFileSync(join(dir, "sessions.json"), "{}");
   writeFileSync(join(dir, "fail"), "");
 });
 
@@ -69,6 +90,7 @@ async function act({ state = "open", sha = "abc", fork = "acme/website", ref = "
 const dev = "--yes holon-types@latest dev --detach --json --session website-pr-7-123 --ttl 168h";
 const remove = "--yes holon-types@latest session delete website-pr-7-123";
 const preview = () => gh.comments.filter((comment) => comment.user.type === "Bot");
+const expiry = () => JSON.parse(readFileSync(join(dir, "sessions.json"), "utf8"))["website-pr-7-123"];
 const states = (deployment) => deployment.statuses.map(({ state }) => state);
 const shown = (body) => body.slice(body.indexOf(" -->\n\n") + 6);
 const readyAt = (sha) => `**Holon preview** · Ready at ${sha} · [Log](${log})\n\n${ready}\n\n`;
@@ -119,11 +141,21 @@ test("closing after the preview was ready deletes it, retires the deployment and
   assert.deepEqual(states(gh.deployments[0]), ["in_progress", "success", "inactive"]);
 });
 
-test("a pull request merged before its preview was ready gets one that stays for 24 hours", async () => {
+test("a pull request merged before its first run gets a preview that stays for 24 hours", async () => {
   gh.pull = { state: "closed", head: { sha: "abc" } };
-  assert.deepEqual(await act({ state: "closed", merged_at: "2026-12-17T10:00:00Z" }), [dev.replace("--ttl 168h", "--ttl 24h")]);
-  assert.equal(shown(preview()[0].body), readyAt("abc") + "Merged before its preview was ready, so it stays until 2026-12-24 18:03 UTC.");
+  await act({ state: "closed", merged_at: "2026-12-17T10:00:00Z" });
+  assert.equal(expiry(), "2026-12-18T18:03:00.000Z");
+  assert.equal(shown(preview()[0].body), readyAt("abc") + "Merged before its preview was ready, so it stays until 2026-12-18 18:03 UTC.");
   assert.deepEqual(states(gh.deployments[0]), ["in_progress", "success"]);
+});
+
+test("a pull request merged while its first preview was building keeps it for 24 hours, not the 7 days that build gave it", async () => {
+  await act();
+  assert.equal(expiry(), "2026-12-24T18:03:00.000Z");
+  gh.pull = { state: "closed", head: { sha: "abc" } };
+  await act({ state: "closed", merged_at: "2026-12-17T10:00:00Z" });
+  assert.equal(expiry(), "2026-12-18T18:03:00.000Z");
+  assert.ok(shown(preview()[0].body).endsWith("Merged before its preview was ready, so it stays until 2026-12-18 18:03 UTC."));
 });
 
 test("a pull request closed unmerged before its preview was ready gets no comment", async () => {

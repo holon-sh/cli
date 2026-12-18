@@ -86,6 +86,8 @@ async function main() {
   await write(`Building ${sha} · [Log](${run})`);
   let dev;
   try {
+    // A session's expiry only ever moves later, so a kept preview starts a new one to last just keptTtl.
+    if (kept) await holon("session", "delete", session);
     dev = JSON.parse(await holon("dev", ...process.env.INPUT_APPS.split(/\s+/).filter(Boolean), "--detach", "--json", "--session", session, "--ttl", `${kept ? keptTtl : ttl}h`));
   } catch (error) {
     const lines = (error.stderr || error.message).trim().split("\n");
