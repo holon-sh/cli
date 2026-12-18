@@ -403,32 +403,71 @@ func TestGitHubActionsSignIn(t *testing.T) {
 	}
 }
 
-func TestRefusedGitHubSubjectSaysWhereToTrustIt(t *testing.T) {
+func oidcToken(issuer, subject string) string {
+	claims, _ := json.Marshal(map[string]string{"iss": issuer, "sub": subject})
+	return "e30." + base64.RawURLEncoding.EncodeToString(claims) + ".c2ln"
+}
+
+func TestRefusedCITokenSaysWhereToTrustIt(t *testing.T) {
 	t.Parallel()
-	const subject, token = "repo:acme/website:pull_request", "e30.eyJzdWIiOiJyZXBvOmFjbWUvd2Vic2l0ZTpwdWxsX3JlcXVlc3QifQ.c2ln"
-	for trust, next := range map[string]string{
-		"":                                      "; the installation's administrator must trust it",
-		"https://trust.example/connect/?team=a": "; connect it at https://trust.example/connect/?connect=HOST&subject=repo%3Aacme%2Fwebsite%3Apull_request&team=a",
+	const github = "ACTIONS_ID_TOKEN_REQUEST_URL=https://github.example/token-request?api-version=2.0"
+	for _, tc := range []struct{ trust, env, next string }{
+		{"", github,
+			"subject repo:acme/website:pull_request from https://token.actions.githubusercontent.com; the installation's administrator must trust it"},
+		{"https://trust.example/connect/?team=a", github,
+			"subject repo:acme/website:pull_request from https://token.actions.githubusercontent.com; connect it at https://trust.example/connect/?connect=HOST&issuer=https%3A%2F%2Ftoken.actions.githubusercontent.com&subject=repo%3Aacme%2Fwebsite%3Apull_request&team=a"},
+		{"https://trust.example/connect/", "HOLON_ID_TOKEN=" + oidcToken("https://ci.example", "project:acme/website:main"),
+			"subject project:acme/website:main from https://ci.example; connect it at https://trust.example/connect/?connect=HOST&issuer=https%3A%2F%2Fci.example&subject=project%3Aacme%2Fwebsite%3Amain"},
 	} {
-		server := installationtest.TrustingMachineAuthServer(t, trust, func(w http.ResponseWriter, _ *http.Request) {
+		server := installationtest.TrustingMachineAuthServer(t, tc.trust, func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = io.WriteString(w, `{"error":"invalid_client"}`)
 		})
 		server.Config.Handler.(*http.ServeMux).HandleFunc("/token-request", func(w http.ResponseWriter, _ *http.Request) {
-			installationtest.WriteJSON(w, map[string]string{"value": token})
+			installationtest.WriteJSON(w, map[string]string{"value": oidcToken("https://token.actions.githubusercontent.com", "repo:acme/website:pull_request")})
 		})
 		config := machineTestConfig(t, server).Auth
-		config.Env = append(config.Env[:1], "ACTIONS_ID_TOKEN_REQUEST_URL=https://github.example/token-request?api-version=2.0", "ACTIONS_ID_TOKEN_REQUEST_TOKEN=runner-secret")
+		config.Env = append(config.Env[:1], tc.env, "ACTIONS_ID_TOKEN_REQUEST_TOKEN=runner-secret")
 		manager, err := NewClient(t.Context(), config)
 		if err != nil {
 			t.Fatal(err)
 		}
 		_, err = manager.controlToken(t.Context())
-		want := "subject " + subject + strings.ReplaceAll(next, "HOST", url.QueryEscape(strings.TrimPrefix(server.URL, "https://")))
-		if err == nil || !strings.HasSuffix(err.Error(), want) || strings.Contains(err.Error(), token) || strings.Contains(err.Error(), "runner-secret") {
-			t.Errorf("trust page %q: %v", trust, err)
+		want := strings.ReplaceAll(tc.next, "HOST", url.QueryEscape(strings.TrimPrefix(server.URL, "https://")))
+		if err == nil || !strings.HasSuffix(err.Error(), want) || strings.Contains(err.Error(), "c2ln") || strings.Contains(err.Error(), "runner-secret") {
+			t.Errorf("%s with trust page %q: %v", tc.env, tc.trust, err)
 		}
+	}
+}
+
+func TestCITokenFromTheEnvironmentSignsInOverGitHubs(t *testing.T) {
+	t.Parallel()
+	token := oidcToken("https://ci.example", "project:acme/website:main")
+	var assertions []string
+	server := installationtest.MachineAuthServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if _, _, basic := r.BasicAuth(); basic || r.PostForm.Has("client_id") || r.PostFormValue("client_assertion_type") != "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" {
+			t.Errorf("token request %v, want only a client assertion", r.PostForm)
+		}
+		assertions = append(assertions, r.PostFormValue("client_assertion"))
+		installationtest.WriteJSON(w, map[string]any{"access_token": "token-for-" + r.PostFormValue("resource"), "token_type": "Bearer", "expires_in": 300})
+	})
+	server.Config.Handler.(*http.ServeMux).HandleFunc("/token-request", func(http.ResponseWriter, *http.Request) {
+		t.Error("asked GitHub for a token beside HOLON_ID_TOKEN")
+	})
+	config := machineTestConfig(t, server).Auth
+	config.Env = append(config.Env[:1], "HOLON_ID_TOKEN="+token, "ACTIONS_ID_TOKEN_REQUEST_URL=https://github.example/token-request?api-version=2.0")
+	manager, err := NewClient(t.Context(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := installationtest.AdminAudience(server.URL)
+	if access, err := manager.controlToken(t.Context()); err != nil || access != "token-for-"+admin || !slices.Equal(assertions, []string{token}) {
+		t.Fatalf("access %q, assertions %v: %v", access, assertions, err)
+	}
+	config.Env = append(config.Env[:1], "HOLON_ID_TOKEN="+token+" ")
+	if _, err := NewClient(t.Context(), config); err == nil || !strings.Contains(err.Error(), "HOLON_ID_TOKEN") {
+		t.Fatalf("a malformed HOLON_ID_TOKEN: %v", err)
 	}
 }
 
