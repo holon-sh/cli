@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -34,6 +35,9 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		}
 		status := HTTPStatus(err)
 		precondition := status == http.StatusPreconditionFailed
+		if status == http.StatusConflict {
+			return protocol.SessionResponse{}, anotherDeploy(baseline, current, err)
+		}
 		if status != 0 && !precondition && status < 500 {
 			return protocol.SessionResponse{}, err
 		}
@@ -60,11 +64,18 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 			return protocol.SessionResponse{}, errors.New("execution was created concurrently")
 		}
 		if concurrent := protocol.ChangedApps(namedApps(baseline.Apps, names), latestNamed); len(concurrent) != 0 {
-			return protocol.SessionResponse{}, errors.New("application " + concurrent[0] + " changed concurrently")
+			return protocol.SessionResponse{}, errors.New("another deploy changed " + strings.Join(concurrent, ", ") + " while this one was in progress")
 		}
 		current = latest
 	}
-	return protocol.SessionResponse{}, errors.New("execution kept changing after three write attempts")
+	return protocol.SessionResponse{}, anotherDeploy(baseline, current, errors.New("execution kept changing after three write attempts"))
+}
+
+func anotherDeploy(baseline, current protocol.SessionResponse, err error) error {
+	if changed := protocol.ChangedApps(baseline.Apps, current.Apps); len(changed) != 0 {
+		return fmt.Errorf("another deploy changed %s while this one was in progress: %w", strings.Join(changed, ", "), err)
+	}
+	return err
 }
 
 func namedApps(apps []protocol.App, names sets.Set[string]) []protocol.App {
