@@ -215,3 +215,41 @@ func TestManifestRegistries(t *testing.T) {
 		})
 	}
 }
+
+func TestManifestWellKnown(t *testing.T) {
+	for _, test := range []struct {
+		name, fields, problem string
+		want                  []string
+	}{
+		{
+			name: "named by an app at /", fields: "\n  mount: /\n  wellKnown: [oauth-protected-resource, oauth-authorization-server]",
+			want: []string{"oauth-protected-resource", "oauth-authorization-server"},
+		},
+		{name: "left out", fields: "\n  mount: /"},
+		{name: "named by an app elsewhere", fields: "\n  wellKnown: [api-catalog]", problem: "serves well-known URIs only when mounted at /"},
+		{name: "a path", fields: "\n  mount: /\n  wellKnown: [oauth-protected-resource/mcp]", problem: "wellKnown"},
+		{name: "the installation's", fields: "\n  mount: /\n  wellKnown: [holon]", problem: "describes the installation"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			testfiles.Write(t, dir, map[string]string{manifestFileName: "apps:\n- name: alpha\n  path: .\n  access: {server: {}}" + test.fields + "\n"})
+			parsed, err := resolveManifestFile(filepath.Join(dir, manifestFileName))
+			var resolved manifestSpec
+			if err == nil {
+				resolved, err = resolveManifestGraph(t.Context(), parsed)
+			}
+			if test.problem != "" {
+				if err == nil || !strings.Contains(err.Error(), test.problem) {
+					t.Fatalf("error = %v, want one naming %q", err, test.problem)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := resolved.declarations()[0].WellKnown; !cmp.Equal(got, test.want) {
+				t.Fatalf("wellKnown = %#v, want %#v", got, test.want)
+			}
+		})
+	}
+}
