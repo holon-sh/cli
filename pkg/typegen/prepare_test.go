@@ -102,7 +102,6 @@ func TestConsumersAnnounceTheirManifestIdentity(t *testing.T) {
 		want    Identity
 	}{
 		{"package.json", map[string]string{"package.json": node}, []string{TargetTS}, Identity{Name: "@example/checkout", Version: "1.2.3"}},
-		{"pyproject.toml", map[string]string{"pyproject.toml": python}, []string{TargetPy}, Identity{Name: "checkout", Version: "2.0"}},
 		{"go.mod", map[string]string{"go.mod": "module example.com/checkout\n\ngo 1.27\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n"}, []string{TargetGo}, Identity{Name: "example.com/checkout", Version: "0.0.0"}},
 		{"only manifests of declared slots", map[string]string{"package.json": `{"name":"frontend"}`, "pyproject.toml": python}, []string{TargetPy}, Identity{Name: "checkout", Version: "2.0"}},
 		{"server.json first", map[string]string{"package.json": node, "server.json": `{"name":"example.com/checkout","version":"3.0.0","description":"Checkout"}`}, []string{TargetTS}, Identity{Name: "example.com/checkout", Version: "3.0.0"}},

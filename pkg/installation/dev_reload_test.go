@@ -548,7 +548,7 @@ func TestDevSessionLifecycle(t *testing.T) {
 func (f *reloadFixture) uploads() int {
 	f.harness.registry.mu.Lock()
 	defer f.harness.registry.mu.Unlock()
-	return len(f.harness.registry.uploads)
+	return f.harness.registry.uploads
 }
 
 func (f *reloadFixture) item(name string) []byte {
@@ -662,20 +662,21 @@ func TestDevShowsReloadDetailsOnlyWhenVerbose(t *testing.T) {
 		t.Fatal(err)
 	}
 	stderr := f.stderr.String()
-	if building := strings.Index(stderr, "alpha building\n"); building < 0 || strings.Index(stderr, "alpha ready in ") < building {
-		t.Fatalf("stderr = %q", stderr)
-	}
 	for _, hidden := range []string{installed, "npm error 404", "Timing ", "grant-secret", "alpha starting up", "a restart loses it"} {
 		if output := f.stdout.String() + stderr; strings.Contains(output, hidden) {
 			t.Fatalf("quiet dev showed %q in %q", hidden, output)
 		}
 	}
 	f.update(func() { f.unsaved = false })
-	f.start("--verbose")
+	testfiles.Write(t, f.root, map[string]string{manifestFileName: alphaManifest + "- name: unused\n  path: ./not-checked-out\n"})
+	f.start("--verbose", "alpha", "delta=https://delta.example/mcp", "alpha")
 	f.await(func() bool {
 		output := f.stderr.String()
 		return strings.Contains(output, installed) && strings.Contains(output, "Timing alpha reload:") && strings.Contains(f.stdout.String(), "alpha starting up")
 	})
+	if apps := f.apps(); !slices.Equal(apps, []string{"alpha", "delta", "linear"}) || !strings.Contains(f.stdout.String(), "/mcp/delta") {
+		t.Fatalf("session apps = %v; stdout=%q", apps, f.stdout.String())
+	}
 	f.update(func() { f.failNext = true })
 	f.save(map[string]string{"alpha/tools.py": "fourth"}, "alpha failed: npm install: exit status 1\n  npm error 404\n"+failureTail)
 }

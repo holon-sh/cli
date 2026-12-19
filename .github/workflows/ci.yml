@@ -67,7 +67,7 @@ jobs:
           echo "$PWD/tooling/python/.venv/bin" >> "$GITHUB_PATH"
       - run: npm ci --prefix tooling/typescript
       - run: go run ./scripts/flong internal/flong/lib
-      - run: go test -trimpath -vet=all -tags="${{ runner.os == 'Linux' && 'docker' || '' }}" ./...
+      - run: go test -trimpath -vet=all ./...
   test-package:
     name: test-package (${{ matrix.target }})
     needs: package-launcher

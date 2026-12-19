@@ -17,11 +17,8 @@ import (
 func resolveManifestGraph(ctx context.Context, manifest manifestSpec, apps ...string) (manifestSpec, error) {
 	lookup := manifest.appLookup()
 	if len(apps) == 0 {
-		apps = make([]string, 0, len(manifest.Apps)+len(manifest.sources))
-		for _, declared := range [][]manifestApp{manifest.Apps, manifest.sources} {
-			for _, app := range declared {
-				apps = append(apps, app.Name)
-			}
+		for _, app := range slices.Concat(manifest.Apps, manifest.sources) {
+			apps = append(apps, app.Name)
 		}
 	}
 	resolved := manifest

@@ -178,7 +178,7 @@ const bound = createApps({ shop: { endpoint: process.env.ORDERS_MCP_URL!, scoped
 console.log(caller, (await bound.shop.tools.get_order({ id: "1" })).caller);
 await page.close();
 `)
-	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{}); err != nil || isFile(filepath.Join(app, "generated/holon-sh/index.mjs")) {
+	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{}); err != nil || IsFile(filepath.Join(app, "generated/holon-sh/index.mjs")) {
 		t.Fatalf("listing the server before its clients exist: %v", err)
 	}
 	for range 2 {

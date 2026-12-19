@@ -157,11 +157,6 @@ func prepareSource(path Path) (*preparedSource, error) {
 // generates the client files for each consumer and target. Nothing is written to the consumers.
 func Prepare(ctx context.Context, consumers []Consumer, options Options) (*Prepared, error) {
 	o := options.defaults()
-	root, err := os.MkdirTemp("", "holon-types-")
-	if err != nil {
-		return nil, err
-	}
-	defer os.RemoveAll(root)
 	p := &Prepared{
 		consumers:     make([]*preparedConsumer, 0, len(consumers)),
 		firstByName:   make(map[string]*preparedConsumer, len(consumers)),
@@ -200,12 +195,12 @@ func Prepare(ctx context.Context, consumers []Consumer, options Options) (*Prepa
 			p.firstByOrigin[server.origin] = pc
 		}
 	}
-	if err = extractSources(ctx, root, paths, o, true); err != nil {
+	if err := extractSources(ctx, paths, o, true); err != nil {
 		return nil, err
 	}
 	fetched()
 	for _, c := range p.consumers {
-		if err = p.prepareConsumer(ctx, c); err != nil {
+		if err := p.prepareConsumer(ctx, c); err != nil {
 			return nil, err
 		}
 	}

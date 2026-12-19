@@ -83,12 +83,12 @@ func (p *Prepared) CheckEntry(consumer string) (entry, language string, ok bool)
 func pythonEnvironment(dir string) string {
 	for current := range ancestors(dir) {
 		for _, venv := range []string{".venv", "venv"} {
-			if python := filepath.Join(current, venv, "bin", "python"); isFile(python) {
+			if python := filepath.Join(current, venv, "bin", "python"); IsFile(python) {
 				return python
 			}
 		}
 	}
-	if active := os.Getenv("VIRTUAL_ENV"); active != "" && isFile(filepath.Join(active, "bin", "python")) {
+	if active := os.Getenv("VIRTUAL_ENV"); active != "" && IsFile(filepath.Join(active, "bin", "python")) {
 		return filepath.Join(active, "bin", "python")
 	}
 	return ""

@@ -3,6 +3,7 @@ package selfupdate
 
 import (
 	"archive/tar"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -43,7 +44,7 @@ func Command(version string) *cobra.Command {
 		if err != nil {
 			return err
 		}
-		return update(cmd.Context(), cmd.OutOrStdout(), latest, downloads, version, path)
+		return update(cmd.Context(), cmd.OutOrStdout(), version, path)
 	}}
 }
 
@@ -86,39 +87,32 @@ func installed() (string, error) {
 	return exe, nil
 }
 
-func update(ctx context.Context, out io.Writer, latest, base, version, path string) error {
-	newest, err := newestRelease(ctx, latest)
+func update(ctx context.Context, out io.Writer, version, path string) error {
+	body, err := clientutil.Get(ctx, client, latest, maxBytes)
 	if err != nil {
 		return err
 	}
+	var release struct {
+		TagName string `json:"tag_name"`
+	}
+	if err := json.Unmarshal(body, &release); err != nil {
+		return fmt.Errorf("%s: %w", latest, err)
+	}
+	newest := strings.TrimPrefix(release.TagName, "v")
 	if newest == version {
 		_, err = fmt.Fprintf(out, "holon %s is the newest release\n", version)
 		return err
 	}
-	if err := install(ctx, base, newest, path); err != nil {
+	if err := install(ctx, newest, path); err != nil {
 		return err
 	}
 	_, err = fmt.Fprintf(out, "Updated holon %s to %s\n", version, newest)
 	return err
 }
 
-func newestRelease(ctx context.Context, latest string) (string, error) {
-	body, err := clientutil.Get(ctx, client, latest, maxBytes)
-	if err != nil {
-		return "", err
-	}
-	var release struct {
-		TagName string `json:"tag_name"`
-	}
-	if err := json.Unmarshal(body, &release); err != nil {
-		return "", fmt.Errorf("%s: %w", latest, err)
-	}
-	return strings.TrimPrefix(release.TagName, "v"), nil
-}
-
-func install(ctx context.Context, base, version, path string) error {
+func install(ctx context.Context, version, path string) error {
 	archive := fmt.Sprintf("holon_%s_%s_%s.tar.gz", version, runtime.GOOS, runtime.GOARCH)
-	sums, err := clientutil.Get(ctx, client, base+"/v"+version+"/SHA256SUMS", maxBytes)
+	sums, err := clientutil.Get(ctx, client, downloads+"/v"+version+"/SHA256SUMS", maxBytes)
 	if err != nil {
 		return err
 	}
@@ -129,7 +123,7 @@ func install(ctx context.Context, base, version, path string) error {
 	defer os.Remove(download.Name())
 	defer download.Close()
 	hash := sha256.New()
-	if err := clientutil.Download(ctx, client, base+"/v"+version+"/"+archive, maxBytes, io.MultiWriter(download, hash)); err != nil {
+	if err := clientutil.Download(ctx, client, downloads+"/v"+version+"/"+archive, maxBytes, io.MultiWriter(download, hash)); err != nil {
 		return err
 	}
 	if !slices.Contains(strings.Split(string(sums), "\n"), hex.EncodeToString(hash.Sum(nil))+"  "+archive) {
@@ -164,14 +158,8 @@ func replace(path string, binary io.Reader) error {
 	}
 	defer os.Remove(file.Name())
 	_, err = io.Copy(file, binary)
-	if closeErr := file.Close(); err == nil {
-		err = closeErr
+	if err = cmp.Or(err, file.Chmod(0o755), file.Close()); err != nil {
+		return err
 	}
-	if err == nil {
-		err = os.Chmod(file.Name(), 0o755)
-	}
-	if err == nil {
-		err = os.Rename(file.Name(), path)
-	}
-	return err
+	return os.Rename(file.Name(), path)
 }

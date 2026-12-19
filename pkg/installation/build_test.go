@@ -16,21 +16,12 @@ import (
 	"github.com/opencontainers/go-digest"
 	"github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
-	"oras.land/oras-go/v2/content"
 
 	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/installation/installationtest"
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
 )
-
-func buildRegistry(t *testing.T) (*imageRegistry, *httptest.Server) {
-	t.Helper()
-	fixture := newImageRegistry()
-	server := httptest.NewTLSServer(fixture)
-	t.Cleanup(server.Close)
-	return fixture, server
-}
 
 func buildGrant(server *httptest.Server) protocol.UploadGrant {
 	return protocol.UploadGrant{Grant: "grant-secret", Registry: strings.TrimPrefix(server.URL, "https://"), Repositories: map[string]string{"alpha": "holon/upload/alpha"}}
@@ -62,7 +53,10 @@ type buildFixture struct {
 
 func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 	t.Helper()
-	f := &buildFixture{base: addTestBase(t, h.registry)}
+	f := &buildFixture{base: h.registry.addIndex(protocol.BaseRepository, ocispec.ImageConfig{
+		User: "10001:10001", WorkingDir: "/app", Entrypoint: []string{"/holon-mcp-runtime"}, Labels: map[string]string{"base": "development"},
+		Env: []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/app", "HOLON_RELOAD_DIR=/app/source"},
+	}).Digest}
 	session := protocol.SessionResponse{
 		Name: buildSessionName, UID: "build-uid", Revision: "1", Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: "True"}},
 	}
@@ -141,75 +135,33 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 }
 
 func (r *imageRegistry) addFrozenImage(app string, base digest.Digest) digest.Digest {
+	repository := "holon/upload/" + app
 	image := ocispec.Image{Platform: ocispec.Platform{OS: "linux", Architecture: "amd64"}, Config: ocispec.ImageConfig{WorkingDir: "/app/source"}}
 	var layers []ocispec.Descriptor
 	for _, layer := range []string{"dependencies", "source"} {
-		data := []byte(layer + " of " + app)
-		layers = append(layers, ocispec.Descriptor{MediaType: ocispec.MediaTypeImageLayerZstd, Digest: digest.FromBytes(data), Size: int64(len(data))})
-		r.mu.Lock()
-		r.items["holon/upload/"+app+"/blobs/"+digest.FromBytes(data).String()] = registryItem{data: data}
-		r.mu.Unlock()
-		image.RootFS.DiffIDs = append(image.RootFS.DiffIDs, digest.FromString("tar "+string(data)))
+		layers = append(layers, r.add(repository, "blobs", ocispec.MediaTypeImageLayerZstd, []byte(layer+" of "+app)))
+		image.RootFS.DiffIDs = append(image.RootFS.DiffIDs, digest.FromString("tar "+layer+" of "+app))
 	}
-	config, _ := json.Marshal(image)
-	configDescriptor := content.NewDescriptorFromBytes(ocispec.MediaTypeImageConfig, config)
-	manifest, _ := json.Marshal(ocispec.Manifest{
-		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageManifest, Config: configDescriptor, Layers: layers,
-		Annotations: map[string]string{ocispec.AnnotationBaseImageDigest: base.String()},
-	})
-	manifestDigest := digest.FromBytes(manifest)
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.items["holon/upload/"+app+"/blobs/"+configDescriptor.Digest.String()] = registryItem{data: config}
-	r.items["holon/upload/"+app+"/manifests/"+manifestDigest.String()] = registryItem{mediaType: ocispec.MediaTypeImageManifest, data: manifest}
-	return manifestDigest
+	return r.add(repository, "manifests", ocispec.MediaTypeImageManifest, ocispec.Manifest{
+		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageManifest, Layers: layers,
+		Config: r.add(repository, "blobs", ocispec.MediaTypeImageConfig, image), Annotations: map[string]string{ocispec.AnnotationBaseImageDigest: base.String()},
+	}).Digest
 }
 
-func addTestBase(t *testing.T, registry *imageRegistry) digest.Digest {
+func assembledImage(t *testing.T, registry *imageRegistry, image string) (index ocispec.Index, manifest ocispec.Manifest, config ocispec.Image) {
 	t.Helper()
-	child := addTestImage(t, registry, "amd64", ocispec.ImageConfig{
-		User: "10001:10001", WorkingDir: "/app", Entrypoint: []string{"/holon-mcp-runtime"},
-		Env:    []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/app", "HOLON_RELOAD_DIR=/app/source"},
-		Labels: map[string]string{"base": "development"},
-	}, map[string][]byte{"holon-mcp-runtime": []byte("runtime")})
-	index := addTestIndex(registry, child)
-	for key, item := range registry.items {
-		if rest, ok := strings.CutPrefix(key, "source/"); ok {
-			registry.items[protocol.BaseRepository+"/"+rest] = item
+	repository, reference, _ := strings.Cut(strings.TrimPrefix(image, "registry.example/"), "@")
+	read := func(name string, value any) {
+		registry.mu.Lock()
+		defer registry.mu.Unlock()
+		if err := json.Unmarshal(registry.items[repository+name].data, value); err != nil {
+			t.Fatal(err)
 		}
 	}
-	return index.Digest
-}
-
-func assembledImage(t *testing.T, registry *imageRegistry, image string) (ocispec.Index, ocispec.Manifest, ocispec.Image) {
-	t.Helper()
-	repository, reference, _ := strings.Cut(image, "@")
-	var index ocispec.Index
-	registry.mu.Lock()
-	err := json.Unmarshal(registry.items[strings.TrimPrefix(repository, "registry.example/")+"/manifests/"+reference].data, &index)
-	registry.mu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
-	manifest, config := preparedConfig(t, registry, repository+"@"+index.Manifests[0].Digest.String())
+	read("/manifests/"+reference, &index)
+	read("/manifests/"+index.Manifests[0].Digest.String(), &manifest)
+	read("/blobs/"+manifest.Config.Digest.String(), &config)
 	return index, manifest, config
-}
-
-func preparedConfig(t *testing.T, registry *imageRegistry, image string) (ocispec.Manifest, ocispec.Image) {
-	t.Helper()
-	repository, reference, _ := strings.Cut(image, "@")
-	_, repository, _ = strings.Cut(repository, "/")
-	registry.mu.Lock()
-	defer registry.mu.Unlock()
-	var manifest ocispec.Manifest
-	if err := json.Unmarshal(registry.items[repository+"/manifests/"+reference].data, &manifest); err != nil {
-		t.Fatal(err)
-	}
-	var config ocispec.Image
-	if err := json.Unmarshal(registry.items[repository+"/blobs/"+manifest.Config.Digest.String()].data, &config); err != nil {
-		t.Fatal(err)
-	}
-	return manifest, config
 }
 
 func descriptorDocument(name string) map[string]any {

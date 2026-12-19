@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -89,7 +90,7 @@ func TestCallReadsEachValueAsJSONOrAString(t *testing.T) {
 	live := ordersServer(t)
 	// A dependency the working directory's server.json declares is a TARGET too.
 	dir := t.TempDir()
-	writeCLIFile(t, dir, "server.json", `{"name":"example.com/shop","version":"0.1.0","description":"Shop","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"orders":{"url":"`+live.URL+`"}}}}}}`)
+	testfiles.Write(t, dir, map[string]string{"server.json": `{"name":"example.com/shop","version":"0.1.0","description":"Shop","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"orders":{"url":"` + live.URL + `"}}}}}}`})
 	t.Chdir(dir)
 	if got := run(t, "", "call", "orders", "read", "id=A-1", "count=2"); got != "{\n  \"count\": 2,\n  \"id\": \"A-1\"\n}\n" {
 		t.Errorf("call printed %s, want the structured content with id as a string and count as a number", got)

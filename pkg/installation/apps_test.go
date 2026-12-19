@@ -18,7 +18,8 @@ import (
 
 var columnGap = regexp.MustCompile(` {2,}`)
 
-func TestAppCommandsDefaultToEveryDevelopmentSession(t *testing.T) {
+func TestAppCommands(t *testing.T) {
+	const official, acme = protocol.MCPRegistryOrigin, "https://registry.acme.example"
 	app := func(name string) protocol.App {
 		return protocol.App{
 			Name:   name,
@@ -41,6 +42,13 @@ func TestAppCommandsDefaultToEveryDevelopmentSession(t *testing.T) {
 		}}},
 		{Name: "s-empty", Revision: "1", Apps: []protocol.App{}, ExpiresAt: "2026-11-11T11:59:00Z"},
 	}
+	demo, hosted := app("demo"), app("hosted")
+	demo.Release, demo.Registries = &protocol.Release{Name: "com.example/demo", Version: "1.0.0"}, []string{acme}
+	hosted.Access.Server.OAuth, hosted.Registries = &protocol.OAuthRequirement{Scopes: []string{"app:hosted:read"}}, []string{}
+	production := protocol.SessionResponse{
+		Name: protocol.ProductionName, Revision: "1", Apps: []protocol.App{app("weather"), demo, hosted},
+		Listings: []protocol.Listing{{App: "weather", Name: "com.example/weather", Version: "1.2.0", Registries: []string{official, acme}}},
+	}
 	h := newRunHarness(t)
 	var updates []string
 	var hookFailure string
@@ -62,25 +70,42 @@ func TestAppCommandsDefaultToEveryDevelopmentSession(t *testing.T) {
 			installationtest.WriteJSON(w, removed)
 			return
 		}
-		for _, session := range sessions {
+		for _, session := range append(sessions, production) {
 			if session.Name == input.Session {
 				installationtest.WriteJSON(w, session)
+				return
 			}
 		}
+		http.NotFound(w, r)
+	})
+	h.control.Handle([]string{protocol.ToolDeleteSession}, nil, func(w http.ResponseWriter, r *http.Request) {
+		updates = append(updates, "delete "+installationtest.ToolArguments(r)["session"].(string))
+		installationtest.WriteJSON(w, protocol.DeleteSessionResult{Deleted: true})
 	})
 	h.control.Handle([]string{protocol.ToolUpdateSession}, nil, func(w http.ResponseWriter, r *http.Request) {
-		var input protocol.UpdateSessionRequest
-		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-			t.Error(err)
-			return
+		var input struct {
+			Session, ExpectedRevision string
+			Remove                    []string
+			Desired                   struct{ Apps []map[string]json.RawMessage }
 		}
+		if err := json.NewDecoder(r.Body).Decode(&input); err != nil || input.ExpectedRevision != "1" {
+			t.Errorf("update = %+v, %v", input, err)
+		}
+		response := protocol.SessionResponse{Name: input.Session, Revision: "2"}
 		update := input.Session + " remove=" + strings.Join(input.Remove, ",")
 		for _, app := range input.Desired.Apps {
-			access, _ := json.Marshal(app.Access)
-			update += " " + app.Name + ":" + string(access)
+			if app["image"] == nil && app["remote"] == nil {
+				t.Errorf("updated app without its image: %s", app)
+			}
+			if app["registries"] == nil {
+				response.Listings = []protocol.Listing{{App: "demo", Name: "com.example/demo", Version: "1.0.0", Registries: []string{official}}}
+			}
+			delete(app, "image")
+			fields, _ := json.Marshal(app)
+			update += " " + string(fields)
 		}
 		updates = append(updates, update)
-		installationtest.WriteJSON(w, protocol.SessionResponse{Name: input.Session, Revision: "2"})
+		installationtest.WriteJSON(w, response)
 	})
 	h.start(t)
 	h.run.Clock = testingclock.NewFakeClock(time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC))
@@ -105,7 +130,7 @@ func TestAppCommandsDefaultToEveryDevelopmentSession(t *testing.T) {
 		},
 		{
 			args:    []string{"access", "set", "chat", "oauth", "app:chat:read"},
-			updates: []string{`s-one remove= chat:{"server":{"oauth":{"scopes":["app:chat:read"]}}}`, `s-two remove= chat:{"server":{"oauth":{"scopes":["app:chat:read"]},"callers":["other"]}}`},
+			updates: []string{`s-one remove= {"access":{"server":{"oauth":{"scopes":["app:chat:read"]}}},"name":"chat"}`, `s-two remove= {"access":{"server":{"oauth":{"scopes":["app:chat:read"]},"callers":["other"]}},"name":"chat"}`},
 			output:  []string{"chat access in dev session s-one: ", "chat access in dev session s-two: "},
 		},
 		{
@@ -125,17 +150,40 @@ func TestAppCommandsDefaultToEveryDevelopmentSession(t *testing.T) {
 		},
 		{
 			args:    []string{"access", "set", "chat", "public", "--callers", "finance,live"},
-			updates: []string{`s-one remove= chat:{"server":{"callers":["finance","live"]}}`, `s-two remove= chat:{"server":{"callers":["finance","live"]}}`},
+			updates: []string{`s-one remove= {"access":{"server":{"callers":["finance","live"]}},"name":"chat"}`, `s-two remove= {"access":{"server":{"callers":["finance","live"]}},"name":"chat"}`},
 		},
 		{
 			args:    []string{"access", "set", "chat", "public", "--session", "s-two", "--callers", ""},
-			updates: []string{`s-two remove= chat:{"server":{"callers":[]}}`},
+			updates: []string{`s-two remove= {"access":{"server":{"callers":[]}},"name":"chat"}`},
 		},
 		{
 			args:    []string{"access", "set", "chat", "oauth", "--session", "s-two", "--any-caller"},
-			updates: []string{`s-two remove= chat:{"server":{"oauth":{}}}`},
+			updates: []string{`s-two remove= {"access":{"server":{"oauth":{}}},"name":"chat"}`},
 		},
 		{args: []string{"app", "get", "missing"}, err: "app missing is not in any development session"},
+		{args: []string{"session", "delete", "s-one"}, updates: []string{"delete s-one"}},
+		{args: []string{"session", "delete", "s-gone"}},
+		{
+			args:   []string{"registries", "get", "weather"},
+			output: []string{"weather com.example/weather 1.2.0 " + official + "\n", "weather com.example/weather 1.2.0 " + acme + "\n"},
+		},
+		{args: []string{"registries", "get", "demo"}, output: []string{"demo - - -\n"}},
+		{
+			args:    []string{"registries", "set", "demo", official, acme},
+			updates: []string{`production remove= {"access":{"server":{}},"name":"demo","registries":["` + official + `","` + acme + `"]}`},
+		},
+		{args: []string{"registries", "set", "demo"}, updates: []string{`production remove= {"access":{"server":{}},"name":"demo","registries":[]}`}},
+		{
+			args:    []string{"registries", "delete", "demo"},
+			updates: []string{`production remove= {"access":{"server":{}},"name":"demo"}`},
+			output:  []string{"demo com.example/demo 1.0.0 " + official + "\n"},
+		},
+		{args: []string{"registries", "set", "demo", "http://registry.acme.example"}, err: "HTTPS"},
+		{
+			args: []string{"deploy", "hosted=https://mcp.example/mcp", "fresh=https://mcp.example/mcp"},
+			updates: []string{`production remove= {"access":{"server":{"oauth":{}}},"name":"fresh","remote":{"url":"https://mcp.example/mcp"}}` +
+				` {"access":{"server":{"oauth":{"scopes":["app:hosted:read"]}}},"name":"hosted","registries":[],"remote":{"url":"https://mcp.example/mcp"}}`},
+		},
 		{args: []string{"access", "delete", "chat/send_message"}, err: "dev session s-one: chat/send_message has no rule"},
 	} {
 		updates, hookFailure = nil, test.hookFailure

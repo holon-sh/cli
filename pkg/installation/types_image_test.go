@@ -97,8 +97,8 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 						var input protocol.UpdateSessionRequest
 						if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 							t.Error(err)
-						} else if len(input.Desired.Apps) != 1 || input.Desired.Apps[0].Name != "checkout" {
-							t.Errorf("updated apps = %+v, want only checkout", input.Desired.Apps)
+						} else if len(input.Desired.Apps) != 1 || input.Desired.Apps[0].Name != "checkout" || input.Desired.Apps[0].Access.Server.OAuth != nil {
+							t.Errorf("updated apps = %+v, want only checkout, public without an identity provider", input.Desired.Apps)
 						}
 					}
 					installationtest.WriteJSON(w, production)
@@ -124,14 +124,7 @@ func publishTypeMetadata(
 	if err != nil {
 		t.Fatal(err)
 	}
-	fixture.mu.Lock()
-	platform := addTestImage(t, fixture, "amd64", ocispec.ImageConfig{}, nil)
-	for key, item := range fixture.items {
-		if path, ok := strings.CutPrefix(key, "source/"); ok {
-			fixture.items[repository.Reference.Repository+"/"+path] = item
-		}
-	}
-	fixture.mu.Unlock()
+	platform := fixture.addImage(repository.Reference.Repository, ocispec.ImageConfig{})
 	data, _ := json.Marshal(ocispec.Index{
 		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageIndex,
 		Manifests: []ocispec.Descriptor{platform, artifact}, Annotations: map[string]string{ociimage.DigestAnnotation: ownDigest},

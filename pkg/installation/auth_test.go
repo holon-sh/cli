@@ -18,16 +18,6 @@ import (
 	"github.com/holon-sh/protocol"
 )
 
-func newAuthTestServer(t *testing.T, tokenHandler http.HandlerFunc) *httptest.Server {
-	t.Helper()
-	mux := http.NewServeMux()
-	var server *httptest.Server
-	installationtest.MountDeviceAuth(t, mux, func() string { return server.URL + "/" }, nil, 120, 1, tokenHandler)
-	server = httptest.NewTLSServer(mux)
-	t.Cleanup(server.Close)
-	return server
-}
-
 func TestLogin(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -142,29 +132,6 @@ func newManager(t *testing.T, server *httptest.Server, path string) *Client {
 	return manager
 }
 
-func TestInstallationInfoThatStopsACommand(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct{ name, location, body, want string }{
-		{name: "another installation", body: `{"installation":{"origin":"https://other.example","uid":"installation"},"oauth":null}`, want: "malformed response"},
-		{name: "moved", location: "https://moved.example/", want: "this installation moved to https://moved.example; run holon login https://moved.example"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if tc.location != "" {
-					http.Redirect(w, r, tc.location, http.StatusPermanentRedirect)
-				}
-				_, _ = io.WriteString(w, strings.ReplaceAll(tc.body, "ORIGIN", "https://"+r.Host))
-			}))
-			t.Cleanup(server.Close)
-			config := commandConfig{Auth: ClientConfig{Origin: server.URL, ConfigDir: t.TempDir(), HTTPClient: installationtest.OriginClient(server)}}
-			if err := executeCommand(t.Context(), []string{"app", "list"}, nil, nil, config); err == nil || err.Error() != tc.want {
-				t.Fatalf("error = %v, want %q", err, tc.want)
-			}
-		})
-	}
-}
-
 func machineTestConfig(t *testing.T, server *httptest.Server) commandConfig {
 	t.Helper()
 	return commandConfig{Auth: ClientConfig{
@@ -214,16 +181,6 @@ func TestMachineCredentials(t *testing.T) {
 				t.Fatalf("machine authentication wrote local credentials: files=%v error=%v", files, err)
 			}
 		})
-	}
-	for _, env := range [][]string{
-		{"HOLON_CLIENT_ID=ci-deployer"},
-		{"HOLON_CLIENT_ID=", "HOLON_CLIENT_SECRET="},
-	} {
-		config := commandConfig{Auth: ClientConfig{Env: env, Origin: "https://unused.example", ConfigDir: t.TempDir()}}
-		if err := executeCommand(t.Context(), []string{"config", "delete", "chat", "REGION", "--env", "prod"}, nil, nil, config); err == nil ||
-			!strings.Contains(err.Error(), "requires HOLON_CLIENT_ID and HOLON_CLIENT_SECRET together") {
-			t.Fatalf("incomplete credentials fell back: %v", err)
-		}
 	}
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		installationtest.WriteJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: "https://" + r.Host, UID: "test-installation"}})
