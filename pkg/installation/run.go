@@ -528,19 +528,18 @@ func (m *Client) pages(ctx context.Context, session protocol.SessionResponse) ([
 	if err != nil {
 		return nil, err
 	}
-	served := make([]bool, len(session.Apps))
+	pages := make([]protocol.SessionEndpoint, len(session.Apps))
 	var probes sync.WaitGroup
 	for i, app := range session.Apps {
-		probes.Go(func() { served[i] = m.client.serves(ctx, browserURL(audience, app), audience, token) })
+		endpoint := protocol.SessionEndpoint{Name: app.Name, URL: browserURL(audience, app)}
+		probes.Go(func() {
+			if m.client.serves(ctx, endpoint.URL, audience, token) {
+				pages[i] = endpoint
+			}
+		})
 	}
 	probes.Wait()
-	pages := []protocol.SessionEndpoint{}
-	for i, app := range session.Apps {
-		if served[i] {
-			pages = append(pages, protocol.SessionEndpoint{Name: app.Name, URL: browserURL(audience, app)})
-		}
-	}
-	return pages, nil
+	return slices.DeleteFunc(pages, func(p protocol.SessionEndpoint) bool { return p.Name == "" }), nil
 }
 
 // StreamLogs follows session logs until ctx ends or the server rejects the request. A dropped stream resumes from

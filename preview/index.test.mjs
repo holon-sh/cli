@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isDeepStrictEqual } from "node:util";
 
 const dir = mkdtempSync(join(tmpdir(), "preview-"));
 after(() => rmSync(dir, { recursive: true }));
@@ -107,7 +106,6 @@ async function act({ state = "open", sha = "abc", fork = "acme/website", ref = "
 const dev = "--yes holon-types@latest dev --detach --json --session website-pr-7-123 --ttl 168h";
 const remove = "--yes holon-types@latest session delete website-pr-7-123";
 const sessions = () => JSON.parse(readFileSync(join(dir, "sessions.json"), "utf8"));
-const reported = (expected) => cloud.reports.some((report) => isDeepStrictEqual(report, expected));
 const building = (...apps) => ({ state: "building", sha: "abc", kept: false, apps });
 
 test("opened reports each app as it builds, then its page, the MCP endpoint and the expiry, with the job's token for Holon", async () => {
@@ -115,18 +113,15 @@ test("opened reports each app as it builds, then its page, the MCP endpoint and 
   assert.deepEqual(await act(), [dev]);
   await new Promise((resolve) => setTimeout(resolve, 3 * cloud.delay));
   assert.equal(process.exitCode, undefined);
-  assert.deepEqual(cloud.reports[0], building());
-  assert.ok(reported(building(...session.apps.map(({ name }) => ({ name, state: "building" })))));
-  assert.deepEqual(cloud.reports.at(-1), ready);
-  assert.equal(cloud.reports.length, 3);
+  assert.deepEqual(cloud.reports, [building(), building(...session.apps.map(({ name }) => ({ name, state: "building" }))), ready]);
 });
 
-test("a ready preview reports only the apps this run built, not the installation's other apps", async () => {
+test("a ready preview reports only the apps this run built, and passes apps and a v tag to holon dev", async () => {
   const others = Array.from({ length: 368 }, (_, index) => ({ name: `app-${index}` }));
   const pages = [{ name: "app-0", url: "https://preview.test/app-0/" }, { name: "directory", url: "https://preview.test/directory/" }];
   writeFileSync(join(dir, "session.json"), JSON.stringify({ ...session, apps: [...others, { name: "directory" }], pages }));
   writeFileSync(join(dir, "progress"), JSON.stringify(["directory building\n", "directory ready in 10.2 s\n"]));
-  await act({ apps: "directory" });
+  assert.deepEqual(await act({ apps: " directory  docs ", ref: "v0.0.1-dev.104" }), [dev.replace("latest dev", "0.0.1-dev.104 dev directory docs")]);
   assert.equal(process.exitCode, undefined);
   assert.deepEqual(cloud.reports.at(-1).apps, [{ name: "directory", state: "ready", seconds: 10, path: "/directory/" }]);
 });
@@ -142,15 +137,16 @@ test("a failed push reports each app's state as it changes, a failed app's outpu
     { name: "docs", state: "failed", reason: "npm install: exit status 1", output: "npm error 404\nnot found" },
     { name: "agent", state: "failed", output: long.join("\n").slice(-2000) },
   ];
-  assert.ok(reported({ ...building({ name: "website", state: "building" }, ...failed), sha: "def" }));
-  assert.deepEqual(cloud.reports.at(-1), { state: "failed", sha: "def", kept: false, apps: [{ name: "website", state: "building" }, ...failed], error: "holon: an app did not start from its source" });
-});
+  assert.deepEqual(cloud.reports.slice(-2), [
+    { ...building({ name: "website", state: "building" }, ...failed), sha: "def" },
+    { state: "failed", sha: "def", kept: false, apps: [{ name: "website", state: "building" }, ...failed], error: "holon: an app did not start from its source" },
+  ]);
 
-test("a refused first run reports the link that connects the repository", async () => {
   const refusal = "holon: acme.holon.tools does not trust subject repo:acme/website:pull_request; connect it at https://holon.tools/cloud/?connect=acme.holon.tools";
   writeFileSync(join(dir, "progress"), "[]");
   writeFileSync(join(dir, "fail"), `${refusal}\n`);
   await act();
+  assert.equal(process.exitCode, 1);
   process.exitCode = undefined;
   assert.deepEqual(cloud.reports.at(-1), { state: "failed", sha: "abc", kept: false, apps: [], error: refusal });
 });
@@ -171,7 +167,9 @@ test("a pull request Holon Cloud keeps, merged while its first preview was build
   assert.deepEqual(cloud.reports.at(-1), { ...ready, kept: true, expires: "2026-12-18T18:03:00.000Z" });
 });
 
-test("an event the pull request has moved past builds nothing", async () => {
+test("stale events and forks build nothing", async () => {
+  assert.deepEqual(await act({ fork: "mallory/website" }), []);
+  assert.deepEqual(cloud.reports, []);
   cloud.answer = () => "stale";
   assert.deepEqual(await act(), []);
   assert.deepEqual(await act({ state: "closed" }), []);
@@ -203,13 +201,4 @@ test("when Holon Cloud fails, the preview is still built and the job fails", asy
 test("a scheduled run asks Holon Cloud to expire old previews", async () => {
   assert.deepEqual(await act({ event: "schedule" }), []);
   assert.equal(cloud.sweeps, 1);
-});
-
-test("a fork does nothing", async () => {
-  assert.deepEqual(await act({ fork: "mallory/website" }), []);
-  assert.deepEqual(cloud.reports, []);
-});
-
-test("apps reach holon dev and a v tag picks that CLI", async () => {
-  assert.deepEqual(await act({ apps: " website  docs ", ref: "v0.0.1-dev.104" }), [dev.replace("latest dev", "0.0.1-dev.104 dev website docs")]);
 });

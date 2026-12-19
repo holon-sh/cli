@@ -3,24 +3,21 @@ import { execFile } from "node:child_process";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 
-const ttl = 168;
-const install = "https://github.com/apps/holon-bot/installations/new";
 const changed = "The pull request has changed since this event.";
 const { pull_request: pull, repository } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
 const version = /^v(\d.*)$/.exec(process.env.GITHUB_ACTION_REF)?.[1] ?? "latest";
 let last;
 
-function holon(args, progress = () => {}) {
+function holon(args, progress) {
   const command = promisify(execFile)("npx", ["--yes", `holon-types@${version}`, ...args], { maxBuffer: Infinity });
   command.child.stdin.end();
   command.child.stderr.pipe(process.stderr);
-  createInterface({ input: command.child.stderr }).on("line", progress);
+  if (progress) createInterface({ input: command.child.stderr }).on("line", progress);
   return command.then(({ stdout }) => stdout);
 }
 
 async function cloud(name, args) {
-  const audience = encodeURIComponent("https://holon.tools");
-  const issued = await fetch(`${process.env.ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${audience}`, {
+  const issued = await fetch(`${process.env.ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${encodeURIComponent("https://holon.tools")}`, {
     headers: { Authorization: `Bearer ${process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}` },
   });
   if (!issued.ok) throw new Error("Grant the job id-token: write so Holon[bot] can show the preview.");
@@ -67,7 +64,7 @@ async function main() {
       return;
     }
     const [, name, building, seconds, failure, reason] = /^([a-z0-9-]+) (?:(building)|ready in ([\d.]+) s|(failed)(?:: (.*))?)$/.exec(line) ?? [];
-    failed = failure && { state: "failed", ...(reason && { reason: reason.slice(0, 500) }) };
+    failed = failure && { state: "failed", reason: reason?.slice(0, 500) || undefined };
     if (!name) return;
     apps.set(name, building ? { state: "building" } : seconds ? { state: "ready", seconds: Math.round(seconds) } : failed);
     if (last?.delivery !== "posted") return;
@@ -79,7 +76,7 @@ async function main() {
   if ((await update({ state: "building" }))?.delivery === "stale") return console.log(changed);
   let dev;
   try {
-    const [target, hours] = kept ? [named(`${pr}-merged`), 24] : [session, ttl];
+    const [target, hours] = kept ? [named(`${pr}-merged`), 24] : [session, 168];
     dev = JSON.parse(await holon(["dev", ...process.env.INPUT_APPS.split(/\s+/).filter(Boolean), "--detach", "--json", "--session", target, "--ttl", `${hours}h`], progress).finally(() => {
       done = true;
       return edits;
@@ -91,14 +88,13 @@ async function main() {
     process.exitCode = 1;
     return;
   }
-  const origin = new URL(dev.endpoints[0].url).origin;
   const paths = new Map(dev.pages?.map(({ name, url }) => [name, new URL(url).pathname]));
-  const ready = [...apps].map(([name, { seconds }]) => ({ name, state: "ready", seconds, ...(paths.has(name) && { path: paths.get(name) }) }));
-  await update({ state: "ready", apps: ready, origin, expires: dev.expiresAt });
+  const ready = [...apps].map(([name, { seconds }]) => ({ name, state: "ready", seconds, path: paths.get(name) }));
+  await update({ state: "ready", apps: ready, origin: new URL(dev.endpoints[0].url).origin, expires: dev.expiresAt });
 }
 
 await main().catch(fail);
 if (last?.delivery === "not_installed") {
   if (last.body) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${last.body}\n`);
-  console.log(`Install Holon[bot] to show the preview on the pull request: ${install}`);
+  console.log("Install Holon[bot] to show the preview on the pull request: https://github.com/apps/holon-bot/installations/new");
 }
