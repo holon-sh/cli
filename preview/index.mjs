@@ -4,7 +4,6 @@ import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 
 const ttl = 168;
-const keptTtl = 24;
 const install = "https://github.com/apps/holon-bot/installations/new";
 const changed = "The pull request has changed since this event.";
 const { pull_request: pull, repository } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
@@ -74,7 +73,7 @@ async function main() {
   if ((await update({ state: "building" }))?.delivery === "stale") return console.log(changed);
   let dev;
   try {
-    const [target, hours] = kept ? [named(`${pr}-merged`), keptTtl] : [session, ttl];
+    const [target, hours] = kept ? [named(`${pr}-merged`), 24] : [session, ttl];
     dev = JSON.parse(await holon(["dev", ...process.env.INPUT_APPS.split(/\s+/).filter(Boolean), "--detach", "--json", "--session", target, "--ttl", `${hours}h`], progress).finally(() => {
       done = true;
       return edits;
