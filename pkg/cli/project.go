@@ -28,7 +28,7 @@ type projectApp struct {
 // A dependency named after a path app reads that app's source; other dependencies keep what
 // sh.holon.requires says. Without a manifest it returns nil.
 func projectConsumers(dir string, resolve bool) ([]typegen.Consumer, error) {
-	file := projectFile(dir)
+	file := ProjectFile(dir)
 	if file == "" {
 		return nil, nil
 	}
@@ -75,7 +75,7 @@ func projectConsumers(dir string, resolve bool) ([]typegen.Consumer, error) {
 	return consumers, nil
 }
 
-func projectFile(dir string) string {
+func ProjectFile(dir string) string {
 	for _, name := range projectFiles {
 		if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
 			return filepath.Join(dir, name)

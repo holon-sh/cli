@@ -106,7 +106,7 @@ func (m *missingPackage) Error() string { return m.name + " is not installed" }
 // extractSources obtains each non-Go path source's contract by running its server, or from its
 // committed ContractFile when a package the server imports is not installed. With drift, a
 // committed contract that differs from what the server answers is an error.
-func extractSources(ctx context.Context, root string, sources []*preparedSource, o Options, drift bool) error {
+func extractSources(ctx context.Context, sources []*preparedSource, o Options, drift bool) error {
 	var run []*preparedSource
 	committed := map[*preparedSource]*Document{}
 	for _, s := range sources {
@@ -120,16 +120,22 @@ func extractSources(ctx context.Context, root string, sources []*preparedSource,
 		committed[s] = document
 		run = append(run, s)
 	}
-	if len(run) != 0 {
-		if err := tooling.Unpack(filepath.Join(root, "tooling")); err != nil {
-			return err
-		}
+	if len(run) == 0 {
+		return nil
+	}
+	root, err := os.MkdirTemp("", "holon-types-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(root)
+	if err := tooling.Unpack(root); err != nil {
+		return err
 	}
 	results := make([]*Served, len(run))
 	failures := make([]error, len(run))
 	var group sync.WaitGroup
 	for i, s := range run {
-		group.Go(func() { results[i], failures[i] = runServer(ctx, filepath.Join(root, "tooling"), s, o) })
+		group.Go(func() { results[i], failures[i] = runServer(ctx, root, s, o) })
 	}
 	group.Wait()
 	for i, s := range run {
@@ -255,7 +261,7 @@ func lacksSchemaLibraries(err error) bool {
 	return errors.As(err, &failed) && failed.Status == 3 && (strings.HasSuffix(failed.Stderr, "\nmcp\n") || strings.HasSuffix(failed.Stderr, "\npydantic\n"))
 }
 
-func isFile(path string) bool {
+func IsFile(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && info.Mode().IsRegular()
 }

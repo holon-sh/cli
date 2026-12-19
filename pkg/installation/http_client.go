@@ -75,22 +75,17 @@ func newAPIClient(origin string, transport *http.Client) *apiClient {
 }
 
 func (c *apiClient) send(ctx context.Context, path string, request apiRequest, result any) error {
-	client := *c.client
-	reqCtx := ctx
-	method := http.MethodGet
-	switch {
-	case request.Body != nil:
-		method = http.MethodPost
-		var cancel context.CancelFunc
-		reqCtx, cancel = context.WithTimeout(ctx, 5*time.Minute)
-		defer cancel()
+	client, reqCtx, method, timeout := *c.client, ctx, http.MethodGet, defaultHTTPTimeout
+	if request.Body != nil {
+		method, timeout = http.MethodPost, 5*time.Minute
+	}
+	if request.Body != nil || request.Stream != nil {
 		client.Timeout = 0
-	case request.Stream == nil:
+	}
+	if request.Stream == nil {
 		var cancel context.CancelFunc
-		reqCtx, cancel = context.WithTimeout(ctx, defaultHTTPTimeout)
+		reqCtx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
-	default:
-		client.Timeout = 0
 	}
 	origin, _ := protocol.HostOrigin(c.baseURL, request.Host, "")
 	req, err := http.NewRequestWithContext(reqCtx, method, origin+path, request.Body)

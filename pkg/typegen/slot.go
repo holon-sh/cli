@@ -45,7 +45,7 @@ func ancestors(dir string) iter.Seq[string] {
 // installedRuntime verifies that pkg is installed where Node.js resolves it from root.
 func installedRuntime(root, pkg string) error {
 	for dir := range ancestors(root) {
-		if isFile(filepath.Join(dir, "node_modules", pkg, "package.json")) {
+		if IsFile(filepath.Join(dir, "node_modules", pkg, "package.json")) {
 			return nil
 		}
 	}

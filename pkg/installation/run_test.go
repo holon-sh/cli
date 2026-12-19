@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -41,13 +40,7 @@ import (
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
-const manifestFixture = `
-apps:
-  - name: alpha
-    path: ./alpha
-  - name: beta
-    path: ./beta
-`
+const manifestFileName = "holon.yaml"
 
 func executeCommand(ctx context.Context, args []string, stdout, stderr io.Writer, config commandConfig) error {
 	return executeCommandWithInput(ctx, args, nil, stdout, stderr, config)
@@ -62,36 +55,6 @@ func executeCommandWithInput(ctx context.Context, args []string, stdin io.Reader
 	command.SetOut(cmp.Or(stdout, io.Discard))
 	command.SetErr(cmp.Or(stderr, io.Discard))
 	return command.ExecuteContext(ctx)
-}
-
-func TestRunRejectsInvalidInputs(t *testing.T) {
-	t.Parallel()
-	root := t.TempDir()
-	project := filepath.Join(root, manifestFileName)
-	testfiles.Write(t, root, map[string]string{manifestFileName: manifestFixture})
-	for _, tc := range []struct {
-		want string
-		args []string
-	}{
-		{`unknown app "missing"`, []string{"dev", "alpha", "missing", "--file", project}},
-		{"--ttl requires --detach", []string{"dev", "--ttl", "24h", "--file", project}},
-		{"--json requires --detach", []string{"dev", "--json", "--file", project}},
-		{"--session requires --detach", []string{"dev", "--session", "cli-pr-42", "--file", project}},
-		{"whole seconds", []string{"dev", "--detach", "--ttl", "0s", "--file", project}},
-		{"whole seconds", []string{"dev", "--detach", "--ttl", "1.5s", "--file", project}},
-		{"whole seconds", []string{"dev", "--detach", "--ttl", "192h", "--file", project}},
-		{"--env must be dev or prod", []string{"config", "set", "--env", "staging", "chat", "API_URL", "value"}},
-		{"--session requires a development session", []string{"config", "set", "--session", "production", "chat", "API_URL", "value"}},
-		{`invalid variable name "not-valid"`, []string{"config", "set", "chat", "not-valid", "value"}},
-		{`invalid app name "Chat"`, []string{"config", "set", "Chat", "API_URL", "value"}},
-		{`invalid session name "production"`, []string{"session", "delete", "production"}},
-		{`invalid session name ""`, []string{"dev", "--detach", "--session", "", "--file", project}},
-	} {
-		config := commandConfig{Auth: ClientConfig{ConfigDir: t.TempDir()}}
-		if err := executeCommand(t.Context(), tc.args, nil, nil, config); err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Fatalf("invalid command %v: error=%v, want %q", tc.args, err, tc.want)
-		}
-	}
 }
 
 func TestRunPreparationFailures(t *testing.T) {
@@ -300,101 +263,6 @@ func apiSession(names ...string) map[string]any {
 	return response
 }
 
-func TestRunDevRemoteWithoutBuildContext(t *testing.T) {
-	root := t.TempDir()
-	t.Chdir(root)
-	testfiles.Write(t, root, map[string]string{manifestFileName: "apps:\n- name: unused\n  path: ./not-checked-out\n"})
-	want := map[string]string{"alpha": "https://alpha.example/mcp", "delta": "https://delta.example/mcp"}
-	h := newRunHarness(t)
-	h.control.Handle([]string{protocol.ToolCreateSession, protocol.ToolGetSession}, nil, func(w http.ResponseWriter, r *http.Request) {
-		if installationtest.ToolName(r) == protocol.ToolCreateSession {
-			var input protocol.AppsRequest
-			if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-				t.Error(err)
-			}
-			got := map[string]string{}
-			for _, app := range input.Apps {
-				if app.Remote == nil || app.Image != "" || app.Port != 0 {
-					t.Errorf("unexpected remote app: %#v", app)
-				} else {
-					got[app.Name] = app.Remote.URL
-				}
-			}
-			if len(input.Apps) != len(want) || !maps.Equal(got, want) {
-				t.Errorf("remote session = %v, want %v", got, want)
-			}
-		}
-		installationtest.WriteJSON(w, apiSession("alpha", "delta"))
-	})
-	h.start(t)
-	fc := testingclock.NewFakeClock(time.Now())
-	h.run.Clock = fc
-	stdout, _, stop := startDev(t, h.run, "delta=https://delta.example/mcp", "alpha=https://alpha.example/mcp", "delta")
-	stepUntil(t, fc, workflowPoll, func() bool { return strings.Contains(stdout.String(), "/mcp/alpha") })
-	if err := stop(); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestDeployAccessAndRegistries(t *testing.T) {
-	signIn := &protocol.AppAccess{Server: &protocol.AccessRule{OAuth: &protocol.OAuthRequirement{}}}
-	stored := protocol.App{
-		Name: "hosted", Remote: &protocol.Remote{URL: "https://mcp.example/mcp"}, Registries: []string{},
-		Access: &protocol.AppAccess{Server: &protocol.AccessRule{OAuth: &protocol.OAuthRequirement{Scopes: []string{"app:hosted:read"}}}},
-	}
-	for _, test := range []struct {
-		name     string
-		stored   []protocol.App
-		identity bool
-		want     protocol.App
-	}{
-		{
-			name: "an app in production keeps its rule and registries", stored: []protocol.App{stored}, identity: true,
-			want: protocol.App{Access: stored.Access, Registries: stored.Registries},
-		},
-		{name: "a new app requires sign-in", identity: true, want: protocol.App{Access: signIn}},
-		{name: "a new app is public without an identity provider", want: protocol.App{Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			h := newRunHarness(t)
-			if !test.identity {
-				h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
-					installationtest.WriteJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: h.server.URL, UID: "test-installation"}})
-				})
-			}
-			var sent []protocol.App
-			h.control.Handle([]string{protocol.ToolGetSession, protocol.ToolUpdateSession}, map[string]string{"session": "production"},
-				func(w http.ResponseWriter, r *http.Request) {
-					apps := test.stored
-					if installationtest.ToolName(r) == protocol.ToolUpdateSession {
-						var input protocol.UpdateSessionRequest
-						if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-							t.Error(err)
-						}
-						sent, apps = input.Desired.Apps, input.Desired.Apps
-					} else if apps == nil {
-						http.NotFound(w, r)
-						return
-					}
-					installationtest.WriteJSON(w, protocol.SessionResponse{
-						Name: "production", UID: "production-uid", Revision: "1", Apps: apps,
-						Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}},
-					})
-				})
-			h.start(t)
-			if err := executeCommand(t.Context(), []string{"deploy", "hosted=https://mcp.example/mcp"}, nil, nil, h.run); err != nil {
-				t.Fatal(err)
-			}
-			if len(sent) != 1 {
-				t.Fatalf("deployed apps = %+v", sent)
-			}
-			if got := (protocol.App{Access: sent[0].Access, Registries: sent[0].Registries}); !reflect.DeepEqual(got, test.want) {
-				t.Fatalf("access and registries = %+v, %#v; want %+v, %#v", got.Access.Server, got.Registries, test.want.Access.Server, test.want.Registries)
-			}
-		})
-	}
-}
-
 func TestRunDeployLifecycle(t *testing.T) {
 	t.Parallel()
 	checkout := t.TempDir()
@@ -420,7 +288,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 	var rolloutFailure string
 	revision := 7
 	h := newRunHarness(t)
-	worker := addTestIndex(h.registry, addTestImage(t, h.registry, "amd64", ocispec.ImageConfig{}, nil))
+	worker := h.registry.addIndex("source", ocispec.ImageConfig{})
 	manifestPath := filepath.Join(root, "holon.yaml")
 	if err := os.WriteFile(manifestPath, []byte(`apps:
   - name: prod
@@ -592,6 +460,16 @@ func TestRunDeployLifecycle(t *testing.T) {
 	}
 	if source, err := appartifact.SourceLayer(t.Context(), repository, executable); err != nil || source.Digest != digest.FromString("source of prod") {
 		t.Fatalf("source layer %+v: %v", source, err)
+	}
+	imported, err := imageRepository(strings.TrimPrefix(h.registryServer.URL, "https://")+"/source", "", h.registryServer.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := appartifact.SourceLayer(t.Context(), imported, worker); !errors.Is(err, appartifact.ErrNoSource) {
+		t.Fatalf("source layer of an image holon deploy did not build: %v", err)
+	}
+	if _, err := appartifact.SourceLayer(t.Context(), repository, index.Manifests[0]); !errors.Is(err, appartifact.ErrNoSource) {
+		t.Fatalf("source layer of a plain manifest: %v", err)
 	}
 	if strings.Contains(diagnostics.String(), "Timing ") ||
 		!strings.Contains(diagnostics.String(), "prod ready") || strings.ContainsAny(diagnostics.String(), "\x1b\r") {

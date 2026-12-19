@@ -187,11 +187,11 @@ func manifestFor(dir string) (manifest, path string, err error) {
 		return "", "", err
 	}
 	if relative, err := filepath.Rel(working, dir); err == nil && filepath.IsLocal(relative) {
-		if file := projectFile(working); file != "" {
+		if file := ProjectFile(working); file != "" {
 			return file, filepath.ToSlash(relative), nil
 		}
 	}
-	if file := projectFile(dir); file != "" {
+	if file := ProjectFile(dir); file != "" {
 		return file, ".", nil
 	}
 	return filepath.Join(dir, "holon.yaml"), ".", nil

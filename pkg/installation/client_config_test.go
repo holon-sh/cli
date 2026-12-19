@@ -1,9 +1,12 @@
 package installation
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,26 +25,51 @@ func assertSavedOrigin(t *testing.T, dir, want string) {
 	}
 }
 
-func TestProjectOrigin(t *testing.T) {
+func TestCommandsSelectAnInstallation(t *testing.T) {
 	project := map[string]string{manifestFileName: "origin: project.example\n" + alphaManifest, "other.yaml": "origin: https://other.example/\n" + alphaManifest}
 	configDelete := []string{"config", "delete", "alpha", "REGION"}
 	session, _ := protocol.SessionAudience("https://project.example", protocol.ModeDevelopment, "s1")
+	const saved, none = `{"origin":"https://saved.example"}`, "none"
 	for _, tc := range []struct {
-		name, host, err, resource string
-		files                     map[string]string
-		args, env                 []string
+		host, err, resource, saved, info, moved string
+		files                                   map[string]string
+		args, env                               []string
 	}{
-		{name: "holon.yaml before the saved selection", files: project, args: configDelete, host: "project.example"},
-		{name: "the file named by --file", files: project, args: []string{"deploy", "--file", "other.yaml"}, host: "other.example"},
-		{name: "HOLON_ORIGIN before holon.yaml", files: project, args: configDelete, env: []string{"HOLON_ORIGIN=https://env.example/"}, host: "env.example"},
-		{name: "--origin before HOLON_ORIGIN and holon.yaml", files: project, args: append(configDelete, "--origin", "flag.example"), env: []string{"HOLON_ORIGIN=env.example"}, host: "flag.example"},
-		{name: "holon list and holon call", files: project, resource: session + "/mcp", host: "project.example"},
-		{name: "HOLON_CLIENT_* with only holon.yaml", files: project, args: configDelete, env: []string{"HOLON_CLIENT_ID=ci", "HOLON_CLIENT_SECRET=ci-secret"}, err: "set HOLON_ORIGIN"},
-		{name: "HOLON_ID_TOKEN with only holon.yaml", files: project, args: configDelete, env: []string{"HOLON_ID_TOKEN=e30.e30.c2ln"}, err: "set HOLON_ORIGIN"},
-		{name: "GitHub Actions token with only holon.yaml", files: project, args: configDelete, env: []string{"ACTIONS_ID_TOKEN_REQUEST_URL=https://github.example/token?v=1"}, host: "project.example"},
-		{name: "invalid origin in holon.yaml", files: map[string]string{manifestFileName: "origin: http://project.example\n" + alphaManifest}, args: configDelete, err: `holon.yaml: origin "http://project.example" is invalid`},
+		{args: configDelete, host: "saved.example", info: `{"installation":{"origin":"https://other.example","uid":"installation"},"oauth":null}`, err: "malformed response"},
+		{args: configDelete, host: "saved.example", moved: "https://moved.example/", err: "this installation moved to https://moved.example; run holon login https://moved.example"},
+		{files: project, args: configDelete, host: "project.example"},
+		{files: project, args: []string{"deploy", "--file", "other.yaml"}, host: "other.example"},
+		{files: project, args: configDelete, env: []string{"HOLON_ORIGIN=https://env.example/"}, host: "env.example"},
+		{files: project, args: append(configDelete, "--origin", "flag.example"), env: []string{"HOLON_ORIGIN=env.example"}, host: "flag.example"},
+		{files: project, resource: session + "/mcp", host: "project.example"},
+		{files: project, args: configDelete, env: []string{"ACTIONS_ID_TOKEN_REQUEST_URL=https://github.example/token?v=1"}, host: "project.example"},
+		{files: project, args: configDelete, env: []string{"HOLON_CLIENT_ID=ci", "HOLON_CLIENT_SECRET=ci-secret"}, err: "set HOLON_ORIGIN"},
+		{files: project, args: configDelete, env: []string{"HOLON_ID_TOKEN=e30.e30.c2ln"}, err: "set HOLON_ORIGIN"},
+		{args: configDelete, env: []string{"HOLON_CLIENT_ID=ci-deployer"}, err: "requires HOLON_CLIENT_ID and HOLON_CLIENT_SECRET together"},
+		{args: configDelete, env: []string{"HOLON_CLIENT_ID=", "HOLON_CLIENT_SECRET="}, err: "requires HOLON_CLIENT_ID and HOLON_CLIENT_SECRET together"},
+		{files: map[string]string{manifestFileName: "origin: http://project.example\n" + alphaManifest}, args: configDelete, err: `holon.yaml: origin "http://project.example" is invalid`},
+		{args: append(configDelete, "--origin="), err: `origin "" is invalid`},
+		{args: []string{"login", "http://acme.example"}, err: `origin "http://acme.example" is invalid: expected HOST[:PORT] or https://HOST[:PORT]`},
+		{args: []string{"login", "https://one.example", "--origin", "https://two.example"}, err: "cannot be combined"},
+		{args: configDelete, saved: `{"origin":"acme.example/console"}`, err: `origin "acme.example/console" is invalid`},
+		{args: configDelete, saved: `{`, err: "read Holon configuration"},
+		{args: configDelete, saved: none, err: "no Holon installation selected"},
+		{args: configDelete, saved: `{"origin":""}`, err: "no Holon installation selected"},
+		{files: project, args: []string{"dev", "alpha", "missing"}, err: `unknown app "missing"`},
+		{files: project, args: []string{"dev", "--ttl", "24h"}, err: "--ttl requires --detach"},
+		{files: project, args: []string{"dev", "--json"}, err: "--json requires --detach"},
+		{files: project, args: []string{"dev", "--session", "cli-pr-42"}, err: "--session requires --detach"},
+		{files: project, args: []string{"dev", "--detach", "--ttl", "0s"}, err: "whole seconds"},
+		{files: project, args: []string{"dev", "--detach", "--ttl", "1.5s"}, err: "whole seconds"},
+		{files: project, args: []string{"dev", "--detach", "--ttl", "192h"}, err: "whole seconds"},
+		{files: project, args: []string{"dev", "--detach", "--session", ""}, err: `invalid session name ""`},
+		{args: []string{"config", "set", "--env", "staging", "chat", "API_URL", "value"}, err: "--env must be dev or prod"},
+		{args: []string{"config", "set", "--session", "production", "chat", "API_URL", "value"}, err: "--session requires a development session"},
+		{args: []string{"config", "set", "chat", "not-valid", "value"}, err: `invalid variable name "not-valid"`},
+		{args: []string{"config", "set", "Chat", "API_URL", "value"}, err: `invalid app name "Chat"`},
+		{args: []string{"session", "delete", "production"}, err: `invalid session name "production"`},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(fmt.Sprint(tc.args, tc.env, tc.saved), func(t *testing.T) {
 			t.Chdir(t.TempDir())
 			testfiles.Write(t, ".", tc.files)
 			var contacted string
@@ -49,10 +77,22 @@ func TestProjectOrigin(t *testing.T) {
 				Env: tc.env, ConfigDir: t.TempDir(),
 				HTTPClient: installationtest.HTTPClient(func(r *http.Request) (*http.Response, error) {
 					contacted = r.URL.Host
-					return nil, errors.New("unreachable")
+					response := httptest.NewRecorder()
+					switch {
+					case tc.info != "":
+						_, _ = io.WriteString(response, tc.info)
+					case tc.moved != "":
+						http.Redirect(response, r, tc.moved, http.StatusPermanentRedirect)
+					default:
+						return nil, errors.New("unreachable")
+					}
+					return response.Result(), nil
 				}),
 			}}
-			testfiles.Write(t, config.Auth.ConfigDir, map[string]string{"config.json": `{"origin":"https://saved.example"}`})
+			selection := cmp.Or(tc.saved, saved)
+			if selection != none {
+				testfiles.Write(t, config.Auth.ConfigDir, map[string]string{"config.json": selection})
+			}
 			var err error
 			if tc.resource != "" {
 				_, err = config.Auth.AppToken(t.Context(), tc.resource)
@@ -62,50 +102,8 @@ func TestProjectOrigin(t *testing.T) {
 			if contacted != tc.host || tc.err != "" && (err == nil || !strings.Contains(err.Error(), tc.err)) {
 				t.Fatalf("contacted %q, err %v; want %q, %q", contacted, err, tc.host, tc.err)
 			}
-			if saved := testfiles.Read(t, config.Auth.ConfigDir, "config.json"); saved != `{"origin":"https://saved.example"}` {
-				t.Fatalf("a command other than login changed the selection to %s", saved)
-			}
-		})
-	}
-}
-
-func TestInstallationCommandErrorsBeforeNetwork(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name, saved, want string
-		args              []string
-	}{
-		{
-			name: "empty flag", args: []string{"config", "delete", "chat", "REGION", "--env", "prod", "--origin="},
-			saved: `{"origin":"https://saved.example"}`, want: `origin "" is invalid`,
-		},
-		{name: "insecure login target", args: []string{"login", "http://acme.example"}, want: `origin "http://acme.example" is invalid: expected HOST[:PORT] or https://HOST[:PORT]`},
-		{name: "invalid saved selection", saved: `{"origin":"acme.example/console"}`, want: `origin "acme.example/console" is invalid`},
-		{name: "malformed saved configuration", saved: `{`, want: "read Holon configuration"},
-		{name: "no selection", want: "no Holon installation selected"},
-		{name: "empty saved selection", saved: `{"origin":""}`, want: "no Holon installation selected"},
-		{name: "conflicting login targets", args: []string{"login", "https://one.example", "--origin", "https://two.example"}, want: "cannot be combined"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			config := commandConfig{
-				Auth: ClientConfig{
-					ConfigDir: t.TempDir(),
-					HTTPClient: installationtest.HTTPClient(func(*http.Request) (*http.Response, error) {
-						t.Error("invalid client configuration contacted a server")
-						return nil, errors.New("unexpected request")
-					}),
-				},
-			}
-			if tc.saved != "" {
-				testfiles.Write(t, config.Auth.ConfigDir, map[string]string{"config.json": tc.saved})
-			}
-			args := tc.args
-			if args == nil {
-				args = []string{"config", "delete", "chat", "REGION", "--env", "prod"}
-			}
-			if err := executeCommand(t.Context(), args, nil, nil, config); err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("invalid selection: %v; want %s", err, tc.want)
+			if selection != none && testfiles.Read(t, config.Auth.ConfigDir, "config.json") != selection {
+				t.Fatal("a command other than a completed login changed the selection")
 			}
 		})
 	}

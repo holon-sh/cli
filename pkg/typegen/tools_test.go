@@ -15,16 +15,16 @@ func TestCheck(t *testing.T) {
 		rules   map[string]protocol.AccessRule
 		refused bool
 	}{
-		{"rules for listed tools", []string{get, run}, map[string]protocol.AccessRule{"get": {}, "run": {}}, false},
-		{"rule for an unlisted tool", []string{get}, map[string]protocol.AccessRule{"remove": {}}, true},
-		{"listed twice", []string{get, get}, nil, true},
-		{"invalid", []string{`{"name":"get","inputSchema":{"type":"string"}}`}, nil, true},
-		{"undecodable", []string{`{"name":5}`}, nil, true},
+		{"rules for listed tools", []string{"[" + get + "]", "[" + run + "]", "null"}, map[string]protocol.AccessRule{"get": {}, "run": {}}, false},
+		{"rule for an unlisted tool", []string{"[" + get + "]"}, map[string]protocol.AccessRule{"remove": {}}, true},
+		{"listed twice", []string{"[" + get + "]", "[" + get + "]"}, nil, true},
+		{"invalid", []string{`[{"name":"get","inputSchema":{"type":"string"}}]`}, nil, true},
+		{"undecodable", []string{`[{"name":5}]`}, nil, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var pages []json.RawMessage
 			for _, page := range test.pages {
-				pages = append(pages, json.RawMessage(`{"tools":[`+page+`]}`))
+				pages = append(pages, json.RawMessage(`{"tools":`+page+`}`))
 			}
 			served := &Served{Lists: map[string]ServedList{"tools/list": {Pages: pages}}}
 			if _, err := served.Check(test.rules); (err != nil) != test.refused {

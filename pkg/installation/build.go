@@ -48,8 +48,8 @@ func shipApps(ctx context.Context, manifest manifestSpec, upload *imageUpload, o
 				return err
 			}
 			var err error
-			app.resolved.Image, err = upload.push(ctx, *app, options, func(repository *remote.Repository, _ protocol.UploadGrant) (ocispec.Descriptor, error) {
-				image, err := importImage(ctx, app.resolved.Image, repository, upload.client)
+			app.resolved.Image, err = upload.push(ctx, *app, func(repository *remote.Repository, _ protocol.UploadGrant) (ocispec.Descriptor, error) {
+				image, err := importImage(ctx, app.resolved.Image, repository, options.HTTPClient)
 				if err != nil {
 					return image, fmt.Errorf("import %s: %w", app.Name, err)
 				}
@@ -98,7 +98,7 @@ func buildSources(ctx context.Context, manifest manifestSpec, upload *imageUploa
 }
 
 func (u *imageUpload) push(
-	ctx context.Context, app manifestApp, options buildOptions, image func(*remote.Repository, protocol.UploadGrant) (ocispec.Descriptor, error),
+	ctx context.Context, app manifestApp, image func(*remote.Repository, protocol.UploadGrant) (ocispec.Descriptor, error),
 ) (string, error) {
 	var reference string
 	err := u.repository(ctx, app.Name, func(repository *remote.Repository, grant protocol.UploadGrant) error {
@@ -106,11 +106,11 @@ func (u *imageUpload) push(
 		if err != nil {
 			return err
 		}
-		if options.host == protocol.AdminHost && grant.Grant != "" {
+		if u.host == protocol.AdminHost && grant.Grant != "" {
 			ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 			defer cancel()
 			record := mcpregistry.BuildRecord(app.resolved.App, app.resolved.descriptor)
-			if _, err = appartifact.Publish(ctx, repository, pushed, record, options.host); err != nil {
+			if _, err = appartifact.Publish(ctx, repository, pushed, record, u.host); err != nil {
 				return err
 			}
 		}
@@ -144,69 +144,56 @@ func regularNoSymlink(path, label string) error {
 	return nil
 }
 
-func newImageUpload(options buildOptions, manifest manifestSpec) *imageUpload {
-	return &imageUpload{client: options.HTTPClient, load: func(ctx context.Context) (protocol.UploadGrant, error) {
-		grant, err := imageDestination(ctx, options.manager, options.host, manifest)
-		if err == nil {
-			err = validateUploadGrant(grant, manifest)
-		}
-		return grant, err
-	}}
-}
-
 type imageUpload struct {
+	buildOptions
+	manifest manifestSpec
+
 	mu           sync.Mutex
-	client       *http.Client
-	load         func(context.Context) (protocol.UploadGrant, error)
 	grant        protocol.UploadGrant
 	renewed      bool
-	repositories sync.Map
+	repositories map[string]*remote.Repository
 }
 
-func (u *imageUpload) destination(ctx context.Context, rejected string) (protocol.UploadGrant, error) {
+func (u *imageUpload) destination(ctx context.Context, app, rejected string) (*remote.Repository, protocol.UploadGrant, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if u.grant.Registry == "" || rejected != "" && rejected == u.grant.Grant && !u.renewed {
-		grant, err := u.load(ctx)
+		grant, err := imageDestination(ctx, u.manager, u.host, u.manifest)
+		if err == nil {
+			err = validateUploadGrant(grant, u.manifest)
+		}
 		if err != nil {
-			return protocol.UploadGrant{}, err
+			return nil, grant, err
 		}
 		if u.grant.Registry != "" {
 			if grant.Registry != u.grant.Registry || !maps.Equal(grant.Repositories, u.grant.Repositories) {
-				return protocol.UploadGrant{}, errors.New("upload destination changed during renewal")
+				return nil, grant, errors.New("upload destination changed during renewal")
 			}
 			u.renewed = true
 		}
-		u.grant = grant
+		u.grant, u.repositories = grant, map[string]*remote.Repository{}
 	}
-	return u.grant, nil
+	if u.repositories[app] == nil {
+		repository, err := imageRepository(u.grant.Registry+"/"+u.grant.Repositories[app], u.grant.Grant, u.HTTPClient)
+		if err != nil {
+			return nil, u.grant, err
+		}
+		u.repositories[app] = repository
+	}
+	return u.repositories[app], u.grant, nil
 }
 
 func (u *imageUpload) repository(ctx context.Context, app string, operation func(*remote.Repository, protocol.UploadGrant) error) error {
-	attempt := func(grant protocol.UploadGrant) error {
-		name := grant.Registry + "/" + grant.Repositories[app]
-		key := name + " " + grant.Grant
-		repository, ok := u.repositories.Load(key)
-		if !ok {
-			created, err := imageRepository(name, grant.Grant, u.client)
-			if err != nil {
-				return err
-			}
-			repository, _ = u.repositories.LoadOrStore(key, created)
-		}
-		return operation(repository.(*remote.Repository), grant)
-	}
-	grant, err := u.destination(ctx, "")
+	repository, grant, err := u.destination(ctx, app, "")
 	if err != nil {
 		return err
 	}
-	err = attempt(grant)
+	err = operation(repository, grant)
 	var response *errcode.ErrorResponse
 	if grant.Grant != "" && errors.As(err, &response) &&
 		slices.Contains([]int{http.StatusUnauthorized, http.StatusForbidden}, response.StatusCode) {
-		grant, err = u.destination(ctx, grant.Grant)
-		if err == nil {
-			err = attempt(grant)
+		if repository, grant, err = u.destination(ctx, app, grant.Grant); err == nil {
+			err = operation(repository, grant)
 		}
 	}
 	return err

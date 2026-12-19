@@ -3,6 +3,7 @@ package installation
 import (
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -17,7 +18,10 @@ import (
 func TestAppTokenIsForTheEndpoint(t *testing.T) {
 	t.Parallel()
 	var refreshes []string
-	server := newAuthTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+	mux := http.NewServeMux()
+	server := httptest.NewTLSServer(mux)
+	t.Cleanup(server.Close)
+	installationtest.MountDeviceAuth(t, mux, func() string { return server.URL + "/" }, nil, 120, 1, func(w http.ResponseWriter, r *http.Request) {
 		refreshes = append(refreshes, r.FormValue("refresh_token")+"|"+r.FormValue("resource"))
 		installationtest.WriteJSON(w, map[string]any{
 			"token_type": "Bearer", "access_token": r.FormValue("resource") + strings.Repeat("=", 4<<10),

@@ -18,10 +18,7 @@ import (
 	"github.com/holon-sh/protocol"
 )
 
-const (
-	manifestFileName = "holon.yaml"
-	dockerignoreFile = ".dockerignore"
-)
+const dockerignoreFile = ".dockerignore"
 
 type manifestSpec struct {
 	Origin   string        `description:"Installation this project runs on, such as acme.holon.tools. --origin and HOLON_ORIGIN override it." json:"origin,omitempty"`

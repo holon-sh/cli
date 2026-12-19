@@ -187,7 +187,7 @@ func buildSource(ctx context.Context, app manifestApp, upload *imageUpload, opti
 		return "", fmt.Errorf("build %s: the build froze no image: %w", app.Name, err)
 	}
 	defer options.output.measure(app.Name, "assemble")()
-	return upload.push(ctx, app, options, func(repository *remote.Repository, grant protocol.UploadGrant) (ocispec.Descriptor, error) {
+	return upload.push(ctx, app, func(repository *remote.Repository, grant protocol.UploadGrant) (ocispec.Descriptor, error) {
 		development, err := remote.NewRepository(grant.Registry + "/" + protocol.BaseRepository)
 		if err != nil {
 			return ocispec.Descriptor{}, err

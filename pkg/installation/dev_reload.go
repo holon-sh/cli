@@ -180,7 +180,7 @@ func (d *devLoop) pack(ctx context.Context, app manifestApp) (packedSource, func
 		return packedSource{}, cleanup, err
 	}
 	packed, err := packSource(ctx, app, root, d.accepted[app.Name])
-	packed.upload = newImageUpload(d.options, manifestSpec{Apps: []manifestApp{app}})
+	packed.upload = &imageUpload{buildOptions: d.options, manifest: manifestSpec{Apps: []manifestApp{app}}}
 	return packed, cleanup, err
 }
 
@@ -366,9 +366,6 @@ func overlayPlan(root, entry string, page bool) (runtimecontract.Plan, error) {
 		if err := hashOverlayInput(source, name, inputs.Hash(), buffer[:]); err != nil {
 			if pathErr, ok := err.(*fs.PathError); ok {
 				pathErr.Path = name
-				if pathErr.Op == "open" && pathErr.Err == fs.ErrInvalid {
-					pathErr.Op = "readfile"
-				}
 			}
 			return runtimecontract.Plan{}, err
 		}

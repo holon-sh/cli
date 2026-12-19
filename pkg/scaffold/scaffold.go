@@ -58,7 +58,7 @@ func Detect(dir string) (languages []string, existing bool, err error) {
 		return nil, false, err
 	}
 	for _, language := range Languages {
-		if isFile(filepath.Join(dir, typegen.Manifests[language])) {
+		if typegen.IsFile(filepath.Join(dir, typegen.Manifests[language])) {
 			languages = append(languages, language)
 		}
 	}
@@ -74,13 +74,13 @@ func (p Project) Check() error {
 	}
 	base := filepath.Base(p.Dir)
 	manifest := filepath.Join(p.Dir, typegen.Manifests[p.Language])
-	if !isFile(manifest) {
+	if !typegen.IsFile(manifest) {
 		return fmt.Errorf("%s has no %s: holon init adds a %s app beside one, or creates the app in an empty directory", base, filepath.Base(manifest), p.Language)
 	}
 	switch p.Language {
 	case typegen.TargetPy:
 		for _, lock := range []string{"poetry.lock", "pdm.lock"} {
-			if isFile(filepath.Join(p.Dir, lock)) {
+			if typegen.IsFile(filepath.Join(p.Dir, lock)) {
 				return fmt.Errorf("%s has %s: holon init adds Python dependencies with uv, so create the app in its own directory instead, such as holon init %s", base, lock, p.beside())
 			}
 		}
@@ -152,7 +152,7 @@ func Relative(path string) string {
 // the app needs in its package.json and the app's lines in its .gitignore; notes say what the
 // project may still need.
 func (p Project) Write() (created, changed, notes []string, err error) {
-	existing := isFile(filepath.Join(p.Dir, typegen.Manifests[p.Language]))
+	existing := typegen.IsFile(filepath.Join(p.Dir, typegen.Manifests[p.Language]))
 	files, err := p.templates()
 	if err != nil {
 		return nil, nil, nil, err
@@ -308,9 +308,4 @@ func create(target string, data []byte) error {
 		return err
 	}
 	return file.Close()
-}
-
-func isFile(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.Mode().IsRegular()
 }

@@ -27,6 +27,7 @@ import (
 	"k8s.io/utils/clock"
 	"k8s.io/utils/ptr"
 
+	"github.com/holon-sh/cli/pkg/cli"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
 	"github.com/opencontainers/go-digest"
@@ -64,15 +65,9 @@ func (c commandConfig) clock() clock.WithTickerAndDelayedExecution {
 
 func resolveManifestFile(arg string) (manifestSpec, error) {
 	if arg == "" {
-		defaults := []string{manifestFileName, "holon.yml"}
-		i := slices.IndexFunc(defaults, func(name string) bool {
-			_, err := os.Lstat(name)
-			return !errors.Is(err, os.ErrNotExist)
-		})
-		if i < 0 {
+		if arg = cli.ProjectFile("."); arg == "" {
 			return manifestSpec{}, nil
 		}
-		arg = defaults[i]
 	}
 	absolute, err := filepath.Abs(arg)
 	if err != nil {
@@ -121,7 +116,7 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 }
 
 func uploadManifest(ctx context.Context, resolved manifestSpec, options buildOptions) (protocol.AppsRequest, error) {
-	upload := newImageUpload(options, resolved)
+	upload := &imageUpload{buildOptions: options, manifest: resolved}
 	shipped, err := shipApps(ctx, resolved, upload, options)
 	if err != nil {
 		return protocol.AppsRequest{}, err

@@ -37,13 +37,8 @@ func ResolveDocument(ctx context.Context, source Source, options Options) (*Docu
 		if prepared.language == "go" {
 			return nil, fmt.Errorf("%s: Go server contracts are not statically extracted", server)
 		}
-		root, err := os.MkdirTemp("", "holon-types-")
-		if err != nil {
-			return nil, err
-		}
-		defer os.RemoveAll(root)
 		// Printing a contract is how a committed one is regenerated, so a stale file is not an error here.
-		if err := extractSources(ctx, root, []*preparedSource{prepared}, o, false); err != nil {
+		if err := extractSources(ctx, []*preparedSource{prepared}, o, false); err != nil {
 			return nil, err
 		}
 		return NewDocument(prepared.metadata)
