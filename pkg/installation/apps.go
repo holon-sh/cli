@@ -129,7 +129,7 @@ func newAccessCommand(config *commandConfig) *cobra.Command {
   holon access set chat oauth
   holon access set chat oauth app:chat:read
 
-  # Let anyone call an app in production; a development session admits only signed-in developers whatever the rule
+  # Let anyone call an app in production, without signing in
   holon access set chat public --env prod
 
   # Replace the rule of one tool
