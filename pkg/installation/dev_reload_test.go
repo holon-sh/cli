@@ -655,8 +655,12 @@ func TestDevShowsReloadDetailsOnlyWhenVerbose(t *testing.T) {
 	if err := f.stop(); err != nil {
 		t.Fatal(err)
 	}
+	stderr := f.stderr.String()
+	if building := strings.Index(stderr, "alpha building\n"); building < 0 || strings.Index(stderr, "alpha ready in ") < building {
+		t.Fatalf("stderr = %q", stderr)
+	}
 	for _, hidden := range []string{installed, "npm error 404", "Timing ", "grant-secret", "alpha starting up", "a restart loses it"} {
-		if output := f.stdout.String() + f.stderr.String(); strings.Contains(output, hidden) {
+		if output := f.stdout.String() + stderr; strings.Contains(output, hidden) {
 			t.Fatalf("quiet dev showed %q in %q", hidden, output)
 		}
 	}
