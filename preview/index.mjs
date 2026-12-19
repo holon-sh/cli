@@ -1,124 +1,101 @@
-import { readFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import { execFile } from "node:child_process";
+import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 
-const marker = "<!-- holon-preview";
 const ttl = 168;
+const install = "https://github.com/apps/holon-bot/installations/new";
+const changed = "The pull request has changed since this event.";
 const { pull_request: pull, repository } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
-const run = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
 const version = /^v(\d.*)$/.exec(process.env.GITHUB_ACTION_REF)?.[1] ?? "latest";
+let last;
 
-function holon(...args) {
+function holon(args, progress = () => {}) {
   const command = promisify(execFile)("npx", ["--yes", `holon-types@${version}`, ...args], { maxBuffer: Infinity });
   command.child.stdin.end();
   command.child.stderr.pipe(process.stderr);
+  createInterface({ input: command.child.stderr }).on("line", progress);
   return command.then(({ stdout }) => stdout);
 }
 
-async function github(method, path, body) {
-  const response = await fetch(`${process.env.GITHUB_API_URL}/repos/${process.env.GITHUB_REPOSITORY}/${path}`, {
-    method,
-    headers: { Authorization: `Bearer ${process.env["INPUT_GITHUB-TOKEN"]}`, Accept: "application/vnd.github+json" },
-    body: body && JSON.stringify(body),
+async function cloud(name, args) {
+  const audience = encodeURIComponent("https://holon.tools");
+  const issued = await fetch(`${process.env.ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${audience}`, {
+    headers: { Authorization: `Bearer ${process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}` },
   });
-  if (!response.ok) throw Object.assign(new Error(`GitHub ${method} ${path}: ${response.status}`), { status: response.status });
-  return response.json();
-}
-
-const deploy = (path, body) =>
-  github("POST", path, body).catch((error) => {
-    if (error.status !== 403) throw error;
-    console.log("Grant the job deployments: write to show the preview as a GitHub deployment.");
-    return {};
+  if (!issued.ok) throw new Error("Grant the job id-token: write so Holon[bot] can show the preview.");
+  const { value: token } = await issued.json();
+  const response = await fetch(new URL("/mcp/cloud", process.env.INPUT_CLOUD), {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: { token, ...args } } }),
   });
-
-const status = (id, state, url) => id && deploy(`deployments/${id}/statuses`, { state, environment_url: url, log_url: run, auto_inactive: false });
-const stateOf = (comment) => JSON.parse(new RegExp(`^${marker} (.*?) -->`).exec(comment.body)?.[1] ?? "{}");
-const body = (state, headline, ...lines) => [`${marker} ${JSON.stringify(state)} -->`, `**Holon preview** · ${headline}`, ...lines].join("\n\n");
-const time = (iso) => new Date(iso).toISOString().slice(0, 16).replace("T", " ") + " UTC";
-
-async function* comments(path, query = "") {
-  for (let page = 1, batch = []; page === 1 || batch.length === 100; page++) {
-    batch = await github("GET", `${path}?${query}per_page=100&page=${page}`);
-    yield* batch.filter((comment) => comment.user.type === "Bot" && comment.body.startsWith(marker));
-  }
+  const { result, error } = await response.json();
+  if (error || result.isError) throw new Error(`Holon Cloud: ${error?.message ?? result.content[0].text}`);
+  return (last = result.structuredContent);
 }
 
-async function sweep() {
-  const since = new Date(Date.now() - 2 * ttl * 3600 * 1000).toISOString();
-  for await (const comment of comments("issues/comments", `since=${since}&`)) {
-    const { deployment, expires, ...state } = stateOf(comment);
-    if (!(Date.parse(expires) < Date.now())) continue;
-    await status(deployment, "inactive");
-    await github("PATCH", `issues/comments/${comment.id}`, { body: body(state, `Expired at ${time(expires)} · [Re-run the job](${state.run}) to bring it back`) });
-  }
-}
+const fail = (error) => {
+  console.error(error.message);
+  process.exitCode = 1;
+};
+const report = (preview) => cloud("report_preview", { preview }).catch(fail);
 
 async function main() {
-  if (!pull) return sweep();
+  if (!pull) return cloud("expire_previews", {});
   if (pull.head.repo?.full_name !== process.env.GITHUB_REPOSITORY) return console.log("Pull requests from forks get no preview.");
-  const current = await github("GET", `pulls/${pull.number}`);
-  if (current.state !== pull.state || current.head.sha !== pull.head.sha) return console.log("The pull request has changed since this event.");
   const pr = `-pr-${pull.number}-${pull.id}`;
   const named = (suffix) => repository.name.toLowerCase().replaceAll(/[^a-z0-9]+/g, "-").slice(0, 63 - suffix.length).replaceAll(/^-+|-+$/g, "") + suffix;
   const session = named(pr);
-  let { value: comment } = await comments(`issues/${pull.number}/comments`).next();
-  const state = comment ? stateOf(comment) : {};
-  const write = async (...lines) => {
-    const update = { body: body(state, ...lines) };
-    comment = await (comment ? github("PATCH", `issues/comments/${comment.id}`, update) : github("POST", `issues/${pull.number}/comments`, update));
-  };
-  const kept = pull.merged && !(Date.parse(state.ready) < Date.parse(pull.merged_at));
-  if (pull.state === "closed" && !kept) {
-    await holon("session", "delete", session);
-    await status(state.deployment, "inactive");
-    Object.assign(state, { deployment: undefined, expires: undefined });
-    if (comment) await write("Deleted when the pull request closed");
-    return;
+  const kept = pull.state === "closed";
+  if (kept) {
+    const answer = await report({ state: "closed" });
+    if (answer?.delivery === "stale") return console.log(changed);
+    await holon(["session", "delete", session]);
+    if (answer?.delivery !== "kept") return;
   }
   const { sha } = pull.head;
-  const { id } = await deploy("deployments", { ref: sha, environment: "Holon preview", transient_environment: true, auto_merge: false, required_contexts: [] });
-  await status(state.deployment, "inactive");
-  await status(id, "in_progress");
-  Object.assign(state, { deployment: id, expires: undefined, run });
-  await write(`Building ${sha} · [Log](${run})`);
+  const apps = new Map();
+  const update = (preview) => report({ sha, kept, apps: [...apps].map(([name, app]) => ({ name, ...app })), ...preview });
+  let edits = Promise.resolve();
+  let queued;
+  let done = false;
+  const progress = (line) => {
+    const [, name, building, seconds, reason] = /^([a-z0-9-]+) (?:(building)|ready in ([\d.]+) s|failed(?:: (.*))?)$/.exec(line) ?? [];
+    if (!name) return;
+    apps.set(name, building ? { state: "building" } : seconds ? { state: "ready", seconds: Math.round(seconds) } : { state: "failed", ...(reason && { reason: reason.slice(0, 500) }) });
+    if (last?.delivery !== "posted") return;
+    queued ??= edits = edits.then(() => {
+      queued = undefined;
+      return done || update({ state: "building" });
+    });
+  };
+  if ((await update({ state: "building" }))?.delivery === "stale") return console.log(changed);
   let dev;
   try {
-    if (kept) await holon("session", "delete", session);
     const [target, hours] = kept ? [named(`${pr}-merged`), 24] : [session, ttl];
-    dev = JSON.parse(await holon("dev", ...process.env.INPUT_APPS.split(/\s+/).filter(Boolean), "--detach", "--json", "--session", target, "--ttl", `${hours}h`));
+    dev = JSON.parse(await holon(["dev", ...process.env.INPUT_APPS.split(/\s+/).filter(Boolean), "--detach", "--json", "--session", target, "--ttl", `${hours}h`], progress).finally(() => {
+      done = true;
+      return edits;
+    }));
   } catch (error) {
     const lines = (error.stderr || error.message).trim().split("\n");
-    const last = lines.findLastIndex((line) => line.startsWith("holon: "));
-    const reason = lines.filter((line, index) => /^[\w-]+ failed(: |$)/.test(line) || index >= (last < 0 ? lines.length - 1 : last)).join("\n");
-    await status(id, "failure");
-    await write(`Failed at ${sha} · [Log](${run})`, "```\n" + reason + "\n```", ...[...reason.matchAll(/ at (https:\/\/\S+)/g)].map(([, url]) => url));
+    const reason = lines.slice(lines.findLastIndex((line) => line.startsWith("holon: "))).join("\n");
+    await update({ state: "failed", error: reason.slice(-4000) || "holon dev failed" });
     process.exitCode = 1;
     return;
   }
   const origin = new URL(dev.endpoints[0].url).origin;
-  const apps = await Promise.all(dev.apps.map(async ({ name, mount = `/${name}` }) => {
-    const url = `${origin}${mount.replace(/\/$/, "")}/`;
-    const response = await fetch(url, { headers: { Accept: "text/html" }, redirect: "manual" });
-    return { name, url: response.status < 400 && url };
+  const ready = await Promise.all(dev.apps.map(async ({ name, mount = `/${name}` }) => {
+    const path = `${mount.replace(/\/$/, "")}/`;
+    const response = await fetch(origin + path, { headers: { Accept: "text/html" }, redirect: "manual" }).catch(() => undefined);
+    return { name, state: "ready", seconds: apps.get(name)?.seconds, ...(response?.status < 400 && { path }) };
   }));
-  const pages = apps.filter((app) => app.url);
-  const others = apps.filter((app) => !app.url);
-  state.ready ??= new Date().toISOString();
-  state.expires = dev.expiresAt;
-  await status(id, "success", pages[0]?.url);
-  await write(
-    `Ready at ${sha} · [Log](${run})`,
-    [
-      pages.length && `- **Pages** ${pages.map(({ name, url }) => `[${name}](${url})`).join(" · ")}`,
-      others.length && `- **Also running** ${others.map((app) => app.name).join(" · ")}`,
-      `- **MCP** \`${origin}/mcp\``,
-    ].filter(Boolean).join("\n"),
-    kept ? `Merged before its preview was ready, so it stays until ${time(state.expires)}.` : `Deleted when the pull request closes, or at ${time(state.expires)} unless a push renews it.`,
-  );
+  await update({ state: "ready", apps: ready, origin, expires: dev.expiresAt });
 }
 
-await main().catch((error) => {
-  console.error(error.message);
-  process.exitCode = 1;
-});
+await main().catch(fail);
+if (last?.delivery === "not_installed") {
+  if (last.body) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${last.body}\n`);
+  console.log(`Install Holon[bot] to show the preview on the pull request: ${install}`);
+}

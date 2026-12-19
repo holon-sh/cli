@@ -380,7 +380,7 @@ func (d *devLoop) poll(current protocol.SessionResponse, err error) error {
 
 func (d *devLoop) begin(app string) {
 	d.updating.Insert(app)
-	d.options.output.working(app)
+	d.options.output.status(app, "building", tea.ProgramStateWorking)
 }
 
 func (d *devLoop) fail(app, reason string) {

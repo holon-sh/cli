@@ -414,6 +414,17 @@ func TestDevSaves(t *testing.T) {
 	}
 }
 
+func TestDevSaysEachAppIsBuildingBeforeItIsReady(t *testing.T) {
+	f := startReloadFixture(t, true)
+	if err := f.stop(); err != nil {
+		t.Fatal(err)
+	}
+	stderr := f.stderr.String()
+	if building := strings.Index(stderr, "alpha building\n"); building < 0 || strings.Index(stderr, "alpha ready in ") < building {
+		t.Fatalf("stderr = %q", stderr)
+	}
+}
+
 func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 	for _, test := range []struct {
 		name    string
