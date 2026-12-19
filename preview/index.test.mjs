@@ -74,7 +74,10 @@ beforeEach(() => {
 
 globalThis.fetch = async (url, { headers, body } = {}) => {
   const { origin, pathname, searchParams } = new URL(url);
-  if (origin === "https://preview.test") return new Response(null, { status: { "/": 200, "/docs/": 303, "/agent/": 405 }[pathname] ?? 404 });
+  if (origin === "https://preview.test") {
+    if (pathname === "/agent/") throw new TypeError("fetch failed");
+    return new Response(null, { status: { "/": 200, "/docs/": 303 }[pathname] ?? 404 });
+  }
   if (origin === "https://token.test") {
     assert.equal(new Headers(headers).get("authorization"), "Bearer runner");
     assert.equal(searchParams.get("audience"), "https://holon.tools");

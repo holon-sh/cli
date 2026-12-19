@@ -88,8 +88,8 @@ async function main() {
   const origin = new URL(dev.endpoints[0].url).origin;
   const ready = await Promise.all(dev.apps.map(async ({ name, mount = `/${name}` }) => {
     const path = `${mount.replace(/\/$/, "")}/`;
-    const response = await fetch(origin + path, { headers: { Accept: "text/html" }, redirect: "manual" });
-    return { name, state: "ready", seconds: apps.get(name)?.seconds, ...(response.status < 400 && { path }) };
+    const response = await fetch(origin + path, { headers: { Accept: "text/html" }, redirect: "manual" }).catch(() => undefined);
+    return { name, state: "ready", seconds: apps.get(name)?.seconds, ...(response?.status < 400 && { path }) };
   }));
   await update({ state: "ready", apps: ready, origin, expires: dev.expiresAt });
 }
