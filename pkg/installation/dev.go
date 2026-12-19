@@ -373,7 +373,7 @@ func (d *devLoop) poll(current protocol.SessionResponse, err error) error {
 		fmt.Errorf("%s (generation %d): %s: %s", message, current.Generation, condition.Reason, condition.Message))
 	d.rollout = false
 	for _, app := range sets.List(d.updating) {
-		d.fail(app, "")
+		d.fail(app, "", "")
 	}
 	return nil
 }
@@ -383,9 +383,9 @@ func (d *devLoop) begin(app string) {
 	d.options.output.status(app, "building", tea.ProgramStateWorking)
 }
 
-func (d *devLoop) fail(app, reason string) {
+func (d *devLoop) fail(app, reason, output string) {
 	d.updating.Delete(app)
-	d.options.output.failed(app, reason)
+	d.options.output.failed(app, reason, output)
 }
 
 func (d *devLoop) finish() {

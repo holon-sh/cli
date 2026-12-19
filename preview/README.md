@@ -1,6 +1,6 @@
 # Holon preview
 
-Every pull request gets its own Holon development session. Holon[bot] keeps one comment on the pull request, edited in place, that says whether it is building, ready or failed, with the run's log and the commit it serves. Its table lists each app the run builds, not the installation's other apps, then whether it is ready or why it failed, and the path of its page. A ready preview also shows its MCP endpoint. Holon[bot] also shows it as a deployment to the `Holon preview` environment, with a link to its page.
+Every pull request gets its own Holon development session. Holon[bot] keeps one comment on the pull request, edited in place, that says whether it is building, ready or failed, with the run's log and the commit it serves. Its table lists each app the run builds, not the installation's other apps, then whether it is ready or why it failed, and the path of its page. Under the table, an app whose install or build failed shows the last lines of its output. A ready preview also shows its MCP endpoint. Holon[bot] also shows it as a deployment to the `Holon preview` environment, with a link to its page.
 
 Closing the pull request deletes the session, unless the pull request merged before its preview was ready: that preview stays for 24 hours, so the change can still be reviewed. Any other preview expires 7 days after its last push. Pull requests from forks get none.
 

@@ -113,7 +113,8 @@ func newDevCommand(config *commandConfig) *cobra.Command {
 		Short: "Run a development session",
 		Long: "Run apps and their required dependencies. Each app uses its mount, /<app-name>/ by default, on the session host. " +
 			"Every change type-checks the app's calls to the apps it requires and prints flong's findings in the tools it lists. " +
-			"Use --verbose to show build output, timings, app logs, and MCP calls. " +
+			"A failed install or build prints the last lines of its output. " +
+			"Use --verbose to show all build output, timings, app logs, and MCP calls. " +
 			"You can also view app logs and MCP calls with holon logs.\n\n" + appsHelp,
 		Example: `  # Run every app in holon.yaml
   holon dev

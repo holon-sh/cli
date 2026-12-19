@@ -60,10 +60,16 @@ async function main() {
   let edits = Promise.resolve();
   let queued;
   let done = false;
+  let failed;
   const progress = (line) => {
-    const [, name, building, seconds, reason] = /^([a-z0-9-]+) (?:(building)|ready in ([\d.]+) s|failed(?:: (.*))?)$/.exec(line) ?? [];
+    if (line.startsWith("  ")) {
+      if (failed) failed.output = [failed.output, line.slice(2)].filter(Boolean).join("\n").slice(-2000);
+      return;
+    }
+    const [, name, building, seconds, failure, reason] = /^([a-z0-9-]+) (?:(building)|ready in ([\d.]+) s|(failed)(?:: (.*))?)$/.exec(line) ?? [];
+    failed = failure && { state: "failed", ...(reason && { reason: reason.slice(0, 500) }) };
     if (!name) return;
-    apps.set(name, building ? { state: "building" } : seconds ? { state: "ready", seconds: Math.round(seconds) } : { state: "failed", ...(reason && { reason: reason.slice(0, 500) }) });
+    apps.set(name, building ? { state: "building" } : seconds ? { state: "ready", seconds: Math.round(seconds) } : failed);
     if (last?.delivery !== "posted") return;
     queued ??= edits = edits.then(() => {
       queued = undefined;

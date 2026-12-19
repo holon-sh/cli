@@ -131,15 +131,19 @@ test("a ready preview reports only the apps this run built, not the installation
   assert.deepEqual(cloud.reports.at(-1).apps, [{ name: "directory", state: "ready", seconds: 10, path: "/directory/" }]);
 });
 
-test("a failed push reports each app's state as it changes and holon's reason, and fails the job", async () => {
-  writeFileSync(join(dir, "progress"), JSON.stringify(["website building\ndocs building\n", "docs failed: npm install: exit status 1\n"]));
+test("a failed push reports each app's state as it changes, a failed app's output and holon's reason, and fails the job", async () => {
+  const long = ["x".repeat(1500), "y".repeat(1500)];
+  writeFileSync(join(dir, "progress"), JSON.stringify(["website building\ndocs building\n", `docs failed: npm install: exit status 1\n  npm error 404\n  not found\nagent failed\n  ${long.join("\n  ")}\n`]));
   writeFileSync(join(dir, "fail"), "holon: an app did not start from its source\n");
   await act({ sha: "def" });
   assert.equal(process.exitCode, 1);
   process.exitCode = undefined;
-  const failed = { name: "docs", state: "failed", reason: "npm install: exit status 1" };
-  assert.ok(reported({ ...building({ name: "website", state: "building" }, failed), sha: "def" }));
-  assert.deepEqual(cloud.reports.at(-1), { state: "failed", sha: "def", kept: false, apps: [{ name: "website", state: "building" }, failed], error: "holon: an app did not start from its source" });
+  const failed = [
+    { name: "docs", state: "failed", reason: "npm install: exit status 1", output: "npm error 404\nnot found" },
+    { name: "agent", state: "failed", output: long.join("\n").slice(-2000) },
+  ];
+  assert.ok(reported({ ...building({ name: "website", state: "building" }, ...failed), sha: "def" }));
+  assert.deepEqual(cloud.reports.at(-1), { state: "failed", sha: "def", kept: false, apps: [{ name: "website", state: "building" }, ...failed], error: "holon: an app did not start from its source" });
 });
 
 test("a refused first run reports the link that connects the repository", async () => {

@@ -142,12 +142,11 @@ func (d *devLoop) reload(ctx context.Context, apps []manifestApp) bool {
 			continue
 		}
 		if err := d.reloadApp(ctx, app, removed.Has(app.Name)); err != nil {
-			reason := err.Error()
+			reason, output := err.Error(), ""
 			if failure, ok := errors.AsType[*httpError](err); ok && failure.Message != "" {
-				reason = failure.Message
-				_, _ = io.WriteString(d.options.output.logs(), failure.Output)
+				reason, output = failure.Message, failure.Output
 			}
-			d.fail(app.Name, reason)
+			d.fail(app.Name, reason, output)
 			reloaded = false
 		}
 	}
