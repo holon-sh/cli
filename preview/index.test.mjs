@@ -121,6 +121,16 @@ test("opened reports each app as it builds, then its page, the MCP endpoint and 
   assert.equal(cloud.reports.length, 3);
 });
 
+test("a ready preview reports only the apps this run built, not the installation's other apps", async () => {
+  const others = Array.from({ length: 368 }, (_, index) => ({ name: `app-${index}` }));
+  const pages = [{ name: "app-0", url: "https://preview.test/app-0/" }, { name: "directory", url: "https://preview.test/directory/" }];
+  writeFileSync(join(dir, "session.json"), JSON.stringify({ ...session, apps: [...others, { name: "directory" }], pages }));
+  writeFileSync(join(dir, "progress"), JSON.stringify(["directory building\n", "directory ready in 10.2 s\n"]));
+  await act({ apps: "directory" });
+  assert.equal(process.exitCode, undefined);
+  assert.deepEqual(cloud.reports.at(-1).apps, [{ name: "directory", state: "ready", seconds: 10, path: "/directory/" }]);
+});
+
 test("a failed push reports each app's state as it changes and holon's reason, and fails the job", async () => {
   writeFileSync(join(dir, "progress"), JSON.stringify(["website building\ndocs building\n", "docs failed: npm install: exit status 1\n"]));
   writeFileSync(join(dir, "fail"), "holon: an app did not start from its source\n");
