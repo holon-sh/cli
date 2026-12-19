@@ -505,6 +505,12 @@ func TestDevSessionLifecycle(t *testing.T) {
 	config := f.harness.run.Auth.ConfigDir
 	testfiles.Write(t, config, map[string]string{"config.json": `{"origin":"https://other.example"}`})
 	f.save(map[string]string{"alpha/tools.py": "second"}, "alpha ready in")
+	sent := f.reloadRequests()
+	f.await(func() bool {
+		var tagged ocispec.Manifest
+		return json.Unmarshal(f.item("manifests/"+sessionUID), &tagged) == nil && len(tagged.Layers) == 1 &&
+			tagged.Layers[0].Digest.String() == sent[len(sent)-1].Digest
+	})
 	f.update(func() { f.outage = sets.New[string]() })
 	stepUntil(t, f.clock, renewalInterval, func() bool {
 		f.mu.Lock()
