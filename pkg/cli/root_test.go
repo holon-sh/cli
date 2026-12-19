@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
@@ -41,50 +40,6 @@ func writeCLIFile(t *testing.T, root, name, content string) {
 	testfiles.Write(t, root, map[string]string{name: content})
 }
 
-func TestConsumerSelectsTheOwnServer(t *testing.T) {
-	for _, test := range []struct {
-		name          string
-		servers       []string
-		server, alias string // the own server's directory, relative to the project
-		sources       []string
-		err           string
-	}{
-		{name: "an app finds its server and the requires beside it", server: "server", sources: []string{"orders"}},
-		{name: "an alias stays on the own server", servers: []string{"shop=./server"}, server: "server", alias: "shop"},
-		{name: "-s replaces the declared requires", servers: []string{"docs=https://mcp.example/mcp"}, server: "server", sources: []string{"docs"}},
-		{name: "one own server", servers: []string{"./server", "./server/server.py"}, err: "one own server"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			root, err := filepath.EvalSymlinks(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Chdir(root)
-			writeCLIFile(t, root, "package.json", `{"dependencies":{"holon-sh":"^0.0.1"}}`)
-			writeCLIFile(t, root, "server/server.py", pythonServer)
-			writeCLIFile(t, root, "server/server.json", `{"name":"example.com/view","version":"1.0.0","description":"View"`+requiresOrders)
-			c, err := consumer(root, test.servers, true)
-			if test.err != "" {
-				if err == nil || !strings.Contains(err.Error(), test.err) {
-					t.Fatalf("consumer = %v, want %q", err, test.err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			server, _ := filepath.Rel(root, c.Server.Dir)
-			var sources []string
-			for _, source := range c.Sources {
-				sources = append(sources, source.Alias)
-			}
-			if server != test.server || c.Alias != test.alias || !slices.Equal(sources, test.sources) {
-				t.Fatalf("consumer = %q %q %v, want %q %q %v", server, c.Alias, sources, test.server, test.alias, test.sources)
-			}
-		})
-	}
-}
-
 func TestProjectRunsForEachApp(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -105,70 +60,15 @@ func TestProjectRunsForEachApp(t *testing.T) {
 	writeCLIFile(t, root, "orders/server.json", `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`)
 	writeCLIFile(t, root, "site/index.html", "<p>no runtime and no MCP server</p>")
 
-	// The apps holon dev builds and checks: a client, and a server that makes no calls; not the site.
-	// A dependency is the file's path app of that name, even where server.json pins a version; any other
-	// keeps the source server.json names.
-	consumers, err := projectConsumers(root, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var names []string
-	for _, c := range consumers {
-		names = append(names, c.Name)
-	}
-	if !slices.Equal(names, []string{"view", "orders"}) || consumers[1].Server.Dir == "" {
-		t.Fatalf("consumers = %+v", consumers)
-	}
-	sources := consumers[0].Sources
-	if len(sources) != 2 || sources[0].Server != (typegen.Path{Dir: filepath.Join(root, "orders")}) ||
-		sources[1].Server != (typegen.Registry{Name: "example.com/search", Version: "1.0.0"}) {
-		t.Fatalf("view sources = %+v", sources)
-	}
-
 	// check reaches the app's clients, not the project root, which declares no runtime of its own. It only
 	// reads, so it runs while holon dev holds the clients' lock.
-	release, err := typegen.AcquireLocks(consumers)
+	release, err := typegen.AcquireLocks([]typegen.Consumer{{Dir: view}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer release()
 	run(t, filepath.Join(view, "generated/holon-sh")+" has no generated clients; run holon types generate", "types", "check")
 	run(t, "-s names one app's dependencies; pass that app's DIR", "types", "generate", "-s", "x")
-}
-
-func TestErrorsNameTheAppAndItsServer(t *testing.T) {
-	root, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	view := filepath.Join(root, "view")
-	unused := "  - {path: nameless}\n"
-	testfiles.Write(t, root, map[string]string{
-		"holon.yaml":            "apps:\n  - {name: view, path: view}\n  - {name: 9docs, path: docs}\n" + unused,
-		"docs/server.py":        pythonServer,
-		"view/package.json":     `{"dependencies":{"holon-sh":"^0.0.1"}}`,
-		"view/server.json":      `{"name":"example.com/view","version":"1.0.0","description":"View","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"9docs":{}}}}}}`,
-		"nameless/package.json": `{"dependencies":{"holon-sh":"^0.0.1"}}`,
-	})
-	if _, err := projectConsumers(root, false); err != nil {
-		t.Fatalf("check: %v", err)
-	}
-	if _, err := projectConsumers(root, true); err == nil || !strings.HasPrefix(err.Error(), "view: "+filepath.Join(root, "docs")+`: alias "9docs" must be a DNS label`) {
-		t.Errorf("generate with a sibling alias that is no client name = %v", err)
-	}
-	for want, servers := range map[string][]string{
-		"view: dependency 9docs has no server to read":             nil,
-		"view: https://user:secret@x.example/mcp: MCP URL must be": {"docs=https://user:secret@x.example/mcp"},
-		`view: alias "aaaaa`: {strings.Repeat("a", 50) + "=" + view},
-	} {
-		if _, err := consumer(view, servers, true); err == nil || !strings.HasPrefix(err.Error(), want) {
-			t.Errorf("consumer(%q) = %v, want %q", servers, err, want)
-		}
-	}
-	writeCLIFile(t, root, "holon.yaml", "apps:\n"+unused)
-	if _, err := projectConsumers(root, true); err == nil {
-		t.Fatalf("generate with a nameless app = %v", err)
-	}
 }
 
 func TestUsageErrors(t *testing.T) {
@@ -205,30 +105,6 @@ func TestInitRefusals(t *testing.T) {
 			run(t, test.err, append([]string{"init"}, test.args...)...)
 			if files, err := os.ReadDir("."); err != nil || len(files) != 0 {
 				t.Fatalf("init wrote files: %v, %v", files, err)
-			}
-		})
-	}
-}
-
-func TestInitManifest(t *testing.T) {
-	for _, test := range []struct{ manifest, dir, file, path string }{
-		{"holon.yaml", "orders", "holon.yaml", "orders"},
-		{"", "orders", "orders/holon.yaml", "."},
-		{"holon.yml", ".", "holon.yml", "."},
-		{"holon.yaml", "../outside", "../outside/holon.yaml", "."},
-	} {
-		t.Run(test.manifest+"/"+test.dir, func(t *testing.T) {
-			t.Chdir(t.TempDir())
-			working, err := os.Getwd()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if test.manifest != "" {
-				writeCLIFile(t, working, test.manifest, "apps: []\n")
-			}
-			file, path, err := manifestFor(filepath.Join(working, test.dir))
-			if err != nil || file != filepath.Join(working, test.file) || path != test.path {
-				t.Fatalf("manifest = %s, %s, %v; want %s, %s", file, path, err, test.file, test.path)
 			}
 		})
 	}

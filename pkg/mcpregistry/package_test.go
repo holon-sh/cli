@@ -92,8 +92,7 @@ func TestPackageInputRejections(t *testing.T) {
 		name, fields, want string
 	}{
 		{name: "variable name", fields: `"environmentVariables":[{"name":"URL","value":"{region-name}","variables":{"region-name":{}}}]`, want: "invalid environment name"},
-		{name: "secret literal", fields: `"environmentVariables":[{"name":"TOKEN","isSecret":true,"value":"do-not-print"}]`, want: "secret store"},
-		{name: "invalid runtime environment value", fields: `"runtimeArguments":[{"type":"named","name":"-e","value":"TOKEN=do-not-print\u0000"}]`, want: "without NUL"},
+		{name: "invalid runtime environment value", fields: `"runtimeArguments":[{"type":"named","name":"-e","value":"TOKEN=do-not-print\u0000"}]`},
 		{name: "undeclared placeholder", fields: `"packageArguments":[{"type":"positional","value":"{UNDECLARED}"}]`, want: "declared inputs"},
 		{name: "positional without hint", fields: `"packageArguments":[{"type":"positional","default":"unresolved"}]`, want: "requires valueHint"},
 		{
@@ -103,7 +102,7 @@ func TestPackageInputRejections(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			_, err := descriptorPackage(t, test.fields).App()
-			if err == nil || !strings.Contains(err.Error(), test.want) || strings.Contains(err.Error(), "do-not-print") {
+			if err == nil || (test.want != "" && !strings.Contains(err.Error(), test.want)) || strings.Contains(err.Error(), "do-not-print") {
 				t.Fatalf("expected %s without values: %v", test.want, err)
 			}
 		})

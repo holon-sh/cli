@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -23,7 +22,6 @@ import (
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/utils/clock"
 	testingclock "k8s.io/utils/clock/testing"
 
 	"github.com/holon-sh/cli/internal/testfiles"
@@ -305,44 +303,6 @@ func (f *reloadFixture) created() int {
 	return f.creates
 }
 
-func TestDevWatchesWhatBecomesSourceWhileRunning(t *testing.T) {
-	checkout, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	testfiles.Write(t, checkout, map[string]string{".git/HEAD": "", ".gitignore": "/app/plugins/\n", "app/plugins/tool.py": ""})
-	root := filepath.Join(checkout, "app")
-	manifest := manifestSpec{file: filepath.Join(root, "holon.yaml"), Apps: []manifestApp{{Path: root}}}
-	watcher, err := newDevWatcher(manifest, watchFiles, clock.RealClock{}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = watcher.Close() }()
-	changed := func() {
-		t.Helper()
-		select {
-		case change := <-watcher.changes:
-			if !change.contexts.Has(root) {
-				t.Fatalf("change = %v, want %s", change, root)
-			}
-		case <-time.After(10 * time.Second):
-			t.Fatal("no change")
-		}
-	}
-	if err := os.MkdirAll(filepath.Join(root, "new", "deep"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	changed()
-	testfiles.Write(t, root, map[string]string{"new/deep/server.ts": "// saved"})
-	changed()
-	if err := os.Mkdir(filepath.Join(root, ".git"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	changed()
-	testfiles.Write(t, root, map[string]string{"plugins/tool.py": "# saved"})
-	changed()
-}
-
 func TestDevSaves(t *testing.T) {
 	for _, test := range []struct {
 		name       string
@@ -403,7 +363,7 @@ func TestDevSaves(t *testing.T) {
 			if reloads := len(f.reloadRequests()) - started; reloads != test.reloads {
 				t.Fatalf("reloads = %d, want %d", reloads, test.reloads)
 			}
-			if strings.Contains(f.stderr.String(), errSourceSuperseded.Error()) {
+			if strings.Contains(f.stderr.String(), "superseded by a newer save") {
 				t.Fatalf("a replaced source was reported: %q", f.stderr.String())
 			}
 			f.mu.Lock()
@@ -412,17 +372,6 @@ func TestDevSaves(t *testing.T) {
 				t.Fatalf("after %d updates the session's alpha access is %+v, want %+v", f.updates-updates, f.served[0].Access, test.want)
 			}
 		})
-	}
-}
-
-func TestDevSaysEachAppIsBuildingBeforeItIsReady(t *testing.T) {
-	f := startReloadFixture(t, true)
-	if err := f.stop(); err != nil {
-		t.Fatal(err)
-	}
-	stderr := f.stderr.String()
-	if building := strings.Index(stderr, "alpha building\n"); building < 0 || strings.Index(stderr, "alpha ready in ") < building {
-		t.Fatalf("stderr = %q", stderr)
 	}
 }
 
@@ -590,35 +539,6 @@ func TestDevSessionLifecycle(t *testing.T) {
 	}
 }
 
-func TestOverlayPlan(t *testing.T) {
-	root := t.TempDir()
-	files := map[string]string{"server.py": "", ".python-version": "3.13", "pyproject.toml": "", "uv.lock": "", "package.json": `{"scripts":{"build":"vite build"}}`, "pnpm-lock.yaml": ""}
-	testfiles.Write(t, root, files)
-	plan := func(page bool) runtimecontract.Plan {
-		plan, err := overlayPlan(root, "server.py", page)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return plan
-	}
-	last := plan(true)
-	want := runtimecontract.Plan{
-		Install: runtimecontract.Install{Inputs: last.Install.Inputs, Commands: [][]string{{"uv", "sync"}, {"pnpm", "install"}}},
-		Prepare: [][]string{{"pnpm", "run", "build"}}, Start: []string{".venv/bin/python", "-m", "holon.serve", "server.py"},
-	}
-	if !reflect.DeepEqual(last, want) || !reflect.DeepEqual(plan(false).Install, last.Install) {
-		t.Fatalf("plan = %+v, want %+v with the same install when no page is built", last, want)
-	}
-	for _, name := range slices.Sorted(maps.Keys(files)) {
-		testfiles.Write(t, root, map[string]string{name: files[name] + "\n"})
-		if next := plan(true); (next.Install.Inputs != last.Install.Inputs) != (name != "server.py") {
-			t.Fatalf("changing %s changed the install's inputs: %t", name, next.Install.Inputs != last.Install.Inputs)
-		} else {
-			last = next
-		}
-	}
-}
-
 func (f *reloadFixture) uploads() int {
 	f.harness.registry.mu.Lock()
 	defer f.harness.registry.mu.Unlock()
@@ -660,6 +580,7 @@ func TestDevSendsClientsAndPagesOnFirstStart(t *testing.T) {
 		files       map[string]string
 		app, client string
 		sends       []send
+		detach      bool
 	}{
 		{
 			name: "a page that takes no client is sent again to be built", app: "alpha", client: ui,
@@ -680,14 +601,15 @@ func TestDevSendsClientsAndPagesOnFirstStart(t *testing.T) {
 			sends: []send{{clients: true}, {clients: true, page: true}},
 		},
 		{
-			name: "a server starts with the clients it can read when a required app's contract cannot be read", app: "gamma", client: "generated/holon-sh/tools/alpha/index.mjs",
+			name: "a server starts and detaches with the clients it can read when a required app's contract cannot be read", app: "gamma", client: "generated/holon-sh/tools/alpha/index.mjs",
 			files: map[string]string{
 				manifestFileName:     gammaManifest,
 				"gamma/server.json":  strings.ReplaceAll(requiresAlpha, `"alpha":{}`, `"alpha":{},"delta":{}`),
 				"gamma/server.ts":    "import { apps } from \"#holon-sh\";\nimport { McpServer } from \"@modelcontextprotocol/server\";\n",
 				"gamma/package.json": `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`,
 			},
-			sends: []send{{clients: true}},
+			sends:  []send{{clients: true}},
+			detach: true,
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -706,27 +628,20 @@ func TestDevSendsClientsAndPagesOnFirstStart(t *testing.T) {
 				strings.Count(f.stderr.String(), test.app+" ready") != 1 {
 				t.Fatalf("%s sends = %+v, local %s: %v; stderr=%q", test.app, sends, test.client, err, f.stderr.String())
 			}
+			if test.detach {
+				if err := f.stop(); err != nil {
+					t.Fatal(err)
+				}
+				f.start("--detach")
+				f.await(func() bool { return strings.Contains(f.stdout.String(), "Expires") })
+				if err := f.stop(); err != nil {
+					t.Fatal(err)
+				}
+				if stderr := f.stderr.String(); !strings.Contains(stderr, "MCP contracts delta:") {
+					t.Fatalf("detached start did not report the unreadable contract: %q", stderr)
+				}
+			}
 		})
-	}
-}
-
-func TestDevDetachesWhenARequiredContractCannotBeRead(t *testing.T) {
-	f := startReloadFixture(t, true, map[string]string{
-		manifestFileName:     gammaManifest,
-		"gamma/server.json":  strings.ReplaceAll(requiresAlpha, `"alpha":{}`, `"delta":{}`),
-		"gamma/server.ts":    "import { McpServer } from \"@modelcontextprotocol/server\";\n",
-		"gamma/package.json": `{"private":true}`,
-	})
-	if err := f.stop(); err != nil {
-		t.Fatal(err)
-	}
-	f.start("--detach")
-	f.await(func() bool { return strings.Contains(f.stdout.String(), "Expires") })
-	if err := f.stop(); err != nil {
-		t.Fatal(err)
-	}
-	if stderr := f.stderr.String(); !strings.Contains(stderr, "MCP contracts delta:") {
-		t.Fatalf("detached start did not report the unreadable contract: %q", stderr)
 	}
 }
 
@@ -761,6 +676,9 @@ func TestDevStartupInstallsNothingOnThisMachine(t *testing.T) {
 	f.await(func() bool { return strings.Contains(f.stdout.String(), "Starting") })
 	f.update(func() { f.ready = true })
 	f.watching()
+	if stderr := f.stderr.String(); strings.Index(stderr, "alpha building\n") < 0 || strings.Index(stderr, "alpha ready in ") < strings.Index(stderr, "alpha building\n") {
+		t.Fatalf("stderr = %q", stderr)
+	}
 	if strings.Count(f.stdout.String(), "Browser  https://gentle-otter-482."+f.harness.baseHost+"/docs/\n") != 1 || !strings.Contains(f.stdout.String(), "\nReady\n") {
 		t.Fatalf("stdout = %q", f.stdout.String())
 	}

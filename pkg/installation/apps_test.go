@@ -76,7 +76,8 @@ func TestAppCommandsDefaultToEveryDevelopmentSession(t *testing.T) {
 		}
 		update := input.Session + " remove=" + strings.Join(input.Remove, ",")
 		for _, app := range input.Desired.Apps {
-			update += " " + app.Name + ":" + accessSummary(app.Access)
+			access, _ := json.Marshal(app.Access)
+			update += " " + app.Name + ":" + string(access)
 		}
 		updates = append(updates, update)
 		installationtest.WriteJSON(w, protocol.SessionResponse{Name: input.Session, Revision: "2"})
@@ -104,7 +105,7 @@ func TestAppCommandsDefaultToEveryDevelopmentSession(t *testing.T) {
 		},
 		{
 			args:    []string{"access", "set", "chat", "oauth", "app:chat:read"},
-			updates: []string{"s-one remove= chat:oauth app:chat:read", "s-two remove= chat:oauth app:chat:read (callers: other)"},
+			updates: []string{`s-one remove= chat:{"server":{"oauth":{"scopes":["app:chat:read"]}}}`, `s-two remove= chat:{"server":{"oauth":{"scopes":["app:chat:read"]},"callers":["other"]}}`},
 			output:  []string{"chat access in dev session s-one: ", "chat access in dev session s-two: "},
 		},
 		{
@@ -124,15 +125,15 @@ func TestAppCommandsDefaultToEveryDevelopmentSession(t *testing.T) {
 		},
 		{
 			args:    []string{"access", "set", "chat", "public", "--callers", "finance,live"},
-			updates: []string{"s-one remove= chat:public (callers: finance live)", "s-two remove= chat:public (callers: finance live)"},
+			updates: []string{`s-one remove= chat:{"server":{"callers":["finance","live"]}}`, `s-two remove= chat:{"server":{"callers":["finance","live"]}}`},
 		},
 		{
 			args:    []string{"access", "set", "chat", "public", "--session", "s-two", "--callers", ""},
-			updates: []string{"s-two remove= chat:public (callers: none)"},
+			updates: []string{`s-two remove= chat:{"server":{"callers":[]}}`},
 		},
 		{
 			args:    []string{"access", "set", "chat", "oauth", "--session", "s-two", "--any-caller"},
-			updates: []string{"s-two remove= chat:oauth"},
+			updates: []string{`s-two remove= chat:{"server":{"oauth":{}}}`},
 		},
 		{args: []string{"app", "get", "missing"}, err: "app missing is not in any development session"},
 		{args: []string{"access", "delete", "chat/send_message"}, err: "dev session s-one: chat/send_message has no rule"},

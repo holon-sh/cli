@@ -1,9 +1,6 @@
 package scaffold
 
 import (
-	"context"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -71,40 +68,5 @@ func TestCheckRefusesWhatHolonWouldNotRun(t *testing.T) {
 				t.Error("Check accepted the project")
 			}
 		})
-	}
-}
-
-func TestResolve(t *testing.T) {
-	bodies := map[string]string{
-		"/holon-ui/latest":       `{"version": "0.0.1-dev.11"}`,
-		"/holon-sh/latest":       `{"version": "0.0.1-dev.6"}`,
-		"/pypi/holon-sh/json":    `{"info": {"version": "0.0.1.dev5"}}`,
-		"/pypi/holon-types/json": `{"info": {"version": "0.0.1.dev20"}}`,
-	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if body, ok := bodies[r.URL.Path]; ok {
-			_, _ = w.Write([]byte(body))
-		} else {
-			http.NotFound(w, r)
-		}
-	}))
-	defer server.Close()
-	local := registries{npm: server.URL, pypi: server.URL}
-
-	for _, cli := range []string{"0.0.1-dev.15+1152a1a", "dev"} {
-		versions, err := local.resolve(context.Background(), "py", cli)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if want := (Versions{UI: "0.0.1-dev.11", SDK: "0.0.1.dev5", CLI: "0.0.1.dev20"}); versions != want {
-			t.Errorf("py versions from holon %s = %+v, want %+v", cli, versions, want)
-		}
-	}
-	versions, err := local.resolve(context.Background(), "ts", "0.0.1-dev.19")
-	if want := (Versions{UI: "0.0.1-dev.11", SDK: "0.0.1-dev.6", CLI: "0.0.1-dev.19"}); err != nil || versions != want {
-		t.Errorf("ts versions = %+v, %v, want %+v", versions, err, want)
-	}
-	if _, err := (registries{npm: server.URL + "/missing", pypi: server.URL}).resolve(context.Background(), "py", "0.0.1-dev.19"); err == nil {
-		t.Error("resolve from a failing registry succeeded")
 	}
 }

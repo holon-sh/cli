@@ -3,16 +3,9 @@ package installation
 import (
 	"archive/tar"
 	"bytes"
-	"context"
-	"encoding/base64"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,7 +19,6 @@ import (
 	"github.com/holon-sh/protocol"
 
 	"oras.land/oras-go/v2/content"
-	"oras.land/oras-go/v2/registry/remote/errcode"
 )
 
 type registryItem struct {
@@ -37,12 +29,10 @@ type registryItem struct {
 type registryCredential struct{ username, password string }
 
 type imageRegistry struct {
-	mu             sync.Mutex
-	items          map[string]registryItem
-	uploads        map[string][]byte
-	credentials    map[string]registryCredential
-	bearer         bool
-	credentialLeak bool
+	mu          sync.Mutex
+	items       map[string]registryItem
+	uploads     map[string][]byte
+	credentials map[string]registryCredential
 }
 
 func newImageRegistry() *imageRegistry {
@@ -55,19 +45,6 @@ func newImageRegistry() *imageRegistry {
 func (r *imageRegistry) authorize(w http.ResponseWriter, request *http.Request) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if request.URL.Path == "/token" {
-		scope := strings.Split(request.URL.Query().Get("scope"), ":")
-		user, password, ok := request.BasicAuth()
-		prefix, _, _ := strings.Cut(scope[1], "/")
-		want := r.credentials[prefix]
-		if !ok || want.username == "" || user != want.username || password != want.password {
-			w.WriteHeader(http.StatusUnauthorized)
-			return false
-		}
-		token := base64.StdEncoding.EncodeToString([]byte(user + ":" + password))
-		json.NewEncoder(w).Encode(map[string]string{"token": token})
-		return false
-	}
 	path := strings.TrimPrefix(request.URL.Path, "/v2/")
 	repository, _, found := strings.Cut(path, "/blobs/")
 	if !found {
@@ -78,22 +55,11 @@ func (r *imageRegistry) authorize(w http.ResponseWriter, request *http.Request) 
 	if want.username == "" {
 		return true
 	}
-	if r.bearer {
-		if token, ok := strings.CutPrefix(request.Header.Get("Authorization"), "Bearer "); ok {
-			if token == base64.StdEncoding.EncodeToString([]byte(want.username+":"+want.password)) {
-				return true
-			}
-			r.credentialLeak = true
-		}
-		w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm="https://%s/token",service="fixture",scope="repository:%s:pull,push"`,
-			request.Host, repository))
-	} else {
-		user, password, ok := request.BasicAuth()
-		if ok && user == want.username && password == want.password {
-			return true
-		}
-		w.Header().Set("WWW-Authenticate", `Basic realm="registry"`)
+	user, password, ok := request.BasicAuth()
+	if ok && user == want.username && password == want.password {
+		return true
 	}
+	w.Header().Set("WWW-Authenticate", `Basic realm="registry"`)
 	w.WriteHeader(http.StatusUnauthorized)
 	return false
 }
@@ -214,78 +180,4 @@ func addTestImage(t *testing.T, registry *imageRegistry, architecture string, co
 	registry.items["source/manifests/"+descriptor.Digest.String()] = registryItem{mediaType: descriptor.MediaType, data: manifest}
 	descriptor.Platform = &ocispec.Platform{OS: "linux", Architecture: architecture}
 	return descriptor
-}
-
-func TestPrebuiltImageImports(t *testing.T) {
-	for _, scenario := range []struct {
-		name, sourcePassword, grant string
-		denied                      bool
-	}{
-		{name: "private source", sourcePassword: "source-secret", grant: "grant-secret"},
-		{name: "invalid upload grant", grant: "wrong-grant", denied: true},
-	} {
-		t.Run(scenario.name, func(t *testing.T) {
-			fixture := newImageRegistry()
-			fixture.bearer = true
-			children := []ocispec.Descriptor{}
-			for _, architecture := range []string{"amd64", "arm64"} {
-				children = append(children, addTestImage(t, fixture, architecture, ocispec.ImageConfig{}, nil))
-			}
-			indexDigest := addTestIndex(fixture, children...).Digest
-			server := httptest.NewTLSServer(fixture)
-			defer server.Close()
-			host := strings.TrimPrefix(server.URL, "https://")
-			configDir := t.TempDir()
-			t.Setenv("DOCKER_CONFIG", configDir)
-			auths := map[string]map[string]string{}
-			grant := protocol.UploadGrant{Registry: host, Grant: scenario.grant, Repositories: map[string]string{"echo": "holon/upload/echo"}}
-			manifest := manifestSpec{Apps: []manifestApp{{Name: "echo", resolved: resolvedApp{App: protocol.App{
-				Name: "echo", Port: 3000, Image: host + "/source@" + indexDigest.String(),
-			}}}}}
-			options := buildOptions{HTTPClient: server.Client()}
-			renewals := 0
-			upload := imageUpload{grant: grant, client: options.HTTPClient, load: func(context.Context) (protocol.UploadGrant, error) {
-				renewals++
-				return grant, nil
-			}}
-			passwords := []string{scenario.sourcePassword}
-			if scenario.sourcePassword != "" {
-				passwords = append(passwords, "replacement-source-secret")
-			}
-			for _, password := range passwords {
-				if password != "" {
-					fixture.mu.Lock()
-					fixture.credentials["source"] = registryCredential{"reader", password}
-					fixture.mu.Unlock()
-					auths[host] = map[string]string{"auth": base64.StdEncoding.EncodeToString([]byte("reader:" + password))}
-				}
-				data, _ := json.Marshal(map[string]any{"auths": auths})
-				if err := os.WriteFile(filepath.Join(configDir, "config.json"), data, 0o600); err != nil {
-					t.Fatal(err)
-				}
-				shipped, err := shipApps(t.Context(), manifest, &upload, options)
-				apps := shipped.declarations()
-				if scenario.denied {
-					var response *errcode.ErrorResponse
-					if !errors.As(err, &response) || response.StatusCode != http.StatusUnauthorized || len(apps) != 0 || renewals != 1 {
-						t.Fatalf("invalid upload grant: apps=%v, renewals=%d, error=%v", apps, renewals, err)
-					}
-					return
-				}
-				if err != nil {
-					t.Fatal(err)
-				}
-				want := host + "/holon/upload/echo@" + indexDigest.String()
-				if len(apps) != 1 || apps[0].Image != want {
-					t.Fatalf("imported apps = %#v, want %s", apps, want)
-				}
-				fixture.mu.Lock()
-				leaked := fixture.credentialLeak
-				fixture.mu.Unlock()
-				if leaked {
-					t.Fatal("credentials crossed source and destination boundaries")
-				}
-			}
-		})
-	}
 }

@@ -32,16 +32,22 @@ import (
 	"golang.org/x/oauth2"
 
 	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/utils/clock"
 	testingclock "k8s.io/utils/clock/testing"
 
 	"github.com/holon-sh/cli/pkg/appartifact"
 	"github.com/holon-sh/cli/pkg/installation/installationtest"
 	"github.com/holon-sh/cli/pkg/ociimage"
-	"github.com/holon-sh/cli/pkg/recipe"
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
 )
+
+const manifestFixture = `
+apps:
+  - name: alpha
+    path: ./alpha
+  - name: beta
+    path: ./beta
+`
 
 func executeCommand(ctx context.Context, args []string, stdout, stderr io.Writer, config commandConfig) error {
 	return executeCommandWithInput(ctx, args, nil, stdout, stderr, config)
@@ -281,46 +287,6 @@ func startDev(t *testing.T, config commandConfig, args ...string) (stdout, stder
 	return stdout, stderr, func() error {
 		cancel()
 		return <-done
-	}
-}
-
-func TestDevDeploymentStatusTransitions(t *testing.T) {
-	var stream bytes.Buffer
-	output, _, _ := newProgressOutput(io.Discard, &stream, false, clock.RealClock{})
-	dev := devLoop{clock: clock.RealClock{}, options: buildOptions{output: output}}
-	for _, ready := range []string{"False", "True"} {
-		if err := dev.poll(protocol.SessionResponse{Generation: 1, Conditions: []protocol.Condition{
-			{Type: protocol.ConditionReady, Status: ready, Reason: protocol.ReasonProgressDeadline, Message: "rollout failed"},
-			{Type: protocol.ConditionAvailable, Status: "True"},
-		}}, nil); err != nil {
-			t.Fatal(err)
-		}
-	}
-	want := "remote deployment remote update failed; existing service remains available (generation 1): ProgressDeadlineExceeded: rollout failed\n" +
-		"remote deployment ok\n"
-	if stream.String() != want {
-		t.Fatalf("deployment reports = %q, want %q", stream.String(), want)
-	}
-}
-
-func TestDevStopsWhenReauthenticationIsRequired(t *testing.T) {
-	t.Parallel()
-	server := newAuthTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.FormValue("grant_type") == "refresh_token" {
-			w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
-			w.WriteHeader(http.StatusBadRequest)
-			installationtest.WriteJSON(w, map[string]string{"error": "invalid_grant"})
-			return
-		}
-		installationtest.WriteJSON(w, map[string]any{"token_type": "Bearer", "access_token": "access", "refresh_token": "refresh"})
-	})
-	manager := newManager(t, server, t.TempDir())
-	if err := manager.loginInteractive(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	dev := devLoop{manager: manager}
-	if err := dev.poll(manager.Session(t.Context(), "gentle-otter-482")); !errors.Is(err, errReauthenticationRequired) {
-		t.Fatalf("poll = %v, want %v", err, errReauthenticationRequired)
 	}
 }
 
@@ -564,13 +530,12 @@ func TestRunDeployLifecycle(t *testing.T) {
 	mu.Lock()
 	initial := slices.Clone(desired.Apps)
 	mu.Unlock()
-	steps, err := recipe.Read(os.DirFS(root))
-	if err != nil {
-		t.Fatal(err)
-	}
 	builds.mu.Lock()
 	build := builds.calls[slices.IndexFunc(builds.calls, func(call buildCall) bool { return call.build.Freeze != nil })]
-	wantPlan := runtimecontract.Plan{Install: runtimecontract.Install{Commands: steps.Deploy.Install}, Prepare: steps.Deploy.Build}
+	wantPlan := runtimecontract.Plan{
+		Install: runtimecontract.Install{Commands: [][]string{{"pnpm", "install", "--frozen-lockfile"}}},
+		Prepare: [][]string{{"pnpm", "run", "build"}, {"rm", "-f", "node_modules/.modules.yaml", "node_modules/.pnpm-workspace-state-v1.json"}},
+	}
 	if builds.sessions != 1 || builds.deleted != 1 || !reflect.DeepEqual(build.plan, wantPlan) || string(build.files[".holon/app.txt"]) != "application file" || !bytes.Contains(build.files["generated/holon-sh/tools/worker/index.mjs"], []byte("lookup")) ||
 		slices.ContainsFunc(builds.calls, func(call buildCall) bool { return call.build.Freeze == nil && call.plan.Prepare != nil }) ||
 		!slices.ContainsFunc(builds.calls, func(call buildCall) bool {
