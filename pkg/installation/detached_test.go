@@ -50,6 +50,9 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					t.Errorf("detached request: %#v, %v", request, err)
 				}
 				created.Apps = request.Apps
+				if tc.name == "JSON" {
+					created.Apps = append(created.Apps, protocol.App{Name: "agent"})
+				}
 				installationtest.WriteJSON(w, created)
 			})
 			h.control.Handle([]string{protocol.ToolGetSession}, map[string]string{"session": "gentle-otter-482"}, func(w http.ResponseWriter, _ *http.Request) {
@@ -73,6 +76,11 @@ func TestDetachedDevLifecycle(t *testing.T) {
 				deleted.Store(true)
 				installationtest.WriteJSON(w, protocol.DeleteSessionResult{Deleted: true})
 			})
+			h.mux.HandleFunc("HEAD /echo/", func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer access-token" {
+					w.WriteHeader(http.StatusUnauthorized)
+				}
+			})
 			h.start(t)
 			args := []string{"dev", "echo=https://upstream.example/mcp", "--detach"}
 			args = append(args, tc.flags...)
@@ -84,14 +92,19 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					t.Fatalf("failed startup = %v", err)
 				}
 			case tc.name == "JSON":
-				var result protocol.SessionResponse
+				var result struct {
+					protocol.SessionResponse
+					Pages []protocol.SessionEndpoint
+				}
 				if err != nil {
 					t.Fatal(err)
 				}
 				if err := json.Unmarshal(output.Bytes(), &result); err != nil {
 					t.Fatalf("stdout must contain only JSON: %v, output=%s", err, output.String())
 				}
-				if len(result.Endpoints) != 1 || result.Endpoints[0].URL != "https://preview.example/mcp/echo" {
+				audience, _ := protocol.SessionAudience(h.server.URL, protocol.ModeDevelopment, "gentle-otter-482")
+				if len(result.Endpoints) != 1 || result.Endpoints[0].URL != "https://preview.example/mcp/echo" ||
+					!reflect.DeepEqual(result.Pages, []protocol.SessionEndpoint{{Name: "echo", URL: audience + "/echo/"}}) {
 					t.Fatalf("detached JSON = %+v", result)
 				}
 			default:
