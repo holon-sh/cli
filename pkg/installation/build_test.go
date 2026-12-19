@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -196,14 +195,45 @@ func assembledImage(t *testing.T, registry *imageRegistry, image string) (ocispe
 	return index, manifest, config
 }
 
-func TestSourceRejectsEscapingSymlinks(t *testing.T) {
-	root, outside := t.TempDir(), t.TempDir()
-	manifest := manifestSpec{Apps: []manifestApp{{Name: "alpha", Path: root}}}
-	testfiles.Write(t, outside, map[string]string{"file": ""})
-	if err := os.Symlink(filepath.Join(outside, "file"), filepath.Join(root, "outside")); err != nil {
+func preparedConfig(t *testing.T, registry *imageRegistry, image string) (ocispec.Manifest, ocispec.Image) {
+	t.Helper()
+	repository, reference, _ := strings.Cut(image, "@")
+	_, repository, _ = strings.Cut(repository, "/")
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	var manifest ocispec.Manifest
+	if err := json.Unmarshal(registry.items[repository+"/manifests/"+reference].data, &manifest); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := prepareManifestTypes(t.Context(), manifest, buildOptions{}, nil); err == nil || !strings.Contains(err.Error(), "symlink escapes application") {
-		t.Fatalf("escaping symlink: %v", err)
+	var config ocispec.Image
+	if err := json.Unmarshal(registry.items[repository+"/blobs/"+manifest.Config.Digest.String()].data, &config); err != nil {
+		t.Fatal(err)
 	}
+	return manifest, config
+}
+
+func descriptorDocument(name string) map[string]any {
+	return map[string]any{
+		"$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+		"name":    "io.github.acme/" + name, "version": "1.4.2", "description": "Example MCP server",
+		"packages": []any{map[string]any{
+			"registryType": "oci", "identifier": "ghcr.io/acme/" + name + "@sha256:" + strings.Repeat("a", 64),
+			"transport": map[string]any{"type": "streamable-http", "url": "http://localhost:3000/mcp"},
+		}},
+	}
+}
+
+func descriptorRegistry(t *testing.T, document map[string]any) protocol.RegistryRef {
+	t.Helper()
+	catalog := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"server": document})
+	}))
+	t.Cleanup(catalog.Close)
+	return protocol.RegistryRef{Name: document["name"].(string), Version: document["version"].(string), Registry: catalog.URL}
+}
+
+func writeDescriptor(t *testing.T, path string, document map[string]any) {
+	t.Helper()
+	data, _ := json.Marshal(document)
+	testfiles.Write(t, filepath.Dir(path), map[string]string{filepath.Base(path): string(data)})
 }

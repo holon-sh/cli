@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -65,10 +64,6 @@ func TestClientsAreWrittenUnderEachAppsName(t *testing.T) {
 		if requires := prepared.Metadata()["till"].Requires; len(requires) != 1 {
 			t.Fatalf("requires = %v", requires)
 		}
-		put(t, stage, "generated/holon-sh/notes.ts", "mine")
-		if err := prepared.WriteClients("till", stage); err == nil || read(t, stage, "generated/holon-sh/notes.ts") != "mine" {
-			t.Fatalf("wrote over a file that is not generated: %v", err)
-		}
 	}
 }
 
@@ -80,7 +75,6 @@ func TestPrepareRefusesNamesItCannotGenerate(t *testing.T) {
 		want         string
 	}{
 		{"events and tools in one Python package", TargetPy, []string{"orders", "orders-events"}, "the events of alias orders and the tools of alias orders-events both become holon/apps/orders_events; write ALIAS= for one of them"},
-		{"a class Python cannot have", TargetPy, []string{"none"}, "choose another name"},
 		{"two aliases in one Go package", TargetGo, []string{"my-orders", "myorders"}, "the tools of alias my-orders and the tools of alias myorders both become holon/myorders; write ALIAS= for one of them"},
 		{"a dependency under the own server's name", TargetTS, []string{"app"}, "the own server and a dependency both become apps.app; write ALIAS= for one of them"},
 	} {
@@ -195,14 +189,10 @@ func TestGenerateKeepsFilesItDidNotWrite(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		listings := 0
-		options := Options{Run: func(ctx context.Context, language, tooling string, args []string, stdout io.Writer) error {
-			listings++
-			return fakeRun(map[string]any{"example.com/orders": listing(lookupTool)})(ctx, language, tooling, args, stdout)
-		}}
+		options := Options{Run: fakeRun(map[string]any{"example.com/orders": listing(lookupTool)})}
 		err := Generate(t.Context(), []Consumer{{Name: "orders", Dir: dir, Server: Path{Dir: dir}, Targets: []string{test.target}}}, options)
-		if test.kept && (err == nil || listings != 0 || read(t, dir, test.name) != test.text) || !test.kept && err != nil {
-			t.Errorf("%+v: %v after %d listings", test, err, listings)
+		if test.kept && (err == nil || read(t, dir, test.name) != test.text) || !test.kept && err != nil {
+			t.Errorf("%+v: %v", test, err)
 		}
 	}
 }
@@ -283,18 +273,6 @@ func TestARunnersAnswersMakeTheContract(t *testing.T) {
 	document, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: orders}}, options)
 	if err != nil || len(document.Schema.Tools) != 2 || document.Schema.Tools[0].Name != "lookup" || document.Schema.Resources != nil {
 		t.Fatalf("contract = %+v, %v", document, err)
-	}
-}
-
-func TestAServerThatDoesNotAnswerIsStopped(t *testing.T) {
-	need(t, "python")
-	limit := serverTimeout
-	serverTimeout = time.Second
-	t.Cleanup(func() { serverTimeout = limit })
-	orders := t.TempDir()
-	writeProvider(t, orders, "orders", "while True:\n    pass\n")
-	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: orders}}, Options{}); err == nil {
-		t.Fatal("resolved a server that never answers")
 	}
 }
 

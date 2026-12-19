@@ -74,7 +74,10 @@ func TestListWithUnsupportedResourceTemplates(t *testing.T) {
 		t.Cleanup(live.Close)
 		got := run(t, tc.wantErr, "list", live.URL, "--json")
 		if tc.wantErr == "" {
-			var c catalog
+			var c struct {
+				Resources         []struct{ Name string }
+				ResourceTemplates []any
+			}
 			if err := json.Unmarshal([]byte(got), &c); err != nil || len(c.Resources) != 1 || c.Resources[0].Name != "orders" || c.ResourceTemplates == nil || len(c.ResourceTemplates) != 0 {
 				t.Fatalf("unexpected catalog: %s", got)
 			}

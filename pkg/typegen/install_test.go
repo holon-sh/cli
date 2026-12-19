@@ -11,21 +11,17 @@ func TestGenerateInstallsADeclaredRuntime(t *testing.T) {
 	t.Setenv("VIRTUAL_ENV", "")
 	bin := t.TempDir()
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	stand := func(dir, first, last string) {
-		steps, err := projectRecipe(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for i, command := range steps.Install {
+	stand := func(commands []string, first, last string) {
+		for i, command := range commands {
 			script := "#!/bin/sh\n"
 			if i == 0 {
 				script += first + "\n"
 			}
-			if i == len(steps.Install)-1 {
+			if i == len(commands)-1 {
 				script += last + "\n"
 			}
-			put(t, bin, command[0], script)
-			if err := os.Chmod(filepath.Join(bin, command[0]), 0o755); err != nil {
+			put(t, bin, command, script)
+			if err := os.Chmod(filepath.Join(bin, command), 0o755); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -46,23 +42,27 @@ func TestGenerateInstallsADeclaredRuntime(t *testing.T) {
 	}
 	for _, test := range []struct {
 		installed string
+		commands  []string
 		consumer  Consumer
 	}{
-		{"node_modules/holon-sh/package.json", c},
-		{".venv/bin/python", Consumer{Name: "app", Dir: python, Targets: []string{TargetPy}}},
-		{"node_modules/holon-ui/package.json", Consumer{Name: "page", Dir: page, Targets: []string{TargetUI}}},
+		{"node_modules/holon-sh/package.json", []string{"npm"}, c},
+		{".venv/bin/python", []string{"uv"}, Consumer{Name: "app", Dir: python, Targets: []string{TargetPy}}},
+		{"node_modules/holon-ui/package.json", []string{"uv", "pnpm"}, Consumer{Name: "page", Dir: page, Targets: []string{TargetUI}}},
 	} {
-		stand(test.consumer.Dir, "mkdir -p "+filepath.Dir(test.installed), "touch "+test.installed)
+		stand(test.commands, "mkdir -p "+filepath.Dir(test.installed), "touch "+test.installed)
 		var output bytes.Buffer
-		if err := Generate(t.Context(), []Consumer{test.consumer}, Options{Stdout: &output, Stderr: &output, Run: extract}); err != nil || !isFile(filepath.Join(test.consumer.Dir, test.installed)) {
+		if err := Generate(t.Context(), []Consumer{test.consumer}, Options{Stdout: &output, Stderr: &output, Run: extract}); err != nil {
 			t.Fatalf("%s: generate: %v\n%s", test.installed, err, &output)
 		}
-		stand(test.consumer.Dir, "exit 17", "exit 17")
+		if _, err := os.Stat(filepath.Join(test.consumer.Dir, test.installed)); err != nil {
+			t.Fatalf("%s was not installed: %v", test.installed, err)
+		}
+		stand(test.commands, "exit 17", "exit 17")
 		if err := Generate(t.Context(), []Consumer{test.consumer}, Options{Run: extract}); err != nil {
 			t.Fatalf("%s: installed runtime was reinstalled: %v", test.installed, err)
 		}
 	}
-	stand(elsewhere, "", "")
+	stand([]string{"uv"}, "", "")
 	if err := Generate(t.Context(), []Consumer{{Name: "app", Dir: elsewhere, Targets: []string{TargetPy}}}, Options{Run: extract}); err != nil {
 		t.Fatalf("an environment kept outside the project: %v", err)
 	}

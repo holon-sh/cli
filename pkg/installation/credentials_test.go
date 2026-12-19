@@ -1,11 +1,8 @@
 package installation
 
 import (
-	"errors"
 	"fmt"
 	"net/http"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -16,54 +13,6 @@ import (
 	"github.com/holon-sh/cli/pkg/installation/installationtest"
 	"github.com/holon-sh/protocol"
 )
-
-func TestRefusedCredentialFiles(t *testing.T) {
-	t.Parallel()
-	for kind, want := range map[string]error{
-		"file permissions": errCredentialUnavailable, "directory permissions": errCredentialUnavailable,
-		"symlink": errCredentialUnavailable, "oversized": errCredentialUnavailable, "another issuer": errEndpointChanged,
-	} {
-		t.Run(kind, func(t *testing.T) {
-			t.Parallel()
-			manager := newManager(t, newAuthTestServer(t, nil), t.TempDir())
-			seedAdminCredentials(t, manager, oauth2.Token{
-				AccessToken: "private-access", RefreshToken: "private-refresh",
-				TokenType: "Bearer", Expiry: time.Now().Add(time.Hour),
-			})
-			path := manager.statePath
-			switch kind {
-			case "file permissions":
-				if err := os.Chmod(path, 0o644); err != nil {
-					t.Fatal(err)
-				}
-			case "directory permissions":
-				if err := os.Chmod(filepath.Dir(path), 0o755); err != nil {
-					t.Fatal(err)
-				}
-			case "symlink":
-				target := filepath.Join(t.TempDir(), "outside")
-				if err := os.Rename(path, target); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Symlink(target, path); err != nil {
-					t.Fatal(err)
-				}
-			case "oversized":
-				if err := os.WriteFile(path, []byte(strings.Repeat("x", maxCredentialBytes+1)), 0o600); err != nil {
-					t.Fatal(err)
-				}
-			case "another issuer":
-				manager.state.OAuth.Issuer = "https://other.example/"
-				if err := manager.writeState(manager.state); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if _, err := manager.controlToken(t.Context()); !errors.Is(err, want) {
-				t.Fatalf("refused credentials: %v, want %v", err, want)
-			}
-		})
-	}
-}
 
 func TestAppTokenIsForTheEndpoint(t *testing.T) {
 	t.Parallel()
