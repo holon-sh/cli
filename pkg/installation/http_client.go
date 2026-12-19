@@ -192,6 +192,21 @@ func responseError(data []byte, token string, status int) (string, string) {
 	return value.Error.Code, message
 }
 
+func (c *apiClient) serves(ctx context.Context, location, origin, token string) bool {
+	ctx, cancel := context.WithTimeout(ctx, defaultHTTPTimeout)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodHead, location, nil)
+	if err != nil {
+		return false
+	}
+	response, err := c.client.Do(clientutil.Bearer(request, origin, token))
+	if err != nil {
+		return false
+	}
+	response.Body.Close()
+	return response.StatusCode < http.StatusBadRequest
+}
+
 func (c *apiClient) Info(ctx context.Context) (protocol.Info, error) {
 	var info protocol.Info
 	if err := c.send(ctx, protocol.APIPathInfo, apiRequest{Host: protocol.BaseHost}, &info); err != nil {

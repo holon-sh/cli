@@ -44,8 +44,9 @@ Object.assign(process.env, {
 });
 
 const session = {
-  apps: [{ name: "website", mount: "/" }, { name: "docs" }, { name: "agent" }, { name: "github" }],
+  apps: [{ name: "website" }, { name: "docs" }, { name: "agent" }, { name: "github" }],
   endpoints: [{ name: "website", url: "https://preview.test/mcp/website" }],
+  pages: [{ name: "website", url: "https://preview.test/" }, { name: "docs", url: "https://preview.test/docs/" }],
 };
 const built = ["website building\ndocs building\nagent building\ngithub building\n", "website ready in 38.2 s\ndocs ready in 40.0 s\nagent ready in 0.6 s\ngithub ready in 0.6 s\n"];
 const ready = {
@@ -74,10 +75,6 @@ beforeEach(() => {
 
 globalThis.fetch = async (url, { headers, body } = {}) => {
   const { origin, pathname, searchParams } = new URL(url);
-  if (origin === "https://preview.test") {
-    if (pathname === "/agent/") throw new TypeError("fetch failed");
-    return new Response(null, { status: { "/": 200, "/docs/": 303 }[pathname] ?? 404 });
-  }
   if (origin === "https://token.test") {
     assert.equal(new Headers(headers).get("authorization"), "Bearer runner");
     assert.equal(searchParams.get("audience"), "https://holon.tools");

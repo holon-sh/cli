@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -245,7 +246,14 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 		}
 		dev.finish()
 		if config.jsonOutput {
-			return json.NewEncoder(resultWriter).Encode(dev.session)
+			pages, err := manager.pages(ctx, dev.session)
+			if err != nil {
+				return err
+			}
+			return json.NewEncoder(resultWriter).Encode(struct {
+				protocol.SessionResponse
+				Pages []protocol.SessionEndpoint `json:"pages"`
+			}{dev.session, pages})
 		}
 		if err := config.output.endpoints(stdout, "Ready", manager, dev.session.Name, resolved.Apps, false); err != nil {
 			return err
@@ -500,11 +508,39 @@ func (m *Client) summary(name string, apps []manifestApp) (string, error) {
 	for _, app := range apps {
 		output = fmt.Appendf(output, "\n  %s\n", app.Name)
 		if app.Path != "" && !app.resolved.stdio {
-			output = fmt.Appendf(output, "    Browser  %s%s/\n", audience, strings.TrimSuffix(protocol.AppBrowserMount(app.resolved.App), "/"))
+			output = fmt.Appendf(output, "    Browser  %s\n", browserURL(audience, app.resolved.App))
 		}
 		output = fmt.Appendf(output, "    MCP      %s\n", audience+protocol.AppPath(app.Name))
 	}
 	return string(append(output, '\n')), nil
+}
+
+func browserURL(audience string, app protocol.App) string {
+	return audience + strings.TrimSuffix(protocol.AppBrowserMount(app), "/") + "/"
+}
+
+func (m *Client) pages(ctx context.Context, session protocol.SessionResponse) ([]protocol.SessionEndpoint, error) {
+	audience, err := m.sessionAudience(session.Name)
+	if err != nil {
+		return nil, err
+	}
+	token, err := m.controlToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	served := make([]bool, len(session.Apps))
+	var probes sync.WaitGroup
+	for i, app := range session.Apps {
+		probes.Go(func() { served[i] = m.client.serves(ctx, browserURL(audience, app), audience, token) })
+	}
+	probes.Wait()
+	pages := []protocol.SessionEndpoint{}
+	for i, app := range session.Apps {
+		if served[i] {
+			pages = append(pages, protocol.SessionEndpoint{Name: app.Name, URL: browserURL(audience, app)})
+		}
+	}
+	return pages, nil
 }
 
 // StreamLogs follows session logs until ctx ends or the server rejects the request. A dropped stream resumes from
