@@ -47,7 +47,8 @@ var betaFiles = map[string]string{
 }
 
 const installed = "added 1 package\n"
-const installFailure = `{"error":{"code":"invalid_request","message":"npm install: exit status 1"},"output":"npm error 404\nnot found\n"}`
+const installFailure = `{"error":{"code":"invalid_request","message":"npm install: exit status 1"},"output":"npm error 404\n\n1\n2\n3\n4\n5\n6\n7\n8\n9\nnot found\n"}`
+const failureTail = "  1\n  2\n  3\n  4\n  5\n  6\n  7\n  8\n  9\n  not found\n"
 
 type reloadFixture struct {
 	t       *testing.T
@@ -734,7 +735,7 @@ func TestDevShowsReloadDetailsOnlyWhenVerbose(t *testing.T) {
 	f.update(func() { f.unsaved = true })
 	f.save(map[string]string{"alpha/tools.py": "second"}, "alpha ready")
 	f.update(func() { f.failNext = true })
-	f.save(map[string]string{"alpha/tools.py": "third"}, "alpha failed: npm install: exit status 1")
+	f.save(map[string]string{"alpha/tools.py": "third"}, "alpha failed: npm install: exit status 1\n"+failureTail)
 	f.clock.Step(time.Minute)
 	if err := f.stop(); err != nil {
 		t.Fatal(err)
@@ -751,7 +752,7 @@ func TestDevShowsReloadDetailsOnlyWhenVerbose(t *testing.T) {
 		return strings.Contains(output, installed) && strings.Contains(output, "Timing alpha reload:") && strings.Contains(f.stdout.String(), "alpha starting up")
 	})
 	f.update(func() { f.failNext = true })
-	f.save(map[string]string{"alpha/tools.py": "fourth"}, "npm error 404\nnot found\nalpha failed: npm install: exit status 1\n")
+	f.save(map[string]string{"alpha/tools.py": "fourth"}, "alpha failed: npm install: exit status 1\n  npm error 404\n"+failureTail)
 }
 
 func TestDevStartupInstallsNothingOnThisMachine(t *testing.T) {

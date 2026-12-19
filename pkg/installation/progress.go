@@ -47,14 +47,17 @@ func newProgressOutput(stdout, stderr io.Writer, verbose bool, clock clock.Passi
 	if !outTerminal || !errTerminal {
 		return output, stdout, output.writer
 	}
-	output.program = tea.NewProgram(newProgressModel(), tea.WithOutput(stderr), tea.WithInput(nil), tea.WithoutSignalHandler())
-	output.writer = output
-	output.renderer.Go(func() error {
-		_, err := output.program.Run()
-		return err
-	})
+	output.start(tea.NewProgram(newProgressModel(), tea.WithOutput(stderr), tea.WithInput(nil), tea.WithoutSignalHandler()))
 	output.program.Send(tea.RawMsg{Msg: ansi.ClearProgramStatusID(progressStatusID(""))})
 	return output, output, output
+}
+
+func (o *progressOutput) start(program *tea.Program) {
+	o.program, o.writer = program, o
+	o.renderer.Go(func() error {
+		_, err := program.Run()
+		return err
+	})
 }
 
 func terminalFile(stream any) (*os.File, bool) {
@@ -79,29 +82,41 @@ func (o *progressOutput) ready(app string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.statuses[app].State != tea.ProgramStateError {
-		o.show(app, fmt.Sprintf("ready in %.1f s", o.clock.Since(o.started[app]).Seconds()), tea.ProgramStateDone)
+		o.show(app, fmt.Sprintf("ready in %.1f s", o.clock.Since(o.started[app]).Seconds()), tea.ProgramStateDone, "")
 	}
 }
 
-func (o *progressOutput) failed(app, reason string) {
-	o.status(app, strings.TrimSuffix("failed: "+reason, ": "), tea.ProgramStateError)
+const failureLines = 10
+
+func (o *progressOutput) failed(app, reason, output string) {
+	lines := slices.DeleteFunc(strings.Split(output, "\n"), func(line string) bool { return strings.TrimSpace(line) == "" })
+	if !o.verbose {
+		lines = lines[max(0, len(lines)-failureLines):]
+	}
+	var detail string
+	for _, line := range lines {
+		detail += "\n  " + line
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.show(app, strings.TrimSuffix("failed: "+reason, ": "), tea.ProgramStateError, detail)
 }
 
 func (o *progressOutput) unrecorded(app string, cause error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.statuses[app].State != tea.ProgramStateError {
-		o.show(app, fmt.Sprintf("serves this save, but a restart loses it: %v", cause), tea.ProgramStateError)
+		o.show(app, fmt.Sprintf("serves this save, but a restart loses it: %v", cause), tea.ProgramStateError, "")
 	}
 }
 
 func (o *progressOutput) status(name, message string, state tea.ProgramState) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.show(name, message, state)
+	o.show(name, message, state, "")
 }
 
-func (o *progressOutput) show(name, message string, state tea.ProgramState) {
+func (o *progressOutput) show(name, message string, state tea.ProgramState, detail string) {
 	previous, shown := o.statuses[name]
 	if shown && previous.Message == message && previous.State == state {
 		return
@@ -111,7 +126,7 @@ func (o *progressOutput) show(name, message string, state tea.ProgramState) {
 	}
 	status := newProgressStatus(name, message, state)
 	o.statuses[name] = status
-	o.publish(status, ansi.SetProgramStatus(status), name, message)
+	o.publish(status, ansi.SetProgramStatus(status), name, message, detail)
 }
 
 // problem shows err on the named row, or removes the row when err is nil. A task that never failed stays silent;
@@ -130,7 +145,7 @@ func (o *progressOutput) problem(name string, err error) {
 		return
 	}
 	delete(o.statuses, name)
-	o.publish(progressRemove(name), ansi.ClearProgramStatusID(progressStatusID(name)), name, "ok")
+	o.publish(progressRemove(name), ansi.ClearProgramStatusID(progressStatusID(name)), name, "ok", "")
 }
 
 func (o *progressOutput) findings(app string, findings []typegen.Finding) {
@@ -149,16 +164,20 @@ func (o *progressOutput) findings(app string, findings []typegen.Finding) {
 	}
 }
 
-// publish sends a row change and an OSC report on a terminal, or prints one line of plain output.
-func (o *progressOutput) publish(change tea.Msg, report, name, message string) {
+// publish sends a row change and an OSC report on a terminal, or prints a plain line, and prints any detail under it.
+func (o *progressOutput) publish(change tea.Msg, report, name, message, detail string) {
+	line := strings.TrimSpace(name+" "+message) + detail
 	if o.program == nil {
 		if message != "" {
-			_, _ = fmt.Fprintln(o.writer, strings.TrimSpace(name+" "+message))
+			_, _ = fmt.Fprintln(o.writer, line)
 		}
 		return
 	}
 	o.program.Send(change)
 	o.program.Send(tea.RawMsg{Msg: report})
+	if detail != "" {
+		_, _ = fmt.Fprintln(o.writer, line)
+	}
 }
 
 func progressStatusID(title string) string {
@@ -219,7 +238,7 @@ func (o *progressOutput) finish(err error, message string) error {
 			o.program.Send(progressPreview(""))
 		}
 		o.program.Send(tea.RawMsg{Msg: ansi.ClearProgramStatusID(progressItemsID)})
-		o.publish(progressFinished(status), ansi.SetProgramStatus(status), "", message)
+		o.publish(progressFinished(status), ansi.SetProgramStatus(status), "", message, "")
 		o.program.Quit()
 		o.mu.Unlock()
 	}

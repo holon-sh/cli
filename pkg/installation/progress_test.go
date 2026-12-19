@@ -26,13 +26,7 @@ func TestProgressTransitions(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var stream bytes.Buffer
-			output, _, _ := newProgressOutput(io.Discard, &stream, false, clock.RealClock{})
-			output.program = tea.NewProgram(newProgressModel(), tea.WithOutput(&stream), tea.WithInput(nil),
-				tea.WithoutSignalHandler(), tea.WithEnvironment([]string{"TERM=xterm-256color"}), tea.WithWindowSize(120, 40))
-			output.renderer.Go(func() error {
-				_, err := output.program.Run()
-				return err
-			})
+			output := terminalOutput(&stream)
 			for range 2 {
 				output.working("alpha")
 				output.problem("editor imports", errors.New("write failed"))
@@ -44,10 +38,10 @@ func TestProgressTransitions(t *testing.T) {
 			if err := output.finish(tc.err, "Finished"); err != nil {
 				t.Fatal(err)
 			}
-			visible := strings.Join(strings.Fields(ansi.Strip(stream.String())), " ")
+			shown := visible(&stream)
 			for _, want := range []string{"alpha not updated", "remote deployment update failed", tc.message} {
-				if !strings.Contains(visible, want) {
-					t.Fatalf("final terminal status = %q, missing %q", visible, want)
+				if !strings.Contains(shown, want) {
+					t.Fatalf("final terminal status = %q, missing %q", shown, want)
 				}
 			}
 
@@ -68,6 +62,30 @@ func TestProgressTransitions(t *testing.T) {
 				t.Fatalf("OSC reports = %q, want %q", reports, want.String())
 			}
 		})
+	}
+}
+
+func terminalOutput(stream *bytes.Buffer) *progressOutput {
+	output, _, _ := newProgressOutput(io.Discard, stream, false, clock.RealClock{})
+	output.start(tea.NewProgram(newProgressModel(), tea.WithOutput(stream), tea.WithInput(nil),
+		tea.WithoutSignalHandler(), tea.WithEnvironment([]string{"TERM=xterm-256color"}), tea.WithWindowSize(120, 40)))
+	return output
+}
+
+func visible(stream *bytes.Buffer) string {
+	return strings.Join(strings.Fields(ansi.Strip(stream.String())), " ")
+}
+
+func TestATerminalPrintsAFailedBuildsOutputUnderItsName(t *testing.T) {
+	var stream bytes.Buffer
+	output := terminalOutput(&stream)
+	output.working("alpha")
+	output.failed("alpha", "the install or build failed: exit status 2", "> tsc --noEmit\n\nserver.ts(3,7): error TS2322\n")
+	if err := output.finish(errUnstarted, ""); err != nil {
+		t.Fatal(err)
+	}
+	if want := "alpha failed: the install or build failed: exit status 2 > tsc --noEmit server.ts(3,7): error TS2322"; !strings.Contains(visible(&stream), want) {
+		t.Fatalf("terminal output = %q, missing %q", visible(&stream), want)
 	}
 }
 
