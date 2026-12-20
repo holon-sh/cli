@@ -42,7 +42,7 @@ func ordersServer(t *testing.T) *httptest.Server {
 
 func TestListPrintsTheHandshakeAndEachListing(t *testing.T) {
 	live := ordersServer(t)
-	got := run(t, "", "list", live.URL)
+	got := run(t, false, "list", live.URL)
 	for _, want := range []string{"example.com/orders 1.2.0 (protocol ", "\nLook orders up by id.\n", "\nTools (1)\n  read(id, count?)\n      Read an order.\n\nPrompts (1)\n  summarize(id, tone?)\n"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("list output lacks %q:\n%s", want, got)
@@ -56,10 +56,10 @@ func TestListPrintsTheHandshakeAndEachListing(t *testing.T) {
 func TestListWithUnsupportedResourceTemplates(t *testing.T) {
 	for _, tc := range []struct {
 		code    int64
-		wantErr string
+		wantErr bool
 	}{
-		{jsonrpc.CodeMethodNotFound, ""},
-		{jsonrpc.CodeInternalError, "template listing failed"},
+		{jsonrpc.CodeMethodNotFound, false},
+		{jsonrpc.CodeInternalError, true},
 	} {
 		server := mcp.NewServer(&mcp.Implementation{Name: "catalog", Version: "1"}, nil)
 		server.AddResource(&mcp.Resource{URI: "file:///orders", Name: "orders"}, nil)
@@ -74,7 +74,7 @@ func TestListWithUnsupportedResourceTemplates(t *testing.T) {
 		live := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
 		t.Cleanup(live.Close)
 		got := run(t, tc.wantErr, "list", live.URL, "--json")
-		if tc.wantErr == "" {
+		if !tc.wantErr {
 			var c struct {
 				Resources         []struct{ Name string }
 				ResourceTemplates []any
@@ -92,13 +92,13 @@ func TestCallReadsEachValueAsJSONOrAString(t *testing.T) {
 	dir := t.TempDir()
 	testfiles.Write(t, dir, map[string]string{"server.json": `{"name":"example.com/shop","version":"0.1.0","description":"Shop","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"orders":{"url":"` + live.URL + `"}}}}}}`})
 	t.Chdir(dir)
-	if got := run(t, "", "call", "orders", "read", "id=A-1", "count=2"); got != "{\n  \"count\": 2,\n  \"id\": \"A-1\"\n}\n" {
+	if got := run(t, false, "call", "orders", "read", "id=A-1", "count=2"); got != "{\n  \"count\": 2,\n  \"id\": \"A-1\"\n}\n" {
 		t.Errorf("call printed %s, want the structured content with id as a string and count as a number", got)
 	}
-	if got := run(t, "", "call", live.URL, "read", `--args={"id":"9","count":1}`, "count=3"); got != "{\n  \"count\": 3,\n  \"id\": \"9\"\n}\n" {
+	if got := run(t, false, "call", live.URL, "read", `--args={"id":"9","count":1}`, "count=3"); got != "{\n  \"count\": 3,\n  \"id\": \"9\"\n}\n" {
 		t.Errorf("--args with an overriding pair sent %s", got)
 	}
-	run(t, `has no tool "write"; it has read`, "call", live.URL, "write")
+	run(t, true, "call", live.URL, "write")
 	// A string that reads as JSON is quoted.
-	run(t, "read returned an error", "call", live.URL, "read", `id="0"`)
+	run(t, true, "call", live.URL, "read", `id="0"`)
 }

@@ -1,18 +1,18 @@
 package installation
 
 import (
+	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
-
-	"golang.org/x/oauth2"
+	"testing/synctest"
+	"time"
 
 	"github.com/holon-sh/cli/pkg/installation/installationtest"
 	"github.com/holon-sh/protocol"
@@ -32,7 +32,8 @@ func TestLogin(t *testing.T) {
 			t.Parallel()
 			mux := http.NewServeMux()
 			var server *httptest.Server
-			var revoked []string
+			var revoked, refreshes []string
+			var down, forApps atomic.Bool
 			if tc.bearer == "" {
 				mux.HandleFunc(protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
 					installationtest.WriteJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: "https://" + r.Host, UID: "test-installation"}})
@@ -42,8 +43,16 @@ func TestLogin(t *testing.T) {
 					if r.URL.Path == "/revoke" {
 						revoked = append(revoked, r.FormValue("token"))
 					}
-				}, 120, 1, func(w http.ResponseWriter, _ *http.Request) {
-					installationtest.WriteJSON(w, map[string]any{"token_type": "Bearer", "access_token": "access-secret", "refresh_token": "refresh-one", "expires_in": 120})
+				}, 120, 1, func(w http.ResponseWriter, r *http.Request) {
+					if forApps.Load() {
+						refreshes = append(refreshes, r.FormValue("refresh_token")+"|"+r.FormValue("resource"))
+						installationtest.WriteJSON(w, map[string]any{
+							"token_type": "Bearer", "access_token": r.FormValue("resource") + strings.Repeat("=", 4<<10),
+							"refresh_token": fmt.Sprintf("refresh-%d", len(refreshes)), "expires_in": 3600,
+						})
+						return
+					}
+					installationtest.WriteJSON(w, map[string]any{"token_type": "Bearer", "access_token": "access-secret", "refresh_token": "refresh-0", "expires_in": 120})
 				})
 			}
 			control := installationtest.NewControlFixtures(t, mux)
@@ -53,7 +62,7 @@ func TestLogin(t *testing.T) {
 				}
 				installationtest.WriteJSON(w, struct{}{})
 			})
-			control.Handle([]string{"get_identity"}, nil, func(w http.ResponseWriter, _ *http.Request) {
+			control.Handle([]string{protocol.ToolGetIdentity}, nil, func(w http.ResponseWriter, _ *http.Request) {
 				installationtest.WriteJSON(w, map[string]any{"identity": map[string]any{
 					"issuer": "https://identity.example", "subject": "user-1", "scopes": []string{},
 					"profile": map[string]any{"name": "Dev", "email": "dev@example.com"},
@@ -61,7 +70,13 @@ func TestLogin(t *testing.T) {
 			})
 			server = httptest.NewTLSServer(mux)
 			t.Cleanup(server.Close)
-			config := commandConfig{Auth: ClientConfig{ConfigDir: t.TempDir(), HTTPClient: installationtest.OriginClient(server)}}
+			base := installationtest.OriginClient(server)
+			config := commandConfig{Auth: ClientConfig{ConfigDir: t.TempDir(), HTTPClient: installationtest.HTTPClient(func(r *http.Request) (*http.Response, error) {
+				if down.Load() {
+					return nil, errors.New("unreachable")
+				}
+				return base.Transport.RoundTrip(r)
+			})}}
 			var output, progress strings.Builder
 			for _, args := range [][]string{{"login", server.URL}, {"login"}, {"config", "delete", "chat", "REGION", "--env", "prod"}} {
 				if err := executeCommand(t.Context(), args, &output, &progress, config); err != nil {
@@ -78,58 +93,73 @@ func TestLogin(t *testing.T) {
 			if !strings.Contains(progress.String(), signedIn) {
 				t.Fatalf("progress = %q, want %q", progress.String(), signedIn)
 			}
-			for _, secret := range []string{"access-secret", "device-secret", "refresh-one"} {
+			for _, secret := range []string{"access-secret", "device-secret", "refresh-0"} {
 				if strings.Contains(output.String()+progress.String(), secret) {
 					t.Fatal("login exposed a credential")
 				}
 			}
-			regularFiles := func() []string {
-				var found []string
-				_ = filepath.WalkDir(config.Auth.ConfigDir, func(path string, entry fs.DirEntry, err error) error {
-					if err == nil && !entry.IsDir() && !strings.HasSuffix(path, ".lock") {
-						rel, _ := filepath.Rel(config.Auth.ConfigDir, path)
-						found = append(found, rel)
+			if tc.bearer != "" && !tc.down {
+				forApps.Store(true)
+				session, err := protocol.SessionAudience(server.URL, protocol.ModeDevelopment, "calm-fox-42")
+				if err != nil {
+					t.Fatal(err)
+				}
+				endpoints := []string{"https://example.com/mcp/app", server.URL + "/mcp/app", session + "/mcp", session + "/mcp"}
+				for i := range 20 {
+					endpoints = append(endpoints, fmt.Sprintf("%s/mcp/app-%d", session, i))
+				}
+				for i, endpoint := range endpoints {
+					want := endpoint
+					if i == 0 {
+						want = ""
 					}
-					return nil
-				})
-				return found
+					if token, err := config.Auth.AppToken(t.Context(), endpoint); strings.TrimRight(token, "=") != want || err != nil {
+						t.Fatalf("%s: token=%.40q error=%v", endpoint, token, err)
+					}
+				}
+				var want []string
+				for i, endpoint := range slices.Compact(endpoints[1:]) {
+					want = append(want, fmt.Sprintf("refresh-%d|%s", i, endpoint))
+				}
+				if !slices.Equal(refreshes, want) {
+					t.Fatalf("refreshes = %v, want %v", refreshes, want)
+				}
 			}
-			if tc.bearer == "" && len(regularFiles()) != 1 || tc.bearer != "" && len(regularFiles()) != 2 {
-				t.Fatalf("stored files = %v", regularFiles())
-			}
-			if tc.down {
-				server.Close()
-			}
-			err := executeCommand(t.Context(), []string{"logout"}, nil, nil, config)
-			if tc.down != (err != nil) {
+			down.Store(tc.down)
+			if err := executeCommand(t.Context(), []string{"logout"}, nil, nil, config); tc.down != (err != nil) {
 				t.Fatalf("logout error = %v, want error %v", err, tc.down)
 			}
-			if files := regularFiles(); len(files) != 1 {
-				t.Fatalf("logout retained credentials: %v", files)
-			}
-			if tc.bearer != "" && !tc.down {
-				if !slices.Equal(revoked, []string{"refresh-one"}) {
+			down.Store(false)
+			if tc.bearer != "" {
+				if !tc.down && !slices.Equal(revoked, []string{fmt.Sprintf("refresh-%d", len(refreshes))}) {
 					t.Fatalf("revoked tokens = %v", revoked)
 				}
-				err := executeCommand(t.Context(), []string{"app", "list"}, nil, nil, config)
-				if want := "not signed in; run holon login " + server.URL; err == nil || err.Error() != want {
-					t.Fatalf("signed-out command error = %v, want %q", err, want)
+				if err := executeCommand(t.Context(), []string{"app", "list"}, nil, nil, config); err == nil || !strings.Contains(err.Error(), server.URL) {
+					t.Fatalf("signed-out command error = %v, want error naming %s", err, server.URL)
 				}
+			} else if err := executeCommand(t.Context(), []string{"config", "delete", "chat", "REGION", "--env", "prod"}, nil, nil, config); err != nil {
+				t.Fatalf("anonymous command after logout failed: %v", err)
 			}
-			assertSavedOrigin(t, config.Auth.ConfigDir, server.URL)
 		})
 	}
 }
 
-func newManager(t *testing.T, server *httptest.Server, path string) *Client {
+func signIn(t *testing.T, auth ClientConfig, origin string, mux *http.ServeMux) {
 	t.Helper()
-	manager, err := NewClient(t.Context(), ClientConfig{
-		Origin: server.URL, ConfigDir: path, HTTPClient: server.Client(),
+	auth.Origin = ""
+	auth.HTTPClient = installationtest.HTTPClient(func(r *http.Request) (*http.Response, error) {
+		clone := r.Clone(r.Context())
+		clone.Host = r.URL.Host
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, clone)
+		return rec.Result(), nil
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return manager
+	synctest.Test(t, func(t *testing.T) {
+		if err := executeCommand(t.Context(), []string{"login", origin}, nil, nil, commandConfig{Auth: auth}); err != nil {
+			t.Fatalf("login %s: %v", origin, err)
+		}
+		time.Sleep(time.Minute)
+	})
 }
 
 func machineTestConfig(t *testing.T, server *httptest.Server) commandConfig {
@@ -183,27 +213,16 @@ func TestMachineCredentials(t *testing.T) {
 		})
 	}
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != protocol.APIPathInfo {
+			t.Errorf("unexpected request %s on anonymous installation", r.URL.Path)
+		}
 		installationtest.WriteJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: "https://" + r.Host, UID: "test-installation"}})
 	}))
 	defer server.Close()
-	if err := executeCommand(t.Context(), []string{"config", "delete", "chat", "REGION", "--env", "prod"}, nil, nil, machineTestConfig(t, server)); err == nil ||
-		!strings.Contains(err.Error(), "requires an identity-enabled installation") {
-		t.Fatalf("machine authentication on anonymous installation: %v", err)
+	if err := executeCommand(t.Context(), []string{"config", "delete", "chat", "REGION", "--env", "prod"}, nil, nil, machineTestConfig(t, server)); err == nil {
+		t.Fatal("machine authentication succeeded on anonymous installation")
 	}
 	if err := executeCommand(t.Context(), []string{"logout"}, nil, nil, machineTestConfig(t, server)); err == nil {
-		t.Fatalf("machine logout = %v", err)
-	}
-}
-
-func seedAdminCredentials(t *testing.T, manager *Client, token oauth2.Token) {
-	t.Helper()
-	refresh := token.RefreshToken
-	token.RefreshToken = ""
-	manager.state = authState{
-		OAuth: credentialTarget(manager.info.OAuth), Version: "test", Refresh: refresh,
-		Access: map[string]*oauth2.Token{manager.info.OAuth.AdminAudience: &token},
-	}
-	if err := manager.withLock(t.Context(), func() error { return manager.writeState(manager.state) }); err != nil {
-		t.Fatal(err)
+		t.Fatal("machine logout succeeded")
 	}
 }

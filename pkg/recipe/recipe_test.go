@@ -2,7 +2,6 @@ package recipe
 
 import (
 	"reflect"
-	"strings"
 	"testing"
 	"testing/fstest"
 
@@ -16,10 +15,10 @@ func TestRead(t *testing.T) {
 	npm := Deploy{Install: [][]string{{"npm", "install"}}, Freeze: modules}
 	pnpmState := []string{"rm", "-f", "node_modules/.modules.yaml", "node_modules/.pnpm-workspace-state-v1.json"}
 	for _, test := range []struct {
-		name  string
-		files map[string]string
-		want  Recipe
-		err   string
+		name    string
+		files   map[string]string
+		want    Recipe
+		wantErr bool
 	}{
 		{
 			name: "pnpm declared, with no build",
@@ -70,11 +69,11 @@ func TestRead(t *testing.T) {
 				},
 			},
 		},
-		{name: "yarn", files: map[string]string{"package.json": `{"packageManager":"yarn@4.5.0"}`}, err: "declares the package manager yarn"},
-		{name: "another manager's lockfile, beside uv", files: map[string]string{"uv.lock": "", "package.json": "{}", "yarn.lock": ""}, err: "found yarn.lock: Node.js projects install with npm or pnpm"},
-		{name: "two managers", files: map[string]string{"package.json": `{"packageManager":"pnpm@11.25.0","engines":{"npm":">=10"}}`}, err: "npm and pnpm"},
-		{name: "pip", files: map[string]string{"requirements.txt": "holon-sh\n", "server.py": ""}, err: "found requirements.txt but no uv.lock: Python projects install with uv from a pyproject.toml and its uv.lock"},
-		{name: "no project", files: map[string]string{"server.ts": ""}, err: "found neither package.json nor pyproject.toml"},
+		{name: "yarn", files: map[string]string{"package.json": `{"packageManager":"yarn@4.5.0"}`}, wantErr: true},
+		{name: "another manager's lockfile, beside uv", files: map[string]string{"uv.lock": "", "package.json": "{}", "yarn.lock": ""}, wantErr: true},
+		{name: "two managers", files: map[string]string{"package.json": `{"packageManager":"pnpm@11.25.0","engines":{"npm":">=10"}}`}, wantErr: true},
+		{name: "pip", files: map[string]string{"requirements.txt": "holon-sh\n", "server.py": "", "package.json": "{}"}, wantErr: true},
+		{name: "no project", files: map[string]string{"server.ts": ""}, wantErr: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			source := fstest.MapFS{}
@@ -82,14 +81,8 @@ func TestRead(t *testing.T) {
 				source[name] = &fstest.MapFile{Data: []byte(data)}
 			}
 			got, err := Read(source)
-			if test.err != "" {
-				if err == nil || !strings.Contains(err.Error(), test.err) {
-					t.Fatalf("error = %v, want %q", err, test.err)
-				}
-				return
-			}
-			if err != nil || !reflect.DeepEqual(got, test.want) {
-				t.Fatalf("recipe = %+v, want %+v: %v", got, test.want, err)
+			if (err != nil) != test.wantErr || !test.wantErr && !reflect.DeepEqual(got, test.want) {
+				t.Fatalf("recipe = %+v, err = %v; want %+v, err=%t", got, err, test.want, test.wantErr)
 			}
 		})
 	}

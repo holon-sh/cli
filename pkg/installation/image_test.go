@@ -1,6 +1,8 @@
 package installation
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -121,5 +123,18 @@ func (r *imageRegistry) addIndex(repository string, config ocispec.ImageConfig) 
 	return r.add(repository, "manifests", ocispec.MediaTypeImageIndex, ocispec.Index{
 		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageIndex,
 		Manifests: []ocispec.Descriptor{r.addImage(repository, config)},
+	})
+}
+
+func (r *imageRegistry) fetch(repository string) content.Fetcher {
+	return content.FetcherFunc(func(_ context.Context, target ocispec.Descriptor) (io.ReadCloser, error) {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		for _, kind := range []string{"manifests", "blobs"} {
+			if item, ok := r.items[repository+"/"+kind+"/"+target.Digest.String()]; ok {
+				return io.NopCloser(bytes.NewReader(item.data)), nil
+			}
+		}
+		return nil, io.EOF
 	})
 }

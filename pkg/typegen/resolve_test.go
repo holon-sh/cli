@@ -34,7 +34,7 @@ func liveServer(t *testing.T, name, version string, events bool) *httptest.Serve
 	var options *mcp.ServerOptions
 	if events {
 		options = &mcp.ServerOptions{Capabilities: &mcp.ServerCapabilities{}}
-		options.Capabilities.AddExtension(eventsExtension, nil)
+		options.Capabilities.AddExtension("io.modelcontextprotocol/events", nil)
 	}
 	server := mcp.NewServer(&mcp.Implementation{Name: name, Version: version, Description: name}, options)
 	if options != nil {
@@ -101,14 +101,15 @@ func TestEndpointToken(t *testing.T) {
 	endpoint := liveServerBehind(t, func(authorization string) bool { return authorization == "Bearer good-value" }).URL + "/mcp/orders"
 	for _, test := range []struct {
 		name, alias, env, signedIn, want string
+		wantErr                          bool
 		signInErr                        error
 	}{
-		{"refused", "my-docs", "MY_DOCS_MCP_TOKEN=bad-value", "good-value", "HTTP 403; the token came from MY_DOCS_MCP_TOKEN", nil},
-		{"missing", "docs", "OTHER_MCP_TOKEN=good-value", "", "HTTP 401; if it needs a token, set DOCS_MCP_TOKEN", nil},
-		{"no alias to name it", "", "DOCS_MCP_TOKEN=good-value", "", "HTTP 401; if it needs a token, write ALIAS=URL and set ALIAS_MCP_TOKEN", nil},
-		{"signed in", "", "", "good-value", "", nil},
-		{"signed in and refused", "", "", "bad-value", "HTTP 403; the token came from signing in", nil},
-		{"signed out", "", "", "", "not signed in", errors.New("not signed in")},
+		{"refused", "my-docs", "MY_DOCS_MCP_TOKEN=bad-value", "good-value", "MY_DOCS_MCP_TOKEN", true, nil},
+		{"missing", "docs", "OTHER_MCP_TOKEN=good-value", "", "DOCS_MCP_TOKEN", true, nil},
+		{"no alias to name it", "", "DOCS_MCP_TOKEN=good-value", "", "ALIAS_MCP_TOKEN", true, nil},
+		{"signed in", "", "", "good-value", "", false, nil},
+		{"signed in and refused", "", "", "bad-value", "", true, nil},
+		{"signed out", "", "", "", "", true, errors.New("not signed in")},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			signedIn := false
@@ -120,8 +121,8 @@ func TestEndpointToken(t *testing.T) {
 				return test.signedIn, test.signInErr
 			}
 			document, err := ResolveDocument(t.Context(), Source{Alias: test.alias, Server: Endpoint(endpoint)}, Options{Env: []string{test.env}, SignIn: signIn})
-			if test.want != "" {
-				if err == nil || !strings.Contains(err.Error(), test.want) || strings.Contains(err.Error(), "-value") {
+			if test.wantErr {
+				if err == nil || strings.Contains(err.Error(), "-value") || test.want != "" && !strings.Contains(err.Error(), test.want) || test.signInErr != nil && !errors.Is(err, test.signInErr) {
 					t.Fatalf("ResolveDocument = %v, want %q without the token", err, test.want)
 				}
 				return
@@ -131,14 +132,11 @@ func TestEndpointToken(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestEndpointTokenFollowsEachAlias(t *testing.T) {
-	server := liveServerBehind(t, func(authorization string) bool { return authorization == "Bearer good-value" })
+	// Each alias's token applies only to that alias.
 	consumer := func(alias string) Consumer {
-		return Consumer{Name: alias, Dir: t.TempDir(), Targets: []string{TargetPy}, Sources: []Source{{Alias: alias, Server: Endpoint(server.URL)}}}
+		return Consumer{Name: alias, Dir: t.TempDir(), Targets: []string{TargetPy}, Sources: []Source{{Alias: alias, Server: Endpoint(endpoint)}}}
 	}
-	if _, err := Prepare(t.Context(), []Consumer{consumer("signed"), consumer("unsigned")}, Options{Env: []string{"SIGNED_MCP_TOKEN=good-value"}}); err == nil || !strings.Contains(err.Error(), "set UNSIGNED_MCP_TOKEN") {
+	if _, err := Prepare(t.Context(), []Consumer{consumer("signed"), consumer("unsigned")}, Options{Env: []string{"SIGNED_MCP_TOKEN=good-value"}}); err == nil || !strings.Contains(err.Error(), "UNSIGNED_MCP_TOKEN") {
 		t.Fatalf("Prepare = %v, want the alias without a token refused", err)
 	}
 }

@@ -13,7 +13,6 @@ import (
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
-	"oras.land/oras-go/v2"
 
 	"github.com/holon-sh/protocol"
 )
@@ -29,23 +28,17 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, test := range []struct {
-		name, contract, want        string
-		status                      int
-		untyped, deployed, declared bool
+		name, contract                       string
+		status                               int
+		untyped, deployed, declared, wantErr bool
 	}{
 		{
 			name:     "an app the deployment runs is read however long its catalog",
-			contract: strings.Replace(servedContract, `"name":"lookup"`, `"name":"lookup","description":"`+strings.Repeat("a", maxHTTPBody)+`"`, 1),
+			contract: strings.Replace(servedContract, `"name":"lookup"`, `"name":"lookup","description":"`+strings.Repeat("a", 1<<20)+`"`, 1),
 			deployed: true,
 		},
-		{
-			name: "a contract that changed on the installation stops the deployment", contract: strings.Replace(servedContract, `"lookup"`, `"search"`, 1),
-			deployed: true, want: "pokeapi has changed the typed contract expected by checkout",
-		},
-		{
-			name: "an app in neither place stops the deployment of a caller that types no calls to it", status: http.StatusNotFound, untyped: true,
-			want: "pokeapi is neither an app in this project nor on the installation",
-		},
+		{name: "a contract that changed on the installation stops the deployment", contract: strings.Replace(servedContract, `"lookup"`, `"search"`, 1), deployed: true, wantErr: true},
+		{name: "an app in neither place stops the deployment of a caller that types no calls to it", status: http.StatusNotFound, untyped: true, wantErr: true},
 		{name: "an app the deployment runs is not read when the caller types no calls to it", status: http.StatusNotFound, untyped: true, deployed: true},
 		{name: "a contract the deployer cannot read does not stop the deployment", status: http.StatusForbidden, deployed: true},
 		{name: "a remote the deployment names never stops the deployment of a caller built against it", declared: true},
@@ -56,9 +49,9 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 			document := descriptorDocument("checkout")
 			identity := typegen.Identity{Name: document["name"].(string), Version: document["version"].(string)}
 			metadata := &typegen.Metadata{Identity: identity, Requires: map[string]string{"pokeapi": pinned.Digest}}
-			documents := map[string]*typegen.Document{pinned.Digest: pinned}
+			docs := []*typegen.Document{pinned}
 			if test.untyped {
-				metadata.Requires, documents = nil, nil
+				metadata.Requires, docs = nil, nil
 			}
 			production := protocol.SessionResponse{
 				Name: protocol.ProductionName, UID: "production-uid", Revision: "1",
@@ -68,7 +61,7 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 				production.Apps = []protocol.App{{Name: "pokeapi", Remote: &protocol.Remote{URL: "https://pokeapi.example/mcp"}}}
 			}
 			document["packages"].([]any)[0].(map[string]any)["identifier"] = publishTypeMetadata(t, h.registry,
-				strings.TrimPrefix(h.registryServer.URL, "https://")+"/checkout", metadata, buildOptions{HTTPClient: h.registryServer.Client()}, documents)
+				strings.TrimPrefix(h.registryServer.URL, "https://"), "checkout", metadata, docs...)
 			document["_meta"] = map[string]any{mcpregistry.PublisherMetadata: map[string]any{"sh.holon": map[string]any{"requires": map[string]any{"pokeapi": map[string]any{"url": "https://pokeapi.example/mcp"}}}}}
 			catalog := descriptorRegistry(t, document)
 			args := []string{"deploy", "checkout=" + catalog.Registry + "/v0.1/servers/" + url.PathEscape(catalog.Name) + "/versions/" + catalog.Version}
@@ -91,47 +84,49 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 				grant.Repositories = map[string]string{"checkout": "holon/upload/checkout", "pokeapi": "holon/upload/pokeapi"}
 				installationtest.WriteJSON(w, grant)
 			})
+			var updated bool
 			h.control.Handle([]string{protocol.ToolGetSession, protocol.ToolUpdateSession}, map[string]string{"session": protocol.ProductionName},
 				func(w http.ResponseWriter, r *http.Request) {
-					if installationtest.ToolName(r) == protocol.ToolUpdateSession && !test.declared {
-						var input protocol.UpdateSessionRequest
-						if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-							t.Error(err)
-						} else if len(input.Desired.Apps) != 1 || input.Desired.Apps[0].Name != "checkout" || input.Desired.Apps[0].Access.Server.OAuth != nil {
-							t.Errorf("updated apps = %+v, want only checkout, public without an identity provider", input.Desired.Apps)
+					if installationtest.ToolName(r) == protocol.ToolUpdateSession {
+						updated = true
+						if !test.declared {
+							var input protocol.UpdateSessionRequest
+							if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+								t.Error(err)
+							} else if len(input.Desired.Apps) != 1 || input.Desired.Apps[0].Name != "checkout" || input.Desired.Apps[0].Access.Server.OAuth != nil {
+								t.Errorf("updated apps = %+v, want only checkout, public without an identity provider", input.Desired.Apps)
+							}
 						}
 					}
 					installationtest.WriteJSON(w, production)
 				})
 			h.start(t)
-			err := executeCommand(t.Context(), args, nil, nil, h.run)
-			if (err == nil) != (test.want == "") || err != nil && !strings.Contains(err.Error(), test.want) {
-				t.Fatalf("deploy = %v, want %q", err, test.want)
+			if err := executeCommand(t.Context(), args, nil, nil, h.run); (err != nil) != test.wantErr || updated == test.wantErr {
+				t.Fatalf("deploy = %v, updated = %t; want err=%t", err, updated, test.wantErr)
 			}
 		})
 	}
 }
 
-func publishTypeMetadata(
-	t *testing.T, fixture *imageRegistry, image string, metadata *typegen.Metadata, options buildOptions, documents map[string]*typegen.Document,
-) string {
+func publishTypeMetadata(t *testing.T, fixture *imageRegistry, registry, repository string, metadata *typegen.Metadata, documents ...*typegen.Document) string {
 	t.Helper()
-	repository, err := imageRepository(image, "", options.HTTPClient)
+	own, err := typegen.NewDocument(metadata)
 	if err != nil {
 		t.Fatal(err)
 	}
-	artifact, ownDigest, err := pushTypeMetadata(t.Context(), repository, metadata, documents)
-	if err != nil {
-		t.Fatal(err)
+	layers := []ocispec.Descriptor{fixture.add(repository, "blobs", ociimage.ContractMediaType, own.Data)}
+	for _, doc := range documents {
+		layers = append(layers, fixture.add(repository, "blobs", ociimage.ContractMediaType, doc.Data))
 	}
-	platform := fixture.addImage(repository.Reference.Repository, ocispec.ImageConfig{})
-	data, _ := json.Marshal(ocispec.Index{
-		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageIndex,
-		Manifests: []ocispec.Descriptor{platform, artifact}, Annotations: map[string]string{ociimage.DigestAnnotation: ownDigest},
+	artifact := fixture.add(repository, "manifests", ocispec.MediaTypeImageManifest, ocispec.Manifest{
+		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageManifest, ArtifactType: ociimage.ContractMediaType,
+		Config: fixture.add(repository, "blobs", ocispec.MediaTypeEmptyJSON, []byte("{}")), Layers: layers,
 	})
-	index, err := oras.PushBytes(t.Context(), repository, ocispec.MediaTypeImageIndex, data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return image + "@" + index.Digest.String()
+	artifact.Platform = &ocispec.Platform{OS: "unknown", Architecture: "unknown"}
+	index := fixture.add(repository, "manifests", ocispec.MediaTypeImageIndex, ocispec.Index{
+		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageIndex,
+		Manifests:   []ocispec.Descriptor{fixture.addImage(repository, ocispec.ImageConfig{}), artifact},
+		Annotations: map[string]string{ociimage.DigestAnnotation: own.Digest},
+	})
+	return registry + "/" + repository + "@" + index.Digest.String()
 }

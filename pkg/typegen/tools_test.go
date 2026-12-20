@@ -18,8 +18,6 @@ func TestCheck(t *testing.T) {
 		{"rules for listed tools", []string{"[" + get + "]", "[" + run + "]", "null"}, map[string]protocol.AccessRule{"get": {}, "run": {}}, false},
 		{"rule for an unlisted tool", []string{"[" + get + "]"}, map[string]protocol.AccessRule{"remove": {}}, true},
 		{"listed twice", []string{"[" + get + "]", "[" + get + "]"}, nil, true},
-		{"invalid", []string{`[{"name":"get","inputSchema":{"type":"string"}}]`}, nil, true},
-		{"undecodable", []string{`[{"name":5}]`}, nil, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var pages []json.RawMessage

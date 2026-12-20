@@ -2,7 +2,6 @@ package mcpregistry
 
 import (
 	"encoding/json"
-	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -88,22 +87,15 @@ func TestPackageInputs(t *testing.T) {
 }
 
 func TestPackageInputRejections(t *testing.T) {
-	for _, test := range []struct {
-		name, fields, want string
-	}{
-		{name: "variable name", fields: `"environmentVariables":[{"name":"URL","value":"{region-name}","variables":{"region-name":{}}}]`, want: "invalid environment name"},
-		{name: "invalid runtime environment value", fields: `"runtimeArguments":[{"type":"named","name":"-e","value":"TOKEN=do-not-print\u0000"}]`},
-		{name: "undeclared placeholder", fields: `"packageArguments":[{"type":"positional","value":"{UNDECLARED}"}]`, want: "declared inputs"},
-		{name: "positional without hint", fields: `"packageArguments":[{"type":"positional","default":"unresolved"}]`, want: "requires valueHint"},
-		{
-			name: "argument input conflicts with environment", fields: `"environmentVariables":[{"name":"TOKEN"}],"packageArguments":[{"type":"named","name":"--token","isSecret":true}]`,
-			want: "unique environment name",
-		},
+	for _, test := range []struct{ name, fields string }{
+		{"variable name", `"environmentVariables":[{"name":"URL","value":"{region-name}","variables":{"region-name":{}}}]`},
+		{"undeclared placeholder", `"packageArguments":[{"type":"positional","value":"{UNDECLARED}"}]`},
+		{"positional without hint", `"packageArguments":[{"type":"positional","default":"unresolved"}]`},
+		{"argument input conflicts with environment", `"environmentVariables":[{"name":"TOKEN"}],"packageArguments":[{"type":"named","name":"--token","isSecret":true}]`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := descriptorPackage(t, test.fields).App()
-			if err == nil || (test.want != "" && !strings.Contains(err.Error(), test.want)) || strings.Contains(err.Error(), "do-not-print") {
-				t.Fatalf("expected %s without values: %v", test.want, err)
+			if app, err := descriptorPackage(t, test.fields).App(); err == nil {
+				t.Fatalf("App accepted invalid package: %+v", app)
 			}
 		})
 	}

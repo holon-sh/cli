@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"reflect"
 	"strings"
@@ -28,7 +29,7 @@ func TestDetachedDevLifecycle(t *testing.T) {
 			name: "failed named session", flags: []string{"--session", "gentle-otter-482"}, seconds: 86400, wantError: "install hook failed",
 			stored: &protocol.AppAccess{Server: &protocol.AccessRule{}},
 		},
-		{name: "cancelled startup", seconds: 86400, wantError: "context canceled"},
+		{name: "cancelled startup", seconds: 86400},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newRunHarness(t)
@@ -87,6 +88,10 @@ func TestDetachedDevLifecycle(t *testing.T) {
 			var output bytes.Buffer
 			err := executeCommand(ctx, args, &output, nil, h.run)
 			switch {
+			case tc.name == "cancelled startup":
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("cancelled startup = %v", err)
+				}
 			case tc.wantError != "":
 				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
 					t.Fatalf("failed startup = %v", err)
@@ -112,7 +117,7 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					t.Fatalf("detached session = %v, output=%s", err, output.String())
 				}
 			}
-			if deleted.Load() != (tc.wantError != "" && tc.name != "failed named session") {
+			if deleted.Load() != (tc.name == "cancelled startup") {
 				t.Fatalf("session cleanup: deleted=%v, error=%v", deleted.Load(), err)
 			}
 		})

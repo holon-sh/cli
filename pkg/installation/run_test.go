@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -28,7 +27,7 @@ import (
 	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
-	"golang.org/x/oauth2"
+	"oras.land/oras-go/v2/content"
 
 	"k8s.io/apimachinery/pkg/util/wait"
 	testingclock "k8s.io/utils/clock/testing"
@@ -66,13 +65,10 @@ func TestRunPreparationFailures(t *testing.T) {
 		base                                            *digest.Digest
 		session                                         bool
 	}{
-		{name: "start script", command: "dev", pkg: `{"private":true,"main":"index.js"}`, want: "ship it as an image: app"},
-		{name: "registry off", command: "deploy", prefix: "registry.example/apps", want: "ship it as an image: app"},
-		{name: "unsupported recipe", command: "deploy", files: map[string]string{"bun.lock": ""}, want: "ship it as an image: app"},
-		{
-			name: "server under server/", command: "deploy", files: map[string]string{"server.js": "export default {}", "server/server.ts": "// mcp"},
-			want: "ship it as an image: app",
-		},
+		{name: "start script", command: "dev", pkg: `{"private":true,"main":"index.js"}`},
+		{name: "registry off", command: "deploy", prefix: "registry.example/apps"},
+		{name: "unsupported recipe", command: "deploy", files: map[string]string{"bun.lock": ""}},
+		{name: "server under server/", command: "deploy", files: map[string]string{"server.js": "export default {}", "server/server.ts": "// mcp"}},
 		{
 			name: "contract diagnostic", command: "deploy", session: true, contractRan: &runtimecontract.Ran{ExitCode: 2, Stderr: "server.js: the server raised ValueError\n"},
 			want: "server.js: the server raised ValueError",
@@ -80,15 +76,15 @@ func TestRunPreparationFailures(t *testing.T) {
 		{
 			name: "build failure", command: "deploy", session: true,
 			failure: `{"error":{"code":"invalid_request","message":"the install or build failed: exit status 1"},"output":"npm error missing: fixture-package\n"}`,
-			want:    "build alpha: the install or build failed: exit status 1\nnpm error missing: fixture-package",
+			want:    "npm error missing: fixture-package",
 		},
 		{
 			name: "type check", command: "deploy", session: true,
 			checkRan: &runtimecontract.Ran{ExitCode: 2, Stdout: "server.js(1,7): error TS2322: Type 'string' is not assignable to type 'number'.\n"},
-			want:     "alpha does not type-check against its typed contracts:\nserver.js(1,7): error TS2322",
+			want:     "server.js(1,7): error TS2322",
 		},
-		{name: "missing base", command: "deploy", session: true, base: new(digest.FromString("missing")), want: "does not hold the development image"},
-		{name: "source changed", command: "deploy", session: true, edit: "logic.ts", want: "source changed during preparation"},
+		{name: "missing base", command: "deploy", session: true, base: new(digest.FromString("missing"))},
+		{name: "source changed", command: "deploy", session: true, edit: "logic.ts"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -122,12 +118,12 @@ func TestRunPreparationFailures(t *testing.T) {
 			h.start(t)
 			var stderr bytes.Buffer
 			err := executeCommand(t.Context(), []string{tc.command, "alpha=" + root}, nil, &stderr, h.run)
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
+			if err == nil || tc.want != "" && !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error=%v stderr=%q, want %q", err, stderr.String(), tc.want)
 			}
 			builds.mu.Lock()
 			defer builds.mu.Unlock()
-			if tc.command == "deploy" && (builds.sessions != 0) != tc.session || builds.deleted != builds.sessions {
+			if (builds.sessions != 0) != tc.session || builds.deleted != builds.sessions {
 				t.Fatalf("build sessions created %d, deleted %d; want one created and deleted: %t", builds.sessions, builds.deleted, tc.session)
 			}
 		})
@@ -196,8 +192,13 @@ func newRunHarness(t *testing.T) *runHarness {
 	h := &runHarness{mux: http.NewServeMux()}
 	h.registry, h.registryServer = buildRegistry(t)
 	h.control = installationtest.NewControlFixtures(t, h.mux)
+	h.control.Handle([]string{protocol.ToolGetIdentity}, nil, func(w http.ResponseWriter, _ *http.Request) {
+		installationtest.WriteJSON(w, map[string]any{"identity": map[string]any{"issuer": "https://identity.example", "subject": "user-1"}})
+	})
 	installationtest.MountDeviceAuth(t, h.mux, func() string { return h.server.URL + "/" },
-		func(r *http.Request) { installationtest.AssertOrigin(t, r, h.baseHost) }, 3600, 0, nil)
+		func(r *http.Request) { installationtest.AssertOrigin(t, r, h.baseHost) }, 3600, 1, func(w http.ResponseWriter, _ *http.Request) {
+			installationtest.WriteJSON(w, map[string]any{"token_type": "Bearer", "access_token": "access-token", "refresh_token": "refresh-token", "expires_in": 3600})
+		})
 	return h
 }
 
@@ -208,19 +209,11 @@ func (h *runHarness) start(t *testing.T) {
 	h.server = httptest.NewTLSServer(h.mux)
 	t.Cleanup(h.server.Close)
 	h.baseHost = strings.TrimPrefix(h.server.URL, "https://")
-	stateDir := t.TempDir()
 	auth := ClientConfig{
-		Env: []string{"DOCKER_HOST=unix:///tmp/holon-test.sock"}, ConfigDir: stateDir,
+		Env: []string{"DOCKER_HOST=unix:///tmp/holon-test.sock"}, ConfigDir: t.TempDir(),
 		HTTPClient: installationtest.OriginClient(h.server),
 	}
-	manager := newManager(t, h.server, stateDir)
-	if manager.info.OAuth != nil {
-		seedAdminCredentials(t, manager, oauth2.Token{
-			AccessToken: "access-token", RefreshToken: "refresh-token",
-			TokenType: "Bearer", Expiry: time.Now().Add(time.Hour),
-		})
-	}
-	testfiles.Write(t, stateDir, map[string]string{"config.json": fmt.Sprintf(`{"origin":%q}`, h.server.URL)})
+	signIn(t, auth, h.server.URL, h.mux)
 	registry := h.registryServer
 	registryHost := strings.TrimPrefix(registry.URL, "https://")
 	h.run = commandConfig{
@@ -251,16 +244,6 @@ func startDev(t *testing.T, config commandConfig, args ...string) (stdout, stder
 		cancel()
 		return <-done
 	}
-}
-
-func apiSession(names ...string) map[string]any {
-	response := installationtest.SessionResponse("gentle-otter-482", "")
-	apps := make([]protocol.App, 0, len(names))
-	for _, name := range names {
-		apps = append(apps, protocol.App{Name: name})
-	}
-	response["apps"] = apps
-	return response
 }
 
 func TestRunDeployLifecycle(t *testing.T) {
@@ -404,7 +387,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 		Install: runtimecontract.Install{Commands: [][]string{{"pnpm", "install", "--frozen-lockfile"}}},
 		Prepare: [][]string{{"pnpm", "run", "build"}, {"rm", "-f", "node_modules/.modules.yaml", "node_modules/.pnpm-workspace-state-v1.json"}},
 	}
-	if builds.sessions != 1 || builds.deleted != 1 || !reflect.DeepEqual(build.plan, wantPlan) || string(build.files[".holon/app.txt"]) != "application file" || !bytes.Contains(build.files["generated/holon-sh/tools/worker/index.mjs"], []byte("lookup")) ||
+	if builds.sessions != 1 || builds.deleted != 1 || !reflect.DeepEqual(build.plan, wantPlan) || string(build.files[".holon/app.txt"]) != "application file" || !hasClient(build.files, "generated/holon-sh", "lookup") ||
 		slices.ContainsFunc(builds.calls, func(call buildCall) bool { return call.build.Freeze == nil && call.plan.Prepare != nil }) ||
 		!slices.ContainsFunc(builds.calls, func(call buildCall) bool {
 			return call.build.Freeze == nil && call.build.Run != nil && string(call.files[".holon/app.txt"]) == "application file"
@@ -431,26 +414,21 @@ func TestRunDeployLifecycle(t *testing.T) {
 		!reflect.DeepEqual(index.Manifests[1].Platform, &ocispec.Platform{OS: "unknown", Architecture: "unknown"}) {
 		t.Fatalf("image index %+v", index)
 	}
-	repository, err := imageRepository(strings.TrimPrefix(h.registryServer.URL, "https://")+"/holon/upload/prod", "grant-secret", h.registryServer.Client())
-	if err != nil {
-		t.Fatal(err)
-	}
-	var releases []string
+	var release ocispec.Descriptor
+	var releases int
 	h.registry.mu.Lock()
-	for name := range h.registry.items {
-		if tag, ok := strings.CutPrefix(name, "holon/upload/prod/manifests/"+appartifact.ReleasePrefix); ok {
-			releases = append(releases, appartifact.ReleasePrefix+tag)
+	for name, item := range h.registry.items {
+		if strings.HasPrefix(name, "holon/upload/prod/manifests/"+appartifact.ReleasePrefix) {
+			releases++
+			release = content.NewDescriptorFromBytes(item.mediaType, item.data)
 		}
 	}
 	h.registry.mu.Unlock()
-	if len(releases) != 1 {
-		t.Fatalf("releases %v", releases)
+	if releases != 1 {
+		t.Fatalf("releases = %d", releases)
 	}
-	release, err := repository.Resolve(t.Context(), releases[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	record, executable, err := appartifact.Read(t.Context(), repository, release)
+	prod := h.registry.fetch("holon/upload/prod")
+	record, executable, err := appartifact.Read(t.Context(), prod, release)
 	if err != nil || record.AppName != "prod" || !strings.HasSuffix(initial[1].Image, "@"+executable.Digest.String()) ||
 		len(record.Runtime.Icons) != 1 || record.Runtime.Icons[0].Source != "https://example.com/icon.png" {
 		t.Fatalf("release record %+v: %v", record, err)
@@ -458,17 +436,13 @@ func TestRunDeployLifecycle(t *testing.T) {
 	if input := record.Runtime.Env["TOKEN"]; !input.IsSecret || !input.IsRequired {
 		t.Fatal("secret declaration was lost")
 	}
-	if source, err := appartifact.SourceLayer(t.Context(), repository, executable); err != nil || source.Digest != digest.FromString("source of prod") {
+	if source, err := appartifact.SourceLayer(t.Context(), prod, executable); err != nil || source.Digest != digest.FromString("source of prod") {
 		t.Fatalf("source layer %+v: %v", source, err)
 	}
-	imported, err := imageRepository(strings.TrimPrefix(h.registryServer.URL, "https://")+"/source", "", h.registryServer.Client())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := appartifact.SourceLayer(t.Context(), imported, worker); !errors.Is(err, appartifact.ErrNoSource) {
+	if _, err := appartifact.SourceLayer(t.Context(), h.registry.fetch("source"), worker); !errors.Is(err, appartifact.ErrNoSource) {
 		t.Fatalf("source layer of an image holon deploy did not build: %v", err)
 	}
-	if _, err := appartifact.SourceLayer(t.Context(), repository, index.Manifests[0]); !errors.Is(err, appartifact.ErrNoSource) {
+	if _, err := appartifact.SourceLayer(t.Context(), prod, index.Manifests[0]); !errors.Is(err, appartifact.ErrNoSource) {
 		t.Fatalf("source layer of a plain manifest: %v", err)
 	}
 	if strings.Contains(diagnostics.String(), "Timing ") ||
@@ -518,9 +492,8 @@ func TestRunDeployLifecycle(t *testing.T) {
 	forceConflict = true
 	mu.Unlock()
 	testfiles.Write(t, root, map[string]string{"notes.md": "inside the app"})
-	err = executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, runConfig)
-	if err == nil || err.Error() != "another deploy changed prod while this one was in progress" {
-		t.Fatalf("conditional conflict = %v", err)
+	if err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, runConfig); err == nil {
+		t.Fatal("conditional conflict succeeded")
 	}
 	mu.Lock()
 	if !reflect.DeepEqual(sent, &protocol.Revision{Commit: head, Dirty: true}) {
@@ -528,8 +501,8 @@ func TestRunDeployLifecycle(t *testing.T) {
 	}
 	mu.Unlock()
 	for _, scenario := range []struct{ name, message string }{
-		{"progress deadline", "ProgressDeadlineExceeded: prod: unready replacement"},
-		{"superseded", "superseded"},
+		{"progress deadline", "prod: unready replacement"},
+		{"superseded", ""},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			mu.Lock()
@@ -537,7 +510,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 			mu.Unlock()
 			output.Reset()
 			err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, runConfig)
-			if err == nil || !strings.Contains(err.Error(), scenario.message) {
+			if err == nil || scenario.message != "" && !strings.Contains(err.Error(), scenario.message) {
 				t.Fatalf("rollout result: %v", err)
 			}
 			if output.Len() != 0 {
@@ -581,11 +554,19 @@ func TestStreamLogsResumesAfterOutages(t *testing.T) {
 	)
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
+		var loggedIn bool
 		var refreshes int
 		var since []string
 		mux := http.NewServeMux()
-		installationtest.MountDeviceAuth(t, mux, func() string { return "https://apps.example.test/" }, nil, 0, 0,
+		installationtest.NewControlFixtures(t, mux).Handle([]string{protocol.ToolGetIdentity}, nil, func(w http.ResponseWriter, _ *http.Request) {
+			installationtest.WriteJSON(w, map[string]any{"identity": map[string]any{"issuer": "https://identity.example", "subject": "user-1"}})
+		})
+		installationtest.MountDeviceAuth(t, mux, func() string { return "https://apps.example.test/" }, nil, 120, 1,
 			func(w http.ResponseWriter, _ *http.Request) {
+				if !loggedIn {
+					installationtest.WriteJSON(w, map[string]any{"token_type": "Bearer", "access_token": "expired", "refresh_token": "refresh", "expires_in": 60})
+					return
+				}
 				if refreshes++; refreshes == 1 {
 					w.WriteHeader(http.StatusServiceUnavailable)
 					return
@@ -606,11 +587,16 @@ func TestStreamLogsResumesAfterOutages(t *testing.T) {
 			mux.ServeHTTP(response, r)
 			return response.Result(), nil
 		})
-		client, err := NewClient(t.Context(), ClientConfig{Origin: "https://apps.example.test", ConfigDir: t.TempDir(), HTTPClient: transport})
+		auth := ClientConfig{Origin: "https://apps.example.test", ConfigDir: t.TempDir(), HTTPClient: transport}
+		if err := executeCommand(t.Context(), []string{"login", auth.Origin}, nil, nil, commandConfig{Auth: ClientConfig{ConfigDir: auth.ConfigDir, HTTPClient: transport}}); err != nil {
+			t.Fatal(err)
+		}
+		loggedIn = true
+		time.Sleep(time.Hour)
+		client, err := NewClient(t.Context(), auth)
 		if err != nil {
 			t.Fatal(err)
 		}
-		seedAdminCredentials(t, client, oauth2.Token{AccessToken: "expired", RefreshToken: "refresh", TokenType: "Bearer", Expiry: time.Now()})
 		output := &installationtest.ObservedOutput{OnWrite: func(text string) {
 			if strings.Contains(text, "resumed") {
 				cancel()

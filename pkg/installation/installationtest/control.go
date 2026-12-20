@@ -144,15 +144,6 @@ func AssertOrigin(t *testing.T, request *http.Request, expected string) {
 	}
 }
 
-func SessionResponse(resource, endpoint string) map[string]any {
-	return map[string]any{
-		"name":       resource,
-		"endpoints":  []protocol.SessionEndpoint{{Name: "alpha", URL: endpoint}},
-		"conditions": []map[string]any{{"type": "Ready", "status": "True", "reason": "Ready", "message": ""}},
-		"revision":   "1",
-	}
-}
-
 func MachineAuthServer(t *testing.T, tokenHandler http.HandlerFunc) *httptest.Server {
 	t.Helper()
 	var server *httptest.Server

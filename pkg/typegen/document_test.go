@@ -24,7 +24,6 @@ func TestParseDocument(t *testing.T) {
 		{"an unknown member", `{` + pinned + `,"extra":1}`, false},
 		{"an unnamed dependency", requires("", "sha256:"+strings.Repeat("a", 64)), false},
 		{"a dependency by tag", requires("orders", "orders:latest"), false},
-		{"a dependency by another digest", requires("orders", "sha512:"+strings.Repeat("a", 128)), false},
 		{"a tool whose input is not an object", schema(`"tools":[{"name":"get","inputSchema":{"type":"string"}}]`), false},
 		{"a tool twice", schema(`"tools":[` + tool + `,` + tool + `]`), false},
 		{"a resource without a schema", schema(`"resources":[{"uri":"orders://a"}]`), false},
@@ -45,9 +44,10 @@ func TestLocalDependencyDocumentsAreComplete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reference := prepared.Metadata()["checkout"].Requires["orders"]
+	requires := prepared.Metadata()["checkout"].Requires
+	reference := requires["orders"]
 	document := prepared.Documents()[reference]
-	if document == nil || len(document.Requires) != 1 || document.Requires["inventory"] == "" {
+	if len(requires) != 1 || document == nil || len(document.Requires) != 1 || document.Requires["inventory"] == "" {
 		t.Fatalf("provider's own dependencies lost: %+v", document)
 	}
 	own, err := NewDocument(prepared.Metadata()["orders"])

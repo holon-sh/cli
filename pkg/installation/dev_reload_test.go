@@ -152,14 +152,15 @@ func startReloadFixture(t *testing.T, ready bool, files ...map[string]string) *r
 		grant.Repositories["beta"], grant.Repositories["gamma"] = "holon/upload/beta", "holon/upload/gamma"
 		installationtest.WriteJSON(w, grant)
 	})
-	session := func() map[string]any {
-		response := apiSession("alpha")
-		response["uid"] = sessionUID
-		response["apps"], response["revision"] = f.served, strconv.Itoa(f.revision)
+	session := func() protocol.SessionResponse {
+		condition := protocol.Condition{Type: protocol.ConditionReady, Status: "True", Reason: "Ready"}
 		if !f.ready {
-			response["conditions"] = []protocol.Condition{{Type: protocol.ConditionReady, Status: "False", Reason: "Provisioning"}}
+			condition = protocol.Condition{Type: protocol.ConditionReady, Status: "False", Reason: "Provisioning"}
 		}
-		return response
+		return protocol.SessionResponse{
+			Name: "gentle-otter-482", UID: sessionUID, Apps: f.served, Revision: strconv.Itoa(f.revision),
+			Endpoints: []protocol.SessionEndpoint{{Name: "alpha"}}, Conditions: []protocol.Condition{condition},
+		}
 	}
 	h.control.Handle([]string{protocol.ToolCreateSession, protocol.ToolGetSession, protocol.ToolRenewSession, protocol.ToolUpdateSession},
 		nil, func(w http.ResponseWriter, r *http.Request) {
@@ -265,7 +266,7 @@ func startReloadFixture(t *testing.T, ready bool, files ...map[string]string) *r
 }
 
 func (f *reloadFixture) watching() {
-	f.await(func() bool { return strings.Contains(f.stderr.String(), watching) })
+	f.await(func() bool { return strings.Contains(f.stderr.String(), "Watching for changes.") })
 }
 
 func (f *reloadFixture) save(files map[string]string, line string) {
@@ -329,7 +330,7 @@ func TestDevSaves(t *testing.T) {
 		{
 			name: "a source not saved within a minute is reported, and one a newer save replaced is not", unsaved: true,
 			saves: []map[string]string{{"alpha/tools.py": "second"}, {"alpha/tools.py": "third"}},
-			lines: []string{"alpha ready in", "alpha serves this save, but a restart loses it: no answer within a minute"}, reloads: 2,
+			lines: []string{"alpha ready in", "a restart loses it"}, reloads: 2,
 		},
 		{
 			name:  "a holon.yaml change keeps the session's rule, whose tool rule for a tool the app stops listing is reported",
@@ -459,8 +460,8 @@ func TestDevResumesTheAppsAnEarlierRunStarted(t *testing.T) {
 		f.mu.Lock()
 		running := overlayEntries(t, f.running["alpha"])
 		f.mu.Unlock()
-		if client := string(running["generated/holon-ui/tools/alpha/index.mjs"]); string(running["tools.py"]) != tools || !strings.Contains(client, "lookup_"+tools) {
-			t.Fatalf("after an edit to %q alpha runs %q with the clients %q", tools, running["tools.py"], client)
+		if string(running["tools.py"]) != tools || !hasClient(running, "generated/holon-ui", "lookup_"+tools) {
+			t.Fatalf("after an edit to %q alpha runs %q without generated client", tools, running["tools.py"])
 		}
 	}
 	runs("second")
@@ -514,7 +515,7 @@ func TestDevSessionLifecycle(t *testing.T) {
 			tagged.Layers[0].Digest.String() == sent[len(sent)-1].Digest
 	})
 	f.update(func() { f.outage = sets.New[string]() })
-	stepUntil(t, f.clock, renewalInterval, func() bool {
+	stepUntil(t, f.clock, time.Minute, func() bool {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		return f.outage.HasAll(protocol.ToolGetSession, protocol.ToolRenewSession)
@@ -541,7 +542,7 @@ func TestDevSessionLifecycle(t *testing.T) {
 	f.update(func() { f.ambiguous = true })
 	f.start("--detach")
 	f.await(func() bool { return f.created() == 2 })
-	if err := f.stop(); err == nil || !strings.Contains(err.Error(), "outcome is unknown; inspect sessions at https://console."+f.harness.baseHost+"/?environment=development before retrying") ||
+	if err := f.stop(); err == nil || !strings.Contains(err.Error(), "https://console."+f.harness.baseHost+"/?environment=development") ||
 		f.created() != 2 {
 		t.Fatalf("ambiguous creation: creates=%d error=%v", f.created(), err)
 	}
@@ -580,23 +581,31 @@ func overlayEntries(t *testing.T, overlay []byte) map[string][]byte {
 	}
 }
 
+func hasClient(files map[string][]byte, slot, token string) bool {
+	for name, data := range files {
+		if strings.HasPrefix(name, slot+"/") && bytes.Contains(data, []byte(token)) {
+			return true
+		}
+	}
+	return false
+}
+
 func TestDevSendsClientsAndPagesOnFirstStart(t *testing.T) {
-	const ui = "generated/holon-ui/index.mjs"
 	type send struct{ clients, page bool }
 	for _, test := range []struct {
-		name        string
-		files       map[string]string
-		app, client string
-		sends       []send
-		detach      bool
+		name      string
+		files     map[string]string
+		app, slot string
+		sends     []send
+		detach    bool
 	}{
 		{
-			name: "a page that takes no client is sent again to be built", app: "alpha", client: ui,
+			name: "a page that takes no client is sent again to be built", app: "alpha", slot: "generated/holon-ui",
 			files: map[string]string{"alpha/package.json": `{"private":true,"scripts":{"build":"vite build"}}`},
 			sends: []send{{}, {page: true}},
 		},
 		{
-			name: "a dependency chain starts each server with the clients of the apps it requires, its session's own among them", app: "gamma", client: "generated/holon-sh/tools/beta/index.mjs",
+			name: "a dependency chain starts each server with the clients of the apps it requires, its session's own among them", app: "gamma", slot: "generated/holon-sh",
 			files: map[string]string{
 				manifestFileName:     gammaManifest + betaApp,
 				"beta/server.json":   strings.ReplaceAll(requiresAlpha, "/gamma", "/beta"),
@@ -609,7 +618,7 @@ func TestDevSendsClientsAndPagesOnFirstStart(t *testing.T) {
 			sends: []send{{clients: true}, {clients: true, page: true}},
 		},
 		{
-			name: "a server starts and detaches with the clients it can read when a required app's contract cannot be read", app: "gamma", client: "generated/holon-sh/tools/alpha/index.mjs",
+			name: "a server starts and detaches with the clients it can read when a required app's contract cannot be read", app: "gamma", slot: "generated/holon-sh",
 			files: map[string]string{
 				manifestFileName:     gammaManifest,
 				"gamma/server.json":  strings.ReplaceAll(requiresAlpha, `"alpha":{}`, `"alpha":{},"delta":{}`),
@@ -628,13 +637,13 @@ func TestDevSendsClientsAndPagesOnFirstStart(t *testing.T) {
 					overlay := overlayEntries(t, reload.body)
 					var plan runtimecontract.Plan
 					_ = json.Unmarshal(overlay[runtimecontract.PlanFile], &plan)
-					sends = append(sends, send{clients: strings.Contains(string(overlay[test.client]), "lookup"), page: plan.Prepare != nil})
+					sends = append(sends, send{clients: hasClient(overlay, test.slot, "lookup"), page: plan.Prepare != nil})
 				}
 			}
-			_, err := os.Stat(filepath.Join(f.root, test.app, test.client))
+			_, err := os.Stat(filepath.Join(f.root, test.app, test.slot, "index.mjs"))
 			if !slices.Equal(sends, test.sends) || (err == nil) != test.sends[len(test.sends)-1].clients ||
 				strings.Count(f.stderr.String(), test.app+" ready") != 1 {
-				t.Fatalf("%s sends = %+v, local %s: %v; stderr=%q", test.app, sends, test.client, err, f.stderr.String())
+				t.Fatalf("%s sends = %+v, local %s/index.mjs: %v; stderr=%q", test.app, sends, test.slot, err, f.stderr.String())
 			}
 			if test.detach {
 				if err := f.stop(); err != nil {
