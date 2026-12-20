@@ -29,8 +29,6 @@ import (
 	"github.com/swaggest/jsonschema-go"
 	"github.com/swaggest/refl"
 	"golang.org/x/sync/errgroup"
-	"golang.org/x/text/language"
-	"golang.org/x/text/message"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"oras.land/oras-go/v2"
@@ -468,7 +466,6 @@ func validateProject(data []byte) []string {
 	if !ok {
 		return []string{err.Error()}
 	}
-	printer := message.NewPrinter(language.English)
 	var problems []string
 	var describe func(*validator.ValidationError)
 	describe = func(e *validator.ValidationError) {
@@ -478,7 +475,7 @@ func validateProject(data []byte) []string {
 		if len(e.Causes) != 0 {
 			return
 		}
-		problem := e.ErrorKind.LocalizedString(printer)
+		problem := e.BasicOutput().Error.String()
 		if unknown, ok := e.ErrorKind.(*kind.AdditionalProperties); ok {
 			var allowed []string
 			if parent, err := compiler.Compile(e.SchemaURL); err == nil {

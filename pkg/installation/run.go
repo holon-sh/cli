@@ -89,7 +89,7 @@ func resolveManifestFile(arg string) (manifestSpec, error) {
 }
 
 func resolveManifest(ctx context.Context, options buildOptions, manifest manifestSpec, apps ...string) (manifestSpec, error) {
-	if _, err := options.manager.controlToken(ctx); err != nil {
+	if _, err := options.manager.bearerToken(ctx, ""); err != nil {
 		return manifestSpec{}, err
 	}
 	resolved, err := resolveManifestGraph(ctx, manifest, apps...)
@@ -511,7 +511,7 @@ func (m *Client) pages(ctx context.Context, session protocol.SessionResponse) ([
 	audience, err := m.sessionAudience(session.Name)
 	var token string
 	if err == nil {
-		token, err = m.controlToken(ctx)
+		token, err = m.bearerToken(ctx, "")
 	}
 	if err != nil {
 		return nil, err
@@ -546,7 +546,7 @@ func (m *Client) StreamLogs(ctx context.Context, input protocol.SessionLogsReque
 	}
 	for delay := time.Second; ; delay = min(2*delay, 30*time.Second) {
 		received := records.last
-		token, err := m.controlToken(ctx)
+		token, err := m.bearerToken(ctx, "")
 		if err == nil {
 			logPath := (&url.URL{Path: path.Join(protocol.APIPathSessions, input.Session, "logs"), RawQuery: query.Encode()}).String()
 			err = m.send(ctx, logPath, apiRequest{Host: ControlPlane(input.Session), Token: token, Stream: records}, nil)
@@ -617,7 +617,7 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 	current := baseline
 	desired.RequestID = cmp.Or(desired.RequestID, strings.ToLower(rand.Text()))
 	for range 3 {
-		token, err := manager.controlToken(ctx)
+		token, err := manager.bearerToken(ctx, "")
 		if err != nil {
 			return protocol.SessionResponse{}, err
 		}
