@@ -30,14 +30,12 @@ type Image struct {
 	History        []ocispec.History          `json:"history"`
 	Layers         []ocispec.Descriptor       `json:"-"`
 	Runtime        map[string]json.RawMessage `json:"-"`
-	appended       []ocispec.Descriptor
 	platform       *ocispec.Platform
 	layerMediaType string
 }
 
 func (image *Image) AppendLayer(layer ocispec.Descriptor, diffID digest.Digest, createdBy string) {
-	image.appended = append(image.appended, layer)
-	image.RootFS.DiffIDs = append(image.RootFS.DiffIDs, diffID)
+	image.Layers, image.RootFS.DiffIDs = append(image.Layers, layer), append(image.RootFS.DiffIDs, diffID)
 	if len(image.History) != 0 {
 		image.History = append(image.History, ocispec.History{CreatedBy: createdBy})
 	}
@@ -244,7 +242,7 @@ func edit(ctx context.Context, source content.Fetcher, destination oras.Target, 
 	}
 	configDescriptor.Digest, configDescriptor.Size, configDescriptor.Data, configDescriptor.URLs = newConfig.Digest, newConfig.Size, nil, nil
 	document["config"], _ = json.Marshal(configDescriptor)
-	document["layers"], _ = json.Marshal(append(image.Layers, image.appended...))
+	document["layers"], _ = json.Marshal(image.Layers)
 	prepared, _ := json.Marshal(document)
 	return oras.PushBytes(ctx, destination, mediaType, prepared)
 }
