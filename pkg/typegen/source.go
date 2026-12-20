@@ -229,32 +229,32 @@ func SourceEntry(root string) (string, error) {
 	return entry, nil
 }
 
-func serverEntry(p string) (root, entry, language string, err error) {
+func serverEntry(p string) (root, entry string, err error) {
 	info, err := os.Lstat(p)
 	if err != nil {
-		return "", "", "", err
+		return "", "", err
 	}
 	if info.IsDir() {
 		root = p
 		if entry, err = SourceEntry(root); err != nil {
-			return "", "", "", fmt.Errorf("%s: %w", p, err)
+			return "", "", fmt.Errorf("%s: %w", p, err)
 		}
 		if entry == "" {
-			return "", "", "", fmt.Errorf("%s has no server entry: expected one of %s", p, strings.Join(entryFiles, ", "))
+			return "", "", fmt.Errorf("%s has no server entry: expected one of %s", p, strings.Join(entryFiles, ", "))
 		}
 	} else {
 		if !info.Mode().IsRegular() {
-			return "", "", "", fmt.Errorf("server entry must be a regular file: %s", p)
+			return "", "", fmt.Errorf("server entry must be a regular file: %s", p)
 		}
 		root, entry = filepath.Dir(p), filepath.Base(p)
 		if filepath.Base(root) == "src" {
 			root, entry = filepath.Dir(root), "src/"+entry
 		}
 		if !slices.Contains(entryFiles, entry) {
-			return "", "", "", fmt.Errorf("%s is not a server entry: expected one of %s", p, strings.Join(entryFiles, ", "))
+			return "", "", fmt.Errorf("%s is not a server entry: expected one of %s", p, strings.Join(entryFiles, ", "))
 		}
 	}
-	return root, filepath.ToSlash(entry), entryLanguages[filepath.Ext(entry)], nil
+	return root, filepath.ToSlash(entry), nil
 }
 
 func AppConsumer(name, dir string) (*Consumer, error) {

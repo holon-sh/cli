@@ -39,14 +39,17 @@ export function createSandbox(root, vendor, clients) {
     globalThis.process = Object.freeze({ env: {}, platform: "linux", arch: "x64", versions: Object.freeze({ node }), cwd: () => cwd, exit: control("exit"), on: control("on"), nextTick: control("nextTick") });
     return [stub, JSON.parse];
   }`, context, { filename: "holon:stub" })(root, process.versions.node);
-  const modules = new Map(), files = new Map(), commonjs = new Map(), builtins = new Map(), maps = new Map(), generated = new Map();
+  const modules = new Map(), commonjs = new Map(), builtins = new Map(), maps = new Map();
   const paths = tsconfigPaths(root);
+  // clientSource is the clients module the runner was given for a path where the application has none yet.
+  const clientSource = target => target.split(sep).includes("node_modules") || candidate(target) ? undefined : Object.entries(clients).find(([path]) => target.endsWith(sep + join(path)))?.[1];
+  const localFile = target => candidate(target) ?? (clientSource(target) === undefined ? undefined : target);
 
   function resolveSpecifier(specifier, referrer, conditions) {
     if (specifier.startsWith("node:") || module.isBuiltin(specifier)) return { builtin: specifier.replace(/^node:/, "") };
     if (/^(\.{1,2}(\/|$)|\/)/.test(specifier) || specifier.startsWith("file:")) {
       const target = specifier.startsWith("file:") ? fileURLToPath(specifier) : resolve(dirname(referrer), specifier);
-      return { file: candidate(target) ?? emptyClients(target) ?? fail(`Cannot find ${specifier} imported from ${referrer}`) };
+      return { file: localFile(target) ?? fail(`Cannot find ${specifier} imported from ${referrer}`) };
     }
     if (specifier.startsWith("#")) {
       const scope = packageScope(referrer);
@@ -55,7 +58,7 @@ export function createSandbox(root, vendor, clients) {
     }
     if (!referrer.split(sep).includes("node_modules")) {
       for (const target of paths(specifier)) {
-        const file = candidate(target) ?? emptyClients(target);
+        const file = localFile(target);
         if (file) return { file };
       }
     }
@@ -71,13 +74,6 @@ export function createSandbox(root, vendor, clients) {
     throw new MissingPackage(`Cannot find package ${name} imported from ${referrer}; install the application's dependencies or commit holon-contract.json`, { cause: name });
   }
 
-  function emptyClients(target) {
-    const client = Object.keys(clients).find(path => target.endsWith(sep + join(path)));
-    if (client === undefined || target.split(sep).includes("node_modules")) return;
-    generated.set(target, clients[client]);
-    return target;
-  }
-
   function load(file) {
     if (modules.has(file)) return modules.get(file);
     const url = pathToFileURL(file).href, format = formatOf(file);
@@ -90,12 +86,11 @@ export function createSandbox(root, vendor, clients) {
         importModuleDynamically: async (specifier, referencing) => evaluate(await linker(specifier, referencing)),
       });
     modules.set(file, created);
-    files.set(created, file);
     return created;
   }
 
   function source(file, url, kind) {
-    const text = generated.get(file) ?? readFileSync(file, "utf8");
+    const text = clientSource(file) ?? readFileSync(file, "utf8");
     if (!/\.[mc]?tsx?$/.test(file)) return text;
     const { outputText, sourceMapText } = ts.transpileModule(text, { fileName: file, compilerOptions: { module: kind, target: ts.ScriptTarget.ES2022, sourceMap: true, jsx: ts.JsxEmit.ReactJSX, experimentalDecorators: true, esModuleInterop: true } });
     maps.set(url, new module.SourceMap(JSON.parse(sourceMapText)));
@@ -124,18 +119,17 @@ export function createSandbox(root, vendor, clients) {
     if (file.endsWith(".node")) throw new Error(`${file} is a native addon: contract evaluation runs JavaScript only`);
     const url = pathToFileURL(file).href;
     const fn = vm.compileFunction(source(file, url, ts.ModuleKind.CommonJS), ["exports", "require", "module", "__filename", "__dirname"], { parsingContext: context, filename: url });
-    const local = specifier => {
+    fn.call(record.exports, record.exports, specifier => {
       const target = resolveSpecifier(specifier, file, ["require", "node"]);
       if (target.builtin) return stubs(target.builtin);
       if (formatOf(target.file) === "module") throw new Error(`require() of the ES module ${target.file} is unsupported in contract evaluation`);
       return require(target.file);
-    };
-    fn.call(record.exports, record.exports, local, record, file, dirname(file));
+    }, record, file, dirname(file));
     return record.exports;
   }
 
   async function linker(specifier, referencing, { attributes } = {}) {
-    const target = resolveSpecifier(specifier, files.get(referencing), ["import", "node"]);
+    const target = resolveSpecifier(specifier, fileURLToPath(referencing.identifier), ["import", "node"]);
     if (target.builtin) {
       const key = `node:${target.builtin}`;
       if (!modules.has(key)) modules.set(key, synthetic(key, stubs(target.builtin)));

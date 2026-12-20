@@ -5,7 +5,7 @@ import { createSandbox, MissingPackage } from "./sandbox.mjs";
 
 const anything = { "~standard": { version: 1, vendor: "holon", validate: value => ({ value }) } };
 process.env.TZ = "UTC";
-const [rootArg, entry, extensions, clients, ...methods] = process.argv.slice(3);
+const [rootArg, entry, extensions, clients, ...methods] = process.argv.slice(2);
 const root = resolve(rootArg);
 const sandbox = createSandbox(root, join(dirname(realpathSync(process.argv[1])), "vendor", "node_modules"), JSON.parse(clients));
 let result;

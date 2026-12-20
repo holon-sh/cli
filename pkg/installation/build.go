@@ -838,7 +838,7 @@ func (b *buildSession) close(ctx context.Context) error {
 }
 
 func (b *buildSession) extract(ctx context.Context, language, toolingDir string, args []string, stdout io.Writer) error {
-	source := b.sources[args[1]]
+	source := b.sources[args[0]]
 	defer b.output.measure(source.app.Name, "contract")()
 	directory, err := os.MkdirTemp("", "holon-contract-")
 	if err != nil {
@@ -849,7 +849,7 @@ func (b *buildSession) extract(ctx context.Context, language, toolingDir string,
 	if err := os.CopyFS(filepath.Join(holon, ".holon", "tooling"), os.DirFS(filepath.Join(toolingDir, language))); err != nil {
 		return err
 	}
-	command := slices.Concat([]string{contractRunners[language].program}, typegen.RunnerCommand(language, path.Join(".holon", "tooling")), []string{args[0], "."}, args[2:])
+	command := slices.Concat([]string{contractRunners[language].program}, typegen.RunnerCommand(language, path.Join(".holon", "tooling")), []string{"."}, args[1:])
 	reply, err := b.build(ctx, source.app.Name, []string{holon, source.app.resolved.types.root}, runtimecontract.Plan{Install: runtimecontract.Install{Commands: source.recipe.Deploy.Install}}, runtimecontract.Build{Run: command})
 	if err != nil {
 		return err

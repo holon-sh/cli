@@ -100,11 +100,11 @@ func listing(tools ...Tool) Served {
 
 func fakeRun(results map[string]any) func(context.Context, string, string, []string, io.Writer) error {
 	return func(_ context.Context, _, _ string, args []string, stdout io.Writer) error {
-		if !strings.Contains(args[3], `"io.modelcontextprotocol/files"`) || !slices.Equal(args[5:], []string{"tools/list", "resources/list", "events/list"}) {
-			return fmt.Errorf("runner asked %q", args[3:])
+		if !strings.Contains(args[2], `"io.modelcontextprotocol/files"`) || !slices.Equal(args[4:], []string{"tools/list", "resources/list", "events/list"}) {
+			return fmt.Errorf("runner asked %q", args[2:])
 		}
 		var d struct{ Name string }
-		if data, err := os.ReadFile(filepath.Join(args[1], "server.json")); err == nil {
+		if data, err := os.ReadFile(filepath.Join(args[0], "server.json")); err == nil {
 			_ = json.Unmarshal(data, &d)
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			return err

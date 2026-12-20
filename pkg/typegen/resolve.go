@@ -138,10 +138,12 @@ func withTooling(fn func(dir string) error) error {
 }
 
 type preparedSource struct {
-	origin, entry, language string
-	metadata                *Metadata
-	server                  *mcpregistry.Descriptor
+	origin, entry string
+	metadata      *Metadata
+	server        *mcpregistry.Descriptor
 }
+
+func (s *preparedSource) language() string { return entryLanguages[filepath.Ext(s.entry)] }
 
 func (s *preparedSource) extract(result *Served) error {
 	contract, err := listCatalog(result.Capabilities, result.pages)
@@ -185,7 +187,7 @@ func extractSources(ctx context.Context, sources []*preparedSource, o Options, d
 	var run []*preparedSource
 	committed := map[*preparedSource]*Document{}
 	for _, s := range sources {
-		if s.language == "go" || s.metadata.Schema != nil {
+		if s.language() == "go" || s.metadata.Schema != nil {
 			continue
 		}
 		doc, err := s.committedContract()
@@ -232,19 +234,19 @@ func extractSources(ctx context.Context, sources []*preparedSource, o Options, d
 }
 
 func runServer(ctx context.Context, toolingDir string, s *preparedSource, o Options) (*Served, error) {
-	target, name, text := TargetPy, pythonModule, pythonEmpty
-	if s.language == "typescript" {
+	language, target, name, text := s.language(), TargetPy, pythonModule, pythonEmpty
+	if language == "typescript" {
 		target = TargetTS
 		files, _ := typeScriptSlot(target, Identity{"holon-contract", unversioned}, "", "", nil)
 		name, text = typeScriptModule, string(files[typeScriptModule])
 	}
-	args := append([]string{"contract", s.origin, s.entry, encoded(clientExtensions), encoded(map[string]string{path.Join(slots[target].directory, name): text})}, runtimecontract.CatalogMethods...)
+	args := append([]string{s.origin, s.entry, encoded(clientExtensions), encoded(map[string]string{path.Join(slots[target].directory, name): text})}, runtimecontract.CatalogMethods...)
 	var stdout bytes.Buffer
 	var err error
 	if o.Run != nil {
-		err = o.Run(ctx, s.language, toolingDir, args, &stdout)
+		err = o.Run(ctx, language, toolingDir, args, &stdout)
 	} else {
-		err = runLocal(ctx, toolingDir, s.language, args, &stdout, o.Env)
+		err = runLocal(ctx, toolingDir, language, args, &stdout, o.Env)
 	}
 	if failed, ok := errors.AsType[*RunnerError](err); ok && failed.Status == 3 {
 		lines := strings.Split(strings.TrimRight(failed.Stderr, "\n"), "\n")
@@ -271,7 +273,7 @@ func runLocal(ctx context.Context, toolingDir, language string, args []string, s
 		cmd.Env, cmd.Stdout, cmd.Stderr = commandenv.Environ(env), stdout, &stderr
 		err := cmd.Run()
 		if errors.Is(limited.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
-			return fmt.Errorf("%s: no catalog within %s", args[2], serverTimeout)
+			return fmt.Errorf("%s: no catalog within %s", args[1], serverTimeout)
 		}
 		if exit, ok := errors.AsType[*exec.ExitError](err); ok {
 			return &RunnerError{Status: exit.ExitCode(), Stderr: stderr.String()}
@@ -279,7 +281,7 @@ func runLocal(ctx context.Context, toolingDir, language string, args []string, s
 		return err
 	}
 	if language == "python" {
-		if own := pythonEnvironment(args[1]); own != "" && exec.CommandContext(ctx, own, l.probe...).Run() == nil {
+		if own := pythonEnvironment(args[0]); own != "" && exec.CommandContext(ctx, own, l.probe...).Run() == nil {
 			err := run(own)
 			if failed, ok := errors.AsType[*RunnerError](err); !ok || failed.Status != 3 ||
 				!strings.HasSuffix(failed.Stderr, "\nmcp\n") && !strings.HasSuffix(failed.Stderr, "\npydantic\n") {
@@ -423,13 +425,14 @@ func (s *Served) Check(rules map[string]protocol.AccessRule) ([]Finding, error) 
 }
 
 func Findings(ctx context.Context, server Path, options Options) ([]Finding, error) {
-	origin, entry, language, err := serverEntry(server.Dir)
-	if err != nil || language == "go" {
+	origin, entry, err := serverEntry(server.Dir)
+	source := &preparedSource{origin: origin, entry: entry}
+	if err != nil || source.language() == "go" {
 		return nil, err
 	}
 	var served *Served
 	err = withTooling(func(dir string) error {
-		served, err = runServer(ctx, dir, &preparedSource{origin: origin, entry: entry, language: language}, options.defaults())
+		served, err = runServer(ctx, dir, source, options.defaults())
 		return err
 	})
 	if err != nil || served.Capabilities == nil || served.Capabilities.Tools == nil {
@@ -449,7 +452,7 @@ func ResolveDocument(ctx context.Context, source Source, options Options) (*Docu
 		if err != nil {
 			return nil, err
 		}
-		if prepared.language == "go" {
+		if prepared.language() == "go" {
 			return nil, fmt.Errorf("%s: Go server contracts are not statically extracted", server)
 		}
 		if err := extractSources(ctx, []*preparedSource{prepared}, o, false); err != nil {
@@ -729,23 +732,20 @@ func liveContract(ctx context.Context, location string, identity *Identity, clie
 type preparedConsumer struct {
 	Consumer
 	server   *preparedSource
-	metadata *Metadata
 	packages map[string]map[string][]byte
 	document *Document
 }
 
-type fetch struct {
-	document *Document
-	err      error
+type Prepared struct {
+	consumers []*preparedConsumer
+	documents map[string]*Document
 }
 
-type Prepared struct {
-	consumers     []*preparedConsumer
-	firstByName   map[string]*preparedConsumer
-	documents     map[string]*Document
-	paths         map[string]*preparedSource
-	firstByOrigin map[string]*preparedConsumer
-	fetched       map[string]*fetch
+func (p *Prepared) consumer(name string) *preparedConsumer {
+	if i := slices.IndexFunc(p.consumers, func(c *preparedConsumer) bool { return c.Name == name }); i >= 0 {
+		return p.consumers[i]
+	}
+	return nil
 }
 
 func (p *Prepared) Documents() map[string]*Document { return maps.Clone(p.documents) }
@@ -753,7 +753,7 @@ func (p *Prepared) Documents() map[string]*Document { return maps.Clone(p.docume
 func (p *Prepared) Metadata() map[string]*Metadata {
 	result := map[string]*Metadata{}
 	for _, c := range p.consumers {
-		result[c.Name] = c.metadata
+		result[c.Name] = c.document.Metadata
 	}
 	return result
 }
@@ -769,30 +769,30 @@ func (p *Prepared) Servers() map[string]*mcpregistry.Descriptor {
 }
 
 func (p *Prepared) CheckEntry(consumer string) (entry, language string, ok bool) {
-	c := p.firstByName[consumer]
+	c := p.consumer(consumer)
 	if c == nil || c.server == nil || c.server.metadata.Schema == nil {
 		return "", "", false
 	}
 	entry, _ = filepath.Rel(c.Dir, filepath.Join(c.server.origin, c.server.entry))
-	return filepath.ToSlash(entry), c.server.language, true
+	return filepath.ToSlash(entry), c.server.language(), true
 }
 
 func prepareSource(p Path) (*preparedSource, error) {
-	origin, entry, language, err := serverEntry(p.Dir)
+	origin, entry, err := serverEntry(p.Dir)
 	if err != nil {
 		return nil, err
 	}
-	s := &preparedSource{origin: origin, entry: entry, language: language, metadata: &Metadata{}}
+	s := &preparedSource{origin: origin, entry: entry, metadata: &Metadata{}}
 	descriptor, err := readDescriptor(origin)
 	switch {
 	case err != nil:
 		return nil, err
 	case descriptor != nil:
 		s.metadata.Identity, s.server = Identity{Name: descriptor.Name, Version: descriptor.Version}, descriptor
-	case language == "go":
+	case s.language() == "go":
 		return nil, fmt.Errorf("%s: a Go server source needs a server.json beside its entry", origin)
 	}
-	if p.Served != nil && language != "go" {
+	if p.Served != nil && s.language() != "go" {
 		err = s.extract(p.Served)
 	}
 	return s, err
@@ -802,11 +802,25 @@ func Prepare(ctx context.Context, consumers []Consumer, options Options) (*Prepa
 	return prepare(ctx, consumers, options, false)
 }
 
+type fetch struct {
+	document *Document
+	err      error
+}
+
+// preparer holds what preparation shares between consumers: each path source extracted once, each
+// registry and endpoint source fetched once, and the consumers whose documents are being made.
+type preparer struct {
+	*Prepared
+	paths    map[string]*preparedSource
+	fetched  map[string]*fetch
+	visiting map[*preparedConsumer]bool
+}
+
 func prepare(ctx context.Context, consumers []Consumer, options Options, snapshot bool) (*Prepared, error) {
 	o := options.defaults()
-	p := &Prepared{
-		consumers: make([]*preparedConsumer, 0, len(consumers)), firstByName: make(map[string]*preparedConsumer, len(consumers)),
-		documents: map[string]*Document{}, paths: map[string]*preparedSource{}, firstByOrigin: map[string]*preparedConsumer{}, fetched: map[string]*fetch{},
+	p := &preparer{
+		Prepared: &Prepared{consumers: make([]*preparedConsumer, 0, len(consumers)), documents: map[string]*Document{}},
+		paths:    map[string]*preparedSource{}, fetched: map[string]*fetch{}, visiting: map[*preparedConsumer]bool{},
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	var group sync.WaitGroup
@@ -814,11 +828,6 @@ func prepare(ctx context.Context, consumers []Consumer, options Options, snapsho
 	defer cancel()
 	var paths []*preparedSource
 	for _, c := range consumers {
-		pc := &preparedConsumer{Consumer: c, packages: map[string]map[string][]byte{}}
-		p.consumers = append(p.consumers, pc)
-		if p.firstByName[c.Name] == nil {
-			p.firstByName[c.Name] = pc
-		}
 		for _, source := range append([]Source{{Server: c.Server}}, c.Sources...) {
 			switch server := source.Server.(type) {
 			case Path:
@@ -841,9 +850,7 @@ func prepare(ctx context.Context, consumers []Consumer, options Options, snapsho
 				}
 			}
 		}
-		if pc.server = p.paths[c.Server.Dir]; pc.server != nil && p.firstByOrigin[pc.server.origin] == nil {
-			p.firstByOrigin[pc.server.origin] = pc
-		}
+		p.consumers = append(p.consumers, &preparedConsumer{Consumer: c, server: p.paths[c.Server.Dir], packages: map[string]map[string][]byte{}})
 	}
 	if err := extractSources(ctx, paths, o, true); err != nil {
 		return nil, err
@@ -854,16 +861,16 @@ func prepare(ctx context.Context, consumers []Consumer, options Options, snapsho
 			return nil, err
 		}
 	}
-	return p, nil
+	return p.Prepared, nil
 }
 
-func (p *Prepared) resolve(ctx context.Context, source Source) (*Document, error) {
+func (p *preparer) resolve(ctx context.Context, source Source) (*Document, error) {
 	switch server := source.Server.(type) {
 	case Path:
 		dep := p.paths[server.Dir]
-		if consumer := p.firstByOrigin[dep.origin]; consumer != nil {
-			err := p.prepareConsumer(ctx, consumer)
-			return consumer.document, err
+		if i := slices.IndexFunc(p.consumers, func(c *preparedConsumer) bool { return c.server != nil && c.server.origin == dep.origin }); i >= 0 {
+			err := p.prepareConsumer(ctx, p.consumers[i])
+			return p.consumers[i].document, err
 		}
 		return NewDocument(dep.metadata)
 	case *Document:
@@ -878,13 +885,14 @@ func (p *Prepared) resolve(ctx context.Context, source Source) (*Document, error
 	return fetched.document, nil
 }
 
-func (p *Prepared) prepareConsumer(ctx context.Context, c *preparedConsumer) error {
+func (p *preparer) prepareConsumer(ctx context.Context, c *preparedConsumer) error {
 	if c.document != nil {
 		return nil
 	}
-	if c.metadata != nil {
+	if p.visiting[c] {
 		return fmt.Errorf("contract dependency cycle at %s", c.Name)
 	}
+	p.visiting[c] = true
 	identity := Identity{Name: c.Name, Version: unversioned}
 	var schema *Contract
 	if c.server != nil {
@@ -901,7 +909,7 @@ func (p *Prepared) prepareConsumer(ctx context.Context, c *preparedConsumer) err
 	} else if m.Name != "" {
 		identity = m
 	}
-	c.metadata = &Metadata{Identity: identity, Schema: schema, Requires: map[string]string{}}
+	own := &Metadata{Identity: identity, Schema: schema, Requires: map[string]string{}}
 	contracts, aliases := map[string]*Contract{}, map[string]Server{}
 	for _, source := range c.Sources {
 		meta, err := p.resolve(ctx, source)
@@ -918,14 +926,14 @@ func (p *Prepared) prepareConsumer(ctx context.Context, c *preparedConsumer) err
 		if prior, taken := aliases[alias]; taken {
 			return fmt.Errorf("%s: %s and %s both become apps.%s; write ALIAS= for one of them", c.Name, prior, source.Server, alias)
 		}
-		aliases[alias], contracts[alias], c.metadata.Requires[alias], p.documents[meta.Digest] = source.Server, meta.Schema, meta.Digest, meta
+		aliases[alias], contracts[alias], own.Requires[alias], p.documents[meta.Digest] = source.Server, meta.Schema, meta.Digest, meta
 	}
-	document, err := NewDocument(c.metadata)
+	document, err := NewDocument(own)
 	if err != nil {
 		return err
 	}
 	for _, target := range c.Targets {
-		if c.packages[target], err = c.clients(target, contracts); err != nil {
+		if c.packages[target], err = c.clients(target, own, contracts); err != nil {
 			return fmt.Errorf("%s: %w", c.Name, err)
 		}
 	}
@@ -976,7 +984,7 @@ func (p *Prepared) Write(stdout io.Writer) error {
 }
 
 func (p *Prepared) WriteClients(consumer, dir string) error {
-	if c := p.firstByName[consumer]; c != nil {
+	if c := p.consumer(consumer); c != nil {
 		return c.write(dir)
 	}
 	return nil

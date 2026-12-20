@@ -18,7 +18,7 @@ import sys
 import sysconfig
 import time
 import traceback
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from types import ModuleType
 from typing import Any, NoReturn, Self
@@ -30,15 +30,6 @@ MONOTONIC = time.monotonic
 
 class MissingModule(ModuleNotFoundError):
     pass
-
-
-def unavailable(name: str, capability: str) -> Callable[..., NoReturn]:
-    def fail(*args: object, **kwargs: object) -> NoReturn:
-        raise RuntimeError(
-            f"{name} is unavailable: contract evaluation has no {capability}"
-        )
-
-    return fail
 
 
 class Finder(importlib.abc.MetaPathFinder):
@@ -145,7 +136,14 @@ def freeze(finder: Finder) -> None:
     ):
         for name in names.split():
             real = getattr(owner, name)
-            fail = unavailable(f"{owner.__name__}.{name}", cap)
+
+            def fail(
+                *_: object,
+                _message: str = f"{owner.__name__}.{name} is unavailable: contract evaluation has no {cap}",
+                **__: object,
+            ) -> NoReturn:
+                raise RuntimeError(_message)
+
             val = (
                 type(
                     real.__name__,
@@ -162,12 +160,14 @@ def freeze(finder: Finder) -> None:
     def check(name: str, file: Any, writing: bool) -> None:
         path = Path(os.fsdecode(file)).resolve()
         if writing:
-            unavailable(f"{name} {path} for writing", "file writes")()
+            raise RuntimeError(
+                f"{name} {path} for writing is unavailable: contract evaluation has no file writes"
+            )
         if not any(path.is_relative_to(directory) for directory in readable):
-            unavailable(
-                f"{name} {path}",
-                "files outside the application, its packages and the standard library",
-            )()
+            raise RuntimeError(
+                f"{name} {path} is unavailable: contract evaluation has no files outside "
+                "the application, its packages and the standard library"
+            )
 
     def frozen_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
         if not isinstance(file, int):
@@ -265,7 +265,7 @@ def diagnostic(error: BaseException) -> str:
 
 
 def main() -> int:
-    root_arg, entry, extensions, clients, *methods = sys.argv[2:]
+    root_arg, entry, extensions, clients, *methods = sys.argv[1:]
     if not sys.flags.no_site:
         os.execve(
             sys.executable,
