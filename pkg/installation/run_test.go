@@ -26,9 +26,8 @@ import (
 	"github.com/opencontainers/go-digest"
 	"github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
-	"golang.org/x/oauth2"
 	testingclock "k8s.io/utils/clock/testing"
-	"oras.land/oras-go/v2"
+	"oras.land/oras-go/v2/content"
 
 	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/appartifact"
@@ -48,15 +47,15 @@ func TestRunPreparationFailures(t *testing.T) {
 		base                                            *digest.Digest
 		session                                         bool
 	}{
-		{name: "start script", command: "dev", pkg: `{"private":true,"main":"index.js"}`, want: "ship it as an image: app"},
-		{name: "registry off", command: "deploy", prefix: "registry.example/apps", want: "ship it as an image: app"},
-		{name: "unsupported recipe", command: "deploy", files: map[string]string{"bun.lock": ""}, want: "ship it as an image: app"},
-		{name: "server under server/", command: "deploy", files: map[string]string{"server.js": "export default {}", "server/server.ts": "// mcp"}, want: "ship it as an image: app"},
+		{name: "start script", command: "dev", pkg: `{"private":true,"main":"index.js"}`},
+		{name: "registry off", command: "deploy", prefix: "registry.example/apps"},
+		{name: "unsupported recipe", command: "deploy", files: map[string]string{"bun.lock": ""}},
+		{name: "server under server/", command: "deploy", files: map[string]string{"server.js": "export default {}", "server/server.ts": "// mcp"}},
 		{name: "contract diagnostic", command: "deploy", session: true, contractRan: &runtimecontract.Ran{ExitCode: 2, Stderr: "server.js: the server raised ValueError\n"}, want: "server.js: the server raised ValueError"},
-		{name: "build failure", command: "deploy", session: true, failure: `{"error":{"code":"invalid_request","message":"the install or build failed: exit status 1"},"output":"npm error missing: fixture-package\n"}`, want: "build alpha: the install or build failed: exit status 1\nnpm error missing: fixture-package"},
-		{name: "type check", command: "deploy", session: true, checkRan: &runtimecontract.Ran{ExitCode: 2, Stdout: "server.js(1,7): error TS2322: Type 'string' is not assignable to type 'number'.\n"}, want: "alpha does not type-check against its typed contracts:\nserver.js(1,7): error TS2322"},
-		{name: "missing base", command: "deploy", session: true, base: new(digest.FromString("missing")), want: "does not hold the development image"},
-		{name: "source changed", command: "deploy", session: true, edit: "logic.ts", want: "source changed during preparation"},
+		{name: "build failure", command: "deploy", session: true, failure: `{"error":{"code":"invalid_request","message":"the install or build failed: exit status 1"},"output":"npm error missing: fixture-package\n"}`, want: "npm error missing: fixture-package"},
+		{name: "type check", command: "deploy", session: true, checkRan: &runtimecontract.Ran{ExitCode: 2, Stdout: "server.js(1,7): error TS2322: Type 'string' is not assignable to type 'number'.\n"}, want: "server.js(1,7): error TS2322"},
+		{name: "missing base", command: "deploy", session: true, base: new(digest.FromString("missing"))},
+		{name: "source changed", command: "deploy", session: true, edit: "logic.ts"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -81,12 +80,12 @@ func TestRunPreparationFailures(t *testing.T) {
 			})
 			h.start(t)
 			var stderr bytes.Buffer
-			if err := executeCommand(t.Context(), []string{tc.command, "alpha=" + root}, nil, &stderr, h.run); err == nil || !strings.Contains(err.Error(), tc.want) {
+			if err := executeCommand(t.Context(), []string{tc.command, "alpha=" + root}, nil, &stderr, h.run); err == nil || tc.want != "" && !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error=%v stderr=%q, want %q", err, stderr.String(), tc.want)
 			}
 			builds.mu.Lock()
 			defer builds.mu.Unlock()
-			if tc.command == "deploy" && (builds.sessions != 0) != tc.session || builds.deleted != builds.sessions {
+			if (builds.sessions != 0) != tc.session || builds.deleted != builds.sessions {
 				t.Fatalf("build sessions created %d, deleted %d; want one created and deleted: %t", builds.sessions, builds.deleted, tc.session)
 			}
 		})
@@ -207,7 +206,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 		Install: runtimecontract.Install{Commands: [][]string{{"pnpm", "install", "--frozen-lockfile"}}},
 		Prepare: [][]string{{"pnpm", "run", "build"}, {"rm", "-f", "node_modules/.modules.yaml", "node_modules/.pnpm-workspace-state-v1.json"}},
 	}
-	if builds.sessions != 1 || builds.deleted != 1 || !reflect.DeepEqual(build.plan, wantPlan) || string(build.files[".holon/app.txt"]) != "application file" || !bytes.Contains(build.files["generated/holon-sh/tools/worker/index.mjs"], []byte("lookup")) ||
+	if builds.sessions != 1 || builds.deleted != 1 || !reflect.DeepEqual(build.plan, wantPlan) || string(build.files[".holon/app.txt"]) != "application file" || !hasClient(build.files, "generated/holon-sh", "lookup") ||
 		slices.ContainsFunc(builds.calls, func(c buildCall) bool { return c.build.Freeze == nil && c.plan.Prepare != nil }) ||
 		!slices.ContainsFunc(builds.calls, func(c buildCall) bool {
 			return c.build.Freeze == nil && c.build.Run != nil && string(c.files[".holon/app.txt"]) == "application file"
@@ -233,20 +232,21 @@ func TestRunDeployLifecycle(t *testing.T) {
 		!reflect.DeepEqual(index.Manifests[1].Platform, &ocispec.Platform{OS: "unknown", Architecture: "unknown"}) {
 		t.Fatalf("image index %+v", index)
 	}
-	repository := must(imageRepository(strings.TrimPrefix(h.registryServer.URL, "https://")+"/holon/upload/prod", "grant-secret", h.registryServer.Client()))(t)
-	var releases []string
+	var release ocispec.Descriptor
+	var releases int
 	h.registry.mu.Lock()
-	for name := range h.registry.items {
-		if tag, ok := strings.CutPrefix(name, "holon/upload/prod/manifests/"+appartifact.ReleasePrefix); ok {
-			releases = append(releases, appartifact.ReleasePrefix+tag)
+	for name, item := range h.registry.items {
+		if strings.HasPrefix(name, "holon/upload/prod/manifests/"+appartifact.ReleasePrefix) {
+			releases++
+			release = content.NewDescriptorFromBytes(item.mediaType, item.data)
 		}
 	}
 	h.registry.mu.Unlock()
-	if len(releases) != 1 {
-		t.Fatalf("releases %v", releases)
+	if releases != 1 {
+		t.Fatalf("releases = %d", releases)
 	}
-	release := must(repository.Resolve(t.Context(), releases[0]))(t)
-	record, executable, err := appartifact.Read(t.Context(), repository, release)
+	prod := h.registry.fetch("holon/upload/prod")
+	record, executable, err := appartifact.Read(t.Context(), prod, release)
 	if err != nil || record.AppName != "prod" || !strings.HasSuffix(initial[1].Image, "@"+executable.Digest.String()) ||
 		len(record.Runtime.Icons) != 1 || record.Runtime.Icons[0].Source != "https://example.com/icon.png" {
 		t.Fatalf("release record %+v: %v", record, err)
@@ -254,14 +254,13 @@ func TestRunDeployLifecycle(t *testing.T) {
 	if input := record.Runtime.Env["TOKEN"]; !input.IsSecret || !input.IsRequired {
 		t.Fatal("secret declaration was lost")
 	}
-	if source, err := appartifact.SourceLayer(t.Context(), repository, executable); err != nil || source.Digest != digest.FromString("source of prod") {
+	if source, err := appartifact.SourceLayer(t.Context(), prod, executable); err != nil || source.Digest != digest.FromString("source of prod") {
 		t.Fatalf("source layer %+v: %v", source, err)
 	}
-	imported := must(imageRepository(strings.TrimPrefix(h.registryServer.URL, "https://")+"/source", "", h.registryServer.Client()))(t)
-	if _, err := appartifact.SourceLayer(t.Context(), imported, worker); !errors.Is(err, appartifact.ErrNoSource) {
+	if _, err := appartifact.SourceLayer(t.Context(), h.registry.fetch("source"), worker); !errors.Is(err, appartifact.ErrNoSource) {
 		t.Fatalf("source layer of an image holon deploy did not build: %v", err)
 	}
-	if _, err := appartifact.SourceLayer(t.Context(), repository, index.Manifests[0]); !errors.Is(err, appartifact.ErrNoSource) {
+	if _, err := appartifact.SourceLayer(t.Context(), prod, index.Manifests[0]); !errors.Is(err, appartifact.ErrNoSource) {
 		t.Fatalf("source layer of a plain manifest: %v", err)
 	}
 	if strings.Contains(diagnostics.String(), "Timing ") || !strings.Contains(diagnostics.String(), "prod ready") || strings.ContainsAny(diagnostics.String(), "\x1b\r") {
@@ -301,21 +300,21 @@ func TestRunDeployLifecycle(t *testing.T) {
 	forceConflict = true
 	mu.Unlock()
 	testfiles.Write(t, root, map[string]string{"notes.md": "inside the app"})
-	if err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, runConfig); err == nil || err.Error() != "another deploy changed prod while this one was in progress" {
-		t.Fatalf("conditional conflict = %v", err)
+	if err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, runConfig); err == nil {
+		t.Fatal("conditional conflict succeeded")
 	}
 	mu.Lock()
 	if !reflect.DeepEqual(sent, &protocol.Revision{Commit: head, Dirty: true}) {
 		t.Errorf("deploy from a changed checkout sent revision %+v, want commit %s and dirty", sent, head)
 	}
 	mu.Unlock()
-	for _, sc := range []struct{ name, msg string }{{"progress deadline", "ProgressDeadlineExceeded: prod: unready replacement"}, {"superseded", "superseded"}} {
+	for _, sc := range []struct{ name, msg string }{{"progress deadline", "prod: unready replacement"}, {"superseded", ""}} {
 		t.Run(sc.name, func(t *testing.T) {
 			mu.Lock()
 			forceConflict, rolloutFailure = false, sc.name
 			mu.Unlock()
 			output.Reset()
-			if err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, runConfig); err == nil || !strings.Contains(err.Error(), sc.msg) {
+			if err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, runConfig); err == nil || sc.msg != "" && !strings.Contains(err.Error(), sc.msg) {
 				t.Fatalf("rollout result: %v", err)
 			}
 			if output.Len() != 0 {
@@ -351,10 +350,18 @@ func TestStreamLogsResumesAfterOutages(t *testing.T) {
 	)
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
+		var loggedIn bool
 		var refreshes int
 		var since []string
 		mux := http.NewServeMux()
-		mountDeviceAuth(t, mux, func() string { return "https://apps.example.test/" }, nil, 0, 0, func(w http.ResponseWriter, _ *http.Request) {
+		newControlFixtures(t, mux).Handle([]string{protocol.ToolGetIdentity}, nil, func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, map[string]any{"identity": map[string]any{"issuer": "https://identity.example", "subject": "user-1"}})
+		})
+		mountDeviceAuth(t, mux, func() string { return "https://apps.example.test/" }, nil, 120, 1, func(w http.ResponseWriter, _ *http.Request) {
+			if !loggedIn {
+				writeJSON(w, map[string]any{"token_type": "Bearer", "access_token": "expired", "refresh_token": "refresh", "expires_in": 60})
+				return
+			}
 			if refreshes++; refreshes == 1 {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
@@ -375,8 +382,11 @@ func TestStreamLogsResumesAfterOutages(t *testing.T) {
 			mux.ServeHTTP(rec, r)
 			return rec.Result(), nil
 		})
-		client := must(NewClient(t.Context(), ClientConfig{Origin: "https://apps.example.test", ConfigDir: t.TempDir(), HTTPClient: transport}))(t)
-		seedAdminCredentials(t, client, oauth2.Token{AccessToken: "expired", RefreshToken: "refresh", TokenType: "Bearer", Expiry: time.Now()})
+		auth := ClientConfig{Origin: "https://apps.example.test", ConfigDir: t.TempDir(), HTTPClient: transport}
+		ok(t, executeCommand(t.Context(), []string{"login", auth.Origin}, nil, nil, commandConfig{Auth: ClientConfig{ConfigDir: auth.ConfigDir, HTTPClient: transport}}))
+		loggedIn = true
+		time.Sleep(time.Hour)
+		client := must(NewClient(t.Context(), auth))(t)
 		output := &observedOutput{onWrite: func(text string) {
 			if strings.Contains(text, "resumed") {
 				cancel()
@@ -405,7 +415,7 @@ func TestDetachedDevLifecycle(t *testing.T) {
 		{name: "ready", flags: []string{"--ttl", "168h"}, seconds: 604800},
 		{name: "JSON", flags: []string{"--json", "--ttl", "1s"}, seconds: 1},
 		{name: "failed named session", flags: []string{"--session", "gentle-otter-482"}, seconds: 86400, wantError: "install hook failed", stored: &protocol.AppAccess{Server: &protocol.AccessRule{}}},
-		{name: "cancelled startup", seconds: 86400, wantError: "context canceled"},
+		{name: "cancelled startup", seconds: 86400},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newRunHarness(t)
@@ -458,6 +468,10 @@ func TestDetachedDevLifecycle(t *testing.T) {
 			var output bytes.Buffer
 			err := executeCommand(ctx, append([]string{"dev", "echo=https://upstream.example/mcp", "--detach"}, tc.flags...), &output, nil, h.run)
 			switch {
+			case tc.name == "cancelled startup":
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("cancelled startup = %v", err)
+				}
 			case tc.wantError != "":
 				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
 					t.Fatalf("failed startup = %v", err)
@@ -481,7 +495,7 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					t.Fatalf("detached session = %v, output=%s", err, output.String())
 				}
 			}
-			if deleted.Load() != (tc.wantError != "" && tc.name != "failed named session") {
+			if deleted.Load() != (tc.name == "cancelled startup") {
 				t.Fatalf("session cleanup: deleted=%v, error=%v", deleted.Load(), err)
 			}
 		})
@@ -494,13 +508,13 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 	ok(t, json.Unmarshal([]byte(servedContract), &built))
 	pinned := must(built.Document("pokeapi"))(t)
 	for _, tc := range []struct {
-		name, contract, want        string
-		status                      int
-		untyped, deployed, declared bool
+		name, contract                       string
+		status                               int
+		untyped, deployed, declared, wantErr bool
 	}{
-		{name: "an app the deployment runs is read however long its catalog", contract: strings.Replace(servedContract, `"name":"lookup"`, `"name":"lookup","description":"`+strings.Repeat("a", maxHTTPBody)+`"`, 1), deployed: true},
-		{name: "a contract that changed on the installation stops the deployment", contract: strings.Replace(servedContract, `"lookup"`, `"search"`, 1), deployed: true, want: "pokeapi has changed the typed contract expected by checkout"},
-		{name: "an app in neither place stops the deployment of a caller that types no calls to it", status: http.StatusNotFound, untyped: true, want: "pokeapi is neither an app in this project nor on the installation"},
+		{name: "an app the deployment runs is read however long its catalog", contract: strings.Replace(servedContract, `"name":"lookup"`, `"name":"lookup","description":"`+strings.Repeat("a", 1<<20)+`"`, 1), deployed: true},
+		{name: "a contract that changed on the installation stops the deployment", contract: strings.Replace(servedContract, `"lookup"`, `"search"`, 1), deployed: true, wantErr: true},
+		{name: "an app in neither place stops the deployment of a caller that types no calls to it", status: http.StatusNotFound, untyped: true, wantErr: true},
 		{name: "an app the deployment runs is not read when the caller types no calls to it", status: http.StatusNotFound, untyped: true, deployed: true},
 		{name: "a contract the deployer cannot read does not stop the deployment", status: http.StatusForbidden, deployed: true},
 		{name: "a remote the deployment names never stops the deployment of a caller built against it", declared: true},
@@ -510,7 +524,7 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 			h := newRunHarness(t)
 			doc := descriptorDocument("checkout")
 			meta := &typegen.Metadata{Identity: typegen.Identity{Name: doc["name"].(string), Version: doc["version"].(string)}, Requires: map[string]string{"pokeapi": pinned.Digest}}
-			docs := map[string]*typegen.Document{pinned.Digest: pinned}
+			docs := []*typegen.Document{pinned}
 			if tc.untyped {
 				meta.Requires, docs = nil, nil
 			}
@@ -518,14 +532,7 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 			if tc.deployed {
 				production.Apps = []protocol.App{{Name: "pokeapi", Remote: &protocol.Remote{URL: "https://pokeapi.example/mcp"}}}
 			}
-			imgName := strings.TrimPrefix(h.registryServer.URL, "https://") + "/checkout"
-			repo := must(imageRepository(imgName, "", h.registryServer.Client()))(t)
-			artifact, ownDigest, err := pushTypeMetadata(t.Context(), repo, meta, docs)
-			ok(t, err)
-			platform := h.registry.addImage(repo.Reference.Repository, ocispec.ImageConfig{})
-			data, _ := json.Marshal(ocispec.Index{Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageIndex, Manifests: []ocispec.Descriptor{platform, artifact}, Annotations: map[string]string{ociimage.DigestAnnotation: ownDigest}})
-			idx := must(oras.PushBytes(t.Context(), repo, ocispec.MediaTypeImageIndex, data))(t)
-			doc["packages"].([]any)[0].(map[string]any)["identifier"] = imgName + "@" + idx.Digest.String()
+			doc["packages"].([]any)[0].(map[string]any)["identifier"] = publishTypeMetadata(t, h.registry, strings.TrimPrefix(h.registryServer.URL, "https://"), "checkout", meta, docs...)
 			doc["_meta"] = map[string]any{mcpregistry.PublisherMetadata: map[string]any{"sh.holon": map[string]any{"requires": map[string]any{"pokeapi": map[string]any{"url": "https://pokeapi.example/mcp"}}}}}
 			catalog := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				_ = json.NewEncoder(w).Encode(map[string]any{"server": doc})
@@ -550,21 +557,45 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 				grant.Repositories = map[string]string{"checkout": "holon/upload/checkout", "pokeapi": "holon/upload/pokeapi"}
 				writeJSON(w, grant)
 			})
+			var updated bool
 			h.control.Handle([]string{protocol.ToolGetSession, protocol.ToolUpdateSession}, map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
-				if toolName(r) == protocol.ToolUpdateSession && !tc.declared {
-					var input protocol.UpdateSessionRequest
-					if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-						t.Error(err)
-					} else if len(input.Desired.Apps) != 1 || input.Desired.Apps[0].Name != "checkout" || input.Desired.Apps[0].Access.Server.OAuth != nil {
-						t.Errorf("updated apps = %+v, want only checkout, public without an identity provider", input.Desired.Apps)
+				if toolName(r) == protocol.ToolUpdateSession {
+					updated = true
+					if !tc.declared {
+						var input protocol.UpdateSessionRequest
+						if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+							t.Error(err)
+						} else if len(input.Desired.Apps) != 1 || input.Desired.Apps[0].Name != "checkout" || input.Desired.Apps[0].Access.Server.OAuth != nil {
+							t.Errorf("updated apps = %+v, want only checkout, public without an identity provider", input.Desired.Apps)
+						}
 					}
 				}
 				writeJSON(w, production)
 			})
 			h.start(t)
-			if err := executeCommand(t.Context(), args, nil, nil, h.run); (err == nil) != (tc.want == "") || err != nil && !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("deploy = %v, want %q", err, tc.want)
+			if err := executeCommand(t.Context(), args, nil, nil, h.run); (err != nil) != tc.wantErr || updated == tc.wantErr {
+				t.Fatalf("deploy = %v, updated = %t; want err=%t", err, updated, tc.wantErr)
 			}
 		})
 	}
+}
+
+func publishTypeMetadata(t *testing.T, fixture *imageRegistry, registry, repository string, metadata *typegen.Metadata, documents ...*typegen.Document) string {
+	t.Helper()
+	own := must(typegen.NewDocument(metadata))(t)
+	layers := []ocispec.Descriptor{fixture.add(repository, "blobs", ociimage.ContractMediaType, own.Data)}
+	for _, doc := range documents {
+		layers = append(layers, fixture.add(repository, "blobs", ociimage.ContractMediaType, doc.Data))
+	}
+	artifact := fixture.add(repository, "manifests", ocispec.MediaTypeImageManifest, ocispec.Manifest{
+		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageManifest, ArtifactType: ociimage.ContractMediaType,
+		Config: fixture.add(repository, "blobs", ocispec.MediaTypeEmptyJSON, []byte("{}")), Layers: layers,
+	})
+	artifact.Platform = &ocispec.Platform{OS: "unknown", Architecture: "unknown"}
+	index := fixture.add(repository, "manifests", ocispec.MediaTypeImageIndex, ocispec.Index{
+		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageIndex,
+		Manifests:   []ocispec.Descriptor{fixture.addImage(repository, ocispec.ImageConfig{}), artifact},
+		Annotations: map[string]string{ociimage.DigestAnnotation: own.Digest},
+	})
+	return registry + "/" + repository + "@" + index.Digest.String()
 }

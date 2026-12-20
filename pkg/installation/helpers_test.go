@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -26,7 +26,6 @@ import (
 	"github.com/opencontainers/go-digest"
 	"github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
-	"golang.org/x/oauth2"
 	"k8s.io/apimachinery/pkg/util/wait"
 	testingclock "k8s.io/utils/clock/testing"
 	"oras.land/oras-go/v2/content"
@@ -280,20 +279,23 @@ func machineAuthServer(t *testing.T, tokenHandler http.HandlerFunc) *httptest.Se
 	return server
 }
 
-func newManager(t *testing.T, server *httptest.Server, path string) *Client {
+// signIn runs holon login against mux, then waits out the device flow's polling interval.
+func signIn(t *testing.T, auth ClientConfig, origin string, mux *http.ServeMux) {
 	t.Helper()
-	return must(NewClient(t.Context(), ClientConfig{Origin: server.URL, ConfigDir: path, HTTPClient: server.Client()}))(t)
-}
-
-func seedAdminCredentials(t *testing.T, manager *Client, token oauth2.Token) {
-	t.Helper()
-	refresh := token.RefreshToken
-	token.RefreshToken = ""
-	manager.state = authState{
-		OAuth: credentialTarget(manager.info.OAuth), Version: "test", Refresh: refresh,
-		Access: map[string]*oauth2.Token{manager.info.OAuth.AdminAudience: &token},
-	}
-	ok(t, manager.withLock(t.Context(), func() error { return manager.writeState(manager.state) }))
+	auth.Origin = ""
+	auth.HTTPClient = httpClient(func(r *http.Request) (*http.Response, error) {
+		clone := r.Clone(r.Context())
+		clone.Host = r.URL.Host
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, clone)
+		return rec.Result(), nil
+	})
+	synctest.Test(t, func(t *testing.T) {
+		if err := executeCommand(t.Context(), []string{"login", origin}, nil, nil, commandConfig{Auth: auth}); err != nil {
+			t.Fatalf("login %s: %v", origin, err)
+		}
+		time.Sleep(time.Minute)
+	})
 }
 
 func executeCommand(ctx context.Context, args []string, stdout, stderr io.Writer, config commandConfig) error {
@@ -366,8 +368,13 @@ func newRunHarness(t *testing.T) *runHarness {
 	h := &runHarness{mux: http.NewServeMux()}
 	h.registry, h.registryServer = buildRegistry(t)
 	h.control = newControlFixtures(t, h.mux)
+	h.control.Handle([]string{protocol.ToolGetIdentity}, nil, func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, map[string]any{"identity": map[string]any{"issuer": "https://identity.example", "subject": "user-1"}})
+	})
 	mountDeviceAuth(t, h.mux, func() string { return h.server.URL + "/" },
-		func(r *http.Request) { assertOrigin(t, r, h.baseHost) }, 3600, 0, nil)
+		func(r *http.Request) { assertOrigin(t, r, h.baseHost) }, 3600, 1, func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, map[string]any{"token_type": "Bearer", "access_token": "access-token", "refresh_token": "refresh-token", "expires_in": 3600})
+		})
 	return h
 }
 
@@ -376,17 +383,11 @@ func (h *runHarness) start(t *testing.T) {
 	h.server = httptest.NewTLSServer(h.mux)
 	t.Cleanup(h.server.Close)
 	h.baseHost = strings.TrimPrefix(h.server.URL, "https://")
-	stateDir := t.TempDir()
 	auth := ClientConfig{
-		Env: []string{"DOCKER_HOST=unix:///tmp/holon-test.sock"}, ConfigDir: stateDir,
+		Env: []string{"DOCKER_HOST=unix:///tmp/holon-test.sock"}, ConfigDir: t.TempDir(),
 		HTTPClient: originClient(h.server),
 	}
-	if manager := newManager(t, h.server, stateDir); manager.info.OAuth != nil {
-		seedAdminCredentials(t, manager, oauth2.Token{
-			AccessToken: "access-token", RefreshToken: "refresh-token", TokenType: "Bearer", Expiry: time.Now().Add(time.Hour),
-		})
-	}
-	testfiles.Write(t, stateDir, map[string]string{"config.json": fmt.Sprintf(`{"origin":%q}`, h.server.URL)})
+	signIn(t, auth, h.server.URL, h.mux)
 	registry, registryHost := h.registryServer, strings.TrimPrefix(h.registryServer.URL, "https://")
 	h.run = commandConfig{
 		RegistryHTTPClient: httpClient(func(r *http.Request) (*http.Response, error) {
@@ -411,18 +412,6 @@ func startDev(t *testing.T, config commandConfig, args ...string) (stdout, stder
 	done := make(chan error, 1)
 	go func() { done <- executeCommand(ctx, append([]string{"dev"}, args...), stdout, stderr, config) }()
 	return stdout, stderr, func() error { cancel(); return <-done }
-}
-
-func apiSession(names ...string) map[string]any {
-	apps := make([]protocol.App, 0, len(names))
-	for _, name := range names {
-		apps = append(apps, protocol.App{Name: name})
-	}
-	return map[string]any{
-		"name": "gentle-otter-482", "endpoints": []protocol.SessionEndpoint{{Name: "alpha"}},
-		"conditions": []map[string]any{{"type": "Ready", "status": "True", "reason": "Ready", "message": ""}},
-		"revision":   "1", "apps": apps,
-	}
 }
 
 type registryItem struct {
@@ -528,6 +517,19 @@ func (r *imageRegistry) addIndex(repo string, config ocispec.ImageConfig) ocispe
 	return r.add(repo, "manifests", ocispec.MediaTypeImageIndex, ocispec.Index{
 		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageIndex,
 		Manifests: []ocispec.Descriptor{r.addImage(repo, config)},
+	})
+}
+
+func (r *imageRegistry) fetch(repo string) content.Fetcher {
+	return content.FetcherFunc(func(_ context.Context, target ocispec.Descriptor) (io.ReadCloser, error) {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		for _, kind := range []string{"manifests", "blobs"} {
+			if item, ok := r.items[repo+"/"+kind+"/"+target.Digest.String()]; ok {
+				return io.NopCloser(bytes.NewReader(item.data)), nil
+			}
+		}
+		return nil, io.EOF
 	})
 }
 
@@ -693,4 +695,13 @@ func overlayEntries(t *testing.T, overlay []byte) map[string][]byte {
 		data, _ := io.ReadAll(archive)
 		entries[header.Name] = append(data, header.Linkname...)
 	}
+}
+
+func hasClient(files map[string][]byte, slot, token string) bool {
+	for name, data := range files {
+		if strings.HasPrefix(name, slot+"/") && bytes.Contains(data, []byte(token)) {
+			return true
+		}
+	}
+	return false
 }

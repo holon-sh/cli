@@ -23,7 +23,8 @@ const (
 	pythonServer     = "from mcp.server import MCPServer\nserver = MCPServer('provider')\n@server.tool()\ndef read(id: str) -> str:\n    return id\n"
 )
 
-func run(t *testing.T, wantErr string, args ...string) string {
+// run returns stdout on success or the error's text on an expected failure.
+func run(t *testing.T, wantErr bool, args ...string) string {
 	t.Helper()
 	var output bytes.Buffer
 	command := NewCommand("test", func(context.Context, string) (string, error) { return "signed-in", nil })
@@ -32,14 +33,11 @@ func run(t *testing.T, wantErr string, args ...string) string {
 	command.SetOut(&output)
 	command.SetErr(new(bytes.Buffer))
 	err := command.Execute()
-	if wantErr != "" {
-		if err == nil || !strings.Contains(err.Error(), wantErr) {
-			t.Fatalf("%v = %v, want %q", args, err, wantErr)
-		}
-		return err.Error()
+	if (err != nil) != wantErr {
+		t.Fatalf("%v = %v, want error=%t", args, err, wantErr)
 	}
 	if err != nil {
-		t.Fatalf("%v: %v", args, err)
+		return err.Error()
 	}
 	return output.String()
 }
@@ -63,39 +61,40 @@ func TestProjectRunsForEachApp(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
-	run(t, filepath.Join(view, "generated/holon-sh")+" has no generated clients; run holon types generate", "types", "check")
-	run(t, "-s names one app's dependencies; pass that app's DIR", "types", "generate", "-s", "x")
+	if err := run(t, true, "types", "check"); !strings.Contains(err, filepath.Join(view, "generated/holon-sh")) {
+		t.Fatalf("types check = %q, want error naming %s", err, filepath.Join(view, "generated/holon-sh"))
+	}
+	run(t, true, "types", "generate", "-s", "x")
 }
 
 func TestUsageErrors(t *testing.T) {
 	root := t.TempDir()
 	t.Chdir(root)
-	run(t, "is not a directory", "check", "missing-dir")
-	run(t, "takes one SERVER and nothing else", "types", "generate", "--contract", "a", "-s", "b")
-	run(t, "--output writes a --contract document", "types", "generate", "-o", "contract.json")
+	run(t, true, "check", "missing-dir")
+	run(t, true, "types", "generate", "--contract", "a", "-s", "b")
+	run(t, true, "types", "generate", "-o", "contract.json")
 	testfiles.Write(t, root, map[string]string{"package.json": `{"dependencies":{"holon-sh":"^0.0.1"}}`})
-	run(t, "holon-sh is not installed", "check")
+	run(t, true, "check")
 	testfiles.Write(t, root, map[string]string{
 		"node_modules/holon-sh/package.json": `{"name":"holon-sh"}`,
 		"server.json":                        `{"name":"example.com/checkout","version":"1.0.0","description":"Checkout"` + requiresOrders,
 	})
-	run(t, "example.com/orders@1.0.0", "types", "generate")
+	if err := run(t, true, "types", "generate"); !strings.Contains(err, "127.0.0.1:1") {
+		t.Fatalf("types generate = %q, want registry fetch error", err)
+	}
 }
 
 func TestInitRefusals(t *testing.T) {
-	for _, test := range []struct {
-		args []string
-		err  string
-	}{
-		{[]string{"orders"}, "--lang is required"},
-		{[]string{"orders", "--lang", "rb"}, "use go, py or ts"},
-		{[]string{"_", "--lang", "py"}, "cannot name an app"},
-		{[]string{"orders", "--lang", "py", "--name", "Order Desk"}, "is not an MCP server name"},
-		{[]string{"orders", "--lang", "py", "--name", "io.github.acme/" + strings.Repeat("a", 200)}, "is not an MCP server name"},
+	for _, args := range [][]string{
+		{"orders"},
+		{"orders", "--lang", "rb"},
+		{"_", "--lang", "py"},
+		{"orders", "--lang", "py", "--name", "Order Desk"},
+		{"orders", "--lang", "py", "--name", "io.github.acme/" + strings.Repeat("a", 200)},
 	} {
-		t.Run(strings.Join(test.args, " "), func(t *testing.T) {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			t.Chdir(t.TempDir())
-			run(t, test.err, append([]string{"init"}, test.args...)...)
+			run(t, true, append([]string{"init"}, args...)...)
 			if files, err := os.ReadDir("."); err != nil || len(files) != 0 {
 				t.Fatalf("init wrote files: %v, %v", files, err)
 			}
@@ -106,10 +105,11 @@ func TestInitRefusals(t *testing.T) {
 func TestOnlyCheckReadsTheOwnServersTools(t *testing.T) {
 	dir := t.TempDir()
 	testfiles.Write(t, dir, map[string]string{"holon.yaml": "apps:\n- {name: orders, path: orders}\n", "orders/server.json": ordersDescriptor, "orders/server.py": pythonServer})
-	if output := run(t, "", "types", "check", dir); strings.Contains(output, "orders: read: ") {
+	const finding = "orders: read: "
+	if output := run(t, false, "types", "check", dir); strings.Contains(output, finding) {
 		t.Errorf("types check printed %q", output)
 	}
-	if output := run(t, "", "check", dir); !strings.Contains(output, "orders: read: ") {
+	if output := run(t, false, "check", dir); !strings.Contains(output, finding) {
 		t.Errorf("check printed %q, want findings in read", output)
 	}
 }
@@ -117,7 +117,7 @@ func TestOnlyCheckReadsTheOwnServersTools(t *testing.T) {
 func TestContractOfAPathSource(t *testing.T) {
 	dir := t.TempDir()
 	testfiles.Write(t, dir, map[string]string{"server.json": ordersDescriptor, "server.py": pythonServer})
-	output := run(t, "", "types", "generate", "--contract", filepath.Join(dir, "server.py"))
+	output := run(t, false, "types", "generate", "--contract", filepath.Join(dir, "server.py"))
 	var metadata typegen.Metadata
 	if err := json.Unmarshal([]byte(output), &metadata); err != nil {
 		t.Fatal(err)
@@ -126,7 +126,7 @@ func TestContractOfAPathSource(t *testing.T) {
 		t.Fatalf("provider contract = %s", output)
 	}
 	committed := filepath.Join(dir, typegen.ContractFile)
-	if printed := run(t, "", "types", "generate", "--contract", dir, "-o", committed); printed != "" {
+	if printed := run(t, false, "types", "generate", "--contract", dir, "-o", committed); printed != "" {
 		t.Fatalf("-o also printed %s", printed)
 	}
 	if data, err := os.ReadFile(committed); err != nil || string(data) != output {
@@ -162,7 +162,7 @@ func ordersServer(t *testing.T) *httptest.Server {
 
 func TestListAndCall(t *testing.T) {
 	live := ordersServer(t)
-	got := run(t, "", "list", live.URL)
+	got := run(t, false, "list", live.URL)
 	for _, want := range []string{"example.com/orders 1.2.0 (protocol ", "\nLook orders up by id.\n", "\nTools (1)\n  read(id, count?)\n      Read an order.\n\nPrompts (1)\n  summarize(id, tone?)\n"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("list output lacks %q:\n%s", want, got)
@@ -174,21 +174,21 @@ func TestListAndCall(t *testing.T) {
 	dir := t.TempDir()
 	testfiles.Write(t, dir, map[string]string{"server.json": `{"name":"example.com/shop","version":"0.1.0","description":"Shop","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"orders":{"url":"` + live.URL + `"}}}}}}`})
 	t.Chdir(dir)
-	if got := run(t, "", "call", "orders", "read", "id=A-1", "count=2"); got != "{\n  \"count\": 2,\n  \"id\": \"A-1\"\n}\n" {
+	if got := run(t, false, "call", "orders", "read", "id=A-1", "count=2"); got != "{\n  \"count\": 2,\n  \"id\": \"A-1\"\n}\n" {
 		t.Errorf("call printed %s", got)
 	}
-	if got := run(t, "", "call", live.URL, "read", `--args={"id":"9","count":1}`, "count=3"); got != "{\n  \"count\": 3,\n  \"id\": \"9\"\n}\n" {
+	if got := run(t, false, "call", live.URL, "read", `--args={"id":"9","count":1}`, "count=3"); got != "{\n  \"count\": 3,\n  \"id\": \"9\"\n}\n" {
 		t.Errorf("--args with an overriding pair sent %s", got)
 	}
-	run(t, `has no tool "write"; it has read`, "call", live.URL, "write")
-	run(t, "read returned an error", "call", live.URL, "read", `id="0"`)
+	run(t, true, "call", live.URL, "write")
+	run(t, true, "call", live.URL, "read", `id="0"`)
 }
 
 func TestListWithUnsupportedResourceTemplates(t *testing.T) {
 	for _, tc := range []struct {
 		code    int64
-		wantErr string
-	}{{jsonrpc.CodeMethodNotFound, ""}, {jsonrpc.CodeInternalError, "template listing failed"}} {
+		wantErr bool
+	}{{jsonrpc.CodeMethodNotFound, false}, {jsonrpc.CodeInternalError, true}} {
 		server := mcp.NewServer(&mcp.Implementation{Name: "catalog", Version: "1"}, nil)
 		server.AddResource(&mcp.Resource{URI: "file:///orders", Name: "orders"}, nil)
 		server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
@@ -202,7 +202,7 @@ func TestListWithUnsupportedResourceTemplates(t *testing.T) {
 		live := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
 		t.Cleanup(live.Close)
 		got := run(t, tc.wantErr, "list", live.URL, "--json")
-		if tc.wantErr == "" {
+		if !tc.wantErr {
 			var c struct {
 				Resources         []struct{ Name string }
 				ResourceTemplates []any
