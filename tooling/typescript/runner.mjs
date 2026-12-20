@@ -12,7 +12,7 @@ import { createSandbox, MissingPackage } from "./sandbox.mjs";
 const anything = { "~standard": { version: 1, vendor: "holon", validate: value => ({ value }) } };
 
 process.env.TZ = "UTC";
-const [root, entry, extensions, clients, ...methods] = process.argv.slice(3);
+const [root, entry, extensions, clients, ...methods] = process.argv.slice(2);
 const result = await contract(resolve(root), entry, JSON.parse(extensions), JSON.parse(clients), methods);
 if (result.diagnostic) process.stderr.write(`${result.diagnostic}\n${result.missing ? `${result.missing}\n` : ""}`, () => process.exit(result.missing ? 3 : 2));
 else process.stdout.write(JSON.stringify(result), () => process.exit(0));

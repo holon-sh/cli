@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/holon-sh/cli/internal/clientutil"
 	_ "github.com/holon-sh/sdk-go"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -35,12 +36,8 @@ func typeScriptApp(t *testing.T) string {
 	put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","allowImportingTsExtensions":true}}`)
 	put(t, app, ".gitignore", "node_modules\n")
 	modules, err := filepath.Abs("../../tooling/typescript/node_modules")
-	if err == nil {
-		err = os.Symlink(modules, filepath.Join(app, "node_modules"))
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
+	must(t, os.Symlink(modules, filepath.Join(app, "node_modules")))
 	return app
 }
 
@@ -73,11 +70,9 @@ func ordersServer(t *testing.T) string {
 	server.AddResource(&mcp.Resource{URI: "orders://summary", Name: "summary", Meta: mcp.Meta{"sh.holon/outputSchema": caller}}, func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: "orders://summary", MIMEType: "application/json", Text: `{"caller":"anyone"}`}}}, nil
 	})
-	if err := mcp.AddReceivingCustomMethod(server, "events/list", func(context.Context, *mcp.ServerSession, *listEventsParams) (*listEventsResult, error) {
+	must(t, mcp.AddReceivingCustomMethod(server, "events/list", func(context.Context, *mcp.ServerSession, *listEventsParams) (*listEventsResult, error) {
 		return &listEventsResult{Events: []Event{{Name: "order.paid", Input: id, Payload: caller}}}, nil
-	}); err != nil {
-		t.Fatal(err)
-	}
+	}))
 	handler, mux := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true}), http.NewServeMux()
 	mux.Handle("/{$}", handler)
 	mux.Handle("/mcp/shop", handler)
@@ -105,13 +100,9 @@ func generateShop(t *testing.T, app, orders string, others ...Source) {
 	t.Helper()
 	put(t, app, "pets.yaml", pets)
 	c, err := AppConsumer("shop", app)
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	c.Sources = append(others, Source{Alias: "orders", Server: Endpoint(orders)}, Source{Alias: "pet-shop", Server: OpenAPI(filepath.Join(app, "pets.yaml"))})
-	if err := Generate(t.Context(), []Consumer{*c}, Options{}); err != nil {
-		t.Fatal(err)
-	}
+	must(t, Generate(t.Context(), []Consumer{*c}, Options{}))
 }
 
 func accepts(t *testing.T, app string) {
@@ -178,7 +169,7 @@ const bound = createApps({ shop: { endpoint: process.env.ORDERS_MCP_URL!, scoped
 console.log(caller, (await bound.shop.tools.get_order({ id: "1" })).caller);
 await page.close();
 `)
-	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{}); err != nil || isFile(filepath.Join(app, "generated/holon-sh/index.mjs")) {
+	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{}); err != nil || clientutil.IsFile(filepath.Join(app, "generated/holon-sh/index.mjs")) {
 		t.Fatalf("listing the server before its clients exist: %v", err)
 	}
 	for range 2 {
@@ -316,5 +307,42 @@ func main() {
 	runs(t, app, orders, `true <nil> {"app":"orders","name":"get_order","arguments":{"id":"1"}} 1`, "go", "run", ".")
 	if page := read(t, app, "generated/holon-ui/index.mjs"); strings.Contains(page, "connect") {
 		t.Fatalf("the page of a server without a contract connects to it: %s", page)
+	}
+}
+
+func TestTypeScriptCheckDiscovery(t *testing.T) {
+	t.Parallel()
+	need(t, "typescript")
+	tsc, err := filepath.Abs("../../tooling/typescript/node_modules/typescript/bin/tsc")
+	must(t, err)
+	app := t.TempDir()
+	// A compiler package that exposes bin.tsc without a JavaScript API, as TypeScript 7 does.
+	put(t, app, "node_modules/typescript/package.json", `{"bin":{"tsc":"compiler.cjs"}}`)
+	put(t, app, "node_modules/typescript/compiler.cjs", fmt.Sprintf("require(%q);", tsc))
+	put(t, app, "package.json", `{"type":"module"}`)
+	put(t, app, "packages/api/package.json", `{"type":"module"}`)
+	put(t, app, "packages/api/check.ts", "export const total = 1;")
+	put(t, app, "packages/api/wrong.ts", `export const wrong: number = "wrong";`)
+	project := filepath.Join(app, "packages", "api")
+	runCheck := func(entry string) (string, error) {
+		var out bytes.Buffer
+		err := checkLanguage(t.Context(), project, entry, "typescript", Options{Stdout: &out, Stderr: &out})
+		return out.String(), err
+	}
+	if _, err := runCheck(""); err == nil || !strings.Contains(err.Error(), "no tsconfig.json") {
+		t.Fatalf("without tsconfig: %v", err)
+	}
+	if out, err := runCheck("wrong.ts"); err == nil || !strings.Contains(out, "wrong.ts") {
+		t.Fatalf("entry without tsconfig: %v\n%s", err, out)
+	}
+	opts := `{"strict":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","types":[]}`
+	put(t, app, "tsconfig.json", `{"compilerOptions":`+opts+`}`)
+	if out, err := runCheck(""); err == nil || !strings.Contains(out, "wrong.ts") {
+		t.Fatalf("ancestor tsconfig: %v\n%s", err, out)
+	}
+	// The application's file selection takes precedence over entry/discovery.
+	put(t, app, "tsconfig.json", `{"compilerOptions":`+opts+`,"files":["packages/api/check.ts"]}`)
+	if out, err := runCheck("wrong.ts"); err != nil {
+		t.Fatalf("tsconfig files selection: %v\n%s", err, out)
 	}
 }

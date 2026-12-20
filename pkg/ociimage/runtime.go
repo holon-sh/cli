@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -26,11 +26,9 @@ import (
 	"oras.land/oras-go/v2/content"
 )
 
-type bridge struct {
-	Layer  ocispec.Descriptor `json:"layer"`
-	DiffID digest.Digest      `json:"diffID"`
-	Binary digest.Digest      `json:"binary"`
-}
+type bridgeDigests struct{ diffID, binary digest.Digest }
+
+var cachedBridges sync.Map
 
 // WriteBridges writes each linux-<architecture> mcp-bridge executable in binaries into dir as the image layer AdaptOptions.Bridges reads.
 func WriteBridges(dir string, binaries fs.FS) error {
@@ -45,27 +43,47 @@ func WriteBridges(dir string, binaries fs.FS) error {
 		}
 		var compressed bytes.Buffer
 		zipper := gzip.NewWriter(&compressed)
-		diffID := digest.Canonical.Digester()
-		writer := tar.NewWriter(io.MultiWriter(zipper, diffID.Hash()))
-		header := &tar.Header{Name: strings.TrimPrefix(BridgePath, "/"), Mode: 0o755, Size: int64(len(executable)), Typeflag: tar.TypeReg}
-		_ = writer.WriteHeader(header)
+		writer := tar.NewWriter(zipper)
+		_ = writer.WriteHeader(&tar.Header{Name: strings.TrimPrefix(BridgePath, "/"), Mode: 0o755, Size: int64(len(executable)), Typeflag: tar.TypeReg})
 		_, _ = writer.Write(executable)
-		_ = writer.Close()
-		_ = zipper.Close()
-		metadata, _ := json.Marshal(bridge{Layer: content.NewDescriptorFromBytes(ocispec.MediaTypeImageLayerGzip, compressed.Bytes()), DiffID: diffID.Digest(), Binary: digest.FromBytes(executable)})
-		path := filepath.Join(dir, name)
-		if err := errors.Join(os.WriteFile(path+".tar.gz", compressed.Bytes(), 0o644), os.WriteFile(path+".json", metadata, 0o644)); err != nil {
+		_ = errors.Join(writer.Close(), zipper.Close())
+		if err := os.WriteFile(filepath.Join(dir, name+".tar.gz"), compressed.Bytes(), 0o644); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+func bridgeLayerDigests(layerDigest digest.Digest, data []byte) (bridgeDigests, error) {
+	if cached, ok := cachedBridges.Load(layerDigest); ok {
+		return cached.(bridgeDigests), nil
+	}
+	zipper, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return bridgeDigests{}, err
+	}
+	defer zipper.Close()
+	raw, err := io.ReadAll(zipper)
+	if err != nil {
+		return bridgeDigests{}, err
+	}
+	archive := tar.NewReader(bytes.NewReader(raw))
+	if _, err := archive.Next(); err != nil {
+		return bridgeDigests{}, err
+	}
+	binary, err := io.ReadAll(archive)
+	if err != nil {
+		return bridgeDigests{}, err
+	}
+	digests := bridgeDigests{diffID: digest.FromBytes(raw), binary: digest.FromBytes(binary)}
+	cachedBridges.Store(layerDigest, digests)
+	return digests, nil
+}
+
 type AdaptOptions struct {
-	Origin        string
-	Source        string
-	CheckedLayers *sync.Map
-	Bridges       fs.FS
+	Origin, Source string
+	CheckedLayers  *sync.Map
+	Bridges        fs.FS
 }
 
 // AdaptRuntime starts a stdio image's entrypoint and command under mcp-bridge, which serves them over HTTP on port 3000.
@@ -73,65 +91,48 @@ func AdaptRuntime(ctx context.Context, repository oras.Target, image *Image, opt
 	if image.OS != "linux" || image.platform != nil && image.platform.Architecture != image.Architecture {
 		return errors.New("stdio image platform does not match Linux image configuration")
 	}
-	name := "linux-" + image.Architecture
-	metadata, err := fs.ReadFile(options.Bridges, name+".json")
+	data, err := fs.ReadFile(options.Bridges, "linux-"+image.Architecture+".tar.gz")
 	if errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("unsupported bridge architecture %q", image.Architecture)
 	}
 	if err != nil {
 		return err
 	}
-	var payload bridge
-	if err := json.Unmarshal(metadata, &payload); err != nil {
-		return err
-	}
-	for _, layer := range image.Layers {
-		if err := checkLayer(ctx, repository, options.CheckedLayers, layer); err != nil {
-			return err
-		}
-	}
-	if image.Runtime == nil {
-		return errors.New("image has no runtime configuration")
-	}
-	launcher := []string{
-		BridgePath, "serve", "--listen", ":3000", "--protocol-version", mcpbridge.ProtocolVersion, "--allow-origin", options.Origin, "--",
-	}
-	var executable string
-	for _, args := range [][]string{image.Config.Entrypoint, image.Config.Cmd} {
-		if len(args) != 0 {
-			executable = args[0]
-			break
-		}
-	}
-	if executable == "" {
-		return errors.New("stdio image has no executable entrypoint or command")
-	}
-	image.Runtime["Entrypoint"], _ = json.Marshal(append(launcher, image.Config.Entrypoint...))
-	image.Runtime["Cmd"], _ = json.Marshal(image.Config.Cmd)
-	image.Runtime["StopSignal"] = json.RawMessage(`"SIGTERM"`)
-	labels := map[string]string{}
-	maps.Copy(labels, image.Config.Labels)
-	labels["sh.holon.bridge.runtime"], labels["sh.holon.bridge.source"] = payload.Binary.String(), options.Source
-	image.Runtime["Labels"], _ = json.Marshal(labels)
-	layer := payload.Layer
-	layer.MediaType = image.layerMediaType
-	exists, err := repository.Exists(ctx, layer)
+	layer := content.NewDescriptorFromBytes(image.layerMediaType, data)
+	digests, err := bridgeLayerDigests(layer.Digest, data)
 	if err != nil {
 		return err
 	}
-	if !exists {
-		data, err := fs.ReadFile(options.Bridges, name+".tar.gz")
-		if err != nil {
+	for _, existing := range image.Layers {
+		if err := checkLayer(ctx, repository, options.CheckedLayers, existing); err != nil {
 			return err
 		}
+	}
+	if image.Config == nil {
+		return errors.New("image has no runtime configuration")
+	}
+	if cmd := slices.Concat(image.Config.Entrypoint, image.Config.Cmd); len(cmd) == 0 || cmd[0] == "" {
+		return errors.New("stdio image has no executable entrypoint or command")
+	}
+	launcher := []string{BridgePath, "serve", "--listen", ":3000", "--protocol-version", mcpbridge.ProtocolVersion, "--allow-origin", options.Origin, "--"}
+	image.Config.Entrypoint, image.Config.StopSignal = append(launcher, image.Config.Entrypoint...), "SIGTERM"
+	labels := maps.Clone(image.Config.Labels)
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	labels["sh.holon.bridge.runtime"], labels["sh.holon.bridge.source"] = digests.binary.String(), options.Source
+	image.Config.Labels = labels
+	if exists, err := repository.Exists(ctx, layer); err != nil {
+		return err
+	} else if !exists {
 		if err := repository.Push(ctx, layer, bytes.NewReader(data)); err != nil {
 			return err
 		}
 	}
-	if image.RootFS.Type != "layers" || len(image.RootFS.DiffIDs) != len(image.Layers)+len(image.appended) {
+	if image.RootFS.Type != "layers" || len(image.RootFS.DiffIDs) != len(image.Layers) {
 		return errors.New("image rootfs does not match its layers")
 	}
-	image.AppendLayer(layer, payload.DiffID, "holon stdio bridge")
+	image.AppendLayer(layer, digests.diffID, "holon stdio bridge")
 	return nil
 }
 
@@ -170,8 +171,7 @@ func checkLayer(ctx context.Context, repository oras.Target, checkedLayers *sync
 	default:
 		return fmt.Errorf("unsupported stdio image layer %q", descriptor.MediaType)
 	}
-	archive := tar.NewReader(reader)
-	reserved := strings.TrimPrefix(BridgePath, "/")
+	archive, reserved := tar.NewReader(reader), strings.TrimPrefix(BridgePath, "/")
 	for {
 		header, err := archive.Next()
 		if errors.Is(err, io.EOF) {
@@ -188,10 +188,7 @@ func checkLayer(ctx context.Context, repository oras.Target, checkedLayers *sync
 	if _, err := io.Copy(io.Discard, io.MultiReader(reader, verified)); err != nil {
 		return err
 	}
-	if err := verified.Verify(); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
+	if err := errors.Join(verified.Verify(), ctx.Err()); err != nil {
 		return err
 	}
 	checkedLayers.Store(key, struct{}{})

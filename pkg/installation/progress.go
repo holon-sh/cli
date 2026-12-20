@@ -1,11 +1,11 @@
 package installation
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -14,10 +14,10 @@ import (
 	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/opencontainers/go-digest"
 	"golang.org/x/sync/errgroup"
-	"golang.org/x/term"
 	"k8s.io/utils/clock"
 )
 
@@ -42,24 +42,16 @@ func newProgressOutput(stdout, stderr io.Writer, verbose bool, clock clock.Passi
 		writer: &buildLog{writer: stderr}, verbose: verbose, clock: clock,
 		statuses: map[string]tea.ProgramStatus{}, started: map[string]time.Time{}, found: map[string]string{},
 	}
-	_, outTerminal := terminalFile(stdout)
-	_, errTerminal := terminalFile(stderr)
+	_, outTerminal := clientutil.TerminalFile(stdout)
+	_, errTerminal := clientutil.TerminalFile(stderr)
 	if !outTerminal || !errTerminal {
 		return output, stdout, output.writer
 	}
-	output.program = tea.NewProgram(newProgressModel(), tea.WithOutput(stderr), tea.WithInput(nil), tea.WithoutSignalHandler())
+	output.program = tea.NewProgram(&progressModel{spinner: spinner.New(spinner.WithSpinner(spinner.MiniDot))}, tea.WithOutput(stderr), tea.WithInput(nil), tea.WithoutSignalHandler())
 	output.writer = output
-	output.renderer.Go(func() error {
-		_, err := output.program.Run()
-		return err
-	})
+	output.renderer.Go(func() error { _, err := output.program.Run(); return err })
 	output.program.Send(tea.RawMsg{Msg: ansi.ClearProgramStatusID(progressStatusID(""))})
 	return output, output, output
-}
-
-func terminalFile(stream any) (*os.File, bool) {
-	file, ok := stream.(*os.File)
-	return file, ok && term.IsTerminal(int(file.Fd()))
 }
 
 func (o *progressOutput) Write(data []byte) (int, error) {
@@ -67,31 +59,25 @@ func (o *progressOutput) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-func (o *progressOutput) headline(message string, state tea.ProgramState) {
-	o.status("", message, state)
-}
-
-func (o *progressOutput) working(app string) {
-	o.status(app, "", tea.ProgramStateWorking)
-}
-
-func (o *progressOutput) ready(app string) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if o.statuses[app].State != tea.ProgramStateError {
-		o.show(app, fmt.Sprintf("ready in %.1f s", o.clock.Since(o.started[app]).Seconds()), tea.ProgramStateDone)
-	}
-}
-
+func (o *progressOutput) headline(message string, state tea.ProgramState) { o.status("", message, state) }
+func (o *progressOutput) working(app string)                              { o.status(app, "", tea.ProgramStateWorking) }
 func (o *progressOutput) failed(app, reason string) {
 	o.status(app, strings.TrimSuffix("failed: "+reason, ": "), tea.ProgramStateError)
 }
 
+func (o *progressOutput) ready(app string) {
+	o.showUnlessFailed(app, func() string { return fmt.Sprintf("ready in %.1f s", o.clock.Since(o.started[app]).Seconds()) }, tea.ProgramStateDone)
+}
+
 func (o *progressOutput) unrecorded(app string, cause error) {
+	o.showUnlessFailed(app, func() string { return fmt.Sprintf("serves this save, but a restart loses it: %v", cause) }, tea.ProgramStateError)
+}
+
+func (o *progressOutput) showUnlessFailed(app string, message func() string, state tea.ProgramState) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.statuses[app].State != tea.ProgramStateError {
-		o.show(app, fmt.Sprintf("serves this save, but a restart loses it: %v", cause), tea.ProgramStateError)
+		o.show(app, message(), state)
 	}
 }
 
@@ -126,11 +112,10 @@ func (o *progressOutput) problem(name string, err error) {
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if _, shown := o.statuses[name]; !shown {
-		return
+	if _, shown := o.statuses[name]; shown {
+		delete(o.statuses, name)
+		o.publish(progressRemove(name), ansi.ClearProgramStatusID(progressStatusID(name)), name, "ok")
 	}
-	delete(o.statuses, name)
-	o.publish(progressRemove(name), ansi.ClearProgramStatusID(progressStatusID(name)), name, "ok")
 }
 
 func (o *progressOutput) findings(app string, findings []typegen.Finding) {
@@ -149,7 +134,6 @@ func (o *progressOutput) findings(app string, findings []typegen.Finding) {
 	}
 }
 
-// publish sends a row change and an OSC report on a terminal, or prints one line of plain output.
 func (o *progressOutput) publish(change tea.Msg, report, name, message string) {
 	if o.program == nil {
 		if message != "" {
@@ -172,13 +156,13 @@ func newProgressStatus(title, message string, state tea.ProgramState) tea.Progra
 	return tea.ProgramStatus{App: "holon", ID: progressStatusID(title), Title: title, Message: message, State: state}
 }
 
-type progressPreview string
-type progressRemove string
-type progressFinished tea.ProgramStatus
+type (
+	progressPreview  string
+	progressRemove   string
+	progressFinished tea.ProgramStatus
+)
 
-func (o *progressOutput) endpoints(
-	stdout io.Writer, heading string, manager *Client, name string, apps []manifestApp, provisional bool,
-) error {
+func (o *progressOutput) endpoints(stdout io.Writer, heading string, manager *Client, name string, apps []manifestApp, provisional bool) error {
 	block, err := manager.summary(name, apps)
 	if err != nil || block == "" {
 		return err
@@ -206,11 +190,10 @@ func (o *progressOutput) endpoints(
 func (o *progressOutput) finish(err error, message string) error {
 	if o.program != nil {
 		state := tea.ProgramStateDone
-		if err != nil {
+		if errors.Is(err, context.Canceled) {
+			state, message = tea.ProgramStateIdle, "Canceled"
+		} else if err != nil {
 			state, message = tea.ProgramStateError, err.Error()
-			if errors.Is(err, context.Canceled) {
-				state, message = tea.ProgramStateIdle, "Canceled"
-			}
 		}
 		status := newProgressStatus("", message, state)
 		o.mu.Lock()
@@ -238,9 +221,7 @@ func (o *progressOutput) measure(name, phase string) func() {
 		return func() {}
 	}
 	started := o.clock.Now()
-	return func() {
-		_, _ = fmt.Fprintf(o.writer, "Timing %s %s: %s\n", name, phase, o.clock.Since(started).Round(time.Millisecond))
-	}
+	return func() { _, _ = fmt.Fprintf(o.writer, "Timing %s %s: %s\n", name, phase, o.clock.Since(started).Round(time.Millisecond)) }
 }
 
 type progressModel struct {
@@ -248,10 +229,6 @@ type progressModel struct {
 	items   []tea.ProgramStatus
 	status  tea.ProgramStatus
 	spinner spinner.Model
-}
-
-func newProgressModel() *progressModel {
-	return &progressModel{spinner: spinner.New(spinner.WithSpinner(spinner.MiniDot))}
 }
 
 func (m *progressModel) Init() tea.Cmd { return nil }
@@ -264,29 +241,28 @@ func (m *progressModel) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.ProgramStatus:
 		if change.Title == "" {
 			m.status = change
-		} else if index, found := m.findRow(change.Title); found {
-			m.items[index] = change
+		} else if i, found := m.findRow(change.Title); found {
+			m.items[i] = change
 		} else {
-			m.items = slices.Insert(m.items, index, change)
+			m.items = slices.Insert(m.items, i, change)
 		}
 	case progressRemove:
-		if index, found := m.findRow(string(change)); found {
-			m.items = slices.Delete(m.items, index, index+1)
+		if i, found := m.findRow(string(change)); found {
+			m.items = slices.Delete(m.items, i, i+1)
 		}
 	case progressFinished:
 		m.status = tea.ProgramStatus(change)
 		for i := range m.items {
-			row := &m.items[i]
-			if row.State == tea.ProgramStateWorking {
-				row.State, row.Message = tea.ProgramStateIdle, "not updated"
+			if m.items[i].State == tea.ProgramStateWorking {
+				m.items[i].State, m.items[i].Message = tea.ProgramStateIdle, "not updated"
 			}
 		}
 		return m, nil
 	default:
 		var command tea.Cmd
 		m.spinner, command = m.spinner.Update(message)
-		if command != nil && !m.working() {
-			command = nil
+		if !m.working() {
+			return m, nil
 		}
 		return m, command
 	}
@@ -294,9 +270,7 @@ func (m *progressModel) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *progressModel) findRow(title string) (int, bool) {
-	return slices.BinarySearchFunc(m.items, title, func(row tea.ProgramStatus, title string) int {
-		return strings.Compare(row.Title, title)
-	})
+	return slices.BinarySearchFunc(m.items, title, func(row tea.ProgramStatus, title string) int { return strings.Compare(row.Title, title) })
 }
 
 func (m *progressModel) working() bool {
@@ -304,16 +278,10 @@ func (m *progressModel) working() bool {
 }
 
 func (m *progressModel) indicator(state tea.ProgramState) string {
-	switch state {
-	case tea.ProgramStateWorking:
+	if state == tea.ProgramStateWorking {
 		return m.spinner.View()
-	case tea.ProgramStateDone:
-		return "✓"
-	case tea.ProgramStateError:
-		return "✗"
-	default:
-		return " "
 	}
+	return cmp.Or(map[tea.ProgramState]string{tea.ProgramStateDone: "✓", tea.ProgramStateError: "✗"}[state], " ")
 }
 
 func (m *progressModel) View() tea.View {

@@ -3,8 +3,6 @@ package typegen
 import (
 	"bytes"
 	"cmp"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +17,7 @@ import (
 	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/moby/patternmatcher"
 	"github.com/moby/patternmatcher/ignorefile"
+	"github.com/opencontainers/go-digest"
 )
 
 // SourceRules decide which files in an application directory are its source.
@@ -43,18 +42,15 @@ func ReadSourceRules(root string) (*SourceRules, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &SourceRules{root: root, top: cmp.Or(CheckoutRoot(root), root), docker: docker, patterns: map[string][]gitignore.Pattern{}}
-	data, err = os.ReadFile(filepath.Join(s.top, ".gitmodules"))
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	s := &SourceRules{root: root, top: cmp.Or(CheckoutRoot(root), root), docker: docker, submodules: map[string]bool{}, patterns: map[string][]gitignore.Pattern{}}
+	if data, err = os.ReadFile(filepath.Join(s.top, ".gitmodules")); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
 	modules := config.New()
 	if err := config.NewDecoder(bytes.NewReader(data)).Decode(modules); err != nil {
 		return nil, err
 	}
-	submodules := modules.Section("submodule").Subsections
-	s.submodules = make(map[string]bool, len(submodules))
-	for _, module := range submodules {
+	for _, module := range modules.Section("submodule").Subsections {
 		s.submodules[module.Option("path")] = true
 	}
 	return s, nil
@@ -62,9 +58,9 @@ func ReadSourceRules(root string) (*SourceRules, error) {
 
 // CheckoutRoot returns the nearest directory above dir that holds a .git entry, or "" outside a Git checkout.
 func CheckoutRoot(dir string) string {
-	for ; filepath.Dir(dir) != dir; dir = filepath.Dir(dir) {
-		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
-			return dir
+	for current := range ancestors(dir) {
+		if _, err := os.Lstat(filepath.Join(current, ".git")); err == nil {
+			return current
 		}
 	}
 	return ""
@@ -106,18 +102,15 @@ func (s *SourceRules) gitignored(path string, dir bool) (bool, error) {
 
 func (s *SourceRules) matchGitignore(relative string, parts []string, prefixLen int, dir bool) (gitignore.MatchResult, error) {
 	// Read from the checkout root down so errors surface in path order.
-	folder := strings.TrimSuffix(relative[:prefixLen], "/")
-	patterns, err := s.gitignorePatterns(folder)
+	patterns, err := s.gitignorePatterns(strings.TrimSuffix(relative[:prefixLen], "/"))
 	if err != nil {
 		return gitignore.NoMatch, err
 	}
 	if len(parts) > 1 {
-		match, err := s.matchGitignore(relative, parts[1:], prefixLen+len(parts[0])+1, dir)
-		if err != nil || match != gitignore.NoMatch {
+		if match, err := s.matchGitignore(relative, parts[1:], prefixLen+len(parts[0])+1, dir); err != nil || match != gitignore.NoMatch {
 			return match, err
 		}
 	}
-
 	// The deepest file and the last matching line within it take precedence.
 	for _, pattern := range slices.Backward(patterns) {
 		if match := pattern.Match(parts, dir); match != gitignore.NoMatch {
@@ -146,13 +139,15 @@ func (s *SourceRules) gitignorePatterns(folder string) ([]gitignore.Pattern, err
 }
 
 func inGeneratedSlot(root, path string) bool {
-	return slices.ContainsFunc(targets, func(target string) bool {
-		return lexicallyInside(path, slotDirectory(root, target)) && generatedSlot(root, target)
-	})
+	for target := range slots {
+		if clientutil.LexicallyInside(path, slotDirectory(root, target)) && generatedSlot(root, target) {
+			return true
+		}
+	}
+	return false
 }
 
-// SnapshotSource copies dir's source into destination, or only fingerprints it when destination is
-// empty.
+// SnapshotSource copies dir's source into destination, or only fingerprints it when destination is empty.
 func SnapshotSource(name, dir, destination string) (string, error) {
 	info, err := os.Lstat(dir)
 	if err != nil {
@@ -169,16 +164,15 @@ func SnapshotSource(name, dir, destination string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	hash := sha256.New()
+	digester := digest.Canonical.Digester()
+	hash := digester.Hash()
 	err = filepath.WalkDir(root, func(path string, item fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		ignored, below, err := rules.Ignored(path, item.IsDir())
-		if err != nil {
+		if ignored, below, err := rules.Ignored(path, item.IsDir()); err != nil {
 			return err
-		}
-		if ignored {
+		} else if ignored {
 			if item.IsDir() && below {
 				return filepath.SkipDir
 			}
@@ -214,11 +208,9 @@ func SnapshotSource(name, dir, destination string) (string, error) {
 			if err != nil {
 				return err
 			}
-			excluded, _, err := rules.Ignored(resolved, linked.IsDir())
-			if err != nil {
+			if excluded, _, err := rules.Ignored(resolved, linked.IsDir()); err != nil {
 				return err
-			}
-			if excluded {
+			} else if excluded {
 				return fmt.Errorf("source symlink targets an excluded file: %s", relative)
 			}
 			link, _ := filepath.Rel(filepath.Dir(path), resolved)
@@ -236,31 +228,28 @@ func SnapshotSource(name, dir, destination string) (string, error) {
 			return err
 		}
 		defer input.Close()
-		if destination == "" {
-			_, err := io.Copy(hash, input)
-			return err
+		var writer io.Writer = hash
+		var output *os.File
+		if destination != "" {
+			if output, err = os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, info.Mode().Perm()); err != nil {
+				return err
+			}
+			writer = io.MultiWriter(output, hash)
 		}
-		output, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, info.Mode().Perm())
-		if err != nil {
-			return err
+		_, copyErr := io.Copy(writer, input)
+		if output == nil {
+			return copyErr
 		}
-		_, copyErr := io.Copy(io.MultiWriter(output, hash), input)
 		return errors.Join(copyErr, output.Close(), os.Chtimes(target, info.ModTime(), info.ModTime()))
 	})
-	if err != nil {
-		return "", err
+	if err == nil && destination != "" {
+		if removeErr := os.Remove(filepath.Join(destination, dockerignoreFile)); !errors.Is(removeErr, fs.ErrNotExist) {
+			err = removeErr
+		}
 	}
-	if destination == "" {
-		return hex.EncodeToString(hash.Sum(nil)), nil
-	}
-	err = os.Remove(filepath.Join(destination, dockerignoreFile))
-	if errors.Is(err, fs.ErrNotExist) {
-		err = nil
-	}
-	return hex.EncodeToString(hash.Sum(nil)), err
+	return digester.Digest().Encoded(), err
 }
 
-// entryFiles are the server entry locations, relative to the application root.
 var entryFiles = []string{"server.py", "src/server.py", "server.ts", "src/server.ts", "server.js", "src/server.js", "server.go"}
 
 // SourceEntry returns the one server entry relative to root, or "" when there is none.

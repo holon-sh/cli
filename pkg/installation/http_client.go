@@ -1,6 +1,7 @@
 package installation
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -13,11 +14,13 @@ import (
 	"strings"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
+	bridgeproxy "github.com/holon-sh/mcp-bridge/proxy"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"k8s.io/utils/ptr"
 
 	"github.com/holon-sh/cli/internal/clientutil"
+	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
 )
 
@@ -31,7 +34,6 @@ const (
 var (
 	errInvalidIssuer     = errors.New("invalid issuer")
 	errMalformedResponse = errors.New("malformed response")
-	errResponseTooLarge  = errors.New("response too large")
 )
 
 type apiRequest struct {
@@ -43,56 +45,38 @@ type apiRequest struct {
 }
 
 type httpError struct {
-	StatusCode int
-	Code       string
-	Message    string
-	Output     string
-	MovedTo    string
+	StatusCode                        int
+	Code, Message, Output, MovedTo    string
 }
 
 func (e *httpError) Error() string {
-	if e.Code == "" {
-		return fmt.Sprintf("control API request returned status %d", e.StatusCode)
+	text := fmt.Sprintf("control API request returned status %d", e.StatusCode)
+	if e.Code != "" {
+		text += strings.TrimSuffix(fmt.Sprintf(" (%s): %s", e.Code, e.Message), ": ")
 	}
-	if e.Message != "" {
-		return fmt.Sprintf("control API request returned status %d (%s): %s", e.StatusCode, e.Code, e.Message)
-	}
-	return fmt.Sprintf("control API request returned status %d (%s)", e.StatusCode, e.Code)
+	return text
 }
 
-type apiClient struct {
-	baseURL         string
-	installationUID string
-	client          *http.Client
-}
-
-func newAPIClient(origin string, transport *http.Client) *apiClient {
+func noRedirectClient(transport *http.Client) *http.Client {
 	client := *cmp.Or(transport, http.DefaultClient)
-	client.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
-	return &apiClient{baseURL: origin, client: &client}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &client
 }
 
-func (c *apiClient) send(ctx context.Context, path string, request apiRequest, result any) error {
-	client := *c.client
-	reqCtx := ctx
-	method := http.MethodGet
-	switch {
-	case request.Body != nil:
-		method = http.MethodPost
-		var cancel context.CancelFunc
-		reqCtx, cancel = context.WithTimeout(ctx, 5*time.Minute)
-		defer cancel()
-		client.Timeout = 0
-	case request.Stream == nil:
-		var cancel context.CancelFunc
-		reqCtx, cancel = context.WithTimeout(ctx, defaultHTTPTimeout)
-		defer cancel()
-	default:
-		client.Timeout = 0
+func (m *Client) send(ctx context.Context, path string, request apiRequest, result any) error {
+	client, method, timeout := *m.httpClient, http.MethodGet, defaultHTTPTimeout
+	if request.Body != nil {
+		method, client.Timeout, timeout = http.MethodPost, 0, 5*time.Minute
+	} else if request.Stream != nil {
+		client.Timeout, timeout = 0, 0
 	}
-	origin, _ := protocol.HostOrigin(c.baseURL, request.Host, "")
+	reqCtx := ctx
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		reqCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	origin, _ := protocol.HostOrigin(m.origin, request.Host, "")
 	req, err := http.NewRequestWithContext(reqCtx, method, origin+path, request.Body)
 	if err != nil {
 		return err
@@ -100,8 +84,8 @@ func (c *apiClient) send(ctx context.Context, path string, request apiRequest, r
 	if request.ContentType != "" {
 		req.Header.Set(protocol.HeaderContentType, request.ContentType)
 	}
-	if c.installationUID != "" {
-		req.Header.Set(protocol.HeaderInstallationUID, c.installationUID)
+	if m.info.Installation.UID != "" {
+		req.Header.Set(protocol.HeaderInstallationUID, m.info.Installation.UID)
 	}
 	response, err := client.Do(clientutil.Bearer(req, origin, request.Token))
 	if err != nil {
@@ -109,61 +93,129 @@ func (c *apiClient) send(ctx context.Context, path string, request apiRequest, r
 	}
 	defer response.Body.Close()
 	if request.Stream != nil && response.StatusCode == http.StatusOK {
-		mediaType, _, err := mime.ParseMediaType(response.Header.Get(protocol.HeaderContentType))
-		if err != nil || mediaType != "text/plain" {
+		if mediaType, _, err := mime.ParseMediaType(response.Header.Get(protocol.HeaderContentType)); err != nil || mediaType != "text/plain" {
 			return errMalformedResponse
 		}
 		_, err = io.Copy(request.Stream, response.Body)
 		return err
 	}
-	data, err := clientutil.ReadLimited(response.Body, maxHTTPBody)
-	if errors.Is(err, clientutil.ErrContentTooLarge) {
-		return errResponseTooLarge
-	}
+	data, err := readResponseBody(response, req.URL.Host, request.Token, maxHTTPBody)
 	if err != nil {
+		return err
+	}
+	if result != nil && json.Unmarshal(data, result) != nil {
 		return errMalformedResponse
 	}
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		code, message := responseError(data, request.Token, response.StatusCode)
-		failure := &httpError{StatusCode: response.StatusCode, Code: code, Message: message}
-		var printed struct {
-			Output string `json:"output"`
+	return nil
+}
+
+func readResponseBody(response *http.Response, requestHost, token string, limit int64) ([]byte, error) {
+	data, err := clientutil.ReadLimited(response.Body, limit)
+	if err != nil {
+		if errors.Is(err, clientutil.ErrContentTooLarge) || requestHost == "" {
+			return nil, err
 		}
-		if message != "" && json.Unmarshal(data, &printed) == nil && (request.Token == "" || !strings.Contains(printed.Output, request.Token)) {
-			failure.Output = printed.Output
-		}
-		if location, err := response.Location(); err == nil && location.Host != req.URL.Host &&
-			(response.StatusCode == http.StatusMovedPermanently || response.StatusCode == http.StatusPermanentRedirect) {
+		return nil, errMalformedResponse
+	}
+	if response.StatusCode >= http.StatusOK && response.StatusCode < http.StatusMultipleChoices {
+		return data, nil
+	}
+	code, message := responseError(data, token, response.StatusCode)
+	failure := &httpError{StatusCode: response.StatusCode, Code: code, Message: message}
+	var printed struct{ Output string }
+	if message != "" && json.Unmarshal(data, &printed) == nil && (token == "" || !strings.Contains(printed.Output, token)) {
+		failure.Output = printed.Output
+	}
+	if requestHost != "" && (response.StatusCode == http.StatusMovedPermanently || response.StatusCode == http.StatusPermanentRedirect) {
+		if location, err := response.Location(); err == nil && location.Host != requestHost {
 			failure.MovedTo, _ = protocol.CanonicalOrigin("https://" + location.Host)
 		}
-		return failure
 	}
-	if result != nil {
-		if err := json.Unmarshal(data, result); err != nil {
-			return errMalformedResponse
+	return nil, failure
+}
+
+func (m *Client) Call(ctx context.Context, host protocol.Host, tool string, input, output any) error {
+	token, err := m.bearerToken(ctx, "")
+	if err != nil {
+		return err
+	}
+	origin, _ := protocol.HostOrigin(m.origin, host, "")
+	data, err := json.Marshal(input)
+	if err != nil {
+		return err
+	}
+	if len(data) > maxRequestBody {
+		return clientutil.ErrContentTooLarge
+	}
+	timeout := defaultHTTPTimeout
+	if tool == protocol.ToolCreateSession || tool == protocol.ToolUpdateSession || tool == protocol.ToolDeleteSession {
+		timeout = 5 * time.Minute
+	} else if request, ok := input.(protocol.GetSessionRequest); ok && request.Revision != "" {
+		timeout = max(timeout, sessionWait+15*time.Second)
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	client := *m.httpClient
+	client.Transport = &controlTransport{base: cmp.Or(client.Transport, http.DefaultTransport), origin: origin, token: token, installation: m.info.Installation.UID}
+	session, err := mcp.NewClient(&mcp.Implementation{Name: "holon", Version: "cli"}, nil).Connect(ctx,
+		&mcp.StreamableClientTransport{Endpoint: origin + protocol.MCPPath, HTTPClient: &client, DisableStandaloneSSE: true},
+		&mcp.ClientSessionOptions{ProtocolVersion: bridgeproxy.CurrentVersion})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = session.Close() }()
+	result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: json.RawMessage(data)})
+	if err != nil {
+		return err
+	}
+	encoded, err := json.Marshal(result.StructuredContent)
+	if err != nil || string(encoded) == "null" {
+		return errMalformedResponse
+	}
+	if result.IsError {
+		if code, message := responseError(encoded, token, http.StatusBadRequest); code != "" {
+			return &protocol.Error{Code: code, Message: message}
+		}
+		return errors.New("control tool rejected the request")
+	}
+	if output != nil {
+		if err := json.Unmarshal(encoded, output); err != nil {
+			return fmt.Errorf("%w: %w", errMalformedResponse, err)
 		}
 	}
 	return nil
 }
 
+type controlTransport struct {
+	base                        http.RoundTripper
+	origin, token, installation string
+}
+
+func (t *controlTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	request = clientutil.Bearer(request, t.origin, t.token)
+	request.Header.Set(protocol.HeaderInstallationUID, t.installation)
+	response, err := t.base.RoundTrip(request)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	data, err := readResponseBody(response, "", t.token, 2*typegen.MaxContractBytes+maxHTTPBody)
+	if err != nil {
+		return nil, err
+	}
+	response.Body = io.NopCloser(bytes.NewReader(data))
+	return response, nil
+}
+
+var errorStatuses = map[string]int{
+	"not_found": http.StatusNotFound, "forbidden": http.StatusForbidden, "invalid_request": http.StatusBadRequest,
+	"conflict": http.StatusConflict, "baseline_unknown": http.StatusConflict,
+	"precondition_failed": http.StatusPreconditionFailed, "precondition_required": http.StatusPreconditionRequired,
+}
+
 func HTTPStatus(err error) int {
 	if failure, ok := errors.AsType[*protocol.Error](err); ok {
-		switch failure.Code {
-		case "not_found":
-			return http.StatusNotFound
-		case "forbidden":
-			return http.StatusForbidden
-		case "invalid_request":
-			return http.StatusBadRequest
-		case "conflict", "baseline_unknown":
-			return http.StatusConflict
-		case "precondition_failed":
-			return http.StatusPreconditionFailed
-		case "precondition_required":
-			return http.StatusPreconditionRequired
-		default:
-			return http.StatusServiceUnavailable
-		}
+		return cmp.Or(errorStatuses[failure.Code], http.StatusServiceUnavailable)
 	}
 	failure, _ := errors.AsType[*httpError](err)
 	return ptr.Deref(failure, httpError{}).StatusCode
@@ -173,15 +225,13 @@ func resumable(err error) bool {
 	if status := HTTPStatus(err); status != 0 {
 		return status >= http.StatusInternalServerError
 	}
-	return !errors.Is(err, errMalformedResponse) && !errors.Is(err, errResponseTooLarge)
+	return !errors.Is(err, errMalformedResponse) && !errors.Is(err, clientutil.ErrContentTooLarge)
 }
 
 func responseError(data []byte, token string, status int) (string, string) {
 	var value protocol.ErrorResponse
-	if json.Unmarshal(data, &value) != nil {
-		return "", ""
-	}
-	if value.Error.Code == "" || len(value.Error.Code) > 128 || strings.Trim(value.Error.Code, "abcdefghijklmnopqrstuvwxyz0123456789_-") != "" {
+	if json.Unmarshal(data, &value) != nil || value.Error.Code == "" || len(value.Error.Code) > 128 ||
+		strings.Trim(value.Error.Code, "abcdefghijklmnopqrstuvwxyz0123456789_-") != "" {
 		return "", ""
 	}
 	message := value.Error.Message
@@ -192,9 +242,9 @@ func responseError(data []byte, token string, status int) (string, string) {
 	return value.Error.Code, message
 }
 
-func (c *apiClient) Info(ctx context.Context) (protocol.Info, error) {
+func (m *Client) fetchInfo(ctx context.Context) (protocol.Info, error) {
 	var info protocol.Info
-	if err := c.send(ctx, protocol.APIPathInfo, apiRequest{Host: protocol.BaseHost}, &info); err != nil {
+	if err := m.send(ctx, protocol.APIPathInfo, apiRequest{Host: protocol.BaseHost}, &info); err != nil {
 		if failure, ok := errors.AsType[*httpError](err); ok && failure.MovedTo != "" {
 			return protocol.Info{}, fmt.Errorf("this installation moved to %s; run holon login %s", failure.MovedTo, failure.MovedTo)
 		}
@@ -203,11 +253,8 @@ func (c *apiClient) Info(ctx context.Context) (protocol.Info, error) {
 	if err := validateInfo(info); err != nil {
 		return protocol.Info{}, err
 	}
-	if info.Installation.Origin != c.baseURL || info.Installation.Validate() != nil {
-		return protocol.Info{}, errMalformedResponse
-	}
-	expectedAdmin, _ := protocol.HostOrigin(c.baseURL, protocol.AdminHost, "")
-	if info.OAuth != nil && info.OAuth.AdminAudience != expectedAdmin {
+	expectedAdmin, _ := protocol.HostOrigin(m.origin, protocol.AdminHost, "")
+	if info.Installation.Origin != m.origin || info.Installation.Validate() != nil || info.OAuth != nil && info.OAuth.AdminAudience != expectedAdmin {
 		return protocol.Info{}, errMalformedResponse
 	}
 	return info, nil
@@ -222,24 +269,19 @@ func validateInfo(info protocol.Info) error {
 	}
 	oauth := info.OAuth
 	audience, err := url.Parse(oauth.AdminAudience)
-	if !validClientID(oauth.CLIClientID) || len(oauth.AdminAudience) > maxInfoField ||
-		err != nil || !audience.IsAbs() || strings.Contains(oauth.AdminAudience, "#") {
+	if !validText(oauth.CLIClientID, 1024, 0x20) || strings.TrimSpace(oauth.CLIClientID) == "" ||
+		len(oauth.AdminAudience) > maxInfoField || err != nil || !audience.IsAbs() || strings.Contains(oauth.AdminAudience, "#") {
 		return errMalformedResponse
 	}
-	issuer, _ := url.Parse(oauth.Issuer)
-	if !httpsURL(oauth.Issuer) || strings.TrimSpace(oauth.Issuer) != oauth.Issuer ||
-		issuer.RawQuery != "" || issuer.RawPath != "" {
+	if issuer, ok := parseHTTPSURL(oauth.Issuer); !ok || strings.TrimSpace(oauth.Issuer) != oauth.Issuer || issuer.RawQuery != "" || issuer.RawPath != "" {
 		return errInvalidIssuer
 	}
 	return nil
 }
 
-func httpsURL(raw string) bool {
+func parseHTTPSURL(raw string) (*url.URL, bool) {
 	u, err := url.Parse(raw)
-	return err == nil && u.Scheme == "https" && u.Host != "" && u.User == nil && u.Fragment == ""
+	return u, err == nil && u.Scheme == "https" && u.Host != "" && u.User == nil && u.Fragment == ""
 }
 
-func validClientID(value string) bool {
-	return len(value) <= 1024 && utf8.ValidString(value) && strings.TrimSpace(value) != "" &&
-		!strings.ContainsFunc(value, func(r rune) bool { return r < 0x20 || r == 0x7f })
-}
+func httpsURL(raw string) bool { _, ok := parseHTTPSURL(raw); return ok }

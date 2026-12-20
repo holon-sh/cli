@@ -3,7 +3,7 @@ package python
 
 import "embed"
 
-// Files holds the contract extractor and runner.
+// Files holds the contract extractor.
 //
-//go:embed extract.py runner.py
+//go:embed extract.py
 var Files embed.FS

@@ -8,7 +8,6 @@ import (
 	"io"
 	"maps"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -50,31 +49,22 @@ const installed = "added 1 package\n"
 const installFailure = `{"error":{"code":"invalid_request","message":"npm install: exit status 1"},"output":"npm error 404\nnot found\n"}`
 
 type reloadFixture struct {
-	t       *testing.T
-	root    string
-	harness *runHarness
-	clock   *testingclock.FakeClock
-	stdout  *installationtest.ObservedOutput
-	stderr  *installationtest.ObservedOutput
-	await   func(check func() bool)
-	start   func(args ...string)
-	stop    func() error
+	t              *testing.T
+	root           string
+	harness        *runHarness
+	clock          *testingclock.FakeClock
+	stdout, stderr *installationtest.ObservedOutput
+	stop           func() error
 
-	mu        sync.Mutex
-	ready     bool
-	ambiguous bool
-	outage    sets.Set[string]
-	updates   int
-	failNext  bool
-	failSave  bool
-	unsaved   bool
-	creates   int
-	served    []protocol.App
-	revision  int
-	changed   chan struct{}
-	reads     []string
-	reloads   []sentSource
-	running   map[string][]byte
+	mu                                           sync.Mutex
+	ready, ambiguous, failNext, failSave, unsaved bool
+	outage                                       sets.Set[string]
+	updates, creates, revision                   int
+	served                                       []protocol.App
+	changed                                      chan struct{}
+	reads                                        []string
+	reloads                                      []sentSource
+	running                                      map[string][]byte
 }
 
 const sessionUID = "5b0c2f1e-7d4a-4c8e-9a61-2f3b8e0d4c71"
@@ -104,9 +94,23 @@ func (f *reloadFixture) reloadRequests() []sentSource {
 	return slices.Clone(f.reloads)
 }
 
+func (f *reloadFixture) await(check func() bool) {
+	f.t.Helper()
+	stepUntil(f.t, f.clock, time.Second, check)
+}
+
+func (f *reloadFixture) start(args ...string) {
+	f.t.Helper()
+	var stop func() error
+	f.stdout, f.stderr, stop = startDev(f.t, f.harness.run, append([]string{"--file", filepath.Join(f.root, manifestFileName)}, args...)...)
+	stopOnce := sync.OnceValue(stop)
+	f.stop = stopOnce
+	f.t.Cleanup(func() { _ = stopOnce() })
+}
+
 func startReloadFixture(t *testing.T, ready bool, files ...map[string]string) *reloadFixture {
 	t.Helper()
-	f := &reloadFixture{t: t, root: t.TempDir(), ready: ready, changed: make(chan struct{})}
+	f := &reloadFixture{t: t, root: t.TempDir(), ready: ready, changed: make(chan struct{}), harness: newRunHarness(t)}
 	testfiles.Write(t, f.root, map[string]string{
 		manifestFileName:  alphaManifest,
 		"alpha/server.py": "app = None", "alpha/tools.py": "first", "alpha/pyproject.toml": alphaProject, "alpha/uv.lock": alphaLock,
@@ -114,20 +118,18 @@ func startReloadFixture(t *testing.T, ready bool, files ...map[string]string) *r
 	for _, more := range files {
 		testfiles.Write(t, f.root, more)
 	}
-	registry := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := f.harness
+	h.registry.onRequest = func(_ http.ResponseWriter, r *http.Request) bool {
 		f.mu.Lock()
 		unsaved := f.unsaved
 		f.mu.Unlock()
 		if unsaved && strings.HasSuffix(r.URL.Path, "/manifests/"+sessionUID) {
 			_, _ = io.Copy(io.Discard, r.Body)
 			<-r.Context().Done()
-			return
+			return true
 		}
-		f.harness.registry.ServeHTTP(w, r)
-	}))
-	t.Cleanup(registry.Close)
-	h := newRunHarness(t)
-	f.harness = h
+		return false
+	}
 	h.control.Handle([]string{protocol.ToolGetAppContract}, nil, func(w http.ResponseWriter, r *http.Request) {
 		installationtest.AssertOrigin(t, r, "dev."+h.baseHost)
 		app := installationtest.ToolArguments(r)["app"].(string)
@@ -144,40 +146,27 @@ func startReloadFixture(t *testing.T, ready bool, files ...map[string]string) *r
 			return
 		}
 		tools := string(overlayEntries(t, running)["tools.py"])
-		contract := strings.NewReplacer(`"lookup"`, `"lookup_`+tools+`"`, `"description":"alpha"`, `"description":"`+tools+`"`).Replace(servedContract)
-		installationtest.WriteJSON(w, json.RawMessage(contract))
+		installationtest.WriteJSON(w, json.RawMessage(strings.NewReplacer(`"lookup"`, `"lookup_`+tools+`"`, `"description":"alpha"`, `"description":"`+tools+`"`).Replace(servedContract)))
 	})
 	h.control.Handle([]string{protocol.ToolUploadGrant}, nil, func(w http.ResponseWriter, r *http.Request) {
 		installationtest.AssertOrigin(t, r, "dev."+h.baseHost)
-		grant := buildGrant(registry)
+		grant := buildGrant(h.registryServer)
 		grant.Repositories["beta"], grant.Repositories["gamma"] = "holon/upload/beta", "holon/upload/gamma"
 		installationtest.WriteJSON(w, grant)
 	})
-	session := func() map[string]any {
-		response := apiSession("alpha")
-		response["uid"] = sessionUID
-		response["apps"], response["revision"] = f.served, strconv.Itoa(f.revision)
-		if !f.ready {
-			response["conditions"] = []protocol.Condition{{Type: protocol.ConditionReady, Status: "False", Reason: "Provisioning"}}
-		}
-		return response
-	}
 	h.control.Handle([]string{protocol.ToolCreateSession, protocol.ToolGetSession, protocol.ToolRenewSession, protocol.ToolUpdateSession},
 		nil, func(w http.ResponseWriter, r *http.Request) {
 			installationtest.AssertOrigin(t, r, "dev."+h.baseHost)
 			f.mu.Lock()
 			defer f.mu.Unlock()
-			var input struct {
+			input := decodeJSON[struct {
 				Apps    []protocol.App `json:"apps"`
 				Desired struct {
 					Apps []protocol.App `json:"apps"`
 				} `json:"desired"`
 				Remove   []string `json:"remove"`
 				Revision string   `json:"revision"`
-			}
-			if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-				t.Error(err)
-			}
+			}](t, r)
 			switch tool := installationtest.ToolName(r); {
 			case f.outage != nil:
 				f.outage.Insert(tool)
@@ -215,7 +204,12 @@ func startReloadFixture(t *testing.T, ready bool, files ...map[string]string) *r
 					f.mu.Lock()
 				}
 			}
-			installationtest.WriteJSON(w, session())
+			response := apiSession("alpha")
+			response["uid"], response["apps"], response["revision"] = sessionUID, f.served, strconv.Itoa(f.revision)
+			if !f.ready {
+				response["conditions"] = []protocol.Condition{{Type: protocol.ConditionReady, Status: "False", Reason: "Provisioning"}}
+			}
+			installationtest.WriteJSON(w, response)
 		})
 	h.mux.HandleFunc("GET /sessions/gentle-otter-482/logs", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "2026-11-09T10:00:00.1Z  alpha starting up\n")
@@ -244,20 +238,8 @@ func startReloadFixture(t *testing.T, ready bool, files ...map[string]string) *r
 		installationtest.WriteJSON(w, protocol.ReloadAppResult{Output: installed})
 	})
 	h.start(t)
-	fc := testingclock.NewFakeClock(time.Now())
-	h.run.Clock, f.clock = fc, fc
-	f.await = func(check func() bool) {
-		t.Helper()
-		stepUntil(t, fc, time.Second, check)
-	}
-	f.start = func(args ...string) {
-		t.Helper()
-		var stop func() error
-		f.stdout, f.stderr, stop = startDev(t, h.run, append([]string{"--file", filepath.Join(f.root, manifestFileName)}, args...)...)
-		stopOnce := sync.OnceValue(stop)
-		f.stop = stopOnce
-		t.Cleanup(func() { _ = stopOnce() })
-	}
+	f.clock = testingclock.NewFakeClock(time.Now())
+	h.run.Clock = f.clock
 	f.start()
 	if ready {
 		f.watching()
@@ -306,16 +288,11 @@ func (f *reloadFixture) created() int {
 
 func TestDevWatchesWhatBecomesSourceWhileRunning(t *testing.T) {
 	checkout, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	testfiles.Write(t, checkout, map[string]string{".git/HEAD": "", ".gitignore": "/app/plugins/\n", "app/plugins/tool.py": ""})
 	root := filepath.Join(checkout, "app")
-	manifest := manifestSpec{file: filepath.Join(root, "holon.yaml"), Apps: []manifestApp{{Path: root}}}
-	watcher, err := newDevWatcher(manifest, watchFiles, clock.RealClock{}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	watcher, err := newDevWatcher(manifestSpec{file: filepath.Join(root, "holon.yaml"), Apps: []manifestApp{{Path: root}}}, watchFiles, clock.RealClock{}, nil)
+	must(t, err)
 	defer func() { _ = watcher.Close() }()
 	changed := func() {
 		t.Helper()
@@ -328,15 +305,11 @@ func TestDevWatchesWhatBecomesSourceWhileRunning(t *testing.T) {
 			t.Fatal("no change")
 		}
 	}
-	if err := os.MkdirAll(filepath.Join(root, "new", "deep"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	must(t, os.MkdirAll(filepath.Join(root, "new", "deep"), 0o755))
 	changed()
 	testfiles.Write(t, root, map[string]string{"new/deep/server.ts": "// saved"})
 	changed()
-	if err := os.Mkdir(filepath.Join(root, ".git"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	must(t, os.Mkdir(filepath.Join(root, ".git"), 0o755))
 	changed()
 	testfiles.Write(t, root, map[string]string{"plugins/tool.py": "# saved"})
 	changed()
@@ -433,29 +406,19 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 			name: "the same apps from another directory start their own session", creates: 2, uploads: 1,
 			between: func(t *testing.T, f *reloadFixture) {
 				moved := filepath.Join(t.TempDir(), "elsewhere")
-				if err := os.Rename(f.root, moved); err != nil {
-					t.Fatal(err)
-				}
+				must(t, os.Rename(f.root, moved))
 				f.root = moved
 			},
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := startReloadFixture(t, true)
-			if err := f.stop(); err != nil {
-				t.Fatalf("first run: %v stderr=%q", err, f.stderr.String())
-			}
-			f.update(func() {
-				if test.between != nil {
-					test.between(t, f)
-				}
-			})
+			must(t, f.stop())
+			f.update(func() { test.between(t, f) })
 			uploaded := f.uploads()
 			f.start()
 			f.watching()
-			if err := f.stop(); err != nil {
-				t.Fatalf("second run: %v stderr=%q", err, f.stderr.String())
-			}
+			must(t, f.stop())
 			if uploads := f.uploads() - uploaded; uploads != test.uploads {
 				t.Fatalf("uploads = %d, want %d", uploads, test.uploads)
 			}
@@ -477,18 +440,14 @@ func TestDevResumesTheAppsAnEarlierRunStarted(t *testing.T) {
 	f := startReloadFixture(t, true, map[string]string{"alpha/server.py": "import mcp\n", "alpha/package.json": `{"private":true,"dependencies":{"holon-ui":"0.0.1"}}`})
 	resume := func(tools string) (before, after []sentSource) {
 		t.Helper()
-		if err := f.stop(); err != nil {
-			t.Fatal(err)
-		}
+		must(t, f.stop())
 		before = f.reloadRequests()
 		testfiles.Write(t, f.root, map[string]string{"alpha/tools.py": tools})
 		f.start()
 		f.watching()
 		return before, f.reloadRequests()[len(before):]
 	}
-	if err := os.Chmod(filepath.Join(f.root, "alpha", "tools.py"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	must(t, os.Chmod(filepath.Join(f.root, "alpha", "tools.py"), 0o600))
 	if before, after := resume("first"); len(after) != 1 || after[0].Digest != before[len(before)-1].Digest {
 		t.Fatalf("a source changed only in its group's and others' permissions was sent %d times, not as it runs", len(after))
 	}
@@ -551,9 +510,7 @@ func TestDevSessionLifecycle(t *testing.T) {
 		return f.outage.HasAll(protocol.ToolGetSession, protocol.ToolRenewSession)
 	})
 	f.update(func() { f.outage = nil })
-	if err := f.stop(); err != nil {
-		t.Fatal(err)
-	}
+	must(t, f.stop())
 	requests := f.reloadRequests()
 	request := requests[len(requests)-1]
 	f.mu.Lock()
@@ -583,11 +540,9 @@ func TestOverlayPlan(t *testing.T) {
 	files := map[string]string{"server.py": "", ".python-version": "3.13", "pyproject.toml": "", "uv.lock": "", "package.json": `{"scripts":{"build":"vite build"}}`, "pnpm-lock.yaml": ""}
 	testfiles.Write(t, root, files)
 	plan := func(page bool) runtimecontract.Plan {
-		plan, err := overlayPlan(root, "server.py", page)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return plan
+		p, err := overlayPlan(root, "server.py", page)
+		must(t, err)
+		return p
 	}
 	last := plan(true)
 	want := runtimecontract.Plan{
@@ -622,9 +577,7 @@ func (f *reloadFixture) item(name string) []byte {
 func overlayEntries(t *testing.T, overlay []byte) map[string][]byte {
 	t.Helper()
 	decoder, err := zstd.NewReader(bytes.NewReader(overlay))
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	defer decoder.Close()
 	entries := map[string][]byte{}
 	for archive := tar.NewReader(decoder); ; {
@@ -632,9 +585,7 @@ func overlayEntries(t *testing.T, overlay []byte) map[string][]byte {
 		if errors.Is(err, io.EOF) {
 			return entries
 		}
-		if err != nil {
-			t.Fatal(err)
-		}
+		must(t, err)
 		data, _ := io.ReadAll(archive)
 		entries[header.Name] = append(data, header.Linkname...)
 	}
@@ -694,27 +645,15 @@ func TestDevSendsClientsAndPagesOnFirstStart(t *testing.T) {
 				strings.Count(f.stderr.String(), test.app+" ready") != 1 {
 				t.Fatalf("%s sends = %+v, local %s: %v; stderr=%q", test.app, sends, test.client, err, f.stderr.String())
 			}
+			if strings.Contains(test.name, "cannot be read") {
+				must(t, f.stop())
+				f.start("--detach")
+				f.await(func() bool { return strings.Contains(f.stdout.String(), "Expires") })
+				if err := f.stop(); err != nil || !strings.Contains(f.stderr.String(), "MCP contracts delta:") {
+					t.Fatalf("detached unreadable contract: %v stderr=%q", err, f.stderr.String())
+				}
+			}
 		})
-	}
-}
-
-func TestDevDetachesWhenARequiredContractCannotBeRead(t *testing.T) {
-	f := startReloadFixture(t, true, map[string]string{
-		manifestFileName:     gammaManifest,
-		"gamma/server.json":  strings.ReplaceAll(requiresAlpha, `"alpha":{}`, `"delta":{}`),
-		"gamma/server.ts":    "import { McpServer } from \"@modelcontextprotocol/server\";\n",
-		"gamma/package.json": `{"private":true}`,
-	})
-	if err := f.stop(); err != nil {
-		t.Fatal(err)
-	}
-	f.start("--detach")
-	f.await(func() bool { return strings.Contains(f.stdout.String(), "Expires") })
-	if err := f.stop(); err != nil {
-		t.Fatal(err)
-	}
-	if stderr := f.stderr.String(); !strings.Contains(stderr, "MCP contracts delta:") {
-		t.Fatalf("detached start did not report the unreadable contract: %q", stderr)
 	}
 }
 
@@ -725,9 +664,7 @@ func TestDevShowsReloadDetailsOnlyWhenVerbose(t *testing.T) {
 	f.update(func() { f.failNext = true })
 	f.save(map[string]string{"alpha/tools.py": "third"}, "alpha failed: npm install: exit status 1")
 	f.clock.Step(time.Minute)
-	if err := f.stop(); err != nil {
-		t.Fatal(err)
-	}
+	must(t, f.stop())
 	for _, hidden := range []string{installed, "npm error 404", "Timing ", "grant-secret", "alpha starting up", "a restart loses it"} {
 		if output := f.stdout.String() + f.stderr.String(); strings.Contains(output, hidden) {
 			t.Fatalf("quiet dev showed %q in %q", hidden, output)

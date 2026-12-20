@@ -15,18 +15,22 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"charm.land/bubbles/v2/spinner"
+	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/fsnotify/fsnotify"
 	"github.com/holon-sh/cli/internal/testfiles"
 	sharedcli "github.com/holon-sh/cli/pkg/cli"
-	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"golang.org/x/oauth2"
@@ -39,9 +43,50 @@ import (
 	"github.com/holon-sh/cli/pkg/installation/installationtest"
 	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/cli/pkg/recipe"
+	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
 )
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func decodeJSON[T any](t *testing.T, r *http.Request) T {
+	t.Helper()
+	var value T
+	if err := json.NewDecoder(r.Body).Decode(&value); err != nil {
+		t.Error(err)
+	}
+	return value
+}
+
+func assertErr(t *testing.T, err error, want string) {
+	t.Helper()
+	if (err == nil) != (want == "") || err != nil && !strings.Contains(err.Error(), want) {
+		t.Fatalf("error = %v, want %q", err, want)
+	}
+}
+
+func writeStatusJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
+	w.WriteHeader(status)
+	if text, ok := value.(string); ok {
+		_, _ = io.WriteString(w, text)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func testApp(name string) protocol.App {
+	return protocol.App{
+		Name: name, Image: "registry.example/" + name + "@sha256:" + strings.Repeat("a", 64),
+		Access: &protocol.AppAccess{Server: &protocol.AccessRule{}},
+	}
+}
 
 func executeCommand(ctx context.Context, args []string, stdout, stderr io.Writer, config commandConfig) error {
 	return executeCommandWithInput(ctx, args, nil, stdout, stderr, config)
@@ -81,10 +126,7 @@ func TestRunRejectsInvalidInputs(t *testing.T) {
 		{`invalid session name "production"`, []string{"session", "delete", "production"}},
 		{`invalid session name ""`, []string{"dev", "--detach", "--session", "", "--file", project}},
 	} {
-		config := commandConfig{Auth: ClientConfig{ConfigDir: t.TempDir()}}
-		if err := executeCommand(t.Context(), tc.args, nil, nil, config); err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Fatalf("invalid command %v: error=%v, want %q", tc.args, err, tc.want)
-		}
+		assertErr(t, executeCommand(t.Context(), tc.args, nil, nil, commandConfig{Auth: ClientConfig{ConfigDir: t.TempDir()}}), tc.want)
 	}
 }
 
@@ -100,24 +142,10 @@ func TestRunPreparationFailures(t *testing.T) {
 		{name: "start script", command: "dev", pkg: `{"private":true,"main":"index.js"}`, want: "ship it as an image: app"},
 		{name: "registry off", command: "deploy", prefix: "registry.example/apps", want: "ship it as an image: app"},
 		{name: "unsupported recipe", command: "deploy", files: map[string]string{"bun.lock": ""}, want: "ship it as an image: app"},
-		{
-			name: "server under server/", command: "deploy", files: map[string]string{"server.js": "export default {}", "server/server.ts": "// mcp"},
-			want: "ship it as an image: app",
-		},
-		{
-			name: "contract diagnostic", command: "deploy", session: true, contractRan: &runtimecontract.Ran{ExitCode: 2, Stderr: "server.js: the server raised ValueError\n"},
-			want: "server.js: the server raised ValueError",
-		},
-		{
-			name: "build failure", command: "deploy", session: true,
-			failure: `{"error":{"code":"invalid_request","message":"the install or build failed: exit status 1"},"output":"npm error missing: fixture-package\n"}`,
-			want:    "build alpha: the install or build failed: exit status 1\nnpm error missing: fixture-package",
-		},
-		{
-			name: "type check", command: "deploy", session: true,
-			checkRan: &runtimecontract.Ran{ExitCode: 2, Stdout: "server.js(1,7): error TS2322: Type 'string' is not assignable to type 'number'.\n"},
-			want:     "alpha does not type-check against its typed contracts:\nserver.js(1,7): error TS2322",
-		},
+		{name: "server under server/", command: "deploy", files: map[string]string{"server.js": "export default {}", "server/server.ts": "// mcp"}, want: "ship it as an image: app"},
+		{name: "contract diagnostic", command: "deploy", session: true, contractRan: &runtimecontract.Ran{ExitCode: 2, Stderr: "server.js: the server raised ValueError\n"}, want: "server.js: the server raised ValueError"},
+		{name: "build failure", command: "deploy", session: true, failure: `{"error":{"code":"invalid_request","message":"the install or build failed: exit status 1"},"output":"npm error missing: fixture-package\n"}`, want: "build alpha: the install or build failed: exit status 1\nnpm error missing: fixture-package"},
+		{name: "type check", command: "deploy", session: true, checkRan: &runtimecontract.Ran{ExitCode: 2, Stdout: "server.js(1,7): error TS2322: Type 'string' is not assignable to type 'number'.\n"}, want: "alpha does not type-check against its typed contracts:\nserver.js(1,7): error TS2322"},
 		{name: "missing base", command: "deploy", session: true, base: new(digest.FromString("missing")), want: "does not hold the development image"},
 		{name: "source changed", command: "deploy", session: true, edit: "logic.ts", want: "source changed during preparation"},
 	} {
@@ -135,27 +163,15 @@ func TestRunPreparationFailures(t *testing.T) {
 			if tc.base != nil {
 				builds.base = *tc.base
 			}
-			h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
-				installationtest.WriteJSON(w, protocol.Info{
-					Installation:          protocol.InstallationReference{Origin: h.server.URL, UID: "test-installation"},
-					ImageRepositoryPrefix: tc.prefix,
-				})
-			})
+			h.anonymous(tc.prefix)
 			h.control.Handle([]string{protocol.ToolGetSession}, nil, func(w http.ResponseWriter, _ *http.Request) {
 				installationtest.WriteJSON(w, protocol.SessionResponse{})
 			})
 			h.control.Handle([]string{protocol.ToolUploadGrant}, nil, func(w http.ResponseWriter, _ *http.Request) {
-				installationtest.WriteJSON(w, map[string]any{
-					"grant": "grant-secret", "registry": "registry.example",
-					"repositories": map[string]string{"alpha": "holon/upload/alpha"}, "expiresAt": time.Now().Add(time.Hour).Format(time.RFC3339),
-				})
+				installationtest.WriteJSON(w, protocol.UploadGrant{Grant: "grant-secret", Registry: "registry.example", Repositories: map[string]string{"alpha": "holon/upload/alpha"}})
 			})
 			h.start(t)
-			var stderr bytes.Buffer
-			err := executeCommand(t.Context(), []string{tc.command, "alpha=" + root}, nil, &stderr, h.run)
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("error=%v stderr=%q, want %q", err, stderr.String(), tc.want)
-			}
+			assertErr(t, executeCommand(t.Context(), []string{tc.command, "alpha=" + root}, nil, nil, h.run), tc.want)
 			builds.mu.Lock()
 			defer builds.mu.Unlock()
 			if tc.command == "deploy" && (builds.sessions != 0) != tc.session || builds.deleted != builds.sessions {
@@ -234,42 +250,39 @@ func newRunHarness(t *testing.T) *runHarness {
 
 const servedContract = `{"serverInfo":{"name":"example.com/alpha","version":"1","description":"alpha"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"lookup","inputSchema":{"type":"object"}}]}]}}}`
 
+func (h *runHarness) anonymous(prefix string) {
+	h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
+		installationtest.WriteJSON(w, protocol.Info{
+			Installation: protocol.InstallationReference{Origin: h.server.URL, UID: "test-installation"}, ImageRepositoryPrefix: prefix,
+		})
+	})
+}
+
 func (h *runHarness) start(t *testing.T) {
 	t.Helper()
 	h.server = httptest.NewTLSServer(h.mux)
 	t.Cleanup(h.server.Close)
 	h.baseHost = strings.TrimPrefix(h.server.URL, "https://")
 	stateDir := t.TempDir()
-	auth := ClientConfig{
-		Env: []string{"DOCKER_HOST=unix:///tmp/holon-test.sock"}, ConfigDir: stateDir,
-		HTTPClient: installationtest.OriginClient(h.server),
-	}
-	manager := newManager(t, h.server, stateDir)
-	if manager.info.OAuth != nil {
-		seedAdminCredentials(t, manager, oauth2.Token{
-			AccessToken: "access-token", RefreshToken: "refresh-token",
-			TokenType: "Bearer", Expiry: time.Now().Add(time.Hour),
-		})
+	auth := ClientConfig{Env: []string{"DOCKER_HOST=unix:///tmp/holon-test.sock"}, ConfigDir: stateDir, HTTPClient: installationtest.OriginClient(h.server)}
+	if manager := newManager(t, h.server, stateDir); manager.info.OAuth != nil {
+		seedAdminCredentials(t, manager, oauth2.Token{AccessToken: "access-token", RefreshToken: "refresh-token", TokenType: "Bearer", Expiry: time.Now().Add(time.Hour)})
 	}
 	testfiles.Write(t, stateDir, map[string]string{"config.json": fmt.Sprintf(`{"origin":%q}`, h.server.URL)})
-	registry := h.registryServer
-	registryHost := strings.TrimPrefix(registry.URL, "https://")
+	registryHost := strings.TrimPrefix(h.registryServer.URL, "https://")
 	h.run = commandConfig{
 		RegistryHTTPClient: installationtest.HTTPClient(func(r *http.Request) (*http.Response, error) {
-			original := r
-			r = r.Clone(r.Context())
-			if r.URL.Host == "registry.example" {
-				r.URL.Host = registryHost
-				r.Host = registryHost
+			clone := r.Clone(r.Context())
+			if clone.URL.Host == "registry.example" {
+				clone.URL.Host, clone.Host = registryHost, registryHost
 			}
-			response, err := registry.Client().Transport.RoundTrip(r)
+			response, err := h.registryServer.Client().Transport.RoundTrip(clone)
 			if response != nil {
-				response.Request = original
+				response.Request = r
 			}
 			return response, err
 		}),
-		Auth:  auth,
-		watch: h.files.watch,
+		Auth: auth, watch: h.files.watch,
 	}
 }
 
@@ -284,17 +297,75 @@ func startDev(t *testing.T, config commandConfig, args ...string) (stdout, stder
 	}
 }
 
-func TestDevDeploymentStatusTransitions(t *testing.T) {
+func TestProgressTransitions(t *testing.T) {
+	for _, tc := range []struct {
+		name, message string
+		state         tea.ProgramState
+		err           error
+	}{
+		{"terminal canceled", "Canceled", "idle", context.Canceled},
+		{"terminal succeeded", "Finished", "done", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stream bytes.Buffer
+			output, _, _ := newProgressOutput(io.Discard, &stream, false, clock.RealClock{})
+			output.program = tea.NewProgram(&progressModel{spinner: spinner.New(spinner.WithSpinner(spinner.MiniDot))},
+				tea.WithOutput(&stream), tea.WithInput(nil), tea.WithoutSignalHandler(),
+				tea.WithEnvironment([]string{"TERM=xterm-256color"}), tea.WithWindowSize(120, 40))
+			output.renderer.Go(func() error { _, err := output.program.Run(); return err })
+			for range 2 {
+				output.working("alpha")
+				output.problem("editor imports", errors.New("write failed"))
+				output.headline("Watching for changes", tea.ProgramStateIdle)
+			}
+			output.problem("editor imports", nil)
+			output.problem("never reported", nil)
+			output.problem("remote deployment", errors.New("update failed"))
+			must(t, output.finish(tc.err, "Finished"))
+			visible := strings.Join(strings.Fields(ansi.Strip(stream.String())), " ")
+			for _, want := range []string{"alpha not updated", "remote deployment update failed", tc.message} {
+				if !strings.Contains(visible, want) {
+					t.Fatalf("final terminal status = %q, missing %q", visible, want)
+				}
+			}
+			reports := strings.Join(regexp.MustCompile("\x1b]7501;[^\x07]*\x07").FindAllString(stream.String(), -1), "")
+			want := strings.Join([]string{
+				ansi.SetProgramStatus(tea.ProgramStatus{App: "holon", ID: "holon/items/8ed3f6ad685b959e", Title: "alpha", State: tea.ProgramStateWorking}),
+				ansi.SetProgramStatus(tea.ProgramStatus{App: "holon", ID: "holon/items/9bc75227413e7819", Title: "editor imports", Message: "write failed", State: tea.ProgramStateError}),
+				ansi.SetProgramStatus(tea.ProgramStatus{App: "holon", ID: "holon", Message: "Watching for changes", State: tea.ProgramStateIdle}),
+				ansi.ClearProgramStatusID("holon/items/9bc75227413e7819"),
+				ansi.SetProgramStatus(tea.ProgramStatus{App: "holon", ID: "holon/items/19f0c1dff4fa16b3", Title: "remote deployment", Message: "update failed", State: tea.ProgramStateError}),
+				ansi.ClearProgramStatusID("holon/items"),
+				ansi.SetProgramStatus(tea.ProgramStatus{App: "holon", ID: "holon", Message: tc.message, State: tc.state}),
+			}, "")
+			if reports != want {
+				t.Fatalf("OSC reports = %q, want %q", reports, want)
+			}
+		})
+	}
 	var stream bytes.Buffer
 	output, _, _ := newProgressOutput(io.Discard, &stream, false, clock.RealClock{})
+	output.working("alpha")
+	output.unrecorded("alpha", errors.New("refused"))
+	output.ready("alpha")
+	if shown := stream.String(); !strings.Contains(shown, "a restart loses it: refused") || strings.Contains(shown, "ready") {
+		t.Fatalf("status lines = %q", shown)
+	}
+	stream.Reset()
+	found := []typegen.Finding{{Message: "get: has no outputSchema"}}
+	for _, findings := range [][]typegen.Finding{found, found, nil, found} {
+		output.findings("orders", findings)
+	}
+	if want := strings.Repeat("orders: get: has no outputSchema\n", 2); stream.String() != want {
+		t.Fatalf("printed %q, want %q", stream.String(), want)
+	}
+	stream.Reset()
 	dev := devLoop{clock: clock.RealClock{}, options: buildOptions{output: output}}
 	for _, ready := range []string{"False", "True"} {
-		if err := dev.poll(protocol.SessionResponse{Generation: 1, Conditions: []protocol.Condition{
+		must(t, dev.poll(protocol.SessionResponse{Generation: 1, Conditions: []protocol.Condition{
 			{Type: protocol.ConditionReady, Status: ready, Reason: protocol.ReasonProgressDeadline, Message: "rollout failed"},
 			{Type: protocol.ConditionAvailable, Status: "True"},
-		}}, nil); err != nil {
-			t.Fatal(err)
-		}
+		}}, nil))
 	}
 	want := "remote deployment remote update failed; existing service remains available (generation 1): ProgressDeadlineExceeded: rollout failed\n" +
 		"remote deployment ok\n"
@@ -307,28 +378,22 @@ func TestDevStopsWhenReauthenticationIsRequired(t *testing.T) {
 	t.Parallel()
 	server := newAuthTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.FormValue("grant_type") == "refresh_token" {
-			w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
-			w.WriteHeader(http.StatusBadRequest)
-			installationtest.WriteJSON(w, map[string]string{"error": "invalid_grant"})
+			writeStatusJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
 			return
 		}
 		installationtest.WriteJSON(w, map[string]any{"token_type": "Bearer", "access_token": "access", "refresh_token": "refresh"})
 	})
 	manager := newManager(t, server, t.TempDir())
-	if err := manager.loginInteractive(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	dev := devLoop{manager: manager}
-	if err := dev.poll(manager.Session(t.Context(), "gentle-otter-482")); !errors.Is(err, errReauthenticationRequired) {
+	must(t, manager.loginInteractive(t.Context()))
+	if err := (&devLoop{options: buildOptions{manager: manager}}).poll(manager.Session(t.Context(), "gentle-otter-482")); !errors.Is(err, errReauthenticationRequired) {
 		t.Fatalf("poll = %v, want %v", err, errReauthenticationRequired)
 	}
 }
 
 func apiSession(names ...string) map[string]any {
-	response := installationtest.SessionResponse("gentle-otter-482", "")
-	apps := make([]protocol.App, 0, len(names))
-	for _, name := range names {
-		apps = append(apps, protocol.App{Name: name})
+	response, apps := installationtest.SessionResponse("gentle-otter-482", ""), make([]protocol.App, len(names))
+	for i, name := range names {
+		apps[i] = protocol.App{Name: name}
 	}
 	response["apps"] = apps
 	return response
@@ -342,11 +407,7 @@ func TestRunDevRemoteWithoutBuildContext(t *testing.T) {
 	h := newRunHarness(t)
 	h.control.Handle([]string{protocol.ToolCreateSession, protocol.ToolGetSession}, nil, func(w http.ResponseWriter, r *http.Request) {
 		if installationtest.ToolName(r) == protocol.ToolCreateSession {
-			var input protocol.AppsRequest
-			if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-				t.Error(err)
-			}
-			got := map[string]string{}
+			input, got := decodeJSON[protocol.AppsRequest](t, r), map[string]string{}
 			for _, app := range input.Apps {
 				if app.Remote == nil || app.Image != "" || app.Port != 0 {
 					t.Errorf("unexpected remote app: %#v", app)
@@ -365,9 +426,7 @@ func TestRunDevRemoteWithoutBuildContext(t *testing.T) {
 	h.run.Clock = fc
 	stdout, _, stop := startDev(t, h.run, "delta=https://delta.example/mcp", "alpha=https://alpha.example/mcp", "delta")
 	stepUntil(t, fc, workflowPoll, func() bool { return strings.Contains(stdout.String(), "/mcp/alpha") })
-	if err := stop(); err != nil {
-		t.Fatal(err)
-	}
+	must(t, stop())
 }
 
 func TestDeployAccessAndRegistries(t *testing.T) {
@@ -382,30 +441,22 @@ func TestDeployAccessAndRegistries(t *testing.T) {
 		identity bool
 		want     protocol.App
 	}{
-		{
-			name: "an app in production keeps its rule and registries", stored: []protocol.App{stored}, identity: true,
-			want: protocol.App{Access: stored.Access, Registries: stored.Registries},
-		},
-		{name: "a new app requires sign-in", identity: true, want: protocol.App{Access: signIn}},
-		{name: "a new app is public without an identity provider", want: protocol.App{Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}},
+		{"an app in production keeps its rule and registries", []protocol.App{stored}, true, protocol.App{Access: stored.Access, Registries: stored.Registries}},
+		{"a new app requires sign-in", nil, true, protocol.App{Access: signIn}},
+		{"a new app is public without an identity provider", nil, false, protocol.App{Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			h := newRunHarness(t)
 			if !test.identity {
-				h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
-					installationtest.WriteJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: h.server.URL, UID: "test-installation"}})
-				})
+				h.anonymous("")
 			}
 			var sent []protocol.App
 			h.control.Handle([]string{protocol.ToolGetSession, protocol.ToolUpdateSession}, map[string]string{"session": "production"},
 				func(w http.ResponseWriter, r *http.Request) {
 					apps := test.stored
 					if installationtest.ToolName(r) == protocol.ToolUpdateSession {
-						var input protocol.UpdateSessionRequest
-						if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-							t.Error(err)
-						}
-						sent, apps = input.Desired.Apps, input.Desired.Apps
+						sent = decodeJSON[protocol.UpdateSessionRequest](t, r).Desired.Apps
+						apps = sent
 					} else if apps == nil {
 						http.NotFound(w, r)
 						return
@@ -416,14 +467,9 @@ func TestDeployAccessAndRegistries(t *testing.T) {
 					})
 				})
 			h.start(t)
-			if err := executeCommand(t.Context(), []string{"deploy", "hosted=https://mcp.example/mcp"}, nil, nil, h.run); err != nil {
-				t.Fatal(err)
-			}
-			if len(sent) != 1 {
-				t.Fatalf("deployed apps = %+v", sent)
-			}
-			if got := (protocol.App{Access: sent[0].Access, Registries: sent[0].Registries}); !reflect.DeepEqual(got, test.want) {
-				t.Fatalf("access and registries = %+v, %#v; want %+v, %#v", got.Access.Server, got.Registries, test.want.Access.Server, test.want.Registries)
+			must(t, executeCommand(t.Context(), []string{"deploy", "hosted=https://mcp.example/mcp"}, nil, nil, h.run))
+			if len(sent) != 1 || !reflect.DeepEqual(protocol.App{Access: sent[0].Access, Registries: sent[0].Registries}, test.want) {
+				t.Fatalf("deployed apps = %+v, want %+v", sent, test.want)
 			}
 		})
 	}
@@ -433,12 +479,9 @@ func TestRunDeployLifecycle(t *testing.T) {
 	t.Parallel()
 	checkout := t.TempDir()
 	root := filepath.Join(checkout, "prod")
-	document := descriptorDocument("prod")
+	document := withHolonMeta(descriptorDocument("prod"), map[string]any{"requires": map[string]any{"worker": map[string]any{}}})
 	document["icons"] = []any{map[string]any{"src": "https://example.com/icon.png", "theme": "light"}}
-	document["packages"].([]any)[0].(map[string]any)["environmentVariables"] = []any{
-		map[string]any{"name": "TOKEN", "isSecret": true, "isRequired": true},
-	}
-	document["_meta"] = map[string]any{mcpregistry.PublisherMetadata: map[string]any{"sh.holon": map[string]any{"requires": map[string]any{"worker": map[string]any{}}}}}
+	document["packages"].([]any)[0].(map[string]any)["environmentVariables"] = []any{map[string]any{"name": "TOKEN", "isSecret": true, "isRequired": true}}
 	writeDescriptor(t, filepath.Join(root, "server.json"), document)
 	testfiles.Write(t, root, map[string]string{
 		"server.js": "export const mcp = 1", "pnpm-lock.yaml": "", ".holon/app.txt": "application file", ".holon/build.json": "{}",
@@ -446,42 +489,27 @@ func TestRunDeployLifecycle(t *testing.T) {
 	})
 	buildClock := testingclock.NewFakeClock(time.Unix(100, 0))
 	var mu sync.Mutex
-	var existing bool
+	var existing, forceConflict, loseResponse bool
 	var desired protocol.AppsRequest
 	var written []protocol.App
 	var sent *protocol.Revision
-	var forceConflict, loseResponse bool
 	var rolloutFailure string
 	revision := 7
 	h := newRunHarness(t)
 	worker := addTestIndex(h.registry, addTestImage(t, h.registry, "amd64", ocispec.ImageConfig{}, nil))
 	manifestPath := filepath.Join(root, "holon.yaml")
-	if err := os.WriteFile(manifestPath, []byte(`apps:
-  - name: prod
-    mount: /
-    path: .
-  - name: worker
-    image: registry.example/source@`+worker.Digest.String()+`
-`), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	testfiles.Write(t, root, map[string]string{"holon.yaml": "apps:\n  - {name: prod, mount: /, path: .}\n  - {name: worker, image: registry.example/source@" + worker.Digest.String() + "}\n"})
 	builds := serveBuilds(t, h)
 	builds.duringFreeze = func() { buildClock.Step(2 * time.Second) }
 	h.control.Handle([]string{protocol.ToolUploadGrant}, nil, func(w http.ResponseWriter, r *http.Request) {
 		installationtest.AssertOrigin(t, r, "admin."+h.baseHost)
-		var input protocol.UploadRequest
-		if err := json.NewDecoder(r.Body).Decode(&input); err != nil || len(input.Apps) == 0 {
-			t.Fatalf("production upload = %#v, %v", input, err)
+		if len(decodeJSON[protocol.UploadRequest](t, r).Apps) == 0 {
+			t.Fatal("empty production upload")
 		}
-		installationtest.WriteJSON(
-			w,
-			map[string]any{
-				"grant":        "grant-secret",
-				"registry":     "registry.example",
-				"repositories": map[string]string{"prod": "holon/upload/prod", "hosted": "unused", "worker": "holon/upload/worker"},
-				"expiresAt":    time.Now().Add(time.Hour).Format(time.RFC3339),
-			},
-		)
+		installationtest.WriteJSON(w, protocol.UploadGrant{
+			Grant: "grant-secret", Registry: "registry.example",
+			Repositories: map[string]string{"prod": "holon/upload/prod", "hosted": "unused", "worker": "holon/upload/worker"},
+		})
 	})
 	h.control.Handle([]string{protocol.ToolGetSession, protocol.ToolUpdateSession}, map[string]string{"session": "production"},
 		func(w http.ResponseWriter, r *http.Request) {
@@ -497,8 +525,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 				if loseResponse && installationtest.ToolArguments(r)["revision"] != nil {
 					t.Error("deploy waited for a deployment that was already ready")
 				}
-				generation := int64(revision)
-				conditions := []protocol.Condition{{Type: protocol.ConditionReady, Status: "True", Reason: "Ready"}}
+				generation, conditions := int64(revision), []protocol.Condition{{Type: protocol.ConditionReady, Status: "True", Reason: "Ready"}}
 				if rolloutFailure != "" {
 					conditions = []protocol.Condition{
 						{Type: protocol.ConditionReady, Status: "False", Reason: protocol.ReasonProgressDeadline, Message: "prod: unready replacement"},
@@ -510,15 +537,10 @@ func TestRunDeployLifecycle(t *testing.T) {
 					}
 				}
 				installationtest.WriteJSON(w, protocol.SessionResponse{
-					Name: "production", UID: "production-uid", Apps: desired.Apps, Generation: generation, Revision: strconv.Itoa(revision),
-					Conditions: conditions,
+					Name: "production", UID: "production-uid", Apps: desired.Apps, Generation: generation, Revision: strconv.Itoa(revision), Conditions: conditions,
 				})
 			case protocol.ToolUpdateSession:
-				var input protocol.UpdateSessionRequest
-				if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-					t.Error(err)
-					return
-				}
+				input := decodeJSON[protocol.UpdateSessionRequest](t, r)
 				sent = input.Desired.Revision
 				if forceConflict {
 					forceConflict = false
@@ -529,11 +551,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 					}
 					revision++
 				}
-				if existing && input.ExpectedRevision != strconv.Itoa(revision) {
-					w.WriteHeader(http.StatusPreconditionFailed)
-					return
-				}
-				if !existing && !input.CreateOnly {
+				if existing && input.ExpectedRevision != strconv.Itoa(revision) || !existing && !input.CreateOnly {
 					w.WriteHeader(http.StatusPreconditionFailed)
 					return
 				}
@@ -557,17 +575,12 @@ func TestRunDeployLifecycle(t *testing.T) {
 	runConfig := h.run
 	runConfig.Clock = buildClock
 	var output, diagnostics bytes.Buffer
-	deploy := []string{"deploy", "--file", manifestPath, "hosted=https://mcp.example/mcp", "prod", "worker"}
-	if err := executeCommand(t.Context(), deploy, &output, &diagnostics, runConfig); err != nil {
-		t.Fatal(err)
-	}
+	must(t, executeCommand(t.Context(), []string{"deploy", "--file", manifestPath, "hosted=https://mcp.example/mcp", "prod", "worker"}, &output, &diagnostics, runConfig))
 	mu.Lock()
 	initial := slices.Clone(desired.Apps)
 	mu.Unlock()
 	steps, err := recipe.Read(os.DirFS(root))
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	builds.mu.Lock()
 	build := builds.calls[slices.IndexFunc(builds.calls, func(call buildCall) bool { return call.build.Freeze != nil })]
 	wantPlan := runtimecontract.Plan{Install: runtimecontract.Install{Commands: steps.Deploy.Install}, Prepare: steps.Deploy.Build}
@@ -580,8 +593,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 	}
 	builds.mu.Unlock()
 	index, manifest, config := assembledImage(t, h.registry, initial[slices.IndexFunc(initial, func(app protocol.App) bool { return app.Name == "prod" })].Image)
-	if manifest.Layers[1].Digest != digest.FromString("dependencies of prod") ||
-		len(config.RootFS.DiffIDs) != 3 || config.RootFS.DiffIDs[2] != digest.FromString("tar source of prod") {
+	if manifest.Layers[1].Digest != digest.FromString("dependencies of prod") || len(config.RootFS.DiffIDs) != 3 || config.RootFS.DiffIDs[2] != digest.FromString("tar source of prod") {
 		t.Fatalf("image layers %+v, diff IDs %v", manifest.Layers, config.RootFS.DiffIDs)
 	}
 	wantConfig := ocispec.ImageConfig{
@@ -599,9 +611,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 		t.Fatalf("image index %+v", index)
 	}
 	repository, err := imageRepository(strings.TrimPrefix(h.registryServer.URL, "https://")+"/holon/upload/prod", "grant-secret", h.registryServer.Client())
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	var releases []string
 	h.registry.mu.Lock()
 	for name := range h.registry.items {
@@ -614,28 +624,22 @@ func TestRunDeployLifecycle(t *testing.T) {
 		t.Fatalf("releases %v", releases)
 	}
 	release, err := repository.Resolve(t.Context(), releases[0])
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	record, executable, err := appartifact.Read(t.Context(), repository, release)
 	if err != nil || record.AppName != "prod" || !strings.HasSuffix(initial[1].Image, "@"+executable.Digest.String()) ||
-		len(record.Runtime.Icons) != 1 || record.Runtime.Icons[0].Source != "https://example.com/icon.png" {
+		len(record.Runtime.Icons) != 1 || record.Runtime.Icons[0].Source != "https://example.com/icon.png" ||
+		!record.Runtime.Env["TOKEN"].IsSecret || !record.Runtime.Env["TOKEN"].IsRequired {
 		t.Fatalf("release record %+v: %v", record, err)
-	}
-	if input := record.Runtime.Env["TOKEN"]; !input.IsSecret || !input.IsRequired {
-		t.Fatal("secret declaration was lost")
 	}
 	if source, err := appartifact.SourceLayer(t.Context(), repository, executable); err != nil || source.Digest != digest.FromString("source of prod") {
 		t.Fatalf("source layer %+v: %v", source, err)
 	}
-	if strings.Contains(diagnostics.String(), "Timing ") ||
-		!strings.Contains(diagnostics.String(), "prod ready") || strings.ContainsAny(diagnostics.String(), "\x1b\r") {
+	if strings.Contains(diagnostics.String(), "Timing ") || !strings.Contains(diagnostics.String(), "prod ready") || strings.ContainsAny(diagnostics.String(), "\x1b\r") {
 		t.Fatalf("compact deployment output: %q", diagnostics.String())
 	}
 	// The summary names the remote app without a page, and nothing else production runs.
 	wantOutput := "Ready MCP tools (all apps) https://" + h.baseHost + "/mcp hosted MCP https://" + h.baseHost + "/mcp/hosted " +
-		"prod Browser https://" + h.baseHost + "/ MCP https://" + h.baseHost + "/mcp/prod " +
-		"worker MCP https://" + h.baseHost + "/mcp/worker"
+		"prod Browser https://" + h.baseHost + "/ MCP https://" + h.baseHost + "/mcp/prod worker MCP https://" + h.baseHost + "/mcp/worker"
 	if strings.Join(strings.Fields(output.String()), " ") != wantOutput {
 		t.Fatalf("endpoint = %q", output.String())
 	}
@@ -658,27 +662,18 @@ func TestRunDeployLifecycle(t *testing.T) {
 	mu.Lock()
 	desired.Apps[1].Image = strings.Replace(initial[1].Image, "registry.example/holon/upload/prod", "old-registry.example/prod", 1)
 	mu.Unlock()
-	if err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath, "--verbose"}, &output, &diagnostics, runConfig); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(diagnostics.String(), "Timing apps prepare contracts: ") ||
-		!strings.Contains(diagnostics.String(), "Timing prod build and upload: 2s") {
+	must(t, executeCommand(t.Context(), []string{"deploy", "--file", manifestPath, "--verbose"}, &output, &diagnostics, runConfig))
+	if !strings.Contains(diagnostics.String(), "Timing apps prepare contracts: ") || !strings.Contains(diagnostics.String(), "Timing prod build and upload: 2s") {
 		t.Fatalf("verbose deployment hid build output or timings: %q", diagnostics.String())
 	}
 	mu.Lock()
-	if desired.Apps[1].Image != initial[1].Image {
-		t.Errorf("deployment retained an obsolete repository: %s", desired.Apps[1].Image)
-	}
-	if !reflect.DeepEqual(sent, &protocol.Revision{Commit: head}) {
-		t.Errorf("deploy from a clean checkout sent revision %+v, want commit %s", sent, head)
+	if desired.Apps[1].Image != initial[1].Image || !reflect.DeepEqual(sent, &protocol.Revision{Commit: head}) {
+		t.Errorf("image=%s revision=%+v, want %s commit %s", desired.Apps[1].Image, sent, initial[1].Image, head)
 	}
 	forceConflict = true
 	mu.Unlock()
 	testfiles.Write(t, root, map[string]string{"notes.md": "inside the app"})
-	err = executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, runConfig)
-	if err == nil || err.Error() != "another deploy changed prod while this one was in progress" {
-		t.Fatalf("conditional conflict = %v", err)
-	}
+	assertErr(t, executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, runConfig), "another deploy changed prod while this one was in progress")
 	mu.Lock()
 	if !reflect.DeepEqual(sent, &protocol.Revision{Commit: head, Dirty: true}) {
 		t.Errorf("deploy from a changed checkout sent revision %+v, want commit %s and dirty", sent, head)
@@ -693,40 +688,151 @@ func TestRunDeployLifecycle(t *testing.T) {
 			forceConflict, rolloutFailure = false, scenario.name
 			mu.Unlock()
 			output.Reset()
-			err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, runConfig)
-			if err == nil || !strings.Contains(err.Error(), scenario.message) {
-				t.Fatalf("rollout result: %v", err)
-			}
+			assertErr(t, executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, runConfig), scenario.message)
 			if output.Len() != 0 {
 				t.Fatalf("failed rollout printed endpoints: %q", output.String())
 			}
 		})
 	}
-	updated := "hosted=https://updated.example/mcp"
 	for _, scenario := range []string{"disjoint update", "lost accepted response"} {
 		t.Run(scenario, func(t *testing.T) {
 			mu.Lock()
-			desired = protocol.AppsRequest{Apps: slices.Clone(initial)}
-			existing, rolloutFailure = true, ""
-			forceConflict = scenario == "disjoint update"
-			loseResponse = scenario == "lost accepted response"
+			desired, existing, rolloutFailure = protocol.AppsRequest{Apps: slices.Clone(initial)}, true, ""
+			forceConflict, loseResponse = scenario == "disjoint update", scenario == "lost accepted response"
 			mu.Unlock()
 			runConfig := h.run
 			runConfig.RegistryHTTPClient = installationtest.HTTPClient(func(*http.Request) (*http.Response, error) {
 				return nil, errors.New("no access to unrelated application images")
 			})
-			err := executeCommand(t.Context(), []string{"deploy", updated}, nil, nil, runConfig)
+			err := executeCommand(t.Context(), []string{"deploy", "hosted=https://updated.example/mcp"}, nil, nil, runConfig)
 			mu.Lock()
 			defer mu.Unlock()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(written) != 1 || written[0].Name != "hosted" || written[0].Remote == nil ||
-				written[0].Remote.URL != "https://updated.example/mcp" {
-				t.Fatalf("selected deployment wrote %#v, want only the updated hosted app", written)
+			if err != nil || len(written) != 1 || written[0].Name != "hosted" || written[0].Remote == nil || written[0].Remote.URL != "https://updated.example/mcp" {
+				t.Fatalf("selected deployment (%v) wrote %#v, want only the updated hosted app", err, written)
 			}
 		})
 	}
+}
+
+func TestDetachedDevLifecycle(t *testing.T) {
+	for _, tc := range []struct {
+		name, wantError string
+		flags           []string
+		seconds         int64
+		stored          *protocol.AppAccess
+	}{
+		{name: "ready", flags: []string{"--ttl", "168h"}, seconds: 604800},
+		{name: "JSON", flags: []string{"--json", "--ttl", "1s"}, seconds: 1},
+		{name: "failed named session", flags: []string{"--session", "gentle-otter-482"}, seconds: 86400, wantError: "install hook failed", stored: &protocol.AppAccess{Server: &protocol.AccessRule{}}},
+		{name: "cancelled startup", seconds: 86400, wantError: "context canceled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRunHarness(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var deleted atomic.Bool
+			created := protocol.SessionResponse{Name: "gentle-otter-482", UID: "preview-uid", Revision: "1", Generation: 1, ExpiresAt: "2030-01-02T00:00:00Z"}
+			access := &protocol.AppAccess{Server: &protocol.AccessRule{OAuth: &protocol.OAuthRequirement{}}}
+			if tc.stored != nil {
+				access, created.Apps = tc.stored, []protocol.App{{Name: "echo", Remote: &protocol.Remote{URL: "https://upstream.example/mcp"}, Access: tc.stored}}
+			}
+			h.control.Handle([]string{protocol.ToolCreateSession}, nil, func(w http.ResponseWriter, r *http.Request) {
+				request := decodeJSON[protocol.AppsRequest](t, r)
+				if request.TTLSeconds == nil || *request.TTLSeconds != tc.seconds || len(request.Apps) != 1 || !reflect.DeepEqual(request.Apps[0].Access, access) {
+					t.Errorf("detached request: %#v", request)
+				}
+				created.Apps = request.Apps
+				installationtest.WriteJSON(w, created)
+			})
+			h.control.Handle([]string{protocol.ToolGetSession}, map[string]string{"session": "gentle-otter-482"}, func(w http.ResponseWriter, _ *http.Request) {
+				ready := created
+				ready.Endpoints = []protocol.SessionEndpoint{{Name: "echo", URL: "https://preview.example/mcp/echo"}}
+				ready.Conditions = []protocol.Condition{{Type: protocol.ConditionReady, Status: "True"}}
+				switch tc.name {
+				case "cancelled startup":
+					cancel()
+					ready.Conditions = nil
+				case "failed named session":
+					ready.Operation = &protocol.LifecycleOperation{ID: "install"}
+					ready.Lifecycle = &protocol.LifecycleStatus{ID: "install", Phase: "Failed", Message: "install hook failed"}
+				}
+				installationtest.WriteJSON(w, ready)
+			})
+			h.control.Handle([]string{protocol.ToolDeleteSession}, map[string]string{"session": "gentle-otter-482"}, func(w http.ResponseWriter, r *http.Request) {
+				if args := installationtest.ToolArguments(r); args["skipHooks"] != true || args["expectedRevision"] != "1" {
+					t.Errorf("cleanup must bypass hooks at the current revision: %v", args)
+				}
+				deleted.Store(true)
+				installationtest.WriteJSON(w, protocol.DeleteSessionResult{Deleted: true})
+			})
+			h.start(t)
+			var output bytes.Buffer
+			err := executeCommand(ctx, append([]string{"dev", "echo=https://upstream.example/mcp", "--detach"}, tc.flags...), &output, nil, h.run)
+			assertErr(t, err, tc.wantError)
+			if tc.name == "JSON" {
+				var result protocol.SessionResponse
+				if err := json.Unmarshal(output.Bytes(), &result); err != nil || len(result.Endpoints) != 1 || result.Endpoints[0].URL != "https://preview.example/mcp/echo" {
+					t.Fatalf("detached JSON = %+v (%v) output=%s", result, err, output.String())
+				}
+			} else if tc.wantError == "" && !strings.Contains(output.String(), "Expires  2030-01-02T00:00:00Z") {
+				t.Fatalf("detached session output=%s", output.String())
+			}
+			if deleted.Load() != (tc.wantError != "" && tc.name != "failed named session") {
+				t.Fatalf("session cleanup: deleted=%v, error=%v", deleted.Load(), err)
+			}
+		})
+	}
+}
+
+func TestSessionDelete(t *testing.T) {
+	h := newRunHarness(t)
+	var deleted atomic.Bool
+	h.control.Handle([]string{protocol.ToolGetSession}, map[string]string{"session": "cli-pr-42"}, func(w http.ResponseWriter, _ *http.Request) {
+		installationtest.WriteJSON(w, protocol.SessionResponse{Name: "cli-pr-42"})
+	})
+	h.control.Handle([]string{protocol.ToolDeleteSession}, map[string]string{"session": "cli-pr-42"}, func(w http.ResponseWriter, _ *http.Request) {
+		deleted.Store(true)
+		installationtest.WriteJSON(w, protocol.DeleteSessionResult{Deleted: true})
+	})
+	h.control.Handle([]string{protocol.ToolGetSession}, map[string]string{"session": "cli-pr-7"}, http.NotFound)
+	h.start(t)
+	for _, name := range []string{"cli-pr-42", "cli-pr-7"} {
+		if err := executeCommand(t.Context(), []string{"session", "delete", name}, nil, nil, h.run); err != nil {
+			t.Fatalf("delete %s = %v", name, err)
+		}
+	}
+	if !deleted.Load() {
+		t.Fatal("the installation received no delete for cli-pr-42")
+	}
+}
+
+func TestLogs(t *testing.T) {
+	const traceback = "Tool 'boom' raised an unexpected exception\nTraceback (most recent call last):\nRuntimeError: boom"
+	h := newRunHarness(t)
+	h.control.Handle([]string{protocol.ToolGetLogs}, map[string]string{"session": "production"}, func(w http.ResponseWriter, _ *http.Request) {
+		installationtest.WriteJSON(w, map[string]any{"records": []map[string]string{{"time": "2026-11-09T10:00:00.2Z", "app": "alpha", "body": traceback, "traceId": "aaaa"}}})
+	})
+	h.control.Handle([]string{protocol.ToolListSessions}, nil, func(w http.ResponseWriter, _ *http.Request) {
+		installationtest.WriteJSON(w, map[string]any{"items": []protocol.SessionResponse{{Name: "gentle-otter-482", Apps: []protocol.App{{Name: "alpha"}}}, {Name: "quiet-heron-7"}}})
+	})
+	for _, session := range []string{"gentle-otter-482", "quiet-heron-7"} {
+		h.mux.HandleFunc("GET /sessions/"+session+"/logs", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "2026-11-09T10:00:00.1Z  alpha "+session+"\n")
+		})
+	}
+	h.start(t)
+	var out bytes.Buffer
+	must(t, executeCommand(t.Context(), []string{"logs", "alpha", "--env", "prod"}, &out, nil, h.run))
+	local := time.Date(2026, 11, 9, 10, 0, 0, 0, time.UTC).Local().Format("15:04:05")
+	if want := local + "  alpha " + traceback + " trace_id=aaaa\n"; out.String() != want {
+		t.Fatalf("production = %q, want %q", out.String(), want)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	followed := &installationtest.ObservedOutput{OnWrite: func(string) { cancel() }}
+	if err := executeCommand(ctx, []string{"logs", "alpha", "-f"}, followed, nil, h.run); !errors.Is(err, context.Canceled) || followed.String() != local+"  alpha gentle-otter-482\n" {
+		t.Fatalf("follow = %v, output = %q", err, followed.String())
+	}
+	assertErr(t, executeCommand(t.Context(), []string{"logs"}, nil, nil, h.run), "choose a development session with --session: gentle-otter-482, quiet-heron-7")
 }
 
 func TestStreamLogsResumesAfterOutages(t *testing.T) {
@@ -764,9 +870,7 @@ func TestStreamLogsResumesAfterOutages(t *testing.T) {
 			return response.Result(), nil
 		})
 		client, err := NewClient(t.Context(), ClientConfig{Origin: "https://apps.example.test", ConfigDir: t.TempDir(), HTTPClient: transport})
-		if err != nil {
-			t.Fatal(err)
-		}
+		must(t, err)
 		seedAdminCredentials(t, client, oauth2.Token{AccessToken: "expired", RefreshToken: "refresh", TokenType: "Bearer", Expiry: time.Now()})
 		output := &installationtest.ObservedOutput{OnWrite: func(text string) {
 			if strings.Contains(text, "resumed") {

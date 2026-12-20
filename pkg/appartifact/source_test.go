@@ -24,6 +24,7 @@ func TestSourceLayer(t *testing.T) {
 	config, _ := json.Marshal(ocispec.Image{History: []ocispec.History{{CreatedBy: "ADD system /"}, {CreatedBy: `CMD ["sh"]`, EmptyLayer: true}}})
 	configDescriptor := content.NewDescriptorFromBytes(ocispec.MediaTypeImageConfig, config)
 	development, _ := json.Marshal(ocispec.Manifest{Config: configDescriptor, Layers: []ocispec.Descriptor{system}})
+	manifestDescriptor := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, development)
 	by := map[digest.Digest]string{source.Digest: "holon deploy", bridge.Digest: "holon stdio bridge"}
 	for _, test := range []struct {
 		name     string
@@ -37,10 +38,10 @@ func TestSourceLayer(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			store := memory.New()
-			if err := store.Push(ctx, configDescriptor, bytes.NewReader(config)); err != nil {
+			if err := errors.Join(store.Push(ctx, configDescriptor, bytes.NewReader(config)), store.Push(ctx, manifestDescriptor, bytes.NewReader(development))); err != nil {
 				t.Fatal(err)
 			}
-			image, err := ociimage.Edit(ctx, store, store, ocispec.MediaTypeImageManifest, development, func(image *ociimage.Image) error {
+			image, err := ociimage.Edit(ctx, store, store, manifestDescriptor, func(image *ociimage.Image) error {
 				for _, layer := range test.appended {
 					image.AppendLayer(layer, layer.Digest, by[layer.Digest])
 				}

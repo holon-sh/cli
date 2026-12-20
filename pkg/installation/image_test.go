@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -23,6 +22,7 @@ import (
 	"github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
+	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/protocol"
 
 	"oras.land/oras-go/v2/content"
@@ -43,12 +43,31 @@ type imageRegistry struct {
 	credentials    map[string]registryCredential
 	bearer         bool
 	credentialLeak bool
+	onRequest      func(http.ResponseWriter, *http.Request) bool
 }
 
 func newImageRegistry() *imageRegistry {
 	return &imageRegistry{
 		items: map[string]registryItem{}, uploads: map[string][]byte{},
 		credentials: map[string]registryCredential{"holon": {protocol.UploadUsername, "grant-secret"}},
+	}
+}
+
+func (r *imageRegistry) unmarshal(t *testing.T, key string, out any) {
+	t.Helper()
+	r.mu.Lock()
+	data := r.items[key].data
+	r.mu.Unlock()
+	must(t, json.Unmarshal(data, out))
+}
+
+func (r *imageRegistry) copyRepo(from, to string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for key, item := range r.items {
+		if rest, ok := strings.CutPrefix(key, from+"/"); ok {
+			r.items[to+"/"+rest] = item
+		}
 	}
 }
 
@@ -64,8 +83,7 @@ func (r *imageRegistry) authorize(w http.ResponseWriter, request *http.Request) 
 			w.WriteHeader(http.StatusUnauthorized)
 			return false
 		}
-		token := base64.StdEncoding.EncodeToString([]byte(user + ":" + password))
-		json.NewEncoder(w).Encode(map[string]string{"token": token})
+		_ = json.NewEncoder(w).Encode(map[string]string{"token": base64.StdEncoding.EncodeToString([]byte(user + ":" + password))})
 		return false
 	}
 	path := strings.TrimPrefix(request.URL.Path, "/v2/")
@@ -85,11 +103,9 @@ func (r *imageRegistry) authorize(w http.ResponseWriter, request *http.Request) 
 			}
 			r.credentialLeak = true
 		}
-		w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm="https://%s/token",service="fixture",scope="repository:%s:pull,push"`,
-			request.Host, repository))
+		w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm="https://%s/token",service="fixture",scope="repository:%s:pull,push"`, request.Host, repository))
 	} else {
-		user, password, ok := request.BasicAuth()
-		if ok && user == want.username && password == want.password {
+		if user, password, ok := request.BasicAuth(); ok && user == want.username && password == want.password {
 			return true
 		}
 		w.Header().Set("WWW-Authenticate", `Basic realm="registry"`)
@@ -99,6 +115,9 @@ func (r *imageRegistry) authorize(w http.ResponseWriter, request *http.Request) 
 }
 
 func (r *imageRegistry) ServeHTTP(w http.ResponseWriter, request *http.Request) {
+	if r.onRequest != nil && r.onRequest(w, request) {
+		return
+	}
 	if !r.authorize(w, request) {
 		return
 	}
@@ -175,9 +194,7 @@ func (r *imageRegistry) upload(w http.ResponseWriter, request *http.Request) {
 }
 
 func addTestIndex(registry *imageRegistry, children ...ocispec.Descriptor) ocispec.Descriptor {
-	data, _ := json.Marshal(ocispec.Index{
-		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageIndex, Manifests: children,
-	})
+	data := ociimage.IndexBytes("", children, nil)
 	descriptor := content.NewDescriptorFromBytes(ocispec.MediaTypeImageIndex, data)
 	registry.items["source/manifests/"+descriptor.Digest.String()] = registryItem{mediaType: descriptor.MediaType, data: data}
 	return descriptor
@@ -186,31 +203,25 @@ func addTestIndex(registry *imageRegistry, children ...ocispec.Descriptor) ocisp
 func addTestImage(t *testing.T, registry *imageRegistry, architecture string, config ocispec.ImageConfig, files map[string][]byte) ocispec.Descriptor {
 	t.Helper()
 	var raw bytes.Buffer
-	archive := tar.NewWriter(&raw)
-	archiveFiles := fstest.MapFS{}
+	archive, archiveFiles := tar.NewWriter(&raw), fstest.MapFS{}
 	for name, data := range files {
 		archiveFiles[name] = &fstest.MapFile{Data: data, Mode: 0o755}
 	}
-	if err := archive.AddFS(archiveFiles); err != nil {
-		t.Fatal(err)
-	}
-	if err := archive.Close(); err != nil {
-		t.Fatal(err)
-	}
+	must(t, errors.Join(archive.AddFS(archiveFiles), archive.Close()))
 	layer := content.NewDescriptorFromBytes(ocispec.MediaTypeImageLayer, raw.Bytes())
-	registry.items["source/blobs/"+layer.Digest.String()] = registryItem{data: raw.Bytes()}
 	configuration, _ := json.Marshal(ocispec.Image{
 		Platform: ocispec.Platform{OS: "linux", Architecture: architecture}, Config: config,
 		RootFS:  ocispec.RootFS{Type: "layers", DiffIDs: []digest.Digest{layer.Digest}},
 		History: []ocispec.History{{CreatedBy: "original image"}},
 	})
 	configDescriptor := content.NewDescriptorFromBytes(ocispec.MediaTypeImageConfig, configuration)
-	registry.items["source/blobs/"+configDescriptor.Digest.String()] = registryItem{data: configuration}
 	manifest, _ := json.Marshal(ocispec.Manifest{
 		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageManifest,
 		Config: configDescriptor, Layers: []ocispec.Descriptor{layer}, Annotations: map[string]string{"example": "preserved"},
 	})
 	descriptor := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, manifest)
+	registry.items["source/blobs/"+layer.Digest.String()] = registryItem{data: raw.Bytes()}
+	registry.items["source/blobs/"+configDescriptor.Digest.String()] = registryItem{data: configuration}
 	registry.items["source/manifests/"+descriptor.Digest.String()] = registryItem{mediaType: descriptor.MediaType, data: manifest}
 	descriptor.Platform = &ocispec.Platform{OS: "linux", Architecture: architecture}
 	return descriptor
@@ -225,25 +236,20 @@ func TestPrebuiltImageImports(t *testing.T) {
 		{name: "invalid upload grant", grant: "wrong-grant", denied: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
-			fixture := newImageRegistry()
+			fixture, server := buildRegistry(t)
 			fixture.bearer = true
-			children := []ocispec.Descriptor{}
-			for _, architecture := range []string{"amd64", "arm64"} {
-				children = append(children, addTestImage(t, fixture, architecture, ocispec.ImageConfig{}, nil))
-			}
-			indexDigest := addTestIndex(fixture, children...).Digest
-			server := httptest.NewTLSServer(fixture)
-			defer server.Close()
-			host := strings.TrimPrefix(server.URL, "https://")
-			configDir := t.TempDir()
+			indexDigest := addTestIndex(fixture,
+				addTestImage(t, fixture, "amd64", ocispec.ImageConfig{}, nil),
+				addTestImage(t, fixture, "arm64", ocispec.ImageConfig{}, nil),
+			).Digest
+			host, configDir := strings.TrimPrefix(server.URL, "https://"), t.TempDir()
 			t.Setenv("DOCKER_CONFIG", configDir)
 			auths := map[string]map[string]string{}
 			grant := protocol.UploadGrant{Registry: host, Grant: scenario.grant, Repositories: map[string]string{"echo": "holon/upload/echo"}}
 			manifest := manifestSpec{Apps: []manifestApp{{Name: "echo", resolved: resolvedApp{App: protocol.App{
 				Name: "echo", Port: 3000, Image: host + "/source@" + indexDigest.String(),
 			}}}}}
-			options := buildOptions{HTTPClient: server.Client()}
-			renewals := 0
+			options, renewals := buildOptions{HTTPClient: server.Client()}, 0
 			upload := imageUpload{grant: grant, client: options.HTTPClient, load: func(context.Context) (protocol.UploadGrant, error) {
 				renewals++
 				return grant, nil
@@ -260,24 +266,17 @@ func TestPrebuiltImageImports(t *testing.T) {
 					auths[host] = map[string]string{"auth": base64.StdEncoding.EncodeToString([]byte("reader:" + password))}
 				}
 				data, _ := json.Marshal(map[string]any{"auths": auths})
-				if err := os.WriteFile(filepath.Join(configDir, "config.json"), data, 0o600); err != nil {
-					t.Fatal(err)
-				}
+				must(t, os.WriteFile(filepath.Join(configDir, "config.json"), data, 0o600))
 				shipped, err := shipApps(t.Context(), manifest, &upload, options)
 				apps := shipped.declarations()
 				if scenario.denied {
-					var response *errcode.ErrorResponse
-					if !errors.As(err, &response) || response.StatusCode != http.StatusUnauthorized || len(apps) != 0 || renewals != 1 {
+					if response, ok := errors.AsType[*errcode.ErrorResponse](err); !ok || response.StatusCode != http.StatusUnauthorized || len(apps) != 0 || renewals != 1 {
 						t.Fatalf("invalid upload grant: apps=%v, renewals=%d, error=%v", apps, renewals, err)
 					}
 					return
 				}
-				if err != nil {
-					t.Fatal(err)
-				}
-				want := host + "/holon/upload/echo@" + indexDigest.String()
-				if len(apps) != 1 || apps[0].Image != want {
-					t.Fatalf("imported apps = %#v, want %s", apps, want)
+				if want := host + "/holon/upload/echo@" + indexDigest.String(); err != nil || len(apps) != 1 || apps[0].Image != want {
+					t.Fatalf("imported apps = %#v (%v), want %s", apps, err, want)
 				}
 				fixture.mu.Lock()
 				leaked := fixture.credentialLeak

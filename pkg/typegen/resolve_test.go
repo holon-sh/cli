@@ -2,6 +2,7 @@ package typegen
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -19,16 +20,6 @@ import (
 	"github.com/opencontainers/go-digest"
 )
 
-type hostTransport map[string]http.RoundTripper
-
-func (h hostTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	transport, ok := h[r.URL.Host]
-	if !ok {
-		return nil, fmt.Errorf("unexpected request host: %s", r.URL.Host)
-	}
-	return transport.RoundTrip(r)
-}
-
 func liveServer(t *testing.T, name, version string, events bool) *httptest.Server {
 	t.Helper()
 	var options *mcp.ServerOptions
@@ -42,11 +33,9 @@ func liveServer(t *testing.T, name, version string, events bool) *httptest.Serve
 			"":  {Events: []Event{{Name: "order.shipped", Input: json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}}}`), Payload: json.RawMessage(`{"type":"string"}`)}}, NextCursor: "2"},
 			"2": {Events: []Event{{Name: "order.opened", Input: json.RawMessage(`{"type":"object"}`), Payload: json.RawMessage(`{}`)}}},
 		}
-		if err := mcp.AddReceivingCustomMethod(server, "events/list", func(_ context.Context, _ *mcp.ServerSession, params *listEventsParams) (*listEventsResult, error) {
+		must(t, mcp.AddReceivingCustomMethod(server, "events/list", func(_ context.Context, _ *mcp.ServerSession, params *listEventsParams) (*listEventsResult, error) {
 			return pages[params.Cursor], nil
-		}); err != nil {
-			t.Fatal(err)
-		}
+		}))
 	}
 	schema := json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}`)
 	server.AddTool(&mcp.Tool{Name: "read", InputSchema: schema, OutputSchema: schema}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -120,14 +109,15 @@ func TestEndpointToken(t *testing.T) {
 				return test.signedIn, test.signInErr
 			}
 			document, err := ResolveDocument(t.Context(), Source{Alias: test.alias, Server: Endpoint(endpoint)}, Options{Env: []string{test.env}, SignIn: signIn})
+			assertErr(t, err, test.want)
 			if test.want != "" {
-				if err == nil || !strings.Contains(err.Error(), test.want) || strings.Contains(err.Error(), "-value") {
-					t.Fatalf("ResolveDocument = %v, want %q without the token", err, test.want)
+				if strings.Contains(err.Error(), "-value") {
+					t.Fatalf("ResolveDocument leaked token: %v", err)
 				}
 				return
 			}
-			if err != nil || len(document.Schema.Tools) != 1 {
-				t.Fatalf("ResolveDocument = %+v, %v", document, err)
+			if len(document.Schema.Tools) != 1 {
+				t.Fatalf("ResolveDocument = %+v", document)
 			}
 		})
 	}
@@ -138,9 +128,8 @@ func TestEndpointTokenFollowsEachAlias(t *testing.T) {
 	consumer := func(alias string) Consumer {
 		return Consumer{Name: alias, Dir: t.TempDir(), Targets: []string{TargetPy}, Sources: []Source{{Alias: alias, Server: Endpoint(server.URL)}}}
 	}
-	if _, err := Prepare(t.Context(), []Consumer{consumer("signed"), consumer("unsigned")}, Options{Env: []string{"SIGNED_MCP_TOKEN=good-value"}}); err == nil || !strings.Contains(err.Error(), "set UNSIGNED_MCP_TOKEN") {
-		t.Fatalf("Prepare = %v, want the alias without a token refused", err)
-	}
+	_, err := Prepare(t.Context(), []Consumer{consumer("signed"), consumer("unsigned")}, Options{Env: []string{"SIGNED_MCP_TOKEN=good-value"}})
+	assertErr(t, err, "set UNSIGNED_MCP_TOKEN")
 }
 
 func TestEndpointTokenStaysWithItsOrigin(t *testing.T) {
@@ -155,9 +144,8 @@ func TestEndpointTokenStaysWithItsOrigin(t *testing.T) {
 	// The process environment is where the CLI's token comes from.
 	t.Setenv("DOCS_MCP_TOKEN", "secret")
 	follow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return nil }}
-	if _, err := ResolveDocument(t.Context(), Source{Alias: "docs", Server: Endpoint(named.URL)}, Options{HTTPClient: follow}); err != nil {
-		t.Fatal(err)
-	}
+	_, err := ResolveDocument(t.Context(), Source{Alias: "docs", Server: Endpoint(named.URL)}, Options{HTTPClient: follow})
+	must(t, err)
 }
 
 func TestRegistrySourceResolution(t *testing.T) {
@@ -185,7 +173,7 @@ func TestRegistrySourceResolution(t *testing.T) {
 	put(t, docker, "config.json", `{"auths":{"images.example":{"auth":"`+base64.StdEncoding.EncodeToString([]byte("user:secret"))+`"}}}`)
 	// The registry's blob need not match our writer's bytes; a consumer pins the blob as fetched.
 	original := append([]byte(" "), mustJSON(t, ordersMetadata())...)
-	corrupt := imageClient(t, ordersMetadata())
+	corrupt := imageClient(t, ordersMetadata(), false)
 	served := corrupt.Transport
 	corrupt.Transport = registryResponse(func(request *http.Request) (*http.Response, error) {
 		response, err := served.RoundTrip(request)
@@ -198,40 +186,47 @@ func TestRegistrySourceResolution(t *testing.T) {
 	for _, test := range []struct {
 		name, record, tool string // no tool when resolution fails
 		image              *http.Client
-		env                []string
+		dockerConfig, home string
 	}{
-		{"oci before remote", base + oci + remote + `}`, "lookup", nil, nil},
-		{"oci with the docker config's credentials", base + oci + `}`, "lookup", authenticatedRegistry(t, ordersMetadata()), []string{"DOCKER_CONFIG=" + docker}},
-		{"oci with the credentials under HOME", base + oci + `}`, "lookup", authenticatedRegistry(t, ordersMetadata()), []string{"HOME=" + filepath.Dir(docker), "DOCKER_CONFIG="}},
-		{"oci without a contract falls through to remote", base + oci + remote + `}`, "read", imageClient(t, nil), nil},
-		{"oci identity mismatch", base + oci + `}`, "", imageClient(t, wrongIdentity), nil},
-		{"oci blob that does not match its digest", base + oci + `}`, "", corrupt, nil},
-		{"oci error propagates", base + `,"packages":[{"registryType":"oci","identifier":"orders:1.0.0"},{"registryType":"oci","identifier":"images.example/orders:1.0.0"}]` + remote + `}`, "", nil, nil},
-		{"neither", base + `,"packages":[{"registryType":"npm","identifier":"orders"}]}`, "", nil, nil},
+		{"oci before remote", base + oci + remote + `}`, "lookup", nil, "", ""},
+		{"oci with the docker config's credentials", base + oci + `}`, "lookup", imageClient(t, ordersMetadata(), true), docker, ""},
+		{"oci with the credentials under HOME", base + oci + `}`, "lookup", imageClient(t, ordersMetadata(), true), "", filepath.Dir(docker)},
+		{"oci without a contract falls through to remote", base + oci + remote + `}`, "read", imageClient(t, nil, false), "", ""},
+		{"oci identity mismatch", base + oci + `}`, "", imageClient(t, wrongIdentity, false), "", ""},
+		{"oci blob that does not match its digest", base + oci + `}`, "", corrupt, "", ""},
+		{"oci error propagates", base + `,"packages":[{"registryType":"oci","identifier":"orders:1.0.0"},{"registryType":"oci","identifier":"images.example/orders:1.0.0"}]` + remote + `}`, "", nil, "", ""},
+		{"neither", base + `,"packages":[{"registryType":"npm","identifier":"orders"}]}`, "", nil, "", ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			record = test.record
-			image := test.image
-			if image == nil {
-				image = imageClient(t, ordersMetadata())
+			image := cmp.Or(test.image, imageClient(t, ordersMetadata(), false))
+			if test.home != "" {
+				t.Setenv("HOME", test.home)
+				t.Setenv("DOCKER_CONFIG", "")
+			} else {
+				t.Setenv("DOCKER_CONFIG", cmp.Or(test.dockerConfig, t.TempDir()))
 			}
-			client := &http.Client{Transport: hostTransport{
+			routes := map[string]http.RoundTripper{
 				strings.TrimPrefix(server.URL, "https://"): server.Client().Transport,
 				strings.TrimPrefix(live.URL, "http://"):    http.DefaultTransport,
 				"images.example":                           image.Transport,
-			}}
+			}
+			client := &http.Client{Transport: registryResponse(func(r *http.Request) (*http.Response, error) {
+				if transport, ok := routes[r.URL.Host]; ok {
+					return transport.RoundTrip(r)
+				}
+				return nil, fmt.Errorf("unexpected request host: %s", r.URL.Host)
+			})}
 			ref := protocol.RegistryRef{Name: identity.Name, Version: identity.Version, Registry: server.URL}
 			c := Consumer{Name: "caller", Dir: t.TempDir(), Targets: []string{TargetPy}, Sources: []Source{{Alias: "orders", Server: Registry(ref)}}}
-			prepared, err := Prepare(t.Context(), []Consumer{c}, Options{HTTPClient: client, Env: append([]string{"DOCKER_CONFIG=" + t.TempDir(), "ORDERS_MCP_TOKEN=secret"}, test.env...)})
+			prepared, err := Prepare(t.Context(), []Consumer{c}, Options{HTTPClient: client, Env: []string{"ORDERS_MCP_TOKEN=secret"}})
 			if test.tool == "" {
 				if err == nil {
 					t.Fatal("Prepare resolved the source")
 				}
 				return
 			}
-			if err != nil {
-				t.Fatal(err)
-			}
+			must(t, err)
 			reference := prepared.Metadata()["caller"].Requires["orders"]
 			document := prepared.Documents()[reference]
 			if document == nil || document.Identity != identity || len(document.Schema.Tools) != 1 || document.Schema.Tools[0].Name != test.tool {
@@ -248,9 +243,7 @@ func TestEndpointSourcesAreNamedByTheServer(t *testing.T) {
 	live := liveServer(t, "Orders Live", "99", true)
 	defer live.Close()
 	metadata, err := ResolveDocument(t.Context(), Source{Server: Endpoint(live.URL)}, Options{HTTPClient: live.Client()})
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	if metadata.Identity != (Identity{Name: "Orders Live", Version: "99"}) {
 		t.Fatalf("live contract = %+v", metadata)
 	}
@@ -274,9 +267,7 @@ func TestEndpointSourcesAreNamedByTheServer(t *testing.T) {
 	// As a consumer source the alias derives from that name.
 	c := Consumer{Name: "app", Dir: t.TempDir(), Targets: []string{TargetPy}, Sources: []Source{{Server: Endpoint(live.URL)}}}
 	prepared, err := Prepare(t.Context(), []Consumer{c}, Options{HTTPClient: live.Client()})
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	if reference := prepared.Metadata()["app"].Requires["orders-live"]; prepared.Documents()[reference] == nil {
 		t.Fatalf("alias not derived from serverInfo: %+v", prepared.Metadata()["app"].Requires)
 	}

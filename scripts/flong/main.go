@@ -2,15 +2,16 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+
+	"github.com/holon-sh/cli/internal/clientutil"
 )
 
 const version = "v0.0.1-dev.10"
@@ -27,11 +28,9 @@ var libraries = map[string]library{
 func main() {
 	log.SetFlags(0)
 	platform := runtime.GOOS + "_" + runtime.GOARCH
-	switch len(os.Args) {
-	case 2:
-	case 3:
+	if len(os.Args) == 3 {
 		platform = os.Args[2]
-	default:
+	} else if len(os.Args) != 2 {
 		log.Fatal("usage: flong DIRECTORY [GOOS_GOARCH]")
 	}
 	if err := fetch(os.Args[1], platform); err != nil {
@@ -46,32 +45,19 @@ func fetch(directory, platform string) error {
 	}
 	name := "libflong-" + library.target + ".a"
 	path := filepath.Join(directory, name)
-	if data, err := os.ReadFile(path); err == nil && sum(data) == library.sha256 {
+	if data, err := os.ReadFile(path); err == nil && fmt.Sprintf("%x", sha256.Sum256(data)) == library.sha256 {
 		return nil
 	}
 	url := "https://github.com/holon-sh/flong/releases/download/" + version + "/" + name
-	response, err := http.Get(url)
+	data, err := clientutil.Get(context.Background(), http.DefaultClient, url, 128<<20)
 	if err != nil {
 		return err
 	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("%s: %s", url, response.Status)
-	}
-	data, err := io.ReadAll(response.Body)
-	if err != nil {
-		return fmt.Errorf("%s: %w", url, err)
-	}
-	if got := sum(data); got != library.sha256 {
+	if got := fmt.Sprintf("%x", sha256.Sum256(data)); got != library.sha256 {
 		return fmt.Errorf("%s has SHA-256 %s, want %s", url, got, library.sha256)
 	}
 	if err := os.MkdirAll(directory, 0o755); err != nil {
 		return err
 	}
 	return os.WriteFile(path, data, 0o644)
-}
-
-func sum(data []byte) string {
-	digest := sha256.Sum256(data)
-	return hex.EncodeToString(digest[:])
 }

@@ -42,16 +42,9 @@ func Check(tools []json.RawMessage) ([]Finding, error) {
 	return findings, run("check", tools, &findings)
 }
 
-func Generate(request GenerateRequest) (map[string][]byte, error) {
+func Generate(request GenerateRequest) (map[string]string, error) {
 	var generated map[string]string
-	if err := run("generate", request, &generated); err != nil {
-		return nil, err
-	}
-	files := make(map[string][]byte, len(generated))
-	for path, text := range generated {
-		files[path] = []byte(text)
-	}
-	return files, nil
+	return generated, run("generate", request, &generated)
 }
 
 func run(function string, argument, answer any) error {
@@ -69,8 +62,6 @@ func run(function string, argument, answer any) error {
 		return errors.New(string(text))
 	case outcome.status != C.FLONG_ANSWERED:
 		return fmt.Errorf("flong: %s", text)
-	case answer == nil:
-		return nil
 	default:
 		return json.Unmarshal(text, answer)
 	}

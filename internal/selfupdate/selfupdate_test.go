@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,24 +15,17 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"testing/fstest"
 )
 
 func TestUpdateInstallsTheLatestRelease(t *testing.T) {
 	var archive bytes.Buffer
 	gz := gzip.NewWriter(&archive)
 	files := tar.NewWriter(gz)
-	for _, name := range []string{"LICENSE", "holon"} {
-		if err := files.WriteHeader(&tar.Header{Name: name, Mode: 0o755, Size: int64(len("new " + name))}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := files.Write([]byte("new " + name)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := files.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := gz.Close(); err != nil {
+	if err := errors.Join(files.AddFS(fstest.MapFS{
+		"LICENSE": {Data: []byte("new LICENSE"), Mode: 0o755},
+		"holon":   {Data: []byte("new holon"), Mode: 0o755},
+	}), files.Close(), gz.Close()); err != nil {
 		t.Fatal(err)
 	}
 	name := fmt.Sprintf("holon_1.0.1_%s_%s.tar.gz", runtime.GOOS, runtime.GOARCH)

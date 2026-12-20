@@ -2,6 +2,10 @@ package typegen
 
 import (
 	"bytes"
+	"cmp"
+	"context"
+	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -9,8 +13,11 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
+	"github.com/holon-sh/cli/internal/clientutil"
+	"github.com/holon-sh/cli/internal/commandenv"
 	"github.com/holon-sh/cli/internal/flong"
 )
 
@@ -42,32 +49,35 @@ func ancestors(dir string) iter.Seq[string] {
 	}
 }
 
-// installedRuntime verifies that pkg is installed where Node.js resolves it from root.
-func installedRuntime(root, pkg string) error {
-	for dir := range ancestors(root) {
-		if isFile(filepath.Join(dir, "node_modules", pkg, "package.json")) {
-			return nil
+func findFileUp(dir string, rel ...string) string {
+	for current := range ancestors(dir) {
+		if path := filepath.Join(append([]string{current}, rel...)...); clientutil.IsFile(path) {
+			return path
 		}
 	}
-	return fmt.Errorf("%s is not installed for %s; install it before generating types", pkg, root)
+	return ""
 }
 
-// slotDirectory is the directory a target's generated clients occupy in the project at dir.
+// installedRuntime verifies that pkg is installed where Node.js resolves it from root.
+func installedRuntime(root, pkg string) error {
+	if findFileUp(root, "node_modules", pkg, "package.json") == "" {
+		return fmt.Errorf("%s is not installed for %s; install it before generating types", pkg, root)
+	}
+	return nil
+}
+
 func slotDirectory(dir, target string) string {
 	return filepath.Join(dir, filepath.FromSlash(slots[target].directory))
 }
 
 func readSlot(dir, target string) (map[string][]byte, error) {
-	directory := slotDirectory(dir, target)
-	files := map[string][]byte{}
+	directory, files := slotDirectory(dir, target), map[string][]byte{}
 	err := filepath.WalkDir(directory, func(path string, entry fs.DirEntry, err error) error {
-		switch {
-		case err != nil:
+		if err != nil || entry.IsDir() {
+			if err == nil && entry.Name() == "__pycache__" {
+				return fs.SkipDir
+			}
 			return err
-		case entry.IsDir() && entry.Name() == "__pycache__":
-			return fs.SkipDir
-		case entry.IsDir():
-			return nil
 		}
 		var text []byte
 		if entry.Type().IsRegular() {
@@ -86,7 +96,6 @@ func readSlot(dir, target string) (map[string][]byte, error) {
 	return files, err
 }
 
-// generatedSlot reports whether the project at dir holds a target's generated clients and nothing else there.
 func generatedSlot(dir, target string) bool {
 	files, err := readSlot(dir, target)
 	return err == nil && len(files) != 0
@@ -124,11 +133,8 @@ func validateSlot(dir, target string) (map[string][]byte, error) {
 
 func writeSlot(dir, target string, files map[string][]byte) error {
 	written, err := validateSlot(dir, target)
-	if err != nil {
+	if err != nil || maps.EqualFunc(written, files, bytes.Equal) {
 		return err
-	}
-	if maps.EqualFunc(written, files, bytes.Equal) {
-		return nil
 	}
 	directory := slotDirectory(dir, target)
 	parent := filepath.Dir(directory)
@@ -145,21 +151,11 @@ func writeSlot(dir, target string, files map[string][]byte) error {
 	}
 	for name, content := range files {
 		file := filepath.Join(temp, filepath.FromSlash(name))
-		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
-			return err
-		}
-		if err := os.WriteFile(file, content, 0o644); err != nil {
+		if err := errors.Join(os.MkdirAll(filepath.Dir(file), 0o755), os.WriteFile(file, content, 0o644)); err != nil {
 			return err
 		}
 	}
-	backup, err := os.MkdirTemp(parent, generatedTemp)
-	if err != nil {
-		return err
-	}
-	if err = os.Remove(backup); err != nil {
-		return err
-	}
-	moved := false
+	backup, moved := filepath.Join(parent, generatedTemp+rand.Text()), false
 	if err = os.Rename(directory, backup); err == nil {
 		moved = true
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -172,4 +168,101 @@ func writeSlot(dir, target string, files map[string][]byte) error {
 		return err
 	}
 	return os.RemoveAll(backup)
+}
+
+// CheckFlags returns the compiler flags for type-checking language; entry is checked directly when
+// TypeScript has no tsconfig.json (or always for mypy when non-empty).
+func CheckFlags(language, entry string, hasConfig bool, devNull string) ([]string, error) {
+	if language == "python" {
+		return []string{"-m", "mypy", "--no-incremental", "--cache-dir", devNull, "--check-untyped-defs", "--explicit-package-bases", "--exclude", `/(\.venv|venv|node_modules)/`, cmp.Or(entry, ".")}, nil
+	}
+	if hasConfig {
+		return []string{"--noEmit"}, nil
+	}
+	if entry == "" {
+		return nil, fmt.Errorf("no tsconfig.json here or in a parent directory; checking a project needs one")
+	}
+	return []string{"--noEmit", "--strict", "--skipLibCheck", "--allowJs", "--target", "ES2023", "--module", "NodeNext", "--moduleResolution", "NodeNext", "--allowImportingTsExtensions", entry}, nil
+}
+
+func Check(ctx context.Context, c Consumer, options Options) error {
+	o, dir := options.defaults(), c.Dir
+	var languages []string
+	for _, target := range c.Targets {
+		language := slots[target].language
+		if language == "" || language == flong.TargetGo {
+			continue
+		}
+		if pkg, ok := NodePackages[target]; ok {
+			if err := installedRuntime(dir, pkg); err != nil {
+				return err
+			}
+		}
+		if !generatedSlot(dir, target) {
+			return fmt.Errorf("%s has no generated clients; run holon types generate", slotDirectory(dir, target))
+		}
+		languages = append(languages, string(language))
+	}
+	if len(languages) == 0 {
+		return fmt.Errorf("%s: Go clients are generated; run go test ./... to check the project", dir)
+	}
+	slices.Sort(languages)
+	for _, language := range slices.Compact(languages) {
+		if err := checkLanguage(ctx, dir, "", language, o); err != nil {
+			return fmt.Errorf("%s does not type-check against its typed contracts: %w", filepath.Base(dir), err)
+		}
+	}
+	fmt.Fprintf(o.Stdout, "%s: typed contracts check passed.\n", filepath.Base(dir))
+	return nil
+}
+
+func checkLanguage(ctx context.Context, dir, entry, language string, o Options) error {
+	args, err := CheckFlags(language, entry, language != "python" && findFileUp(dir, "tsconfig.json") != "", os.DevNull)
+	if err != nil {
+		return fmt.Errorf("%s: %w", dir, err)
+	}
+	program := ""
+	if language == "python" {
+		program = pythonEnvironment(dir)
+	} else {
+		manifest := findFileUp(dir, "node_modules", "typescript", "package.json")
+		if manifest == "" {
+			return fmt.Errorf("typescript is not installed for %s", dir)
+		}
+		var pkg struct{ Bin map[string]string }
+		if data, err := os.ReadFile(manifest); err != nil || json.Unmarshal(data, &pkg) != nil || pkg.Bin["tsc"] == "" {
+			return fmt.Errorf("%s: missing bin.tsc", manifest)
+		}
+		args = append([]string{filepath.Join(filepath.Dir(manifest), pkg.Bin["tsc"])}, args...)
+	}
+	if program == "" {
+		if program, err = typeLanguages[language].localProgram(ctx); err != nil {
+			return err
+		}
+	}
+	return commandenv.RunStreaming(ctx, dir, program, args, append(commandenv.Environ(o.Env), "PYTHONDONTWRITEBYTECODE=1"), o.Stdout, o.Stderr)
+}
+
+// CheckEntry is the consumer's own server entry, relative to the consumer directory, and its language, for a
+// type check against the dependencies installed in its image. It reports false for consumers without an
+// extracted server.
+func (p *Prepared) CheckEntry(consumer string) (entry, language string, ok bool) {
+	c := p.consumer(consumer)
+	if c == nil || c.server == nil || c.server.metadata.Schema == nil {
+		return "", "", false
+	}
+	entry, _ = filepath.Rel(c.Dir, filepath.Join(c.server.origin, c.server.entry))
+	return filepath.ToSlash(entry), c.server.language(), true
+}
+
+func pythonEnvironment(dir string) string {
+	for _, venv := range []string{".venv", "venv"} {
+		if python := findFileUp(dir, venv, "bin", "python"); python != "" {
+			return python
+		}
+	}
+	if active := os.Getenv("VIRTUAL_ENV"); active != "" && clientutil.IsFile(filepath.Join(active, "bin", "python")) {
+		return filepath.Join(active, "bin", "python")
+	}
+	return ""
 }

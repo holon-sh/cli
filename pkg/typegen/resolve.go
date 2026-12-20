@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -20,6 +19,52 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+// Connect opens an MCP session with a source's running server: an endpoint, or a registry version's
+// streamable-http remote. An endpoint with an Alias sends <ALIAS>_MCP_TOKEN as its bearer token, as
+// generation does. The client's timeout bounds the registry fetch and the handshake; later requests,
+// such as a tool call that runs for minutes, are bounded by ctx alone. The caller closes the session.
+func Connect(ctx context.Context, source Source, options Options) (*mcp.ClientSession, error) {
+	o := options.defaults()
+	location, client := "", o.HTTPClient
+	switch server := source.Server.(type) {
+	case Endpoint:
+		location, client = string(server), endpointClient(source.Alias, server, o)
+	case Registry:
+		d, err := mcpregistry.Fetch(ctx, o.HTTPClient, protocol.RegistryRef(server))
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", server, err)
+		}
+		if location = d.StreamableRemote(); location == "" {
+			return nil, fmt.Errorf("%s publishes no streamable-http remote to connect to", server)
+		}
+		// The remote serves whatever version is deployed there now, not necessarily this record's.
+		fmt.Fprintf(o.Stderr, "%s: connecting to its remote %s\n", server, location)
+	}
+	session := *client
+	session.Timeout = 0
+	if client.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, client.Timeout)
+		defer cancel()
+	}
+	return dial(ctx, location, &session)
+}
+
+func dial(ctx context.Context, location string, client *http.Client) (*mcp.ClientSession, error) {
+	if err := mcpregistry.ValidateEndpoint(location); err != nil {
+		return nil, err
+	}
+	c := mcp.NewClient(&mcp.Implementation{Name: "holon", Version: "0.0.1"}, &mcp.ClientOptions{Capabilities: &mcp.ClientCapabilities{Extensions: clientExtensions}})
+	if err := mcp.AddSendingCustomMethod[*listEventsParams, *listEventsResult](c, "events/list"); err != nil {
+		return nil, err
+	}
+	session, err := c.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: location, HTTPClient: client, DisableStandaloneSSE: true}, nil)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", location, err)
+	}
+	return session, nil
+}
+
 // ResolveDocument returns one source's contract document without writing anything: a path source
 // is extracted by running its server, a registry or endpoint source is fetched, an OpenAPI document
 // is compiled, and a supplied document is returned as it is.
@@ -34,16 +79,11 @@ func ResolveDocument(ctx context.Context, source Source, options Options) (*Docu
 		if err != nil {
 			return nil, err
 		}
-		if prepared.language == "go" {
+		if prepared.language() == "go" {
 			return nil, fmt.Errorf("%s: Go server contracts are not statically extracted", server)
 		}
-		root, err := os.MkdirTemp("", "holon-types-")
-		if err != nil {
-			return nil, err
-		}
-		defer os.RemoveAll(root)
 		// Printing a contract is how a committed one is regenerated, so a stale file is not an error here.
-		if err := extractSources(ctx, root, []*preparedSource{prepared}, o, false); err != nil {
+		if err := extractSources(ctx, []*preparedSource{prepared}, o, false); err != nil {
 			return nil, err
 		}
 		return NewDocument(prepared.metadata)
@@ -57,8 +97,6 @@ func ResolveDocument(ctx context.Context, source Source, options Options) (*Docu
 	return source.Server.(*Document), nil
 }
 
-// compileOpenAPI is the contract of the tools om serves for the OpenAPI document at path, under the
-// name and version om serves it with.
 func compileOpenAPI(ctx context.Context, path OpenAPI) (*Document, error) {
 	data, err := os.ReadFile(string(path))
 	if err != nil {
@@ -78,8 +116,7 @@ func compileOpenAPI(ctx context.Context, path OpenAPI) (*Document, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	identity := Identity{Name: server.Name, Version: cmp.Or(server.Version, unversioned)}
-	return NewDocument(&Metadata{Identity: identity, Schema: contract})
+	return NewDocument(&Metadata{Identity: Identity{Name: server.Name, Version: cmp.Or(server.Version, unversioned)}, Schema: contract})
 }
 
 func endpointClient(alias string, location Endpoint, o Options) *http.Client {
@@ -96,10 +133,8 @@ func endpointClient(alias string, location Endpoint, o Options) *http.Client {
 
 type endpointTransport struct {
 	http.RoundTripper
-	origin   string
-	resource string
-	variable string
-	signIn   SignIn
+	origin, resource, variable string
+	signIn                     SignIn
 
 	mu      sync.Mutex
 	token   string
@@ -163,8 +198,8 @@ func (t *endpointTransport) send(request *http.Request, token string) (*http.Res
 	return response, err
 }
 
-func refused(response *http.Response) bool {
-	return response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden
+func refused(r *http.Response) bool {
+	return r.StatusCode == http.StatusUnauthorized || r.StatusCode == http.StatusForbidden
 }
 
 // resolveRegistry fetches a registry record, then its first OCI package's
@@ -237,13 +272,12 @@ func liveContract(ctx context.Context, location string, identity *Identity, clie
 		return NewDocument(&Metadata{Identity: *identity, Schema: contract})
 	}
 	info := cmp.Or(initialized.ServerInfo, &mcp.Implementation{})
-	err = errors.New("the server does not report its name")
-	var document *Document
 	if info.Name != "" {
-		document, err = NewDocument(&Metadata{Identity: Identity{Name: info.Name, Version: cmp.Or(info.Version, unversioned)}, Schema: contract})
+		if document, err := NewDocument(&Metadata{Identity: Identity{Name: info.Name, Version: cmp.Or(info.Version, unversioned)}, Schema: contract}); err == nil {
+			return document, nil
+		} else {
+			return nil, fmt.Errorf("%s: %w; give the client an alias", location, err)
+		}
 	}
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w; give the client an alias", location, err)
-	}
-	return document, nil
+	return nil, fmt.Errorf("%s: the server does not report its name; give the client an alias", location)
 }

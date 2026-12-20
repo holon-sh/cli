@@ -2,15 +2,18 @@
 package cli
 
 import (
+	"bytes"
 	"cmp"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+
+	yaml "go.yaml.in/yaml/v4"
 
 	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/pkg/typegen"
@@ -79,14 +82,13 @@ func selectConsumers(cmd *cobra.Command, servers []string, resolve bool) ([]type
 // consumer is the app kept in dir, with -s in place of its declared dependencies. A -s path inside
 // dir names the app's own server instead, which supplies its identity and contract.
 func consumer(dir string, servers []string, resolve bool) (typegen.Consumer, error) {
-	c, err := appConsumer(filepath.Base(dir), dir, nil, resolve && len(servers) == 0)
+	name := filepath.Base(dir)
+	c, err := appConsumer(name, dir, nil, resolve && len(servers) == 0)
 	switch {
-	case c == nil && err == nil, c != nil && len(c.Targets) == 0:
-		return typegen.Consumer{}, fmt.Errorf("%s %w", dir, typegen.ErrNoRuntime)
-	case c != nil && err != nil:
-		return typegen.Consumer{}, fmt.Errorf("%s: %w", c.Name, err)
 	case err != nil:
-		return typegen.Consumer{}, err
+		return typegen.Consumer{}, fmt.Errorf("%s: %w", name, err)
+	case c == nil || len(c.Targets) == 0:
+		return typegen.Consumer{}, fmt.Errorf("%s %w", dir, typegen.ErrNoRuntime)
 	}
 	named := false
 	for _, arg := range servers {
@@ -138,7 +140,7 @@ func appConsumer(
 				err = fmt.Errorf("%s: %w", source.Server, err)
 			}
 			if err != nil {
-				return c, err
+				return nil, err
 			}
 			c.Sources = append(c.Sources, source)
 		}
@@ -156,19 +158,17 @@ func printContract(cmd *cobra.Command, arg, output string) error {
 	if err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(document.Metadata, "", "  ")
-	if err != nil {
+	if output == "" {
+		return writeJSON(cmd.OutOrStdout(), document.Metadata)
+	}
+	var data bytes.Buffer
+	if err := writeJSON(&data, document.Metadata); err != nil {
 		return err
 	}
-	if output != "" {
-		return os.WriteFile(output, append(data, '\n'), 0o644)
-	}
-	_, err = cmd.OutOrStdout().Write(append(data, '\n'))
-	return err
+	return os.WriteFile(output, data.Bytes(), 0o644)
 }
 
 func checkTypes(cmd *cobra.Command, c typegen.Consumer) error {
-	// An app with only its own server makes no calls to check.
 	if len(c.Targets) == 0 {
 		return nil
 	}
@@ -261,4 +261,93 @@ func newTypes() *cobra.Command {
   holon types generate && holon types check`, checkTypes))
 
 	return types
+}
+
+func projectConsumers(dir string, resolve bool) ([]typegen.Consumer, error) {
+	file := clientutil.ProjectFile(dir)
+	if file == "" {
+		return nil, nil
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return nil, err
+	}
+	var project struct{ Apps []struct{ Name, Path string } }
+	if err := yaml.Unmarshal(data, &project); err != nil {
+		return nil, fmt.Errorf("%s: %w", file, err)
+	}
+	paths := map[string]typegen.Path{}
+	for _, app := range project.Apps {
+		if filepath.IsAbs(app.Path) {
+			return nil, fmt.Errorf("%s: %s path must be a relative directory", file, app.Name)
+		}
+		if app.Path != "" {
+			path, err := clientDir(filepath.Join(dir, app.Path))
+			if err != nil {
+				return nil, fmt.Errorf("%s: %s: %w", file, app.Name, err)
+			}
+			paths[app.Name] = typegen.Path{Dir: path}
+		}
+	}
+	var consumers []typegen.Consumer
+	for _, app := range project.Apps {
+		if app.Path == "" {
+			continue
+		}
+		switch c, err := appConsumer(app.Name, paths[app.Name].Dir, paths, resolve); {
+		case err != nil:
+			return nil, fmt.Errorf("%s: %w", app.Name, err)
+		case c != nil && app.Name == "" && resolve:
+			return nil, errors.New("consumer name is required")
+		case c != nil:
+			consumers = append(consumers, *c)
+		}
+	}
+	if len(consumers) == 0 {
+		return nil, fmt.Errorf("%s: no path app declares a Holon SDK runtime or keeps an MCP server", file)
+	}
+	return consumers, nil
+}
+
+// addApp adds app, kept at path relative to the manifest's directory, to the holon.yaml at file,
+// creating it when absent and preserving comments in an existing file.
+func addApp(file, app, path string) ([]byte, error) {
+	data, err := os.ReadFile(file)
+	var doc yaml.Node
+	if errors.Is(err, fs.ErrNotExist) {
+		_ = yaml.Unmarshal([]byte("apps: []\n"), &doc)
+	} else if err != nil {
+		return nil, err
+	} else if err := yaml.Unmarshal(data, &doc); err != nil {
+		return nil, fmt.Errorf("%s: %w", file, err)
+	}
+	var apps *yaml.Node
+	if len(doc.Content) == 1 && doc.Content[0].Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(doc.Content[0].Content); i += 2 {
+			if doc.Content[0].Content[i].Value == "apps" {
+				apps = doc.Content[0].Content[i+1]
+				break
+			}
+		}
+	}
+	if apps == nil || apps.Kind != yaml.SequenceNode {
+		return nil, fmt.Errorf("could not add %s to the apps list in %s", app, file)
+	}
+	for _, item := range apps.Content {
+		for i := 0; i+1 < len(item.Content); i += 2 {
+			if item.Content[i].Value == "name" && item.Content[i+1].Value == app {
+				return nil, fmt.Errorf("%s already has an app named %s", file, app)
+			}
+		}
+	}
+	apps.Style = 0
+	apps.Content = append(apps.Content, &yaml.Node{Kind: yaml.MappingNode, Content: []*yaml.Node{
+		{Kind: yaml.ScalarNode, Value: "name"}, {Kind: yaml.ScalarNode, Value: app},
+		{Kind: yaml.ScalarNode, Value: "path"}, {Kind: yaml.ScalarNode, Value: path},
+	}})
+	var out bytes.Buffer
+	encoder := yaml.NewEncoder(&out)
+	encoder.SetIndent(2)
+	err = errors.Join(encoder.Encode(&doc), encoder.Close())
+	return out.Bytes(), err
 }

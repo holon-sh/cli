@@ -13,9 +13,15 @@ import (
 	"slices"
 	"strings"
 
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"oras.land/oras-go/v2"
+	"oras.land/oras-go/v2/registry/remote"
+
 	"github.com/holon-sh/cli/internal/clientutil"
+	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/protocol/hookartifact"
 )
 
 // preparedTypes is one path app's share of a typegen preparation: the snapshot its image is built
@@ -26,6 +32,37 @@ type preparedTypes struct {
 	fingerprint string
 	metadata    *typegen.Metadata
 	unserved    bool
+}
+
+func snapshotSource(app manifestApp, destination string) (string, error) {
+	configDir, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	if clientutil.PathInside(filepath.Join(configDir, "holon", "tls"), app.Path) {
+		return "", fmt.Errorf("build context for %s must not contain Holon's certificate authority directory", app.Name)
+	}
+	return typegen.SnapshotSource(app.Name, app.Path, destination)
+}
+
+func sourceAppEntry(app manifestApp, root string) (string, error) {
+	if _, err := hookartifact.Discover(os.DirFS(root)); err != nil {
+		return "", err
+	}
+	entry, err := typegen.SourceEntry(root)
+	if err != nil {
+		return "", err
+	}
+	var pkg typegen.PackageJSON
+	if slices.Contains([]string{".ts", ".js"}, filepath.Ext(entry)) {
+		if pkg, _, err = typegen.ReadPackageJSON(root); err != nil {
+			return "", err
+		}
+	}
+	if app.resolved.isStdio() || pkg.Launches() || !slices.Contains([]string{".py", ".ts", ".js"}, filepath.Ext(entry)) {
+		return "", fmt.Errorf("%s: holon dev and holon deploy run an app from a server.py, server.ts or server.js entry; ship it as an image: app", app.Name)
+	}
+	return entry, nil
 }
 
 func lockSources(manifest manifestSpec) (func(), error) {
@@ -39,14 +76,12 @@ func lockSources(manifest manifestSpec) (func(), error) {
 }
 
 func prepareManifestTypes(
-	ctx context.Context, manifest manifestSpec, options buildOptions, served map[string]*typegen.Served,
+	ctx context.Context, manifest manifestSpec, options buildOptions, session string, served map[string]*typegen.Served,
 ) (_ manifestSpec, _ func(), err error) {
-	finish := options.output.measure("apps", "prepare contracts")
-	defer finish()
+	defer options.output.measure("apps", "prepare contracts")()
 	manifest.Apps = slices.Clone(manifest.Apps)
-	byApp := map[string]typegen.Server{}
+	byApp, typed := map[string]typegen.Server{}, map[string]bool{}
 	var consumers []typegen.Consumer
-	typed := map[string]bool{}
 	typeOptions := typegen.Options{Env: options.Env, HTTPClient: options.HTTPClient, Stderr: options.output.logs()}
 	prepareOptions := typeOptions
 	if options.build != nil {
@@ -55,37 +90,37 @@ func prepareManifestTypes(
 	var pathApps []*manifestApp
 	for i := range manifest.Apps {
 		app := &manifest.Apps[i]
-		if app.Path != "" {
-			answer, ok := served[app.Name]
-			if ok {
-				findings, err := answer.Check(app.resolved.Access.Tools)
-				if err != nil {
-					return manifestSpec{}, nil, fmt.Errorf("%s: %w", app.Name, err)
-				}
-				options.output.findings(app.Name, findings)
-			}
-			p := &preparedTypes{unserved: served != nil && !ok}
-			app.resolved.types = p
-			consumer, err := typegen.AppConsumer(app.Name, app.Path)
-			if err == nil && consumer != nil && !slices.Contains([]string{"", app.Path}, consumer.Server.Dir) {
-				err = fmt.Errorf("holon dev and holon deploy run the server entry at an app's root, and this app keeps its MCP server in %s; ship it as an image: app", consumer.Server.Dir)
-			}
+		if app.Path == "" {
+			continue
+		}
+		answer, ok := served[app.Name]
+		if ok {
+			findings, err := answer.Check(app.resolved.Access.Tools)
 			if err != nil {
 				return manifestSpec{}, nil, fmt.Errorf("%s: %w", app.Name, err)
 			}
-			pathApps = append(pathApps, app)
-			byApp[app.Name] = typegen.Path{Dir: app.Path, Served: answer}
-			if consumer != nil {
-				if p.unserved {
-					consumer.Server, consumer.ServerUnread = typegen.Path{}, consumer.Server.Dir != ""
-				} else if consumer.Server.Dir == app.Path {
-					consumer.Server.Served = answer
-				}
-				for _, name := range app.resolved.Requires {
-					typed[name] = true
-				}
-				consumers = append(consumers, *consumer)
+			options.output.findings(app.Name, findings)
+		}
+		p := &preparedTypes{unserved: served != nil && !ok}
+		app.resolved.types = p
+		consumer, err := typegen.AppConsumer(app.Name, app.Path)
+		if err == nil && consumer != nil && !slices.Contains([]string{"", app.Path}, consumer.Server.Dir) {
+			err = fmt.Errorf("holon dev and holon deploy run the server entry at an app's root, and this app keeps its MCP server in %s; ship it as an image: app", consumer.Server.Dir)
+		}
+		if err != nil {
+			return manifestSpec{}, nil, fmt.Errorf("%s: %w", app.Name, err)
+		}
+		pathApps, byApp[app.Name] = append(pathApps, app), typegen.Path{Dir: app.Path, Served: answer}
+		if consumer != nil {
+			if p.unserved {
+				consumer.Server, consumer.ServerUnread = typegen.Path{}, consumer.Server.Dir != ""
+			} else if consumer.Server.Dir == app.Path {
+				consumer.Server.Served = answer
 			}
+			for _, name := range app.resolved.Requires {
+				typed[name] = true
+			}
+			consumers = append(consumers, *consumer)
 		}
 	}
 	if options.host == protocol.DevHost {
@@ -129,7 +164,7 @@ func prepareManifestTypes(
 			needed[name] = true
 		}
 	}
-	running := options.session
+	running := session
 	if options.build != nil {
 		if err := options.build.start(ctx, pathApps, started); err != nil {
 			return manifestSpec{}, nil, err
@@ -137,27 +172,25 @@ func prepareManifestTypes(
 		running = options.build.session.Name
 	}
 	unread := map[string]error{}
-	for _, app := range started {
-		document, err := options.manager.appDocument(ctx, running, app.Name)
+	readDocument := func(session, name string) error {
+		document, err := options.manager.appDocument(ctx, session, name)
 		if err != nil {
-			unread[app.Name] = err
-			continue
+			unread[name] = err
+			return err
 		}
-		byApp[app.Name] = document
+		byApp[name] = document
+		return nil
+	}
+	for _, app := range started {
+		_ = readDocument(running, app.Name)
 	}
 	for _, name := range manifest.installed() {
 		if _, deployed := manifest.deployed[name]; !needed[name] && deployed {
 			continue
 		}
-		document, err := options.manager.appDocument(ctx, cmp.Or(options.session, protocol.ProductionName), name)
-		if HTTPStatus(err) == http.StatusNotFound {
+		if HTTPStatus(readDocument(cmp.Or(session, protocol.ProductionName), name)) == http.StatusNotFound {
 			return manifestSpec{}, nil, fmt.Errorf("%s is neither an app in this project nor on the installation; declare it in holon.yaml or add it to the installation", name)
 		}
-		if err != nil {
-			unread[name] = err
-			continue
-		}
-		byApp[name] = document
 	}
 	var reported []error
 	for _, name := range slices.Sorted(maps.Keys(unread)) {
@@ -166,8 +199,7 @@ func prepareManifestTypes(
 	options.output.problem("MCP contracts", errors.Join(reported...))
 	lookup := manifest.appLookup()
 	for i := range consumers {
-		app := lookup[consumers[i].Name]
-		for _, name := range app.resolved.Requires {
+		for _, name := range lookup[consumers[i].Name].resolved.Requires {
 			if server, ok := byApp[name]; ok {
 				consumers[i].Sources = append(consumers[i].Sources, typegen.Source{Alias: name, Server: server})
 			}
@@ -177,8 +209,7 @@ func prepareManifestTypes(
 	if err != nil {
 		return manifestSpec{}, nil, err
 	}
-	metadata := prepared.Metadata()
-	servers := prepared.Servers()
+	metadata, servers := prepared.Metadata(), prepared.Servers()
 	for name, server := range byApp {
 		if document, ok := server.(*typegen.Document); ok {
 			metadata[name] = document.Metadata
@@ -186,8 +217,7 @@ func prepareManifestTypes(
 	}
 	for _, app := range pathApps {
 		p := app.resolved.types
-		p.prepared = prepared
-		p.metadata = metadata[app.Name]
+		p.prepared, p.metadata = prepared, metadata[app.Name]
 		app.resolved.descriptor = cmp.Or(app.resolved.descriptor, servers[app.Name])
 		if d := app.resolved.descriptor; d != nil && p.metadata == nil {
 			p.metadata = &typegen.Metadata{Identity: typegen.Identity{Name: d.Name, Version: d.Version}}
@@ -201,7 +231,7 @@ func prepareManifestTypes(
 	}
 	for _, app := range manifest.Apps {
 		for _, name := range slices.Sorted(maps.Keys(app.resolved.expects)) {
-			if dependency := lookup[name]; unread[name] != nil || dependency != nil && dependency.Path == "" {
+			if dependency, ok := lookup[name]; unread[name] != nil || ok && dependency.Path == "" {
 				continue
 			}
 			if changes := typegen.Changes(app.resolved.expects[name], metadata[name]); len(changes) != 0 {
@@ -214,17 +244,64 @@ func prepareManifestTypes(
 
 func currentTypeSources(manifest manifestSpec) error {
 	for _, app := range manifest.Apps {
-		p := app.resolved.types
-		if p == nil {
-			continue
-		}
-		fingerprint, err := snapshotSource(app, "")
-		if err != nil {
-			return err
-		}
-		if fingerprint != p.fingerprint {
-			return errors.New("application source changed during preparation; discarding the superseded update")
+		if p := app.resolved.types; p != nil {
+			if fingerprint, err := snapshotSource(app, ""); err != nil {
+				return err
+			} else if fingerprint != p.fingerprint {
+				return errors.New("application source changed during preparation; discarding the superseded update")
+			}
 		}
 	}
 	return nil
+}
+
+// pushTypeMetadata keeps every direct dependency blob alive in this repository.
+// The returned digest names the own document, not its liveness manifest.
+func pushTypeMetadata(ctx context.Context, repository *remote.Repository, metadata *typegen.Metadata, documents map[string]*typegen.Document) (ocispec.Descriptor, string, error) {
+	own, err := typegen.NewDocument(metadata)
+	if err != nil {
+		return ocispec.Descriptor{}, "", err
+	}
+	blobs := []*typegen.Document{own}
+	for _, alias := range slices.Sorted(maps.Keys(metadata.Requires)) {
+		blobs = append(blobs, documents[metadata.Requires[alias]])
+	}
+	layers := make([]ocispec.Descriptor, 0, len(blobs))
+	for _, blob := range blobs {
+		layer, err := oras.PushBytes(ctx, repository, ociimage.ContractMediaType, blob.Data)
+		if err != nil {
+			return ocispec.Descriptor{}, "", err
+		}
+		layers = append(layers, layer)
+	}
+	descriptor, err := oras.PackManifest(ctx, repository, oras.PackManifestVersion1_1, ociimage.ContractMediaType, oras.PackManifestOptions{
+		Layers: layers, ManifestAnnotations: map[string]string{ocispec.AnnotationCreated: "1970-01-01T00:00:00Z"},
+	})
+	descriptor.Platform = &ocispec.Platform{OS: "unknown", Architecture: "unknown"}
+	return descriptor, own.Digest, err
+}
+
+func imageExpectations(ctx context.Context, image string, options buildOptions) (string, map[string]*typegen.Metadata, error) {
+	repository, err := ociimage.SourceRepository(image, options.HTTPClient)
+	if err != nil {
+		return "", nil, err
+	}
+	descriptor, err := repository.Resolve(ctx, image)
+	if err != nil {
+		return "", nil, fmt.Errorf("resolve %s: %w", image, err)
+	}
+	pinned := repository.Reference.String() + "@" + descriptor.Digest.String()
+	own, err := typegen.ReadDocument(ctx, repository, descriptor)
+	if own == nil || err != nil {
+		return pinned, nil, err
+	}
+	expects := map[string]*typegen.Metadata{}
+	for alias, reference := range own.Requires {
+		expected, err := typegen.FetchDocument(ctx, repository.Blobs(), reference)
+		if err != nil {
+			return "", nil, fmt.Errorf("%s: fetch expected %s contract %s: %w", image, alias, reference, err)
+		}
+		expects[alias] = expected.Metadata
+	}
+	return pinned, expects, nil
 }

@@ -17,34 +17,28 @@ import (
 	"slices"
 	"strings"
 
+	"golang.org/x/mod/semver"
+
+	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/pkg/typegen"
 )
 
 //go:embed all:templates
 var templates embed.FS
 
-// Versions are the Holon packages a new app pins: its server SDK, the view SDK and the CLI.
-type Versions struct{ SDK, UI, CLI string }
-
 // Languages are the languages an app can be written in, by their --lang names.
 var Languages = []string{typegen.TargetGo, typegen.TargetPy, typegen.TargetTS}
 
+const (
+	cliPackage = "holon-types"
+	build      = "vite build"
+)
+
 // Project is an app in Dir, whose MCP server is named Name.
-type Project struct {
-	Dir, Language, Name string
-	Versions            Versions
-}
+type Project struct{ Dir, Language, Name string }
 
-// AppName is the name of the app in dir: the directory's name as a label.
-func AppName(dir string) string {
-	return typegen.ServerKey(filepath.Base(dir))
-}
+func AppName(dir string) string { return typegen.ServerKey(filepath.Base(dir)) }
 
-// build builds the view: a page into dist/web, and the single file the server returns into dist/mcp.
-const build = "vite build"
-
-// shared are the files an existing project may already have: the app merges into package.json and
-// .gitignore, and leaves the others as written.
 var shared = []string{"package.json", ".gitignore", "tsconfig.json", "pyproject.toml", "go.mod", ".python-version"}
 
 // Detect reports whether dir holds a project, and the languages an app there can be written in: any
@@ -58,7 +52,7 @@ func Detect(dir string) (languages []string, existing bool, err error) {
 		return nil, false, err
 	}
 	for _, language := range Languages {
-		if isFile(filepath.Join(dir, typegen.Manifests[language])) {
+		if clientutil.IsFile(filepath.Join(dir, typegen.Manifests[language])) {
 			languages = append(languages, language)
 		}
 	}
@@ -72,29 +66,24 @@ func (p Project) Check() error {
 	if err != nil || !existing {
 		return err
 	}
-	base := filepath.Base(p.Dir)
-	manifest := filepath.Join(p.Dir, typegen.Manifests[p.Language])
-	if !isFile(manifest) {
-		return fmt.Errorf("%s has no %s: holon init adds a %s app beside one, or creates the app in an empty directory", base, filepath.Base(manifest), p.Language)
+	base, beside := filepath.Base(p.Dir), clientutil.Relative(filepath.Join(p.Dir, "mcp"))
+	if manifest := typegen.Manifests[p.Language]; !clientutil.IsFile(filepath.Join(p.Dir, manifest)) {
+		return fmt.Errorf("%s has no %s: holon init adds a %s app beside one, or creates the app in an empty directory", base, manifest, p.Language)
 	}
 	switch p.Language {
 	case typegen.TargetPy:
 		for _, lock := range []string{"poetry.lock", "pdm.lock"} {
-			if isFile(filepath.Join(p.Dir, lock)) {
-				return fmt.Errorf("%s has %s: holon init adds Python dependencies with uv, so create the app in its own directory instead, such as holon init %s", base, lock, p.beside())
+			if clientutil.IsFile(filepath.Join(p.Dir, lock)) {
+				return fmt.Errorf("%s has %s: holon init adds Python dependencies with uv, so create the app in its own directory instead, such as holon init %s", base, lock, beside)
 			}
 		}
 	case typegen.TargetTS:
-		var pkg typegen.PackageJSON
-		data, err := os.ReadFile(manifest)
-		if err == nil {
-			err = json.Unmarshal(data, &pkg)
-		}
+		pkg, _, err := typegen.ReadPackageJSON(p.Dir)
 		if err != nil {
 			return err
 		}
 		if pkg.Launches() {
-			return fmt.Errorf("%s's package.json has main or a start script, which Holon would run instead of server.ts; create the app in its own directory instead, such as holon init %s", base, p.beside())
+			return fmt.Errorf("%s's package.json has main or a start script, which Holon would run instead of server.ts; create the app in its own directory instead, such as holon init %s", base, beside)
 		}
 	}
 	files, err := p.templates()
@@ -116,54 +105,39 @@ func (p Project) Check() error {
 		}
 	}
 	for name := range files {
-		if slices.Contains(shared, name) {
-			continue
-		}
-		top, _, _ := strings.Cut(name, "/")
-		if _, err := os.Lstat(filepath.Join(p.Dir, top)); err == nil {
-			conflicts = append(conflicts, top)
+		if top, _, _ := strings.Cut(name, "/"); !slices.Contains(shared, name) {
+			if _, err := os.Lstat(filepath.Join(p.Dir, top)); err == nil {
+				conflicts = append(conflicts, top)
+			}
 		}
 	}
 	slices.Sort(conflicts)
 	if conflicts = slices.Compact(conflicts); len(conflicts) > 0 {
-		return fmt.Errorf("%s already has %s; create the app in its own directory instead, such as holon init %s", base, strings.Join(conflicts, ", "), p.beside())
+		return fmt.Errorf("%s already has %s; create the app in its own directory instead, such as holon init %s", base, strings.Join(conflicts, ", "), beside)
 	}
 	return nil
 }
 
-// beside is a directory of its own to suggest for the app, inside the project, as the working
-// directory sees it.
-func (p Project) beside() string {
-	return Relative(filepath.Join(p.Dir, "mcp"))
-}
-
-// Relative is path relative to the working directory when that is shorter to read.
-func Relative(path string) string {
-	if working, err := os.Getwd(); err == nil {
-		if rel, err := filepath.Rel(working, path); err == nil && filepath.IsLocal(rel) {
-			return rel
-		}
-	}
-	return path
-}
-
 // Write writes the app after Check accepts it, and returns the files it created and those it
-// changed. An existing project keeps its manifest, tsconfig.json and scripts, gains the npm packages
-// the app needs in its package.json and the app's lines in its .gitignore; notes say what the
-// project may still need.
+// changed. An existing project keeps its manifest, tsconfig.json and scripts, gains the build script
+// when absent and the app's lines in its .gitignore; notes say what the project may still need.
 func (p Project) Write() (created, changed, notes []string, err error) {
-	existing := isFile(filepath.Join(p.Dir, typegen.Manifests[p.Language]))
+	existing := clientutil.IsFile(filepath.Join(p.Dir, typegen.Manifests[p.Language]))
 	files, err := p.templates()
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	fill := strings.NewReplacer("{{.App}}", AppName(p.Dir), "{{.Name}}", p.Name, "{{.Key}}", typegen.ServerKey(p.Name))
 	for _, name := range slices.Sorted(maps.Keys(files)) {
-		source, err := templates.ReadFile(files[name])
-		if err != nil {
-			return created, changed, notes, err
+		var data []byte
+		for _, src := range files[name] {
+			source, err := templates.ReadFile(src)
+			if err != nil {
+				return created, changed, notes, err
+			}
+			data = appendLines(data, []byte(fill.Replace(string(source))))
 		}
-		data, target := []byte(fill.Replace(string(source))), filepath.Join(p.Dir, filepath.FromSlash(name))
+		target := filepath.Join(p.Dir, filepath.FromSlash(name))
 		current, err := os.ReadFile(target)
 		present := err == nil
 		switch {
@@ -176,25 +150,21 @@ func (p Project) Write() (created, changed, notes []string, err error) {
 			continue
 		case name == ".gitignore" && present:
 			data = appendLines(current, data)
-		case name == "package.json":
-			if present {
-				data = current
-			}
+		case name == "package.json" && present:
 			var note string
-			if data, note, err = p.addPackages(data); err != nil {
+			if data, note, err = ensureBuildScript(current); err != nil {
 				return created, changed, notes, fmt.Errorf("%s: %w", target, err)
 			}
 			if note != "" {
 				notes = append(notes, note)
 			}
 		}
-		switch {
-		case !present:
+		if !present {
 			if err := create(target, data); err != nil {
 				return created, changed, notes, err
 			}
 			created = append(created, name)
-		case !bytes.Equal(current, data):
+		} else if !bytes.Equal(current, data) {
 			if err := os.WriteFile(target, data, 0o644); err != nil {
 				return created, changed, notes, err
 			}
@@ -204,8 +174,8 @@ func (p Project) Write() (created, changed, notes []string, err error) {
 	return created, changed, notes, nil
 }
 
-func (p Project) templates() (map[string]string, error) {
-	files := map[string]string{}
+func (p Project) templates() (map[string][]string, error) {
+	files := map[string][]string{}
 	for _, root := range []string{"templates/" + p.Language, "templates/ui"} {
 		err := fs.WalkDir(templates, root, func(name string, entry fs.DirEntry, err error) error {
 			if err != nil || entry.IsDir() {
@@ -215,8 +185,8 @@ func (p Project) templates() (map[string]string, error) {
 			if base := path.Base(relative); strings.HasPrefix(base, "_") {
 				relative = path.Join(path.Dir(relative), "."+base[1:])
 			}
-			if _, ok := files[relative]; !ok {
-				files[relative] = name
+			if len(files[relative]) == 0 || relative == ".gitignore" {
+				files[relative] = append(files[relative], name)
 			}
 			return nil
 		})
@@ -227,57 +197,64 @@ func (p Project) templates() (map[string]string, error) {
 	return files, nil
 }
 
-// addPackages adds the npm packages the app needs to package.json data, keeping any version the
-// project already declares, and the view's build script when the project has none.
-func (p Project) addPackages(data []byte) ([]byte, string, error) {
+func ensureBuildScript(data []byte) ([]byte, string, error) {
 	var pkg typegen.PackageJSON
 	if err := json.Unmarshal(data, &pkg); err != nil {
 		return nil, "", err
 	}
-	dependencies := map[string]string{"@modelcontextprotocol/ext-apps": "^2.0.4", typegen.NodePackages[typegen.TargetUI]: p.Versions.UI}
-	dev := map[string]string{"@types/node": "^26.6.6", "typescript": "^7.0.2", "vite": "^8.3.7"}
-	if p.Language == typegen.TargetTS {
-		dependencies["@modelcontextprotocol/server"] = "^2.4.0"
-		dependencies[typegen.NodePackages[typegen.TargetTS]] = p.Versions.SDK
-		dependencies["zod"] = "^4.6.7"
-		dev[cliPackage] = p.Versions.CLI
-	}
-	for _, section := range []struct {
-		name     string
-		packages map[string]string
-	}{{"dependencies", dependencies}, {"devDependencies", dev}} {
-		for _, name := range slices.Sorted(maps.Keys(section.packages)) {
-			if pkg.Declares(name) {
-				continue
-			}
-			updated, err := typegen.AddPackageMember(data, section.name, name, section.packages[name])
-			if err != nil {
-				return nil, "", err
-			}
-			if updated != nil {
-				data = updated
-			}
-		}
-	}
-	switch current, ok := pkg.Scripts["build"]; {
-	case !ok:
+	if current, ok := pkg.Scripts["build"]; !ok {
 		updated, err := typegen.AddPackageMember(data, "scripts", "build", build)
 		return updated, "", err
-	case current == build:
-		return data, "", nil
-	default:
+	} else if current != build {
 		return data, "kept package.json's build script: Holon builds the view with it, so it must also run " + build, nil
 	}
+	return data, "", nil
+}
+
+func exactVersion(cliVersion string) string {
+	if semver.IsValid("v"+cliVersion) && semver.Build("v"+cliVersion) == "" {
+		return cliVersion
+	}
+	return ""
+}
+
+// NPMPackages returns the runtime and development npm packages the app needs that package.json does not already declare.
+func (p Project) NPMPackages(cliVersion string) (dependencies, dev []string, err error) {
+	pkg, _, err := typegen.ReadPackageJSON(p.Dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	want := func(specs map[string]string) (missing []string) {
+		for _, name := range slices.Sorted(maps.Keys(specs)) {
+			if !pkg.Declares(name) {
+				missing = append(missing, name+"@"+specs[name])
+			}
+		}
+		return missing
+	}
+	deps := map[string]string{"@modelcontextprotocol/ext-apps": "^2.0.4", typegen.NodePackages[typegen.TargetUI]: "latest"}
+	devDeps := map[string]string{"@types/node": "^26.6.6", "typescript": "^7.0.2", "vite": "^8.3.7"}
+	if p.Language == typegen.TargetTS {
+		deps["@modelcontextprotocol/server"], deps[typegen.NodePackages[typegen.TargetTS]], deps["zod"] = "^2.4.0", "latest", "^4.6.7"
+		devDeps[cliPackage] = cmp.Or(exactVersion(cliVersion), "latest")
+	}
+	return want(deps), want(devDeps), nil
 }
 
 // PythonRequirements are the Python requirements the app needs: dependencies, which a project
 // declares directly, and development ones, which it only needs installed.
-func (p Project) PythonRequirements() (dependencies, dev []string) {
-	return []string{typegen.PythonRuntime + "==" + p.Versions.SDK, "mcp>=2.3,<3"}, []string{cliPackage + "==" + p.Versions.CLI}
+func (p Project) PythonRequirements(cliVersion string) (dependencies, dev []string) {
+	cli := cliPackage
+	if v := exactVersion(cliVersion); v != "" {
+		cli += "==" + v
+	}
+	return []string{typegen.PythonRuntime, "mcp>=2.3,<3"}, []string{cli}
 }
 
-// appendLines appends to a file's text each line of more it lacks.
 func appendLines(current, more []byte) []byte {
+	if len(current) == 0 {
+		return more
+	}
 	key := func(line string) string { return strings.TrimSuffix(strings.TrimSpace(line), "/") }
 	have := map[string]bool{}
 	for line := range strings.Lines(string(current)) {
@@ -303,14 +280,6 @@ func create(target string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if _, err := file.Write(data); err != nil {
-		file.Close()
-		return err
-	}
-	return file.Close()
-}
-
-func isFile(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.Mode().IsRegular()
+	_, err = file.Write(data)
+	return errors.Join(err, file.Close())
 }

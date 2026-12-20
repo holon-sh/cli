@@ -6,7 +6,6 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -55,10 +54,7 @@ func Start() {
 		return
 	}
 	checked := filepath.Join(filepath.Dir(path), "checked")
-	if info, err := os.Stat(checked); err == nil && time.Since(info.ModTime()) < interval {
-		return
-	}
-	if os.WriteFile(checked, nil, 0o644) != nil {
+	if info, err := os.Stat(checked); err == nil && time.Since(info.ModTime()) < interval || os.WriteFile(checked, nil, 0o644) != nil {
 		return
 	}
 	cmd := exec.Command(path, "update")
@@ -87,10 +83,17 @@ func installed() (string, error) {
 }
 
 func update(ctx context.Context, out io.Writer, latest, base, version, path string) error {
-	newest, err := newestRelease(ctx, latest)
+	body, err := clientutil.Get(ctx, client, latest, maxBytes)
 	if err != nil {
 		return err
 	}
+	var release struct {
+		TagName string `json:"tag_name"`
+	}
+	if err := json.Unmarshal(body, &release); err != nil {
+		return fmt.Errorf("%s: %w", latest, err)
+	}
+	newest := strings.TrimPrefix(release.TagName, "v")
 	if newest == version {
 		_, err = fmt.Fprintf(out, "holon %s is the newest release\n", version)
 		return err
@@ -100,20 +103,6 @@ func update(ctx context.Context, out io.Writer, latest, base, version, path stri
 	}
 	_, err = fmt.Fprintf(out, "Updated holon %s to %s\n", version, newest)
 	return err
-}
-
-func newestRelease(ctx context.Context, latest string) (string, error) {
-	body, err := clientutil.Get(ctx, client, latest, maxBytes)
-	if err != nil {
-		return "", err
-	}
-	var release struct {
-		TagName string `json:"tag_name"`
-	}
-	if err := json.Unmarshal(body, &release); err != nil {
-		return "", fmt.Errorf("%s: %w", latest, err)
-	}
-	return strings.TrimPrefix(release.TagName, "v"), nil
 }
 
 func install(ctx context.Context, base, version, path string) error {
@@ -132,7 +121,7 @@ func install(ctx context.Context, base, version, path string) error {
 	if err := clientutil.Download(ctx, client, base+"/v"+version+"/"+archive, maxBytes, io.MultiWriter(download, hash)); err != nil {
 		return err
 	}
-	if !slices.Contains(strings.Split(string(sums), "\n"), hex.EncodeToString(hash.Sum(nil))+"  "+archive) {
+	if !slices.Contains(strings.Split(string(sums), "\n"), fmt.Sprintf("%x  %s", hash.Sum(nil), archive)) {
 		return fmt.Errorf("%s does not match its SHA256SUMS entry", archive)
 	}
 	if _, err := download.Seek(0, io.SeekStart); err != nil {
@@ -142,6 +131,7 @@ func install(ctx context.Context, base, version, path string) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", archive, err)
 	}
+	defer gz.Close()
 	files := tar.NewReader(gz)
 	for {
 		header, err := files.Next()
@@ -152,26 +142,19 @@ func install(ctx context.Context, base, version, path string) error {
 			return fmt.Errorf("%s: %w", archive, err)
 		}
 		if header.Name == "holon" {
-			return replace(path, files)
+			file, err := os.CreateTemp(filepath.Dir(path), ".holon-")
+			if err != nil {
+				return err
+			}
+			defer os.Remove(file.Name())
+			_, copyErr := io.Copy(file, files)
+			if err := errors.Join(copyErr, file.Close()); err != nil {
+				return err
+			}
+			if err := os.Chmod(file.Name(), 0o755); err != nil {
+				return err
+			}
+			return os.Rename(file.Name(), path)
 		}
 	}
-}
-
-func replace(path string, binary io.Reader) error {
-	file, err := os.CreateTemp(filepath.Dir(path), ".holon-")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(file.Name())
-	_, err = io.Copy(file, binary)
-	if closeErr := file.Close(); err == nil {
-		err = closeErr
-	}
-	if err == nil {
-		err = os.Chmod(file.Name(), 0o755)
-	}
-	if err == nil {
-		err = os.Rename(file.Name(), path)
-	}
-	return err
 }

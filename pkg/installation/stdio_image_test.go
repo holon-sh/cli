@@ -18,6 +18,7 @@ import (
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2/content"
 
+	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/protocol"
 )
@@ -26,80 +27,52 @@ func preparedConfig(t *testing.T, registry *imageRegistry, image string) (ocispe
 	t.Helper()
 	repository, reference, _ := strings.Cut(image, "@")
 	_, repository, _ = strings.Cut(repository, "/")
-	registry.mu.Lock()
-	defer registry.mu.Unlock()
 	var manifest ocispec.Manifest
-	if err := json.Unmarshal(registry.items[repository+"/manifests/"+reference].data, &manifest); err != nil {
-		t.Fatal(err)
-	}
 	var config ocispec.Image
-	if err := json.Unmarshal(registry.items[repository+"/blobs/"+manifest.Config.Digest.String()].data, &config); err != nil {
-		t.Fatal(err)
-	}
+	registry.unmarshal(t, repository+"/manifests/"+reference, &manifest)
+	registry.unmarshal(t, repository+"/blobs/"+manifest.Config.Digest.String(), &config)
 	return manifest, config
 }
 
 func TestStdioImageContract(t *testing.T) {
-	stdio := []string{
-		ociimage.BridgePath, "serve", "--listen", ":3000", "--protocol-version", mcpbridge.ProtocolVersion,
-		"--allow-origin", "https://holon.example", "--",
-	}
+	stdio := []string{ociimage.BridgePath, "serve", "--listen", ":3000", "--protocol-version", mcpbridge.ProtocolVersion, "--allow-origin", "https://holon.example", "--"}
 	for _, test := range []struct {
 		name                      string
 		entrypoint, cmd, expected []string
 		files                     map[string][]byte
 		wantErr                   string
 	}{
-		{
-			name: "entrypoint and cmd", entrypoint: []string{"/server", "--flag"}, cmd: []string{"default"},
-			expected: slices.Concat(stdio, []string{"/server", "--flag"}),
-		},
+		{name: "entrypoint and cmd", entrypoint: []string{"/server", "--flag"}, cmd: []string{"default"}, expected: slices.Concat(stdio, []string{"/server", "--flag"})},
 		{name: "missing executable", wantErr: "no executable"},
-		{
-			name: "reserved directory", cmd: []string{"/server"},
-			files: map[string][]byte{"mcp-bridge/file": []byte("collision")}, wantErr: "reserved path",
-		},
-		{
-			name: "reserved whiteout", cmd: []string{"/server"},
-			files: map[string][]byte{".wh.mcp-bridge": []byte("collision")}, wantErr: "reserved path",
-		},
+		{name: "reserved directory", cmd: []string{"/server"}, files: map[string][]byte{"mcp-bridge/file": []byte("collision")}, wantErr: "reserved path"},
+		{name: "reserved whiteout", cmd: []string{"/server"}, files: map[string][]byte{".wh.mcp-bridge": []byte("collision")}, wantErr: "reserved path"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			registry, server := buildRegistry(t)
 			host := strings.TrimPrefix(server.URL, "https://")
 			source := addTestImage(t, registry, "amd64", ocispec.ImageConfig{
-				Entrypoint: test.entrypoint, Cmd: test.cmd,
-				Env: []string{"PATH=/bin"}, WorkingDir: "/work", User: "10001:10001",
+				Entrypoint: test.entrypoint, Cmd: test.cmd, Env: []string{"PATH=/bin"}, WorkingDir: "/work", User: "10001:10001",
 				Labels: map[string]string{"custom": "label"}, ExposedPorts: map[string]struct{}{"9000/tcp": {}}, StopSignal: "SIGQUIT",
 			}, test.files)
 			image := host + "/source@" + source.Digest.String()
 			grant := protocol.UploadGrant{Registry: host, Grant: "grant-secret", Repositories: map[string]string{"app": "holon/upload/app"}}
 			manifest := manifestSpec{Apps: []manifestApp{{
-				Name: "app", resolved: resolvedApp{stdio: true, App: protocol.App{Name: "app", Image: image, Port: 3000}},
+				Name: "app", resolved: resolvedApp{pkg: mcpregistry.Package{Transport: mcpregistry.Transport{Type: "stdio"}}, App: protocol.App{Name: "app", Image: image, Port: 3000}},
 			}}}
-			options := buildOptions{HTTPClient: server.Client(), manager: &Client{client: &apiClient{baseURL: "https://holon.example"}}, Env: []string{"DOCKER_CONFIG=" + t.TempDir()}}
+			options := buildOptions{HTTPClient: server.Client(), manager: &Client{origin: "https://holon.example"}, Env: []string{"DOCKER_CONFIG=" + t.TempDir()}}
 			shipped, err := shipApps(t.Context(), manifest, &imageUpload{grant: grant, client: options.HTTPClient}, options)
-			apps := shipped.declarations()
+			assertErr(t, err, test.wantErr)
 			if test.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), test.wantErr) {
-					t.Fatalf("want %s: %v", test.wantErr, err)
-				}
 				return
 			}
-			if err != nil {
-				t.Fatal(err)
-			}
 			_, original := preparedConfig(t, registry, image)
-			imageManifest, config := preparedConfig(t, registry, apps[0].Image)
+			imageManifest, config := preparedConfig(t, registry, shipped.declarations()[0].Image)
 			want := original.Config
 			want.Entrypoint, want.StopSignal = test.expected, "SIGTERM"
 			want.Labels["sh.holon.bridge.source"] = host + "/holon/upload/app@" + source.Digest.String()
 			delete(config.Config.Labels, "sh.holon.bridge.runtime")
-			if diff := cmp.Diff(want, config.Config); diff != "" {
-				t.Fatalf("image configuration (-want +got):\n%s", diff)
-			}
-			if imageManifest.Annotations["example"] != "preserved" {
-				t.Fatal("manifest annotations lost")
+			if diff := cmp.Diff(want, config.Config); diff != "" || imageManifest.Annotations["example"] != "preserved" {
+				t.Fatalf("image configuration (-want +got):\n%s annotations=%v", diff, imageManifest.Annotations)
 			}
 		})
 	}
@@ -108,12 +81,8 @@ func TestStdioImageContract(t *testing.T) {
 		raw := make([]byte, 1024)
 		var compressed bytes.Buffer
 		zipper := gzip.NewWriter(&compressed)
-		if _, err := zipper.Write(raw); err != nil {
-			t.Fatal(err)
-		}
-		if err := zipper.Close(); err != nil {
-			t.Fatal(err)
-		}
+		_, _ = zipper.Write(raw)
+		_ = zipper.Close()
 		zipped, err := zstd.NewWriter(nil)
 		if err != nil {
 			t.Fatal(err)
@@ -146,8 +115,7 @@ func TestStdioImageContract(t *testing.T) {
 			{ocispec.MediaTypeImageLayerZstd, zipped.EncodeAll(raw, nil)},
 		} {
 			t.Run(layer.mediaType, func(t *testing.T) {
-				descriptor := content.NewDescriptorFromBytes(layer.mediaType, layer.data)
-				corrupt := slices.Clone(layer.data)
+				descriptor, corrupt := content.NewDescriptorFromBytes(layer.mediaType, layer.data), slices.Clone(layer.data)
 				corrupt[len(corrupt)-1] ^= 1
 				for range 2 {
 					if err := prepare(descriptor, corrupt); err == nil {
@@ -174,30 +142,25 @@ func TestStdioImageContract(t *testing.T) {
 
 func TestStdioMultiArchitectureBuild(t *testing.T) {
 	registry, server := buildRegistry(t)
-	var children []ocispec.Descriptor
-	for _, architecture := range []string{"amd64", "arm64"} {
-		children = append(children, addTestImage(t, registry, architecture, ocispec.ImageConfig{Cmd: []string{"/server"}}, nil))
+	children := []ocispec.Descriptor{
+		addTestImage(t, registry, "amd64", ocispec.ImageConfig{Cmd: []string{"/server"}}, nil),
+		addTestImage(t, registry, "arm64", ocispec.ImageConfig{Cmd: []string{"/server"}}, nil),
 	}
 	attestation := addTestImage(t, registry, "unknown", ocispec.ImageConfig{}, nil)
 	attestation.Platform = &ocispec.Platform{OS: "unknown", Architecture: "unknown"}
 	attestation.Annotations = map[string]string{"vnd.docker.reference.type": "attestation-manifest"}
-	children = append(children, attestation)
-	descriptor := addTestIndex(registry, children...)
+	descriptor := addTestIndex(registry, append(children, attestation)...)
 	host := strings.TrimPrefix(server.URL, "https://")
 	grant := protocol.UploadGrant{Registry: host, Grant: "grant-secret", Repositories: map[string]string{"echo": "holon/upload/echo"}}
-	options := buildOptions{HTTPClient: server.Client(), manager: &Client{client: &apiClient{baseURL: "https://holon.example"}}, Env: []string{"DOCKER_CONFIG=" + t.TempDir()}}
-	source := host + "/source@" + descriptor.Digest.String()
-	app := manifestApp{Name: "echo", resolved: resolvedApp{stdio: true, App: protocol.App{Name: "echo", Image: source, Port: 3000}}}
+	options := buildOptions{HTTPClient: server.Client(), manager: &Client{origin: "https://holon.example"}, Env: []string{"DOCKER_CONFIG=" + t.TempDir()}}
+	app := manifestApp{Name: "echo", resolved: resolvedApp{pkg: mcpregistry.Package{Transport: mcpregistry.Transport{Type: "stdio"}}, App: protocol.App{Name: "echo", Image: host + "/source@" + descriptor.Digest.String(), Port: 3000}}}
 	shipped, err := shipApps(t.Context(), manifestSpec{Apps: []manifestApp{app}}, &imageUpload{grant: grant, client: options.HTTPClient}, options)
-	prepared := shipped.declarations()
 	if err != nil {
 		t.Fatal(err)
 	}
 	var result ocispec.Index
-	_, reference, _ := strings.Cut(prepared[0].Image, "@")
-	if err := json.Unmarshal(registry.items["holon/upload/echo/manifests/"+reference].data, &result); err != nil {
-		t.Fatal(err)
-	}
+	_, reference, _ := strings.Cut(shipped.declarations()[0].Image, "@")
+	registry.unmarshal(t, "holon/upload/echo/manifests/"+reference, &result)
 	if len(result.Manifests) != 2 {
 		t.Fatal("multi-architecture index lost")
 	}
@@ -223,19 +186,13 @@ func TestStdioMultiArchitectureBuild(t *testing.T) {
 			t.Fatalf("bridge layer: %#v %v", header, err)
 		}
 		binary, err := io.ReadAll(archive)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if config.Config.Labels["sh.holon.bridge.runtime"] != digest.FromBytes(binary).String() {
-			t.Fatal("bridge provenance does not match bundled executable")
+		if err != nil || config.Config.Labels["sh.holon.bridge.runtime"] != digest.FromBytes(binary).String() {
+			t.Fatalf("bridge provenance: %v", err)
 		}
 		executable, err := elf.NewFile(bytes.NewReader(binary))
-		if err != nil {
-			t.Fatal(err)
-		}
 		machine := map[string]elf.Machine{"amd64": elf.EM_X86_64, "arm64": elf.EM_AARCH64}[child.Platform.Architecture]
-		if executable.Machine != machine {
-			t.Fatalf("bridge architecture = %s", executable.Machine)
+		if err != nil || executable.Machine != machine {
+			t.Fatalf("bridge architecture = %v (%v)", executable, err)
 		}
 		if _, err := archive.Next(); err != io.EOF {
 			t.Fatalf("unexpected bridge files: %v", err)

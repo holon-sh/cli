@@ -36,11 +36,11 @@ type ServedList struct {
 }
 
 func (s *Served) pages(method string) ([]json.RawMessage, error) {
-	list := s.Lists[method]
-	if list.Error != "" {
+	if list := s.Lists[method]; list.Error != "" {
 		return nil, errors.New(list.Error)
+	} else {
+		return list.Pages, nil
 	}
-	return list.Pages, nil
 }
 
 // RunnerError is a contract runner's failure: the status it exited with and what it wrote to
@@ -55,31 +55,31 @@ func (e *RunnerError) Error() string {
 	return fmt.Sprintf("contract runner exited with status %d: %s", e.Status, strings.TrimSpace(e.Stderr))
 }
 
-// serverTimeout is how long a server may take to answer.
+func (e *RunnerError) missing() (name, diagnostic string, ok bool) {
+	if e.Status != 3 {
+		return "", "", false
+	}
+	lines := strings.Split(strings.TrimRight(e.Stderr, "\n"), "\n")
+	return lines[len(lines)-1], strings.Join(lines[:len(lines)-1], "\n"), true
+}
+
 var serverTimeout = 30 * time.Second
 
-// typeLanguage is how one language's tooling runs: the contract runner's interpreter flags and
-// script, the checker script, relative to the language's tooling directory, and the host
-// interpreters that can run them.
 type typeLanguage struct {
-	target          string
 	flags           []string
-	runner, checker string
+	runner          string
 	programs, probe []string
 }
 
 var typeLanguages = map[string]typeLanguage{
-	"typescript": {TargetTS, []string{"--experimental-vm-modules", "--no-warnings"}, "runner.mjs", "check.mjs", []string{"node"}, []string{"-e", "process.exit(Number(process.versions.node.split('.')[0]) < 22 ? 1 : 0)"}},
-	"python":     {TargetPy, nil, "extract.py", "runner.py", []string{"python3", "python3.15", "python3.14", "python3.13", "python3.12", "python3.11"}, []string{"-I", "-c", "import sys; sys.exit(sys.version_info < (3, 11))"}},
+	"typescript": {[]string{"--experimental-vm-modules", "--no-warnings"}, "runner.mjs", []string{"node"}, []string{"-e", "process.exit(Number(process.versions.node.split('.')[0]) < 22 ? 1 : 0)"}},
+	"python":     {nil, "extract.py", []string{"python3", "python3.15", "python3.14", "python3.13", "python3.12", "python3.11"}, []string{"-I", "-c", "import sys; sys.exit(sys.version_info < (3, 11))"}},
 }
 
 // RunnerCommand is the interpreter arguments that run language's contract runner from dir, its tooling directory.
 func RunnerCommand(language, dir string) []string {
 	return append(slices.Clone(typeLanguages[language].flags), filepath.Join(dir, typeLanguages[language].runner))
 }
-
-// Checker is language's checker script, in its tooling directory.
-func Checker(language string) string { return typeLanguages[language].checker }
 
 func (l typeLanguage) localProgram(ctx context.Context) (string, error) {
 	for _, program := range l.programs {
@@ -98,49 +98,59 @@ func (l typeLanguage) localProgram(ctx context.Context) (string, error) {
 // package the server imports is not installed.
 const ContractFile = "holon-contract.json"
 
-// missingPackage is a runner's report that the server stopped on an uninstalled package.
-type missingPackage struct{ name, diagnostic string }
-
-func (m *missingPackage) Error() string { return m.name + " is not installed" }
+func unpackTooling() (string, func(), error) {
+	root, err := os.MkdirTemp("", "holon-types-")
+	if err != nil {
+		return "", nil, err
+	}
+	dir := filepath.Join(root, "tooling")
+	if err := tooling.Unpack(dir); err != nil {
+		_ = os.RemoveAll(root)
+		return "", nil, err
+	}
+	return dir, func() { _ = os.RemoveAll(root) }, nil
+}
 
 // extractSources obtains each non-Go path source's contract by running its server, or from its
 // committed ContractFile when a package the server imports is not installed. With drift, a
 // committed contract that differs from what the server answers is an error.
-func extractSources(ctx context.Context, root string, sources []*preparedSource, o Options, drift bool) error {
+func extractSources(ctx context.Context, sources []*preparedSource, o Options, drift bool) error {
 	var run []*preparedSource
 	committed := map[*preparedSource]*Document{}
 	for _, s := range sources {
-		if s.language == "go" || s.metadata.Schema != nil {
+		if s.language() == "go" || s.metadata.Schema != nil {
 			continue
 		}
 		document, err := s.committedContract()
 		if err != nil {
 			return err
 		}
-		committed[s] = document
-		run = append(run, s)
+		committed[s], run = document, append(run, s)
 	}
-	if len(run) != 0 {
-		if err := tooling.Unpack(filepath.Join(root, "tooling")); err != nil {
-			return err
-		}
+	if len(run) == 0 {
+		return nil
 	}
-	results := make([]*Served, len(run))
-	failures := make([]error, len(run))
+	toolingDir, cleanup, err := unpackTooling()
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	results, failures := make([]*Served, len(run)), make([]error, len(run))
 	var group sync.WaitGroup
 	for i, s := range run {
-		group.Go(func() { results[i], failures[i] = runServer(ctx, filepath.Join(root, "tooling"), s, o) })
+		group.Go(func() { results[i], failures[i] = runServer(ctx, toolingDir, s, o) })
 	}
 	group.Wait()
 	for i, s := range run {
 		document := committed[s]
-		var missing *missingPackage
-		if errors.As(failures[i], &missing) {
-			if document == nil {
-				return fmt.Errorf("%s: %s is not installed; install the application's dependencies, or commit its contract (holon types generate --contract %s -o %s)\n%s", s.origin, missing.name, s.origin, filepath.Join(s.origin, ContractFile), missing.diagnostic)
+		if failed, ok := errors.AsType[*RunnerError](failures[i]); ok {
+			if name, diagnostic, missing := failed.missing(); missing {
+				if document == nil {
+					return fmt.Errorf("%s: %s is not installed; install the application's dependencies, or commit its contract (holon types generate --contract %s -o %s)\n%s", s.origin, name, s.origin, filepath.Join(s.origin, ContractFile), diagnostic)
+				}
+				s.metadata.Identity, s.metadata.Schema = document.Identity, document.Schema
+				continue
 			}
-			s.metadata.Identity, s.metadata.Schema = document.Identity, document.Schema
-			continue
 		}
 		if failures[i] != nil {
 			return failures[i]
@@ -156,7 +166,6 @@ func extractSources(ctx context.Context, root string, sources []*preparedSource,
 	return nil
 }
 
-// committedContract reads the source's ContractFile, or returns nil when it has none.
 func (s *preparedSource) committedContract() (*Document, error) {
 	path := filepath.Join(s.origin, ContractFile)
 	data, err := os.ReadFile(path)
@@ -180,23 +189,20 @@ func (s *preparedSource) committedContract() (*Document, error) {
 }
 
 func runServer(ctx context.Context, tooling string, s *preparedSource, o Options) (*Served, error) {
+	language := s.language()
 	extensions, _ := json.Marshal(clientExtensions)
-	args := append([]string{"contract", s.origin, s.entry, string(extensions), string(emptyClients(s.language))}, runtimecontract.CatalogMethods...)
+	args := append([]string{s.origin, s.entry, string(extensions), string(emptyClients(language))}, runtimecontract.CatalogMethods...)
 	var stdout bytes.Buffer
 	var err error
 	if o.Run != nil {
-		err = o.Run(ctx, s.language, tooling, args, &stdout)
+		err = o.Run(ctx, language, tooling, args, &stdout)
 	} else {
-		err = runLocal(ctx, tooling, s.language, args, &stdout, o.Env)
+		err = runLocal(ctx, tooling, language, args, &stdout, o.Env)
 	}
-	var failed *RunnerError
-	switch {
-	case errors.As(err, &failed) && failed.Status == 3:
-		lines := strings.Split(strings.TrimRight(failed.Stderr, "\n"), "\n")
-		return nil, &missingPackage{name: lines[len(lines)-1], diagnostic: strings.Join(lines[:len(lines)-1], "\n")}
-	case errors.As(err, &failed) && failed.Status == 2:
+	if failed, ok := errors.AsType[*RunnerError](err); ok && failed.Status == 2 {
 		return nil, fmt.Errorf("%s: %s", s.origin, strings.TrimSpace(failed.Stderr))
-	case err != nil:
+	}
+	if err != nil {
 		return nil, fmt.Errorf("%s: %w", s.origin, err)
 	}
 	result := &Served{}
@@ -207,9 +213,9 @@ func runServer(ctx context.Context, tooling string, s *preparedSource, o Options
 }
 
 func emptyClients(language string) []byte {
-	target := typeLanguages[language].target
-	name, text := pythonModule, pythonEmpty
-	if target == TargetTS {
+	target, name, text := TargetPy, pythonModule, pythonEmpty
+	if language == "typescript" {
+		target = TargetTS
 		files, _ := typeScriptSlot(target, Identity{"holon-contract", unversioned}, "", "", nil)
 		name, text = typeScriptModule, string(files[typeScriptModule])
 	}
@@ -228,16 +234,19 @@ func runLocal(ctx context.Context, tooling, language string, args []string, stdo
 		command.Stdout, command.Stderr = stdout, &stderr
 		err := command.Run()
 		if errors.Is(limited.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
-			return fmt.Errorf("%s: no catalog within %s", args[2], serverTimeout)
+			return fmt.Errorf("%s: no catalog within %s", args[1], serverTimeout)
 		}
-		if exit := (*exec.ExitError)(nil); errors.As(err, &exit) {
+		if exit, ok := errors.AsType[*exec.ExitError](err); ok {
 			return &RunnerError{Status: exit.ExitCode(), Stderr: stderr.String()}
 		}
 		return err
 	}
 	if language == "python" {
-		if own := pythonEnvironment(args[1]); own != "" && exec.CommandContext(ctx, own, l.probe...).Run() == nil {
-			if err := run(own); !lacksSchemaLibraries(err) {
+		if own := pythonEnvironment(args[0]); own != "" && exec.CommandContext(ctx, own, l.probe...).Run() == nil {
+			err := run(own)
+			if failed, ok := errors.AsType[*RunnerError](err); !ok {
+				return err
+			} else if name, _, missing := failed.missing(); !missing || (name != "mcp" && name != "pydantic") {
 				return err
 			}
 		}
@@ -247,15 +256,4 @@ func runLocal(ctx context.Context, tooling, language string, args []string, stdo
 		return err
 	}
 	return run(program)
-}
-
-// lacksSchemaLibraries reports a contract runner that stopped on an uninstalled mcp or pydantic.
-func lacksSchemaLibraries(err error) bool {
-	var failed *RunnerError
-	return errors.As(err, &failed) && failed.Status == 3 && (strings.HasSuffix(failed.Stderr, "\nmcp\n") || strings.HasSuffix(failed.Stderr, "\npydantic\n"))
-}
-
-func isFile(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.Mode().IsRegular()
 }

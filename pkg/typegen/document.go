@@ -9,10 +9,14 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/containerd/containerd/v2/core/images"
+	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/protocol"
 	"github.com/opencontainers/go-digest"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2/content"
 	"oras.land/oras-go/v2/registry"
+	"oras.land/oras-go/v2/registry/remote"
 )
 
 // MaxContractBytes is the largest contract document Holon reads.
@@ -95,4 +99,33 @@ func FetchDocument(ctx context.Context, blobs registry.BlobStore, reference stri
 		return nil, fmt.Errorf("contract blob %s failed verification: %w", reference, err)
 	}
 	return ParseDocument(data)
+}
+
+// ReadDocument reads an image index's contract annotation, then the named blob.
+// The contract manifest remains in the index for copying and garbage collection;
+// it is not part of the read path.
+func ReadDocument(ctx context.Context, repository *remote.Repository, descriptor ocispec.Descriptor) (*Document, error) {
+	if !images.IsIndexType(descriptor.MediaType) {
+		return nil, nil
+	}
+	var index ocispec.Index
+	if err := ociimage.FetchJSON(ctx, repository, descriptor, &index); err != nil {
+		return nil, err
+	}
+	if reference := index.Annotations[ociimage.DigestAnnotation]; reference != "" {
+		return FetchDocument(ctx, repository.Blobs(), reference)
+	}
+	return nil, nil
+}
+
+func resolveTypeMetadata(ctx context.Context, image string, o Options) (*Document, error) {
+	repository, err := ociimage.SourceRepository(image, o.HTTPClient)
+	if err != nil {
+		return nil, err
+	}
+	descriptor, err := repository.Resolve(ctx, image)
+	if err != nil {
+		return nil, fmt.Errorf("resolve dependency contract for %s: %w", image, err)
+	}
+	return ReadDocument(ctx, repository, descriptor)
 }

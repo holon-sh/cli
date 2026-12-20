@@ -23,7 +23,10 @@ import (
 	"github.com/holon-sh/protocol"
 )
 
-const devDebounce = 50 * time.Millisecond
+const (
+	devDebounce = 50 * time.Millisecond
+	watching    = "Watching for changes."
+)
 
 type devChange struct {
 	contexts sets.Set[string]
@@ -46,13 +49,12 @@ func watchFiles() (fileWatcher, error) {
 }
 
 type devWatcher struct {
-	watcher  fileWatcher
-	metadata sets.Set[string]
-	contexts sets.Set[string]
-	changes  chan devChange
-	output   *progressOutput
-	done     chan struct{}
-	clock    clock.WithTicker
+	watcher            fileWatcher
+	metadata, contexts sets.Set[string]
+	changes            chan devChange
+	output             *progressOutput
+	done               chan struct{}
+	clock              clock.WithTicker
 }
 
 func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), clk clock.WithTicker, output *progressOutput) (*devWatcher, error) {
@@ -88,7 +90,6 @@ func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), clk
 			return nil, fmt.Errorf("watch descriptor or manifest: %w", err)
 		}
 	}
-
 	go result.run()
 	return result, nil
 }
@@ -98,17 +99,12 @@ func (w *devWatcher) watchTree(rules *typegen.SourceRules, dir string) error {
 		if errors.Is(walkErr, fs.ErrNotExist) {
 			return nil
 		}
-		if walkErr != nil {
+		if walkErr != nil || !item.IsDir() {
 			return walkErr
 		}
-		if !item.IsDir() {
-			return nil
-		}
-		_, below, matchErr := rules.Ignored(path, true)
-		if matchErr != nil {
-			return matchErr
-		}
-		if below {
+		if _, below, err := rules.Ignored(path, true); err != nil {
+			return err
+		} else if below {
 			return filepath.SkipDir
 		}
 		if err := w.watcher.Add(path); !errors.Is(err, fs.ErrNotExist) {
@@ -142,13 +138,6 @@ func (w *devWatcher) observe(root, path string, op fsnotify.Op) (bool, error) {
 // files, Emacs locks and auto-saves, and JetBrains' temporary copies. They are not the app's.
 var editorFiles = []string{"*~", "4913", ".*.sw?", ".#*", "#*#", "*___jb_*"}
 
-func editorFile(name string) bool {
-	return slices.ContainsFunc(editorFiles, func(pattern string) bool {
-		matched, _ := filepath.Match(pattern, name)
-		return matched
-	})
-}
-
 func (w *devWatcher) run() {
 	defer close(w.done)
 	pending := devChange{contexts: sets.New[string]()}
@@ -165,7 +154,7 @@ func (w *devWatcher) run() {
 				continue
 			}
 			path := filepath.Clean(event.Name)
-			if editorFile(filepath.Base(path)) {
+			if base := filepath.Base(path); slices.ContainsFunc(editorFiles, func(p string) bool { m, _ := filepath.Match(p, base); return m }) {
 				continue
 			}
 			if w.metadata.Has(path) {
@@ -187,8 +176,7 @@ func (w *devWatcher) run() {
 				output = w.changes
 			}
 		case output <- pending:
-			pending = devChange{contexts: sets.New[string]()}
-			output = nil
+			pending, output = devChange{contexts: sets.New[string]()}, nil
 		case err, ok := <-errs:
 			if !ok {
 				return
@@ -205,7 +193,6 @@ func (w *devWatcher) Close() error {
 }
 
 type devLoop struct {
-	manager            *Client
 	manifest           manifestSpec
 	apps               []string
 	clock              clock.WithTickerAndDelayedExecution
@@ -216,7 +203,6 @@ type devLoop struct {
 	updating           sets.Set[string]
 	unapplied, rollout bool
 	sent               map[string]string
-	background         context.Context
 	recording          map[string]context.CancelCauseFunc
 	records            sync.WaitGroup
 	accepted           map[string]*preparedTypes
@@ -231,13 +217,10 @@ func (d *devLoop) renew(ctx context.Context, session string) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C():
-			// A failed renewal needs no report: poll ends the session when the lease expires or credentials are lost.
-			_ = d.manager.Call(ctx, protocol.DevHost, protocol.ToolRenewSession, protocol.SessionRequest{Session: session}, nil)
+			_ = d.options.manager.Call(ctx, protocol.DevHost, protocol.ToolRenewSession, protocol.SessionRequest{Session: session}, nil)
 		}
 	}
 }
-
-const watching = "Watching for changes."
 
 func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 	watcher, err := newDevWatcher(d.manifest, d.watch, d.clock, d.options.output)
@@ -251,19 +234,15 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 	background.Go(func() { d.renew(ctx, session) })
 	if d.options.output.verbose {
 		background.Go(func() {
-			input := protocol.SessionLogsRequest{Since: d.started.Format(time.RFC3339Nano)}
-			input.Session = session
-			if err := d.manager.StreamLogs(ctx, input, stdout); ctx.Err() == nil {
+			input := protocol.SessionLogsRequest{SessionRequest: protocol.SessionRequest{Session: session}, Since: d.started.Format(time.RFC3339Nano)}
+			if err := d.options.manager.StreamLogs(ctx, input, stdout); ctx.Err() == nil {
 				d.options.output.problem("log stream", fmt.Errorf("stopped: %w", err))
 			}
 		})
 	}
-	defer func() {
-		cancel()
-		background.Wait()
-	}()
+	defer func() { cancel(); background.Wait() }()
 	for ctx.Err() == nil {
-		if err := d.manager.authorizeOperation(ctx, d.session); err != nil {
+		if err := d.options.manager.authorizeOperation(ctx, d.session); err != nil {
 			return err
 		}
 		if err := d.settle(ctx, stdout); err != nil {
@@ -303,8 +282,7 @@ func (d *devLoop) settle(ctx context.Context, stdout io.Writer) error {
 	if !d.rollout {
 		return nil
 	}
-	ready, err := SessionReady(d.session)
-	if !ready {
+	if ready, err := SessionReady(d.session); !ready {
 		return err
 	}
 	d.rollout = false
@@ -313,7 +291,7 @@ func (d *devLoop) settle(ctx context.Context, stdout io.Writer) error {
 	if !started {
 		return nil
 	}
-	return d.options.output.endpoints(stdout, "Ready", d.manager, d.session.Name, d.manifest.Apps, false)
+	return d.options.output.endpoints(stdout, "Ready", d.options.manager, d.session.Name, d.manifest.Apps, false)
 }
 
 type sessionRead struct {
@@ -325,10 +303,9 @@ type sessionRead struct {
 // answers at once, so it is reported only after workflowPoll, which paces reads through an outage.
 func (d *devLoop) readSession(ctx context.Context) (<-chan sessionRead, context.CancelFunc) {
 	ctx, stop := context.WithCancel(ctx)
-	name, revision := d.session.Name, d.session.Revision
-	result := make(chan sessionRead, 1)
+	name, revision, result := d.session.Name, d.session.Revision, make(chan sessionRead, 1)
 	go func() {
-		session, err := d.manager.awaitSession(ctx, name, revision)
+		session, err := d.options.manager.awaitSession(ctx, name, revision)
 		if err != nil {
 			select {
 			case <-ctx.Done():
@@ -348,7 +325,7 @@ func (d *devLoop) poll(current protocol.SessionResponse, err error) error {
 	if slices.Contains([]int{http.StatusNotFound, http.StatusGone}, HTTPStatus(err)) {
 		return errors.New("development session is no longer available")
 	}
-	if credentialsLost(err) {
+	if signedOut(err) || errors.Is(err, errCredentialChanged) {
 		return err
 	}
 	if err != nil {
@@ -369,8 +346,7 @@ func (d *devLoop) poll(current protocol.SessionResponse, err error) error {
 	if current.Condition(protocol.ConditionAvailable).Status == protocol.ConditionTrue {
 		message = "remote update failed; existing service remains available"
 	}
-	d.options.output.problem("remote deployment",
-		fmt.Errorf("%s (generation %d): %s: %s", message, current.Generation, condition.Reason, condition.Message))
+	d.options.output.problem("remote deployment", fmt.Errorf("%s (generation %d): %s: %s", message, current.Generation, condition.Reason, condition.Message))
 	d.rollout = false
 	for _, app := range sets.List(d.updating) {
 		d.fail(app, "")
@@ -378,16 +354,8 @@ func (d *devLoop) poll(current protocol.SessionResponse, err error) error {
 	return nil
 }
 
-func (d *devLoop) begin(app string) {
-	d.updating.Insert(app)
-	d.options.output.working(app)
-}
-
-func (d *devLoop) fail(app, reason string) {
-	d.updating.Delete(app)
-	d.options.output.failed(app, reason)
-}
-
+func (d *devLoop) begin(app string)        { d.updating.Insert(app); d.options.output.working(app) }
+func (d *devLoop) fail(app, reason string) { d.updating.Delete(app); d.options.output.failed(app, reason) }
 func (d *devLoop) finish() {
 	for _, app := range sets.List(d.updating) {
 		d.options.output.ready(app)
@@ -450,7 +418,7 @@ func (d *devLoop) update(ctx context.Context, desired protocol.AppsRequest) erro
 			remove = append(remove, app.Name)
 		}
 	}
-	updated, err := replaceExecution(ctx, d.manager, d.session.Name, d.session, desired, remove...)
+	updated, err := replaceExecution(ctx, d.options.manager, d.session.Name, d.session, desired, remove...)
 	if err != nil {
 		return err
 	}

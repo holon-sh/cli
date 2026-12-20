@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSy
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { unzipSync } from "fflate";
 
 const archive = new URL("../../../pkg/tooling/cli-tooling-ts.zip", import.meta.url);
@@ -18,24 +18,16 @@ function unpackTooling(t) {
     mkdirSync(dirname(join(tooling, name)), { recursive: true });
     writeFileSync(join(tooling, name), bytes);
   }
-  const check = (cwd, entry) => execFileSync(process.execPath, [join(tooling, "check.mjs"), "check", entry], { cwd, encoding: "utf8", stdio: "pipe" });
   // extract returns the tools each app's server lists, or its diagnostic.
   const extract = (apps, env = process.env) => Object.fromEntries(apps.map(({ name, path, entry, clients = {} }) => {
-    const { status, stdout, stderr } = spawnSync(process.execPath, ["--experimental-vm-modules", "--no-warnings", join(tooling, "runner.mjs"), "contract", path, entry, "{}", JSON.stringify(clients), "tools/list"], { encoding: "utf8", env });
+    const { status, stdout, stderr } = spawnSync(process.execPath, ["--experimental-vm-modules", "--no-warnings", join(tooling, "runner.mjs"), path, entry, "{}", JSON.stringify(clients), "tools/list"], { encoding: "utf8", env });
     assert.ok([0, 2, 3].includes(status), stderr);
     if (status !== 0) return [name, { diagnostic: stderr }];
     const { pages, error } = JSON.parse(stdout).lists["tools/list"];
     return [name, { tools: pages?.flatMap(page => page.tools) ?? [], diagnostic: error }];
   }));
-  return { root, check, extract };
+  return { root, extract };
 }
-
-// compiler is the files of a compiler package that exposes bin.tsc without a JavaScript API, as
-// TypeScript 7 does.
-const compiler = {
-  "node_modules/typescript/package.json": JSON.stringify({ bin: { tsc: "compiler.cjs" }, exports: { "./package.json": "./package.json" } }),
-  "node_modules/typescript/compiler.cjs": `require(${JSON.stringify(fileURLToPath(new URL("../node_modules/typescript/bin/tsc", import.meta.url)))});`,
-};
 
 // An application directory holding files, including any node_modules it has installed.
 function application(root, files) {
@@ -155,19 +147,4 @@ test("module-scope effects fail with the capability, file and line", t => {
   const extracted = extract(["fetch.ts", "fs.ts"].map(entry => ({ name: entry.slice(0, -3), path: app, entry })));
   assert.match(extracted.fetch.diagnostic, /no network[\s\S]*\/fetch\.ts:2:/);
   assert.match(extracted.fs.diagnostic, /no filesystem[\s\S]*\/fs\.ts:2:/);
-});
-
-test("check uses the application's compiler CLI, finds a tsconfig as tsc does, and needs one unless it is named an entry", t => {
-  const { root, check } = unpackTooling(t);
-  const app = application(root, { ...compiler, "package.json": '{"type":"module"}', "packages/api/package.json": '{"type":"module"}', "packages/api/check.ts": "export const total = 1;", "packages/api/wrong.ts": 'export const wrong: number = "wrong";' });
-  const project = join(app, "packages", "api");
-  const reportsWrong = error => error.stdout.includes("wrong.ts");
-  const compilerOptions = { strict: true, target: "ES2023", module: "NodeNext", moduleResolution: "NodeNext", types: [] };
-  assert.throws(() => check(project, ""), error => error.stderr.includes("no tsconfig.json"));
-  assert.throws(() => check(project, "wrong.ts"), reportsWrong);
-  writeFileSync(join(app, "tsconfig.json"), JSON.stringify({ compilerOptions }));
-  assert.throws(() => check(project, ""), reportsWrong);
-  // The application's file selection takes precedence over entry/discovery.
-  writeFileSync(join(app, "tsconfig.json"), JSON.stringify({ compilerOptions, files: ["packages/api/check.ts"] }));
-  check(project, "wrong.ts");
 });

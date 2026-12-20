@@ -41,12 +41,12 @@ func Read(source fs.FS) (Recipe, error) {
 	if err != nil {
 		return Recipe{}, err
 	}
-	if python := keep([]string{"pyproject.toml", "requirements.txt", "poetry.lock", "pdm.lock", "uv.lock"}, func(name string) bool { return slices.Contains(files, name) }); len(python) > 0 {
+	if python := keep([]string{"pyproject.toml", "requirements.txt", "poetry.lock", "pdm.lock", "uv.lock"}, func(n string) bool { return slices.Contains(files, n) }); len(python) > 0 {
 		if !slices.Contains(files, "uv.lock") {
 			return Recipe{}, fmt.Errorf("found %s but no uv.lock: Python projects install with uv from a pyproject.toml and its uv.lock", strings.Join(python, ", "))
 		}
 		page, err := node(source, files)
-		recipe := Recipe{
+		r := Recipe{
 			Inputs:  append(keep(files, pythonInput), page.Inputs...),
 			Install: append([][]string{{"uv", "sync"}}, page.Install...),
 			Build:   page.Build,
@@ -57,9 +57,9 @@ func Read(source fs.FS) (Recipe, error) {
 			},
 		}
 		if page.Install != nil {
-			recipe.Deploy.Build = slices.Concat(page.Build, [][]string{{"rm", "-rf", "node_modules"}})
+			r.Deploy.Build = slices.Concat(page.Build, [][]string{{"rm", "-rf", "node_modules"}})
 		}
-		return recipe, err
+		return r, err
 	}
 	if !slices.Contains(files, "package.json") {
 		return Recipe{}, errors.New("found neither package.json nor pyproject.toml")
@@ -67,28 +67,16 @@ func Read(source fs.FS) (Recipe, error) {
 	return node(source, files)
 }
 
-type packageJSON struct {
-	PackageManager string            `json:"packageManager"`
-	Engines        map[string]string `json:"engines"`
-	Scripts        map[string]string `json:"scripts"`
-	DevEngines     struct {
-		PackageManager declarations `json:"packageManager"`
-	} `json:"devEngines"`
-}
-
 type declarations []string
 
 func (d *declarations) UnmarshalJSON(data []byte) error {
-	type declaration struct {
-		Name string `json:"name"`
-	}
-	var many []declaration
+	var many []struct{ Name string }
 	if err := json.Unmarshal(data, &many); err != nil {
-		var one declaration
+		var one struct{ Name string }
 		if err := json.Unmarshal(data, &one); err != nil {
 			return err
 		}
-		many = []declaration{one}
+		many = append(many, one)
 	}
 	for _, declared := range many {
 		*d = append(*d, declared.Name)
@@ -100,14 +88,20 @@ func node(source fs.FS, files []string) (Recipe, error) {
 	if !slices.Contains(files, "package.json") {
 		return Recipe{}, nil
 	}
-	if other := keep([]string{"bun.lock", "bun.lockb", ".bun-version", "yarn.lock"}, func(name string) bool { return slices.Contains(files, name) }); len(other) > 0 {
-		return Recipe{}, fmt.Errorf("found %s: Node.js projects install with npm or pnpm", other[0])
+	for _, other := range []string{"bun.lock", "bun.lockb", ".bun-version", "yarn.lock"} {
+		if slices.Contains(files, other) {
+			return Recipe{}, fmt.Errorf("found %s: Node.js projects install with npm or pnpm", other)
+		}
 	}
 	data, err := fs.ReadFile(source, "package.json")
 	if err != nil {
 		return Recipe{}, err
 	}
-	var manifest packageJSON
+	var manifest struct {
+		PackageManager  string
+		Engines, Scripts map[string]string
+		DevEngines      struct{ PackageManager declarations }
+	}
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		return Recipe{}, fmt.Errorf("package.json: %w", err)
 	}
@@ -135,25 +129,30 @@ func node(source fs.FS, files []string) (Recipe, error) {
 	if manager != "npm" && manager != "pnpm" {
 		return Recipe{}, fmt.Errorf("package.json declares the package manager %s: Node.js projects install with npm or pnpm", manager)
 	}
-	recipe := Recipe{
+	r := Recipe{
 		Inputs: keep(files, nodeInput), Install: [][]string{{manager, "install"}}, Serve: []string{"node_modules/.bin/holon-serve"},
 		Deploy: Deploy{Install: [][]string{{manager, "install"}}, Freeze: runtimecontract.Freeze{Dependencies: []string{"node_modules"}}},
 	}
 	if manifest.Scripts["build"] != "" {
-		recipe.Build = [][]string{{manager, "run", "build"}}
+		r.Build = [][]string{{manager, "run", "build"}}
 	}
-	recipe.Deploy.Build = recipe.Build
+	r.Deploy.Build = r.Build
 	if manager == "pnpm" {
-		recipe.Deploy.Build = slices.Concat(recipe.Build, [][]string{{"rm", "-f", "node_modules/.modules.yaml", "node_modules/.pnpm-workspace-state-v1.json"}})
+		r.Deploy.Build = slices.Concat(r.Build, [][]string{{"rm", "-f", "node_modules/.modules.yaml", "node_modules/.pnpm-workspace-state-v1.json"}})
 		if slices.Contains(files, "pnpm-lock.yaml") {
-			recipe.Deploy.Install = [][]string{{"pnpm", "install", "--frozen-lockfile"}}
+			r.Deploy.Install = [][]string{{"pnpm", "install", "--frozen-lockfile"}}
 		}
 	}
-	return recipe, nil
+	return r, nil
 }
 
-func keep(names []string, wanted func(name string) bool) []string {
-	return slices.DeleteFunc(slices.Clone(names), func(name string) bool { return !wanted(name) })
+func keep(names []string, wanted func(string) bool) (kept []string) {
+	for _, name := range names {
+		if wanted(name) {
+			kept = append(kept, name)
+		}
+	}
+	return kept
 }
 
 func pythonInput(name string) bool {

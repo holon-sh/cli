@@ -23,6 +23,7 @@ import (
 	"oras.land/oras-go/v2/content/oci"
 
 	"github.com/holon-sh/cli/internal/commandenv"
+	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
 )
 
@@ -34,18 +35,13 @@ func TestDockerTransportContract(t *testing.T) {
 		t.Fatalf("build fixture: %v\n%s", err, output)
 	}
 	payload, err := os.ReadFile(binary)
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	registry, server := buildRegistry(t)
-	source := addTestImage(t, registry, runtime.GOARCH, ocispec.ImageConfig{
-		Entrypoint: []string{"/server"},
-	}, map[string][]byte{"server": payload})
+	source := addTestImage(t, registry, runtime.GOARCH, ocispec.ImageConfig{Entrypoint: []string{"/server"}}, map[string][]byte{"server": payload})
 	host := strings.TrimPrefix(server.URL, "https://")
 	document := descriptorDocument("echo")
 	pkg := document["packages"].([]any)[0].(map[string]any)
-	pkg["identifier"] = host + "/source@" + source.Digest.String()
-	pkg["transport"] = map[string]any{"type": "stdio"}
+	pkg["identifier"], pkg["transport"] = host+"/source@"+source.Digest.String(), map[string]any{"type": "stdio"}
 	pkg["packageArguments"] = []any{
 		map[string]any{"type": "named", "name": "--project", "isRequired": true},
 		map[string]any{"type": "named", "name": "--token", "isRequired": true, "isSecret": true},
@@ -54,28 +50,18 @@ func TestDockerTransportContract(t *testing.T) {
 		map[string]any{"type": "positional", "value": "fixed"},
 	}
 	catalog := descriptorRegistry(t, document)
-	manifest, err := resolveManifestGraph(t.Context(), manifestSpec{Apps: []manifestApp{{Name: "echo", registry: &catalog}}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	manifest, err := resolveManifestGraph(t.Context(), manifestSpec{Apps: []manifestApp{{Name: "echo", source: typegen.Registry(catalog)}}})
+	must(t, err)
 	grant := protocol.UploadGrant{Registry: host, Grant: "grant-secret", Repositories: map[string]string{"echo": "holon/upload/echo"}}
 	shipped, err := shipApps(t.Context(), manifest, &imageUpload{grant: grant, client: server.Client()}, buildOptions{
-		HTTPClient: server.Client(),
-		manager:    &Client{client: &apiClient{baseURL: "https://holon.example"}},
-		Env:        []string{"DOCKER_CONFIG=" + t.TempDir()},
+		HTTPClient: server.Client(), manager: &Client{origin: "https://holon.example"}, Env: []string{"DOCKER_CONFIG=" + t.TempDir()},
 	})
+	must(t, err)
 	apps := shipped.declarations()
-	if err != nil {
-		t.Fatal(err)
-	}
 	repository, err := imageRepository(host+"/holon/upload/echo", grant.Grant, server.Client())
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	descriptor, err := repository.Resolve(t.Context(), apps[0].Image)
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	image := "holon-bridge-contract:" + descriptor.Digest.Encoded()
 	loadDockerImage(t, repository, descriptor, image)
 	runArgs := []string{
@@ -119,9 +105,8 @@ func TestDockerTransportContract(t *testing.T) {
 	defer cancel()
 	var session *mcp.ClientSession
 	for {
-		client := mcp.NewClient(&mcp.Implementation{Name: "contract", Version: "1"}, nil)
-		session, err = client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: endpoint}, nil)
-		if err == nil {
+		var err error
+		if session, err = mcp.NewClient(&mcp.Implementation{Name: "contract", Version: "1"}, nil).Connect(ctx, &mcp.StreamableClientTransport{Endpoint: endpoint}, nil); err == nil {
 			break
 		}
 		select {
@@ -148,27 +133,15 @@ func loadDockerImage(t *testing.T, source content.ReadOnlyStorage, descriptor oc
 	t.Helper()
 	root := t.TempDir()
 	layout, err := oci.NewWithContext(t.Context(), root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := oras.CopyGraph(t.Context(), source, layout, descriptor, oras.DefaultCopyGraphOptions); err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
+	must(t, oras.CopyGraph(t.Context(), source, layout, descriptor, oras.DefaultCopyGraphOptions))
 	store, err := contentlocal.NewStore(root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	filename := filepath.Join(t.TempDir(), "image.tar")
 	file, err := os.Create(filename)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := archive.Export(t.Context(), store, file, archive.WithManifest(descriptor, "docker.io/library/"+tag)); err != nil {
-		t.Fatal(err)
-	}
-	if err := file.Close(); err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
+	must(t, archive.Export(t.Context(), store, file, archive.WithManifest(descriptor, "docker.io/library/"+tag)))
+	must(t, file.Close())
 	t.Log(dockerTest(t, "load", "--input", filename))
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

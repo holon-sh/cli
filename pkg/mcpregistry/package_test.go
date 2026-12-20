@@ -2,6 +2,8 @@ package mcpregistry
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -105,6 +107,36 @@ func TestPackageInputRejections(t *testing.T) {
 			_, err := descriptorPackage(t, test.fields).App()
 			if err == nil || !strings.Contains(err.Error(), test.want) || strings.Contains(err.Error(), "do-not-print") {
 				t.Fatalf("expected %s without values: %v", test.want, err)
+			}
+		})
+	}
+}
+
+func TestFetch(t *testing.T) {
+	record := `{"server":{"name":"com.example/analytics","version":"1.0.0","_meta":{"` + PublisherMetadata + `":{"sh.holon":{"future":true,"requires":{"search":{"name":"com.example/search","version":"1.0.0","headers":[]}}}}}}}`
+	for _, test := range []struct {
+		name, body, want string
+		status           int
+	}{
+		{"metadata from a newer Holon", record, "", 200},
+		{"wrong identity", strings.ReplaceAll(record, "1.0.0", "2.0.0"), "different server name or version", 200},
+		{"oversized descriptor", record + strings.Repeat(" ", MaxDescriptorBytes), "limit", 200},
+		{"unavailable", record, "HTTP 503", 503},
+		{"redirect off a valid registry", "", "must be an HTTPS URL", 302},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Location", "http://registry.example/")
+				w.WriteHeader(test.status)
+				_, _ = w.Write([]byte(test.body))
+			}))
+			defer server.Close()
+			descriptor, err := Fetch(t.Context(), nil, protocol.RegistryRef{Name: "com.example/analytics", Version: "1.0.0", Registry: server.URL})
+			if test.want == "" && err == nil && descriptor.Requires["search"].Name == "com.example/search" {
+				return
+			}
+			if test.want == "" || err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("want %q, got %+v, %v", test.want, descriptor, err)
 			}
 		})
 	}

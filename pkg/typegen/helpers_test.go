@@ -45,12 +45,25 @@ func put(t *testing.T, root, name, content string) {
 	t.Helper()
 	testfiles.Write(t, root, map[string]string{name: content})
 }
-func mustJSON(t *testing.T, value any) []byte {
+
+func must(t *testing.T, err error) {
 	t.Helper()
-	data, err := json.Marshal(value)
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func assertErr(t *testing.T, err error, want string) {
+	t.Helper()
+	if (err == nil) != (want == "") || err != nil && !strings.Contains(err.Error(), want) {
+		t.Fatalf("error = %v, want %q", err, want)
+	}
+}
+
+func mustJSON(t *testing.T, value any) []byte {
+	t.Helper()
+	data, err := json.Marshal(value)
+	must(t, err)
 	return data
 }
 
@@ -89,11 +102,11 @@ func listing(tools ...Tool) Served {
 // server's server.json name, printing an extraction or returning an error as the runner's failure.
 func fakeRun(results map[string]any) func(context.Context, string, string, []string, io.Writer) error {
 	return func(_ context.Context, _, _ string, args []string, stdout io.Writer) error {
-		if !strings.Contains(args[3], `"io.modelcontextprotocol/files"`) || !slices.Equal(args[5:], []string{"tools/list", "resources/list", "events/list"}) {
-			return fmt.Errorf("runner asked %q", args[3:])
+		if !strings.Contains(args[2], `"io.modelcontextprotocol/files"`) || !slices.Equal(args[4:], []string{"tools/list", "resources/list", "events/list"}) {
+			return fmt.Errorf("runner asked %q", args[2:])
 		}
 		var descriptor struct{ Name string }
-		if data, err := os.ReadFile(filepath.Join(args[1], "server.json")); err == nil {
+		if data, err := os.ReadFile(filepath.Join(args[0], "server.json")); err == nil {
 			_ = json.Unmarshal(data, &descriptor)
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			return err
@@ -116,17 +129,17 @@ func (response registryResponse) RoundTrip(request *http.Request) (*http.Respons
 }
 
 // imageClient serves an index annotated with its document blob; nil metadata leaves the index without a contract.
-func imageClient(t *testing.T, metadata *Metadata) *http.Client {
+func imageClient(t *testing.T, metadata *Metadata, auth bool) *http.Client {
 	t.Helper()
-	type document struct {
+	type doc struct {
 		descriptor ocispec.Descriptor
 		data       []byte
 	}
-	documents := map[string]document{}
+	documents := map[string]doc{}
 	add := func(mediaType string, value any) ocispec.Descriptor {
 		data := append([]byte(" "), mustJSON(t, value)...) // Fetched bytes need not match our writer.
 		descriptor := content.NewDescriptorFromBytes(mediaType, data)
-		documents[descriptor.Digest.String()] = document{descriptor, data}
+		documents[descriptor.Digest.String()] = doc{descriptor, data}
 		return descriptor
 	}
 	index := ocispec.Index{Manifests: []ocispec.Descriptor{}}
@@ -138,32 +151,27 @@ func imageClient(t *testing.T, metadata *Metadata) *http.Client {
 	descriptor := add(ocispec.MediaTypeImageIndex, index)
 	documents["1.0.0"] = documents[descriptor.Digest.String()]
 	return &http.Client{Transport: registryResponse(func(request *http.Request) (*http.Response, error) {
+		if auth {
+			if user, password, ok := request.BasicAuth(); !ok || user != "user" || password != "secret" {
+				return &http.Response{
+					StatusCode: http.StatusUnauthorized, Request: request,
+					Header: http.Header{"Www-Authenticate": {`Basic realm="images.example"`}, "Content-Type": {"application/json"}},
+					Body:   io.NopCloser(strings.NewReader(`{"errors":[{"code":"UNAUTHORIZED","message":"authentication required"}]}`)),
+				}, nil
+			}
+		}
 		if request.URL.Host != "images.example" || !strings.HasPrefix(request.URL.Path, "/v2/orders/") {
 			t.Errorf("image dependency requested a different registry: %s", request.URL)
 			return nil, fmt.Errorf("unexpected registry request: %s", request.URL)
 		}
-		doc, ok := documents[filepath.Base(request.URL.Path)]
+		d, ok := documents[filepath.Base(request.URL.Path)]
 		if !ok {
 			return nil, fmt.Errorf("unexpected OCI document: %s", request.URL)
 		}
-		header := make(http.Header)
-		header.Set("Content-Type", doc.descriptor.MediaType)
-		header.Set("Content-Length", strconv.Itoa(len(doc.data)))
-		header.Set("Docker-Content-Digest", doc.descriptor.Digest.String())
-		return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(bytes.NewReader(doc.data)), ContentLength: int64(len(doc.data)), Request: request}, nil
-	})}
-}
-
-// authenticatedRegistry serves imageClient's documents only with HTTP basic credentials user:secret.
-func authenticatedRegistry(t *testing.T, metadata *Metadata) *http.Client {
-	t.Helper()
-	inner := imageClient(t, metadata).Transport
-	return &http.Client{Transport: registryResponse(func(request *http.Request) (*http.Response, error) {
-		if user, password, ok := request.BasicAuth(); !ok || user != "user" || password != "secret" {
-			header := http.Header{"Www-Authenticate": {`Basic realm="images.example"`}, "Content-Type": {"application/json"}}
-			return &http.Response{StatusCode: http.StatusUnauthorized, Header: header, Request: request,
-				Body: io.NopCloser(strings.NewReader(`{"errors":[{"code":"UNAUTHORIZED","message":"authentication required"}]}`))}, nil
+		header := http.Header{
+			"Content-Type": {d.descriptor.MediaType}, "Content-Length": {strconv.Itoa(len(d.data))},
+			"Docker-Content-Digest": {d.descriptor.Digest.String()},
 		}
-		return inner.RoundTrip(request)
+		return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(bytes.NewReader(d.data)), ContentLength: int64(len(d.data)), Request: request}, nil
 	})}
 }

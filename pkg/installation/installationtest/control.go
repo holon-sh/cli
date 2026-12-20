@@ -25,6 +25,10 @@ type controlFixture struct {
 
 type ControlFixtures struct{ entries []controlFixture }
 
+var fixtureErrorCodes = map[int]string{
+	400: "invalid_request", 403: "forbidden", 404: "not_found", 409: "conflict", 412: "precondition_failed", 428: "precondition_required",
+}
+
 func NewControlFixtures(t *testing.T, mux *http.ServeMux) *ControlFixtures {
 	t.Helper()
 	fixtures := &ControlFixtures{}
@@ -38,19 +42,19 @@ func NewControlFixtures(t *testing.T, mux *http.ServeMux) *ControlFixtures {
 			} `json:"params"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&request)
-		if request.Method == "server/discover" {
-			WriteJSON(w, map[string]any{
-				"jsonrpc": "2.0", "id": request.ID,
-				"result": mcp.DiscoverResult{
-					SupportedVersions: []string{bridgeproxy.CurrentVersion},
-					Capabilities:      &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
-				},
+		reply := func(result any) { WriteJSON(w, map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": result}) }
+		switch request.Method {
+		case "server/discover":
+			reply(mcp.DiscoverResult{
+				SupportedVersions: []string{bridgeproxy.CurrentVersion},
+				Capabilities:      &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
 			})
 			return
-		}
-		if request.Method == "notifications/cancelled" && len(request.ID) == 0 {
-			w.WriteHeader(http.StatusAccepted)
-			return
+		case "notifications/cancelled":
+			if len(request.ID) == 0 {
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
 		}
 		if request.Method != "tools/call" {
 			t.Errorf("unexpected MCP method %s", request.Method)
@@ -79,15 +83,11 @@ func NewControlFixtures(t *testing.T, mux *http.ServeMux) *ControlFixtures {
 				return
 			}
 			if recorder.Code >= 400 {
-				code := map[int]string{
-					400: "invalid_request", 403: "forbidden", 404: "not_found", 409: "conflict", 412: "precondition_failed",
-					428: "precondition_required",
-				}[recorder.Code]
+				code := fixtureErrorCodes[recorder.Code]
 				if code == "" {
 					t.Fatalf("unexpected fixture status %d", recorder.Code)
 				}
-				output := protocol.ErrorResponse{Error: protocol.Error{Code: code, Message: http.StatusText(recorder.Code)}}
-				WriteJSON(w, map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": mcp.CallToolResult{IsError: true, StructuredContent: output}})
+				reply(mcp.CallToolResult{IsError: true, StructuredContent: protocol.ErrorResponse{Error: protocol.Error{Code: code, Message: http.StatusText(recorder.Code)}}})
 				return
 			}
 			var output any
@@ -96,7 +96,7 @@ func NewControlFixtures(t *testing.T, mux *http.ServeMux) *ControlFixtures {
 				http.Error(w, "fixture", http.StatusInternalServerError)
 				return
 			}
-			WriteJSON(w, map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": mcp.CallToolResult{StructuredContent: output}})
+			reply(mcp.CallToolResult{StructuredContent: output})
 			return
 		}
 		t.Errorf("unexpected tool %s: %s", request.Params.Name, request.Params.Arguments)
@@ -223,15 +223,11 @@ func MountDeviceAuth(t *testing.T, mux *http.ServeMux, issuer func() string,
 		})
 	})
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
-		WriteJSON(
-			w,
-			map[string]any{
-				"issuer":                        issuer(),
-				"token_endpoint":                strings.TrimSuffix(issuer(), "/") + "/token-exchange",
-				"device_authorization_endpoint": strings.TrimSuffix(issuer(), "/") + "/device-authorization",
-				"revocation_endpoint":           strings.TrimSuffix(issuer(), "/") + "/revoke",
-			},
-		)
+		base := strings.TrimSuffix(issuer(), "/")
+		WriteJSON(w, map[string]any{
+			"issuer": issuer(), "token_endpoint": base + "/token-exchange",
+			"device_authorization_endpoint": base + "/device-authorization", "revocation_endpoint": base + "/revoke",
+		})
 	})
 	mux.HandleFunc("/revoke", func(w http.ResponseWriter, r *http.Request) {
 		check(r)
@@ -244,24 +240,15 @@ func MountDeviceAuth(t *testing.T, mux *http.ServeMux, issuer func() string,
 		if r.FormValue("client_id") != "cli-test" || r.Form.Has("resource") || r.FormValue("audience") != "" {
 			t.Errorf("unexpected device request form: %s", r.Form.Encode())
 		}
-		WriteJSON(
-			w,
-			map[string]any{
-				"device_code":      "device-secret",
-				"user_code":        "ABCD-EFGH",
-				"verification_uri": issuer() + "/activate",
-				"expires_in":       expiresIn,
-				"interval":         interval,
-			},
-		)
+		WriteJSON(w, map[string]any{
+			"device_code": "device-secret", "user_code": "ABCD-EFGH",
+			"verification_uri": issuer() + "/activate", "expires_in": expiresIn, "interval": interval,
+		})
 	})
 	mux.HandleFunc("/token-exchange", func(w http.ResponseWriter, r *http.Request) {
 		check(r)
-		valid := !r.Form.Has("resource")
-		if r.FormValue("grant_type") == "refresh_token" {
-			valid = len(r.Form["resource"]) == 1
-		}
-		if !valid || r.FormValue("audience") != "" {
+		if (r.FormValue("grant_type") == "refresh_token" && len(r.Form["resource"]) != 1) ||
+			(r.FormValue("grant_type") != "refresh_token" && r.Form.Has("resource")) || r.FormValue("audience") != "" {
 			t.Errorf("unexpected token request target: %s", r.Form.Encode())
 		}
 		tokenHandler(w, r)

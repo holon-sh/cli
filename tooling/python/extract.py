@@ -31,7 +31,7 @@ import sys
 import sysconfig
 import time
 import traceback
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, NoReturn, Self, TextIO
@@ -52,53 +52,6 @@ class MissingModule(ModuleNotFoundError):
     """A module that neither the application nor its installed packages provide."""
 
 
-def unavailable(name: str, capability: str) -> Callable[..., NoReturn]:
-    def fail(*args: object, **kwargs: object) -> NoReturn:
-        raise Unavailable(
-            f"{name} is unavailable: contract evaluation has no {capability}"
-        )
-
-    return fail
-
-
-class Finder(importlib.abc.MetaPathFinder):
-    """Serves the application's files and installed packages."""
-
-    def __init__(self, root: Path, entry: Path, clients: dict[str, str]) -> None:
-        self.root = root
-        self.packages = installed()
-        self.search = list(
-            dict.fromkeys([str(root), str(entry.parent), *self.packages])
-        )
-        self.clients = {
-            ".".join(Path(path).with_suffix("").parts).removesuffix(
-                ".__init__"
-            ): Clients(root / path, source)
-            for path, source in clients.items()
-        }
-        # importlib.metadata finds distributions on sys.path; imports still go through find_spec.
-        sys.path.extend(
-            directory for directory in self.packages if directory not in sys.path
-        )
-
-    def find_spec(
-        self, name: str, path: Sequence[str] | None, target: ModuleType | None = None
-    ) -> importlib.machinery.ModuleSpec | None:
-        if path is None and name in sys.stdlib_module_names:
-            return None
-        search = self.search if path is None else path
-        spec = importlib.machinery.PathFinder.find_spec(name, search, target)
-        if name in self.clients and (spec is None or spec.origin is None):
-            return importlib.machinery.ModuleSpec(name, self.clients[name])
-        if spec is None and path is None:
-            raise MissingModule(
-                f"No module named {name!r}; install the application's dependencies "
-                "or commit holon-contract.json",
-                name=name,
-            )
-        return spec
-
-
 class Clients(importlib.abc.SourceLoader):
     def __init__(self, path: Path, source: str) -> None:
         self.path, self.source = path, source
@@ -110,22 +63,58 @@ class Clients(importlib.abc.SourceLoader):
         return self.source.encode()
 
 
+class Finder(importlib.abc.MetaPathFinder):
+    """Serves the application's files and installed packages."""
+
+    def __init__(self, root: Path, entry: Path, clients: dict[str, str]) -> None:
+        packages = installed()
+        self.search = list(dict.fromkeys([str(root), str(entry.parent), *packages]))
+        self.clients = {
+            ".".join(Path(p).with_suffix("").parts).removesuffix(".__init__"): Clients(
+                root / p, source
+            )
+            for p, source in clients.items()
+        }
+        # importlib.metadata finds distributions on sys.path; imports still go through find_spec.
+        sys.path.extend(d for d in packages if d not in sys.path)
+
+    def find_spec(
+        self, name: str, path: Sequence[str] | None, target: ModuleType | None = None
+    ) -> importlib.machinery.ModuleSpec | None:
+        if path is None and name in sys.stdlib_module_names:
+            return None
+        spec = importlib.machinery.PathFinder.find_spec(
+            name, self.search if path is None else path, target
+        )
+        if name in self.clients and (spec is None or spec.origin is None):
+            return importlib.machinery.ModuleSpec(name, self.clients[name])
+        if spec is None and path is None:
+            raise MissingModule(
+                f"No module named {name!r}; install the application's dependencies "
+                "or commit holon-contract.json",
+                name=name,
+            )
+        return spec
+
+
 def installed() -> list[str]:
     """The environment's package directories, which -S leaves off sys.path."""
     # Without site, a virtual environment's prefix is not applied; it is the interpreter's parent.
     venv = str(Path(sys.executable).parent.parent)
-    if Path(venv, "pyvenv.cfg").is_file():
-        paths = sysconfig.get_paths("venv", vars={"base": venv, "platbase": venv})
-    else:
-        paths = sysconfig.get_paths()
+    paths = (
+        sysconfig.get_paths("venv", vars={"base": venv, "platbase": venv})
+        if Path(venv, "pyvenv.cfg").is_file()
+        else sysconfig.get_paths()
+    )
     found = list(dict.fromkeys([paths["purelib"], paths["platlib"]]))
     for directory in list(found):
         for pth in sorted(Path(directory).glob("*.pth")):
             for line in pth.read_text().splitlines():
-                entry = Path(directory, line.strip())
+                stripped = line.strip()
+                entry = Path(directory, stripped)
                 if (
-                    line.strip()
-                    and not line.startswith(("#", "import"))
+                    stripped
+                    and not stripped.startswith(("#", "import"))
                     and entry.is_dir()
                 ):
                     found.append(str(entry.resolve()))
@@ -157,37 +146,61 @@ def freeze(finder: Finder) -> None:
     """Give the server the same world on every machine, for every caller, libraries included."""
     os.environ.clear()
     random.seed(0)
-    frozen: dict[tuple[object, str], object] = {
-        (os, "urandom"): lambda size: bytes(size),
-        (time, "time"): lambda: float(EPOCH),
-        (time, "time_ns"): lambda: EPOCH * 10**9,
-        (time, "monotonic"): lambda: float(EPOCH),
-        (datetime, "datetime"): FrozenDatetime,
-        (datetime, "date"): FrozenDate,
-    }
-    for (owner, name), value in frozen.items():
+    for (owner, name), value in (
+        ((os, "urandom"), lambda size: bytes(size)),
+        ((time, "time"), lambda: float(EPOCH)),
+        ((time, "time_ns"), lambda: EPOCH * 10**9),
+        ((time, "monotonic"), lambda: float(EPOCH)),
+        ((datetime, "datetime"), FrozenDatetime),
+        ((datetime, "date"), FrozenDate),
+    ):
         if isinstance(value, type):
             value.__name__ = value.__qualname__ = name
         setattr(owner, name, value)
-    forbid(socket, "socket socketpair create_connection getaddrinfo", "network")
-    forbid(subprocess, "Popen run call check_call check_output", "child processes")
-    forbid(
-        os,
-        "system popen execl execle execlp execlpe execv execve execvp execvpe",
-        "child processes",
-    )
-    readable = [finder.root, STDLIB, *(Path(p).resolve() for p in finder.packages)]
+    for owner, names, capability in (
+        (socket, "socket socketpair create_connection getaddrinfo", "network"),
+        (subprocess, "Popen run call check_call check_output", "child processes"),
+        (
+            os,
+            "system popen execl execle execlp execlpe execv execve execvp execvpe",
+            "child processes",
+        ),
+    ):
+        for name in names.split():
+            real = getattr(owner, name)
+
+            def fail(
+                *_: object,
+                _msg: str = f"{owner.__name__}.{name} is unavailable: contract evaluation has no {capability}",
+                **__: object,
+            ) -> NoReturn:
+                raise Unavailable(_msg)
+
+            # A class stays a class, so annotations such as subprocess.Popen[bytes] still evaluate.
+            replacement: object = (
+                type(
+                    real.__name__,
+                    (real,),
+                    {"__init__": fail, "__module__": real.__module__},
+                )
+                if isinstance(real, type)
+                else fail
+            )
+            setattr(owner, name, replacement)
+    readable = [STDLIB, *(Path(p).resolve() for p in finder.search)]
     real_open, real_os_open = builtins.open, os.open
 
     def check(name: str, file: Any, writing: bool) -> None:
         path = Path(os.fsdecode(file)).resolve()
         if writing:
-            unavailable(f"{name} {path} for writing", "file writes")()
+            raise Unavailable(
+                f"{name} {path} for writing is unavailable: contract evaluation has no file writes"
+            )
         if not any(path.is_relative_to(directory) for directory in readable):
-            unavailable(
-                f"{name} {path}",
-                "files outside the application, its packages and the standard library",
-            )()
+            raise Unavailable(
+                f"{name} {path} is unavailable: contract evaluation has no "
+                "files outside the application, its packages and the standard library"
+            )
 
     def frozen_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
         if not isinstance(file, int):
@@ -201,20 +214,6 @@ def freeze(finder: Finder) -> None:
 
     builtins.open = io.open = frozen_open
     os.open = frozen_os_open
-
-
-def forbid(owner: ModuleType, names: str, capability: str) -> None:
-    for name in names.split():
-        real = getattr(owner, name)
-        fail = unavailable(f"{owner.__name__}.{name}", capability)
-        if isinstance(real, type):
-            # A class stays a class, so annotations such as subprocess.Popen[bytes] still evaluate.
-            fail = type(
-                real.__name__,
-                (real,),
-                {"__init__": fail, "__module__": real.__module__},
-            )
-        setattr(owner, name, fail)
 
 
 class Loop(asyncio.SelectorEventLoop):
@@ -256,12 +255,11 @@ async def catalog(
     # (https://github.com/modelcontextprotocol/python-sdk/blob/v2.3.0/src/mcp/client/client.py#L118).
     # Listing the catalog does not start the server, so the SDK's no-op lifespan stands in
     # (https://github.com/modelcontextprotocol/python-sdk/blob/v2.3.0/src/mcp/server/lowlevel/server.py#L115-L117).
-    lowlevel = server._lowlevel_server if isinstance(server, MCPServer) else server
-    lowlevel.lifespan = lifespan
+    (
+        server._lowlevel_server if isinstance(server, MCPServer) else server
+    ).lifespan = lifespan
 
     class Page(BaseModel):
-        """A result recorded as the server wrote it."""
-
         model_config = ConfigDict(extra="allow")
 
     advertised = [advertise(name, settings) for name, settings in extensions.items()]
@@ -276,8 +274,9 @@ async def catalog(
                         method=method,
                         params=types.PaginatedRequestParams(cursor=cursor),
                     )
-                    answered = await client.session.send_request(request, Page)
-                    pages.append(answered.model_dump())
+                    pages.append(
+                        (await client.session.send_request(request, Page)).model_dump()
+                    )
                 lists[method] = {"pages": pages}
             except Exception as error:  # noqa: BLE001
                 lists[method] = {"error": diagnostic(error)}
@@ -292,15 +291,16 @@ async def catalog(
 def diagnostic(error: BaseException) -> str:
     """A traceback of the application's frames, ending with error."""
     frames = [
-        frame
-        for frame in traceback.extract_tb(error.__traceback__)
-        if frame.filename != __file__ and not frame.filename.startswith("<frozen")
+        f
+        for f in traceback.extract_tb(error.__traceback__)
+        if f.filename != __file__ and not f.filename.startswith("<frozen")
     ]
     trace = traceback.format_list(frames)
-    if isinstance(error, MissingModule):
-        trace.append(f"{type(error).__name__}: {error}\n")
-    else:
-        trace += traceback.format_exception_only(error)
+    trace += (
+        [f"{type(error).__name__}: {error}\n"]
+        if isinstance(error, MissingModule)
+        else traceback.format_exception_only(error)
+    )
     return f"Traceback (most recent call last):\n{''.join(trace)}"
 
 
@@ -320,7 +320,6 @@ def contract(
     loop = Loop()  # before freezing: its wakeup channel is a socket pair
     try:
         freeze(finder)
-        # Import the entry as a script beside its project would, without its __main__ block.
         spec = importlib.util.spec_from_file_location(path.stem, path)
         if spec is None or spec.loader is None:
             raise ImportError(f"cannot import {path}")
@@ -341,12 +340,15 @@ def contract(
 
 
 if __name__ == "__main__":
-    root, entry, extensions, clients, *methods = sys.argv[2:]
+    root, entry, extensions, clients, *methods = sys.argv[1:]
     if not sys.flags.no_site:
         # Without site packages, the caller's environment or bytecode beside the sources, and with
         # the same string hashes, so set order does not vary between runs.
-        argv = [sys.executable, "-s", "-S", "-P", "-B", *sys.argv]
-        os.execve(sys.executable, argv, {"PYTHONHASHSEED": "0"})
+        os.execve(
+            sys.executable,
+            [sys.executable, "-s", "-S", "-P", "-B", *sys.argv],
+            {"PYTHONHASHSEED": "0"},
+        )
     # The contract is all that stdout carries; whatever the application prints goes to stderr.
     stdout = os.fdopen(os.dup(1), "w")
     os.dup2(2, 1)

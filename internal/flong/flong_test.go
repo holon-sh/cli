@@ -18,7 +18,7 @@ func TestCallsGetTheirOwnAnswers(t *testing.T) {
 					t.Errorf("%v, want a refusal of %s", err, name)
 				}
 				files, err := Generate(GenerateRequest{TargetGo, "orders", []json.RawMessage{json.RawMessage(`{"name":"` + name + `","inputSchema":{"type":"object"}}`)}})
-				if err != nil || !strings.Contains(string(files["client.go"]), name) {
+				if err != nil || !strings.Contains(files["client.go"], name) {
 					t.Errorf("%s: %v, client.go %s", name, err, files["client.go"])
 				}
 			}

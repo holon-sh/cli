@@ -7,11 +7,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/holon-sh/cli/internal/testfiles"
+	"github.com/holon-sh/protocol"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -42,14 +44,10 @@ func TestClientsAreWrittenUnderEachAppsName(t *testing.T) {
 	for _, test := range []struct{ alias, server, page string }{{"", "till", "checkout"}, {"shop", "shop", "shop"}} {
 		c.Alias = test.alias
 		prepared, err := Prepare(t.Context(), []Consumer{c}, Options{Run: extract})
-		if err != nil {
-			t.Fatal(err)
-		}
+		must(t, err)
 		stage := t.TempDir()
 		for range 2 {
-			if err := prepared.WriteClients("till", stage); err != nil {
-				t.Fatal(err)
-			}
+			must(t, prepared.WriteClients("till", stage))
 		}
 		for _, name := range []string{
 			"generated/holon-sh/tools/" + test.server + "/index.d.mts", "generated/holon-ui/tools/" + test.page + "/index.mjs",
@@ -89,9 +87,8 @@ func TestPrepareRefusesNamesItCannotGenerate(t *testing.T) {
 			for _, alias := range test.aliases {
 				c.Sources = append(c.Sources, Source{Alias: alias, Server: document(t, &Metadata{Identity: Identity{Name: alias, Version: "1"}, Schema: event})})
 			}
-			if _, err := Prepare(t.Context(), []Consumer{c}, Options{}); err == nil || !strings.Contains(err.Error(), test.want) {
-				t.Fatalf("Prepare = %v, want %q", err, test.want)
-			}
+			_, err := Prepare(t.Context(), []Consumer{c}, Options{})
+			assertErr(t, err, test.want)
 		})
 	}
 }
@@ -119,9 +116,7 @@ func TestConsumersAnnounceTheirManifestIdentity(t *testing.T) {
 			testfiles.Write(t, dir, test.files)
 			c := Consumer{Name: "app", Dir: dir, Targets: test.targets, Sources: []Source{{Server: document(t, ordersMetadata())}}}
 			prepared, err := Prepare(t.Context(), []Consumer{c}, Options{})
-			if err != nil {
-				t.Fatal(err)
-			}
+			must(t, err)
 			if got := prepared.Metadata()["app"].Identity; got != test.want {
 				t.Fatalf("identity = %+v, want %+v", got, test.want)
 			}
@@ -163,9 +158,7 @@ func TestPrepareRejectsWhatItCannotResolve(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			_, err := Prepare(t.Context(), []Consumer{{Name: "app", Dir: app, Targets: []string{TargetTS}, Server: test.server, Sources: test.sources}}, Options{Run: fakeRun(results)})
-			if err == nil || !strings.Contains(err.Error(), test.want) {
-				t.Fatalf("Prepare = %v, want %q", err, test.want)
-			}
+			assertErr(t, err, test.want)
 		})
 	}
 }
@@ -191,9 +184,7 @@ func TestGenerateKeepsFilesItDidNotWrite(t *testing.T) {
 		writeProvider(t, dir, "orders", pythonProvider)
 		runtimePackage(t, dir, "holon-sh")
 		if test.link != "" {
-			if err := errors.Join(os.MkdirAll(filepath.Join(dir, filepath.Dir(test.link)), 0o755), os.Symlink(filepath.Join(dir, test.to), filepath.Join(dir, test.link))); err != nil {
-				t.Fatal(err)
-			}
+			must(t, errors.Join(os.MkdirAll(filepath.Join(dir, filepath.Dir(test.link)), 0o755), os.Symlink(filepath.Join(dir, test.to), filepath.Join(dir, test.link))))
 		}
 		listings := 0
 		options := Options{Run: func(ctx context.Context, language, tooling string, args []string, stdout io.Writer) error {
@@ -211,9 +202,7 @@ func TestGenerateKeepsFilesItDidNotWrite(t *testing.T) {
 func committedContract(t *testing.T, dir string, metadata *Metadata) {
 	t.Helper()
 	data, err := json.MarshalIndent(metadata, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	put(t, dir, ContractFile, string(data)+"\n")
 }
 
@@ -329,14 +318,132 @@ func TestASourceThatLinksOutsideItselfIsRefused(t *testing.T) {
 	orders, outside := t.TempDir(), t.TempDir()
 	writeProvider(t, orders, "orders", pythonProvider)
 	put(t, outside, "hosts", "")
-	if err := os.Symlink(filepath.Join(outside, "hosts"), filepath.Join(orders, "hosts")); err != nil {
-		t.Fatal(err)
-	}
+	must(t, os.Symlink(filepath.Join(outside, "hosts"), filepath.Join(orders, "hosts")))
 	source := Path{Dir: orders, Served: &Served{ServerInfo: json.RawMessage(`{"name":"example.com/orders","version":"1.0.0"}`)}}
 	if _, err := ResolveDocument(t.Context(), Source{Server: source}, Options{}); err == nil {
 		t.Fatal("ResolveDocument accepted a link out of the source")
 	}
 	if err := Generate(t.Context(), []Consumer{{Name: "orders", Dir: orders, Server: source}}, Options{}); err == nil {
 		t.Fatal("Generate accepted a link out of the source")
+	}
+}
+
+func TestParseDocumentAndLocalDependencies(t *testing.T) {
+	const object, pinned = `{"type":"object"}`, `"identity":{"name":"a","version":"1"}`
+	schema := func(lists string) string { return `{` + pinned + `,"schema":{` + lists + `}}` }
+	requires := func(alias, digest string) string { return `{` + pinned + `,"requires":{"` + alias + `":"` + digest + `"}}` }
+	tool := `{"name":"get","inputSchema":` + object + `}`
+	for _, test := range []struct {
+		name, document string
+		valid          bool
+	}{
+		{"an identity alone", `{` + pinned + `}`, true},
+		{"a dependency", requires("orders", "sha256:"+strings.Repeat("a", 64)), true},
+		{"a tool, a resource and an event of one name", schema(`"tools":[` + tool + `],"resources":[{"uri":"get","outputSchema":{}}],"events":[{"name":"get","inputSchema":` + object + `,"payloadSchema":{}}]`), true},
+		{"no name", `{"identity":{"name":"","version":"1"}}`, false},
+		{"no version", `{"identity":{"name":"a"}}`, false},
+		{"an unknown member", `{` + pinned + `,"extra":1}`, false},
+		{"an unnamed dependency", requires("", "sha256:"+strings.Repeat("a", 64)), false},
+		{"a dependency by tag", requires("orders", "orders:latest"), false},
+		{"a dependency by another digest", requires("orders", "sha512:"+strings.Repeat("a", 128)), false},
+		{"a tool whose input is not an object", schema(`"tools":[{"name":"get","inputSchema":{"type":"string"}}]`), false},
+		{"a tool twice", schema(`"tools":[` + tool + `,` + tool + `]`), false},
+		{"a resource without a schema", schema(`"resources":[{"uri":"orders://a"}]`), false},
+	} {
+		if document, err := ParseDocument([]byte(test.document)); (err == nil) != test.valid {
+			t.Errorf("%s: %v", test.name, err)
+		} else if err == nil && string(document.Data) != test.document {
+			t.Errorf("%s: kept %s", test.name, document.Data)
+		}
+	}
+	checkout, extract := checkoutConsumer(t, TargetPy)
+	path := checkout.Sources[0].Server.(Path)
+	orders := Consumer{Name: "orders", Dir: path.Dir, Server: path, Targets: []string{TargetPy}, Sources: []Source{{Alias: "inventory", Server: document(t, ordersMetadata())}}}
+	prepared, err := Prepare(t.Context(), []Consumer{checkout, orders}, Options{Run: extract})
+	must(t, err)
+	reference := prepared.Metadata()["checkout"].Requires["orders"]
+	doc := prepared.Documents()[reference]
+	if doc == nil || len(doc.Requires) != 1 || doc.Requires["inventory"] == "" {
+		t.Fatalf("provider's own dependencies lost: %+v", doc)
+	}
+	if own, err := NewDocument(prepared.Metadata()["orders"]); err != nil || own.Digest != reference {
+		t.Fatalf("consumer did not pin provider's published document: %v", err)
+	}
+	orders.Sources = []Source{{Server: Path{Dir: checkout.Dir}}}
+	if _, err := Prepare(t.Context(), []Consumer{checkout, orders}, Options{Run: extract}); err == nil {
+		t.Fatal("Prepare accepted a cyclic document graph")
+	}
+}
+
+func TestChanges(t *testing.T) {
+	const (
+		order     = `{"type":"object","properties":{"id":{"type":"string"},"n":{"type":"number","maximum":1.0}},"required":["id","n"],"anyOf":[{"const":{"title":"t"}}]}`
+		annotated = `{"$comment":"c","type":"object","required":["n","id"],"anyOf":[{"title":"c","const":{"title":"t"}}],"properties":{"n":{"maximum":1.0,"type":"number","title":"N"},"id":{"type":"string","description":"The id","examples":["1"]}}}`
+		rounded   = `{"type":"object","properties":{"id":{"type":"string"},"n":{"type":"number","maximum":1}},"required":["id","n"],"anyOf":[{"const":{"title":"t"}}]}`
+		named     = `{"type":"object","properties":{"id":{"type":"string"},"n":{"type":"number","maximum":1.0},"title":{}},"required":["id","n"],"anyOf":[{"const":{"title":"t"}}]}`
+		untitled  = `{"type":"object","properties":{"id":{"type":"string"},"n":{"type":"number","maximum":1.0}},"required":["id","n"],"anyOf":[{"const":{}}]}`
+	)
+	contract := func(tools []Tool, resource, input, payload string) *Metadata {
+		return &Metadata{Identity: Identity{"a", "1"}, Schema: &Contract{
+			Tools:     tools,
+			Resources: []Resource{{URI: "orders://a", Output: json.RawMessage(resource)}},
+			Events:    []Event{{Name: "paid", Input: json.RawMessage(input), Payload: json.RawMessage(payload)}},
+		}}
+	}
+	get := func(input, output string) Tool { return Tool{"get", json.RawMessage(input), json.RawMessage(output)} }
+	list := Tool{Name: "list", Input: json.RawMessage(order)}
+	typed, added := Tool{"list", list.Input, list.Input}, Tool{"new", list.Input, list.Input}
+	tools := []Tool{get(order, order), list}
+	expected := contract(tools, order, order, order)
+	for _, test := range []struct {
+		name      string
+		published *Metadata
+		want      []string
+	}{
+		{"annotations and order", contract([]Tool{list, get(annotated, annotated)}, annotated, annotated, annotated), nil},
+		{"a tool more", contract(append(tools, added), order, order, order), nil},
+		{"everything gone", &Metadata{Identity: expected.Identity, Schema: &Contract{}}, []string{"tool get removed", "tool list removed", "resource orders://a removed", "event paid removed"}},
+		{"a number as written", contract([]Tool{get(rounded, order), list}, order, order, order), []string{"tool get input changed"}},
+		{"a property named like an annotation", contract([]Tool{get(order, named), list}, order, order, order), []string{"tool get output changed"}},
+		{"a value named like an annotation", contract([]Tool{get(order, untitled), list}, order, order, order), []string{"tool get output changed"}},
+		{"a tool's input and output", contract([]Tool{get(named, named), list}, order, order, order), []string{"tool get input changed"}},
+		{"an output more", contract([]Tool{get(order, order), typed}, order, order, order), []string{"tool list output changed"}},
+		{"a resource's contents", contract(tools, named, order, order), []string{"resource orders://a contents changed"}},
+		{"an event's arguments", contract(tools, order, named, order), []string{"event paid arguments changed"}},
+		{"an event's data", contract(tools, order, order, named), []string{"event paid data changed"}},
+		{"another version", &Metadata{Identity: Identity{"a", "2"}, Schema: expected.Schema}, []string{"identity a@1 expected, a@2 published"}},
+		{"no contract", &Metadata{Identity: expected.Identity}, []string{"no published contract"}},
+		{"nothing", nil, []string{"no published contract"}},
+	} {
+		if changes := Changes(expected, test.published); !slices.Equal(changes, test.want) {
+			t.Errorf("%s: %q, want %q", test.name, changes, test.want)
+		}
+	}
+	if changes := Changes(&Metadata{Identity: expected.Identity}, expected); !slices.Equal(changes, []string{"no expected contract"}) {
+		t.Errorf("no expected contract: %q", changes)
+	}
+}
+
+func TestCheck(t *testing.T) {
+	const get, run = `{"name":"get","inputSchema":{"type":"object"}}`, `{"name":"run","inputSchema":{"type":"object"}}`
+	for _, test := range []struct {
+		name    string
+		pages   []string
+		rules   map[string]protocol.AccessRule
+		refused bool
+	}{
+		{"rules for listed tools", []string{get, run}, map[string]protocol.AccessRule{"get": {}, "run": {}}, false},
+		{"rule for an unlisted tool", []string{get}, map[string]protocol.AccessRule{"remove": {}}, true},
+		{"listed twice", []string{get, get}, nil, true},
+		{"invalid", []string{`{"name":"get","inputSchema":{"type":"string"}}`}, nil, true},
+		{"undecodable", []string{`{"name":5}`}, nil, true},
+	} {
+		var pages []json.RawMessage
+		for _, page := range test.pages {
+			pages = append(pages, json.RawMessage(`{"tools":[`+page+`]}`))
+		}
+		if _, err := (&Served{Lists: map[string]ServedList{"tools/list": {Pages: pages}}}).Check(test.rules); (err != nil) != test.refused {
+			t.Errorf("%s: Check = %v, want refused %t", test.name, err, test.refused)
+		}
 	}
 }

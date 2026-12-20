@@ -5,13 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/opencontainers/go-digest"
-	"github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/content"
 
+	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/protocol"
 )
 
@@ -21,13 +22,15 @@ const (
 	DevelopmentTag  = "holon-dev"
 	ReleasePrefix   = "holon-release-"
 	MaxDocumentSize = 1 << 20
+	FrozenBy        = "holon deploy"
 )
 
-var ErrIncompatible = errors.New("unsupported app build")
+var (
+	ErrIncompatible = errors.New("unsupported app build")
+	ErrNoSource     = errors.New("holon deploy did not freeze this image")
+)
 
-func ReleaseTag(buildDigest digest.Digest) string {
-	return ReleasePrefix + buildDigest.Encoded()
-}
+func ReleaseTag(buildDigest digest.Digest) string { return ReleasePrefix + buildDigest.Encoded() }
 
 func Publish(ctx context.Context, repository oras.Target, image ocispec.Descriptor, record protocol.BuildRecord, host protocol.Host) (ocispec.Descriptor, error) {
 	if err := record.Validate(); err != nil {
@@ -47,7 +50,7 @@ func Publish(ctx context.Context, repository oras.Target, image ocispec.Descript
 	if err != nil {
 		return ocispec.Descriptor{}, err
 	}
-	index := indexBytes(indexType, []ocispec.Descriptor{image, metadata})
+	index := ociimage.IndexBytes(indexType, []ocispec.Descriptor{image, metadata}, nil)
 	descriptor := content.NewDescriptorFromBytes(ocispec.MediaTypeImageIndex, index)
 	tag := DevelopmentTag
 	if host == protocol.AdminHost {
@@ -56,25 +59,14 @@ func Publish(ctx context.Context, repository oras.Target, image ocispec.Descript
 	if _, err := oras.TagBytes(ctx, repository, ocispec.MediaTypeImageIndex, index, tag); err == nil {
 		return descriptor, nil
 	}
-	observed, err := repository.Resolve(ctx, tag)
-	if err == nil && observed.Digest == descriptor.Digest {
+	if observed, err := repository.Resolve(ctx, tag); err == nil && observed.Digest == descriptor.Digest {
 		return descriptor, nil
 	}
 	return ocispec.Descriptor{}, errors.New("app build publication was not confirmed; the image is uploaded, but deployment was not submitted")
 }
 
 func PushIndex(ctx context.Context, target oras.Target, artifactType string, manifests []ocispec.Descriptor, tags ...string) (ocispec.Descriptor, error) {
-	return oras.TagBytesN(ctx, target, ocispec.MediaTypeImageIndex, indexBytes(artifactType, manifests), tags, oras.DefaultTagBytesNOptions)
-}
-
-func indexBytes(artifactType string, manifests []ocispec.Descriptor) []byte {
-	data, _ := json.Marshal(ocispec.Index{
-		Versioned:    specs.Versioned{SchemaVersion: 2},
-		MediaType:    ocispec.MediaTypeImageIndex,
-		ArtifactType: artifactType,
-		Manifests:    manifests,
-	})
-	return data
+	return oras.TagBytesN(ctx, target, ocispec.MediaTypeImageIndex, ociimage.IndexBytes(artifactType, manifests, nil), tags, oras.DefaultTagBytesNOptions)
 }
 
 func ReadIndex(ctx context.Context, source content.Fetcher, descriptor ocispec.Descriptor) (ocispec.Descriptor, ocispec.Descriptor, error) {
@@ -114,6 +106,36 @@ func Read(ctx context.Context, source content.Fetcher, descriptor ocispec.Descri
 	return record, image, nil
 }
 
+func SourceLayer(ctx context.Context, source content.Fetcher, image ocispec.Descriptor) (ocispec.Descriptor, error) {
+	var index ocispec.Index
+	if err := fetchJSON(ctx, source, image, &index); err != nil {
+		return ocispec.Descriptor{}, err
+	}
+	i := slices.IndexFunc(index.Manifests, func(child ocispec.Descriptor) bool {
+		return child.Platform != nil && ociimage.SupportedPlatform(*child.Platform)
+	})
+	if i < 0 {
+		return ocispec.Descriptor{}, ErrNoSource
+	}
+	var manifest ocispec.Manifest
+	var config ocispec.Image
+	if err := fetchJSON(ctx, source, index.Manifests[i], &manifest); err != nil {
+		return ocispec.Descriptor{}, err
+	}
+	if err := fetchJSON(ctx, source, manifest.Config, &config); err != nil {
+		return ocispec.Descriptor{}, err
+	}
+	made := slices.DeleteFunc(config.History, func(step ocispec.History) bool { return step.EmptyLayer })
+	if len(made) == len(manifest.Layers) {
+		for i, step := range slices.Backward(made) {
+			if step.CreatedBy == FrozenBy {
+				return manifest.Layers[i], nil
+			}
+		}
+	}
+	return ocispec.Descriptor{}, ErrNoSource
+}
+
 func fetchJSON(ctx context.Context, source content.Fetcher, descriptor ocispec.Descriptor, target any) error {
 	if descriptor.Size < 0 || descriptor.Size > MaxDocumentSize || !protocol.ValidDigest(descriptor.Digest.String()) {
 		return fmt.Errorf("%w: invalid or oversized metadata descriptor", ErrIncompatible)
@@ -122,7 +144,7 @@ func fetchJSON(ctx context.Context, source content.Fetcher, descriptor ocispec.D
 	if err != nil {
 		return err
 	}
-	if err := json.Unmarshal(data, target); err != nil {
+	if json.Unmarshal(data, target) != nil {
 		return fmt.Errorf("%w: invalid metadata JSON", ErrIncompatible)
 	}
 	return nil

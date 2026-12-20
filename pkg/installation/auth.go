@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gofrs/flock"
 	"github.com/opencontainers/go-digest"
@@ -29,18 +31,88 @@ import (
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
+var errNoInstallation = errors.New("no Holon installation selected; run holon login <team>.holon.tools")
+
+func clientConfigDir(override string) (string, error) {
+	if override != "" {
+		return override, nil
+	}
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return "", fmt.Errorf("locate Holon configuration: %w", err)
+	}
+	return filepath.Join(dir, "holon"), nil
+}
+
+func canonicalOrigin(raw string) (string, error) {
+	origin := strings.TrimSuffix(raw, "/")
+	if !strings.Contains(origin, "://") {
+		origin = protocol.HTTPSPrefix + origin
+	}
+	if canonical, err := protocol.CanonicalOrigin(origin); err == nil {
+		return canonical, nil
+	}
+	return "", fmt.Errorf("origin %q is invalid: expected HOST[:PORT] or https://HOST[:PORT]", raw)
+}
+
+func resolveOrigin(auth ClientConfig, dir string, env []string) (string, error) {
+	origin := cmp.Or(auth.Origin, commandenv.Value(env, "HOLON_ORIGIN"))
+	if origin == "" {
+		manifest, err := resolveManifestFile(auth.file)
+		if err != nil {
+			return "", err
+		}
+		if manifest.Origin != "" && (commandenv.Value(env, "HOLON_CLIENT_SECRET") != "" || commandenv.Value(env, "HOLON_ID_TOKEN") != "") {
+			return "", errors.New("HOLON_CLIENT_* and HOLON_ID_TOKEN go only to the installation HOLON_ORIGIN or --origin names, not to the origin in holon.yaml; set HOLON_ORIGIN")
+		}
+		origin = manifest.Origin
+	}
+	if origin == "" {
+		path := filepath.Join(dir, "config.json")
+		data, err := readPrivateFile(path)
+		if errors.Is(err, errNotAuthenticated) {
+			return "", errNoInstallation
+		}
+		var config struct {
+			Origin string `json:"origin"`
+		}
+		if err == nil {
+			err = protocol.DecodeJSONNonNull(data, &config)
+		}
+		if err != nil {
+			return "", fmt.Errorf("read Holon configuration %s: %w", path, err)
+		}
+		if config.Origin == "" {
+			return "", errNoInstallation
+		}
+		origin = config.Origin
+	}
+	return canonicalOrigin(origin)
+}
+
+func saveOrigin(config ClientConfig, origin string) error {
+	dir, err := clientConfigDir(config.ConfigDir)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(dir, "config.json")
+	data, _ := json.Marshal(map[string]string{"origin": origin})
+	if err := writePrivateFile(path, data); err != nil {
+		return fmt.Errorf("save Holon configuration %s: %w", path, err)
+	}
+	return nil
+}
+
 const (
-	maxOAuthToken = 16 << 10
-	maxStateBytes = 16 << 10
-	accessSafety  = 30 * time.Second
-
-	discoveryTimeout  = 10 * time.Second
-	maxDiscoveryBytes = 64 << 10
-
+	maxOAuthToken          = 16 << 10
+	maxStateBytes          = 16 << 10
+	maxCredentialBytes     = 4 * maxOAuthToken
+	accessSafety           = 30 * time.Second
+	discoveryTimeout       = 10 * time.Second
+	maxDiscoveryBytes      = 64 << 10
 	maxPollIntervalSeconds = int64(time.Hour / time.Second)
-
-	privateDirPerm  = 0o700
-	privateFilePerm = 0o600
+	privateDirPerm         = 0o700
+	privateFilePerm        = 0o600
 )
 
 var (
@@ -56,14 +128,8 @@ var (
 	errNoRefreshToken           = errors.New("authorization did not return a refresh token")
 )
 
-// signedOut reports an error that only holon login clears.
 func signedOut(err error) bool {
 	return errors.Is(err, errReauthenticationRequired) || errors.Is(err, errNotAuthenticated) || errors.Is(err, errEndpointChanged)
-}
-
-// credentialsLost reports an error that retrying cannot clear, because this process must authenticate again.
-func credentialsLost(err error) bool {
-	return signedOut(err) || errors.Is(err, errCredentialChanged)
 }
 
 type ClientConfig struct {
@@ -89,6 +155,8 @@ func credentialTarget(info *protocol.OAuthInfo) protocol.OAuthInfo {
 }
 
 type Client struct {
+	origin      string
+	httpClient  *http.Client
 	hookSent    map[string]time.Time
 	machine     *clientcredentials.Config
 	assertion   func(context.Context) (string, error)
@@ -98,7 +166,6 @@ type Client struct {
 	mu        sync.Mutex
 	state     authState
 	statePath string
-	client    *apiClient
 	info      protocol.Info
 }
 
@@ -107,37 +174,38 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := fmt.Fprintf(manager.output, "Running against %s\n", manager.client.baseURL); err != nil {
-		return nil, err
+	return manager, manager.connect(ctx)
+}
+
+func (m *Client) connect(ctx context.Context) error {
+	if _, err := fmt.Fprintf(m.output, "Running against %s\n", m.origin); err != nil {
+		return err
 	}
-	manager.info, err = manager.client.Info(ctx)
-	if err != nil {
-		return nil, err
+	var err error
+	if m.info, err = m.fetchInfo(ctx); err != nil {
+		return err
 	}
-	manager.client.installationUID = manager.info.Installation.UID
-	if manager.machine != nil && manager.assertion == nil && manager.info.OAuth == nil {
-		return nil, errors.New("service-account authentication requires an identity-enabled installation")
+	if m.machine != nil && m.assertion == nil && m.info.OAuth == nil {
+		return errors.New("service-account authentication requires an identity-enabled installation")
 	}
-	return manager, nil
+	return nil
 }
 
 func newLocalAuthManager(config ClientConfig) (*Client, error) {
 	env := commandenv.Environ(config.Env)
 	manager := &Client{
-		state:  authState{Access: map[string]*oauth2.Token{}},
-		output: cmp.Or(config.Output, io.Discard), interactive: config.Interactive, hookSent: map[string]time.Time{},
+		state: authState{Access: map[string]*oauth2.Token{}}, output: cmp.Or(config.Output, io.Discard),
+		interactive: config.Interactive, hookSent: map[string]time.Time{},
 	}
 	if slices.ContainsFunc(env, func(entry string) bool {
 		key, _, _ := strings.Cut(entry, "=")
-		return slices.Contains([]string{"HOLON_CLIENT_ID", "HOLON_CLIENT_SECRET"}, key)
+		return key == "HOLON_CLIENT_ID" || key == "HOLON_CLIENT_SECRET"
 	}) {
 		id, secret := commandenv.Value(env, "HOLON_CLIENT_ID"), commandenv.Value(env, "HOLON_CLIENT_SECRET")
 		if !validToken(id) || !validToken(secret) {
 			return nil, errors.New("service-account authentication requires HOLON_CLIENT_ID and HOLON_CLIENT_SECRET together")
 		}
-		manager.machine = &clientcredentials.Config{
-			ClientID: id, ClientSecret: secret, AuthStyle: oauth2.AuthStyleInHeader,
-		}
+		manager.machine = &clientcredentials.Config{ClientID: id, ClientSecret: secret, AuthStyle: oauth2.AuthStyleInHeader}
 	} else if token := commandenv.Value(env, "HOLON_ID_TOKEN"); token != "" {
 		manager.assertion = func(context.Context) (string, error) { return token, nil }
 	} else if request := commandenv.Value(env, "ACTIONS_ID_TOKEN_REQUEST_URL"); request != "" {
@@ -155,8 +223,8 @@ func newLocalAuthManager(config ClientConfig) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	manager.client = newAPIClient(origin, config.HTTPClient)
-	manager.statePath = filepath.Join(dir, "remotes", digest.FromBytes([]byte(manager.client.baseURL)).Encoded()+".tokens.json")
+	manager.origin, manager.httpClient = origin, noRedirectClient(config.HTTPClient)
+	manager.statePath = filepath.Join(dir, "remotes", digest.FromString(origin).Encoded()+".tokens.json")
 	return manager, nil
 }
 
@@ -165,7 +233,7 @@ func (m *Client) loginInteractive(ctx context.Context) error {
 		return errors.New("service-account credentials are supplied by the environment")
 	}
 	if m.info.OAuth == nil {
-		_, err := fmt.Fprintln(m.output, "Connected to "+m.client.baseURL+" (authentication disabled)")
+		_, err := fmt.Fprintln(m.output, "Connected to "+m.origin+" (authentication disabled)")
 		return err
 	}
 	before, _ := m.readState()
@@ -186,14 +254,22 @@ func (m *Client) loginInteractive(ctx context.Context) error {
 	})
 }
 
+// cachedToken returns a still-fresh cached token for audience.
+// A response may omit expires_in per [RFC 6749 §5.1]. Its zero Expiry fails this check, so the token is renewed.
+//
+// [RFC 6749 §5.1]: https://www.rfc-editor.org/rfc/rfc6749.html#section-5.1
+func (m *Client) cachedToken(audience string) *oauth2.Token {
+	if cached := m.state.Access[audience]; cached != nil && time.Until(cached.Expiry) > accessSafety {
+		return cached
+	}
+	return nil
+}
+
 func (m *Client) token(ctx context.Context, audience string) (*oauth2.Token, error) {
 	if err := m.loadCredentials(); err != nil {
 		return nil, err
 	}
-	// A response may omit expires_in per [RFC 6749 §5.1]. Its zero Expiry fails this check, so the token is renewed.
-	//
-	// [RFC 6749 §5.1]: https://www.rfc-editor.org/rfc/rfc6749.html#section-5.1
-	if cached := m.state.Access[audience]; cached != nil && time.Until(cached.Expiry) > accessSafety {
+	if cached := m.cachedToken(audience); cached != nil {
 		return cached, nil
 	}
 	config, _, err := m.discover(ctx, *m.info.OAuth)
@@ -221,7 +297,7 @@ func (m *Client) readState() (authState, error) {
 	if state.Version == "" || len(state.Version) > maxInfoField {
 		return authState{}, errCredentialUnavailable
 	}
-	if err := validateInfo(protocol.Info{OAuth: &state.OAuth}); err != nil {
+	if validateInfo(protocol.Info{OAuth: &state.OAuth}) != nil {
 		return authState{}, errReauthenticationRequired
 	}
 	return state, nil
@@ -278,7 +354,12 @@ func (m *Client) logout(ctx context.Context) error {
 	}
 	return m.withLock(ctx, func() error {
 		revokeErr := m.revokeRefreshTokens(ctx)
-		if err := removeCredentialFile(m.statePath); err != nil {
+		if err := withRoot(m.statePath, false, func(root *os.Root, name string) error {
+			if err := root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return errCredentialUnavailable
+			}
+			return nil
+		}); err != nil {
 			return errors.Join(err, revokeErr)
 		}
 		if revokeErr != nil {
@@ -345,15 +426,13 @@ func (m *Client) discover(ctx context.Context, oauth protocol.OAuthInfo) (*oauth
 		return nil, "", errMalformedResponse
 	}
 	return &oauth2.Config{
-		ClientID: oauth.CLIClientID,
-		Scopes:   []string{"openid", "offline_access"},
+		ClientID: oauth.CLIClientID, Scopes: []string{"openid", "offline_access"},
 		Endpoint: oauth2.Endpoint{TokenURL: metadata.Token, DeviceAuthURL: metadata.Device, AuthStyle: oauth2.AuthStyleInParams},
 	}, metadata.Revocation, nil
 }
 
-// identityRequest sends request to the identity provider and reads at most maxDiscoveryBytes of the response.
 func (m *Client) identityRequest(request *http.Request) (int, []byte, error) {
-	client := *m.client.client
+	client := *m.httpClient
 	client.Timeout = discoveryTimeout
 	response, err := client.Do(request)
 	if err != nil {
@@ -365,7 +444,7 @@ func (m *Client) identityRequest(request *http.Request) (int, []byte, error) {
 }
 
 func (m *Client) oauthContext(ctx context.Context) context.Context {
-	client := *m.client.client
+	client := *m.httpClient
 	client.Timeout = defaultHTTPTimeout
 	return context.WithValue(ctx, oauth2.HTTPClient, &client)
 }
@@ -379,22 +458,19 @@ func validOAuthToken(token *oauth2.Token) bool {
 		(token.RefreshToken == "" || validToken(token.RefreshToken))
 }
 
+var oauthErrorCodes = map[string]error{"access_denied": errDeviceDenied, "expired_token": errDeviceExpired, "invalid_grant": errReauthenticationRequired}
+
 func oauthFailure(ctx context.Context, err error) error {
-	if contextErr := ctx.Err(); contextErr != nil {
-		return contextErr
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return errDeviceExpired
 	}
 	if failure, ok := errors.AsType[*oauth2.RetrieveError](err); ok {
 		_ = failure.Response.Body.Close()
-		switch failure.ErrorCode {
-		case "access_denied":
-			return errDeviceDenied
-		case "expired_token":
-			return errDeviceExpired
-		case "invalid_grant":
-			return errReauthenticationRequired
+		if mapped := oauthErrorCodes[failure.ErrorCode]; mapped != nil {
+			return mapped
 		}
 		if failure.Response.StatusCode == http.StatusUnauthorized {
 			return errReauthenticationRequired
@@ -404,11 +480,13 @@ func oauthFailure(ctx context.Context, err error) error {
 	return errOAuthFailed
 }
 
+func validText(value string, limit int, minRune rune) bool {
+	return value != "" && len(value) <= limit && utf8.ValidString(value) &&
+		!strings.ContainsFunc(value, func(r rune) bool { return r < minRune || r == 0x7f })
+}
+
 func validToken(value string) bool {
-	if value == "" || len(value) > maxOAuthToken || strings.TrimSpace(value) != value {
-		return false
-	}
-	return !strings.ContainsFunc(value, func(r rune) bool { return r < 0x21 || r == 0x7f })
+	return validText(value, maxOAuthToken, 0x21) && strings.TrimSpace(value) == value
 }
 
 func (m *Client) withLock(ctx context.Context, fn func() error) error {
@@ -417,7 +495,7 @@ func (m *Client) withLock(ctx context.Context, fn func() error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(m.statePath), privateDirPerm); err != nil {
+	if os.MkdirAll(filepath.Dir(m.statePath), privateDirPerm) != nil {
 		return errCredentialUnavailable
 	}
 	lock := flock.New(m.statePath+".lock", flock.SetPermissions(privateFilePerm))
@@ -429,23 +507,28 @@ func (m *Client) withLock(ctx context.Context, fn func() error) error {
 }
 
 func readPrivateFile(path string) ([]byte, error) {
-	info, err := os.Lstat(path)
-	if errors.Is(err, fs.ErrNotExist) {
+	if info, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
 		return nil, errNotAuthenticated
-	}
-	if err != nil || !info.Mode().IsRegular() || info.Size() > maxStateBytes {
+	} else if err != nil || !info.Mode().IsRegular() || info.Size() > maxStateBytes {
 		return nil, errCredentialUnavailable
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, errCredentialUnavailable
+	if data, err := os.ReadFile(path); err == nil {
+		return data, nil
 	}
-	return data, nil
+	return nil, errCredentialUnavailable
 }
 
 func writePrivateFile(path string, data []byte) error {
+	return withRoot(path, true, func(root *os.Root, name string) error { return writeAtomicFile(root, name, data) })
+}
+
+func withRoot(path string, create bool, fn func(*os.Root, string) error) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, privateDirPerm); err != nil {
+	if create {
+		if os.MkdirAll(dir, privateDirPerm) != nil {
+			return errCredentialUnavailable
+		}
+	} else if info, err := os.Lstat(dir); err != nil || !info.IsDir() || info.Mode().Perm() != privateDirPerm {
 		return errCredentialUnavailable
 	}
 	root, err := os.OpenRoot(dir)
@@ -453,7 +536,56 @@ func writePrivateFile(path string, data []byte) error {
 		return errCredentialUnavailable
 	}
 	defer func() { _ = root.Close() }()
-	return writeAtomicFile(root, filepath.Base(path), data)
+	return fn(root, filepath.Base(path))
+}
+
+func readCredentialFile(path string) ([]byte, error) {
+	var data []byte
+	return data, withRoot(path, false, func(root *os.Root, name string) error {
+		info, err := root.Lstat(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			return errNotAuthenticated
+		}
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != privateFilePerm {
+			return errCredentialUnavailable
+		}
+		file, err := root.Open(name)
+		if err != nil {
+			return errCredentialUnavailable
+		}
+		defer func() { _ = file.Close() }()
+		opened, err := file.Stat()
+		if err != nil || !os.SameFile(info, opened) || opened.Mode().Perm() != privateFilePerm {
+			return errCredentialUnavailable
+		}
+		if data, err = clientutil.ReadLimited(file, maxCredentialBytes); err != nil {
+			return errCredentialUnavailable
+		}
+		return nil
+	})
+}
+
+func (m *Client) writeState(state authState) error {
+	data, _ := json.Marshal(state)
+	if len(data) > maxCredentialBytes {
+		return errCredentialUnavailable
+	}
+	return withRoot(m.statePath, false, func(root *os.Root, name string) error { return writeAtomicFile(root, name, data) })
+}
+
+func writeAtomicFile(root *os.Root, target string, data []byte) error {
+	name := ".auth-" + rand.Text()
+	file, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, privateFilePerm)
+	if err != nil {
+		return errCredentialUnavailable
+	}
+	defer func() { _ = root.Remove(name) }()
+	defer func() { _ = file.Close() }()
+	_, writeErr := file.Write(data)
+	if errors.Join(writeErr, file.Sync(), file.Close()) != nil || root.Rename(name, target) != nil {
+		return errCredentialUnavailable
+	}
+	return nil
 }
 
 func (m *Client) deviceToken(ctx context.Context) (string, error) {
@@ -468,9 +600,7 @@ func (m *Client) deviceToken(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("device authorization: %w", oauthFailure(ctx, err))
 	}
-	validUserCode := device.UserCode != "" && len(device.UserCode) <= 512 &&
-		!strings.ContainsFunc(device.UserCode, func(r rune) bool { return r < 0x20 || r == 0x7f })
-	if !httpsURL(device.VerificationURI) || !validUserCode || !validToken(device.DeviceCode) ||
+	if !httpsURL(device.VerificationURI) || !validText(device.UserCode, 512, 0x20) || !validToken(device.DeviceCode) ||
 		device.Interval < 0 || device.Interval > maxPollIntervalSeconds {
 		return "", errMalformedResponse
 	}
@@ -487,11 +617,11 @@ func (m *Client) deviceToken(ctx context.Context) (string, error) {
 	return tokens.RefreshToken, nil
 }
 
-func (m *Client) controlToken(ctx context.Context) (string, error) {
+func (m *Client) bearerToken(ctx context.Context, audience string) (string, error) {
 	if m.info.OAuth == nil {
 		return "", nil
 	}
-	token, err := m.resourceToken(ctx, m.info.OAuth.AdminAudience)
+	token, err := m.resourceToken(ctx, cmp.Or(audience, m.info.OAuth.AdminAudience))
 	if err != nil {
 		return "", err
 	}
@@ -504,10 +634,7 @@ func (m *Client) resourceToken(ctx context.Context, audience string) (*oauth2.To
 	}
 	var result *oauth2.Token
 	token := func() error {
-		return m.withLock(ctx, func() (err error) {
-			result, err = m.token(ctx, audience)
-			return err
-		})
+		return m.withLock(ctx, func() (err error) { result, err = m.token(ctx, audience); return err })
 	}
 	err := token()
 	if signedOut(err) && m.interactive {
@@ -517,7 +644,7 @@ func (m *Client) resourceToken(ctx context.Context, audience string) (*oauth2.To
 		err = token()
 	}
 	if signedOut(err) {
-		return nil, fmt.Errorf("%w; run holon login %s", err, m.client.baseURL)
+		return nil, fmt.Errorf("%w; run holon login %s", err, m.origin)
 	}
 	return result, err
 }
@@ -525,10 +652,7 @@ func (m *Client) resourceToken(ctx context.Context, audience string) (*oauth2.To
 func (m *Client) machineToken(ctx context.Context, audience string) (*oauth2.Token, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	// A response may omit expires_in per [RFC 6749 §5.1]. Its zero Expiry fails this check, so the token is renewed.
-	//
-	// [RFC 6749 §5.1]: https://www.rfc-editor.org/rfc/rfc6749.html#section-5.1
-	if cached := m.state.Access[audience]; cached != nil && time.Until(cached.Expiry) > accessSafety {
+	if cached := m.cachedToken(audience); cached != nil {
 		return cached, nil
 	}
 	config, _, err := m.discover(ctx, *m.info.OAuth)
@@ -536,8 +660,7 @@ func (m *Client) machineToken(ctx context.Context, audience string) (*oauth2.Tok
 		return nil, err
 	}
 	credentials := *m.machine
-	credentials.TokenURL = config.Endpoint.TokenURL
-	credentials.EndpointParams = url.Values{"resource": {audience}}
+	credentials.TokenURL, credentials.EndpointParams = config.Endpoint.TokenURL, url.Values{"resource": {audience}}
 	var assertion string
 	if m.assertion != nil {
 		if assertion, err = m.assertion(ctx); err != nil {
@@ -550,14 +673,10 @@ func (m *Client) machineToken(ctx context.Context, audience string) (*oauth2.Tok
 	if failure, ok := errors.AsType[*oauth2.RetrieveError](err); ok && failure.ErrorCode == "invalid_client" && m.assertion != nil {
 		var claims struct{ Iss, Sub string }
 		_ = runtimecontract.DecodeContextClaims(assertion, &claims)
-		host := strings.TrimPrefix(m.client.baseURL, protocol.HTTPSPrefix)
-		next := "the installation's administrator must trust it"
-		if trust := m.info.OAuth.TrustURL; httpsURL(trust) {
-			link, _ := url.Parse(trust)
+		host, next := strings.TrimPrefix(m.origin, protocol.HTTPSPrefix), "the installation's administrator must trust it"
+		if link, ok := parseHTTPSURL(m.info.OAuth.TrustURL); ok {
 			query := link.Query()
-			query.Set("connect", host)
-			query.Set("issuer", claims.Iss)
-			query.Set("subject", claims.Sub)
+			maps.Copy(query, url.Values{"connect": {host}, "issuer": {claims.Iss}, "subject": {claims.Sub}})
 			link.RawQuery = query.Encode()
 			next = "connect it at " + link.String()
 		}
@@ -587,16 +706,8 @@ func (m *Client) githubAssertion(ctx context.Context, requestURL, runner string)
 	return issued.Value, nil
 }
 
-func (m *Client) Call(ctx context.Context, host protocol.Host, tool string, input, output any) error {
-	token, err := m.controlToken(ctx)
-	if err != nil {
-		return err
-	}
-	return m.client.Call(ctx, host, token, tool, input, output)
-}
-
 func (config ClientConfig) AppToken(ctx context.Context, resource string) (string, error) {
-	local, err := newLocalAuthManager(config)
+	manager, err := newLocalAuthManager(config)
 	if err != nil {
 		return "", err
 	}
@@ -604,16 +715,11 @@ func (config ClientConfig) AppToken(ctx context.Context, resource string) (strin
 	if err != nil {
 		return "", err
 	}
-	if _, _, ok := protocol.ParseSessionAudience(local.client.baseURL, endpoint.Scheme+"://"+endpoint.Host); !ok {
+	if _, _, ok := protocol.ParseSessionAudience(manager.origin, endpoint.Scheme+"://"+endpoint.Host); !ok {
 		return "", nil
 	}
-	manager, err := NewClient(ctx, config)
-	if err != nil || manager.info.OAuth == nil {
+	if err := manager.connect(ctx); err != nil {
 		return "", err
 	}
-	token, err := manager.resourceToken(ctx, resource)
-	if err != nil {
-		return "", err
-	}
-	return token.AccessToken, nil
+	return manager.bearerToken(ctx, resource)
 }

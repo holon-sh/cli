@@ -1,6 +1,7 @@
 package installation
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -22,10 +23,18 @@ import (
 
 	"golang.org/x/oauth2"
 
+	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/installation/installationtest"
 	"github.com/holon-sh/protocol"
 )
+
+func assertSavedOrigin(t *testing.T, dir, want string) {
+	t.Helper()
+	if got := testfiles.Read(t, dir, "config.json"); got != fmt.Sprintf(`{"origin":%q}`, want) {
+		t.Fatalf("saved client configuration = %s, want %q", got, want)
+	}
+}
 
 func newAuthTestServer(t *testing.T, tokenHandler http.HandlerFunc) *httptest.Server {
 	t.Helper()
@@ -83,9 +92,7 @@ func TestLogin(t *testing.T) {
 			config := commandConfig{Auth: ClientConfig{ConfigDir: t.TempDir(), HTTPClient: installationtest.OriginClient(server)}}
 			var output, progress strings.Builder
 			for _, args := range [][]string{{"login", server.URL}, {"login"}, {"config", "delete", "chat", "REGION", "--env", "prod"}} {
-				if err := executeCommand(t.Context(), args, &output, &progress, config); err != nil {
-					t.Fatal(err)
-				}
+				must(t, executeCommand(t.Context(), args, &output, &progress, config))
 			}
 			if tc.bearer != "" && !strings.Contains(progress.String(), "ABCD-EFGH") {
 				t.Fatalf("device instructions: %q", progress.String())
@@ -137,9 +144,7 @@ func TestTerminalSignIn(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	server := newAuthTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.FormValue("refresh_token") == "revoked" {
-			w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
-			w.WriteHeader(http.StatusBadRequest)
-			installationtest.WriteJSON(w, map[string]string{"error": "invalid_grant"})
+			writeStatusJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
 			return
 		}
 		once.Do(func() { close(entered) })
@@ -155,19 +160,17 @@ func TestTerminalSignIn(t *testing.T) {
 	expired := atTerminal()
 	seedAdminCredentials(t, expired, oauth2.Token{AccessToken: "expired", RefreshToken: "revoked", TokenType: "Bearer", Expiry: time.Unix(1, 0)})
 	done := make(chan error, 1)
-	go func() { _, err := expired.controlToken(t.Context()); done <- err }()
+	go func() { _, err := expired.bearerToken(t.Context(), ""); done <- err }()
 	<-entered
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	logout := commandConfig{Auth: ClientConfig{Origin: server.URL, ConfigDir: dir, HTTPClient: installationtest.OriginClient(server)}}
-	if err := executeCommand(ctx, []string{"logout"}, nil, nil, logout); err != nil {
-		t.Fatalf("logout while another command signs in: %v", err)
-	}
+	must(t, executeCommand(ctx, []string{"logout"}, nil, nil, logout))
 	close(release)
 	if err := <-done; !errors.Is(err, errCredentialChanged) {
 		t.Fatalf("sign-in after logout: %v, want %v", err, errCredentialChanged)
 	}
-	if token, err := atTerminal().controlToken(t.Context()); err != nil || token != "access-secret" {
+	if token, err := atTerminal().bearerToken(t.Context(), ""); err != nil || token != "access-secret" {
 		t.Fatalf("signed-out terminal command token=%q error=%v", token, err)
 	}
 }
@@ -201,9 +204,7 @@ func TestDeviceLoginFailures(t *testing.T) {
 				defer cancel()
 				mux := http.NewServeMux()
 				fail := func(w http.ResponseWriter, _ *http.Request) {
-					w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
-					w.WriteHeader(http.StatusBadRequest)
-					installationtest.WriteJSON(w, map[string]string{"error": test.code, "error_description": "refresh-secret"})
+					writeStatusJSON(w, http.StatusBadRequest, map[string]string{"error": test.code, "error_description": "refresh-secret"})
 					if test.cancel {
 						cancel()
 					}
@@ -220,16 +221,11 @@ func TestDeviceLoginFailures(t *testing.T) {
 					}
 					return response.Result(), nil
 				})
-				path := t.TempDir()
-				previous := `{"oauth":null,"version":"previous"}`
+				path, previous := t.TempDir(), `{"oauth":null,"version":"previous"}`
 				config := ClientConfig{Origin: "https://identity.example", ConfigDir: path, HTTPClient: client}
 				manager, err := newLocalAuthManager(config)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := writePrivateFile(manager.statePath, []byte(previous)); err != nil {
-					t.Fatal(err)
-				}
+				must(t, err)
+				must(t, writePrivateFile(manager.statePath, []byte(previous)))
 				testfiles.Write(t, path, map[string]string{"config.json": `{"origin":"https://previous.example"}`})
 				err = executeCommand(ctx, []string{"login", "https://identity.example"}, nil, nil, commandConfig{Auth: config})
 				if !errors.Is(err, test.want) || strings.Contains(err.Error(), "refresh-secret") {
@@ -246,12 +242,8 @@ func TestDeviceLoginFailures(t *testing.T) {
 
 func newManager(t *testing.T, server *httptest.Server, path string) *Client {
 	t.Helper()
-	manager, err := NewClient(t.Context(), ClientConfig{
-		Origin: server.URL, ConfigDir: path, HTTPClient: server.Client(),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	manager, err := NewClient(t.Context(), ClientConfig{Origin: server.URL, ConfigDir: path, HTTPClient: server.Client()})
+	must(t, err)
 	return manager
 }
 
@@ -305,9 +297,7 @@ func TestMachineCredentials(t *testing.T) {
 				if id, secret, _ := r.BasicAuth(); id != "ci-deployer" || secret != "ci-secret" || r.PostFormValue("client_assertion") != "" || r.PostFormValue("scope") != "" {
 					t.Error("incorrect machine token request")
 				}
-				w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
-				w.WriteHeader(scenario.status)
-				_, _ = io.WriteString(w, scenario.body)
+				writeStatusJSON(w, scenario.status, scenario.body)
 			})
 			installationtest.NewControlFixtures(t, server.Config.Handler.(*http.ServeMux)).Handle([]string{protocol.ToolDeleteValue}, nil, func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get(protocol.HeaderAuthorization) != "Bearer machine-token" {
@@ -327,29 +317,20 @@ func TestMachineCredentials(t *testing.T) {
 			}
 		})
 	}
-	for _, env := range [][]string{
-		{"HOLON_CLIENT_ID=ci-deployer"},
-		{"HOLON_CLIENT_ID=", "HOLON_CLIENT_SECRET="},
-	} {
+	for _, env := range [][]string{{"HOLON_CLIENT_ID=ci-deployer"}, {"HOLON_CLIENT_ID=", "HOLON_CLIENT_SECRET="}} {
 		config := commandConfig{Auth: ClientConfig{Env: env, Origin: "https://unused.example", ConfigDir: t.TempDir()}}
-		if err := executeCommand(t.Context(), []string{"config", "delete", "chat", "REGION", "--env", "prod"}, nil, nil, config); err == nil ||
-			!strings.Contains(err.Error(), "requires HOLON_CLIENT_ID and HOLON_CLIENT_SECRET together") {
-			t.Fatalf("incomplete credentials fell back: %v", err)
-		}
+		assertErr(t, executeCommand(t.Context(), []string{"config", "delete", "chat", "REGION", "--env", "prod"}, nil, nil, config), "requires HOLON_CLIENT_ID and HOLON_CLIENT_SECRET together")
 	}
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		installationtest.WriteJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: "https://" + r.Host, UID: "test-installation"}})
 	}))
 	defer server.Close()
-	if err := executeCommand(t.Context(), []string{"config", "delete", "chat", "REGION", "--env", "prod"}, nil, nil, machineTestConfig(t, server)); err == nil ||
-		!strings.Contains(err.Error(), "requires an identity-enabled installation") {
-		t.Fatalf("machine authentication on anonymous installation: %v", err)
-	}
+	assertErr(t, executeCommand(t.Context(), []string{"config", "delete", "chat", "REGION", "--env", "prod"}, nil, nil, machineTestConfig(t, server)), "requires an identity-enabled installation")
 	github := machineTestConfig(t, server).Auth
 	github.Env = append(github.Env[:1], "ACTIONS_ID_TOKEN_REQUEST_URL=https://github.example/token?v=1")
 	if manager, err := NewClient(t.Context(), github); err != nil {
 		t.Fatalf("GitHub Actions token on anonymous installation: %v", err)
-	} else if token, err := manager.controlToken(t.Context()); token != "" || err != nil {
+	} else if token, err := manager.bearerToken(t.Context(), ""); token != "" || err != nil {
 		t.Fatalf("anonymous installation token = %q, %v", token, err)
 	}
 	if err := executeCommand(t.Context(), []string{"logout"}, nil, nil, machineTestConfig(t, server)); err == nil {
@@ -373,9 +354,7 @@ func TestGitHubActionsSignIn(t *testing.T) {
 			installationtest.WriteJSON(w, map[string]any{"access_token": "token-for-" + r.PostFormValue("resource"), "token_type": "Bearer", "expires_in": 300})
 			return
 		}
-		w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
-		w.WriteHeader(status)
-		_, _ = io.WriteString(w, refusal)
+		writeStatusJSON(w, status, refusal)
 	})
 	server.Config.Handler.(*http.ServeMux).HandleFunc("/token-request", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get(protocol.HeaderAuthorization) != "Bearer runner-secret" || r.URL.Query().Get("audience") != "https://identity.example/realm" {
@@ -388,9 +367,7 @@ func TestGitHubActionsSignIn(t *testing.T) {
 	config := machineTestConfig(t, server).Auth
 	config.Env = append(config.Env[:1], "ACTIONS_ID_TOKEN_REQUEST_URL=https://github.example/token-request?api-version=2.0", "ACTIONS_ID_TOKEN_REQUEST_TOKEN=runner-secret")
 	manager, err := NewClient(t.Context(), config)
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	admin := installationtest.AdminAudience(server.URL)
 	for _, audience := range []string{admin, admin, admin + "/other"} {
 		if token, err := manager.resourceToken(t.Context(), audience); err != nil || token.AccessToken != "token-for-"+audience {
@@ -422,9 +399,7 @@ func TestRefusedCITokenSaysWhereToTrustIt(t *testing.T) {
 			"subject project:acme/website:main from https://ci.example; connect it at https://trust.example/connect/?connect=HOST&issuer=https%3A%2F%2Fci.example&subject=project%3Aacme%2Fwebsite%3Amain"},
 	} {
 		server := installationtest.TrustingMachineAuthServer(t, tc.trust, func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = io.WriteString(w, `{"error":"invalid_client"}`)
+			writeStatusJSON(w, http.StatusUnauthorized, `{"error":"invalid_client"}`)
 		})
 		server.Config.Handler.(*http.ServeMux).HandleFunc("/token-request", func(w http.ResponseWriter, _ *http.Request) {
 			installationtest.WriteJSON(w, map[string]string{"value": oidcToken("https://token.actions.githubusercontent.com", "repo:acme/website:pull_request")})
@@ -432,10 +407,8 @@ func TestRefusedCITokenSaysWhereToTrustIt(t *testing.T) {
 		config := machineTestConfig(t, server).Auth
 		config.Env = append(config.Env[:1], "ACTIONS_ID_TOKEN_REQUEST_URL=https://github.example/token-request?api-version=2.0", "ACTIONS_ID_TOKEN_REQUEST_TOKEN=runner-secret", "HOLON_ID_TOKEN="+tc.token)
 		manager, err := NewClient(t.Context(), config)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, err = manager.controlToken(t.Context())
+		must(t, err)
+		_, err = manager.bearerToken(t.Context(), "")
 		want := strings.ReplaceAll(tc.next, "HOST", url.QueryEscape(strings.TrimPrefix(server.URL, "https://")))
 		if err == nil || !strings.HasSuffix(err.Error(), want) || strings.Contains(err.Error(), "c2ln") || strings.Contains(err.Error(), "runner-secret") {
 			t.Errorf("trust page %q, HOLON_ID_TOKEN %q: %v", tc.trust, tc.token, err)
@@ -470,7 +443,7 @@ func TestConcurrentAuthentication(t *testing.T) {
 	})
 	tokens := make(chan error, 2)
 	refresh := func(manager *Client) {
-		token, err := manager.controlToken(ctx)
+		token, err := manager.bearerToken(ctx, "")
 		if err == nil && token != "shared-access" {
 			err = fmt.Errorf("unexpected token %q", token)
 		}
@@ -484,21 +457,17 @@ func TestConcurrentAuthentication(t *testing.T) {
 	}
 	waiting, stop := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer stop()
-	if _, err := newManager(t, server, dir).controlToken(waiting); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := newManager(t, server, dir).bearerToken(waiting, ""); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("command waiting for the refresh: %v, want %v", err, context.DeadlineExceeded)
 	}
 	go refresh(newManager(t, server, dir))
 	other := newAuthTestServer(t, func(w http.ResponseWriter, _ *http.Request) {
 		installationtest.WriteJSON(w, map[string]any{"access_token": "other-access", "token_type": "Bearer", "refresh_token": "other-refresh", "expires_in": 3600})
 	})
-	if err := newManager(t, other, dir).loginInteractive(ctx); err != nil {
-		t.Fatalf("another remote's authentication was blocked: %v", err)
-	}
+	must(t, newManager(t, other, dir).loginInteractive(ctx))
 	close(release)
 	for range 2 {
-		if err := <-tokens; err != nil {
-			t.Fatal(err)
-		}
+		must(t, <-tokens)
 	}
 	if authorizations.Load() != 1 {
 		t.Fatalf("concurrent clients exchanged credentials %d times", authorizations.Load())
@@ -513,7 +482,244 @@ func seedAdminCredentials(t *testing.T, manager *Client, token oauth2.Token) {
 		OAuth: credentialTarget(manager.info.OAuth), Version: "test", Refresh: refresh,
 		Access: map[string]*oauth2.Token{manager.info.OAuth.AdminAudience: &token},
 	}
-	if err := manager.withLock(t.Context(), func() error { return manager.writeState(manager.state) }); err != nil {
-		t.Fatal(err)
+	must(t, manager.withLock(t.Context(), func() error { return manager.writeState(manager.state) }))
+}
+
+func TestRefusedCredentialFiles(t *testing.T) {
+	t.Parallel()
+	for kind, want := range map[string]error{
+		"file permissions": errCredentialUnavailable, "directory permissions": errCredentialUnavailable,
+		"symlink": errCredentialUnavailable, "oversized": errCredentialUnavailable, "another issuer": errEndpointChanged,
+	} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			manager := newManager(t, newAuthTestServer(t, nil), t.TempDir())
+			seedAdminCredentials(t, manager, oauth2.Token{AccessToken: "private-access", RefreshToken: "private-refresh", TokenType: "Bearer", Expiry: time.Now().Add(time.Hour)})
+			path := manager.statePath
+			var err error
+			switch kind {
+			case "file permissions":
+				err = os.Chmod(path, 0o644)
+			case "directory permissions":
+				err = os.Chmod(filepath.Dir(path), 0o755)
+			case "symlink":
+				target := filepath.Join(t.TempDir(), "outside")
+				err = errors.Join(os.Rename(path, target), os.Symlink(target, path))
+			case "oversized":
+				err = os.WriteFile(path, []byte(strings.Repeat("x", maxCredentialBytes+1)), 0o600)
+			case "another issuer":
+				manager.state.OAuth.Issuer = "https://other.example/"
+				err = manager.writeState(manager.state)
+			}
+			must(t, err)
+			if _, err := manager.bearerToken(t.Context(), ""); !errors.Is(err, want) {
+				t.Fatalf("refused credentials: %v, want %v", err, want)
+			}
+		})
+	}
+}
+
+func TestAppTokenIsForTheEndpoint(t *testing.T) {
+	t.Parallel()
+	var refreshes []string
+	server := newAuthTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		refreshes = append(refreshes, r.FormValue("refresh_token")+"|"+r.FormValue("resource"))
+		installationtest.WriteJSON(w, map[string]any{
+			"token_type": "Bearer", "access_token": r.FormValue("resource") + strings.Repeat("=", 4<<10),
+			"refresh_token": fmt.Sprintf("refresh-%d", len(refreshes)), "expires_in": 3600,
+		})
+	})
+	dir := t.TempDir()
+	config := ClientConfig{Origin: server.URL, ConfigDir: dir, HTTPClient: server.Client()}
+	session, err := protocol.SessionAudience(server.URL, protocol.ModeDevelopment, "calm-fox-42")
+	must(t, err)
+	seedAdminCredentials(t, newManager(t, server, dir), oauth2.Token{AccessToken: "control", RefreshToken: "refresh-0", TokenType: "Bearer", Expiry: time.Now().Add(time.Hour)})
+	endpoints := []string{"https://example.com/mcp/app", server.URL + "/mcp/app", session + "/mcp", session + "/mcp"}
+	for i := range 20 {
+		endpoints = append(endpoints, fmt.Sprintf("%s/mcp/app-%d", session, i))
+	}
+	for i, endpoint := range endpoints {
+		want := endpoint
+		if i == 0 {
+			want = ""
+		}
+		if token, err := config.AppToken(t.Context(), endpoint); strings.TrimRight(token, "=") != want || err != nil {
+			t.Fatalf("%s: token=%.40q error=%v", endpoint, token, err)
+		}
+	}
+	var want []string
+	for i, endpoint := range slices.Compact(endpoints[1:]) {
+		want = append(want, fmt.Sprintf("refresh-%d|%s", i, endpoint))
+	}
+	if !slices.Equal(refreshes, want) {
+		t.Fatalf("refreshes = %v, want %v", refreshes, want)
+	}
+}
+
+func TestProjectOrigin(t *testing.T) {
+	project := map[string]string{manifestFileName: "origin: project.example\n" + alphaManifest, "other.yaml": "origin: https://other.example/\n" + alphaManifest}
+	configDelete := []string{"config", "delete", "alpha", "REGION"}
+	session, _ := protocol.SessionAudience("https://project.example", protocol.ModeDevelopment, "s1")
+	for _, tc := range []struct {
+		name, host, err, resource string
+		files                     map[string]string
+		args, env                 []string
+	}{
+		{name: "holon.yaml before the saved selection", files: project, args: configDelete, host: "project.example"},
+		{name: "the file named by --file", files: project, args: []string{"deploy", "--file", "other.yaml"}, host: "other.example"},
+		{name: "HOLON_ORIGIN before holon.yaml", files: project, args: configDelete, env: []string{"HOLON_ORIGIN=https://env.example/"}, host: "env.example"},
+		{name: "--origin before HOLON_ORIGIN and holon.yaml", files: project, args: append(configDelete, "--origin", "flag.example"), env: []string{"HOLON_ORIGIN=env.example"}, host: "flag.example"},
+		{name: "holon list and holon call", files: project, resource: session + "/mcp", host: "project.example"},
+		{name: "HOLON_CLIENT_* with only holon.yaml", files: project, args: configDelete, env: []string{"HOLON_CLIENT_ID=ci", "HOLON_CLIENT_SECRET=ci-secret"}, err: "set HOLON_ORIGIN"},
+		{name: "HOLON_ID_TOKEN with only holon.yaml", files: project, args: configDelete, env: []string{"HOLON_ID_TOKEN=e30.e30.c2ln"}, err: "set HOLON_ORIGIN"},
+		{name: "GitHub Actions token with only holon.yaml", files: project, args: configDelete, env: []string{"ACTIONS_ID_TOKEN_REQUEST_URL=https://github.example/token?v=1"}, host: "project.example"},
+		{name: "invalid origin in holon.yaml", files: map[string]string{manifestFileName: "origin: http://project.example\n" + alphaManifest}, args: configDelete, err: `holon.yaml: origin "http://project.example" is invalid`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			testfiles.Write(t, ".", tc.files)
+			var contacted string
+			config := commandConfig{Auth: ClientConfig{
+				Env: tc.env, ConfigDir: t.TempDir(),
+				HTTPClient: installationtest.HTTPClient(func(r *http.Request) (*http.Response, error) {
+					contacted = r.URL.Host
+					return nil, errors.New("unreachable")
+				}),
+			}}
+			testfiles.Write(t, config.Auth.ConfigDir, map[string]string{"config.json": `{"origin":"https://saved.example"}`})
+			var err error
+			if tc.resource != "" {
+				_, err = config.Auth.AppToken(t.Context(), tc.resource)
+			} else {
+				err = executeCommand(t.Context(), tc.args, nil, nil, config)
+			}
+			if contacted != tc.host {
+				t.Fatalf("contacted %q, want %q (err=%v)", contacted, tc.host, err)
+			}
+			if tc.err != "" {
+				assertErr(t, err, tc.err)
+			}
+			assertSavedOrigin(t, config.Auth.ConfigDir, "https://saved.example")
+		})
+	}
+}
+
+func TestInstallationCommandErrorsBeforeNetwork(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, saved, want string
+		args              []string
+	}{
+		{name: "empty flag", args: []string{"config", "delete", "chat", "REGION", "--env", "prod", "--origin="}, saved: `{"origin":"https://saved.example"}`, want: `origin "" is invalid`},
+		{name: "insecure login target", args: []string{"login", "http://acme.example"}, want: `origin "http://acme.example" is invalid: expected HOST[:PORT] or https://HOST[:PORT]`},
+		{name: "invalid saved selection", saved: `{"origin":"acme.example/console"}`, want: `origin "acme.example/console" is invalid`},
+		{name: "malformed saved configuration", saved: `{`, want: "read Holon configuration"},
+		{name: "no selection", want: "no Holon installation selected"},
+		{name: "empty saved selection", saved: `{"origin":""}`, want: "no Holon installation selected"},
+		{name: "conflicting login targets", args: []string{"login", "https://one.example", "--origin", "https://two.example"}, want: "cannot be combined"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			config := commandConfig{Auth: ClientConfig{
+				ConfigDir: t.TempDir(),
+				HTTPClient: installationtest.HTTPClient(func(*http.Request) (*http.Response, error) {
+					t.Error("invalid client configuration contacted a server")
+					return nil, errors.New("unexpected request")
+				}),
+			}}
+			if tc.saved != "" {
+				testfiles.Write(t, config.Auth.ConfigDir, map[string]string{"config.json": tc.saved})
+			}
+			args := tc.args
+			if args == nil {
+				args = []string{"config", "delete", "chat", "REGION", "--env", "prod"}
+			}
+			assertErr(t, executeCommand(t.Context(), args, nil, nil, config), tc.want)
+		})
+	}
+}
+
+func TestAPIClientRequestAndTimeouts(t *testing.T) {
+	t.Parallel()
+	const token = "access-secret"
+	for _, tc := range []struct {
+		name, body, mediaType string
+		status                int
+		stream                bool
+		want                  error
+		httpError             *httpError
+	}{
+		{name: "oversized response", status: http.StatusOK, body: strings.Repeat("x", maxHTTPBody+1), want: clientutil.ErrContentTooLarge},
+		{name: "token redacted", status: http.StatusConflict, body: `{"error":{"code":"conflict","message":"` + token + `"}}`, httpError: &httpError{StatusCode: http.StatusConflict, Code: "conflict"}},
+		{name: "token redacted from output", status: http.StatusBadRequest, body: `{"error":{"code":"invalid_request","message":"npm install: exit status 1"},"output":"` + token + `"}`, httpError: &httpError{StatusCode: http.StatusBadRequest, Code: "invalid_request", Message: "npm install: exit status 1"}},
+		{name: "redirect", status: http.StatusTemporaryRedirect, httpError: &httpError{StatusCode: http.StatusTemporaryRedirect}},
+		{name: "unexpected streamed JSON", status: http.StatusOK, stream: true, mediaType: protocol.MIMEApplicationJSON, body: `{}`, want: errMalformedResponse},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := installationtest.HTTPClient(func(r *http.Request) (*http.Response, error) {
+				if r.Method != http.MethodGet || r.URL.String() != "https://dev.apps.example.test/request" || r.Header.Get(protocol.HeaderAuthorization) != protocol.BearerPrefix+token {
+					t.Errorf("request = %s %s %#v", r.Method, r.URL, r.Header)
+					return nil, errors.New("unexpected request")
+				}
+				response := httptest.NewRecorder()
+				response.Header().Set(protocol.HeaderContentType, tc.mediaType)
+				response.Header().Set("Location", "https://other.example/request")
+				response.WriteHeader(tc.status)
+				_, _ = io.WriteString(response, tc.body)
+				return response.Result(), nil
+			})
+			var body struct{ Content string }
+			var output bytes.Buffer
+			request := apiRequest{Host: protocol.DevHost, Token: token}
+			if tc.stream {
+				request.Stream = &output
+			}
+			err := (&Client{origin: "https://apps.example.test", httpClient: noRedirectClient(transport)}).send(t.Context(), "/request", request, &body)
+			if tc.httpError != nil {
+				if got, ok := errors.AsType[*httpError](err); !ok || *got != *tc.httpError || strings.Contains(err.Error()+got.Output, token) || !strings.Contains(err.Error(), tc.httpError.Message) {
+					t.Fatalf("HTTP error = %v, want %#v", err, tc.httpError)
+				}
+			} else if !errors.Is(err, tc.want) {
+				t.Fatalf("error = %v, want %v", err, tc.want)
+			}
+			if body.Content+output.String() != "" {
+				t.Fatalf("unexpected content")
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name     string
+		stream   bool
+		duration time.Duration
+		want     error
+	}{
+		{"request", false, defaultHTTPTimeout, context.DeadlineExceeded},
+		{"stream", true, 2 * defaultHTTPTimeout, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				transport := installationtest.HTTPClient(func(r *http.Request) (*http.Response, error) {
+					if tc.stream {
+						reader, writer := io.Pipe()
+						context.AfterFunc(r.Context(), func() { _ = writer.CloseWithError(r.Context().Err()) })
+						return &http.Response{StatusCode: http.StatusOK, Body: reader, Header: http.Header{protocol.HeaderContentType: {protocol.MIMETextPlain}}}, nil
+					}
+					<-r.Context().Done()
+					return nil, r.Context().Err()
+				})
+				request := apiRequest{Host: protocol.DevHost}
+				if tc.stream {
+					transport.Timeout, request.Stream = time.Second, io.Discard
+					defer time.AfterFunc(tc.duration, cancel).Stop()
+				}
+				start := time.Now()
+				err := (&Client{origin: "https://api.example", httpClient: noRedirectClient(transport)}).send(ctx, "/me", request, nil)
+				if elapsed := time.Since(start); elapsed != tc.duration || !errors.Is(err, tc.want) {
+					t.Fatalf("request took %v with error %v, want %v and %v", elapsed, err, tc.duration, tc.want)
+				}
+			})
+		})
 	}
 }
