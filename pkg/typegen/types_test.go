@@ -18,15 +18,13 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// check runs holon types check on app.
 func check(t *testing.T, app string) (string, error) {
-	var output bytes.Buffer
+	var out bytes.Buffer
 	c, _ := AppConsumer("app", app)
-	err := Check(t.Context(), *c, Options{Stdout: &output, Stderr: &output})
-	return output.String(), err
+	err := Check(t.Context(), *c, Options{Stdout: &out, Stderr: &out})
+	return out.String(), err
 }
 
-// typeScriptApp checks generated clients against the installed SDK and compiler.
 func typeScriptApp(t *testing.T) string {
 	t.Helper()
 	need(t, "typescript")
@@ -35,25 +33,17 @@ func typeScriptApp(t *testing.T) string {
 	put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","allowImportingTsExtensions":true}}`)
 	put(t, app, ".gitignore", "node_modules\n")
 	modules, err := filepath.Abs("../../tooling/typescript/node_modules")
-	if err == nil {
-		err = os.Symlink(modules, filepath.Join(app, "node_modules"))
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
+	noErr(t, err)
+	noErr(t, os.Symlink(modules, filepath.Join(app, "node_modules")))
 	return app
 }
 
-// pythonApp checks generated clients against the installed SDK and mypy.
 func pythonApp(t *testing.T) string {
 	t.Helper()
 	app := t.TempDir()
 	put(t, app, ".gitignore", ".venv\n")
 	venv, err := filepath.Abs("../../tooling/python/.venv")
-	if err == nil {
-		err = os.Symlink(venv, filepath.Join(app, ".venv"))
-	}
-	if err != nil || exec.CommandContext(t.Context(), pythonEnvironment(app), "-c", "import mypy").Run() != nil {
+	if err != nil || os.Symlink(venv, filepath.Join(app, ".venv")) != nil || exec.CommandContext(t.Context(), pythonEnvironment(app), "-c", "import mypy").Run() != nil {
 		t.Skip("mypy is not installed in tooling/python/.venv")
 	}
 	put(t, app, "pyproject.toml", "[project]\nname = \"caller\"\nversion = \"1\"\ndependencies = [\"holon-sh\"]\n")
@@ -62,13 +52,13 @@ func pythonApp(t *testing.T) string {
 
 func ordersServer(t *testing.T) string {
 	t.Helper()
-	capabilities := &mcp.ServerCapabilities{}
-	capabilities.AddExtension(eventsExtension, nil)
-	server := mcp.NewServer(&mcp.Implementation{Name: "example.com/orders", Version: "1.0.0"}, &mcp.ServerOptions{Capabilities: capabilities})
+	caps := &mcp.ServerCapabilities{}
+	caps.AddExtension(eventsExtension, nil)
+	server := mcp.NewServer(&mcp.Implementation{Name: "example.com/orders", Version: "1.0.0"}, &mcp.ServerOptions{Capabilities: caps})
 	id := json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}`)
 	caller := json.RawMessage(`{"type":"object","properties":{"caller":{"type":"string"}},"required":["caller"]}`)
-	server.AddTool(&mcp.Tool{Name: "get_order", InputSchema: id, OutputSchema: caller}, func(_ context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		return &mcp.CallToolResult{StructuredContent: map[string]string{"caller": request.ClientInfo().Name + "@" + request.ClientInfo().Version}}, nil
+	server.AddTool(&mcp.Tool{Name: "get_order", InputSchema: id, OutputSchema: caller}, func(_ context.Context, r *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{StructuredContent: map[string]string{"caller": r.ClientInfo().Name + "@" + r.ClientInfo().Version}}, nil
 	})
 	server.AddResource(&mcp.Resource{URI: "orders://summary", Name: "summary", Meta: mcp.Meta{"sh.holon/outputSchema": caller}}, func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: "orders://summary", MIMEType: "application/json", Text: `{"caller":"anyone"}`}}}, nil
@@ -105,19 +95,10 @@ func generateShop(t *testing.T, app, orders string, others ...Source) {
 	t.Helper()
 	put(t, app, "pets.yaml", pets)
 	c, err := AppConsumer("shop", app)
-	if err != nil {
-		t.Fatal(err)
-	}
+	noErr(t, err)
 	c.Sources = append(others, Source{Alias: "orders", Server: Endpoint(orders)}, Source{Alias: "pet-shop", Server: OpenAPI(filepath.Join(app, "pets.yaml"))})
-	if err := Generate(t.Context(), []Consumer{*c}, Options{}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func accepts(t *testing.T, app string) {
-	t.Helper()
-	if output, err := check(t, app); err != nil {
-		t.Fatalf("check: %v\n%s", err, output)
+	for range 2 {
+		noErr(t, Generate(t.Context(), []Consumer{*c}, Options{}))
 	}
 }
 
@@ -138,11 +119,11 @@ func rejectsEachLine(t *testing.T, app, file, imports string, uses ...string) {
 
 func runs(t *testing.T, app, orders, want string, command ...string) {
 	t.Helper()
-	program := exec.CommandContext(t.Context(), command[0], command[1:]...)
-	program.Dir, program.Env = app, append(os.Environ(), "ORDERS_MCP_URL="+orders, "PYTHONDONTWRITEBYTECODE=1")
+	cmd := exec.CommandContext(t.Context(), command[0], command[1:]...)
+	cmd.Dir, cmd.Env = app, append(os.Environ(), "ORDERS_MCP_URL="+orders, "PYTHONDONTWRITEBYTECODE=1")
 	var stderr bytes.Buffer
-	program.Stderr = &stderr
-	if output, err := program.Output(); err != nil || string(output) != want+"\n" {
+	cmd.Stderr = &stderr
+	if output, err := cmd.Output(); err != nil || string(output) != want+"\n" {
 		t.Fatalf("%q: %v\n%s%s", command, err, output, &stderr)
 	}
 }
@@ -181,10 +162,10 @@ await page.close();
 	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{}); err != nil || IsFile(filepath.Join(app, "generated/holon-sh/index.mjs")) {
 		t.Fatalf("listing the server before its clients exist: %v", err)
 	}
-	for range 2 {
-		generateShop(t, app, orders)
+	generateShop(t, app, orders)
+	if out, err := check(t, app); err != nil {
+		t.Fatalf("check: %v\n%s", err, out)
 	}
-	accepts(t, app)
 	runs(t, app, orders, "example.com/shop@1.2.0 anyone example.com/shop@1.2.0 shop function", "node", "main.ts")
 	runs(t, app, orders, "example.com/shop@1.2.0 example.com/shop@1.2.0", "node", "page.ts")
 	rejectsEachLine(t, app, "wrong.ts", `import { apps, createApps, type Inputs, type Resources } from "#holon-sh";
@@ -249,10 +230,10 @@ async def main() -> None:
 
 asyncio.run(main())
 `)
-	for range 2 {
-		generateShop(t, app, orders, Source{Alias: "class", Server: document(t, ordersMetadata())})
+	generateShop(t, app, orders, Source{Alias: "class", Server: document(t, ordersMetadata())})
+	if out, err := check(t, app); err != nil {
+		t.Fatalf("check: %v\n%s", err, out)
 	}
-	accepts(t, app)
 	runs(t, app, orders, "example.com/shop@1.2.0 example.com/shop@1.2.0 {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}}", pythonEnvironment(app), "main.py")
 	rejectsEachLine(t, app, "wrong.py", `from holon.apps import Apps, Inputs, apps, create_apps
 async def wrong() -> None:
@@ -269,15 +250,10 @@ async def wrong() -> None:
 		`    order: Inputs.orders.get_order = {"order": "1"}`,
 	)
 	prepared, err := Prepare(t.Context(), []Consumer{{Name: "shop", Dir: app, Targets: []string{TargetPy}, ServerUnread: true}}, Options{})
-	if err == nil {
-		err = prepared.WriteClients("shop", app)
-	}
-	if err == nil {
-		_, err = ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{})
-	}
-	if err != nil {
-		t.Fatalf("a server started before its contract is read: %v", err)
-	}
+	noErr(t, err)
+	noErr(t, prepared.WriteClients("shop", app))
+	_, err = ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{})
+	noErr(t, err)
 }
 
 func TestGoClients(t *testing.T) {
@@ -310,9 +286,7 @@ func main() {
 	fmt.Println(order.Caller != "", err, string(call), len(petshop.Tools))
 }
 `)
-	for range 2 {
-		generateShop(t, app, orders)
-	}
+	generateShop(t, app, orders)
 	runs(t, app, orders, `true <nil> {"app":"orders","name":"get_order","arguments":{"id":"1"}} 1`, "go", "run", ".")
 	if page := read(t, app, "generated/holon-ui/index.mjs"); strings.Contains(page, "connect") {
 		t.Fatalf("the page of a server without a contract connects to it: %s", page)

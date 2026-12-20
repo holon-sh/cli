@@ -31,13 +31,11 @@ const (
 	script    = "https://holonlabs.ai/install.sh"
 	latest    = "https://api.github.com/repos/holon-sh/cli/releases/latest"
 	downloads = "https://github.com/holon-sh/cli/releases/download"
-	interval  = time.Hour
 	maxBytes  = 256 << 20
 )
 
 var client = &http.Client{Timeout: 10 * time.Minute}
 
-// Command returns holon update, which replaces the holon that install.sh installed with the newest release.
 func Command(version string) *cobra.Command {
 	return &cobra.Command{Use: "update", Short: "Update holon to the newest release", Long: "Update holon to the newest release.\n\nA holon that " + script + " installed also updates itself in the background, at most once an hour. One installed with npm or pip keeps the version its project pins.", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		path, err := installed()
@@ -48,18 +46,13 @@ func Command(version string) *cobra.Command {
 	}}
 }
 
-// Start runs holon update in the background when install.sh installed this holon and the last check is
-// over an hour old. The update takes effect from the next run.
 func Start() {
 	path, err := installed()
 	if err != nil {
 		return
 	}
 	checked := filepath.Join(filepath.Dir(path), "checked")
-	if info, err := os.Stat(checked); err == nil && time.Since(info.ModTime()) < interval {
-		return
-	}
-	if os.WriteFile(checked, nil, 0o644) != nil {
+	if info, err := os.Stat(checked); (err == nil && time.Since(info.ModTime()) < time.Hour) || os.WriteFile(checked, nil, 0o644) != nil {
 		return
 	}
 	cmd := exec.Command(path, "update")
@@ -136,8 +129,8 @@ func install(ctx context.Context, version, path string) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", archive, err)
 	}
-	files := tar.NewReader(gz)
-	for {
+	defer gz.Close()
+	for files := tar.NewReader(gz); ; {
 		header, err := files.Next()
 		if errors.Is(err, io.EOF) {
 			return fmt.Errorf("%s has no holon", archive)
@@ -146,20 +139,16 @@ func install(ctx context.Context, version, path string) error {
 			return fmt.Errorf("%s: %w", archive, err)
 		}
 		if header.Name == "holon" {
-			return replace(path, files)
+			file, err := os.CreateTemp(filepath.Dir(path), ".holon-")
+			if err != nil {
+				return err
+			}
+			defer os.Remove(file.Name())
+			_, err = io.Copy(file, files)
+			if err = cmp.Or(err, file.Chmod(0o755), file.Close()); err != nil {
+				return err
+			}
+			return os.Rename(file.Name(), path)
 		}
 	}
-}
-
-func replace(path string, binary io.Reader) error {
-	file, err := os.CreateTemp(filepath.Dir(path), ".holon-")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(file.Name())
-	_, err = io.Copy(file, binary)
-	if err = cmp.Or(err, file.Chmod(0o755), file.Close()); err != nil {
-		return err
-	}
-	return os.Rename(file.Name(), path)
 }

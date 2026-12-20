@@ -55,7 +55,7 @@ def write(directory: Path, files: dict[str, str]) -> Path:
 
 def extract(apps: dict[str, tuple[Path, str]]) -> dict[str, dict]:
     """The tools each app's server lists, or its diagnostic and the package it missed."""
-    extractor = [sys.executable, str(ROOT / "extract.py"), "contract"]
+    extractor = [sys.executable, str(ROOT / "extract.py")]
     results = {}
     for name, (root, entry) in apps.items():
         run = subprocess.run(

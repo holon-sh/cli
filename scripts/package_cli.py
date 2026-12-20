@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
+NOTICES = ("LICENSE", "NOTICE", "THIRD-PARTY-NOTICES")
+VERSION_PATTERN = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-(?:alpha|beta|rc|dev)\.[0-9]+)?")
 
 
 class Target(NamedTuple):
@@ -36,13 +38,17 @@ class Target(NamedTuple):
         return f"holon-types-{self.goos}-{self.npm_cpu}"
 
 
-TARGETS = tuple(Target(os, arch) for os in ("darwin", "linux") for arch in ("amd64", "arm64"))
-VERSION_PATTERN = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-(?:alpha|beta|rc|dev)\.[0-9]+)?")
+TARGETS = tuple(Target(o, a) for o in ("darwin", "linux") for a in ("amd64", "arm64"))
+
+
+def copy_notices(dest: Path) -> None:
+    for name in NOTICES:
+        shutil.copyfile(ROOT / name, dest / name)
 
 
 def write_tarball(archive: Path, binary: Path) -> None:
     with archive.open("wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz, tarfile.open(fileobj=gz, mode="w") as tar:
-        for path, name, mode in ((binary, "holon", 0o755), (ROOT / "LICENSE", "LICENSE", 0o644), (ROOT / "NOTICE", "NOTICE", 0o644), (ROOT / "THIRD-PARTY-NOTICES", "THIRD-PARTY-NOTICES", 0o644)):
+        for path, name, mode in ((binary, "holon", 0o755), *((ROOT / n, n, 0o644) for n in NOTICES)):
             entry = tarfile.TarInfo(name)
             entry.size, entry.mode = path.stat().st_size, mode
             with path.open("rb") as contents:
@@ -55,51 +61,39 @@ def verify_binary(binary: Path, target: Target) -> list[str]:
         from macholib import mach_o
         from macholib.MachO import MachO
 
-        executable = MachO(str(binary))
-        header = executable.headers[0]
-        if executable.fat or not isinstance(header.header, mach_o.mach_header_64) or header.endian != "<":
+        exe = MachO(str(binary))
+        header = exe.headers[0]
+        if exe.fat or not isinstance(header.header, mach_o.mach_header_64) or header.endian != "<":
             raise ValueError("expected a thin little-endian 64-bit Mach-O binary")
         if mach_o.CPU_TYPE_NAMES.get(header.header.cputype) != {"arm64": "ARM64", "amd64": "x86_64"}[target.goarch]:
             raise ValueError("Mach-O architecture does not match target")
-        version_fields = {mach_o.LC_VERSION_MIN_MACOSX: "version", mach_o.LC_BUILD_VERSION: "minos"}
-        versions = [getattr(command, version_fields[load.cmd]) for load, command, _ in header.commands if load.cmd in version_fields]
+        fields = {mach_o.LC_VERSION_MIN_MACOSX: "version", mach_o.LC_BUILD_VERSION: "minos"}
+        versions = [getattr(cmd, fields[load.cmd]) for load, cmd, _ in header.commands if load.cmd in fields]
         if not versions:
             raise ValueError("Mach-O binary has no minimum macOS version")
         minimum = mach_o.mach_version_helper(max(versions))
         if (minimum.major, minimum.minor, minimum.rev) > (15, 0, 0):
             raise ValueError("Mach-O binary requires newer than macOS 15.0; rebuild with MACOSX_DEPLOYMENT_TARGET=15.0")
-        arch = "x86_64" if target.goarch == "amd64" else "arm64"
-        return [f"macosx_{minimum.major}_{minimum.minor}_{arch}"]
+        return [f"macosx_{minimum.major}_{minimum.minor}_{'x86_64' if target.goarch == 'amd64' else 'arm64'}"]
     from elftools.elf.elffile import ELFFile
 
     with binary.open("rb") as stream:
-        executable = ELFFile(stream)
-        if executable.elfclass != 64 or not executable.little_endian:
+        exe = ELFFile(stream)
+        if exe.elfclass != 64 or not exe.little_endian:
             raise ValueError("expected a little-endian 64-bit ELF binary")
-        if executable["e_machine"] != {"arm64": "EM_AARCH64", "amd64": "EM_X86_64"}[target.goarch]:
+        if exe["e_machine"] != {"arm64": "EM_AARCH64", "amd64": "EM_X86_64"}[target.goarch]:
             raise ValueError("ELF architecture does not match target")
-        if any(segment["p_type"] in ("PT_DYNAMIC", "PT_INTERP") for segment in executable.iter_segments()):
+        if any(seg["p_type"] in ("PT_DYNAMIC", "PT_INTERP") for seg in exe.iter_segments()):
             raise ValueError("Linux binaries must be static (no PT_DYNAMIC or PT_INTERP)")
     arch = "x86_64" if target.goarch == "amd64" else "aarch64"
     return [f"manylinux_2_17_{arch}", f"manylinux2014_{arch}", f"musllinux_1_2_{arch}"]
 
 
-def build_binary(binary: Path, target: Target, version: str) -> None:
-    env = os.environ | {"CGO_ENABLED": "1", "GOOS": target.goos, "GOARCH": target.goarch, "MACOSX_DEPLOYMENT_TARGET": "13.0"}
-    ldflags, tags = f"-s -w -X main.version={version}", ""
-    if target.goos == "linux":
-        ldflags, tags = f"{ldflags} -extldflags -static", "netgo,osusergo"
-    subprocess.run(["go", "run", "./scripts/flong", "internal/flong/lib", target.platform], cwd=ROOT, check=True)
-    subprocess.run(["go", "build", "-trimpath", "-buildvcs=false", "-tags", tags, "-ldflags", ldflags, "-o", str(binary), "./cmd/holon"], cwd=ROOT, env=env, check=True)
-
-
 def build_pdm_wheel(package: Path, dist: Path, metadata: dict, settings: dict) -> None:
-    """Add the license files to the pdm project in package, update its metadata and build its wheel."""
     from pdm.backend import build_wheel
     from pdm.backend.config import Config
 
-    for name in ("LICENSE", "NOTICE", "THIRD-PARTY-NOTICES"):
-        shutil.copyfile(ROOT / name, package / name)
+    copy_notices(package)
     config = Config.from_pyproject(package)
     config.metadata.update(metadata)
     config.write_to(package / "pyproject.toml")
@@ -107,63 +101,33 @@ def build_pdm_wheel(package: Path, dist: Path, metadata: dict, settings: dict) -
         build_wheel(str(dist), settings)
 
 
-def write_wheel(binary: Path, dist: Path, version: str, tags: list[str]) -> None:
-    with tempfile.TemporaryDirectory(prefix="holon-wheel-") as directory:
-        package = Path(directory)
-        source = ROOT / "packaging/pypi"
-        shutil.copytree(source / "holon_types", package / "holon_types")
-        (package / "holon_types/bin").mkdir()
-        shutil.copyfile(binary, package / "holon_types/bin/holon")
-        (package / "holon_types/bin/holon").chmod(0o755)
-        shutil.copyfile(ROOT / "README.md", package / "README.md")
-        shutil.copyfile(source / "pyproject.toml", package / "pyproject.toml")
-        build_pdm_wheel(package, dist, {"version": version}, {"--python-tag": "py3", "--py-limited-api": "none", "--plat-name": tags})
-
-
 def write_npm_package(dist: Path, manifest: dict, source: Path, executable: str, readme: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="holon-npm-") as directory:
-        package = Path(directory)
-        (package / "bin").mkdir()
-        shutil.copyfile(source, package / "bin" / executable)
-        (package / "bin" / executable).chmod(0o755)
-        shutil.copyfile(readme, package / "README.md")
-        shutil.copyfile(ROOT / "LICENSE", package / "LICENSE")
-        shutil.copyfile(ROOT / "NOTICE", package / "NOTICE")
-        shutil.copyfile(ROOT / "THIRD-PARTY-NOTICES", package / "THIRD-PARTY-NOTICES")
-        (package / "package.json").write_text(json.dumps(manifest, indent=2) + "\n")
-        subprocess.run(["npm", "pack", "--ignore-scripts", "--offline", "--pack-destination", str(dist)], cwd=package, check=True)
+        pkg = Path(directory)
+        (pkg / "bin").mkdir()
+        shutil.copyfile(source, pkg / "bin" / executable)
+        (pkg / "bin" / executable).chmod(0o755)
+        shutil.copyfile(readme, pkg / "README.md")
+        copy_notices(pkg)
+        (pkg / "package.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        subprocess.run(["npm", "pack", "--ignore-scripts", "--offline", "--pack-destination", str(dist)], cwd=pkg, check=True)
 
 
 def write_launchers(dist: Path, version: str) -> None:
-    """Write the packages without a binary: holon-types on npm, and create-holon-app on npm and PyPI."""
-    platforms = {"optionalDependencies": {target.npm_name: version for target in TARGETS}}
-    for name, executable, readme, dependencies in (("launcher", "holon.js", ROOT, platforms), ("create", "create-holon-app.js", ROOT / "packaging/npm/create", {"dependencies": {"holon-types": version}})):
-        source = ROOT / "packaging/npm" / name
-        manifest = json.loads((source / "package.json").read_text()) | {"version": version} | dependencies
-        write_npm_package(dist, manifest, source / "bin" / executable, executable, readme / "README.md")
+    platforms = {"optionalDependencies": {t.npm_name: version for t in TARGETS}}
+    for name, exe, readme, deps in (("launcher", "holon.js", ROOT, platforms), ("create", "create-holon-app.js", ROOT / "packaging/npm/create", {"dependencies": {"holon-types": version}})):
+        src = ROOT / "packaging/npm" / name
+        write_npm_package(dist, json.loads((src / "package.json").read_text()) | {"version": version} | deps, src / "bin" / exe, exe, readme / "README.md")
     with tempfile.TemporaryDirectory(prefix="holon-wheel-") as directory:
-        package = Path(directory)
-        shutil.copytree(ROOT / "packaging/pypi/create", package, dirs_exist_ok=True)
-        build_pdm_wheel(package, dist, {"version": version, "dependencies": [f"holon-types=={version}"]}, {})
-
-
-def write_npm_platform(binary: Path, dist: Path, version: str, target: Target) -> None:
-    manifest = {
-        "name": target.npm_name,
-        "version": version,
-        "description": f"holon CLI binary for {target.goos}-{target.npm_cpu}; install holon-types instead",
-        "repository": {"type": "git", "url": "git+https://github.com/holon-sh/cli.git"},
-        "license": "Apache-2.0",
-        "os": [target.goos],
-        "cpu": [target.npm_cpu],
-    }
-    write_npm_package(dist, manifest, binary, "holon", ROOT / "packaging/npm/platform/README.md")
+        pkg = Path(directory)
+        shutil.copytree(ROOT / "packaging/pypi/create", pkg, dirs_exist_ok=True)
+        build_pdm_wheel(pkg, dist, {"version": version, "dependencies": [f"holon-types=={version}"]}, {})
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", default="0.0.1")
-    parser.add_argument("--target", choices=[target.platform for target in TARGETS])
+    parser.add_argument("--target", choices=[t.platform for t in TARGETS])
     parser.add_argument("--format", action="append", choices=["tarball", "wheel", "npm-platform", "launcher"], dest="formats")
     parser.add_argument("--out", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
@@ -181,14 +145,26 @@ def main() -> None:
     target = Target(*args.target.split("_"))
     with tempfile.TemporaryDirectory(prefix="holon-package-") as directory:
         binary = Path(directory) / "holon"
-        build_binary(binary, target, args.version)
-        tags = verify_binary(binary, target)
+        env = os.environ | {"CGO_ENABLED": "1", "GOOS": target.goos, "GOARCH": target.goarch, "MACOSX_DEPLOYMENT_TARGET": "13.0"}
+        ldflags, tags = (f"-s -w -X main.version={args.version} -extldflags -static", "netgo,osusergo") if target.goos == "linux" else (f"-s -w -X main.version={args.version}", "")
+        subprocess.run(["go", "run", "./scripts/flong", "internal/flong/lib", target.platform], cwd=ROOT, check=True)
+        subprocess.run(["go", "build", "-trimpath", "-buildvcs=false", "-tags", tags, "-ldflags", ldflags, "-o", str(binary), "./cmd/holon"], cwd=ROOT, env=env, check=True)
+        wheel_tags = verify_binary(binary, target)
         if "tarball" in formats:
             write_tarball(dist / f"holon_{args.version}_{target.platform}.tar.gz", binary)
         if "wheel" in formats:
-            write_wheel(binary, dist, args.version, tags)
+            with tempfile.TemporaryDirectory(prefix="holon-wheel-") as wd:
+                pkg, src = Path(wd), ROOT / "packaging/pypi"
+                shutil.copytree(src / "holon_types", pkg / "holon_types")
+                (pkg / "holon_types/bin").mkdir()
+                shutil.copyfile(binary, pkg / "holon_types/bin/holon")
+                (pkg / "holon_types/bin/holon").chmod(0o755)
+                shutil.copyfile(ROOT / "README.md", pkg / "README.md")
+                shutil.copyfile(src / "pyproject.toml", pkg / "pyproject.toml")
+                build_pdm_wheel(pkg, dist, {"version": args.version}, {"--python-tag": "py3", "--py-limited-api": "none", "--plat-name": wheel_tags})
         if "npm-platform" in formats:
-            write_npm_platform(binary, dist, args.version, target)
+            manifest = {"name": target.npm_name, "version": args.version, "description": f"holon CLI binary for {target.goos}-{target.npm_cpu}; install holon-types instead", "repository": {"type": "git", "url": "git+https://github.com/holon-sh/cli.git"}, "license": "Apache-2.0", "os": [target.goos], "cpu": [target.npm_cpu]}
+            write_npm_package(dist, manifest, binary, "holon", ROOT / "packaging/npm/platform/README.md")
 
 
 if __name__ == "__main__":

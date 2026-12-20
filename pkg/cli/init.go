@@ -44,7 +44,7 @@ directory's holon.yaml when DIR is inside it, or else to DIR's.`,
   # Add an app to the Python project in the working directory
   holon init`,
 		Args: cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runInit(cmd, cmp.Or(cmd.Flags().Arg(0), "."), language, name)
 		},
 	}
@@ -99,7 +99,7 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 			return fmt.Errorf("a %s app needs %s; install it and run holon init again", language, tool)
 		}
 	}
-	project := scaffold.Project{Dir: dir, Language: language, Name: name}
+	project := scaffold.Project{Dir: dir, Language: language, Name: name, CLIVersion: cmd.Root().Version}
 	if err := project.Check(); err != nil {
 		return err
 	}
@@ -109,10 +109,6 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 	}
 	data, err := addApp(manifestPath, app, appPath)
 	if err != nil {
-		return err
-	}
-
-	if project.Versions, err = scaffold.Resolve(cmd.Context(), language, cmd.Root().Version); err != nil {
 		return err
 	}
 	stderr := cmd.ErrOrStderr()
@@ -129,15 +125,14 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 	}
 	fmt.Fprintf(stderr, "%s: added to %s\n", app, scaffold.Relative(manifestPath))
 
-	install := func() ([][]string, error) {
+	steps, err := func() ([][]string, error) {
 		var commands [][]string
 		switch language {
 		case typegen.TargetGo:
-			commands = append(commands, []string{"go", "get", typegen.GoRuntimeModule + "@latest"})
+			commands = [][]string{{"go", "get", typegen.GoRuntimeModule + "@latest"}}
 		case typegen.TargetPy:
-			dependencies, dev := project.PythonRequirements()
-			commands = append(commands, append([]string{"uv", "add", "--frozen"}, dependencies...),
-				append([]string{"uv", "add", "--frozen", "--dev"}, dev...), []string{"uv", "lock"})
+			deps, dev := project.PythonRequirements()
+			commands = [][]string{append([]string{"uv", "add", "--frozen"}, deps...), append([]string{"uv", "add", "--frozen", "--dev"}, dev...), {"uv", "lock"}}
 		}
 		if err := commandenv.RunEach(cmd.Context(), dir, app, commands, nil, stderr); err != nil {
 			return nil, err
@@ -152,8 +147,7 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 			return nil, err
 		}
 		return steps, typegen.Generate(cmd.Context(), []typegen.Consumer{c}, options)
-	}
-	steps, err := install()
+	}()
 	if err != nil {
 		return fmt.Errorf("%w\nthe app is written; run holon types generate in %s once that is fixed", err, dirArg)
 	}
@@ -162,7 +156,6 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 			return err
 		}
 	}
-
 	for _, note := range notes {
 		fmt.Fprintf(stderr, "%s: %s\n", app, note)
 	}
@@ -179,26 +172,19 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 	return nil
 }
 
-// manifestFor is the holon.yaml an app in dir joins, and the app's path in it: the working
-// directory's when dir is inside it, or else dir's.
 func manifestFor(dir string) (manifest, path string, err error) {
 	working, err := os.Getwd()
 	if err != nil {
 		return "", "", err
 	}
-	if relative, err := filepath.Rel(working, dir); err == nil && filepath.IsLocal(relative) {
+	if rel, err := filepath.Rel(working, dir); err == nil && filepath.IsLocal(rel) {
 		if file := ProjectFile(working); file != "" {
-			return file, filepath.ToSlash(relative), nil
+			return file, filepath.ToSlash(rel), nil
 		}
 	}
-	if file := ProjectFile(dir); file != "" {
-		return file, ".", nil
-	}
-	return filepath.Join(dir, "holon.yaml"), ".", nil
+	return cmp.Or(ProjectFile(dir), filepath.Join(dir, "holon.yaml")), ".", nil
 }
 
-// prompter asks for a value on the terminal, returning fallback for an empty answer. It is nil when
-// standard input is not a terminal.
 func prompter(cmd *cobra.Command) func(question, fallback string) (string, error) {
 	in, ok := cmd.InOrStdin().(*os.File)
 	if !ok || !term.IsTerminal(int(in.Fd())) {

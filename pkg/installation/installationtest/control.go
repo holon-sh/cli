@@ -25,11 +25,16 @@ type controlFixture struct {
 
 type ControlFixtures struct{ entries []controlFixture }
 
+var statusCodes = map[int]string{
+	400: "invalid_request", 403: "forbidden", 404: "not_found",
+	409: "conflict", 412: "precondition_failed", 428: "precondition_required",
+}
+
 func NewControlFixtures(t *testing.T, mux *http.ServeMux) *ControlFixtures {
 	t.Helper()
 	fixtures := &ControlFixtures{}
 	mux.HandleFunc("POST /mcp", func(w http.ResponseWriter, r *http.Request) {
-		var request struct {
+		var req struct {
 			ID     json.RawMessage `json:"id"`
 			Method string          `json:"method"`
 			Params struct {
@@ -37,69 +42,62 @@ func NewControlFixtures(t *testing.T, mux *http.ServeMux) *ControlFixtures {
 				Arguments json.RawMessage `json:"arguments"`
 			} `json:"params"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&request)
-		if request.Method == "server/discover" {
-			WriteJSON(w, map[string]any{
-				"jsonrpc": "2.0", "id": request.ID,
-				"result": mcp.DiscoverResult{
-					SupportedVersions: []string{bridgeproxy.CurrentVersion},
-					Capabilities:      &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
-				},
-			})
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		reply := func(result any) { WriteJSON(w, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result}) }
+		switch {
+		case req.Method == "server/discover":
+			reply(mcp.DiscoverResult{SupportedVersions: []string{bridgeproxy.CurrentVersion}, Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}})
 			return
-		}
-		if request.Method == "notifications/cancelled" && len(request.ID) == 0 {
+		case req.Method == "notifications/cancelled" && len(req.ID) == 0:
 			w.WriteHeader(http.StatusAccepted)
 			return
-		}
-		if request.Method != "tools/call" {
-			t.Errorf("unexpected MCP method %s", request.Method)
+		case req.Method != "tools/call":
+			t.Errorf("unexpected MCP method %s", req.Method)
 			http.NotFound(w, r)
 			return
 		}
-		if r.Header.Get("Mcp-Name") != request.Params.Name || r.Header.Get("Mcp-Protocol-Version") != bridgeproxy.CurrentVersion {
+		if r.Header.Get("Mcp-Name") != req.Params.Name || r.Header.Get("Mcp-Protocol-Version") != bridgeproxy.CurrentVersion {
 			t.Error("missing MCP routing metadata")
 		}
-		var arguments map[string]any
-		_ = json.Unmarshal(request.Params.Arguments, &arguments)
+		var args map[string]any
+		_ = json.Unmarshal(req.Params.Arguments, &args)
 		for _, fixture := range fixtures.entries {
-			matches := slices.Contains(fixture.tools, request.Params.Name)
-			for key, value := range fixture.match {
-				matches = matches && arguments[key] == value
-			}
-			if !matches {
+			if !slices.Contains(fixture.tools, req.Params.Name) {
 				continue
 			}
-			r.Body = io.NopCloser(bytes.NewReader(request.Params.Arguments))
-			recorder := httptest.NewRecorder()
-			fixture.handler(recorder, r)
-			if recorder.Code == 401 || recorder.Code == 503 {
-				w.WriteHeader(recorder.Code)
-				_, _ = w.Write(recorder.Body.Bytes())
+			matched := true
+			for k, v := range fixture.match {
+				matched = matched && args[k] == v
+			}
+			if !matched {
+				continue
+			}
+			r.Body = io.NopCloser(bytes.NewReader(req.Params.Arguments))
+			rec := httptest.NewRecorder()
+			fixture.handler(rec, r)
+			if rec.Code == 401 || rec.Code == 503 {
+				w.WriteHeader(rec.Code)
+				_, _ = w.Write(rec.Body.Bytes())
 				return
 			}
-			if recorder.Code >= 400 {
-				code := map[int]string{
-					400: "invalid_request", 403: "forbidden", 404: "not_found", 409: "conflict", 412: "precondition_failed",
-					428: "precondition_required",
-				}[recorder.Code]
+			if rec.Code >= 400 {
+				code := statusCodes[rec.Code]
 				if code == "" {
-					t.Fatalf("unexpected fixture status %d", recorder.Code)
+					t.Fatalf("unexpected fixture status %d", rec.Code)
 				}
-				output := protocol.ErrorResponse{Error: protocol.Error{Code: code, Message: http.StatusText(recorder.Code)}}
-				WriteJSON(w, map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": mcp.CallToolResult{IsError: true, StructuredContent: output}})
+				reply(mcp.CallToolResult{IsError: true, StructuredContent: protocol.ErrorResponse{Error: protocol.Error{Code: code, Message: http.StatusText(rec.Code)}}})
 				return
 			}
 			var output any
-			if err := json.Unmarshal(recorder.Body.Bytes(), &output); err != nil {
-				t.Errorf("invalid tool fixture output: %s", recorder.Body)
+			if err := json.Unmarshal(rec.Body.Bytes(), &output); err != nil {
+				t.Errorf("invalid tool fixture output: %s", rec.Body)
 				http.Error(w, "fixture", http.StatusInternalServerError)
 				return
 			}
-			WriteJSON(w, map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": mcp.CallToolResult{StructuredContent: output}})
+			reply(mcp.CallToolResult{StructuredContent: output})
 			return
 		}
-		t.Errorf("unexpected tool %s: %s", request.Params.Name, request.Params.Arguments)
+		t.Errorf("unexpected tool %s: %s", req.Params.Name, req.Params.Arguments)
 		http.NotFound(w, r)
 	})
 	return fixtures
@@ -121,7 +119,7 @@ func ToolArguments(r *http.Request) map[string]any {
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
-func (f roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) { return f(request) }
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func HTTPClient(roundTrip func(*http.Request) (*http.Response, error)) *http.Client {
 	return &http.Client{Transport: roundTripFunc(roundTrip)}
@@ -129,10 +127,9 @@ func HTTPClient(roundTrip func(*http.Request) (*http.Response, error)) *http.Cli
 
 func OriginClient(server *httptest.Server) *http.Client {
 	transport := server.Client().Transport
-	return HTTPClient(func(request *http.Request) (*http.Response, error) {
-		clone := request.Clone(request.Context())
-		clone.Host = request.URL.Host
-		clone.URL.Host = server.Listener.Addr().String()
+	return HTTPClient(func(r *http.Request) (*http.Response, error) {
+		clone := r.Clone(r.Context())
+		clone.Host, clone.URL.Host = r.URL.Host, server.Listener.Addr().String()
 		return transport.RoundTrip(clone)
 	})
 }
@@ -146,10 +143,9 @@ func AssertOrigin(t *testing.T, request *http.Request, expected string) {
 
 func SessionResponse(resource, endpoint string) map[string]any {
 	return map[string]any{
-		"name":       resource,
+		"name": resource, "revision": "1",
 		"endpoints":  []protocol.SessionEndpoint{{Name: "alpha", URL: endpoint}},
 		"conditions": []map[string]any{{"type": "Ready", "status": "True", "reason": "Ready", "message": ""}},
-		"revision":   "1",
 	}
 }
 
@@ -217,16 +213,12 @@ func MountDeviceAuth(t *testing.T, mux *http.ServeMux, issuer func() string,
 			OAuth: &protocol.OAuthInfo{Issuer: issuer(), AdminAudience: AdminAudience(strings.TrimSuffix(issuer(), "/")), CLIClientID: "cli-test"},
 		})
 	})
-	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
-		WriteJSON(
-			w,
-			map[string]any{
-				"issuer":                        issuer(),
-				"token_endpoint":                strings.TrimSuffix(issuer(), "/") + "/token-exchange",
-				"device_authorization_endpoint": strings.TrimSuffix(issuer(), "/") + "/device-authorization",
-				"revocation_endpoint":           strings.TrimSuffix(issuer(), "/") + "/revoke",
-			},
-		)
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		base := strings.TrimSuffix(issuer(), "/")
+		WriteJSON(w, map[string]any{
+			"issuer": issuer(), "token_endpoint": base + "/token-exchange",
+			"device_authorization_endpoint": base + "/device-authorization", "revocation_endpoint": base + "/revoke",
+		})
 	})
 	mux.HandleFunc("/revoke", func(w http.ResponseWriter, r *http.Request) {
 		check(r)
@@ -239,16 +231,10 @@ func MountDeviceAuth(t *testing.T, mux *http.ServeMux, issuer func() string,
 		if r.FormValue("client_id") != "cli-test" || r.Form.Has("resource") || r.FormValue("audience") != "" {
 			t.Errorf("unexpected device request form: %s", r.Form.Encode())
 		}
-		WriteJSON(
-			w,
-			map[string]any{
-				"device_code":      "device-secret",
-				"user_code":        "ABCD-EFGH",
-				"verification_uri": issuer() + "/activate",
-				"expires_in":       expiresIn,
-				"interval":         interval,
-			},
-		)
+		WriteJSON(w, map[string]any{
+			"device_code": "device-secret", "user_code": "ABCD-EFGH", "verification_uri": issuer() + "/activate",
+			"expires_in": expiresIn, "interval": interval,
+		})
 	})
 	mux.HandleFunc("/token-exchange", func(w http.ResponseWriter, r *http.Request) {
 		check(r)

@@ -19,51 +19,65 @@ import (
 	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2/content"
 )
 
 const pythonProvider = "from mcp.server import MCPServer\nserver = MCPServer(\"provider\")\n@server.tool()\ndef read(id: str) -> str:\n    return id\n"
 
-var lookupTool = Tool{Name: "lookup", Input: json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}`),
-	Output: json.RawMessage(`{"type":"object","properties":{"total":{"type":"number"}},"required":["total"],"additionalProperties":false}`)}
+var (
+	read       = testfiles.Read
+	lookupTool = Tool{
+		Name:   "lookup",
+		Input:  json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}`),
+		Output: json.RawMessage(`{"type":"object","properties":{"total":{"type":"number"}},"required":["total"],"additionalProperties":false}`),
+	}
+	statusTool = Tool{Name: "status", Input: json.RawMessage(`{"type":"object","additionalProperties":false}`)}
+)
 
-func ordersMetadata() *Metadata {
-	return &Metadata{Identity: Identity{Name: "example.com/orders", Version: "1.0.0"},
-		Schema: &Contract{Tools: []Tool{lookupTool}}}
+func noErr(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
-// document supplies metadata as a source document: its bytes as marshaled, validated only when resolved.
+func assertErr(t *testing.T, err error, want string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("err = %v, want %q", err, want)
+	}
+}
+
+func ordersMetadata() *Metadata {
+	return &Metadata{Identity: Identity{Name: "example.com/orders", Version: "1.0.0"}, Schema: &Contract{Tools: []Tool{lookupTool}}}
+}
+
 func document(t *testing.T, metadata *Metadata) *Document {
 	t.Helper()
-	data := mustJSON(t, metadata)
-	return &Document{Metadata: metadata, Data: data, Digest: digest.FromBytes(data).String()}
+	d, err := NewDocument(metadata)
+	noErr(t, err)
+	return d
 }
 
 func put(t *testing.T, root, name, content string) {
 	t.Helper()
 	testfiles.Write(t, root, map[string]string{name: content})
 }
+
 func mustJSON(t *testing.T, value any) []byte {
 	t.Helper()
 	data, err := json.Marshal(value)
-	if err != nil {
-		t.Fatal(err)
-	}
+	noErr(t, err)
 	return data
 }
 
-var read = testfiles.Read
-
-// writeProvider writes a Python MCP server named example.com/<name> into root.
 func writeProvider(t *testing.T, root, name, source string) {
 	t.Helper()
 	put(t, root, "server.py", source)
 	put(t, root, "server.json", string(mustJSON(t, map[string]any{"name": "example.com/" + name, "version": "1.0.0", "description": name})))
 }
 
-// runtimePackage marks an SDK as installed for filesystem tests.
 func runtimePackage(t *testing.T, app, pkg string) {
 	t.Helper()
 	put(t, filepath.Join(app, "node_modules", pkg), "package.json", `{"name":"`+pkg+`","version":"0.0.1"}`)
@@ -71,7 +85,7 @@ func runtimePackage(t *testing.T, app, pkg string) {
 
 func need(t *testing.T, language string) {
 	t.Helper()
-	if _, err := typeLanguages[language].localProgram(context.Background()); err != nil {
+	if _, err := localProgram(context.Background(), language); err != nil {
 		t.Skip(err)
 	}
 }
@@ -85,15 +99,13 @@ func listing(tools ...Tool) Served {
 	return Served{Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}, Lists: map[string]ServedList{"tools/list": {Pages: pages}}}
 }
 
-// fakeRun stands in for the language runners: it answers each server from results, keyed by the
-// server's server.json name, printing an extraction or returning an error as the runner's failure.
 func fakeRun(results map[string]any) func(context.Context, string, string, []string, io.Writer) error {
 	return func(_ context.Context, _, _ string, args []string, stdout io.Writer) error {
-		if !strings.Contains(args[3], `"io.modelcontextprotocol/files"`) || !slices.Equal(args[5:], []string{"tools/list", "resources/list", "events/list"}) {
-			return fmt.Errorf("runner asked %q", args[3:])
+		if !strings.Contains(args[2], `"io.modelcontextprotocol/files"`) || !slices.Equal(args[4:], []string{"tools/list", "resources/list", "events/list"}) {
+			return fmt.Errorf("runner asked %q", args[2:])
 		}
 		var descriptor struct{ Name string }
-		if data, err := os.ReadFile(filepath.Join(args[1], "server.json")); err == nil {
+		if data, err := os.ReadFile(filepath.Join(args[0], "server.json")); err == nil {
 			_ = json.Unmarshal(data, &descriptor)
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			return err
@@ -109,61 +121,55 @@ func fakeRun(results map[string]any) func(context.Context, string, string, []str
 	}
 }
 
-type registryResponse func(*http.Request) (*http.Response, error)
+type roundTripFunc func(*http.Request) (*http.Response, error)
 
-func (response registryResponse) RoundTrip(request *http.Request) (*http.Response, error) {
-	return response(request)
-}
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// imageClient serves an index annotated with its document blob; nil metadata leaves the index without a contract.
-func imageClient(t *testing.T, metadata *Metadata) *http.Client {
+func imageClient(t *testing.T, metadata *Metadata, auth, corrupt bool) *http.Client {
 	t.Helper()
-	type document struct {
+	type doc struct {
 		descriptor ocispec.Descriptor
 		data       []byte
 	}
-	documents := map[string]document{}
+	docs := map[string]doc{}
 	add := func(mediaType string, value any) ocispec.Descriptor {
-		data := append([]byte(" "), mustJSON(t, value)...) // Fetched bytes need not match our writer.
-		descriptor := content.NewDescriptorFromBytes(mediaType, data)
-		documents[descriptor.Digest.String()] = document{descriptor, data}
-		return descriptor
+		data := append([]byte(" "), mustJSON(t, value)...)
+		d := content.NewDescriptorFromBytes(mediaType, data)
+		docs[d.Digest.String()] = doc{d, data}
+		return d
 	}
 	index := ocispec.Index{Manifests: []ocispec.Descriptor{}}
 	if metadata != nil {
-		layer := add(ociimage.ContractMediaType, metadata)
-		index.Annotations = map[string]string{ociimage.DigestAnnotation: layer.Digest.String()}
+		index.Annotations = map[string]string{ociimage.DigestAnnotation: add(ociimage.ContractMediaType, metadata).Digest.String()}
 	}
 	index.SchemaVersion = 2
-	descriptor := add(ocispec.MediaTypeImageIndex, index)
-	documents["1.0.0"] = documents[descriptor.Digest.String()]
-	return &http.Client{Transport: registryResponse(func(request *http.Request) (*http.Response, error) {
-		if request.URL.Host != "images.example" || !strings.HasPrefix(request.URL.Path, "/v2/orders/") {
-			t.Errorf("image dependency requested a different registry: %s", request.URL)
-			return nil, fmt.Errorf("unexpected registry request: %s", request.URL)
+	docs["1.0.0"] = docs[add(ocispec.MediaTypeImageIndex, index).Digest.String()]
+	return &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if auth {
+			if user, pass, ok := r.BasicAuth(); !ok || user != "user" || pass != "secret" {
+				return &http.Response{
+					StatusCode: http.StatusUnauthorized, Request: r,
+					Header: http.Header{"Www-Authenticate": {`Basic realm="images.example"`}, "Content-Type": {"application/json"}},
+					Body:   io.NopCloser(strings.NewReader(`{"errors":[{"code":"UNAUTHORIZED","message":"authentication required"}]}`)),
+				}, nil
+			}
 		}
-		doc, ok := documents[filepath.Base(request.URL.Path)]
+		if r.URL.Host != "images.example" || !strings.HasPrefix(r.URL.Path, "/v2/orders/") {
+			t.Errorf("image dependency requested a different registry: %s", r.URL)
+			return nil, fmt.Errorf("unexpected registry request: %s", r.URL)
+		}
+		d, ok := docs[filepath.Base(r.URL.Path)]
 		if !ok {
-			return nil, fmt.Errorf("unexpected OCI document: %s", request.URL)
+			return nil, fmt.Errorf("unexpected OCI document: %s", r.URL)
 		}
-		header := make(http.Header)
-		header.Set("Content-Type", doc.descriptor.MediaType)
-		header.Set("Content-Length", strconv.Itoa(len(doc.data)))
-		header.Set("Docker-Content-Digest", doc.descriptor.Digest.String())
-		return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(bytes.NewReader(doc.data)), ContentLength: int64(len(doc.data)), Request: request}, nil
-	})}
-}
-
-// authenticatedRegistry serves imageClient's documents only with HTTP basic credentials user:secret.
-func authenticatedRegistry(t *testing.T, metadata *Metadata) *http.Client {
-	t.Helper()
-	inner := imageClient(t, metadata).Transport
-	return &http.Client{Transport: registryResponse(func(request *http.Request) (*http.Response, error) {
-		if user, password, ok := request.BasicAuth(); !ok || user != "user" || password != "secret" {
-			header := http.Header{"Www-Authenticate": {`Basic realm="images.example"`}, "Content-Type": {"application/json"}}
-			return &http.Response{StatusCode: http.StatusUnauthorized, Header: header, Request: request,
-				Body: io.NopCloser(strings.NewReader(`{"errors":[{"code":"UNAUTHORIZED","message":"authentication required"}]}`))}, nil
+		body := d.data
+		if corrupt && strings.Contains(r.URL.Path, "/blobs/") {
+			body = bytes.Replace(body, []byte("lookup"), []byte("broken"), 1)
 		}
-		return inner.RoundTrip(request)
+		return &http.Response{
+			StatusCode: http.StatusOK, ContentLength: int64(len(body)), Request: r,
+			Header: http.Header{"Content-Type": {d.descriptor.MediaType}, "Content-Length": {strconv.Itoa(len(body))}, "Docker-Content-Digest": {d.descriptor.Digest.String()}},
+			Body:   io.NopCloser(bytes.NewReader(body)),
+		}, nil
 	})}
 }

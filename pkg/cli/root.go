@@ -2,11 +2,12 @@
 package cli
 
 import (
+	"bytes"
 	"cmp"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/spf13/cobra"
+	"go.yaml.in/yaml/v4"
 )
 
 const dependencyHelp = "Leverages sh.holon.requires in the publisher-provided metadata field (https://modelcontextprotocol.io/registry/faq#can-i-add-custom-metadata-when-publishing) to resolve dependencies, or the -s list for explicit dependencies.\n\n" +
@@ -42,22 +44,125 @@ const generateExamples = `  # Generate for the current project
   holon types generate --contract ../orders
   holon types generate --contract ../orders -o ../orders/holon-contract.json`
 
-// clientDir resolves the optional client directory, defaulting to the working directory.
 func clientDir(path string) (string, error) {
 	path = cmp.Or(path, ".")
 	dir, err := filepath.Abs(path)
 	if err != nil {
 		return "", err
 	}
-	info, err := os.Stat(dir)
-	if err != nil || !info.IsDir() {
+	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
 		return "", fmt.Errorf("%s is not a directory", path)
 	}
 	return filepath.EvalSymlinks(dir)
 }
 
-// selectConsumers resolves DIR to what holon generates and checks: each app of the holon.yaml there,
-// or else DIR itself.
+func ProjectFile(dir string) string {
+	for _, name := range []string{"holon.yaml", "holon.yml"} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+			return filepath.Join(dir, name)
+		}
+	}
+	return ""
+}
+
+func projectConsumers(dir string, resolve bool) ([]typegen.Consumer, error) {
+	file := ProjectFile(dir)
+	if file == "" {
+		return nil, nil
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return nil, err
+	}
+	var project struct {
+		Apps []struct {
+			Name string `yaml:"name"`
+			Path string `yaml:"path"`
+		} `yaml:"apps"`
+	}
+	if err := yaml.Unmarshal(data, &project); err != nil {
+		return nil, fmt.Errorf("%s: %w", file, err)
+	}
+	paths := map[string]typegen.Path{}
+	for _, app := range project.Apps {
+		if filepath.IsAbs(app.Path) {
+			return nil, fmt.Errorf("%s: %s path must be a relative directory", file, app.Name)
+		}
+		if app.Path != "" {
+			p, err := clientDir(filepath.Join(dir, app.Path))
+			if err != nil {
+				return nil, fmt.Errorf("%s: %s: %w", file, app.Name, err)
+			}
+			paths[app.Name] = typegen.Path{Dir: p}
+		}
+	}
+	var consumers []typegen.Consumer
+	for _, app := range project.Apps {
+		if app.Path == "" {
+			continue
+		}
+		switch c, err := appConsumer(app.Name, paths[app.Name].Dir, paths, resolve); {
+		case err != nil:
+			return nil, fmt.Errorf("%s: %w", app.Name, err)
+		case c != nil && app.Name == "" && resolve:
+			return nil, errors.New("consumer name is required")
+		case c != nil:
+			consumers = append(consumers, *c)
+		}
+	}
+	if len(consumers) == 0 {
+		return nil, fmt.Errorf("%s: no path app declares a Holon SDK runtime or keeps an MCP server", file)
+	}
+	return consumers, nil
+}
+
+func yamlField(n *yaml.Node, key string) *yaml.Node {
+	for i := 0; n != nil && n.Kind == yaml.MappingNode && i+1 < len(n.Content); i += 2 {
+		if n.Content[i].Value == key {
+			return n.Content[i+1]
+		}
+	}
+	return nil
+}
+
+func addApp(file, app, path string) ([]byte, error) {
+	data, err := os.ReadFile(file)
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Appendf(nil, "apps:\n  - name: %s\n    path: %q\n", app, path), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return nil, fmt.Errorf("%s: %w", file, err)
+	}
+	var apps *yaml.Node
+	if len(doc.Content) > 0 {
+		if node := yamlField(doc.Content[0], "apps"); node != nil && node.Kind == yaml.SequenceNode {
+			apps = node
+		}
+	}
+	if apps == nil {
+		return nil, fmt.Errorf("could not add %s to the apps list in %s; add it there:\n  - name: %s\n    path: %q\n", app, file, app, path)
+	}
+	for _, item := range apps.Content {
+		if name := yamlField(item, "name"); name != nil && name.Value == app {
+			return nil, fmt.Errorf("%s already has an app named %s", file, app)
+		}
+	}
+	var entry yaml.Node
+	_ = entry.Encode(struct {
+		Name string `yaml:"name"`
+		Path string `yaml:"path"`
+	}{app, path})
+	apps.Content = append(apps.Content, &entry)
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	return buf.Bytes(), errors.Join(enc.Encode(&doc), enc.Close())
+}
+
 func selectConsumers(cmd *cobra.Command, servers []string, resolve bool) ([]typegen.Consumer, error) {
 	dir, err := clientDir(cmd.Flags().Arg(0))
 	if err != nil {
@@ -76,8 +181,6 @@ func selectConsumers(cmd *cobra.Command, servers []string, resolve bool) ([]type
 	return consumers, nil
 }
 
-// consumer is the app kept in dir, with -s in place of its declared dependencies. A -s path inside
-// dir names the app's own server instead, which supplies its identity and contract.
 func consumer(dir string, servers []string, resolve bool) (typegen.Consumer, error) {
 	c, err := appConsumer(filepath.Base(dir), dir, nil, resolve && len(servers) == 0)
 	switch {
@@ -111,11 +214,7 @@ func consumer(dir string, servers []string, resolve bool) (typegen.Consumer, err
 	return *c, nil
 }
 
-// appConsumer is the app kept in dir (see typegen.AppConsumer) with the dependencies sh.holon.requires
-// declares beside it and beside its own server, read always and resolved when resolve is set.
-func appConsumer(
-	name, dir string, paths map[string]typegen.Path, resolve bool,
-) (*typegen.Consumer, error) {
+func appConsumer(name, dir string, paths map[string]typegen.Path, resolve bool) (*typegen.Consumer, error) {
 	c, err := typegen.AppConsumer(name, dir)
 	if err != nil || c == nil {
 		return c, err
@@ -146,7 +245,6 @@ func appConsumer(
 	return c, nil
 }
 
-// printContract prints one server's contract document, or writes it to output when given.
 func printContract(cmd *cobra.Command, arg, output string) error {
 	source, err := typegen.ParseSource(arg)
 	if err != nil {
@@ -156,19 +254,17 @@ func printContract(cmd *cobra.Command, arg, output string) error {
 	if err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(document.Metadata, "", "  ")
-	if err != nil {
+	if output == "" {
+		return writeJSON(cmd.OutOrStdout(), document.Metadata)
+	}
+	var buf bytes.Buffer
+	if err := writeJSON(&buf, document.Metadata); err != nil {
 		return err
 	}
-	if output != "" {
-		return os.WriteFile(output, append(data, '\n'), 0o644)
-	}
-	_, err = cmd.OutOrStdout().Write(append(data, '\n'))
-	return err
+	return os.WriteFile(output, buf.Bytes(), 0o644)
 }
 
 func checkTypes(cmd *cobra.Command, c typegen.Consumer) error {
-	// An app with only its own server makes no calls to check.
 	if len(c.Targets) == 0 {
 		return nil
 	}
@@ -215,14 +311,12 @@ func NewCommand(version string, signIn typegen.SignIn) *cobra.Command {
 	check := newCheck("Check the project's MCP tools and its calls to MCP servers",
 		"Check the tools the project's own MCP server lists with flong, print flong's findings in them, and type-check the project's calls "+
 			"to the MCP servers it requires, as holon types check does. holon dev does the same on every change.",
-		`  # Check the current project
-  holon check`, checkTools, checkTypes)
+		"  # Check the current project\n  holon check", checkTools, checkTypes)
 	root.AddCommand(newInit(), newTypes(), check, newList(signIn), newCall(signIn))
 	return root
 }
 
 func newTypes() *cobra.Command {
-	// NoArgs makes removed subcommands such as "types contract" fail instead of printing help.
 	types := &cobra.Command{Use: "types", Short: "Generate and check typed MCP clients and print MCP contracts", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() }}
 	var verbose bool
 	var contract, output string
@@ -237,7 +331,7 @@ func newTypes() *cobra.Command {
 		if output != "" {
 			return errors.New("--output writes a --contract document")
 		}
-		progress := io.Discard
+		var progress io.Writer
 		if verbose {
 			progress = cmd.ErrOrStderr()
 		}
@@ -254,11 +348,6 @@ func newTypes() *cobra.Command {
 	types.AddCommand(generate, newCheck("Type-check the project's calls to MCP servers",
 		"Type-check the project's calls to the MCP servers it requires, using the clients that holon types generate or holon dev wrote. "+
 			"It reads only: no network, no installs, no writes, so it runs beside holon dev, which holds the clients' lock.",
-		`  # Type-check the current project
-  holon types check
-
-  # After changing its dependencies, generate the clients first
-  holon types generate && holon types check`, checkTypes))
-
+		"  # Type-check the current project\n  holon types check\n\n  # After changing its dependencies, generate the clients first\n  holon types generate && holon types check", checkTypes))
 	return types
 }

@@ -4,25 +4,28 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 
 	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/commandenv"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
+	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/om"
 	"github.com/holon-sh/protocol"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"oras.land/oras-go/v2/registry/remote"
+	"oras.land/oras-go/v2/registry/remote/auth"
+	"oras.land/oras-go/v2/registry/remote/credentials"
 )
 
-// ResolveDocument returns one source's contract document without writing anything: a path source
-// is extracted by running its server, a registry or endpoint source is fetched, an OpenAPI document
-// is compiled, and a supplied document is returned as it is.
+// ResolveDocument returns one source's contract document without writing anything.
 func ResolveDocument(ctx context.Context, source Source, options Options) (*Document, error) {
 	o := options.defaults()
 	switch server := source.Server.(type) {
@@ -34,10 +37,9 @@ func ResolveDocument(ctx context.Context, source Source, options Options) (*Docu
 		if err != nil {
 			return nil, err
 		}
-		if prepared.language == "go" {
+		if prepared.language() == "go" {
 			return nil, fmt.Errorf("%s: Go server contracts are not statically extracted", server)
 		}
-		// Printing a contract is how a committed one is regenerated, so a stale file is not an error here.
 		if err := extractSources(ctx, []*preparedSource{prepared}, o, false); err != nil {
 			return nil, err
 		}
@@ -52,8 +54,49 @@ func ResolveDocument(ctx context.Context, source Source, options Options) (*Docu
 	return source.Server.(*Document), nil
 }
 
-// compileOpenAPI is the contract of the tools om serves for the OpenAPI document at path, under the
-// name and version om serves it with.
+// Connect opens an MCP session with a source's running server: an endpoint, or a registry version's
+// streamable-http remote.
+func Connect(ctx context.Context, source Source, options Options) (*mcp.ClientSession, error) {
+	o := options.defaults()
+	location, client := "", o.HTTPClient
+	switch server := source.Server.(type) {
+	case Endpoint:
+		location, client = string(server), endpointClient(source.Alias, server, o)
+	case Registry:
+		d, err := mcpregistry.Fetch(ctx, o.HTTPClient, protocol.RegistryRef(server))
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", server, err)
+		}
+		if location = d.StreamableRemote(); location == "" {
+			return nil, fmt.Errorf("%s publishes no streamable-http remote to connect to", server)
+		}
+		fmt.Fprintf(o.Stderr, "%s: connecting to its remote %s\n", server, location)
+	}
+	session := *client
+	session.Timeout = 0
+	if client.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, client.Timeout)
+		defer cancel()
+	}
+	return dial(ctx, location, &session)
+}
+
+func dial(ctx context.Context, location string, client *http.Client) (*mcp.ClientSession, error) {
+	if err := mcpregistry.ValidateEndpoint(location); err != nil {
+		return nil, err
+	}
+	c := mcp.NewClient(&mcp.Implementation{Name: "holon", Version: "0.0.1"}, &mcp.ClientOptions{Capabilities: &mcp.ClientCapabilities{Extensions: clientExtensions}})
+	if err := mcp.AddSendingCustomMethod[*listEventsParams, *listEventsResult](c, "events/list"); err != nil {
+		return nil, err
+	}
+	session, err := c.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: location, HTTPClient: client, DisableStandaloneSSE: true}, nil)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", location, err)
+	}
+	return session, nil
+}
+
 func compileOpenAPI(ctx context.Context, path OpenAPI) (*Document, error) {
 	data, err := os.ReadFile(string(path))
 	if err != nil {
@@ -73,8 +116,7 @@ func compileOpenAPI(ctx context.Context, path OpenAPI) (*Document, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	identity := Identity{Name: server.Name, Version: cmp.Or(server.Version, unversioned)}
-	return NewDocument(&Metadata{Identity: identity, Schema: contract})
+	return NewDocument(&Metadata{Identity: Identity{Name: server.Name, Version: cmp.Or(server.Version, unversioned)}, Schema: contract})
 }
 
 func endpointClient(alias string, location Endpoint, o Options) *http.Client {
@@ -91,14 +133,11 @@ func endpointClient(alias string, location Endpoint, o Options) *http.Client {
 
 type endpointTransport struct {
 	http.RoundTripper
-	origin   string
-	resource string
-	variable string
-	signIn   SignIn
-
-	mu      sync.Mutex
-	token   string
-	refusal error
+	origin, resource, variable string
+	signIn                     SignIn
+	mu                         sync.Mutex
+	token                      string
+	refusal                    error
 }
 
 func (t *endpointTransport) RoundTrip(request *http.Request) (*http.Response, error) {
@@ -158,13 +197,10 @@ func (t *endpointTransport) send(request *http.Request, token string) (*http.Res
 	return response, err
 }
 
-func refused(response *http.Response) bool {
-	return response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden
+func refused(r *http.Response) bool {
+	return r.StatusCode == http.StatusUnauthorized || r.StatusCode == http.StatusForbidden
 }
 
-// resolveRegistry fetches a registry record, then its first OCI package's
-// contract document or its first streamable-http remote's schemas.
-// A package error is an error; a package without a contract artifact falls through to the remote.
 func resolveRegistry(ctx context.Context, ref Registry, o Options) (*Document, error) {
 	label := ref.String()
 	d, err := mcpregistry.Fetch(ctx, o.HTTPClient, protocol.RegistryRef(ref))
@@ -198,16 +234,9 @@ func resolveRegistry(ctx context.Context, ref Registry, o Options) (*Document, e
 	return nil, fmt.Errorf("%s publishes neither an OCI package with a contract nor a streamable-http remote", label)
 }
 
-// liveContract initializes an MCP session and retrieves its advertised schemas. With a nil identity
-// the server's own serverInfo names the contract; a registry source supplies its record's identity.
-// MCP allows an empty serverInfo version, which SDKs report for a server that does not set one.
-// It talks to the server under a context of its own that ends with ctx: go-sdk takes the protocol
-// version of an MCP request it serves from the context, which a listing made inside a tool call
-// would otherwise send.
 func liveContract(ctx context.Context, location string, identity *Identity, client *http.Client) (*Document, error) {
-	own, cancel := context.WithCancel(context.Background())
+	own, cancel := context.WithCancel(ctx)
 	defer cancel()
-	defer context.AfterFunc(ctx, cancel)()
 	session, err := dial(own, location, client)
 	if err != nil {
 		return nil, err
@@ -232,13 +261,69 @@ func liveContract(ctx context.Context, location string, identity *Identity, clie
 		return NewDocument(&Metadata{Identity: *identity, Schema: contract})
 	}
 	info := cmp.Or(initialized.ServerInfo, &mcp.Implementation{})
-	err = errors.New("the server does not report its name")
-	var document *Document
-	if info.Name != "" {
-		document, err = NewDocument(&Metadata{Identity: Identity{Name: info.Name, Version: cmp.Or(info.Version, unversioned)}, Schema: contract})
+	if info.Name == "" {
+		return nil, fmt.Errorf("%s: the server does not report its name; give the client an alias", location)
 	}
+	document, err := NewDocument(&Metadata{Identity: Identity{Name: info.Name, Version: cmp.Or(info.Version, unversioned)}, Schema: contract})
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w; give the client an alias", location, err)
 	}
 	return document, nil
+}
+
+// DockerCredential looks registry credentials up in the Docker config, by the host being contacted.
+func DockerCredential(env []string) (auth.CredentialFunc, error) {
+	env = commandenv.Environ(env)
+	configDir := commandenv.Value(env, "DOCKER_CONFIG")
+	if configDir == "" {
+		home := commandenv.Value(env, "HOME")
+		if home == "" {
+			var err error
+			if home, err = os.UserHomeDir(); err != nil {
+				return nil, err
+			}
+		}
+		configDir = filepath.Join(home, ".docker")
+	}
+	store, err := credentials.NewStore(filepath.Join(configDir, "config.json"), credentials.StoreOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("read source registry credentials: %w", err)
+	}
+	return credentials.Credential(store), nil
+}
+
+// ReadDocument reads an image index's contract annotation, then the named blob.
+func ReadDocument(ctx context.Context, repository *remote.Repository, descriptor ocispec.Descriptor) (*Document, error) {
+	if !ociimage.IsIndexType(descriptor.MediaType) {
+		return nil, nil
+	}
+	var index ocispec.Index
+	if err := ociimage.FetchJSON(ctx, repository, descriptor, &index); err != nil {
+		return nil, err
+	}
+	if reference := index.Annotations[ociimage.DigestAnnotation]; reference != "" {
+		return FetchDocument(ctx, repository.Blobs(), reference)
+	}
+	return nil, nil
+}
+
+func resolveTypeMetadata(ctx context.Context, image string, o Options) (*Document, error) {
+	named, err := ociimage.Parse(image)
+	if err != nil {
+		return nil, err
+	}
+	repository, err := remote.NewRepository(named.Name())
+	if err != nil {
+		return nil, err
+	}
+	credential, err := DockerCredential(o.Env)
+	if err != nil {
+		return nil, err
+	}
+	repository.Client = &auth.Client{Client: o.HTTPClient, Cache: auth.NewCache(), Credential: credential}
+	descriptor, err := repository.Resolve(ctx, image)
+	if err != nil {
+		return nil, fmt.Errorf("resolve dependency contract for %s: %w", image, err)
+	}
+	return ReadDocument(ctx, repository, descriptor)
 }

@@ -73,17 +73,15 @@ func newCall(signIn typegen.SignIn) *cobra.Command {
 			return err
 		}
 		defer session.Close()
-		// Listing first names the tools when TOOL is wrong and lets the SDK route the call by the tool's
-		// definition.
 		tools, err := collect(session.Tools(cmd.Context(), nil))
 		if err != nil {
 			return err
 		}
-		if !slices.ContainsFunc(tools, func(tool *mcp.Tool) bool { return tool.Name == args[1] }) {
-			names := make([]string, len(tools))
-			for i, tool := range tools {
-				names[i] = tool.Name
-			}
+		names := make([]string, len(tools))
+		for i, t := range tools {
+			names[i] = t.Name
+		}
+		if !slices.Contains(names, args[1]) {
 			return fmt.Errorf("%s has no tool %q; it has %s", args[0], args[1], cmp.Or(strings.Join(names, ", "), "none"))
 		}
 		arguments, err := callArguments(args[2:], raw)
@@ -110,32 +108,24 @@ func newCall(signIn typegen.SignIn) *cobra.Command {
 }
 
 func connect(cmd *cobra.Command, arg string, signIn typegen.SignIn) (*mcp.ClientSession, error) {
-	source, err := target(arg)
+	source, err := typegen.ParseSource(arg)
+	if _, isPath := source.Server.(typegen.Path); err == nil && isPath {
+		requires, reqErr := typegen.Requires(".")
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		if req, ok := requires[arg]; ok {
+			source, err = typegen.RequiredSource(arg, req, typegen.Path{})
+		} else {
+			return nil, fmt.Errorf("%s is not a URL or a dependency the server.json here declares (%s); for a server's source, pass the MCP URL it runs at, such as the one holon dev prints", arg, cmp.Or(strings.Join(slices.Sorted(maps.Keys(requires)), ", "), "none"))
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
 	return typegen.Connect(cmd.Context(), source, typegen.Options{Stderr: cmd.ErrOrStderr(), SignIn: signIn})
 }
 
-// target reads TARGET as a -s value. Only a running server can be listed or called, so a path is
-// instead a dependency the server.json in the working directory declares.
-func target(arg string) (typegen.Source, error) {
-	source, err := typegen.ParseSource(arg)
-	if _, path := source.Server.(typegen.Path); err != nil || !path {
-		return source, err
-	}
-	requires, err := typegen.Requires(".")
-	if err != nil {
-		return typegen.Source{}, err
-	}
-	if requirement, ok := requires[arg]; ok {
-		return typegen.RequiredSource(arg, requirement, typegen.Path{})
-	}
-	return typegen.Source{}, fmt.Errorf("%s is not a URL or a dependency the server.json here declares (%s); for a server's source, pass the MCP URL it runs at, such as the one holon dev prints", arg, cmp.Or(strings.Join(slices.Sorted(maps.Keys(requires)), ", "), "none"))
-}
-
-// catalog is what list prints: the initialize result, then every page of each listing the server
-// advertises. A listing it does not advertise is empty.
 type catalog struct {
 	*mcp.InitializeResult
 	Tools             []*mcp.Tool             `json:"tools"`
@@ -147,16 +137,16 @@ type catalog struct {
 func listCatalog(ctx context.Context, session *mcp.ClientSession) (*catalog, error) {
 	initialized := session.InitializeResult()
 	c := &catalog{InitializeResult: initialized, Tools: []*mcp.Tool{}, Prompts: []*mcp.Prompt{}, Resources: []*mcp.Resource{}, ResourceTemplates: []*mcp.ResourceTemplate{}}
-	capabilities := cmp.Or(initialized.Capabilities, &mcp.ServerCapabilities{})
+	caps := cmp.Or(initialized.Capabilities, &mcp.ServerCapabilities{})
 	var group sync.WaitGroup
-	errs := make([]error, 4)
-	if capabilities.Tools != nil {
+	var errs [4]error
+	if caps.Tools != nil {
 		group.Go(func() { c.Tools, errs[0] = collect(session.Tools(ctx, nil)) })
 	}
-	if capabilities.Prompts != nil {
+	if caps.Prompts != nil {
 		group.Go(func() { c.Prompts, errs[1] = collect(session.Prompts(ctx, nil)) })
 	}
-	if capabilities.Resources != nil {
+	if caps.Resources != nil {
 		group.Go(func() { c.Resources, errs[2] = collect(session.Resources(ctx, nil)) })
 		group.Go(func() {
 			c.ResourceTemplates, errs[3] = collect(session.ResourceTemplates(ctx, nil))
@@ -166,7 +156,7 @@ func listCatalog(ctx context.Context, session *mcp.ClientSession) (*catalog, err
 		})
 	}
 	group.Wait()
-	return c, errors.Join(errs...)
+	return c, errors.Join(errs[:]...)
 }
 
 func collect[T any](items iter.Seq2[T, error]) ([]T, error) {
@@ -186,30 +176,22 @@ func writeCatalog(w io.Writer, c *catalog) {
 	if c.Instructions != "" {
 		fmt.Fprintf(w, "\n%s\n", strings.TrimSpace(c.Instructions))
 	}
-	writeSection(w, "Tools", c.Tools, func(tool *mcp.Tool) (string, string) {
-		return tool.Name + "(" + signature(tool.InputSchema) + ")", tool.Description
-	})
-	writeSection(w, "Prompts", c.Prompts, func(prompt *mcp.Prompt) (string, string) {
-		arguments := make([]string, len(prompt.Arguments))
-		for i, argument := range prompt.Arguments {
-			arguments[i] = argument.Name
-			if !argument.Required {
-				arguments[i] += "?"
+	writeSection(w, "Tools", c.Tools, func(t *mcp.Tool) (string, string) { return t.Name + "(" + signature(t.InputSchema) + ")", t.Description })
+	writeSection(w, "Prompts", c.Prompts, func(p *mcp.Prompt) (string, string) {
+		args := make([]string, len(p.Arguments))
+		for i, a := range p.Arguments {
+			args[i] = a.Name
+			if !a.Required {
+				args[i] += "?"
 			}
 		}
-		return prompt.Name + "(" + strings.Join(arguments, ", ") + ")", prompt.Description
+		return p.Name + "(" + strings.Join(args, ", ") + ")", p.Description
 	})
-	writeSection(w, "Resources", c.Resources, func(resource *mcp.Resource) (string, string) {
-		return resource.URI + "  " + resource.Name, resource.Description
-	})
-	writeSection(w, "Resource templates", c.ResourceTemplates, func(template *mcp.ResourceTemplate) (string, string) {
-		return template.URITemplate + "  " + template.Name, template.Description
-	})
+	writeSection(w, "Resources", c.Resources, func(r *mcp.Resource) (string, string) { return r.URI + "  " + r.Name, r.Description })
+	writeSection(w, "Resource templates", c.ResourceTemplates, func(t *mcp.ResourceTemplate) (string, string) { return t.URITemplate + "  " + t.Name, t.Description })
 }
 
-// writeSection prints a listing's items, each with its description's first line. The JSON output
-// keeps empty listings; here they are left out.
-func writeSection[T any](w io.Writer, title string, items []T, line func(T) (head, description string)) {
+func writeSection[T any](w io.Writer, title string, items []T, line func(T) (string, string)) {
 	if len(items) == 0 {
 		return
 	}
@@ -223,24 +205,13 @@ func writeSection[T any](w io.Writer, title string, items []T, line func(T) (hea
 	}
 }
 
-// signature lists a tool's parameters, the required ones first and the others marked ?. --json prints
-// their schemas.
 func signature(schema any) string {
 	object, _ := schema.(map[string]any)
 	properties, _ := object["properties"].(map[string]any)
-	if len(properties) == 0 {
-		return ""
-	}
 	required, _ := object["required"].([]any)
-	requiredNames := make(map[string]bool, min(len(properties), len(required)))
-	for _, entry := range required {
-		if name, ok := entry.(string); ok {
-			requiredNames[name] = true
-		}
-	}
 	var first, rest []string
 	for _, name := range slices.Sorted(maps.Keys(properties)) {
-		if requiredNames[name] {
+		if slices.Contains(required, any(name)) {
 			first = append(first, name)
 		} else {
 			rest = append(rest, name+"?")
@@ -249,7 +220,6 @@ func signature(schema any) string {
 	return strings.Join(append(first, rest...), ", ")
 }
 
-// callArguments builds a tool call's arguments from --args, then each KEY=VALUE; a later KEY wins.
 func callArguments(pairs []string, raw string) (map[string]any, error) {
 	arguments := map[string]any{}
 	if raw != "" {
@@ -264,15 +234,13 @@ func callArguments(pairs []string, raw string) (map[string]any, error) {
 		}
 		var decoded any
 		if json.Unmarshal([]byte(value), &decoded) != nil {
-			decoded = value // A VALUE that is not JSON is a string.
+			decoded = value
 		}
 		arguments[key] = decoded
 	}
 	return arguments, nil
 }
 
-// writeResult prints a tool result's structured content, or else its text blocks as they are and any
-// other block as JSON.
 func writeResult(w io.Writer, result *mcp.CallToolResult) error {
 	if raw, ok := result.StructuredContent.(json.RawMessage); result.StructuredContent != nil && !(ok && string(raw) == "null") {
 		return writeJSON(w, result.StructuredContent)
@@ -292,8 +260,8 @@ func writeResult(w io.Writer, result *mcp.CallToolResult) error {
 }
 
 func writeJSON(w io.Writer, value any) error {
-	encoder := json.NewEncoder(w)
-	encoder.SetIndent("", "  ")
-	encoder.SetEscapeHTML(false)
-	return encoder.Encode(value)
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	enc.SetEscapeHTML(false)
+	return enc.Encode(value)
 }
