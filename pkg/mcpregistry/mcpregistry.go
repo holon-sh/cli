@@ -42,18 +42,9 @@ type Descriptor struct {
 	Repository  struct {
 		URL string `json:"url"`
 	} `json:"repository"`
-	Remotes  []Transport `json:"remotes"`
-	Packages []Package   `json:"packages"`
-	Meta     struct {
-		Publisher struct {
-			Holon json.RawMessage `json:"sh.holon"`
-		} `json:"io.modelcontextprotocol.registry/publisher-provided"`
-	} `json:"_meta"`
-	Requires  map[string]Requirement `json:"-"`
-	MayAct    []string               `json:"-"`
-	Egress    wire.Egress            `json:"-"`
-	Reach     wire.Reach             `json:"-"`
-	WellKnown []string               `json:"-"`
+	Remotes       []Transport `json:"remotes"`
+	Packages      []Package   `json:"packages"`
+	HolonMetadata `json:"-"`
 }
 
 type HolonMetadata struct {
@@ -128,8 +119,13 @@ func (d *Descriptor) StreamableRemote() string {
 }
 
 func (d *Descriptor) Declare(runtime *wire.BuildRuntime) {
-	runtime.Icons, runtime.Egress, runtime.MayAct, runtime.Reach = d.Icons, d.Egress, d.MayAct, d.Reach
+	runtime.Icons, runtime.Egress, runtime.Reach, runtime.MayAct = d.Icons, d.Egress, d.Reach, nil
 	runtime.Requires = slices.Sorted(maps.Keys(d.Requires))
+	for _, name := range runtime.Requires {
+		if d.Requires[name].MayAct {
+			runtime.MayAct = append(runtime.MayAct, name)
+		}
+	}
 }
 
 func ParseDescriptor(data []byte) (*Descriptor, error) {
@@ -141,37 +137,38 @@ func ParseLocalDescriptor(data []byte) (*Descriptor, error) {
 }
 
 func parseDescriptor(data []byte, decode func([]byte, any) error) (*Descriptor, error) {
-	var d Descriptor
-	if err := json.Unmarshal(data, &d); err != nil {
+	var raw struct {
+		Descriptor
+		Meta struct {
+			Publisher struct {
+				Holon json.RawMessage `json:"sh.holon"`
+			} `json:"io.modelcontextprotocol.registry/publisher-provided"`
+		} `json:"_meta"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, fmt.Errorf("decode server.json: %w", err)
 	}
+	d := &raw.Descriptor
 	if err := (wire.RegistryRef{Name: d.Name, Version: d.Version}).Validate(); err != nil {
-		return &d, err
+		return d, err
 	}
-	if ext := d.Meta.Publisher.Holon; ext != nil {
-		var h HolonMetadata
-		if err := decode(ext, &h); err != nil {
-			return &d, fmt.Errorf("sh.holon metadata: %w", err)
+	if ext := raw.Meta.Publisher.Holon; ext != nil {
+		if err := decode(ext, &d.HolonMetadata); err != nil {
+			return d, fmt.Errorf("sh.holon metadata: %w", err)
 		}
-		if h.Reach != "" && h.Reach != wire.ReachPerson {
-			return &d, fmt.Errorf("sh.holon metadata: reach %q is not %q", h.Reach, wire.ReachPerson)
+		if d.Reach != "" && d.Reach != wire.ReachPerson {
+			return d, fmt.Errorf("sh.holon metadata: reach %q is not %q", d.Reach, wire.ReachPerson)
 		}
-		d.Requires, d.Egress, d.Reach, d.WellKnown = h.Requires, h.Egress, h.Reach, h.WellKnown
 	}
 	for name, ref := range d.Requires {
 		if !wire.ValidAppName(name) {
-			return &d, fmt.Errorf("dependency name %q must produce a valid endpoint environment variable", name)
+			return d, fmt.Errorf("dependency name %q must produce a valid endpoint environment variable", name)
 		}
 		if err := ref.Validate(); err != nil {
-			return &d, fmt.Errorf("dependency %s: %w", name, err)
+			return d, fmt.Errorf("dependency %s: %w", name, err)
 		}
-		if ref.MayAct {
-			d.MayAct = append(d.MayAct, name)
-		}
-		d.Requires[name] = Requirement{RegistryRef: ref.RegistryRef, URL: ref.URL}
 	}
-	slices.Sort(d.MayAct)
-	return &d, nil
+	return d, nil
 }
 
 func (spec DescriptorInput) Parse() (wire.Input, map[string]wire.Input, error) {
