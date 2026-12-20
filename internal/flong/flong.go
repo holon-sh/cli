@@ -11,7 +11,6 @@ package flong
 import "C"
 
 import (
-	"bytes"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"errors"
@@ -42,36 +41,25 @@ func Check(tools []json.RawMessage) ([]Finding, error) {
 	return findings, run("check", tools, &findings)
 }
 
-func Generate(request GenerateRequest) (map[string][]byte, error) {
+func Generate(request GenerateRequest) (map[string]string, error) {
 	var generated map[string]string
-	if err := run("generate", request, &generated); err != nil {
-		return nil, err
-	}
-	files := make(map[string][]byte, len(generated))
-	for path, text := range generated {
-		files[path] = []byte(text)
-	}
-	return files, nil
+	return generated, run("generate", request, &generated)
 }
 
 func run(function string, argument, answer any) error {
-	var request bytes.Buffer
-	request.WriteString(`{"` + function + `":`)
-	if err := jsonv2.MarshalWrite(&request, argument, json.DefaultOptionsV1(), jsonv2.FormatNilSliceAsNull(false)); err != nil {
+	request, err := jsonv2.Marshal(map[string]any{function: argument}, json.DefaultOptionsV1(), jsonv2.FormatNilSliceAsNull(false))
+	if err != nil {
 		return err
 	}
-	request.WriteByte('}')
-	outcome := C.flong_run((*C.char)(unsafe.Pointer(unsafe.SliceData(request.Bytes()))), C.size_t(request.Len()))
+	outcome := C.flong_run((*C.char)(unsafe.Pointer(unsafe.SliceData(request))), C.size_t(len(request)))
 	defer C.flong_free(outcome)
 	text := unsafe.Slice((*byte)(unsafe.Pointer(outcome.text)), outcome.length)
-	switch {
-	case outcome.status == C.FLONG_REFUSED:
+	switch outcome.status {
+	case C.FLONG_REFUSED:
 		return errors.New(string(text))
-	case outcome.status != C.FLONG_ANSWERED:
-		return fmt.Errorf("flong: %s", text)
-	case answer == nil:
-		return nil
-	default:
+	case C.FLONG_ANSWERED:
 		return json.Unmarshal(text, answer)
+	default:
+		return fmt.Errorf("flong: %s", text)
 	}
 }

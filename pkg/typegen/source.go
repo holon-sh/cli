@@ -3,25 +3,549 @@ package typegen
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/go-git/go-git/v5/plumbing/format/config"
 	"github.com/go-git/go-git/v5/plumbing/format/gitignore"
-	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/moby/patternmatcher"
 	"github.com/moby/patternmatcher/ignorefile"
+	"github.com/pelletier/go-toml/v2"
+	"golang.org/x/mod/modfile"
+
+	"github.com/holon-sh/cli/internal/clientutil"
+	"github.com/holon-sh/cli/internal/commandenv"
+	"github.com/holon-sh/cli/pkg/mcpregistry"
+	"github.com/holon-sh/cli/pkg/recipe"
+	"github.com/holon-sh/protocol"
 )
 
-// SourceRules decide which files in an application directory are its source.
+const (
+	dockerignoreFile = ".dockerignore"
+	GoRuntimeModule  = "github.com/holon-sh/sdk-go"
+	PythonRuntime    = "holon-sh"
+	TargetTS         = "ts"
+	TargetUI         = "ui"
+	TargetPy         = "py"
+	TargetGo         = "go"
+)
+
+var (
+	ErrNoRuntime             = errors.New("declares no runtime: depend on holon-sh or holon-ui in package.json, on holon-sh in pyproject.toml, or on " + GoRuntimeModule + " in go.mod")
+	NodePackages             = map[string]string{TargetTS: "holon-sh", TargetUI: "holon-ui"}
+	Manifests                = map[string]string{TargetTS: "package.json", TargetUI: "package.json", TargetPy: "pyproject.toml", TargetGo: "go.mod"}
+	entryFiles               = []string{"server.py", "src/server.py", "server.ts", "src/server.ts", "server.js", "src/server.js", "server.go"}
+	entryLanguages           = map[string]string{".py": "python", ".ts": "typescript", ".js": "typescript", ".go": "go"}
+	appName                  = regexp.MustCompile(`^[a-z]([-a-z0-9]*[a-z0-9])?$`)
+	registryPath             = regexp.MustCompile(`^/v0(?:\.1)?/servers/([^/]+)/versions/([^/]+)$`)
+	serverNamePattern        = regexp.MustCompile(`^[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+$`)
+	wildcardVersion          = regexp.MustCompile(`(^|\.)[xX](\.|$)`)
+	notKey                   = regexp.MustCompile(`[^a-z0-9-]+`)
+	serverMention            = regexp.MustCompile(`(?i)mcp|modelcontextprotocol|holon[-_]sh`)
+	pythonRuntimeRequirement = regexp.MustCompile(`(?i)^\s*holon[-_.]+sh(?:$|[^A-Za-z0-9._-])`)
+)
+
+type Source struct {
+	Alias  string
+	Server Server
+}
+
+type Server interface{ server() }
+
+type Path struct {
+	Dir    string
+	Served *Served
+}
+
+type (
+	Endpoint string
+	Registry protocol.RegistryRef
+	OpenAPI  string
+)
+
+func (p Path) String() string      { return p.Dir }
+func (r Registry) String() string  { return r.Name + "@" + r.Version }
+func (d *Document) String() string { return d.Identity.String() }
+func (Path) server()               {}
+func (Endpoint) server()           {}
+func (Registry) server()           {}
+func (OpenAPI) server()            {}
+func (*Document) server()          {}
+
+type Consumer struct {
+	Name, Dir    string
+	Server       Path
+	Alias        string
+	ServerUnread bool
+	Targets      []string
+	Sources      []Source
+}
+
+type PackageJSON struct {
+	Name, Version, Main                                                   string
+	Scripts                                                               map[string]string
+	Dependencies, DevDependencies, PeerDependencies, OptionalDependencies map[string]string
+}
+
+func (p PackageJSON) Launches() bool { return p.Main != "" || p.Scripts["start"] != "" }
+
+func (p PackageJSON) Declares(pkg string) bool {
+	return p.Dependencies[pkg] != "" || p.DevDependencies[pkg] != "" || p.PeerDependencies[pkg] != "" || p.OptionalDependencies[pkg] != ""
+}
+
+func IsFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
+}
+
+func lexicallyInside(p, root string) bool {
+	rel, err := filepath.Rel(root, p)
+	return err == nil && filepath.IsLocal(rel)
+}
+
+func ServerKey(serverName string) string {
+	key := strings.Trim(notKey.ReplaceAllString(strings.ToLower(serverName[strings.LastIndex(serverName, "/")+1:]), "-"), "-")
+	return strings.TrimRight(key[:min(len(key), 49)], "-")
+}
+
+func ValidServerName(name string) bool {
+	return len(name) <= 200 && serverNamePattern.MatchString(name)
+}
+
+func ParseSource(arg string) (Source, error) {
+	var source Source
+	if alias, rest, ok := strings.Cut(arg, "="); ok && appName.MatchString(alias) {
+		source.Alias, arg = alias, rest
+	}
+	if arg == "" {
+		return source, errors.New("a server path or URL is required")
+	}
+	p, err := filepath.Abs(arg)
+	source.Server = Path{Dir: p}
+	if slices.Contains([]string{".json", ".yaml", ".yml"}, filepath.Ext(p)) {
+		source.Server = OpenAPI(p)
+	}
+	if u, parseErr := url.Parse(arg); parseErr == nil && (u.Scheme == "http" || u.Scheme == "https") {
+		if m := registryPath.FindStringSubmatch(u.EscapedPath()); m != nil {
+			name, _ := url.PathUnescape(m[1])
+			version, _ := url.PathUnescape(m[2])
+			ref := protocol.RegistryRef{Name: name, Version: version, Registry: u.Scheme + "://" + u.Host}
+			source.Server, err = Registry(ref), validRegistryRef(ref)
+		} else {
+			source.Server, err = Endpoint(arg), mcpregistry.ValidateEndpoint(arg)
+		}
+	}
+	if len(source.Alias) > 49 {
+		err = fmt.Errorf("alias %q must be a DNS label of at most 49 characters", source.Alias)
+	}
+	return source, err
+}
+
+func (s Source) key() string {
+	if r, ok := s.Server.(Registry); ok {
+		return "registry:" + protocol.RegistryRef(r).RegistryURL() + "#" + r.String()
+	}
+	return "endpoint:" + s.Alias + "=" + string(s.Server.(Endpoint))
+}
+
+func validRegistryRef(r protocol.RegistryRef) error {
+	if !ValidServerName(r.Name) {
+		return errors.New("server name must have the form namespace/name")
+	}
+	if len(r.Version) > 255 || strings.ContainsAny(r.Version, "^~<>=*| \t\r\n") || wildcardVersion.MatchString(r.Version) {
+		return errors.New("server version must be exact; ranges and latest are unsupported")
+	}
+	return r.Validate()
+}
+
+func parseDescriptor(data []byte) (*mcpregistry.Descriptor, error) {
+	if len(data) > mcpregistry.MaxDescriptorBytes {
+		return nil, errors.New("server descriptor exceeds 1 MiB")
+	}
+	d, err := mcpregistry.ParseLocalDescriptor(data)
+	if err != nil {
+		return nil, err
+	}
+	if err := validRegistryRef(protocol.RegistryRef{Name: d.Name, Version: d.Version}); err != nil {
+		return nil, err
+	}
+	if n := utf8.RuneCountInString(d.Description); n < 1 || n > 100 {
+		return nil, errors.New("server description must contain 1 to 100 characters")
+	}
+	return d, nil
+}
+
+func readDescriptor(dir string) (*mcpregistry.Descriptor, error) {
+	p := filepath.Join(dir, "server.json")
+	data, err := os.ReadFile(p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	var d *mcpregistry.Descriptor
+	if err == nil {
+		d, err = parseDescriptor(data)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", p, err)
+	}
+	return d, nil
+}
+
+func SourceEntry(root string) (string, error) {
+	var entry string
+	for _, name := range entryFiles {
+		p := filepath.Join(root, name)
+		info, err := os.Lstat(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("server entry must be a regular file: %s", p)
+		}
+		if entry != "" {
+			return "", fmt.Errorf("keep exactly one server entry (found %s and %s)", entry, name)
+		}
+		entry = name
+	}
+	return entry, nil
+}
+
+func serverEntry(p string) (root, entry, language string, err error) {
+	info, err := os.Lstat(p)
+	if err != nil {
+		return "", "", "", err
+	}
+	if info.IsDir() {
+		root = p
+		if entry, err = SourceEntry(root); err != nil {
+			return "", "", "", fmt.Errorf("%s: %w", p, err)
+		}
+		if entry == "" {
+			return "", "", "", fmt.Errorf("%s has no server entry: expected one of %s", p, strings.Join(entryFiles, ", "))
+		}
+	} else {
+		if !info.Mode().IsRegular() {
+			return "", "", "", fmt.Errorf("server entry must be a regular file: %s", p)
+		}
+		root, entry = filepath.Dir(p), filepath.Base(p)
+		if filepath.Base(root) == "src" {
+			root, entry = filepath.Dir(root), "src/"+entry
+		}
+		if !slices.Contains(entryFiles, entry) {
+			return "", "", "", fmt.Errorf("%s is not a server entry: expected one of %s", p, strings.Join(entryFiles, ", "))
+		}
+	}
+	return root, filepath.ToSlash(entry), entryLanguages[filepath.Ext(entry)], nil
+}
+
+func AppConsumer(name, dir string) (*Consumer, error) {
+	targets, err := DeclaredTargets(dir)
+	if err != nil {
+		return nil, err
+	}
+	var own Path
+	for _, root := range []string{dir, filepath.Join(dir, "server")} {
+		if info, err := os.Stat(root); err != nil || !info.IsDir() {
+			continue
+		}
+		entry, err := SourceEntry(root)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", root, err)
+		}
+		if entry == "" {
+			continue
+		}
+		if data, err := os.ReadFile(filepath.Join(root, entry)); err != nil {
+			return nil, err
+		} else if !serverMention.Match(data) {
+			continue
+		}
+		if own.Dir != "" {
+			return nil, fmt.Errorf("keep exactly one server entry (found them in %s and %s)", own, root)
+		}
+		own = Path{Dir: root}
+	}
+	if len(targets) == 0 && own.Dir == "" {
+		return nil, nil
+	}
+	return &Consumer{Name: name, Dir: dir, Targets: targets, Server: own}, nil
+}
+
+func Requires(dir string) (map[string]mcpregistry.Requirement, error) {
+	d, err := readDescriptor(dir)
+	if err != nil || d == nil {
+		return nil, err
+	}
+	return d.Requires, nil
+}
+
+func RequiredSource(alias string, r mcpregistry.Requirement, p Path) (Source, error) {
+	source, err := Source{Alias: alias}, error(nil)
+	switch {
+	case p.Dir != "":
+		source.Server = p
+	case r.URL != "":
+		source.Server, err = Endpoint(r.URL), mcpregistry.ValidateEndpoint(r.URL)
+	case r.Name != "":
+		source.Server, err = Registry(r.RegistryRef), validRegistryRef(r.RegistryRef)
+	default:
+		return source, fmt.Errorf("dependency %s has no server to read outside holon dev and holon deploy, which read it from the installation: make it a path app in holon.yaml, name its source with -s, or give it a published version or url in server.json", alias)
+	}
+	if !appName.MatchString(alias) {
+		err = fmt.Errorf("alias %q must be a DNS label of at most 49 characters", alias)
+	}
+	return source, err
+}
+
+func MapClients(consumers []Consumer, options Options) error {
+	o := options.defaults()
+	for _, c := range consumers {
+		for _, target := range c.Targets {
+			if _, err := validateSlot(c.Dir, target); err != nil {
+				return fmt.Errorf("%s: %w", c.Name, err)
+			}
+		}
+	}
+	for _, c := range consumers {
+		for _, target := range c.Targets {
+			pkg, ok := NodePackages[target]
+			if !ok {
+				continue
+			}
+			file := filepath.Join(c.Dir, "package.json")
+			data, err := os.ReadFile(file)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err == nil {
+				if data, err = AddPackageMember(data, "imports", "#"+pkg, "./"+slots[target].directory+"/"+typeScriptModule); err == nil && data != nil {
+					fmt.Fprintf(o.Stderr, "%s: mapped #%s in package.json\n", filepath.Base(c.Dir), pkg)
+					err = os.WriteFile(file, data, 0o644)
+				}
+			}
+			if err != nil {
+				return fmt.Errorf("%s: %w", c.Name, err)
+			}
+		}
+	}
+	return nil
+}
+
+func Install(ctx context.Context, dir string, options Options) ([][]string, error) {
+	o := options.defaults()
+	source, err := os.MkdirTemp("", "holon-install-")
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", dir, err)
+	}
+	defer func() { _ = os.RemoveAll(source) }()
+	root := filepath.Join(source, "source")
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err == nil {
+		_, err = SnapshotSource(filepath.Base(dir), resolved, root)
+	}
+	var steps recipe.Recipe
+	if err == nil {
+		steps, err = recipe.Read(os.DirFS(root))
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", dir, err)
+	}
+	return steps.Build, commandenv.RunEach(ctx, dir, filepath.Base(dir), steps.Install, commandenv.Environ(o.Env), o.Stderr)
+}
+
+func AddPackageMember(data []byte, object, name, value string) ([]byte, error) {
+	entry := fmt.Sprintf("%q: %q", name, value)
+	decoder := jsontext.NewDecoder(bytes.NewReader(data), jsontext.AllowDuplicateNames(true))
+	if token, err := decoder.ReadToken(); err != nil || token.Kind() != '{' {
+		return nil, errors.New("package.json is not a JSON object")
+	}
+	open := int(decoder.InputOffset())
+	newline, indent := " ", ""
+	space := data[open : len(data)-len(bytes.TrimLeft(data[open:], " \t\r\n"))]
+	if i := bytes.LastIndexByte(space, '\n'); i >= 0 {
+		newline, indent = "\n", string(space[i+1:])
+		if i > 0 && space[i-1] == '\r' {
+			newline = "\r\n"
+		}
+	}
+	member := func(start, end int, depth, text string) []byte {
+		insert := "," + newline + depth + indent + text
+		if end == start {
+			insert = newline + depth + indent + text + newline + depth
+		}
+		return slices.Concat(data[:end], []byte(insert), data[end:])
+	}
+	end := open
+	for decoder.PeekKind() != '}' {
+		key, err := decoder.ReadToken()
+		if err != nil {
+			return nil, err
+		}
+		if key.String() == object {
+			if token, err := decoder.ReadToken(); err != nil || token.Kind() != '{' {
+				return nil, fmt.Errorf("package.json %s is not a JSON object", object)
+			}
+			start, last := int(decoder.InputOffset()), int(decoder.InputOffset())
+			for decoder.PeekKind() != '}' {
+				if key, err = decoder.ReadToken(); err != nil || key.String() == name {
+					return nil, err
+				}
+				if err = decoder.SkipValue(); err != nil {
+					return nil, err
+				}
+				last = int(decoder.InputOffset())
+			}
+			return member(start, last, indent, entry), nil
+		}
+		if err = decoder.SkipValue(); err != nil {
+			return nil, err
+		}
+		end = int(decoder.InputOffset())
+	}
+	return member(open, end, "", strconv.Quote(object)+": {"+newline+indent+indent+entry+newline+indent+"}"), nil
+}
+
+func DeclaredTargets(dir string) ([]string, error) {
+	var targets []string
+	var manifest PackageJSON
+	data, err := os.ReadFile(filepath.Join(dir, "package.json"))
+	if err == nil {
+		err = json.Unmarshal(data, &manifest)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	for _, target := range []string{TargetTS, TargetUI} {
+		if manifest.Declares(NodePackages[target]) {
+			targets = append(targets, target)
+		}
+	}
+	if hasPython, err := hasPythonRuntime(dir); err != nil {
+		return nil, err
+	} else if hasPython {
+		targets = append(targets, TargetPy)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "go.mod")); err == nil {
+		if file, err := modfile.ParseLax("go.mod", data, nil); err == nil && slices.ContainsFunc(file.Require, func(r *modfile.Require) bool { return r.Mod.Path == GoRuntimeModule }) {
+			targets = append(targets, TargetGo)
+		}
+	}
+	return targets, nil
+}
+
+func hasPythonRuntime(dir string) (bool, error) {
+	found := false
+	check := func(reqs ...string) { found = found || slices.ContainsFunc(reqs, pythonRuntimeRequirement.MatchString) }
+	for _, name := range []string{"requirements.txt", "requirements.in"} {
+		if data, err := os.ReadFile(filepath.Join(dir, name)); err == nil {
+			for line := range strings.Lines(string(data)) {
+				check(line)
+			}
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "pyproject.toml"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	type poetryTable struct {
+		Dependencies map[string]any `toml:"dependencies"`
+	}
+	var project struct {
+		Project struct {
+			Dependencies         []string            `toml:"dependencies"`
+			OptionalDependencies map[string][]string `toml:"optional-dependencies"`
+		} `toml:"project"`
+		Groups map[string][]any `toml:"dependency-groups"`
+		Tool   struct {
+			UV struct {
+				Dev []string `toml:"dev-dependencies"`
+			} `toml:"uv"`
+			Poetry struct {
+				poetryTable
+				Dev   map[string]any         `toml:"dev-dependencies"`
+				Group map[string]poetryTable `toml:"group"`
+			} `toml:"poetry"`
+			PDM struct {
+				Dev map[string][]string `toml:"dev-dependencies"`
+			} `toml:"pdm"`
+		} `toml:"tool"`
+	}
+	if err := toml.Unmarshal(data, &project); err != nil {
+		return false, fmt.Errorf("%s: %w", filepath.Join(dir, "pyproject.toml"), err)
+	}
+	check(project.Project.Dependencies...)
+	check(project.Tool.UV.Dev...)
+	for _, entries := range project.Groups {
+		for _, entry := range entries {
+			if req, ok := entry.(string); ok {
+				check(req)
+			}
+		}
+	}
+	for _, groups := range []map[string][]string{project.Project.OptionalDependencies, project.Tool.PDM.Dev} {
+		for _, list := range groups {
+			check(list...)
+		}
+	}
+	for _, table := range []map[string]any{project.Tool.Poetry.Dependencies, project.Tool.Poetry.Dev} {
+		check(slices.Collect(maps.Keys(table))...)
+	}
+	for _, group := range project.Tool.Poetry.Group {
+		check(slices.Collect(maps.Keys(group.Dependencies))...)
+	}
+	return found, nil
+}
+
+func manifestIdentity(dir string, targets []string) (Identity, error) {
+	for _, target := range targets {
+		file := filepath.Join(dir, Manifests[target])
+		data, err := os.ReadFile(file)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		var identity Identity
+		if err == nil {
+			switch target {
+			case TargetPy:
+				var manifest struct{ Project Identity }
+				err = toml.Unmarshal(data, &manifest)
+				identity = manifest.Project
+			case TargetGo:
+				identity.Name = modfile.ModulePath(data)
+			default:
+				err = json.Unmarshal(data, &identity)
+			}
+		}
+		if err != nil {
+			return Identity{}, fmt.Errorf("%s: %w", file, err)
+		}
+		if identity.Name != "" {
+			identity.Version = cmp.Or(identity.Version, unversioned)
+			return identity, nil
+		}
+	}
+	return Identity{}, nil
+}
+
 type SourceRules struct {
 	root, top  string
 	docker     *patternmatcher.PatternMatcher
@@ -29,17 +553,25 @@ type SourceRules struct {
 	patterns   map[string][]gitignore.Pattern
 }
 
-// ReadSourceRules reads the source rules of the application at root.
+func CheckoutRoot(dir string) string {
+	for ; filepath.Dir(dir) != dir; dir = filepath.Dir(dir) {
+		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
+			return dir
+		}
+	}
+	return ""
+}
+
 func ReadSourceRules(root string) (*SourceRules, error) {
 	data, err := os.ReadFile(filepath.Join(root, dockerignoreFile))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
 	patterns, err := ignorefile.ReadAll(bytes.NewReader(data))
-	if err != nil {
-		return nil, err
+	var docker *patternmatcher.PatternMatcher
+	if err == nil {
+		docker, err = patternmatcher.New(patterns)
 	}
-	docker, err := patternmatcher.New(patterns)
 	if err != nil {
 		return nil, err
 	}
@@ -52,107 +584,73 @@ func ReadSourceRules(root string) (*SourceRules, error) {
 	if err := config.NewDecoder(bytes.NewReader(data)).Decode(modules); err != nil {
 		return nil, err
 	}
-	submodules := modules.Section("submodule").Subsections
-	s.submodules = make(map[string]bool, len(submodules))
-	for _, module := range submodules {
-		s.submodules[module.Option("path")] = true
+	subs := modules.Section("submodule").Subsections
+	s.submodules = make(map[string]bool, len(subs))
+	for _, m := range subs {
+		s.submodules[m.Option("path")] = true
 	}
 	return s, nil
 }
 
-// CheckoutRoot returns the nearest directory above dir that holds a .git entry, or "" outside a Git checkout.
-func CheckoutRoot(dir string) string {
-	for ; filepath.Dir(dir) != dir; dir = filepath.Dir(dir) {
-		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
-			return dir
-		}
-	}
-	return ""
-}
-
-// Ignored reports whether path is left out of the source, and whether everything below it is too.
-func (s *SourceRules) Ignored(path string, dir bool) (ignored, below bool, err error) {
-	relative, err := filepath.Rel(s.root, path)
-	if !filepath.IsLocal(relative) {
+func (s *SourceRules) Ignored(p string, dir bool) (ignored, below bool, err error) {
+	rel, err := filepath.Rel(s.root, p)
+	if !filepath.IsLocal(rel) {
 		return true, true, err
 	}
-	if relative == "." || relative == dockerignoreFile {
+	if rel == "." || rel == dockerignoreFile {
 		return false, false, nil
 	}
-	relative = filepath.ToSlash(relative)
-	if slices.ContainsFunc(strings.Split(relative, "/"), func(part string) bool {
-		return part == ".git" || strings.HasPrefix(part, generatedTemp)
-	}) || inGeneratedSlot(s.root, path) {
+	rel = filepath.ToSlash(rel)
+	if slices.ContainsFunc(strings.Split(rel, "/"), func(part string) bool { return part == ".git" || strings.HasPrefix(part, generatedTemp) }) {
 		return true, true, nil
 	}
-	if ignored, err := s.gitignored(path, dir); ignored || err != nil {
-		return ignored, true, err
+	for target := range slots {
+		if files, err := readSlot(s.root, target); err == nil && len(files) != 0 && lexicallyInside(p, slotDirectory(s.root, target)) {
+			return true, true, nil
+		}
 	}
-	ignored, err = s.docker.MatchesOrParentMatches(relative)
+	topRel, _ := filepath.Rel(s.top, p)
+	topRel = filepath.ToSlash(topRel)
+	if dir && !s.submodules[topRel] {
+		if _, err := os.Lstat(filepath.Join(p, ".git")); err == nil {
+			return true, true, nil
+		}
+	}
+	if match, err := s.matchGitignore(topRel, strings.Split(topRel, "/"), 0, dir); err != nil || match == gitignore.Exclude {
+		return match == gitignore.Exclude, true, err
+	}
+	ignored, err = s.docker.MatchesOrParentMatches(rel)
 	return ignored, ignored && !s.docker.Exclusions(), err
 }
 
-func (s *SourceRules) gitignored(path string, dir bool) (bool, error) {
-	relative, _ := filepath.Rel(s.top, path)
-	relative = filepath.ToSlash(relative)
-	if dir && !s.submodules[relative] {
-		if _, err := os.Lstat(filepath.Join(path, ".git")); err == nil {
-			return true, nil
-		}
-	}
-	match, err := s.matchGitignore(relative, strings.Split(relative, "/"), 0, dir)
-	return match == gitignore.Exclude, err
-}
-
 func (s *SourceRules) matchGitignore(relative string, parts []string, prefixLen int, dir bool) (gitignore.MatchResult, error) {
-	// Read from the checkout root down so errors surface in path order.
 	folder := strings.TrimSuffix(relative[:prefixLen], "/")
-	patterns, err := s.gitignorePatterns(folder)
-	if err != nil {
-		return gitignore.NoMatch, err
+	patterns, ok := s.patterns[folder]
+	if !ok {
+		data, err := os.ReadFile(filepath.Join(s.top, filepath.FromSlash(folder), ".gitignore"))
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return gitignore.NoMatch, err
+		}
+		for line := range strings.Lines(string(data)) {
+			if line = strings.TrimRight(line, "\r\n"); strings.TrimSpace(line) != "" && !strings.HasPrefix(line, "#") {
+				patterns = append(patterns, gitignore.ParsePattern(line, nil))
+			}
+		}
+		s.patterns[strings.Clone(folder)] = patterns
 	}
 	if len(parts) > 1 {
-		match, err := s.matchGitignore(relative, parts[1:], prefixLen+len(parts[0])+1, dir)
-		if err != nil || match != gitignore.NoMatch {
+		if match, err := s.matchGitignore(relative, parts[1:], prefixLen+len(parts[0])+1, dir); err != nil || match != gitignore.NoMatch {
 			return match, err
 		}
 	}
-
-	// The deepest file and the last matching line within it take precedence.
-	for _, pattern := range slices.Backward(patterns) {
-		if match := pattern.Match(parts, dir); match != gitignore.NoMatch {
+	for _, pat := range slices.Backward(patterns) {
+		if match := pat.Match(parts, dir); match != gitignore.NoMatch {
 			return match, nil
 		}
 	}
 	return gitignore.NoMatch, nil
 }
 
-func (s *SourceRules) gitignorePatterns(folder string) ([]gitignore.Pattern, error) {
-	if patterns, ok := s.patterns[folder]; ok {
-		return patterns, nil
-	}
-	data, err := os.ReadFile(filepath.Join(s.top, filepath.FromSlash(folder), ".gitignore"))
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return nil, err
-	}
-	var patterns []gitignore.Pattern
-	for line := range strings.Lines(string(data)) {
-		if line = strings.TrimRight(line, "\r\n"); strings.TrimSpace(line) != "" && !strings.HasPrefix(line, "#") {
-			patterns = append(patterns, gitignore.ParsePattern(line, nil))
-		}
-	}
-	s.patterns[strings.Clone(folder)] = patterns
-	return patterns, nil
-}
-
-func inGeneratedSlot(root, path string) bool {
-	return slices.ContainsFunc(targets, func(target string) bool {
-		return lexicallyInside(path, slotDirectory(root, target)) && generatedSlot(root, target)
-	})
-}
-
-// SnapshotSource copies dir's source into destination, or only fingerprints it when destination is
-// empty.
 func SnapshotSource(name, dir, destination string) (string, error) {
 	info, err := os.Lstat(dir)
 	if err != nil {
@@ -162,19 +660,19 @@ func SnapshotSource(name, dir, destination string) (string, error) {
 		return "", fmt.Errorf("build context for %s must be a real directory", name)
 	}
 	root, err := filepath.EvalSymlinks(dir)
-	if err != nil {
-		return "", err
+	var rules *SourceRules
+	if err == nil {
+		rules, err = ReadSourceRules(root)
 	}
-	rules, err := ReadSourceRules(root)
 	if err != nil {
 		return "", err
 	}
 	hash := sha256.New()
-	err = filepath.WalkDir(root, func(path string, item fs.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(root, func(p string, item fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		ignored, below, err := rules.Ignored(path, item.IsDir())
+		ignored, below, err := rules.Ignored(p, item.IsDir())
 		if err != nil {
 			return err
 		}
@@ -184,8 +682,8 @@ func SnapshotSource(name, dir, destination string) (string, error) {
 			}
 			return nil
 		}
-		relative, _ := filepath.Rel(root, path)
-		target := filepath.Join(destination, relative)
+		rel, _ := filepath.Rel(root, p)
+		target := filepath.Join(destination, rel)
 		info, err := item.Info()
 		if err != nil {
 			return err
@@ -201,27 +699,25 @@ func SnapshotSource(name, dir, destination string) (string, error) {
 				return err
 			}
 		}
-		_, _ = fmt.Fprintf(hash, "%s\x00%d\x00%d\x00", filepath.ToSlash(relative), info.Mode(), info.Size())
+		_, _ = fmt.Fprintf(hash, "%s\x00%d\x00%d\x00", filepath.ToSlash(rel), info.Mode(), info.Size())
 		if info.Mode()&os.ModeSymlink != 0 {
-			resolved, err := filepath.EvalSymlinks(path)
+			resolved, err := filepath.EvalSymlinks(p)
 			if err != nil {
 				return err
 			}
 			if !clientutil.PathInside(resolved, root) {
-				return fmt.Errorf("source symlink escapes application: %s", relative)
+				return fmt.Errorf("source symlink escapes application: %s", rel)
 			}
 			linked, err := os.Stat(resolved)
 			if err != nil {
 				return err
 			}
-			excluded, _, err := rules.Ignored(resolved, linked.IsDir())
-			if err != nil {
+			if excluded, _, err := rules.Ignored(resolved, linked.IsDir()); err != nil {
 				return err
+			} else if excluded {
+				return fmt.Errorf("source symlink targets an excluded file: %s", rel)
 			}
-			if excluded {
-				return fmt.Errorf("source symlink targets an excluded file: %s", relative)
-			}
-			link, _ := filepath.Rel(filepath.Dir(path), resolved)
+			link, _ := filepath.Rel(filepath.Dir(p), resolved)
 			_, _ = io.WriteString(hash, link)
 			if destination == "" {
 				return nil
@@ -229,9 +725,9 @@ func SnapshotSource(name, dir, destination string) (string, error) {
 			return os.Symlink(link, target)
 		}
 		if !info.Mode().IsRegular() {
-			return fmt.Errorf("unsupported source entry: %s", relative)
+			return fmt.Errorf("unsupported source entry: %s", rel)
 		}
-		input, err := os.Open(path)
+		input, err := os.Open(p)
 		if err != nil {
 			return err
 		}
@@ -250,39 +746,10 @@ func SnapshotSource(name, dir, destination string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if destination == "" {
-		return hex.EncodeToString(hash.Sum(nil)), nil
-	}
-	err = os.Remove(filepath.Join(destination, dockerignoreFile))
-	if errors.Is(err, fs.ErrNotExist) {
-		err = nil
+	if destination != "" {
+		if err = os.Remove(filepath.Join(destination, dockerignoreFile)); errors.Is(err, fs.ErrNotExist) {
+			err = nil
+		}
 	}
 	return hex.EncodeToString(hash.Sum(nil)), err
-}
-
-// entryFiles are the server entry locations, relative to the application root.
-var entryFiles = []string{"server.py", "src/server.py", "server.ts", "src/server.ts", "server.js", "src/server.js", "server.go"}
-
-// SourceEntry returns the one server entry relative to root, or "" when there is none.
-// More than one entry is an error.
-func SourceEntry(root string) (string, error) {
-	var entry string
-	for _, name := range entryFiles {
-		path := filepath.Join(root, name)
-		info, err := os.Lstat(path)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return "", err
-		}
-		if !info.Mode().IsRegular() {
-			return "", fmt.Errorf("server entry must be a regular file: %s", path)
-		}
-		if entry != "" {
-			return "", fmt.Errorf("keep exactly one server entry (found %s and %s)", entry, name)
-		}
-		entry = name
-	}
-	return entry, nil
 }

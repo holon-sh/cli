@@ -1,8 +1,8 @@
-// Package selfupdate keeps the holon that install.sh installed at the newest release.
 package selfupdate
 
 import (
 	"archive/tar"
+	"bytes"
 	"cmp"
 	"compress/gzip"
 	"context"
@@ -37,19 +37,21 @@ const (
 
 var client = &http.Client{Timeout: 10 * time.Minute}
 
-// Command returns holon update, which replaces the holon that install.sh installed with the newest release.
 func Command(version string) *cobra.Command {
-	return &cobra.Command{Use: "update", Short: "Update holon to the newest release", Long: "Update holon to the newest release.\n\nA holon that " + script + " installed also updates itself in the background, at most once an hour. One installed with npm or pip keeps the version its project pins.", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
-		path, err := installed()
-		if err != nil {
-			return err
-		}
-		return update(cmd.Context(), cmd.OutOrStdout(), version, path)
-	}}
+	return &cobra.Command{
+		Use: "update", Short: "Update holon to the newest release",
+		Long: "Update holon to the newest release.\n\nA holon that " + script + " installed also updates itself in the background, at most once an hour. One installed with npm or pip keeps the version its project pins.",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			path, err := installed()
+			if err != nil {
+				return err
+			}
+			return update(cmd.Context(), cmd.OutOrStdout(), version, path)
+		},
+	}
 }
 
-// Start runs holon update in the background when install.sh installed this holon and the last check is
-// over an hour old. The update takes effect from the next run.
 func Start() {
 	path, err := installed()
 	if err != nil {
@@ -116,23 +118,15 @@ func install(ctx context.Context, version, path string) error {
 	if err != nil {
 		return err
 	}
-	download, err := os.CreateTemp(filepath.Dir(path), ".holon-")
+	data, err := clientutil.Get(ctx, client, downloads+"/v"+version+"/"+archive, maxBytes)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(download.Name())
-	defer download.Close()
-	hash := sha256.New()
-	if err := clientutil.Download(ctx, client, downloads+"/v"+version+"/"+archive, maxBytes, io.MultiWriter(download, hash)); err != nil {
-		return err
-	}
-	if !slices.Contains(strings.Split(string(sums), "\n"), hex.EncodeToString(hash.Sum(nil))+"  "+archive) {
+	sum := sha256.Sum256(data)
+	if !slices.Contains(strings.Split(string(sums), "\n"), hex.EncodeToString(sum[:])+"  "+archive) {
 		return fmt.Errorf("%s does not match its SHA256SUMS entry", archive)
 	}
-	if _, err := download.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	gz, err := gzip.NewReader(download)
+	gz, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
 		return fmt.Errorf("%s: %w", archive, err)
 	}
@@ -146,20 +140,16 @@ func install(ctx context.Context, version, path string) error {
 			return fmt.Errorf("%s: %w", archive, err)
 		}
 		if header.Name == "holon" {
-			return replace(path, files)
+			file, err := os.CreateTemp(filepath.Dir(path), ".holon-")
+			if err != nil {
+				return err
+			}
+			defer os.Remove(file.Name())
+			_, err = io.Copy(file, files)
+			if err = cmp.Or(err, file.Chmod(0o755), file.Close()); err != nil {
+				return err
+			}
+			return os.Rename(file.Name(), path)
 		}
 	}
-}
-
-func replace(path string, binary io.Reader) error {
-	file, err := os.CreateTemp(filepath.Dir(path), ".holon-")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(file.Name())
-	_, err = io.Copy(file, binary)
-	if err = cmp.Or(err, file.Chmod(0o755), file.Close()); err != nil {
-		return err
-	}
-	return os.Rename(file.Name(), path)
 }

@@ -22,23 +22,28 @@ import (
 	"sync"
 	"time"
 
+	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/opencontainers/go-digest"
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/term"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/utils/clock"
 	"k8s.io/utils/ptr"
 
 	"github.com/holon-sh/cli/pkg/cli"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
-	"github.com/opencontainers/go-digest"
 )
 
 const (
 	workflowPoll    = time.Second
 	renewalInterval = time.Minute
-
-	// sessionWait is how long the server holds a get_session that names a revision.
-	sessionWait = 30 * time.Second
+	sessionWait     = 30 * time.Second
+	deployingApps   = "Deploying apps"
+	progressItemsID = "holon/items"
 )
 
 type commandConfig struct {
@@ -104,12 +109,10 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 		return manifestSpec{}, err
 	}
 	for i := range resolved.Apps {
-		app := &resolved.Apps[i]
-		if app.resolved.Image == "" {
-			continue
-		}
-		if app.resolved.Image, app.resolved.expects, err = imageExpectations(ctx, app.resolved.Image, options); err != nil {
-			return manifestSpec{}, err
+		if app := &resolved.Apps[i]; app.resolved.Image != "" {
+			if app.resolved.Image, app.resolved.expects, err = imageExpectations(ctx, app.resolved.Image, options); err != nil {
+				return manifestSpec{}, err
+			}
 		}
 	}
 	return resolved, nil
@@ -131,29 +134,36 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, options buildOpt
 		return protocol.AppsRequest{}, err
 	}
 	if options.host != protocol.DevHost {
-		if err := currentTypeSources(prepared); err != nil {
-			return protocol.AppsRequest{}, err
+		for _, app := range prepared.Apps {
+			if p := app.resolved.types; p != nil {
+				fingerprint, err := snapshotSource(app, "")
+				if err != nil {
+					return protocol.AppsRequest{}, err
+				}
+				if fingerprint != p.fingerprint {
+					return protocol.AppsRequest{}, errors.New("application source changed during preparation; discarding the superseded update")
+				}
+			}
 		}
 	}
 	return protocol.AppsRequest{RequestID: strings.ToLower(rand.Text()), Apps: built.declarations()}, nil
 }
 
 func imageDestination(ctx context.Context, manager *Client, host protocol.Host, manifest manifestSpec) (protocol.UploadGrant, error) {
+	if prefix := manager.info.ImageRepositoryPrefix; prefix != "" {
+		registry, repository, _ := strings.Cut(prefix, "/")
+		repositories := make(map[string]string, len(manifest.Apps))
+		for _, app := range manifest.Apps {
+			repositories[app.Name] = repository + "/" + app.Name
+		}
+		return protocol.UploadGrant{Registry: registry, Repositories: repositories}, nil
+	}
 	names := make([]string, 0, len(manifest.Apps))
 	for _, app := range manifest.Apps {
 		names = append(names, app.Name)
 	}
-	if prefix := manager.info.ImageRepositoryPrefix; prefix != "" {
-		registry, repository, _ := strings.Cut(prefix, "/")
-		repositories := make(map[string]string, len(names))
-		for _, name := range names {
-			repositories[name] = repository + "/" + name
-		}
-		return protocol.UploadGrant{Registry: registry, Repositories: repositories}, nil
-	}
 	var grant protocol.UploadGrant
-	upload := protocol.UploadRequest{Apps: names}
-	err := manager.Call(ctx, host, protocol.ToolUploadGrant, upload, &grant)
+	err := manager.Call(ctx, host, protocol.ToolUploadGrant, protocol.UploadRequest{Apps: names}, &grant)
 	return grant, err
 }
 
@@ -171,8 +181,12 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 	recordPath := manager.sessionRecordPath(config.manifest, apps)
 	var session, stored protocol.SessionResponse
 	if config.devTTLSeconds == nil {
-		session = previousSession(ctx, manager, recordPath)
-		stored = session
+		if name, err := readPrivateFile(recordPath); err == nil &&
+			manager.Call(ctx, protocol.DevHost, protocol.ToolRenewSession, protocol.SessionRequest{Session: string(name)}, &session) == nil {
+			stored = session
+		} else {
+			session = protocol.SessionResponse{}
+		}
 	} else if config.devSession != "" {
 		if stored, err = manager.Session(ctx, config.devSession); err != nil && HTTPStatus(err) != http.StatusNotFound {
 			return err
@@ -185,9 +199,9 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 		return err
 	}
 	dev := &devLoop{
-		manager: manager, manifest: resolved, apps: apps, clock: config.clock(), watch: config.watch, started: config.clock().Now(), options: options,
+		manifest: resolved, apps: apps, clock: config.clock(), watch: config.watch, started: config.clock().Now(), options: options,
 		session: session, updating: sets.New[string](), sent: map[string]string{},
-		background: context.WithoutCancel(ctx), recording: map[string]context.CancelCauseFunc{}, accepted: map[string]*preparedTypes{},
+		recording: map[string]context.CancelCauseFunc{}, accepted: map[string]*preparedTypes{},
 	}
 	if dev.unlock, err = lockSources(resolved); err != nil {
 		return err
@@ -199,8 +213,14 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 			dev.sent[app.Name] = ""
 		}
 	}
+	printStarting := func(name string) error {
+		if _, err := fmt.Fprintf(stdout, "Session  %s\n", name); err != nil {
+			return err
+		}
+		return config.output.endpoints(stdout, "Starting", manager, name, resolved.Apps, true)
+	}
 	if dev.session.Name != "" {
-		if err := printStartingEndpoints(stdout, config.output, manager, dev.session.Name, resolved.Apps); err != nil {
+		if err := printStarting(dev.session.Name); err != nil {
 			return err
 		}
 	}
@@ -216,11 +236,10 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 		for _, app := range request.Apps {
 			dev.begin(app.Name)
 		}
-		err = printStartingEndpoints(stdout, config.output, manager, dev.session.Name, resolved.Apps)
+		err = printStarting(dev.session.Name)
 	} else if status := HTTPStatus(err); status < http.StatusBadRequest || status >= http.StatusInternalServerError {
-		console, _ := protocol.HostOrigin(manager.client.baseURL, protocol.ConsoleHost, "")
-		console += "/?environment=" + protocol.ModeDevelopment
-		err = fmt.Errorf("session creation outcome is unknown; inspect sessions at %s before retrying: %w", console, err)
+		console, _ := protocol.HostOrigin(manager.baseURL, protocol.ConsoleHost, "")
+		err = fmt.Errorf("session creation outcome is unknown; inspect sessions at %s/?environment=%s before retrying: %w", console, protocol.ModeDevelopment, err)
 	}
 	if err != nil {
 		return err
@@ -272,23 +291,12 @@ func appsByName(apps []protocol.App) map[string]protocol.App {
 }
 
 func (m *Client) sessionRecordPath(manifest manifestSpec, selection []string) string {
-	fields := make([]string, 0, 3+2*len(manifest.sources))
-	fields = append(fields, m.client.baseURL, manifest.file)
+	fields := []string{m.baseURL, manifest.file}
 	for _, app := range manifest.sources {
 		fields = append(fields, app.Name, app.Path)
 	}
 	fields = append(fields, strings.Join(selection, "\x00"))
-	key := strings.Join(fields, "\x00")
-	return filepath.Join(filepath.Dir(m.statePath), digest.FromString(key).Encoded()+".dev-session")
-}
-
-func previousSession(ctx context.Context, manager *Client, recordPath string) protocol.SessionResponse {
-	var session protocol.SessionResponse
-	name, err := readPrivateFile(recordPath)
-	if err != nil || manager.Call(ctx, protocol.DevHost, protocol.ToolRenewSession, protocol.SessionRequest{Session: string(name)}, &session) != nil {
-		return protocol.SessionResponse{}
-	}
-	return session
+	return filepath.Join(filepath.Dir(m.statePath), digest.FromString(strings.Join(fields, "\x00")).Encoded()+".dev-session")
 }
 
 func (m *Client) sessionAudience(name string) (string, error) {
@@ -296,7 +304,7 @@ func (m *Client) sessionAudience(name string) (string, error) {
 	if name == protocol.ProductionName {
 		mode = protocol.ModeProduction
 	}
-	return protocol.SessionAudience(m.client.baseURL, mode, name)
+	return protocol.SessionAudience(m.baseURL, mode, name)
 }
 
 func ControlPlane(name string) protocol.Host {
@@ -310,12 +318,11 @@ func (m *Client) Session(ctx context.Context, name string) (protocol.SessionResp
 	return m.awaitSession(ctx, name, "")
 }
 
-// awaitSession reads a session once it has moved past revision, the last one the caller saw, which the
-// server waits for up to sessionWait. Without a revision it answers at once.
 func (m *Client) awaitSession(ctx context.Context, name, revision string) (protocol.SessionResponse, error) {
 	var session protocol.SessionResponse
 	request := protocol.GetSessionRequest{SessionRequest: protocol.SessionRequest{Session: name}, Revision: revision}
-	return session, m.Call(ctx, ControlPlane(name), protocol.ToolGetSession, request, &session)
+	err := m.Call(ctx, ControlPlane(name), protocol.ToolGetSession, request, &session)
+	return session, err
 }
 
 func SessionReady(session protocol.SessionResponse) (bool, error) {
@@ -343,8 +350,7 @@ func terminalCondition(condition protocol.Condition) bool {
 }
 
 func runDeploy(ctx context.Context, selection []string, stdout io.Writer, config commandConfig) error {
-	finish := config.output.measure("production", "deploy")
-	defer finish()
+	defer config.output.measure("production", "deploy")()
 	config.output.headline(deployingApps, tea.ProgramStateWorking)
 	manifest := config.manifest
 	manager, err := NewClient(ctx, config.Auth)
@@ -358,10 +364,10 @@ func runDeploy(ctx context.Context, selection []string, stdout io.Writer, config
 	manifest.deployed = appsByName(current.Apps)
 	options := config.buildOptions(manager, protocol.AdminHost)
 	resolved, err := resolveManifest(ctx, options, manifest, selection...)
-	if err != nil {
-		return err
+	var revision *protocol.Revision
+	if err == nil {
+		revision, err = sourceRevision(ctx, resolved.Apps)
 	}
-	revision, err := sourceRevision(ctx, resolved.Apps)
 	if err != nil {
 		return err
 	}
@@ -372,13 +378,13 @@ func runDeploy(ctx context.Context, selection []string, stdout io.Writer, config
 	}
 	desired.Revision = revision
 	for _, app := range desired.Apps {
-		config.output.working(app.Name)
+		config.output.status(app.Name, "", tea.ProgramStateWorking)
 	}
 	accepted, err := replaceExecution(ctx, manager, protocol.ProductionName, current, desired)
-	if err != nil {
-		return err
+	var ready protocol.SessionResponse
+	if err == nil {
+		ready, err = waitSessionReady(ctx, manager, accepted, config.output)
 	}
-	ready, err := waitSessionReady(ctx, manager, accepted, config.output)
 	if err != nil {
 		return err
 	}
@@ -402,8 +408,7 @@ func sourceRevision(ctx context.Context, apps []manifestApp) (*protocol.Revision
 		if root == "" || checkout != "" && root != checkout {
 			return nil, nil
 		}
-		checkout = root
-		paths = append(paths, app.Path)
+		checkout, paths = root, append(paths, app.Path)
 	}
 	if checkout == "" {
 		return nil, nil
@@ -423,10 +428,10 @@ func sourceRevision(ctx context.Context, apps []manifestApp) (*protocol.Revision
 
 func gitStatusRevision(command *exec.Cmd) (protocol.Revision, error) {
 	stdout, err := command.StdoutPipe()
-	if err != nil {
-		return protocol.Revision{}, err
+	if err == nil {
+		err = command.Start()
 	}
-	if err := command.Start(); err != nil {
+	if err != nil {
 		return protocol.Revision{}, err
 	}
 	status := bufio.NewReader(stdout)
@@ -451,8 +456,7 @@ func gitStatusRevision(command *exec.Cmd) (protocol.Revision, error) {
 }
 
 func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.SessionResponse, output *progressOutput) (protocol.SessionResponse, error) {
-	finish := output.measure(accepted.Name, "rollout")
-	defer finish()
+	defer output.measure(accepted.Name, "rollout")()
 	session := accepted
 	for {
 		if session.UID != accepted.UID || len(protocol.ChangedApps(session.Apps, accepted.Apps)) != 0 || session.Generation < accepted.Generation {
@@ -473,8 +477,6 @@ func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.Se
 	}
 }
 
-const deployingApps = "Deploying apps"
-
 func reportSessionProgress(session protocol.SessionResponse, output *progressOutput, rollout bool) {
 	headline, state := watching, tea.ProgramStateIdle
 	if lifecycle := ptr.Deref(session.Lifecycle, protocol.LifecycleStatus{}); lifecyclePending(session) && lifecycle.Hook != "" {
@@ -485,15 +487,10 @@ func reportSessionProgress(session protocol.SessionResponse, output *progressOut
 	output.headline(headline, state)
 }
 
-func printStartingEndpoints(stdout io.Writer, output *progressOutput, manager *Client, name string, apps []manifestApp) error {
-	if _, err := fmt.Fprintf(stdout, "Session  %s\n", name); err != nil {
-		return err
-	}
-	return output.endpoints(stdout, "Starting", manager, name, apps, true)
+func browserURL(audience string, app protocol.App) string {
+	return audience + strings.TrimSuffix(protocol.AppBrowserMount(app), "/") + "/"
 }
 
-// summary lists the endpoints of apps, the ones a command acted on, not the rest of session name. Only a source app can
-// export a frontend; a remote, registry or image app has no page the CLI knows of.
 func (m *Client) summary(name string, apps []manifestApp) (string, error) {
 	audience, err := m.sessionAudience(name)
 	if err != nil || len(apps) == 0 {
@@ -510,16 +507,12 @@ func (m *Client) summary(name string, apps []manifestApp) (string, error) {
 	return string(append(output, '\n')), nil
 }
 
-func browserURL(audience string, app protocol.App) string {
-	return audience + strings.TrimSuffix(protocol.AppBrowserMount(app), "/") + "/"
-}
-
 func (m *Client) pages(ctx context.Context, session protocol.SessionResponse) ([]protocol.SessionEndpoint, error) {
 	audience, err := m.sessionAudience(session.Name)
-	if err != nil {
-		return nil, err
+	var token string
+	if err == nil {
+		token, err = m.controlToken(ctx)
 	}
-	token, err := m.controlToken(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -528,7 +521,7 @@ func (m *Client) pages(ctx context.Context, session protocol.SessionResponse) ([
 	for i, app := range session.Apps {
 		endpoint := protocol.SessionEndpoint{Name: app.Name, URL: browserURL(audience, app)}
 		probes.Go(func() {
-			if m.client.serves(ctx, endpoint.URL, audience, token) {
+			if m.serves(ctx, endpoint.URL, audience, token) {
 				pages[i] = endpoint
 			}
 		})
@@ -537,8 +530,6 @@ func (m *Client) pages(ctx context.Context, session protocol.SessionResponse) ([
 	return slices.DeleteFunc(pages, func(p protocol.SessionEndpoint) bool { return p.Name == "" }), nil
 }
 
-// StreamLogs follows session logs until ctx ends or the server rejects the request. A dropped stream resumes from
-// the last record received, skipping the records the server replays.
 func (m *Client) StreamLogs(ctx context.Context, input protocol.SessionLogsRequest, stdout io.Writer) error {
 	records := &resumingWriter{out: stdout}
 	query := url.Values{"follow": {"true"}}
@@ -558,11 +549,12 @@ func (m *Client) StreamLogs(ctx context.Context, input protocol.SessionLogsReque
 		token, err := m.controlToken(ctx)
 		if err == nil {
 			logPath := (&url.URL{Path: path.Join(protocol.APIPathSessions, input.Session, "logs"), RawQuery: query.Encode()}).String()
-			err = m.client.send(ctx, logPath, apiRequest{Host: ControlPlane(input.Session), Token: token, Stream: records}, nil)
+			err = m.send(ctx, logPath, apiRequest{Host: ControlPlane(input.Session), Token: token, Stream: records}, nil)
 		} else if !errors.Is(err, errRefreshFailed) {
 			return err
 		}
-		if records.err != nil || !resumable(err) {
+		status := HTTPStatus(err)
+		if records.err != nil || status != 0 && status < http.StatusInternalServerError || errors.Is(err, errMalformedResponse) || errors.Is(err, errResponseTooLarge) {
 			return err
 		}
 		if !records.last.Equal(received) {
@@ -578,8 +570,6 @@ func (m *Client) StreamLogs(ctx context.Context, input protocol.SessionLogsReque
 	}
 }
 
-// resumingWriter writes whole log lines, tracking the timestamp that leads each record. Records not after the last
-// one written, with their continuation lines, are replays and are dropped.
 type resumingWriter struct {
 	out     io.Writer
 	last    time.Time
@@ -588,9 +578,7 @@ type resumingWriter struct {
 	err     error
 }
 
-func logTime(at time.Time) string {
-	return at.Local().Format(time.TimeOnly)
-}
+func logTime(at time.Time) string { return at.Local().Format(time.TimeOnly) }
 
 func (w *resumingWriter) Write(p []byte) (int, error) {
 	var kept []byte
@@ -621,4 +609,455 @@ func (w *resumingWriter) Write(p []byte) (int, error) {
 		}
 	}
 	return len(p), nil
+}
+
+func replaceExecution(ctx context.Context, manager *Client, name string,
+	baseline protocol.SessionResponse, desired protocol.AppsRequest, remove ...string,
+) (protocol.SessionResponse, error) {
+	current := baseline
+	desired.RequestID = cmp.Or(desired.RequestID, strings.ToLower(rand.Text()))
+	for range 3 {
+		token, err := manager.controlToken(ctx)
+		if err != nil {
+			return protocol.SessionResponse{}, err
+		}
+		input := protocol.UpdateSessionRequest{
+			SessionRequest:    protocol.SessionRequest{Session: name},
+			WritePrecondition: protocol.WritePrecondition{ExpectedRevision: current.Revision, CreateOnly: current.Revision == ""},
+			Desired:           desired, Remove: remove,
+		}
+		var accepted protocol.SessionResponse
+		if err = manager.callWithToken(ctx, ControlPlane(name), token, protocol.ToolUpdateSession, input, &accepted); err == nil {
+			return retryOperation(ctx, manager, accepted)
+		}
+		status := HTTPStatus(err)
+		precondition := status == http.StatusPreconditionFailed
+		if status != 0 && !precondition && status < 500 {
+			return protocol.SessionResponse{}, err
+		}
+		latest, readErr := manager.Session(ctx, name)
+		if readErr != nil {
+			return protocol.SessionResponse{}, errors.Join(err, readErr)
+		}
+		if current.UID != "" && latest.UID != current.UID {
+			return protocol.SessionResponse{}, errors.New("execution identity changed")
+		}
+		names := sets.New(remove...)
+		for _, app := range desired.Apps {
+			names.Insert(app.Name)
+		}
+		filter := func(apps []protocol.App) []protocol.App {
+			return slices.DeleteFunc(slices.Clone(apps), func(a protocol.App) bool { return !names.Has(a.Name) })
+		}
+		latestNamed := filter(latest.Apps)
+		if len(protocol.ChangedApps(latestNamed, desired.Apps)) == 0 {
+			return retryOperation(ctx, manager, latest)
+		}
+		if !precondition {
+			return protocol.SessionResponse{}, errors.New("replacement outcome conflicts with current desired state")
+		}
+		if baseline.Revision == "" {
+			return protocol.SessionResponse{}, errors.New("execution was created concurrently")
+		}
+		if concurrent := protocol.ChangedApps(filter(baseline.Apps), latestNamed); len(concurrent) != 0 {
+			return protocol.SessionResponse{}, errors.New("another deploy changed " + strings.Join(concurrent, ", ") + " while this one was in progress")
+		}
+		current = latest
+	}
+	return protocol.SessionResponse{}, errors.New("execution kept changing after three write attempts")
+}
+
+func lifecyclePending(s protocol.SessionResponse) bool {
+	lc := ptr.Deref(s.Lifecycle, protocol.LifecycleStatus{})
+	return s.Operation != nil && (lc.ID != s.Operation.ID || lc.Phase != protocol.PhaseSucceeded)
+}
+
+func lifecycleFailed(s protocol.SessionResponse) bool {
+	lc := ptr.Deref(s.Lifecycle, protocol.LifecycleStatus{})
+	return s.Operation != nil && lc.Phase == protocol.PhaseFailed && lc.Retry == s.Operation.Retry
+}
+
+func (m *Client) authorizeOperation(ctx context.Context, s protocol.SessionResponse) error {
+	lc := ptr.Deref(s.Lifecycle, protocol.LifecycleStatus{})
+	if !lifecyclePending(s) || m.info.OAuth == nil || lc.ID != s.Operation.ID || lc.Hook == "" || lc.Phase == protocol.PhaseFailed {
+		return nil
+	}
+	key := s.UID + "/" + s.Operation.ID
+	if m.hookSent[key].After(time.Now()) {
+		return nil
+	}
+	audience, err := m.sessionAudience(s.Name)
+	if err != nil {
+		return err
+	}
+	token, err := m.resourceToken(ctx, audience)
+	if err != nil {
+		return fmt.Errorf("authorize lifecycle: %w", err)
+	}
+	err = m.Call(ctx, ControlPlane(s.Name), protocol.ToolAuthorizeLifecycle, protocol.AuthorizeLifecycleRequest{
+		SessionRequest: protocol.SessionRequest{Session: s.Name}, Operation: s.Operation.ID, AccessToken: token.AccessToken,
+	}, nil)
+	if err == nil {
+		m.hookSent[key] = time.Now().Add(min(time.Minute, time.Until(token.Expiry.Add(-accessSafety))))
+	}
+	return err
+}
+
+func retryOperation(ctx context.Context, manager *Client, s protocol.SessionResponse) (protocol.SessionResponse, error) {
+	if !lifecycleFailed(s) {
+		return s, nil
+	}
+	var result protocol.SessionResponse
+	err := manager.Call(ctx, ControlPlane(s.Name), protocol.ToolRetryLifecycle, protocol.RetryLifecycleRequest{
+		SessionRequest: protocol.SessionRequest{Session: s.Name}, Operation: s.Operation.ID, ExpectedRevision: s.Revision,
+	}, &result)
+	return result, err
+}
+
+func (m *Client) DeleteSession(ctx context.Context, name, uid string, skip bool) error {
+	for range 3 {
+		current, err := m.Session(ctx, name)
+		if HTTPStatus(err) == http.StatusNotFound {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		uid = cmp.Or(uid, current.UID)
+		if uid != current.UID {
+			return errors.New("execution identity changed; refusing deletion")
+		}
+		var result protocol.DeleteSessionResult
+		err = m.Call(ctx, ControlPlane(name), protocol.ToolDeleteSession, protocol.DeleteSessionRequest{
+			SessionRequest: protocol.SessionRequest{Session: name}, ExpectedRevision: current.Revision, SkipHooks: skip,
+		}, &result)
+		if HTTPStatus(err) == http.StatusPreconditionFailed {
+			continue
+		}
+		if err != nil || result.Deleted {
+			return err
+		}
+		if _, err := retryOperation(ctx, m, current); err != nil {
+			return err
+		}
+		return wait.PollUntilContextCancel(ctx, workflowPoll, true, func(ctx context.Context) (bool, error) {
+			s, err := m.Session(ctx, name)
+			if HTTPStatus(err) == http.StatusNotFound {
+				return true, nil
+			}
+			if err != nil {
+				return false, err
+			}
+			if s.UID != uid {
+				return false, errors.New("execution identity changed")
+			}
+			if lifecycleFailed(s) {
+				return false, errors.New("session failed: " + s.Lifecycle.Message)
+			}
+			return false, m.authorizeOperation(ctx, s)
+		})
+	}
+	return errors.New("execution kept changing during deletion")
+}
+
+type progressOutput struct {
+	mu               sync.Mutex
+	program          *tea.Program
+	writer           io.Writer
+	verbose          bool
+	clock            clock.PassiveClock
+	renderer         errgroup.Group
+	statuses         map[string]tea.ProgramStatus
+	started          map[string]time.Time
+	found            map[string]string
+	preview, printed string
+}
+
+func newProgressOutput(stdout, stderr io.Writer, verbose bool, clk clock.PassiveClock) (*progressOutput, io.Writer, io.Writer) {
+	output := &progressOutput{
+		writer: &buildLog{writer: stderr}, verbose: verbose, clock: clk,
+		statuses: map[string]tea.ProgramStatus{}, started: map[string]time.Time{}, found: map[string]string{},
+	}
+	_, outTerm := terminalFile(stdout)
+	_, errTerm := terminalFile(stderr)
+	if !outTerm || !errTerm {
+		return output, stdout, output.writer
+	}
+	output.program = tea.NewProgram(&progressModel{spinner: spinner.New(spinner.WithSpinner(spinner.MiniDot))},
+		tea.WithOutput(stderr), tea.WithInput(nil), tea.WithoutSignalHandler())
+	output.writer = output
+	output.renderer.Go(func() error { _, err := output.program.Run(); return err })
+	output.program.Send(tea.RawMsg{Msg: ansi.ClearProgramStatusID(progressStatusID(""))})
+	return output, output, output
+}
+
+func terminalFile(stream any) (*os.File, bool) {
+	file, ok := stream.(*os.File)
+	return file, ok && term.IsTerminal(int(file.Fd()))
+}
+
+func (o *progressOutput) Write(data []byte) (int, error) {
+	o.program.Send(tea.Printf("%s", strings.TrimSuffix(string(data), "\n"))())
+	return len(data), nil
+}
+
+func (o *progressOutput) headline(message string, state tea.ProgramState) {
+	o.status("", message, state)
+}
+
+func (o *progressOutput) failed(app, reason, output string) {
+	lines := slices.DeleteFunc(strings.Split(output, "\n"), func(l string) bool { return strings.TrimSpace(l) == "" })
+	if !o.verbose {
+		lines = lines[max(0, len(lines)-10):]
+	}
+	message := strings.TrimSuffix("failed: "+reason, ": ")
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if len(lines) == 0 {
+		o.show(app, message, tea.ProgramStateError)
+		return
+	}
+	status := newProgressStatus(app, message, tea.ProgramStateError)
+	o.statuses[app] = status
+	if o.program != nil {
+		o.publish(status, ansi.SetProgramStatus(status), app, message)
+	}
+	_, _ = fmt.Fprintln(o.writer, strings.TrimSpace(app+" "+message)+"\n  "+strings.Join(lines, "\n  "))
+}
+
+func (o *progressOutput) showUnlessError(app string, state tea.ProgramState, message func() string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.statuses[app].State != tea.ProgramStateError {
+		o.show(app, message(), state)
+	}
+}
+
+func (o *progressOutput) ready(app string) {
+	o.showUnlessError(app, tea.ProgramStateDone, func() string { return fmt.Sprintf("ready in %.1f s", o.clock.Since(o.started[app]).Seconds()) })
+}
+
+func (o *progressOutput) unrecorded(app string, cause error) {
+	o.showUnlessError(app, tea.ProgramStateError, func() string { return fmt.Sprintf("serves this save, but a restart loses it: %v", cause) })
+}
+
+func (o *progressOutput) status(name, message string, state tea.ProgramState) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.show(name, message, state)
+}
+
+func (o *progressOutput) show(name, message string, state tea.ProgramState) {
+	if prev, shown := o.statuses[name]; shown && prev.Message == message && prev.State == state {
+		return
+	} else if state == tea.ProgramStateWorking && prev.State != tea.ProgramStateWorking {
+		o.started[name] = o.clock.Now()
+	}
+	status := newProgressStatus(name, message, state)
+	o.statuses[name] = status
+	o.publish(status, ansi.SetProgramStatus(status), name, message)
+}
+
+func (o *progressOutput) problem(name string, err error) {
+	if o == nil {
+		return
+	}
+	if err != nil {
+		o.status(name, err.Error(), tea.ProgramStateError)
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if _, shown := o.statuses[name]; shown {
+		delete(o.statuses, name)
+		o.publish(progressRemove(name), ansi.ClearProgramStatusID(progressStatusID(name)), name, "ok")
+	}
+}
+
+func (o *progressOutput) findings(app string, findings []typegen.Finding) {
+	if o == nil {
+		return
+	}
+	var text strings.Builder
+	for _, f := range findings {
+		fmt.Fprintf(&text, "%s: %s\n", app, f.Message)
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.found[app] != text.String() {
+		o.found[app] = text.String()
+		_, _ = io.WriteString(o.writer, text.String())
+	}
+}
+
+func (o *progressOutput) publish(change tea.Msg, report, name, message string) {
+	if o.program == nil {
+		if message != "" {
+			_, _ = fmt.Fprintln(o.writer, strings.TrimSpace(name+" "+message))
+		}
+		return
+	}
+	o.program.Send(change)
+	o.program.Send(tea.RawMsg{Msg: report})
+}
+
+func progressStatusID(title string) string {
+	if title == "" {
+		return "holon"
+	}
+	return progressItemsID + "/" + digest.FromBytes([]byte(title)).Encoded()[:16]
+}
+
+func newProgressStatus(title, message string, state tea.ProgramState) tea.ProgramStatus {
+	return tea.ProgramStatus{App: "holon", ID: progressStatusID(title), Title: title, Message: message, State: state}
+}
+
+type (
+	progressPreview  string
+	progressRemove   string
+	progressFinished tea.ProgramStatus
+)
+
+func (o *progressOutput) endpoints(stdout io.Writer, heading string, manager *Client, name string, apps []manifestApp, provisional bool) error {
+	block, err := manager.summary(name, apps)
+	if err != nil || block == "" {
+		return err
+	}
+	text := "\n" + heading + "\n" + block
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.program != nil {
+		if !provisional {
+			_, _ = o.Write([]byte(text))
+			text = ""
+		}
+		o.preview = text
+		o.program.Send(progressPreview(text))
+		return nil
+	}
+	if block == o.printed {
+		text = heading + "\n"
+	}
+	o.printed = block
+	_, err = io.WriteString(stdout, text)
+	return err
+}
+
+func (o *progressOutput) finish(err error, message string) error {
+	if o.program != nil {
+		state := tea.ProgramStateDone
+		if err != nil {
+			state, message = tea.ProgramStateError, err.Error()
+			if errors.Is(err, context.Canceled) {
+				state, message = tea.ProgramStateIdle, "Canceled"
+			}
+		}
+		status := newProgressStatus("", message, state)
+		o.mu.Lock()
+		if o.preview != "" {
+			_, _ = o.Write([]byte(o.preview))
+			o.program.Send(progressPreview(""))
+		}
+		o.program.Send(tea.RawMsg{Msg: ansi.ClearProgramStatusID(progressItemsID)})
+		o.publish(progressFinished(status), ansi.SetProgramStatus(status), "", message)
+		o.program.Quit()
+		o.mu.Unlock()
+	}
+	return o.renderer.Wait()
+}
+
+func (o *progressOutput) logs() io.Writer {
+	if o == nil || !o.verbose {
+		return io.Discard
+	}
+	return o.writer
+}
+
+func (o *progressOutput) measure(name, phase string) func() {
+	if o == nil || !o.verbose {
+		return func() {}
+	}
+	started := o.clock.Now()
+	return func() {
+		_, _ = fmt.Fprintf(o.writer, "Timing %s %s: %s\n", name, phase, o.clock.Since(started).Round(time.Millisecond))
+	}
+}
+
+type progressModel struct {
+	preview string
+	items   []tea.ProgramStatus
+	status  tea.ProgramStatus
+	spinner spinner.Model
+}
+
+func (m *progressModel) Init() tea.Cmd { return nil }
+
+func (m *progressModel) Update(message tea.Msg) (tea.Model, tea.Cmd) {
+	find := func(title string) (int, bool) {
+		return slices.BinarySearchFunc(m.items, title, func(r tea.ProgramStatus, t string) int { return strings.Compare(r.Title, t) })
+	}
+	switch change := message.(type) {
+	case progressPreview:
+		m.preview = string(change)
+		return m, nil
+	case tea.ProgramStatus:
+		if change.Title == "" {
+			m.status = change
+		} else if i, ok := find(change.Title); ok {
+			m.items[i] = change
+		} else {
+			m.items = slices.Insert(m.items, i, change)
+		}
+	case progressRemove:
+		if i, ok := find(string(change)); ok {
+			m.items = slices.Delete(m.items, i, i+1)
+		}
+	case progressFinished:
+		m.status = tea.ProgramStatus(change)
+		for i := range m.items {
+			if m.items[i].State == tea.ProgramStateWorking {
+				m.items[i].State, m.items[i].Message = tea.ProgramStateIdle, "not updated"
+			}
+		}
+		return m, nil
+	default:
+		var cmd tea.Cmd
+		m.spinner, cmd = m.spinner.Update(message)
+		if cmd != nil && m.status.State != tea.ProgramStateWorking &&
+			!slices.ContainsFunc(m.items, func(s tea.ProgramStatus) bool { return s.State == tea.ProgramStateWorking }) {
+			cmd = nil
+		}
+		return m, cmd
+	}
+	return m, m.spinner.Tick
+}
+
+func (m *progressModel) indicator(state tea.ProgramState) string {
+	if state == tea.ProgramStateWorking {
+		return m.spinner.View()
+	}
+	return cmp.Or(map[tea.ProgramState]string{tea.ProgramStateDone: "✓", tea.ProgramStateError: "✗"}[state], " ")
+}
+
+func (m *progressModel) View() tea.View {
+	var b strings.Builder
+	b.WriteString(m.preview)
+	for _, item := range m.items {
+		_, _ = fmt.Fprintf(&b, "  %s %s  %s\n", m.indicator(item.State), item.Title, item.Message)
+	}
+	if m.status.Message != "" {
+		_, _ = fmt.Fprintf(&b, "%s %s", m.indicator(m.status.State), m.status.Message)
+	}
+	return tea.NewView(b.String())
+}
+
+type buildLog struct {
+	mu     sync.Mutex
+	writer io.Writer
+}
+
+func (l *buildLog) Write(data []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.writer.Write(data)
 }

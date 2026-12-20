@@ -1,0 +1,62 @@
+package clientutil
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"path/filepath"
+)
+
+var ErrContentTooLarge = errors.New("content exceeds the size limit")
+
+// Bearer returns a copy of request that carries token only if it goes to origin (scheme://host), redirects included.
+func Bearer(request *http.Request, origin, token string) *http.Request {
+	request = request.Clone(request.Context())
+	if token != "" && request.URL.Scheme+"://"+request.URL.Host == origin {
+		request.Header.Set("Authorization", "Bearer "+token)
+	}
+	return request
+}
+
+// Get reads at most limit bytes of the 200 response to a GET of location.
+func Get(ctx context.Context, client *http.Client, location string, limit int64) ([]byte, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, location, nil)
+	if err != nil {
+		return nil, err
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GET %s: HTTP %d", location, response.StatusCode)
+	}
+	data, err := ReadLimited(response.Body, limit)
+	if err != nil {
+		return nil, fmt.Errorf("GET %s: %w", location, err)
+	}
+	return data, nil
+}
+
+func ReadLimited(reader io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	if err == nil && int64(len(data)) > limit {
+		return nil, ErrContentTooLarge
+	}
+	return data, err
+}
+
+// PathInside reports whether path is dir or lies under it, once both have their symlinks resolved.
+func PathInside(path, dir string) bool {
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		path = real
+	}
+	if real, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = real
+	}
+	relative, err := filepath.Rel(dir, path)
+	return err == nil && filepath.IsLocal(relative)
+}

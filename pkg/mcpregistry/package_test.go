@@ -2,6 +2,8 @@ package mcpregistry
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -10,20 +12,48 @@ import (
 	"github.com/holon-sh/protocol"
 )
 
+func TestFetch(t *testing.T) {
+	record := `{"server":{"name":"com.example/analytics","version":"1.0.0","_meta":{"` + PublisherMetadata + `":{"sh.holon":{"future":true,"requires":{"search":{"name":"com.example/search","version":"1.0.0","headers":[]}}}}}}}`
+	for _, test := range []struct {
+		name, body, want string
+		status           int
+	}{
+		{"metadata from a newer Holon", record, "", 200},
+		{"wrong identity", strings.ReplaceAll(record, "1.0.0", "2.0.0"), "different server name or version", 200},
+		{"oversized descriptor", record + strings.Repeat(" ", MaxDescriptorBytes), "limit", 200},
+		{"unavailable", record, "HTTP 503", 503},
+		{"redirect off a valid registry", "", "must be an HTTPS URL", 302},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Location", "http://registry.example/")
+				w.WriteHeader(test.status)
+				_, _ = w.Write([]byte(test.body))
+			}))
+			defer server.Close()
+			descriptor, err := Fetch(t.Context(), nil, protocol.RegistryRef{Name: "com.example/analytics", Version: "1.0.0", Registry: server.URL})
+			if test.want == "" && err == nil && descriptor.Requires["search"].Name == "com.example/search" {
+				return
+			}
+			if test.want == "" || err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("want %q, got %+v, %v", test.want, descriptor, err)
+			}
+		})
+	}
+}
+
 func TestSelectPackage(t *testing.T) {
-	ociA := Package{RegistryType: "oci", Identifier: "ghcr.io/acme/a:1.0.0"}
-	ociB := Package{RegistryType: "oci", Identifier: "ghcr.io/acme/b:1.0.0"}
-	npm := Package{RegistryType: "npm", Identifier: "@acme/a"}
-	nuget := Package{RegistryType: "nuget", Identifier: "Acme.A"}
+	ociA, ociB := Package{RegistryType: "oci", Identifier: "ghcr.io/acme/a:1.0.0"}, Package{RegistryType: "oci", Identifier: "ghcr.io/acme/b:1.0.0"}
+	npm, nuget := Package{RegistryType: "npm", Identifier: "@acme/a"}, Package{RegistryType: "nuget", Identifier: "Acme.A"}
 	for _, test := range []struct {
 		name      string
 		packages  []Package
 		selection protocol.PackageSelection
 		want      string
 	}{
-		{name: "registry type", packages: []Package{ociA, npm}, selection: protocol.PackageSelection{RegistryType: "npm"}, want: npm.Identifier},
-		{name: "identifier", packages: []Package{ociA, ociB}, selection: protocol.PackageSelection{RegistryType: "oci", Identifier: ociB.Identifier}, want: ociB.Identifier},
-		{name: "only OCI, npm and PyPI", packages: []Package{nuget}, selection: protocol.PackageSelection{RegistryType: "nuget"}},
+		{"registry type", []Package{ociA, npm}, protocol.PackageSelection{RegistryType: "npm"}, npm.Identifier},
+		{"identifier", []Package{ociA, ociB}, protocol.PackageSelection{RegistryType: "oci", Identifier: ociB.Identifier}, ociB.Identifier},
+		{"only OCI, npm and PyPI", []Package{nuget}, protocol.PackageSelection{RegistryType: "nuget"}, ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			got, err := SelectPackage(&Descriptor{Packages: test.packages}, test.selection)
@@ -88,17 +118,12 @@ func TestPackageInputs(t *testing.T) {
 }
 
 func TestPackageInputRejections(t *testing.T) {
-	for _, test := range []struct {
-		name, fields, want string
-	}{
-		{name: "variable name", fields: `"environmentVariables":[{"name":"URL","value":"{region-name}","variables":{"region-name":{}}}]`, want: "invalid environment name"},
-		{name: "invalid runtime environment value", fields: `"runtimeArguments":[{"type":"named","name":"-e","value":"TOKEN=do-not-print\u0000"}]`},
-		{name: "undeclared placeholder", fields: `"packageArguments":[{"type":"positional","value":"{UNDECLARED}"}]`, want: "declared inputs"},
-		{name: "positional without hint", fields: `"packageArguments":[{"type":"positional","default":"unresolved"}]`, want: "requires valueHint"},
-		{
-			name: "argument input conflicts with environment", fields: `"environmentVariables":[{"name":"TOKEN"}],"packageArguments":[{"type":"named","name":"--token","isSecret":true}]`,
-			want: "unique environment name",
-		},
+	for _, test := range []struct{ name, fields, want string }{
+		{"variable name", `"environmentVariables":[{"name":"URL","value":"{region-name}","variables":{"region-name":{}}}]`, "invalid environment name"},
+		{"invalid runtime environment value", `"runtimeArguments":[{"type":"named","name":"-e","value":"TOKEN=do-not-print\u0000"}]`, ""},
+		{"undeclared placeholder", `"packageArguments":[{"type":"positional","value":"{UNDECLARED}"}]`, "declared inputs"},
+		{"positional without hint", `"packageArguments":[{"type":"positional","default":"unresolved"}]`, "requires valueHint"},
+		{"argument input conflicts with environment", `"environmentVariables":[{"name":"TOKEN"}],"packageArguments":[{"type":"named","name":"--token","isSecret":true}]`, "unique environment name"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			_, err := descriptorPackage(t, test.fields).App()

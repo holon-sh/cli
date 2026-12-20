@@ -1,14 +1,3 @@
-// A module graph evaluated in a fresh vm context that is the same world on every machine.
-//
-// The loader decides what every specifier resolves to: application files from its tree (TypeScript
-// transpiled with source maps, `.js` specifiers mapped to `.ts`, tsconfig paths honoured), packages
-// through package.json exports with the import/node conditions (CommonJS packages through a shim
-// whose require uses the same resolver), and node: builtins as stubs that throw when used, but for
-// AsyncLocalStorage, which reaches nothing outside the context. Zod and the MCP SDK fall back to the
-// copies bundled with the tooling when the application has none. The context has the ECMAScript
-// intrinsics, console, the web APIs the MCP SDK needs to serve an in-memory request, and a frozen
-// process (an empty environment, a fixed platform), a fixed clock and seeded randomness; no
-// filesystem, network or timers.
 import vm from "node:vm";
 import module from "node:module";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
@@ -20,22 +9,19 @@ const schemaPackages = new Set(["zod", "@modelcontextprotocol/server", "@modelco
 const capabilities = { fs: "filesystem", "fs/promises": "filesystem", net: "network", http: "network", https: "network", http2: "network", dns: "network", "dns/promises": "network", tls: "network", dgram: "network", child_process: "child processes", cluster: "child processes", worker_threads: "child processes", timers: "timers", "timers/promises": "timers", os: "host information" };
 const provided = { async_hooks: ["AsyncLocalStorage"] };
 const globalCapabilities = { fetch: "network", XMLHttpRequest: "network", WebSocket: "network", setTimeout: "timers", setInterval: "timers", setImmediate: "timers", Buffer: "Node.js buffers", require: "require", __dirname: "filesystem", __filename: "filesystem" };
-const extensions = ["", ".ts", ".tsx", ".mts", ".js", ".mjs", ".cjs", ".json", "/index.ts", "/index.tsx", "/index.js", "/index.mjs"];
+const extensions = [".ts", ".tsx", ".mts", ".js", ".mjs", ".cjs", ".json", "/index.ts", "/index.tsx", "/index.js", "/index.mjs"];
 
 export class MissingPackage extends Error {}
 
 export function createSandbox(root, vendor, clients) {
   root = realpathSync(root);
-  // Whatever the application logs goes to stderr: stdout carries only the contract.
   const context = vm.createContext({ console: new console.Console(process.stderr) });
   for (const name of ["URL", "URLSearchParams", "Headers", "Request", "Response", "ReadableStream", "TextEncoder", "TextDecoder", "AbortController", "AbortSignal", "Event", "EventTarget", "TransformStream"]) context[name] = globalThis[name];
-  // A stub fails when called, constructed or read, so the application's stack trace names the line.
-  const stub = vm.runInContext(`(name, capability) => {
-    const fail = () => { throw new Error(name + " is unavailable: contract evaluation has no " + capability); };
-    return new Proxy(function () {}, { apply: fail, construct: fail, get: (_, key) => key === "then" || typeof key === "symbol" ? undefined : fail() });
-  }`, context, { filename: "holon:stub" });
-  // The clock shows 1980-01-01T00:00:00Z and Math.random is mulberry32 from a fixed seed.
-  vm.runInContext(`(stub, cwd, node) => {
+  const [stub, parse] = vm.runInContext(`(cwd, node) => {
+    const stub = (name, capability) => {
+      const fail = () => { throw new Error(name + " is unavailable: contract evaluation has no " + capability); };
+      return new Proxy(function () {}, { apply: fail, construct: fail, get: (_, key) => key === "then" || typeof key === "symbol" ? undefined : fail() });
+    };
     const instant = 315532800000;
     globalThis.Date = new Proxy(Date, {
       apply: (target) => new target(instant).toString(),
@@ -51,8 +37,8 @@ export function createSandbox(root, vendor, clients) {
     };
     const control = name => stub("process." + name, "process control");
     globalThis.process = Object.freeze({ env: {}, platform: "linux", arch: "x64", versions: Object.freeze({ node }), cwd: () => cwd, exit: control("exit"), on: control("on"), nextTick: control("nextTick") });
-  }`, context, { filename: "holon:stub" })(stub, root, process.versions.node);
-  const parse = vm.runInContext("JSON.parse", context);
+    return [stub, JSON.parse];
+  }`, context, { filename: "holon:stub" })(root, process.versions.node);
   const modules = new Map(), files = new Map(), commonjs = new Map(), builtins = new Map(), maps = new Map(), generated = new Map();
   const paths = tsconfigPaths(root);
 
@@ -64,8 +50,7 @@ export function createSandbox(root, vendor, clients) {
     }
     if (specifier.startsWith("#")) {
       const scope = packageScope(referrer);
-      const target = scope && mapTarget(manifestOf(scope).imports ?? {}, specifier, conditions);
-      if (!target) fail(`Cannot find ${specifier} imported from ${referrer}`);
+      const target = (scope && mapTarget(manifestOf(scope).imports ?? {}, specifier, conditions)) ?? fail(`Cannot find ${specifier} imported from ${referrer}`);
       return resolveSpecifier(target, join(scope, "package.json"), conditions);
     }
     if (!referrer.split(sep).includes("node_modules")) {
@@ -75,11 +60,14 @@ export function createSandbox(root, vendor, clients) {
       }
     }
     const [, name, subpath] = specifier.match(/^((?:@[^/]+\/)?[^/]+)(\/.*)?$/) ?? fail(`Invalid specifier ${specifier}`);
-    for (const directory of ancestors(referrer)) {
-      const pkg = join(directory, "node_modules", name);
-      if (existsSync(join(pkg, "package.json"))) return { file: packageFile(pkg, `.${subpath ?? ""}`, conditions) };
+    for (const dir of [...[...ancestors(referrer)].map(d => join(d, "node_modules")), ...(schemaPackages.has(name) ? [vendor] : [])]) {
+      const pkg = join(dir, name);
+      if (existsSync(join(pkg, "package.json"))) {
+        const manifest = manifestOf(pkg), sub = `.${subpath ?? ""}`;
+        const target = (manifest.exports === undefined ? (sub === "." ? manifest.main ?? "index.js" : sub) : mapTarget(manifest.exports, sub, conditions)) ?? fail(`${manifest.name} does not export ${sub}`);
+        return { file: realpathSync(candidate(join(pkg, target)) ?? fail(`Cannot find ${join(pkg, target)}`)) };
+      }
     }
-    if (schemaPackages.has(name) && existsSync(join(vendor, name, "package.json"))) return { file: packageFile(join(vendor, name), `.${subpath ?? ""}`, conditions) };
     throw new MissingPackage(`Cannot find package ${name} imported from ${referrer}; install the application's dependencies or commit holon-contract.json`, { cause: name });
   }
 
@@ -90,34 +78,17 @@ export function createSandbox(root, vendor, clients) {
     return target;
   }
 
-  function packageFile(pkg, subpath, conditions) {
-    const manifest = manifestOf(pkg);
-    let target = manifest.exports === undefined ? (subpath === "." ? manifest.main ?? "index.js" : subpath) : mapTarget(manifest.exports, subpath, conditions);
-    target ??= fail(`${manifest.name} does not export ${subpath}`);
-    return realpathSync(candidate(join(pkg, target)) ?? fail(`Cannot find ${join(pkg, target)}`));
-  }
-
-  // load returns the vm module for a file, creating it on first use. Its dependencies link later.
   function load(file) {
     if (modules.has(file)) return modules.get(file);
-    const url = pathToFileURL(file).href;
-    let created;
-    const format = formatOf(file);
-    if (format === "json") {
-      const value = parse(readFileSync(file, "utf8"));
-      created = new vm.SyntheticModule(["default"], function () { this.setExport("default", value); }, { identifier: url, context });
-    } else if (format === "commonjs") {
-      created = synthetic(url, require(file));
-    } else {
-      created = new vm.SourceTextModule(source(file, url, ts.ModuleKind.ESNext), {
+    const url = pathToFileURL(file).href, format = formatOf(file);
+    const created = format === "json"
+      ? new vm.SyntheticModule(["default"], function () { this.setExport("default", parse(readFileSync(file, "utf8"))); }, { identifier: url, context })
+      : format === "commonjs" ? synthetic(url, require(file))
+      : new vm.SourceTextModule(source(file, url, ts.ModuleKind.ESNext), {
         identifier: url, context,
         initializeImportMeta: meta => Object.assign(meta, { url, filename: file, dirname: dirname(file) }),
-        importModuleDynamically: specifier => {
-          const target = resolveSpecifier(specifier, file, ["import", "node"]);
-          return evaluate(target.builtin ? builtin(target.builtin) : load(target.file));
-        },
+        importModuleDynamically: async (specifier, referencing) => evaluate(await linker(specifier, referencing)),
       });
-    }
     modules.set(file, created);
     files.set(created, file);
     return created;
@@ -131,22 +102,13 @@ export function createSandbox(root, vendor, clients) {
     return outputText.replace(/\/\/# sourceMappingURL=.*\s*$/, "");
   }
 
-  // stubs mirrors a builtin's exports with stubs, so imports link and every use fails. node:process
-  // is the context's frozen process.
   function stubs(name) {
     if (name === "process") return context.process;
     if (!builtins.has(name)) {
-      const real = module.createRequire(import.meta.url)(`node:${name}`);
-      const capability = capabilities[name] ?? `node:${name}`;
+      const real = module.createRequire(import.meta.url)(`node:${name}`), capability = capabilities[name] ?? `node:${name}`;
       builtins.set(name, Object.fromEntries(Object.keys(real).filter(n => n !== "default").map(n => [n, provided[name]?.includes(n) ? real[n] : stub(`node:${name} ${n}`, capability)])));
     }
     return builtins.get(name);
-  }
-
-  function builtin(name) {
-    const key = `node:${name}`;
-    if (!modules.has(key)) modules.set(key, synthetic(key, stubs(name)));
-    return modules.get(key);
   }
 
   function synthetic(identifier, exported) {
@@ -154,7 +116,6 @@ export function createSandbox(root, vendor, clients) {
     return new vm.SyntheticModule(names, function () { for (const name of names) this.setExport(name, name === "default" ? exported : exported[name]); }, { identifier, context });
   }
 
-  // require evaluates a CommonJS file in the context, resolving its requires through the loader.
   function require(file) {
     if (commonjs.has(file)) return commonjs.get(file).exports;
     const record = { exports: {} };
@@ -175,7 +136,11 @@ export function createSandbox(root, vendor, clients) {
 
   async function linker(specifier, referencing, { attributes } = {}) {
     const target = resolveSpecifier(specifier, files.get(referencing), ["import", "node"]);
-    if (target.builtin) return builtin(target.builtin);
+    if (target.builtin) {
+      const key = `node:${target.builtin}`;
+      if (!modules.has(key)) modules.set(key, synthetic(key, stubs(target.builtin)));
+      return modules.get(key);
+    }
     if (attributes?.type === "json" && formatOf(target.file) !== "json") throw new Error(`${specifier} is not JSON`);
     return load(target.file);
   }
@@ -189,22 +154,22 @@ export function createSandbox(root, vendor, clients) {
   return {
     import: async file => (await evaluate(load(realpathSync(file)))).namespace,
     resolve: (specifier, referrer) => resolveSpecifier(specifier, realpathSync(referrer), ["import", "node"]).file,
-    // diagnostic rewrites transpiled positions to the original source and names missing capabilities.
     diagnostic(error) {
-      let text = String(error?.stack ?? error).replace(/(file:\/\/[^\s):]+):(\d+):(\d+)/g, (match, url, line, column) => {
-        const entry = maps.get(url)?.findEntry(line - 1, column - 1);
-        const path = fileURLToPath(url);
+      let text = String(error?.stack ?? error).replace(/(file:\/\/[^\s):]+):(\d+):(\d+)/g, (_, url, line, column) => {
+        const entry = maps.get(url)?.findEntry(line - 1, column - 1), path = fileURLToPath(url);
         return entry?.originalLine === undefined ? `${path}:${line}:${column}` : `${path}:${entry.originalLine + 1}:${entry.originalColumn + 1}`;
       });
-      // The loader's own frames (the CommonJS shim, stubs, vm internals) say nothing about the application.
       const tooling = fileURLToPath(import.meta.url);
       text = text.split("\n").filter(line => !line.includes(tooling) && !/holon:stub|node:internal/.test(line)).join("\n");
       const missing = text.match(/^ReferenceError: (\w+) is not defined/);
-      if (missing && globalCapabilities[missing[1]]) text = text.replace(missing[0], `${missing[0]}: contract evaluation has no ${globalCapabilities[missing[1]]}`);
-      return text;
+      return missing && globalCapabilities[missing[1]] ? text.replace(missing[0], `${missing[0]}: contract evaluation has no ${globalCapabilities[missing[1]]}`) : text;
     },
   };
 }
+
+const manifestOf = d => JSON.parse(readFileSync(join(d, "package.json"), "utf8"));
+const fail = message => { throw new Error(message); };
+const packageScope = file => [...ancestors(file)].find(d => existsSync(join(d, "package.json")));
 
 function formatOf(file) {
   if (file.endsWith(".json")) return "json";
@@ -214,12 +179,6 @@ function formatOf(file) {
   return scope && manifestOf(scope).type === "module" ? "module" : "commonjs";
 }
 
-// packageScope is the directory of the package.json nearest file, which sets its format and # imports.
-function packageScope(file) {
-  for (const directory of ancestors(file)) if (existsSync(join(directory, "package.json"))) return directory;
-}
-
-// ancestors yields the directories above file, nearest first, up to the filesystem root.
 function* ancestors(file) {
   for (let directory = dirname(file); ; directory = dirname(directory)) {
     yield directory;
@@ -227,75 +186,47 @@ function* ancestors(file) {
   }
 }
 
-function manifestOf(directory) {
-  return JSON.parse(readFileSync(join(directory, "package.json"), "utf8"));
-}
-
-// candidate is the file a module path names: exact file, .ts stand-ins, extensions.
 function candidate(path) {
   const typed = path.replace(/\.(m|c)?js$/, (_, kind) => `.${kind ?? ""}ts`);
-  for (const option of [path, ...(typed !== path ? [typed] : []), ...extensions.slice(1).map(extension => path + extension)]) {
+  for (const option of [path, ...(typed !== path ? [typed] : []), ...extensions.map(extension => path + extension)]) {
     if (existsSync(option) && statSync(option).isFile()) return realpathSync(option);
   }
 }
 
-// mapTarget is the target a package's exports or imports give subpath, through patterns and conditions.
 function mapTarget(exports, subpath, conditions) {
   const keys = typeof exports === "string" || Array.isArray(exports) ? [] : Object.keys(exports);
   if (!keys.some(key => /^[.#]/.test(key))) return subpath === "." ? conditional(exports, "", conditions) : undefined;
   if (Object.hasOwn(exports, subpath)) return conditional(exports[subpath], "", conditions);
-  let bestKey;
-  let bestPrefixLength = -1;
-  let bestSuffixLength = 0;
+  let best;
   for (const key of keys) {
-    const prefixLength = key.indexOf("*");
-    if (prefixLength <= bestPrefixLength || subpath.length < key.length - 1) continue;
+    const i = key.indexOf("*");
+    if (i < 0 || (best && i <= best[1]) || subpath.length < key.length - 1) continue;
     const [prefix, suffix] = key.split("*", 2);
-    if (!subpath.startsWith(prefix) || !subpath.endsWith(suffix)) continue;
-    bestKey = key;
-    bestPrefixLength = prefixLength;
-    bestSuffixLength = suffix.length;
+    if (subpath.startsWith(prefix) && subpath.endsWith(suffix)) best = [key, i, suffix.length];
   }
-  if (bestKey !== undefined) {
-    const match = subpath.slice(bestPrefixLength, subpath.length - bestSuffixLength);
-    return conditional(exports[bestKey], match, conditions);
-  }
+  if (best) return conditional(exports[best[0]], subpath.slice(best[1], subpath.length - best[2]), conditions);
 }
 
 function conditional(value, match, conditions) {
   if (typeof value === "string") return value.replaceAll("*", match);
-  if (Array.isArray(value)) {
-    for (const option of value) {
-      const target = conditional(option, match, conditions);
-      if (target !== undefined) return target;
-    }
-  } else if (value && typeof value === "object") {
-    for (const [key, option] of Object.entries(value)) {
-      if (key !== "default" && !conditions.includes(key)) continue;
-      const target = conditional(option, match, conditions);
-      if (target !== undefined) return target;
-    }
+  if (!value || typeof value !== "object") return;
+  const list = Array.isArray(value) ? value : Object.entries(value).filter(([k]) => k === "default" || conditions.includes(k)).map(([, v]) => v);
+  for (const option of list) {
+    const target = conditional(option, match, conditions);
+    if (target !== undefined) return target;
   }
 }
 
-// tsconfigPaths maps a specifier through the paths of the tsconfig.json tsc finds from root, if any.
-// Only the options matter, so a config high in the tree does not cost a walk of everything under it.
 function tsconfigPaths(root) {
   const file = ts.findConfigFile(root, ts.sys.fileExists);
   if (!file) return () => [];
   const { config } = ts.readConfigFile(file, ts.sys.readFile);
   const { options } = ts.parseJsonConfigFileContent(config ?? {}, { ...ts.sys, readDirectory: () => [] }, dirname(file));
-  const base = options.baseUrl ?? options.pathsBasePath;
-  const entries = Object.entries(options.paths ?? {});
+  const base = options.baseUrl ?? options.pathsBasePath, entries = Object.entries(options.paths ?? {});
   return specifier => entries.flatMap(([pattern, targets]) => {
-    const [prefix, suffix = ""] = pattern.split("*");
-    const exact = !pattern.includes("*");
-    if (exact ? specifier !== pattern : !(specifier.startsWith(prefix) && specifier.endsWith(suffix))) return [];
-    const match = exact ? "" : specifier.slice(prefix.length, specifier.length - suffix.length);
+    const [prefix, suffix] = pattern.split("*");
+    if (suffix === undefined ? specifier !== pattern : !(specifier.startsWith(prefix) && specifier.endsWith(suffix))) return [];
+    const match = suffix === undefined ? "" : specifier.slice(prefix.length, specifier.length - suffix.length);
     return targets.map(target => resolve(base, target.replaceAll("*", match)));
   });
-}
-
-function fail(message) {
-  throw new Error(message);
 }

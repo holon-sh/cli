@@ -5,8 +5,6 @@ must be importable by the app's interpreter: the holon-types wheel installs it o
 image check installs it apart from the app's packages.
 """
 
-from __future__ import annotations
-
 import os
 import sys
 
@@ -15,12 +13,10 @@ from mypy import api
 stdout, stderr, status = api.run(
     [
         "--no-incremental",
-        "--cache-dir",
-        os.devnull,
+        f"--cache-dir={os.devnull}",
         "--check-untyped-defs",
         "--explicit-package-bases",
-        "--exclude",
-        r"/(\.venv|venv|node_modules)/",
+        r"--exclude=/(\.venv|venv|node_modules)/",
         sys.argv[2] or ".",
     ]
 )

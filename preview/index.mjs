@@ -32,10 +32,7 @@ async function cloud(name, args) {
   return (last = result.structuredContent);
 }
 
-const fail = (error) => {
-  console.error(error.message);
-  process.exitCode = 1;
-};
+const fail = (error) => { console.error(error.message); process.exitCode = 1; };
 const report = (preview) => cloud("report_preview", { preview }).catch(fail);
 
 async function main() {
@@ -54,10 +51,7 @@ async function main() {
   const { sha } = pull.head;
   const apps = new Map();
   const update = (preview) => report({ sha, kept, apps: [...apps].map(([name, app]) => ({ name, ...app })), ...preview });
-  let edits = Promise.resolve();
-  let queued;
-  let done = false;
-  let failed;
+  let edits = Promise.resolve(), queued, done = false, failed;
   const progress = (line) => {
     if (line.startsWith("  ")) {
       if (failed) failed.output = [failed.output, line.slice(2)].filter(Boolean).join("\n").slice(-2000);
@@ -67,20 +61,13 @@ async function main() {
     failed = failure && { state: "failed", reason: reason?.slice(0, 500) || undefined };
     if (!name) return;
     apps.set(name, building ? { state: "building" } : seconds ? { state: "ready", seconds: Math.round(seconds) } : failed);
-    if (last?.delivery !== "posted") return;
-    queued ??= edits = edits.then(() => {
-      queued = undefined;
-      return done || update({ state: "building" });
-    });
+    if (last?.delivery === "posted") queued ??= edits = edits.then(() => ((queued = undefined), done || update({ state: "building" })));
   };
   if ((await update({ state: "building" }))?.delivery === "stale") return console.log(changed);
   let dev;
   try {
     const [target, hours] = kept ? [named(`${pr}-merged`), 24] : [session, 168];
-    dev = JSON.parse(await holon(["dev", ...process.env.INPUT_APPS.split(/\s+/).filter(Boolean), "--detach", "--json", "--session", target, "--ttl", `${hours}h`], progress).finally(() => {
-      done = true;
-      return edits;
-    }));
+    dev = JSON.parse(await holon(["dev", ...process.env.INPUT_APPS.split(/\s+/).filter(Boolean), "--detach", "--json", "--session", target, "--ttl", `${hours}h`], progress).finally(() => ((done = true), edits)));
   } catch (error) {
     const lines = (error.stderr || error.message).trim().split("\n");
     const reason = lines.slice(lines.findLastIndex((line) => line.startsWith("holon: "))).join("\n");
@@ -89,8 +76,7 @@ async function main() {
     return;
   }
   const paths = new Map(dev.pages?.map(({ name, url }) => [name, new URL(url).pathname]));
-  const ready = [...apps].map(([name, { seconds }]) => ({ name, state: "ready", seconds, path: paths.get(name) }));
-  await update({ state: "ready", apps: ready, origin: new URL(dev.endpoints[0].url).origin, expires: dev.expiresAt });
+  await update({ state: "ready", apps: [...apps].map(([name, { seconds }]) => ({ name, state: "ready", seconds, path: paths.get(name) })), origin: new URL(dev.endpoints[0].url).origin, expires: dev.expiresAt });
 }
 
 await main().catch(fail);

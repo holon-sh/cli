@@ -18,15 +18,13 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	command := cli.NewCommand(version, installation.ClientConfig{Output: os.Stderr}.AppToken)
-	command.AddCommand(installation.Commands()...)
 	update := selfupdate.Command(version)
-	command.AddCommand(update)
+	command.AddCommand(append(installation.Commands(), update)...)
 	if cmd, _, err := command.Find(os.Args[1:]); err == nil && cmd != update {
 		selfupdate.Start()
 	}
 	command.SetOut(os.Stdout)
-	err := command.ExecuteContext(ctx)
-	if err != nil {
+	if err := command.ExecuteContext(ctx); err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "holon: %s\n", err)
 		os.Exit(1)
 	}
