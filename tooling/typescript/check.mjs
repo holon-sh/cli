@@ -7,8 +7,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 
-const root = process.cwd();
-const entry = process.argv[3];
+const root = process.cwd(), entry = process.argv[3];
+const hasConfig = d => existsSync(join(d, "tsconfig.json")) || (dirname(d) !== d && hasConfig(dirname(d)));
 const compilerPackage = createRequire(join(root, "package.json")).resolve("typescript/package.json");
 // tsc finds the project's tsconfig.json itself; without one it compiles only the files it is named.
 const flags = ["--noEmit"];
@@ -23,8 +23,3 @@ const compiler = join(dirname(compilerPackage), JSON.parse(readFileSync(compiler
 const result = spawnSync(process.execPath, [compiler, ...flags], { cwd: root, stdio: "inherit" });
 if (result.error) throw result.error;
 process.exitCode = result.status ?? 1;
-
-// hasConfig reports whether tsc, started in directory, finds a tsconfig.json there or in a parent.
-function hasConfig(directory) {
-  return existsSync(join(directory, "tsconfig.json")) || (dirname(directory) !== directory && hasConfig(dirname(directory)));
-}

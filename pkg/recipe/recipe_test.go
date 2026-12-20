@@ -81,14 +81,11 @@ func TestRead(t *testing.T) {
 			for name, data := range test.files {
 				source[name] = &fstest.MapFile{Data: []byte(data)}
 			}
-			got, err := Read(source)
-			if test.err != "" {
+			if got, err := Read(source); test.err != "" {
 				if err == nil || !strings.Contains(err.Error(), test.err) {
 					t.Fatalf("error = %v, want %q", err, test.err)
 				}
-				return
-			}
-			if err != nil || !reflect.DeepEqual(got, test.want) {
+			} else if err != nil || !reflect.DeepEqual(got, test.want) {
 				t.Fatalf("recipe = %+v, want %+v: %v", got, test.want, err)
 			}
 		})
