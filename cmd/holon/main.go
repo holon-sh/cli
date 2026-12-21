@@ -17,7 +17,8 @@ var version = "dev"
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	command := cli.NewCommand(version, installation.ClientConfig{Output: os.Stderr}.AppToken)
+	client := installation.ClientConfig{Output: os.Stderr}
+	command := cli.NewCommand(version, client.AppToken, client.AppContracts)
 	update := selfupdate.Command(version)
 	command.AddCommand(append(installation.Commands(), update)...)
 	if cmd, _, err := command.Find(os.Args[1:]); err == nil && cmd != update {

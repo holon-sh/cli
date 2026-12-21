@@ -890,3 +890,113 @@ func TestRegistrySourceResolution(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateBindingProvider(t *testing.T) {
+	validInput := json.RawMessage(`{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"}},"required":["app","session"]}`)
+	optionalExtra := json.RawMessage(`{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"},"note":{"type":"string"}},"required":["app","session"]}`)
+	validOutput := json.RawMessage(`{"type":"object","properties":{"env":{"type":"object","additionalProperties":{"type":"string"}},"egress":{"type":"array","items":{"type":"object"}}}}`)
+	nullableOutput := json.RawMessage(`{"type":"object","properties":{"env":{"anyOf":[{"type":"object"},{"type":"null"}]},"egress":{"type":["array","null"]}}}`)
+	refInput := json.RawMessage(`{"type":"object","$defs":{"Name":{"type":"string"}},"properties":{"app":{"$ref":"#/$defs/Name"},"session":{"type":"string"}},"required":["app","session"]}`)
+	unbind := Tool{Name: protocol.ToolUnbind, Input: validInput}
+	for _, tc := range []struct {
+		name     string
+		contract *Contract
+		wantErr  bool
+	}{
+		{"valid with binding output", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: validInput, Output: validOutput}, unbind}}, false},
+		{"valid without output schema", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: optionalExtra}, unbind}}, false},
+		{"valid with nullable output and ref input", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: refInput, Output: nullableOutput}, unbind}}, false},
+		{"valid with open object output", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: validInput, Output: json.RawMessage(`{"type":"object"}`)}, unbind}}, false},
+		{"valid with env-only output", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: validInput, Output: json.RawMessage(`{"type":"object","properties":{"env":{"type":"object"}}}`)}, unbind}}, false},
+		{"nil contract", nil, true},
+		{"missing bind", &Contract{Tools: []Tool{unbind}}, true},
+		{"missing unbind", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: validInput}}}, true},
+		{"missing required session", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"}},"required":["app"]}`)}, unbind}}, true},
+		{"non-string app", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"app":{"type":"integer"},"session":{"type":"string"}},"required":["app","session"]}`)}, unbind}}, true},
+		{"extra required parameter", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"},"extra":{"type":"string"}},"required":["app","session","extra"]}`)}, unbind}}, true},
+		{"non-object bind output", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: validInput, Output: json.RawMessage(`{"type":"string"}`)}, unbind}}, true},
+		{"incompatible wrapped primitive output", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: validInput, Output: json.RawMessage(`{"type":"object","properties":{"result":{"type":"string"}},"required":["result"]}`)}, unbind}}, true},
+		{"incompatible env output type", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: validInput, Output: json.RawMessage(`{"type":"object","properties":{"env":{"type":"string"}}}`)}, unbind}}, true},
+		{"incompatible egress output type", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: validInput, Output: json.RawMessage(`{"type":"object","properties":{"egress":{"type":"object"}}}`)}, unbind}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ValidateBindingProvider(tc.contract); (err != nil) != tc.wantErr {
+				t.Fatalf("ValidateBindingProvider = %v, want err=%t", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestFindingsBindingProvider(t *testing.T) {
+	need(t, "python")
+	descriptor := `{"name":"example.com/db","version":"1.0.0","description":"DB","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"bindingProvider":true}}}}`
+	for _, tc := range []struct {
+		name    string
+		server  string
+		wantErr bool
+	}{
+		{
+			name: "valid provider",
+			server: "from mcp.server import MCPServer\nfrom pydantic import BaseModel\nserver = MCPServer('db')\n" +
+				"class Binding(BaseModel):\n    env: dict[str, str]\n" +
+				"@server.tool()\ndef bind(app: str, session: str) -> Binding:\n    return Binding(env={})\n" +
+				"@server.tool()\ndef unbind(app: str, session: str) -> None:\n    pass\n",
+		},
+		{
+			name:    "missing unbind",
+			server:  "from mcp.server import MCPServer\nserver = MCPServer('db')\n@server.tool()\ndef bind(app: str, session: str) -> dict[str, str]:\n    return {}\n",
+			wantErr: true,
+		},
+		{
+			name: "wrong parameter type",
+			server: "from mcp.server import MCPServer\nserver = MCPServer('db')\n" +
+				"@server.tool()\ndef bind(app: str, session: int) -> dict[str, str]:\n    return {}\n" +
+				"@server.tool()\ndef unbind(app: str, session: str) -> None:\n    pass\n",
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			testfiles.Write(t, dir, map[string]string{"server.json": descriptor, "server.py": tc.server})
+			if _, err := Findings(t.Context(), Path{Dir: dir}, Options{}); (err != nil) != tc.wantErr {
+				t.Fatalf("Findings = %v, want err=%t", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestInstalledSourceResolution(t *testing.T) {
+	doc := must(NewDocument(ordersMetadata()))(t)
+	var calls int
+	resolve := func(_ context.Context, app string) (*Document, error) {
+		calls++
+		if app != "orders" {
+			return nil, fmt.Errorf("unexpected app %s", app)
+		}
+		return doc, nil
+	}
+	c1 := Consumer{Name: "one", Dir: t.TempDir(), Targets: []string{TargetPy}, Sources: []Source{{Alias: "orders", Server: Installed("orders")}}}
+	c2 := Consumer{Name: "two", Dir: t.TempDir(), Targets: []string{TargetPy}, Sources: []Source{{Alias: "orders", Server: Installed("orders")}}}
+	prepared := must(Prepare(t.Context(), []Consumer{c1, c2}, Options{AppContract: resolve}))(t)
+	if calls != 1 || prepared.Metadata()["one"].Requires["orders"] != doc.Digest || prepared.Metadata()["two"].Requires["orders"] != doc.Digest {
+		t.Fatalf("calls = %d, metadata = %+v", calls, prepared.Metadata())
+	}
+	if _, err := Prepare(t.Context(), []Consumer{c1}, Options{}); !errors.Is(err, ErrNoServer) {
+		t.Fatalf("without AppContract: err = %v, want ErrNoServer", err)
+	}
+}
+
+func TestCheckArgsWithExtraFiles(t *testing.T) {
+	if got := CheckArgs(CheckSpec{Language: "python", Entry: "server.py", Extra: []string{"hooks/pre-deploy.py"}, DevNull: "/dev/null"}); !slices.Equal(got[len(got)-2:], []string{"server.py", "hooks/pre-deploy.py"}) {
+		t.Fatalf("python CheckArgs = %v", got)
+	}
+	if got := CheckArgs(CheckSpec{Language: "python", DevNull: "/dev/null"}); got[len(got)-1] != "." {
+		t.Fatalf("python dir CheckArgs = %v", got)
+	}
+	if got := CheckArgs(CheckSpec{Language: "typescript", Entry: "server.ts", Extra: []string{"hooks/pre-deploy.ts"}}); !slices.Equal(got[len(got)-2:], []string{"server.ts", "hooks/pre-deploy.ts"}) {
+		t.Fatalf("typescript CheckArgs = %v", got)
+	}
+	if got := CheckArgs(CheckSpec{Language: "typescript", Entry: "server.ts", Extra: []string{"hooks/pre-deploy.ts"}, HasConfig: true}); slices.Contains(got, "hooks/pre-deploy.ts") {
+		t.Fatalf("typescript config CheckArgs = %v", got)
+	}
+}

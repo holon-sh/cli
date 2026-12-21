@@ -20,6 +20,8 @@ import (
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
 	"github.com/holon-sh/cli/internal/testfiles"
+	"github.com/holon-sh/cli/pkg/mcpregistry"
+	"github.com/holon-sh/cli/pkg/recipe"
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
 )
@@ -588,5 +590,37 @@ func TestDevStartupInstallsNothingOnThisMachine(t *testing.T) {
 			data, _ := os.ReadFile(filepath.Join(f.root, "alpha", "package.json"))
 			return strings.Contains(string(data), `"#holon-sh"`)
 		})
+	})
+}
+
+func TestDevPreDeployHookAndBindings(t *testing.T) {
+	files := map[string]string{
+		"alpha/server.json":         `{"name":"example.com/alpha","version":"1.0.0","description":"Alpha","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"bindings":["db"]}}}}`,
+		"alpha/hooks/pre-deploy.py": "def run():\n    pass\n",
+	}
+	wantHook := recipe.HookCommand(protocol.Hook{Event: "pre-deploy", Path: "hooks/pre-deploy.py", Runtime: "python"})
+	withReload(t, true, []map[string]string{files}, func(t *testing.T, f *reloadFixture) {
+		f.mu.Lock()
+		alpha := f.served[slices.IndexFunc(f.served, func(a protocol.App) bool { return a.Name == "alpha" })]
+		f.mu.Unlock()
+		if !slices.Equal(alpha.Bindings, []string{"db"}) {
+			t.Fatalf("session alpha bindings = %v, want [db]", alpha.Bindings)
+		}
+		first := f.reloadRequests()
+		if len(first) == 0 {
+			t.Fatal("no initial reload sent")
+		}
+		var plan runtimecontract.Plan
+		ok(t, json.Unmarshal(overlayEntries(t, first[0].body)[runtimecontract.PlanFile], &plan))
+		if !reflect.DeepEqual(plan.Prepare, [][]string{wantHook}) {
+			t.Fatalf("initial plan.Prepare = %+v, want [%v]", plan.Prepare, wantHook)
+		}
+		f.save(map[string]string{"alpha/tools.py": "second"}, "alpha ready")
+		reloads := f.reloadRequests()
+		var after runtimecontract.Plan
+		ok(t, json.Unmarshal(overlayEntries(t, reloads[len(reloads)-1].body)[runtimecontract.PlanFile], &after))
+		if !reflect.DeepEqual(after.Prepare, [][]string{wantHook}) {
+			t.Fatalf("reload plan.Prepare = %+v, want [%v]", after.Prepare, wantHook)
+		}
 	})
 }

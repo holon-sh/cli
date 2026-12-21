@@ -307,3 +307,147 @@ func Changes(expected, published *Metadata) []string {
 	}
 	return changes
 }
+
+func ValidateBindingProvider(contract *Contract) error {
+	if contract == nil {
+		return errors.New("binding provider must expose bind and unbind tools")
+	}
+	byName := make(map[string]Tool, len(contract.Tools))
+	for _, tool := range contract.Tools {
+		byName[tool.Name] = tool
+	}
+	for _, name := range []string{protocol.ToolBind, protocol.ToolUnbind} {
+		tool, ok := byName[name]
+		if !ok {
+			return fmt.Errorf("binding provider must expose tool %q", name)
+		}
+		if err := validateBindingInput(name, tool.Input); err != nil {
+			return err
+		}
+	}
+	if bind := byName[protocol.ToolBind]; len(bind.Output) != 0 {
+		if err := validateBindingOutput(bind.Output); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateBindingInput(tool string, raw json.RawMessage) error {
+	var schema struct {
+		Type       string                     `json:"type"`
+		Properties map[string]json.RawMessage `json:"properties"`
+		Required   []string                   `json:"required"`
+		Defs       map[string]json.RawMessage `json:"$defs"`
+	}
+	if err := json.Unmarshal(raw, &schema); err != nil || schema.Type != "" && schema.Type != "object" {
+		return fmt.Errorf("binding provider tool %q must accept an object with required string parameters app and session", tool)
+	}
+	for _, param := range []string{"app", "session"} {
+		prop, ok := schema.Properties[param]
+		if !ok || !slices.Contains(schema.Required, param) || !schemaRequiresType(prop, schema.Defs, "string") {
+			return fmt.Errorf("binding provider tool %q must declare required string parameter %q", tool, param)
+		}
+	}
+	for _, req := range schema.Required {
+		if req != "app" && req != "session" {
+			return fmt.Errorf("binding provider tool %q cannot require unexpected parameter %q", tool, req)
+		}
+	}
+	return nil
+}
+
+func validateBindingOutput(raw json.RawMessage) error {
+	var schema struct {
+		Type       string                     `json:"type"`
+		Properties map[string]json.RawMessage `json:"properties"`
+		Defs       map[string]json.RawMessage `json:"$defs"`
+	}
+	if err := json.Unmarshal(raw, &schema); err != nil {
+		return fmt.Errorf("binding provider tool %q outputSchema is invalid JSON", protocol.ToolBind)
+	}
+	if schema.Type != "" && schema.Type != "object" {
+		return fmt.Errorf("binding provider tool %q outputSchema must be an object", protocol.ToolBind)
+	}
+	if len(schema.Properties) == 0 {
+		return nil
+	}
+	env, hasEnv := schema.Properties["env"]
+	egress, hasEgress := schema.Properties["egress"]
+	if !hasEnv && !hasEgress {
+		return fmt.Errorf("binding provider tool %q outputSchema must declare env or egress", protocol.ToolBind)
+	}
+	if hasEnv && !schemaAllowsType(env, schema.Defs, "object") {
+		return fmt.Errorf("binding provider tool %q outputSchema property env must allow an object", protocol.ToolBind)
+	}
+	if hasEgress && !schemaAllowsType(egress, schema.Defs, "array") {
+		return fmt.Errorf("binding provider tool %q outputSchema property egress must allow an array", protocol.ToolBind)
+	}
+	return nil
+}
+
+func schemaRequiresType(raw json.RawMessage, defs map[string]json.RawMessage, want string) bool {
+	return schemaRequiresTypeDepth(raw, defs, want, 0)
+}
+
+func schemaRequiresTypeDepth(raw json.RawMessage, defs map[string]json.RawMessage, want string, depth int) bool {
+	if depth > 8 {
+		return false
+	}
+	var node struct {
+		Type string `json:"type"`
+		Ref  string `json:"$ref"`
+	}
+	if json.Unmarshal(raw, &node) != nil {
+		return false
+	}
+	if ref, ok := strings.CutPrefix(node.Ref, "#/$defs/"); ok {
+		if target, found := defs[ref]; found {
+			return schemaRequiresTypeDepth(target, defs, want, depth+1)
+		}
+		return false
+	}
+	return node.Type == want
+}
+
+func schemaAllowsType(raw json.RawMessage, defs map[string]json.RawMessage, want string) bool {
+	return schemaAllowsTypeDepth(raw, defs, want, 0)
+}
+
+func schemaAllowsTypeDepth(raw json.RawMessage, defs map[string]json.RawMessage, want string, depth int) bool {
+	if depth > 8 {
+		return true
+	}
+	var node struct {
+		Type  json.RawMessage   `json:"type"`
+		Ref   string            `json:"$ref"`
+		AnyOf []json.RawMessage `json:"anyOf"`
+		OneOf []json.RawMessage `json:"oneOf"`
+	}
+	if json.Unmarshal(raw, &node) != nil {
+		return false
+	}
+	if ref, ok := strings.CutPrefix(node.Ref, "#/$defs/"); ok {
+		if target, found := defs[ref]; found {
+			return schemaAllowsTypeDepth(target, defs, want, depth+1)
+		}
+		return true
+	}
+	if len(node.Type) != 0 {
+		var single string
+		if json.Unmarshal(node.Type, &single) == nil {
+			return single == want
+		}
+		var many []string
+		if json.Unmarshal(node.Type, &many) == nil {
+			return slices.Contains(many, want)
+		}
+		return false
+	}
+	if branches := slices.Concat(node.AnyOf, node.OneOf); len(branches) != 0 {
+		return slices.ContainsFunc(branches, func(branch json.RawMessage) bool {
+			return schemaAllowsTypeDepth(branch, defs, want, depth+1)
+		})
+	}
+	return true
+}

@@ -2,9 +2,11 @@ package mcpregistry
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -131,6 +133,51 @@ func TestPackageInputRejections(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			if app, err := descriptorPackage(t, test.fields).App(); err == nil {
 				t.Fatalf("App accepted invalid package: %+v", app)
+			}
+		})
+	}
+}
+
+func TestDescriptorBindingsAndProvider(t *testing.T) {
+	doc := func(extra, holon string) []byte {
+		return []byte(`{"name":"com.example/app","version":"1.0.0","description":"App"` + extra + `,"_meta":{"` + PublisherMetadata + `":{"sh.holon":{` + holon + `}}}}`)
+	}
+	var tooMany []string
+	for i := range 65 {
+		tooMany = append(tooMany, fmt.Sprintf(`"db-%d"`, i))
+	}
+	for _, tc := range []struct {
+		name, extra, holon string
+		wantBindings       []string
+		wantProvider       bool
+		wantErr            bool
+	}{
+		{name: "sorted bindings", holon: `"bindings":["redis","postgres"]`, wantBindings: []string{"postgres", "redis"}},
+		{name: "source binding provider", holon: `"bindingProvider":true`, wantProvider: true},
+		{name: "oci binding provider", extra: `,"packages":[{"registryType":"oci","identifier":"ghcr.io/acme/db:1.0.0","transport":{"type":"streamable-http","url":"http://localhost:3000/mcp"}}]`, holon: `"bindingProvider":true`, wantProvider: true},
+		{name: "invalid binding name", holon: `"bindings":["Bad_Name"]`, wantErr: true},
+		{name: "duplicate binding", holon: `"bindings":["db","db"]`, wantErr: true},
+		{name: "too many bindings", holon: `"bindings":[` + strings.Join(tooMany, ",") + `]`, wantErr: true},
+		{name: "requires and bindings overlap", holon: `"requires":{"db":{}},"bindings":["db"]`, wantErr: true},
+		{name: "binding provider with wellKnown", holon: `"bindingProvider":true,"wellKnown":["oauth-protected-resource"]`, wantErr: true},
+		{name: "remote-only binding provider", extra: `,"remotes":[{"type":"streamable-http","url":"https://db.example/mcp"}]`, holon: `"bindingProvider":true`, wantErr: true},
+		{name: "remote with oci binding provider", extra: `,"remotes":[{"type":"streamable-http","url":"https://db.example/mcp"}],"packages":[{"registryType":"oci","identifier":"ghcr.io/acme/db:1.0.0","transport":{"type":"streamable-http","url":"http://localhost:3000/mcp"}}]`, holon: `"bindingProvider":true`, wantProvider: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := doc(tc.extra, tc.holon)
+			for _, parse := range []func([]byte) (*Descriptor, error){ParseDescriptor, ParseLocalDescriptor} {
+				d, err := parse(data)
+				if (err != nil) != tc.wantErr {
+					t.Fatalf("parse = %v, want err=%t", err, tc.wantErr)
+				}
+				if tc.wantErr {
+					continue
+				}
+				var rt protocol.BuildRuntime
+				d.Declare(&rt)
+				if !slices.Equal(rt.Bindings, tc.wantBindings) || rt.BindingProvider != tc.wantProvider {
+					t.Fatalf("Declare = bindings %v provider %t; want %v %t", rt.Bindings, rt.BindingProvider, tc.wantBindings, tc.wantProvider)
+				}
 			}
 		})
 	}

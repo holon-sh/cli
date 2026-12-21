@@ -379,6 +379,9 @@ func (m *Client) pages(ctx context.Context, session protocol.SessionResponse) ([
 	pages := make([]protocol.SessionEndpoint, len(session.Apps))
 	var probes sync.WaitGroup
 	for i, app := range session.Apps {
+		if app.BindingProvider {
+			continue
+		}
 		endpoint := protocol.SessionEndpoint{Name: app.Name, URL: browserURL(audience, app)}
 		probes.Go(func() {
 			pCtx, cancel := context.WithTimeout(ctx, defaultHTTPTimeout)
@@ -626,13 +629,13 @@ type progressRow struct {
 }
 
 type progressOutput struct {
-	mu           sync.Mutex
-	stderr       io.Writer
-	tty          *os.File
-	verbose      bool
-	stop         chan struct{}
-	wg           sync.WaitGroup
-	frame, lines int
+	mu               sync.Mutex
+	stderr           io.Writer
+	tty              *os.File
+	verbose          bool
+	stop             chan struct{}
+	wg               sync.WaitGroup
+	frame, lines     int
 	rows             map[string]progressRow
 	found            map[string]string
 	preview, printed string
@@ -839,6 +842,10 @@ func (o *progressOutput) endpoints(stdout io.Writer, heading string, manager *Cl
 	block := fmt.Appendf(nil, "  MCP tools (all apps)  %s\n", audience+protocol.MCPPath)
 	for _, app := range apps {
 		block = fmt.Appendf(block, "\n  %s\n", app.Name)
+		if app.resolved.BindingProvider {
+			block = fmt.Appendf(block, "    Binding provider\n")
+			continue
+		}
 		if app.Path != "" && !app.resolved.stdio {
 			block = fmt.Appendf(block, "    Browser  %s\n", browserURL(audience, app.resolved.App))
 		}

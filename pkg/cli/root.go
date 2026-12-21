@@ -17,6 +17,7 @@ import (
 
 	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/commandenv"
+	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/scaffold"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
@@ -51,8 +52,10 @@ const generateExamples = `  # Generate for the current project
   holon types generate --contract ../orders -o ../orders/holon-contract.json`
 
 type projectApp struct {
-	Name string `yaml:"name"`
-	Path string `yaml:"path"`
+	Name       string `yaml:"name"`
+	Path       string `yaml:"path"`
+	Mount      string `yaml:"mount,omitempty"`
+	Descriptor string `yaml:"descriptor,omitempty"`
 }
 
 type projectFile struct {
@@ -80,64 +83,124 @@ func clientDir(path string) (string, error) {
 	return filepath.EvalSymlinks(dir)
 }
 
-func selectConsumers(cmd *cobra.Command, servers []string, resolve bool) ([]typegen.Consumer, error) {
-	dir, err := clientDir(cmd.Flags().Arg(0))
+func readProjectDescriptor(dir string, app projectApp, paths map[string]typegen.Path) (*mcpregistry.Descriptor, error) {
+	if p, ok := paths[app.Name]; ok {
+		d, err := typegen.Descriptor(p.Dir)
+		if err != nil || d != nil {
+			return d, err
+		}
+		return typegen.Descriptor(filepath.Join(p.Dir, "server"))
+	}
+	if app.Descriptor == "" {
+		return nil, nil
+	}
+	if filepath.IsAbs(app.Descriptor) {
+		return nil, fmt.Errorf("%s descriptor must be a relative path", app.Name)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, app.Descriptor))
 	if err != nil {
 		return nil, err
+	}
+	return mcpregistry.ParseLocalDescriptor(data)
+}
+
+func validateProjectBindings(apps []projectApp, descriptors map[string]*mcpregistry.Descriptor) error {
+	for _, app := range apps {
+		d := descriptors[app.Name]
+		if d == nil {
+			continue
+		}
+		if d.BindingProvider && app.Mount != "" {
+			return fmt.Errorf("app %s browser routing is not allowed on a binding provider", app.Name)
+		}
+		for _, target := range slices.Sorted(maps.Keys(d.Requires)) {
+			if dep, local := descriptors[target]; local && dep != nil && dep.BindingProvider {
+				return fmt.Errorf("%s: dependency %s is a binding provider; use bindings", app.Name, target)
+			}
+		}
+		for _, target := range d.Bindings {
+			if target == app.Name {
+				return fmt.Errorf("%s: cannot bind to itself", app.Name)
+			}
+			if dep, local := descriptors[target]; local && (dep == nil || !dep.BindingProvider) {
+				return fmt.Errorf("%s: binding %s is not a binding provider", app.Name, target)
+			}
+		}
+	}
+	return nil
+}
+
+func selectConsumers(cmd *cobra.Command, servers []string, resolve, requireRuntime, allowInstalled bool) ([]typegen.Consumer, string, error) {
+	dir, err := clientDir(cmd.Flags().Arg(0))
+	if err != nil {
+		return nil, "", err
 	}
 	file := ProjectFile(dir)
 	if file == "" {
-		c, err := consumer(dir, servers, resolve)
-		return []typegen.Consumer{c}, err
+		c, err := consumer(dir, servers, resolve, requireRuntime, allowInstalled)
+		return []typegen.Consumer{c}, "", err
 	}
 	if len(servers) > 0 {
-		return nil, errors.New("-s names one app's dependencies; pass that app's DIR")
+		return nil, "", errors.New("-s names one app's dependencies; pass that app's DIR")
 	}
 	data, err := os.ReadFile(file)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	var project projectFile
 	if err := yaml.Unmarshal(data, &project); err != nil {
-		return nil, fmt.Errorf("%s: %w", file, err)
+		return nil, "", fmt.Errorf("%s: %w", file, err)
 	}
 	paths := map[string]typegen.Path{}
 	for _, app := range project.Apps {
 		if filepath.IsAbs(app.Path) {
-			return nil, fmt.Errorf("%s: %s path must be a relative directory", file, app.Name)
+			return nil, "", fmt.Errorf("%s: %s path must be a relative directory", file, app.Name)
 		}
 		if app.Path != "" {
 			p, err := clientDir(filepath.Join(dir, app.Path))
 			if err != nil {
-				return nil, fmt.Errorf("%s: %s: %w", file, app.Name, err)
+				return nil, "", fmt.Errorf("%s: %s: %w", file, app.Name, err)
 			}
 			paths[app.Name] = typegen.Path{Dir: p}
 		}
+	}
+	descriptors := make(map[string]*mcpregistry.Descriptor, len(project.Apps))
+	for _, app := range project.Apps {
+		d, err := readProjectDescriptor(dir, app, paths)
+		if err != nil {
+			return nil, "", fmt.Errorf("%s: %w", app.Name, err)
+		}
+		descriptors[app.Name] = d
+	}
+	if err := validateProjectBindings(project.Apps, descriptors); err != nil {
+		return nil, "", err
 	}
 	var consumers []typegen.Consumer
 	for _, app := range project.Apps {
 		if app.Path == "" {
 			continue
 		}
-		switch c, err := appConsumer(app.Name, paths[app.Name].Dir, paths, resolve); {
+		switch c, err := appConsumer(app.Name, paths[app.Name].Dir, paths, resolve, allowInstalled); {
 		case err != nil:
-			return nil, fmt.Errorf("%s: %w", app.Name, err)
+			return nil, "", fmt.Errorf("%s: %w", app.Name, err)
+		case c == nil && descriptors[app.Name] != nil && descriptors[app.Name].BindingProvider:
+			return nil, "", fmt.Errorf("%s: %w", app.Name, typegen.ValidateBindingProvider(nil))
 		case c != nil && app.Name == "" && resolve:
-			return nil, errors.New("consumer name is required")
+			return nil, "", errors.New("consumer name is required")
 		case c != nil:
 			consumers = append(consumers, *c)
 		}
 	}
 	if len(consumers) == 0 {
-		return nil, fmt.Errorf("%s: no path app declares a Holon SDK runtime or keeps an MCP server", file)
+		return nil, "", fmt.Errorf("%s: no path app declares a Holon SDK runtime or keeps an MCP server", file)
 	}
-	return consumers, nil
+	return consumers, file, nil
 }
 
-func consumer(dir string, servers []string, resolve bool) (typegen.Consumer, error) {
-	c, err := appConsumer(filepath.Base(dir), dir, nil, resolve && len(servers) == 0)
+func consumer(dir string, servers []string, resolve, requireRuntime, allowInstalled bool) (typegen.Consumer, error) {
+	c, err := appConsumer(filepath.Base(dir), dir, nil, resolve && len(servers) == 0, allowInstalled)
 	switch {
-	case c == nil && err == nil, c != nil && len(c.Targets) == 0:
+	case c == nil && err == nil, c != nil && requireRuntime && len(c.Targets) == 0:
 		return typegen.Consumer{}, fmt.Errorf("%s %w", dir, typegen.ErrNoRuntime)
 	case c != nil && err != nil:
 		return typegen.Consumer{}, fmt.Errorf("%s: %w", c.Name, err)
@@ -167,7 +230,7 @@ func consumer(dir string, servers []string, resolve bool) (typegen.Consumer, err
 	return *c, nil
 }
 
-func appConsumer(name, dir string, paths map[string]typegen.Path, resolve bool) (*typegen.Consumer, error) {
+func appConsumer(name, dir string, paths map[string]typegen.Path, resolve, allowInstalled bool) (*typegen.Consumer, error) {
 	c, err := typegen.AppConsumer(name, dir)
 	if err != nil || c == nil {
 		return c, err
@@ -186,6 +249,9 @@ func appConsumer(name, dir string, paths map[string]typegen.Path, resolve bool) 
 		}
 		for _, alias := range slices.Sorted(maps.Keys(requires)) {
 			source, err := typegen.RequiredSource(alias, requires[alias], paths[alias])
+			if errors.Is(err, typegen.ErrNoServer) && allowInstalled {
+				source, err = typegen.Source{Alias: alias, Server: typegen.Installed(alias)}, nil
+			}
 			if err != nil {
 				if source.Server != nil {
 					err = fmt.Errorf("%s: %w", source.Server, err)
@@ -207,6 +273,11 @@ func checkTypes(cmd *cobra.Command, c typegen.Consumer) error {
 
 func checkTools(cmd *cobra.Command, c typegen.Consumer) error {
 	if c.Server.Dir == "" {
+		if d, err := typegen.Descriptor(c.Dir); err != nil {
+			return fmt.Errorf("%s: %w", c.Name, err)
+		} else if d != nil && d.BindingProvider {
+			return fmt.Errorf("%s: %w", c.Name, typegen.ValidateBindingProvider(nil))
+		}
 		return nil
 	}
 	findings, err := typegen.Findings(cmd.Context(), c.Server, typegen.Options{Stderr: cmd.ErrOrStderr()})
@@ -219,12 +290,12 @@ func checkTools(cmd *cobra.Command, c typegen.Consumer) error {
 	return nil
 }
 
-func newCheck(short, long, example string, checks ...func(*cobra.Command, typegen.Consumer) error) *cobra.Command {
+func newCheck(short, long, example string, requireRuntime bool, checks ...func(*cobra.Command, typegen.Consumer) error) *cobra.Command {
 	return &cobra.Command{
 		Use: "check [DIR]", Short: short, Long: long + "\n\nIn a directory with a holon.yaml, checks each of its path apps.",
 		Example: example, Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			consumers, err := selectConsumers(cmd, nil, false)
+			consumers, _, err := selectConsumers(cmd, nil, false, requireRuntime, false)
 			if err != nil {
 				return err
 			}
@@ -240,19 +311,23 @@ func newCheck(short, long, example string, checks ...func(*cobra.Command, typege
 	}
 }
 
-func NewCommand(version string, signIn typegen.SignIn) *cobra.Command {
+func NewCommand(version string, signIn typegen.SignIn, contracts ...func(string) typegen.AppContract) *cobra.Command {
+	var resolveApp func(string) typegen.AppContract
+	if len(contracts) > 0 {
+		resolveApp = contracts[0]
+	}
 	root := &cobra.Command{Use: "holon", Short: "MCP developer client", Version: version, SilenceUsage: true, SilenceErrors: true}
 	root.CompletionOptions.DisableDefaultCmd = true
 	root.SetVersionTemplate("holon {{.Version}}\n")
 	check := newCheck("Check the project's MCP tools and its calls to MCP servers",
 		"Check the tools the project's own MCP server lists with flong, print flong's findings in them, and type-check the project's calls "+
 			"to the MCP servers it requires, as holon types check does. holon dev does the same on every change.",
-		"  # Check the current project\n  holon check", checkTools, checkTypes)
-	root.AddCommand(newInit(), newTypes(), check, newList(signIn), newCall(signIn))
+		"  # Check the current project\n  holon check", false, checkTools, checkTypes)
+	root.AddCommand(newInit(), newTypes(resolveApp), check, newList(signIn), newCall(signIn))
 	return root
 }
 
-func newTypes() *cobra.Command {
+func newTypes(resolveApp func(string) typegen.AppContract) *cobra.Command {
 	types := &cobra.Command{Use: "types", Short: "Generate and check typed MCP clients and print MCP contracts", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() }}
 	var verbose bool
 	var contract, output string
@@ -290,11 +365,15 @@ func newTypes() *cobra.Command {
 			if verbose {
 				progress = cmd.ErrOrStderr()
 			}
-			consumers, err := selectConsumers(cmd, servers, true)
+			consumers, manifestFile, err := selectConsumers(cmd, servers, true, true, resolveApp != nil)
 			if err != nil {
 				return err
 			}
-			return typegen.Generate(cmd.Context(), consumers, typegen.Options{Stdout: progress, Stderr: cmd.ErrOrStderr()})
+			var appContract typegen.AppContract
+			if resolveApp != nil {
+				appContract = resolveApp(manifestFile)
+			}
+			return typegen.Generate(cmd.Context(), consumers, typegen.Options{Stdout: progress, Stderr: cmd.ErrOrStderr(), AppContract: appContract})
 		},
 	}
 	generate.Flags().StringVar(&contract, "contract", "", "Print one server's MCP contract instead of generating")
@@ -304,7 +383,7 @@ func newTypes() *cobra.Command {
 	types.AddCommand(generate, newCheck("Type-check the project's calls to MCP servers",
 		"Type-check the project's calls to the MCP servers it requires, using the clients that holon types generate or holon dev wrote. "+
 			"It reads only: no network, no installs, no writes, so it runs beside holon dev, which holds the clients' lock.",
-		"  # Type-check the current project\n  holon types check\n\n  # After changing its dependencies, generate the clients first\n  holon types generate && holon types check", checkTypes))
+		"  # Type-check the current project\n  holon types check\n\n  # After changing its dependencies, generate the clients first\n  holon types generate && holon types check", true, checkTypes))
 	return types
 }
 
@@ -426,7 +505,7 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 		steps, err := typegen.Install(cmd.Context(), dir, options)
 		var c typegen.Consumer
 		if err == nil {
-			c, err = consumer(dir, nil, true)
+			c, err = consumer(dir, nil, true, true, false)
 		}
 		if err != nil {
 			return nil, err

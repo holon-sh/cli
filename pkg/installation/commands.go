@@ -545,6 +545,9 @@ func updateAccess(cmd *cobra.Command, config *commandConfig, scope configuration
 	name, tool, _ := strings.Cut(target, "/")
 	return withSessionApps(cmd, config, scope, name, func(manager *Client, targets []sessionTarget) error {
 		for i, t := range targets {
+			if t.app.BindingProvider {
+				return fmt.Errorf("%s is a binding provider and admits only the platform controller", name)
+			}
 			access := *t.app.Access
 			access.Tools = maps.Clone(access.Tools)
 			t.app.Access = &access
