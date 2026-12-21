@@ -9,6 +9,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"slices"
 	"strconv"
@@ -144,278 +145,148 @@ func resolvePointer(root any, ref string) (any, string, bool) {
 	return curr, canonical.String(), true
 }
 
-func deepCloneJSON(v any) any {
-	switch v := v.(type) {
-	case map[string]any:
-		out := make(map[string]any, len(v))
-		for k, val := range v {
-			out[k] = deepCloneJSON(val)
+func strictDefName(path string, used map[string]bool) string {
+	base := strings.TrimPrefix(path, "/")
+	if base == "" {
+		base = "root"
+	} else {
+		for _, prefix := range []string{"$defs/", "definitions/"} {
+			if rest, ok := strings.CutPrefix(base, prefix); ok {
+				base = rest
+				break
+			}
 		}
-		return out
-	case []any:
-		out := make([]any, len(v))
-		for i, item := range v {
-			out[i] = deepCloneJSON(item)
-		}
-		return out
-	default:
-		return v
+		base = strings.NewReplacer("/", "_", "~1", "_", "~0", "_").Replace(base)
 	}
-}
-
-func defLocation(path string) (section, name string, ok bool) {
-	for _, prefix := range []string{"/$defs/", "/definitions/"} {
-		if rest, found := strings.CutPrefix(path, prefix); found && !strings.Contains(rest, "/") {
-			decoded := strings.ReplaceAll(strings.ReplaceAll(rest, "~1", "/"), "~0", "~")
-			return strings.Trim(prefix, "/"), decoded, true
-		}
+	candidate := base + "__strict"
+	for n := 2; used[candidate]; n++ {
+		candidate = fmt.Sprintf("%s__strict%d", base, n)
 	}
-	return "", "", false
+	used[candidate] = true
+	return candidate
 }
 
 func relaxOutputSchema(raw json.RawMessage) json.RawMessage {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
-	var value any
-	if err := dec.Decode(&value); err != nil {
+	var orig any
+	if err := dec.Decode(&orig); err != nil {
 		return raw
 	}
-	rootMap, _ := value.(map[string]any)
-	frozen := map[string]bool{}
-	positiveRefs := map[string]bool{}
-	sensitiveRefs := map[string]bool{}
-	freezeAllDefs := false
+	origRoot, ok := orig.(map[string]any)
+	if !ok {
+		return raw
+	}
 
-	var scan func(v any, path string, sensitive bool, seen map[string]bool)
-	scan = func(v any, path string, sensitive bool, seen map[string]bool) {
-		key := path
-		if sensitive {
-			key = "s:" + path
+	defSection := "$defs"
+	if _, hasDefs := origRoot["$defs"]; !hasDefs {
+		if _, hasLegacy := origRoot["definitions"]; hasLegacy {
+			defSection = "definitions"
 		}
-		if seen[key] {
-			return
+	}
+	usedDefs := map[string]bool{}
+	if existing, ok := origRoot[defSection].(map[string]any); ok {
+		for name := range existing {
+			usedDefs[name] = true
 		}
-		seen[key] = true
-		if sensitive {
-			frozen[path] = true
+	}
+
+	strictRefs := map[string]string{}
+	strictBodies := map[string]any{}
+	hasDynamicSensitive := false
+
+	var transform func(v any, strict bool) any
+	ensureStrict := func(target any, targetPath string) string {
+		if existing, ok := strictRefs[targetPath]; ok {
+			return existing
 		}
+		name := strictDefName(targetPath, usedDefs)
+		ref := "#/" + defSection + "/" + escapePointer(name)
+		strictRefs[targetPath] = ref
+		strictBodies[name] = transform(target, true)
+		return ref
+	}
+
+	transform = func(v any, strict bool) any {
 		switch v := v.(type) {
 		case map[string]any:
-			if ref, ok := v["$ref"].(string); ok {
-				if target, targetPath, ok := resolvePointer(value, ref); ok {
-					if sensitive {
-						sensitiveRefs[targetPath] = true
-					} else {
-						positiveRefs[targetPath] = true
-					}
-					scan(target, targetPath, sensitive, seen)
-				}
-			}
-			if sensitive {
-				if _, ok := v["$dynamicRef"].(string); ok {
-					freezeAllDefs = true
-				}
-			}
+			out := make(map[string]any, len(v))
 			_, hasMaxContains := v["maxContains"]
-			for k, member := range v {
-				childPath := path + "/" + escapePointer(k)
-				switch k {
-				case "properties", "patternProperties", "dependentSchemas", "dependencies":
-					if named, ok := member.(map[string]any); ok {
-						for name, s := range named {
-							scan(s, childPath+"/"+escapePointer(name), sensitive, seen)
-						}
+			for _, k := range slices.Sorted(maps.Keys(v)) {
+				member := v[k]
+				if strict {
+					if k == "$dynamicRef" {
+						hasDynamicSensitive = true
 					}
-				case "$defs", "definitions":
-					if sensitive {
-						if named, ok := member.(map[string]any); ok {
-							for name, s := range named {
-								scan(s, childPath+"/"+escapePointer(name), true, seen)
+					if k == "$ref" {
+						if ref, ok := member.(string); ok {
+							if target, targetPath, ok := resolvePointer(orig, ref); ok {
+								out[k] = ensureStrict(target, targetPath)
+								continue
 							}
 						}
 					}
-				case "oneOf", "not", "if":
-					scan(member, childPath, true, seen)
-				case "contains":
-					scan(member, childPath, sensitive || hasMaxContains, seen)
-				case "additionalProperties", "unevaluatedProperties", "propertyNames", "items", "prefixItems", "additionalItems", "unevaluatedItems", "then", "else", "contentSchema", "allOf", "anyOf":
-					scan(member, childPath, sensitive, seen)
-				}
-			}
-		case []any:
-			for i, item := range v {
-				scan(item, path+"/"+strconv.Itoa(i), sensitive, seen)
-			}
-		}
-	}
-	scan(value, "", false, map[string]bool{})
-
-	// For definitions referenced by both positive and match-sensitive positions, clone a strict copy
-	// and redirect sensitive references (and transitive references inside strict copies) to it.
-	strictCopies := map[string]string{}
-	var ensureStrictCopy func(targetPath string) (string, bool)
-	var rewriteStrictRefs func(v any)
-	ensureStrictCopy = func(targetPath string) (string, bool) {
-		if existing, ok := strictCopies[targetPath]; ok {
-			return existing, true
-		}
-		if rootMap == nil || !positiveRefs[targetPath] {
-			return "", false
-		}
-		section, name, ok := defLocation(targetPath)
-		if !ok {
-			return "", false
-		}
-		defs, ok := rootMap[section].(map[string]any)
-		if !ok {
-			return "", false
-		}
-		orig, exists := defs[name]
-		if !exists {
-			return "", false
-		}
-		strictName := name + "__strict"
-		for n := 2; ; n++ {
-			if _, taken := defs[strictName]; !taken {
-				break
-			}
-			strictName = fmt.Sprintf("%s__strict%d", name, n)
-		}
-		strictPath := "/" + section + "/" + escapePointer(strictName)
-		strictCopies[targetPath] = strictPath
-		cloned := deepCloneJSON(orig)
-		defs[strictName] = cloned
-		frozen[strictPath] = true
-		delete(frozen, targetPath)
-		for p := range frozen {
-			if strings.HasPrefix(p, targetPath+"/") {
-				delete(frozen, p)
-			}
-		}
-		rewriteStrictRefs(cloned)
-		return strictPath, true
-	}
-	rewriteStrictRefs = func(v any) {
-		switch v := v.(type) {
-		case map[string]any:
-			if ref, ok := v["$ref"].(string); ok {
-				if _, targetPath, ok := resolvePointer(value, ref); ok {
-					if strictPath, cloned := ensureStrictCopy(targetPath); cloned {
-						v["$ref"] = "#" + strictPath
+				} else {
+					if k == "additionalProperties" {
+						if ap, ok := member.(bool); ok && !ap {
+							continue
+						}
 					}
-				}
-			}
-			for _, member := range v {
-				rewriteStrictRefs(member)
-			}
-		case []any:
-			for _, item := range v {
-				rewriteStrictRefs(item)
-			}
-		}
-	}
-
-	// Redirect $refs inside match-sensitive subtrees to strict copies when shared with positive positions.
-	var redirectSensitive func(v any, path string, sensitive bool)
-	redirectSensitive = func(v any, path string, sensitive bool) {
-		switch v := v.(type) {
-		case map[string]any:
-			if sensitive {
-				if ref, ok := v["$ref"].(string); ok {
-					if _, targetPath, ok := resolvePointer(value, ref); ok {
-						if strictPath, cloned := ensureStrictCopy(targetPath); cloned {
-							v["$ref"] = "#" + strictPath
+					if k == "format" {
+						if _, ok := member.(string); ok {
+							continue
 						}
 					}
 				}
-			}
-			_, hasMaxContains := v["maxContains"]
-			for k, member := range v {
-				childPath := path + "/" + escapePointer(k)
 				switch k {
 				case "properties", "patternProperties", "dependentSchemas", "dependencies", "$defs", "definitions":
 					if named, ok := member.(map[string]any); ok {
-						for name, s := range named {
-							child := childPath + "/" + escapePointer(name)
-							if k == "$defs" || k == "definitions" {
-								if !sensitive && !frozen[child] {
-									continue
-								}
-							}
-							redirectSensitive(s, child, sensitive || frozen[child])
+						sub := make(map[string]any, len(named))
+						for _, name := range slices.Sorted(maps.Keys(named)) {
+							sub[name] = transform(named[name], strict)
 						}
+						out[k] = sub
+					} else {
+						out[k] = member
 					}
 				case "oneOf", "not", "if":
-					redirectSensitive(member, childPath, true)
+					out[k] = transform(member, true)
 				case "contains":
-					redirectSensitive(member, childPath, sensitive || hasMaxContains)
+					out[k] = transform(member, strict || hasMaxContains)
 				case "additionalProperties", "unevaluatedProperties", "propertyNames", "items", "prefixItems", "additionalItems", "unevaluatedItems", "then", "else", "contentSchema", "allOf", "anyOf":
-					redirectSensitive(member, childPath, sensitive)
+					out[k] = transform(member, strict)
+				default:
+					out[k] = member
 				}
 			}
+			return out
 		case []any:
+			out := make([]any, len(v))
 			for i, item := range v {
-				redirectSensitive(item, path+"/"+strconv.Itoa(i), sensitive)
+				out[i] = transform(item, strict)
 			}
-		}
-	}
-	if !freezeAllDefs {
-		for targetPath := range sensitiveRefs {
-			if positiveRefs[targetPath] {
-				redirectSensitive(value, "", false)
-				break
-			}
+			return out
+		default:
+			return v
 		}
 	}
 
-	var relax func(v any, path string)
-	relax = func(v any, path string) {
-		if frozen[path] {
-			return
+	result := transform(orig, false)
+	if hasDynamicSensitive {
+		return raw
+	}
+	if len(strictBodies) > 0 {
+		outRoot := result.(map[string]any)
+		defs, ok := outRoot[defSection].(map[string]any)
+		if !ok {
+			defs = make(map[string]any, len(strictBodies))
+			outRoot[defSection] = defs
 		}
-		switch v := v.(type) {
-		case map[string]any:
-			if ap, ok := v["additionalProperties"].(bool); ok && !ap {
-				delete(v, "additionalProperties")
-			}
-			if _, ok := v["format"].(string); ok {
-				delete(v, "format")
-			}
-			_, hasMaxContains := v["maxContains"]
-			for k, member := range v {
-				childPath := path + "/" + escapePointer(k)
-				switch k {
-				case "$defs", "definitions":
-					if freezeAllDefs {
-						continue
-					}
-					if named, ok := member.(map[string]any); ok {
-						for name, s := range named {
-							relax(s, childPath+"/"+escapePointer(name))
-						}
-					}
-				case "properties", "patternProperties", "dependentSchemas", "dependencies":
-					if named, ok := member.(map[string]any); ok {
-						for name, s := range named {
-							relax(s, childPath+"/"+escapePointer(name))
-						}
-					}
-				case "contains":
-					if !hasMaxContains {
-						relax(member, childPath)
-					}
-				case "additionalProperties", "unevaluatedProperties", "propertyNames", "items", "prefixItems", "additionalItems", "unevaluatedItems", "then", "else", "contentSchema", "allOf", "anyOf":
-					relax(member, childPath)
-				}
-			}
-		case []any:
-			for i, item := range v {
-				relax(item, path+"/"+strconv.Itoa(i))
-			}
+		for _, name := range slices.Sorted(maps.Keys(strictBodies)) {
+			defs[name] = strictBodies[name]
 		}
 	}
-	relax(value, "")
-	relaxed, err := json.Marshal(value)
+	relaxed, err := json.Marshal(result)
 	if err != nil {
 		return raw
 	}

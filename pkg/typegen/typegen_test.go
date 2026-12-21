@@ -323,7 +323,7 @@ func TestRelaxOutputSchema(t *testing.T) {
 		t.Fatalf("did not relax root additionalProperties: %v", parsed)
 	}
 	defs := parsed["$defs"].(map[string]any)
-	for _, kept := range []string{"BranchA", "BranchB", "Detail"} {
+	for _, kept := range []string{"BranchA__strict", "BranchB__strict", "Detail__strict"} {
 		if ap, ok := defs[kept].(map[string]any)["additionalProperties"].(bool); !ok || ap {
 			t.Fatalf("$defs.%s lost additionalProperties:false: %v", kept, defs[kept])
 		}
@@ -351,34 +351,56 @@ func TestRelaxOutputSchema(t *testing.T) {
 		t.Fatalf("contains without maxContains was not relaxed: %v", props["unbounded"])
 	}
 
-	// A $def shared between an ordinary property and a oneOf branch is relaxed for the property
-	// while the oneOf branch points to a strict clone.
+	// Shared $defs across ordinary properties, root unions, nested unions inside ordinary $defs,
+	// transitive child $refs, and nested property $refs are relaxed cleanly and deterministically.
 	shared := json.RawMessage(`{
 		"type": "object",
 		"$defs": {
-			"Order": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"], "additionalProperties": false}
+			"Line": {"type": "object", "properties": {"sku": {"type": "string"}}, "required": ["sku"], "additionalProperties": false},
+			"Order": {"type": "object", "properties": {"id": {"type": "string"}, "line": {"$ref": "#/$defs/Line"}, "summary": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"], "additionalProperties": false}}, "required": ["id"], "additionalProperties": false},
+			"Status": {"oneOf": [{"$ref": "#/$defs/Order"}, {"$ref": "#/$defs/Order/properties/summary"}]}
 		},
 		"properties": {
 			"order": {"$ref": "#/$defs/Order"},
-			"status": {"oneOf": [{"$ref": "#/$defs/Order"}, {"type": "string"}]}
+			"status": {"oneOf": [{"$ref": "#/$defs/Order"}, {"type": "string"}]},
+			"nestedStatus": {"$ref": "#/$defs/Status"}
 		}
 	}`)
+	first := relaxOutputSchema(shared)
+	for range 10 {
+		if got := relaxOutputSchema(shared); string(got) != string(first) {
+			t.Fatalf("relaxOutputSchema is non-deterministic:\n%s\nvs\n%s", first, got)
+		}
+	}
 	var sharedParsed map[string]any
-	ok(t, json.Unmarshal(relaxOutputSchema(shared), &sharedParsed))
+	ok(t, json.Unmarshal(first, &sharedParsed))
 	sharedDefs := sharedParsed["$defs"].(map[string]any)
-	if _, exists := sharedDefs["Order"].(map[string]any)["additionalProperties"]; exists {
-		t.Fatalf("ordinary shared $defs.Order was not relaxed: %v", sharedDefs["Order"])
+	for _, relaxedDef := range []string{"Order", "Line"} {
+		if _, exists := sharedDefs[relaxedDef].(map[string]any)["additionalProperties"]; exists {
+			t.Fatalf("ordinary shared $defs.%s was not relaxed: %v", relaxedDef, sharedDefs[relaxedDef])
+		}
 	}
-	strictOrder, okStrict := sharedDefs["Order__strict"].(map[string]any)
-	if !okStrict {
-		t.Fatalf("missing strict clone $defs.Order__strict: %v", sharedDefs)
+	if orderLineRef := sharedDefs["Order"].(map[string]any)["properties"].(map[string]any)["line"].(map[string]any)["$ref"].(string); orderLineRef != "#/$defs/Line" {
+		t.Fatalf("ordinary Order.line $ref = %q, want #/$defs/Line", orderLineRef)
 	}
+	strictOrder := sharedDefs["Order__strict"].(map[string]any)
 	if ap, ok := strictOrder["additionalProperties"].(bool); !ok || ap {
-		t.Fatalf("strict clone lost additionalProperties:false: %v", strictOrder)
+		t.Fatalf("Order__strict lost additionalProperties:false: %v", strictOrder)
 	}
-	oneOfRef := sharedParsed["properties"].(map[string]any)["status"].(map[string]any)["oneOf"].([]any)[0].(map[string]any)["$ref"].(string)
-	if oneOfRef != "#/$defs/Order__strict" {
-		t.Fatalf("oneOf $ref = %q, want #/$defs/Order__strict", oneOfRef)
+	if strictLineRef := strictOrder["properties"].(map[string]any)["line"].(map[string]any)["$ref"].(string); strictLineRef != "#/$defs/Line__strict" {
+		t.Fatalf("Order__strict.line $ref = %q, want #/$defs/Line__strict", strictLineRef)
+	}
+	if ap, ok := sharedDefs["Line__strict"].(map[string]any)["additionalProperties"].(bool); !ok || ap {
+		t.Fatalf("Line__strict lost additionalProperties:false: %v", sharedDefs["Line__strict"])
+	}
+	statusOneOf := sharedDefs["Status"].(map[string]any)["oneOf"].([]any)
+	if ref := statusOneOf[0].(map[string]any)["$ref"].(string); ref != "#/$defs/Order__strict" {
+		t.Fatalf("nested Status oneOf[0] $ref = %q, want #/$defs/Order__strict", ref)
+	}
+	nestedSummaryRef := statusOneOf[1].(map[string]any)["$ref"].(string)
+	nestedSummaryName := strings.TrimPrefix(nestedSummaryRef, "#/$defs/")
+	if ap, ok := sharedDefs[nestedSummaryName].(map[string]any)["additionalProperties"].(bool); !ok || ap {
+		t.Fatalf("nested property strict clone %s lost additionalProperties:false: %v", nestedSummaryName, sharedDefs[nestedSummaryName])
 	}
 }
 
