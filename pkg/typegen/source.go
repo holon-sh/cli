@@ -47,6 +47,7 @@ const (
 
 var (
 	ErrNoRuntime             = errors.New("declares no runtime: depend on holon-sh or holon-ui in package.json, on holon-sh in pyproject.toml, or on " + GoRuntimeModule + " in go.mod")
+	ErrNoServer              = errors.New("has no server to read outside holon dev and holon deploy, which read it from the installation: make it a path app in holon.yaml, name its source with -s, or give it a published version or url in server.json")
 	NodePackages             = map[string]string{TargetTS: "holon-sh", TargetUI: "holon-ui"}
 	Manifests                = map[string]string{TargetTS: "package.json", TargetUI: "package.json", TargetPy: "pyproject.toml", TargetGo: "go.mod"}
 	entryFiles               = []string{"server.py", "src/server.py", "server.ts", "src/server.ts", "server.js", "src/server.js", "server.go"}
@@ -73,18 +74,21 @@ type Path struct {
 }
 
 type (
-	Endpoint string
-	Registry protocol.RegistryRef
-	OpenAPI  string
+	Endpoint  string
+	Registry  protocol.RegistryRef
+	OpenAPI   string
+	Installed string
 )
 
 func (p Path) String() string      { return p.Dir }
 func (r Registry) String() string  { return r.Name + "@" + r.Version }
+func (i Installed) String() string { return string(i) }
 func (d *Document) String() string { return d.Identity.String() }
 func (Path) server()               {}
 func (Endpoint) server()           {}
 func (Registry) server()           {}
 func (OpenAPI) server()            {}
+func (Installed) server()          {}
 func (*Document) server()          {}
 
 type Consumer struct {
@@ -159,8 +163,11 @@ func ParseSource(arg string) (Source, error) {
 }
 
 func (s Source) key() string {
-	if r, ok := s.Server.(Registry); ok {
-		return "registry:" + protocol.RegistryRef(r).RegistryURL() + "#" + r.String()
+	switch server := s.Server.(type) {
+	case Registry:
+		return "registry:" + protocol.RegistryRef(server).RegistryURL() + "#" + server.String()
+	case Installed:
+		return "installed:" + string(server)
 	}
 	return "endpoint:" + s.Alias + "=" + string(s.Server.(Endpoint))
 }
@@ -296,6 +303,8 @@ func AppConsumer(name, dir string) (*Consumer, error) {
 	return &Consumer{Name: name, Dir: dir, Targets: targets, Server: own}, nil
 }
 
+func Descriptor(dir string) (*mcpregistry.Descriptor, error) { return readDescriptor(dir) }
+
 func Requires(dir string) (map[string]mcpregistry.Requirement, error) {
 	d, err := readDescriptor(dir)
 	if err != nil || d == nil {
@@ -306,6 +315,9 @@ func Requires(dir string) (map[string]mcpregistry.Requirement, error) {
 
 func RequiredSource(alias string, r mcpregistry.Requirement, p Path) (Source, error) {
 	source, err := Source{Alias: alias}, error(nil)
+	if !appName.MatchString(alias) || len(alias) > 49 {
+		return source, fmt.Errorf("alias %q must be a DNS label of at most 49 characters", alias)
+	}
 	switch {
 	case p.Dir != "":
 		source.Server = p
@@ -314,10 +326,7 @@ func RequiredSource(alias string, r mcpregistry.Requirement, p Path) (Source, er
 	case r.Name != "":
 		source.Server, err = Registry(r.RegistryRef), validRegistryRef(r.RegistryRef)
 	default:
-		return source, fmt.Errorf("dependency %s has no server to read outside holon dev and holon deploy, which read it from the installation: make it a path app in holon.yaml, name its source with -s, or give it a published version or url in server.json", alias)
-	}
-	if !appName.MatchString(alias) || len(alias) > 49 {
-		err = fmt.Errorf("alias %q must be a DNS label of at most 49 characters", alias)
+		return source, fmt.Errorf("dependency %s %w", alias, ErrNoServer)
 	}
 	return source, err
 }

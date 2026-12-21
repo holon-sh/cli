@@ -109,6 +109,7 @@ type ClientConfig struct {
 	Interactive bool
 	HTTPClient  *http.Client
 	file        string
+	noManifest  bool
 }
 
 type authState struct {
@@ -674,6 +675,30 @@ func (config ClientConfig) AppToken(ctx context.Context, resource string) (strin
 	return manager.bearerToken(ctx, resource)
 }
 
+func (config ClientConfig) AppContracts(manifestFile string) typegen.AppContract {
+	var once sync.Once
+	var manager *Client
+	var initErr error
+	return func(ctx context.Context, app string) (*typegen.Document, error) {
+		once.Do(func() {
+			cfg := config
+			cfg.file, cfg.noManifest = manifestFile, manifestFile == ""
+			manager, initErr = NewClient(ctx, cfg)
+		})
+		if initErr != nil {
+			return nil, fmt.Errorf("%w; make %s a path app in holon.yaml, name its source with -s, or give it a published version or url in server.json", initErr, app)
+		}
+		doc, err := manager.appDocument(ctx, protocol.ProductionName, app)
+		switch {
+		case HTTPStatus(err) == http.StatusNotFound:
+			return nil, fmt.Errorf("%s is neither an app in this project nor on the installation (%s); declare it in holon.yaml, name its source with -s, or deploy it to the installation", app, manager.baseURL)
+		case signedOut(err):
+			return nil, fmt.Errorf("%w; or make %s a path app in holon.yaml, name its source with -s, or give it a published version or url in server.json", err, app)
+		}
+		return doc, err
+	}
+}
+
 func clientConfigDir(override string) (string, error) {
 	if override != "" {
 		return override, nil
@@ -699,7 +724,7 @@ func canonicalOrigin(raw string) (string, error) {
 
 func resolveOrigin(auth ClientConfig, dir string, env []string) (string, error) {
 	origin := cmp.Or(auth.Origin, commandenv.Value(env, "HOLON_ORIGIN"))
-	if origin == "" {
+	if origin == "" && !auth.noManifest {
 		manifest, err := resolveManifestFile(auth.file)
 		if err != nil {
 			return "", err

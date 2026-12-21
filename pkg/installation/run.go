@@ -112,7 +112,7 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 	}
 	dev := &devLoop{
 		buildOptions: options, apps: config.apps, watch: config.watch, manifest: resolved, started: time.Now(),
-		session: session, sent: map[string]string{}, recording: map[string]context.CancelCauseFunc{},
+		session: session, sent: map[string]string{}, hooked: map[string]string{}, recording: map[string]context.CancelCauseFunc{},
 		prepared: map[string]*typegen.Prepared{}, served: map[string]bool{},
 	}
 	if dev.unlock, err = lockSources(resolved); err != nil {
@@ -379,6 +379,9 @@ func (m *Client) pages(ctx context.Context, session protocol.SessionResponse) ([
 	pages := make([]protocol.SessionEndpoint, len(session.Apps))
 	var probes sync.WaitGroup
 	for i, app := range session.Apps {
+		if app.Binding {
+			continue
+		}
 		endpoint := protocol.SessionEndpoint{Name: app.Name, URL: browserURL(audience, app)}
 		probes.Go(func() {
 			pCtx, cancel := context.WithTimeout(ctx, defaultHTTPTimeout)
@@ -626,13 +629,13 @@ type progressRow struct {
 }
 
 type progressOutput struct {
-	mu           sync.Mutex
-	stderr       io.Writer
-	tty          *os.File
-	verbose      bool
-	stop         chan struct{}
-	wg           sync.WaitGroup
-	frame, lines int
+	mu               sync.Mutex
+	stderr           io.Writer
+	tty              *os.File
+	verbose          bool
+	stop             chan struct{}
+	wg               sync.WaitGroup
+	frame, lines     int
 	rows             map[string]progressRow
 	found            map[string]string
 	preview, printed string
@@ -839,6 +842,10 @@ func (o *progressOutput) endpoints(stdout io.Writer, heading string, manager *Cl
 	block := fmt.Appendf(nil, "  MCP tools (all apps)  %s\n", audience+protocol.MCPPath)
 	for _, app := range apps {
 		block = fmt.Appendf(block, "\n  %s\n", app.Name)
+		if app.resolved.Binding {
+			block = fmt.Appendf(block, "    Binding\n")
+			continue
+		}
 		if app.Path != "" && !app.resolved.stdio {
 			block = fmt.Appendf(block, "    Browser  %s\n", browserURL(audience, app.resolved.App))
 		}

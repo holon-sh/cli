@@ -385,7 +385,7 @@ func TestDetachedDevLifecycle(t *testing.T) {
 	}{
 		{name: "ready", flags: []string{"--ttl", "168h"}, seconds: 604800},
 		{name: "JSON", flags: []string{"--json", "--ttl", "1s"}, seconds: 1},
-		{name: "failed named session", flags: []string{"--session", "gentle-otter-482"}, seconds: 86400, wantError: "install hook failed", stored: &protocol.AppAccess{Server: &protocol.AccessRule{}}},
+		{name: "failed named session", flags: []string{"--session", "gentle-otter-482"}, seconds: 86400, wantError: "pre-deploy hook failed", stored: &protocol.AppAccess{Server: &protocol.AccessRule{}}},
 		{name: "cancelled startup", seconds: 86400},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -418,8 +418,8 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					cancel()
 					ready.Conditions = nil
 				case "failed named session":
-					ready.Operation = &protocol.LifecycleOperation{ID: "install"}
-					ready.Lifecycle = &protocol.LifecycleStatus{ID: "install", Phase: "Failed", Message: "install hook failed"}
+					ready.Operation = &protocol.LifecycleOperation{ID: "pre-deploy"}
+					ready.Lifecycle = &protocol.LifecycleStatus{ID: "pre-deploy", Phase: "Failed", Message: "pre-deploy hook failed"}
 				}
 				writeJSON(w, ready)
 			}, protocol.ToolGetSession)
@@ -603,5 +603,157 @@ func TestDeploySharedSourceDirectory(t *testing.T) {
 		if !strings.Contains(images[name], "/holon/upload/"+name+"@sha256:") {
 			t.Fatalf("%s image = %q, want repository for %s (all: %+v)", name, images[name], name, images)
 		}
+	}
+}
+
+func TestDeployBindingsAndProvider(t *testing.T) {
+	t.Parallel()
+	const (
+		validProvider   = `{"serverInfo":{"name":"example.com/db","version":"1","description":"db"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"bind","inputSchema":{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"}},"required":["app","session"]},"outputSchema":{"type":"object","properties":{"env":{"type":"object"},"egress":{"type":"array"}}}},{"name":"unbind","inputSchema":{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"}},"required":["app","session"]}}]}]}}}`
+		invalidProvider = `{"serverInfo":{"name":"example.com/db","version":"1","description":"db"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"bind","inputSchema":{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"}},"required":["app","session"]}}]}]}}}`
+	)
+	setup := func(t *testing.T, manifest string, files map[string]string, contract string, existing []protocol.App) (*runHarness, *buildFixture, string, *[]protocol.App) {
+		t.Helper()
+		root := t.TempDir()
+		testfiles.Write(t, root, map[string]string{
+			"holon.yaml": manifest, "db/server.py": "from mcp.server import MCPServer\n",
+			"db/server.json":    `{"name":"example.com/db","version":"1.0.0","description":"DB","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"binding":true}}}}`,
+			"db/pyproject.toml": "[project]\nname = \"db\"\nversion = \"1\"\n", "db/uv.lock": "version = 1\n",
+			"consumer/server.json": `{"name":"example.com/consumer","version":"1.0.0","description":"Consumer","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"bindings":["db"]}}}}`,
+			"consumer/server.py":   "from mcp.server import MCPServer\n", "consumer/hooks/pre-deploy.py": "def run() -> None:\n    pass\n",
+			"consumer/pyproject.toml": "[project]\nname = \"consumer\"\nversion = \"1\"\ndependencies = [\"holon-sh\"]\n", "consumer/uv.lock": "version = 1\n",
+		})
+		testfiles.Write(t, root, files)
+		h := newRunHarness(t)
+		h.grantHost = "admin." + h.baseHost
+		builds := serveBuilds(t, h)
+		builds.contractByApp = map[string]*runtimecontract.Ran{"db": {Stdout: contract}}
+		deployed := slices.Clone(existing)
+		h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
+			if toolName(r) == protocol.ToolUpdateSession {
+				var input protocol.UpdateSessionRequest
+				ok(t, json.NewDecoder(r.Body).Decode(&input))
+				deployed = input.Desired.Apps
+			} else if len(deployed) == 0 {
+				http.NotFound(w, r)
+				return
+			}
+			writeJSON(w, protocol.SessionResponse{
+				Name: protocol.ProductionName, UID: "production-uid", Apps: deployed, Generation: 1, Revision: "1",
+				Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}},
+			})
+		}, protocol.ToolGetSession, protocol.ToolUpdateSession)
+		h.start(t)
+		return h, builds, filepath.Join(root, "holon.yaml"), &deployed
+	}
+
+	t.Run("valid deploy propagates bindings, controller-only access, and hook typecheck", func(t *testing.T) {
+		t.Parallel()
+		h, builds, file, deployed := setup(t, "apps:\n  - name: db\n    path: db\n  - name: consumer\n    path: consumer\n", nil, validProvider, nil)
+		var stdout bytes.Buffer
+		ok(t, executeCommand(t.Context(), []string{"deploy", "--file", file, "consumer"}, &stdout, nil, h.run))
+		byName := map[string]protocol.App{}
+		for _, a := range *deployed {
+			byName[a.Name] = a
+		}
+		if !byName["db"].Binding || !reflect.DeepEqual(byName["db"].Access, &protocol.AppAccess{Server: &protocol.AccessRule{Callers: []string{}}}) ||
+			!slices.Equal(byName["consumer"].Bindings, []string{"db"}) || !strings.Contains(stdout.String(), "Binding") || strings.Contains(stdout.String(), "/db/") {
+			t.Fatalf("deployed=%+v stdout=%q", byName, stdout.String())
+		}
+		builds.mu.Lock()
+		i := slices.IndexFunc(builds.calls, func(c buildCall) bool { return c.app == "consumer" && c.build.Freeze != nil })
+		freeze := builds.calls[i]
+		builds.mu.Unlock()
+		if freeze.plan.Prepare != nil || !slices.Contains(freeze.build.Run, "hooks/pre-deploy.py") || hasClient(freeze.files, "holon/apps/db", "") {
+			t.Fatalf("consumer freeze = %+v", freeze)
+		}
+		for _, check := range []struct {
+			app      string
+			provider bool
+			bindings []string
+		}{{"db", true, nil}, {"consumer", false, []string{"db"}}} {
+			var rel ocispec.Descriptor
+			h.registry.mu.Lock()
+			for name, item := range h.registry.items {
+				if strings.HasPrefix(name, "holon/upload/"+check.app+"/manifests/"+appartifact.ReleasePrefix) {
+					rel = content.NewDescriptorFromBytes(item.mediaType, item.data)
+				}
+			}
+			h.registry.mu.Unlock()
+			rec, _, err := appartifact.Read(t.Context(), h.registry.fetch("holon/upload/"+check.app), rel)
+			if err != nil || rec.Runtime.Binding != check.provider || !slices.Equal(rec.Runtime.Bindings, check.bindings) {
+				t.Fatalf("%s record = %+v, %v", check.app, rec.Runtime, err)
+			}
+		}
+	})
+
+	for _, tc := range []struct {
+		name, manifest, contract, wantErr string
+		files                             map[string]string
+		existing                          []protocol.App
+	}{
+		{"invalid binding tools", "apps:\n  - name: db\n    path: db\n", invalidProvider, `tool "unbind"`, nil, nil},
+		{"binding with mount", "apps:\n  - name: db\n    path: db\n    mount: /db\n", validProvider, "browser routing", nil, nil},
+		{"binding in requires", "apps:\n  - name: db\n    path: db\n  - name: consumer\n    path: consumer\n", validProvider, "is a binding; use bindings", map[string]string{"consumer/server.json": `{"name":"example.com/consumer","version":"1.0.0","description":"Consumer","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"requires":{"db":{}}}}}}`}, nil},
+		{"non-binding in bindings", "apps:\n  - name: consumer\n    path: consumer\n", validProvider, "is not a binding", nil, []protocol.App{{Name: "db", Image: "registry.example/db@sha256:" + strings.Repeat("a", 64), Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}}},
+		{"missing binding in production", "apps:\n  - name: consumer\n    path: consumer\n", validProvider, "has no runtime", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h, _, file, _ := setup(t, tc.manifest, tc.files, tc.contract, tc.existing)
+			if err := executeCommand(t.Context(), []string{"deploy", "--file", file}, nil, nil, h.run); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("deploy err = %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestTypesGenerateFromInstallation(t *testing.T) {
+	writeApp := func(t *testing.T, dir, req string) {
+		testfiles.Write(t, dir, map[string]string{
+			"server.json":  `{"name":"example.com/consumer","version":"1.0.0","description":"Consumer","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"requires":{"` + req + `":{}},"bindings":["db"]}}}}`,
+			"package.json": `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
+		})
+		testfiles.Write(t, filepath.Join(dir, "node_modules", "holon-sh"), map[string]string{"package.json": `{"name":"holon-sh","version":"0.0.1"}`})
+	}
+	h := newRunHarness(t)
+	h.control.onMatch(map[string]string{"session": protocol.ProductionName, "app": "hosted"}, func(w http.ResponseWriter, r *http.Request) {
+		assertOrigin(t, r, "admin."+h.baseHost)
+		writeJSON(w, json.RawMessage(servedContract))
+	}, protocol.ToolGetAppContract)
+	h.control.onMatch(map[string]string{"session": protocol.ProductionName, "app": "missing"}, func(w http.ResponseWriter, _ *http.Request) {
+		http.NotFound(w, nil)
+	}, protocol.ToolGetAppContract)
+	h.start(t)
+
+	otherCWD, standalone := t.TempDir(), t.TempDir()
+	testfiles.Write(t, otherCWD, map[string]string{"holon.yaml": "origin: https://wrong.example\napps:\n  - name: other\n    path: .\n"})
+	writeApp(t, standalone, "hosted")
+	t.Chdir(otherCWD)
+	ok(t, executeCommand(t.Context(), []string{"types", "generate", standalone}, nil, nil, h.run))
+	if data := testfiles.Read(t, standalone, "generated/holon-sh/tools/hosted/index.mjs"); !strings.Contains(data, "lookup") {
+		t.Fatalf("standalone client missing lookup: %s", data)
+	}
+
+	workspace := t.TempDir()
+	project, sibling := filepath.Join(workspace, "project"), filepath.Join(workspace, "sibling")
+	testfiles.Write(t, project, map[string]string{"holon.yaml": "origin: " + h.origin() + "\napps:\n  - name: consumer\n    path: consumer\n  - name: sibling\n    path: ../sibling\n"})
+	writeApp(t, filepath.Join(project, "consumer"), "hosted")
+	writeApp(t, sibling, "hosted")
+	t.Chdir(project)
+	testfiles.Write(t, h.run.Auth.ConfigDir, map[string]string{"config.json": `{"origin":"https://wrong.example"}`})
+	for _, target := range []string{"./consumer", "../sibling"} {
+		ok(t, executeCommand(t.Context(), []string{"types", "generate", target}, nil, nil, h.run))
+		if data := testfiles.Read(t, filepath.Join(project, target), "generated/holon-sh/tools/hosted/index.mjs"); !strings.Contains(data, "lookup") {
+			t.Fatalf("%s client missing lookup: %s", target, data)
+		}
+	}
+	if err := executeCommand(t.Context(), []string{"types", "generate", standalone}, nil, nil, commandConfig{Auth: ClientConfig{ConfigDir: t.TempDir()}}); err == nil || !strings.Contains(err.Error(), "holon login") || !strings.Contains(err.Error(), "-s") {
+		t.Fatalf("offline err = %v", err)
+	}
+
+	writeApp(t, filepath.Join(project, "consumer"), "missing")
+	if err := executeCommand(t.Context(), []string{"types", "generate", project}, nil, nil, h.run); err == nil || !strings.Contains(err.Error(), "neither an app in this project nor on the installation") {
+		t.Fatalf("missing app err = %v", err)
 	}
 }

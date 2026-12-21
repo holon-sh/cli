@@ -890,3 +890,56 @@ func TestRegistrySourceResolution(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateBinding(t *testing.T) {
+	validIn := json.RawMessage(`{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"}},"required":["app","session"]}`)
+	unbind := Tool{Name: protocol.ToolUnbind, Input: validIn}
+	for _, tc := range []struct {
+		name     string
+		contract *Contract
+		wantErr  bool
+	}{
+		{"valid tools", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: validIn}, unbind}}, false},
+		{"app maxLength 49 and canonical pattern", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"app":{"type":"string","minLength":1,"maxLength":49,"pattern":"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"},"session":{"type":"string","maxLength":63,"pattern":"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"}},"required":["app","session"]}`)}, unbind}}, false},
+		{"ref string input", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","$defs":{"a/b":{"type":"string"}},"properties":{"app":{"$ref":"#/$defs/a~1b"},"session":{"type":"string","$ref":"#/properties/app"}},"required":["app","session"]}`)}, unbind}}, false},
+		{"sibling type with constraint ref", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","$defs":{"NonEmpty":{"minLength":1}},"properties":{"app":{"type":"string","$ref":"#/$defs/NonEmpty"},"session":{"type":"string"}},"required":["app","session"]}`)}, unbind}}, false},
+		{"optional extra param", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"},"note":{"type":"string"}},"required":["app","session"]}`)}, unbind}}, false},
+		{"nil contract", nil, true},
+		{"missing unbind", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: validIn}}}, true},
+		{"missing required session", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"}},"required":["app"]}`)}, unbind}}, true},
+		{"non-string app", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"app":{"type":"integer"},"session":{"type":"string"}},"required":["app","session"]}`)}, unbind}}, true},
+		{"app maxLength 48", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"app":{"type":"string","maxLength":48},"session":{"type":"string"}},"required":["app","session"]}`)}, unbind}}, true},
+		{"session maxLength 62", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string","maxLength":62}},"required":["app","session"]}`)}, unbind}}, true},
+		{"narrower app pattern", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"app":{"type":"string","pattern":"^prod-"},"session":{"type":"string"}},"required":["app","session"]}`)}, unbind}}, true},
+		{"overlapping oneOf string app", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"app":{"oneOf":[{"type":"string"},{"type":"string","pattern":"^[a-z0-9-]+$"}]},"session":{"type":"string"}},"required":["app","session"]}`)}, unbind}}, true},
+		{"conditional extra param outside sampled sessions", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"},"region":{"type":"string"}},"required":["app","session"],"oneOf":[{"properties":{"session":{"enum":["production","dev-1"]}}},{"required":["region"]}]}`)}, unbind}}, true},
+		{"recursive dependentSchemas ref", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"}},"required":["app","session"],"dependentSchemas":{"app":{"$ref":"#"}}}`)}, unbind}}, true},
+		{"conflicting sibling type on input", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","$defs":{"Name":{"type":"string"}},"properties":{"app":{"type":"integer","$ref":"#/$defs/Name"},"session":{"type":"string"}},"required":["app","session"]}`)}, unbind}}, true},
+		{"cyclic ref input", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","$defs":{"Loop":{"$ref":"#/$defs/Loop"}},"properties":{"app":{"$ref":"#/$defs/Loop"},"session":{"type":"string"}},"required":["app","session"]}`)}, unbind}}, true},
+		{"extra required param", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"},"extra":{"type":"string"}},"required":["app","session","extra"]}`)}, unbind}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ValidateBinding(tc.contract); (err != nil) != tc.wantErr {
+				t.Fatalf("ValidateBinding = %v, want err=%t", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestInstalledSourceResolution(t *testing.T) {
+	doc := must(NewDocument(ordersMetadata()))(t)
+	var calls int
+	resolve := func(_ context.Context, app string) (*Document, error) {
+		calls++
+		return doc, nil
+	}
+	c1 := Consumer{Name: "one", Dir: t.TempDir(), Targets: []string{TargetPy}, Sources: []Source{{Alias: "orders", Server: Installed("orders")}}}
+	c2 := Consumer{Name: "two", Dir: t.TempDir(), Targets: []string{TargetPy}, Sources: []Source{{Alias: "orders", Server: Installed("orders")}}}
+	prepared := must(Prepare(t.Context(), []Consumer{c1, c2}, Options{AppContract: resolve}))(t)
+	if calls != 1 || prepared.Metadata()["one"].Requires["orders"] != doc.Digest || prepared.Metadata()["two"].Requires["orders"] != doc.Digest {
+		t.Fatalf("calls = %d, metadata = %+v", calls, prepared.Metadata())
+	}
+	if _, err := Prepare(t.Context(), []Consumer{c1}, Options{}); !errors.Is(err, ErrNoServer) {
+		t.Fatalf("without AppContract: err = %v, want ErrNoServer", err)
+	}
+}

@@ -308,6 +308,9 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 			d.Declare(&app.resolved.BuildRuntime)
 			app.resolved.WellKnown = d.WellKnown
 		}
+		if app.resolved.Binding {
+			app.resolved.Access = &protocol.AppAccess{Server: &protocol.AccessRule{Callers: []string{}}}
+		}
 		if app.resolved.Remote != nil {
 			err = app.resolved.Remote.Validate(nil)
 		} else {
@@ -342,28 +345,61 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 		if err != nil {
 			return manifestSpec{}, fmt.Errorf("%s: %w", name, err)
 		}
-		resolved.Apps, done[name], apps = append(resolved.Apps, app), true, append(apps, app.resolved.Requires...)
+		resolved.Apps, done[name], apps = append(resolved.Apps, app), true, slices.Concat(apps, app.resolved.Requires, app.resolved.Bindings)
 	}
 	slices.SortFunc(resolved.Apps, func(a, b manifestApp) int { return strings.Compare(a.Name, b.Name) })
 	declared := declarations(resolved.Apps)
 	if err := cmp.Or(protocol.ValidateAppMounts(declared), protocol.AccessPolicy(declared, identity)); err != nil {
 		return manifestSpec{}, err
 	}
-	for _, name := range installedApps(resolved.Apps) {
-		declared = append(declared, protocol.App{Name: name})
-	}
+	declared = append(declared, externalApps(resolved.Apps, deployed, options.host == protocol.AdminHost)...)
 	if problems := protocol.Dependencies(declared); len(problems) != 0 {
 		return manifestSpec{}, errors.New(strings.Join(problems, "; "))
 	}
 	for i := range resolved.Apps {
 		if app := &resolved.Apps[i]; app.resolved.Image != "" {
 			var err error
-			if app.resolved.Image, app.resolved.expects, err = imageExpectations(ctx, app.resolved.Image, options); err != nil {
+			if app.resolved.Image, app.resolved.expects, err = imageExpectations(ctx, app.resolved.Image, app.resolved.Binding, options); err != nil {
 				return manifestSpec{}, err
 			}
 		}
 	}
 	return resolved, nil
+}
+
+func externalApps(apps []manifestApp, deployed []protocol.App, production bool) []protocol.App {
+	seen := make(map[string]bool, len(apps))
+	for _, app := range apps {
+		seen[app.Name] = true
+	}
+	byDeployed := make(map[string]protocol.App, len(deployed))
+	for _, app := range deployed {
+		byDeployed[app.Name] = app
+	}
+	var external []protocol.App
+	add := func(name string, binding bool) {
+		if seen[name] {
+			return
+		}
+		seen[name] = true
+		if existing, ok := byDeployed[name]; ok {
+			external = append(external, protocol.App{Name: existing.Name, Binding: existing.Binding})
+			return
+		}
+		if binding && production {
+			return
+		}
+		external = append(external, protocol.App{Name: name, Binding: binding})
+	}
+	for _, app := range apps {
+		for _, name := range app.resolved.Requires {
+			add(name, false)
+		}
+		for _, name := range app.resolved.Bindings {
+			add(name, true)
+		}
+	}
+	return external
 }
 
 func installedApps(apps []manifestApp) (names []string) {
@@ -733,6 +769,18 @@ func prepareContracts(ctx context.Context, apps []manifestApp, deployed []protoc
 			metadata[name] = doc.Metadata
 		}
 	}
+	for _, app := range apps {
+		if !app.resolved.Binding {
+			continue
+		}
+		if meta := metadata[app.Name]; meta != nil && meta.Schema != nil {
+			if err := typegen.ValidateBinding(meta.Schema); err != nil {
+				return nil, fmt.Errorf("%s: %w", app.Name, err)
+			}
+		} else if bs != nil && app.Path != "" {
+			return nil, fmt.Errorf("%s: %w", app.Name, typegen.ValidateBinding(nil))
+		}
+	}
 	if isDev {
 		if err := prepared.Write(io.Discard); err != nil {
 			return nil, err
@@ -818,7 +866,7 @@ func (b *buildSession) start(ctx context.Context, apps []*manifestApp, dependenc
 		})
 	}
 	for _, app := range dependencies {
-		app.Requires, app.MayAct = nil, nil
+		app.Requires, app.MayAct, app.Bindings = nil, nil, nil
 		request.Apps = append(request.Apps, app)
 	}
 	created := b.options.output.measure("build session", "create")
@@ -895,7 +943,8 @@ func (b *buildSession) buildSource(ctx context.Context, src *sourceBuild, prepar
 	build := runtimecontract.Build{Freeze: &src.recipe.Deploy.Freeze}
 	if checked, language, ok := prepared.CheckEntry(app.Name); ok {
 		build.Run = slices.Concat(contractRunners[language].check, typegen.CheckArgs(typegen.CheckSpec{
-			Language: language, Entry: checked, HasConfig: typegen.IsFile(filepath.Join(src.root, "tsconfig.json")), DevNull: "/dev/null",
+			Language: language, Entry: checked, Extra: typegen.HookFiles(src.root, language),
+			HasConfig: typegen.IsFile(filepath.Join(src.root, "tsconfig.json")), DevNull: "/dev/null",
 		}))
 	}
 	built := b.options.output.measure(app.Name, "build")
@@ -1158,7 +1207,7 @@ func pushTypeMetadata(ctx context.Context, repository *remote.Repository, metada
 	return descriptor, own.Digest, err
 }
 
-func imageExpectations(ctx context.Context, image string, options buildOptions) (string, map[string]*typegen.Metadata, error) {
+func imageExpectations(ctx context.Context, image string, binding bool, options buildOptions) (string, map[string]*typegen.Metadata, error) {
 	repository, err := typegen.ImageRepository(image, options.Env, cmp.Or(options.HTTPClient, retry.DefaultClient))
 	var descriptor ocispec.Descriptor
 	if err == nil {
@@ -1173,6 +1222,11 @@ func imageExpectations(ctx context.Context, image string, options buildOptions) 
 	own, err := typegen.ReadDocument(ctx, repository, descriptor)
 	if own == nil || err != nil {
 		return pinned, nil, err
+	}
+	if binding && own.Schema != nil {
+		if err := typegen.ValidateBinding(own.Schema); err != nil {
+			return "", nil, fmt.Errorf("%s: %w", image, err)
+		}
 	}
 	expects := map[string]*typegen.Metadata{}
 	for alias, reference := range own.Requires {

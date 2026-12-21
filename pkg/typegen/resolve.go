@@ -29,6 +29,7 @@ import (
 	"github.com/holon-sh/cli/pkg/tooling"
 	"github.com/holon-sh/om"
 	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/protocol/hookartifact"
 	"github.com/holon-sh/protocol/runtimecontract"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/opencontainers/go-digest"
@@ -39,14 +40,16 @@ import (
 )
 
 const (
-	ContractFile = "holon-contract.json"
-	unversioned  = "0.0.0"
-	tscRunner    = `const r=require("node:module").createRequire(process.cwd()+"/package.json"),p=r.resolve("typescript/package.json");process.argv.splice(1,0,require("node:path").join(require("node:path").dirname(p),require(p).bin.tsc));require(process.argv[1])`
+	ContractFile   = "holon-contract.json"
+	unversioned    = "0.0.0"
+	tscRunner      = `const r=require("node:module").createRequire(process.cwd()+"/package.json"),p=r.resolve("typescript/package.json");process.argv.splice(1,0,require("node:path").join(require("node:path").dirname(p),require(p).bin.tsc));require(process.argv[1])`
+	tscExtraRunner = `const p=require("node:path"),ts=require("node:module").createRequire(process.cwd()+"/package.json")("typescript"),h={getCanonicalFileName:f=>f,getCurrentDirectory:()=>process.cwd(),getNewLine:()=>"\n"},f=ts.findConfigFile(process.cwd(),ts.sys.fileExists),r=ts.readConfigFile(f,ts.sys.readFile);if(r.error){process.stdout.write(ts.formatDiagnostics([r.error],h));process.exit(2)}const c=ts.parseJsonConfigFileContent(r.config,ts.sys,p.dirname(f)),o={...c.options,noEmit:true,rootDir:undefined},ch=ts.createCompilerHost(o);ch.useSourceOfProjectReferenceRedirect=()=>true;const d=[...c.errors,...ts.getPreEmitDiagnostics(ts.createProgram({rootNames:[...new Set([...c.fileNames,...process.argv.slice(1).filter(x=>o.allowJs||!/\.[cm]?js$/i.test(x)).map(x=>p.resolve(x))])],options:o,projectReferences:c.projectReferences,host:ch}))];if(d.length){process.stdout.write(ts.formatDiagnostics(d,h));process.exit(2)}`
 )
 
 type (
-	Finding = flong.Finding
-	SignIn  func(ctx context.Context, resource string) (string, error)
+	Finding     = flong.Finding
+	SignIn      func(ctx context.Context, resource string) (string, error)
+	AppContract func(ctx context.Context, app string) (*Document, error)
 )
 
 type Options struct {
@@ -54,6 +57,7 @@ type Options struct {
 	HTTPClient     *http.Client
 	Stdout, Stderr io.Writer
 	SignIn         SignIn
+	AppContract    AppContract
 	Run            func(ctx context.Context, language, toolingDir string, args []string, stdout io.Writer) error
 }
 
@@ -112,17 +116,43 @@ func RunnerCommand(language, dir string) []string {
 type CheckSpec struct {
 	Language  string
 	Entry     string
+	Extra     []string
 	HasConfig bool
 	DevNull   string
 }
 
+func HookFiles(dir, language string) []string {
+	hooks, err := hookartifact.Discover(os.DirFS(dir))
+	if err != nil {
+		return nil
+	}
+	var files []string
+	for _, h := range hooks {
+		if language == "python" && h.Runtime == "python" || language == "typescript" && h.Runtime == "node" {
+			files = append(files, h.Path)
+		}
+	}
+	return files
+}
+
 func CheckArgs(spec CheckSpec) []string {
 	if spec.Language == "python" {
-		return []string{"-P", "-m", "mypy", "--no-incremental", "--cache-dir", spec.DevNull, "--check-untyped-defs", "--explicit-package-bases", "--exclude", `/(\.venv|venv|node_modules)/`, cmp.Or(spec.Entry, ".")}
+		args := []string{"-P", "-m", "mypy", "--no-incremental", "--cache-dir", spec.DevNull, "--check-untyped-defs", "--explicit-package-bases", "--exclude", `/(\.venv|venv|node_modules)/`}
+		if spec.Entry == "" && len(spec.Extra) == 0 {
+			return append(args, ".")
+		}
+		if spec.Entry != "" {
+			args = append(args, spec.Entry)
+		}
+		return append(args, spec.Extra...)
+	}
+	if spec.HasConfig && len(spec.Extra) > 0 {
+		return slices.Concat([]string{"-e", tscExtraRunner, "--"}, spec.Extra)
 	}
 	args := []string{"-e", tscRunner, "--", "--noEmit"}
 	if !spec.HasConfig {
 		args = append(args, "--strict", "--skipLibCheck", "--allowJs", "--target", "ES2023", "--module", "NodeNext", "--moduleResolution", "NodeNext", "--allowImportingTsExtensions", spec.Entry)
+		args = append(args, spec.Extra...)
 	}
 	return args
 }
@@ -339,7 +369,11 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 				return err
 			}
 		}
-		if err := commandenv.RunStreaming(ctx, dir, program, CheckArgs(CheckSpec{Language: language, HasConfig: hasConfig, DevNull: os.DevNull}), append(commandenv.Environ(o.Env), "PYTHONDONTWRITEBYTECODE=1"), o.Stdout, o.Stderr); err != nil {
+		var extra []string
+		if language == "typescript" {
+			extra = HookFiles(dir, language)
+		}
+		if err := commandenv.RunStreaming(ctx, dir, program, CheckArgs(CheckSpec{Language: language, Extra: extra, HasConfig: hasConfig, DevNull: os.DevNull}), append(commandenv.Environ(o.Env), "PYTHONDONTWRITEBYTECODE=1"), o.Stdout, o.Stderr); err != nil {
 			return fmt.Errorf("%s does not type-check against its typed contracts: %w", filepath.Base(dir), err)
 		}
 	}
@@ -426,15 +460,34 @@ func Findings(ctx context.Context, server Path, options Options) ([]Finding, err
 	if err != nil || source.language() == "go" {
 		return nil, err
 	}
+	descriptor, err := readDescriptor(origin)
+	if err != nil {
+		return nil, err
+	}
 	var served *Served
 	err = withTooling(func(dir string) error {
 		served, err = runServer(ctx, dir, source, options.defaults())
 		return err
 	})
-	if err != nil || served.Capabilities == nil || served.Capabilities.Tools == nil {
+	if err != nil {
 		return nil, err
 	}
-	return served.Check(nil)
+	var findings []Finding
+	if served.Capabilities != nil && served.Capabilities.Tools != nil {
+		if findings, err = served.Check(nil); err != nil {
+			return nil, err
+		}
+	}
+	if descriptor != nil && descriptor.Binding {
+		contract, err := listCatalog(&mcp.ServerCapabilities{Tools: cmp.Or(served.Capabilities, &mcp.ServerCapabilities{}).Tools}, served.pages)
+		if err == nil {
+			err = ValidateBinding(contract)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return findings, nil
 }
 
 func ResolveDocument(ctx context.Context, source Source, options Options) (*Document, error) {
@@ -458,6 +511,11 @@ func ResolveDocument(ctx context.Context, source Source, options Options) (*Docu
 		return liveContract(ctx, string(server), nil, endpointClient(source.Alias, server, o))
 	case OpenAPI:
 		return compileOpenAPI(ctx, server)
+	case Installed:
+		if o.AppContract == nil {
+			return nil, fmt.Errorf("dependency %s %w", server, ErrNoServer)
+		}
+		return o.AppContract(ctx, string(server))
 	}
 	return source.Server.(*Document), nil
 }
@@ -839,7 +897,7 @@ func prepare(ctx context.Context, consumers []Consumer, options Options, snapsho
 					return nil, err
 				}
 				p.paths[server.Dir], paths = s, append(paths, s)
-			case Registry, Endpoint:
+			case Registry, Endpoint, Installed:
 				if _, started := p.fetched[source.key()]; !started {
 					result := &fetch{}
 					p.fetched[source.key()] = result
@@ -870,7 +928,7 @@ func (p *preparer) resolve(ctx context.Context, source Source) (*Document, error
 			return p.consumers[i].document, err
 		}
 		return NewDocument(dep.metadata)
-	case Registry, Endpoint:
+	case Registry, Endpoint, Installed:
 		fetched := p.fetched[source.key()]
 		if fetched.err != nil {
 			return nil, fmt.Errorf("%s: %w", source.Server, fetched.err)
