@@ -350,6 +350,36 @@ func TestRelaxOutputSchema(t *testing.T) {
 	if _, exists := props["unbounded"].(map[string]any)["contains"].(map[string]any)["additionalProperties"]; exists {
 		t.Fatalf("contains without maxContains was not relaxed: %v", props["unbounded"])
 	}
+
+	// A $def shared between an ordinary property and a oneOf branch is relaxed for the property
+	// while the oneOf branch points to a strict clone.
+	shared := json.RawMessage(`{
+		"type": "object",
+		"$defs": {
+			"Order": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"], "additionalProperties": false}
+		},
+		"properties": {
+			"order": {"$ref": "#/$defs/Order"},
+			"status": {"oneOf": [{"$ref": "#/$defs/Order"}, {"type": "string"}]}
+		}
+	}`)
+	var sharedParsed map[string]any
+	ok(t, json.Unmarshal(relaxOutputSchema(shared), &sharedParsed))
+	sharedDefs := sharedParsed["$defs"].(map[string]any)
+	if _, exists := sharedDefs["Order"].(map[string]any)["additionalProperties"]; exists {
+		t.Fatalf("ordinary shared $defs.Order was not relaxed: %v", sharedDefs["Order"])
+	}
+	strictOrder, okStrict := sharedDefs["Order__strict"].(map[string]any)
+	if !okStrict {
+		t.Fatalf("missing strict clone $defs.Order__strict: %v", sharedDefs)
+	}
+	if ap, ok := strictOrder["additionalProperties"].(bool); !ok || ap {
+		t.Fatalf("strict clone lost additionalProperties:false: %v", strictOrder)
+	}
+	oneOfRef := sharedParsed["properties"].(map[string]any)["status"].(map[string]any)["oneOf"].([]any)[0].(map[string]any)["$ref"].(string)
+	if oneOfRef != "#/$defs/Order__strict" {
+		t.Fatalf("oneOf $ref = %q, want #/$defs/Order__strict", oneOfRef)
+	}
 }
 
 func TestCheck(t *testing.T) {

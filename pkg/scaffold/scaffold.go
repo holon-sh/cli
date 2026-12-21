@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"golang.org/x/mod/semver"
@@ -276,34 +277,177 @@ func declaredVersion(pkg typegen.PackageJSON, name string) string {
 	return cmp.Or(pkg.Dependencies[name], pkg.DevDependencies[name], pkg.PeerDependencies[name], pkg.OptionalDependencies[name])
 }
 
-func parseNpmSemver(raw string) (string, bool) {
+type npmPartial struct {
+	major, minor, patch int
+	count               int
+	pre                 string
+}
+
+func (p npmPartial) version() string {
+	v := fmt.Sprintf("v%d.%d.%d", p.major, p.minor, p.patch)
+	if p.pre != "" {
+		v += "-" + p.pre
+	}
+	return v
+}
+
+func parseNpmPartial(raw string) (npmPartial, bool) {
 	raw = strings.TrimSpace(strings.TrimPrefix(raw, "v"))
 	if raw == "" {
-		return "", false
+		return npmPartial{}, false
 	}
-	core, pre, hasPre := strings.Cut(raw, "-")
+	core, pre, _ := strings.Cut(raw, "-")
 	parts := strings.Split(core, ".")
 	if len(parts) > 3 {
-		return "", false
+		return npmPartial{}, false
 	}
-	var nums []string
+	var vals [3]int
+	count := 0
 	for _, part := range parts {
 		if part == "x" || part == "X" || part == "*" {
 			break
 		}
-		nums = append(nums, part)
+		n, err := strconv.Atoi(part)
+		if err != nil || n < 0 {
+			return npmPartial{}, false
+		}
+		vals[count] = n
+		count++
 	}
-	if len(nums) == 0 {
-		return "", false
+	if count == 0 {
+		return npmPartial{}, false
 	}
-	for len(nums) < 3 {
-		nums = append(nums, "0")
+	p := npmPartial{major: vals[0], minor: vals[1], patch: vals[2], count: count, pre: pre}
+	return p, semver.IsValid(p.version())
+}
+
+type versionBound struct {
+	version   string
+	inclusive bool
+}
+
+type versionRange struct {
+	low, high versionBound
+	valid     bool
+}
+
+func intersectRange(a, b versionRange) versionRange {
+	if !a.valid || !b.valid {
+		return versionRange{}
 	}
-	candidate := "v" + strings.Join(nums, ".")
-	if hasPre {
-		candidate += "-" + pre
+	low := a.low
+	if b.low.version != "" {
+		if low.version == "" {
+			low = b.low
+		} else if c := semver.Compare(b.low.version, low.version); c > 0 || (c == 0 && !b.low.inclusive) {
+			low = b.low
+		}
 	}
-	return candidate, semver.IsValid(candidate)
+	high := a.high
+	if b.high.version != "" {
+		if high.version == "" {
+			high = b.high
+		} else if c := semver.Compare(b.high.version, high.version); c < 0 || (c == 0 && !b.high.inclusive) {
+			high = b.high
+		}
+	}
+	if low.version != "" && high.version != "" {
+		c := semver.Compare(low.version, high.version)
+		if c > 0 || (c == 0 && (!low.inclusive || !high.inclusive)) {
+			return versionRange{}
+		}
+	}
+	return versionRange{low: low, high: high, valid: true}
+}
+
+func upperOfPartial(p npmPartial) versionBound {
+	switch p.count {
+	case 1:
+		return versionBound{version: fmt.Sprintf("v%d.0.0", p.major+1)}
+	case 2:
+		return versionBound{version: fmt.Sprintf("v%d.%d.0", p.major, p.minor+1)}
+	default:
+		return versionBound{version: p.version(), inclusive: true}
+	}
+}
+
+func parseComparator(token string) (versionRange, bool) {
+	switch {
+	case strings.HasPrefix(token, ">="):
+		p, ok := parseNpmPartial(token[2:])
+		if !ok {
+			return versionRange{}, false
+		}
+		return versionRange{low: versionBound{version: p.version(), inclusive: true}, valid: true}, true
+	case strings.HasPrefix(token, ">"):
+		p, ok := parseNpmPartial(token[1:])
+		if !ok {
+			return versionRange{}, false
+		}
+		switch p.count {
+		case 1:
+			return versionRange{low: versionBound{version: fmt.Sprintf("v%d.0.0", p.major+1), inclusive: true}, valid: true}, true
+		case 2:
+			return versionRange{low: versionBound{version: fmt.Sprintf("v%d.%d.0", p.major, p.minor+1), inclusive: true}, valid: true}, true
+		default:
+			return versionRange{low: versionBound{version: p.version(), inclusive: false}, valid: true}, true
+		}
+	case strings.HasPrefix(token, "<="):
+		p, ok := parseNpmPartial(token[2:])
+		if !ok {
+			return versionRange{}, false
+		}
+		return versionRange{high: upperOfPartial(p), valid: true}, true
+	case strings.HasPrefix(token, "<"):
+		p, ok := parseNpmPartial(token[1:])
+		if !ok {
+			return versionRange{}, false
+		}
+		return versionRange{high: versionBound{version: p.version(), inclusive: false}, valid: true}, true
+	case strings.HasPrefix(token, "^"):
+		p, ok := parseNpmPartial(token[1:])
+		if !ok {
+			return versionRange{}, false
+		}
+		var high string
+		switch {
+		case p.major > 0 || p.count == 1:
+			high = fmt.Sprintf("v%d.0.0", p.major+1)
+		case p.minor > 0 || p.count == 2:
+			high = fmt.Sprintf("v0.%d.0", p.minor+1)
+		default:
+			high = fmt.Sprintf("v0.0.%d", p.patch+1)
+		}
+		return versionRange{
+			low:   versionBound{version: p.version(), inclusive: true},
+			high:  versionBound{version: high, inclusive: false},
+			valid: true,
+		}, true
+	case strings.HasPrefix(token, "~"):
+		p, ok := parseNpmPartial(token[1:])
+		if !ok {
+			return versionRange{}, false
+		}
+		high := fmt.Sprintf("v%d.%d.0", p.major, p.minor+1)
+		if p.count == 1 {
+			high = fmt.Sprintf("v%d.0.0", p.major+1)
+		}
+		return versionRange{
+			low:   versionBound{version: p.version(), inclusive: true},
+			high:  versionBound{version: high, inclusive: false},
+			valid: true,
+		}, true
+	default:
+		p, ok := parseNpmPartial(strings.TrimPrefix(token, "="))
+		if !ok {
+			return versionRange{}, false
+		}
+		return versionRange{
+			low:   versionBound{version: p.version(), inclusive: true},
+			high:  upperOfPartial(p),
+			valid: true,
+		}, true
+	}
 }
 
 func versionBelow(spec, min string) bool {
@@ -312,36 +456,38 @@ func versionBelow(spec, min string) bool {
 		if alt == "" {
 			continue
 		}
-		if low, _, ok := strings.Cut(alt, " - "); ok {
-			if v, valid := parseNpmSemver(low); valid && semver.Compare(v, min) < 0 {
-				return true
+		cur := versionRange{valid: true}
+		parsed := false
+		if lowRaw, highRaw, ok := strings.Cut(alt, " - "); ok {
+			lowP, okL := parseNpmPartial(lowRaw)
+			highP, okH := parseNpmPartial(highRaw)
+			if !okL || !okH {
+				continue
 			}
+			cur = intersectRange(
+				versionRange{low: versionBound{version: lowP.version(), inclusive: true}, valid: true},
+				versionRange{high: upperOfPartial(highP), valid: true},
+			)
+			parsed = true
+		} else {
+			for token := range strings.FieldsSeq(alt) {
+				if token == "*" || token == "x" || token == "X" {
+					continue
+				}
+				r, ok := parseComparator(token)
+				if !ok {
+					parsed = false
+					break
+				}
+				cur = intersectRange(cur, r)
+				parsed = true
+			}
+		}
+		if !parsed || !cur.valid {
 			continue
 		}
-		for token := range strings.FieldsSeq(alt) {
-			switch {
-			case strings.HasPrefix(token, "<="):
-				if v, valid := parseNpmSemver(token[2:]); valid && semver.Compare(v, min) < 0 {
-					return true
-				}
-			case strings.HasPrefix(token, "<"):
-				if v, valid := parseNpmSemver(token[1:]); valid && semver.Compare(v, min) <= 0 {
-					return true
-				}
-			case strings.HasPrefix(token, ">="):
-				if v, valid := parseNpmSemver(token[2:]); valid && semver.Compare(v, min) < 0 {
-					return true
-				}
-			case strings.HasPrefix(token, ">"):
-				if v, valid := parseNpmSemver(token[1:]); valid && semver.Compare(v, min) < 0 {
-					return true
-				}
-			default:
-				trimmed := strings.TrimLeft(token, "^~=")
-				if v, valid := parseNpmSemver(trimmed); valid && semver.Compare(v, min) < 0 {
-					return true
-				}
-			}
+		if cur.low.version == "" || semver.Compare(cur.low.version, min) < 0 {
+			return true
 		}
 	}
 	return false

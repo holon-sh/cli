@@ -58,12 +58,26 @@ func ordersServer(t *testing.T) string {
 	server := mcp.NewServer(&mcp.Implementation{Name: "example.com/orders", Version: "1.0.0"}, &mcp.ServerOptions{Capabilities: caps})
 	id := json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}`)
 	caller := json.RawMessage(`{"type":"object","properties":{"caller":{"type":"string"}},"required":["caller"]}`)
-	exclusive := json.RawMessage(`{"type":"object","oneOf":[{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},{"type":"object","properties":{"id":{"type":"string"},"detail":{"type":"string"}},"required":["id","detail"],"additionalProperties":false}]}`)
+	exclusive := json.RawMessage(`{
+		"type": "object",
+		"$defs": {
+			"Summary": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"], "additionalProperties": false},
+			"Detailed": {"type": "object", "properties": {"id": {"type": "string"}, "detail": {"type": "string"}}, "required": ["id", "detail"], "additionalProperties": false}
+		},
+		"properties": {
+			"order": {"$ref": "#/$defs/Summary"},
+			"status": {"oneOf": [{"$ref": "#/$defs/Summary"}, {"$ref": "#/$defs/Detailed"}]}
+		},
+		"required": ["order", "status"]
+	}`)
 	server.AddTool(&mcp.Tool{Name: "get_order", InputSchema: id, OutputSchema: caller}, func(_ context.Context, r *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return &mcp.CallToolResult{StructuredContent: map[string]string{"caller": r.ClientInfo().Name + "@" + r.ClientInfo().Version}}, nil
 	})
 	server.AddTool(&mcp.Tool{Name: "order_state", InputSchema: id, OutputSchema: exclusive}, func(_ context.Context, r *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		return &mcp.CallToolResult{StructuredContent: map[string]string{"id": "1", "detail": "shipped"}}, nil
+		return &mcp.CallToolResult{StructuredContent: map[string]any{
+			"order":  map[string]string{"id": "1", "tracking": "pending"},
+			"status": map[string]string{"id": "1", "detail": "shipped"},
+		}}, nil
 	})
 	server.AddResource(&mcp.Resource{URI: "orders://summary", Name: "summary", Meta: mcp.Meta{"sh.holon/outputSchema": caller}}, func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: "orders://summary", MIMEType: "application/json", Text: `{"caller":"anyone"}`}}}, nil
@@ -152,7 +166,7 @@ export default server;
 const input: Inputs["orders"]["get_order"] = { id: "1" };
 const { caller }: Outputs["orders"]["get_order"] = await apps.orders.tools.get_order(input);
 const state = await apps.orders.tools.order_state(input);
-if (!("detail" in state) || state.detail !== "shipped") throw new Error("unexpected order_state");
+if (state.order.id !== "1" || !("detail" in state.status) || state.status.detail !== "shipped") throw new Error("unexpected order_state");
 const read: Resources["orders"]["orders://summary"] = await apps.orders.resources["orders://summary"].read();
 const bound = createApps({ orders: { endpoint: process.env.ORDERS_MCP_URL!, scoped: true } });
 const paid = async () => { for await (const { data } of await apps.orders.ext.events.subscribe("order.paid", { id: "1" })) return data.caller; };

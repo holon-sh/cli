@@ -144,6 +144,35 @@ func resolvePointer(root any, ref string) (any, string, bool) {
 	return curr, canonical.String(), true
 }
 
+func deepCloneJSON(v any) any {
+	switch v := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for k, val := range v {
+			out[k] = deepCloneJSON(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = deepCloneJSON(item)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func defLocation(path string) (section, name string, ok bool) {
+	for _, prefix := range []string{"/$defs/", "/definitions/"} {
+		if rest, found := strings.CutPrefix(path, prefix); found && !strings.Contains(rest, "/") {
+			decoded := strings.ReplaceAll(strings.ReplaceAll(rest, "~1", "/"), "~0", "~")
+			return strings.Trim(prefix, "/"), decoded, true
+		}
+	}
+	return "", "", false
+}
+
 func relaxOutputSchema(raw json.RawMessage) json.RawMessage {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
@@ -151,24 +180,38 @@ func relaxOutputSchema(raw json.RawMessage) json.RawMessage {
 	if err := dec.Decode(&value); err != nil {
 		return raw
 	}
+	rootMap, _ := value.(map[string]any)
 	frozen := map[string]bool{}
+	positiveRefs := map[string]bool{}
+	sensitiveRefs := map[string]bool{}
 	freezeAllDefs := false
-	var mark func(v any, path string, sensitive bool)
-	mark = func(v any, path string, sensitive bool) {
+
+	var scan func(v any, path string, sensitive bool, seen map[string]bool)
+	scan = func(v any, path string, sensitive bool, seen map[string]bool) {
+		key := path
 		if sensitive {
-			if frozen[path] {
-				return
-			}
+			key = "s:" + path
+		}
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		if sensitive {
 			frozen[path] = true
 		}
 		switch v := v.(type) {
 		case map[string]any:
-			if sensitive {
-				if ref, ok := v["$ref"].(string); ok {
-					if target, targetPath, ok := resolvePointer(value, ref); ok {
-						mark(target, targetPath, true)
+			if ref, ok := v["$ref"].(string); ok {
+				if target, targetPath, ok := resolvePointer(value, ref); ok {
+					if sensitive {
+						sensitiveRefs[targetPath] = true
+					} else {
+						positiveRefs[targetPath] = true
 					}
+					scan(target, targetPath, sensitive, seen)
 				}
+			}
+			if sensitive {
 				if _, ok := v["$dynamicRef"].(string); ok {
 					freezeAllDefs = true
 				}
@@ -177,27 +220,153 @@ func relaxOutputSchema(raw json.RawMessage) json.RawMessage {
 			for k, member := range v {
 				childPath := path + "/" + escapePointer(k)
 				switch k {
-				case "properties", "$defs", "definitions", "patternProperties", "dependentSchemas", "dependencies":
+				case "properties", "patternProperties", "dependentSchemas", "dependencies":
 					if named, ok := member.(map[string]any); ok {
 						for name, s := range named {
-							mark(s, childPath+"/"+escapePointer(name), sensitive)
+							scan(s, childPath+"/"+escapePointer(name), sensitive, seen)
+						}
+					}
+				case "$defs", "definitions":
+					if sensitive {
+						if named, ok := member.(map[string]any); ok {
+							for name, s := range named {
+								scan(s, childPath+"/"+escapePointer(name), true, seen)
+							}
 						}
 					}
 				case "oneOf", "not", "if":
-					mark(member, childPath, true)
+					scan(member, childPath, true, seen)
 				case "contains":
-					mark(member, childPath, sensitive || hasMaxContains)
+					scan(member, childPath, sensitive || hasMaxContains, seen)
 				case "additionalProperties", "unevaluatedProperties", "propertyNames", "items", "prefixItems", "additionalItems", "unevaluatedItems", "then", "else", "contentSchema", "allOf", "anyOf":
-					mark(member, childPath, sensitive)
+					scan(member, childPath, sensitive, seen)
 				}
 			}
 		case []any:
 			for i, item := range v {
-				mark(item, path+"/"+strconv.Itoa(i), sensitive)
+				scan(item, path+"/"+strconv.Itoa(i), sensitive, seen)
 			}
 		}
 	}
-	mark(value, "", false)
+	scan(value, "", false, map[string]bool{})
+
+	// For definitions referenced by both positive and match-sensitive positions, clone a strict copy
+	// and redirect sensitive references (and transitive references inside strict copies) to it.
+	strictCopies := map[string]string{}
+	var ensureStrictCopy func(targetPath string) (string, bool)
+	var rewriteStrictRefs func(v any)
+	ensureStrictCopy = func(targetPath string) (string, bool) {
+		if existing, ok := strictCopies[targetPath]; ok {
+			return existing, true
+		}
+		if rootMap == nil || !positiveRefs[targetPath] {
+			return "", false
+		}
+		section, name, ok := defLocation(targetPath)
+		if !ok {
+			return "", false
+		}
+		defs, ok := rootMap[section].(map[string]any)
+		if !ok {
+			return "", false
+		}
+		orig, exists := defs[name]
+		if !exists {
+			return "", false
+		}
+		strictName := name + "__strict"
+		for n := 2; ; n++ {
+			if _, taken := defs[strictName]; !taken {
+				break
+			}
+			strictName = fmt.Sprintf("%s__strict%d", name, n)
+		}
+		strictPath := "/" + section + "/" + escapePointer(strictName)
+		strictCopies[targetPath] = strictPath
+		cloned := deepCloneJSON(orig)
+		defs[strictName] = cloned
+		frozen[strictPath] = true
+		delete(frozen, targetPath)
+		for p := range frozen {
+			if strings.HasPrefix(p, targetPath+"/") {
+				delete(frozen, p)
+			}
+		}
+		rewriteStrictRefs(cloned)
+		return strictPath, true
+	}
+	rewriteStrictRefs = func(v any) {
+		switch v := v.(type) {
+		case map[string]any:
+			if ref, ok := v["$ref"].(string); ok {
+				if _, targetPath, ok := resolvePointer(value, ref); ok {
+					if strictPath, cloned := ensureStrictCopy(targetPath); cloned {
+						v["$ref"] = "#" + strictPath
+					}
+				}
+			}
+			for _, member := range v {
+				rewriteStrictRefs(member)
+			}
+		case []any:
+			for _, item := range v {
+				rewriteStrictRefs(item)
+			}
+		}
+	}
+
+	// Redirect $refs inside match-sensitive subtrees to strict copies when shared with positive positions.
+	var redirectSensitive func(v any, path string, sensitive bool)
+	redirectSensitive = func(v any, path string, sensitive bool) {
+		switch v := v.(type) {
+		case map[string]any:
+			if sensitive {
+				if ref, ok := v["$ref"].(string); ok {
+					if _, targetPath, ok := resolvePointer(value, ref); ok {
+						if strictPath, cloned := ensureStrictCopy(targetPath); cloned {
+							v["$ref"] = "#" + strictPath
+						}
+					}
+				}
+			}
+			_, hasMaxContains := v["maxContains"]
+			for k, member := range v {
+				childPath := path + "/" + escapePointer(k)
+				switch k {
+				case "properties", "patternProperties", "dependentSchemas", "dependencies", "$defs", "definitions":
+					if named, ok := member.(map[string]any); ok {
+						for name, s := range named {
+							child := childPath + "/" + escapePointer(name)
+							if k == "$defs" || k == "definitions" {
+								if !sensitive && !frozen[child] {
+									continue
+								}
+							}
+							redirectSensitive(s, child, sensitive || frozen[child])
+						}
+					}
+				case "oneOf", "not", "if":
+					redirectSensitive(member, childPath, true)
+				case "contains":
+					redirectSensitive(member, childPath, sensitive || hasMaxContains)
+				case "additionalProperties", "unevaluatedProperties", "propertyNames", "items", "prefixItems", "additionalItems", "unevaluatedItems", "then", "else", "contentSchema", "allOf", "anyOf":
+					redirectSensitive(member, childPath, sensitive)
+				}
+			}
+		case []any:
+			for i, item := range v {
+				redirectSensitive(item, path+"/"+strconv.Itoa(i), sensitive)
+			}
+		}
+	}
+	if !freezeAllDefs {
+		for targetPath := range sensitiveRefs {
+			if positiveRefs[targetPath] {
+				redirectSensitive(value, "", false)
+				break
+			}
+		}
+	}
 
 	var relax func(v any, path string)
 	relax = func(v any, path string) {

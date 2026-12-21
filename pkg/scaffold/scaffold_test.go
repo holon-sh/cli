@@ -72,11 +72,13 @@ func TestTypeScriptScaffoldDependencyVersions(t *testing.T) {
 		t.Errorf("package.json missing @modelcontextprotocol/server ^2.6.0:\n%s", pkg)
 	}
 
-	existing := filepath.Join(t.TempDir(), "modern")
-	testfiles.Write(t, existing, map[string]string{
-		"package.json": `{"name":"modern","dependencies":{"@modelcontextprotocol/server":"^2.6.0","holon-sh":"latest"}}`,
-	})
-	if err := (Project{Dir: existing, Language: "ts", Name: "com.example/modern"}).Check(); err != nil {
-		t.Fatalf("Check rejected modern TS dependencies: %v", err)
+	for _, spec := range []string{"^2.6.0", ">2.5 <3", ">=2.4.0 ^2.6.0", "2.6 - 2.8", "latest", "*"} {
+		existing := filepath.Join(t.TempDir(), "modern")
+		testfiles.Write(t, existing, map[string]string{
+			"package.json": `{"name":"modern","dependencies":{"@modelcontextprotocol/server":"` + spec + `","holon-sh":"latest"}}`,
+		})
+		if err := (Project{Dir: existing, Language: "ts", Name: "com.example/modern"}).Check(); err != nil {
+			t.Fatalf("Check rejected modern TS dependency spec %q: %v", spec, err)
+		}
 	}
 }
