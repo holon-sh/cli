@@ -9,6 +9,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -433,15 +434,18 @@ func validateBindingInput(raw json.RawMessage) error {
 	if !ok || !isObject || len(required) != 2 || !required["app"] || !required["session"] {
 		return errors.New("must accept an object with required string parameters app and session")
 	}
-	for _, param := range []string{"app", "session"} {
-		if !validateBindingString(root, paramSchemas[param]) {
-			return fmt.Errorf("must declare required string parameter %q", param)
+	for _, param := range []struct {
+		name      string
+		minMaxLen float64
+	}{{"app", 49}, {"session", 63}} {
+		if !validateBindingString(root, paramSchemas[param.name], param.minMaxLen) {
+			return fmt.Errorf("must declare required string parameter %q", param.name)
 		}
 	}
 	return nil
 }
 
-func validateBindingString(root any, nodes []any) bool {
+func validateBindingString(root any, nodes []any, minMaxLen float64) bool {
 	if len(nodes) == 0 {
 		return false
 	}
@@ -463,7 +467,11 @@ func validateBindingString(root any, nodes []any) bool {
 						return false
 					}
 				case "maxLength":
-					if n, ok := v.(float64); !ok || n < 63 {
+					if n, ok := v.(float64); !ok || n < minMaxLen {
+						return false
+					}
+				case "pattern":
+					if s, ok := v.(string); !ok || s != "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" {
 						return false
 					}
 				default:
@@ -478,6 +486,76 @@ func validateBindingString(root any, nodes []any) bool {
 	return isString
 }
 
+type addlSchema struct {
+	schema any
+	own    map[string]any
+}
+
+type objectShape struct {
+	props          map[string][]any
+	required       map[string]bool
+	closedBranches []map[string]any
+	addlSchemas    []addlSchema
+	minProps       float64
+}
+
+func (s *objectShape) forbidden(prop string) bool {
+	for _, own := range s.closedBranches {
+		if _, ok := own[prop]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *objectShape) propNodes(prop string) []any {
+	nodes := slices.Clone(s.props[prop])
+	for _, addl := range s.addlSchemas {
+		if _, ok := addl.own[prop]; !ok {
+			nodes = append(nodes, addl.schema)
+		}
+	}
+	return nodes
+}
+
+func collectObject(root any, nodes []any, depth int) (*objectShape, bool) {
+	s := &objectShape{props: map[string][]any{}, required: map[string]bool{}}
+	for _, node := range nodes {
+		if !walkSchema(root, node, depth, func(obj map[string]any, _ int) bool {
+			own, _ := obj["properties"].(map[string]any)
+			for name, schema := range own {
+				s.props[name] = append(s.props[name], schema)
+			}
+			if reqs, ok := obj["required"].([]any); ok {
+				for _, item := range reqs {
+					if name, ok := item.(string); ok {
+						s.required[name] = true
+					}
+				}
+			}
+			if ap, has := obj["additionalProperties"]; has {
+				switch ap := ap.(type) {
+				case bool:
+					if !ap {
+						s.closedBranches = append(s.closedBranches, own)
+					}
+				case map[string]any:
+					s.addlSchemas = append(s.addlSchemas, addlSchema{schema: ap, own: own})
+				default:
+					return false
+				}
+			}
+			if n, ok := obj["minProperties"].(float64); ok && n > s.minProps {
+				s.minProps = n
+			}
+			return true
+		}) {
+			return nil, false
+		}
+	}
+	return s, true
+}
+
 func validateBindingOutput(raw json.RawMessage) error {
 	var root any
 	if json.Unmarshal(raw, &root) != nil {
@@ -490,39 +568,233 @@ func validateBindingOutput(raw json.RawMessage) error {
 	if !ok || rootMask != schemaObject && rootMask != schemaAll {
 		return errors.New("outputSchema must be an object")
 	}
-	props := map[string][]any{}
-	required := map[string]bool{}
-	if !walkSchema(root, root, 0, func(obj map[string]any, _ int) bool {
-		if m, ok := obj["properties"].(map[string]any); ok {
-			for name, schema := range m {
-				props[name] = append(props[name], schema)
-			}
+	shape, ok := collectObject(root, []any{root}, 0)
+	if !ok {
+		return errors.New("outputSchema must be an object")
+	}
+	for name := range shape.required {
+		if name != "env" && name != "egress" || shape.forbidden(name) {
+			return errors.New("outputSchema must declare compatible env or egress properties")
 		}
-		if reqs, ok := obj["required"].([]any); ok {
-			for _, item := range reqs {
-				if s, ok := item.(string); ok {
-					required[s] = true
+	}
+	envAllowed, egressAllowed := !shape.forbidden("env"), !shape.forbidden("egress")
+	avail := 0
+	if envAllowed {
+		avail++
+	}
+	if egressAllowed {
+		avail++
+	}
+	if avail == 0 || shape.minProps > float64(avail) {
+		return errors.New("outputSchema must declare compatible env or egress properties")
+	}
+	hasEnv, hasEgress := len(shape.props["env"]) != 0 && envAllowed, len(shape.props["egress"]) != 0 && egressAllowed
+	if len(shape.props) != 0 {
+		if !hasEnv && !hasEgress ||
+			hasEnv && !validateBindingEnv(root, shape.propNodes("env")) ||
+			hasEgress && !validateBindingEgress(root, shape.propNodes("egress")) {
+			return errors.New("outputSchema must declare compatible env or egress properties")
+		}
+	} else if len(shape.addlSchemas) != 0 {
+		envOK := envAllowed && validateBindingEnv(root, shape.propNodes("env"))
+		egressOK := egressAllowed && validateBindingEgress(root, shape.propNodes("egress"))
+		if !envOK && !egressOK {
+			return errors.New("outputSchema must declare compatible env or egress properties")
+		}
+	}
+	return nil
+}
+
+func validBindingEnvKey(name string) bool {
+	return protocol.ValidEnvName(name) && name != "HOST" && name != "PORT"
+}
+
+func validateBindingEnv(root any, nodes []any) bool {
+	if !nodesAllowType(root, nodes, schemaObject) {
+		return false
+	}
+	for _, node := range nodes {
+		if !envNodeValid(root, node, 0) {
+			return false
+		}
+	}
+	return true
+}
+
+func nodeMatchesType(root, node any, want uint8, depth int, check func(map[string]any, int) bool) bool {
+	if depth > 8 {
+		return false
+	}
+	if b, ok := node.(bool); ok {
+		return b
+	}
+	obj, ok := node.(map[string]any)
+	if !ok {
+		return false
+	}
+	if m, ok := schemaTypes(root, obj, depth); !ok || m&want == 0 {
+		return false
+	}
+	if !walkSchema(root, obj, depth, func(cur map[string]any, d int) bool {
+		for _, kw := range []string{"anyOf", "oneOf"} {
+			if items, ok := cur[kw].([]any); ok && len(items) > 0 {
+				if !slices.ContainsFunc(items, func(branch any) bool { return nodeMatchesType(root, branch, want, d+1, check) }) {
+					return false
 				}
 			}
 		}
 		return true
 	}) {
-		return errors.New("outputSchema must be an object")
+		return false
 	}
-	for name := range required {
-		if name != "env" && name != "egress" {
-			return errors.New("outputSchema must declare compatible env or egress properties")
+	return check(obj, depth)
+}
+
+func envNodeValid(root, node any, depth int) bool {
+	return nodeMatchesType(root, node, schemaObject, depth, func(obj map[string]any, d int) bool {
+		shape, ok := collectObject(root, []any{obj}, d)
+		if !ok {
+			return false
+		}
+		for name := range shape.required {
+			if !validBindingEnvKey(name) || shape.forbidden(name) {
+				return false
+			}
+		}
+		allowedProps := 0
+		for name := range shape.props {
+			if shape.forbidden(name) {
+				continue
+			}
+			if !nodesAllowType(root, shape.propNodes(name), schemaString) {
+				return false
+			}
+			if validBindingEnvKey(name) {
+				allowedProps++
+			}
+		}
+		for _, addl := range shape.addlSchemas {
+			if !nodesAllowType(root, []any{addl.schema}, schemaString) {
+				return false
+			}
+		}
+		return len(shape.closedBranches) == 0 || shape.minProps <= float64(allowedProps)
+	})
+}
+
+func validateBindingEgress(root any, nodes []any) bool {
+	if !nodesAllowType(root, nodes, schemaArray) {
+		return false
+	}
+	for _, node := range nodes {
+		if !egressNodeValid(root, node, 0) {
+			return false
 		}
 	}
-	if len(props) != 0 {
-		envNodes, egressNodes := props["env"], props["egress"]
-		if len(envNodes) == 0 && len(egressNodes) == 0 ||
-			len(envNodes) != 0 && !nodesAllowType(root, envNodes, schemaObject) ||
-			len(egressNodes) != 0 && !nodesAllowType(root, egressNodes, schemaArray) {
-			return errors.New("outputSchema must declare compatible env or egress properties")
+	return true
+}
+
+func egressNodeValid(root, node any, depth int) bool {
+	return nodeMatchesType(root, node, schemaArray, depth, func(obj map[string]any, d int) bool {
+		itemNodes, ok := collectArrayItems(root, obj, d)
+		if !ok {
+			return false
 		}
+		for _, item := range itemNodes {
+			if !egressItemValid(root, item, d+1) {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+func collectArrayItems(root any, obj map[string]any, depth int) ([]any, bool) {
+	var itemNodes []any
+	ok := walkSchema(root, obj, depth, func(cur map[string]any, _ int) bool {
+		if items, has := cur["items"]; has {
+			if b, isBool := items.(bool); isBool {
+				return b
+			}
+			if arr, isArr := items.([]any); isArr {
+				itemNodes = append(itemNodes, arr...)
+			} else {
+				itemNodes = append(itemNodes, items)
+			}
+		}
+		if prefix, ok := cur["prefixItems"].([]any); ok {
+			itemNodes = append(itemNodes, prefix...)
+		}
+		return true
+	})
+	return itemNodes, ok
+}
+
+func egressItemValid(root, node any, depth int) bool {
+	return nodeMatchesType(root, node, schemaObject, depth, func(obj map[string]any, d int) bool {
+		shape, ok := collectObject(root, []any{obj}, d)
+		if !ok {
+			return false
+		}
+		for name := range shape.required {
+			if name != "host" && name != "ports" || shape.forbidden(name) {
+				return false
+			}
+		}
+		if shape.forbidden("host") || len(shape.props) != 0 && len(shape.props["host"]) == 0 && len(shape.props["ports"]) == 0 {
+			return false
+		}
+		if hostNodes := shape.propNodes("host"); len(hostNodes) != 0 && !nodesAllowType(root, hostNodes, schemaString) {
+			return false
+		}
+		if portsNodes := shape.propNodes("ports"); len(portsNodes) != 0 && !shape.forbidden("ports") {
+			if !nodesAllowType(root, portsNodes, schemaArray) {
+				return false
+			}
+			for _, pn := range portsNodes {
+				if !portsArrayValid(root, pn, d+1) {
+					return false
+				}
+			}
+		}
+		return true
+	})
+}
+
+func portsArrayValid(root, node any, depth int) bool {
+	return nodeMatchesType(root, node, schemaArray, depth, func(obj map[string]any, d int) bool {
+		itemNodes, ok := collectArrayItems(root, obj, d)
+		if !ok {
+			return false
+		}
+		for _, item := range itemNodes {
+			if !nodesAllowType(root, []any{item}, schemaInteger) {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+func valueTypeMask(v any) uint8 {
+	switch n := v.(type) {
+	case nil:
+		return schemaNull
+	case bool:
+		return schemaBool
+	case string:
+		return schemaString
+	case []any:
+		return schemaArray
+	case map[string]any:
+		return schemaObject
+	case float64:
+		if math.Trunc(n) == n && !math.IsInf(n, 0) {
+			return schemaInteger
+		}
+		return schemaNumber
 	}
-	return nil
+	return 0
 }
 
 func walkSchema(root, node any, depth int, visit func(map[string]any, int) bool) bool {
@@ -611,6 +883,20 @@ func schemaTypes(root, node any, depth int) (uint8, bool) {
 			return 0, false
 		}
 		mask &= local
+	}
+	if raw, has := obj["const"]; has {
+		mask &= valueTypeMask(raw)
+	}
+	if raw, has := obj["enum"]; has {
+		items, ok := raw.([]any)
+		if !ok || len(items) == 0 {
+			return 0, false
+		}
+		var em uint8
+		for _, item := range items {
+			em |= valueTypeMask(item)
+		}
+		mask &= em
 	}
 	if ref, has := obj["$ref"]; has {
 		refStr, ok := ref.(string)
