@@ -322,16 +322,19 @@ func ValidateBindingProvider(contract *Contract) error {
 			return fmt.Errorf("binding provider must expose tool %q", name)
 		}
 		var in struct {
-			Type       string                     `json:"type"`
-			Properties map[string]json.RawMessage `json:"properties"`
-			Required   []string                   `json:"required"`
+			Type        string                     `json:"type"`
+			Properties  map[string]json.RawMessage `json:"properties"`
+			Required    []string                   `json:"required"`
+			Defs        map[string]json.RawMessage `json:"$defs"`
+			Definitions map[string]json.RawMessage `json:"definitions"`
 		}
 		if json.Unmarshal(tool.Input, &in) != nil || in.Type != "" && in.Type != "object" {
 			return fmt.Errorf("binding provider tool %q must accept an object with required string parameters app and session", name)
 		}
 		for _, param := range []string{"app", "session"} {
+			raw, ok := derefSchema(in.Properties[param], in.Defs, in.Definitions)
 			var prop struct{ Type string }
-			if !slices.Contains(in.Required, param) || json.Unmarshal(in.Properties[param], &prop) != nil || prop.Type != "string" {
+			if !slices.Contains(in.Required, param) || !ok || json.Unmarshal(raw, &prop) != nil || prop.Type != "string" {
 				return fmt.Errorf("binding provider tool %q must declare required string parameter %q", name, param)
 			}
 		}
@@ -341,8 +344,10 @@ func ValidateBindingProvider(contract *Contract) error {
 	}
 	if bind := tools[protocol.ToolBind]; len(bind.Output) != 0 {
 		var out struct {
-			Type       string                     `json:"type"`
-			Properties map[string]json.RawMessage `json:"properties"`
+			Type        string                     `json:"type"`
+			Properties  map[string]json.RawMessage `json:"properties"`
+			Defs        map[string]json.RawMessage `json:"$defs"`
+			Definitions map[string]json.RawMessage `json:"definitions"`
 		}
 		if json.Unmarshal(bind.Output, &out) != nil || out.Type != "" && out.Type != "object" {
 			return fmt.Errorf("binding provider tool %q outputSchema must be an object", protocol.ToolBind)
@@ -350,7 +355,7 @@ func ValidateBindingProvider(contract *Contract) error {
 		if len(out.Properties) != 0 {
 			env, hasEnv := out.Properties["env"]
 			egress, hasEgress := out.Properties["egress"]
-			if !hasEnv && !hasEgress || hasEnv && !schemaAllows(env, "object") || hasEgress && !schemaAllows(egress, "array") {
+			if !hasEnv && !hasEgress || hasEnv && !schemaAllows(env, out.Defs, out.Definitions, "object", 0) || hasEgress && !schemaAllows(egress, out.Defs, out.Definitions, "array", 0) {
 				return fmt.Errorf("binding provider tool %q outputSchema must declare compatible env or egress properties", protocol.ToolBind)
 			}
 		}
@@ -358,13 +363,45 @@ func ValidateBindingProvider(contract *Contract) error {
 	return nil
 }
 
-func schemaAllows(raw json.RawMessage, want string) bool {
+func derefSchema(raw json.RawMessage, defs, definitions map[string]json.RawMessage) (json.RawMessage, bool) {
+	for range 8 {
+		var ref struct {
+			Ref string `json:"$ref"`
+		}
+		if json.Unmarshal(raw, &ref) != nil {
+			return nil, false
+		}
+		if ref.Ref == "" {
+			return raw, true
+		}
+		var target json.RawMessage
+		if name, ok := strings.CutPrefix(ref.Ref, "#/$defs/"); ok {
+			target = defs[name]
+		} else if name, ok := strings.CutPrefix(ref.Ref, "#/definitions/"); ok {
+			target = definitions[name]
+		}
+		if len(target) == 0 {
+			return nil, false
+		}
+		raw = target
+	}
+	return nil, false
+}
+
+func schemaAllows(raw json.RawMessage, defs, definitions map[string]json.RawMessage, want string, depth int) bool {
+	if depth > 8 {
+		return false
+	}
+	resolved, ok := derefSchema(raw, defs, definitions)
+	if !ok {
+		return false
+	}
 	var s struct {
 		Type  any               `json:"type"`
 		AnyOf []json.RawMessage `json:"anyOf"`
 		OneOf []json.RawMessage `json:"oneOf"`
 	}
-	if json.Unmarshal(raw, &s) != nil {
+	if json.Unmarshal(resolved, &s) != nil {
 		return false
 	}
 	switch t := s.Type.(type) {
@@ -374,7 +411,7 @@ func schemaAllows(raw json.RawMessage, want string) bool {
 		return slices.Contains(t, any(want))
 	}
 	if union := slices.Concat(s.AnyOf, s.OneOf); len(union) != 0 {
-		return slices.ContainsFunc(union, func(b json.RawMessage) bool { return schemaAllows(b, want) })
+		return slices.ContainsFunc(union, func(b json.RawMessage) bool { return schemaAllows(b, defs, definitions, want, depth+1) })
 	}
 	return true
 }

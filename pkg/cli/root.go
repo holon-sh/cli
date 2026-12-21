@@ -175,8 +175,10 @@ func selectConsumers(cmd *cobra.Command, servers []string, resolve, requireRunti
 }
 
 func consumer(dir string, servers []string, resolve, requireRuntime, allowInstalled bool) (typegen.Consumer, error) {
-	c, _, err := appConsumer(filepath.Base(dir), dir, nil, resolve && len(servers) == 0, allowInstalled)
+	c, d, err := appConsumer(filepath.Base(dir), dir, nil, resolve && len(servers) == 0, allowInstalled)
 	switch {
+	case c == nil && err == nil && d != nil && d.BindingProvider:
+		return typegen.Consumer{}, fmt.Errorf("%s: %w", filepath.Base(dir), typegen.ValidateBindingProvider(nil))
 	case c == nil && err == nil, c != nil && requireRuntime && len(c.Targets) == 0:
 		return typegen.Consumer{}, fmt.Errorf("%s %w", dir, typegen.ErrNoRuntime)
 	case c != nil && err != nil:
@@ -207,17 +209,20 @@ func consumer(dir string, servers []string, resolve, requireRuntime, allowInstal
 	return *c, nil
 }
 
+func descriptorRoots(dir string) []string {
+	if info, err := os.Stat(filepath.Join(dir, "server")); err == nil && info.IsDir() {
+		return []string{dir, filepath.Join(dir, "server")}
+	}
+	return []string{dir}
+}
+
 func appConsumer(name, dir string, paths map[string]typegen.Path, resolve, allowInstalled bool) (*typegen.Consumer, *mcpregistry.Descriptor, error) {
 	c, err := typegen.AppConsumer(name, dir)
 	if err != nil {
 		return nil, nil, err
 	}
-	roots := []string{dir}
-	if c != nil && c.Server.Dir != "" && c.Server.Dir != dir {
-		roots = append(roots, c.Server.Dir)
-	}
 	var desc *mcpregistry.Descriptor
-	for _, root := range roots {
+	for _, root := range descriptorRoots(dir) {
 		d, err := typegen.Descriptor(root)
 		if err != nil {
 			return nil, nil, err
@@ -255,10 +260,15 @@ func checkTypes(cmd *cobra.Command, c typegen.Consumer) error {
 
 func checkTools(cmd *cobra.Command, c typegen.Consumer) error {
 	if c.Server.Dir == "" {
-		if d, err := typegen.Descriptor(c.Dir); err != nil {
-			return fmt.Errorf("%s: %w", c.Name, err)
-		} else if d != nil && d.BindingProvider {
-			return fmt.Errorf("%s: %w", c.Name, typegen.ValidateBindingProvider(nil))
+		for _, root := range descriptorRoots(c.Dir) {
+			if d, err := typegen.Descriptor(root); err != nil {
+				return fmt.Errorf("%s: %w", c.Name, err)
+			} else if d != nil {
+				if d.BindingProvider {
+					return fmt.Errorf("%s: %w", c.Name, typegen.ValidateBindingProvider(nil))
+				}
+				return nil
+			}
 		}
 		return nil
 	}

@@ -461,10 +461,24 @@ func (d *devLoop) regenerate(ctx context.Context) bool {
 }
 
 func (d *devLoop) generate(ctx context.Context) error {
-	if !d.reload(ctx, d.filterApps(func(app manifestApp) bool {
+	starting := d.filterApps(func(app manifestApp) bool {
 		_, running := d.sent[app.Name]
 		return running || len(app.resolved.Requires) != 0
-	})) {
+	})
+	var consumers []typegen.Consumer
+	for _, app := range starting {
+		if app.Path != "" {
+			if c, err := pathAppConsumer(app); err != nil {
+				return err
+			} else if c != nil {
+				consumers = append(consumers, *c)
+			}
+		}
+	}
+	if err := typegen.MapClients(consumers, typegen.Options{Env: d.Env, HTTPClient: d.HTTPClient, Stderr: d.output.logs()}); err != nil {
+		return err
+	}
+	if !d.reload(ctx, starting) {
 		return errUnstarted
 	}
 	for {
@@ -543,6 +557,11 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	if fp, err = snapshotSource(app, root); err == nil {
 		if prepared := d.prepared[app.Name]; prepared != nil {
 			err = prepared.WriteClients(app.Name, root)
+			if meta := prepared.Metadata()[app.Name]; meta != nil {
+				for _, alias := range slices.Sorted(maps.Keys(meta.Requires)) {
+					fp += "\x00" + alias + "=" + meta.Requires[alias]
+				}
+			}
 		}
 	}
 	var entry string
@@ -562,8 +581,8 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 			err = writeStableTar(ctx, digester.Hash(), typegen.TypeOnly, root)
 		}
 	}
-	runHook := hook != nil && d.hooked[app.Name] != fp
-	if err == nil && (digester.Digest().String() != d.sent[app.Name] || runHook) {
+	if err == nil && digester.Digest().String() != d.sent[app.Name] {
+		runHook := hook != nil && d.hooked[app.Name] != fp
 		if runHook {
 			plan.Prepare = append(slices.Clone(plan.Prepare), hook)
 			err = writeHolonFile(root, runtimecontract.PlanFile, plan)
@@ -579,7 +598,9 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 		}
 		if err == nil {
 			d.sent[app.Name] = digester.Digest().String()
-			if runHook {
+			if hook == nil {
+				delete(d.hooked, app.Name)
+			} else if runHook {
 				d.hooked[app.Name] = fp
 			}
 			_, _ = io.WriteString(d.output.logs(), result.Output)

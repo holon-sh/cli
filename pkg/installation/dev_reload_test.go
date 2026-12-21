@@ -595,15 +595,27 @@ func TestDevStartupInstallsNothingOnThisMachine(t *testing.T) {
 
 func TestDevPreDeployHookAndBindings(t *testing.T) {
 	files := map[string]string{
+		manifestFileName:            gammaManifest,
+		"alpha/server.py":           "import mcp\n",
 		"alpha/server.json":         `{"name":"example.com/alpha","version":"1.0.0","description":"Alpha","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"bindings":["db"]}}}}`,
-		"alpha/package.json":        `{"private":true,"scripts":{"build":"vite build"}}`,
+		"alpha/package.json":        `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-ui":"0.0.1"}}`,
 		"alpha/hooks/pre-deploy.py": "def run():\n    pass\n",
+		"gamma/server.json":         requiresAlpha,
+		"gamma/server.ts":           "import { apps } from \"#holon-sh\";\nimport { McpServer } from \"@modelcontextprotocol/server\";\n",
+		"gamma/package.json":        `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`,
+		"gamma/hooks/pre-deploy.ts": "export function run() {}\n",
 	}
-	wantHook := recipe.HookCommand(protocol.Hook{Event: "pre-deploy", Path: "hooks/pre-deploy.py", Runtime: "python"})
-	planOf := func(t *testing.T, s sentSource) [][]string {
-		var plan runtimecontract.Plan
-		ok(t, json.Unmarshal(overlayEntries(t, s.body)[runtimecontract.PlanFile], &plan))
-		return plan.Prepare
+	alphaHook := recipe.HookCommand(protocol.Hook{Event: "pre-deploy", Path: "hooks/pre-deploy.py", Runtime: "python"})
+	gammaHook := recipe.HookCommand(protocol.Hook{Event: "pre-deploy", Path: "hooks/pre-deploy.ts", Runtime: "node"})
+	prepares := func(t *testing.T, reloads []sentSource, app string) (out [][][]string) {
+		for _, r := range reloads {
+			if r.App == app {
+				var plan runtimecontract.Plan
+				ok(t, json.Unmarshal(overlayEntries(t, r.body)[runtimecontract.PlanFile], &plan))
+				out = append(out, plan.Prepare)
+			}
+		}
+		return out
 	}
 	withReload(t, true, []map[string]string{files}, func(t *testing.T, f *reloadFixture) {
 		f.mu.Lock()
@@ -613,13 +625,19 @@ func TestDevPreDeployHookAndBindings(t *testing.T) {
 			t.Fatalf("session alpha bindings = %v, want [db]", alpha.Bindings)
 		}
 		startup := f.reloadRequests()
-		if len(startup) != 2 || !reflect.DeepEqual(planOf(t, startup[0]), [][]string{wantHook}) || !reflect.DeepEqual(planOf(t, startup[1]), [][]string{{"npm", "run", "build"}}) {
-			t.Fatalf("startup prepares = %+v, %+v", planOf(t, startup[0]), planOf(t, startup[len(startup)-1]))
+		if got := prepares(t, startup, "alpha"); !reflect.DeepEqual(got, [][][]string{{alphaHook}, {{"npm", "run", "build"}}}) {
+			t.Fatalf("alpha startup prepares = %+v", got)
 		}
-		f.save(map[string]string{"alpha/tools.py": "second"}, "alpha ready")
-		reloads := f.reloadRequests()
-		if got := planOf(t, reloads[len(reloads)-1]); !reflect.DeepEqual(got, [][]string{{"npm", "run", "build"}, wantHook}) {
-			t.Fatalf("reload prepare = %+v", got)
+		if got := prepares(t, startup, "gamma"); !reflect.DeepEqual(got, [][][]string{{gammaHook}}) {
+			t.Fatalf("gamma startup prepares = %+v", got)
+		}
+		f.save(map[string]string{"alpha/tools.py": "second"}, "gamma ready")
+		after := f.reloadRequests()[len(startup):]
+		if got := prepares(t, after, "alpha"); !reflect.DeepEqual(got, [][][]string{{{"npm", "run", "build"}, alphaHook}, {{"npm", "run", "build"}}}) {
+			t.Fatalf("alpha reload prepares = %+v", got)
+		}
+		if got := prepares(t, after, "gamma"); !reflect.DeepEqual(got, [][][]string{{gammaHook}}) {
+			t.Fatalf("gamma peer-reload prepares = %+v", got)
 		}
 	})
 }

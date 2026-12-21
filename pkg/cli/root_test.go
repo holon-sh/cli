@@ -235,12 +235,19 @@ func TestBindingProvidersAndBindings(t *testing.T) {
 	for _, tc := range []struct {
 		name, contains string
 		files          map[string]string
+		remove         []string
 	}{
-		{"provider in requires", "binding provider", map[string]string{"consumer/server.json": consumerDesc(`"requires":{"db":{}}`)}},
-		{"non-provider in bindings", "not a binding provider", map[string]string{"consumer/server.json": consumerDesc(`"bindings":["orders"]`)}},
-		{"provider with mount", "browser mount", map[string]string{"holon.yaml": "apps:\n- {name: db, path: db, mount: /db}\n- {name: orders, path: orders}\n- {name: consumer, path: consumer}\n", "consumer/server.json": consumerDesc(`"bindings":["db"]`)}},
+		{"provider in requires", "binding provider", map[string]string{"consumer/server.json": consumerDesc(`"requires":{"db":{}}`)}, nil},
+		{"non-provider in bindings", "not a binding provider", map[string]string{"consumer/server.json": consumerDesc(`"bindings":["orders"]`)}, nil},
+		{"provider with mount", "browser mount", map[string]string{"holon.yaml": "apps:\n- {name: db, path: db, mount: /db}\n- {name: orders, path: orders}\n- {name: consumer, path: consumer}\n", "consumer/server.json": consumerDesc(`"bindings":["db"]`)}, nil},
+		{"nested provider missing server", "binding provider", map[string]string{"holon.yaml": "apps:\n- {name: db, path: db}\n- {name: orders, path: orders}\n", "db/server/server.json": providerDesc}, []string{"db/server.json", "db/server.py"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			for _, p := range tc.remove {
+				if err := os.Remove(filepath.Join(root, p)); err != nil {
+					t.Fatal(err)
+				}
+			}
 			testfiles.Write(t, root, tc.files)
 			for _, args := range [][]string{{"check"}, {"types", "check"}, {"types", "generate"}} {
 				if _, err := runCLI(t, true, args...); !strings.Contains(err.Error(), tc.contains) {
