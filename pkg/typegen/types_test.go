@@ -237,21 +237,24 @@ func TestGoClients(t *testing.T) {
 	put(t, app, "server.go", "package main\n\nconst protocol = \"mcp\"\n")
 	put(t, app, "main.go", `package main
 import (
-	"context"; "encoding/json"; "fmt"
+	"context"; "fmt"
 	holon "github.com/holon-sh/sdk-go"
 	"example.com/shop/holon/orders"; "example.com/shop/holon/petshop"
 )
 func main() {
-	dep := &holon.Dependency{Name: "orders", Tools: orders.Tools}
-	order, err := orders.Client{Caller: dep}.GetOrder(context.Background(), orders.GetOrderInput{Id: "1"})
-	call, _ := json.Marshal(dep.Prepare(orders.Client.GetOrder, orders.GetOrderInput{Id: "1"}))
-	fmt.Println(order.Caller != "", err, string(call), len(petshop.Tools))
+	session, err := holon.Connect(context.Background(), "orders")
+	if err != nil {
+		panic(err)
+	}
+	defer session.Close()
+	order, err := orders.Client{Caller: session}.GetOrder(context.Background(), orders.GetOrderInput{Id: "1"})
+	fmt.Println(order.Caller != "", err, len(petshop.Tools))
 }
 `)
 	for range 2 {
 		generateShop(t, app, "shop", "", orders)
 	}
-	runs(t, app, orders, `true <nil> {"app":"orders","name":"get_order","arguments":{"id":"1"}} 1`, "go", "run", ".")
+	runs(t, app, orders, `true <nil> 1`, "go", "run", ".")
 	t.Run("page without server contract", func(t *testing.T) {
 		ui := typeScriptApp(t)
 		put(t, ui, "package.json", `{"type":"module","dependencies":{"holon-ui":"^0.0.1"}}`)

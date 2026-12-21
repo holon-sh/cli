@@ -278,6 +278,23 @@ func TestLocalDependencyDocumentsAreComplete(t *testing.T) {
 	}
 }
 
+func TestRelaxOutputSchema(t *testing.T) {
+	raw := json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{"format":{"type":"string","format":"uri"},"meta":{"type":"object","additionalProperties":{"type":"object","additionalProperties":false,"properties":{"at":{"type":"string","format":"date-time"}}}}},"required":["format"]}`)
+	got := string(relaxOutputSchema(raw))
+	if strings.Contains(got, `"additionalProperties":false`) {
+		t.Fatalf("did not strip additionalProperties:false: %s", got)
+	}
+	if strings.Contains(got, `"format":"uri"`) || strings.Contains(got, `"format":"date-time"`) {
+		t.Fatalf("did not strip format keyword: %s", got)
+	}
+	if !strings.Contains(got, `"properties":{"format":{"type":"string"}`) {
+		t.Fatalf("stripped property named format: %s", got)
+	}
+	if !strings.Contains(got, `"additionalProperties":{"properties":{"at":{"type":"string"}}`) {
+		t.Fatalf("stripped map-valued additionalProperties: %s", got)
+	}
+}
+
 func TestCheck(t *testing.T) {
 	const get, run = `{"name":"get","inputSchema":{"type":"object"}}`, `{"name":"run","inputSchema":{"type":"object"}}`
 	for _, tc := range []struct {

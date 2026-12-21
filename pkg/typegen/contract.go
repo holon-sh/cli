@@ -91,6 +91,60 @@ func listed(tools []Tool) []json.RawMessage {
 	return list
 }
 
+func tolerantOutputs(tools []Tool) []Tool {
+	out := make([]Tool, len(tools))
+	for i, tool := range tools {
+		out[i] = tool
+		if len(tool.Output) > 0 {
+			out[i].Output = relaxOutputSchema(tool.Output)
+		}
+	}
+	return out
+}
+
+func relaxOutputSchema(raw json.RawMessage) json.RawMessage {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var value any
+	if err := dec.Decode(&value); err != nil {
+		return raw
+	}
+	var walk func(any)
+	walk = func(v any) {
+		switch v := v.(type) {
+		case map[string]any:
+			if ap, ok := v["additionalProperties"].(bool); ok && !ap {
+				delete(v, "additionalProperties")
+			}
+			if _, ok := v["format"].(string); ok {
+				delete(v, "format")
+			}
+			for k, member := range v {
+				switch k {
+				case "properties", "$defs", "definitions", "patternProperties", "dependentSchemas", "dependencies":
+					if named, ok := member.(map[string]any); ok {
+						for _, s := range named {
+							walk(s)
+						}
+					}
+				case "additionalProperties", "unevaluatedProperties", "propertyNames", "contains", "items", "prefixItems", "additionalItems", "unevaluatedItems", "not", "if", "then", "else", "contentSchema", "allOf", "anyOf", "oneOf":
+					walk(member)
+				}
+			}
+		case []any:
+			for _, item := range v {
+				walk(item)
+			}
+		}
+	}
+	walk(value)
+	relaxed, err := json.Marshal(value)
+	if err != nil {
+		return raw
+	}
+	return relaxed
+}
+
 type Metadata struct {
 	Identity Identity          `json:"identity"`
 	Schema   *Contract         `json:"schema,omitempty"`

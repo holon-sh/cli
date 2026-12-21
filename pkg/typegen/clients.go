@@ -176,7 +176,7 @@ func (s slotFiles) add(directory, name, list string, tools []Tool) error {
 	if other, taken := s.lists[directory]; taken {
 		return fmt.Errorf("%s and %s both become %s/%s; write ALIAS= for one of them", other, list, slots[s.target].directory, directory)
 	}
-	generated, err := flong.Generate(flong.GenerateRequest{Target: slots[s.target].language, Name: name, Tools: listed(tools)})
+	generated, err := flong.Generate(flong.GenerateRequest{Target: slots[s.target].language, Name: name, Tools: listed(tolerantOutputs(tools))})
 	if err != nil {
 		return fmt.Errorf("%s: %w", list, err)
 	}
