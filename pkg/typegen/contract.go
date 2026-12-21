@@ -17,7 +17,7 @@ import (
 	"github.com/holon-sh/protocol/runtimecontract"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/opencontainers/go-digest"
-	"oras.land/oras-go/v2/content"
+	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/registry"
 )
 
@@ -38,10 +38,6 @@ var (
 		resourceKind: {"resource", "", "contents"},
 		eventKind:    {"event", "arguments", "data"},
 	}
-	annotations  = []string{"description", "title", "$comment", "examples"}
-	unordered    = []string{"required", "enum", "type"}
-	schemaMaps   = []string{"properties", "$defs", "definitions", "patternProperties", "dependentSchemas", "dependencies"}
-	schemaValues = []string{"additionalProperties", "unevaluatedProperties", "propertyNames", "contains", "items", "prefixItems", "additionalItems", "unevaluatedItems", "not", "if", "then", "else", "contentSchema", "allOf", "anyOf", "oneOf"}
 )
 
 type Identity struct {
@@ -95,46 +91,10 @@ func listed(tools []Tool) []json.RawMessage {
 	return list
 }
 
-func (c *Contract) check() error {
-	lists := c.lists()
-	for i, tools := range lists {
-		names := map[string]bool{}
-		for _, tool := range tools {
-			if names[tool.Name] {
-				return fmt.Errorf("%s %s is listed twice", kinds[i].name, tool.Name)
-			}
-			names[tool.Name] = true
-			if i != toolKind && tool.Output == nil {
-				return fmt.Errorf("%s %s has no %s schema", kinds[i].name, tool.Name, kinds[i].output)
-			}
-		}
-	}
-	_, err := flong.Check(listed(slices.Concat(lists[:]...)))
-	return err
-}
-
 type Metadata struct {
 	Identity Identity          `json:"identity"`
 	Schema   *Contract         `json:"schema,omitempty"`
 	Requires map[string]string `json:"requires,omitempty"`
-}
-
-func (m *Metadata) check() error {
-	if m.Identity.Name == "" || m.Identity.Version == "" {
-		return errors.New("identity name and version must be nonempty")
-	}
-	for alias, ref := range m.Requires {
-		if alias == "" {
-			return errors.New("dependency aliases must be nonempty")
-		}
-		if !protocol.ValidDigest(ref) {
-			return fmt.Errorf("dependency %s requires a SHA-256 digest", alias)
-		}
-	}
-	if m.Schema == nil {
-		return nil
-	}
-	return m.Schema.check()
 }
 
 type Document struct {
@@ -151,8 +111,34 @@ func ParseDocument(data []byte) (*Document, error) {
 	if err := jsonv2.Unmarshal(data, m, jsonv2.RejectUnknownMembers(true), jsontext.AllowInvalidUTF8(true)); err != nil {
 		return nil, err
 	}
-	if err := m.check(); err != nil {
-		return nil, err
+	if m.Identity.Name == "" || m.Identity.Version == "" {
+		return nil, errors.New("identity name and version must be nonempty")
+	}
+	for alias, ref := range m.Requires {
+		if alias == "" {
+			return nil, errors.New("dependency aliases must be nonempty")
+		}
+		if !protocol.ValidDigest(ref) {
+			return nil, fmt.Errorf("dependency %s requires a SHA-256 digest", alias)
+		}
+	}
+	if m.Schema != nil {
+		lists := m.Schema.lists()
+		for i, tools := range lists {
+			names := map[string]bool{}
+			for _, tool := range tools {
+				if names[tool.Name] {
+					return nil, fmt.Errorf("%s %s is listed twice", kinds[i].name, tool.Name)
+				}
+				names[tool.Name] = true
+				if i != toolKind && tool.Output == nil {
+					return nil, fmt.Errorf("%s %s has no %s schema", kinds[i].name, tool.Name, kinds[i].output)
+				}
+			}
+		}
+		if _, err := flong.Check(listed(slices.Concat(lists[:]...))); err != nil {
+			return nil, err
+		}
 	}
 	return &Document{Metadata: m, Data: bytes.Clone(data), Digest: digest.FromBytes(data).String()}, nil
 }
@@ -169,18 +155,12 @@ func FetchDocument(ctx context.Context, blobs registry.BlobStore, reference stri
 	if !protocol.ValidDigest(reference) {
 		return nil, fmt.Errorf("contract requires a SHA-256 digest: %q", reference)
 	}
-	desc, reader, err := blobs.FetchReference(ctx, reference)
-	if err != nil {
-		return nil, err
-	}
-	defer reader.Close()
-	if desc.Size <= 0 || desc.Size > MaxContractBytes {
-		return nil, fmt.Errorf("invalid contract document size %d", desc.Size)
-	}
-	desc.Digest = digest.Digest(reference)
-	data, err := content.ReadAll(reader, desc)
+	desc, data, err := oras.FetchBytes(ctx, blobs, reference, oras.FetchBytesOptions{MaxBytes: MaxContractBytes})
 	if err != nil {
 		return nil, fmt.Errorf("contract blob %s failed verification: %w", reference, err)
+	}
+	if desc.Size <= 0 || desc.Digest.String() != reference {
+		return nil, fmt.Errorf("contract blob %s failed verification", reference)
 	}
 	return ParseDocument(data)
 }
@@ -223,11 +203,7 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 			}
 			contract.Tools, contract.Events = append(contract.Tools, page.Tools...), append(contract.Events, page.Events...)
 			for _, r := range page.Resources {
-				output, ok := r.Meta["sh.holon/outputSchema"]
-				if !ok {
-					output = json.RawMessage(`{}`)
-				}
-				contract.Resources = append(contract.Resources, Resource{URI: r.URI, Output: output})
+				contract.Resources = append(contract.Resources, Resource{URI: r.URI, Output: json.RawMessage(cmp.Or(string(r.Meta["sh.holon/outputSchema"]), "{}"))})
 			}
 		}
 	}
@@ -271,22 +247,21 @@ func normalized(schema json.RawMessage) string {
 	walk = func(v any) {
 		switch v := v.(type) {
 		case map[string]any:
-			for _, k := range annotations {
-				delete(v, k)
-			}
 			for k, member := range v {
-				switch {
-				case slices.Contains(unordered, k):
+				switch k {
+				case "description", "title", "$comment", "examples":
+					delete(v, k)
+				case "required", "enum", "type":
 					if items, ok := member.([]any); ok {
 						slices.SortFunc(items, func(a, b any) int { return strings.Compare(encoded(a), encoded(b)) })
 					}
-				case slices.Contains(schemaMaps, k):
+				case "properties", "$defs", "definitions", "patternProperties", "dependentSchemas", "dependencies":
 					if named, ok := member.(map[string]any); ok {
 						for _, s := range named {
 							walk(s)
 						}
 					}
-				case slices.Contains(schemaValues, k):
+				case "additionalProperties", "unevaluatedProperties", "propertyNames", "contains", "items", "prefixItems", "additionalItems", "unevaluatedItems", "not", "if", "then", "else", "contentSchema", "allOf", "anyOf", "oneOf":
 					walk(member)
 				}
 			}

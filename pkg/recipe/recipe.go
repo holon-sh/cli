@@ -1,6 +1,7 @@
 package recipe
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -83,15 +84,13 @@ func node(source fs.FS, files []string) (Recipe, error) {
 		return Recipe{}, fmt.Errorf("package.json: %w", err)
 	}
 	var declared []string
-	if raw := manifest.DevEngines.PackageManager; len(raw) > 0 {
-		type decl struct{ Name string }
-		var many []decl
+	if raw := bytes.TrimSpace(manifest.DevEngines.PackageManager); len(raw) > 0 {
+		if raw[0] == '{' {
+			raw = slices.Concat([]byte("["), raw, []byte("]"))
+		}
+		var many []struct{ Name string }
 		if err := json.Unmarshal(raw, &many); err != nil {
-			var one decl
-			if err := json.Unmarshal(raw, &one); err != nil {
-				return Recipe{}, fmt.Errorf("package.json: %w", err)
-			}
-			many = []decl{one}
+			return Recipe{}, fmt.Errorf("package.json: %w", err)
 		}
 		for _, d := range many {
 			declared = append(declared, d.Name)

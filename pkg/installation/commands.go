@@ -3,11 +3,13 @@ package installation
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"net"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -15,9 +17,8 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"go.yaml.in/yaml/v4"
 	"golang.org/x/term"
-	"k8s.io/utils/ptr"
-	"sigs.k8s.io/yaml"
 
 	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/protocol"
@@ -76,10 +77,16 @@ func newCommands(config commandConfig) []*cobra.Command {
 						if err := manager.Call(cmd.Context(), protocol.DevHost, protocol.ToolGetIdentity, struct{}{}, &caller); err != nil {
 							return err
 						}
-						id := ptr.Deref(caller.Identity, protocol.CallerIdentity{})
-						_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Signed in to %s as %s\n", manager.baseURL, cmp.Or(ptr.Deref(id.Profile, protocol.CallerProfile{}).Email, id.Subject))
+						var who string
+						if caller.Identity != nil {
+							if caller.Identity.Profile != nil {
+								who = caller.Identity.Profile.Email
+							}
+							who = cmp.Or(who, caller.Identity.Subject)
+						}
+						_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Signed in to %s as %s\n", manager.baseURL, who)
 					}
-					return saveOrigin(config.Auth, manager.baseURL)
+					return manager.saveOrigin()
 				})
 			}),
 		subcmd("logout", "Remove credentials for the selected Holon installation",
@@ -153,6 +160,7 @@ func newCommands(config commandConfig) []*cobra.Command {
 func newDevCommand(config *commandConfig) *cobra.Command {
 	var detached bool
 	var ttl time.Duration
+	var opts devOptions
 	cmd := &cobra.Command{
 		Use: "dev [APP[=SOURCE]...]", Short: "Run a development session",
 		Long: "Run apps and their required dependencies. Each app uses its mount, /<app-name>/ by default, on the session host. " +
@@ -168,21 +176,21 @@ func newDevCommand(config *commandConfig) *cobra.Command {
 				}
 			}
 			if detached {
-				if cmd.Flags().Changed("session") && !protocol.ValidSessionName(config.devSession) {
-					return fmt.Errorf("invalid session name %q", config.devSession)
+				if cmd.Flags().Changed("session") && !protocol.ValidSessionName(opts.session) {
+					return fmt.Errorf("invalid session name %q", opts.session)
 				}
 				if ttl < time.Second || ttl > protocol.MaxTTLSeconds*time.Second || ttl%time.Second != 0 {
 					return errors.New("--ttl must be whole seconds between 1s and 168h")
 				}
-				config.devTTLSeconds = new(int64(ttl / time.Second))
+				opts.ttl = new(int64(ttl / time.Second))
 			}
-			return runDev(cmd.Context(), config.apps, cmd.OutOrStdout(), cmd.ErrOrStderr(), *config)
+			return runDev(cmd.Context(), config.apps, cmd.OutOrStdout(), cmd.ErrOrStderr(), *config, opts)
 		},
 	}
 	cmd.Flags().BoolVar(&detached, "detach", false, "Exit after readiness and retain the session until its fixed expiry")
-	cmd.Flags().BoolVar(&config.jsonOutput, "json", false, "Write the ready API session, with the apps that serve a page, as JSON (requires --detach)")
+	cmd.Flags().BoolVar(&opts.json, "json", false, "Write the ready API session, with the apps that serve a page, as JSON (requires --detach)")
 	cmd.Flags().DurationVar(&ttl, "ttl", 24*time.Hour, "Detached session lifetime (whole seconds, at most 168h)")
-	cmd.Flags().StringVar(&config.devSession, "session", "", "Name the detached session to create, or to update in place (requires --detach)")
+	cmd.Flags().StringVar(&opts.session, "session", "", "Name the detached session to create, or to update in place (requires --detach)")
 	return withProject(withProgress(cmd, config, "Done"), config)
 }
 
@@ -365,18 +373,19 @@ func withProject(cmd *cobra.Command, config *commandConfig) *cobra.Command {
 }
 
 func withProgress(cmd *cobra.Command, config *commandConfig, message string) *cobra.Command {
-	cmd.Flags().BoolVarP(&config.verbose, "verbose", "v", false, "Show verbose output")
+	var verbose bool
+	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "Show verbose output")
 	run := cmd.RunE
 	cmd.RunE = func(cmd *cobra.Command, args []string) (result error) {
 		stdout, stderr := cmd.OutOrStdout(), cmd.ErrOrStderr()
-		output, renderedOut, renderedErr := newProgressOutput(stdout, stderr, config.verbose, config.clock())
-		if config.jsonOutput {
+		output, renderedOut := newProgressOutput(stdout, stderr, verbose)
+		if raw, _ := cmd.Flags().GetBool("json"); raw {
 			renderedOut = stdout
 		}
-		config.output, config.Auth.Output = output, renderedErr
+		config.output, config.Auth.Output = output, output
 		cmd.SetOut(renderedOut)
-		cmd.SetErr(renderedErr)
-		defer func() { result = errors.Join(result, output.finish(errors.Join(result, cmd.Context().Err()), message)) }()
+		cmd.SetErr(output)
+		defer func() { output.finish(errors.Join(result, cmd.Context().Err()), message) }()
 		return run(cmd, args)
 	}
 	return cmd
@@ -399,7 +408,7 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 					if err != nil {
 						return err
 					}
-					now := config.clock().Now()
+					now := time.Now()
 					return writeTable(cmd.OutOrStdout(), "SESSION\tEXPIRES\tAPP\tURL\tSOURCE\tACCESS\tEGRESS\tRESTRICTED", func(table io.Writer) {
 						for _, s := range sessions {
 							expires := "-"
@@ -426,46 +435,45 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 			Long:    "Print an app's declaration. " + everyDevelopmentSession,
 			Example: scopedExample("Print an app's declaration from every development session", "holon app get chat")},
 			func(cmd *cobra.Command, args []string, scope configurationScope) error {
-				_, targets, err := sessionApps(cmd, config, scope, args[0])
-				if err != nil {
-					return err
-				}
-				for _, target := range targets {
-					data, err := yaml.Marshal(struct {
-						protocol.App
-						EgressRestricted string `json:"egressRestricted,omitempty"`
-					}{target.app, deniedEgress(target.session, args[0])})
-					if err != nil {
-						return err
+				return withSessionApps(cmd, config, scope, args[0], func(_ *Client, targets []sessionTarget) error {
+					for _, target := range targets {
+						raw, _ := json.Marshal(struct {
+							protocol.App
+							EgressRestricted string `json:"egressRestricted,omitempty"`
+						}{target.app, deniedEgress(target.session, args[0])})
+						var doc any
+						_ = json.Unmarshal(raw, &doc)
+						data, err := yaml.Marshal(doc)
+						if err != nil {
+							return err
+						}
+						if len(targets) > 1 {
+							_, _ = fmt.Fprintf(cmd.OutOrStdout(), "---\n# %s\n", target.label())
+						}
+						if _, err := cmd.OutOrStdout().Write(data); err != nil {
+							return err
+						}
 					}
-					if len(targets) > 1 {
-						_, _ = fmt.Fprintf(cmd.OutOrStdout(), "---\n# %s\n", target.label())
-					}
-					if _, err := cmd.OutOrStdout().Write(data); err != nil {
-						return err
-					}
-				}
-				return nil
+					return nil
+				})
 			}),
 		withProgress(withScope(&cobra.Command{Use: "remove APP", Short: "Remove an app from a deployment", Args: cobra.ExactArgs(1),
 			Long:    "Remove an app. " + everyDevelopmentSession,
 			Example: "  # Remove an app from every development session\n  holon app remove chat\n\n  # Remove an app from production\n  holon app remove chat --env prod\n\n  # Remove an app from one development session\n  holon app remove chat --session my-session"},
 			func(cmd *cobra.Command, args []string, scope configurationScope) error {
-				manager, targets, err := sessionApps(cmd, config, scope, args[0])
-				if err != nil {
-					return err
-				}
-				for _, target := range targets {
-					accepted, err := target.replace(cmd.Context(), manager, []protocol.App{}, args...)
-					if err == nil {
-						_, err = waitSessionReady(cmd.Context(), manager, accepted, config.output)
+				return withSessionApps(cmd, config, scope, args[0], func(manager *Client, targets []sessionTarget) error {
+					for _, target := range targets {
+						accepted, err := target.replace(cmd.Context(), manager, []protocol.App{}, args...)
+						if err == nil {
+							_, err = waitSessionReady(cmd.Context(), manager, accepted, config.output)
+						}
+						if err != nil {
+							return err
+						}
+						_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Removed %s from %s.\n", args[0], target.label())
 					}
-					if err != nil {
-						return err
-					}
-					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Removed %s from %s.\n", args[0], target.label())
-				}
-				return nil
+					return nil
+				})
 			}), config, "Done"),
 	)
 }
@@ -499,15 +507,15 @@ func newAccessCommand(config *commandConfig) *cobra.Command {
 					replaced.Callers = access.Server.Callers
 				}
 				access.Server = &replaced
-				return nil
+			} else {
+				if !named {
+					replaced.Callers = access.Tools[tool].Callers
+				}
+				if access.Tools == nil {
+					access.Tools = map[string]protocol.AccessRule{}
+				}
+				access.Tools[tool] = replaced
 			}
-			if !named {
-				replaced.Callers = access.Tools[tool].Callers
-			}
-			if access.Tools == nil {
-				access.Tools = map[string]protocol.AccessRule{}
-			}
-			access.Tools[tool] = replaced
 			return nil
 		})
 	})
@@ -535,26 +543,24 @@ func newAccessCommand(config *commandConfig) *cobra.Command {
 
 func updateAccess(cmd *cobra.Command, config *commandConfig, scope configurationScope, target string, change func(*protocol.AppAccess, string) error) error {
 	name, tool, _ := strings.Cut(target, "/")
-	manager, targets, err := sessionApps(cmd, config, scope, name)
-	if err != nil {
-		return err
-	}
-	for i, t := range targets {
-		access := *t.app.Access
-		access.Tools = maps.Clone(access.Tools)
-		t.app.Access = &access
-		if err := change(t.app.Access, tool); err != nil {
-			return fmt.Errorf("%s: %w", t.label(), err)
+	return withSessionApps(cmd, config, scope, name, func(manager *Client, targets []sessionTarget) error {
+		for i, t := range targets {
+			access := *t.app.Access
+			access.Tools = maps.Clone(access.Tools)
+			t.app.Access = &access
+			if err := change(t.app.Access, tool); err != nil {
+				return fmt.Errorf("%s: %w", t.label(), err)
+			}
+			targets[i].app = t.app
 		}
-		targets[i].app = t.app
-	}
-	for _, t := range targets {
-		if _, err := t.replace(cmd.Context(), manager, []protocol.App{t.app}); err != nil {
-			return err
+		for _, t := range targets {
+			if _, err := t.replace(cmd.Context(), manager, []protocol.App{t.app}); err != nil {
+				return err
+			}
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s access in %s: %s\n", name, t.label(), accessSummary(t.app.Access))
 		}
-		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s access in %s: %s\n", name, t.label(), accessSummary(t.app.Access))
-	}
-	return nil
+		return nil
+	})
 }
 
 func newEgressCommand(config *commandConfig) *cobra.Command {
@@ -638,26 +644,25 @@ func runRegistries(cmd *cobra.Command, config *commandConfig, name string, updat
 			return err
 		}
 	}
-	manager, targets, err := sessionApps(cmd, config, protocol.ProductionName, name)
-	if err != nil {
-		return err
-	}
-	session := targets[0].session
-	if update {
-		app := targets[0].app
-		app.Registries = registries
-		if session, err = targets[0].replace(cmd.Context(), manager, []protocol.App{app}); err != nil {
-			return err
+	return withSessionApps(cmd, config, protocol.ProductionName, name, func(manager *Client, targets []sessionTarget) error {
+		session := targets[0].session
+		if update {
+			app := targets[0].app
+			app.Registries = registries
+			var err error
+			if session, err = targets[0].replace(cmd.Context(), manager, []protocol.App{app}); err != nil {
+				return err
+			}
 		}
-	}
-	return writeTable(cmd.OutOrStdout(), "APP\tNAME\tVERSION\tREGISTRY", func(table io.Writer) {
-		listing := protocol.Listing{Name: "-", Version: "-", Registries: []string{"-"}}
-		if i := slices.IndexFunc(session.Listings, func(l protocol.Listing) bool { return l.App == name }); i >= 0 {
-			listing = session.Listings[i]
-		}
-		for _, r := range listing.Registries {
-			_, _ = fmt.Fprintf(table, "%s\t%s\t%s\t%s\n", name, listing.Name, listing.Version, r)
-		}
+		return writeTable(cmd.OutOrStdout(), "APP\tNAME\tVERSION\tREGISTRY", func(table io.Writer) {
+			listing := protocol.Listing{Name: "-", Version: "-", Registries: []string{"-"}}
+			if i := slices.IndexFunc(session.Listings, func(l protocol.Listing) bool { return l.App == name }); i >= 0 {
+				listing = session.Listings[i]
+			}
+			for _, r := range listing.Registries {
+				_, _ = fmt.Fprintf(table, "%s\t%s\t%s\t%s\n", name, listing.Name, listing.Version, r)
+			}
+		})
 	})
 }
 
@@ -682,28 +687,30 @@ func scopeSessions(ctx context.Context, manager *Client, scope configurationScop
 	return list.Items, err
 }
 
-func sessionApps(cmd *cobra.Command, config *commandConfig, scope configurationScope, name string) (*Client, []sessionTarget, error) {
+func withSessionApps(cmd *cobra.Command, config *commandConfig, scope configurationScope, name string, fn func(*Client, []sessionTarget) error) error {
 	if !protocol.ValidAppName(name) {
-		return nil, nil, fmt.Errorf("invalid app name %q", name)
+		return fmt.Errorf("invalid app name %q", name)
 	}
-	manager, err := NewClient(cmd.Context(), config.Auth)
-	var sessions []protocol.SessionResponse
-	if err == nil {
-		sessions, err = scopeSessions(cmd.Context(), manager, scope)
-	}
-	if err != nil {
-		return nil, nil, err
-	}
-	var targets []sessionTarget
-	for _, s := range sessions {
-		if i := slices.IndexFunc(s.Apps, func(a protocol.App) bool { return a.Name == name }); i >= 0 {
-			targets = append(targets, sessionTarget{s, s.Apps[i]})
+	return withClient(cmd, config, func(manager *Client) error {
+		sessions, err := scopeSessions(cmd.Context(), manager, scope)
+		if err != nil {
+			return err
 		}
-	}
-	if len(targets) == 0 {
-		return nil, nil, fmt.Errorf("app %s is not in %s", name, cmp.Or(map[bool]string{true: scope.label()}[scope != ""], "any development session"))
-	}
-	return manager, targets, nil
+		var targets []sessionTarget
+		for _, s := range sessions {
+			if i := slices.IndexFunc(s.Apps, func(a protocol.App) bool { return a.Name == name }); i >= 0 {
+				targets = append(targets, sessionTarget{s, s.Apps[i]})
+			}
+		}
+		if len(targets) == 0 {
+			where := "any development session"
+			if scope != "" {
+				where = scope.label()
+			}
+			return fmt.Errorf("app %s is not in %s", name, where)
+		}
+		return fn(manager, targets)
+	})
 }
 
 func appSource(app protocol.App) string {
@@ -739,9 +746,8 @@ func accessRule(rule protocol.AccessRule) string {
 }
 
 func remoteHost(remote protocol.Remote) string {
-	host, _, _ := strings.Cut(strings.TrimPrefix(remote.URL, "https://"), "/")
-	host, _, _ = strings.Cut(host, "?")
-	return host
+	u, _ := url.Parse(remote.URL)
+	return u.Host
 }
 
 func egressSummary(app protocol.App) string {

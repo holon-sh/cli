@@ -28,7 +28,6 @@ import (
 	"github.com/opencontainers/go-digest"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/clientcredentials"
-	"k8s.io/utils/ptr"
 
 	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/commandenv"
@@ -54,20 +53,16 @@ const (
 )
 
 var (
-	errInvalidIssuer            = errors.New("invalid issuer")
 	errMalformedResponse        = errors.New("malformed response")
 	errResponseTooLarge         = errors.New("response too large")
-	errNoInstallation           = errors.New("no Holon installation selected; run holon login <team>.holon.tools")
 	errOAuthFailed              = errors.New("OAuth request failed")
 	errNotAuthenticated         = errors.New("not signed in")
 	errCredentialUnavailable    = errors.New("credential store unavailable")
 	errCredentialChanged        = errors.New("credentials changed by another process")
 	errEndpointChanged          = errors.New("authentication endpoint changed")
-	errDeviceDenied             = errors.New("device authorization denied")
 	errDeviceExpired            = errors.New("device authorization expired")
 	errRefreshFailed            = errors.New("token refresh failed")
 	errReauthenticationRequired = errors.New("sign-in expired")
-	errNoRefreshToken           = errors.New("authorization did not return a refresh token")
 	statusByCode                = map[string]int{
 		"not_found": http.StatusNotFound, "forbidden": http.StatusForbidden,
 		"invalid_request": http.StatusBadRequest, "conflict": http.StatusConflict,
@@ -75,14 +70,6 @@ var (
 		"precondition_required": http.StatusPreconditionRequired,
 	}
 )
-
-type apiRequest struct {
-	Host        protocol.Host
-	Token       string
-	Stream      io.Writer
-	Body        io.Reader
-	ContentType string
-}
 
 type httpError struct {
 	StatusCode                     int
@@ -108,8 +95,10 @@ func HTTPStatus(err error) int {
 	if failure, ok := errors.AsType[*protocol.Error](err); ok {
 		return cmp.Or(statusByCode[failure.Code], http.StatusServiceUnavailable)
 	}
-	failure, _ := errors.AsType[*httpError](err)
-	return ptr.Deref(failure, httpError{}).StatusCode
+	if failure, ok := errors.AsType[*httpError](err); ok {
+		return failure.StatusCode
+	}
+	return 0
 }
 
 type ClientConfig struct {
@@ -170,6 +159,16 @@ func (m *Client) connect(ctx context.Context) error {
 		return errors.New("service-account authentication requires an identity-enabled installation")
 	}
 	return nil
+}
+
+func (m *Client) clientWithTimeout(timeout time.Duration) *http.Client {
+	client := *m.httpClient
+	client.Timeout = timeout
+	return &client
+}
+
+func (m *Client) oauthCtx(ctx context.Context) context.Context {
+	return context.WithValue(ctx, oauth2.HTTPClient, m.clientWithTimeout(defaultHTTPTimeout))
 }
 
 func newLocalAuthManager(config ClientConfig) (*Client, error) {
@@ -249,24 +248,60 @@ func (m *Client) cachedOrDiscover(ctx context.Context, audience string) (*oauth2
 }
 
 func (m *Client) token(ctx context.Context, audience string) (*oauth2.Token, error) {
-	if err := m.loadCredentials(); err != nil {
+	state, err := m.readState()
+	if err != nil {
 		return nil, err
 	}
+	switch {
+	case m.state.Version != "" && m.state.Version != state.Version:
+		return nil, errCredentialChanged
+	case state.OAuth != credentialTarget(m.info.OAuth):
+		return nil, errEndpointChanged
+	case !validToken(state.Refresh):
+		return nil, errReauthenticationRequired
+	}
+	for _, tok := range state.Access {
+		if tok == nil || !validOAuthToken(tok) {
+			return nil, errReauthenticationRequired
+		}
+	}
+	m.state = state
 	cached, config, err := m.cachedOrDiscover(ctx, audience)
 	if err != nil || cached != nil {
 		return cached, err
 	}
-	token, err := m.renewToken(ctx, config, m.state.Refresh, audience)
+	tok, err := m.renewToken(ctx, config, m.state.Refresh, audience)
 	if err != nil {
 		return nil, err
 	}
-	m.state.Refresh, token.RefreshToken = token.RefreshToken, ""
-	m.state.Access = map[string]*oauth2.Token{audience: token}
-	return token, m.writeState(m.state)
+	m.state.Refresh, tok.RefreshToken = tok.RefreshToken, ""
+	m.state.Access = map[string]*oauth2.Token{audience: tok}
+	return tok, m.writeState(m.state)
 }
 
 func (m *Client) readState() (authState, error) {
-	data, err := readCredentialFile(m.statePath)
+	var data []byte
+	err := withPrivateDir(m.statePath, false, func(root *os.Root, name string) error {
+		info, err := root.Lstat(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			return errNotAuthenticated
+		}
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != privateFilePerm {
+			return errCredentialUnavailable
+		}
+		file, err := root.Open(name)
+		if err != nil {
+			return errCredentialUnavailable
+		}
+		defer func() { _ = file.Close() }()
+		if opened, err := file.Stat(); err != nil || !os.SameFile(info, opened) || opened.Mode().Perm() != privateFilePerm {
+			return errCredentialUnavailable
+		}
+		if data, err = clientutil.ReadLimited(file, maxCredentialBytes); err != nil {
+			return errCredentialUnavailable
+		}
+		return nil
+	})
 	if err != nil {
 		return authState{}, err
 	}
@@ -283,30 +318,7 @@ func (m *Client) readState() (authState, error) {
 	return state, nil
 }
 
-func (m *Client) loadCredentials() error {
-	state, err := m.readState()
-	if err != nil {
-		return err
-	}
-	switch {
-	case m.state.Version != "" && m.state.Version != state.Version:
-		return errCredentialChanged
-	case state.OAuth != credentialTarget(m.info.OAuth):
-		return errEndpointChanged
-	case !validToken(state.Refresh):
-		return errReauthenticationRequired
-	}
-	for _, token := range state.Access {
-		if token == nil || !validOAuthToken(token) {
-			return errReauthenticationRequired
-		}
-	}
-	m.state = state
-	return nil
-}
-
 func (m *Client) renewToken(ctx context.Context, config *oauth2.Config, refreshToken, audience string) (*oauth2.Token, error) {
-	ctx = m.oauthContext(ctx)
 	// TokenSource cannot name the resource of [RFC 8707 §2.2], so this overrides the grant of a client credentials
 	// request, which the library allows. It still retains an omitted refresh token per [RFC 6749 §6].
 	//
@@ -316,7 +328,7 @@ func (m *Client) renewToken(ctx context.Context, config *oauth2.Config, refreshT
 		ClientID: config.ClientID, TokenURL: config.Endpoint.TokenURL, AuthStyle: config.Endpoint.AuthStyle,
 		EndpointParams: url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refreshToken}, "resource": {audience}},
 	}
-	response, err := refresh.Token(ctx)
+	response, err := refresh.Token(m.oauthCtx(ctx))
 	if err != nil || !validOAuthToken(response) {
 		if failure := oauthFailure(ctx, err); ctx.Err() != nil || errors.Is(failure, errReauthenticationRequired) {
 			return nil, failure
@@ -386,18 +398,14 @@ func (m *Client) revokeRefreshTokens(ctx context.Context) error {
 //
 // [OIDC Discovery §4]: https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderConfig
 func (m *Client) discover(ctx context.Context, oauth protocol.OAuthInfo) (*oauth2.Config, string, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(oauth.Issuer, "/")+"/.well-known/openid-configuration", nil)
-	if err != nil {
-		return nil, "", fmt.Errorf("OIDC discovery: %w", errOAuthFailed)
-	}
 	var metadata struct {
 		Issuer     string `json:"issuer"`
 		Token      string `json:"token_endpoint"`
 		Device     string `json:"device_authorization_endpoint"`
 		Revocation string `json:"revocation_endpoint"`
 	}
-	status, body, err := m.identityRequest(request)
-	if err != nil || status != http.StatusOK || json.Unmarshal(body, &metadata) != nil || metadata.Issuer != oauth.Issuer {
+	body, err := clientutil.Get(ctx, m.clientWithTimeout(discoveryTimeout), strings.TrimSuffix(oauth.Issuer, "/")+"/.well-known/openid-configuration", maxDiscoveryBytes)
+	if err != nil || json.Unmarshal(body, &metadata) != nil || metadata.Issuer != oauth.Issuer {
 		return nil, "", cmp.Or(ctx.Err(), fmt.Errorf("OIDC discovery: %w", errOAuthFailed))
 	}
 	if !httpsURL(metadata.Token) || metadata.Device != "" && !httpsURL(metadata.Device) || metadata.Revocation != "" && !httpsURL(metadata.Revocation) {
@@ -410,21 +418,13 @@ func (m *Client) discover(ctx context.Context, oauth protocol.OAuthInfo) (*oauth
 }
 
 func (m *Client) identityRequest(request *http.Request) (int, []byte, error) {
-	client := *m.httpClient
-	client.Timeout = discoveryTimeout
-	response, err := client.Do(request)
+	response, err := m.clientWithTimeout(discoveryTimeout).Do(request)
 	if err != nil {
 		return 0, nil, err
 	}
 	defer func() { _ = response.Body.Close() }()
-	body, err := clientutil.ReadLimited(response.Body, maxDiscoveryBytes)
-	return response.StatusCode, body, err
-}
-
-func (m *Client) oauthContext(ctx context.Context) context.Context {
-	client := *m.httpClient
-	client.Timeout = defaultHTTPTimeout
-	return context.WithValue(ctx, oauth2.HTTPClient, &client)
+	data, err := clientutil.ReadLimited(response.Body, maxDiscoveryBytes)
+	return response.StatusCode, data, err
 }
 
 // validOAuthToken checks the parameters of a successful response per [RFC 6749 §5.1]: access_token and a
@@ -447,7 +447,7 @@ func oauthFailure(ctx context.Context, err error) error {
 		_ = failure.Response.Body.Close()
 		switch {
 		case failure.ErrorCode == "access_denied":
-			return errDeviceDenied
+			return errors.New("device authorization denied")
 		case failure.ErrorCode == "expired_token":
 			return errDeviceExpired
 		case failure.ErrorCode == "invalid_grant" || failure.Response.StatusCode == http.StatusUnauthorized:
@@ -456,6 +456,10 @@ func oauthFailure(ctx context.Context, err error) error {
 		return fmt.Errorf("%w: HTTP %d", errOAuthFailed, failure.Response.StatusCode)
 	}
 	return errOAuthFailed
+}
+
+func validPrintable(value string, maxLen int) bool {
+	return value != "" && len(value) <= maxLen && !strings.ContainsFunc(value, func(r rune) bool { return r < 0x20 || r == 0x7f })
 }
 
 func validToken(value string) bool {
@@ -481,21 +485,30 @@ func (m *Client) withLock(ctx context.Context, fn func() error) error {
 }
 
 func readPrivateFile(path string) ([]byte, error) {
-	info, err := os.Lstat(path)
+	data, err := readRegularFile(path, "", maxStateBytes)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, errNotAuthenticated
 	}
-	if err != nil || !info.Mode().IsRegular() || info.Size() > maxStateBytes {
+	if err != nil {
 		return nil, errCredentialUnavailable
 	}
-	if data, err := os.ReadFile(path); err == nil {
-		return data, nil
-	}
-	return nil, errCredentialUnavailable
+	return data, nil
 }
 
-func writePrivateFile(path string, data []byte) error {
-	return withPrivateDir(path, true, func(root *os.Root, name string) error { return writeAtomicFile(root, name, data) })
+func writePrivateFile(path string, create bool, data []byte) error {
+	return withPrivateDir(path, create, func(root *os.Root, target string) error {
+		name := ".auth-" + rand.Text()
+		file, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, privateFilePerm)
+		if err != nil {
+			return errCredentialUnavailable
+		}
+		defer func() { _ = root.Remove(name) }()
+		_, err = file.Write(data)
+		if errors.Join(err, file.Sync(), file.Close()) != nil || root.Rename(name, target) != nil {
+			return errCredentialUnavailable
+		}
+		return nil
+	})
 }
 
 func withPrivateDir(path string, create bool, fn func(*os.Root, string) error) error {
@@ -515,52 +528,12 @@ func withPrivateDir(path string, create bool, fn func(*os.Root, string) error) e
 	return fn(root, filepath.Base(path))
 }
 
-func readCredentialFile(path string) ([]byte, error) {
-	var data []byte
-	err := withPrivateDir(path, false, func(root *os.Root, name string) error {
-		info, err := root.Lstat(name)
-		if errors.Is(err, fs.ErrNotExist) {
-			return errNotAuthenticated
-		}
-		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != privateFilePerm {
-			return errCredentialUnavailable
-		}
-		file, err := root.Open(name)
-		if err != nil {
-			return errCredentialUnavailable
-		}
-		defer func() { _ = file.Close() }()
-		if opened, err := file.Stat(); err != nil || !os.SameFile(info, opened) || opened.Mode().Perm() != privateFilePerm {
-			return errCredentialUnavailable
-		}
-		if data, err = clientutil.ReadLimited(file, maxCredentialBytes); err != nil {
-			return errCredentialUnavailable
-		}
-		return nil
-	})
-	return data, err
-}
-
 func (m *Client) writeState(state authState) error {
 	data, _ := json.Marshal(state)
 	if len(data) > maxCredentialBytes {
 		return errCredentialUnavailable
 	}
-	return withPrivateDir(m.statePath, false, func(root *os.Root, name string) error { return writeAtomicFile(root, name, data) })
-}
-
-func writeAtomicFile(root *os.Root, target string, data []byte) error {
-	name := ".auth-" + rand.Text()
-	file, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, privateFilePerm)
-	if err != nil {
-		return errCredentialUnavailable
-	}
-	defer func() { _ = root.Remove(name) }()
-	_, err = file.Write(data)
-	if errors.Join(err, file.Sync(), file.Close()) != nil || root.Rename(name, target) != nil {
-		return errCredentialUnavailable
-	}
-	return nil
+	return writePrivateFile(m.statePath, false, data)
 }
 
 func (m *Client) deviceToken(ctx context.Context) (string, error) {
@@ -571,25 +544,24 @@ func (m *Client) deviceToken(ctx context.Context) (string, error) {
 	if config.Endpoint.DeviceAuthURL == "" {
 		return "", fmt.Errorf("OIDC discovery: %w: issuer does not advertise a device authorization endpoint", errOAuthFailed)
 	}
-	device, err := config.DeviceAuth(m.oauthContext(ctx))
+	oauthCtx := m.oauthCtx(ctx)
+	device, err := config.DeviceAuth(oauthCtx)
 	if err != nil {
 		return "", fmt.Errorf("device authorization: %w", oauthFailure(ctx, err))
 	}
-	validCode := device.UserCode != "" && len(device.UserCode) <= 512 &&
-		!strings.ContainsFunc(device.UserCode, func(r rune) bool { return r < 0x20 || r == 0x7f })
-	if !httpsURL(device.VerificationURI) || !validCode || !validToken(device.DeviceCode) ||
+	if !httpsURL(device.VerificationURI) || !validPrintable(device.UserCode, 512) || !validToken(device.DeviceCode) ||
 		device.Interval < 0 || device.Interval > maxPollIntervalSeconds {
 		return "", errMalformedResponse
 	}
 	if _, err := fmt.Fprintf(m.output, "Open %s\nCode: %s\n", device.VerificationURI, device.UserCode); err != nil {
 		return "", err
 	}
-	tokens, err := config.DeviceAccessToken(m.oauthContext(ctx), device)
+	tokens, err := config.DeviceAccessToken(oauthCtx, device)
 	if err != nil {
 		return "", fmt.Errorf("device token polling: %w", oauthFailure(ctx, err))
 	}
 	if !validToken(tokens.RefreshToken) {
-		return "", errNoRefreshToken
+		return "", errors.New("authorization did not return a refresh token")
 	}
 	return tokens.RefreshToken, nil
 }
@@ -643,7 +615,7 @@ func (m *Client) machineToken(ctx context.Context, audience string) (*oauth2.Tok
 		credentials.EndpointParams.Set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
 		credentials.EndpointParams.Set("client_assertion", assertion)
 	}
-	token, err := credentials.Token(m.oauthContext(ctx))
+	token, err := credentials.Token(m.oauthCtx(ctx))
 	if failure, ok := errors.AsType[*oauth2.RetrieveError](err); ok && failure.ErrorCode == "invalid_client" && m.assertion != nil {
 		var claims struct{ Iss, Sub string }
 		_ = runtimecontract.DecodeContextClaims(assertion, &claims)
@@ -670,25 +642,18 @@ func (m *Client) machineToken(ctx context.Context, audience string) (*oauth2.Tok
 }
 
 func (m *Client) githubAssertion(ctx context.Context, requestURL, runner string) (string, error) {
+	var status int
+	var body []byte
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL+"&audience="+url.QueryEscape(m.info.OAuth.Issuer), nil)
-	if err != nil {
-		return "", err
+	if err == nil {
+		request.Header.Set(protocol.HeaderAuthorization, "Bearer "+runner)
+		status, body, err = m.identityRequest(request)
 	}
-	request.Header.Set(protocol.HeaderAuthorization, "Bearer "+runner)
-	status, body, err := m.identityRequest(request)
 	var issued struct{ Value string }
 	if err != nil || status != http.StatusOK || json.Unmarshal(body, &issued) != nil || issued.Value == "" {
 		return "", fmt.Errorf("GitHub Actions issued no identity token: %w", cmp.Or(ctx.Err(), err, fmt.Errorf("HTTP %d", status)))
 	}
 	return issued.Value, nil
-}
-
-func (m *Client) Call(ctx context.Context, host protocol.Host, tool string, input, output any) error {
-	token, err := m.bearerToken(ctx, "")
-	if err != nil {
-		return err
-	}
-	return m.callWithToken(ctx, host, token, tool, input, output)
 }
 
 func (config ClientConfig) AppToken(ctx context.Context, resource string) (string, error) {
@@ -747,10 +712,11 @@ func resolveOrigin(auth ClientConfig, dir string, env []string) (string, error) 
 	if origin != "" {
 		return canonicalOrigin(origin)
 	}
+	noSelection := errors.New("no Holon installation selected; run holon login <team>.holon.tools")
 	path := filepath.Join(dir, "config.json")
 	data, err := readPrivateFile(path)
 	if errors.Is(err, errNotAuthenticated) {
-		return "", errNoInstallation
+		return "", noSelection
 	}
 	var config struct {
 		Origin string `json:"origin"`
@@ -762,22 +728,125 @@ func resolveOrigin(auth ClientConfig, dir string, env []string) (string, error) 
 		return "", fmt.Errorf("read Holon configuration %s: %w", path, err)
 	}
 	if config.Origin == "" {
-		return "", errNoInstallation
+		return "", noSelection
 	}
 	return canonicalOrigin(config.Origin)
 }
 
-func saveOrigin(config ClientConfig, origin string) error {
-	dir, err := clientConfigDir(config.ConfigDir)
-	if err != nil {
-		return err
-	}
-	path := filepath.Join(dir, "config.json")
-	data, _ := json.Marshal(map[string]string{"origin": origin})
-	if err := writePrivateFile(path, data); err != nil {
+func (m *Client) saveOrigin() error {
+	path := filepath.Join(filepath.Dir(filepath.Dir(m.statePath)), "config.json")
+	data, _ := json.Marshal(map[string]string{"origin": m.baseURL})
+	if err := writePrivateFile(path, true, data); err != nil {
 		return fmt.Errorf("save Holon configuration %s: %w", path, err)
 	}
 	return nil
+}
+
+func httpFailure(req *http.Request, response *http.Response, data []byte, token string) *httpError {
+	code, message := responseError(data, token, response.StatusCode)
+	failure := &httpError{StatusCode: response.StatusCode, Code: code, Message: message}
+	var printed struct{ Output string }
+	if message != "" && json.Unmarshal(data, &printed) == nil && (token == "" || !strings.Contains(printed.Output, token)) {
+		failure.Output = printed.Output
+	}
+	if location, err := response.Location(); err == nil && location.Host != req.URL.Host &&
+		(response.StatusCode == http.StatusMovedPermanently || response.StatusCode == http.StatusPermanentRedirect) {
+		failure.MovedTo, _ = protocol.CanonicalOrigin("https://" + location.Host)
+	}
+	return failure
+}
+
+type apiRequest struct {
+	Host        protocol.Host
+	Path        string
+	Token       string
+	Body        io.Reader
+	ContentType string
+}
+
+type apiStreamRequest struct {
+	Host  protocol.Host
+	Path  string
+	Token string
+}
+
+func (m *Client) doAPI(ctx context.Context, req apiRequest, noClientTimeout bool) (*http.Request, *http.Response, error) {
+	client, method := *m.httpClient, http.MethodGet
+	if req.Body != nil {
+		method = http.MethodPost
+	}
+	if noClientTimeout {
+		client.Timeout = 0
+	}
+	origin, _ := protocol.HostOrigin(m.baseURL, req.Host, "")
+	httpReq, err := http.NewRequestWithContext(ctx, method, origin+req.Path, req.Body)
+	if err != nil {
+		return nil, nil, err
+	}
+	if req.ContentType != "" {
+		httpReq.Header.Set(protocol.HeaderContentType, req.ContentType)
+	}
+	if uid := m.info.Installation.UID; uid != "" {
+		httpReq.Header.Set(protocol.HeaderInstallationUID, uid)
+	}
+	response, err := client.Do(clientutil.Bearer(httpReq, origin, req.Token))
+	if err != nil {
+		return nil, nil, cmp.Or(ctx.Err(), err)
+	}
+	return httpReq, response, nil
+}
+
+func (m *Client) readAPIResponse(httpReq *http.Request, response *http.Response, token string) ([]byte, error) {
+	data, err := readHTTPBody(response.Body, maxHTTPBody)
+	if err != nil {
+		if errors.Is(err, errResponseTooLarge) {
+			return nil, err
+		}
+		return nil, errMalformedResponse
+	}
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		return nil, httpFailure(httpReq, response, data, token)
+	}
+	return data, nil
+}
+
+func (m *Client) sendJSON(ctx context.Context, req apiRequest, result any) error {
+	timeout := defaultHTTPTimeout
+	if req.Body != nil {
+		timeout = 5 * time.Minute
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	httpReq, response, err := m.doAPI(reqCtx, req, req.Body != nil)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	data, err := m.readAPIResponse(httpReq, response, req.Token)
+	if err != nil {
+		return err
+	}
+	if result != nil && json.Unmarshal(data, result) != nil {
+		return errMalformedResponse
+	}
+	return nil
+}
+
+func (m *Client) streamText(ctx context.Context, req apiStreamRequest, out io.Writer) error {
+	httpReq, response, err := m.doAPI(ctx, apiRequest{Host: req.Host, Path: req.Path, Token: req.Token}, true)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode == http.StatusOK {
+		if mediaType, _, err := mime.ParseMediaType(response.Header.Get(protocol.HeaderContentType)); err != nil || mediaType != "text/plain" {
+			return errMalformedResponse
+		}
+		_, err = io.Copy(out, response.Body)
+		return err
+	}
+	_, err = m.readAPIResponse(httpReq, response, req.Token)
+	return err
 }
 
 func readHTTPBody(body io.Reader, limit int64) ([]byte, error) {
@@ -788,81 +857,11 @@ func readHTTPBody(body io.Reader, limit int64) ([]byte, error) {
 	return data, err
 }
 
-func (m *Client) send(ctx context.Context, path string, request apiRequest, result any) error {
-	client, reqCtx, method, timeout := *m.httpClient, ctx, http.MethodGet, defaultHTTPTimeout
-	if request.Body != nil {
-		method, timeout = http.MethodPost, 5*time.Minute
-	}
-	if request.Body != nil || request.Stream != nil {
-		client.Timeout = 0
-	}
-	if request.Stream == nil {
-		var cancel context.CancelFunc
-		reqCtx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
-	}
-	origin, _ := protocol.HostOrigin(m.baseURL, request.Host, "")
-	req, err := http.NewRequestWithContext(reqCtx, method, origin+path, request.Body)
+func (m *Client) Call(ctx context.Context, host protocol.Host, tool string, input, output any) error {
+	token, err := m.bearerToken(ctx, "")
 	if err != nil {
 		return err
 	}
-	if request.ContentType != "" {
-		req.Header.Set(protocol.HeaderContentType, request.ContentType)
-	}
-	if uid := m.info.Installation.UID; uid != "" {
-		req.Header.Set(protocol.HeaderInstallationUID, uid)
-	}
-	response, err := client.Do(clientutil.Bearer(req, origin, request.Token))
-	if err != nil {
-		return cmp.Or(reqCtx.Err(), err)
-	}
-	defer response.Body.Close()
-	if request.Stream != nil && response.StatusCode == http.StatusOK {
-		if mediaType, _, err := mime.ParseMediaType(response.Header.Get(protocol.HeaderContentType)); err != nil || mediaType != "text/plain" {
-			return errMalformedResponse
-		}
-		_, err = io.Copy(request.Stream, response.Body)
-		return err
-	}
-	if data, err := readHTTPBody(response.Body, maxHTTPBody); err != nil {
-		if errors.Is(err, errResponseTooLarge) {
-			return err
-		}
-		return errMalformedResponse
-	} else if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		code, message := responseError(data, request.Token, response.StatusCode)
-		failure := &httpError{StatusCode: response.StatusCode, Code: code, Message: message}
-		var printed struct{ Output string }
-		if message != "" && json.Unmarshal(data, &printed) == nil && (request.Token == "" || !strings.Contains(printed.Output, request.Token)) {
-			failure.Output = printed.Output
-		}
-		if location, err := response.Location(); err == nil && location.Host != req.URL.Host &&
-			(response.StatusCode == http.StatusMovedPermanently || response.StatusCode == http.StatusPermanentRedirect) {
-			failure.MovedTo, _ = protocol.CanonicalOrigin("https://" + location.Host)
-		}
-		return failure
-	} else if result != nil && json.Unmarshal(data, result) != nil {
-		return errMalformedResponse
-	}
-	return nil
-}
-
-func (m *Client) serves(ctx context.Context, location, origin, token string) bool {
-	ctx, cancel := context.WithTimeout(ctx, defaultHTTPTimeout)
-	defer cancel()
-	request, err := http.NewRequestWithContext(ctx, http.MethodHead, location, nil)
-	if err != nil {
-		return false
-	}
-	response, err := m.httpClient.Do(clientutil.Bearer(request, origin, token))
-	if err != nil {
-		return false
-	}
-	response.Body.Close()
-	return response.StatusCode < http.StatusBadRequest
-}
-
-func (m *Client) callWithToken(ctx context.Context, host protocol.Host, token, tool string, input, output any) error {
 	origin, _ := protocol.HostOrigin(m.baseURL, host, "")
 	data, err := json.Marshal(input)
 	if err != nil {
@@ -895,8 +894,7 @@ func (m *Client) callWithToken(ctx context.Context, host protocol.Host, token, t
 			return nil, err
 		}
 		if response.StatusCode < 200 || response.StatusCode >= 300 {
-			code, message := responseError(data, token, response.StatusCode)
-			return nil, &httpError{StatusCode: response.StatusCode, Code: code, Message: message}
+			return nil, httpFailure(request, response, data, token)
 		}
 		response.Body = io.NopCloser(bytes.NewReader(data))
 		return response, nil
@@ -947,7 +945,7 @@ func responseError(data []byte, token string, status int) (string, string) {
 
 func (m *Client) fetchInfo(ctx context.Context) (protocol.Info, error) {
 	var info protocol.Info
-	if err := m.send(ctx, protocol.APIPathInfo, apiRequest{Host: protocol.BaseHost}, &info); err != nil {
+	if err := m.sendJSON(ctx, apiRequest{Host: protocol.BaseHost, Path: protocol.APIPathInfo}, &info); err != nil {
 		if failure, ok := errors.AsType[*httpError](err); ok && failure.MovedTo != "" {
 			return protocol.Info{}, fmt.Errorf("this installation moved to %s; run holon login %s", failure.MovedTo, failure.MovedTo)
 		}
@@ -972,14 +970,13 @@ func validateInfo(info protocol.Info) error {
 	}
 	oauth := info.OAuth
 	audience, err := url.Parse(oauth.AdminAudience)
-	validID := len(oauth.CLIClientID) <= 1024 && utf8.ValidString(oauth.CLIClientID) && strings.TrimSpace(oauth.CLIClientID) != "" &&
-		!strings.ContainsFunc(oauth.CLIClientID, func(r rune) bool { return r < 0x20 || r == 0x7f })
-	if !validID || len(oauth.AdminAudience) > maxInfoField || err != nil || !audience.IsAbs() || strings.Contains(oauth.AdminAudience, "#") {
+	if !validPrintable(oauth.CLIClientID, 1024) || !utf8.ValidString(oauth.CLIClientID) || strings.TrimSpace(oauth.CLIClientID) == "" ||
+		len(oauth.AdminAudience) > maxInfoField || err != nil || !audience.IsAbs() || strings.Contains(oauth.AdminAudience, "#") {
 		return errMalformedResponse
 	}
 	issuer, _ := url.Parse(oauth.Issuer)
 	if !httpsURL(oauth.Issuer) || strings.TrimSpace(oauth.Issuer) != oauth.Issuer || issuer.RawQuery != "" || issuer.RawPath != "" {
-		return errInvalidIssuer
+		return errors.New("invalid issuer")
 	}
 	return nil
 }

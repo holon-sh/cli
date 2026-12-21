@@ -10,7 +10,6 @@ import (
 	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/protocol"
 	"github.com/opencontainers/go-digest"
-	"github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/content"
@@ -50,7 +49,7 @@ func Publish(ctx context.Context, repository oras.Target, image ocispec.Descript
 	if err != nil {
 		return ocispec.Descriptor{}, err
 	}
-	index := indexBytes(indexType, []ocispec.Descriptor{image, metadata})
+	index := ociimage.IndexBytes(indexType, []ocispec.Descriptor{image, metadata}, nil)
 	descriptor, tag := content.NewDescriptorFromBytes(ocispec.MediaTypeImageIndex, index), DevelopmentTag
 	if host == protocol.AdminHost {
 		tag = ReleaseTag(descriptor.Digest)
@@ -65,12 +64,7 @@ func Publish(ctx context.Context, repository oras.Target, image ocispec.Descript
 }
 
 func PushIndex(ctx context.Context, target oras.Target, artifactType string, manifests []ocispec.Descriptor, tags ...string) (ocispec.Descriptor, error) {
-	return oras.TagBytesN(ctx, target, ocispec.MediaTypeImageIndex, indexBytes(artifactType, manifests), tags, oras.DefaultTagBytesNOptions)
-}
-
-func indexBytes(artifactType string, manifests []ocispec.Descriptor) []byte {
-	data, _ := json.Marshal(ocispec.Index{Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageIndex, ArtifactType: artifactType, Manifests: manifests})
-	return data
+	return oras.TagBytesN(ctx, target, ocispec.MediaTypeImageIndex, ociimage.IndexBytes(artifactType, manifests, nil), tags, oras.DefaultTagBytesNOptions)
 }
 
 func ReadIndex(ctx context.Context, source content.Fetcher, descriptor ocispec.Descriptor) (ocispec.Descriptor, ocispec.Descriptor, error) {

@@ -210,9 +210,11 @@ async def main() -> None:
 asyncio.run(main())
 `)
 	for range 2 {
-		generateShop(t, app, "till", "shop", orders, Source{Alias: "class", Server: document(t, ordersMetadata())})
+		generateShop(t, app, "till", "shop", orders, Source{Alias: "class", Server: must(NewDocument(ordersMetadata()))(t)})
 	}
+	put(t, app, "mypy.py", "raise RuntimeError('local mypy executed')\n")
 	accepts(t, app)
+	ok(t, os.Remove(filepath.Join(app, "mypy.py")))
 	runs(t, app, orders, "example.com/shop@1.2.0 example.com/shop@1.2.0 {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}}", filepath.Join(app, ".venv", "bin", "python"), "main.py")
 	rejectsEachLine(t, app, "wrong.py", "from holon.apps import Apps, Inputs, apps, create_apps\nasync def wrong() -> None:\n",
 		`    await apps.orders.tools.get_order(order="1")`, `    (await apps.orders.tools.get_order(id="1"))["total"]`,

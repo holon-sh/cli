@@ -84,15 +84,19 @@ func newCall(signIn typegen.SignIn) *cobra.Command {
 				return err
 			}
 			defer session.Close()
-			tools, err := collect(session.Tools(cmd.Context(), nil))
-			if err != nil {
-				return err
-			}
-			if !slices.ContainsFunc(tools, func(tool *mcp.Tool) bool { return tool.Name == args[1] }) {
-				names := make([]string, len(tools))
-				for i, tool := range tools {
-					names[i] = tool.Name
+			var found bool
+			var names []string
+			for tool, err := range session.Tools(cmd.Context(), nil) {
+				if err != nil {
+					return err
 				}
+				if tool.Name == args[1] {
+					found = true
+					break
+				}
+				names = append(names, tool.Name)
+			}
+			if !found {
 				return fmt.Errorf("%s has no tool %q; it has %s", args[0], args[1], cmp.Or(strings.Join(names, ", "), "none"))
 			}
 			arguments, err := callArguments(args[2:], raw)
@@ -151,7 +155,7 @@ func listCatalog(ctx context.Context, session *mcp.ClientSession) (*catalog, err
 	c := &catalog{InitializeResult: initialized, Tools: []*mcp.Tool{}, Prompts: []*mcp.Prompt{}, Resources: []*mcp.Resource{}, ResourceTemplates: []*mcp.ResourceTemplate{}}
 	capabilities := cmp.Or(initialized.Capabilities, &mcp.ServerCapabilities{})
 	var group sync.WaitGroup
-	errs := make([]error, 4)
+	var errs [4]error
 	if capabilities.Tools != nil {
 		group.Go(func() { c.Tools, errs[0] = collect(session.Tools(ctx, nil)) })
 	}
@@ -168,7 +172,7 @@ func listCatalog(ctx context.Context, session *mcp.ClientSession) (*catalog, err
 		})
 	}
 	group.Wait()
-	return c, errors.Join(errs...)
+	return c, errors.Join(errs[:]...)
 }
 
 func collect[T any](items iter.Seq2[T, error]) ([]T, error) {
@@ -222,19 +226,10 @@ func writeSection[T any](w io.Writer, title string, items []T, line func(T) (str
 func signature(schema any) string {
 	object, _ := schema.(map[string]any)
 	properties, _ := object["properties"].(map[string]any)
-	if len(properties) == 0 {
-		return ""
-	}
 	required, _ := object["required"].([]any)
-	requiredNames := make(map[string]bool, min(len(properties), len(required)))
-	for _, entry := range required {
-		if name, ok := entry.(string); ok {
-			requiredNames[name] = true
-		}
-	}
 	var first, rest []string
 	for _, name := range slices.Sorted(maps.Keys(properties)) {
-		if requiredNames[name] {
+		if slices.Contains(required, any(name)) {
 			first = append(first, name)
 		} else {
 			rest = append(rest, name+"?")

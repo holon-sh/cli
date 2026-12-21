@@ -10,24 +10,21 @@ import (
 )
 
 func main() {
+	check := func(err error) {
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
 	dir := os.Args[1]
 	binaries, err := os.MkdirTemp("", "mcp-bridge")
-	if err != nil {
-		log.Fatal(err)
-	}
+	check(err)
 	defer os.RemoveAll(binaries)
 	for _, architecture := range []string{"amd64", "arm64"} {
 		build := exec.Command("go", "build", "-trimpath", "-buildvcs=false", "-ldflags=-s -w",
 			"-o", filepath.Join(binaries, "linux-"+architecture), "github.com/holon-sh/mcp-bridge/cmd/mcp-bridge")
 		build.Env, build.Stdout, build.Stderr = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+architecture), os.Stdout, os.Stderr
-		if err := build.Run(); err != nil {
-			log.Fatal(err)
-		}
+		check(build.Run())
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		log.Fatal(err)
-	}
-	if err := ociimage.WriteBridges(dir, os.DirFS(binaries)); err != nil {
-		log.Fatal(err)
-	}
+	check(os.MkdirAll(dir, 0o755))
+	check(ociimage.WriteBridges(dir, os.DirFS(binaries)))
 }

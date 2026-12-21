@@ -157,13 +157,21 @@ func TestListWithUnsupportedResourceTemplates(t *testing.T) {
 		t.Cleanup(live.Close)
 		got := run(t, tc.wantErr, "list", live.URL, "--json")
 		if !tc.wantErr {
-			var c struct {
-				Resources         []struct{ Name string }
-				ResourceTemplates []any
-			}
+			var c catalog
 			if err := json.Unmarshal([]byte(got), &c); err != nil || len(c.Resources) != 1 || c.Resources[0].Name != "orders" || c.ResourceTemplates == nil || len(c.ResourceTemplates) != 0 {
 				t.Fatalf("unexpected catalog: %s", got)
 			}
 		}
+	}
+}
+
+func TestAddAppRejectsMultipleDocuments(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "holon.yaml")
+	original := "apps:\n  - name: first\n    path: ./first\n---\nnotes: keep\n"
+	if err := os.WriteFile(file, []byte(original), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := addApp(file, "second", "./second"); err == nil {
+		t.Fatal("addApp succeeded on a multi-document manifest, want error")
 	}
 }

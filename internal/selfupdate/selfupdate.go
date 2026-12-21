@@ -7,7 +7,6 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -73,10 +72,10 @@ func Start() {
 
 func installed() (string, error) {
 	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
+	var exe string
+	if err == nil {
+		exe, err = os.Executable()
 	}
-	exe, err := os.Executable()
 	if err == nil {
 		exe, err = filepath.EvalSymlinks(exe)
 	}
@@ -115,23 +114,22 @@ func update(ctx context.Context, out io.Writer, version, path string) error {
 func install(ctx context.Context, version, path string) error {
 	archive := fmt.Sprintf("holon_%s_%s_%s.tar.gz", version, runtime.GOOS, runtime.GOARCH)
 	sums, err := clientutil.Get(ctx, client, downloads+"/v"+version+"/SHA256SUMS", maxBytes)
+	var data []byte
+	if err == nil {
+		data, err = clientutil.Get(ctx, client, downloads+"/v"+version+"/"+archive, maxBytes)
+	}
 	if err != nil {
 		return err
 	}
-	data, err := clientutil.Get(ctx, client, downloads+"/v"+version+"/"+archive, maxBytes)
-	if err != nil {
-		return err
-	}
-	sum := sha256.Sum256(data)
-	if !slices.Contains(strings.Split(string(sums), "\n"), hex.EncodeToString(sum[:])+"  "+archive) {
+	if !slices.Contains(strings.Split(string(sums), "\n"), fmt.Sprintf("%x  %s", sha256.Sum256(data), archive)) {
 		return fmt.Errorf("%s does not match its SHA256SUMS entry", archive)
 	}
 	gz, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
 		return fmt.Errorf("%s: %w", archive, err)
 	}
-	files := tar.NewReader(gz)
-	for {
+	defer gz.Close()
+	for files := tar.NewReader(gz); ; {
 		header, err := files.Next()
 		if errors.Is(err, io.EOF) {
 			return fmt.Errorf("%s has no holon", archive)
@@ -139,17 +137,18 @@ func install(ctx context.Context, version, path string) error {
 		if err != nil {
 			return fmt.Errorf("%s: %w", archive, err)
 		}
-		if header.Name == "holon" {
-			file, err := os.CreateTemp(filepath.Dir(path), ".holon-")
-			if err != nil {
-				return err
-			}
-			defer os.Remove(file.Name())
-			_, err = io.Copy(file, files)
-			if err = cmp.Or(err, file.Chmod(0o755), file.Close()); err != nil {
-				return err
-			}
-			return os.Rename(file.Name(), path)
+		if header.Name != "holon" {
+			continue
 		}
+		file, err := os.CreateTemp(filepath.Dir(path), ".holon-")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(file.Name())
+		_, err = io.Copy(file, files)
+		if err = cmp.Or(err, file.Chmod(0o755), file.Close()); err != nil {
+			return err
+		}
+		return os.Rename(file.Name(), path)
 	}
 }

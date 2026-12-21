@@ -1,10 +1,10 @@
+// Package tooling embeds the public SDK extraction and checking tools.
 package tooling
 
 import (
 	"archive/zip"
 	"bytes"
 	_ "embed"
-	"io/fs"
 	"os"
 	"path/filepath"
 
@@ -16,6 +16,7 @@ import (
 //go:embed cli-tooling-ts.zip
 var typescript []byte
 
+// Unpack writes each language's runner to its own directory, which must not exist yet.
 func Unpack(root string) error {
 	archive, err := zip.NewReader(bytes.NewReader(typescript), int64(len(typescript)))
 	if err != nil {
@@ -25,15 +26,4 @@ func Unpack(root string) error {
 		return err
 	}
 	return os.CopyFS(filepath.Join(root, "python"), python.Files)
-}
-
-func File(language, name string) ([]byte, error) {
-	if language == "python" {
-		return python.Files.ReadFile(name)
-	}
-	archive, err := zip.NewReader(bytes.NewReader(typescript), int64(len(typescript)))
-	if err != nil {
-		return nil, err
-	}
-	return fs.ReadFile(archive, name)
 }

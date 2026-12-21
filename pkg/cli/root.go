@@ -2,8 +2,8 @@ package cli
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 
@@ -22,8 +21,8 @@ import (
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
 	"github.com/spf13/cobra"
+	"go.yaml.in/yaml/v4"
 	"golang.org/x/term"
-	"sigs.k8s.io/yaml"
 )
 
 const dependencyHelp = "Leverages sh.holon.requires in the publisher-provided metadata field (https://modelcontextprotocol.io/registry/faq#can-i-add-custom-metadata-when-publishing) to resolve dependencies, or the -s list for explicit dependencies.\n\n" +
@@ -51,11 +50,13 @@ const generateExamples = `  # Generate for the current project
   holon types generate --contract ../orders
   holon types generate --contract ../orders -o ../orders/holon-contract.json`
 
-var listItem = regexp.MustCompile(`^(\s*)- `)
-
 type projectApp struct {
-	Name string `json:"name"`
-	Path string `json:"path"`
+	Name string `yaml:"name"`
+	Path string `yaml:"path"`
+}
+
+type projectFile struct {
+	Apps []projectApp `yaml:"apps"`
 }
 
 func ProjectFile(dir string) string {
@@ -96,9 +97,7 @@ func selectConsumers(cmd *cobra.Command, servers []string, resolve bool) ([]type
 	if err != nil {
 		return nil, err
 	}
-	var project struct {
-		Apps []projectApp `json:"apps"`
-	}
+	var project projectFile
 	if err := yaml.Unmarshal(data, &project); err != nil {
 		return nil, fmt.Errorf("%s: %w", file, err)
 	}
@@ -271,17 +270,17 @@ func newTypes() *cobra.Command {
 				if err == nil {
 					document, err = typegen.ResolveDocument(cmd.Context(), source, typegen.Options{Stderr: cmd.ErrOrStderr()})
 				}
-				var data []byte
+				var buf bytes.Buffer
 				if err == nil {
-					data, err = json.MarshalIndent(document.Metadata, "", "  ")
+					err = writeJSON(&buf, document.Metadata)
 				}
 				if err != nil {
 					return err
 				}
 				if output != "" {
-					return os.WriteFile(output, append(data, '\n'), 0o644)
+					return os.WriteFile(output, buf.Bytes(), 0o644)
 				}
-				_, err = cmd.OutOrStdout().Write(append(data, '\n'))
+				_, err = cmd.OutOrStdout().Write(buf.Bytes())
 				return err
 			}
 			if output != "" {
@@ -385,24 +384,15 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 			return fmt.Errorf("a %s app needs %s; install it and run holon init again", language, tool)
 		}
 	}
-	project := scaffold.Project{Dir: dir, Language: language, Name: name}
+	project := scaffold.Project{Dir: dir, Language: language, Name: name, CLIVersion: cmd.Root().Version}
 	if err := project.Check(); err != nil {
 		return err
 	}
-	working, err := os.Getwd()
-	if err != nil {
-		return err
-	}
 	manifestPath, appPath := cmp.Or(ProjectFile(dir), filepath.Join(dir, "holon.yaml")), "."
-	if relative, err := filepath.Rel(working, dir); err == nil && filepath.IsLocal(relative) {
-		if file := ProjectFile(working); file != "" {
-			manifestPath, appPath = file, filepath.ToSlash(relative)
-		}
+	if relative, file := scaffold.Relative(dir), ProjectFile("."); relative != dir && file != "" {
+		manifestPath, appPath = file, filepath.ToSlash(relative)
 	}
 	data, err := addApp(manifestPath, app, appPath)
-	if err == nil {
-		project.Versions, err = scaffold.Resolve(cmd.Context(), language, cmd.Root().Version)
-	}
 	var created, changed, notes []string
 	if err == nil {
 		created, changed, notes, err = project.Write()
@@ -468,52 +458,38 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 }
 
 func addApp(file, app, path string) ([]byte, error) {
-	entry := func(prefix string) string {
-		return fmt.Sprintf("%[1]s- name: %[2]s\n%[1]s  path: %[3]q\n", prefix, app, path)
-	}
+	item := projectApp{Name: app, Path: path}
 	data, err := os.ReadFile(file)
 	if errors.Is(err, fs.ErrNotExist) {
-		return []byte("apps:\n" + entry("  ")), nil
+		return yaml.Dump(projectFile{Apps: []projectApp{item}}, yaml.WithIndent(2), yaml.WithCompactSeqIndent(false))
 	}
 	if err != nil {
 		return nil, err
 	}
-	before, err := appNames(data)
+	var doc, extra yaml.Node
+	var project projectFile
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	if err = dec.Decode(&doc); errors.Is(err, io.EOF) {
+		err = nil
+	} else if err == nil {
+		err = doc.Decode(&project)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", file, err)
 	}
-	if slices.Contains(before, app) {
+	if slices.ContainsFunc(project.Apps, func(a projectApp) bool { return a.Name == app }) {
 		return nil, fmt.Errorf("%s already has an app named %s", file, app)
 	}
-	failed := fmt.Errorf("could not add %s to the apps list in %s; add it there:\n%s", app, file, entry("  "))
-	text := strings.TrimRight(string(data), "\n")
-	lines := strings.Split(text, "\n")
-	start := slices.IndexFunc(lines, func(line string) bool { return strings.TrimRight(line, " ") == "apps:" })
-	if start < 0 {
-		return nil, failed
-	}
-	prefix := "  "
-	for _, line := range lines[start+1:] {
-		if match := listItem.FindStringSubmatch(line); match != nil {
-			prefix = match[1]
-			break
+	if err := dec.Decode(&extra); errors.Is(err, io.EOF) && len(doc.Content) == 1 && doc.Content[0].Kind == yaml.MappingNode {
+		entries := doc.Content[0].Content
+		for i := 0; i+1 < len(entries); i += 2 {
+			if entries[i].Value == "apps" && entries[i+1].Kind == yaml.SequenceNode {
+				var node yaml.Node
+				_ = node.Encode(item)
+				entries[i+1].Content = append(entries[i+1].Content, &node)
+				return yaml.Dump(&doc, yaml.WithIndent(2), yaml.WithCompactSeqIndent(false))
+			}
 		}
 	}
-	updated := []byte(text + "\n" + entry(prefix))
-	if after, err := appNames(updated); err != nil || !slices.Equal(after, append(before, app)) {
-		return nil, failed
-	}
-	return updated, nil
-}
-
-func appNames(data []byte) ([]string, error) {
-	var project struct{ Apps []projectApp }
-	if err := yaml.Unmarshal(data, &project); err != nil {
-		return nil, err
-	}
-	names := make([]string, len(project.Apps))
-	for i, app := range project.Apps {
-		names[i] = app.Name
-	}
-	return names, nil
+	return nil, fmt.Errorf("could not add %s to the apps list in %s; add it there:\n  - name: %s\n    path: %q\n", app, file, app, path)
 }

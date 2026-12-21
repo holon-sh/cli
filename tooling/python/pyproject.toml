@@ -10,4 +10,4 @@ dependencies = ["mcp>=2.3,<3"]
 dev = ["holon-sh==0.0.1.dev47", "mypy==2.4.0", "pytest==9.1.1", "ruff==0.16.8"]
 
 [tool.mypy]
-files = ["extract.py", "runner.py"]
+files = ["extract.py"]

@@ -19,7 +19,6 @@ import (
 
 	"github.com/holon-sh/cli/internal/clientutil"
 	wire "github.com/holon-sh/protocol"
-	"k8s.io/utils/ptr"
 )
 
 const (
@@ -110,10 +109,8 @@ type DescriptorInput struct {
 }
 
 func (d *Descriptor) StreamableRemote() string {
-	for _, remote := range d.Remotes {
-		if remote.Type == "streamable-http" {
-			return remote.URL
-		}
+	if i := slices.IndexFunc(d.Remotes, func(r Transport) bool { return r.Type == "streamable-http" }); i >= 0 {
+		return d.Remotes[i].URL
 	}
 	return ""
 }
@@ -128,15 +125,10 @@ func (d *Descriptor) Declare(runtime *wire.BuildRuntime) {
 	}
 }
 
-func ParseDescriptor(data []byte) (*Descriptor, error) {
-	return parseDescriptor(data, func(b []byte, t any) error { return jsonv2.Unmarshal(b, t) })
-}
+func ParseDescriptor(data []byte) (*Descriptor, error)      { return parseDescriptor(data, false) }
+func ParseLocalDescriptor(data []byte) (*Descriptor, error) { return parseDescriptor(data, true) }
 
-func ParseLocalDescriptor(data []byte) (*Descriptor, error) {
-	return parseDescriptor(data, wire.DecodeJSONStrict)
-}
-
-func parseDescriptor(data []byte, decode func([]byte, any) error) (*Descriptor, error) {
+func parseDescriptor(data []byte, strict bool) (*Descriptor, error) {
 	var raw struct {
 		Descriptor
 		Meta struct {
@@ -153,7 +145,7 @@ func parseDescriptor(data []byte, decode func([]byte, any) error) (*Descriptor, 
 		return d, err
 	}
 	if ext := raw.Meta.Publisher.Holon; ext != nil {
-		if err := decode(ext, &d.HolonMetadata); err != nil {
+		if err := jsonv2.Unmarshal(ext, &d.HolonMetadata, jsonv2.RejectUnknownMembers(strict)); err != nil {
 			return d, fmt.Errorf("sh.holon metadata: %w", err)
 		}
 		if d.Reach != "" && d.Reach != wire.ReachPerson {
@@ -233,37 +225,23 @@ func BuildRecord(app wire.App, d *Descriptor) wire.BuildRecord {
 	return record
 }
 
-func validEnvironmentName(name string) error {
-	if !wire.ValidEnvName(name) {
-		return fmt.Errorf("invalid environment name %q", name)
-	}
-	return nil
-}
-
-func mergeInput(env map[string]wire.Input, name string, input wire.Input) error {
-	if err := validEnvironmentName(name); err != nil {
-		return err
-	}
-	if err := input.Validate(); err != nil {
-		return err
-	}
-	if prior, exists := env[name]; exists {
-		required := prior.IsRequired || input.IsRequired
-		prior.IsRequired, input.IsRequired = false, false
-		if !reflect.DeepEqual(prior, input) {
-			return fmt.Errorf("input %s conflicts with environment input", name)
-		}
-		input.IsRequired = required
-	}
-	env[name] = input
-	return nil
-}
-
 func MergeInputs(env, inputs map[string]wire.Input) error {
 	for name, input := range inputs {
-		if err := mergeInput(env, name, input); err != nil {
+		if !wire.ValidEnvName(name) {
+			return fmt.Errorf("invalid environment name %q", name)
+		}
+		if err := input.Validate(); err != nil {
 			return err
 		}
+		if prior, exists := env[name]; exists {
+			required := prior.IsRequired || input.IsRequired
+			prior.IsRequired, input.IsRequired = false, false
+			if !reflect.DeepEqual(prior, input) {
+				return fmt.Errorf("input %s conflicts with environment input", name)
+			}
+			input.IsRequired = required
+		}
+		env[name] = input
 	}
 	return nil
 }
@@ -313,8 +291,10 @@ func (p Package) Port() (int, error) {
 	raw, _ := wire.Expand(p.Transport.URL, func(name string) (string, bool) {
 		for _, spec := range slices.Concat(p.Environment, p.PackageArguments) {
 			if spec.Name == name || spec.ValueHint == name {
-				v := cmp.Or(spec.Value, spec.Default)
-				return ptr.Deref(v, ""), v != nil
+				if v := cmp.Or(spec.Value, spec.Default); v != nil {
+					return *v, true
+				}
+				return "", false
 			}
 		}
 		return "", false
@@ -330,19 +310,20 @@ func (p Package) Port() (int, error) {
 func (p Package) App() (wire.App, error) {
 	env, templates, specs := map[string]wire.Input{}, map[string]string{}, slices.Clone(p.Environment)
 	for _, spec := range p.RuntimeArguments {
-		name, value, assigns := strings.Cut(ptr.Deref(spec.Value, ""), "=")
-		if (spec.Name == "-e" || spec.Name == "--env") && assigns && !slices.Contains([]string{"npm", "pypi"}, p.RegistryType) {
-			specs = append(specs, DescriptorInput{InputFields: InputFields{Value: &value, IsRequired: spec.IsRequired}, Name: name, Variables: spec.Variables})
+		if spec.Value != nil && (spec.Name == "-e" || spec.Name == "--env") && !slices.Contains([]string{"npm", "pypi"}, p.RegistryType) {
+			if name, value, assigns := strings.Cut(*spec.Value, "="); assigns {
+				specs = append(specs, DescriptorInput{InputFields: InputFields{Value: &value, IsRequired: spec.IsRequired}, Name: name, Variables: spec.Variables})
+			}
 		}
 	}
 	for _, spec := range specs {
 		input, variables, err := spec.Parse()
 		if err == nil && variables == nil {
-			err = mergeInput(env, spec.Name, input)
+			err = MergeInputs(env, map[string]wire.Input{spec.Name: input})
 		} else if err == nil {
 			templates[spec.Name] = *input.Value
-			if err = MergeInputs(env, variables); err == nil {
-				err = validEnvironmentName(spec.Name)
+			if err = MergeInputs(env, variables); err == nil && !wire.ValidEnvName(spec.Name) {
+				err = fmt.Errorf("invalid environment name %q", spec.Name)
 			}
 		}
 		if err != nil {
@@ -372,8 +353,10 @@ func (p Package) App() (wire.App, error) {
 		default:
 			return wire.App{}, errors.New("package argument type must be named or positional")
 		}
-		separate, value := spec.Type == "named" && !strings.HasPrefix(spec.Name, "--"), ptr.Deref(input.Value, "")
-		if input.Value == nil {
+		separate, value := spec.Type == "named" && !strings.HasPrefix(spec.Name, "--"), ""
+		if input.Value != nil {
+			value = *input.Value
+		} else {
 			key := strings.Trim(nonAlphanumeric.ReplaceAllString(strings.ToUpper(camelBoundary.ReplaceAllString(id, "${1}_${2}")), "_"), "_")
 			if _, exists := env[key]; exists || !wire.ValidEnvName(key) {
 				return wire.App{}, fmt.Errorf("argument %s must convert to a unique environment name, not %q", id, key)
