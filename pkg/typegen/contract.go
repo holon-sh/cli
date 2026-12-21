@@ -801,17 +801,18 @@ func egressItemValid(root, node any, depth int) bool {
 			return false
 		}
 		for name := range shape.required {
-			if name != "host" && name != "ports" || shape.forbidden(name) {
+			if name != "host" && name != "ports" {
 				return false
 			}
 		}
-		if shape.forbidden("host") || len(shape.props) != 0 && len(shape.props["host"]) == 0 && len(shape.props["ports"]) == 0 {
+		if shape.forbidden("host") || shape.forbidden("ports") || shape.minProps > 2 ||
+			len(shape.props) != 0 && len(shape.props["host"]) == 0 && len(shape.props["ports"]) == 0 {
 			return false
 		}
 		if hostNodes := shape.propNodes("host"); len(hostNodes) != 0 && !nodesAllowType(root, hostNodes, schemaString) {
 			return false
 		}
-		if portsNodes := shape.propNodes("ports"); len(portsNodes) != 0 && !shape.forbidden("ports") {
+		if portsNodes := shape.propNodes("ports"); len(portsNodes) != 0 {
 			if !arrayNodesValid(root, portsNodes, 1, -1, d+1, func(item any, _ int) bool {
 				return nodesAllowType(root, []any{item}, schemaInteger)
 			}) {
