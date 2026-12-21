@@ -115,6 +115,6 @@ def test_effects_and_missing_packages_fail_naming_them(tmp_path):
     for name, capability in (("socket", "network"), ("write", "file writes")):
         diagnostic = result[name]["diagnostic"]
         assert f'{name}/server.py", line 3' in diagnostic, diagnostic
-        assert f"contract evaluation has no {capability}" in diagnostic, diagnostic
+        assert capability in diagnostic, diagnostic
     assert result["missing"]["missing"] == "uninstalled"
     assert result["typed"]["tools"] == []

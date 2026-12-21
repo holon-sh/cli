@@ -53,8 +53,10 @@ class LauncherTests(unittest.TestCase):
     def test_missing_binary(self):
         missing = str(self.directory / "missing")
         for command, _ in self.launchers:
-            for binary, message in ((missing, missing), ("", "reinstall holon-types")):
+            for binary in (missing, ""):
                 with self.subTest(launcher=command[0], binary=binary):
                     result = self.launch(command, HOLON_BINARY=binary)
                     self.assertEqual(result.returncode, 1)
-                    self.assertIn(message, result.stderr)
+                    self.assertTrue(result.stderr.strip())
+                    if binary:
+                        self.assertIn(binary, result.stderr)

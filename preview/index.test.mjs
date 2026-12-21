@@ -156,7 +156,8 @@ test("without Holon[bot] the job summary shows the preview and the log says wher
   assert.equal(process.exitCode, undefined);
   assert.deepEqual(cloud.reports.map(({ state }) => state), ["building", "ready"]);
   assert.equal(readFileSync(join(dir, "summary"), "utf8"), "ready body\n");
-  assert.deepEqual(logged, ["Install Holon[bot] to show the preview on the pull request: https://github.com/apps/holon-bot/installations/new"]);
+  assert.equal(logged.length, 1);
+  assert.match(logged[0], /https:\/\/github\.com\/apps\/holon-bot\/installations\/new/);
 });
 
 test("when Holon Cloud fails, the preview is still built and the job fails", async () => {

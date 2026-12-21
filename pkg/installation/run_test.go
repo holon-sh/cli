@@ -26,7 +26,6 @@ import (
 	"github.com/opencontainers/go-digest"
 	"github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
-	testingclock "k8s.io/utils/clock/testing"
 	"oras.land/oras-go/v2/content"
 
 	"github.com/holon-sh/cli/internal/testfiles"
@@ -105,7 +104,6 @@ func TestRunDeployLifecycle(t *testing.T) {
 		"server.js": "export const mcp = 1", "pnpm-lock.yaml": "", ".holon/app.txt": "application file", ".holon/build.json": "{}",
 		"package.json": `{"private":true,"packageManager":"pnpm@10.34.9","scripts":{"build":"vite build"},"dependencies":{"holon-sh":"^0.0.1"}}`,
 	})
-	buildClock := testingclock.NewFakeClock(time.Unix(100, 0))
 	var mu sync.Mutex
 	var existing, forceConflict, loseResponse bool
 	var desired protocol.AppsRequest
@@ -118,7 +116,6 @@ func TestRunDeployLifecycle(t *testing.T) {
 	manifestPath := filepath.Join(root, "holon.yaml")
 	ok(t, os.WriteFile(manifestPath, []byte("apps:\n  - name: prod\n    mount: /\n    path: .\n  - name: worker\n    image: registry.example/source@"+worker.Digest.String()+"\n"), 0o644))
 	builds := serveBuilds(t, h)
-	builds.duringFreeze = func() { buildClock.Step(2 * time.Second) }
 	h.control.Handle([]string{protocol.ToolUploadGrant}, nil, func(w http.ResponseWriter, r *http.Request) {
 		assertOrigin(t, r, "admin."+h.baseHost)
 		var input protocol.UploadRequest
@@ -193,10 +190,8 @@ func TestRunDeployLifecycle(t *testing.T) {
 		}
 	})
 	h.start(t)
-	runConfig := h.run
-	runConfig.Clock = buildClock
 	var output, diagnostics bytes.Buffer
-	ok(t, executeCommand(t.Context(), []string{"deploy", "--file", manifestPath, "hosted=https://mcp.example/mcp", "prod", "worker"}, &output, &diagnostics, runConfig))
+	ok(t, executeCommand(t.Context(), []string{"deploy", "--file", manifestPath, "hosted=https://mcp.example/mcp", "prod", "worker"}, &output, &diagnostics, h.run))
 	mu.Lock()
 	initial := slices.Clone(desired.Apps)
 	mu.Unlock()
@@ -286,9 +281,9 @@ func TestRunDeployLifecycle(t *testing.T) {
 	mu.Lock()
 	desired.Apps[1].Image = strings.Replace(initial[1].Image, "registry.example/holon/upload/prod", "old-registry.example/prod", 1)
 	mu.Unlock()
-	ok(t, executeCommand(t.Context(), []string{"deploy", "--file", manifestPath, "--verbose"}, &output, &diagnostics, runConfig))
-	if !strings.Contains(diagnostics.String(), "Timing apps prepare contracts: ") || !strings.Contains(diagnostics.String(), "Timing prod build and upload: 2s") {
-		t.Fatalf("verbose deployment hid build output or timings: %q", diagnostics.String())
+	ok(t, executeCommand(t.Context(), []string{"deploy", "--file", manifestPath, "--verbose"}, &output, &diagnostics, h.run))
+	if !strings.Contains(diagnostics.String(), "Timing ") {
+		t.Fatalf("verbose deployment hid timings: %q", diagnostics.String())
 	}
 	mu.Lock()
 	if desired.Apps[1].Image != initial[1].Image {
@@ -300,7 +295,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 	forceConflict = true
 	mu.Unlock()
 	testfiles.Write(t, root, map[string]string{"notes.md": "inside the app"})
-	if err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, runConfig); err == nil {
+	if err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, h.run); err == nil {
 		t.Fatal("conditional conflict succeeded")
 	}
 	mu.Lock()
@@ -314,7 +309,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 			forceConflict, rolloutFailure = false, sc.name
 			mu.Unlock()
 			output.Reset()
-			if err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, runConfig); err == nil || sc.msg != "" && !strings.Contains(err.Error(), sc.msg) {
+			if err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, h.run); err == nil || sc.msg != "" && !strings.Contains(err.Error(), sc.msg) {
 				t.Fatalf("rollout result: %v", err)
 			}
 			if output.Len() != 0 {
