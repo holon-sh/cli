@@ -683,74 +683,115 @@ func envNodeValid(root, node any, depth int) bool {
 }
 
 func validateBindingEgress(root any, nodes []any) bool {
-	if !nodesAllowType(root, nodes, schemaArray) {
+	return arrayNodesValid(root, nodes, 0, -1, 0, func(item any, d int) bool {
+		return egressItemValid(root, item, d)
+	})
+}
+
+func arrayNodesValid(root any, nodes []any, minItems, maxItems, depth int, itemValid func(any, int) bool) bool {
+	if depth > 8 || !nodesAllowType(root, nodes, schemaArray) {
 		return false
 	}
+	type tail struct {
+		from   int
+		schema any
+	}
+	type union struct {
+		branches []any
+		depth    int
+	}
+	effMin, effMax := minItems, maxItems
+	capMax := func(n int) {
+		if effMax < 0 || n < effMax {
+			effMax = n
+		}
+	}
+	var prefixes [][]any
+	var tails []tail
+	var unions []union
 	for _, node := range nodes {
-		if !egressNodeValid(root, node, 0) {
+		if b, ok := node.(bool); ok {
+			if !b {
+				return false
+			}
+			continue
+		}
+		if !walkSchema(root, node, depth, func(cur map[string]any, d int) bool {
+			prefix, _ := cur["prefixItems"].([]any)
+			if len(prefix) > 0 {
+				prefixes = append(prefixes, prefix)
+			}
+			if items, has := cur["items"]; has {
+				switch items := items.(type) {
+				case bool:
+					if !items {
+						capMax(len(prefix))
+					}
+				case []any:
+					prefixes = append(prefixes, items)
+					if addl, has := cur["additionalItems"]; has {
+						if b, isBool := addl.(bool); isBool {
+							if !b {
+								capMax(len(items))
+							}
+						} else {
+							tails = append(tails, tail{from: len(items), schema: addl})
+						}
+					}
+				default:
+					tails = append(tails, tail{from: len(prefix), schema: items})
+				}
+			}
+			if n, ok := cur["minItems"].(float64); ok && n > 0 {
+				if m := int(math.Ceil(n)); m > effMin {
+					effMin = m
+				}
+			}
+			if n, ok := cur["maxItems"].(float64); ok {
+				if n < 0 {
+					return false
+				}
+				capMax(int(math.Floor(n)))
+			}
+			for _, kw := range []string{"anyOf", "oneOf"} {
+				if branches, ok := cur[kw].([]any); ok && len(branches) > 0 {
+					unions = append(unions, union{branches: branches, depth: d})
+				}
+			}
+			return true
+		}) {
+			return false
+		}
+	}
+	if effMax >= 0 && effMin > effMax {
+		return false
+	}
+	for _, p := range prefixes {
+		limit := len(p)
+		if effMax >= 0 && effMax < limit {
+			limit = effMax
+		}
+		for i := range limit {
+			if !itemValid(p[i], depth+1) {
+				return false
+			}
+		}
+	}
+	for _, t := range tails {
+		if effMax < 0 || t.from < effMax {
+			if !itemValid(t.schema, depth+1) {
+				return false
+			}
+		}
+	}
+	for _, u := range unions {
+		if !slices.ContainsFunc(u.branches, func(branch any) bool {
+			return arrayNodesValid(root, []any{branch}, effMin, effMax, u.depth+1, itemValid)
+		}) {
 			return false
 		}
 	}
 	return true
-}
-
-func egressNodeValid(root, node any, depth int) bool {
-	return nodeMatchesType(root, node, schemaArray, depth, func(obj map[string]any, d int) bool {
-		itemNodes, ok := collectArrayItems(root, obj, d)
-		if !ok {
-			return false
-		}
-		for _, item := range itemNodes {
-			if !egressItemValid(root, item, d+1) {
-				return false
-			}
-		}
-		return true
-	})
-}
-
-func collectArrayItems(root any, obj map[string]any, depth int) ([]any, bool) {
-	var itemNodes []any
-	var minItems float64
-	hasMax, maxItems := false, 0.0
-	capMax := func(n float64) {
-		if !hasMax || n < maxItems {
-			hasMax, maxItems = true, n
-		}
-	}
-	ok := walkSchema(root, obj, depth, func(cur map[string]any, _ int) bool {
-		prefix, _ := cur["prefixItems"].([]any)
-		if items, has := cur["items"]; has {
-			switch items := items.(type) {
-			case bool:
-				if !items {
-					if len(prefix) == 0 {
-						return false
-					}
-					capMax(float64(len(prefix)))
-				}
-			case []any:
-				itemNodes = append(itemNodes, items...)
-				if addl, ok := cur["additionalItems"].(bool); ok && !addl {
-					if len(items) == 0 {
-						return false
-					}
-					capMax(float64(len(items)))
-				}
-			default:
-				itemNodes = append(itemNodes, items)
-			}
-		}
-		itemNodes = append(itemNodes, prefix...)
-		if n, ok := cur["minItems"].(float64); ok && n > minItems {
-			minItems = n
-		}
-		if n, ok := cur["maxItems"].(float64); ok {
-			capMax(n)
-		}
-		return true
-	})
-	return itemNodes, ok && (!hasMax || minItems <= maxItems)
 }
 
 func egressItemValid(root, node any, depth int) bool {
@@ -771,27 +812,9 @@ func egressItemValid(root, node any, depth int) bool {
 			return false
 		}
 		if portsNodes := shape.propNodes("ports"); len(portsNodes) != 0 && !shape.forbidden("ports") {
-			if !nodesAllowType(root, portsNodes, schemaArray) {
-				return false
-			}
-			for _, pn := range portsNodes {
-				if !portsArrayValid(root, pn, d+1) {
-					return false
-				}
-			}
-		}
-		return true
-	})
-}
-
-func portsArrayValid(root, node any, depth int) bool {
-	return nodeMatchesType(root, node, schemaArray, depth, func(obj map[string]any, d int) bool {
-		itemNodes, ok := collectArrayItems(root, obj, d)
-		if !ok {
-			return false
-		}
-		for _, item := range itemNodes {
-			if !nodesAllowType(root, []any{item}, schemaInteger) {
+			if !arrayNodesValid(root, portsNodes, 1, -1, d+1, func(item any, _ int) bool {
+				return nodesAllowType(root, []any{item}, schemaInteger)
+			}) {
 				return false
 			}
 		}
