@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -486,33 +487,65 @@ func validateBindingString(root any, nodes []any, minMaxLen float64) bool {
 	return isString
 }
 
-type addlSchema struct {
+type patternProp struct {
+	re     *regexp.Regexp
 	schema any
-	own    map[string]any
+}
+
+type objectBranch struct {
+	own      map[string]any
+	patterns []patternProp
+	closed   bool
+	addl     any
+}
+
+func (b objectBranch) matches(name string) bool {
+	if _, ok := b.own[name]; ok {
+		return true
+	}
+	return slices.ContainsFunc(b.patterns, func(p patternProp) bool { return p.re.MatchString(name) })
 }
 
 type objectShape struct {
-	props          map[string][]any
-	required       map[string]bool
-	closedBranches []map[string]any
-	addlSchemas    []addlSchema
-	minProps       float64
+	props     map[string][]any
+	required  map[string]bool
+	branches  []objectBranch
+	patterns  []patternProp
+	minProps  float64
+	hasMax    bool
+	maxProps  float64
+	forbidAll bool
 }
 
 func (s *objectShape) forbidden(prop string) bool {
-	for _, own := range s.closedBranches {
-		if _, ok := own[prop]; !ok {
+	if s.forbidAll || s.hasMax && s.maxProps < 1 {
+		return true
+	}
+	for _, b := range s.branches {
+		if b.closed && !b.matches(prop) {
 			return true
 		}
 	}
 	return false
 }
 
+func (s *objectShape) declared(prop string) bool {
+	if len(s.props[prop]) != 0 {
+		return true
+	}
+	return slices.ContainsFunc(s.patterns, func(p patternProp) bool { return p.re.MatchString(prop) })
+}
+
 func (s *objectShape) propNodes(prop string) []any {
 	nodes := slices.Clone(s.props[prop])
-	for _, addl := range s.addlSchemas {
-		if _, ok := addl.own[prop]; !ok {
-			nodes = append(nodes, addl.schema)
+	for _, p := range s.patterns {
+		if p.re.MatchString(prop) {
+			nodes = append(nodes, p.schema)
+		}
+	}
+	for _, b := range s.branches {
+		if b.addl != nil && !b.matches(prop) {
+			nodes = append(nodes, b.addl)
 		}
 	}
 	return nodes
@@ -526,6 +559,22 @@ func collectObject(root any, nodes []any, depth int) (*objectShape, bool) {
 			for name, schema := range own {
 				s.props[name] = append(s.props[name], schema)
 			}
+			var patterns []patternProp
+			if raw, has := obj["patternProperties"]; has {
+				m, ok := raw.(map[string]any)
+				if !ok {
+					return false
+				}
+				for pat, schema := range m {
+					re, err := regexp.Compile(pat)
+					if err != nil {
+						return false
+					}
+					p := patternProp{re: re, schema: schema}
+					patterns = append(patterns, p)
+					s.patterns = append(s.patterns, p)
+				}
+			}
 			if reqs, ok := obj["required"].([]any); ok {
 				for _, item := range reqs {
 					if name, ok := item.(string); ok {
@@ -537,16 +586,27 @@ func collectObject(root any, nodes []any, depth int) (*objectShape, bool) {
 				switch ap := ap.(type) {
 				case bool:
 					if !ap {
-						s.closedBranches = append(s.closedBranches, own)
+						s.branches = append(s.branches, objectBranch{own: own, patterns: patterns, closed: true})
 					}
 				case map[string]any:
-					s.addlSchemas = append(s.addlSchemas, addlSchema{schema: ap, own: own})
+					s.branches = append(s.branches, objectBranch{own: own, patterns: patterns, addl: ap})
 				default:
 					return false
 				}
 			}
+			if pn, ok := obj["propertyNames"].(bool); ok && !pn {
+				s.forbidAll = true
+			}
 			if n, ok := obj["minProperties"].(float64); ok && n > s.minProps {
 				s.minProps = n
+			}
+			if n, ok := obj["maxProperties"].(float64); ok {
+				if n < 0 {
+					return false
+				}
+				if !s.hasMax || n < s.maxProps {
+					s.hasMax, s.maxProps = true, n
+				}
 			}
 			return true
 		}) {
@@ -585,17 +645,17 @@ func validateBindingOutput(raw json.RawMessage) error {
 	if egressAllowed {
 		avail++
 	}
-	if avail == 0 || shape.minProps > float64(avail) {
+	if avail == 0 || shape.minProps > float64(avail) || shape.hasMax && shape.minProps > shape.maxProps {
 		return errors.New("outputSchema must declare compatible env or egress properties")
 	}
-	hasEnv, hasEgress := len(shape.props["env"]) != 0 && envAllowed, len(shape.props["egress"]) != 0 && egressAllowed
-	if len(shape.props) != 0 {
+	hasEnv, hasEgress := shape.declared("env") && envAllowed, shape.declared("egress") && egressAllowed
+	if len(shape.props) != 0 || len(shape.patterns) != 0 {
 		if !hasEnv && !hasEgress ||
 			hasEnv && !validateBindingEnv(root, shape.propNodes("env")) ||
 			hasEgress && !validateBindingEgress(root, shape.propNodes("egress")) {
 			return errors.New("outputSchema must declare compatible env or egress properties")
 		}
-	} else if len(shape.addlSchemas) != 0 {
+	} else if slices.ContainsFunc(shape.branches, func(b objectBranch) bool { return b.addl != nil }) {
 		envOK := envAllowed && validateBindingEnv(root, shape.propNodes("env"))
 		egressOK := egressAllowed && validateBindingEgress(root, shape.propNodes("egress"))
 		if !envOK && !egressOK {
@@ -653,7 +713,7 @@ func nodeMatchesType(root, node any, want uint8, depth int, check func(map[strin
 func envNodeValid(root, node any, depth int) bool {
 	return nodeMatchesType(root, node, schemaObject, depth, func(obj map[string]any, d int) bool {
 		shape, ok := collectObject(root, []any{obj}, d)
-		if !ok {
+		if !ok || shape.hasMax && shape.minProps > shape.maxProps {
 			return false
 		}
 		for name := range shape.required {
@@ -673,12 +733,18 @@ func envNodeValid(root, node any, depth int) bool {
 				allowedProps++
 			}
 		}
-		for _, addl := range shape.addlSchemas {
-			if !nodesAllowType(root, []any{addl.schema}, schemaString) {
+		for _, p := range shape.patterns {
+			if !nodesAllowType(root, []any{p.schema}, schemaString) {
 				return false
 			}
 		}
-		return len(shape.closedBranches) == 0 || shape.minProps <= float64(allowedProps)
+		for _, b := range shape.branches {
+			if b.addl != nil && !nodesAllowType(root, []any{b.addl}, schemaString) {
+				return false
+			}
+		}
+		closedLiteralOnly := slices.ContainsFunc(shape.branches, func(b objectBranch) bool { return b.closed && len(b.patterns) == 0 })
+		return !closedLiteralOnly && !shape.forbidAll || shape.minProps <= float64(allowedProps)
 	})
 }
 
@@ -805,8 +871,8 @@ func egressItemValid(root, node any, depth int) bool {
 				return false
 			}
 		}
-		if shape.forbidden("host") || shape.forbidden("ports") || shape.minProps > 2 ||
-			len(shape.props) != 0 && len(shape.props["host"]) == 0 && len(shape.props["ports"]) == 0 {
+		if shape.forbidden("host") || shape.forbidden("ports") || shape.minProps > 2 || shape.hasMax && shape.maxProps < 2 ||
+			(len(shape.props) != 0 || len(shape.patterns) != 0) && !shape.declared("host") && !shape.declared("ports") {
 			return false
 		}
 		if hostNodes := shape.propNodes("host"); len(hostNodes) != 0 && !nodesAllowType(root, hostNodes, schemaString) {
