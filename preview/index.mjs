@@ -76,7 +76,8 @@ async function main() {
     return;
   }
   const paths = new Map(dev.pages?.map(({ name, url }) => [name, new URL(url).pathname]));
-  await update({ state: "ready", apps: [...apps].map(([name, { seconds }]) => ({ name, state: "ready", seconds, path: paths.get(name) })), origin: new URL(dev.endpoints[0].url).origin, expires: dev.expiresAt });
+  for (const [name, app] of apps) app.path = paths.get(name);
+  await update({ state: "ready", origin: new URL(dev.endpoints[0].url).origin, expires: dev.expiresAt });
 }
 
 await main().catch(fail);

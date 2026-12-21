@@ -36,30 +36,23 @@ type Finding struct {
 	Message string `json:"message"`
 }
 
-func Check(tools []json.RawMessage) ([]Finding, error) {
-	var findings []Finding
-	return findings, run("check", tools, &findings)
-}
+func Check(tools []json.RawMessage) ([]Finding, error)      { return run[[]Finding]("check", tools) }
+func Generate(r GenerateRequest) (map[string]string, error) { return run[map[string]string]("generate", r) }
 
-func Generate(request GenerateRequest) (map[string]string, error) {
-	var generated map[string]string
-	return generated, run("generate", request, &generated)
-}
-
-func run(function string, argument, answer any) error {
+func run[T any](function string, argument any) (answer T, err error) {
 	request, err := jsonv2.Marshal(map[string]any{function: argument}, json.DefaultOptionsV1(), jsonv2.FormatNilSliceAsNull(false))
 	if err != nil {
-		return err
+		return answer, err
 	}
 	outcome := C.flong_run((*C.char)(unsafe.Pointer(unsafe.SliceData(request))), C.size_t(len(request)))
 	defer C.flong_free(outcome)
 	text := unsafe.Slice((*byte)(unsafe.Pointer(outcome.text)), outcome.length)
 	switch outcome.status {
 	case C.FLONG_REFUSED:
-		return errors.New(string(text))
+		return answer, errors.New(string(text))
 	case C.FLONG_ANSWERED:
-		return json.Unmarshal(text, answer)
+		return answer, json.Unmarshal(text, &answer)
 	default:
-		return fmt.Errorf("flong: %s", text)
+		return answer, fmt.Errorf("flong: %s", text)
 	}
 }

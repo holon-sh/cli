@@ -4,17 +4,19 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSy
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { unzipSync } from "fflate";
 
+const writeFiles = (root, entries) => {
+  for (const [name, data] of Object.entries(entries)) {
+    mkdirSync(dirname(join(root, name)), { recursive: true });
+    writeFileSync(join(root, name), data);
+  }
+};
 // Exercise the archive embedded by the CLI, outside the development dependency tree.
 const tooling = realpathSync(mkdtempSync(join(tmpdir(), "holon-tooling-")));
 after(() => rmSync(tooling, { recursive: true, force: true }));
-for (const [name, bytes] of Object.entries(unzipSync(readFileSync(new URL("../../../pkg/tooling/cli-tooling-ts.zip", import.meta.url))))) {
-  mkdirSync(dirname(join(tooling, name)), { recursive: true });
-  writeFileSync(join(tooling, name), bytes);
-}
-const check = (cwd, entry) => execFileSync(process.execPath, [join(tooling, "check.mjs"), "check", entry], { cwd, encoding: "utf8", stdio: "pipe" });
+writeFiles(tooling, unzipSync(readFileSync(new URL("../../../pkg/tooling/cli-tooling-ts.zip", import.meta.url))));
 const extract = (path, entry, { clients = {}, env = process.env } = {}) => {
   const { status, stdout, stderr } = spawnSync(process.execPath, ["--experimental-vm-modules", "--no-warnings", join(tooling, "runner.mjs"), path, entry, "{}", JSON.stringify(clients), "tools/list"], { encoding: "utf8", env });
   assert.ok([0, 2, 3].includes(status), stderr);
@@ -25,19 +27,10 @@ const extract = (path, entry, { clients = {}, env = process.env } = {}) => {
 const mcpServer = (name, imports, body, opts = "") =>
   `import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";\n${imports}\nexport default createMcpHandler(() => {\n  const server = new McpServer({ name: "${name}", version: "1" });\n  ${body}\n  return server;\n}${opts});`;
 
-// compiler is the files of a compiler package that exposes bin.tsc without a JavaScript API, as TypeScript 7 does.
-const compiler = {
-  "node_modules/typescript/package.json": JSON.stringify({ bin: { tsc: "compiler.cjs" }, exports: { "./package.json": "./package.json" } }),
-  "node_modules/typescript/compiler.cjs": `require(${JSON.stringify(fileURLToPath(new URL("../node_modules/typescript/bin/tsc", import.meta.url)))});`,
-};
-
 function application(t, files) {
   const app = realpathSync(mkdtempSync(join(tmpdir(), "holon-app-")));
   t.after(() => rmSync(app, { recursive: true, force: true }));
-  for (const [name, source] of Object.entries(files)) {
-    mkdirSync(dirname(join(app, name)), { recursive: true });
-    writeFileSync(join(app, name), source);
-  }
+  writeFiles(app, files);
   return app;
 }
 
@@ -103,20 +96,9 @@ test("module-scope effects fail with the capability, file and line", t => {
     "package.json": '{"type":"module"}',
     "fetch.ts": 'const response: unknown = null;\nawait fetch("https://example.com/schema.json");\nexport default response;\n',
     "fs.ts": 'import { readFileSync } from "node:fs";\nexport default readFileSync("schema.json", "utf8");\n',
+    "process.ts": 'export default (process as any).getBuiltinModule("node:fs");\n',
   });
   assert.match(extract(app, "fetch.ts").diagnostic, /no network[\s\S]*\/fetch\.ts:2:/);
   assert.match(extract(app, "fs.ts").diagnostic, /no filesystem[\s\S]*\/fs\.ts:2:/);
-});
-
-test("check uses the application's compiler CLI, finds a tsconfig as tsc does, and needs one unless it is named an entry", t => {
-  const app = application(t, { ...compiler, "package.json": '{"type":"module"}', "packages/api/package.json": '{"type":"module"}', "packages/api/check.ts": "export const total = 1;", "packages/api/wrong.ts": 'export const wrong: number = "wrong";' });
-  const project = join(app, "packages", "api"), reportsWrong = error => error.stdout.includes("wrong.ts");
-  const compilerOptions = { strict: true, target: "ES2023", module: "NodeNext", moduleResolution: "NodeNext", types: [] };
-  assert.throws(() => check(project, ""), error => error.stderr.includes("tsconfig.json"));
-  assert.throws(() => check(project, "wrong.ts"), reportsWrong);
-  writeFileSync(join(app, "tsconfig.json"), JSON.stringify({ compilerOptions }));
-  assert.throws(() => check(project, ""), reportsWrong);
-  // The application's file selection takes precedence over entry/discovery.
-  writeFileSync(join(app, "tsconfig.json"), JSON.stringify({ compilerOptions, files: ["packages/api/check.ts"] }));
-  check(project, "wrong.ts");
+  assert.match(extract(app, "process.ts").diagnostic, /getBuiltinModule is not a function/);
 });

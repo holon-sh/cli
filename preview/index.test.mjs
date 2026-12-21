@@ -69,13 +69,18 @@ globalThis.fetch = async (url, { headers, body } = {}) => {
   return Response.json({ result: { structuredContent: { delivery, body: `${preview.state} body` } } });
 };
 
-async function act({ state = "open", sha = "abc", fork = "acme/website", ref = "main", apps = "", event = "pull_request" } = {}) {
+async function act({ state = "open", sha = "abc", fork = "acme/website", ref = "main", apps = "", event = "pull_request", fail = false } = {}) {
   Object.assign(process.env, { GITHUB_ACTION_REF: ref, INPUT_APPS: apps });
   const pull = { number: 7, id: 123, state, head: { sha, repo: { full_name: fork } } };
   write("event.json", event === "pull_request" ? { repository: { name: "website" }, pull_request: pull } : { schedule: "0 6 * * *" });
   write("calls", "");
   process.exitCode = undefined;
-  await import(`./index.mjs?${imports++}`);
+  try {
+    await import(`./index.mjs?${imports++}`);
+    assert.equal(process.exitCode, fail ? 1 : undefined);
+  } finally {
+    process.exitCode = undefined;
+  }
   return readFileSync(join(dir, "calls"), "utf8").split("\n").filter(Boolean);
 }
 const dev = "--yes holon-types@latest dev --detach --json --session website-pr-7-123 --ttl 168h";
@@ -87,7 +92,6 @@ test("opened reports each app as it builds, then its page, the MCP endpoint and 
   cloud.delay = 100;
   assert.deepEqual(await act(), [dev]);
   await new Promise((resolve) => setTimeout(resolve, 3 * cloud.delay));
-  assert.equal(process.exitCode, undefined);
   assert.deepEqual(cloud.reports, [building(), building(...session.apps.map(({ name }) => ({ name, state: "building" }))), ready]);
 });
 
@@ -97,7 +101,6 @@ test("a ready preview reports only the apps this run built, and passes apps and 
   write("session.json", { ...session, apps: [...others, { name: "directory" }], pages });
   write("progress", ["directory building\n", "directory ready in 10.2 s\n"]);
   assert.deepEqual(await act({ apps: " directory  docs ", ref: "v0.0.1-dev.104" }), [dev.replace("latest dev", "0.0.1-dev.104 dev directory docs")]);
-  assert.equal(process.exitCode, undefined);
   assert.deepEqual(cloud.reports.at(-1).apps, [{ name: "directory", state: "ready", seconds: 10, path: "/directory/" }]);
 });
 
@@ -105,9 +108,7 @@ test("a failed push reports each app's state as it changes, a failed app's outpu
   const long = ["x".repeat(1500), "y".repeat(1500)];
   write("progress", ["website building\ndocs building\n", `docs failed: npm install: exit status 1\n  npm error 404\n  not found\nagent failed\n  ${long.join("\n  ")}\n`]);
   write("fail", "holon: an app did not start from its source\n");
-  await act({ sha: "def" });
-  assert.equal(process.exitCode, 1);
-  process.exitCode = undefined;
+  await act({ sha: "def", fail: true });
   const failed = [
     { name: "docs", state: "failed", reason: "npm install: exit status 1", output: "npm error 404\nnot found" },
     { name: "agent", state: "failed", output: long.join("\n").slice(-2000) },
@@ -118,9 +119,7 @@ test("a failed push reports each app's state as it changes, a failed app's outpu
   ]);
   const refusal = "holon: acme.holon.tools does not trust subject repo:acme/website:pull_request; connect it at https://holon.tools/cloud/?connect=acme.holon.tools";
   write("progress", "[]"); write("fail", `${refusal}\n`);
-  await act();
-  assert.equal(process.exitCode, 1);
-  process.exitCode = undefined;
+  await act({ fail: true });
   assert.deepEqual(cloud.reports.at(-1), { state: "failed", sha: "abc", kept: false, apps: [], error: refusal });
 });
 
@@ -135,7 +134,6 @@ test("a pull request Holon Cloud keeps, merged while its first preview was build
   cloud.reports = [];
   cloud.answer = ({ state }) => (state === "closed" ? "kept" : "posted");
   await act({ state: "closed" });
-  assert.equal(process.exitCode, undefined);
   assert.deepEqual(sessions(), { "website-pr-7-123": "deleting", "website-pr-7-123-merged": "2026-12-18T18:03:00.000Z" });
   assert.deepEqual(cloud.reports.at(-1), { ...ready, kept: true, expires: "2026-12-18T18:03:00.000Z" });
 });
@@ -148,12 +146,11 @@ test("stale events and forks build nothing", async () => {
   assert.deepEqual(await act({ state: "closed" }), []);
 });
 
-test("without Holon[bot] the job summary shows the preview and the log says where to install it", async () => {
+test("without Holon[bot] the job summary shows the preview and the log says where to install it", async (t) => {
   cloud.answer = () => "not_installed";
-  const logged = [], log = console.log;
-  console.log = (line) => logged.push(line);
-  try { assert.deepEqual(await act(), [dev]); } finally { console.log = log; }
-  assert.equal(process.exitCode, undefined);
+  const logged = [];
+  t.mock.method(console, "log", (line) => logged.push(line));
+  assert.deepEqual(await act(), [dev]);
   assert.deepEqual(cloud.reports.map(({ state }) => state), ["building", "ready"]);
   assert.equal(readFileSync(join(dir, "summary"), "utf8"), "ready body\n");
   assert.equal(logged.length, 1);
@@ -162,9 +159,7 @@ test("without Holon[bot] the job summary shows the preview and the log says wher
 
 test("when Holon Cloud fails, the preview is still built and the job fails", async () => {
   cloud.answer = () => "error";
-  assert.deepEqual(await act(), [dev]);
-  assert.equal(process.exitCode, 1);
-  process.exitCode = undefined;
+  assert.deepEqual(await act({ fail: true }), [dev]);
 });
 
 test("a scheduled run asks Holon Cloud to expire old previews", async () => {

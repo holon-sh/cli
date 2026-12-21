@@ -2,6 +2,7 @@ package typegen
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -15,7 +16,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -63,16 +63,10 @@ func ordersMetadata() *Metadata {
 	return &Metadata{Identity: Identity{Name: "example.com/orders", Version: "1.0.0"}, Schema: &Contract{Tools: []Tool{lookupTool}}}
 }
 
-func document(t *testing.T, m *Metadata) *Document {
-	t.Helper()
-	data := mustJSON(t, m)
-	return &Document{Metadata: m, Data: data, Digest: digest.FromBytes(data).String()}
-}
-
-func writeProvider(t *testing.T, root, name, source string) {
+func writeProvider(t *testing.T, root, name string) {
 	t.Helper()
 	testfiles.Write(t, root, map[string]string{
-		"server.py":   source,
+		"server.py":   pythonProvider,
 		"server.json": string(mustJSON(t, map[string]any{"name": "example.com/" + name, "version": "1.0.0", "description": name})),
 	})
 }
@@ -144,27 +138,38 @@ func imageTransport(t *testing.T, metadata *Metadata, auth, corrupt bool) http.R
 	index.SchemaVersion = 2
 	docs["1.0.0"] = docs[add(ocispec.MediaTypeImageIndex, index).Digest.String()]
 	return registryResponse(func(r *http.Request) (*http.Response, error) {
+		rec, cl := httptest.NewRecorder(), int64(-1)
 		if auth {
 			if user, password, ok := r.BasicAuth(); !ok || user != "user" || password != "secret" {
-				return &http.Response{StatusCode: http.StatusUnauthorized, Request: r,
-					Header: http.Header{"Www-Authenticate": {`Basic realm="images.example"`}, "Content-Type": {"application/json"}},
-					Body:   io.NopCloser(strings.NewReader(`{"errors":[{"code":"UNAUTHORIZED","message":"authentication required"}]}`))}, nil
+				rec.Header().Set("Www-Authenticate", `Basic realm="images.example"`)
+				rec.Header().Set("Content-Type", "application/json")
+				rec.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(rec, `{"errors":[{"code":"UNAUTHORIZED","message":"authentication required"}]}`)
+				goto done
 			}
 		}
 		if r.URL.Host != "images.example" || !strings.HasPrefix(r.URL.Path, "/v2/orders/") {
 			t.Errorf("image dependency requested a different registry: %s", r.URL)
 			return nil, fmt.Errorf("unexpected registry request: %s", r.URL)
 		}
-		d, found := docs[filepath.Base(r.URL.Path)]
-		if !found {
-			return nil, fmt.Errorf("unexpected OCI document: %s", r.URL)
+		{
+			d, found := docs[filepath.Base(r.URL.Path)]
+			if !found {
+				return nil, fmt.Errorf("unexpected OCI document: %s", r.URL)
+			}
+			body := d.data
+			if corrupt && strings.Contains(r.URL.Path, "/blobs/") {
+				body = bytes.Replace(body, []byte("lookup"), []byte("broken"), 1)
+			}
+			rec.Header().Set("Content-Type", d.descriptor.MediaType)
+			rec.Header().Set("Docker-Content-Digest", d.descriptor.Digest.String())
+			_, _ = rec.Write(body)
+			cl = int64(len(d.data))
 		}
-		body := d.data
-		if corrupt && strings.Contains(r.URL.Path, "/blobs/") {
-			body = bytes.Replace(body, []byte("lookup"), []byte("broken"), 1)
-		}
-		h := http.Header{"Content-Type": {d.descriptor.MediaType}, "Content-Length": {strconv.Itoa(len(d.data))}, "Docker-Content-Digest": {d.descriptor.Digest.String()}}
-		return &http.Response{StatusCode: http.StatusOK, Header: h, Body: io.NopCloser(bytes.NewReader(body)), ContentLength: int64(len(d.data)), Request: r}, nil
+	done:
+		resp := rec.Result()
+		resp.ContentLength, resp.Request = cl, r
+		return resp, nil
 	})
 }
 
@@ -172,17 +177,14 @@ func checkoutConsumer(t *testing.T, targets ...string) (Consumer, func(context.C
 	t.Helper()
 	root := t.TempDir()
 	checkout, orders := filepath.Join(root, "checkout"), filepath.Join(root, "orders")
-	writeProvider(t, orders, "orders", pythonProvider)
+	writeProvider(t, orders, "orders")
 	testfiles.Write(t, checkout, map[string]string{
 		"package.json": `{"type":"module","dependencies":{"holon-sh":"^0.0.1"}}`,
 		"server.ts":    "export default {};\n",
 		"server.json":  string(mustJSON(t, map[string]any{"name": "example.com/checkout", "version": "1.0.0", "description": "Checkout"})),
 	})
-	own := listing(statusTool)
-	own.Capabilities.Resources = &mcp.ResourceCapabilities{}
-	own.Lists["resources/list"] = ServedList{Pages: []json.RawMessage{json.RawMessage(`{"resources":[{"uri":"checkout://cart"}]}`)}}
 	c := Consumer{Name: "checkout", Dir: checkout, Targets: targets, Server: Path{Dir: filepath.Join(checkout, "server.ts")}, Sources: []Source{{Server: Path{Dir: orders}}}}
-	return c, fakeRun(map[string]any{"example.com/checkout": own, "example.com/orders": listing(lookupTool)})
+	return c, fakeRun(map[string]any{"example.com/checkout": listing(statusTool), "example.com/orders": listing(lookupTool)})
 }
 
 func TestChanges(t *testing.T) {
@@ -204,29 +206,27 @@ func TestChanges(t *testing.T) {
 	tools := []Tool{get(order, order), list}
 	expected := contract(tools, order, order, order)
 	for _, tc := range []struct {
-		name      string
-		published *Metadata
-		want      int
+		name                string
+		expected, published *Metadata
+		want                int
 	}{
-		{"annotations and order", contract([]Tool{list, get(annotated, annotated)}, annotated, annotated, annotated), 0},
-		{"a tool more", contract(append(tools, added), order, order, order), 0},
-		{"everything gone", &Metadata{Identity: expected.Identity, Schema: &Contract{}}, 4},
-		{"a property named like an annotation", contract([]Tool{get(order, named), list}, order, order, order), 1},
-		{"a value named like an annotation", contract([]Tool{get(order, untitled), list}, order, order, order), 1},
-		{"an output more", contract([]Tool{get(order, order), typed}, order, order, order), 1},
-		{"a resource's contents", contract(tools, named, order, order), 1},
-		{"an event's arguments", contract(tools, order, named, order), 1},
-		{"an event's data", contract(tools, order, order, named), 1},
-		{"another version", &Metadata{Identity: Identity{"a", "2"}, Schema: expected.Schema}, 1},
-		{"no contract", &Metadata{Identity: expected.Identity}, 1},
-		{"nothing", nil, 1},
+		{"annotations and order", expected, contract([]Tool{list, get(annotated, annotated)}, annotated, annotated, annotated), 0},
+		{"a tool more", expected, contract(append(tools, added), order, order, order), 0},
+		{"everything gone", expected, &Metadata{Identity: expected.Identity, Schema: &Contract{}}, 4},
+		{"a property named like an annotation", expected, contract([]Tool{get(order, named), list}, order, order, order), 1},
+		{"a value named like an annotation", expected, contract([]Tool{get(order, untitled), list}, order, order, order), 1},
+		{"an output more", expected, contract([]Tool{get(order, order), typed}, order, order, order), 1},
+		{"a resource's contents", expected, contract(tools, named, order, order), 1},
+		{"an event's arguments", expected, contract(tools, order, named, order), 1},
+		{"an event's data", expected, contract(tools, order, order, named), 1},
+		{"another version", expected, &Metadata{Identity: Identity{"a", "2"}, Schema: expected.Schema}, 1},
+		{"no contract", expected, &Metadata{Identity: expected.Identity}, 1},
+		{"nothing", expected, nil, 1},
+		{"no expected contract", &Metadata{Identity: expected.Identity}, expected, 1},
 	} {
-		if changes := Changes(expected, tc.published); len(changes) != tc.want {
+		if changes := Changes(tc.expected, tc.published); len(changes) != tc.want {
 			t.Errorf("%s: %q (%d), want %d", tc.name, changes, len(changes), tc.want)
 		}
-	}
-	if changes := Changes(&Metadata{Identity: expected.Identity}, expected); len(changes) == 0 {
-		t.Errorf("no expected contract: %q", changes)
 	}
 }
 
@@ -262,7 +262,7 @@ func TestParseDocument(t *testing.T) {
 func TestLocalDependencyDocumentsAreComplete(t *testing.T) {
 	checkout, extract := checkoutConsumer(t, TargetPy)
 	p := checkout.Sources[0].Server.(Path)
-	orders := Consumer{Name: "orders", Dir: p.Dir, Server: p, Targets: []string{TargetPy}, Sources: []Source{{Alias: "inventory", Server: document(t, ordersMetadata())}}}
+	orders := Consumer{Name: "orders", Dir: p.Dir, Server: p, Targets: []string{TargetPy}, Sources: []Source{{Alias: "inventory", Server: must(NewDocument(ordersMetadata()))(t)}}}
 	prepared := must(Prepare(t.Context(), []Consumer{checkout, orders}, Options{Run: extract}))(t)
 	requires := prepared.Metadata()["checkout"].Requires
 	ref := requires["orders"]
@@ -326,29 +326,26 @@ func TestResolveDocumentFindsServerSources(t *testing.T) {
 
 func TestDeclaredTargetsAndImports(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		files map[string]string
-		want  []string
+		name    string
+		files   map[string]string
+		want    []string
+		wantErr bool
 	}{
-		{"unrelated frontend", map[string]string{"package.json": `{"devDependencies":{"vite":"*"}}`, "server.py": ""}, nil},
-		{"python with frontend", map[string]string{"package.json": `{}`, "pyproject.toml": "[project]\ndependencies = [\"holon-sh @ https://example.com/sdk.tar.gz\"]"}, []string{TargetPy}},
-		{"all", map[string]string{"package.json": `{"devDependencies":{"holon-sh":"*","holon-ui":"*"}}`, "requirements.txt": "holon-sh==1.0.0"}, []string{TargetTS, TargetUI, TargetPy}},
-		{"go", map[string]string{"go.mod": "module app\nrequire (\n github.com/holon-sh/sdk-go v0.0.1\n)\n"}, []string{TargetGo}},
-		{"poetry dev", map[string]string{"pyproject.toml": "[tool.poetry.dev-dependencies]\nholon_sh = \"*\"\n"}, []string{TargetPy}},
-		{"pdm dev", map[string]string{"pyproject.toml": "[tool.pdm.dev-dependencies]\nlint = [\"holon-sh\"]\n"}, []string{TargetPy}},
+		{"unrelated frontend", map[string]string{"package.json": `{"devDependencies":{"vite":"*"}}`, "server.py": ""}, nil, false},
+		{"python with frontend", map[string]string{"package.json": `{}`, "pyproject.toml": "[project]\ndependencies = [\"holon-sh @ https://example.com/sdk.tar.gz\"]"}, []string{TargetPy}, false},
+		{"all", map[string]string{"package.json": `{"devDependencies":{"holon-sh":"*","holon-ui":"*"}}`, "requirements.txt": "holon-sh==1.0.0"}, []string{TargetTS, TargetUI, TargetPy}, false},
+		{"go", map[string]string{"go.mod": "module app\nrequire (\n github.com/holon-sh/sdk-go v0.0.1\n)\n"}, []string{TargetGo}, false},
+		{"poetry dev", map[string]string{"pyproject.toml": "[tool.poetry.dev-dependencies]\nholon_sh = \"*\"\n"}, []string{TargetPy}, false},
+		{"pdm dev", map[string]string{"pyproject.toml": "[tool.pdm.dev-dependencies]\nlint = [\"holon-sh\"]\n"}, []string{TargetPy}, false},
+		{"malformed pyproject", map[string]string{"pyproject.toml": "[project\n"}, nil, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			testfiles.Write(t, dir, tc.files)
-			if got, err := DeclaredTargets(dir); !slices.Equal(got, tc.want) || err != nil {
-				t.Fatalf("targets = %v, %v; want %v", got, err, tc.want)
+			if got, err := DeclaredTargets(dir); (err != nil) != tc.wantErr || !slices.Equal(got, tc.want) {
+				t.Fatalf("targets = %v, %v; want %v (err=%t)", got, err, tc.want, tc.wantErr)
 			}
 		})
-	}
-	dir := t.TempDir()
-	put(t, dir, "pyproject.toml", "[project\n")
-	if _, err := DeclaredTargets(dir); err == nil {
-		t.Fatalf("malformed pyproject.toml accepted")
 	}
 	const entry = `"#holon-sh": "./generated/holon-sh/index.mjs"`
 	for _, c := range []struct{ in, out string }{
@@ -374,14 +371,12 @@ func TestParseAndRequiredSources(t *testing.T) {
 		{"https://huggingface.co/mcp", Source{Server: Endpoint("https://huggingface.co/mcp")}},
 		{"pets=./pets.yml", Source{Alias: "pets", Server: OpenAPI(filepath.Join(cwd, "pets.yml"))}},
 		{"https://api.example.test/openapi.json", Source{Server: Endpoint("https://api.example.test/openapi.json")}},
+		{"orders=", Source{}},
+		{"https://registry.example/v0/servers/example.com%2Forders/versions/latest", Source{}},
+		{"https://user:secret@x.example/mcp", Source{}},
 	} {
-		if got, err := ParseSource(tc.arg); err != nil || got != tc.want {
+		if got, err := ParseSource(tc.arg); (err != nil) != (tc.want.Server == nil) || err == nil && got != tc.want {
 			t.Errorf("ParseSource(%q) = %+v, %v; want %+v", tc.arg, got, err, tc.want)
-		}
-	}
-	for _, arg := range []string{"orders=", "https://registry.example/v0/servers/example.com%2Forders/versions/latest", "https://user:secret@x.example/mcp"} {
-		if _, err := ParseSource(arg); err == nil {
-			t.Errorf("ParseSource(%q) accepted an invalid source", arg)
 		}
 	}
 	const prefix = `{"name":"example.com/checkout","version":"1.0.0","description":"Checkout","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":`
@@ -473,7 +468,7 @@ func TestConsumersAnnounceTheirManifestIdentity(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			testfiles.Write(t, dir, tc.files)
-			c := Consumer{Name: "app", Dir: dir, Targets: tc.targets, Sources: []Source{{Server: document(t, ordersMetadata())}}}
+			c := Consumer{Name: "app", Dir: dir, Targets: tc.targets, Sources: []Source{{Server: must(NewDocument(ordersMetadata()))(t)}}}
 			if got := must(Prepare(t.Context(), []Consumer{c}, Options{}))(t).Metadata()["app"].Identity; got != tc.want {
 				t.Fatalf("identity = %+v, want %+v", got, tc.want)
 			}
@@ -486,7 +481,7 @@ func TestPrepareRejectsWhatItCannotResolve(t *testing.T) {
 	app := filepath.Join(root, "app")
 	put(t, app, "package.json", `{"type":"module","dependencies":{"holon-sh":"^0.0.1"}}`)
 	for _, name := range []string{"orders", "orders-copy", "broken", "odd"} {
-		writeProvider(t, filepath.Join(root, name), strings.TrimSuffix(name, "-copy"), pythonProvider)
+		writeProvider(t, filepath.Join(root, name), strings.TrimSuffix(name, "-copy"))
 	}
 	testfiles.Write(t, root, map[string]string{
 		"odd/server.json":    `{"name":"example.com/---","version":"1.0.0","description":"Odd"}`,
@@ -498,7 +493,7 @@ func TestPrepareRejectsWhatItCannotResolve(t *testing.T) {
 	}
 	event := &Contract{Events: []Event{{Name: "order.shipped", Input: json.RawMessage(`{"type":"object"}`), Payload: json.RawMessage(`{}`)}}}
 	eventSource := func(alias string) Source {
-		return Source{Alias: alias, Server: document(t, &Metadata{Identity: Identity{Name: alias, Version: "1"}, Schema: event})}
+		return Source{Alias: alias, Server: must(NewDocument(&Metadata{Identity: Identity{Name: alias, Version: "1"}, Schema: event}))(t)}
 	}
 	source := func(name string) Source { return Source{Server: Path{Dir: filepath.Join(root, name)}} }
 	orders := source("orders")
@@ -519,11 +514,7 @@ func TestPrepareRejectsWhatItCannotResolve(t *testing.T) {
 		{name: "a dependency under the own server's name", target: TargetTS, unread: true, sources: []Source{eventSource("app")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			target := tc.target
-			if target == "" {
-				target = TargetTS
-			}
-			c := Consumer{Name: "app", Dir: app, Targets: []string{target}, Server: tc.server, ServerUnread: tc.unread, Sources: tc.sources}
+			c := Consumer{Name: "app", Dir: app, Targets: []string{cmp.Or(tc.target, TargetTS)}, Server: tc.server, ServerUnread: tc.unread, Sources: tc.sources}
 			if _, err := Prepare(t.Context(), []Consumer{c}, Options{Run: fakeRun(results)}); err == nil || (tc.want != "" && !strings.Contains(err.Error(), tc.want)) {
 				t.Fatalf("Prepare = %v, want %q", err, tc.want)
 			}
@@ -549,7 +540,7 @@ func TestGenerateKeepsFilesItDidNotWrite(t *testing.T) {
 	} {
 		dir := t.TempDir()
 		testfiles.Write(t, dir, map[string]string{"package.json": "{}", ".venv/bin/python": "", tc.name: tc.text})
-		writeProvider(t, dir, "orders", pythonProvider)
+		writeProvider(t, dir, "orders")
 		runtimePackage(t, dir, "holon-sh")
 		if tc.link != "" {
 			ok(t, errors.Join(os.MkdirAll(filepath.Join(dir, filepath.Dir(tc.link)), 0o755), os.Symlink(filepath.Join(dir, tc.to), filepath.Join(dir, tc.link))))
@@ -574,8 +565,7 @@ func TestGenerateInstallsADeclaredRuntime(t *testing.T) {
 			if i == len(commands)-1 {
 				script += last + "\n"
 			}
-			put(t, bin, cmd, script)
-			ok(t, os.Chmod(filepath.Join(bin, cmd), 0o755))
+			ok(t, os.WriteFile(filepath.Join(bin, cmd), []byte(script), 0o755))
 		}
 	}
 	c, extract := checkoutConsumer(t, TargetTS)
@@ -641,7 +631,7 @@ func TestCommittedContractsAndRunners(t *testing.T) {
 
 	root := t.TempDir()
 	orders, app := filepath.Join(root, "orders"), filepath.Join(root, "app")
-	writeProvider(t, orders, "orders", pythonProvider)
+	writeProvider(t, orders, "orders")
 	put(t, app, "package.json", "{}")
 	c := Consumer{Name: "app", Dir: app, Targets: []string{TargetTS}, Sources: []Source{{Server: Path{Dir: orders}}}}
 	options := Options{Run: fakeRun(map[string]any{"example.com/orders": listing(ordersMetadata().Schema.Tools...)})}
@@ -848,6 +838,22 @@ func TestRegistrySourceResolution(t *testing.T) {
 	docker := filepath.Join(t.TempDir(), ".docker")
 	put(t, docker, "config.json", `{"auths":{"images.example":{"auth":"`+base64.StdEncoding.EncodeToString([]byte("user:secret"))+`"}}}`)
 	original := append([]byte(" "), mustJSON(t, ordersMetadata())...)
+	defaultImg := imageTransport(t, ordersMetadata(), false, false)
+	var img http.RoundTripper
+	hosts := map[string]http.RoundTripper{
+		strings.TrimPrefix(server.URL, "https://"): server.Client().Transport,
+		strings.TrimPrefix(live.URL, "http://"):    http.DefaultTransport,
+	}
+	client := &http.Client{Transport: registryResponse(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "images.example" {
+			return img.RoundTrip(r)
+		}
+		if rt, found := hosts[r.URL.Host]; found {
+			return rt.RoundTrip(r)
+		}
+		return nil, fmt.Errorf("unexpected request host: %s", r.URL.Host)
+	})}
+	ref := protocol.RegistryRef{Name: identity.Name, Version: identity.Version, Registry: server.URL}
 	for _, tc := range []struct {
 		name, record, tool string
 		image              http.RoundTripper
@@ -863,23 +869,7 @@ func TestRegistrySourceResolution(t *testing.T) {
 		{"neither", base + `,"packages":[{"registryType":"npm","identifier":"orders"}]}`, "", nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			record = tc.record
-			img := tc.image
-			if img == nil {
-				img = imageTransport(t, ordersMetadata(), false, false)
-			}
-			hosts := map[string]http.RoundTripper{
-				strings.TrimPrefix(server.URL, "https://"): server.Client().Transport,
-				strings.TrimPrefix(live.URL, "http://"):    http.DefaultTransport,
-				"images.example":                           img,
-			}
-			client := &http.Client{Transport: registryResponse(func(r *http.Request) (*http.Response, error) {
-				if rt, found := hosts[r.URL.Host]; found {
-					return rt.RoundTrip(r)
-				}
-				return nil, fmt.Errorf("unexpected request host: %s", r.URL.Host)
-			})}
-			ref := protocol.RegistryRef{Name: identity.Name, Version: identity.Version, Registry: server.URL}
+			record, img = tc.record, cmp.Or(tc.image, defaultImg)
 			c := Consumer{Name: "caller", Dir: t.TempDir(), Targets: []string{TargetPy}, Sources: []Source{{Alias: "orders", Server: Registry(ref)}}}
 			prepared, err := Prepare(t.Context(), []Consumer{c}, Options{HTTPClient: client, Env: append([]string{"DOCKER_CONFIG=" + t.TempDir(), "ORDERS_MCP_TOKEN=secret"}, tc.env...)})
 			if tc.tool == "" {

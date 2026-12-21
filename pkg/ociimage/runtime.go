@@ -6,12 +6,10 @@ import (
 	"cmp"
 	"compress/gzip"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
-	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -19,7 +17,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/containerd/containerd/v2/core/images"
 	mcpbridge "github.com/holon-sh/mcp-bridge/http"
 	"github.com/klauspost/compress/zstd"
 	"github.com/opencontainers/go-digest"
@@ -71,19 +68,19 @@ func bridgeLayerDigests(layer digest.Digest, data []byte) (bridgeDigests, error)
 		return bridgeDigests{}, err
 	}
 	defer zipper.Close()
-	raw, err := io.ReadAll(zipper)
-	if err != nil {
-		return bridgeDigests{}, err
-	}
-	archive := tar.NewReader(bytes.NewReader(raw))
+	diffID, binary := digest.Canonical.Digester(), digest.Canonical.Digester()
+	tee := io.TeeReader(zipper, diffID.Hash())
+	archive := tar.NewReader(tee)
 	if _, err := archive.Next(); err != nil {
 		return bridgeDigests{}, err
 	}
-	binary, err := io.ReadAll(archive)
-	if err != nil {
+	if _, err := io.Copy(binary.Hash(), archive); err != nil {
 		return bridgeDigests{}, err
 	}
-	digests := bridgeDigests{diffID: digest.FromBytes(raw), binary: digest.FromBytes(binary)}
+	if _, err := io.Copy(io.Discard, tee); err != nil {
+		return bridgeDigests{}, err
+	}
+	digests := bridgeDigests{diffID: diffID.Digest(), binary: binary.Digest()}
 	cachedBridges.Store(layer, digests)
 	return digests, nil
 }
@@ -109,20 +106,19 @@ func AdaptRuntime(ctx context.Context, repository oras.Target, image *Image, opt
 			return err
 		}
 	}
-	if image.Runtime == nil {
+	if image.Config == nil {
 		return errors.New("image has no runtime configuration")
 	}
 	if args := slices.Concat(image.Config.Entrypoint, image.Config.Cmd); len(args) == 0 || args[0] == "" {
 		return errors.New("stdio image has no executable entrypoint or command")
 	}
 	launcher := []string{BridgePath, "serve", "--listen", ":3000", "--protocol-version", mcpbridge.ProtocolVersion, "--allow-origin", options.Origin, "--"}
-	image.Runtime["Entrypoint"], _ = json.Marshal(append(launcher, image.Config.Entrypoint...))
-	image.Runtime["Cmd"], _ = json.Marshal(image.Config.Cmd)
-	image.Runtime["StopSignal"] = json.RawMessage(`"SIGTERM"`)
-	labels := map[string]string{}
-	maps.Copy(labels, image.Config.Labels)
-	labels["sh.holon.bridge.runtime"], labels["sh.holon.bridge.source"] = payload.binary.String(), options.Source
-	image.Runtime["Labels"], _ = json.Marshal(labels)
+	image.Config.Entrypoint = append(launcher, image.Config.Entrypoint...)
+	image.Config.StopSignal = "SIGTERM"
+	if image.Config.Labels == nil {
+		image.Config.Labels = map[string]string{}
+	}
+	image.Config.Labels["sh.holon.bridge.runtime"], image.Config.Labels["sh.holon.bridge.source"] = payload.binary.String(), options.Source
 	exists, err := repository.Exists(ctx, layer)
 	if err == nil && !exists {
 		err = repository.Push(ctx, layer, bytes.NewReader(data))
@@ -139,9 +135,9 @@ func AdaptRuntime(ctx context.Context, repository oras.Target, image *Image, opt
 
 func checkLayer(ctx context.Context, repository oras.Target, checkedLayers *sync.Map, descriptor ocispec.Descriptor) error {
 	key := struct {
-		d digest.Digest
-		s int64
-		m string
+		digest    digest.Digest
+		size      int64
+		mediaType string
 	}{descriptor.Digest, descriptor.Size, descriptor.MediaType}
 	if _, ok := checkedLayers.Load(key); ok {
 		return ctx.Err()
@@ -154,7 +150,7 @@ func checkLayer(ctx context.Context, repository oras.Target, checkedLayers *sync
 	verified := content.NewVerifyReader(stream, descriptor)
 	var reader io.Reader = verified
 	switch descriptor.MediaType {
-	case ocispec.MediaTypeImageLayerGzip, images.MediaTypeDockerSchema2LayerGzip:
+	case ocispec.MediaTypeImageLayerGzip, dockerLayerGzip:
 		zipper, err := gzip.NewReader(verified)
 		if err != nil {
 			return err

@@ -4,10 +4,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/google/go-cmp/cmp"
 
 	"github.com/holon-sh/protocol"
 )
@@ -113,8 +112,8 @@ func TestPackageInputs(t *testing.T) {
 			"-p", "{P}", "https://ecs.{region}.api.aws/mcp", "{REPO_ROOT}", "{SUFFIX}",
 		},
 	}
-	if diff := cmp.Diff(want, app); diff != "" {
-		t.Fatalf("app (-want +got):\n%s", diff)
+	if !reflect.DeepEqual(want, app) {
+		t.Fatalf("app = %+v\nwant  %+v", app, want)
 	}
 	pkg.Transport.URL = "http://localhost:{PORT}/mcp"
 	if _, err := pkg.Port(); err == nil {

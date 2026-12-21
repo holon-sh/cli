@@ -24,7 +24,6 @@ import (
 	"time"
 
 	"github.com/opencontainers/go-digest"
-	"github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2/content"
 
@@ -71,12 +70,9 @@ func TestRunPreparationFailures(t *testing.T) {
 				builds.base = *tc.base
 			}
 			h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
-				writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: h.server.URL, UID: "test-installation"}, ImageRepositoryPrefix: tc.prefix})
+				writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: h.origin(), UID: "test-installation"}, ImageRepositoryPrefix: tc.prefix})
 			})
-			h.control.Handle([]string{protocol.ToolGetSession}, nil, func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, protocol.SessionResponse{}) })
-			h.control.Handle([]string{protocol.ToolUploadGrant}, nil, func(w http.ResponseWriter, _ *http.Request) {
-				writeJSON(w, map[string]any{"grant": "grant-secret", "registry": "registry.example", "repositories": map[string]string{"alpha": "holon/upload/alpha"}, "expiresAt": time.Now().Add(time.Hour).Format(time.RFC3339)})
-			})
+			h.control.on(func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, protocol.SessionResponse{}) }, protocol.ToolGetSession)
 			h.start(t)
 			var stderr bytes.Buffer
 			if err := executeCommand(t.Context(), []string{tc.command, "alpha=" + root}, nil, &stderr, h.run); err == nil || tc.want != "" && !strings.Contains(err.Error(), tc.want) {
@@ -112,23 +108,12 @@ func TestRunDeployLifecycle(t *testing.T) {
 	var rolloutFailure string
 	revision := 7
 	h := newRunHarness(t)
+	h.grantHost = "admin." + h.baseHost
 	worker := h.registry.addIndex("source", ocispec.ImageConfig{})
 	manifestPath := filepath.Join(root, "holon.yaml")
 	ok(t, os.WriteFile(manifestPath, []byte("apps:\n  - name: prod\n    mount: /\n    path: .\n  - name: worker\n    image: registry.example/source@"+worker.Digest.String()+"\n"), 0o644))
 	builds := serveBuilds(t, h)
-	h.control.Handle([]string{protocol.ToolUploadGrant}, nil, func(w http.ResponseWriter, r *http.Request) {
-		assertOrigin(t, r, "admin."+h.baseHost)
-		var input protocol.UploadRequest
-		if err := json.NewDecoder(r.Body).Decode(&input); err != nil || len(input.Apps) == 0 {
-			t.Fatalf("production upload = %#v, %v", input, err)
-		}
-		writeJSON(w, map[string]any{
-			"grant": "grant-secret", "registry": "registry.example",
-			"repositories": map[string]string{"prod": "holon/upload/prod", "hosted": "unused", "worker": "holon/upload/worker"},
-			"expiresAt":    time.Now().Add(time.Hour).Format(time.RFC3339),
-		})
-	})
-	h.control.Handle([]string{protocol.ToolGetSession, protocol.ToolUpdateSession}, map[string]string{"session": "production"}, func(w http.ResponseWriter, r *http.Request) {
+	h.control.onMatch(map[string]string{"session": "production"}, func(w http.ResponseWriter, r *http.Request) {
 		assertOrigin(t, r, "admin."+h.baseHost)
 		mu.Lock()
 		defer mu.Unlock()
@@ -188,7 +173,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 				Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: "False", Reason: "Provisioning"}},
 			})
 		}
-	})
+	}, protocol.ToolGetSession, protocol.ToolUpdateSession)
 	h.start(t)
 	var output, diagnostics bytes.Buffer
 	ok(t, executeCommand(t.Context(), []string{"deploy", "--file", manifestPath, "hosted=https://mcp.example/mcp", "prod", "worker"}, &output, &diagnostics, h.run))
@@ -348,11 +333,8 @@ func TestStreamLogsResumesAfterOutages(t *testing.T) {
 		var loggedIn bool
 		var refreshes int
 		var since []string
-		mux := http.NewServeMux()
-		newControlFixtures(t, mux).Handle([]string{protocol.ToolGetIdentity}, nil, func(w http.ResponseWriter, _ *http.Request) {
-			writeJSON(w, map[string]any{"identity": map[string]any{"issuer": "https://identity.example", "subject": "user-1"}})
-		})
-		mountDeviceAuth(t, mux, func() string { return "https://apps.example.test/" }, nil, 120, 1, func(w http.ResponseWriter, _ *http.Request) {
+		h := newRunHarness(t)
+		h.onToken = func(w http.ResponseWriter, _ *http.Request) {
 			if !loggedIn {
 				writeJSON(w, map[string]any{"token_type": "Bearer", "access_token": "expired", "refresh_token": "refresh", "expires_in": 60})
 				return
@@ -362,8 +344,8 @@ func TestStreamLogsResumesAfterOutages(t *testing.T) {
 				return
 			}
 			writeJSON(w, map[string]any{"token_type": "Bearer", "access_token": "access", "expires_in": 3600})
-		})
-		mux.HandleFunc("GET /sessions/alpha/logs", func(w http.ResponseWriter, r *http.Request) {
+		}
+		h.mux.HandleFunc("GET /sessions/alpha/logs", func(w http.ResponseWriter, r *http.Request) {
 			since = append(since, r.URL.Query().Get("since"))
 			w.Header().Set(protocol.HeaderContentType, protocol.MIMETextPlain)
 			body := first + second
@@ -372,16 +354,10 @@ func TestStreamLogsResumesAfterOutages(t *testing.T) {
 			}
 			_, _ = io.WriteString(w, body)
 		})
-		transport := httpClient(func(r *http.Request) (*http.Response, error) {
-			rec := httptest.NewRecorder()
-			mux.ServeHTTP(rec, r)
-			return rec.Result(), nil
-		})
-		auth := ClientConfig{Origin: "https://apps.example.test", ConfigDir: t.TempDir(), HTTPClient: transport}
-		ok(t, executeCommand(t.Context(), []string{"login", auth.Origin}, nil, nil, commandConfig{Auth: ClientConfig{ConfigDir: auth.ConfigDir, HTTPClient: transport}}))
+		h.startSynced(t)
 		loggedIn = true
 		time.Sleep(time.Hour)
-		client := must(NewClient(t.Context(), auth))(t)
+		client := must(NewClient(t.Context(), h.run.Auth))(t)
 		output := &observedOutput{onWrite: func(text string) {
 			if strings.Contains(text, "resumed") {
 				cancel()
@@ -422,7 +398,7 @@ func TestDetachedDevLifecycle(t *testing.T) {
 			if tc.stored != nil {
 				access, created.Apps = tc.stored, []protocol.App{{Name: "echo", Remote: &protocol.Remote{URL: "https://upstream.example/mcp"}, Access: tc.stored}}
 			}
-			h.control.Handle([]string{protocol.ToolCreateSession}, nil, func(w http.ResponseWriter, r *http.Request) {
+			h.control.on(func(w http.ResponseWriter, r *http.Request) {
 				var req protocol.AppsRequest
 				if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.TTLSeconds == nil || *req.TTLSeconds != tc.seconds || len(req.Apps) != 1 || !reflect.DeepEqual(req.Apps[0].Access, access) {
 					t.Errorf("detached request: %#v, %v", req, err)
@@ -432,8 +408,8 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					created.Apps = append(created.Apps, protocol.App{Name: "agent"})
 				}
 				writeJSON(w, created)
-			})
-			h.control.Handle([]string{protocol.ToolGetSession}, map[string]string{"session": "gentle-otter-482"}, func(w http.ResponseWriter, _ *http.Request) {
+			}, protocol.ToolCreateSession)
+			h.control.onMatch(map[string]string{"session": "gentle-otter-482"}, func(w http.ResponseWriter, _ *http.Request) {
 				ready := created
 				ready.Endpoints = []protocol.SessionEndpoint{{Name: "echo", URL: "https://preview.example/mcp/echo"}}
 				ready.Conditions = []protocol.Condition{{Type: protocol.ConditionReady, Status: "True"}}
@@ -446,14 +422,14 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					ready.Lifecycle = &protocol.LifecycleStatus{ID: "install", Phase: "Failed", Message: "install hook failed"}
 				}
 				writeJSON(w, ready)
-			})
-			h.control.Handle([]string{protocol.ToolDeleteSession}, map[string]string{"session": "gentle-otter-482"}, func(w http.ResponseWriter, r *http.Request) {
+			}, protocol.ToolGetSession)
+			h.control.onMatch(map[string]string{"session": "gentle-otter-482"}, func(w http.ResponseWriter, r *http.Request) {
 				if args := toolArgs(r); args["skipHooks"] != true || args["expectedRevision"] != "1" {
 					t.Errorf("cleanup must bypass hooks at the current revision: %v", args)
 				}
 				deleted.Store(true)
 				writeJSON(w, protocol.DeleteSessionResult{Deleted: true})
-			})
+			}, protocol.ToolDeleteSession)
 			h.mux.HandleFunc("HEAD /echo/", func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("Authorization") != "Bearer access-token" {
 					w.WriteHeader(http.StatusUnauthorized)
@@ -480,7 +456,7 @@ func TestDetachedDevLifecycle(t *testing.T) {
 				if err := json.Unmarshal(output.Bytes(), &result); err != nil {
 					t.Fatalf("stdout must contain only JSON: %v, output=%s", err, output.String())
 				}
-				audience, _ := protocol.SessionAudience(h.server.URL, protocol.ModeDevelopment, "gentle-otter-482")
+				audience, _ := protocol.SessionAudience(h.origin(), protocol.ModeDevelopment, "gentle-otter-482")
 				if len(result.Endpoints) != 1 || result.Endpoints[0].URL != "https://preview.example/mcp/echo" ||
 					!reflect.DeepEqual(result.Pages, []protocol.SessionEndpoint{{Name: "echo", URL: audience + "/echo/"}}) {
 					t.Fatalf("detached JSON = %+v", result)
@@ -527,7 +503,7 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 			if tc.deployed {
 				production.Apps = []protocol.App{{Name: "pokeapi", Remote: &protocol.Remote{URL: "https://pokeapi.example/mcp"}}}
 			}
-			doc["packages"].([]any)[0].(map[string]any)["identifier"] = publishTypeMetadata(t, h.registry, strings.TrimPrefix(h.registryServer.URL, "https://"), "checkout", meta, docs...)
+			doc["packages"].([]any)[0].(map[string]any)["identifier"] = publishTypeMetadata(t, h.registry, testRegistry, "checkout", meta, docs...)
 			doc["_meta"] = map[string]any{mcpregistry.PublisherMetadata: map[string]any{"sh.holon": map[string]any{"requires": map[string]any{"pokeapi": map[string]any{"url": "https://pokeapi.example/mcp"}}}}}
 			catalog := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				_ = json.NewEncoder(w).Encode(map[string]any{"server": doc})
@@ -538,22 +514,17 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 				args = append(args, "pokeapi=https://pokeapi.example/mcp")
 			}
 			h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
-				writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: h.server.URL, UID: "test-installation"}})
+				writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: h.origin(), UID: "test-installation"}})
 			})
-			h.control.Handle([]string{protocol.ToolGetAppContract}, map[string]string{"session": protocol.ProductionName, "app": "pokeapi"}, func(w http.ResponseWriter, _ *http.Request) {
+			h.control.onMatch(map[string]string{"session": protocol.ProductionName, "app": "pokeapi"}, func(w http.ResponseWriter, _ *http.Request) {
 				if tc.status != 0 {
 					w.WriteHeader(tc.status)
 					return
 				}
 				writeJSON(w, json.RawMessage(tc.contract))
-			})
-			h.control.Handle([]string{protocol.ToolUploadGrant}, nil, func(w http.ResponseWriter, _ *http.Request) {
-				grant := buildGrant(h.registryServer)
-				grant.Repositories = map[string]string{"checkout": "holon/upload/checkout", "pokeapi": "holon/upload/pokeapi"}
-				writeJSON(w, grant)
-			})
+			}, protocol.ToolGetAppContract)
 			var updated bool
-			h.control.Handle([]string{protocol.ToolGetSession, protocol.ToolUpdateSession}, map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
+			h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
 				if toolName(r) == protocol.ToolUpdateSession {
 					updated = true
 					if !tc.declared {
@@ -566,7 +537,7 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 					}
 				}
 				writeJSON(w, production)
-			})
+			}, protocol.ToolGetSession, protocol.ToolUpdateSession)
 			h.start(t)
 			if err := executeCommand(t.Context(), args, nil, nil, h.run); (err != nil) != tc.wantErr || updated == tc.wantErr {
 				t.Fatalf("deploy = %v, updated = %t; want err=%t", err, updated, tc.wantErr)
@@ -582,15 +553,55 @@ func publishTypeMetadata(t *testing.T, fixture *imageRegistry, registry, reposit
 	for _, doc := range documents {
 		layers = append(layers, fixture.add(repository, "blobs", ociimage.ContractMediaType, doc.Data))
 	}
-	artifact := fixture.add(repository, "manifests", ocispec.MediaTypeImageManifest, ocispec.Manifest{
-		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageManifest, ArtifactType: ociimage.ContractMediaType,
-		Config: fixture.add(repository, "blobs", ocispec.MediaTypeEmptyJSON, []byte("{}")), Layers: layers,
-	})
+	artifact := fixture.addManifest(repository, ociimage.ContractMediaType, fixture.add(repository, "blobs", ocispec.MediaTypeEmptyJSON, []byte("{}")), layers, nil)
 	artifact.Platform = &ocispec.Platform{OS: "unknown", Architecture: "unknown"}
-	index := fixture.add(repository, "manifests", ocispec.MediaTypeImageIndex, ocispec.Index{
-		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageIndex,
-		Manifests:   []ocispec.Descriptor{fixture.addImage(repository, ocispec.ImageConfig{}), artifact},
-		Annotations: map[string]string{ociimage.DigestAnnotation: own.Digest},
-	})
+	index := fixture.add(repository, "manifests", ocispec.MediaTypeImageIndex,
+		ociimage.IndexBytes("", []ocispec.Descriptor{fixture.addImage(repository, ocispec.ImageConfig{}), artifact}, map[string]string{ociimage.DigestAnnotation: own.Digest}))
 	return registry + "/" + repository + "@" + index.Digest.String()
+}
+
+func TestDeploySharedSourceDirectory(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	testfiles.Write(t, root, map[string]string{
+		"holon.yaml":          "apps:\n  - name: blue\n    mount: /blue\n    path: server\n  - name: green\n    mount: /green\n    path: server\n",
+		"server/package.json": sourcePackage,
+		"server/server.js":    "export const mcp = 1",
+	})
+	h := newRunHarness(t)
+	h.grantHost = "admin." + h.baseHost
+	serveBuilds(t, h)
+	var deployed []protocol.App
+	h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
+		switch toolName(r) {
+		case protocol.ToolGetSession:
+			if len(deployed) == 0 {
+				http.NotFound(w, r)
+				return
+			}
+			writeJSON(w, protocol.SessionResponse{
+				Name: protocol.ProductionName, UID: "production-uid", Apps: deployed, Generation: 1, Revision: "1",
+				Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}},
+			})
+		case protocol.ToolUpdateSession:
+			var input protocol.UpdateSessionRequest
+			ok(t, json.NewDecoder(r.Body).Decode(&input))
+			deployed = input.Desired.Apps
+			writeJSON(w, protocol.SessionResponse{
+				Name: protocol.ProductionName, UID: "production-uid", Apps: deployed, Generation: 1, Revision: "1",
+				Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}},
+			})
+		}
+	}, protocol.ToolGetSession, protocol.ToolUpdateSession)
+	h.start(t)
+	ok(t, executeCommand(t.Context(), []string{"deploy", "--file", filepath.Join(root, "holon.yaml")}, nil, nil, h.run))
+	images := map[string]string{}
+	for _, app := range deployed {
+		images[app.Name] = app.Image
+	}
+	for _, name := range []string{"blue", "green"} {
+		if !strings.Contains(images[name], "/holon/upload/"+name+"@sha256:") {
+			t.Fatalf("%s image = %q, want repository for %s (all: %+v)", name, images[name], name, images)
+		}
+	}
 }

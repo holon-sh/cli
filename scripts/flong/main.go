@@ -24,6 +24,11 @@ var libraries = map[string]struct{ target, sha256 string }{
 
 func main() {
 	log.SetFlags(0)
+	check := func(err error) {
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
 	if len(os.Args) != 2 && len(os.Args) != 3 {
 		log.Fatal("usage: flong DIRECTORY [GOOS_GOARCH]")
 	}
@@ -35,23 +40,18 @@ func main() {
 	if !ok {
 		log.Fatalf("flong has no library for %s", platform)
 	}
+	sum := func(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
 	name := "libflong-" + library.target + ".a"
 	path := filepath.Join(os.Args[1], name)
-	if data, err := os.ReadFile(path); err == nil && fmt.Sprintf("%x", sha256.Sum256(data)) == library.sha256 {
+	if data, err := os.ReadFile(path); err == nil && sum(data) == library.sha256 {
 		return
 	}
 	url := "https://github.com/holon-sh/flong/releases/download/" + version + "/" + name
 	data, err := clientutil.Get(context.Background(), http.DefaultClient, url, 256<<20)
-	if err != nil {
-		log.Fatal(err)
-	}
-	if got := fmt.Sprintf("%x", sha256.Sum256(data)); got != library.sha256 {
+	check(err)
+	if got := sum(data); got != library.sha256 {
 		log.Fatalf("%s has SHA-256 %s, want %s", url, got, library.sha256)
 	}
-	if err := os.MkdirAll(os.Args[1], 0o755); err != nil {
-		log.Fatal(err)
-	}
-	if err := os.WriteFile(path, data, 0o644); err != nil {
-		log.Fatal(err)
-	}
+	check(os.MkdirAll(os.Args[1], 0o755))
+	check(os.WriteFile(path, data, 0o644))
 }

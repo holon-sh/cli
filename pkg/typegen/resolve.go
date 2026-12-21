@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"maps"
 	"net/http"
 	"net/url"
@@ -21,7 +20,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/containerd/containerd/v2/core/images"
 	"github.com/gofrs/flock"
 	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/commandenv"
@@ -43,6 +41,7 @@ import (
 const (
 	ContractFile = "holon-contract.json"
 	unversioned  = "0.0.0"
+	tscRunner    = `const r=require("node:module").createRequire(process.cwd()+"/package.json"),p=r.resolve("typescript/package.json");process.argv.splice(1,0,require("node:path").join(require("node:path").dirname(p),require(p).bin.tsc));require(process.argv[1])`
 )
 
 type (
@@ -76,11 +75,11 @@ type ServedList struct {
 }
 
 func (s *Served) pages(method string) ([]json.RawMessage, error) {
-	if list := s.Lists[method]; list.Error != "" {
+	list := s.Lists[method]
+	if list.Error != "" {
 		return nil, errors.New(list.Error)
-	} else {
-		return list.Pages, nil
 	}
+	return list.Pages, nil
 }
 
 type RunnerError struct {
@@ -94,15 +93,15 @@ func (e *RunnerError) Error() string {
 
 type typeLanguage struct {
 	flags           []string
-	runner, checker string
+	runner          string
 	programs, probe []string
 }
 
 var (
 	serverTimeout = 30 * time.Second
 	typeLanguages = map[string]typeLanguage{
-		"typescript": {[]string{"--experimental-vm-modules", "--no-warnings"}, "runner.mjs", "check.mjs", []string{"node"}, []string{"-e", "process.exit(Number(process.versions.node.split('.')[0]) < 22 ? 1 : 0)"}},
-		"python":     {nil, "extract.py", "runner.py", []string{"python3", "python3.15", "python3.14", "python3.13", "python3.12", "python3.11"}, []string{"-I", "-c", "import sys; sys.exit(sys.version_info < (3, 11))"}},
+		"typescript": {[]string{"--experimental-vm-modules", "--no-warnings"}, "runner.mjs", []string{"node"}, []string{"-e", "process.exit(Number(process.versions.node.split('.')[0]) < 22 ? 1 : 0)"}},
+		"python":     {nil, "extract.py", []string{"python3", "python3.15", "python3.14", "python3.13", "python3.12", "python3.11"}, []string{"-I", "-c", "import sys; sys.exit(sys.version_info < (3, 11))"}},
 	}
 )
 
@@ -110,7 +109,23 @@ func RunnerCommand(language, dir string) []string {
 	return append(slices.Clone(typeLanguages[language].flags), filepath.Join(dir, typeLanguages[language].runner))
 }
 
-func Checker(language string) string { return typeLanguages[language].checker }
+type CheckSpec struct {
+	Language  string
+	Entry     string
+	HasConfig bool
+	DevNull   string
+}
+
+func CheckArgs(spec CheckSpec) []string {
+	if spec.Language == "python" {
+		return []string{"-P", "-m", "mypy", "--no-incremental", "--cache-dir", spec.DevNull, "--check-untyped-defs", "--explicit-package-bases", "--exclude", `/(\.venv|venv|node_modules)/`, cmp.Or(spec.Entry, ".")}
+	}
+	args := []string{"-e", tscRunner, "--", "--noEmit"}
+	if !spec.HasConfig {
+		args = append(args, "--strict", "--skipLibCheck", "--allowJs", "--target", "ES2023", "--module", "NodeNext", "--moduleResolution", "NodeNext", "--allowImportingTsExtensions", spec.Entry)
+	}
+	return args
+}
 
 func (l typeLanguage) localProgram(ctx context.Context) (string, error) {
 	for _, program := range l.programs {
@@ -161,71 +176,64 @@ func (s *preparedSource) extract(result *Served) error {
 	return nil
 }
 
-func (s *preparedSource) committedContract() (*Document, error) {
-	p := filepath.Join(s.origin, ContractFile)
-	data, err := os.ReadFile(p)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	var doc *Document
-	if err == nil {
-		doc, err = ParseDocument(data)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", p, err)
-	}
-	if doc.Schema == nil {
-		return nil, fmt.Errorf("%s has no contract", p)
-	}
-	if s.metadata.Identity != (Identity{}) && doc.Identity != s.metadata.Identity {
-		return nil, fmt.Errorf("%s describes %s but server.json names %s", p, doc.Identity, s.metadata.Identity)
-	}
-	return doc, nil
-}
-
 func extractSources(ctx context.Context, sources []*preparedSource, o Options, drift bool) error {
-	var run []*preparedSource
-	committed := map[*preparedSource]*Document{}
+	type job struct {
+		src       *preparedSource
+		committed *Document
+		served    *Served
+		err       error
+	}
+	var jobs []job
 	for _, s := range sources {
 		if s.language() == "go" || s.metadata.Schema != nil {
 			continue
 		}
-		doc, err := s.committedContract()
+		p := filepath.Join(s.origin, ContractFile)
+		data, err := readOptional(p)
+		var doc *Document
+		if err == nil && data != nil {
+			if doc, err = ParseDocument(data); err != nil {
+				err = fmt.Errorf("%s: %w", p, err)
+			} else if doc.Schema == nil {
+				err = fmt.Errorf("%s has no contract", p)
+			} else if s.metadata.Identity != (Identity{}) && doc.Identity != s.metadata.Identity {
+				err = fmt.Errorf("%s describes %s but server.json names %s", p, doc.Identity, s.metadata.Identity)
+			}
+		}
 		if err != nil {
 			return err
 		}
-		committed[s], run = doc, append(run, s)
+		jobs = append(jobs, job{src: s, committed: doc})
 	}
-	if len(run) == 0 {
+	if len(jobs) == 0 {
 		return nil
 	}
-	results, failures := make([]*Served, len(run)), make([]error, len(run))
 	if err := withTooling(func(dir string) error {
 		var group sync.WaitGroup
-		for i, s := range run {
-			group.Go(func() { results[i], failures[i] = runServer(ctx, dir, s, o) })
+		for i := range jobs {
+			group.Go(func() { jobs[i].served, jobs[i].err = runServer(ctx, dir, jobs[i].src, o) })
 		}
 		group.Wait()
 		return nil
 	}); err != nil {
 		return err
 	}
-	for i, s := range run {
-		doc := committed[s]
-		if missing, ok := errors.AsType[*missingPackage](failures[i]); ok {
-			if doc == nil {
+	for _, j := range jobs {
+		s := j.src
+		if missing, ok := errors.AsType[*missingPackage](j.err); ok {
+			if j.committed == nil {
 				return fmt.Errorf("%s: %s is not installed; install the application's dependencies, or commit its contract (holon types generate --contract %s -o %s)\n%s", s.origin, missing.name, s.origin, filepath.Join(s.origin, ContractFile), missing.diagnostic)
 			}
-			s.metadata.Identity, s.metadata.Schema = doc.Identity, doc.Schema
+			s.metadata.Identity, s.metadata.Schema = j.committed.Identity, j.committed.Schema
 			continue
 		}
-		if failures[i] != nil {
-			return failures[i]
+		if j.err != nil {
+			return j.err
 		}
-		if err := s.extract(results[i]); err != nil {
+		if err := s.extract(j.served); err != nil {
 			return err
 		}
-		if drift && doc != nil && len(Changes(doc.Metadata, s.metadata))+len(Changes(s.metadata, doc.Metadata)) != 0 {
+		if drift && j.committed != nil && len(Changes(j.committed.Metadata, s.metadata))+len(Changes(s.metadata, j.committed.Metadata)) != 0 {
 			contract := filepath.Join(s.origin, ContractFile)
 			return fmt.Errorf("%s is stale: the server answers a different contract; regenerate it with holon types generate --contract %s -o %s", contract, s.origin, contract)
 		}
@@ -268,10 +276,8 @@ func runLocal(ctx context.Context, toolingDir, language string, args []string, s
 	run := func(program string) error {
 		limited, cancel := context.WithTimeout(ctx, serverTimeout)
 		defer cancel()
-		cmd := exec.CommandContext(limited, program, slices.Concat(RunnerCommand(language, filepath.Join(toolingDir, language)), args)...)
 		var stderr bytes.Buffer
-		cmd.Env, cmd.Stdout, cmd.Stderr = commandenv.Environ(env), stdout, &stderr
-		err := cmd.Run()
+		err := commandenv.RunStreaming(limited, "", program, slices.Concat(RunnerCommand(language, filepath.Join(toolingDir, language)), args), commandenv.Environ(env), stdout, &stderr)
 		if errors.Is(limited.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 			return fmt.Errorf("%s: no catalog within %s", args[1], serverTimeout)
 		}
@@ -317,31 +323,23 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 	if len(languages) == 0 {
 		return fmt.Errorf("%s: Go clients are generated; run go test ./... to check the project", dir)
 	}
-	root, err := os.MkdirTemp("", "holon-types-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(root)
+	hasConfig := findUp(dir, "tsconfig.json") != ""
 	slices.Sort(languages)
 	for _, language := range slices.Compact(languages) {
+		if language == "typescript" && !hasConfig {
+			return fmt.Errorf("%s: no tsconfig.json here or in a parent directory; checking a project needs one", dir)
+		}
 		l, program := typeLanguages[language], ""
 		if language == "python" {
 			program = pythonEnvironment(dir)
 		}
 		if program == "" {
+			var err error
 			if program, err = l.localProgram(ctx); err != nil {
 				return err
 			}
 		}
-		checker, err := tooling.File(language, l.checker)
-		p := filepath.Join(root, l.checker)
-		if err == nil {
-			err = os.WriteFile(p, checker, 0o600)
-		}
-		if err != nil {
-			return err
-		}
-		if err = commandenv.RunStreaming(ctx, dir, program, []string{p, "check", ""}, append(commandenv.Environ(o.Env), "PYTHONDONTWRITEBYTECODE=1"), o.Stdout, o.Stderr); err != nil {
+		if err := commandenv.RunStreaming(ctx, dir, program, CheckArgs(CheckSpec{Language: language, HasConfig: hasConfig, DevNull: os.DevNull}), append(commandenv.Environ(o.Env), "PYTHONDONTWRITEBYTECODE=1"), o.Stdout, o.Stderr); err != nil {
 			return fmt.Errorf("%s does not type-check against its typed contracts: %w", filepath.Base(dir), err)
 		}
 	}
@@ -350,15 +348,13 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 }
 
 func pythonEnvironment(dir string) string {
-	for current := range ancestors(dir) {
-		for _, venv := range []string{".venv", "venv"} {
-			if python := filepath.Join(current, venv, "bin", "python"); IsFile(python) {
-				return python
-			}
-		}
+	if python := findUp(dir, filepath.Join(".venv", "bin", "python"), filepath.Join("venv", "bin", "python")); python != "" {
+		return python
 	}
-	if active := os.Getenv("VIRTUAL_ENV"); active != "" && IsFile(filepath.Join(active, "bin", "python")) {
-		return filepath.Join(active, "bin", "python")
+	if active := os.Getenv("VIRTUAL_ENV"); active != "" {
+		if python := filepath.Join(active, "bin", "python"); IsFile(python) {
+			return python
+		}
 	}
 	return ""
 }
@@ -445,10 +441,7 @@ func ResolveDocument(ctx context.Context, source Source, options Options) (*Docu
 	o := options.defaults()
 	switch server := source.Server.(type) {
 	case Path:
-		prepared, err := prepareSource(server)
-		if err == nil {
-			_, err = SnapshotSource(prepared.origin, prepared.origin, "")
-		}
+		prepared, err := prepareSource(server, true)
 		if err != nil {
 			return nil, err
 		}
@@ -604,56 +597,61 @@ func (t *endpointTransport) RoundTrip(request *http.Request) (*http.Response, er
 	return nil, refuse(fmt.Errorf("server refused the request with HTTP %d; %s", response.StatusCode, hint))
 }
 
-func resolveRegistry(ctx context.Context, ref Registry, o Options) (*Document, error) {
+func resolveRegistry(ctx context.Context, ref Registry, o Options) (doc *Document, err error) {
 	label := ref.String()
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("%s: %w", label, err)
+		}
+	}()
 	d, err := mcpregistry.Fetch(ctx, o.HTTPClient, protocol.RegistryRef(ref))
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", label, err)
+		return nil, err
 	}
 	identity := Identity{Name: d.Name, Version: d.Version}
-	for _, pkg := range d.Packages {
-		if pkg.RegistryType != "oci" {
-			continue
-		}
-		named, err := ociimage.Parse(pkg.Identifier)
-		var repository *remote.Repository
-		if err == nil {
-			repository, err = remote.NewRepository(named.Name())
-		}
-		var credential auth.CredentialFunc
-		if err == nil {
-			credential, err = DockerCredential(o.Env)
-		}
-		var descriptor ocispec.Descriptor
-		if err == nil {
-			repository.Client = &auth.Client{Client: o.HTTPClient, Cache: auth.NewCache(), Credential: credential}
-			if descriptor, err = repository.Resolve(ctx, pkg.Identifier); err != nil {
-				err = fmt.Errorf("resolve dependency contract for %s: %w", pkg.Identifier, err)
-			}
-		}
+	if i := slices.IndexFunc(d.Packages, func(p mcpregistry.Package) bool { return p.RegistryType == "oci" }); i >= 0 {
+		id := d.Packages[i].Identifier
+		repo, err := ImageRepository(id, o.Env, o.HTTPClient)
 		var metadata *Document
 		if err == nil {
-			metadata, err = ReadDocument(ctx, repository, descriptor)
+			desc, rErr := repo.Resolve(ctx, id)
+			if rErr != nil {
+				err = fmt.Errorf("resolve dependency contract for %s: %w", id, rErr)
+			} else {
+				metadata, err = ReadDocument(ctx, repo, desc)
+			}
 		}
 		if err != nil {
-			return nil, fmt.Errorf("%s: package %s: %w", label, pkg.Identifier, err)
+			return nil, fmt.Errorf("package %s: %w", id, err)
 		}
-		if metadata == nil {
-			break
+		if metadata != nil {
+			if metadata.Identity != identity {
+				return nil, fmt.Errorf("its contract document belongs to %s", metadata.Identity)
+			}
+			return metadata, nil
 		}
-		if metadata.Identity != identity {
-			return nil, fmt.Errorf("%s: its contract document belongs to %s", label, metadata.Identity)
-		}
-		return metadata, nil
 	}
-	if remote := d.StreamableRemote(); remote != "" {
-		metadata, err := liveContract(ctx, remote, &identity, o.HTTPClient)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", label, err)
-		}
-		return metadata, nil
+	if location := d.StreamableRemote(); location != "" {
+		return liveContract(ctx, location, &identity, o.HTTPClient)
 	}
-	return nil, fmt.Errorf("%s publishes neither an OCI package with a contract nor a streamable-http remote", label)
+	return nil, errors.New("publishes neither an OCI package with a contract nor a streamable-http remote")
+}
+
+func ImageRepository(image string, env []string, client *http.Client) (*remote.Repository, error) {
+	named, err := ociimage.Parse(image)
+	if err != nil {
+		return nil, err
+	}
+	repo, err := remote.NewRepository(named.Name())
+	if err != nil {
+		return nil, err
+	}
+	cred, err := DockerCredential(env)
+	if err != nil {
+		return nil, err
+	}
+	repo.Client = &auth.Client{Client: client, Cache: auth.NewCache(), Credential: cred}
+	return repo, nil
 }
 
 func DockerCredential(env []string) (auth.CredentialFunc, error) {
@@ -677,7 +675,7 @@ func DockerCredential(env []string) (auth.CredentialFunc, error) {
 }
 
 func ReadDocument(ctx context.Context, repository *remote.Repository, descriptor ocispec.Descriptor) (*Document, error) {
-	if !images.IsIndexType(descriptor.MediaType) {
+	if !ociimage.IsIndexType(descriptor.MediaType) {
 		return nil, nil
 	}
 	var index ocispec.Index
@@ -691,9 +689,8 @@ func ReadDocument(ctx context.Context, repository *remote.Repository, descriptor
 }
 
 func liveContract(ctx context.Context, location string, identity *Identity, client *http.Client) (*Document, error) {
-	own, cancel := context.WithCancel(context.Background())
+	own, cancel := context.WithCancel(ctx)
 	defer cancel()
-	defer context.AfterFunc(ctx, cancel)()
 	session, err := dial(own, location, client)
 	if err != nil {
 		return nil, err
@@ -714,19 +711,19 @@ func liveContract(ctx context.Context, location string, identity *Identity, clie
 	if err != nil {
 		return nil, err
 	}
+	id := Identity{}
 	if identity != nil {
-		return NewDocument(&Metadata{Identity: *identity, Schema: contract})
+		id = *identity
+	} else if info := cmp.Or(init.ServerInfo, &mcp.Implementation{}); info.Name != "" {
+		id = Identity{Name: info.Name, Version: cmp.Or(info.Version, unversioned)}
+	} else {
+		return nil, fmt.Errorf("%s: the server does not report its name; give the client an alias", location)
 	}
-	info := cmp.Or(init.ServerInfo, &mcp.Implementation{})
-	var doc *Document
-	err = errors.New("the server does not report its name")
-	if info.Name != "" {
-		doc, err = NewDocument(&Metadata{Identity: Identity{Name: info.Name, Version: cmp.Or(info.Version, unversioned)}, Schema: contract})
-	}
-	if err != nil {
+	doc, err := NewDocument(&Metadata{Identity: id, Schema: contract})
+	if err != nil && identity == nil {
 		return nil, fmt.Errorf("%s: %w; give the client an alias", location, err)
 	}
-	return doc, nil
+	return doc, err
 }
 
 type preparedConsumer struct {
@@ -777,7 +774,7 @@ func (p *Prepared) CheckEntry(consumer string) (entry, language string, ok bool)
 	return filepath.ToSlash(entry), c.server.language(), true
 }
 
-func prepareSource(p Path) (*preparedSource, error) {
+func prepareSource(p Path, snapshot bool) (*preparedSource, error) {
 	origin, entry, err := serverEntry(p.Dir)
 	if err != nil {
 		return nil, err
@@ -794,6 +791,9 @@ func prepareSource(p Path) (*preparedSource, error) {
 	}
 	if p.Served != nil && s.language() != "go" {
 		err = s.extract(p.Served)
+	}
+	if err == nil && snapshot {
+		_, err = SnapshotSource(origin, origin, "")
 	}
 	return s, err
 }
@@ -834,10 +834,7 @@ func prepare(ctx context.Context, consumers []Consumer, options Options, snapsho
 				if _, done := p.paths[server.Dir]; server.Dir == "" || done {
 					continue
 				}
-				s, err := prepareSource(server)
-				if err == nil && snapshot {
-					_, err = SnapshotSource(s.origin, s.origin, "")
-				}
+				s, err := prepareSource(server, snapshot)
 				if err != nil {
 					return nil, err
 				}
@@ -873,16 +870,14 @@ func (p *preparer) resolve(ctx context.Context, source Source) (*Document, error
 			return p.consumers[i].document, err
 		}
 		return NewDocument(dep.metadata)
-	case *Document:
-		return server, nil
-	case OpenAPI:
-		return compileOpenAPI(ctx, server)
+	case Registry, Endpoint:
+		fetched := p.fetched[source.key()]
+		if fetched.err != nil {
+			return nil, fmt.Errorf("%s: %w", source.Server, fetched.err)
+		}
+		return fetched.document, nil
 	}
-	fetched := p.fetched[source.key()]
-	if fetched.err != nil {
-		return nil, fmt.Errorf("%s: %w", source.Server, fetched.err)
-	}
-	return fetched.document, nil
+	return ResolveDocument(ctx, source, Options{})
 }
 
 func (p *preparer) prepareConsumer(ctx context.Context, c *preparedConsumer) error {
@@ -910,7 +905,7 @@ func (p *preparer) prepareConsumer(ctx context.Context, c *preparedConsumer) err
 		identity = m
 	}
 	own := &Metadata{Identity: identity, Schema: schema, Requires: map[string]string{}}
-	contracts, aliases := map[string]*Contract{}, map[string]Server{}
+	aliases := map[string]Server{}
 	for _, source := range c.Sources {
 		meta, err := p.resolve(ctx, source)
 		if err != nil {
@@ -926,14 +921,14 @@ func (p *preparer) prepareConsumer(ctx context.Context, c *preparedConsumer) err
 		if prior, taken := aliases[alias]; taken {
 			return fmt.Errorf("%s: %s and %s both become apps.%s; write ALIAS= for one of them", c.Name, prior, source.Server, alias)
 		}
-		aliases[alias], contracts[alias], own.Requires[alias], p.documents[meta.Digest] = source.Server, meta.Schema, meta.Digest, meta
+		aliases[alias], own.Requires[alias], p.documents[meta.Digest] = source.Server, meta.Digest, meta
 	}
 	document, err := NewDocument(own)
 	if err != nil {
 		return err
 	}
 	for _, target := range c.Targets {
-		if c.packages[target], err = c.clients(target, own, contracts); err != nil {
+		if c.packages[target], err = c.clients(target, own, p.documents); err != nil {
 			return fmt.Errorf("%s: %w", c.Name, err)
 		}
 	}

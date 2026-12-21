@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"iter"
 	"maps"
 	"os"
 	"path/filepath"
@@ -47,21 +46,24 @@ var (
 	pythonClass    = regexp.MustCompile(`(?m)^class (\w+):\n    def __init__\(self, caller: Caller\)`)
 )
 
-func ancestors(dir string) iter.Seq[string] {
-	return func(yield func(string) bool) {
-		for yield(dir) && filepath.Dir(dir) != dir {
-			dir = filepath.Dir(dir)
+func findUp(dir string, rels ...string) string {
+	for ; ; dir = filepath.Dir(dir) {
+		for _, rel := range rels {
+			if p := filepath.Join(dir, rel); IsFile(p) {
+				return p
+			}
+		}
+		if filepath.Dir(dir) == dir {
+			return ""
 		}
 	}
 }
 
 func installedRuntime(root, pkg string) error {
-	for dir := range ancestors(root) {
-		if IsFile(filepath.Join(dir, "node_modules", pkg, "package.json")) {
-			return nil
-		}
+	if findUp(root, filepath.Join("node_modules", pkg, "package.json")) == "" {
+		return fmt.Errorf("%s is not installed for %s; install it before generating types", pkg, root)
 	}
-	return fmt.Errorf("%s is not installed for %s; install it before generating types", pkg, root)
+	return nil
 }
 
 func slotDirectory(dir, target string) string {
@@ -198,7 +200,7 @@ func parseTemplate(text string) *template.Template {
 	return template.Must(template.New("").Funcs(template.FuncMap{"literal": encoded}).Parse(text))
 }
 
-func (c *preparedConsumer) clients(target string, metadata *Metadata, dependencies map[string]*Contract) (map[string][]byte, error) {
+func (c *preparedConsumer) clients(target string, metadata *Metadata, documents map[string]*Document) (map[string][]byte, error) {
 	served, own := c.server != nil || c.ServerUnread, ""
 	switch {
 	case target == TargetUI && metadata.Schema != nil:
@@ -208,10 +210,13 @@ func (c *preparedConsumer) clients(target string, metadata *Metadata, dependenci
 			return nil, fmt.Errorf("cannot derive a client name for the own server from %q; write ALIAS=<own server>", own)
 		}
 	}
-	if _, taken := dependencies[own]; taken {
+	if _, taken := metadata.Requires[own]; taken {
 		return nil, fmt.Errorf("the own server and a dependency both become apps.%s; write ALIAS= for one of them", own)
 	}
-	apps := maps.Clone(dependencies)
+	apps := make(map[string]*Contract, len(metadata.Requires)+1)
+	for alias, ref := range metadata.Requires {
+		apps[alias] = documents[ref].Schema
+	}
 	if own != "" {
 		apps[own] = cmp.Or(metadata.Schema, &Contract{})
 	}

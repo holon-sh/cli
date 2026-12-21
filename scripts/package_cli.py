@@ -12,12 +12,13 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
-from contextlib import chdir
+from contextlib import chdir, contextmanager
 from pathlib import Path
-from typing import NamedTuple
+from typing import Iterator, NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
 NOTICES = ("LICENSE", "NOTICE", "THIRD-PARTY-NOTICES")
+PLATFORM_README = "Platform binary for [holon-types](https://www.npmjs.com/package/holon-types). Install `holon-types` instead.\n"
 
 
 class Target(NamedTuple):
@@ -91,24 +92,31 @@ def build_binary(binary: Path, target: Target, version: str) -> None:
     subprocess.run(["go", "build", "-trimpath", "-buildvcs=false", "-tags", tags, "-ldflags", ldflags, "-o", str(binary), "./cmd/holon"], cwd=ROOT, env=env, check=True)
 
 
+@contextmanager
+def staged(prefix: str) -> Iterator[Path]:
+    with tempfile.TemporaryDirectory(prefix=prefix) as directory:
+        package = Path(directory)
+        for name in NOTICES:
+            shutil.copyfile(ROOT / name, package / name)
+        yield package
+
+
+def install_exec(source: Path, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, dest)
+    dest.chmod(0o755)
+
+
 def write_wheel(dist: Path, metadata: dict, settings: dict, source: Path, binary: Path | None = None) -> None:
     """Build a pdm wheel from source with license files and optional binary."""
     from pdm.backend import build_wheel
     from pdm.backend.config import Config
 
-    with tempfile.TemporaryDirectory(prefix="holon-wheel-") as directory:
-        package = Path(directory)
+    with staged("holon-wheel-") as package:
+        shutil.copytree(source, package, ignore=shutil.ignore_patterns("create", "__pycache__"), dirs_exist_ok=True)
         if binary is not None:
-            shutil.copytree(source / "holon_types", package / "holon_types")
-            (package / "holon_types/bin").mkdir()
-            shutil.copyfile(binary, package / "holon_types/bin/holon")
-            (package / "holon_types/bin/holon").chmod(0o755)
+            install_exec(binary, package / "holon_types/bin/holon")
             shutil.copyfile(ROOT / "README.md", package / "README.md")
-            shutil.copyfile(source / "pyproject.toml", package / "pyproject.toml")
-        else:
-            shutil.copytree(source, package, dirs_exist_ok=True)
-        for name in NOTICES:
-            shutil.copyfile(ROOT / name, package / name)
         config = Config.from_pyproject(package)
         config.metadata.update(metadata)
         config.write_to(package / "pyproject.toml")
@@ -116,15 +124,10 @@ def write_wheel(dist: Path, metadata: dict, settings: dict, source: Path, binary
             build_wheel(str(dist), settings)
 
 
-def write_npm_package(dist: Path, manifest: dict, source: Path, executable: str, readme: Path) -> None:
-    with tempfile.TemporaryDirectory(prefix="holon-npm-") as directory:
-        package = Path(directory)
-        (package / "bin").mkdir()
-        shutil.copyfile(source, package / "bin" / executable)
-        (package / "bin" / executable).chmod(0o755)
-        shutil.copyfile(readme, package / "README.md")
-        for name in NOTICES:
-            shutil.copyfile(ROOT / name, package / name)
+def write_npm_package(dist: Path, manifest: dict, source: Path, executable: str, readme: str) -> None:
+    with staged("holon-npm-") as package:
+        install_exec(source, package / "bin" / executable)
+        (package / "README.md").write_text(readme)
         (package / "package.json").write_text(json.dumps(manifest, indent=2) + "\n")
         subprocess.run(["npm", "pack", "--ignore-scripts", "--offline", "--pack-destination", str(dist)], cwd=package, check=True)
 
@@ -135,7 +138,7 @@ def write_launchers(dist: Path, version: str) -> None:
     for name, executable, readme, dependencies in (("launcher", "holon.js", ROOT, platforms), ("create", "create-holon-app.js", ROOT / "packaging/npm/create", {"dependencies": {"holon-types": version}})):
         source = ROOT / "packaging/npm" / name
         manifest = json.loads((source / "package.json").read_text()) | {"version": version} | dependencies
-        write_npm_package(dist, manifest, source / "bin" / executable, executable, readme / "README.md")
+        write_npm_package(dist, manifest, source / "bin" / executable, executable, (readme / "README.md").read_text())
     write_wheel(dist, {"version": version, "dependencies": [f"holon-types=={version}"]}, {}, ROOT / "packaging/pypi/create")
 
 
@@ -173,7 +176,7 @@ def main() -> None:
                 "repository": {"type": "git", "url": "git+https://github.com/holon-sh/cli.git"},
                 "license": "Apache-2.0", "os": [target.goos], "cpu": [target.npm_cpu],
             }
-            write_npm_package(dist, manifest, binary, "holon", ROOT / "packaging/npm/platform/README.md")
+            write_npm_package(dist, manifest, binary, "holon", PLATFORM_README)
 
 
 if __name__ == "__main__":

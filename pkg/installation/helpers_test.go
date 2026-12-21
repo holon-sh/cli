@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -26,12 +28,11 @@ import (
 	"github.com/opencontainers/go-digest"
 	"github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
-	"k8s.io/apimachinery/pkg/util/wait"
-	testingclock "k8s.io/utils/clock/testing"
 	"oras.land/oras-go/v2/content"
 
 	"github.com/holon-sh/cli/internal/testfiles"
 	sharedcli "github.com/holon-sh/cli/pkg/cli"
+	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
 )
@@ -40,6 +41,9 @@ const (
 	manifestFileName = "holon.yaml"
 	sourcePackage    = `{"private":true,"engines":{"node":">=22.20.0 <23"}}`
 	buildSessionName = "build-session"
+	testHost         = "apps.example"
+	testOrigin       = "https://" + testHost
+	testRegistry     = "registry.example"
 	servedContract   = `{"serverInfo":{"name":"example.com/alpha","version":"1","description":"alpha"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"lookup","inputSchema":{"type":"object"}}]}]}}}`
 )
 
@@ -63,13 +67,26 @@ func httpClient(rt func(*http.Request) (*http.Response, error)) *http.Client {
 	return &http.Client{Transport: roundTripFunc(rt)}
 }
 
-func originClient(server *httptest.Server) *http.Client {
-	transport := server.Client().Transport
-	return httpClient(func(r *http.Request) (*http.Response, error) {
-		clone := r.Clone(r.Context())
-		clone.Host, clone.URL.Host = r.URL.Host, server.Listener.Addr().String()
-		return transport.RoundTrip(clone)
-	})
+type oneConnListener struct{ conn net.Conn }
+
+func (l *oneConnListener) Accept() (net.Conn, error) {
+	c := l.conn
+	if c == nil {
+		return nil, net.ErrClosed
+	}
+	l.conn = nil
+	return c, nil
+}
+func (*oneConnListener) Close() error   { return nil }
+func (*oneConnListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+func muxClient(h http.Handler) *http.Client {
+	dial := func(context.Context, string, string) (net.Conn, error) {
+		c1, c2 := net.Pipe()
+		go func() { _ = (&http.Server{Handler: h, ErrorLog: log.New(io.Discard, "", 0)}).Serve(&oneConnListener{c2}) }()
+		return c1, nil
+	}
+	return &http.Client{Transport: &http.Transport{DialContext: dial, DialTLSContext: dial, DisableKeepAlives: true}}
 }
 
 func assertOrigin(t *testing.T, r *http.Request, want string) {
@@ -102,8 +119,35 @@ type controlFixture struct {
 
 type controlFixtures struct{ entries []controlFixture }
 
-func (f *controlFixtures) Handle(tools []string, match map[string]string, handler http.HandlerFunc) {
+func (f *controlFixtures) on(handler http.HandlerFunc, tools ...string) {
+	f.onMatch(nil, handler, tools...)
+}
+
+func (f *controlFixtures) onMatch(match map[string]string, handler http.HandlerFunc, tools ...string) {
 	f.entries = append(f.entries, controlFixture{tools, match, handler})
+}
+
+var codeByStatus = map[int]string{
+	400: "invalid_request", 403: "forbidden", 404: "not_found",
+	409: "conflict", 412: "precondition_failed", 428: "precondition_required",
+}
+
+func (f *controlFixtures) find(name string, args map[string]any) http.HandlerFunc {
+	for _, specific := range []bool{true, false} {
+		for _, fx := range slices.Backward(f.entries) {
+			if (len(fx.match) > 0) != specific || !slices.Contains(fx.tools, name) {
+				continue
+			}
+			matched := true
+			for k, v := range fx.match {
+				matched = matched && args[k] == v
+			}
+			if matched {
+				return fx.handler
+			}
+		}
+	}
+	return nil
 }
 
 func newControlFixtures(t *testing.T, mux *http.ServeMux) *controlFixtures {
@@ -138,46 +182,36 @@ func newControlFixtures(t *testing.T, mux *http.ServeMux) *controlFixtures {
 		}
 		var args map[string]any
 		_ = json.Unmarshal(req.Params.Arguments, &args)
-		for _, fx := range fixtures.entries {
-			matched := slices.Contains(fx.tools, req.Params.Name)
-			for k, v := range fx.match {
-				matched = matched && args[k] == v
-			}
-			if !matched {
-				continue
-			}
-			r.Body = io.NopCloser(bytes.NewReader(req.Params.Arguments))
-			rec := httptest.NewRecorder()
-			fx.handler(rec, r)
-			if rec.Code == 401 || rec.Code == 503 {
-				w.WriteHeader(rec.Code)
-				_, _ = w.Write(rec.Body.Bytes())
-				return
-			}
-			if rec.Code >= 400 {
-				code := map[int]string{
-					400: "invalid_request", 403: "forbidden", 404: "not_found",
-					409: "conflict", 412: "precondition_failed", 428: "precondition_required",
-				}[rec.Code]
-				if code == "" {
-					t.Fatalf("unexpected fixture status %d", rec.Code)
-				}
-				writeJSON(w, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": mcp.CallToolResult{
-					IsError: true, StructuredContent: protocol.ErrorResponse{Error: protocol.Error{Code: code, Message: http.StatusText(rec.Code)}},
-				}})
-				return
-			}
-			var output any
-			if err := json.Unmarshal(rec.Body.Bytes(), &output); err != nil {
-				t.Errorf("invalid tool fixture output: %s", rec.Body)
-				http.Error(w, "fixture", http.StatusInternalServerError)
-				return
-			}
-			writeJSON(w, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": mcp.CallToolResult{StructuredContent: output}})
+		handler := fixtures.find(req.Params.Name, args)
+		if handler == nil {
+			t.Errorf("unexpected tool %s: %s", req.Params.Name, req.Params.Arguments)
+			http.NotFound(w, r)
 			return
 		}
-		t.Errorf("unexpected tool %s: %s", req.Params.Name, req.Params.Arguments)
-		http.NotFound(w, r)
+		r.Body = io.NopCloser(bytes.NewReader(req.Params.Arguments))
+		rec := httptest.NewRecorder()
+		handler(rec, r)
+		if rec.Code == 401 || rec.Code == 503 {
+			w.WriteHeader(rec.Code)
+			_, _ = w.Write(rec.Body.Bytes())
+			return
+		}
+		if rec.Code >= 400 {
+			code := codeByStatus[rec.Code]
+			if code == "" {
+				t.Fatalf("unexpected fixture status %d", rec.Code)
+			}
+			writeJSON(w, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": mcp.CallToolResult{
+				IsError: true, StructuredContent: protocol.ErrorResponse{Error: protocol.Error{Code: code, Message: http.StatusText(rec.Code)}},
+			}})
+			return
+		}
+		if !json.Valid(rec.Body.Bytes()) {
+			t.Errorf("invalid tool fixture output: %s", rec.Body)
+			http.Error(w, "fixture", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": mcp.CallToolResult{StructuredContent: json.RawMessage(rec.Body.Bytes())}})
 	})
 	return fixtures
 }
@@ -205,24 +239,24 @@ func (w *observedOutput) String() string {
 	return w.buffer.String()
 }
 
-func mountDeviceAuth(t *testing.T, mux *http.ServeMux, issuer func() string,
+func mountDeviceAuth(t *testing.T, mux *http.ServeMux, issuer string,
 	check func(*http.Request), expiresIn, interval int64, tokenHandler http.HandlerFunc,
 ) {
 	t.Helper()
 	if check == nil {
 		check = func(*http.Request) {}
 	}
+	base := strings.TrimSuffix(issuer, "/")
 	mux.HandleFunc(protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
 		check(r)
 		writeJSON(w, protocol.Info{
 			Installation: protocol.InstallationReference{Origin: "https://" + r.Host, UID: "test-installation"}, Version: "test",
-			OAuth: &protocol.OAuthInfo{Issuer: issuer(), AdminAudience: adminAudience(strings.TrimSuffix(issuer(), "/")), CLIClientID: "cli-test"},
+			OAuth: &protocol.OAuthInfo{Issuer: issuer, AdminAudience: adminAudience(base), CLIClientID: "cli-test"},
 		})
 	})
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
-		base := strings.TrimSuffix(issuer(), "/")
 		writeJSON(w, map[string]any{
-			"issuer": issuer(), "token_endpoint": base + "/token-exchange",
+			"issuer": issuer, "token_endpoint": base + "/token-exchange",
 			"device_authorization_endpoint": base + "/device-authorization", "revocation_endpoint": base + "/revoke",
 		})
 	})
@@ -239,7 +273,7 @@ func mountDeviceAuth(t *testing.T, mux *http.ServeMux, issuer func() string,
 		}
 		writeJSON(w, map[string]any{
 			"device_code": "device-secret", "user_code": "ABCD-EFGH",
-			"verification_uri": issuer() + "/activate", "expires_in": expiresIn, "interval": interval,
+			"verification_uri": issuer + "/activate", "expires_in": expiresIn, "interval": interval,
 		})
 	})
 	mux.HandleFunc("/token-exchange", func(w http.ResponseWriter, r *http.Request) {
@@ -252,49 +286,6 @@ func mountDeviceAuth(t *testing.T, mux *http.ServeMux, issuer func() string,
 			t.Errorf("unexpected token request target: %s", r.Form.Encode())
 		}
 		tokenHandler(w, r)
-	})
-}
-
-func machineAuthServer(t *testing.T, tokenHandler http.HandlerFunc) *httptest.Server {
-	t.Helper()
-	var server *httptest.Server
-	mux := http.NewServeMux()
-	mux.HandleFunc(protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
-		assertOrigin(t, r, strings.TrimPrefix(server.URL, "https://"))
-		writeJSON(w, protocol.Info{
-			Installation: protocol.InstallationReference{Origin: server.URL, UID: "test-installation"}, Version: "test",
-			OAuth: &protocol.OAuthInfo{Issuer: "https://identity.example/realm", AdminAudience: adminAudience(server.URL), CLIClientID: "human-cli"},
-		})
-	})
-	mux.HandleFunc("/realm/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
-		assertOrigin(t, r, "identity.example")
-		writeJSON(w, map[string]any{"issuer": "https://identity.example/realm", "token_endpoint": "https://identity.example/token"})
-	})
-	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
-		assertOrigin(t, r, "identity.example")
-		tokenHandler(w, r)
-	})
-	server = httptest.NewTLSServer(mux)
-	t.Cleanup(server.Close)
-	return server
-}
-
-// signIn runs holon login against mux, then waits out the device flow's polling interval.
-func signIn(t *testing.T, auth ClientConfig, origin string, mux *http.ServeMux) {
-	t.Helper()
-	auth.Origin = ""
-	auth.HTTPClient = httpClient(func(r *http.Request) (*http.Response, error) {
-		clone := r.Clone(r.Context())
-		clone.Host = r.URL.Host
-		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, clone)
-		return rec.Result(), nil
-	})
-	synctest.Test(t, func(t *testing.T) {
-		if err := executeCommand(t.Context(), []string{"login", origin}, nil, nil, commandConfig{Auth: auth}); err != nil {
-			t.Fatalf("login %s: %v", origin, err)
-		}
-		time.Sleep(time.Minute)
 	})
 }
 
@@ -311,17 +302,6 @@ func executeCommandWithInput(ctx context.Context, args []string, stdin io.Reader
 	cmd.SetOut(cmp.Or(stdout, io.Discard))
 	cmd.SetErr(cmp.Or(stderr, io.Discard))
 	return cmd.ExecuteContext(ctx)
-}
-
-func stepUntil(t *testing.T, fc *testingclock.FakeClock, step time.Duration, observed func() bool) {
-	t.Helper()
-	ok(t, wait.PollUntilContextTimeout(t.Context(), 5*time.Millisecond, 10*time.Second, true, func(context.Context) (bool, error) {
-		if observed() {
-			return true, nil
-		}
-		fc.Step(step)
-		return false, nil
-	}))
 }
 
 type fakeWatcher chan fsnotify.Event
@@ -353,57 +333,76 @@ func (f *fakeFiles) save(t *testing.T, root string, files map[string]string) {
 }
 
 type runHarness struct {
-	mux            *http.ServeMux
-	control        *controlFixtures
-	server         *httptest.Server
-	registry       *imageRegistry
-	registryServer *httptest.Server
-	baseHost       string
-	files          fakeFiles
-	run            commandConfig
+	mux       *http.ServeMux
+	control   *controlFixtures
+	registry  *imageRegistry
+	baseHost  string
+	grantHost string
+	onAuth    func(*http.Request)
+	onToken   http.HandlerFunc
+	files     fakeFiles
+	run       commandConfig
 }
+
+func (h *runHarness) origin() string { return "https://" + h.baseHost }
 
 func newRunHarness(t *testing.T) *runHarness {
 	t.Helper()
-	h := &runHarness{mux: http.NewServeMux()}
-	h.registry, h.registryServer = buildRegistry(t)
+	h := &runHarness{mux: http.NewServeMux(), registry: &imageRegistry{items: map[string]registryItem{}}, baseHost: testHost}
 	h.control = newControlFixtures(t, h.mux)
-	h.control.Handle([]string{protocol.ToolGetIdentity}, nil, func(w http.ResponseWriter, _ *http.Request) {
+	h.control.on(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, map[string]any{"identity": map[string]any{"issuer": "https://identity.example", "subject": "user-1"}})
-	})
-	mountDeviceAuth(t, h.mux, func() string { return h.server.URL + "/" },
-		func(r *http.Request) { assertOrigin(t, r, h.baseHost) }, 3600, 1, func(w http.ResponseWriter, _ *http.Request) {
-			writeJSON(w, map[string]any{"token_type": "Bearer", "access_token": "access-token", "refresh_token": "refresh-token", "expires_in": 3600})
+	}, protocol.ToolGetIdentity)
+	h.control.on(func(w http.ResponseWriter, r *http.Request) {
+		if h.grantHost != "" {
+			assertOrigin(t, r, h.grantHost)
+		}
+		var input protocol.UploadRequest
+		if err := json.NewDecoder(r.Body).Decode(&input); err != nil || len(input.Apps) == 0 {
+			t.Errorf("upload grant request = %#v, %v", input, err)
+		}
+		repos := map[string]string{}
+		for _, app := range input.Apps {
+			repos[app] = "holon/upload/" + app
+		}
+		writeJSON(w, protocol.UploadGrant{
+			Grant: "grant-secret", Registry: testRegistry, Repositories: repos,
+			ExpiresAt: time.Now().Add(time.Hour).Format(time.RFC3339),
 		})
+	}, protocol.ToolUploadGrant)
+	mountDeviceAuth(t, h.mux, h.origin()+"/", func(r *http.Request) {
+		assertOrigin(t, r, h.baseHost)
+		if h.onAuth != nil {
+			h.onAuth(r)
+		}
+	}, 3600, 1, func(w http.ResponseWriter, r *http.Request) {
+		if h.onToken != nil {
+			h.onToken(w, r)
+			return
+		}
+		writeJSON(w, map[string]any{"token_type": "Bearer", "access_token": "access-token", "refresh_token": "refresh-token", "expires_in": 3600})
+	})
 	return h
 }
 
-func (h *runHarness) start(t *testing.T) {
+func (h *runHarness) start(t *testing.T)       { t.Helper(); h.init(t, false) }
+func (h *runHarness) startSynced(t *testing.T) { t.Helper(); h.init(t, true) }
+
+func (h *runHarness) init(t *testing.T, synced bool) {
 	t.Helper()
-	h.server = httptest.NewTLSServer(h.mux)
-	t.Cleanup(h.server.Close)
-	h.baseHost = strings.TrimPrefix(h.server.URL, "https://")
 	auth := ClientConfig{
-		Env: []string{"DOCKER_HOST=unix:///tmp/holon-test.sock"}, ConfigDir: t.TempDir(),
-		HTTPClient: originClient(h.server),
+		Env: []string{"DOCKER_HOST=unix:///tmp/holon-test.sock"}, ConfigDir: t.TempDir(), HTTPClient: muxClient(h.mux),
 	}
-	signIn(t, auth, h.server.URL, h.mux)
-	registry, registryHost := h.registryServer, strings.TrimPrefix(h.registryServer.URL, "https://")
-	h.run = commandConfig{
-		RegistryHTTPClient: httpClient(func(r *http.Request) (*http.Response, error) {
-			original := r
-			r = r.Clone(r.Context())
-			if r.URL.Host == "registry.example" {
-				r.URL.Host, r.Host = registryHost, registryHost
-			}
-			resp, err := registry.Client().Transport.RoundTrip(r)
-			if resp != nil {
-				resp.Request = original
-			}
-			return resp, err
-		}),
-		Auth: auth, watch: h.files.watch,
+	login := func(t *testing.T) {
+		ok(t, executeCommand(t.Context(), []string{"login", h.origin()}, nil, nil, commandConfig{Auth: auth}))
+		time.Sleep(defaultHTTPTimeout)
 	}
+	if synced {
+		login(t)
+	} else {
+		synctest.Test(t, login)
+	}
+	h.run = commandConfig{RegistryHTTPClient: muxClient(h.registry), Auth: auth, watch: h.files.watch}
 }
 
 func startDev(t *testing.T, config commandConfig, args ...string) (stdout, stderr *observedOutput, stop func() error) {
@@ -420,20 +419,16 @@ type registryItem struct {
 }
 
 type imageRegistry struct {
-	mu      sync.Mutex
-	items   map[string]registryItem
-	uploads int
-}
-
-func buildRegistry(t *testing.T) (*imageRegistry, *httptest.Server) {
-	t.Helper()
-	fixture := &imageRegistry{items: map[string]registryItem{}}
-	server := httptest.NewTLSServer(fixture)
-	t.Cleanup(server.Close)
-	return fixture, server
+	mu        sync.Mutex
+	items     map[string]registryItem
+	uploads   int
+	onRequest func(http.ResponseWriter, *http.Request) bool
 }
 
 func (r *imageRegistry) ServeHTTP(w http.ResponseWriter, request *http.Request) {
+	if r.onRequest != nil && r.onRequest(w, request) {
+		return
+	}
 	p, body := strings.TrimPrefix(request.URL.Path, "/v2/"), []byte(nil)
 	if user, password, _ := request.BasicAuth(); strings.HasPrefix(p, "holon/") && (user != protocol.UploadUsername || password != "grant-secret") {
 		w.Header().Set("WWW-Authenticate", `Basic realm="registry"`)
@@ -444,7 +439,6 @@ func (r *imageRegistry) ServeHTTP(w http.ResponseWriter, request *http.Request) 
 		body, _ = io.ReadAll(request.Body)
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	q := request.URL.Query()
 	if repo, _, ok := strings.Cut(p, "/blobs/uploads"); ok {
 		loc, status, blobs := repo+"/blobs/uploads/"+strconv.Itoa(r.uploads), http.StatusAccepted, repo+"/blobs/"
@@ -456,6 +450,7 @@ func (r *imageRegistry) ServeHTTP(w http.ResponseWriter, request *http.Request) 
 		} else {
 			r.uploads++
 		}
+		r.mu.Unlock()
 		w.Header().Set("Location", "/v2/"+loc)
 		w.WriteHeader(status)
 		return
@@ -466,17 +461,20 @@ func (r *imageRegistry) ServeHTTP(w http.ResponseWriter, request *http.Request) 
 		_ = json.Unmarshal(body, &refs)
 		for _, blob := range append(refs.Layers, refs.Config) {
 			if _, ok := r.items[repo+"/blobs/"+blob.Digest.String()]; blob.Digest != "" && !ok {
+				r.mu.Unlock()
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
 		}
 		item := registryItem{mediaType: request.Header.Get("Content-Type"), data: body}
 		r.items[p], r.items[repo+"/manifests/"+digest.FromBytes(body).String()] = item, item
+		r.mu.Unlock()
 		w.Header().Set("Docker-Content-Digest", digest.FromBytes(body).String())
 		w.WriteHeader(http.StatusCreated)
 		return
 	}
 	item, found := r.items[p]
+	r.mu.Unlock()
 	if !found {
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -499,25 +497,27 @@ func (r *imageRegistry) add(repo, kind, mediaType string, value any) ocispec.Des
 	return d
 }
 
+func (r *imageRegistry) addManifest(repo, artifactType string, cfg ocispec.Descriptor, layers []ocispec.Descriptor, ann map[string]string) ocispec.Descriptor {
+	return r.add(repo, "manifests", ocispec.MediaTypeImageManifest, ocispec.Manifest{
+		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageManifest,
+		ArtifactType: artifactType, Config: cfg, Layers: layers, Annotations: ann,
+	})
+}
+
 func (r *imageRegistry) addImage(repo string, config ocispec.ImageConfig) ocispec.Descriptor {
 	layer := r.add(repo, "blobs", ocispec.MediaTypeImageLayer, []byte("system"))
 	platform := ocispec.Platform{OS: "linux", Architecture: "amd64"}
-	img := r.add(repo, "manifests", ocispec.MediaTypeImageManifest, ocispec.Manifest{
-		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageManifest, Layers: []ocispec.Descriptor{layer},
-		Config: r.add(repo, "blobs", ocispec.MediaTypeImageConfig, ocispec.Image{
-			Platform: platform, Config: config, RootFS: ocispec.RootFS{Type: "layers", DiffIDs: []digest.Digest{layer.Digest}},
-			History: []ocispec.History{{CreatedBy: "original image"}},
-		}),
+	cfg := r.add(repo, "blobs", ocispec.MediaTypeImageConfig, ocispec.Image{
+		Platform: platform, Config: config, RootFS: ocispec.RootFS{Type: "layers", DiffIDs: []digest.Digest{layer.Digest}},
+		History: []ocispec.History{{CreatedBy: "original image"}},
 	})
+	img := r.addManifest(repo, "", cfg, []ocispec.Descriptor{layer}, nil)
 	img.Platform = &platform
 	return img
 }
 
 func (r *imageRegistry) addIndex(repo string, config ocispec.ImageConfig) ocispec.Descriptor {
-	return r.add(repo, "manifests", ocispec.MediaTypeImageIndex, ocispec.Index{
-		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageIndex,
-		Manifests: []ocispec.Descriptor{r.addImage(repo, config)},
-	})
+	return r.add(repo, "manifests", ocispec.MediaTypeImageIndex, ociimage.IndexBytes("", []ocispec.Descriptor{r.addImage(repo, config)}, nil))
 }
 
 func (r *imageRegistry) fetch(repo string) content.Fetcher {
@@ -541,14 +541,8 @@ func (r *imageRegistry) addFrozenImage(app string, base digest.Digest) digest.Di
 		layers = append(layers, r.add(repo, "blobs", ocispec.MediaTypeImageLayerZstd, []byte(layer+" of "+app)))
 		image.RootFS.DiffIDs = append(image.RootFS.DiffIDs, digest.FromString("tar "+layer+" of "+app))
 	}
-	return r.add(repo, "manifests", ocispec.MediaTypeImageManifest, ocispec.Manifest{
-		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageManifest, Layers: layers,
-		Config: r.add(repo, "blobs", ocispec.MediaTypeImageConfig, image), Annotations: map[string]string{ocispec.AnnotationBaseImageDigest: base.String()},
-	}).Digest
-}
-
-func buildGrant(server *httptest.Server) protocol.UploadGrant {
-	return protocol.UploadGrant{Grant: "grant-secret", Registry: strings.TrimPrefix(server.URL, "https://"), Repositories: map[string]string{"alpha": "holon/upload/alpha"}}
+	return r.addManifest(repo, "", r.add(repo, "blobs", ocispec.MediaTypeImageConfig, image), layers,
+		map[string]string{ocispec.AnnotationBaseImageDigest: base.String()}).Digest
 }
 
 type buildCall struct {
@@ -578,7 +572,7 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 	session := protocol.SessionResponse{
 		Name: buildSessionName, UID: "build-uid", Revision: "1", Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: "True"}},
 	}
-	h.control.Handle([]string{protocol.ToolCreateSession}, nil, func(w http.ResponseWriter, r *http.Request) {
+	h.control.on(func(w http.ResponseWriter, r *http.Request) {
 		assertOrigin(t, r, "dev."+h.baseHost)
 		var req protocol.AppsRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -594,8 +588,8 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 		f.running = req.Apps
 		f.mu.Unlock()
 		writeJSON(w, session)
-	})
-	h.control.Handle([]string{protocol.ToolGetAppContract}, map[string]string{"session": buildSessionName}, func(w http.ResponseWriter, r *http.Request) {
+	}, protocol.ToolCreateSession)
+	h.control.onMatch(map[string]string{"session": buildSessionName}, func(w http.ResponseWriter, r *http.Request) {
 		name := toolArgs(r)["app"]
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -604,8 +598,8 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 			return
 		}
 		writeJSON(w, json.RawMessage(servedContract))
-	})
-	h.control.Handle([]string{protocol.ToolGetSession, protocol.ToolDeleteSession}, map[string]string{"session": buildSessionName}, func(w http.ResponseWriter, r *http.Request) {
+	}, protocol.ToolGetAppContract)
+	h.control.onMatch(map[string]string{"session": buildSessionName}, func(w http.ResponseWriter, r *http.Request) {
 		if toolName(r) == protocol.ToolGetSession {
 			writeJSON(w, session)
 			return
@@ -614,7 +608,7 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 		f.deleted++
 		f.mu.Unlock()
 		writeJSON(w, protocol.DeleteSessionResult{Deleted: true})
-	})
+	}, protocol.ToolGetSession, protocol.ToolDeleteSession)
 	h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/build", func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
 		if err != nil || r.PathValue("id") != buildSessionName {
@@ -652,7 +646,7 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 
 func assembledImage(t *testing.T, registry *imageRegistry, image string) (index ocispec.Index, manifest ocispec.Manifest, config ocispec.Image) {
 	t.Helper()
-	repo, ref, _ := strings.Cut(strings.TrimPrefix(image, "registry.example/"), "@")
+	repo, ref, _ := strings.Cut(strings.TrimPrefix(image, testRegistry+"/"), "@")
 	read := func(name string, v any) {
 		registry.mu.Lock()
 		defer registry.mu.Unlock()
