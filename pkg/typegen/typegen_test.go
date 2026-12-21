@@ -402,6 +402,26 @@ func TestRelaxOutputSchema(t *testing.T) {
 	if ap, ok := sharedDefs[nestedSummaryName].(map[string]any)["additionalProperties"].(bool); !ok || ap {
 		t.Fatalf("nested property strict clone %s lost additionalProperties:false: %v", nestedSummaryName, sharedDefs[nestedSummaryName])
 	}
+
+	// Percent-encoded def names stay resolvable and embedded $id resources remain intact.
+	encoded := json.RawMessage(`{
+		"type": "object",
+		"$defs": {"A%20B": {"type": "object", "properties": {"id": {"type": "string"}}, "additionalProperties": false}},
+		"properties": {
+			"u": {"oneOf": [{"$ref": "#/$defs/A%2520B"}, {"type": "string"}]},
+			"embedded": {"$id": "https://example.com/sub", "$defs": {"V": {"type": "object", "additionalProperties": false}}, "oneOf": [{"$ref": "#/$defs/V"}, {"type": "string"}]}
+		}
+	}`)
+	var encParsed map[string]any
+	ok(t, json.Unmarshal(relaxOutputSchema(encoded), &encParsed))
+	uRef := encParsed["properties"].(map[string]any)["u"].(map[string]any)["oneOf"].([]any)[0].(map[string]any)["$ref"].(string)
+	if _, _, resolved := resolvePointer(encParsed, uRef); !resolved {
+		t.Fatalf("percent-encoded strict ref %q did not resolve in %v", uRef, encParsed["$defs"])
+	}
+	embRef := encParsed["properties"].(map[string]any)["embedded"].(map[string]any)["oneOf"].([]any)[0].(map[string]any)["$ref"].(string)
+	if embRef != "#/$defs/V" {
+		t.Fatalf("embedded $id ref was rewritten to %q, want #/$defs/V", embRef)
+	}
 }
 
 func TestCheck(t *testing.T) {

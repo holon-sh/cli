@@ -195,21 +195,26 @@ func relaxOutputSchema(raw json.RawMessage) json.RawMessage {
 	strictBodies := map[string]any{}
 	hasDynamicSensitive := false
 
-	var transform func(v any, strict bool) any
+	var transform func(v any, strict, root bool) any
 	ensureStrict := func(target any, targetPath string) string {
 		if existing, ok := strictRefs[targetPath]; ok {
 			return existing
 		}
 		name := strictDefName(targetPath, usedDefs)
-		ref := "#/" + defSection + "/" + escapePointer(name)
+		ref := "#/" + defSection + "/" + url.PathEscape(escapePointer(name))
 		strictRefs[targetPath] = ref
-		strictBodies[name] = transform(target, true)
+		strictBodies[name] = transform(target, true, false)
 		return ref
 	}
 
-	transform = func(v any, strict bool) any {
+	transform = func(v any, strict, root bool) any {
 		switch v := v.(type) {
 		case map[string]any:
+			if !root {
+				if _, hasID := v["$id"].(string); hasID {
+					return v
+				}
+			}
 			out := make(map[string]any, len(v))
 			_, hasMaxContains := v["maxContains"]
 			for _, k := range slices.Sorted(maps.Keys(v)) {
@@ -243,18 +248,18 @@ func relaxOutputSchema(raw json.RawMessage) json.RawMessage {
 					if named, ok := member.(map[string]any); ok {
 						sub := make(map[string]any, len(named))
 						for _, name := range slices.Sorted(maps.Keys(named)) {
-							sub[name] = transform(named[name], strict)
+							sub[name] = transform(named[name], strict, false)
 						}
 						out[k] = sub
 					} else {
 						out[k] = member
 					}
 				case "oneOf", "not", "if":
-					out[k] = transform(member, true)
+					out[k] = transform(member, true, false)
 				case "contains":
-					out[k] = transform(member, strict || hasMaxContains)
+					out[k] = transform(member, strict || hasMaxContains, false)
 				case "additionalProperties", "unevaluatedProperties", "propertyNames", "items", "prefixItems", "additionalItems", "unevaluatedItems", "then", "else", "contentSchema", "allOf", "anyOf":
-					out[k] = transform(member, strict)
+					out[k] = transform(member, strict, false)
 				default:
 					out[k] = member
 				}
@@ -263,7 +268,7 @@ func relaxOutputSchema(raw json.RawMessage) json.RawMessage {
 		case []any:
 			out := make([]any, len(v))
 			for i, item := range v {
-				out[i] = transform(item, strict)
+				out[i] = transform(item, strict, false)
 			}
 			return out
 		default:
@@ -271,7 +276,7 @@ func relaxOutputSchema(raw json.RawMessage) json.RawMessage {
 		}
 	}
 
-	result := transform(orig, false)
+	result := transform(orig, false, true)
 	if hasDynamicSensitive {
 		return raw
 	}
