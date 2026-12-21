@@ -175,24 +175,37 @@ func selectConsumers(cmd *cobra.Command, servers []string, resolve, requireRunti
 }
 
 func enclosingProjectFile(dir string) string {
-	for cur, parent := dir, filepath.Dir(dir); parent != cur; cur, parent = parent, filepath.Dir(parent) {
+	check := func(parent string) string {
 		file := ProjectFile(parent)
 		if file == "" {
-			continue
+			return ""
 		}
 		data, err := os.ReadFile(file)
 		if err != nil {
-			continue
+			return ""
 		}
 		var project projectFile
 		if yaml.Unmarshal(data, &project) != nil {
-			continue
+			return ""
 		}
 		for _, app := range project.Apps {
 			if app.Path != "" && !filepath.IsAbs(app.Path) {
 				if p, err := clientDir(filepath.Join(parent, app.Path)); err == nil && p == dir {
 					return file
 				}
+			}
+		}
+		return ""
+	}
+	for cur, parent := dir, filepath.Dir(dir); parent != cur; cur, parent = parent, filepath.Dir(parent) {
+		if file := check(parent); file != "" {
+			return file
+		}
+	}
+	if cwd, err := clientDir("."); err == nil {
+		for cur, parent := cwd, ""; cur != parent; parent, cur = cur, filepath.Dir(cur) {
+			if file := check(cur); file != "" {
+				return file
 			}
 		}
 	}

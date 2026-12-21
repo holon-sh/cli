@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/google/jsonschema-go/jsonschema"
+
 	"github.com/holon-sh/cli/internal/flong"
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
@@ -309,25 +311,9 @@ func Changes(expected, published *Metadata) []string {
 	return changes
 }
 
-const (
-	schemaNull uint8 = 1 << iota
-	schemaBool
-	schemaObject
-	schemaArray
-	schemaNumber
-	schemaInteger
-	schemaString
-	schemaAll = schemaNull | schemaBool | schemaObject | schemaArray | schemaNumber | schemaInteger | schemaString
-)
-
-var schemaTypeMasks = map[string]uint8{
-	"null": schemaNull, "boolean": schemaBool, "object": schemaObject, "array": schemaArray,
-	"number": schemaNumber | schemaInteger, "integer": schemaInteger, "string": schemaString,
-}
-
 func ValidateBinding(contract *Contract) error {
 	if contract == nil {
-		return errors.New("binding provider must expose bind and unbind tools")
+		return errors.New("binding must expose bind and unbind tools")
 	}
 	tools := make(map[string]Tool, len(contract.Tools))
 	for _, tool := range contract.Tools {
@@ -336,53 +322,149 @@ func ValidateBinding(contract *Contract) error {
 	for _, name := range []string{protocol.ToolBind, protocol.ToolUnbind} {
 		tool, ok := tools[name]
 		if !ok {
-			return fmt.Errorf("binding provider must expose tool %q", name)
+			return fmt.Errorf("binding must expose tool %q", name)
 		}
-		var root map[string]any
-		if json.Unmarshal(tool.Input, &root) != nil {
-			return fmt.Errorf("binding provider tool %q must accept an object with required string parameters app and session", name)
+		_, resolved, err := resolveSchema(tool.Input)
+		if err != nil {
+			return fmt.Errorf("binding tool %q has an invalid inputSchema: %w", name, err)
 		}
-		if t, has := root["type"]; has && t != "object" {
-			return fmt.Errorf("binding provider tool %q must accept an object with required string parameters app and session", name)
+		if resolved.Validate("orders") == nil || resolved.Validate([]any{}) == nil ||
+			resolved.Validate(map[string]any{"app": "orders", "session": "production"}) != nil ||
+			resolved.Validate(map[string]any{"app": "billing-api", "session": "dev-1"}) != nil {
+			return fmt.Errorf("binding tool %q must accept an object with required string parameters app and session", name)
 		}
-		props, _ := root["properties"].(map[string]any)
-		var required []string
-		if rawReq, ok := root["required"].([]any); ok {
-			for _, r := range rawReq {
-				if s, ok := r.(string); ok {
-					required = append(required, s)
-				}
+		for _, missing := range []map[string]any{{}, {"app": "orders"}, {"session": "production"}} {
+			if resolved.Validate(missing) == nil {
+				return fmt.Errorf("binding tool %q must require string parameters app and session", name)
 			}
 		}
-		for _, param := range []string{"app", "session"} {
-			mask, ok := schemaTypes(root, props[param], 0)
-			if !slices.Contains(required, param) || !ok || mask != schemaString {
-				return fmt.Errorf("binding provider tool %q must declare required string parameter %q", name, param)
+		for _, bad := range []any{1, true, nil, []any{}, map[string]any{}} {
+			if resolved.Validate(map[string]any{"app": bad, "session": "production"}) == nil ||
+				resolved.Validate(map[string]any{"app": "orders", "session": bad}) == nil {
+				return fmt.Errorf("binding tool %q parameters app and session must accept only strings", name)
 			}
-		}
-		if slices.ContainsFunc(required, func(r string) bool { return r != "app" && r != "session" }) {
-			return fmt.Errorf("binding provider tool %q cannot require parameters other than app and session", name)
 		}
 	}
 	if bind := tools[protocol.ToolBind]; len(bind.Output) != 0 {
-		var root map[string]any
-		if json.Unmarshal(bind.Output, &root) != nil {
-			return fmt.Errorf("binding provider tool %q outputSchema must be an object", protocol.ToolBind)
+		schema, resolved, err := resolveSchema(bind.Output)
+		if err != nil {
+			return fmt.Errorf("binding tool %q has an invalid outputSchema: %w", protocol.ToolBind, err)
 		}
-		if t, has := root["type"]; has && t != "object" {
-			return fmt.Errorf("binding provider tool %q outputSchema must be an object", protocol.ToolBind)
+		if resolved.Validate("x") == nil || resolved.Validate([]any{}) == nil {
+			return fmt.Errorf("binding tool %q outputSchema must be an object", protocol.ToolBind)
 		}
-		if props, _ := root["properties"].(map[string]any); len(props) != 0 {
-			env, hasEnv := props["env"]
-			egress, hasEgress := props["egress"]
-			envMask, envOK := schemaTypes(root, env, 0)
-			egressMask, egressOK := schemaTypes(root, egress, 0)
-			if !hasEnv && !hasEgress || hasEnv && (!envOK || envMask&schemaObject == 0) || hasEgress && (!egressOK || egressMask&schemaArray == 0) {
-				return fmt.Errorf("binding provider tool %q outputSchema must declare compatible env or egress properties", protocol.ToolBind)
+		sampleEnv := map[string]any{"DATABASE_URL": "postgres://db"}
+		sampleEgress := []any{map[string]any{"host": "db.example.com", "ports": []any{5432}}}
+		if len(schema.Properties) != 0 {
+			envSchema, hasEnv := schema.Properties["env"]
+			_, hasEgress := schema.Properties["egress"]
+			if !hasEnv && !hasEgress {
+				return fmt.Errorf("binding tool %q outputSchema must declare compatible env or egress properties", protocol.ToolBind)
 			}
+			valid := map[string]any{}
+			if hasEnv {
+				if envSchema != nil {
+					if name, ok := strings.CutPrefix(envSchema.Ref, "#/$defs/"); ok && schema.Defs[name] != nil {
+						envSchema = schema.Defs[name]
+					}
+					if len(envSchema.Required) > 0 {
+						sampleEnv = make(map[string]any, len(envSchema.Required))
+						for _, key := range envSchema.Required {
+							sampleEnv[key] = "value"
+						}
+					}
+				}
+				valid["env"] = sampleEnv
+			}
+			if hasEgress {
+				valid["egress"] = sampleEgress
+			}
+			if resolved.Validate(valid) != nil {
+				return fmt.Errorf("binding tool %q outputSchema must declare compatible env or egress properties", protocol.ToolBind)
+			}
+		} else if resolved.Validate(map[string]any{"env": sampleEnv, "egress": sampleEgress}) != nil &&
+			resolved.Validate(map[string]any{"env": sampleEnv}) != nil &&
+			resolved.Validate(map[string]any{"egress": sampleEgress}) != nil {
+			return fmt.Errorf("binding tool %q outputSchema must declare compatible env or egress properties", protocol.ToolBind)
 		}
 	}
 	return nil
+}
+
+func resolveSchema(raw json.RawMessage) (*jsonschema.Schema, *jsonschema.Resolved, error) {
+	if hasRefCycle(raw) {
+		return nil, nil, errors.New("cyclic $ref")
+	}
+	var schema jsonschema.Schema
+	if err := json.Unmarshal(raw, &schema); err != nil {
+		return nil, nil, err
+	}
+	resolved, err := schema.Resolve(nil)
+	return &schema, resolved, err
+}
+
+func hasRefCycle(raw json.RawMessage) bool {
+	var root any
+	if json.Unmarshal(raw, &root) != nil {
+		return false
+	}
+	done := map[string]bool{}
+	var sameValue func(any, map[string]bool) bool
+	sameValue = func(node any, visiting map[string]bool) bool {
+		switch n := node.(type) {
+		case map[string]any:
+			if ref, ok := n["$ref"].(string); ok && !done[ref] {
+				if visiting[ref] {
+					return true
+				}
+				if target, ok := resolvePointer(root, ref); ok {
+					visiting[ref] = true
+					cyclic := sameValue(target, visiting)
+					delete(visiting, ref)
+					if cyclic {
+						return true
+					}
+					if len(visiting) == 0 {
+						done[ref] = true
+					}
+				}
+			}
+			for _, k := range []string{"allOf", "anyOf", "oneOf", "not", "if", "then", "else"} {
+				if sameValue(n[k], visiting) {
+					return true
+				}
+			}
+		case []any:
+			for _, item := range n {
+				if sameValue(item, visiting) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	var walk func(any) bool
+	walk = func(node any) bool {
+		if sameValue(node, map[string]bool{}) {
+			return true
+		}
+		switch n := node.(type) {
+		case map[string]any:
+			for k, v := range n {
+				if k != "const" && k != "enum" && k != "default" && k != "examples" && walk(v) {
+					return true
+				}
+			}
+		case []any:
+			for _, item := range n {
+				if walk(item) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk(root)
 }
 
 func resolvePointer(root any, ref string) (any, bool) {
@@ -414,82 +496,4 @@ func resolvePointer(root any, ref string) (any, bool) {
 		}
 	}
 	return cur, true
-}
-
-func schemaTypes(root, node any, depth int) (uint8, bool) {
-	if depth > 8 {
-		return 0, false
-	}
-	if b, ok := node.(bool); ok {
-		if b {
-			return schemaAll, true
-		}
-		return 0, true
-	}
-	obj, ok := node.(map[string]any)
-	if !ok {
-		return 0, false
-	}
-	mask := schemaAll
-	if raw, has := obj["type"]; has {
-		var local uint8
-		switch t := raw.(type) {
-		case string:
-			m, ok := schemaTypeMasks[t]
-			if !ok {
-				return 0, false
-			}
-			local = m
-		case []any:
-			for _, item := range t {
-				s, ok := item.(string)
-				m := schemaTypeMasks[s]
-				if !ok || m == 0 {
-					return 0, false
-				}
-				local |= m
-			}
-		default:
-			return 0, false
-		}
-		mask &= local
-	}
-	if ref, has := obj["$ref"]; has {
-		refStr, ok := ref.(string)
-		if !ok {
-			return 0, false
-		}
-		target, ok := resolvePointer(root, refStr)
-		if !ok {
-			return 0, false
-		}
-		refMask, ok := schemaTypes(root, target, depth+1)
-		if !ok {
-			return 0, false
-		}
-		mask &= refMask
-	}
-	if items, ok := obj["allOf"].([]any); ok {
-		for _, item := range items {
-			m, ok := schemaTypes(root, item, depth+1)
-			if !ok {
-				return 0, false
-			}
-			mask &= m
-		}
-	}
-	for _, kw := range []string{"anyOf", "oneOf"} {
-		if items, ok := obj[kw].([]any); ok && len(items) > 0 {
-			var union uint8
-			for _, item := range items {
-				m, ok := schemaTypes(root, item, depth+1)
-				if !ok {
-					return 0, false
-				}
-				union |= m
-			}
-			mask &= union
-		}
-	}
-	return mask, true
 }

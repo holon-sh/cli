@@ -735,14 +735,18 @@ func TestTypesGenerateFromInstallation(t *testing.T) {
 		t.Fatalf("standalone client missing lookup: %s", data)
 	}
 
-	project := t.TempDir()
-	testfiles.Write(t, project, map[string]string{"holon.yaml": "origin: " + h.origin() + "\napps:\n  - name: consumer\n    path: consumer\n"})
+	workspace := t.TempDir()
+	project, sibling := filepath.Join(workspace, "project"), filepath.Join(workspace, "sibling")
+	testfiles.Write(t, project, map[string]string{"holon.yaml": "origin: " + h.origin() + "\napps:\n  - name: consumer\n    path: consumer\n  - name: sibling\n    path: ../sibling\n"})
 	writeApp(t, filepath.Join(project, "consumer"), "hosted")
+	writeApp(t, sibling, "hosted")
 	t.Chdir(project)
 	testfiles.Write(t, h.run.Auth.ConfigDir, map[string]string{"config.json": `{"origin":"https://wrong.example"}`})
-	ok(t, executeCommand(t.Context(), []string{"types", "generate", "./consumer"}, nil, nil, h.run))
-	if data := testfiles.Read(t, filepath.Join(project, "consumer"), "generated/holon-sh/tools/hosted/index.mjs"); !strings.Contains(data, "lookup") {
-		t.Fatalf("enclosing client missing lookup: %s", data)
+	for _, target := range []string{"./consumer", "../sibling"} {
+		ok(t, executeCommand(t.Context(), []string{"types", "generate", target}, nil, nil, h.run))
+		if data := testfiles.Read(t, filepath.Join(project, target), "generated/holon-sh/tools/hosted/index.mjs"); !strings.Contains(data, "lookup") {
+			t.Fatalf("%s client missing lookup: %s", target, data)
+		}
 	}
 	if err := executeCommand(t.Context(), []string{"types", "generate", standalone}, nil, nil, commandConfig{Auth: ClientConfig{ConfigDir: t.TempDir()}}); err == nil || !strings.Contains(err.Error(), "holon login") || !strings.Contains(err.Error(), "-s") {
 		t.Fatalf("offline err = %v", err)
