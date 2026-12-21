@@ -205,7 +205,7 @@ type devLoop struct {
 	started            time.Time
 	session            protocol.SessionResponse
 	unapplied, rollout bool
-	sent               map[string]string
+	sent, hooked       map[string]string
 	recording          map[string]context.CancelCauseFunc
 	records            sync.WaitGroup
 	prepared           map[string]*typegen.Prepared
@@ -539,7 +539,8 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 		return err
 	}
 	cleanup, root := func() { _ = os.RemoveAll(directory) }, filepath.Join(directory, "source")
-	if _, err = snapshotSource(app, root); err == nil {
+	var fp string
+	if fp, err = snapshotSource(app, root); err == nil {
 		if prepared := d.prepared[app.Name]; prepared != nil {
 			err = prepared.WriteClients(app.Name, root)
 		}
@@ -549,8 +550,9 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 		entry, err = sourceAppEntry(app, root)
 	}
 	var plan runtimecontract.Plan
+	var hook []string
 	if err == nil {
-		if plan, err = overlayPlan(root, entry, d.served[app.Name]); err != nil {
+		if plan, hook, err = overlayPlan(root, entry, d.served[app.Name]); err != nil {
 			err = fmt.Errorf("%s: %w", app.Name, err)
 		}
 	}
@@ -560,21 +562,32 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 			err = writeStableTar(ctx, digester.Hash(), typegen.TypeOnly, root)
 		}
 	}
-	if err == nil && digester.Digest().String() != d.sent[app.Name] {
+	runHook := hook != nil && d.hooked[app.Name] != fp
+	if err == nil && (digester.Digest().String() != d.sent[app.Name] || runHook) {
+		if runHook {
+			plan.Prepare = append(slices.Clone(plan.Prepare), hook)
+			err = writeHolonFile(root, runtimecontract.PlanFile, plan)
+		}
 		d.output.status(app.Name, "building", ansi.ProgramStateWorking)
 		var overlay ocispec.Descriptor
 		var file string
 		var result protocol.ReloadAppResult
-		if overlay, file, err = packOverlay(ctx, root); err == nil {
-			err = d.manager.postOverlay(ctx, d.session.Name, app.Name, "source", file, &result)
+		if err == nil {
+			if overlay, file, err = packOverlay(ctx, root); err == nil {
+				err = d.manager.postOverlay(ctx, d.session.Name, app.Name, "source", file, &result)
+			}
 		}
 		if err == nil {
 			d.sent[app.Name] = digester.Digest().String()
+			if runHook {
+				d.hooked[app.Name] = fp
+			}
 			_, _ = io.WriteString(d.output.logs(), result.Output)
 			d.record(ctx, app, overlay, file, cleanup)
 			return nil
 		}
 		delete(d.sent, app.Name)
+		delete(d.hooked, app.Name)
 	}
 	cleanup()
 	return err
@@ -733,28 +746,35 @@ func (m *Client) postOverlay(ctx context.Context, session, app, route, overlay s
 	}, result)
 }
 
-func overlayPlan(root, entry string, page bool) (runtimecontract.Plan, error) {
+func overlayPlan(root, entry string, page bool) (runtimecontract.Plan, []string, error) {
 	source := os.DirFS(root)
 	steps, err := recipe.Read(source)
 	if err != nil {
-		return runtimecontract.Plan{}, err
+		return runtimecontract.Plan{}, nil, err
 	}
 	inputs := digest.SHA256.Digester()
 	for _, name := range steps.Inputs {
 		data, err := fs.ReadFile(source, name)
 		if err != nil {
-			return runtimecontract.Plan{}, err
+			return runtimecontract.Plan{}, nil, err
 		}
 		_, _ = fmt.Fprintf(inputs.Hash(), "%s\x00%d\x00", name, len(data))
 		_, _ = inputs.Hash().Write(data)
 	}
 	plan := runtimecontract.Plan{Install: runtimecontract.Install{Inputs: inputs.Digest().String(), Commands: steps.Install}, Start: slices.Concat(steps.Serve, []string{entry})}
-	if page {
-		plan.Prepare = steps.Build
-	} else if hooks, err := hookartifact.Discover(source); err == nil {
+	var hook []string
+	build := steps.Build
+	if hooks, err := hookartifact.Discover(source); err == nil {
 		if i := slices.IndexFunc(hooks, func(h protocol.Hook) bool { return h.Event == "pre-deploy" }); i >= 0 {
-			plan.Prepare = [][]string{recipe.HookCommand(hooks[i])}
+			hook = recipe.HookCommand(hooks[i])
+			build = build[:len(build)-1]
+			if len(build) == 0 {
+				build = nil
+			}
 		}
 	}
-	return plan, nil
+	if page {
+		plan.Prepare = build
+	}
+	return plan, hook, nil
 }

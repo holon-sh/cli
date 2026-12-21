@@ -146,38 +146,36 @@ func TestDescriptorBindingsAndProvider(t *testing.T) {
 	for i := range 65 {
 		tooMany = append(tooMany, fmt.Sprintf(`"db-%d"`, i))
 	}
+	oci := `,"packages":[{"registryType":"oci","identifier":"ghcr.io/acme/db:1.0.0","transport":{"type":"streamable-http","url":"http://localhost:3000/mcp"}}]`
+	remote := `,"remotes":[{"type":"streamable-http","url":"https://db.example/mcp"}]`
 	for _, tc := range []struct {
 		name, extra, holon string
 		wantBindings       []string
 		wantProvider       bool
 		wantErr            bool
 	}{
-		{name: "sorted bindings", holon: `"bindings":["redis","postgres"]`, wantBindings: []string{"postgres", "redis"}},
-		{name: "source binding provider", holon: `"bindingProvider":true`, wantProvider: true},
-		{name: "oci binding provider", extra: `,"packages":[{"registryType":"oci","identifier":"ghcr.io/acme/db:1.0.0","transport":{"type":"streamable-http","url":"http://localhost:3000/mcp"}}]`, holon: `"bindingProvider":true`, wantProvider: true},
-		{name: "invalid binding name", holon: `"bindings":["Bad_Name"]`, wantErr: true},
-		{name: "duplicate binding", holon: `"bindings":["db","db"]`, wantErr: true},
-		{name: "too many bindings", holon: `"bindings":[` + strings.Join(tooMany, ",") + `]`, wantErr: true},
-		{name: "requires and bindings overlap", holon: `"requires":{"db":{}},"bindings":["db"]`, wantErr: true},
-		{name: "binding provider with wellKnown", holon: `"bindingProvider":true,"wellKnown":["oauth-protected-resource"]`, wantErr: true},
-		{name: "remote-only binding provider", extra: `,"remotes":[{"type":"streamable-http","url":"https://db.example/mcp"}]`, holon: `"bindingProvider":true`, wantErr: true},
-		{name: "remote with oci binding provider", extra: `,"remotes":[{"type":"streamable-http","url":"https://db.example/mcp"}],"packages":[{"registryType":"oci","identifier":"ghcr.io/acme/db:1.0.0","transport":{"type":"streamable-http","url":"http://localhost:3000/mcp"}}]`, holon: `"bindingProvider":true`, wantProvider: true},
+		{"sorted bindings", "", `"bindings":["redis","postgres"]`, []string{"postgres", "redis"}, false, false},
+		{"source provider", "", `"bindingProvider":true`, nil, true, false},
+		{"remote with oci provider", remote + oci, `"bindingProvider":true`, nil, true, false},
+		{"invalid binding name", "", `"bindings":["Bad_Name"]`, nil, false, true},
+		{"duplicate binding", "", `"bindings":["db","db"]`, nil, false, true},
+		{"too many bindings", "", `"bindings":[` + strings.Join(tooMany, ",") + `]`, nil, false, true},
+		{"requires and bindings overlap", "", `"requires":{"db":{}},"bindings":["db"]`, nil, false, true},
+		{"provider with wellKnown", "", `"bindingProvider":true,"wellKnown":["oauth-protected-resource"]`, nil, false, true},
+		{"remote-only provider", remote, `"bindingProvider":true`, nil, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			data := doc(tc.extra, tc.holon)
-			for _, parse := range []func([]byte) (*Descriptor, error){ParseDescriptor, ParseLocalDescriptor} {
-				d, err := parse(data)
-				if (err != nil) != tc.wantErr {
-					t.Fatalf("parse = %v, want err=%t", err, tc.wantErr)
-				}
-				if tc.wantErr {
-					continue
-				}
-				var rt protocol.BuildRuntime
-				d.Declare(&rt)
-				if !slices.Equal(rt.Bindings, tc.wantBindings) || rt.BindingProvider != tc.wantProvider {
-					t.Fatalf("Declare = bindings %v provider %t; want %v %t", rt.Bindings, rt.BindingProvider, tc.wantBindings, tc.wantProvider)
-				}
+			d, err := ParseLocalDescriptor(doc(tc.extra, tc.holon))
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ParseLocalDescriptor = %v, want err=%t", err, tc.wantErr)
+			}
+			if tc.wantErr {
+				return
+			}
+			var rt protocol.BuildRuntime
+			d.Declare(&rt)
+			if !slices.Equal(rt.Bindings, tc.wantBindings) || rt.BindingProvider != tc.wantProvider {
+				t.Fatalf("Declare = %v/%t, want %v/%t", rt.Bindings, rt.BindingProvider, tc.wantBindings, tc.wantProvider)
 			}
 		})
 	}

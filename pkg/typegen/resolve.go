@@ -29,6 +29,7 @@ import (
 	"github.com/holon-sh/cli/pkg/tooling"
 	"github.com/holon-sh/om"
 	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/protocol/hookartifact"
 	"github.com/holon-sh/protocol/runtimecontract"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/opencontainers/go-digest"
@@ -39,9 +40,10 @@ import (
 )
 
 const (
-	ContractFile = "holon-contract.json"
-	unversioned  = "0.0.0"
-	tscRunner    = `const r=require("node:module").createRequire(process.cwd()+"/package.json"),p=r.resolve("typescript/package.json");process.argv.splice(1,0,require("node:path").join(require("node:path").dirname(p),require(p).bin.tsc));require(process.argv[1])`
+	ContractFile   = "holon-contract.json"
+	unversioned    = "0.0.0"
+	tscRunner      = `const r=require("node:module").createRequire(process.cwd()+"/package.json"),p=r.resolve("typescript/package.json");process.argv.splice(1,0,require("node:path").join(require("node:path").dirname(p),require(p).bin.tsc));require(process.argv[1])`
+	tscExtraRunner = `const p=require("node:path"),ts=require("node:module").createRequire(process.cwd()+"/package.json")("typescript"),h={getCanonicalFileName:f=>f,getCurrentDirectory:()=>process.cwd(),getNewLine:()=>"\n"},f=ts.findConfigFile(process.cwd(),ts.sys.fileExists),r=ts.readConfigFile(f,ts.sys.readFile);if(r.error){process.stdout.write(ts.formatDiagnostics([r.error],h));process.exit(2)}const c=ts.parseJsonConfigFileContent(r.config,ts.sys,p.dirname(f)),d=[...c.errors,...ts.getPreEmitDiagnostics(ts.createProgram([...new Set([...c.fileNames,...process.argv.slice(1).filter(x=>c.options.allowJs||!/\.[cm]?js$/i.test(x)).map(x=>p.resolve(x))])],{...c.options,noEmit:true,rootDir:undefined}))];if(d.length){process.stdout.write(ts.formatDiagnostics(d,h));process.exit(2)}`
 )
 
 type (
@@ -119,6 +121,20 @@ type CheckSpec struct {
 	DevNull   string
 }
 
+func HookFiles(dir, language string) []string {
+	hooks, err := hookartifact.Discover(os.DirFS(dir))
+	if err != nil {
+		return nil
+	}
+	var files []string
+	for _, h := range hooks {
+		if language == "python" && h.Runtime == "python" || language == "typescript" && h.Runtime == "node" {
+			files = append(files, h.Path)
+		}
+	}
+	return files
+}
+
 func CheckArgs(spec CheckSpec) []string {
 	if spec.Language == "python" {
 		args := []string{"-P", "-m", "mypy", "--no-incremental", "--cache-dir", spec.DevNull, "--check-untyped-defs", "--explicit-package-bases", "--exclude", `/(\.venv|venv|node_modules)/`}
@@ -129,6 +145,9 @@ func CheckArgs(spec CheckSpec) []string {
 			args = append(args, spec.Entry)
 		}
 		return append(args, spec.Extra...)
+	}
+	if spec.HasConfig && len(spec.Extra) > 0 {
+		return slices.Concat([]string{"-e", tscExtraRunner, "--"}, spec.Extra)
 	}
 	args := []string{"-e", tscRunner, "--", "--noEmit"}
 	if !spec.HasConfig {
@@ -350,7 +369,11 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 				return err
 			}
 		}
-		if err := commandenv.RunStreaming(ctx, dir, program, CheckArgs(CheckSpec{Language: language, HasConfig: hasConfig, DevNull: os.DevNull}), append(commandenv.Environ(o.Env), "PYTHONDONTWRITEBYTECODE=1"), o.Stdout, o.Stderr); err != nil {
+		var extra []string
+		if language == "typescript" {
+			extra = HookFiles(dir, language)
+		}
+		if err := commandenv.RunStreaming(ctx, dir, program, CheckArgs(CheckSpec{Language: language, Extra: extra, HasConfig: hasConfig, DevNull: os.DevNull}), append(commandenv.Environ(o.Env), "PYTHONDONTWRITEBYTECODE=1"), o.Stdout, o.Stderr); err != nil {
 			return fmt.Errorf("%s does not type-check against its typed contracts: %w", filepath.Base(dir), err)
 		}
 	}
@@ -449,22 +472,18 @@ func Findings(ctx context.Context, server Path, options Options) ([]Finding, err
 	if err != nil {
 		return nil, err
 	}
-	if served.Capabilities == nil || served.Capabilities.Tools == nil {
-		if descriptor != nil && descriptor.BindingProvider {
-			return nil, ValidateBindingProvider(&Contract{})
-		}
-		return nil, nil
-	}
-	findings, err := served.Check(nil)
-	if err != nil {
-		return nil, err
-	}
-	if descriptor != nil && descriptor.BindingProvider {
-		contract, err := listCatalog(&mcp.ServerCapabilities{Tools: served.Capabilities.Tools}, served.pages)
-		if err != nil {
+	var findings []Finding
+	if served.Capabilities != nil && served.Capabilities.Tools != nil {
+		if findings, err = served.Check(nil); err != nil {
 			return nil, err
 		}
-		if err := ValidateBindingProvider(contract); err != nil {
+	}
+	if descriptor != nil && descriptor.BindingProvider {
+		contract, err := listCatalog(&mcp.ServerCapabilities{Tools: cmp.Or(served.Capabilities, &mcp.ServerCapabilities{}).Tools}, served.pages)
+		if err == nil {
+			err = ValidateBindingProvider(contract)
+		}
+		if err != nil {
 			return nil, err
 		}
 	}

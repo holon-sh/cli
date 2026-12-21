@@ -596,9 +596,15 @@ func TestDevStartupInstallsNothingOnThisMachine(t *testing.T) {
 func TestDevPreDeployHookAndBindings(t *testing.T) {
 	files := map[string]string{
 		"alpha/server.json":         `{"name":"example.com/alpha","version":"1.0.0","description":"Alpha","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"bindings":["db"]}}}}`,
+		"alpha/package.json":        `{"private":true,"scripts":{"build":"vite build"}}`,
 		"alpha/hooks/pre-deploy.py": "def run():\n    pass\n",
 	}
 	wantHook := recipe.HookCommand(protocol.Hook{Event: "pre-deploy", Path: "hooks/pre-deploy.py", Runtime: "python"})
+	planOf := func(t *testing.T, s sentSource) [][]string {
+		var plan runtimecontract.Plan
+		ok(t, json.Unmarshal(overlayEntries(t, s.body)[runtimecontract.PlanFile], &plan))
+		return plan.Prepare
+	}
 	withReload(t, true, []map[string]string{files}, func(t *testing.T, f *reloadFixture) {
 		f.mu.Lock()
 		alpha := f.served[slices.IndexFunc(f.served, func(a protocol.App) bool { return a.Name == "alpha" })]
@@ -606,21 +612,14 @@ func TestDevPreDeployHookAndBindings(t *testing.T) {
 		if !slices.Equal(alpha.Bindings, []string{"db"}) {
 			t.Fatalf("session alpha bindings = %v, want [db]", alpha.Bindings)
 		}
-		first := f.reloadRequests()
-		if len(first) == 0 {
-			t.Fatal("no initial reload sent")
-		}
-		var plan runtimecontract.Plan
-		ok(t, json.Unmarshal(overlayEntries(t, first[0].body)[runtimecontract.PlanFile], &plan))
-		if !reflect.DeepEqual(plan.Prepare, [][]string{wantHook}) {
-			t.Fatalf("initial plan.Prepare = %+v, want [%v]", plan.Prepare, wantHook)
+		startup := f.reloadRequests()
+		if len(startup) != 2 || !reflect.DeepEqual(planOf(t, startup[0]), [][]string{wantHook}) || !reflect.DeepEqual(planOf(t, startup[1]), [][]string{{"npm", "run", "build"}}) {
+			t.Fatalf("startup prepares = %+v, %+v", planOf(t, startup[0]), planOf(t, startup[len(startup)-1]))
 		}
 		f.save(map[string]string{"alpha/tools.py": "second"}, "alpha ready")
 		reloads := f.reloadRequests()
-		var after runtimecontract.Plan
-		ok(t, json.Unmarshal(overlayEntries(t, reloads[len(reloads)-1].body)[runtimecontract.PlanFile], &after))
-		if !reflect.DeepEqual(after.Prepare, [][]string{wantHook}) {
-			t.Fatalf("reload plan.Prepare = %+v, want [%v]", after.Prepare, wantHook)
+		if got := planOf(t, reloads[len(reloads)-1]); !reflect.DeepEqual(got, [][]string{{"npm", "run", "build"}, wantHook}) {
+			t.Fatalf("reload prepare = %+v", got)
 		}
 	})
 }

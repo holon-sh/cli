@@ -83,53 +83,6 @@ func clientDir(path string) (string, error) {
 	return filepath.EvalSymlinks(dir)
 }
 
-func readProjectDescriptor(dir string, app projectApp, paths map[string]typegen.Path) (*mcpregistry.Descriptor, error) {
-	if p, ok := paths[app.Name]; ok {
-		d, err := typegen.Descriptor(p.Dir)
-		if err != nil || d != nil {
-			return d, err
-		}
-		return typegen.Descriptor(filepath.Join(p.Dir, "server"))
-	}
-	if app.Descriptor == "" {
-		return nil, nil
-	}
-	if filepath.IsAbs(app.Descriptor) {
-		return nil, fmt.Errorf("%s descriptor must be a relative path", app.Name)
-	}
-	data, err := os.ReadFile(filepath.Join(dir, app.Descriptor))
-	if err != nil {
-		return nil, err
-	}
-	return mcpregistry.ParseLocalDescriptor(data)
-}
-
-func validateProjectBindings(apps []projectApp, descriptors map[string]*mcpregistry.Descriptor) error {
-	for _, app := range apps {
-		d := descriptors[app.Name]
-		if d == nil {
-			continue
-		}
-		if d.BindingProvider && app.Mount != "" {
-			return fmt.Errorf("app %s browser routing is not allowed on a binding provider", app.Name)
-		}
-		for _, target := range slices.Sorted(maps.Keys(d.Requires)) {
-			if dep, local := descriptors[target]; local && dep != nil && dep.BindingProvider {
-				return fmt.Errorf("%s: dependency %s is a binding provider; use bindings", app.Name, target)
-			}
-		}
-		for _, target := range d.Bindings {
-			if target == app.Name {
-				return fmt.Errorf("%s: cannot bind to itself", app.Name)
-			}
-			if dep, local := descriptors[target]; local && (dep == nil || !dep.BindingProvider) {
-				return fmt.Errorf("%s: binding %s is not a binding provider", app.Name, target)
-			}
-		}
-	}
-	return nil
-}
-
 func selectConsumers(cmd *cobra.Command, servers []string, resolve, requireRuntime, allowInstalled bool) ([]typegen.Consumer, string, error) {
 	dir, err := clientDir(cmd.Flags().Arg(0))
 	if err != nil {
@@ -164,32 +117,56 @@ func selectConsumers(cmd *cobra.Command, servers []string, resolve, requireRunti
 			paths[app.Name] = typegen.Path{Dir: p}
 		}
 	}
-	descriptors := make(map[string]*mcpregistry.Descriptor, len(project.Apps))
+	var consumers []typegen.Consumer
+	declared, seen := make([]protocol.App, 0, len(project.Apps)), make(map[string]bool, len(project.Apps))
 	for _, app := range project.Apps {
-		d, err := readProjectDescriptor(dir, app, paths)
+		var c *typegen.Consumer
+		var d *mcpregistry.Descriptor
+		if app.Path != "" {
+			c, d, err = appConsumer(app.Name, paths[app.Name].Dir, paths, resolve, allowInstalled)
+		} else if app.Descriptor != "" {
+			if filepath.IsAbs(app.Descriptor) {
+				return nil, "", fmt.Errorf("%s: %s descriptor must be a relative path", file, app.Name)
+			}
+			var raw []byte
+			if raw, err = os.ReadFile(filepath.Join(dir, app.Descriptor)); err == nil {
+				d, err = mcpregistry.ParseLocalDescriptor(raw)
+			}
+		}
 		if err != nil {
 			return nil, "", fmt.Errorf("%s: %w", app.Name, err)
 		}
-		descriptors[app.Name] = d
-	}
-	if err := validateProjectBindings(project.Apps, descriptors); err != nil {
-		return nil, "", err
-	}
-	var consumers []typegen.Consumer
-	for _, app := range project.Apps {
+		a := protocol.App{Name: app.Name, Mount: app.Mount}
+		if d != nil {
+			d.Declare(&a.BuildRuntime)
+		}
+		declared, seen[app.Name] = append(declared, a), true
 		if app.Path == "" {
 			continue
 		}
-		switch c, err := appConsumer(app.Name, paths[app.Name].Dir, paths, resolve, allowInstalled); {
-		case err != nil:
-			return nil, "", fmt.Errorf("%s: %w", app.Name, err)
-		case c == nil && descriptors[app.Name] != nil && descriptors[app.Name].BindingProvider:
+		switch {
+		case c == nil && d != nil && d.BindingProvider:
 			return nil, "", fmt.Errorf("%s: %w", app.Name, typegen.ValidateBindingProvider(nil))
 		case c != nil && app.Name == "" && resolve:
 			return nil, "", errors.New("consumer name is required")
 		case c != nil:
 			consumers = append(consumers, *c)
 		}
+	}
+	for _, app := range slices.Clone(declared) {
+		for _, name := range app.Requires {
+			if !seen[name] {
+				declared, seen[name] = append(declared, protocol.App{Name: name}), true
+			}
+		}
+		for _, name := range app.Bindings {
+			if !seen[name] {
+				declared, seen[name] = append(declared, protocol.App{Name: name, BindingProvider: true}), true
+			}
+		}
+	}
+	if problems := protocol.Dependencies(declared); len(problems) != 0 {
+		return nil, "", errors.New(strings.Join(problems, "; "))
 	}
 	if len(consumers) == 0 {
 		return nil, "", fmt.Errorf("%s: no path app declares a Holon SDK runtime or keeps an MCP server", file)
@@ -198,7 +175,7 @@ func selectConsumers(cmd *cobra.Command, servers []string, resolve, requireRunti
 }
 
 func consumer(dir string, servers []string, resolve, requireRuntime, allowInstalled bool) (typegen.Consumer, error) {
-	c, err := appConsumer(filepath.Base(dir), dir, nil, resolve && len(servers) == 0, allowInstalled)
+	c, _, err := appConsumer(filepath.Base(dir), dir, nil, resolve && len(servers) == 0, allowInstalled)
 	switch {
 	case c == nil && err == nil, c != nil && requireRuntime && len(c.Targets) == 0:
 		return typegen.Consumer{}, fmt.Errorf("%s %w", dir, typegen.ErrNoRuntime)
@@ -230,25 +207,30 @@ func consumer(dir string, servers []string, resolve, requireRuntime, allowInstal
 	return *c, nil
 }
 
-func appConsumer(name, dir string, paths map[string]typegen.Path, resolve, allowInstalled bool) (*typegen.Consumer, error) {
+func appConsumer(name, dir string, paths map[string]typegen.Path, resolve, allowInstalled bool) (*typegen.Consumer, *mcpregistry.Descriptor, error) {
 	c, err := typegen.AppConsumer(name, dir)
-	if err != nil || c == nil {
-		return c, err
+	if err != nil {
+		return nil, nil, err
 	}
 	roots := []string{dir}
-	if c.Server.Dir != "" && c.Server.Dir != dir {
+	if c != nil && c.Server.Dir != "" && c.Server.Dir != dir {
 		roots = append(roots, c.Server.Dir)
 	}
+	var desc *mcpregistry.Descriptor
 	for _, root := range roots {
-		requires, err := typegen.Requires(root)
+		d, err := typegen.Descriptor(root)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		if !resolve {
+		if d == nil {
 			continue
 		}
-		for _, alias := range slices.Sorted(maps.Keys(requires)) {
-			source, err := typegen.RequiredSource(alias, requires[alias], paths[alias])
+		desc = cmp.Or(desc, d)
+		if c == nil || !resolve {
+			continue
+		}
+		for _, alias := range slices.Sorted(maps.Keys(d.Requires)) {
+			source, err := typegen.RequiredSource(alias, d.Requires[alias], paths[alias])
 			if errors.Is(err, typegen.ErrNoServer) && allowInstalled {
 				source, err = typegen.Source{Alias: alias, Server: typegen.Installed(alias)}, nil
 			}
@@ -256,12 +238,12 @@ func appConsumer(name, dir string, paths map[string]typegen.Path, resolve, allow
 				if source.Server != nil {
 					err = fmt.Errorf("%s: %w", source.Server, err)
 				}
-				return c, err
+				return c, desc, err
 			}
 			c.Sources = append(c.Sources, source)
 		}
 	}
-	return c, nil
+	return c, desc, nil
 }
 
 func checkTypes(cmd *cobra.Command, c typegen.Consumer) error {

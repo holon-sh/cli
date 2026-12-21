@@ -20,7 +20,7 @@ const hook = await import(pathToFileURL(process.argv[1]).href);
 if (typeof hook.run !== 'function') throw new Error('Hook must export run()');
 await hook.run();
 await Promise.all([new Promise(resolve => process.stdout.write("", resolve)), new Promise(resolve => process.stderr.write("", resolve))]);
-process.exit(0);
+process.exit();
 `
 
 const pythonHook = `import asyncio, importlib.util, inspect, os, sys

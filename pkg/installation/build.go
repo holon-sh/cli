@@ -942,16 +942,9 @@ func (b *buildSession) buildSource(ctx context.Context, src *sourceBuild, prepar
 	}
 	build := runtimecontract.Build{Freeze: &src.recipe.Deploy.Freeze}
 	if checked, language, ok := prepared.CheckEntry(app.Name); ok {
-		var extra []string
-		if hooks, err := hookartifact.Discover(os.DirFS(src.root)); err == nil {
-			for _, h := range hooks {
-				if language == "python" && h.Runtime == "python" || language == "typescript" && h.Runtime == "node" {
-					extra = append(extra, h.Path)
-				}
-			}
-		}
 		build.Run = slices.Concat(contractRunners[language].check, typegen.CheckArgs(typegen.CheckSpec{
-			Language: language, Entry: checked, Extra: extra, HasConfig: typegen.IsFile(filepath.Join(src.root, "tsconfig.json")), DevNull: "/dev/null",
+			Language: language, Entry: checked, Extra: typegen.HookFiles(src.root, language),
+			HasConfig: typegen.IsFile(filepath.Join(src.root, "tsconfig.json")), DevNull: "/dev/null",
 		}))
 	}
 	built := b.options.output.measure(app.Name, "build")

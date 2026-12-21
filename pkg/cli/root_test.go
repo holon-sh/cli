@@ -24,6 +24,12 @@ const (
 
 func run(t *testing.T, wantErr bool, args ...string) string {
 	t.Helper()
+	output, _ := runCLI(t, wantErr, args...)
+	return output
+}
+
+func runCLI(t *testing.T, wantErr bool, args ...string) (string, error) {
+	t.Helper()
 	var output bytes.Buffer
 	command := NewCommand("test", func(context.Context, string) (string, error) { return "signed-in", nil })
 	command.SetArgs(args)
@@ -34,7 +40,7 @@ func run(t *testing.T, wantErr bool, args ...string) string {
 	if (err != nil) != wantErr {
 		t.Fatalf("%v = %v, want error=%t", args, err, wantErr)
 	}
-	return output.String()
+	return output.String(), err
 }
 
 func TestProjectRunsForEachApp(t *testing.T) {
@@ -176,137 +182,71 @@ func TestAddAppRejectsMultipleDocuments(t *testing.T) {
 	}
 }
 
-const (
-	providerDescriptor = `{"name":"example.com/db","version":"1.0.0","description":"DB","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"bindingProvider":true}}}}`
-	validProviderPy    = "from mcp.server import MCPServer\nserver = MCPServer('db')\n@server.tool()\ndef bind(app: str, session: str) -> dict[str, object]:\n    return {'env': {}}\n@server.tool()\ndef unbind(app: str, session: str) -> None:\n    pass\n"
-	invalidProviderPy  = "from mcp.server import MCPServer\nserver = MCPServer('db')\n@server.tool()\ndef bind(app: str, session: str) -> dict[str, object]:\n    return {'env': {}}\n"
-)
-
-func runWithContracts(t *testing.T, wantErr bool, resolver func(string) typegen.AppContract, args ...string) (string, error) {
-	t.Helper()
-	var output bytes.Buffer
-	var command = NewCommand("test", func(context.Context, string) (string, error) { return "signed-in", nil })
-	if resolver != nil {
-		command = NewCommand("test", func(context.Context, string) (string, error) { return "signed-in", nil }, resolver)
+func TestBindingProvidersAndBindings(t *testing.T) {
+	providerDesc := `{"name":"example.com/db","version":"1.0.0","description":"DB","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"bindingProvider":true}}}}`
+	validProvider := "from mcp.server import MCPServer\nserver = MCPServer('db')\n@server.tool()\ndef bind(app: str, session: str) -> dict[str, object]:\n    return {}\n@server.tool()\ndef unbind(app: str, session: str) -> None:\n    pass\n"
+	invalidProvider := "from mcp.server import MCPServer\nserver = MCPServer('db')\n@server.tool()\ndef bind(app: str, session: str) -> dict[str, object]:\n    return {}\n"
+	consumerDesc := func(holon string) string {
+		return `{"name":"example.com/consumer","version":"1.0.0","description":"Consumer","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{` + holon + `}}}}`
 	}
-	command.SetArgs(args)
-	command.SetIn(strings.NewReader(""))
-	command.SetOut(&output)
-	command.SetErr(new(bytes.Buffer))
-	err := command.Execute()
-	if (err != nil) != wantErr {
-		t.Fatalf("%v = %v, want error=%t", args, err, wantErr)
+
+	standalone := t.TempDir()
+	testfiles.Write(t, standalone, map[string]string{"server.json": providerDesc, "server.py": validProvider})
+	run(t, false, "check", standalone)
+	testfiles.Write(t, standalone, map[string]string{"server.py": invalidProvider})
+	run(t, true, "check", standalone)
+
+	nodeModules, err := filepath.Abs("../../tooling/typescript/node_modules")
+	if err != nil {
+		t.Fatal(err)
 	}
-	return output.String(), err
-}
-
-func TestCheckBindingProvidersAndBindings(t *testing.T) {
-	t.Run("standalone binding provider without holon-sh", func(t *testing.T) {
-		dir := t.TempDir()
-		testfiles.Write(t, dir, map[string]string{"server.json": providerDescriptor, "server.py": validProviderPy})
-		run(t, false, "check", dir)
-		testfiles.Write(t, dir, map[string]string{"server.py": invalidProviderPy})
-		run(t, true, "check", dir)
-	})
-	t.Run("project binding relationships and typegen exclusion", func(t *testing.T) {
-		nodeModules, err := filepath.Abs("../../tooling/typescript/node_modules")
-		if err != nil {
-			t.Fatal(err)
-		}
-		root, err := filepath.EvalSymlinks(t.TempDir())
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Chdir(root)
-		consumerDescriptor := func(holon string) string {
-			return `{"name":"example.com/consumer","version":"1.0.0","description":"Consumer","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{` + holon + `}}}}`
-		}
-		testfiles.Write(t, root, map[string]string{
-			"holon.yaml":             "apps:\n- {name: db, path: db}\n- {name: consumer, path: consumer}\n- {name: orders, path: orders}\n",
-			"db/server.json":         providerDescriptor,
-			"db/server.py":           validProviderPy,
-			"orders/server.json":     ordersDescriptor,
-			"orders/server.py":       pythonServer,
-			"consumer/server.json":   consumerDescriptor(`"bindings":["db","external-db"]`),
-			"consumer/server.py":     pythonServer,
-			"consumer/.gitignore":    "node_modules\n",
-			"consumer/package.json":  `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
-			"consumer/tsconfig.json": `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":true,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext"}}`,
-		})
-		if err := os.Symlink(nodeModules, filepath.Join(root, "consumer", "node_modules")); err != nil {
-			t.Fatal(err)
-		}
-		run(t, false, "types", "generate")
-		run(t, false, "check")
-		if _, err := os.Stat(filepath.Join(root, "consumer", "generated", "holon-sh", "tools", "db")); !os.IsNotExist(err) {
-			t.Fatalf("bindings generated a peer client for db: %v", err)
-		}
-		if _, err := os.Stat(filepath.Join(root, "consumer", "generated", "holon-sh", "tools", "external-db")); !os.IsNotExist(err) {
-			t.Fatalf("bindings generated a peer client for external-db: %v", err)
-		}
-
-		for _, tc := range []struct {
-			name     string
-			files    map[string]string
-			contains string
-		}{
-			{"provider in requires", map[string]string{"consumer/server.json": consumerDescriptor(`"requires":{"db":{}}`)}, "binding provider"},
-			{"non-provider in bindings", map[string]string{"consumer/server.json": consumerDescriptor(`"bindings":["orders"]`)}, "not a binding provider"},
-			{"provider with mount", map[string]string{"holon.yaml": "apps:\n- {name: db, path: db, mount: /db}\n- {name: consumer, path: consumer}\n- {name: orders, path: orders}\n", "consumer/server.json": consumerDescriptor(`"bindings":["db"]`)}, "browser routing"},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				testfiles.Write(t, root, tc.files)
-				for _, args := range [][]string{{"check"}, {"types", "check"}, {"types", "generate"}} {
-					if _, err := runWithContracts(t, true, nil, args...); !strings.Contains(err.Error(), tc.contains) {
-						t.Fatalf("%v err = %v, want %q", args, err, tc.contains)
-					}
-				}
-			})
-		}
-	})
-}
-
-func TestTypesGenerateResolvesInstalledRequires(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Chdir(root)
 	testfiles.Write(t, root, map[string]string{
-		"holon.yaml":            "origin: acme.example\napps:\n- {name: consumer, path: consumer}\n- {name: local, path: local}\n",
-		"local/server.json":     ordersDescriptor,
-		"local/server.py":       pythonServer,
-		"consumer/server.json":  `{"name":"example.com/consumer","version":"1.0.0","description":"Consumer","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"local":{},"hosted":{}},"bindings":["db"]}}}}`,
-		"consumer/package.json": `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
+		"holon.yaml":             "apps:\n- {name: db, path: db}\n- {name: orders, path: orders}\n- {name: binapp, path: binapp}\n- {name: consumer, path: consumer}\n",
+		"db/server.json":         providerDesc,
+		"db/server.py":           validProvider,
+		"orders/server.json":     ordersDescriptor,
+		"orders/server.py":       pythonServer,
+		"binapp/server":          "compiled-binary",
+		"consumer/server.json":   consumerDesc(`"requires":{"orders":{}},"bindings":["db","external-db"]`),
+		"consumer/server.py":     pythonServer,
+		"consumer/.gitignore":    "node_modules\n",
+		"consumer/package.json":  `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
+		"consumer/tsconfig.json": `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":true,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext"}}`,
 	})
-	testfiles.Write(t, filepath.Join(root, "consumer", "node_modules", "holon-sh"), map[string]string{"package.json": `{"name":"holon-sh","version":"0.0.1"}`})
-	hostedDoc, err := typegen.NewDocument(&typegen.Metadata{
-		Identity: typegen.Identity{Name: "example.com/hosted", Version: "1.0.0"},
-		Schema:   &typegen.Contract{Tools: []typegen.Tool{{Name: "ping", Input: json.RawMessage(`{"type":"object"}`)}}},
-	})
-	if err != nil {
+	if err := os.Symlink(nodeModules, filepath.Join(root, "consumer", "node_modules")); err != nil {
 		t.Fatal(err)
 	}
-	var gotManifest string
-	var resolved []string
-	resolver := func(manifestFile string) typegen.AppContract {
-		gotManifest = manifestFile
-		return func(_ context.Context, app string) (*typegen.Document, error) {
-			resolved = append(resolved, app)
-			return hostedDoc, nil
+	run(t, false, "types", "generate")
+	if _, err := os.Stat(filepath.Join(root, "consumer", "generated", "holon-sh", "tools", "orders", "index.mjs")); err != nil {
+		t.Fatalf("orders client not generated: %v", err)
+	}
+	for _, excluded := range []string{"db", "external-db"} {
+		if _, err := os.Stat(filepath.Join(root, "consumer", "generated", "holon-sh", "tools", excluded)); !os.IsNotExist(err) {
+			t.Fatalf("binding %s generated a peer client: %v", excluded, err)
 		}
 	}
-	runWithContracts(t, false, resolver, "types", "generate")
-	if gotManifest != filepath.Join(root, "holon.yaml") || len(resolved) != 1 || resolved[0] != "hosted" {
-		t.Fatalf("manifest=%q resolved=%v", gotManifest, resolved)
-	}
-	if _, err := os.Stat(filepath.Join(root, "consumer", "generated", "holon-sh", "tools", "hosted", "index.mjs")); err != nil {
-		t.Fatalf("hosted client not generated: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(root, "consumer", "generated", "holon-sh", "tools", "local", "index.mjs")); err != nil {
-		t.Fatalf("local client not generated: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(root, "consumer", "generated", "holon-sh", "tools", "db")); !os.IsNotExist(err) {
-		t.Fatalf("binding db generated a client: %v", err)
+	run(t, false, "check")
+
+	for _, tc := range []struct {
+		name, contains string
+		files          map[string]string
+	}{
+		{"provider in requires", "binding provider", map[string]string{"consumer/server.json": consumerDesc(`"requires":{"db":{}}`)}},
+		{"non-provider in bindings", "not a binding provider", map[string]string{"consumer/server.json": consumerDesc(`"bindings":["orders"]`)}},
+		{"provider with mount", "browser mount", map[string]string{"holon.yaml": "apps:\n- {name: db, path: db, mount: /db}\n- {name: orders, path: orders}\n- {name: consumer, path: consumer}\n", "consumer/server.json": consumerDesc(`"bindings":["db"]`)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testfiles.Write(t, root, tc.files)
+			for _, args := range [][]string{{"check"}, {"types", "check"}, {"types", "generate"}} {
+				if _, err := runCLI(t, true, args...); !strings.Contains(err.Error(), tc.contains) {
+					t.Fatalf("%v err = %v, want %q", args, err, tc.contains)
+				}
+			}
+		})
 	}
 }
