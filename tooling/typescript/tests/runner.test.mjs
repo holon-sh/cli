@@ -16,7 +16,7 @@ for (const [name, bytes] of Object.entries(unzipSync(readFileSync(new URL("../..
 }
 const check = (cwd, entry) => execFileSync(process.execPath, [join(tooling, "check.mjs"), "check", entry], { cwd, encoding: "utf8", stdio: "pipe" });
 const extract = (path, entry, { clients = {}, env = process.env } = {}) => {
-  const { status, stdout, stderr } = spawnSync(process.execPath, ["--experimental-vm-modules", "--no-warnings", join(tooling, "runner.mjs"), "contract", path, entry, "{}", JSON.stringify(clients), "tools/list"], { encoding: "utf8", env });
+  const { status, stdout, stderr } = spawnSync(process.execPath, ["--experimental-vm-modules", "--no-warnings", join(tooling, "runner.mjs"), path, entry, "{}", JSON.stringify(clients), "tools/list"], { encoding: "utf8", env });
   assert.ok([0, 2, 3].includes(status), stderr);
   if (status !== 0) return { diagnostic: stderr };
   const { pages, error } = JSON.parse(stdout).lists["tools/list"];

@@ -3,6 +3,7 @@ package typegen
 import (
 	"bytes"
 	"cmp"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -148,14 +149,7 @@ func writeSlot(dir, target string, files map[string][]byte) error {
 			return err
 		}
 	}
-	backup, err := os.MkdirTemp(parent, generatedTemp)
-	if err == nil {
-		err = os.Remove(backup)
-	}
-	if err != nil {
-		return err
-	}
-	moved := false
+	backup, moved := filepath.Join(parent, generatedTemp+rand.Text()), false
 	if err = os.Rename(directory, backup); err == nil {
 		moved = true
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -204,11 +198,11 @@ func parseTemplate(text string) *template.Template {
 	return template.Must(template.New("").Funcs(template.FuncMap{"literal": encoded}).Parse(text))
 }
 
-func (c *preparedConsumer) clients(target string, dependencies map[string]*Contract) (map[string][]byte, error) {
+func (c *preparedConsumer) clients(target string, metadata *Metadata, dependencies map[string]*Contract) (map[string][]byte, error) {
 	served, own := c.server != nil || c.ServerUnread, ""
 	switch {
-	case target == TargetUI && c.metadata.Schema != nil:
-		own = cmp.Or(c.Alias, ServerKey(c.metadata.Identity.Name), "app")
+	case target == TargetUI && metadata.Schema != nil:
+		own = cmp.Or(c.Alias, ServerKey(metadata.Identity.Name), "app")
 	case served && (target == TargetTS || target == TargetPy):
 		if own = cmp.Or(c.Alias, c.Name); !appName.MatchString(own) {
 			return nil, fmt.Errorf("cannot derive a client name for the own server from %q; write ALIAS=<own server>", own)
@@ -219,7 +213,7 @@ func (c *preparedConsumer) clients(target string, dependencies map[string]*Contr
 	}
 	apps := maps.Clone(dependencies)
 	if own != "" {
-		apps[own] = cmp.Or(c.metadata.Schema, &Contract{})
+		apps[own] = cmp.Or(metadata.Schema, &Contract{})
 	}
 	switch target {
 	case TargetGo:
@@ -231,9 +225,9 @@ func (c *preparedConsumer) clients(target string, dependencies map[string]*Contr
 		}
 		return slot.files, nil
 	case TargetPy:
-		return pythonSlot(c.metadata.Identity, own, c.ServerUnread, apps)
+		return pythonSlot(metadata.Identity, own, c.ServerUnread, apps)
 	}
-	return typeScriptSlot(target, c.metadata.Identity, c.Name, own, apps)
+	return typeScriptSlot(target, metadata.Identity, c.Name, own, apps)
 }
 
 const (

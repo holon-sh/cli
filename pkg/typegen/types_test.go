@@ -44,7 +44,7 @@ func pythonApp(t *testing.T) string {
 	if err == nil {
 		err = os.Symlink(venv, filepath.Join(app, ".venv"))
 	}
-	if err != nil || exec.CommandContext(t.Context(), pythonEnvironment(app), "-c", "import mypy").Run() != nil {
+	if err != nil || exec.CommandContext(t.Context(), filepath.Join(app, ".venv", "bin", "python"), "-c", "import mypy").Run() != nil {
 		t.Skip("mypy is not installed in tooling/python/.venv")
 	}
 	put(t, app, "pyproject.toml", "[project]\nname = \"caller\"\nversion = \"1\"\ndependencies = [\"holon-sh\"]\n")
@@ -54,7 +54,7 @@ func pythonApp(t *testing.T) string {
 func ordersServer(t *testing.T) string {
 	t.Helper()
 	caps := &mcp.ServerCapabilities{}
-	caps.AddExtension(eventsExtension, nil)
+	caps.AddExtension("io.modelcontextprotocol/events", nil)
 	server := mcp.NewServer(&mcp.Implementation{Name: "example.com/orders", Version: "1.0.0"}, &mcp.ServerOptions{Capabilities: caps})
 	id := json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}`)
 	caller := json.RawMessage(`{"type":"object","properties":{"caller":{"type":"string"}},"required":["caller"]}`)
@@ -90,10 +90,11 @@ components:
     Pet: {type: object, required: [name], properties: {name: {type: string}}}
 `
 
-func generateShop(t *testing.T, app, orders string, others ...Source) {
+func generateShop(t *testing.T, app, name, alias, orders string, others ...Source) {
 	t.Helper()
 	put(t, app, "pets.yaml", pets)
-	c := must(AppConsumer("shop", app))(t)
+	c := must(AppConsumer(name, app))(t)
+	c.Alias = alias
 	c.Sources = append(others, Source{Alias: "orders", Server: Endpoint(orders)}, Source{Alias: "pet-shop", Server: OpenAPI(filepath.Join(app, "pets.yaml"))})
 	ok(t, Generate(t.Context(), []Consumer{*c}, Options{}))
 }
@@ -166,7 +167,7 @@ await page.close();
 		t.Fatalf("listing the server before its clients exist: %v", err)
 	}
 	for range 2 {
-		generateShop(t, app, orders)
+		generateShop(t, app, "shop", "", orders)
 	}
 	accepts(t, app)
 	runs(t, app, orders, "example.com/shop@1.2.0 anyone example.com/shop@1.2.0 shop function", "node", "main.ts")
@@ -209,10 +210,10 @@ async def main() -> None:
 asyncio.run(main())
 `)
 	for range 2 {
-		generateShop(t, app, orders, Source{Alias: "class", Server: document(t, ordersMetadata())})
+		generateShop(t, app, "till", "shop", orders, Source{Alias: "class", Server: document(t, ordersMetadata())})
 	}
 	accepts(t, app)
-	runs(t, app, orders, "example.com/shop@1.2.0 example.com/shop@1.2.0 {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}}", pythonEnvironment(app), "main.py")
+	runs(t, app, orders, "example.com/shop@1.2.0 example.com/shop@1.2.0 {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}}", filepath.Join(app, ".venv", "bin", "python"), "main.py")
 	rejectsEachLine(t, app, "wrong.py", "from holon.apps import Apps, Inputs, apps, create_apps\nasync def wrong() -> None:\n",
 		`    await apps.orders.tools.get_order(order="1")`, `    (await apps.orders.tools.get_order(id="1"))["total"]`,
 		`    apps.orders.ext.events.subscribe(apps.orders.Events.order_paid)(order="1")`, `    (await apps.pet_shop.tools.getPet(id="1"))["nmae"]`,
@@ -220,7 +221,7 @@ asyncio.run(main())
 		`    apps.shop.tools`, `    apps.shop.prepare(apps.shop.Tools.get_order, order="1")`,
 		`    apps.shop.prepare(apps.orders.Tools.get_order, id="1")`, `    order: Inputs.orders.get_order = {"order": "1"}`,
 	)
-	ok(t, must(Prepare(t.Context(), []Consumer{{Name: "shop", Dir: app, Targets: []string{TargetPy}, ServerUnread: true}}, Options{}))(t).WriteClients("shop", app))
+	ok(t, must(Prepare(t.Context(), []Consumer{{Name: "till", Alias: "shop", Dir: app, Targets: []string{TargetPy}, ServerUnread: true}}, Options{}))(t).WriteClients("till", app))
 	must(ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{}))(t)
 }
 
@@ -248,7 +249,7 @@ func main() {
 }
 `)
 	for range 2 {
-		generateShop(t, app, orders)
+		generateShop(t, app, "shop", "", orders)
 	}
 	runs(t, app, orders, `true <nil> {"app":"orders","name":"get_order","arguments":{"id":"1"}} 1`, "go", "run", ".")
 	if page := read(t, app, "generated/holon-ui/index.mjs"); strings.Contains(page, "connect") {

@@ -226,13 +226,6 @@ type sessionRead struct {
 	err     error
 }
 
-type packedSource struct {
-	overlay    ocispec.Descriptor
-	key        digest.Digest
-	root, file string
-	upload     *imageUpload
-}
-
 func (d *devLoop) filterApps(drop func(manifestApp) bool) []manifestApp {
 	return slices.DeleteFunc(slices.Clone(d.manifest.Apps), drop)
 }
@@ -552,19 +545,14 @@ func (d *devLoop) reload(ctx context.Context, apps []manifestApp) bool {
 	return reloaded
 }
 
-func (d *devLoop) pack(ctx context.Context, app manifestApp) (_ packedSource, cleanup func(), err error) {
-	directory, err := os.MkdirTemp("", "holon-overlay-")
-	if err != nil {
-		return packedSource{}, func() {}, err
-	}
-	cleanup, root := func() { _ = os.RemoveAll(directory) }, filepath.Join(directory, "source")
-	if _, err = snapshotSource(app, root); err != nil {
-		return packedSource{}, cleanup, err
+func (d *devLoop) pack(ctx context.Context, app manifestApp, root string) (digest.Digest, error) {
+	if _, err := snapshotSource(app, root); err != nil {
+		return "", err
 	}
 	accepted := d.accepted[app.Name]
 	if accepted != nil {
-		if err = accepted.prepared.WriteClients(app.Name, root); err != nil {
-			return packedSource{}, cleanup, err
+		if err := accepted.prepared.WriteClients(app.Name, root); err != nil {
+			return "", err
 		}
 	}
 	entry, err := sourceAppEntry(app, root)
@@ -582,11 +570,11 @@ func (d *devLoop) pack(ctx context.Context, app manifestApp) (_ packedSource, cl
 		read, err = stableSource(root, typegen.TypeOnly)
 	}
 	if err != nil {
-		return packedSource{}, cleanup, err
+		return "", err
 	}
 	digester := digest.SHA256.Digester()
 	err = fsutil.WriteTar(ctx, read, digester.Hash())
-	return packedSource{key: digester.Digest(), root: root, upload: &imageUpload{buildOptions: d.options, manifest: manifestSpec{Apps: []manifestApp{app}}}}, cleanup, err
+	return digester.Digest(), err
 }
 
 func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, removed bool) error {
@@ -594,17 +582,24 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, removed bool) 
 	if removed {
 		return errors.New("application removed from the session")
 	}
-	packed, cleanup, err := d.pack(ctx, app)
-	if err == nil && packed.key.String() != d.sent[app.Name] {
+	directory, err := os.MkdirTemp("", "holon-overlay-")
+	if err != nil {
+		return err
+	}
+	cleanup, root := func() { _ = os.RemoveAll(directory) }, filepath.Join(directory, "source")
+	key, err := d.pack(ctx, app, root)
+	if err == nil && key.String() != d.sent[app.Name] {
 		d.begin(app.Name)
+		var overlay ocispec.Descriptor
+		var file string
 		var result protocol.ReloadAppResult
-		if packed.overlay, packed.file, err = packOverlay(ctx, packed.root); err == nil {
-			err = d.options.manager.postOverlay(ctx, d.session.Name, app.Name, "source", packed.file, &result)
+		if overlay, file, err = packOverlay(ctx, root); err == nil {
+			err = d.options.manager.postOverlay(ctx, d.session.Name, app.Name, "source", file, &result)
 		}
 		if err == nil {
-			d.sent[app.Name] = packed.key.String()
+			d.sent[app.Name] = key.String()
 			_, _ = io.WriteString(d.options.output.logs(), result.Output)
-			d.record(ctx, app.Name, packed, cleanup)
+			d.record(ctx, app, overlay, file, cleanup)
 			return nil
 		}
 		delete(d.sent, app.Name)
@@ -613,29 +608,29 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, removed bool) 
 	return err
 }
 
-func (d *devLoop) record(ctx context.Context, app string, packed packedSource, cleanup func()) {
-	if cancel := d.recording[app]; cancel != nil {
+func (d *devLoop) record(ctx context.Context, app manifestApp, overlay ocispec.Descriptor, name string, cleanup func()) {
+	if cancel := d.recording[app.Name]; cancel != nil {
 		cancel(errSourceSuperseded)
 	}
 	ctx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
-	d.recording[app] = cancel
+	d.recording[app.Name] = cancel
 	d.clock.AfterFunc(time.Minute, func() { cancel(errSourceUnrecorded) })
-	session := d.session.UID
+	session, upload := d.session.UID, &imageUpload{buildOptions: d.options, manifest: manifestSpec{Apps: []manifestApp{app}}}
 	d.records.Go(func() {
 		defer cleanup()
-		uploaded := d.options.output.measure(app, "source upload")
-		file, err := os.Open(packed.file)
+		uploaded := d.options.output.measure(app.Name, "source upload")
+		file, err := os.Open(name)
 		if err == nil {
 			defer func() { _ = file.Close() }()
-			err = packed.upload.repository(ctx, app, func(repository *remote.Repository, _ protocol.UploadGrant) error {
+			err = upload.repository(ctx, app.Name, func(repository *remote.Repository, _ protocol.UploadGrant) error {
 				if _, err := file.Seek(0, io.SeekStart); err != nil {
 					return err
 				}
-				if err := repository.Blobs().Push(ctx, packed.overlay, file); err != nil {
+				if err := repository.Blobs().Push(ctx, overlay, file); err != nil {
 					return err
 				}
 				manifest, err := oras.PackManifest(ctx, repository, oras.PackManifestVersion1_1, runtimecontract.OverlayMediaType,
-					oras.PackManifestOptions{Layers: []ocispec.Descriptor{packed.overlay}})
+					oras.PackManifestOptions{Layers: []ocispec.Descriptor{overlay}})
 				if err != nil {
 					return err
 				}
@@ -644,7 +639,7 @@ func (d *devLoop) record(ctx context.Context, app string, packed packedSource, c
 		}
 		uploaded()
 		if cause := cmp.Or(context.Cause(ctx), err); err != nil && cause != errSourceSuperseded {
-			d.options.output.unrecorded(app, cause)
+			d.options.output.unrecorded(app.Name, cause)
 		}
 	})
 }
@@ -741,7 +736,7 @@ func (m *Client) postOverlay(ctx context.Context, session, app, route, overlay s
 		return err
 	}
 	defer func() { _ = file.Close() }()
-	token, err := m.controlToken(ctx)
+	token, err := m.bearerToken(ctx, "")
 	if err != nil {
 		return err
 	}

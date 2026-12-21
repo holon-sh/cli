@@ -29,8 +29,6 @@ import (
 	"github.com/swaggest/jsonschema-go"
 	"github.com/swaggest/refl"
 	"golang.org/x/sync/errgroup"
-	"golang.org/x/text/language"
-	"golang.org/x/text/message"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"oras.land/oras-go/v2"
@@ -468,7 +466,6 @@ func validateProject(data []byte) []string {
 	if !ok {
 		return []string{err.Error()}
 	}
-	printer := message.NewPrinter(language.English)
 	var problems []string
 	var describe func(*validator.ValidationError)
 	describe = func(e *validator.ValidationError) {
@@ -478,7 +475,7 @@ func validateProject(data []byte) []string {
 		if len(e.Causes) != 0 {
 			return
 		}
-		problem := e.ErrorKind.LocalizedString(printer)
+		problem := e.BasicOutput().Error.String()
 		if unknown, ok := e.ErrorKind.(*kind.AdditionalProperties); ok {
 			var allowed []string
 			if parent, err := compiler.Compile(e.SchemaURL); err == nil {
@@ -841,7 +838,7 @@ func (b *buildSession) close(ctx context.Context) error {
 }
 
 func (b *buildSession) extract(ctx context.Context, language, toolingDir string, args []string, stdout io.Writer) error {
-	source := b.sources[args[1]]
+	source := b.sources[args[0]]
 	defer b.output.measure(source.app.Name, "contract")()
 	directory, err := os.MkdirTemp("", "holon-contract-")
 	if err != nil {
@@ -852,7 +849,7 @@ func (b *buildSession) extract(ctx context.Context, language, toolingDir string,
 	if err := os.CopyFS(filepath.Join(holon, ".holon", "tooling"), os.DirFS(filepath.Join(toolingDir, language))); err != nil {
 		return err
 	}
-	command := slices.Concat([]string{contractRunners[language].program}, typegen.RunnerCommand(language, path.Join(".holon", "tooling")), []string{args[0], "."}, args[2:])
+	command := slices.Concat([]string{contractRunners[language].program}, typegen.RunnerCommand(language, path.Join(".holon", "tooling")), []string{"."}, args[1:])
 	reply, err := b.build(ctx, source.app.Name, []string{holon, source.app.resolved.types.root}, runtimecontract.Plan{Install: runtimecontract.Install{Commands: source.recipe.Deploy.Install}}, runtimecontract.Build{Run: command})
 	if err != nil {
 		return err

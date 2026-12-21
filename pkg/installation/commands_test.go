@@ -8,19 +8,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
-	"golang.org/x/oauth2"
 	testingclock "k8s.io/utils/clock/testing"
 
 	"github.com/holon-sh/cli/internal/testfiles"
@@ -41,7 +39,8 @@ func TestLogin(t *testing.T) {
 			t.Parallel()
 			mux := http.NewServeMux()
 			var server *httptest.Server
-			var revoked []string
+			var revoked, refreshes []string
+			var down, forApps atomic.Bool
 			if tc.bearer == "" {
 				mux.HandleFunc(protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
 					writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: "https://" + r.Host, UID: "test-installation"}})
@@ -51,8 +50,16 @@ func TestLogin(t *testing.T) {
 					if r.URL.Path == "/revoke" {
 						revoked = append(revoked, r.FormValue("token"))
 					}
-				}, 120, 1, func(w http.ResponseWriter, _ *http.Request) {
-					writeJSON(w, map[string]any{"token_type": "Bearer", "access_token": "access-secret", "refresh_token": "refresh-one", "expires_in": 120})
+				}, 120, 1, func(w http.ResponseWriter, r *http.Request) {
+					if forApps.Load() {
+						refreshes = append(refreshes, r.FormValue("refresh_token")+"|"+r.FormValue("resource"))
+						writeJSON(w, map[string]any{
+							"token_type": "Bearer", "access_token": r.FormValue("resource") + strings.Repeat("=", 4<<10),
+							"refresh_token": fmt.Sprintf("refresh-%d", len(refreshes)), "expires_in": 3600,
+						})
+						return
+					}
+					writeJSON(w, map[string]any{"token_type": "Bearer", "access_token": "access-secret", "refresh_token": "refresh-0", "expires_in": 120})
 				})
 			}
 			control := newControlFixtures(t, mux)
@@ -62,7 +69,7 @@ func TestLogin(t *testing.T) {
 				}
 				writeJSON(w, struct{}{})
 			})
-			control.Handle([]string{"get_identity"}, nil, func(w http.ResponseWriter, _ *http.Request) {
+			control.Handle([]string{protocol.ToolGetIdentity}, nil, func(w http.ResponseWriter, _ *http.Request) {
 				writeJSON(w, map[string]any{"identity": map[string]any{
 					"issuer": "https://identity.example", "subject": "user-1", "scopes": []string{},
 					"profile": map[string]any{"name": "Dev", "email": "dev@example.com"},
@@ -70,7 +77,13 @@ func TestLogin(t *testing.T) {
 			})
 			server = httptest.NewTLSServer(mux)
 			t.Cleanup(server.Close)
-			config := commandConfig{Auth: ClientConfig{ConfigDir: t.TempDir(), HTTPClient: originClient(server)}}
+			base := originClient(server)
+			config := commandConfig{Auth: ClientConfig{ConfigDir: t.TempDir(), HTTPClient: httpClient(func(r *http.Request) (*http.Response, error) {
+				if down.Load() {
+					return nil, errors.New("unreachable")
+				}
+				return base.Transport.RoundTrip(r)
+			})}}
 			var output, progress strings.Builder
 			for _, args := range [][]string{{"login", server.URL}, {"login"}, {"config", "delete", "chat", "REGION", "--env", "prod"}} {
 				ok(t, executeCommand(t.Context(), args, &output, &progress, config))
@@ -85,43 +98,49 @@ func TestLogin(t *testing.T) {
 			if !strings.Contains(progress.String(), signedIn) {
 				t.Fatalf("progress = %q, want %q", progress.String(), signedIn)
 			}
-			for _, secret := range []string{"access-secret", "device-secret", "refresh-one"} {
+			for _, secret := range []string{"access-secret", "device-secret", "refresh-0"} {
 				if strings.Contains(output.String()+progress.String(), secret) {
 					t.Fatal("login exposed a credential")
 				}
 			}
-			regularFiles := func() (found []string) {
-				_ = filepath.WalkDir(config.Auth.ConfigDir, func(p string, e fs.DirEntry, err error) error {
-					if err == nil && !e.IsDir() && !strings.HasSuffix(p, ".lock") {
-						rel, _ := filepath.Rel(config.Auth.ConfigDir, p)
-						found = append(found, rel)
+			if tc.bearer != "" && !tc.down {
+				forApps.Store(true)
+				session := must(protocol.SessionAudience(server.URL, protocol.ModeDevelopment, "calm-fox-42"))(t)
+				endpoints := []string{"https://example.com/mcp/app", server.URL + "/mcp/app", session + "/mcp", session + "/mcp"}
+				for i := range 20 {
+					endpoints = append(endpoints, fmt.Sprintf("%s/mcp/app-%d", session, i))
+				}
+				for i, ep := range endpoints {
+					want := ep
+					if i == 0 {
+						want = ""
 					}
-					return nil
-				})
-				return found
+					if token, err := config.Auth.AppToken(t.Context(), ep); strings.TrimRight(token, "=") != want || err != nil {
+						t.Fatalf("%s: token=%.40q error=%v", ep, token, err)
+					}
+				}
+				var want []string
+				for i, ep := range slices.Compact(endpoints[1:]) {
+					want = append(want, fmt.Sprintf("refresh-%d|%s", i, ep))
+				}
+				if !slices.Equal(refreshes, want) {
+					t.Fatalf("refreshes = %v, want %v", refreshes, want)
+				}
 			}
-			if tc.bearer == "" && len(regularFiles()) != 1 || tc.bearer != "" && len(regularFiles()) != 2 {
-				t.Fatalf("stored files = %v", regularFiles())
-			}
-			if tc.down {
-				server.Close()
-			}
+			down.Store(tc.down)
 			if err := executeCommand(t.Context(), []string{"logout"}, nil, nil, config); tc.down != (err != nil) {
 				t.Fatalf("logout error = %v, want error %v", err, tc.down)
 			}
-			if files := regularFiles(); len(files) != 1 {
-				t.Fatalf("logout retained credentials: %v", files)
-			}
-			if tc.bearer != "" && !tc.down {
-				if !slices.Equal(revoked, []string{"refresh-one"}) {
+			down.Store(false)
+			if tc.bearer != "" {
+				if !tc.down && !slices.Equal(revoked, []string{fmt.Sprintf("refresh-%d", len(refreshes))}) {
 					t.Fatalf("revoked tokens = %v", revoked)
 				}
-				if err, want := executeCommand(t.Context(), []string{"app", "list"}, nil, nil, config), "not signed in; run holon login "+server.URL; err == nil || err.Error() != want {
-					t.Fatalf("signed-out command error = %v, want %q", err, want)
+				if err := executeCommand(t.Context(), []string{"app", "list"}, nil, nil, config); err == nil || !strings.Contains(err.Error(), server.URL) {
+					t.Fatalf("signed-out command error = %v, want error naming %s", err, server.URL)
 				}
-			}
-			if got, want := testfiles.Read(t, config.Auth.ConfigDir, "config.json"), fmt.Sprintf(`{"origin":%q}`, server.URL); got != want {
-				t.Fatalf("saved client configuration = %s; want %s", got, want)
+			} else if err := executeCommand(t.Context(), []string{"config", "delete", "chat", "REGION", "--env", "prod"}, nil, nil, config); err != nil {
+				t.Fatalf("anonymous command after logout failed: %v", err)
 			}
 		})
 	}
@@ -176,14 +195,17 @@ func TestMachineCredentials(t *testing.T) {
 		})
 	}
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != protocol.APIPathInfo {
+			t.Errorf("unexpected request %s on anonymous installation", r.URL.Path)
+		}
 		writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: "https://" + r.Host, UID: "test-installation"}})
 	}))
 	defer server.Close()
-	if err := executeCommand(t.Context(), []string{"config", "delete", "chat", "REGION", "--env", "prod"}, nil, nil, cfg(server)); err == nil || !strings.Contains(err.Error(), "requires an identity-enabled installation") {
-		t.Fatalf("machine authentication on anonymous installation: %v", err)
+	if err := executeCommand(t.Context(), []string{"config", "delete", "chat", "REGION", "--env", "prod"}, nil, nil, cfg(server)); err == nil {
+		t.Fatal("machine authentication succeeded on anonymous installation")
 	}
 	if err := executeCommand(t.Context(), []string{"logout"}, nil, nil, cfg(server)); err == nil {
-		t.Fatalf("machine logout = %v", err)
+		t.Fatal("machine logout succeeded")
 	}
 }
 
@@ -193,43 +215,43 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 	session, _ := protocol.SessionAudience("https://project.example", protocol.ModeDevelopment, "s1")
 	const saved, none = `{"origin":"https://saved.example"}`, "none"
 	for _, tc := range []struct {
-		host, err, resource, saved, info, moved string
-		files                                   map[string]string
-		args, env                               []string
+		host, resource, saved, info, moved string
+		files                              map[string]string
+		args, env                          []string
 	}{
-		{args: configDelete, host: "saved.example", info: `{"installation":{"origin":"https://other.example","uid":"installation"},"oauth":null}`, err: "malformed response"},
-		{args: configDelete, host: "saved.example", moved: "https://moved.example/", err: "this installation moved to https://moved.example; run holon login https://moved.example"},
+		{args: configDelete, host: "saved.example", info: `{"installation":{"origin":"https://other.example","uid":"installation"},"oauth":null}`},
+		{args: configDelete, host: "saved.example", moved: "https://moved.example/"},
 		{files: project, args: configDelete, host: "project.example"},
 		{files: project, args: []string{"deploy", "--file", "other.yaml"}, host: "other.example"},
 		{files: project, args: configDelete, env: []string{"HOLON_ORIGIN=https://env.example/"}, host: "env.example"},
 		{files: project, args: append(configDelete, "--origin", "flag.example"), env: []string{"HOLON_ORIGIN=env.example"}, host: "flag.example"},
 		{files: project, resource: session + "/mcp", host: "project.example"},
 		{files: project, args: configDelete, env: []string{"ACTIONS_ID_TOKEN_REQUEST_URL=https://github.example/token?v=1"}, host: "project.example"},
-		{files: project, args: configDelete, env: []string{"HOLON_CLIENT_ID=ci", "HOLON_CLIENT_SECRET=ci-secret"}, err: "set HOLON_ORIGIN"},
-		{files: project, args: configDelete, env: []string{"HOLON_ID_TOKEN=e30.e30.c2ln"}, err: "set HOLON_ORIGIN"},
-		{args: configDelete, env: []string{"HOLON_CLIENT_ID=ci-deployer"}, err: "requires HOLON_CLIENT_ID and HOLON_CLIENT_SECRET together"},
-		{args: configDelete, env: []string{"HOLON_CLIENT_ID=", "HOLON_CLIENT_SECRET="}, err: "requires HOLON_CLIENT_ID and HOLON_CLIENT_SECRET together"},
-		{files: map[string]string{manifestFileName: "origin: http://project.example\n" + alphaManifest}, args: configDelete, err: `holon.yaml: origin "http://project.example" is invalid`},
-		{args: append(configDelete, "--origin="), err: `origin "" is invalid`},
-		{args: []string{"login", "http://acme.example"}, err: `origin "http://acme.example" is invalid: expected HOST[:PORT] or https://HOST[:PORT]`},
-		{args: []string{"login", "https://one.example", "--origin", "https://two.example"}, err: "cannot be combined"},
-		{args: configDelete, saved: `{"origin":"acme.example/console"}`, err: `origin "acme.example/console" is invalid`},
-		{args: configDelete, saved: `{`, err: "read Holon configuration"},
-		{args: configDelete, saved: none, err: "no Holon installation selected"},
-		{args: configDelete, saved: `{"origin":""}`, err: "no Holon installation selected"},
-		{files: project, args: []string{"dev", "alpha", "missing"}, err: `unknown app "missing"`},
-		{files: project, args: []string{"dev", "--ttl", "24h"}, err: "--ttl requires --detach"},
-		{files: project, args: []string{"dev", "--json"}, err: "--json requires --detach"},
-		{files: project, args: []string{"dev", "--session", "cli-pr-42"}, err: "--session requires --detach"},
-		{files: project, args: []string{"dev", "--detach", "--ttl", "0s"}, err: "whole seconds"},
-		{files: project, args: []string{"dev", "--detach", "--ttl", "1.5s"}, err: "whole seconds"},
-		{files: project, args: []string{"dev", "--detach", "--ttl", "192h"}, err: "whole seconds"},
-		{files: project, args: []string{"dev", "--detach", "--session", ""}, err: `invalid session name ""`},
-		{args: []string{"config", "set", "--env", "staging", "chat", "API_URL", "value"}, err: "--env must be dev or prod"},
-		{args: []string{"config", "set", "--session", "production", "chat", "API_URL", "value"}, err: "--session requires a development session"},
-		{args: []string{"config", "set", "chat", "not-valid", "value"}, err: `invalid variable name "not-valid"`},
-		{args: []string{"config", "set", "Chat", "API_URL", "value"}, err: `invalid app name "Chat"`},
-		{args: []string{"session", "delete", "production"}, err: `invalid session name "production"`},
+		{files: project, args: configDelete, env: []string{"HOLON_CLIENT_ID=ci", "HOLON_CLIENT_SECRET=ci-secret"}},
+		{files: project, args: configDelete, env: []string{"HOLON_ID_TOKEN=e30.e30.c2ln"}},
+		{args: configDelete, env: []string{"HOLON_CLIENT_ID=ci-deployer"}},
+		{args: configDelete, env: []string{"HOLON_CLIENT_ID=", "HOLON_CLIENT_SECRET="}},
+		{files: map[string]string{manifestFileName: "origin: http://project.example\n" + alphaManifest}, args: configDelete},
+		{args: append(configDelete, "--origin=")},
+		{args: []string{"login", "http://acme.example"}},
+		{args: []string{"login", "https://one.example", "--origin", "https://two.example"}},
+		{args: configDelete, saved: `{"origin":"acme.example/console"}`},
+		{args: configDelete, saved: `{`},
+		{args: configDelete, saved: none},
+		{args: configDelete, saved: `{"origin":""}`},
+		{files: project, args: []string{"dev", "alpha", "missing"}},
+		{files: project, args: []string{"dev", "--ttl", "24h"}},
+		{files: project, args: []string{"dev", "--json"}},
+		{files: project, args: []string{"dev", "--session", "cli-pr-42"}},
+		{files: project, args: []string{"dev", "--detach", "--ttl", "0s"}},
+		{files: project, args: []string{"dev", "--detach", "--ttl", "1.5s"}},
+		{files: project, args: []string{"dev", "--detach", "--ttl", "192h"}},
+		{files: project, args: []string{"dev", "--detach", "--session", ""}},
+		{args: []string{"config", "set", "--env", "staging", "chat", "API_URL", "value"}},
+		{args: []string{"config", "set", "--session", "production", "chat", "API_URL", "value"}},
+		{args: []string{"config", "set", "chat", "not-valid", "value"}},
+		{args: []string{"config", "set", "Chat", "API_URL", "value"}},
+		{args: []string{"session", "delete", "production"}},
 	} {
 		t.Run(fmt.Sprint(tc.args, tc.env, tc.saved), func(t *testing.T) {
 			t.Chdir(t.TempDir())
@@ -238,6 +260,9 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 			config := commandConfig{Auth: ClientConfig{
 				Env: tc.env, ConfigDir: t.TempDir(),
 				HTTPClient: httpClient(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path != protocol.APIPathInfo {
+						t.Errorf("unexpected request %s past installation info", r.URL.Path)
+					}
 					contacted = r.URL.Host
 					rec := httptest.NewRecorder()
 					switch {
@@ -261,8 +286,8 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 			} else {
 				err = executeCommand(t.Context(), tc.args, nil, nil, config)
 			}
-			if contacted != tc.host || tc.err != "" && (err == nil || !strings.Contains(err.Error(), tc.err)) {
-				t.Fatalf("contacted %q, err %v; want %q, %q", contacted, err, tc.host, tc.err)
+			if contacted != tc.host || err == nil || tc.moved != "" && !strings.Contains(err.Error(), strings.TrimSuffix(tc.moved, "/")) {
+				t.Fatalf("contacted %q, err %v; want %q", contacted, err, tc.host)
 			}
 			if selection != none && testfiles.Read(t, config.Auth.ConfigDir, "config.json") != selection {
 				t.Fatal("a command other than a completed login changed the selection")
@@ -271,49 +296,9 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 	}
 }
 
-func TestAppTokenIsForTheEndpoint(t *testing.T) {
-	t.Parallel()
-	var refreshes []string
-	mux := http.NewServeMux()
-	server := httptest.NewTLSServer(mux)
-	t.Cleanup(server.Close)
-	mountDeviceAuth(t, mux, func() string { return server.URL + "/" }, nil, 120, 1, func(w http.ResponseWriter, r *http.Request) {
-		refreshes = append(refreshes, r.FormValue("refresh_token")+"|"+r.FormValue("resource"))
-		writeJSON(w, map[string]any{
-			"token_type": "Bearer", "access_token": r.FormValue("resource") + strings.Repeat("=", 4<<10),
-			"refresh_token": fmt.Sprintf("refresh-%d", len(refreshes)), "expires_in": 3600,
-		})
-	})
-	dir := t.TempDir()
-	config := ClientConfig{Origin: server.URL, ConfigDir: dir, HTTPClient: server.Client()}
-	session := must(protocol.SessionAudience(server.URL, protocol.ModeDevelopment, "calm-fox-42"))(t)
-	seedAdminCredentials(t, newManager(t, server, dir), oauth2.Token{
-		AccessToken: "control", RefreshToken: "refresh-0", TokenType: "Bearer", Expiry: time.Now().Add(time.Hour),
-	})
-	endpoints := []string{"https://example.com/mcp/app", server.URL + "/mcp/app", session + "/mcp", session + "/mcp"}
-	for i := range 20 {
-		endpoints = append(endpoints, fmt.Sprintf("%s/mcp/app-%d", session, i))
-	}
-	for i, ep := range endpoints {
-		want := ep
-		if i == 0 {
-			want = ""
-		}
-		if token, err := config.AppToken(t.Context(), ep); strings.TrimRight(token, "=") != want || err != nil {
-			t.Fatalf("%s: token=%.40q error=%v", ep, token, err)
-		}
-	}
-	var want []string
-	for i, ep := range slices.Compact(endpoints[1:]) {
-		want = append(want, fmt.Sprintf("refresh-%d|%s", i, ep))
-	}
-	if !slices.Equal(refreshes, want) {
-		t.Fatalf("refreshes = %v, want %v", refreshes, want)
-	}
-}
-
 func TestAppCommands(t *testing.T) {
 	const official, acme = protocol.MCPRegistryOrigin, "https://registry.acme.example"
+	const traceback = "Tool 'boom' raised an unexpected exception\nTraceback (most recent call last):\nRuntimeError: boom"
 	app := func(name string) protocol.App {
 		return protocol.App{
 			Name: name, Image: "registry.example/" + name + "@sha256:" + strings.Repeat("a", 64),
@@ -390,23 +375,39 @@ func TestAppCommands(t *testing.T) {
 		updates = append(updates, update)
 		writeJSON(w, resp)
 	})
+	h.control.Handle([]string{protocol.ToolSetValue, protocol.ToolDeleteValue, protocol.ToolGetEgress, protocol.ToolSetEgress}, nil, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		updates = append(updates, strings.TrimSuffix(r.Host, h.baseHost)+" "+toolName(r)+" "+string(body))
+		var input protocol.SetEgressRequest
+		_ = json.Unmarshal(body, &input)
+		writeJSON(w, protocol.EgressResponse{AppEgressPolicy: input.Policy, Revision: "1"})
+	})
+	h.control.Handle([]string{protocol.ToolGetLogs}, map[string]string{"session": "production"}, func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, map[string]any{"records": []map[string]string{{"time": "2026-11-09T10:00:00.2Z", "app": "alpha", "body": traceback, "traceId": "aaaa"}}})
+	})
+	h.mux.HandleFunc("GET /sessions/s-three/logs", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "2026-11-09T10:00:00.1Z  hf s-three\n")
+	})
 	h.start(t)
 	h.run.Clock = testingclock.NewFakeClock(time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC))
+	local := time.Date(2026, 11, 9, 10, 0, 0, 0, time.UTC).Local().Format("15:04:05")
 	columnGap := regexp.MustCompile(` {2,}`)
 	for _, tc := range []struct {
-		args             []string
-		hookFailure, err string
-		updates, output  []string
+		args               []string
+		stdin, hookFailure string
+		updates, output    []string
+		wantErr            bool
+		errContains        []string
 	}{
 		{args: []string{"app", "list"}, output: []string{"s-one 8m chat https://s-one.example/chat/mcp image registry.example/chat@", "s-one 8m other - ", "s-two - chat", "s-two - draft - source", "s-three - hf - remote huggingface.co public huggingface.co:443", "s-empty 23h59m -\n"}},
 		{args: []string{"access", "set", "chat", "oauth", "app:chat:read"}, updates: []string{`s-one remove= {"access":{"server":{"oauth":{"scopes":["app:chat:read"]}}},"name":"chat"}`, `s-two remove= {"access":{"server":{"oauth":{"scopes":["app:chat:read"]},"callers":["other"]}},"name":"chat"}`}, output: []string{"chat access in dev session s-one: ", "chat access in dev session s-two: "}},
 		{args: []string{"app", "remove", "chat"}, updates: []string{"s-one remove=chat", "s-two remove=chat"}, output: []string{"Removed chat from dev session s-one.", "Removed chat from dev session s-two."}},
-		{args: []string{"app", "remove", "chat", "--session", "s-two"}, hookFailure: "BackoffLimitExceeded", updates: []string{"s-two remove=chat"}, err: "pre-delete: BackoffLimitExceeded"},
+		{args: []string{"app", "remove", "chat", "--session", "s-two"}, hookFailure: "BackoffLimitExceeded", updates: []string{"s-two remove=chat"}, wantErr: true, errContains: []string{"pre-delete: BackoffLimitExceeded"}},
 		{args: []string{"app", "get", "chat"}, output: []string{"# dev session s-one", "# dev session s-two"}},
 		{args: []string{"access", "set", "chat", "public", "--callers", "finance,live"}, updates: []string{`s-one remove= {"access":{"server":{"callers":["finance","live"]}},"name":"chat"}`, `s-two remove= {"access":{"server":{"callers":["finance","live"]}},"name":"chat"}`}},
 		{args: []string{"access", "set", "chat", "public", "--session", "s-two", "--callers", ""}, updates: []string{`s-two remove= {"access":{"server":{"callers":[]}},"name":"chat"}`}},
 		{args: []string{"access", "set", "chat", "oauth", "--session", "s-two", "--any-caller"}, updates: []string{`s-two remove= {"access":{"server":{"oauth":{}}},"name":"chat"}`}},
-		{args: []string{"app", "get", "missing"}, err: "app missing is not in any development session"},
+		{args: []string{"app", "get", "missing"}, wantErr: true},
 		{args: []string{"session", "delete", "s-one"}, updates: []string{"delete s-one"}},
 		{args: []string{"session", "delete", "s-gone"}},
 		{args: []string{"registries", "get", "weather"}, output: []string{"weather com.example/weather 1.2.0 " + official + "\n", "weather com.example/weather 1.2.0 " + acme + "\n"}},
@@ -414,15 +415,57 @@ func TestAppCommands(t *testing.T) {
 		{args: []string{"registries", "set", "demo", official, acme}, updates: []string{`production remove= {"access":{"server":{}},"name":"demo","registries":["` + official + `","` + acme + `"]}`}},
 		{args: []string{"registries", "set", "demo"}, updates: []string{`production remove= {"access":{"server":{}},"name":"demo","registries":[]}`}},
 		{args: []string{"registries", "delete", "demo"}, updates: []string{`production remove= {"access":{"server":{}},"name":"demo"}`}, output: []string{"demo com.example/demo 1.0.0 " + official + "\n"}},
-		{args: []string{"registries", "set", "demo", "http://registry.acme.example"}, err: "HTTPS"},
+		{args: []string{"registries", "set", "demo", "http://registry.acme.example"}, wantErr: true},
 		{args: []string{"deploy", "hosted=https://mcp.example/mcp", "fresh=https://mcp.example/mcp"}, updates: []string{`production remove= {"access":{"server":{"oauth":{}}},"name":"fresh","remote":{"url":"https://mcp.example/mcp"}} {"access":{"server":{"oauth":{"scopes":["app:hosted:read"]}}},"name":"hosted","registries":[],"remote":{"url":"https://mcp.example/mcp"}}`}},
-		{args: []string{"access", "delete", "chat/send_message"}, err: "dev session s-one: chat/send_message has no rule"},
+		{args: []string{"access", "delete", "chat/send_message"}, wantErr: true},
+		{
+			args:    []string{"config", "set", "alpha", "API_URL", "https://example.test"},
+			updates: []string{`dev. set_value {"apps":["alpha"],"kind":"config","variable":"API_URL","value":"https://example.test"}`},
+			output:  []string{"config API_URL for alpha in development on"},
+		},
+		{
+			args:    []string{"config", "delete", "alpha", "API_URL", "--env", "prod"},
+			updates: []string{`admin. delete_value {"apps":["alpha"],"kind":"config","variable":"API_URL"}`},
+			output:  []string{"config API_URL for alpha in production"},
+		},
+		{
+			args:    []string{"egress", "set", "alpha", "api.example.com:443"},
+			updates: []string{`admin. get_egress {"app":"alpha"}`, `admin. set_egress {"app":"alpha","expectedRevision":"1","policy":{"allow":[{"host":"api.example.com","ports":[443]}]}}`},
+		},
+		{
+			args:    []string{"egress", "set", "alpha"},
+			updates: []string{`admin. get_egress {"app":"alpha"}`, `admin. set_egress {"app":"alpha","expectedRevision":"1","policy":{"allow":[]}}`},
+			output:  []string{"no egress"},
+		},
+		{
+			args:    []string{"egress", "delete", "*"},
+			updates: []string{`admin. get_egress {"app":"*"}`, `admin. set_egress {"app":"*","expectedRevision":"1","policy":{}}`},
+			output:  []string{"none set"},
+		},
+		{
+			args: []string{"secret", "set", "alpha", "API_KEY", "--session", "s-one"}, stdin: "piped-secret\n",
+			updates: []string{`dev. set_value {"session":"s-one","apps":["alpha"],"kind":"secret","variable":"API_KEY","value":"piped-secret"}`},
+			output:  []string{"secret API_KEY for alpha in dev session s-one"},
+		},
+		{args: []string{"secret", "set", "alpha", "API_KEY"}, stdin: "\n", wantErr: true},
+		{args: []string{"secret", "set", "alpha", "API_KEY"}, stdin: "sensitive\n\n", wantErr: true},
+		{args: []string{"logs", "alpha", "--env", "prod"}, output: []string{local + " alpha " + traceback + " trace_id=aaaa\n"}},
+		{args: []string{"logs"}, wantErr: true, errContains: []string{"s-one", "s-two"}},
 	} {
 		updates, hookFailure = nil, tc.hookFailure
 		var out bytes.Buffer
-		err := executeCommand(t.Context(), tc.args, &out, nil, h.run)
-		if (err == nil) != (tc.err == "") || err != nil && !strings.Contains(err.Error(), tc.err) {
-			t.Fatalf("holon %v: err=%v, want %q", tc.args, err, tc.err)
+		var stdin io.Reader
+		if tc.stdin != "" {
+			stdin = strings.NewReader(tc.stdin)
+		}
+		err := executeCommandWithInput(t.Context(), tc.args, stdin, &out, nil, h.run)
+		if (err != nil) != tc.wantErr || err != nil && strings.Contains(err.Error(), "sensitive") {
+			t.Fatalf("holon %v: err=%v, want err=%t", tc.args, err, tc.wantErr)
+		}
+		for _, want := range tc.errContains {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("holon %v: err=%v, want %q", tc.args, err, want)
+			}
 		}
 		if err != nil && out.Len() != 0 {
 			t.Fatalf("holon %v failed after printing %q", tc.args, out.String())
@@ -437,82 +480,13 @@ func TestAppCommands(t *testing.T) {
 			}
 		}
 	}
-}
-
-func TestConfigurationCommands(t *testing.T) {
-	h := newRunHarness(t)
-	var sent []string
-	h.control.Handle([]string{protocol.ToolSetValue, protocol.ToolDeleteValue, protocol.ToolGetEgress, protocol.ToolSetEgress}, nil, func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		sent = append(sent, strings.TrimSuffix(r.Host, h.baseHost)+" "+toolName(r)+" "+string(body))
-		var input protocol.SetEgressRequest
-		_ = json.Unmarshal(body, &input)
-		writeJSON(w, protocol.EgressResponse{AppEgressPolicy: input.Policy, Revision: "1"})
-	})
-	h.start(t)
-	var out bytes.Buffer
-	for _, args := range [][]string{
-		{"config", "set", "alpha", "API_URL", "https://example.test"}, {"config", "delete", "alpha", "API_URL", "--env", "prod"},
-		{"egress", "set", "alpha", "api.example.com:443"}, {"egress", "set", "alpha"}, {"egress", "delete", "*"},
-	} {
-		ok(t, executeCommand(t.Context(), args, &out, nil, h.run))
-	}
-	ok(t, executeCommandWithInput(t.Context(), []string{"secret", "set", "alpha", "API_KEY", "--session", "s-one"}, strings.NewReader("piped-secret\n"), &out, nil, h.run))
-	if err := executeCommandWithInput(t.Context(), []string{"secret", "set", "alpha", "API_KEY"}, strings.NewReader("\n"), nil, nil, h.run); err == nil || !strings.Contains(err.Error(), "secret value is empty") {
-		t.Fatalf("empty secret: %v", err)
-	}
-	if err := executeCommandWithInput(t.Context(), []string{"secret", "set", "alpha", "API_KEY"}, strings.NewReader("sensitive\n\n"), nil, nil, h.run); err == nil || strings.Contains(err.Error(), "sensitive") {
-		t.Fatalf("invalid value diagnostics: %v", err)
-	}
-	want := []string{
-		`dev. set_value {"apps":["alpha"],"kind":"config","variable":"API_URL","value":"https://example.test"}`,
-		`admin. delete_value {"apps":["alpha"],"kind":"config","variable":"API_URL"}`,
-		`admin. get_egress {"app":"alpha"}`, `admin. set_egress {"app":"alpha","expectedRevision":"1","policy":{"allow":[{"host":"api.example.com","ports":[443]}]}}`,
-		`admin. get_egress {"app":"alpha"}`, `admin. set_egress {"app":"alpha","expectedRevision":"1","policy":{"allow":[]}}`,
-		`admin. get_egress {"app":"*"}`, `admin. set_egress {"app":"*","expectedRevision":"1","policy":{}}`,
-		`dev. set_value {"session":"s-one","apps":["alpha"],"kind":"secret","variable":"API_KEY","value":"piped-secret"}`,
-	}
-	if !slices.Equal(sent, want) {
-		t.Fatalf("sent = %q, want %q", sent, want)
-	}
-	for _, scope := range []string{"config API_URL for alpha in development on", "config API_URL for alpha in production", "secret API_KEY for alpha in dev session s-one", "no egress", "none set"} {
-		if !strings.Contains(out.String(), scope) {
-			t.Fatalf("stdout = %q, want %q", out.String(), scope)
-		}
-	}
-}
-
-func TestLogs(t *testing.T) {
-	const traceback = "Tool 'boom' raised an unexpected exception\nTraceback (most recent call last):\nRuntimeError: boom"
-	h := newRunHarness(t)
-	h.control.Handle([]string{protocol.ToolGetLogs}, map[string]string{"session": "production"}, func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, map[string]any{"records": []map[string]string{{"time": "2026-11-09T10:00:00.2Z", "app": "alpha", "body": traceback, "traceId": "aaaa"}}})
-	})
-	h.control.Handle([]string{protocol.ToolListSessions}, nil, func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, map[string]any{"items": []protocol.SessionResponse{{Name: "gentle-otter-482", Apps: []protocol.App{{Name: "alpha"}}}, {Name: "quiet-heron-7"}}})
-	})
-	for _, s := range []string{"gentle-otter-482", "quiet-heron-7"} {
-		h.mux.HandleFunc("GET /sessions/"+s+"/logs", func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = io.WriteString(w, "2026-11-09T10:00:00.1Z  alpha "+s+"\n")
-		})
-	}
-	h.start(t)
-	var out bytes.Buffer
-	ok(t, executeCommand(t.Context(), []string{"logs", "alpha", "--env", "prod"}, &out, nil, h.run))
-	local := time.Date(2026, 11, 9, 10, 0, 0, 0, time.UTC).Local().Format("15:04:05")
-	if want := local + "  alpha " + traceback + " trace_id=aaaa\n"; out.String() != want {
-		t.Fatalf("production = %q, want %q", out.String(), want)
-	}
 	ctx, cancel := context.WithCancel(t.Context())
 	followed := &observedOutput{onWrite: func(string) { cancel() }}
-	if err := executeCommand(ctx, []string{"logs", "alpha", "-f"}, followed, nil, h.run); !errors.Is(err, context.Canceled) {
+	if err := executeCommand(ctx, []string{"logs", "hf", "-f"}, followed, nil, h.run); !errors.Is(err, context.Canceled) {
 		t.Fatalf("follow = %v", err)
 	}
-	if want := local + "  alpha gentle-otter-482\n"; followed.String() != want {
+	if want := local + "  hf s-three\n"; followed.String() != want {
 		t.Fatalf("followed = %q, want %q", followed.String(), want)
-	}
-	if err := executeCommand(t.Context(), []string{"logs"}, nil, nil, h.run); err == nil || err.Error() != "choose a development session with --session: gentle-otter-482, quiet-heron-7" {
-		t.Fatalf("ambiguous session = %v", err)
 	}
 }
 

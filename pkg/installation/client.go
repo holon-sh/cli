@@ -152,16 +152,24 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := fmt.Fprintf(manager.output, "Running against %s\n", manager.baseURL); err != nil {
+	if err := manager.connect(ctx); err != nil {
 		return nil, err
-	}
-	if manager.info, err = manager.fetchInfo(ctx); err != nil {
-		return nil, err
-	}
-	if manager.machine != nil && manager.assertion == nil && manager.info.OAuth == nil {
-		return nil, errors.New("service-account authentication requires an identity-enabled installation")
 	}
 	return manager, nil
+}
+
+func (m *Client) connect(ctx context.Context) error {
+	if _, err := fmt.Fprintf(m.output, "Running against %s\n", m.baseURL); err != nil {
+		return err
+	}
+	var err error
+	if m.info, err = m.fetchInfo(ctx); err != nil {
+		return err
+	}
+	if m.machine != nil && m.assertion == nil && m.info.OAuth == nil {
+		return errors.New("service-account authentication requires an identity-enabled installation")
+	}
+	return nil
 }
 
 func newLocalAuthManager(config ClientConfig) (*Client, error) {
@@ -586,11 +594,11 @@ func (m *Client) deviceToken(ctx context.Context) (string, error) {
 	return tokens.RefreshToken, nil
 }
 
-func (m *Client) controlToken(ctx context.Context) (string, error) {
+func (m *Client) bearerToken(ctx context.Context, audience string) (string, error) {
 	if m.info.OAuth == nil {
 		return "", nil
 	}
-	token, err := m.resourceToken(ctx, m.info.OAuth.AdminAudience)
+	token, err := m.resourceToken(ctx, cmp.Or(audience, m.info.OAuth.AdminAudience))
 	if err != nil {
 		return "", err
 	}
@@ -676,7 +684,7 @@ func (m *Client) githubAssertion(ctx context.Context, requestURL, runner string)
 }
 
 func (m *Client) Call(ctx context.Context, host protocol.Host, tool string, input, output any) error {
-	token, err := m.controlToken(ctx)
+	token, err := m.bearerToken(ctx, "")
 	if err != nil {
 		return err
 	}
@@ -684,7 +692,7 @@ func (m *Client) Call(ctx context.Context, host protocol.Host, tool string, inpu
 }
 
 func (config ClientConfig) AppToken(ctx context.Context, resource string) (string, error) {
-	local, err := newLocalAuthManager(config)
+	manager, err := newLocalAuthManager(config)
 	if err != nil {
 		return "", err
 	}
@@ -692,18 +700,13 @@ func (config ClientConfig) AppToken(ctx context.Context, resource string) (strin
 	if err != nil {
 		return "", err
 	}
-	if _, _, ok := protocol.ParseSessionAudience(local.baseURL, endpoint.Scheme+"://"+endpoint.Host); !ok {
+	if _, _, ok := protocol.ParseSessionAudience(manager.baseURL, endpoint.Scheme+"://"+endpoint.Host); !ok {
 		return "", nil
 	}
-	manager, err := NewClient(ctx, config)
-	if err != nil || manager.info.OAuth == nil {
+	if err := manager.connect(ctx); err != nil {
 		return "", err
 	}
-	token, err := manager.resourceToken(ctx, resource)
-	if err != nil {
-		return "", err
-	}
-	return token.AccessToken, nil
+	return manager.bearerToken(ctx, resource)
 }
 
 func clientConfigDir(override string) (string, error) {

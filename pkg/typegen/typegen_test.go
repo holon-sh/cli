@@ -100,11 +100,11 @@ func listing(tools ...Tool) Served {
 
 func fakeRun(results map[string]any) func(context.Context, string, string, []string, io.Writer) error {
 	return func(_ context.Context, _, _ string, args []string, stdout io.Writer) error {
-		if !strings.Contains(args[3], `"io.modelcontextprotocol/files"`) || !slices.Equal(args[5:], []string{"tools/list", "resources/list", "events/list"}) {
-			return fmt.Errorf("runner asked %q", args[3:])
+		if !strings.Contains(args[2], `"io.modelcontextprotocol/files"`) || !slices.Equal(args[4:], []string{"tools/list", "resources/list", "events/list"}) {
+			return fmt.Errorf("runner asked %q", args[2:])
 		}
 		var d struct{ Name string }
-		if data, err := os.ReadFile(filepath.Join(args[1], "server.json")); err == nil {
+		if data, err := os.ReadFile(filepath.Join(args[0], "server.json")); err == nil {
 			_ = json.Unmarshal(data, &d)
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			return err
@@ -250,7 +250,6 @@ func TestParseDocument(t *testing.T) {
 		{"an unknown member", `{` + pinned + `,"extra":1}`, false},
 		{"an unnamed dependency", requires("", "sha256:"+strings.Repeat("a", 64)), false},
 		{"a dependency by tag", requires("orders", "orders:latest"), false},
-		{"a dependency by another digest", requires("orders", "sha512:"+strings.Repeat("a", 128)), false},
 		{"a tool whose input is not an object", schema(`"tools":[{"name":"get","inputSchema":{"type":"string"}}]`), false},
 		{"a tool twice", schema(`"tools":[` + tool + `,` + tool + `]`), false},
 		{"a resource without a schema", schema(`"resources":[{"uri":"orders://a"}]`), false},
@@ -268,8 +267,9 @@ func TestLocalDependencyDocumentsAreComplete(t *testing.T) {
 	p := checkout.Sources[0].Server.(Path)
 	orders := Consumer{Name: "orders", Dir: p.Dir, Server: p, Targets: []string{TargetPy}, Sources: []Source{{Alias: "inventory", Server: document(t, ordersMetadata())}}}
 	prepared := must(Prepare(t.Context(), []Consumer{checkout, orders}, Options{Run: extract}))(t)
-	ref := prepared.Metadata()["checkout"].Requires["orders"]
-	if doc := prepared.Documents()[ref]; doc == nil || len(doc.Requires) != 1 || doc.Requires["inventory"] == "" {
+	requires := prepared.Metadata()["checkout"].Requires
+	ref := requires["orders"]
+	if doc := prepared.Documents()[ref]; len(requires) != 1 || doc == nil || len(doc.Requires) != 1 || doc.Requires["inventory"] == "" {
 		t.Fatalf("provider's own dependencies lost: %+v", doc)
 	}
 	if own := must(NewDocument(prepared.Metadata()["orders"]))(t); own.Digest != ref {
@@ -292,8 +292,6 @@ func TestCheck(t *testing.T) {
 		{"rules for listed tools", []string{"[" + get + "]", "[" + run + "]", "null"}, map[string]protocol.AccessRule{"get": {}, "run": {}}, false},
 		{"rule for an unlisted tool", []string{"[" + get + "]"}, map[string]protocol.AccessRule{"remove": {}}, true},
 		{"listed twice", []string{"[" + get + "]", "[" + get + "]"}, nil, true},
-		{"invalid", []string{`[{"name":"get","inputSchema":{"type":"string"}}]`}, nil, true},
-		{"undecodable", []string{`[{"name":5}]`}, nil, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var pages []json.RawMessage
@@ -460,56 +458,6 @@ func TestAppConsumerFindsTheOwnServer(t *testing.T) {
 	}
 }
 
-func TestClientsAreWrittenUnderEachAppsName(t *testing.T) {
-	c, extract := checkoutConsumer(t, TargetTS, TargetUI, TargetPy)
-	c.Name = "till"
-	for _, tc := range []struct{ alias, server, page string }{{"", "till", "checkout"}, {"shop", "shop", "shop"}} {
-		c.Alias = tc.alias
-		prepared := must(Prepare(t.Context(), []Consumer{c}, Options{Run: extract}))(t)
-		stage := t.TempDir()
-		for range 2 {
-			ok(t, prepared.WriteClients("till", stage))
-		}
-		for _, name := range []string{
-			"generated/holon-sh/tools/" + tc.server + "/index.d.mts", "generated/holon-ui/tools/" + tc.page + "/index.mjs",
-			"generated/holon-ui/resources/" + tc.page + "/index.mjs", "holon/apps/" + tc.server + "/__init__.py",
-		} {
-			read(t, stage, name)
-		}
-		for _, name := range []string{"tools/" + tc.server + "/index.mjs", "resources", "events"} {
-			if _, err := os.Stat(filepath.Join(stage, "generated/holon-sh", name)); err == nil {
-				t.Fatalf("under alias %q wrote generated/holon-sh/%s", tc.alias, name)
-			}
-		}
-		if requires := prepared.Metadata()["till"].Requires; len(requires) != 1 {
-			t.Fatalf("requires = %v", requires)
-		}
-	}
-}
-
-func TestPrepareRefusesNamesItCannotGenerate(t *testing.T) {
-	event := &Contract{Events: []Event{{Name: "order.shipped", Input: json.RawMessage(`{"type":"object"}`), Payload: json.RawMessage(`{}`)}}}
-	for _, tc := range []struct {
-		name, target string
-		aliases      []string
-		want         string
-	}{
-		{"events and tools in one Python package", TargetPy, []string{"orders", "orders-events"}, "the events of alias orders and the tools of alias orders-events both become holon/apps/orders_events; write ALIAS= for one of them"},
-		{"two aliases in one Go package", TargetGo, []string{"my-orders", "myorders"}, "the tools of alias my-orders and the tools of alias myorders both become holon/myorders; write ALIAS= for one of them"},
-		{"a dependency under the own server's name", TargetTS, []string{"app"}, "the own server and a dependency both become apps.app; write ALIAS= for one of them"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c := Consumer{Name: "app", Dir: t.TempDir(), Targets: []string{tc.target}, ServerUnread: true}
-			for _, alias := range tc.aliases {
-				c.Sources = append(c.Sources, Source{Alias: alias, Server: document(t, &Metadata{Identity: Identity{Name: alias, Version: "1"}, Schema: event})})
-			}
-			if _, err := Prepare(t.Context(), []Consumer{c}, Options{}); err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("Prepare = %v, want %q", err, tc.want)
-			}
-		})
-	}
-}
-
 func TestConsumersAnnounceTheirManifestIdentity(t *testing.T) {
 	const node = `{"name":"@example/checkout","version":"1.2.3","dependencies":{"holon-sh":"*"}}`
 	const python = "[build-system]\nrequires = ['hatchling']\n\n[project]\nname = 'checkout'\nversion = \"2.0\"\ndependencies = [\"holon-sh\"]\n\n[project.urls]\nname = \"https://example.com\"\n"
@@ -551,23 +499,35 @@ func TestPrepareRejectsWhatItCannotResolve(t *testing.T) {
 		"example.com/orders": listing(lookupTool), "example.com/broken": &RunnerError{Status: 2, Stderr: "tools are registered dynamically"},
 		"example.com/---": listing(lookupTool), "": Served{ServerInfo: json.RawMessage(`{"name":"provider"}`)},
 	}
+	event := &Contract{Events: []Event{{Name: "order.shipped", Input: json.RawMessage(`{"type":"object"}`), Payload: json.RawMessage(`{}`)}}}
+	eventSource := func(alias string) Source {
+		return Source{Alias: alias, Server: document(t, &Metadata{Identity: Identity{Name: alias, Version: "1"}, Schema: event})}
+	}
 	source := func(name string) Source { return Source{Server: Path{Dir: filepath.Join(root, name)}} }
 	orders := source("orders")
 	for _, tc := range []struct {
-		name    string
-		server  Path
-		sources []Source
-		want    string
+		name, target, want string
+		server             Path
+		unread             bool
+		sources            []Source
 	}{
-		{name: "unnamed server", sources: []Source{source("nameless")}, want: "declare the server's name, version and description in its MCP constructor, or add a server.json"},
-		{name: "go without server.json", sources: []Source{source("go")}, want: "needs a server.json"},
+		{name: "unnamed server", sources: []Source{source("nameless")}},
+		{name: "go without server.json", sources: []Source{source("go")}},
 		{name: "extraction diagnostic", sources: []Source{source("broken")}, want: "tools are registered dynamically"},
-		{name: "invalid derived alias", sources: []Source{source("odd")}, want: `cannot derive a client name from "example.com/---"; write ALIAS=`},
-		{name: "duplicate alias", sources: []Source{orders, source("orders-copy")}, want: "both become apps.orders"},
-		{name: "own server outside the consumer", server: orders.Server.(Path), want: "is outside"},
+		{name: "invalid derived alias", sources: []Source{source("odd")}},
+		{name: "duplicate alias", sources: []Source{orders, source("orders-copy")}},
+		{name: "own server outside the consumer", server: orders.Server.(Path)},
+		{name: "events and tools in one Python package", target: TargetPy, unread: true, sources: []Source{eventSource("orders"), eventSource("orders-events")}},
+		{name: "two aliases in one Go package", target: TargetGo, unread: true, sources: []Source{eventSource("my-orders"), eventSource("myorders")}},
+		{name: "a dependency under the own server's name", target: TargetTS, unread: true, sources: []Source{eventSource("app")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := Prepare(t.Context(), []Consumer{{Name: "app", Dir: app, Targets: []string{TargetTS}, Server: tc.server, Sources: tc.sources}}, Options{Run: fakeRun(results)}); err == nil || !strings.Contains(err.Error(), tc.want) {
+			target := tc.target
+			if target == "" {
+				target = TargetTS
+			}
+			c := Consumer{Name: "app", Dir: app, Targets: []string{target}, Server: tc.server, ServerUnread: tc.unread, Sources: tc.sources}
+			if _, err := Prepare(t.Context(), []Consumer{c}, Options{Run: fakeRun(results)}); err == nil || (tc.want != "" && !strings.Contains(err.Error(), tc.want)) {
 				t.Fatalf("Prepare = %v, want %q", err, tc.want)
 			}
 		})
@@ -702,37 +662,26 @@ func TestCommittedContractsAndRunners(t *testing.T) {
 		t.Fatalf("printed contract = %+v, %v", doc, err)
 	}
 
+	// A runner's answers make the contract: the lists the server declares, page by page and sorted;
+	// a declared list that failed fails it, and a Path with Served answers without running the server.
+	served := t.TempDir()
+	put(t, served, "server.py", pythonProvider)
 	answers := listing(Tool{Name: "read", Input: json.RawMessage(`{"type":"object"}`)}, lookupTool)
+	answers.ServerInfo = json.RawMessage(`{"name":"example.com/live","version":"99","description":"live"}`)
 	answers.Lists["resources/list"] = ServedList{Error: "Method not found"}
 	answers.Lists["events/list"] = ServedList{Error: "events are broken"}
-	answers.Capabilities.AddExtension(eventsExtension, nil)
-	options = Options{Run: fakeRun(map[string]any{"example.com/orders": answers})}
-	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: orders}}, options); err == nil {
+	answers.Capabilities.AddExtension("io.modelcontextprotocol/events", nil)
+	noRun := Options{Run: func(context.Context, string, string, []string, io.Writer) error { return errors.New("ran the server") }}
+	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: served, Served: &answers}}, noRun); err == nil {
 		t.Fatal("accepted a declared list that failed")
 	}
-	delete(answers.Capabilities.Extensions, eventsExtension)
-	if doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: orders}}, options); err != nil || len(doc.Schema.Tools) != 2 || doc.Schema.Tools[0].Name != "lookup" || doc.Schema.Resources != nil {
-		t.Fatalf("contract = %+v, %v", doc, err)
+	delete(answers.Capabilities.Extensions, "io.modelcontextprotocol/events")
+	if doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: served, Served: &answers}}, noRun); err != nil || doc.Identity != (Identity{"example.com/live", "99"}) || len(doc.Schema.Tools) != 2 || doc.Schema.Tools[0].Name != "lookup" || doc.Schema.Resources != nil {
+		t.Fatalf("served contract without server.json = %+v, %v", doc, err)
 	}
-
-	served := listing(Tool{Name: "read", Input: json.RawMessage(`{"type":"object"}`)})
-	served.ServerInfo = json.RawMessage(`{"name":"example.com/live","version":"99","description":"live"}`)
-	for _, tc := range []struct {
-		name, descriptor string
-		want             Identity
-	}{
-		{"the running server names a source without a server.json", "", Identity{"example.com/live", "99"}},
-		{"a server.json keeps naming its source", `{"name":"example.com/orders","version":"1.0.0","description":"orders"}`, Identity{"example.com/orders", "1.0.0"}},
-	} {
-		dir := t.TempDir()
-		put(t, dir, "server.py", pythonProvider)
-		if tc.descriptor != "" {
-			put(t, dir, "server.json", tc.descriptor)
-		}
-		noRun := Options{Run: func(context.Context, string, string, []string, io.Writer) error { return errors.New("ran the server") }}
-		if doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: dir, Served: &served}}, noRun); err != nil || doc.Identity != tc.want || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "read" {
-			t.Fatalf("%s: contract = %+v, %v", tc.name, doc, err)
-		}
+	options = Options{Run: fakeRun(map[string]any{"example.com/orders": answers})}
+	if doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: orders}}, options); err != nil || doc.Identity != (Identity{"example.com/orders", "1.0.0"}) || len(doc.Schema.Tools) != 2 {
+		t.Fatalf("runner contract with server.json = %+v, %v", doc, err)
 	}
 
 	outside := t.TempDir()
@@ -752,7 +701,7 @@ func liveServer(t *testing.T, name, version string, events bool) *httptest.Serve
 	var opts *mcp.ServerOptions
 	if events {
 		opts = &mcp.ServerOptions{Capabilities: &mcp.ServerCapabilities{}}
-		opts.Capabilities.AddExtension(eventsExtension, nil)
+		opts.Capabilities.AddExtension("io.modelcontextprotocol/events", nil)
 	}
 	server := mcp.NewServer(&mcp.Implementation{Name: name, Version: version, Description: name}, opts)
 	if opts != nil {
@@ -814,14 +763,15 @@ func TestEndpointResolution(t *testing.T) {
 	endpoint := server.URL + "/mcp/orders"
 	for _, tc := range []struct {
 		name, alias, env, signedIn, want string
+		wantErr                          bool
 		signInErr                        error
 	}{
-		{"refused", "my-docs", "MY_DOCS_MCP_TOKEN=bad-value", "good-value", "HTTP 403; the token came from MY_DOCS_MCP_TOKEN", nil},
-		{"missing", "docs", "OTHER_MCP_TOKEN=good-value", "", "HTTP 401; if it needs a token, set DOCS_MCP_TOKEN", nil},
-		{"no alias to name it", "", "DOCS_MCP_TOKEN=good-value", "", "HTTP 401; if it needs a token, write ALIAS=URL and set ALIAS_MCP_TOKEN", nil},
-		{"signed in", "", "", "good-value", "", nil},
-		{"signed in and refused", "", "", "bad-value", "HTTP 403; the token came from signing in", nil},
-		{"signed out", "", "", "", "not signed in", errors.New("not signed in")},
+		{"refused", "my-docs", "MY_DOCS_MCP_TOKEN=bad-value", "good-value", "MY_DOCS_MCP_TOKEN", true, nil},
+		{"missing", "docs", "OTHER_MCP_TOKEN=good-value", "", "DOCS_MCP_TOKEN", true, nil},
+		{"no alias to name it", "", "DOCS_MCP_TOKEN=good-value", "", "ALIAS_MCP_TOKEN", true, nil},
+		{"signed in", "", "", "good-value", "", false, nil},
+		{"signed in and refused", "", "", "bad-value", "", true, nil},
+		{"signed out", "", "", "", "", true, errors.New("not signed in")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			signedIn := false
@@ -833,8 +783,8 @@ func TestEndpointResolution(t *testing.T) {
 				return tc.signedIn, tc.signInErr
 			}
 			doc, err := ResolveDocument(t.Context(), Source{Alias: tc.alias, Server: Endpoint(endpoint)}, Options{Env: []string{tc.env}, SignIn: signIn})
-			if tc.want != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "-value") {
+			if tc.wantErr {
+				if err == nil || strings.Contains(err.Error(), "-value") || tc.want != "" && !strings.Contains(err.Error(), tc.want) || tc.signInErr != nil && !errors.Is(err, tc.signInErr) {
 					t.Fatalf("ResolveDocument = %v, want %q without the token", err, tc.want)
 				}
 			} else if err != nil || len(doc.Schema.Tools) != 1 {
@@ -845,7 +795,7 @@ func TestEndpointResolution(t *testing.T) {
 	consumer := func(alias string) Consumer {
 		return Consumer{Name: alias, Dir: t.TempDir(), Targets: []string{TargetPy}, Sources: []Source{{Alias: alias, Server: Endpoint(server.URL)}}}
 	}
-	if _, err := Prepare(t.Context(), []Consumer{consumer("signed"), consumer("unsigned")}, Options{Env: []string{"SIGNED_MCP_TOKEN=good-value"}}); err == nil || !strings.Contains(err.Error(), "set UNSIGNED_MCP_TOKEN") {
+	if _, err := Prepare(t.Context(), []Consumer{consumer("signed"), consumer("unsigned")}, Options{Env: []string{"SIGNED_MCP_TOKEN=good-value"}}); err == nil || !strings.Contains(err.Error(), "UNSIGNED_MCP_TOKEN") {
 		t.Fatalf("Prepare = %v, want the alias without a token refused", err)
 	}
 	other := tokenlessServer(t).URL

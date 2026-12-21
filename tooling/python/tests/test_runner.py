@@ -54,7 +54,6 @@ def extract(root: Path, entry: str = "server.py") -> dict:
         [
             sys.executable,
             str(ROOT / "extract.py"),
-            "contract",
             str(root),
             entry,
             "{}",

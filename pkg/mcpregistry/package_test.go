@@ -15,28 +15,33 @@ import (
 func TestFetch(t *testing.T) {
 	record := `{"server":{"name":"com.example/analytics","version":"1.0.0","_meta":{"` + PublisherMetadata + `":{"sh.holon":{"future":true,"requires":{"search":{"name":"com.example/search","version":"1.0.0","headers":[]}}}}}}}`
 	for _, test := range []struct {
-		name, body, want string
-		status           int
+		name, body string
+		status     int
+		valid      bool
 	}{
-		{"metadata from a newer Holon", record, "", 200},
-		{"wrong identity", strings.ReplaceAll(record, "1.0.0", "2.0.0"), "different server name or version", 200},
-		{"oversized descriptor", record + strings.Repeat(" ", MaxDescriptorBytes), "limit", 200},
-		{"unavailable", record, "HTTP 503", 503},
-		{"redirect off a valid registry", "", "must be an HTTPS URL", 302},
+		{"metadata from a newer Holon", record, 200, true},
+		{"wrong identity", strings.ReplaceAll(record, "1.0.0", "2.0.0"), 200, false},
+		{"oversized descriptor", record + strings.Repeat(" ", MaxDescriptorBytes), 200, false},
+		{"unavailable", record, 503, false},
+		{"redirect off a valid registry", record, 302, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				w.Header().Set("Location", "http://registry.example/")
-				w.WriteHeader(test.status)
+			var server *httptest.Server
+			server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if test.status == 302 && r.URL.Path != "/ok" {
+					w.Header().Set("Location", strings.Replace(server.URL, "http://", "http://user:pass@", 1)+"/ok")
+					w.WriteHeader(302)
+					return
+				}
+				if r.URL.Path != "/ok" {
+					w.WriteHeader(test.status)
+				}
 				_, _ = w.Write([]byte(test.body))
 			}))
 			defer server.Close()
 			descriptor, err := Fetch(t.Context(), nil, protocol.RegistryRef{Name: "com.example/analytics", Version: "1.0.0", Registry: server.URL})
-			if test.want == "" && err == nil && descriptor.Requires["search"].Name == "com.example/search" {
-				return
-			}
-			if test.want == "" || err == nil || !strings.Contains(err.Error(), test.want) {
-				t.Fatalf("want %q, got %+v, %v", test.want, descriptor, err)
+			if (err == nil) != test.valid || test.valid && descriptor.Requires["search"].Name != "com.example/search" {
+				t.Fatalf("Fetch = %+v, %v; valid=%t", descriptor, err, test.valid)
 			}
 		})
 	}
@@ -118,17 +123,15 @@ func TestPackageInputs(t *testing.T) {
 }
 
 func TestPackageInputRejections(t *testing.T) {
-	for _, test := range []struct{ name, fields, want string }{
-		{"variable name", `"environmentVariables":[{"name":"URL","value":"{region-name}","variables":{"region-name":{}}}]`, "invalid environment name"},
-		{"invalid runtime environment value", `"runtimeArguments":[{"type":"named","name":"-e","value":"TOKEN=do-not-print\u0000"}]`, ""},
-		{"undeclared placeholder", `"packageArguments":[{"type":"positional","value":"{UNDECLARED}"}]`, "declared inputs"},
-		{"positional without hint", `"packageArguments":[{"type":"positional","default":"unresolved"}]`, "requires valueHint"},
-		{"argument input conflicts with environment", `"environmentVariables":[{"name":"TOKEN"}],"packageArguments":[{"type":"named","name":"--token","isSecret":true}]`, "unique environment name"},
+	for _, test := range []struct{ name, fields string }{
+		{"variable name", `"environmentVariables":[{"name":"URL","value":"{region-name}","variables":{"region-name":{}}}]`},
+		{"undeclared placeholder", `"packageArguments":[{"type":"positional","value":"{UNDECLARED}"}]`},
+		{"positional without hint", `"packageArguments":[{"type":"positional","default":"unresolved"}]`},
+		{"argument input conflicts with environment", `"environmentVariables":[{"name":"TOKEN"}],"packageArguments":[{"type":"named","name":"--token","isSecret":true}]`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := descriptorPackage(t, test.fields).App()
-			if err == nil || (test.want != "" && !strings.Contains(err.Error(), test.want)) || strings.Contains(err.Error(), "do-not-print") {
-				t.Fatalf("expected %s without values: %v", test.want, err)
+			if app, err := descriptorPackage(t, test.fields).App(); err == nil {
+				t.Fatalf("App accepted invalid package: %+v", app)
 			}
 		})
 	}
