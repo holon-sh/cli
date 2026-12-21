@@ -379,7 +379,7 @@ func (m *Client) pages(ctx context.Context, session protocol.SessionResponse) ([
 	pages := make([]protocol.SessionEndpoint, len(session.Apps))
 	var probes sync.WaitGroup
 	for i, app := range session.Apps {
-		if app.BindingProvider {
+		if app.Binding {
 			continue
 		}
 		endpoint := protocol.SessionEndpoint{Name: app.Name, URL: browserURL(audience, app)}
@@ -842,8 +842,8 @@ func (o *progressOutput) endpoints(stdout io.Writer, heading string, manager *Cl
 	block := fmt.Appendf(nil, "  MCP tools (all apps)  %s\n", audience+protocol.MCPPath)
 	for _, app := range apps {
 		block = fmt.Appendf(block, "\n  %s\n", app.Name)
-		if app.resolved.BindingProvider {
-			block = fmt.Appendf(block, "    Binding provider\n")
+		if app.resolved.Binding {
+			block = fmt.Appendf(block, "    Binding\n")
 			continue
 		}
 		if app.Path != "" && !app.resolved.stdio {

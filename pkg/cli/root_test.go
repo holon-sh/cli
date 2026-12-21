@@ -182,18 +182,18 @@ func TestAddAppRejectsMultipleDocuments(t *testing.T) {
 	}
 }
 
-func TestBindingProvidersAndBindings(t *testing.T) {
-	providerDesc := `{"name":"example.com/db","version":"1.0.0","description":"DB","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"bindingProvider":true}}}}`
-	validProvider := "from mcp.server import MCPServer\nserver = MCPServer('db')\n@server.tool()\ndef bind(app: str, session: str) -> dict[str, object]:\n    return {}\n@server.tool()\ndef unbind(app: str, session: str) -> None:\n    pass\n"
-	invalidProvider := "from mcp.server import MCPServer\nserver = MCPServer('db')\n@server.tool()\ndef bind(app: str, session: str) -> dict[str, object]:\n    return {}\n"
+func TestBindings(t *testing.T) {
+	bindingDesc := `{"name":"example.com/db","version":"1.0.0","description":"DB","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"binding":true}}}}`
+	validBinding := "from mcp.server import MCPServer\nserver = MCPServer('db')\n@server.tool()\ndef bind(app: str, session: str) -> dict[str, object]:\n    return {}\n@server.tool()\ndef unbind(app: str, session: str) -> None:\n    pass\n"
+	invalidBinding := "from mcp.server import MCPServer\nserver = MCPServer('db')\n@server.tool()\ndef bind(app: str, session: str) -> dict[str, object]:\n    return {}\n"
 	consumerDesc := func(holon string) string {
 		return `{"name":"example.com/consumer","version":"1.0.0","description":"Consumer","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{` + holon + `}}}}`
 	}
 
 	standalone := t.TempDir()
-	testfiles.Write(t, standalone, map[string]string{"server.json": providerDesc, "server.py": validProvider})
+	testfiles.Write(t, standalone, map[string]string{"server.json": bindingDesc, "server.py": validBinding})
 	run(t, false, "check", standalone)
-	testfiles.Write(t, standalone, map[string]string{"server.py": invalidProvider})
+	testfiles.Write(t, standalone, map[string]string{"server.py": invalidBinding})
 	run(t, true, "check", standalone)
 
 	nodeModules, err := filepath.Abs("../../tooling/typescript/node_modules")
@@ -206,17 +206,18 @@ func TestBindingProvidersAndBindings(t *testing.T) {
 	}
 	t.Chdir(root)
 	testfiles.Write(t, root, map[string]string{
-		"holon.yaml":             "apps:\n- {name: db, path: db}\n- {name: orders, path: orders}\n- {name: binapp, path: binapp}\n- {name: consumer, path: consumer}\n",
-		"db/server.json":         providerDesc,
-		"db/server.py":           validProvider,
-		"orders/server.json":     ordersDescriptor,
-		"orders/server.py":       pythonServer,
-		"binapp/server":          "compiled-binary",
-		"consumer/server.json":   consumerDesc(`"requires":{"orders":{}},"bindings":["db","external-db"]`),
-		"consumer/server.py":     pythonServer,
-		"consumer/.gitignore":    "node_modules\n",
-		"consumer/package.json":  `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
-		"consumer/tsconfig.json": `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":true,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext"}}`,
+		"holon.yaml":                  "apps:\n- {name: db, path: db}\n- {name: orders, path: orders}\n- {name: binapp, path: binapp}\n- {name: consumer, path: consumer}\n",
+		"db/server.json":              bindingDesc,
+		"db/server.py":                validBinding,
+		"orders/server.json":          ordersDescriptor,
+		"orders/server.py":            pythonServer,
+		"binapp/server":               "compiled-binary",
+		"consumer/server.json":        consumerDesc(`"requires":{"orders":{}},"bindings":["db","external-db"]`),
+		"consumer/server/server.json": consumerDesc(`"requires":{"orders":{}}`),
+		"consumer/server.py":          pythonServer,
+		"consumer/.gitignore":         "node_modules\n",
+		"consumer/package.json":       `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
+		"consumer/tsconfig.json":      `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":true,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext"}}`,
 	})
 	if err := os.Symlink(nodeModules, filepath.Join(root, "consumer", "node_modules")); err != nil {
 		t.Fatal(err)
@@ -237,10 +238,10 @@ func TestBindingProvidersAndBindings(t *testing.T) {
 		files          map[string]string
 		remove         []string
 	}{
-		{"provider in requires", "binding provider", map[string]string{"consumer/server.json": consumerDesc(`"requires":{"db":{}}`)}, nil},
-		{"non-provider in bindings", "not a binding provider", map[string]string{"consumer/server.json": consumerDesc(`"bindings":["orders"]`)}, nil},
-		{"provider with mount", "browser mount", map[string]string{"holon.yaml": "apps:\n- {name: db, path: db, mount: /db}\n- {name: orders, path: orders}\n- {name: consumer, path: consumer}\n", "consumer/server.json": consumerDesc(`"bindings":["db"]`)}, nil},
-		{"nested provider missing server", "binding provider", map[string]string{"holon.yaml": "apps:\n- {name: db, path: db}\n- {name: orders, path: orders}\n", "db/server/server.json": providerDesc}, []string{"db/server.json", "db/server.py"}},
+		{"binding in requires", "is a binding", map[string]string{"consumer/server.json": consumerDesc(`"requires":{"db":{}}`)}, nil},
+		{"non-binding in bindings", "is not a binding", map[string]string{"consumer/server.json": consumerDesc(`"bindings":["orders"]`)}, nil},
+		{"binding with mount", "browser mount", map[string]string{"holon.yaml": "apps:\n- {name: db, path: db, mount: /db}\n- {name: orders, path: orders}\n- {name: consumer, path: consumer}\n", "consumer/server.json": consumerDesc(`"bindings":["db"]`)}, nil},
+		{"nested binding missing server", "bind and unbind", map[string]string{"holon.yaml": "apps:\n- {name: db, path: db}\n- {name: orders, path: orders}\n", "db/server/server.json": bindingDesc}, []string{"db/server.json", "db/server.py"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, p := range tc.remove {

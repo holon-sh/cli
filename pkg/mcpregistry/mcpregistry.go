@@ -47,12 +47,12 @@ type Descriptor struct {
 }
 
 type HolonMetadata struct {
-	Requires        map[string]Requirement `description:"Dependencies keyed by app name. In a project each is the project's app of that name, and {} is enough; {} also names an app the project does not declare that holon dev and holon deploy find on the installation. Outside a project, a published name and version or a url names the server." json:"requires"`
-	Bindings        []string               `description:"Binding provider apps this server receives runtime credentials and egress from, by app name." items.maxLength:"49" items.pattern:"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" json:"bindings,omitempty" maxItems:"64" uniqueItems:"true"`
-	BindingProvider bool                   `description:"Whether this server provisions runtime bindings for other apps through bind and unbind tools." json:"bindingProvider,omitempty"`
-	Egress          wire.Egress            `description:"Outbound TCP destinations: DNS names or IP addresses; {NAME} is a non-secret input." json:"egress,omitzero" nullable:"false"`
-	Reach           wire.Reach             `description:"How far the calls this server makes for a person go: without it, the apps it requires; person asks each person to let it act as them on any app they can use." enum:"person" json:"reach,omitempty"`
-	WellKnown       []string               `description:"Well-known URIs that an app mounted at / answers itself, by name: oauth-protected-resource is /.well-known/oauth-protected-resource. The installation answers the rest." items.maxLength:"128" items.pattern:"^[a-z0-9]([-._a-z0-9]*[a-z0-9])?$" json:"wellKnown,omitempty" maxItems:"16" uniqueItems:"true"`
+	Requires  map[string]Requirement `description:"Dependencies keyed by app name. In a project each is the project's app of that name, and {} is enough; {} also names an app the project does not declare that holon dev and holon deploy find on the installation. Outside a project, a published name and version or a url names the server." json:"requires"`
+	Bindings  []string               `description:"Binding provider apps this server receives runtime credentials and egress from, by app name." items.maxLength:"49" items.pattern:"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" json:"bindings,omitempty" maxItems:"64" uniqueItems:"true"`
+	Binding   bool                   `description:"Whether this server provisions runtime bindings for other apps through bind and unbind tools." json:"binding,omitempty"`
+	Egress    wire.Egress            `description:"Outbound TCP destinations: DNS names or IP addresses; {NAME} is a non-secret input." json:"egress,omitzero" nullable:"false"`
+	Reach     wire.Reach             `description:"How far the calls this server makes for a person go: without it, the apps it requires; person asks each person to let it act as them on any app they can use." enum:"person" json:"reach,omitempty"`
+	WellKnown []string               `description:"Well-known URIs that an app mounted at / answers itself, by name: oauth-protected-resource is /.well-known/oauth-protected-resource. The installation answers the rest." items.maxLength:"128" items.pattern:"^[a-z0-9]([-._a-z0-9]*[a-z0-9])?$" json:"wellKnown,omitempty" maxItems:"16" uniqueItems:"true"`
 }
 
 type Requirement struct {
@@ -127,7 +127,7 @@ func (d *Descriptor) Declare(runtime *wire.BuildRuntime) {
 	}
 	runtime.Bindings = slices.Clone(d.Bindings)
 	slices.Sort(runtime.Bindings)
-	runtime.BindingProvider = d.BindingProvider
+	runtime.Binding = d.Binding
 }
 
 func ParseDescriptor(data []byte) (*Descriptor, error)      { return parseDescriptor(data, false) }
@@ -179,7 +179,7 @@ func parseDescriptor(data []byte, strict bool) (*Descriptor, error) {
 			return d, fmt.Errorf("app %s cannot be listed in both requires and bindings", name)
 		}
 	}
-	if d.BindingProvider {
+	if d.Binding {
 		if len(d.WellKnown) > 0 {
 			return d, errors.New("sh.holon metadata: binding providers cannot declare wellKnown")
 		}

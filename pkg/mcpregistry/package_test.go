@@ -155,14 +155,14 @@ func TestDescriptorBindingsAndProvider(t *testing.T) {
 		wantErr            bool
 	}{
 		{"sorted bindings", "", `"bindings":["redis","postgres"]`, []string{"postgres", "redis"}, false, false},
-		{"source provider", "", `"bindingProvider":true`, nil, true, false},
-		{"remote with oci provider", remote + oci, `"bindingProvider":true`, nil, true, false},
+		{"source binding", "", `"binding":true`, nil, true, false},
+		{"remote with oci binding", remote + oci, `"binding":true`, nil, true, false},
 		{"invalid binding name", "", `"bindings":["Bad_Name"]`, nil, false, true},
 		{"duplicate binding", "", `"bindings":["db","db"]`, nil, false, true},
 		{"too many bindings", "", `"bindings":[` + strings.Join(tooMany, ",") + `]`, nil, false, true},
 		{"requires and bindings overlap", "", `"requires":{"db":{}},"bindings":["db"]`, nil, false, true},
-		{"provider with wellKnown", "", `"bindingProvider":true,"wellKnown":["oauth-protected-resource"]`, nil, false, true},
-		{"remote-only provider", remote, `"bindingProvider":true`, nil, false, true},
+		{"binding with wellKnown", "", `"binding":true,"wellKnown":["oauth-protected-resource"]`, nil, false, true},
+		{"remote-only binding", remote, `"binding":true`, nil, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d, err := ParseLocalDescriptor(doc(tc.extra, tc.holon))
@@ -174,8 +174,8 @@ func TestDescriptorBindingsAndProvider(t *testing.T) {
 			}
 			var rt protocol.BuildRuntime
 			d.Declare(&rt)
-			if !slices.Equal(rt.Bindings, tc.wantBindings) || rt.BindingProvider != tc.wantProvider {
-				t.Fatalf("Declare = %v/%t, want %v/%t", rt.Bindings, rt.BindingProvider, tc.wantBindings, tc.wantProvider)
+			if !slices.Equal(rt.Bindings, tc.wantBindings) || rt.Binding != tc.wantProvider {
+				t.Fatalf("Declare = %v/%t, want %v/%t", rt.Bindings, rt.Binding, tc.wantBindings, tc.wantProvider)
 			}
 		})
 	}

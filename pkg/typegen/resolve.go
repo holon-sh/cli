@@ -43,7 +43,7 @@ const (
 	ContractFile   = "holon-contract.json"
 	unversioned    = "0.0.0"
 	tscRunner      = `const r=require("node:module").createRequire(process.cwd()+"/package.json"),p=r.resolve("typescript/package.json");process.argv.splice(1,0,require("node:path").join(require("node:path").dirname(p),require(p).bin.tsc));require(process.argv[1])`
-	tscExtraRunner = `const p=require("node:path"),ts=require("node:module").createRequire(process.cwd()+"/package.json")("typescript"),h={getCanonicalFileName:f=>f,getCurrentDirectory:()=>process.cwd(),getNewLine:()=>"\n"},f=ts.findConfigFile(process.cwd(),ts.sys.fileExists),r=ts.readConfigFile(f,ts.sys.readFile);if(r.error){process.stdout.write(ts.formatDiagnostics([r.error],h));process.exit(2)}const c=ts.parseJsonConfigFileContent(r.config,ts.sys,p.dirname(f)),d=[...c.errors,...ts.getPreEmitDiagnostics(ts.createProgram({rootNames:[...new Set([...c.fileNames,...process.argv.slice(1).filter(x=>c.options.allowJs||!/\.[cm]?js$/i.test(x)).map(x=>p.resolve(x))])],options:{...c.options,noEmit:true,rootDir:undefined},projectReferences:c.projectReferences}))];if(d.length){process.stdout.write(ts.formatDiagnostics(d,h));process.exit(2)}`
+	tscExtraRunner = `const p=require("node:path"),ts=require("node:module").createRequire(process.cwd()+"/package.json")("typescript"),h={getCanonicalFileName:f=>f,getCurrentDirectory:()=>process.cwd(),getNewLine:()=>"\n"},f=ts.findConfigFile(process.cwd(),ts.sys.fileExists),r=ts.readConfigFile(f,ts.sys.readFile);if(r.error){process.stdout.write(ts.formatDiagnostics([r.error],h));process.exit(2)}const c=ts.parseJsonConfigFileContent(r.config,ts.sys,p.dirname(f)),o={...c.options,noEmit:true,rootDir:undefined},ch=ts.createCompilerHost(o);ch.useSourceOfProjectReferenceRedirect=()=>true;const d=[...c.errors,...ts.getPreEmitDiagnostics(ts.createProgram({rootNames:[...new Set([...c.fileNames,...process.argv.slice(1).filter(x=>o.allowJs||!/\.[cm]?js$/i.test(x)).map(x=>p.resolve(x))])],options:o,projectReferences:c.projectReferences,host:ch}))];if(d.length){process.stdout.write(ts.formatDiagnostics(d,h));process.exit(2)}`
 )
 
 type (
@@ -478,10 +478,10 @@ func Findings(ctx context.Context, server Path, options Options) ([]Finding, err
 			return nil, err
 		}
 	}
-	if descriptor != nil && descriptor.BindingProvider {
+	if descriptor != nil && descriptor.Binding {
 		contract, err := listCatalog(&mcp.ServerCapabilities{Tools: cmp.Or(served.Capabilities, &mcp.ServerCapabilities{}).Tools}, served.pages)
 		if err == nil {
-			err = ValidateBindingProvider(contract)
+			err = ValidateBinding(contract)
 		}
 		if err != nil {
 			return nil, err

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/holon-sh/cli/internal/flong"
@@ -308,7 +309,23 @@ func Changes(expected, published *Metadata) []string {
 	return changes
 }
 
-func ValidateBindingProvider(contract *Contract) error {
+const (
+	schemaNull uint8 = 1 << iota
+	schemaBool
+	schemaObject
+	schemaArray
+	schemaNumber
+	schemaInteger
+	schemaString
+	schemaAll = schemaNull | schemaBool | schemaObject | schemaArray | schemaNumber | schemaInteger | schemaString
+)
+
+var schemaTypeMasks = map[string]uint8{
+	"null": schemaNull, "boolean": schemaBool, "object": schemaObject, "array": schemaArray,
+	"number": schemaNumber | schemaInteger, "integer": schemaInteger, "string": schemaString,
+}
+
+func ValidateBinding(contract *Contract) error {
 	if contract == nil {
 		return errors.New("binding provider must expose bind and unbind tools")
 	}
@@ -321,41 +338,46 @@ func ValidateBindingProvider(contract *Contract) error {
 		if !ok {
 			return fmt.Errorf("binding provider must expose tool %q", name)
 		}
-		var in struct {
-			Type        string                     `json:"type"`
-			Properties  map[string]json.RawMessage `json:"properties"`
-			Required    []string                   `json:"required"`
-			Defs        map[string]json.RawMessage `json:"$defs"`
-			Definitions map[string]json.RawMessage `json:"definitions"`
-		}
-		if json.Unmarshal(tool.Input, &in) != nil || in.Type != "" && in.Type != "object" {
+		var root map[string]any
+		if json.Unmarshal(tool.Input, &root) != nil {
 			return fmt.Errorf("binding provider tool %q must accept an object with required string parameters app and session", name)
 		}
+		if t, has := root["type"]; has && t != "object" {
+			return fmt.Errorf("binding provider tool %q must accept an object with required string parameters app and session", name)
+		}
+		props, _ := root["properties"].(map[string]any)
+		var required []string
+		if rawReq, ok := root["required"].([]any); ok {
+			for _, r := range rawReq {
+				if s, ok := r.(string); ok {
+					required = append(required, s)
+				}
+			}
+		}
 		for _, param := range []string{"app", "session"} {
-			raw, ok := derefSchema(in.Properties[param], in.Defs, in.Definitions)
-			var prop struct{ Type string }
-			if !slices.Contains(in.Required, param) || !ok || json.Unmarshal(raw, &prop) != nil || prop.Type != "string" {
+			mask, ok := schemaTypes(root, props[param], 0)
+			if !slices.Contains(required, param) || !ok || mask != schemaString {
 				return fmt.Errorf("binding provider tool %q must declare required string parameter %q", name, param)
 			}
 		}
-		if slices.ContainsFunc(in.Required, func(r string) bool { return r != "app" && r != "session" }) {
+		if slices.ContainsFunc(required, func(r string) bool { return r != "app" && r != "session" }) {
 			return fmt.Errorf("binding provider tool %q cannot require parameters other than app and session", name)
 		}
 	}
 	if bind := tools[protocol.ToolBind]; len(bind.Output) != 0 {
-		var out struct {
-			Type        string                     `json:"type"`
-			Properties  map[string]json.RawMessage `json:"properties"`
-			Defs        map[string]json.RawMessage `json:"$defs"`
-			Definitions map[string]json.RawMessage `json:"definitions"`
-		}
-		if json.Unmarshal(bind.Output, &out) != nil || out.Type != "" && out.Type != "object" {
+		var root map[string]any
+		if json.Unmarshal(bind.Output, &root) != nil {
 			return fmt.Errorf("binding provider tool %q outputSchema must be an object", protocol.ToolBind)
 		}
-		if len(out.Properties) != 0 {
-			env, hasEnv := out.Properties["env"]
-			egress, hasEgress := out.Properties["egress"]
-			if !hasEnv && !hasEgress || hasEnv && !schemaAllows(env, out.Defs, out.Definitions, "object", 0) || hasEgress && !schemaAllows(egress, out.Defs, out.Definitions, "array", 0) {
+		if t, has := root["type"]; has && t != "object" {
+			return fmt.Errorf("binding provider tool %q outputSchema must be an object", protocol.ToolBind)
+		}
+		if props, _ := root["properties"].(map[string]any); len(props) != 0 {
+			env, hasEnv := props["env"]
+			egress, hasEgress := props["egress"]
+			envMask, envOK := schemaTypes(root, env, 0)
+			egressMask, egressOK := schemaTypes(root, egress, 0)
+			if !hasEnv && !hasEgress || hasEnv && (!envOK || envMask&schemaObject == 0) || hasEgress && (!egressOK || egressMask&schemaArray == 0) {
 				return fmt.Errorf("binding provider tool %q outputSchema must declare compatible env or egress properties", protocol.ToolBind)
 			}
 		}
@@ -363,55 +385,111 @@ func ValidateBindingProvider(contract *Contract) error {
 	return nil
 }
 
-func derefSchema(raw json.RawMessage, defs, definitions map[string]json.RawMessage) (json.RawMessage, bool) {
-	for range 8 {
-		var ref struct {
-			Ref string `json:"$ref"`
-		}
-		if json.Unmarshal(raw, &ref) != nil {
-			return nil, false
-		}
-		if ref.Ref == "" {
-			return raw, true
-		}
-		var target json.RawMessage
-		if name, ok := strings.CutPrefix(ref.Ref, "#/$defs/"); ok {
-			target = defs[name]
-		} else if name, ok := strings.CutPrefix(ref.Ref, "#/definitions/"); ok {
-			target = definitions[name]
-		}
-		if len(target) == 0 {
-			return nil, false
-		}
-		raw = target
+func resolvePointer(root any, ref string) (any, bool) {
+	if ref == "#" {
+		return root, true
 	}
-	return nil, false
+	fragment, ok := strings.CutPrefix(ref, "#/")
+	if !ok {
+		return nil, false
+	}
+	cur := root
+	for segment := range strings.SplitSeq(fragment, "/") {
+		key := strings.NewReplacer("~1", "/", "~0", "~").Replace(segment)
+		switch node := cur.(type) {
+		case map[string]any:
+			next, exists := node[key]
+			if !exists {
+				return nil, false
+			}
+			cur = next
+		case []any:
+			i, err := strconv.Atoi(key)
+			if err != nil || i < 0 || i >= len(node) {
+				return nil, false
+			}
+			cur = node[i]
+		default:
+			return nil, false
+		}
+	}
+	return cur, true
 }
 
-func schemaAllows(raw json.RawMessage, defs, definitions map[string]json.RawMessage, want string, depth int) bool {
+func schemaTypes(root, node any, depth int) (uint8, bool) {
 	if depth > 8 {
-		return false
+		return 0, false
 	}
-	resolved, ok := derefSchema(raw, defs, definitions)
+	if b, ok := node.(bool); ok {
+		if b {
+			return schemaAll, true
+		}
+		return 0, true
+	}
+	obj, ok := node.(map[string]any)
 	if !ok {
-		return false
+		return 0, false
 	}
-	var s struct {
-		Type  any               `json:"type"`
-		AnyOf []json.RawMessage `json:"anyOf"`
-		OneOf []json.RawMessage `json:"oneOf"`
+	mask := schemaAll
+	if raw, has := obj["type"]; has {
+		var local uint8
+		switch t := raw.(type) {
+		case string:
+			m, ok := schemaTypeMasks[t]
+			if !ok {
+				return 0, false
+			}
+			local = m
+		case []any:
+			for _, item := range t {
+				s, ok := item.(string)
+				m := schemaTypeMasks[s]
+				if !ok || m == 0 {
+					return 0, false
+				}
+				local |= m
+			}
+		default:
+			return 0, false
+		}
+		mask &= local
 	}
-	if json.Unmarshal(resolved, &s) != nil {
-		return false
+	if ref, has := obj["$ref"]; has {
+		refStr, ok := ref.(string)
+		if !ok {
+			return 0, false
+		}
+		target, ok := resolvePointer(root, refStr)
+		if !ok {
+			return 0, false
+		}
+		refMask, ok := schemaTypes(root, target, depth+1)
+		if !ok {
+			return 0, false
+		}
+		mask &= refMask
 	}
-	switch t := s.Type.(type) {
-	case string:
-		return t == want
-	case []any:
-		return slices.Contains(t, any(want))
+	if items, ok := obj["allOf"].([]any); ok {
+		for _, item := range items {
+			m, ok := schemaTypes(root, item, depth+1)
+			if !ok {
+				return 0, false
+			}
+			mask &= m
+		}
 	}
-	if union := slices.Concat(s.AnyOf, s.OneOf); len(union) != 0 {
-		return slices.ContainsFunc(union, func(b json.RawMessage) bool { return schemaAllows(b, defs, definitions, want, depth+1) })
+	for _, kw := range []string{"anyOf", "oneOf"} {
+		if items, ok := obj[kw].([]any); ok && len(items) > 0 {
+			var union uint8
+			for _, item := range items {
+				m, ok := schemaTypes(root, item, depth+1)
+				if !ok {
+					return 0, false
+				}
+				union |= m
+			}
+			mask &= union
+		}
 	}
-	return true
+	return mask, true
 }

@@ -308,7 +308,7 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 			d.Declare(&app.resolved.BuildRuntime)
 			app.resolved.WellKnown = d.WellKnown
 		}
-		if app.resolved.BindingProvider {
+		if app.resolved.Binding {
 			app.resolved.Access = &protocol.AppAccess{Server: &protocol.AccessRule{Callers: []string{}}}
 		}
 		if app.resolved.Remote != nil {
@@ -359,7 +359,7 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 	for i := range resolved.Apps {
 		if app := &resolved.Apps[i]; app.resolved.Image != "" {
 			var err error
-			if app.resolved.Image, app.resolved.expects, err = imageExpectations(ctx, app.resolved.Image, app.resolved.BindingProvider, options); err != nil {
+			if app.resolved.Image, app.resolved.expects, err = imageExpectations(ctx, app.resolved.Image, app.resolved.Binding, options); err != nil {
 				return manifestSpec{}, err
 			}
 		}
@@ -383,13 +383,13 @@ func externalApps(apps []manifestApp, deployed []protocol.App, production bool) 
 		}
 		seen[name] = true
 		if existing, ok := byDeployed[name]; ok {
-			external = append(external, protocol.App{Name: existing.Name, BindingProvider: existing.BindingProvider})
+			external = append(external, protocol.App{Name: existing.Name, Binding: existing.Binding})
 			return
 		}
 		if binding && production {
 			return
 		}
-		external = append(external, protocol.App{Name: name, BindingProvider: binding})
+		external = append(external, protocol.App{Name: name, Binding: binding})
 	}
 	for _, app := range apps {
 		for _, name := range app.resolved.Requires {
@@ -770,15 +770,15 @@ func prepareContracts(ctx context.Context, apps []manifestApp, deployed []protoc
 		}
 	}
 	for _, app := range apps {
-		if !app.resolved.BindingProvider {
+		if !app.resolved.Binding {
 			continue
 		}
 		if meta := metadata[app.Name]; meta != nil && meta.Schema != nil {
-			if err := typegen.ValidateBindingProvider(meta.Schema); err != nil {
+			if err := typegen.ValidateBinding(meta.Schema); err != nil {
 				return nil, fmt.Errorf("%s: %w", app.Name, err)
 			}
 		} else if bs != nil && app.Path != "" {
-			return nil, fmt.Errorf("%s: %w", app.Name, typegen.ValidateBindingProvider(nil))
+			return nil, fmt.Errorf("%s: %w", app.Name, typegen.ValidateBinding(nil))
 		}
 	}
 	if isDev {
@@ -1207,7 +1207,7 @@ func pushTypeMetadata(ctx context.Context, repository *remote.Repository, metada
 	return descriptor, own.Digest, err
 }
 
-func imageExpectations(ctx context.Context, image string, bindingProvider bool, options buildOptions) (string, map[string]*typegen.Metadata, error) {
+func imageExpectations(ctx context.Context, image string, binding bool, options buildOptions) (string, map[string]*typegen.Metadata, error) {
 	repository, err := typegen.ImageRepository(image, options.Env, cmp.Or(options.HTTPClient, retry.DefaultClient))
 	var descriptor ocispec.Descriptor
 	if err == nil {
@@ -1223,8 +1223,8 @@ func imageExpectations(ctx context.Context, image string, bindingProvider bool, 
 	if own == nil || err != nil {
 		return pinned, nil, err
 	}
-	if bindingProvider && own.Schema != nil {
-		if err := typegen.ValidateBindingProvider(own.Schema); err != nil {
+	if binding && own.Schema != nil {
+		if err := typegen.ValidateBinding(own.Schema); err != nil {
 			return "", nil, fmt.Errorf("%s: %w", image, err)
 		}
 	}

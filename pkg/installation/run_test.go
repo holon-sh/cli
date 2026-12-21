@@ -617,7 +617,7 @@ func TestDeployBindingsAndProvider(t *testing.T) {
 		root := t.TempDir()
 		testfiles.Write(t, root, map[string]string{
 			"holon.yaml": manifest, "db/server.py": "from mcp.server import MCPServer\n",
-			"db/server.json":    `{"name":"example.com/db","version":"1.0.0","description":"DB","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"bindingProvider":true}}}}`,
+			"db/server.json":    `{"name":"example.com/db","version":"1.0.0","description":"DB","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"binding":true}}}}`,
 			"db/pyproject.toml": "[project]\nname = \"db\"\nversion = \"1\"\n", "db/uv.lock": "version = 1\n",
 			"consumer/server.json": `{"name":"example.com/consumer","version":"1.0.0","description":"Consumer","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"bindings":["db"]}}}}`,
 			"consumer/server.py":   "from mcp.server import MCPServer\n", "consumer/hooks/pre-deploy.py": "def run() -> None:\n    pass\n",
@@ -656,8 +656,8 @@ func TestDeployBindingsAndProvider(t *testing.T) {
 		for _, a := range *deployed {
 			byName[a.Name] = a
 		}
-		if !byName["db"].BindingProvider || !reflect.DeepEqual(byName["db"].Access, &protocol.AppAccess{Server: &protocol.AccessRule{Callers: []string{}}}) ||
-			!slices.Equal(byName["consumer"].Bindings, []string{"db"}) || !strings.Contains(stdout.String(), "Binding provider") || strings.Contains(stdout.String(), "/db/") {
+		if !byName["db"].Binding || !reflect.DeepEqual(byName["db"].Access, &protocol.AppAccess{Server: &protocol.AccessRule{Callers: []string{}}}) ||
+			!slices.Equal(byName["consumer"].Bindings, []string{"db"}) || !strings.Contains(stdout.String(), "Binding") || strings.Contains(stdout.String(), "/db/") {
 			t.Fatalf("deployed=%+v stdout=%q", byName, stdout.String())
 		}
 		builds.mu.Lock()
@@ -681,7 +681,7 @@ func TestDeployBindingsAndProvider(t *testing.T) {
 			}
 			h.registry.mu.Unlock()
 			rec, _, err := appartifact.Read(t.Context(), h.registry.fetch("holon/upload/"+check.app), rel)
-			if err != nil || rec.Runtime.BindingProvider != check.provider || !slices.Equal(rec.Runtime.Bindings, check.bindings) {
+			if err != nil || rec.Runtime.Binding != check.provider || !slices.Equal(rec.Runtime.Bindings, check.bindings) {
 				t.Fatalf("%s record = %+v, %v", check.app, rec.Runtime, err)
 			}
 		}
@@ -692,11 +692,11 @@ func TestDeployBindingsAndProvider(t *testing.T) {
 		files                             map[string]string
 		existing                          []protocol.App
 	}{
-		{"invalid provider tools", "apps:\n  - name: db\n    path: db\n", invalidProvider, `tool "unbind"`, nil, nil},
-		{"provider with mount", "apps:\n  - name: db\n    path: db\n    mount: /db\n", validProvider, "browser routing", nil, nil},
-		{"provider in requires", "apps:\n  - name: db\n    path: db\n  - name: consumer\n    path: consumer\n", validProvider, "is a binding provider; use bindings", map[string]string{"consumer/server.json": `{"name":"example.com/consumer","version":"1.0.0","description":"Consumer","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"requires":{"db":{}}}}}}`}, nil},
-		{"non-provider in bindings", "apps:\n  - name: consumer\n    path: consumer\n", validProvider, "is not a binding provider", nil, []protocol.App{{Name: "db", Image: "registry.example/db@sha256:" + strings.Repeat("a", 64), Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}}},
-		{"missing provider in production", "apps:\n  - name: consumer\n    path: consumer\n", validProvider, "has no runtime", nil, nil},
+		{"invalid binding tools", "apps:\n  - name: db\n    path: db\n", invalidProvider, `tool "unbind"`, nil, nil},
+		{"binding with mount", "apps:\n  - name: db\n    path: db\n    mount: /db\n", validProvider, "browser routing", nil, nil},
+		{"binding in requires", "apps:\n  - name: db\n    path: db\n  - name: consumer\n    path: consumer\n", validProvider, "is a binding; use bindings", map[string]string{"consumer/server.json": `{"name":"example.com/consumer","version":"1.0.0","description":"Consumer","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"requires":{"db":{}}}}}}`}, nil},
+		{"non-binding in bindings", "apps:\n  - name: consumer\n    path: consumer\n", validProvider, "is not a binding", nil, []protocol.App{{Name: "db", Image: "registry.example/db@sha256:" + strings.Repeat("a", 64), Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}}},
+		{"missing binding in production", "apps:\n  - name: consumer\n    path: consumer\n", validProvider, "has no runtime", nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -737,11 +737,19 @@ func TestTypesGenerateFromInstallation(t *testing.T) {
 
 	project := t.TempDir()
 	testfiles.Write(t, project, map[string]string{"holon.yaml": "origin: " + h.origin() + "\napps:\n  - name: consumer\n    path: consumer\n"})
-	writeApp(t, filepath.Join(project, "consumer"), "missing")
-	if err := executeCommand(t.Context(), []string{"types", "generate", project}, nil, nil, h.run); err == nil || !strings.Contains(err.Error(), "neither an app in this project nor on the installation") {
-		t.Fatalf("missing app err = %v", err)
+	writeApp(t, filepath.Join(project, "consumer"), "hosted")
+	t.Chdir(project)
+	testfiles.Write(t, h.run.Auth.ConfigDir, map[string]string{"config.json": `{"origin":"https://wrong.example"}`})
+	ok(t, executeCommand(t.Context(), []string{"types", "generate", "./consumer"}, nil, nil, h.run))
+	if data := testfiles.Read(t, filepath.Join(project, "consumer"), "generated/holon-sh/tools/hosted/index.mjs"); !strings.Contains(data, "lookup") {
+		t.Fatalf("enclosing client missing lookup: %s", data)
 	}
 	if err := executeCommand(t.Context(), []string{"types", "generate", standalone}, nil, nil, commandConfig{Auth: ClientConfig{ConfigDir: t.TempDir()}}); err == nil || !strings.Contains(err.Error(), "holon login") || !strings.Contains(err.Error(), "-s") {
 		t.Fatalf("offline err = %v", err)
+	}
+
+	writeApp(t, filepath.Join(project, "consumer"), "missing")
+	if err := executeCommand(t.Context(), []string{"types", "generate", project}, nil, nil, h.run); err == nil || !strings.Contains(err.Error(), "neither an app in this project nor on the installation") {
+		t.Fatalf("missing app err = %v", err)
 	}
 }

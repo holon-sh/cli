@@ -891,7 +891,7 @@ func TestRegistrySourceResolution(t *testing.T) {
 	}
 }
 
-func TestValidateBindingProvider(t *testing.T) {
+func TestValidateBinding(t *testing.T) {
 	validIn := json.RawMessage(`{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"}},"required":["app","session"]}`)
 	unbind := Tool{Name: protocol.ToolUnbind, Input: validIn}
 	for _, tc := range []struct {
@@ -900,23 +900,26 @@ func TestValidateBindingProvider(t *testing.T) {
 		wantErr  bool
 	}{
 		{"binding output", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: validIn, Output: json.RawMessage(`{"type":"object","properties":{"env":{"type":"object"},"egress":{"anyOf":[{"type":"array"},{"type":"null"}]}}}`)}, unbind}}, false},
-		{"ref string input and ref output", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","$defs":{"Name":{"type":"string"}},"properties":{"app":{"$ref":"#/$defs/Name"},"session":{"type":"string"}},"required":["app","session"]}`), Output: json.RawMessage(`{"type":"object","$defs":{"Env":{"type":"object"}},"properties":{"env":{"anyOf":[{"$ref":"#/$defs/Env"},{"type":"null"}]}}}`)}, unbind}}, false},
+		{"ref string input and ref output", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","$defs":{"a/b":{"type":"string"}},"properties":{"app":{"$ref":"#/$defs/a~1b"},"session":{"type":"string","$ref":"#/properties/app"}},"required":["app","session"]}`), Output: json.RawMessage(`{"type":"object","$defs":{"Env":{"type":"object"}},"properties":{"env":{"anyOf":[{"$ref":"#/$defs/Env"},{"type":"null"}]}}}`)}, unbind}}, false},
+		{"sibling type with constraint ref", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","$defs":{"NonEmpty":{"minLength":1}},"properties":{"app":{"type":"string","$ref":"#/$defs/NonEmpty"},"session":{"type":"string"}},"required":["app","session"]}`)}, unbind}}, false},
 		{"no output and optional param", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"},"note":{"type":"string"}},"required":["app","session"]}`)}, unbind}}, false},
 		{"open object output", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: validIn, Output: json.RawMessage(`{"type":"object"}`)}, unbind}}, false},
 		{"nil contract", nil, true},
 		{"missing unbind", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: validIn}}}, true},
 		{"missing required session", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"}},"required":["app"]}`)}, unbind}}, true},
 		{"non-string app", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"app":{"type":"integer"},"session":{"type":"string"}},"required":["app","session"]}`)}, unbind}}, true},
+		{"conflicting sibling type on input", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","$defs":{"Name":{"type":"string"}},"properties":{"app":{"type":"integer","$ref":"#/$defs/Name"},"session":{"type":"string"}},"required":["app","session"]}`)}, unbind}}, true},
 		{"cyclic ref input", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","$defs":{"Loop":{"$ref":"#/$defs/Loop"}},"properties":{"app":{"$ref":"#/$defs/Loop"},"session":{"type":"string"}},"required":["app","session"]}`)}, unbind}}, true},
 		{"extra required param", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"},"extra":{"type":"string"}},"required":["app","session","extra"]}`)}, unbind}}, true},
 		{"non-object output", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: validIn, Output: json.RawMessage(`{"type":"string"}`)}, unbind}}, true},
 		{"wrapped primitive output", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: validIn, Output: json.RawMessage(`{"type":"object","properties":{"result":{"type":"string"}},"required":["result"]}`)}, unbind}}, true},
 		{"wrong env output type", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: validIn, Output: json.RawMessage(`{"type":"object","properties":{"env":{"type":"string"}}}`)}, unbind}}, true},
 		{"bad ref output", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: validIn, Output: json.RawMessage(`{"type":"object","$defs":{"Bad":{"type":"string"}},"properties":{"env":{"$ref":"#/$defs/Bad"}}}`)}, unbind}}, true},
+		{"conflicting sibling type on output", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: validIn, Output: json.RawMessage(`{"type":"object","$defs":{"Env":{"type":"object"}},"properties":{"env":{"type":"string","$ref":"#/$defs/Env"}}}`)}, unbind}}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := ValidateBindingProvider(tc.contract); (err != nil) != tc.wantErr {
-				t.Fatalf("ValidateBindingProvider = %v, want err=%t", err, tc.wantErr)
+			if err := ValidateBinding(tc.contract); (err != nil) != tc.wantErr {
+				t.Fatalf("ValidateBinding = %v, want err=%t", err, tc.wantErr)
 			}
 		})
 	}

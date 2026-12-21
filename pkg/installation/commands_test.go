@@ -324,7 +324,7 @@ func TestAppCommands(t *testing.T) {
 		demo, hosted, db := app("demo"), app("hosted"), app("db")
 		demo.Release, demo.Registries = &protocol.Release{Name: "com.example/demo", Version: "1.0.0"}, []string{acme}
 		hosted.Access.Server.OAuth, hosted.Registries = &protocol.OAuthRequirement{Scopes: []string{"app:hosted:read"}}, []string{}
-		db.BindingProvider = true
+		db.Binding = true
 		db.Access = &protocol.AppAccess{Server: &protocol.AccessRule{Callers: []string{}}}
 		production := protocol.SessionResponse{
 			Name: protocol.ProductionName, Revision: "1", Apps: []protocol.App{app("weather"), demo, hosted, db},
@@ -419,8 +419,8 @@ func TestAppCommands(t *testing.T) {
 			{args: []string{"access", "set", "chat", "public", "--callers", "finance,live"}, updates: []string{`s-one remove= {"access":{"server":{"callers":["finance","live"]}},"name":"chat"}`, `s-two remove= {"access":{"server":{"callers":["finance","live"]}},"name":"chat"}`}},
 			{args: []string{"access", "set", "chat", "public", "--session", "s-two", "--callers", ""}, updates: []string{`s-two remove= {"access":{"server":{"callers":[]}},"name":"chat"}`}},
 			{args: []string{"access", "set", "chat", "oauth", "--session", "s-two", "--any-caller"}, updates: []string{`s-two remove= {"access":{"server":{"oauth":{}}},"name":"chat"}`}},
-			{args: []string{"access", "set", "db", "public", "--env", "prod"}, wantErr: true, errContains: []string{"db is a binding provider and admits only the platform controller"}},
-			{args: []string{"access", "delete", "db/bind", "--env", "prod"}, wantErr: true, errContains: []string{"db is a binding provider and admits only the platform controller"}},
+			{args: []string{"access", "set", "db", "public", "--env", "prod"}, wantErr: true, errContains: []string{"db is a binding and admits only the platform controller"}},
+			{args: []string{"access", "delete", "db/bind", "--env", "prod"}, wantErr: true, errContains: []string{"db is a binding and admits only the platform controller"}},
 			{args: []string{"app", "get", "missing"}, wantErr: true},
 			{args: []string{"session", "delete", "s-one"}, updates: []string{"delete s-one"}},
 			{args: []string{"session", "delete", "s-gone"}},
@@ -519,7 +519,7 @@ func TestServerJSONSchema(t *testing.T) {
 		{`"requires":{},"reach":"person"`, true}, {`"requires":{},"reach":"everyone"`, false},
 		{`"requires":{},"wellKnown":["oauth-protected-resource"]`, true}, {`"requires":{},"wellKnown":["oauth-protected-resource/mcp"]`, false},
 		{`"requires":{},"bindings":["postgres"]`, true}, {`"requires":{},"bindings":["Bad_Name"]`, false},
-		{`"requires":{},"bindings":["db","db"]`, false}, {`"bindingProvider":true`, true}, {`"bindingProvider":"yes"`, false},
+		{`"requires":{},"bindings":["db","db"]`, false}, {`"binding":true`, true}, {`"binding":"yes"`, false},
 	} {
 		var value any
 		ok(t, json.Unmarshal([]byte(`{"name":"io.github.acme/app","version":"1.0.0","packages":[],"_meta":{"other.publisher":{"custom":true},`+

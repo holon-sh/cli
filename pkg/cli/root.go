@@ -91,7 +91,7 @@ func selectConsumers(cmd *cobra.Command, servers []string, resolve, requireRunti
 	file := ProjectFile(dir)
 	if file == "" {
 		c, err := consumer(dir, servers, resolve, requireRuntime, allowInstalled)
-		return []typegen.Consumer{c}, "", err
+		return []typegen.Consumer{c}, enclosingProjectFile(dir), err
 	}
 	if len(servers) > 0 {
 		return nil, "", errors.New("-s names one app's dependencies; pass that app's DIR")
@@ -145,8 +145,8 @@ func selectConsumers(cmd *cobra.Command, servers []string, resolve, requireRunti
 			continue
 		}
 		switch {
-		case c == nil && d != nil && d.BindingProvider:
-			return nil, "", fmt.Errorf("%s: %w", app.Name, typegen.ValidateBindingProvider(nil))
+		case c == nil && d != nil && d.Binding:
+			return nil, "", fmt.Errorf("%s: %w", app.Name, typegen.ValidateBinding(nil))
 		case c != nil && app.Name == "" && resolve:
 			return nil, "", errors.New("consumer name is required")
 		case c != nil:
@@ -161,7 +161,7 @@ func selectConsumers(cmd *cobra.Command, servers []string, resolve, requireRunti
 		}
 		for _, name := range app.Bindings {
 			if !seen[name] {
-				declared, seen[name] = append(declared, protocol.App{Name: name, BindingProvider: true}), true
+				declared, seen[name] = append(declared, protocol.App{Name: name, Binding: true}), true
 			}
 		}
 	}
@@ -174,11 +174,36 @@ func selectConsumers(cmd *cobra.Command, servers []string, resolve, requireRunti
 	return consumers, file, nil
 }
 
+func enclosingProjectFile(dir string) string {
+	for cur, parent := dir, filepath.Dir(dir); parent != cur; cur, parent = parent, filepath.Dir(parent) {
+		file := ProjectFile(parent)
+		if file == "" {
+			continue
+		}
+		data, err := os.ReadFile(file)
+		if err != nil {
+			continue
+		}
+		var project projectFile
+		if yaml.Unmarshal(data, &project) != nil {
+			continue
+		}
+		for _, app := range project.Apps {
+			if app.Path != "" && !filepath.IsAbs(app.Path) {
+				if p, err := clientDir(filepath.Join(parent, app.Path)); err == nil && p == dir {
+					return file
+				}
+			}
+		}
+	}
+	return ""
+}
+
 func consumer(dir string, servers []string, resolve, requireRuntime, allowInstalled bool) (typegen.Consumer, error) {
 	c, d, err := appConsumer(filepath.Base(dir), dir, nil, resolve && len(servers) == 0, allowInstalled)
 	switch {
-	case c == nil && err == nil && d != nil && d.BindingProvider:
-		return typegen.Consumer{}, fmt.Errorf("%s: %w", filepath.Base(dir), typegen.ValidateBindingProvider(nil))
+	case c == nil && err == nil && d != nil && d.Binding:
+		return typegen.Consumer{}, fmt.Errorf("%s: %w", filepath.Base(dir), typegen.ValidateBinding(nil))
 	case c == nil && err == nil, c != nil && requireRuntime && len(c.Targets) == 0:
 		return typegen.Consumer{}, fmt.Errorf("%s %w", dir, typegen.ErrNoRuntime)
 	case c != nil && err != nil:
@@ -221,8 +246,12 @@ func appConsumer(name, dir string, paths map[string]typegen.Path, resolve, allow
 	if err != nil {
 		return nil, nil, err
 	}
+	roots := descriptorRoots(dir)
+	if c != nil && c.Server.Dir == dir {
+		roots = []string{dir}
+	}
 	var desc *mcpregistry.Descriptor
-	for _, root := range descriptorRoots(dir) {
+	for _, root := range roots {
 		d, err := typegen.Descriptor(root)
 		if err != nil {
 			return nil, nil, err
@@ -231,7 +260,7 @@ func appConsumer(name, dir string, paths map[string]typegen.Path, resolve, allow
 			continue
 		}
 		desc = cmp.Or(desc, d)
-		if c == nil || !resolve {
+		if c == nil || !resolve || root != dir && root != c.Server.Dir {
 			continue
 		}
 		for _, alias := range slices.Sorted(maps.Keys(d.Requires)) {
@@ -264,8 +293,8 @@ func checkTools(cmd *cobra.Command, c typegen.Consumer) error {
 			if d, err := typegen.Descriptor(root); err != nil {
 				return fmt.Errorf("%s: %w", c.Name, err)
 			} else if d != nil {
-				if d.BindingProvider {
-					return fmt.Errorf("%s: %w", c.Name, typegen.ValidateBindingProvider(nil))
+				if d.Binding {
+					return fmt.Errorf("%s: %w", c.Name, typegen.ValidateBinding(nil))
 				}
 				return nil
 			}
