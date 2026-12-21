@@ -45,6 +45,9 @@ func TestCheckRefusesWhatHolonWouldNotRun(t *testing.T) {
 		{"server entry", "py", map[string]string{"pyproject.toml": "", "src/server.py": "import mcp"}},
 		{"no manifest", "py", map[string]string{"package.json": "{}"}},
 		{"go package", "go", map[string]string{"go.mod": "module m\n", "main.go": "package main"}},
+		{"old mcp server pin", "ts", map[string]string{"package.json": `{"dependencies":{"@modelcontextprotocol/server":"2.4.0"}}`}},
+		{"old mcp server range", "ts", map[string]string{"package.json": `{"dependencies":{"@modelcontextprotocol/server":"^2.4.0"}}`}},
+		{"old holon-sh pin", "ts", map[string]string{"package.json": `{"dependencies":{"holon-sh":"0.0.1-dev.55"}}`}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -53,5 +56,27 @@ func TestCheckRefusesWhatHolonWouldNotRun(t *testing.T) {
 				t.Error("Check accepted the project")
 			}
 		})
+	}
+}
+
+func TestTypeScriptScaffoldDependencyVersions(t *testing.T) {
+	fresh := filepath.Join(t.TempDir(), "fresh")
+	project := Project{Dir: fresh, Language: "ts", Name: "com.example/fresh"}
+	if err := project.Check(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := project.Write(); err != nil {
+		t.Fatal(err)
+	}
+	if pkg := testfiles.Read(t, fresh, "package.json"); !strings.Contains(pkg, `"@modelcontextprotocol/server": "^2.6.0"`) {
+		t.Errorf("package.json missing @modelcontextprotocol/server ^2.6.0:\n%s", pkg)
+	}
+
+	existing := filepath.Join(t.TempDir(), "modern")
+	testfiles.Write(t, existing, map[string]string{
+		"package.json": `{"name":"modern","dependencies":{"@modelcontextprotocol/server":"^2.6.0","holon-sh":"latest"}}`,
+	})
+	if err := (Project{Dir: existing, Language: "ts", Name: "com.example/modern"}).Check(); err != nil {
+		t.Fatalf("Check rejected modern TS dependencies: %v", err)
 	}
 }

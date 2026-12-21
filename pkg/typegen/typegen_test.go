@@ -293,6 +293,63 @@ func TestRelaxOutputSchema(t *testing.T) {
 	if !strings.Contains(got, `"additionalProperties":{"properties":{"at":{"type":"string"}}`) {
 		t.Fatalf("stripped map-valued additionalProperties: %s", got)
 	}
+
+	// Match-sensitive subschemas (oneOf, not, if, contains+maxContains) and $defs they reference must stay intact.
+	sensitive := json.RawMessage(`{
+		"type": "object",
+		"additionalProperties": false,
+		"$defs": {
+			"BranchA": {"type": "object", "properties": {"id": {"type": "string", "format": "uuid"}}, "required": ["id"], "additionalProperties": false},
+			"BranchB": {"type": "object", "properties": {"id": {"type": "string"}, "detail": {"$ref": "#/$defs/Detail"}}, "required": ["id", "detail"], "additionalProperties": false},
+			"Detail": {"type": "object", "properties": {"note": {"type": "string"}}, "additionalProperties": false},
+			"Positive": {"type": "object", "properties": {"at": {"type": "string", "format": "date-time"}}, "additionalProperties": false}
+		},
+		"properties": {
+			"union": {"oneOf": [{"$ref": "#/$defs/BranchA"}, {"$ref": "#/$defs/BranchB"}]},
+			"negated": {"not": {"type": "object", "properties": {"x": {"type": "string"}}, "additionalProperties": false}},
+			"cond": {
+				"if": {"type": "object", "properties": {"kind": {"type": "string"}}, "additionalProperties": false},
+				"then": {"type": "object", "properties": {"t": {"type": "string", "format": "uri"}}, "additionalProperties": false},
+				"else": {"type": "object", "properties": {"e": {"type": "string", "format": "uri"}}, "additionalProperties": false}
+			},
+			"bounded": {"type": "array", "contains": {"type": "object", "additionalProperties": false}, "maxContains": 1},
+			"unbounded": {"type": "array", "contains": {"type": "object", "additionalProperties": false}},
+			"pos": {"$ref": "#/$defs/Positive"}
+		}
+	}`)
+	var parsed map[string]any
+	ok(t, json.Unmarshal(relaxOutputSchema(sensitive), &parsed))
+	if _, exists := parsed["additionalProperties"]; exists {
+		t.Fatalf("did not relax root additionalProperties: %v", parsed)
+	}
+	defs := parsed["$defs"].(map[string]any)
+	for _, kept := range []string{"BranchA", "BranchB", "Detail"} {
+		if ap, ok := defs[kept].(map[string]any)["additionalProperties"].(bool); !ok || ap {
+			t.Fatalf("$defs.%s lost additionalProperties:false: %v", kept, defs[kept])
+		}
+	}
+	if _, exists := defs["Positive"].(map[string]any)["additionalProperties"]; exists {
+		t.Fatalf("$defs.Positive was not relaxed: %v", defs["Positive"])
+	}
+	props := parsed["properties"].(map[string]any)
+	if ap, ok := props["negated"].(map[string]any)["not"].(map[string]any)["additionalProperties"].(bool); !ok || ap {
+		t.Fatalf("not subschema was relaxed: %v", props["negated"])
+	}
+	cond := props["cond"].(map[string]any)
+	if ap, ok := cond["if"].(map[string]any)["additionalProperties"].(bool); !ok || ap {
+		t.Fatalf("if subschema was relaxed: %v", cond["if"])
+	}
+	for _, branch := range []string{"then", "else"} {
+		if _, exists := cond[branch].(map[string]any)["additionalProperties"]; exists {
+			t.Fatalf("%s subschema was not relaxed: %v", branch, cond[branch])
+		}
+	}
+	if ap, ok := props["bounded"].(map[string]any)["contains"].(map[string]any)["additionalProperties"].(bool); !ok || ap {
+		t.Fatalf("contains with maxContains was relaxed: %v", props["bounded"])
+	}
+	if _, exists := props["unbounded"].(map[string]any)["contains"].(map[string]any)["additionalProperties"]; exists {
+		t.Fatalf("contains without maxContains was not relaxed: %v", props["unbounded"])
+	}
 }
 
 func TestCheck(t *testing.T) {

@@ -9,7 +9,9 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/holon-sh/cli/internal/flong"
@@ -102,6 +104,46 @@ func tolerantOutputs(tools []Tool) []Tool {
 	return out
 }
 
+func escapePointer(token string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(token, "~", "~0"), "/", "~1")
+}
+
+func resolvePointer(root any, ref string) (any, string, bool) {
+	if ref == "#" {
+		return root, "", true
+	}
+	if !strings.HasPrefix(ref, "#/") {
+		return nil, "", false
+	}
+	curr := root
+	var canonical strings.Builder
+	for part := range strings.SplitSeq(ref[2:], "/") {
+		if unescaped, err := url.PathUnescape(part); err == nil {
+			part = unescaped
+		}
+		token := strings.ReplaceAll(strings.ReplaceAll(part, "~1", "/"), "~0", "~")
+		switch node := curr.(type) {
+		case map[string]any:
+			next, ok := node[token]
+			if !ok {
+				return nil, "", false
+			}
+			curr = next
+		case []any:
+			idx, err := strconv.Atoi(token)
+			if err != nil || idx < 0 || idx >= len(node) {
+				return nil, "", false
+			}
+			curr = node[idx]
+		default:
+			return nil, "", false
+		}
+		canonical.WriteByte('/')
+		canonical.WriteString(escapePointer(token))
+	}
+	return curr, canonical.String(), true
+}
+
 func relaxOutputSchema(raw json.RawMessage) json.RawMessage {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
@@ -109,8 +151,59 @@ func relaxOutputSchema(raw json.RawMessage) json.RawMessage {
 	if err := dec.Decode(&value); err != nil {
 		return raw
 	}
-	var walk func(any)
-	walk = func(v any) {
+	frozen := map[string]bool{}
+	freezeAllDefs := false
+	var mark func(v any, path string, sensitive bool)
+	mark = func(v any, path string, sensitive bool) {
+		if sensitive {
+			if frozen[path] {
+				return
+			}
+			frozen[path] = true
+		}
+		switch v := v.(type) {
+		case map[string]any:
+			if sensitive {
+				if ref, ok := v["$ref"].(string); ok {
+					if target, targetPath, ok := resolvePointer(value, ref); ok {
+						mark(target, targetPath, true)
+					}
+				}
+				if _, ok := v["$dynamicRef"].(string); ok {
+					freezeAllDefs = true
+				}
+			}
+			_, hasMaxContains := v["maxContains"]
+			for k, member := range v {
+				childPath := path + "/" + escapePointer(k)
+				switch k {
+				case "properties", "$defs", "definitions", "patternProperties", "dependentSchemas", "dependencies":
+					if named, ok := member.(map[string]any); ok {
+						for name, s := range named {
+							mark(s, childPath+"/"+escapePointer(name), sensitive)
+						}
+					}
+				case "oneOf", "not", "if":
+					mark(member, childPath, true)
+				case "contains":
+					mark(member, childPath, sensitive || hasMaxContains)
+				case "additionalProperties", "unevaluatedProperties", "propertyNames", "items", "prefixItems", "additionalItems", "unevaluatedItems", "then", "else", "contentSchema", "allOf", "anyOf":
+					mark(member, childPath, sensitive)
+				}
+			}
+		case []any:
+			for i, item := range v {
+				mark(item, path+"/"+strconv.Itoa(i), sensitive)
+			}
+		}
+	}
+	mark(value, "", false)
+
+	var relax func(v any, path string)
+	relax = func(v any, path string) {
+		if frozen[path] {
+			return
+		}
 		switch v := v.(type) {
 		case map[string]any:
 			if ap, ok := v["additionalProperties"].(bool); ok && !ap {
@@ -119,25 +212,40 @@ func relaxOutputSchema(raw json.RawMessage) json.RawMessage {
 			if _, ok := v["format"].(string); ok {
 				delete(v, "format")
 			}
+			_, hasMaxContains := v["maxContains"]
 			for k, member := range v {
+				childPath := path + "/" + escapePointer(k)
 				switch k {
-				case "properties", "$defs", "definitions", "patternProperties", "dependentSchemas", "dependencies":
+				case "$defs", "definitions":
+					if freezeAllDefs {
+						continue
+					}
 					if named, ok := member.(map[string]any); ok {
-						for _, s := range named {
-							walk(s)
+						for name, s := range named {
+							relax(s, childPath+"/"+escapePointer(name))
 						}
 					}
-				case "additionalProperties", "unevaluatedProperties", "propertyNames", "contains", "items", "prefixItems", "additionalItems", "unevaluatedItems", "not", "if", "then", "else", "contentSchema", "allOf", "anyOf", "oneOf":
-					walk(member)
+				case "properties", "patternProperties", "dependentSchemas", "dependencies":
+					if named, ok := member.(map[string]any); ok {
+						for name, s := range named {
+							relax(s, childPath+"/"+escapePointer(name))
+						}
+					}
+				case "contains":
+					if !hasMaxContains {
+						relax(member, childPath)
+					}
+				case "additionalProperties", "unevaluatedProperties", "propertyNames", "items", "prefixItems", "additionalItems", "unevaluatedItems", "then", "else", "contentSchema", "allOf", "anyOf":
+					relax(member, childPath)
 				}
 			}
 		case []any:
-			for _, item := range v {
-				walk(item)
+			for i, item := range v {
+				relax(item, path+"/"+strconv.Itoa(i))
 			}
 		}
 	}
-	walk(value)
+	relax(value, "")
 	relaxed, err := json.Marshal(value)
 	if err != nil {
 		return raw

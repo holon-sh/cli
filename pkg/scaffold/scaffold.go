@@ -28,8 +28,10 @@ type Project struct {
 }
 
 const (
-	build      = "vite build"
-	cliPackage = "holon-types"
+	build              = "vite build"
+	cliPackage         = "holon-types"
+	minMCPServer       = "v2.6.0"
+	minHolonSH         = "v0.0.1-dev.64"
 )
 
 var (
@@ -92,6 +94,14 @@ func (p Project) Check() error {
 		}
 		if pkg.Launches() {
 			return fmt.Errorf("%s's package.json has main or a start script, which Holon would run instead of server.ts; create the app in its own directory instead, such as holon init %s", base, beside)
+		}
+		for _, requirement := range []struct{ name, min string }{
+			{"@modelcontextprotocol/server", minMCPServer},
+			{typegen.NodePackages[typegen.TargetTS], minHolonSH},
+		} {
+			if spec := declaredVersion(pkg, requirement.name); spec != "" && versionBelow(spec, requirement.min) {
+				return fmt.Errorf("%s's package.json declares %s %q, which is older than %s required by the TypeScript scaffold; upgrade it or create the app in its own directory instead, such as holon init %s", base, requirement.name, spec, strings.TrimPrefix(requirement.min, "v"), beside)
+			}
 		}
 	}
 	files, err := p.templates()
@@ -218,10 +228,10 @@ func (p Project) addPackages(data []byte) ([]byte, string, error) {
 	if err := json.Unmarshal(data, &pkg); err != nil {
 		return nil, "", err
 	}
-	dependencies := map[string]string{"@modelcontextprotocol/ext-apps": "^2.0.4", typegen.NodePackages[typegen.TargetUI]: "latest"}
+	dependencies := map[string]string{"@modelcontextprotocol/ext-apps": "^2.2.0", typegen.NodePackages[typegen.TargetUI]: "latest"}
 	dev := map[string]string{"@types/node": "^26.6.6", "typescript": "^7.0.2", "vite": "^8.3.7"}
 	if p.Language == typegen.TargetTS {
-		dependencies["@modelcontextprotocol/server"], dependencies[typegen.NodePackages[typegen.TargetTS]], dependencies["zod"] = "^2.4.0", "latest", "^4.6.7"
+		dependencies["@modelcontextprotocol/server"], dependencies[typegen.NodePackages[typegen.TargetTS]], dependencies["zod"] = "^2.6.0", "latest", "^4.6.7"
 		dev[cliPackage] = cmp.Or(p.releaseCLI(), "latest")
 	}
 	add := func(section, name, value string) error {
@@ -260,6 +270,81 @@ func (p Project) PythonRequirements() ([]string, []string) {
 		cli += "==" + v
 	}
 	return []string{typegen.PythonRuntime, "mcp>=2.3,<3"}, []string{cli}
+}
+
+func declaredVersion(pkg typegen.PackageJSON, name string) string {
+	return cmp.Or(pkg.Dependencies[name], pkg.DevDependencies[name], pkg.PeerDependencies[name], pkg.OptionalDependencies[name])
+}
+
+func parseNpmSemver(raw string) (string, bool) {
+	raw = strings.TrimSpace(strings.TrimPrefix(raw, "v"))
+	if raw == "" {
+		return "", false
+	}
+	core, pre, hasPre := strings.Cut(raw, "-")
+	parts := strings.Split(core, ".")
+	if len(parts) > 3 {
+		return "", false
+	}
+	var nums []string
+	for _, part := range parts {
+		if part == "x" || part == "X" || part == "*" {
+			break
+		}
+		nums = append(nums, part)
+	}
+	if len(nums) == 0 {
+		return "", false
+	}
+	for len(nums) < 3 {
+		nums = append(nums, "0")
+	}
+	candidate := "v" + strings.Join(nums, ".")
+	if hasPre {
+		candidate += "-" + pre
+	}
+	return candidate, semver.IsValid(candidate)
+}
+
+func versionBelow(spec, min string) bool {
+	for alt := range strings.SplitSeq(spec, "||") {
+		alt = strings.TrimSpace(alt)
+		if alt == "" {
+			continue
+		}
+		if low, _, ok := strings.Cut(alt, " - "); ok {
+			if v, valid := parseNpmSemver(low); valid && semver.Compare(v, min) < 0 {
+				return true
+			}
+			continue
+		}
+		for token := range strings.FieldsSeq(alt) {
+			switch {
+			case strings.HasPrefix(token, "<="):
+				if v, valid := parseNpmSemver(token[2:]); valid && semver.Compare(v, min) < 0 {
+					return true
+				}
+			case strings.HasPrefix(token, "<"):
+				if v, valid := parseNpmSemver(token[1:]); valid && semver.Compare(v, min) <= 0 {
+					return true
+				}
+			case strings.HasPrefix(token, ">="):
+				if v, valid := parseNpmSemver(token[2:]); valid && semver.Compare(v, min) < 0 {
+					return true
+				}
+			case strings.HasPrefix(token, ">"):
+				if v, valid := parseNpmSemver(token[1:]); valid && semver.Compare(v, min) < 0 {
+					return true
+				}
+			default:
+				trimmed := strings.TrimLeft(token, "^~=")
+				if v, valid := parseNpmSemver(trimmed); valid && semver.Compare(v, min) < 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func appendLines(current, more []byte) []byte {
