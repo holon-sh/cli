@@ -711,23 +711,46 @@ func egressNodeValid(root, node any, depth int) bool {
 
 func collectArrayItems(root any, obj map[string]any, depth int) ([]any, bool) {
 	var itemNodes []any
+	var minItems float64
+	hasMax, maxItems := false, 0.0
+	capMax := func(n float64) {
+		if !hasMax || n < maxItems {
+			hasMax, maxItems = true, n
+		}
+	}
 	ok := walkSchema(root, obj, depth, func(cur map[string]any, _ int) bool {
+		prefix, _ := cur["prefixItems"].([]any)
 		if items, has := cur["items"]; has {
-			if b, isBool := items.(bool); isBool {
-				return b
-			}
-			if arr, isArr := items.([]any); isArr {
-				itemNodes = append(itemNodes, arr...)
-			} else {
+			switch items := items.(type) {
+			case bool:
+				if !items {
+					if len(prefix) == 0 {
+						return false
+					}
+					capMax(float64(len(prefix)))
+				}
+			case []any:
+				itemNodes = append(itemNodes, items...)
+				if addl, ok := cur["additionalItems"].(bool); ok && !addl {
+					if len(items) == 0 {
+						return false
+					}
+					capMax(float64(len(items)))
+				}
+			default:
 				itemNodes = append(itemNodes, items)
 			}
 		}
-		if prefix, ok := cur["prefixItems"].([]any); ok {
-			itemNodes = append(itemNodes, prefix...)
+		itemNodes = append(itemNodes, prefix...)
+		if n, ok := cur["minItems"].(float64); ok && n > minItems {
+			minItems = n
+		}
+		if n, ok := cur["maxItems"].(float64); ok {
+			capMax(n)
 		}
 		return true
 	})
-	return itemNodes, ok
+	return itemNodes, ok && (!hasMax || minItems <= maxItems)
 }
 
 func egressItemValid(root, node any, depth int) bool {
