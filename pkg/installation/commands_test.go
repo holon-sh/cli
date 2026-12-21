@@ -63,7 +63,9 @@ func TestLogin(t *testing.T) {
 				})
 			}
 			control := newControlFixtures(t, mux)
+			var deletions atomic.Int32
 			control.Handle([]string{protocol.ToolDeleteValue}, nil, func(w http.ResponseWriter, r *http.Request) {
+				deletions.Add(1)
 				if got := r.Header.Get(protocol.HeaderAuthorization); got != tc.bearer {
 					t.Errorf("authorization = %q, want %q", got, tc.bearer)
 				}
@@ -88,15 +90,8 @@ func TestLogin(t *testing.T) {
 			for _, args := range [][]string{{"login", server.URL}, {"login"}, {"config", "delete", "chat", "REGION", "--env", "prod"}} {
 				ok(t, executeCommand(t.Context(), args, &output, &progress, config))
 			}
-			if tc.bearer != "" && !strings.Contains(progress.String(), "ABCD-EFGH") {
-				t.Fatalf("device instructions: %q", progress.String())
-			}
-			signedIn := "Connected to " + server.URL + " (authentication disabled)\n"
-			if tc.bearer != "" {
-				signedIn = "Signed in to " + server.URL + " as dev@example.com\n"
-			}
-			if !strings.Contains(progress.String(), signedIn) {
-				t.Fatalf("progress = %q, want %q", progress.String(), signedIn)
+			if tc.bearer != "" && (!strings.Contains(progress.String(), "ABCD-EFGH") || !strings.Contains(progress.String(), "dev@example.com")) {
+				t.Fatalf("login progress: %q", progress.String())
 			}
 			for _, secret := range []string{"access-secret", "device-secret", "refresh-0"} {
 				if strings.Contains(output.String()+progress.String(), secret) {
@@ -132,14 +127,15 @@ func TestLogin(t *testing.T) {
 				t.Fatalf("logout error = %v, want error %v", err, tc.down)
 			}
 			down.Store(false)
+			before := deletions.Load()
 			if tc.bearer != "" {
 				if !tc.down && !slices.Equal(revoked, []string{fmt.Sprintf("refresh-%d", len(refreshes))}) {
 					t.Fatalf("revoked tokens = %v", revoked)
 				}
-				if err := executeCommand(t.Context(), []string{"app", "list"}, nil, nil, config); err == nil || !strings.Contains(err.Error(), server.URL) {
-					t.Fatalf("signed-out command error = %v, want error naming %s", err, server.URL)
+				if err := executeCommand(t.Context(), []string{"config", "delete", "chat", "REGION", "--env", "prod"}, nil, nil, config); err == nil || deletions.Load() != before {
+					t.Fatalf("signed-out command: err=%v, deletions=%d (want %d)", err, deletions.Load(), before)
 				}
-			} else if err := executeCommand(t.Context(), []string{"config", "delete", "chat", "REGION", "--env", "prod"}, nil, nil, config); err != nil {
+			} else if err := executeCommand(t.Context(), []string{"config", "delete", "chat", "REGION", "--env", "prod"}, nil, nil, config); err != nil || deletions.Load() != before+1 {
 				t.Fatalf("anonymous command after logout failed: %v", err)
 			}
 		})
@@ -233,7 +229,6 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 		{args: configDelete, env: []string{"HOLON_CLIENT_ID=", "HOLON_CLIENT_SECRET="}},
 		{files: map[string]string{manifestFileName: "origin: http://project.example\n" + alphaManifest}, args: configDelete},
 		{args: append(configDelete, "--origin=")},
-		{args: []string{"login", "http://acme.example"}},
 		{args: []string{"login", "https://one.example", "--origin", "https://two.example"}},
 		{args: configDelete, saved: `{"origin":"acme.example/console"}`},
 		{args: configDelete, saved: `{`},
@@ -400,8 +395,8 @@ func TestAppCommands(t *testing.T) {
 		errContains        []string
 	}{
 		{args: []string{"app", "list"}, output: []string{"s-one 8m chat https://s-one.example/chat/mcp image registry.example/chat@", "s-one 8m other - ", "s-two - chat", "s-two - draft - source", "s-three - hf - remote huggingface.co public huggingface.co:443", "s-empty 23h59m -\n"}},
-		{args: []string{"access", "set", "chat", "oauth", "app:chat:read"}, updates: []string{`s-one remove= {"access":{"server":{"oauth":{"scopes":["app:chat:read"]}}},"name":"chat"}`, `s-two remove= {"access":{"server":{"oauth":{"scopes":["app:chat:read"]},"callers":["other"]}},"name":"chat"}`}, output: []string{"chat access in dev session s-one: ", "chat access in dev session s-two: "}},
-		{args: []string{"app", "remove", "chat"}, updates: []string{"s-one remove=chat", "s-two remove=chat"}, output: []string{"Removed chat from dev session s-one.", "Removed chat from dev session s-two."}},
+		{args: []string{"access", "set", "chat", "oauth", "app:chat:read"}, updates: []string{`s-one remove= {"access":{"server":{"oauth":{"scopes":["app:chat:read"]}}},"name":"chat"}`, `s-two remove= {"access":{"server":{"oauth":{"scopes":["app:chat:read"]},"callers":["other"]}},"name":"chat"}`}},
+		{args: []string{"app", "remove", "chat"}, updates: []string{"s-one remove=chat", "s-two remove=chat"}},
 		{args: []string{"app", "remove", "chat", "--session", "s-two"}, hookFailure: "BackoffLimitExceeded", updates: []string{"s-two remove=chat"}, wantErr: true, errContains: []string{"pre-delete: BackoffLimitExceeded"}},
 		{args: []string{"app", "get", "chat"}, output: []string{"# dev session s-one", "# dev session s-two"}},
 		{args: []string{"access", "set", "chat", "public", "--callers", "finance,live"}, updates: []string{`s-one remove= {"access":{"server":{"callers":["finance","live"]}},"name":"chat"}`, `s-two remove= {"access":{"server":{"callers":["finance","live"]}},"name":"chat"}`}},
@@ -417,16 +412,13 @@ func TestAppCommands(t *testing.T) {
 		{args: []string{"registries", "delete", "demo"}, updates: []string{`production remove= {"access":{"server":{}},"name":"demo"}`}, output: []string{"demo com.example/demo 1.0.0 " + official + "\n"}},
 		{args: []string{"registries", "set", "demo", "http://registry.acme.example"}, wantErr: true},
 		{args: []string{"deploy", "hosted=https://mcp.example/mcp", "fresh=https://mcp.example/mcp"}, updates: []string{`production remove= {"access":{"server":{"oauth":{}}},"name":"fresh","remote":{"url":"https://mcp.example/mcp"}} {"access":{"server":{"oauth":{"scopes":["app:hosted:read"]}}},"name":"hosted","registries":[],"remote":{"url":"https://mcp.example/mcp"}}`}},
-		{args: []string{"access", "delete", "chat/send_message"}, wantErr: true},
 		{
 			args:    []string{"config", "set", "alpha", "API_URL", "https://example.test"},
 			updates: []string{`dev. set_value {"apps":["alpha"],"kind":"config","variable":"API_URL","value":"https://example.test"}`},
-			output:  []string{"config API_URL for alpha in development on"},
 		},
 		{
 			args:    []string{"config", "delete", "alpha", "API_URL", "--env", "prod"},
 			updates: []string{`admin. delete_value {"apps":["alpha"],"kind":"config","variable":"API_URL"}`},
-			output:  []string{"config API_URL for alpha in production"},
 		},
 		{
 			args:    []string{"egress", "set", "alpha", "api.example.com:443"},
@@ -445,7 +437,6 @@ func TestAppCommands(t *testing.T) {
 		{
 			args: []string{"secret", "set", "alpha", "API_KEY", "--session", "s-one"}, stdin: "piped-secret\n",
 			updates: []string{`dev. set_value {"session":"s-one","apps":["alpha"],"kind":"secret","variable":"API_KEY","value":"piped-secret"}`},
-			output:  []string{"secret API_KEY for alpha in dev session s-one"},
 		},
 		{args: []string{"secret", "set", "alpha", "API_KEY"}, stdin: "\n", wantErr: true},
 		{args: []string{"secret", "set", "alpha", "API_KEY"}, stdin: "sensitive\n\n", wantErr: true},

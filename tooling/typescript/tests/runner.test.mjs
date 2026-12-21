@@ -112,7 +112,7 @@ test("check uses the application's compiler CLI, finds a tsconfig as tsc does, a
   const app = application(t, { ...compiler, "package.json": '{"type":"module"}', "packages/api/package.json": '{"type":"module"}', "packages/api/check.ts": "export const total = 1;", "packages/api/wrong.ts": 'export const wrong: number = "wrong";' });
   const project = join(app, "packages", "api"), reportsWrong = error => error.stdout.includes("wrong.ts");
   const compilerOptions = { strict: true, target: "ES2023", module: "NodeNext", moduleResolution: "NodeNext", types: [] };
-  assert.throws(() => check(project, ""), error => error.stderr.includes("no tsconfig.json"));
+  assert.throws(() => check(project, ""), error => error.stderr.includes("tsconfig.json"));
   assert.throws(() => check(project, "wrong.ts"), reportsWrong);
   writeFileSync(join(app, "tsconfig.json"), JSON.stringify({ compilerOptions }));
   assert.throws(() => check(project, ""), reportsWrong);

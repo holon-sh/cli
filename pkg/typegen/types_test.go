@@ -231,8 +231,6 @@ func TestGoClients(t *testing.T) {
 	for _, name := range []string{"go.mod", "go.sum"} {
 		put(t, app, name, strings.Replace(read(t, "../..", name), "module github.com/holon-sh/cli\n", "module example.com/shop\n", 1))
 	}
-	put(t, app, "package.json", `{"dependencies":{"holon-ui":"^0.0.1"}}`)
-	runtimePackage(t, app, "holon-ui")
 	put(t, app, "server.json", `{"name":"example.com/shop","version":"1.2.0","description":"Shop"}`)
 	put(t, app, "server.go", "package main\n\nconst protocol = \"mcp\"\n")
 	put(t, app, "main.go", `package main
@@ -252,7 +250,13 @@ func main() {
 		generateShop(t, app, "shop", "", orders)
 	}
 	runs(t, app, orders, `true <nil> {"app":"orders","name":"get_order","arguments":{"id":"1"}} 1`, "go", "run", ".")
-	if page := read(t, app, "generated/holon-ui/index.mjs"); strings.Contains(page, "connect") {
-		t.Fatalf("the page of a server without a contract connects to it: %s", page)
-	}
+	t.Run("page without server contract", func(t *testing.T) {
+		ui := typeScriptApp(t)
+		put(t, ui, "package.json", `{"type":"module","dependencies":{"holon-ui":"^0.0.1"}}`)
+		put(t, ui, "server.json", `{"name":"example.com/shop","version":"1.2.0","description":"Shop"}`)
+		put(t, ui, "server.go", "package main\n\nconst protocol = \"mcp\"\n")
+		generateShop(t, ui, "shop", "", orders)
+		runs(t, ui, orders, "false true", "node", "--input-type=module", "-e", `import * as ui from "#holon-ui"; console.log("connect" in ui, "createApps" in ui);`)
+		rejectsEachLine(t, ui, "wrong.ts", "", `import { connect } from "#holon-ui"; export const c = connect;`)
+	})
 }

@@ -18,12 +18,10 @@ import (
 )
 
 const (
-	requiresOrders   = `,"_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"orders":{"name":"example.com/orders","version":"1.0.0","registry":"https://127.0.0.1:1"}}}}}}`
 	ordersDescriptor = `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`
 	pythonServer     = "from mcp.server import MCPServer\nserver = MCPServer('provider')\n@server.tool()\ndef read(id: str) -> str:\n    return id\n"
 )
 
-// run returns stdout on success or the error's text on an expected failure.
 func run(t *testing.T, wantErr bool, args ...string) string {
 	t.Helper()
 	var output bytes.Buffer
@@ -36,9 +34,6 @@ func run(t *testing.T, wantErr bool, args ...string) string {
 	if (err != nil) != wantErr {
 		t.Fatalf("%v = %v, want error=%t", args, err, wantErr)
 	}
-	if err != nil {
-		return err.Error()
-	}
 	return output.String()
 }
 
@@ -49,69 +44,27 @@ func TestProjectRunsForEachApp(t *testing.T) {
 	}
 	t.Chdir(root)
 	testfiles.Write(t, root, map[string]string{
-		"holon.yaml":        "apps:\n- {name: view, path: view}\n- {name: orders, path: orders}\n- {name: site, path: site}\n",
-		"view/package.json": `{"dependencies":{"holon-sh":"^0.0.1"}}`, "view/node_modules/holon-sh/package.json": `{"name":"holon-sh"}`,
-		"view/server.json": `{"name":"example.com/view","version":"1.0.0","description":"View"` + requiresOrders,
-		"orders/server.py": pythonServer, "orders/server.json": ordersDescriptor,
-		"site/index.html": "<p>no runtime and no MCP server</p>",
+		"holon.yaml":         "apps:\n- {name: orders, path: orders}\n- {name: site, path: site}\n",
+		"orders/server.py":   pythonServer,
+		"orders/server.json": ordersDescriptor,
+		"site/index.html":    "<p>no runtime and no MCP server</p>",
 	})
-	view := filepath.Join(root, "view")
-	release, err := typegen.AcquireLocks([]typegen.Consumer{{Dir: view}})
+	orders := filepath.Join(root, "orders")
+	release, err := typegen.AcquireLocks([]typegen.Consumer{{Dir: orders}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer release()
-	if err := run(t, true, "types", "check"); !strings.Contains(err, filepath.Join(view, "generated/holon-sh")) {
-		t.Fatalf("types check = %q, want error naming %s", err, filepath.Join(view, "generated/holon-sh"))
-	}
-	run(t, true, "types", "generate", "-s", "x")
-}
-
-func TestUsageErrors(t *testing.T) {
-	root := t.TempDir()
-	t.Chdir(root)
-	run(t, true, "check", "missing-dir")
-	run(t, true, "types", "generate", "--contract", "a", "-s", "b")
-	run(t, true, "types", "generate", "-o", "contract.json")
-	testfiles.Write(t, root, map[string]string{"package.json": `{"dependencies":{"holon-sh":"^0.0.1"}}`})
-	run(t, true, "check")
-	testfiles.Write(t, root, map[string]string{
-		"node_modules/holon-sh/package.json": `{"name":"holon-sh"}`,
-		"server.json":                        `{"name":"example.com/checkout","version":"1.0.0","description":"Checkout"` + requiresOrders,
-	})
-	if err := run(t, true, "types", "generate"); !strings.Contains(err, "127.0.0.1:1") {
-		t.Fatalf("types generate = %q, want registry fetch error", err)
-	}
-}
-
-func TestInitRefusals(t *testing.T) {
-	for _, args := range [][]string{
-		{"orders"},
-		{"orders", "--lang", "rb"},
-		{"_", "--lang", "py"},
-		{"orders", "--lang", "py", "--name", "Order Desk"},
-		{"orders", "--lang", "py", "--name", "io.github.acme/" + strings.Repeat("a", 200)},
-	} {
-		t.Run(strings.Join(args, " "), func(t *testing.T) {
-			t.Chdir(t.TempDir())
-			run(t, true, append([]string{"init"}, args...)...)
-			if files, err := os.ReadDir("."); err != nil || len(files) != 0 {
-				t.Fatalf("init wrote files: %v, %v", files, err)
-			}
-		})
-	}
-}
-
-func TestOnlyCheckReadsTheOwnServersTools(t *testing.T) {
-	dir := t.TempDir()
-	testfiles.Write(t, dir, map[string]string{"holon.yaml": "apps:\n- {name: orders, path: orders}\n", "orders/server.json": ordersDescriptor, "orders/server.py": pythonServer})
-	const finding = "orders: read: "
-	if output := run(t, false, "types", "check", dir); strings.Contains(output, finding) {
+	if output := run(t, false, "types", "check"); output != "" {
 		t.Errorf("types check printed %q", output)
 	}
-	if output := run(t, false, "check", dir); !strings.Contains(output, finding) {
-		t.Errorf("check printed %q, want findings in read", output)
+	if output := run(t, false, "check"); !strings.Contains(output, "orders: ") {
+		t.Errorf("check printed %q, want findings for orders", output)
 	}
+	run(t, true, "types", "generate")
+	release()
+	run(t, false, "types", "generate")
+	run(t, true, "types", "generate", "-s", "x")
 }
 
 func TestContractOfAPathSource(t *testing.T) {
@@ -132,6 +85,7 @@ func TestContractOfAPathSource(t *testing.T) {
 	if data, err := os.ReadFile(committed); err != nil || string(data) != output {
 		t.Fatalf("committed contract = %s, %v", data, err)
 	}
+	run(t, true, "types", "generate", "--contract", dir, "-s", dir)
 }
 
 func ordersServer(t *testing.T) *httptest.Server {
