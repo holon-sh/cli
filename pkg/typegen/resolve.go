@@ -161,6 +161,8 @@ type Served struct {
 	ServerInfo   json.RawMessage         `json:"serverInfo"`
 	Capabilities *mcp.ServerCapabilities `json:"capabilities"`
 	Lists        map[string]ServedList   `json:"lists"`
+	Vendored     []string                `json:"vendored,omitempty"`
+	Undeclared   []string                `json:"undeclared,omitempty"`
 }
 
 type ServedList struct {
@@ -567,6 +569,11 @@ func runLocal(ctx context.Context, toolingDir, language string, args []string, s
 
 func Check(ctx context.Context, c Consumer, options Options) error {
 	o, dir := options.defaults(), c.Dir
+	if serverDir := cmp.Or(c.Server.Dir, dir); serverDir != "" {
+		if err := checkTypeScriptServerPackage(ctx, serverDir, o); err != nil {
+			return err
+		}
+	}
 	var languages []string
 	for _, target := range c.Targets {
 		language := string(slots[target].language)
@@ -726,7 +733,40 @@ func Findings(ctx context.Context, server Path, options Options) ([]Finding, err
 			return nil, err
 		}
 	}
+	if source.language() == "typescript" {
+		if err := served.CheckNodePackages(origin); err != nil {
+			return nil, err
+		}
+	}
 	return findings, nil
+}
+
+func (s *Served) CheckNodePackages(label string) error {
+	if len(s.Vendored) > 0 {
+		return fmt.Errorf("%s: %s is not installed; add it to package.json and install dependencies", label, strings.Join(s.Vendored, ", "))
+	}
+	if len(s.Undeclared) > 0 {
+		return fmt.Errorf("%s: undeclared dependency %s", label, strings.Join(s.Undeclared, ", "))
+	}
+	return nil
+}
+
+func checkTypeScriptServerPackage(ctx context.Context, serverDir string, o Options) error {
+	origin, entry, err := serverEntry(serverDir)
+	if err != nil || entryLanguages[filepath.Ext(entry)] != "typescript" {
+		return nil
+	}
+	var stdout bytes.Buffer
+	if err := withTooling(func(dir string) error {
+		return runLocal(ctx, dir, "typescript", []string{origin, entry, "--imports"}, &stdout, o.Env)
+	}); err != nil {
+		return err
+	}
+	var served Served
+	if err := json.Unmarshal(stdout.Bytes(), &served); err != nil {
+		return err
+	}
+	return served.CheckNodePackages(origin)
 }
 
 func ResolveDocument(ctx context.Context, source Source, options Options) (*Document, error) {

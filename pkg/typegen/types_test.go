@@ -136,7 +136,7 @@ func runs(t *testing.T, app, orders, want string, command ...string) {
 func TestTypeScriptClients(t *testing.T) {
 	t.Parallel()
 	app, orders := typeScriptApp(t), ordersServer(t)
-	put(t, app, "package.json", `{"name":"shop","version":"1.0.0","type":"module","dependencies":{"holon-sh":"^0.0.1","holon-ui":"^0.0.1"}}`)
+	put(t, app, "package.json", `{"name":"shop","version":"1.0.0","type":"module","dependencies":{"@modelcontextprotocol/server":"^2.3.1","holon-sh":"^0.0.1","holon-ui":"^0.0.1"}}`)
 	put(t, app, "server.ts", `import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { apps, createApps, ToolCallError } from "./generated/holon-sh/index.mjs";
@@ -171,6 +171,28 @@ await page.close();
 		generateShop(t, app, "shop", "", orders)
 	}
 	accepts(t, app)
+	savedPkg, savedServer := read(t, app, "package.json"), read(t, app, "server.ts")
+	noSdkPkg := strings.ReplaceAll(savedPkg, `"@modelcontextprotocol/server"`, `"other-pkg"`)
+	put(t, app, "package.json", noSdkPkg)
+	put(t, app, "handler.ts", savedServer)
+	put(t, app, "server.ts", `export { default } from "./handler.ts";`+"\n")
+	if _, err := check(t, app); err == nil {
+		t.Fatal("Check accepted undeclared @modelcontextprotocol/server imported via local module")
+	}
+	ok(t, os.Remove(filepath.Join(app, "handler.ts")))
+	put(t, app, "server.ts", "const sdk = \"@modelcontextprotocol/server\";\nexport const load = () => import(sdk);\n")
+	if _, err := check(t, app); err == nil {
+		t.Fatal("Check accepted undeclared @modelcontextprotocol/server imported via string constant")
+	}
+	put(t, app, "package.json", strings.Replace(noSdkPkg, `"#holon-sh":`, `"#backend": {"require": "./local.cjs", "import": "@modelcontextprotocol/server"}, "#holon-sh":`, 1))
+	put(t, app, "local.cjs", "module.exports = { ok: true };\n")
+	put(t, app, "adapter.cjs", "module.exports = require(\"#backend\");\n")
+	put(t, app, "server.ts", "// @modelcontextprotocol/server\nimport type { McpServer } from \"@modelcontextprotocol/server\";\nimport adapter from \"./adapter.cjs\";\nexport type S = McpServer;\nexport default adapter;\n")
+	accepts(t, app)
+	ok(t, os.Remove(filepath.Join(app, "local.cjs")))
+	ok(t, os.Remove(filepath.Join(app, "adapter.cjs")))
+	put(t, app, "package.json", savedPkg)
+	put(t, app, "server.ts", savedServer)
 	put(t, app, "lib/tsconfig.json", `{"compilerOptions":{"composite":true,"declaration":true,"outDir":"dist","rootDir":".","strict":false,"module":"NodeNext","moduleResolution":"NodeNext"},"include":["index.ts"]}`)
 	put(t, app, "lib/index.ts", `export function tag(v) { return String(v); }`)
 	put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","allowImportingTsExtensions":true,"rootDir":"."},"include":["server.ts","main.ts","page.ts"],"references":[{"path":"./lib"}]}`)

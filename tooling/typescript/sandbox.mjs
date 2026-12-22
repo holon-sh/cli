@@ -5,7 +5,8 @@ import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
 
-const schemaPackages = new Set(["zod", "@modelcontextprotocol/server", "@modelcontextprotocol/core"]);
+const mcpServerPackage = "@modelcontextprotocol/server";
+const schemaPackages = new Set(["zod", mcpServerPackage, "@modelcontextprotocol/core"]);
 const capabilities = { fs: "filesystem", "fs/promises": "filesystem", net: "network", http: "network", https: "network", http2: "network", dns: "network", "dns/promises": "network", tls: "network", dgram: "network", child_process: "child processes", cluster: "child processes", worker_threads: "child processes", timers: "timers", "timers/promises": "timers", os: "host information" };
 const provided = { async_hooks: ["AsyncLocalStorage"] };
 const globalCapabilities = { fetch: "network", XMLHttpRequest: "network", WebSocket: "network", setTimeout: "timers", setInterval: "timers", setImmediate: "timers", Buffer: "Node.js buffers", require: "require", __dirname: "filesystem", __filename: "filesystem" };
@@ -15,6 +16,7 @@ export class MissingPackage extends Error {}
 
 export function createSandbox(root, vendor, clients) {
   root = realpath(root);
+  vendor = realpath(vendor);
   const context = vm.createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false } });
   for (const name of ["URL", "URLSearchParams", "Headers", "Request", "Response", "ReadableStream", "TextEncoder", "TextDecoder", "AbortController", "AbortSignal", "Event", "EventTarget", "TransformStream"]) context[name] = globalThis[name];
   let factoryError, fallbackError;
@@ -52,38 +54,26 @@ export function createSandbox(root, vendor, clients) {
   }`, context, { filename: "holon:stub" })(root, process.versions.node, line => { process.stderr.write(`${line}\n`); }, onFactoryError, onHandlerError);
   const wrapCjs = loaded => typeof loaded?.createMcpHandler === "function" ? { ...loaded, createMcpHandler: wrapHandler(loaded.createMcpHandler) } : loaded;
   const modules = new Map(), commonjs = new Map(), builtins = new Map(), maps = new Map(), wrappers = new Map();
+  const vendored = new Set(), undeclared = new Set(), boundaries = new Set([root]);
   const paths = tsconfigPaths(root);
   // clientSource is the clients module the runner was given for a path where the application has none yet.
-  const clientSource = target => target.split(sep).includes("node_modules") || candidate(target) ? undefined : Object.entries(clients).find(([path]) => target.endsWith(sep + join(path)))?.[1];
+  const clientSource = target => inNodeModules(target) || candidate(target) ? undefined : Object.entries(clients).find(([path]) => target.endsWith(sep + join(path)))?.[1];
   const localFile = target => candidate(target) ?? (clientSource(target) === undefined ? undefined : target);
 
-  function resolveSpecifier(specifier, referrer, conditions) {
-    if (specifier.startsWith("node:") || module.isBuiltin(specifier)) return { builtin: specifier.replace(/^node:/, "") };
-    if (/^(\.{1,2}(\/|$)|\/)/.test(specifier) || specifier.startsWith("file:")) {
-      const target = specifier.startsWith("file:") ? fileURLToPath(specifier) : resolve(dirname(referrer), specifier);
-      return { file: localFile(target) ?? fail(`Cannot find ${specifier} imported from ${referrer}`) };
+  function resolveSpecifier(specifier, referrer, conditions, track = true) {
+    const resolved = classifySpecifier(specifier, referrer, paths, conditions, localFile);
+    if (resolved.missing) fail(resolved.missing);
+    if (!resolved.name) return resolved;
+    const { name, subpath, referrer: from } = resolved;
+    const found = resolvePackage(from, name, subpath, conditions, schemaPackages.has(name) ? [vendor] : []);
+    if (!found) throw new MissingPackage(`Cannot find package ${name} imported from ${from}; install the application's dependencies or commit holon-contract.json`, { cause: name });
+    if (!inNodeModules(found.file)) boundaries.add(found.pkg);
+    if (!from.startsWith(vendor + sep) && found.dir === vendor) vendored.add(name);
+    else if (track && name === mcpServerPackage && !inNodeModules(from) && !from.startsWith(vendor + sep)) {
+      const problem = undeclaredIn(from, name, boundaries);
+      if (problem) undeclared.add(problem);
     }
-    if (specifier.startsWith("#")) {
-      const scope = packageScope(referrer);
-      const target = (scope && mapTarget(manifestOf(scope).imports ?? {}, specifier, conditions)) ?? fail(`Cannot find ${specifier} imported from ${referrer}`);
-      return resolveSpecifier(target, join(scope, "package.json"), conditions);
-    }
-    if (!referrer.split(sep).includes("node_modules")) {
-      for (const target of paths(specifier)) {
-        const file = localFile(target);
-        if (file) return { file };
-      }
-    }
-    const [, name, subpath] = specifier.match(/^((?:@[^/]+\/)?[^/]+)(\/.*)?$/) ?? fail(`Invalid specifier ${specifier}`);
-    for (const dir of [...[...ancestors(referrer)].map(d => join(d, "node_modules")), ...(schemaPackages.has(name) ? [vendor] : [])]) {
-      const pkg = join(dir, name);
-      if (hasFile(join(pkg, "package.json"))) {
-        const manifest = manifestOf(pkg), sub = `.${subpath ?? ""}`;
-        const target = (manifest.exports === undefined ? (sub === "." ? manifest.main ?? "index.js" : sub) : mapTarget(manifest.exports, sub, conditions)) ?? fail(`${manifest.name} does not export ${sub}`);
-        return { file: candidate(join(pkg, target)) ?? fail(`Cannot find ${join(pkg, target)}`) };
-      }
-    }
-    throw new MissingPackage(`Cannot find package ${name} imported from ${referrer}; install the application's dependencies or commit holon-contract.json`, { cause: name });
+    return { file: found.file };
   }
 
   function load(file) {
@@ -134,7 +124,7 @@ export function createSandbox(root, vendor, clients) {
       if (target.builtin) return stubs(target.builtin);
       if (formatOf(target.file) === "module") throw new Error(`require() of the ES module ${target.file} is unsupported in contract evaluation`);
       const loaded = require(target.file);
-      return specifier === "@modelcontextprotocol/server" ? wrapCjs(loaded) : loaded;
+      return specifier === mcpServerPackage ? wrapCjs(loaded) : loaded;
     }, record, file, dirname(file));
     return record.exports;
   }
@@ -148,7 +138,7 @@ export function createSandbox(root, vendor, clients) {
     const target = resolveSpecifier(specifier, fileURLToPath(referencing.identifier), ["import", "node"]);
     if (target.builtin) return memo(modules, `node:${target.builtin}`, () => synthetic(`node:${target.builtin}`, stubs(target.builtin)));
     if (attributes?.type === "json" && formatOf(target.file) !== "json") throw new Error(`${specifier} is not JSON`);
-    if (specifier === "@modelcontextprotocol/server") {
+    if (specifier === mcpServerPackage) {
       return memo(modules, `${target.file}#holon-handler`, () => {
         const id = `${pathToFileURL(target.file).href}#holon-handler`;
         if (formatOf(target.file) === "commonjs") return synthetic(id, wrapCjs(require(target.file)));
@@ -170,9 +160,11 @@ export function createSandbox(root, vendor, clients) {
 
   return {
     import: async file => (await evaluate(load(realpath(file)))).namespace,
-    resolve: (specifier, referrer) => resolveSpecifier(specifier, realpath(referrer), ["import", "node"]).file,
+    resolve: (specifier, referrer) => resolveSpecifier(specifier, realpath(referrer), ["import", "node"], false).file,
     handlerError: () => factoryError ?? fallbackError,
     clearHandlerError: () => { factoryError = fallbackError = undefined; },
+    vendored: () => [...vendored].sort(),
+    undeclared: () => [...undeclared].sort(),
     diagnostic(error) {
       let text = String(error?.stack ?? error).replace(/(file:\/\/[^\s):]+):(\d+):(\d+)/g, (_, url, line, column) => {
         const entry = maps.get(url)?.findEntry(line - 1, column - 1), path = fileURLToPath(url);
@@ -186,7 +178,143 @@ export function createSandbox(root, vendor, clients) {
   };
 }
 
+export function checkImports(root, entry) {
+  root = realpath(root);
+  const paths = tsconfigPaths(root), boundaries = new Set([root]), seen = new Set(), vendored = new Set(), undeclared = new Set();
+  const start = candidate(join(root, entry));
+  for (const queue = start ? [start] : []; queue.length; ) {
+    const file = queue.pop();
+    if (seen.has(file) || file.endsWith(".json")) continue;
+    seen.add(file);
+    for (const { specifier, conditions } of collectSpecifiers(file, readFileSync(file, "utf8"))) {
+      const resolved = classifySpecifier(specifier, file, paths, conditions, candidate);
+      if (resolved.file) {
+        if (!inNodeModules(resolved.file)) queue.push(resolved.file);
+      } else if (resolved.name) {
+        const { name, subpath, referrer: from } = resolved;
+        let found;
+        try { found = resolvePackage(from, name, subpath, conditions); } catch {}
+        if (name === mcpServerPackage) {
+          if (!found) vendored.add(name);
+          else {
+            const problem = undeclaredIn(from, name, boundaries);
+            if (problem) undeclared.add(problem);
+          }
+        } else if (found && !inNodeModules(found.file)) {
+          boundaries.add(found.pkg);
+          queue.push(found.file);
+        }
+      }
+    }
+  }
+  return {
+    ...(vendored.size && { vendored: [...vendored].sort() }),
+    ...(undeclared.size && { undeclared: [...undeclared].sort() }),
+  };
+}
+
+function collectSpecifiers(file, text) {
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false);
+  const top = Object.create(null), found = [];
+  for (const stmt of source.statements) {
+    if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & ts.NodeFlags.Const)) {
+      for (const d of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(d.name) && d.initializer && ts.isStringLiteralLike(d.initializer)) top[d.name.text] = d.initializer.text;
+      }
+    }
+  }
+  const typeOnlyBindings = bindings => bindings && "elements" in bindings && bindings.elements.length > 0 && bindings.elements.every(e => e.isTypeOnly);
+  const visit = (node, consts) => {
+    if (ts.isBlock(node) || ts.isFunctionLike(node)) consts = Object.create(consts);
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer && ts.isStringLiteralLike(node.initializer)
+      && (ts.getCombinedNodeFlags(node) & ts.NodeFlags.Const)) {
+      consts[node.name.text] = node.initializer.text;
+    }
+    if (ts.isImportDeclaration(node) && ts.isStringLiteralLike(node.moduleSpecifier)) {
+      const clause = node.importClause;
+      const typeOnly = clause && (clause.isTypeOnly || (!clause.name && typeOnlyBindings(clause.namedBindings)));
+      if (!typeOnly) found.push({ specifier: node.moduleSpecifier.text, conditions: ["import", "node"] });
+    } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier)) {
+      if (!node.isTypeOnly && !typeOnlyBindings(node.exportClause)) found.push({ specifier: node.moduleSpecifier.text, conditions: ["import", "node"] });
+    } else if (ts.isCallExpression(node) && node.arguments.length >= 1) {
+      const arg = node.arguments[0];
+      const specifier = ts.isStringLiteralLike(arg) ? arg.text : ts.isIdentifier(arg) ? consts[arg.text] : undefined;
+      if (specifier) {
+        if (node.expression.kind === ts.SyntaxKind.ImportKeyword) found.push({ specifier, conditions: ["import", "node"] });
+        else if (ts.isIdentifier(node.expression) && node.expression.text === "require") found.push({ specifier, conditions: ["require", "node"] });
+      }
+    }
+    ts.forEachChild(node, child => visit(child, consts));
+  };
+  visit(source, top);
+  return found;
+}
+
+function classifySpecifier(specifier, referrer, paths, conditions, localFile) {
+  if (specifier.startsWith("node:") || module.isBuiltin(specifier)) return { builtin: specifier.replace(/^node:/, "") };
+  if (/^(\.{1,2}(\/|$)|\/)/.test(specifier) || specifier.startsWith("file:")) {
+    const target = specifier.startsWith("file:") ? fileURLToPath(specifier) : resolve(dirname(referrer), specifier);
+    const file = localFile(target);
+    return file ? { file } : { missing: `Cannot find ${specifier} imported from ${referrer}` };
+  }
+  if (specifier.startsWith("#")) {
+    const scope = packageScope(referrer);
+    const mapped = scope && mapTarget(manifestOf(scope).imports ?? {}, specifier, conditions);
+    if (!mapped) return { missing: `Cannot find ${specifier} imported from ${referrer}` };
+    return classifySpecifier(mapped, join(scope, "package.json"), paths, conditions, localFile);
+  }
+  if (!inNodeModules(referrer)) {
+    const file = paths(specifier).map(localFile).find(Boolean);
+    if (file) return { file };
+  }
+  const match = specifier.match(/^((?:@[^/]+\/)?[^/]+)(\/.*)?$/);
+  return match ? { name: match[1], subpath: match[2], referrer } : { missing: `Invalid specifier ${specifier}` };
+}
+
+function resolvePackage(from, name, subpath, conditions, extraDirs = []) {
+  for (const dir of [...[...ancestors(from)].map(d => join(d, "node_modules")), ...extraDirs]) {
+    const pkg = join(dir, name);
+    if (hasFile(join(pkg, "package.json"))) {
+      const manifest = manifestOf(pkg), sub = `.${subpath ?? ""}`;
+      const target = (manifest.exports === undefined ? (sub === "." ? manifest.main ?? "index.js" : sub) : mapTarget(manifest.exports, sub, conditions)) ?? fail(`${manifest.name} does not export ${sub}`);
+      const file = candidate(join(pkg, target)) ?? fail(`Cannot find ${join(pkg, target)}`);
+      return { dir, pkg: realpath(pkg), file };
+    }
+  }
+}
+
+const formatMarker = manifest => {
+  const keys = manifest && typeof manifest === "object" && !Array.isArray(manifest) ? Object.keys(manifest) : [];
+  return keys.length > 0 && keys.every(k => k === "type");
+};
+const isWorkspaceRoot = (dir, manifest) => Boolean(manifest?.workspaces) || hasFile(join(dir, "pnpm-workspace.yaml"));
+
+function manifestScope(file, boundaries) {
+  let first;
+  for (const dir of ancestors(file)) {
+    const boundary = boundaries.has(dir);
+    if (!hasFile(join(dir, "package.json"))) continue;
+    const manifest = manifestOf(dir);
+    if (!boundary && isWorkspaceRoot(dir, manifest)) return first;
+    first ??= dir;
+    if (boundary || !formatMarker(manifest)) return dir;
+  }
+  return first;
+}
+
+const declares = (manifest, name) => Boolean(
+  manifest.dependencies?.[name] || manifest.devDependencies?.[name]
+  || manifest.peerDependencies?.[name] || manifest.optionalDependencies?.[name]
+);
+
+function undeclaredIn(referrer, name, boundaries) {
+  const scope = manifestScope(referrer, boundaries);
+  if (!scope) return `${name} (no package.json)`;
+  if (!declares(manifestOf(scope), name)) return `${name} (${join(scope, "package.json")} does not declare it)`;
+}
+
 const memo = (map, key, make) => map.has(key) ? map.get(key) : map.set(key, make()).get(key);
+const inNodeModules = path => path.split(sep).includes("node_modules");
 const realpath = path => realpathSync.native(path);
 const readable = path => !process.permission || process.permission.has("fs.read", path);
 const hasFile = path => { try { return readable(path) && existsSync(path); } catch { return false; } };

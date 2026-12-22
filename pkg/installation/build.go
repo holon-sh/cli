@@ -947,6 +947,14 @@ func (b *buildSession) extract(ctx context.Context, language, toolingDir string,
 	if reply.Ran.ExitCode != 0 {
 		return &typegen.RunnerError{Status: reply.Ran.ExitCode, Stderr: reply.Ran.Stderr}
 	}
+	if language == "typescript" {
+		var served typegen.Served
+		if json.Unmarshal([]byte(reply.Ran.Stdout), &served) == nil {
+			if err := served.CheckNodePackages(src.app.Name); err != nil {
+				return err
+			}
+		}
+	}
 	_, err = io.WriteString(stdout, reply.Ran.Stdout)
 	return err
 }

@@ -22,8 +22,9 @@ const extract = (path, entry, { clients = {}, env = process.env, read = [path] }
   const { status, stdout, stderr } = spawnSync(process.execPath, [...flags, join(tooling, "runner.mjs"), path, entry, "{}", JSON.stringify(clients), "tools/list"], { encoding: "utf8", env });
   assert.ok([0, 2, 3].includes(status), stderr);
   if (status !== 0) return { diagnostic: stderr };
-  const { pages, error } = JSON.parse(stdout).lists["tools/list"];
-  return { tools: pages?.flatMap(page => page.tools) ?? [], diagnostic: error };
+  const parsed = JSON.parse(stdout);
+  const { pages, error } = parsed.lists["tools/list"];
+  return { tools: pages?.flatMap(page => page.tools) ?? [], diagnostic: error, vendored: parsed.vendored, undeclared: parsed.undeclared };
 };
 const mcpServer = (name, imports, body, opts = "") =>
   `import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";\n${imports}\nexport default createMcpHandler(() => {\n  const server = new McpServer({ name: "${name}", version: "1" });\n  ${body}\n  return server;\n}${opts});`;
@@ -47,6 +48,7 @@ test("a server with only schema imports extracts with nothing installed, through
   const api = extract(join(app, "packages", "api"), "server.ts", { read: [app] });
   assert.deepEqual([api.tools?.[0].name, api.tools?.[0].description], ["read", "Read an order"], api.diagnostic);
   assert.deepEqual(Object.keys(api.tools[0].outputSchema.properties), ["id", "status"]);
+  assert.deepEqual(api.vendored, ["@modelcontextprotocol/server", "zod"]);
 });
 
 test("installed packages resolve from the application: its own Zod, CommonJS packages and the MCP client", t => {
