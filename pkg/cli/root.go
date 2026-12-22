@@ -83,30 +83,47 @@ func clientDir(path string) (string, error) {
 	return filepath.EvalSymlinks(dir)
 }
 
+func readProject(dir string) (project projectFile, file string, err error) {
+	if file = ProjectFile(dir); file == "" {
+		return project, "", nil
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return project, file, err
+	}
+	if err := yaml.Unmarshal(data, &project); err != nil {
+		return project, file, fmt.Errorf("%s: %w", file, err)
+	}
+	return project, file, nil
+}
+
+func (app projectApp) at(root, dir string) bool {
+	if app.Path == "" || filepath.IsAbs(app.Path) {
+		return false
+	}
+	p, err := clientDir(filepath.Join(root, app.Path))
+	return err == nil && p == dir
+}
+
 func selectConsumers(cmd *cobra.Command, servers []string, resolve, requireRuntime, allowInstalled bool) ([]typegen.Consumer, string, error) {
 	dir, err := clientDir(cmd.Flags().Arg(0))
 	if err != nil {
 		return nil, "", err
 	}
-	file := ProjectFile(dir)
+	project, file, err := readProject(dir)
+	if err != nil {
+		return nil, "", err
+	}
 	if file == "" {
 		c, err := consumer("", dir, servers, resolve, requireRuntime, allowInstalled)
 		return []typegen.Consumer{c}, enclosingProjectFile(dir), err
 	}
-	data, err := os.ReadFile(file)
-	if err != nil {
-		return nil, "", err
-	}
-	var project projectFile
-	if err := yaml.Unmarshal(data, &project); err != nil {
-		return nil, "", fmt.Errorf("%s: %w", file, err)
-	}
 	if len(servers) > 0 {
-		name, ok := singleAppAtDir(project.Apps, dir)
-		if !ok {
+		local := slices.DeleteFunc(slices.Clone(project.Apps), func(app projectApp) bool { return app.Path == "" })
+		if len(local) != 1 || !local[0].at(dir, dir) {
 			return nil, "", errors.New("-s names one app's dependencies; pass that app's DIR")
 		}
-		c, err := consumer(name, dir, servers, resolve, requireRuntime, allowInstalled)
+		c, err := consumer(local[0].Name, dir, servers, resolve, requireRuntime, allowInstalled)
 		return []typegen.Consumer{c}, file, err
 	}
 	paths := map[string]typegen.Path{}
@@ -146,15 +163,9 @@ func selectConsumers(cmd *cobra.Command, servers []string, resolve, requireRunti
 			d.Declare(&a.BuildRuntime)
 		}
 		declared, seen[app.Name] = append(declared, a), true
-		if app.Path == "" {
-			continue
-		}
-		switch {
-		case c == nil && d != nil && d.Binding:
-			return nil, "", fmt.Errorf("%s: %w", app.Name, typegen.ValidateBinding(nil))
-		case c != nil && app.Name == "" && resolve:
+		if c != nil && app.Name == "" && resolve {
 			return nil, "", errors.New("consumer name is required")
-		case c != nil:
+		} else if c != nil {
 			consumers = append(consumers, *c)
 		}
 	}
@@ -180,68 +191,25 @@ func selectConsumers(cmd *cobra.Command, servers []string, resolve, requireRunti
 }
 
 func enclosingProjectFile(dir string) string {
-	check := func(parent string) string {
-		file := ProjectFile(parent)
-		if file == "" {
-			return ""
-		}
-		data, err := os.ReadFile(file)
-		if err != nil {
-			return ""
-		}
-		var project projectFile
-		if yaml.Unmarshal(data, &project) != nil {
-			return ""
-		}
-		for _, app := range project.Apps {
-			if app.Path != "" && !filepath.IsAbs(app.Path) {
-				if p, err := clientDir(filepath.Join(parent, app.Path)); err == nil && p == dir {
-					return file
-				}
-			}
-		}
-		return ""
-	}
-	for cur, parent := dir, filepath.Dir(dir); parent != cur; cur, parent = parent, filepath.Dir(parent) {
-		if file := check(parent); file != "" {
-			return file
-		}
-	}
-	if cwd, err := clientDir("."); err == nil {
-		for cur, parent := cwd, ""; cur != parent; parent, cur = cur, filepath.Dir(cur) {
-			if file := check(cur); file != "" {
+	working, _ := clientDir(".")
+	for _, from := range []string{filepath.Dir(dir), working} {
+		for root := from; root != ""; root = filepath.Dir(root) {
+			project, file, err := readProject(root)
+			if err == nil && slices.ContainsFunc(project.Apps, func(app projectApp) bool { return app.at(root, dir) }) {
 				return file
+			}
+			if root == filepath.Dir(root) {
+				break
 			}
 		}
 	}
 	return ""
 }
 
-func singleAppAtDir(apps []projectApp, dir string) (string, bool) {
-	var name string
-	found := false
-	for _, app := range apps {
-		if app.Path == "" {
-			continue
-		}
-		if found || filepath.IsAbs(app.Path) {
-			return "", false
-		}
-		p, err := clientDir(filepath.Join(dir, app.Path))
-		if err != nil || p != dir {
-			return "", false
-		}
-		name, found = app.Name, true
-	}
-	return name, found
-}
-
 func consumer(name, dir string, servers []string, resolve, requireRuntime, allowInstalled bool) (typegen.Consumer, error) {
 	name = cmp.Or(name, filepath.Base(dir))
-	c, d, err := appConsumer(name, dir, nil, resolve && len(servers) == 0, allowInstalled)
+	c, _, err := appConsumer(name, dir, nil, resolve && len(servers) == 0, allowInstalled)
 	switch {
-	case c == nil && err == nil && d != nil && d.Binding:
-		return typegen.Consumer{}, fmt.Errorf("%s: %w", name, typegen.ValidateBinding(nil))
 	case c == nil && err == nil, c != nil && requireRuntime && len(c.Targets) == 0:
 		return typegen.Consumer{}, fmt.Errorf("%s %w", dir, typegen.ErrNoRuntime)
 	case c != nil && err != nil:
@@ -314,6 +282,9 @@ func appConsumer(name, dir string, paths map[string]typegen.Path, resolve, allow
 			}
 			c.Sources = append(c.Sources, source)
 		}
+	}
+	if c == nil && desc != nil && desc.Binding {
+		return &typegen.Consumer{Name: name}, desc, typegen.ValidateBinding(nil)
 	}
 	return c, desc, nil
 }
