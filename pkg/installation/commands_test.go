@@ -529,6 +529,25 @@ func TestServerJSONSchema(t *testing.T) {
 			t.Errorf("%s: valid=%t: %v", tc.holon, tc.valid, err)
 		}
 	}
+	var projSchema jsonschema.Schema
+	ok(t, json.Unmarshal(must(ProjectJSONSchema())(t), &projSchema))
+	projResolved := must(projSchema.Resolve(nil))(t)
+	for _, tc := range []struct {
+		doc   string
+		valid bool
+	}{
+		{`{"origin":"acme.holon.tools","apps":[{"name":"api","path":"./api"}]}`, true},
+		{`{"apps":[{"path":"./api"}]}`, false},
+		{`{"apps":null}`, false},
+		{`{"apps":[{"name":"api","unknown":true}]}`, false},
+		{`{"unknown":true}`, false},
+	} {
+		var value any
+		ok(t, json.Unmarshal([]byte(tc.doc), &value))
+		if err := projResolved.Validate(value); (err == nil) != tc.valid {
+			t.Errorf("project %s: valid=%t: %v", tc.doc, tc.valid, err)
+		}
+	}
 }
 
 func TestRemoteHost(t *testing.T) {

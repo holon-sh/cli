@@ -620,13 +620,7 @@ func runEgress(cmd *cobra.Command, config *commandConfig, app string, policy *pr
 		}
 		ceiling := "none set"
 		if result.Allow != nil {
-			var dests []string
-			for _, d := range result.Allow {
-				for _, port := range d.Ports {
-					dests = append(dests, net.JoinHostPort(d.Host, strconv.Itoa(int(port))))
-				}
-			}
-			ceiling = cmp.Or(strings.Join(dests, " "), "no egress")
+			ceiling = cmp.Or(strings.Join(result.Allow.Endpoints(), " "), "no egress")
 		}
 		return writeTable(cmd.OutOrStdout(), "APP\tCEILING\tSTATUS", func(table io.Writer) {
 			_, _ = fmt.Fprintf(table, "%s\t%s\t%s\n", result.App, ceiling, status)
@@ -773,24 +767,12 @@ func egressSummary(app protocol.App) string {
 	if app.Egress == nil {
 		return "any"
 	}
-	return cmp.Or(egressDestinations(app.Egress), "none")
-}
-
-func egressDestinations(egress protocol.Egress) string {
-	dests := make([]string, 0, len(egress))
-	for _, d := range egress {
-		ports := make([]string, 0, len(d.Ports))
-		for _, port := range d.Ports {
-			ports = append(ports, strconv.Itoa(int(port)))
-		}
-		dests = append(dests, d.Host+":"+strings.Join(ports, ","))
-	}
-	return strings.Join(dests, " ")
+	return cmp.Or(strings.Join(app.Egress.Endpoints(), " "), "none")
 }
 
 func deniedEgress(session protocol.SessionResponse, app string) string {
 	if i := slices.IndexFunc(session.DeniedEgress, func(d protocol.DeniedEgress) bool { return d.App == app }); i >= 0 {
-		return egressDestinations(session.DeniedEgress[i].Egress)
+		return strings.Join(session.DeniedEgress[i].Egress.Endpoints(), " ")
 	}
 	return ""
 }

@@ -15,50 +15,13 @@ import (
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
-const nodeHook = `const {pathToFileURL} = await import('node:url');
-const hook = await import(pathToFileURL(process.argv[1]).href);
-if (typeof hook.run !== 'function') throw new Error('Hook must export run()');
-await hook.run();
-await Promise.all([new Promise(resolve => process.stdout.write("", resolve)), new Promise(resolve => process.stderr.write("", resolve))]);
-process.exit();
-`
-
-const pythonHook = `import asyncio, importlib.util, inspect, os, sys
-sys.path.insert(0, os.getcwd())
-spec = importlib.util.spec_from_file_location('_holon_hook', sys.argv[1])
-module = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = module
-spec.loader.exec_module(module)
-handler = getattr(module, 'run', None)
-if not callable(handler):
-    raise TypeError('Hook must define run()')
-result = handler()
-if inspect.isawaitable(result):
-    async def finish():
-        await result
-    asyncio.run(finish())
-sys.stdout.flush()
-sys.stderr.flush()
-os._exit(0)
-`
-
-func HookCommand(h protocol.Hook) []string {
-	switch h.Runtime {
-	case "python":
-		return []string{".venv/bin/python", "-B", "-c", pythonHook, h.Path}
-	case "node":
-		return []string{"node", "--input-type=module", "--eval", nodeHook, h.Path}
-	default:
-		return []string{"./" + h.Path}
-	}
-}
-
 type Recipe struct {
-	Inputs  []string
-	Install [][]string
-	Build   [][]string
-	Serve   []string
-	Deploy  Deploy
+	Inputs    []string
+	Install   [][]string
+	Build     [][]string
+	PreDeploy []string
+	Serve     []string
+	Deploy    Deploy
 }
 
 type Deploy struct {
@@ -86,7 +49,7 @@ func Read(source fs.FS) (Recipe, error) {
 		return Recipe{}, err
 	}
 	if i := slices.IndexFunc(hooks, func(h protocol.Hook) bool { return h.Event == "pre-deploy" }); i >= 0 {
-		r.Build = slices.Concat(r.Build, [][]string{HookCommand(hooks[i])})
+		r.PreDeploy = hookartifact.Command(hooks[i])
 	}
 	return r, nil
 }
