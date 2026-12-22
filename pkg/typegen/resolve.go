@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -40,101 +41,12 @@ import (
 )
 
 const (
-	ContractFile   = "holon-contract.json"
-	unversioned    = "0.0.0"
-	tscPreamble    = `const p=require("node:path"),cp=require("node:child_process"),r=require("node:module").createRequire(process.cwd()+"/package.json"),pkg=r.resolve("typescript/package.json"),bin=require(pkg).bin,b=p.join(p.dirname(pkg),typeof bin==="string"?bin:bin.tsc),spawn=(args,o={stdio:"inherit"})=>{const res=cp.spawnSync(process.execPath,[b,...args],o);if(res.error)throw res.error;return res},run=(args,cwd)=>spawn(args,cwd?{cwd,stdio:"inherit"}:{stdio:"inherit"}).status??1;`
-	tscRunner      = tscPreamble + `process.exit(run(process.argv.slice(1)));`
-	tscExtraRunner = tscPreamble + `const fs=require("node:fs"),os=require("node:os"),cr=require("node:crypto");
-let ts;try{ts=r("typescript")}catch{}
-if(typeof ts?.createProgram==="function"){
-const h={getCanonicalFileName:f=>f,getCurrentDirectory:()=>process.cwd(),getNewLine:()=>"\n"},f=ts.findConfigFile(process.cwd(),ts.sys.fileExists);
-if(!f)process.exit(run(["--noEmit"]));
-const cfg=ts.readConfigFile(f,ts.sys.readFile);
-if(cfg.error){process.stdout.write(ts.formatDiagnostics([cfg.error],h));process.exit(2)}
-const c=ts.parseJsonConfigFileContent(cfg.config,ts.sys,p.dirname(f)),o={...c.options,noEmit:true,rootDir:undefined},ch=ts.createCompilerHost(o);
-ch.useSourceOfProjectReferenceRedirect=()=>true;
-const d=[...c.errors,...ts.getPreEmitDiagnostics(ts.createProgram({rootNames:[...new Set([...c.fileNames,...process.argv.slice(1).filter(x=>o.allowJs||!/\.[cm]?js$/i.test(x)).map(x=>p.resolve(x))])],options:o,projectReferences:c.projectReferences,host:ch}))];
-if(d.length){process.stdout.write(ts.formatDiagnostics(d,h));process.exit(2)}
-process.exit(0);
-}
-const norm=f=>{try{return fs.realpathSync(f)}catch{return p.resolve(f)}};
-const showConfig=args=>{const res=spawn(["--showConfig",...args],{encoding:"utf8",maxBuffer:64*1024*1024});if(res.status!==0){process.stdout.write(res.stdout||"");process.stderr.write(res.stderr||"");throw{code:res.status??1}}return JSON.parse(res.stdout)};
-const resolveRefCfg=(baseDir,refPath)=>{const abs=p.resolve(baseDir,refPath);try{if(fs.statSync(abs).isDirectory())return p.join(abs,"tsconfig.json")}catch{}return abs};
-const hasOutImport=(cDir,outDir)=>{let pkgDir;for(let d=cDir;;d=p.dirname(d)){try{if(fs.statSync(p.join(d,"package.json")).isFile()){pkgDir=d;break}}catch{}if(p.dirname(d)===d)break}if(!pkgDir)return false;let doc;try{doc=JSON.parse(fs.readFileSync(p.join(pkgDir,"package.json"),"utf8"))}catch{return false}const realC=norm(cDir),realP=norm(pkgDir),absOut=p.resolve(realC,outDir);const walk=v=>{if(typeof v==="string"){if(!v.startsWith("./")&&!v.startsWith("/"))return false;const rel=p.relative(absOut,p.resolve(realP,v));return!rel.startsWith("..")&&!p.isAbsolute(rel)}return Array.isArray(v)?v.some(walk):v&&typeof v==="object"?Object.values(v).some(walk):false};return walk(doc?.imports)||walk(doc?.exports)};
-const copyOut=(src,dst,seen=new Set())=>{const r=norm(src);if(seen.has(r))return;seen.add(r);fs.mkdirSync(dst,{recursive:true});let ents=[];try{ents=fs.readdirSync(src)}catch{}for(const e of ents){if(e==="node_modules"||e.startsWith(".holon-tsconfig-"))continue;const s=p.join(src,e),d=p.join(dst,e);try{const st=fs.statSync(s);if(st.isDirectory())copyOut(s,d,seen);else if(st.isFile())fs.copyFileSync(s,d)}catch{}}};
-const linkDir=(s,d,skip,omit)=>{let ents=[];try{ents=fs.readdirSync(s)}catch{}for(const ent of ents){if(ent===omit||ent.startsWith(".holon-tsconfig-"))continue;const es=p.join(s,ent),ed=p.join(d,ent);if(es===skip)continue;try{fs.lstatSync(ed);continue}catch{}let isD=false;try{isD=fs.statSync(es).isDirectory()}catch{}try{fs.symlinkSync(es,ed,isD?"junction":"file")}catch{}}};
-const expandDir=(root,dstRoot,target,skip,leaf)=>{const segs=p.relative(root,target).split(p.sep).filter(Boolean);let s=root,d=dstRoot;fs.mkdirSync(d,{recursive:true});for(const seg of segs){const ns=p.join(s,seg),nd=p.join(d,seg);try{if(fs.lstatSync(nd).isSymbolicLink())fs.unlinkSync(nd)}catch{}linkDir(s,d,skip,seg);fs.mkdirSync(nd,{recursive:true});s=ns;d=nd}if(leaf)leaf(s,d);else linkDir(s,d,skip)};
-let cfgPath;
-for(let d=process.cwd();;d=p.dirname(d)){const f=p.join(d,"tsconfig.json");try{if(fs.statSync(f).isFile()){cfgPath=f;break}}catch{}if(p.dirname(d)===d)break}
-if(!cfgPath)process.exit(run(["--noEmit"]));
-let cfg;
-try{cfg=showConfig([])}catch(e){if(e&&typeof e==="object"&&"code" in e)process.exit(e.code);throw e}
-const cfgDir=p.dirname(cfgPath),realCfgDir=norm(cfgDir),opts=cfg.compilerOptions||{};
-const files=(cfg.files||[]).map(x=>p.resolve(cfgDir,x)),seen=new Set(files.map(norm));
-const missing=process.argv.slice(1).filter(x=>opts.allowJs||!/\.[cm]?js$/i.test(x)).map(x=>p.resolve(x)).filter(x=>!seen.has(norm(x)));
-if(!missing.length&&!cfg.references?.length)process.exit(run(["--noEmit"]));
-const effRoot=opts.rootDir?p.resolve(cfgDir,opts.rootDir):cfgDir;
-const outsideRoot=missing.some(f=>{const rel=p.relative(norm(effRoot),norm(f));return rel.startsWith("..")||p.isAbsolute(rel)});
-const realOut=opts.outDir?p.resolve(realCfgDir,opts.outDir):"";
-const fsRoot=p.parse(realCfgDir).root;
-const useMirror=outsideRoot&&!!realOut&&files.length>0&&p.parse(realOut).root===fsRoot&&hasOutImport(cfgDir,opts.outDir);
-const tmp=fs.mkdtempSync(p.join(os.tmpdir(),"holon-tsc-")),cleanup=[];
-let code=1,cfgIdx=0;
-const setInfo=(co,name)=>{if(opts.incremental||opts.composite||opts.tsBuildInfoFile)co.tsBuildInfoFile=p.join(tmp,name+".tsbuildinfo")};
-const allocCfg=dir=>{const name=".holon-tsconfig-"+process.pid+"-"+(cfgIdx++)+"-"+cr.randomBytes(4).toString("hex")+".json",f=p.join(dir,name);try{fs.writeFileSync(f,"",{flag:"wx"});cleanup.push(f);return f}catch{const fb=p.join(tmp,name);fs.writeFileSync(fb,"",{flag:"wx"});return fb}};
-try{
-let mir=null,tmpRoot=null;
-if(useMirror){
-tmpRoot=p.join(tmp,"fs");
-const realTmp=norm(tmp);
-expandDir(fsRoot,tmpRoot,realOut,realTmp,copyOut);
-expandDir(fsRoot,tmpRoot,realCfgDir,realTmp);
-mir=p.join(tmpRoot,p.relative(fsRoot,realCfgDir));
-}
-const remap=f=>{if(!mir)return f;const real=norm(f),rel=p.relative(realCfgDir,real);return!rel.startsWith("..")&&!p.isAbsolute(rel)?p.join(mir,rel):real};
-const refMap=new Map();
-let refIdx=0;
-const buildRef=refPath=>{const real=norm(refPath);if(refMap.has(real))return refMap.get(real);const rCfg=showConfig(["-p",refPath]),rDir=p.dirname(refPath),rOpts=rCfg.compilerOptions||{},rOut=p.join(tmp,"refs",String(refIdx++)),rCfgFile=allocCfg(remap(rDir)),entry={path:rCfgFile,composite:!!rOpts.composite};refMap.set(real,entry);fs.mkdirSync(rOut,{recursive:true});const rCo={};if(mir&&rOpts.rootDirs?.length)rCo.rootDirs=rOpts.rootDirs.map(x=>remap(p.resolve(rDir,x)));if(rOpts.composite){rCo.noEmit=false;rCo.declaration=true;rCo.emitDeclarationOnly=true;rCo.outDir=rOut;if(rOpts.outFile)rCo.outFile=p.join(rOut,p.basename(rOpts.outFile));else rCo.declarationDir=rOut;rCo.tsBuildInfoFile=p.join(rOut,"tsconfig.tsbuildinfo");rCo.rootDir=remap(rOpts.rootDir?p.resolve(rDir,rOpts.rootDir):rDir)}else{rCo.noEmit=true;if(rOpts.emitDeclarationOnly)rCo.emitDeclarationOnly=false;if(rOpts.incremental||rOpts.tsBuildInfoFile)rCo.tsBuildInfoFile=p.join(rOut,"tsconfig.tsbuildinfo")}const rWrap={extends:refPath,compilerOptions:rCo,files:(rCfg.files||[]).map(x=>remap(p.resolve(rDir,x))),include:[]};if(rCfg.references?.length)rWrap.references=rCfg.references.map(ref=>({...ref,path:buildRef(resolveRefCfg(rDir,ref.path)).path}));fs.writeFileSync(rCfgFile,JSON.stringify(rWrap));return entry};
-const refs=(cfg.references||[]).map(ref=>{const built=buildRef(resolveRefCfg(cfgDir,ref.path));return{...ref,path:built.path,_c:built.composite}});
-if(refs.length){code=run(["-b",...refs.map(ref=>ref.path)]);if(code!==0)throw{code}}
-const docRefs=(files.length?refs:refs.filter(r=>r._c)).map(({_c,...ref})=>ref);
-if(mir){
-const mirFiles=files.map(remap),mirAll=[...new Set([...mirFiles,...missing.map(remap)])],mirOut=p.join(tmpRoot,p.relative(fsRoot,realOut)),mirRoot=remap(effRoot);
-const mirRootDirs=opts.rootDirs?.length?opts.rootDirs.map(x=>remap(p.resolve(cfgDir,x))):null;
-const writeMir=(co,list)=>{const cFile=p.join(mir,".holon-m-"+(cfgIdx++)+".json"),doc={extends:cfgPath,compilerOptions:mirRootDirs?{...co,rootDirs:mirRootDirs}:co,files:list,include:[]};if(docRefs.length)doc.references=docRefs;fs.writeFileSync(cFile,JSON.stringify(doc));return cFile};
-const step1Co={noEmit:true,outDir:mirOut,rootDir:mirRoot};
-setInfo(step1Co,"step1");
-code=run(["--noEmit","-p",writeMir(step1Co,mirFiles)],mir);
-if(code===0){
-const realEff=norm(effRoot),dExt={".mts":".d.mts",".mjs":".d.mts",".cts":".d.cts",".cjs":".d.cts"},jExt={".mts":".mjs",".mjs":".mjs",".cts":".cjs",".cjs":".cjs"};
-for(const f of files){if(/\.d\.[cm]?ts$/i.test(f)||!/\.[cm]?[jt]sx?$/i.test(f))continue;const rel=p.relative(realEff,norm(f));if(rel.startsWith("..")||p.isAbsolute(rel))continue;const ext=p.extname(rel),low=ext.toLowerCase(),base=p.join(mirOut,rel.slice(0,-ext.length));for(const suf of [dExt[low]||".d.ts",(dExt[low]||".d.ts")+".map",jExt[low]||".js",(jExt[low]||".js")+".map"])fs.rmSync(base+suf,{force:true})}
-const emitCo={noEmit:false,declaration:true,emitDeclarationOnly:true,noEmitOnError:false,outDir:mirOut,declarationDir:mirOut,rootDir:mirRoot};
-if(opts.outFile)emitCo.outFile=null;
-setInfo(emitCo,"emit");
-spawn(["-p",writeMir(emitCo,mirFiles)],{cwd:mir,encoding:"utf8",maxBuffer:64*1024*1024});
-const chkCo={noEmit:true,rootDir:null,outDir:null};
-if(opts.declarationDir)chkCo.declarationDir=null;
-if(opts.outFile)chkCo.outFile=null;
-setInfo(chkCo,"check");
-code=run(["--noEmit","-p",writeMir(chkCo,mirAll)],mir);
-}
-}else{
-const co={noEmit:true};
-setInfo(co,"check");
-if(outsideRoot){
-if(opts.rootDir)co.rootDir=null;
-if(opts.outDir)co.outDir=null;
-if(opts.declarationDir)co.declarationDir=null;
-if(opts.outFile)co.outFile=null;
-}
-const cFile=allocCfg(cfgDir),doc={extends:cfgPath,compilerOptions:co,files:[...new Set([...files,...missing])],include:[]};
-if(docRefs.length)doc.references=docRefs;
-fs.writeFileSync(cFile,JSON.stringify(doc));
-code=run(["--noEmit","-p",cFile]);
-}
-}catch(e){if(e&&typeof e==="object"&&"code" in e)code=e.code;else throw e}finally{for(const f of cleanup)fs.rmSync(f,{force:true});fs.rmSync(tmp,{recursive:true,force:true})}
-process.exit(code);`
+	ContractFile = "holon-contract.json"
+	unversioned  = "0.0.0"
 )
+
+//go:embed tsc.cjs
+var tscScript string
 
 type (
 	Finding     = flong.Finding
@@ -365,9 +277,9 @@ func CheckArgs(spec CheckSpec) []string {
 		return append(args, spec.Extra...)
 	}
 	if spec.HasConfig && len(spec.Extra) > 0 {
-		return slices.Concat([]string{"-e", tscExtraRunner, "--"}, spec.Extra)
+		return slices.Concat([]string{"-e", tscScript, "--", "hooks"}, spec.Extra)
 	}
-	args := []string{"-e", tscRunner, "--", "--noEmit"}
+	args := []string{"-e", tscScript, "--", "tsc", "--noEmit"}
 	if !spec.HasConfig {
 		args = append(args, "--strict", "--skipLibCheck", "--allowJs", "--target", "ES2023", "--module", "NodeNext", "--moduleResolution", "NodeNext", "--allowImportingTsExtensions", spec.Entry)
 		args = append(args, spec.Extra...)
