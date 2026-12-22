@@ -90,22 +90,25 @@ expandDir(fsRoot,tmpRoot,realOut,realTmp,copyOut);
 expandDir(fsRoot,tmpRoot,realCfgDir,realTmp);
 mir=p.join(tmpRoot,p.relative(fsRoot,realCfgDir));
 }
-const remap=f=>{if(!tmpRoot)return f;const real=norm(f),rel=p.relative(fsRoot,real);return!rel.startsWith("..")&&!p.isAbsolute(rel)?p.join(tmpRoot,rel):f};
+const remap=f=>{if(!mir)return f;const real=norm(f),rel=p.relative(realCfgDir,real);return!rel.startsWith("..")&&!p.isAbsolute(rel)?p.join(mir,rel):real};
 const refMap=new Map();
 let refIdx=0;
-const buildRef=refPath=>{const real=norm(refPath);if(refMap.has(real))return refMap.get(real);const rCfg=showConfig(["-p",refPath]),rDir=p.dirname(refPath),rOpts=rCfg.compilerOptions||{},rOut=p.join(tmp,"refs",String(refIdx++)),rCfgFile=allocCfg(remap(rDir)),entry={path:rCfgFile,composite:!!rOpts.composite};refMap.set(real,entry);fs.mkdirSync(rOut,{recursive:true});const rCo={};if(rOpts.composite){rCo.noEmit=false;rCo.declaration=true;rCo.emitDeclarationOnly=true;rCo.outDir=rOut;if(rOpts.outFile)rCo.outFile=p.join(rOut,p.basename(rOpts.outFile));else rCo.declarationDir=rOut;rCo.tsBuildInfoFile=p.join(rOut,"tsconfig.tsbuildinfo");rCo.rootDir=remap(rOpts.rootDir?p.resolve(rDir,rOpts.rootDir):rDir)}else{rCo.noEmit=true;if(rOpts.emitDeclarationOnly)rCo.emitDeclarationOnly=false;if(rOpts.incremental||rOpts.tsBuildInfoFile)rCo.tsBuildInfoFile=p.join(rOut,"tsconfig.tsbuildinfo")}const rWrap={extends:refPath,compilerOptions:rCo,files:(rCfg.files||[]).map(x=>remap(p.resolve(rDir,x))),include:[]};if(rCfg.references?.length)rWrap.references=rCfg.references.map(ref=>({...ref,path:buildRef(resolveRefCfg(rDir,ref.path)).path}));fs.writeFileSync(rCfgFile,JSON.stringify(rWrap));return entry};
+const buildRef=refPath=>{const real=norm(refPath);if(refMap.has(real))return refMap.get(real);const rCfg=showConfig(["-p",refPath]),rDir=p.dirname(refPath),rOpts=rCfg.compilerOptions||{},rOut=p.join(tmp,"refs",String(refIdx++)),rCfgFile=allocCfg(remap(rDir)),entry={path:rCfgFile,composite:!!rOpts.composite};refMap.set(real,entry);fs.mkdirSync(rOut,{recursive:true});const rCo={};if(mir&&rOpts.rootDirs?.length)rCo.rootDirs=rOpts.rootDirs.map(x=>remap(p.resolve(rDir,x)));if(rOpts.composite){rCo.noEmit=false;rCo.declaration=true;rCo.emitDeclarationOnly=true;rCo.outDir=rOut;if(rOpts.outFile)rCo.outFile=p.join(rOut,p.basename(rOpts.outFile));else rCo.declarationDir=rOut;rCo.tsBuildInfoFile=p.join(rOut,"tsconfig.tsbuildinfo");rCo.rootDir=remap(rOpts.rootDir?p.resolve(rDir,rOpts.rootDir):rDir)}else{rCo.noEmit=true;if(rOpts.emitDeclarationOnly)rCo.emitDeclarationOnly=false;if(rOpts.incremental||rOpts.tsBuildInfoFile)rCo.tsBuildInfoFile=p.join(rOut,"tsconfig.tsbuildinfo")}const rWrap={extends:refPath,compilerOptions:rCo,files:(rCfg.files||[]).map(x=>remap(p.resolve(rDir,x))),include:[]};if(rCfg.references?.length)rWrap.references=rCfg.references.map(ref=>({...ref,path:buildRef(resolveRefCfg(rDir,ref.path)).path}));fs.writeFileSync(rCfgFile,JSON.stringify(rWrap));return entry};
 const refs=(cfg.references||[]).map(ref=>{const built=buildRef(resolveRefCfg(cfgDir,ref.path));return{...ref,path:built.path,_c:built.composite}});
 if(refs.length){code=run(["-b",...refs.map(ref=>ref.path)]);if(code!==0)throw{code}}
 const docRefs=(files.length?refs:refs.filter(r=>r._c)).map(({_c,...ref})=>ref);
 if(mir){
 const mirFiles=files.map(remap),mirAll=[...new Set([...mirFiles,...missing.map(remap)])],mirOut=p.join(tmpRoot,p.relative(fsRoot,realOut)),mirRoot=remap(effRoot);
-const writeMir=(co,list)=>{const cFile=p.join(mir,".holon-m-"+(cfgIdx++)+".json"),doc={extends:cfgPath,compilerOptions:co,files:list,include:[]};if(docRefs.length)doc.references=docRefs;fs.writeFileSync(cFile,JSON.stringify(doc));return cFile};
+const mirRootDirs=opts.rootDirs?.length?opts.rootDirs.map(x=>remap(p.resolve(cfgDir,x))):null;
+const writeMir=(co,list)=>{const cFile=p.join(mir,".holon-m-"+(cfgIdx++)+".json"),doc={extends:cfgPath,compilerOptions:mirRootDirs?{...co,rootDirs:mirRootDirs}:co,files:list,include:[]};if(docRefs.length)doc.references=docRefs;fs.writeFileSync(cFile,JSON.stringify(doc));return cFile};
 const step1Co={noEmit:true,outDir:mirOut,rootDir:mirRoot};
 if(opts.incremental||opts.composite||opts.tsBuildInfoFile)step1Co.tsBuildInfoFile=p.join(tmp,"step1.tsbuildinfo");
 const r1=cp.spawnSync(process.execPath,[b,"--noEmit","-p",writeMir(step1Co,mirFiles)],{cwd:mir,stdio:"inherit"});
 if(r1.error)throw r1.error;
 code=r1.status??1;
 if(code===0){
+const realEff=norm(effRoot),dExt={".mts":".d.mts",".mjs":".d.mts",".cts":".d.cts",".cjs":".d.cts"},jExt={".mts":".mjs",".mjs":".mjs",".cts":".cjs",".cjs":".cjs"};
+for(const f of files){if(/\.d\.[cm]?ts$/i.test(f)||!/\.[cm]?[jt]sx?$/i.test(f))continue;const rel=p.relative(realEff,norm(f));if(rel.startsWith("..")||p.isAbsolute(rel))continue;const ext=p.extname(rel),low=ext.toLowerCase(),base=p.join(mirOut,rel.slice(0,-ext.length));for(const suf of [dExt[low]||".d.ts",(dExt[low]||".d.ts")+".map",jExt[low]||".js",(jExt[low]||".js")+".map"])fs.rmSync(base+suf,{force:true})}
 const emitCo={noEmit:false,declaration:true,emitDeclarationOnly:true,noEmitOnError:false,outDir:mirOut,declarationDir:mirOut,rootDir:mirRoot};
 if(opts.outFile)emitCo.outFile=null;
 if(opts.incremental||opts.composite||opts.tsBuildInfoFile)emitCo.tsBuildInfoFile=p.join(tmp,"emit.tsbuildinfo");
