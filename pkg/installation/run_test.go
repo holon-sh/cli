@@ -350,9 +350,9 @@ func TestStreamLogsResumesAfterOutages(t *testing.T) {
 			records := []map[string]string{record("1", "started"), record("2", "multi-line\n  continued")}
 			switch {
 			case before != "":
-				records = []map[string]string{record("2", "multi-line\n  continued"), record("3", "burst")}
+				records = []map[string]string{record("2", "multi-line\n  continued"), record("3", "whole burst")}
 			case len(since) > 1:
-				records = []map[string]string{record("4", "resumed")}
+				records = []map[string]string{record("3", "burst"), record("4", "resumed")}
 			}
 			writeJSON(w, map[string]any{"records": records})
 		}, protocol.ToolGetLogs)
@@ -367,14 +367,15 @@ func TestStreamLogsResumesAfterOutages(t *testing.T) {
 			}
 		}}
 		input := protocol.SessionLogsRequest{AppRequest: protocol.AppRequest{SessionRequest: protocol.SessionRequest{Session: "alpha"}}, Since: "5m"}
+		started := time.Now().Add(-5 * time.Minute).Format(time.RFC3339Nano)
 		if err := client.StreamLogs(ctx, input, output); !errors.Is(err, context.Canceled) {
 			t.Fatalf("stream error = %v", err)
 		}
-		if !slices.Equal(since, []string{"5m|", "2026-11-07T10:00:00.1Z|", "2026-11-07T10:00:00.1Z|2026-11-07T10:00:00.4Z"}) {
-			t.Fatalf("resumed with since = %q", since)
+		if !slices.Equal(since, []string{started + "|", "2026-11-07T09:59:50.2Z|", "2026-11-07T09:59:50.2Z|2026-11-07T10:00:00.300000001Z"}) {
+			t.Fatalf("polled with since|before = %q", since)
 		}
 		if got := output.String(); strings.Count(got, "started\n") != 1 || strings.Count(got, "continued") != 1 || !strings.HasSuffix(got, "resumed\n") ||
-			strings.Count(got, "burst") != 1 || strings.Index(got, "burst") > strings.Index(got, "resumed") {
+			strings.Count(got, "burst") != 1 || strings.Index(got, "whole burst") > strings.Index(got, "resumed") {
 			t.Fatalf("output = %q", got)
 		}
 	})

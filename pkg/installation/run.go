@@ -407,20 +407,34 @@ func (m *Client) StreamLogs(ctx context.Context, input protocol.SessionLogsReque
 		Before string `json:"before,omitempty"`
 		Limit  int    `json:"limit"`
 	}{SessionLogsRequest: input, Limit: 1000}
-	var floor, newest time.Time
+	var newest time.Time
+	start, _ := time.Parse(time.RFC3339, input.Since)
+	if age, err := time.ParseDuration(cmp.Or(input.Since, "15m")); err == nil {
+		start = time.Now().Add(-age)
+	}
+	if !start.IsZero() {
+		request.Since = start.Format(time.RFC3339Nano)
+	}
 	printed := map[string]time.Time{}
 	unread := func(token string) ([]protocol.LogRecord, error) {
 		var records []protocol.LogRecord
-		for request.Before = ""; ; request.Before = records[0].Time {
-			var page protocol.SessionLogs
-			if err := m.callTool(ctx, token, ControlPlane(input.Session), protocol.ToolGetLogs, request, &page); err != nil {
+		for request.Before = ""; ; {
+			var logs protocol.SessionLogs
+			if err := m.callTool(ctx, token, ControlPlane(input.Session), protocol.ToolGetLogs, request, &logs); err != nil {
 				return nil, err
 			}
-			records = append(page.Records, records...)
-			if newest.IsZero() || len(page.Records) == 0 || slices.ContainsFunc(page.Records, func(r protocol.LogRecord) bool {
+			page := logs.Records
+			joined := newest.IsZero() || len(page) == 0 || slices.ContainsFunc(page, func(r protocol.LogRecord) bool {
 				_, seen := printed[logKey(r)]
 				return seen
-			}) {
+			})
+			if !joined {
+				request.Before = page[0].Time
+				if at, err := time.Parse(time.RFC3339Nano, page[0].Time); err == nil && len(page) > 1 {
+					request.Before, page = at.Add(time.Nanosecond).Format(time.RFC3339Nano), page[1:]
+				}
+			}
+			if records = append(page, records...); joined {
 				return records, nil
 			}
 		}
@@ -442,14 +456,11 @@ func (m *Client) StreamLogs(ctx context.Context, input protocol.SessionLogsReque
 			if err != nil {
 				return err
 			}
-			if floor.IsZero() && len(records) > 0 {
-				floor, _ = time.Parse(time.RFC3339Nano, records[0].Time)
-			}
 			if delay = logPoll; at.After(newest) {
 				newest = at
 				since := newest.Add(-logOverlap)
-				if since.Before(floor) {
-					since = floor
+				if since.Before(start) {
+					since = start
 				}
 				request.Since = since.Format(time.RFC3339Nano)
 				maps.DeleteFunc(printed, func(_ string, at time.Time) bool { return at.Before(since) })

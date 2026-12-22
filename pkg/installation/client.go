@@ -791,63 +791,38 @@ type apiRequest struct {
 	ContentType string
 }
 
-func (m *Client) doAPI(ctx context.Context, req apiRequest, noClientTimeout bool) (*http.Request, *http.Response, error) {
-	client, method := *m.httpClient, http.MethodGet
+func (m *Client) sendJSON(ctx context.Context, req apiRequest, result any) error {
+	client, method, timeout := *m.httpClient, http.MethodGet, defaultHTTPTimeout
 	if req.Body != nil {
-		method = http.MethodPost
+		method, timeout, client.Timeout = http.MethodPost, 5*time.Minute, 0
 	}
-	if noClientTimeout {
-		client.Timeout = 0
-	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	origin, _ := protocol.HostOrigin(m.baseURL, req.Host, "")
-	httpReq, err := http.NewRequestWithContext(ctx, method, origin+req.Path, req.Body)
+	request, err := http.NewRequestWithContext(ctx, method, origin+req.Path, req.Body)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
 	if req.ContentType != "" {
-		httpReq.Header.Set(protocol.HeaderContentType, req.ContentType)
+		request.Header.Set(protocol.HeaderContentType, req.ContentType)
 	}
 	if uid := m.info.Installation.UID; uid != "" {
-		httpReq.Header.Set(protocol.HeaderInstallationUID, uid)
+		request.Header.Set(protocol.HeaderInstallationUID, uid)
 	}
-	response, err := client.Do(clientutil.Bearer(httpReq, origin, req.Token))
+	response, err := client.Do(clientutil.Bearer(request, origin, req.Token))
 	if err != nil {
-		return nil, nil, cmp.Or(ctx.Err(), err)
-	}
-	return httpReq, response, nil
-}
-
-func (m *Client) readAPIResponse(httpReq *http.Request, response *http.Response, token string) ([]byte, error) {
-	data, err := readHTTPBody(response.Body, maxHTTPBody)
-	if err != nil {
-		if errors.Is(err, errResponseTooLarge) {
-			return nil, err
-		}
-		return nil, errMalformedResponse
-	}
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return nil, httpFailure(httpReq, response, data, token)
-	}
-	return data, nil
-}
-
-func (m *Client) sendJSON(ctx context.Context, req apiRequest, result any) error {
-	timeout := defaultHTTPTimeout
-	if req.Body != nil {
-		timeout = 5 * time.Minute
-	}
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	httpReq, response, err := m.doAPI(reqCtx, req, req.Body != nil)
-	if err != nil {
-		return err
+		return cmp.Or(ctx.Err(), err)
 	}
 	defer response.Body.Close()
-	data, err := m.readAPIResponse(httpReq, response, req.Token)
-	if err != nil {
+	data, err := readHTTPBody(response.Body, maxHTTPBody)
+	switch {
+	case errors.Is(err, errResponseTooLarge):
 		return err
-	}
-	if result != nil && json.Unmarshal(data, result) != nil {
+	case err != nil:
+		return errMalformedResponse
+	case response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices:
+		return httpFailure(request, response, data, req.Token)
+	case result != nil && json.Unmarshal(data, result) != nil:
 		return errMalformedResponse
 	}
 	return nil
