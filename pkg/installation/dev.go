@@ -378,6 +378,13 @@ func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 		d.unapplied = err != nil
 		d.output.problem("manifest", err)
 		if applied {
+			for _, app := range d.manifest.Apps {
+				if app.Path != "" && change.contexts[app.Path] {
+					delete(d.sent, app.Name)
+					delete(d.prepared, app.Name)
+					delete(d.served, app.Name)
+				}
+			}
 			return true
 		}
 	}
@@ -412,6 +419,17 @@ func (d *devLoop) apply(ctx context.Context) (bool, error) {
 	}
 	if err != nil {
 		return false, err
+	}
+	for _, app := range resolved.Apps {
+		if app.Path == "" {
+			continue
+		}
+		i := slices.IndexFunc(d.manifest.Apps, func(old manifestApp) bool { return old.Name == app.Name })
+		if i < 0 || d.manifest.Apps[i].Path != app.Path {
+			delete(d.sent, app.Name)
+			delete(d.prepared, app.Name)
+			delete(d.served, app.Name)
+		}
 	}
 	d.manifest = resolved
 	return true, nil
@@ -459,10 +477,20 @@ func (d *devLoop) regenerate(ctx context.Context) bool {
 	return true
 }
 
+func (d *devLoop) clearSeeded() bool {
+	seeded := len(d.sent)
+	maps.DeleteFunc(d.sent, func(_, sent string) bool { return sent == "" })
+	return len(d.sent) != seeded
+}
+
 func (d *devLoop) generate(ctx context.Context) error {
+	failed := map[string]bool{}
 	for {
 		served, pending := map[string]*typegen.Served{}, map[string]bool{}
 		for _, app := range d.manifest.Apps {
+			if failed[app.Name] {
+				continue
+			}
 			if sent, running := d.sent[app.Name]; running {
 				if answer, err := d.manager.appContract(ctx, d.session.Name, app.Name); err == nil {
 					served[app.Name] = answer
@@ -474,37 +502,62 @@ func (d *devLoop) generate(ctx context.Context) error {
 				pending[app.Name] = true
 			}
 		}
-		apps, last := d.manifest.Apps, len(pending) == 0
-		if !last {
-			apps = d.filterApps(func(app manifestApp) bool {
-				for name := range app.resolved.expects {
-					if pending[name] {
-						return true
-					}
+		blocked := func(app manifestApp) bool {
+			for name := range app.resolved.expects {
+				if pending[name] || failed[name] {
+					return true
 				}
-				return slices.ContainsFunc(app.resolved.Requires, func(r string) bool { return pending[r] })
-			})
-		}
-		prepared, err := prepareContracts(ctx, apps, d.session.Apps, d.buildOptions, devContractTarget{session: d.session.Name, served: served})
-		if err != nil {
-			seeded := len(d.sent)
-			maps.DeleteFunc(d.sent, func(_, sent string) bool { return sent == "" })
-			if len(d.sent) != seeded {
-				return d.generate(ctx)
 			}
-			return err
+			return slices.ContainsFunc(app.resolved.Requires, func(r string) bool { return pending[r] || failed[r] })
 		}
-		for _, app := range apps {
-			if app.Path != "" {
+		if len(pending) > 0 {
+			progressed := false
+			for _, app := range d.manifest.Apps {
+				if !pending[app.Name] || blocked(app) {
+					continue
+				}
+				prepared, err := prepareContracts(ctx, []manifestApp{app}, d.session.Apps, d.buildOptions, devContractTarget{session: d.session.Name, served: served})
+				if err != nil {
+					if d.clearSeeded() {
+						return d.generate(ctx)
+					}
+					d.output.failed(app.Name, err.Error(), "")
+					failed[app.Name] = true
+					continue
+				}
 				d.prepared[app.Name], d.served[app.Name] = prepared, served[app.Name] != nil
+				if !d.reload(ctx, []manifestApp{app}) {
+					failed[app.Name] = true
+					continue
+				}
+				progressed = true
+			}
+			if progressed {
+				continue
 			}
 		}
-		if !d.reload(ctx, apps) {
+		apps := d.filterApps(func(app manifestApp) bool { return failed[app.Name] || blocked(app) })
+		if len(apps) > 0 {
+			prepared, err := prepareContracts(ctx, apps, d.session.Apps, d.buildOptions, devContractTarget{session: d.session.Name, served: served})
+			if err != nil {
+				if d.clearSeeded() {
+					return d.generate(ctx)
+				}
+				return err
+			}
+			for _, app := range apps {
+				if app.Path != "" {
+					d.prepared[app.Name], d.served[app.Name] = prepared, served[app.Name] != nil
+				}
+			}
+			if !d.reload(ctx, apps) {
+				return errUnstarted
+			}
+		}
+		if len(failed) > 0 {
 			return errUnstarted
 		}
-		if last {
-			return nil
-		}
+		return nil
 	}
 }
 
