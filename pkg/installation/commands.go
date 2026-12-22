@@ -9,7 +9,6 @@ import (
 	"io"
 	"maps"
 	"net"
-	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -749,17 +748,33 @@ func accessRule(rule protocol.AccessRule) string {
 }
 
 func remoteHost(remote protocol.Remote) string {
-	u, _ := url.Parse(remote.URL)
-	return u.Host
+	host := remote.URL
+	if scheme, rest, ok := strings.Cut(host, "://"); ok && !strings.ContainsAny(scheme, "/?#") {
+		host = rest
+	}
+	if i := strings.IndexAny(host, "/?#"); i >= 0 {
+		host = host[:i]
+	}
+	if i := strings.LastIndexByte(host, '@'); i >= 0 {
+		host = host[i+1:]
+	}
+	return host
 }
 
 func egressSummary(app protocol.App) string {
 	if app.Remote != nil {
 		host := remoteHost(*app.Remote)
-		if !strings.Contains(host, ":") {
-			host += ":443"
+		h, port, err := net.SplitHostPort(host)
+		if err == nil && h != "" && port != "" {
+			return host
 		}
-		return host
+		if err != nil {
+			h = strings.Trim(host, "[]")
+		}
+		if h == "" {
+			return ""
+		}
+		return net.JoinHostPort(h, "443")
 	}
 	if app.Egress == nil {
 		return "any"
