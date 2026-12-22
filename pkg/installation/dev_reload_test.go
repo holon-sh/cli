@@ -114,8 +114,14 @@ func startReloadFixture(t *testing.T, ready bool, files ...map[string]string) *r
 		app := toolArgs(r)["app"].(string)
 		f.mu.Lock()
 		running, runningOK := f.running[app]
+		binding := slices.ContainsFunc(f.served, func(s protocol.App) bool { return s.Name == app && s.Binding })
 		inherited := slices.ContainsFunc(f.served, func(s protocol.App) bool { return s.Name == app && s.Inherited })
 		f.mu.Unlock()
+		if binding {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"error":{"code":"forbidden","message":"`+app+` is a binding provider and admits only the platform controller"}}`)
+			return
+		}
 		if inherited {
 			writeJSON(w, json.RawMessage(servedContract))
 			return
@@ -692,7 +698,12 @@ func TestDevStartupInstallsNothingOnThisMachine(t *testing.T) {
 
 func TestDevPreDeployHookAndBindings(t *testing.T) {
 	files := map[string]string{
-		manifestFileName:            gammaManifest,
+		manifestFileName:            gammaManifest + "- name: db\n  path: ./db\n",
+		"db/server.py":              "import mcp\n",
+		"db/tools.py":               "first",
+		"db/pyproject.toml":         strings.ReplaceAll(alphaProject, "alpha", "db"),
+		"db/uv.lock":                strings.ReplaceAll(alphaLock, "alpha", "db"),
+		"db/server.json":            `{"name":"example.com/db","version":"1.0.0","description":"DB","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"binding":true}}}}`,
 		"alpha/server.py":           "import mcp\n",
 		"alpha/server.json":         `{"name":"example.com/alpha","version":"1.0.0","description":"Alpha","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"bindings":["db"]}}}}`,
 		"alpha/package.json":        `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-ui":"0.0.1"}}`,
@@ -717,11 +728,18 @@ func TestDevPreDeployHookAndBindings(t *testing.T) {
 	withReload(t, true, []map[string]string{files}, func(t *testing.T, f *reloadFixture) {
 		f.mu.Lock()
 		alpha := f.served[slices.IndexFunc(f.served, func(a protocol.App) bool { return a.Name == "alpha" })]
+		db := f.served[slices.IndexFunc(f.served, func(a protocol.App) bool { return a.Name == "db" })]
 		f.mu.Unlock()
-		if !slices.Equal(alpha.Bindings, []string{"db"}) {
-			t.Fatalf("session alpha bindings = %v, want [db]", alpha.Bindings)
+		if !slices.Equal(alpha.Bindings, []string{"db"}) || !db.Binding {
+			t.Fatalf("session alpha bindings = %v, db binding = %t", alpha.Bindings, db.Binding)
+		}
+		if strings.Contains(f.stderr.String(), "MCP types") || strings.Contains(f.stderr.String(), "forbidden") {
+			t.Fatalf("binding provider failed contract generation: stderr=%q", f.stderr.String())
 		}
 		startup := f.reloadRequests()
+		if !slices.ContainsFunc(startup, func(r sentSource) bool { return r.App == "db" }) {
+			t.Fatalf("binding provider db was not uploaded: reloads=%+v", startup)
+		}
 		if got := prepares(t, startup, "alpha"); !reflect.DeepEqual(got, [][][]string{{alphaHook}, {{"npm", "run", "build"}}}) {
 			t.Fatalf("alpha startup prepares = %+v", got)
 		}
@@ -735,6 +753,10 @@ func TestDevPreDeployHookAndBindings(t *testing.T) {
 		}
 		if got := prepares(t, after, "gamma"); !reflect.DeepEqual(got, [][][]string{{gammaHook}}) {
 			t.Fatalf("gamma peer-reload prepares = %+v", got)
+		}
+		f.save(map[string]string{"db/tools.py": "second"}, "db ready")
+		if strings.Contains(f.stderr.String(), "MCP types") || strings.Contains(f.stderr.String(), "forbidden") {
+			t.Fatalf("binding provider reload failed contract generation: stderr=%q", f.stderr.String())
 		}
 	})
 }
