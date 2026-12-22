@@ -11,6 +11,7 @@ import (
 	"maps"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -470,7 +471,7 @@ func newInit() *cobra.Command {
 	var language, name string
 	cmd := &cobra.Command{
 		Use: "init [DIR]", Short: "Create an app: an MCP server and the view it serves",
-		Long:    "Create an app in DIR, or the working directory: an MCP server in Go, Python or TypeScript, and a\nview it serves as an MCP App and as a page. The app is named after DIR.\n\nIn an empty or absent DIR, holon init writes a new project.\n\nholon init installs the dependencies, generates the clients, and adds the app to the working\ndirectory's holon.yaml when DIR is inside it, or else to DIR's.",
+		Long:    "Create an app in DIR, or the working directory: an MCP server in Go, Python or TypeScript, and a\nview it serves as an MCP App and as a page. The app is named after DIR.\n\nIn an empty or absent DIR, holon init writes a new project.\n\nholon init installs the dependencies and generates the clients. For Python and TypeScript apps, it\nadds the app to the working directory's holon.yaml when DIR is inside it, or else to DIR's. Go apps\ninclude a Dockerfile and ship as image: entries in holon.yaml.",
 		Example: "  # A Go app in ./orders\n  holon init orders --lang go\n\n  # A Python app in ./orders\n  holon init orders --lang py\n\n  # A TypeScript app in the working directory, with its MCP server name\n  holon init --lang ts --name io.github.acme/orders\n\n  # Add an app to the Python project in the working directory\n  holon init",
 		Args:    cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -550,7 +551,10 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 	if relative, file := scaffold.Relative(dir), ProjectFile("."); relative != dir && file != "" {
 		manifestPath, appPath = file, filepath.ToSlash(relative)
 	}
-	data, err := addApp(manifestPath, app, appPath)
+	var manifestData []byte
+	if language != typegen.TargetGo {
+		manifestData, err = addApp(manifestPath, app, appPath)
+	}
 	var created, changed, notes []string
 	if err == nil {
 		created, changed, notes, err = project.Write()
@@ -563,10 +567,12 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 	if len(changed) > 0 {
 		fmt.Fprintf(stderr, "%s: updated %s\n", app, strings.Join(changed, ", "))
 	}
-	if err := os.WriteFile(manifestPath, data, 0o644); err != nil {
-		return err
+	if manifestData != nil {
+		if err := os.WriteFile(manifestPath, manifestData, 0o644); err != nil {
+			return err
+		}
+		fmt.Fprintf(stderr, "%s: added to %s\n", app, scaffold.Relative(manifestPath))
 	}
-	fmt.Fprintf(stderr, "%s: added to %s\n", app, scaffold.Relative(manifestPath))
 	steps, err := func() ([][]string, error) {
 		var commands [][]string
 		switch language {
@@ -604,6 +610,25 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 	}
 	out := cmd.OutOrStdout()
 	fmt.Fprintln(out, "Next:")
+	if language == typegen.TargetGo {
+		if appPath == "." {
+			if dirArg != "." {
+				fmt.Fprintf(out, "  cd %s\n", dirArg)
+			}
+			fmt.Fprintf(out, "  docker build -t <registry>/%s .\n", app)
+			fmt.Fprintf(out, "  docker push <registry>/%s\n", app)
+			fmt.Fprintf(out, "  # Add the pushed image digest to %s:\n", filepath.Base(manifestPath))
+			fmt.Fprintf(out, "  #   apps:\n  #     - name: %s\n  #       image: <registry>/%s@sha256:<digest>\n  #       descriptor: server.json\n", app, app)
+			fmt.Fprintln(out, "  holon dev")
+		} else {
+			fmt.Fprintf(out, "  docker build -t <registry>/%s %s\n", app, appPath)
+			fmt.Fprintf(out, "  docker push <registry>/%s\n", app)
+			fmt.Fprintf(out, "  # Add the pushed image digest to %s:\n", scaffold.Relative(manifestPath))
+			fmt.Fprintf(out, "  #   - name: %s\n  #     image: <registry>/%s@sha256:<digest>\n  #     descriptor: %s\n", app, app, path.Join(appPath, "server.json"))
+			fmt.Fprintf(out, "  holon dev %s\n", app)
+		}
+		return nil
+	}
 	if appPath == "." {
 		if dirArg != "." {
 			fmt.Fprintf(out, "  cd %s\n", dirArg)
