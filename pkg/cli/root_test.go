@@ -100,8 +100,9 @@ func TestSourceFlagWithProjectFile(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(shop, "generated", "holon-sh", "tools", "orders", "index.mjs")); err != nil {
 		t.Fatalf("orders client not generated: %v", err)
 	}
+	docsImage := "ghcr.io/example/docs@sha256:" + strings.Repeat("a", 64)
 	testfiles.Write(t, shop, map[string]string{
-		"holon.yaml": "apps:\n- {name: shop, path: \".\"}\n- {name: docs, url: \"https://docs.example/mcp\"}\n",
+		"holon.yaml": "apps:\n- {name: shop, path: \".\"}\n- {name: docs, image: " + docsImage + "}\n",
 	})
 	run(t, false, "types", "generate", "-s", "../orders")
 
@@ -110,7 +111,7 @@ func TestSourceFlagWithProjectFile(t *testing.T) {
 	}{
 		{"multi-app with dot", shop, "apps:\n- {name: shop, path: \".\"}\n- {name: orders, path: ../orders}\n"},
 		{"app in subdirectory", root, "apps:\n- {name: shop, path: shop}\n"},
-		{"no path apps", shop, "apps:\n- {name: docs, url: \"https://docs.example/mcp\"}\n"},
+		{"no path apps", shop, "apps:\n- {name: docs, image: " + docsImage + "}\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testfiles.Write(t, tc.dir, map[string]string{"holon.yaml": tc.manifest})
@@ -380,4 +381,46 @@ func TestCheckRejectsMissingMcpServerPackage(t *testing.T) {
 		"packages/api/server.ts": "export { default } from \"@acme/mcp-handler\";\n",
 	})
 	run(t, false, "check", apiDir)
+}
+
+func TestCheckValidatesManifest(t *testing.T) {
+	validDigest := "ghcr.io/example/orders@sha256:" + strings.Repeat("a", 64)
+	for _, tc := range []struct {
+		name, file, manifest, wantErr string
+		flagFile                      bool
+	}{
+		{"obsolete app access field", "holon.yaml", "apps:\n- name: orders\n  path: orders\n  access: public\n", "unknown object member", false},
+		{"obsolete root field", "holon.yml", "access: public\napps:\n- name: orders\n  path: orders\n", "unknown object member", false},
+		{"unpinned image", "holon.yaml", "apps:\n- name: orders\n  image: ghcr.io/example/orders:latest\n", "sha256 digest", false},
+		{"descriptor without image", "holon.yaml", "apps:\n- name: orders\n  path: orders\n  descriptor: orders/server.json\n", ".descriptor requires image", false},
+		{"both path and image", "holon.yaml", "apps:\n- name: orders\n  path: orders\n  image: " + validDigest + "\n", "exactly one of path or image", false},
+		{"invalid origin", "holon.yaml", "origin: http://bad/path\napps:\n- name: orders\n  path: orders\n", "origin", false},
+		{"duplicate app names", "holon.yaml", "apps:\n- name: orders\n  path: orders\n- name: orders\n  path: orders\n", "duplicates", false},
+		{"invalid mount", "holon.yaml", "apps:\n- name: orders\n  path: orders\n  mount: bad\n", "mount", false},
+		{"custom -f invalid manifest", "custom.yaml", "apps:\n- name: orders\n  path: orders\n  access: public\n", "unknown object member", true},
+		{"custom -f valid path manifest", "custom.yaml", "apps:\n- name: orders\n  path: orders\n", "", true},
+		{"valid image-only manifest", "holon.yaml", "apps:\n- name: orders\n  image: " + validDigest + "\n  descriptor: orders/server.json\n", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			testfiles.Write(t, root, map[string]string{
+				tc.file:              tc.manifest,
+				"orders/server.py":   pythonServer,
+				"orders/server.json": ordersDescriptor,
+			})
+			args := []string{"check", root}
+			if tc.flagFile {
+				args = []string{"check", "-f", filepath.Join(root, tc.file)}
+			}
+			_, err := runCLI(t, tc.wantErr != "", args...)
+			if tc.wantErr != "" && !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("check err = %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+	root := t.TempDir()
+	testfiles.Write(t, root, map[string]string{"holon.yaml": "apps:\n- name: orders\n  path: orders\n"})
+	if _, err := runCLI(t, true, "check", "-f", filepath.Join(root, "holon.yaml"), root); !strings.Contains(err.Error(), "cannot be combined") {
+		t.Fatalf("check -f with DIR err = %v", err)
+	}
 }

@@ -24,7 +24,6 @@ import (
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
-	"go.yaml.in/yaml/v4"
 	"golang.org/x/sync/errgroup"
 	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/content"
@@ -35,11 +34,11 @@ import (
 	"oras.land/oras-go/v2/registry/remote/retry"
 
 	"github.com/holon-sh/cli/internal/clientutil"
+	"github.com/holon-sh/cli/internal/manifest"
 	"github.com/holon-sh/cli/pkg/appartifact"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/cli/pkg/recipe"
-	"github.com/holon-sh/cli/pkg/scaffold"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/hookartifact"
@@ -106,61 +105,15 @@ func poll(ctx context.Context, interval time.Duration, fn func(context.Context) 
 }
 
 func parseManifest(data []byte, file string) (manifestSpec, error) {
-	sourceName := scaffold.Relative(file)
-	var raw any
-	var doc []byte
-	p := manifestSpec{file: file}
-	err := yaml.Unmarshal(data, &raw)
-	if err == nil {
-		doc, err = json.Marshal(raw)
-	}
-	if err == nil {
-		err = protocol.DecodeJSONNonNull(doc, &p)
-	}
+	parsed, err := manifest.Parse(data, file)
 	if err != nil {
-		return manifestSpec{}, fmt.Errorf("%s: %w", sourceName, err)
+		return manifestSpec{}, err
 	}
-	var errs []string
-	if _, err := canonicalOrigin(p.Origin); p.Origin != "" && err != nil {
-		errs = append(errs, sourceName+": "+err.Error())
+	apps := make([]manifestApp, len(parsed.Apps))
+	for i, a := range parsed.Apps {
+		apps[i] = manifestApp{Mount: a.Mount, Name: a.Name, Image: a.Image, Descriptor: a.Descriptor, Path: a.Path}
 	}
-	if len(p.Apps) == 0 {
-		errs = append(errs, sourceName+": apps must contain at least one entry")
-	}
-	names := map[string]bool{}
-	for i := range p.Apps {
-		label, a := fmt.Sprintf("%s: apps.%d", sourceName, i), &p.Apps[i]
-		for _, check := range []struct {
-			bad bool
-			msg string
-		}{
-			{a.Descriptor != "" && a.Image == "", ".descriptor requires image"},
-			{(a.Path == "") == (a.Image == ""), ": declare exactly one of path or image"},
-			{a.Image != "" && !protocol.IsValidDigestImage(a.Image), ".image must use an explicit registry and sha256 digest"},
-			{!protocol.ValidAppName(a.Name), ".name must be a non-reserved DNS label of at most 49 characters"},
-			{a.Name != "" && names[a.Name], fmt.Sprintf(".name duplicates '%s'", a.Name)},
-		} {
-			if check.bad {
-				errs = append(errs, label+check.msg)
-			}
-		}
-		names[a.Name] = true
-		for _, f := range []struct {
-			v   *string
-			msg string
-		}{{&a.Path, "path must be a relative directory"}, {&a.Descriptor, "descriptor must be a relative path"}} {
-			if filepath.IsAbs(*f.v) {
-				errs = append(errs, label+"."+f.msg)
-			} else if *f.v != "" {
-				*f.v = filepath.Join(filepath.Dir(file), *f.v)
-			}
-		}
-	}
-	if len(errs) > 0 {
-		slices.Sort(errs)
-		return manifestSpec{}, errors.New(strings.Join(errs, "\n"))
-	}
-	return p, nil
+	return manifestSpec{Origin: parsed.Origin, Apps: apps, file: file}, nil
 }
 
 func (p *manifestSpec) selectApps(args []string) ([]string, error) {
@@ -455,7 +408,7 @@ func marshalJSONSchema(s *jsonschema.Schema, id, title, desc string) ([]byte, er
 }
 
 func ProjectJSONSchema() ([]byte, error) {
-	s, err := jsonschema.For[manifestSpec](nil)
+	s, err := jsonschema.For[manifest.Spec](nil)
 	if err != nil {
 		return nil, err
 	}
