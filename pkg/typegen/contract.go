@@ -338,129 +338,119 @@ func validateBindingInput(raw json.RawMessage) error {
 	if json.Unmarshal(raw, &root) != nil {
 		return invalid
 	}
-	resolved, err := root.Resolve(nil)
-	if err != nil {
-		return invalid
-	}
-	index := indexSchemas(&root)
+	var index map[string]*jsonschema.Schema
+	var isObject bool
 	required := map[string]bool{}
-	var check func(*jsonschema.Schema, int, bool) bool
-	check = func(s *jsonschema.Schema, depth int, isRoot bool) bool {
-		if s == nil || depth > 8 {
+	paramSchemas := map[string][]*jsonschema.Schema{}
+	var walk func(*jsonschema.Schema, int, func(*jsonschema.Schema, int) bool) bool
+	walk = func(s *jsonschema.Schema, depth int, visit func(*jsonschema.Schema, int) bool) bool {
+		if s == nil || depth > 8 || !visit(s, depth) {
 			return false
 		}
-		wantType := "string"
-		if isRoot {
-			wantType = "object"
+		if s.Ref != "" {
+			if index == nil {
+				index = indexSchemas(&root)
+			}
+			u, err := url.Parse(s.Ref)
+			if err != nil || u.Scheme != "" || u.Host != "" || u.Path != "" || u.RawQuery != "" || !walk(index["#"+u.Fragment], depth+1, visit) {
+				return false
+			}
 		}
-		if s.Type != "" && s.Type != wantType || len(s.Types) > 1 || len(s.Types) == 1 && s.Types[0] != wantType {
-			return false
+		for _, sub := range s.AllOf {
+			if !walk(sub, depth+1, visit) {
+				return false
+			}
 		}
+		return true
+	}
+	clearMeta := func(s *jsonschema.Schema) jsonschema.Schema {
 		rest := *s
-		if depth == 0 {
+		if s == &root {
 			rest.ID = ""
 		}
 		rest.Schema, rest.Ref, rest.Comment, rest.Anchor = "", "", "", ""
 		rest.Defs, rest.Definitions, rest.AllOf = nil, nil, nil
 		rest.Title, rest.Description, rest.Default, rest.Examples = "", "", nil, nil
 		rest.Deprecated, rest.ReadOnly, rest.WriteOnly = false, false, false
-		rest.Type, rest.Types = "", nil
-		if isRoot {
-			if s.MinProperties != nil && *s.MinProperties < 0 {
+		return rest
+	}
+	ok := walk(&root, 0, func(s *jsonschema.Schema, depth int) bool {
+		rest := clearMeta(s)
+		if s.Type != "" || s.Types != nil {
+			if s.Type != "object" && (len(s.Types) != 1 || s.Types[0] != "object") {
 				return false
 			}
-			for _, name := range s.Required {
-				required[name] = true
-			}
-			rest.Properties, rest.Required, rest.MinProperties, rest.MaxProperties = nil, nil, nil, nil
-			if isBoolSchema(s.AdditionalProperties) || s.Properties["app"] != nil && s.Properties["session"] != nil {
-				rest.AdditionalProperties = nil
-			}
-			if isBoolSchema(s.UnevaluatedProperties) || s.Properties["app"] != nil && s.Properties["session"] != nil {
-				rest.UnevaluatedProperties = nil
-			}
-		} else {
-			if s.MinLength != nil && *s.MinLength < 0 {
-				return false
-			}
-			rest.MinLength, rest.MaxLength = nil, nil
-			if s.Pattern == "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" {
-				rest.Pattern = ""
-			}
+			isObject = true
+			rest.Type, rest.Types = "", nil
 		}
-		if !reflect.ValueOf(rest).IsZero() {
-			return false
-		}
-		if s.Ref != "" {
-			u, err := url.Parse(s.Ref)
-			if err != nil || u.Scheme != "" || u.Host != "" || u.Path != "" || !check(index["#"+u.Fragment], depth+1, isRoot) {
-				return false
-			}
-		}
-		for _, sub := range s.AllOf {
-			if !check(sub, depth+1, isRoot) {
-				return false
-			}
-		}
-		if isRoot {
+		if s.Properties != nil {
+			isObject = true
 			for _, name := range []string{"app", "session"} {
-				if p, ok := s.Properties[name]; ok && !check(p, 0, false) {
-					return false
+				if p, exists := s.Properties[name]; exists {
+					paramSchemas[name] = append(paramSchemas[name], p)
 				}
 			}
+			rest.Properties = nil
 		}
-		return true
-	}
-	if !check(&root, 0, true) || len(required) != 2 || !required["app"] || !required["session"] {
+		for _, name := range s.Required {
+			required[name] = true
+		}
+		hasBoth := s.Properties["app"] != nil && s.Properties["session"] != nil
+		if s.AdditionalProperties != nil && !reflect.ValueOf(*s.AdditionalProperties).IsZero() && !hasBoth ||
+			s.UnevaluatedProperties != nil && !reflect.ValueOf(*s.UnevaluatedProperties).IsZero() && depth > 0 && !hasBoth ||
+			s.MinProperties != nil && (*s.MinProperties < 0 || *s.MinProperties > 2) ||
+			s.MaxProperties != nil && *s.MaxProperties < 2 {
+			return false
+		}
+		rest.Required, rest.AdditionalProperties, rest.UnevaluatedProperties, rest.MinProperties, rest.MaxProperties = nil, nil, nil, nil, nil
+		return reflect.ValueOf(rest).IsZero()
+	})
+	if !ok || !isObject || len(required) != 2 || !required["app"] || !required["session"] {
 		return invalid
 	}
-	for _, valid := range []any{
-		map[string]any{"app": "a", "session": "a"},
-		map[string]any{"app": "a-1", "session": "s-2"},
-		map[string]any{"app": strings.Repeat("a", 49), "session": strings.Repeat("a", 63)},
-	} {
-		if resolved.Validate(valid) != nil {
-			return invalid
+	for _, param := range []struct {
+		name      string
+		minMaxLen int
+	}{{"app", 49}, {"session", 63}} {
+		var isString bool
+		for _, node := range paramSchemas[param.name] {
+			if !walk(node, 0, func(s *jsonschema.Schema, _ int) bool {
+				rest := clearMeta(s)
+				if s.Type != "" || s.Types != nil {
+					if s.Type != "string" && (len(s.Types) != 1 || s.Types[0] != "string") {
+						return false
+					}
+					isString = true
+					rest.Type, rest.Types = "", nil
+				}
+				if s.MinLength != nil && (*s.MinLength < 0 || *s.MinLength > 1) ||
+					s.MaxLength != nil && *s.MaxLength < param.minMaxLen ||
+					s.Pattern != "" && s.Pattern != "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" {
+					return false
+				}
+				rest.MinLength, rest.MaxLength, rest.Pattern = nil, nil, ""
+				return reflect.ValueOf(rest).IsZero()
+			}) {
+				return fmt.Errorf("must declare required string parameter %q", param.name)
+			}
 		}
-	}
-	for _, bad := range []any{
-		map[string]any{"app": "a"},
-		map[string]any{"session": "a"},
-		map[string]any{"app": 1, "session": "a"},
-		map[string]any{"app": "a", "session": 1},
-	} {
-		if resolved.Validate(bad) == nil {
-			return invalid
+		if !isString {
+			return fmt.Errorf("must declare required string parameter %q", param.name)
 		}
 	}
 	return nil
 }
 
-func isBoolSchema(s *jsonschema.Schema) bool {
-	if s == nil || reflect.ValueOf(*s).IsZero() {
-		return true
-	}
-	if s.Not == nil || !reflect.ValueOf(*s.Not).IsZero() {
-		return false
-	}
-	rest := *s
-	rest.Not = nil
-	return reflect.ValueOf(rest).IsZero()
-}
-
 func indexSchemas(root *jsonschema.Schema) map[string]*jsonschema.Schema {
 	esc := strings.NewReplacer("~", "~0", "/", "~1")
 	index := map[string]*jsonschema.Schema{}
-	var visit func(*jsonschema.Schema, string, bool)
-	visit = func(s *jsonschema.Schema, ptr string, inRoot bool) {
-		if s == nil {
+	var visit func(*jsonschema.Schema, string)
+	visit = func(s *jsonschema.Schema, ptr string) {
+		if s == nil || s != root && s.ID != "" {
 			return
 		}
-		if s != root && s.ID != "" {
-			inRoot = false
-		}
 		index[ptr] = s
-		if s.Anchor != "" && inRoot {
+		if s.Anchor != "" {
 			index["#"+s.Anchor] = s
 		}
 		prefix := ptr + "/"
@@ -483,18 +473,18 @@ func indexSchemas(root *jsonschema.Schema) map[string]*jsonschema.Schema {
 			}
 			switch v := rv.Field(i).Interface().(type) {
 			case *jsonschema.Schema:
-				visit(v, prefix+name, inRoot)
+				visit(v, prefix+name)
 			case []*jsonschema.Schema:
 				for j, sub := range v {
-					visit(sub, prefix+name+"/"+strconv.Itoa(j), inRoot)
+					visit(sub, prefix+name+"/"+strconv.Itoa(j))
 				}
 			case map[string]*jsonschema.Schema:
 				for k, sub := range v {
-					visit(sub, prefix+name+"/"+esc.Replace(k), inRoot)
+					visit(sub, prefix+name+"/"+esc.Replace(k))
 				}
 			}
 		}
 	}
-	visit(root, "#", true)
+	visit(root, "#")
 	return index
 }
