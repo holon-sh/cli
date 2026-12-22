@@ -491,7 +491,7 @@ func (d *devLoop) generate(ctx context.Context) error {
 			if failed[app.Name] {
 				continue
 			}
-			if sent, running := d.sent[app.Name]; running {
+			if sent, running := d.sent[app.Name]; running && !app.resolved.Binding {
 				if answer, err := d.manager.appContract(ctx, d.session.Name, app.Name); err == nil {
 					served[app.Name] = answer
 				} else if sent != "" {
