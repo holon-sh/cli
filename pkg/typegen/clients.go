@@ -249,15 +249,14 @@ apps = create_apps = Apps = Inputs = Outputs = InputTypes = OutputTypes = _Unlis
 `
 )
 
-type pythonEntry struct{ Package, Alias, Class, Events string }
+type pythonEntry struct{ Package, Alias, Class string }
 
 var pythonIndex = parseTemplate(`from collections.abc import Mapping as _Mapping
 from typing import TypeAlias as _TypeAlias
 
 from holon.client import App as _App
 from holon.client import Binding as _Binding
-{{if .Eventless}}from holon.client import NoEvents as _NoEvents
-{{end}}{{if .Own.Class}}from holon.client import Own as _Own
+{{if .Own.Class}}from holon.client import Own as _Own
 {{end}}
 {{range .Packages}}from . import {{.}} as _{{.}}
 {{end}}{{if and .Own.Alias (not .Own.Class)}}
@@ -267,7 +266,7 @@ from holon.client import Binding as _Binding
 class _Apps:
     def __init__(self, bindings: _Mapping[str, _Binding] | None = None) -> None:
 {{with .Apps}}        identity = {{literal $.Identity}}
-{{range .}}        self.{{.Package}} = _App(identity, {{literal .Alias}}, _{{.Package}}.{{.Class}}, {{.Events}}, bindings)
+{{range .}}        self.{{.Package}} = _App(identity, {{literal .Alias}}, _{{.Package}}.{{.Class}}, bindings)
 {{end}}{{end}}{{if .Own.Class}}        self.{{.Own.Package}} = _Own({{literal .Own.Alias}}, _{{.Own.Package}}.{{.Own.Class}})
 {{else if .Own.Alias}}        self.{{.Own.Package}} = _Unlisted()
 {{else if not .Apps}}        pass
@@ -281,7 +280,7 @@ def create_apps(bindings: _Mapping[str, _Binding]) -> _Apps:
 
 
 class Apps:
-{{range .Apps}}    {{.Package}}: _TypeAlias = _App[_{{.Package}}.{{.Class}}, {{.Events}}]
+{{range .Apps}}    {{.Package}}: _TypeAlias = _App[_{{.Package}}.{{.Class}}]
 {{else}}    pass
 {{end}}{{range $types := .Types}}
 
@@ -302,7 +301,6 @@ func pythonSlot(identity Identity, own string, unread bool, contracts map[string
 		Identity        Identity
 		Apps            []pythonEntry
 		Own             pythonEntry
-		Eventless       bool
 		Packages, Types []string
 	}{Identity: identity, Types: []string{"Inputs", "Outputs", "InputTypes", "OutputTypes"}}
 	for _, alias := range slices.Sorted(maps.Keys(contracts)) {
@@ -310,7 +308,7 @@ func pythonSlot(identity Identity, own string, unread bool, contracts map[string
 		if slices.Contains(pythonKeywords, pkg) {
 			pkg += "_"
 		}
-		entry, contract := pythonEntry{Package: pkg, Alias: alias, Events: "_NoEvents"}, contracts[alias]
+		entry, contract := pythonEntry{Package: pkg, Alias: alias}, contracts[alias]
 		if alias == own && unread {
 			index.Own = entry
 			continue
@@ -322,16 +320,6 @@ func pythonSlot(identity Identity, own string, unread bool, contracts map[string
 		if alias == own {
 			index.Own = entry
 			continue
-		}
-		if events := contract.lists()[eventKind]; len(events) != 0 {
-			dir := entry.Package + "_events"
-			class, err := addClass(dir, alias+"-events", "the events of alias "+alias, events)
-			if err != nil {
-				return nil, err
-			}
-			entry.Events = "_" + dir + "." + class
-		} else {
-			index.Eventless = true
 		}
 		index.Apps = append(index.Apps, entry)
 	}

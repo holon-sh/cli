@@ -337,9 +337,6 @@ async def get_order(id: str) -> str:
 	put(t, app, "main.py", `import asyncio, os
 from holon.apps import Apps, Inputs, InputTypes, Outputs, OutputTypes, apps, create_apps
 TYPES = (InputTypes.orders, OutputTypes.orders, Inputs.pet_shop.getPet, apps.class_.Tools.lookup)
-async def paid() -> None:
-    async for occurrence in apps.orders.ext.events.subscribe(apps.orders.Events.order_paid)(id="1"):
-        print(occurrence.data["caller"])
 async def ask(orders: Apps.orders) -> Outputs.orders.get_order:
     return await orders.tools.get_order(id="1")
 async def main() -> None:
@@ -352,14 +349,16 @@ asyncio.run(main())
 	for range 2 {
 		generateShop(t, app, "till", "shop", orders, Source{Alias: "class", Server: must(NewDocument(ordersMetadata()))(t)})
 	}
+	if _, err := os.Stat(filepath.Join(app, "holon", "apps", "orders_events")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected Python events package: %v", err)
+	}
 	put(t, app, "mypy.py", "raise RuntimeError('local mypy executed')\n")
 	accepts(t, app)
 	ok(t, os.Remove(filepath.Join(app, "mypy.py")))
 	runs(t, app, orders, "example.com/shop@1.2.0 example.com/shop@1.2.0 {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}}", filepath.Join(app, ".venv", "bin", "python"), "main.py")
 	rejectsEachLine(t, app, "wrong.py", "from holon.apps import Apps, Inputs, apps, create_apps\nasync def wrong() -> None:\n",
 		`    await apps.orders.tools.get_order(order="1")`, `    (await apps.orders.tools.get_order(id="1"))["total"]`,
-		`    apps.orders.ext.events.subscribe(apps.orders.Events.order_paid)(order="1")`, `    (await apps.pet_shop.tools.getPet(id="1"))["nmae"]`,
-		`    apps.pet_shop.ext.events.subscribe(apps.orders.Events.order_paid)`, `    pets: Apps.pet_shop = apps.orders`,
+		`    (await apps.pet_shop.tools.getPet(id="1"))["nmae"]`, `    pets: Apps.pet_shop = apps.orders`,
 		`    apps.shop.tools`, `    apps.shop.prepare(apps.shop.Tools.get_order, order="1")`,
 		`    apps.shop.prepare(apps.orders.Tools.get_order, id="1")`, `    order: Inputs.orders.get_order = {"order": "1"}`,
 	)
