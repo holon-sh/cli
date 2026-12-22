@@ -464,16 +464,32 @@ func indexSchemas(root *jsonschema.Schema) map[string]*jsonschema.Schema {
 		if ptr == "#" {
 			prefix = "#/"
 		}
-		for _, group := range []struct {
-			name string
-			m    map[string]*jsonschema.Schema
-		}{{"$defs", s.Defs}, {"definitions", s.Definitions}, {"properties", s.Properties}} {
-			for k, v := range group.m {
-				visit(v, prefix+group.name+"/"+esc.Replace(k))
+		rv := reflect.ValueOf(s).Elem()
+		rt := rv.Type()
+		for i := range rv.NumField() {
+			f := rt.Field(i)
+			name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+			switch f.Name {
+			case "Items", "ItemsArray":
+				name = "items"
+			case "DependencySchemas":
+				name = "dependencies"
 			}
-		}
-		for i, v := range s.AllOf {
-			visit(v, prefix+"allOf/"+strconv.Itoa(i))
+			if name == "" || name == "-" {
+				continue
+			}
+			switch v := rv.Field(i).Interface().(type) {
+			case *jsonschema.Schema:
+				visit(v, prefix+name)
+			case []*jsonschema.Schema:
+				for j, sub := range v {
+					visit(sub, prefix+name+"/"+strconv.Itoa(j))
+				}
+			case map[string]*jsonschema.Schema:
+				for k, sub := range v {
+					visit(sub, prefix+name+"/"+esc.Replace(k))
+				}
+			}
 		}
 	}
 	visit(root, "#")
