@@ -11,13 +11,10 @@ import (
 	"io"
 	"maps"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
-	"path"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +33,8 @@ const (
 	workflowPoll    = time.Second
 	renewalInterval = time.Minute
 	sessionWait     = 30 * time.Second
+	logPoll         = time.Second
+	logOverlap      = 10 * time.Second
 	deployingApps   = "Deploying apps"
 	progressItemsID = "holon/items"
 )
@@ -91,6 +90,7 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 	if err != nil {
 		return err
 	}
+	defer manager.Close()
 	options := config.buildOptions(manager, protocol.DevHost)
 	recordPath := manager.sessionRecordPath(config.manifest, apps)
 	var session, stored protocol.SessionResponse
@@ -259,6 +259,7 @@ func runDeploy(ctx context.Context, selection []string, stdout io.Writer, config
 	if err != nil {
 		return err
 	}
+	defer manager.Close()
 	current, err := manager.Session(ctx, protocol.ProductionName)
 	if err != nil && HTTPStatus(err) != http.StatusNotFound {
 		return err
@@ -401,84 +402,65 @@ func (m *Client) pages(ctx context.Context, session protocol.SessionResponse) ([
 }
 
 func (m *Client) StreamLogs(ctx context.Context, input protocol.SessionLogsRequest, stdout io.Writer) error {
-	records := &resumingWriter{out: stdout}
-	query := url.Values{"follow": {"true"}}
-	for key, value := range map[string]string{
-		"app": input.App, "since": input.Since, "traceId": input.TraceID, "text": input.Text,
-		"operation": input.Operation, "hook": input.Hook, "event": input.Event, "tool": input.Tool, "status": input.Status,
-	} {
-		if value != "" {
-			query.Set(key, value)
-		}
-	}
-	if input.Attempt != nil {
-		query.Set("attempt", strconv.FormatInt(*input.Attempt, 10))
-	}
-	for delay := time.Second; ; delay = min(2*delay, 30*time.Second) {
-		received := records.last
+	request := struct {
+		protocol.SessionLogsRequest
+		Limit int `json:"limit"`
+	}{input, 1000}
+	var newest time.Time
+	printed := map[string]time.Time{}
+	for delay := logPoll; ; {
+		var logs protocol.SessionLogs
 		token, err := m.bearerToken(ctx, "")
 		if err == nil {
-			logPath := (&url.URL{Path: path.Join(protocol.APIPathSessions, input.Session, "logs"), RawQuery: query.Encode()}).String()
-			err = m.streamText(ctx, apiStreamRequest{Host: ControlPlane(input.Session), Path: logPath, Token: token}, records)
+			err = m.callTool(ctx, token, ControlPlane(input.Session), protocol.ToolGetLogs, request, &logs)
 		} else if !errors.Is(err, errRefreshFailed) {
 			return err
 		}
-		status := HTTPStatus(err)
-		if records.err != nil || status != 0 && status < http.StatusInternalServerError || errors.Is(err, errMalformedResponse) || errors.Is(err, errResponseTooLarge) {
+		if status := HTTPStatus(err); status != 0 && status < http.StatusInternalServerError || errors.Is(err, errMalformedResponse) || errors.Is(err, errResponseTooLarge) {
 			return err
 		}
-		if !records.last.Equal(received) {
-			delay = time.Second
-			query.Set("since", records.last.Format(time.RFC3339Nano))
+		delay = min(2*delay, 30*time.Second)
+		if err == nil {
+			at, err := writeLogs(stdout, logs.Records, printed)
+			if err != nil {
+				return err
+			}
+			if delay = logPoll; at.After(newest) {
+				newest = at
+				request.Since = newest.Add(-logOverlap).Format(time.RFC3339Nano)
+				maps.DeleteFunc(printed, func(_ string, at time.Time) bool { return at.Before(newest.Add(-logOverlap)) })
+			}
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(delay):
 		}
-		records.partial = records.partial[:0]
 	}
 }
 
-type resumingWriter struct {
-	out     io.Writer
-	last    time.Time
-	drop    bool
-	partial []byte
-	err     error
-}
-
-func logTime(at time.Time) string { return at.Local().Format(time.TimeOnly) }
-
-func (w *resumingWriter) Write(p []byte) (int, error) {
-	var kept []byte
-	for line := range bytes.Lines(p) {
-		if line[len(line)-1] != '\n' {
-			w.partial = append(w.partial, line...)
-			break
+func writeLogs(out io.Writer, records []protocol.LogRecord, printed map[string]time.Time) (time.Time, error) {
+	var newest time.Time
+	var lines strings.Builder
+	for _, r := range records {
+		key := r.Line()
+		if _, repeated := printed[key]; repeated {
+			continue
 		}
-		if len(w.partial) > 0 {
-			line = append(w.partial, line...)
-			w.partial = line[:0]
+		at, err := time.Parse(time.RFC3339Nano, r.Time)
+		if err == nil {
+			r.Time = at.Local().Format(time.TimeOnly)
 		}
-		token, _, _ := bytes.Cut(bytes.TrimSpace(line), []byte(" "))
-		if at, err := time.Parse(time.RFC3339Nano, string(token)); err == nil {
-			w.drop = !at.After(w.last)
-			if !w.drop {
-				w.last = at
-				line = bytes.Replace(line, token, []byte(logTime(at)), 1)
-			}
+		if printed[key] = at; at.After(newest) {
+			newest = at
 		}
-		if !w.drop {
-			kept = append(kept, line...)
-		}
+		lines.WriteString(r.Line())
 	}
-	if len(kept) > 0 {
-		if _, w.err = w.out.Write(kept); w.err != nil {
-			return 0, w.err
-		}
+	if lines.Len() == 0 {
+		return newest, nil
 	}
-	return len(p), nil
+	_, err := io.WriteString(out, lines.String())
+	return newest, err
 }
 
 func replaceExecution(ctx context.Context, manager *Client, name string,

@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -323,11 +322,9 @@ func TestRunDeployLifecycle(t *testing.T) {
 
 func TestStreamLogsResumesAfterOutages(t *testing.T) {
 	t.Parallel()
-	const (
-		first  = "2026-11-07T10:00:00.1Z INFO alpha started \t\n"
-		second = "2026-11-07T10:00:00.2Z INFO alpha multi-line\n  continued\n"
-		third  = "2026-11-07T10:00:00.3Z INFO alpha resumed\n"
-	)
+	record := func(at, body string) map[string]string {
+		return map[string]string{"time": "2026-11-07T10:00:00." + at + "Z", "severity": "INFO", "app": "alpha", "body": body}
+	}
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		var loggedIn bool
@@ -345,19 +342,20 @@ func TestStreamLogsResumesAfterOutages(t *testing.T) {
 			}
 			writeJSON(w, map[string]any{"token_type": "Bearer", "access_token": "access", "expires_in": 3600})
 		}
-		h.mux.HandleFunc("GET /sessions/alpha/logs", func(w http.ResponseWriter, r *http.Request) {
-			since = append(since, r.URL.Query().Get("since"))
-			w.Header().Set(protocol.HeaderContentType, protocol.MIMETextPlain)
-			body := first + second
+		h.control.on(func(w http.ResponseWriter, r *http.Request) {
+			at, _ := toolArgs(r)["since"].(string)
+			since = append(since, at)
+			records := []map[string]string{record("1", "started"), record("2", "multi-line\n  continued")}
 			if len(since) > 1 {
-				body += third
+				records = append(records, record("3", "resumed"))
 			}
-			_, _ = io.WriteString(w, body)
-		})
+			writeJSON(w, map[string]any{"records": records})
+		}, protocol.ToolGetLogs)
 		h.startSynced(t)
 		loggedIn = true
 		time.Sleep(time.Hour)
 		client := must(NewClient(t.Context(), h.run.Auth))(t)
+		defer client.Close()
 		output := &observedOutput{onWrite: func(text string) {
 			if strings.Contains(text, "resumed") {
 				cancel()
@@ -367,10 +365,10 @@ func TestStreamLogsResumesAfterOutages(t *testing.T) {
 		if err := client.StreamLogs(ctx, input, output); !errors.Is(err, context.Canceled) {
 			t.Fatalf("stream error = %v", err)
 		}
-		if !slices.Equal(since, []string{"5m", "2026-11-07T10:00:00.2Z"}) {
+		if !slices.Equal(since, []string{"5m", "2026-11-07T09:59:50.2Z"}) {
 			t.Fatalf("resumed with since = %q", since)
 		}
-		if got := output.String(); strings.Count(got, "started \t\n") != 1 || strings.Count(got, "continued") != 1 || !strings.Contains(got, "resumed") {
+		if got := output.String(); strings.Count(got, "started\n") != 1 || strings.Count(got, "continued") != 1 || !strings.Contains(got, "resumed") {
 			t.Fatalf("output = %q", got)
 		}
 	})

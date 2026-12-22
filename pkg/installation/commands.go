@@ -50,6 +50,7 @@ func withClient(cmd *cobra.Command, config *commandConfig, fn func(*Client) erro
 	if err != nil {
 		return err
 	}
+	defer manager.Close()
 	return fn(manager)
 }
 
@@ -236,14 +237,7 @@ func newLogsCommand(config *commandConfig) *cobra.Command {
 			if err := manager.Call(cmd.Context(), ControlPlane(input.Session), protocol.ToolGetLogs, input, &logs); err != nil {
 				return err
 			}
-			var lines strings.Builder
-			for _, r := range logs.Records {
-				if at, err := time.Parse(time.RFC3339Nano, r.Time); err == nil {
-					r.Time = logTime(at)
-				}
-				lines.WriteString(r.Line())
-			}
-			_, err := io.WriteString(cmd.OutOrStdout(), lines.String())
+			_, err := writeLogs(cmd.OutOrStdout(), logs.Records, map[string]time.Time{})
 			return err
 		})
 	})
