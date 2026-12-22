@@ -281,22 +281,39 @@ func TestLocalDependencyDocumentsAreComplete(t *testing.T) {
 func TestCheck(t *testing.T) {
 	const get, run = `{"name":"get","inputSchema":{"type":"object"}}`, `{"name":"run","inputSchema":{"type":"object"}}`
 	for _, tc := range []struct {
-		name    string
-		pages   []string
-		rules   map[string]protocol.AccessRule
-		refused bool
+		name                   string
+		pages                  []string
+		rules                  map[string]protocol.AccessRule
+		descriptor, serverInfo string
+		refused                bool
+		findings               int
 	}{
-		{"rules for listed tools", []string{"[" + get + "]", "[" + run + "]", "null"}, map[string]protocol.AccessRule{"get": {}, "run": {}}, false},
-		{"rule for an unlisted tool", []string{"[" + get + "]"}, map[string]protocol.AccessRule{"remove": {}}, true},
-		{"listed twice", []string{"[" + get + "]", "[" + get + "]"}, nil, true},
+		{"rules for listed tools", []string{"[" + get + "]", "[" + run + "]", "null"}, map[string]protocol.AccessRule{"get": {}, "run": {}}, "", "", false, -1},
+		{"rule for an unlisted tool", []string{"[" + get + "]"}, map[string]protocol.AccessRule{"remove": {}}, "", "", true, -1},
+		{"listed twice", []string{"[" + get + "]", "[" + get + "]"}, nil, "", "", true, -1},
+		{"matching server.json name", nil, nil, "example.com/orders", `{"name":"example.com/orders"}`, false, 0},
+		{"mismatched server.json name", nil, nil, "example.com/orders", `{"name":"orders"}`, false, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var pages []json.RawMessage
-			for _, page := range tc.pages {
-				pages = append(pages, json.RawMessage(`{"tools":`+page+`}`))
+			served := &Served{ServerInfo: json.RawMessage(tc.serverInfo), Capabilities: &mcp.ServerCapabilities{}}
+			if tc.pages != nil {
+				var pages []json.RawMessage
+				for _, page := range tc.pages {
+					pages = append(pages, json.RawMessage(`{"tools":`+page+`}`))
+				}
+				served.Capabilities.Tools = &mcp.ToolCapabilities{}
+				served.Lists = map[string]ServedList{"tools/list": {Pages: pages}}
 			}
-			if _, err := (&Served{Lists: map[string]ServedList{"tools/list": {Pages: pages}}}).Check(tc.rules); (err != nil) != tc.refused {
+			var desc *mcpregistry.Descriptor
+			if tc.descriptor != "" {
+				desc = &mcpregistry.Descriptor{Name: tc.descriptor}
+			}
+			findings, err := served.Check(desc, tc.rules)
+			if (err != nil) != tc.refused {
 				t.Fatalf("Check = %v, want refused %t", err, tc.refused)
+			}
+			if tc.findings >= 0 && len(findings) != tc.findings {
+				t.Fatalf("findings = %+v, want %d", findings, tc.findings)
 			}
 		})
 	}

@@ -665,7 +665,7 @@ func prepareContracts(ctx context.Context, apps []manifestApp, deployed []protoc
 			answer, ok = dev.served[app.Name]
 		}
 		if ok {
-			findings, err := answer.Check(app.resolved.Access.Tools)
+			findings, err := answer.Check(app.resolved.descriptor, app.resolved.Access.Tools)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", app.Name, err)
 			}

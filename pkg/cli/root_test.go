@@ -64,8 +64,8 @@ func TestProjectRunsForEachApp(t *testing.T) {
 	if output := run(t, false, "types", "check"); output != "" {
 		t.Errorf("types check printed %q", output)
 	}
-	if output := run(t, false, "check"); !strings.Contains(output, "orders: ") {
-		t.Errorf("check printed %q, want findings for orders", output)
+	if output := run(t, false, "check"); !strings.Contains(output, "example.com/orders") || !strings.Contains(output, "provider") {
+		t.Errorf("check printed %q, want mismatch between example.com/orders and provider", output)
 	}
 	run(t, true, "types", "generate")
 	release()
