@@ -1,7 +1,7 @@
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { createSandbox, MissingPackage } from "./sandbox.mjs";
+import { checkImports, createSandbox, MissingPackage } from "./sandbox.mjs";
 
 const anything = { "~standard": { version: 1, vendor: "holon", validate: value => ({ value }) } };
 if (!process.permission || process.permission.has("fs.write")) {
@@ -14,6 +14,10 @@ delete globalThis.WebSocket;
 process.env.TZ = "UTC";
 const [rootArg, entry, extensions, clients, ...methods] = process.argv.slice(2);
 const root = resolve(rootArg);
+if (extensions === "--imports") {
+  await new Promise(done => process.stdout.write(JSON.stringify(checkImports(root, entry)), done));
+  process.exit(0);
+}
 const sandbox = createSandbox(root, join(dirname(realpathSync(process.argv[1])), "vendor", "node_modules"), JSON.parse(clients));
 const cause = (error, fallback) => {
   const captured = sandbox.handlerError(), text = captured !== undefined && sandbox.diagnostic(captured);
@@ -42,7 +46,14 @@ try {
         lists[method] = { error: cause(error, `Failed to list ${method}`).text };
       }
     }
-    result = { serverInfo: client.getServerVersion(), capabilities: client.getServerCapabilities() ?? {}, lists };
+    const vendored = sandbox.vendored(), undeclared = sandbox.undeclared();
+    result = {
+      serverInfo: client.getServerVersion(),
+      capabilities: client.getServerCapabilities() ?? {},
+      lists,
+      ...(vendored.length && { vendored }),
+      ...(undeclared.length && { undeclared }),
+    };
   } finally {
     await client.close();
     await handler.close?.();

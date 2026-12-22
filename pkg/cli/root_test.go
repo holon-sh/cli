@@ -258,3 +258,78 @@ func TestBindings(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckRejectsMissingMcpServerPackage(t *testing.T) {
+	nodeModules, err := filepath.Abs("../../tooling/typescript/node_modules")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sdkServer := "import { createMcpHandler, McpServer } from \"@modelcontextprotocol/server\";\nexport default createMcpHandler(() => new McpServer({ name: \"example.com/orders\", version: \"1.0.0\" }));\n"
+	dir := t.TempDir()
+	testfiles.Write(t, dir, map[string]string{
+		".gitignore":   "node_modules\n",
+		"package.json": `{"type":"module"}`,
+		"server.json":  ordersDescriptor,
+		"server.ts":    sdkServer,
+	})
+	run(t, true, "check", dir)
+	if err := os.Symlink(nodeModules, filepath.Join(dir, "node_modules")); err != nil {
+		t.Fatal(err)
+	}
+	run(t, true, "check", dir)
+	testfiles.Write(t, dir, map[string]string{
+		"package.json": `{"type":"module","dependencies":{"@modelcontextprotocol/server":"^2.3.1"}}`,
+	})
+	run(t, false, "check", dir)
+	for _, name := range []string{"server.json", "server.ts"} {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	testfiles.Write(t, dir, map[string]string{
+		"server/server.json": ordersDescriptor,
+		"server/server.ts":   sdkServer,
+	})
+	run(t, false, "check", dir)
+
+	ws := t.TempDir()
+	testfiles.Write(t, ws, map[string]string{
+		"package.json":                          `{"private":true,"workspaces":["packages/*"],"dependencies":{"@modelcontextprotocol/server":"^2.3.1"}}`,
+		"packages/mcp-handler/package.json":     `{"type":"module","exports":{".":"./index.ts"}}`,
+		"packages/mcp-handler/index.ts":         "export { default } from \"./sub/handler.ts\";\n",
+		"packages/mcp-handler/sub/package.json": `{"type":"module"}`,
+		"packages/mcp-handler/sub/handler.ts":   sdkServer,
+		"packages/api/.gitignore":               "node_modules\n",
+		"packages/api/package.json":             `{"type":"module","scripts":{"start":"node server.ts"}}`,
+		"packages/api/server.json":              ordersDescriptor,
+		"packages/api/server.ts":                sdkServer,
+	})
+	if err := os.Symlink(nodeModules, filepath.Join(ws, "node_modules")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "packages", "api", "node_modules", "@acme"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(ws, "packages", "mcp-handler"), filepath.Join(ws, "packages", "api", "node_modules", "@acme", "mcp-handler")); err != nil {
+		t.Fatal(err)
+	}
+	apiDir := filepath.Join(ws, "packages", "api")
+	run(t, true, "check", apiDir)
+	testfiles.Write(t, ws, map[string]string{
+		"packages/api/package.json": `{"type":"module","dependencies":{"@acme/mcp-handler":"*"}}`,
+		"packages/api/server.ts":    "export { default } from \"@acme/mcp-handler\";\n",
+	})
+	run(t, true, "check", apiDir)
+	testfiles.Write(t, ws, map[string]string{
+		"packages/api/server.ts": "export { default } from \"../mcp-handler/sub/handler.ts\";\n",
+	})
+	run(t, true, "check", apiDir)
+	testfiles.Write(t, ws, map[string]string{
+		"packages/mcp-handler/package.json": `{"type":"module","exports":{".":"./index.ts"},"dependencies":{"@modelcontextprotocol/server":"^2.3.1"}}`,
+	})
+	run(t, false, "check", apiDir)
+	testfiles.Write(t, ws, map[string]string{
+		"packages/api/server.ts": "export { default } from \"@acme/mcp-handler\";\n",
+	})
+	run(t, false, "check", apiDir)
+}
