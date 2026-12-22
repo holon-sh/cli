@@ -451,13 +451,16 @@ func isBoolSchema(s *jsonschema.Schema) bool {
 func indexSchemas(root *jsonschema.Schema) map[string]*jsonschema.Schema {
 	esc := strings.NewReplacer("~", "~0", "/", "~1")
 	index := map[string]*jsonschema.Schema{}
-	var visit func(*jsonschema.Schema, string)
-	visit = func(s *jsonschema.Schema, ptr string) {
+	var visit func(*jsonschema.Schema, string, bool)
+	visit = func(s *jsonschema.Schema, ptr string, inRoot bool) {
 		if s == nil {
 			return
 		}
+		if s != root && s.ID != "" {
+			inRoot = false
+		}
 		index[ptr] = s
-		if s.Anchor != "" && (s == root || s.ID == "") {
+		if s.Anchor != "" && inRoot {
 			index["#"+s.Anchor] = s
 		}
 		prefix := ptr + "/"
@@ -480,18 +483,18 @@ func indexSchemas(root *jsonschema.Schema) map[string]*jsonschema.Schema {
 			}
 			switch v := rv.Field(i).Interface().(type) {
 			case *jsonschema.Schema:
-				visit(v, prefix+name)
+				visit(v, prefix+name, inRoot)
 			case []*jsonschema.Schema:
 				for j, sub := range v {
-					visit(sub, prefix+name+"/"+strconv.Itoa(j))
+					visit(sub, prefix+name+"/"+strconv.Itoa(j), inRoot)
 				}
 			case map[string]*jsonschema.Schema:
 				for k, sub := range v {
-					visit(sub, prefix+name+"/"+esc.Replace(k))
+					visit(sub, prefix+name+"/"+esc.Replace(k), inRoot)
 				}
 			}
 		}
 	}
-	visit(root, "#")
+	visit(root, "#", true)
 	return index
 }
