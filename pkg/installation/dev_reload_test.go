@@ -188,11 +188,9 @@ func startReloadFixture(t *testing.T, ready bool, files ...map[string]string) *r
 		}
 		writeJSON(w, session())
 	}, protocol.ToolCreateSession, protocol.ToolGetSession, protocol.ToolRenewSession, protocol.ToolUpdateSession)
-	h.mux.HandleFunc("GET /sessions/gentle-otter-482/logs", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "2026-11-09T10:00:00.1Z  alpha starting up\n")
-		_ = http.NewResponseController(w).Flush()
-		<-r.Context().Done()
-	})
+	h.control.on(func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, map[string]any{"records": []map[string]string{{"time": "2026-11-09T10:00:00.1Z", "app": "alpha", "body": "starting up"}}})
+	}, protocol.ToolGetLogs)
 	h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, r *http.Request) {
 		assertOrigin(t, r, "dev."+h.baseHost)
 		if kind := r.Header.Get(protocol.HeaderContentType); kind != runtimecontract.OverlayMediaType {

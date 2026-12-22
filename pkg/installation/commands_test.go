@@ -99,7 +99,8 @@ func TestLogin(t *testing.T) {
 				if tc.bearer != "" && !tc.down {
 					forApps.Store(true)
 					session := must(protocol.SessionAudience(testOrigin, protocol.ModeDevelopment, "calm-fox-42"))(t)
-					endpoints := []string{"https://example.com/mcp/app", testOrigin + "/mcp/app", session + "/mcp", session + "/mcp"}
+					control := must(protocol.HostOrigin(testOrigin, protocol.DevHost, ""))(t)
+					endpoints := []string{"https://example.com/mcp/app", testOrigin + "/mcp/app", session + "/mcp", session + "/mcp", control + "/mcp"}
 					for i := range 20 {
 						endpoints = append(endpoints, fmt.Sprintf("%s/mcp/app-%d", session, i))
 					}
@@ -395,9 +396,9 @@ func TestAppCommands(t *testing.T) {
 		h.control.onMatch(map[string]string{"session": "production"}, func(w http.ResponseWriter, _ *http.Request) {
 			writeJSON(w, map[string]any{"records": []map[string]string{{"time": "2026-11-09T10:00:00.2Z", "app": "alpha", "body": traceback, "traceId": "aaaa"}}})
 		}, protocol.ToolGetLogs)
-		h.mux.HandleFunc("GET /sessions/s-three/logs", func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = io.WriteString(w, "2026-11-09T10:00:00.1Z  hf s-three\n")
-		})
+		h.control.onMatch(map[string]string{"session": "s-three"}, func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, map[string]any{"records": []map[string]string{{"time": "2026-11-09T10:00:00.1Z", "app": "hf", "body": "s-three"}}})
+		}, protocol.ToolGetLogs)
 		h.startSynced(t)
 		now := time.Now().UTC()
 		sessions[0].ExpiresAt = now.Add(8*time.Minute + 20*time.Second).Format(time.RFC3339)
