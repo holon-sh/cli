@@ -236,6 +236,15 @@ func singleAppAtDir(apps []projectApp, dir string) (string, bool) {
 	return name, found
 }
 
+func isContractOnlyDir(p string) bool {
+	info, err := os.Stat(p)
+	if err != nil || !info.IsDir() || !typegen.IsFile(filepath.Join(p, typegen.ContractFile)) {
+		return false
+	}
+	entry, err := typegen.SourceEntry(p)
+	return err == nil && entry == ""
+}
+
 func consumer(name, dir string, servers []string, resolve, requireRuntime, allowInstalled bool) (typegen.Consumer, error) {
 	name = cmp.Or(name, filepath.Base(dir))
 	c, d, err := appConsumer(name, dir, nil, resolve && len(servers) == 0, allowInstalled)
@@ -253,7 +262,7 @@ func consumer(name, dir string, servers []string, resolve, requireRuntime, allow
 	for _, arg := range servers {
 		source, err := typegen.ParseSource(arg)
 		path, isPath := source.Server.(typegen.Path)
-		own := isPath && clientutil.PathInside(path.Dir, dir)
+		own := isPath && clientutil.PathInside(path.Dir, dir) && !isContractOnlyDir(path.Dir)
 		switch {
 		case err != nil && source.Server == nil:
 			return typegen.Consumer{}, fmt.Errorf("%s: %w", arg, err)
