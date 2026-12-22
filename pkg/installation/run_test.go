@@ -343,11 +343,16 @@ func TestStreamLogsResumesAfterOutages(t *testing.T) {
 			writeJSON(w, map[string]any{"token_type": "Bearer", "access_token": "access", "expires_in": 3600})
 		}
 		h.control.on(func(w http.ResponseWriter, r *http.Request) {
-			at, _ := toolArgs(r)["since"].(string)
-			since = append(since, at)
+			args := toolArgs(r)
+			at, _ := args["since"].(string)
+			before, _ := args["before"].(string)
+			since = append(since, at+"|"+before)
 			records := []map[string]string{record("1", "started"), record("2", "multi-line\n  continued")}
-			if len(since) > 1 {
-				records = append(records, record("3", "resumed"))
+			switch {
+			case before != "":
+				records = []map[string]string{record("2", "multi-line\n  continued"), record("3", "burst")}
+			case len(since) > 1:
+				records = []map[string]string{record("4", "resumed")}
 			}
 			writeJSON(w, map[string]any{"records": records})
 		}, protocol.ToolGetLogs)
@@ -365,10 +370,11 @@ func TestStreamLogsResumesAfterOutages(t *testing.T) {
 		if err := client.StreamLogs(ctx, input, output); !errors.Is(err, context.Canceled) {
 			t.Fatalf("stream error = %v", err)
 		}
-		if !slices.Equal(since, []string{"5m", "2026-11-07T09:59:50.2Z"}) {
+		if !slices.Equal(since, []string{"5m|", "2026-11-07T10:00:00.1Z|", "2026-11-07T10:00:00.1Z|2026-11-07T10:00:00.4Z"}) {
 			t.Fatalf("resumed with since = %q", since)
 		}
-		if got := output.String(); strings.Count(got, "started\n") != 1 || strings.Count(got, "continued") != 1 || !strings.Contains(got, "resumed") {
+		if got := output.String(); strings.Count(got, "started\n") != 1 || strings.Count(got, "continued") != 1 || !strings.HasSuffix(got, "resumed\n") ||
+			strings.Count(got, "burst") != 1 || strings.Index(got, "burst") > strings.Index(got, "resumed") {
 			t.Fatalf("output = %q", got)
 		}
 	})

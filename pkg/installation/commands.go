@@ -237,7 +237,7 @@ func newLogsCommand(config *commandConfig) *cobra.Command {
 			if err := manager.Call(cmd.Context(), ControlPlane(input.Session), protocol.ToolGetLogs, input, &logs); err != nil {
 				return err
 			}
-			_, err := writeLogs(cmd.OutOrStdout(), logs.Records, map[string]time.Time{})
+			_, err := writeLogs(cmd.OutOrStdout(), logs.Records, nil)
 			return err
 		})
 	})

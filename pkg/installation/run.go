@@ -404,15 +404,32 @@ func (m *Client) pages(ctx context.Context, session protocol.SessionResponse) ([
 func (m *Client) StreamLogs(ctx context.Context, input protocol.SessionLogsRequest, stdout io.Writer) error {
 	request := struct {
 		protocol.SessionLogsRequest
-		Limit int `json:"limit"`
-	}{input, 1000}
-	var newest time.Time
+		Before string `json:"before,omitempty"`
+		Limit  int    `json:"limit"`
+	}{SessionLogsRequest: input, Limit: 1000}
+	var floor, newest time.Time
 	printed := map[string]time.Time{}
+	unread := func(token string) ([]protocol.LogRecord, error) {
+		var records []protocol.LogRecord
+		for request.Before = ""; ; request.Before = records[0].Time {
+			var page protocol.SessionLogs
+			if err := m.callTool(ctx, token, ControlPlane(input.Session), protocol.ToolGetLogs, request, &page); err != nil {
+				return nil, err
+			}
+			records = append(page.Records, records...)
+			if newest.IsZero() || len(page.Records) == 0 || slices.ContainsFunc(page.Records, func(r protocol.LogRecord) bool {
+				_, seen := printed[logKey(r)]
+				return seen
+			}) {
+				return records, nil
+			}
+		}
+	}
 	for delay := logPoll; ; {
-		var logs protocol.SessionLogs
+		var records []protocol.LogRecord
 		token, err := m.bearerToken(ctx, "")
 		if err == nil {
-			err = m.callTool(ctx, token, ControlPlane(input.Session), protocol.ToolGetLogs, request, &logs)
+			records, err = unread(token)
 		} else if !errors.Is(err, errRefreshFailed) {
 			return err
 		}
@@ -421,14 +438,21 @@ func (m *Client) StreamLogs(ctx context.Context, input protocol.SessionLogsReque
 		}
 		delay = min(2*delay, 30*time.Second)
 		if err == nil {
-			at, err := writeLogs(stdout, logs.Records, printed)
+			at, err := writeLogs(stdout, records, printed)
 			if err != nil {
 				return err
 			}
+			if floor.IsZero() && len(records) > 0 {
+				floor, _ = time.Parse(time.RFC3339Nano, records[0].Time)
+			}
 			if delay = logPoll; at.After(newest) {
 				newest = at
-				request.Since = newest.Add(-logOverlap).Format(time.RFC3339Nano)
-				maps.DeleteFunc(printed, func(_ string, at time.Time) bool { return at.Before(newest.Add(-logOverlap)) })
+				since := newest.Add(-logOverlap)
+				if since.Before(floor) {
+					since = floor
+				}
+				request.Since = since.Format(time.RFC3339Nano)
+				maps.DeleteFunc(printed, func(_ string, at time.Time) bool { return at.Before(since) })
 			}
 		}
 		select {
@@ -439,11 +463,13 @@ func (m *Client) StreamLogs(ctx context.Context, input protocol.SessionLogsReque
 	}
 }
 
+func logKey(r protocol.LogRecord) string { return r.Line() + fmt.Sprint(r.Attributes) }
+
 func writeLogs(out io.Writer, records []protocol.LogRecord, printed map[string]time.Time) (time.Time, error) {
 	var newest time.Time
 	var lines strings.Builder
 	for _, r := range records {
-		key := r.Line()
+		key := logKey(r)
 		if _, repeated := printed[key]; repeated {
 			continue
 		}
@@ -451,8 +477,11 @@ func writeLogs(out io.Writer, records []protocol.LogRecord, printed map[string]t
 		if err == nil {
 			r.Time = at.Local().Format(time.TimeOnly)
 		}
-		if printed[key] = at; at.After(newest) {
+		if at.After(newest) {
 			newest = at
+		}
+		if printed != nil {
+			printed[key] = at
 		}
 		lines.WriteString(r.Line())
 	}
