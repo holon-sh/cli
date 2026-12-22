@@ -634,6 +634,18 @@ func TestCommittedContractsAndRunners(t *testing.T) {
 	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: orders}}, Options{}); err == nil {
 		t.Fatal("resolved without the package or a committed contract")
 	}
+	pyMissing := t.TempDir()
+	writeProvider(t, pyMissing, "pyorders")
+	missingHolon := Options{Run: fakeRun(map[string]any{"example.com/pyorders": &RunnerError{Status: 3, Stderr: "ModuleNotFoundError: No module named 'holon'\nholon\n"}})}
+	for _, fn := range []func() error{
+		func() error { _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: pyMissing}}, missingHolon); return err },
+		func() error { _, err := Findings(t.Context(), Path{Dir: pyMissing}, missingHolon); return err },
+	} {
+		err := fn()
+		if err == nil || !strings.Contains(err.Error(), "holon-sh") || !strings.Contains(err.Error(), "uv sync") {
+			t.Fatalf("missing holon error = %v, want holon-sh and uv sync guidance", err)
+		}
+	}
 	committedContract(t, orders, ordersMetadata())
 	if doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: orders}}, Options{}); err != nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "lookup" {
 		t.Fatalf("committed contract = %+v, %v", doc, err)
