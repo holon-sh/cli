@@ -190,6 +190,53 @@ await page.close();
 		`export const input: Inputs["orders"]["get_order"] = { order: "1" };`, `export const read: Resources["orders"]["orders://summary"] = { total: 1 };`,
 		`page.tools.get_order({ order: "1" });`, `bind({ billing: { endpoint: "" } });`,
 	)
+	t.Run("cli-only typescript package", func(t *testing.T) {
+		cliOnly := t.TempDir()
+		realTSC := must(filepath.Abs("../../tooling/typescript/node_modules/typescript/bin/tsc"))(t)
+		realTypes := must(filepath.Abs("../../tooling/typescript/node_modules/@types"))(t)
+		put(t, cliOnly, "package.json", `{"name":"app","version":"1.0.0","type":"module"}`)
+		put(t, cliOnly, "node_modules/typescript/package.json", `{"name":"typescript","version":"7.0.2","type":"module","bin":{"tsc":"./bin/tsc"},"exports":{"./package.json":"./package.json",".":"./lib/version.cjs"}}`)
+		put(t, cliOnly, "node_modules/typescript/lib/version.cjs", `module.exports = { version: "7.0.2", versionMajorMinor: "7.0" };`)
+		put(t, cliOnly, "node_modules/typescript/bin/tsc", fmt.Sprintf("import { execFileSync } from \"node:child_process\";\ntry { execFileSync(process.execPath, [%q, ...process.argv.slice(2)], { stdio: \"inherit\" }); } catch (e) { process.exitCode = e.status ?? 1; }\n", realTSC))
+		if info, err := os.Stat(realTypes); err == nil && info.IsDir() {
+			ok(t, os.Symlink(realTypes, filepath.Join(cliOnly, "node_modules", "@types")))
+		}
+		put(t, cliOnly, "node_modules/pkgtypes/package.json", `{"name":"pkgtypes","exports":{"./client":{"types":"./dist/client.d.ts"}}}`)
+		put(t, cliOnly, "node_modules/pkgtypes/dist/client.d.ts", `declare const PKG_FLAG: boolean;`)
+		put(t, cliOnly, "src/util.ts", `export const tag = (n: number): string => String(n);`)
+		put(t, cliOnly, "src/server.ts", `import { tag } from "@/util.ts"; export const ok: [string, boolean] = [tag(1), PKG_FLAG];`)
+		put(t, cliOnly, "hooks/pre-deploy.ts", `import { tag } from "@/util.ts"; export async function run() { const s: [string, boolean] = [tag(1), PKG_FLAG]; return s; }`)
+		put(t, cliOnly, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","allowImportingTsExtensions":true,"types":["pkgtypes/client"],"paths":{"@/*":["${configDir}/src/*"]}},"include":["src","hooks/**/*.ts"]}`)
+		runCheck := func(spec CheckSpec) (string, error) {
+			cmd := exec.CommandContext(t.Context(), "node", CheckArgs(spec)...)
+			cmd.Dir = cliOnly
+			out, err := cmd.CombinedOutput()
+			return string(out), err
+		}
+		if out, err := runCheck(CheckSpec{Language: "typescript", Extra: []string{"hooks/pre-deploy.ts"}, HasConfig: true}); err != nil {
+			t.Fatalf("included hook failed: %v\n%s", err, out)
+		}
+		put(t, cliOnly, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","allowImportingTsExtensions":true,"types":["pkgtypes/client"],"rootDir":"src","paths":{"@/*":["${configDir}/src/*"]}},"include":["src"]}`)
+		if out, err := runCheck(CheckSpec{Language: "typescript", Extra: []string{"hooks/pre-deploy.ts"}, HasConfig: true}); err != nil {
+			t.Fatalf("excluded hook failed: %v\n%s", err, out)
+		}
+		put(t, cliOnly, "hooks/pre-deploy.ts", `import { tag } from "@/util.ts"; export const bad: number = tag(1);`)
+		if out, err := runCheck(CheckSpec{Language: "typescript", Extra: []string{"hooks/pre-deploy.ts"}, HasConfig: true}); err == nil || !strings.Contains(out, "TS2322") {
+			t.Fatalf("expected TS2322 on invalid hook, got err=%v\n%s", err, out)
+		}
+		if out, err := runCheck(CheckSpec{Language: "typescript", Entry: "src/util.ts", HasConfig: false}); err != nil {
+			t.Fatalf("configless ESM tscRunner failed: %v\n%s", err, out)
+		}
+		if entries, err := os.ReadDir(cliOnly); err != nil {
+			t.Fatal(err)
+		} else {
+			for _, e := range entries {
+				if strings.Contains(e.Name(), "holon-tsc") {
+					t.Fatalf("left temp config in project dir: %s", e.Name())
+				}
+			}
+		}
+	})
 }
 
 func TestPythonClients(t *testing.T) {
