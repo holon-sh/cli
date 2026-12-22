@@ -123,15 +123,12 @@ async def catalog(
     servers = {
         k: v for k, v in vars(module).items() if isinstance(v, (MCPServer, Server))
     }
-    if "server" in servers:
-        server = servers["server"]
-    elif len(servers) == 1:
-        server = next(iter(servers.values()))
-    else:
+    if "server" not in servers:
         found = ", ".join(sorted(servers)) or "none"
         raise LookupError(
-            f"expose one MCPServer or Server as the module attribute server (found {found})"
+            f"expose an MCPServer or Server as the module attribute server (found {found})"
         )
+    server = servers["server"]
 
     # A lifespan is the server's startup, which an in-process Client enters before listing
     # (https://github.com/modelcontextprotocol/python-sdk/blob/v2.3.0/src/mcp/client/client.py#L118).
