@@ -90,11 +90,8 @@ func selectConsumers(cmd *cobra.Command, servers []string, resolve, requireRunti
 	}
 	file := ProjectFile(dir)
 	if file == "" {
-		c, err := consumer(dir, servers, resolve, requireRuntime, allowInstalled)
+		c, err := consumer("", dir, servers, resolve, requireRuntime, allowInstalled)
 		return []typegen.Consumer{c}, enclosingProjectFile(dir), err
-	}
-	if len(servers) > 0 {
-		return nil, "", errors.New("-s names one app's dependencies; pass that app's DIR")
 	}
 	data, err := os.ReadFile(file)
 	if err != nil {
@@ -103,6 +100,14 @@ func selectConsumers(cmd *cobra.Command, servers []string, resolve, requireRunti
 	var project projectFile
 	if err := yaml.Unmarshal(data, &project); err != nil {
 		return nil, "", fmt.Errorf("%s: %w", file, err)
+	}
+	if len(servers) > 0 {
+		name, ok := singleAppAtDir(project.Apps, dir)
+		if !ok {
+			return nil, "", errors.New("-s names one app's dependencies; pass that app's DIR")
+		}
+		c, err := consumer(name, dir, servers, resolve, requireRuntime, allowInstalled)
+		return []typegen.Consumer{c}, file, err
 	}
 	paths := map[string]typegen.Path{}
 	for _, app := range project.Apps {
@@ -212,11 +217,31 @@ func enclosingProjectFile(dir string) string {
 	return ""
 }
 
-func consumer(dir string, servers []string, resolve, requireRuntime, allowInstalled bool) (typegen.Consumer, error) {
-	c, d, err := appConsumer(filepath.Base(dir), dir, nil, resolve && len(servers) == 0, allowInstalled)
+func singleAppAtDir(apps []projectApp, dir string) (string, bool) {
+	var name string
+	found := false
+	for _, app := range apps {
+		if app.Path == "" {
+			continue
+		}
+		if found || filepath.IsAbs(app.Path) {
+			return "", false
+		}
+		p, err := clientDir(filepath.Join(dir, app.Path))
+		if err != nil || p != dir {
+			return "", false
+		}
+		name, found = app.Name, true
+	}
+	return name, found
+}
+
+func consumer(name, dir string, servers []string, resolve, requireRuntime, allowInstalled bool) (typegen.Consumer, error) {
+	name = cmp.Or(name, filepath.Base(dir))
+	c, d, err := appConsumer(name, dir, nil, resolve && len(servers) == 0, allowInstalled)
 	switch {
 	case c == nil && err == nil && d != nil && d.Binding:
-		return typegen.Consumer{}, fmt.Errorf("%s: %w", filepath.Base(dir), typegen.ValidateBinding(nil))
+		return typegen.Consumer{}, fmt.Errorf("%s: %w", name, typegen.ValidateBinding(nil))
 	case c == nil && err == nil, c != nil && requireRuntime && len(c.Targets) == 0:
 		return typegen.Consumer{}, fmt.Errorf("%s %w", dir, typegen.ErrNoRuntime)
 	case c != nil && err != nil:
@@ -539,7 +564,7 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 		steps, err := typegen.Install(cmd.Context(), dir, options)
 		var c typegen.Consumer
 		if err == nil {
-			c, err = consumer(dir, nil, true, true, false)
+			c, err = consumer("", dir, nil, true, true, false)
 		}
 		if err != nil {
 			return nil, err

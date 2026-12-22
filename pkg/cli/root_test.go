@@ -73,6 +73,54 @@ func TestProjectRunsForEachApp(t *testing.T) {
 	run(t, true, "types", "generate", "-s", "x")
 }
 
+func TestSourceFlagWithProjectFile(t *testing.T) {
+	nodeModules, err := filepath.Abs("../../tooling/typescript/node_modules")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	testfiles.Write(t, root, map[string]string{
+		"orders/server.py":   pythonServer,
+		"orders/server.json": ordersDescriptor,
+		"shop/holon.yaml":    "apps:\n- {name: shop, path: \".\"}\n",
+		"shop/package.json":  `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
+		"shop/server.py":     pythonServer,
+		"shop/server.json":   `{"name":"example.com/shop","version":"1.0.0","description":"Shop"}`,
+		"shop/.gitignore":    "node_modules\n",
+	})
+	shop := filepath.Join(root, "shop")
+	if err := os.Symlink(nodeModules, filepath.Join(shop, "node_modules")); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(shop)
+	run(t, false, "types", "generate", "-s", "../orders")
+	if _, err := os.Stat(filepath.Join(shop, "generated", "holon-sh", "tools", "orders", "index.mjs")); err != nil {
+		t.Fatalf("orders client not generated: %v", err)
+	}
+	testfiles.Write(t, shop, map[string]string{
+		"holon.yaml": "apps:\n- {name: shop, path: \".\"}\n- {name: docs, url: \"https://docs.example/mcp\"}\n",
+	})
+	run(t, false, "types", "generate", "-s", "../orders")
+
+	for _, tc := range []struct {
+		name, dir, manifest string
+	}{
+		{"multi-app with dot", shop, "apps:\n- {name: shop, path: \".\"}\n- {name: orders, path: ../orders}\n"},
+		{"app in subdirectory", root, "apps:\n- {name: shop, path: shop}\n"},
+		{"no path apps", shop, "apps:\n- {name: docs, url: \"https://docs.example/mcp\"}\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testfiles.Write(t, tc.dir, map[string]string{"holon.yaml": tc.manifest})
+			if _, err := runCLI(t, true, "types", "generate", "-s", "../orders", tc.dir); !strings.Contains(err.Error(), "-s names one app's dependencies") {
+				t.Fatalf("err = %v, want -s rejection", err)
+			}
+		})
+	}
+}
+
 func TestContractOfAPathSource(t *testing.T) {
 	dir := t.TempDir()
 	testfiles.Write(t, dir, map[string]string{"server.json": ordersDescriptor, "server.py": pythonServer})
