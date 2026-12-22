@@ -1,12 +1,15 @@
 package scaffold
 
 import (
+	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/holon-sh/cli/internal/testfiles"
+	"github.com/holon-sh/cli/pkg/typegen"
 )
 
 func TestWriteBesideAProject(t *testing.T) {
@@ -53,5 +56,40 @@ func TestCheckRefusesWhatHolonWouldNotRun(t *testing.T) {
 				t.Error("Check accepted the project")
 			}
 		})
+	}
+}
+
+func TestScaffoldedTsconfigChecksTsImportsAndSrc(t *testing.T) {
+	nodeModules, err := filepath.Abs("../../tooling/typescript/node_modules")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), "orders")
+	if _, _, _, err := (Project{Dir: dir, Language: "ts", Name: "com.example/orders"}).Write(); err != nil {
+		t.Fatal(err)
+	}
+	for _, remove := range []string{"server.ts", "vite.config.ts", "ui"} {
+		if err := os.RemoveAll(filepath.Join(dir, remove)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(nodeModules, filepath.Join(dir, "node_modules")); err != nil {
+		t.Fatal(err)
+	}
+	testfiles.Write(t, dir, map[string]string{
+		"src/helper.ts": "export const answer: number = 42;\n",
+		"main.ts":       "import { answer } from \"./src/helper.ts\";\nexport const n: number = answer;\n",
+	})
+	runTSC := func() ([]byte, error) {
+		cmd := exec.CommandContext(t.Context(), "node", typegen.CheckArgs(typegen.CheckSpec{Language: "typescript", HasConfig: true})...)
+		cmd.Dir = dir
+		return cmd.CombinedOutput()
+	}
+	if out, err := runTSC(); err != nil {
+		t.Fatalf("tsc rejected valid .ts import: %v\n%s", err, out)
+	}
+	testfiles.Write(t, dir, map[string]string{"src/helper.ts": "export const answer: number = \"wrong\";\n"})
+	if out, err := runTSC(); err == nil {
+		t.Fatalf("tsc ignored type error under src/\n%s", out)
 	}
 }
