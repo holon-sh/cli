@@ -17,7 +17,10 @@ export function createSandbox(root, vendor, clients) {
   root = realpath(root);
   const context = vm.createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false } });
   for (const name of ["URL", "URLSearchParams", "Headers", "Request", "Response", "ReadableStream", "TextEncoder", "TextDecoder", "AbortController", "AbortSignal", "Event", "EventTarget", "TransformStream"]) context[name] = globalThis[name];
-  const [stub, parse, makeRecord] = vm.runInContext(`(cwd, node, write) => {
+  let factoryError, fallbackError;
+  const onFactoryError = error => { factoryError ??= error; };
+  const onHandlerError = error => { if (error?.name !== "UnsupportedProtocolVersionError") fallbackError ??= error; };
+  const [stub, parse, makeRecord, wrapHandler] = vm.runInContext(`(cwd, node, write, onFactory, onHandler) => {
     const stub = (name, capability) => {
       const fail = () => { throw new Error(name + " is unavailable: contract evaluation has no " + capability); };
       return new Proxy(function () {}, { apply: fail, construct: fail, get: (_, key) => key === "then" || typeof key === "symbol" ? undefined : fail() });
@@ -39,9 +42,16 @@ export function createSandbox(root, vendor, clients) {
     };
     const control = name => stub("process." + name, "process control");
     globalThis.process = Object.freeze({ env: {}, platform: "linux", arch: "x64", versions: Object.freeze({ node }), cwd: () => cwd, exit: control("exit"), on: control("on"), nextTick: control("nextTick") });
-    return [stub, JSON.parse, () => ({ exports: {} })];
-  }`, context, { filename: "holon:stub" })(root, process.versions.node, line => { process.stderr.write(`${line}\n`); });
-  const modules = new Map(), commonjs = new Map(), builtins = new Map(), maps = new Map();
+    const wrapHandler = orig => typeof orig === "function" ? (factory, options) => orig(
+      typeof factory === "function" ? async (...args) => {
+        try { return await factory(...args); } catch (error) { onFactory(error); throw error; }
+      } : factory,
+      { ...options, onerror(error) { onHandler(error); options?.onerror?.(error); } },
+    ) : orig;
+    return [stub, JSON.parse, () => ({ exports: {} }), wrapHandler];
+  }`, context, { filename: "holon:stub" })(root, process.versions.node, line => { process.stderr.write(`${line}\n`); }, onFactoryError, onHandlerError);
+  const wrapCjs = loaded => typeof loaded?.createMcpHandler === "function" ? { ...loaded, createMcpHandler: wrapHandler(loaded.createMcpHandler) } : loaded;
+  const modules = new Map(), commonjs = new Map(), builtins = new Map(), maps = new Map(), wrappers = new Map();
   const paths = tsconfigPaths(root);
   // clientSource is the clients module the runner was given for a path where the application has none yet.
   const clientSource = target => target.split(sep).includes("node_modules") || candidate(target) ? undefined : Object.entries(clients).find(([path]) => target.endsWith(sep + join(path)))?.[1];
@@ -77,18 +87,17 @@ export function createSandbox(root, vendor, clients) {
   }
 
   function load(file) {
-    if (modules.has(file)) return modules.get(file);
-    const url = pathToFileURL(file).href, format = formatOf(file);
-    const created = format === "json"
-      ? new vm.SyntheticModule(["default"], function () { this.setExport("default", parse(readFileSync(file, "utf8"))); }, { identifier: url, context })
-      : format === "commonjs" ? synthetic(url, require(file))
-      : new vm.SourceTextModule(source(file, url, ts.ModuleKind.ESNext), {
-        identifier: url, context,
-        initializeImportMeta: meta => Object.assign(meta, { url, filename: file, dirname: dirname(file) }),
-        importModuleDynamically: async (specifier, referencing) => evaluate(await linker(specifier, referencing)),
-      });
-    modules.set(file, created);
-    return created;
+    return memo(modules, file, () => {
+      const url = pathToFileURL(file).href, format = formatOf(file);
+      return format === "json"
+        ? new vm.SyntheticModule(["default"], function () { this.setExport("default", parse(readFileSync(file, "utf8"))); }, { identifier: url, context })
+        : format === "commonjs" ? synthetic(url, require(file))
+        : new vm.SourceTextModule(source(file, url, ts.ModuleKind.ESNext), {
+          identifier: url, context,
+          initializeImportMeta: meta => Object.assign(meta, { url, filename: file, dirname: dirname(file) }),
+          importModuleDynamically: async (specifier, referencing) => evaluate(await linker(specifier, referencing)),
+        });
+    });
   }
 
   function source(file, url, kind) {
@@ -101,11 +110,10 @@ export function createSandbox(root, vendor, clients) {
 
   function stubs(name) {
     if (name === "process") return context.process;
-    if (!builtins.has(name)) {
+    return memo(builtins, name, () => {
       const real = module.createRequire(import.meta.url)(`node:${name}`), capability = capabilities[name] ?? `node:${name}`;
-      builtins.set(name, Object.fromEntries(Object.keys(real).filter(n => n !== "default").map(n => [n, provided[name]?.includes(n) ? real[n] : stub(`node:${name} ${n}`, capability)])));
-    }
-    return builtins.get(name);
+      return Object.fromEntries(Object.keys(real).filter(n => n !== "default").map(n => [n, provided[name]?.includes(n) ? real[n] : stub(`node:${name} ${n}`, capability)]));
+    });
   }
 
   function synthetic(identifier, exported) {
@@ -125,19 +133,32 @@ export function createSandbox(root, vendor, clients) {
       const target = resolveSpecifier(specifier, file, ["require", "node"]);
       if (target.builtin) return stubs(target.builtin);
       if (formatOf(target.file) === "module") throw new Error(`require() of the ES module ${target.file} is unsupported in contract evaluation`);
-      return require(target.file);
+      const loaded = require(target.file);
+      return specifier === "@modelcontextprotocol/server" ? wrapCjs(loaded) : loaded;
     }, record, file, dirname(file));
     return record.exports;
   }
 
   async function linker(specifier, referencing, { attributes } = {}) {
-    const target = resolveSpecifier(specifier, fileURLToPath(referencing.identifier), ["import", "node"]);
-    if (target.builtin) {
-      const key = `node:${target.builtin}`;
-      if (!modules.has(key)) modules.set(key, synthetic(key, stubs(target.builtin)));
-      return modules.get(key);
+    if (wrappers.has(referencing.identifier)) {
+      return specifier === "holon:mcp-server"
+        ? load(wrappers.get(referencing.identifier))
+        : memo(modules, specifier, () => synthetic(specifier, { wrap: wrapHandler }));
     }
+    const target = resolveSpecifier(specifier, fileURLToPath(referencing.identifier), ["import", "node"]);
+    if (target.builtin) return memo(modules, `node:${target.builtin}`, () => synthetic(`node:${target.builtin}`, stubs(target.builtin)));
     if (attributes?.type === "json" && formatOf(target.file) !== "json") throw new Error(`${specifier} is not JSON`);
+    if (specifier === "@modelcontextprotocol/server") {
+      return memo(modules, `${target.file}#holon-handler`, () => {
+        const id = `${pathToFileURL(target.file).href}#holon-handler`;
+        if (formatOf(target.file) === "commonjs") return synthetic(id, wrapCjs(require(target.file)));
+        wrappers.set(id, target.file);
+        return new vm.SourceTextModule(
+          'export * from "holon:mcp-server";\nimport * as __orig from "holon:mcp-server";\nimport { wrap as __wrap } from "holon:mcp-wrap";\nexport const createMcpHandler = __wrap(__orig.createMcpHandler);\n',
+          { identifier: id, context },
+        );
+      });
+    }
     return load(target.file);
   }
 
@@ -150,19 +171,22 @@ export function createSandbox(root, vendor, clients) {
   return {
     import: async file => (await evaluate(load(realpath(file)))).namespace,
     resolve: (specifier, referrer) => resolveSpecifier(specifier, realpath(referrer), ["import", "node"]).file,
+    handlerError: () => factoryError ?? fallbackError,
+    clearHandlerError: () => { factoryError = fallbackError = undefined; },
     diagnostic(error) {
       let text = String(error?.stack ?? error).replace(/(file:\/\/[^\s):]+):(\d+):(\d+)/g, (_, url, line, column) => {
         const entry = maps.get(url)?.findEntry(line - 1, column - 1), path = fileURLToPath(url);
         return entry?.originalLine === undefined ? `${path}:${line}:${column}` : `${path}:${entry.originalLine + 1}:${entry.originalColumn + 1}`;
       });
       const tooling = fileURLToPath(import.meta.url);
-      text = text.split("\n").filter(line => !line.includes(tooling) && !/holon:stub|node:internal/.test(line)).join("\n");
+      text = text.split("\n").filter(line => !line.includes(tooling) && !/holon:(?:stub|mcp-)|node:internal/.test(line)).join("\n");
       const missing = text.match(/^ReferenceError: (\w+) is not defined/);
       return missing && globalCapabilities[missing[1]] ? text.replace(missing[0], `${missing[0]}: contract evaluation has no ${globalCapabilities[missing[1]]}`) : text;
     },
   };
 }
 
+const memo = (map, key, make) => map.has(key) ? map.get(key) : map.set(key, make()).get(key);
 const realpath = path => realpathSync.native(path);
 const readable = path => !process.permission || process.permission.has("fs.read", path);
 const hasFile = path => { try { return readable(path) && existsSync(path); } catch { return false; } };

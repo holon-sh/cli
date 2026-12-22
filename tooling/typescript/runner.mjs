@@ -15,6 +15,10 @@ process.env.TZ = "UTC";
 const [rootArg, entry, extensions, clients, ...methods] = process.argv.slice(2);
 const root = resolve(rootArg);
 const sandbox = createSandbox(root, join(dirname(realpathSync(process.argv[1])), "vendor", "node_modules"), JSON.parse(clients));
+const cause = (error, fallback) => {
+  const captured = sandbox.handlerError(), text = captured !== undefined && sandbox.diagnostic(captured);
+  return text ? { error: captured, text } : { error, text: sandbox.diagnostic(error) || fallback };
+};
 let result;
 try {
   const file = join(root, entry), exported = (await sandbox.import(file)).default;
@@ -29,12 +33,13 @@ try {
     await client.connect(new StreamableHTTPClientTransport(new URL("http://holon-contract/mcp"), { fetch: (url, init) => handler.fetch(new Request(url, init)) }));
     const lists = {};
     for (const method of methods) {
+      sandbox.clearHandlerError();
       try {
         const pages = [];
         for (let cursor; !pages.length || cursor; cursor = pages.at(-1).nextCursor) pages.push(await client.request({ method, params: cursor ? { cursor } : {} }, anything));
         lists[method] = { pages };
       } catch (error) {
-        lists[method] = { error: sandbox.diagnostic(error) };
+        lists[method] = { error: cause(error, `Failed to list ${method}`).text };
       }
     }
     result = { serverInfo: client.getServerVersion(), capabilities: client.getServerCapabilities() ?? {}, lists };
@@ -43,7 +48,8 @@ try {
     await handler.close?.();
   }
 } catch (error) {
-  result = { diagnostic: `${entry}: ${sandbox.diagnostic(error)}`, ...(error instanceof MissingPackage && { missing: error.cause }) };
+  const { error: reported, text } = cause(error, "Contract extraction failed");
+  result = { diagnostic: `${entry}: ${text}`, ...(reported instanceof MissingPackage && { missing: reported.cause }) };
 }
 if (result.diagnostic) process.stderr.write(`${result.diagnostic}\n${result.missing ? `${result.missing}\n` : ""}`, () => process.exit(result.missing ? 3 : 2));
 else process.stdout.write(JSON.stringify(result), () => process.exit(0));

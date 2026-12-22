@@ -41,8 +41,8 @@ test("a server with only schema imports extracts with nothing installed, through
     "packages/schemas/order.ts": 'import { z } from "zod"; export const order = z.object({ id: z.string(), status: z.enum(["open", "closed"]) });',
     "packages/api/package.json": '{"type":"module"}',
     "packages/api/meta.json": '{"description": "Read an order"}',
-    "packages/api/tools.ts": 'import { z } from "zod";\nimport { order } from "@schemas/order";\nimport meta from "./meta.json" with { type: "json" };\nexport const read = { description: meta.description, inputSchema: z.object({ id: z.string() }), outputSchema: order };',
-    "packages/api/server.ts": mcpServer("orders", 'import { read } from "./tools.js";', 'server.registerTool("read", read, () => { throw new Error("not called"); });', ', { legacy: "reject" }'),
+    "packages/api/tools.ts": 'import { McpServer } from "@modelcontextprotocol/server";\nimport { z } from "zod/v4";\nimport { order } from "@schemas/order";\nimport meta from "./meta.json" with { type: "json" };\nexport const register = (server: McpServer) => server.registerTool("read", { description: meta.description, inputSchema: z.object({ id: z.string() }), outputSchema: order }, () => { throw new Error("not called"); });',
+    "packages/api/server.ts": mcpServer("orders", 'import { register } from "./tools.js";', 'register(server);', ', { legacy: "reject" }'),
   });
   const api = extract(join(app, "packages", "api"), "server.ts", { read: [app] });
   assert.deepEqual([api.tools?.[0].name, api.tools?.[0].description], ["read", "Read an order"], api.diagnostic);
@@ -115,4 +115,16 @@ test("module-scope effects, host realm escapes, and unsandboxed invocation fail"
   assert.equal(existsSync(marker), false);
   const unsandboxed = spawnSync(process.execPath, ["--experimental-vm-modules", "--no-warnings", join(tooling, "runner.mjs"), app, "url.ts", "{}", "{}", "tools/list"], { encoding: "utf8" });
   assert.equal(unsandboxed.status, 2);
+});
+
+test("factory errors inside createMcpHandler surface a non-empty diagnostic instead of HTTP 500", t => {
+  const app = application(t, {
+    "package.json": '{"type":"module"}',
+    "dup.ts": mcpServer("dup", "", 'server.registerTool("read", {}, () => ({ content: [] }));\n  server.registerTool("read", {}, () => ({ content: [] }));'),
+    "blank.ts": 'import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";\nlet calls = 0;\nexport default createMcpHandler(() => {\n  if (++calls > 1) throw "";\n  const server = new McpServer({ name: "blank", version: "1" });\n  server.registerTool("read", {}, () => ({ content: [] }));\n  return server;\n});\n',
+  });
+  const dup = extract(app, "dup.ts").diagnostic;
+  assert.match(dup, /already registered[\s\S]*\/dup\.ts:/);
+  assert.doesNotMatch(dup, /Version negotiation failed/);
+  assert.ok(extract(app, "blank.ts").diagnostic, "blank factory throw must not report empty list error");
 });
