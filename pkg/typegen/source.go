@@ -207,7 +207,7 @@ func readOptional(p string) ([]byte, error) {
 	return data, err
 }
 
-func readDescriptor(dir string) (*mcpregistry.Descriptor, error) {
+func Descriptor(dir string) (*mcpregistry.Descriptor, error) {
 	p := filepath.Join(dir, "server.json")
 	data, err := readOptional(p)
 	if err != nil || data == nil {
@@ -303,10 +303,8 @@ func AppConsumer(name, dir string) (*Consumer, error) {
 	return &Consumer{Name: name, Dir: dir, Targets: targets, Server: own}, nil
 }
 
-func Descriptor(dir string) (*mcpregistry.Descriptor, error) { return readDescriptor(dir) }
-
 func Requires(dir string) (map[string]mcpregistry.Requirement, error) {
-	d, err := readDescriptor(dir)
+	d, err := Descriptor(dir)
 	if err != nil || d == nil {
 		return nil, err
 	}

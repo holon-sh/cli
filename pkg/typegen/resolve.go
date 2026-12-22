@@ -523,22 +523,30 @@ func (l ListedTools) check(page []json.RawMessage) ([]*mcp.Tool, []Finding, erro
 	return decoded, findings, nil
 }
 
-func (s *Served) Check(rules map[string]protocol.AccessRule) ([]Finding, error) {
-	pages, err := s.pages("tools/list")
-	if err != nil {
-		return nil, err
-	}
+func (s *Served) Check(descriptor *mcpregistry.Descriptor, rules map[string]protocol.AccessRule) ([]Finding, error) {
 	listed, findings := ListedTools{}, []Finding{}
-	for _, data := range pages {
-		var page struct{ Tools []json.RawMessage }
-		if err := json.Unmarshal(data, &page); err != nil {
-			return nil, fmt.Errorf("tools/list: %w", err)
+	if descriptor != nil && descriptor.Name != "" {
+		var info struct{ Name string }
+		if json.Unmarshal(s.ServerInfo, &info) == nil && info.Name != "" && info.Name != descriptor.Name {
+			findings = append(findings, Finding{Message: fmt.Sprintf("server.json names %s, but the server names itself %s", descriptor.Name, info.Name)})
 		}
-		_, found, err := listed.check(page.Tools)
+	}
+	if s.Capabilities == nil || s.Capabilities.Tools != nil {
+		pages, err := s.pages("tools/list")
 		if err != nil {
 			return nil, err
 		}
-		findings = append(findings, found...)
+		for _, data := range pages {
+			var page struct{ Tools []json.RawMessage }
+			if err := json.Unmarshal(data, &page); err != nil {
+				return nil, fmt.Errorf("tools/list: %w", err)
+			}
+			_, found, err := listed.check(page.Tools)
+			if err != nil {
+				return nil, err
+			}
+			findings = append(findings, found...)
+		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(rules)) {
 		if !listed[name] {
@@ -554,7 +562,7 @@ func Findings(ctx context.Context, server Path, options Options) ([]Finding, err
 	if err != nil || source.language() == "go" {
 		return nil, err
 	}
-	descriptor, err := readDescriptor(origin)
+	descriptor, err := Descriptor(origin)
 	if err != nil {
 		return nil, err
 	}
@@ -566,11 +574,9 @@ func Findings(ctx context.Context, server Path, options Options) ([]Finding, err
 	if err != nil {
 		return nil, err
 	}
-	var findings []Finding
-	if served.Capabilities != nil && served.Capabilities.Tools != nil {
-		if findings, err = served.Check(nil); err != nil {
-			return nil, err
-		}
+	findings, err := served.Check(descriptor, nil)
+	if err != nil {
+		return nil, err
 	}
 	if descriptor != nil && descriptor.Binding {
 		contract, err := listCatalog(&mcp.ServerCapabilities{Tools: cmp.Or(served.Capabilities, &mcp.ServerCapabilities{}).Tools}, served.pages)
@@ -932,7 +938,7 @@ func prepareSource(p Path, snapshot bool) (*preparedSource, error) {
 		return nil, err
 	}
 	s := &preparedSource{origin: origin, entry: entry, metadata: &Metadata{}}
-	descriptor, err := readDescriptor(origin)
+	descriptor, err := Descriptor(origin)
 	switch {
 	case err != nil:
 		return nil, err
@@ -1047,7 +1053,7 @@ func (p *preparer) prepareConsumer(ctx context.Context, c *preparedConsumer) err
 			return fmt.Errorf("%s: own server %s is outside %s", c.Name, c.server.origin, c.Dir)
 		}
 		identity, schema = c.server.metadata.Identity, c.server.metadata.Schema
-	} else if d, err := readDescriptor(c.Dir); err != nil {
+	} else if d, err := Descriptor(c.Dir); err != nil {
 		return err
 	} else if d != nil {
 		identity = Identity{Name: d.Name, Version: d.Version}
