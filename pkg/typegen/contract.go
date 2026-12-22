@@ -501,19 +501,19 @@ func (ix *schemaIndex) resolve(from *jsonschema.Schema, ref string) *jsonschema.
 		return nil
 	}
 	res := ix.owner[from]
-	if u.Scheme == "" && u.Host == "" && u.Path == "" && u.RawQuery == "" {
+	if u.Scheme == "" && u.Host == "" && u.Path == "" && u.RawQuery == "" && !u.ForceQuery {
 		return ix.refs[res]["#"+u.Fragment]
 	}
 	base := ix.uri[res]
 	if !u.IsAbs() && (base == nil || !base.IsAbs()) {
 		return nil
 	}
-	target := *u
-	if !u.IsAbs() {
-		target = *base.ResolveReference(u)
+	if base == nil {
+		base = &url.URL{}
 	}
+	target := *base.ResolveReference(u)
 	frag := target.Fragment
-	target.Fragment = ""
+	target.Fragment, target.RawFragment = "", ""
 	return ix.refs[ix.byURI[target.String()]]["#"+frag]
 }
 
@@ -538,9 +538,9 @@ func indexSchemas(root *jsonschema.Schema) *schemaIndex {
 		return ptr + "/" + seg
 	}
 	rootURI := &url.URL{}
-	if root.ID != "" {
+	if root.ID != "" && !(isDraft7(root.Schema) && root.Ref != "") {
 		if u, err := url.Parse(root.ID); err == nil && u.Fragment == "" && u.IsAbs() {
-			rootURI = u
+			rootURI = rootURI.ResolveReference(u)
 		}
 	}
 	ix.uri[root] = rootURI
@@ -558,17 +558,18 @@ func indexSchemas(root *jsonschema.Schema) *schemaIndex {
 		}
 		res := scopes[len(scopes)-1].res
 		draft7 := isDraft7(cmp.Or(res.Schema, root.Schema))
-		if s != root && s.ID != "" && !(draft7 && s.Ref != "") {
+		if s.ID != "" && !(draft7 && s.Ref != "") {
 			if draft7 && strings.HasPrefix(s.ID, "#") {
 				put(res, s.ID, s)
-			} else if u, err := url.Parse(s.ID); err == nil && u.Fragment == "" {
-				resolved := ix.uri[res].ResolveReference(u)
-				if resolved.IsAbs() {
-					res = s
-					draft7 = isDraft7(cmp.Or(res.Schema, root.Schema))
-					ix.uri[res] = resolved
-					ix.byURI[resolved.String()] = res
-					scopes = append(slices.Clone(scopes), scope{res: res, ptr: "#"})
+			} else if s != root {
+				if u, err := url.Parse(s.ID); err == nil && u.Fragment == "" {
+					if resolved := ix.uri[res].ResolveReference(u); resolved.IsAbs() {
+						res = s
+						draft7 = isDraft7(cmp.Or(res.Schema, root.Schema))
+						ix.uri[res] = resolved
+						ix.byURI[resolved.String()] = res
+						scopes = append(slices.Clone(scopes), scope{res: res, ptr: "#"})
+					}
 				}
 			}
 		}
