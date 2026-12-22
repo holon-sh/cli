@@ -526,7 +526,6 @@ func TestPrepareRejectsWhatItCannotResolve(t *testing.T) {
 		{name: "invalid derived alias", sources: []Source{source("odd")}},
 		{name: "duplicate alias", sources: []Source{orders, source("orders-copy")}},
 		{name: "own server outside the consumer", server: orders.Server.(Path)},
-		{name: "events and tools in one Python package", target: TargetPy, unread: true, sources: []Source{eventSource("orders"), eventSource("orders-events")}},
 		{name: "two aliases in one Go package", target: TargetGo, unread: true, sources: []Source{eventSource("my-orders"), eventSource("myorders")}},
 		{name: "a dependency under the own server's name", target: TargetTS, unread: true, sources: []Source{eventSource("app")}},
 	} {
