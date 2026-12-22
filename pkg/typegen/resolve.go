@@ -197,10 +197,136 @@ var (
 		"typescript": {[]string{"--experimental-vm-modules", "--no-warnings"}, "runner.mjs", []string{"node"}, []string{"-e", "process.exit(Number(process.versions.node.split('.')[0]) < 22 ? 1 : 0)"}},
 		"python":     {nil, "extract.py", []string{"python3", "python3.15", "python3.14", "python3.13", "python3.12", "python3.11"}, []string{"-I", "-c", "import sys; sys.exit(sys.version_info < (3, 11))"}},
 	}
+	nodePermissionFlags sync.Map
 )
 
-func RunnerCommand(language, dir string) []string {
-	return append(slices.Clone(typeLanguages[language].flags), filepath.Join(dir, typeLanguages[language].runner))
+func RunnerCommand(language, dir string, readRoots ...string) []string {
+	return runnerCommand(language, dir, "--permission", readRoots...)
+}
+
+func runnerCommand(language, dir, permFlag string, readRoots ...string) []string {
+	var args []string
+	if language == "typescript" {
+		args = append(args, permFlag, "--disallow-code-generation-from-strings")
+		for _, root := range append([]string{dir}, readRoots...) {
+			if flag := "--allow-fs-read=" + root; root != "" && !slices.Contains(args, flag) {
+				args = append(args, flag)
+			}
+		}
+	}
+	return append(append(args, typeLanguages[language].flags...), filepath.Join(dir, typeLanguages[language].runner))
+}
+
+func nodePermissionFlag(ctx context.Context, program string) (string, error) {
+	key, _ := exec.LookPath(program)
+	key = cmp.Or(key, program)
+	if cached, ok := nodePermissionFlags.Load(key); ok {
+		return cached.(string), nil
+	}
+	for _, flag := range []string{"--permission", "--experimental-permission"} {
+		cmd := exec.CommandContext(ctx, program, flag, "--disallow-code-generation-from-strings", "-e", "")
+		cmd.Env = []string{"TZ=UTC"}
+		if cmd.Run() == nil {
+			nodePermissionFlags.Store(key, flag)
+			return flag, nil
+		}
+	}
+	return "", cmp.Or(ctx.Err(), fmt.Errorf("%s does not support Node.js --permission; install Node 22 or newer", program))
+}
+
+func evalPath(p string) string {
+	real, _ := filepath.EvalSymlinks(p)
+	return real
+}
+
+func projectScope(dir string) string {
+	if root := CheckoutRoot(dir); root != "" {
+		return root
+	}
+	home, _ := os.UserHomeDir()
+	stops := []string{filepath.Clean(os.TempDir()), evalPath(os.TempDir()), home, evalPath(home)}
+	scope := dir
+	for d := filepath.Dir(dir); d != filepath.Dir(d) && !slices.Contains(stops, d); d = filepath.Dir(d) {
+		if IsFile(filepath.Join(d, "tsconfig.json")) || IsFile(filepath.Join(d, "package.json")) {
+			scope = d
+		}
+	}
+	return scope
+}
+
+func sandboxReadRoots(toolingDir, origin string) []string {
+	var roots []string
+	seen, visited := map[string]bool{}, map[string]bool{}
+	add := func(p string) {
+		for _, path := range []string{p, evalPath(p)} {
+			if path != "" && !seen[path] {
+				seen[path] = true
+				roots = append(roots, path)
+			}
+		}
+	}
+	addChain := func(p string) {
+		for range 16 {
+			add(p)
+			target, err := os.Readlink(p)
+			if err != nil {
+				return
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(p), target)
+			}
+			p = filepath.Clean(target)
+		}
+	}
+	var walkNodeModules func(start, scope string)
+	checkPkg := func(p string, mode os.FileMode) {
+		if mode&os.ModeSymlink == 0 {
+			return
+		}
+		target := evalPath(p)
+		if target == "" || !IsFile(filepath.Join(target, "package.json")) {
+			return
+		}
+		addChain(p)
+		for d := filepath.Dir(target); d != filepath.Dir(d); d = filepath.Dir(d) {
+			if filepath.Base(d) == "node_modules" {
+				add(d)
+				break
+			}
+		}
+		walkNodeModules(target, projectScope(target))
+	}
+	walkNodeModules = func(start, scope string) {
+		for d := start; ; d = filepath.Dir(d) {
+			nm := filepath.Join(d, "node_modules")
+			if realNM := evalPath(nm); realNM != "" && filepath.Base(realNM) == "node_modules" && !visited[realNM] {
+				visited[realNM] = true
+				addChain(nm)
+				entries, _ := os.ReadDir(realNM)
+				for _, entry := range entries {
+					p := filepath.Join(realNM, entry.Name())
+					if strings.HasPrefix(entry.Name(), "@") && entry.IsDir() {
+						scoped, _ := os.ReadDir(p)
+						for _, sub := range scoped {
+							checkPkg(filepath.Join(p, sub.Name()), sub.Type())
+						}
+					} else {
+						checkPkg(p, entry.Type())
+					}
+				}
+			}
+			if d == scope || filepath.Dir(d) == d {
+				break
+			}
+		}
+	}
+	add(toolingDir)
+	resolved := cmp.Or(evalPath(origin), origin)
+	scope := projectScope(resolved)
+	add(origin)
+	add(scope)
+	walkNodeModules(resolved, scope)
+	return roots
 }
 
 type CheckSpec struct {
@@ -249,7 +375,11 @@ func CheckArgs(spec CheckSpec) []string {
 
 func (l typeLanguage) localProgram(ctx context.Context) (string, error) {
 	for _, program := range l.programs {
-		if exec.CommandContext(ctx, program, l.probe...).Run() == nil {
+		cmd := exec.CommandContext(ctx, program, l.probe...)
+		if program == "node" {
+			cmd.Env = []string{"TZ=UTC"}
+		}
+		if cmd.Run() == nil {
 			return program, nil
 		}
 	}
@@ -397,7 +527,20 @@ func runLocal(ctx context.Context, toolingDir, language string, args []string, s
 		limited, cancel := context.WithTimeout(ctx, serverTimeout)
 		defer cancel()
 		var stderr bytes.Buffer
-		err := commandenv.RunStreaming(limited, "", program, slices.Concat(RunnerCommand(language, filepath.Join(toolingDir, language)), args), commandenv.Environ(env), stdout, &stderr)
+		dir, runArgs, runEnv, permFlag := filepath.Join(toolingDir, language), args, commandenv.Environ(env), "--permission"
+		var readRoots []string
+		if language == "typescript" {
+			var err error
+			if permFlag, err = nodePermissionFlag(ctx, program); err != nil {
+				return err
+			}
+			dir = cmp.Or(evalPath(dir), dir)
+			runArgs = slices.Clone(args)
+			runArgs[0] = cmp.Or(evalPath(args[0]), args[0])
+			readRoots = sandboxReadRoots(dir, runArgs[0])
+			runEnv = []string{"TZ=UTC"}
+		}
+		err := commandenv.RunStreaming(limited, "", program, slices.Concat(runnerCommand(language, dir, permFlag, readRoots...), runArgs), runEnv, stdout, &stderr)
 		if errors.Is(limited.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 			return fmt.Errorf("%s: no catalog within %s", args[1], serverTimeout)
 		}

@@ -4,6 +4,13 @@ import { dirname, join, resolve } from "node:path";
 import { createSandbox, MissingPackage } from "./sandbox.mjs";
 
 const anything = { "~standard": { version: 1, vendor: "holon", validate: value => ({ value }) } };
+if (!process.permission || process.permission.has("fs.write")) {
+  await new Promise(done => process.stderr.write("contract runner requires Node.js --permission without fs.write\n", done));
+  process.exit(2);
+}
+Object.defineProperty(Error, "prepareStackTrace", { value: undefined, writable: false, configurable: false });
+delete globalThis.fetch;
+delete globalThis.WebSocket;
 process.env.TZ = "UTC";
 const [rootArg, entry, extensions, clients, ...methods] = process.argv.slice(2);
 const root = resolve(rootArg);

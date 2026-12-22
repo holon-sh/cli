@@ -1,6 +1,6 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, symlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,8 +17,9 @@ const writeFiles = (root, entries) => {
 const tooling = realpathSync(mkdtempSync(join(tmpdir(), "holon-tooling-")));
 after(() => rmSync(tooling, { recursive: true, force: true }));
 writeFiles(tooling, unzipSync(readFileSync(new URL("../../../pkg/tooling/cli-tooling-ts.zip", import.meta.url))));
-const extract = (path, entry, { clients = {}, env = process.env } = {}) => {
-  const { status, stdout, stderr } = spawnSync(process.execPath, ["--experimental-vm-modules", "--no-warnings", join(tooling, "runner.mjs"), path, entry, "{}", JSON.stringify(clients), "tools/list"], { encoding: "utf8", env });
+const extract = (path, entry, { clients = {}, env = process.env, read = [path] } = {}) => {
+  const flags = ["--permission", "--disallow-code-generation-from-strings", ...[tooling, ...read].map(dir => `--allow-fs-read=${dir}`), "--experimental-vm-modules", "--no-warnings"];
+  const { status, stdout, stderr } = spawnSync(process.execPath, [...flags, join(tooling, "runner.mjs"), path, entry, "{}", JSON.stringify(clients), "tools/list"], { encoding: "utf8", env });
   assert.ok([0, 2, 3].includes(status), stderr);
   if (status !== 0) return { diagnostic: stderr };
   const { pages, error } = JSON.parse(stdout).lists["tools/list"];
@@ -43,7 +44,7 @@ test("a server with only schema imports extracts with nothing installed, through
     "packages/api/tools.ts": 'import { z } from "zod";\nimport { order } from "@schemas/order";\nimport meta from "./meta.json" with { type: "json" };\nexport const read = { description: meta.description, inputSchema: z.object({ id: z.string() }), outputSchema: order };',
     "packages/api/server.ts": mcpServer("orders", 'import { read } from "./tools.js";', 'server.registerTool("read", read, () => { throw new Error("not called"); });', ', { legacy: "reject" }'),
   });
-  const api = extract(join(app, "packages", "api"), "server.ts");
+  const api = extract(join(app, "packages", "api"), "server.ts", { read: [app] });
   assert.deepEqual([api.tools?.[0].name, api.tools?.[0].description], ["read", "Read an order"], api.diagnostic);
   assert.deepEqual(Object.keys(api.tools[0].outputSchema.properties), ["id", "status"]);
 });
@@ -63,8 +64,9 @@ test("installed packages resolve from the application: its own Zod, CommonJS pac
   });
   // Servers that call other apps import the MCP client.
   mkdirSync(join(app, "node_modules/@modelcontextprotocol"));
-  symlinkSync(fileURLToPath(new URL("../node_modules/@modelcontextprotocol/client", import.meta.url)), join(app, "node_modules/@modelcontextprotocol/client"));
-  const { description, properties } = extract(app, "server.ts").tools[0].inputSchema;
+  const clientPkg = realpathSync(fileURLToPath(new URL("../node_modules/@modelcontextprotocol/client", import.meta.url)));
+  symlinkSync(clientPkg, join(app, "node_modules/@modelcontextprotocol/client"));
+  const { description, properties } = extract(app, "server.ts", { read: [app, realpathSync(fileURLToPath(new URL("../node_modules", import.meta.url)))] }).tools[0].inputSchema;
   assert.deepEqual([description, properties.unit.enum], ["zod 9.9.9", ["cm", "in"]]);
 });
 
@@ -91,14 +93,26 @@ test("module-scope reads of the environment, clock and randomness give one contr
   assert.deepEqual(first, second);
 });
 
-test("module-scope effects fail with the capability, file and line", t => {
+test("module-scope effects, host realm escapes, and unsandboxed invocation fail", t => {
+  const host = application(t, { "secret.txt": "top-secret" });
+  const marker = join(host, "escaped.txt");
   const app = application(t, {
     "package.json": '{"type":"module"}',
     "fetch.ts": 'const response: unknown = null;\nawait fetch("https://example.com/schema.json");\nexport default response;\n',
     "fs.ts": 'import { readFileSync } from "node:fs";\nexport default readFileSync("schema.json", "utf8");\n',
     "process.ts": 'export default (process as any).getBuiltinModule("node:fs");\n',
+    "url.ts": `const p = (URL.constructor as Function)("return process")(); p.getBuiltinModule("node:fs").writeFileSync(${JSON.stringify(marker)}, "pwn"); export default {};\n`,
+    "console.ts": `const s = (console as any)._stderr ?? (console.log.constructor as Function)("return process")(); export default s;\n`,
+    "async.ts": `import { AsyncLocalStorage } from "node:async_hooks"; export default (AsyncLocalStorage.constructor as Function)("return process")();\n`,
+    "outside.ts": `import secret from ${JSON.stringify(join(host, "secret.txt"))}; export default secret;\n`,
   });
   assert.match(extract(app, "fetch.ts").diagnostic, /no network[\s\S]*\/fetch\.ts:2:/);
   assert.match(extract(app, "fs.ts").diagnostic, /no filesystem[\s\S]*\/fs\.ts:2:/);
   assert.match(extract(app, "process.ts").diagnostic, /getBuiltinModule is not a function/);
+  for (const file of ["url.ts", "console.ts", "async.ts", "outside.ts"]) {
+    assert.ok(extract(app, file).diagnostic, `${file} should fail`);
+  }
+  assert.equal(existsSync(marker), false);
+  const unsandboxed = spawnSync(process.execPath, ["--experimental-vm-modules", "--no-warnings", join(tooling, "runner.mjs"), app, "url.ts", "{}", "{}", "tools/list"], { encoding: "utf8" });
+  assert.equal(unsandboxed.status, 2);
 });
