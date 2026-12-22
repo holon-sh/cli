@@ -14,14 +14,16 @@ const extensions = [".ts", ".tsx", ".mts", ".js", ".mjs", ".cjs", ".json", "/ind
 export class MissingPackage extends Error {}
 
 export function createSandbox(root, vendor, clients) {
-  root = realpathSync(root);
-  const context = vm.createContext({ console: new console.Console(process.stderr) });
+  root = realpath(root);
+  const context = vm.createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false } });
   for (const name of ["URL", "URLSearchParams", "Headers", "Request", "Response", "ReadableStream", "TextEncoder", "TextDecoder", "AbortController", "AbortSignal", "Event", "EventTarget", "TransformStream"]) context[name] = globalThis[name];
-  const [stub, parse] = vm.runInContext(`(cwd, node) => {
+  const [stub, parse, makeRecord] = vm.runInContext(`(cwd, node, write) => {
     const stub = (name, capability) => {
       const fail = () => { throw new Error(name + " is unavailable: contract evaluation has no " + capability); };
       return new Proxy(function () {}, { apply: fail, construct: fail, get: (_, key) => key === "then" || typeof key === "symbol" ? undefined : fail() });
     };
+    const emit = (...args) => { try { write(args.map(String).join(" ")); } catch {} };
+    globalThis.console = Object.freeze({ log: emit, info: emit, warn: emit, error: emit, debug: emit });
     const instant = 315532800000;
     globalThis.Date = new Proxy(Date, {
       apply: (target) => new target(instant).toString(),
@@ -37,8 +39,8 @@ export function createSandbox(root, vendor, clients) {
     };
     const control = name => stub("process." + name, "process control");
     globalThis.process = Object.freeze({ env: {}, platform: "linux", arch: "x64", versions: Object.freeze({ node }), cwd: () => cwd, exit: control("exit"), on: control("on"), nextTick: control("nextTick") });
-    return [stub, JSON.parse];
-  }`, context, { filename: "holon:stub" })(root, process.versions.node);
+    return [stub, JSON.parse, () => ({ exports: {} })];
+  }`, context, { filename: "holon:stub" })(root, process.versions.node, line => { process.stderr.write(`${line}\n`); });
   const modules = new Map(), commonjs = new Map(), builtins = new Map(), maps = new Map();
   const paths = tsconfigPaths(root);
   // clientSource is the clients module the runner was given for a path where the application has none yet.
@@ -65,10 +67,10 @@ export function createSandbox(root, vendor, clients) {
     const [, name, subpath] = specifier.match(/^((?:@[^/]+\/)?[^/]+)(\/.*)?$/) ?? fail(`Invalid specifier ${specifier}`);
     for (const dir of [...[...ancestors(referrer)].map(d => join(d, "node_modules")), ...(schemaPackages.has(name) ? [vendor] : [])]) {
       const pkg = join(dir, name);
-      if (existsSync(join(pkg, "package.json"))) {
+      if (hasFile(join(pkg, "package.json"))) {
         const manifest = manifestOf(pkg), sub = `.${subpath ?? ""}`;
         const target = (manifest.exports === undefined ? (sub === "." ? manifest.main ?? "index.js" : sub) : mapTarget(manifest.exports, sub, conditions)) ?? fail(`${manifest.name} does not export ${sub}`);
-        return { file: realpathSync(candidate(join(pkg, target)) ?? fail(`Cannot find ${join(pkg, target)}`)) };
+        return { file: candidate(join(pkg, target)) ?? fail(`Cannot find ${join(pkg, target)}`) };
       }
     }
     throw new MissingPackage(`Cannot find package ${name} imported from ${referrer}; install the application's dependencies or commit holon-contract.json`, { cause: name });
@@ -113,7 +115,7 @@ export function createSandbox(root, vendor, clients) {
 
   function require(file) {
     if (commonjs.has(file)) return commonjs.get(file).exports;
-    const record = { exports: {} };
+    const record = makeRecord();
     commonjs.set(file, record);
     if (formatOf(file) === "json") return (record.exports = parse(readFileSync(file, "utf8")));
     if (file.endsWith(".node")) throw new Error(`${file} is a native addon: contract evaluation runs JavaScript only`);
@@ -146,8 +148,8 @@ export function createSandbox(root, vendor, clients) {
   }
 
   return {
-    import: async file => (await evaluate(load(realpathSync(file)))).namespace,
-    resolve: (specifier, referrer) => resolveSpecifier(specifier, realpathSync(referrer), ["import", "node"]).file,
+    import: async file => (await evaluate(load(realpath(file)))).namespace,
+    resolve: (specifier, referrer) => resolveSpecifier(specifier, realpath(referrer), ["import", "node"]).file,
     diagnostic(error) {
       let text = String(error?.stack ?? error).replace(/(file:\/\/[^\s):]+):(\d+):(\d+)/g, (_, url, line, column) => {
         const entry = maps.get(url)?.findEntry(line - 1, column - 1), path = fileURLToPath(url);
@@ -161,9 +163,12 @@ export function createSandbox(root, vendor, clients) {
   };
 }
 
+const realpath = path => realpathSync.native(path);
+const readable = path => !process.permission || process.permission.has("fs.read", path);
+const hasFile = path => { try { return readable(path) && existsSync(path); } catch { return false; } };
 const manifestOf = d => JSON.parse(readFileSync(join(d, "package.json"), "utf8"));
 const fail = message => { throw new Error(message); };
-const packageScope = file => [...ancestors(file)].find(d => existsSync(join(d, "package.json")));
+const packageScope = file => [...ancestors(file)].find(d => hasFile(join(d, "package.json")));
 
 function formatOf(file) {
   if (file.endsWith(".json")) return "json";
@@ -183,7 +188,9 @@ function* ancestors(file) {
 function candidate(path) {
   const typed = path.replace(/\.(m|c)?js$/, (_, kind) => `.${kind ?? ""}ts`);
   for (const option of [path, ...(typed !== path ? [typed] : []), ...extensions.map(extension => path + extension)]) {
-    if (existsSync(option) && statSync(option).isFile()) return realpathSync(option);
+    if (!hasFile(option) || !statSync(option).isFile()) continue;
+    const real = realpath(option);
+    if (readable(real)) return real;
   }
 }
 
@@ -212,10 +219,10 @@ function conditional(value, match, conditions) {
 }
 
 function tsconfigPaths(root) {
-  const file = ts.findConfigFile(root, ts.sys.fileExists);
+  const file = ts.findConfigFile(root, hasFile);
   if (!file) return () => [];
   const { config } = ts.readConfigFile(file, ts.sys.readFile);
-  const { options } = ts.parseJsonConfigFileContent(config ?? {}, { ...ts.sys, readDirectory: () => [] }, dirname(file));
+  const { options } = ts.parseJsonConfigFileContent(config ?? {}, { ...ts.sys, fileExists: hasFile, readDirectory: () => [] }, dirname(file));
   const base = options.baseUrl ?? options.pathsBasePath, entries = Object.entries(options.paths ?? {});
   return specifier => entries.flatMap(([pattern, targets]) => {
     const [prefix, suffix] = pattern.split("*");
