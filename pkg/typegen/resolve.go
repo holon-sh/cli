@@ -42,11 +42,10 @@ import (
 const (
 	ContractFile   = "holon-contract.json"
 	unversioned    = "0.0.0"
-	tscRunner      = `const r=require("node:module").createRequire(process.cwd()+"/package.json"),p=r.resolve("typescript/package.json"),bin=require(p).bin,b=require("node:path").join(require("node:path").dirname(p),typeof bin==="string"?bin:bin.tsc),res=require("node:child_process").spawnSync(process.execPath,[b,...process.argv.slice(1)],{stdio:"inherit"});if(res.error)throw res.error;process.exit(res.status??1)`
-	tscExtraRunner = `const fs=require("node:fs"),os=require("node:os"),p=require("node:path"),cp=require("node:child_process"),cr=require("node:crypto"),r=require("node:module").createRequire(process.cwd()+"/package.json");
+	tscPreamble    = `const p=require("node:path"),cp=require("node:child_process"),r=require("node:module").createRequire(process.cwd()+"/package.json"),pkg=r.resolve("typescript/package.json"),bin=require(pkg).bin,b=p.join(p.dirname(pkg),typeof bin==="string"?bin:bin.tsc),spawn=(args,o={stdio:"inherit"})=>{const res=cp.spawnSync(process.execPath,[b,...args],o);if(res.error)throw res.error;return res},run=(args,cwd)=>spawn(args,cwd?{cwd,stdio:"inherit"}:{stdio:"inherit"}).status??1;`
+	tscRunner      = tscPreamble + `process.exit(run(process.argv.slice(1)));`
+	tscExtraRunner = tscPreamble + `const fs=require("node:fs"),os=require("node:os"),cr=require("node:crypto");
 let ts;try{ts=r("typescript")}catch{}
-const pkg=r.resolve("typescript/package.json"),bin=require(pkg).bin,b=p.join(p.dirname(pkg),typeof bin==="string"?bin:bin.tsc);
-const run=args=>{const res=cp.spawnSync(process.execPath,[b,...args],{stdio:"inherit"});if(res.error)throw res.error;return res.status??1};
 if(typeof ts?.createProgram==="function"){
 const h={getCanonicalFileName:f=>f,getCurrentDirectory:()=>process.cwd(),getNewLine:()=>"\n"},f=ts.findConfigFile(process.cwd(),ts.sys.fileExists);
 if(!f)process.exit(run(["--noEmit"]));
@@ -59,11 +58,12 @@ if(d.length){process.stdout.write(ts.formatDiagnostics(d,h));process.exit(2)}
 process.exit(0);
 }
 const norm=f=>{try{return fs.realpathSync(f)}catch{return p.resolve(f)}};
-const showConfig=args=>{const res=cp.spawnSync(process.execPath,[b,"--showConfig",...args],{encoding:"utf8",maxBuffer:64*1024*1024});if(res.error)throw res.error;if(res.status!==0){process.stdout.write(res.stdout||"");process.stderr.write(res.stderr||"");throw{code:res.status??1}}return JSON.parse(res.stdout)};
+const showConfig=args=>{const res=spawn(["--showConfig",...args],{encoding:"utf8",maxBuffer:64*1024*1024});if(res.status!==0){process.stdout.write(res.stdout||"");process.stderr.write(res.stderr||"");throw{code:res.status??1}}return JSON.parse(res.stdout)};
 const resolveRefCfg=(baseDir,refPath)=>{const abs=p.resolve(baseDir,refPath);try{if(fs.statSync(abs).isDirectory())return p.join(abs,"tsconfig.json")}catch{}return abs};
 const hasOutImport=(cDir,outDir)=>{let pkgDir;for(let d=cDir;;d=p.dirname(d)){try{if(fs.statSync(p.join(d,"package.json")).isFile()){pkgDir=d;break}}catch{}if(p.dirname(d)===d)break}if(!pkgDir)return false;let doc;try{doc=JSON.parse(fs.readFileSync(p.join(pkgDir,"package.json"),"utf8"))}catch{return false}const realC=norm(cDir),realP=norm(pkgDir),absOut=p.resolve(realC,outDir);const walk=v=>{if(typeof v==="string"){if(!v.startsWith("./")&&!v.startsWith("/"))return false;const rel=p.relative(absOut,p.resolve(realP,v));return!rel.startsWith("..")&&!p.isAbsolute(rel)}return Array.isArray(v)?v.some(walk):v&&typeof v==="object"?Object.values(v).some(walk):false};return walk(doc?.imports)||walk(doc?.exports)};
 const copyOut=(src,dst,seen=new Set())=>{const r=norm(src);if(seen.has(r))return;seen.add(r);fs.mkdirSync(dst,{recursive:true});let ents=[];try{ents=fs.readdirSync(src)}catch{}for(const e of ents){if(e==="node_modules"||e.startsWith(".holon-tsconfig-"))continue;const s=p.join(src,e),d=p.join(dst,e);try{const st=fs.statSync(s);if(st.isDirectory())copyOut(s,d,seen);else if(st.isFile())fs.copyFileSync(s,d)}catch{}}};
-const expandDir=(root,dstRoot,target,skip,leaf)=>{const segs=p.relative(root,target).split(p.sep).filter(Boolean);let s=root,d=dstRoot;fs.mkdirSync(d,{recursive:true});for(const seg of segs){const ns=p.join(s,seg),nd=p.join(d,seg);try{if(fs.lstatSync(nd).isSymbolicLink())fs.unlinkSync(nd)}catch{}let ents=[];try{ents=fs.readdirSync(s)}catch{}for(const ent of ents){if(ent===seg||ent.startsWith(".holon-tsconfig-"))continue;const es=p.join(s,ent),ed=p.join(d,ent);if(es===skip)continue;try{fs.lstatSync(ed);continue}catch{}let isD=false;try{isD=fs.statSync(es).isDirectory()}catch{}try{fs.symlinkSync(es,ed,isD?"junction":"file")}catch{}}fs.mkdirSync(nd,{recursive:true});s=ns;d=nd}if(leaf)leaf(s,d);else{let ents=[];try{ents=fs.readdirSync(s)}catch{}for(const ent of ents){if(ent.startsWith(".holon-tsconfig-"))continue;const es=p.join(s,ent),ed=p.join(d,ent);if(es===skip)continue;try{fs.lstatSync(ed);continue}catch{}let isD=false;try{isD=fs.statSync(es).isDirectory()}catch{}try{fs.symlinkSync(es,ed,isD?"junction":"file")}catch{}}}};
+const linkDir=(s,d,skip,omit)=>{let ents=[];try{ents=fs.readdirSync(s)}catch{}for(const ent of ents){if(ent===omit||ent.startsWith(".holon-tsconfig-"))continue;const es=p.join(s,ent),ed=p.join(d,ent);if(es===skip)continue;try{fs.lstatSync(ed);continue}catch{}let isD=false;try{isD=fs.statSync(es).isDirectory()}catch{}try{fs.symlinkSync(es,ed,isD?"junction":"file")}catch{}}};
+const expandDir=(root,dstRoot,target,skip,leaf)=>{const segs=p.relative(root,target).split(p.sep).filter(Boolean);let s=root,d=dstRoot;fs.mkdirSync(d,{recursive:true});for(const seg of segs){const ns=p.join(s,seg),nd=p.join(d,seg);try{if(fs.lstatSync(nd).isSymbolicLink())fs.unlinkSync(nd)}catch{}linkDir(s,d,skip,seg);fs.mkdirSync(nd,{recursive:true});s=ns;d=nd}if(leaf)leaf(s,d);else linkDir(s,d,skip)};
 let cfgPath;
 for(let d=process.cwd();;d=p.dirname(d)){const f=p.join(d,"tsconfig.json");try{if(fs.statSync(f).isFile()){cfgPath=f;break}}catch{}if(p.dirname(d)===d)break}
 if(!cfgPath)process.exit(run(["--noEmit"]));
@@ -80,6 +80,7 @@ const fsRoot=p.parse(realCfgDir).root;
 const useMirror=outsideRoot&&!!realOut&&files.length>0&&p.parse(realOut).root===fsRoot&&hasOutImport(cfgDir,opts.outDir);
 const tmp=fs.mkdtempSync(p.join(os.tmpdir(),"holon-tsc-")),cleanup=[];
 let code=1,cfgIdx=0;
+const setInfo=(co,name)=>{if(opts.incremental||opts.composite||opts.tsBuildInfoFile)co.tsBuildInfoFile=p.join(tmp,name+".tsbuildinfo")};
 const allocCfg=dir=>{const name=".holon-tsconfig-"+process.pid+"-"+(cfgIdx++)+"-"+cr.randomBytes(4).toString("hex")+".json",f=p.join(dir,name);try{fs.writeFileSync(f,"",{flag:"wx"});cleanup.push(f);return f}catch{const fb=p.join(tmp,name);fs.writeFileSync(fb,"",{flag:"wx"});return fb}};
 try{
 let mir=null,tmpRoot=null;
@@ -102,29 +103,24 @@ const mirFiles=files.map(remap),mirAll=[...new Set([...mirFiles,...missing.map(r
 const mirRootDirs=opts.rootDirs?.length?opts.rootDirs.map(x=>remap(p.resolve(cfgDir,x))):null;
 const writeMir=(co,list)=>{const cFile=p.join(mir,".holon-m-"+(cfgIdx++)+".json"),doc={extends:cfgPath,compilerOptions:mirRootDirs?{...co,rootDirs:mirRootDirs}:co,files:list,include:[]};if(docRefs.length)doc.references=docRefs;fs.writeFileSync(cFile,JSON.stringify(doc));return cFile};
 const step1Co={noEmit:true,outDir:mirOut,rootDir:mirRoot};
-if(opts.incremental||opts.composite||opts.tsBuildInfoFile)step1Co.tsBuildInfoFile=p.join(tmp,"step1.tsbuildinfo");
-const r1=cp.spawnSync(process.execPath,[b,"--noEmit","-p",writeMir(step1Co,mirFiles)],{cwd:mir,stdio:"inherit"});
-if(r1.error)throw r1.error;
-code=r1.status??1;
+setInfo(step1Co,"step1");
+code=run(["--noEmit","-p",writeMir(step1Co,mirFiles)],mir);
 if(code===0){
 const realEff=norm(effRoot),dExt={".mts":".d.mts",".mjs":".d.mts",".cts":".d.cts",".cjs":".d.cts"},jExt={".mts":".mjs",".mjs":".mjs",".cts":".cjs",".cjs":".cjs"};
 for(const f of files){if(/\.d\.[cm]?ts$/i.test(f)||!/\.[cm]?[jt]sx?$/i.test(f))continue;const rel=p.relative(realEff,norm(f));if(rel.startsWith("..")||p.isAbsolute(rel))continue;const ext=p.extname(rel),low=ext.toLowerCase(),base=p.join(mirOut,rel.slice(0,-ext.length));for(const suf of [dExt[low]||".d.ts",(dExt[low]||".d.ts")+".map",jExt[low]||".js",(jExt[low]||".js")+".map"])fs.rmSync(base+suf,{force:true})}
 const emitCo={noEmit:false,declaration:true,emitDeclarationOnly:true,noEmitOnError:false,outDir:mirOut,declarationDir:mirOut,rootDir:mirRoot};
 if(opts.outFile)emitCo.outFile=null;
-if(opts.incremental||opts.composite||opts.tsBuildInfoFile)emitCo.tsBuildInfoFile=p.join(tmp,"emit.tsbuildinfo");
-const re=cp.spawnSync(process.execPath,[b,"-p",writeMir(emitCo,mirFiles)],{cwd:mir,encoding:"utf8",maxBuffer:64*1024*1024});
-if(re.error)throw re.error;
+setInfo(emitCo,"emit");
+spawn(["-p",writeMir(emitCo,mirFiles)],{cwd:mir,encoding:"utf8",maxBuffer:64*1024*1024});
 const chkCo={noEmit:true,rootDir:null,outDir:null};
 if(opts.declarationDir)chkCo.declarationDir=null;
 if(opts.outFile)chkCo.outFile=null;
-if(opts.incremental||opts.composite||opts.tsBuildInfoFile)chkCo.tsBuildInfoFile=p.join(tmp,"check.tsbuildinfo");
-const r2=cp.spawnSync(process.execPath,[b,"--noEmit","-p",writeMir(chkCo,mirAll)],{cwd:mir,stdio:"inherit"});
-if(r2.error)throw r2.error;
-code=r2.status??1;
+setInfo(chkCo,"check");
+code=run(["--noEmit","-p",writeMir(chkCo,mirAll)],mir);
 }
 }else{
 const co={noEmit:true};
-if(opts.incremental||opts.composite||opts.tsBuildInfoFile)co.tsBuildInfoFile=p.join(tmp,"check.tsbuildinfo");
+setInfo(co,"check");
 if(outsideRoot){
 if(opts.rootDir)co.rootDir=null;
 if(opts.outDir)co.outDir=null;

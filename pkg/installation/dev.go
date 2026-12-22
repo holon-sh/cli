@@ -31,7 +31,6 @@ import (
 	"github.com/holon-sh/cli/pkg/recipe"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
-	"github.com/holon-sh/protocol/hookartifact"
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
@@ -783,19 +782,8 @@ func overlayPlan(root, entry string, page bool) (runtimecontract.Plan, []string,
 		_, _ = inputs.Hash().Write(data)
 	}
 	plan := runtimecontract.Plan{Install: runtimecontract.Install{Inputs: inputs.Digest().String(), Commands: steps.Install}, Start: slices.Concat(steps.Serve, []string{entry})}
-	var hook []string
-	build := steps.Build
-	if hooks, err := hookartifact.Discover(source); err == nil {
-		if i := slices.IndexFunc(hooks, func(h protocol.Hook) bool { return h.Event == "pre-deploy" }); i >= 0 {
-			hook = recipe.HookCommand(hooks[i])
-			build = build[:len(build)-1]
-			if len(build) == 0 {
-				build = nil
-			}
-		}
-	}
 	if page {
-		plan.Prepare = build
+		plan.Prepare = steps.Build
 	}
-	return plan, hook, nil
+	return plan, steps.PreDeploy, nil
 }

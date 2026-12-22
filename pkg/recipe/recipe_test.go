@@ -10,6 +10,7 @@ import (
 	"testing/fstest"
 
 	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/protocol/hookartifact"
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
@@ -19,9 +20,9 @@ func TestRead(t *testing.T) {
 	node := []string{"node_modules/.bin/holon-serve"}
 	npm := Deploy{Install: [][]string{{"npm", "install"}}, Freeze: modules}
 	pnpmState := []string{"rm", "-f", "node_modules/.modules.yaml", "node_modules/.pnpm-workspace-state-v1.json"}
-	pyPreDeploy := HookCommand(protocol.Hook{Event: "pre-deploy", Path: "hooks/pre-deploy.py", Runtime: "python"})
-	tsPreDeploy := HookCommand(protocol.Hook{Event: "pre-deploy", Path: "hooks/pre-deploy.ts", Runtime: "node"})
-	execPreDeploy := HookCommand(protocol.Hook{Event: "pre-deploy", Path: "hooks/pre-deploy", Runtime: "executable"})
+	pyPreDeploy := hookartifact.Command(protocol.Hook{Event: "pre-deploy", Path: "hooks/pre-deploy.py", Runtime: "python"})
+	tsPreDeploy := hookartifact.Command(protocol.Hook{Event: "pre-deploy", Path: "hooks/pre-deploy.ts", Runtime: "node"})
+	execPreDeploy := hookartifact.Command(protocol.Hook{Event: "pre-deploy", Path: "hooks/pre-deploy", Runtime: "executable"})
 	for _, test := range []struct {
 		name    string
 		files   map[string]string
@@ -86,10 +87,11 @@ func TestRead(t *testing.T) {
 				"hooks/pre-delete.py": "def run(): pass\n", "hooks/post-delete.py": "def run(): pass\n",
 			},
 			want: Recipe{
-				Inputs:  []string{"pyproject.toml", "uv.lock", "package.json"},
-				Install: [][]string{{"uv", "sync"}, {"npm", "install"}},
-				Build:   [][]string{{"npm", "run", "build"}, pyPreDeploy},
-				Serve:   []string{".venv/bin/python", "-m", "holon.serve"},
+				Inputs:    []string{"pyproject.toml", "uv.lock", "package.json"},
+				Install:   [][]string{{"uv", "sync"}, {"npm", "install"}},
+				Build:     [][]string{{"npm", "run", "build"}},
+				PreDeploy: pyPreDeploy,
+				Serve:     []string{".venv/bin/python", "-m", "holon.serve"},
 				Deploy: Deploy{
 					Install: [][]string{{"uv", "sync", "--locked", "--no-dev"}, {"npm", "install"}},
 					Build:   [][]string{{"npm", "run", "build"}, {"rm", "-rf", "node_modules"}},
@@ -102,7 +104,7 @@ func TestRead(t *testing.T) {
 			files: map[string]string{"package.json": page, "hooks/pre-deploy.ts": "export function run() {}\n"},
 			want: Recipe{
 				Inputs: []string{"package.json"}, Install: [][]string{{"npm", "install"}},
-				Build: [][]string{{"npm", "run", "build"}, tsPreDeploy}, Serve: node,
+				Build: [][]string{{"npm", "run", "build"}}, PreDeploy: tsPreDeploy, Serve: node,
 				Deploy: Deploy{Install: [][]string{{"npm", "install"}}, Build: [][]string{{"npm", "run", "build"}}, Freeze: modules},
 			},
 		},
@@ -110,7 +112,7 @@ func TestRead(t *testing.T) {
 			name:  "executable pre-deploy",
 			files: map[string]string{"package.json": "{}", "hooks/pre-deploy": "#!/bin/sh\nexit 0\n"},
 			modes: map[string]fs.FileMode{"hooks/pre-deploy": 0o755},
-			want:  Recipe{Inputs: []string{"package.json"}, Install: [][]string{{"npm", "install"}}, Build: [][]string{execPreDeploy}, Serve: node, Deploy: npm},
+			want:  Recipe{Inputs: []string{"package.json"}, Install: [][]string{{"npm", "install"}}, PreDeploy: execPreDeploy, Serve: node, Deploy: npm},
 		},
 		{
 			name:  "only non-pre-deploy hooks leave Build empty",
@@ -150,7 +152,7 @@ func TestNodeHookPreservesExitCode(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "hooks", "pre-deploy.ts"), []byte("export function run() { process.exitCode = 1; }\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	argv := HookCommand(protocol.Hook{Event: "pre-deploy", Path: "hooks/pre-deploy.ts", Runtime: "node"})
+	argv := hookartifact.Command(protocol.Hook{Event: "pre-deploy", Path: "hooks/pre-deploy.ts", Runtime: "node"})
 	cmd := exec.CommandContext(t.Context(), argv[0], argv[1:]...)
 	cmd.Dir = dir
 	if err := cmd.Run(); err == nil {

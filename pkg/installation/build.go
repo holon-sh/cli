@@ -21,10 +21,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
-	"github.com/swaggest/jsonschema-go"
-	"github.com/swaggest/refl"
 	"go.yaml.in/yaml/v4"
 	"golang.org/x/sync/errgroup"
 	"oras.land/oras-go/v2"
@@ -68,8 +67,8 @@ var (
 )
 
 type manifestSpec struct {
-	Origin  string        `description:"Installation this project runs on, such as acme.holon.tools. --origin and HOLON_ORIGIN override it." json:"origin,omitempty"`
-	Apps    []manifestApp `description:"Applications in this project." json:"apps,omitempty"`
+	Origin  string        `json:"origin,omitempty" jsonschema:"Installation this project runs on, such as acme.holon.tools. --origin and HOLON_ORIGIN override it."`
+	Apps    []manifestApp `json:"apps,omitempty" jsonschema:"Applications in this project."`
 	file    string
 	sources []manifestApp
 }
@@ -83,17 +82,15 @@ type resolvedApp struct {
 }
 
 type manifestApp struct {
-	Mount      string `description:"Browser path; defaults to /APP. Use / for the origin root." json:"mount,omitempty"`
-	Name       string `description:"Unique app DNS label." json:"name,omitempty" required:"true"`
-	Image      string `description:"SHA-256-pinned OCI image." json:"image,omitempty"`
-	Descriptor string `description:"Image apps only: relative path of the image's server.json, which declares its inputs, egress and the apps it requires." json:"descriptor,omitempty"`
-	Path       string `description:"Relative source directory." json:"path,omitempty"`
+	Mount      string `json:"mount,omitempty" jsonschema:"Browser path; defaults to /APP. Use / for the origin root."`
+	Name       string `json:"name" jsonschema:"Unique app DNS label."`
+	Image      string `json:"image,omitempty" jsonschema:"SHA-256-pinned OCI image."`
+	Descriptor string `json:"descriptor,omitempty" jsonschema:"Image apps only: relative path of the image's server.json, which declares its inputs, egress and the apps it requires."`
+	Path       string `json:"path,omitempty" jsonschema:"Relative source directory."`
 	registry   *protocol.RegistryRef
 	remote     string
 	resolved   resolvedApp
 }
-
-func (manifestApp) Description() string { return "Declare exactly one source: path or image." }
 
 func poll(ctx context.Context, interval time.Duration, fn func(context.Context) (bool, error)) error {
 	for {
@@ -452,61 +449,97 @@ func readServerDescriptor(p string) (*mcpregistry.Descriptor, error) {
 	return mcpregistry.ParseLocalDescriptor(data)
 }
 
-func marshalJSONSchema(v any, id, title, desc string, setup func(*jsonschema.Reflector), opts ...func(*jsonschema.ReflectContext)) ([]byte, error) {
-	reflector := jsonschema.Reflector{DefaultOptions: []func(*jsonschema.ReflectContext){
-		jsonschema.InterceptProp(func(p jsonschema.InterceptPropParams) error {
-			if p.Processed && p.PropertySchema.Items != nil {
-				return refl.PopulateFieldsFromTags(p.PropertySchema.Items.SchemaOrBool.TypeObject, p.Field.Tag, func(o *refl.FieldsFromTagsOptions) { o.TagPrefix = "items." })
-			}
-			return nil
-		}),
-		jsonschema.InterceptSchema(func(p jsonschema.InterceptSchemaParams) (bool, error) {
-			if t := refl.DeepIndirect(p.Value.Type()); p.Processed && t.Kind() == reflect.Struct && (t.Name() != "" || len(p.Schema.Properties) == 0) {
-				p.Schema.AdditionalProperties = &jsonschema.SchemaOrBool{TypeBoolean: new(false)}
-			}
-			return false, nil
-		}),
-	}}
-	if setup != nil {
-		setup(&reflector)
-	}
-	reflected, err := reflector.Reflect(v, opts...)
-	if err != nil {
-		return nil, err
-	}
-	reflected.WithID(id).WithSchema("https://json-schema.org/draft/2020-12/schema").WithTitle(title).WithDescription(desc)
-	return json.MarshalIndent(reflected, "", "  ")
+func marshalJSONSchema(s *jsonschema.Schema, id, title, desc string) ([]byte, error) {
+	s.ID, s.Schema, s.Title, s.Description = id, "https://json-schema.org/draft/2020-12/schema", title, desc
+	return json.MarshalIndent(s, "", "  ")
 }
 
 func ProjectJSONSchema() ([]byte, error) {
-	return marshalJSONSchema(manifestSpec{}, "https://holon.sh/schema/v1/project.schema.json", "Holon project manifest",
-		"Field reference for holon.yaml. Declare at least one app. The CLI validates source choices, app names, paths, and references.", nil,
-		jsonschema.InterceptNullability(func(p jsonschema.InterceptNullabilityParams) { p.Schema.RemoveType(jsonschema.Null) }))
+	s, err := jsonschema.For[manifestSpec](nil)
+	if err != nil {
+		return nil, err
+	}
+	apps := s.Properties["apps"]
+	apps.Type, apps.Types = "array", nil
+	apps.Items.Description = "Declare exactly one source: path or image."
+	return marshalJSONSchema(s, "https://holon.sh/schema/v1/project.schema.json", "Holon project manifest",
+		"Field reference for holon.yaml. Declare at least one app. The CLI validates source choices, app names, paths, and references.")
 }
 
 func ServerJSONSchema() ([]byte, error) {
-	type Delegation struct {
-		MayAct bool `description:"Whether the required app may act for this server: a call it makes as this server counts as this server's own, for a person who lets this server act for them." json:"mayAct,omitempty"`
+	type (
+		delegation struct {
+			MayAct bool `json:"mayAct,omitempty" jsonschema:"Whether the required app may act for this server: a call it makes as this server counts as this server's own, for a person who lets this server act for them."`
+		}
+		registryRequirement struct {
+			Name     string `json:"name" jsonschema:"MCP Registry server identity in namespace/name form."`
+			Version  string `json:"version" jsonschema:"Exact server version; ranges and latest are unsupported."`
+			Registry string `json:"registry,omitempty" jsonschema:"Registry URL; defaults to https://registry.modelcontextprotocol.io."`
+			delegation
+		}
+		endpointRequirement struct {
+			URL string `json:"url" jsonschema:"URL of a running MCP server."`
+			delegation
+		}
+		egressDestination struct {
+			Host  string  `json:"host" jsonschema:"Exact DNS hostname or public IP address; {NAME} stands for a non-secret input."`
+			Ports []int32 `json:"ports" jsonschema:"Nonempty list of TCP ports from 1 to 65535."`
+		}
+		document struct {
+			Meta struct {
+				Publisher struct {
+					Holon mcpregistry.HolonMetadata `json:"sh.holon,omitempty"`
+				} `json:"io.modelcontextprotocol.registry/publisher-provided,omitempty"`
+			} `json:"_meta,omitempty"`
+		}
+	)
+	var firstErr error
+	infer := func(t reflect.Type, opts *jsonschema.ForOptions) *jsonschema.Schema {
+		if firstErr != nil {
+			return nil
+		}
+		s, err := jsonschema.ForType(t, opts)
+		firstErr = err
+		return s
 	}
-	type registryRequirement struct {
-		protocol.RegistryRef
-		Delegation
+	del := infer(reflect.TypeFor[delegation](), nil)
+	reg := infer(reflect.TypeFor[registryRequirement](), nil)
+	ep := infer(reflect.TypeFor[endpointRequirement](), nil)
+	dest := infer(reflect.TypeFor[egressDestination](), nil)
+	if firstErr != nil {
+		return nil, firstErr
 	}
-	type endpointRequirement struct {
-		URL string `description:"URL of a running MCP server." format:"uri" json:"url" required:"true"`
-		Delegation
+	ep.Properties["url"].Format = "uri"
+	ports := dest.Properties["ports"]
+	ports.Type, ports.Types, ports.MinItems = "array", nil, new(1)
+	ports.Items.Minimum, ports.Items.Maximum = new(1.0), new(65535.0)
+	s, err := jsonschema.For[document](&jsonschema.ForOptions{TypeSchemas: map[reflect.Type]*jsonschema.Schema{
+		reflect.TypeFor[mcpregistry.Requirement](): {OneOf: []*jsonschema.Schema{del, reg, ep}},
+		reflect.TypeFor[protocol.Reach]():          {Type: "string", Enum: []any{protocol.ReachPerson}},
+		reflect.TypeFor[protocol.Egress]():         {Type: "array", Items: dest},
+	}})
+	if err != nil {
+		return nil, err
 	}
-	return marshalJSONSchema(struct {
-		Meta struct {
-			Publisher struct {
-				Holon mcpregistry.HolonMetadata `json:"sh.holon,omitempty"`
-			} `json:"io.modelcontextprotocol.registry/publisher-provided,omitempty"`
-		} `json:"_meta,omitempty"`
-	}{}, "https://holon.sh/schema/v1/server.schema.json", "Holon server metadata",
-		"Holon publisher metadata in server.json. Standard descriptor fields are defined by the MCP Registry specification.",
-		func(r *jsonschema.Reflector) {
-			r.AddTypeMapping(mcpregistry.Requirement{}, jsonschema.OneOf(Delegation{}, registryRequirement{}, endpointRequirement{}))
-		})
+	meta := s.Properties["_meta"]
+	pub := meta.Properties[mcpregistry.PublisherMetadata]
+	s.AdditionalProperties, meta.AdditionalProperties, pub.AdditionalProperties = nil, nil, nil
+	holon := pub.Properties["sh.holon"]
+	holon.Properties["requires"].Type, holon.Properties["requires"].Types = "", []string{"object", "null"}
+	for _, item := range []struct {
+		field            string
+		maxItems, maxLen int
+		pattern          string
+	}{
+		{"bindings", 64, 49, "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"},
+		{"wellKnown", 16, 128, "^[a-z0-9]([-._a-z0-9]*[a-z0-9])?$"},
+	} {
+		p := holon.Properties[item.field]
+		p.Type, p.Types, p.MaxItems, p.UniqueItems = "array", nil, new(item.maxItems), true
+		p.Items.MaxLength, p.Items.Pattern = new(item.maxLen), item.pattern
+	}
+	return marshalJSONSchema(s, "https://holon.sh/schema/v1/server.schema.json", "Holon server metadata",
+		"Holon publisher metadata in server.json. Standard descriptor fields are defined by the MCP Registry specification.")
 }
 
 type buildOptions struct {
@@ -530,7 +563,9 @@ func snapshotApp(app manifestApp, snapDir string) (root, fp, entry string, err e
 	}
 	root = filepath.Join(snapDir, "sources", app.Name)
 	if fp, err = snapshotSource(app, root); err == nil {
-		entry, err = sourceAppEntry(app, root)
+		if _, err = hookartifact.Discover(os.DirFS(root)); err == nil {
+			entry, err = sourceAppEntry(app, root)
+		}
 	}
 	return root, fp, entry, err
 }
@@ -1251,9 +1286,6 @@ func snapshotSource(app manifestApp, destination string) (string, error) {
 }
 
 func sourceAppEntry(app manifestApp, root string) (string, error) {
-	if _, err := hookartifact.Discover(os.DirFS(root)); err != nil {
-		return "", err
-	}
 	entry, err := typegen.SourceEntry(root)
 	if err != nil {
 		return "", err

@@ -21,8 +21,8 @@ import (
 
 	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
-	"github.com/holon-sh/cli/pkg/recipe"
 	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/protocol/hookartifact"
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
@@ -603,8 +603,8 @@ func TestDevPreDeployHookAndBindings(t *testing.T) {
 		"gamma/package.json":        `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`,
 		"gamma/hooks/pre-deploy.ts": "export function run() {}\n",
 	}
-	alphaHook := recipe.HookCommand(protocol.Hook{Event: "pre-deploy", Path: "hooks/pre-deploy.py", Runtime: "python"})
-	gammaHook := recipe.HookCommand(protocol.Hook{Event: "pre-deploy", Path: "hooks/pre-deploy.ts", Runtime: "node"})
+	alphaHook := hookartifact.Command(protocol.Hook{Event: "pre-deploy", Path: "hooks/pre-deploy.py", Runtime: "python"})
+	gammaHook := hookartifact.Command(protocol.Hook{Event: "pre-deploy", Path: "hooks/pre-deploy.ts", Runtime: "node"})
 	prepares := func(t *testing.T, reloads []sentSource, app string) (out [][][]string) {
 		for _, r := range reloads {
 			if r.App == app {
