@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 )
 
@@ -47,6 +48,25 @@ func ReadLimited(reader io.Reader, limit int64) ([]byte, error) {
 		return nil, ErrContentTooLarge
 	}
 	return data, err
+}
+
+func ReadRegularFile(p, label string, limit int64) ([]byte, error) {
+	info, err := os.Lstat(p)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", label, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s must be a regular file, not a symlink or directory: %s", label, p)
+	}
+	if limit <= 0 {
+		return os.ReadFile(p)
+	}
+	file, err := os.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	return ReadLimited(file, limit)
 }
 
 // PathInside reports whether path is dir or lies under it, once both have their symlinks resolved.
