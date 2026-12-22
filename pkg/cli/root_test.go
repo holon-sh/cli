@@ -140,6 +140,34 @@ func TestContractOfAPathSource(t *testing.T) {
 		t.Fatalf("committed contract = %s, %v", data, err)
 	}
 	run(t, true, "types", "generate", "--contract", dir, "-s", dir)
+
+	nodeModules, err := filepath.Abs("../../tooling/typescript/node_modules")
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	shop := filepath.Join(parent, "shop")
+	testfiles.Write(t, shop, map[string]string{
+		"package.json":                             `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
+		"server.py":                                pythonServer,
+		"server.json":                              `{"name":"example.com/shop","version":"1.0.0","description":"Shop"}`,
+		".gitignore":                               "node_modules\n",
+		"contracts/orders/" + typegen.ContractFile: output,
+	})
+	if err := os.Symlink(nodeModules, filepath.Join(shop, "node_modules")); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(shop)
+	run(t, false, "types", "generate", "-s", "orders=./contracts/orders")
+	if _, err := os.Stat(filepath.Join(shop, "generated", "holon-sh", "tools", "orders", "index.mjs")); err != nil {
+		t.Fatalf("vendored contract dir did not generate orders client: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(shop, "generated", "holon-sh", "tools", "shop", "index.d.mts")); err != nil {
+		t.Fatalf("vendored contract dir overwrote own server: %v", err)
+	}
 }
 
 func ordersServer(t *testing.T) *httptest.Server {

@@ -456,20 +456,22 @@ func readCommittedContract(dir string, identity Identity) (*Document, error) {
 }
 
 func isContractJSON(p string, data []byte) bool {
-	if filepath.Base(p) == ContractFile {
-		return true
-	}
 	if !strings.EqualFold(filepath.Ext(p), ".json") {
 		return false
 	}
 	var top map[string]json.RawMessage
-	if json.Unmarshal(data, &top) != nil {
-		return false
+	if json.Unmarshal(data, &top) == nil {
+		if _, ok := top["openapi"]; ok {
+			return false
+		}
+		if _, ok := top["swagger"]; ok {
+			return false
+		}
+		if _, ok := top["identity"]; ok {
+			return true
+		}
 	}
-	_, hasIdentity := top["identity"]
-	_, hasOpenAPI := top["openapi"]
-	_, hasSwagger := top["swagger"]
-	return hasIdentity && !hasOpenAPI && !hasSwagger
+	return filepath.Base(p) == ContractFile
 }
 
 func extractSources(ctx context.Context, sources []*preparedSource, o Options, drift bool) error {
@@ -1182,7 +1184,7 @@ func prepareSource(p Path, snapshot bool) (*preparedSource, error) {
 		if doc, docErr := readCommittedContract(origin, s.metadata.Identity); docErr != nil {
 			return nil, docErr
 		} else if doc != nil {
-			s.metadata.Identity, s.metadata.Schema = doc.Identity, doc.Schema
+			s.metadata = doc.Metadata
 		}
 	}
 	if err == nil && snapshot {
