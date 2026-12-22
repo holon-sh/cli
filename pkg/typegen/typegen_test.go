@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1017,5 +1018,37 @@ export default createMcpHandler(() => {
 	doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{})
 	if err != nil || doc.Schema == nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "read_linked" {
 		t.Fatalf("ResolveDocument with linked workspace package and NODE_OPTIONS = %+v, %v", doc, err)
+	}
+}
+
+func TestTypeScriptRunnerInsideTheApp(t *testing.T) {
+	need(t, "typescript")
+	app := t.TempDir()
+	put(t, app, "package.json", `{"type":"module"}`)
+	put(t, app, "server.json", `{"name":"example.com/app","version":"1.0.0","description":"App"}`)
+	put(t, app, "server.ts", `import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
+export default createMcpHandler(() => {
+  const server = new McpServer({ name: "example.com/app", version: "1.0.0" });
+  server.registerTool("read", {}, () => ({ content: [] }));
+  return server;
+});
+`)
+	// A deploy unpacks the runner into the app's source and runs it from there.
+	deploy := func(ctx context.Context, language, toolingDir string, args []string, stdout io.Writer) error {
+		tooling := filepath.Join(".holon", "tooling")
+		if err := os.CopyFS(filepath.Join(args[0], tooling), os.DirFS(filepath.Join(toolingDir, language))); err != nil {
+			return err
+		}
+		var stderr bytes.Buffer
+		cmd := exec.CommandContext(ctx, "node", slices.Concat(RunnerCommand(language, tooling, "."), []string{"."}, args[1:])...)
+		cmd.Dir, cmd.Stdout, cmd.Stderr = args[0], stdout, &stderr
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("%w: %s", err, &stderr)
+		}
+		return nil
+	}
+	doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{Run: deploy})
+	if err != nil || doc.Schema == nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "read" {
+		t.Fatalf("ResolveDocument with the runner inside the app = %+v, %v", doc, err)
 	}
 }
