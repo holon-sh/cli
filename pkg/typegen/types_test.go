@@ -196,10 +196,12 @@ await page.close();
 		cliOnly := filepath.Join(root, "apps", "shop")
 		realTSC := must(filepath.Abs("../../tooling/typescript/node_modules/typescript/bin/tsc"))(t)
 		realTypes := must(filepath.Abs("../../tooling/typescript/node_modules/@types"))(t)
+		put(t, root, "shared/types.d.ts", `export type WorkspaceTag = "ws";`)
 		put(t, cliOnly, "node_modules/@team/config/package.json", `{"name":"@team/config","tsconfig":"./configs/base.json"}`)
 		put(t, cliOnly, "node_modules/@team/config/shared/const.ts", `export const SHARED: string = "ok";`)
 		put(t, cliOnly, "node_modules/@team/config/configs/base.json", `{"compilerOptions":{"paths":{"@shared/*":["../shared/*"],"@app/*":["${configDir}/src/*"]}}}`)
-		put(t, cliOnly, "package.json", `{"name":"app","version":"1.0.0","type":"module","imports":{"#util":"./dist/util.js","#entry":{"require":"./dist/legacy.cjs","import":"./dist/modern.mjs"}}}`)
+		put(t, cliOnly, "package.json", `{"name":"app","version":"1.0.0","type":"module","imports":{"#util":"./dist/util.js","#client":"./dist/client.js","#entry":{"require":"./dist/legacy.cjs","import":"./dist/modern.mjs"}}}`)
+		put(t, cliOnly, "dist/client.d.ts", `export declare const GENERATED: "gen";`)
 		put(t, cliOnly, "node_modules/typescript/package.json", `{"name":"typescript","version":"7.0.2","type":"module","bin":{"tsc":"./bin/tsc"},"exports":{"./package.json":"./package.json",".":"./lib/version.cjs"}}`)
 		put(t, cliOnly, "node_modules/typescript/lib/version.cjs", `module.exports = { version: "7.0.2", versionMajorMinor: "7.0" };`)
 		put(t, cliOnly, "node_modules/typescript/bin/tsc", fmt.Sprintf("import { execFileSync } from \"node:child_process\";\ntry { execFileSync(process.execPath, [%q, ...process.argv.slice(2)], { stdio: \"inherit\" }); } catch (e) { process.exitCode = e.status ?? 1; }\n", realTSC))
@@ -216,9 +218,9 @@ await page.close();
 		put(t, cliOnly, "src/legacy.cts", `export function val(): number { return 1; }`)
 		put(t, cliOnly, "src/modern.mts", `export function val(): string { return "modern"; }`)
 		put(t, cliOnly, "src/globals.ts", `import { local } from "#util"; declare global { interface AppGlobal { label: ReturnType<typeof local>; } } export {};`)
-		put(t, cliOnly, "src/server.ts", `import { SHARED } from "@shared/const.ts"; import { local } from "#util"; import { val } from "#entry"; class Secret { s = 1 } export const leaked = new Secret(); export const ok: [string, string, string, boolean] = [SHARED, local(1), val(), PKG_FLAG];`)
+		put(t, cliOnly, "src/server.ts", `import { SHARED } from "@shared/const.ts"; import { local } from "#util"; import { GENERATED } from "#client"; import { val } from "#entry"; import type { WorkspaceTag } from "../../../shared/types.js"; class Secret { s = 1 } export const leaked = new Secret(); export const ok: [string, string, "gen", string, WorkspaceTag, boolean] = [SHARED, local(1), GENERATED, val(), "ws", PKG_FLAG];`)
 		put(t, cliOnly, "src/hooks/pre-deploy.ts", `import { SHARED } from "@shared/const.ts"; import { local } from "#util"; import { tag } from "../../lib/index.js"; export async function run(g: AppGlobal) { const s: [string, string, string, string, boolean] = [SHARED, local(1), g.label, tag(1), PKG_FLAG]; return s; }`)
-		put(t, cliOnly, "hooks/pre-deploy.ts", `import { SHARED } from "@shared/const.ts"; import { local } from "@app/util.ts"; import { local as hlocal } from "#util"; import { val } from "#entry"; import { tag } from "../lib/index.js"; export async function run(g: AppGlobal) { const s: [string, string, string, string, string, string, boolean] = [SHARED, local(1), hlocal(1), val(), g.label, tag(1), PKG_FLAG]; return s; }`)
+		put(t, cliOnly, "hooks/pre-deploy.ts", `import { SHARED } from "@shared/const.ts"; import { local } from "@app/util.ts"; import { local as hlocal } from "#util"; import { GENERATED } from "#client"; import { val } from "#entry"; import { tag } from "../lib/index.js"; export async function run(g: AppGlobal) { const s: [string, string, string, "gen", string, string, string, boolean] = [SHARED, local(1), hlocal(1), GENERATED, val(), g.label, tag(1), PKG_FLAG]; return s; }`)
 		put(t, cliOnly, "hooks/post-deploy.cts", `import { val } from "#entry"; export const cjs: number = val();`)
 		put(t, cliOnly, "tsconfig.json", `{"extends":"@team/config","compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":true,"incremental":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","allowImportingTsExtensions":true,"types":["pkgtypes/client"],"rootDir":"src","outDir":"dist"},"include":["src"],"references":[{"path":"./lib"}]}`)
 		runCheck := func(dir string, spec CheckSpec) (string, error) {
@@ -250,10 +252,13 @@ await page.close();
 		if out, err := runCheck(cliOnly, CheckSpec{Language: "typescript", Extra: []string{"hooks/post-deploy.ts"}, HasConfig: true}); err != nil {
 			t.Fatalf("solution config with non-composite reference failed: %v\n%s", err, out)
 		}
-		for _, dir := range []string{filepath.Join(cliOnly, "lib", "dist"), filepath.Join(cliOnly, "sub", "dist"), filepath.Join(cliOnly, "dist")} {
+		for _, dir := range []string{filepath.Join(cliOnly, "lib", "dist"), filepath.Join(cliOnly, "sub", "dist")} {
 			if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("expected no emitted artifacts at %s, stat err=%v", dir, err)
 			}
+		}
+		if entries, err := os.ReadDir(filepath.Join(cliOnly, "dist")); err != nil || len(entries) != 1 || entries[0].Name() != "client.d.ts" {
+			t.Fatalf("unexpected workspace dist entries: %v, %v", entries, err)
 		}
 		put(t, cliOnly, "tsconfig.json", `{"extends":"@team/config","compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":true,"incremental":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","allowImportingTsExtensions":true,"types":["pkgtypes/client"],"rootDir":"src","outDir":"dist"},"include":["src"],"references":[{"path":"./lib"}]}`)
 		put(t, cliOnly, "hooks/pre-deploy.ts", `import { tag } from "../lib/index.js"; export const bad: number = tag(1);`)
