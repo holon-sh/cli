@@ -116,3 +116,37 @@ func TestWriteScaffoldsServerDescriptorForAllLanguages(t *testing.T) {
 		})
 	}
 }
+
+func TestWriteScaffoldsGoDockerfileAndDockerignore(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "orders")
+	testfiles.Write(t, dir, map[string]string{
+		"go.mod":        "module example.com/orders\n\ngo 1.27.0\n",
+		".dockerignore": ".env\n",
+	})
+	project := Project{Dir: dir, Language: "go", Name: "io.github.acme/orders"}
+	if err := project.Check(); err != nil {
+		t.Fatal(err)
+	}
+	created, changed, _, err := project.Write()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(created, "Dockerfile") || !slices.Contains(changed, ".dockerignore") {
+		t.Fatalf("created=%v changed=%v", created, changed)
+	}
+	dockerfile := testfiles.Read(t, dir, "Dockerfile")
+	for _, want := range []string{
+		`LABEL io.modelcontextprotocol.server.name="io.github.acme/orders"`,
+		"COPY --from=page /src/dist/mcp ./dist/mcp",
+		"COPY --from=page /src/dist/web /app/dist/web",
+		`go build -trimpath -o /orders .`,
+		`ENTRYPOINT ["/app/orders"]`,
+	} {
+		if !strings.Contains(dockerfile, want) {
+			t.Errorf("Dockerfile missing %q:\n%s", want, dockerfile)
+		}
+	}
+	if ignore := testfiles.Read(t, dir, ".dockerignore"); !strings.HasPrefix(ignore, ".env\n.git/\nnode_modules/\ndist/\n") {
+		t.Errorf(".dockerignore:\n%s", ignore)
+	}
+}

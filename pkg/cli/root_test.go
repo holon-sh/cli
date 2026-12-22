@@ -482,3 +482,57 @@ func TestCheckValidatesManifest(t *testing.T) {
 	})
 	run(t, false, "check", nested)
 }
+
+func TestInitGoScaffoldsDockerfileAndImageInstructions(t *testing.T) {
+	nodeModules, err := filepath.Abs("../../tooling/typescript/node_modules")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	for name, script := range map[string]string{
+		"go": `#!/bin/sh
+if [ "$1" = "get" ]; then
+  printf '\nrequire github.com/holon-sh/sdk-go v0.0.1\n' >> go.mod
+fi
+`,
+		"npm": `#!/bin/sh
+if [ "$1" = "install" ]; then
+  ln -s "` + nodeModules + `" node_modules
+fi
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	standalone := t.TempDir()
+	t.Chdir(standalone)
+	out := run(t, false, "init", "orders", "--lang", "go", "--name", "io.github.acme/orders")
+	for _, want := range []string{"cd orders", "docker build -t <registry>/orders .", "docker push <registry>/orders", "image: <registry>/orders@sha256:<digest>", "descriptor: server.json"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("standalone init output missing %q:\n%s", want, out)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(standalone, "orders", "Dockerfile")); err != nil {
+		t.Fatalf("missing Dockerfile: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(standalone, "orders", "holon.yaml")); !os.IsNotExist(err) {
+		t.Fatalf("Go init unexpectedly wrote holon.yaml: %v", err)
+	}
+
+	workspace := t.TempDir()
+	initialManifest := "apps:\n  - name: existing\n    path: existing\n"
+	testfiles.Write(t, workspace, map[string]string{"holon.yaml": initialManifest})
+	t.Chdir(workspace)
+	out = run(t, false, "init", "orders", "--lang", "go", "--name", "io.github.acme/orders")
+	for _, want := range []string{"docker build -t <registry>/orders orders", "descriptor: orders/server.json", "holon dev orders"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("workspace init output missing %q:\n%s", want, out)
+		}
+	}
+	if got := testfiles.Read(t, workspace, "holon.yaml"); got != initialManifest {
+		t.Fatalf("Go init modified workspace holon.yaml:\n%s", got)
+	}
+}

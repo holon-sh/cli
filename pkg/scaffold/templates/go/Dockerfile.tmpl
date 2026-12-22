@@ -1,0 +1,23 @@
+FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS page
+WORKDIR /src
+COPY package.json package-lock.json* tsconfig.json vite.config.ts ./
+RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
+COPY ui ./ui
+RUN npm run build
+
+FROM --platform=$BUILDPLATFORM golang:1.27 AS build
+ARG TARGETOS TARGETARCH
+WORKDIR /src
+COPY go.mod go.sum* ./
+RUN go mod download
+COPY . .
+COPY --from=page /src/dist/mcp ./dist/mcp
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -o /{{.App}} .
+
+FROM gcr.io/distroless/static-debian12:nonroot
+LABEL io.modelcontextprotocol.server.name="{{.Name}}"
+WORKDIR /app
+COPY --from=build /{{.App}} /app/{{.App}}
+COPY --from=page /src/dist/web /app/dist/web
+ENV HOST=0.0.0.0
+ENTRYPOINT ["/app/{{.App}}"]

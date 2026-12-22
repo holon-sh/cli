@@ -34,7 +34,7 @@ const (
 
 var (
 	Languages = []string{typegen.TargetGo, typegen.TargetPy, typegen.TargetTS}
-	shared    = []string{"package.json", ".gitignore", "tsconfig.json", "pyproject.toml", "go.mod", ".python-version"}
+	shared    = []string{"package.json", ".gitignore", ".dockerignore", "tsconfig.json", "pyproject.toml", "go.mod", ".python-version"}
 )
 
 func AppName(dir string) string { return typegen.ServerKey(filepath.Base(dir)) }
@@ -153,7 +153,7 @@ func (p Project) Write() (created, changed, notes []string, err error) {
 				notes = append(notes, "kept tsconfig.json: holon types check uses it, so it must include ui/ with the DOM library and the node types")
 			}
 			continue
-		case name == ".gitignore" && present:
+		case (name == ".gitignore" || name == ".dockerignore") && present:
 			data = appendLines(current, data)
 		case name == "package.json":
 			if present {
