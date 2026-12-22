@@ -28,7 +28,7 @@ LOW_LEVEL = """
     from lifespan import lifespan
     async def tools(context, params):
         return types.ListToolsResult(tools=[types.Tool(name="lookup", input_schema={"type": "object"})])
-    app = Server("low", on_list_tools=tools, lifespan=lifespan)
+    server = Server("low", on_list_tools=tools, lifespan=lifespan)
 """
 FROZEN = """
     import os, random, time
@@ -118,3 +118,20 @@ def test_effects_and_missing_packages_fail_naming_them(tmp_path):
         assert capability in diagnostic, diagnostic
     assert result["missing"]["missing"] == "uninstalled"
     assert result["typed"]["tools"] == []
+
+
+def test_module_must_expose_server_attribute(tmp_path):
+    sources = {
+        "misnamed": "from mcp.server import MCPServer\napp = MCPServer('orders')\n",
+        "wrong_type": "from mcp.server import MCPServer\nserver = 'not a server'\nother = MCPServer('orders')\n",
+        "missing": "value = 1\n",
+    }
+    for name, expected in (
+        ("misnamed", "(found app)"),
+        ("wrong_type", "(found other)"),
+        ("missing", "(found none)"),
+    ):
+        result = extract(write(tmp_path / name, {"server.py": sources[name]}))
+        assert "LookupError" in result["diagnostic"], result
+        assert "module attribute server" in result["diagnostic"], result
+        assert expected in result["diagnostic"], result
