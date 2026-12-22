@@ -97,9 +97,9 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		c, err := consumer("", dir, servers, resolve, requireRuntime, allowInstalled)
 		return []typegen.Consumer{c}, enclosingProjectFile(dir), err
 	}
-	data, err := os.ReadFile(file)
+	data, err := clientutil.ReadRegularFile(file, "manifest", 0)
 	if err != nil {
-		return nil, "", err
+		return nil, "", fmt.Errorf("read manifest %s: %w", file, err)
 	}
 	project, err := manifest.Parse(data, file)
 	if err != nil {
@@ -132,9 +132,12 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 			c, d, err = appConsumer(app.Name, paths[app.Name].Dir, paths, resolve, allowInstalled)
 		} else if app.Descriptor != "" {
 			var raw []byte
-			if raw, err = os.ReadFile(app.Descriptor); err == nil {
+			if raw, err = clientutil.ReadRegularFile(app.Descriptor, "server descriptor", mcpregistry.MaxDescriptorBytes); err == nil {
 				d, err = mcpregistry.ParseLocalDescriptor(raw)
 			}
+		}
+		if err == nil && d != nil {
+			err = d.ValidateLocal()
 		}
 		if err != nil {
 			return nil, "", fmt.Errorf("%s: %w", app.Name, err)

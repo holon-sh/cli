@@ -376,22 +376,7 @@ func declarations(apps []manifestApp) []protocol.App {
 }
 
 func readRegularFile(p, label string, limit int64) ([]byte, error) {
-	info, err := os.Lstat(p)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", label, err)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s must be a regular file, not a symlink or directory: %s", label, p)
-	}
-	if limit <= 0 {
-		return os.ReadFile(p)
-	}
-	file, err := os.Open(p)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	return clientutil.ReadLimited(file, limit)
+	return clientutil.ReadRegularFile(p, label, limit)
 }
 
 func readServerDescriptor(p string) (*mcpregistry.Descriptor, error) {

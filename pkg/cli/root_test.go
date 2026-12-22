@@ -419,8 +419,31 @@ func TestCheckValidatesManifest(t *testing.T) {
 		})
 	}
 	root := t.TempDir()
-	testfiles.Write(t, root, map[string]string{"holon.yaml": "apps:\n- name: orders\n  path: orders\n"})
-	if _, err := runCLI(t, true, "check", "-f", filepath.Join(root, "holon.yaml"), root); !strings.Contains(err.Error(), "cannot be combined") {
+	testfiles.Write(t, root, map[string]string{
+		"holon.yaml":       "apps:\n- name: orders\n  image: " + validDigest + "\n  descriptor: bad-transport.json\n",
+		"bad-transport.json": `{"name":"example.com/orders","version":"1.0.0","description":"Orders","packages":[{"registryType":"oci","transport":{"type":"streamable-http","url":"http://localhost:3000/"}}]}`,
+		"target.json":      ordersDescriptor,
+		"real.yaml":        "apps:\n- name: orders\n  image: " + validDigest + "\n  descriptor: target.json\n",
+	})
+	if _, err := runCLI(t, true, "check", root); !strings.Contains(err.Error(), "/mcp") {
+		t.Fatalf("invalid OCI transport err = %v", err)
+	}
+	if err := os.Symlink(filepath.Join(root, "target.json"), filepath.Join(root, "link.json")); err != nil {
+		t.Fatal(err)
+	}
+	testfiles.Write(t, root, map[string]string{
+		"holon.yaml": "apps:\n- name: orders\n  image: " + validDigest + "\n  descriptor: link.json\n",
+	})
+	if _, err := runCLI(t, true, "check", root); !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("symlink descriptor err = %v", err)
+	}
+	if err := os.Symlink(filepath.Join(root, "real.yaml"), filepath.Join(root, "link.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runCLI(t, true, "check", "-f", filepath.Join(root, "link.yaml")); !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("symlink manifest err = %v", err)
+	}
+	if _, err := runCLI(t, true, "check", "-f", filepath.Join(root, "real.yaml"), root); !strings.Contains(err.Error(), "cannot be combined") {
 		t.Fatalf("check -f with DIR err = %v", err)
 	}
 }
