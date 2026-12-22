@@ -19,13 +19,16 @@ const findUp = (directory, name) => {
 /** The module the generated clients hold an application's signatures in. */
 export const moduleText = functions => `import { bind } from "holon-sh/app";\nexport const { defineApp, addFunctions } = bind(${JSON.stringify(functions)});\n`;
 
+// An entry that takes defineApp or addFunctions from its generated clients is one whose functions are read here.
+const generated = /import\s*(?:type\s*)?\{[^}]*\b(?:defineApp|addFunctions)\b[^}]*\}\s*from\s*["'](?:#holon-sh|[^"']*generated\/holon-sh[^"']*)["']/;
+
 /**
- * The signatures of the functions an entry gives to defineApp, by name, or undefined when it defines no app that way.
- * Throws, naming each, when a function's types say something JSON Schema cannot.
+ * The signatures of the functions an entry gives to defineApp or addFunctions, by name, or undefined when it imports
+ * neither from its generated clients. Throws, naming each, when a function's types say something JSON Schema cannot.
  */
 export async function derive(root, entry) {
   const file = join(root, entry);
-  if (!/\.[mc]?tsx?$/.test(file) || !/\bdefineApp\s*\(/.test(readFileSync(file, "utf8"))) return undefined;
+  if (!/\.[mc]?tsx?$/.test(file) || !generated.test(readFileSync(file, "utf8"))) return undefined;
   const require = createRequire(join(root, "package.json"));
   let api, ast;
   try {
@@ -42,13 +45,28 @@ export async function derive(root, entry) {
     const source = project?.program.getSourceFile(file);
     if (!source) throw new Error(`${entry} is not among the files of ${config}`);
     const { checker } = project;
-    const exported = source.statements.find(statement => ast.isExportAssignment(statement));
-    const call = exported && ast.isCallExpression(exported.expression) && ast.isIdentifier(exported.expression.expression) && exported.expression.expression.text === "defineApp" ? exported.expression : undefined;
-    if (!call) return undefined;
-    const given = call.arguments[1];
-    if (!given || !ast.isObjectLiteralExpression(given)) throw new Error("defineApp takes its functions as an object that lists each by name: defineApp(info, { greet, remove })");
-
     const refused = [];
+    // The functions are the second argument of each call, written out there or as a constant of this module.
+    const lists = [];
+    const listed = argument => {
+      let node = argument;
+      if (node && ast.isIdentifier(node)) {
+        const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration?.resolve(project);
+        node = declaration && ast.isVariableDeclaration(declaration) ? declaration.initializer : undefined;
+      }
+      while (node && (ast.isAsExpression(node) || ast.isSatisfiesExpression(node) || ast.isParenthesizedExpression(node))) node = node.expression;
+      return node && ast.isObjectLiteralExpression(node) ? node : undefined;
+    };
+    (function visit(node) {
+      if (ast.isCallExpression(node) && ast.isIdentifier(node.expression) && (node.expression.text === "defineApp" || node.expression.text === "addFunctions")) {
+        const list = listed(node.arguments[1]);
+        if (list) lists.push(list);
+        else refused.push(`${node.expression.text}: takes its functions as an object that lists each by name, written in the call or as a constant: { greet, remove }`);
+      }
+      node.forEachChild(visit);
+    })(source);
+    if (!lists.length && !refused.length) throw new Error(`${entry} imports defineApp or addFunctions and calls neither: the functions an app offers are read from that call, in this file`);
+
     const documented = symbol => {
       const reported = symbol?.getDocumentationComment(checker).trim();
       if (reported || !symbol) return reported ?? "";
@@ -72,11 +90,11 @@ export async function derive(root, entry) {
       if (flags & TypeFlags.Null) return { type: "null" };
       if (flags & TypeFlags.Union) {
         const members = type.getTypes().filter(member => !(member.flags & TypeFlags.Undefined)).map(member => schemaOf(member, where));
-        if (members.length && members.every(member => "const" in member)) {
-          const values = members.map(member => member.const);
-          return values.length === 2 && values.includes(true) && values.includes(false) ? { type: "boolean" } : { enum: values };
-        }
-        return members.length === 1 ? members[0] : { anyOf: members };
+        const values = members.filter(member => "const" in member).map(member => member.const);
+        const boolean = values.includes(true) && values.includes(false);
+        const literals = values.filter(value => !(boolean && typeof value === "boolean"));
+        const merged = [...(boolean ? [{ type: "boolean" }] : []), ...(literals.length > 1 ? [{ enum: literals }] : literals.map(value => ({ const: value }))), ...members.filter(member => !("const" in member))];
+        return merged.length === 1 ? merged[0] : { anyOf: merged };
       }
       if (flags & TypeFlags.TypeParameter) return refuse("a type parameter is not a type a caller can send");
       if (!(flags & (TypeFlags.Object | TypeFlags.Intersection))) return refuse(`${checker.typeToString(type)} has no JSON Schema`);
@@ -100,14 +118,16 @@ export async function derive(root, entry) {
       }
       const [index] = checker.getIndexInfosOfType(type);
       visiting.delete(type.id);
-      return { type: "object", properties, ...(required.length && { required }), additionalProperties: index ? schemaOf(index.valueType, `${where}[key]`) : false };
+      // Record<string, never> is how an object with no members is written.
+      const more = index && !(index.valueType.flags & TypeFlags.Never) ? schemaOf(index.valueType, `${where}[key]`) : false;
+      return { type: "object", properties, ...(required.length && { required }), additionalProperties: more };
     }
 
     const functions = {};
-    for (const property of given.properties) {
+    for (const property of lists.flatMap(list => [...list.properties])) {
       const shorthand = ast.isShorthandPropertyAssignment(property);
       if (!shorthand && !ast.isPropertyAssignment(property)) {
-        refused.push("defineApp's functions: list each function by name, without spreads or methods");
+        refused.push("an app's functions: list each function by name, without spreads or methods");
         continue;
       }
       const name = property.name.text;
@@ -130,11 +150,16 @@ export async function derive(root, entry) {
         else if (!refused.some(line => line.startsWith(`${name} input`))) refused.push(`${name} input: a function takes one object of named arguments`);
       }
       const returned = checker.getAwaitedType(checker.getReturnTypeOfSignature(signature));
-      if (!(returned.flags & (TypeFlags.Void | TypeFlags.Undefined | TypeFlags.String))) {
-        const output = schemaOf(returned, `${name} result`);
-        if (output.type === "object") signed.outputSchema = output;
+      const parts = returned.flags & TypeFlags.Union ? returned.getTypes() : [returned];
+      const something = parts.filter(part => !(part.flags & (TypeFlags.Void | TypeFlags.Undefined)));
+      // Text, nothing, or either: no output schema. Anything else is an object, every time.
+      if (!something.every(part => part.flags & (TypeFlags.String | TypeFlags.StringLiteral | TypeFlags.TemplateLiteral))) {
+        const output = something.length === parts.length ? schemaOf(returned, `${name} result`) : {};
+        if (something.length !== parts.length) refused.push(`${name} result: may be nothing, which its callers cannot tell from a failure; return the object every time, or throw a ToolError`);
+        else if (output.type === "object") signed.outputSchema = output;
         else if (!refused.some(line => line.startsWith(`${name} result`))) refused.push(`${name} result: a function returns an object, text or nothing`);
       }
+      if (name in functions && JSON.stringify(functions[name]) !== JSON.stringify(signed)) refused.push(`${name}: names two different functions`);
       functions[name] = signed;
     }
     if (refused.length) throw new Error(`cannot read these from their types:\n${refused.map(line => `  ${line}`).join("\n")}`);
