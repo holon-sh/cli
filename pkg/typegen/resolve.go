@@ -388,9 +388,18 @@ func (l typeLanguage) localProgram(ctx context.Context) (string, error) {
 	return "", cmp.Or(ctx.Err(), fmt.Errorf("install a supported interpreter (%s)", strings.Join(l.programs, ", ")))
 }
 
-type missingPackage struct{ name, diagnostic string }
+type missingPackage struct{ language, name, diagnostic string }
 
-func (m *missingPackage) Error() string { return m.name + " is not installed" }
+func (m *missingPackage) Error() string {
+	name, hint := m.name, "install the application's dependencies"
+	if m.language == "python" {
+		if name == "holon" {
+			name = PythonRuntime + " (Python module holon)"
+		}
+		hint += " (for example, run uv sync)"
+	}
+	return fmt.Sprintf("%s is not installed; %s", name, hint)
+}
 
 func withTooling(fn func(dir string) error) error {
 	root, err := os.MkdirTemp("", "holon-types-")
@@ -474,7 +483,7 @@ func extractSources(ctx context.Context, sources []*preparedSource, o Options, d
 		s := j.src
 		if missing, ok := errors.AsType[*missingPackage](j.err); ok {
 			if j.committed == nil {
-				return fmt.Errorf("%s: %s is not installed; install the application's dependencies, or commit its contract (holon types generate --contract %s -o %s)\n%s", s.origin, missing.name, s.origin, filepath.Join(s.origin, ContractFile), missing.diagnostic)
+				return fmt.Errorf("%s: %s, or commit its contract (holon types generate --contract %s -o %s)\n%s", s.origin, missing, s.origin, filepath.Join(s.origin, ContractFile), missing.diagnostic)
 			}
 			s.metadata.Identity, s.metadata.Schema = j.committed.Identity, j.committed.Schema
 			continue
@@ -510,7 +519,7 @@ func runServer(ctx context.Context, toolingDir string, s *preparedSource, o Opti
 	}
 	if failed, ok := errors.AsType[*RunnerError](err); ok && failed.Status == 3 {
 		lines := strings.Split(strings.TrimRight(failed.Stderr, "\n"), "\n")
-		return nil, &missingPackage{name: lines[len(lines)-1], diagnostic: strings.Join(lines[:len(lines)-1], "\n")}
+		return nil, &missingPackage{language: language, name: lines[len(lines)-1], diagnostic: strings.Join(lines[:len(lines)-1], "\n")}
 	} else if ok && failed.Status == 2 {
 		return nil, fmt.Errorf("%s: %s", s.origin, strings.TrimSpace(failed.Stderr))
 	} else if err != nil {
