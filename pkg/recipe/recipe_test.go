@@ -100,6 +100,60 @@ func TestRead(t *testing.T) {
 			},
 		},
 		{
+			name: "python with ts pre-deploy hook preserves node_modules",
+			files: map[string]string{
+				"pyproject.toml": "", "uv.lock": "", "package.json": page,
+				"hooks/pre-deploy.ts": "export function run() {}\n",
+			},
+			want: Recipe{
+				Inputs:    []string{"pyproject.toml", "uv.lock", "package.json"},
+				Install:   [][]string{{"uv", "sync"}, {"npm", "install"}},
+				Build:     [][]string{{"npm", "run", "build"}},
+				PreDeploy: tsPreDeploy,
+				Serve:     []string{".venv/bin/python", "-m", "holon.serve"},
+				Deploy: Deploy{
+					Install: [][]string{{"uv", "sync", "--locked", "--no-dev"}, {"npm", "install"}},
+					Build:   [][]string{{"npm", "run", "build"}},
+					Freeze:  runtimecontract.Freeze{Dependencies: []string{".venv", "node_modules"}},
+				},
+			},
+		},
+		{
+			name: "python with pnpm and js post-deploy hook preserves node_modules and cleans pnpm state",
+			files: map[string]string{
+				"pyproject.toml": "", "uv.lock": "", "package.json": page, "pnpm-lock.yaml": "",
+				"hooks/post-deploy.js": "export function run() {}\n",
+			},
+			want: Recipe{
+				Inputs:  []string{"pyproject.toml", "uv.lock", "package.json", "pnpm-lock.yaml"},
+				Install: [][]string{{"uv", "sync"}, {"pnpm", "install"}},
+				Build:   [][]string{{"pnpm", "run", "build"}},
+				Serve:   []string{".venv/bin/python", "-m", "holon.serve"},
+				Deploy: Deploy{
+					Install: [][]string{{"uv", "sync", "--locked", "--no-dev"}, {"pnpm", "install", "--frozen-lockfile"}},
+					Build:   [][]string{{"pnpm", "run", "build"}, pnpmState},
+					Freeze:  runtimecontract.Freeze{Dependencies: []string{".venv", "node_modules"}},
+				},
+			},
+		},
+		{
+			name: "python without package.json and ts pre-deploy hook freezes only venv",
+			files: map[string]string{
+				"pyproject.toml": "", "uv.lock": "",
+				"hooks/pre-deploy.ts": "export function run() {}\n",
+			},
+			want: Recipe{
+				Inputs:    []string{"pyproject.toml", "uv.lock"},
+				Install:   [][]string{{"uv", "sync"}},
+				PreDeploy: tsPreDeploy,
+				Serve:     []string{".venv/bin/python", "-m", "holon.serve"},
+				Deploy: Deploy{
+					Install: [][]string{{"uv", "sync", "--locked", "--no-dev"}},
+					Freeze:  runtimecontract.Freeze{Dependencies: []string{".venv"}},
+				},
+			},
+		},
+		{
 			name:  "node with ts pre-deploy keeps Deploy.Build clean",
 			files: map[string]string{"package.json": page, "hooks/pre-deploy.ts": "export function run() {}\n"},
 			want: Recipe{
