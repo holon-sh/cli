@@ -153,7 +153,10 @@ export async function derive(root, entry) {
       const parts = returned.flags & TypeFlags.Union ? returned.getTypes() : [returned];
       const something = parts.filter(part => !(part.flags & (TypeFlags.Void | TypeFlags.Undefined)));
       // Text, nothing, or either: no output schema. Anything else is an object, every time.
-      if (!something.every(part => part.flags & (TypeFlags.String | TypeFlags.StringLiteral | TypeFlags.TemplateLiteral))) {
+      const textual = something.every(part => part.flags & (TypeFlags.String | TypeFlags.StringLiteral | TypeFlags.TemplateLiteral));
+      // Text is sent as it is. A function typed as returning nothing sends nothing, whatever it returns.
+      if (textual && something.length) signed.text = true;
+      if (!textual) {
         const output = something.length === parts.length ? schemaOf(returned, `${name} result`) : {};
         if (something.length !== parts.length) refused.push(`${name} result: may be nothing, which its callers cannot tell from a failure; return the object every time, or throw a ToolError`);
         else if (output.type === "object") signed.outputSchema = output;
