@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -191,9 +192,12 @@ await page.close();
 		`page.tools.get_order({ order: "1" });`, `bind({ billing: { endpoint: "" } });`,
 	)
 	t.Run("cli-only typescript package", func(t *testing.T) {
-		cliOnly := t.TempDir()
+		root := t.TempDir()
+		cliOnly := filepath.Join(root, "apps", "shop")
 		realTSC := must(filepath.Abs("../../tooling/typescript/node_modules/typescript/bin/tsc"))(t)
 		realTypes := must(filepath.Abs("../../tooling/typescript/node_modules/@types"))(t)
+		put(t, root, "tsconfig.base.json", `{/* shared */ "compilerOptions":{"paths":{"@shared/*":["./shared/*"],"@app/*":["${configDir}/src/*"],}},}`)
+		put(t, root, "shared/const.ts", `export const SHARED: string = "ok";`)
 		put(t, cliOnly, "package.json", `{"name":"app","version":"1.0.0","type":"module"}`)
 		put(t, cliOnly, "node_modules/typescript/package.json", `{"name":"typescript","version":"7.0.2","type":"module","bin":{"tsc":"./bin/tsc"},"exports":{"./package.json":"./package.json",".":"./lib/version.cjs"}}`)
 		put(t, cliOnly, "node_modules/typescript/lib/version.cjs", `module.exports = { version: "7.0.2", versionMajorMinor: "7.0" };`)
@@ -203,10 +207,12 @@ await page.close();
 		}
 		put(t, cliOnly, "node_modules/pkgtypes/package.json", `{"name":"pkgtypes","exports":{"./client":{"types":"./dist/client.d.ts"}}}`)
 		put(t, cliOnly, "node_modules/pkgtypes/dist/client.d.ts", `declare const PKG_FLAG: boolean;`)
-		put(t, cliOnly, "src/util.ts", `export const tag = (n: number): string => String(n);`)
-		put(t, cliOnly, "src/server.ts", `import { tag } from "@/util.ts"; export const ok: [string, boolean] = [tag(1), PKG_FLAG];`)
-		put(t, cliOnly, "hooks/pre-deploy.ts", `import { tag } from "@/util.ts"; export async function run() { const s: [string, boolean] = [tag(1), PKG_FLAG]; return s; }`)
-		put(t, cliOnly, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","allowImportingTsExtensions":true,"types":["pkgtypes/client"],"paths":{"@/*":["${configDir}/src/*"]}},"include":["src","hooks/**/*.ts"]}`)
+		put(t, cliOnly, "lib/tsconfig.json", `{"compilerOptions":{"composite":true,"declaration":true,"outDir":"dist","rootDir":".","strict":false,"module":"NodeNext","moduleResolution":"NodeNext"},"include":["index.ts"]}`)
+		put(t, cliOnly, "lib/index.ts", `export function tag(v) { return String(v); }`)
+		put(t, cliOnly, "src/util.ts", `export const local = (n: number): string => String(n);`)
+		put(t, cliOnly, "src/server.ts", `import { SHARED } from "@shared/const.ts"; import { local } from "@app/util.ts"; export const ok: [string, string, boolean] = [SHARED, local(1), PKG_FLAG];`)
+		put(t, cliOnly, "hooks/pre-deploy.ts", `import { SHARED } from "@shared/const.ts"; import { local } from "@app/util.ts"; import { tag } from "../lib/index.js"; export async function run() { const s: [string, string, string, boolean] = [SHARED, local(1), tag(1), PKG_FLAG]; return s; }`)
+		put(t, cliOnly, "tsconfig.json", `{"extends":"../../tsconfig.base.json","compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","allowImportingTsExtensions":true,"types":["pkgtypes/client"]},"include":["src","hooks/**/*.ts"],"references":[{"path":"./lib"}]}`)
 		runCheck := func(spec CheckSpec) (string, error) {
 			cmd := exec.CommandContext(t.Context(), "node", CheckArgs(spec)...)
 			cmd.Dir = cliOnly
@@ -214,13 +220,16 @@ await page.close();
 			return string(out), err
 		}
 		if out, err := runCheck(CheckSpec{Language: "typescript", Extra: []string{"hooks/pre-deploy.ts"}, HasConfig: true}); err != nil {
-			t.Fatalf("included hook failed: %v\n%s", err, out)
+			t.Fatalf("included hook with unbuilt reference failed: %v\n%s", err, out)
 		}
-		put(t, cliOnly, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","allowImportingTsExtensions":true,"types":["pkgtypes/client"],"rootDir":"src","paths":{"@/*":["${configDir}/src/*"]}},"include":["src"]}`)
+		put(t, cliOnly, "tsconfig.json", `{"extends":"../../tsconfig.base.json","compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","allowImportingTsExtensions":true,"types":["pkgtypes/client"],"rootDir":"src","outDir":"dist","declarationDir":"types-out"},"include":["src"],"references":[{"path":"./lib"}]}`)
 		if out, err := runCheck(CheckSpec{Language: "typescript", Extra: []string{"hooks/pre-deploy.ts"}, HasConfig: true}); err != nil {
-			t.Fatalf("excluded hook failed: %v\n%s", err, out)
+			t.Fatalf("excluded hook with outDir, shared paths, and unbuilt reference failed: %v\n%s", err, out)
 		}
-		put(t, cliOnly, "hooks/pre-deploy.ts", `import { tag } from "@/util.ts"; export const bad: number = tag(1);`)
+		if _, err := os.Stat(filepath.Join(cliOnly, "lib", "dist")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected no emitted lib/dist in workspace, stat err=%v", err)
+		}
+		put(t, cliOnly, "hooks/pre-deploy.ts", `import { tag } from "../lib/index.js"; export const bad: number = tag(1);`)
 		if out, err := runCheck(CheckSpec{Language: "typescript", Extra: []string{"hooks/pre-deploy.ts"}, HasConfig: true}); err == nil || !strings.Contains(out, "TS2322") {
 			t.Fatalf("expected TS2322 on invalid hook, got err=%v\n%s", err, out)
 		}
