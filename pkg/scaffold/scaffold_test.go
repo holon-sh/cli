@@ -141,10 +141,12 @@ func TestWriteScaffoldsGoDockerfileAndDockerignore(t *testing.T) {
 			forbid: []string{"-o /src", "/app/src"},
 		},
 		{
-			name:    "pnpm workspace project with colliding directory name dist",
+			name:    "pnpm workspace project with uv.lock and colliding directory name dist",
 			dirName: "dist",
 			files: map[string]string{
 				"go.mod":              "module example.com/dist\n\ngo 1.27.0\n",
+				"pyproject.toml":      "[project]\nname = \"dist\"\n",
+				"uv.lock":             "version = 1\n",
 				"package.json":        `{"name":"dist","private":true,"dependencies":{"vite":"catalog:"}}`,
 				"pnpm-workspace.yaml": "catalog:\n  vite: ^8.3.7\n",
 			},
