@@ -318,7 +318,7 @@ func TestAppCommands(t *testing.T) {
 		sessions := []protocol.SessionResponse{
 			{Name: "s-one", Revision: "1", Apps: []protocol.App{app("chat"), app("other")}, Endpoints: []protocol.SessionEndpoint{{Name: "chat", URL: "https://s-one.example/chat/mcp"}}},
 			{Name: "s-two", Revision: "1", Apps: []protocol.App{called, {Name: "draft", Source: true, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}}},
-			{Name: "s-three", Revision: "1", Apps: []protocol.App{app("other"), {Name: "hf", Remote: &protocol.Remote{URL: "https://huggingface.co/mcp"}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}}},
+			{Name: "s-three", Revision: "1", Apps: []protocol.App{app("other"), {Name: "hf", Remote: &protocol.Remote{URL: "https://huggingface.co/mcp"}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}, {Name: "storage", Remote: &protocol.Remote{URL: "https://{ACCOUNT}.blob.example/path?x=1"}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}}},
 			{Name: "s-empty", Revision: "1", Apps: []protocol.App{}},
 		}
 		demo, hosted, db := app("demo"), app("hosted"), app("db")
@@ -411,7 +411,7 @@ func TestAppCommands(t *testing.T) {
 			wantErr            bool
 			errContains        []string
 		}{
-			{args: []string{"app", "list"}, output: []string{"s-one 8m chat https://s-one.example/chat/mcp image registry.example/chat@", "s-one 8m other - ", "s-two - chat", "s-two - draft - source", "s-three - hf - remote huggingface.co public huggingface.co:443", "s-empty 23h59m -\n"}},
+			{args: []string{"app", "list"}, output: []string{"s-one 8m chat https://s-one.example/chat/mcp image registry.example/chat@", "s-one 8m other - ", "s-two - chat", "s-two - draft - source", "s-three - hf - remote huggingface.co public huggingface.co:443", "s-three - storage - remote {ACCOUNT}.blob.example public {ACCOUNT}.blob.example:443", "s-empty 23h59m -\n"}},
 			{args: []string{"access", "set", "chat", "oauth", "app:chat:read"}, updates: []string{`s-one remove= {"access":{"server":{"oauth":{"scopes":["app:chat:read"]}}},"name":"chat"}`, `s-two remove= {"access":{"server":{"oauth":{"scopes":["app:chat:read"]},"callers":["other"]}},"name":"chat"}`}},
 			{args: []string{"app", "remove", "chat"}, updates: []string{"s-one remove=chat", "s-two remove=chat"}},
 			{args: []string{"app", "remove", "chat", "--session", "s-two"}, hookFailure: "BackoffLimitExceeded", updates: []string{"s-two remove=chat"}, wantErr: true, errContains: []string{"pre-delete: BackoffLimitExceeded"}},
@@ -526,6 +526,32 @@ func TestServerJSONSchema(t *testing.T) {
 			`"io.modelcontextprotocol.registry/publisher-provided":{"other.extension":{},"sh.holon":{`+tc.holon+`}}}}`), &value))
 		if err := resolved.Validate(value); (err == nil) != tc.valid {
 			t.Errorf("%s: valid=%t: %v", tc.holon, tc.valid, err)
+		}
+	}
+}
+
+func TestRemoteHost(t *testing.T) {
+	for _, tc := range []struct {
+		raw, host, egress string
+	}{
+		{"https://huggingface.co/mcp", "huggingface.co", "huggingface.co:443"},
+		{"https://{ACCOUNT}.blob.example/path?x=1", "{ACCOUNT}.blob.example", "{ACCOUNT}.blob.example:443"},
+		{"https://{ACCOUNT}.blob.example:8443/path?x=1#frag", "{ACCOUNT}.blob.example:8443", "{ACCOUNT}.blob.example:8443"},
+		{"https://{ACCOUNT}.example:{PORT}/mcp", "{ACCOUNT}.example:{PORT}", "{ACCOUNT}.example:{PORT}"},
+		{"{BASE_URL}/mcp?next=https://other.example", "{BASE_URL}", "{BASE_URL}:443"},
+		{"https://user:pass@{ACCOUNT}.example/mcp", "{ACCOUNT}.example", "{ACCOUNT}.example:443"},
+		{"https://[::1]/mcp", "[::1]", "[::1]:443"},
+		{"https://[::1]:8443/mcp", "[::1]:8443", "[::1]:8443"},
+		{"https://api.example:/mcp", "api.example:", "api.example:443"},
+		{"https://:/mcp", ":", ""},
+		{"", "", ""},
+	} {
+		remote := protocol.Remote{URL: tc.raw}
+		if got := remoteHost(remote); got != tc.host {
+			t.Errorf("remoteHost(%q) = %q, want %q", tc.raw, got, tc.host)
+		}
+		if got := egressSummary(protocol.App{Remote: &remote}); got != tc.egress {
+			t.Errorf("egressSummary(%q) = %q, want %q", tc.raw, got, tc.egress)
 		}
 	}
 }
