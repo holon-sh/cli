@@ -44,8 +44,9 @@ export function createSandbox(root, vendor, clients, fresh = {}) {
   const given = (modules, target) => Object.entries(modules).find(([path]) => target.endsWith(sep + join(path)))?.[1];
   // clientSource is the clients module the runner was given for a path where the application has none yet, or one it
   // gave as fresh, which stands in for whatever the application has there.
-  const clientSource = target => target.split(sep).includes("node_modules") ? undefined : given(fresh, target) ?? (candidate(target) ? undefined : given(clients, target));
-  const localFile = target => (given(fresh, target) === undefined ? candidate(target) : target) ?? (clientSource(target) === undefined ? undefined : target);
+  // A fresh module is for one file of this application, by its whole path, and no other application's.
+  const clientSource = target => target.split(sep).includes("node_modules") ? undefined : fresh[target] ?? (candidate(target) ? undefined : given(clients, target));
+  const localFile = target => (fresh[target] === undefined ? candidate(target) : target) ?? (clientSource(target) === undefined ? undefined : target);
 
   function resolveSpecifier(specifier, referrer, conditions) {
     if (specifier.startsWith("node:") || module.isBuiltin(specifier)) return { builtin: specifier.replace(/^node:/, "") };

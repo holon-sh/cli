@@ -234,10 +234,49 @@ func (c *preparedConsumer) clients(target string, metadata *Metadata, documents 
 		return pythonSlot(metadata.Identity, own, c.ServerUnread, apps)
 	}
 	var functions json.RawMessage
-	if target == TargetTS && c.server != nil {
-		functions = c.server.functions
+	if target == TargetTS {
+		if c.server != nil {
+			functions = c.server.functions
+		}
+		// A server that is not read here, as in holon dev, still starts: it reads its functions itself.
+		if functions == nil && importsFunctions(c.Dir) {
+			functions = json.RawMessage("null")
+		}
 	}
 	return typeScriptSlot(target, metadata.Identity, c.Name, own, apps, functions)
+}
+
+var (
+	functionsImport = regexp.MustCompile(`(?m)^\s*import\s+(?:\{[^}]*\b(?:defineApp|addFunctions)\b[^}]*\}|\*\s+as\s+(\w+))\s+from\s+["']#holon-sh["']`)
+	sourceFile      = regexp.MustCompile(`\.[mc]?tsx?$`)
+)
+
+// importsFunctions reports whether a TypeScript application's own source takes defineApp or addFunctions from its
+// generated clients, by name or through a namespace it then calls them on.
+func importsFunctions(dir string) bool {
+	found := false
+	_ = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || found {
+			return fs.SkipAll
+		}
+		name := entry.Name()
+		switch {
+		case entry.IsDir() && path != dir && (strings.HasPrefix(name, ".") || name == "node_modules" || name == "generated" || name == "dist"):
+			return fs.SkipDir
+		case entry.IsDir() || !sourceFile.MatchString(name) || strings.Contains(name, ".d."):
+			return nil
+		}
+		text, err := os.ReadFile(path)
+		if err != nil {
+			return nil
+		}
+		for _, match := range functionsImport.FindAllSubmatch(text, -1) {
+			namespace := string(match[1])
+			found = found || namespace == "" || bytes.Contains(text, []byte(namespace+".defineApp")) || bytes.Contains(text, []byte(namespace+".addFunctions"))
+		}
+		return nil
+	})
+	return found
 }
 
 const (
@@ -391,9 +430,11 @@ export type Resources = { {{range .Apps}}{{literal .Alias}}: {{.Type "resources"
 {{end}}export declare function createApps<K extends {{if or .Page (not .Own)}}keyof Apps{{else}}Exclude<keyof Apps, {{literal .Own}}>{{end}}>(bindings: { [A in K]: EndpointBinding }, options?: CreateOptions): Pick<Apps, K>;
 {{if .Functions}}export { defineApp, addFunctions } from "./functions.mjs";
 {{end}}`)
-	// The signatures of the functions an application gives to defineApp, as its types state them.
+	// The signatures of the functions an application gives to defineApp, as its types stated them when they were last
+	// read, or null where they were not read: the application reads them again when its source has changed since.
 	typeScriptFunctions = parseTemplate(`import { bind } from "{{.Package}}/app";
-export const { defineApp, addFunctions } = bind({{.Functions}});
+import { current } from "{{.Package}}/signatures";
+export const { defineApp, addFunctions } = bind(() => current(import.meta.url, {{.Functions}}));
 `)
 	typeScriptFunctionsTypes = parseTemplate(`import type { AddFunctions, DefineApp } from "{{.Package}}/app";
 export declare const defineApp: DefineApp;
