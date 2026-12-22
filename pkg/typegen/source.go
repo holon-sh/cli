@@ -57,7 +57,7 @@ var (
 	serverNamePattern        = regexp.MustCompile(`^[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+$`)
 	wildcardVersion          = regexp.MustCompile(`(^|\.)[xX](\.|$)`)
 	notKey                   = regexp.MustCompile(`[^a-z0-9-]+`)
-	serverMention            = regexp.MustCompile(`(?i)mcp|modelcontextprotocol|holon[-_]sh`)
+	serverMention            = regexp.MustCompile(`(?i)mcp|modelcontextprotocol|holon[-_]sh|(?m:^\s*(?:from|import)\s+holon\b)`)
 	pythonRuntimeRequirement = regexp.MustCompile(`(?i)^\s*holon[-_.]+sh(?:$|[^A-Za-z0-9._-])`)
 )
 
