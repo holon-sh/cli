@@ -71,6 +71,8 @@ type Served struct {
 	ServerInfo   json.RawMessage         `json:"serverInfo"`
 	Capabilities *mcp.ServerCapabilities `json:"capabilities"`
 	Lists        map[string]ServedList   `json:"lists"`
+	// Functions holds the signatures read from the types of the functions a TypeScript server gives to defineApp.
+	Functions json.RawMessage `json:"functions,omitempty"`
 }
 
 type ServedList struct {
@@ -186,6 +188,7 @@ type preparedSource struct {
 	origin, entry string
 	metadata      *Metadata
 	server        *mcpregistry.Descriptor
+	functions     json.RawMessage
 }
 
 func (s *preparedSource) language() string { return entryLanguages[filepath.Ext(s.entry)] }
@@ -195,7 +198,7 @@ func (s *preparedSource) extract(result *Served) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", s.origin, err)
 	}
-	s.metadata.Schema = contract
+	s.metadata.Schema, s.functions = contract, result.Functions
 	if s.metadata.Identity == (Identity{}) {
 		descriptor, err := parseDescriptor(result.ServerInfo)
 		if err != nil {
@@ -275,7 +278,7 @@ func runServer(ctx context.Context, toolingDir string, s *preparedSource, o Opti
 	language, target, name, text := s.language(), TargetPy, pythonModule, pythonEmpty
 	if language == "typescript" {
 		target = TargetTS
-		files, _ := typeScriptSlot(target, Identity{"holon-contract", unversioned}, "", "", nil)
+		files, _ := typeScriptSlot(target, Identity{"holon-contract", unversioned}, "", "", nil, nil)
 		name, text = typeScriptModule, string(files[typeScriptModule])
 	}
 	args := append([]string{s.origin, s.entry, encoded(clientExtensions), encoded(map[string]string{path.Join(slots[target].directory, name): text})}, runtimecontract.CatalogMethods...)

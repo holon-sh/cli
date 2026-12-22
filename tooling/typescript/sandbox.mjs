@@ -13,7 +13,7 @@ const extensions = [".ts", ".tsx", ".mts", ".js", ".mjs", ".cjs", ".json", "/ind
 
 export class MissingPackage extends Error {}
 
-export function createSandbox(root, vendor, clients) {
+export function createSandbox(root, vendor, clients, fresh = {}) {
   root = realpathSync(root);
   const context = vm.createContext({ console: new console.Console(process.stderr) });
   for (const name of ["URL", "URLSearchParams", "Headers", "Request", "Response", "ReadableStream", "TextEncoder", "TextDecoder", "AbortController", "AbortSignal", "Event", "EventTarget", "TransformStream"]) context[name] = globalThis[name];
@@ -41,9 +41,11 @@ export function createSandbox(root, vendor, clients) {
   }`, context, { filename: "holon:stub" })(root, process.versions.node);
   const modules = new Map(), commonjs = new Map(), builtins = new Map(), maps = new Map();
   const paths = tsconfigPaths(root);
-  // clientSource is the clients module the runner was given for a path where the application has none yet.
-  const clientSource = target => target.split(sep).includes("node_modules") || candidate(target) ? undefined : Object.entries(clients).find(([path]) => target.endsWith(sep + join(path)))?.[1];
-  const localFile = target => candidate(target) ?? (clientSource(target) === undefined ? undefined : target);
+  const given = (modules, target) => Object.entries(modules).find(([path]) => target.endsWith(sep + join(path)))?.[1];
+  // clientSource is the clients module the runner was given for a path where the application has none yet, or one it
+  // gave as fresh, which stands in for whatever the application has there.
+  const clientSource = target => target.split(sep).includes("node_modules") ? undefined : given(fresh, target) ?? (candidate(target) ? undefined : given(clients, target));
+  const localFile = target => (given(fresh, target) === undefined ? candidate(target) : target) ?? (clientSource(target) === undefined ? undefined : target);
 
   function resolveSpecifier(specifier, referrer, conditions) {
     if (specifier.startsWith("node:") || module.isBuiltin(specifier)) return { builtin: specifier.replace(/^node:/, "") };

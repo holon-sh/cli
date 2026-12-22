@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -232,7 +233,11 @@ func (c *preparedConsumer) clients(target string, metadata *Metadata, documents 
 	case TargetPy:
 		return pythonSlot(metadata.Identity, own, c.ServerUnread, apps)
 	}
-	return typeScriptSlot(target, metadata.Identity, c.Name, own, apps)
+	var functions json.RawMessage
+	if target == TargetTS && c.server != nil {
+		functions = c.server.functions
+	}
+	return typeScriptSlot(target, metadata.Identity, c.Name, own, apps, functions)
 }
 
 const (
@@ -366,7 +371,8 @@ const requires = {
 {{if not .Page}}export const apps = create(identity, requires{{with .Own}}, {{literal .}}{{end}});
 {{else if .Own}}export const connect = options => open({ identity, own: {{literal .Own}}, contract: requires[{{literal .Own}}], endpoint: {{literal .Endpoint}} }, options);
 {{end}}export const createApps = (bindings, options) => bindApps(identity, requires, bindings, options);
-`)
+{{if .Functions}}export { defineApp, addFunctions } from "./functions.mjs";
+{{end}}`)
 	typeScriptTypes = parseTemplate(`import type { {{if not .Page}}OwnClient, ToolCall, {{else if .Own}}Connect, {{end}}CreateOptions, EndpointBinding, ToolClient } from "{{.Runtime}}";
 {{range $app := .Apps}}{{range .Kinds}}import type * as {{.}}{{$app.Index}} from "./{{.}}/{{$app.Alias}}/index.mjs";
 {{end}}{{end}}export { ToolCallError } from "{{.Runtime}}";
@@ -383,10 +389,19 @@ export type Resources = { {{range .Apps}}{{literal .Alias}}: {{.Type "resources"
 {{if not .Page}}export declare const apps: Apps;
 {{else if .Own}}export declare const connect: Connect<Apps[{{literal .Own}}]>;
 {{end}}export declare function createApps<K extends {{if or .Page (not .Own)}}keyof Apps{{else}}Exclude<keyof Apps, {{literal .Own}}>{{end}}>(bindings: { [A in K]: EndpointBinding }, options?: CreateOptions): Pick<Apps, K>;
+{{if .Functions}}export { defineApp, addFunctions } from "./functions.mjs";
+{{end}}`)
+	// The signatures of the functions an application gives to defineApp, as its types state them.
+	typeScriptFunctions = parseTemplate(`import { bind } from "{{.Package}}/app";
+export const { defineApp, addFunctions } = bind({{.Functions}});
+`)
+	typeScriptFunctionsTypes = parseTemplate(`import type { AddFunctions, DefineApp } from "{{.Package}}/app";
+export declare const defineApp: DefineApp;
+export declare const addFunctions: AddFunctions;
 `)
 )
 
-func typeScriptSlot(target string, identity Identity, app, own string, contracts map[string]*Contract) (map[string][]byte, error) {
+func typeScriptSlot(target string, identity Identity, app, own string, contracts map[string]*Contract, functions json.RawMessage) (map[string][]byte, error) {
 	slot := slotFiles{target, map[string][]byte{}, map[string]string{}}
 	var apps []typeScriptEntry
 	for i, alias := range slices.Sorted(maps.Keys(contracts)) {
@@ -408,16 +423,21 @@ func typeScriptSlot(target string, identity Identity, app, own string, contracts
 		apps = append(apps, entry)
 	}
 	index := struct {
-		Page                   bool
+		Page, Functions        bool
 		Runtime, Own, Endpoint string
 		Identity               Identity
 		Apps                   []typeScriptEntry
-	}{target == TargetUI, NodePackages[target] + "/runtime", own, protocol.AppPath(app), identity, apps}
+	}{target == TargetUI, len(functions) != 0, NodePackages[target] + "/runtime", own, protocol.AppPath(app), identity, apps}
 	slot.write(typeScriptModule, typeScriptIndex, index)
 	slot.write(typeScriptDeclarations, typeScriptTypes, index)
+	if index.Functions {
+		signatures := struct{ Package, Functions string }{NodePackages[target], string(functions)}
+		slot.write("functions.mjs", typeScriptFunctions, signatures)
+		slot.write("functions.d.mts", typeScriptFunctionsTypes, signatures)
+	}
 	return slot.files, nil
 }
 
 func PageClients(identity Identity, app, own string, contracts map[string]*Contract) (map[string][]byte, error) {
-	return typeScriptSlot(TargetUI, identity, app, own, contracts)
+	return typeScriptSlot(TargetUI, identity, app, own, contracts, nil)
 }
