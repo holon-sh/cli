@@ -429,9 +429,11 @@ func (m *Client) StreamLogs(ctx context.Context, input protocol.SessionLogsReque
 				return seen
 			})
 			if !joined {
-				request.Before = page[0].Time
-				if at, err := time.Parse(time.RFC3339Nano, page[0].Time); err == nil && len(page) > 1 {
-					request.Before, page = at.Add(time.Nanosecond).Format(time.RFC3339Nano), page[1:]
+				at, err := time.Parse(time.RFC3339Nano, page[0].Time)
+				if reread := at.Add(time.Nanosecond).Format(time.RFC3339Nano); err == nil && len(page) > 1 && reread != request.Before {
+					request.Before, page = reread, page[1:]
+				} else {
+					request.Before = page[0].Time
 				}
 			}
 			if records = append(page, records...); joined {

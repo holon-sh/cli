@@ -381,6 +381,41 @@ func TestStreamLogsResumesAfterOutages(t *testing.T) {
 	})
 }
 
+func TestStreamLogsReadsAPageSharingOneTimestamp(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC().Truncate(time.Second)
+	tied := now.Add(-time.Second).Format(time.RFC3339Nano)
+	record := func(at, body string) map[string]string {
+		return map[string]string{"time": at, "app": "alpha", "body": body}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	var polls int
+	h := newRunHarness(t)
+	h.control.on(func(w http.ResponseWriter, r *http.Request) {
+		before, _ := toolArgs(r)["before"].(string)
+		records := []map[string]string{record(now.Add(-2*time.Second).Format(time.RFC3339Nano), "first")}
+		if polls++; polls > 1 && before != tied {
+			records = []map[string]string{record(tied, "tied a"), record(tied, "tied b")}
+		}
+		writeJSON(w, map[string]any{"records": records})
+	}, protocol.ToolGetLogs)
+	h.start(t)
+	client := must(NewClient(t.Context(), h.run.Auth))(t)
+	defer client.Close()
+	output := &observedOutput{onWrite: func(text string) {
+		if strings.Contains(text, "tied") {
+			cancel()
+		}
+	}}
+	input := protocol.SessionLogsRequest{AppRequest: protocol.AppRequest{SessionRequest: protocol.SessionRequest{Session: "alpha"}}}
+	if err := client.StreamLogs(ctx, input, output); !errors.Is(err, context.Canceled) {
+		t.Fatalf("stream error = %v", err)
+	}
+	if got := output.String(); strings.Count(got, "first") != 1 || strings.Count(got, "tied a") != 1 || strings.Count(got, "tied b") != 1 {
+		t.Fatalf("output = %q", got)
+	}
+}
+
 func TestDetachedDevLifecycle(t *testing.T) {
 	for _, tc := range []struct {
 		name, wantError string
