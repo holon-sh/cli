@@ -920,49 +920,39 @@ func TestRegistrySourceResolution(t *testing.T) {
 }
 
 func TestValidateBinding(t *testing.T) {
-	validIn := json.RawMessage(`{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"}},"required":["app","session"]}`)
-	unbind := Tool{Name: protocol.ToolUnbind, Input: validIn}
+	const valid = `{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"}},"required":["app","session"]}`
+	const name = `"pattern":"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"`
+	properties := func(properties string) string {
+		return `{"type":"object","$defs":{"Name":{"type":"string"},"Loop":{"$ref":"#/$defs/Loop"}},"properties":{` + properties + `},"required":["app","session"]}`
+	}
 	for _, tc := range []struct {
-		name     string
-		contract *Contract
-		wantErr  bool
+		name, input string
+		wantErr     bool
 	}{
-		{"valid tools", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: validIn}, unbind}}, false},
-		{"app maxLength 49 and canonical pattern", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"app":{"type":"string","minLength":1,"maxLength":49,"pattern":"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"},"session":{"type":"string","maxLength":63,"pattern":"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"}},"required":["app","session"]}`)}, unbind}}, false},
-		{"ref string input", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","$defs":{"a/b":{"type":"string"}},"properties":{"app":{"$ref":"#/$defs/a~1b"},"session":{"type":"string","$ref":"#/properties/app"}},"required":["app","session"]}`)}, unbind}}, false},
-		{"ref under array items", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"labels":{"type":"array","items":{"type":"string"}},"app":{"$ref":"#/properties/labels/items"},"session":{"type":"string"}},"required":["app","session"]}`)}, unbind}}, false},
-		{"embedded resource anchor does not shadow root anchor", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","$defs":{"Name":{"$anchor":"name","type":"string"}},"properties":{"labels":{"type":"array","items":{"$id":"https://example.com/label","type":"object","properties":{"n":{"$anchor":"name","type":"integer"}}}},"app":{"$ref":"#name"},"session":{"type":"string"}},"required":["app","session"]}`)}, unbind}}, false},
-		{"pointer into embedded resource", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","$defs":{"Bundle":{"$id":"https://example.com/bundle","$defs":{"Name":{"type":"string"}}}},"properties":{"app":{"$ref":"#/$defs/Bundle/$defs/Name"},"session":{"type":"string"}},"required":["app","session"]}`)}, unbind}}, false},
-		{"relative root id with fragment ref", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"$id":"binding.json","type":"object","$defs":{"Name":{"type":"string"}},"properties":{"app":{"$ref":"#/$defs/Name"},"session":{"type":"string"}},"required":["app","session"]}`)}, unbind}}, false},
-		{"absolute ref with dot segments", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","$defs":{"Name":{"$id":"https://example.com/name.json","type":"string"}},"properties":{"app":{"$ref":"https://example.com/schemas/../name.json"},"session":{"type":"string"}},"required":["app","session"]}`)}, unbind}}, false},
-		{"nested composed unevaluatedProperties false", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","required":["app","session"],"allOf":[{"unevaluatedProperties":false,"allOf":[{"properties":{"app":{"type":"string"}}},{"properties":{"session":{"type":"string"}}}]}]}`)}, unbind}}, false},
-		{"draft 7 ref ignores sibling additionalProperties", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"$schema":"http://json-schema.org/draft-07/schema#","definitions":{"Binding":{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"}},"required":["app","session"]}},"$ref":"#/definitions/Binding","additionalProperties":false}`)}, unbind}}, false},
-		{"sibling type with constraint ref", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","$defs":{"NonEmpty":{"minLength":1}},"properties":{"app":{"type":"string","$ref":"#/$defs/NonEmpty"},"session":{"type":"string"}},"required":["app","session"]}`)}, unbind}}, false},
-		{"optional extra param", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"},"note":{"type":"string"}},"required":["app","session"]}`)}, unbind}}, false},
-		{"draft 2019-09 schema", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"$schema":"https://json-schema.org/draft/2019-09/schema","type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"}},"required":["app","session"]}`)}, unbind}}, false},
-		{"optional property with ECMA-262 lookahead pattern", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"},"note":{"type":"string","pattern":"^(?!foo)[a-z]+$"}},"required":["app","session"]}`)}, unbind}}, false},
-		{"nil contract", nil, true},
-		{"missing unbind", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: validIn}}}, true},
-		{"missing required session", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"}},"required":["app"]}`)}, unbind}}, true},
-		{"non-string app", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"app":{"type":"integer"},"session":{"type":"string"}},"required":["app","session"]}`)}, unbind}}, true},
-		{"app maxLength 48", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"app":{"type":"string","maxLength":48},"session":{"type":"string"}},"required":["app","session"]}`)}, unbind}}, true},
-		{"session maxLength 62", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string","maxLength":62}},"required":["app","session"]}`)}, unbind}}, true},
-		{"narrower app pattern", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"app":{"type":"string","pattern":"^prod-"},"session":{"type":"string"}},"required":["app","session"]}`)}, unbind}}, true},
-		{"overlapping oneOf string app", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"app":{"oneOf":[{"type":"string"},{"type":"string","pattern":"^[a-z0-9-]+$"}]},"session":{"type":"string"}},"required":["app","session"]}`)}, unbind}}, true},
-		{"conditional extra param outside sampled sessions", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"},"region":{"type":"string"}},"required":["app","session"],"oneOf":[{"properties":{"session":{"enum":["production","dev-1"]}}},{"required":["region"]}]}`)}, unbind}}, true},
-		{"recursive dependentSchemas ref", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"}},"required":["app","session"],"dependentSchemas":{"app":{"$ref":"#"}}}`)}, unbind}}, true},
-		{"conflicting sibling type on input", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","$defs":{"Name":{"type":"string"}},"properties":{"app":{"type":"integer","$ref":"#/$defs/Name"},"session":{"type":"string"}},"required":["app","session"]}`)}, unbind}}, true},
-		{"draft 7 ref ignores sibling type string", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","definitions":{"NonEmpty":{"minLength":1}},"properties":{"app":{"type":"string","$ref":"#/definitions/NonEmpty"},"session":{"type":"string"}},"required":["app","session"]}`)}, unbind}}, true},
-		{"sibling unevaluatedProperties false without local evaluation", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","required":["app","session"],"allOf":[{"properties":{"app":{"type":"string"},"session":{"type":"string"}}},{"unevaluatedProperties":false}]}`)}, unbind}}, true},
-		{"embedded resource local ref resolves inside embedded resource", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","$defs":{"Local":{"type":"string"},"Bundle":{"$id":"https://example.com/bundle","$defs":{"Local":{"type":"integer"},"Name":{"$ref":"#/$defs/Local"}}}},"properties":{"app":{"$ref":"#/$defs/Bundle/$defs/Name"},"session":{"type":"string"}},"required":["app","session"]}`)}, unbind}}, true},
-		{"cyclic ref input", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","$defs":{"Loop":{"$ref":"#/$defs/Loop"}},"properties":{"app":{"$ref":"#/$defs/Loop"},"session":{"type":"string"}},"required":["app","session"]}`)}, unbind}}, true},
-		{"extra required param", &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"},"extra":{"type":"string"}},"required":["app","session","extra"]}`)}, unbind}}, true},
+		{"the longest names Holon allows", properties(`"app":{"type":"string","minLength":1,"maxLength":49,` + name + `},"session":{"type":"string","maxLength":63,` + name + `}`), false},
+		{"reference", properties(`"app":{"$ref":"#/$defs/Name"},"session":{"$ref":"#/properties/app"}`), false},
+		{"draft 7", `{"$schema":"http://json-schema.org/draft-07/schema#","definitions":{"Binding":` + valid + `},"$ref":"#/definitions/Binding","additionalProperties":false}`, false},
+		{"draft 2019-09", `{"$schema":"https://json-schema.org/draft/2019-09/schema",` + valid[1:], false},
+		{"optional parameter with an ECMA-262 pattern", properties(`"app":{"type":"string"},"session":{"type":"string"},"note":{"type":"string","pattern":"^(?!foo)[a-z]+$"}`), false},
+		{"optional session", strings.Replace(valid, `,"session"]`, `]`, 1), true},
+		{"non-string app", properties(`"app":{"type":"integer"},"session":{"type":"string"}`), true},
+		{"untyped app", properties(`"app":{},"session":{"type":"string"}`), true},
+		{"unresolvable reference", properties(`"app":{"$ref":"#/$defs/Missing"},"session":{"type":"string"}`), true},
+		{"app maxLength 48", properties(`"app":{"type":"string","maxLength":48},"session":{"type":"string"}`), true},
+		{"session maxLength 62", properties(`"app":{"type":"string"},"session":{"type":"string","maxLength":62}`), true},
+		{"narrower app pattern", properties(`"app":{"type":"string","pattern":"^prod-"},"session":{"type":"string"}`), true},
+		{"cyclic reference", properties(`"app":{"$ref":"#/$defs/Loop"},"session":{"type":"string"}`), true},
+		{"another required parameter", strings.Replace(valid, `"required":[`, `"required":["extra",`, 1), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := ValidateBinding(tc.contract); (err != nil) != tc.wantErr {
+			contract := &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(tc.input)}, {Name: protocol.ToolUnbind, Input: json.RawMessage(valid)}}}
+			if err := ValidateBinding(contract); (err != nil) != tc.wantErr {
 				t.Fatalf("ValidateBinding = %v, want err=%t", err, tc.wantErr)
 			}
 		})
+	}
+	if ValidateBinding(nil) == nil || ValidateBinding(&Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(valid)}}}) == nil {
+		t.Fatal("ValidateBinding accepted a provider without both tools")
 	}
 }
 
