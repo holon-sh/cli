@@ -9,27 +9,11 @@ const anything = { "~standard": { version: 1, vendor: "holon", validate: value =
 process.env.TZ = "UTC";
 const [rootArg, entry, extensions, clients, ...methods] = process.argv.slice(2);
 const root = resolve(rootArg);
-const provided = JSON.parse(clients), fresh = {};
-let result, functions;
-try {
-  // An application that gives its functions to defineApp has their signatures read from their types first, by the SDK
-  // it runs with, and is evaluated with those, whatever an earlier run left in its generated clients. Reading them
-  // runs the application's own TypeScript, as checking it does.
-  const reader = signatureReader(root);
-  functions = reader && (await import(pathToFileURL(reader).href)).derive(root);
-  const index = Object.keys(provided).find(path => path.endsWith("/index.mjs"));
-  if (functions && index) {
-    const reexport = 'export { defineApp, addFunctions } from "./functions.mjs";\n';
-    const written = join(root, index), text = existsSync(written) ? readFileSync(written, "utf8") : provided[index];
-    fresh[join(root, dirname(index), "functions.mjs")] = `import { bind } from "holon-sh/app";\nexport const { defineApp, addFunctions } = bind(${JSON.stringify(functions.signatures)});\n`;
-    if (!text.includes(reexport)) fresh[written] = text + reexport;
-  }
-  const sandbox = createSandbox(root, join(dirname(realpathSync(process.argv[1])), "vendor", "node_modules"), provided, fresh);
-  result = await catalog(sandbox);
-} catch (error) {
-  // Without a TypeScript to read them with, a contract the application committed can still stand in.
-  result = { diagnostic: `${entry}: ${error?.message ?? error}`, ...(error?.name === "MissingTypeScript" && { missing: "typescript" }) };
-}
+// An application that gives functions to its SDK's defineApp has their signatures read from their types, by that SDK
+// and with the application's own TypeScript, when it is evaluated. An application that calls no such thing reads nothing.
+const reader = signatureReader(root);
+const read = reader && (await import(pathToFileURL(reader).href)).derive;
+const sandbox = createSandbox(root, join(dirname(realpathSync(process.argv[1])), "vendor", "node_modules"), JSON.parse(clients), read);
 
 // The module of the application's SDK that reads signatures, where its SDK has one.
 function signatureReader(root) {
@@ -41,9 +25,8 @@ function signatureReader(root) {
   }
 }
 
-async function catalog(sandbox) {
- let result;
- try {
+let result;
+try {
   const file = join(root, entry), exported = (await sandbox.import(file)).default;
   let handler = exported;
   if (typeof exported?.fetch !== "function") {
@@ -64,15 +47,14 @@ async function catalog(sandbox) {
         lists[method] = { error: sandbox.diagnostic(error) };
       }
     }
-    result = { serverInfo: client.getServerVersion(), capabilities: client.getServerCapabilities() ?? {}, lists, ...(functions && { functions }) };
+    result = { serverInfo: client.getServerVersion(), capabilities: client.getServerCapabilities() ?? {}, lists };
   } finally {
     await client.close();
     await handler.close?.();
   }
- } catch (error) {
-  result = { diagnostic: `${entry}: ${sandbox.diagnostic(error)}`, ...(error instanceof MissingPackage && { missing: error.cause }) };
- }
- return result;
+} catch (error) {
+  // Without a TypeScript to read them with, a contract the application committed can still stand in.
+  result = { diagnostic: `${entry}: ${sandbox.diagnostic(error)}`, ...(error instanceof MissingPackage && { missing: error.cause }), ...(error?.name === "MissingTypeScript" && { missing: "typescript" }) };
 }
 if (result.diagnostic) process.stderr.write(`${result.diagnostic}\n${result.missing ? `${result.missing}\n` : ""}`, () => process.exit(result.missing ? 3 : 2));
 else process.stdout.write(JSON.stringify(result), () => process.exit(0));
