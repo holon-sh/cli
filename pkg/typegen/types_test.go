@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -190,6 +191,114 @@ await page.close();
 		`export const input: Inputs["orders"]["get_order"] = { order: "1" };`, `export const read: Resources["orders"]["orders://summary"] = { total: 1 };`,
 		`page.tools.get_order({ order: "1" });`, `bind({ billing: { endpoint: "" } });`,
 	)
+	t.Run("cli-only typescript package", func(t *testing.T) {
+		root := t.TempDir()
+		cliOnly := filepath.Join(root, "apps", "shop")
+		realTSC := must(filepath.Abs("../../tooling/typescript/node_modules/typescript/bin/tsc"))(t)
+		realTypes := must(filepath.Abs("../../tooling/typescript/node_modules/@types"))(t)
+		put(t, root, "shared/types.d.ts", `export type WorkspaceTag = "ws"; declare global { type SharedMode = "prod"; }`)
+		put(t, root, "tsconfig.base.json", `{"compilerOptions":{"paths":{"@ws-types":["./shared/types.d.ts"]}}}`)
+		put(t, cliOnly, "node_modules/@team/config/package.json", `{"name":"@team/config","tsconfig":"./configs/base.json"}`)
+		put(t, cliOnly, "node_modules/@team/config/shared/const.ts", `export const SHARED: string = "ok";`)
+		put(t, cliOnly, "node_modules/@team/config/configs/base.json", `{"compilerOptions":{"paths":{"@shared/*":["../shared/*"],"@app/*":["${configDir}/src/*"]}}}`)
+		put(t, cliOnly, "package.json", `{"name":"app","version":"1.0.0","type":"module","imports":{"#util":"./dist/util.js","#client":"./dist/client.js","#ver":"./dist/version.js","#entry":{"require":"./dist/legacy.cjs","import":"./dist/modern.mjs"}}}`)
+		put(t, cliOnly, "dist/client.d.ts", `export declare const GENERATED: "gen";`)
+		put(t, cliOnly, "dist/version.d.ts", `export declare const value: number;`)
+		put(t, cliOnly, "node_modules/typescript/package.json", `{"name":"typescript","version":"7.0.2","type":"module","bin":{"tsc":"./bin/tsc"},"exports":{"./package.json":"./package.json",".":"./lib/version.cjs"}}`)
+		put(t, cliOnly, "node_modules/typescript/lib/version.cjs", `module.exports = { version: "7.0.2", versionMajorMinor: "7.0" };`)
+		put(t, cliOnly, "node_modules/typescript/bin/tsc", fmt.Sprintf("import { execFileSync } from \"node:child_process\";\ntry { execFileSync(process.execPath, [%q, ...process.argv.slice(2)], { stdio: \"inherit\" }); } catch (e) { process.exitCode = e.status ?? 1; }\n", realTSC))
+		if info, err := os.Stat(realTypes); err == nil && info.IsDir() {
+			ok(t, os.Symlink(realTypes, filepath.Join(cliOnly, "node_modules", "@types")))
+		}
+		put(t, cliOnly, "node_modules/pkgtypes/package.json", `{"name":"pkgtypes","exports":{"./client":{"types":"./dist/client.d.ts"}}}`)
+		put(t, cliOnly, "node_modules/pkgtypes/dist/client.d.ts", `declare const PKG_FLAG: boolean;`)
+		put(t, cliOnly, "lib/tsconfig.json", `{"compilerOptions":{"composite":true,"declaration":true,"outDir":"dist","rootDir":".","strict":false,"module":"NodeNext","moduleResolution":"NodeNext"},"include":["index.ts"]}`)
+		put(t, cliOnly, "lib/index.ts", `export function tag(v) { return String(v); }`)
+		put(t, cliOnly, "sub/tsconfig.json", `{"compilerOptions":{"outDir":"dist","rootDir":"src","incremental":true,"tsBuildInfoFile":"./dist/sub.tsbuildinfo","module":"NodeNext","moduleResolution":"NodeNext"},"include":["src"]}`)
+		put(t, cliOnly, "sub/src/app.ts", `export const sub: number = 1;`)
+		put(t, cliOnly, "generated/virtual.d.ts", `export declare const VIRTUAL: "v";`)
+		put(t, cliOnly, "src/util.ts", `export const local = (n: number): string => String(n);`)
+		put(t, cliOnly, "src/version.ts", `export const value = "v2"; export default class { #secret = 1 }`)
+		put(t, cliOnly, "src/legacy.cts", `export function val(): number { return 1; }`)
+		put(t, cliOnly, "src/modern.mts", `export function val(): string { return "modern"; }`)
+		put(t, cliOnly, "src/globals.ts", `import { local } from "#util"; declare global { interface AppGlobal { label: ReturnType<typeof local>; } } export {};`)
+		put(t, cliOnly, "src/server.ts", `import { SHARED } from "@shared/const.ts"; import { local } from "#util"; import { GENERATED } from "#client"; import { val } from "#entry"; import { VIRTUAL } from "./virtual.js"; import type { WorkspaceTag } from "../../../shared/types.js"; class Secret { s = 1 } export const leaked = new Secret(); export const ok: [string, string, "gen", string, "v", WorkspaceTag, SharedMode, boolean] = [SHARED, local(1), GENERATED, val(), VIRTUAL, "ws", "prod", PKG_FLAG];`)
+		put(t, cliOnly, "src/hooks/pre-deploy.ts", `import { SHARED } from "@shared/const.ts"; import { local } from "#util"; import { tag } from "../../lib/index.js"; export async function run(g: AppGlobal) { const s: [string, string, string, string, boolean] = [SHARED, local(1), g.label, tag(1), PKG_FLAG]; return s; }`)
+		put(t, cliOnly, "hooks/pre-deploy.ts", `import { SHARED } from "@shared/const.ts"; import { local } from "@app/util.ts"; import { local as hlocal } from "#util"; import { GENERATED } from "#client"; import { val } from "#entry"; import { tag } from "../lib/index.js"; export async function run(g: AppGlobal) { const s: [string, string, string, "gen", string, string, string, SharedMode, boolean] = [SHARED, local(1), hlocal(1), GENERATED, val(), g.label, tag(1), "prod", PKG_FLAG]; return s; }`)
+		put(t, cliOnly, "hooks/post-deploy.cts", `import { val } from "#entry"; export const cjs: number = val();`)
+		put(t, cliOnly, "tsconfig.json", `{"extends":"@team/config","compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":true,"incremental":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","allowImportingTsExtensions":true,"types":["pkgtypes/client"],"rootDir":"src","outDir":"dist","rootDirs":["src","generated"]},"include":["src","../../shared/types.d.ts"],"references":[{"path":"./lib"}]}`)
+		runCheck := func(dir string, spec CheckSpec) (string, error) {
+			cmd := exec.CommandContext(t.Context(), "node", CheckArgs(spec)...)
+			cmd.Dir = dir
+			out, err := cmd.CombinedOutput()
+			return string(out), err
+		}
+		if out, err := runCheck(cliOnly, CheckSpec{Language: "typescript", Extra: []string{"src/hooks/pre-deploy.ts"}, HasConfig: true}); err != nil {
+			t.Fatalf("included hook with #imports, @team/config, and unbuilt reference failed: %v\n%s", err, out)
+		}
+		if out, err := runCheck(cliOnly, CheckSpec{Language: "typescript", Extra: []string{"hooks/pre-deploy.ts", "hooks/post-deploy.cts"}, HasConfig: true}); err != nil {
+			t.Fatalf("excluded ESM+CJS hooks with conditional #imports, outDir, rootDirs, declare global, @team/config, and unbuilt reference failed: %v\n%s", err, out)
+		}
+		put(t, cliOnly, "hooks/pre-deploy.ts", `import { value } from "#ver"; export const stale: number = value;`)
+		if out, err := runCheck(cliOnly, CheckSpec{Language: "typescript", Extra: []string{"hooks/pre-deploy.ts"}, HasConfig: true}); err == nil {
+			t.Fatalf("expected stale dist/version.d.ts not to allow assigning value to number, got:\n%s", out)
+		}
+		put(t, cliOnly, "hooks/pre-deploy.ts", `import { val } from "#entry"; export const wrong: number = val();`)
+		if out, err := runCheck(cliOnly, CheckSpec{Language: "typescript", Extra: []string{"hooks/pre-deploy.ts"}, HasConfig: true}); err == nil || !strings.Contains(out, "TS2322") {
+			t.Fatalf("expected ESM #entry assigned to number to fail TS2322, got err=%v\n%s", err, out)
+		}
+		nested := filepath.Join(root, "apps", "nested")
+		put(t, root, "package.json", `{"name":"mono","type":"module","imports":{"#nested":"./dist/nested/index.js"}}`)
+		put(t, nested, "generated/client.d.ts", `export declare const CLIENT: string;`)
+		ok(t, os.Symlink(filepath.Join(cliOnly, "node_modules"), filepath.Join(nested, "node_modules")))
+		put(t, nested, "src/index.ts", `import { CLIENT } from "./client.js"; import type { WorkspaceTag } from "@ws-types"; export const ok: [string, WorkspaceTag, SharedMode] = [CLIENT, "ws", "prod"];`)
+		put(t, nested, "hooks/pre-deploy.ts", `import { ok } from "#nested"; export const hk: typeof ok = ok;`)
+		put(t, nested, "tsconfig.json", `{"extends":"../../tsconfig.base.json","compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","types":[],"rootDir":"src","outDir":"../../dist/nested","rootDirs":["src","generated"]},"include":["src","../../shared/types.d.ts"]}`)
+		if out, err := runCheck(nested, CheckSpec{Language: "typescript", Extra: []string{"hooks/pre-deploy.ts"}, HasConfig: true}); err != nil {
+			t.Fatalf("nested app with parent package imports, external outDir, rootDirs, and skipLibCheck:false shared d.ts failed: %v\n%s", err, out)
+		}
+		if _, err := os.Stat(filepath.Join(root, "dist")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected no emitted parent dist, stat err=%v", err)
+		}
+		put(t, cliOnly, "hooks/pre-deploy.ts", `import { SHARED } from "@shared/const.ts"; import { local } from "@app/util.ts"; import { tag } from "../lib/index.js"; export async function run(g: AppGlobal) { const s: [string, string, string, string, boolean] = [SHARED, local(1), g.label, tag(1), PKG_FLAG]; return s; }`)
+		put(t, cliOnly, "lib/dist/index.d.ts", `export declare function tag(v: any): string;`)
+		put(t, cliOnly, "lib/index.ts", `export function tag(v) { return Number(v); }`)
+		if out, err := runCheck(cliOnly, CheckSpec{Language: "typescript", Extra: []string{"src/hooks/pre-deploy.ts"}, HasConfig: true}); err == nil || !strings.Contains(out, "TS2322") {
+			t.Fatalf("expected stale lib/dist/index.d.ts not to mask TS2322, got err=%v\n%s", err, out)
+		}
+		ok(t, os.RemoveAll(filepath.Join(cliOnly, "lib", "dist")))
+		put(t, cliOnly, "lib/index.ts", `export function tag(v) { return String(v); }`)
+		put(t, cliOnly, "hooks/post-deploy.ts", `import { SHARED } from "@shared/const.ts"; import { local } from "@app/util.ts"; import { tag } from "../lib/index.js"; export async function run() { const s: [string, string, string, boolean] = [SHARED, local(1), tag(1), PKG_FLAG]; return s; }`)
+		put(t, cliOnly, "tsconfig.json", `{"extends":"@team/config","compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","allowImportingTsExtensions":true,"types":["pkgtypes/client"]},"files":[],"references":[{"path":"./lib"},{"path":"./sub"}]}`)
+		if out, err := runCheck(cliOnly, CheckSpec{Language: "typescript", Extra: []string{"hooks/post-deploy.ts"}, HasConfig: true}); err != nil {
+			t.Fatalf("solution config with non-composite reference failed: %v\n%s", err, out)
+		}
+		for _, dir := range []string{filepath.Join(cliOnly, "lib", "dist"), filepath.Join(cliOnly, "sub", "dist")} {
+			if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected no emitted artifacts at %s, stat err=%v", dir, err)
+			}
+		}
+		if entries, err := os.ReadDir(filepath.Join(cliOnly, "dist")); err != nil || len(entries) != 2 || entries[0].Name() != "client.d.ts" || entries[1].Name() != "version.d.ts" {
+			t.Fatalf("unexpected workspace dist entries: %v, %v", entries, err)
+		}
+		put(t, cliOnly, "tsconfig.json", `{"extends":"@team/config","compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":true,"incremental":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","allowImportingTsExtensions":true,"types":["pkgtypes/client"],"rootDir":"src","outDir":"dist","rootDirs":["src","generated"]},"include":["src","../../shared/types.d.ts"],"references":[{"path":"./lib"}]}`)
+		put(t, cliOnly, "hooks/pre-deploy.ts", `import { tag } from "../lib/index.js"; export const bad: number = tag(1);`)
+		if out, err := runCheck(cliOnly, CheckSpec{Language: "typescript", Extra: []string{"hooks/pre-deploy.ts"}, HasConfig: true}); err == nil || !strings.Contains(out, "TS2322") {
+			t.Fatalf("expected TS2322 on invalid hook, got err=%v\n%s", err, out)
+		}
+		if out, err := runCheck(cliOnly, CheckSpec{Language: "typescript", Entry: "src/util.ts", HasConfig: false}); err != nil {
+			t.Fatalf("configless ESM tscRunner failed: %v\n%s", err, out)
+		}
+		for _, dir := range []string{cliOnly, filepath.Join(cliOnly, "lib"), filepath.Join(cliOnly, "sub")} {
+			entries, err := os.ReadDir(dir)
+			ok(t, err)
+			for _, e := range entries {
+				if strings.Contains(e.Name(), "holon-tsc") || strings.HasSuffix(e.Name(), ".tsbuildinfo") {
+					t.Fatalf("left temp or buildinfo file in %s: %s", dir, e.Name())
+				}
+			}
+		}
+	})
 }
 
 func TestPythonClients(t *testing.T) {
