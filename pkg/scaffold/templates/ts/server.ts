@@ -6,7 +6,10 @@ export const frontend = new URL("./dist/web/", import.meta.url);
 const page = createPage(new URL("./dist/mcp/index.html", import.meta.url));
 
 function createServer() {
-  const server = new McpServer({ name: "{{.Name}}", version: "0.1.0", description: "The {{.App}} app" });
+  const server = new McpServer(
+    { name: "{{.Name}}", version: "0.1.0", description: "The {{.App}} app" },
+    { extensions: [page] },
+  );
   server.registerTool(
     "greet",
     {
@@ -21,7 +24,6 @@ function createServer() {
       return { content: [{ type: "text", text: output.result }], structuredContent: output };
     },
   );
-  page.serve(server);
   return server;
 }
 
