@@ -332,53 +332,58 @@ func ValidateBinding(contract *Contract) error {
 	return nil
 }
 
+func isDraft7(schema string) bool {
+	return schema == "http://json-schema.org/draft-07/schema#" || schema == "https://json-schema.org/draft-07/schema#" ||
+		schema == "http://json-schema.org/draft-07/schema" || schema == "https://json-schema.org/draft-07/schema"
+}
+
 func validateBindingInput(raw json.RawMessage) error {
 	invalid := errors.New("must accept an object with required string parameters app and session")
 	var root jsonschema.Schema
 	if json.Unmarshal(raw, &root) != nil {
 		return invalid
 	}
-	var index map[string]*jsonschema.Schema
-	var isObject bool
-	required := map[string]bool{}
-	paramSchemas := map[string][]*jsonschema.Schema{}
-	var walk func(*jsonschema.Schema, int, func(*jsonschema.Schema, int) bool) bool
-	walk = func(s *jsonschema.Schema, depth int, visit func(*jsonschema.Schema, int) bool) bool {
-		if s == nil || depth > 8 || !visit(s, depth) {
-			return false
+	var ix *schemaIndex
+	resolveRef := func(s *jsonschema.Schema) *jsonschema.Schema {
+		if ix == nil {
+			ix = indexSchemas(&root)
 		}
-		if s.Ref != "" {
-			if index == nil {
-				index = indexSchemas(&root)
-			}
-			u, err := url.Parse(s.Ref)
-			if err != nil || u.Scheme != "" || u.Host != "" || u.Path != "" || u.RawQuery != "" || !walk(index["#"+u.Fragment], depth+1, visit) {
-				return false
+		return ix.resolve(s, s.Ref)
+	}
+	draft7Of := func(s *jsonschema.Schema) bool {
+		if ix != nil {
+			if owner := ix.owner[s]; owner != nil && owner.Schema != "" {
+				return isDraft7(owner.Schema)
 			}
 		}
-		for _, sub := range s.AllOf {
-			if !walk(sub, depth+1, visit) {
-				return false
-			}
-		}
-		return true
+		return isDraft7(root.Schema)
 	}
 	clearMeta := func(s *jsonschema.Schema) jsonschema.Schema {
 		rest := *s
-		if s == &root {
-			rest.ID = ""
-		}
-		rest.Schema, rest.Ref, rest.Comment, rest.Anchor = "", "", "", ""
+		rest.ID, rest.Schema, rest.Ref, rest.Comment, rest.Anchor = "", "", "", "", ""
 		rest.Defs, rest.Definitions, rest.AllOf = nil, nil, nil
 		rest.Title, rest.Description, rest.Default, rest.Examples = "", "", nil, nil
 		rest.Deprecated, rest.ReadOnly, rest.WriteOnly = false, false, false
 		return rest
 	}
-	ok := walk(&root, 0, func(s *jsonschema.Schema, depth int) bool {
+	var isObject bool
+	required := map[string]bool{}
+	paramSchemas := map[string][]*jsonschema.Schema{}
+	var walkObj func(*jsonschema.Schema, int) (evApp, evSession, ok bool)
+	walkObj = func(s *jsonschema.Schema, depth int) (bool, bool, bool) {
+		if s == nil || depth > 8 {
+			return false, false, false
+		}
+		if s.Ref != "" {
+			target := resolveRef(s)
+			if draft7Of(s) {
+				return walkObj(target, depth+1)
+			}
+		}
 		rest := clearMeta(s)
 		if s.Type != "" || s.Types != nil {
 			if s.Type != "object" && (len(s.Types) != 1 || s.Types[0] != "object") {
-				return false
+				return false, false, false
 			}
 			isObject = true
 			rest.Type, rest.Types = "", nil
@@ -395,17 +400,37 @@ func validateBindingInput(raw json.RawMessage) error {
 		for _, name := range s.Required {
 			required[name] = true
 		}
-		hasBoth := s.Properties["app"] != nil && s.Properties["session"] != nil
-		if s.AdditionalProperties != nil && !reflect.ValueOf(*s.AdditionalProperties).IsZero() && !hasBoth ||
-			s.UnevaluatedProperties != nil && !reflect.ValueOf(*s.UnevaluatedProperties).IsZero() && depth > 0 && !hasBoth ||
+		localApp, localSession := s.Properties["app"] != nil, s.Properties["session"] != nil
+		if s.AdditionalProperties != nil && !reflect.ValueOf(*s.AdditionalProperties).IsZero() && (!localApp || !localSession) ||
 			s.MinProperties != nil && (*s.MinProperties < 0 || *s.MinProperties > 2) ||
 			s.MaxProperties != nil && *s.MaxProperties < 2 {
-			return false
+			return false, false, false
 		}
 		rest.Required, rest.AdditionalProperties, rest.UnevaluatedProperties, rest.MinProperties, rest.MaxProperties = nil, nil, nil, nil, nil
-		return reflect.ValueOf(rest).IsZero()
-	})
-	if !ok || !isObject || len(required) != 2 || !required["app"] || !required["session"] {
+		if !reflect.ValueOf(rest).IsZero() {
+			return false, false, false
+		}
+		evApp, evSession := localApp, localSession
+		if s.Ref != "" {
+			rApp, rSession, ok := walkObj(resolveRef(s), depth+1)
+			if !ok {
+				return false, false, false
+			}
+			evApp, evSession = evApp || rApp, evSession || rSession
+		}
+		for _, sub := range s.AllOf {
+			cApp, cSession, ok := walkObj(sub, depth+1)
+			if !ok {
+				return false, false, false
+			}
+			evApp, evSession = evApp || cApp, evSession || cSession
+		}
+		if s.UnevaluatedProperties != nil && !reflect.ValueOf(*s.UnevaluatedProperties).IsZero() && (!evApp || !evSession) {
+			return false, false, false
+		}
+		return evApp, evSession, true
+	}
+	if _, _, ok := walkObj(&root, 0); !ok || !isObject || len(required) != 2 || !required["app"] || !required["session"] {
 		return invalid
 	}
 	for _, param := range []struct {
@@ -413,24 +438,46 @@ func validateBindingInput(raw json.RawMessage) error {
 		minMaxLen int
 	}{{"app", 49}, {"session", 63}} {
 		var isString bool
-		for _, node := range paramSchemas[param.name] {
-			if !walk(node, 0, func(s *jsonschema.Schema, _ int) bool {
-				rest := clearMeta(s)
-				if s.Type != "" || s.Types != nil {
-					if s.Type != "string" && (len(s.Types) != 1 || s.Types[0] != "string") {
-						return false
-					}
-					isString = true
-					rest.Type, rest.Types = "", nil
+		var walkStr func(*jsonschema.Schema, int) bool
+		walkStr = func(s *jsonschema.Schema, depth int) bool {
+			if s == nil || depth > 8 {
+				return false
+			}
+			if s.Ref != "" {
+				target := resolveRef(s)
+				if draft7Of(s) {
+					return walkStr(target, depth+1)
 				}
-				if s.MinLength != nil && (*s.MinLength < 0 || *s.MinLength > 1) ||
-					s.MaxLength != nil && *s.MaxLength < param.minMaxLen ||
-					s.Pattern != "" && s.Pattern != "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" {
+			}
+			rest := clearMeta(s)
+			if s.Type != "" || s.Types != nil {
+				if s.Type != "string" && (len(s.Types) != 1 || s.Types[0] != "string") {
 					return false
 				}
-				rest.MinLength, rest.MaxLength, rest.Pattern = nil, nil, ""
-				return reflect.ValueOf(rest).IsZero()
-			}) {
+				isString = true
+				rest.Type, rest.Types = "", nil
+			}
+			if s.MinLength != nil && (*s.MinLength < 0 || *s.MinLength > 1) ||
+				s.MaxLength != nil && *s.MaxLength < param.minMaxLen ||
+				s.Pattern != "" && s.Pattern != "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" {
+				return false
+			}
+			rest.MinLength, rest.MaxLength, rest.Pattern = nil, nil, ""
+			if !reflect.ValueOf(rest).IsZero() {
+				return false
+			}
+			if s.Ref != "" && !walkStr(resolveRef(s), depth+1) {
+				return false
+			}
+			for _, sub := range s.AllOf {
+				if !walkStr(sub, depth+1) {
+					return false
+				}
+			}
+			return true
+		}
+		for _, node := range paramSchemas[param.name] {
+			if !walkStr(node, 0) {
 				return fmt.Errorf("must declare required string parameter %q", param.name)
 			}
 		}
@@ -441,21 +488,98 @@ func validateBindingInput(raw json.RawMessage) error {
 	return nil
 }
 
-func indexSchemas(root *jsonschema.Schema) map[string]*jsonschema.Schema {
+type schemaIndex struct {
+	owner map[*jsonschema.Schema]*jsonschema.Schema
+	uri   map[*jsonschema.Schema]*url.URL
+	byURI map[string]*jsonschema.Schema
+	refs  map[*jsonschema.Schema]map[string]*jsonschema.Schema
+}
+
+func (ix *schemaIndex) resolve(from *jsonschema.Schema, ref string) *jsonschema.Schema {
+	u, err := url.Parse(ref)
+	if err != nil {
+		return nil
+	}
+	base := ix.uri[ix.owner[from]]
+	if base == nil {
+		return nil
+	}
+	target := *base.ResolveReference(u)
+	frag := target.Fragment
+	target.Fragment = ""
+	res := ix.byURI[target.String()]
+	if res == nil {
+		return nil
+	}
+	return ix.refs[res]["#"+frag]
+}
+
+func indexSchemas(root *jsonschema.Schema) *schemaIndex {
 	esc := strings.NewReplacer("~", "~0", "/", "~1")
-	index := map[string]*jsonschema.Schema{}
-	var visit func(*jsonschema.Schema, string)
-	visit = func(s *jsonschema.Schema, ptr string) {
-		if s == nil || s != root && s.ID != "" {
+	ix := &schemaIndex{
+		owner: map[*jsonschema.Schema]*jsonschema.Schema{},
+		uri:   map[*jsonschema.Schema]*url.URL{},
+		byURI: map[string]*jsonschema.Schema{},
+		refs:  map[*jsonschema.Schema]map[string]*jsonschema.Schema{},
+	}
+	put := func(res *jsonschema.Schema, key string, s *jsonschema.Schema) {
+		if ix.refs[res] == nil {
+			ix.refs[res] = map[string]*jsonschema.Schema{}
+		}
+		ix.refs[res][key] = s
+	}
+	joinPtr := func(ptr, seg string) string {
+		if ptr == "#" {
+			return "#/" + seg
+		}
+		return ptr + "/" + seg
+	}
+	rootURI := &url.URL{}
+	if root.ID != "" {
+		if u, err := url.Parse(root.ID); err == nil && u.Fragment == "" {
+			rootURI = u
+		}
+	}
+	ix.uri[root] = rootURI
+	ix.byURI[rootURI.String()] = root
+	type scope struct {
+		res *jsonschema.Schema
+		ptr string
+	}
+	var visit func(s *jsonschema.Schema, scopes []scope)
+	visit = func(s *jsonschema.Schema, scopes []scope) {
+		if s == nil {
 			return
 		}
-		index[ptr] = s
-		if s.Anchor != "" {
-			index["#"+s.Anchor] = s
+		res := scopes[len(scopes)-1].res
+		draft7 := isDraft7(cmp.Or(res.Schema, root.Schema))
+		if s != root && s.ID != "" && !(draft7 && s.Ref != "") {
+			if draft7 && strings.HasPrefix(s.ID, "#") {
+				put(res, s.ID, s)
+			} else if u, err := url.Parse(s.ID); err == nil && u.Fragment == "" {
+				resolved := ix.uri[res].ResolveReference(u)
+				if resolved.IsAbs() {
+					res = s
+					draft7 = isDraft7(cmp.Or(res.Schema, root.Schema))
+					ix.uri[res] = resolved
+					ix.byURI[resolved.String()] = res
+					scopes = append(slices.Clone(scopes), scope{res: res, ptr: "#"})
+				}
+			}
 		}
-		prefix := ptr + "/"
-		if ptr == "#" {
-			prefix = "#/"
+		ix.owner[s] = res
+		for _, sc := range scopes {
+			put(sc.res, sc.ptr, s)
+		}
+		if s.Anchor != "" && !(draft7 && s.Ref != "") {
+			put(res, "#"+s.Anchor, s)
+		}
+		childScopes := func(seg string) []scope {
+			next := make([]scope, len(scopes))
+			for i, sc := range scopes {
+				next[i] = scope{res: sc.res, ptr: joinPtr(sc.ptr, seg)}
+			}
+			return next
 		}
 		rv := reflect.ValueOf(s).Elem()
 		rt := rv.Type()
@@ -473,18 +597,18 @@ func indexSchemas(root *jsonschema.Schema) map[string]*jsonschema.Schema {
 			}
 			switch v := rv.Field(i).Interface().(type) {
 			case *jsonschema.Schema:
-				visit(v, prefix+name)
+				visit(v, childScopes(name))
 			case []*jsonschema.Schema:
 				for j, sub := range v {
-					visit(sub, prefix+name+"/"+strconv.Itoa(j))
+					visit(sub, childScopes(name+"/"+strconv.Itoa(j)))
 				}
 			case map[string]*jsonschema.Schema:
 				for k, sub := range v {
-					visit(sub, prefix+name+"/"+esc.Replace(k))
+					visit(sub, childScopes(name+"/"+esc.Replace(k)))
 				}
 			}
 		}
 	}
-	visit(root, "#")
-	return index
+	visit(root, []scope{{res: root, ptr: "#"}})
+	return ix
 }
