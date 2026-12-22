@@ -500,18 +500,21 @@ func (ix *schemaIndex) resolve(from *jsonschema.Schema, ref string) *jsonschema.
 	if err != nil {
 		return nil
 	}
-	base := ix.uri[ix.owner[from]]
-	if base == nil {
+	res := ix.owner[from]
+	if u.Scheme == "" && u.Host == "" && u.Path == "" && u.RawQuery == "" {
+		return ix.refs[res]["#"+u.Fragment]
+	}
+	base := ix.uri[res]
+	if !u.IsAbs() && (base == nil || !base.IsAbs()) {
 		return nil
 	}
-	target := *base.ResolveReference(u)
+	target := *u
+	if !u.IsAbs() {
+		target = *base.ResolveReference(u)
+	}
 	frag := target.Fragment
 	target.Fragment = ""
-	res := ix.byURI[target.String()]
-	if res == nil {
-		return nil
-	}
-	return ix.refs[res]["#"+frag]
+	return ix.refs[ix.byURI[target.String()]]["#"+frag]
 }
 
 func indexSchemas(root *jsonschema.Schema) *schemaIndex {
@@ -536,12 +539,14 @@ func indexSchemas(root *jsonschema.Schema) *schemaIndex {
 	}
 	rootURI := &url.URL{}
 	if root.ID != "" {
-		if u, err := url.Parse(root.ID); err == nil && u.Fragment == "" {
+		if u, err := url.Parse(root.ID); err == nil && u.Fragment == "" && u.IsAbs() {
 			rootURI = u
 		}
 	}
 	ix.uri[root] = rootURI
-	ix.byURI[rootURI.String()] = root
+	if rootURI.IsAbs() {
+		ix.byURI[rootURI.String()] = root
+	}
 	type scope struct {
 		res *jsonschema.Schema
 		ptr string
