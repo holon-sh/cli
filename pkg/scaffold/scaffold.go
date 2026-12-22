@@ -185,7 +185,7 @@ func (p Project) Write() (created, changed, notes []string, err error) {
 
 func (p Project) templates() (map[string][]string, error) {
 	files := map[string][]string{}
-	for _, root := range []string{"templates/" + p.Language, "templates/ui"} {
+	for _, root := range []string{"templates/" + p.Language, "templates/ui", "templates/common"} {
 		err := fs.WalkDir(templates, root, func(name string, entry fs.DirEntry, err error) error {
 			if err != nil || entry.IsDir() {
 				return err

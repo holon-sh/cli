@@ -27,7 +27,7 @@ func TestWriteBesideAProject(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(created, "server.py") || slices.Contains(created, ".python-version") || !slices.Equal(changed, []string{".gitignore", "package.json"}) {
+	if !slices.Contains(created, "server.py") || !slices.Contains(created, "server.json") || slices.Contains(created, ".python-version") || !slices.Equal(changed, []string{".gitignore", "package.json"}) {
 		t.Errorf("created %v, changed %v", created, changed)
 	}
 	if ignore := testfiles.Read(t, dir, ".gitignore"); !strings.HasPrefix(ignore, ".venv\n__pycache__/\n") {
@@ -48,6 +48,7 @@ func TestCheckRefusesWhatHolonWouldNotRun(t *testing.T) {
 		{"server entry", "py", map[string]string{"pyproject.toml": "", "src/server.py": "import mcp"}},
 		{"no manifest", "py", map[string]string{"package.json": "{}"}},
 		{"go package", "go", map[string]string{"go.mod": "module m\n", "main.go": "package main"}},
+		{"existing server.json", "py", map[string]string{"pyproject.toml": "", "server.json": "{}"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -91,5 +92,27 @@ func TestScaffoldedTsconfigChecksTsImportsAndSrc(t *testing.T) {
 	testfiles.Write(t, dir, map[string]string{"src/helper.ts": "export const answer: number = \"wrong\";\n"})
 	if out, err := runTSC(); err == nil {
 		t.Fatalf("tsc ignored type error under src/\n%s", out)
+	}
+}
+
+func TestWriteScaffoldsServerDescriptorForAllLanguages(t *testing.T) {
+	for _, lang := range Languages {
+		t.Run(lang, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "orders")
+			created, _, _, err := (Project{Dir: dir, Language: lang, Name: "io.github.acme/orders"}).Write()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Contains(created, "server.json") {
+				t.Fatalf("created = %v, want server.json", created)
+			}
+			desc, err := typegen.Descriptor(dir)
+			if err != nil {
+				t.Fatalf("Descriptor: %v", err)
+			}
+			if desc == nil || desc.Name != "io.github.acme/orders" || desc.Version != "0.1.0" || desc.Description != "The orders app" {
+				t.Fatalf("descriptor = %+v", desc)
+			}
+		})
 	}
 }
