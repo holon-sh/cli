@@ -460,26 +460,6 @@ func (d *devLoop) regenerate(ctx context.Context) bool {
 }
 
 func (d *devLoop) generate(ctx context.Context) error {
-	starting := d.filterApps(func(app manifestApp) bool {
-		_, running := d.sent[app.Name]
-		return running || len(app.resolved.Requires) != 0
-	})
-	var consumers []typegen.Consumer
-	for _, app := range starting {
-		if app.Path != "" {
-			if c, err := pathAppConsumer(app); err != nil {
-				return err
-			} else if c != nil {
-				consumers = append(consumers, *c)
-			}
-		}
-	}
-	if err := typegen.MapClients(consumers, typegen.Options{Env: d.Env, HTTPClient: d.HTTPClient, Stderr: d.output.logs()}); err != nil {
-		return err
-	}
-	if !d.reload(ctx, starting) {
-		return errUnstarted
-	}
 	for {
 		served, pending := map[string]*typegen.Served{}, map[string]bool{}
 		for _, app := range d.manifest.Apps {
@@ -497,6 +477,11 @@ func (d *devLoop) generate(ctx context.Context) error {
 		apps, last := d.manifest.Apps, len(pending) == 0
 		if !last {
 			apps = d.filterApps(func(app manifestApp) bool {
+				for name := range app.resolved.expects {
+					if pending[name] {
+						return true
+					}
+				}
 				return slices.ContainsFunc(app.resolved.Requires, func(r string) bool { return pending[r] })
 			})
 		}

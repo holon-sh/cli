@@ -542,6 +542,37 @@ func TestDevSendsClientsAndPagesOnFirstStart(t *testing.T) {
 	}
 }
 
+func TestDevSendsOwnClientOnFirstStart(t *testing.T) {
+	files := map[string]string{
+		manifestFileName:       alphaManifest + betaApp,
+		"alpha/server.py":      "import mcp\nfrom holon.apps import apps\n",
+		"alpha/pyproject.toml": alphaProject + "dependencies = [\"holon-sh\"]\n",
+		"beta/server.ts":       "import { apps } from \"#holon-sh\";\nimport { McpServer } from \"@modelcontextprotocol/server\";\n",
+		"beta/package.json":    `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`,
+		"beta/tools.py":        "first",
+	}
+	withReload(t, true, []map[string]string{files}, func(t *testing.T, f *reloadFixture) {
+		var alphaSends, betaSends []map[string][]byte
+		for _, reload := range f.reloadRequests() {
+			switch reload.App {
+			case "alpha":
+				alphaSends = append(alphaSends, overlayEntries(t, reload.body))
+			case "beta":
+				betaSends = append(betaSends, overlayEntries(t, reload.body))
+			}
+		}
+		if len(betaSends) == 0 || !bytes.Contains(betaSends[0]["generated/holon-sh/index.mjs"], []byte(`"beta"`)) || !bytes.Contains(betaSends[0]["package.json"], []byte(`"#holon-sh"`)) {
+			t.Fatalf("beta sends = %d, want generated/holon-sh own client on first send", len(betaSends))
+		}
+		if data, err := os.ReadFile(filepath.Join(f.root, "beta", "generated", "holon-sh", "tools", "beta", "index.d.mts")); err != nil || !bytes.Contains(data, []byte("lookup")) {
+			t.Fatalf("beta local own client missing served tools: %q, %v", data, err)
+		}
+		if len(alphaSends) < 2 || !bytes.Contains(alphaSends[0]["holon/apps/__init__.py"], []byte("_Unlisted()")) || !hasClient(alphaSends[len(alphaSends)-1], "holon/apps", "lookup") {
+			t.Fatalf("alpha sends = %d, want _Unlisted() on first send and lookup on last send", len(alphaSends))
+		}
+	})
+}
+
 func TestDevShowsReloadDetailsOnlyWhenVerbose(t *testing.T) {
 	withReload(t, true, nil, func(t *testing.T, f *reloadFixture) {
 		f.update(func() { f.unsaved = true })
