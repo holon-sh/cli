@@ -446,4 +446,11 @@ func TestCheckValidatesManifest(t *testing.T) {
 	if _, err := runCLI(t, true, "check", "-f", filepath.Join(root, "real.yaml"), root); !strings.Contains(err.Error(), "cannot be combined") {
 		t.Fatalf("check -f with DIR err = %v", err)
 	}
+	nested := t.TempDir()
+	testfiles.Write(t, nested, map[string]string{
+		"holon.yaml":                "apps:\n- name: orders\n  path: orders\n",
+		"orders/server/server.py":   pythonServer,
+		"orders/server/server.json": `{"name":"example.com/orders","version":"1.0.0","description":"Orders","packages":[{"registryType":"npm","identifier":"orders","transport":{"type":"stdio"}}]}`,
+	})
+	run(t, false, "check", nested)
 }
