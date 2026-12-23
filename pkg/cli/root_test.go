@@ -122,10 +122,6 @@ func TestSourceFlagWithProjectFile(t *testing.T) {
 }
 
 func TestAppInsideAProjectUsesItsSiblings(t *testing.T) {
-	nodeModules, err := filepath.Abs("../../tooling/typescript/node_modules")
-	if err != nil {
-		t.Fatal(err)
-	}
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
