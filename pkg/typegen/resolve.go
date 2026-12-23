@@ -965,99 +965,68 @@ func standaloneTarget(c Consumer, target string) bool {
 	if len(c.Sources) > 0 {
 		return false
 	}
-	roots := []string{c.Dir}
-	if c.Server.Dir != "" && c.Server.Dir != c.Dir {
-		roots = append(roots, c.Server.Dir)
-	}
-	for _, r := range roots {
-		reqs, err := Requires(r)
-		if err != nil || len(reqs) > 0 {
+	for _, r := range slices.Compact([]string{c.Dir, cmp.Or(c.Server.Dir, c.Dir)}) {
+		if reqs, err := Requires(r); err != nil || len(reqs) > 0 {
 			return false
 		}
 	}
 	return !targetImportsClients(c.Dir, target)
 }
 
-func isJSIdentByte(c byte) bool {
-	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '$'
-}
-
-// tsModuleSpecifiers scans JS/TS source outside comments and non-import strings,
-// returning module specifiers from import/export ... from "...", side-effect import "...",
-// dynamic import("..."), and require("...").
 func tsModuleSpecifiers(src []byte) []string {
 	var specs []string
 	var prevWord, prevBeforeParen string
 	afterParen, atStmtStart := false, true
-	readString := func(i int) (string, int) {
-		quote := src[i]
-		var b strings.Builder
-		i++
-		for i < len(src) && src[i] != quote {
-			if src[i] == '\\' && i+1 < len(src) {
-				i++
-				b.WriteByte(src[i])
-			} else if src[i] == '\n' {
-				break
-			} else {
-				b.WriteByte(src[i])
-			}
-			i++
-		}
-		if i < len(src) && src[i] == quote {
-			i++
-		}
-		return b.String(), i
+	isIdent := func(c byte) bool {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$'
 	}
 	for i := 0; i < len(src); {
 		c := src[i]
-		if c == ' ' || c == '\t' || c == '\r' {
+		switch {
+		case c == ' ' || c == '\t' || c == '\r':
 			i++
-			continue
-		}
-		if c == '\n' {
-			atStmtStart = true
-			i++
-			continue
-		}
-		if c == '/' && i+1 < len(src) && src[i+1] == '/' {
-			for i += 2; i < len(src) && src[i] != '\n'; i++ {
+		case c == '\n':
+			atStmtStart, i = true, i+1
+		case c == '/' && i+1 < len(src) && src[i+1] == '/':
+			if end := bytes.IndexByte(src[i+2:], '\n'); end >= 0 {
+				i += 2 + end
+			} else {
+				i = len(src)
 			}
-			continue
-		}
-		if c == '/' && i+1 < len(src) && src[i+1] == '*' {
-			for i += 2; i+1 < len(src) && !(src[i] == '*' && src[i+1] == '/'); i++ {
+		case c == '/' && i+1 < len(src) && src[i+1] == '*':
+			if end := bytes.Index(src[i+2:], []byte("*/")); end >= 0 {
+				i += 4 + end
+			} else {
+				i = len(src)
 			}
-			i += 2
-			continue
-		}
-		if c == '`' {
-			i++
-			for i < len(src) && src[i] != '`' {
+		case c == '`':
+			for i++; i < len(src) && src[i] != '`'; i++ {
 				if src[i] == '\\' && i+1 < len(src) {
-					i += 2
-					continue
+					i++
 				}
-				i++
 			}
 			if i < len(src) {
 				i++
 			}
 			prevWord, prevBeforeParen, afterParen, atStmtStart = "", "", false, false
-			continue
-		}
-		if c == '\'' || c == '"' {
-			lit, next := readString(i)
+		case c == '\'' || c == '"':
+			var b strings.Builder
+			for i++; i < len(src) && src[i] != c && src[i] != '\n'; i++ {
+				if src[i] == '\\' && i+1 < len(src) {
+					i++
+				}
+				b.WriteByte(src[i])
+			}
+			if i < len(src) && src[i] == c {
+				i++
+			}
 			if prevWord == "from" || (afterParen && (prevBeforeParen == "import" || prevBeforeParen == "require")) || (prevWord == "import" && atStmtStart) {
-				specs = append(specs, lit)
+				specs = append(specs, b.String())
 			}
 			prevWord, prevBeforeParen, afterParen, atStmtStart = "", "", false, false
-			i = next
-			continue
-		}
-		if isJSIdentByte(c) {
+		case isIdent(c):
 			start := i
-			for i < len(src) && isJSIdentByte(src[i]) {
+			for i < len(src) && isIdent(src[i]) {
 				i++
 			}
 			word := string(src[start:i])
@@ -1065,27 +1034,16 @@ func tsModuleSpecifiers(src []byte) []string {
 				atStmtStart = false
 			}
 			prevWord, prevBeforeParen, afterParen = word, "", false
-			continue
-		}
-		switch c {
-		case '(':
-			prevBeforeParen, afterParen, prevWord, atStmtStart = prevWord, true, "", false
-		case ';', '{', '}':
-			prevWord, prevBeforeParen, afterParen, atStmtStart = "", "", false, true
 		default:
-			prevWord, prevBeforeParen, afterParen, atStmtStart = "", "", false, false
+			if c == '(' {
+				prevBeforeParen, afterParen, prevWord, atStmtStart = prevWord, true, "", false
+			} else {
+				prevWord, prevBeforeParen, afterParen, atStmtStart = "", "", false, c == ';' || c == '{' || c == '}'
+			}
+			i++
 		}
-		i++
 	}
 	return specs
-}
-
-func matchesTSClientSpecifier(spec, alias, generated string) bool {
-	if spec == alias || strings.HasPrefix(spec, alias+"/") {
-		return true
-	}
-	clean := path.Clean(spec)
-	return clean == generated || strings.HasPrefix(clean, generated+"/") || strings.Contains(clean, "/"+generated+"/") || strings.HasSuffix(clean, "/"+generated)
 }
 
 func stripPythonStringsAndComments(src []byte) []byte {
@@ -1093,32 +1051,27 @@ func stripPythonStringsAndComments(src []byte) []byte {
 	out.Grow(len(src))
 	for i := 0; i < len(src); {
 		if src[i] == '#' {
-			for i < len(src) && src[i] != '\n' {
-				i++
+			if end := bytes.IndexByte(src[i+1:], '\n'); end >= 0 {
+				i += 1 + end
+			} else {
+				break
 			}
-			continue
-		}
-		if (src[i] == '"' || src[i] == '\'') && i+2 < len(src) && src[i+1] == src[i] && src[i+2] == src[i] {
+		} else if (src[i] == '"' || src[i] == '\'') && i+2 < len(src) && src[i+1] == src[i] && src[i+2] == src[i] {
 			q := src[i]
-			i += 3
-			for i < len(src) {
+			for i += 3; i < len(src); i++ {
 				if src[i] == '\\' && i+1 < len(src) {
-					i += 2
-					continue
-				}
-				if src[i] == '\n' {
+					i++
+				} else if src[i] == '\n' {
 					out.WriteByte('\n')
-				}
-				if i+2 < len(src) && src[i] == q && src[i+1] == q && src[i+2] == q {
+				} else if i+2 < len(src) && src[i] == q && src[i+1] == q && src[i+2] == q {
 					i += 3
 					break
 				}
-				i++
 			}
-			continue
+		} else {
+			out.WriteByte(src[i])
+			i++
 		}
-		out.WriteByte(src[i])
-		i++
 	}
 	return out.Bytes()
 }
@@ -1126,21 +1079,22 @@ func stripPythonStringsAndComments(src []byte) []byte {
 func targetImportsClients(dir, target string) bool {
 	var exts []string
 	var matches func([]byte) bool
-	switch target {
-	case TargetTS, TargetUI:
-		alias := map[string]string{TargetTS: "holon-sh", TargetUI: "holon-ui"}[target]
+	if pkg, ok := NodePackages[target]; ok {
+		alias, gen := "#"+pkg, slots[target].directory
 		exts = []string{".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs"}
 		matches = func(data []byte) bool {
 			return slices.ContainsFunc(tsModuleSpecifiers(data), func(spec string) bool {
-				return matchesTSClientSpecifier(spec, "#"+alias, "generated/"+alias)
+				if spec == alias || strings.HasPrefix(spec, alias+"/") {
+					return true
+				}
+				c := path.Clean(spec)
+				return c == gen || strings.HasPrefix(c, gen+"/") || strings.Contains(c, "/"+gen+"/") || strings.HasSuffix(c, "/"+gen)
 			})
 		}
-	case TargetPy:
+	} else if target == TargetPy {
 		exts = []string{".py"}
-		matches = func(data []byte) bool {
-			return pyClientImport.Match(stripPythonStringsAndComments(data))
-		}
-	default:
+		matches = func(data []byte) bool { return pyClientImport.Match(stripPythonStringsAndComments(data)) }
+	} else {
 		return true
 	}
 	found := false
@@ -1154,12 +1108,11 @@ func targetImportsClients(dir, target string) bool {
 			}
 			return nil
 		}
-		if !slices.Contains(exts, filepath.Ext(p)) {
-			return nil
-		}
-		if data, err := os.ReadFile(p); err == nil && matches(data) {
-			found = true
-			return filepath.SkipAll
+		if slices.Contains(exts, filepath.Ext(p)) {
+			if data, err := os.ReadFile(p); err == nil && matches(data) {
+				found = true
+				return filepath.SkipAll
+			}
 		}
 		return nil
 	})
