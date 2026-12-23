@@ -6,7 +6,6 @@ import asyncio
 import datetime
 import importlib.abc
 import importlib.machinery
-import importlib.util
 import json
 import os
 import random
@@ -25,51 +24,32 @@ WRITES = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
 
 
 class Clients(importlib.abc.MetaPathFinder, importlib.abc.Loader):
-    def __init__(
-        self, root: Path, clients: dict[str, str], *, fresh: bool = False
-    ) -> None:
+    def __init__(self, root: Path, clients: dict[str, str], *, fresh: bool) -> None:
         self.fresh = fresh
-        self.clients: dict[str, tuple[str, str, bool]] = {}
-        self.parents: set[str] = set()
-        for p, src in clients.items():
-            parts = Path(p).with_suffix("").parts
-            is_pkg = Path(p).name == "__init__.py"
-            if is_pkg:
-                parts = parts[:-1]
-            mod = ".".join(parts)
-            self.clients[mod] = (str(root / p), src, is_pkg)
-            for i in range(1, len(parts)):
-                self.parents.add(".".join(parts[:i]))
+        self.clients = {
+            ".".join(Path(p).with_suffix("").parts).removesuffix(".__init__"): (
+                str(root / p),
+                src,
+            )
+            for p, src in clients.items()
+            if p.endswith(".py")
+        }
 
     def find_spec(
         self, name: str, path: Sequence[str] | None, target: ModuleType | None = None
     ) -> importlib.machinery.ModuleSpec | None:
-        if name in self.clients:
-            if not self.fresh:
+        client = name in self.clients
+        if client or any(module.startswith(f"{name}.") for module in self.clients):
+            spec = None
+            if not (client and self.fresh):
                 spec = importlib.machinery.PathFinder.find_spec(name, path, target)
-                if spec is not None and spec.origin is not None:
-                    return None
-            filename, _, is_pkg = self.clients[name]
-            is_package = is_pkg or name in self.parents
-            found = importlib.machinery.ModuleSpec(
-                name, self, origin=filename, is_package=is_package
-            )
-            if is_package:
-                found.submodule_search_locations = (
-                    [] if self.fresh else [str(Path(filename).parent)]
-                )
-            return found
-        if name in self.parents:
-            spec = importlib.machinery.PathFinder.find_spec(name, path, target)
-            if spec is None:
-                found = importlib.machinery.ModuleSpec(name, self, is_package=True)
-                found.submodule_search_locations = []
-                return found
+            if spec is None or (client and spec.origin is None):
+                return importlib.machinery.ModuleSpec(name, self, is_package=True)
         return None
 
     def exec_module(self, module: ModuleType) -> None:
-        if entry := self.clients.get(module.__name__):
-            filename, source, _ = entry
+        if module.__name__ in self.clients:
+            filename, source = self.clients[module.__name__]
             exec(compile(source, filename, "exec"), module.__dict__)  # noqa: S102
 
 
@@ -206,72 +186,6 @@ def diagnostic(error: BaseException) -> str:
     return f"Traceback (most recent call last):\n{''.join(trace)}"
 
 
-def _alias_bare_entry(module_name: str, path: Path, module: ModuleType) -> None:
-    bare = path.stem
-    if (
-        bare == module_name
-        or bare in sys.modules
-        or not bare.isidentifier()
-        or bare in sys.stdlib_module_names
-    ):
-        return
-    bare_spec = importlib.util.find_spec(bare)
-    if (
-        bare_spec is not None
-        and bare_spec.origin
-        and Path(bare_spec.origin).resolve() == path.resolve()
-    ):
-        sys.modules[bare] = module
-
-
-def load_entry(root: Path, entry: str) -> ModuleType:
-    path = root / entry
-    resolved = path.resolve()
-    rel_parts = Path(entry).with_suffix("").parts
-    module_name = path.stem
-    if len(rel_parts) > 1 and all(part.isidentifier() for part in rel_parts):
-        for i in range(1, len(rel_parts)):
-            pkg_parts = rel_parts[:i]
-            pkg_name = ".".join(pkg_parts)
-            if pkg_name in sys.modules:
-                continue
-            pkg_dir = root.joinpath(*pkg_parts)
-            init_file = pkg_dir / "__init__.py"
-            if init_file.is_file():
-                pkg_spec = importlib.util.spec_from_file_location(
-                    pkg_name, init_file, submodule_search_locations=[str(pkg_dir)]
-                )
-                if pkg_spec is None or pkg_spec.loader is None:
-                    raise ImportError(f"cannot import {init_file}")
-                pkg_mod = sys.modules[pkg_name] = importlib.util.module_from_spec(
-                    pkg_spec
-                )
-                pkg_spec.loader.exec_module(pkg_mod)
-            else:
-                pkg_spec = importlib.machinery.ModuleSpec(
-                    pkg_name, None, is_package=True
-                )
-                pkg_spec.submodule_search_locations = [str(pkg_dir)]
-                sys.modules[pkg_name] = importlib.util.module_from_spec(pkg_spec)
-        module_name = ".".join(rel_parts)
-    candidates = (
-        [sys.modules[module_name]] if module_name in sys.modules else []
-    ) + list(sys.modules.values())
-    for existing in candidates:
-        existing_file = getattr(existing, "__file__", None)
-        if isinstance(existing_file, str) and Path(existing_file).resolve() == resolved:
-            sys.modules.setdefault(module_name, existing)
-            _alias_bare_entry(module_name, path, existing)
-            return existing
-    spec = importlib.util.spec_from_file_location(module_name, path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"cannot import {path}")
-    module = sys.modules[module_name] = importlib.util.module_from_spec(spec)
-    _alias_bare_entry(module_name, path, module)
-    spec.loader.exec_module(module)
-    return module
-
-
 if __name__ == "__main__":
     if os.environ.get("HOLON_EXTRACT") != "1":
         os.execve(
@@ -286,14 +200,13 @@ if __name__ == "__main__":
     os.dup2(2, 1)
     root = Path(root_arg).resolve()
     os.chdir(root)
-    path = root / entry
-    sys.path[:0] = list(dict.fromkeys([str(root), str(path.parent)]))
+    sys.path.insert(0, str(root))
     if clients := json.loads(clients_json):
         sys.meta_path.insert(0, Clients(root, clients, fresh=fresh_clients))
     loop = Loop()
     try:
         freeze(root)
-        module = load_entry(root, entry)
+        module = importlib.import_module(".".join(Path(entry).with_suffix("").parts))
         result = loop.run_until_complete(
             catalog(module, json.loads(extensions_json), methods)
         )

@@ -4,8 +4,6 @@ import sys
 from pathlib import Path
 from textwrap import dedent
 
-import pytest
-
 ROOT = Path(__file__).resolve().parents[1]
 LIFESPAN = """
     from contextlib import asynccontextmanager
@@ -181,48 +179,18 @@ def test_a_server_is_preferred_to_an_app(tmp_path):
     assert tools(write(tmp_path, {"server.py": source}), "server.py") == ["primary"]
 
 
-@pytest.mark.parametrize(
-    ("files", "expected"),
-    [
-        pytest.param(
-            {
-                "src/__init__.py": "TAG = 1",
-                "src/server.py": "from . import TAG\nfrom .app import app",
-                "src/app.py": APP,
-            },
-            ["lookup"],
-            id="package",
-        ),
-        pytest.param(
-            {
-                "src/__init__.py": """
-                    from .server import app
-                    @app.tool()
-                    def extra() -> str:
-                        return "ok"
-                """,
-                "src/server.py": APP,
-            },
-            ["extra", "lookup"],
-            id="package that imports its server",
-        ),
-        pytest.param(
-            {
-                "src/server.py": APP + "    import extra",
-                "src/extra.py": """
-                    from server import app
-                    @app.tool()
-                    def extra() -> str:
-                        return "ok"
-                """,
-            },
-            ["extra", "lookup"],
-            id="module that imports its server by file name",
-        ),
-    ],
-)
-def test_a_nested_server_loads_once(tmp_path, files, expected):
-    assert tools(write(tmp_path, files), "src/server.py") == expected
+def test_a_nested_server_loads_as_a_module_of_its_package(tmp_path):
+    files = {
+        "src/__init__.py": """
+            from .server import app
+            @app.tool()
+            def extra() -> str:
+                return "ok"
+        """,
+        "src/server.py": "from .app import app",
+        "src/app.py": APP,
+    }
+    assert tools(write(tmp_path, files), "src/server.py") == ["extra", "lookup"]
 
 
 def test_a_client_loads_without_its_parent_package(tmp_path):
