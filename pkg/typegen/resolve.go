@@ -210,13 +210,23 @@ func runnerCommand(language, dir, permFlag string, readRoots ...string) []string
 	var args []string
 	if language == "typescript" {
 		args = append(args, permFlag, "--disallow-code-generation-from-strings")
-		for _, root := range append([]string{dir}, readRoots...) {
-			if flag := "--allow-fs-read=" + root; root != "" && !slices.Contains(args, flag) {
-				args = append(args, flag)
-			}
+		for _, root := range outermostRoots(append([]string{dir}, readRoots...)) {
+			args = append(args, "--allow-fs-read="+root)
 		}
 	}
 	return append(append(args, typeLanguages[language].flags...), filepath.Join(dir, typeLanguages[language].runner))
+}
+
+// outermostRoots drops the roots inside another root: Node.js denies reading a directory granted after one it contains.
+func outermostRoots(roots []string) []string {
+	var outermost []string
+	for _, root := range roots {
+		if root == "" || slices.ContainsFunc(outermost, func(kept string) bool { return lexicallyInside(root, kept) }) {
+			continue
+		}
+		outermost = append(slices.DeleteFunc(outermost, func(kept string) bool { return lexicallyInside(kept, root) }), root)
+	}
+	return outermost
 }
 
 func nodePermissionFlag(ctx context.Context, program string) (string, error) {
