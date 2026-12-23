@@ -203,26 +203,37 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 	return names, nil
 }
 
-type manifestAppLookup map[string]manifestApp
+type manifestAppLookup struct {
+	apps        map[string]manifestApp
+	fallbackDir string
+}
 
 func (p manifestSpec) appLookup() manifestAppLookup {
-	lookup := make(manifestAppLookup, len(p.Apps)+len(p.sources)+len(p.discovered))
+	lookup := make(map[string]manifestApp, len(p.Apps)+len(p.sources)+len(p.discovered))
 	for _, app := range slices.Concat(p.Apps, p.sources, p.discovered) {
 		if _, exists := lookup[app.Name]; !exists {
 			lookup[app.Name] = app
 		}
 	}
-	return lookup
+	fallbackDir := ""
+	if p.defaultApp != "" {
+		fallbackDir = p.baseDir
+	}
+	return manifestAppLookup{apps: lookup, fallbackDir: fallbackDir}
 }
 
 func (lookup manifestAppLookup) app(name string) (manifestApp, error) {
 	if !protocol.ValidAppName(name) {
 		return manifestApp{}, fmt.Errorf("invalid app name %q", name)
 	}
-	if app, ok := lookup[name]; ok {
+	if app, ok := lookup.apps[name]; ok {
 		return app, nil
 	}
-	p, err := filepath.Abs(name)
+	target := name
+	if lookup.fallbackDir != "" {
+		target = filepath.Join(lookup.fallbackDir, name)
+	}
+	p, err := filepath.Abs(target)
 	if err != nil {
 		return manifestApp{}, fmt.Errorf("unknown app %q", name)
 	}

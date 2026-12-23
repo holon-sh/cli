@@ -16,6 +16,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
@@ -1069,4 +1070,71 @@ func TestDevReloadWithoutManifest(t *testing.T) {
 			})
 		})
 	})
+
+	t.Run("discovery watcher registers new child directory even when manifest event is pending", func(t *testing.T) {
+		root := must(filepath.EvalSymlinks(t.TempDir()))(t)
+		testfiles.Write(t, root, map[string]string{
+			manifestFileName:    "origin: acme.holon.tools\n",
+			"alpha/server.json": `{"name":"io.github.acme/alpha","version":"1.0.0","description":"Alpha"}`,
+		})
+		rec := &recordingWatcher{ev: make(chan fsnotify.Event, 4), errs: make(chan error)}
+		out, _ := newProgressOutput(io.Discard, io.Discard, false)
+		w, err := newDevWatcher(manifestSpec{
+			file:        filepath.Join(root, manifestFileName),
+			baseDir:     root,
+			discoverDir: root,
+		}, func() (fileWatcher, error) { return rec, nil }, out)
+		ok(t, err)
+		defer func() { _ = w.Close() }()
+
+		ordersDir := filepath.Join(root, "orders")
+		ok(t, os.MkdirAll(ordersDir, 0o755))
+		rec.ev <- fsnotify.Event{Name: filepath.Join(root, manifestFileName), Op: fsnotify.Write}
+		rec.ev <- fsnotify.Event{Name: ordersDir, Op: fsnotify.Create}
+
+		select {
+		case change := <-w.changes:
+			if !change.manifest {
+				t.Fatalf("expected manifest change, got %+v", change)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for change")
+		}
+		if !rec.has(ordersDir) {
+			t.Fatalf("watcher did not register new directory %s; watched=%v", ordersDir, rec.list())
+		}
+	})
+}
+
+type recordingWatcher struct {
+	mu      sync.Mutex
+	watched []string
+	ev      chan fsnotify.Event
+	errs    chan error
+}
+
+func (r *recordingWatcher) Add(p string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.watched = append(r.watched, p)
+	return nil
+}
+
+func (r *recordingWatcher) Close() error {
+	close(r.ev)
+	return nil
+}
+
+func (r *recordingWatcher) events() (<-chan fsnotify.Event, <-chan error) { return r.ev, r.errs }
+
+func (r *recordingWatcher) has(p string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Contains(r.watched, p)
+}
+
+func (r *recordingWatcher) list() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.watched)
 }

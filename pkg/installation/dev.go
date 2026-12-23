@@ -212,7 +212,8 @@ func (w *devWatcher) run() {
 			if slices.ContainsFunc(editorPatterns, func(pat string) bool { m, _ := filepath.Match(pat, filepath.Base(p)); return m }) {
 				continue
 			}
-			pending.manifest = pending.manifest || w.metadata[p] || w.isDiscoveryChange(p, event.Op)
+			discoveryChange := w.isDiscoveryChange(p, event.Op)
+			pending.manifest = pending.manifest || w.metadata[p] || discoveryChange
 			for root := range w.contexts {
 				if rel, _ := filepath.Rel(root, p); !filepath.IsLocal(rel) {
 					continue
@@ -468,6 +469,7 @@ func (d *devLoop) apply(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	manifest.defaultApp = d.manifest.defaultApp
 	manifest.sources = d.manifest.sources
 	if len(manifest.Apps) == 0 {
 		needDiscovery := len(d.apps) == 0 || slices.ContainsFunc(d.apps, func(name string) bool {

@@ -997,23 +997,35 @@ func TestOptionalManifestDeployAndDev(t *testing.T) {
 	})
 
 	t.Run("explicit manifest resolves unlisted local dependency in working directory", func(t *testing.T) {
-		deployH, deployed := setupDeployHarness(t)
-		root := must(filepath.EvalSymlinks(t.TempDir()))(t)
-		testfiles.Write(t, root, map[string]string{
-			"holon.yaml":            "apps:\n  - name: web\n    path: web\n",
-			"web/server.json":       `{"name":"io.github.acme/web","version":"1.0.0","description":"Web","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"requires":{"orders":{}}}}}}`,
-			"web/server.py":         "from mcp.server import MCPServer\n",
-			"web/pyproject.toml":    "[project]\nname = \"web\"\nversion = \"1\"\n",
-			"web/uv.lock":           "version = 1\n",
-			"orders/server.json":    `{"name":"io.github.acme/orders","version":"1.0.0","description":"Orders"}`,
-			"orders/server.py":      "from mcp.server import MCPServer\n",
-			"orders/pyproject.toml": "[project]\nname = \"orders\"\nversion = \"1\"\n",
-			"orders/uv.lock":        "version = 1\n",
-		})
-		t.Chdir(root)
-		ok(t, executeCommand(t.Context(), []string{"deploy"}, nil, nil, deployH.run))
-		if got := appNames(*deployed); !slices.Equal(got, []string{"orders", "web"}) {
-			t.Fatalf("explicit manifest unlisted sibling deploy = %v, want [orders web]", got)
+		for _, sub := range []string{"", "web"} {
+			t.Run(cmp.Or(sub, "root"), func(t *testing.T) {
+				deployH, deployed := setupDeployHarness(t)
+				root := must(filepath.EvalSymlinks(t.TempDir()))(t)
+				testfiles.Write(t, root, map[string]string{
+					"holon.yaml":                "apps:\n  - name: web\n    path: web\n",
+					"web/server.json":           `{"name":"io.github.acme/web","version":"1.0.0","description":"Web","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"requires":{"orders":{}}}}}}`,
+					"web/server.py":             "from mcp.server import MCPServer\n",
+					"web/pyproject.toml":        "[project]\nname = \"web\"\nversion = \"1\"\n",
+					"web/uv.lock":               "version = 1\n",
+					"web/orders/server.json":    `{"name":"io.github.acme/nested-orders","version":"1.0.0","description":"Nested decoy","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"egress":[{"host":"nested.example","ports":[443]}]}}}}`,
+					"web/orders/server.py":      "from mcp.server import MCPServer\n",
+					"web/orders/pyproject.toml": "[project]\nname = \"orders\"\nversion = \"1\"\n",
+					"web/orders/uv.lock":        "version = 1\n",
+					"orders/server.json":        `{"name":"io.github.acme/orders","version":"1.0.0","description":"Orders","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"egress":[{"host":"sibling.example","ports":[443]}]}}}}`,
+					"orders/server.py":          "from mcp.server import MCPServer\n",
+					"orders/pyproject.toml":     "[project]\nname = \"orders\"\nversion = \"1\"\n",
+					"orders/uv.lock":            "version = 1\n",
+				})
+				t.Chdir(filepath.Join(root, sub))
+				ok(t, executeCommand(t.Context(), []string{"deploy"}, nil, nil, deployH.run))
+				if got := appNames(*deployed); !slices.Equal(got, []string{"orders", "web"}) {
+					t.Fatalf("explicit manifest unlisted sibling deploy = %v, want [orders web]", got)
+				}
+				orders := (*deployed)[slices.IndexFunc(*deployed, func(a protocol.App) bool { return a.Name == "orders" })]
+				if len(orders.Egress) != 1 || orders.Egress[0].Host != "sibling.example" {
+					t.Fatalf("deployed orders = %+v, want sibling.example egress", orders)
+				}
+			})
 		}
 	})
 
