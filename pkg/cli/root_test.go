@@ -179,10 +179,10 @@ func TestContractOfAPathSource(t *testing.T) {
 	}
 	shop := filepath.Join(parent, "shop")
 	testfiles.Write(t, shop, map[string]string{
-		"package.json": `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
-		"server.py":    pythonServer,
-		"server.json":  `{"name":"example.com/shop","version":"1.0.0","description":"Shop"}`,
-		".gitignore":   "node_modules\n",
+		"package.json":                             `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
+		"server.py":                                pythonServer,
+		"server.json":                              `{"name":"example.com/shop","version":"1.0.0","description":"Shop"}`,
+		".gitignore":                               "node_modules\n",
 		"contracts/orders/" + typegen.ContractFile: output,
 	})
 	if err := os.Symlink(nodeModules, filepath.Join(shop, "node_modules")); err != nil {
@@ -475,10 +475,10 @@ func TestCheckValidatesManifest(t *testing.T) {
 	}
 	root := t.TempDir()
 	testfiles.Write(t, root, map[string]string{
-		"holon.yaml":         "apps:\n- name: orders\n  image: " + validDigest + "\n  descriptor: bad-transport.json\n",
+		"holon.yaml":       "apps:\n- name: orders\n  image: " + validDigest + "\n  descriptor: bad-transport.json\n",
 		"bad-transport.json": `{"name":"example.com/orders","version":"1.0.0","description":"Orders","packages":[{"registryType":"oci","transport":{"type":"streamable-http","url":"http://localhost:3000/"}}]}`,
-		"target.json":        ordersDescriptor,
-		"real.yaml":          "apps:\n- name: orders\n  image: " + validDigest + "\n  descriptor: target.json\n",
+		"target.json":      ordersDescriptor,
+		"real.yaml":        "apps:\n- name: orders\n  image: " + validDigest + "\n  descriptor: target.json\n",
 	})
 	if _, err := runCLI(t, true, "check", root); !strings.Contains(err.Error(), "/mcp") {
 		t.Fatalf("invalid OCI transport err = %v", err)
