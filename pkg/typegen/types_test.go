@@ -1,7 +1,6 @@
 package typegen
 
 import (
-	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -318,15 +317,20 @@ func TestGoClients(t *testing.T) {
 	for _, name := range []string{"go.mod", "go.sum"} {
 		put(t, app, name, strings.Replace(read(t, "../..", name), "module github.com/holon-sh/cli\n", "module example.com/shop\n", 1))
 	}
-	put(t, app, "server.json", `{"name":"example.com/shop","version":"1.2.0","description":"Shop"}`)
-	put(t, app, "server.go", "package main\n\nconst protocol = \"mcp\"\n")
-	put(t, app, "main.go", `package main
+	put(t, app, "server/server.json", `{"name":"example.com/shop","version":"1.2.0","description":"Shop"}`)
+	put(t, app, "server/server.go", `package main
 import (
-	"context"; "encoding/json"; "fmt"
+	"context"; "encoding/json"; "fmt"; "log"; "os"
 	holon "github.com/holon-sh/sdk-go"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"example.com/shop/holon/orders"; "example.com/shop/holon/petshop"
 )
 func main() {
+	if len(os.Args) == 1 {
+		server := mcp.NewServer(&mcp.Implementation{Name: "example.com/shop", Version: "1.2.0"}, nil)
+		mcp.AddTool(server, &mcp.Tool{Name: "sell" + os.Getenv("SECRET")}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) { return nil, nil, nil })
+		log.Fatal(holon.Serve(context.Background(), server))
+	}
 	dep := &holon.Dependency{Name: "orders", Tools: orders.Tools}
 	order, err := orders.Client{Caller: dep}.GetOrder(context.Background(), orders.GetOrderInput{Id: "1"})
 	call, _ := json.Marshal(dep.Prepare(orders.Client.GetOrder, orders.GetOrderInput{Id: "1"}))
@@ -336,156 +340,26 @@ func main() {
 	for range 2 {
 		generateShop(t, app, "shop", "", orders)
 	}
-	runs(t, app, orders, `true <nil> {"app":"orders","name":"get_order","arguments":{"id":"1"}} 1`, "go", "run", ".")
+	runs(t, app, orders, `true <nil> {"app":"orders","name":"get_order","arguments":{"id":"1"}} 1`, "go", "run", "./server", "call")
+	server := Path{Dir: filepath.Join(app, "server")}
+	doc := must(ResolveDocument(t.Context(), Source{Server: server}, Options{Env: []string{"SECRET=1"}}))(t)
+	if len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "sell" {
+		t.Fatalf("contract = %+v, want the tool sell", doc.Schema)
+	}
+	committedContract(t, server.Dir, &Metadata{Identity: doc.Identity, Schema: &Contract{Tools: []Tool{statusTool}}})
+	if _, err := Prepare(t.Context(), []Consumer{{Name: "shop", Dir: app, Server: server}}, Options{}); err == nil {
+		t.Fatal("Prepare accepted a stale committed contract")
+	}
+	put(t, app, "server/server.go", "package main\nfunc main() { panic(\"no database\") }\n")
+	if _, err := ResolveDocument(t.Context(), Source{Server: server}, Options{}); err == nil || !strings.Contains(err.Error(), "no database") {
+		t.Fatalf("a server that does not start = %v, want its output", err)
+	}
 	t.Run("page without server contract", func(t *testing.T) {
 		ui := typeScriptApp(t)
 		put(t, ui, "package.json", `{"type":"module","dependencies":{"holon-ui":"^0.0.1"}}`)
 		put(t, ui, "server.json", `{"name":"example.com/shop","version":"1.2.0","description":"Shop"}`)
-		put(t, ui, "server.go", "package main\n\nconst protocol = \"mcp\"\n")
 		generateShop(t, ui, "shop", "", orders)
 		runs(t, ui, orders, "false true", "node", "--input-type=module", "-e", `import * as ui from "#holon-ui"; console.log("connect" in ui, "createApps" in ui);`)
 		rejectsEachLine(t, ui, "wrong.ts", "", `import { connect } from "#holon-ui"; export const c = connect;`)
-	})
-}
-
-func goCatalog(name string) string {
-	return "if os.Getenv(\"HOLON_EXTRACT\") == \"1\" {\n\t\tfmt.Print(`" + `{"serverInfo":{"name":"` + name + `","version":"1.0.0","description":"Greets"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"greet","inputSchema":{"type":"object"}}]}]}}}` + "`)\n\t}"
-}
-
-func putGoServer(t *testing.T, dir, name string) {
-	t.Helper()
-	put(t, dir, "go.mod", "module example.com/server\n\ngo 1.27\n")
-	put(t, dir, "server.go", "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc main() {\n\t"+goCatalog(name)+"\n}\n")
-}
-
-func TestGoServerContracts(t *testing.T) {
-	t.Parallel()
-	greets := func(t *testing.T, dir, name string, env ...string) {
-		t.Helper()
-		doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: dir}}, Options{Env: append(os.Environ(), env...)})
-		if err != nil || doc.Identity.Name != name || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "greet" {
-			t.Fatalf("contract = %+v, %v; want %s with greet", doc, err, name)
-		}
-	}
-	t.Run("server", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		putGoServer(t, dir, "example.com/go")
-		greets(t, dir, "example.com/go")
-		put(t, dir, "server.json", `{"name":"example.com/other","version":"1.0.0","description":"Other"}`)
-		if findings, err := Findings(t.Context(), Path{Dir: dir}, Options{}); err != nil || len(findings) == 0 || !strings.Contains(findings[0].Message, "example.com/other") {
-			t.Fatalf("findings = %+v, %v; want the name server.json gets wrong", findings, err)
-		}
-		put(t, dir, "server.json", `{"name":"example.com/go","version":"1.0.0","description":"Go"}`)
-		committedContract(t, dir, &Metadata{Identity: Identity{"example.com/go", "1.0.0"}, Schema: &Contract{Tools: []Tool{statusTool}}})
-		if _, err := Prepare(t.Context(), []Consumer{{Name: "go", Dir: dir, Server: Path{Dir: dir}}}, Options{}); err == nil || !strings.Contains(err.Error(), "stale") {
-			t.Fatalf("stale committed contract = %v", err)
-		}
-	})
-	t.Run("server without extraction never runs", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		put(t, dir, "go.mod", "module example.com/legacy\n\ngo 1.27\n")
-		put(t, dir, "server.json", `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`)
-		put(t, dir, "server.go", "package main\n\nconst protocol = \"mcp\"\n\nfunc main() { panic(\"ran\") }\n")
-		if findings, err := Findings(t.Context(), Path{Dir: dir}, Options{}); err != nil || len(findings) != 0 {
-			t.Fatalf("findings = %+v, %v", findings, err)
-		}
-		if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: dir}}, Options{}); err == nil || !strings.Contains(err.Error(), ContractFile) {
-			t.Fatalf("no committed contract = %v, want an error naming the file", err)
-		}
-		committedContract(t, dir, ordersMetadata())
-		if doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: dir}}, Options{}); err != nil || doc.Schema.Tools[0].Name != "lookup" {
-			t.Fatalf("committed contract = %+v, %v", doc, err)
-		}
-	})
-	t.Run("SDK that extracts", func(t *testing.T) {
-		t.Parallel()
-		root := t.TempDir()
-		sdk := func(name string) string {
-			return "package holon\n\nimport (\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc Serve() {\n\t" + goCatalog(name) + "\n}\n"
-		}
-		const sdkMod, version = "module " + GoRuntimeModule + "\n\ngo 1.27\n", "v0.1.0"
-		app := func(name, mod string) string {
-			dir := filepath.Join(root, name)
-			put(t, dir, "go.mod", "module example.com/app\n\ngo 1.27\n\nrequire "+GoRuntimeModule+" "+version+"\n"+mod)
-			put(t, dir, "server.go", "package main\n\nimport holon \""+GoRuntimeModule+"\"\n\nfunc main() { holon.Serve() }\n")
-			return dir
-		}
-		put(t, root, "replaced/go.mod", sdkMod)
-		put(t, root, "replaced/sdk.go", sdk("example.com/replaced"))
-		put(t, root, "work/go.mod", sdkMod)
-		put(t, root, "work/sdk.go", sdk("example.com/work"))
-		put(t, root, "go.work", "go 1.27\n\nuse ./app\n\nreplace "+GoRuntimeModule+" => ./work\n")
-		greets(t, app("app", "\nreplace "+GoRuntimeModule+" => ../replaced\n"), "example.com/replaced", "GOWORK=off")
-
-		offline := []string{"GOWORK=off", "GOPROXY=off", "GOSUMDB=off", "GOMODCACHE=" + filepath.Join(root, "empty")}
-		if _, err := Findings(t.Context(), Path{Dir: app("missing", "")}, Options{Env: append(os.Environ(), offline...)}); err == nil || !strings.Contains(err.Error(), GoRuntimeModule) {
-			t.Fatalf("findings without the SDK = %v, want an error naming it", err)
-		}
-		vendored := app("vendored", "")
-		put(t, vendored, "vendor/modules.txt", "# "+GoRuntimeModule+" "+version+"\n## explicit; go 1.27\n"+GoRuntimeModule+"\n")
-		put(t, vendored, "vendor/"+GoRuntimeModule+"/sdk.go", sdk("example.com/vendored"))
-		greets(t, vendored, "example.com/vendored", offline...)
-
-		var archive bytes.Buffer
-		zw := zip.NewWriter(&archive)
-		for name, content := range map[string]string{"go.mod": sdkMod, "sdk.go": sdk("example.com/downloaded")} {
-			_, err := must(zw.Create(GoRuntimeModule + "@" + version + "/" + name))(t).Write([]byte(content))
-			ok(t, err)
-		}
-		ok(t, zw.Close())
-		versions := "proxy/" + GoRuntimeModule + "/@v/" + version
-		put(t, root, versions+".info", `{"Version":"`+version+`"}`)
-		put(t, root, versions+".mod", sdkMod)
-		put(t, root, versions+".zip", archive.String())
-		greets(t, app("downloaded", ""), "example.com/downloaded", "GOWORK=off", "GOSUMDB=off", "GOFLAGS=-modcacherw",
-			"GOPROXY=file://"+filepath.ToSlash(filepath.Join(root, "proxy")), "GOMODCACHE="+filepath.Join(root, "cache"))
-	})
-	t.Run("clean environment and unbuilt assets", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		putGoServer(t, dir, "example.com/embeds")
-		put(t, dir, "hidden/.gitkeep", "")
-		put(t, dir, "assets.go", `package main
-
-import (
-	"embed"
-	"os"
-)
-
-//go:embed dist/mcp/index.html
-var page []byte
-
-//go:embed all:dist hidden
-var files embed.FS
-
-func init() {
-	if os.Getenv("SECRET") != "" || os.Getenv("PATH") != "" || os.Getenv("HOME") == "`+os.Getenv("HOME")+`" {
-		panic("ran with the caller's environment")
-	}
-}
-`)
-		greets(t, dir, "example.com/embeds", "SECRET=1")
-		if IsFile(filepath.Join(dir, "dist/mcp/index.html")) {
-			t.Fatal("extraction wrote into the app")
-		}
-	})
-	t.Run("server that imports its generated clients", func(t *testing.T) {
-		t.Parallel()
-		root := t.TempDir()
-		inventory, orders := filepath.Join(root, "inventory"), filepath.Join(root, "shop/orders")
-		putGoServer(t, inventory, "example.com/inventory")
-		for _, name := range []string{"go.mod", "go.sum"} {
-			put(t, root, "shop/"+name, strings.Replace(read(t, "../..", name), "module github.com/holon-sh/cli\n", "module example.com/shop\n", 1))
-		}
-		put(t, orders, "server/server.go", "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\n\t\"example.com/shop/orders/holon/inventory\"\n)\n\nfunc main() {\n\t_ = inventory.Tools\n\t"+goCatalog("example.com/orders")+"\n}\n")
-		ok(t, Generate(t.Context(), []Consumer{
-			{Name: "orders", Dir: orders, Server: Path{Dir: filepath.Join(orders, "server")}, Targets: []string{TargetGo}, Sources: []Source{{Alias: "inventory", Server: Path{Dir: inventory}}}},
-			{Name: "inventory", Dir: inventory, Server: Path{Dir: inventory}},
-		}, Options{}))
-		if !IsFile(filepath.Join(orders, "holon/inventory/client.go")) {
-			t.Fatal("no inventory client in orders")
-		}
 	})
 }

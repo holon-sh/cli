@@ -8,21 +8,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"io"
-	"io/fs"
 	"maps"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
-	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -343,10 +338,9 @@ func withTooling(fn func(dir string) error) error {
 
 type preparedSource struct {
 	origin, entry string
-	clientRoot    string
 	metadata      *Metadata
 	server        *mcpregistry.Descriptor
-	clients       map[string]string
+	clients       map[string][]byte
 }
 
 func (s *preparedSource) language() string { return entryLanguages[filepath.Ext(s.entry)] }
@@ -421,7 +415,6 @@ func extractSources(ctx context.Context, sources []*preparedSource, o Options, d
 		err       error
 	}
 	var jobs []job
-	needsTooling := false
 	for _, s := range sources {
 		if s.metadata.Schema != nil {
 			continue
@@ -430,46 +423,19 @@ func extractSources(ctx context.Context, sources []*preparedSource, o Options, d
 		if err != nil {
 			return err
 		}
-		if s.language() == "go" && o.Run == nil {
-			supported, err := goSupportsExtract(ctx, s.origin, o.Env)
-			if err != nil {
-				if doc != nil {
-					s.metadata = doc.Metadata
-					continue
-				}
-				if missing, ok := errors.AsType[*missingPackage](err); ok {
-					return fmt.Errorf("%s: %s is not installed; install the application's dependencies, or commit its contract (holon types generate --contract %s -o %s)\n%s", s.origin, missing.name, s.origin, filepath.Join(s.origin, ContractFile), missing.diagnostic)
-				}
-				return fmt.Errorf("%s: %w", s.origin, err)
-			}
-			if !supported {
-				if doc != nil {
-					s.metadata = doc.Metadata
-				}
-				continue
-			}
-		}
-		if s.language() != "go" {
-			needsTooling = true
-		}
 		jobs = append(jobs, job{src: s, committed: doc})
 	}
 	if len(jobs) == 0 {
 		return nil
 	}
-	runAll := func(dir string) error {
+	if err := withTooling(func(dir string) error {
 		var group sync.WaitGroup
 		for i := range jobs {
 			group.Go(func() { jobs[i].served, jobs[i].err = runServer(ctx, dir, jobs[i].src, o) })
 		}
 		group.Wait()
 		return nil
-	}
-	if needsTooling {
-		if err := withTooling(runAll); err != nil {
-			return err
-		}
-	} else if err := runAll(""); err != nil {
+	}); err != nil {
 		return err
 	}
 	for _, j := range jobs {
@@ -496,34 +462,24 @@ func extractSources(ctx context.Context, sources []*preparedSource, o Options, d
 }
 
 func runServer(ctx context.Context, toolingDir string, s *preparedSource, o Options) (*Served, error) {
-	language := s.language()
+	if s.language() == "go" {
+		return runGo(ctx, s, o.Env)
+	}
+	language, target, name, text := s.language(), TargetPy, pythonModule, pythonEmpty
+	if language == "typescript" {
+		target = TargetTS
+		files, _ := typeScriptSlot(target, Identity{"holon-contract", unversioned}, "", "", nil)
+		name, text = typeScriptModule, string(files[typeScriptModule])
+	}
+	args := append([]string{s.origin, s.entry, encoded(clientExtensions), encoded(map[string]string{path.Join(slots[target].directory, name): text})}, runtimecontract.CatalogMethods...)
 	var stdout bytes.Buffer
 	var err error
-	if language == "go" {
-		if o.Run != nil {
-			args := append([]string{s.origin, s.entry, encoded(clientExtensions), "{}"}, runtimecontract.CatalogMethods...)
-			err = o.Run(ctx, language, toolingDir, args, &stdout)
-		} else {
-			err = runLocalGo(ctx, s.origin, s.clientRoot, s.entry, encoded(clientExtensions), s.clients, &stdout, o.Env)
-		}
+	if o.Run != nil {
+		err = o.Run(ctx, language, toolingDir, args, &stdout)
 	} else {
-		target, name, text := TargetPy, pythonModule, pythonEmpty
-		if language == "typescript" {
-			target = TargetTS
-			files, _ := typeScriptSlot(target, Identity{"holon-contract", unversioned}, "", "", nil)
-			name, text = typeScriptModule, string(files[typeScriptModule])
-		}
-		args := append([]string{s.origin, s.entry, encoded(clientExtensions), encoded(map[string]string{path.Join(slots[target].directory, name): text})}, runtimecontract.CatalogMethods...)
-		if o.Run != nil {
-			err = o.Run(ctx, language, toolingDir, args, &stdout)
-		} else {
-			err = runLocal(ctx, toolingDir, language, args, &stdout, o.Env)
-		}
+		err = runLocal(ctx, toolingDir, language, args, &stdout, o.Env)
 	}
-	if _, ok := errors.AsType[*missingPackage](err); ok {
-		return nil, err
-	}
-	if failed, ok := errors.AsType[*RunnerError](err); ok && failed.Status == 3 && language != "go" {
+	if failed, ok := errors.AsType[*RunnerError](err); ok && failed.Status == 3 {
 		lines := strings.Split(strings.TrimRight(failed.Stderr, "\n"), "\n")
 		return nil, &missingPackage{language: language, name: lines[len(lines)-1], diagnostic: strings.Join(lines[:len(lines)-1], "\n")}
 	} else if ok && failed.Status == 2 {
@@ -538,401 +494,105 @@ func runServer(ctx context.Context, toolingDir string, s *preparedSource, o Opti
 	return result, nil
 }
 
-func goDirContains(dir string, needles ...string) map[string]bool {
-	found := make(map[string]bool, len(needles))
-	entries, err := os.ReadDir(dir)
+func runGo(ctx context.Context, s *preparedSource, env []string) (*Served, error) {
+	program, err := exec.LookPath("go")
 	if err != nil {
-		return found
+		return nil, &missingPackage{language: "go", name: "go", diagnostic: err.Error()}
 	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join(dir, name))
-		if err != nil {
-			continue
-		}
-		for _, needle := range needles {
-			if !found[needle] && bytes.Contains(data, []byte(needle)) {
-				found[needle] = true
-			}
-		}
-	}
-	return found
-}
-
-var goEnvAllowed = map[string]bool{
-	"PATH": true, "HOME": true, "USERPROFILE": true, "TMPDIR": true, "TEMP": true, "TMP": true,
-	"GOTMPDIR": true, "GOPATH": true, "GOMODCACHE": true, "GOCACHE": true, "GOPROXY": true, "GOWORK": true,
-	"GOSUMDB": true, "GONOSUMDB": true, "GONOPROXY": true, "GOPRIVATE": true, "GOFLAGS": true,
-	"GOENV": true, "GOEXPERIMENT": true, "GOTOOLCHAIN": true, "CGO_ENABLED": true,
-	"CC": true, "CXX": true, "SDKROOT": true, "SYSTEMROOT": true,
-}
-
-func goToolEnv(env []string, extra ...string) []string {
-	var out []string
-	for _, entry := range commandenv.Environ(env) {
-		key, _, ok := strings.Cut(entry, "=")
-		if ok && goEnvAllowed[strings.ToUpper(key)] {
-			out = append(out, entry)
-		}
-	}
-	out = append(out, "TZ=UTC")
-	return append(out, extra...)
-}
-
-func goSupportsExtract(ctx context.Context, dir string, env []string) (bool, error) {
-	if findUp(dir, "go.mod") == "" {
-		return false, nil
-	}
-	found := goDirContains(dir, "func main(", "HOLON_EXTRACT", `"`+GoRuntimeModule+`"`)
-	if !found["func main("] {
-		return false, nil
-	}
-	if found["HOLON_EXTRACT"] {
-		return true, nil
-	}
-	if !found[`"`+GoRuntimeModule+`"`] {
-		return false, nil
-	}
-	goBin, err := exec.LookPath("go")
+	dir, err := os.MkdirTemp("", "holon-types-")
 	if err != nil {
-		return false, &missingPackage{name: "go", diagnostic: err.Error()}
+		return nil, err
 	}
-	limited, cancel := context.WithTimeout(ctx, serverTimeout)
-	defer cancel()
-	toolEnv := goToolEnv(env)
-	pkgCmd := exec.CommandContext(limited, goBin, "list", "-f", "{{.Dir}}", GoRuntimeModule)
-	pkgCmd.Dir, pkgCmd.Env = dir, toolEnv
-	if pkgOut, pkgErr := pkgCmd.Output(); pkgErr == nil {
-		if pkgDir := strings.TrimSpace(string(pkgOut)); pkgDir != "" {
-			if info, statErr := os.Stat(pkgDir); statErr == nil && info.IsDir() {
-				return goDirContains(pkgDir, "HOLON_EXTRACT")["HOLON_EXTRACT"], nil
-			}
+	defer os.RemoveAll(dir)
+	overlay := map[string]string{}
+	for name, content := range s.clients {
+		file := filepath.Join(dir, fmt.Sprintf("client-%d", len(overlay)))
+		if err := os.WriteFile(file, content, 0o600); err != nil {
+			return nil, err
 		}
+		overlay[name] = file
 	}
-	cmd := exec.CommandContext(limited, goBin, "list", "-m", "-json", GoRuntimeModule)
-	var listErr bytes.Buffer
-	cmd.Dir, cmd.Env, cmd.Stderr = dir, toolEnv, &listErr
-	out, err := cmd.Output()
-	if err != nil {
-		diag := strings.TrimSpace(listErr.String())
-		if diag == "" {
-			diag = err.Error()
-		}
-		return false, &missingPackage{name: GoRuntimeModule, diagnostic: diag}
+	overlays, server := filepath.Join(dir, "overlay.json"), filepath.Join(dir, "server")
+	if err := os.WriteFile(overlays, []byte(encoded(map[string]any{"Replace": overlay})), 0o600); err != nil {
+		return nil, err
 	}
-	if len(bytes.TrimSpace(out)) == 0 {
-		return false, nil
-	}
-	var mod struct {
-		Dir     string
-		Replace *struct{ Dir string }
-	}
-	if err := json.Unmarshal(out, &mod); err != nil {
-		return false, &missingPackage{name: GoRuntimeModule, diagnostic: err.Error()}
-	}
-	sdkDir := mod.Dir
-	if mod.Replace != nil && mod.Replace.Dir != "" {
-		sdkDir = mod.Replace.Dir
-	}
-	if sdkDir == "" {
-		dlCmd := exec.CommandContext(limited, goBin, "mod", "download", "-json", GoRuntimeModule)
-		dlCmd.Dir, dlCmd.Env = dir, toolEnv
-		var dlErr bytes.Buffer
-		dlCmd.Stderr = &dlErr
-		dlOut, runErr := dlCmd.Output()
-		var dl struct{ Dir, Error string }
-		_ = json.Unmarshal(dlOut, &dl)
-		if runErr != nil || dl.Error != "" || dl.Dir == "" {
-			diag := strings.TrimSpace(cmp.Or(dl.Error, dlErr.String()))
-			if diag == "" && runErr != nil {
-				diag = runErr.Error()
-			}
-			return false, &missingPackage{name: GoRuntimeModule, diagnostic: diag}
-		}
-		sdkDir = dl.Dir
-	}
-	return goDirContains(sdkDir, "HOLON_EXTRACT")["HOLON_EXTRACT"], nil
-}
-
-func isEmbedFSDecl(gen *ast.GenDecl) bool {
-	for _, spec := range gen.Specs {
-		vs, ok := spec.(*ast.ValueSpec)
-		if !ok || vs.Type == nil {
-			continue
-		}
-		if sel, ok := vs.Type.(*ast.SelectorExpr); ok && sel.Sel.Name == "FS" {
-			return true
-		}
-	}
-	return false
-}
-
-func splitEmbedPatterns(s string) []string {
-	var patterns []string
-	for s = strings.TrimLeft(s, " \t"); s != ""; s = strings.TrimLeft(s, " \t") {
-		if s[0] == '"' || s[0] == '`' {
-			end := 1
-			for end < len(s) {
-				if s[0] == '"' && s[end] == '\\' && end+1 < len(s) {
-					end += 2
-					continue
-				}
-				if s[end] == s[0] {
-					end++
-					break
-				}
-				end++
-			}
-			if unquoted, err := strconv.Unquote(s[:end]); err == nil && unquoted != "" {
-				patterns = append(patterns, unquoted)
-			}
-			s = s[end:]
-			continue
-		}
-		word, rest, _ := strings.Cut(s, " ")
-		if i := strings.IndexByte(word, '\t'); i >= 0 {
-			word, rest = s[:i], s[i+1:]
-		}
-		patterns, s = append(patterns, word), rest
-	}
-	return patterns
-}
-
-func embedPatternSatisfied(dir, pattern string, allPrefix bool) bool {
-	matches, err := filepath.Glob(filepath.Join(dir, filepath.FromSlash(pattern)))
-	if err != nil {
-		return false
-	}
-	for _, m := range matches {
-		info, err := os.Stat(m)
-		if err != nil {
-			continue
-		}
-		if info.Mode().IsRegular() {
-			return true
-		}
-		if info.IsDir() {
-			hasFile := false
-			_ = filepath.WalkDir(m, func(p string, d fs.DirEntry, walkErr error) error {
-				if walkErr != nil {
-					return nil
-				}
-				if p != m && !allPrefix && (strings.HasPrefix(d.Name(), ".") || strings.HasPrefix(d.Name(), "_")) {
-					if d.IsDir() {
-						return filepath.SkipDir
-					}
-					return nil
-				}
-				if d.Type().IsRegular() {
-					hasFile = true
-					return filepath.SkipAll
-				}
-				return nil
-			})
-			if hasFile {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func embedPlaceholderPath(pattern string, isDirCapable bool) string {
-	var b strings.Builder
-	for i := 0; i < len(pattern); i++ {
-		switch pattern[i] {
-		case '*':
-			b.WriteString("placeholder")
-		case '?':
-			b.WriteByte('x')
-		case '[':
-			if end := strings.IndexByte(pattern[i+1:], ']'); end >= 0 {
-				b.WriteByte('a')
-				i += end + 1
-				continue
-			}
-			b.WriteByte(pattern[i])
-		default:
-			b.WriteByte(pattern[i])
-		}
-	}
-	concrete := path.Clean(b.String())
-	if isDirCapable && path.Ext(concrete) == "" {
-		return path.Join(concrete, "placeholder.txt")
-	}
-	return concrete
-}
-
-func goEmbedPlaceholders(dir string) []string {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil
-	}
-	fset := token.NewFileSet()
-	var missing []string
-	seen := map[string]bool{}
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		file, err := parser.ParseFile(fset, filepath.Join(dir, name), nil, parser.ParseComments)
-		if err != nil {
-			continue
-		}
-		for _, decl := range file.Decls {
-			gen, ok := decl.(*ast.GenDecl)
-			if !ok || gen.Tok != token.VAR {
-				continue
-			}
-			isFS := isEmbedFSDecl(gen)
-			groups := make([]*ast.CommentGroup, 0, len(gen.Specs)+1)
-			if gen.Doc != nil {
-				groups = append(groups, gen.Doc)
-			}
-			for _, spec := range gen.Specs {
-				if vs, ok := spec.(*ast.ValueSpec); ok && vs.Doc != nil {
-					groups = append(groups, vs.Doc)
-				}
-			}
-			for _, cg := range groups {
-				for _, comment := range cg.List {
-					rest, ok := strings.CutPrefix(comment.Text, "//go:embed ")
-					if !ok {
-						rest, ok = strings.CutPrefix(comment.Text, "//go:embed\t")
-					}
-					if !ok {
-						continue
-					}
-					for _, rawPat := range splitEmbedPatterns(rest) {
-						rawPat, allPrefix := strings.CutPrefix(rawPat, "all:")
-						clean := path.Clean(rawPat)
-						if clean == "." || !filepath.IsLocal(filepath.FromSlash(clean)) || embedPatternSatisfied(dir, clean, allPrefix) {
-							continue
-						}
-						rel := embedPlaceholderPath(clean, isFS || allPrefix)
-						if !seen[rel] {
-							seen[rel] = true
-							missing = append(missing, rel)
-						}
-					}
-				}
-			}
-		}
-	}
-	return missing
-}
-
-func writeGoOverlay(tmpDir, realDir, realClientRoot string, clients map[string]string) (string, error) {
-	embedMissing := goEmbedPlaceholders(realDir)
-	if len(clients) == 0 && len(embedMissing) == 0 {
-		return "", nil
-	}
-	replace := make(map[string]string, len(clients)+len(embedMissing))
-	idx := 0
-	for _, rel := range slices.Sorted(maps.Keys(clients)) {
-		clean := filepath.FromSlash(path.Clean(rel))
-		if !filepath.IsLocal(clean) {
-			continue
-		}
-		tmpFile := filepath.Join(tmpDir, fmt.Sprintf("client-%d-%s", idx, filepath.Base(clean)))
-		idx++
-		if err := os.WriteFile(tmpFile, []byte(clients[rel]), 0o600); err != nil {
-			return "", err
-		}
-		replace[filepath.Join(realClientRoot, clean)] = tmpFile
-	}
-	if len(embedMissing) > 0 {
-		placeholder := filepath.Join(tmpDir, "embed-placeholder")
-		if err := os.WriteFile(placeholder, []byte{}, 0o600); err != nil {
-			return "", err
-		}
-		for _, rel := range embedMissing {
-			replace[filepath.Join(realDir, filepath.FromSlash(rel))] = placeholder
-		}
-	}
-	data, err := json.Marshal(struct {
-		Replace map[string]string `json:"Replace"`
-	}{Replace: replace})
-	if err != nil {
-		return "", err
-	}
-	overlayPath := filepath.Join(tmpDir, "overlay.json")
-	return overlayPath, os.WriteFile(overlayPath, data, 0o600)
-}
-
-func runLocalGo(ctx context.Context, dir, clientRoot, entry, extensions string, clients map[string]string, stdout io.Writer, env []string) error {
-	goBin, err := exec.LookPath("go")
-	if err != nil {
-		return &missingPackage{name: "go", diagnostic: err.Error()}
-	}
-	realDir := cmp.Or(evalPath(dir), dir)
-	realClientRoot := realDir
-	if clientRoot != "" {
-		realClientRoot = cmp.Or(evalPath(clientRoot), clientRoot)
-	} else if goMod := findUp(realDir, "go.mod"); goMod != "" {
-		realClientRoot = filepath.Dir(goMod)
-	}
-	goTmpDir := ""
-	for _, entry := range commandenv.Environ(env) {
-		if v, ok := strings.CutPrefix(entry, "GOTMPDIR="); ok && v != "" {
-			goTmpDir = v
-		}
-	}
-	tmpDir, err := os.MkdirTemp(goTmpDir, "holon-go-extract-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(tmpDir)
-	overlayPath, err := writeGoOverlay(tmpDir, realDir, realClientRoot, clients)
-	if err != nil {
-		return err
-	}
-	limited, cancel := context.WithTimeout(ctx, serverTimeout)
-	defer cancel()
-	binPath := filepath.Join(tmpDir, "extract")
-	if runtime.GOOS == "windows" {
-		binPath += ".exe"
-	}
-	buildArgs := []string{"build", "-buildvcs=false"}
-	if overlayPath != "" {
-		buildArgs = append(buildArgs, "-overlay="+overlayPath)
-	}
-	buildArgs = append(buildArgs, "-o", binPath, ".")
 	var stderr bytes.Buffer
-	if err := commandenv.RunStreaming(limited, realDir, goBin, buildArgs, goToolEnv(env), io.Discard, &stderr); err != nil {
-		if errors.Is(limited.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
-			return fmt.Errorf("%s: no catalog within %s", entry, serverTimeout)
-		}
-		if exit, ok := errors.AsType[*exec.ExitError](err); ok {
-			return &RunnerError{Status: exit.ExitCode(), Stderr: stderr.String()}
-		}
-		return err
-	}
-	isoDir := filepath.Join(tmpDir, "run")
-	if err := os.MkdirAll(isoDir, 0o700); err != nil {
-		return err
-	}
-	execEnv := []string{
-		"HOLON_EXTRACT=1",
-		"HOLON_EXTRACT_EXTENSIONS=" + extensions,
-		"TZ=UTC",
-		"PATH=",
-		"HOME=" + isoDir,
-		"TMPDIR=" + isoDir,
+	if err := commandenv.RunStreaming(ctx, s.origin, program, []string{"build", "-buildvcs=false", "-buildmode=exe", "-overlay", overlays, "-o", server, "."}, commandenv.Environ(env), io.Discard, &stderr); err != nil {
+		return nil, fmt.Errorf("%s: %w\n%s", s.origin, err, &stderr)
 	}
 	stderr.Reset()
-	err = commandenv.RunStreaming(limited, realDir, binPath, nil, execEnv, stdout, &stderr)
-	if errors.Is(limited.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
-		return fmt.Errorf("%s: no catalog within %s", entry, serverTimeout)
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
 	}
-	if exit, ok := errors.AsType[*exec.ExitError](err); ok {
-		return &RunnerError{Status: exit.ExitCode(), Stderr: stderr.String()}
+	address := listener.Addr().(*net.TCPAddr)
+	if err := listener.Close(); err != nil {
+		return nil, err
 	}
-	return err
+	limited, cancel := context.WithTimeout(ctx, serverTimeout)
+	defer cancel()
+	exited := make(chan error, 1)
+	go func() {
+		exited <- commandenv.RunStreaming(limited, s.origin, server, nil, []string{"HOST=127.0.0.1", fmt.Sprintf("PORT=%d", address.Port), "TZ=UTC", "HOME=" + dir}, io.Discard, &stderr)
+		cancel()
+	}()
+	served, err := listServer(limited, address.String())
+	ended := limited.Err()
+	cancel()
+	exit := <-exited
+	switch {
+	case err == nil:
+		return served, nil
+	case errors.Is(ended, context.DeadlineExceeded) && ctx.Err() == nil:
+		err = fmt.Errorf("no catalog within %s", serverTimeout)
+	case ended != nil:
+		err = cmp.Or(exit, errors.New("the server exited before it listed its catalog"))
+	}
+	return nil, fmt.Errorf("%s: %w\n%s", s.origin, err, &stderr)
+}
+
+func listServer(ctx context.Context, address string) (*Served, error) {
+	for {
+		connection, err := (&net.Dialer{}).DialContext(ctx, "tcp", address)
+		if err == nil {
+			_ = connection.Close()
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	session, err := dial(ctx, "http://"+address+"/mcp", http.DefaultClient)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = session.Close() }()
+	init := session.InitializeResult()
+	result := &Served{ServerInfo: json.RawMessage(encoded(init.ServerInfo)), Capabilities: init.Capabilities, Lists: map[string]ServedList{}}
+	for _, method := range runtimecontract.CatalogMethods {
+		pages, err := sessionPages(ctx, session, method)
+		list := ServedList{Pages: pages}
+		if err != nil {
+			list.Error = err.Error()
+		}
+		result.Lists[method] = list
+	}
+	return result, nil
+}
+
+func sessionPages(ctx context.Context, session *mcp.ClientSession, method string) ([]json.RawMessage, error) {
+	return paged(func(cursor string) (any, error) {
+		switch method {
+		case "tools/list":
+			return session.ListTools(ctx, &mcp.ListToolsParams{Cursor: cursor})
+		case "resources/list":
+			return session.ListResources(ctx, &mcp.ListResourcesParams{Cursor: cursor})
+		}
+		return mcp.CallCustomMethod[*listEventsParams, *listEventsResult](ctx, session, method, &listEventsParams{Cursor: cursor})
+	})
 }
 
 func runLocal(ctx context.Context, toolingDir, language string, args []string, stdout io.Writer, env []string) error {
@@ -1115,34 +775,20 @@ func (s *Served) Check(descriptor *mcpregistry.Descriptor, rules map[string]prot
 }
 
 func Findings(ctx context.Context, server Path, options Options) ([]Finding, error) {
-	o := options.defaults()
 	origin, entry, err := serverEntry(server.Dir)
 	source := &preparedSource{origin: origin, entry: entry}
 	if err != nil {
 		return nil, err
-	}
-	if source.language() == "go" && o.Run == nil {
-		supported, err := goSupportsExtract(ctx, origin, o.Env)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", origin, err)
-		}
-		if !supported {
-			return nil, nil
-		}
 	}
 	descriptor, err := Descriptor(origin)
 	if err != nil {
 		return nil, err
 	}
 	var served *Served
-	if source.language() == "go" {
-		served, err = runServer(ctx, "", source, o)
-	} else {
-		err = withTooling(func(dir string) error {
-			served, err = runServer(ctx, dir, source, o)
-			return err
-		})
-	}
+	err = withTooling(func(dir string) error {
+		served, err = runServer(ctx, dir, source, options.defaults())
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -1199,15 +845,12 @@ func ResolveDocument(ctx context.Context, source Source, options Options) (*Docu
 	o := options.defaults()
 	switch server := source.Server.(type) {
 	case Path:
-		prepared, err := prepareSource(ctx, server, o.Env, true)
+		prepared, err := prepareSource(server, true)
 		if err != nil {
 			return nil, err
 		}
 		if err := extractSources(ctx, []*preparedSource{prepared}, o, false); err != nil {
 			return nil, err
-		}
-		if prepared.language() == "go" && prepared.metadata.Schema == nil {
-			return nil, fmt.Errorf("%s: Go server contracts require HOLON_EXTRACT=1 support in %s or a committed %s", server, GoRuntimeModule, ContractFile)
 		}
 		return NewDocument(prepared.metadata)
 	case Registry:
@@ -1464,15 +1107,7 @@ func liveContract(ctx context.Context, location string, identity *Identity, clie
 	defer func() { _ = session.Close() }()
 	init := session.InitializeResult()
 	contract, err := listCatalog(init.Capabilities, func(method string) ([]json.RawMessage, error) {
-		return paged(func(cursor string) (any, error) {
-			switch method {
-			case "tools/list":
-				return session.ListTools(own, &mcp.ListToolsParams{Cursor: cursor})
-			case "resources/list":
-				return session.ListResources(own, &mcp.ListResourcesParams{Cursor: cursor})
-			}
-			return mcp.CallCustomMethod[*listEventsParams, *listEventsResult](own, session, method, &listEventsParams{Cursor: cursor})
-		})
+		return sessionPages(own, session, method)
 	})
 	if err != nil {
 		return nil, err
@@ -1540,7 +1175,7 @@ func (p *Prepared) CheckEntry(consumer string) (entry, language string, ok bool)
 	return filepath.ToSlash(entry), c.server.language(), true
 }
 
-func prepareSource(ctx context.Context, p Path, env []string, snapshot bool) (*preparedSource, error) {
+func prepareSource(p Path, snapshot bool) (*preparedSource, error) {
 	origin, entry, err := serverEntry(p.Dir)
 	if err != nil {
 		info, statErr := os.Stat(p.Dir)
@@ -1559,14 +1194,6 @@ func prepareSource(ctx context.Context, p Path, env []string, snapshot bool) (*p
 		return nil, err
 	case descriptor != nil:
 		s.metadata.Identity, s.server = Identity{Name: descriptor.Name, Version: descriptor.Version}, descriptor
-	case s.language() == "go" && p.Served == nil:
-		supported, extractErr := goSupportsExtract(ctx, origin, env)
-		if extractErr != nil && !IsFile(filepath.Join(origin, ContractFile)) {
-			return nil, fmt.Errorf("%s: %w", origin, extractErr)
-		}
-		if extractErr == nil && !supported {
-			return nil, fmt.Errorf("%s: a Go server source needs a server.json beside its entry", origin)
-		}
 	}
 	switch {
 	case entry == "":
@@ -1607,15 +1234,13 @@ func prepare(ctx context.Context, consumers []Consumer, options Options, snapsho
 	o := options.defaults()
 	p := &preparer{
 		Prepared: &Prepared{consumers: make([]*preparedConsumer, 0, len(consumers)), documents: map[string]*Document{}},
-		paths:    map[string]*preparedSource{}, fetched: map[string]*fetch{}, visiting: map[*preparedConsumer]bool{},
-		options:  o,
+		paths:    map[string]*preparedSource{}, fetched: map[string]*fetch{}, visiting: map[*preparedConsumer]bool{}, options: o,
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	var group sync.WaitGroup
 	defer group.Wait()
 	defer cancel()
 	var paths []*preparedSource
-	consumerGoServers := map[*preparedSource]bool{}
 	for _, c := range consumers {
 		for _, source := range append([]Source{{Server: c.Server}}, c.Sources...) {
 			switch server := source.Server.(type) {
@@ -1623,7 +1248,7 @@ func prepare(ctx context.Context, consumers []Consumer, options Options, snapsho
 				if _, done := p.paths[server.Dir]; server.Dir == "" || done {
 					continue
 				}
-				s, err := prepareSource(ctx, server, o.Env, snapshot)
+				s, err := prepareSource(server, snapshot)
 				if err != nil {
 					return nil, err
 				}
@@ -1636,21 +1261,11 @@ func prepare(ctx context.Context, consumers []Consumer, options Options, snapsho
 				}
 			}
 		}
-		ownServer := p.paths[c.Server.Dir]
-		if ownServer != nil && ownServer.language() == "go" {
-			ownServer.clientRoot = c.Dir
-			if len(c.Sources) > 0 {
-				consumerGoServers[ownServer] = true
-			}
-		}
-		p.consumers = append(p.consumers, &preparedConsumer{Consumer: c, server: ownServer, packages: map[string]map[string][]byte{}})
+		p.consumers = append(p.consumers, &preparedConsumer{Consumer: c, server: p.paths[c.Server.Dir], packages: map[string]map[string][]byte{}})
 	}
-	var upfront []*preparedSource
-	for _, s := range paths {
-		if !consumerGoServers[s] {
-			upfront = append(upfront, s)
-		}
-	}
+	upfront := slices.DeleteFunc(paths, func(s *preparedSource) bool {
+		return s.language() == "go" && slices.ContainsFunc(p.consumers, func(c *preparedConsumer) bool { return c.server == s })
+	})
 	if err := extractSources(ctx, upfront, o, true); err != nil {
 		return nil, err
 	}
@@ -1690,10 +1305,23 @@ func (p *preparer) prepareConsumer(ctx context.Context, c *preparedConsumer) err
 		return fmt.Errorf("contract dependency cycle at %s", c.Name)
 	}
 	p.visiting[c] = true
-	if c.server != nil && !lexicallyInside(c.server.origin, c.Dir) {
-		return fmt.Errorf("%s: own server %s is outside %s", c.Name, c.server.origin, c.Dir)
+	identity := Identity{Name: c.Name, Version: unversioned}
+	var schema *Contract
+	if c.server != nil {
+		if !lexicallyInside(c.server.origin, c.Dir) {
+			return fmt.Errorf("%s: own server %s is outside %s", c.Name, c.server.origin, c.Dir)
+		}
+		identity, schema = c.server.metadata.Identity, c.server.metadata.Schema
+	} else if d, err := Descriptor(c.Dir); err != nil {
+		return err
+	} else if d != nil {
+		identity = Identity{Name: d.Name, Version: d.Version}
+	} else if m, err := manifestIdentity(c.Dir, c.Targets); err != nil {
+		return err
+	} else if m.Name != "" {
+		identity = m
 	}
-	own := &Metadata{Requires: map[string]string{}}
+	own := &Metadata{Identity: identity, Schema: schema, Requires: map[string]string{}}
 	aliases := map[string]Server{}
 	for _, source := range c.Sources {
 		meta, err := p.resolve(ctx, source)
@@ -1712,38 +1340,20 @@ func (p *preparer) prepareConsumer(ctx context.Context, c *preparedConsumer) err
 		}
 		aliases[alias], own.Requires[alias], p.documents[meta.Digest] = source.Server, meta.Digest, meta
 	}
-	if c.server != nil && c.server.metadata.Schema == nil && c.server.language() == "go" {
-		if len(own.Requires) > 0 {
-			depMeta := &Metadata{Identity: cmp.Or(c.server.metadata.Identity, Identity{Name: c.Name, Version: unversioned}), Requires: own.Requires}
-			raw, err := c.clients(TargetGo, depMeta, p.documents)
-			if err != nil {
-				return fmt.Errorf("%s: %w", c.Name, err)
-			}
-			mapped := make(map[string]string, len(raw))
-			for rel, content := range raw {
-				mapped[path.Join(slots[TargetGo].directory, rel)] = string(content)
-			}
-			c.server.clientRoot = c.Dir
-			c.server.clients = mapped
+	if s := c.server; s != nil && s.language() == "go" {
+		clients, err := c.clients(TargetGo, own, p.documents)
+		if err != nil {
+			return fmt.Errorf("%s: %w", c.Name, err)
 		}
-		if err := extractSources(ctx, []*preparedSource{c.server}, p.options, true); err != nil {
+		s.clients = map[string][]byte{}
+		for name, content := range clients {
+			s.clients[filepath.Join(cmp.Or(evalPath(c.Dir), c.Dir), slots[TargetGo].directory, name)] = content
+		}
+		if err := extractSources(ctx, []*preparedSource{s}, p.options, true); err != nil {
 			return err
 		}
+		own.Identity, own.Schema = s.metadata.Identity, s.metadata.Schema
 	}
-	identity := Identity{Name: c.Name, Version: unversioned}
-	var schema *Contract
-	if c.server != nil {
-		identity, schema = c.server.metadata.Identity, c.server.metadata.Schema
-	} else if d, err := Descriptor(c.Dir); err != nil {
-		return err
-	} else if d != nil {
-		identity = Identity{Name: d.Name, Version: d.Version}
-	} else if m, err := manifestIdentity(c.Dir, c.Targets); err != nil {
-		return err
-	} else if m.Name != "" {
-		identity = m
-	}
-	own.Identity, own.Schema = identity, schema
 	document, err := NewDocument(own)
 	if err != nil {
 		return err
