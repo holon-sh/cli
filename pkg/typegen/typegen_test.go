@@ -295,12 +295,13 @@ func TestClientsTolerateNewOutputFields(t *testing.T) {
 		{"property named format", `{"properties":{"format":{"type":"string"}}}`, `{"format":1}`, false},
 		{"union told apart by its fields", `{"$defs":{"A":` + closed + `,"B":{"allOf":[{"$ref":"#/$defs/A"}]},"C":` + detailed + `},"oneOf":[{"$ref":"#/$defs/B"},{"$ref":"#/$defs/C"}]}`, `{"id":"1","detail":"x"}`, true},
 		{"union of encoded names", `{"$defs":{"A%20/B":` + closed + `,"C":` + detailed + `},"oneOf":[{"$ref":"#/$defs/A%2520~1B"},{"$ref":"#/$defs/C"}]}`, `{"id":"1","detail":"x"}`, true},
+		{"property named $dynamicRef", `{"properties":{"$dynamicRef":{"type":"string"}},"additionalProperties":false}`, `{"new":true}`, true},
 		{"negated object", `{"not":` + closed + `}`, `{"id":"1","new":true}`, true},
 		{"condition", `{"if":` + closed + `,"then":false}`, `{"id":"1","new":true}`, true},
 		{"new field after a condition", `{"if":true,"then":` + closed + `}`, `{"id":"1","new":true}`, true},
 		{"at most one match", `{"contains":` + closed + `,"maxContains":1}`, `[{"id":"1"},{"id":"2","new":true}]`, true},
 		{"embedded resource", `{"properties":{"e":{"$id":"https://example.com/e","$defs":{"A":` + closed + `,"C":` + detailed + `},"oneOf":[{"$ref":"#/$defs/A"},{"$ref":"#/$defs/C"}]}}}`, `{"e":{"id":"1","detail":"x"}}`, true},
-		{"embedded dynamic reference", `{"$dynamicAnchor":"node","properties":{"n":{"not":{"$id":"https://example.com/n","$dynamicRef":"#node","$defs":{"n":{"$dynamicAnchor":"node"}}}}},"additionalProperties":false}`, `{"n":{"extra":1}}`, true},
+		{"embedded dynamic reference", `{"$dynamicAnchor":"node","properties":{"n":{"not":{"$id":"https://example.com/n","\u0024dynamicRef":"#node","$defs":{"n":{"$dynamicAnchor":"node"}}}}},"additionalProperties":false}`, `{"n":{"extra":1}}`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			compiler := jsonschema.NewCompiler()

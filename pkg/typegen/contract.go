@@ -169,10 +169,24 @@ func strictDefName(path string, used map[string]bool) string {
 	return candidate
 }
 
-func relaxOutputSchema(raw json.RawMessage) json.RawMessage {
-	if bytes.Contains(raw, []byte(`"$dynamicRef"`)) {
-		return raw
+func hasDynamicRef(v any) bool {
+	switch v := v.(type) {
+	case map[string]any:
+		if _, ok := v["$dynamicRef"].(string); ok {
+			return true
+		}
+		for _, member := range v {
+			if hasDynamicRef(member) {
+				return true
+			}
+		}
+	case []any:
+		return slices.ContainsFunc(v, hasDynamicRef)
 	}
+	return false
+}
+
+func relaxOutputSchema(raw json.RawMessage) json.RawMessage {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var orig any
@@ -180,7 +194,7 @@ func relaxOutputSchema(raw json.RawMessage) json.RawMessage {
 		return raw
 	}
 	origRoot, ok := orig.(map[string]any)
-	if !ok {
+	if !ok || hasDynamicRef(orig) {
 		return raw
 	}
 
