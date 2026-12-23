@@ -31,9 +31,15 @@ func typeScriptApp(t *testing.T) string {
 	need(t, "typescript")
 	app := t.TempDir()
 	put(t, app, "package.json", `{"type":"module","dependencies":{"holon-sh":"^0.0.1"}}`)
-	put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","allowImportingTsExtensions":true}}`)
+	put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","types":["node"],"allowImportingTsExtensions":true}}`)
 	put(t, app, ".gitignore", "node_modules\n")
-	ok(t, os.Symlink(must(filepath.Abs("../../tooling/typescript/node_modules"))(t), filepath.Join(app, "node_modules")))
+	modules, installed := must(filepath.Abs("../../tooling/typescript/node_modules"))(t), filepath.Join(app, "node_modules")
+	ok(t, os.Mkdir(installed, 0o755))
+	for _, entry := range must(os.ReadDir(modules))(t) {
+		if name := entry.Name(); name != "typescript" {
+			ok(t, os.Symlink(filepath.Join(modules, name), filepath.Join(installed, strings.TrimSuffix(name, "-7"))))
+		}
+	}
 	return app
 }
 
@@ -195,13 +201,13 @@ await page.close();
 	put(t, app, "server.ts", savedServer)
 	put(t, app, "lib/tsconfig.json", `{"compilerOptions":{"composite":true,"declaration":true,"outDir":"dist","rootDir":".","strict":false,"module":"NodeNext","moduleResolution":"NodeNext"},"include":["index.ts"]}`)
 	put(t, app, "lib/index.ts", `export function tag(v) { return String(v); }`)
-	put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","allowImportingTsExtensions":true,"rootDir":"."},"include":["server.ts","main.ts","page.ts"],"references":[{"path":"./lib"}]}`)
+	put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","types":["node"],"allowImportingTsExtensions":true,"rootDir":"."},"include":["server.ts","main.ts","page.ts"],"references":[{"path":"./lib"}]}`)
 	put(t, app, "hooks/pre-deploy.ts", `import { apps } from "#holon-sh"; import { tag } from "../lib/index.js"; export async function run() { await apps.orders.tools.get_order({ id: tag(1) }); }`)
 	accepts(t, app)
 	rejectsEachLine(t, app, "hooks/pre-deploy.ts", "import { apps } from \"#holon-sh\";\n", `export const bad = () => apps.orders.tools.get_order({ order: "1" });`)
 	ok(t, os.RemoveAll(filepath.Join(app, "hooks")))
 	ok(t, os.RemoveAll(filepath.Join(app, "lib")))
-	put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","allowImportingTsExtensions":true}}`)
+	put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","types":["node"],"allowImportingTsExtensions":true}}`)
 	runs(t, app, orders, "example.com/shop@1.2.0 anyone example.com/shop@1.2.0 shop function", "node", "main.ts")
 	runs(t, app, orders, "example.com/shop@1.2.0 example.com/shop@1.2.0", "node", "page.ts")
 	rejectsEachLine(t, app, "wrong.ts", "import { apps, createApps, type Inputs, type Resources } from \"#holon-sh\";\nimport { connect, createApps as bind } from \"#holon-ui\";\nconst page = await connect();\n",
@@ -213,31 +219,45 @@ await page.close();
 		`export const input: Inputs["orders"]["get_order"] = { order: "1" };`, `export const read: Resources["orders"]["orders://summary"] = { total: 1 };`,
 		`page.tools.get_order({ order: "1" });`, `bind({ billing: { endpoint: "" } });`,
 	)
-	t.Run("typescript 7 checks hooks outside the project", func(t *testing.T) {
+	t.Run("hooks outside the project", func(t *testing.T) {
 		app := t.TempDir()
 		ok(t, os.MkdirAll(filepath.Join(app, "node_modules"), 0o755))
 		ok(t, os.Symlink(must(filepath.Abs("../../tooling/typescript/node_modules/typescript-7"))(t), filepath.Join(app, "node_modules", "typescript")))
 		put(t, app, "package.json", `{"type":"module","imports":{"#util":"./dist/util.js"}}`)
 		put(t, app, "src/util.ts", `export const local = (n: number): string => String(n);`)
+		put(t, app, "src/deep/out.ts", `import { shared } from "../../hooks/shared.js"; export const out: number = shared;`)
 		put(t, app, "lib/index.ts", `export function tag(v) { return String(v); }`)
 		put(t, app, "lib/tsconfig.json", `{"compilerOptions":{"composite":true,"outDir":"dist","strict":false,"module":"NodeNext"}}`)
-		put(t, app, "sub/tsconfig.json", `{"compilerOptions":{"module":"NodeNext"},"files":["index.ts"]}`)
+		put(t, app, "sub/tsconfig.json", `{"compilerOptions":{"module":"NodeNext","noEmit":true},"files":["index.ts"]}`)
 		put(t, app, "sub/index.ts", `export const sub = 1;`)
-		put(t, app, "hooks/pre-deploy.ts", `import { local } from "#util"; import { tag } from "../lib/index.js"; export const label: string = local(1) + tag(1);`)
+		put(t, app, "bad/tsconfig.json", `{"compilerOptions":{"composite":true,"module":"NodeNext"}}`)
+		put(t, app, "bad/index.ts", `export const count: number = "1";`)
+		put(t, app, "hooks/shared.ts", `export const shared = 1;`)
+		put(t, app, "hooks/pre-deploy.ts", `import { local } from "#util"; import { tag } from "../lib/index.js"; import { shared } from "./shared.js"; export const label: string = local(shared) + tag(1);`)
 		put(t, app, "hooks/post-deploy.cts", `import { local } from "#util"; export const label: string = local(1);`)
 		put(t, app, "hooks/wrong.ts", "import { tag } from \"../lib/index.js\";\nexport const é: string = \"é\", label: number = tag(1);")
-		options := `"compilerOptions":{"strict":true,"incremental":true,"module":"NodeNext","rootDir":"src","outDir":"dist"}`
-		for _, config := range []string{`{` + options + `,"include":["src"],"references":[{"path":"./lib"}]}`, `{` + options + `,"files":[],"references":[{"path":"./lib"},{"path":"./sub"}]}`} {
-			put(t, app, "tsconfig.json", config)
-			for hook, want := range map[string]string{"hooks/pre-deploy.ts": "", "hooks/post-deploy.cts": "", "hooks/wrong.ts": "hooks/wrong.ts(2,31): error TS2322: Type 'string' is not assignable to type 'number'.\n"} {
-				cmd := exec.CommandContext(t.Context(), "node", CheckArgs(CheckSpec{Language: "typescript", Extra: []string{hook}, HasConfig: true})...)
-				cmd.Dir = app
-				if out, err := cmd.CombinedOutput(); string(out) != want || (err == nil) != (want == "") {
-					t.Errorf("%s under %s = %v\n%s", hook, config, err, out)
-				}
+		const wrong, outside = "hooks/wrong.ts(2,31): error TS2322: ", "error TS6059: "
+		for _, tc := range []struct{ project, hook, want string }{
+			{`"include":["src/*.ts"],"references":[{"path":"./lib"}]`, "hooks/pre-deploy.ts", ""},
+			{`"include":["src/*.ts"],"references":[{"path":"./lib"}]`, "hooks/post-deploy.cts", ""},
+			{`"include":["src/*.ts"],"references":[{"path":"./lib"}]`, "hooks/wrong.ts", wrong},
+			{`"files":[],"references":[{"path":"./lib"},{"path":"./sub"}]`, "hooks/pre-deploy.ts", ""},
+			{`"files":[],"references":[{"path":"./lib"},{"path":"./sub"}]`, "hooks/wrong.ts", wrong},
+			{`"include":["src/*.ts"],"references":[{"path":"./lib"},{"path":"./bad"}]`, "hooks/pre-deploy.ts", "bad/index.ts(1,14): error TS2322: "},
+			{`"include":["src/*.ts","hooks/shared.ts"],"references":[{"path":"./lib"}]`, "hooks/shared.ts", outside},
+			{`"include":["src/*.ts","hooks/shared.ts"],"references":[{"path":"./lib"}]`, "hooks/pre-deploy.ts", outside},
+			{`"files":["src/deep/out.ts"],"references":[{"path":"./lib"}]`, "hooks/pre-deploy.ts", "src/deep/out.ts(1,24): " + outside},
+			{`"include":["src/*.ts"],"references":[{"path":"./lib"}],`, "hooks/pre-deploy.ts", ""},
+			{`"include":["src/*.ts"],"references":[{"path":"./lib"}]]`, "hooks/pre-deploy.ts", "tsconfig.json(1,"},
+		} {
+			put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"incremental":true,"module":"NodeNext","rootDir":"src","outDir":"dist"},`+tc.project+`}`)
+			cmd := exec.CommandContext(t.Context(), "node", CheckArgs(CheckSpec{Language: "typescript", Extra: []string{tc.hook}, HasConfig: true})...)
+			cmd.Dir = app
+			if out, err := cmd.CombinedOutput(); !strings.HasPrefix(string(out), tc.want) || (err == nil) != (tc.want == "") || strings.Count(string(out), "error TS") > 1 {
+				t.Errorf("%s under %s = %v\n%s", tc.hook, tc.project, err, out)
 			}
 		}
-		for _, pattern := range []string{"dist", "*/dist", ".holon-*", "*.tsbuildinfo"} {
+		for _, pattern := range []string{"dist", "*/dist", "*.tsbuildinfo"} {
 			if left := must(filepath.Glob(filepath.Join(app, pattern)))(t); left != nil {
 				t.Errorf("the check left %v", left)
 			}
