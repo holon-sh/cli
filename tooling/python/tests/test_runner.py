@@ -49,17 +49,26 @@ def write(directory: Path, files: dict[str, str]) -> Path:
     return directory
 
 
-def extract(root: Path, entry: str = "server.py") -> dict:
+def extract(
+    root: Path,
+    entry: str = "server.py",
+    clients: dict[str, str] | None = None,
+    *,
+    fresh: bool = False,
+) -> dict:
+    cmd = [
+        sys.executable,
+        str(ROOT / "extract.py"),
+        str(root),
+        entry,
+        "{}",
+        json.dumps(clients or {}),
+        "tools/list",
+    ]
+    if fresh:
+        cmd.append("--fresh-clients")
     run = subprocess.run(
-        [
-            sys.executable,
-            str(ROOT / "extract.py"),
-            str(root),
-            entry,
-            "{}",
-            "{}",
-            "tools/list",
-        ],
+        cmd,
         capture_output=True,
         text=True,
         check=False,
@@ -87,6 +96,61 @@ def test_the_bundle_extracts_each_servers_catalog(tmp_path):
     [read] = extract(orders, "src/server.py")["tools"]
     assert [read["name"], read["description"]] == ["read", "Read an order"]
     assert [tool["name"] for tool in extract(low)["tools"]] == ["lookup"]
+
+
+def test_virtual_dependency_client_packages_support_relative_imports(tmp_path):
+    checkout = write(
+        tmp_path / "checkout",
+        {
+            "server.py": """
+                from mcp.server import MCPServer
+                from holon.apps import apps
+
+                server = MCPServer("checkout")
+
+                @server.tool(description=apps.orders.label)
+                def inspect(id: str) -> str:
+                    return id
+            """,
+        },
+    )
+    clients = {
+        "holon/apps/__init__.py": (
+            "from . import orders\nclass _Apps:\n    orders = orders\napps = _Apps()\n"
+        ),
+        "holon/apps/orders/__init__.py": "from .client import label\n",
+        "holon/apps/orders/client.py": 'label = "Inspect order via virtual client"\n',
+    }
+    [tool] = extract(checkout, clients=clients)["tools"]
+    assert [tool["name"], tool["description"]] == [
+        "inspect",
+        "Inspect order via virtual client",
+    ]
+
+    # With stale on-disk holon/apps missing a newly added dependency, --fresh-clients overrides disk.
+    stale_checkout = write(
+        tmp_path / "stale_checkout",
+        {
+            "holon/apps/__init__.py": "class _Apps:\n    pass\napps = _Apps()\n",
+            "server.py": """
+                from mcp.server import MCPServer
+                from holon.apps import apps
+
+                server = MCPServer("checkout")
+
+                @server.tool(description=apps.orders.label)
+                def inspect(id: str) -> str:
+                    return id
+            """,
+        },
+    )
+    stale_fail = extract(stale_checkout, clients=clients, fresh=False)
+    assert "AttributeError" in stale_fail["diagnostic"], stale_fail
+    [fresh_tool] = extract(stale_checkout, clients=clients, fresh=True)["tools"]
+    assert [fresh_tool["name"], fresh_tool["description"]] == [
+        "inspect",
+        "Inspect order via virtual client",
+    ]
 
 
 def test_module_scope_environment_clock_and_randomness_give_one_contract(

@@ -493,6 +493,7 @@ type sourceBuild struct {
 	root, entry string
 	fingerprint string
 	recipe      recipe.Recipe
+	signatures  json.RawMessage
 }
 
 func snapshotApp(app manifestApp, snapDir string) (root, fp, entry string, err error) {
@@ -505,7 +506,355 @@ func snapshotApp(app manifestApp, snapDir string) (root, fp, entry string, err e
 			entry, err = sourceAppEntry(app, root)
 		}
 	}
+	if err == nil && filepath.Ext(entry) == ".ts" {
+		err = materializeTSConfig(app.Path, root)
+	}
 	return root, fp, entry, err
+}
+
+func stripJSONC(data []byte) []byte {
+	out := make([]byte, 0, len(data))
+	inString, escaped := false, false
+	for i := 0; i < len(data); {
+		c := data[i]
+		if inString {
+			out = append(out, c)
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inString = false
+			}
+			i++
+			continue
+		}
+		if c == '"' {
+			inString = true
+			out = append(out, c)
+			i++
+			continue
+		}
+		if c == '/' && i+1 < len(data) && data[i+1] == '/' {
+			for i += 2; i < len(data) && data[i] != '\n'; i++ {
+			}
+			continue
+		}
+		if c == '/' && i+1 < len(data) && data[i+1] == '*' {
+			for i += 2; i+1 < len(data) && !(data[i] == '*' && data[i+1] == '/'); i++ {
+			}
+			if i+1 < len(data) {
+				i += 2
+			}
+			continue
+		}
+		out = append(out, c)
+		i++
+	}
+	// Strip trailing commas before } or ] outside strings.
+	clean := make([]byte, 0, len(out))
+	inString, escaped = false, false
+	for i := 0; i < len(out); i++ {
+		c := out[i]
+		if inString {
+			clean = append(clean, c)
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		if c == '"' {
+			inString = true
+			clean = append(clean, c)
+			continue
+		}
+		if c == ',' {
+			j := i + 1
+			for j < len(out) && (out[j] == ' ' || out[j] == '\t' || out[j] == '\r' || out[j] == '\n') {
+				j++
+			}
+			if j < len(out) && (out[j] == '}' || out[j] == ']') {
+				continue
+			}
+		}
+		clean = append(clean, c)
+	}
+	return clean
+}
+
+func readTSConfigMap(p string) (map[string]any, error) {
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return nil, err
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(stripJSONC(data), &doc); err != nil {
+		return nil, err
+	}
+	return doc, nil
+}
+
+type resolvedTSConfig struct {
+	compilerOptions map[string]any
+	files           []string
+	hasFiles        bool
+	filesDir        string
+	include         []string
+	hasInclude      bool
+	includeDir      string
+	exclude         []string
+	hasExclude      bool
+	excludeDir      string
+	hasReferences   bool
+}
+
+func stringSliceField(doc map[string]any, key string) ([]string, bool) {
+	raw, exists := doc[key]
+	if !exists {
+		return nil, false
+	}
+	items, ok := raw.([]any)
+	if !ok {
+		return nil, false
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if s, ok := item.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out, true
+}
+
+func resolveTSConfig(cfgPath string, depth int) (resolvedTSConfig, map[string]any, error) {
+	if depth > 8 {
+		return resolvedTSConfig{}, nil, nil
+	}
+	doc, err := readTSConfigMap(cfgPath)
+	if err != nil {
+		return resolvedTSConfig{}, nil, err
+	}
+	res := resolvedTSConfig{compilerOptions: map[string]any{}}
+	cfgDir := filepath.Dir(cfgPath)
+	var parents []string
+	switch ext := doc["extends"].(type) {
+	case string:
+		parents = []string{ext}
+	case []any:
+		for _, v := range ext {
+			if s, ok := v.(string); ok {
+				parents = append(parents, s)
+			}
+		}
+	}
+	for _, ext := range parents {
+		if !strings.HasPrefix(ext, ".") {
+			continue
+		}
+		parent := filepath.Join(cfgDir, filepath.FromSlash(ext))
+		if !typegen.IsFile(parent) && typegen.IsFile(parent+".json") {
+			parent += ".json"
+		}
+		if typegen.IsFile(parent) {
+			if base, _, err := resolveTSConfig(parent, depth+1); err == nil {
+				maps.Copy(res.compilerOptions, base.compilerOptions)
+				if base.hasFiles {
+					res.files, res.hasFiles, res.filesDir = base.files, true, base.filesDir
+				}
+				if base.hasInclude {
+					res.include, res.hasInclude, res.includeDir = base.include, true, base.includeDir
+				}
+				if base.hasExclude {
+					res.exclude, res.hasExclude, res.excludeDir = base.exclude, true, base.excludeDir
+				}
+			}
+		}
+	}
+	if opts, ok := doc["compilerOptions"].(map[string]any); ok {
+		maps.Copy(res.compilerOptions, opts)
+	}
+	if files, ok := stringSliceField(doc, "files"); ok {
+		res.files, res.hasFiles, res.filesDir = files, true, cfgDir
+	}
+	if include, ok := stringSliceField(doc, "include"); ok {
+		res.include, res.hasInclude, res.includeDir = include, true, cfgDir
+	}
+	if exclude, ok := stringSliceField(doc, "exclude"); ok {
+		res.exclude, res.hasExclude, res.excludeDir = exclude, true, cfgDir
+	}
+	if refs, ok := doc["references"].([]any); ok && len(refs) > 0 {
+		res.hasReferences = true
+	}
+	return res, doc, nil
+}
+
+func rebaseTSPatterns(defDir, appPath string, patterns []string) []string {
+	relApp, err := filepath.Rel(defDir, appPath)
+	if err != nil {
+		return nil
+	}
+	relApp = filepath.ToSlash(filepath.Clean(relApp))
+	if relApp == "." {
+		return slices.Clone(patterns)
+	}
+	if strings.HasPrefix(relApp, "../") || relApp == ".." || filepath.IsAbs(relApp) {
+		return nil
+	}
+	appSegs := strings.Split(relApp, "/")
+	var out []string
+	seen := map[string]bool{}
+	add := func(p string) {
+		if p != "" && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	for _, raw := range patterns {
+		cleaned := strings.TrimPrefix(path.Clean(strings.ReplaceAll(raw, "\\", "/")), "./")
+		if cleaned == "" || cleaned == "." {
+			add(".")
+			continue
+		}
+		if cleaned == "**" || strings.HasPrefix(cleaned, "**/") {
+			add(cleaned)
+			continue
+		}
+		if cleaned == relApp {
+			add(".")
+			continue
+		}
+		if rest, ok := strings.CutPrefix(cleaned, relApp+"/"); ok {
+			add(rest)
+			continue
+		}
+		patSegs := strings.Split(cleaned, "/")
+		if len(patSegs) >= len(appSegs) {
+			matched := true
+			for i, appSeg := range appSegs {
+				ok, matchErr := path.Match(patSegs[i], appSeg)
+				if matchErr != nil || !ok {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				if len(patSegs) == len(appSegs) {
+					add(".")
+				} else {
+					add(strings.Join(patSegs[len(appSegs):], "/"))
+				}
+				continue
+			}
+		}
+		if patSegs[len(patSegs)-1] == "**" && len(patSegs)-1 <= len(appSegs) {
+			matched := true
+			for i := range len(patSegs) - 1 {
+				ok, matchErr := path.Match(patSegs[i], appSegs[i])
+				if matchErr != nil || !ok {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				add("**")
+			}
+		}
+	}
+	return out
+}
+
+func materializeTSConfig(appPath, snapRoot string) error {
+	localCfg := filepath.Join(snapRoot, "tsconfig.json")
+	if typegen.IsFile(localCfg) {
+		doc, err := readTSConfigMap(localCfg)
+		if err != nil {
+			return nil
+		}
+		ext, ok := doc["extends"].(string)
+		if !ok || !strings.HasPrefix(ext, ".") {
+			return nil
+		}
+		target := filepath.Join(appPath, filepath.FromSlash(ext))
+		if clientutil.PathInside(target, appPath) {
+			return nil
+		}
+		resolved, _, err := resolveTSConfig(filepath.Join(appPath, "tsconfig.json"), 0)
+		if err != nil {
+			return nil
+		}
+		delete(doc, "extends")
+		if len(resolved.compilerOptions) > 0 {
+			doc["compilerOptions"] = resolved.compilerOptions
+		}
+		if _, has := doc["exclude"]; !has && resolved.hasExclude {
+			if rebased := rebaseTSPatterns(resolved.excludeDir, appPath, resolved.exclude); len(rebased) > 0 {
+				doc["exclude"] = rebased
+			}
+		}
+		if _, has := doc["include"]; !has && resolved.hasInclude {
+			doc["include"] = rebaseTSPatterns(resolved.includeDir, appPath, resolved.include)
+		}
+		isSolution := resolved.hasReferences && resolved.hasFiles && len(resolved.files) == 0 && !resolved.hasInclude
+		if _, has := doc["files"]; !has && resolved.hasFiles && !isSolution {
+			doc["files"] = rebaseTSPatterns(resolved.filesDir, appPath, resolved.files)
+		}
+		out, err := json.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(localCfg, append(out, '\n'), 0o644)
+	}
+	stop := typegen.CheckoutRoot(appPath)
+	parent := ""
+	for d := filepath.Dir(appPath); d != filepath.Dir(d); d = filepath.Dir(d) {
+		if candidate := filepath.Join(d, "tsconfig.json"); typegen.IsFile(candidate) {
+			parent = candidate
+			break
+		}
+		if stop != "" && d == stop {
+			break
+		}
+	}
+	if parent == "" {
+		return nil
+	}
+	resolved, _, err := resolveTSConfig(parent, 0)
+	if err != nil {
+		return nil
+	}
+	for _, key := range []string{"rootDir", "outDir", "declarationDir", "tsBuildInfoFile", "baseUrl", "paths", "rootDirs", "typeRoots"} {
+		delete(resolved.compilerOptions, key)
+	}
+	doc := map[string]any{"compilerOptions": resolved.compilerOptions}
+	if resolved.hasExclude {
+		if rebased := rebaseTSPatterns(resolved.excludeDir, appPath, resolved.exclude); len(rebased) > 0 {
+			doc["exclude"] = rebased
+		}
+	}
+	if resolved.hasInclude {
+		rebased := rebaseTSPatterns(resolved.includeDir, appPath, resolved.include)
+		if rebased == nil {
+			rebased = []string{}
+		}
+		doc["include"] = rebased
+	}
+	isSolution := resolved.hasReferences && resolved.hasFiles && len(resolved.files) == 0 && !resolved.hasInclude
+	if resolved.hasFiles && !isSolution {
+		rebased := rebaseTSPatterns(resolved.filesDir, appPath, resolved.files)
+		if rebased == nil {
+			rebased = []string{}
+		}
+		doc["files"] = rebased
+	}
+	out, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(localCfg, append(out, '\n'), 0o644)
 }
 
 func lockSources(manifest manifestSpec) (func(), error) {
@@ -570,7 +919,7 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 		return protocol.AppsRequest{RequestID: strings.ToLower(rand.Text()), Apps: declarations(apps)}, nil
 	}
 
-	bs := &buildSession{options: options, snapDir: parent, sources: map[string]*sourceBuild{}}
+	bs := &buildSession{options: options, snapDir: parent, sources: map[string]*sourceBuild{}, signatures: map[string]json.RawMessage{}}
 	defer func() { err = errors.Join(err, bs.close(ctx)) }()
 	prepared, err := prepareContracts(ctx, apps, deployed, options, bs)
 	if err != nil {
@@ -817,10 +1166,12 @@ func shipApps(ctx context.Context, apps []manifestApp, upload *imageUpload, opti
 }
 
 type buildSession struct {
-	options buildOptions
-	snapDir string
-	session protocol.SessionResponse
-	sources map[string]*sourceBuild
+	options    buildOptions
+	snapDir    string
+	session    protocol.SessionResponse
+	sources    map[string]*sourceBuild
+	mu         sync.Mutex
+	signatures map[string]json.RawMessage
 }
 
 func (b *buildSession) start(ctx context.Context, apps []*manifestApp, dependencies []protocol.App) error {
@@ -877,7 +1228,47 @@ func (b *buildSession) extract(ctx context.Context, language, toolingDir string,
 	if err := os.CopyFS(filepath.Join(holon, ".holon", "tooling"), os.DirFS(filepath.Join(toolingDir, language))); err != nil {
 		return err
 	}
-	command := slices.Concat([]string{contractRunners[language].program}, typegen.RunnerCommand(language, path.Join(".holon", "tooling"), "."), []string{"."}, args[1:])
+	var command []string
+	if language == "typescript" {
+		var clients map[string]string
+		_ = json.Unmarshal([]byte(args[3]), &clients)
+		freshClients := len(clients) > 1
+		if freshClients {
+			for rel, content := range clients {
+				cleanRel := filepath.FromSlash(path.Clean(rel))
+				if !filepath.IsLocal(cleanRel) {
+					continue
+				}
+				dest := filepath.Join(holon, cleanRel)
+				if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+					return err
+				}
+				if err := os.WriteFile(dest, []byte(content), 0o644); err != nil {
+					return err
+				}
+			}
+			if err := os.WriteFile(filepath.Join(holon, ".holon", "tooling", "clients.json"), []byte(args[3]), 0o644); err != nil {
+				return err
+			}
+		}
+		var pkg typegen.PackageJSON
+		if data, readErr := os.ReadFile(filepath.Join(src.root, "package.json")); readErr == nil {
+			_ = json.Unmarshal(data, &pkg)
+		}
+		extractArgs := slices.Clone(args[1:])
+		var extraFlags []string
+		if freshClients {
+			extraFlags = append(extraFlags, "--fresh-clients", "--clients-file="+path.Join(".holon", "tooling", "clients.json"))
+			extractArgs[2] = "{}"
+		}
+		if pkg.Declares(typegen.NodePackages[typegen.TargetTS]) {
+			command = slices.Concat([]string{contractRunners[language].program, path.Join(".holon", "tooling", "extract.mjs")}, extraFlags, []string{"."}, extractArgs)
+		} else {
+			command = slices.Concat([]string{contractRunners[language].program}, typegen.RunnerCommand(language, path.Join(".holon", "tooling"), "."), extraFlags, []string{"."}, extractArgs)
+		}
+	} else {
+		command = slices.Concat([]string{contractRunners[language].program}, typegen.RunnerCommand(language, path.Join(".holon", "tooling"), "."), []string{"."}, args[1:])
+	}
 	reply, err := b.build(ctx, src.app.Name, []string{holon, src.root}, runtimecontract.Plan{Install: runtimecontract.Install{Commands: src.recipe.Deploy.Install}}, runtimecontract.Build{Run: command})
 	if err != nil {
 		return err
@@ -890,6 +1281,16 @@ func (b *buildSession) extract(ctx context.Context, language, toolingDir string,
 		if json.Unmarshal([]byte(reply.Ran.Stdout), &served) == nil {
 			if err := served.CheckNodePackages(src.app.Name); err != nil {
 				return err
+			}
+			if len(served.Signatures) > 0 {
+				b.mu.Lock()
+				b.signatures[args[0]] = served.Signatures
+				for _, s := range b.sources {
+					if s.app.Path == args[0] {
+						s.signatures = served.Signatures
+					}
+				}
+				b.mu.Unlock()
 			}
 		}
 	}
@@ -920,6 +1321,17 @@ func (b *buildSession) buildSource(ctx context.Context, src *sourceBuild, prepar
 	app := *src.app
 	if err := prepared.WriteClients(app.Name, src.root); err != nil {
 		return "", err
+	}
+	b.mu.Lock()
+	sigs := src.signatures
+	if len(sigs) == 0 {
+		sigs = b.signatures[src.app.Path]
+	}
+	b.mu.Unlock()
+	if len(sigs) > 0 {
+		if err := writeHolonFile(src.root, ".holon/signatures.json", sigs); err != nil {
+			return "", err
+		}
 	}
 	build := runtimecontract.Build{Freeze: &src.recipe.Deploy.Freeze}
 	if checked, language, ok := prepared.CheckEntry(app.Name); ok {

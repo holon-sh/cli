@@ -752,3 +752,164 @@ func main() {
 		}
 	})
 }
+func TestTypeScriptTopologicalSignatures(t *testing.T) {
+	t.Parallel()
+	need(t, "typescript")
+	tsNodeModules := must(filepath.Abs("../../tooling/typescript/node_modules"))(t)
+	root := t.TempDir()
+	ordersDir := filepath.Join(root, "orders")
+	checkoutDir := filepath.Join(root, "checkout")
+
+	writeOrders := func(field string) {
+		put(t, ordersDir, "package.json", `{"type":"module","dependencies":{"@modelcontextprotocol/server":"^2.6.0","zod":"^4.6.7"}}`)
+		put(t, ordersDir, "server.json", `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`)
+		put(t, ordersDir, "server.ts", fmt.Sprintf(`import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
+import { z } from "zod";
+export default createMcpHandler(() => {
+  const server = new McpServer({ name: "example.com/orders", version: "1.0.0" });
+  server.registerTool("get", {
+    inputSchema: z.object({ id: z.string() }),
+    outputSchema: z.object({ id: z.string(), %s: z.number() }),
+  }, () => ({ content: [], structuredContent: { id: "1", %s: 100 } }));
+  return server;
+});
+`, field, field))
+	}
+	writeOrders("total")
+	ok(t, os.Symlink(tsNodeModules, filepath.Join(ordersDir, "node_modules")))
+	put(t, ordersDir, ".gitignore", "node_modules\n")
+
+	put(t, checkoutDir, ".gitignore", "node_modules\n")
+	put(t, checkoutDir, "package.json", `{"type":"module","imports":{"#holon-sh":"./generated/holon-sh/index.mjs"},"dependencies":{"holon-sh":"^0.0.1","@modelcontextprotocol/server":"^2.6.0"}}`)
+	put(t, checkoutDir, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","allowImportingTsExtensions":true}}`)
+	put(t, checkoutDir, "server.json", `{"name":"example.com/checkout","version":"1.0.0","description":"Checkout"}`)
+	// Fake holon-sh package using REAL typescript/sync (native tsgo subprocess) under restricted --permission
+	// to derive checkout's outputSchema from `#holon-sh`'s generated `Outputs["orders"]["get"]`.
+	outsideSecret := filepath.Join(t.TempDir(), "secret.txt")
+	ok(t, os.WriteFile(outsideSecret, []byte("top-secret"), 0o600))
+	put(t, checkoutDir, "node_modules/holon-sh/package.json", `{"name":"holon-sh","type":"module","exports":{"./app":"./app.mjs","./signatures":"./signatures.mjs","./runtime":"./runtime.mjs"}}`)
+	put(t, checkoutDir, "node_modules/holon-sh/runtime.mjs", `export class ToolCallError extends Error {}
+export const createApps = () => ({});
+export const bindApps = () => ({});
+`)
+	put(t, checkoutDir, "node_modules/holon-sh/signatures.mjs", fmt.Sprintf(`import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+export function deriveAll(dir, { clients } = {}) {
+  if (process.env.SECRET_API_KEY) throw new Error("secret env leaked into deriveAll");
+  let denied = false;
+  try { readFileSync(%q, "utf8"); } catch (e) { denied = e?.code === "ERR_ACCESS_DENIED"; }
+  if (!denied) throw new Error("deriveAll read outside allowed roots");
+  const req = createRequire(join(dir, "package.json"));
+  const { API } = req("typescript/sync");
+  const api = new API({ cwd: dir });
+  try {
+    const snap = api.createSnapshot({ openProjects: [join(dir, "tsconfig.json")] });
+    const proj = snap.getConfiguredProject(join(dir, "tsconfig.json"));
+    const sf = proj.program.getSourceFile(join(dir, "server.ts"));
+    if (!sf) throw new Error("server.ts not in project");
+    const ordersTypes = readFileSync(join(dir, "generated/holon-sh/tools/orders/index.d.mts"), "utf8");
+    const props = {};
+    for (const m of ordersTypes.matchAll(/\b(total|totalCents)\??:\s*number/g)) props[m[1]] = { type: "number" };
+    if (Object.keys(props).length === 0) throw new Error("missing orders output fields from #holon-sh");
+    return {
+      version: 1,
+      files: {
+        "server.ts": {
+          inspect: {
+            description: "Inspect order.",
+            inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+            outputSchema: { type: "object", properties: props, required: Object.keys(props) },
+          },
+        },
+      },
+    };
+  } finally {
+    api.close();
+  }
+}
+`, outsideSecret))
+	put(t, checkoutDir, "node_modules/holon-sh/app.mjs", `import { getCallSites } from "node:util";
+import { fileURLToPath } from "node:url";
+import { relative, sep } from "node:path";
+import { createMcpHandler, McpServer, fromJsonSchema } from "@modelcontextprotocol/server";
+import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/server/validators/cf-worker";
+const validator = new CfWorkerJsonSchemaValidator();
+export function newApp() {
+  const caller = getCallSites(10).find(s => s.scriptName.endsWith("/server.ts"));
+  const rel = relative(process.cwd(), fileURLToPath(caller.scriptName)).split(sep).join("/");
+  const sig = globalThis[Symbol.for("holon.signatures")]?.files?.[rel]?.inspect;
+  if (!sig) throw new Error("missing signatures for " + rel);
+  return createMcpHandler(() => {
+    const server = new McpServer({ name: "example.com/checkout", version: "1.0.0" });
+    server.registerTool("inspect", {
+      description: sig.description,
+      inputSchema: fromJsonSchema(sig.inputSchema, validator),
+      outputSchema: fromJsonSchema(sig.outputSchema, validator),
+    }, () => ({ content: [] }));
+    return server;
+  });
+}
+`)
+	ok(t, os.MkdirAll(filepath.Join(checkoutDir, "node_modules", "@modelcontextprotocol"), 0o755))
+	ok(t, os.Symlink(filepath.Join(tsNodeModules, "@modelcontextprotocol", "server"), filepath.Join(checkoutDir, "node_modules", "@modelcontextprotocol", "server")))
+	ok(t, os.Symlink(filepath.Join(tsNodeModules, "@modelcontextprotocol", "core"), filepath.Join(checkoutDir, "node_modules", "@modelcontextprotocol", "core")))
+	ok(t, os.Symlink(filepath.Join(tsNodeModules, "typescript-7"), filepath.Join(checkoutDir, "node_modules", "typescript")))
+	ok(t, os.Symlink(filepath.Join(tsNodeModules, "@typescript"), filepath.Join(checkoutDir, "node_modules", "@typescript")))
+	put(t, checkoutDir, "server.ts", `import type { Outputs } from "#holon-sh";
+import { newApp } from "holon-sh/app";
+export type OrderOut = Outputs["orders"]["get"];
+export default newApp();
+`)
+
+	ordersConsumer := Consumer{Name: "orders", Dir: ordersDir, Server: Path{Dir: ordersDir}}
+	checkoutConsumer := Consumer{
+		Name: "checkout", Dir: checkoutDir, Server: Path{Dir: checkoutDir},
+		Targets: []string{TargetTS}, Sources: []Source{{Alias: "orders", Server: Path{Dir: ordersDir}}},
+	}
+
+	// Pass 1 (clean checkout): checkout extracts cleanly with orders' `total` field in one pass.
+	envWithSecret := append(os.Environ(), "SECRET_API_KEY=must-not-leak")
+	ok(t, Generate(t.Context(), []Consumer{checkoutConsumer, ordersConsumer}, Options{Env: envWithSecret}))
+	beforeCheckout := read(t, checkoutDir, "generated/holon-sh/tools/checkout/index.d.mts")
+	if !strings.Contains(beforeCheckout, "inspect:") || !strings.Contains(beforeCheckout, "total: number") {
+		t.Fatalf("clean checkout missing inspect tool: %s", beforeCheckout)
+	}
+	beforeOrders := read(t, checkoutDir, "generated/holon-sh/tools/orders/index.d.mts")
+	if !strings.Contains(beforeOrders, "total") {
+		t.Fatalf("orders client missing total: %s", beforeOrders)
+	}
+
+	// Pass 2 (failed regeneration): stale holon-contract.json must fail without overwriting live generated/holon-sh.
+	writeOrders("totalCents")
+	committedContract(t, checkoutDir, &Metadata{Identity: Identity{"example.com/checkout", "1.0.0"}, Schema: &Contract{Tools: []Tool{statusTool}}})
+	if err := Generate(t.Context(), []Consumer{checkoutConsumer, ordersConsumer}, Options{Env: envWithSecret}); err == nil || !strings.Contains(err.Error(), "stale") {
+		t.Fatalf("Generate with stale contract = %v, want stale error", err)
+	}
+	if afterCheckout := read(t, checkoutDir, "generated/holon-sh/tools/checkout/index.d.mts"); afterCheckout != beforeCheckout {
+		t.Fatalf("failed Generate corrupted live checkout client:\ngot:\n%s\nwant:\n%s", afterCheckout, beforeCheckout)
+	}
+	if afterOrders := read(t, checkoutDir, "generated/holon-sh/tools/orders/index.d.mts"); afterOrders != beforeOrders {
+		t.Fatalf("failed Generate corrupted live orders client:\ngot:\n%s\nwant:\n%s", afterOrders, beforeOrders)
+	}
+	ok(t, os.Remove(filepath.Join(checkoutDir, ContractFile)))
+
+	// Pass 3 (incremental update): checkout must see `totalCents` in ONE pass.
+	prepared := must(prepare(t.Context(), []Consumer{checkoutConsumer, ordersConsumer}, Options{Env: envWithSecret}, true))(t)
+	checkoutMeta := prepared.Metadata()["checkout"]
+	if checkoutMeta == nil || checkoutMeta.Schema == nil || len(checkoutMeta.Schema.Tools) != 1 || !strings.Contains(string(checkoutMeta.Schema.Tools[0].Output), "totalCents") {
+		t.Fatalf("checkout contract drifted after orders change: %+v", checkoutMeta)
+	}
+
+	// Symlink safety: stageTempTSClients refuses symlinks escaping or inside the staging path.
+	symApp := t.TempDir()
+	outsideTarget := t.TempDir()
+	ok(t, os.MkdirAll(filepath.Join(symApp, "generated"), 0o755))
+	ok(t, os.Symlink(outsideTarget, filepath.Join(symApp, "generated", "holon-sh")))
+	if _, err := stageTempTSClients(symApp, map[string]string{"generated/holon-sh/index.mjs": "export {};\n"}, false); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("stageTempTSClients allowed symlink staging: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outsideTarget, "index.mjs")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stageTempTSClients wrote through symlink outside app root: %v", err)
+	}
+}

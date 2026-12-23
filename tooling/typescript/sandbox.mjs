@@ -1,28 +1,36 @@
 import vm from "node:vm";
 import module from "node:module";
+import util from "node:util";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
 
 const mcpServerPackage = "@modelcontextprotocol/server";
 const schemaPackages = new Set(["zod", mcpServerPackage, "@modelcontextprotocol/core"]);
+const deriveHostPackages = new Set(["typescript/sync", "typescript/ast", "typescript/package.json"]);
+const deriveReadOnlyFs = new Set(["existsSync", "readFileSync", "realpathSync", "statSync", "lstatSync", "readdirSync"]);
 const capabilities = { fs: "filesystem", "fs/promises": "filesystem", net: "network", http: "network", https: "network", http2: "network", dns: "network", "dns/promises": "network", tls: "network", dgram: "network", child_process: "child processes", cluster: "child processes", worker_threads: "child processes", timers: "timers", "timers/promises": "timers", os: "host information" };
-const provided = { async_hooks: ["AsyncLocalStorage"] };
+const provided = {
+  async_hooks: ["AsyncLocalStorage"],
+  url: ["fileURLToPath", "pathToFileURL"],
+  path: ["basename", "delimiter", "dirname", "extname", "format", "isAbsolute", "join", "normalize", "parse", "posix", "relative", "sep"],
+  "path/posix": ["basename", "delimiter", "dirname", "extname", "format", "isAbsolute", "join", "normalize", "parse", "relative", "sep"],
+};
 const globalCapabilities = { fetch: "network", XMLHttpRequest: "network", WebSocket: "network", setTimeout: "timers", setInterval: "timers", setImmediate: "timers", Buffer: "Node.js buffers", require: "require", __dirname: "filesystem", __filename: "filesystem" };
 const extensions = [".ts", ".tsx", ".mts", ".js", ".mjs", ".cjs", ".json", "/index.ts", "/index.tsx", "/index.js", "/index.mjs"];
 
 export class MissingPackage extends Error {}
 
-export function createSandbox(root, vendor, clients) {
+export function createSandbox(root, vendor, clients, { signatures, freshClients = false, deriveMode = false } = {}) {
   root = realpath(root);
-  vendor = realpath(vendor);
+  vendor = vendor && existsSync(vendor) ? realpath(vendor) : "";
   const context = vm.createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false } });
   for (const name of ["URL", "URLSearchParams", "Headers", "Request", "Response", "ReadableStream", "TextEncoder", "TextDecoder", "AbortController", "AbortSignal", "Event", "EventTarget", "TransformStream"]) context[name] = globalThis[name];
   let factoryError, fallbackError;
   const onFactoryError = error => { factoryError ??= error; };
   const onHandlerError = error => { if (error?.name !== "UnsupportedProtocolVersionError") fallbackError ??= error; };
-  const [stub, parse, makeRecord, wrapHandler] = vm.runInContext(`(cwd, node, write, onFactory, onHandler) => {
+  const [stub, parse, makeRecord, wrapHandler, wrapCallSites] = vm.runInContext(`(cwd, node, write, onFactory, onHandler) => {
     const stub = (name, capability) => {
       const fail = () => { throw new Error(name + " is unavailable: contract evaluation has no " + capability); };
       return new Proxy(function () {}, { apply: fail, construct: fail, get: (_, key) => key === "then" || typeof key === "symbol" ? undefined : fail() });
@@ -50,26 +58,79 @@ export function createSandbox(root, vendor, clients) {
       } : factory,
       { ...options, onerror(error) { onHandler(error); options?.onerror?.(error); } },
     ) : orig;
-    return [stub, JSON.parse, () => ({ exports: {} }), wrapHandler];
+    const wrapCallSites = read => (...args) => JSON.parse(read(...args));
+    return [stub, JSON.parse, () => ({ exports: {} }), wrapHandler, wrapCallSites];
   }`, context, { filename: "holon:stub" })(root, process.versions.node, line => { process.stderr.write(`${line}\n`); }, onFactoryError, onHandlerError);
+  if (signatures !== undefined) {
+    context[Symbol.for("holon.signatures")] = parse(typeof signatures === "string" ? signatures : JSON.stringify(signatures));
+  }
   const wrapCjs = loaded => typeof loaded?.createMcpHandler === "function" ? { ...loaded, createMcpHandler: wrapHandler(loaded.createMcpHandler) } : loaded;
   const modules = new Map(), commonjs = new Map(), builtins = new Map(), maps = new Map(), wrappers = new Map();
   const vendored = new Set(), undeclared = new Set(), boundaries = new Set([root]);
   const paths = tsconfigPaths(root);
-  // clientSource is the clients module the runner was given for a path where the application has none yet.
-  const clientSource = target => inNodeModules(target) || candidate(target) ? undefined : Object.entries(clients).find(([path]) => target.endsWith(sep + join(path)))?.[1];
-  const localFile = target => candidate(target) ?? (clientSource(target) === undefined ? undefined : target);
+  const toolingUrl = import.meta.url, toolingPath = fileURLToPath(import.meta.url);
+  const getCallSites = wrapCallSites((...args) => {
+    let frameCount = 10, options;
+    if (typeof args[0] === "number") {
+      frameCount = args[0];
+      options = args[1];
+    } else if (args[0] && typeof args[0] === "object") {
+      options = args[0];
+    }
+    const limit = Math.max(0, Math.trunc(frameCount));
+    const asked = Math.min(200, Math.max(1, limit + 4));
+    const raw = typeof util.getCallSites === "function"
+      ? (options ? util.getCallSites(asked, options) : util.getCallSites(asked))
+      : [];
+    const mapped = [];
+    for (const site of raw) {
+      const name = site.scriptName;
+      if (name === toolingUrl || name === toolingPath || name === "holon:stub") continue;
+      let lineNumber = site.lineNumber;
+      let columnNumber = site.columnNumber ?? site.column ?? 0;
+      const entry = maps.get(name)?.findEntry(lineNumber - 1, columnNumber - 1);
+      if (entry?.originalLine !== undefined) {
+        lineNumber = entry.originalLine + 1;
+        columnNumber = entry.originalColumn + 1;
+      }
+      mapped.push({
+        functionName: site.functionName,
+        scriptId: site.scriptId,
+        scriptName: name,
+        lineNumber,
+        columnNumber,
+        column: columnNumber,
+      });
+      if (mapped.length >= limit) break;
+    }
+    return JSON.stringify(mapped);
+  });
+  // clientSource is the clients module the runner was given for a path where the application has none yet,
+  // or freshly generated clients that supersede stale on-disk files during topological extraction.
+  const clientSource = target => {
+    if (inNodeModules(target)) return undefined;
+    const rel = relative(root, target).split(sep).join("/");
+    const hit = Object.hasOwn(clients, rel)
+      ? clients[rel]
+      : Object.entries(clients).find(([p]) => target.endsWith(sep + join(p)))?.[1];
+    if (hit === undefined) return undefined;
+    return freshClients || !candidate(target) ? hit : undefined;
+  };
+  const localFile = target => {
+    if (freshClients && clientSource(target) !== undefined) return target;
+    return candidate(target) ?? (clientSource(target) === undefined ? undefined : target);
+  };
 
   function resolveSpecifier(specifier, referrer, conditions, track = true) {
     const resolved = classifySpecifier(specifier, referrer, paths, conditions, localFile);
     if (resolved.missing) fail(resolved.missing);
     if (!resolved.name) return resolved;
     const { name, subpath, referrer: from } = resolved;
-    const found = resolvePackage(from, name, subpath, conditions, schemaPackages.has(name) ? [vendor] : []);
+    const found = resolvePackage(from, name, subpath, conditions, vendor && schemaPackages.has(name) ? [vendor] : []);
     if (!found) throw new MissingPackage(`Cannot find package ${name} imported from ${from}; install the application's dependencies or commit holon-contract.json`, { cause: name });
     if (!inNodeModules(found.file)) boundaries.add(found.pkg);
-    if (!from.startsWith(vendor + sep) && found.dir === vendor) vendored.add(name);
-    else if (track && name === mcpServerPackage && !inNodeModules(from) && !from.startsWith(vendor + sep)) {
+    if (vendor && !from.startsWith(vendor + sep) && found.dir === vendor) vendored.add(name);
+    else if (track && name === mcpServerPackage && !inNodeModules(from) && !(vendor && from.startsWith(vendor + sep))) {
       const problem = undeclaredIn(from, name, boundaries);
       if (problem) undeclared.add(problem);
     }
@@ -102,7 +163,32 @@ export function createSandbox(root, vendor, clients) {
     if (name === "process") return context.process;
     return memo(builtins, name, () => {
       const real = module.createRequire(import.meta.url)(`node:${name}`), capability = capabilities[name] ?? `node:${name}`;
-      return Object.fromEntries(Object.keys(real).filter(n => n !== "default").map(n => [n, provided[name]?.includes(n) ? real[n] : stub(`node:${name} ${n}`, capability)]));
+      let overrides;
+      if (name === "util") {
+        overrides = { getCallSites };
+      } else if (name === "path" || name === "path/posix") {
+        overrides = { resolve: (...parts) => resolve(root, ...parts) };
+      } else if (deriveMode && name === "fs") {
+        overrides = Object.fromEntries([...deriveReadOnlyFs].filter(k => k in real).map(k => [k, real[k]]));
+      } else if (deriveMode && name === "module") {
+        overrides = {
+          createRequire: from => {
+            const fromFile = typeof from === "string" && from.startsWith("file:") ? fileURLToPath(from) : String(from);
+            const req = module.createRequire(fromFile);
+            const restricted = spec => {
+              if (!deriveHostPackages.has(spec)) fail(`module ${spec} is unavailable during signature derivation`);
+              return req(spec);
+            };
+            restricted.resolve = spec => {
+              if (!deriveHostPackages.has(spec)) fail(`module ${spec} is unavailable during signature derivation`);
+              return req.resolve(spec);
+            };
+            return restricted;
+          },
+        };
+      }
+      const keys = new Set([...Object.keys(real).filter(n => n !== "default"), ...Object.keys(overrides ?? {})]);
+      return Object.fromEntries([...keys].map(n => [n, overrides && Object.hasOwn(overrides, n) ? overrides[n] : provided[name]?.includes(n) ? real[n] : stub(`node:${name} ${n}`, capability)]));
     });
   }
 
@@ -120,6 +206,10 @@ export function createSandbox(root, vendor, clients) {
     const url = pathToFileURL(file).href;
     const fn = vm.compileFunction(source(file, url, ts.ModuleKind.CommonJS), ["exports", "require", "module", "__filename", "__dirname"], { parsingContext: context, filename: url });
     fn.call(record.exports, record.exports, specifier => {
+      if (deriveMode && deriveHostPackages.has(specifier)) {
+        resolveSpecifier(specifier, file, ["require", "node"], false);
+        return module.createRequire(file)(specifier);
+      }
       const target = resolveSpecifier(specifier, file, ["require", "node"]);
       if (target.builtin) return stubs(target.builtin);
       if (formatOf(target.file) === "module") throw new Error(`require() of the ES module ${target.file} is unsupported in contract evaluation`);
@@ -134,6 +224,17 @@ export function createSandbox(root, vendor, clients) {
       return specifier === "holon:mcp-server"
         ? load(wrappers.get(referencing.identifier))
         : memo(modules, specifier, () => synthetic(specifier, { wrap: wrapHandler }));
+    }
+    if (deriveMode && deriveHostPackages.has(specifier)) {
+      const target = resolveSpecifier(specifier, fileURLToPath(referencing.identifier), ["import", "node"], false);
+      const id = `${pathToFileURL(target.file).href}#derive-host`;
+      if (!modules.has(id)) {
+        const loaded = formatOf(target.file) === "json"
+          ? parse(readFileSync(target.file, "utf8"))
+          : await import(pathToFileURL(target.file).href);
+        modules.set(id, synthetic(id, loaded));
+      }
+      return modules.get(id);
     }
     const target = resolveSpecifier(specifier, fileURLToPath(referencing.identifier), ["import", "node"]);
     if (target.builtin) return memo(modules, `node:${target.builtin}`, () => synthetic(`node:${target.builtin}`, stubs(target.builtin)));

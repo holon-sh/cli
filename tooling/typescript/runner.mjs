@@ -1,5 +1,5 @@
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { checkImports, createSandbox, MissingPackage } from "./sandbox.mjs";
 
@@ -12,13 +12,23 @@ Object.defineProperty(Error, "prepareStackTrace", { value: undefined, writable: 
 delete globalThis.fetch;
 delete globalThis.WebSocket;
 process.env.TZ = "UTC";
-const [rootArg, entry, extensions, clients, ...methods] = process.argv.slice(2);
+const argv = process.argv.slice(2);
+let signatures, clientsFile, freshClients = false;
+while (argv[0]?.startsWith("--")) {
+  const flag = argv.shift();
+  if (flag.startsWith("--signatures=")) signatures = readFileSync(flag.slice("--signatures=".length), "utf8");
+  else if (flag.startsWith("--clients-file=")) clientsFile = flag.slice("--clients-file=".length);
+  else if (flag === "--fresh-clients") freshClients = true;
+  else break;
+}
+const [rootArg, entry, extensions, clientsArg, ...methods] = argv;
 const root = resolve(rootArg);
 if (extensions === "--imports") {
   await new Promise(done => process.stdout.write(JSON.stringify(checkImports(root, entry)), done));
   process.exit(0);
 }
-const sandbox = createSandbox(root, join(dirname(realpathSync(process.argv[1])), "vendor", "node_modules"), JSON.parse(clients));
+const parsedClients = JSON.parse(clientsFile ? readFileSync(clientsFile, "utf8") : clientsArg);
+const sandbox = createSandbox(root, join(dirname(realpathSync(process.argv[1])), "vendor", "node_modules"), parsedClients, { signatures, freshClients });
 const cause = (error, fallback) => {
   const captured = sandbox.handlerError(), text = captured !== undefined && sandbox.diagnostic(captured);
   return text ? { error: captured, text } : { error, text: sandbox.diagnostic(error) || fallback };
@@ -60,7 +70,12 @@ try {
   }
 } catch (error) {
   const { error: reported, text } = cause(error, "Contract extraction failed");
-  result = { diagnostic: `${entry}: ${text}`, ...(reported instanceof MissingPackage && { missing: reported.cause }) };
+  const missing = reported instanceof MissingPackage
+    ? reported.cause
+    : reported?.name === "MissingTypeScript"
+      ? "typescript"
+      : undefined;
+  result = { diagnostic: `${entry}: ${text}`, ...(missing && { missing }) };
 }
 if (result.diagnostic) process.stderr.write(`${result.diagnostic}\n${result.missing ? `${result.missing}\n` : ""}`, () => process.exit(result.missing ? 3 : 2));
 else process.stdout.write(JSON.stringify(result), () => process.exit(0));

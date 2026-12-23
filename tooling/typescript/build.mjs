@@ -2,7 +2,7 @@
 // Type checking uses the consumer's installed compiler and standard declarations.
 // The output is byte-for-byte reproducible from package-lock.json.
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild-wasm";
 import { zipSync } from "fflate";
@@ -10,7 +10,7 @@ import { zipSync } from "fflate";
 const root = dirname(fileURLToPath(import.meta.url));
 const destination = join(root, "..", "..", "pkg", "tooling");
 const nodeBanner = 'import { createRequire as _createRequire } from "node:module"; import { fileURLToPath as _fileURLToPath } from "node:url"; import { dirname as _dirname } from "node:path"; const require = _createRequire(import.meta.url); const __filename = _fileURLToPath(import.meta.url); const __dirname = _dirname(__filename);';
-const { metafile, outputFiles } = await build({ entryPoints: [join(root, "runner.mjs")], bundle: true, write: false, metafile: true, format: "esm", legalComments: "inline", absWorkingDir: root, platform: "node", target: "node22", banner: { js: nodeBanner }, outfile: "runner.mjs" });
+const { metafile, outputFiles } = await build({ entryPoints: [join(root, "runner.mjs"), join(root, "derive.mjs")], bundle: true, splitting: true, write: false, metafile: true, format: "esm", legalComments: "inline", absWorkingDir: root, platform: "node", target: "node22", banner: { js: nodeBanner }, outdir: ".", outExtension: { ".js": ".mjs" } });
 
 // Zod and the MCP SDK ship as published ES modules for applications that have not installed them.
 const vendored = ["zod", "@modelcontextprotocol/server", "@modelcontextprotocol/core"].map(name => join(root, "node_modules", name));
@@ -30,7 +30,11 @@ const notices = [...packages].sort().map(directory => {
   }
 });
 
-const files = { "runner.mjs": outputFiles[0].contents, "THIRD-PARTY-NOTICES.txt": Buffer.from(notices.join("\n\n")) };
+const files = {
+  ...Object.fromEntries(outputFiles.map(out => [basename(out.path), out.contents])),
+  "extract.mjs": readFileSync(join(root, "extract.mjs")),
+  "THIRD-PARTY-NOTICES.txt": Buffer.from(notices.join("\n\n")),
+};
 for (const directory of vendored) {
   for (const file of readdirSync(directory, { recursive: true })) {
     if (/(^|\/)(package\.json|[^/]*\.m?js|licen[sc]e[^/]*)$/i.test(file) && !file.startsWith("src/")) files[`vendor/${relative(root, directory)}/${file}`] = readFileSync(join(directory, file));

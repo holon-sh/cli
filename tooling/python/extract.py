@@ -25,27 +25,52 @@ WRITES = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
 
 
 class Clients(importlib.abc.MetaPathFinder, importlib.abc.Loader):
-    def __init__(self, root: Path, clients: dict[str, str]) -> None:
-        self.clients = {
-            ".".join(Path(p).with_suffix("").parts).removesuffix(".__init__"): (
-                str(root / p),
-                src,
-            )
-            for p, src in clients.items()
-        }
+    def __init__(
+        self, root: Path, clients: dict[str, str], *, fresh: bool = False
+    ) -> None:
+        self.fresh = fresh
+        self.clients: dict[str, tuple[str, str, bool]] = {}
+        self.parents: set[str] = set()
+        for p, src in clients.items():
+            parts = Path(p).with_suffix("").parts
+            is_pkg = Path(p).name == "__init__.py"
+            if is_pkg:
+                parts = parts[:-1]
+            mod = ".".join(parts)
+            self.clients[mod] = (str(root / p), src, is_pkg)
+            for i in range(1, len(parts)):
+                self.parents.add(".".join(parts[:i]))
 
     def find_spec(
         self, name: str, path: Sequence[str] | None, target: ModuleType | None = None
     ) -> importlib.machinery.ModuleSpec | None:
         if name in self.clients:
+            if not self.fresh:
+                spec = importlib.machinery.PathFinder.find_spec(name, path, target)
+                if spec is not None and spec.origin is not None:
+                    return None
+            filename, _, is_pkg = self.clients[name]
+            is_package = is_pkg or name in self.parents
+            found = importlib.machinery.ModuleSpec(
+                name, self, origin=filename, is_package=is_package
+            )
+            if is_package:
+                found.submodule_search_locations = (
+                    [] if self.fresh else [str(Path(filename).parent)]
+                )
+            return found
+        if name in self.parents:
             spec = importlib.machinery.PathFinder.find_spec(name, path, target)
-            if spec is None or spec.origin is None:
-                return importlib.machinery.ModuleSpec(name, self)
+            if spec is None:
+                found = importlib.machinery.ModuleSpec(name, self, is_package=True)
+                found.submodule_search_locations = []
+                return found
         return None
 
     def exec_module(self, module: ModuleType) -> None:
-        filename, source = self.clients[module.__name__]
-        exec(compile(source, filename, "exec"), module.__dict__)  # noqa: S102
+        if entry := self.clients.get(module.__name__):
+            filename, source, _ = entry
+            exec(compile(source, filename, "exec"), module.__dict__)  # noqa: S102
 
 
 class FrozenDatetime(datetime.datetime):
@@ -185,7 +210,9 @@ if __name__ == "__main__":
             [sys.executable, "-s", "-P", "-B", *sys.argv],
             {"PYTHONHASHSEED": "0", "HOLON_EXTRACT": "1"},
         )
-    root_arg, entry, extensions_json, clients_json, *methods = sys.argv[1:]
+    root_arg, entry, extensions_json, clients_json, *raw_methods = sys.argv[1:]
+    fresh_clients = "--fresh-clients" in raw_methods
+    methods = [m for m in raw_methods if m != "--fresh-clients"]
     stdout = os.fdopen(os.dup(1), "w")
     os.dup2(2, 1)
     root = Path(root_arg).resolve()
@@ -193,7 +220,7 @@ if __name__ == "__main__":
     path = root / entry
     sys.path[:0] = list(dict.fromkeys([str(root), str(path.parent)]))
     if clients := json.loads(clients_json):
-        sys.meta_path.insert(0, Clients(root, clients))
+        sys.meta_path.insert(0, Clients(root, clients, fresh=fresh_clients))
     loop = Loop()
     try:
         freeze(root)

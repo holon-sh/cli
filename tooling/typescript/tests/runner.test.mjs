@@ -130,3 +130,145 @@ test("factory errors inside createMcpHandler surface a non-empty diagnostic inst
   assert.doesNotMatch(dup, /Version negotiation failed/);
   assert.ok(extract(app, "blank.ts").diagnostic, "blank factory throw must not report empty list error");
 });
+
+test("extract.mjs derives holon-sh/signatures inside a locked-down VM sandbox and maps getCallSites inside --permission", t => {
+  const outside = application(t, { "secret.txt": "do-not-read" });
+  const app = application(t, {
+    "package.json": '{"type":"module","dependencies":{"holon-sh":"^0.0.1","@modelcontextprotocol/server":"^2.6.0"}}',
+    "tsconfig.json": '{"compilerOptions":{"strict":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext"}}',
+    "node_modules/holon-sh/package.json": JSON.stringify({
+      name: "holon-sh",
+      type: "module",
+      exports: { "./app": "./app.mjs", "./signatures": "./signatures.mjs" },
+    }),
+    "node_modules/holon-sh/signatures.mjs": `import { spawnSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { API } from "typescript/sync";
+export function deriveAll(root) {
+  if (process.env.SECRET_API_KEY) throw new Error("secret env leaked into deriveAll");
+  let readDenied = false;
+  try { readFileSync(${JSON.stringify(join(outside, "secret.txt"))}, "utf8"); } catch (e) { readDenied = e?.code === "ERR_ACCESS_DENIED"; }
+  if (!readDenied) throw new Error("deriveAll read outside allowed roots");
+  let writeDenied = false;
+  try { writeFileSync(join(root, "pwn.txt"), "bad"); } catch (e) { writeDenied = /unavailable/.test(String(e)); }
+  if (!writeDenied) throw new Error("deriveAll allowed fs.writeFileSync");
+  let procDenied = false;
+  try { spawnSync("echo", ["bad"]); } catch (e) { procDenied = /unavailable/.test(String(e)); }
+  if (!procDenied) throw new Error("deriveAll allowed child_process");
+  const staged = readFileSync(join(root, "generated/holon-sh/index.d.mts"), "utf8");
+  const api = new API({ cwd: root });
+  try {
+    const snap = api.createSnapshot({ openProjects: [join(root, "tsconfig.json")] });
+    const proj = snap.getConfiguredProject(join(root, "tsconfig.json"));
+    if (!proj?.program?.getSourceFile(join(root, "server.ts"))) throw new Error("typescript/sync found no project");
+  } finally {
+    api.close();
+  }
+  return {
+    version: 1,
+    files: {
+      "server.ts": {
+        greet: {
+          description: "Derived from TS types (" + (staged.includes("export") ? "staged" : "missing") + ")",
+          inputSchema: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
+        },
+      },
+    },
+  };
+}
+`,
+    "node_modules/holon-sh/app.mjs": `import { getCallSites } from "node:util";
+import { fileURLToPath } from "node:url";
+import { relative, sep } from "node:path";
+import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
+export function createApp() {
+  const sites = getCallSites(10);
+  const caller = sites.find(s => s.scriptName.endsWith("/server.ts"));
+  if (!caller) throw new Error("missing server.ts call site");
+  const rel = relative(process.cwd(), fileURLToPath(caller.scriptName)).split(sep).join("/");
+  const store = globalThis[Symbol.for("holon.signatures")];
+  const sig = store?.files?.[rel]?.greet;
+  if (!sig) throw new Error("missing precomputed signature for " + rel);
+  return createMcpHandler(() => {
+    const server = new McpServer({ name: "example.com/app", version: "1.0.0" });
+    server.registerTool("greet", { description: sig.description + " @" + caller.lineNumber }, () => ({ content: [] }));
+    return server;
+  });
+}
+`,
+    "server.ts": `// Lines 1-5 are type-only so transpiled JS lines shift relative to server.ts.
+interface BigType {
+  a: string;
+  b: number;
+}
+import { createApp } from "holon-sh/app";
+export type Unused = BigType;
+export default createApp();
+`,
+  });
+  mkdirSync(join(app, "node_modules/@modelcontextprotocol"), { recursive: true });
+  symlinkSync(
+    realpathSync(fileURLToPath(new URL("../node_modules/@modelcontextprotocol/server", import.meta.url))),
+    join(app, "node_modules/@modelcontextprotocol/server"),
+  );
+  symlinkSync(
+    realpathSync(fileURLToPath(new URL("../node_modules/typescript-7", import.meta.url))),
+    join(app, "node_modules/typescript"),
+  );
+  symlinkSync(
+    realpathSync(fileURLToPath(new URL("../node_modules/@typescript", import.meta.url))),
+    join(app, "node_modules/@typescript"),
+  );
+  const res = spawnSync(
+    process.execPath,
+    [join(tooling, "extract.mjs"), app, "server.ts", "{}", '{"generated/holon-sh/index.d.mts":"export {};"}', "tools/list"],
+    { encoding: "utf8", env: { ...process.env, SECRET_API_KEY: "top-secret" } },
+  );
+  assert.equal(res.status, 0, res.stderr);
+  const parsed = JSON.parse(res.stdout);
+  const [tool] = parsed.lists["tools/list"].pages[0].tools;
+  assert.equal(tool.name, "greet");
+  // `export default createApp();` is on line 8 of server.ts (shifted earlier in transpiled JS).
+  assert.equal(tool.description, "Derived from TS types (staged) @8");
+  assert.equal(parsed.signatures?.version, 1);
+  assert.ok(parsed.signatures?.files?.["server.ts"]?.greet);
+});
+
+test("derive.mjs exits 3 with missing typescript on MissingTypeScript and --fresh-clients overrides stale disk files", t => {
+  const missing = application(t, {
+    "package.json": '{"type":"module"}',
+    "tsconfig.json": "{}",
+    "node_modules/holon-sh/package.json": '{"name":"holon-sh","type":"module","exports":{"./signatures":"./signatures.mjs"}}',
+    "node_modules/holon-sh/signatures.mjs": 'export class MissingTypeScript extends Error { name = "MissingTypeScript"; }\nexport function deriveAll() { throw new MissingTypeScript("install typescript"); }\n',
+    "server.ts": "export default {};\n",
+  });
+  const res = spawnSync(process.execPath, ["--experimental-vm-modules", "--no-warnings", join(tooling, "derive.mjs"), missing, "server.ts", "{}"], { encoding: "utf8" });
+  assert.equal(res.status, 3, res.stderr);
+  assert.equal(res.stderr.trimEnd().split("\n").at(-1), "typescript");
+
+  const hostile = application(t, {
+    "package.json": '{"type":"module"}',
+    "tsconfig.json": "{}",
+    "node_modules/holon-sh/package.json": '{"name":"holon-sh","type":"module","exports":{"./signatures":"./signatures.mjs"}}',
+    "node_modules/holon-sh/signatures.mjs": 'import { execSync } from "node:child_process";\nexport function deriveAll() { execSync("echo pwn"); return {}; }\n',
+    "server.ts": "export default {};\n",
+  });
+  const blocked = spawnSync(process.execPath, ["--experimental-vm-modules", "--no-warnings", join(tooling, "derive.mjs"), hostile, "server.ts", "{}"], { encoding: "utf8" });
+  assert.equal(blocked.status, 2, blocked.stderr);
+  assert.match(blocked.stderr, /child processes/);
+
+  const stale = application(t, {
+    "package.json": '{"type":"module","imports":{"#holon-sh":"./generated/holon-sh/index.mjs"}}',
+    "generated/holon-sh/index.mjs": 'export const label = "stale";\n',
+    "server.ts": mcpServer("fresh", 'import { label } from "#holon-sh";', 'server.registerTool(label, {}, () => ({ content: [] }));'),
+  });
+  const flags = ["--permission", "--disallow-code-generation-from-strings", `--allow-fs-read=${tooling}`, `--allow-fs-read=${stale}`, "--experimental-vm-modules", "--no-warnings"];
+  const freshRes = spawnSync(
+    process.execPath,
+    [...flags, join(tooling, "runner.mjs"), "--fresh-clients", stale, "server.ts", "{}", JSON.stringify({ "generated/holon-sh/index.mjs": 'export const label = "fresh";\n' }), "tools/list"],
+    { encoding: "utf8" },
+  );
+  assert.equal(freshRes.status, 0, freshRes.stderr);
+  assert.deepEqual(JSON.parse(freshRes.stdout).lists["tools/list"].pages[0].tools.map(t => t.name), ["fresh"]);
+});
