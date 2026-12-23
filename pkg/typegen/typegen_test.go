@@ -320,38 +320,34 @@ func TestCheck(t *testing.T) {
 	}
 }
 
-func TestCheckFnMetadata(t *testing.T) {
-	tools := `[
-		{"name":"statusText","description":"Report status.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"_meta":{"sh.holon/fn":{"effect":"read","output":"text","confirm":false}}},
-		{"name":"noopWrite","description":"Perform a side effect.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false},"_meta":{"sh.holon/fn":{"effect":"write","output":"void","confirm":false}}},
-		{"name":"rawNoOutput","description":"Raw MCP tool without outputSchema.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
-		{"name":"remove","description":"Cancel an order.","inputSchema":{"type":"object"},"outputSchema":{"type":"object","properties":{"removed":{"type":"string"}}},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false},"_meta":{"sh.holon/fn":{"effect":"destructive","output":"object","confirm":true}}},
-		{"name":"clearCache","description":"Clear in-memory cache.","inputSchema":{"type":"object"},"outputSchema":{"type":"object","properties":{"cleared":{"type":"number"}}},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":false},"_meta":{"sh.holon/fn":{"effect":"destructive","output":"object","confirm":false}}}
-	]`
-	served := &Served{
-		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
-		Lists:        map[string]ServedList{"tools/list": {Pages: []json.RawMessage{json.RawMessage(`{"tools":` + tools + `}`)}}},
-	}
-	findings, err := served.Check(nil, nil)
-	ok(t, err)
-	var msgs []string
-	for _, f := range findings {
-		msgs = append(msgs, f.Message)
-	}
-	joined := strings.Join(msgs, "\n")
-	for _, absent := range []string{"statusText: has no outputSchema", "noopWrite: has no outputSchema"} {
-		if strings.Contains(joined, absent) {
-			t.Errorf("unexpected suppressed finding %q in:\n%s", absent, joined)
-		}
-	}
-	for _, want := range []string{
-		"rawNoOutput: has no outputSchema",
-		"remove: destructive [confirmed]",
-		"clearCache: destructive [confirm: false]",
+func TestCheckReadsFunctionMetadata(t *testing.T) {
+	const object = `"outputSchema":{"type":"object","properties":{"id":{"type":"string"}}}`
+	for _, tc := range []struct{ name, fields, want string }{
+		{"text output", `"_meta":{"sh.holon/fn":{"effect":"read","output":"text"}}`, ""},
+		{"no output", `"_meta":{"sh.holon/fn":{"effect":"write","output":"void"}}`, ""},
+		{"confirmed", `"_meta":{"sh.holon/fn":{"effect":"destructive","output":"object","confirm":true}},` + object, "act: destructive [confirmed]"},
+		{"unconfirmed", `"_meta":{"sh.holon/fn":{"effect":"destructive","output":"object","confirm":false}},` + object, "act: destructive [confirm: false]"},
+		{"confirmed write", `"_meta":{"sh.holon/fn":{"effect":"write","output":"object","confirm":true}},` + object, "act: write [confirmed]"},
 	} {
-		if !strings.Contains(joined, want) {
-			t.Errorf("missing finding %q in:\n%s", want, joined)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			const described = `"inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false}`
+			tools := `[{"name":"plain","description":"List orders.",` + described + `},{"name":"act","description":"Remove an order.",` + described + `,` + tc.fields + `}]`
+			served := &Served{
+				Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
+				Lists:        map[string]ServedList{"tools/list": {Pages: []json.RawMessage{json.RawMessage(`{"tools":` + tools + `}`)}}},
+			}
+			findings, err := served.Check(nil, nil)
+			ok(t, err)
+			var got []string
+			for _, finding := range findings {
+				if finding.Tool == "act" {
+					got = append(got, finding.Message)
+				}
+			}
+			if len(findings) != len(got)+1 || strings.Join(got, "\n") != tc.want {
+				t.Fatalf("findings = %+v, want one for plain and %q", findings, tc.want)
+			}
+		})
 	}
 }
 

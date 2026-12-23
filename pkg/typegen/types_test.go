@@ -567,58 +567,47 @@ export const newApp = () => createMcpHandler(() => {
 	}
 }
 
-func TestStandaloneCheck(t *testing.T) {
+func TestCheckWithoutGeneratedClients(t *testing.T) {
 	t.Parallel()
-
-	t.Run("standalone TypeScript app checks without generated clients", func(t *testing.T) {
-		t.Parallel()
-		app := typeScriptApp(t)
-		put(t, app, "package.json", `{"type":"module","dependencies":{"@modelcontextprotocol/server":"^2.6.0","holon-sh":"^0.0.1"}}`)
-		put(t, app, "server.ts", `// No "#holon-sh" import needed here; nor from "#holon-sh".
-/* Nor block comment import "#holon-sh" or "./generated/holon-sh/index.mjs" */
-import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
-export const note = 'No "#holon-sh" import needed';
-export function greet(name: string): string { return "Hello, " + name; }
-export default createMcpHandler(() => new McpServer({ name: "example.com/standalone", version: "1.0.0" }));
-`)
-		accepts(t, app)
-
-		put(t, app, "server.ts", `import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
-export const bad: number = "not a number";
-export default createMcpHandler(() => new McpServer({ name: "example.com/standalone", version: "1.0.0" }));
-`)
-		if _, err := check(t, app); err == nil {
-			t.Fatal("standalone Check accepted TypeScript type error")
-		}
-
-		put(t, app, "server.ts", `import { apps } from "#holon-sh";
+	for _, tc := range []struct {
+		name                          string
+		app                           func(*testing.T) string
+		file, mentions, wrong, usages string
+	}{
+		{"TypeScript", typeScriptApp, "server.ts", `// from "#holon-sh"
+/* from "./generated/holon-sh/index.mjs" */
+export const note = 'from "#holon-sh"';
+`, `export const wrong: number = "";`, `import { apps } from "#holon-sh";
 export const used = apps;
-`)
-		if _, err := check(t, app); err == nil || !strings.Contains(err.Error(), "has no generated clients") {
-			t.Fatalf("Check with #holon-sh import = %v, want missing generated clients error", err)
-		}
-
-		put(t, app, "server.ts", `export const ok: number = 1;`)
-		put(t, app, "server.json", `{"name":"example.com/standalone","version":"1.0.0","description":"Standalone","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"orders":{}}}}}}`)
-		if _, err := check(t, app); err == nil || !strings.Contains(err.Error(), "has no generated clients") {
-			t.Fatalf("Check with server.json requires = %v, want missing generated clients error", err)
-		}
-	})
-
-	t.Run("standalone Python app checks without generated clients", func(t *testing.T) {
-		t.Parallel()
-		app := pythonApp(t)
-		put(t, app, "server.py", "# from holon.apps import apps\n\"\"\"\nfrom holon.apps import apps\n\"\"\"\ndef greet(name: str) -> str:\n    return f'Hello, {name}'\n")
-		accepts(t, app)
-
-		put(t, app, "server.py", "bad: int = 'wrong'\n")
-		if _, err := check(t, app); err == nil {
-			t.Fatal("standalone Python Check accepted mypy error")
-		}
-
-		put(t, app, "server.py", "from holon.apps import apps\n_ = apps\n")
-		if _, err := check(t, app); err == nil || !strings.Contains(err.Error(), "has no generated clients") {
-			t.Fatalf("Python Check with holon.apps import = %v, want missing generated clients error", err)
-		}
-	})
+`},
+		{"Python", pythonApp, "server.py", `# from holon.apps import apps
+"""
+from holon.apps import apps
+"""
+`, `wrong: int = ""`, `from holon.apps import apps
+_ = apps
+`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := tc.app(t)
+			put(t, app, tc.file, tc.mentions)
+			accepts(t, app)
+			put(t, app, tc.file, tc.wrong)
+			if _, err := check(t, app); err == nil {
+				t.Fatal("accepted a type error")
+			}
+			needsClients := func() {
+				t.Helper()
+				if _, err := check(t, app); err == nil || !strings.Contains(err.Error(), "has no generated clients") {
+					t.Fatalf("check = %v, want missing generated clients", err)
+				}
+			}
+			put(t, app, tc.file, tc.usages)
+			needsClients()
+			put(t, app, tc.file, tc.mentions)
+			put(t, app, "server.json", `{"name":"example.com/checkout","version":"1.0.0","description":"Checkout","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"orders":{}}}}}}`)
+			needsClients()
+		})
+	}
 }
