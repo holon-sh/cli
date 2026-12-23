@@ -95,7 +95,10 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		file = ProjectFile(dir)
 	}
 	if file == "" {
-		file, name, paths := enclosingProject(dir)
+		file, name, paths, err := enclosingProject(dir)
+		if err != nil {
+			return nil, "", err
+		}
 		c, err := consumer(name, dir, paths, servers, resolve, requireRuntime, allowInstalled)
 		return []typegen.Consumer{c}, file, err
 	}
@@ -194,13 +197,16 @@ func isDir(path, dir string) bool {
 	return err == nil && resolved == dir
 }
 
-func enclosingProject(dir string) (file, name string, paths map[string]typegen.Path) {
+func enclosingProject(dir string) (string, string, map[string]typegen.Path, error) {
 	working, _ := clientDir(".")
 	for _, from := range []string{filepath.Dir(dir), working} {
 		for root := from; root != ""; root = filepath.Dir(root) {
-			var project manifest.Spec
-			file := ProjectFile(root)
-			if data, err := os.ReadFile(file); err == nil && yaml.Unmarshal(data, &project) == nil {
+			if file := ProjectFile(root); file != "" {
+				var project manifest.Spec
+				data, err := os.ReadFile(file)
+				if err := cmp.Or(err, yaml.Unmarshal(data, &project)); err != nil {
+					return "", "", nil, fmt.Errorf("read manifest %s: %w", file, err)
+				}
 				name, paths := "", map[string]typegen.Path{}
 				for _, app := range project.Apps {
 					path, err := clientDir(filepath.Join(root, app.Path))
@@ -213,7 +219,7 @@ func enclosingProject(dir string) (file, name string, paths map[string]typegen.P
 					paths[app.Name] = typegen.Path{Dir: path}
 				}
 				if name != "" {
-					return file, name, paths
+					return file, name, paths, nil
 				}
 			}
 			if root == filepath.Dir(root) {
@@ -221,7 +227,7 @@ func enclosingProject(dir string) (file, name string, paths map[string]typegen.P
 			}
 		}
 	}
-	return "", "", nil
+	return "", "", nil, nil
 }
 
 func isContractOnlyDir(p string) bool {

@@ -142,6 +142,10 @@ func TestAppInsideAProjectUsesItsSiblings(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(view, "generated", "holon-sh", "tools", "orders", "index.mjs")); err != nil {
 		t.Fatalf("orders client not generated from the sibling app: %v", err)
 	}
+	testfiles.Write(t, root, map[string]string{"holon.yaml": "apps: ["})
+	if _, err := runCLI(t, true, "types", "generate"); !strings.Contains(err.Error(), filepath.Join(root, "holon.yaml")) {
+		t.Fatalf("generation inside a project with a broken manifest = %v", err)
+	}
 }
 
 func TestContractOfAPathSource(t *testing.T) {
