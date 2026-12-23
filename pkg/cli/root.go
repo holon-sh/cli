@@ -203,12 +203,9 @@ func enclosingProject(dir string) (file, name string, paths map[string]typegen.P
 			if data, err := os.ReadFile(file); err == nil && yaml.Unmarshal(data, &project) == nil {
 				name, paths := "", map[string]typegen.Path{}
 				for _, app := range project.Apps {
-					if app.Path == "" || filepath.IsAbs(app.Path) {
+					path, err := clientDir(filepath.Join(root, app.Path))
+					if err != nil || app.Path == "" || filepath.IsAbs(app.Path) {
 						continue
-					}
-					path := filepath.Join(root, app.Path)
-					if resolved, err := clientDir(path); err == nil {
-						path = resolved
 					}
 					if path == dir {
 						name = app.Name
