@@ -5,7 +5,6 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSy
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-// Runs in the application's directory, from which Node resolves its packages.
 const derive = `
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
@@ -121,20 +120,16 @@ const readRoots = givenRoots.length ? [...givenRoots, toolingDir, root] : collec
 const resolvedClientsFile = clientsFile && realpathSync(resolve(clientsFile));
 if (resolvedClientsFile) readRoots.push(dirname(resolvedClientsFile));
 
-const node = (args, options) => {
-  const run = spawnSync(process.execPath, args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, ...options });
-  if (run.stderr) process.stderr.write(run.stderr);
-  if (run.status === 0) return run.stdout;
-  process.exitCode = run.status ?? 2;
-};
+const node = (args, options) => spawnSync(process.execPath, args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, ...options });
 const removeStaged = stageMissingClients(root, parsedClients);
-let signatures;
+let derived;
 try {
-  signatures = node(["--input-type=module", "--no-warnings", "-e", derive, entry], { cwd: root });
+  derived = node(["--input-type=module", "--no-warnings", "-e", derive, entry], { cwd: root });
 } finally {
   removeStaged();
 }
-const output = signatures === undefined ? undefined : node([
+const signatures = derived.status === 0 ? derived.stdout : "";
+const run = node([
   perm, "--disallow-code-generation-from-strings",
   ...outermostRoots(readRoots.filter(existsSync)).map(r => `--allow-fs-read=${r}`),
   "--experimental-vm-modules", "--no-warnings",
@@ -142,4 +137,7 @@ const output = signatures === undefined ? undefined : node([
   ...(resolvedClientsFile ? [`--clients-file=${resolvedClientsFile}`] : []),
   root, entry, extensions, resolvedClientsFile ? "{}" : clientsArg, ...methods,
 ], { env: { TZ: "UTC" }, input: signatures });
-if (output !== undefined) process.stdout.write(signatures ? JSON.stringify({ ...JSON.parse(output), signatures: JSON.parse(signatures) }) : output);
+const { status, stderr } = run.status !== 0 && derived.status !== 0 ? derived : run;
+process.stderr.write(stderr ?? "");
+process.exitCode = status ?? 2;
+if (status === 0) process.stdout.write(signatures ? JSON.stringify({ ...JSON.parse(run.stdout), signatures: JSON.parse(signatures) }) : run.stdout);
