@@ -31,8 +31,36 @@ var (
 
 func ReleaseTag(buildDigest digest.Digest) string { return ReleasePrefix + buildDigest.Encoded() }
 
+func validate(r protocol.BuildRecord) error {
+	remote := r.Runtime.Remote
+	if r.SchemaVersion != 1 || !protocol.ValidAppName(r.AppName) || len(r.Runtime.Env) > 64 || remote == nil && !protocol.ValidPort(int(r.Runtime.Port)) {
+		return errors.New("unsupported or invalid app build metadata")
+	}
+	if len(r.Runtime.Bindings) > 64 || !protocol.ValidAppNames(r.Runtime.Bindings) || slices.Contains(r.Runtime.Bindings, r.AppName) {
+		return errors.New("app build bindings must contain at most 64 unique, valid app names without self-reference")
+	}
+	for name, input := range r.Runtime.Env {
+		if !protocol.ValidEnvName(name) {
+			return fmt.Errorf("invalid input %q", name)
+		}
+		if err := input.Validate(); err != nil {
+			return err
+		}
+	}
+	if !protocol.ValidArgs(r.Runtime.Env, r.Runtime.Args) || !protocol.ValidEnvTemplates(r.Runtime.Env, r.Runtime.EnvTemplates) {
+		return errors.New("app build args and environment templates must name declared inputs")
+	}
+	if remote == nil {
+		return nil
+	}
+	if r.Runtime.Binding || r.Runtime.Port != 0 || r.Runtime.Args != nil || r.Runtime.EnvTemplates != nil {
+		return errors.New("a remote app build cannot be a binding or declare port, args or environment templates")
+	}
+	return remote.Validate(r.Runtime.Env)
+}
+
 func Publish(ctx context.Context, repository oras.Target, image ocispec.Descriptor, record protocol.BuildRecord, host protocol.Host) (ocispec.Descriptor, error) {
-	if err := record.Validate(); err != nil {
+	if err := validate(record); err != nil {
 		return ocispec.Descriptor{}, err
 	}
 	data, _ := json.Marshal(record)
@@ -98,7 +126,7 @@ func Read(ctx context.Context, source content.Fetcher, descriptor ocispec.Descri
 	if err != nil {
 		return protocol.BuildRecord{}, ocispec.Descriptor{}, err
 	}
-	if err := record.Validate(); err != nil {
+	if err := validate(record); err != nil {
 		return protocol.BuildRecord{}, ocispec.Descriptor{}, fmt.Errorf("%w: %w", ErrIncompatible, err)
 	}
 	return record, image, nil
