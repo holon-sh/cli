@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -30,9 +31,15 @@ func typeScriptApp(t *testing.T) string {
 	need(t, "typescript")
 	app := t.TempDir()
 	put(t, app, "package.json", `{"type":"module","dependencies":{"holon-sh":"^0.0.1"}}`)
-	put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","allowImportingTsExtensions":true}}`)
+	put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","types":["node"],"allowImportingTsExtensions":true}}`)
 	put(t, app, ".gitignore", "node_modules\n")
-	ok(t, os.Symlink(must(filepath.Abs("../../tooling/typescript/node_modules"))(t), filepath.Join(app, "node_modules")))
+	modules, installed := must(filepath.Abs("../../tooling/typescript/node_modules"))(t), filepath.Join(app, "node_modules")
+	ok(t, os.Mkdir(installed, 0o755))
+	for _, entry := range must(os.ReadDir(modules))(t) {
+		if name := entry.Name(); name != "typescript" {
+			ok(t, os.Symlink(filepath.Join(modules, name), filepath.Join(installed, strings.TrimSuffix(name, "-7"))))
+		}
+	}
 	return app
 }
 
@@ -58,26 +65,12 @@ func ordersServer(t *testing.T) string {
 	server := mcp.NewServer(&mcp.Implementation{Name: "example.com/orders", Version: "1.0.0"}, &mcp.ServerOptions{Capabilities: caps})
 	id := json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}`)
 	caller := json.RawMessage(`{"type":"object","properties":{"caller":{"type":"string"}},"required":["caller"]}`)
-	exclusive := json.RawMessage(`{
-		"type": "object",
-		"$defs": {
-			"Summary": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"], "additionalProperties": false},
-			"Detailed": {"type": "object", "properties": {"id": {"type": "string"}, "detail": {"type": "string"}}, "required": ["id", "detail"], "additionalProperties": false}
-		},
-		"properties": {
-			"order": {"$ref": "#/$defs/Summary"},
-			"status": {"oneOf": [{"$ref": "#/$defs/Summary"}, {"$ref": "#/$defs/Detailed"}]}
-		},
-		"required": ["order", "status"]
-	}`)
 	server.AddTool(&mcp.Tool{Name: "get_order", InputSchema: id, OutputSchema: caller}, func(_ context.Context, r *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return &mcp.CallToolResult{StructuredContent: map[string]string{"caller": r.ClientInfo().Name + "@" + r.ClientInfo().Version}}, nil
 	})
-	server.AddTool(&mcp.Tool{Name: "order_state", InputSchema: id, OutputSchema: exclusive}, func(_ context.Context, r *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		return &mcp.CallToolResult{StructuredContent: map[string]any{
-			"order":  map[string]string{"id": "1", "tracking": "pending"},
-			"status": map[string]string{"id": "1", "detail": "shipped"},
-		}}, nil
+	closed := json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}`)
+	server.AddTool(&mcp.Tool{Name: "order_state", InputSchema: id, OutputSchema: closed}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{StructuredContent: map[string]string{"id": "1", "tracking": "pending"}}, nil
 	})
 	server.AddResource(&mcp.Resource{URI: "orders://summary", Name: "summary", Meta: mcp.Meta{"sh.holon/outputSchema": caller}}, func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: "orders://summary", MIMEType: "application/json", Text: `{"caller":"anyone"}`}}}, nil
@@ -153,7 +146,7 @@ func runs(t *testing.T, app, orders, want string, command ...string) {
 func TestTypeScriptClients(t *testing.T) {
 	t.Parallel()
 	app, orders := typeScriptApp(t), ordersServer(t)
-	put(t, app, "package.json", `{"name":"shop","version":"1.0.0","type":"module","dependencies":{"holon-sh":"^0.0.1","holon-ui":"^0.0.1"}}`)
+	put(t, app, "package.json", `{"name":"shop","version":"1.0.0","type":"module","dependencies":{"@modelcontextprotocol/server":"^2.3.1","holon-sh":"^0.0.1","holon-ui":"^0.0.1"}}`)
 	put(t, app, "server.ts", `import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { apps, createApps, ToolCallError } from "./generated/holon-sh/index.mjs";
@@ -165,8 +158,7 @@ export default server;
 	put(t, app, "main.ts", `import { apps, createApps, type Inputs, type InputTypes, type Outputs, type OutputTypes, type Resources } from "#holon-sh";
 const input: Inputs["orders"]["get_order"] = { id: "1" };
 const { caller }: Outputs["orders"]["get_order"] = await apps.orders.tools.get_order(input);
-const state = await apps.orders.tools.order_state(input);
-if (state.order.id !== "1" || !("detail" in state.status) || state.status.detail !== "shipped") throw new Error("unexpected order_state");
+if ((await apps.orders.tools.order_state(input)).id !== "1") throw new Error("unexpected order_state");
 const read: Resources["orders"]["orders://summary"] = await apps.orders.resources["orders://summary"].read();
 const bound = createApps({ orders: { endpoint: process.env.ORDERS_MCP_URL!, scoped: true } });
 const paid = async () => { for await (const { data } of await apps.orders.ext.events.subscribe("order.paid", { id: "1" })) return data.caller; };
@@ -190,6 +182,37 @@ await page.close();
 		generateShop(t, app, "shop", "", orders)
 	}
 	accepts(t, app)
+	savedPkg, savedServer := read(t, app, "package.json"), read(t, app, "server.ts")
+	noSdkPkg := strings.ReplaceAll(savedPkg, `"@modelcontextprotocol/server"`, `"other-pkg"`)
+	put(t, app, "package.json", noSdkPkg)
+	put(t, app, "handler.ts", savedServer)
+	put(t, app, "server.ts", `export { default } from "./handler.ts";`+"\n")
+	if _, err := check(t, app); err == nil {
+		t.Fatal("Check accepted undeclared @modelcontextprotocol/server imported via local module")
+	}
+	ok(t, os.Remove(filepath.Join(app, "handler.ts")))
+	put(t, app, "server.ts", "const sdk = \"@modelcontextprotocol/server\";\nexport const load = () => import(sdk);\n")
+	if _, err := check(t, app); err == nil {
+		t.Fatal("Check accepted undeclared @modelcontextprotocol/server imported via string constant")
+	}
+	put(t, app, "package.json", strings.Replace(noSdkPkg, `"#holon-sh":`, `"#backend": {"require": "./local.cjs", "import": "@modelcontextprotocol/server"}, "#holon-sh":`, 1))
+	put(t, app, "local.cjs", "module.exports = { ok: true };\n")
+	put(t, app, "adapter.cjs", "module.exports = require(\"#backend\");\n")
+	put(t, app, "server.ts", "// @modelcontextprotocol/server\nimport type { McpServer } from \"@modelcontextprotocol/server\";\nimport adapter from \"./adapter.cjs\";\nexport type S = McpServer;\nexport default adapter;\n")
+	accepts(t, app)
+	ok(t, os.Remove(filepath.Join(app, "local.cjs")))
+	ok(t, os.Remove(filepath.Join(app, "adapter.cjs")))
+	put(t, app, "package.json", savedPkg)
+	put(t, app, "server.ts", savedServer)
+	put(t, app, "lib/tsconfig.json", `{"compilerOptions":{"composite":true,"declaration":true,"outDir":"dist","rootDir":".","strict":false,"module":"NodeNext","moduleResolution":"NodeNext"},"include":["index.ts"]}`)
+	put(t, app, "lib/index.ts", `export function tag(v) { return String(v); }`)
+	put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","types":["node"],"allowImportingTsExtensions":true,"rootDir":"."},"include":["server.ts","main.ts","page.ts"],"references":[{"path":"./lib"}]}`)
+	put(t, app, "hooks/pre-deploy.ts", `import { apps } from "#holon-sh"; import { tag } from "../lib/index.js"; export async function run() { await apps.orders.tools.get_order({ id: tag(1) }); }`)
+	accepts(t, app)
+	rejectsEachLine(t, app, "hooks/pre-deploy.ts", "import { apps } from \"#holon-sh\";\n", `export const bad = () => apps.orders.tools.get_order({ order: "1" });`)
+	ok(t, os.RemoveAll(filepath.Join(app, "hooks")))
+	ok(t, os.RemoveAll(filepath.Join(app, "lib")))
+	put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","types":["node"],"allowImportingTsExtensions":true}}`)
 	runs(t, app, orders, "example.com/shop@1.2.0 anyone example.com/shop@1.2.0 shop function", "node", "main.ts")
 	runs(t, app, orders, "example.com/shop@1.2.0 example.com/shop@1.2.0", "node", "page.ts")
 	rejectsEachLine(t, app, "wrong.ts", "import { apps, createApps, type Inputs, type Resources } from \"#holon-sh\";\nimport { connect, createApps as bind } from \"#holon-ui\";\nconst page = await connect();\n",
@@ -201,6 +224,53 @@ await page.close();
 		`export const input: Inputs["orders"]["get_order"] = { order: "1" };`, `export const read: Resources["orders"]["orders://summary"] = { total: 1 };`,
 		`page.tools.get_order({ order: "1" });`, `bind({ billing: { endpoint: "" } });`,
 	)
+	t.Run("hooks outside the project", func(t *testing.T) {
+		app := t.TempDir()
+		ok(t, os.MkdirAll(filepath.Join(app, "node_modules"), 0o755))
+		ok(t, os.Symlink(must(filepath.Abs("../../tooling/typescript/node_modules/typescript-7"))(t), filepath.Join(app, "node_modules", "typescript")))
+		put(t, app, "package.json", `{"type":"module","imports":{"#util":"./dist/util.js"}}`)
+		put(t, app, "src/util.ts", `export const local = (n: number): string => String(n);`)
+		put(t, app, "src/deep/out.ts", `import { shared } from "../../hooks/shared.js"; export const out: number = shared;`)
+		put(t, app, "lib/index.ts", `export function tag(v) { return String(v); }`)
+		put(t, app, "lib/tsconfig.json", `{"compilerOptions":{"composite":true,"outDir":"dist","strict":false,"module":"NodeNext"}}`)
+		put(t, app, "sub/tsconfig.json", `{"compilerOptions":{"module":"NodeNext","noEmit":true},"files":["index.ts"]}`)
+		put(t, app, "sub/index.ts", `export const sub = 1;`)
+		put(t, app, "bad/tsconfig.json", `{"compilerOptions":{"composite":true,"module":"NodeNext"}}`)
+		put(t, app, "bad/index.ts", `export const count: number = "1";`)
+		put(t, app, "globals/tsconfig.json", `{"compilerOptions":{"noLib":true,"types":[]},"files":["index.ts"]}`)
+		put(t, app, "globals/index.ts", `export const count = 1;`)
+		put(t, app, "hooks/shared.ts", `export const shared = 1;`)
+		put(t, app, "hooks/pre-deploy.ts", `import { local } from "#util"; import { tag } from "../lib/index.js"; import { shared } from "./shared.js"; export const label: string = local(shared) + tag(1);`)
+		put(t, app, "hooks/post-deploy.cts", `import { local } from "#util"; export const label: string = local(1);`)
+		put(t, app, "hooks/wrong.ts", "import { tag } from \"../lib/index.js\";\nexport const é: string = \"é\", label: number = tag(1);")
+		const wrong, outside = "hooks/wrong.ts(2,31): error TS2322: ", "error TS6059: "
+		for _, tc := range []struct{ project, hook, want string }{
+			{`"include":["src/*.ts"],"references":[{"path":"./lib"}]`, "hooks/pre-deploy.ts", ""},
+			{`"include":["src/*.ts"],"references":[{"path":"./lib"}]`, "hooks/post-deploy.cts", ""},
+			{`"include":["src/*.ts"],"references":[{"path":"./lib"}]`, "hooks/wrong.ts", wrong},
+			{`"files":[],"references":[{"path":"./lib"},{"path":"./sub"}]`, "hooks/pre-deploy.ts", ""},
+			{`"files":[],"references":[{"path":"./lib"},{"path":"./sub"}]`, "hooks/wrong.ts", wrong},
+			{`"include":["src/*.ts"],"references":[{"path":"./lib"},{"path":"./bad"}]`, "hooks/pre-deploy.ts", "bad/index.ts(1,14): error TS2322: "},
+			{`"include":["src/*.ts","hooks/shared.ts"],"references":[{"path":"./lib"}]`, "hooks/shared.ts", outside},
+			{`"include":["src/*.ts","hooks/shared.ts"],"references":[{"path":"./lib"}]`, "hooks/pre-deploy.ts", outside},
+			{`"files":["src/deep/out.ts"],"references":[{"path":"./lib"}]`, "hooks/pre-deploy.ts", "src/deep/out.ts(1,24): " + outside},
+			{`"files":[],"references":[{"path":"./lib"},{"path":"./globals"}]`, "hooks/shared.ts", "error TS2318: "},
+			{`"include":["src/*.ts"],"references":[{"path":"./lib"}],`, "hooks/pre-deploy.ts", ""},
+			{`"include":["src/*.ts"],"references":[{"path":"./lib"}]]`, "hooks/pre-deploy.ts", "tsconfig.json(1,"},
+		} {
+			put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"incremental":true,"module":"NodeNext","rootDir":"src","outDir":"dist"},`+tc.project+`}`)
+			cmd := exec.CommandContext(t.Context(), "node", CheckArgs(CheckSpec{Language: "typescript", Extra: []string{tc.hook}, HasConfig: true})...)
+			cmd.Dir = app
+			if out, err := cmd.CombinedOutput(); !strings.HasPrefix(string(out), tc.want) || (err == nil) != (tc.want == "") || tc.want == wrong && strings.Count(string(out), "error TS") != 1 {
+				t.Errorf("%s under %s = %v\n%s", tc.hook, tc.project, err, out)
+			}
+		}
+		for _, pattern := range []string{"dist", "*/dist", "*.tsbuildinfo"} {
+			if left := must(filepath.Glob(filepath.Join(app, pattern)))(t); left != nil {
+				t.Errorf("the check left %v", left)
+			}
+		}
+	})
 }
 
 func TestPythonClients(t *testing.T) {
@@ -217,9 +287,6 @@ async def get_order(id: str) -> str:
 	put(t, app, "main.py", `import asyncio, os
 from holon.apps import Apps, Inputs, InputTypes, Outputs, OutputTypes, apps, create_apps
 TYPES = (InputTypes.orders, OutputTypes.orders, Inputs.pet_shop.getPet, apps.class_.Tools.lookup)
-async def paid() -> None:
-    async for occurrence in apps.orders.ext.events.subscribe(apps.orders.Events.order_paid)(id="1"):
-        print(occurrence.data["caller"])
 async def ask(orders: Apps.orders) -> Outputs.orders.get_order:
     return await orders.tools.get_order(id="1")
 async def main() -> None:
@@ -232,14 +299,16 @@ asyncio.run(main())
 	for range 2 {
 		generateShop(t, app, "till", "shop", orders, Source{Alias: "class", Server: must(NewDocument(ordersMetadata()))(t)})
 	}
+	if _, err := os.Stat(filepath.Join(app, "holon", "apps", "orders_events")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected Python events package: %v", err)
+	}
 	put(t, app, "mypy.py", "raise RuntimeError('local mypy executed')\n")
 	accepts(t, app)
 	ok(t, os.Remove(filepath.Join(app, "mypy.py")))
 	runs(t, app, orders, "example.com/shop@1.2.0 example.com/shop@1.2.0 {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}}", filepath.Join(app, ".venv", "bin", "python"), "main.py")
 	rejectsEachLine(t, app, "wrong.py", "from holon.apps import Apps, Inputs, apps, create_apps\nasync def wrong() -> None:\n",
 		`    await apps.orders.tools.get_order(order="1")`, `    (await apps.orders.tools.get_order(id="1"))["total"]`,
-		`    apps.orders.ext.events.subscribe(apps.orders.Events.order_paid)(order="1")`, `    (await apps.pet_shop.tools.getPet(id="1"))["nmae"]`,
-		`    apps.pet_shop.ext.events.subscribe(apps.orders.Events.order_paid)`, `    pets: Apps.pet_shop = apps.orders`,
+		`    (await apps.pet_shop.tools.getPet(id="1"))["nmae"]`, `    pets: Apps.pet_shop = apps.orders`,
 		`    apps.shop.tools`, `    apps.shop.prepare(apps.shop.Tools.get_order, order="1")`,
 		`    apps.shop.prepare(apps.orders.Tools.get_order, id="1")`, `    order: Inputs.orders.get_order = {"order": "1"}`,
 	)
@@ -257,24 +326,21 @@ func TestGoClients(t *testing.T) {
 	put(t, app, "server.go", "package main\n\nconst protocol = \"mcp\"\n")
 	put(t, app, "main.go", `package main
 import (
-	"context"; "fmt"
+	"context"; "encoding/json"; "fmt"
 	holon "github.com/holon-sh/sdk-go"
 	"example.com/shop/holon/orders"; "example.com/shop/holon/petshop"
 )
 func main() {
-	session, err := holon.Connect(context.Background(), "orders")
-	if err != nil {
-		panic(err)
-	}
-	defer session.Close()
-	order, err := orders.Client{Caller: session}.GetOrder(context.Background(), orders.GetOrderInput{Id: "1"})
-	fmt.Println(order.Caller != "", err, len(petshop.Tools))
+	dep := &holon.Dependency{Name: "orders", Tools: orders.Tools}
+	order, err := orders.Client{Caller: dep}.GetOrder(context.Background(), orders.GetOrderInput{Id: "1"})
+	call, _ := json.Marshal(dep.Prepare(orders.Client.GetOrder, orders.GetOrderInput{Id: "1"}))
+	fmt.Println(order.Caller != "", err, string(call), len(petshop.Tools))
 }
 `)
 	for range 2 {
 		generateShop(t, app, "shop", "", orders)
 	}
-	runs(t, app, orders, `true <nil> 1`, "go", "run", ".")
+	runs(t, app, orders, `true <nil> {"app":"orders","name":"get_order","arguments":{"id":"1"}} 1`, "go", "run", ".")
 	t.Run("page without server contract", func(t *testing.T) {
 		ui := typeScriptApp(t)
 		put(t, ui, "package.json", `{"type":"module","dependencies":{"holon-ui":"^0.0.1"}}`)

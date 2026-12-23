@@ -24,6 +24,12 @@ const (
 
 func run(t *testing.T, wantErr bool, args ...string) string {
 	t.Helper()
+	output, _ := runCLI(t, wantErr, args...)
+	return output
+}
+
+func runCLI(t *testing.T, wantErr bool, args ...string) (string, error) {
+	t.Helper()
 	var output bytes.Buffer
 	command := NewCommand("test", func(context.Context, string) (string, error) { return "signed-in", nil })
 	command.SetArgs(args)
@@ -34,7 +40,7 @@ func run(t *testing.T, wantErr bool, args ...string) string {
 	if (err != nil) != wantErr {
 		t.Fatalf("%v = %v, want error=%t", args, err, wantErr)
 	}
-	return output.String()
+	return output.String(), err
 }
 
 func TestProjectRunsForEachApp(t *testing.T) {
@@ -58,13 +64,62 @@ func TestProjectRunsForEachApp(t *testing.T) {
 	if output := run(t, false, "types", "check"); output != "" {
 		t.Errorf("types check printed %q", output)
 	}
-	if output := run(t, false, "check"); !strings.Contains(output, "orders: ") {
-		t.Errorf("check printed %q, want findings for orders", output)
+	if output := run(t, false, "check"); !strings.Contains(output, "example.com/orders") || !strings.Contains(output, "provider") {
+		t.Errorf("check printed %q, want mismatch between example.com/orders and provider", output)
 	}
 	run(t, true, "types", "generate")
 	release()
 	run(t, false, "types", "generate")
 	run(t, true, "types", "generate", "-s", "x")
+}
+
+func TestSourceFlagWithProjectFile(t *testing.T) {
+	nodeModules, err := filepath.Abs("../../tooling/typescript/node_modules")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	testfiles.Write(t, root, map[string]string{
+		"orders/server.py":   pythonServer,
+		"orders/server.json": ordersDescriptor,
+		"shop/holon.yaml":    "apps:\n- {name: shop, path: \".\"}\n",
+		"shop/package.json":  `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
+		"shop/server.py":     pythonServer,
+		"shop/server.json":   `{"name":"example.com/shop","version":"1.0.0","description":"Shop"}`,
+		"shop/.gitignore":    "node_modules\n",
+	})
+	shop := filepath.Join(root, "shop")
+	if err := os.Symlink(nodeModules, filepath.Join(shop, "node_modules")); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(shop)
+	run(t, false, "types", "generate", "-s", "../orders")
+	if _, err := os.Stat(filepath.Join(shop, "generated", "holon-sh", "tools", "orders", "index.mjs")); err != nil {
+		t.Fatalf("orders client not generated: %v", err)
+	}
+	docsImage := "ghcr.io/example/docs@sha256:" + strings.Repeat("a", 64)
+	testfiles.Write(t, shop, map[string]string{
+		"holon.yaml": "apps:\n- {name: shop, path: \".\"}\n- {name: docs, image: " + docsImage + "}\n",
+	})
+	run(t, false, "types", "generate", "-s", "../orders")
+
+	for _, tc := range []struct {
+		name, dir, manifest string
+	}{
+		{"multi-app with dot", shop, "apps:\n- {name: shop, path: \".\"}\n- {name: orders, path: ../orders}\n"},
+		{"app in subdirectory", root, "apps:\n- {name: shop, path: shop}\n"},
+		{"no path apps", shop, "apps:\n- {name: docs, image: " + docsImage + "}\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testfiles.Write(t, tc.dir, map[string]string{"holon.yaml": tc.manifest})
+			if _, err := runCLI(t, true, "types", "generate", "-s", "../orders", tc.dir); !strings.Contains(err.Error(), "-s names one app's dependencies") {
+				t.Fatalf("err = %v, want -s rejection", err)
+			}
+		})
+	}
 }
 
 func TestContractOfAPathSource(t *testing.T) {
@@ -86,6 +141,34 @@ func TestContractOfAPathSource(t *testing.T) {
 		t.Fatalf("committed contract = %s, %v", data, err)
 	}
 	run(t, true, "types", "generate", "--contract", dir, "-s", dir)
+
+	nodeModules, err := filepath.Abs("../../tooling/typescript/node_modules")
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	shop := filepath.Join(parent, "shop")
+	testfiles.Write(t, shop, map[string]string{
+		"package.json":                             `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
+		"server.py":                                pythonServer,
+		"server.json":                              `{"name":"example.com/shop","version":"1.0.0","description":"Shop"}`,
+		".gitignore":                               "node_modules\n",
+		"contracts/orders/" + typegen.ContractFile: output,
+	})
+	if err := os.Symlink(nodeModules, filepath.Join(shop, "node_modules")); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(shop)
+	run(t, false, "types", "generate", "-s", "orders=./contracts/orders")
+	if _, err := os.Stat(filepath.Join(shop, "generated", "holon-sh", "tools", "orders", "index.mjs")); err != nil {
+		t.Fatalf("vendored contract dir did not generate orders client: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(shop, "generated", "holon-sh", "tools", "shop", "index.d.mts")); err != nil {
+		t.Fatalf("vendored contract dir overwrote own server: %v", err)
+	}
 }
 
 func ordersServer(t *testing.T) *httptest.Server {
@@ -173,5 +256,283 @@ func TestAddAppRejectsMultipleDocuments(t *testing.T) {
 	}
 	if _, err := addApp(file, "second", "./second"); err == nil {
 		t.Fatal("addApp succeeded on a multi-document manifest, want error")
+	}
+}
+
+func TestBindings(t *testing.T) {
+	bindingDesc := `{"name":"example.com/db","version":"1.0.0","description":"DB","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"binding":true}}}}`
+	validBinding := "from mcp.server import MCPServer\nserver = MCPServer('db')\n@server.tool()\ndef bind(app: str, session: str) -> dict[str, object]:\n    return {}\n@server.tool()\ndef unbind(app: str, session: str) -> None:\n    pass\n"
+	invalidBinding := "from mcp.server import MCPServer\nserver = MCPServer('db')\n@server.tool()\ndef bind(app: str, session: str) -> dict[str, object]:\n    return {}\n"
+	consumerDesc := func(holon string) string {
+		return `{"name":"example.com/consumer","version":"1.0.0","description":"Consumer","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{` + holon + `}}}}`
+	}
+
+	standalone := t.TempDir()
+	testfiles.Write(t, standalone, map[string]string{"server.json": bindingDesc, "server.py": validBinding})
+	run(t, false, "check", standalone)
+	testfiles.Write(t, standalone, map[string]string{"server.py": invalidBinding})
+	run(t, true, "check", standalone)
+
+	nodeModules, err := filepath.Abs("../../tooling/typescript/node_modules")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(root)
+	testfiles.Write(t, root, map[string]string{
+		"holon.yaml":                  "apps:\n- {name: db, path: db}\n- {name: orders, path: orders}\n- {name: binapp, path: binapp}\n- {name: consumer, path: consumer}\n",
+		"db/server.json":              bindingDesc,
+		"db/server.py":                validBinding,
+		"orders/server.json":          ordersDescriptor,
+		"orders/server.py":            pythonServer,
+		"binapp/server":               "compiled-binary",
+		"consumer/server.json":        consumerDesc(`"requires":{"orders":{}},"bindings":["db","external-db"]`),
+		"consumer/server/server.json": consumerDesc(`"requires":{"orders":{}}`),
+		"consumer/server.py":          pythonServer,
+		"consumer/.gitignore":         "node_modules\n",
+		"consumer/package.json":       `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
+		"consumer/tsconfig.json":      `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":true,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext"}}`,
+	})
+	if err := os.Symlink(nodeModules, filepath.Join(root, "consumer", "node_modules")); err != nil {
+		t.Fatal(err)
+	}
+	run(t, false, "types", "generate")
+	if _, err := os.Stat(filepath.Join(root, "consumer", "generated", "holon-sh", "tools", "orders", "index.mjs")); err != nil {
+		t.Fatalf("orders client not generated: %v", err)
+	}
+	for _, excluded := range []string{"db", "external-db"} {
+		if _, err := os.Stat(filepath.Join(root, "consumer", "generated", "holon-sh", "tools", excluded)); !os.IsNotExist(err) {
+			t.Fatalf("binding %s generated a peer client: %v", excluded, err)
+		}
+	}
+	run(t, false, "check")
+
+	for _, tc := range []struct {
+		name, contains string
+		files          map[string]string
+		remove         []string
+	}{
+		{"binding in requires", "is a binding", map[string]string{"consumer/server.json": consumerDesc(`"requires":{"db":{}}`)}, nil},
+		{"non-binding in bindings", "is not a binding", map[string]string{"consumer/server.json": consumerDesc(`"bindings":["orders"]`)}, nil},
+		{"binding with mount", "browser mount", map[string]string{"holon.yaml": "apps:\n- {name: db, path: db, mount: /db}\n- {name: orders, path: orders}\n- {name: consumer, path: consumer}\n", "consumer/server.json": consumerDesc(`"bindings":["db"]`)}, nil},
+		{"nested binding missing server", "bind and unbind", map[string]string{"holon.yaml": "apps:\n- {name: db, path: db}\n- {name: orders, path: orders}\n", "db/server/server.json": bindingDesc}, []string{"db/server.json", "db/server.py"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, p := range tc.remove {
+				if err := os.Remove(filepath.Join(root, p)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			testfiles.Write(t, root, tc.files)
+			for _, args := range [][]string{{"check"}, {"types", "check"}, {"types", "generate"}} {
+				if _, err := runCLI(t, true, args...); !strings.Contains(err.Error(), tc.contains) {
+					t.Fatalf("%v err = %v, want %q", args, err, tc.contains)
+				}
+			}
+		})
+	}
+}
+
+func TestCheckRejectsMissingMcpServerPackage(t *testing.T) {
+	nodeModules, err := filepath.Abs("../../tooling/typescript/node_modules")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sdkServer := "import { createMcpHandler, McpServer } from \"@modelcontextprotocol/server\";\nexport default createMcpHandler(() => new McpServer({ name: \"example.com/orders\", version: \"1.0.0\" }));\n"
+	dir := t.TempDir()
+	testfiles.Write(t, dir, map[string]string{
+		".gitignore":   "node_modules\n",
+		"package.json": `{"type":"module"}`,
+		"server.json":  ordersDescriptor,
+		"server.ts":    sdkServer,
+	})
+	run(t, true, "check", dir)
+	if err := os.Symlink(nodeModules, filepath.Join(dir, "node_modules")); err != nil {
+		t.Fatal(err)
+	}
+	run(t, true, "check", dir)
+	testfiles.Write(t, dir, map[string]string{
+		"package.json": `{"type":"module","dependencies":{"@modelcontextprotocol/server":"^2.3.1"}}`,
+	})
+	run(t, false, "check", dir)
+	for _, name := range []string{"server.json", "server.ts"} {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	testfiles.Write(t, dir, map[string]string{
+		"server/server.json": ordersDescriptor,
+		"server/server.ts":   sdkServer,
+	})
+	run(t, false, "check", dir)
+
+	ws := t.TempDir()
+	testfiles.Write(t, ws, map[string]string{
+		"package.json":                          `{"private":true,"workspaces":["packages/*"],"dependencies":{"@modelcontextprotocol/server":"^2.3.1"}}`,
+		"packages/mcp-handler/package.json":     `{"type":"module","exports":{".":"./index.ts"}}`,
+		"packages/mcp-handler/index.ts":         "export { default } from \"./sub/handler.ts\";\n",
+		"packages/mcp-handler/sub/package.json": `{"type":"module"}`,
+		"packages/mcp-handler/sub/handler.ts":   sdkServer,
+		"packages/api/.gitignore":               "node_modules\n",
+		"packages/api/package.json":             `{"type":"module","scripts":{"start":"node server.ts"}}`,
+		"packages/api/server.json":              ordersDescriptor,
+		"packages/api/server.ts":                sdkServer,
+	})
+	if err := os.Symlink(nodeModules, filepath.Join(ws, "node_modules")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "packages", "api", "node_modules", "@acme"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(ws, "packages", "mcp-handler"), filepath.Join(ws, "packages", "api", "node_modules", "@acme", "mcp-handler")); err != nil {
+		t.Fatal(err)
+	}
+	apiDir := filepath.Join(ws, "packages", "api")
+	run(t, true, "check", apiDir)
+	testfiles.Write(t, ws, map[string]string{
+		"packages/api/package.json": `{"type":"module","dependencies":{"@acme/mcp-handler":"*"}}`,
+		"packages/api/server.ts":    "export { default } from \"@acme/mcp-handler\";\n",
+	})
+	run(t, true, "check", apiDir)
+	testfiles.Write(t, ws, map[string]string{
+		"packages/api/server.ts": "export { default } from \"../mcp-handler/sub/handler.ts\";\n",
+	})
+	run(t, true, "check", apiDir)
+	testfiles.Write(t, ws, map[string]string{
+		"packages/mcp-handler/package.json": `{"type":"module","exports":{".":"./index.ts"},"dependencies":{"@modelcontextprotocol/server":"^2.3.1"}}`,
+	})
+	run(t, false, "check", apiDir)
+	testfiles.Write(t, ws, map[string]string{
+		"packages/api/server.ts": "export { default } from \"@acme/mcp-handler\";\n",
+	})
+	run(t, false, "check", apiDir)
+}
+
+func TestCheckValidatesManifest(t *testing.T) {
+	validDigest := "ghcr.io/example/orders@sha256:" + strings.Repeat("a", 64)
+	for _, tc := range []struct {
+		name, file, manifest, wantErr string
+		flagFile                      bool
+	}{
+		{"obsolete app access field", "holon.yaml", "apps:\n- name: orders\n  path: orders\n  access: public\n", "unknown object member", false},
+		{"obsolete root field", "holon.yml", "access: public\napps:\n- name: orders\n  path: orders\n", "unknown object member", false},
+		{"unpinned image", "holon.yaml", "apps:\n- name: orders\n  image: ghcr.io/example/orders:latest\n", "sha256 digest", false},
+		{"descriptor without image", "holon.yaml", "apps:\n- name: orders\n  path: orders\n  descriptor: orders/server.json\n", ".descriptor requires image", false},
+		{"both path and image", "holon.yaml", "apps:\n- name: orders\n  path: orders\n  image: " + validDigest + "\n", "exactly one of path or image", false},
+		{"invalid origin", "holon.yaml", "origin: http://bad/path\napps:\n- name: orders\n  path: orders\n", "origin", false},
+		{"duplicate app names", "holon.yaml", "apps:\n- name: orders\n  path: orders\n- name: orders\n  path: orders\n", "duplicates", false},
+		{"invalid mount", "holon.yaml", "apps:\n- name: orders\n  path: orders\n  mount: bad\n", "mount", false},
+		{"custom -f invalid manifest", "custom.yaml", "apps:\n- name: orders\n  path: orders\n  access: public\n", "unknown object member", true},
+		{"custom -f valid path manifest", "custom.yaml", "apps:\n- name: orders\n  path: orders\n", "", true},
+		{"valid image-only manifest", "holon.yaml", "apps:\n- name: orders\n  image: " + validDigest + "\n  descriptor: orders/server.json\n", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			testfiles.Write(t, root, map[string]string{
+				tc.file:              tc.manifest,
+				"orders/server.py":   pythonServer,
+				"orders/server.json": ordersDescriptor,
+			})
+			args := []string{"check", root}
+			if tc.flagFile {
+				args = []string{"check", "-f", filepath.Join(root, tc.file)}
+			}
+			_, err := runCLI(t, tc.wantErr != "", args...)
+			if tc.wantErr != "" && !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("check err = %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+	root := t.TempDir()
+	testfiles.Write(t, root, map[string]string{
+		"holon.yaml":       "apps:\n- name: orders\n  image: " + validDigest + "\n  descriptor: bad-transport.json\n",
+		"bad-transport.json": `{"name":"example.com/orders","version":"1.0.0","description":"Orders","packages":[{"registryType":"oci","transport":{"type":"streamable-http","url":"http://localhost:3000/"}}]}`,
+		"target.json":      ordersDescriptor,
+		"real.yaml":        "apps:\n- name: orders\n  image: " + validDigest + "\n  descriptor: target.json\n",
+	})
+	if _, err := runCLI(t, true, "check", root); !strings.Contains(err.Error(), "/mcp") {
+		t.Fatalf("invalid OCI transport err = %v", err)
+	}
+	if err := os.Symlink(filepath.Join(root, "target.json"), filepath.Join(root, "link.json")); err != nil {
+		t.Fatal(err)
+	}
+	testfiles.Write(t, root, map[string]string{
+		"holon.yaml": "apps:\n- name: orders\n  image: " + validDigest + "\n  descriptor: link.json\n",
+	})
+	if _, err := runCLI(t, true, "check", root); !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("symlink descriptor err = %v", err)
+	}
+	if err := os.Symlink(filepath.Join(root, "real.yaml"), filepath.Join(root, "link.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runCLI(t, true, "check", "-f", filepath.Join(root, "link.yaml")); !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("symlink manifest err = %v", err)
+	}
+	if _, err := runCLI(t, true, "check", "-f", filepath.Join(root, "real.yaml"), root); !strings.Contains(err.Error(), "cannot be combined") {
+		t.Fatalf("check -f with DIR err = %v", err)
+	}
+	nested := t.TempDir()
+	testfiles.Write(t, nested, map[string]string{
+		"holon.yaml":                "apps:\n- name: orders\n  path: orders\n",
+		"orders/server/server.py":   pythonServer,
+		"orders/server/server.json": `{"name":"example.com/orders","version":"1.0.0","description":"Orders","packages":[{"registryType":"npm","identifier":"orders","transport":{"type":"stdio"}}]}`,
+	})
+	run(t, false, "check", nested)
+}
+
+func TestInitGoScaffoldsDockerfileAndImageInstructions(t *testing.T) {
+	nodeModules, err := filepath.Abs("../../tooling/typescript/node_modules")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	for name, script := range map[string]string{
+		"go": `#!/bin/sh
+if [ "$1" = "get" ]; then
+  printf '\nrequire github.com/holon-sh/sdk-go v0.0.1\n' >> go.mod
+fi
+`,
+		"npm": `#!/bin/sh
+if [ "$1" = "install" ]; then
+  ln -s "` + nodeModules + `" node_modules
+fi
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	standalone := t.TempDir()
+	t.Chdir(standalone)
+	out := run(t, false, "init", "orders", "--lang", "go", "--name", "io.github.acme/orders")
+	for _, want := range []string{"cd orders", "docker build -t <registry>/orders .", "docker push <registry>/orders", "image: <registry>/orders@sha256:<digest>", "descriptor: server.json"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("standalone init output missing %q:\n%s", want, out)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(standalone, "orders", "Dockerfile")); err != nil {
+		t.Fatalf("missing Dockerfile: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(standalone, "orders", "holon.yaml")); !os.IsNotExist(err) {
+		t.Fatalf("Go init unexpectedly wrote holon.yaml: %v", err)
+	}
+
+	workspace := t.TempDir()
+	initialManifest := "apps:\n  - name: existing\n    path: existing\n"
+	testfiles.Write(t, workspace, map[string]string{"holon.yaml": initialManifest})
+	t.Chdir(workspace)
+	out = run(t, false, "init", "orders", "--lang", "go", "--name", "io.github.acme/orders")
+	for _, want := range []string{"docker build -t <registry>/orders orders", "descriptor: orders/server.json", "holon dev orders"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("workspace init output missing %q:\n%s", want, out)
+		}
+	}
+	if got := testfiles.Read(t, workspace, "holon.yaml"); got != initialManifest {
+		t.Fatalf("Go init modified workspace holon.yaml:\n%s", got)
 	}
 }

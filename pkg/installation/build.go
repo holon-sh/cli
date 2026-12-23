@@ -21,11 +21,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
-	"github.com/swaggest/jsonschema-go"
-	"github.com/swaggest/refl"
-	"go.yaml.in/yaml/v4"
 	"golang.org/x/sync/errgroup"
 	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/content"
@@ -36,11 +34,11 @@ import (
 	"oras.land/oras-go/v2/registry/remote/retry"
 
 	"github.com/holon-sh/cli/internal/clientutil"
+	"github.com/holon-sh/cli/internal/manifest"
 	"github.com/holon-sh/cli/pkg/appartifact"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/cli/pkg/recipe"
-	"github.com/holon-sh/cli/pkg/scaffold"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/hookartifact"
@@ -68,8 +66,8 @@ var (
 )
 
 type manifestSpec struct {
-	Origin  string        `description:"Installation this project runs on, such as acme.holon.tools. --origin and HOLON_ORIGIN override it." json:"origin,omitempty"`
-	Apps    []manifestApp `description:"Applications in this project." json:"apps,omitempty"`
+	Origin  string
+	Apps    []manifestApp
 	file    string
 	sources []manifestApp
 }
@@ -83,17 +81,11 @@ type resolvedApp struct {
 }
 
 type manifestApp struct {
-	Mount      string `description:"Browser path; defaults to /APP. Use / for the origin root." json:"mount,omitempty"`
-	Name       string `description:"Unique app DNS label." json:"name,omitempty" required:"true"`
-	Image      string `description:"SHA-256-pinned OCI image." json:"image,omitempty"`
-	Descriptor string `description:"Image apps only: relative path of the image's server.json, which declares its inputs, egress and the apps it requires." json:"descriptor,omitempty"`
-	Path       string `description:"Relative source directory." json:"path,omitempty"`
-	registry   *protocol.RegistryRef
-	remote     string
-	resolved   resolvedApp
+	manifest.App
+	registry *protocol.RegistryRef
+	remote   string
+	resolved resolvedApp
 }
-
-func (manifestApp) Description() string { return "Declare exactly one source: path or image." }
 
 func poll(ctx context.Context, interval time.Duration, fn func(context.Context) (bool, error)) error {
 	for {
@@ -109,61 +101,15 @@ func poll(ctx context.Context, interval time.Duration, fn func(context.Context) 
 }
 
 func parseManifest(data []byte, file string) (manifestSpec, error) {
-	sourceName := scaffold.Relative(file)
-	var raw any
-	var doc []byte
-	p := manifestSpec{file: file}
-	err := yaml.Unmarshal(data, &raw)
-	if err == nil {
-		doc, err = json.Marshal(raw)
-	}
-	if err == nil {
-		err = protocol.DecodeJSONNonNull(doc, &p)
-	}
+	parsed, err := manifest.Parse(data, file)
 	if err != nil {
-		return manifestSpec{}, fmt.Errorf("%s: %w", sourceName, err)
+		return manifestSpec{}, err
 	}
-	var errs []string
-	if _, err := canonicalOrigin(p.Origin); p.Origin != "" && err != nil {
-		errs = append(errs, sourceName+": "+err.Error())
+	apps := make([]manifestApp, len(parsed.Apps))
+	for i, a := range parsed.Apps {
+		apps[i] = manifestApp{App: a}
 	}
-	if len(p.Apps) == 0 {
-		errs = append(errs, sourceName+": apps must contain at least one entry")
-	}
-	names := map[string]bool{}
-	for i := range p.Apps {
-		label, a := fmt.Sprintf("%s: apps.%d", sourceName, i), &p.Apps[i]
-		for _, check := range []struct {
-			bad bool
-			msg string
-		}{
-			{a.Descriptor != "" && a.Image == "", ".descriptor requires image"},
-			{(a.Path == "") == (a.Image == ""), ": declare exactly one of path or image"},
-			{a.Image != "" && !protocol.IsValidDigestImage(a.Image), ".image must use an explicit registry and sha256 digest"},
-			{!protocol.ValidAppName(a.Name), ".name must be a non-reserved DNS label of at most 49 characters"},
-			{a.Name != "" && names[a.Name], fmt.Sprintf(".name duplicates '%s'", a.Name)},
-		} {
-			if check.bad {
-				errs = append(errs, label+check.msg)
-			}
-		}
-		names[a.Name] = true
-		for _, f := range []struct {
-			v   *string
-			msg string
-		}{{&a.Path, "path must be a relative directory"}, {&a.Descriptor, "descriptor must be a relative path"}} {
-			if filepath.IsAbs(*f.v) {
-				errs = append(errs, label+"."+f.msg)
-			} else if *f.v != "" {
-				*f.v = filepath.Join(filepath.Dir(file), *f.v)
-			}
-		}
-	}
-	if len(errs) > 0 {
-		slices.Sort(errs)
-		return manifestSpec{}, errors.New(strings.Join(errs, "\n"))
-	}
-	return p, nil
+	return manifestSpec{Origin: parsed.Origin, Apps: apps, file: file}, nil
 }
 
 func (p *manifestSpec) selectApps(args []string) ([]string, error) {
@@ -184,7 +130,7 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 		if _, exists := lookup[source.Alias]; exists {
 			return nil, fmt.Errorf("app %s is declared twice", source.Alias)
 		}
-		app := manifestApp{Name: source.Alias}
+		app := manifestApp{App: manifest.App{Name: source.Alias}}
 		switch server := source.Server.(type) {
 		case typegen.Path:
 			app.Path = server.Dir
@@ -241,7 +187,7 @@ func (lookup manifestAppLookup) app(name string) (manifestApp, error) {
 	if _, statErr := os.Stat(filepath.Join(p, "server.json")); err != nil || statErr != nil {
 		return manifestApp{}, fmt.Errorf("unknown app %q", name)
 	}
-	return manifestApp{Name: name, Path: p}, nil
+	return manifestApp{App: manifest.App{Name: name, Path: p}}, nil
 }
 
 func resolveManifest(ctx context.Context, options buildOptions, manifest manifestSpec, deployed []protocol.App, apps ...string) (manifestSpec, error) {
@@ -308,6 +254,9 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 			d.Declare(&app.resolved.BuildRuntime)
 			app.resolved.WellKnown = d.WellKnown
 		}
+		if app.resolved.Binding {
+			app.resolved.Access = &protocol.AppAccess{Server: &protocol.AccessRule{Callers: []string{}}}
+		}
 		if app.resolved.Remote != nil {
 			err = app.resolved.Remote.Validate(nil)
 		} else {
@@ -342,28 +291,61 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 		if err != nil {
 			return manifestSpec{}, fmt.Errorf("%s: %w", name, err)
 		}
-		resolved.Apps, done[name], apps = append(resolved.Apps, app), true, append(apps, app.resolved.Requires...)
+		resolved.Apps, done[name], apps = append(resolved.Apps, app), true, slices.Concat(apps, app.resolved.Requires, app.resolved.Bindings)
 	}
 	slices.SortFunc(resolved.Apps, func(a, b manifestApp) int { return strings.Compare(a.Name, b.Name) })
 	declared := declarations(resolved.Apps)
 	if err := cmp.Or(protocol.ValidateAppMounts(declared), protocol.AccessPolicy(declared, identity)); err != nil {
 		return manifestSpec{}, err
 	}
-	for _, name := range installedApps(resolved.Apps) {
-		declared = append(declared, protocol.App{Name: name})
-	}
+	declared = append(declared, externalApps(resolved.Apps, deployed, options.host == protocol.AdminHost)...)
 	if problems := protocol.Dependencies(declared); len(problems) != 0 {
 		return manifestSpec{}, errors.New(strings.Join(problems, "; "))
 	}
 	for i := range resolved.Apps {
 		if app := &resolved.Apps[i]; app.resolved.Image != "" {
 			var err error
-			if app.resolved.Image, app.resolved.expects, err = imageExpectations(ctx, app.resolved.Image, options); err != nil {
+			if app.resolved.Image, app.resolved.expects, err = imageExpectations(ctx, app.resolved.Image, app.resolved.Binding, options); err != nil {
 				return manifestSpec{}, err
 			}
 		}
 	}
 	return resolved, nil
+}
+
+func externalApps(apps []manifestApp, deployed []protocol.App, production bool) []protocol.App {
+	seen := make(map[string]bool, len(apps))
+	for _, app := range apps {
+		seen[app.Name] = true
+	}
+	byDeployed := make(map[string]protocol.App, len(deployed))
+	for _, app := range deployed {
+		byDeployed[app.Name] = app
+	}
+	var external []protocol.App
+	add := func(name string, binding bool) {
+		if seen[name] {
+			return
+		}
+		seen[name] = true
+		if existing, ok := byDeployed[name]; ok {
+			external = append(external, protocol.App{Name: existing.Name, Binding: existing.Binding})
+			return
+		}
+		if binding && production {
+			return
+		}
+		external = append(external, protocol.App{Name: name, Binding: binding})
+	}
+	for _, app := range apps {
+		for _, name := range app.resolved.Requires {
+			add(name, false)
+		}
+		for _, name := range app.resolved.Bindings {
+			add(name, true)
+		}
+	}
+	return external
 }
 
 func installedApps(apps []manifestApp) (names []string) {
@@ -390,22 +372,7 @@ func declarations(apps []manifestApp) []protocol.App {
 }
 
 func readRegularFile(p, label string, limit int64) ([]byte, error) {
-	info, err := os.Lstat(p)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", label, err)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s must be a regular file, not a symlink or directory: %s", label, p)
-	}
-	if limit <= 0 {
-		return os.ReadFile(p)
-	}
-	file, err := os.Open(p)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	return clientutil.ReadLimited(file, limit)
+	return clientutil.ReadRegularFile(p, label, limit)
 }
 
 func readServerDescriptor(p string) (*mcpregistry.Descriptor, error) {
@@ -416,61 +383,97 @@ func readServerDescriptor(p string) (*mcpregistry.Descriptor, error) {
 	return mcpregistry.ParseLocalDescriptor(data)
 }
 
-func marshalJSONSchema(v any, id, title, desc string, setup func(*jsonschema.Reflector), opts ...func(*jsonschema.ReflectContext)) ([]byte, error) {
-	reflector := jsonschema.Reflector{DefaultOptions: []func(*jsonschema.ReflectContext){
-		jsonschema.InterceptProp(func(p jsonschema.InterceptPropParams) error {
-			if p.Processed && p.PropertySchema.Items != nil {
-				return refl.PopulateFieldsFromTags(p.PropertySchema.Items.SchemaOrBool.TypeObject, p.Field.Tag, func(o *refl.FieldsFromTagsOptions) { o.TagPrefix = "items." })
-			}
-			return nil
-		}),
-		jsonschema.InterceptSchema(func(p jsonschema.InterceptSchemaParams) (bool, error) {
-			if t := refl.DeepIndirect(p.Value.Type()); p.Processed && t.Kind() == reflect.Struct && (t.Name() != "" || len(p.Schema.Properties) == 0) {
-				p.Schema.AdditionalProperties = &jsonschema.SchemaOrBool{TypeBoolean: new(false)}
-			}
-			return false, nil
-		}),
-	}}
-	if setup != nil {
-		setup(&reflector)
-	}
-	reflected, err := reflector.Reflect(v, opts...)
-	if err != nil {
-		return nil, err
-	}
-	reflected.WithID(id).WithSchema("https://json-schema.org/draft/2020-12/schema").WithTitle(title).WithDescription(desc)
-	return json.MarshalIndent(reflected, "", "  ")
+func marshalJSONSchema(s *jsonschema.Schema, id, title, desc string) ([]byte, error) {
+	s.ID, s.Schema, s.Title, s.Description = id, "https://json-schema.org/draft/2020-12/schema", title, desc
+	return json.MarshalIndent(s, "", "  ")
 }
 
 func ProjectJSONSchema() ([]byte, error) {
-	return marshalJSONSchema(manifestSpec{}, "https://holon.sh/schema/v1/project.schema.json", "Holon project manifest",
-		"Field reference for holon.yaml. Declare at least one app. The CLI validates source choices, app names, paths, and references.", nil,
-		jsonschema.InterceptNullability(func(p jsonschema.InterceptNullabilityParams) { p.Schema.RemoveType(jsonschema.Null) }))
+	s, err := jsonschema.For[manifest.Spec](nil)
+	if err != nil {
+		return nil, err
+	}
+	apps := s.Properties["apps"]
+	apps.Type, apps.Types = "array", nil
+	apps.Items.Description = "Declare exactly one source: path or image."
+	return marshalJSONSchema(s, "https://holon.sh/schema/v1/project.schema.json", "Holon project manifest",
+		"Field reference for holon.yaml. Declare at least one app. The CLI validates source choices, app names, paths, and references.")
 }
 
 func ServerJSONSchema() ([]byte, error) {
-	type Delegation struct {
-		MayAct bool `description:"Whether the required app may act for this server: a call it makes as this server counts as this server's own, for a person who lets this server act for them." json:"mayAct,omitempty"`
+	type (
+		delegation struct {
+			MayAct bool `json:"mayAct,omitempty" jsonschema:"Whether the required app may act for this server: a call it makes as this server counts as this server's own, for a person who lets this server act for them."`
+		}
+		registryRequirement struct {
+			Name     string `json:"name" jsonschema:"MCP Registry server identity in namespace/name form."`
+			Version  string `json:"version" jsonschema:"Exact server version; ranges and latest are unsupported."`
+			Registry string `json:"registry,omitempty" jsonschema:"Registry URL; defaults to https://registry.modelcontextprotocol.io."`
+			delegation
+		}
+		endpointRequirement struct {
+			URL string `json:"url" jsonschema:"URL of a running MCP server."`
+			delegation
+		}
+		egressDestination struct {
+			Host  string  `json:"host" jsonschema:"Exact DNS hostname or public IP address; {NAME} stands for a non-secret input."`
+			Ports []int32 `json:"ports" jsonschema:"Nonempty list of TCP ports from 1 to 65535."`
+		}
+		document struct {
+			Meta struct {
+				Publisher struct {
+					Holon mcpregistry.HolonMetadata `json:"sh.holon,omitempty"`
+				} `json:"io.modelcontextprotocol.registry/publisher-provided,omitempty"`
+			} `json:"_meta,omitempty"`
+		}
+	)
+	var firstErr error
+	infer := func(t reflect.Type, opts *jsonschema.ForOptions) *jsonschema.Schema {
+		if firstErr != nil {
+			return nil
+		}
+		s, err := jsonschema.ForType(t, opts)
+		firstErr = err
+		return s
 	}
-	type registryRequirement struct {
-		protocol.RegistryRef
-		Delegation
+	del := infer(reflect.TypeFor[delegation](), nil)
+	reg := infer(reflect.TypeFor[registryRequirement](), nil)
+	ep := infer(reflect.TypeFor[endpointRequirement](), nil)
+	dest := infer(reflect.TypeFor[egressDestination](), nil)
+	if firstErr != nil {
+		return nil, firstErr
 	}
-	type endpointRequirement struct {
-		URL string `description:"URL of a running MCP server." format:"uri" json:"url" required:"true"`
-		Delegation
+	ep.Properties["url"].Format = "uri"
+	ports := dest.Properties["ports"]
+	ports.Type, ports.Types, ports.MinItems = "array", nil, new(1)
+	ports.Items.Minimum, ports.Items.Maximum = new(1.0), new(65535.0)
+	s, err := jsonschema.For[document](&jsonschema.ForOptions{TypeSchemas: map[reflect.Type]*jsonschema.Schema{
+		reflect.TypeFor[mcpregistry.Requirement](): {OneOf: []*jsonschema.Schema{del, reg, ep}},
+		reflect.TypeFor[protocol.Reach]():          {Type: "string", Enum: []any{protocol.ReachPerson}},
+		reflect.TypeFor[protocol.Egress]():         {Type: "array", Items: dest},
+	}})
+	if err != nil {
+		return nil, err
 	}
-	return marshalJSONSchema(struct {
-		Meta struct {
-			Publisher struct {
-				Holon mcpregistry.HolonMetadata `json:"sh.holon,omitempty"`
-			} `json:"io.modelcontextprotocol.registry/publisher-provided,omitempty"`
-		} `json:"_meta,omitempty"`
-	}{}, "https://holon.sh/schema/v1/server.schema.json", "Holon server metadata",
-		"Holon publisher metadata in server.json. Standard descriptor fields are defined by the MCP Registry specification.",
-		func(r *jsonschema.Reflector) {
-			r.AddTypeMapping(mcpregistry.Requirement{}, jsonschema.OneOf(Delegation{}, registryRequirement{}, endpointRequirement{}))
-		})
+	meta := s.Properties["_meta"]
+	pub := meta.Properties[mcpregistry.PublisherMetadata]
+	s.AdditionalProperties, meta.AdditionalProperties, pub.AdditionalProperties = nil, nil, nil
+	holon := pub.Properties["sh.holon"]
+	holon.Properties["requires"].Type, holon.Properties["requires"].Types = "", []string{"object", "null"}
+	for _, item := range []struct {
+		field            string
+		maxItems, maxLen int
+		pattern          string
+	}{
+		{"bindings", 64, 49, "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"},
+		{"wellKnown", 16, 128, "^[a-z0-9]([-._a-z0-9]*[a-z0-9])?$"},
+	} {
+		p := holon.Properties[item.field]
+		p.Type, p.Types, p.MaxItems, p.UniqueItems = "array", nil, new(item.maxItems), true
+		p.Items.MaxLength, p.Items.Pattern = new(item.maxLen), item.pattern
+	}
+	return marshalJSONSchema(s, "https://holon.sh/schema/v1/server.schema.json", "Holon server metadata",
+		"Holon publisher metadata in server.json. Standard descriptor fields are defined by the MCP Registry specification.")
 }
 
 type buildOptions struct {
@@ -494,7 +497,9 @@ func snapshotApp(app manifestApp, snapDir string) (root, fp, entry string, err e
 	}
 	root = filepath.Join(snapDir, "sources", app.Name)
 	if fp, err = snapshotSource(app, root); err == nil {
-		entry, err = sourceAppEntry(app, root)
+		if _, err = hookartifact.Discover(os.DirFS(root)); err == nil {
+			entry, err = sourceAppEntry(app, root)
+		}
 	}
 	return root, fp, entry, err
 }
@@ -629,7 +634,7 @@ func prepareContracts(ctx context.Context, apps []manifestApp, deployed []protoc
 			answer, ok = dev.served[app.Name]
 		}
 		if ok {
-			findings, err := answer.Check(app.resolved.Access.Tools)
+			findings, err := answer.Check(app.resolved.descriptor, app.resolved.Access.Tools)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", app.Name, err)
 			}
@@ -733,6 +738,18 @@ func prepareContracts(ctx context.Context, apps []manifestApp, deployed []protoc
 			metadata[name] = doc.Metadata
 		}
 	}
+	for _, app := range apps {
+		if !app.resolved.Binding {
+			continue
+		}
+		if meta := metadata[app.Name]; meta != nil && meta.Schema != nil {
+			if err := typegen.ValidateBinding(meta.Schema); err != nil {
+				return nil, fmt.Errorf("%s: %w", app.Name, err)
+			}
+		} else if bs != nil && app.Path != "" {
+			return nil, fmt.Errorf("%s: %w", app.Name, typegen.ValidateBinding(nil))
+		}
+	}
 	if isDev {
 		if err := prepared.Write(io.Discard); err != nil {
 			return nil, err
@@ -818,7 +835,7 @@ func (b *buildSession) start(ctx context.Context, apps []*manifestApp, dependenc
 		})
 	}
 	for _, app := range dependencies {
-		app.Requires, app.MayAct = nil, nil
+		app.Requires, app.MayAct, app.Bindings = nil, nil, nil
 		request.Apps = append(request.Apps, app)
 	}
 	created := b.options.output.measure("build session", "create")
@@ -856,13 +873,21 @@ func (b *buildSession) extract(ctx context.Context, language, toolingDir string,
 	if err := os.CopyFS(filepath.Join(holon, ".holon", "tooling"), os.DirFS(filepath.Join(toolingDir, language))); err != nil {
 		return err
 	}
-	command := slices.Concat([]string{contractRunners[language].program}, typegen.RunnerCommand(language, path.Join(".holon", "tooling")), []string{"."}, args[1:])
+	command := slices.Concat([]string{contractRunners[language].program}, typegen.RunnerCommand(language, path.Join(".holon", "tooling"), "."), []string{"."}, args[1:])
 	reply, err := b.build(ctx, src.app.Name, []string{holon, src.root}, runtimecontract.Plan{Install: runtimecontract.Install{Commands: src.recipe.Deploy.Install}}, runtimecontract.Build{Run: command})
 	if err != nil {
 		return err
 	}
 	if reply.Ran.ExitCode != 0 {
 		return &typegen.RunnerError{Status: reply.Ran.ExitCode, Stderr: reply.Ran.Stderr}
+	}
+	if language == "typescript" {
+		var served typegen.Served
+		if json.Unmarshal([]byte(reply.Ran.Stdout), &served) == nil {
+			if err := served.CheckNodePackages(src.app.Name); err != nil {
+				return err
+			}
+		}
 	}
 	_, err = io.WriteString(stdout, reply.Ran.Stdout)
 	return err
@@ -895,7 +920,8 @@ func (b *buildSession) buildSource(ctx context.Context, src *sourceBuild, prepar
 	build := runtimecontract.Build{Freeze: &src.recipe.Deploy.Freeze}
 	if checked, language, ok := prepared.CheckEntry(app.Name); ok {
 		build.Run = slices.Concat(contractRunners[language].check, typegen.CheckArgs(typegen.CheckSpec{
-			Language: language, Entry: checked, HasConfig: typegen.IsFile(filepath.Join(src.root, "tsconfig.json")), DevNull: "/dev/null",
+			Language: language, Entry: checked, Extra: typegen.HookFiles(src.root, language),
+			HasConfig: typegen.IsFile(filepath.Join(src.root, "tsconfig.json")), DevNull: "/dev/null",
 		}))
 	}
 	built := b.options.output.measure(app.Name, "build")
@@ -1158,7 +1184,7 @@ func pushTypeMetadata(ctx context.Context, repository *remote.Repository, metada
 	return descriptor, own.Digest, err
 }
 
-func imageExpectations(ctx context.Context, image string, options buildOptions) (string, map[string]*typegen.Metadata, error) {
+func imageExpectations(ctx context.Context, image string, binding bool, options buildOptions) (string, map[string]*typegen.Metadata, error) {
 	repository, err := typegen.ImageRepository(image, options.Env, cmp.Or(options.HTTPClient, retry.DefaultClient))
 	var descriptor ocispec.Descriptor
 	if err == nil {
@@ -1173,6 +1199,11 @@ func imageExpectations(ctx context.Context, image string, options buildOptions) 
 	own, err := typegen.ReadDocument(ctx, repository, descriptor)
 	if own == nil || err != nil {
 		return pinned, nil, err
+	}
+	if binding && own.Schema != nil {
+		if err := typegen.ValidateBinding(own.Schema); err != nil {
+			return "", nil, fmt.Errorf("%s: %w", image, err)
+		}
 	}
 	expects := map[string]*typegen.Metadata{}
 	for alias, reference := range own.Requires {
@@ -1197,9 +1228,6 @@ func snapshotSource(app manifestApp, destination string) (string, error) {
 }
 
 func sourceAppEntry(app manifestApp, root string) (string, error) {
-	if _, err := hookartifact.Discover(os.DirFS(root)); err != nil {
-		return "", err
-	}
 	entry, err := typegen.SourceEntry(root)
 	if err != nil {
 		return "", err

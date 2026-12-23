@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,6 +30,7 @@ import (
 	"github.com/holon-sh/cli/pkg/tooling"
 	"github.com/holon-sh/om"
 	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/protocol/hookartifact"
 	"github.com/holon-sh/protocol/runtimecontract"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/opencontainers/go-digest"
@@ -41,12 +43,15 @@ import (
 const (
 	ContractFile = "holon-contract.json"
 	unversioned  = "0.0.0"
-	tscRunner    = `const r=require("node:module").createRequire(process.cwd()+"/package.json"),p=r.resolve("typescript/package.json");process.argv.splice(1,0,require("node:path").join(require("node:path").dirname(p),require(p).bin.tsc));require(process.argv[1])`
 )
 
+//go:embed tsc.cjs
+var tscScript string
+
 type (
-	Finding = flong.Finding
-	SignIn  func(ctx context.Context, resource string) (string, error)
+	Finding     = flong.Finding
+	SignIn      func(ctx context.Context, resource string) (string, error)
+	AppContract func(ctx context.Context, app string) (*Document, error)
 )
 
 type Options struct {
@@ -54,6 +59,7 @@ type Options struct {
 	HTTPClient     *http.Client
 	Stdout, Stderr io.Writer
 	SignIn         SignIn
+	AppContract    AppContract
 	Run            func(ctx context.Context, language, toolingDir string, args []string, stdout io.Writer) error
 }
 
@@ -67,6 +73,8 @@ type Served struct {
 	ServerInfo   json.RawMessage         `json:"serverInfo"`
 	Capabilities *mcp.ServerCapabilities `json:"capabilities"`
 	Lists        map[string]ServedList   `json:"lists"`
+	Vendored     []string                `json:"vendored,omitempty"`
+	Undeclared   []string                `json:"undeclared,omitempty"`
 }
 
 type ServedList struct {
@@ -103,42 +111,217 @@ var (
 		"typescript": {[]string{"--experimental-vm-modules", "--no-warnings"}, "runner.mjs", []string{"node"}, []string{"-e", "process.exit(Number(process.versions.node.split('.')[0]) < 22 ? 1 : 0)"}},
 		"python":     {nil, "extract.py", []string{"python3", "python3.15", "python3.14", "python3.13", "python3.12", "python3.11"}, []string{"-I", "-c", "import sys; sys.exit(sys.version_info < (3, 11))"}},
 	}
+	nodePermissionFlags sync.Map
 )
 
-func RunnerCommand(language, dir string) []string {
-	return append(slices.Clone(typeLanguages[language].flags), filepath.Join(dir, typeLanguages[language].runner))
+func RunnerCommand(language, dir string, readRoots ...string) []string {
+	return runnerCommand(language, dir, "--permission", readRoots...)
+}
+
+func runnerCommand(language, dir, permFlag string, readRoots ...string) []string {
+	var args []string
+	if language == "typescript" {
+		args = append(args, permFlag, "--disallow-code-generation-from-strings")
+		for _, root := range outermostRoots(append([]string{dir}, readRoots...)) {
+			args = append(args, "--allow-fs-read="+root)
+		}
+	}
+	return append(append(args, typeLanguages[language].flags...), filepath.Join(dir, typeLanguages[language].runner))
+}
+
+// outermostRoots drops the roots inside another root: Node.js denies reading a directory granted after one it contains.
+func outermostRoots(roots []string) []string {
+	var outermost []string
+	for _, root := range roots {
+		if root == "" || slices.ContainsFunc(outermost, func(kept string) bool { return lexicallyInside(root, kept) }) {
+			continue
+		}
+		outermost = append(slices.DeleteFunc(outermost, func(kept string) bool { return lexicallyInside(kept, root) }), root)
+	}
+	return outermost
+}
+
+func nodePermissionFlag(ctx context.Context, program string) (string, error) {
+	key, _ := exec.LookPath(program)
+	key = cmp.Or(key, program)
+	if cached, ok := nodePermissionFlags.Load(key); ok {
+		return cached.(string), nil
+	}
+	for _, flag := range []string{"--permission", "--experimental-permission"} {
+		cmd := exec.CommandContext(ctx, program, flag, "--disallow-code-generation-from-strings", "-e", "")
+		cmd.Env = []string{"TZ=UTC"}
+		if cmd.Run() == nil {
+			nodePermissionFlags.Store(key, flag)
+			return flag, nil
+		}
+	}
+	return "", cmp.Or(ctx.Err(), fmt.Errorf("%s does not support Node.js --permission; install Node 22 or newer", program))
+}
+
+func evalPath(p string) string {
+	real, _ := filepath.EvalSymlinks(p)
+	return real
+}
+
+func projectScope(dir string) string {
+	if root := CheckoutRoot(dir); root != "" {
+		return root
+	}
+	home, _ := os.UserHomeDir()
+	stops := []string{filepath.Clean(os.TempDir()), evalPath(os.TempDir()), home, evalPath(home)}
+	scope := dir
+	for d := filepath.Dir(dir); d != filepath.Dir(d) && !slices.Contains(stops, d); d = filepath.Dir(d) {
+		if IsFile(filepath.Join(d, "tsconfig.json")) || IsFile(filepath.Join(d, "package.json")) {
+			scope = d
+		}
+	}
+	return scope
+}
+
+func sandboxReadRoots(toolingDir, origin string) []string {
+	var roots []string
+	seen, visited := map[string]bool{}, map[string]bool{}
+	add := func(p string) {
+		for _, path := range []string{p, evalPath(p)} {
+			if path != "" && !seen[path] {
+				seen[path] = true
+				roots = append(roots, path)
+			}
+		}
+	}
+	addChain := func(p string) {
+		for range 16 {
+			add(p)
+			target, err := os.Readlink(p)
+			if err != nil {
+				return
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(p), target)
+			}
+			p = filepath.Clean(target)
+		}
+	}
+	var walkNodeModules func(start, scope string)
+	checkPkg := func(p string, mode os.FileMode) {
+		if mode&os.ModeSymlink == 0 {
+			return
+		}
+		target := evalPath(p)
+		if target == "" || !IsFile(filepath.Join(target, "package.json")) {
+			return
+		}
+		addChain(p)
+		for d := filepath.Dir(target); d != filepath.Dir(d); d = filepath.Dir(d) {
+			if filepath.Base(d) == "node_modules" {
+				add(d)
+				break
+			}
+		}
+		walkNodeModules(target, projectScope(target))
+	}
+	walkNodeModules = func(start, scope string) {
+		for d := start; ; d = filepath.Dir(d) {
+			nm := filepath.Join(d, "node_modules")
+			if realNM := evalPath(nm); realNM != "" && filepath.Base(realNM) == "node_modules" && !visited[realNM] {
+				visited[realNM] = true
+				addChain(nm)
+				entries, _ := os.ReadDir(realNM)
+				for _, entry := range entries {
+					p := filepath.Join(realNM, entry.Name())
+					if strings.HasPrefix(entry.Name(), "@") && entry.IsDir() {
+						scoped, _ := os.ReadDir(p)
+						for _, sub := range scoped {
+							checkPkg(filepath.Join(p, sub.Name()), sub.Type())
+						}
+					} else {
+						checkPkg(p, entry.Type())
+					}
+				}
+			}
+			if d == scope || filepath.Dir(d) == d {
+				break
+			}
+		}
+	}
+	add(toolingDir)
+	resolved := cmp.Or(evalPath(origin), origin)
+	scope := projectScope(resolved)
+	add(origin)
+	add(scope)
+	walkNodeModules(resolved, scope)
+	return roots
 }
 
 type CheckSpec struct {
 	Language  string
 	Entry     string
+	Extra     []string
 	HasConfig bool
 	DevNull   string
 }
 
+func HookFiles(dir, language string) []string {
+	hooks, err := hookartifact.Discover(os.DirFS(dir))
+	if err != nil {
+		return nil
+	}
+	var files []string
+	for _, h := range hooks {
+		if language == "python" && h.Runtime == "python" || language == "typescript" && h.Runtime == "node" {
+			files = append(files, h.Path)
+		}
+	}
+	return files
+}
+
 func CheckArgs(spec CheckSpec) []string {
 	if spec.Language == "python" {
-		return []string{"-P", "-m", "mypy", "--no-incremental", "--cache-dir", spec.DevNull, "--check-untyped-defs", "--explicit-package-bases", "--exclude", `/(\.venv|venv|node_modules)/`, cmp.Or(spec.Entry, ".")}
+		args := []string{"-P", "-m", "mypy", "--no-incremental", "--cache-dir", spec.DevNull, "--check-untyped-defs", "--explicit-package-bases", "--exclude", `/(\.venv|venv|node_modules)/`}
+		if spec.Entry == "" && len(spec.Extra) == 0 {
+			return append(args, ".")
+		}
+		if spec.Entry != "" {
+			args = append(args, spec.Entry)
+		}
+		return append(args, spec.Extra...)
 	}
-	args := []string{"-e", tscRunner, "--", "--noEmit"}
+	if spec.HasConfig && len(spec.Extra) > 0 {
+		return slices.Concat([]string{"-e", tscScript, "--", "hooks"}, spec.Extra)
+	}
+	args := []string{"-e", tscScript, "--", "tsc", "--noEmit"}
 	if !spec.HasConfig {
 		args = append(args, "--strict", "--skipLibCheck", "--allowJs", "--target", "ES2023", "--module", "NodeNext", "--moduleResolution", "NodeNext", "--allowImportingTsExtensions", spec.Entry)
+		args = append(args, spec.Extra...)
 	}
 	return args
 }
 
 func (l typeLanguage) localProgram(ctx context.Context) (string, error) {
 	for _, program := range l.programs {
-		if exec.CommandContext(ctx, program, l.probe...).Run() == nil {
+		cmd := exec.CommandContext(ctx, program, l.probe...)
+		if program == "node" {
+			cmd.Env = []string{"TZ=UTC"}
+		}
+		if cmd.Run() == nil {
 			return program, nil
 		}
 	}
 	return "", cmp.Or(ctx.Err(), fmt.Errorf("install a supported interpreter (%s)", strings.Join(l.programs, ", ")))
 }
 
-type missingPackage struct{ name, diagnostic string }
+type missingPackage struct{ language, name, diagnostic string }
 
-func (m *missingPackage) Error() string { return m.name + " is not installed" }
+func (m *missingPackage) Error() string {
+	name, hint := m.name, "install the application's dependencies"
+	if m.language == "python" {
+		if name == "holon" {
+			name = PythonRuntime + " (Python module holon)"
+		}
+		hint += " (for example, run uv sync)"
+	}
+	return fmt.Sprintf("%s is not installed; %s", name, hint)
+}
 
 func withTooling(fn func(dir string) error) error {
 	root, err := os.MkdirTemp("", "holon-types-")
@@ -176,6 +359,52 @@ func (s *preparedSource) extract(result *Served) error {
 	return nil
 }
 
+func parseContractFile(p string, data []byte) (*Document, error) {
+	doc, err := ParseDocument(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", p, err)
+	}
+	if doc.Schema == nil {
+		return nil, fmt.Errorf("%s has no contract", p)
+	}
+	return doc, nil
+}
+
+func readCommittedContract(dir string, identity Identity) (*Document, error) {
+	p := filepath.Join(dir, ContractFile)
+	data, err := readOptional(p)
+	if err != nil || data == nil {
+		return nil, err
+	}
+	doc, err := parseContractFile(p, data)
+	if err != nil {
+		return nil, err
+	}
+	if identity != (Identity{}) && doc.Identity != identity {
+		return nil, fmt.Errorf("%s describes %s but server.json names %s", p, doc.Identity, identity)
+	}
+	return doc, nil
+}
+
+func isContractJSON(p string, data []byte) bool {
+	if !strings.EqualFold(filepath.Ext(p), ".json") {
+		return false
+	}
+	var top map[string]json.RawMessage
+	if json.Unmarshal(data, &top) == nil {
+		if _, ok := top["openapi"]; ok {
+			return false
+		}
+		if _, ok := top["swagger"]; ok {
+			return false
+		}
+		if _, ok := top["identity"]; ok {
+			return true
+		}
+	}
+	return filepath.Base(p) == ContractFile
+}
+
 func extractSources(ctx context.Context, sources []*preparedSource, o Options, drift bool) error {
 	type job struct {
 		src       *preparedSource
@@ -188,18 +417,7 @@ func extractSources(ctx context.Context, sources []*preparedSource, o Options, d
 		if s.language() == "go" || s.metadata.Schema != nil {
 			continue
 		}
-		p := filepath.Join(s.origin, ContractFile)
-		data, err := readOptional(p)
-		var doc *Document
-		if err == nil && data != nil {
-			if doc, err = ParseDocument(data); err != nil {
-				err = fmt.Errorf("%s: %w", p, err)
-			} else if doc.Schema == nil {
-				err = fmt.Errorf("%s has no contract", p)
-			} else if s.metadata.Identity != (Identity{}) && doc.Identity != s.metadata.Identity {
-				err = fmt.Errorf("%s describes %s but server.json names %s", p, doc.Identity, s.metadata.Identity)
-			}
-		}
+		doc, err := readCommittedContract(s.origin, s.metadata.Identity)
 		if err != nil {
 			return err
 		}
@@ -222,7 +440,7 @@ func extractSources(ctx context.Context, sources []*preparedSource, o Options, d
 		s := j.src
 		if missing, ok := errors.AsType[*missingPackage](j.err); ok {
 			if j.committed == nil {
-				return fmt.Errorf("%s: %s is not installed; install the application's dependencies, or commit its contract (holon types generate --contract %s -o %s)\n%s", s.origin, missing.name, s.origin, filepath.Join(s.origin, ContractFile), missing.diagnostic)
+				return fmt.Errorf("%s: %s, or commit its contract (holon types generate --contract %s -o %s)\n%s", s.origin, missing, s.origin, filepath.Join(s.origin, ContractFile), missing.diagnostic)
 			}
 			s.metadata.Identity, s.metadata.Schema = j.committed.Identity, j.committed.Schema
 			continue
@@ -258,7 +476,7 @@ func runServer(ctx context.Context, toolingDir string, s *preparedSource, o Opti
 	}
 	if failed, ok := errors.AsType[*RunnerError](err); ok && failed.Status == 3 {
 		lines := strings.Split(strings.TrimRight(failed.Stderr, "\n"), "\n")
-		return nil, &missingPackage{name: lines[len(lines)-1], diagnostic: strings.Join(lines[:len(lines)-1], "\n")}
+		return nil, &missingPackage{language: language, name: lines[len(lines)-1], diagnostic: strings.Join(lines[:len(lines)-1], "\n")}
 	} else if ok && failed.Status == 2 {
 		return nil, fmt.Errorf("%s: %s", s.origin, strings.TrimSpace(failed.Stderr))
 	} else if err != nil {
@@ -277,7 +495,20 @@ func runLocal(ctx context.Context, toolingDir, language string, args []string, s
 		limited, cancel := context.WithTimeout(ctx, serverTimeout)
 		defer cancel()
 		var stderr bytes.Buffer
-		err := commandenv.RunStreaming(limited, "", program, slices.Concat(RunnerCommand(language, filepath.Join(toolingDir, language)), args), commandenv.Environ(env), stdout, &stderr)
+		dir, runArgs, runEnv, permFlag := filepath.Join(toolingDir, language), args, commandenv.Environ(env), "--permission"
+		var readRoots []string
+		if language == "typescript" {
+			var err error
+			if permFlag, err = nodePermissionFlag(ctx, program); err != nil {
+				return err
+			}
+			dir = cmp.Or(evalPath(dir), dir)
+			runArgs = slices.Clone(args)
+			runArgs[0] = cmp.Or(evalPath(args[0]), args[0])
+			readRoots = sandboxReadRoots(dir, runArgs[0])
+			runEnv = []string{"TZ=UTC"}
+		}
+		err := commandenv.RunStreaming(limited, "", program, slices.Concat(runnerCommand(language, dir, permFlag, readRoots...), runArgs), runEnv, stdout, &stderr)
 		if errors.Is(limited.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 			return fmt.Errorf("%s: no catalog within %s", args[1], serverTimeout)
 		}
@@ -304,6 +535,11 @@ func runLocal(ctx context.Context, toolingDir, language string, args []string, s
 
 func Check(ctx context.Context, c Consumer, options Options) error {
 	o, dir := options.defaults(), c.Dir
+	if serverDir := cmp.Or(c.Server.Dir, dir); serverDir != "" {
+		if err := checkTypeScriptServerPackage(ctx, serverDir, o); err != nil {
+			return err
+		}
+	}
 	var languages []string
 	for _, target := range c.Targets {
 		language := string(slots[target].language)
@@ -339,7 +575,11 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 				return err
 			}
 		}
-		if err := commandenv.RunStreaming(ctx, dir, program, CheckArgs(CheckSpec{Language: language, HasConfig: hasConfig, DevNull: os.DevNull}), append(commandenv.Environ(o.Env), "PYTHONDONTWRITEBYTECODE=1"), o.Stdout, o.Stderr); err != nil {
+		var extra []string
+		if language == "typescript" {
+			extra = HookFiles(dir, language)
+		}
+		if err := commandenv.RunStreaming(ctx, dir, program, CheckArgs(CheckSpec{Language: language, Extra: extra, HasConfig: hasConfig, DevNull: os.DevNull}), append(commandenv.Environ(o.Env), "PYTHONDONTWRITEBYTECODE=1"), o.Stdout, o.Stderr); err != nil {
 			return fmt.Errorf("%s does not type-check against its typed contracts: %w", filepath.Base(dir), err)
 		}
 	}
@@ -395,22 +635,30 @@ func (l ListedTools) check(page []json.RawMessage) ([]*mcp.Tool, []Finding, erro
 	return decoded, findings, nil
 }
 
-func (s *Served) Check(rules map[string]protocol.AccessRule) ([]Finding, error) {
-	pages, err := s.pages("tools/list")
-	if err != nil {
-		return nil, err
-	}
+func (s *Served) Check(descriptor *mcpregistry.Descriptor, rules map[string]protocol.AccessRule) ([]Finding, error) {
 	listed, findings := ListedTools{}, []Finding{}
-	for _, data := range pages {
-		var page struct{ Tools []json.RawMessage }
-		if err := json.Unmarshal(data, &page); err != nil {
-			return nil, fmt.Errorf("tools/list: %w", err)
+	if descriptor != nil && descriptor.Name != "" {
+		var info struct{ Name string }
+		if json.Unmarshal(s.ServerInfo, &info) == nil && info.Name != "" && info.Name != descriptor.Name {
+			findings = append(findings, Finding{Message: fmt.Sprintf("server.json names %s, but the server names itself %s", descriptor.Name, info.Name)})
 		}
-		_, found, err := listed.check(page.Tools)
+	}
+	if s.Capabilities == nil || s.Capabilities.Tools != nil {
+		pages, err := s.pages("tools/list")
 		if err != nil {
 			return nil, err
 		}
-		findings = append(findings, found...)
+		for _, data := range pages {
+			var page struct{ Tools []json.RawMessage }
+			if err := json.Unmarshal(data, &page); err != nil {
+				return nil, fmt.Errorf("tools/list: %w", err)
+			}
+			_, found, err := listed.check(page.Tools)
+			if err != nil {
+				return nil, err
+			}
+			findings = append(findings, found...)
+		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(rules)) {
 		if !listed[name] {
@@ -426,15 +674,65 @@ func Findings(ctx context.Context, server Path, options Options) ([]Finding, err
 	if err != nil || source.language() == "go" {
 		return nil, err
 	}
+	descriptor, err := Descriptor(origin)
+	if err != nil {
+		return nil, err
+	}
 	var served *Served
 	err = withTooling(func(dir string) error {
 		served, err = runServer(ctx, dir, source, options.defaults())
 		return err
 	})
-	if err != nil || served.Capabilities == nil || served.Capabilities.Tools == nil {
+	if err != nil {
 		return nil, err
 	}
-	return served.Check(nil)
+	findings, err := served.Check(descriptor, nil)
+	if err != nil {
+		return nil, err
+	}
+	if descriptor != nil && descriptor.Binding {
+		contract, err := listCatalog(&mcp.ServerCapabilities{Tools: cmp.Or(served.Capabilities, &mcp.ServerCapabilities{}).Tools}, served.pages)
+		if err == nil {
+			err = ValidateBinding(contract)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	if source.language() == "typescript" {
+		if err := served.CheckNodePackages(origin); err != nil {
+			return nil, err
+		}
+	}
+	return findings, nil
+}
+
+func (s *Served) CheckNodePackages(label string) error {
+	if len(s.Vendored) > 0 {
+		return fmt.Errorf("%s: %s is not installed; add it to package.json and install dependencies", label, strings.Join(s.Vendored, ", "))
+	}
+	if len(s.Undeclared) > 0 {
+		return fmt.Errorf("%s: undeclared dependency %s", label, strings.Join(s.Undeclared, ", "))
+	}
+	return nil
+}
+
+func checkTypeScriptServerPackage(ctx context.Context, serverDir string, o Options) error {
+	origin, entry, err := serverEntry(serverDir)
+	if err != nil || entryLanguages[filepath.Ext(entry)] != "typescript" {
+		return nil
+	}
+	var stdout bytes.Buffer
+	if err := withTooling(func(dir string) error {
+		return runLocal(ctx, dir, "typescript", []string{origin, entry, "--imports"}, &stdout, o.Env)
+	}); err != nil {
+		return err
+	}
+	var served Served
+	if err := json.Unmarshal(stdout.Bytes(), &served); err != nil {
+		return err
+	}
+	return served.CheckNodePackages(origin)
 }
 
 func ResolveDocument(ctx context.Context, source Source, options Options) (*Document, error) {
@@ -445,7 +743,7 @@ func ResolveDocument(ctx context.Context, source Source, options Options) (*Docu
 		if err != nil {
 			return nil, err
 		}
-		if prepared.language() == "go" {
+		if prepared.language() == "go" && prepared.metadata.Schema == nil {
 			return nil, fmt.Errorf("%s: Go server contracts are not statically extracted", server)
 		}
 		if err := extractSources(ctx, []*preparedSource{prepared}, o, false); err != nil {
@@ -458,6 +756,11 @@ func ResolveDocument(ctx context.Context, source Source, options Options) (*Docu
 		return liveContract(ctx, string(server), nil, endpointClient(source.Alias, server, o))
 	case OpenAPI:
 		return compileOpenAPI(ctx, server)
+	case Installed:
+		if o.AppContract == nil {
+			return nil, fmt.Errorf("dependency %s %w", server, ErrNoServer)
+		}
+		return o.AppContract(ctx, string(server))
 	}
 	return source.Server.(*Document), nil
 }
@@ -507,6 +810,9 @@ func compileOpenAPI(ctx context.Context, p OpenAPI) (*Document, error) {
 	data, err := os.ReadFile(string(p))
 	if err != nil {
 		return nil, err
+	}
+	if isContractJSON(string(p), data) {
+		return parseContractFile(string(p), data)
 	}
 	compiled, err := om.Compile(ctx, om.OpenAPI{Data: data})
 	if err != nil {
@@ -777,10 +1083,17 @@ func (p *Prepared) CheckEntry(consumer string) (entry, language string, ok bool)
 func prepareSource(p Path, snapshot bool) (*preparedSource, error) {
 	origin, entry, err := serverEntry(p.Dir)
 	if err != nil {
-		return nil, err
+		info, statErr := os.Stat(p.Dir)
+		if statErr != nil || !info.IsDir() || !IsFile(filepath.Join(p.Dir, ContractFile)) {
+			return nil, err
+		}
+		if found, entryErr := SourceEntry(p.Dir); entryErr != nil || found != "" {
+			return nil, err
+		}
+		origin = p.Dir
 	}
 	s := &preparedSource{origin: origin, entry: entry, metadata: &Metadata{}}
-	descriptor, err := readDescriptor(origin)
+	descriptor, err := Descriptor(origin)
 	switch {
 	case err != nil:
 		return nil, err
@@ -789,8 +1102,21 @@ func prepareSource(p Path, snapshot bool) (*preparedSource, error) {
 	case s.language() == "go":
 		return nil, fmt.Errorf("%s: a Go server source needs a server.json beside its entry", origin)
 	}
-	if p.Served != nil && s.language() != "go" {
+	switch {
+	case entry == "":
+		doc, docErr := readCommittedContract(origin, s.metadata.Identity)
+		if docErr != nil {
+			return nil, docErr
+		}
+		s.metadata = doc.Metadata
+	case p.Served != nil && s.language() != "go":
 		err = s.extract(p.Served)
+	case s.language() == "go":
+		if doc, docErr := readCommittedContract(origin, s.metadata.Identity); docErr != nil {
+			return nil, docErr
+		} else if doc != nil {
+			s.metadata = doc.Metadata
+		}
 	}
 	if err == nil && snapshot {
 		_, err = SnapshotSource(origin, origin, "")
@@ -839,7 +1165,7 @@ func prepare(ctx context.Context, consumers []Consumer, options Options, snapsho
 					return nil, err
 				}
 				p.paths[server.Dir], paths = s, append(paths, s)
-			case Registry, Endpoint:
+			case Registry, Endpoint, Installed:
 				if _, started := p.fetched[source.key()]; !started {
 					result := &fetch{}
 					p.fetched[source.key()] = result
@@ -870,7 +1196,7 @@ func (p *preparer) resolve(ctx context.Context, source Source) (*Document, error
 			return p.consumers[i].document, err
 		}
 		return NewDocument(dep.metadata)
-	case Registry, Endpoint:
+	case Registry, Endpoint, Installed:
 		fetched := p.fetched[source.key()]
 		if fetched.err != nil {
 			return nil, fmt.Errorf("%s: %w", source.Server, fetched.err)
@@ -895,7 +1221,7 @@ func (p *preparer) prepareConsumer(ctx context.Context, c *preparedConsumer) err
 			return fmt.Errorf("%s: own server %s is outside %s", c.Name, c.server.origin, c.Dir)
 		}
 		identity, schema = c.server.metadata.Identity, c.server.metadata.Schema
-	} else if d, err := readDescriptor(c.Dir); err != nil {
+	} else if d, err := Descriptor(c.Dir); err != nil {
 		return err
 	} else if d != nil {
 		identity = Identity{Name: d.Name, Version: d.Version}

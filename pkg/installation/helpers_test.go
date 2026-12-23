@@ -83,7 +83,9 @@ func (*oneConnListener) Addr() net.Addr { return &net.TCPAddr{} }
 func muxClient(h http.Handler) *http.Client {
 	dial := func(context.Context, string, string) (net.Conn, error) {
 		c1, c2 := net.Pipe()
-		go func() { _ = (&http.Server{Handler: h, ErrorLog: log.New(io.Discard, "", 0)}).Serve(&oneConnListener{c2}) }()
+		go func() {
+			_ = (&http.Server{Handler: h, ErrorLog: log.New(io.Discard, "", 0)}).Serve(&oneConnListener{c2})
+		}()
 		return c1, nil
 	}
 	return &http.Client{Transport: &http.Transport{DialContext: dial, DialTLSContext: dial, DisableKeepAlives: true}}
@@ -295,7 +297,7 @@ func executeCommand(ctx context.Context, args []string, stdout, stderr io.Writer
 
 func executeCommandWithInput(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, config commandConfig) error {
 	config.Auth.Env = append([]string{"HOLON_ORIGIN="}, config.Auth.Env...)
-	cmd := sharedcli.NewCommand("dev", nil)
+	cmd := sharedcli.NewCommand("dev", nil, config.Auth.AppContracts)
 	cmd.AddCommand(newCommands(config)...)
 	cmd.SetArgs(args)
 	cmd.SetIn(stdin)
@@ -556,6 +558,7 @@ type buildFixture struct {
 	base                  digest.Digest
 	failure               string
 	contractRan, checkRan *runtimecontract.Ran
+	contractByApp         map[string]*runtimecontract.Ran
 	duringFreeze          func()
 	mu                    sync.Mutex
 	sessions, deleted     int
@@ -627,7 +630,7 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 		f.mu.Lock()
 		f.calls = append(f.calls, call)
 		f.mu.Unlock()
-		reply := runtimecontract.BuildReply{Ran: cmp.Or(f.contractRan, &runtimecontract.Ran{Stdout: servedContract})}
+		reply := runtimecontract.BuildReply{Ran: cmp.Or(f.contractByApp[call.app], f.contractRan, &runtimecontract.Ran{Stdout: servedContract})}
 		if call.build.Freeze != nil {
 			if f.duringFreeze != nil {
 				f.duringFreeze()

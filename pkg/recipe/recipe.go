@@ -10,15 +10,18 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/protocol/hookartifact"
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
 type Recipe struct {
-	Inputs  []string
-	Install [][]string
-	Build   [][]string
-	Serve   []string
-	Deploy  Deploy
+	Inputs    []string
+	Install   [][]string
+	Build     [][]string
+	PreDeploy []string
+	Serve     []string
+	Deploy    Deploy
 }
 
 type Deploy struct {
@@ -37,6 +40,22 @@ func Read(source fs.FS) (Recipe, error) {
 	}); err != nil {
 		return Recipe{}, err
 	}
+	hooks, err := hookartifact.Discover(source)
+	if err != nil {
+		return Recipe{}, err
+	}
+	hasNodeHook := slices.ContainsFunc(hooks, func(h protocol.Hook) bool { return h.Runtime == "node" })
+	r, err := readProject(source, files, hasNodeHook)
+	if err != nil {
+		return Recipe{}, err
+	}
+	if i := slices.IndexFunc(hooks, func(h protocol.Hook) bool { return h.Event == "pre-deploy" }); i >= 0 {
+		r.PreDeploy = hookartifact.Command(hooks[i])
+	}
+	return r, nil
+}
+
+func readProject(source fs.FS, files []string, hasNodeHook bool) (Recipe, error) {
 	if python := keep([]string{"pyproject.toml", "requirements.txt", "poetry.lock", "pdm.lock", "uv.lock"}, func(n string) bool { return slices.Contains(files, n) }); len(python) > 0 {
 		if !slices.Contains(files, "uv.lock") {
 			return Recipe{}, fmt.Errorf("found %s but no uv.lock: Python projects install with uv from a pyproject.toml and its uv.lock", strings.Join(python, ", "))
@@ -51,7 +70,12 @@ func Read(source fs.FS) (Recipe, error) {
 			Deploy: Deploy{Install: append([][]string{{"uv", "sync", "--locked", "--no-dev"}}, page.Deploy.Install...), Freeze: runtimecontract.Freeze{Dependencies: []string{".venv"}}},
 		}
 		if page.Install != nil {
-			r.Deploy.Build = slices.Concat(page.Build, [][]string{{"rm", "-rf", "node_modules"}})
+			if hasNodeHook {
+				r.Deploy.Build = page.Deploy.Build
+				r.Deploy.Freeze.Dependencies = append(r.Deploy.Freeze.Dependencies, page.Deploy.Freeze.Dependencies...)
+			} else {
+				r.Deploy.Build = slices.Concat(page.Build, [][]string{{"rm", "-rf", "node_modules"}})
+			}
 		}
 		return r, err
 	}

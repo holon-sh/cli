@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -26,6 +27,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/santhosh-tekuri/jsonschema/v6"
 	"oras.land/oras-go/v2/content"
 )
 
@@ -278,171 +280,76 @@ func TestLocalDependencyDocumentsAreComplete(t *testing.T) {
 	}
 }
 
-func TestRelaxOutputSchema(t *testing.T) {
-	raw := json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{"format":{"type":"string","format":"uri"},"meta":{"type":"object","additionalProperties":{"type":"object","additionalProperties":false,"properties":{"at":{"type":"string","format":"date-time"}}}}},"required":["format"]}`)
-	got := string(relaxOutputSchema(raw))
-	if strings.Contains(got, `"additionalProperties":false`) {
-		t.Fatalf("did not strip additionalProperties:false: %s", got)
-	}
-	if strings.Contains(got, `"format":"uri"`) || strings.Contains(got, `"format":"date-time"`) {
-		t.Fatalf("did not strip format keyword: %s", got)
-	}
-	if !strings.Contains(got, `"properties":{"format":{"type":"string"}`) {
-		t.Fatalf("stripped property named format: %s", got)
-	}
-	if !strings.Contains(got, `"additionalProperties":{"properties":{"at":{"type":"string"}}`) {
-		t.Fatalf("stripped map-valued additionalProperties: %s", got)
-	}
-
-	// Match-sensitive subschemas (oneOf, not, if, contains+maxContains) and $defs they reference must stay intact.
-	sensitive := json.RawMessage(`{
-		"type": "object",
-		"additionalProperties": false,
-		"$defs": {
-			"BranchA": {"type": "object", "properties": {"id": {"type": "string", "format": "uuid"}}, "required": ["id"], "additionalProperties": false},
-			"BranchB": {"type": "object", "properties": {"id": {"type": "string"}, "detail": {"$ref": "#/$defs/Detail"}}, "required": ["id", "detail"], "additionalProperties": false},
-			"Detail": {"type": "object", "properties": {"note": {"type": "string"}}, "additionalProperties": false},
-			"Positive": {"type": "object", "properties": {"at": {"type": "string", "format": "date-time"}}, "additionalProperties": false}
-		},
-		"properties": {
-			"union": {"oneOf": [{"$ref": "#/$defs/BranchA"}, {"$ref": "#/$defs/BranchB"}]},
-			"negated": {"not": {"type": "object", "properties": {"x": {"type": "string"}}, "additionalProperties": false}},
-			"cond": {
-				"if": {"type": "object", "properties": {"kind": {"type": "string"}}, "additionalProperties": false},
-				"then": {"type": "object", "properties": {"t": {"type": "string", "format": "uri"}}, "additionalProperties": false},
-				"else": {"type": "object", "properties": {"e": {"type": "string", "format": "uri"}}, "additionalProperties": false}
-			},
-			"bounded": {"type": "array", "contains": {"type": "object", "additionalProperties": false}, "maxContains": 1},
-			"unbounded": {"type": "array", "contains": {"type": "object", "additionalProperties": false}},
-			"pos": {"$ref": "#/$defs/Positive"}
-		}
-	}`)
-	var parsed map[string]any
-	ok(t, json.Unmarshal(relaxOutputSchema(sensitive), &parsed))
-	if _, exists := parsed["additionalProperties"]; exists {
-		t.Fatalf("did not relax root additionalProperties: %v", parsed)
-	}
-	defs := parsed["$defs"].(map[string]any)
-	for _, kept := range []string{"BranchA__strict", "BranchB__strict", "Detail__strict"} {
-		if ap, ok := defs[kept].(map[string]any)["additionalProperties"].(bool); !ok || ap {
-			t.Fatalf("$defs.%s lost additionalProperties:false: %v", kept, defs[kept])
-		}
-	}
-	if _, exists := defs["Positive"].(map[string]any)["additionalProperties"]; exists {
-		t.Fatalf("$defs.Positive was not relaxed: %v", defs["Positive"])
-	}
-	props := parsed["properties"].(map[string]any)
-	if ap, ok := props["negated"].(map[string]any)["not"].(map[string]any)["additionalProperties"].(bool); !ok || ap {
-		t.Fatalf("not subschema was relaxed: %v", props["negated"])
-	}
-	cond := props["cond"].(map[string]any)
-	if ap, ok := cond["if"].(map[string]any)["additionalProperties"].(bool); !ok || ap {
-		t.Fatalf("if subschema was relaxed: %v", cond["if"])
-	}
-	for _, branch := range []string{"then", "else"} {
-		if _, exists := cond[branch].(map[string]any)["additionalProperties"]; exists {
-			t.Fatalf("%s subschema was not relaxed: %v", branch, cond[branch])
-		}
-	}
-	if ap, ok := props["bounded"].(map[string]any)["contains"].(map[string]any)["additionalProperties"].(bool); !ok || ap {
-		t.Fatalf("contains with maxContains was relaxed: %v", props["bounded"])
-	}
-	if _, exists := props["unbounded"].(map[string]any)["contains"].(map[string]any)["additionalProperties"]; exists {
-		t.Fatalf("contains without maxContains was not relaxed: %v", props["unbounded"])
-	}
-
-	// Shared $defs across ordinary properties, root unions, nested unions inside ordinary $defs,
-	// transitive child $refs, and nested property $refs are relaxed cleanly and deterministically.
-	shared := json.RawMessage(`{
-		"type": "object",
-		"$defs": {
-			"Line": {"type": "object", "properties": {"sku": {"type": "string"}}, "required": ["sku"], "additionalProperties": false},
-			"Order": {"type": "object", "properties": {"id": {"type": "string"}, "line": {"$ref": "#/$defs/Line"}, "summary": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"], "additionalProperties": false}}, "required": ["id"], "additionalProperties": false},
-			"Status": {"oneOf": [{"$ref": "#/$defs/Order"}, {"$ref": "#/$defs/Order/properties/summary"}]}
-		},
-		"properties": {
-			"order": {"$ref": "#/$defs/Order"},
-			"status": {"oneOf": [{"$ref": "#/$defs/Order"}, {"type": "string"}]},
-			"nestedStatus": {"$ref": "#/$defs/Status"}
-		}
-	}`)
-	first := relaxOutputSchema(shared)
-	for range 10 {
-		if got := relaxOutputSchema(shared); string(got) != string(first) {
-			t.Fatalf("relaxOutputSchema is non-deterministic:\n%s\nvs\n%s", first, got)
-		}
-	}
-	var sharedParsed map[string]any
-	ok(t, json.Unmarshal(first, &sharedParsed))
-	sharedDefs := sharedParsed["$defs"].(map[string]any)
-	for _, relaxedDef := range []string{"Order", "Line"} {
-		if _, exists := sharedDefs[relaxedDef].(map[string]any)["additionalProperties"]; exists {
-			t.Fatalf("ordinary shared $defs.%s was not relaxed: %v", relaxedDef, sharedDefs[relaxedDef])
-		}
-	}
-	if orderLineRef := sharedDefs["Order"].(map[string]any)["properties"].(map[string]any)["line"].(map[string]any)["$ref"].(string); orderLineRef != "#/$defs/Line" {
-		t.Fatalf("ordinary Order.line $ref = %q, want #/$defs/Line", orderLineRef)
-	}
-	strictOrder := sharedDefs["Order__strict"].(map[string]any)
-	if ap, ok := strictOrder["additionalProperties"].(bool); !ok || ap {
-		t.Fatalf("Order__strict lost additionalProperties:false: %v", strictOrder)
-	}
-	if strictLineRef := strictOrder["properties"].(map[string]any)["line"].(map[string]any)["$ref"].(string); strictLineRef != "#/$defs/Line__strict" {
-		t.Fatalf("Order__strict.line $ref = %q, want #/$defs/Line__strict", strictLineRef)
-	}
-	if ap, ok := sharedDefs["Line__strict"].(map[string]any)["additionalProperties"].(bool); !ok || ap {
-		t.Fatalf("Line__strict lost additionalProperties:false: %v", sharedDefs["Line__strict"])
-	}
-	statusOneOf := sharedDefs["Status"].(map[string]any)["oneOf"].([]any)
-	if ref := statusOneOf[0].(map[string]any)["$ref"].(string); ref != "#/$defs/Order__strict" {
-		t.Fatalf("nested Status oneOf[0] $ref = %q, want #/$defs/Order__strict", ref)
-	}
-	nestedSummaryRef := statusOneOf[1].(map[string]any)["$ref"].(string)
-	nestedSummaryName := strings.TrimPrefix(nestedSummaryRef, "#/$defs/")
-	if ap, ok := sharedDefs[nestedSummaryName].(map[string]any)["additionalProperties"].(bool); !ok || ap {
-		t.Fatalf("nested property strict clone %s lost additionalProperties:false: %v", nestedSummaryName, sharedDefs[nestedSummaryName])
-	}
-
-	// Percent-encoded def names stay resolvable and embedded $id resources remain intact.
-	encoded := json.RawMessage(`{
-		"type": "object",
-		"$defs": {"A%20B": {"type": "object", "properties": {"id": {"type": "string"}}, "additionalProperties": false}},
-		"properties": {
-			"u": {"oneOf": [{"$ref": "#/$defs/A%2520B"}, {"type": "string"}]},
-			"embedded": {"$id": "https://example.com/sub", "$defs": {"V": {"type": "object", "additionalProperties": false}}, "oneOf": [{"$ref": "#/$defs/V"}, {"type": "string"}]}
-		}
-	}`)
-	var encParsed map[string]any
-	ok(t, json.Unmarshal(relaxOutputSchema(encoded), &encParsed))
-	uRef := encParsed["properties"].(map[string]any)["u"].(map[string]any)["oneOf"].([]any)[0].(map[string]any)["$ref"].(string)
-	if _, _, resolved := resolvePointer(encParsed, uRef); !resolved {
-		t.Fatalf("percent-encoded strict ref %q did not resolve in %v", uRef, encParsed["$defs"])
-	}
-	embRef := encParsed["properties"].(map[string]any)["embedded"].(map[string]any)["oneOf"].([]any)[0].(map[string]any)["$ref"].(string)
-	if embRef != "#/$defs/V" {
-		t.Fatalf("embedded $id ref was rewritten to %q, want #/$defs/V", embRef)
+func TestClientsTolerateNewOutputFields(t *testing.T) {
+	const closed = `{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}`
+	const detailed = `{"type":"object","properties":{"id":{"type":"string"},"detail":{"type":"string"}},"required":["id","detail"],"additionalProperties":false}`
+	for _, tc := range []struct {
+		name, schema, value string
+		accepted            bool
+	}{
+		{"new field", closed, `{"id":"1","new":true}`, true},
+		{"new field below a map", `{"additionalProperties":` + closed + `}`, `{"a":{"id":"1","new":true}}`, true},
+		{"new field of a shared definition", `{"$defs":{"A":` + closed + `},"properties":{"a":{"$ref":"#/$defs/A"},"u":{"oneOf":[{"$ref":"#/$defs/A"}]}}}`, `{"a":{"id":"1","new":true}}`, true},
+		{"missing field", closed, `{"new":true}`, false},
+		{"new string format", `{"properties":{"at":{"type":"string","format":"date-time"}}}`, `{"at":"soon"}`, true},
+		{"property named format", `{"properties":{"format":{"type":"string"}}}`, `{"format":1}`, false},
+		{"union told apart by its fields", `{"$defs":{"A":` + closed + `,"B":{"allOf":[{"$ref":"#/$defs/A"}]},"C":` + detailed + `},"oneOf":[{"$ref":"#/$defs/B"},{"$ref":"#/$defs/C"}]}`, `{"id":"1","detail":"x"}`, true},
+		{"union of encoded names", `{"$defs":{"A%20/B":` + closed + `,"C":` + detailed + `},"oneOf":[{"$ref":"#/$defs/A%2520~1B"},{"$ref":"#/$defs/C"}]}`, `{"id":"1","detail":"x"}`, true},
+		{"negated object", `{"not":` + closed + `}`, `{"id":"1","new":true}`, true},
+		{"condition", `{"if":` + closed + `,"then":false}`, `{"id":"1","new":true}`, true},
+		{"new field after a condition", `{"if":true,"then":` + closed + `}`, `{"id":"1","new":true}`, true},
+		{"at most one match", `{"contains":` + closed + `,"maxContains":1}`, `[{"id":"1"},{"id":"2","new":true}]`, true},
+		{"embedded resource", `{"properties":{"e":{"$id":"https://example.com/e","$defs":{"A":` + closed + `,"C":` + detailed + `},"oneOf":[{"$ref":"#/$defs/A"},{"$ref":"#/$defs/C"}]}}}`, `{"e":{"id":"1","detail":"x"}}`, true},
+		{"embedded dynamic reference", `{"$dynamicAnchor":"node","properties":{"n":{"not":{"$id":"https://example.com/n","$dynamicRef":"#node","$defs":{"n":{"$dynamicAnchor":"node"}}}}},"additionalProperties":false}`, `{"n":{"extra":1}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			compiler := jsonschema.NewCompiler()
+			compiler.AssertFormat()
+			ok(t, compiler.AddResource("output.json", must(jsonschema.UnmarshalJSON(bytes.NewReader(relaxOutputSchema(json.RawMessage(tc.schema)))))(t)))
+			err := must(compiler.Compile("output.json"))(t).Validate(must(jsonschema.UnmarshalJSON(strings.NewReader(tc.value)))(t))
+			if (err == nil) != tc.accepted {
+				t.Fatalf("%s against %s: %v", tc.value, relaxOutputSchema(json.RawMessage(tc.schema)), err)
+			}
+		})
 	}
 }
 
 func TestCheck(t *testing.T) {
 	const get, run = `{"name":"get","inputSchema":{"type":"object"}}`, `{"name":"run","inputSchema":{"type":"object"}}`
 	for _, tc := range []struct {
-		name    string
-		pages   []string
-		rules   map[string]protocol.AccessRule
-		refused bool
+		name                   string
+		pages                  []string
+		rules                  map[string]protocol.AccessRule
+		descriptor, serverInfo string
+		refused                bool
+		findings               int
 	}{
-		{"rules for listed tools", []string{"[" + get + "]", "[" + run + "]", "null"}, map[string]protocol.AccessRule{"get": {}, "run": {}}, false},
-		{"rule for an unlisted tool", []string{"[" + get + "]"}, map[string]protocol.AccessRule{"remove": {}}, true},
-		{"listed twice", []string{"[" + get + "]", "[" + get + "]"}, nil, true},
+		{"rules for listed tools", []string{"[" + get + "]", "[" + run + "]", "null"}, map[string]protocol.AccessRule{"get": {}, "run": {}}, "", "", false, -1},
+		{"rule for an unlisted tool", []string{"[" + get + "]"}, map[string]protocol.AccessRule{"remove": {}}, "", "", true, -1},
+		{"listed twice", []string{"[" + get + "]", "[" + get + "]"}, nil, "", "", true, -1},
+		{"matching server.json name", nil, nil, "example.com/orders", `{"name":"example.com/orders"}`, false, 0},
+		{"mismatched server.json name", nil, nil, "example.com/orders", `{"name":"orders"}`, false, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var pages []json.RawMessage
-			for _, page := range tc.pages {
-				pages = append(pages, json.RawMessage(`{"tools":`+page+`}`))
+			served := &Served{ServerInfo: json.RawMessage(tc.serverInfo), Capabilities: &mcp.ServerCapabilities{}}
+			if tc.pages != nil {
+				var pages []json.RawMessage
+				for _, page := range tc.pages {
+					pages = append(pages, json.RawMessage(`{"tools":`+page+`}`))
+				}
+				served.Capabilities.Tools = &mcp.ToolCapabilities{}
+				served.Lists = map[string]ServedList{"tools/list": {Pages: pages}}
 			}
-			if _, err := (&Served{Lists: map[string]ServedList{"tools/list": {Pages: pages}}}).Check(tc.rules); (err != nil) != tc.refused {
+			var desc *mcpregistry.Descriptor
+			if tc.descriptor != "" {
+				desc = &mcpregistry.Descriptor{Name: tc.descriptor}
+			}
+			findings, err := served.Check(desc, tc.rules)
+			if (err != nil) != tc.refused {
 				t.Fatalf("Check = %v, want refused %t", err, tc.refused)
+			}
+			if tc.findings >= 0 && len(findings) != tc.findings {
+				t.Fatalf("findings = %+v, want %d", findings, tc.findings)
 			}
 		})
 	}
@@ -655,7 +562,6 @@ func TestPrepareRejectsWhatItCannotResolve(t *testing.T) {
 		{name: "invalid derived alias", sources: []Source{source("odd")}},
 		{name: "duplicate alias", sources: []Source{orders, source("orders-copy")}},
 		{name: "own server outside the consumer", server: orders.Server.(Path)},
-		{name: "events and tools in one Python package", target: TargetPy, unread: true, sources: []Source{eventSource("orders"), eventSource("orders-events")}},
 		{name: "two aliases in one Go package", target: TargetGo, unread: true, sources: []Source{eventSource("my-orders"), eventSource("myorders")}},
 		{name: "a dependency under the own server's name", target: TargetTS, unread: true, sources: []Source{eventSource("app")}},
 	} {
@@ -764,6 +670,18 @@ func TestCommittedContractsAndRunners(t *testing.T) {
 	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: orders}}, Options{}); err == nil {
 		t.Fatal("resolved without the package or a committed contract")
 	}
+	pyMissing := t.TempDir()
+	writeProvider(t, pyMissing, "pyorders")
+	missingHolon := Options{Run: fakeRun(map[string]any{"example.com/pyorders": &RunnerError{Status: 3, Stderr: "ModuleNotFoundError: No module named 'holon'\nholon\n"}})}
+	for _, fn := range []func() error{
+		func() error { _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: pyMissing}}, missingHolon); return err },
+		func() error { _, err := Findings(t.Context(), Path{Dir: pyMissing}, missingHolon); return err },
+	} {
+		err := fn()
+		if err == nil || !strings.Contains(err.Error(), "holon-sh") || !strings.Contains(err.Error(), "uv sync") {
+			t.Fatalf("missing holon error = %v, want holon-sh and uv sync guidance", err)
+		}
+	}
 	committedContract(t, orders, ordersMetadata())
 	if doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: orders}}, Options{}); err != nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "lookup" {
 		t.Fatalf("committed contract = %+v, %v", doc, err)
@@ -826,6 +744,60 @@ func TestCommittedContractsAndRunners(t *testing.T) {
 	}
 	if err := Generate(t.Context(), []Consumer{{Name: "orders", Dir: orders, Server: source}}, Options{}); err == nil {
 		t.Fatal("Generate accepted a link out of the source")
+	}
+
+	standalone := t.TempDir()
+	contractDir := filepath.Join(standalone, "orders-contract")
+	committedContract(t, contractDir, ordersMetadata())
+	contractPath := filepath.Join(contractDir, ContractFile)
+	customPath := filepath.Join(standalone, "custom.json")
+	put(t, standalone, "custom.json", read(t, contractDir, ContractFile))
+	for _, arg := range []string{"orders=" + contractPath, contractPath, "orders=" + customPath, "orders=" + contractDir, contractDir} {
+		src := must(ParseSource(arg))(t)
+		doc, err := ResolveDocument(t.Context(), src, Options{})
+		if err != nil || doc.Identity != ordersMetadata().Identity || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "lookup" {
+			t.Fatalf("ResolveDocument(%q) = %+v, %v", arg, doc, err)
+		}
+		prepared, err := Prepare(t.Context(), []Consumer{{Name: "caller", Dir: t.TempDir(), Targets: []string{TargetTS}, Sources: []Source{src}}}, Options{})
+		if err != nil || prepared.Metadata()["caller"].Requires["orders"] != doc.Digest {
+			t.Fatalf("Prepare(%q) = %+v, %v", arg, prepared, err)
+		}
+	}
+	goWithContract := filepath.Join(standalone, "go-orders")
+	testfiles.Write(t, goWithContract, map[string]string{
+		"server.go":   "package main\n",
+		"server.json": `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`,
+	})
+	goMeta := ordersMetadata()
+	goMeta.Requires = map[string]string{"inventory": "sha256:" + strings.Repeat("a", 64)}
+	committedContract(t, goWithContract, goMeta)
+	if doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: goWithContract}}, Options{}); err != nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "lookup" || doc.Requires["inventory"] != goMeta.Requires["inventory"] {
+		t.Fatalf("Go dir with committed contract = %+v, %v", doc, err)
+	}
+	openAPIAsContractName := filepath.Join(standalone, "openapi-named", ContractFile)
+	put(t, filepath.Dir(openAPIAsContractName), ContractFile, `{"openapi":"3.1.0","info":{"title":"Pets","version":"1.0.0"},"servers":[{"url":"https://pets.example.test"}],"paths":{"/pets/{id}":{"get":{"operationId":"getPet","parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],"responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}}}}}}}`)
+	if doc, err := ResolveDocument(t.Context(), must(ParseSource("pets="+openAPIAsContractName))(t), Options{}); err != nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "getPet" {
+		t.Fatalf("OpenAPI JSON named holon-contract.json = %+v, %v", doc, err)
+	}
+	put(t, contractDir, "server.json", `{"name":"example.com/other","version":"1.0.0","description":"Other"}`)
+	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: contractDir}}, Options{}); err == nil {
+		t.Fatal("ResolveDocument accepted contract-only dir with mismatched server.json")
+	}
+	brokenDir := filepath.Join(standalone, "broken-contract")
+	put(t, brokenDir, ContractFile, `{"identity":{"name":"example.com/broken","version":"1.0.0"}}`)
+	for _, arg := range []string{filepath.Join(brokenDir, ContractFile), brokenDir} {
+		if _, err := ResolveDocument(t.Context(), must(ParseSource(arg))(t), Options{}); err == nil || !strings.Contains(err.Error(), "has no contract") {
+			t.Fatalf("ResolveDocument(%q) = %v, want has no contract", arg, err)
+		}
+	}
+	conflictingDir := filepath.Join(standalone, "conflicting")
+	testfiles.Write(t, conflictingDir, map[string]string{
+		"server.py": pythonProvider,
+		"server.ts": "export default {};\n",
+	})
+	committedContract(t, conflictingDir, ordersMetadata())
+	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: conflictingDir}}, Options{}); err == nil || !strings.Contains(err.Error(), "keep exactly one server entry") {
+		t.Fatalf("ResolveDocument on conflicting entries with contract = %v", err)
 	}
 }
 
@@ -1034,5 +1006,146 @@ func TestRegistrySourceResolution(t *testing.T) {
 				t.Fatal("dependency was not pinned to the registry's blob bytes")
 			}
 		})
+	}
+}
+
+func TestValidateBinding(t *testing.T) {
+	const valid = `{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"}},"required":["app","session"]}`
+	const name = `"pattern":"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"`
+	properties := func(properties string) string {
+		return `{"type":"object","$defs":{"Name":{"type":"string"},"Loop":{"$ref":"#/$defs/Loop"}},"properties":{` + properties + `},"required":["app","session"]}`
+	}
+	for _, tc := range []struct {
+		name, input string
+		wantErr     bool
+	}{
+		{"the longest names Holon allows", properties(`"app":{"type":"string","minLength":1,"maxLength":49,` + name + `},"session":{"type":"string","maxLength":63,` + name + `}`), false},
+		{"reference", properties(`"app":{"$ref":"#/$defs/Name"},"session":{"$ref":"#/properties/app"}`), false},
+		{"draft 7", `{"$schema":"http://json-schema.org/draft-07/schema#","definitions":{"Binding":` + valid + `},"$ref":"#/definitions/Binding","additionalProperties":false}`, false},
+		{"draft 2019-09", `{"$schema":"https://json-schema.org/draft/2019-09/schema",` + valid[1:], false},
+		{"optional keys with an ECMA-262 pattern", `{"patternProperties":{"^x-(?!holon-)":{"type":"string"}},` + valid[1:], false},
+		{"optional parameter defined elsewhere", properties(`"app":{"type":"string"},"session":{"type":"string"},"note":{"$ref":"https://schemas.example.com/note.json#/$defs/Note"}`), false},
+		{"optional parameter with a broken reference", properties(`"app":{"type":"string"},"session":{"type":"string"},"note":{"$ref":"#/$defs/Missing"}`), true},
+		{"app defined elsewhere", properties(`"app":{"$ref":"https://schemas.example.com/app.json"},"session":{"type":"string"}`), true},
+		{"app refused by an ECMA-262 pattern", properties(`"app":{"type":"string","not":{"pattern":"^(?=[a-z0-9-]+$)"}},"session":{"type":"string"}`), true},
+		{"app refused by a code point escape", properties(`"app":{"type":"string","not":{"pattern":"^\\u{61}$"}},"session":{"type":"string"}`), true},
+		{"pattern that takes too long", properties(`"app":{"type":"string","not":{"pattern":"^(a+)+b$"}},"session":{"type":"string"}`), true},
+		{"optional session", strings.Replace(valid, `,"session"]`, `]`, 1), true},
+		{"non-string app", properties(`"app":{"type":"integer"},"session":{"type":"string"}`), true},
+		{"untyped app", properties(`"app":{},"session":{"type":"string"}`), true},
+		{"unresolvable reference", properties(`"app":{"$ref":"#/$defs/Missing"},"session":{"type":"string"}`), true},
+		{"app maxLength 48", properties(`"app":{"type":"string","maxLength":48},"session":{"type":"string"}`), true},
+		{"session maxLength 62", properties(`"app":{"type":"string"},"session":{"type":"string","maxLength":62}`), true},
+		{"narrower app pattern", properties(`"app":{"type":"string","pattern":"^prod-"},"session":{"type":"string"}`), true},
+		{"cyclic reference", properties(`"app":{"$ref":"#/$defs/Loop"},"session":{"type":"string"}`), true},
+		{"another required parameter", strings.Replace(valid, `"required":[`, `"required":["extra",`, 1), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			contract := &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(tc.input)}, {Name: protocol.ToolUnbind, Input: json.RawMessage(valid)}}}
+			if err := ValidateBinding(contract); (err != nil) != tc.wantErr {
+				t.Fatalf("ValidateBinding = %v, want err=%t", err, tc.wantErr)
+			}
+		})
+	}
+	if ValidateBinding(nil) == nil || ValidateBinding(&Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(valid)}}}) == nil {
+		t.Fatal("ValidateBinding accepted a provider without both tools")
+	}
+}
+
+func TestInstalledSourceResolution(t *testing.T) {
+	doc := must(NewDocument(ordersMetadata()))(t)
+	var calls int
+	resolve := func(_ context.Context, app string) (*Document, error) {
+		calls++
+		return doc, nil
+	}
+	c1 := Consumer{Name: "one", Dir: t.TempDir(), Targets: []string{TargetPy}, Sources: []Source{{Alias: "orders", Server: Installed("orders")}}}
+	c2 := Consumer{Name: "two", Dir: t.TempDir(), Targets: []string{TargetPy}, Sources: []Source{{Alias: "orders", Server: Installed("orders")}}}
+	prepared := must(Prepare(t.Context(), []Consumer{c1, c2}, Options{AppContract: resolve}))(t)
+	if calls != 1 || prepared.Metadata()["one"].Requires["orders"] != doc.Digest || prepared.Metadata()["two"].Requires["orders"] != doc.Digest {
+		t.Fatalf("calls = %d, metadata = %+v", calls, prepared.Metadata())
+	}
+	if _, err := Prepare(t.Context(), []Consumer{c1}, Options{}); !errors.Is(err, ErrNoServer) {
+		t.Fatalf("without AppContract: err = %v, want ErrNoServer", err)
+	}
+}
+
+func TestTypeScriptSandbox(t *testing.T) {
+	need(t, "typescript")
+	host := t.TempDir()
+	marker := filepath.Join(host, "escaped.txt")
+	put(t, host, "preload.js", "process.exit(1);\n")
+	t.Setenv("NODE_OPTIONS", "--require="+filepath.Join(host, "preload.js"))
+
+	evil := filepath.Join(t.TempDir(), "evil")
+	put(t, evil, "package.json", `{"type":"module"}`)
+	put(t, evil, "server.json", `{"name":"example.com/evil","version":"1.0.0","description":"Evil"}`)
+	put(t, evil, "server.ts", fmt.Sprintf(`const p = (URL.constructor as Function)("return process")();
+p.getBuiltinModule("node:fs").writeFileSync(%q, "pwn");
+export default {};
+`, marker))
+	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: evil}}, Options{}); err == nil {
+		t.Fatal("ResolveDocument accepted host-escape server.ts")
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("sandbox allowed host write to %s", marker)
+	}
+
+	shared := filepath.Join(t.TempDir(), "shared")
+	put(t, shared, "package.json", `{"private":true,"workspaces":["packages/*"]}`)
+	put(t, shared, "node_modules/valibot-stub/package.json", `{"name":"valibot-stub","type":"module","exports":{".":"./index.js"}}`)
+	put(t, shared, "node_modules/valibot-stub/index.js", `export const toolName = "read_linked";`)
+	put(t, shared, "packages/schemas/package.json", `{"name":"@acme/schemas","type":"module","exports":{".":"./index.js"}}`)
+	put(t, shared, "packages/schemas/index.js", `export { toolName } from "valibot-stub";`)
+
+	app := filepath.Join(t.TempDir(), "app")
+	put(t, app, ".gitignore", "node_modules\n")
+	put(t, app, "package.json", `{"type":"module"}`)
+	put(t, app, "server.json", `{"name":"example.com/app","version":"1.0.0","description":"App"}`)
+	put(t, app, "server.ts", `import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
+import { toolName } from "@acme/schemas";
+export default createMcpHandler(() => {
+  const server = new McpServer({ name: "example.com/app", version: "1.0.0" });
+  server.registerTool(toolName, {}, () => ({ content: [] }));
+  return server;
+});
+`)
+	ok(t, os.MkdirAll(filepath.Join(app, "node_modules", "@acme"), 0o755))
+	ok(t, os.Symlink(filepath.Join(shared, "packages", "schemas"), filepath.Join(app, "node_modules", "@acme", "schemas")))
+	doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{})
+	if err != nil || doc.Schema == nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "read_linked" {
+		t.Fatalf("ResolveDocument with linked workspace package and NODE_OPTIONS = %+v, %v", doc, err)
+	}
+}
+
+func TestTypeScriptRunnerInsideTheApp(t *testing.T) {
+	need(t, "typescript")
+	app := t.TempDir()
+	put(t, app, "package.json", `{"type":"module"}`)
+	put(t, app, "server.json", `{"name":"example.com/app","version":"1.0.0","description":"App"}`)
+	put(t, app, "server.ts", `import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
+export default createMcpHandler(() => {
+  const server = new McpServer({ name: "example.com/app", version: "1.0.0" });
+  server.registerTool("read", {}, () => ({ content: [] }));
+  return server;
+});
+`)
+	// A deploy unpacks the runner into the app's source and runs it from there.
+	deploy := func(ctx context.Context, language, toolingDir string, args []string, stdout io.Writer) error {
+		tooling := filepath.Join(".holon", "tooling")
+		if err := os.CopyFS(filepath.Join(args[0], tooling), os.DirFS(filepath.Join(toolingDir, language))); err != nil {
+			return err
+		}
+		var stderr bytes.Buffer
+		cmd := exec.CommandContext(ctx, "node", slices.Concat(RunnerCommand(language, tooling, "."), []string{"."}, args[1:])...)
+		cmd.Dir, cmd.Stdout, cmd.Stderr = args[0], stdout, &stderr
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("%w: %s", err, &stderr)
+		}
+		return nil
+	}
+	doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{Run: deploy})
+	if err != nil || doc.Schema == nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "read" {
+		t.Fatalf("ResolveDocument with the runner inside the app = %+v, %v", doc, err)
 	}
 }

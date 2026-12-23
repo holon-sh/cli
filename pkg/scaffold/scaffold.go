@@ -18,6 +18,7 @@ import (
 
 	"golang.org/x/mod/semver"
 
+	"github.com/holon-sh/cli/pkg/recipe"
 	"github.com/holon-sh/cli/pkg/typegen"
 )
 
@@ -29,15 +30,15 @@ type Project struct {
 }
 
 const (
-	build              = "vite build"
-	cliPackage         = "holon-types"
-	minMCPServer       = "v2.6.0"
-	minHolonSH         = "v0.0.1-dev.64"
+	build        = "vite build"
+	cliPackage   = "holon-types"
+	minMCPServer = "v2.6.0"
+	minHolonSH   = "v0.0.1-dev.64"
 )
 
 var (
 	Languages = []string{typegen.TargetGo, typegen.TargetPy, typegen.TargetTS}
-	shared    = []string{"package.json", ".gitignore", "tsconfig.json", "pyproject.toml", "go.mod", ".python-version"}
+	shared    = []string{"package.json", ".gitignore", ".dockerignore", "tsconfig.json", "pyproject.toml", "go.mod", ".python-version"}
 )
 
 func AppName(dir string) string { return typegen.ServerKey(filepath.Base(dir)) }
@@ -143,7 +144,19 @@ func (p Project) Write() (created, changed, notes []string, err error) {
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	fill := strings.NewReplacer("{{.App}}", AppName(p.Dir), "{{.Name}}", p.Name, "{{.Key}}", typegen.ServerKey(p.Name))
+	nodeInstall := "COPY . .\nRUN if [ -f package-lock.json ]; then npm ci; else npm install; fi"
+	nodeBuild := "npm run build"
+	if p.nodePackageManager() == "pnpm" {
+		nodeInstall = "RUN npm install -g pnpm\nCOPY . .\nRUN if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; else pnpm install; fi"
+		nodeBuild = "pnpm run build"
+	}
+	fill := strings.NewReplacer(
+		"{{.App}}", AppName(p.Dir),
+		"{{.Name}}", p.Name,
+		"{{.Key}}", typegen.ServerKey(p.Name),
+		"{{.NodeInstall}}", nodeInstall,
+		"{{.NodeBuild}}", nodeBuild,
+	)
 	for _, name := range slices.Sorted(maps.Keys(files)) {
 		var source []byte
 		for _, tmpl := range files[name] {
@@ -164,7 +177,7 @@ func (p Project) Write() (created, changed, notes []string, err error) {
 				notes = append(notes, "kept tsconfig.json: holon types check uses it, so it must include ui/ with the DOM library and the node types")
 			}
 			continue
-		case name == ".gitignore" && present:
+		case (name == ".gitignore" || name == ".dockerignore") && present:
 			data = appendLines(current, data)
 		case name == "package.json":
 			if present {
@@ -194,9 +207,35 @@ func (p Project) Write() (created, changed, notes []string, err error) {
 	return created, changed, notes, nil
 }
 
+type rootFilesFS struct{ fs.FS }
+
+func (r rootFilesFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	if name != "." {
+		return nil, fs.ErrNotExist
+	}
+	entries, err := fs.ReadDir(r.FS, ".")
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(entries, func(e fs.DirEntry) bool {
+		return e.IsDir() || slices.Contains([]string{"pyproject.toml", "requirements.txt", "poetry.lock", "pdm.lock", "uv.lock"}, e.Name())
+	}), nil
+}
+
+func (p Project) nodePackageManager() string {
+	if !typegen.IsFile(filepath.Join(p.Dir, "package.json")) {
+		return "npm"
+	}
+	r, err := recipe.Read(rootFilesFS{os.DirFS(p.Dir)})
+	if err == nil && len(r.Install) > 0 && len(r.Install[0]) > 0 {
+		return r.Install[0][0]
+	}
+	return "npm"
+}
+
 func (p Project) templates() (map[string][]string, error) {
 	files := map[string][]string{}
-	for _, root := range []string{"templates/" + p.Language, "templates/ui"} {
+	for _, root := range []string{"templates/" + p.Language, "templates/ui", "templates/common"} {
 		err := fs.WalkDir(templates, root, func(name string, entry fs.DirEntry, err error) error {
 			if err != nil || entry.IsDir() {
 				return err
@@ -230,7 +269,7 @@ func (p Project) addPackages(data []byte) ([]byte, string, error) {
 		return nil, "", err
 	}
 	dependencies := map[string]string{"@modelcontextprotocol/ext-apps": "^2.2.0", typegen.NodePackages[typegen.TargetUI]: "latest"}
-	dev := map[string]string{"@types/node": "^26.6.6", "typescript": "^7.0.2", "vite": "^8.3.7"}
+	dev := map[string]string{"@types/node": "^26.6.6", "typescript": "^7.1.0", "vite": "^8.3.7"}
 	if p.Language == typegen.TargetTS {
 		dependencies["@modelcontextprotocol/server"], dependencies[typegen.NodePackages[typegen.TargetTS]], dependencies["zod"] = "^2.6.0", "latest", "^4.6.7"
 		dev[cliPackage] = cmp.Or(p.releaseCLI(), "latest")

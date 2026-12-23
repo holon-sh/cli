@@ -99,7 +99,8 @@ func TestLogin(t *testing.T) {
 				if tc.bearer != "" && !tc.down {
 					forApps.Store(true)
 					session := must(protocol.SessionAudience(testOrigin, protocol.ModeDevelopment, "calm-fox-42"))(t)
-					endpoints := []string{"https://example.com/mcp/app", testOrigin + "/mcp/app", session + "/mcp", session + "/mcp"}
+					control := must(protocol.HostOrigin(testOrigin, protocol.DevHost, ""))(t)
+					endpoints := []string{"https://example.com/mcp/app", testOrigin + "/mcp/app", session + "/mcp", session + "/mcp", control + "/mcp"}
 					for i := range 20 {
 						endpoints = append(endpoints, fmt.Sprintf("%s/mcp/app-%d", session, i))
 					}
@@ -318,14 +319,16 @@ func TestAppCommands(t *testing.T) {
 		sessions := []protocol.SessionResponse{
 			{Name: "s-one", Revision: "1", Apps: []protocol.App{app("chat"), app("other")}, Endpoints: []protocol.SessionEndpoint{{Name: "chat", URL: "https://s-one.example/chat/mcp"}}},
 			{Name: "s-two", Revision: "1", Apps: []protocol.App{called, {Name: "draft", Source: true, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}}},
-			{Name: "s-three", Revision: "1", Apps: []protocol.App{app("other"), {Name: "hf", Remote: &protocol.Remote{URL: "https://huggingface.co/mcp"}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}}},
+			{Name: "s-three", Revision: "1", Apps: []protocol.App{app("other"), {Name: "hf", Remote: &protocol.Remote{URL: "https://huggingface.co/mcp"}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}, {Name: "storage", Remote: &protocol.Remote{URL: "https://{ACCOUNT}.blob.example/path?x=1"}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}}},
 			{Name: "s-empty", Revision: "1", Apps: []protocol.App{}},
 		}
-		demo, hosted := app("demo"), app("hosted")
+		demo, hosted, db := app("demo"), app("hosted"), app("db")
 		demo.Release, demo.Registries = &protocol.Release{Name: "com.example/demo", Version: "1.0.0"}, []string{acme}
 		hosted.Access.Server.OAuth, hosted.Registries = &protocol.OAuthRequirement{Scopes: []string{"app:hosted:read"}}, []string{}
+		db.Binding = true
+		db.Access = &protocol.AppAccess{Server: &protocol.AccessRule{Callers: []string{}}}
 		production := protocol.SessionResponse{
-			Name: protocol.ProductionName, Revision: "1", Apps: []protocol.App{app("weather"), demo, hosted},
+			Name: protocol.ProductionName, Revision: "1", Apps: []protocol.App{app("weather"), demo, hosted, db},
 			Listings: []protocol.Listing{{App: "weather", Name: "com.example/weather", Version: "1.2.0", Registries: []string{official, acme}}},
 		}
 		h := newRunHarness(t)
@@ -393,9 +396,9 @@ func TestAppCommands(t *testing.T) {
 		h.control.onMatch(map[string]string{"session": "production"}, func(w http.ResponseWriter, _ *http.Request) {
 			writeJSON(w, map[string]any{"records": []map[string]string{{"time": "2026-11-09T10:00:00.2Z", "app": "alpha", "body": traceback, "traceId": "aaaa"}}})
 		}, protocol.ToolGetLogs)
-		h.mux.HandleFunc("GET /sessions/s-three/logs", func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = io.WriteString(w, "2026-11-09T10:00:00.1Z  hf s-three\n")
-		})
+		h.control.onMatch(map[string]string{"session": "s-three"}, func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, map[string]any{"records": []map[string]string{{"time": "2026-11-09T10:00:00.1Z", "app": "hf", "body": "s-three"}}})
+		}, protocol.ToolGetLogs)
 		h.startSynced(t)
 		now := time.Now().UTC()
 		sessions[0].ExpiresAt = now.Add(8*time.Minute + 20*time.Second).Format(time.RFC3339)
@@ -409,7 +412,7 @@ func TestAppCommands(t *testing.T) {
 			wantErr            bool
 			errContains        []string
 		}{
-			{args: []string{"app", "list"}, output: []string{"s-one 8m chat https://s-one.example/chat/mcp image registry.example/chat@", "s-one 8m other - ", "s-two - chat", "s-two - draft - source", "s-three - hf - remote huggingface.co public huggingface.co:443", "s-empty 23h59m -\n"}},
+			{args: []string{"app", "list"}, output: []string{"s-one 8m chat https://s-one.example/chat/mcp image registry.example/chat@", "s-one 8m other - ", "s-two - chat", "s-two - draft - source", "s-three - hf - remote huggingface.co public huggingface.co:443", "s-three - storage - remote {ACCOUNT}.blob.example public {ACCOUNT}.blob.example:443", "s-empty 23h59m -\n"}},
 			{args: []string{"access", "set", "chat", "oauth", "app:chat:read"}, updates: []string{`s-one remove= {"access":{"server":{"oauth":{"scopes":["app:chat:read"]}}},"name":"chat"}`, `s-two remove= {"access":{"server":{"oauth":{"scopes":["app:chat:read"]},"callers":["other"]}},"name":"chat"}`}},
 			{args: []string{"app", "remove", "chat"}, updates: []string{"s-one remove=chat", "s-two remove=chat"}},
 			{args: []string{"app", "remove", "chat", "--session", "s-two"}, hookFailure: "BackoffLimitExceeded", updates: []string{"s-two remove=chat"}, wantErr: true, errContains: []string{"pre-delete: BackoffLimitExceeded"}},
@@ -417,6 +420,8 @@ func TestAppCommands(t *testing.T) {
 			{args: []string{"access", "set", "chat", "public", "--callers", "finance,live"}, updates: []string{`s-one remove= {"access":{"server":{"callers":["finance","live"]}},"name":"chat"}`, `s-two remove= {"access":{"server":{"callers":["finance","live"]}},"name":"chat"}`}},
 			{args: []string{"access", "set", "chat", "public", "--session", "s-two", "--callers", ""}, updates: []string{`s-two remove= {"access":{"server":{"callers":[]}},"name":"chat"}`}},
 			{args: []string{"access", "set", "chat", "oauth", "--session", "s-two", "--any-caller"}, updates: []string{`s-two remove= {"access":{"server":{"oauth":{}}},"name":"chat"}`}},
+			{args: []string{"access", "set", "db", "public", "--env", "prod"}, wantErr: true, errContains: []string{"db is a binding and admits only the platform controller"}},
+			{args: []string{"access", "delete", "db/bind", "--env", "prod"}, wantErr: true, errContains: []string{"db is a binding and admits only the platform controller"}},
 			{args: []string{"app", "get", "missing"}, wantErr: true},
 			{args: []string{"session", "delete", "s-one"}, updates: []string{"delete s-one"}},
 			{args: []string{"session", "delete", "s-gone"}},
@@ -514,12 +519,59 @@ func TestServerJSONSchema(t *testing.T) {
 		{`"requires":null`, true}, {`"requires":{},"egress":null`, false}, {`"requires":{},"unknown":true`, false},
 		{`"requires":{},"reach":"person"`, true}, {`"requires":{},"reach":"everyone"`, false},
 		{`"requires":{},"wellKnown":["oauth-protected-resource"]`, true}, {`"requires":{},"wellKnown":["oauth-protected-resource/mcp"]`, false},
+		{`"requires":{},"bindings":["postgres"]`, true}, {`"requires":{},"bindings":["Bad_Name"]`, false},
+		{`"requires":{},"bindings":["db","db"]`, false}, {`"binding":true`, true}, {`"binding":"yes"`, false},
 	} {
 		var value any
 		ok(t, json.Unmarshal([]byte(`{"name":"io.github.acme/app","version":"1.0.0","packages":[],"_meta":{"other.publisher":{"custom":true},`+
 			`"io.modelcontextprotocol.registry/publisher-provided":{"other.extension":{},"sh.holon":{`+tc.holon+`}}}}`), &value))
 		if err := resolved.Validate(value); (err == nil) != tc.valid {
 			t.Errorf("%s: valid=%t: %v", tc.holon, tc.valid, err)
+		}
+	}
+	var projSchema jsonschema.Schema
+	ok(t, json.Unmarshal(must(ProjectJSONSchema())(t), &projSchema))
+	projResolved := must(projSchema.Resolve(nil))(t)
+	for _, tc := range []struct {
+		doc   string
+		valid bool
+	}{
+		{`{"origin":"acme.holon.tools","apps":[{"name":"api","path":"./api"}]}`, true},
+		{`{"apps":[{"path":"./api"}]}`, false},
+		{`{"apps":null}`, false},
+		{`{"apps":[{"name":"api","unknown":true}]}`, false},
+		{`{"unknown":true}`, false},
+	} {
+		var value any
+		ok(t, json.Unmarshal([]byte(tc.doc), &value))
+		if err := projResolved.Validate(value); (err == nil) != tc.valid {
+			t.Errorf("project %s: valid=%t: %v", tc.doc, tc.valid, err)
+		}
+	}
+}
+
+func TestRemoteHost(t *testing.T) {
+	for _, tc := range []struct {
+		raw, host, egress string
+	}{
+		{"https://huggingface.co/mcp", "huggingface.co", "huggingface.co:443"},
+		{"https://{ACCOUNT}.blob.example/path?x=1", "{ACCOUNT}.blob.example", "{ACCOUNT}.blob.example:443"},
+		{"https://{ACCOUNT}.blob.example:8443/path?x=1#frag", "{ACCOUNT}.blob.example:8443", "{ACCOUNT}.blob.example:8443"},
+		{"https://{ACCOUNT}.example:{PORT}/mcp", "{ACCOUNT}.example:{PORT}", "{ACCOUNT}.example:{PORT}"},
+		{"{BASE_URL}/mcp?next=https://other.example", "{BASE_URL}", "{BASE_URL}:443"},
+		{"https://user:pass@{ACCOUNT}.example/mcp", "{ACCOUNT}.example", "{ACCOUNT}.example:443"},
+		{"https://[::1]/mcp", "[::1]", "[::1]:443"},
+		{"https://[::1]:8443/mcp", "[::1]:8443", "[::1]:8443"},
+		{"https://api.example:/mcp", "api.example:", "api.example:443"},
+		{"https://:/mcp", ":", ""},
+		{"", "", ""},
+	} {
+		remote := protocol.Remote{URL: tc.raw}
+		if got := remoteHost(remote); got != tc.host {
+			t.Errorf("remoteHost(%q) = %q, want %q", tc.raw, got, tc.host)
+		}
+		if got := egressSummary(protocol.App{Remote: &remote}); got != tc.egress {
+			t.Errorf("egressSummary(%q) = %q, want %q", tc.raw, got, tc.egress)
 		}
 	}
 }

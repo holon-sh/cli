@@ -9,7 +9,6 @@ import (
 	"io"
 	"maps"
 	"net"
-	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -51,6 +50,7 @@ func withClient(cmd *cobra.Command, config *commandConfig, fn func(*Client) erro
 	if err != nil {
 		return err
 	}
+	defer manager.Close()
 	return fn(manager)
 }
 
@@ -237,14 +237,7 @@ func newLogsCommand(config *commandConfig) *cobra.Command {
 			if err := manager.Call(cmd.Context(), ControlPlane(input.Session), protocol.ToolGetLogs, input, &logs); err != nil {
 				return err
 			}
-			var lines strings.Builder
-			for _, r := range logs.Records {
-				if at, err := time.Parse(time.RFC3339Nano, r.Time); err == nil {
-					r.Time = logTime(at)
-				}
-				lines.WriteString(r.Line())
-			}
-			_, err := io.WriteString(cmd.OutOrStdout(), lines.String())
+			_, err := writeLogs(cmd.OutOrStdout(), logs.Records, nil)
 			return err
 		})
 	})
@@ -545,6 +538,9 @@ func updateAccess(cmd *cobra.Command, config *commandConfig, scope configuration
 	name, tool, _ := strings.Cut(target, "/")
 	return withSessionApps(cmd, config, scope, name, func(manager *Client, targets []sessionTarget) error {
 		for i, t := range targets {
+			if t.app.Binding {
+				return fmt.Errorf("%s is a binding and admits only the platform controller", name)
+			}
 			access := *t.app.Access
 			access.Tools = maps.Clone(access.Tools)
 			t.app.Access = &access
@@ -624,13 +620,7 @@ func runEgress(cmd *cobra.Command, config *commandConfig, app string, policy *pr
 		}
 		ceiling := "none set"
 		if result.Allow != nil {
-			var dests []string
-			for _, d := range result.Allow {
-				for _, port := range d.Ports {
-					dests = append(dests, net.JoinHostPort(d.Host, strconv.Itoa(int(port))))
-				}
-			}
-			ceiling = cmp.Or(strings.Join(dests, " "), "no egress")
+			ceiling = cmp.Or(strings.Join(result.Allow.Endpoints(), " "), "no egress")
 		}
 		return writeTable(cmd.OutOrStdout(), "APP\tCEILING\tSTATUS", func(table io.Writer) {
 			_, _ = fmt.Fprintf(table, "%s\t%s\t%s\n", result.App, ceiling, status)
@@ -746,39 +736,43 @@ func accessRule(rule protocol.AccessRule) string {
 }
 
 func remoteHost(remote protocol.Remote) string {
-	u, _ := url.Parse(remote.URL)
-	return u.Host
+	host := remote.URL
+	if scheme, rest, ok := strings.Cut(host, "://"); ok && !strings.ContainsAny(scheme, "/?#") {
+		host = rest
+	}
+	if i := strings.IndexAny(host, "/?#"); i >= 0 {
+		host = host[:i]
+	}
+	if i := strings.LastIndexByte(host, '@'); i >= 0 {
+		host = host[i+1:]
+	}
+	return host
 }
 
 func egressSummary(app protocol.App) string {
 	if app.Remote != nil {
 		host := remoteHost(*app.Remote)
-		if !strings.Contains(host, ":") {
-			host += ":443"
+		h, port, err := net.SplitHostPort(host)
+		if err == nil && h != "" && port != "" {
+			return host
 		}
-		return host
+		if err != nil {
+			h = strings.Trim(host, "[]")
+		}
+		if h == "" {
+			return ""
+		}
+		return net.JoinHostPort(h, "443")
 	}
 	if app.Egress == nil {
 		return "any"
 	}
-	return cmp.Or(egressDestinations(app.Egress), "none")
-}
-
-func egressDestinations(egress protocol.Egress) string {
-	dests := make([]string, 0, len(egress))
-	for _, d := range egress {
-		ports := make([]string, 0, len(d.Ports))
-		for _, port := range d.Ports {
-			ports = append(ports, strconv.Itoa(int(port)))
-		}
-		dests = append(dests, d.Host+":"+strings.Join(ports, ","))
-	}
-	return strings.Join(dests, " ")
+	return cmp.Or(strings.Join(app.Egress.Endpoints(), " "), "none")
 }
 
 func deniedEgress(session protocol.SessionResponse, app string) string {
 	if i := slices.IndexFunc(session.DeniedEgress, func(d protocol.DeniedEgress) bool { return d.App == app }); i >= 0 {
-		return egressDestinations(session.DeniedEgress[i].Egress)
+		return strings.Join(session.DeniedEgress[i].Egress.Endpoints(), " ")
 	}
 	return ""
 }

@@ -14,12 +14,15 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/dlclark/regexp2"
 	"github.com/holon-sh/cli/internal/flong"
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/opencontainers/go-digest"
+	"github.com/santhosh-tekuri/jsonschema/v6"
 	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/registry"
 )
@@ -167,6 +170,9 @@ func strictDefName(path string, used map[string]bool) string {
 }
 
 func relaxOutputSchema(raw json.RawMessage) json.RawMessage {
+	if bytes.Contains(raw, []byte(`"$dynamicRef"`)) {
+		return raw
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var orig any
@@ -193,7 +199,6 @@ func relaxOutputSchema(raw json.RawMessage) json.RawMessage {
 
 	strictRefs := map[string]string{}
 	strictBodies := map[string]any{}
-	hasDynamicSensitive := false
 
 	var transform func(v any, strict, root bool) any
 	ensureStrict := func(target any, targetPath string) string {
@@ -220,9 +225,6 @@ func relaxOutputSchema(raw json.RawMessage) json.RawMessage {
 			for _, k := range slices.Sorted(maps.Keys(v)) {
 				member := v[k]
 				if strict {
-					if k == "$dynamicRef" {
-						hasDynamicSensitive = true
-					}
 					if k == "$ref" {
 						if ref, ok := member.(string); ok {
 							if target, targetPath, ok := resolvePointer(orig, ref); ok {
@@ -277,9 +279,6 @@ func relaxOutputSchema(raw json.RawMessage) json.RawMessage {
 	}
 
 	result := transform(orig, false, true)
-	if hasDynamicSensitive {
-		return raw
-	}
 	if len(strictBodies) > 0 {
 		outRoot := result.(map[string]any)
 		defs, ok := outRoot[defSection].(map[string]any)
@@ -513,4 +512,103 @@ func Changes(expected, published *Metadata) []string {
 		}
 	}
 	return changes
+}
+
+func ValidateBinding(contract *Contract) error {
+	if contract == nil {
+		return errors.New("binding must expose bind and unbind tools")
+	}
+	tools := make(map[string]Tool, len(contract.Tools))
+	for _, tool := range contract.Tools {
+		tools[tool.Name] = tool
+	}
+	for _, name := range []string{protocol.ToolBind, protocol.ToolUnbind} {
+		tool, ok := tools[name]
+		if !ok {
+			return fmt.Errorf("binding must expose tool %q", name)
+		}
+		if err := validateBindingInput(tool.Input); err != nil {
+			return fmt.Errorf("binding tool %q %w", name, err)
+		}
+	}
+	return nil
+}
+
+// bindingSamples are calls a provider must accept, at the longest app and session names Holon allows, then calls it must refuse.
+var bindingSamples = map[bool][]any{
+	true: {
+		map[string]any{"app": "a", "session": "production"},
+		map[string]any{"app": "0-a", "session": "0"},
+		map[string]any{"app": strings.Repeat("a", 49), "session": strings.Repeat("a", 63)},
+	},
+	false: {
+		nil,
+		map[string]any{"app": "a"},
+		map[string]any{"session": "a"},
+		map[string]any{"app": json.Number("1"), "session": "a"},
+		map[string]any{"app": "a", "session": json.Number("1")},
+	},
+}
+
+type ecmaPattern struct {
+	*regexp2.Regexp
+	failed *error
+}
+
+func (p ecmaPattern) MatchString(s string) bool {
+	matched, err := p.Regexp.MatchString(s)
+	if err != nil {
+		*p.failed = err
+	}
+	return matched
+}
+
+func validateBindingInput(raw json.RawMessage) error {
+	invalid := errors.New("must accept an object with required string parameters app and session")
+	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
+	if err != nil {
+		return invalid
+	}
+	var failed error
+	compile := func() (*jsonschema.Schema, error) {
+		const location = "https://holon.invalid/binding.json"
+		compiler := jsonschema.NewCompiler()
+		compiler.UseLoader(jsonschema.SchemeURLLoader{})
+		// https://json-schema.org/draft/2020-12/json-schema-core#section-6.4
+		compiler.UseRegexpEngine(func(pattern string) (jsonschema.Regexp, error) {
+			re, err := regexp2.Compile(pattern, regexp2.ECMAScript|regexp2.Unicode)
+			if err != nil {
+				return nil, err
+			}
+			re.MatchTimeout = time.Second
+			return ecmaPattern{re, &failed}, nil
+		})
+		if err := compiler.AddResource(location, doc); err != nil {
+			return nil, err
+		}
+		return compiler.Compile(location)
+	}
+	schema, err := compile()
+	var external *jsonschema.LoadURLError
+	if root, ok := doc.(map[string]any); ok && errors.As(err, &external) {
+		if properties, ok := root["properties"].(map[string]any); ok {
+			maps.DeleteFunc(properties, func(name string, _ any) bool { return name != "app" && name != "session" })
+			schema, err = compile()
+		}
+	}
+	if err != nil {
+		return invalid
+	}
+	for accepted, samples := range bindingSamples {
+		for _, sample := range samples {
+			valid := schema.Validate(sample) == nil
+			if failed != nil {
+				return fmt.Errorf("has a pattern that cannot be checked: %w", failed)
+			}
+			if valid != accepted {
+				return invalid
+			}
+		}
+	}
+	return nil
 }

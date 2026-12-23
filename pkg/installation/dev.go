@@ -204,7 +204,7 @@ type devLoop struct {
 	started            time.Time
 	session            protocol.SessionResponse
 	unapplied, rollout bool
-	sent               map[string]string
+	sent, hooked       map[string]string
 	recording          map[string]context.CancelCauseFunc
 	records            sync.WaitGroup
 	prepared           map[string]*typegen.Prepared
@@ -378,6 +378,13 @@ func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 		d.unapplied = err != nil
 		d.output.problem("manifest", err)
 		if applied {
+			for _, app := range d.manifest.Apps {
+				if app.Path != "" && change.contexts[app.Path] {
+					delete(d.sent, app.Name)
+					delete(d.prepared, app.Name)
+					delete(d.served, app.Name)
+				}
+			}
 			return true
 		}
 	}
@@ -412,6 +419,17 @@ func (d *devLoop) apply(ctx context.Context) (bool, error) {
 	}
 	if err != nil {
 		return false, err
+	}
+	for _, app := range resolved.Apps {
+		if app.Path == "" {
+			continue
+		}
+		i := slices.IndexFunc(d.manifest.Apps, func(old manifestApp) bool { return old.Name == app.Name })
+		if i < 0 || d.manifest.Apps[i].Path != app.Path {
+			delete(d.sent, app.Name)
+			delete(d.prepared, app.Name)
+			delete(d.served, app.Name)
+		}
 	}
 	d.manifest = resolved
 	return true, nil
@@ -459,17 +477,21 @@ func (d *devLoop) regenerate(ctx context.Context) bool {
 	return true
 }
 
+func (d *devLoop) clearSeeded() bool {
+	seeded := len(d.sent)
+	maps.DeleteFunc(d.sent, func(_, sent string) bool { return sent == "" })
+	return len(d.sent) != seeded
+}
+
 func (d *devLoop) generate(ctx context.Context) error {
-	if !d.reload(ctx, d.filterApps(func(app manifestApp) bool {
-		_, running := d.sent[app.Name]
-		return running || len(app.resolved.Requires) != 0
-	})) {
-		return errUnstarted
-	}
+	failed := map[string]bool{}
 	for {
 		served, pending := map[string]*typegen.Served{}, map[string]bool{}
 		for _, app := range d.manifest.Apps {
-			if sent, running := d.sent[app.Name]; running {
+			if failed[app.Name] {
+				continue
+			}
+			if sent, running := d.sent[app.Name]; running && !app.resolved.Binding {
 				if answer, err := d.manager.appContract(ctx, d.session.Name, app.Name); err == nil {
 					served[app.Name] = answer
 				} else if sent != "" {
@@ -480,32 +502,62 @@ func (d *devLoop) generate(ctx context.Context) error {
 				pending[app.Name] = true
 			}
 		}
-		apps, last := d.manifest.Apps, len(pending) == 0
-		if !last {
-			apps = d.filterApps(func(app manifestApp) bool {
-				return slices.ContainsFunc(app.resolved.Requires, func(r string) bool { return pending[r] })
-			})
-		}
-		prepared, err := prepareContracts(ctx, apps, d.session.Apps, d.buildOptions, devContractTarget{session: d.session.Name, served: served})
-		if err != nil {
-			seeded := len(d.sent)
-			maps.DeleteFunc(d.sent, func(_, sent string) bool { return sent == "" })
-			if len(d.sent) != seeded {
-				return d.generate(ctx)
+		blocked := func(app manifestApp) bool {
+			for name := range app.resolved.expects {
+				if pending[name] || failed[name] {
+					return true
+				}
 			}
-			return err
+			return slices.ContainsFunc(app.resolved.Requires, func(r string) bool { return pending[r] || failed[r] })
 		}
-		for _, app := range apps {
-			if app.Path != "" {
+		if len(pending) > 0 {
+			progressed := false
+			for _, app := range d.manifest.Apps {
+				if !pending[app.Name] || blocked(app) {
+					continue
+				}
+				prepared, err := prepareContracts(ctx, []manifestApp{app}, d.session.Apps, d.buildOptions, devContractTarget{session: d.session.Name, served: served})
+				if err != nil {
+					if d.clearSeeded() {
+						return d.generate(ctx)
+					}
+					d.output.failed(app.Name, err.Error(), "")
+					failed[app.Name] = true
+					continue
+				}
 				d.prepared[app.Name], d.served[app.Name] = prepared, served[app.Name] != nil
+				if !d.reload(ctx, []manifestApp{app}) {
+					failed[app.Name] = true
+					continue
+				}
+				progressed = true
+			}
+			if progressed {
+				continue
 			}
 		}
-		if !d.reload(ctx, apps) {
+		apps := d.filterApps(func(app manifestApp) bool { return failed[app.Name] || blocked(app) })
+		if len(apps) > 0 {
+			prepared, err := prepareContracts(ctx, apps, d.session.Apps, d.buildOptions, devContractTarget{session: d.session.Name, served: served})
+			if err != nil {
+				if d.clearSeeded() {
+					return d.generate(ctx)
+				}
+				return err
+			}
+			for _, app := range apps {
+				if app.Path != "" {
+					d.prepared[app.Name], d.served[app.Name] = prepared, served[app.Name] != nil
+				}
+			}
+			if !d.reload(ctx, apps) {
+				return errUnstarted
+			}
+		}
+		if len(failed) > 0 {
 			return errUnstarted
 		}
-		if last {
-			return nil
-		}
+		return nil
 	}
 }
 
@@ -538,9 +590,15 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 		return err
 	}
 	cleanup, root := func() { _ = os.RemoveAll(directory) }, filepath.Join(directory, "source")
-	if _, err = snapshotSource(app, root); err == nil {
+	var fp string
+	if fp, err = snapshotSource(app, root); err == nil {
 		if prepared := d.prepared[app.Name]; prepared != nil {
 			err = prepared.WriteClients(app.Name, root)
+			if meta := prepared.Metadata()[app.Name]; meta != nil {
+				for _, alias := range slices.Sorted(maps.Keys(meta.Requires)) {
+					fp += "\x00" + alias + "=" + meta.Requires[alias]
+				}
+			}
 		}
 	}
 	var entry string
@@ -548,8 +606,9 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 		entry, err = sourceAppEntry(app, root)
 	}
 	var plan runtimecontract.Plan
+	var hook []string
 	if err == nil {
-		if plan, err = overlayPlan(root, entry, d.served[app.Name]); err != nil {
+		if plan, hook, err = overlayPlan(root, entry, d.served[app.Name]); err != nil {
 			err = fmt.Errorf("%s: %w", app.Name, err)
 		}
 	}
@@ -560,20 +619,33 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 		}
 	}
 	if err == nil && digester.Digest().String() != d.sent[app.Name] {
+		runHook := hook != nil && d.hooked[app.Name] != fp
+		if runHook {
+			plan.Prepare = append(slices.Clone(plan.Prepare), hook)
+			err = writeHolonFile(root, runtimecontract.PlanFile, plan)
+		}
 		d.output.status(app.Name, "building", ansi.ProgramStateWorking)
 		var overlay ocispec.Descriptor
 		var file string
 		var result protocol.ReloadAppResult
-		if overlay, file, err = packOverlay(ctx, root); err == nil {
-			err = d.manager.postOverlay(ctx, d.session.Name, app.Name, "source", file, &result)
+		if err == nil {
+			if overlay, file, err = packOverlay(ctx, root); err == nil {
+				err = d.manager.postOverlay(ctx, d.session.Name, app.Name, "source", file, &result)
+			}
 		}
 		if err == nil {
 			d.sent[app.Name] = digester.Digest().String()
+			if hook == nil {
+				delete(d.hooked, app.Name)
+			} else if runHook {
+				d.hooked[app.Name] = fp
+			}
 			_, _ = io.WriteString(d.output.logs(), result.Output)
 			d.record(ctx, app, overlay, file, cleanup)
 			return nil
 		}
 		delete(d.sent, app.Name)
+		delete(d.hooked, app.Name)
 	}
 	cleanup()
 	return err
@@ -732,17 +804,17 @@ func (m *Client) postOverlay(ctx context.Context, session, app, route, overlay s
 	}, result)
 }
 
-func overlayPlan(root, entry string, page bool) (runtimecontract.Plan, error) {
+func overlayPlan(root, entry string, page bool) (runtimecontract.Plan, []string, error) {
 	source := os.DirFS(root)
 	steps, err := recipe.Read(source)
 	if err != nil {
-		return runtimecontract.Plan{}, err
+		return runtimecontract.Plan{}, nil, err
 	}
 	inputs := digest.SHA256.Digester()
 	for _, name := range steps.Inputs {
 		data, err := fs.ReadFile(source, name)
 		if err != nil {
-			return runtimecontract.Plan{}, err
+			return runtimecontract.Plan{}, nil, err
 		}
 		_, _ = fmt.Fprintf(inputs.Hash(), "%s\x00%d\x00", name, len(data))
 		_, _ = inputs.Hash().Write(data)
@@ -751,5 +823,5 @@ func overlayPlan(root, entry string, page bool) (runtimecontract.Plan, error) {
 	if page {
 		plan.Prepare = steps.Build
 	}
-	return plan, nil
+	return plan, steps.PreDeploy, nil
 }
