@@ -1,7 +1,5 @@
-// Pre-sandbox static signature derivation for TypeScript apps using `holon-sh/signatures`.
-// Evaluates the checkout's `holon-sh/signatures` module inside a locked-down VM sandbox with
-// read-only fs and a host bridge restricted strictly to `typescript/sync`, `typescript/ast`,
-// and `typescript/package.json`.
+// Derives an app's tool signatures with its installed `holon-sh/signatures`, which runs in the sandbox with
+// read-only files. The app's own TypeScript runs outside the sandbox, as it does in `holon check`.
 import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";

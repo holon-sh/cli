@@ -798,21 +798,20 @@ func TestTypesGenerateFromInstallation(t *testing.T) {
 	}
 }
 
-func TestDeployEmitsSignaturesAndMaterializesParentTSConfig(t *testing.T) {
+func TestDeployShipsSignaturesAndTheWorkspaceTSConfig(t *testing.T) {
 	t.Parallel()
 	const sigBundle = `{"version":1,"files":{"server.ts":{"inspect":{"description":"Inspect order."}}}}`
 	checkoutContract := `{"serverInfo":{"name":"example.com/checkout","version":"1.0.0","description":"Checkout"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"inspect","inputSchema":{"type":"object"}}]}]}},"signatures":` + sigBundle + `}`
 	root := t.TempDir()
 	testfiles.Write(t, root, map[string]string{
-		"tsconfig.json":                     `{"compilerOptions":{"strict":true,"target":"ES2023","rootDir":"..","paths":{"@shared/*":["./shared/*"]}},"exclude":["apps/checkout/fixtures","apps/*/ignored","apps/orders/other","**/*.spec.ts"]}`,
-		"holon.yaml":                        "apps:\n  - name: orders\n    path: apps/orders\n  - name: checkout\n    path: apps/checkout\n  - name: checkout-preview\n    path: apps/checkout\n",
-		"apps/orders/package.json":          `{"private":true,"type":"module","dependencies":{"@modelcontextprotocol/server":"^2.6.0"}}`,
-		"apps/orders/server.ts":             `import { McpServer } from "@modelcontextprotocol/server"; export default new McpServer({ name: "example.com/orders", version: "1.0.0" });`,
-		"apps/orders/server.json":           `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`,
-		"apps/checkout/package.json":        `{"private":true,"type":"module","dependencies":{"holon-sh":"^0.0.1"}}`,
-		"apps/checkout/server.ts":           `import { App } from "holon-sh/app"; export default new App({});`,
-		"apps/checkout/fixtures/broken.ts":  `export const broken: number = "not a number";`,
-		"apps/checkout/server.json":         `{"name":"example.com/checkout","version":"1.0.0","description":"Checkout","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"requires":{"orders":{}}}}}}`,
+		"tsconfig.json":              `{"compilerOptions":{"strict":true,"target":"ES2023","rootDir":"..","paths":{"@shared/*":["./shared/*"]}},"exclude":["apps/checkout/fixtures","apps/*/ignored","apps/orders/other","**/*.spec.ts"],"files":[],"references":[{"path":"./shared"}]}`,
+		"holon.yaml":                 "apps:\n  - name: orders\n    path: apps/orders\n  - name: checkout\n    path: apps/checkout\n  - name: checkout-preview\n    path: apps/checkout\n",
+		"apps/orders/package.json":   `{"private":true,"type":"module","dependencies":{"@modelcontextprotocol/server":"^2.6.0"}}`,
+		"apps/orders/server.ts":      `import { McpServer } from "@modelcontextprotocol/server"; export default new McpServer({ name: "example.com/orders", version: "1.0.0" });`,
+		"apps/orders/server.json":    `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`,
+		"apps/checkout/package.json": `{"private":true,"type":"module","dependencies":{"holon-sh":"^0.0.1"}}`,
+		"apps/checkout/server.ts":    `import { App } from "holon-sh/app"; export default new App({});`,
+		"apps/checkout/server.json":  `{"name":"example.com/checkout","version":"1.0.0","description":"Checkout","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"requires":{"orders":{}}}}}}`,
 	})
 	h := newRunHarness(t)
 	h.grantHost = "admin." + h.baseHost
@@ -842,50 +841,22 @@ func TestDeployEmitsSignaturesAndMaterializesParentTSConfig(t *testing.T) {
 
 	builds.mu.Lock()
 	defer builds.mu.Unlock()
-	extractIdx := slices.IndexFunc(builds.calls, func(c buildCall) bool { return (c.app == "checkout" || c.app == "checkout-preview") && c.build.Freeze == nil })
-	freezeIdx := slices.IndexFunc(builds.calls, func(c buildCall) bool { return c.app == "checkout" && c.build.Freeze != nil })
-	previewFreezeIdx := slices.IndexFunc(builds.calls, func(c buildCall) bool { return c.app == "checkout-preview" && c.build.Freeze != nil })
-	if extractIdx < 0 || freezeIdx < 0 || previewFreezeIdx < 0 {
-		t.Fatalf("missing checkout/checkout-preview extract or freeze calls: %+v", builds.calls)
-	}
-	extractCall, freezeCall, previewFreezeCall := builds.calls[extractIdx], builds.calls[freezeIdx], builds.calls[previewFreezeIdx]
-	if !slices.Contains(extractCall.build.Run, ".holon/tooling/extract.mjs") {
-		t.Fatalf("checkout extract did not invoke extract.mjs: %v", extractCall.build.Run)
-	}
-	if !hasClient(extractCall.files, "generated/holon-sh", "lookup") {
-		t.Fatalf("checkout extract overlay missing topological orders client")
-	}
-	for name, call := range map[string]buildCall{"checkout": freezeCall, "checkout-preview": previewFreezeCall} {
-		if got := string(call.files[".holon/signatures.json"]); got != sigBundle {
-			t.Fatalf("%s frozen .holon/signatures.json = %q, want %q", name, got, sigBundle)
+	frozen := map[string]map[string][]byte{}
+	for _, call := range builds.calls {
+		if call.build.Freeze != nil {
+			frozen[call.app] = call.files
+		} else if call.app != "orders" && (!slices.Contains(call.build.Run, ".holon/tooling/extract.mjs") || !hasClient(call.files, "generated/holon-sh", "lookup")) {
+			t.Fatalf("checkout extraction ran %v without its dependency's client", call.build.Run)
 		}
 	}
-	var materialized struct {
-		CompilerOptions map[string]any `json:"compilerOptions"`
-		Exclude         []string       `json:"exclude"`
+	for _, app := range []string{"checkout", "checkout-preview"} {
+		if got := string(frozen[app][".holon/signatures.json"]); got != sigBundle {
+			t.Fatalf("%s signatures = %q, want %q", app, got, sigBundle)
+		}
 	}
-	if err := json.Unmarshal(freezeCall.files["tsconfig.json"], &materialized); err != nil || materialized.CompilerOptions["strict"] != true || materialized.CompilerOptions["rootDir"] != nil || materialized.CompilerOptions["paths"] != nil {
-		t.Fatalf("materialized tsconfig.json = %q (err=%v)", freezeCall.files["tsconfig.json"], err)
-	}
-	wantExclude := []string{"fixtures", "ignored", "**/*.spec.ts"}
-	if !slices.Equal(materialized.Exclude, wantExclude) {
-		t.Fatalf("materialized tsconfig.json exclude = %v, want %v", materialized.Exclude, wantExclude)
-	}
-
-	// Workspace solution tsconfig (files: [] + references) must not copy an empty files list into app snapshots.
-	solRoot := t.TempDir()
-	testfiles.Write(t, solRoot, map[string]string{
-		"tsconfig.json":         `{"compilerOptions":{"strict":true,"noEmit":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext"},"files":[],"references":[{"path":"./packages/shared"}]}`,
-		"apps/orders/server.ts": `export const ok: number = 1;`,
-	})
-	snapDir := filepath.Join(t.TempDir(), "snap")
-	testfiles.Write(t, snapDir, map[string]string{
-		"server.ts": `export const ok: number = 1;`,
-	})
-	ok(t, materializeTSConfig(filepath.Join(solRoot, "apps", "orders"), snapDir))
-	var solOut map[string]any
-	ok(t, json.Unmarshal([]byte(testfiles.Read(t, snapDir, "tsconfig.json")), &solOut))
-	if _, hasFiles := solOut["files"]; hasFiles {
-		t.Fatalf("solution parent tsconfig copied empty files list into snapshot: %v", solOut)
+	const want = `{"compilerOptions":{"strict":true,"target":"ES2023"},"exclude":["fixtures","ignored","**/*.spec.ts"]}`
+	var got bytes.Buffer
+	if err := json.Compact(&got, frozen["checkout"]["tsconfig.json"]); err != nil || got.String() != want {
+		t.Fatalf("tsconfig.json = %s, %v; want %s", &got, err, want)
 	}
 }
