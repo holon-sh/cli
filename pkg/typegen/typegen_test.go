@@ -1091,14 +1091,15 @@ export default {};
 		t.Fatalf("sandbox allowed host write to %s", marker)
 	}
 
-	shared := filepath.Join(t.TempDir(), "shared")
+	// Node.js denies reading /w/app itself, though not its contents, when /w/app-shared is granted too.
+	workspace := t.TempDir()
+	app, shared := filepath.Join(workspace, "app"), filepath.Join(workspace, "app-shared")
 	put(t, shared, "package.json", `{"private":true,"workspaces":["packages/*"]}`)
 	put(t, shared, "node_modules/valibot-stub/package.json", `{"name":"valibot-stub","type":"module","exports":{".":"./index.js"}}`)
 	put(t, shared, "node_modules/valibot-stub/index.js", `export const toolName = "read_linked";`)
 	put(t, shared, "packages/schemas/package.json", `{"name":"@acme/schemas","type":"module","exports":{".":"./index.js"}}`)
 	put(t, shared, "packages/schemas/index.js", `export { toolName } from "valibot-stub";`)
 
-	app := filepath.Join(t.TempDir(), "app")
 	put(t, app, ".gitignore", "node_modules\n")
 	put(t, app, "package.json", `{"type":"module"}`)
 	put(t, app, "server.json", `{"name":"example.com/app","version":"1.0.0","description":"App"}`)
@@ -1112,6 +1113,10 @@ export default createMcpHandler(() => {
 `)
 	ok(t, os.MkdirAll(filepath.Join(app, "node_modules", "@acme"), 0o755))
 	ok(t, os.Symlink(filepath.Join(shared, "packages", "schemas"), filepath.Join(app, "node_modules", "@acme", "schemas")))
+	err := Check(t.Context(), Consumer{Server: Path{Dir: app}}, Options{})
+	if _, crashed := errors.AsType[*RunnerError](err); err == nil || crashed {
+		t.Fatalf("Check with linked workspace package = %v", err)
+	}
 	doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{})
 	if err != nil || doc.Schema == nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "read_linked" {
 		t.Fatalf("ResolveDocument with linked workspace package and NODE_OPTIONS = %+v, %v", doc, err)
