@@ -499,7 +499,7 @@ func runGo(ctx context.Context, s *preparedSource, env []string) (*Served, error
 	if err != nil {
 		return nil, &missingPackage{language: "go", name: "go", diagnostic: err.Error()}
 	}
-	dir, err := os.MkdirTemp("", "holon-types-")
+	dir, err := os.MkdirTemp(os.Getenv("GOTMPDIR"), "holon-types-")
 	if err != nil {
 		return nil, err
 	}
