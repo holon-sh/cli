@@ -298,7 +298,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 	}
 	mu.Unlock()
 	for _, sc := range []struct{ name, operation, msg string }{
-		{"progress deadline", "", "prod: unready replacement"}, {"superseded", "", ""},
+		{"progress deadline", "", "prod: unready replacement"}, {"superseded", "", "superseded"},
 		{"rolled back", "deploy", "prod: no such file"}, {"superseded by a failed deploy", "later", "superseded"},
 	} {
 		t.Run(sc.name, func(t *testing.T) {
