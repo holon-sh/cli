@@ -975,40 +975,60 @@ func TestRegistrySourceResolution(t *testing.T) {
 }
 
 func TestValidateBinding(t *testing.T) {
-	const valid = `{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"}},"required":["app","session"]}`
-	const name = `"pattern":"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"`
-	properties := func(properties string) string {
-		return `{"type":"object","$defs":{"Name":{"type":"string"},"Loop":{"$ref":"#/$defs/Loop"}},"properties":{` + properties + `},"required":["app","session"]}`
-	}
+	const valid = `{"type":"object","properties":{}}`
 	for _, tc := range []struct {
 		name, input string
 		wantErr     bool
 	}{
-		{"the longest names Holon allows", properties(`"app":{"type":"string","minLength":1,"maxLength":49,` + name + `},"session":{"type":"string","maxLength":63,` + name + `}`), false},
-		{"reference", properties(`"app":{"$ref":"#/$defs/Name"},"session":{"$ref":"#/properties/app"}`), false},
-		{"draft 7", `{"$schema":"http://json-schema.org/draft-07/schema#","definitions":{"Binding":` + valid + `},"$ref":"#/definitions/Binding","additionalProperties":false}`, false},
-		{"draft 2019-09", `{"$schema":"https://json-schema.org/draft/2019-09/schema",` + valid[1:], false},
-		{"optional keys with an ECMA-262 pattern", `{"patternProperties":{"^x-(?!holon-)":{"type":"string"}},` + valid[1:], false},
-		{"optional parameter defined elsewhere", properties(`"app":{"type":"string"},"session":{"type":"string"},"note":{"$ref":"https://schemas.example.com/note.json#/$defs/Note"}`), false},
-		{"optional parameter with a broken reference", properties(`"app":{"type":"string"},"session":{"type":"string"},"note":{"$ref":"#/$defs/Missing"}`), true},
-		{"app defined elsewhere", properties(`"app":{"$ref":"https://schemas.example.com/app.json"},"session":{"type":"string"}`), true},
-		{"app refused by an ECMA-262 pattern", properties(`"app":{"type":"string","not":{"pattern":"^(?=[a-z0-9-]+$)"}},"session":{"type":"string"}`), true},
-		{"app refused by a code point escape", properties(`"app":{"type":"string","not":{"pattern":"^\\u{61}$"}},"session":{"type":"string"}`), true},
-		{"pattern that takes too long", properties(`"app":{"type":"string","not":{"pattern":"^(a+)+b$"}},"session":{"type":"string"}`), true},
-		{"optional session", strings.Replace(valid, `,"session"]`, `]`, 1), true},
-		{"non-string app", properties(`"app":{"type":"integer"},"session":{"type":"string"}`), true},
-		{"untyped app", properties(`"app":{},"session":{"type":"string"}`), true},
-		{"unresolvable reference", properties(`"app":{"$ref":"#/$defs/Missing"},"session":{"type":"string"}`), true},
-		{"app maxLength 48", properties(`"app":{"type":"string","maxLength":48},"session":{"type":"string"}`), true},
-		{"session maxLength 62", properties(`"app":{"type":"string"},"session":{"type":"string","maxLength":62}`), true},
-		{"narrower app pattern", properties(`"app":{"type":"string","pattern":"^prod-"},"session":{"type":"string"}`), true},
-		{"cyclic reference", properties(`"app":{"$ref":"#/$defs/Loop"},"session":{"type":"string"}`), true},
-		{"another required parameter", strings.Replace(valid, `"required":[`, `"required":["extra",`, 1), true},
+		{"object without properties", `{"type":"object"}`, false},
+		{"empty properties", valid, false},
+		{"strict empty properties", `{"type":"object","properties":{},"additionalProperties":false}`, false},
+		{"optional parameter", `{"type":"object","properties":{"note":{"type":"string"}}}`, false},
+		{"reference", `{"$defs":{"Empty":{"type":"object","properties":{}}},"$ref":"#/$defs/Empty"}`, false},
+		{"draft 7", `{"$schema":"http://json-schema.org/draft-07/schema#","definitions":{"Empty":{"type":"object","properties":{},"additionalProperties":false}},"$ref":"#/definitions/Empty"}`, false},
+		{"draft 2019-09", `{"$schema":"https://json-schema.org/draft/2019-09/schema","type":"object","properties":{}}`, false},
+		{"optional keys with an ECMA-262 pattern", `{"type":"object","patternProperties":{"^x-(?!holon-)":{"type":"string"}}}`, false},
+		{"optional parameter defined elsewhere", `{"type":"object","properties":{"note":{"$ref":"https://schemas.example.com/note.json#/$defs/Note"}}}`, false},
+		{"optional parameter via local defs to external schema", `{"type":"object","$defs":{"Note":{"$ref":"https://schemas.example.com/note.json"}},"properties":{"note":{"$ref":"#/$defs/Note"}}}`, false},
+		{"optional nested field named default with external schema", `{"type":"object","properties":{"options":{"type":"object","properties":{"default":{"$ref":"https://schemas.example.com/default.json"}}}}}`, false},
+		{"optional property name needing pointer escaping with external schema", `{"type":"object","properties":{"a/b~c%20":{"$ref":"https://schemas.example.com/note.json"}}}`, false},
+		{"optional external parameter beside local property reference", `{"type":"object","properties":{"app":{"type":"string"},"note":{"$ref":"https://schemas.example.com/note.json#/$defs/Note"}},"additionalProperties":{"$ref":"#/properties/app"}}`, false},
+		{"optional external parameter beside deep local property reference", `{"type":"object","properties":{"app":{"type":"object","properties":{"x":{"type":"string"}}},"note":{"$ref":"https://schemas.example.com/note.json#/$defs/Note"}},"additionalProperties":{"$ref":"#/properties/app/properties/x"}}`, false},
+		{"optional external parameter beside sibling local property reference", `{"type":"object","properties":{"app":{"type":"string"},"alias":{"$ref":"#/properties/app"},"note":{"$ref":"https://schemas.example.com/note.json#/$defs/Note"}}}`, false},
+		{"optional relative external reference under root id", `{"$id":"https://schemas.example.com/root.json","type":"object","properties":{"note":{"$ref":"note.json"}}}`, false},
+		{"optional external parameter with example containing id field", `{"type":"object","properties":{"note":{"$ref":"https://schemas.example.com/note.json","examples":[{"id":"123"}]}}}`, false},
+		{"optional external parameter with unused schema id", `{"type":"object","properties":{"note":{"$id":"https://example.com/note-option.json","$ref":"https://example.com/note.json"}}}`, false},
+		{"allOf referencing optional external parameter schema id", `{"type":"object","properties":{"note":{"$id":"https://example.com/note-option.json","$ref":"https://example.com/note.json"}},"allOf":[{"$ref":"https://example.com/note-option.json"}]}`, true},
+		{"allOf referencing optional external parameter anchor", `{"type":"object","properties":{"note":{"$anchor":"opt","$ref":"https://example.com/note.json"}},"allOf":[{"$ref":"#opt"}]}`, true},
+		{"dynamicAnchor override in property with external ref and required field", `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","$dynamicRef":"base.json#input","$defs":{"Base":{"$id":"base.json","$dynamicAnchor":"input","type":"object"},"Remote":{"$ref":"https://schemas.example.com/remote.json"}},"properties":{"options":{"$dynamicAnchor":"input","required":["token"],"$ref":"#/$defs/Remote"}}}`, true},
+		{"optional external parameter beside broken local reference", `{"type":"object","properties":{"bad":{"$ref":"#/$defs/Missing"},"note":{"$ref":"https://schemas.example.com/note.json#/$defs/Note"}}}`, true},
+		{"allOf referencing optional external parameter", `{"type":"object","properties":{"note":{"$ref":"https://schemas.example.com/note.json#/$defs/Note"}},"allOf":[{"$ref":"#/properties/note"}]}`, true},
+		{"allOf referencing defs with external schema", `{"type":"object","$defs":{"Note":{"$ref":"https://schemas.example.com/note.json"}},"properties":{"note":{"$ref":"#/$defs/Note"}},"allOf":[{"$ref":"#/$defs/Note"}]}`, true},
+		{"required app and session", `{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"}},"required":["app","session"]}`, true},
+		{"required parameter", `{"type":"object","properties":{"extra":{"type":"string"}},"required":["extra"]}`, true},
+		{"required parameter defined elsewhere", `{"type":"object","properties":{"extra":{"$ref":"https://schemas.example.com/extra.json"}},"required":["extra"]}`, true},
+		{"minProperties", `{"type":"object","minProperties":1}`, true},
+		{"string schema", `{"type":"string"}`, true},
+		{"boolean true schema", `true`, true},
+		{"boolean false schema", `false`, true},
+		{"untyped empty schema", `{}`, true},
+		{"nullable object", `{"type":["object","null"]}`, true},
+		{"object or boolean", `{"type":["object","boolean"]}`, true},
+		{"object or number", `{"type":["object","number"]}`, true},
+		{"object or string", `{"type":["object","string"]}`, true},
+		{"object or array", `{"type":["object","array"]}`, true},
+		{"optional parameter with a broken reference", `{"type":"object","properties":{"note":{"$ref":"#/$defs/Missing"}}}`, true},
+		{"root defined elsewhere", `{"$ref":"https://schemas.example.com/binding.json"}`, true},
+		{"cyclic reference", `{"$defs":{"Loop":{"$ref":"#/$defs/Loop"}},"$ref":"#/$defs/Loop"}`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			contract := &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(tc.input)}, {Name: protocol.ToolUnbind, Input: json.RawMessage(valid)}}}
-			if err := ValidateBinding(contract); (err != nil) != tc.wantErr {
-				t.Fatalf("ValidateBinding = %v, want err=%t", err, tc.wantErr)
+			for _, tools := range [][]Tool{
+				{{Name: protocol.ToolBind, Input: json.RawMessage(tc.input)}, {Name: protocol.ToolUnbind, Input: json.RawMessage(valid)}},
+				{{Name: protocol.ToolBind, Input: json.RawMessage(valid)}, {Name: protocol.ToolUnbind, Input: json.RawMessage(tc.input)}},
+			} {
+				if err := ValidateBinding(&Contract{Tools: tools}); (err != nil) != tc.wantErr {
+					t.Fatalf("ValidateBinding = %v, want err=%t", err, tc.wantErr)
+				}
 			}
 		})
 	}

@@ -256,8 +256,9 @@ func TestAddAppRejectsMultipleDocuments(t *testing.T) {
 
 func TestBindings(t *testing.T) {
 	bindingDesc := `{"name":"example.com/db","version":"1.0.0","description":"DB","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"binding":true}}}}`
-	validBinding := "from mcp.server import MCPServer\nserver = MCPServer('db')\n@server.tool()\ndef bind(app: str, session: str) -> dict[str, object]:\n    return {}\n@server.tool()\ndef unbind(app: str, session: str) -> None:\n    pass\n"
-	invalidBinding := "from mcp.server import MCPServer\nserver = MCPServer('db')\n@server.tool()\ndef bind(app: str, session: str) -> dict[str, object]:\n    return {}\n"
+	validBinding := "from mcp.server import MCPServer\nserver = MCPServer('db')\n@server.tool()\ndef bind() -> dict[str, object]:\n    return {}\n@server.tool()\ndef unbind() -> None:\n    pass\n"
+	invalidBinding := "from mcp.server import MCPServer\nserver = MCPServer('db')\n@server.tool()\ndef bind() -> dict[str, object]:\n    return {}\n"
+	legacyBinding := "from mcp.server import MCPServer\nserver = MCPServer('db')\n@server.tool()\ndef bind(app: str, session: str) -> dict[str, object]:\n    return {}\n@server.tool()\ndef unbind(app: str, session: str) -> None:\n    pass\n"
 	consumerDesc := func(holon string) string {
 		return `{"name":"example.com/consumer","version":"1.0.0","description":"Consumer","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{` + holon + `}}}}`
 	}
@@ -266,6 +267,8 @@ func TestBindings(t *testing.T) {
 	testfiles.Write(t, standalone, map[string]string{"server.json": bindingDesc, "server.py": validBinding})
 	run(t, false, "check", standalone)
 	testfiles.Write(t, standalone, map[string]string{"server.py": invalidBinding})
+	run(t, true, "check", standalone)
+	testfiles.Write(t, standalone, map[string]string{"server.py": legacyBinding})
 	run(t, true, "check", standalone)
 
 	root, err := filepath.EvalSymlinks(t.TempDir())
