@@ -380,6 +380,9 @@ func validateBindingInput(raw json.RawMessage) error {
 	if root, ok := doc.(map[string]any); ok && errors.As(err, &external) {
 		if properties, ok := root["properties"].(map[string]any); ok {
 			maps.DeleteFunc(properties, func(name string, prop any) bool {
+				if declaresAnchorOrID(prop) {
+					return false
+				}
 				probe := map[string]any{"properties": map[string]any{name: prop}}
 				for _, key := range []string{"$schema", "$id", "id", "$defs", "definitions", "$vocabulary"} {
 					if v, exists := root[key]; exists {
@@ -408,4 +411,37 @@ func validateBindingInput(raw json.RawMessage) error {
 		}
 	}
 	return nil
+}
+
+func declaresAnchorOrID(v any) bool {
+	switch v := v.(type) {
+	case map[string]any:
+		for k, member := range v {
+			switch k {
+			case "$id", "id", "$anchor", "$dynamicAnchor":
+				if _, ok := member.(string); ok {
+					return true
+				}
+			case "$recursiveAnchor":
+				if _, ok := member.(bool); ok {
+					return true
+				}
+			case "properties", "$defs", "definitions", "patternProperties", "dependentSchemas", "dependencies":
+				if named, ok := member.(map[string]any); ok {
+					for _, s := range named {
+						if declaresAnchorOrID(s) {
+							return true
+						}
+					}
+				}
+			case "additionalProperties", "unevaluatedProperties", "propertyNames", "contains", "items", "prefixItems", "additionalItems", "unevaluatedItems", "not", "if", "then", "else", "contentSchema", "allOf", "anyOf", "oneOf":
+				if declaresAnchorOrID(member) {
+					return true
+				}
+			}
+		}
+	case []any:
+		return slices.ContainsFunc(v, declaresAnchorOrID)
+	}
+	return false
 }
