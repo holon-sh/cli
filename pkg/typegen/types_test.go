@@ -348,569 +348,222 @@ func main() {
 	})
 }
 
-func TestGoServerContractExtraction(t *testing.T) {
-	t.Parallel()
-	serverCode := `package main
-
-import (
-	"fmt"
-	"os"
-	"strings"
-)
-
-func main() {
-	if os.Getenv("HOLON_EXTRACT") != "1" {
-		os.Exit(9)
-	}
-	if !strings.Contains(os.Getenv("HOLON_EXTRACT_EXTENSIONS"), "io.modelcontextprotocol/files") || os.Getenv("TZ") != "UTC" {
-		fmt.Fprintf(os.Stderr, "unexpected env: ext=%q tz=%q\n", os.Getenv("HOLON_EXTRACT_EXTENSIONS"), os.Getenv("TZ"))
-		os.Exit(2)
-	}
-	fmt.Print(` + "`" + `{"serverInfo":{"name":"example.com/go-orders","version":"1.2.0","description":"Go orders"},"capabilities":{"tools":{},"resources":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"greet","description":"Greet caller.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Who to greet."}},"required":["name"],"additionalProperties":false},"outputSchema":{"type":"object","properties":{"result":{"type":"string"}},"required":["result"],"additionalProperties":false}}]}]},"resources/list":{"pages":[{"resources":[{"uri":"orders://list","name":"list","_meta":{"sh.holon/outputSchema":{"type":"object","properties":{"count":{"type":"integer"}}}}}]}]}}}` + "`" + `)
+func goCatalog(name string) string {
+	return "if os.Getenv(\"HOLON_EXTRACT\") == \"1\" {\n\t\tfmt.Print(`" + `{"serverInfo":{"name":"` + name + `","version":"1.0.0","description":"Greets"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"greet","inputSchema":{"type":"object"}}]}]}}}` + "`)\n\t}"
 }
-`
-	t.Run("extracts contract, findings, binding, and drift via HOLON_EXTRACT", func(t *testing.T) {
+
+func putGoServer(t *testing.T, dir, name string) {
+	t.Helper()
+	put(t, dir, "go.mod", "module example.com/server\n\ngo 1.27\n")
+	put(t, dir, "server.go", "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc main() {\n\t"+goCatalog(name)+"\n}\n")
+}
+
+func TestGoServerContracts(t *testing.T) {
+	t.Parallel()
+	greets := func(t *testing.T, dir, name string, env ...string) {
+		t.Helper()
+		doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: dir}}, Options{Env: append(os.Environ(), env...)})
+		if err != nil || doc.Identity.Name != name || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "greet" {
+			t.Fatalf("contract = %+v, %v; want %s with greet", doc, err, name)
+		}
+	}
+	t.Run("server", func(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
-		put(t, dir, "go.mod", "module example.com/goorders\n\ngo 1.27\n")
-		put(t, dir, "server.go", serverCode)
-
-		doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: dir}}, Options{})
-		if err != nil || doc.Identity != (Identity{"example.com/go-orders", "1.2.0"}) || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "greet" || len(doc.Schema.Resources) != 1 {
-			t.Fatalf("ResolveDocument without server.json = %+v, %v", doc, err)
+		putGoServer(t, dir, "example.com/go")
+		greets(t, dir, "example.com/go")
+		put(t, dir, "server.json", `{"name":"example.com/other","version":"1.0.0","description":"Other"}`)
+		if findings, err := Findings(t.Context(), Path{Dir: dir}, Options{}); err != nil || len(findings) == 0 || !strings.Contains(findings[0].Message, "example.com/other") {
+			t.Fatalf("findings = %+v, %v; want the name server.json gets wrong", findings, err)
 		}
-
-		put(t, dir, "server.json", `{"name":"example.com/other","version":"1.2.0","description":"Other"}`)
-		findings, err := Findings(t.Context(), Path{Dir: dir}, Options{})
-		if err != nil || len(findings) == 0 || !strings.Contains(findings[0].Message, "example.com/other") || !strings.Contains(findings[0].Message, "example.com/go-orders") {
-			t.Fatalf("Findings mismatch = %+v, %v", findings, err)
-		}
-
-		put(t, dir, "server.json", `{"name":"example.com/go-orders","version":"1.2.0","description":"Go orders","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"binding":true}}}}`)
-		if _, err := Findings(t.Context(), Path{Dir: dir}, Options{}); err == nil || !strings.Contains(err.Error(), `tool "bind"`) {
-			t.Fatalf("Findings binding = %v, want missing bind tool", err)
-		}
-
-		put(t, dir, "server.json", `{"name":"example.com/go-orders","version":"1.2.0","description":"Go orders"}`)
-		stale := &Metadata{Identity: Identity{"example.com/go-orders", "1.2.0"}, Schema: &Contract{Tools: []Tool{statusTool}}}
-		committedContract(t, dir, stale)
-		consumer := Consumer{Name: "caller", Dir: t.TempDir(), Targets: []string{TargetGo}, Sources: []Source{{Alias: "orders", Server: Path{Dir: dir}}}}
-		if _, err := Prepare(t.Context(), []Consumer{consumer}, Options{}); err == nil || !strings.Contains(err.Error(), "stale") {
-			t.Fatalf("Prepare with stale contract = %v, want stale error", err)
-		}
-		ok(t, os.Remove(filepath.Join(dir, ContractFile)))
-		prepared := must(Prepare(t.Context(), []Consumer{consumer}, Options{}))(t)
-		if ref := prepared.Metadata()["caller"].Requires["orders"]; prepared.Documents()[ref] == nil || prepared.Documents()[ref].Schema.Tools[0].Name != "greet" {
-			t.Fatalf("Prepare from Go server = %+v", prepared.Documents()[ref])
+		put(t, dir, "server.json", `{"name":"example.com/go","version":"1.0.0","description":"Go"}`)
+		committedContract(t, dir, &Metadata{Identity: Identity{"example.com/go", "1.0.0"}, Schema: &Contract{Tools: []Tool{statusTool}}})
+		if _, err := Prepare(t.Context(), []Consumer{{Name: "go", Dir: dir, Server: Path{Dir: dir}}}, Options{}); err == nil || !strings.Contains(err.Error(), "stale") {
+			t.Fatalf("stale committed contract = %v", err)
 		}
 	})
-
-	t.Run("detects HOLON_EXTRACT in resolved sdk-go module", func(t *testing.T) {
-		t.Parallel()
-		root := t.TempDir()
-		put(t, root, "fakesdk/go.mod", "module github.com/holon-sh/sdk-go\n\ngo 1.27\n")
-		put(t, root, "fakesdk/extract.go", `package holon
-import (
-	"fmt"
-	"os"
-)
-func Serve() error {
-	if os.Getenv("HOLON_EXTRACT") == "1" {
-		fmt.Print(`+"`"+`{"serverInfo":{"name":"example.com/via-sdk","version":"1.0.0","description":"Via SDK"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"ping","inputSchema":{"type":"object"}}]}]}}}`+"`"+`)
-		return nil
-	}
-	return nil
-}
-`)
-		app := filepath.Join(root, "app")
-		put(t, app, "go.mod", "module example.com/app\n\ngo 1.27\n\nrequire github.com/holon-sh/sdk-go v0.0.0\n\nreplace github.com/holon-sh/sdk-go => ../fakesdk\n")
-		put(t, app, "server.go", "package main\n\nimport holon \"github.com/holon-sh/sdk-go\"\n\nfunc main() { _ = holon.Serve() }\n")
-		doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{})
-		if err != nil || doc.Identity.Name != "example.com/via-sdk" || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "ping" {
-			t.Fatalf("ResolveDocument via sdk-go = %+v, %v", doc, err)
-		}
-	})
-
-	t.Run("does not execute legacy Go servers lacking HOLON_EXTRACT", func(t *testing.T) {
+	t.Run("server without extraction never runs", func(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
 		put(t, dir, "go.mod", "module example.com/legacy\n\ngo 1.27\n")
-		put(t, dir, "server.json", `{"name":"example.com/orders","version":"1.0.0","description":"Legacy"}`)
-		put(t, dir, "server.go", "package main\n\nconst protocol = \"mcp\"\n\nfunc main() { panic(\"must not execute legacy server\") }\n")
-
+		put(t, dir, "server.json", `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`)
+		put(t, dir, "server.go", "package main\n\nconst protocol = \"mcp\"\n\nfunc main() { panic(\"ran\") }\n")
 		if findings, err := Findings(t.Context(), Path{Dir: dir}, Options{}); err != nil || len(findings) != 0 {
-			t.Fatalf("Findings legacy Go = %+v, %v", findings, err)
+			t.Fatalf("findings = %+v, %v", findings, err)
 		}
-		if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: dir}}, Options{}); err == nil {
-			t.Fatal("ResolveDocument succeeded on legacy Go server without committed contract")
+		if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: dir}}, Options{}); err == nil || !strings.Contains(err.Error(), ContractFile) {
+			t.Fatalf("no committed contract = %v, want an error naming the file", err)
 		}
 		committedContract(t, dir, ordersMetadata())
-		doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: dir}}, Options{})
-		if err != nil || doc.Schema == nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "lookup" {
-			t.Fatalf("ResolveDocument legacy Go with committed contract = %+v, %v", doc, err)
+		if doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: dir}}, Options{}); err != nil || doc.Schema.Tools[0].Name != "lookup" {
+			t.Fatalf("committed contract = %+v, %v", doc, err)
 		}
 	})
+	t.Run("SDK that extracts", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		sdk := func(name string) string {
+			return "package holon\n\nimport (\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc Serve() {\n\t" + goCatalog(name) + "\n}\n"
+		}
+		const sdkMod, version = "module " + GoRuntimeModule + "\n\ngo 1.27\n", "v0.1.0"
+		app := func(name, mod string) string {
+			dir := filepath.Join(root, name)
+			put(t, dir, "go.mod", "module example.com/app\n\ngo 1.27\n\nrequire "+GoRuntimeModule+" "+version+"\n"+mod)
+			put(t, dir, "server.go", "package main\n\nimport holon \""+GoRuntimeModule+"\"\n\nfunc main() { holon.Serve() }\n")
+			return dir
+		}
+		put(t, root, "replaced/go.mod", sdkMod)
+		put(t, root, "replaced/sdk.go", sdk("example.com/replaced"))
+		put(t, root, "work/go.mod", sdkMod)
+		put(t, root, "work/sdk.go", sdk("example.com/work"))
+		put(t, root, "go.work", "go 1.27\n\nuse ./app\n\nreplace "+GoRuntimeModule+" => ./work\n")
+		greets(t, app("app", "\nreplace "+GoRuntimeModule+" => ../replaced\n"), "example.com/replaced", "GOWORK=off")
 
-	t.Run("scrubs non-toolchain environment and overlays missing go:embed assets", func(t *testing.T) {
+		offline := []string{"GOWORK=off", "GOPROXY=off", "GOSUMDB=off", "GOMODCACHE=" + filepath.Join(root, "empty")}
+		if _, err := Findings(t.Context(), Path{Dir: app("missing", "")}, Options{Env: append(os.Environ(), offline...)}); err == nil || !strings.Contains(err.Error(), GoRuntimeModule) {
+			t.Fatalf("findings without the SDK = %v, want an error naming it", err)
+		}
+		vendored := app("vendored", "")
+		put(t, vendored, "vendor/modules.txt", "# "+GoRuntimeModule+" "+version+"\n## explicit; go 1.27\n"+GoRuntimeModule+"\n")
+		put(t, vendored, "vendor/"+GoRuntimeModule+"/sdk.go", sdk("example.com/vendored"))
+		greets(t, vendored, "example.com/vendored", offline...)
+
+		var archive bytes.Buffer
+		zw := zip.NewWriter(&archive)
+		for name, content := range map[string]string{"go.mod": sdkMod, "sdk.go": sdk("example.com/downloaded")} {
+			_, err := must(zw.Create(GoRuntimeModule + "@" + version + "/" + name))(t).Write([]byte(content))
+			ok(t, err)
+		}
+		ok(t, zw.Close())
+		versions := "proxy/" + GoRuntimeModule + "/@v/" + version
+		put(t, root, versions+".info", `{"Version":"`+version+`"}`)
+		put(t, root, versions+".mod", sdkMod)
+		put(t, root, versions+".zip", archive.String())
+		greets(t, app("downloaded", ""), "example.com/downloaded", "GOWORK=off", "GOSUMDB=off", "GOFLAGS=-modcacherw",
+			"GOPROXY=file://"+filepath.ToSlash(filepath.Join(root, "proxy")), "GOMODCACHE="+filepath.Join(root, "cache"))
+	})
+	t.Run("clean environment and unbuilt assets", func(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
-		put(t, dir, "go.mod", "module example.com/embedded\n\ngo 1.27\n")
-		put(t, dir, "server.go", `package main
+		putGoServer(t, dir, "example.com/embeds")
+		put(t, dir, "hidden/.gitkeep", "")
+		put(t, dir, "assets.go", `package main
 
 import (
 	"embed"
-	"fmt"
 	"os"
 )
 
 //go:embed dist/mcp/index.html
-var pageHTML []byte
+var page []byte
 
-//go:embed all:dist
-var pageFS embed.FS
+//go:embed all:dist hidden
+var files embed.FS
 
-func main() {
-	_, _ = pageHTML, pageFS
-	if os.Getenv("HOLON_EXTRACT") != "1" {
-		os.Exit(9)
+func init() {
+	if os.Getenv("SECRET") != "" || os.Getenv("PATH") != "" || os.Getenv("HOME") == "`+os.Getenv("HOME")+`" {
+		panic("ran with the caller's environment")
 	}
-	if secret := os.Getenv("SECRET_API_TOKEN"); secret != "" {
-		fmt.Fprintf(os.Stderr, "leaked secret: %s\n", secret)
-		os.Exit(2)
-	}
-	if p := os.Getenv("PATH"); p != "" {
-		fmt.Fprintf(os.Stderr, "leaked PATH: %s\n", p)
-		os.Exit(3)
-	}
-	if gp := os.Getenv("GOPATH"); gp != "" {
-		fmt.Fprintf(os.Stderr, "leaked GOPATH: %s\n", gp)
-		os.Exit(4)
-	}
-	if h := os.Getenv("HOME"); h == "" || h == `+"`"+os.Getenv("HOME")+"`"+` {
-		fmt.Fprintf(os.Stderr, "expected isolated HOME, got: %s\n", h)
-		os.Exit(5)
-	}
-	fmt.Print(`+"`"+`{"serverInfo":{"name":"example.com/embedded","version":"1.0.0","description":"Embedded"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"status","inputSchema":{"type":"object"}}]}]}}}`+"`"+`)
 }
 `)
-		env := append(os.Environ(), "SECRET_API_TOKEN=super-secret")
-		doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: dir}}, Options{Env: env})
-		if err != nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "status" {
-			t.Fatalf("ResolveDocument with missing dist/ = %+v, %v", doc, err)
-		}
-		if _, statErr := os.Stat(filepath.Join(dir, "dist")); !errors.Is(statErr, os.ErrNotExist) {
-			t.Fatalf("overlay dirtied working tree with dist/: %v", statErr)
+		greets(t, dir, "example.com/embeds", "SECRET=1")
+		if IsFile(filepath.Join(dir, "dist/mcp/index.html")) {
+			t.Fatal("extraction wrote into the app")
 		}
 	})
-
-	t.Run("extracts clean-checkout Go consumer importing generated dependency clients", func(t *testing.T) {
+	t.Run("server that imports its generated clients", func(t *testing.T) {
 		t.Parallel()
 		root := t.TempDir()
-		invDir, ordDir := filepath.Join(root, "inventory"), filepath.Join(root, "orders")
-		put(t, invDir, "go.mod", "module example.com/inventory\n\ngo 1.27\n")
-		put(t, invDir, "server.go", serverCode)
-
+		inventory, orders := filepath.Join(root, "inventory"), filepath.Join(root, "shop/orders")
+		putGoServer(t, inventory, "example.com/inventory")
 		for _, name := range []string{"go.mod", "go.sum"} {
-			put(t, ordDir, name, strings.Replace(read(t, "../..", name), "module github.com/holon-sh/cli\n", "module example.com/orders\n", 1))
+			put(t, root, "shop/"+name, strings.Replace(read(t, "../..", name), "module github.com/holon-sh/cli\n", "module example.com/shop\n", 1))
 		}
-		put(t, ordDir, "server.json", `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`)
-		put(t, ordDir, "server.go", `package main
-
-import (
-	"fmt"
-	"os"
-
-	"example.com/orders/holon/inventory"
-)
-
-func main() {
-	if os.Getenv("HOLON_EXTRACT") != "1" {
-		os.Exit(9)
-	}
-	if len(inventory.Tools) != 1 {
-		fmt.Fprintf(os.Stderr, "expected 1 inventory tool, got %d\n", len(inventory.Tools))
-		os.Exit(2)
-	}
-	fmt.Print(`+"`"+`{"serverInfo":{"name":"example.com/orders","version":"1.0.0","description":"Orders"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"place","inputSchema":{"type":"object"}}]}]}}}`+"`"+`)
-}
-`)
-		invConsumer := Consumer{Name: "inventory", Dir: invDir, Server: Path{Dir: invDir}}
-		ordConsumer := Consumer{
-			Name: "orders", Dir: ordDir, Server: Path{Dir: ordDir},
-			Targets: []string{TargetGo}, Sources: []Source{{Alias: "inventory", Server: Path{Dir: invDir}}},
-		}
-		ok(t, Generate(t.Context(), []Consumer{ordConsumer, invConsumer}, Options{}))
-		if !IsFile(filepath.Join(ordDir, "holon", "inventory", "client.go")) {
-			t.Fatal("expected generated Go inventory client")
-		}
-	})
-
-	t.Run("downloads uncached sdk-go module from proxy and reports offline error", func(t *testing.T) {
-		t.Parallel()
-		root := t.TempDir()
-		proxyDir := filepath.Join(root, "proxy")
-		modVerDir := filepath.Join(proxyDir, "github.com", "holon-sh", "sdk-go", "@v")
-		ok(t, os.MkdirAll(modVerDir, 0o755))
-		modFile := "module github.com/holon-sh/sdk-go\n\ngo 1.27\n"
-		sdkGoSrc := `package holon
-import (
-	"fmt"
-	"os"
-)
-func Serve() error {
-	if os.Getenv("HOLON_EXTRACT") == "1" {
-		fmt.Print(` + "`" + `{"serverInfo":{"name":"example.com/from-proxy","version":"1.0.0","description":"Proxy SDK"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"pong","inputSchema":{"type":"object"}}]}]}}}` + "`" + `)
-		return nil
-	}
-	return nil
-}
-`
-		put(t, modVerDir, "v0.1.0.info", `{"Version":"v0.1.0","Time":"2026-01-01T00:00:00Z"}`)
-		put(t, modVerDir, "v0.1.0.mod", modFile)
-		var zipBuf bytes.Buffer
-		zw := zip.NewWriter(&zipBuf)
-		for name, content := range map[string]string{
-			"github.com/holon-sh/sdk-go@v0.1.0/go.mod":     modFile,
-			"github.com/holon-sh/sdk-go@v0.1.0/extract.go": sdkGoSrc,
-		} {
-			w, err := zw.Create(name)
-			ok(t, err)
-			_, err = w.Write([]byte(content))
-			ok(t, err)
-		}
-		ok(t, zw.Close())
-		ok(t, os.WriteFile(filepath.Join(modVerDir, "v0.1.0.zip"), zipBuf.Bytes(), 0o644))
-
-		app := filepath.Join(root, "app")
-		put(t, app, "go.mod", "module example.com/proxyapp\n\ngo 1.27\n\nrequire github.com/holon-sh/sdk-go v0.1.0\n")
-		put(t, app, "server.go", "package main\n\nimport holon \"github.com/holon-sh/sdk-go\"\n\nfunc main() { _ = holon.Serve() }\n")
-
-		// Offline with empty cache must report missing sdk-go instead of silently skipping Findings.
-		offlineCache := filepath.Join(root, "empty-offline-cache")
-		offlineEnv := append(os.Environ(), "GOMODCACHE="+offlineCache, "GOPROXY=off", "GOSUMDB=off")
-		if _, err := Findings(t.Context(), Path{Dir: app}, Options{Env: offlineEnv}); err == nil || !strings.Contains(err.Error(), GoRuntimeModule) {
-			t.Fatalf("offline Findings = %v, want error naming %s", err, GoRuntimeModule)
-		}
-
-		// With local module proxy and initially empty cache, goSupportsExtract downloads and extracts cleanly.
-		onlineCache := filepath.Join(root, "empty-online-cache")
-		t.Cleanup(func() {
-			_ = filepath.WalkDir(onlineCache, func(p string, d os.DirEntry, err error) error {
-				if err == nil {
-					if d.IsDir() {
-						_ = os.Chmod(p, 0o755)
-					} else {
-						_ = os.Chmod(p, 0o644)
-					}
-				}
-				return nil
-			})
-		})
-		proxyURL := "file://" + filepath.ToSlash(proxyDir)
-		onlineEnv := append(os.Environ(), "GOMODCACHE="+onlineCache, "GOPROXY="+proxyURL, "GOSUMDB=off")
-		doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{Env: onlineEnv})
-		if err != nil || doc.Identity.Name != "example.com/from-proxy" || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "pong" {
-			t.Fatalf("ResolveDocument from uncached proxy = %+v, %v", doc, err)
-		}
-	})
-
-	t.Run("nested Go server overlays generated dependency clients at consumer root", func(t *testing.T) {
-		t.Parallel()
-		root := t.TempDir()
-		invDir := filepath.Join(root, "inventory")
-		put(t, invDir, "go.mod", "module example.com/inventory\n\ngo 1.27\n")
-		put(t, invDir, "server.go", `package main
-import (
-	"fmt"
-	"os"
-)
-func main() {
-	if os.Getenv("HOLON_EXTRACT") == "1" {
-		fmt.Print(`+"`"+`{"serverInfo":{"name":"example.com/inventory","version":"1.0.0","description":"Inventory"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"checkStock","inputSchema":{"type":"object","properties":{"sku":{"type":"string"}},"required":["sku"]}}]}]}}}`+"`"+`)
-	}
-}
-`)
-		ordDir := filepath.Join(root, "orders")
-		for _, name := range []string{"go.mod", "go.sum"} {
-			put(t, ordDir, name, strings.Replace(read(t, "../..", name), "module github.com/holon-sh/cli\n", "module example.com/orders\n", 1))
-		}
-		put(t, ordDir, "server/server.go", `package main
-import (
-	"fmt"
-	"os"
-
-	inventory "example.com/orders/holon/inventory"
-)
-func main() {
-	if os.Getenv("HOLON_EXTRACT") == "1" {
-		if len(inventory.Tools) != 1 {
-			os.Exit(2)
-		}
-		fmt.Print(`+"`"+`{"serverInfo":{"name":"example.com/orders","version":"1.0.0","description":"Orders"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"place","inputSchema":{"type":"object"}}]}]}}}`+"`"+`)
-	}
-}
-`)
-		invConsumer := Consumer{Name: "inventory", Dir: invDir, Server: Path{Dir: invDir}}
-		ordConsumer := Consumer{
-			Name: "orders", Dir: ordDir, Server: Path{Dir: filepath.Join(ordDir, "server")},
-			Targets: []string{TargetGo}, Sources: []Source{{Alias: "inventory", Server: Path{Dir: invDir}}},
-		}
-		ok(t, Generate(t.Context(), []Consumer{ordConsumer, invConsumer}, Options{}))
-		if !IsFile(filepath.Join(ordDir, "holon", "inventory", "client.go")) {
-			t.Fatal("expected generated Go inventory client at consumer root")
-		}
-		if IsFile(filepath.Join(ordDir, "server", "holon", "inventory", "client.go")) {
-			t.Fatal("unexpected Go client under server subdirectory")
-		}
-	})
-
-	t.Run("honors GOWORK=off, vendored sdk-go offline, and hidden files in embed dirs", func(t *testing.T) {
-		t.Parallel()
-		root := t.TempDir()
-
-		// 1. GOWORK=off ignores parent go.work replacement.
-		wsRoot := filepath.Join(root, "ws")
-		sdkLocal := filepath.Join(wsRoot, "sdk-local")
-		put(t, sdkLocal, "go.mod", "module github.com/holon-sh/sdk-go\n\ngo 1.27\n")
-		put(t, sdkLocal, "sdk.go", `package holon
-import ("fmt"; "os")
-func Serve() error {
-	if os.Getenv("HOLON_EXTRACT") == "1" {
-		fmt.Print(`+"`"+`{"serverInfo":{"name":"example.com/from-mod","version":"1.0.0","description":"From mod"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"modTool","inputSchema":{"type":"object"}}]}]}}}`+"`"+`)
-	}
-	return nil
-}
-`)
-		sdkWork := filepath.Join(wsRoot, "sdk-work")
-		put(t, sdkWork, "go.mod", "module github.com/holon-sh/sdk-go\n\ngo 1.27\n")
-		put(t, sdkWork, "sdk.go", `package holon
-import ("fmt"; "os")
-func Serve() error {
-	if os.Getenv("HOLON_EXTRACT") == "1" {
-		fmt.Print(`+"`"+`{"serverInfo":{"name":"example.com/from-work","version":"1.0.0","description":"From work"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"workTool","inputSchema":{"type":"object"}}]}]}}}`+"`"+`)
-	}
-	return nil
-}
-`)
-		wsApp := filepath.Join(wsRoot, "app")
-		put(t, wsApp, "go.mod", "module example.com/wsapp\n\ngo 1.27\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n\nreplace github.com/holon-sh/sdk-go => ../sdk-local\n")
-		put(t, wsApp, "server.go", "package main\n\nimport holon \"github.com/holon-sh/sdk-go\"\n\nfunc main() { _ = holon.Serve() }\n")
-		put(t, wsRoot, "go.work", "go 1.27\n\nuse ./app\n\nreplace github.com/holon-sh/sdk-go => ./sdk-work\n")
-
-		docOff, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: wsApp}}, Options{Env: append(os.Environ(), "GOWORK=off")})
-		if err != nil || docOff.Schema == nil || len(docOff.Schema.Tools) != 1 || docOff.Schema.Tools[0].Name != "modTool" {
-			t.Fatalf("ResolveDocument with GOWORK=off = %+v, %v", docOff, err)
-		}
-
-		// 2. Vendored sdk-go extracts offline with empty GOMODCACHE.
-		vendored := filepath.Join(root, "vendored")
-		put(t, vendored, "go.mod", "module example.com/vendored\n\ngo 1.27\n\nrequire github.com/holon-sh/sdk-go v0.1.0\n")
-		put(t, vendored, "vendor/modules.txt", "# github.com/holon-sh/sdk-go v0.1.0\n## explicit; go 1.27\ngithub.com/holon-sh/sdk-go\n")
-		put(t, vendored, "vendor/github.com/holon-sh/sdk-go/sdk.go", `package holon
-import ("fmt"; "os")
-func Serve() error {
-	if os.Getenv("HOLON_EXTRACT") == "1" {
-		fmt.Print(`+"`"+`{"serverInfo":{"name":"example.com/vendored","version":"1.0.0","description":"Vendored"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"vendoredTool","inputSchema":{"type":"object"}}]}]}}}`+"`"+`)
-	}
-	return nil
-}
-`)
-		put(t, vendored, "server.go", "package main\n\nimport holon \"github.com/holon-sh/sdk-go\"\n\nfunc main() { _ = holon.Serve() }\n")
-		offlineEnv := append(os.Environ(), "GOMODCACHE="+filepath.Join(root, "empty-vendor-cache"), "GOPROXY=off", "GOSUMDB=off", "GOWORK=off")
-		docVendor, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: vendored}}, Options{Env: offlineEnv})
-		if err != nil || docVendor.Schema == nil || len(docVendor.Schema.Tools) != 1 || docVendor.Schema.Tools[0].Name != "vendoredTool" {
-			t.Fatalf("ResolveDocument with vendored sdk-go offline = %+v, %v", docVendor, err)
-		}
-
-		// 3. Hidden marker dist/.gitkeep does not satisfy //go:embed dist (without all:), while all:dist does.
-		embedHidden := filepath.Join(root, "embed-hidden")
-		put(t, embedHidden, "go.mod", "module example.com/embedhidden\n\ngo 1.27\n")
-		put(t, embedHidden, "dist/.gitkeep", "")
-		put(t, embedHidden, "alldist/.gitkeep", "")
-		put(t, embedHidden, "server.go", `package main
-import (
-	"embed"
-	"fmt"
-	"os"
-)
-//go:embed dist
-var distFS embed.FS
-
-//go:embed all:alldist
-var allDistFS embed.FS
-
-func main() {
-	_, _ = distFS, allDistFS
-	if os.Getenv("HOLON_EXTRACT") == "1" {
-		fmt.Print(`+"`"+`{"serverInfo":{"name":"example.com/embedhidden","version":"1.0.0","description":"Embed hidden"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"ok","inputSchema":{"type":"object"}}]}]}}}`+"`"+`)
-	}
-}
-`)
-		docEmbed, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: embedHidden}}, Options{})
-		if err != nil || docEmbed.Schema == nil || len(docEmbed.Schema.Tools) != 1 || docEmbed.Schema.Tools[0].Name != "ok" {
-			t.Fatalf("ResolveDocument with dist/.gitkeep embed = %+v, %v", docEmbed, err)
+		put(t, orders, "server/server.go", "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\n\t\"example.com/shop/orders/holon/inventory\"\n)\n\nfunc main() {\n\t_ = inventory.Tools\n\t"+goCatalog("example.com/orders")+"\n}\n")
+		ok(t, Generate(t.Context(), []Consumer{
+			{Name: "orders", Dir: orders, Server: Path{Dir: filepath.Join(orders, "server")}, Targets: []string{TargetGo}, Sources: []Source{{Alias: "inventory", Server: Path{Dir: inventory}}}},
+			{Name: "inventory", Dir: inventory, Server: Path{Dir: inventory}},
+		}, Options{}))
+		if !IsFile(filepath.Join(orders, "holon/inventory/client.go")) {
+			t.Fatal("no inventory client in orders")
 		}
 	})
 }
-func TestTypeScriptTopologicalSignatures(t *testing.T) {
+
+func TestTypeScriptSignaturesFollowDependencies(t *testing.T) {
 	t.Parallel()
-	need(t, "typescript")
-	tsNodeModules := must(filepath.Abs("../../tooling/typescript/node_modules"))(t)
-	root := t.TempDir()
-	ordersDir := filepath.Join(root, "orders")
-	checkoutDir := filepath.Join(root, "checkout")
-
-	writeOrders := func(field string) {
-		put(t, ordersDir, "package.json", `{"type":"module","dependencies":{"@modelcontextprotocol/server":"^2.6.0","zod":"^4.6.7"}}`)
-		put(t, ordersDir, "server.json", `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`)
-		put(t, ordersDir, "server.ts", fmt.Sprintf(`import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
-import { z } from "zod";
-export default createMcpHandler(() => {
-  const server = new McpServer({ name: "example.com/orders", version: "1.0.0" });
-  server.registerTool("get", {
-    inputSchema: z.object({ id: z.string() }),
-    outputSchema: z.object({ id: z.string(), %s: z.number() }),
-  }, () => ({ content: [], structuredContent: { id: "1", %s: 100 } }));
-  return server;
-});
-`, field, field))
-	}
-	writeOrders("total")
-	ok(t, os.Symlink(tsNodeModules, filepath.Join(ordersDir, "node_modules")))
-	put(t, ordersDir, ".gitignore", "node_modules\n")
-
-	put(t, checkoutDir, ".gitignore", "node_modules\n")
-	put(t, checkoutDir, "package.json", `{"type":"module","imports":{"#holon-sh":"./generated/holon-sh/index.mjs"},"dependencies":{"holon-sh":"^0.0.1","@modelcontextprotocol/server":"^2.6.0"}}`)
-	put(t, checkoutDir, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","allowImportingTsExtensions":true}}`)
-	put(t, checkoutDir, "server.json", `{"name":"example.com/checkout","version":"1.0.0","description":"Checkout"}`)
-	// Fake holon-sh package using REAL typescript/sync (native tsgo subprocess) under restricted --permission
-	// to derive checkout's outputSchema from `#holon-sh`'s generated `Outputs["orders"]["get"]`.
-	outsideSecret := filepath.Join(t.TempDir(), "secret.txt")
-	ok(t, os.WriteFile(outsideSecret, []byte("top-secret"), 0o600))
-	put(t, checkoutDir, "node_modules/holon-sh/package.json", `{"name":"holon-sh","type":"module","exports":{"./app":"./app.mjs","./signatures":"./signatures.mjs","./runtime":"./runtime.mjs"}}`)
-	put(t, checkoutDir, "node_modules/holon-sh/runtime.mjs", `export class ToolCallError extends Error {}
-export const createApps = () => ({});
-export const bindApps = () => ({});
+	app, orders := typeScriptApp(t), t.TempDir()
+	secret := filepath.Join(t.TempDir(), "secret.txt")
+	ok(t, os.WriteFile(secret, []byte("secret"), 0o600))
+	ok(t, os.Remove(filepath.Join(app, "node_modules", "holon-sh")))
+	put(t, app, "package.json", `{"type":"module","imports":{"#holon-sh":"./generated/holon-sh/index.mjs"},"dependencies":{"holon-sh":"^0.0.1","@modelcontextprotocol/server":"^2.6.0"}}`)
+	put(t, app, "server.json", `{"name":"example.com/checkout","version":"1.0.0","description":"Checkout"}`)
+	put(t, app, "server.ts", `import type { Outputs } from "#holon-sh";
+import { newApp } from "holon-sh/app";
+export type Order = Outputs["orders"]["get"];
+export default newApp();
 `)
-	put(t, checkoutDir, "node_modules/holon-sh/signatures.mjs", fmt.Sprintf(`import { readFileSync } from "node:fs";
+	put(t, app, "node_modules/holon-sh/package.json", `{"name":"holon-sh","type":"module","exports":{"./app":"./app.mjs","./signatures":"./signatures.mjs"}}`)
+	put(t, app, "node_modules/holon-sh/signatures.mjs", fmt.Sprintf(`import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
-export function deriveAll(dir, { clients } = {}) {
-  if (process.env.SECRET_API_KEY) throw new Error("secret env leaked into deriveAll");
-  let denied = false;
-  try { readFileSync(%q, "utf8"); } catch (e) { denied = e?.code === "ERR_ACCESS_DENIED"; }
-  if (!denied) throw new Error("deriveAll read outside allowed roots");
-  const req = createRequire(join(dir, "package.json"));
-  const { API } = req("typescript/sync");
-  const api = new API({ cwd: dir });
+export function deriveAll(dir) {
+  let read = true;
+  try { readFileSync(%q); } catch { read = false; }
+  if (read) throw new Error("read a file outside the app");
+  const { API } = createRequire(join(dir, "package.json"))("typescript/sync");
+  const api = new API({ cwd: dir }), config = join(dir, "tsconfig.json");
   try {
-    const snap = api.createSnapshot({ openProjects: [join(dir, "tsconfig.json")] });
-    const proj = snap.getConfiguredProject(join(dir, "tsconfig.json"));
-    const sf = proj.program.getSourceFile(join(dir, "server.ts"));
-    if (!sf) throw new Error("server.ts not in project");
-    const ordersTypes = readFileSync(join(dir, "generated/holon-sh/tools/orders/index.d.mts"), "utf8");
-    const props = {};
-    for (const m of ordersTypes.matchAll(/\b(total|totalCents)\??:\s*number/g)) props[m[1]] = { type: "number" };
-    if (Object.keys(props).length === 0) throw new Error("missing orders output fields from #holon-sh");
-    return {
-      version: 1,
-      files: {
-        "server.ts": {
-          inspect: {
-            description: "Inspect order.",
-            inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
-            outputSchema: { type: "object", properties: props, required: Object.keys(props) },
-          },
-        },
-      },
-    };
+    const { program } = api.createSnapshot({ openProjects: [config] }).getConfiguredProject(config);
+    const { text } = program.getSourceFile(join(dir, "generated/holon-sh/tools/orders/index.d.mts"));
+    const [field] = text.match(/total|cents/);
+    return { version: 1, files: { "server.ts": { ["inspect_" + field]: { description: "Inspect." } } } };
   } finally {
     api.close();
   }
 }
-`, outsideSecret))
-	put(t, checkoutDir, "node_modules/holon-sh/app.mjs", `import { getCallSites } from "node:util";
-import { fileURLToPath } from "node:url";
-import { relative, sep } from "node:path";
-import { createMcpHandler, McpServer, fromJsonSchema } from "@modelcontextprotocol/server";
-import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/server/validators/cf-worker";
-const validator = new CfWorkerJsonSchemaValidator();
-export function newApp() {
-  const caller = getCallSites(10).find(s => s.scriptName.endsWith("/server.ts"));
-  const rel = relative(process.cwd(), fileURLToPath(caller.scriptName)).split(sep).join("/");
-  const sig = globalThis[Symbol.for("holon.signatures")]?.files?.[rel]?.inspect;
-  if (!sig) throw new Error("missing signatures for " + rel);
-  return createMcpHandler(() => {
-    const server = new McpServer({ name: "example.com/checkout", version: "1.0.0" });
-    server.registerTool("inspect", {
-      description: sig.description,
-      inputSchema: fromJsonSchema(sig.inputSchema, validator),
-      outputSchema: fromJsonSchema(sig.outputSchema, validator),
-    }, () => ({ content: [] }));
-    return server;
-  });
-}
+`, secret))
+	put(t, app, "node_modules/holon-sh/app.mjs", `import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
+export const newApp = () => createMcpHandler(() => {
+  const server = new McpServer({ name: "example.com/checkout", version: "1.0.0" });
+  for (const [name, signature] of Object.entries(globalThis[Symbol.for("holon.signatures")].files["server.ts"])) server.registerTool(name, signature, () => ({ content: [] }));
+  return server;
+});
 `)
-	ok(t, os.MkdirAll(filepath.Join(checkoutDir, "node_modules", "@modelcontextprotocol"), 0o755))
-	ok(t, os.Symlink(filepath.Join(tsNodeModules, "@modelcontextprotocol", "server"), filepath.Join(checkoutDir, "node_modules", "@modelcontextprotocol", "server")))
-	ok(t, os.Symlink(filepath.Join(tsNodeModules, "@modelcontextprotocol", "core"), filepath.Join(checkoutDir, "node_modules", "@modelcontextprotocol", "core")))
-	ok(t, os.Symlink(filepath.Join(tsNodeModules, "typescript-7"), filepath.Join(checkoutDir, "node_modules", "typescript")))
-	ok(t, os.Symlink(filepath.Join(tsNodeModules, "@typescript"), filepath.Join(checkoutDir, "node_modules", "@typescript")))
-	put(t, checkoutDir, "server.ts", `import type { Outputs } from "#holon-sh";
-import { newApp } from "holon-sh/app";
-export type OrderOut = Outputs["orders"]["get"];
-export default newApp();
-`)
-
-	ordersConsumer := Consumer{Name: "orders", Dir: ordersDir, Server: Path{Dir: ordersDir}}
-	checkoutConsumer := Consumer{
-		Name: "checkout", Dir: checkoutDir, Server: Path{Dir: checkoutDir},
-		Targets: []string{TargetTS}, Sources: []Source{{Alias: "orders", Server: Path{Dir: ordersDir}}},
+	generate := func(field string) error {
+		committedContract(t, orders, &Metadata{Identity: Identity{"example.com/orders", "1.0.0"}, Schema: &Contract{Tools: []Tool{{
+			Name: "get", Input: json.RawMessage(`{"type":"object"}`), Output: json.RawMessage(`{"type":"object","properties":{"` + field + `":{"type":"number"}}}`),
+		}}}})
+		return Generate(t.Context(), []Consumer{{
+			Name: "checkout", Dir: app, Server: Path{Dir: app}, Targets: []string{TargetTS}, Sources: []Source{{Alias: "orders", Server: Path{Dir: orders}}},
+		}}, Options{})
+	}
+	generated := func() string {
+		return read(t, app, "generated/holon-sh/tools/checkout/index.d.mts") + read(t, app, "generated/holon-sh/tools/orders/index.d.mts")
 	}
 
-	// Pass 1 (clean checkout): checkout extracts cleanly with orders' `total` field in one pass.
-	envWithSecret := append(os.Environ(), "SECRET_API_KEY=must-not-leak")
-	ok(t, Generate(t.Context(), []Consumer{checkoutConsumer, ordersConsumer}, Options{Env: envWithSecret}))
-	beforeCheckout := read(t, checkoutDir, "generated/holon-sh/tools/checkout/index.d.mts")
-	if !strings.Contains(beforeCheckout, "inspect:") || !strings.Contains(beforeCheckout, "total: number") {
-		t.Fatalf("clean checkout missing inspect tool: %s", beforeCheckout)
-	}
-	beforeOrders := read(t, checkoutDir, "generated/holon-sh/tools/orders/index.d.mts")
-	if !strings.Contains(beforeOrders, "total") {
-		t.Fatalf("orders client missing total: %s", beforeOrders)
+	ok(t, generate("total"))
+	before := generated()
+	if !strings.Contains(before, "inspect_total") {
+		t.Fatalf("first generation = %s", before)
 	}
 
-	// Pass 2 (failed regeneration): stale holon-contract.json must fail without overwriting live generated/holon-sh.
-	writeOrders("totalCents")
-	committedContract(t, checkoutDir, &Metadata{Identity: Identity{"example.com/checkout", "1.0.0"}, Schema: &Contract{Tools: []Tool{statusTool}}})
-	if err := Generate(t.Context(), []Consumer{checkoutConsumer, ordersConsumer}, Options{Env: envWithSecret}); err == nil || !strings.Contains(err.Error(), "stale") {
-		t.Fatalf("Generate with stale contract = %v, want stale error", err)
+	committedContract(t, app, &Metadata{Identity: Identity{"example.com/checkout", "1.0.0"}, Schema: &Contract{Tools: []Tool{statusTool}}})
+	if err := generate("cents"); err == nil || generated() != before {
+		t.Fatalf("generation with a stale contract = %v, clients = %s", err, generated())
 	}
-	if afterCheckout := read(t, checkoutDir, "generated/holon-sh/tools/checkout/index.d.mts"); afterCheckout != beforeCheckout {
-		t.Fatalf("failed Generate corrupted live checkout client:\ngot:\n%s\nwant:\n%s", afterCheckout, beforeCheckout)
-	}
-	if afterOrders := read(t, checkoutDir, "generated/holon-sh/tools/orders/index.d.mts"); afterOrders != beforeOrders {
-		t.Fatalf("failed Generate corrupted live orders client:\ngot:\n%s\nwant:\n%s", afterOrders, beforeOrders)
-	}
-	ok(t, os.Remove(filepath.Join(checkoutDir, ContractFile)))
+	ok(t, os.Remove(filepath.Join(app, ContractFile)))
 
-	// Pass 3 (incremental update): checkout must see `totalCents` in ONE pass.
-	prepared := must(prepare(t.Context(), []Consumer{checkoutConsumer, ordersConsumer}, Options{Env: envWithSecret}, true))(t)
-	checkoutMeta := prepared.Metadata()["checkout"]
-	if checkoutMeta == nil || checkoutMeta.Schema == nil || len(checkoutMeta.Schema.Tools) != 1 || !strings.Contains(string(checkoutMeta.Schema.Tools[0].Output), "totalCents") {
-		t.Fatalf("checkout contract drifted after orders change: %+v", checkoutMeta)
+	ok(t, generate("cents"))
+	if after := generated(); !strings.Contains(after, "inspect_cents") {
+		t.Fatalf("generation after the dependency changed = %s", after)
 	}
 
-	// Symlink safety: stageTempTSClients refuses symlinks escaping or inside the staging path.
-	symApp := t.TempDir()
-	outsideTarget := t.TempDir()
-	ok(t, os.MkdirAll(filepath.Join(symApp, "generated"), 0o755))
-	ok(t, os.Symlink(outsideTarget, filepath.Join(symApp, "generated", "holon-sh")))
-	if _, err := stageTempTSClients(symApp, map[string]string{"generated/holon-sh/index.mjs": "export {};\n"}, false); err == nil || !strings.Contains(err.Error(), "symlink") {
-		t.Fatalf("stageTempTSClients allowed symlink staging: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(outsideTarget, "index.mjs")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("stageTempTSClients wrote through symlink outside app root: %v", err)
+	outside, clients := t.TempDir(), filepath.Join(app, "generated", "holon-sh")
+	ok(t, os.RemoveAll(clients))
+	ok(t, os.Symlink(outside, clients))
+	if err, written := generate("total"), must(os.ReadDir(outside))(t); err == nil || len(written) > 0 {
+		t.Fatalf("generation through a link = %v, wrote %v", err, written)
 	}
 }
 

@@ -23,7 +23,6 @@ const extensions = [".ts", ".tsx", ".mts", ".js", ".mjs", ".cjs", ".json", "/ind
 export class MissingPackage extends Error {}
 
 export function createSandbox(root, vendor, clients, { signatures, freshClients = false, deriveMode = false } = {}) {
-  root = realpath(root);
   vendor = vendor && existsSync(vendor) ? realpath(vendor) : "";
   const context = vm.createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false } });
   for (const name of ["URL", "URLSearchParams", "Headers", "Request", "Response", "ReadableStream", "TextEncoder", "TextDecoder", "AbortController", "AbortSignal", "Event", "EventTarget", "TransformStream"]) context[name] = globalThis[name];
@@ -280,7 +279,6 @@ export function createSandbox(root, vendor, clients, { signatures, freshClients 
 }
 
 export function checkImports(root, entry) {
-  root = realpath(root);
   const paths = tsconfigPaths(root), boundaries = new Set([root]), seen = new Set(), vendored = new Set(), undeclared = new Set();
   const start = candidate(join(root, entry));
   for (const queue = start ? [start] : []; queue.length; ) {

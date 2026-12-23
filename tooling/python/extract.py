@@ -148,12 +148,15 @@ async def catalog(
     servers = {
         k: v for k, v in vars(module).items() if isinstance(v, (MCPServer, Server))
     }
-    if "server" not in servers:
+    if "server" in servers:
+        server = servers["server"]
+    elif getattr(servers.get("app"), "__holon_app__", False) is True:
+        server = servers["app"]
+    else:
         found = ", ".join(sorted(servers)) or "none"
         raise LookupError(
             f"expose an MCPServer or Server as the module attribute server (found {found})"
         )
-    server = servers["server"]
 
     # A lifespan is the server's startup, which an in-process Client enters before listing
     # (https://github.com/modelcontextprotocol/python-sdk/blob/v2.3.0/src/mcp/client/client.py#L118).
@@ -203,6 +206,72 @@ def diagnostic(error: BaseException) -> str:
     return f"Traceback (most recent call last):\n{''.join(trace)}"
 
 
+def _alias_bare_entry(module_name: str, path: Path, module: ModuleType) -> None:
+    bare = path.stem
+    if (
+        bare == module_name
+        or bare in sys.modules
+        or not bare.isidentifier()
+        or bare in sys.stdlib_module_names
+    ):
+        return
+    bare_spec = importlib.util.find_spec(bare)
+    if (
+        bare_spec is not None
+        and bare_spec.origin
+        and Path(bare_spec.origin).resolve() == path.resolve()
+    ):
+        sys.modules[bare] = module
+
+
+def load_entry(root: Path, entry: str) -> ModuleType:
+    path = root / entry
+    resolved = path.resolve()
+    rel_parts = Path(entry).with_suffix("").parts
+    module_name = path.stem
+    if len(rel_parts) > 1 and all(part.isidentifier() for part in rel_parts):
+        for i in range(1, len(rel_parts)):
+            pkg_parts = rel_parts[:i]
+            pkg_name = ".".join(pkg_parts)
+            if pkg_name in sys.modules:
+                continue
+            pkg_dir = root.joinpath(*pkg_parts)
+            init_file = pkg_dir / "__init__.py"
+            if init_file.is_file():
+                pkg_spec = importlib.util.spec_from_file_location(
+                    pkg_name, init_file, submodule_search_locations=[str(pkg_dir)]
+                )
+                if pkg_spec is None or pkg_spec.loader is None:
+                    raise ImportError(f"cannot import {init_file}")
+                pkg_mod = sys.modules[pkg_name] = importlib.util.module_from_spec(
+                    pkg_spec
+                )
+                pkg_spec.loader.exec_module(pkg_mod)
+            else:
+                pkg_spec = importlib.machinery.ModuleSpec(
+                    pkg_name, None, is_package=True
+                )
+                pkg_spec.submodule_search_locations = [str(pkg_dir)]
+                sys.modules[pkg_name] = importlib.util.module_from_spec(pkg_spec)
+        module_name = ".".join(rel_parts)
+    candidates = (
+        [sys.modules[module_name]] if module_name in sys.modules else []
+    ) + list(sys.modules.values())
+    for existing in candidates:
+        existing_file = getattr(existing, "__file__", None)
+        if isinstance(existing_file, str) and Path(existing_file).resolve() == resolved:
+            sys.modules.setdefault(module_name, existing)
+            _alias_bare_entry(module_name, path, existing)
+            return existing
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot import {path}")
+    module = sys.modules[module_name] = importlib.util.module_from_spec(spec)
+    _alias_bare_entry(module_name, path, module)
+    spec.loader.exec_module(module)
+    return module
+
+
 if __name__ == "__main__":
     if os.environ.get("HOLON_EXTRACT") != "1":
         os.execve(
@@ -224,11 +293,7 @@ if __name__ == "__main__":
     loop = Loop()
     try:
         freeze(root)
-        spec = importlib.util.spec_from_file_location(path.stem, path)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"cannot import {path}")
-        module = sys.modules[path.stem] = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        module = load_entry(root, entry)
         result = loop.run_until_complete(
             catalog(module, json.loads(extensions_json), methods)
         )

@@ -4,6 +4,8 @@ import sys
 from pathlib import Path
 from textwrap import dedent
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 LIFESPAN = """
     from contextlib import asynccontextmanager
@@ -29,6 +31,15 @@ LOW_LEVEL = """
     async def tools(context, params):
         return types.ListToolsResult(tools=[types.Tool(name="lookup", input_schema={"type": "object"})])
     server = Server("low", on_list_tools=tools, lifespan=lifespan)
+"""
+APP = """
+    from mcp.server import MCPServer
+    class App(MCPServer):
+        __holon_app__ = True
+    app = App("orders")
+    @app.tool()
+    def lookup(id: str) -> str:
+        return id
 """
 FROZEN = """
     import os, random, time
@@ -83,6 +94,17 @@ def extract(
     }
 
 
+def tools(
+    root: Path,
+    entry: str,
+    clients: dict[str, str] | None = None,
+    *,
+    fresh: bool = False,
+) -> list[str]:
+    result = extract(root, entry, clients, fresh=fresh)
+    return sorted(tool["name"] for tool in result["tools"])
+
+
 def test_the_bundle_extracts_each_servers_catalog(tmp_path):
     orders = write(
         tmp_path / "orders",
@@ -96,61 +118,6 @@ def test_the_bundle_extracts_each_servers_catalog(tmp_path):
     [read] = extract(orders, "src/server.py")["tools"]
     assert [read["name"], read["description"]] == ["read", "Read an order"]
     assert [tool["name"] for tool in extract(low)["tools"]] == ["lookup"]
-
-
-def test_virtual_dependency_client_packages_support_relative_imports(tmp_path):
-    checkout = write(
-        tmp_path / "checkout",
-        {
-            "server.py": """
-                from mcp.server import MCPServer
-                from holon.apps import apps
-
-                server = MCPServer("checkout")
-
-                @server.tool(description=apps.orders.label)
-                def inspect(id: str) -> str:
-                    return id
-            """,
-        },
-    )
-    clients = {
-        "holon/apps/__init__.py": (
-            "from . import orders\nclass _Apps:\n    orders = orders\napps = _Apps()\n"
-        ),
-        "holon/apps/orders/__init__.py": "from .client import label\n",
-        "holon/apps/orders/client.py": 'label = "Inspect order via virtual client"\n',
-    }
-    [tool] = extract(checkout, clients=clients)["tools"]
-    assert [tool["name"], tool["description"]] == [
-        "inspect",
-        "Inspect order via virtual client",
-    ]
-
-    # With stale on-disk holon/apps missing a newly added dependency, --fresh-clients overrides disk.
-    stale_checkout = write(
-        tmp_path / "stale_checkout",
-        {
-            "holon/apps/__init__.py": "class _Apps:\n    pass\napps = _Apps()\n",
-            "server.py": """
-                from mcp.server import MCPServer
-                from holon.apps import apps
-
-                server = MCPServer("checkout")
-
-                @server.tool(description=apps.orders.label)
-                def inspect(id: str) -> str:
-                    return id
-            """,
-        },
-    )
-    stale_fail = extract(stale_checkout, clients=clients, fresh=False)
-    assert "AttributeError" in stale_fail["diagnostic"], stale_fail
-    [fresh_tool] = extract(stale_checkout, clients=clients, fresh=True)["tools"]
-    assert [fresh_tool["name"], fresh_tool["description"]] == [
-        "inspect",
-        "Inspect order via virtual client",
-    ]
 
 
 def test_module_scope_environment_clock_and_randomness_give_one_contract(
@@ -199,3 +166,95 @@ def test_module_must_expose_server_attribute(tmp_path):
         assert "LookupError" in result["diagnostic"], result
         assert "module attribute server" in result["diagnostic"], result
         assert expected in result["diagnostic"], result
+
+
+def test_a_server_is_preferred_to_an_app(tmp_path):
+    source = (
+        APP
+        + """
+    server = MCPServer("primary")
+    @server.tool()
+    def primary() -> str:
+        return "ok"
+"""
+    )
+    assert tools(write(tmp_path, {"server.py": source}), "server.py") == ["primary"]
+
+
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        pytest.param(
+            {
+                "src/__init__.py": "TAG = 1",
+                "src/server.py": "from . import TAG\nfrom .app import app",
+                "src/app.py": APP,
+            },
+            ["lookup"],
+            id="package",
+        ),
+        pytest.param(
+            {
+                "src/__init__.py": """
+                    from .server import app
+                    @app.tool()
+                    def extra() -> str:
+                        return "ok"
+                """,
+                "src/server.py": APP,
+            },
+            ["extra", "lookup"],
+            id="package that imports its server",
+        ),
+        pytest.param(
+            {
+                "src/server.py": APP + "    import extra",
+                "src/extra.py": """
+                    from server import app
+                    @app.tool()
+                    def extra() -> str:
+                        return "ok"
+                """,
+            },
+            ["extra", "lookup"],
+            id="module that imports its server by file name",
+        ),
+    ],
+)
+def test_a_nested_server_loads_once(tmp_path, files, expected):
+    assert tools(write(tmp_path, files), "src/server.py") == expected
+
+
+def test_a_client_loads_without_its_parent_package(tmp_path):
+    source = """
+        from generated.apps import label
+        from mcp.server import MCPServer
+        server = MCPServer("orders")
+        @server.tool(name=label)
+        def ping() -> str:
+            return "ok"
+    """
+    clients = {"generated/apps/__init__.py": "label = 'stubbed'"}
+    assert tools(write(tmp_path, {"server.py": source}), "server.py", clients) == [
+        "stubbed"
+    ]
+
+
+def test_fresh_clients_replace_the_ones_on_disk(tmp_path):
+    source = """
+        from holon.apps import label
+        from mcp.server import MCPServer
+        server = MCPServer("checkout")
+        @server.tool(name=label)
+        def ping() -> str:
+            return "ok"
+    """
+    app = write(
+        tmp_path, {"server.py": source, "holon/apps/__init__.py": "label = 'disk'"}
+    )
+    clients = {
+        "holon/apps/__init__.py": "from .orders import label",
+        "holon/apps/orders.py": "label = 'fresh'",
+    }
+    assert tools(app, "server.py", clients) == ["disk"]
+    assert tools(app, "server.py", clients, fresh=True) == ["fresh"]

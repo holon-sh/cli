@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -66,8 +67,8 @@ var (
 )
 
 type manifestSpec struct {
-	Origin  string        `json:"origin,omitempty" jsonschema:"Installation this project runs on, such as acme.holon.tools. --origin and HOLON_ORIGIN override it."`
-	Apps    []manifestApp `json:"apps,omitempty" jsonschema:"Applications in this project."`
+	Origin  string
+	Apps    []manifestApp
 	file    string
 	sources []manifestApp
 }
@@ -81,14 +82,10 @@ type resolvedApp struct {
 }
 
 type manifestApp struct {
-	Mount      string `json:"mount,omitempty" jsonschema:"Browser path; defaults to /APP. Use / for the origin root."`
-	Name       string `json:"name" jsonschema:"Unique app DNS label."`
-	Image      string `json:"image,omitempty" jsonschema:"SHA-256-pinned OCI image."`
-	Descriptor string `json:"descriptor,omitempty" jsonschema:"Image apps only: relative path of the image's server.json, which declares its inputs, egress and the apps it requires."`
-	Path       string `json:"path,omitempty" jsonschema:"Relative source directory."`
-	registry   *protocol.RegistryRef
-	remote     string
-	resolved   resolvedApp
+	manifest.App
+	registry *protocol.RegistryRef
+	remote   string
+	resolved resolvedApp
 }
 
 func poll(ctx context.Context, interval time.Duration, fn func(context.Context) (bool, error)) error {
@@ -111,7 +108,7 @@ func parseManifest(data []byte, file string) (manifestSpec, error) {
 	}
 	apps := make([]manifestApp, len(parsed.Apps))
 	for i, a := range parsed.Apps {
-		apps[i] = manifestApp{Mount: a.Mount, Name: a.Name, Image: a.Image, Descriptor: a.Descriptor, Path: a.Path}
+		apps[i] = manifestApp{App: a}
 	}
 	return manifestSpec{Origin: parsed.Origin, Apps: apps, file: file}, nil
 }
@@ -134,7 +131,7 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 		if _, exists := lookup[source.Alias]; exists {
 			return nil, fmt.Errorf("app %s is declared twice", source.Alias)
 		}
-		app := manifestApp{Name: source.Alias}
+		app := manifestApp{App: manifest.App{Name: source.Alias}}
 		switch server := source.Server.(type) {
 		case typegen.Path:
 			app.Path = server.Dir
@@ -191,7 +188,7 @@ func (lookup manifestAppLookup) app(name string) (manifestApp, error) {
 	if _, statErr := os.Stat(filepath.Join(p, "server.json")); err != nil || statErr != nil {
 		return manifestApp{}, fmt.Errorf("unknown app %q", name)
 	}
-	return manifestApp{Name: name, Path: p}, nil
+	return manifestApp{App: manifest.App{Name: name, Path: p}}, nil
 }
 
 func resolveManifest(ctx context.Context, options buildOptions, manifest manifestSpec, deployed []protocol.App, apps ...string) (manifestSpec, error) {
@@ -1491,8 +1488,10 @@ func (u *imageUpload) destination(ctx context.Context, app, rejected string) (*r
 			err = u.manager.Call(ctx, u.host, protocol.ToolUploadGrant, protocol.UploadRequest{Apps: u.apps}, &grant)
 		}
 		if err == nil {
+			registry, parseErr := url.Parse("//" + grant.Registry)
 			switch {
-			case !protocol.ValidRegistryHost(grant.Registry):
+			case parseErr != nil || registry.Host != grant.Registry || registry.Hostname() == "" ||
+				len(grant.Registry) > 253 || strings.TrimSpace(grant.Registry) != grant.Registry:
 				err = errors.New("upload grant has an invalid registry")
 			case grant.Grant != "" && !validToken(grant.Grant):
 				err = errors.New("upload grant is invalid")
