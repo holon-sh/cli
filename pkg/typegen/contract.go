@@ -9,6 +9,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -378,7 +379,7 @@ func validateBindingInput(raw json.RawMessage) error {
 	var external *jsonschema.LoadURLError
 	if root, ok := doc.(map[string]any); ok && errors.As(err, &external) {
 		if properties, ok := root["properties"].(map[string]any); ok {
-			clear(properties)
+			maps.DeleteFunc(properties, func(_ string, prop any) bool { return hasExternalRef(prop) })
 			schema, err = compile()
 		}
 	}
@@ -397,4 +398,26 @@ func validateBindingInput(raw json.RawMessage) error {
 		}
 	}
 	return nil
+}
+
+func hasExternalRef(v any) bool {
+	switch v := v.(type) {
+	case map[string]any:
+		for k, member := range v {
+			switch k {
+			case "const", "enum", "default", "examples":
+				continue
+			case "$ref", "$dynamicRef", "$recursiveRef":
+				if ref, ok := member.(string); ok && !strings.HasPrefix(ref, "#") {
+					return true
+				}
+			}
+			if hasExternalRef(member) {
+				return true
+			}
+		}
+	case []any:
+		return slices.ContainsFunc(v, hasExternalRef)
+	}
+	return false
 }
