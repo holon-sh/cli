@@ -476,7 +476,15 @@ func (m *Client) StreamLogs(ctx context.Context, input protocol.SessionLogsReque
 	}
 }
 
-func logKey(r protocol.LogRecord) string { return r.Line() + fmt.Sprint(r.Attributes) }
+func logLine(r protocol.LogRecord) string {
+	line := r.Time + " " + r.Severity + " " + r.App + " " + r.Body
+	if r.TraceID != "" {
+		line += " trace_id=" + r.TraceID
+	}
+	return line + "\n"
+}
+
+func logKey(r protocol.LogRecord) string { return logLine(r) + fmt.Sprint(r.Attributes) }
 
 func writeLogs(out io.Writer, records []protocol.LogRecord, printed map[string]time.Time) (time.Time, error) {
 	var newest time.Time
@@ -496,7 +504,7 @@ func writeLogs(out io.Writer, records []protocol.LogRecord, printed map[string]t
 		if printed != nil {
 			printed[key] = at
 		}
-		lines.WriteString(r.Line())
+		lines.WriteString(logLine(r))
 	}
 	if lines.Len() == 0 {
 		return newest, nil

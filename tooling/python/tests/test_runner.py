@@ -4,6 +4,8 @@ import sys
 from pathlib import Path
 from textwrap import dedent
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 LIFESPAN = """
     from contextlib import asynccontextmanager
@@ -29,6 +31,15 @@ LOW_LEVEL = """
     async def tools(context, params):
         return types.ListToolsResult(tools=[types.Tool(name="lookup", input_schema={"type": "object"})])
     server = Server("low", on_list_tools=tools, lifespan=lifespan)
+"""
+APP = """
+    from mcp.server import MCPServer
+    class App(MCPServer):
+        __holon_app__ = True
+    app = App("orders")
+    @app.tool()
+    def lookup(id: str) -> str:
+        return id
 """
 FROZEN = """
     import os, random, time
@@ -81,6 +92,10 @@ def extract(
         "diagnostic": run.stderr,
         "missing": run.stderr.splitlines()[-1] if run.returncode == 3 else None,
     }
+
+
+def tools(root: Path, entry: str, clients: dict[str, str] | None = None) -> list[str]:
+    return sorted(tool["name"] for tool in extract(root, entry, clients)["tools"])
 
 
 def test_the_bundle_extracts_each_servers_catalog(tmp_path):
@@ -199,3 +214,75 @@ def test_module_must_expose_server_attribute(tmp_path):
         assert "LookupError" in result["diagnostic"], result
         assert "module attribute server" in result["diagnostic"], result
         assert expected in result["diagnostic"], result
+
+
+def test_a_server_is_preferred_to_an_app(tmp_path):
+    source = (
+        APP
+        + """
+    server = MCPServer("primary")
+    @server.tool()
+    def primary() -> str:
+        return "ok"
+"""
+    )
+    assert tools(write(tmp_path, {"server.py": source}), "server.py") == ["primary"]
+
+
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        pytest.param(
+            {
+                "src/__init__.py": "TAG = 1",
+                "src/server.py": "from . import TAG\nfrom .app import app",
+                "src/app.py": APP,
+            },
+            ["lookup"],
+            id="package",
+        ),
+        pytest.param(
+            {
+                "src/__init__.py": """
+                    from .server import app
+                    @app.tool()
+                    def extra() -> str:
+                        return "ok"
+                """,
+                "src/server.py": APP,
+            },
+            ["extra", "lookup"],
+            id="package that imports its server",
+        ),
+        pytest.param(
+            {
+                "src/server.py": APP + "    import extra",
+                "src/extra.py": """
+                    from server import app
+                    @app.tool()
+                    def extra() -> str:
+                        return "ok"
+                """,
+            },
+            ["extra", "lookup"],
+            id="module that imports its server by file name",
+        ),
+    ],
+)
+def test_a_nested_server_loads_once(tmp_path, files, expected):
+    assert tools(write(tmp_path, files), "src/server.py") == expected
+
+
+def test_a_client_loads_without_its_parent_package(tmp_path):
+    source = """
+        from generated.apps import label
+        from mcp.server import MCPServer
+        server = MCPServer("orders")
+        @server.tool(name=label)
+        def ping() -> str:
+            return "ok"
+    """
+    clients = {"generated/apps/__init__.py": "label = 'stubbed'"}
+    assert tools(write(tmp_path, {"server.py": source}), "server.py", clients) == [
+        "stubbed"
+    ]

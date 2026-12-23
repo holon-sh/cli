@@ -449,6 +449,16 @@ func TestAppConsumerFindsTheOwnServer(t *testing.T) {
 		{"a web server beside an MCP server and a page", map[string]string{"server.js": "export default {};", "src/page.ts": node, "server/server.ts": node}, "server", false},
 		{"a compiled binary named server", map[string]string{"server": ""}, "", false},
 		{"two servers", map[string]string{"server.py": pythonProvider, "server/server.py": pythonProvider}, "", true},
+		{"a Python client of holon.apps", map[string]string{"server.py": "from holon.apps import apps\nprint(apps)\n", "holon/apps/__init__.py": "# mcp\n"}, "", false},
+		{"a Python server in a module beside its entry", map[string]string{"server.py": "from app import app\n", "app.py": "from holon.app import App\napp = App('orders')\n"}, ".", false},
+		{"a nested Python server behind a relative import", map[string]string{"src/server.py": "from .app import app\n", "src/app.py": "from holon.app import App\napp = App('orders')\n"}, ".", false},
+		{"a web server that calls other apps", map[string]string{"server.ts": "export { default } from \"./web.ts\";\n", "web.ts": "import { apps } from \"#holon-sh\";\nexport default { apps };\n"}, "", false},
+		{"a server behind a package.json import", map[string]string{"package.json": `{"type":"module","imports":{"#internal/*":"./src/*"}}`, "server.ts": "export { default } from \"#internal/app\";\n", "src/app.ts": "import { App } from \"holon-sh/app\";\nexport default new App({});\n"}, ".", false},
+		{"an alias resolves to its first existing target", map[string]string{"tsconfig.json": `{"compilerOptions":{"paths":{"@/backend":["./web.ts","./legacy.ts"]}}}`, "server.ts": "export { default } from \"@/backend\";\n", "web.ts": "export default { ok: true };\n", "legacy.ts": node + "\nexport default {};\n"}, "", false},
+		{"a web server that imports only types of a server", map[string]string{"tsconfig.json": `{"compilerOptions":{"paths":{"@/backend":["./src/backend.ts"]}}}`, "server.ts": "import type { Options } from \"@/backend\";\nimport { type Config } from \"@/backend\";\nexport default ({} as Options & Config);\n", "src/backend.ts": node + "\nexport interface Options {}\nexport interface Config {}\n"}, "", false},
+		{"a server behind a tsconfig path, imported beside a type", map[string]string{"tsconfig.json": `{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}`, "server.ts": "import { type Options, app } from \"@/backend\";\nexport type O = Options;\nexport default app;\n", "src/backend.ts": "import { App } from \"holon-sh/app\";\nexport interface Options {}\nexport const app = new App({});\n"}, ".", false},
+		{"a server after a regex that holds a quote", map[string]string{"server.ts": "export type Status = 200\n/'/.test(\"example\");\nexport { default } from \"./backend.ts\";\n", "backend.ts": "import { App } from \"holon-sh/app\";\nexport default new App({});\n"}, ".", false},
+		{"a server after a regex and a string that hold a comment opener", map[string]string{"server.ts": "export type Status = 200\n/[/*]/.test(\"x\");\nconst glob = \"\\\r\nsrc/*\";\nexport { default } from \"./backend.ts\";\n", "backend.ts": "import { App } from \"holon-sh/app\";\nexport default new App({});\n"}, ".", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -1056,14 +1066,15 @@ export default {};
 		t.Fatalf("sandbox allowed host write to %s", marker)
 	}
 
-	shared := filepath.Join(t.TempDir(), "shared")
+	// Node.js denies reading /w/app itself, though not its contents, when /w/app-shared is granted too.
+	workspace := t.TempDir()
+	app, shared := filepath.Join(workspace, "app"), filepath.Join(workspace, "app-shared")
 	put(t, shared, "package.json", `{"private":true,"workspaces":["packages/*"]}`)
 	put(t, shared, "node_modules/valibot-stub/package.json", `{"name":"valibot-stub","type":"module","exports":{".":"./index.js"}}`)
 	put(t, shared, "node_modules/valibot-stub/index.js", `export const toolName = "read_linked";`)
 	put(t, shared, "packages/schemas/package.json", `{"name":"@acme/schemas","type":"module","exports":{".":"./index.js"}}`)
 	put(t, shared, "packages/schemas/index.js", `export { toolName } from "valibot-stub";`)
 
-	app := filepath.Join(t.TempDir(), "app")
 	put(t, app, ".gitignore", "node_modules\n")
 	put(t, app, "package.json", `{"type":"module"}`)
 	put(t, app, "server.json", `{"name":"example.com/app","version":"1.0.0","description":"App"}`)
@@ -1077,6 +1088,10 @@ export default createMcpHandler(() => {
 `)
 	ok(t, os.MkdirAll(filepath.Join(app, "node_modules", "@acme"), 0o755))
 	ok(t, os.Symlink(filepath.Join(shared, "packages", "schemas"), filepath.Join(app, "node_modules", "@acme", "schemas")))
+	err := Check(t.Context(), Consumer{Server: Path{Dir: app}}, Options{})
+	if _, crashed := errors.AsType[*RunnerError](err); err == nil || crashed {
+		t.Fatalf("Check with linked workspace package = %v", err)
+	}
 	doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{})
 	if err != nil || doc.Schema == nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "read_linked" {
 		t.Fatalf("ResolveDocument with linked workspace package and NODE_OPTIONS = %+v, %v", doc, err)

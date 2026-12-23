@@ -53,7 +53,7 @@ export function isMissingTypeScript(error) {
 export async function deriveSignatures(root, entry, clients) {
   const sigModule = resolveHolonSignatures(root);
   if (!sigModule) return null;
-  const absRoot = realpathSync(resolve(root));
+  const absRoot = resolve(root);
   const entryFile = resolve(absRoot, entry);
   const vendor = join(dirname(realpathSync(fileURLToPath(import.meta.url))), "vendor", "node_modules");
   const sandbox = createSandbox(absRoot, vendor, clients ?? {}, { deriveMode: true });
