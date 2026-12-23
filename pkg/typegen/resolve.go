@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -1296,7 +1297,11 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 				return err
 			}
 		}
-		if files, err := readSlot(dir, target); err != nil || len(files) == 0 {
+		files, err := readSlot(dir, target)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%s has no generated clients; run holon types generate", slotDirectory(dir, target))
+		}
+		if len(files) == 0 && !standaloneTarget(c, target) {
 			return fmt.Errorf("%s has no generated clients; run holon types generate", slotDirectory(dir, target))
 		}
 		languages = append(languages, language)
@@ -1344,6 +1349,238 @@ func pythonEnvironment(dir string) string {
 	return ""
 }
 
+var pyClientImport = regexp.MustCompile(`(?m)^\s*(?:from\s+holon\.apps\b|import\s+holon\.apps\b|from\s+holon\s+import\b[^\n#]*\bapps\b)`)
+
+func standaloneTarget(c Consumer, target string) bool {
+	if len(c.Sources) > 0 {
+		return false
+	}
+	roots := []string{c.Dir}
+	if c.Server.Dir != "" && c.Server.Dir != c.Dir {
+		roots = append(roots, c.Server.Dir)
+	}
+	for _, r := range roots {
+		reqs, err := Requires(r)
+		if err != nil || len(reqs) > 0 {
+			return false
+		}
+	}
+	return !targetImportsClients(c.Dir, target)
+}
+
+func isJSIdentByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '$'
+}
+
+// tsModuleSpecifiers scans JS/TS source outside comments and non-import strings,
+// returning module specifiers from import/export ... from "...", side-effect import "...",
+// dynamic import("..."), and require("...").
+func tsModuleSpecifiers(src []byte) []string {
+	var specs []string
+	var prevWord, prevBeforeParen string
+	afterParen, atStmtStart := false, true
+	readString := func(i int) (string, int) {
+		quote := src[i]
+		var b strings.Builder
+		i++
+		for i < len(src) && src[i] != quote {
+			if src[i] == '\\' && i+1 < len(src) {
+				i++
+				b.WriteByte(src[i])
+			} else if src[i] == '\n' {
+				break
+			} else {
+				b.WriteByte(src[i])
+			}
+			i++
+		}
+		if i < len(src) && src[i] == quote {
+			i++
+		}
+		return b.String(), i
+	}
+	for i := 0; i < len(src); {
+		c := src[i]
+		if c == ' ' || c == '\t' || c == '\r' {
+			i++
+			continue
+		}
+		if c == '\n' {
+			atStmtStart = true
+			i++
+			continue
+		}
+		if c == '/' && i+1 < len(src) && src[i+1] == '/' {
+			for i += 2; i < len(src) && src[i] != '\n'; i++ {
+			}
+			continue
+		}
+		if c == '/' && i+1 < len(src) && src[i+1] == '*' {
+			for i += 2; i+1 < len(src) && !(src[i] == '*' && src[i+1] == '/'); i++ {
+			}
+			i += 2
+			continue
+		}
+		if c == '`' {
+			i++
+			for i < len(src) && src[i] != '`' {
+				if src[i] == '\\' && i+1 < len(src) {
+					i += 2
+					continue
+				}
+				i++
+			}
+			if i < len(src) {
+				i++
+			}
+			prevWord, prevBeforeParen, afterParen, atStmtStart = "", "", false, false
+			continue
+		}
+		if c == '\'' || c == '"' {
+			lit, next := readString(i)
+			if prevWord == "from" || (afterParen && (prevBeforeParen == "import" || prevBeforeParen == "require")) || (prevWord == "import" && atStmtStart) {
+				specs = append(specs, lit)
+			}
+			prevWord, prevBeforeParen, afterParen, atStmtStart = "", "", false, false
+			i = next
+			continue
+		}
+		if isJSIdentByte(c) {
+			start := i
+			for i < len(src) && isJSIdentByte(src[i]) {
+				i++
+			}
+			word := string(src[start:i])
+			if word != "import" {
+				atStmtStart = false
+			}
+			prevWord, prevBeforeParen, afterParen = word, "", false
+			continue
+		}
+		switch c {
+		case '(':
+			prevBeforeParen, afterParen, prevWord, atStmtStart = prevWord, true, "", false
+		case ';', '{', '}':
+			prevWord, prevBeforeParen, afterParen, atStmtStart = "", "", false, true
+		default:
+			prevWord, prevBeforeParen, afterParen, atStmtStart = "", "", false, false
+		}
+		i++
+	}
+	return specs
+}
+
+func matchesTSClientSpecifier(spec, alias, generated string) bool {
+	if spec == alias || strings.HasPrefix(spec, alias+"/") {
+		return true
+	}
+	clean := path.Clean(spec)
+	return clean == generated || strings.HasPrefix(clean, generated+"/") || strings.Contains(clean, "/"+generated+"/") || strings.HasSuffix(clean, "/"+generated)
+}
+
+func stripPythonStringsAndComments(src []byte) []byte {
+	var out bytes.Buffer
+	out.Grow(len(src))
+	for i := 0; i < len(src); {
+		if src[i] == '#' {
+			for i < len(src) && src[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if (src[i] == '"' || src[i] == '\'') && i+2 < len(src) && src[i+1] == src[i] && src[i+2] == src[i] {
+			q := src[i]
+			i += 3
+			for i < len(src) {
+				if src[i] == '\\' && i+1 < len(src) {
+					i += 2
+					continue
+				}
+				if src[i] == '\n' {
+					out.WriteByte('\n')
+				}
+				if i+2 < len(src) && src[i] == q && src[i+1] == q && src[i+2] == q {
+					i += 3
+					break
+				}
+				i++
+			}
+			continue
+		}
+		out.WriteByte(src[i])
+		i++
+	}
+	return out.Bytes()
+}
+
+func targetImportsClients(dir, target string) bool {
+	var exts []string
+	var matches func([]byte) bool
+	switch target {
+	case TargetTS:
+		exts = []string{".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs"}
+		matches = func(data []byte) bool {
+			return slices.ContainsFunc(tsModuleSpecifiers(data), func(spec string) bool {
+				return matchesTSClientSpecifier(spec, "#holon-sh", "generated/holon-sh")
+			})
+		}
+	case TargetUI:
+		exts = []string{".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs"}
+		matches = func(data []byte) bool {
+			return slices.ContainsFunc(tsModuleSpecifiers(data), func(spec string) bool {
+				return matchesTSClientSpecifier(spec, "#holon-ui", "generated/holon-ui")
+			})
+		}
+	case TargetPy:
+		exts = []string{".py"}
+		matches = func(data []byte) bool {
+			return pyClientImport.Match(stripPythonStringsAndComments(data))
+		}
+	default:
+		return true
+	}
+	found := false
+	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || found {
+			return nil
+		}
+		if d.IsDir() {
+			if p != dir && slices.Contains([]string{"node_modules", ".venv", "venv", ".git", "dist", "generated", "__pycache__"}, d.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !slices.Contains(exts, filepath.Ext(p)) {
+			return nil
+		}
+		if data, err := os.ReadFile(p); err == nil && matches(data) {
+			found = true
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found
+}
+
+type fnMetadata struct {
+	effect  string
+	output  string
+	confirm bool
+	hasConf bool
+}
+
+func parseFnMetadata(meta mcp.Meta) (fnMetadata, bool) {
+	raw, ok := meta["sh.holon/fn"].(map[string]any)
+	if !ok {
+		return fnMetadata{}, false
+	}
+	var m fnMetadata
+	m.effect, _ = raw["effect"].(string)
+	m.output, _ = raw["output"].(string)
+	m.confirm, m.hasConf = raw["confirm"].(bool)
+	return m, m.effect != "" || m.output != "" || m.hasConf
+}
+
 type ListedTools map[string]bool
 
 func (l ListedTools) Decode(page []json.RawMessage) ([]*mcp.Tool, error) {
@@ -1353,6 +1590,8 @@ func (l ListedTools) Decode(page []json.RawMessage) ([]*mcp.Tool, error) {
 
 func (l ListedTools) check(page []json.RawMessage) ([]*mcp.Tool, []Finding, error) {
 	decoded, refused := make([]*mcp.Tool, 0, len(page)), error(nil)
+	textOrVoid := map[string]bool{}
+	var summaries []Finding
 	for _, raw := range page {
 		var tool struct {
 			mcp.Tool
@@ -1372,11 +1611,30 @@ func (l ListedTools) check(page []json.RawMessage) ([]*mcp.Tool, []Finding, erro
 		if tool.OutputSchema != nil {
 			tool.Tool.OutputSchema = tool.OutputSchema
 		}
+		if meta, ok := parseFnMetadata(tool.Tool.Meta); ok {
+			if meta.output == "text" || meta.output == "void" {
+				textOrVoid[tool.Name] = true
+			}
+			switch {
+			case meta.effect == "destructive" && meta.hasConf && meta.confirm:
+				summaries = append(summaries, Finding{Rule: "fn-capability", Tool: tool.Name, Message: fmt.Sprintf("%s: destructive [confirmed]", tool.Name)})
+			case meta.effect == "destructive":
+				summaries = append(summaries, Finding{Rule: "fn-capability", Tool: tool.Name, Message: fmt.Sprintf("%s: destructive [confirm: false]", tool.Name)})
+			case meta.effect == "write" && meta.hasConf && meta.confirm:
+				summaries = append(summaries, Finding{Rule: "fn-capability", Tool: tool.Name, Message: fmt.Sprintf("%s: write [confirmed]", tool.Name)})
+			}
+		}
 	}
 	findings, err := flong.Check(page[:len(decoded)])
 	if err := cmp.Or(err, refused); err != nil {
 		return nil, nil, err
 	}
+	if len(textOrVoid) > 0 {
+		findings = slices.DeleteFunc(findings, func(f Finding) bool {
+			return f.Rule == "output-schema" && textOrVoid[f.Tool]
+		})
+	}
+	findings = append(findings, summaries...)
 	return decoded, findings, nil
 }
 

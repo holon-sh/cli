@@ -320,6 +320,41 @@ func TestCheck(t *testing.T) {
 	}
 }
 
+func TestCheckFnMetadata(t *testing.T) {
+	tools := `[
+		{"name":"statusText","description":"Report status.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"_meta":{"sh.holon/fn":{"effect":"read","output":"text","confirm":false}}},
+		{"name":"noopWrite","description":"Perform a side effect.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false},"_meta":{"sh.holon/fn":{"effect":"write","output":"void","confirm":false}}},
+		{"name":"rawNoOutput","description":"Raw MCP tool without outputSchema.","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
+		{"name":"remove","description":"Cancel an order.","inputSchema":{"type":"object"},"outputSchema":{"type":"object","properties":{"removed":{"type":"string"}}},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false},"_meta":{"sh.holon/fn":{"effect":"destructive","output":"object","confirm":true}}},
+		{"name":"clearCache","description":"Clear in-memory cache.","inputSchema":{"type":"object"},"outputSchema":{"type":"object","properties":{"cleared":{"type":"number"}}},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":false},"_meta":{"sh.holon/fn":{"effect":"destructive","output":"object","confirm":false}}}
+	]`
+	served := &Served{
+		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
+		Lists:        map[string]ServedList{"tools/list": {Pages: []json.RawMessage{json.RawMessage(`{"tools":` + tools + `}`)}}},
+	}
+	findings, err := served.Check(nil, nil)
+	ok(t, err)
+	var msgs []string
+	for _, f := range findings {
+		msgs = append(msgs, f.Message)
+	}
+	joined := strings.Join(msgs, "\n")
+	for _, absent := range []string{"statusText: has no outputSchema", "noopWrite: has no outputSchema"} {
+		if strings.Contains(joined, absent) {
+			t.Errorf("unexpected suppressed finding %q in:\n%s", absent, joined)
+		}
+	}
+	for _, want := range []string{
+		"rawNoOutput: has no outputSchema",
+		"remove: destructive [confirmed]",
+		"clearCache: destructive [confirm: false]",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("missing finding %q in:\n%s", want, joined)
+		}
+	}
+}
+
 func TestResolveDocumentFindsServerSources(t *testing.T) {
 	need(t, "python")
 	root := t.TempDir()
