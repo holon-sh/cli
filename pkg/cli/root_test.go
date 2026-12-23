@@ -588,6 +588,10 @@ fi
 	if _, err := os.Stat(filepath.Join(originOnly, "my-app", "holon.yaml")); !os.IsNotExist(err) {
 		t.Fatalf("init unexpectedly wrote my-app/holon.yaml: %v", err)
 	}
+	out = run(t, false, "init", "services/orders", "--lang", "ts")
+	if !strings.Contains(out, "holon dev orders=services/orders") {
+		t.Fatalf("nested origin-only init output:\n%s", out)
+	}
 
 	explicitApps, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -704,6 +708,22 @@ func TestOptionalManifestDiscovery(t *testing.T) {
 			t.Fatalf("single-app own client not named orders: %v", err)
 		}
 		run(t, false, "check")
+	})
+
+	t.Run("origin-only manifest checks nested server directory", func(t *testing.T) {
+		sdkServer := "import { createMcpHandler, McpServer } from \"@modelcontextprotocol/server\";\nexport default createMcpHandler(() => new McpServer({ name: \"example.com/orders\", version: \"1.0.0\" }));\n"
+		dir := t.TempDir()
+		testfiles.Write(t, dir, map[string]string{
+			"holon.yaml":         "origin: acme.holon.tools\n",
+			".gitignore":         "node_modules\n",
+			"package.json":       `{"type":"module","dependencies":{"@modelcontextprotocol/server":"^2.3.1"}}`,
+			"server/server.json": ordersDescriptor,
+			"server/server.ts":   sdkServer,
+		})
+		if err := os.Symlink(nodeModules, filepath.Join(dir, "node_modules")); err != nil {
+			t.Fatal(err)
+		}
+		run(t, false, "check", dir)
 	})
 
 	t.Run("empty and app-less manifests are rejected", func(t *testing.T) {

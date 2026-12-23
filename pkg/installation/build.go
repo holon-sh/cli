@@ -67,12 +67,14 @@ var (
 )
 
 type manifestSpec struct {
-	Origin     string
-	Apps       []manifestApp
-	discovered []manifestApp
-	file       string
-	baseDir    string
-	sources    []manifestApp
+	Origin      string
+	Apps        []manifestApp
+	discovered  []manifestApp
+	file        string
+	baseDir     string
+	discoverDir string
+	defaultApp  string
+	sources     []manifestApp
 }
 
 type resolvedApp struct {
@@ -112,7 +114,12 @@ func parseManifest(data []byte, file string) (manifestSpec, error) {
 	for i, a := range parsed.Apps {
 		apps[i] = manifestApp{App: a}
 	}
-	return manifestSpec{Origin: parsed.Origin, Apps: apps, file: file, baseDir: filepath.Dir(file)}, nil
+	dir := filepath.Dir(file)
+	discoverDir := ""
+	if len(apps) == 0 {
+		discoverDir = dir
+	}
+	return manifestSpec{Origin: parsed.Origin, Apps: apps, file: file, baseDir: dir, discoverDir: discoverDir}, nil
 }
 
 func discoverManifestApps(dir string) ([]manifestApp, error) {
@@ -173,6 +180,12 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 		}
 	}
 	if len(args) == 0 {
+		if p.defaultApp != "" {
+			if _, err := p.appLookup().app(p.defaultApp); err != nil {
+				return nil, err
+			}
+			return []string{p.defaultApp}, nil
+		}
 		if len(p.Apps) == 0 && len(p.discovered) == 0 {
 			if p.file != "" {
 				return nil, fmt.Errorf("%s: no apps declared and no server.json or ./*/server.json found", p.file)
@@ -209,7 +222,14 @@ func (lookup manifestAppLookup) app(name string) (manifestApp, error) {
 	if app, ok := lookup[name]; ok {
 		return app, nil
 	}
-	return manifestApp{}, fmt.Errorf("unknown app %q", name)
+	p, err := filepath.Abs(name)
+	if err != nil {
+		return manifestApp{}, fmt.Errorf("unknown app %q", name)
+	}
+	if info, statErr := os.Lstat(filepath.Join(p, "server.json")); statErr != nil || !info.Mode().IsRegular() {
+		return manifestApp{}, fmt.Errorf("unknown app %q", name)
+	}
+	return manifestApp{App: manifest.App{Name: name, Path: p}}, nil
 }
 
 func resolveManifest(ctx context.Context, options buildOptions, manifest manifestSpec, deployed []protocol.App, apps ...string) (manifestSpec, error) {

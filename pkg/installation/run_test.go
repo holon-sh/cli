@@ -961,6 +961,62 @@ func TestOptionalManifestDeployAndDev(t *testing.T) {
 		})
 	}
 
+	t.Run("child directory deploy uses workspace app name and sibling dependencies", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			manifest string
+		}{
+			{"without holon.yaml", ""},
+			{"origin-only holon.yaml", "origin: %s\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				deployH, deployed := setupDeployHarness(t)
+				root := must(filepath.EvalSymlinks(t.TempDir()))(t)
+				files := map[string]string{
+					"web/server.json":       `{"name":"io.github.acme/orders","version":"1.0.0","description":"Web","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"requires":{"orders":{}}}}}}`,
+					"web/server.py":         "from mcp.server import MCPServer\n",
+					"web/pyproject.toml":    "[project]\nname = \"web\"\nversion = \"1\"\n",
+					"web/uv.lock":           "version = 1\n",
+					"orders/server.json":    `{"name":"io.github.acme/orders","version":"1.0.0","description":"Orders"}`,
+					"orders/server.py":      "from mcp.server import MCPServer\n",
+					"orders/pyproject.toml": "[project]\nname = \"orders\"\nversion = \"1\"\n",
+					"orders/uv.lock":        "version = 1\n",
+				}
+				if tc.manifest != "" {
+					files["holon.yaml"] = "origin: " + deployH.origin() + "\n"
+					testfiles.Write(t, deployH.run.Auth.ConfigDir, map[string]string{"config.json": `{"origin":"https://wrong.example"}`})
+				}
+				testfiles.Write(t, root, files)
+				t.Chdir(filepath.Join(root, "web"))
+				ok(t, executeCommand(t.Context(), []string{"deploy"}, nil, nil, deployH.run))
+				if got := appNames(*deployed); !slices.Equal(got, []string{"orders", "web"}) {
+					t.Fatalf("child deploy apps = %v, want [orders web]", got)
+				}
+			})
+		}
+	})
+
+	t.Run("explicit manifest resolves unlisted local dependency in working directory", func(t *testing.T) {
+		deployH, deployed := setupDeployHarness(t)
+		root := must(filepath.EvalSymlinks(t.TempDir()))(t)
+		testfiles.Write(t, root, map[string]string{
+			"holon.yaml":            "apps:\n  - name: web\n    path: web\n",
+			"web/server.json":       `{"name":"io.github.acme/web","version":"1.0.0","description":"Web","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"requires":{"orders":{}}}}}}`,
+			"web/server.py":         "from mcp.server import MCPServer\n",
+			"web/pyproject.toml":    "[project]\nname = \"web\"\nversion = \"1\"\n",
+			"web/uv.lock":           "version = 1\n",
+			"orders/server.json":    `{"name":"io.github.acme/orders","version":"1.0.0","description":"Orders"}`,
+			"orders/server.py":      "from mcp.server import MCPServer\n",
+			"orders/pyproject.toml": "[project]\nname = \"orders\"\nversion = \"1\"\n",
+			"orders/uv.lock":        "version = 1\n",
+		})
+		t.Chdir(root)
+		ok(t, executeCommand(t.Context(), []string{"deploy"}, nil, nil, deployH.run))
+		if got := appNames(*deployed); !slices.Equal(got, []string{"orders", "web"}) {
+			t.Fatalf("explicit manifest unlisted sibling deploy = %v, want [orders web]", got)
+		}
+	})
+
 	t.Run("explicit APP=SOURCE deploy works from an empty directory", func(t *testing.T) {
 		deployH, deployed := setupDeployHarness(t)
 		emptyDir := must(filepath.EvalSymlinks(t.TempDir()))(t)

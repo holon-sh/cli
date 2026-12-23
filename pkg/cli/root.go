@@ -113,7 +113,14 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 				return nil, "", err
 			}
 			if len(apps) == 0 {
-				return nil, "", fmt.Errorf("%s: no apps declared and no server.json or ./*/server.json found", file)
+				c, err := consumer("", dir, nil, servers, resolve, requireRuntime, allowInstalled)
+				if err != nil {
+					if errors.Is(err, typegen.ErrNoRuntime) {
+						return nil, "", fmt.Errorf("%s: no apps declared and no server.json or ./*/server.json found", file)
+					}
+					return nil, "", err
+				}
+				return []typegen.Consumer{c}, file, nil
 			}
 		}
 	} else {
@@ -122,16 +129,16 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 			return nil, "", err
 		}
 		if len(discovered) == 0 {
-			encFile, encName, encPaths := enclosingProject(dir)
-			c, err := consumer(encName, dir, encPaths, servers, resolve, requireRuntime, allowInstalled)
-			return []typegen.Consumer{c}, encFile, err
+			enc := enclosingProject(dir)
+			c, err := consumer(enc.App, dir, enc.siblings, servers, resolve, requireRuntime, allowInstalled)
+			return []typegen.Consumer{c}, enc.File, err
 		}
 		apps = discovered
 		if len(apps) == 1 && isDir(apps[0].Path, dir) {
-			encFile, encName, encPaths := enclosingProject(dir)
-			originFile, siblingPaths = encFile, encPaths
-			if encName != "" {
-				apps[0].Name = encName
+			enc := enclosingProject(dir)
+			originFile, siblingPaths = enc.File, enc.siblings
+			if enc.App != "" {
+				apps[0].Name = enc.App
 			}
 		}
 	}
@@ -239,16 +246,26 @@ func isDir(path, dir string) bool {
 	return err == nil && resolved == dir
 }
 
-func EnclosingProjectFile(dir string) string {
-	resolved, err := clientDir(dir)
-	if err != nil {
-		return ""
-	}
-	file, _, _ := enclosingProject(resolved)
-	return file
+type EnclosingWorkspace struct {
+	File     string
+	Dir      string
+	App      string
+	siblings map[string]typegen.Path
 }
 
-func enclosingProject(dir string) (string, string, map[string]typegen.Path) {
+func EnclosingProjectFile(dir string) string {
+	return EnclosingProject(dir).File
+}
+
+func EnclosingProject(dir string) EnclosingWorkspace {
+	resolved, err := clientDir(dir)
+	if err != nil {
+		return EnclosingWorkspace{}
+	}
+	return enclosingProject(resolved)
+}
+
+func enclosingProject(dir string) EnclosingWorkspace {
 	working, _ := clientDir(".")
 	for _, from := range []string{filepath.Dir(dir), working} {
 		for root := from; root != ""; root = filepath.Dir(root) {
@@ -263,7 +280,7 @@ func enclosingProject(dir string) (string, string, map[string]typegen.Path) {
 						if idx := slices.IndexFunc(apps, func(app manifest.App) bool {
 							return app.Path != "" && isDir(app.Path, dir)
 						}); idx >= 0 {
-							return file, apps[idx].Name, siblingPathMap(apps, dir)
+							return EnclosingWorkspace{File: file, Dir: root, App: apps[idx].Name, siblings: siblingPathMap(apps, dir)}
 						}
 					}
 				}
@@ -274,14 +291,18 @@ func enclosingProject(dir string) (string, string, map[string]typegen.Path) {
 		}
 	}
 	parent := filepath.Dir(dir)
-	if parent != dir && !typegen.IsFile(filepath.Join(parent, "server.json")) {
-		if apps, err := manifest.DiscoverApps(parent); err == nil && len(apps) > 1 && slices.ContainsFunc(apps, func(app manifest.App) bool {
-			return app.Path != "" && isDir(app.Path, dir)
-		}) {
-			return "", "", siblingPathMap(apps, dir)
+	if parent != dir {
+		if _, err := os.Lstat(filepath.Join(parent, "server.json")); errors.Is(err, os.ErrNotExist) {
+			if apps, err := manifest.DiscoverApps(parent); err == nil && len(apps) > 1 {
+				if idx := slices.IndexFunc(apps, func(app manifest.App) bool {
+					return app.Path != "" && isDir(app.Path, dir)
+				}); idx >= 0 {
+					return EnclosingWorkspace{Dir: parent, App: apps[idx].Name, siblings: siblingPathMap(apps, dir)}
+				}
+			}
 		}
 	}
-	return "", "", nil
+	return EnclosingWorkspace{}
 }
 
 func siblingPathMap(apps []manifest.App, self string) map[string]typegen.Path {
@@ -690,8 +711,14 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 			fmt.Fprintf(out, "  cd %s\n", dirArg)
 		}
 		fmt.Fprintln(out, "  holon dev")
-	} else {
+	} else if manifestData != nil {
 		fmt.Fprintf(out, "  holon dev %s\n", app)
+	} else if discovered, err := manifest.DiscoverApps("."); err == nil && slices.ContainsFunc(discovered, func(a manifest.App) bool {
+		return a.Name == app && isDir(a.Path, dir)
+	}) {
+		fmt.Fprintf(out, "  holon dev %s\n", app)
+	} else {
+		fmt.Fprintf(out, "  holon dev %s=%s\n", app, appPath)
 	}
 	return nil
 }

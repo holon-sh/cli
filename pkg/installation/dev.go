@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -67,6 +68,7 @@ func watchFiles() (fileWatcher, error) {
 type devWatcher struct {
 	watcher            fileWatcher
 	metadata, contexts map[string]bool
+	discoverDir        string
 	changes            chan devChange
 	output             *progressOutput
 	done               chan struct{}
@@ -86,8 +88,12 @@ func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), out
 	if manifest.file != "" {
 		metadata[manifest.file] = true
 	}
+	discoverDir := ""
+	if manifest.discoverDir != "" {
+		discoverDir = filepath.Clean(manifest.discoverDir)
+	}
 	w := &devWatcher{
-		watcher: watcher, metadata: metadata, contexts: map[string]bool{},
+		watcher: watcher, metadata: metadata, contexts: map[string]bool{}, discoverDir: discoverDir,
 		changes: make(chan devChange), output: output, done: make(chan struct{}),
 	}
 	for _, app := range manifest.Apps {
@@ -106,6 +112,24 @@ func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), out
 			return nil, rErr
 		}
 	}
+	if w.discoverDir != "" {
+		if err = watcher.Add(w.discoverDir); err != nil {
+			return nil, fmt.Errorf("watch discovery directory: %w", err)
+		}
+		if _, statErr := os.Lstat(filepath.Join(w.discoverDir, "server.json")); errors.Is(statErr, os.ErrNotExist) {
+			if entries, readErr := os.ReadDir(w.discoverDir); readErr == nil {
+				for _, entry := range entries {
+					name := entry.Name()
+					if strings.HasPrefix(name, ".") || name == "node_modules" || !entry.IsDir() || !protocol.ValidAppName(name) {
+						continue
+					}
+					if err = watcher.Add(filepath.Join(w.discoverDir, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+						return nil, fmt.Errorf("watch discovery directory: %w", err)
+					}
+				}
+			}
+		}
+	}
 	for p := range w.metadata {
 		if err = watcher.Add(filepath.Dir(p)); err != nil {
 			return nil, fmt.Errorf("watch descriptor or manifest: %w", err)
@@ -113,6 +137,38 @@ func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), out
 	}
 	go w.run()
 	return w, nil
+}
+
+func (w *devWatcher) isDiscoveryChange(p string, op fsnotify.Op) bool {
+	if w.discoverDir == "" {
+		return false
+	}
+	rootDesc := filepath.Join(w.discoverDir, "server.json")
+	if p == rootDesc {
+		return true
+	}
+	if _, err := os.Lstat(rootDesc); err == nil {
+		return false
+	}
+	if filepath.Dir(p) == w.discoverDir {
+		name := filepath.Base(p)
+		if strings.HasPrefix(name, ".") || name == "node_modules" || !protocol.ValidAppName(name) {
+			return false
+		}
+		if info, err := os.Lstat(p); err == nil && info.IsDir() {
+			_ = w.watcher.Add(p)
+			if desc, err := os.Lstat(filepath.Join(p, "server.json")); err == nil && desc.Mode().IsRegular() {
+				return true
+			}
+			return false
+		}
+		return op.Has(fsnotify.Remove | fsnotify.Rename)
+	}
+	if filepath.Base(p) == "server.json" && filepath.Dir(filepath.Dir(p)) == w.discoverDir {
+		name := filepath.Base(filepath.Dir(p))
+		return !strings.HasPrefix(name, ".") && name != "node_modules" && protocol.ValidAppName(name)
+	}
+	return false
 }
 
 func (w *devWatcher) watchTree(rules *typegen.SourceRules, dir string) error {
@@ -156,7 +212,7 @@ func (w *devWatcher) run() {
 			if slices.ContainsFunc(editorPatterns, func(pat string) bool { m, _ := filepath.Match(pat, filepath.Base(p)); return m }) {
 				continue
 			}
-			pending.manifest = pending.manifest || w.metadata[p]
+			pending.manifest = pending.manifest || w.metadata[p] || w.isDiscoveryChange(p, event.Op)
 			for root := range w.contexts {
 				if rel, _ := filepath.Rel(root, p); !filepath.IsLocal(rel) {
 					continue
@@ -407,7 +463,7 @@ func (d *devLoop) apply(ctx context.Context) (bool, error) {
 	if d.manifest.file != "" {
 		manifest, err = resolveManifestFile(d.manifest.file)
 	} else {
-		manifest = manifestSpec{baseDir: d.manifest.baseDir}
+		manifest = manifestSpec{baseDir: d.manifest.baseDir, discoverDir: d.manifest.baseDir}
 	}
 	if err != nil {
 		return false, err
