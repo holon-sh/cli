@@ -69,37 +69,19 @@ export function createSandbox(root, vendor, clients, { signatures, freshClients 
   const paths = tsconfigPaths(root);
   const toolingUrl = import.meta.url, toolingPath = fileURLToPath(import.meta.url);
   const getCallSites = wrapCallSites((...args) => {
-    let frameCount = 10, options;
-    if (typeof args[0] === "number") {
-      frameCount = args[0];
-      options = args[1];
-    } else if (args[0] && typeof args[0] === "object") {
-      options = args[0];
-    }
+    const [frameCount, options] = typeof args[0] === "number" ? [args[0], args[1]] : [10, args[0]];
     const limit = Math.max(0, Math.trunc(frameCount));
-    const asked = Math.min(200, Math.max(1, limit + 4));
     const raw = typeof util.getCallSites === "function"
-      ? (options ? util.getCallSites(asked, options) : util.getCallSites(asked))
+      ? util.getCallSites(Math.min(200, Math.max(1, limit + 4)), ...(options && typeof options === "object" ? [options] : []))
       : [];
     const mapped = [];
     for (const site of raw) {
       const name = site.scriptName;
       if (name === toolingUrl || name === toolingPath || name === "holon:stub") continue;
-      let lineNumber = site.lineNumber;
-      let columnNumber = site.columnNumber ?? site.column ?? 0;
+      let lineNumber = site.lineNumber, columnNumber = site.columnNumber ?? site.column ?? 0;
       const entry = maps.get(name)?.findEntry(lineNumber - 1, columnNumber - 1);
-      if (entry?.originalLine !== undefined) {
-        lineNumber = entry.originalLine + 1;
-        columnNumber = entry.originalColumn + 1;
-      }
-      mapped.push({
-        functionName: site.functionName,
-        scriptId: site.scriptId,
-        scriptName: name,
-        lineNumber,
-        columnNumber,
-        column: columnNumber,
-      });
+      if (entry?.originalLine !== undefined) [lineNumber, columnNumber] = [entry.originalLine + 1, entry.originalColumn + 1];
+      mapped.push({ functionName: site.functionName, scriptId: site.scriptId, scriptName: name, lineNumber, columnNumber, column: columnNumber });
       if (mapped.length >= limit) break;
     }
     return JSON.stringify(mapped);
@@ -163,26 +145,15 @@ export function createSandbox(root, vendor, clients, { signatures, freshClients 
     return memo(builtins, name, () => {
       const real = module.createRequire(import.meta.url)(`node:${name}`), capability = capabilities[name] ?? `node:${name}`;
       let overrides;
-      if (name === "util") {
-        overrides = { getCallSites };
-      } else if (name === "path" || name === "path/posix") {
-        overrides = { resolve: (...parts) => resolve(root, ...parts) };
-      } else if (deriveMode && name === "fs") {
-        overrides = Object.fromEntries([...deriveReadOnlyFs].filter(k => k in real).map(k => [k, real[k]]));
-      } else if (deriveMode && name === "module") {
+      if (name === "util") overrides = { getCallSites };
+      else if (name === "path" || name === "path/posix") overrides = { resolve: (...parts) => resolve(root, ...parts) };
+      else if (deriveMode && name === "fs") overrides = Object.fromEntries([...deriveReadOnlyFs].filter(k => k in real).map(k => [k, real[k]]));
+      else if (deriveMode && name === "module") {
         overrides = {
           createRequire: from => {
-            const fromFile = typeof from === "string" && from.startsWith("file:") ? fileURLToPath(from) : String(from);
-            const req = module.createRequire(fromFile);
-            const restricted = spec => {
-              if (!deriveHostPackages.has(spec)) fail(`module ${spec} is unavailable during signature derivation`);
-              return req(spec);
-            };
-            restricted.resolve = spec => {
-              if (!deriveHostPackages.has(spec)) fail(`module ${spec} is unavailable during signature derivation`);
-              return req.resolve(spec);
-            };
-            return restricted;
+            const req = module.createRequire(typeof from === "string" && from.startsWith("file:") ? fileURLToPath(from) : String(from));
+            const guard = spec => (deriveHostPackages.has(spec) ? spec : fail(`module ${spec} is unavailable during signature derivation`));
+            return Object.assign(spec => req(guard(spec)), { resolve: spec => req.resolve(guard(spec)) });
           },
         };
       }
@@ -459,7 +430,7 @@ function mapTarget(exports, subpath, conditions) {
   if (best) return conditional(exports[best[0]], subpath.slice(best[1], subpath.length - best[2]), conditions);
 }
 
-function conditional(value, match, conditions) {
+export function conditional(value, match, conditions) {
   if (typeof value === "string") return value.replaceAll("*", match);
   if (!value || typeof value !== "object") return;
   const list = Array.isArray(value) ? value : Object.entries(value).filter(([k]) => k === "default" || conditions.includes(k)).map(([, v]) => v);

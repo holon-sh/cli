@@ -1092,47 +1092,29 @@ func (b *buildSession) extract(ctx context.Context, language, toolingDir string,
 	if err := os.CopyFS(filepath.Join(holon, ".holon", "tooling"), os.DirFS(filepath.Join(toolingDir, language))); err != nil {
 		return err
 	}
-	var command []string
+	clientsFile, freshClients := "", false
 	if language == "typescript" {
 		var clients map[string]string
 		_ = json.Unmarshal([]byte(args[3]), &clients)
-		freshClients := len(clients) > 1
-		if freshClients {
+		if freshClients = len(clients) > 1; freshClients {
+			write := func(rel, data string) error {
+				dest := filepath.Join(holon, filepath.FromSlash(rel))
+				return errors.Join(os.MkdirAll(filepath.Dir(dest), 0o755), os.WriteFile(dest, []byte(data), 0o644))
+			}
 			for rel, content := range clients {
-				cleanRel := filepath.FromSlash(path.Clean(rel))
-				if !filepath.IsLocal(cleanRel) {
-					continue
-				}
-				dest := filepath.Join(holon, cleanRel)
-				if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-					return err
-				}
-				if err := os.WriteFile(dest, []byte(content), 0o644); err != nil {
-					return err
+				if clean := path.Clean(rel); filepath.IsLocal(filepath.FromSlash(clean)) {
+					if err := write(clean, content); err != nil {
+						return err
+					}
 				}
 			}
-			if err := os.WriteFile(filepath.Join(holon, ".holon", "tooling", "clients.json"), []byte(args[3]), 0o644); err != nil {
+			clientsFile = path.Join(".holon", "tooling", "clients.json")
+			if err := write(clientsFile, args[3]); err != nil {
 				return err
 			}
 		}
-		var pkg typegen.PackageJSON
-		if data, readErr := os.ReadFile(filepath.Join(src.root, "package.json")); readErr == nil {
-			_ = json.Unmarshal(data, &pkg)
-		}
-		extractArgs := slices.Clone(args[1:])
-		var extraFlags []string
-		if freshClients {
-			extraFlags = append(extraFlags, "--fresh-clients", "--clients-file="+path.Join(".holon", "tooling", "clients.json"))
-			extractArgs[2] = "{}"
-		}
-		if pkg.Declares(typegen.NodePackages[typegen.TargetTS]) {
-			command = slices.Concat([]string{contractRunners[language].program, path.Join(".holon", "tooling", "extract.mjs")}, extraFlags, []string{"."}, extractArgs)
-		} else {
-			command = slices.Concat([]string{contractRunners[language].program}, typegen.RunnerCommand(language, path.Join(".holon", "tooling"), "."), extraFlags, []string{"."}, extractArgs)
-		}
-	} else {
-		command = slices.Concat([]string{contractRunners[language].program}, typegen.RunnerCommand(language, path.Join(".holon", "tooling"), "."), []string{"."}, args[1:])
 	}
+	command := slices.Concat([]string{contractRunners[language].program}, typegen.ExtractCommand(language, path.Join(".holon", "tooling"), src.root, clientsFile, freshClients, args[1:]))
 	reply, err := b.build(ctx, src.app.Name, []string{holon, src.root}, runtimecontract.Plan{Install: runtimecontract.Install{Commands: src.recipe.Deploy.Install}}, runtimecontract.Build{Run: command})
 	if err != nil {
 		return err
