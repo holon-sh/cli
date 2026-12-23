@@ -205,7 +205,10 @@ func enclosingProject(dir string) (string, string, map[string]typegen.Path, erro
 				var project manifest.Spec
 				data, err := os.ReadFile(file)
 				if err := cmp.Or(err, yaml.Unmarshal(data, &project)); err != nil {
-					return "", "", nil, fmt.Errorf("read manifest %s: %w", file, err)
+					if clientutil.PathInside(dir, root) {
+						return "", "", nil, fmt.Errorf("read manifest %s: %w", file, err)
+					}
+					project.Apps = nil
 				}
 				name, paths := "", map[string]typegen.Path{}
 				for _, app := range project.Apps {

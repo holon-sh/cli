@@ -146,6 +146,9 @@ func TestAppInsideAProjectUsesItsSiblings(t *testing.T) {
 	if _, err := runCLI(t, true, "types", "generate"); !strings.Contains(err.Error(), filepath.Join(root, "holon.yaml")) {
 		t.Fatalf("generation inside a project with a broken manifest = %v", err)
 	}
+	if _, err := runCLI(t, true, "types", "generate", t.TempDir()); !errors.Is(err, typegen.ErrNoRuntime) {
+		t.Fatalf("generation outside a project with a broken manifest = %v", err)
+	}
 }
 
 func TestContractOfAPathSource(t *testing.T) {
