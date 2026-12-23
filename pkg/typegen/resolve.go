@@ -118,6 +118,25 @@ var (
 	nodePermissionFlags sync.Map
 )
 
+func ExtractCommand(language, toolingDir, appRoot, clientsFile string, freshClients bool, args []string) []string {
+	runArgs := slices.Clone(args)
+	var flags []string
+	if language == "typescript" {
+		if freshClients {
+			flags = append(flags, "--fresh-clients")
+		}
+		if clientsFile != "" {
+			flags = append(flags, "--clients-file="+clientsFile)
+			runArgs[2] = "{}"
+		}
+		var pkg PackageJSON
+		if data, err := os.ReadFile(filepath.Join(appRoot, "package.json")); err == nil && json.Unmarshal(data, &pkg) == nil && pkg.Declares(NodePackages[TargetTS]) {
+			return slices.Concat([]string{path.Join(toolingDir, "extract.mjs")}, flags, []string{"."}, runArgs)
+		}
+	}
+	return slices.Concat(RunnerCommand(language, toolingDir, "."), flags, []string{"."}, runArgs)
+}
+
 func RunnerCommand(language, dir string, readRoots ...string) []string {
 	return runnerCommand(language, dir, "--permission", readRoots...)
 }
@@ -522,7 +541,7 @@ func runGo(ctx context.Context, s *preparedSource, env []string) (*Served, error
 	if err != nil {
 		return nil, &missingPackage{language: "go", name: "go", diagnostic: err.Error()}
 	}
-	dir, err := os.MkdirTemp("", "holon-types-")
+	dir, err := os.MkdirTemp(os.Getenv("GOTMPDIR"), "holon-types-")
 	if err != nil {
 		return nil, err
 	}
@@ -618,37 +637,6 @@ func sessionPages(ctx context.Context, session *mcp.ClientSession, method string
 	})
 }
 
-func swapASCIIWordCase(s string) string {
-	b := []byte(s)
-	for i, c := range b {
-		switch {
-		case c >= 'a' && c <= 'z':
-			b[i] = c - 'a' + 'A'
-		case c >= 'A' && c <= 'Z':
-			b[i] = c - 'A' + 'a'
-		}
-	}
-	return string(b)
-}
-
-// tsSyncProbePaths returns the case-swapped path(s) of typescript/dist/api/options.js
-// probed by TypeScript 7.1's inferUseCaseSensitiveFileNames() under Node --permission.
-func tsSyncProbePaths(origin string) []string {
-	opts := findUp(origin, filepath.Join("node_modules", "typescript", "dist", "api", "options.js"))
-	if opts == "" {
-		return nil
-	}
-	var paths []string
-	for _, p := range []string{opts, evalPath(opts)} {
-		if p != "" {
-			if swapped := swapASCIIWordCase(p); !slices.Contains(paths, swapped) {
-				paths = append(paths, swapped)
-			}
-		}
-	}
-	return paths
-}
-
 func hasHolonSignatures(origin string) bool {
 	pkgPath := findUp(origin, filepath.Join("node_modules", "holon-sh", "package.json"))
 	if pkgPath == "" {
@@ -664,18 +652,10 @@ func hasHolonSignatures(origin string) bool {
 	return json.Unmarshal(data, &manifest) == nil && len(manifest.Exports["./signatures"]) > 0
 }
 
-func deriveEnv(env []string, sigDir string) []string {
-	out := []string{
-		"TZ=UTC",
-		"HOME=" + sigDir,
-		"USERPROFILE=" + sigDir,
-		"TMPDIR=" + sigDir,
-		"TEMP=" + sigDir,
-		"TMP=" + sigDir,
-	}
+func extractNodeEnv(env []string) []string {
+	out := []string{"TZ=UTC"}
 	for _, entry := range commandenv.Environ(env) {
-		key, _, ok := strings.Cut(entry, "=")
-		if ok && (strings.EqualFold(key, "PATH") || strings.EqualFold(key, "SYSTEMROOT")) {
+		if key, _, ok := strings.Cut(entry, "="); ok && slices.Contains([]string{"PATH", "SYSTEMROOT", "TMPDIR", "TEMP", "TMP"}, strings.ToUpper(key)) {
 			out = append(out, entry)
 		}
 	}
@@ -711,29 +691,18 @@ func stageTempTSClients(appRoot string, clients map[string]string, freshClients 
 	bySlot := map[string]map[string]string{}
 	for rel, content := range clients {
 		clean := path.Clean(rel)
-		if !filepath.IsLocal(filepath.FromSlash(clean)) || !strings.HasPrefix(clean, "generated/") {
-			continue
+		if parts := strings.SplitN(clean, "/", 3); filepath.IsLocal(filepath.FromSlash(clean)) && len(parts) == 3 && parts[0] == "generated" {
+			slot := path.Join(parts[0], parts[1])
+			if bySlot[slot] == nil {
+				bySlot[slot] = map[string]string{}
+			}
+			bySlot[slot][clean] = content
 		}
-		parts := strings.SplitN(clean, "/", 3)
-		if len(parts) < 3 {
-			continue
-		}
-		slot := path.Join(parts[0], parts[1])
-		if bySlot[slot] == nil {
-			bySlot[slot] = map[string]string{}
-		}
-		bySlot[slot][clean] = content
 	}
 	if len(bySlot) == 0 {
 		return func() {}, nil
 	}
-	if err := rejectSymlinkInPath(appRoot, "generated"); err != nil {
-		return nil, err
-	}
 	for _, slot := range slices.Sorted(maps.Keys(bySlot)) {
-		if err := rejectSymlinkInPath(appRoot, slot); err != nil {
-			return nil, err
-		}
 		for _, rel := range slices.Sorted(maps.Keys(bySlot[slot])) {
 			if err := rejectSymlinkInPath(appRoot, rel); err != nil {
 				return nil, err
@@ -752,42 +721,71 @@ func stageTempTSClients(appRoot string, clients map[string]string, freshClients 
 	generatedDir := filepath.Join(appRoot, "generated")
 	_, genStatErr := os.Lstat(generatedDir)
 	generatedExisted := genStatErr == nil
-	if !freshClients {
-		var createdFiles, createdDirs []string
-		var ensureDir func(d string) error
-		ensureDir = func(d string) error {
-			if info, err := os.Lstat(d); err == nil {
-				if info.Mode()&os.ModeSymlink != 0 {
-					return fmt.Errorf("%s: refusing to stage temporary clients through symlink %s", appRoot, d)
-				}
-				return nil
+	var createdFiles, createdDirs []string
+	var ensureDir func(d string) error
+	ensureDir = func(d string) error {
+		if info, err := os.Lstat(d); err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("%s: refusing to stage temporary clients through symlink %s", appRoot, d)
 			}
-			if err := ensureDir(filepath.Dir(d)); err != nil {
-				return err
-			}
-			if err := os.Mkdir(d, 0o755); err != nil {
-				return err
-			}
-			createdDirs = append(createdDirs, d)
 			return nil
 		}
-		for _, files := range bySlot {
-			for _, rel := range slices.Sorted(maps.Keys(files)) {
-				target := filepath.Join(appRoot, filepath.FromSlash(rel))
+		if err := ensureDir(filepath.Dir(d)); err != nil {
+			return err
+		}
+		if err := os.Mkdir(d, 0o755); err != nil {
+			return err
+		}
+		createdDirs = append(createdDirs, d)
+		return nil
+	}
+	for _, slot := range slices.Sorted(maps.Keys(bySlot)) {
+		slotDir := filepath.Join(appRoot, filepath.FromSlash(slot))
+		if freshClients {
+			backupDir := ""
+			if _, err := os.Lstat(slotDir); err == nil {
+				tmpBackup, err := os.MkdirTemp(appRoot, generatedTemp)
+				if err != nil {
+					restore()
+					return nil, err
+				}
+				_ = os.Remove(tmpBackup)
+				if err := os.Rename(slotDir, tmpBackup); err != nil {
+					restore()
+					return nil, err
+				}
+				backupDir = tmpBackup
+			}
+			undo = append(undo, func() {
+				_ = os.RemoveAll(slotDir)
+				if backupDir != "" {
+					_ = os.Rename(backupDir, slotDir)
+				} else if !generatedExisted {
+					_ = os.Remove(generatedDir)
+				}
+			})
+		}
+		for _, rel := range slices.Sorted(maps.Keys(bySlot[slot])) {
+			target := filepath.Join(appRoot, filepath.FromSlash(rel))
+			if !freshClients {
 				if _, err := os.Lstat(target); err == nil {
 					continue
 				}
-				if err := ensureDir(filepath.Dir(target)); err != nil {
-					restore()
-					return nil, err
-				}
-				if err := os.WriteFile(target, []byte(files[rel]), 0o644); err != nil {
-					restore()
-					return nil, err
-				}
+			}
+			if err := ensureDir(filepath.Dir(target)); err != nil {
+				restore()
+				return nil, err
+			}
+			if err := os.WriteFile(target, []byte(bySlot[slot][rel]), 0o644); err != nil {
+				restore()
+				return nil, err
+			}
+			if !freshClients {
 				createdFiles = append(createdFiles, target)
 			}
 		}
+	}
+	if !freshClients {
 		undo = append(undo, func() {
 			for _, f := range createdFiles {
 				_ = os.Remove(f)
@@ -796,43 +794,6 @@ func stageTempTSClients(appRoot string, clients map[string]string, freshClients 
 				_ = os.Remove(createdDirs[i])
 			}
 		})
-		return restore, nil
-	}
-	for _, slot := range slices.Sorted(maps.Keys(bySlot)) {
-		slotDir := filepath.Join(appRoot, filepath.FromSlash(slot))
-		backupDir := ""
-		if _, err := os.Lstat(slotDir); err == nil {
-			tmpBackup, err := os.MkdirTemp(appRoot, generatedTemp)
-			if err != nil {
-				restore()
-				return nil, err
-			}
-			_ = os.Remove(tmpBackup)
-			if err := os.Rename(slotDir, tmpBackup); err != nil {
-				restore()
-				return nil, err
-			}
-			backupDir = tmpBackup
-		}
-		undo = append(undo, func() {
-			_ = os.RemoveAll(slotDir)
-			if backupDir != "" {
-				_ = os.Rename(backupDir, slotDir)
-			} else if !generatedExisted {
-				_ = os.Remove(generatedDir)
-			}
-		})
-		for _, rel := range slices.Sorted(maps.Keys(bySlot[slot])) {
-			target := filepath.Join(appRoot, filepath.FromSlash(rel))
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				restore()
-				return nil, err
-			}
-			if err := os.WriteFile(target, []byte(bySlot[slot][rel]), 0o644); err != nil {
-				restore()
-				return nil, err
-			}
-		}
 	}
 	return restore, nil
 }
@@ -851,7 +812,7 @@ func runLocalWithOptions(ctx context.Context, toolingDir, language string, args 
 		if language == "python" && freshClients {
 			runArgs = append(slices.Clone(args), "--fresh-clients")
 		}
-		var readRoots, runnerFlags []string
+		var cmdArgs []string
 		if language == "typescript" {
 			var err error
 			if permFlag, err = nodePermissionFlag(ctx, program); err != nil {
@@ -860,8 +821,10 @@ func runLocalWithOptions(ctx context.Context, toolingDir, language string, args 
 			dir = cmp.Or(evalPath(dir), dir)
 			runArgs = slices.Clone(args)
 			runArgs[0] = cmp.Or(evalPath(args[0]), args[0])
-			readRoots = sandboxReadRoots(dir, runArgs[0])
+			readRoots := sandboxReadRoots(dir, runArgs[0])
 			runEnv = []string{"TZ=UTC"}
+			var runnerFlags []string
+			useExtract := false
 			if len(runArgs) >= 4 && runArgs[2] != "--imports" {
 				clientsFile, err := os.CreateTemp(dir, "clients-*.json")
 				if err != nil {
@@ -877,12 +840,6 @@ func runLocalWithOptions(ctx context.Context, toolingDir, language string, args 
 					return err
 				}
 				if hasHolonSignatures(runArgs[0]) {
-					sigDir, err := os.MkdirTemp(dir, "sig-")
-					if err != nil {
-						return err
-					}
-					defer os.RemoveAll(sigDir)
-					sigPath := filepath.Join(sigDir, "signatures.json")
 					var clientsMap map[string]string
 					_ = json.Unmarshal([]byte(runArgs[3]), &clientsMap)
 					restoreClients, err := stageTempTSClients(runArgs[0], clientsMap, freshClients)
@@ -890,28 +847,10 @@ func runLocalWithOptions(ctx context.Context, toolingDir, language string, args 
 						return err
 					}
 					defer restoreClients()
-					deriveArgs := []string{permFlag, "--disallow-code-generation-from-strings", "--allow-child-process", "--experimental-vm-modules", "--no-warnings"}
-					for _, root := range slices.Concat(outermostRoots(slices.Concat([]string{dir}, readRoots, []string{sigDir})), tsSyncProbePaths(runArgs[0])) {
-						if flag := "--allow-fs-read=" + root; root != "" && !slices.Contains(deriveArgs, flag) {
-							deriveArgs = append(deriveArgs, flag)
-						}
-					}
-					deriveArgs = append(deriveArgs, "--allow-fs-write="+sigDir, filepath.Join(dir, "derive.mjs"), runArgs[0], runArgs[1], "{}", sigPath)
-					var deriveErr bytes.Buffer
-					err = commandenv.RunStreaming(limited, "", program, deriveArgs, deriveEnv(env, sigDir), io.Discard, &deriveErr)
-					restoreClients()
-					if errors.Is(limited.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
-						return fmt.Errorf("%s: no catalog within %s", args[1], serverTimeout)
-					}
-					if exit, ok := errors.AsType[*exec.ExitError](err); ok {
-						return &RunnerError{Status: exit.ExitCode(), Stderr: deriveErr.String()}
-					}
-					if err != nil {
-						return err
-					}
-					if IsFile(sigPath) {
-						readRoots = append(readRoots, sigDir)
-						runnerFlags = append(runnerFlags, "--signatures="+sigPath)
+					useExtract = true
+					runEnv = extractNodeEnv(env)
+					for _, root := range outermostRoots(append([]string{dir}, readRoots...)) {
+						runnerFlags = append(runnerFlags, "--read-root="+root)
 					}
 				}
 				if freshClients {
@@ -920,8 +859,15 @@ func runLocalWithOptions(ctx context.Context, toolingDir, language string, args 
 				runnerFlags = append(runnerFlags, "--clients-file="+clientsPath)
 				runArgs[3] = "{}"
 			}
+			if useExtract {
+				cmdArgs = slices.Concat([]string{filepath.Join(dir, "extract.mjs")}, runnerFlags, runArgs)
+			} else {
+				cmdArgs = slices.Concat(runnerCommand(language, dir, permFlag, readRoots...), runnerFlags, runArgs)
+			}
+		} else {
+			cmdArgs = slices.Concat(runnerCommand(language, dir, permFlag), runArgs)
 		}
-		err := commandenv.RunStreaming(limited, "", program, slices.Concat(runnerCommand(language, dir, permFlag, readRoots...), runnerFlags, runArgs), runEnv, stdout, &stderr)
+		err := commandenv.RunStreaming(limited, "", program, cmdArgs, runEnv, stdout, &stderr)
 		if errors.Is(limited.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 			return fmt.Errorf("%s: no catalog within %s", args[1], serverTimeout)
 		}

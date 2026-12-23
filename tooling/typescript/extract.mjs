@@ -1,4 +1,4 @@
-// Container contract extraction wrapper: runs static `holon-sh/signatures` derivation inside a
+// Contract extraction orchestrator: runs static `holon-sh/signatures` derivation inside a
 // locked-down VM sandbox under Node `--permission`, then runs `runner.mjs` without child processes.
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
@@ -7,63 +7,54 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { fileURLToPath } from "node:url";
 import { resolveHolonSignatures } from "./derive.mjs";
 
-const inside = (path, base) => {
-  const rel = relative(base, path);
+const inside = (p, base) => {
+  const rel = relative(base, p);
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 };
 
 // Node.js denies reading a directory granted after one it contains; keep only outermost roots.
 function outermostRoots(roots) {
   let kept = [];
-  for (const root of roots) {
-    if (!root || kept.some(k => inside(root, k))) continue;
-    kept = kept.filter(k => !inside(k, root));
-    kept.push(root);
+  for (const r of roots) {
+    if (!r || kept.some(k => inside(r, k))) continue;
+    kept = kept.filter(k => !inside(k, r));
+    kept.push(r);
   }
   return kept;
 }
 
 function collectReadRoots(toolingDir, root) {
-  const roots = new Set([toolingDir, root]);
-  const visitedNM = new Set();
-  const add = p => {
-    if (!p) return;
-    roots.add(p);
-    try { roots.add(realpathSync(p)); } catch {}
-  };
+  const roots = new Set([toolingDir, root]), visited = new Set();
+  const add = p => { if (p) { roots.add(p); try { roots.add(realpathSync(p)); } catch {} } };
   const walkNM = start => {
     for (let d = start; ; d = dirname(d)) {
       const nm = join(d, "node_modules");
-      if (existsSync(nm)) {
-        let realNM;
-        try { realNM = realpathSync(nm); } catch {}
-        if (realNM && !visitedNM.has(realNM)) {
-          visitedNM.add(realNM);
-          add(nm);
-          const checkPkg = p => {
-            try {
-              if (!lstatSync(p).isSymbolicLink()) return;
-              const target = realpathSync(p);
-              if (!existsSync(join(target, "package.json"))) return;
-              add(target);
-              for (let up = dirname(target); up !== dirname(up); up = dirname(up)) {
-                if (basename(up) === "node_modules") { add(up); break; }
-              }
-              walkNM(target);
-            } catch {}
-          };
-          for (const entry of (() => { try { return readdirSync(realNM, { withFileTypes: true }); } catch { return []; } })()) {
-            const p = join(realNM, entry.name);
-            if (entry.name.startsWith("@")) {
-              try {
-                if (!statSync(p).isDirectory()) continue;
-                if (lstatSync(p).isSymbolicLink()) add(p);
-                for (const sub of readdirSync(p)) checkPkg(join(p, sub));
-              } catch {}
-            } else {
-              checkPkg(p);
+      let realNM;
+      try { if (existsSync(nm)) realNM = realpathSync(nm); } catch {}
+      if (realNM && !visited.has(realNM)) {
+        visited.add(realNM);
+        add(nm);
+        const checkPkg = p => {
+          try {
+            if (!lstatSync(p).isSymbolicLink()) return;
+            const target = realpathSync(p);
+            if (!existsSync(join(target, "package.json"))) return;
+            add(target);
+            for (let up = dirname(target); up !== dirname(up); up = dirname(up)) {
+              if (basename(up) === "node_modules") { add(up); break; }
             }
-          }
+            walkNM(target);
+          } catch {}
+        };
+        for (const entry of (() => { try { return readdirSync(realNM); } catch { return []; } })()) {
+          const p = join(realNM, entry);
+          if (entry.startsWith("@")) {
+            try {
+              if (!statSync(p).isDirectory()) continue;
+              if (lstatSync(p).isSymbolicLink()) add(p);
+              for (const sub of readdirSync(p)) checkPkg(join(p, sub));
+            } catch {}
+          } else checkPkg(p);
         }
       }
       if (d === dirname(d)) break;
@@ -73,26 +64,14 @@ function collectReadRoots(toolingDir, root) {
   return [...roots].filter(existsSync);
 }
 
-function permissionFlag() {
-  for (const flag of ["--permission", "--experimental-permission"]) {
-    if (spawnSync(process.execPath, [flag, "--disallow-code-generation-from-strings", "-e", ""], { env: { TZ: "UTC" } }).status === 0) return flag;
-  }
-  return "--permission";
-}
-
 function tsSyncProbePaths(root) {
-  const out = [];
   for (let d = resolve(root); ; d = dirname(d)) {
     const p = join(d, "node_modules", "typescript", "dist", "api", "options.js");
     if (existsSync(p)) {
-      for (const candidate of new Set([p, realpathSync(p)])) {
-        out.push(candidate.replace(/\w/g, c => (c === c.toUpperCase() ? c.toLowerCase() : c.toUpperCase())));
-      }
-      break;
+      return [...new Set([p, realpathSync(p)])].map(c => c.replace(/\w/g, ch => (ch === ch.toUpperCase() ? ch.toLowerCase() : ch.toUpperCase())));
     }
-    if (d === dirname(d)) break;
+    if (d === dirname(d)) return [];
   }
-  return out;
 }
 
 function stageMissingClients(root, clients) {
@@ -104,8 +83,7 @@ function stageMissingClients(root, clients) {
     createdDirs.push(dir);
   };
   for (const [relPath, content] of Object.entries(clients ?? {})) {
-    const target = resolve(root, relPath);
-    const rel = relative(root, target);
+    const target = resolve(root, relPath), rel = relative(root, target);
     if (isAbsolute(rel) || rel.split(sep)[0] === ".." || existsSync(target)) continue;
     ensureDir(dirname(target));
     writeFileSync(target, content, "utf8");
@@ -119,9 +97,11 @@ function stageMissingClients(root, clients) {
 
 const argv = process.argv.slice(2);
 let clientsFile, freshClients = false;
+const givenRoots = [];
 while (argv[0]?.startsWith("--")) {
   const flag = argv.shift();
   if (flag.startsWith("--clients-file=")) clientsFile = flag.slice("--clients-file=".length);
+  else if (flag.startsWith("--read-root=")) givenRoots.push(flag.slice("--read-root=".length));
   else if (flag === "--fresh-clients") freshClients = true;
   else break;
 }
@@ -129,14 +109,12 @@ const [rootArg, entry, extensions, clientsArg, ...methods] = argv;
 const root = realpathSync(resolve(rootArg));
 const toolingDir = dirname(realpathSync(fileURLToPath(import.meta.url)));
 const parsedClients = JSON.parse(clientsFile ? readFileSync(clientsFile, "utf8") : clientsArg);
-
-const perm = permissionFlag();
-const readRoots = collectReadRoots(toolingDir, root);
-let resolvedClientsFile;
-if (clientsFile) {
-  resolvedClientsFile = realpathSync(resolve(clientsFile));
-  readRoots.push(dirname(resolvedClientsFile));
-}
+const perm = ["--permission", "--experimental-permission"].find(f =>
+  spawnSync(process.execPath, [f, "--disallow-code-generation-from-strings", "-e", ""], { env: { TZ: "UTC" } }).status === 0
+) ?? "--permission";
+const readRoots = givenRoots.length ? [...givenRoots, toolingDir, root] : collectReadRoots(toolingDir, root);
+const resolvedClientsFile = clientsFile && realpathSync(resolve(clientsFile));
+if (resolvedClientsFile) readRoots.push(dirname(resolvedClientsFile));
 
 let bundle = null, sigDir, cleanupStaged = () => {};
 try {
@@ -147,24 +125,12 @@ try {
     const sigFile = join(sigDir, "signatures.json");
     const deriveReadRoots = [...outermostRoots([...readRoots, sigDir].filter(existsSync)), ...tsSyncProbePaths(root)];
     const deriveEnv = { TZ: "UTC", HOME: sigDir, USERPROFILE: sigDir, TMPDIR: sigDir, TEMP: sigDir, TMP: sigDir };
-    for (const key of ["PATH", "SYSTEMROOT"]) {
-      if (process.env[key]) deriveEnv[key] = process.env[key];
-    }
-    const deriveArgs = [
-      perm,
-      "--disallow-code-generation-from-strings",
-      "--allow-child-process",
-      "--experimental-vm-modules",
-      "--no-warnings",
-      ...deriveReadRoots.map(r => `--allow-fs-read=${r}`),
-      `--allow-fs-write=${sigDir}`,
-      join(toolingDir, "derive.mjs"),
-      root,
-      entry,
-      "{}",
-      sigFile,
-    ];
-    const derived = spawnSync(process.execPath, deriveArgs, { encoding: "utf8", env: deriveEnv, maxBuffer: 64 * 1024 * 1024 });
+    for (const key of ["PATH", "SYSTEMROOT"]) if (process.env[key]) deriveEnv[key] = process.env[key];
+    const derived = spawnSync(process.execPath, [
+      perm, "--disallow-code-generation-from-strings", "--allow-child-process", "--experimental-vm-modules", "--no-warnings",
+      ...deriveReadRoots.map(r => `--allow-fs-read=${r}`), `--allow-fs-write=${sigDir}`,
+      join(toolingDir, "derive.mjs"), root, entry, "{}", sigFile,
+    ], { encoding: "utf8", env: deriveEnv, maxBuffer: 64 * 1024 * 1024 });
     cleanupStaged();
     cleanupStaged = () => {};
     if (derived.stderr) process.stderr.write(derived.stderr);
@@ -177,31 +143,16 @@ try {
   }
   if (freshClients) runnerFlags.push("--fresh-clients");
   if (resolvedClientsFile) runnerFlags.push(`--clients-file=${resolvedClientsFile}`);
-
-  const nodeArgs = [
-    perm,
-    "--disallow-code-generation-from-strings",
+  const res = spawnSync(process.execPath, [
+    perm, "--disallow-code-generation-from-strings",
     ...outermostRoots(readRoots.filter(existsSync)).map(r => `--allow-fs-read=${r}`),
-    "--experimental-vm-modules",
-    "--no-warnings",
-    join(toolingDir, "runner.mjs"),
-    ...runnerFlags,
-    root,
-    entry,
-    extensions,
-    resolvedClientsFile ? "{}" : clientsArg,
-    ...methods,
-  ];
-  const res = spawnSync(process.execPath, nodeArgs, { encoding: "utf8", env: { TZ: "UTC" }, maxBuffer: 64 * 1024 * 1024 });
+    "--experimental-vm-modules", "--no-warnings",
+    join(toolingDir, "runner.mjs"), ...runnerFlags, root, entry, extensions, resolvedClientsFile ? "{}" : clientsArg, ...methods,
+  ], { encoding: "utf8", env: { TZ: "UTC" }, maxBuffer: 64 * 1024 * 1024 });
   if (res.stderr) process.stderr.write(res.stderr);
   if (res.status !== 0) process.exit(res.status ?? 2);
-  if (bundle !== null) {
-    const out = JSON.parse(res.stdout);
-    out.signatures = bundle;
-    await new Promise(done => process.stdout.write(JSON.stringify(out), done));
-  } else {
-    await new Promise(done => process.stdout.write(res.stdout, done));
-  }
+  const output = bundle !== null ? JSON.stringify({ ...JSON.parse(res.stdout), signatures: bundle }) : res.stdout;
+  await new Promise(done => process.stdout.write(output, done));
   process.exit(0);
 } finally {
   cleanupStaged();
