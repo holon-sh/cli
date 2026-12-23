@@ -1298,10 +1298,7 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 			}
 		}
 		files, err := readSlot(dir, target)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("%s has no generated clients; run holon types generate", slotDirectory(dir, target))
-		}
-		if len(files) == 0 && !standaloneTarget(c, target) {
+		if err != nil && !errors.Is(err, fs.ErrNotExist) || len(files) == 0 && !standaloneTarget(c, target) {
 			return fmt.Errorf("%s has no generated clients; run holon types generate", slotDirectory(dir, target))
 		}
 		languages = append(languages, language)
@@ -1517,18 +1514,12 @@ func targetImportsClients(dir, target string) bool {
 	var exts []string
 	var matches func([]byte) bool
 	switch target {
-	case TargetTS:
+	case TargetTS, TargetUI:
+		alias := map[string]string{TargetTS: "holon-sh", TargetUI: "holon-ui"}[target]
 		exts = []string{".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs"}
 		matches = func(data []byte) bool {
 			return slices.ContainsFunc(tsModuleSpecifiers(data), func(spec string) bool {
-				return matchesTSClientSpecifier(spec, "#holon-sh", "generated/holon-sh")
-			})
-		}
-	case TargetUI:
-		exts = []string{".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs"}
-		matches = func(data []byte) bool {
-			return slices.ContainsFunc(tsModuleSpecifiers(data), func(spec string) bool {
-				return matchesTSClientSpecifier(spec, "#holon-ui", "generated/holon-ui")
+				return matchesTSClientSpecifier(spec, "#"+alias, "generated/"+alias)
 			})
 		}
 	case TargetPy:
@@ -1562,25 +1553,6 @@ func targetImportsClients(dir, target string) bool {
 	return found
 }
 
-type fnMetadata struct {
-	effect  string
-	output  string
-	confirm bool
-	hasConf bool
-}
-
-func parseFnMetadata(meta mcp.Meta) (fnMetadata, bool) {
-	raw, ok := meta["sh.holon/fn"].(map[string]any)
-	if !ok {
-		return fnMetadata{}, false
-	}
-	var m fnMetadata
-	m.effect, _ = raw["effect"].(string)
-	m.output, _ = raw["output"].(string)
-	m.confirm, m.hasConf = raw["confirm"].(bool)
-	return m, m.effect != "" || m.output != "" || m.hasConf
-}
-
 type ListedTools map[string]bool
 
 func (l ListedTools) Decode(page []json.RawMessage) ([]*mcp.Tool, error) {
@@ -1611,31 +1583,23 @@ func (l ListedTools) check(page []json.RawMessage) ([]*mcp.Tool, []Finding, erro
 		if tool.OutputSchema != nil {
 			tool.Tool.OutputSchema = tool.OutputSchema
 		}
-		if meta, ok := parseFnMetadata(tool.Tool.Meta); ok {
-			if meta.output == "text" || meta.output == "void" {
-				textOrVoid[tool.Name] = true
+		fn, _ := tool.Tool.Meta["sh.holon/fn"].(map[string]any)
+		textOrVoid[tool.Name] = fn["output"] == "text" || fn["output"] == "void"
+		effect, confirmed := fn["effect"], fn["confirm"] == true
+		if effect == "destructive" || effect == "write" && confirmed {
+			state := "[confirm: false]"
+			if confirmed {
+				state = "[confirmed]"
 			}
-			switch {
-			case meta.effect == "destructive" && meta.hasConf && meta.confirm:
-				summaries = append(summaries, Finding{Rule: "fn-capability", Tool: tool.Name, Message: fmt.Sprintf("%s: destructive [confirmed]", tool.Name)})
-			case meta.effect == "destructive":
-				summaries = append(summaries, Finding{Rule: "fn-capability", Tool: tool.Name, Message: fmt.Sprintf("%s: destructive [confirm: false]", tool.Name)})
-			case meta.effect == "write" && meta.hasConf && meta.confirm:
-				summaries = append(summaries, Finding{Rule: "fn-capability", Tool: tool.Name, Message: fmt.Sprintf("%s: write [confirmed]", tool.Name)})
-			}
+			summaries = append(summaries, Finding{Rule: "fn-capability", Tool: tool.Name, Message: fmt.Sprintf("%s: %s %s", tool.Name, effect, state)})
 		}
 	}
 	findings, err := flong.Check(page[:len(decoded)])
 	if err := cmp.Or(err, refused); err != nil {
 		return nil, nil, err
 	}
-	if len(textOrVoid) > 0 {
-		findings = slices.DeleteFunc(findings, func(f Finding) bool {
-			return f.Rule == "output-schema" && textOrVoid[f.Tool]
-		})
-	}
-	findings = append(findings, summaries...)
-	return decoded, findings, nil
+	findings = slices.DeleteFunc(findings, func(f Finding) bool { return f.Rule == "output-schema" && textOrVoid[f.Tool] })
+	return decoded, append(findings, summaries...), nil
 }
 
 func (s *Served) Check(descriptor *mcpregistry.Descriptor, rules map[string]protocol.AccessRule) ([]Finding, error) {
