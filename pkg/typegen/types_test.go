@@ -346,3 +346,73 @@ func main() {
 		rejectsEachLine(t, ui, "wrong.ts", "", `import { connect } from "#holon-ui"; export const c = connect;`)
 	})
 }
+
+func TestCheckWithoutGeneratedClients(t *testing.T) {
+	t.Parallel()
+	t.Run("python", func(t *testing.T) {
+		t.Parallel()
+		app := pythonApp(t)
+		put(t, app, "server.json", `{"name":"example.com/db","version":"1.0.0","description":"DB","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"binding":true}}}}`)
+		put(t, app, "server.py", "from holon.context import IdentityClaims\nclaims: IdentityClaims = {'name': 'db'}\n")
+		accepts(t, app)
+
+		put(t, app, "server.py", "x: int = 'bad'\n")
+		if _, err := check(t, app); err == nil || strings.Contains(err.Error(), "has no generated clients") {
+			t.Fatalf("type error without clients = %v, want type-check failure", err)
+		}
+
+		for _, code := range []string{
+			"from holon.apps import apps\n_ = apps\n",
+			"from holon import apps\n_ = apps\n",
+		} {
+			put(t, app, "server.py", code)
+			if _, err := check(t, app); err == nil || !strings.Contains(err.Error(), "has no generated clients; run holon types generate") {
+				t.Fatalf("%q without clients = %v, want missing-clients error", code, err)
+			}
+		}
+
+		put(t, app, "server.py", "from holon.context import IdentityClaims\nclaims: IdentityClaims = {'name': 'db'}\n")
+		ok(t, os.MkdirAll(filepath.Join(app, "holon", "apps"), 0o755))
+		if _, err := check(t, app); err == nil || !strings.Contains(err.Error(), "has no generated clients; run holon types generate") {
+			t.Fatalf("empty holon/apps dir = %v, want missing-clients error", err)
+		}
+		ok(t, os.RemoveAll(filepath.Join(app, "holon")))
+
+		put(t, app, "server.json", `{"name":"example.com/db","version":"1.0.0","description":"DB","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"orders":{}}}}}}`)
+		if _, err := check(t, app); err == nil || !strings.Contains(err.Error(), "has no generated clients; run holon types generate") {
+			t.Fatalf("non-empty requires without clients = %v, want missing-clients error", err)
+		}
+
+		ok(t, os.Remove(filepath.Join(app, "server.json")))
+		ok(t, os.Remove(filepath.Join(app, "server.py")))
+		put(t, app, "server/server.json", `{"name":"example.com/db","version":"1.0.0","description":"DB","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"orders":{}}}}}}`)
+		put(t, app, "server/server.py", "from mcp.server import MCPServer\nserver = MCPServer('example.com/db')\n")
+		if _, err := check(t, app); err == nil || !strings.Contains(err.Error(), "has no generated clients; run holon types generate") {
+			t.Fatalf("nested server requires without clients = %v, want missing-clients error", err)
+		}
+	})
+
+	t.Run("typescript", func(t *testing.T) {
+		t.Parallel()
+		app := typeScriptApp(t)
+		put(t, app, "server.json", `{"name":"example.com/db","version":"1.0.0","description":"DB"}`)
+		put(t, app, "main.ts", `import type { IdentityClaims } from "holon-sh/context";`+"\n"+`export const claims: IdentityClaims = { name: "db" };`+"\n")
+		accepts(t, app)
+
+		put(t, app, "main.ts", `export const bad: number = "x";`+"\n")
+		if _, err := check(t, app); err == nil || strings.Contains(err.Error(), "has no generated clients") {
+			t.Fatalf("type error without clients = %v, want type-check failure", err)
+		}
+
+		put(t, app, "main.ts", `import { apps } from "#holon-sh";`+"\n"+`export const x = apps;`+"\n")
+		if _, err := check(t, app); err == nil || !strings.Contains(err.Error(), "has no generated clients; run holon types generate") {
+			t.Fatalf("missing #holon-sh = %v, want missing-clients error", err)
+		}
+
+		put(t, app, "main.ts", `import type { IdentityClaims } from "holon-sh/context";`+"\n"+`export const claims: IdentityClaims = { name: "db" };`+"\n")
+		put(t, app, "server.json", `{"name":"example.com/db","version":"1.0.0","description":"DB","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"orders":{}}}}}}`)
+		if _, err := check(t, app); err == nil || !strings.Contains(err.Error(), "has no generated clients; run holon types generate") {
+			t.Fatalf("non-empty requires without clients = %v, want missing-clients error", err)
+		}
+	})
+}

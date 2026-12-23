@@ -533,6 +533,50 @@ func runLocal(ctx context.Context, toolingDir, language string, args []string, s
 	return run(program)
 }
 
+func consumerHasRequires(c Consumer) (bool, error) {
+	if len(c.Sources) > 0 {
+		return true, nil
+	}
+	roots := []string{c.Dir}
+	if c.Server.Dir != "" && c.Server.Dir != c.Dir {
+		roots = append(roots, c.Server.Dir)
+	}
+	for _, root := range roots {
+		if root == "" {
+			continue
+		}
+		reqs, err := Requires(root)
+		if err != nil {
+			return false, err
+		}
+		if len(reqs) > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func missingSlotTarget(targets []string, output string) string {
+	for _, target := range targets {
+		switch target {
+		case TargetPy:
+			if strings.Contains(output, `module named "holon.apps"`) ||
+				strings.Contains(output, `module named "holon.apps.`) ||
+				strings.Contains(output, `Module "holon" has no attribute "apps"`) {
+				return target
+			}
+		case TargetTS, TargetUI:
+			pkg := NodePackages[target]
+			if strings.Contains(output, "#"+pkg) ||
+				strings.Contains(output, slots[target].directory) ||
+				strings.Contains(output, filepath.FromSlash(slots[target].directory)) {
+				return target
+			}
+		}
+	}
+	return ""
+}
+
 func Check(ctx context.Context, c Consumer, options Options) error {
 	o, dir := options.defaults(), c.Dir
 	if serverDir := cmp.Or(c.Server.Dir, dir); serverDir != "" {
@@ -540,7 +584,12 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 			return err
 		}
 	}
+	hasRequires, err := consumerHasRequires(c)
+	if err != nil {
+		return err
+	}
 	var languages []string
+	missing := map[string][]string{}
 	for _, target := range c.Targets {
 		language := string(slots[target].language)
 		if _, ok := typeLanguages[language]; !ok {
@@ -552,7 +601,10 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 			}
 		}
 		if files, err := readSlot(dir, target); err != nil || len(files) == 0 {
-			return fmt.Errorf("%s has no generated clients; run holon types generate", slotDirectory(dir, target))
+			if hasRequires || !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("%s has no generated clients; run holon types generate", slotDirectory(dir, target))
+			}
+			missing[language] = append(missing[language], target)
 		}
 		languages = append(languages, language)
 	}
@@ -579,7 +631,15 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 		if language == "typescript" {
 			extra = HookFiles(dir, language)
 		}
-		if err := commandenv.RunStreaming(ctx, dir, program, CheckArgs(CheckSpec{Language: language, Extra: extra, HasConfig: hasConfig, DevNull: os.DevNull}), append(commandenv.Environ(o.Env), "PYTHONDONTWRITEBYTECODE=1"), o.Stdout, o.Stderr); err != nil {
+		stdout, stderr := o.Stdout, o.Stderr
+		var outBuf, errBuf bytes.Buffer
+		if len(missing[language]) > 0 {
+			stdout, stderr = io.MultiWriter(o.Stdout, &outBuf), io.MultiWriter(o.Stderr, &errBuf)
+		}
+		if err := commandenv.RunStreaming(ctx, dir, program, CheckArgs(CheckSpec{Language: language, Extra: extra, HasConfig: hasConfig, DevNull: os.DevNull}), append(commandenv.Environ(o.Env), "PYTHONDONTWRITEBYTECODE=1"), stdout, stderr); err != nil {
+			if target := missingSlotTarget(missing[language], outBuf.String()+"\n"+errBuf.String()); target != "" {
+				return fmt.Errorf("%s has no generated clients; run holon types generate", slotDirectory(dir, target))
+			}
 			return fmt.Errorf("%s does not type-check against its typed contracts: %w", filepath.Base(dir), err)
 		}
 	}
