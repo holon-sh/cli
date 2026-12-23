@@ -9,7 +9,6 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -332,20 +331,9 @@ func ValidateBinding(contract *Contract) error {
 	return nil
 }
 
-// bindingSamples are calls a provider must accept, at the longest app and session names Holon allows, then calls it must refuse.
 var bindingSamples = map[bool][]any{
-	true: {
-		map[string]any{"app": "a", "session": "production"},
-		map[string]any{"app": "0-a", "session": "0"},
-		map[string]any{"app": strings.Repeat("a", 49), "session": strings.Repeat("a", 63)},
-	},
-	false: {
-		nil,
-		map[string]any{"app": "a"},
-		map[string]any{"session": "a"},
-		map[string]any{"app": json.Number("1"), "session": "a"},
-		map[string]any{"app": "a", "session": json.Number("1")},
-	},
+	true:  {map[string]any{}},
+	false: {nil, true, json.Number("1"), "x", []any{}},
 }
 
 type ecmaPattern struct {
@@ -362,7 +350,7 @@ func (p ecmaPattern) MatchString(s string) bool {
 }
 
 func validateBindingInput(raw json.RawMessage) error {
-	invalid := errors.New("must accept an object with required string parameters app and session")
+	invalid := errors.New("must accept an empty object")
 	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
 	if err != nil {
 		return invalid
@@ -390,7 +378,7 @@ func validateBindingInput(raw json.RawMessage) error {
 	var external *jsonschema.LoadURLError
 	if root, ok := doc.(map[string]any); ok && errors.As(err, &external) {
 		if properties, ok := root["properties"].(map[string]any); ok {
-			maps.DeleteFunc(properties, func(name string, _ any) bool { return name != "app" && name != "session" })
+			clear(properties)
 			schema, err = compile()
 		}
 	}
