@@ -70,13 +70,13 @@ from holon.apps import apps
 await apps.huggingface.tools.hub_repo_search(query="llama")
 
 await apps.huggingface.tools.hub_repo_search(limit="3")
-# error: Argument "limit" to "hub_repo_search" of "HuggingfaceTools" has incompatible type "str"; expected "float"  [arg-type]
+# error: Argument "limit" to "hub_repo_search" of "Huggingface" has incompatible type "str"; expected "float"  [arg-type]
 
 await apps.huggingface.tools.hub_repo_details()
-# error: Missing named argument "repo_ids" for "hub_repo_details" of "HuggingfaceTools"  [call-arg]
+# error: Missing named argument "repo_ids" for "hub_repo_details" of "Huggingface"  [call-arg]
 
 await apps.huggingface.tools.hub_search(query="llama")
-# error: "HuggingfaceTools" has no attribute "hub_search"; maybe "hub_repo_search"?  [attr-defined]
+# error: "Huggingface" has no attribute "hub_search"; maybe "hub_repo_search"?  [attr-defined]
 ```
 
 </details>
@@ -93,10 +93,10 @@ await apps.huggingface.tools.hub_repo_search({ limit: "3" });
 // error TS2322: Type 'string' is not assignable to type 'number'.
 
 await apps.huggingface.tools.hub_repo_details({});
-// error TS2741: Property '"repo_ids"' is missing in type '{}' but required in type '{ config?: string | undefined; limit?: number | undefined; offset?: number | undefined; operations?: ("dataset_preview" | "dataset_structure" | "overview")[] | undefined; repo_ids: string[]; repo_type?: "dataset" | ... 2 more ... | undefined; split?: string | undefined; }'.
+// error TS2345: Argument of type '{}' is not assignable to parameter of type 'MembersWithFiles<{ config?: string | undefined; limit?: number | undefined; offset?: number | undefined; operations?: ("overview" | "dataset_structure" | "dataset_preview")[] | undefined; repo_ids: string[]; repo_type?: "dataset" | ... 2 more ... | undefined; split?: string | undefined; }>'.
 
 await apps.huggingface.tools.hub_search({ query: "llama" });
-// error TS2339: Property 'hub_search' does not exist on type '{ readonly hf_fs: (input: { operations: { args: string[]; cmd: "attach" | "cat" | "find" | "ls" | "search" | "stat"; }[]; }, options?: ToolCallOptions | undefined) => Promise<{ results: ({ ...; } | { ...; })[]; truncated?: boolean | undefined; truncation_reason?: "output_budget" | undefined; }>; readonly hf_whoami: ...'.
+// error TS2339: Property 'hub_search' does not exist on type '{ readonly hf_fs: ((input: MembersWithFiles<{ operations: { args: string[]; cmd: "search" | "find" | "ls" | "cat" | "attach" | "stat"; }[]; }>, options?: ToolCallOptions | undefined) => Promise<...>) & Preparable<...>; readonly hf_whoami: ((input: MembersWithFiles<...>, options?: ToolCallOptions | undefined) => Prom...'.
 ```
 
 </details>
@@ -134,13 +134,13 @@ greeting = await apps.bar.tools.greet(name="world")
 greeting["result"]
 
 await apps.bar.tools.greet(name=1)
-# error: Argument "name" to "greet" of "BarTools" has incompatible type "int"; expected "str"  [arg-type]
+# error: Argument "name" to "greet" of "Bar" has incompatible type "int"; expected "str"  [arg-type]
 
 await apps.bar.tools.hello(name="world")
-# error: "BarTools" has no attribute "hello"  [attr-defined]
+# error: "Bar" has no attribute "hello"  [attr-defined]
 
 greeting["text"]
-# error: TypedDict "BarGreetOutput" has no key "text"  [typeddict-item]
+# error: TypedDict "OutputGreetOutput" has no key "text"  [typeddict-item]
 ```
 
 </details>
@@ -158,10 +158,10 @@ await apps.bar.tools.greet({ name: 1 });
 // error TS2322: Type 'number' is not assignable to type 'string'.
 
 await apps.bar.tools.hello({ name: "world" });
-// error TS2339: Property 'hello' does not exist on type '{ readonly greet: (input: { name: string; }, options?: CallOptions | undefined) => Promise<{ result: string; }>; }'.
+// error TS2339: Property 'hello' does not exist on type '{ readonly greet: ((input: MembersWithFiles<InputGreetArguments>, options?: ToolCallOptions | undefined) => Promise<OutputGreetOutput>) & Preparable<...>; }'.
 
 greeting.text;
-// error TS2339: Property 'text' does not exist on type '{ result: string; }'.
+// error TS2339: Property 'text' does not exist on type 'OutputGreetOutput'.
 ```
 
 </details>

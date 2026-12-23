@@ -1,0 +1,12 @@
+name: Holon preview
+description: Keep one Holon development session per pull request, shown by Holon[bot] in one comment and a GitHub deployment, and delete it on close.
+inputs:
+  apps:
+    description: Apps to preview, separated by spaces. Every app in holon.yaml by default.
+    default: ""
+  cloud:
+    description: Holon Cloud, which posts the comment and deployment as Holon[bot].
+    default: https://holon.tools
+runs:
+  using: node24
+  main: index.mjs

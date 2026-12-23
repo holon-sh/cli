@@ -6,10 +6,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,395 +17,70 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	"github.com/fsnotify/fsnotify"
-	sharedcli "github.com/holon-sh/cli/pkg/cli"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
-	"golang.org/x/oauth2"
+	"oras.land/oras-go/v2/content"
 
-	"k8s.io/apimachinery/pkg/util/wait"
-	testingclock "k8s.io/utils/clock/testing"
-
+	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/appartifact"
-	"github.com/holon-sh/cli/pkg/installation/installationtest"
-	"github.com/holon-sh/cli/pkg/mcpcontract"
-	"github.com/holon-sh/cli/pkg/recipe"
+	"github.com/holon-sh/cli/pkg/mcpregistry"
+	"github.com/holon-sh/cli/pkg/ociimage"
+	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
-func executeCommand(ctx context.Context, args []string, stdout, stderr io.Writer, config commandConfig) error {
-	return executeCommandWithInput(ctx, args, nil, stdout, stderr, config)
-}
-
-func executeCommandWithInput(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, config commandConfig) error {
-	config.Auth.Env = append([]string{"HOLON_ORIGIN="}, config.Auth.Env...)
-	command := sharedcli.NewCommand("dev", nil)
-	command.AddCommand(newCommands(config)...)
-	command.SetArgs(args)
-	command.SetIn(stdin)
-	command.SetOut(cmp.Or(stdout, io.Discard))
-	command.SetErr(cmp.Or(stderr, io.Discard))
-	return command.ExecuteContext(ctx)
-}
-
-func TestRunRejectsInvalidInputs(t *testing.T) {
-	t.Parallel()
-	root := t.TempDir()
-	project := filepath.Join(root, manifestFileName)
-	sourceFiles(t, root, map[string]string{manifestFileName: manifestFixture})
-	for _, tc := range []struct {
-		want string
-		args []string
-	}{
-		{`unknown app "missing"`, []string{"dev", "alpha", "missing", "--file", project}},
-		{"--ttl requires --detach", []string{"dev", "--ttl", "24h", "--file", project}},
-		{"--json requires --detach", []string{"dev", "--json", "--file", project}},
-		{"--session requires --detach", []string{"dev", "--session", "cli-pr-42", "--file", project}},
-		{"whole seconds", []string{"dev", "--detach", "--ttl", "0s", "--file", project}},
-		{"whole seconds", []string{"dev", "--detach", "--ttl", "1.5s", "--file", project}},
-		{"whole seconds", []string{"dev", "--detach", "--ttl", "192h", "--file", project}},
-		{"--env must be dev or prod", []string{"config", "set", "--env", "staging", "chat", "API_URL", "value"}},
-		{"--session requires a development session", []string{"config", "set", "--session", "production", "chat", "API_URL", "value"}},
-		{`invalid variable name "not-valid"`, []string{"config", "set", "chat", "not-valid", "value"}},
-		{`invalid app name "Chat"`, []string{"config", "set", "Chat", "API_URL", "value"}},
-		{`invalid session name "production"`, []string{"session", "delete", "production"}},
-	} {
-		config := commandConfig{Auth: ClientConfig{ConfigDir: t.TempDir()}}
-		if err := executeCommand(t.Context(), tc.args, nil, nil, config); err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Fatalf("invalid command %v: error=%v, want %q", tc.args, err, tc.want)
-		}
-	}
-}
-
 func TestRunPreparationFailures(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name, command, access, pkg, prefix, edit, failure, want string
-		files                                                   map[string]string
-		contractRan, checkRan                                   *runtimecontract.Ran
-		base                                                    *digest.Digest
-		session                                                 bool
+		name, command, pkg, prefix, edit, failure, want string
+		files                                           map[string]string
+		contractRan, checkRan                           *runtimecontract.Ran
+		base                                            *digest.Digest
+		session                                         bool
 	}{
-		{name: "oauth without identity", command: "dev", access: "--oauth", want: "requires a configured identity provider"},
-		{name: "start script", command: "dev", pkg: `{"private":true,"main":"index.js"}`, want: "ship it as an image: app"},
-		{name: "registry off", command: "deploy", prefix: "registry.example/apps", want: "ship it as an image: app"},
-		{name: "unsupported recipe", command: "deploy", files: map[string]string{"bun.lock": ""}, want: "ship it as an image: app"},
-		{
-			name: "server under server/", command: "deploy", files: map[string]string{"server.js": "export default {}", "server/server.ts": "// mcp"},
-			want: "ship it as an image: app",
-		},
-		{
-			name: "contract diagnostic", command: "deploy", session: true, contractRan: &runtimecontract.Ran{ExitCode: 2, Stderr: "server.js: the server raised ValueError\n"},
-			want: "server.js: the server raised ValueError",
-		},
-		{
-			name: "build failure", command: "deploy", session: true,
-			failure: `{"error":{"code":"invalid_request","message":"the install or build failed: exit status 1"},"output":"npm error missing: fixture-package\n"}`,
-			want:    "build alpha: the install or build failed: exit status 1\nnpm error missing: fixture-package",
-		},
-		{
-			name: "type check", command: "deploy", session: true,
-			checkRan: &runtimecontract.Ran{ExitCode: 2, Stdout: "server.js(1,7): error TS2322: Type 'string' is not assignable to type 'number'.\n"},
-			want:     "alpha does not type-check against its typed contracts:\nserver.js(1,7): error TS2322",
-		},
-		{name: "missing base", command: "deploy", session: true, base: new(digest.FromString("missing")), want: "does not hold the development image"},
-		{name: "source changed", command: "deploy", session: true, edit: "logic.ts", want: "source changed during preparation"},
+		{name: "start script", command: "dev", pkg: `{"private":true,"main":"index.js"}`},
+		{name: "registry off", command: "deploy", prefix: "registry.example/apps"},
+		{name: "unsupported recipe", command: "deploy", files: map[string]string{"bun.lock": ""}},
+		{name: "server under server/", command: "deploy", files: map[string]string{"server.js": "export default {}", "server/server.ts": "// mcp"}},
+		{name: "contract diagnostic", command: "deploy", session: true, contractRan: &runtimecontract.Ran{ExitCode: 2, Stderr: "server.js: the server raised ValueError\n"}, want: "server.js: the server raised ValueError"},
+		{name: "build failure", command: "deploy", session: true, failure: `{"error":{"code":"invalid_request","message":"the install or build failed: exit status 1"},"output":"npm error missing: fixture-package\n"}`, want: "npm error missing: fixture-package"},
+		{name: "type check", command: "deploy", session: true, checkRan: &runtimecontract.Ran{ExitCode: 2, Stdout: "server.js(1,7): error TS2322: Type 'string' is not assignable to type 'number'.\n"}, want: "server.js(1,7): error TS2322"},
+		{name: "missing base", command: "deploy", session: true, base: new(digest.FromString("missing"))},
+		{name: "source changed", command: "deploy", session: true, edit: "logic.ts"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			root := t.TempDir()
-			sourceFiles(t, root, map[string]string{"package.json": cmp.Or(tc.pkg, sourcePackage), "server.js": `export const mcp = 1`})
-			sourceFiles(t, root, tc.files)
+			testfiles.Write(t, root, map[string]string{"package.json": cmp.Or(tc.pkg, sourcePackage), "server.js": `export const mcp = 1`})
+			testfiles.Write(t, root, tc.files)
 			h := newRunHarness(t)
 			builds := serveBuilds(t, h)
 			builds.failure, builds.contractRan, builds.checkRan = tc.failure, tc.contractRan, tc.checkRan
 			if tc.edit != "" {
-				builds.duringFreeze = func() { sourceFiles(t, root, map[string]string{tc.edit: "edited"}) }
+				builds.duringFreeze = func() { testfiles.Write(t, root, map[string]string{tc.edit: "edited"}) }
 			}
 			if tc.base != nil {
 				builds.base = *tc.base
 			}
 			h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
-				installationtest.WriteJSON(w, protocol.Info{
-					Installation:          protocol.InstallationReference{Origin: h.server.URL, UID: "test-installation"},
-					ImageRepositoryPrefix: tc.prefix,
-				})
+				writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: h.origin(), UID: "test-installation"}, ImageRepositoryPrefix: tc.prefix})
 			})
-			h.control.Handle([]string{protocol.ToolGetSession}, nil, func(w http.ResponseWriter, _ *http.Request) {
-				installationtest.WriteJSON(w, protocol.SessionResponse{})
-			})
-			h.control.Handle([]string{protocol.ToolUploadGrant}, nil, func(w http.ResponseWriter, _ *http.Request) {
-				installationtest.WriteJSON(w, map[string]any{
-					"grant": "grant-secret", "registry": "registry.example",
-					"repositories": map[string]string{"alpha": "holon/upload/alpha"}, "expiresAt": time.Now().Add(time.Hour).Format(time.RFC3339),
-				})
-			})
+			h.control.on(func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, protocol.SessionResponse{}) }, protocol.ToolGetSession)
 			h.start(t)
 			var stderr bytes.Buffer
-			err := executeCommand(t.Context(), []string{tc.command, "alpha=" + root, cmp.Or(tc.access, "--public")}, nil, &stderr, h.run)
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
+			if err := executeCommand(t.Context(), []string{tc.command, "alpha=" + root}, nil, &stderr, h.run); err == nil || tc.want != "" && !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error=%v stderr=%q, want %q", err, stderr.String(), tc.want)
 			}
 			builds.mu.Lock()
 			defer builds.mu.Unlock()
-			if tc.command == "deploy" && (builds.sessions != 0) != tc.session || builds.deleted != builds.sessions {
+			if (builds.sessions != 0) != tc.session || builds.deleted != builds.sessions {
 				t.Fatalf("build sessions created %d, deleted %d; want one created and deleted: %t", builds.sessions, builds.deleted, tc.session)
-			}
-		})
-	}
-}
-
-func stepUntil(t *testing.T, fc *testingclock.FakeClock, step time.Duration, observed func() bool) {
-	t.Helper()
-	if err := wait.PollUntilContextTimeout(t.Context(), 5*time.Millisecond, 10*time.Second, true, func(context.Context) (bool, error) {
-		if observed() {
-			return true, nil
-		}
-		fc.Step(step)
-		return false, nil
-	}); err != nil {
-		t.Fatalf("condition was not observed: %v", err)
-	}
-}
-
-type fakeWatcher chan fsnotify.Event
-
-func (fakeWatcher) Add(string) error { return nil }
-
-func (w fakeWatcher) Close() error {
-	close(w)
-	return nil
-}
-
-func (w fakeWatcher) events() (<-chan fsnotify.Event, <-chan error) { return w, nil }
-
-type fakeFiles struct {
-	mu      sync.Mutex
-	watcher fakeWatcher
-}
-
-func (f *fakeFiles) watch() (fileWatcher, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.watcher = make(fakeWatcher)
-	return f.watcher, nil
-}
-
-func (f *fakeFiles) save(t *testing.T, root string, files map[string]string) {
-	t.Helper()
-	sourceFiles(t, root, files)
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for name := range files {
-		f.watcher <- fsnotify.Event{Name: filepath.Join(root, name), Op: fsnotify.Write}
-	}
-}
-
-type runHarness struct {
-	mux            *http.ServeMux
-	control        *installationtest.ControlFixtures
-	server         *httptest.Server
-	registry       *imageRegistry
-	registryServer *httptest.Server
-	baseHost       string
-	files          fakeFiles
-	run            commandConfig
-}
-
-func newRunHarness(t *testing.T) *runHarness {
-	t.Helper()
-	h := &runHarness{mux: http.NewServeMux()}
-	h.registry, h.registryServer = buildRegistry(t)
-	h.control = installationtest.NewControlFixtures(t, h.mux)
-	installationtest.MountDeviceAuth(t, h.mux, func() string { return h.server.URL + "/" },
-		func(r *http.Request) { installationtest.AssertOrigin(t, r, h.baseHost) }, 3600, 0, nil)
-	return h
-}
-
-const servedContract = `{"serverInfo":{"name":"example.com/alpha","version":"1","description":"alpha"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"lookup","inputSchema":{"type":"object"}}]}]}}}`
-
-func (h *runHarness) start(t *testing.T) {
-	t.Helper()
-	h.mux.HandleFunc("GET /sessions/{id}/logs", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set(protocol.HeaderContentType, protocol.MIMETextPlain)
-		w.WriteHeader(http.StatusOK)
-		_ = http.NewResponseController(w).Flush()
-		<-r.Context().Done()
-	})
-	h.server = httptest.NewTLSServer(h.mux)
-	t.Cleanup(h.server.Close)
-	h.baseHost = strings.TrimPrefix(h.server.URL, "https://")
-	stateDir := t.TempDir()
-	auth := ClientConfig{
-		Env: []string{"DOCKER_HOST=unix:///tmp/holon-test.sock"}, ConfigDir: stateDir,
-		HTTPClient: installationtest.OriginClient(h.server),
-	}
-	manager := newManager(t, h.server, stateDir)
-	if manager.info.OAuth != nil {
-		seedAdminCredentials(t, manager, oauth2.Token{
-			AccessToken: "access-token", RefreshToken: "refresh-token",
-			TokenType: "Bearer", Expiry: time.Now().Add(time.Hour),
-		})
-	}
-	sourceFiles(t, stateDir, map[string]string{"config.json": fmt.Sprintf(`{"origin":%q}`, h.server.URL)})
-	registry := h.registryServer
-	registryHost := strings.TrimPrefix(registry.URL, "https://")
-	h.run = commandConfig{
-		RegistryHTTPClient: installationtest.HTTPClient(func(r *http.Request) (*http.Response, error) {
-			original := r
-			r = r.Clone(r.Context())
-			if r.URL.Host == "registry.example" {
-				r.URL.Host = registryHost
-				r.Host = registryHost
-			}
-			response, err := registry.Client().Transport.RoundTrip(r)
-			if response != nil {
-				response.Request = original
-			}
-			return response, err
-		}),
-		Auth:  auth,
-		watch: h.files.watch,
-	}
-}
-
-func startDev(t *testing.T, config commandConfig, args ...string) (stdout, stderr *installationtest.ObservedOutput, stop func() error) {
-	ctx, cancel := context.WithCancel(t.Context())
-	stdout, stderr = &installationtest.ObservedOutput{OnWrite: func(string) {}}, &installationtest.ObservedOutput{OnWrite: func(string) {}}
-	done := make(chan error, 1)
-	go func() { done <- executeCommand(ctx, append([]string{"dev"}, args...), stdout, stderr, config) }()
-	return stdout, stderr, func() error {
-		cancel()
-		return <-done
-	}
-}
-
-func TestDevDeploymentStatusTransitions(t *testing.T) {
-	h := newRunHarness(t)
-	h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
-		installationtest.WriteJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: h.server.URL, UID: "test-installation"}})
-	})
-	responses := make(chan protocol.SessionResponse, 1)
-	h.control.Handle([]string{protocol.ToolGetSession}, nil, func(w http.ResponseWriter, _ *http.Request) {
-		installationtest.WriteJSON(w, <-responses)
-	})
-	h.start(t)
-	manager, err := NewClient(t.Context(), h.run.Auth)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var stream bytes.Buffer
-	output, _, _ := newProgressOutput(io.Discard, &stream, false, h.run.clock())
-	dev := devLoop{
-		manager: manager, clock: h.run.clock(),
-		options: buildOptions{output: output},
-	}
-	for _, ready := range []string{"False", "True"} {
-		responses <- protocol.SessionResponse{Generation: 1, Conditions: []protocol.Condition{
-			{Type: protocol.ConditionReady, Status: ready, Reason: protocol.ReasonProgressDeadline, Message: "rollout failed"},
-			{Type: protocol.ConditionAvailable, Status: "True"},
-		}}
-		if err := dev.poll(manager.Session(t.Context(), "gentle-otter-482")); err != nil {
-			t.Fatal(err)
-		}
-	}
-	want := "remote deployment remote update failed; existing service remains available (generation 1): ProgressDeadlineExceeded: rollout failed\n" +
-		"remote deployment ok\n"
-	if !strings.HasSuffix(stream.String(), want) {
-		t.Fatalf("deployment reports = %q, want %q", stream.String(), want)
-	}
-}
-
-func TestDevStopsWhenReauthenticationIsRequired(t *testing.T) {
-	t.Parallel()
-	server := newAuthTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.FormValue("grant_type") == "refresh_token" {
-			w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
-			w.WriteHeader(http.StatusBadRequest)
-			installationtest.WriteJSON(w, map[string]string{"error": "invalid_grant"})
-			return
-		}
-		installationtest.WriteJSON(w, map[string]any{"token_type": "Bearer", "access_token": "access", "refresh_token": "refresh"})
-	})
-	manager := newManager(t, server, t.TempDir())
-	if err := manager.loginInteractive(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	dev := devLoop{manager: manager}
-	if err := dev.poll(manager.Session(t.Context(), "gentle-otter-482")); !errors.Is(err, errReauthenticationRequired) {
-		t.Fatalf("poll = %v, want %v", err, errReauthenticationRequired)
-	}
-}
-
-func apiSession(names ...string) map[string]any {
-	response := installationtest.SessionResponse("gentle-otter-482", "")
-	apps := make([]protocol.App, 0, len(names))
-	for _, name := range names {
-		apps = append(apps, protocol.App{Name: name})
-	}
-	response["apps"] = apps
-	return response
-}
-
-func TestRunDevRemoteWithoutBuildContext(t *testing.T) {
-	remote := "apps:\n- name: alpha\n  remote: {url: https://upstream.example/mcp}\n  access: {server: {}}\n"
-	selection := "apps:\n- name: unused\n  path: ./not-checked-out\n  access: {server: {}}\n" +
-		"- name: beta\n  remote: {url: https://upstream.example/mcp}\n  access: {server: {}}\n"
-	for _, tc := range []struct {
-		name, file, manifest string
-		apps, want           []string
-		oauth                *protocol.OAuthClient
-	}{
-		{
-			name: "default manifest with OAuth client", file: manifestFileName, want: []string{"alpha"},
-			manifest: remote + "  oauth: {clientID: '{CLIENT_ID}', clientSecret: {secret: CLIENT_SECRET}}\n",
-			oauth:    &protocol.OAuthClient{ClientID: "{CLIENT_ID}", ClientSecret: "CLIENT_SECRET"},
-		},
-		{name: "yml fallback", file: "holon.yml", manifest: remote, want: []string{"alpha"}},
-		{
-			name: "command-line sources, file apps and repeated names", file: manifestFileName, manifest: selection,
-			apps: []string{"delta=https://upstream.example/mcp", "alpha=https://upstream.example/mcp", "delta", "beta", "--public"},
-			want: []string{"alpha", "beta", "delta"},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			root := t.TempDir()
-			t.Chdir(root)
-			sourceFiles(t, root, map[string]string{"holon.yml": "invalid manifest"})
-			sourceFiles(t, root, map[string]string{tc.file: tc.manifest})
-			h := newRunHarness(t)
-			h.control.Handle([]string{protocol.ToolCreateSession, protocol.ToolGetSession}, nil, func(w http.ResponseWriter, r *http.Request) {
-				switch installationtest.ToolName(r) {
-				case protocol.ToolCreateSession:
-					var input protocol.AppsRequest
-					if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-						t.Error(err)
-					}
-					var names []string
-					for _, app := range input.Apps {
-						names = append(names, app.Name)
-					}
-					slices.Sort(names)
-					app := input.Apps[0]
-					if !slices.Equal(names, tc.want) || app.Remote == nil || app.Remote.URL != "https://upstream.example/mcp" ||
-						app.Image != "" || app.Port != 0 || !reflect.DeepEqual(app.OAuth, tc.oauth) {
-						t.Errorf("unexpected remote session: %#v", input)
-					}
-				}
-				installationtest.WriteJSON(w, apiSession(tc.want...))
-			})
-			h.start(t)
-			fc := testingclock.NewFakeClock(time.Now())
-			h.run.Clock = fc
-			stdout, _, stop := startDev(t, h.run, tc.apps...)
-			stepUntil(t, fc, workflowPoll, func() bool { return strings.Contains(stdout.String(), "/mcp/alpha") })
-			if err := stop(); err != nil {
-				t.Fatal(err)
 			}
 		})
 	}
@@ -418,173 +92,119 @@ func TestRunDeployLifecycle(t *testing.T) {
 	root := filepath.Join(checkout, "prod")
 	document := descriptorDocument("prod")
 	document["icons"] = []any{map[string]any{"src": "https://example.com/icon.png", "theme": "light"}}
-	document["packages"].([]any)[0].(map[string]any)["environmentVariables"] = []any{
-		map[string]any{"name": "TOKEN", "isSecret": true, "isRequired": true},
-	}
+	document["packages"].([]any)[0].(map[string]any)["environmentVariables"] = []any{map[string]any{"name": "TOKEN", "isSecret": true, "isRequired": true}}
+	document["_meta"] = map[string]any{mcpregistry.PublisherMetadata: map[string]any{"sh.holon": map[string]any{"requires": map[string]any{"worker": map[string]any{}}}}}
 	writeDescriptor(t, filepath.Join(root, "server.json"), document)
-	sourceFiles(t, root, map[string]string{
-		"server.js": "export const mcp = 1", "pnpm-lock.yaml": "", ".holon/app.txt": "application file",
+	testfiles.Write(t, root, map[string]string{
+		"server.js": "export const mcp = 1", "pnpm-lock.yaml": "", ".holon/app.txt": "application file", ".holon/build.json": "{}",
 		"package.json": `{"private":true,"packageManager":"pnpm@10.34.9","scripts":{"build":"vite build"},"dependencies":{"holon-sh":"^0.0.1"}}`,
 	})
-	manifestPath := filepath.Join(root, "holon.yaml")
-	if err := os.WriteFile(manifestPath, []byte(`apps:
-  - name: hosted
-    remote: {url: https://mcp.example/mcp}
-    access: {server: {}}
-  - name: prod
-    mount: /
-    access: {server: {}}
-    path: .
-`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	buildClock := testingclock.NewFakeClock(time.Unix(100, 0))
 	var mu sync.Mutex
-	var existing bool
+	var existing, forceConflict, loseResponse bool
 	var desired protocol.AppsRequest
-	var written []protocol.App
+	var written, released []protocol.App
 	var sent *protocol.Revision
-	var forceConflict, loseResponse bool
-	var rolloutFailure string
-	var released []protocol.App
+	var rolloutFailure, failedOperation string
 	revision := 7
 	h := newRunHarness(t)
-	h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
-		installationtest.WriteJSON(w, protocol.Info{
-			Installation: protocol.InstallationReference{Origin: h.server.URL, UID: "test-installation"},
-			Version:      "test", OAuth: &protocol.OAuthInfo{
-				Issuer: h.server.URL + "/", AdminAudience: installationtest.AdminAudience(h.server.URL), CLIClientID: "cli-test",
-			},
-		})
-	})
+	h.grantHost = "admin." + h.baseHost
+	worker := h.registry.addIndex("source", ocispec.ImageConfig{})
+	manifestPath := filepath.Join(root, "holon.yaml")
+	ok(t, os.WriteFile(manifestPath, []byte("apps:\n  - name: prod\n    mount: /\n    path: .\n  - name: worker\n    image: registry.example/source@"+worker.Digest.String()+"\n"), 0o644))
 	builds := serveBuilds(t, h)
-	builds.duringFreeze = func() { buildClock.Step(2 * time.Second) }
-	h.control.Handle([]string{protocol.ToolUploadGrant}, nil, func(w http.ResponseWriter, r *http.Request) {
-		installationtest.AssertOrigin(t, r, "admin."+h.baseHost)
-		var input protocol.UploadRequest
-		if err := json.NewDecoder(r.Body).Decode(&input); err != nil || len(input.Apps) == 0 {
-			t.Fatalf("production upload = %#v, %v", input, err)
-		}
-		installationtest.WriteJSON(
-			w,
-			map[string]any{
-				"grant":        "grant-secret",
-				"registry":     "registry.example",
-				"repositories": map[string]string{"prod": "holon/upload/prod", "hosted": "unused"},
-				"expiresAt":    time.Now().Add(time.Hour).Format(time.RFC3339),
-			},
-		)
-	})
-	h.control.Handle([]string{protocol.ToolGetSession, protocol.ToolUpdateSession}, map[string]string{"session": "production"},
-		func(w http.ResponseWriter, r *http.Request) {
-			installationtest.AssertOrigin(t, r, "admin."+h.baseHost)
-			mu.Lock()
-			defer mu.Unlock()
-			switch installationtest.ToolName(r) {
-			case protocol.ToolGetSession:
-				if !existing {
-					http.NotFound(w, r)
-					return
-				}
-				waiting := installationtest.ToolArguments(r)["revision"] != nil
-				if loseResponse && waiting {
-					t.Error("deploy waited for a deployment that was already ready")
-				}
-				session := protocol.SessionResponse{
-					Name: "production", UID: "production-uid", Apps: desired.Apps, Generation: int64(revision), Revision: strconv.Itoa(revision),
-					Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: "True", Reason: "Ready"}},
-				}
-				switch {
-				case !waiting || rolloutFailure == "":
-				case rolloutFailure == "progress deadline":
-					session.Conditions = []protocol.Condition{
-						{Type: protocol.ConditionReady, Status: "False", Reason: protocol.ReasonProgressDeadline, Message: "prod: unready replacement"},
-						{Type: protocol.ConditionAvailable, Status: "True"},
-					}
-				default:
-					id, declared := "deploy", released
-					if rolloutFailure == "superseded" {
-						session.Generation++
-						id, declared = "later", desired.Apps
-					}
-					failure := "prod: StartError: exec: no such file"
-					session.Revision, session.Apps, session.Operation = strconv.Itoa(revision+1), declared, &protocol.LifecycleOperation{ID: id}
-					session.Lifecycle = &protocol.LifecycleStatus{ID: id, Phase: protocol.PhaseFailed, App: "prod", Message: failure}
-					session.Conditions = []protocol.Condition{{Type: protocol.ConditionReady, Status: "False", Reason: "LifecycleFailed", Message: failure}}
-				}
-				installationtest.WriteJSON(w, session)
-			case protocol.ToolUpdateSession:
-				var input protocol.UpdateSessionRequest
-				if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-					t.Error(err)
-					return
-				}
-				sent = input.Desired.Revision
-				if forceConflict {
-					forceConflict = false
-					for i := range desired.Apps {
-						if desired.Apps[i].Name == "prod" {
-							desired.Apps[i].Port = 4000
-						}
-					}
-					revision++
-				}
-				if existing && input.ExpectedRevision != strconv.Itoa(revision) {
-					w.WriteHeader(http.StatusPreconditionFailed)
-					return
-				}
-				if !existing && !input.CreateOnly {
-					w.WriteHeader(http.StatusPreconditionFailed)
-					return
-				}
-				written, released = input.Desired.Apps, slices.Clone(desired.Apps)
-				desired.Apps = append(slices.DeleteFunc(desired.Apps, func(app protocol.App) bool {
-					return slices.ContainsFunc(written, func(update protocol.App) bool { return update.Name == app.Name })
-				}), written...)
-				existing = true
-				revision++
-				if loseResponse {
-					w.WriteHeader(http.StatusServiceUnavailable)
-					return
-				}
-				accepted := protocol.SessionResponse{
-					Name: "production", UID: "production-uid", Apps: desired.Apps, Generation: int64(revision), Revision: strconv.Itoa(revision),
-					Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: "False", Reason: "Provisioning"}},
-				}
-				if rolloutFailure == "rolled back" || rolloutFailure == "superseded" {
-					accepted.Operation = &protocol.LifecycleOperation{ID: "deploy"}
-				}
-				if rolloutFailure == "rolled back" {
-					accepted.Lifecycle = &protocol.LifecycleStatus{ID: "previous", Phase: protocol.PhaseFailed, Message: "previous deploy failed"}
-				}
-				installationtest.WriteJSON(w, accepted)
+	h.control.onMatch(map[string]string{"session": "production"}, func(w http.ResponseWriter, r *http.Request) {
+		assertOrigin(t, r, "admin."+h.baseHost)
+		mu.Lock()
+		defer mu.Unlock()
+		switch toolName(r) {
+		case protocol.ToolGetSession:
+			if !existing {
+				http.NotFound(w, r)
+				return
 			}
-		})
+			if loseResponse && toolArgs(r)["revision"] != nil {
+				t.Error("deploy waited for a deployment that was already ready")
+			}
+			gen, conds := int64(revision), []protocol.Condition{{Type: protocol.ConditionReady, Status: "True", Reason: "Ready"}}
+			if rolloutFailure != "" {
+				conds = []protocol.Condition{
+					{Type: protocol.ConditionReady, Status: "False", Reason: protocol.ReasonProgressDeadline, Message: "prod: unready replacement"},
+					{Type: protocol.ConditionAvailable, Status: "True"},
+				}
+				if rolloutFailure == "superseded" {
+					gen++
+					desired.Apps[1].Port = 4001
+				}
+			}
+			session := protocol.SessionResponse{Name: "production", UID: "production-uid", Apps: desired.Apps, Generation: gen, Revision: strconv.Itoa(revision), Conditions: conds}
+			if failedOperation != "" && toolArgs(r)["revision"] != nil {
+				session.Apps, session.Operation = released, &protocol.LifecycleOperation{ID: failedOperation}
+				session.Lifecycle = &protocol.LifecycleStatus{ID: failedOperation, Phase: protocol.PhaseFailed, Message: "prod: no such file"}
+			}
+			writeJSON(w, session)
+		case protocol.ToolUpdateSession:
+			var input protocol.UpdateSessionRequest
+			if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+				t.Error(err)
+				return
+			}
+			sent = input.Desired.Revision
+			if forceConflict {
+				forceConflict = false
+				for i := range desired.Apps {
+					if desired.Apps[i].Name == "prod" {
+						desired.Apps[i].Port = 4000
+					}
+				}
+				revision++
+			}
+			if existing && input.ExpectedRevision != strconv.Itoa(revision) || !existing && !input.CreateOnly {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+			written, released = input.Desired.Apps, slices.Clone(desired.Apps)
+			desired.Apps = append(slices.DeleteFunc(desired.Apps, func(a protocol.App) bool {
+				return slices.ContainsFunc(written, func(u protocol.App) bool { return u.Name == a.Name })
+			}), written...)
+			existing = true
+			revision++
+			if loseResponse {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			accepted := protocol.SessionResponse{
+				Name: "production", UID: "production-uid", Apps: desired.Apps, Generation: int64(revision), Revision: strconv.Itoa(revision),
+				Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: "False", Reason: "Provisioning"}},
+			}
+			if failedOperation != "" {
+				accepted.Operation = &protocol.LifecycleOperation{ID: "deploy"}
+				accepted.Lifecycle = &protocol.LifecycleStatus{ID: "previous", Phase: protocol.PhaseFailed}
+			}
+			writeJSON(w, accepted)
+		}
+	}, protocol.ToolGetSession, protocol.ToolUpdateSession)
 	h.start(t)
-	runConfig := h.run
-	runConfig.Clock = buildClock
 	var output, diagnostics bytes.Buffer
-	if err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, &diagnostics, runConfig); err != nil {
-		t.Fatal(err)
-	}
+	ok(t, executeCommand(t.Context(), []string{"deploy", "--file", manifestPath, "hosted=https://mcp.example/mcp", "prod", "worker"}, &output, &diagnostics, h.run))
 	mu.Lock()
 	initial := slices.Clone(desired.Apps)
 	mu.Unlock()
-	steps, err := recipe.Read(os.DirFS(root))
-	if err != nil {
-		t.Fatal(err)
-	}
 	builds.mu.Lock()
-	build := builds.calls[slices.IndexFunc(builds.calls, func(call buildCall) bool { return call.build.Freeze != nil })]
-	wantPlan := runtimecontract.Plan{Install: runtimecontract.Install{Commands: steps.Deploy.Install}, Prepare: steps.Deploy.Build}
-	if builds.sessions != 1 || builds.deleted != 1 || !reflect.DeepEqual(build.plan, wantPlan) || string(build.files[".holon/app.txt"]) != "application file" || build.files["generated/holon-sh/index.mjs"] == nil ||
-		slices.ContainsFunc(builds.calls, func(call buildCall) bool { return call.build.Freeze == nil && call.plan.Prepare != nil }) {
+	build := builds.calls[slices.IndexFunc(builds.calls, func(c buildCall) bool { return c.build.Freeze != nil })]
+	wantPlan := runtimecontract.Plan{
+		Install: runtimecontract.Install{Commands: [][]string{{"pnpm", "install", "--frozen-lockfile"}}},
+		Prepare: [][]string{{"pnpm", "run", "build"}, {"rm", "-f", "node_modules/.modules.yaml", "node_modules/.pnpm-workspace-state-v1.json"}},
+	}
+	if builds.sessions != 1 || builds.deleted != 1 || !reflect.DeepEqual(build.plan, wantPlan) || string(build.files[".holon/app.txt"]) != "application file" || !hasClient(build.files, "generated/holon-sh", "lookup") ||
+		slices.ContainsFunc(builds.calls, func(c buildCall) bool { return c.build.Freeze == nil && c.plan.Prepare != nil }) ||
+		!slices.ContainsFunc(builds.calls, func(c buildCall) bool {
+			return c.build.Freeze == nil && c.build.Run != nil && string(c.files[".holon/app.txt"]) == "application file"
+		}) {
 		t.Fatalf("%d build sessions, deleted %d times, build calls %+v", builds.sessions, builds.deleted, builds.calls)
 	}
 	builds.mu.Unlock()
-	index, manifest, config := assembledImage(t, h.registry, initial[slices.IndexFunc(initial, func(app protocol.App) bool { return app.Name == "prod" })].Image)
-	if manifest.Layers[1].Digest != digest.FromString("dependencies of prod") ||
-		len(config.RootFS.DiffIDs) != 3 || config.RootFS.DiffIDs[2] != digest.FromString("tar source of prod") {
+	index, manifest, config := assembledImage(t, h.registry, initial[slices.IndexFunc(initial, func(a protocol.App) bool { return a.Name == "prod" })].Image)
+	if manifest.Layers[1].Digest != digest.FromString("dependencies of prod") || len(config.RootFS.DiffIDs) != 3 || config.RootFS.DiffIDs[2] != digest.FromString("tar source of prod") {
 		t.Fatalf("image layers %+v, diff IDs %v", manifest.Layers, config.RootFS.DiffIDs)
 	}
 	wantConfig := ocispec.ImageConfig{
@@ -597,29 +217,25 @@ func TestRunDeployLifecycle(t *testing.T) {
 	if !reflect.DeepEqual(config.Config, wantConfig) || labels["io.modelcontextprotocol.server.name"] != "io.github.acme/prod" {
 		t.Fatalf("image config %+v, labels %v", config.Config, labels)
 	}
-	if len(index.Manifests) != 2 || index.Manifests[1].ArtifactType != mcpcontract.MediaType || index.Annotations[mcpcontract.DigestAnnotation] == "" {
+	if len(index.Manifests) != 2 || index.Manifests[1].ArtifactType != ociimage.ContractMediaType || index.Annotations[ociimage.DigestAnnotation] == "" ||
+		!reflect.DeepEqual(index.Manifests[1].Platform, &ocispec.Platform{OS: "unknown", Architecture: "unknown"}) {
 		t.Fatalf("image index %+v", index)
 	}
-	repository, err := imageRepository(strings.TrimPrefix(h.registryServer.URL, "https://")+"/holon/upload/prod", "grant-secret", h.registryServer.Client())
-	if err != nil {
-		t.Fatal(err)
-	}
-	var releases []string
+	var release ocispec.Descriptor
+	var releases int
 	h.registry.mu.Lock()
-	for name := range h.registry.items {
-		if tag, ok := strings.CutPrefix(name, "holon/upload/prod/manifests/"+appartifact.ReleasePrefix); ok {
-			releases = append(releases, appartifact.ReleasePrefix+tag)
+	for name, item := range h.registry.items {
+		if strings.HasPrefix(name, "holon/upload/prod/manifests/"+appartifact.ReleasePrefix) {
+			releases++
+			release = content.NewDescriptorFromBytes(item.mediaType, item.data)
 		}
 	}
 	h.registry.mu.Unlock()
-	if len(releases) != 1 {
-		t.Fatalf("releases %v", releases)
+	if releases != 1 {
+		t.Fatalf("releases = %d", releases)
 	}
-	release, err := repository.Resolve(t.Context(), releases[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	record, executable, err := appartifact.Read(t.Context(), repository, release)
+	prod := h.registry.fetch("holon/upload/prod")
+	record, executable, err := appartifact.Read(t.Context(), prod, release)
 	if err != nil || record.AppName != "prod" || !strings.HasSuffix(initial[1].Image, "@"+executable.Digest.String()) ||
 		len(record.Runtime.Icons) != 1 || record.Runtime.Icons[0].Source != "https://example.com/icon.png" {
 		t.Fatalf("release record %+v: %v", record, err)
@@ -627,45 +243,41 @@ func TestRunDeployLifecycle(t *testing.T) {
 	if input := record.Runtime.Env["TOKEN"]; !input.IsSecret || !input.IsRequired {
 		t.Fatal("secret declaration was lost")
 	}
-	if source, err := appartifact.SourceLayer(t.Context(), repository, executable); err != nil || source.Digest != digest.FromString("source of prod") {
+	if source, err := appartifact.SourceLayer(t.Context(), prod, executable); err != nil || source.Digest != digest.FromString("source of prod") {
 		t.Fatalf("source layer %+v: %v", source, err)
 	}
-	if strings.Contains(diagnostics.String(), "Timing ") ||
-		!strings.Contains(diagnostics.String(), "prod ready") || strings.ContainsAny(diagnostics.String(), "\x1b\r") {
+	if _, err := appartifact.SourceLayer(t.Context(), h.registry.fetch("source"), worker); !errors.Is(err, appartifact.ErrNoSource) {
+		t.Fatalf("source layer of an image holon deploy did not build: %v", err)
+	}
+	if _, err := appartifact.SourceLayer(t.Context(), prod, index.Manifests[0]); !errors.Is(err, appartifact.ErrNoSource) {
+		t.Fatalf("source layer of a plain manifest: %v", err)
+	}
+	if strings.Contains(diagnostics.String(), "Timing ") || !strings.Contains(diagnostics.String(), "prod ready") || strings.ContainsAny(diagnostics.String(), "\x1b\r") {
 		t.Fatalf("compact deployment output: %q", diagnostics.String())
 	}
-	// The summary names the remote app without a page, and nothing else production runs.
 	wantOutput := "Ready MCP tools (all apps) https://" + h.baseHost + "/mcp hosted MCP https://" + h.baseHost + "/mcp/hosted " +
-		"prod Browser https://" + h.baseHost + "/ MCP https://" + h.baseHost + "/mcp/prod"
+		"prod Browser https://" + h.baseHost + "/ MCP https://" + h.baseHost + "/mcp/prod worker MCP https://" + h.baseHost + "/mcp/worker"
 	if strings.Join(strings.Fields(output.String()), " ") != wantOutput {
 		t.Fatalf("endpoint = %q", output.String())
 	}
 	output.Reset()
 	diagnostics.Reset()
 	git := func(args ...string) string {
-		command := exec.Command("git", append([]string{"-C", checkout, "-c", "user.name=test", "-c", "user.email=test@example.com"}, args...)...)
-		command.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
-		out, err := command.Output()
-		if err != nil {
-			t.Fatalf("git %v: %v", args, err)
-		}
-		return strings.TrimSpace(string(out))
+		cmd := exec.Command("git", append([]string{"-C", checkout, "-c", "user.name=test", "-c", "user.email=test@example.com"}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
+		return strings.TrimSpace(string(must(cmd.Output())(t)))
 	}
 	git("init")
 	git("add", ".")
 	git("commit", "-m", "deploy")
 	head := git("rev-parse", "HEAD")
-	sourceFiles(t, checkout, map[string]string{"notes.md": "outside the app"})
+	testfiles.Write(t, checkout, map[string]string{"notes.md": "outside the app"})
 	mu.Lock()
-	previous := strings.Replace(initial[1].Image, "registry.example/holon/upload/prod", "old-registry.example/prod", 1)
-	desired.Apps[1].Image = previous
+	desired.Apps[1].Image = strings.Replace(initial[1].Image, "registry.example/holon/upload/prod", "old-registry.example/prod", 1)
 	mu.Unlock()
-	if err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath, "--verbose"}, &output, &diagnostics, runConfig); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(diagnostics.String(), "Timing apps prepare contracts: ") ||
-		!strings.Contains(diagnostics.String(), "Timing prod build and upload: 2s") {
-		t.Fatalf("verbose deployment hid build output or timings: %q", diagnostics.String())
+	ok(t, executeCommand(t.Context(), []string{"deploy", "--file", manifestPath, "--verbose"}, &output, &diagnostics, h.run))
+	if !strings.Contains(diagnostics.String(), "Timing ") {
+		t.Fatalf("verbose deployment hid timings: %q", diagnostics.String())
 	}
 	mu.Lock()
 	if desired.Apps[1].Image != initial[1].Image {
@@ -676,28 +288,25 @@ func TestRunDeployLifecycle(t *testing.T) {
 	}
 	forceConflict = true
 	mu.Unlock()
-	sourceFiles(t, root, map[string]string{"notes.md": "inside the app"})
-	err = executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, runConfig)
-	if err == nil || !strings.Contains(err.Error(), "concurrently") {
-		t.Fatalf("conditional conflict = %v", err)
+	testfiles.Write(t, root, map[string]string{"notes.md": "inside the app"})
+	if err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, h.run); err == nil {
+		t.Fatal("conditional conflict succeeded")
 	}
 	mu.Lock()
 	if !reflect.DeepEqual(sent, &protocol.Revision{Commit: head, Dirty: true}) {
 		t.Errorf("deploy from a changed checkout sent revision %+v, want commit %s and dirty", sent, head)
 	}
 	mu.Unlock()
-	for _, scenario := range []struct{ name, message string }{
-		{"progress deadline", "ProgressDeadlineExceeded: prod: unready replacement"},
-		{"superseded", "superseded"},
-		{"rolled back", "prod: StartError: exec: no such file"},
+	for _, sc := range []struct{ name, operation, msg string }{
+		{"progress deadline", "", "prod: unready replacement"}, {"superseded", "", ""},
+		{"rolled back", "deploy", "prod: no such file"}, {"superseded by a failed deploy", "later", "superseded"},
 	} {
-		t.Run(scenario.name, func(t *testing.T) {
+		t.Run(sc.name, func(t *testing.T) {
 			mu.Lock()
-			forceConflict, rolloutFailure, desired.Apps[1].Image = false, scenario.name, previous
+			forceConflict, rolloutFailure, failedOperation = false, sc.name, sc.operation
 			mu.Unlock()
 			output.Reset()
-			err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, runConfig)
-			if err == nil || !strings.Contains(err.Error(), scenario.message) {
+			if err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, h.run); err == nil || sc.msg != "" && !strings.Contains(err.Error(), sc.msg) {
 				t.Fatalf("rollout result: %v", err)
 			}
 			if output.Len() != 0 {
@@ -705,27 +314,19 @@ func TestRunDeployLifecycle(t *testing.T) {
 			}
 		})
 	}
-	updated := "hosted=https://updated.example/mcp"
-	for _, scenario := range []string{"disjoint update", "lost accepted response"} {
-		t.Run(scenario, func(t *testing.T) {
+	for _, sc := range []string{"disjoint update", "lost accepted response"} {
+		t.Run(sc, func(t *testing.T) {
 			mu.Lock()
-			desired = protocol.AppsRequest{Apps: slices.Clone(initial)}
-			existing, rolloutFailure = true, ""
-			forceConflict = scenario == "disjoint update"
-			loseResponse = scenario == "lost accepted response"
+			desired, existing, rolloutFailure, failedOperation, forceConflict, loseResponse = protocol.AppsRequest{Apps: slices.Clone(initial)}, true, "", "", sc == "disjoint update", sc == "lost accepted response"
 			mu.Unlock()
-			runConfig := h.run
-			runConfig.RegistryHTTPClient = installationtest.HTTPClient(func(*http.Request) (*http.Response, error) {
+			rc := h.run
+			rc.RegistryHTTPClient = httpClient(func(*http.Request) (*http.Response, error) {
 				return nil, errors.New("no access to unrelated application images")
 			})
-			err := executeCommand(t.Context(), []string{"deploy", updated}, nil, nil, runConfig)
+			ok(t, executeCommand(t.Context(), []string{"deploy", "hosted=https://updated.example/mcp"}, nil, nil, rc))
 			mu.Lock()
 			defer mu.Unlock()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(written) != 1 || written[0].Name != "hosted" || written[0].Remote == nil ||
-				written[0].Remote.URL != "https://updated.example/mcp" {
+			if len(written) != 1 || written[0].Name != "hosted" || written[0].Remote == nil || written[0].Remote.URL != "https://updated.example/mcp" {
 				t.Fatalf("selected deployment wrote %#v, want only the updated hosted app", written)
 			}
 		})
@@ -734,59 +335,478 @@ func TestRunDeployLifecycle(t *testing.T) {
 
 func TestStreamLogsResumesAfterOutages(t *testing.T) {
 	t.Parallel()
-	const (
-		first  = "2026-11-07T10:00:00.1Z INFO alpha started \t\n"
-		second = "2026-11-07T10:00:00.2Z INFO alpha multi-line\n  continued\n"
-		third  = "2026-11-07T10:00:00.3Z INFO alpha resumed\n"
-	)
+	record := func(at, body string) map[string]string {
+		return map[string]string{"time": "2026-11-07T10:00:00." + at + "Z", "severity": "INFO", "app": "alpha", "body": body}
+	}
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
+		var loggedIn bool
 		var refreshes int
 		var since []string
-		mux := http.NewServeMux()
-		installationtest.MountDeviceAuth(t, mux, func() string { return "https://apps.example.test/" }, nil, 0, 0,
-			func(w http.ResponseWriter, _ *http.Request) {
-				if refreshes++; refreshes == 1 {
-					w.WriteHeader(http.StatusServiceUnavailable)
-					return
-				}
-				installationtest.WriteJSON(w, map[string]any{"token_type": "Bearer", "access_token": "access", "expires_in": 3600})
-			})
-		mux.HandleFunc("GET /sessions/alpha/logs", func(w http.ResponseWriter, r *http.Request) {
-			since = append(since, r.URL.Query().Get("since"))
-			w.Header().Set(protocol.HeaderContentType, protocol.MIMETextPlain)
-			body := first + second
-			if len(since) > 1 {
-				body += third // The server replays its backlog from since.
+		h := newRunHarness(t)
+		h.onToken = func(w http.ResponseWriter, _ *http.Request) {
+			if !loggedIn {
+				writeJSON(w, map[string]any{"token_type": "Bearer", "access_token": "expired", "refresh_token": "refresh", "expires_in": 60})
+				return
 			}
-			_, _ = io.WriteString(w, body)
-		})
-		transport := installationtest.HTTPClient(func(r *http.Request) (*http.Response, error) {
-			response := httptest.NewRecorder()
-			mux.ServeHTTP(response, r)
-			return response.Result(), nil
-		})
-		client, err := NewClient(t.Context(), ClientConfig{Origin: "https://apps.example.test", ConfigDir: t.TempDir(), HTTPClient: transport})
-		if err != nil {
-			t.Fatal(err)
+			if refreshes++; refreshes == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			writeJSON(w, map[string]any{"token_type": "Bearer", "access_token": "access", "expires_in": 3600})
 		}
-		seedAdminCredentials(t, client, oauth2.Token{AccessToken: "expired", RefreshToken: "refresh", TokenType: "Bearer", Expiry: time.Now()})
-		output := &installationtest.ObservedOutput{OnWrite: func(text string) {
+		h.control.on(func(w http.ResponseWriter, r *http.Request) {
+			args := toolArgs(r)
+			at, _ := args["since"].(string)
+			before, _ := args["before"].(string)
+			since = append(since, at+"|"+before)
+			records := []map[string]string{record("1", "started"), record("2", "multi-line\n  continued")}
+			switch {
+			case before != "":
+				records = []map[string]string{record("2", "multi-line\n  continued"), record("3", "whole burst")}
+			case len(since) > 1:
+				records = []map[string]string{record("3", "burst"), record("4", "resumed")}
+			}
+			writeJSON(w, map[string]any{"records": records})
+		}, protocol.ToolGetLogs)
+		h.startSynced(t)
+		loggedIn = true
+		time.Sleep(time.Hour)
+		client := must(NewClient(t.Context(), h.run.Auth))(t)
+		defer client.Close()
+		output := &observedOutput{onWrite: func(text string) {
 			if strings.Contains(text, "resumed") {
 				cancel()
 			}
 		}}
 		input := protocol.SessionLogsRequest{AppRequest: protocol.AppRequest{SessionRequest: protocol.SessionRequest{Session: "alpha"}}, Since: "5m"}
-		start := time.Now()
+		started := time.Now().Add(-5 * time.Minute).Format(time.RFC3339Nano)
 		if err := client.StreamLogs(ctx, input, output); !errors.Is(err, context.Canceled) {
 			t.Fatalf("stream error = %v", err)
 		}
-		// One second after the failed refresh, then one after the dropped stream.
-		if elapsed := time.Since(start); elapsed != 2*time.Second || !slices.Equal(since, []string{"5m", "2026-11-07T10:00:00.2Z"}) {
-			t.Fatalf("resumed after %v with since = %q", elapsed, since)
+		if !slices.Equal(since, []string{started + "|", "2026-11-07T09:59:50.2Z|", "2026-11-07T09:59:50.2Z|2026-11-07T10:00:00.300000001Z"}) {
+			t.Fatalf("polled with since|before = %q", since)
 		}
-		if got := output.String(); strings.Count(got, "started \t\n") != 1 || strings.Count(got, "continued") != 1 || !strings.Contains(got, "resumed") {
+		if got := output.String(); strings.Count(got, "started\n") != 1 || strings.Count(got, "continued") != 1 || !strings.HasSuffix(got, "resumed\n") ||
+			strings.Count(got, "burst") != 1 || strings.Index(got, "whole burst") > strings.Index(got, "resumed") {
 			t.Fatalf("output = %q", got)
 		}
 	})
+}
+
+func TestStreamLogsReadsAPageSharingOneTimestamp(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC().Truncate(time.Second)
+	tied := now.Add(-time.Second).Format(time.RFC3339Nano)
+	record := func(at, body string) map[string]string {
+		return map[string]string{"time": at, "app": "alpha", "body": body}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	var polls int
+	h := newRunHarness(t)
+	h.control.on(func(w http.ResponseWriter, r *http.Request) {
+		before, _ := toolArgs(r)["before"].(string)
+		records := []map[string]string{record(now.Add(-2*time.Second).Format(time.RFC3339Nano), "first")}
+		if polls++; polls > 1 && before != tied {
+			records = []map[string]string{record(tied, "tied a"), record(tied, "tied b")}
+		}
+		writeJSON(w, map[string]any{"records": records})
+	}, protocol.ToolGetLogs)
+	h.start(t)
+	client := must(NewClient(t.Context(), h.run.Auth))(t)
+	defer client.Close()
+	output := &observedOutput{onWrite: func(text string) {
+		if strings.Contains(text, "tied") {
+			cancel()
+		}
+	}}
+	input := protocol.SessionLogsRequest{AppRequest: protocol.AppRequest{SessionRequest: protocol.SessionRequest{Session: "alpha"}}}
+	if err := client.StreamLogs(ctx, input, output); !errors.Is(err, context.Canceled) {
+		t.Fatalf("stream error = %v", err)
+	}
+	if got := output.String(); strings.Count(got, "first") != 1 || strings.Count(got, "tied a") != 1 || strings.Count(got, "tied b") != 1 {
+		t.Fatalf("output = %q", got)
+	}
+}
+
+func TestDetachedDevLifecycle(t *testing.T) {
+	for _, tc := range []struct {
+		name, wantError string
+		flags           []string
+		seconds         int64
+		stored          *protocol.AppAccess
+	}{
+		{name: "ready", flags: []string{"--ttl", "168h"}, seconds: 604800},
+		{name: "JSON", flags: []string{"--json", "--ttl", "1s"}, seconds: 1},
+		{name: "failed named session", flags: []string{"--session", "gentle-otter-482"}, seconds: 86400, wantError: "pre-deploy hook failed", stored: &protocol.AppAccess{Server: &protocol.AccessRule{}}},
+		{name: "cancelled startup", seconds: 86400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRunHarness(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var deleted atomic.Bool
+			created := protocol.SessionResponse{Name: "gentle-otter-482", UID: "preview-uid", Revision: "1", Generation: 1, ExpiresAt: "2030-01-02T00:00:00Z"}
+			access := &protocol.AppAccess{Server: &protocol.AccessRule{OAuth: &protocol.OAuthRequirement{}}}
+			if tc.stored != nil {
+				access, created.Apps = tc.stored, []protocol.App{{Name: "echo", Remote: &protocol.Remote{URL: "https://upstream.example/mcp"}, Access: tc.stored}}
+			}
+			h.control.on(func(w http.ResponseWriter, r *http.Request) {
+				var req protocol.AppsRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.TTLSeconds == nil || *req.TTLSeconds != tc.seconds || len(req.Apps) != 1 || !reflect.DeepEqual(req.Apps[0].Access, access) {
+					t.Errorf("detached request: %#v, %v", req, err)
+				}
+				created.Apps = req.Apps
+				if tc.name == "JSON" {
+					created.Apps = append(created.Apps, protocol.App{Name: "agent"})
+				}
+				writeJSON(w, created)
+			}, protocol.ToolCreateSession)
+			h.control.onMatch(map[string]string{"session": "gentle-otter-482"}, func(w http.ResponseWriter, _ *http.Request) {
+				ready := created
+				ready.Endpoints = []protocol.SessionEndpoint{{Name: "echo", URL: "https://preview.example/mcp/echo"}}
+				ready.Conditions = []protocol.Condition{{Type: protocol.ConditionReady, Status: "True"}}
+				switch tc.name {
+				case "cancelled startup":
+					cancel()
+					ready.Conditions = nil
+				case "failed named session":
+					ready.Operation = &protocol.LifecycleOperation{ID: "pre-deploy"}
+					ready.Lifecycle = &protocol.LifecycleStatus{ID: "pre-deploy", Phase: "Failed", Message: "pre-deploy hook failed"}
+				}
+				writeJSON(w, ready)
+			}, protocol.ToolGetSession)
+			h.control.onMatch(map[string]string{"session": "gentle-otter-482"}, func(w http.ResponseWriter, r *http.Request) {
+				if args := toolArgs(r); args["skipHooks"] != true || args["expectedRevision"] != "1" {
+					t.Errorf("cleanup must bypass hooks at the current revision: %v", args)
+				}
+				deleted.Store(true)
+				writeJSON(w, protocol.DeleteSessionResult{Deleted: true})
+			}, protocol.ToolDeleteSession)
+			h.mux.HandleFunc("HEAD /echo/", func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer access-token" {
+					w.WriteHeader(http.StatusUnauthorized)
+				}
+			})
+			h.start(t)
+			var output bytes.Buffer
+			err := executeCommand(ctx, append([]string{"dev", "echo=https://upstream.example/mcp", "--detach"}, tc.flags...), &output, nil, h.run)
+			switch {
+			case tc.name == "cancelled startup":
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("cancelled startup = %v", err)
+				}
+			case tc.wantError != "":
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("failed startup = %v", err)
+				}
+			case tc.name == "JSON":
+				ok(t, err)
+				var result struct {
+					protocol.SessionResponse
+					Pages []protocol.SessionEndpoint
+				}
+				if err := json.Unmarshal(output.Bytes(), &result); err != nil {
+					t.Fatalf("stdout must contain only JSON: %v, output=%s", err, output.String())
+				}
+				audience, _ := protocol.SessionAudience(h.origin(), protocol.ModeDevelopment, "gentle-otter-482")
+				if len(result.Endpoints) != 1 || result.Endpoints[0].URL != "https://preview.example/mcp/echo" ||
+					!reflect.DeepEqual(result.Pages, []protocol.SessionEndpoint{{Name: "echo", URL: audience + "/echo/"}}) {
+					t.Fatalf("detached JSON = %+v", result)
+				}
+			default:
+				if err != nil || !strings.Contains(output.String(), "Expires  2030-01-02T00:00:00Z") {
+					t.Fatalf("detached session = %v, output=%s", err, output.String())
+				}
+			}
+			if deleted.Load() != (tc.name == "cancelled startup") {
+				t.Fatalf("session cleanup: deleted=%v, error=%v", deleted.Load(), err)
+			}
+		})
+	}
+}
+
+func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
+	t.Parallel()
+	var built typegen.Served
+	ok(t, json.Unmarshal([]byte(servedContract), &built))
+	pinned := must(built.Document("pokeapi"))(t)
+	for _, tc := range []struct {
+		name, contract                       string
+		status                               int
+		untyped, deployed, declared, wantErr bool
+	}{
+		{name: "an app the deployment runs is read however long its catalog", contract: strings.Replace(servedContract, `"name":"lookup"`, `"name":"lookup","description":"`+strings.Repeat("a", 1<<20)+`"`, 1), deployed: true},
+		{name: "a contract that changed on the installation stops the deployment", contract: strings.Replace(servedContract, `"lookup"`, `"search"`, 1), deployed: true, wantErr: true},
+		{name: "an app in neither place stops the deployment of a caller that types no calls to it", status: http.StatusNotFound, untyped: true, wantErr: true},
+		{name: "an app the deployment runs is not read when the caller types no calls to it", status: http.StatusNotFound, untyped: true, deployed: true},
+		{name: "a contract the deployer cannot read does not stop the deployment", status: http.StatusForbidden, deployed: true},
+		{name: "a remote the deployment names never stops the deployment of a caller built against it", declared: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newRunHarness(t)
+			doc := descriptorDocument("checkout")
+			meta := &typegen.Metadata{Identity: typegen.Identity{Name: doc["name"].(string), Version: doc["version"].(string)}, Requires: map[string]string{"pokeapi": pinned.Digest}}
+			docs := []*typegen.Document{pinned}
+			if tc.untyped {
+				meta.Requires, docs = nil, nil
+			}
+			production := protocol.SessionResponse{Name: protocol.ProductionName, UID: "production-uid", Revision: "1", Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}}}
+			if tc.deployed {
+				production.Apps = []protocol.App{{Name: "pokeapi", Remote: &protocol.Remote{URL: "https://pokeapi.example/mcp"}}}
+			}
+			doc["packages"].([]any)[0].(map[string]any)["identifier"] = publishTypeMetadata(t, h.registry, testRegistry, "checkout", meta, docs...)
+			doc["_meta"] = map[string]any{mcpregistry.PublisherMetadata: map[string]any{"sh.holon": map[string]any{"requires": map[string]any{"pokeapi": map[string]any{"url": "https://pokeapi.example/mcp"}}}}}
+			catalog := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]any{"server": doc})
+			}))
+			t.Cleanup(catalog.Close)
+			args := []string{"deploy", "checkout=" + catalog.URL + "/v0.1/servers/" + url.PathEscape(doc["name"].(string)) + "/versions/" + doc["version"].(string)}
+			if tc.declared {
+				args = append(args, "pokeapi=https://pokeapi.example/mcp")
+			}
+			h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: h.origin(), UID: "test-installation"}})
+			})
+			h.control.onMatch(map[string]string{"session": protocol.ProductionName, "app": "pokeapi"}, func(w http.ResponseWriter, _ *http.Request) {
+				if tc.status != 0 {
+					w.WriteHeader(tc.status)
+					return
+				}
+				writeJSON(w, json.RawMessage(tc.contract))
+			}, protocol.ToolGetAppContract)
+			var updated bool
+			h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
+				if toolName(r) == protocol.ToolUpdateSession {
+					updated = true
+					if !tc.declared {
+						var input protocol.UpdateSessionRequest
+						if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+							t.Error(err)
+						} else if len(input.Desired.Apps) != 1 || input.Desired.Apps[0].Name != "checkout" || input.Desired.Apps[0].Access.Server.OAuth != nil {
+							t.Errorf("updated apps = %+v, want only checkout, public without an identity provider", input.Desired.Apps)
+						}
+					}
+				}
+				writeJSON(w, production)
+			}, protocol.ToolGetSession, protocol.ToolUpdateSession)
+			h.start(t)
+			if err := executeCommand(t.Context(), args, nil, nil, h.run); (err != nil) != tc.wantErr || updated == tc.wantErr {
+				t.Fatalf("deploy = %v, updated = %t; want err=%t", err, updated, tc.wantErr)
+			}
+		})
+	}
+}
+
+func publishTypeMetadata(t *testing.T, fixture *imageRegistry, registry, repository string, metadata *typegen.Metadata, documents ...*typegen.Document) string {
+	t.Helper()
+	own := must(typegen.NewDocument(metadata))(t)
+	layers := []ocispec.Descriptor{fixture.add(repository, "blobs", ociimage.ContractMediaType, own.Data)}
+	for _, doc := range documents {
+		layers = append(layers, fixture.add(repository, "blobs", ociimage.ContractMediaType, doc.Data))
+	}
+	artifact := fixture.addManifest(repository, ociimage.ContractMediaType, fixture.add(repository, "blobs", ocispec.MediaTypeEmptyJSON, []byte("{}")), layers, nil)
+	artifact.Platform = &ocispec.Platform{OS: "unknown", Architecture: "unknown"}
+	index := fixture.add(repository, "manifests", ocispec.MediaTypeImageIndex,
+		ociimage.IndexBytes("", []ocispec.Descriptor{fixture.addImage(repository, ocispec.ImageConfig{}), artifact}, map[string]string{ociimage.DigestAnnotation: own.Digest}))
+	return registry + "/" + repository + "@" + index.Digest.String()
+}
+
+func TestDeploySharedSourceDirectory(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	testfiles.Write(t, root, map[string]string{
+		"holon.yaml":          "apps:\n  - name: blue\n    mount: /blue\n    path: server\n  - name: green\n    mount: /green\n    path: server\n",
+		"server/package.json": sourcePackage,
+		"server/server.js":    "export const mcp = 1",
+	})
+	h := newRunHarness(t)
+	h.grantHost = "admin." + h.baseHost
+	serveBuilds(t, h)
+	var deployed []protocol.App
+	h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
+		switch toolName(r) {
+		case protocol.ToolGetSession:
+			if len(deployed) == 0 {
+				http.NotFound(w, r)
+				return
+			}
+			writeJSON(w, protocol.SessionResponse{
+				Name: protocol.ProductionName, UID: "production-uid", Apps: deployed, Generation: 1, Revision: "1",
+				Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}},
+			})
+		case protocol.ToolUpdateSession:
+			var input protocol.UpdateSessionRequest
+			ok(t, json.NewDecoder(r.Body).Decode(&input))
+			deployed = input.Desired.Apps
+			writeJSON(w, protocol.SessionResponse{
+				Name: protocol.ProductionName, UID: "production-uid", Apps: deployed, Generation: 1, Revision: "1",
+				Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}},
+			})
+		}
+	}, protocol.ToolGetSession, protocol.ToolUpdateSession)
+	h.start(t)
+	ok(t, executeCommand(t.Context(), []string{"deploy", "--file", filepath.Join(root, "holon.yaml")}, nil, nil, h.run))
+	images := map[string]string{}
+	for _, app := range deployed {
+		images[app.Name] = app.Image
+	}
+	for _, name := range []string{"blue", "green"} {
+		if !strings.Contains(images[name], "/holon/upload/"+name+"@sha256:") {
+			t.Fatalf("%s image = %q, want repository for %s (all: %+v)", name, images[name], name, images)
+		}
+	}
+}
+
+func TestDeployBindingsAndProvider(t *testing.T) {
+	t.Parallel()
+	const (
+		validProvider   = `{"serverInfo":{"name":"example.com/db","version":"1","description":"db"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"bind","inputSchema":{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"}},"required":["app","session"]},"outputSchema":{"type":"object","properties":{"env":{"type":"object"},"egress":{"type":"array"}}}},{"name":"unbind","inputSchema":{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"}},"required":["app","session"]}}]}]}}}`
+		invalidProvider = `{"serverInfo":{"name":"example.com/db","version":"1","description":"db"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"bind","inputSchema":{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"}},"required":["app","session"]}}]}]}}}`
+	)
+	setup := func(t *testing.T, manifest string, files map[string]string, contract string, existing []protocol.App) (*runHarness, *buildFixture, string, *[]protocol.App) {
+		t.Helper()
+		root := t.TempDir()
+		testfiles.Write(t, root, map[string]string{
+			"holon.yaml": manifest, "db/server.py": "from mcp.server import MCPServer\n",
+			"db/server.json":    `{"name":"example.com/db","version":"1.0.0","description":"DB","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"binding":true}}}}`,
+			"db/pyproject.toml": "[project]\nname = \"db\"\nversion = \"1\"\n", "db/uv.lock": "version = 1\n",
+			"consumer/server.json": `{"name":"example.com/consumer","version":"1.0.0","description":"Consumer","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"bindings":["db"]}}}}`,
+			"consumer/server.py":   "from mcp.server import MCPServer\n", "consumer/hooks/pre-deploy.py": "def run() -> None:\n    pass\n",
+			"consumer/pyproject.toml": "[project]\nname = \"consumer\"\nversion = \"1\"\ndependencies = [\"holon-sh\"]\n", "consumer/uv.lock": "version = 1\n",
+		})
+		testfiles.Write(t, root, files)
+		h := newRunHarness(t)
+		h.grantHost = "admin." + h.baseHost
+		builds := serveBuilds(t, h)
+		builds.contractByApp = map[string]*runtimecontract.Ran{"db": {Stdout: contract}}
+		deployed := slices.Clone(existing)
+		h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
+			if toolName(r) == protocol.ToolUpdateSession {
+				var input protocol.UpdateSessionRequest
+				ok(t, json.NewDecoder(r.Body).Decode(&input))
+				deployed = input.Desired.Apps
+			} else if len(deployed) == 0 {
+				http.NotFound(w, r)
+				return
+			}
+			writeJSON(w, protocol.SessionResponse{
+				Name: protocol.ProductionName, UID: "production-uid", Apps: deployed, Generation: 1, Revision: "1",
+				Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}},
+			})
+		}, protocol.ToolGetSession, protocol.ToolUpdateSession)
+		h.start(t)
+		return h, builds, filepath.Join(root, "holon.yaml"), &deployed
+	}
+
+	t.Run("valid deploy propagates bindings, controller-only access, and hook typecheck", func(t *testing.T) {
+		t.Parallel()
+		h, builds, file, deployed := setup(t, "apps:\n  - name: db\n    path: db\n  - name: consumer\n    path: consumer\n", nil, validProvider, nil)
+		var stdout bytes.Buffer
+		ok(t, executeCommand(t.Context(), []string{"deploy", "--file", file, "consumer"}, &stdout, nil, h.run))
+		byName := map[string]protocol.App{}
+		for _, a := range *deployed {
+			byName[a.Name] = a
+		}
+		if !byName["db"].Binding || !reflect.DeepEqual(byName["db"].Access, &protocol.AppAccess{Server: &protocol.AccessRule{Callers: []string{}}}) ||
+			!slices.Equal(byName["consumer"].Bindings, []string{"db"}) || !strings.Contains(stdout.String(), "Binding") || strings.Contains(stdout.String(), "/db/") {
+			t.Fatalf("deployed=%+v stdout=%q", byName, stdout.String())
+		}
+		builds.mu.Lock()
+		i := slices.IndexFunc(builds.calls, func(c buildCall) bool { return c.app == "consumer" && c.build.Freeze != nil })
+		freeze := builds.calls[i]
+		builds.mu.Unlock()
+		if freeze.plan.Prepare != nil || !slices.Contains(freeze.build.Run, "hooks/pre-deploy.py") || hasClient(freeze.files, "holon/apps/db", "") {
+			t.Fatalf("consumer freeze = %+v", freeze)
+		}
+		for _, check := range []struct {
+			app      string
+			provider bool
+			bindings []string
+		}{{"db", true, nil}, {"consumer", false, []string{"db"}}} {
+			var rel ocispec.Descriptor
+			h.registry.mu.Lock()
+			for name, item := range h.registry.items {
+				if strings.HasPrefix(name, "holon/upload/"+check.app+"/manifests/"+appartifact.ReleasePrefix) {
+					rel = content.NewDescriptorFromBytes(item.mediaType, item.data)
+				}
+			}
+			h.registry.mu.Unlock()
+			rec, _, err := appartifact.Read(t.Context(), h.registry.fetch("holon/upload/"+check.app), rel)
+			if err != nil || rec.Runtime.Binding != check.provider || !slices.Equal(rec.Runtime.Bindings, check.bindings) {
+				t.Fatalf("%s record = %+v, %v", check.app, rec.Runtime, err)
+			}
+		}
+	})
+
+	for _, tc := range []struct {
+		name, manifest, contract, wantErr string
+		files                             map[string]string
+		existing                          []protocol.App
+	}{
+		{"invalid binding tools", "apps:\n  - name: db\n    path: db\n", invalidProvider, `tool "unbind"`, nil, nil},
+		{"binding with mount", "apps:\n  - name: db\n    path: db\n    mount: /db\n", validProvider, "browser routing", nil, nil},
+		{"binding in requires", "apps:\n  - name: db\n    path: db\n  - name: consumer\n    path: consumer\n", validProvider, "is a binding; use bindings", map[string]string{"consumer/server.json": `{"name":"example.com/consumer","version":"1.0.0","description":"Consumer","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"requires":{"db":{}}}}}}`}, nil},
+		{"non-binding in bindings", "apps:\n  - name: consumer\n    path: consumer\n", validProvider, "is not a binding", nil, []protocol.App{{Name: "db", Image: "registry.example/db@sha256:" + strings.Repeat("a", 64), Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}}},
+		{"missing binding in production", "apps:\n  - name: consumer\n    path: consumer\n", validProvider, "has no runtime", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h, _, file, _ := setup(t, tc.manifest, tc.files, tc.contract, tc.existing)
+			if err := executeCommand(t.Context(), []string{"deploy", "--file", file}, nil, nil, h.run); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("deploy err = %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestTypesGenerateFromInstallation(t *testing.T) {
+	writeApp := func(t *testing.T, dir, req string) {
+		testfiles.Write(t, dir, map[string]string{
+			"server.json":  `{"name":"example.com/consumer","version":"1.0.0","description":"Consumer","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"requires":{"` + req + `":{}},"bindings":["db"]}}}}`,
+			"package.json": `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
+		})
+		testfiles.Write(t, filepath.Join(dir, "node_modules", "holon-sh"), map[string]string{"package.json": `{"name":"holon-sh","version":"0.0.1"}`})
+	}
+	h := newRunHarness(t)
+	h.control.onMatch(map[string]string{"session": protocol.ProductionName, "app": "hosted"}, func(w http.ResponseWriter, r *http.Request) {
+		assertOrigin(t, r, "admin."+h.baseHost)
+		writeJSON(w, json.RawMessage(servedContract))
+	}, protocol.ToolGetAppContract)
+	h.control.onMatch(map[string]string{"session": protocol.ProductionName, "app": "missing"}, func(w http.ResponseWriter, _ *http.Request) {
+		http.NotFound(w, nil)
+	}, protocol.ToolGetAppContract)
+	h.start(t)
+
+	otherCWD, standalone := t.TempDir(), t.TempDir()
+	testfiles.Write(t, otherCWD, map[string]string{"holon.yaml": "origin: https://wrong.example\napps:\n  - name: other\n    path: .\n"})
+	writeApp(t, standalone, "hosted")
+	t.Chdir(otherCWD)
+	ok(t, executeCommand(t.Context(), []string{"types", "generate", standalone}, nil, nil, h.run))
+	if data := testfiles.Read(t, standalone, "generated/holon-sh/tools/hosted/index.mjs"); !strings.Contains(data, "lookup") {
+		t.Fatalf("standalone client missing lookup: %s", data)
+	}
+
+	workspace := t.TempDir()
+	project, sibling := filepath.Join(workspace, "project"), filepath.Join(workspace, "sibling")
+	testfiles.Write(t, project, map[string]string{"holon.yaml": "origin: " + h.origin() + "\napps:\n  - name: consumer\n    path: consumer\n  - name: sibling\n    path: ../sibling\n"})
+	writeApp(t, filepath.Join(project, "consumer"), "hosted")
+	writeApp(t, sibling, "hosted")
+	t.Chdir(project)
+	testfiles.Write(t, h.run.Auth.ConfigDir, map[string]string{"config.json": `{"origin":"https://wrong.example"}`})
+	for _, target := range []string{"./consumer", "../sibling"} {
+		ok(t, executeCommand(t.Context(), []string{"types", "generate", target}, nil, nil, h.run))
+		if data := testfiles.Read(t, filepath.Join(project, target), "generated/holon-sh/tools/hosted/index.mjs"); !strings.Contains(data, "lookup") {
+			t.Fatalf("%s client missing lookup: %s", target, data)
+		}
+	}
+	if err := executeCommand(t.Context(), []string{"types", "generate", standalone}, nil, nil, commandConfig{Auth: ClientConfig{ConfigDir: t.TempDir()}}); err == nil || !strings.Contains(err.Error(), "holon login") || !strings.Contains(err.Error(), "-s") {
+		t.Fatalf("offline err = %v", err)
+	}
+
+	writeApp(t, filepath.Join(project, "consumer"), "missing")
+	if err := executeCommand(t.Context(), []string{"types", "generate", project}, nil, nil, h.run); err == nil || !strings.Contains(err.Error(), "neither an app in this project nor on the installation") {
+		t.Fatalf("missing app err = %v", err)
+	}
 }

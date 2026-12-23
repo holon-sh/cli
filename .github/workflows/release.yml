@@ -1,7 +1,7 @@
 # Releases main as 0.0.1-dev.<run number>: nightly when main moved since the last release, and
-# whenever run by hand. The GitHub pre-release is what install.sh and holon update take; the same
-# version goes to PyPI and to npm under latest. Not on every merge: each release adds about 90 MB
-# of holon-types wheels to PyPI, whose 10 GB project limit that would fill within weeks.
+# whenever run by hand. install.sh and holon update take the GitHub release marked latest; the
+# same version goes to PyPI and to npm under latest. Not on every merge: each release adds about
+# 90 MB of holon-types wheels to PyPI, whose 10 GB project limit that would fill within weeks.
 name: Release
 on:
   schedule:
@@ -60,7 +60,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
-          gh release create "v$VERSION" --repo "$REPO" --title "holon $VERSION" --target "$GITHUB_SHA" --prerelease \
+          gh release create "v$VERSION" --repo "$REPO" --title "holon $VERSION" --target "$GITHUB_SHA" --latest \
             --notes "Install the newest release with \`curl -fsSL https://holonlabs.ai/install.sh | sh\`, or download this one for your platform below." \
             release/holon_*.tar.gz release/SHA256SUMS
   publish-pypi:
@@ -91,7 +91,7 @@ jobs:
   publish-npm:
     needs: [version, release]
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 40
     environment: npm
     permissions:
       contents: read
@@ -110,8 +110,19 @@ jobs:
           merge-multiple: true
       - name: Publish platform packages, then the launcher, then create-holon-app
         run: |
+          served() {
+            for name; do
+              until tarball=$(curl -fsS -H 'Accept: application/vnd.npm.install-v1+json' "https://registry.npmjs.org/$name" | jq -er --arg v "$VERSION" '.versions[$v].dist.tarball') && curl -fsSo /dev/null "$tarball"; do
+                [ "$SECONDS" -lt 1800 ] || { echo "::error::npm does not serve $name@$VERSION"; return 1; }
+                sleep 10
+              done
+            done
+          }
           for f in dist/holon-types-*-*-"$VERSION".tgz; do
             npm publish "./$f" --access public --tag latest
           done
+          read -ra platforms < <(tar -xOzf "dist/holon-types-$VERSION.tgz" package/package.json | jq -r '.optionalDependencies | keys | join(" ")')
+          served "${platforms[@]}"
           npm publish "./dist/holon-types-$VERSION.tgz" --access public --tag latest
+          served holon-types
           npm publish "./dist/create-holon-app-$VERSION.tgz" --access public --tag latest

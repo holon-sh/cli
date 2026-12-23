@@ -1,36 +1,57 @@
 package installation
 
 import (
+	"archive/tar"
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"sync"
 	"time"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/fsnotify/fsnotify"
-	"github.com/holon-sh/cli/pkg/typegen"
-	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/utils/clock"
+	"github.com/klauspost/compress/zstd"
+	"github.com/moby/patternmatcher"
+	"github.com/opencontainers/go-digest"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"oras.land/oras-go/v2"
+	"oras.land/oras-go/v2/registry/remote"
 
+	"github.com/holon-sh/cli/pkg/recipe"
+	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/protocol/runtimecontract"
 )
 
-const devDebounce = 50 * time.Millisecond
+const (
+	devDebounce = 50 * time.Millisecond
+	watching    = "Watching for changes."
+)
+
+var (
+	errUnstarted        = errors.New("an app did not start from its source")
+	errSourceSuperseded = errors.New("superseded by a newer save")
+	errSourceUnrecorded = errors.New("no answer within a minute")
+)
 
 type devChange struct {
-	contexts sets.Set[string]
+	contexts map[string]bool
 	manifest bool
 }
 
 type fileWatcher interface {
-	Add(name string) error
+	Add(string) error
 	Close() error
 	events() (<-chan fsnotify.Event, <-chan error)
 }
@@ -38,117 +59,86 @@ type fileWatcher interface {
 type fsnotifyWatcher struct{ *fsnotify.Watcher }
 
 func (w fsnotifyWatcher) events() (<-chan fsnotify.Event, <-chan error) { return w.Events, w.Errors }
-
 func watchFiles() (fileWatcher, error) {
-	watcher, err := fsnotify.NewWatcher()
-	return fsnotifyWatcher{watcher}, err
+	w, err := fsnotify.NewWatcher()
+	return fsnotifyWatcher{w}, err
 }
 
 type devWatcher struct {
-	watcher  fileWatcher
-	metadata sets.Set[string]
-	contexts sets.Set[string]
-	changes  chan devChange
-	output   *progressOutput
-	done     chan struct{}
-	clock    clock.WithTicker
+	watcher            fileWatcher
+	metadata, contexts map[string]bool
+	changes            chan devChange
+	output             *progressOutput
+	done               chan struct{}
 }
 
-func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), clk clock.WithTicker, output *progressOutput) (*devWatcher, error) {
+func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), output *progressOutput) (_ *devWatcher, err error) {
 	watcher, err := watch()
 	if err != nil {
 		return nil, err
 	}
-	result := &devWatcher{
-		watcher: watcher, metadata: sets.New(manifest.file), contexts: sets.New[string](),
-		changes: make(chan devChange), output: output, done: make(chan struct{}), clock: clk,
+	defer func() {
+		if err != nil {
+			_ = watcher.Close()
+		}
+	}()
+	w := &devWatcher{
+		watcher: watcher, metadata: map[string]bool{manifest.file: true}, contexts: map[string]bool{},
+		changes: make(chan devChange), output: output, done: make(chan struct{}),
 	}
 	for _, app := range manifest.Apps {
+		if app.Descriptor != "" {
+			w.metadata[app.Descriptor] = true
+		}
 		if app.Path == "" {
 			continue
 		}
-		result.metadata.Insert(filepath.Join(app.Path, "server.json"))
-		result.contexts.Insert(app.Path)
-		if err := result.refresh(app.Path); err != nil {
-			_ = watcher.Close()
-			return nil, err
+		w.metadata[filepath.Join(app.Path, "server.json")], w.contexts[app.Path] = true, true
+		rules, rErr := typegen.ReadSourceRules(app.Path)
+		if rErr == nil {
+			rErr = w.watchTree(rules, app.Path)
+		}
+		if rErr != nil {
+			return nil, rErr
 		}
 	}
-	for path := range result.metadata {
-		if err := watcher.Add(filepath.Dir(path)); err != nil {
-			_ = watcher.Close()
+	for p := range w.metadata {
+		if err = watcher.Add(filepath.Dir(p)); err != nil {
 			return nil, fmt.Errorf("watch descriptor or manifest: %w", err)
 		}
 	}
-
-	go result.run()
-	return result, nil
+	go w.run()
+	return w, nil
 }
 
-func (w *devWatcher) refresh(root string) error {
-	rules, err := typegen.ReadSourceRules(root)
-	if err != nil {
-		return err
-	}
-	return filepath.WalkDir(root, func(path string, item fs.DirEntry, walkErr error) error {
-		if errors.Is(walkErr, fs.ErrNotExist) {
+func (w *devWatcher) watchTree(rules *typegen.SourceRules, dir string) error {
+	return filepath.WalkDir(dir, func(p string, item fs.DirEntry, walkErr error) error {
+		if errors.Is(walkErr, fs.ErrNotExist) || walkErr == nil && !item.IsDir() {
 			return nil
 		}
 		if walkErr != nil {
 			return walkErr
 		}
-		if !item.IsDir() {
-			return nil
-		}
-		_, below, matchErr := rules.Ignored(path, true)
-		if matchErr != nil {
-			return matchErr
-		}
-		if below {
+		if _, below, err := rules.Ignored(p, true); err != nil {
+			return err
+		} else if below {
 			return filepath.SkipDir
 		}
-		if err := w.watcher.Add(path); !errors.Is(err, fs.ErrNotExist) {
+		if err := w.watcher.Add(p); !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
 		return nil
 	})
 }
 
-func (w *devWatcher) observe(root, path string, op fsnotify.Op) (bool, error) {
-	rules, err := typegen.ReadSourceRules(root)
-	if err != nil {
-		return false, err
-	}
-	info, statErr := os.Stat(path)
-	dir := statErr == nil && info.IsDir()
-	ignored, _, err := rules.Ignored(path, dir)
-	if err != nil {
-		return false, err
-	}
-	rule := slices.Contains([]string{dockerignoreFile, ".gitignore"}, filepath.Base(path))
-	if rule || op.Has(fsnotify.Create) && dir {
-		err = w.refresh(root)
-	}
-	return !ignored || rule, err
-}
-
-// editorFiles are what editors write beside a file while saving it: backups, vim's write test and swap
-// files, Emacs locks and auto-saves, and JetBrains' temporary copies. They are not the app's.
-var editorFiles = []string{"*~", "4913", ".*.sw?", ".#*", "#*#", "*___jb_*"}
-
-func editorFile(name string) bool {
-	return slices.ContainsFunc(editorFiles, func(pattern string) bool {
-		matched, _ := filepath.Match(pattern, name)
-		return matched
-	})
-}
-
 func (w *devWatcher) run() {
 	defer close(w.done)
-	pending := devChange{contexts: sets.New[string]()}
+	pending := devChange{contexts: map[string]bool{}}
 	var debounce <-chan time.Time
 	var output chan<- devChange
 	events, errs := w.watcher.events()
+	// Editor backups, vim's write test and swap files, Emacs locks/auto-saves, and JetBrains temp copies are ignored.
+	editorPatterns := []string{"*~", "4913", ".*.sw?", ".#*", "#*#", "*___jb_*"}
 	for {
 		select {
 		case event, ok := <-events:
@@ -158,31 +148,43 @@ func (w *devWatcher) run() {
 			if !event.Has(fsnotify.Write | fsnotify.Create | fsnotify.Remove | fsnotify.Rename) {
 				continue
 			}
-			path := filepath.Clean(event.Name)
-			if editorFile(filepath.Base(path)) {
+			p := filepath.Clean(event.Name)
+			if slices.ContainsFunc(editorPatterns, func(pat string) bool { m, _ := filepath.Match(pat, filepath.Base(p)); return m }) {
 				continue
 			}
-			if w.metadata.Has(path) {
-				pending.manifest = true
-			}
+			pending.manifest = pending.manifest || w.metadata[p]
 			for root := range w.contexts {
-				if relative, _ := filepath.Rel(root, path); !filepath.IsLocal(relative) {
+				if rel, _ := filepath.Rel(root, p); !filepath.IsLocal(rel) {
 					continue
 				}
-				changed, err := w.observe(root, path, event.Op)
-				if changed {
-					pending.contexts.Insert(root)
+				rules, err := typegen.ReadSourceRules(root)
+				var ignored, below, dir bool
+				if err == nil {
+					info, statErr := os.Stat(p)
+					dir = statErr == nil && info.IsDir()
+					ignored, below, err = rules.Ignored(p, dir)
+				}
+				if err == nil {
+					if slices.Contains([]string{dockerignoreFile, ".gitignore", ".gitmodules", ".git"}, filepath.Base(p)) {
+						pending.contexts[root], err = true, w.watchTree(rules, filepath.Dir(p))
+					} else {
+						if dir && !below && event.Op.Has(fsnotify.Create) {
+							err = w.watchTree(rules, p)
+						}
+						if !ignored {
+							pending.contexts[root] = true
+						}
+					}
 				}
 				w.output.problem("file watcher", err)
 			}
-			debounce = w.clock.After(devDebounce)
+			debounce = time.After(devDebounce)
 		case <-debounce:
-			if pending.contexts.Len() != 0 || pending.manifest {
+			if len(pending.contexts) != 0 || pending.manifest {
 				output = w.changes
 			}
 		case output <- pending:
-			pending = devChange{contexts: sets.New[string]()}
-			output = nil
+			pending, output = devChange{contexts: map[string]bool{}}, nil
 		case err, ok := <-errs:
 			if !ok {
 				return
@@ -192,82 +194,99 @@ func (w *devWatcher) run() {
 	}
 }
 
-func (w *devWatcher) Close() error {
-	err := w.watcher.Close()
-	<-w.done
-	return err
-}
+func (w *devWatcher) Close() error { err := w.watcher.Close(); <-w.done; return err }
 
 type devLoop struct {
-	manager            *Client
-	manifest           manifestSpec
+	buildOptions
 	apps               []string
-	clock              clock.WithTickerAndDelayedExecution
 	watch              func() (fileWatcher, error)
+	manifest           manifestSpec
 	started            time.Time
-	options            buildOptions
 	session            protocol.SessionResponse
-	updating           sets.Set[string]
 	unapplied, rollout bool
-	sent               map[string]string
-	background         context.Context
+	sent, hooked       map[string]string
 	recording          map[string]context.CancelCauseFunc
 	records            sync.WaitGroup
-	accepted           map[string]*preparedTypes
+	prepared           map[string]*typegen.Prepared
+	served             map[string]bool
 	unlock             func()
 }
 
-func (d *devLoop) renew(ctx context.Context, session string) {
-	ticker := d.clock.NewTicker(renewalInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C():
-			// A failed renewal needs no report: poll ends the session when the lease expires or credentials are lost.
-			_ = d.manager.Call(ctx, protocol.DevPlane, protocol.ToolRenewSession, protocol.SessionRequest{Session: session}, nil)
-		}
+type sessionRead struct {
+	session protocol.SessionResponse
+	err     error
+}
+
+func (d *devLoop) filterApps(drop func(manifestApp) bool) []manifestApp {
+	return slices.DeleteFunc(slices.Clone(d.manifest.Apps), drop)
+}
+
+func (d *devLoop) markBuilding(apps []protocol.App) {
+	d.rollout = true
+	for _, app := range apps {
+		d.output.status(app.Name, "building", ansi.ProgramStateWorking)
 	}
 }
 
-const watching = "Watching for changes."
-
 func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
-	watcher, err := newDevWatcher(d.manifest, d.watch, d.clock, d.options.output)
+	openWatcher := func() (*devWatcher, error) {
+		w, err := newDevWatcher(d.manifest, d.watch, d.output)
+		if err != nil {
+			return nil, fmt.Errorf("watch build contexts: %w", err)
+		}
+		return w, nil
+	}
+	watcher, err := openWatcher()
 	if err != nil {
-		return fmt.Errorf("watch build contexts: %w", err)
+		return err
 	}
 	defer func() { _ = watcher.Close() }()
 	ctx, cancel := context.WithCancel(ctx)
 	var background sync.WaitGroup
 	session := d.session.Name
-	background.Go(func() { d.renew(ctx, session) })
-	if d.options.output.verbose {
+	background.Go(func() {
+		ticker := time.NewTicker(renewalInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_ = d.manager.Call(ctx, protocol.DevHost, protocol.ToolRenewSession, protocol.SessionRequest{Session: session}, nil)
+			}
+		}
+	})
+	if d.output.verbose {
 		background.Go(func() {
 			input := protocol.SessionLogsRequest{Since: d.started.Format(time.RFC3339Nano)}
 			input.Session = session
 			if err := d.manager.StreamLogs(ctx, input, stdout); ctx.Err() == nil {
-				d.options.output.problem("log stream", fmt.Errorf("stopped: %w", err))
+				d.output.problem("log stream", fmt.Errorf("stopped: %w", err))
 			}
 		})
 	}
-	defer func() {
-		cancel()
-		background.Wait()
-	}()
+	defer func() { cancel(); background.Wait() }()
 	for ctx.Err() == nil {
 		if err := d.manager.authorizeOperation(ctx, d.session); err != nil {
 			return err
 		}
-		if err := d.settle(ctx, stdout); err != nil {
-			return err
-		}
 		if d.rollout {
-			reportSessionProgress(d.session, d.options.output, deployingApps, progressWorking)
-		} else {
-			reportSessionProgress(d.session, d.options.output, watching, progressIdle)
+			ready, err := SessionReady(d.session)
+			if err != nil {
+				return err
+			}
+			if ready {
+				d.rollout = false
+				started := d.regenerate(ctx)
+				d.output.finishApps(true)
+				if started {
+					if err := d.output.endpoints(stdout, "Ready", d.manager, d.session.Name, d.manifest.Apps, false); err != nil {
+						return err
+					}
+				}
+			}
 		}
+		reportSessionProgress(d.session, d.output, d.rollout)
 		changes := watcher.changes
 		if lifecyclePending(d.session) {
 			changes = nil
@@ -285,9 +304,9 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 		case change := <-changes:
 			stopRead()
 			if d.rebuild(ctx, change) {
-				next, err := newDevWatcher(d.manifest, d.watch, d.clock, d.options.output)
+				next, err := openWatcher()
 				if err != nil {
-					return fmt.Errorf("watch build contexts: %w", err)
+					return err
 				}
 				_ = watcher.Close()
 				watcher = next
@@ -297,56 +316,32 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 	return nil
 }
 
-func (d *devLoop) settle(ctx context.Context, stdout io.Writer) error {
-	if !d.rollout {
-		return nil
-	}
-	ready, err := SessionReady(d.session)
-	if !ready {
-		return err
-	}
-	d.rollout = false
-	started := d.regenerate(ctx)
-	d.finish()
-	if !started {
-		return nil
-	}
-	return d.options.output.endpoints(stdout, "Ready", d.manager, d.session.Name, d.manifest.Apps, false)
-}
-
-type sessionRead struct {
-	session protocol.SessionResponse
-	err     error
-}
-
-// readSession long-polls the session in the background, so that a save can interrupt it. A failed read
-// answers at once, so it is reported only after workflowPoll, which paces reads through an outage.
-func (d *devLoop) readSession(ctx context.Context) (<-chan sessionRead, context.CancelFunc) {
+func (d *devLoop) readSession(ctx context.Context) (<-chan sessionRead, func()) {
 	ctx, stop := context.WithCancel(ctx)
-	name, revision := d.session.Name, d.session.Revision
-	result := make(chan sessionRead, 1)
-	go func() {
+	name, revision, result := d.session.Name, d.session.Revision, make(chan sessionRead, 1)
+	var wg sync.WaitGroup
+	wg.Go(func() {
 		session, err := d.manager.awaitSession(ctx, name, revision)
 		if err != nil {
 			select {
 			case <-ctx.Done():
 				return
-			case <-d.clock.After(workflowPoll):
+			case <-time.After(workflowPoll):
 			}
 		}
 		result <- sessionRead{session, err}
-	}()
-	return result, stop
+	})
+	return result, func() { stop(); wg.Wait() }
 }
 
 func (d *devLoop) poll(current protocol.SessionResponse, err error) error {
-	if expiry, err := time.Parse(time.RFC3339Nano, d.session.ExpiresAt); err == nil && !expiry.After(d.clock.Now()) {
+	if expiry, err := time.Parse(time.RFC3339Nano, d.session.ExpiresAt); err == nil && !expiry.After(time.Now()) {
 		return errors.New("development session lease expired")
 	}
 	if slices.Contains([]int{http.StatusNotFound, http.StatusGone}, HTTPStatus(err)) {
 		return errors.New("development session is no longer available")
 	}
-	if credentialsLost(err) {
+	if signedOut(err) || errors.Is(err, errCredentialChanged) {
 		return err
 	}
 	if err != nil {
@@ -358,7 +353,7 @@ func (d *devLoop) poll(current protocol.SessionResponse, err error) error {
 		return errors.New("development session is no longer active")
 	}
 	if condition.Status == protocol.ConditionTrue {
-		d.options.output.problem("remote deployment", nil)
+		d.output.problem("remote deployment", nil)
 	}
 	if !terminalCondition(condition) {
 		return nil
@@ -367,30 +362,11 @@ func (d *devLoop) poll(current protocol.SessionResponse, err error) error {
 	if current.Condition(protocol.ConditionAvailable).Status == protocol.ConditionTrue {
 		message = "remote update failed; existing service remains available"
 	}
-	d.options.output.problem("remote deployment",
+	d.output.problem("remote deployment",
 		fmt.Errorf("%s (generation %d): %s: %s", message, current.Generation, condition.Reason, condition.Message))
 	d.rollout = false
-	for _, app := range sets.List(d.updating) {
-		d.fail(app, "")
-	}
+	d.output.finishApps(false)
 	return nil
-}
-
-func (d *devLoop) begin(app string) {
-	d.updating.Insert(app)
-	d.options.output.working(app)
-}
-
-func (d *devLoop) fail(app, reason string) {
-	d.updating.Delete(app)
-	d.options.output.failed(app, reason)
-}
-
-func (d *devLoop) finish() {
-	for _, app := range sets.List(d.updating) {
-		d.options.output.ready(app)
-	}
-	d.updating.Clear()
 }
 
 func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
@@ -400,16 +376,23 @@ func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 			return false
 		}
 		d.unapplied = err != nil
-		d.options.output.problem("manifest", err)
+		d.output.problem("manifest", err)
 		if applied {
+			for _, app := range d.manifest.Apps {
+				if app.Path != "" && change.contexts[app.Path] {
+					delete(d.sent, app.Name)
+					delete(d.prepared, app.Name)
+					delete(d.served, app.Name)
+				}
+			}
 			return true
 		}
 	}
-	if change.contexts.Len() != 0 && d.reload(ctx, slices.DeleteFunc(slices.Clone(d.manifest.Apps), func(app manifestApp) bool { return !change.contexts.Has(app.Path) })) && !d.rollout {
+	if len(change.contexts) != 0 && d.reload(ctx, d.filterApps(func(app manifestApp) bool { return !change.contexts[app.Path] })) && !d.rollout {
 		d.regenerate(ctx)
 	}
 	if !d.rollout {
-		d.finish()
+		d.output.finishApps(true)
 	}
 	return false
 }
@@ -419,52 +402,426 @@ func (d *devLoop) apply(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	manifest.sources, manifest.access = d.manifest.sources, d.manifest.access
-	resolved, err := resolveManifestGraph(ctx, manifest, d.apps...)
-	if err == nil {
-		err = protocol.AccessPolicy(resolved.declarations(), d.manager.info.OAuth != nil)
-	}
+	manifest.sources = d.manifest.sources
+	resolved, err := resolveManifest(ctx, d.buildOptions, manifest, d.session.Apps, d.apps...)
 	if err != nil || reflect.DeepEqual(resolved.Apps, d.manifest.Apps) {
 		return false, err
 	}
-	d.options.output.headline(deployingApps, progressWorking)
+	d.output.status("", deployingApps, ansi.ProgramStateWorking)
 	d.unlock()
 	if d.unlock, err = lockSources(resolved); err != nil {
 		d.unlock = func() {}
 		return false, err
 	}
-	request, err := uploadManifest(ctx, resolved, d.options)
+	request, err := uploadManifest(ctx, resolved, d.session.Apps, d.buildOptions)
+	if err == nil {
+		err = d.update(ctx, request)
+	}
 	if err != nil {
 		return false, err
 	}
-	if err := d.update(ctx, request, removedApps(d.session.Apps, request.Apps)...); err != nil {
-		return false, err
+	for _, app := range resolved.Apps {
+		if app.Path == "" {
+			continue
+		}
+		i := slices.IndexFunc(d.manifest.Apps, func(old manifestApp) bool { return old.Name == app.Name })
+		if i < 0 || d.manifest.Apps[i].Path != app.Path {
+			delete(d.sent, app.Name)
+			delete(d.prepared, app.Name)
+			delete(d.served, app.Name)
+		}
 	}
 	d.manifest = resolved
 	return true, nil
 }
 
-func (d *devLoop) update(ctx context.Context, desired protocol.AppsRequest, remove ...string) error {
+func (d *devLoop) update(ctx context.Context, desired protocol.AppsRequest) error {
+	var remove []string
+	for _, app := range d.session.Apps {
+		if !app.Inherited && !slices.ContainsFunc(desired.Apps, func(k protocol.App) bool { return k.Name == app.Name }) {
+			remove = append(remove, app.Name)
+		}
+	}
 	updated, err := replaceExecution(ctx, d.manager, d.session.Name, d.session, desired, remove...)
 	if err != nil {
 		return err
 	}
-	for _, app := range desired.Apps {
-		d.begin(app.Name)
-	}
+	d.markBuilding(desired.Apps)
 	for _, name := range remove {
-		d.options.output.removed(name)
+		d.output.status(name, "removed", ansi.ProgramStateDone)
 	}
-	d.session, d.rollout = updated, true
+	d.session = updated
 	return nil
 }
 
-func removedApps(running, desired []protocol.App) []string {
-	var removed []string
-	for _, app := range running {
-		if !app.Inherited && !slices.ContainsFunc(desired, func(kept protocol.App) bool { return kept.Name == app.Name }) {
-			removed = append(removed, app.Name)
+func (m *Client) appContract(ctx context.Context, session, app string) (*typegen.Served, error) {
+	answer := &typegen.Served{}
+	return answer, m.Call(ctx, ControlPlane(session), protocol.ToolGetAppContract,
+		protocol.AppRequest{SessionRequest: protocol.SessionRequest{Session: session}, App: app}, answer)
+}
+
+func (m *Client) appDocument(ctx context.Context, session, app string) (*typegen.Document, error) {
+	answer, err := m.appContract(ctx, session, app)
+	if err != nil {
+		return nil, err
+	}
+	return answer.Document(app)
+}
+
+func (d *devLoop) regenerate(ctx context.Context) bool {
+	err := d.generate(ctx)
+	if errors.Is(err, errUnstarted) {
+		return false
+	}
+	d.output.problem("MCP types", err)
+	return true
+}
+
+func (d *devLoop) clearSeeded() bool {
+	seeded := len(d.sent)
+	maps.DeleteFunc(d.sent, func(_, sent string) bool { return sent == "" })
+	return len(d.sent) != seeded
+}
+
+func (d *devLoop) generate(ctx context.Context) error {
+	failed := map[string]bool{}
+	for {
+		served, pending := map[string]*typegen.Served{}, map[string]bool{}
+		for _, app := range d.manifest.Apps {
+			if failed[app.Name] {
+				continue
+			}
+			if sent, running := d.sent[app.Name]; running && !app.resolved.Binding {
+				if answer, err := d.manager.appContract(ctx, d.session.Name, app.Name); err == nil {
+					served[app.Name] = answer
+				} else if sent != "" {
+					return fmt.Errorf("%s: %w", app.Name, err)
+				}
+			}
+			if app.Path != "" && d.sent[app.Name] == "" {
+				pending[app.Name] = true
+			}
+		}
+		blocked := func(app manifestApp) bool {
+			for name := range app.resolved.expects {
+				if pending[name] || failed[name] {
+					return true
+				}
+			}
+			return slices.ContainsFunc(app.resolved.Requires, func(r string) bool { return pending[r] || failed[r] })
+		}
+		if len(pending) > 0 {
+			progressed := false
+			for _, app := range d.manifest.Apps {
+				if !pending[app.Name] || blocked(app) {
+					continue
+				}
+				prepared, err := prepareContracts(ctx, []manifestApp{app}, d.session.Apps, d.buildOptions, devContractTarget{session: d.session.Name, served: served})
+				if err != nil {
+					if d.clearSeeded() {
+						return d.generate(ctx)
+					}
+					d.output.failed(app.Name, err.Error(), "")
+					failed[app.Name] = true
+					continue
+				}
+				d.prepared[app.Name], d.served[app.Name] = prepared, served[app.Name] != nil
+				if !d.reload(ctx, []manifestApp{app}) {
+					failed[app.Name] = true
+					continue
+				}
+				progressed = true
+			}
+			if progressed {
+				continue
+			}
+		}
+		apps := d.filterApps(func(app manifestApp) bool { return failed[app.Name] || blocked(app) })
+		if len(apps) > 0 {
+			prepared, err := prepareContracts(ctx, apps, d.session.Apps, d.buildOptions, devContractTarget{session: d.session.Name, served: served})
+			if err != nil {
+				if d.clearSeeded() {
+					return d.generate(ctx)
+				}
+				return err
+			}
+			for _, app := range apps {
+				if app.Path != "" {
+					d.prepared[app.Name], d.served[app.Name] = prepared, served[app.Name] != nil
+				}
+			}
+			if !d.reload(ctx, apps) {
+				return errUnstarted
+			}
+		}
+		if len(failed) > 0 {
+			return errUnstarted
+		}
+		return nil
+	}
+}
+
+func (d *devLoop) reload(ctx context.Context, apps []manifestApp) bool {
+	reloaded := true
+	for _, app := range apps {
+		if app.Path == "" {
+			continue
+		}
+		err := errors.New("application removed from the session")
+		if slices.ContainsFunc(d.session.Apps, func(c protocol.App) bool { return c.Name == app.Name }) {
+			err = d.reloadApp(ctx, app)
+		}
+		if err != nil {
+			reason, output := err.Error(), ""
+			if failure, ok := errors.AsType[*httpError](err); ok && failure.Message != "" {
+				reason, output = failure.Message, failure.Output
+			}
+			d.output.failed(app.Name, reason, output)
+			reloaded = false
 		}
 	}
-	return removed
+	return reloaded
+}
+
+func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
+	defer d.output.measure(app.Name, "reload")()
+	directory, err := os.MkdirTemp("", "holon-overlay-")
+	if err != nil {
+		return err
+	}
+	cleanup, root := func() { _ = os.RemoveAll(directory) }, filepath.Join(directory, "source")
+	var fp string
+	if fp, err = snapshotSource(app, root); err == nil {
+		if prepared := d.prepared[app.Name]; prepared != nil {
+			err = prepared.WriteClients(app.Name, root)
+			if meta := prepared.Metadata()[app.Name]; meta != nil {
+				for _, alias := range slices.Sorted(maps.Keys(meta.Requires)) {
+					fp += "\x00" + alias + "=" + meta.Requires[alias]
+				}
+			}
+		}
+	}
+	var entry string
+	if err == nil {
+		entry, err = sourceAppEntry(app, root)
+	}
+	var plan runtimecontract.Plan
+	var hook []string
+	if err == nil {
+		if plan, hook, err = overlayPlan(root, entry, d.served[app.Name]); err != nil {
+			err = fmt.Errorf("%s: %w", app.Name, err)
+		}
+	}
+	digester := digest.SHA256.Digester()
+	if err == nil {
+		if err = writeHolonFile(root, runtimecontract.PlanFile, plan); err == nil {
+			err = writeStableTar(ctx, digester.Hash(), typegen.TypeOnly, root)
+		}
+	}
+	if err == nil && digester.Digest().String() != d.sent[app.Name] {
+		runHook := hook != nil && d.hooked[app.Name] != fp
+		if runHook {
+			plan.Prepare = append(slices.Clone(plan.Prepare), hook)
+			err = writeHolonFile(root, runtimecontract.PlanFile, plan)
+		}
+		d.output.status(app.Name, "building", ansi.ProgramStateWorking)
+		var overlay ocispec.Descriptor
+		var file string
+		var result protocol.ReloadAppResult
+		if err == nil {
+			if overlay, file, err = packOverlay(ctx, root); err == nil {
+				err = d.manager.postOverlay(ctx, d.session.Name, app.Name, "source", file, &result)
+			}
+		}
+		if err == nil {
+			d.sent[app.Name] = digester.Digest().String()
+			if hook == nil {
+				delete(d.hooked, app.Name)
+			} else if runHook {
+				d.hooked[app.Name] = fp
+			}
+			_, _ = io.WriteString(d.output.logs(), result.Output)
+			d.record(ctx, app, overlay, file, cleanup)
+			return nil
+		}
+		delete(d.sent, app.Name)
+		delete(d.hooked, app.Name)
+	}
+	cleanup()
+	return err
+}
+
+func (d *devLoop) record(ctx context.Context, app manifestApp, overlay ocispec.Descriptor, name string, cleanup func()) {
+	if cancel := d.recording[app.Name]; cancel != nil {
+		cancel(errSourceSuperseded)
+	}
+	ctx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
+	d.recording[app.Name] = cancel
+	timer := time.AfterFunc(time.Minute, func() { cancel(errSourceUnrecorded) })
+	session, upload := d.session.UID, &imageUpload{buildOptions: d.buildOptions, apps: []string{app.Name}}
+	d.records.Go(func() {
+		defer timer.Stop()
+		defer cleanup()
+		uploaded := d.output.measure(app.Name, "source upload")
+		file, err := os.Open(name)
+		if err == nil {
+			defer func() { _ = file.Close() }()
+			err = upload.repository(ctx, app.Name, func(repository *remote.Repository, _ protocol.UploadGrant) error {
+				if _, err := file.Seek(0, io.SeekStart); err != nil {
+					return err
+				}
+				if err := repository.Blobs().Push(ctx, overlay, file); err != nil {
+					return err
+				}
+				manifest, err := oras.PackManifest(ctx, repository, oras.PackManifestVersion1_1, runtimecontract.OverlayMediaType,
+					oras.PackManifestOptions{Layers: []ocispec.Descriptor{overlay}})
+				if err != nil {
+					return err
+				}
+				return repository.Tag(ctx, manifest, session)
+			})
+		}
+		uploaded()
+		if cause := cmp.Or(context.Cause(ctx), err); err != nil && cause != errSourceSuperseded {
+			d.output.mu.Lock()
+			if d.output.rows[app.Name].state != ansi.ProgramStateError {
+				d.output.setLocked(app.Name, fmt.Sprintf("serves this save, but a restart loses it: %v", cause), ansi.ProgramStateError, "")
+			}
+			d.output.mu.Unlock()
+		}
+	})
+}
+
+func writeHolonFile(root, name string, value any) error {
+	data, _ := json.Marshal(value)
+	target := filepath.Join(root, filepath.FromSlash(name))
+	return errors.Join(os.MkdirAll(filepath.Dir(target), 0o755), os.WriteFile(target, data, 0o644))
+}
+
+func writeStableTar(ctx context.Context, w io.Writer, excluded []string, roots ...string) error {
+	matcher, err := patternmatcher.New(excluded)
+	if err != nil {
+		return err
+	}
+	type entry struct {
+		path string
+		info fs.FileInfo
+	}
+	entries := map[string]entry{}
+	for _, root := range roots {
+		if err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			rel, _ := filepath.Rel(root, p)
+			if rel = filepath.ToSlash(rel); rel == "." || entries[rel].info != nil {
+				return nil
+			}
+			if skip, err := matcher.MatchesOrParentMatches(rel); err != nil || skip {
+				return err
+			}
+			info, err := d.Info()
+			if err == nil {
+				entries[rel] = entry{p, info}
+			}
+			return err
+		}); err != nil {
+			return err
+		}
+	}
+	tw := tar.NewWriter(w)
+	for _, rel := range slices.Sorted(maps.Keys(entries)) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		e, link := entries[rel], ""
+		if e.info.Mode()&os.ModeSymlink != 0 {
+			var err error
+			if link, err = os.Readlink(e.path); err != nil {
+				return err
+			}
+		}
+		hdr, err := tar.FileInfoHeader(e.info, link)
+		if err != nil {
+			return err
+		}
+		owner := e.info.Mode().Perm() & 0o700
+		hdr.Name, hdr.Mode, hdr.ModTime = rel, int64(owner|owner>>3&0o050|owner>>6&0o005), time.Unix(0, 0)
+		hdr.AccessTime, hdr.ChangeTime, hdr.Uid, hdr.Gid, hdr.Uname, hdr.Gname, hdr.PAXRecords = time.Time{}, time.Time{}, 0, 0, "", "", nil
+		if err := tw.WriteHeader(hdr); err != nil {
+			return err
+		}
+		if e.info.Mode().IsRegular() {
+			f, err := os.Open(e.path)
+			if err != nil {
+				return err
+			}
+			_, copyErr := io.Copy(tw, f)
+			if err := errors.Join(copyErr, f.Close()); err != nil {
+				return err
+			}
+		}
+	}
+	return tw.Close()
+}
+
+func packOverlay(ctx context.Context, roots ...string) (ocispec.Descriptor, string, error) {
+	name := roots[0] + ".tar.zst"
+	file, err := os.Create(name)
+	if err != nil {
+		return ocispec.Descriptor{}, "", err
+	}
+	defer func() { _ = file.Close() }()
+	digester := digest.SHA256.Digester()
+	compressed, err := zstd.NewWriter(io.MultiWriter(file, digester.Hash()), zstd.WithEncoderConcurrency(1))
+	if err == nil {
+		err = errors.Join(writeStableTar(ctx, compressed, nil, roots...), compressed.Close())
+	}
+	if err != nil {
+		return ocispec.Descriptor{}, "", err
+	}
+	overlay := ocispec.Descriptor{MediaType: runtimecontract.OverlayMediaType, Digest: digester.Digest()}
+	overlay.Size, err = file.Seek(0, io.SeekCurrent)
+	return overlay, name, err
+}
+
+func (m *Client) postOverlay(ctx context.Context, session, app, route, overlay string, result any) error {
+	file, err := os.Open(overlay)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = file.Close() }()
+	token, err := m.bearerToken(ctx, "")
+	if err != nil {
+		return err
+	}
+	return m.sendJSON(ctx, apiRequest{
+		Host:        protocol.DevHost,
+		Path:        path.Join(protocol.APIPathSessions, session, "apps", app, route),
+		Token:       token,
+		Body:        file,
+		ContentType: runtimecontract.OverlayMediaType,
+	}, result)
+}
+
+func overlayPlan(root, entry string, page bool) (runtimecontract.Plan, []string, error) {
+	source := os.DirFS(root)
+	steps, err := recipe.Read(source)
+	if err != nil {
+		return runtimecontract.Plan{}, nil, err
+	}
+	inputs := digest.SHA256.Digester()
+	for _, name := range steps.Inputs {
+		data, err := fs.ReadFile(source, name)
+		if err != nil {
+			return runtimecontract.Plan{}, nil, err
+		}
+		_, _ = fmt.Fprintf(inputs.Hash(), "%s\x00%d\x00", name, len(data))
+		_, _ = inputs.Hash().Write(data)
+	}
+	plan := runtimecontract.Plan{Install: runtimecontract.Install{Inputs: inputs.Digest().String(), Commands: steps.Install}, Start: slices.Concat(steps.Serve, []string{entry})}
+	if page {
+		plan.Prepare = steps.Build
+	}
+	return plan, steps.PreDeploy, nil
 }

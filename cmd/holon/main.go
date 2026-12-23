@@ -15,26 +15,18 @@ import (
 var version = "dev"
 
 func main() {
-	os.Exit(run())
-}
-
-func run() int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	command := cli.NewCommand(version, installation.ClientConfig{Output: os.Stderr}.AppToken)
-	command.AddCommand(installation.Commands()...)
+	client := installation.ClientConfig{Output: os.Stderr}
+	command := cli.NewCommand(version, client.AppToken, client.AppContracts)
 	update := selfupdate.Command(version)
-	command.AddCommand(update)
+	command.AddCommand(append(installation.Commands(), update)...)
 	if cmd, _, err := command.Find(os.Args[1:]); err == nil && cmd != update {
 		selfupdate.Start()
 	}
-	command.SetIn(os.Stdin)
 	command.SetOut(os.Stdout)
-	command.SetErr(os.Stderr)
-	err := command.ExecuteContext(ctx)
-	if err != nil {
+	if err := command.ExecuteContext(ctx); err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "holon: %s\n", err)
-		return 1
+		os.Exit(1)
 	}
-	return 0
 }
