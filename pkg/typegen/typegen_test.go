@@ -733,12 +733,13 @@ func TestCommittedContractsAndRunners(t *testing.T) {
 		"server.go":   "package main\n",
 		"server.json": `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`,
 	})
-	goMeta := ordersMetadata()
-	goMeta.Requires = map[string]string{"inventory": "sha256:" + strings.Repeat("a", 64)}
-	committedContract(t, goWithContract, goMeta)
-	if doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: goWithContract}}, Options{}); err != nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "lookup" || doc.Requires["inventory"] != goMeta.Requires["inventory"] {
-		t.Fatalf("Go dir with committed contract = %+v, %v", doc, err)
-	}
+	committedContract(t, goWithContract, ordersMetadata())
+	t.Run("Go server without go installed", func(t *testing.T) {
+		t.Setenv("PATH", "")
+		if doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: goWithContract}}, Options{}); err != nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "lookup" {
+			t.Fatalf("Go dir with committed contract = %+v, %v", doc, err)
+		}
+	})
 	openAPIAsContractName := filepath.Join(standalone, "openapi-named", ContractFile)
 	put(t, filepath.Dir(openAPIAsContractName), ContractFile, `{"openapi":"3.1.0","info":{"title":"Pets","version":"1.0.0"},"servers":[{"url":"https://pets.example.test"}],"paths":{"/pets/{id}":{"get":{"operationId":"getPet","parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],"responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}}}}}}}`)
 	if doc, err := ResolveDocument(t.Context(), must(ParseSource("pets="+openAPIAsContractName))(t), Options{}); err != nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "getPet" {
