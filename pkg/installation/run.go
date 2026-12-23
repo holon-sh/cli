@@ -64,9 +64,21 @@ func (c commandConfig) buildOptions(manager *Client, host protocol.Host) buildOp
 }
 
 func resolveManifestFile(arg string) (manifestSpec, error) {
+	defaultApp := ""
 	if arg == "" {
 		if arg = cli.ProjectFile("."); arg == "" {
-			return manifestSpec{}, nil
+			if ws := cli.EnclosingProject("."); ws.App != "" {
+				if ws.File == "" {
+					return manifestSpec{baseDir: ws.Dir, discoverDir: ws.Dir, defaultApp: ws.App}, nil
+				}
+				arg, defaultApp = ws.File, ws.App
+			} else {
+				baseDir, err := filepath.Abs(".")
+				if err != nil {
+					return manifestSpec{}, fmt.Errorf("resolve working directory: %w", err)
+				}
+				return manifestSpec{baseDir: baseDir, discoverDir: baseDir}, nil
+			}
 		}
 	}
 	absolute, err := filepath.Abs(arg)
@@ -77,7 +89,9 @@ func resolveManifestFile(arg string) (manifestSpec, error) {
 	if err != nil {
 		return manifestSpec{}, fmt.Errorf("read manifest %s: %w", absolute, err)
 	}
-	return parseManifest(data, absolute)
+	spec, err := parseManifest(data, absolute)
+	spec.defaultApp = defaultApp
+	return spec, err
 }
 
 func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config commandConfig, devOpts devOptions) error {
@@ -194,9 +208,9 @@ func deleteSessionWithTimeout(ctx context.Context, manager *Client, name, uid st
 }
 
 func (m *Client) sessionRecordPath(manifest manifestSpec, selection []string) string {
-	fields := []string{m.baseURL, manifest.file}
+	fields := []string{m.baseURL, cmp.Or(manifest.file, manifest.baseDir)}
 	for _, app := range manifest.sources {
-		fields = append(fields, app.Name, app.Path)
+		fields = append(fields, app.Name, app.Path, app.remote)
 	}
 	fields = append(fields, strings.Join(selection, "\x00"))
 	return filepath.Join(filepath.Dir(m.statePath), digest.FromString(strings.Join(fields, "\x00")).Encoded()+".dev-session")
