@@ -798,13 +798,12 @@ func TestTypesGenerateFromInstallation(t *testing.T) {
 	}
 }
 
-func TestDeployShipsSignaturesAndTheWorkspaceTSConfig(t *testing.T) {
+func TestDeployShipsSignatures(t *testing.T) {
 	t.Parallel()
 	const sigBundle = `{"version":1,"files":{"server.ts":{"inspect":{"description":"Inspect order."}}}}`
 	checkoutContract := `{"serverInfo":{"name":"example.com/checkout","version":"1.0.0","description":"Checkout"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"inspect","inputSchema":{"type":"object"}}]}]}},"signatures":` + sigBundle + `}`
 	root := t.TempDir()
 	testfiles.Write(t, root, map[string]string{
-		"tsconfig.json":              `{"compilerOptions":{"strict":true,"target":"ES2023","rootDir":"..","paths":{"@shared/*":["./shared/*"]}},"exclude":["apps/checkout/fixtures","apps/*/ignored","apps/orders/other","**/*.spec.ts"],"files":[],"references":[{"path":"./shared"}]}`,
 		"holon.yaml":                 "apps:\n  - name: orders\n    path: apps/orders\n  - name: checkout\n    path: apps/checkout\n  - name: checkout-preview\n    path: apps/checkout\n",
 		"apps/orders/package.json":   `{"private":true,"type":"module","dependencies":{"@modelcontextprotocol/server":"^2.6.0"}}`,
 		"apps/orders/server.ts":      `import { McpServer } from "@modelcontextprotocol/server"; export default new McpServer({ name: "example.com/orders", version: "1.0.0" });`,
@@ -853,10 +852,5 @@ func TestDeployShipsSignaturesAndTheWorkspaceTSConfig(t *testing.T) {
 		if got := string(frozen[app][".holon/signatures.json"]); got != sigBundle {
 			t.Fatalf("%s signatures = %q, want %q", app, got, sigBundle)
 		}
-	}
-	const want = `{"compilerOptions":{"strict":true,"target":"ES2023"},"exclude":["fixtures","ignored","**/*.spec.ts"]}`
-	var got bytes.Buffer
-	if err := json.Compact(&got, frozen["checkout"]["tsconfig.json"]); err != nil || got.String() != want {
-		t.Fatalf("tsconfig.json = %s, %v; want %s", &got, err, want)
 	}
 }

@@ -16,7 +16,7 @@ const argv = process.argv.slice(2);
 let signatures, clientsFile, freshClients = false;
 while (argv[0]?.startsWith("--")) {
   const flag = argv.shift();
-  if (flag.startsWith("--signatures=")) signatures = readFileSync(flag.slice("--signatures=".length), "utf8");
+  if (flag === "--signatures") signatures = readFileSync(0, "utf8");
   else if (flag.startsWith("--clients-file=")) clientsFile = flag.slice("--clients-file=".length);
   else if (flag === "--fresh-clients") freshClients = true;
   else break;

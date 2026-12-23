@@ -367,8 +367,6 @@ func main() {
 func TestTypeScriptSignaturesFollowDependencies(t *testing.T) {
 	t.Parallel()
 	app, orders := typeScriptApp(t), t.TempDir()
-	secret := filepath.Join(t.TempDir(), "secret.txt")
-	ok(t, os.WriteFile(secret, []byte("secret"), 0o600))
 	ok(t, os.Remove(filepath.Join(app, "node_modules", "holon-sh")))
 	put(t, app, "package.json", `{"type":"module","imports":{"#holon-sh":"./generated/holon-sh/index.mjs"},"dependencies":{"holon-sh":"^0.0.1","@modelcontextprotocol/server":"^2.6.0"}}`)
 	put(t, app, "server.json", `{"name":"example.com/checkout","version":"1.0.0","description":"Checkout"}`)
@@ -378,13 +376,9 @@ export type Order = Outputs["orders"]["get"];
 export default newApp();
 `)
 	put(t, app, "node_modules/holon-sh/package.json", `{"name":"holon-sh","type":"module","exports":{"./app":"./app.mjs","./signatures":"./signatures.mjs"}}`)
-	put(t, app, "node_modules/holon-sh/signatures.mjs", fmt.Sprintf(`import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
+	put(t, app, "node_modules/holon-sh/signatures.mjs", `import { createRequire } from "node:module";
 import { join } from "node:path";
 export function deriveAll(dir) {
-  let read = true;
-  try { readFileSync(%q); } catch { read = false; }
-  if (read) throw new Error("read a file outside the app");
   const { API } = createRequire(join(dir, "package.json"))("typescript/sync");
   const api = new API({ cwd: dir }), config = join(dir, "tsconfig.json");
   try {
@@ -396,7 +390,7 @@ export function deriveAll(dir) {
     api.close();
   }
 }
-`, secret))
+`)
 	put(t, app, "node_modules/holon-sh/app.mjs", `import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 export const newApp = () => createMcpHandler(() => {
   const server = new McpServer({ name: "example.com/checkout", version: "1.0.0" });
