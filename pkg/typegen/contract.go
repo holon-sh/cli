@@ -379,8 +379,9 @@ func validateBindingInput(raw json.RawMessage) error {
 	var external *jsonschema.LoadURLError
 	if root, ok := doc.(map[string]any); ok && errors.As(err, &external) {
 		if properties, ok := root["properties"].(map[string]any); ok {
+			dynamic := hasSchemaKeyword(doc, "$dynamicRef", "$recursiveRef")
 			maps.DeleteFunc(properties, func(name string, prop any) bool {
-				if declaresAnchorOrID(prop) {
+				if dynamic && hasSchemaKeyword(prop, "$dynamicAnchor", "$recursiveAnchor") {
 					return false
 				}
 				probe := map[string]any{"properties": map[string]any{name: prop}}
@@ -413,35 +414,36 @@ func validateBindingInput(raw json.RawMessage) error {
 	return nil
 }
 
-func declaresAnchorOrID(v any) bool {
+func hasSchemaKeyword(v any, names ...string) bool {
 	switch v := v.(type) {
 	case map[string]any:
 		for k, member := range v {
+			if slices.Contains(names, k) {
+				if k == "$recursiveAnchor" {
+					if _, ok := member.(bool); ok {
+						return true
+					}
+				} else if _, ok := member.(string); ok {
+					return true
+				}
+			}
 			switch k {
-			case "$id", "id", "$anchor", "$dynamicAnchor":
-				if _, ok := member.(string); ok {
-					return true
-				}
-			case "$recursiveAnchor":
-				if _, ok := member.(bool); ok {
-					return true
-				}
 			case "properties", "$defs", "definitions", "patternProperties", "dependentSchemas", "dependencies":
 				if named, ok := member.(map[string]any); ok {
 					for _, s := range named {
-						if declaresAnchorOrID(s) {
+						if hasSchemaKeyword(s, names...) {
 							return true
 						}
 					}
 				}
 			case "additionalProperties", "unevaluatedProperties", "propertyNames", "contains", "items", "prefixItems", "additionalItems", "unevaluatedItems", "not", "if", "then", "else", "contentSchema", "allOf", "anyOf", "oneOf":
-				if declaresAnchorOrID(member) {
+				if hasSchemaKeyword(member, names...) {
 					return true
 				}
 			}
 		}
 	case []any:
-		return slices.ContainsFunc(v, declaresAnchorOrID)
+		return slices.ContainsFunc(v, func(item any) bool { return hasSchemaKeyword(item, names...) })
 	}
 	return false
 }
