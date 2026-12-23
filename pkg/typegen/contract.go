@@ -357,7 +357,7 @@ func validateBindingInput(raw json.RawMessage) error {
 		return invalid
 	}
 	var failed error
-	compile := func() (*jsonschema.Schema, error) {
+	compile := func(target any) (*jsonschema.Schema, error) {
 		const location = "https://holon.invalid/binding.json"
 		compiler := jsonschema.NewCompiler()
 		compiler.UseLoader(jsonschema.SchemeURLLoader{})
@@ -370,17 +370,27 @@ func validateBindingInput(raw json.RawMessage) error {
 			re.MatchTimeout = time.Second
 			return ecmaPattern{re, &failed}, nil
 		})
-		if err := compiler.AddResource(location, doc); err != nil {
+		if err := compiler.AddResource(location, target); err != nil {
 			return nil, err
 		}
 		return compiler.Compile(location)
 	}
-	schema, err := compile()
+	schema, err := compile(doc)
 	var external *jsonschema.LoadURLError
 	if root, ok := doc.(map[string]any); ok && errors.As(err, &external) {
 		if properties, ok := root["properties"].(map[string]any); ok {
-			maps.DeleteFunc(properties, func(_ string, prop any) bool { return hasExternalRef(prop) })
-			schema, err = compile()
+			maps.DeleteFunc(properties, func(name string, prop any) bool {
+				probe := map[string]any{"properties": map[string]any{name: prop}}
+				for _, key := range []string{"$schema", "$id", "id", "$defs", "definitions", "$vocabulary"} {
+					if v, exists := root[key]; exists {
+						probe[key] = v
+					}
+				}
+				var propExternal *jsonschema.LoadURLError
+				_, propErr := compile(probe)
+				return errors.As(propErr, &propExternal)
+			})
+			schema, err = compile(doc)
 		}
 	}
 	if err != nil {
@@ -398,26 +408,4 @@ func validateBindingInput(raw json.RawMessage) error {
 		}
 	}
 	return nil
-}
-
-func hasExternalRef(v any) bool {
-	switch v := v.(type) {
-	case map[string]any:
-		for k, member := range v {
-			switch k {
-			case "const", "enum", "default", "examples":
-				continue
-			case "$ref", "$dynamicRef", "$recursiveRef":
-				if ref, ok := member.(string); ok && !strings.HasPrefix(ref, "#") {
-					return true
-				}
-			}
-			if hasExternalRef(member) {
-				return true
-			}
-		}
-	case []any:
-		return slices.ContainsFunc(v, hasExternalRef)
-	}
-	return false
 }
