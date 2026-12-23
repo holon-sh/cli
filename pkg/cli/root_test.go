@@ -522,3 +522,200 @@ fi
 		t.Fatalf("Go init modified workspace holon.yaml:\n%s", got)
 	}
 }
+
+func TestInitOmitsManifestUnlessAppsListExists(t *testing.T) {
+	bin := t.TempDir()
+	for name, script := range map[string]string{
+		"uv": `#!/bin/sh
+if [ "$1" = "lock" ]; then
+  printf 'version = 1\n' > uv.lock
+fi
+`,
+		"npm": `#!/bin/sh
+if [ "$1" = "install" ]; then
+  mkdir -p node_modules/vite
+  for entry in "` + nodeModules + `"/*; do
+    name="$(basename "$entry")"
+    if [ "$name" = "typescript" ]; then
+      continue
+    fi
+    ln -s "$entry" "node_modules/${name%-7}"
+  done
+  printf '{"name":"vite","types":"index.d.ts"}\n' > node_modules/vite/package.json
+  printf 'export function defineConfig(config: unknown): unknown;\n' > node_modules/vite/index.d.ts
+fi
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	standalone, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(standalone)
+	out := run(t, false, "init", "my-app", "--lang", "py")
+	if !strings.Contains(out, "cd my-app") || !strings.Contains(out, "holon dev") {
+		t.Fatalf("standalone init output:\n%s", out)
+	}
+	if _, err := os.Stat(filepath.Join(standalone, "my-app", "server.json")); err != nil {
+		t.Fatalf("missing my-app/server.json: %v", err)
+	}
+	for _, p := range []string{filepath.Join(standalone, "holon.yaml"), filepath.Join(standalone, "my-app", "holon.yaml")} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("init unexpectedly wrote %s: %v", p, err)
+		}
+	}
+	run(t, false, "check", filepath.Join(standalone, "my-app"))
+
+	originOnly, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const originManifest = "origin: chakra.holon.tools\n"
+	testfiles.Write(t, originOnly, map[string]string{"holon.yaml": originManifest})
+	t.Chdir(originOnly)
+	out = run(t, false, "init", "my-app", "--lang", "ts")
+	if !strings.Contains(out, "holon dev my-app") {
+		t.Fatalf("origin-only init output:\n%s", out)
+	}
+	if got := testfiles.Read(t, originOnly, "holon.yaml"); got != originManifest {
+		t.Fatalf("origin-only holon.yaml changed:\n%s", got)
+	}
+	if _, err := os.Stat(filepath.Join(originOnly, "my-app", "holon.yaml")); !os.IsNotExist(err) {
+		t.Fatalf("init unexpectedly wrote my-app/holon.yaml: %v", err)
+	}
+
+	explicitApps, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	testfiles.Write(t, explicitApps, map[string]string{
+		"holon.yaml": "apps:\n  - name: first\n    path: first\n",
+	})
+	t.Chdir(explicitApps)
+	run(t, false, "init", "second", "--lang", "ts")
+	if got := testfiles.Read(t, explicitApps, "holon.yaml"); !strings.Contains(got, "name: second") || !strings.Contains(got, "path: second") {
+		t.Fatalf("explicit-apps holon.yaml not updated:\n%s", got)
+	}
+}
+
+func TestOptionalManifestDiscovery(t *testing.T) {
+	alphaDesc := `{"name":"io.github.acme/alpha","version":"1.0.0","description":"Alpha","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"beta":{}}}}}}`
+	betaDesc := `{"name":"io.github.acme/beta","version":"1.0.0","description":"Beta"}`
+	bindingDesc := `{"name":"io.github.acme/db","version":"1.0.0","description":"DB","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"binding":true}}}}`
+	validBinding := "from mcp.server import MCPServer\nserver = MCPServer('db')\n@server.tool()\ndef bind() -> dict[str, object]:\n    return {}\n@server.tool()\ndef unbind() -> None:\n    pass\n"
+	tsconfig := `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":true,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext"}}`
+
+	for _, tc := range []struct {
+		name     string
+		manifest string
+	}{
+		{"without holon.yaml", ""},
+		{"origin-only holon.yaml", "origin: https://example.com\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			files := map[string]string{
+				"alpha/server.json":   alphaDesc,
+				"alpha/server.py":     pythonServer,
+				"alpha/.gitignore":    "node_modules\n",
+				"alpha/package.json":  `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
+				"alpha/tsconfig.json": tsconfig,
+				"beta/server.json":    betaDesc,
+				"beta/server.py":      pythonServer,
+			}
+			if tc.manifest != "" {
+				files["holon.yaml"] = tc.manifest
+			}
+			testfiles.Write(t, root, files)
+			if err := os.Symlink(nodeModules, filepath.Join(root, "alpha", "node_modules")); err != nil {
+				t.Fatal(err)
+			}
+			t.Chdir(root)
+			run(t, false, "types", "generate")
+			if _, err := os.Stat(filepath.Join(root, "alpha", "generated", "holon-sh", "tools", "beta", "index.mjs")); err != nil {
+				t.Fatalf("root generate missing beta client: %v", err)
+			}
+			run(t, false, "check")
+			if _, err := runCLI(t, true, "types", "generate", "-s", "./beta"); !strings.Contains(err.Error(), "-s names one app's dependencies") {
+				t.Fatalf("root -s err = %v", err)
+			}
+
+			if err := os.RemoveAll(filepath.Join(root, "alpha", "generated")); err != nil {
+				t.Fatal(err)
+			}
+			run(t, false, "types", "generate", "alpha")
+			if _, err := os.Stat(filepath.Join(root, "alpha", "generated", "holon-sh", "tools", "beta", "index.mjs")); err != nil {
+				t.Fatalf("child-arg generate missing sibling beta client: %v", err)
+			}
+
+			if err := os.RemoveAll(filepath.Join(root, "alpha", "generated")); err != nil {
+				t.Fatal(err)
+			}
+			t.Chdir(filepath.Join(root, "alpha"))
+			run(t, false, "types", "generate")
+			if _, err := os.Stat(filepath.Join(root, "alpha", "generated", "holon-sh", "tools", "beta", "index.mjs")); err != nil {
+				t.Fatalf("in-child generate missing sibling beta client: %v", err)
+			}
+			run(t, false, "check")
+			run(t, false, "types", "generate", "-s", "../beta")
+
+			testfiles.Write(t, root, map[string]string{
+				"db/server.json":    bindingDesc,
+				"db/server.py":      validBinding,
+				"alpha/server.json": `{"name":"io.github.acme/alpha","version":"1.0.0","description":"Alpha","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"db":{}}}}}}`,
+			})
+			if _, err := runCLI(t, true, "check"); !strings.Contains(err.Error(), "is a binding") {
+				t.Fatalf("in-child binding-in-requires err = %v", err)
+			}
+			t.Chdir(root)
+			if _, err := runCLI(t, true, "check"); !strings.Contains(err.Error(), "is a binding") {
+				t.Fatalf("root binding-in-requires err = %v", err)
+			}
+		})
+	}
+
+	t.Run("single app checkout uses descriptor tail name", func(t *testing.T) {
+		parent, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkout := filepath.Join(parent, "checkout-123")
+		testfiles.Write(t, checkout, map[string]string{
+			"server.json":   `{"name":"io.github.acme/orders","version":"1.0.0","description":"Orders"}`,
+			"server.py":     pythonServer,
+			".gitignore":    "node_modules\n",
+			"package.json":  `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
+			"tsconfig.json": tsconfig,
+		})
+		if err := os.Symlink(nodeModules, filepath.Join(checkout, "node_modules")); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(checkout)
+		run(t, false, "types", "generate")
+		if _, err := os.Stat(filepath.Join(checkout, "generated", "holon-sh", "tools", "orders", "index.d.mts")); err != nil {
+			t.Fatalf("single-app own client not named orders: %v", err)
+		}
+		run(t, false, "check")
+	})
+
+	t.Run("empty and app-less manifests are rejected", func(t *testing.T) {
+		emptyDir := t.TempDir()
+		testfiles.Write(t, emptyDir, map[string]string{"holon.yaml": "{}\n"})
+		if _, err := runCLI(t, true, "check", emptyDir); !strings.Contains(err.Error(), "origin or at least one app") {
+			t.Fatalf("empty manifest err = %v", err)
+		}
+		originNoApps := t.TempDir()
+		testfiles.Write(t, originNoApps, map[string]string{"holon.yaml": "origin: chakra.holon.tools\n"})
+		if _, err := runCLI(t, true, "check", originNoApps); !strings.Contains(err.Error(), "no apps declared") {
+			t.Fatalf("origin-only without apps err = %v", err)
+		}
+	})
+}

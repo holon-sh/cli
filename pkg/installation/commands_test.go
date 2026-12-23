@@ -537,6 +537,7 @@ func TestServerJSONSchema(t *testing.T) {
 		valid bool
 	}{
 		{`{"origin":"acme.holon.tools","apps":[{"name":"api","path":"./api"}]}`, true},
+		{`{"origin":"acme.holon.tools"}`, true},
 		{`{"apps":[{"path":"./api"}]}`, false},
 		{`{"apps":null}`, false},
 		{`{"apps":[{"name":"api","unknown":true}]}`, false},

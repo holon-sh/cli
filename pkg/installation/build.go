@@ -67,10 +67,12 @@ var (
 )
 
 type manifestSpec struct {
-	Origin  string
-	Apps    []manifestApp
-	file    string
-	sources []manifestApp
+	Origin     string
+	Apps       []manifestApp
+	discovered []manifestApp
+	file       string
+	baseDir    string
+	sources    []manifestApp
 }
 
 type resolvedApp struct {
@@ -110,15 +112,28 @@ func parseManifest(data []byte, file string) (manifestSpec, error) {
 	for i, a := range parsed.Apps {
 		apps[i] = manifestApp{App: a}
 	}
-	return manifestSpec{Origin: parsed.Origin, Apps: apps, file: file}, nil
+	return manifestSpec{Origin: parsed.Origin, Apps: apps, file: file, baseDir: filepath.Dir(file)}, nil
+}
+
+func discoverManifestApps(dir string) ([]manifestApp, error) {
+	discovered, err := manifest.DiscoverApps(cmp.Or(dir, "."))
+	if err != nil {
+		return nil, err
+	}
+	apps := make([]manifestApp, len(discovered))
+	for i, a := range discovered {
+		apps[i] = manifestApp{App: a}
+	}
+	return apps, nil
 }
 
 func (p *manifestSpec) selectApps(args []string) ([]string, error) {
-	if len(args) == 0 && p.file != "" {
-		return nil, nil
+	explicit := make(map[string]manifestApp, len(p.Apps)+len(p.sources))
+	for _, app := range slices.Concat(p.Apps, p.sources) {
+		explicit[app.Name] = app
 	}
-	lookup := p.appLookup()
 	var names []string
+	needDiscovery := len(p.Apps) == 0 && len(args) == 0
 	for _, arg := range args {
 		source, err := typegen.ParseSource(arg)
 		if err != nil {
@@ -126,9 +141,12 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 		}
 		if source.Alias == "" {
 			names = append(names, arg)
+			if _, exists := explicit[arg]; !exists && len(p.Apps) == 0 {
+				needDiscovery = true
+			}
 			continue
 		}
-		if _, exists := lookup[source.Alias]; exists {
+		if _, exists := explicit[source.Alias]; exists {
 			return nil, fmt.Errorf("app %s is declared twice", source.Alias)
 		}
 		app := manifestApp{App: manifest.App{Name: source.Alias}}
@@ -142,21 +160,28 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 		case typegen.OpenAPI:
 			return nil, fmt.Errorf("%s: an OpenAPI document is a source of types only (holon types generate -s)", arg)
 		}
-		p.sources, lookup[app.Name], names = append(p.sources, app), app, append(names, app.Name)
+		p.sources, explicit[app.Name], names = append(p.sources, app), app, append(names, app.Name)
 	}
-	if len(args) == 0 {
-		matches, _ := filepath.Glob(filepath.Join("*", "server.json"))
-		for _, match := range matches {
-			app, err := lookup.app(filepath.Dir(match))
-			if err != nil {
+	if len(p.Apps) == 0 {
+		discovered, err := discoverManifestApps(p.baseDir)
+		if err != nil {
+			if needDiscovery {
 				return nil, err
 			}
-			p.sources = append(p.sources, app)
-		}
-		if len(p.sources) == 0 {
-			return nil, errors.New("no holon.yaml and no ./*/server.json; name apps as APP=SOURCE")
+		} else {
+			p.discovered = discovered
 		}
 	}
+	if len(args) == 0 {
+		if len(p.Apps) == 0 && len(p.discovered) == 0 {
+			if p.file != "" {
+				return nil, fmt.Errorf("%s: no apps declared and no server.json or ./*/server.json found", p.file)
+			}
+			return nil, errors.New("no holon.yaml, ./server.json, or ./*/server.json; name apps as APP=SOURCE")
+		}
+		return nil, nil
+	}
+	lookup := p.appLookup()
 	for _, name := range names {
 		if _, err := lookup.app(name); err != nil {
 			return nil, err
@@ -168,8 +193,8 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 type manifestAppLookup map[string]manifestApp
 
 func (p manifestSpec) appLookup() manifestAppLookup {
-	lookup := make(manifestAppLookup, len(p.Apps)+len(p.sources))
-	for _, app := range slices.Concat(p.Apps, p.sources) {
+	lookup := make(manifestAppLookup, len(p.Apps)+len(p.sources)+len(p.discovered))
+	for _, app := range slices.Concat(p.Apps, p.sources, p.discovered) {
 		if _, exists := lookup[app.Name]; !exists {
 			lookup[app.Name] = app
 		}
@@ -184,11 +209,7 @@ func (lookup manifestAppLookup) app(name string) (manifestApp, error) {
 	if app, ok := lookup[name]; ok {
 		return app, nil
 	}
-	p, err := filepath.Abs(name)
-	if _, statErr := os.Stat(filepath.Join(p, "server.json")); err != nil || statErr != nil {
-		return manifestApp{}, fmt.Errorf("unknown app %q", name)
-	}
-	return manifestApp{App: manifest.App{Name: name, Path: p}}, nil
+	return manifestApp{}, fmt.Errorf("unknown app %q", name)
 }
 
 func resolveManifest(ctx context.Context, options buildOptions, manifest manifestSpec, deployed []protocol.App, apps ...string) (manifestSpec, error) {
@@ -197,7 +218,7 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 	}
 	lookup := manifest.appLookup()
 	if len(apps) == 0 {
-		for _, app := range slices.Concat(manifest.Apps, manifest.sources) {
+		for _, app := range slices.Concat(manifest.Apps, manifest.discovered, manifest.sources) {
 			apps = append(apps, app.Name)
 		}
 	}
@@ -398,7 +419,7 @@ func ProjectJSONSchema() ([]byte, error) {
 	apps.Type, apps.Types = "array", nil
 	apps.Items.Description = "Declare exactly one source: path or image."
 	return marshalJSONSchema(s, "https://holon.sh/schema/v1/project.schema.json", "Holon project manifest",
-		"Field reference for holon.yaml. Declare at least one app. The CLI validates source choices, app names, paths, and references.")
+		"Field reference for holon.yaml. Declare origin, apps, or both; when apps is omitted, apps are discovered from server.json. The CLI validates source choices, app names, paths, and references.")
 }
 
 func ServerJSONSchema() ([]byte, error) {

@@ -82,8 +82,12 @@ func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), out
 			_ = watcher.Close()
 		}
 	}()
+	metadata := map[string]bool{}
+	if manifest.file != "" {
+		metadata[manifest.file] = true
+	}
 	w := &devWatcher{
-		watcher: watcher, metadata: map[string]bool{manifest.file: true}, contexts: map[string]bool{},
+		watcher: watcher, metadata: metadata, contexts: map[string]bool{},
 		changes: make(chan devChange), output: output, done: make(chan struct{}),
 	}
 	for _, app := range manifest.Apps {
@@ -398,11 +402,33 @@ func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 }
 
 func (d *devLoop) apply(ctx context.Context) (bool, error) {
-	manifest, err := resolveManifestFile(d.manifest.file)
+	var manifest manifestSpec
+	var err error
+	if d.manifest.file != "" {
+		manifest, err = resolveManifestFile(d.manifest.file)
+	} else {
+		manifest = manifestSpec{baseDir: d.manifest.baseDir}
+	}
 	if err != nil {
 		return false, err
 	}
 	manifest.sources = d.manifest.sources
+	if len(manifest.Apps) == 0 {
+		needDiscovery := len(d.apps) == 0 || slices.ContainsFunc(d.apps, func(name string) bool {
+			return !slices.ContainsFunc(manifest.sources, func(s manifestApp) bool { return s.Name == name })
+		})
+		discovered, dErr := discoverManifestApps(manifest.baseDir)
+		if dErr != nil {
+			if needDiscovery {
+				return false, dErr
+			}
+		} else {
+			manifest.discovered = discovered
+		}
+		if len(d.apps) == 0 && len(manifest.discovered) == 0 && len(manifest.sources) == 0 {
+			return false, errors.New("no apps declared and no server.json or ./*/server.json found")
+		}
+	}
 	resolved, err := resolveManifest(ctx, d.buildOptions, manifest, d.session.Apps, d.apps...)
 	if err != nil || reflect.DeepEqual(resolved.Apps, d.manifest.Apps) {
 		return false, err

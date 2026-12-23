@@ -66,7 +66,11 @@ func (c commandConfig) buildOptions(manager *Client, host protocol.Host) buildOp
 func resolveManifestFile(arg string) (manifestSpec, error) {
 	if arg == "" {
 		if arg = cli.ProjectFile("."); arg == "" {
-			return manifestSpec{}, nil
+			baseDir, err := filepath.Abs(".")
+			if err != nil {
+				return manifestSpec{}, fmt.Errorf("resolve working directory: %w", err)
+			}
+			return manifestSpec{baseDir: baseDir}, nil
 		}
 	}
 	absolute, err := filepath.Abs(arg)
@@ -194,9 +198,9 @@ func deleteSessionWithTimeout(ctx context.Context, manager *Client, name, uid st
 }
 
 func (m *Client) sessionRecordPath(manifest manifestSpec, selection []string) string {
-	fields := []string{m.baseURL, manifest.file}
+	fields := []string{m.baseURL, cmp.Or(manifest.file, manifest.baseDir)}
 	for _, app := range manifest.sources {
-		fields = append(fields, app.Name, app.Path)
+		fields = append(fields, app.Name, app.Path, app.remote)
 	}
 	fields = append(fields, strings.Join(selection, "\x00"))
 	return filepath.Join(filepath.Dir(m.statePath), digest.FromString(strings.Join(fields, "\x00")).Encoded()+".dev-session")
