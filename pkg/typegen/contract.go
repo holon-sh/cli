@@ -348,11 +348,17 @@ var bindingSamples = map[bool][]any{
 	},
 }
 
-type ecmaPattern struct{ *regexp2.Regexp }
+type ecmaPattern struct {
+	*regexp2.Regexp
+	failed *error
+}
 
 func (p ecmaPattern) MatchString(s string) bool {
 	matched, err := p.Regexp.MatchString(s)
-	return err == nil && matched
+	if err != nil {
+		*p.failed = err
+	}
+	return matched
 }
 
 func validateBindingInput(raw json.RawMessage) error {
@@ -361,18 +367,19 @@ func validateBindingInput(raw json.RawMessage) error {
 	if err != nil {
 		return invalid
 	}
+	var failed error
 	compile := func() (*jsonschema.Schema, error) {
 		const location = "https://holon.invalid/binding.json"
 		compiler := jsonschema.NewCompiler()
 		compiler.UseLoader(jsonschema.SchemeURLLoader{})
 		// https://json-schema.org/draft/2020-12/json-schema-core#section-6.4
 		compiler.UseRegexpEngine(func(pattern string) (jsonschema.Regexp, error) {
-			re, err := regexp2.Compile(pattern, regexp2.ECMAScript)
+			re, err := regexp2.Compile(pattern, regexp2.ECMAScript|regexp2.Unicode)
 			if err != nil {
 				return nil, err
 			}
 			re.MatchTimeout = time.Second
-			return ecmaPattern{re}, nil
+			return ecmaPattern{re, &failed}, nil
 		})
 		if err := compiler.AddResource(location, doc); err != nil {
 			return nil, err
@@ -392,7 +399,11 @@ func validateBindingInput(raw json.RawMessage) error {
 	}
 	for accepted, samples := range bindingSamples {
 		for _, sample := range samples {
-			if (schema.Validate(sample) == nil) != accepted {
+			valid := schema.Validate(sample) == nil
+			if failed != nil {
+				return fmt.Errorf("has a pattern that cannot be checked: %w", failed)
+			}
+			if valid != accepted {
 				return invalid
 			}
 		}

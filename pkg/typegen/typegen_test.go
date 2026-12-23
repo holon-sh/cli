@@ -992,6 +992,8 @@ func TestValidateBinding(t *testing.T) {
 		{"optional parameter with a broken reference", properties(`"app":{"type":"string"},"session":{"type":"string"},"note":{"$ref":"#/$defs/Missing"}`), true},
 		{"app defined elsewhere", properties(`"app":{"$ref":"https://schemas.example.com/app.json"},"session":{"type":"string"}`), true},
 		{"app refused by an ECMA-262 pattern", properties(`"app":{"type":"string","not":{"pattern":"^(?=[a-z0-9-]+$)"}},"session":{"type":"string"}`), true},
+		{"app refused by a code point escape", properties(`"app":{"type":"string","not":{"pattern":"^\\u{61}$"}},"session":{"type":"string"}`), true},
+		{"pattern that takes too long", properties(`"app":{"type":"string","not":{"pattern":"^(a+)+b$"}},"session":{"type":"string"}`), true},
 		{"optional session", strings.Replace(valid, `,"session"]`, `]`, 1), true},
 		{"non-string app", properties(`"app":{"type":"integer"},"session":{"type":"string"}`), true},
 		{"untyped app", properties(`"app":{},"session":{"type":"string"}`), true},
