@@ -8,8 +8,6 @@ import ts from "typescript";
 
 const mcpServerPackage = "@modelcontextprotocol/server";
 const schemaPackages = new Set(["zod", mcpServerPackage, "@modelcontextprotocol/core"]);
-const deriveHostPackages = new Set(["typescript/sync", "typescript/ast", "typescript/package.json"]);
-const deriveReadOnlyFs = new Set(["existsSync", "readFileSync", "realpathSync", "statSync", "lstatSync", "readdirSync"]);
 const capabilities = { fs: "filesystem", "fs/promises": "filesystem", net: "network", http: "network", https: "network", http2: "network", dns: "network", "dns/promises": "network", tls: "network", dgram: "network", child_process: "child processes", cluster: "child processes", worker_threads: "child processes", timers: "timers", "timers/promises": "timers", os: "host information" };
 const provided = {
   async_hooks: ["AsyncLocalStorage"],
@@ -22,8 +20,8 @@ const extensions = [".ts", ".tsx", ".mts", ".js", ".mjs", ".cjs", ".json", "/ind
 
 export class MissingPackage extends Error {}
 
-export function createSandbox(root, vendor, clients, { signatures, freshClients = false, deriveMode = false } = {}) {
-  vendor = vendor && existsSync(vendor) ? realpath(vendor) : "";
+export function createSandbox(root, vendor, clients, { signatures, freshClients = false } = {}) {
+  vendor = realpath(vendor);
   const context = vm.createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false } });
   for (const name of ["URL", "URLSearchParams", "Headers", "Request", "Response", "ReadableStream", "TextEncoder", "TextDecoder", "AbortController", "AbortSignal", "Event", "EventTarget", "TransformStream"]) context[name] = globalThis[name];
   let factoryError, fallbackError;
@@ -61,7 +59,7 @@ export function createSandbox(root, vendor, clients, { signatures, freshClients 
     return [stub, JSON.parse, () => ({ exports: {} }), wrapHandler, wrapCallSites];
   }`, context, { filename: "holon:stub" })(root, process.versions.node, line => { process.stderr.write(`${line}\n`); }, onFactoryError, onHandlerError);
   if (signatures !== undefined) {
-    context[Symbol.for("holon.signatures")] = parse(typeof signatures === "string" ? signatures : JSON.stringify(signatures));
+    context[Symbol.for("holon.signatures")] = parse(signatures);
   }
   const wrapCjs = loaded => typeof loaded?.createMcpHandler === "function" ? { ...loaded, createMcpHandler: wrapHandler(loaded.createMcpHandler) } : loaded;
   const modules = new Map(), commonjs = new Map(), builtins = new Map(), maps = new Map(), wrappers = new Map();
@@ -107,11 +105,11 @@ export function createSandbox(root, vendor, clients, { signatures, freshClients 
     if (resolved.missing) fail(resolved.missing);
     if (!resolved.name) return resolved;
     const { name, subpath, referrer: from } = resolved;
-    const found = resolvePackage(from, name, subpath, conditions, vendor && schemaPackages.has(name) ? [vendor] : []);
+    const found = resolvePackage(from, name, subpath, conditions, schemaPackages.has(name) ? [vendor] : []);
     if (!found) throw new MissingPackage(`Cannot find package ${name} imported from ${from}; install the application's dependencies or commit holon-contract.json`, { cause: name });
     if (!inNodeModules(found.file)) boundaries.add(found.pkg);
-    if (vendor && !from.startsWith(vendor + sep) && found.dir === vendor) vendored.add(name);
-    else if (track && name === mcpServerPackage && !inNodeModules(from) && !(vendor && from.startsWith(vendor + sep))) {
+    if (!from.startsWith(vendor + sep) && found.dir === vendor) vendored.add(name);
+    else if (track && name === mcpServerPackage && !inNodeModules(from) && !from.startsWith(vendor + sep)) {
       const problem = undeclaredIn(from, name, boundaries);
       if (problem) undeclared.add(problem);
     }
@@ -147,16 +145,6 @@ export function createSandbox(root, vendor, clients, { signatures, freshClients 
       let overrides;
       if (name === "util") overrides = { getCallSites };
       else if (name === "path" || name === "path/posix") overrides = { resolve: (...parts) => resolve(root, ...parts) };
-      else if (deriveMode && name === "fs") overrides = Object.fromEntries([...deriveReadOnlyFs].filter(k => k in real).map(k => [k, real[k]]));
-      else if (deriveMode && name === "module") {
-        overrides = {
-          createRequire: from => {
-            const req = module.createRequire(typeof from === "string" && from.startsWith("file:") ? fileURLToPath(from) : String(from));
-            const guard = spec => (deriveHostPackages.has(spec) ? spec : fail(`module ${spec} is unavailable during signature derivation`));
-            return Object.assign(spec => req(guard(spec)), { resolve: spec => req.resolve(guard(spec)) });
-          },
-        };
-      }
       const keys = new Set([...Object.keys(real).filter(n => n !== "default"), ...Object.keys(overrides ?? {})]);
       return Object.fromEntries([...keys].map(n => [n, overrides && Object.hasOwn(overrides, n) ? overrides[n] : provided[name]?.includes(n) ? real[n] : stub(`node:${name} ${n}`, capability)]));
     });
@@ -176,10 +164,6 @@ export function createSandbox(root, vendor, clients, { signatures, freshClients 
     const url = pathToFileURL(file).href;
     const fn = vm.compileFunction(source(file, url, ts.ModuleKind.CommonJS), ["exports", "require", "module", "__filename", "__dirname"], { parsingContext: context, filename: url });
     fn.call(record.exports, record.exports, specifier => {
-      if (deriveMode && deriveHostPackages.has(specifier)) {
-        resolveSpecifier(specifier, file, ["require", "node"], false);
-        return module.createRequire(file)(specifier);
-      }
       const target = resolveSpecifier(specifier, file, ["require", "node"]);
       if (target.builtin) return stubs(target.builtin);
       if (formatOf(target.file) === "module") throw new Error(`require() of the ES module ${target.file} is unsupported in contract evaluation`);
@@ -194,17 +178,6 @@ export function createSandbox(root, vendor, clients, { signatures, freshClients 
       return specifier === "holon:mcp-server"
         ? load(wrappers.get(referencing.identifier))
         : memo(modules, specifier, () => synthetic(specifier, { wrap: wrapHandler }));
-    }
-    if (deriveMode && deriveHostPackages.has(specifier)) {
-      const target = resolveSpecifier(specifier, fileURLToPath(referencing.identifier), ["import", "node"], false);
-      const id = `${pathToFileURL(target.file).href}#derive-host`;
-      if (!modules.has(id)) {
-        const loaded = formatOf(target.file) === "json"
-          ? parse(readFileSync(target.file, "utf8"))
-          : await import(pathToFileURL(target.file).href);
-        modules.set(id, synthetic(id, loaded));
-      }
-      return modules.get(id);
     }
     const target = resolveSpecifier(specifier, fileURLToPath(referencing.identifier), ["import", "node"]);
     if (target.builtin) return memo(modules, `node:${target.builtin}`, () => synthetic(`node:${target.builtin}`, stubs(target.builtin)));
@@ -430,7 +403,7 @@ function mapTarget(exports, subpath, conditions) {
   if (best) return conditional(exports[best[0]], subpath.slice(best[1], subpath.length - best[2]), conditions);
 }
 
-export function conditional(value, match, conditions) {
+function conditional(value, match, conditions) {
   if (typeof value === "string") return value.replaceAll("*", match);
   if (!value || typeof value !== "object") return;
   const list = Array.isArray(value) ? value : Object.entries(value).filter(([k]) => k === "default" || conditions.includes(k)).map(([, v]) => v);

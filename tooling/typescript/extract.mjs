@@ -1,11 +1,26 @@
-// Contract extraction orchestrator: runs static `holon-sh/signatures` derivation inside a
-// locked-down VM sandbox under Node `--permission`, then runs `runner.mjs` without child processes.
+// Contract extraction orchestrator: runs the application's own `holon-sh/signatures` with Node, as `holon check`
+// runs its compiler, then evaluates the server in `runner.mjs` under Node `--permission`.
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveHolonSignatures } from "./derive.mjs";
+
+// Runs in the application's directory, from which Node resolves its packages.
+const derive = `
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
+const entry = process.argv[1];
+try {
+  const { derive, deriveAll } = await import("holon-sh/signatures");
+  const bundle = existsSync("tsconfig.json") ? await deriveAll(process.cwd()) : { version: 1, files: { [entry]: await derive(resolve(entry)) } };
+  process.stdout.write(JSON.stringify(bundle));
+} catch (error) {
+  if (error.code !== "ERR_PACKAGE_PATH_NOT_EXPORTED" && !error.message.startsWith("Cannot find package 'holon-sh'")) {
+    const missing = error.name === "MissingTypeScript";
+    process.stderr.write(entry + ": " + error.message + "\\n" + (missing ? "typescript\\n" : ""));
+    process.exitCode = missing ? 3 : 2;
+  }
+}`;
 
 const inside = (p, base) => {
   const rel = relative(base, p);
@@ -64,16 +79,6 @@ function collectReadRoots(toolingDir, root) {
   return [...roots].filter(existsSync);
 }
 
-function tsSyncProbePaths(root) {
-  for (let d = resolve(root); ; d = dirname(d)) {
-    const p = join(d, "node_modules", "typescript", "dist", "api", "options.js");
-    if (existsSync(p)) {
-      return [...new Set([p, realpathSync(p)])].map(c => c.replace(/\w/g, ch => (ch === ch.toUpperCase() ? ch.toLowerCase() : ch.toUpperCase())));
-    }
-    if (d === dirname(d)) return [];
-  }
-}
-
 function stageMissingClients(root, clients) {
   const createdFiles = [], createdDirs = [];
   const ensureDir = dir => {
@@ -116,49 +121,25 @@ const readRoots = givenRoots.length ? [...givenRoots, toolingDir, root] : collec
 const resolvedClientsFile = clientsFile && realpathSync(resolve(clientsFile));
 if (resolvedClientsFile) readRoots.push(dirname(resolvedClientsFile));
 
-async function main() {
-  let bundle = null, sigDir, cleanupStaged = () => {};
-  try {
-    const runnerFlags = [];
-    if (resolveHolonSignatures(root)) {
-      cleanupStaged = stageMissingClients(root, parsedClients);
-      sigDir = realpathSync(mkdtempSync(join(tmpdir(), "holon-sig-")));
-      const sigFile = join(sigDir, "signatures.json");
-      const deriveReadRoots = [...outermostRoots([...readRoots, sigDir].filter(existsSync)), ...tsSyncProbePaths(root)];
-      const deriveEnv = { TZ: "UTC", HOME: sigDir, USERPROFILE: sigDir, TMPDIR: sigDir, TEMP: sigDir, TMP: sigDir };
-      for (const key of ["PATH", "SYSTEMROOT"]) if (process.env[key]) deriveEnv[key] = process.env[key];
-      const derived = spawnSync(process.execPath, [
-        perm, "--disallow-code-generation-from-strings", "--allow-child-process", "--experimental-vm-modules", "--no-warnings",
-        ...deriveReadRoots.map(r => `--allow-fs-read=${r}`), `--allow-fs-write=${sigDir}`,
-        join(toolingDir, "derive.mjs"), root, entry, "{}", sigFile,
-      ], { encoding: "utf8", env: deriveEnv, maxBuffer: 64 * 1024 * 1024 });
-      cleanupStaged();
-      cleanupStaged = () => {};
-      if (derived.stderr) process.stderr.write(derived.stderr);
-      if (derived.status !== 0) return derived.status ?? 2;
-      if (existsSync(sigFile)) {
-        bundle = JSON.parse(readFileSync(sigFile, "utf8"));
-        readRoots.push(sigDir);
-        runnerFlags.push(`--signatures=${sigFile}`);
-      }
-    }
-    if (freshClients) runnerFlags.push("--fresh-clients");
-    if (resolvedClientsFile) runnerFlags.push(`--clients-file=${resolvedClientsFile}`);
-    const res = spawnSync(process.execPath, [
-      perm, "--disallow-code-generation-from-strings",
-      ...outermostRoots(readRoots.filter(existsSync)).map(r => `--allow-fs-read=${r}`),
-      "--experimental-vm-modules", "--no-warnings",
-      join(toolingDir, "runner.mjs"), ...runnerFlags, root, entry, extensions, resolvedClientsFile ? "{}" : clientsArg, ...methods,
-    ], { encoding: "utf8", env: { TZ: "UTC" }, maxBuffer: 64 * 1024 * 1024 });
-    if (res.stderr) process.stderr.write(res.stderr);
-    if (res.status !== 0) return res.status ?? 2;
-    const output = bundle !== null ? JSON.stringify({ ...JSON.parse(res.stdout), signatures: bundle }) : res.stdout;
-    await new Promise(done => process.stdout.write(output, done));
-    return 0;
-  } finally {
-    cleanupStaged();
-    if (sigDir) rmSync(sigDir, { recursive: true, force: true });
-  }
+const node = (args, options) => {
+  const run = spawnSync(process.execPath, args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, ...options });
+  if (run.stderr) process.stderr.write(run.stderr);
+  if (run.status === 0) return run.stdout;
+  process.exitCode = run.status ?? 2;
+};
+const removeStaged = stageMissingClients(root, parsedClients);
+let signatures;
+try {
+  signatures = node(["--input-type=module", "--no-warnings", "-e", derive, entry], { cwd: root });
+} finally {
+  removeStaged();
 }
-
-process.exitCode = await main();
+const output = signatures === undefined ? undefined : node([
+  perm, "--disallow-code-generation-from-strings",
+  ...outermostRoots(readRoots.filter(existsSync)).map(r => `--allow-fs-read=${r}`),
+  "--experimental-vm-modules", "--no-warnings",
+  join(toolingDir, "runner.mjs"), ...(signatures ? ["--signatures"] : []), ...(freshClients ? ["--fresh-clients"] : []),
+  ...(resolvedClientsFile ? [`--clients-file=${resolvedClientsFile}`] : []),
+  root, entry, extensions, resolvedClientsFile ? "{}" : clientsArg, ...methods,
+], { env: { TZ: "UTC" }, input: signatures });
+if (output !== undefined) process.stdout.write(signatures ? JSON.stringify({ ...JSON.parse(output), signatures: JSON.parse(signatures) }) : output);

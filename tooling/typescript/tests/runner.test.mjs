@@ -1,6 +1,6 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, mkdirSync, readdirSync, writeFileSync, readFileSync, rmSync, realpathSync, symlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -131,12 +131,8 @@ test("factory errors inside createMcpHandler surface a non-empty diagnostic inst
   assert.ok(extract(app, "blank.ts").diagnostic, "blank factory throw must not report empty list error");
 });
 
-const extractInstalled = (app, clients, { flags = [], env = process.env } = {}) =>
-  spawnSync(process.execPath, [join(tooling, "extract.mjs"), ...flags, app, "server.ts", "{}", JSON.stringify(clients), "tools/list"], { encoding: "utf8", env });
-const isolatedTmpEnv = t => {
-  const tmp = application(t, {});
-  return { tmp, env: { ...process.env, TMPDIR: tmp, TEMP: tmp, TMP: tmp } };
-};
+const extractInstalled = (app, clients, flags = []) =>
+  spawnSync(process.execPath, [join(tooling, "extract.mjs"), ...flags, app, "server.ts", "{}", JSON.stringify(clients), "tools/list"], { encoding: "utf8" });
 const signingPackage = signatures => ({
   "package.json": '{"type":"module","dependencies":{"holon-sh":"^0.0.1"}}',
   "tsconfig.json": "{}",
@@ -144,22 +140,15 @@ const signingPackage = signatures => ({
   "node_modules/holon-sh/signatures.mjs": signatures,
 });
 
-test("signatures derive without other files, writes or child processes, and reach the server at its source line", t => {
-  const outside = join(application(t, { "secret.txt": "secret" }), "secret.txt");
+test("signatures derive with the app's TypeScript and reach the server at its source line", t => {
   const app = application(t, {
-    ...signingPackage(`import { spawnSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+    ...signingPackage(`import { join } from "node:path";
 import { API } from "typescript/sync";
-const allowed = act => { try { act(); return true; } catch { return false; } };
 export function deriveAll(root) {
   const api = new API({ cwd: root }), config = join(root, "tsconfig.json");
   try {
     const { program } = api.createSnapshot({ openProjects: [config] }).getConfiguredProject(config);
-    return { version: 1, files: { "server.ts": { greet: {
-      clients: program.getSourceFile(join(root, "generated/holon-sh/index.d.mts")).text,
-      allowed: [() => readFileSync(${JSON.stringify(outside)}), () => writeFileSync(join(root, "written.txt"), ""), () => spawnSync("true")].map(allowed),
-    } } } };
+    return { version: 1, files: { "server.ts": { greet: program.getSourceFile(join(root, "generated/holon-sh/index.d.mts")).text } } };
   } finally {
     api.close();
   }
@@ -180,22 +169,18 @@ export function newApp() {
   for (const [name, source] of [["typescript", "typescript-7"], ["@typescript", "@typescript"]]) {
     symlinkSync(realpathSync(fileURLToPath(new URL(`../node_modules/${source}`, import.meta.url))), join(app, "node_modules", name));
   }
-  const { tmp, env } = isolatedTmpEnv(t);
-  const { status, stdout, stderr } = extractInstalled(app, { "generated/holon-sh/index.d.mts": "export {};" }, { env });
+  const { status, stdout, stderr } = extractInstalled(app, { "generated/holon-sh/index.d.mts": "export {};" });
   assert.equal(status, 0, stderr);
-  const { lists, signatures } = JSON.parse(stdout), greet = { clients: "export {};", allowed: [false, false, false] };
+  const { lists, signatures } = JSON.parse(stdout), greet = "export {};";
   assert.deepEqual(JSON.parse(lists["tools/list"].pages[0].tools[0].description), [6, greet]);
   assert.deepEqual(signatures, { version: 1, files: { "server.ts": { greet } } });
   assert.ok(!existsSync(join(app, "generated")));
-  assert.deepEqual(readdirSync(tmp), []);
 });
 
 test("signatures that need TypeScript name it as the missing package", t => {
   const app = application(t, { ...signingPackage('export function deriveAll() { throw Object.assign(new Error("install typescript"), { name: "MissingTypeScript" }); }'), "server.ts": "export default {};" });
-  const { tmp, env } = isolatedTmpEnv(t);
-  const { status, stderr } = extractInstalled(app, {}, { env });
+  const { status, stderr } = extractInstalled(app, {});
   assert.deepEqual([status, stderr.trimEnd().split("\n").at(-1)], [3, "typescript"]);
-  assert.deepEqual(readdirSync(tmp), []);
 });
 
 test("fresh clients replace the ones on disk", t => {
@@ -204,7 +189,7 @@ test("fresh clients replace the ones on disk", t => {
     "generated/holon-sh/index.mjs": 'export const label = "disk";',
     "server.ts": mcpServer("orders", 'import { label } from "#holon-sh";', "server.registerTool(label, {}, () => ({ content: [] }));"),
   });
-  const { status, stdout, stderr } = extractInstalled(app, { "generated/holon-sh/index.mjs": 'export const label = "fresh";' }, { flags: ["--fresh-clients"] });
+  const { status, stdout, stderr } = extractInstalled(app, { "generated/holon-sh/index.mjs": 'export const label = "fresh";' }, ["--fresh-clients"]);
   assert.equal(status, 0, stderr);
   assert.equal(JSON.parse(stdout).lists["tools/list"].pages[0].tools[0].name, "fresh");
 });
