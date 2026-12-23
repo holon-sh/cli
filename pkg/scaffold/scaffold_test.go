@@ -132,7 +132,7 @@ func TestWriteScaffoldsGoDockerfileAndDockerignore(t *testing.T) {
 				`LABEL io.modelcontextprotocol.server.name="io.github.acme/src"`,
 				"COPY . .",
 				"RUN npm run build",
-				"COPY --from=page /src/dist/mcp ./dist/mcp",
+				"COPY --from=page /src/dist/mcp /app/dist/mcp",
 				"COPY --from=page /src/dist/web /app/dist/web",
 				"go build -trimpath -o /out/server .",
 				"COPY --from=build /out/server /app/server",

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -472,11 +473,20 @@ func TestCheckValidatesManifest(t *testing.T) {
 
 func TestInitGoScaffoldsDockerfileAndImageInstructions(t *testing.T) {
 	bin := t.TempDir()
+	goTool, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	repository, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for name, script := range map[string]string{
 		"go": `#!/bin/sh
-if [ "$1" = "get" ]; then
-  printf '\nrequire github.com/holon-sh/sdk-go v0.0.1\n' >> go.mod
-fi
+case "$1" in
+get) sed 's|^module .*|module orders|' "` + repository + `/go.mod" > go.mod && cp "` + repository + `/go.sum" . ;;
+build) exec "` + goTool + `" "$@" ;;
+esac
 `,
 		"npm": `#!/bin/sh
 if [ "$1" = "install" ]; then
