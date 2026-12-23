@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -1079,8 +1080,10 @@ func (u *imageUpload) destination(ctx context.Context, app, rejected string) (*r
 			err = u.manager.Call(ctx, u.host, protocol.ToolUploadGrant, protocol.UploadRequest{Apps: u.apps}, &grant)
 		}
 		if err == nil {
+			registry, parseErr := url.Parse("//" + grant.Registry)
 			switch {
-			case !protocol.ValidRegistryHost(grant.Registry):
+			case parseErr != nil || registry.Host != grant.Registry || registry.Hostname() == "" ||
+				len(grant.Registry) > 253 || strings.TrimSpace(grant.Registry) != grant.Registry:
 				err = errors.New("upload grant has an invalid registry")
 			case grant.Grant != "" && !validToken(grant.Grant):
 				err = errors.New("upload grant is invalid")
