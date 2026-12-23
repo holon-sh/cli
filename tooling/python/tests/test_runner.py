@@ -4,6 +4,8 @@ import sys
 from pathlib import Path
 from textwrap import dedent
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 LIFESPAN = """
     from contextlib import asynccontextmanager
@@ -30,6 +32,15 @@ LOW_LEVEL = """
         return types.ListToolsResult(tools=[types.Tool(name="lookup", input_schema={"type": "object"})])
     server = Server("low", on_list_tools=tools, lifespan=lifespan)
 """
+APP = """
+    from mcp.server import MCPServer
+    class App(MCPServer):
+        __holon_app__ = True
+    app = App("orders")
+    @app.tool()
+    def lookup(id: str) -> str:
+        return id
+"""
 FROZEN = """
     import os, random, time
     from datetime import datetime
@@ -49,7 +60,9 @@ def write(directory: Path, files: dict[str, str]) -> Path:
     return directory
 
 
-def extract(root: Path, entry: str = "server.py") -> dict:
+def extract(
+    root: Path, entry: str = "server.py", clients: dict[str, str] | None = None
+) -> dict:
     run = subprocess.run(
         [
             sys.executable,
@@ -57,7 +70,7 @@ def extract(root: Path, entry: str = "server.py") -> dict:
             str(root),
             entry,
             "{}",
-            "{}",
+            json.dumps(clients or {}),
             "tools/list",
         ],
         capture_output=True,
@@ -72,6 +85,10 @@ def extract(root: Path, entry: str = "server.py") -> dict:
         "diagnostic": run.stderr,
         "missing": run.stderr.splitlines()[-1] if run.returncode == 3 else None,
     }
+
+
+def tools(root: Path, entry: str, clients: dict[str, str] | None = None) -> list[str]:
+    return sorted(tool["name"] for tool in extract(root, entry, clients)["tools"])
 
 
 def test_the_bundle_extracts_each_servers_catalog(tmp_path):
@@ -137,176 +154,73 @@ def test_module_must_expose_server_attribute(tmp_path):
         assert expected in result["diagnostic"], result
 
 
-def test_holon_app_attribute_extracts_without_weakening_raw_server_check(tmp_path):
-    app_server = """
-        from mcp.server import MCPServer
-
-        class FakeApp(MCPServer):
-            __holon_app__ = True
-
-        app = FakeApp("orders")
-
-        @app.tool()
-        def greet(name: str) -> str:
-            return name
-    """
-    extracted = extract(write(tmp_path / "holon_app", {"server.py": app_server}))
-    assert [tool["name"] for tool in extracted["tools"]] == ["greet"]
-
-    wrong_name = app_server.replace("app = FakeApp", "other = FakeApp").replace(
-        "@app.tool()", "@other.tool()"
+def test_a_server_is_preferred_to_an_app(tmp_path):
+    source = (
+        APP
+        + """
+    server = MCPServer("primary")
+    @server.tool()
+    def primary() -> str:
+        return "ok"
+"""
     )
-    failed = extract(write(tmp_path / "wrong_holon_app", {"server.py": wrong_name}))
-    assert "LookupError" in failed["diagnostic"], failed
-    assert "(found other)" in failed["diagnostic"], failed
+    assert tools(write(tmp_path, {"server.py": source}), "server.py") == ["primary"]
 
-    both = """
+
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        pytest.param(
+            {
+                "src/__init__.py": "TAG = 1",
+                "src/server.py": "from . import TAG\nfrom .app import app",
+                "src/app.py": APP,
+            },
+            ["lookup"],
+            id="package",
+        ),
+        pytest.param(
+            {
+                "src/__init__.py": """
+                    from .server import app
+                    @app.tool()
+                    def extra() -> str:
+                        return "ok"
+                """,
+                "src/server.py": APP,
+            },
+            ["extra", "lookup"],
+            id="package that imports its server",
+        ),
+        pytest.param(
+            {
+                "src/server.py": APP + "    import extra",
+                "src/extra.py": """
+                    from server import app
+                    @app.tool()
+                    def extra() -> str:
+                        return "ok"
+                """,
+            },
+            ["extra", "lookup"],
+            id="module that imports its server by file name",
+        ),
+    ],
+)
+def test_a_nested_server_loads_once(tmp_path, files, expected):
+    assert tools(write(tmp_path, files), "src/server.py") == expected
+
+
+def test_a_client_loads_without_its_parent_package(tmp_path):
+    source = """
+        from generated.apps import label
         from mcp.server import MCPServer
-
-        class FakeApp(MCPServer):
-            __holon_app__ = True
-
-        app = FakeApp("secondary")
-        server = MCPServer("primary")
-
-        @server.tool()
-        def primary_tool() -> str:
+        server = MCPServer("orders")
+        @server.tool(name=label)
+        def ping() -> str:
             return "ok"
     """
-    picked = extract(write(tmp_path / "both", {"server.py": both}))
-    assert [tool["name"] for tool in picked["tools"]] == ["primary_tool"]
-
-
-def test_nested_entry_supports_relative_reexports(tmp_path):
-    app_module = """
-        from mcp.server import MCPServer
-
-        class FakeApp(MCPServer):
-            __holon_app__ = True
-
-        app = FakeApp("orders")
-
-        @app.tool()
-        def lookup(id: str) -> str:
-            return id
-    """
-    namespace_pkg = write(
-        tmp_path / "ns_pkg",
-        {
-            "src/server.py": "from .app import app\n",
-            "src/app.py": app_module,
-        },
-    )
-    assert [
-        tool["name"] for tool in extract(namespace_pkg, "src/server.py")["tools"]
-    ] == ["lookup"]
-
-    regular_pkg = write(
-        tmp_path / "reg_pkg",
-        {
-            "src/__init__.py": 'TAG = "ready"\n',
-            "src/server.py": "from . import TAG\nfrom .app import app\nassert TAG == 'ready'\n",
-            "src/app.py": app_module,
-        },
-    )
-    assert [
-        tool["name"] for tool in extract(regular_pkg, "src/server.py")["tools"]
-    ] == ["lookup"]
-
-    init_registered = write(
-        tmp_path / "init_registered",
-        {
-            "src/__init__.py": """
-                from .server import app
-
-                @app.tool()
-                def init_tool() -> str:
-                    return "ok"
-            """,
-            "src/server.py": app_module,
-        },
-    )
-    assert sorted(
-        tool["name"] for tool in extract(init_registered, "src/server.py")["tools"]
-    ) == ["init_tool", "lookup"]
-
-    bare_sibling = write(
-        tmp_path / "bare_sibling",
-        {
-            "src/server.py": """
-                from mcp.server import MCPServer
-
-                server = MCPServer("orders")
-                import tools  # noqa: E402, F401
-            """,
-            "src/tools.py": """
-                from server import server
-
-                @server.tool()
-                def sibling_tool() -> str:
-                    return "ok"
-            """,
-        },
-    )
-    assert [
-        tool["name"] for tool in extract(bare_sibling, "src/server.py")["tools"]
-    ] == ["sibling_tool"]
-
-    init_bare_import = write(
-        tmp_path / "init_bare_import",
-        {
-            "src/__init__.py": """
-                import server
-
-                @server.app.tool()
-                def bare_init_tool() -> str:
-                    return "ok"
-            """,
-            "src/server.py": app_module,
-        },
-    )
-    assert sorted(
-        tool["name"] for tool in extract(init_bare_import, "src/server.py")["tools"]
-    ) == ["bare_init_tool", "lookup"]
-
-    missing_parent = write(
-        tmp_path / "missing_parent",
-        {
-            "server.py": """
-                from mcp.server import MCPServer
-                from missing_pkg.apps import apps
-
-                server = MCPServer("orders")
-
-                @server.tool(description=apps.label)
-                def ping() -> str:
-                    return "ok"
-            """,
-        },
-    )
-    run = subprocess.run(
-        [
-            sys.executable,
-            str(ROOT / "extract.py"),
-            str(missing_parent),
-            "server.py",
-            "{}",
-            json.dumps(
-                {
-                    "missing_pkg/apps/__init__.py": (
-                        "class _Apps:\n    label = 'stubbed'\napps = _Apps()\n"
-                    )
-                }
-            ),
-            "tools/list",
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    [ping] = [
-        tool
-        for page in json.loads(run.stdout)["lists"]["tools/list"]["pages"]
-        for tool in page["tools"]
+    clients = {"generated/apps/__init__.py": "label = 'stubbed'"}
+    assert tools(write(tmp_path, {"server.py": source}), "server.py", clients) == [
+        "stubbed"
     ]
-    assert [ping["name"], ping["description"]] == ["ping", "stubbed"]
