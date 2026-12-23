@@ -52,9 +52,10 @@ type Identity struct {
 func (i Identity) String() string { return i.Name + "@" + i.Version }
 
 type Tool struct {
-	Name   string          `json:"name"`
-	Input  json.RawMessage `json:"inputSchema"`
-	Output json.RawMessage `json:"outputSchema,omitempty"`
+	Name        string          `json:"name"`
+	Input       json.RawMessage `json:"inputSchema"`
+	Output      json.RawMessage `json:"outputSchema,omitempty"`
+	Annotations json.RawMessage `json:"annotations,omitempty"`
 }
 
 func byName(a, b Tool) int { return cmp.Compare(a.Name, b.Name) }
