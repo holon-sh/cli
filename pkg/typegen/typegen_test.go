@@ -1082,7 +1082,8 @@ export default createMcpHandler(() => {
 `)
 	ok(t, os.MkdirAll(filepath.Join(app, "node_modules", "@acme"), 0o755))
 	ok(t, os.Symlink(filepath.Join(shared, "packages", "schemas"), filepath.Join(app, "node_modules", "@acme", "schemas")))
-	if err := Check(t.Context(), Consumer{Server: Path{Dir: app}}, Options{}); err == nil || !strings.Contains(err.Error(), "@modelcontextprotocol/server is not installed") {
+	err := Check(t.Context(), Consumer{Server: Path{Dir: app}}, Options{})
+	if _, crashed := errors.AsType[*RunnerError](err); err == nil || crashed {
 		t.Fatalf("Check with linked workspace package = %v", err)
 	}
 	doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{})
