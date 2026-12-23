@@ -177,10 +177,14 @@ export function newApp() {
   assert.ok(!existsSync(join(app, "generated")));
 });
 
-test("signatures that need TypeScript name it as the missing package", t => {
+test("signatures that cannot be derived fail only a server that needs them", t => {
   const app = application(t, { ...signingPackage('export function deriveAll() { throw Object.assign(new Error("install typescript"), { name: "MissingTypeScript" }); }'), "server.ts": "export default {};" });
   const { status, stderr } = extractInstalled(app, {});
   assert.deepEqual([status, stderr.trimEnd().split("\n").at(-1)], [3, "typescript"]);
+  writeFileSync(join(app, "server.ts"), mcpServer("orders", "", "server.registerTool(\"read\", {}, () => ({ content: [] }));"));
+  const plain = extractInstalled(app, {});
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.equal(JSON.parse(plain.stdout).lists["tools/list"].pages[0].tools[0].name, "read");
 });
 
 test("fresh clients replace the ones on disk", t => {
