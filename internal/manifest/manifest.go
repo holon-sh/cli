@@ -4,12 +4,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 
 	"go.yaml.in/yaml/v4"
 
+	"github.com/holon-sh/cli/internal/clientutil"
+	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/scaffold"
 	"github.com/holon-sh/protocol"
 )
@@ -58,8 +61,8 @@ func Parse(data []byte, file string) (Spec, error) {
 	if _, err := CanonicalOrigin(p.Origin); p.Origin != "" && err != nil {
 		errs = append(errs, sourceName+": "+err.Error())
 	}
-	if len(p.Apps) == 0 {
-		errs = append(errs, sourceName+": apps must contain at least one entry")
+	if p.Origin == "" && len(p.Apps) == 0 {
+		errs = append(errs, sourceName+": declare origin or at least one app")
 	}
 	names := map[string]bool{}
 	for i := range p.Apps {
@@ -95,4 +98,72 @@ func Parse(data []byte, file string) (Spec, error) {
 		return Spec{}, errors.New(strings.Join(errs, "\n"))
 	}
 	return p, nil
+}
+
+func DiscoverApps(dir string) ([]App, error) {
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	rootDesc := filepath.Join(absDir, "server.json")
+	if info, err := os.Lstat(rootDesc); err == nil && !info.IsDir() {
+		data, err := clientutil.ReadRegularFile(rootDesc, "server descriptor", mcpregistry.MaxDescriptorBytes)
+		if err != nil {
+			return nil, err
+		}
+		var raw struct {
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(data, &raw); err != nil {
+			return nil, fmt.Errorf("%s: decode server.json: %w", scaffold.Relative(rootDesc), err)
+		}
+		appName := appNameFromDescriptor(raw.Name, absDir)
+		if !protocol.ValidAppName(appName) {
+			return nil, fmt.Errorf("%s: cannot derive a valid app name from %q or directory %q", scaffold.Relative(rootDesc), raw.Name, filepath.Base(absDir))
+		}
+		return []App{{Name: appName, Path: absDir}}, nil
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	entries, err := os.ReadDir(absDir)
+	if err != nil {
+		return nil, err
+	}
+	var apps []App
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") || name == "node_modules" || !entry.IsDir() || !protocol.ValidAppName(name) {
+			continue
+		}
+		sub := filepath.Join(absDir, name)
+		info, err := os.Lstat(filepath.Join(sub, "server.json"))
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		apps = append(apps, App{Name: name, Path: sub})
+	}
+	if len(apps) == 1 && apps[0].Name == "server" && hasProjectManifest(absDir) && !hasProjectManifest(apps[0].Path) {
+		return nil, nil
+	}
+	return apps, nil
+}
+
+func appNameFromDescriptor(descName, dir string) string {
+	if _, tail, hasSlash := strings.Cut(descName, "/"); hasSlash {
+		if protocol.ValidAppName(tail) {
+			return tail
+		}
+	} else if protocol.ValidAppName(descName) {
+		return descName
+	}
+	return scaffold.AppName(dir)
+}
+
+func hasProjectManifest(dir string) bool {
+	for _, name := range []string{"package.json", "pyproject.toml", "go.mod"} {
+		if info, err := os.Lstat(filepath.Join(dir, name)); err == nil && info.Mode().IsRegular() {
+			return true
+		}
+	}
+	return false
 }
