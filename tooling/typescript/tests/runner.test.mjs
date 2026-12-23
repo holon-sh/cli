@@ -140,10 +140,14 @@ test("client-imports detects generated client references in JavaScript and ignor
         "#helper": { require: "./generated/holon-sh/index.cjs", import: "./helper.mjs" },
         "#cjs-ok": { import: "./generated/holon-sh/index.mjs", require: "./helper.cjs" },
         "#typed-split": { types: "./local.d.mts", import: "./generated/holon-sh/index.mjs" },
+        "#cts-split": { types: "./local.d.mts", require: "./helper.cjs", import: "./generated/holon-sh/index.mjs" },
       },
     }),
     "tsconfig.json": JSON.stringify({
       compilerOptions: {
+        module: "NodeNext",
+        moduleResolution: "NodeNext",
+        noEmit: true,
         paths: {
           "@app/*": ["./src/*", "./generated/holon-sh/*"],
         },
@@ -161,6 +165,10 @@ test("client-imports detects generated client references in JavaScript and ignor
     "cjs-ok.cjs": 'const h = require("#cjs-ok");\nmodule.exports = h;\n',
     "typed-value.mts": 'import { apps } from "#typed-split";\nexport const x = apps;\n',
     "typed-only.mts": 'import type { apps } from "#typed-split";\nexport type X = typeof apps;\n',
+    "erased.mts": 'import { apps } from "#typed-split";\nexport type X = typeof apps;\n',
+    "decl.d.mts": 'import { apps } from "#typed-split";\nexport type X = typeof apps;\n',
+    "cts-static.cts": 'import { apps } from "#cts-split";\nexport const x = apps;\n',
+    "cts-dynamic.cts": 'export const load = () => import("#cts-split");\n',
     "path-existing.ts": 'import { existing } from "@app/existing";\nexport const x = existing;\n',
     "path-fallback.ts": 'import { apps } from "@app/index.mjs";\nexport const x = apps;\n',
     "packages/worker/package.json": '{"type":"module","imports":{"#holon-sh":"./generated/holon-sh/index.mjs"}}',
@@ -184,7 +192,14 @@ test("client-imports detects generated client references in JavaScript and ignor
   assert.deepEqual(check("cjs-ok.cjs"), {});
   assert.deepEqual(check("typed-value.mts"), { target: "ts" });
   assert.deepEqual(check("typed-only.mts"), {});
+  assert.deepEqual(check("erased.mts"), {});
+  assert.deepEqual(check("decl.d.mts"), {});
+  assert.deepEqual(check("cts-static.cts"), {});
+  assert.deepEqual(check("cts-dynamic.cts"), { target: "ts" });
   assert.deepEqual(check("path-existing.ts"), {});
   assert.deepEqual(check("path-fallback.ts"), { target: "ts" });
   assert.deepEqual(check("packages/worker/index.js"), {});
+  writeFileSync(join(app, "tsconfig.json"), JSON.stringify({ compilerOptions: { module: "NodeNext", moduleResolution: "NodeNext", verbatimModuleSyntax: true, noEmit: true } }));
+  assert.deepEqual(check("erased.mts"), { target: "ts" });
+  assert.deepEqual(check("decl.d.mts"), {});
 });

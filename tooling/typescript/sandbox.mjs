@@ -211,8 +211,22 @@ export function checkImports(root, entry) {
   };
 }
 
+const nodeModuleKinds = new Set([ts.ModuleKind.Node16, ts.ModuleKind.Node18, ts.ModuleKind.Node20, ts.ModuleKind.NodeNext]);
+
+function moduleMode(file, options) {
+  if (/\.cts$/i.test(file)) return { staticMode: "require", emitModule: ts.ModuleKind.NodeNext };
+  if (/\.mts$/i.test(file)) return { staticMode: "import", emitModule: ts.ModuleKind.ESNext };
+  if (options.module === ts.ModuleKind.CommonJS) return { staticMode: "require", emitModule: ts.ModuleKind.CommonJS };
+  if (!options.module || nodeModuleKinds.has(options.module)) {
+    return formatOf(file) === "module"
+      ? { staticMode: "import", emitModule: ts.ModuleKind.ESNext }
+      : { staticMode: "require", emitModule: ts.ModuleKind.NodeNext };
+  }
+  return { staticMode: "import", emitModule: options.module };
+}
+
 export function checkClientImports(root, files, targets) {
-  const realRoot = realpath(root), paths = tsconfigPaths(root);
+  const realRoot = realpath(root), options = tsconfigOptions(root), paths = tsconfigPaths(root, options);
   const toPath = specifier => {
     if (!specifier.startsWith("file:")) return specifier;
     try { return fileURLToPath(specifier); } catch { return ""; }
@@ -223,39 +237,30 @@ export function checkClientImports(root, files, targets) {
     return resolved === dir || resolved.startsWith(dir + sep);
   };
   const matchPath = targetPath => targets.find(({ dir }) => inside(targetPath, dir))?.target;
-  for (const file of files) {
-    let text;
-    try { text = readFileSync(file, "utf8"); } catch { continue; }
-    const typed = /\.[mc]?tsx?$/i.test(file);
-    for (const { specifier, conditions, typeOnly } of collectSpecifiers(file, text, true)) {
+  const checkSpecifiers = (file, specifiers, withTypes) => {
+    for (const { specifier, conditions } of specifiers) {
       if (/^(\.{1,2}(\/|$)|\/)/.test(specifier) || specifier.startsWith("file:")) {
         const matched = matchPath(specifier.startsWith("file:") ? toPath(specifier) : resolve(dirname(file), specifier));
-        if (matched) return { target: matched };
+        if (matched) return matched;
         continue;
       }
       if (specifier.startsWith("#")) {
         const scope = packageScope(file);
-        const withTypes = conditions.includes("types") ? conditions : ["types", ...conditions];
-        const conditionSets = typeOnly ? [withTypes] : typed ? [withTypes, conditions] : [conditions];
-        let anyMapped = false;
+        const active = withTypes && !conditions.includes("types") ? ["types", ...conditions] : conditions;
+        let mapped;
         if (scope) {
-          let imports;
-          try { imports = manifestOf(scope).imports ?? {}; } catch {}
-          if (imports) {
-            for (const active of conditionSets) {
-              const mapped = mapTarget(imports, specifier, active);
-              if (!mapped) continue;
-              anyMapped = true;
-              if (/^(\.{1,2}(\/|$)|\/)/.test(mapped) || mapped.startsWith("file:")) {
-                const matched = matchPath(mapped.startsWith("file:") ? toPath(mapped) : resolve(scope, mapped));
-                if (matched) return { target: matched };
-              }
-            }
-          }
+          try { mapped = mapTarget(manifestOf(scope).imports ?? {}, specifier, active); } catch {}
         }
-        if (!anyMapped && (!scope || realpath(scope) === realRoot)) {
+        if (mapped) {
+          if (/^(\.{1,2}(\/|$)|\/)/.test(mapped) || mapped.startsWith("file:")) {
+            const matched = matchPath(mapped.startsWith("file:") ? toPath(mapped) : resolve(scope, mapped));
+            if (matched) return matched;
+          }
+          continue;
+        }
+        if (!scope || realpath(scope) === realRoot) {
           const direct = targets.find(({ pkg }) => specifier === pkg || specifier.startsWith(pkg + "/"));
-          if (direct) return { target: direct.target };
+          if (direct) return direct.target;
         }
         continue;
       }
@@ -263,15 +268,46 @@ export function checkClientImports(root, files, targets) {
       if (!mappedPaths.some(candidate)) {
         for (const mapped of mappedPaths) {
           const matched = matchPath(mapped);
-          if (matched) return { target: matched };
+          if (matched) return matched;
         }
       }
     }
+  };
+  for (const file of files) {
+    let text;
+    try { text = readFileSync(file, "utf8"); } catch { continue; }
+    const isTS = /\.[mc]?tsx?$/i.test(file), isDecl = /\.d\.[mc]?ts$/i.test(file);
+    if (!isTS) {
+      const matched = checkSpecifiers(file, collectSpecifiers(file, text, false), false);
+      if (matched) return { target: matched };
+      continue;
+    }
+    const { staticMode, emitModule } = moduleMode(file, options);
+    const typeMatch = checkSpecifiers(file, collectSpecifiers(file, text, true, staticMode), true);
+    if (typeMatch) return { target: typeMatch };
+    if (isDecl) continue;
+    const { outputText } = ts.transpileModule(text, {
+      fileName: file,
+      compilerOptions: {
+        ...options,
+        module: emitModule,
+        target: options.target ?? ts.ScriptTarget.ES2023,
+        jsx: options.jsx ?? ts.JsxEmit.ReactJSX,
+        noEmit: false,
+        declaration: false,
+        emitDeclarationOnly: false,
+        sourceMap: false,
+        inlineSourceMap: false,
+      },
+    });
+    const emittedName = file.replace(/\.([mc]?)ts(x?)$/i, ".$1js$2");
+    const runtimeMatch = checkSpecifiers(file, collectSpecifiers(emittedName, outputText, false), false);
+    if (runtimeMatch) return { target: runtimeMatch };
   }
   return {};
 }
 
-function collectSpecifiers(file, text, includeTypes = false) {
+function collectSpecifiers(file, text, includeTypes = false, staticMode = "import") {
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false);
   const top = Object.create(null), found = [];
   for (const stmt of source.statements) {
@@ -291,20 +327,20 @@ function collectSpecifiers(file, text, includeTypes = false) {
     if (ts.isImportDeclaration(node) && ts.isStringLiteralLike(node.moduleSpecifier)) {
       const clause = node.importClause;
       const typeOnly = Boolean(clause && (clause.isTypeOnly || (!clause.name && typeOnlyBindings(clause.namedBindings))));
-      if (includeTypes || !typeOnly) found.push({ specifier: node.moduleSpecifier.text, conditions: ["import", "node"], typeOnly });
+      if (includeTypes || !typeOnly) found.push({ specifier: node.moduleSpecifier.text, conditions: [staticMode, "node"] });
     } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier)) {
       const typeOnly = Boolean(node.isTypeOnly || typeOnlyBindings(node.exportClause));
-      if (includeTypes || !typeOnly) found.push({ specifier: node.moduleSpecifier.text, conditions: ["import", "node"], typeOnly });
+      if (includeTypes || !typeOnly) found.push({ specifier: node.moduleSpecifier.text, conditions: [staticMode, "node"] });
     } else if (includeTypes && ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference) && ts.isStringLiteralLike(node.moduleReference.expression)) {
-      found.push({ specifier: node.moduleReference.expression.text, conditions: ["require", "node"], typeOnly: Boolean(node.isTypeOnly) });
+      found.push({ specifier: node.moduleReference.expression.text, conditions: ["require", "node"] });
     } else if (includeTypes && ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) && ts.isStringLiteralLike(node.argument.literal)) {
-      found.push({ specifier: node.argument.literal.text, conditions: ["import", "types", "node"], typeOnly: true });
+      found.push({ specifier: node.argument.literal.text, conditions: [staticMode, "types", "node"] });
     } else if (ts.isCallExpression(node) && node.arguments.length >= 1) {
       const arg = node.arguments[0];
       const specifier = ts.isStringLiteralLike(arg) ? arg.text : ts.isIdentifier(arg) ? consts[arg.text] : undefined;
       if (specifier) {
-        if (node.expression.kind === ts.SyntaxKind.ImportKeyword) found.push({ specifier, conditions: ["import", "node"], typeOnly: false });
-        else if (ts.isIdentifier(node.expression) && node.expression.text === "require") found.push({ specifier, conditions: ["require", "node"], typeOnly: false });
+        if (node.expression.kind === ts.SyntaxKind.ImportKeyword) found.push({ specifier, conditions: ["import", "node"] });
+        else if (ts.isIdentifier(node.expression) && node.expression.text === "require") found.push({ specifier, conditions: ["require", "node"] });
       }
     }
     ts.forEachChild(node, child => visit(child, consts));
@@ -433,12 +469,16 @@ function conditional(value, match, conditions) {
   }
 }
 
-function tsconfigPaths(root) {
+function tsconfigOptions(root) {
   const file = ts.findConfigFile(root, hasFile);
-  if (!file) return () => [];
+  if (!file) return {};
   const { config } = ts.readConfigFile(file, ts.sys.readFile);
-  const { options } = ts.parseJsonConfigFileContent(config ?? {}, { ...ts.sys, fileExists: hasFile, readDirectory: () => [] }, dirname(file));
+  return ts.parseJsonConfigFileContent(config ?? {}, { ...ts.sys, fileExists: hasFile, readDirectory: () => [] }, dirname(file)).options ?? {};
+}
+
+function tsconfigPaths(root, options = tsconfigOptions(root)) {
   const base = options.baseUrl ?? options.pathsBasePath, entries = Object.entries(options.paths ?? {});
+  if (!base || !entries.length) return () => [];
   return specifier => entries.flatMap(([pattern, targets]) => {
     const [prefix, suffix] = pattern.split("*");
     if (suffix === undefined ? specifier !== pattern : !(specifier.startsWith(prefix) && specifier.endsWith(suffix))) return [];
