@@ -10,10 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"regexp"
 	"slices"
 	"strings"
+	"time"
 
+	"github.com/dlclark/regexp2"
 	"github.com/holon-sh/cli/internal/flong"
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
@@ -347,16 +348,11 @@ var bindingSamples = map[bool][]any{
 	},
 }
 
-type unsupportedPattern struct {
-	pattern string
-	reached *bool
-}
+type ecmaPattern struct{ *regexp2.Regexp }
 
-func (p unsupportedPattern) String() string { return p.pattern }
-
-func (p unsupportedPattern) MatchString(string) bool {
-	*p.reached = true
-	return false
+func (p ecmaPattern) MatchString(s string) bool {
+	matched, err := p.Regexp.MatchString(s)
+	return err == nil && matched
 }
 
 func validateBindingInput(raw json.RawMessage) error {
@@ -365,17 +361,18 @@ func validateBindingInput(raw json.RawMessage) error {
 	if err != nil {
 		return invalid
 	}
-	var unsupported bool
 	compile := func() (*jsonschema.Schema, error) {
 		const location = "https://holon.invalid/binding.json"
 		compiler := jsonschema.NewCompiler()
 		compiler.UseLoader(jsonschema.SchemeURLLoader{})
-		// Patterns are ECMA-262 (https://json-schema.org/draft/2020-12/json-schema-core#section-6.4), so Go cannot compile them all.
+		// https://json-schema.org/draft/2020-12/json-schema-core#section-6.4
 		compiler.UseRegexpEngine(func(pattern string) (jsonschema.Regexp, error) {
-			if re, err := regexp.Compile(pattern); err == nil {
-				return re, nil
+			re, err := regexp2.Compile(pattern, regexp2.ECMAScript)
+			if err != nil {
+				return nil, err
 			}
-			return unsupportedPattern{pattern, &unsupported}, nil
+			re.MatchTimeout = time.Second
+			return ecmaPattern{re}, nil
 		})
 		if err := compiler.AddResource(location, doc); err != nil {
 			return nil, err
@@ -383,7 +380,8 @@ func validateBindingInput(raw json.RawMessage) error {
 		return compiler.Compile(location)
 	}
 	schema, err := compile()
-	if root, ok := doc.(map[string]any); err != nil && ok {
+	var external *jsonschema.LoadURLError
+	if root, ok := doc.(map[string]any); ok && errors.As(err, &external) {
 		if properties, ok := root["properties"].(map[string]any); ok {
 			maps.DeleteFunc(properties, func(name string, _ any) bool { return name != "app" && name != "session" })
 			schema, err = compile()
@@ -394,7 +392,7 @@ func validateBindingInput(raw json.RawMessage) error {
 	}
 	for accepted, samples := range bindingSamples {
 		for _, sample := range samples {
-			if (schema.Validate(sample) == nil) != accepted || unsupported {
+			if (schema.Validate(sample) == nil) != accepted {
 				return invalid
 			}
 		}
