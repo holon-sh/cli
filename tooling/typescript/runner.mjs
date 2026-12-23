@@ -13,6 +13,8 @@ delete globalThis.fetch;
 delete globalThis.WebSocket;
 process.env.TZ = "UTC";
 const [rootArg, entry, extensions, clients, ...methods] = process.argv.slice(2);
+// The CLI passes a real path, or "." for the working directory. Never read root itself: when another granted path
+// starts with it, as /w/app-shared does with /w/app, Node.js denies the directory and allows only its contents.
 const root = resolve(rootArg);
 if (extensions === "--imports") {
   await new Promise(done => process.stdout.write(JSON.stringify(checkImports(root, entry)), done));
