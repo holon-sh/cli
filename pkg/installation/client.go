@@ -30,6 +30,7 @@ import (
 
 	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/commandenv"
+	"github.com/holon-sh/cli/internal/manifest"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
@@ -713,15 +714,7 @@ func clientConfigDir(override string) (string, error) {
 }
 
 func canonicalOrigin(raw string) (string, error) {
-	origin := strings.TrimSuffix(raw, "/")
-	if !strings.Contains(origin, "://") {
-		origin = protocol.HTTPSPrefix + origin
-	}
-	canonical, err := protocol.CanonicalOrigin(origin)
-	if err != nil {
-		return "", fmt.Errorf("origin %q is invalid: expected HOST[:PORT] or https://HOST[:PORT]", raw)
-	}
-	return canonical, nil
+	return manifest.CanonicalOrigin(raw)
 }
 
 func resolveOrigin(auth ClientConfig, dir string, env []string) (string, error) {

@@ -11,12 +11,14 @@ import (
 	"maps"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/commandenv"
+	"github.com/holon-sh/cli/internal/manifest"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/scaffold"
 	"github.com/holon-sh/cli/pkg/typegen"
@@ -51,17 +53,6 @@ const generateExamples = `  # Generate for the current project
   holon types generate --contract ../orders
   holon types generate --contract ../orders -o ../orders/holon-contract.json`
 
-type projectApp struct {
-	Name       string `yaml:"name"`
-	Path       string `yaml:"path"`
-	Mount      string `yaml:"mount,omitempty"`
-	Descriptor string `yaml:"descriptor,omitempty"`
-}
-
-type projectFile struct {
-	Apps []projectApp `yaml:"apps"`
-}
-
 func ProjectFile(dir string) string {
 	for _, name := range []string{"holon.yaml", "holon.yml"} {
 		if p := filepath.Join(dir, name); func() bool { _, err := os.Lstat(p); return !errors.Is(err, os.ErrNotExist) }() {
@@ -83,44 +74,41 @@ func clientDir(path string) (string, error) {
 	return filepath.EvalSymlinks(dir)
 }
 
-func readProject(dir string) (project projectFile, file string, err error) {
-	if file = ProjectFile(dir); file == "" {
-		return project, "", nil
-	}
-	data, err := os.ReadFile(file)
-	if err != nil {
-		return project, file, err
-	}
-	if err := yaml.Unmarshal(data, &project); err != nil {
-		return project, file, fmt.Errorf("%s: %w", file, err)
-	}
-	return project, file, nil
-}
-
-func (app projectApp) at(root, dir string) bool {
-	if app.Path == "" || filepath.IsAbs(app.Path) {
-		return false
-	}
-	p, err := clientDir(filepath.Join(root, app.Path))
-	return err == nil && p == dir
-}
-
-func selectConsumers(cmd *cobra.Command, servers []string, resolve, requireRuntime, allowInstalled bool) ([]typegen.Consumer, string, error) {
-	dir, err := clientDir(cmd.Flags().Arg(0))
-	if err != nil {
-		return nil, "", err
-	}
-	project, file, err := readProject(dir)
-	if err != nil {
-		return nil, "", err
+func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, resolve, requireRuntime, allowInstalled bool) ([]typegen.Consumer, string, error) {
+	var dir, file string
+	if manifestFile != "" {
+		if cmd.Flags().NArg() > 0 {
+			return nil, "", errors.New("--file cannot be combined with DIR")
+		}
+		var err error
+		if file, err = filepath.Abs(manifestFile); err != nil {
+			return nil, "", err
+		}
+		if dir, err = clientDir(filepath.Dir(file)); err != nil {
+			return nil, "", err
+		}
+	} else {
+		var err error
+		if dir, err = clientDir(cmd.Flags().Arg(0)); err != nil {
+			return nil, "", err
+		}
+		file = ProjectFile(dir)
 	}
 	if file == "" {
 		c, err := consumer("", dir, servers, resolve, requireRuntime, allowInstalled)
 		return []typegen.Consumer{c}, enclosingProjectFile(dir), err
 	}
+	data, err := clientutil.ReadRegularFile(file, "manifest", 0)
+	if err != nil {
+		return nil, "", fmt.Errorf("read manifest %s: %w", file, err)
+	}
+	project, err := manifest.Parse(data, file)
+	if err != nil {
+		return nil, "", err
+	}
 	if len(servers) > 0 {
-		local := slices.DeleteFunc(slices.Clone(project.Apps), func(app projectApp) bool { return app.Path == "" })
-		if len(local) != 1 || !local[0].at(dir, dir) {
+		local := slices.DeleteFunc(slices.Clone(project.Apps), func(app manifest.App) bool { return app.Path == "" })
+		if len(local) != 1 || !isDir(local[0].Path, dir) {
 			return nil, "", errors.New("-s names one app's dependencies; pass that app's DIR")
 		}
 		c, err := consumer(local[0].Name, dir, servers, resolve, requireRuntime, allowInstalled)
@@ -128,11 +116,8 @@ func selectConsumers(cmd *cobra.Command, servers []string, resolve, requireRunti
 	}
 	paths := map[string]typegen.Path{}
 	for _, app := range project.Apps {
-		if filepath.IsAbs(app.Path) {
-			return nil, "", fmt.Errorf("%s: %s path must be a relative directory", file, app.Name)
-		}
 		if app.Path != "" {
-			p, err := clientDir(filepath.Join(dir, app.Path))
+			p, err := clientDir(app.Path)
 			if err != nil {
 				return nil, "", fmt.Errorf("%s: %s: %w", file, app.Name, err)
 			}
@@ -144,16 +129,19 @@ func selectConsumers(cmd *cobra.Command, servers []string, resolve, requireRunti
 	for _, app := range project.Apps {
 		var c *typegen.Consumer
 		var d *mcpregistry.Descriptor
+		var validateDesc bool
 		if app.Path != "" {
 			c, d, err = appConsumer(app.Name, paths[app.Name].Dir, paths, resolve, allowInstalled)
+			validateDesc = typegen.IsFile(filepath.Join(paths[app.Name].Dir, "server.json"))
 		} else if app.Descriptor != "" {
-			if filepath.IsAbs(app.Descriptor) {
-				return nil, "", fmt.Errorf("%s: %s descriptor must be a relative path", file, app.Name)
-			}
 			var raw []byte
-			if raw, err = os.ReadFile(filepath.Join(dir, app.Descriptor)); err == nil {
+			if raw, err = clientutil.ReadRegularFile(app.Descriptor, "server descriptor", mcpregistry.MaxDescriptorBytes); err == nil {
 				d, err = mcpregistry.ParseLocalDescriptor(raw)
 			}
+			validateDesc = true
+		}
+		if err == nil && d != nil && validateDesc {
+			err = d.ValidateLocal()
 		}
 		if err != nil {
 			return nil, "", fmt.Errorf("%s: %w", app.Name, err)
@@ -163,12 +151,19 @@ func selectConsumers(cmd *cobra.Command, servers []string, resolve, requireRunti
 			d.Declare(&a.BuildRuntime)
 		}
 		declared, seen[app.Name] = append(declared, a), true
-		if c != nil && app.Name == "" && resolve {
+		if app.Path == "" {
+			continue
+		}
+		switch {
+		case c == nil && d != nil && d.Binding:
+			return nil, "", fmt.Errorf("%s: %w", app.Name, typegen.ValidateBinding(nil))
+		case c != nil && app.Name == "" && resolve:
 			return nil, "", errors.New("consumer name is required")
-		} else if c != nil {
+		case c != nil:
 			consumers = append(consumers, *c)
 		}
 	}
+	local := declared
 	for _, app := range slices.Clone(declared) {
 		for _, name := range app.Requires {
 			if !seen[name] {
@@ -184,18 +179,29 @@ func selectConsumers(cmd *cobra.Command, servers []string, resolve, requireRunti
 	if problems := protocol.Dependencies(declared); len(problems) != 0 {
 		return nil, "", errors.New(strings.Join(problems, "; "))
 	}
-	if len(consumers) == 0 {
+	if err := protocol.ValidateAppMounts(local); err != nil {
+		return nil, "", err
+	}
+	if len(consumers) == 0 && (resolve || requireRuntime || len(paths) > 0) {
 		return nil, "", fmt.Errorf("%s: no path app declares a Holon SDK runtime or keeps an MCP server", file)
 	}
 	return consumers, file, nil
+}
+
+func isDir(path, dir string) bool {
+	resolved, err := clientDir(path)
+	return err == nil && resolved == dir
 }
 
 func enclosingProjectFile(dir string) string {
 	working, _ := clientDir(".")
 	for _, from := range []string{filepath.Dir(dir), working} {
 		for root := from; root != ""; root = filepath.Dir(root) {
-			project, file, err := readProject(root)
-			if err == nil && slices.ContainsFunc(project.Apps, func(app projectApp) bool { return app.at(root, dir) }) {
+			var project manifest.Spec
+			file := ProjectFile(root)
+			if data, err := os.ReadFile(file); err == nil && yaml.Unmarshal(data, &project) == nil && slices.ContainsFunc(project.Apps, func(app manifest.App) bool {
+				return app.Path != "" && !filepath.IsAbs(app.Path) && isDir(filepath.Join(root, app.Path), dir)
+			}) {
 				return file
 			}
 			if root == filepath.Dir(root) {
@@ -206,10 +212,21 @@ func enclosingProjectFile(dir string) string {
 	return ""
 }
 
+func isContractOnlyDir(p string) bool {
+	info, err := os.Stat(p)
+	if err != nil || !info.IsDir() || !typegen.IsFile(filepath.Join(p, typegen.ContractFile)) {
+		return false
+	}
+	entry, err := typegen.SourceEntry(p)
+	return err == nil && entry == ""
+}
+
 func consumer(name, dir string, servers []string, resolve, requireRuntime, allowInstalled bool) (typegen.Consumer, error) {
 	name = cmp.Or(name, filepath.Base(dir))
-	c, _, err := appConsumer(name, dir, nil, resolve && len(servers) == 0, allowInstalled)
+	c, d, err := appConsumer(name, dir, nil, resolve && len(servers) == 0, allowInstalled)
 	switch {
+	case c == nil && err == nil && d != nil && d.Binding:
+		return typegen.Consumer{}, fmt.Errorf("%s: %w", name, typegen.ValidateBinding(nil))
 	case c == nil && err == nil, c != nil && requireRuntime && len(c.Targets) == 0:
 		return typegen.Consumer{}, fmt.Errorf("%s %w", dir, typegen.ErrNoRuntime)
 	case c != nil && err != nil:
@@ -221,7 +238,7 @@ func consumer(name, dir string, servers []string, resolve, requireRuntime, allow
 	for _, arg := range servers {
 		source, err := typegen.ParseSource(arg)
 		path, isPath := source.Server.(typegen.Path)
-		own := isPath && clientutil.PathInside(path.Dir, dir)
+		own := isPath && clientutil.PathInside(path.Dir, dir) && !isContractOnlyDir(path.Dir)
 		switch {
 		case err != nil && source.Server == nil:
 			return typegen.Consumer{}, fmt.Errorf("%s: %w", arg, err)
@@ -283,9 +300,6 @@ func appConsumer(name, dir string, paths map[string]typegen.Path, resolve, allow
 			c.Sources = append(c.Sources, source)
 		}
 	}
-	if c == nil && desc != nil && desc.Binding {
-		return &typegen.Consumer{Name: name}, desc, typegen.ValidateBinding(nil)
-	}
 	return c, desc, nil
 }
 
@@ -321,11 +335,12 @@ func checkTools(cmd *cobra.Command, c typegen.Consumer) error {
 }
 
 func newCheck(short, long, example string, requireRuntime bool, checks ...func(*cobra.Command, typegen.Consumer) error) *cobra.Command {
-	return &cobra.Command{
+	var manifestFile string
+	cmd := &cobra.Command{
 		Use: "check [DIR]", Short: short, Long: long + "\n\nIn a directory with a holon.yaml, checks each of its path apps.",
 		Example: example, Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			consumers, _, err := selectConsumers(cmd, nil, false, requireRuntime, false)
+			consumers, _, err := selectConsumers(cmd, manifestFile, nil, false, requireRuntime, false)
 			if err != nil {
 				return err
 			}
@@ -339,6 +354,8 @@ func newCheck(short, long, example string, requireRuntime bool, checks ...func(*
 			return nil
 		},
 	}
+	cmd.Flags().StringVarP(&manifestFile, "file", "f", "", "App manifest file (default holon.yaml or holon.yml)")
+	return cmd
 }
 
 func NewCommand(version string, signIn typegen.SignIn, contracts ...func(string) typegen.AppContract) *cobra.Command {
@@ -395,7 +412,7 @@ func newTypes(resolveApp func(string) typegen.AppContract) *cobra.Command {
 			if verbose {
 				progress = cmd.ErrOrStderr()
 			}
-			consumers, manifestFile, err := selectConsumers(cmd, servers, true, true, resolveApp != nil)
+			consumers, manifestFile, err := selectConsumers(cmd, "", servers, true, true, resolveApp != nil)
 			if err != nil {
 				return err
 			}
@@ -421,7 +438,7 @@ func newInit() *cobra.Command {
 	var language, name string
 	cmd := &cobra.Command{
 		Use: "init [DIR]", Short: "Create an app: an MCP server and the view it serves",
-		Long:    "Create an app in DIR, or the working directory: an MCP server in Go, Python or TypeScript, and a\nview it serves as an MCP App and as a page. The app is named after DIR.\n\nIn an empty or absent DIR, holon init writes a new project.\n\nholon init installs the dependencies, generates the clients, and adds the app to the working\ndirectory's holon.yaml when DIR is inside it, or else to DIR's.",
+		Long:    "Create an app in DIR, or the working directory: an MCP server in Go, Python or TypeScript, and a\nview it serves as an MCP App and as a page. The app is named after DIR.\n\nIn an empty or absent DIR, holon init writes a new project.\n\nholon init installs the dependencies and generates the clients. For Python and TypeScript apps, it\nadds the app to the working directory's holon.yaml when DIR is inside it, or else to DIR's. Go apps\ninclude a Dockerfile and ship as image: entries in holon.yaml.",
 		Example: "  # A Go app in ./orders\n  holon init orders --lang go\n\n  # A Python app in ./orders\n  holon init orders --lang py\n\n  # A TypeScript app in the working directory, with its MCP server name\n  holon init --lang ts --name io.github.acme/orders\n\n  # Add an app to the Python project in the working directory\n  holon init",
 		Args:    cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -501,7 +518,10 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 	if relative, file := scaffold.Relative(dir), ProjectFile("."); relative != dir && file != "" {
 		manifestPath, appPath = file, filepath.ToSlash(relative)
 	}
-	data, err := addApp(manifestPath, app, appPath)
+	var manifestData []byte
+	if language != typegen.TargetGo {
+		manifestData, err = addApp(manifestPath, app, appPath)
+	}
 	var created, changed, notes []string
 	if err == nil {
 		created, changed, notes, err = project.Write()
@@ -514,10 +534,12 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 	if len(changed) > 0 {
 		fmt.Fprintf(stderr, "%s: updated %s\n", app, strings.Join(changed, ", "))
 	}
-	if err := os.WriteFile(manifestPath, data, 0o644); err != nil {
-		return err
+	if manifestData != nil {
+		if err := os.WriteFile(manifestPath, manifestData, 0o644); err != nil {
+			return err
+		}
+		fmt.Fprintf(stderr, "%s: added to %s\n", app, scaffold.Relative(manifestPath))
 	}
-	fmt.Fprintf(stderr, "%s: added to %s\n", app, scaffold.Relative(manifestPath))
 	steps, err := func() ([][]string, error) {
 		var commands [][]string
 		switch language {
@@ -555,6 +577,25 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 	}
 	out := cmd.OutOrStdout()
 	fmt.Fprintln(out, "Next:")
+	if language == typegen.TargetGo {
+		if appPath == "." {
+			if dirArg != "." {
+				fmt.Fprintf(out, "  cd %s\n", dirArg)
+			}
+			fmt.Fprintf(out, "  docker build -t <registry>/%s .\n", app)
+			fmt.Fprintf(out, "  docker push <registry>/%s\n", app)
+			fmt.Fprintf(out, "  # Add the pushed image digest to %s:\n", filepath.Base(manifestPath))
+			fmt.Fprintf(out, "  #   apps:\n  #     - name: %s\n  #       image: <registry>/%s@sha256:<digest>\n  #       descriptor: server.json\n", app, app)
+			fmt.Fprintln(out, "  holon dev")
+		} else {
+			fmt.Fprintf(out, "  docker build -t <registry>/%s %s\n", app, appPath)
+			fmt.Fprintf(out, "  docker push <registry>/%s\n", app)
+			fmt.Fprintf(out, "  # Add the pushed image digest to %s:\n", scaffold.Relative(manifestPath))
+			fmt.Fprintf(out, "  #   - name: %s\n  #     image: <registry>/%s@sha256:<digest>\n  #     descriptor: %s\n", app, app, path.Join(appPath, "server.json"))
+			fmt.Fprintf(out, "  holon dev %s\n", app)
+		}
+		return nil
+	}
 	if appPath == "." {
 		if dirArg != "." {
 			fmt.Fprintf(out, "  cd %s\n", dirArg)
@@ -567,16 +608,16 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 }
 
 func addApp(file, app, path string) ([]byte, error) {
-	item := projectApp{Name: app, Path: path}
+	item := manifest.App{Name: app, Path: path}
 	data, err := os.ReadFile(file)
 	if errors.Is(err, fs.ErrNotExist) {
-		return yaml.Dump(projectFile{Apps: []projectApp{item}}, yaml.WithIndent(2), yaml.WithCompactSeqIndent(false))
+		return yaml.Dump(manifest.Spec{Apps: []manifest.App{item}}, yaml.WithIndent(2), yaml.WithCompactSeqIndent(false))
 	}
 	if err != nil {
 		return nil, err
 	}
 	var doc, extra yaml.Node
-	var project projectFile
+	var project manifest.Spec
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	if err = dec.Decode(&doc); errors.Is(err, io.EOF) {
 		err = nil
@@ -586,7 +627,7 @@ func addApp(file, app, path string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", file, err)
 	}
-	if slices.ContainsFunc(project.Apps, func(a projectApp) bool { return a.Name == app }) {
+	if slices.ContainsFunc(project.Apps, func(a manifest.App) bool { return a.Name == app }) {
 		return nil, fmt.Errorf("%s already has an app named %s", file, app)
 	}
 	if err := dec.Decode(&extra); errors.Is(err, io.EOF) && len(doc.Content) == 1 && doc.Content[0].Kind == yaml.MappingNode {
