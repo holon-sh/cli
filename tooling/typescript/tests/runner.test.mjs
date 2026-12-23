@@ -130,3 +130,24 @@ test("factory errors inside createMcpHandler surface a non-empty diagnostic inst
   assert.doesNotMatch(dup, /Version negotiation failed/);
   assert.ok(extract(app, "blank.ts").diagnostic, "blank factory throw must not report empty list error");
 });
+
+test("client-imports detects generated client references in JavaScript and ignores comments", t => {
+  const app = application(t, {
+    "package.json": '{"type":"module","imports":{"#clients":"./generated/holon-sh/index.mjs"}}',
+    "ok.js": '// import { apps } from "#holon-sh";\nexport const note = "from #holon-sh";\n',
+    "direct.js": 'import { apps } from "#holon-sh";\nexport const x = apps;\n',
+    "alias.js": 'import { apps } from "#clients";\nexport const x = apps;\n',
+  });
+  const check = file => {
+    const list = join(tooling, "files.json");
+    writeFileSync(list, JSON.stringify([join(app, file)]));
+    const targets = [{ target: "ts", pkg: "#holon-sh", dir: join(app, "generated", "holon-sh") }];
+    const flags = ["--permission", "--disallow-code-generation-from-strings", `--allow-fs-read=${tooling}`, `--allow-fs-read=${app}`, "--experimental-vm-modules", "--no-warnings"];
+    const { status, stdout, stderr } = spawnSync(process.execPath, [...flags, join(tooling, "runner.mjs"), app, list, "--client-imports", JSON.stringify(targets)], { encoding: "utf8" });
+    assert.equal(status, 0, stderr);
+    return JSON.parse(stdout);
+  };
+  assert.deepEqual(check("ok.js"), {});
+  assert.deepEqual(check("direct.js"), { target: "ts" });
+  assert.deepEqual(check("alias.js"), { target: "ts" });
+});

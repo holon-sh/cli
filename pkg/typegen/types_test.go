@@ -371,6 +371,15 @@ func TestCheckWithoutGeneratedClients(t *testing.T) {
 			}
 		}
 
+		put(t, app, "pyproject.toml", "[project]\nname = \"caller\"\nversion = \"1\"\ndependencies = [\"holon-sh\"]\n\n[tool.mypy]\nignore_missing_imports = true\n")
+		put(t, app, "server.py", "# from holon.apps import apps\nfrom holon.context import IdentityClaims\nclaims: IdentityClaims = {'name': 'db'}\n")
+		accepts(t, app)
+		put(t, app, "server.py", "from holon.apps import apps\n_ = apps\n")
+		if _, err := check(t, app); err == nil || !strings.Contains(err.Error(), "has no generated clients; run holon types generate") {
+			t.Fatalf("suppressed mypy import without clients = %v, want missing-clients error", err)
+		}
+		put(t, app, "pyproject.toml", "[project]\nname = \"caller\"\nversion = \"1\"\ndependencies = [\"holon-sh\"]\n")
+
 		put(t, app, "server.py", "from holon.context import IdentityClaims\nclaims: IdentityClaims = {'name': 'db'}\n")
 		ok(t, os.MkdirAll(filepath.Join(app, "holon", "apps"), 0o755))
 		if _, err := check(t, app); err == nil || !strings.Contains(err.Error(), "has no generated clients; run holon types generate") {
@@ -409,7 +418,25 @@ func TestCheckWithoutGeneratedClients(t *testing.T) {
 			t.Fatalf("missing #holon-sh = %v, want missing-clients error", err)
 		}
 
+		put(t, app, "main.ts", `// @ts-nocheck`+"\n"+`import { apps } from "#holon-sh";`+"\n"+`export const x = apps;`+"\n")
+		if _, err := check(t, app); err == nil || !strings.Contains(err.Error(), "has no generated clients; run holon types generate") {
+			t.Fatalf("@ts-nocheck missing #holon-sh = %v, want missing-clients error", err)
+		}
+
 		put(t, app, "main.ts", `import type { IdentityClaims } from "holon-sh/context";`+"\n"+`export const claims: IdentityClaims = { name: "db" };`+"\n")
+		put(t, app, "unchecked.js", "// import { apps } from \"#holon-sh\";\nexport function id(v) { return v; }\n")
+		accepts(t, app)
+		for _, code := range []string{
+			`import { apps } from "#holon-sh";` + "\nexport const x = apps;\n",
+			`import { apps } from "./generated/holon-sh/index.mjs";` + "\nexport const x = apps;\n",
+		} {
+			put(t, app, "unchecked.js", code)
+			if _, err := check(t, app); err == nil || !strings.Contains(err.Error(), "has no generated clients; run holon types generate") {
+				t.Fatalf("unchecked JS %q = %v, want missing-clients error", code, err)
+			}
+		}
+		ok(t, os.Remove(filepath.Join(app, "unchecked.js")))
+
 		put(t, app, "server.json", `{"name":"example.com/db","version":"1.0.0","description":"DB","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"orders":{}}}}}}`)
 		if _, err := check(t, app); err == nil || !strings.Contains(err.Error(), "has no generated clients; run holon types generate") {
 			t.Fatalf("non-empty requires without clients = %v, want missing-clients error", err)

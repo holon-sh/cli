@@ -211,7 +211,51 @@ export function checkImports(root, entry) {
   };
 }
 
-function collectSpecifiers(file, text) {
+export function checkClientImports(root, files, targets) {
+  const paths = tsconfigPaths(root);
+  const toPath = specifier => {
+    if (!specifier.startsWith("file:")) return specifier;
+    try { return fileURLToPath(specifier); } catch { return ""; }
+  };
+  const inside = (candidatePath, dir) => {
+    if (!candidatePath) return false;
+    const resolved = resolve(candidatePath);
+    return resolved === dir || resolved.startsWith(dir + sep);
+  };
+  const matchPath = targetPath => targets.find(({ dir }) => inside(targetPath, dir))?.target;
+  for (const file of files) {
+    let text;
+    try { text = readFileSync(file, "utf8"); } catch { continue; }
+    for (const { specifier, conditions } of collectSpecifiers(file, text, true)) {
+      const direct = targets.find(({ pkg }) => specifier === pkg || specifier.startsWith(pkg + "/"));
+      if (direct) return { target: direct.target };
+      if (/^(\.{1,2}(\/|$)|\/)/.test(specifier) || specifier.startsWith("file:")) {
+        const matched = matchPath(specifier.startsWith("file:") ? toPath(specifier) : resolve(dirname(file), specifier));
+        if (matched) return { target: matched };
+        continue;
+      }
+      if (specifier.startsWith("#")) {
+        const scope = packageScope(file);
+        let mapped;
+        if (scope) {
+          try { mapped = mapTarget(manifestOf(scope).imports ?? {}, specifier, [...conditions, "types", "import", "require", "default"]); } catch {}
+        }
+        if (mapped && (/^(\.{1,2}(\/|$)|\/)/.test(mapped) || mapped.startsWith("file:"))) {
+          const matched = matchPath(mapped.startsWith("file:") ? toPath(mapped) : resolve(scope, mapped));
+          if (matched) return { target: matched };
+        }
+        continue;
+      }
+      for (const mapped of paths(specifier)) {
+        const matched = matchPath(mapped);
+        if (matched) return { target: matched };
+      }
+    }
+  }
+  return {};
+}
+
+function collectSpecifiers(file, text, includeTypes = false) {
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false);
   const top = Object.create(null), found = [];
   for (const stmt of source.statements) {
@@ -231,9 +275,13 @@ function collectSpecifiers(file, text) {
     if (ts.isImportDeclaration(node) && ts.isStringLiteralLike(node.moduleSpecifier)) {
       const clause = node.importClause;
       const typeOnly = clause && (clause.isTypeOnly || (!clause.name && typeOnlyBindings(clause.namedBindings)));
-      if (!typeOnly) found.push({ specifier: node.moduleSpecifier.text, conditions: ["import", "node"] });
+      if (includeTypes || !typeOnly) found.push({ specifier: node.moduleSpecifier.text, conditions: ["import", "node"] });
     } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier)) {
-      if (!node.isTypeOnly && !typeOnlyBindings(node.exportClause)) found.push({ specifier: node.moduleSpecifier.text, conditions: ["import", "node"] });
+      if (includeTypes || (!node.isTypeOnly && !typeOnlyBindings(node.exportClause))) found.push({ specifier: node.moduleSpecifier.text, conditions: ["import", "node"] });
+    } else if (includeTypes && ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference) && ts.isStringLiteralLike(node.moduleReference.expression)) {
+      found.push({ specifier: node.moduleReference.expression.text, conditions: ["require", "node"] });
+    } else if (includeTypes && ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) && ts.isStringLiteralLike(node.argument.literal)) {
+      found.push({ specifier: node.argument.literal.text, conditions: ["import", "types", "node"] });
     } else if (ts.isCallExpression(node) && node.arguments.length >= 1) {
       const arg = node.arguments[0];
       const specifier = ts.isStringLiteralLike(arg) ? arg.text : ts.isIdentifier(arg) ? consts[arg.text] : undefined;

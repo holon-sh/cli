@@ -556,6 +556,79 @@ func consumerHasRequires(c Consumer) (bool, error) {
 	return false, nil
 }
 
+const pythonClientImportCheck = `import ast, json, sys
+for path in json.load(sys.stdin):
+    try:
+        tree = ast.parse(open(path, "rb").read(), filename=path)
+    except (OSError, SyntaxError, ValueError):
+        continue
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(a.name == "holon.apps" or a.name.startswith("holon.apps.") for a in node.names):
+                print(path)
+                sys.exit(0)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            if node.module == "holon.apps" or (node.module or "").startswith("holon.apps."):
+                print(path)
+                sys.exit(0)
+            if node.module == "holon" and any(a.name == "apps" for a in node.names):
+                print(path)
+                sys.exit(0)
+`
+
+func missingClientImport(ctx context.Context, dir, language, program string, targets []string, o Options) (string, error) {
+	if language == "python" {
+		_, files, err := sourceFiles(dir, ".py", ".pyi")
+		if err != nil || len(files) == 0 {
+			return "", err
+		}
+		var stdout, stderr bytes.Buffer
+		cmd := exec.CommandContext(ctx, program, "-I", "-c", pythonClientImportCheck)
+		cmd.Dir = dir
+		cmd.Env = append(commandenv.Environ(o.Env), "PYTHONDONTWRITEBYTECODE=1")
+		cmd.Stdin = strings.NewReader(encoded(files))
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		if err := cmd.Run(); err != nil {
+			return "", fmt.Errorf("check %s imports: %w: %s", filepath.Base(dir), err, strings.TrimSpace(stderr.String()))
+		}
+		if strings.TrimSpace(stdout.String()) != "" {
+			return TargetPy, nil
+		}
+		return "", nil
+	}
+	root, files, err := sourceFiles(dir, ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+	if err != nil || len(files) == 0 {
+		return "", err
+	}
+	type targetSpec struct {
+		Target string `json:"target"`
+		Pkg    string `json:"pkg"`
+		Dir    string `json:"dir"`
+	}
+	specs := make([]targetSpec, 0, len(targets))
+	for _, target := range targets {
+		specs = append(specs, targetSpec{Target: target, Pkg: "#" + NodePackages[target], Dir: slotDirectory(root, target)})
+	}
+	var stdout bytes.Buffer
+	if err := withTooling(func(toolingDir string) error {
+		tsDir := filepath.Join(toolingDir, "typescript")
+		list := filepath.Join(cmp.Or(evalPath(tsDir), tsDir), "files.json")
+		if err := os.WriteFile(list, []byte(encoded(files)), 0o600); err != nil {
+			return err
+		}
+		return runLocal(ctx, toolingDir, "typescript", []string{root, list, "--client-imports", encoded(specs)}, &stdout, o.Env)
+	}); err != nil {
+		return "", err
+	}
+	var found struct {
+		Target string `json:"target"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &found); err != nil {
+		return "", err
+	}
+	return found.Target, nil
+}
+
 func missingSlotTarget(targets []string, output string) string {
 	for _, target := range targets {
 		switch target {
@@ -625,6 +698,15 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 			var err error
 			if program, err = l.localProgram(ctx); err != nil {
 				return err
+			}
+		}
+		if len(missing[language]) > 0 {
+			target, err := missingClientImport(ctx, dir, language, program, missing[language], o)
+			if err != nil {
+				return err
+			}
+			if target != "" {
+				return fmt.Errorf("%s has no generated clients; run holon types generate", slotDirectory(dir, target))
 			}
 		}
 		var extra []string
