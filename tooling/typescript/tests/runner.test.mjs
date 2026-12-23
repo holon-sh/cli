@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import { unzipSync } from "fflate";
 
@@ -140,7 +140,7 @@ const signingPackage = signatures => ({
   "node_modules/holon-sh/signatures.mjs": signatures,
 });
 
-test("signatures derive with the app's TypeScript and reach the server at its source line", t => {
+test("signatures derive with the app's TypeScript and reach the file that calls the SDK", t => {
   const app = application(t, {
     ...signingPackage(`import { join } from "node:path";
 import { API } from "typescript/sync";
@@ -156,15 +156,15 @@ export function deriveAll(root) {
     "node_modules/holon-sh/app.mjs": `import { getCallSites } from "node:util";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 export function newApp() {
-  const { lineNumber } = getCallSites().find(site => site.scriptName.endsWith("/server.ts"));
+  const { scriptName } = getCallSites().find(site => site.scriptName !== import.meta.url);
   const { greet } = globalThis[Symbol.for("holon.signatures")].files["server.ts"];
   return createMcpHandler(() => {
     const server = new McpServer({ name: "orders", version: "1" });
-    server.registerTool("greet", { description: JSON.stringify([lineNumber, greet]) }, () => ({ content: [] }));
+    server.registerTool("greet", { description: JSON.stringify([scriptName, greet]) }, () => ({ content: [] }));
     return server;
   });
 }`,
-    "server.ts": 'interface Order {\n  id: string;\n}\nimport { newApp } from "holon-sh/app";\nexport type { Order };\nexport default newApp();\n',
+    "server.ts": 'import { newApp } from "holon-sh/app";\nexport default newApp();\n',
   });
   for (const [name, source] of [["typescript", "typescript-7"], ["@typescript", "@typescript"]]) {
     symlinkSync(realpathSync(fileURLToPath(new URL(`../node_modules/${source}`, import.meta.url))), join(app, "node_modules", name));
@@ -172,7 +172,7 @@ export function newApp() {
   const { status, stdout, stderr } = extractInstalled(app, { "generated/holon-sh/index.d.mts": "export {};" });
   assert.equal(status, 0, stderr);
   const { lists, signatures } = JSON.parse(stdout), greet = "export {};";
-  assert.deepEqual(JSON.parse(lists["tools/list"].pages[0].tools[0].description), [6, greet]);
+  assert.deepEqual(JSON.parse(lists["tools/list"].pages[0].tools[0].description), [pathToFileURL(realpathSync(join(app, "server.ts"))).href, greet]);
   assert.deepEqual(signatures, { version: 1, files: { "server.ts": { greet } } });
   assert.ok(!existsSync(join(app, "generated")));
 });

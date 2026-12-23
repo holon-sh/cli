@@ -65,25 +65,8 @@ export function createSandbox(root, vendor, clients, { signatures, freshClients 
   const modules = new Map(), commonjs = new Map(), builtins = new Map(), maps = new Map(), wrappers = new Map();
   const vendored = new Set(), undeclared = new Set(), boundaries = new Set([root]);
   const paths = tsconfigPaths(root);
-  const toolingUrl = import.meta.url, toolingPath = fileURLToPath(import.meta.url);
-  const getCallSites = wrapCallSites((...args) => {
-    const [frameCount, options] = typeof args[0] === "number" ? [args[0], args[1]] : [10, args[0]];
-    const limit = Math.max(0, Math.trunc(frameCount));
-    const raw = typeof util.getCallSites === "function"
-      ? util.getCallSites(Math.min(200, Math.max(1, limit + 4)), ...(options && typeof options === "object" ? [options] : []))
-      : [];
-    const mapped = [];
-    for (const site of raw) {
-      const name = site.scriptName;
-      if (name === toolingUrl || name === toolingPath || name === "holon:stub") continue;
-      let lineNumber = site.lineNumber, columnNumber = site.columnNumber ?? site.column ?? 0;
-      const entry = maps.get(name)?.findEntry(lineNumber - 1, columnNumber - 1);
-      if (entry?.originalLine !== undefined) [lineNumber, columnNumber] = [entry.originalLine + 1, entry.originalColumn + 1];
-      mapped.push({ functionName: site.functionName, scriptId: site.scriptId, scriptName: name, lineNumber, columnNumber, column: columnNumber });
-      if (mapped.length >= limit) break;
-    }
-    return JSON.stringify(mapped);
-  });
+  const getCallSites = wrapCallSites(() => JSON.stringify(util.getCallSites(20).map(({ scriptName }) => ({ scriptName }))
+    .filter(({ scriptName }) => scriptName !== import.meta.url && scriptName !== "holon:stub")));
   // clientSource is the clients module the runner was given for a path where the application has none yet,
   // or freshly generated clients that supersede stale on-disk files during topological extraction.
   const clientSource = target => {

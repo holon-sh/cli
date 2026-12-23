@@ -332,20 +332,9 @@ func ValidateBinding(contract *Contract) error {
 	return nil
 }
 
-// bindingSamples are calls a provider must accept, at the longest app and session names Holon allows, then calls it must refuse.
 var bindingSamples = map[bool][]any{
-	true: {
-		map[string]any{"app": "a", "session": "production"},
-		map[string]any{"app": "0-a", "session": "0"},
-		map[string]any{"app": strings.Repeat("a", 49), "session": strings.Repeat("a", 63)},
-	},
-	false: {
-		nil,
-		map[string]any{"app": "a"},
-		map[string]any{"session": "a"},
-		map[string]any{"app": json.Number("1"), "session": "a"},
-		map[string]any{"app": "a", "session": json.Number("1")},
-	},
+	true:  {map[string]any{}},
+	false: {nil, true, json.Number("1"), "x", []any{}},
 }
 
 type ecmaPattern struct {
@@ -362,13 +351,13 @@ func (p ecmaPattern) MatchString(s string) bool {
 }
 
 func validateBindingInput(raw json.RawMessage) error {
-	invalid := errors.New("must accept an object with required string parameters app and session")
+	invalid := errors.New("must accept an empty object")
 	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
 	if err != nil {
 		return invalid
 	}
 	var failed error
-	compile := func() (*jsonschema.Schema, error) {
+	compile := func(target any) (*jsonschema.Schema, error) {
 		const location = "https://holon.invalid/binding.json"
 		compiler := jsonschema.NewCompiler()
 		compiler.UseLoader(jsonschema.SchemeURLLoader{})
@@ -381,17 +370,31 @@ func validateBindingInput(raw json.RawMessage) error {
 			re.MatchTimeout = time.Second
 			return ecmaPattern{re, &failed}, nil
 		})
-		if err := compiler.AddResource(location, doc); err != nil {
+		if err := compiler.AddResource(location, target); err != nil {
 			return nil, err
 		}
 		return compiler.Compile(location)
 	}
-	schema, err := compile()
+	schema, err := compile(doc)
 	var external *jsonschema.LoadURLError
 	if root, ok := doc.(map[string]any); ok && errors.As(err, &external) {
 		if properties, ok := root["properties"].(map[string]any); ok {
-			maps.DeleteFunc(properties, func(name string, _ any) bool { return name != "app" && name != "session" })
-			schema, err = compile()
+			dynamic := hasSchemaKeyword(doc, "$dynamicRef", "$recursiveRef")
+			maps.DeleteFunc(properties, func(name string, prop any) bool {
+				if dynamic && hasSchemaKeyword(prop, "$dynamicAnchor", "$recursiveAnchor") {
+					return false
+				}
+				probe := map[string]any{"properties": map[string]any{name: prop}}
+				for _, key := range []string{"$schema", "$id", "id", "$defs", "definitions", "$vocabulary"} {
+					if v, exists := root[key]; exists {
+						probe[key] = v
+					}
+				}
+				var propExternal *jsonschema.LoadURLError
+				_, propErr := compile(probe)
+				return errors.As(propErr, &propExternal)
+			})
+			schema, err = compile(doc)
 		}
 	}
 	if err != nil {
@@ -409,4 +412,38 @@ func validateBindingInput(raw json.RawMessage) error {
 		}
 	}
 	return nil
+}
+
+func hasSchemaKeyword(v any, names ...string) bool {
+	switch v := v.(type) {
+	case map[string]any:
+		for k, member := range v {
+			if slices.Contains(names, k) {
+				if k == "$recursiveAnchor" {
+					if _, ok := member.(bool); ok {
+						return true
+					}
+				} else if _, ok := member.(string); ok {
+					return true
+				}
+			}
+			switch k {
+			case "properties", "$defs", "definitions", "patternProperties", "dependentSchemas", "dependencies":
+				if named, ok := member.(map[string]any); ok {
+					for _, s := range named {
+						if hasSchemaKeyword(s, names...) {
+							return true
+						}
+					}
+				}
+			case "additionalProperties", "unevaluatedProperties", "propertyNames", "contains", "items", "prefixItems", "additionalItems", "unevaluatedItems", "not", "if", "then", "else", "contentSchema", "allOf", "anyOf", "oneOf":
+				if hasSchemaKeyword(member, names...) {
+					return true
+				}
+			}
+		}
+	case []any:
+		return slices.ContainsFunc(v, func(item any) bool { return hasSchemaKeyword(item, names...) })
+	}
+	return false
 }
