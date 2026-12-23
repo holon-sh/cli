@@ -107,11 +107,11 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		return nil, "", err
 	}
 	if len(servers) > 0 {
-		name, ok := singleAppAtDir(project.Apps, dir)
-		if !ok {
+		local := slices.DeleteFunc(slices.Clone(project.Apps), func(app manifest.App) bool { return app.Path == "" })
+		if len(local) != 1 || !isDir(local[0].Path, dir) {
 			return nil, "", errors.New("-s names one app's dependencies; pass that app's DIR")
 		}
-		c, err := consumer(name, dir, servers, resolve, requireRuntime, allowInstalled)
+		c, err := consumer(local[0].Name, dir, servers, resolve, requireRuntime, allowInstalled)
 		return []typegen.Consumer{c}, file, err
 	}
 	paths := map[string]typegen.Path{}
@@ -188,61 +188,28 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 	return consumers, file, nil
 }
 
+func isDir(path, dir string) bool {
+	resolved, err := clientDir(path)
+	return err == nil && resolved == dir
+}
+
 func enclosingProjectFile(dir string) string {
-	check := func(parent string) string {
-		file := ProjectFile(parent)
-		if file == "" {
-			return ""
-		}
-		data, err := os.ReadFile(file)
-		if err != nil {
-			return ""
-		}
-		var project manifest.Spec
-		if yaml.Unmarshal(data, &project) != nil {
-			return ""
-		}
-		for _, app := range project.Apps {
-			if app.Path != "" && !filepath.IsAbs(app.Path) {
-				if p, err := clientDir(filepath.Join(parent, app.Path)); err == nil && p == dir {
-					return file
-				}
-			}
-		}
-		return ""
-	}
-	for cur, parent := dir, filepath.Dir(dir); parent != cur; cur, parent = parent, filepath.Dir(parent) {
-		if file := check(parent); file != "" {
-			return file
-		}
-	}
-	if cwd, err := clientDir("."); err == nil {
-		for cur, parent := cwd, ""; cur != parent; parent, cur = cur, filepath.Dir(cur) {
-			if file := check(cur); file != "" {
+	working, _ := clientDir(".")
+	for _, from := range []string{filepath.Dir(dir), working} {
+		for root := from; root != ""; root = filepath.Dir(root) {
+			var project manifest.Spec
+			file := ProjectFile(root)
+			if data, err := os.ReadFile(file); err == nil && yaml.Unmarshal(data, &project) == nil && slices.ContainsFunc(project.Apps, func(app manifest.App) bool {
+				return app.Path != "" && !filepath.IsAbs(app.Path) && isDir(filepath.Join(root, app.Path), dir)
+			}) {
 				return file
+			}
+			if root == filepath.Dir(root) {
+				break
 			}
 		}
 	}
 	return ""
-}
-
-func singleAppAtDir(apps []manifest.App, dir string) (string, bool) {
-	var name string
-	found := false
-	for _, app := range apps {
-		if app.Path == "" {
-			continue
-		}
-		if found {
-			return "", false
-		}
-		p, err := clientDir(app.Path)
-		if err != nil || p != dir {
-			return "", false
-		}
-		name, found = app.Name, true
-	}
-	return name, found
 }
 
 func isContractOnlyDir(p string) bool {

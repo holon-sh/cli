@@ -22,6 +22,9 @@ const (
 	pythonServer     = "from mcp.server import MCPServer\nserver = MCPServer('provider')\n@server.tool()\ndef read(id: str) -> str:\n    return id\n"
 )
 
+// nodeModules holds the packages the TypeScript tooling installs, which tests link in place of an npm install.
+var nodeModules, _ = filepath.Abs("../../tooling/typescript/node_modules")
+
 func run(t *testing.T, wantErr bool, args ...string) string {
 	t.Helper()
 	output, _ := runCLI(t, wantErr, args...)
@@ -74,10 +77,6 @@ func TestProjectRunsForEachApp(t *testing.T) {
 }
 
 func TestSourceFlagWithProjectFile(t *testing.T) {
-	nodeModules, err := filepath.Abs("../../tooling/typescript/node_modules")
-	if err != nil {
-		t.Fatal(err)
-	}
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -142,10 +141,6 @@ func TestContractOfAPathSource(t *testing.T) {
 	}
 	run(t, true, "types", "generate", "--contract", dir, "-s", dir)
 
-	nodeModules, err := filepath.Abs("../../tooling/typescript/node_modules")
-	if err != nil {
-		t.Fatal(err)
-	}
 	parent, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -273,10 +268,6 @@ func TestBindings(t *testing.T) {
 	testfiles.Write(t, standalone, map[string]string{"server.py": invalidBinding})
 	run(t, true, "check", standalone)
 
-	nodeModules, err := filepath.Abs("../../tooling/typescript/node_modules")
-	if err != nil {
-		t.Fatal(err)
-	}
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -337,10 +328,6 @@ func TestBindings(t *testing.T) {
 }
 
 func TestCheckRejectsMissingMcpServerPackage(t *testing.T) {
-	nodeModules, err := filepath.Abs("../../tooling/typescript/node_modules")
-	if err != nil {
-		t.Fatal(err)
-	}
 	sdkServer := "import { createMcpHandler, McpServer } from \"@modelcontextprotocol/server\";\nexport default createMcpHandler(() => new McpServer({ name: \"example.com/orders\", version: \"1.0.0\" }));\n"
 	dir := t.TempDir()
 	testfiles.Write(t, dir, map[string]string{
@@ -484,10 +471,6 @@ func TestCheckValidatesManifest(t *testing.T) {
 }
 
 func TestInitGoScaffoldsDockerfileAndImageInstructions(t *testing.T) {
-	nodeModules, err := filepath.Abs("../../tooling/typescript/node_modules")
-	if err != nil {
-		t.Fatal(err)
-	}
 	bin := t.TempDir()
 	for name, script := range map[string]string{
 		"go": `#!/bin/sh
