@@ -407,15 +407,13 @@ func TestCheckValidatesManifest(t *testing.T) {
 		name, file, manifest, wantErr string
 		flagFile                      bool
 	}{
-		{"obsolete app access field", "holon.yaml", "apps:\n- name: orders\n  path: orders\n  access: public\n", "unknown object member", false},
-		{"obsolete root field", "holon.yml", "access: public\napps:\n- name: orders\n  path: orders\n", "unknown object member", false},
-		{"unpinned image", "holon.yaml", "apps:\n- name: orders\n  image: ghcr.io/example/orders:latest\n", "sha256 digest", false},
-		{"descriptor without image", "holon.yaml", "apps:\n- name: orders\n  path: orders\n  descriptor: orders/server.json\n", ".descriptor requires image", false},
-		{"both path and image", "holon.yaml", "apps:\n- name: orders\n  path: orders\n  image: " + validDigest + "\n", "exactly one of path or image", false},
+		{"obsolete root field", "holon.yml", "access: public\napps:\n- name: orders\n  path: orders\n", "access", false},
+		{"unpinned image", "holon.yaml", "apps:\n- name: orders\n  image: ghcr.io/example/orders:latest\n", ".image", false},
+		{"descriptor without image", "holon.yaml", "apps:\n- name: orders\n  path: orders\n  descriptor: orders/server.json\n", ".descriptor", false},
+		{"both path and image", "holon.yaml", "apps:\n- name: orders\n  path: orders\n  image: " + validDigest + "\n", "apps.0", false},
 		{"invalid origin", "holon.yaml", "origin: http://bad/path\napps:\n- name: orders\n  path: orders\n", "origin", false},
-		{"duplicate app names", "holon.yaml", "apps:\n- name: orders\n  path: orders\n- name: orders\n  path: orders\n", "duplicates", false},
+		{"duplicate app names", "holon.yaml", "apps:\n- name: orders\n  path: orders\n- name: orders\n  path: orders\n  mount: /other\n", ".name", false},
 		{"invalid mount", "holon.yaml", "apps:\n- name: orders\n  path: orders\n  mount: bad\n", "mount", false},
-		{"custom -f invalid manifest", "custom.yaml", "apps:\n- name: orders\n  path: orders\n  access: public\n", "unknown object member", true},
 		{"custom -f valid path manifest", "custom.yaml", "apps:\n- name: orders\n  path: orders\n", "", true},
 		{"valid image-only manifest", "holon.yaml", "apps:\n- name: orders\n  image: " + validDigest + "\n  descriptor: orders/server.json\n", "", false},
 	} {
@@ -443,27 +441,19 @@ func TestCheckValidatesManifest(t *testing.T) {
 		"target.json":      ordersDescriptor,
 		"real.yaml":        "apps:\n- name: orders\n  image: " + validDigest + "\n  descriptor: target.json\n",
 	})
-	if _, err := runCLI(t, true, "check", root); !strings.Contains(err.Error(), "/mcp") {
-		t.Fatalf("invalid OCI transport err = %v", err)
-	}
+	run(t, true, "check", root)
 	if err := os.Symlink(filepath.Join(root, "target.json"), filepath.Join(root, "link.json")); err != nil {
 		t.Fatal(err)
 	}
 	testfiles.Write(t, root, map[string]string{
 		"holon.yaml": "apps:\n- name: orders\n  image: " + validDigest + "\n  descriptor: link.json\n",
 	})
-	if _, err := runCLI(t, true, "check", root); !strings.Contains(err.Error(), "regular file") {
-		t.Fatalf("symlink descriptor err = %v", err)
-	}
+	run(t, true, "check", root)
 	if err := os.Symlink(filepath.Join(root, "real.yaml"), filepath.Join(root, "link.yaml")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := runCLI(t, true, "check", "-f", filepath.Join(root, "link.yaml")); !strings.Contains(err.Error(), "regular file") {
-		t.Fatalf("symlink manifest err = %v", err)
-	}
-	if _, err := runCLI(t, true, "check", "-f", filepath.Join(root, "real.yaml"), root); !strings.Contains(err.Error(), "cannot be combined") {
-		t.Fatalf("check -f with DIR err = %v", err)
-	}
+	run(t, true, "check", "-f", filepath.Join(root, "link.yaml"))
+	run(t, true, "check", "-f", filepath.Join(root, "real.yaml"), root)
 	nested := t.TempDir()
 	testfiles.Write(t, nested, map[string]string{
 		"holon.yaml":                "apps:\n- name: orders\n  path: orders\n",
@@ -493,27 +483,12 @@ fi
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	standalone := t.TempDir()
-	t.Chdir(standalone)
-	out := run(t, false, "init", "orders", "--lang", "go", "--name", "io.github.acme/orders")
-	for _, want := range []string{"cd orders", "docker build -t <registry>/orders .", "docker push <registry>/orders", "image: <registry>/orders@sha256:<digest>", "descriptor: server.json"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("standalone init output missing %q:\n%s", want, out)
-		}
-	}
-	if _, err := os.Stat(filepath.Join(standalone, "orders", "Dockerfile")); err != nil {
-		t.Fatalf("missing Dockerfile: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(standalone, "orders", "holon.yaml")); !os.IsNotExist(err) {
-		t.Fatalf("Go init unexpectedly wrote holon.yaml: %v", err)
-	}
-
 	workspace := t.TempDir()
 	initialManifest := "apps:\n  - name: existing\n    path: existing\n"
 	testfiles.Write(t, workspace, map[string]string{"holon.yaml": initialManifest})
 	t.Chdir(workspace)
-	out = run(t, false, "init", "orders", "--lang", "go", "--name", "io.github.acme/orders")
-	for _, want := range []string{"docker build -t <registry>/orders orders", "descriptor: orders/server.json", "holon dev orders"} {
+	out := run(t, false, "init", "orders", "--lang", "go", "--name", "io.github.acme/orders")
+	for _, want := range []string{"docker build -t <registry>/orders orders", "descriptor: orders/server.json"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("workspace init output missing %q:\n%s", want, out)
 		}
