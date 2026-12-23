@@ -6,8 +6,9 @@
     "moduleResolution": "Bundler",
     "noEmit": true,
     "strict": true,
+    "allowImportingTsExtensions": true,
     "skipLibCheck": true,
-    "types": ["node", "vite/client"]
+    "types": ["node"]
   },
-  "include": ["*.ts", "ui/**/*.ts"]
+  "include": ["*.ts", "src/**/*.ts", "ui/**/*.ts"]
 }

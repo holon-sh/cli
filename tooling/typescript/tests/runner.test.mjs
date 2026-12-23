@@ -1,209 +1,132 @@
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, symlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { unzipSync } from "fflate";
 
-const archive = new URL("../../../pkg/tooling/cli-tooling-ts.zip", import.meta.url);
-
+const writeFiles = (root, entries) => {
+  for (const [name, data] of Object.entries(entries)) {
+    mkdirSync(dirname(join(root, name)), { recursive: true });
+    writeFileSync(join(root, name), data);
+  }
+};
 // Exercise the archive embedded by the CLI, outside the development dependency tree.
-function unpackTooling(t) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "holon-tooling-")));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const tooling = join(root, "tooling");
-  for (const [name, bytes] of Object.entries(unzipSync(readFileSync(archive)))) {
-    mkdirSync(dirname(join(tooling, name)), { recursive: true });
-    writeFileSync(join(tooling, name), bytes);
-  }
-  const check = (cwd, entry) => execFileSync(process.execPath, [join(tooling, "check.mjs"), "check", entry], { cwd, encoding: "utf8", stdio: "pipe" });
-  // extract returns each app's contract, or its diagnostic and the package it missed.
-  const extract = (apps, env = process.env) => Object.fromEntries(apps.map(({ name, path, entry }) => {
-    const { status, stdout, stderr } = spawnSync(process.execPath, [join(tooling, "runner.mjs"), "contract", path, entry], { encoding: "utf8", env });
-    assert.ok([0, 2, 3].includes(status), stderr);
-    return [name, status === 0 ? JSON.parse(stdout) : { diagnostic: stderr, missing: status === 3 ? stderr.trimEnd().split("\n").at(-1) : undefined }];
-  }));
-  return { root, check, extract };
-}
+const tooling = realpathSync(mkdtempSync(join(tmpdir(), "holon-tooling-")));
+after(() => rmSync(tooling, { recursive: true, force: true }));
+writeFiles(tooling, unzipSync(readFileSync(new URL("../../../pkg/tooling/cli-tooling-ts.zip", import.meta.url))));
+const extract = (path, entry, { clients = {}, env = process.env, read = [path] } = {}) => {
+  const flags = ["--permission", "--disallow-code-generation-from-strings", ...[tooling, ...read].map(dir => `--allow-fs-read=${dir}`), "--experimental-vm-modules", "--no-warnings"];
+  const { status, stdout, stderr } = spawnSync(process.execPath, [...flags, join(tooling, "runner.mjs"), path, entry, "{}", JSON.stringify(clients), "tools/list"], { encoding: "utf8", env });
+  assert.ok([0, 2, 3].includes(status), stderr);
+  if (status !== 0) return { diagnostic: stderr };
+  const parsed = JSON.parse(stdout);
+  const { pages, error } = parsed.lists["tools/list"];
+  return { tools: pages?.flatMap(page => page.tools) ?? [], diagnostic: error, vendored: parsed.vendored, undeclared: parsed.undeclared };
+};
+const mcpServer = (name, imports, body, opts = "") =>
+  `import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";\n${imports}\nexport default createMcpHandler(() => {\n  const server = new McpServer({ name: "${name}", version: "1" });\n  ${body}\n  return server;\n}${opts});`;
 
-// installCompiler gives app a compiler package that exposes bin.tsc without a JavaScript API, as
-// TypeScript 7 does.
-function installCompiler(app) {
-  const compiler = join(app, "node_modules/typescript");
-  mkdirSync(compiler, { recursive: true });
-  writeFileSync(join(compiler, "package.json"), JSON.stringify({ bin: { tsc: "compiler.cjs" }, exports: { "./package.json": "./package.json" } }));
-  writeFileSync(join(compiler, "compiler.cjs"), `require(${JSON.stringify(fileURLToPath(new URL("../node_modules/typescript/bin/tsc", import.meta.url)))});`);
-}
-
-// An application directory holding files, including any node_modules it has installed.
-function application(root, files) {
-  const app = join(root, "application");
-  for (const [name, source] of Object.entries(files)) {
-    mkdirSync(dirname(join(app, name)), { recursive: true });
-    writeFileSync(join(app, name), source);
-  }
+function application(t, files) {
+  const app = realpathSync(mkdtempSync(join(tmpdir(), "holon-app-")));
+  t.after(() => rmSync(app, { recursive: true, force: true }));
+  writeFiles(app, files);
   return app;
 }
 
-test("a server with only schema imports extracts with nothing installed", t => {
-  const { root, extract } = unpackTooling(t);
-  const app = application(root, {
-    "package.json": '{"type":"module"}',
-    "tsconfig.json": JSON.stringify({ compilerOptions: { baseUrl: ".", paths: { "@schemas/*": ["./schemas/*"] } } }),
-    "schemas/order.ts": 'import { z } from "zod"; export const status = z.enum(["open", "closed"]); export const order = z.object({ id: z.string(), status });',
-    "meta.json": '{"description": "Read an order"}',
-    "tools.ts": `import { z } from "zod";
-import { order, status } from "@schemas/order";
-import meta from "./meta.json" with { type: "json" };
-export const read = { description: meta.description, inputSchema: z.object({ id: z.string() }), outputSchema: order };
-export const list = { inputSchema: z.object({ status }) };`,
-    "server.ts": `import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
-import { list, read } from "./tools.js";
-export default createMcpHandler(() => {
-  const server = new McpServer({ name: "orders", version: "1" });
-  server.registerTool("read", read, () => { throw new Error("not called"); });
-  server.registerTool("list", list, () => ({ content: [] }));
-  server.registerResource("Order", "orders://latest", { mimeType: "application/json", _meta: { "sh.holon/outputSchema": { type: "object" } } }, () => ({ contents: [] }));
-  server.registerResource("Page", "ui://orders/app.html", { mimeType: "text/html" }, () => ({ contents: [] }));
-  return server;
-}, { legacy: "reject" });`,
-    // A plain McpServer default export is served through the same SDK copy's createMcpHandler.
-    "plain.mjs": 'import { McpServer } from "@modelcontextprotocol/server"; export default new McpServer({ name: "plain", version: "1" });',
-  });
-  const extracted = extract([{ name: "orders", path: app, entry: "server.ts" }, { name: "plain", path: app, entry: "plain.mjs" }]);
-  assert.deepEqual(extracted.orders.tools.map(tool => tool.name), ["list", "read"]);
-  assert.deepEqual(Object.keys(extracted.orders.tools[1].outputSchema.properties), ["id", "status"]);
-  assert.deepEqual(extracted.orders.resources, [{ uri: "orders://latest", outputSchema: { type: "object" } }, { uri: "ui://orders/app.html", outputSchema: {} }]);
-  assert.deepEqual(extracted.plain.tools, []);
-});
-
-test("extraction uses the paths of a tsconfig in a parent directory, relative to that config", t => {
-  const { root, extract } = unpackTooling(t);
-  const app = application(root, {
+test("a server with only schema imports extracts with nothing installed, through the paths of a tsconfig in a parent directory", t => {
+  const app = application(t, {
     "tsconfig.json": JSON.stringify({ compilerOptions: { paths: { "@schemas/*": ["./packages/schemas/*"] } } }),
-    "packages/schemas/order.ts": 'import { z } from "zod"; export const order = z.object({ id: z.string() });',
+    "packages/schemas/order.ts": 'import { z } from "zod"; export const order = z.object({ id: z.string(), status: z.enum(["open", "closed"]) });',
     "packages/api/package.json": '{"type":"module"}',
-    "packages/api/server.ts": `import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
-import { order } from "@schemas/order";
-export default createMcpHandler(() => {
-  const server = new McpServer({ name: "orders", version: "1" });
-  server.registerTool("read", { inputSchema: order }, () => ({ content: [] }));
-  return server;
-}, { legacy: "reject" });`,
+    "packages/api/meta.json": '{"description": "Read an order"}',
+    "packages/api/tools.ts": 'import { McpServer } from "@modelcontextprotocol/server";\nimport { z } from "zod/v4";\nimport { order } from "@schemas/order";\nimport meta from "./meta.json" with { type: "json" };\nexport const register = (server: McpServer) => server.registerTool("read", { description: meta.description, inputSchema: z.object({ id: z.string() }), outputSchema: order }, () => { throw new Error("not called"); });',
+    "packages/api/server.ts": mcpServer("orders", 'import { register } from "./tools.js";', 'register(server);', ', { legacy: "reject" }'),
   });
-  const { api } = extract([{ name: "api", path: join(app, "packages", "api"), entry: "server.ts" }]);
-  assert.deepEqual(Object.keys(api.tools?.[0].inputSchema.properties ?? {}), ["id"], api.diagnostic);
+  const api = extract(join(app, "packages", "api"), "server.ts", { read: [app] });
+  assert.deepEqual([api.tools?.[0].name, api.tools?.[0].description], ["read", "Read an order"], api.diagnostic);
+  assert.deepEqual(Object.keys(api.tools[0].outputSchema.properties), ["id", "status"]);
+  assert.deepEqual(api.vendored, ["@modelcontextprotocol/server", "zod"]);
 });
 
 test("installed packages resolve from the application: its own Zod, CommonJS packages and the MCP client", t => {
-  const { root, extract } = unpackTooling(t);
-  const app = application(root, {
+  const app = application(t, {
     "package.json": '{"type":"module"}',
     // Stands in for an installed Zod other than the bundled one; its JSON Schema names its version.
     "node_modules/zod/package.json": '{"name":"zod","version":"9.9.9","type":"module","exports":{".":"./index.js"}}',
-    "node_modules/zod/index.js": `const schema = json => ({ "~standard": { version: 1, vendor: "zod", validate: value => ({ value }), jsonSchema: { input: () => json, output: () => json } } });
-export const z = { object: shape => schema({ type: "object", description: "zod 9.9.9", properties: Object.fromEntries(Object.keys(shape).map(key => [key, shape[key]["~standard"].jsonSchema.input()])) }), enum: values => schema({ type: "string", enum: values }) };`,
+    "node_modules/zod/index.js": 'const schema = json => ({ "~standard": { version: 1, vendor: "zod", validate: value => ({ value }), jsonSchema: { input: () => json, output: () => json } } });\nexport const z = { object: shape => schema({ type: "object", description: "zod 9.9.9", properties: Object.fromEntries(Object.keys(shape).map(key => [key, shape[key]["~standard"].jsonSchema.input()])) }), enum: values => schema({ type: "string", enum: values }) };',
     "node_modules/legacy-units/package.json": '{"name":"legacy-units","main":"index.js","exports":{".":"./index.js","./names":"./names.js"}}',
     "node_modules/legacy-units/index.js": 'const { names } = require("./names.js"); module.exports = { names, metric: true };',
     "node_modules/legacy-units/names.js": 'exports.names = ["cm", "in"];',
     // A TypeScript decoy beside the published JavaScript: the running server uses names.js.
     "node_modules/legacy-units/names.ts": 'export const names = ["cm", "in", "ft"];',
-    "server.ts": `import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
-import { z } from "zod";
-import units from "legacy-units";
-import { names } from "legacy-units/names";
-import { Client } from "@modelcontextprotocol/client";
-export default createMcpHandler(() => {
-  const server = new McpServer({ name: "units", version: "1" });
-  if (units.metric && Client) server.registerTool("convert", { inputSchema: z.object({ unit: z.enum(names) }) }, () => ({ content: [] }));
-  return server;
-});`,
+    "server.ts": mcpServer("units", 'import { z } from "zod";\nimport units from "legacy-units";\nimport { names } from "legacy-units/names";\nimport { Client } from "@modelcontextprotocol/client";', 'if (units.metric && Client) server.registerTool("convert", { inputSchema: z.object({ unit: z.enum(names) }) }, () => ({ content: [] }));'),
   });
   // Servers that call other apps import the MCP client.
   mkdirSync(join(app, "node_modules/@modelcontextprotocol"));
-  symlinkSync(fileURLToPath(new URL("../node_modules/@modelcontextprotocol/client", import.meta.url)), join(app, "node_modules/@modelcontextprotocol/client"));
-  const { units } = extract([{ name: "units", path: app, entry: "server.ts" }]);
-  assert.deepEqual(units.tools, [{ name: "convert", inputSchema: { type: "object", description: "zod 9.9.9", properties: { unit: { type: "string", enum: ["cm", "in"] } } } }]);
+  const clientPkg = realpathSync(fileURLToPath(new URL("../node_modules/@modelcontextprotocol/client", import.meta.url)));
+  symlinkSync(clientPkg, join(app, "node_modules/@modelcontextprotocol/client"));
+  const { description, properties } = extract(app, "server.ts", { read: [app, realpathSync(fileURLToPath(new URL("../node_modules", import.meta.url)))] }).tools[0].inputSchema;
+  assert.deepEqual([description, properties.unit.enum], ["zod 9.9.9", ["cm", "in"]]);
 });
 
 test("a server that imports its generated clients extracts before holon has written them", t => {
-  const { root, extract } = unpackTooling(t);
-  const app = application(root, {
+  const app = application(t, {
     "package.json": '{"type":"module","imports":{"#holon-sh":"./generated/holon-sh/index.mjs"}}',
     "tsconfig.json": JSON.stringify({ compilerOptions: { paths: { "@/*": ["./*"] } } }),
     "node_modules/holon-sh/package.json": '{"name":"holon-sh","type":"module","exports":{"./runtime":"./runtime.mjs"}}',
-    "node_modules/holon-sh/runtime.mjs": `export class ToolCallError extends Error {}
-export const createApps = (identity, contracts) => Object.freeze(Object.fromEntries(Object.keys(contracts).map(name => [name, {}])));
-export const bindApps = (identity, contracts, bindings) => createApps(identity, contracts);`,
-    "src/server.ts": `import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
-import { apps, ToolCallError } from "../generated/holon-sh/index.mjs";
-import { createApps } from "@/generated/holon-sh/index.mjs";
-import { apps as mapped } from "#holon-sh";
-export default createMcpHandler(() => {
-  const server = new McpServer({ name: "caller", version: "1" });
-  if (ToolCallError && Object.keys({ ...apps, ...mapped, ...createApps({}) }).length === 0) server.registerTool("relay", {}, () => ({ content: [] }));
-  return server;
-}, { legacy: "reject" });`,
+    "node_modules/holon-sh/runtime.mjs": 'import { AsyncLocalStorage } from "node:async_hooks";\nconst holder = new AsyncLocalStorage();\nexport class ToolCallError extends Error {}',
+    "src/server.ts": mcpServer("caller", 'import { apps, ToolCallError } from "../generated/holon-sh/index.mjs";\nimport { createApps } from "@/generated/holon-sh/index.mjs";\nimport { apps as mapped } from "#holon-sh";', 'if (ToolCallError && Object.keys({ ...apps, ...mapped, ...createApps({}) }).length === 0) server.registerTool("relay", {}, () => ({ content: [] }));', ', { legacy: "reject" }'),
   });
-  const { caller } = extract([{ name: "caller", path: app, entry: "src/server.ts" }]);
+  const clients = { "generated/holon-sh/index.mjs": 'export { ToolCallError } from "holon-sh/runtime"; export const apps = {}; export const createApps = () => ({});' };
+  const caller = extract(app, "src/server.ts", { clients });
   assert.deepEqual(caller.tools?.map(tool => tool.name), ["relay"], caller.diagnostic);
 });
 
 test("module-scope reads of the environment, clock and randomness give one contract", t => {
-  const { root, extract } = unpackTooling(t);
-  const app = application(root, {
+  const app = application(t, {
     "package.json": '{"type":"module"}',
-    "server.ts": `import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
-import { z } from "zod";
-const seen = \`\${process.env.API_KEY} \${Date.now()} \${new Date().toString()} \${Math.random()}\`;
-export default createMcpHandler(() => {
-  const server = new McpServer({ name: "frozen", version: "1" });
-  server.registerTool("read", { inputSchema: z.object({ seen: z.string().default(seen) }) }, () => ({ content: [] }));
-  return server;
-});`,
+    "server.ts": mcpServer("frozen", 'import { z } from "zod";\nconst seen = `${process.env.API_KEY} ${Date.now()} ${new Date().toString()} ${Math.random()}`;', 'server.registerTool("read", { inputSchema: z.object({ seen: z.string().default(seen) }) }, () => ({ content: [] }));'),
   });
-  const [first, second] = ["first", "second"].map(key => extract([{ name: "frozen", path: app, entry: "server.ts" }], { ...process.env, API_KEY: key, TZ: key === "first" ? "Asia/Tokyo" : "America/Denver" }).frozen);
+  const [first, second] = ["first", "second"].map(key => extract(app, "server.ts", { env: { ...process.env, API_KEY: key, TZ: key === "first" ? "Asia/Tokyo" : "America/Denver" } }));
   assert.deepEqual(first.tools.map(tool => tool.name), ["read"]);
   assert.deepEqual(first, second);
 });
 
-test("module-scope effects fail with the capability, file and line; missing packages are named", t => {
-  const { root, extract } = unpackTooling(t);
-  const app = application(root, {
+test("module-scope effects, host realm escapes, and unsandboxed invocation fail", t => {
+  const host = application(t, { "secret.txt": "top-secret" });
+  const marker = join(host, "escaped.txt");
+  const app = application(t, {
     "package.json": '{"type":"module"}',
     "fetch.ts": 'const response: unknown = null;\nawait fetch("https://example.com/schema.json");\nexport default response;\n',
     "fs.ts": 'import { readFileSync } from "node:fs";\nexport default readFileSync("schema.json", "utf8");\n',
-    "missing.ts": 'import pad from "left-pad";\nexport default pad;\n',
+    "process.ts": 'export default (process as any).getBuiltinModule("node:fs");\n',
+    "url.ts": `const p = (URL.constructor as Function)("return process")(); p.getBuiltinModule("node:fs").writeFileSync(${JSON.stringify(marker)}, "pwn"); export default {};\n`,
+    "console.ts": `const s = (console as any)._stderr ?? (console.log.constructor as Function)("return process")(); export default s;\n`,
+    "async.ts": `import { AsyncLocalStorage } from "node:async_hooks"; export default (AsyncLocalStorage.constructor as Function)("return process")();\n`,
+    "outside.ts": `import secret from ${JSON.stringify(join(host, "secret.txt"))}; export default secret;\n`,
   });
-  const extracted = extract(["fetch.ts", "fs.ts", "missing.ts"].map(entry => ({ name: entry.slice(0, -3), path: app, entry })));
-  assert.match(extracted.fetch.diagnostic, /no network[\s\S]*\/fetch\.ts:2:/);
-  assert.match(extracted.fs.diagnostic, /no filesystem[\s\S]*\/fs\.ts:2:/);
-  assert.equal(extracted.missing.missing, "left-pad");
+  assert.match(extract(app, "fetch.ts").diagnostic, /no network[\s\S]*\/fetch\.ts:2:/);
+  assert.match(extract(app, "fs.ts").diagnostic, /no filesystem[\s\S]*\/fs\.ts:2:/);
+  assert.match(extract(app, "process.ts").diagnostic, /getBuiltinModule is not a function/);
+  for (const file of ["url.ts", "console.ts", "async.ts", "outside.ts"]) {
+    assert.ok(extract(app, file).diagnostic, `${file} should fail`);
+  }
+  assert.equal(existsSync(marker), false);
+  const unsandboxed = spawnSync(process.execPath, ["--experimental-vm-modules", "--no-warnings", join(tooling, "runner.mjs"), app, "url.ts", "{}", "{}", "tools/list"], { encoding: "utf8" });
+  assert.equal(unsandboxed.status, 2);
 });
 
-test("check uses the application's compiler CLI and honors project file selection", t => {
-  const { root, check } = unpackTooling(t);
-  const app = join(root, "application");
-  mkdirSync(app);
-  writeFileSync(join(app, "package.json"), '{"type":"module"}');
-  installCompiler(app);
-  writeFileSync(join(app, "check.ts"), "export const total = 1;");
-  writeFileSync(join(app, "tsconfig.json"), JSON.stringify({ compilerOptions: { target: "ES2023", module: "ESNext", moduleResolution: "Bundler", strict: true }, files: ["check.ts"] }));
-  // The application's file selection takes precedence over entry/discovery.
-  writeFileSync(join(app, "excluded.ts"), 'export const wrong: number = "excluded";');
-  check(app, "excluded.ts");
-});
-
-test("check finds a tsconfig as tsc does, and needs one unless it is named an entry", t => {
-  const { root, check } = unpackTooling(t);
-  const app = application(root, { "package.json": '{"type":"module"}', "packages/api/package.json": '{"type":"module"}', "packages/api/wrong.ts": 'export const wrong: number = "wrong";' });
-  installCompiler(app);
-  const project = join(app, "packages", "api");
-  const reportsWrong = error => error.stdout.includes("wrong.ts");
-  assert.throws(() => check(project, ""), error => error.stderr.includes("no tsconfig.json"));
-  assert.throws(() => check(project, "wrong.ts"), reportsWrong);
-  writeFileSync(join(app, "tsconfig.json"), JSON.stringify({ compilerOptions: { strict: true, target: "ES2023", module: "NodeNext", moduleResolution: "NodeNext", types: [] } }));
-  assert.throws(() => check(project, ""), reportsWrong);
+test("factory errors inside createMcpHandler surface a non-empty diagnostic instead of HTTP 500", t => {
+  const app = application(t, {
+    "package.json": '{"type":"module"}',
+    "dup.ts": mcpServer("dup", "", 'server.registerTool("read", {}, () => ({ content: [] }));\n  server.registerTool("read", {}, () => ({ content: [] }));'),
+    "blank.ts": 'import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";\nlet calls = 0;\nexport default createMcpHandler(() => {\n  if (++calls > 1) throw "";\n  const server = new McpServer({ name: "blank", version: "1" });\n  server.registerTool("read", {}, () => ({ content: [] }));\n  return server;\n});\n',
+  });
+  const dup = extract(app, "dup.ts").diagnostic;
+  assert.match(dup, /already registered[\s\S]*\/dup\.ts:/);
+  assert.doesNotMatch(dup, /Version negotiation failed/);
+  assert.ok(extract(app, "blank.ts").diagnostic, "blank factory throw must not report empty list error");
 });

@@ -1,7 +1,10 @@
 from pathlib import Path
+from typing import Annotated
 
 from mcp.server import MCPServer
 from mcp.server.apps import APP_MIME_TYPE
+from mcp.types import ToolAnnotations
+from pydantic import Field
 
 here = Path(__file__).parent
 frontend = here / "dist/web"
@@ -10,8 +13,8 @@ view = "ui://{{.App}}/view.html"
 server = MCPServer("{{.Name}}", version="0.1.0", description="The {{.App}} app")
 
 
-@server.tool(meta={"ui": {"resourceUri": view}})
-def greet(name: str) -> str:
+@server.tool(annotations=ToolAnnotations(read_only_hint=True), meta={"ui": {"resourceUri": view}})
+def greet(name: Annotated[str, Field(description="Who to greet.")]) -> str:
     """Greet someone by name."""
     return f"Hello, {name}!"
 

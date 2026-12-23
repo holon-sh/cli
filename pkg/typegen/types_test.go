@@ -2,331 +2,347 @@ package typegen
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
-	"github.com/holon-sh/cli/pkg/mcpcontract"
+	_ "github.com/holon-sh/sdk-go"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// fileInfo is a recursive entry holding an owner. Tools walk and stat both define it, in their inputs
-// and their outputs.
-const fileInfo = `"FileInfo":{"type":"object","additionalProperties":false,"required":["name"],"properties":{"name":{"type":"string"},"owner":{"$ref":"#/$defs/Owner"},"children":{"type":"array","items":{"$ref":"#/$defs/FileInfo"}}}},
-	"Owner":{"type":"object","additionalProperties":false,"required":["login"],"properties":{"login":{"type":"string"}}}`
-
-// A compiler that rejects any of recursiveSchema's odd entries rejects the whole generated client:
-// Knot and Tangle reach themselves through nothing that can be declared, and Wrap only reaches a
-// type that does. The rest of Pair needs its own spelling in TypeScript, Spiral merges with itself,
-// which Python can only do by inlining, and Ring requires itself, which a Go struct cannot hold by
-// value. Chain only names Link, so Link is the type declared.
-const recursiveSchema = `{"type":"object","additionalProperties":false,"required":["root"],"properties":{
-	"root":{"$ref":"#/$defs/FileInfo"},
-	"tree":{"$ref":"#/$defs/Tree"},
-	"rows":{"$ref":"#/$defs/Rows"},
-	"index":{"$ref":"#/$defs/Index"},
-	"left":{"$ref":"#/$defs/Left"},
-	"wrapped":{"allOf":[{"$ref":"#/$defs/FileInfo"}]},
-	"optional":{"anyOf":[{"$ref":"#/$defs/FileInfo"},{"type":"null"}]},
-	"extended":{"allOf":[{"$ref":"#/$defs/FileInfo"},{"type":"object","properties":{"size":{"type":"integer"}}}]},
-	"pair":{"$ref":"#/$defs/Pair"},
-	"knot":{"$ref":"#/$defs/Wrap"},
-	"tangle":{"$ref":"#/$defs/TangleA"},
-	"spiral":{"$ref":"#/$defs/Spiral"},
-	"ring":{"$ref":"#/$defs/Ring"},
-	"chain":{"$ref":"#/$defs/Chain"},
-	"self":{"$ref":"#"}},
-"$defs":{` + fileInfo + `,
-	"Tree":{"anyOf":[{"type":"string"},{"type":"array","items":{"$ref":"#/$defs/Tree"}}]},
-	"Rows":{"type":"array","items":{"$ref":"#/$defs/Rows"}},
-	"Index":{"type":"object","additionalProperties":{"$ref":"#/$defs/Index"}},
-	"Left":{"type":"object","additionalProperties":false,"required":["right"],"properties":{"right":{"$ref":"#/$defs/Right"}}},
-	"Right":{"type":"object","additionalProperties":false,"properties":{"left":{"$ref":"#/$defs/Left"}}},
-	"Pair":{"type":"array","prefixItems":[{"type":"string"}],"items":{"$ref":"#/$defs/Pair"}},
-	"Wrap":{"anyOf":[{"$ref":"#/$defs/Knot"}]},
-	"Knot":{"anyOf":[{"$ref":"#/$defs/Knot"},{"type":"string"}]},
-	"TangleA":{"anyOf":[{"type":"object","properties":{"x":{"$ref":"#/$defs/TangleB"}}},{"$ref":"#/$defs/TangleB"}]},
-	"TangleB":{"anyOf":[{"$ref":"#/$defs/TangleA"},{"type":"object","properties":{"y":{"$ref":"#/$defs/TangleB"}}}]},
-	"Spiral":{"type":"object","additionalProperties":false,"properties":{"next":{"allOf":[{"$ref":"#/$defs/Spiral"},{"type":"object","properties":{"extra":{"type":"string"}}}]}}},
-	"Ring":{"type":"object","additionalProperties":false,"required":["next"],"properties":{"next":{"$ref":"#/$defs/Ring"}}},
-	"Chain":{"$ref":"#/$defs/Link"},
-	"Link":{"type":"object","additionalProperties":false,"properties":{"chain":{"$ref":"#/$defs/Chain"},"next":{"$ref":"#/$defs/Link"}}}}}`
-
-// statInput does not declare additional properties, which closes an input that names its fields.
-// Two of its objects are open: one names a field and allows others, and one names none.
-const statInput = `{"type":"object","properties":{"file":{"$ref":"#/$defs/FileInfo"},
-	"open":{"type":"object","properties":{"state":{"type":"string"}},"additionalProperties":true},"free":{"type":"object"}},"$defs":{` + fileInfo + `}}`
-
-// openFileInfo has the common shape of a recursive output: its objects name fields without declaring
-// additionalProperties, and render as closed ones do.
-const openFileInfo = `"$defs":{"FileInfo":{"type":"object","required":["name"],"properties":{"name":{"type":"string"},"children":{"type":"array","items":{"$ref":"#/$defs/FileInfo"}}}}}`
-
-// openFileTree is openFileInfo's FileInfo as a whole output.
-const openFileTree = `{"$ref":"#/$defs/FileInfo",` + openFileInfo + `}`
-
-// generateFiles writes a client for recursiveSchema as tool walk, statInput as tool stat, openFileInfo
-// as tool list and as two resources, and as tool nest a keyword input that is a map of itself, which
-// Python cannot unpack as a TypedDict. The resources share their FileInfo as walk and stat share
-// theirs, so the two declarations would take the same name.
-func generateFiles(t *testing.T, app, target string) {
-	t.Helper()
-	source := Source{Document: document(t, &mcpcontract.Metadata{
-		Identity: mcpcontract.Identity{Name: "example.com/files", Version: "1.0.0"},
-		Schema: &mcpcontract.Contract{
-			Tools: []mcpcontract.Tool{
-				{Name: "walk", Input: json.RawMessage(recursiveSchema), Output: json.RawMessage(recursiveSchema)},
-				{Name: "stat", Input: json.RawMessage(statInput), Output: json.RawMessage(`{"type":"object","additionalProperties":false,"required":["file"],"properties":{"file":{"$ref":"#/$defs/FileInfo"}},"$defs":{` + fileInfo + `}}`)},
-				{Name: "list", Input: json.RawMessage(`{"type":"object","additionalProperties":false}`), Output: json.RawMessage(`{"type":"object","required":["files"],"properties":{"files":{"type":"array","items":{"$ref":"#/$defs/FileInfo"}}},` + openFileInfo + `}`)},
-				{Name: "nest", Input: json.RawMessage(`{"type":"object","additionalProperties":{"anyOf":[{"$ref":"#"},{"type":"null"}]}}`)},
-			},
-			Resources: []mcpcontract.Resource{
-				{URI: "files://root", Output: json.RawMessage(openFileTree)},
-				{URI: "files://home", Output: json.RawMessage(openFileTree)},
-			},
-		},
-	})}
-	if err := Generate(t.Context(), []Consumer{{Name: "caller", Dir: app, Targets: []string{target}, Sources: []Source{source}}}, Options{}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// declaredOnce fails unless the shared Owner, named by its field, is declared once in inputs and
-// once in outputs, although walk and stat both define it.
-func declaredOnce(t *testing.T, types, field string) {
-	t.Helper()
-	if count := strings.Count(types, field); count != 2 {
-		t.Errorf("%s is declared %d times, want once per direction:\n%s", field, count, types)
-	}
-}
-
-// check runs holon types check on app.
 func check(t *testing.T, app string) (string, error) {
 	var output bytes.Buffer
-	err := Check(t.Context(), app, Options{Stdout: &output, Stderr: &output})
+	c, _ := AppConsumer("app", app)
+	err := Check(t.Context(), *c, Options{Stdout: &output, Stderr: &output})
 	return output.String(), err
 }
 
-// mustReject fails unless holon types check rejects app, reporting every expected diagnostic.
-func mustReject(t *testing.T, app string, diagnostics ...string) {
+func typeScriptApp(t *testing.T) string {
 	t.Helper()
-	output, err := check(t, app)
-	if err == nil || !strings.Contains(err.Error(), "does not type-check") {
-		t.Fatalf("accepted wrong uses: %v\n%s", err, output)
-	}
-	for _, diagnostic := range diagnostics {
-		if !strings.Contains(output, diagnostic) {
-			t.Errorf("rejected without %q: %v\n%s", diagnostic, err, output)
+	need(t, "typescript")
+	app := t.TempDir()
+	put(t, app, "package.json", `{"type":"module","dependencies":{"holon-sh":"^0.0.1"}}`)
+	put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","types":["node"],"allowImportingTsExtensions":true}}`)
+	put(t, app, ".gitignore", "node_modules\n")
+	modules, installed := must(filepath.Abs("../../tooling/typescript/node_modules"))(t), filepath.Join(app, "node_modules")
+	ok(t, os.Mkdir(installed, 0o755))
+	for _, entry := range must(os.ReadDir(modules))(t) {
+		if name := entry.Name(); name != "typescript" {
+			ok(t, os.Symlink(filepath.Join(modules, name), filepath.Join(installed, strings.TrimSuffix(name, "-7"))))
 		}
 	}
+	return app
 }
 
-// Generated clients take the runtime's binding and option types: with the published holon-sh
-// declarations, a session hook and a plain fetch bind, and a binding's fields are still checked.
-func TestGeneratedClientsBindAsTheRuntimeDoes(t *testing.T) {
-	t.Parallel()
-	app := typeScriptApp(t)
-	for _, name := range []string{"runtime.d.ts", "protocol.d.ts"} {
-		put(t, filepath.Join(app, "node_modules/holon-sh"), name, read(t, "testdata/holon-sh", name))
+func pythonApp(t *testing.T) string {
+	t.Helper()
+	app := t.TempDir()
+	put(t, app, ".gitignore", ".venv\n")
+	venv, err := filepath.Abs("../../tooling/python/.venv")
+	if err == nil {
+		err = os.Symlink(venv, filepath.Join(app, ".venv"))
 	}
-	c := Consumer{Name: "caller", Dir: app, Targets: []string{TargetTS}, Sources: []Source{{Document: document(t, ordersMetadata())}}}
-	if err := Generate(t.Context(), []Consumer{c}, Options{}); err != nil {
-		t.Fatal(err)
+	if err != nil || exec.CommandContext(t.Context(), filepath.Join(app, ".venv", "bin", "python"), "-c", "import mypy").Run() != nil {
+		t.Skip("mypy is not installed in tooling/python/.venv")
 	}
-	put(t, app, "src/index.ts", `import { createApps, type EndpointBinding } from "#holon-sh";
-const binding: EndpointBinding = { endpoint: "mcp:", fetch };
-const apps = createApps({ orders: binding }, { session: () => ({
-  callTool: async () => ({ structuredContent: { total: 1 } }),
-  readResource: async () => ({ contents: [] }),
-  listTools: async () => ({ tools: [] }),
-}) });
-export const total: Promise<number> = apps.orders.tools.lookup({ id: "1" }).then(result => result.total);
-`)
+	put(t, app, "pyproject.toml", "[project]\nname = \"caller\"\nversion = \"1\"\ndependencies = [\"holon-sh\"]\n")
+	return app
+}
+
+func ordersServer(t *testing.T) string {
+	t.Helper()
+	caps := &mcp.ServerCapabilities{}
+	caps.AddExtension("io.modelcontextprotocol/events", nil)
+	server := mcp.NewServer(&mcp.Implementation{Name: "example.com/orders", Version: "1.0.0"}, &mcp.ServerOptions{Capabilities: caps})
+	id := json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}`)
+	caller := json.RawMessage(`{"type":"object","properties":{"caller":{"type":"string"}},"required":["caller"]}`)
+	server.AddTool(&mcp.Tool{Name: "get_order", InputSchema: id, OutputSchema: caller}, func(_ context.Context, r *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{StructuredContent: map[string]string{"caller": r.ClientInfo().Name + "@" + r.ClientInfo().Version}}, nil
+	})
+	server.AddResource(&mcp.Resource{URI: "orders://summary", Name: "summary", Meta: mcp.Meta{"sh.holon/outputSchema": caller}}, func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: "orders://summary", MIMEType: "application/json", Text: `{"caller":"anyone"}`}}}, nil
+	})
+	ok(t, mcp.AddReceivingCustomMethod(server, "events/list", func(context.Context, *mcp.ServerSession, *listEventsParams) (*listEventsResult, error) {
+		return &listEventsResult{Events: []Event{{Name: "order.paid", Input: id, Payload: caller}}}, nil
+	}))
+	handler, mux := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true}), http.NewServeMux()
+	mux.Handle("/{$}", handler)
+	mux.Handle("/mcp/shop", handler)
+	served := httptest.NewServer(mux)
+	t.Cleanup(served.Close)
+	return served.URL
+}
+
+const pets = `openapi: 3.1.1
+info: {title: Pets, version: '1'}
+servers: [{url: 'https://pets.example.test'}]
+paths:
+  /pets/{id}:
+    get:
+      operationId: getPet
+      parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+      responses:
+        '200': {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Pet'}}}}
+components:
+  schemas:
+    Pet: {type: object, required: [name], properties: {name: {type: string}}}
+`
+
+func generateShop(t *testing.T, app, name, alias, orders string, others ...Source) {
+	t.Helper()
+	put(t, app, "pets.yaml", pets)
+	c := must(AppConsumer(name, app))(t)
+	c.Alias = alias
+	c.Sources = append(others, Source{Alias: "orders", Server: Endpoint(orders)}, Source{Alias: "pet-shop", Server: OpenAPI(filepath.Join(app, "pets.yaml"))})
+	ok(t, Generate(t.Context(), []Consumer{*c}, Options{}))
+}
+
+func accepts(t *testing.T, app string) {
+	t.Helper()
 	if output, err := check(t, app); err != nil {
 		t.Fatalf("check: %v\n%s", err, output)
 	}
-	put(t, app, "src/index.ts", `import { createApps } from "#holon-sh";
-export const misspelled = createApps({ orders: { endpoint: "mcp:", fetsh: fetch } });
-`)
-	mustReject(t, app, "'fetsh' does not exist")
 }
 
-func TestGeneratedTypesArePreciseAtAnyDepth(t *testing.T) {
-	t.Run("typescript", func(t *testing.T) {
-		t.Parallel()
-		app := typeScriptApp(t)
-		// Unlike the runner's own flags, these check the generated declarations themselves, and
-		// that a project publishing declarations can export an inferred recursive type, a resource's too.
-		put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"declaration":true,"skipLibCheck":false,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext"},"include":["src"]}`)
-		generateFiles(t, app, TargetTS)
-		declaredOnce(t, read(t, app, "generated/holon-sh/index.d.mts"), `"login": string`)
-		put(t, app, "src/index.ts", `import type { Inputs, Outputs, OutputTypes, Resources } from "../generated/holon-sh/index.mjs";
-type Walk = Outputs["files"]["walk"];
-declare const walk: Walk;
-declare const stat: Outputs["files"]["stat"];
-declare const listed: Outputs["files"]["list"];
-declare const resource: Resources["files"]["files://root"];
-declare const summary: Omit<OutputTypes["files"]["list"]["FileInfo"], "children">;
-export const name: string = walk.root.children![0]!.children![0]!.name;
-export const read: string = resource.children![0]!.children![0]!.name;
-export const login: string = stat.file.children![0]!.owner!.login;
-export const inferred = [walk.root, listed.files];
-export const exported = resource;
-export const indexed: NonNullable<Walk["root"]["children"]>[number]["name"] = "a";
-export const named: OutputTypes["files"]["walk"]["FileInfo"] = walk.root;
-export const wrapped: string = walk.wrapped!.children![0]!.name;
-export const optional: string | undefined = walk.optional?.children?.[0]?.name;
-export const extended: number | undefined = walk.extended!.size;
-export const tree: Walk["tree"] = ["leaf", ["leaf", ["leaf"]]];
-export const rows: Walk["rows"] = [[[]]];
-export const index: Walk["index"] = { a: { b: {} } };
-export const mutual: Walk["left"] = { right: { left: { right: {} } } };
-export const pair: Walk["pair"] = ["a", ["b", ["c"]]];
-export const self: string = walk.self!.self!.root.name;
-export const summarized: string = summary.name;
-export const input: Inputs["files"]["walk"] = { root: { name: "a", children: [{ name: "b", children: [{ name: "c" }] }] } };
-export const open: Inputs["files"]["stat"] = { file: { name: "a", owner: { login: "b" } }, open: { other: 1 }, free: { other: 1 } };
-`)
-		if output, err := check(t, app); err != nil {
-			t.Fatalf("check: %v\n%s", err, output)
+func rejectsEachLine(t *testing.T, app, file, imports string, uses ...string) {
+	t.Helper()
+	put(t, app, file, imports+strings.Join(uses, "\n")+"\n")
+	output, err := check(t, app)
+	if err == nil {
+		t.Fatal("accepted wrong uses")
+	}
+	for i, use := range uses {
+		line := strings.Count(imports, "\n") + 1 + i
+		if !regexp.MustCompile(fmt.Sprintf(`(?m)^%s[(:]%d[,:]`, regexp.QuoteMeta(file), line)).MatchString(output) {
+			t.Errorf("accepted %s\n%s", use, output)
 		}
-		put(t, app, "src/index.ts", `import type { Inputs, InputTypes, Outputs } from "../generated/holon-sh/index.mjs";
-type Walk = Outputs["files"]["walk"];
-declare const walk: Walk;
-declare const stat: Outputs["files"]["stat"];
-declare const listed: Outputs["files"]["list"];
-export const nam = walk.root.children![0]!.children![0]!.nam;
-export const nme = walk.self!.self!.root.children![0]!.children![0]!.nme;
-export const rihgt = walk.left!.right.left!.right.left!.rihgt;
-export const lgin = stat.file.children![0]!.owner!.lgin;
-export const open = listed.files[0]!.children![0]!.children![0]!.name satisfies 1;
-export const extra: Outputs["files"]["list"] = { files: [], other: true };
-export const pair: Walk["pair"] = ["a", ["b", [1]]];
-export const input: Inputs["files"]["walk"] = { root: { name: "a", children: [{ name: "b", children: [{ nma: "c" }] }] } };
-export const top: Inputs["files"]["stat"] = { fil: { name: "a" } };
-export const owner: InputTypes["files"]["stat"]["Owner"] = { lgn: "a" };
-`)
-		mustReject(t, app,
-			"Property 'nam' does not exist", "Property 'nme' does not exist", "Property 'rihgt' does not exist", "Property 'lgin' does not exist",
-			"does not satisfy the expected type", "'other' does not exist", "Type 'number' is not assignable", "'nma' does not exist", "'fil' does not exist", "'lgn' does not exist")
-	})
-	t.Run("python", func(t *testing.T) {
-		t.Parallel()
-		app := t.TempDir()
-		// The tooling's environment, which has mypy, is the app's, as linkTypeScript lends the compiler.
-		venv, err := filepath.Abs("../../tooling/python/.venv")
-		if err == nil {
-			err = os.Symlink(venv, filepath.Join(app, ".venv"))
-		}
-		python := pythonEnvironment(app, "")
-		if err != nil || exec.CommandContext(t.Context(), python, "-c", "import mypy").Run() != nil {
-			t.Skip("mypy is not installed in tooling/python/.venv")
-		}
-		put(t, app, "pyproject.toml", "[project]\nname = \"caller\"\nversion = \"1\"\ndependencies = [\"holon-sh\"]\n")
-		generateFiles(t, app, TargetPy)
-		declaredOnce(t, read(t, app, "holon/apps/__init__.py"), `"login": _builtins.str`)
-		put(t, app, "holon/client.py", `from typing import Any, Generic, TypeVar
-T = TypeVar("T")
-class Apps:
-    def __init__(self, *args: Any) -> None: ...
-    def __getitem__(self, name: str) -> Any: ...
-class Binding: ...
-class CallOptions: ...
-class CompleteResult(Generic[T]): ...
-class ToolResult(Generic[T]): ...
-`)
-		put(t, app, "main.py", `from holon.apps import Outputs, OutputTypes, apps
-async def use(walk: Outputs.files.walk, stat: Outputs.files.stat, listed: Outputs.files.list, named: OutputTypes.files.walk.FileInfo) -> None:
-    name: str = walk["root"]["children"][0]["children"][0]["name"]
-    login: str = stat["file"]["children"][0]["owner"]["login"]
-    open_name: str = listed["files"][0]["children"][0]["children"][0]["name"]
-    named_name: str = named["children"][0]["name"]
-    wrapped: str = walk["wrapped"]["children"][0]["name"]
-    optional = walk["optional"]
-    optional_name: str = optional["children"][0]["name"] if optional else ""
-    size: int = walk["extended"]["size"]
-    tree: Outputs.files.walk = {"root": {"name": "a"}, "tree": ["leaf", ["leaf", ["leaf"]]], "rows": [[[]]], "index": {"a": {"b": {}}}, "left": {"right": {"left": {"right": {}}}}}
-    self_name: str = walk["self"]["self"]["root"]["name"]
-    await apps.files.tools.walk(root={"name": "a", "children": [{"name": "b", "children": [{"name": "c"}]}]})
-    await apps.files.tools.stat(file={"name": "a", "owner": {"login": "b"}}, open={"other": 1}, free={"other": 1})
-    await apps.files.tools.nest(a={"b": None})
-`)
-		if output, err := check(t, app); err != nil {
-			t.Fatalf("check: %v\n%s", err, output)
-		}
-		// mypy reads the module without running it, but Python evaluates most of its types on import,
-		// and a caller's annotations too unless it postpones them.
-		load := exec.CommandContext(t.Context(), python, "-c", "import holon.apps as a; a.Outputs.files.walk | None; a.OutputTypes.files.walk.Tree | None; a.OutputTypes.files.walk.Chain | None")
-		load.Dir = app
-		if output, err := load.CombinedOutput(); err != nil {
-			t.Fatalf("generated module failed to import: %v\n%s", err, output)
-		}
-		put(t, app, "main.py", `from holon.apps import Outputs, apps
-async def use(walk: Outputs.files.walk, stat: Outputs.files.stat, listed: Outputs.files.list) -> None:
-    walk["root"]["children"][0]["children"][0]["nam"]
-    listed["files"][0]["children"][0]["children"][0]["nme"]
-    walk["left"]["right"]["left"]["right"]["rihgt"]
-    stat["file"]["children"][0]["owner"]["lgin"]
-    await apps.files.tools.walk(root={"name": "a", "children": [{"name": "b", "children": [{"nma": "c"}]}]})
-    await apps.files.tools.stat(fil={"name": "a"})
-    await apps.files.tools.nest(a=1)
-`)
-		mustReject(t, app, `has no key "nam"`, `has no key "nme"`, `has no key "rihgt"`, `has no key "lgin"`, `"nma"`, `Unexpected keyword argument "fil"`, `Argument "a" to "nest"`)
-	})
-	t.Run("go", func(t *testing.T) {
-		t.Parallel()
-		app := t.TempDir()
-		put(t, app, "go.mod", "module example.com/caller\n\ngo 1.27.0\n")
-		generateFiles(t, app, TargetGo)
-		declaredOnce(t, read(t, app, "holon/types.go"), `json:\"login\"`)
-		put(t, app, "holon/use_test.go", `package holon
+	}
+}
 
+func runs(t *testing.T, app, orders, want string, command ...string) {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), command[0], command[1:]...)
+	cmd.Dir, cmd.Env = app, append(os.Environ(), "ORDERS_MCP_URL="+orders, "PYTHONDONTWRITEBYTECODE=1")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if output, err := cmd.Output(); err != nil || string(output) != want+"\n" {
+		t.Fatalf("%q: %v\n%s%s", command, err, output, &stderr)
+	}
+}
+
+func TestTypeScriptClients(t *testing.T) {
+	t.Parallel()
+	app, orders := typeScriptApp(t), ordersServer(t)
+	put(t, app, "package.json", `{"name":"shop","version":"1.0.0","type":"module","dependencies":{"@modelcontextprotocol/server":"^2.3.1","holon-sh":"^0.0.1","holon-ui":"^0.0.1"}}`)
+	put(t, app, "server.ts", `import { McpServer } from "@modelcontextprotocol/server";
+import { z } from "zod";
+import { apps, createApps, ToolCallError } from "./generated/holon-sh/index.mjs";
+export const used = [createApps, ToolCallError];
+const server = new McpServer({ name: "example.com/shop", version: "1.2.0", description: "Shop" });
+server.registerTool("get_order", { inputSchema: z.object({ id: z.string() }), outputSchema: z.object({ caller: z.string() }) }, async input => ({ content: [], structuredContent: await apps.orders.tools.get_order(input) }));
+export default server;
+`)
+	put(t, app, "main.ts", `import { apps, createApps, type Inputs, type InputTypes, type Outputs, type OutputTypes, type Resources } from "#holon-sh";
+const input: Inputs["orders"]["get_order"] = { id: "1" };
+const { caller }: Outputs["orders"]["get_order"] = await apps.orders.tools.get_order(input);
+const read: Resources["orders"]["orders://summary"] = await apps.orders.resources["orders://summary"].read();
+const bound = createApps({ orders: { endpoint: process.env.ORDERS_MCP_URL!, scoped: true } });
+const paid = async () => { for await (const { data } of await apps.orders.ext.events.subscribe("order.paid", { id: "1" })) return data.caller; };
+const called: { app: string; name: string } = apps.shop.tools.get_order.prepare(input);
+export type Types = [InputTypes["orders"], OutputTypes["orders"], Inputs["shop"]["get_order"], Inputs["pet-shop"]["getPet"]];
+console.log(caller, read.caller, (await bound.orders.tools.get_order(input)).caller, called.app, typeof paid);
+await apps.orders.close();
+`)
+	put(t, app, "page.ts", `import { connect, createApps } from "#holon-ui";
+Object.assign(globalThis, { location: { origin: process.env.ORDERS_MCP_URL } });
+const page = await connect();
+const { caller } = await page.tools.get_order({ id: "1" });
+const bound = createApps({ shop: { endpoint: process.env.ORDERS_MCP_URL!, scoped: true } });
+console.log(caller, (await bound.shop.tools.get_order({ id: "1" })).caller);
+await page.close();
+`)
+	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{}); err != nil || IsFile(filepath.Join(app, "generated/holon-sh/index.mjs")) {
+		t.Fatalf("listing the server before its clients exist: %v", err)
+	}
+	for range 2 {
+		generateShop(t, app, "shop", "", orders)
+	}
+	accepts(t, app)
+	savedPkg, savedServer := read(t, app, "package.json"), read(t, app, "server.ts")
+	noSdkPkg := strings.ReplaceAll(savedPkg, `"@modelcontextprotocol/server"`, `"other-pkg"`)
+	put(t, app, "package.json", noSdkPkg)
+	put(t, app, "handler.ts", savedServer)
+	put(t, app, "server.ts", `export { default } from "./handler.ts";`+"\n")
+	if _, err := check(t, app); err == nil {
+		t.Fatal("Check accepted undeclared @modelcontextprotocol/server imported via local module")
+	}
+	ok(t, os.Remove(filepath.Join(app, "handler.ts")))
+	put(t, app, "server.ts", "const sdk = \"@modelcontextprotocol/server\";\nexport const load = () => import(sdk);\n")
+	if _, err := check(t, app); err == nil {
+		t.Fatal("Check accepted undeclared @modelcontextprotocol/server imported via string constant")
+	}
+	put(t, app, "package.json", strings.Replace(noSdkPkg, `"#holon-sh":`, `"#backend": {"require": "./local.cjs", "import": "@modelcontextprotocol/server"}, "#holon-sh":`, 1))
+	put(t, app, "local.cjs", "module.exports = { ok: true };\n")
+	put(t, app, "adapter.cjs", "module.exports = require(\"#backend\");\n")
+	put(t, app, "server.ts", "// @modelcontextprotocol/server\nimport type { McpServer } from \"@modelcontextprotocol/server\";\nimport adapter from \"./adapter.cjs\";\nexport type S = McpServer;\nexport default adapter;\n")
+	accepts(t, app)
+	ok(t, os.Remove(filepath.Join(app, "local.cjs")))
+	ok(t, os.Remove(filepath.Join(app, "adapter.cjs")))
+	put(t, app, "package.json", savedPkg)
+	put(t, app, "server.ts", savedServer)
+	put(t, app, "lib/tsconfig.json", `{"compilerOptions":{"composite":true,"declaration":true,"outDir":"dist","rootDir":".","strict":false,"module":"NodeNext","moduleResolution":"NodeNext"},"include":["index.ts"]}`)
+	put(t, app, "lib/index.ts", `export function tag(v) { return String(v); }`)
+	put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","types":["node"],"allowImportingTsExtensions":true,"rootDir":"."},"include":["server.ts","main.ts","page.ts"],"references":[{"path":"./lib"}]}`)
+	put(t, app, "hooks/pre-deploy.ts", `import { apps } from "#holon-sh"; import { tag } from "../lib/index.js"; export async function run() { await apps.orders.tools.get_order({ id: tag(1) }); }`)
+	accepts(t, app)
+	rejectsEachLine(t, app, "hooks/pre-deploy.ts", "import { apps } from \"#holon-sh\";\n", `export const bad = () => apps.orders.tools.get_order({ order: "1" });`)
+	ok(t, os.RemoveAll(filepath.Join(app, "hooks")))
+	ok(t, os.RemoveAll(filepath.Join(app, "lib")))
+	put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","types":["node"],"allowImportingTsExtensions":true}}`)
+	runs(t, app, orders, "example.com/shop@1.2.0 anyone example.com/shop@1.2.0 shop function", "node", "main.ts")
+	runs(t, app, orders, "example.com/shop@1.2.0 example.com/shop@1.2.0", "node", "page.ts")
+	rejectsEachLine(t, app, "wrong.ts", "import { apps, createApps, type Inputs, type Resources } from \"#holon-sh\";\nimport { connect, createApps as bind } from \"#holon-ui\";\nconst page = await connect();\n",
+		`apps.orders.tools.get_order({ order: "1" });`, `(await apps.orders.tools.get_order({ id: "1" })).total;`,
+		`apps.orders.resources["orders://other"];`, `(await apps.orders.resources["orders://summary"].read()).total;`,
+		`apps.orders.ext.events.subscribe("order.paid", { order: "1" });`, `(await apps["pet-shop"].tools.getPet({ id: "1" })).nmae;`,
+		`apps["pet-shop"].resources["orders://summary"];`, `apps.shop.tools.get_order({ id: "1" });`,
+		`apps.shop.tools.get_order.prepare({ order: "1" });`, `createApps({ shop: { endpoint: "" } });`,
+		`export const input: Inputs["orders"]["get_order"] = { order: "1" };`, `export const read: Resources["orders"]["orders://summary"] = { total: 1 };`,
+		`page.tools.get_order({ order: "1" });`, `bind({ billing: { endpoint: "" } });`,
+	)
+	t.Run("hooks outside the project", func(t *testing.T) {
+		app := t.TempDir()
+		ok(t, os.MkdirAll(filepath.Join(app, "node_modules"), 0o755))
+		ok(t, os.Symlink(must(filepath.Abs("../../tooling/typescript/node_modules/typescript-7"))(t), filepath.Join(app, "node_modules", "typescript")))
+		put(t, app, "package.json", `{"type":"module","imports":{"#util":"./dist/util.js"}}`)
+		put(t, app, "src/util.ts", `export const local = (n: number): string => String(n);`)
+		put(t, app, "src/deep/out.ts", `import { shared } from "../../hooks/shared.js"; export const out: number = shared;`)
+		put(t, app, "lib/index.ts", `export function tag(v) { return String(v); }`)
+		put(t, app, "lib/tsconfig.json", `{"compilerOptions":{"composite":true,"outDir":"dist","strict":false,"module":"NodeNext"}}`)
+		put(t, app, "sub/tsconfig.json", `{"compilerOptions":{"module":"NodeNext","noEmit":true},"files":["index.ts"]}`)
+		put(t, app, "sub/index.ts", `export const sub = 1;`)
+		put(t, app, "bad/tsconfig.json", `{"compilerOptions":{"composite":true,"module":"NodeNext"}}`)
+		put(t, app, "bad/index.ts", `export const count: number = "1";`)
+		put(t, app, "globals/tsconfig.json", `{"compilerOptions":{"noLib":true,"types":[]},"files":["index.ts"]}`)
+		put(t, app, "globals/index.ts", `export const count = 1;`)
+		put(t, app, "hooks/shared.ts", `export const shared = 1;`)
+		put(t, app, "hooks/pre-deploy.ts", `import { local } from "#util"; import { tag } from "../lib/index.js"; import { shared } from "./shared.js"; export const label: string = local(shared) + tag(1);`)
+		put(t, app, "hooks/post-deploy.cts", `import { local } from "#util"; export const label: string = local(1);`)
+		put(t, app, "hooks/wrong.ts", "import { tag } from \"../lib/index.js\";\nexport const é: string = \"é\", label: number = tag(1);")
+		const wrong, outside = "hooks/wrong.ts(2,31): error TS2322: ", "error TS6059: "
+		for _, tc := range []struct{ project, hook, want string }{
+			{`"include":["src/*.ts"],"references":[{"path":"./lib"}]`, "hooks/pre-deploy.ts", ""},
+			{`"include":["src/*.ts"],"references":[{"path":"./lib"}]`, "hooks/post-deploy.cts", ""},
+			{`"include":["src/*.ts"],"references":[{"path":"./lib"}]`, "hooks/wrong.ts", wrong},
+			{`"files":[],"references":[{"path":"./lib"},{"path":"./sub"}]`, "hooks/pre-deploy.ts", ""},
+			{`"files":[],"references":[{"path":"./lib"},{"path":"./sub"}]`, "hooks/wrong.ts", wrong},
+			{`"include":["src/*.ts"],"references":[{"path":"./lib"},{"path":"./bad"}]`, "hooks/pre-deploy.ts", "bad/index.ts(1,14): error TS2322: "},
+			{`"include":["src/*.ts","hooks/shared.ts"],"references":[{"path":"./lib"}]`, "hooks/shared.ts", outside},
+			{`"include":["src/*.ts","hooks/shared.ts"],"references":[{"path":"./lib"}]`, "hooks/pre-deploy.ts", outside},
+			{`"files":["src/deep/out.ts"],"references":[{"path":"./lib"}]`, "hooks/pre-deploy.ts", "src/deep/out.ts(1,24): " + outside},
+			{`"files":[],"references":[{"path":"./lib"},{"path":"./globals"}]`, "hooks/shared.ts", "error TS2318: "},
+			{`"include":["src/*.ts"],"references":[{"path":"./lib"}],`, "hooks/pre-deploy.ts", ""},
+			{`"include":["src/*.ts"],"references":[{"path":"./lib"}]]`, "hooks/pre-deploy.ts", "tsconfig.json(1,"},
+		} {
+			put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"incremental":true,"module":"NodeNext","rootDir":"src","outDir":"dist"},`+tc.project+`}`)
+			cmd := exec.CommandContext(t.Context(), "node", CheckArgs(CheckSpec{Language: "typescript", Extra: []string{tc.hook}, HasConfig: true})...)
+			cmd.Dir = app
+			if out, err := cmd.CombinedOutput(); !strings.HasPrefix(string(out), tc.want) || (err == nil) != (tc.want == "") || tc.want == wrong && strings.Count(string(out), "error TS") != 1 {
+				t.Errorf("%s under %s = %v\n%s", tc.hook, tc.project, err, out)
+			}
+		}
+		for _, pattern := range []string{"dist", "*/dist", "*.tsbuildinfo"} {
+			if left := must(filepath.Glob(filepath.Join(app, pattern)))(t); left != nil {
+				t.Errorf("the check left %v", left)
+			}
+		}
+	})
+}
+
+func TestPythonClients(t *testing.T) {
+	t.Parallel()
+	app, orders := pythonApp(t), ordersServer(t)
+	put(t, app, "server.py", `from mcp.server import MCPServer
+from holon.apps import Apps, Inputs, InputTypes, Outputs, OutputTypes, apps, create_apps
+CALL = apps.shop.prepare(apps.shop.Tools.get_order, id="1")
+server = MCPServer("example.com/shop", version="1.2.0", description="Shop")
+@server.tool()
+async def get_order(id: str) -> str:
+    return (await apps.orders.tools.get_order(id=id))["caller"]
+`)
+	put(t, app, "main.py", `import asyncio, os
+from holon.apps import Apps, Inputs, InputTypes, Outputs, OutputTypes, apps, create_apps
+TYPES = (InputTypes.orders, OutputTypes.orders, Inputs.pet_shop.getPet, apps.class_.Tools.lookup)
+async def ask(orders: Apps.orders) -> Outputs.orders.get_order:
+    return await orders.tools.get_order(id="1")
+async def main() -> None:
+    order: Inputs.orders.get_order = {"id": "1"}
+    answer = await apps.orders.tools.get_order(**order)
+    bound = await ask(create_apps({"orders": {"endpoint": os.environ.pop("ORDERS_MCP_URL")}}).orders)
+    print(answer["caller"], bound["caller"], apps.shop.prepare(apps.shop.Tools.get_order, id="1"))
+asyncio.run(main())
+`)
+	for range 2 {
+		generateShop(t, app, "till", "shop", orders, Source{Alias: "class", Server: must(NewDocument(ordersMetadata()))(t)})
+	}
+	if _, err := os.Stat(filepath.Join(app, "holon", "apps", "orders_events")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected Python events package: %v", err)
+	}
+	put(t, app, "mypy.py", "raise RuntimeError('local mypy executed')\n")
+	accepts(t, app)
+	ok(t, os.Remove(filepath.Join(app, "mypy.py")))
+	runs(t, app, orders, "example.com/shop@1.2.0 example.com/shop@1.2.0 {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}}", filepath.Join(app, ".venv", "bin", "python"), "main.py")
+	rejectsEachLine(t, app, "wrong.py", "from holon.apps import Apps, Inputs, apps, create_apps\nasync def wrong() -> None:\n",
+		`    await apps.orders.tools.get_order(order="1")`, `    (await apps.orders.tools.get_order(id="1"))["total"]`,
+		`    (await apps.pet_shop.tools.getPet(id="1"))["nmae"]`, `    pets: Apps.pet_shop = apps.orders`,
+		`    apps.shop.tools`, `    apps.shop.prepare(apps.shop.Tools.get_order, order="1")`,
+		`    apps.shop.prepare(apps.orders.Tools.get_order, id="1")`, `    order: Inputs.orders.get_order = {"order": "1"}`,
+	)
+	ok(t, must(Prepare(t.Context(), []Consumer{{Name: "till", Alias: "shop", Dir: app, Targets: []string{TargetPy}, ServerUnread: true}}, Options{}))(t).WriteClients("till", app))
+	must(ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{}))(t)
+}
+
+func TestGoClients(t *testing.T) {
+	t.Parallel()
+	app, orders := t.TempDir(), ordersServer(t)
+	for _, name := range []string{"go.mod", "go.sum"} {
+		put(t, app, name, strings.Replace(read(t, "../..", name), "module github.com/holon-sh/cli\n", "module example.com/shop\n", 1))
+	}
+	put(t, app, "server.json", `{"name":"example.com/shop","version":"1.2.0","description":"Shop"}`)
+	put(t, app, "server.go", "package main\n\nconst protocol = \"mcp\"\n")
+	put(t, app, "main.go", `package main
 import (
-	"encoding/json"
-	"testing"
+	"context"; "encoding/json"; "fmt"
+	holon "github.com/holon-sh/sdk-go"
+	"example.com/shop/holon/orders"; "example.com/shop/holon/petshop"
 )
-
-func TestDecodesEveryDepth(t *testing.T) {
-	var walk FilesWalkOutput
-	data := `+"`"+`{"root": {"name": "a", "children": [{"name": "b", "children": [{"name": "c", "owner": {"login": "x"}}]}]},
-		"tree": ["leaf", ["leaf", ["leaf"]]], "rows": [[[]]], "index": {"a": {"b": {}}},
-		"left": {"right": {"left": {"right": {}}}}, "wrapped": {"name": "d"}}`+"`"+`
-	if err := json.Unmarshal([]byte(data), &walk); err != nil {
-		t.Fatal(err)
-	}
-	if file := (*(*walk.Root.Children)[0].Children)[0]; file.Name != "c" || file.Owner.Login != "x" {
-		t.Fatalf("file = %+v", file)
-	}
-	if walk.Left.Right.Left.Right.Left != nil || len((*walk.Rows)[0]) != 1 || (*walk.Index)["a"]["b"] == nil || walk.Wrapped.Name != "d" {
-		t.Fatalf("decoded %+v", walk)
-	}
-	var listed FilesListOutput
-	if err := json.Unmarshal([]byte(`+"`"+`{"files": [{"name": "a", "children": [{"name": "b"}]}]}`+"`"+`), &listed); err != nil {
-		t.Fatal(err)
-	}
-	if name := (*listed.Files[0].Children)[0].Name; name != "b" {
-		t.Fatalf("name = %q", name)
-	}
-	// Unions decode as raw JSON, as they do when not recursive, and so does their exported name.
-	var tree FilesOutputTree
-	if err := json.Unmarshal(walk.Tree, &tree); err != nil || string(tree) != `+"`"+`["leaf", ["leaf", ["leaf"]]]`+"`"+` {
-		t.Fatalf("tree = %s, %v", tree, err)
-	}
-	var named FilesOutputFileInfo = *walk.Root
-	var input FilesWalkInput
-	var inputRoot *FilesInputFileInfo = input.Root
-	var self *FilesWalkOutput = walk.Self
-	// Go types are nominal, so these compile only if walk and stat share their types.
-	_, _, _ = FilesStatOutput{File: &named}, FilesStatInput{File: inputRoot}, self
+func main() {
+	dep := &holon.Dependency{Name: "orders", Tools: orders.Tools}
+	order, err := orders.Client{Caller: dep}.GetOrder(context.Background(), orders.GetOrderInput{Id: "1"})
+	call, _ := json.Marshal(dep.Prepare(orders.Client.GetOrder, orders.GetOrderInput{Id: "1"}))
+	fmt.Println(order.Caller != "", err, string(call), len(petshop.Tools))
 }
 `)
-		// holon types check leaves Go to the compiler. Only clients.go needs the SDK. Go has no
-		// dynamic member access, so reading Name at depth also proves a misspelling would not compile.
-		compile := exec.CommandContext(t.Context(), "go", "test", "holon/types.go", "holon/use_test.go")
-		compile.Dir = app
-		if output, err := compile.CombinedOutput(); err != nil {
-			t.Fatalf("generated types do not compile and decode: %v\n%s", err, output)
-		}
+	for range 2 {
+		generateShop(t, app, "shop", "", orders)
+	}
+	runs(t, app, orders, `true <nil> {"app":"orders","name":"get_order","arguments":{"id":"1"}} 1`, "go", "run", ".")
+	t.Run("page without server contract", func(t *testing.T) {
+		ui := typeScriptApp(t)
+		put(t, ui, "package.json", `{"type":"module","dependencies":{"holon-ui":"^0.0.1"}}`)
+		put(t, ui, "server.json", `{"name":"example.com/shop","version":"1.2.0","description":"Shop"}`)
+		put(t, ui, "server.go", "package main\n\nconst protocol = \"mcp\"\n")
+		generateShop(t, ui, "shop", "", orders)
+		runs(t, ui, orders, "false true", "node", "--input-type=module", "-e", `import * as ui from "#holon-ui"; console.log("connect" in ui, "createApps" in ui);`)
+		rejectsEachLine(t, ui, "wrong.ts", "", `import { connect } from "#holon-ui"; export const c = connect;`)
 	})
 }

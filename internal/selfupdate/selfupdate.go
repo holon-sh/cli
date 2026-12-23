@@ -1,0 +1,154 @@
+package selfupdate
+
+import (
+	"archive/tar"
+	"bytes"
+	"cmp"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/holon-sh/cli/internal/clientutil"
+)
+
+const (
+	script    = "https://holonlabs.ai/install.sh"
+	latest    = "https://api.github.com/repos/holon-sh/cli/releases/latest"
+	downloads = "https://github.com/holon-sh/cli/releases/download"
+	interval  = time.Hour
+	maxBytes  = 256 << 20
+)
+
+var client = &http.Client{Timeout: 10 * time.Minute}
+
+func Command(version string) *cobra.Command {
+	return &cobra.Command{
+		Use: "update", Short: "Update holon to the newest release",
+		Long: "Update holon to the newest release.\n\nA holon that " + script + " installed also updates itself in the background, at most once an hour. One installed with npm or pip keeps the version its project pins.",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			path, err := installed()
+			if err != nil {
+				return err
+			}
+			return update(cmd.Context(), cmd.OutOrStdout(), version, path)
+		},
+	}
+}
+
+func Start() {
+	path, err := installed()
+	if err != nil {
+		return
+	}
+	checked := filepath.Join(filepath.Dir(path), "checked")
+	if info, err := os.Stat(checked); err == nil && time.Since(info.ModTime()) < interval {
+		return
+	}
+	if os.WriteFile(checked, nil, 0o644) != nil {
+		return
+	}
+	cmd := exec.Command(path, "update")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if cmd.Start() == nil {
+		go cmd.Wait()
+	}
+}
+
+func installed() (string, error) {
+	home, err := os.UserHomeDir()
+	var exe string
+	if err == nil {
+		exe, err = os.Executable()
+	}
+	if err == nil {
+		exe, err = filepath.EvalSymlinks(exe)
+	}
+	if err != nil {
+		return "", err
+	}
+	if path, err := filepath.EvalSymlinks(filepath.Join(home, ".local", "share", "holon", "holon")); err != nil || path != exe {
+		return "", fmt.Errorf("%s was not installed by %s; update it the way you installed it", exe, script)
+	}
+	return exe, nil
+}
+
+func update(ctx context.Context, out io.Writer, version, path string) error {
+	body, err := clientutil.Get(ctx, client, latest, maxBytes)
+	if err != nil {
+		return err
+	}
+	var release struct {
+		TagName string `json:"tag_name"`
+	}
+	if err := json.Unmarshal(body, &release); err != nil {
+		return fmt.Errorf("%s: %w", latest, err)
+	}
+	newest := strings.TrimPrefix(release.TagName, "v")
+	if newest == version {
+		_, err = fmt.Fprintf(out, "holon %s is the newest release\n", version)
+		return err
+	}
+	if err := install(ctx, newest, path); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(out, "Updated holon %s to %s\n", version, newest)
+	return err
+}
+
+func install(ctx context.Context, version, path string) error {
+	archive := fmt.Sprintf("holon_%s_%s_%s.tar.gz", version, runtime.GOOS, runtime.GOARCH)
+	sums, err := clientutil.Get(ctx, client, downloads+"/v"+version+"/SHA256SUMS", maxBytes)
+	var data []byte
+	if err == nil {
+		data, err = clientutil.Get(ctx, client, downloads+"/v"+version+"/"+archive, maxBytes)
+	}
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(strings.Split(string(sums), "\n"), fmt.Sprintf("%x  %s", sha256.Sum256(data), archive)) {
+		return fmt.Errorf("%s does not match its SHA256SUMS entry", archive)
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return fmt.Errorf("%s: %w", archive, err)
+	}
+	defer gz.Close()
+	for files := tar.NewReader(gz); ; {
+		header, err := files.Next()
+		if errors.Is(err, io.EOF) {
+			return fmt.Errorf("%s has no holon", archive)
+		}
+		if err != nil {
+			return fmt.Errorf("%s: %w", archive, err)
+		}
+		if header.Name != "holon" {
+			continue
+		}
+		file, err := os.CreateTemp(filepath.Dir(path), ".holon-")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(file.Name())
+		_, err = io.Copy(file, files)
+		if err = cmp.Or(err, file.Chmod(0o755), file.Close()); err != nil {
+			return err
+		}
+		return os.Rename(file.Name(), path)
+	}
+}

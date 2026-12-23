@@ -1,10 +1,10 @@
 // Bundle the standalone extractor and check runner into the archive pkg/tooling embeds.
 // Type checking uses the consumer's installed compiler and standard declarations.
 // The output is byte-for-byte reproducible from package-lock.json.
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { build } from "esbuild";
+import { build } from "esbuild-wasm";
 import { zipSync } from "fflate";
 
 const root = dirname(fileURLToPath(import.meta.url));
@@ -21,25 +21,22 @@ for (const path of Object.keys(metafile.inputs)) {
   while (!existsSync(join(directory, "package.json"))) directory = dirname(directory);
   packages.add(directory);
 }
-const notices = [];
-for (const directory of [...packages].sort()) {
+const notices = [...packages].sort().map(directory => {
   const pkg = JSON.parse(readFileSync(join(directory, "package.json"), "utf8"));
-  const licensesIn = directory => readdirSync(directory).filter(f => /^(licen[sc]e|notice)(\.|$)/i.test(f));
-  let licenseDirectory = directory;
-  let licenses = licensesIn(directory);
-  while (!licenses.length && licenseDirectory.includes("node_modules/")) { licenseDirectory = dirname(licenseDirectory); licenses = licensesIn(licenseDirectory); }
-  if (!licenses.length) throw new Error(`Missing license notice for ${relative(root, directory)}`);
-  notices.push(`${pkg.name ?? relative(root, directory)} ${pkg.version ?? ""}\n${licenses.sort().map(name => readFileSync(join(licenseDirectory, name), "utf8")).join("\n")}`);
-}
+  for (let dir = directory; ; dir = dirname(dir)) {
+    const licenses = readdirSync(dir).filter(f => /^(licen[sc]e|notice)(\.|$)/i.test(f));
+    if (licenses.length) return `${pkg.name ?? relative(root, directory)} ${pkg.version ?? ""}\n${licenses.sort().map(name => readFileSync(join(dir, name), "utf8")).join("\n")}`;
+    if (!dir.includes("node_modules/")) throw new Error(`Missing license notice for ${relative(root, directory)}`);
+  }
+});
 
-const files = { "runner.mjs": outputFiles[0].contents, "check.mjs": readFileSync(join(root, "check.mjs")), "THIRD-PARTY-NOTICES.txt": Buffer.from(notices.join("\n\n")) };
+const files = { "runner.mjs": outputFiles[0].contents, "THIRD-PARTY-NOTICES.txt": Buffer.from(notices.join("\n\n")) };
 for (const directory of vendored) {
   for (const file of readdirSync(directory, { recursive: true })) {
     if (/(^|\/)(package\.json|[^/]*\.m?js|licen[sc]e[^/]*)$/i.test(file) && !file.startsWith("src/")) files[`vendor/${relative(root, directory)}/${file}`] = readFileSync(join(directory, file));
   }
 }
 const bytes = zipSync(Object.fromEntries(Object.entries(files).sort(([a], [b]) => a.localeCompare(b)).map(([name, data]) => [name, [new Uint8Array(data), { mtime: new Date(1980, 0, 1) }]])), { level: 9 });
-mkdirSync(destination, { recursive: true });
 const archive = join(destination, "cli-tooling-ts.zip");
 writeFileSync(archive, bytes);
 console.log(relative(process.cwd(), archive));
