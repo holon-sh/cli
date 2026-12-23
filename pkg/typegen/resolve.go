@@ -1997,53 +1997,33 @@ func (p *preparer) resolve(ctx context.Context, source Source) (*Document, error
 	return ResolveDocument(ctx, source, Options{})
 }
 
-func (p *preparer) dependencyClients(c *preparedConsumer, ownIdentity Identity, requires map[string]string) (mapped map[string]string, err error) {
-	language := c.server.language()
-	var target string
+func (p *preparer) dependencyClients(c *preparedConsumer, ownIdentity Identity, requires map[string]string) (map[string]string, error) {
+	target := map[string]string{"typescript": TargetTS, "python": TargetPy, "go": TargetGo}[c.server.language()]
+	contracts := make(map[string]*Contract, len(requires)+1)
+	for alias, ref := range requires {
+		contracts[alias] = p.documents[ref].Schema
+	}
+	own := cmp.Or(c.Alias, c.Name)
+	if !appName.MatchString(own) || requires[own] != "" {
+		own = ""
+	} else {
+		contracts[own] = &Contract{}
+	}
 	var raw map[string][]byte
-	switch language {
-	case "typescript":
-		target = TargetTS
-		contracts := make(map[string]*Contract, len(requires)+1)
-		for alias, ref := range requires {
-			contracts[alias] = p.documents[ref].Schema
-		}
-		ownAlias := cmp.Or(c.Alias, c.Name)
-		if !appName.MatchString(ownAlias) || requires[ownAlias] != "" {
-			ownAlias = ""
-		}
-		if ownAlias != "" {
-			contracts[ownAlias] = &Contract{}
-		}
-		raw, err = typeScriptSlot(TargetTS, ownIdentity, c.Name, ownAlias, contracts)
-	case "python":
-		target = TargetPy
-		contracts := make(map[string]*Contract, len(requires)+1)
-		for alias, ref := range requires {
-			contracts[alias] = p.documents[ref].Schema
-		}
-		ownAlias := cmp.Or(c.Alias, c.Name)
-		if !appName.MatchString(ownAlias) || requires[ownAlias] != "" {
-			ownAlias = ""
-		}
-		if ownAlias != "" {
-			contracts[ownAlias] = &Contract{}
-		}
-		raw, err = pythonSlot(ownIdentity, ownAlias, true, contracts)
-	case "go":
-		target = TargetGo
-		raw, err = c.clients(TargetGo, &Metadata{Identity: ownIdentity, Requires: requires}, p.documents)
-	default:
-		return nil, nil
+	var err error
+	switch target {
+	case TargetTS:
+		raw, err = typeScriptSlot(target, ownIdentity, c.Name, own, contracts)
+	case TargetPy:
+		raw, err = pythonSlot(ownIdentity, own, true, contracts)
+	case TargetGo:
+		raw, err = c.clients(target, &Metadata{Identity: ownIdentity, Requires: requires}, p.documents)
 	}
-	if err != nil {
-		return nil, err
-	}
-	mapped = make(map[string]string, len(raw))
+	mapped := make(map[string]string, len(raw))
 	for rel, content := range raw {
 		mapped[path.Join(slots[target].directory, rel)] = string(content)
 	}
-	return mapped, nil
+	return mapped, err
 }
 
 func (p *preparer) prepareConsumer(ctx context.Context, c *preparedConsumer) error {

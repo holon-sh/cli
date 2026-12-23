@@ -17,6 +17,7 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -509,104 +510,31 @@ func snapshotApp(app manifestApp, snapDir string) (root, fp, entry string, err e
 	return root, fp, entry, err
 }
 
-func stripJSONC(data []byte) []byte {
-	out := make([]byte, 0, len(data))
-	inString, escaped := false, false
-	for i := 0; i < len(data); {
-		c := data[i]
-		if inString {
-			out = append(out, c)
-			if escaped {
-				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == '"' {
-				inString = false
-			}
-			i++
-			continue
-		}
-		if c == '"' {
-			inString = true
-			out = append(out, c)
-			i++
-			continue
-		}
-		if c == '/' && i+1 < len(data) && data[i+1] == '/' {
-			for i += 2; i < len(data) && data[i] != '\n'; i++ {
-			}
-			continue
-		}
-		if c == '/' && i+1 < len(data) && data[i+1] == '*' {
-			for i += 2; i+1 < len(data) && !(data[i] == '*' && data[i+1] == '/'); i++ {
-			}
-			if i+1 < len(data) {
-				i += 2
-			}
-			continue
-		}
-		out = append(out, c)
-		i++
-	}
-	// Strip trailing commas before } or ] outside strings.
-	clean := make([]byte, 0, len(out))
-	inString, escaped = false, false
-	for i := 0; i < len(out); i++ {
-		c := out[i]
-		if inString {
-			clean = append(clean, c)
-			if escaped {
-				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == '"' {
-				inString = false
-			}
-			continue
-		}
-		if c == '"' {
-			inString = true
-			clean = append(clean, c)
-			continue
-		}
-		if c == ',' {
-			j := i + 1
-			for j < len(out) && (out[j] == ' ' || out[j] == '\t' || out[j] == '\r' || out[j] == '\n') {
-				j++
-			}
-			if j < len(out) && (out[j] == '}' || out[j] == ']') {
-				continue
-			}
-		}
-		clean = append(clean, c)
-	}
-	return clean
-}
+var (
+	jsonComments       = regexp.MustCompile(`("(?:[^"\\]|\\.)*")|//[^\n]*|(?s:/\*.*?(?:\*/|$))`)
+	jsonTrailingCommas = regexp.MustCompile(`("(?:[^"\\]|\\.)*")|,(\s*[}\]])`)
+)
 
-func readTSConfigMap(p string) (map[string]any, error) {
+func readTSConfig(p string) (map[string]any, error) {
 	data, err := os.ReadFile(p)
 	if err != nil {
 		return nil, err
 	}
+	data = jsonTrailingCommas.ReplaceAll(jsonComments.ReplaceAll(data, []byte("$1")), []byte("$1$2"))
 	var doc map[string]any
-	if err := json.Unmarshal(stripJSONC(data), &doc); err != nil {
-		return nil, err
-	}
-	return doc, nil
+	err = json.Unmarshal(data, &doc)
+	return doc, err
+}
+
+type tsConfigPatterns struct {
+	dir  string
+	list []string
 }
 
 type resolvedTSConfig struct {
 	compilerOptions map[string]any
-	files           []string
-	hasFiles        bool
-	filesDir        string
-	include         []string
-	hasInclude      bool
-	includeDir      string
-	exclude         []string
-	hasExclude      bool
-	excludeDir      string
-	hasReferences   bool
+	patterns        map[string]tsConfigPatterns
+	references      bool
 }
 
 func stringSliceField(doc map[string]any, key string) ([]string, bool) {
@@ -627,66 +555,42 @@ func stringSliceField(doc map[string]any, key string) ([]string, bool) {
 	return out, true
 }
 
-func resolveTSConfig(cfgPath string, depth int) (resolvedTSConfig, map[string]any, error) {
+func resolveTSConfig(cfgPath string, depth int) (resolvedTSConfig, error) {
+	res := resolvedTSConfig{compilerOptions: map[string]any{}, patterns: map[string]tsConfigPatterns{}}
 	if depth > 8 {
-		return resolvedTSConfig{}, nil, nil
+		return res, nil
 	}
-	doc, err := readTSConfigMap(cfgPath)
+	doc, err := readTSConfig(cfgPath)
 	if err != nil {
-		return resolvedTSConfig{}, nil, err
+		return res, err
 	}
-	res := resolvedTSConfig{compilerOptions: map[string]any{}}
-	cfgDir := filepath.Dir(cfgPath)
-	var parents []string
-	switch ext := doc["extends"].(type) {
-	case string:
+	parents, _ := stringSliceField(doc, "extends")
+	if ext, ok := doc["extends"].(string); ok {
 		parents = []string{ext}
-	case []any:
-		for _, v := range ext {
-			if s, ok := v.(string); ok {
-				parents = append(parents, s)
-			}
-		}
 	}
 	for _, ext := range parents {
 		if !strings.HasPrefix(ext, ".") {
 			continue
 		}
-		parent := filepath.Join(cfgDir, filepath.FromSlash(ext))
-		if !typegen.IsFile(parent) && typegen.IsFile(parent+".json") {
+		parent := filepath.Join(filepath.Dir(cfgPath), filepath.FromSlash(ext))
+		if !typegen.IsFile(parent) {
 			parent += ".json"
 		}
-		if typegen.IsFile(parent) {
-			if base, _, err := resolveTSConfig(parent, depth+1); err == nil {
-				maps.Copy(res.compilerOptions, base.compilerOptions)
-				if base.hasFiles {
-					res.files, res.hasFiles, res.filesDir = base.files, true, base.filesDir
-				}
-				if base.hasInclude {
-					res.include, res.hasInclude, res.includeDir = base.include, true, base.includeDir
-				}
-				if base.hasExclude {
-					res.exclude, res.hasExclude, res.excludeDir = base.exclude, true, base.excludeDir
-				}
-			}
+		if base, err := resolveTSConfig(parent, depth+1); err == nil {
+			maps.Copy(res.compilerOptions, base.compilerOptions)
+			maps.Copy(res.patterns, base.patterns)
 		}
 	}
-	if opts, ok := doc["compilerOptions"].(map[string]any); ok {
-		maps.Copy(res.compilerOptions, opts)
+	opts, _ := doc["compilerOptions"].(map[string]any)
+	maps.Copy(res.compilerOptions, opts)
+	for _, key := range []string{"files", "include", "exclude"} {
+		if list, ok := stringSliceField(doc, key); ok {
+			res.patterns[key] = tsConfigPatterns{filepath.Dir(cfgPath), list}
+		}
 	}
-	if files, ok := stringSliceField(doc, "files"); ok {
-		res.files, res.hasFiles, res.filesDir = files, true, cfgDir
-	}
-	if include, ok := stringSliceField(doc, "include"); ok {
-		res.include, res.hasInclude, res.includeDir = include, true, cfgDir
-	}
-	if exclude, ok := stringSliceField(doc, "exclude"); ok {
-		res.exclude, res.hasExclude, res.excludeDir = exclude, true, cfgDir
-	}
-	if refs, ok := doc["references"].([]any); ok && len(refs) > 0 {
-		res.hasReferences = true
-	}
-	return res, doc, nil
+	refs, _ := doc["references"].([]any)
+	res.references = len(refs) > 0
+	return res, nil
 }
 
 func rebaseTSPatterns(defDir, appPath string, patterns []string) []string {
@@ -764,88 +668,51 @@ func rebaseTSPatterns(defDir, appPath string, patterns []string) []string {
 	return out
 }
 
+func parentTSConfig(appPath string) string {
+	stop := typegen.CheckoutRoot(appPath)
+	for d := filepath.Dir(appPath); d != filepath.Dir(d); d = filepath.Dir(d) {
+		if candidate := filepath.Join(d, "tsconfig.json"); typegen.IsFile(candidate) {
+			return candidate
+		}
+		if d == stop {
+			break
+		}
+	}
+	return ""
+}
+
 func materializeTSConfig(appPath, snapRoot string) error {
-	localCfg := filepath.Join(snapRoot, "tsconfig.json")
-	if typegen.IsFile(localCfg) {
-		doc, err := readTSConfigMap(localCfg)
-		if err != nil {
-			return nil
-		}
-		ext, ok := doc["extends"].(string)
-		if !ok || !strings.HasPrefix(ext, ".") {
-			return nil
-		}
-		target := filepath.Join(appPath, filepath.FromSlash(ext))
-		if clientutil.PathInside(target, appPath) {
-			return nil
-		}
-		resolved, _, err := resolveTSConfig(filepath.Join(appPath, "tsconfig.json"), 0)
-		if err != nil {
+	source, localCfg, doc := filepath.Join(appPath, "tsconfig.json"), filepath.Join(snapRoot, "tsconfig.json"), map[string]any{}
+	local := typegen.IsFile(localCfg)
+	if local {
+		var err error
+		doc, err = readTSConfig(localCfg)
+		ext, _ := doc["extends"].(string)
+		if err != nil || !strings.HasPrefix(ext, ".") || clientutil.PathInside(filepath.Join(appPath, filepath.FromSlash(ext)), appPath) {
 			return nil
 		}
 		delete(doc, "extends")
-		if len(resolved.compilerOptions) > 0 {
-			doc["compilerOptions"] = resolved.compilerOptions
-		}
-		if _, has := doc["exclude"]; !has && resolved.hasExclude {
-			if rebased := rebaseTSPatterns(resolved.excludeDir, appPath, resolved.exclude); len(rebased) > 0 {
-				doc["exclude"] = rebased
-			}
-		}
-		if _, has := doc["include"]; !has && resolved.hasInclude {
-			doc["include"] = rebaseTSPatterns(resolved.includeDir, appPath, resolved.include)
-		}
-		isSolution := resolved.hasReferences && resolved.hasFiles && len(resolved.files) == 0 && !resolved.hasInclude
-		if _, has := doc["files"]; !has && resolved.hasFiles && !isSolution {
-			doc["files"] = rebaseTSPatterns(resolved.filesDir, appPath, resolved.files)
-		}
-		out, err := json.MarshalIndent(doc, "", "  ")
-		if err != nil {
-			return err
-		}
-		return os.WriteFile(localCfg, append(out, '\n'), 0o644)
-	}
-	stop := typegen.CheckoutRoot(appPath)
-	parent := ""
-	for d := filepath.Dir(appPath); d != filepath.Dir(d); d = filepath.Dir(d) {
-		if candidate := filepath.Join(d, "tsconfig.json"); typegen.IsFile(candidate) {
-			parent = candidate
-			break
-		}
-		if stop != "" && d == stop {
-			break
-		}
-	}
-	if parent == "" {
+	} else if source = parentTSConfig(appPath); source == "" {
 		return nil
 	}
-	resolved, _, err := resolveTSConfig(parent, 0)
+	resolved, err := resolveTSConfig(source, 0)
 	if err != nil {
 		return nil
 	}
-	for _, key := range []string{"rootDir", "outDir", "declarationDir", "tsBuildInfoFile", "baseUrl", "paths", "rootDirs", "typeRoots"} {
-		delete(resolved.compilerOptions, key)
-	}
-	doc := map[string]any{"compilerOptions": resolved.compilerOptions}
-	if resolved.hasExclude {
-		if rebased := rebaseTSPatterns(resolved.excludeDir, appPath, resolved.exclude); len(rebased) > 0 {
-			doc["exclude"] = rebased
+	if !local {
+		for _, key := range []string{"rootDir", "outDir", "declarationDir", "tsBuildInfoFile", "baseUrl", "paths", "rootDirs", "typeRoots"} {
+			delete(resolved.compilerOptions, key)
 		}
 	}
-	if resolved.hasInclude {
-		rebased := rebaseTSPatterns(resolved.includeDir, appPath, resolved.include)
-		if rebased == nil {
-			rebased = []string{}
-		}
-		doc["include"] = rebased
+	doc["compilerOptions"] = resolved.compilerOptions
+	if _, included := resolved.patterns["include"]; resolved.references && len(resolved.patterns["files"].list) == 0 && !included {
+		delete(resolved.patterns, "files")
 	}
-	isSolution := resolved.hasReferences && resolved.hasFiles && len(resolved.files) == 0 && !resolved.hasInclude
-	if resolved.hasFiles && !isSolution {
-		rebased := rebaseTSPatterns(resolved.filesDir, appPath, resolved.files)
-		if rebased == nil {
-			rebased = []string{}
+	for key, patterns := range resolved.patterns {
+		rebased := rebaseTSPatterns(patterns.dir, appPath, patterns.list)
+		if _, has := doc[key]; !has && (key != "exclude" || len(rebased) > 0) {
+			doc[key] = append([]string{}, rebased...)
 		}
-		doc["files"] = rebased
 	}
 	out, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
