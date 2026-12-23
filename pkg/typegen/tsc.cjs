@@ -24,8 +24,9 @@ async function checkHooks(config) {
     const added = hooks.filter(hook => !fileNames.includes(hook) && (options.allowJs || !/\.[cm]?js$/i.test(hook)));
     const create = files => api.createProgram(files, { ...options, noEmit: true }, { projectReferences });
     const project = create(fileNames), program = added.length ? create([...fileNames, ...added]) : project;
-    const own = new Set(project.getSourceFileNames());
+    const own = new Set(project.getSourceFileNames()), raised = new Set(program.getProgramDiagnostics().map(({ text }) => text));
     report([...(error ? [error] : []), ...errors, ...project.getProgramDiagnostics(), ...program.getSyntacticDiagnostics()]);
+    report(program.getGlobalDiagnostics().filter(({ text }) => !raised.has(text)));
     report(program.getSemanticDiagnostics().filter(({ code, fileName }) => code !== outsideRootDir || own.has(fileName)));
     for (const { path } of projectReferences) check(p.extname(path) === ".json" ? path : p.join(path, "tsconfig.json"), []);
   };
