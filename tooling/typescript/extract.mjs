@@ -116,45 +116,49 @@ const readRoots = givenRoots.length ? [...givenRoots, toolingDir, root] : collec
 const resolvedClientsFile = clientsFile && realpathSync(resolve(clientsFile));
 if (resolvedClientsFile) readRoots.push(dirname(resolvedClientsFile));
 
-let bundle = null, sigDir, cleanupStaged = () => {};
-try {
-  const runnerFlags = [];
-  if (resolveHolonSignatures(root)) {
-    cleanupStaged = stageMissingClients(root, parsedClients);
-    sigDir = realpathSync(mkdtempSync(join(tmpdir(), "holon-sig-")));
-    const sigFile = join(sigDir, "signatures.json");
-    const deriveReadRoots = [...outermostRoots([...readRoots, sigDir].filter(existsSync)), ...tsSyncProbePaths(root)];
-    const deriveEnv = { TZ: "UTC", HOME: sigDir, USERPROFILE: sigDir, TMPDIR: sigDir, TEMP: sigDir, TMP: sigDir };
-    for (const key of ["PATH", "SYSTEMROOT"]) if (process.env[key]) deriveEnv[key] = process.env[key];
-    const derived = spawnSync(process.execPath, [
-      perm, "--disallow-code-generation-from-strings", "--allow-child-process", "--experimental-vm-modules", "--no-warnings",
-      ...deriveReadRoots.map(r => `--allow-fs-read=${r}`), `--allow-fs-write=${sigDir}`,
-      join(toolingDir, "derive.mjs"), root, entry, "{}", sigFile,
-    ], { encoding: "utf8", env: deriveEnv, maxBuffer: 64 * 1024 * 1024 });
-    cleanupStaged();
-    cleanupStaged = () => {};
-    if (derived.stderr) process.stderr.write(derived.stderr);
-    if (derived.status !== 0) process.exit(derived.status ?? 2);
-    if (existsSync(sigFile)) {
-      bundle = JSON.parse(readFileSync(sigFile, "utf8"));
-      readRoots.push(sigDir);
-      runnerFlags.push(`--signatures=${sigFile}`);
+async function main() {
+  let bundle = null, sigDir, cleanupStaged = () => {};
+  try {
+    const runnerFlags = [];
+    if (resolveHolonSignatures(root)) {
+      cleanupStaged = stageMissingClients(root, parsedClients);
+      sigDir = realpathSync(mkdtempSync(join(tmpdir(), "holon-sig-")));
+      const sigFile = join(sigDir, "signatures.json");
+      const deriveReadRoots = [...outermostRoots([...readRoots, sigDir].filter(existsSync)), ...tsSyncProbePaths(root)];
+      const deriveEnv = { TZ: "UTC", HOME: sigDir, USERPROFILE: sigDir, TMPDIR: sigDir, TEMP: sigDir, TMP: sigDir };
+      for (const key of ["PATH", "SYSTEMROOT"]) if (process.env[key]) deriveEnv[key] = process.env[key];
+      const derived = spawnSync(process.execPath, [
+        perm, "--disallow-code-generation-from-strings", "--allow-child-process", "--experimental-vm-modules", "--no-warnings",
+        ...deriveReadRoots.map(r => `--allow-fs-read=${r}`), `--allow-fs-write=${sigDir}`,
+        join(toolingDir, "derive.mjs"), root, entry, "{}", sigFile,
+      ], { encoding: "utf8", env: deriveEnv, maxBuffer: 64 * 1024 * 1024 });
+      cleanupStaged();
+      cleanupStaged = () => {};
+      if (derived.stderr) process.stderr.write(derived.stderr);
+      if (derived.status !== 0) return derived.status ?? 2;
+      if (existsSync(sigFile)) {
+        bundle = JSON.parse(readFileSync(sigFile, "utf8"));
+        readRoots.push(sigDir);
+        runnerFlags.push(`--signatures=${sigFile}`);
+      }
     }
+    if (freshClients) runnerFlags.push("--fresh-clients");
+    if (resolvedClientsFile) runnerFlags.push(`--clients-file=${resolvedClientsFile}`);
+    const res = spawnSync(process.execPath, [
+      perm, "--disallow-code-generation-from-strings",
+      ...outermostRoots(readRoots.filter(existsSync)).map(r => `--allow-fs-read=${r}`),
+      "--experimental-vm-modules", "--no-warnings",
+      join(toolingDir, "runner.mjs"), ...runnerFlags, root, entry, extensions, resolvedClientsFile ? "{}" : clientsArg, ...methods,
+    ], { encoding: "utf8", env: { TZ: "UTC" }, maxBuffer: 64 * 1024 * 1024 });
+    if (res.stderr) process.stderr.write(res.stderr);
+    if (res.status !== 0) return res.status ?? 2;
+    const output = bundle !== null ? JSON.stringify({ ...JSON.parse(res.stdout), signatures: bundle }) : res.stdout;
+    await new Promise(done => process.stdout.write(output, done));
+    return 0;
+  } finally {
+    cleanupStaged();
+    if (sigDir) rmSync(sigDir, { recursive: true, force: true });
   }
-  if (freshClients) runnerFlags.push("--fresh-clients");
-  if (resolvedClientsFile) runnerFlags.push(`--clients-file=${resolvedClientsFile}`);
-  const res = spawnSync(process.execPath, [
-    perm, "--disallow-code-generation-from-strings",
-    ...outermostRoots(readRoots.filter(existsSync)).map(r => `--allow-fs-read=${r}`),
-    "--experimental-vm-modules", "--no-warnings",
-    join(toolingDir, "runner.mjs"), ...runnerFlags, root, entry, extensions, resolvedClientsFile ? "{}" : clientsArg, ...methods,
-  ], { encoding: "utf8", env: { TZ: "UTC" }, maxBuffer: 64 * 1024 * 1024 });
-  if (res.stderr) process.stderr.write(res.stderr);
-  if (res.status !== 0) process.exit(res.status ?? 2);
-  const output = bundle !== null ? JSON.stringify({ ...JSON.parse(res.stdout), signatures: bundle }) : res.stdout;
-  await new Promise(done => process.stdout.write(output, done));
-  process.exit(0);
-} finally {
-  cleanupStaged();
-  if (sigDir) rmSync(sigDir, { recursive: true, force: true });
 }
+
+process.exitCode = await main();
