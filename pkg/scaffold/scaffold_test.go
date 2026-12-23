@@ -116,3 +116,83 @@ func TestWriteScaffoldsServerDescriptorForAllLanguages(t *testing.T) {
 		})
 	}
 }
+
+func TestWriteScaffoldsGoDockerfileAndDockerignore(t *testing.T) {
+	for _, tc := range []struct {
+		name, dirName string
+		files         map[string]string
+		want          []string
+		forbid        []string
+	}{
+		{
+			name:    "npm app with colliding directory name src",
+			dirName: "src",
+			files:   map[string]string{"go.mod": "module example.com/src\n\ngo 1.27.0\n", ".dockerignore": ".env\n"},
+			want: []string{
+				`LABEL io.modelcontextprotocol.server.name="io.github.acme/src"`,
+				"COPY . .",
+				"RUN npm run build",
+				"COPY --from=page /src/dist/mcp ./dist/mcp",
+				"COPY --from=page /src/dist/web /app/dist/web",
+				"go build -trimpath -o /out/server .",
+				"COPY --from=build /out/server /app/server",
+				`ENTRYPOINT ["/app/server"]`,
+			},
+			forbid: []string{"-o /src", "/app/src"},
+		},
+		{
+			name:    "pnpm workspace project with uv.lock and colliding directory name dist",
+			dirName: "dist",
+			files: map[string]string{
+				"go.mod":              "module example.com/dist\n\ngo 1.27.0\n",
+				"pyproject.toml":      "[project]\nname = \"dist\"\n",
+				"uv.lock":             "version = 1\n",
+				"package.json":        `{"name":"dist","private":true,"dependencies":{"vite":"catalog:"}}`,
+				"pnpm-workspace.yaml": "catalog:\n  vite: ^8.3.7\n",
+			},
+			want: []string{
+				"RUN npm install -g pnpm",
+				"pnpm install --frozen-lockfile",
+				"RUN pnpm run build",
+				"go build -trimpath -o /out/server .",
+				`ENTRYPOINT ["/app/server"]`,
+			},
+			forbid: []string{"npm ci", "RUN npm run build", "-o /dist", "/app/dist\n"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), tc.dirName)
+			testfiles.Write(t, dir, tc.files)
+			project := Project{Dir: dir, Language: "go", Name: "io.github.acme/" + tc.dirName}
+			if err := project.Check(); err != nil {
+				t.Fatal(err)
+			}
+			created, changed, _, err := project.Write()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Contains(created, "Dockerfile") {
+				t.Fatalf("created=%v, want Dockerfile", created)
+			}
+			if tc.files[".dockerignore"] != "" && !slices.Contains(changed, ".dockerignore") {
+				t.Fatalf("changed=%v, want .dockerignore", changed)
+			}
+			dockerfile := testfiles.Read(t, dir, "Dockerfile")
+			for _, want := range tc.want {
+				if !strings.Contains(dockerfile, want) {
+					t.Errorf("Dockerfile missing %q:\n%s", want, dockerfile)
+				}
+			}
+			for _, bad := range tc.forbid {
+				if strings.Contains(dockerfile, bad) {
+					t.Errorf("Dockerfile unexpectedly contains %q:\n%s", bad, dockerfile)
+				}
+			}
+			if tc.files[".dockerignore"] != "" {
+				if ignore := testfiles.Read(t, dir, ".dockerignore"); !strings.HasPrefix(ignore, ".env\n.git/\nnode_modules/\ndist/\n") {
+					t.Errorf(".dockerignore:\n%s", ignore)
+				}
+			}
+		})
+	}
+}

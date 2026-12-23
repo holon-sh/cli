@@ -437,6 +437,52 @@ func (s *preparedSource) extract(result *Served) error {
 	return nil
 }
 
+func parseContractFile(p string, data []byte) (*Document, error) {
+	doc, err := ParseDocument(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", p, err)
+	}
+	if doc.Schema == nil {
+		return nil, fmt.Errorf("%s has no contract", p)
+	}
+	return doc, nil
+}
+
+func readCommittedContract(dir string, identity Identity) (*Document, error) {
+	p := filepath.Join(dir, ContractFile)
+	data, err := readOptional(p)
+	if err != nil || data == nil {
+		return nil, err
+	}
+	doc, err := parseContractFile(p, data)
+	if err != nil {
+		return nil, err
+	}
+	if identity != (Identity{}) && doc.Identity != identity {
+		return nil, fmt.Errorf("%s describes %s but server.json names %s", p, doc.Identity, identity)
+	}
+	return doc, nil
+}
+
+func isContractJSON(p string, data []byte) bool {
+	if !strings.EqualFold(filepath.Ext(p), ".json") {
+		return false
+	}
+	var top map[string]json.RawMessage
+	if json.Unmarshal(data, &top) == nil {
+		if _, ok := top["openapi"]; ok {
+			return false
+		}
+		if _, ok := top["swagger"]; ok {
+			return false
+		}
+		if _, ok := top["identity"]; ok {
+			return true
+		}
+	}
+	return filepath.Base(p) == ContractFile
+}
+
 func extractSources(ctx context.Context, sources []*preparedSource, o Options, drift bool) error {
 	type job struct {
 		src       *preparedSource
@@ -449,18 +495,7 @@ func extractSources(ctx context.Context, sources []*preparedSource, o Options, d
 		if s.language() == "go" || s.metadata.Schema != nil {
 			continue
 		}
-		p := filepath.Join(s.origin, ContractFile)
-		data, err := readOptional(p)
-		var doc *Document
-		if err == nil && data != nil {
-			if doc, err = ParseDocument(data); err != nil {
-				err = fmt.Errorf("%s: %w", p, err)
-			} else if doc.Schema == nil {
-				err = fmt.Errorf("%s has no contract", p)
-			} else if s.metadata.Identity != (Identity{}) && doc.Identity != s.metadata.Identity {
-				err = fmt.Errorf("%s describes %s but server.json names %s", p, doc.Identity, s.metadata.Identity)
-			}
-		}
+		doc, err := readCommittedContract(s.origin, s.metadata.Identity)
 		if err != nil {
 			return err
 		}
@@ -786,7 +821,7 @@ func ResolveDocument(ctx context.Context, source Source, options Options) (*Docu
 		if err != nil {
 			return nil, err
 		}
-		if prepared.language() == "go" {
+		if prepared.language() == "go" && prepared.metadata.Schema == nil {
 			return nil, fmt.Errorf("%s: Go server contracts are not statically extracted", server)
 		}
 		if err := extractSources(ctx, []*preparedSource{prepared}, o, false); err != nil {
@@ -853,6 +888,9 @@ func compileOpenAPI(ctx context.Context, p OpenAPI) (*Document, error) {
 	data, err := os.ReadFile(string(p))
 	if err != nil {
 		return nil, err
+	}
+	if isContractJSON(string(p), data) {
+		return parseContractFile(string(p), data)
 	}
 	compiled, err := om.Compile(ctx, om.OpenAPI{Data: data})
 	if err != nil {
@@ -1123,7 +1161,14 @@ func (p *Prepared) CheckEntry(consumer string) (entry, language string, ok bool)
 func prepareSource(p Path, snapshot bool) (*preparedSource, error) {
 	origin, entry, err := serverEntry(p.Dir)
 	if err != nil {
-		return nil, err
+		info, statErr := os.Stat(p.Dir)
+		if statErr != nil || !info.IsDir() || !IsFile(filepath.Join(p.Dir, ContractFile)) {
+			return nil, err
+		}
+		if found, entryErr := SourceEntry(p.Dir); entryErr != nil || found != "" {
+			return nil, err
+		}
+		origin = p.Dir
 	}
 	s := &preparedSource{origin: origin, entry: entry, metadata: &Metadata{}}
 	descriptor, err := Descriptor(origin)
@@ -1135,8 +1180,21 @@ func prepareSource(p Path, snapshot bool) (*preparedSource, error) {
 	case s.language() == "go":
 		return nil, fmt.Errorf("%s: a Go server source needs a server.json beside its entry", origin)
 	}
-	if p.Served != nil && s.language() != "go" {
+	switch {
+	case entry == "":
+		doc, docErr := readCommittedContract(origin, s.metadata.Identity)
+		if docErr != nil {
+			return nil, docErr
+		}
+		s.metadata = doc.Metadata
+	case p.Served != nil && s.language() != "go":
 		err = s.extract(p.Served)
+	case s.language() == "go":
+		if doc, docErr := readCommittedContract(origin, s.metadata.Identity); docErr != nil {
+			return nil, docErr
+		} else if doc != nil {
+			s.metadata = doc.Metadata
+		}
 	}
 	if err == nil && snapshot {
 		_, err = SnapshotSource(origin, origin, "")

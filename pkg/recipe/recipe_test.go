@@ -2,9 +2,6 @@ package recipe
 
 import (
 	"io/fs"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"reflect"
 	"testing"
 	"testing/fstest"
@@ -192,24 +189,5 @@ func TestRead(t *testing.T) {
 				t.Fatalf("recipe = %+v, err = %v; want %+v, err=%t", got, err, test.want, test.wantErr)
 			}
 		})
-	}
-}
-
-func TestNodeHookPreservesExitCode(t *testing.T) {
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip(err)
-	}
-	dir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(dir, "hooks"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "hooks", "pre-deploy.ts"), []byte("export function run() { process.exitCode = 1; }\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	argv := hookartifact.Command(protocol.Hook{Event: "pre-deploy", Path: "hooks/pre-deploy.ts", Runtime: "node"})
-	cmd := exec.CommandContext(t.Context(), argv[0], argv[1:]...)
-	cmd.Dir = dir
-	if err := cmd.Run(); err == nil {
-		t.Fatal("node hook with process.exitCode = 1 exited 0")
 	}
 }

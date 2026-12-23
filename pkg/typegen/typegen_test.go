@@ -709,6 +709,60 @@ func TestCommittedContractsAndRunners(t *testing.T) {
 	if err := Generate(t.Context(), []Consumer{{Name: "orders", Dir: orders, Server: source}}, Options{}); err == nil {
 		t.Fatal("Generate accepted a link out of the source")
 	}
+
+	standalone := t.TempDir()
+	contractDir := filepath.Join(standalone, "orders-contract")
+	committedContract(t, contractDir, ordersMetadata())
+	contractPath := filepath.Join(contractDir, ContractFile)
+	customPath := filepath.Join(standalone, "custom.json")
+	put(t, standalone, "custom.json", read(t, contractDir, ContractFile))
+	for _, arg := range []string{"orders=" + contractPath, contractPath, "orders=" + customPath, "orders=" + contractDir, contractDir} {
+		src := must(ParseSource(arg))(t)
+		doc, err := ResolveDocument(t.Context(), src, Options{})
+		if err != nil || doc.Identity != ordersMetadata().Identity || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "lookup" {
+			t.Fatalf("ResolveDocument(%q) = %+v, %v", arg, doc, err)
+		}
+		prepared, err := Prepare(t.Context(), []Consumer{{Name: "caller", Dir: t.TempDir(), Targets: []string{TargetTS}, Sources: []Source{src}}}, Options{})
+		if err != nil || prepared.Metadata()["caller"].Requires["orders"] != doc.Digest {
+			t.Fatalf("Prepare(%q) = %+v, %v", arg, prepared, err)
+		}
+	}
+	goWithContract := filepath.Join(standalone, "go-orders")
+	testfiles.Write(t, goWithContract, map[string]string{
+		"server.go":   "package main\n",
+		"server.json": `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`,
+	})
+	goMeta := ordersMetadata()
+	goMeta.Requires = map[string]string{"inventory": "sha256:" + strings.Repeat("a", 64)}
+	committedContract(t, goWithContract, goMeta)
+	if doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: goWithContract}}, Options{}); err != nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "lookup" || doc.Requires["inventory"] != goMeta.Requires["inventory"] {
+		t.Fatalf("Go dir with committed contract = %+v, %v", doc, err)
+	}
+	openAPIAsContractName := filepath.Join(standalone, "openapi-named", ContractFile)
+	put(t, filepath.Dir(openAPIAsContractName), ContractFile, `{"openapi":"3.1.0","info":{"title":"Pets","version":"1.0.0"},"servers":[{"url":"https://pets.example.test"}],"paths":{"/pets/{id}":{"get":{"operationId":"getPet","parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],"responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}}}}}}}`)
+	if doc, err := ResolveDocument(t.Context(), must(ParseSource("pets="+openAPIAsContractName))(t), Options{}); err != nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "getPet" {
+		t.Fatalf("OpenAPI JSON named holon-contract.json = %+v, %v", doc, err)
+	}
+	put(t, contractDir, "server.json", `{"name":"example.com/other","version":"1.0.0","description":"Other"}`)
+	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: contractDir}}, Options{}); err == nil {
+		t.Fatal("ResolveDocument accepted contract-only dir with mismatched server.json")
+	}
+	brokenDir := filepath.Join(standalone, "broken-contract")
+	put(t, brokenDir, ContractFile, `{"identity":{"name":"example.com/broken","version":"1.0.0"}}`)
+	for _, arg := range []string{filepath.Join(brokenDir, ContractFile), brokenDir} {
+		if _, err := ResolveDocument(t.Context(), must(ParseSource(arg))(t), Options{}); err == nil || !strings.Contains(err.Error(), "has no contract") {
+			t.Fatalf("ResolveDocument(%q) = %v, want has no contract", arg, err)
+		}
+	}
+	conflictingDir := filepath.Join(standalone, "conflicting")
+	testfiles.Write(t, conflictingDir, map[string]string{
+		"server.py": pythonProvider,
+		"server.ts": "export default {};\n",
+	})
+	committedContract(t, conflictingDir, ordersMetadata())
+	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: conflictingDir}}, Options{}); err == nil || !strings.Contains(err.Error(), "keep exactly one server entry") {
+		t.Fatalf("ResolveDocument on conflicting entries with contract = %v", err)
+	}
 }
 
 func liveServer(t *testing.T, name, version string, events bool) *httptest.Server {

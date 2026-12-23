@@ -130,6 +130,24 @@ func (d *Descriptor) Declare(runtime *wire.BuildRuntime) {
 	runtime.Binding = d.Binding
 }
 
+func (d *Descriptor) ValidateLocal() error {
+	var pkg Package
+	if len(d.Packages) != 0 {
+		var err error
+		if pkg, err = SelectPackage(d, wire.PackageSelection{RegistryType: "oci"}); err != nil {
+			return err
+		}
+		if _, err = pkg.Port(); err != nil {
+			return err
+		}
+	}
+	catalog, err := pkg.App()
+	if err != nil {
+		return err
+	}
+	return d.Egress.Validate(catalog.Env)
+}
+
 func ParseDescriptor(data []byte) (*Descriptor, error)      { return parseDescriptor(data, false) }
 func ParseLocalDescriptor(data []byte) (*Descriptor, error) { return parseDescriptor(data, true) }
 
