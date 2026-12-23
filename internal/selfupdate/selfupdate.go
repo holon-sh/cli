@@ -1,13 +1,12 @@
-// Package selfupdate keeps the holon that install.sh installed at the newest release.
 package selfupdate
 
 import (
 	"archive/tar"
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,7 +28,7 @@ import (
 
 const (
 	script    = "https://holonlabs.ai/install.sh"
-	releases  = "https://api.github.com/repos/holon-sh/cli/releases?per_page=1"
+	latest    = "https://api.github.com/repos/holon-sh/cli/releases/latest"
 	downloads = "https://github.com/holon-sh/cli/releases/download"
 	interval  = time.Hour
 	maxBytes  = 256 << 20
@@ -37,31 +36,21 @@ const (
 
 var client = &http.Client{Timeout: 10 * time.Minute}
 
-// Command returns holon update, which replaces the holon that install.sh installed with the newest release.
 func Command(version string) *cobra.Command {
-	return &cobra.Command{Use: "update", Short: "Update holon to the newest release", Long: "Update holon to the newest release.\n\nA holon that " + script + " installed also updates itself in the background, at most once an hour. One installed with npm or pip keeps the version its project pins.", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
-		path, err := installed()
-		if err != nil {
-			return err
-		}
-		newest, err := newestRelease(cmd.Context())
-		if err != nil {
-			return err
-		}
-		if newest == version {
-			_, err = fmt.Fprintf(cmd.OutOrStdout(), "holon %s is the newest release\n", version)
-			return err
-		}
-		if err := install(cmd.Context(), downloads, newest, path); err != nil {
-			return err
-		}
-		_, err = fmt.Fprintf(cmd.OutOrStdout(), "Updated holon %s to %s\n", version, newest)
-		return err
-	}}
+	return &cobra.Command{
+		Use: "update", Short: "Update holon to the newest release",
+		Long: "Update holon to the newest release.\n\nA holon that " + script + " installed also updates itself in the background, at most once an hour. One installed with npm or pip keeps the version its project pins.",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			path, err := installed()
+			if err != nil {
+				return err
+			}
+			return update(cmd.Context(), cmd.OutOrStdout(), version, path)
+		},
+	}
 }
 
-// Start runs holon update in the background when install.sh installed this holon and the last check is
-// over an hour old. The update takes effect from the next run.
 func Start() {
 	path, err := installed()
 	if err != nil {
@@ -83,10 +72,10 @@ func Start() {
 
 func installed() (string, error) {
 	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
+	var exe string
+	if err == nil {
+		exe, err = os.Executable()
 	}
-	exe, err := os.Executable()
 	if err == nil {
 		exe, err = filepath.EvalSymlinks(exe)
 	}
@@ -99,43 +88,48 @@ func installed() (string, error) {
 	return exe, nil
 }
 
-func newestRelease(ctx context.Context) (string, error) {
-	body, err := clientutil.Get(ctx, client, releases, maxBytes)
+func update(ctx context.Context, out io.Writer, version, path string) error {
+	body, err := clientutil.Get(ctx, client, latest, maxBytes)
 	if err != nil {
-		return "", err
+		return err
 	}
-	var list []struct {
+	var release struct {
 		TagName string `json:"tag_name"`
 	}
-	if err := json.Unmarshal(body, &list); err != nil {
-		return "", fmt.Errorf("%s: %w", releases, err)
+	if err := json.Unmarshal(body, &release); err != nil {
+		return fmt.Errorf("%s: %w", latest, err)
 	}
-	if len(list) == 0 {
-		return "", fmt.Errorf("%s lists no release", releases)
+	newest := strings.TrimPrefix(release.TagName, "v")
+	if newest == version {
+		_, err = fmt.Fprintf(out, "holon %s is the newest release\n", version)
+		return err
 	}
-	return strings.TrimPrefix(list[0].TagName, "v"), nil
+	if err := install(ctx, newest, path); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(out, "Updated holon %s to %s\n", version, newest)
+	return err
 }
 
-func install(ctx context.Context, base, version, path string) error {
+func install(ctx context.Context, version, path string) error {
 	archive := fmt.Sprintf("holon_%s_%s_%s.tar.gz", version, runtime.GOOS, runtime.GOARCH)
-	sums, err := clientutil.Get(ctx, client, base+"/v"+version+"/SHA256SUMS", maxBytes)
+	sums, err := clientutil.Get(ctx, client, downloads+"/v"+version+"/SHA256SUMS", maxBytes)
+	var data []byte
+	if err == nil {
+		data, err = clientutil.Get(ctx, client, downloads+"/v"+version+"/"+archive, maxBytes)
+	}
 	if err != nil {
 		return err
 	}
-	data, err := clientutil.Get(ctx, client, base+"/v"+version+"/"+archive, maxBytes)
-	if err != nil {
-		return err
-	}
-	sum := sha256.Sum256(data)
-	if !slices.Contains(strings.Split(string(sums), "\n"), hex.EncodeToString(sum[:])+"  "+archive) {
+	if !slices.Contains(strings.Split(string(sums), "\n"), fmt.Sprintf("%x  %s", sha256.Sum256(data), archive)) {
 		return fmt.Errorf("%s does not match its SHA256SUMS entry", archive)
 	}
 	gz, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
 		return fmt.Errorf("%s: %w", archive, err)
 	}
-	files := tar.NewReader(gz)
-	for {
+	defer gz.Close()
+	for files := tar.NewReader(gz); ; {
 		header, err := files.Next()
 		if errors.Is(err, io.EOF) {
 			return fmt.Errorf("%s has no holon", archive)
@@ -143,27 +137,18 @@ func install(ctx context.Context, base, version, path string) error {
 		if err != nil {
 			return fmt.Errorf("%s: %w", archive, err)
 		}
-		if header.Name == "holon" {
-			return replace(path, files)
+		if header.Name != "holon" {
+			continue
 		}
+		file, err := os.CreateTemp(filepath.Dir(path), ".holon-")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(file.Name())
+		_, err = io.Copy(file, files)
+		if err = cmp.Or(err, file.Chmod(0o755), file.Close()); err != nil {
+			return err
+		}
+		return os.Rename(file.Name(), path)
 	}
-}
-
-func replace(path string, binary io.Reader) error {
-	file, err := os.CreateTemp(filepath.Dir(path), ".holon-")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(file.Name())
-	_, err = io.Copy(file, binary)
-	if closeErr := file.Close(); err == nil {
-		err = closeErr
-	}
-	if err == nil {
-		err = os.Chmod(file.Name(), 0o755)
-	}
-	if err == nil {
-		err = os.Rename(file.Name(), path)
-	}
-	return err
 }

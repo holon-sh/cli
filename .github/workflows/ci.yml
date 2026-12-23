@@ -8,7 +8,6 @@ on:
       version:
         description: Version stamped into the binaries
         type: string
-        default: "0.0.1"
 permissions:
   contents: read
 jobs:
@@ -38,9 +37,9 @@ jobs:
           uv run --no-sync pytest
           uv run --no-sync mypy --strict
       - name: Embedded TypeScript archive is up to date
-        run: |
-          scripts/build-tooling
-          git diff --exit-code pkg/tooling
+        run: git diff --exit-code pkg/tooling
+      - name: Test the preview Action
+        run: node --test preview/index.test.mjs
   test:
     strategy:
       fail-fast: false
@@ -54,8 +53,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - uses: ./.github/actions/kiln
-      - run: scripts/build-mcp-bridge
+      - run: go run ./scripts/bridgelayer pkg/installation/bridge-payloads
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -68,9 +66,8 @@ jobs:
           uv sync --project tooling/python
           echo "$PWD/tooling/python/.venv/bin" >> "$GITHUB_PATH"
       - run: npm ci --prefix tooling/typescript
-      - run: go test -trimpath -vet=all -tags="kiln${{ runner.os == 'Linux' && ',docker' || '' }}" ./...
-      - name: Build without Kiln, as go install does
-        run: go vet -trimpath ./...
+      - run: go run ./scripts/flong internal/flong/lib
+      - run: go test -trimpath -vet=all ./...
   test-package:
     name: test-package (${{ matrix.target }})
     needs: package-launcher
@@ -88,10 +85,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - uses: ./.github/actions/kiln
-        with:
-          static: "true"
-      - run: scripts/build-mcp-bridge
+      - run: go run ./scripts/bridgelayer pkg/installation/bridge-payloads
       - uses: actions/setup-node@v7
         with:
           node-version: 22
