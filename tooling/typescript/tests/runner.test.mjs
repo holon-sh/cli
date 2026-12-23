@@ -139,6 +139,7 @@ test("client-imports detects generated client references in JavaScript and ignor
         "#clients": "./generated/holon-sh/index.mjs",
         "#helper": { require: "./generated/holon-sh/index.cjs", import: "./helper.mjs" },
         "#cjs-ok": { import: "./generated/holon-sh/index.mjs", require: "./helper.cjs" },
+        "#typed-split": { types: "./local.d.mts", import: "./generated/holon-sh/index.mjs" },
       },
     }),
     "tsconfig.json": JSON.stringify({
@@ -148,6 +149,7 @@ test("client-imports detects generated client references in JavaScript and ignor
         },
       },
     }),
+    "local.d.mts": "export declare const apps: Record<string, never>;\n",
     "helper.mjs": "export const ok = 1;\n",
     "helper.cjs": "module.exports = { ok: 1 };\n",
     "src/existing.ts": "export const existing = 1;\n",
@@ -157,6 +159,8 @@ test("client-imports detects generated client references in JavaScript and ignor
     "esm-branch.mts": 'import { ok } from "#helper";\nexport const x = ok;\n',
     "cjs-branch.cjs": 'const h = require("#helper");\nmodule.exports = h;\n',
     "cjs-ok.cjs": 'const h = require("#cjs-ok");\nmodule.exports = h;\n',
+    "typed-value.mts": 'import { apps } from "#typed-split";\nexport const x = apps;\n',
+    "typed-only.mts": 'import type { apps } from "#typed-split";\nexport type X = typeof apps;\n',
     "path-existing.ts": 'import { existing } from "@app/existing";\nexport const x = existing;\n',
     "path-fallback.ts": 'import { apps } from "@app/index.mjs";\nexport const x = apps;\n',
     "packages/worker/package.json": '{"type":"module","imports":{"#holon-sh":"./generated/holon-sh/index.mjs"}}',
@@ -178,6 +182,8 @@ test("client-imports detects generated client references in JavaScript and ignor
   assert.deepEqual(check("esm-branch.mts"), {});
   assert.deepEqual(check("cjs-branch.cjs"), { target: "ts" });
   assert.deepEqual(check("cjs-ok.cjs"), {});
+  assert.deepEqual(check("typed-value.mts"), { target: "ts" });
+  assert.deepEqual(check("typed-only.mts"), {});
   assert.deepEqual(check("path-existing.ts"), {});
   assert.deepEqual(check("path-fallback.ts"), { target: "ts" });
   assert.deepEqual(check("packages/worker/index.js"), {});
