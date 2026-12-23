@@ -212,7 +212,7 @@ export function checkImports(root, entry) {
 }
 
 export function checkClientImports(root, files, targets) {
-  const paths = tsconfigPaths(root);
+  const realRoot = realpath(root), paths = tsconfigPaths(root);
   const toPath = specifier => {
     if (!specifier.startsWith("file:")) return specifier;
     try { return fileURLToPath(specifier); } catch { return ""; }
@@ -226,9 +226,8 @@ export function checkClientImports(root, files, targets) {
   for (const file of files) {
     let text;
     try { text = readFileSync(file, "utf8"); } catch { continue; }
+    const typed = /\.[mc]?tsx?$/i.test(file);
     for (const { specifier, conditions } of collectSpecifiers(file, text, true)) {
-      const direct = targets.find(({ pkg }) => specifier === pkg || specifier.startsWith(pkg + "/"));
-      if (direct) return { target: direct.target };
       if (/^(\.{1,2}(\/|$)|\/)/.test(specifier) || specifier.startsWith("file:")) {
         const matched = matchPath(specifier.startsWith("file:") ? toPath(specifier) : resolve(dirname(file), specifier));
         if (matched) return { target: matched };
@@ -236,19 +235,30 @@ export function checkClientImports(root, files, targets) {
       }
       if (specifier.startsWith("#")) {
         const scope = packageScope(file);
+        const active = typed && !conditions.includes("types") ? ["types", ...conditions] : conditions;
         let mapped;
         if (scope) {
-          try { mapped = mapTarget(manifestOf(scope).imports ?? {}, specifier, [...conditions, "types", "import", "require", "default"]); } catch {}
+          try { mapped = mapTarget(manifestOf(scope).imports ?? {}, specifier, active); } catch {}
         }
-        if (mapped && (/^(\.{1,2}(\/|$)|\/)/.test(mapped) || mapped.startsWith("file:"))) {
-          const matched = matchPath(mapped.startsWith("file:") ? toPath(mapped) : resolve(scope, mapped));
-          if (matched) return { target: matched };
+        if (mapped) {
+          if (/^(\.{1,2}(\/|$)|\/)/.test(mapped) || mapped.startsWith("file:")) {
+            const matched = matchPath(mapped.startsWith("file:") ? toPath(mapped) : resolve(scope, mapped));
+            if (matched) return { target: matched };
+          }
+          continue;
+        }
+        if (!scope || realpath(scope) === realRoot) {
+          const direct = targets.find(({ pkg }) => specifier === pkg || specifier.startsWith(pkg + "/"));
+          if (direct) return { target: direct.target };
         }
         continue;
       }
-      for (const mapped of paths(specifier)) {
-        const matched = matchPath(mapped);
-        if (matched) return { target: matched };
+      const mappedPaths = paths(specifier);
+      if (!mappedPaths.some(candidate)) {
+        for (const mapped of mappedPaths) {
+          const matched = matchPath(mapped);
+          if (matched) return { target: matched };
+        }
       }
     }
   }

@@ -133,10 +133,35 @@ test("factory errors inside createMcpHandler surface a non-empty diagnostic inst
 
 test("client-imports detects generated client references in JavaScript and ignores comments", t => {
   const app = application(t, {
-    "package.json": '{"type":"module","imports":{"#clients":"./generated/holon-sh/index.mjs"}}',
+    "package.json": JSON.stringify({
+      type: "module",
+      imports: {
+        "#clients": "./generated/holon-sh/index.mjs",
+        "#helper": { require: "./generated/holon-sh/index.cjs", import: "./helper.mjs" },
+        "#cjs-ok": { import: "./generated/holon-sh/index.mjs", require: "./helper.cjs" },
+      },
+    }),
+    "tsconfig.json": JSON.stringify({
+      compilerOptions: {
+        paths: {
+          "@app/*": ["./src/*", "./generated/holon-sh/*"],
+        },
+      },
+    }),
+    "helper.mjs": "export const ok = 1;\n",
+    "helper.cjs": "module.exports = { ok: 1 };\n",
+    "src/existing.ts": "export const existing = 1;\n",
     "ok.js": '// import { apps } from "#holon-sh";\nexport const note = "from #holon-sh";\n',
     "direct.js": 'import { apps } from "#holon-sh";\nexport const x = apps;\n',
     "alias.js": 'import { apps } from "#clients";\nexport const x = apps;\n',
+    "esm-branch.mts": 'import { ok } from "#helper";\nexport const x = ok;\n',
+    "cjs-branch.cjs": 'const h = require("#helper");\nmodule.exports = h;\n',
+    "cjs-ok.cjs": 'const h = require("#cjs-ok");\nmodule.exports = h;\n',
+    "path-existing.ts": 'import { existing } from "@app/existing";\nexport const x = existing;\n',
+    "path-fallback.ts": 'import { apps } from "@app/index.mjs";\nexport const x = apps;\n',
+    "packages/worker/package.json": '{"type":"module","imports":{"#holon-sh":"./generated/holon-sh/index.mjs"}}',
+    "packages/worker/generated/holon-sh/index.mjs": "export const apps = {};\n",
+    "packages/worker/index.js": 'import { apps } from "#holon-sh";\nexport const x = apps;\n',
   });
   const check = file => {
     const list = join(tooling, "files.json");
@@ -150,4 +175,10 @@ test("client-imports detects generated client references in JavaScript and ignor
   assert.deepEqual(check("ok.js"), {});
   assert.deepEqual(check("direct.js"), { target: "ts" });
   assert.deepEqual(check("alias.js"), { target: "ts" });
+  assert.deepEqual(check("esm-branch.mts"), {});
+  assert.deepEqual(check("cjs-branch.cjs"), { target: "ts" });
+  assert.deepEqual(check("cjs-ok.cjs"), {});
+  assert.deepEqual(check("path-existing.ts"), {});
+  assert.deepEqual(check("path-fallback.ts"), { target: "ts" });
+  assert.deepEqual(check("packages/worker/index.js"), {});
 });
