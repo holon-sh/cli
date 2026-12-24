@@ -14,13 +14,11 @@ import (
 	"io/fs"
 	"net/url"
 	"os"
-	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/go-git/go-git/v5/plumbing/format/config"
@@ -59,11 +57,11 @@ var (
 	serverNamePattern        = regexp.MustCompile(`^[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+$`)
 	wildcardVersion          = regexp.MustCompile(`(^|\.)[xX](\.|$)`)
 	notKey                   = regexp.MustCompile(`[^a-z0-9-]+`)
-	notRun                   = regexp.MustCompile(`(?s)/\*.*?\*/|//[^\n]*|\b(?:import|export)\s+type\s[^"']*["'][^"']*["']`)
-	serverSource             = regexp.MustCompile(`(?m)["'](?:holon-sh/app|(?:npm:)?@modelcontextprotocol/(?:sdk/)?server\b[^"']*|fastmcp)["']|\bexport\s*\{\s*default\s*\}\s*from\s*["'][^."']|^\s*(?:from|import)\s+(?:holon(?:\.|\s+import\s+)app|mcp\.server|fastmcp)\b|\b(?:mcp\.NewServer|holon\.(?:Must)?NewApp)\(`)
+	serverMention            = regexp.MustCompile(`(?i)mcp|modelcontextprotocol|\bholon-sh/app\b|\bholon\.app\b`)
+	serverSource             = regexp.MustCompile(`(?m)["'](?:holon-sh/app|(?:npm:)?@modelcontextprotocol/(?:sdk/)?server\b[^"']*|fastmcp)["']|^\s*(?:from|import)\s+(?:holon(?:\.|\s+import\s+)app|mcp(?:\.|\s+import\s+)server|fastmcp)\b|\b(?:mcp\.NewServer|holon\.(?:Must)?NewApp)\(`)
 	scriptImport             = regexp.MustCompile(`\b(?:from|import|require)\s*\(?\s*["'](\.[^"']+)["']`)
-	pythonImport             = regexp.MustCompile(`(?m)^\s*(?:from\s+([\w.]+)\s+import\s*(?:\(([^)]*)\)|([\w \t,]*))|import\s+([\w.]+))`)
-	pythonAlias              = regexp.MustCompile(`\sas\s+\w+`)
+	pythonImport             = regexp.MustCompile(`(?m)^\s*(?:from\s+(\.*)([\w.]*)\s+import\s*(?:\(([^)]*)\)|(.*))|import\s+([\w.]+))`)
+	pythonName               = regexp.MustCompile(`(\w+)(?:\s+as\s+\w+)?`)
 	pythonRuntimeRequirement = regexp.MustCompile(`(?i)^\s*holon[-_.]+sh(?:$|[^A-Za-z0-9._-])`)
 )
 
@@ -276,75 +274,61 @@ func serverEntry(p string) (root, entry string, err error) {
 	return root, filepath.ToSlash(entry), nil
 }
 
-func makesServer(root, entry string) (bool, error) {
-	files := []string{filepath.Join(root, filepath.FromSlash(entry))}
+// MakesServer reports whether a server entry in dir, or a file of the project that the entry imports, makes an MCP server.
+func MakesServer(dir string) bool {
+	var files []string
+	for _, entry := range entryFiles {
+		files = append(files, filepath.Join(dir, entry))
+	}
 	for i := 0; i < len(files); i++ {
-		data, err := os.ReadFile(files[i])
-		if err != nil {
-			return false, err
+		data, _ := os.ReadFile(files[i])
+		if serverSource.Match(data) {
+			return true
 		}
-		source := notRun.ReplaceAllString(string(data), "")
-		if serverSource.MatchString(source) {
-			return true, nil
-		}
-		for _, imported := range localImports(root, files[i], source) {
-			if !slices.Contains(files, imported) {
-				files = append(files, imported)
+		for _, file := range importedFiles(dir, files[i], string(data)) {
+			if !slices.Contains(files, file) {
+				files = append(files, file)
 			}
 		}
 	}
-	return false, nil
+	return false
 }
 
-func localImports(root, file, source string) (found []string) {
-	add := func(candidates ...string) {
-		if i := slices.IndexFunc(candidates, func(name string) bool {
-			info, err := os.Stat(name)
-			return err == nil && info.Mode().IsRegular()
-		}); i >= 0 {
-			found = append(found, candidates[i])
-		}
-	}
+func importedFiles(root, file, source string) (files []string) {
 	here := filepath.Dir(file)
 	switch filepath.Ext(file) {
 	case ".go":
-		found, _ = filepath.Glob(filepath.Join(here, "*.go"))
-		return slices.DeleteFunc(found, func(name string) bool { return strings.HasSuffix(name, "_test.go") })
+		files, _ = filepath.Glob(filepath.Join(here, "*.go"))
+		return slices.DeleteFunc(files, func(name string) bool { return source == "" || strings.HasSuffix(name, "_test.go") })
 	case ".py":
-		for _, imported := range pythonImport.FindAllStringSubmatch(source, -1) {
-			dotted := cmp.Or(imported[1], imported[4])
-			module := strings.TrimLeft(dotted, ".")
-			roots := []string{root, here}
-			if dots := len(dotted) - len(module); dots > 0 {
-				roots = []string{filepath.Join(here, strings.Repeat("../", dots-1))}
+		for _, found := range pythonImport.FindAllStringSubmatch(source, -1) {
+			module, from := strings.ReplaceAll(cmp.Or(found[2], found[5]), ".", "/"), []string{root, here}
+			if found[1] != "" {
+				from = []string{filepath.Join(here, strings.Repeat("../", len(found[1])-1))}
 			}
-			folder := strings.ReplaceAll(module, ".", "/")
-			modules := []string{folder}
-			for _, name := range strings.FieldsFunc(pythonAlias.ReplaceAllString(imported[2]+imported[3], ""), func(r rune) bool { return r == ',' || unicode.IsSpace(r) }) {
-				modules = append(modules, folder+"/"+name)
+			modules := []string{module}
+			for _, name := range pythonName.FindAllStringSubmatch(found[3]+found[4], -1) {
+				modules = append(modules, filepath.Join(module, name[1]))
 			}
-			for parent := path.Dir(folder); parent != "."; parent = path.Dir(parent) {
+			for parent := filepath.Dir(module); parent != "."; parent = filepath.Dir(parent) {
 				modules = append(modules, parent)
 			}
-			for _, module := range modules {
-				var candidates []string
-				for _, root := range roots {
-					candidates = append(candidates, filepath.Join(root, module, "__init__.py"), filepath.Join(root, module)+".py")
+			for _, base := range from {
+				for _, module := range modules {
+					files = append(files, filepath.Join(base, module, "__init__.py"), filepath.Join(base, module)+".py")
 				}
-				add(candidates...)
 			}
 		}
 	default:
-		for _, imported := range scriptImport.FindAllStringSubmatch(source, -1) {
-			script := filepath.Join(here, imported[1])
-			candidates := []string{script, strings.TrimSuffix(script, "js") + "ts"}
+		for _, found := range scriptImport.FindAllStringSubmatch(source, -1) {
+			script := filepath.Join(here, found[1])
+			files = append(files, script, strings.TrimSuffix(script, "js")+"ts")
 			for _, suffix := range []string{".ts", ".tsx", ".mts", ".js", ".mjs", "/index.ts", "/index.js"} {
-				candidates = append(candidates, script+suffix)
+				files = append(files, script+suffix)
 			}
-			add(candidates...)
 		}
 	}
-	return found
+	return files
 }
 
 func AppConsumer(name, dir string) (*Consumer, error) {
@@ -364,15 +348,20 @@ func AppConsumer(name, dir string) (*Consumer, error) {
 		if entry == "" {
 			continue
 		}
-		if found, err := makesServer(root, entry); err != nil {
+		if data, err := os.ReadFile(filepath.Join(root, entry)); err != nil {
 			return nil, err
-		} else if !found {
+		} else if !serverMention.Match(data) {
 			continue
 		}
 		if own.Dir != "" {
 			return nil, fmt.Errorf("keep exactly one server entry (found them in %s and %s)", own, root)
 		}
 		own = Path{Dir: root}
+	}
+	for _, root := range []string{dir, filepath.Join(dir, "server")} {
+		if own.Dir == "" && MakesServer(root) {
+			own = Path{Dir: root}
+		}
 	}
 	if len(targets) == 0 && own.Dir == "" {
 		return nil, nil
