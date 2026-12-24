@@ -551,6 +551,9 @@ def hi() -> str:
 		}
 
 		committedContract(t, fresh, &Metadata{Identity: Identity{"example.com/checkout", "1.0.0"}, Schema: &Contract{Tools: []Tool{statusTool}}})
+		if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: fresh}}, Options{}); err == nil || !strings.Contains(err.Error(), "holon.apps.orders has no generated client; run holon types generate") {
+			t.Fatalf("ResolveDocument with stale committed contract = %v, want missing-client error", err)
+		}
 		billing := pythonApp(t)
 		put(t, billing, "server.json", `{"name":"example.com/billing","version":"1.0.0","description":"Billing"}`)
 		ok(t, Generate(t.Context(), []Consumer{{

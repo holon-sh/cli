@@ -443,6 +443,9 @@ func extractSources(ctx context.Context, toolingDir func() (string, error), sour
 	for _, j := range jobs {
 		s := j.src
 		if missing, ok := errors.AsType[*missingPackage](j.err); ok {
+			if missing.generated && !drift {
+				return fmt.Errorf("%s: %s\n%s", s.origin, missing, missing.diagnostic)
+			}
 			if j.committed == nil {
 				return fmt.Errorf("%s: %s, or commit its contract (holon types generate --contract %s -o %s)\n%s", s.origin, missing, s.origin, filepath.Join(s.origin, ContractFile), missing.diagnostic)
 			}
