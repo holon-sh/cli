@@ -151,7 +151,7 @@ const server = new McpServer({ name: "example.com/shop", version: "1.2.0", descr
 server.registerTool("get_order", { inputSchema: z.object({ id: z.string() }), outputSchema: z.object({ caller: z.string() }) }, async input => ({ content: [], structuredContent: await apps.orders.tools.get_order(input) }));
 export default server;
 `)
-	put(t, app, "main.ts", `import { apps, createApps, type Inputs, type InputTypes, type Outputs, type OutputTypes, type Resources } from "#holon-sh";
+	put(t, app, "main.ts", `import { apps, createApps, type Apps, type Inputs, type InputTypes, type Outputs, type OutputTypes, type Resources } from "#holon-sh";
 const input: Inputs["orders"]["get_order"] = { id: "1" };
 const { caller }: Outputs["orders"]["get_order"] = await apps.orders.tools.get_order(input);
 const read: Resources["orders"]["orders://summary"] = await apps.orders.resources["orders://summary"].read();
@@ -159,7 +159,9 @@ const bound = createApps({ orders: { endpoint: process.env.ORDERS_MCP_URL!, scop
 const paid = async () => { for await (const { data } of await apps.orders.ext.events.subscribe("order.paid", { id: "1" })) return data.caller; };
 const called: { app: string; name: string } = apps.shop.tools.get_order.prepare(input);
 export type Types = [InputTypes["orders"], OutputTypes["orders"], Inputs["shop"]["get_order"], Inputs["pet-shop"]["getPet"]];
-console.log(caller, read.caller, (await bound.orders.tools.get_order(input)).caller, called.app, typeof paid);
+const clients: Apps["orders"][] = [bound.orders, apps.orders.asApp(), apps.orders.actAs("user", { actor: "scheduler" })];
+const callers = await Promise.all(clients.map(async client => (await client.tools.get_order(input)).caller));
+console.log(caller, read.caller, ...callers, called.app, typeof paid);
 await apps.orders.close();
 `)
 	put(t, app, "page.ts", `import { connect, createApps } from "#holon-ui";
@@ -211,7 +213,7 @@ await page.close();
 	ok(t, os.RemoveAll(filepath.Join(app, "hooks")))
 	ok(t, os.RemoveAll(filepath.Join(app, "lib")))
 	put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","types":["node"],"allowImportingTsExtensions":true}}`)
-	runs(t, app, orders, "example.com/shop@1.2.0 anyone example.com/shop@1.2.0 shop function", "node", "main.ts")
+	runs(t, app, orders, "example.com/shop@1.2.0 anyone"+strings.Repeat(" example.com/shop@1.2.0", 3)+" shop function", "node", "main.ts")
 	runs(t, app, orders, "example.com/shop@1.2.0 example.com/shop@1.2.0", "node", "page.ts")
 	rejectsEachLine(t, app, "wrong.ts", "import { apps, createApps, type Inputs, type Resources } from \"#holon-sh\";\nimport { connect, createApps as bind } from \"#holon-ui\";\nconst page = await connect();\n",
 		`apps.orders.tools.get_order({ order: "1" });`, `(await apps.orders.tools.get_order({ id: "1" })).total;`,
@@ -219,6 +221,7 @@ await page.close();
 		`apps.orders.ext.events.subscribe("order.paid", { order: "1" });`, `(await apps["pet-shop"].tools.getPet({ id: "1" })).nmae;`,
 		`apps["pet-shop"].resources["orders://summary"];`, `apps.shop.tools.get_order({ id: "1" });`,
 		`apps.shop.tools.get_order.prepare({ order: "1" });`, `createApps({ shop: { endpoint: "" } });`,
+		`apps.shop.asApp();`, `createApps({ orders: { endpoint: "" } }).orders.asApp();`,
 		`export const input: Inputs["orders"]["get_order"] = { order: "1" };`, `export const read: Resources["orders"]["orders://summary"] = { total: 1 };`,
 		`page.tools.get_order({ order: "1" });`, `bind({ billing: { endpoint: "" } });`,
 	)
