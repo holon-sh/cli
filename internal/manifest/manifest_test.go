@@ -111,7 +111,7 @@ func TestDiscoverApps(t *testing.T) {
 		testfiles.Write(t, root, map[string]string{
 			"alpha/server.json":        `{"name":"io.github.acme/alpha","version":"1.0.0"}`,
 			"beta/server.py":           "",
-			"beta/src/server.py":       "",
+			"beta/server.go":       "",
 			"beta/pyproject.toml":      "[project]\ndependencies = [\"holon-sh==0.0.1\"]\n",
 			"dist/server.js":           "import { McpServer } from \"@modelcontextprotocol/server\";\n",
 			"site/server.ts":           "import { apps } from \"#holon-sh\";\n",

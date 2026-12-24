@@ -234,13 +234,13 @@ func SourceEntry(root string) (string, error) {
 			continue
 		}
 		if err != nil {
-			return name, err
+			return "", err
 		}
 		if !info.Mode().IsRegular() {
-			return name, fmt.Errorf("server entry must be a regular file: %s", p)
+			return "", fmt.Errorf("server entry must be a regular file: %s", p)
 		}
 		if entry != "" {
-			return name, fmt.Errorf("keep exactly one server entry (found %s and %s)", entry, name)
+			return "", fmt.Errorf("keep exactly one server entry (found %s and %s)", entry, name)
 		}
 		entry = name
 	}
@@ -529,16 +529,20 @@ func AddPackageMember(data []byte, object, name, value string) ([]byte, error) {
 
 // RunsFromSource reports whether Holon runs dir's server entry: its project depends on an MCP server SDK, or can't be read.
 func RunsFromSource(dir string) bool {
-	entry, _ := SourceEntry(dir)
-	switch filepath.Ext(entry) {
-	case ".py":
-		found, err := pythonRequires(dir, pythonServerRequirement)
-		return found || err != nil
-	case ".ts", ".js":
-		manifest, err := readPackageJSON(dir)
-		return err != nil || manifest.Declares("@modelcontextprotocol/server")
-	}
-	return false
+	return slices.ContainsFunc(entryFiles, func(entry string) bool {
+		if _, err := os.Lstat(filepath.Join(dir, entry)); err != nil {
+			return false
+		}
+		switch filepath.Ext(entry) {
+		case ".py":
+			found, err := pythonRequires(dir, pythonServerRequirement)
+			return found || err != nil
+		case ".ts", ".js":
+			manifest, err := readPackageJSON(dir)
+			return err != nil || manifest.Declares("@modelcontextprotocol/server")
+		}
+		return false
+	})
 }
 
 func readPackageJSON(dir string) (manifest PackageJSON, err error) {
