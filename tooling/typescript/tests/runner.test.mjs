@@ -102,6 +102,8 @@ test("module-scope effects, host realm escapes, and unsandboxed invocation fail"
     "package.json": '{"type":"module"}',
     "fetch.ts": 'const response: unknown = null;\nawait fetch("https://example.com/schema.json");\nexport default response;\n',
     "fs.ts": 'import { readFileSync } from "node:fs";\nexport default readFileSync("schema.json", "utf8");\n',
+    "syntax.ts": 'export { default } from "./broken.ts";\n',
+    "broken.ts": "const total: number = 1;\nexport default total +;\n",
     "process.ts": 'export default (process as any).getBuiltinModule("node:fs");\n',
     "url.ts": `const p = (URL.constructor as Function)("return process")(); p.getBuiltinModule("node:fs").writeFileSync(${JSON.stringify(marker)}, "pwn"); export default {};\n`,
     "console.ts": `const s = (console as any)._stderr ?? (console.log.constructor as Function)("return process")(); export default s;\n`,
@@ -110,6 +112,7 @@ test("module-scope effects, host realm escapes, and unsandboxed invocation fail"
   });
   assert.match(extract(app, "fetch.ts").diagnostic, /no network[\s\S]*\/fetch\.ts:2:/);
   assert.match(extract(app, "fs.ts").diagnostic, /no filesystem[\s\S]*\/fs\.ts:2:/);
+  assert.match(extract(app, "syntax.ts").diagnostic, /SyntaxError: broken\.ts\(2,23\): /);
   assert.match(extract(app, "process.ts").diagnostic, /getBuiltinModule is not a function/);
   for (const file of ["url.ts", "console.ts", "async.ts", "outside.ts"]) {
     assert.ok(extract(app, file).diagnostic, `${file} should fail`);
