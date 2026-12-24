@@ -272,7 +272,7 @@ func (p Project) addPackages(data []byte) ([]byte, string, error) {
 	dependencies := map[string]string{"@modelcontextprotocol/ext-apps": "^2.0.4", typegen.NodePackages[typegen.TargetUI]: "latest"}
 	dev := map[string]string{"@types/node": "^26.6.6", "typescript": "^7.1.2", "vite": "^8.3.7"}
 	if p.Language == typegen.TargetTS {
-		dependencies["@modelcontextprotocol/server"], dependencies[typegen.NodePackages[typegen.TargetTS]], dependencies["zod"] = "^2.6.0", "latest", "^4.6.7"
+		dependencies["@modelcontextprotocol/server"], dependencies[typegen.NodePackages[typegen.TargetTS]] = "^2.6.0", "latest"
 		dev[cliPackage] = cmp.Or(p.releaseCLI(), "latest")
 	}
 	add := func(section, name, value string) error {
@@ -310,7 +310,7 @@ func (p Project) PythonRequirements() ([]string, []string) {
 	if v := p.releaseCLI(); v != "" {
 		cli += "==" + v
 	}
-	return []string{typegen.PythonRuntime, "mcp>=2.3,<3"}, []string{cli}
+	return []string{typegen.PythonRuntime + ">=0.0.1.dev72"}, []string{cli}
 }
 
 func appendLines(current, more []byte) []byte {

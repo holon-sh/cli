@@ -546,10 +546,10 @@ if [ "$1" = "install" ]; then
   mkdir -p node_modules/vite
   for entry in "` + nodeModules + `"/*; do
     name="$(basename "$entry")"
-    if [ "$name" = "typescript" ]; then
+    if [ "$name" = "typescript-5" ]; then
       continue
     fi
-    ln -s "$entry" "node_modules/${name%-7}"
+    ln -s "$entry" "node_modules/$name"
   done
   printf '{"name":"vite","types":"index.d.ts"}\n' > node_modules/vite/package.json
   printf 'export function defineConfig(config: unknown): unknown;\n' > node_modules/vite/index.d.ts
@@ -598,6 +598,7 @@ fi
 	if _, err := os.Stat(filepath.Join(originOnly, "my-app", "holon.yaml")); !os.IsNotExist(err) {
 		t.Fatalf("init unexpectedly wrote my-app/holon.yaml: %v", err)
 	}
+	run(t, false, "check", filepath.Join(originOnly, "my-app"))
 	out = run(t, false, "init", "services/orders", "--lang", "ts")
 	if !strings.Contains(out, "holon dev orders=services/orders") {
 		t.Fatalf("nested origin-only init output:\n%s", out)

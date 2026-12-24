@@ -113,6 +113,18 @@ func TestWriteScaffoldsServerDescriptorForAllLanguages(t *testing.T) {
 			if desc == nil || desc.Name != "io.github.acme/orders" || desc.Version != "0.1.0" || desc.Description != "The orders app" {
 				t.Fatalf("descriptor = %+v", desc)
 			}
+			if lang == typegen.TargetTS {
+				pkg := testfiles.Read(t, dir, "package.json")
+				if !strings.Contains(pkg, `"holon-sh"`) || !strings.Contains(pkg, `"@modelcontextprotocol/server"`) || strings.Contains(pkg, `"zod"`) {
+					t.Errorf("ts package.json:\n%s", pkg)
+				}
+			}
+			if lang == typegen.TargetPy {
+				deps, _ := (Project{Dir: dir, Language: lang, Name: "io.github.acme/orders"}).PythonRequirements()
+				if !slices.Equal(deps, []string{"holon-sh>=0.0.1.dev72"}) {
+					t.Errorf("PythonRequirements deps = %v", deps)
+				}
+			}
 		})
 	}
 }
