@@ -323,24 +323,31 @@ function resolutionMode(attrs, fallback) {
   return el && ts.isStringLiteralLike(el.value) && (el.value.text === "import" || el.value.text === "require") ? el.value.text : fallback;
 }
 
-const isSelfRequireArg = arg => Boolean(arg && (
+const isImportMetaProp = (arg, ...names) => Boolean(arg && ts.isPropertyAccessExpression(arg)
+  && ts.isMetaProperty(arg.expression)
+  && arg.expression.keywordToken === ts.SyntaxKind.ImportKeyword
+  && arg.expression.name.text === "meta"
+  && names.includes(arg.name.text));
+
+const isSelfRequireArg = (arg, fileURLToPaths) => Boolean(arg && (
   (ts.isIdentifier(arg) && arg.text === "__filename") ||
-  (ts.isPropertyAccessExpression(arg) && ts.isMetaProperty(arg.expression)
-    && arg.expression.keywordToken === ts.SyntaxKind.ImportKeyword
-    && arg.expression.name.text === "meta"
-    && (arg.name.text === "url" || arg.name.text === "filename"))
+  isImportMetaProp(arg, "url", "filename") ||
+  (ts.isCallExpression(arg) && ts.isIdentifier(arg.expression)
+    && fileURLToPaths.has(arg.expression.text)
+    && isImportMetaProp(arg.arguments[0], "url"))
 ));
 
 function collectSpecifiers(file, text, includeTypes = false, staticMode = "import") {
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false);
-  const top = Object.create(null), found = [], createRequires = new Set(), requireFns = new Set(["require"]);
+  const top = Object.create(null), found = [], createRequires = new Set(), fileURLToPaths = new Set(), requireFns = new Set(["require"]);
   for (const stmt of source.statements) {
-    if (ts.isImportDeclaration(stmt) && ts.isStringLiteralLike(stmt.moduleSpecifier)
-      && (stmt.moduleSpecifier.text === "module" || stmt.moduleSpecifier.text === "node:module")) {
-      const named = stmt.importClause?.namedBindings;
+    if (ts.isImportDeclaration(stmt) && ts.isStringLiteralLike(stmt.moduleSpecifier)) {
+      const mod = stmt.moduleSpecifier.text, named = stmt.importClause?.namedBindings;
       if (named && ts.isNamedImports(named)) {
         for (const spec of named.elements) {
-          if ((spec.propertyName ?? spec.name).text === "createRequire") createRequires.add(spec.name.text);
+          const orig = (spec.propertyName ?? spec.name).text;
+          if ((mod === "module" || mod === "node:module") && orig === "createRequire") createRequires.add(spec.name.text);
+          if ((mod === "url" || mod === "node:url") && orig === "fileURLToPath") fileURLToPaths.add(spec.name.text);
         }
       }
     }
@@ -349,7 +356,7 @@ function collectSpecifiers(file, text, includeTypes = false, staticMode = "impor
         if (ts.isIdentifier(d.name) && d.initializer && ts.isStringLiteralLike(d.initializer)) top[d.name.text] = d.initializer.text;
         if (ts.isIdentifier(d.name) && d.initializer && ts.isCallExpression(d.initializer)
           && ts.isIdentifier(d.initializer.expression) && createRequires.has(d.initializer.expression.text)
-          && isSelfRequireArg(d.initializer.arguments[0])) {
+          && isSelfRequireArg(d.initializer.arguments[0], fileURLToPaths)) {
           requireFns.add(d.name.text);
         }
       }
