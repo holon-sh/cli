@@ -657,6 +657,7 @@ func TestOptionalManifestDiscovery(t *testing.T) {
 				"alpha/package.json":  `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
 				"alpha/tsconfig.json": tsconfig,
 				"beta/server.py":      betaServer,
+				"beta/pyproject.toml": "[project]\ndependencies = [\"mcp>=2.4\"]\n",
 			}
 			if tc.manifest != "" {
 				files["holon.yaml"] = tc.manifest
@@ -675,6 +676,19 @@ func TestOptionalManifestDiscovery(t *testing.T) {
 			run(t, false, "check")
 			if _, err := runCLI(t, true, "types", "generate", "-s", "./beta"); !strings.Contains(err.Error(), "-s names one app's dependencies") {
 				t.Fatalf("root -s err = %v", err)
+			}
+			testfiles.Write(t, root, map[string]string{
+				"package.json": `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`, "tsconfig.json": tsconfig, "page.ts": "export const total: number = \"\";\n",
+			})
+			if err := os.Symlink(nodeModules, filepath.Join(root, "node_modules")); err != nil {
+				t.Fatal(err)
+			}
+			run(t, false, "types", "generate", "-s", "beta=./beta")
+			if _, err := os.Stat(filepath.Join(root, "generated", "holon-sh", "tools", "beta", "index.d.mts")); err != nil {
+				t.Fatalf("website at the root missing beta client: %v", err)
+			}
+			if _, err := runCLI(t, true, "check"); !strings.Contains(err.Error(), "does not type-check") {
+				t.Fatalf("website at the root check err = %v", err)
 			}
 
 			if err := os.RemoveAll(filepath.Join(root, "alpha", "generated")); err != nil {
@@ -833,6 +847,7 @@ func TestOptionalManifestDiscovery(t *testing.T) {
 			"apps/web/package.json":  `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
 			"apps/web/tsconfig.json": tsconfig,
 			"apps/beta/server.py":    betaServer,
+			"apps/beta/pyproject.toml": "[project]\ndependencies = [\"mcp>=2.4\"]\n",
 		})
 		if err := os.Symlink(nodeModules, filepath.Join(repo, "apps", "web", "node_modules")); err != nil {
 			t.Fatal(err)

@@ -16,7 +16,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -189,15 +188,8 @@ func (w *devWatcher) watchDiscovery() error {
 	return nil
 }
 
-func (w *devWatcher) isDiscoveryChange(p string) bool {
-	rel, err := filepath.Rel(w.discoverDir, p)
-	if w.discoverDir == "" || err != nil {
-		return false
-	}
-	if rel == "holon.yaml" || rel == "holon.yml" {
-		return true
-	}
-	if folder := strings.TrimSuffix(filepath.ToSlash(filepath.Dir(rel)), "/src"); strings.Contains(folder, "/") {
+func (w *devWatcher) discover() bool {
+	if w.discoverDir == "" {
 		return false
 	}
 	_ = w.watchDiscovery()
@@ -209,7 +201,8 @@ func (w *devWatcher) isDiscoveryChange(p string) bool {
 func discoveryState(apps []manifestApp, err error) string {
 	state := fmt.Sprint(err)
 	for _, app := range apps {
-		state += " " + app.Name + "=" + filepath.Base(app.Path)
+		dir, _ := canonicalDir(app.Path)
+		state += " " + app.Name + "=" + dir
 	}
 	return state
 }
@@ -255,8 +248,7 @@ func (w *devWatcher) run() {
 			if slices.ContainsFunc(editorPatterns, func(pat string) bool { m, _ := filepath.Match(pat, filepath.Base(p)); return m }) {
 				continue
 			}
-			discoveryChange := w.isDiscoveryChange(p)
-			pending.manifest = pending.manifest || w.metadata[p] || discoveryChange
+			pending.manifest = pending.manifest || w.metadata[p]
 			for canonRoot, appPaths := range w.contexts {
 				if rel, _ := filepath.Rel(canonRoot, p); !filepath.IsLocal(rel) {
 					continue
@@ -289,6 +281,7 @@ func (w *devWatcher) run() {
 			}
 			debounce = time.After(devDebounce)
 		case <-debounce:
+			pending.manifest = w.discover() || pending.manifest
 			if len(pending.contexts) != 0 || pending.manifest {
 				output = w.changes
 			}
