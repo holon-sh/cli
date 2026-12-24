@@ -95,56 +95,46 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		file = ProjectFile(dir)
 	}
 	var apps []manifest.App
-	var siblingPaths map[string]typegen.Path
-	originFile := file
+	var consumers []typegen.Consumer
+	project := EnclosingWorkspace{File: file}
 	if file != "" {
 		data, err := clientutil.ReadRegularFile(file, "manifest", 0)
 		if err != nil {
 			return nil, "", fmt.Errorf("read manifest %s: %w", file, err)
 		}
-		project, err := manifest.Parse(data, file)
+		parsed, err := manifest.Parse(data, file)
 		if err != nil {
 			return nil, "", err
 		}
-		apps = project.Apps
-		if len(apps) == 0 {
-			apps, err = manifest.DiscoverApps(dir)
-			if err != nil {
+		apps = parsed.Apps
+	}
+	if len(apps) == 0 {
+		var err error
+		if apps, err = manifest.DiscoverApps(dir); err != nil {
+			return nil, "", err
+		}
+		self := len(apps) == 1 && isDir(apps[0].Path, dir)
+		switch {
+		case len(apps) > 0 && !self:
+			project.siblings = siblingPathMap(apps, dir)
+		case file == "":
+			if project = enclosingProject(dir); project.Err != nil {
+				return nil, "", project.Err
+			}
+		}
+		if self {
+			apps[0].Name = cmp.Or(project.App, apps[0].Name)
+		} else {
+			c, err := consumer(project.App, dir, project.siblings, servers, resolve, requireRuntime || len(apps) > 0, allowInstalled)
+			switch {
+			case err == nil && (len(apps) == 0 || len(servers) > 0):
+				return []typegen.Consumer{c}, project.File, nil
+			case err == nil:
+				consumers = append(consumers, c)
+			case !errors.Is(err, typegen.ErrNoRuntime), len(apps) == 0 && file == "":
 				return nil, "", err
-			}
-			if len(apps) == 0 {
-				c, err := consumer("", dir, nil, servers, resolve, requireRuntime, allowInstalled)
-				if err != nil {
-					if errors.Is(err, typegen.ErrNoRuntime) {
-						return nil, "", fmt.Errorf("%s: %w", file, manifest.ErrNoApps)
-					}
-					return nil, "", err
-				}
-				return []typegen.Consumer{c}, file, nil
-			}
-		}
-	} else {
-		discovered, err := manifest.DiscoverApps(dir)
-		if err != nil {
-			return nil, "", err
-		}
-		if len(discovered) == 0 {
-			enc := enclosingProject(dir)
-			if enc.Err != nil {
-				return nil, "", enc.Err
-			}
-			c, err := consumer(enc.App, dir, enc.siblings, servers, resolve, requireRuntime, allowInstalled)
-			return []typegen.Consumer{c}, enc.File, err
-		}
-		apps = discovered
-		if len(apps) == 1 && isDir(apps[0].Path, dir) {
-			enc := enclosingProject(dir)
-			if enc.Err != nil {
-				return nil, "", enc.Err
-			}
-			originFile, siblingPaths = enc.File, enc.siblings
-			if enc.App != "" {
-				apps[0].Name = enc.App
+			case len(apps) == 0:
+				return nil, "", fmt.Errorf("%s: %w", file, manifest.ErrNoApps)
 			}
 		}
 	}
@@ -154,10 +144,10 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 			return nil, "", errors.New("-s names one app's dependencies; pass that app's DIR")
 		}
 		c, err := consumer(local[0].Name, dir, nil, servers, resolve, requireRuntime, allowInstalled)
-		return []typegen.Consumer{c}, originFile, err
+		return []typegen.Consumer{c}, project.File, err
 	}
 	label := cmp.Or(file, dir)
-	paths := maps.Clone(siblingPaths)
+	paths := maps.Clone(project.siblings)
 	if paths == nil {
 		paths = map[string]typegen.Path{}
 	}
@@ -170,7 +160,6 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 			paths[app.Name] = typegen.Path{Dir: p}
 		}
 	}
-	var consumers []typegen.Consumer
 	declared, seen := make([]protocol.App, 0, len(apps)), make(map[string]bool, len(apps))
 	for _, app := range apps {
 		var c *typegen.Consumer
@@ -215,7 +204,7 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		for _, name := range app.Requires {
 			if !seen[name] {
 				binding := false
-				if p, ok := siblingPaths[name]; ok {
+				if p, ok := project.siblings[name]; ok {
 					if d, err := typegen.Descriptor(p.Dir); err == nil && d != nil {
 						binding = d.Binding
 					}
@@ -226,7 +215,7 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		for _, name := range app.Bindings {
 			if !seen[name] {
 				binding := true
-				if p, ok := siblingPaths[name]; ok {
+				if p, ok := project.siblings[name]; ok {
 					if d, err := typegen.Descriptor(p.Dir); err == nil && d != nil {
 						binding = d.Binding
 					}
@@ -244,7 +233,7 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 	if len(consumers) == 0 && (resolve || requireRuntime || len(paths) > 0) {
 		return nil, "", fmt.Errorf("%s: no path app declares a Holon SDK runtime or keeps an MCP server", label)
 	}
-	return consumers, originFile, nil
+	return consumers, project.File, nil
 }
 
 func isDir(path, dir string) bool {

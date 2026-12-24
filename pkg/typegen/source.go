@@ -623,10 +623,10 @@ func hasPythonRuntime(dir string) (bool, error) {
 	return found, nil
 }
 
-// ProjectName is the name that dir's pyproject.toml or package.json gives it.
+// ProjectName is the app name that dir's pyproject.toml or package.json gives it, such as orders-api for orders_api.
 func ProjectName(dir string) string {
 	identity, _ := manifestIdentity(dir, []string{TargetPy, TargetTS})
-	return identity.Name
+	return ServerKey(identity.Name)
 }
 
 func manifestIdentity(dir string, targets []string) (Identity, error) {

@@ -1140,7 +1140,7 @@ func TestDevReloadWithoutManifest(t *testing.T) {
 		}
 
 		ok(t, os.Remove(filepath.Join(root, "server.json")))
-		testfiles.Write(t, otherDir, map[string]string{"server.py": "from holon.app import App\n"})
+		testfiles.Write(t, otherDir, map[string]string{"server.py": "", "pyproject.toml": alphaProject + "dependencies = [\"holon-sh\"]\n"})
 		rec.ev <- fsnotify.Event{Name: filepath.Join(otherDir, "server.py"), Op: fsnotify.Create}
 		select {
 		case change := <-w.changes:

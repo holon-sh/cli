@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -104,10 +105,11 @@ func Parse(data []byte, file string) (Spec, error) {
 }
 
 // ErrNoApps says what makes a folder an app.
-var ErrNoApps = errors.New("no apps found: declare them in holon.yaml, or give this folder or one in it a server.py, server.ts or server.js that makes an MCP server")
+var ErrNoApps = errors.New("no apps found: declare them in holon.yaml, or give this folder or one in it a server.py, server.ts or server.js and a pyproject.toml or package.json that depends on an MCP server SDK")
 
 // DiscoverApps finds the app in dir or, when dir is not an app, those in the folders in it. An app is a folder with a
-// server.py, server.ts or server.js that makes an MCP server, or with a server.json.
+// server.json, or with a server.py, server.ts or server.js and a pyproject.toml or package.json that depends on an MCP
+// server SDK.
 func DiscoverApps(dir string) ([]App, error) {
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
@@ -146,15 +148,30 @@ func discoverChildren(dir string) ([]App, error) {
 			apps = append(apps, App{Name: name, Path: sub})
 		}
 	}
-	if len(apps) == 1 && apps[0].Name == "server" && hasFile(dir, projectFiles...) && !hasFile(apps[0].Path, projectFiles...) {
+	if len(apps) == 1 && apps[0].Name == "server" && hasFile(dir, projects...) && !hasFile(apps[0].Path, projects...) {
 		return nil, nil
 	}
 	return apps, nil
 }
 
-func runsFromSource(dir string) bool { return !hasFile(dir, "server.go") && typegen.MakesServer(dir) }
+var (
+	projects  = []string{"package.json", "pyproject.toml", "go.mod"}
+	nodeSDK   = regexp.MustCompile(`"@modelcontextprotocol/server"\s*:`)
+	pythonSDK = regexp.MustCompile(`(?i)["'](holon[-_.]sh|mcp)["'\[<>=~!;@ ]`)
+)
 
-var projectFiles = []string{"package.json", "pyproject.toml", "go.mod"}
+func runsFromSource(dir string) bool {
+	file, sdk := "package.json", nodeSDK
+	entry, err := typegen.SourceEntry(dir)
+	switch path.Ext(entry) {
+	case ".py":
+		file, sdk = "pyproject.toml", pythonSDK
+	case "", ".go":
+		return false
+	}
+	data, _ := os.ReadFile(filepath.Join(dir, file))
+	return err == nil && sdk.Match(data)
+}
 
 func hasFile(dir string, names ...string) bool {
 	return slices.ContainsFunc(names, func(name string) bool {
