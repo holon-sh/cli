@@ -60,7 +60,8 @@ var (
 	notKey                   = regexp.MustCompile(`[^a-z0-9-]+`)
 	serverMention            = regexp.MustCompile(`(?i)mcp|modelcontextprotocol|holon[-_]sh|\bholon\.app\b`)
 	appMention               = regexp.MustCompile(`(?i)mcpserver|\bholon-sh/app\b|\bholon\.app\b`)
-	localImport              = regexp.MustCompile(`(?m)\bfrom\s*["'](\.[^"']+)["']|^from\s+([\w.]+)\s+import\b`)
+	scriptImport             = regexp.MustCompile(`\b(?:from|import|require)\s*\(?\s*["'](\.[^"']+)["']`)
+	pythonImport             = regexp.MustCompile(`(?m)^\s*(?:from\s+([\w.]+)\s+import\s*(?:\(([^)]*)\)|([\w \t,]*))|import\s+([\w.]+))`)
 	pythonRuntimeRequirement = regexp.MustCompile(`(?i)^\s*holon[-_.]+sh(?:$|[^A-Za-z0-9._-])`)
 )
 
@@ -278,32 +279,56 @@ func makesServer(root, entry string) (bool, error) {
 	if err != nil || serverMention.Match(data) {
 		return err == nil, err
 	}
-	project, here := os.DirFS(root), path.Dir(entry)
-	for _, imported := range localImport.FindAllStringSubmatch(string(data), -1) {
-		var files []string
-		if script := path.Join(here, imported[1]); imported[1] != "" {
-			files = []string{script, strings.TrimSuffix(script, "js") + "ts"}
-			for _, suffix := range []string{".ts", ".tsx", ".mts", ".js", ".mjs", "/index.ts", "/index.js"} {
-				files = append(files, script+suffix)
-			}
-		} else {
-			module := strings.ReplaceAll(imported[2], ".", "/")
-			if !strings.HasPrefix(module, "/") {
-				files = []string{module + "/__init__.py", module + ".py"}
-			}
-			module = path.Join(here, module)
-			files = append(files, module+"/__init__.py", module+".py")
+	project, files := os.DirFS(root), []string{entry}
+	for i := 0; i < len(files); i++ {
+		data, _ := fs.ReadFile(project, files[i])
+		if i > 0 && appMention.Match(data) {
+			return true, nil
 		}
-		for _, file := range files {
-			if data, err := fs.ReadFile(project, file); err == nil {
-				if appMention.Match(data) {
-					return true, nil
-				}
-				break
+		for _, imported := range localImports(project, files[i], string(data)) {
+			if !slices.Contains(files, imported) {
+				files = append(files, imported)
 			}
 		}
 	}
 	return false, nil
+}
+
+func localImports(project fs.FS, file, source string) (found []string) {
+	add := func(candidates ...string) {
+		if i := slices.IndexFunc(candidates, func(name string) bool {
+			info, err := fs.Stat(project, name)
+			return err == nil && info.Mode().IsRegular()
+		}); i >= 0 {
+			found = append(found, candidates[i])
+		}
+	}
+	here := path.Dir(file)
+	for _, imported := range scriptImport.FindAllStringSubmatch(source, -1) {
+		script := path.Join(here, imported[1])
+		candidates := []string{script, strings.TrimSuffix(script, "js") + "ts"}
+		for _, suffix := range []string{".ts", ".tsx", ".mts", ".js", ".mjs", "/index.ts", "/index.js"} {
+			candidates = append(candidates, script+suffix)
+		}
+		add(candidates...)
+	}
+	for _, imported := range pythonImport.FindAllStringSubmatch(source, -1) {
+		dotted := cmp.Or(imported[1], imported[4])
+		module := strings.TrimLeft(dotted, ".")
+		roots := []string{".", here}
+		if dots := len(dotted) - len(module); dots > 0 {
+			roots = []string{path.Join(here, strings.Repeat("../", dots-1))}
+		}
+		for _, name := range append(strings.FieldsFunc(imported[2]+imported[3], func(r rune) bool { return strings.ContainsRune(", \t\r\n", r) }), "") {
+			var candidates []string
+			for _, root := range roots {
+				imported := path.Join(root, strings.ReplaceAll(module, ".", "/"), name)
+				candidates = append(candidates, imported+"/__init__.py", imported+".py")
+			}
+			add(candidates...)
+		}
+	}
+	return found
 }
 
 func AppConsumer(name, dir string) (*Consumer, error) {

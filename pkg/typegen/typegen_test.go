@@ -484,8 +484,8 @@ func TestAppConsumerFindsTheOwnServer(t *testing.T) {
 		{"two servers", map[string]string{"server.py": pythonProvider, "server/server.py": pythonProvider}, "", true},
 		{"a Python client of holon.apps", map[string]string{"server.py": "from holon.apps import apps\nprint(apps)\n"}, "", false},
 		{"a Python app", map[string]string{"server.py": "from holon.app import App\napp = App('orders')\n"}, ".", false},
-		{"a Python entry that imports its app", map[string]string{"src/server.py": "from .orders import app\n", "src/orders/__init__.py": "from holon.app import App\n"}, ".", false},
-		{"a TypeScript entry that imports its app", map[string]string{"src/server.ts": "export { app as default } from \"./app.js\";\n", "src/app.ts": "import { App } from \"holon-sh/app\";\n"}, ".", false},
+		{"a Python entry whose imports lead to its app", map[string]string{"src/server.py": "from .orders import app\n", "src/orders/__init__.py": "from . import (\n    listing,\n)\nimport src.app\n", "src/orders/listing.py": "", "src/app.py": "from holon.app import App\n"}, ".", false},
+		{"a TypeScript entry whose imports lead to its app", map[string]string{"src/server.ts": "export { app as default } from \"./tools/index.js\";\n", "src/tools/index.ts": "import \"./greet\";\n", "src/tools/greet.ts": "import { App } from \"holon-sh/app\";\n"}, ".", false},
 		{"a web server that imports a client of other apps", map[string]string{"server.json": "{}", "src/server.py": "from orders import total\n", "orders.py": "from holon.apps import apps\n", "src/orders.py": pythonProvider}, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
