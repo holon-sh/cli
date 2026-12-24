@@ -413,6 +413,17 @@ func allAnchorsMatch(anchors map[string]bool, match func(string) bool) bool {
 	return true
 }
 
+func parsePointerIndex(seg string) (int, bool) {
+	if seg == "" || (len(seg) > 1 && seg[0] == '0') {
+		return 0, false
+	}
+	idx, err := strconv.Atoi(seg)
+	if err != nil || idx < 0 || idx > 1024 {
+		return 0, false
+	}
+	return idx, true
+}
+
 func (s *externalStub) doc(metaURL, meta2019URL, unsupportedMetaVocabURL, extKeyword, nonce string) map[string]any {
 	schemaURL := metaURL
 	draft7 := false
@@ -434,32 +445,93 @@ func (s *externalStub) doc(metaURL, meta2019URL, unsupportedMetaVocabURL, extKey
 	if !draft7 {
 		root["$vocabulary"] = map[string]any{unsupportedMetaVocabURL: true}
 	}
+	const (
+		nodeSchema = iota
+		nodeSchemaMap
+		nodeOther
+	)
 	for _, ptr := range slices.Sorted(maps.Keys(s.pointers)) {
-		cur := root
-		segs := strings.Split(ptr[1:], "/")
-		ok := true
-		for i, seg := range segs {
+		rawSegs := strings.Split(ptr[1:], "/")
+		segs := make([]string, len(rawSegs))
+		for i, seg := range rawSegs {
 			if decoded, err := url.PathUnescape(seg); err == nil {
 				seg = decoded
 			}
-			seg = strings.ReplaceAll(strings.ReplaceAll(seg, "~1", "/"), "~0", "~")
+			segs[i] = strings.ReplaceAll(strings.ReplaceAll(seg, "~1", "/"), "~0", "~")
+		}
+		cur := root
+		state := nodeSchema
+		ok := true
+		for i := 0; i < len(segs); i++ {
+			seg := segs[i]
 			if i == 0 && (seg == "$schema" || seg == "$vocabulary" || seg == extKeyword) {
 				ok = false
 				break
+			}
+			if draft7 && state == nodeSchema {
+				isArrayKeyword := seg == "allOf" || seg == "anyOf" || seg == "oneOf"
+				if isArrayKeyword || (seg == "items" && i+1 < len(segs)) {
+					if i+1 >= len(segs) {
+						ok = false
+						break
+					}
+					idx, validIdx := parsePointerIndex(segs[i+1])
+					if isArrayKeyword && !validIdx {
+						ok = false
+						break
+					}
+					if validIdx {
+						var arr []any
+						if existing, exists := cur[seg]; exists {
+							var isArr bool
+							if arr, isArr = existing.([]any); !isArr {
+								ok = false
+								break
+							}
+						}
+						for len(arr) <= idx {
+							arr = append(arr, map[string]any{})
+						}
+						cur[seg] = arr
+						child, isMap := arr[idx].(map[string]any)
+						if !isMap {
+							ok = false
+							break
+						}
+						cur = child
+						i++
+						continue
+					}
+				}
 			}
 			next, exists := cur[seg]
 			if !exists {
 				child := map[string]any{}
 				cur[seg] = child
 				cur = child
-				continue
+			} else {
+				child, isMap := next.(map[string]any)
+				if !isMap {
+					ok = false
+					break
+				}
+				cur = child
 			}
-			child, isMap := next.(map[string]any)
-			if !isMap {
-				ok = false
-				break
+			if draft7 {
+				switch state {
+				case nodeSchema:
+					switch seg {
+					case "definitions", "properties", "patternProperties", "dependencies":
+						state = nodeSchemaMap
+					case "not", "if", "then", "else", "additionalProperties", "additionalItems", "propertyNames", "contains", "items":
+						state = nodeSchema
+					default:
+						state = nodeOther
+					}
+				case nodeSchemaMap:
+					state = nodeSchema
+				}
 			}
-			cur = child
 		}
 		if ok {
 			cur[extKeyword] = true

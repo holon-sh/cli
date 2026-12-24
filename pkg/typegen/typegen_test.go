@@ -999,6 +999,8 @@ func TestValidateBinding(t *testing.T) {
 		{"optional external parameter with anchor ref", `{"type":"object","properties":{"note":{"$ref":"https://example.invalid/note.json#opt"}}}`, false},
 		{"optional external parameter with draft 2019 colon anchor ref", `{"type":"object","properties":{"note":{"$ref":"https://example.invalid/note.json#note:v1"}}}`, false},
 		{"optional external parameter with draft 7 numeric anchor ref", `{"type":"object","properties":{"note":{"$ref":"https://example.invalid/note.json#123"}}}`, false},
+		{"optional external parameters with draft 7 numeric anchor and array pointer", `{"type":"object","properties":{"a":{"$ref":"https://example.invalid/options.json#123"},"b":{"$ref":"https://example.invalid/options.json#/allOf/0"},"c":{"$ref":"https://example.invalid/options.json#/definitions/Foo/anyOf/1"},"d":{"$ref":"https://example.invalid/options.json#/items/0"}}}`, false},
+		{"allOf referencing array pointer in external schema with draft 7 numeric anchor is rejected", `{"type":"object","properties":{"a":{"$ref":"https://example.invalid/options.json#123"}},"allOf":[{"$ref":"https://example.invalid/options.json#/allOf/0"}]}`, true},
 		{"optional external parameters with mixed draft 2020 and draft 2019 anchors", `{"type":"object","properties":{"a":{"$ref":"https://example.invalid/note.json#_lead"},"b":{"$ref":"https://example.invalid/note.json#note:v1"}}}`, false},
 		{"optional external parameter with allOf pointer ref", `{"type":"object","properties":{"note":{"$ref":"https://example.invalid/note.json#/allOf/0"}}}`, false},
 		{"allOf referencing external anchor is rejected", `{"type":"object","allOf":[{"$ref":"https://example.invalid/note.json#opt"}]}`, true},
