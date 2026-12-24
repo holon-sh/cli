@@ -723,7 +723,13 @@ func resolveOrigin(auth ClientConfig, dir string, env []string) (string, error) 
 	if origin == "" && !auth.noManifest {
 		file := auth.file
 		if file == "" {
-			file = cmp.Or(cli.ProjectFile("."), cli.EnclosingProjectFile("."))
+			if file = cli.ProjectFile("."); file == "" {
+				ws := cli.EnclosingProject(".")
+				if ws.Err != nil {
+					return "", ws.Err
+				}
+				file = ws.File
+			}
 		}
 		if file != "" {
 			manifest, err := resolveManifestFile(file)

@@ -51,11 +51,23 @@ func Relative(p string) string {
 
 func Detect(dir string) (languages []string, existing bool, err error) {
 	entries, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) || err == nil && len(entries) == 0 {
+	if errors.Is(err, fs.ErrNotExist) {
 		return Languages, false, nil
 	}
 	if err != nil {
 		return nil, false, err
+	}
+	hasOther := false
+	for _, entry := range entries {
+		name := entry.Name()
+		if (name == "holon.yaml" || name == "holon.yml") && !entry.IsDir() {
+			continue
+		}
+		hasOther = true
+		break
+	}
+	if !hasOther {
+		return Languages, false, nil
 	}
 	for _, language := range Languages {
 		if typegen.IsFile(filepath.Join(dir, typegen.Manifests[language])) {
