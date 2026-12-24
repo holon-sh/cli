@@ -201,9 +201,11 @@ func TestChanges(t *testing.T) {
 			Events: []Event{{Name: "paid", Input: json.RawMessage(input), Payload: json.RawMessage(payload)}},
 		}}
 	}
-	get := func(in, out string) Tool { return Tool{"get", json.RawMessage(in), json.RawMessage(out)} }
+	get := func(in, out string) Tool {
+		return Tool{Name: "get", Input: json.RawMessage(in), Output: json.RawMessage(out)}
+	}
 	list := Tool{Name: "list", Input: json.RawMessage(order)}
-	typed, added := Tool{"list", list.Input, list.Input}, Tool{"new", list.Input, list.Input}
+	typed, added := Tool{Name: "list", Input: list.Input, Output: list.Input}, Tool{Name: "new", Input: list.Input, Output: list.Input}
 	tools := []Tool{get(order, order), list}
 	expected := contract(tools, order, order, order)
 	for _, tc := range []struct {

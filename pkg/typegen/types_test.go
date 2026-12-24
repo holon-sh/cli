@@ -65,7 +65,7 @@ func ordersServer(t *testing.T) string {
 	server := mcp.NewServer(&mcp.Implementation{Name: "example.com/orders", Version: "1.0.0"}, &mcp.ServerOptions{Capabilities: caps})
 	id := json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}`)
 	caller := json.RawMessage(`{"type":"object","properties":{"caller":{"type":"string"}},"required":["caller"]}`)
-	server.AddTool(&mcp.Tool{Name: "get_order", InputSchema: id, OutputSchema: caller}, func(_ context.Context, r *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	server.AddTool(&mcp.Tool{Name: "get_order", InputSchema: id, OutputSchema: caller, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}, func(_ context.Context, r *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return &mcp.CallToolResult{StructuredContent: map[string]string{"caller": r.ClientInfo().Name + "@" + r.ClientInfo().Version}}, nil
 	})
 	server.AddResource(&mcp.Resource{URI: "orders://summary", Name: "summary", Meta: mcp.Meta{"sh.holon/outputSchema": caller}}, func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
@@ -177,6 +177,9 @@ await page.close();
 		generateShop(t, app, "shop", "", orders)
 	}
 	accepts(t, app)
+	if index := read(t, app, "generated/holon-sh/index.mjs"); !strings.Contains(index, `annotations: {"get_order":{"idempotentHint":false,"readOnlyHint":true}}`) {
+		t.Fatalf("the client does not carry the tool's annotations:\n%s", index)
+	}
 	savedPkg, savedServer := read(t, app, "package.json"), read(t, app, "server.ts")
 	noSdkPkg := strings.ReplaceAll(savedPkg, `"@modelcontextprotocol/server"`, `"other-pkg"`)
 	put(t, app, "package.json", noSdkPkg)
