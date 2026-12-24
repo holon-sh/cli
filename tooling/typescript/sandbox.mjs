@@ -5,7 +5,7 @@ import util from "node:util";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path, { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import ts from "typescript";
+import ts from "typescript-5";
 
 const mcpServerPackage = "@modelcontextprotocol/server";
 const schemaPackages = new Set(["zod", mcpServerPackage, "@modelcontextprotocol/core"]);

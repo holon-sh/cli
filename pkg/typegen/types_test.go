@@ -36,8 +36,8 @@ func typeScriptApp(t *testing.T) string {
 	modules, installed := must(filepath.Abs("../../tooling/typescript/node_modules"))(t), filepath.Join(app, "node_modules")
 	ok(t, os.Mkdir(installed, 0o755))
 	for _, entry := range must(os.ReadDir(modules))(t) {
-		if name := entry.Name(); name != "typescript" {
-			ok(t, os.Symlink(filepath.Join(modules, name), filepath.Join(installed, strings.TrimSuffix(name, "-7"))))
+		if name := entry.Name(); name != "typescript-5" {
+			ok(t, os.Symlink(filepath.Join(modules, name), filepath.Join(installed, name)))
 		}
 	}
 	return app
@@ -225,7 +225,7 @@ await page.close();
 	t.Run("hooks outside the project", func(t *testing.T) {
 		app := t.TempDir()
 		ok(t, os.MkdirAll(filepath.Join(app, "node_modules"), 0o755))
-		ok(t, os.Symlink(must(filepath.Abs("../../tooling/typescript/node_modules/typescript-7"))(t), filepath.Join(app, "node_modules", "typescript")))
+		ok(t, os.Symlink(must(filepath.Abs("../../tooling/typescript/node_modules/typescript"))(t), filepath.Join(app, "node_modules", "typescript")))
 		put(t, app, "package.json", `{"type":"module","imports":{"#util":"./dist/util.js"}}`)
 		put(t, app, "src/util.ts", `export const local = (n: number): string => String(n);`)
 		put(t, app, "src/deep/out.ts", `import { shared } from "../../hooks/shared.js"; export const out: number = shared;`)
