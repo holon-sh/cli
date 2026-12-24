@@ -542,7 +542,6 @@ type sourceBuild struct {
 	root, entry string
 	fingerprint string
 	recipe      recipe.Recipe
-	signatures  json.RawMessage
 }
 
 func snapshotApp(app manifestApp, snapDir string) (root, fp, entry string, err error) {
@@ -620,7 +619,7 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 		return protocol.AppsRequest{RequestID: strings.ToLower(rand.Text()), Apps: declarations(apps)}, nil
 	}
 
-	bs := &buildSession{options: options, snapDir: parent, sources: map[string]*sourceBuild{}, signatures: map[string]json.RawMessage{}}
+	bs := &buildSession{options: options, snapDir: parent, sources: map[string]*sourceBuild{}}
 	defer func() { err = errors.Join(err, bs.close(ctx)) }()
 	prepared, err := prepareContracts(ctx, apps, deployed, options, bs)
 	if err != nil {
@@ -867,12 +866,10 @@ func shipApps(ctx context.Context, apps []manifestApp, upload *imageUpload, opti
 }
 
 type buildSession struct {
-	options    buildOptions
-	snapDir    string
-	session    protocol.SessionResponse
-	sources    map[string]*sourceBuild
-	mu         sync.Mutex
-	signatures map[string]json.RawMessage
+	options buildOptions
+	snapDir string
+	session protocol.SessionResponse
+	sources map[string]*sourceBuild
 }
 
 func (b *buildSession) start(ctx context.Context, apps []*manifestApp, dependencies []protocol.App) error {
@@ -911,7 +908,7 @@ func (b *buildSession) close(ctx context.Context) error {
 	return deleteSessionWithTimeout(ctx, b.options.manager, b.session.Name, b.session.UID, time.Minute)
 }
 
-func (b *buildSession) extract(ctx context.Context, language, toolingDir string, args []string, stdout io.Writer) error {
+func (b *buildSession) extract(ctx context.Context, language, toolingDir, clientsDir string, args []string, stdout io.Writer) error {
 	var src *sourceBuild
 	for _, name := range slices.Sorted(maps.Keys(b.sources)) {
 		if s := b.sources[name]; s.app.Path == args[0] {
@@ -929,30 +926,8 @@ func (b *buildSession) extract(ctx context.Context, language, toolingDir string,
 	if err := os.CopyFS(filepath.Join(holon, ".holon", "tooling"), os.DirFS(filepath.Join(toolingDir, language))); err != nil {
 		return err
 	}
-	clientsFile, freshClients := "", false
-	if language == "typescript" {
-		var clients map[string]string
-		_ = json.Unmarshal([]byte(args[3]), &clients)
-		if freshClients = len(clients) > 1; freshClients {
-			write := func(rel, data string) error {
-				dest := filepath.Join(holon, filepath.FromSlash(rel))
-				return errors.Join(os.MkdirAll(filepath.Dir(dest), 0o755), os.WriteFile(dest, []byte(data), 0o644))
-			}
-			for rel, content := range clients {
-				if clean := path.Clean(rel); filepath.IsLocal(filepath.FromSlash(clean)) {
-					if err := write(clean, content); err != nil {
-						return err
-					}
-				}
-			}
-			clientsFile = path.Join(".holon", "tooling", "clients.json")
-			if err := write(clientsFile, args[3]); err != nil {
-				return err
-			}
-		}
-	}
-	command := slices.Concat([]string{contractRunners[language].program}, typegen.ExtractCommand(language, path.Join(".holon", "tooling"), src.root, clientsFile, freshClients, args[1:]))
-	reply, err := b.build(ctx, src.app.Name, []string{holon, src.root}, runtimecontract.Plan{Install: runtimecontract.Install{Commands: src.recipe.Deploy.Install}}, runtimecontract.Build{Run: command})
+	command := slices.Concat([]string{contractRunners[language].program}, typegen.RunnerCommand(language, path.Join(".holon", "tooling"), "."), []string{"."}, args[1:])
+	reply, err := b.build(ctx, src.app.Name, []string{holon, clientsDir, src.root}, runtimecontract.Plan{Install: runtimecontract.Install{Commands: src.recipe.Deploy.Install}}, runtimecontract.Build{Run: command})
 	if err != nil {
 		return err
 	}
@@ -965,15 +940,12 @@ func (b *buildSession) extract(ctx context.Context, language, toolingDir string,
 			if err := served.CheckNodePackages(src.app.Name); err != nil {
 				return err
 			}
-			if len(served.Signatures) > 0 {
-				b.mu.Lock()
-				b.signatures[args[0]] = served.Signatures
-				for _, s := range b.sources {
-					if s.app.Path == args[0] {
-						s.signatures = served.Signatures
+			for _, s := range b.sources {
+				if s.app.Path == args[0] && served.Signatures != nil {
+					if err := writeHolonFile(s.root, ".holon/signatures.json", served.Signatures); err != nil {
+						return err
 					}
 				}
-				b.mu.Unlock()
 			}
 		}
 	}
@@ -1004,17 +976,6 @@ func (b *buildSession) buildSource(ctx context.Context, src *sourceBuild, prepar
 	app := *src.app
 	if err := prepared.WriteClients(app.Name, src.root); err != nil {
 		return "", err
-	}
-	b.mu.Lock()
-	sigs := src.signatures
-	if len(sigs) == 0 {
-		sigs = b.signatures[src.app.Path]
-	}
-	b.mu.Unlock()
-	if len(sigs) > 0 {
-		if err := writeHolonFile(src.root, ".holon/signatures.json", sigs); err != nil {
-			return "", err
-		}
 	}
 	build := runtimecontract.Build{Freeze: &src.recipe.Deploy.Freeze}
 	if checked, language, ok := prepared.CheckEntry(app.Name); ok {

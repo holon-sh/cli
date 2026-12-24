@@ -396,17 +396,27 @@ export const newApp = () => createMcpHandler(() => {
 		return read(t, app, "generated/holon-sh/tools/checkout/index.d.mts") + read(t, app, "generated/holon-sh/tools/orders/index.d.mts")
 	}
 
+	stale := func(field string) error {
+		committedContract(t, app, &Metadata{Identity: Identity{"example.com/checkout", "1.0.0"}, Schema: &Contract{Tools: []Tool{statusTool}}})
+		defer os.Remove(filepath.Join(app, ContractFile))
+		return generate(field)
+	}
+
+	if err := stale("total"); err == nil {
+		t.Fatal("generated with a stale contract")
+	}
+	if _, err := os.Stat(filepath.Join(app, "generated")); !os.IsNotExist(err) {
+		t.Fatalf("failed first generation left clients: %v", err)
+	}
 	ok(t, generate("total"))
 	before := generated()
 	if !strings.Contains(before, "inspect_total") {
 		t.Fatalf("first generation = %s", before)
 	}
 
-	committedContract(t, app, &Metadata{Identity: Identity{"example.com/checkout", "1.0.0"}, Schema: &Contract{Tools: []Tool{statusTool}}})
-	if err := generate("cents"); err == nil || generated() != before {
+	if err := stale("cents"); err == nil || generated() != before {
 		t.Fatalf("generation with a stale contract = %v, clients = %s", err, generated())
 	}
-	ok(t, os.Remove(filepath.Join(app, ContractFile)))
 
 	ok(t, generate("cents"))
 	if after := generated(); !strings.Contains(after, "inspect_cents") {
@@ -418,5 +428,30 @@ export const newApp = () => createMcpHandler(() => {
 	ok(t, os.Symlink(outside, clients))
 	if err, written := generate("total"), must(os.ReadDir(outside))(t); err == nil || len(written) > 0 {
 		t.Fatalf("generation through a link = %v, wrote %v", err, written)
+	}
+}
+
+func TestPythonServerFollowsDependencies(t *testing.T) {
+	t.Parallel()
+	need(t, "python")
+	app, orders := t.TempDir(), t.TempDir()
+	put(t, app, "server.json", `{"name":"example.com/checkout","version":"1.0.0","description":"Checkout"}`)
+	put(t, app, "server.py", `from mcp.server import MCPServer
+from holon.apps.orders import Outputs
+server = MCPServer("checkout")
+@server.tool()
+def inspect() -> Outputs.get:
+    return {}
+`)
+	for _, field := range []string{"total", "cents"} {
+		committedContract(t, orders, &Metadata{Identity: Identity{"example.com/orders", "1.0.0"}, Schema: &Contract{Tools: []Tool{{
+			Name: "get", Input: json.RawMessage(`{"type":"object"}`), Output: json.RawMessage(`{"type":"object","properties":{"` + field + `":{"type":"number"}}}`),
+		}}}})
+		ok(t, Generate(t.Context(), []Consumer{{
+			Name: "checkout", Dir: app, Server: Path{Dir: app}, Targets: []string{TargetPy}, Sources: []Source{{Alias: "orders", Server: Path{Dir: orders}}},
+		}}, Options{}))
+		if own := read(t, app, "holon/apps/checkout/__init__.py"); !strings.Contains(own, field) {
+			t.Fatalf("generation with %s in the dependency = %s", field, own)
+		}
 	}
 }
