@@ -473,7 +473,7 @@ func (f sourceFS) ReadDir(name string) ([]fs.DirEntry, error) {
 	}), err
 }
 
-func Install(ctx context.Context, dir string, options Options) ([][]string, error) {
+func Install(ctx context.Context, dir string, options Options) error {
 	o := options.defaults()
 	rules, err := resolvedRules(dir)
 	var steps recipe.Recipe
@@ -481,9 +481,9 @@ func Install(ctx context.Context, dir string, options Options) ([][]string, erro
 		steps, err = recipe.Read(sourceFS{os.DirFS(rules.root), rules})
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", dir, err)
+		return fmt.Errorf("%s: %w", dir, err)
 	}
-	return steps.Build, commandenv.RunEach(ctx, dir, filepath.Base(dir), steps.Install, commandenv.Environ(o.Env), o.Stderr)
+	return commandenv.RunEach(ctx, dir, filepath.Base(dir), steps.Install, commandenv.Environ(o.Env), o.Stderr)
 }
 
 func AddPackageMember(data []byte, object, name, value string) ([]byte, error) {

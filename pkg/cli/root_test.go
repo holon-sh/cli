@@ -26,6 +26,21 @@ const (
 // nodeModules holds the packages the TypeScript tooling installs, which tests link in place of an npm install.
 var nodeModules, _ = filepath.Abs("../../tooling/typescript/node_modules")
 
+var npmInstall = `#!/bin/sh
+if [ "$1" = "install" ]; then
+  mkdir -p node_modules/vite
+  for entry in "` + nodeModules + `"/*; do
+    name="$(basename "$entry")"
+    if [ "$name" = "typescript-5" ]; then
+      continue
+    fi
+    ln -s "$entry" "node_modules/$name"
+  done
+  printf '{"name":"vite","types":"index.d.ts"}\n' > node_modules/vite/package.json
+  printf 'export function defineConfig(config: unknown): unknown;\n' > node_modules/vite/index.d.ts
+fi
+`
+
 func run(t *testing.T, wantErr bool, args ...string) string {
 	t.Helper()
 	output, _ := runCLI(t, wantErr, args...)
@@ -76,6 +91,23 @@ func TestProjectRunsForEachApp(t *testing.T) {
 	release()
 	run(t, false, "types", "generate")
 	run(t, true, "types", "generate", "-s", "x")
+}
+
+func TestProjectBesideAnImageOnlyManifest(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "orders")
+	testfiles.Write(t, dir, map[string]string{
+		"holon.yaml":  "apps:\n- {name: orders, image: \"ghcr.io/example/orders@sha256:" + strings.Repeat("a", 64) + "\"}\n",
+		"go.mod":      "module example.com/orders\nrequire github.com/holon-sh/sdk-go v0.0.1\n",
+		"server.py":   pythonServer,
+		"server.json": ordersDescriptor,
+	})
+	run(t, false, "types", "generate", dir)
+	if output := run(t, false, "types", "check", dir); output != "orders: run go vet ./... to type-check the Go code.\n" {
+		t.Errorf("types check printed %q", output)
+	}
+	if output := run(t, false, "check", dir); !strings.Contains(output, "provider") {
+		t.Errorf("check printed %q, want the server's findings", output)
+	}
 }
 
 func TestSourceFlagWithProjectFile(t *testing.T) {
@@ -496,11 +528,7 @@ get) sed 's|^module .*|module orders|' "` + repository + `/go.mod" > go.mod && c
 build) exec "` + goTool + `" "$@" ;;
 esac
 `,
-		"npm": `#!/bin/sh
-if [ "$1" = "install" ]; then
-  ln -s "` + nodeModules + `" node_modules
-fi
-`,
+		"npm": npmInstall,
 	} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
 			t.Fatal(err)
@@ -521,6 +549,31 @@ fi
 	if got := testfiles.Read(t, workspace, "holon.yaml"); got != initialManifest {
 		t.Fatalf("Go init modified workspace holon.yaml:\n%s", got)
 	}
+
+	command := func(dir, name string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command(name, args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s %v: %v\n%s", name, args, err, out)
+		}
+		return string(out)
+	}
+	testfiles.Write(t, "orders", map[string]string{"holon.yaml": "apps:\n- name: orders\n  image: ghcr.io/example/orders@sha256:" + strings.Repeat("a", 64) + "\n"})
+	command("orders", "git", "init")
+	command("orders", "git", "add", "-A")
+	command("orders", "git", "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "orders")
+	command(".", "git", "clone", "orders", "checkout")
+	command("checkout", "npm", "install")
+	run(t, false, "types", "check", "checkout")
+	run(t, false, "types", "generate", "checkout")
+	if changed := command("checkout", "git", "status", "--porcelain"); changed != "" {
+		t.Errorf("generating in a clone changed:\n%s", changed)
+	}
+	page := testfiles.Read(t, "checkout", "ui/main.ts")
+	testfiles.Write(t, "checkout", map[string]string{"ui/main.ts": strings.Replace(page, "tools.greet(", "tools.great(", 1)})
+	run(t, true, "types", "check", "checkout")
 }
 
 func TestInitOmitsManifestUnlessAppsListExists(t *testing.T) {
@@ -531,20 +584,7 @@ if [ "$1" = "lock" ]; then
   printf 'version = 1\n' > uv.lock
 fi
 `,
-		"npm": `#!/bin/sh
-if [ "$1" = "install" ]; then
-  mkdir -p node_modules/vite
-  for entry in "` + nodeModules + `"/*; do
-    name="$(basename "$entry")"
-    if [ "$name" = "typescript-5" ]; then
-      continue
-    fi
-    ln -s "$entry" "node_modules/$name"
-  done
-  printf '{"name":"vite","types":"index.d.ts"}\n' > node_modules/vite/package.json
-  printf 'export function defineConfig(config: unknown): unknown;\n' > node_modules/vite/index.d.ts
-fi
-`,
+		"npm": npmInstall,
 	} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
 			t.Fatal(err)
