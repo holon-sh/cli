@@ -135,7 +135,6 @@ const extractSigned = app =>
   spawnSync(process.execPath, [join(tooling, "extract.mjs"), ...runner(app), app, "server.ts", "{}", "{}", "tools/list"], { encoding: "utf8" });
 const signingPackage = signatures => ({
   "package.json": '{"type":"module","dependencies":{"holon-sh":"^0.0.1"}}',
-  "tsconfig.json": "{}",
   "node_modules/holon-sh/package.json": '{"name":"holon-sh","type":"module","exports":{"./app":"./app.mjs","./signatures":"./signatures.mjs"}}',
   "node_modules/holon-sh/signatures.mjs": signatures,
 });

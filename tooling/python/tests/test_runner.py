@@ -32,10 +32,10 @@ LOW_LEVEL = """
 """
 APP = """
     from mcp.server import MCPServer
-    class App(MCPServer):
-        __holon_app__ = True
-    app = App("orders")
-    @app.tool()
+    class App:
+        server = MCPServer("orders")
+    app = App()
+    @app.server.tool()
     def lookup(id: str) -> str:
         return id
 """
@@ -167,7 +167,7 @@ def test_a_nested_server_loads_as_a_module_of_its_package(tmp_path):
     files = {
         "src/__init__.py": """
             from .server import app
-            @app.tool()
+            @app.server.tool()
             def extra() -> str:
                 return "ok"
         """,

@@ -1,13 +1,10 @@
 import { spawnSync } from "node:child_process";
 
 const derive = `
-import { existsSync } from "node:fs";
-import { resolve } from "node:path";
 const entry = process.argv[1];
 try {
-  const { derive, deriveAll } = await import("holon-sh/signatures");
-  const bundle = existsSync("tsconfig.json") ? await deriveAll(process.cwd()) : { version: 1, files: { [entry]: await derive(resolve(entry)) } };
-  process.stdout.write(JSON.stringify(bundle));
+  const { deriveAll } = await import("holon-sh/signatures");
+  process.stdout.write(JSON.stringify(deriveAll(process.cwd())));
 } catch (error) {
   if (error.code !== "ERR_PACKAGE_PATH_NOT_EXPORTED" && !error.message.startsWith("Cannot find package 'holon-sh'")) {
     const missing = error.name === "MissingTypeScript";

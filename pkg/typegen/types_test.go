@@ -326,15 +326,17 @@ func TestPythonClientAnnotations(t *testing.T) {
 	t.Cleanup(served.Close)
 
 	put(t, app, "main.py", `import asyncio
-from holon.app import fn
+from holon.app import App
 from holon.apps import apps
 
-@fn.read
+app = App("example.com/reader", version="1.0.0", description="Reads items.")
+
+@app.fn.read
 async def read_ok(id: str) -> str:
     """Read an item."""
     return (await apps.orders.tools.get_item(id=id))["id"]
 
-@fn.read
+@app.fn.read
 async def read_bad(id: str) -> str:
     """Try to delete an item."""
     return (await apps.orders.tools.delete_item(id=id))["id"]
