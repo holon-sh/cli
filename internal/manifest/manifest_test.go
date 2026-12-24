@@ -46,6 +46,20 @@ func TestDiscoverApps(t *testing.T) {
 		}
 	})
 
+	t.Run("single app without a descriptor is its server, named by its project", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "checkout-123")
+		testfiles.Write(t, dir, map[string]string{
+			"package.json":      `{"name":"@acme/orders"}`,
+			"server.ts":         "export { app as default } from \"./app.ts\";\n",
+			"app.ts":            "import { App } from \"holon-sh/app\";\n",
+			"other/server.json": `{"name":"io.github.acme/other","version":"1.0.0"}`,
+		})
+		got, err := DiscoverApps(dir)
+		if want := []App{{Name: "orders", Path: dir}}; err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("got = %+v, %v; want %+v", got, err, want)
+		}
+	})
+
 	t.Run("single app falls back to bare name and directory name", func(t *testing.T) {
 		bareDir := filepath.Join(t.TempDir(), "checkout-1")
 		testfiles.Write(t, bareDir, map[string]string{
@@ -94,7 +108,8 @@ func TestDiscoverApps(t *testing.T) {
 		root := t.TempDir()
 		testfiles.Write(t, root, map[string]string{
 			"alpha/server.json":        `{"name":"io.github.acme/alpha","version":"1.0.0"}`,
-			"beta/server.json":         `{"name":"io.github.acme/beta","version":"1.0.0"}`,
+			"beta/server.py":           "from mcp.server import MCPServer\n",
+			"site/server.ts":           "import { apps } from \"#holon-sh\";\n",
 			".hidden/server.json":      `{"name":"io.github.acme/hidden","version":"1.0.0"}`,
 			"node_modules/server.json": `{"name":"io.github.acme/mod","version":"1.0.0"}`,
 			"Bad_Name/server.json":     `{"name":"io.github.acme/bad","version":"1.0.0"}`,

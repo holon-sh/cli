@@ -138,6 +138,13 @@ func discoverManifestApps(dir string) ([]manifestApp, error) {
 	return apps, nil
 }
 
+func (p *manifestSpec) noApps() error {
+	if p.file != "" {
+		return fmt.Errorf("%s: %w", p.file, manifest.ErrNoApps)
+	}
+	return fmt.Errorf("%w, or name one as APP=SOURCE", manifest.ErrNoApps)
+}
+
 func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 	explicit := make(map[string]manifestApp, len(p.Apps)+len(p.sources))
 	for _, app := range slices.Concat(p.Apps, p.sources) {
@@ -192,10 +199,7 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 			return []string{p.defaultApp}, nil
 		}
 		if len(p.Apps) == 0 && len(p.discovered) == 0 {
-			if p.file != "" {
-				return nil, fmt.Errorf("%s: no apps declared and no server.json or ./*/server.json found", p.file)
-			}
-			return nil, errors.New("no holon.yaml, ./server.json, or ./*/server.json; name apps as APP=SOURCE")
+			return nil, p.noApps()
 		}
 		return nil, nil
 	}
@@ -440,7 +444,7 @@ func ProjectJSONSchema() ([]byte, error) {
 	apps.Type, apps.Types = "array", nil
 	apps.Items.Description = "Declare exactly one source: path or image."
 	return marshalJSONSchema(s, "https://holon.sh/schema/v1/project.schema.json", "Holon project manifest",
-		"Field reference for holon.yaml. Declare origin, apps, or both; when apps is omitted, apps are discovered from server.json. The CLI validates source choices, app names, paths, and references.")
+		"Field reference for holon.yaml. Declare origin, apps, or both; without apps, they are the app in the project's folder or those in the folders in it. The CLI validates source choices, app names, paths, and references.")
 }
 
 func ServerJSONSchema() ([]byte, error) {

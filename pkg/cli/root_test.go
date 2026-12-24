@@ -639,8 +639,8 @@ fi
 
 func TestOptionalManifestDiscovery(t *testing.T) {
 	alphaDesc := `{"name":"io.github.acme/alpha","version":"1.0.0","description":"Alpha","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"beta":{}}}}}}`
-	betaDesc := `{"name":"io.github.acme/beta","version":"1.0.0","description":"Beta"}`
 	bindingDesc := `{"name":"io.github.acme/db","version":"1.0.0","description":"DB","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"binding":true}}}}`
+	betaServer := "from mcp.server import MCPServer\nserver = MCPServer('io.github.acme/beta', version='1.0.0', description='Beta')\n"
 	validBinding := "from mcp.server import MCPServer\nserver = MCPServer('db')\n@server.tool()\ndef bind() -> dict[str, object]:\n    return {}\n@server.tool()\ndef unbind() -> None:\n    pass\n"
 	tsconfig := `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":true,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext"}}`
 
@@ -662,8 +662,7 @@ func TestOptionalManifestDiscovery(t *testing.T) {
 				"alpha/.gitignore":    "node_modules\n",
 				"alpha/package.json":  `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
 				"alpha/tsconfig.json": tsconfig,
-				"beta/server.json":    betaDesc,
-				"beta/server.py":      pythonServer,
+				"beta/server.py":      betaServer,
 			}
 			if tc.manifest != "" {
 				files["holon.yaml"] = tc.manifest
@@ -766,7 +765,7 @@ func TestOptionalManifestDiscovery(t *testing.T) {
 		}
 		originNoApps := t.TempDir()
 		testfiles.Write(t, originNoApps, map[string]string{"holon.yaml": "origin: chakra.holon.tools\n"})
-		if _, err := runCLI(t, true, "check", originNoApps); !strings.Contains(err.Error(), "no apps declared") {
+		if _, err := runCLI(t, true, "check", originNoApps); !strings.Contains(err.Error(), "no apps found") {
 			t.Fatalf("origin-only without apps err = %v", err)
 		}
 	})
@@ -839,8 +838,7 @@ func TestOptionalManifestDiscovery(t *testing.T) {
 			"apps/web/.gitignore":    "node_modules\n",
 			"apps/web/package.json":  `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
 			"apps/web/tsconfig.json": tsconfig,
-			"apps/beta/server.json":  betaDesc,
-			"apps/beta/server.py":    pythonServer,
+			"apps/beta/server.py":    betaServer,
 		})
 		if err := os.Symlink(nodeModules, filepath.Join(repo, "apps", "web", "node_modules")); err != nil {
 			t.Fatal(err)
@@ -860,7 +858,6 @@ func TestOptionalManifestDiscovery(t *testing.T) {
 		}
 		testfiles.Write(t, parent, map[string]string{
 			"holon.yaml":        "origin: [invalid\n",
-			"alpha/server.json": betaDesc,
 			"alpha/server.py":   pythonServer,
 		})
 		t.Chdir(filepath.Join(parent, "alpha"))

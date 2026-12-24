@@ -1140,15 +1140,15 @@ func TestDevReloadWithoutManifest(t *testing.T) {
 		}
 
 		ok(t, os.Remove(filepath.Join(root, "server.json")))
-		testfiles.Write(t, otherDir, map[string]string{"server.json": `{"name":"io.github.acme/other","version":"1.0.0","description":"Other"}`})
-		rec.ev <- fsnotify.Event{Name: filepath.Join(otherDir, "server.json"), Op: fsnotify.Create}
+		testfiles.Write(t, otherDir, map[string]string{"server.py": "from holon.app import App\n"})
+		rec.ev <- fsnotify.Event{Name: filepath.Join(otherDir, "server.py"), Op: fsnotify.Create}
 		select {
 		case change := <-w.changes:
 			if !change.manifest {
-				t.Fatalf("expected manifest change for other/server.json, got %+v", change)
+				t.Fatalf("expected manifest change for other/server.py, got %+v", change)
 			}
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for other/server.json change")
+			t.Fatal("timed out waiting for other/server.py change")
 		}
 
 		manifestPath := filepath.Join(root, manifestFileName)
