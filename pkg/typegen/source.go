@@ -10,6 +10,7 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"go/build"
 	"io"
 	"io/fs"
 	"net/url"
@@ -60,6 +61,7 @@ var (
 	serverMention            = regexp.MustCompile(`(?i)mcp|modelcontextprotocol|\bholon-sh/app\b|\bholon\.app\b`)
 	serverSource             = regexp.MustCompile(`(?m)["'](?:holon-sh/app|(?:npm:)?@modelcontextprotocol/(?:sdk/)?server\b[^"']*|fastmcp)["']|^\s*(?:from|import)\s+(?:holon(?:\.|\s+import\s+)app|mcp(?:\.|\s+import\s+)server|fastmcp)\b|\b(?:mcp\.NewServer|holon\.(?:Must)?NewApp)\(`)
 	scriptImport             = regexp.MustCompile(`\b(?:from|import|require)\s*\(?\s*["'](\.[^"']+)["']`)
+	goImport                 = regexp.MustCompile(`(?m)^\s*(?:import\s+)?(\w*)\s*"([^"]+)"`)
 	pythonImport             = regexp.MustCompile(`(?m)^\s*(?:from\s+(\.*)([\w.]*)\s+import\s*(?:\(([^)]*)\)|(.*))|import\s+(\w[\w.]*))`)
 	pythonName               = regexp.MustCompile(`(\w+)(?:\s+as\s+\w+)?`)
 	pythonRuntimeRequirement = regexp.MustCompile(`(?i)^\s*holon[-_.]+sh(?:$|[^A-Za-z0-9._-])`)
@@ -282,7 +284,9 @@ func makesServer(dir string) bool {
 	}
 	for i := 0; i < len(files); i++ {
 		data, _ := os.ReadFile(files[i])
-		if serverSource.Match(data) {
+		if serverSource.Match(data) || slices.ContainsFunc(goImport.FindAllStringSubmatch(string(data), -1), func(found []string) bool {
+			return found[1] != "" && (found[2] == GoRuntimeModule || found[2] == "github.com/modelcontextprotocol/go-sdk/mcp") && regexp.MustCompile(`\b`+found[1]+`\.(?:NewServer|(?:Must)?NewApp)\(`).Match(data)
+		}) {
 			return true
 		}
 		for _, file := range importedFiles(dir, files[i], string(data)) {
@@ -299,7 +303,18 @@ func importedFiles(root, file, source string) (files []string) {
 	switch filepath.Ext(file) {
 	case ".go":
 		files, _ = filepath.Glob(filepath.Join(here, "*.go"))
-		return slices.DeleteFunc(files, func(name string) bool { return source == "" || strings.HasSuffix(name, "_test.go") })
+		manifest := findUp(here, "go.mod")
+		data, _ := os.ReadFile(manifest)
+		for _, found := range goImport.FindAllStringSubmatch(source, -1) {
+			if folder, ok := strings.CutPrefix(found[2]+"/", modfile.ModulePath(data)+"/"); ok {
+				imported, _ := filepath.Glob(filepath.Join(filepath.Dir(manifest), folder, "*.go"))
+				files = append(files, imported...)
+			}
+		}
+		return slices.DeleteFunc(files, func(name string) bool {
+			built, _ := build.Default.MatchFile(filepath.Split(name))
+			return source == "" || !built || strings.HasSuffix(name, "_test.go")
+		})
 	case ".py":
 		for _, found := range pythonImport.FindAllStringSubmatch(source, -1) {
 			module, from := strings.ReplaceAll(cmp.Or(found[2], found[5]), ".", "/"), []string{root, here}
