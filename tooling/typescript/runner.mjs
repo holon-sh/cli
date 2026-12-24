@@ -1,7 +1,7 @@
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { checkClientImports, checkImports, createSandbox, MissingPackage } from "./sandbox.mjs";
+import { checkImports, createSandbox, MissingPackage } from "./sandbox.mjs";
 
 const anything = { "~standard": { version: 1, vendor: "holon", validate: value => ({ value }) } };
 if (!process.permission || process.permission.has("fs.write")) {
@@ -18,11 +18,6 @@ const [rootArg, entry, extensions, clients, ...methods] = signatures ? args.slic
 const root = resolve(rootArg);
 if (extensions === "--imports") {
   await new Promise(done => process.stdout.write(JSON.stringify(checkImports(root, entry)), done));
-  process.exit(0);
-}
-if (extensions === "--client-imports") {
-  const files = JSON.parse(readFileSync(entry, "utf8"));
-  await new Promise(done => process.stdout.write(JSON.stringify(checkClientImports(root, files, JSON.parse(clients))), done));
   process.exit(0);
 }
 const sandbox = createSandbox(root, join(dirname(realpathSync(process.argv[1])), "vendor", "node_modules"), JSON.parse(clients), signatures);

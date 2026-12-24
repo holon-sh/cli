@@ -223,266 +223,40 @@ export function checkImports(root, entry) {
   };
 }
 
-const nodeModuleKinds = new Set([ts.ModuleKind.Node16, ts.ModuleKind.Node18, ts.ModuleKind.Node20, ts.ModuleKind.NodeNext]);
-const nodeResolutionKinds = new Set([ts.ModuleResolutionKind.Node16, ts.ModuleResolutionKind.NodeNext]);
-
-function moduleMode(file, options) {
-  const cjsExt = /\.cts$/i.test(file), esmExt = /\.mts$/i.test(file);
-  const isNodeModule = !options.module || nodeModuleKinds.has(options.module);
-  const isNodeRes = nodeResolutionKinds.has(options.moduleResolution) || (!options.moduleResolution && isNodeModule);
-  let staticMode = "import";
-  if (cjsExt && isNodeRes) staticMode = "require";
-  else if (!esmExt && (options.module === ts.ModuleKind.CommonJS || (isNodeRes && formatOf(file) === "commonjs"))) staticMode = "require";
-  if (options.module === ts.ModuleKind.Preserve) return { staticMode, emitModule: ts.ModuleKind.Preserve, transpileName: file };
-  if (cjsExt) return { staticMode, emitModule: ts.ModuleKind.NodeNext, transpileName: file };
-  if (esmExt) return { staticMode, emitModule: options.module === ts.ModuleKind.CommonJS ? ts.ModuleKind.CommonJS : ts.ModuleKind.NodeNext, transpileName: file };
-  if (options.module === ts.ModuleKind.CommonJS) return { staticMode, emitModule: ts.ModuleKind.CommonJS, transpileName: file };
-  if (isNodeModule) {
-    if (formatOf(file) === "module") {
-      return /\.ts$/i.test(file)
-        ? { staticMode, emitModule: ts.ModuleKind.NodeNext, transpileName: file.replace(/\.ts$/i, ".mts") }
-        : { staticMode, emitModule: ts.ModuleKind.ESNext, transpileName: file };
-    }
-    return { staticMode, emitModule: ts.ModuleKind.NodeNext, transpileName: file };
-  }
-  return { staticMode, emitModule: options.module, transpileName: file };
-}
-
-export function checkClientImports(root, files, targets) {
-  const realRoot = realpath(root), options = tsconfigOptions(root), paths = tsconfigPaths(root, options);
-  const toPath = specifier => {
-    if (!specifier.startsWith("file:")) return specifier;
-    try { return fileURLToPath(specifier); } catch { return ""; }
-  };
-  const inside = (candidatePath, dir) => {
-    if (!candidatePath) return false;
-    const resolved = resolve(candidatePath);
-    return resolved === dir || resolved.startsWith(dir + sep);
-  };
-  const matchPath = targetPath => targets.find(({ dir }) => inside(targetPath, dir))?.target;
-  const checkSpecifiers = (file, specifiers, withTypes, isDecl = false) => {
-    for (const { specifier, conditions, runtimeOnly } of specifiers) {
-      if (isDecl && runtimeOnly) continue;
-      if (/^(\.{1,2}(\/|$)|\/)/.test(specifier) || specifier.startsWith("file:")) {
-        const matched = matchPath(specifier.startsWith("file:") ? toPath(specifier) : resolve(dirname(file), specifier));
-        if (matched) return matched;
-        continue;
-      }
-      if (specifier.startsWith("#")) {
-        const scope = packageScope(file);
-        const active = withTypes && !runtimeOnly && !conditions.includes("types") ? ["types", ...conditions] : conditions;
-        let mapped;
-        if (scope) {
-          try { mapped = mapTarget(manifestOf(scope).imports ?? {}, specifier, active); } catch {}
-        }
-        if (mapped) {
-          if (/^(\.{1,2}(\/|$)|\/)/.test(mapped) || mapped.startsWith("file:")) {
-            const matched = matchPath(mapped.startsWith("file:") ? toPath(mapped) : resolve(scope, mapped));
-            if (matched) return matched;
-          }
-          continue;
-        }
-        if (!scope || realpath(scope) === realRoot) {
-          const direct = targets.find(({ pkg }) => specifier === pkg || specifier.startsWith(pkg + "/"));
-          if (direct) return direct.target;
-        }
-        continue;
-      }
-      if (runtimeOnly) continue;
-      const mappedPaths = paths(specifier);
-      if (!mappedPaths.some(candidate)) {
-        for (const mapped of mappedPaths) {
-          const matched = matchPath(mapped);
-          if (matched) return matched;
-        }
-      }
-    }
-  };
-  for (const file of files) {
-    let text;
-    try { text = readFileSync(file, "utf8"); } catch { continue; }
-    const isTS = /\.[mc]?tsx?$/i.test(file), isDecl = /\.d\.[mc]?ts$/i.test(file);
-    if (!isTS) {
-      const matched = checkSpecifiers(file, collectSpecifiers(file, text, false), false);
-      if (matched) return { target: matched };
-      continue;
-    }
-    const { staticMode, emitModule, transpileName } = moduleMode(file, options);
-    const typeMatch = checkSpecifiers(file, collectSpecifiers(file, text, true, staticMode), true, isDecl);
-    if (typeMatch) return { target: typeMatch };
-    if (isDecl) continue;
-    const { outputText } = ts.transpileModule(text, {
-      fileName: transpileName,
-      compilerOptions: {
-        ...options,
-        module: emitModule,
-        target: ts.ScriptTarget.ESNext,
-        jsx: options.jsx ?? ts.JsxEmit.ReactJSX,
-        noEmit: false,
-        declaration: false,
-        emitDeclarationOnly: false,
-        sourceMap: false,
-        inlineSourceMap: false,
-      },
-    });
-    const emittedName = file.replace(/\.([mc]?)ts(x?)$/i, ".$1js$2");
-    const runtimeMatch = checkSpecifiers(file, collectSpecifiers(emittedName, outputText, false), false);
-    if (runtimeMatch) return { target: runtimeMatch };
-  }
-  return {};
-}
-
-function resolutionMode(attrs, fallback) {
-  const el = attrs?.elements?.find(e => e.name.text === "resolution-mode");
-  return el && ts.isStringLiteralLike(el.value) && (el.value.text === "import" || el.value.text === "require") ? el.value.text : fallback;
-}
-
-const isImportMetaProp = (arg, ...names) => Boolean(arg && ts.isPropertyAccessExpression(arg)
-  && ts.isMetaProperty(arg.expression)
-  && arg.expression.keywordToken === ts.SyntaxKind.ImportKeyword
-  && arg.expression.name.text === "meta"
-  && names.includes(arg.name.text));
-
-const isSelfRequireArg = (arg, fileURLToPaths) => Boolean(arg && (
-  (ts.isIdentifier(arg) && arg.text === "__filename") ||
-  isImportMetaProp(arg, "url", "filename") ||
-  (ts.isCallExpression(arg) && ts.isIdentifier(arg.expression)
-    && fileURLToPaths.has(arg.expression.text)
-    && isImportMetaProp(arg.arguments[0], "url"))
-));
-
-function collectSpecifiers(file, text, includeTypes = false, staticMode = "import") {
-  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
-  const top = Object.create(null), topLoaders = Object.assign(Object.create(null), { require: "require" });
-  const found = [], createRequires = new Set(), fileURLToPaths = new Set();
-  const isSelfLoader = init => Boolean(init && ts.isCallExpression(init)
-    && ts.isIdentifier(init.expression) && createRequires.has(init.expression.text)
-    && isSelfRequireArg(init.arguments[0], fileURLToPaths));
-  const bindNames = (name, fn) => {
-    if (!name) return;
-    if (ts.isIdentifier(name)) fn(name.text);
-    else if (ts.isObjectBindingPattern(name) || ts.isArrayBindingPattern(name)) {
-      for (const el of name.elements) if (ts.isBindingElement(el)) bindNames(el.name, fn);
-    }
-  };
+function collectSpecifiers(file, text) {
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false);
+  const top = Object.create(null), found = [];
   for (const stmt of source.statements) {
-    if (ts.isImportDeclaration(stmt) && ts.isStringLiteralLike(stmt.moduleSpecifier)) {
-      const mod = stmt.moduleSpecifier.text, named = stmt.importClause?.namedBindings;
-      if (named && ts.isNamedImports(named)) {
-        for (const spec of named.elements) {
-          const orig = (spec.propertyName ?? spec.name).text;
-          if ((mod === "module" || mod === "node:module") && orig === "createRequire") createRequires.add(spec.name.text);
-          if ((mod === "url" || mod === "node:url") && orig === "fileURLToPath") fileURLToPaths.add(spec.name.text);
-        }
-      }
-    }
     if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & ts.NodeFlags.Const)) {
       for (const d of stmt.declarationList.declarations) {
         if (ts.isIdentifier(d.name) && d.initializer && ts.isStringLiteralLike(d.initializer)) top[d.name.text] = d.initializer.text;
-        if (ts.isIdentifier(d.name) && isSelfLoader(d.initializer)) topLoaders[d.name.text] = "createRequire";
       }
     }
   }
-  const isAmbient = node => Boolean(ts.getCombinedModifierFlags(node) & ts.ModifierFlags.Ambient);
-  const isVarScope = node => ts.isFunctionLike(node) || ts.isClassStaticBlockDeclaration(node) || ts.isModuleBlock(node);
-  const hoistVars = (container, fnConsts, fnLoaders) => {
-    const scan = node => {
-      if (node !== container && isVarScope(node)) return;
-      if (ts.isVariableDeclaration(node) && node.parent && ts.isVariableDeclarationList(node.parent)
-        && !(node.parent.flags & ts.NodeFlags.BlockScoped) && !isAmbient(node)) {
-        bindNames(node.name, n => { fnConsts[n] = undefined; fnLoaders[n] = false; });
-      }
-      ts.forEachChild(node, scan);
-    };
-    ts.forEachChild(container, scan);
-  };
   const typeOnlyBindings = bindings => bindings && "elements" in bindings && bindings.elements.length > 0 && bindings.elements.every(e => e.isTypeOnly);
-  const visit = (node, consts, loaders) => {
-    if (ts.isFunctionLike(node)) {
-      if (ts.isFunctionDeclaration(node) && node.name && node.body && !isAmbient(node)) {
-        consts[node.name.text] = undefined;
-        loaders[node.name.text] = false;
-      }
-      if (node.modifiers) for (const m of node.modifiers) visit(m, consts, loaders);
-      if (node.name) visit(node.name, consts, loaders);
-      const fnConsts = Object.create(consts), fnLoaders = Object.create(loaders);
-      if (ts.isFunctionExpression(node) && node.name) {
-        fnConsts[node.name.text] = undefined;
-        fnLoaders[node.name.text] = false;
-      }
-      if (node.typeParameters) for (const tp of node.typeParameters) visit(tp, fnConsts, fnLoaders);
-      for (const p of node.parameters) {
-        visit(p, fnConsts, fnLoaders);
-        bindNames(p.name, n => { fnConsts[n] = undefined; fnLoaders[n] = false; });
-      }
-      if (node.type) visit(node.type, fnConsts, fnLoaders);
-      if (node.body) {
-        const bodyConsts = Object.create(fnConsts), bodyLoaders = Object.create(fnLoaders);
-        hoistVars(node.body, bodyConsts, bodyLoaders);
-        if (ts.isBlock(node.body)) ts.forEachChild(node.body, child => visit(child, bodyConsts, bodyLoaders));
-        else visit(node.body, bodyConsts, bodyLoaders);
-      }
-      return;
-    }
-    if (ts.isBlock(node) || ts.isCaseBlock(node) || ts.isClassStaticBlockDeclaration(node) || ts.isModuleBlock(node) || ts.isCatchClause(node) || ts.isForStatement(node) || ts.isForInStatement(node) || ts.isForOfStatement(node) || ts.isClassExpression(node)) {
-      consts = Object.create(consts);
-      loaders = Object.create(loaders);
-    }
-    if (ts.isClassStaticBlockDeclaration(node) || ts.isModuleBlock(node)) {
-      hoistVars(node, consts, loaders);
-    }
-    if (ts.isClassExpression(node) && node.name) {
-      consts[node.name.text] = undefined;
-      loaders[node.name.text] = false;
-    }
-    if (ts.isCatchClause(node) && node.variableDeclaration) bindNames(node.variableDeclaration.name, n => { consts[n] = undefined; loaders[n] = false; });
-    if (ts.isVariableDeclaration(node) && node.parent && ts.isVariableDeclarationList(node.parent) && !isAmbient(node)) {
-      const flags = node.parent.flags;
-      const isConst = Boolean(flags & ts.NodeFlags.Const);
-      if (flags & ts.NodeFlags.BlockScoped) {
-        bindNames(node.name, n => { consts[n] = undefined; loaders[n] = false; });
-      }
-      if (ts.isIdentifier(node.name) && node.initializer && ts.isStringLiteralLike(node.initializer) && isConst) {
-        consts[node.name.text] = node.initializer.text;
-      }
-      if (ts.isIdentifier(node.name) && isConst && isSelfLoader(node.initializer)) {
-        loaders[node.name.text] = "createRequire";
-      }
-    } else if (ts.isClassDeclaration(node) && node.name && !isAmbient(node)) {
-      consts[node.name.text] = undefined;
-      loaders[node.name.text] = false;
+  const visit = (node, consts) => {
+    if (ts.isBlock(node) || ts.isFunctionLike(node)) consts = Object.create(consts);
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer && ts.isStringLiteralLike(node.initializer)
+      && (ts.getCombinedNodeFlags(node) & ts.NodeFlags.Const)) {
+      consts[node.name.text] = node.initializer.text;
     }
     if (ts.isImportDeclaration(node) && ts.isStringLiteralLike(node.moduleSpecifier)) {
       const clause = node.importClause;
-      const typeOnly = Boolean(clause && (clause.isTypeOnly || (!clause.name && typeOnlyBindings(clause.namedBindings))));
-      if (includeTypes || !typeOnly) {
-        const mode = typeOnly ? resolutionMode(node.attributes, staticMode) : staticMode;
-        found.push({ specifier: node.moduleSpecifier.text, conditions: [mode, "node"] });
-      }
+      const typeOnly = clause && (clause.isTypeOnly || (!clause.name && typeOnlyBindings(clause.namedBindings)));
+      if (!typeOnly) found.push({ specifier: node.moduleSpecifier.text, conditions: ["import", "node"] });
     } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier)) {
-      const typeOnly = Boolean(node.isTypeOnly || typeOnlyBindings(node.exportClause));
-      if (includeTypes || !typeOnly) {
-        const mode = typeOnly ? resolutionMode(node.attributes, staticMode) : staticMode;
-        found.push({ specifier: node.moduleSpecifier.text, conditions: [mode, "node"] });
-      }
-    } else if (includeTypes && ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference) && ts.isStringLiteralLike(node.moduleReference.expression)) {
-      found.push({ specifier: node.moduleReference.expression.text, conditions: ["require", "node"] });
-    } else if (includeTypes && ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) && ts.isStringLiteralLike(node.argument.literal)) {
-      found.push({ specifier: node.argument.literal.text, conditions: [resolutionMode(node.attributes, staticMode), "types", "node"] });
+      if (!node.isTypeOnly && !typeOnlyBindings(node.exportClause)) found.push({ specifier: node.moduleSpecifier.text, conditions: ["import", "node"] });
     } else if (ts.isCallExpression(node) && node.arguments.length >= 1) {
       const arg = node.arguments[0];
       const specifier = ts.isStringLiteralLike(arg) ? arg.text : ts.isIdentifier(arg) ? consts[arg.text] : undefined;
       if (specifier) {
         if (node.expression.kind === ts.SyntaxKind.ImportKeyword) found.push({ specifier, conditions: ["import", "node"] });
-        else if (ts.isIdentifier(node.expression) && loaders[node.expression.text]) {
-          found.push({ specifier, conditions: ["require", "node"], runtimeOnly: loaders[node.expression.text] !== "require" });
-        }
+        else if (ts.isIdentifier(node.expression) && node.expression.text === "require") found.push({ specifier, conditions: ["require", "node"] });
       }
     }
-    ts.forEachChild(node, child => visit(child, consts, loaders));
+    ts.forEachChild(node, child => visit(child, consts));
   };
-  hoistVars(source, top, topLoaders);
-  visit(source, top, topLoaders);
+  visit(source, top);
   return found;
 }
 
@@ -606,16 +380,12 @@ function conditional(value, match, conditions) {
   }
 }
 
-function tsconfigOptions(root) {
+function tsconfigPaths(root) {
   const file = ts.findConfigFile(root, hasFile);
-  if (!file) return {};
+  if (!file) return () => [];
   const { config } = ts.readConfigFile(file, ts.sys.readFile);
-  return ts.parseJsonConfigFileContent(config ?? {}, { ...ts.sys, fileExists: hasFile, readDirectory: () => [] }, dirname(file)).options ?? {};
-}
-
-function tsconfigPaths(root, options = tsconfigOptions(root)) {
+  const { options } = ts.parseJsonConfigFileContent(config ?? {}, { ...ts.sys, fileExists: hasFile, readDirectory: () => [] }, dirname(file));
   const base = options.baseUrl ?? options.pathsBasePath, entries = Object.entries(options.paths ?? {});
-  if (!base || !entries.length) return () => [];
   return specifier => entries.flatMap(([pattern, targets]) => {
     const [prefix, suffix] = pattern.split("*");
     if (suffix === undefined ? specifier !== pattern : !(specifier.startsWith(prefix) && specifier.endsWith(suffix))) return [];
