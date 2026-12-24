@@ -54,7 +54,8 @@ func TestProjectRunsForEachApp(t *testing.T) {
 	}
 	t.Chdir(root)
 	testfiles.Write(t, root, map[string]string{
-		"holon.yaml":         "apps:\n- {name: orders, path: orders}\n- {name: site, path: site}\n",
+		"holon.yaml":         "apps:\n- {name: pricing, path: pricing}\n- {name: orders, path: orders}\n- {name: site, path: site}\n",
+		"pricing/go.mod":     "module example.com/pricing\nrequire github.com/holon-sh/sdk-go v0.0.1\n",
 		"orders/server.py":   pythonServer,
 		"orders/server.json": ordersDescriptor,
 		"site/index.html":    "<p>no runtime and no MCP server</p>",
@@ -65,7 +66,7 @@ func TestProjectRunsForEachApp(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
-	if output := run(t, false, "types", "check"); output != "" {
+	if output := run(t, false, "types", "check"); output != "pricing: run go vet ./... to type-check the Go code.\n" {
 		t.Errorf("types check printed %q", output)
 	}
 	if output := run(t, false, "check"); !strings.Contains(output, "example.com/orders") || !strings.Contains(output, "provider") {
