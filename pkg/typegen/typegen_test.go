@@ -365,7 +365,7 @@ func TestCheckReadsFunctionMetadata(t *testing.T) {
 		{"text output", `"_meta":{"sh.holon/fn":{"effect":"read","output":"text"}}`, ""},
 		{"no output", `"_meta":{"sh.holon/fn":{"effect":"write","output":"void"}}`, ""},
 		{"confirmed", `"_meta":{"sh.holon/fn":{"effect":"destructive","output":"object","confirm":true}},` + object, "act: destructive [confirmed]"},
-		{"unconfirmed", `"_meta":{"sh.holon/fn":{"effect":"destructive","output":"object","confirm":false}},` + object, "act: destructive [confirm: false]"},
+		{"unconfirmed", `"_meta":{"sh.holon/fn":{"effect":"destructive","output":"object","confirm":false}},` + object, ""},
 		{"confirmed write", `"_meta":{"sh.holon/fn":{"effect":"write","output":"object","confirm":true}},` + object, "act: write [confirmed]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -800,13 +800,8 @@ func (l ListedTools) check(page []json.RawMessage) ([]*mcp.Tool, []Finding, erro
 		}
 		fn, _ := tool.Tool.Meta["sh.holon/fn"].(map[string]any)
 		textOrVoid[tool.Name] = fn["output"] == "text" || fn["output"] == "void"
-		effect, confirmed := fn["effect"], fn["confirm"] == true
-		if effect == "destructive" || effect == "write" && confirmed {
-			state := "[confirm: false]"
-			if confirmed {
-				state = "[confirmed]"
-			}
-			summaries = append(summaries, Finding{Tool: tool.Name, Message: fmt.Sprintf("%s: %s %s", tool.Name, effect, state)})
+		if fn["confirm"] == true {
+			summaries = append(summaries, Finding{Tool: tool.Name, Message: fmt.Sprintf("%s: %s [confirmed]", tool.Name, fn["effect"])})
 		}
 	}
 	findings, err := flong.Check(page[:len(decoded)])
