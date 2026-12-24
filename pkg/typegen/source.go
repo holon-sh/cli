@@ -10,6 +10,7 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"go/build"
 	"io"
 	"io/fs"
 	"net/url"
@@ -310,7 +311,10 @@ func importedFiles(root, file, source string) (files []string) {
 				files = append(files, imported...)
 			}
 		}
-		return slices.DeleteFunc(files, func(name string) bool { return source == "" || strings.HasSuffix(name, "_test.go") })
+		return slices.DeleteFunc(files, func(name string) bool {
+			built, _ := build.Default.MatchFile(filepath.Split(name))
+			return source == "" || !built || strings.HasSuffix(name, "_test.go")
+		})
 	case ".py":
 		for _, found := range pythonImport.FindAllStringSubmatch(source, -1) {
 			module, from := strings.ReplaceAll(cmp.Or(found[2], found[5]), ".", "/"), []string{root, here}
