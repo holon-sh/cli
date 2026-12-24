@@ -116,7 +116,7 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 			err = fmt.Errorf("%w; -s names one app's dependencies, so pass that app's DIR", err)
 		}
 		return []typegen.Consumer{c}, project.File, err
-	case !found:
+	case !found && slices.ContainsFunc(apps, func(app manifest.App) bool { return app.Path != "" }):
 	case project.App != "" && len(apps) == 1:
 		apps[0].Name = project.App
 	default:
@@ -125,7 +125,7 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		case err == nil && len(apps) == 0:
 			return []typegen.Consumer{c}, project.File, nil
 		case err == nil:
-			if !resolve && typegen.IsFile(filepath.Join(dir, "tsconfig.json")) {
+			if !found || !resolve && typegen.IsFile(filepath.Join(dir, "tsconfig.json")) {
 				consumers = append(consumers, c)
 			}
 		case !errors.Is(err, typegen.ErrNoRuntime), len(apps) == 0 && file == "":

@@ -78,6 +78,23 @@ func TestProjectRunsForEachApp(t *testing.T) {
 	run(t, true, "types", "generate", "-s", "x")
 }
 
+func TestProjectBesideAnImageOnlyManifest(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "orders")
+	testfiles.Write(t, dir, map[string]string{
+		"holon.yaml":  "apps:\n- {name: orders, image: \"ghcr.io/example/orders@sha256:" + strings.Repeat("a", 64) + "\"}\n",
+		"go.mod":      "module example.com/orders\nrequire github.com/holon-sh/sdk-go v0.0.1\n",
+		"server.py":   pythonServer,
+		"server.json": ordersDescriptor,
+	})
+	run(t, false, "types", "generate", dir)
+	if output := run(t, false, "types", "check", dir); output != "orders: run go vet ./... to type-check the Go code.\n" {
+		t.Errorf("types check printed %q", output)
+	}
+	if output := run(t, false, "check", dir); !strings.Contains(output, "provider") {
+		t.Errorf("check printed %q, want the server's findings", output)
+	}
+}
+
 func TestSourceFlagWithProjectFile(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
