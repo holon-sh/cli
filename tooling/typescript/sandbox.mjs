@@ -248,9 +248,9 @@ export function checkClientImports(root, files, targets) {
     return resolved === dir || resolved.startsWith(dir + sep);
   };
   const matchPath = targetPath => targets.find(({ dir }) => inside(targetPath, dir))?.target;
-  const checkSpecifiers = (file, specifiers, withTypes) => {
+  const checkSpecifiers = (file, specifiers, withTypes, isDecl = false) => {
     for (const { specifier, conditions, runtimeOnly } of specifiers) {
-      if (withTypes && runtimeOnly) continue;
+      if (isDecl && runtimeOnly) continue;
       if (/^(\.{1,2}(\/|$)|\/)/.test(specifier) || specifier.startsWith("file:")) {
         const matched = matchPath(specifier.startsWith("file:") ? toPath(specifier) : resolve(dirname(file), specifier));
         if (matched) return matched;
@@ -258,7 +258,7 @@ export function checkClientImports(root, files, targets) {
       }
       if (specifier.startsWith("#")) {
         const scope = packageScope(file);
-        const active = withTypes && !conditions.includes("types") ? ["types", ...conditions] : conditions;
+        const active = withTypes && !runtimeOnly && !conditions.includes("types") ? ["types", ...conditions] : conditions;
         let mapped;
         if (scope) {
           try { mapped = mapTarget(manifestOf(scope).imports ?? {}, specifier, active); } catch {}
@@ -295,7 +295,7 @@ export function checkClientImports(root, files, targets) {
       continue;
     }
     const { staticMode, emitModule, transpileName } = moduleMode(file, options);
-    const typeMatch = checkSpecifiers(file, collectSpecifiers(file, text, true, staticMode), true);
+    const typeMatch = checkSpecifiers(file, collectSpecifiers(file, text, true, staticMode), true, isDecl);
     if (typeMatch) return { target: typeMatch };
     if (isDecl) continue;
     const { outputText } = ts.transpileModule(text, {
