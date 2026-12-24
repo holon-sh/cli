@@ -93,16 +93,10 @@ func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), out
 	if !manifest.explicitFile {
 		dirs := slices.Concat([]string{manifest.baseDir, manifest.startDir}, manifest.watchManifestDirs)
 		if manifest.startDir != "" {
-			start, err := canonicalDir(manifest.startDir)
-			if err != nil {
-				start = filepath.Clean(manifest.startDir)
-			}
-			if checkout := typegen.CheckoutRoot(start); checkout != "" && checkout != start {
-				for cur := filepath.Dir(start); cur != ""; cur = filepath.Dir(cur) {
-					dirs = append(dirs, cur)
-					if cur == checkout || cur == filepath.Dir(cur) {
-						break
-					}
+			start := canonicalDir(manifest.startDir)
+			if checkout := typegen.CheckoutRoot(start); checkout != "" {
+				for ; start != checkout; start = filepath.Dir(start) {
+					dirs = append(dirs, filepath.Dir(start))
 				}
 			}
 		}
@@ -110,25 +104,17 @@ func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), out
 			if dir == "" {
 				continue
 			}
-			canon, err := canonicalDir(dir)
-			if err != nil {
-				canon = filepath.Clean(dir)
-			}
+			canon := canonicalDir(dir)
 			metadata[filepath.Join(canon, "holon.yaml")] = true
 			metadata[filepath.Join(canon, "holon.yml")] = true
 		}
 	}
-	discoverDir := ""
-	if manifest.discoverDir != "" {
-		if canon, err := canonicalDir(manifest.discoverDir); err == nil {
-			discoverDir = canon
-		} else {
-			discoverDir = filepath.Clean(manifest.discoverDir)
-		}
-	}
 	w := &devWatcher{
-		watcher: watcher, metadata: metadata, contexts: map[string][]string{}, discoverDir: discoverDir, discovered: discoveryState(manifest.discovered, nil),
+		watcher: watcher, metadata: metadata, contexts: map[string][]string{}, discovered: fmt.Sprint(manifest.discovered, nil),
 		changes: make(chan devChange), output: output, done: make(chan struct{}),
+	}
+	if manifest.discovers {
+		w.discoverDir = manifest.baseDir
 	}
 	for _, app := range manifest.Apps {
 		if app.Descriptor != "" {
@@ -137,10 +123,7 @@ func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), out
 		if app.Path == "" {
 			continue
 		}
-		canonPath, err := canonicalDir(app.Path)
-		if err != nil {
-			canonPath = filepath.Clean(app.Path)
-		}
+		canonPath := canonicalDir(app.Path)
 		w.metadata[filepath.Join(canonPath, "server.json")] = true
 		if !slices.Contains(w.contexts[canonPath], app.Path) {
 			w.contexts[canonPath] = append(w.contexts[canonPath], app.Path)
@@ -154,9 +137,6 @@ func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), out
 		}
 	}
 	if w.discoverDir != "" {
-		if err = watcher.Add(w.discoverDir); err != nil {
-			return nil, fmt.Errorf("watch discovery directory: %w", err)
-		}
 		if err = w.watchDiscovery(); err != nil {
 			return nil, fmt.Errorf("watch discovery directory: %w", err)
 		}
@@ -194,17 +174,8 @@ func (w *devWatcher) discover() bool {
 	}
 	_ = w.watchDiscovery()
 	before := w.discovered
-	w.discovered = discoveryState(discoverManifestApps(w.discoverDir))
+	w.discovered = fmt.Sprint(discoverManifestApps(w.discoverDir))
 	return w.discovered != before
-}
-
-func discoveryState(apps []manifestApp, err error) string {
-	state := fmt.Sprint(err)
-	for _, app := range apps {
-		dir, _ := canonicalDir(app.Path)
-		state += " " + app.Name + "=" + dir
-	}
-	return state
 }
 
 func (w *devWatcher) watchTree(rules *typegen.SourceRules, dir string) error {
@@ -539,21 +510,6 @@ func (d *devLoop) checkOrigin(manifest manifestSpec) error {
 	return nil
 }
 
-func appendUniqueDir(dirs []string, dir string) []string {
-	if dir == "" {
-		return dirs
-	}
-	if canon, err := canonicalDir(dir); err == nil {
-		dir = canon
-	} else {
-		dir = filepath.Clean(dir)
-	}
-	if slices.Contains(dirs, dir) {
-		return dirs
-	}
-	return append(dirs, dir)
-}
-
 func (d *devLoop) apply(ctx context.Context) (bool, bool, error) {
 	var manifest manifestSpec
 	var err error
@@ -571,12 +527,10 @@ func (d *devLoop) apply(ctx context.Context) (bool, bool, error) {
 	manifest.explicitFile = d.manifest.explicitFile
 	manifest.implicitApps = d.manifest.implicitApps
 	manifest.sources = d.manifest.sources
-	watchDirs := slices.Clone(d.manifest.watchManifestDirs)
-	if !manifest.explicitFile {
-		watchDirs = appendUniqueDir(watchDirs, d.manifest.baseDir)
-		watchDirs = appendUniqueDir(watchDirs, manifest.baseDir)
+	manifest.watchManifestDirs = d.manifest.watchManifestDirs
+	if !slices.Contains(manifest.watchManifestDirs, d.manifest.baseDir) {
+		manifest.watchManifestDirs = append(slices.Clone(manifest.watchManifestDirs), d.manifest.baseDir)
 	}
-	manifest.watchManifestDirs = watchDirs
 	apps := d.apps
 	if manifest.implicitApps {
 		if manifest.defaultApp != "" {
@@ -585,28 +539,15 @@ func (d *devLoop) apply(ctx context.Context) (bool, bool, error) {
 			apps = nil
 		}
 	}
-	if len(manifest.Apps) == 0 {
-		needDiscovery := len(apps) == 0 || slices.ContainsFunc(apps, func(name string) bool {
-			return !slices.ContainsFunc(manifest.sources, func(s manifestApp) bool { return s.Name == name })
-		})
-		discovered, dErr := discoverManifestApps(manifest.baseDir)
-		if dErr != nil {
-			if needDiscovery {
-				return false, false, dErr
-			}
-		} else {
-			manifest.discovered = discovered
-		}
-		if len(apps) == 0 && len(manifest.discovered) == 0 && len(manifest.sources) == 0 {
-			return false, false, manifest.noApps()
-		}
+	if err := manifest.discover(apps); err != nil {
+		return false, false, err
 	}
 	resolved, err := resolveManifest(ctx, d.buildOptions, manifest, d.session.Apps, apps...)
 	if err != nil {
 		return false, false, err
 	}
 	if reflect.DeepEqual(resolved.Apps, d.manifest.Apps) {
-		rewatch := resolved.file != d.manifest.file || resolved.baseDir != d.manifest.baseDir || resolved.discoverDir != d.manifest.discoverDir
+		rewatch := resolved.file != d.manifest.file || resolved.baseDir != d.manifest.baseDir || resolved.discovers != d.manifest.discovers
 		if rewatch || resolved.defaultApp != d.manifest.defaultApp || resolved.Origin != d.manifest.Origin || !slices.Equal(apps, d.apps) {
 			d.manifest = resolved
 			d.apps = apps

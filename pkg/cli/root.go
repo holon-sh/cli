@@ -93,65 +93,49 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		}
 		file = ProjectFile(dir)
 	}
-	var apps []manifest.App
+	apps, found, err := projectApps(file, dir)
+	if err != nil && (!found || len(servers) == 0) {
+		return nil, "", err
+	}
+	project := EnclosingWorkspace{File: file, siblings: siblingPathMap(apps, dir)}
+	if i := appIndex(apps, dir); i >= 0 {
+		project.App = apps[i].Name
+	}
+	if file == "" && (len(servers) > 0 || len(apps) == 0 || project.App != "") {
+		name := project.App
+		if project = enclosingProject(dir); project.Err != nil {
+			return nil, "", project.Err
+		}
+		project.App = cmp.Or(project.App, name)
+	}
 	var consumers []typegen.Consumer
-	project := EnclosingWorkspace{File: file}
-	if file != "" {
-		data, err := clientutil.ReadRegularFile(file, "manifest", 0)
-		if err != nil {
-			return nil, "", fmt.Errorf("read manifest %s: %w", file, err)
+	switch {
+	case len(servers) > 0:
+		c, err := consumer(project.App, dir, nil, servers, resolve, requireRuntime, allowInstalled)
+		if errors.Is(err, typegen.ErrNoRuntime) {
+			err = fmt.Errorf("%w; -s names one app's dependencies, so pass that app's DIR", err)
 		}
-		parsed, err := manifest.Parse(data, file)
-		if err != nil {
-			return nil, "", err
-		}
-		apps = parsed.Apps
-	}
-	if len(apps) == 0 {
-		var err error
-		if apps, err = manifest.DiscoverApps(dir); err != nil {
-			return nil, "", err
-		}
-		self := len(apps) == 1 && isDir(apps[0].Path, dir)
-		switch {
-		case len(apps) > 0 && !self:
-			project.siblings = siblingPathMap(apps, dir)
-		case file == "":
-			if project = enclosingProject(dir); project.Err != nil {
-				return nil, "", project.Err
-			}
-		}
-		if self {
-			apps[0].Name = cmp.Or(project.App, apps[0].Name)
-		} else {
-			c, err := consumer(project.App, dir, project.siblings, servers, resolve, requireRuntime || len(apps) > 0, allowInstalled)
-			switch {
-			case err == nil && (len(apps) == 0 || len(servers) > 0):
-				return []typegen.Consumer{c}, project.File, nil
-			case err == nil:
-				if !resolve {
-					consumers = append(consumers, c)
-				}
-			case !errors.Is(err, typegen.ErrNoRuntime), len(apps) == 0 && file == "":
-				return nil, "", err
-			case len(apps) == 0:
-				return nil, "", fmt.Errorf("%s: %w", file, manifest.ErrNoApps)
-			}
-		}
-	}
-	if len(servers) > 0 {
-		local := slices.DeleteFunc(slices.Clone(apps), func(app manifest.App) bool { return app.Path == "" })
-		if len(local) != 1 || !isDir(local[0].Path, dir) {
-			return nil, "", errors.New("-s names one app's dependencies; pass that app's DIR")
-		}
-		c, err := consumer(local[0].Name, dir, nil, servers, resolve, requireRuntime, allowInstalled)
 		return []typegen.Consumer{c}, project.File, err
+	case !found:
+	case project.App != "" && len(apps) == 1:
+		apps[0].Name = project.App
+	default:
+		c, err := consumer(project.App, dir, project.siblings, nil, resolve, requireRuntime || len(apps) > 0, allowInstalled)
+		switch {
+		case err == nil && len(apps) == 0:
+			return []typegen.Consumer{c}, project.File, nil
+		case err == nil:
+			if !resolve && typegen.IsFile(filepath.Join(dir, "tsconfig.json")) {
+				consumers = append(consumers, c)
+			}
+		case !errors.Is(err, typegen.ErrNoRuntime), len(apps) == 0 && file == "":
+			return nil, "", err
+		case len(apps) == 0:
+			return nil, "", fmt.Errorf("%s: %w", file, manifest.ErrNoApps)
+		}
 	}
-	label := cmp.Or(file, dir)
-	paths := maps.Clone(project.siblings)
-	if paths == nil {
-		paths = map[string]typegen.Path{}
-	}
+	label, paths := cmp.Or(file, dir), map[string]typegen.Path{}
+	maps.Copy(paths, project.siblings)
 	for _, app := range apps {
 		if app.Path != "" {
 			p, err := clientDir(app.Path)
@@ -201,28 +185,18 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		}
 	}
 	local := declared
-	for _, app := range slices.Clone(declared) {
-		for _, name := range app.Requires {
-			if !seen[name] {
-				binding := false
-				if p, ok := project.siblings[name]; ok {
-					if d, err := typegen.Descriptor(p.Dir); err == nil && d != nil {
-						binding = d.Binding
-					}
-				}
-				declared, seen[name] = append(declared, protocol.App{Name: name, BuildRuntime: protocol.BuildRuntime{Binding: binding}}), true
+	for _, app := range local {
+		for _, name := range slices.Concat(app.Requires, app.Bindings) {
+			if seen[name] {
+				continue
 			}
-		}
-		for _, name := range app.Bindings {
-			if !seen[name] {
-				binding := true
-				if p, ok := project.siblings[name]; ok {
-					if d, err := typegen.Descriptor(p.Dir); err == nil && d != nil {
-						binding = d.Binding
-					}
+			binding := !slices.Contains(app.Requires, name)
+			if p, ok := project.siblings[name]; ok {
+				if d, err := typegen.Descriptor(p.Dir); err == nil && d != nil {
+					binding = d.Binding
 				}
-				declared, seen[name] = append(declared, protocol.App{Name: name, BuildRuntime: protocol.BuildRuntime{Binding: binding}}), true
 			}
+			declared, seen[name] = append(declared, protocol.App{Name: name, BuildRuntime: protocol.BuildRuntime{Binding: binding}}), true
 		}
 	}
 	if problems := protocol.Dependencies(declared); len(problems) != 0 {
@@ -268,77 +242,65 @@ func sameCheckout(dir, parent string) bool {
 }
 
 func enclosingProject(dir string) EnclosingWorkspace {
-	seen := map[string]bool{}
-	for root := filepath.Dir(dir); root != "" && root != dir; root = filepath.Dir(root) {
-		seen[root] = true
-		if file := ProjectFile(root); file != "" {
-			data, err := clientutil.ReadRegularFile(file, "manifest", 0)
-			if err != nil {
-				return EnclosingWorkspace{File: file, Dir: root, Err: fmt.Errorf("read manifest %s: %w", file, err)}
-			}
-			project, err := manifest.Parse(data, file)
-			if err != nil {
-				return EnclosingWorkspace{File: file, Dir: root, Err: err}
-			}
-			apps := project.Apps
-			if len(apps) == 0 {
-				apps, err = manifest.DiscoverApps(root)
-				if err != nil {
-					return EnclosingWorkspace{File: file, Dir: root, Err: err}
-				}
-			}
-			if idx := slices.IndexFunc(apps, func(app manifest.App) bool {
-				return app.Path != "" && isDir(app.Path, dir)
-			}); idx >= 0 {
-				return EnclosingWorkspace{File: file, Dir: root, App: apps[idx].Name, siblings: siblingPathMap(apps, dir)}
-			}
-		}
-		if root == filepath.Dir(root) {
-			break
-		}
-	}
+	parent, roots := filepath.Dir(dir), ancestors(filepath.Dir(dir))
 	if working, err := clientDir("."); err == nil {
-		for root := working; root != ""; root = filepath.Dir(root) {
-			if !seen[root] {
-				if file := ProjectFile(root); file != "" {
-					if data, err := clientutil.ReadRegularFile(file, "manifest", 0); err == nil {
-						if project, err := manifest.Parse(data, file); err == nil {
-							apps := project.Apps
-							if len(apps) == 0 {
-								apps, _ = manifest.DiscoverApps(root)
-							}
-							if idx := slices.IndexFunc(apps, func(app manifest.App) bool {
-								return app.Path != "" && isDir(app.Path, dir)
-							}); idx >= 0 {
-								return EnclosingWorkspace{File: file, Dir: root, App: apps[idx].Name, siblings: siblingPathMap(apps, dir)}
-							}
-						}
-					}
-				}
-			}
-			if root == filepath.Dir(root) {
-				break
+		roots = append(roots, ancestors(working)...)
+	}
+	for _, root := range roots {
+		if file := ProjectFile(root); file != "" {
+			if ws := workspaceAt(file, root, dir); ws.App != "" || ws.Err != nil && clientutil.PathInside(dir, root) {
+				return ws
 			}
 		}
 	}
-	parent := filepath.Dir(dir)
-	if parent != dir && ProjectFile(parent) == "" && sameCheckout(dir, parent) {
-		if apps, err := manifest.DiscoverApps(parent); err == nil {
-			if idx := slices.IndexFunc(apps, func(app manifest.App) bool { return isDir(app.Path, dir) }); idx >= 0 {
-				return EnclosingWorkspace{Dir: parent, App: apps[idx].Name, siblings: siblingPathMap(apps, dir)}
-			}
+	if ProjectFile(parent) == "" && sameCheckout(dir, parent) {
+		if ws := workspaceAt("", parent, dir); ws.App != "" {
+			return ws
 		}
 	}
 	return EnclosingWorkspace{}
 }
 
+func ancestors(dir string) []string {
+	dirs := []string{dir}
+	for ; filepath.Dir(dir) != dir; dir = filepath.Dir(dir) {
+		dirs = append(dirs, filepath.Dir(dir))
+	}
+	return dirs
+}
+
+func workspaceAt(file, root, dir string) EnclosingWorkspace {
+	apps, _, err := projectApps(file, root)
+	ws := EnclosingWorkspace{File: file, Dir: root, Err: err, siblings: siblingPathMap(apps, dir)}
+	if i := appIndex(apps, dir); i >= 0 {
+		ws.App = apps[i].Name
+	}
+	return ws
+}
+
+func appIndex(apps []manifest.App, dir string) int {
+	return slices.IndexFunc(apps, func(app manifest.App) bool { return app.Path != "" && isDir(app.Path, dir) })
+}
+
+func projectApps(file, dir string) (apps []manifest.App, found bool, err error) {
+	if file != "" {
+		data, err := clientutil.ReadRegularFile(file, "manifest", 0)
+		if err != nil {
+			return nil, false, fmt.Errorf("read manifest %s: %w", file, err)
+		}
+		project, err := manifest.Parse(data, file)
+		if err != nil || len(project.Apps) > 0 {
+			return project.Apps, false, err
+		}
+	}
+	apps, err = manifest.DiscoverApps(dir)
+	return apps, true, err
+}
+
 func siblingPathMap(apps []manifest.App, self string) map[string]typegen.Path {
 	paths := make(map[string]typegen.Path, len(apps))
 	for _, app := range apps {
-		if app.Path == "" || isDir(app.Path, self) {
-			continue
-		}
-		if p, err := clientDir(app.Path); err == nil {
+		if p, err := clientDir(app.Path); app.Path != "" && err == nil && p != self {
 			paths[app.Name] = typegen.Path{Dir: p}
 		}
 	}

@@ -8,7 +8,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 
@@ -119,14 +118,17 @@ func DiscoverApps(dir string) ([]App, error) {
 	switch data, err := clientutil.ReadRegularFile(filepath.Join(absDir, "server.json"), "server descriptor", mcpregistry.MaxDescriptorBytes); {
 	case err == nil:
 		if err := json.Unmarshal(data, &declared); err != nil {
-			return nil, fmt.Errorf("%s: decode server.json: %w", scaffold.Relative(absDir), err)
+			return nil, fmt.Errorf("%s: %w", scaffold.Relative(filepath.Join(absDir, "server.json")), err)
 		}
 	case !errors.Is(err, fs.ErrNotExist):
 		return nil, err
 	default:
 		apps, err := discoverChildren(absDir)
-		if err != nil || !runsFromSource(absDir) || len(apps) > 0 && !typegen.MakesServer(absDir) {
+		if err != nil || !typegen.RunsFromSource(absDir) {
 			return apps, err
+		}
+		if len(apps) > 0 {
+			return nil, fmt.Errorf("both %s and %s look like apps: list the ones to run under apps in holon.yaml", scaffold.Relative(absDir), scaffold.Relative(apps[0].Path))
 		}
 		declared.Name = typegen.ProjectName(absDir)
 	}
@@ -146,7 +148,7 @@ func discoverChildren(dir string) ([]App, error) {
 	var apps []App
 	for _, entry := range entries {
 		name, sub := entry.Name(), filepath.Join(dir, entry.Name())
-		if entry.IsDir() && protocol.ValidAppName(name) && (hasFile(sub, "server.json") || runsFromSource(sub)) {
+		if entry.IsDir() && protocol.ValidAppName(name) && (hasFile(sub, "server.json") || typegen.RunsFromSource(sub)) {
 			apps = append(apps, App{Name: name, Path: sub})
 		}
 	}
@@ -156,24 +158,7 @@ func discoverChildren(dir string) ([]App, error) {
 	return apps, nil
 }
 
-var (
-	projects  = []string{"package.json", "pyproject.toml", "go.mod"}
-	nodeSDK   = regexp.MustCompile(`"@modelcontextprotocol/server"\s*:`)
-	pythonSDK = regexp.MustCompile(`(?i)["'](holon[-_.]sh|mcp)["'\[<>=~!;@ ]`)
-)
-
-func runsFromSource(dir string) bool {
-	file, sdk := "package.json", nodeSDK
-	entry, err := typegen.SourceEntry(dir)
-	switch path.Ext(entry) {
-	case ".py":
-		file, sdk = "pyproject.toml", pythonSDK
-	case "", ".go":
-		return false
-	}
-	data, _ := os.ReadFile(filepath.Join(dir, file))
-	return err == nil && sdk.Match(data)
-}
+var projects = []string{"package.json", "pyproject.toml", "go.mod"}
 
 func hasFile(dir string, names ...string) bool {
 	return slices.ContainsFunc(names, func(name string) bool {
