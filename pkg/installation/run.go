@@ -124,7 +124,7 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 	options := config.buildOptions(manager, protocol.DevHost)
 	var session, stored protocol.SessionResponse
 	if devOpts.ttl == nil {
-		if name, err := readPrivateFile(manager.sessionRecordPath(config.manifest, apps)); err == nil &&
+		if name, err := clientutil.ReadRegularFile(manager.sessionRecordPath(config.manifest, apps), "", maxStateBytes); err == nil &&
 			manager.Call(ctx, protocol.DevHost, protocol.ToolRenewSession, protocol.SessionRequest{Session: string(name)}, &session) == nil {
 			stored = session
 		} else {
@@ -485,7 +485,7 @@ func (m *Client) StreamLogs(ctx context.Context, input protocol.SessionLogsReque
 		} else if !errors.Is(err, errRefreshFailed) {
 			return err
 		}
-		if status := HTTPStatus(err); status != 0 && status < http.StatusInternalServerError || errors.Is(err, errMalformedResponse) || errors.Is(err, errResponseTooLarge) {
+		if status := HTTPStatus(err); status != 0 && status < http.StatusInternalServerError || errors.Is(err, errMalformedResponse) || errors.Is(err, clientutil.ErrContentTooLarge) {
 			return err
 		}
 		delay = min(2*delay, 30*time.Second)

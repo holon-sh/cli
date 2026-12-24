@@ -19,7 +19,6 @@ import (
 	"sync"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/gofrs/flock"
 	bridgeproxy "github.com/holon-sh/mcp-bridge/proxy"
@@ -39,7 +38,6 @@ const (
 	defaultHTTPTimeout     = 15 * time.Second
 	maxHTTPBody            = 512 << 10
 	maxRequestBody         = 64 << 10
-	maxInfoField           = 4096
 	maxOAuthToken          = 16 << 10
 	maxStateBytes          = 16 << 10
 	maxCredentialBytes     = 4 * maxOAuthToken
@@ -53,7 +51,6 @@ const (
 
 var (
 	errMalformedResponse        = errors.New("malformed response")
-	errResponseTooLarge         = errors.New("response too large")
 	errOAuthFailed              = errors.New("OAuth request failed")
 	errNotAuthenticated         = errors.New("not signed in")
 	errCredentialUnavailable    = errors.New("credential store unavailable")
@@ -302,7 +299,7 @@ func (m *Client) readState() (authState, error) {
 	if err := protocol.DecodeJSONFields(data, &state, "oauth"); err != nil {
 		return authState{}, errReauthenticationRequired
 	}
-	if state.Version == "" || len(state.Version) > maxInfoField {
+	if state.Version == "" {
 		return authState{}, errCredentialUnavailable
 	}
 	if validateInfo(protocol.Info{OAuth: &state.OAuth}) != nil {
@@ -477,17 +474,6 @@ func (m *Client) withLock(ctx context.Context, fn func() error) error {
 	return fn()
 }
 
-func readPrivateFile(path string) ([]byte, error) {
-	data, err := clientutil.ReadRegularFile(path, "", maxStateBytes)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, errNotAuthenticated
-	}
-	if err != nil {
-		return nil, errCredentialUnavailable
-	}
-	return data, nil
-}
-
 func writePrivateFile(path string, create bool, data []byte) error {
 	return withPrivateDir(path, create, func(root *os.Root, target string) error {
 		name := ".auth-" + rand.Text()
@@ -658,9 +644,7 @@ func (config ClientConfig) AppToken(ctx context.Context, resource string) (strin
 	if err != nil {
 		return "", err
 	}
-	origin := endpoint.Scheme + "://" + endpoint.Host
-	_, _, session := protocol.ParseSessionAudience(manager.baseURL, origin)
-	if _, control := protocol.ParseControlAudience(manager.baseURL, origin); !session && !control {
+	if _, _, ours := protocol.ParseHost(manager.baseURL, endpoint.Host); !ours || endpoint.Scheme != "https" {
 		return "", nil
 	}
 	if err := manager.connect(ctx); err != nil {
@@ -723,8 +707,8 @@ func resolveOrigin(auth ClientConfig, dir string) (string, error) {
 	}
 	noSelection := errors.New("no Holon installation selected; run holon login <team>.holon.tools")
 	path := filepath.Join(dir, "config.json")
-	data, err := readPrivateFile(path)
-	if errors.Is(err, errNotAuthenticated) {
+	data, err := clientutil.ReadRegularFile(path, "config.json", maxStateBytes)
+	if errors.Is(err, fs.ErrNotExist) {
 		return "", noSelection
 	}
 	var config struct {
@@ -791,9 +775,9 @@ func (m *Client) sendJSON(ctx context.Context, host protocol.Host, path, token s
 		return cmp.Or(ctx.Err(), err)
 	}
 	defer response.Body.Close()
-	data, err := readHTTPBody(response.Body, maxHTTPBody)
+	data, err := clientutil.ReadLimited(response.Body, maxHTTPBody)
 	switch {
-	case errors.Is(err, errResponseTooLarge):
+	case errors.Is(err, clientutil.ErrContentTooLarge):
 		return err
 	case err != nil:
 		return errMalformedResponse
@@ -803,14 +787,6 @@ func (m *Client) sendJSON(ctx context.Context, host protocol.Host, path, token s
 		return errMalformedResponse
 	}
 	return nil
-}
-
-func readHTTPBody(body io.Reader, limit int64) ([]byte, error) {
-	data, err := clientutil.ReadLimited(body, limit)
-	if errors.Is(err, clientutil.ErrContentTooLarge) {
-		return nil, errResponseTooLarge
-	}
-	return data, err
 }
 
 type bearerKey struct{}
@@ -883,7 +859,7 @@ func (m *Client) control(ctx context.Context, host protocol.Host) (*mcp.ClientSe
 			return nil, err
 		}
 		defer response.Body.Close()
-		data, err := readHTTPBody(response.Body, 2*typegen.MaxContractBytes+maxHTTPBody)
+		data, err := clientutil.ReadLimited(response.Body, 2*typegen.MaxContractBytes+maxHTTPBody)
 		if err != nil {
 			return nil, err
 		}
@@ -948,16 +924,14 @@ func (m *Client) fetchInfo(ctx context.Context) (protocol.Info, error) {
 }
 
 func validateInfo(info protocol.Info) error {
-	if len(info.Version) > maxInfoField || !protocol.ValidImageRepositoryPrefix(info.ImageRepositoryPrefix) {
+	if !protocol.ValidImageRepositoryPrefix(info.ImageRepositoryPrefix) {
 		return errMalformedResponse
 	}
 	if info.OAuth == nil {
 		return nil
 	}
 	oauth := info.OAuth
-	audience, err := url.Parse(oauth.AdminAudience)
-	if !validPrintable(oauth.CLIClientID, 1024) || !utf8.ValidString(oauth.CLIClientID) || strings.TrimSpace(oauth.CLIClientID) == "" ||
-		len(oauth.AdminAudience) > maxInfoField || err != nil || !audience.IsAbs() || strings.Contains(oauth.AdminAudience, "#") {
+	if !validPrintable(oauth.CLIClientID, 1024) || strings.TrimSpace(oauth.CLIClientID) == "" {
 		return errMalformedResponse
 	}
 	issuer, _ := url.Parse(oauth.Issuer)
