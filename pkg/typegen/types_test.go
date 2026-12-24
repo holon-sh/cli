@@ -433,8 +433,7 @@ export const newApp = () => createMcpHandler(() => {
 
 func TestPythonServerFollowsDependencies(t *testing.T) {
 	t.Parallel()
-	need(t, "python")
-	app, orders := t.TempDir(), t.TempDir()
+	app, orders := pythonApp(t), t.TempDir()
 	put(t, app, "server.json", `{"name":"example.com/checkout","version":"1.0.0","description":"Checkout"}`)
 	put(t, app, "server.py", `from mcp.server import MCPServer
 from holon.apps.orders import Outputs
