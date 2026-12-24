@@ -57,7 +57,11 @@ var (
 	serverNamePattern        = regexp.MustCompile(`^[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+$`)
 	wildcardVersion          = regexp.MustCompile(`(^|\.)[xX](\.|$)`)
 	notKey                   = regexp.MustCompile(`[^a-z0-9-]+`)
-	serverMention            = regexp.MustCompile(`(?i)mcp|modelcontextprotocol|holon[-_]sh|\bholon\.app\b`)
+	serverMention            = regexp.MustCompile(`(?i)mcp|modelcontextprotocol|\bholon-sh/app\b|\bholon\.app\b`)
+	serverSource             = regexp.MustCompile(`(?m)["'](?:holon-sh/app|(?:npm:)?@modelcontextprotocol/(?:sdk/)?server\b[^"']*|fastmcp)["']|^\s*(?:from|import)\s+(?:holon(?:\.|\s+import\s+)app|mcp(?:\.|\s+import\s+)server|fastmcp)\b|\b(?:mcp\.NewServer|holon\.(?:Must)?NewApp)\(`)
+	scriptImport             = regexp.MustCompile(`\b(?:from|import|require)\s*\(?\s*["'](\.[^"']+)["']`)
+	pythonImport             = regexp.MustCompile(`(?m)^\s*(?:from\s+(\.*)([\w.]*)\s+import\s*(?:\(([^)]*)\)|(.*))|import\s+([\w.]+))`)
+	pythonName               = regexp.MustCompile(`(\w+)(?:\s+as\s+\w+)?`)
 	pythonRuntimeRequirement = regexp.MustCompile(`(?i)^\s*holon[-_.]+sh(?:$|[^A-Za-z0-9._-])`)
 )
 
@@ -270,6 +274,63 @@ func serverEntry(p string) (root, entry string, err error) {
 	return root, filepath.ToSlash(entry), nil
 }
 
+// MakesServer reports whether a server entry in dir, or a file of the project that the entry imports, makes an MCP server.
+func MakesServer(dir string) bool {
+	var files []string
+	for _, entry := range entryFiles {
+		files = append(files, filepath.Join(dir, entry))
+	}
+	for i := 0; i < len(files); i++ {
+		data, _ := os.ReadFile(files[i])
+		if serverSource.Match(data) {
+			return true
+		}
+		for _, file := range importedFiles(dir, files[i], string(data)) {
+			if !slices.Contains(files, file) {
+				files = append(files, file)
+			}
+		}
+	}
+	return false
+}
+
+func importedFiles(root, file, source string) (files []string) {
+	here := filepath.Dir(file)
+	switch filepath.Ext(file) {
+	case ".go":
+		files, _ = filepath.Glob(filepath.Join(here, "*.go"))
+		return slices.DeleteFunc(files, func(name string) bool { return source == "" || strings.HasSuffix(name, "_test.go") })
+	case ".py":
+		for _, found := range pythonImport.FindAllStringSubmatch(source, -1) {
+			module, from := strings.ReplaceAll(cmp.Or(found[2], found[5]), ".", "/"), []string{root, here}
+			if found[1] != "" {
+				from = []string{filepath.Join(here, strings.Repeat("../", len(found[1])-1))}
+			}
+			modules := []string{module}
+			for _, name := range pythonName.FindAllStringSubmatch(found[3]+found[4], -1) {
+				modules = append(modules, filepath.Join(module, name[1]))
+			}
+			for parent := filepath.Dir(module); parent != "."; parent = filepath.Dir(parent) {
+				modules = append(modules, parent)
+			}
+			for _, base := range from {
+				for _, module := range modules {
+					files = append(files, filepath.Join(base, module, "__init__.py"), filepath.Join(base, module)+".py")
+				}
+			}
+		}
+	default:
+		for _, found := range scriptImport.FindAllStringSubmatch(source, -1) {
+			script := filepath.Join(here, found[1])
+			files = append(files, script, strings.TrimSuffix(script, "js")+"ts")
+			for _, suffix := range []string{".ts", ".tsx", ".mts", ".js", ".mjs", "/index.ts", "/index.js"} {
+				files = append(files, script+suffix)
+			}
+		}
+	}
+	return files
+}
+
 func AppConsumer(name, dir string) (*Consumer, error) {
 	targets, err := DeclaredTargets(dir)
 	if err != nil {
@@ -296,6 +357,11 @@ func AppConsumer(name, dir string) (*Consumer, error) {
 			return nil, fmt.Errorf("keep exactly one server entry (found them in %s and %s)", own, root)
 		}
 		own = Path{Dir: root}
+	}
+	for _, root := range []string{dir, filepath.Join(dir, "server")} {
+		if own.Dir == "" && MakesServer(root) {
+			own = Path{Dir: root}
+		}
 	}
 	if len(targets) == 0 && own.Dir == "" {
 		return nil, nil
