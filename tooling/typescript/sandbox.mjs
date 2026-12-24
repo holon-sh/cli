@@ -5,7 +5,7 @@ import util from "node:util";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path, { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import ts from "typescript";
+import ts from "typescript-5";
 
 const mcpServerPackage = "@modelcontextprotocol/server";
 const schemaPackages = new Set(["zod", mcpServerPackage, "@modelcontextprotocol/core"]);
@@ -104,7 +104,7 @@ export function createSandbox(root, vendor, clients, signatures) {
   function source(file, url, kind) {
     const text = clientSource(file) ?? readFileSync(file, "utf8");
     if (!/\.[mc]?tsx?$/.test(file)) return text;
-    const { outputText, sourceMapText } = ts.transpileModule(text, { fileName: file, compilerOptions: { module: kind, target: ts.ScriptTarget.ES2022, sourceMap: true, jsx: ts.JsxEmit.ReactJSX, experimentalDecorators: true, esModuleInterop: true } });
+    const { outputText, sourceMapText } = ts.transpileModule(text, { fileName: file, compilerOptions: { module: kind, target: ts.ScriptTarget.ES2022, sourceMap: true, jsx: ts.JsxEmit.ReactJSX, verbatimModuleSyntax: kind === ts.ModuleKind.ESNext, experimentalDecorators: true, esModuleInterop: true } });
     maps.set(url, new module.SourceMap(JSON.parse(sourceMapText)));
     return outputText.replace(/\/\/# sourceMappingURL=.*\s*$/, "");
   }

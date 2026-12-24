@@ -119,18 +119,15 @@ async def catalog(
     from mcp.server.lowlevel.server import lifespan
     from pydantic import BaseModel, ConfigDict
 
-    servers = {
-        k: v for k, v in vars(module).items() if isinstance(v, (MCPServer, Server))
-    }
-    if "server" in servers:
-        server = servers["server"]
-    elif getattr(servers.get("app"), "__holon_app__", False) is True:
-        server = servers["app"]
-    else:
+    held = getattr(getattr(module, "app", None), "server", None)
+    exposed = {"server": held, **vars(module)}
+    servers = {k: v for k, v in exposed.items() if isinstance(v, (MCPServer, Server))}
+    if "server" not in servers:
         found = ", ".join(sorted(servers)) or "none"
         raise LookupError(
-            f"expose an MCPServer or Server as the module attribute server (found {found})"
+            f"define app, an App of holon.app, or server, an MCPServer or Server (found {found})"
         )
+    server = servers["server"]
 
     # A lifespan is the server's startup, which an in-process Client enters before listing
     # (https://github.com/modelcontextprotocol/python-sdk/blob/v2.3.0/src/mcp/client/client.py#L118).

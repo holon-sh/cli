@@ -72,7 +72,7 @@ type manifestSpec struct {
 	discovered        []manifestApp
 	file              string
 	baseDir           string
-	discoverDir       string
+	discovers         bool
 	startDir          string
 	watchManifestDirs []string
 	defaultApp        string
@@ -118,12 +118,7 @@ func parseManifest(data []byte, file string) (manifestSpec, error) {
 	for i, a := range parsed.Apps {
 		apps[i] = manifestApp{App: a}
 	}
-	dir := filepath.Dir(file)
-	discoverDir := ""
-	if len(apps) == 0 {
-		discoverDir = dir
-	}
-	return manifestSpec{Origin: parsed.Origin, Apps: apps, file: file, baseDir: dir, discoverDir: discoverDir}, nil
+	return manifestSpec{Origin: parsed.Origin, Apps: apps, file: file, baseDir: filepath.Dir(file), discovers: len(apps) == 0}, nil
 }
 
 func discoverManifestApps(dir string) ([]manifestApp, error) {
@@ -138,13 +133,35 @@ func discoverManifestApps(dir string) ([]manifestApp, error) {
 	return apps, nil
 }
 
+func (p *manifestSpec) discover(names []string) error {
+	if len(p.Apps) != 0 {
+		return nil
+	}
+	discovered, err := discoverManifestApps(p.baseDir)
+	if err != nil {
+		if len(names) == 0 || slices.ContainsFunc(names, func(name string) bool {
+			return !slices.ContainsFunc(p.sources, func(app manifestApp) bool { return app.Name == name })
+		}) {
+			return err
+		}
+		return nil
+	}
+	p.discovered = discovered
+	switch {
+	case len(names)+len(p.discovered)+len(p.sources) != 0:
+		return nil
+	case p.file != "":
+		return fmt.Errorf("%s: %w", p.file, manifest.ErrNoApps)
+	}
+	return fmt.Errorf("%w, or name one as APP=SOURCE", manifest.ErrNoApps)
+}
+
 func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 	explicit := make(map[string]manifestApp, len(p.Apps)+len(p.sources))
 	for _, app := range slices.Concat(p.Apps, p.sources) {
 		explicit[app.Name] = app
 	}
 	var names []string
-	needDiscovery := len(p.Apps) == 0 && len(args) == 0
 	for _, arg := range args {
 		source, err := typegen.ParseSource(arg)
 		if err != nil {
@@ -152,9 +169,6 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 		}
 		if source.Alias == "" {
 			names = append(names, arg)
-			if _, exists := explicit[arg]; !exists && len(p.Apps) == 0 {
-				needDiscovery = true
-			}
 			continue
 		}
 		if _, exists := explicit[source.Alias]; exists {
@@ -173,15 +187,8 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 		}
 		p.sources, explicit[app.Name], names = append(p.sources, app), app, append(names, app.Name)
 	}
-	if len(p.Apps) == 0 {
-		discovered, err := discoverManifestApps(p.baseDir)
-		if err != nil {
-			if needDiscovery {
-				return nil, err
-			}
-		} else {
-			p.discovered = discovered
-		}
+	if err := p.discover(names); err != nil {
+		return nil, err
 	}
 	p.implicitApps = len(args) == 0
 	if len(args) == 0 {
@@ -190,12 +197,6 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 				return nil, err
 			}
 			return []string{p.defaultApp}, nil
-		}
-		if len(p.Apps) == 0 && len(p.discovered) == 0 {
-			if p.file != "" {
-				return nil, fmt.Errorf("%s: no apps declared and no server.json or ./*/server.json found", p.file)
-			}
-			return nil, errors.New("no holon.yaml, ./server.json, or ./*/server.json; name apps as APP=SOURCE")
 		}
 		return nil, nil
 	}
@@ -440,7 +441,7 @@ func ProjectJSONSchema() ([]byte, error) {
 	apps.Type, apps.Types = "array", nil
 	apps.Items.Description = "Declare exactly one source: path or image."
 	return marshalJSONSchema(s, "https://holon.sh/schema/v1/project.schema.json", "Holon project manifest",
-		"Field reference for holon.yaml. Declare origin, apps, or both; when apps is omitted, apps are discovered from server.json. The CLI validates source choices, app names, paths, and references.")
+		"Field reference for holon.yaml. Declare origin, apps, or both; without apps, they are the app in the project's folder or those in the folders in it. The CLI validates source choices, app names, paths, and references.")
 }
 
 func ServerJSONSchema() ([]byte, error) {

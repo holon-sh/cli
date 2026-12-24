@@ -100,25 +100,14 @@ func TestSourceFlagWithProjectFile(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(shop, "generated", "holon-sh", "tools", "orders", "index.mjs")); err != nil {
 		t.Fatalf("orders client not generated: %v", err)
 	}
-	docsImage := "ghcr.io/example/docs@sha256:" + strings.Repeat("a", 64)
 	testfiles.Write(t, shop, map[string]string{
-		"holon.yaml": "apps:\n- {name: shop, path: \".\"}\n- {name: docs, image: " + docsImage + "}\n",
+		"holon.yaml": "apps:\n- {name: shop, path: \".\"}\n- {name: orders, path: ../orders}\n",
 	})
 	run(t, false, "types", "generate", "-s", "../orders")
 
-	for _, tc := range []struct {
-		name, dir, manifest string
-	}{
-		{"multi-app with dot", shop, "apps:\n- {name: shop, path: \".\"}\n- {name: orders, path: ../orders}\n"},
-		{"app in subdirectory", root, "apps:\n- {name: shop, path: shop}\n"},
-		{"no path apps", shop, "apps:\n- {name: docs, image: " + docsImage + "}\n"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			testfiles.Write(t, tc.dir, map[string]string{"holon.yaml": tc.manifest})
-			if _, err := runCLI(t, true, "types", "generate", "-s", "../orders", tc.dir); !strings.Contains(err.Error(), "-s names one app's dependencies") {
-				t.Fatalf("err = %v, want -s rejection", err)
-			}
-		})
+	testfiles.Write(t, root, map[string]string{"holon.yaml": "apps:\n- {name: shop, path: shop}\n"})
+	if _, err := runCLI(t, true, "types", "generate", "-s", "../orders", root); !strings.Contains(err.Error(), "-s names one app's dependencies") {
+		t.Fatalf("err = %v, want -s rejection", err)
 	}
 }
 
@@ -523,7 +512,7 @@ fi
 	testfiles.Write(t, workspace, map[string]string{"holon.yaml": initialManifest})
 	t.Chdir(workspace)
 	out := run(t, false, "init", "orders", "--lang", "go", "--name", "io.github.acme/orders")
-	for _, want := range []string{"docker build -t <registry>/orders orders", "descriptor: orders/server.json"} {
+	for _, want := range []string{"docker build -t <registry>/orders orders", "image: <registry>/orders@sha256:<digest>"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("workspace init output missing %q:\n%s", want, out)
 		}
@@ -546,10 +535,10 @@ if [ "$1" = "install" ]; then
   mkdir -p node_modules/vite
   for entry in "` + nodeModules + `"/*; do
     name="$(basename "$entry")"
-    if [ "$name" = "typescript" ]; then
+    if [ "$name" = "typescript-5" ]; then
       continue
     fi
-    ln -s "$entry" "node_modules/${name%-7}"
+    ln -s "$entry" "node_modules/$name"
   done
   printf '{"name":"vite","types":"index.d.ts"}\n' > node_modules/vite/package.json
   printf 'export function defineConfig(config: unknown): unknown;\n' > node_modules/vite/index.d.ts
@@ -570,9 +559,6 @@ fi
 	out := run(t, false, "init", "my-app", "--lang", "py")
 	if !strings.Contains(out, "cd my-app") || !strings.Contains(out, "holon dev") {
 		t.Fatalf("standalone init output:\n%s", out)
-	}
-	if _, err := os.Stat(filepath.Join(standalone, "my-app", "server.json")); err != nil {
-		t.Fatalf("missing my-app/server.json: %v", err)
 	}
 	for _, p := range []string{filepath.Join(standalone, "holon.yaml"), filepath.Join(standalone, "my-app", "holon.yaml")} {
 		if _, err := os.Stat(p); !os.IsNotExist(err) {
@@ -598,6 +584,7 @@ fi
 	if _, err := os.Stat(filepath.Join(originOnly, "my-app", "holon.yaml")); !os.IsNotExist(err) {
 		t.Fatalf("init unexpectedly wrote my-app/holon.yaml: %v", err)
 	}
+	run(t, false, "check", filepath.Join(originOnly, "my-app"))
 	out = run(t, false, "init", "services/orders", "--lang", "ts")
 	if !strings.Contains(out, "holon dev orders=services/orders") {
 		t.Fatalf("nested origin-only init output:\n%s", out)
@@ -630,16 +617,13 @@ fi
 	if got := testfiles.Read(t, originApp, "holon.yaml"); got != originManifest {
 		t.Fatalf("in-place origin-only holon.yaml changed:\n%s", got)
 	}
-	if _, err := os.Stat(filepath.Join(originApp, "server.json")); err != nil {
-		t.Fatalf("missing in-place server.json: %v", err)
-	}
 	run(t, false, "check", originApp)
 }
 
 func TestOptionalManifestDiscovery(t *testing.T) {
 	alphaDesc := `{"name":"io.github.acme/alpha","version":"1.0.0","description":"Alpha","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"beta":{}}}}}}`
-	betaDesc := `{"name":"io.github.acme/beta","version":"1.0.0","description":"Beta"}`
 	bindingDesc := `{"name":"io.github.acme/db","version":"1.0.0","description":"DB","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"binding":true}}}}`
+	betaServer := "from mcp.server import MCPServer\nserver = MCPServer('io.github.acme/beta', version='1.0.0', description='Beta')\n"
 	validBinding := "from mcp.server import MCPServer\nserver = MCPServer('db')\n@server.tool()\ndef bind() -> dict[str, object]:\n    return {}\n@server.tool()\ndef unbind() -> None:\n    pass\n"
 	tsconfig := `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":true,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext"}}`
 
@@ -661,8 +645,8 @@ func TestOptionalManifestDiscovery(t *testing.T) {
 				"alpha/.gitignore":    "node_modules\n",
 				"alpha/package.json":  `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
 				"alpha/tsconfig.json": tsconfig,
-				"beta/server.json":    betaDesc,
-				"beta/server.py":      pythonServer,
+				"beta/server.py":      betaServer,
+				"beta/pyproject.toml": "[project]\ndependencies = [\"mcp>=2.4\"]\n",
 			}
 			if tc.manifest != "" {
 				files["holon.yaml"] = tc.manifest
@@ -681,6 +665,20 @@ func TestOptionalManifestDiscovery(t *testing.T) {
 			run(t, false, "check")
 			if _, err := runCLI(t, true, "types", "generate", "-s", "./beta"); !strings.Contains(err.Error(), "-s names one app's dependencies") {
 				t.Fatalf("root -s err = %v", err)
+			}
+			testfiles.Write(t, root, map[string]string{
+				"package.json": `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`, "tsconfig.json": tsconfig, "page.ts": "export const total: number = \"\";\n",
+			})
+			if err := os.Symlink(nodeModules, filepath.Join(root, "node_modules")); err != nil {
+				t.Fatal(err)
+			}
+			run(t, false, "types", "generate", "-s", "beta=./beta")
+			run(t, false, "types", "generate")
+			if _, err := os.Stat(filepath.Join(root, "generated", "holon-sh", "tools", "beta", "index.d.mts")); err != nil {
+				t.Fatalf("website at the root missing beta client: %v", err)
+			}
+			if _, err := runCLI(t, true, "check"); !strings.Contains(err.Error(), "does not type-check") {
+				t.Fatalf("website at the root check err = %v", err)
 			}
 
 			if err := os.RemoveAll(filepath.Join(root, "alpha", "generated")); err != nil {
@@ -765,7 +763,7 @@ func TestOptionalManifestDiscovery(t *testing.T) {
 		}
 		originNoApps := t.TempDir()
 		testfiles.Write(t, originNoApps, map[string]string{"holon.yaml": "origin: chakra.holon.tools\n"})
-		if _, err := runCLI(t, true, "check", originNoApps); !strings.Contains(err.Error(), "no apps declared") {
+		if _, err := runCLI(t, true, "check", originNoApps); !strings.Contains(err.Error(), "no apps found") {
 			t.Fatalf("origin-only without apps err = %v", err)
 		}
 	})
@@ -838,8 +836,8 @@ func TestOptionalManifestDiscovery(t *testing.T) {
 			"apps/web/.gitignore":    "node_modules\n",
 			"apps/web/package.json":  `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
 			"apps/web/tsconfig.json": tsconfig,
-			"apps/beta/server.json":  betaDesc,
-			"apps/beta/server.py":    pythonServer,
+			"apps/beta/server.py":    betaServer,
+			"apps/beta/pyproject.toml": "[project]\ndependencies = [\"mcp>=2.4\"]\n",
 		})
 		if err := os.Symlink(nodeModules, filepath.Join(repo, "apps", "web", "node_modules")); err != nil {
 			t.Fatal(err)
@@ -859,7 +857,6 @@ func TestOptionalManifestDiscovery(t *testing.T) {
 		}
 		testfiles.Write(t, parent, map[string]string{
 			"holon.yaml":        "origin: [invalid\n",
-			"alpha/server.json": betaDesc,
 			"alpha/server.py":   pythonServer,
 		})
 		t.Chdir(filepath.Join(parent, "alpha"))

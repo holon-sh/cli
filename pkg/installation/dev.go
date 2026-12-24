@@ -16,7 +16,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -67,13 +66,14 @@ func watchFiles() (fileWatcher, error) {
 }
 
 type devWatcher struct {
-	watcher              fileWatcher
-	metadata, discovered map[string]bool
-	contexts             map[string][]string
-	discoverDir          string
-	changes              chan devChange
-	output               *progressOutput
-	done                 chan struct{}
+	watcher     fileWatcher
+	metadata    map[string]bool
+	contexts    map[string][]string
+	discoverDir string
+	discovered  string
+	changes     chan devChange
+	output      *progressOutput
+	done        chan struct{}
 }
 
 func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), output *progressOutput) (_ *devWatcher, err error) {
@@ -93,16 +93,10 @@ func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), out
 	if !manifest.explicitFile {
 		dirs := slices.Concat([]string{manifest.baseDir, manifest.startDir}, manifest.watchManifestDirs)
 		if manifest.startDir != "" {
-			start, err := canonicalDir(manifest.startDir)
-			if err != nil {
-				start = filepath.Clean(manifest.startDir)
-			}
-			if checkout := typegen.CheckoutRoot(start); checkout != "" && checkout != start {
-				for cur := filepath.Dir(start); cur != ""; cur = filepath.Dir(cur) {
-					dirs = append(dirs, cur)
-					if cur == checkout || cur == filepath.Dir(cur) {
-						break
-					}
+			start := canonicalDir(manifest.startDir)
+			if checkout := typegen.CheckoutRoot(start); checkout != "" {
+				for ; start != checkout; start = filepath.Dir(start) {
+					dirs = append(dirs, filepath.Dir(start))
 				}
 			}
 		}
@@ -110,34 +104,17 @@ func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), out
 			if dir == "" {
 				continue
 			}
-			canon, err := canonicalDir(dir)
-			if err != nil {
-				canon = filepath.Clean(dir)
-			}
+			canon := canonicalDir(dir)
 			metadata[filepath.Join(canon, "holon.yaml")] = true
 			metadata[filepath.Join(canon, "holon.yml")] = true
 		}
 	}
-	discoverDir := ""
-	if manifest.discoverDir != "" {
-		if canon, err := canonicalDir(manifest.discoverDir); err == nil {
-			discoverDir = canon
-		} else {
-			discoverDir = filepath.Clean(manifest.discoverDir)
-		}
-	}
 	w := &devWatcher{
-		watcher: watcher, metadata: metadata, contexts: map[string][]string{}, discovered: map[string]bool{}, discoverDir: discoverDir,
+		watcher: watcher, metadata: metadata, contexts: map[string][]string{}, discovered: fmt.Sprint(manifest.discovered, nil),
 		changes: make(chan devChange), output: output, done: make(chan struct{}),
 	}
-	for _, app := range manifest.discovered {
-		if app.Path != "" {
-			if canon, err := canonicalDir(app.Path); err == nil {
-				w.discovered[canon] = true
-			} else {
-				w.discovered[filepath.Clean(app.Path)] = true
-			}
-		}
+	if manifest.discovers {
+		w.discoverDir = manifest.baseDir
 	}
 	for _, app := range manifest.Apps {
 		if app.Descriptor != "" {
@@ -146,11 +123,7 @@ func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), out
 		if app.Path == "" {
 			continue
 		}
-		canonPath, err := canonicalDir(app.Path)
-		if err != nil {
-			canonPath = filepath.Clean(app.Path)
-		}
-		w.discovered[canonPath] = true
+		canonPath := canonicalDir(app.Path)
 		w.metadata[filepath.Join(canonPath, "server.json")] = true
 		if !slices.Contains(w.contexts[canonPath], app.Path) {
 			w.contexts[canonPath] = append(w.contexts[canonPath], app.Path)
@@ -164,10 +137,7 @@ func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), out
 		}
 	}
 	if w.discoverDir != "" {
-		if err = watcher.Add(w.discoverDir); err != nil {
-			return nil, fmt.Errorf("watch discovery directory: %w", err)
-		}
-		if err = w.watchDiscoveryChildren(); err != nil {
+		if err = w.watchDiscovery(); err != nil {
 			return nil, fmt.Errorf("watch discovery directory: %w", err)
 		}
 	}
@@ -180,74 +150,32 @@ func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), out
 	return w, nil
 }
 
-func (w *devWatcher) watchDiscoveryChildren() error {
+func (w *devWatcher) watchDiscovery() error {
 	entries, err := os.ReadDir(w.discoverDir)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
 		return err
 	}
 	for _, entry := range entries {
-		name := entry.Name()
-		if strings.HasPrefix(name, ".") || name == "node_modules" || !entry.IsDir() || !protocol.ValidAppName(name) {
+		if !entry.IsDir() || !protocol.ValidAppName(entry.Name()) {
 			continue
 		}
-		if err := w.watcher.Add(filepath.Join(w.discoverDir, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
+		for _, dir := range []string{"", "src"} {
+			if err := w.watcher.Add(filepath.Join(w.discoverDir, entry.Name(), dir)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
 		}
 	}
 	return nil
 }
 
-func (w *devWatcher) isDiscoveryChange(p string, op fsnotify.Op) bool {
+func (w *devWatcher) discover() bool {
 	if w.discoverDir == "" {
 		return false
 	}
-	if filepath.Dir(p) == w.discoverDir {
-		if base := filepath.Base(p); base == "holon.yaml" || base == "holon.yml" {
-			return true
-		}
-	}
-	rootDesc := filepath.Join(w.discoverDir, "server.json")
-	if p == rootDesc {
-		_ = w.watchDiscoveryChildren()
-		return true
-	}
-	rootInfo, rootErr := os.Lstat(rootDesc)
-	hasRootDesc := rootErr == nil && !rootInfo.IsDir()
-	if filepath.Dir(p) == w.discoverDir {
-		name := filepath.Base(p)
-		if strings.HasPrefix(name, ".") || name == "node_modules" || !protocol.ValidAppName(name) {
-			return false
-		}
-		if info, err := os.Lstat(p); err == nil {
-			if !info.IsDir() {
-				return false
-			}
-			_ = w.watcher.Add(p)
-			if hasRootDesc {
-				return false
-			}
-			if desc, err := os.Lstat(filepath.Join(p, "server.json")); err == nil && desc.Mode().IsRegular() {
-				w.discovered[p] = true
-				return true
-			}
-			return false
-		}
-		if hasRootDesc {
-			return false
-		}
-		return op.Has(fsnotify.Remove|fsnotify.Rename) && w.discovered[p]
-	}
-	if !hasRootDesc && filepath.Base(p) == "server.json" && filepath.Dir(filepath.Dir(p)) == w.discoverDir {
-		name := filepath.Base(filepath.Dir(p))
-		if !strings.HasPrefix(name, ".") && name != "node_modules" && protocol.ValidAppName(name) {
-			w.discovered[filepath.Dir(p)] = true
-			return true
-		}
-	}
-	return false
+	_ = w.watchDiscovery()
+	before := w.discovered
+	w.discovered = fmt.Sprint(discoverManifestApps(w.discoverDir))
+	return w.discovered != before
 }
 
 func (w *devWatcher) watchTree(rules *typegen.SourceRules, dir string) error {
@@ -291,8 +219,7 @@ func (w *devWatcher) run() {
 			if slices.ContainsFunc(editorPatterns, func(pat string) bool { m, _ := filepath.Match(pat, filepath.Base(p)); return m }) {
 				continue
 			}
-			discoveryChange := w.isDiscoveryChange(p, event.Op)
-			pending.manifest = pending.manifest || w.metadata[p] || discoveryChange
+			pending.manifest = pending.manifest || w.metadata[p]
 			for canonRoot, appPaths := range w.contexts {
 				if rel, _ := filepath.Rel(canonRoot, p); !filepath.IsLocal(rel) {
 					continue
@@ -325,6 +252,7 @@ func (w *devWatcher) run() {
 			}
 			debounce = time.After(devDebounce)
 		case <-debounce:
+			pending.manifest = w.discover() || pending.manifest
 			if len(pending.contexts) != 0 || pending.manifest {
 				output = w.changes
 			}
@@ -582,21 +510,6 @@ func (d *devLoop) checkOrigin(manifest manifestSpec) error {
 	return nil
 }
 
-func appendUniqueDir(dirs []string, dir string) []string {
-	if dir == "" {
-		return dirs
-	}
-	if canon, err := canonicalDir(dir); err == nil {
-		dir = canon
-	} else {
-		dir = filepath.Clean(dir)
-	}
-	if slices.Contains(dirs, dir) {
-		return dirs
-	}
-	return append(dirs, dir)
-}
-
 func (d *devLoop) apply(ctx context.Context) (bool, bool, error) {
 	var manifest manifestSpec
 	var err error
@@ -614,12 +527,10 @@ func (d *devLoop) apply(ctx context.Context) (bool, bool, error) {
 	manifest.explicitFile = d.manifest.explicitFile
 	manifest.implicitApps = d.manifest.implicitApps
 	manifest.sources = d.manifest.sources
-	watchDirs := slices.Clone(d.manifest.watchManifestDirs)
-	if !manifest.explicitFile {
-		watchDirs = appendUniqueDir(watchDirs, d.manifest.baseDir)
-		watchDirs = appendUniqueDir(watchDirs, manifest.baseDir)
+	manifest.watchManifestDirs = d.manifest.watchManifestDirs
+	if !slices.Contains(manifest.watchManifestDirs, d.manifest.baseDir) {
+		manifest.watchManifestDirs = append(slices.Clone(manifest.watchManifestDirs), d.manifest.baseDir)
 	}
-	manifest.watchManifestDirs = watchDirs
 	apps := d.apps
 	if manifest.implicitApps {
 		if manifest.defaultApp != "" {
@@ -628,28 +539,15 @@ func (d *devLoop) apply(ctx context.Context) (bool, bool, error) {
 			apps = nil
 		}
 	}
-	if len(manifest.Apps) == 0 {
-		needDiscovery := len(apps) == 0 || slices.ContainsFunc(apps, func(name string) bool {
-			return !slices.ContainsFunc(manifest.sources, func(s manifestApp) bool { return s.Name == name })
-		})
-		discovered, dErr := discoverManifestApps(manifest.baseDir)
-		if dErr != nil {
-			if needDiscovery {
-				return false, false, dErr
-			}
-		} else {
-			manifest.discovered = discovered
-		}
-		if len(apps) == 0 && len(manifest.discovered) == 0 && len(manifest.sources) == 0 {
-			return false, false, errors.New("no apps declared and no server.json or ./*/server.json found")
-		}
+	if err := manifest.discover(apps); err != nil {
+		return false, false, err
 	}
 	resolved, err := resolveManifest(ctx, d.buildOptions, manifest, d.session.Apps, apps...)
 	if err != nil {
 		return false, false, err
 	}
 	if reflect.DeepEqual(resolved.Apps, d.manifest.Apps) {
-		rewatch := resolved.file != d.manifest.file || resolved.baseDir != d.manifest.baseDir || resolved.discoverDir != d.manifest.discoverDir
+		rewatch := resolved.file != d.manifest.file || resolved.baseDir != d.manifest.baseDir || resolved.discovers != d.manifest.discovers
 		if rewatch || resolved.defaultApp != d.manifest.defaultApp || resolved.Origin != d.manifest.Origin || !slices.Equal(apps, d.apps) {
 			d.manifest = resolved
 			d.apps = apps

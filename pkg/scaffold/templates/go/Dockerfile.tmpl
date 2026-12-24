@@ -15,7 +15,6 @@ FROM gcr.io/distroless/static-debian12:nonroot
 LABEL io.modelcontextprotocol.server.name="{{.Name}}"
 WORKDIR /app
 COPY --from=build /out/server /app/server
-COPY --from=page /src/dist/mcp /app/dist/mcp
-COPY --from=page /src/dist/web /app/dist/web
+COPY --from=page /src/dist /app/dist
 ENV HOST=0.0.0.0
 ENTRYPOINT ["/app/server"]

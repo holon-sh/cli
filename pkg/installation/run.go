@@ -63,25 +63,22 @@ func (c commandConfig) buildOptions(manager *Client, host protocol.Host) buildOp
 	return buildOptions{manager: manager, host: host, HTTPClient: c.RegistryHTTPClient, Env: c.Auth.Env, output: c.output}
 }
 
-func canonicalDir(dir string) (string, error) {
+func canonicalDir(dir string) string {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
-		return "", err
+		return filepath.Clean(dir)
 	}
 	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		return resolved, nil
+		return resolved
 	}
-	return abs, nil
+	return abs
 }
 
 func canonicalFile(file string) string {
 	if file == "" {
 		return ""
 	}
-	if dir, err := canonicalDir(filepath.Dir(file)); err == nil {
-		return filepath.Join(dir, filepath.Base(file))
-	}
-	return file
+	return filepath.Join(canonicalDir(filepath.Dir(file)), filepath.Base(file))
 }
 
 func resolveManifestFile(arg string) (manifestSpec, error) {
@@ -92,10 +89,7 @@ func resolveManifestFileIn(arg, workDir string) (manifestSpec, error) {
 	explicitFile := arg != ""
 	startDir, defaultApp := "", ""
 	if arg == "" {
-		var err error
-		if startDir, err = canonicalDir(workDir); err != nil {
-			return manifestSpec{}, fmt.Errorf("resolve working directory: %w", err)
-		}
+		startDir = canonicalDir(workDir)
 		if arg = cli.ProjectFile(startDir); arg == "" {
 			ws := cli.EnclosingProject(startDir)
 			if ws.Err != nil {
@@ -103,11 +97,11 @@ func resolveManifestFileIn(arg, workDir string) (manifestSpec, error) {
 			}
 			if ws.App != "" {
 				if ws.File == "" {
-					return manifestSpec{baseDir: ws.Dir, discoverDir: ws.Dir, startDir: startDir, defaultApp: ws.App}, nil
+					return manifestSpec{baseDir: ws.Dir, discovers: true, startDir: startDir, defaultApp: ws.App}, nil
 				}
 				arg, defaultApp = ws.File, ws.App
 			} else {
-				return manifestSpec{baseDir: startDir, discoverDir: startDir, startDir: startDir}, nil
+				return manifestSpec{baseDir: startDir, discovers: true, startDir: startDir}, nil
 			}
 		}
 	}
@@ -246,19 +240,13 @@ func deleteSessionWithTimeout(ctx context.Context, manager *Client, name, uid st
 func (m *Client) sessionRecordPath(manifest manifestSpec, selection []string) string {
 	keyPath := canonicalFile(manifest.file)
 	if keyPath == "" && manifest.baseDir != "" {
-		if resolved, err := canonicalDir(manifest.baseDir); err == nil {
-			keyPath = resolved
-		} else {
-			keyPath = manifest.baseDir
-		}
+		keyPath = canonicalDir(manifest.baseDir)
 	}
 	fields := []string{m.baseURL, keyPath}
 	for _, app := range manifest.sources {
 		appPath := app.Path
 		if appPath != "" {
-			if resolved, err := canonicalDir(appPath); err == nil {
-				appPath = resolved
-			}
+			appPath = canonicalDir(appPath)
 		}
 		fields = append(fields, app.Name, appPath, app.remote)
 	}

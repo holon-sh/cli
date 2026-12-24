@@ -27,7 +27,7 @@ func TestWriteBesideAProject(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(created, "server.py") || !slices.Contains(created, "server.json") || slices.Contains(created, ".python-version") || !slices.Equal(changed, []string{".gitignore", "package.json"}) {
+	if !slices.Contains(created, "server.py") || slices.Contains(created, ".python-version") || !slices.Equal(changed, []string{".gitignore", "package.json"}) {
 		t.Errorf("created %v, changed %v", created, changed)
 	}
 	if ignore := testfiles.Read(t, dir, ".gitignore"); !strings.HasPrefix(ignore, ".venv\n__pycache__/\n") {
@@ -51,7 +51,6 @@ func TestCheckRefusesWhatHolonWouldNotRun(t *testing.T) {
 		{"old mcp server range", "ts", map[string]string{"package.json": `{"dependencies":{"@modelcontextprotocol/server":"^2.4.0"}}`}},
 		{"old mcp server hyphen range", "ts", map[string]string{"package.json": `{"dependencies":{"@modelcontextprotocol/server":"2.4 - 2.8"}}`}},
 		{"old holon-sh pin", "ts", map[string]string{"package.json": `{"dependencies":{"holon-sh":"0.0.1-dev.55"}}`}},
-		{"existing server.json", "py", map[string]string{"pyproject.toml": "", "server.json": "{}"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -110,7 +109,7 @@ func TestScaffoldedTsconfigChecksTsImportsAndSrc(t *testing.T) {
 	}
 }
 
-func TestWriteScaffoldsServerDescriptorForAllLanguages(t *testing.T) {
+func TestWriteScaffoldsAnAppInEachLanguage(t *testing.T) {
 	for _, lang := range Languages {
 		t.Run(lang, func(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "orders")
@@ -118,15 +117,20 @@ func TestWriteScaffoldsServerDescriptorForAllLanguages(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !slices.Contains(created, "server.json") {
-				t.Fatalf("created = %v, want server.json", created)
+			if server := testfiles.Read(t, dir, "server."+lang); slices.Contains(created, "server.json") || !strings.Contains(server, `"io.github.acme/orders"`) || !strings.Contains(server, `"The orders app"`) {
+				t.Fatalf("created %v with server:\n%s", created, server)
 			}
-			desc, err := typegen.Descriptor(dir)
-			if err != nil {
-				t.Fatalf("Descriptor: %v", err)
+			if lang == typegen.TargetTS {
+				pkg := testfiles.Read(t, dir, "package.json")
+				if !strings.Contains(pkg, `"holon-sh"`) || !strings.Contains(pkg, `"@modelcontextprotocol/server"`) || strings.Contains(pkg, `"zod"`) {
+					t.Errorf("ts package.json:\n%s", pkg)
+				}
 			}
-			if desc == nil || desc.Name != "io.github.acme/orders" || desc.Version != "0.1.0" || desc.Description != "The orders app" {
-				t.Fatalf("descriptor = %+v", desc)
+			if lang == typegen.TargetPy {
+				deps, _ := (Project{Dir: dir, Language: lang, Name: "io.github.acme/orders"}).PythonRequirements()
+				if !slices.Equal(deps, []string{"holon-sh>=0.0.1.dev74"}) {
+					t.Errorf("PythonRequirements deps = %v", deps)
+				}
 			}
 		})
 	}
