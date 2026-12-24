@@ -289,6 +289,9 @@ asyncio.run(main())
 	put(t, app, "mypy.py", "raise RuntimeError('local mypy executed')\n")
 	accepts(t, app)
 	ok(t, os.Remove(filepath.Join(app, "mypy.py")))
+	if index := read(t, app, "holon/apps/__init__.py"); !strings.Contains(index, `annotations={"get_order": {"idempotentHint": False, "readOnlyHint": True}}`) {
+		t.Fatalf("the client does not carry the tool's annotations:\n%s", index)
+	}
 	runs(t, app, orders, "example.com/shop@1.2.0 example.com/shop@1.2.0 {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}}", filepath.Join(app, ".venv", "bin", "python"), "main.py")
 	rejectsEachLine(t, app, "wrong.py", "from holon.apps import Apps, Inputs, apps, create_apps\nasync def wrong() -> None:\n",
 		`    await apps.orders.tools.get_order(order="1")`, `    (await apps.orders.tools.get_order(id="1"))["total"]`,
@@ -298,6 +301,63 @@ asyncio.run(main())
 	)
 	ok(t, must(Prepare(t.Context(), []Consumer{{Name: "till", Alias: "shop", Dir: app, Targets: []string{TargetPy}, ServerUnread: true}}, Options{}))(t).WriteClients("till", app))
 	must(ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{}))(t)
+}
+
+func TestPythonClientAnnotations(t *testing.T) {
+	t.Parallel()
+	if got := pythonLiteral(map[string]any{"b": false, "n": nil, "num": 42.5, "list": []any{true, "a\"b\\c\nd&<🔥>"}}); got != `{"b": False, "list": [True, "a\"b\\c\nd&<🔥>"], "n": None, "num": 42.5}` {
+		t.Fatalf("pythonLiteral = %s", got)
+	}
+	if got := toolAnnotations(&Contract{Tools: []Tool{{Name: "skip", Annotations: json.RawMessage(" null ")}}}); len(got) != 0 {
+		t.Fatalf("toolAnnotations kept null: %v", got)
+	}
+	app := pythonApp(t)
+	var calledDelete bool
+	schema := json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}`)
+	server := mcp.NewServer(&mcp.Implementation{Name: "example.com/items", Version: "1.0.0"}, nil)
+	server.AddTool(&mcp.Tool{Name: "get_item", InputSchema: schema, OutputSchema: schema, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{StructuredContent: map[string]string{"id": "1"}}, nil
+	})
+	server.AddTool(&mcp.Tool{Name: "delete_item", InputSchema: schema, OutputSchema: schema, Annotations: &mcp.ToolAnnotations{DestructiveHint: new(true), Title: "Delete \"item\" & <log>\n🔥"}}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		calledDelete = true
+		return &mcp.CallToolResult{StructuredContent: map[string]string{"id": "1"}}, nil
+	})
+	served := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true}))
+	t.Cleanup(served.Close)
+
+	put(t, app, "main.py", `import asyncio
+from holon.app import fn
+from holon.apps import apps
+
+@fn.read
+async def read_ok(id: str) -> str:
+    """Read an item."""
+    return (await apps.orders.tools.get_item(id=id))["id"]
+
+@fn.read
+async def read_bad(id: str) -> str:
+    """Try to delete an item."""
+    return (await apps.orders.tools.delete_item(id=id))["id"]
+
+async def main() -> None:
+    got = await read_ok(id="1")
+    try:
+        await read_bad(id="1")
+    except RuntimeError as exc:
+        print(got, "orders.delete_item, which may be destructive" in str(exc))
+        return
+    raise AssertionError("read_bad succeeded")
+
+asyncio.run(main())
+`)
+	c := must(AppConsumer("reader", app))(t)
+	c.Sources = []Source{{Alias: "orders", Server: Endpoint(served.URL)}}
+	ok(t, Generate(t.Context(), []Consumer{*c}, Options{}))
+	accepts(t, app)
+	runs(t, app, served.URL, "1 True", filepath.Join(app, ".venv", "bin", "python"), "main.py")
+	if calledDelete {
+		t.Fatal("destructive tool was called from a read function")
+	}
 }
 
 func TestGoClients(t *testing.T) {

@@ -213,8 +213,76 @@ func (s slotFiles) write(name string, text *template.Template, data any) {
 	s.files[name] = out.Bytes()
 }
 
-func parseTemplate(text string) *template.Template {
-	return template.Must(template.New("").Funcs(template.FuncMap{"literal": encoded}).Parse(text))
+func parseTemplate(text string, literal func(any) string) *template.Template {
+	return template.Must(template.New("").Funcs(template.FuncMap{"literal": literal}).Parse(text))
+}
+
+func toolAnnotations(contract *Contract) map[string]json.RawMessage {
+	annotations := map[string]json.RawMessage{}
+	for _, tool := range contract.Tools {
+		if trimmed := bytes.TrimSpace(tool.Annotations); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			annotations[tool.Name] = trimmed
+		}
+	}
+	return annotations
+}
+
+func pythonLiteral(value any) string {
+	data, err := json.Marshal(value)
+	if err != nil {
+		panic(err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var decoded any
+	if err := dec.Decode(&decoded); err != nil {
+		panic(err)
+	}
+	var out bytes.Buffer
+	enc := json.NewEncoder(&out)
+	enc.SetEscapeHTML(false)
+	var write func(any)
+	write = func(v any) {
+		switch v := v.(type) {
+		case nil:
+			out.WriteString("None")
+		case bool:
+			if v {
+				out.WriteString("True")
+			} else {
+				out.WriteString("False")
+			}
+		case json.Number:
+			out.WriteString(string(v))
+		case string:
+			if err := enc.Encode(v); err != nil {
+				panic(err)
+			}
+			out.Truncate(out.Len() - 1)
+		case []any:
+			out.WriteByte('[')
+			for i, item := range v {
+				if i > 0 {
+					out.WriteString(", ")
+				}
+				write(item)
+			}
+			out.WriteByte(']')
+		case map[string]any:
+			out.WriteByte('{')
+			for i, key := range slices.Sorted(maps.Keys(v)) {
+				if i > 0 {
+					out.WriteString(", ")
+				}
+				write(key)
+				out.WriteString(": ")
+				write(v[key])
+			}
+			out.WriteByte('}')
+		}
+	}
+	write(decoded)
+	return out.String()
 }
 
 func (c *preparedConsumer) clients(target string, metadata *Metadata, documents map[string]*Document) (map[string][]byte, error) {
@@ -266,7 +334,10 @@ apps = create_apps = Apps = Inputs = Outputs = InputTypes = OutputTypes = _Unlis
 `
 )
 
-type pythonEntry struct{ Package, Alias, Class string }
+type pythonEntry struct {
+	Package, Alias, Class string
+	Annotations           map[string]json.RawMessage
+}
 
 var pythonIndex = parseTemplate(`from collections.abc import Mapping as _Mapping
 from typing import TypeAlias as _TypeAlias
@@ -283,7 +354,7 @@ from holon.client import Binding as _Binding
 class _Apps:
     def __init__(self, bindings: _Mapping[str, _Binding] | None = None) -> None:
 {{with .Apps}}        identity = {{literal $.Identity}}
-{{range .}}        self.{{.Package}} = _App(identity, {{literal .Alias}}, _{{.Package}}.{{.Class}}, bindings)
+{{range .}}        self.{{.Package}} = _App(identity, {{literal .Alias}}, _{{.Package}}.{{.Class}}, bindings{{with .Annotations}}, annotations={{literal .}}{{end}})
 {{end}}{{end}}{{if .Own.Class}}        self.{{.Own.Package}} = _Own({{literal .Own.Alias}}, _{{.Own.Package}}.{{.Own.Class}})
 {{else if .Own.Alias}}        self.{{.Own.Package}} = _Unlisted()
 {{else if not .Apps}}        pass
@@ -304,7 +375,7 @@ class Apps:
 class {{$types}}:
 {{range $.Apps}}    {{.Package}}: _TypeAlias = _{{.Package}}.{{$types}}
 {{else}}    pass
-{{end}}{{end}}`)
+{{end}}{{end}}`, pythonLiteral)
 
 func pythonSlot(identity Identity, own string, unread bool, contracts map[string]*Contract) (map[string][]byte, error) {
 	slot := slotFiles{TargetPy, map[string][]byte{}, map[string]string{}}
@@ -338,6 +409,7 @@ func pythonSlot(identity Identity, own string, unread bool, contracts map[string
 			index.Own = entry
 			continue
 		}
+		entry.Annotations = toolAnnotations(contract)
 		index.Apps = append(index.Apps, entry)
 	}
 	index.Packages = slices.Sorted(maps.Keys(slot.lists))
@@ -346,21 +418,11 @@ func pythonSlot(identity Identity, own string, unread bool, contracts map[string
 }
 
 type typeScriptEntry struct {
-	Index    int
-	Alias    string
-	Prepared bool
-	Kinds    []string
-	Contract *Contract
-}
-
-func (e typeScriptEntry) Annotations() map[string]json.RawMessage {
-	annotations := map[string]json.RawMessage{}
-	for _, tool := range e.Contract.Tools {
-		if tool.Annotations != nil {
-			annotations[tool.Name] = tool.Annotations
-		}
-	}
-	return annotations
+	Index       int
+	Alias       string
+	Prepared    bool
+	Kinds       []string
+	Annotations map[string]json.RawMessage
 }
 
 func (e typeScriptEntry) Type(kind, name string) string {
@@ -382,7 +444,7 @@ const requires = {
 {{if not .Page}}export const apps = create(identity, requires{{with .Own}}, {{literal .}}{{end}});
 {{else if .Own}}export const connect = options => open({ identity, own: {{literal .Own}}, contract: requires[{{literal .Own}}], endpoint: {{literal .Endpoint}} }, options);
 {{end}}export const createApps = (bindings, options) => bindApps(identity, requires, bindings, options);
-`)
+`, encoded)
 	typeScriptTypes = parseTemplate(`import type { {{if not .Page}}OwnClient, ToolCall, {{else if .Own}}Connect, {{end}}CreateOptions, EndpointBinding, ToolClient } from "{{.Runtime}}";
 {{range $app := .Apps}}{{range .Kinds}}import type * as {{.}}{{$app.Index}} from "./{{.}}/{{$app.Alias}}/index.mjs";
 {{end}}{{end}}export { ToolCallError } from "{{.Runtime}}";
@@ -399,14 +461,14 @@ export type Resources = { {{range .Apps}}{{literal .Alias}}: {{.Type "resources"
 {{if not .Page}}export declare const apps: Apps;
 {{else if .Own}}export declare const connect: Connect<Apps[{{literal .Own}}]>;
 {{end}}export declare function createApps<K extends {{if or .Page (not .Own)}}keyof Apps{{else}}Exclude<keyof Apps, {{literal .Own}}>{{end}}>(bindings: { [A in K]: EndpointBinding }, options?: CreateOptions): Pick<Apps, K>;
-`)
+`, encoded)
 )
 
 func typeScriptSlot(target string, identity Identity, app, own string, contracts map[string]*Contract) (map[string][]byte, error) {
 	slot := slotFiles{target, map[string][]byte{}, map[string]string{}}
 	var apps []typeScriptEntry
 	for i, alias := range slices.Sorted(maps.Keys(contracts)) {
-		entry := typeScriptEntry{Index: i, Alias: alias, Prepared: target == TargetTS && alias == own, Contract: contracts[alias]}
+		entry := typeScriptEntry{Index: i, Alias: alias, Prepared: target == TargetTS && alias == own, Annotations: toolAnnotations(contracts[alias])}
 		for j, tools := range contracts[alias].lists() {
 			if j != toolKind && (len(tools) == 0 || entry.Prepared) {
 				continue
