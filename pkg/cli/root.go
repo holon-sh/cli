@@ -130,7 +130,9 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 			case err == nil && (len(apps) == 0 || len(servers) > 0):
 				return []typegen.Consumer{c}, project.File, nil
 			case err == nil:
-				consumers = append(consumers, c)
+				if !resolve {
+					consumers = append(consumers, c)
+				}
 			case !errors.Is(err, typegen.ErrNoRuntime), len(apps) == 0 && file == "":
 				return nil, "", err
 			case len(apps) == 0:

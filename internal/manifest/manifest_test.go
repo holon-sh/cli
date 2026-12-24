@@ -46,16 +46,20 @@ func TestDiscoverApps(t *testing.T) {
 		}
 	})
 
-	t.Run("single app without a descriptor is named by its project", func(t *testing.T) {
+	t.Run("a server at the root wins over apps in folders and is named by its project", func(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), "checkout-123")
 		testfiles.Write(t, dir, map[string]string{
 			"package.json":      `{"name":"@acme/orders_api","dependencies":{"@modelcontextprotocol/server":"^2.6.0"}}`,
-			"src/server.ts":     "",
 			"other/server.json": `{"name":"io.github.acme/other","version":"1.0.0"}`,
 		})
-		got, err := DiscoverApps(dir)
-		if want := []App{{Name: "orders-api", Path: dir}}; err != nil || !reflect.DeepEqual(got, want) {
-			t.Fatalf("got = %+v, %v; want %+v", got, err, want)
+		for entry, want := range map[string]App{
+			"import { App } from \"holon-sh/app\";\n": {Name: "orders-api", Path: dir},
+			"import { apps } from \"#holon-sh\";\n":   {Name: "other", Path: filepath.Join(dir, "other")},
+		} {
+			testfiles.Write(t, dir, map[string]string{"src/server.ts": entry})
+			if got, err := DiscoverApps(dir); err != nil || !reflect.DeepEqual(got, []App{want}) {
+				t.Errorf("with %q got = %+v, %v; want %+v", entry, got, err, want)
+			}
 		}
 	})
 

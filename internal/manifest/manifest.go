@@ -123,10 +123,12 @@ func DiscoverApps(dir string) ([]App, error) {
 		}
 	case !errors.Is(err, fs.ErrNotExist):
 		return nil, err
-	case runsFromSource(absDir):
-		declared.Name = typegen.ProjectName(absDir)
 	default:
-		return discoverChildren(absDir)
+		apps, err := discoverChildren(absDir)
+		if err != nil || !runsFromSource(absDir) || len(apps) > 0 && !typegen.MakesServer(absDir) {
+			return apps, err
+		}
+		declared.Name = typegen.ProjectName(absDir)
 	}
 	for _, name := range []string{path.Base(declared.Name), scaffold.AppName(absDir)} {
 		if protocol.ValidAppName(name) {
