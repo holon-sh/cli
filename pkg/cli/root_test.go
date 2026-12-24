@@ -271,6 +271,31 @@ func TestBindings(t *testing.T) {
 	testfiles.Write(t, standalone, map[string]string{"server.py": legacyBinding})
 	run(t, true, "check", standalone)
 
+	if venv, err := filepath.Abs("../../tooling/python/.venv"); err == nil {
+		if _, err := os.Stat(filepath.Join(venv, "bin", "python")); err == nil {
+			fresh := t.TempDir()
+			if err := os.Symlink(venv, filepath.Join(fresh, ".venv")); err != nil {
+				t.Fatal(err)
+			}
+			testfiles.Write(t, fresh, map[string]string{
+				".gitignore":     ".venv\nholon/\n",
+				"pyproject.toml": "[project]\nname = \"db\"\nversion = \"1\"\ndependencies = [\"holon-sh\"]\n",
+				"server.json":    bindingDesc,
+				"server.py":      "from holon.context import IdentityClaims\nfrom mcp.server import MCPServer\nserver = MCPServer('example.com/db')\nCLAIMS: IdentityClaims = {'name': 'db'}\n@server.tool()\ndef bind() -> dict[str, object]:\n    return {}\n@server.tool()\ndef unbind() -> None:\n    pass\n",
+			})
+			run(t, false, "check", fresh)
+			run(t, false, "types", "check", fresh)
+			testfiles.Write(t, fresh, map[string]string{
+				"server.json": consumerDesc(`"requires":{"orders":{}}`),
+			})
+			for _, args := range [][]string{{"check", fresh}, {"types", "check", fresh}} {
+				if _, err := runCLI(t, true, args...); !strings.Contains(err.Error(), "has no generated clients; run holon types generate") {
+					t.Fatalf("%v err = %v, want missing-clients error", args, err)
+				}
+			}
+		}
+	}
+
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

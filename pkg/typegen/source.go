@@ -685,8 +685,49 @@ func (s *SourceRules) Ignored(p string, dir bool) (ignored, below bool, err erro
 			}
 		}
 	}
+	if s.docker == nil {
+		return false, false, nil
+	}
 	ignored, err = s.docker.MatchesOrParentMatches(rel)
 	return ignored, ignored && !s.docker.Exclusions(), err
+}
+
+func sourceFiles(dir string, exts ...string) (string, []string, error) {
+	rules, err := resolvedRules(dir)
+	if err != nil {
+		return "", nil, err
+	}
+	rules.docker = nil
+	var files []string
+	err = filepath.WalkDir(rules.root, func(p string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if p != rules.root {
+			switch entry.Name() {
+			case ".git", ".venv", "venv", "node_modules", "__pycache__":
+				if entry.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			ignored, below, err := rules.Ignored(p, entry.IsDir())
+			if err != nil {
+				return err
+			}
+			if ignored {
+				if entry.IsDir() && below {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+		}
+		if !entry.IsDir() && entry.Type().IsRegular() && slices.Contains(exts, strings.ToLower(filepath.Ext(entry.Name()))) {
+			files = append(files, p)
+		}
+		return nil
+	})
+	return rules.root, files, err
 }
 
 func SnapshotSource(name, dir, destination string) (string, error) {
