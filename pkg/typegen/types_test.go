@@ -539,16 +539,31 @@ server = MCPServer("checkout")
 def hi() -> str:
     return str((Inputs, Outputs, TOOLS))
 `)
-		committedContract(t, fresh, &Metadata{Identity: Identity{"example.com/checkout", "1.0.0"}, Schema: &Contract{Tools: []Tool{statusTool}}})
 		_, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: fresh}}, Options{})
 		if err == nil {
-			t.Fatal("ResolveDocument fell back to committed contract instead of reporting missing holon.apps.orders")
+			t.Fatal("ResolveDocument succeeded without generated holon.apps.orders or committed contract")
 		}
 		if strings.Contains(err.Error(), "is not installed") || strings.Contains(err.Error(), "is not a package") {
 			t.Fatalf("ResolveDocument misreported missing generated client: %v", err)
 		}
-		if !strings.Contains(err.Error(), "No module named 'holon.apps.orders'") {
-			t.Fatalf("ResolveDocument err = %v, want missing holon.apps.orders", err)
+		if !strings.Contains(err.Error(), "holon.apps.orders has no generated client; run holon types generate") {
+			t.Fatalf("ResolveDocument err = %v, want missing-client guidance", err)
+		}
+
+		committedContract(t, fresh, &Metadata{Identity: Identity{"example.com/checkout", "1.0.0"}, Schema: &Contract{Tools: []Tool{statusTool}}})
+		billing := pythonApp(t)
+		put(t, billing, "server.json", `{"name":"example.com/billing","version":"1.0.0","description":"Billing"}`)
+		ok(t, Generate(t.Context(), []Consumer{{
+			Name: "billing", Dir: billing, Targets: []string{TargetPy}, Sources: []Source{{Alias: "checkout", Server: Path{Dir: fresh}}},
+		}}, Options{}))
+		if client := read(t, billing, "holon/apps/checkout/__init__.py"); !strings.Contains(client, "status") {
+			t.Fatalf("consumer generated from committed contract = %s", client)
+		}
+
+		if err := Generate(t.Context(), []Consumer{{
+			Name: "checkout", Dir: fresh, Server: Path{Dir: fresh}, Targets: []string{TargetPy}, Sources: []Source{{Alias: "other", Server: Path{Dir: orders}}},
+		}}, Options{}); err == nil || !strings.Contains(err.Error(), "No module named 'holon.apps.orders'") {
+			t.Fatalf("consumer with staged clients and undeclared import = %v, want missing holon.apps.orders", err)
 		}
 	})
 }

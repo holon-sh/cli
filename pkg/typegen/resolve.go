@@ -316,9 +316,15 @@ func (l typeLanguage) localProgram(ctx context.Context) (string, error) {
 	return "", cmp.Or(ctx.Err(), fmt.Errorf("install a supported interpreter (%s)", strings.Join(l.programs, ", ")))
 }
 
-type missingPackage struct{ language, name, diagnostic string }
+type missingPackage struct {
+	language, name, diagnostic string
+	generated                  bool
+}
 
 func (m *missingPackage) Error() string {
+	if m.generated {
+		return fmt.Sprintf("%s has no generated client; run holon types generate", m.name)
+	}
 	name, hint := m.name, "install the application's dependencies"
 	if m.language == "python" {
 		if name == "holon" {
@@ -491,9 +497,13 @@ func runServer(ctx context.Context, toolingDir func() (string, error), s *prepar
 		}
 		err = runLocal(ctx, dir, language, args, &stdout, o.Env, language == "typescript" && derivesSignatures(s.origin))
 	}
-	if failed, ok := errors.AsType[*RunnerError](err); ok && failed.Status == 3 {
+	if failed, ok := errors.AsType[*RunnerError](err); ok && (failed.Status == 3 || failed.Status == 4) {
 		lines := strings.Split(strings.TrimRight(failed.Stderr, "\n"), "\n")
-		return nil, &missingPackage{language: language, name: lines[len(lines)-1], diagnostic: strings.Join(lines[:len(lines)-1], "\n")}
+		name, diagnostic := lines[len(lines)-1], strings.Join(lines[:len(lines)-1], "\n")
+		if failed.Status == 4 && s.clients != nil {
+			return nil, fmt.Errorf("%s: %s", s.origin, strings.TrimSpace(diagnostic))
+		}
+		return nil, &missingPackage{language: language, name: name, diagnostic: diagnostic, generated: failed.Status == 4}
 	} else if ok && failed.Status == 2 {
 		return nil, fmt.Errorf("%s: %s", s.origin, strings.TrimSpace(failed.Stderr))
 	} else if err != nil {

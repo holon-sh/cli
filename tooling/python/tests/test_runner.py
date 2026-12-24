@@ -75,13 +75,14 @@ def extract(
         text=True,
         check=False,
     )
-    assert run.returncode in (0, 2, 3), run.stderr
+    assert run.returncode in (0, 2, 3, 4), run.stderr
     if run.returncode == 0:
         pages = json.loads(run.stdout)["lists"]["tools/list"]["pages"]
         return {"tools": [tool for page in pages for tool in page["tools"]]}
     return {
         "diagnostic": run.stderr,
         "missing": run.stderr.splitlines()[-1] if run.returncode == 3 else None,
+        "missing_client": run.stderr.splitlines()[-1] if run.returncode == 4 else None,
     }
 
 
@@ -183,7 +184,6 @@ def test_staged_client_packages_load_submodules_and_missing_dep_is_not_missing_r
     tmp_path,
 ):
     server = """
-        from typing import TypedDict
         from mcp.server import MCPServer
         from holon.apps.orders import Inputs, Outputs, Tools
 
@@ -195,7 +195,7 @@ def test_staged_client_packages_load_submodules_and_missing_dep_is_not_missing_r
             return {"total": 1}
     """
     orders_pkg = """
-        from typing import TypedDict
+        from typing_extensions import TypedDict
 
         class GetIn(TypedDict):
             id: str
@@ -220,6 +220,7 @@ def test_staged_client_packages_load_submodules_and_missing_dep_is_not_missing_r
             "holon/apps/orders/__init__.py": dedent(orders_pkg),
         },
     )
+    assert "tools" in staged, staged
     assert [tool["name"] for tool in staged["tools"]] == ["inspect"]
 
     missing = extract(
@@ -227,5 +228,6 @@ def test_staged_client_packages_load_submodules_and_missing_dep_is_not_missing_r
         clients={"holon/apps/__init__.py": "apps = object()\n"},
     )
     assert missing["missing"] is None, missing
+    assert missing["missing_client"] == "holon.apps.orders", missing
     assert "No module named 'holon.apps.orders'" in missing["diagnostic"]
     assert "is not a package" not in missing["diagnostic"]

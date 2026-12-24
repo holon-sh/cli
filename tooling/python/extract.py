@@ -223,12 +223,10 @@ if __name__ == "__main__":
         )
     except (Exception, SystemExit) as error:  # noqa: BLE001
         sys.stderr.write(f"{entry}: {diagnostic(error)}")
-        if (
-            isinstance(error, ModuleNotFoundError)
-            and error.name
-            and error.name != "holon.apps"
-            and not error.name.startswith("holon.apps.")
-        ):
+        if isinstance(error, ModuleNotFoundError) and error.name:
+            if error.name == "holon.apps" or error.name.startswith("holon.apps."):
+                sys.stderr.write(error.name + "\n")
+                sys.exit(4)
             sys.stderr.write(error.name.partition(".")[0] + "\n")
             sys.exit(3)
         sys.exit(2)
