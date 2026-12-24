@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -356,9 +357,9 @@ func validateBindingInput(raw json.RawMessage) error {
 	if err != nil {
 		return invalid
 	}
+	const location = "https://holon.invalid/binding.json"
 	var failed error
-	compile := func(target any) (*jsonschema.Schema, error) {
-		const location = "https://holon.invalid/binding.json"
+	compile := func(target any, extra map[string]any) (*jsonschema.Schema, error) {
 		compiler := jsonschema.NewCompiler()
 		compiler.UseLoader(jsonschema.SchemeURLLoader{})
 		// https://json-schema.org/draft/2020-12/json-schema-core#section-6.4
@@ -373,29 +374,21 @@ func validateBindingInput(raw json.RawMessage) error {
 		if err := compiler.AddResource(location, target); err != nil {
 			return nil, err
 		}
+		for resURL, res := range extra {
+			if err := compiler.AddResource(resURL, res); err != nil {
+				return nil, err
+			}
+		}
 		return compiler.Compile(location)
 	}
-	schema, err := compile(doc)
+	schema, err := compile(doc, nil)
 	var external *jsonschema.LoadURLError
 	if root, ok := doc.(map[string]any); ok && errors.As(err, &external) {
-		if properties, ok := root["properties"].(map[string]any); ok {
-			dynamic := hasSchemaKeyword(doc, "$dynamicRef", "$recursiveRef")
-			maps.DeleteFunc(properties, func(name string, prop any) bool {
-				if dynamic && hasSchemaKeyword(prop, "$dynamicAnchor", "$recursiveAnchor") {
-					return false
-				}
-				probe := map[string]any{"properties": map[string]any{name: prop}}
-				for _, key := range []string{"$schema", "$id", "id", "$defs", "definitions", "$vocabulary"} {
-					if v, exists := root[key]; exists {
-						probe[key] = v
-					}
-				}
-				var propExternal *jsonschema.LoadURLError
-				_, propErr := compile(probe)
-				return errors.As(propErr, &propExternal)
-			})
-			schema, err = compile(doc)
-		}
+		pruneExternalProperties(root, location, func(target any, extra map[string]any) error {
+			_, err := compile(target, extra)
+			return err
+		})
+		schema, err = compile(doc, nil)
 	}
 	if err != nil {
 		return invalid
@@ -412,6 +405,172 @@ func validateBindingInput(raw json.RawMessage) error {
 		}
 	}
 	return nil
+}
+
+var schemaMetaKeys = []string{"$schema", "$id", "id", "$defs", "definitions", "$vocabulary"}
+
+func isDraft04(schema any) bool {
+	s, ok := schema.(string)
+	return ok && strings.Contains(s, "draft-04")
+}
+
+func schemaResourceID(node map[string]any, draft04 bool) string {
+	key := "$id"
+	if draft04 {
+		key = "id"
+	}
+	if id, ok := node[key].(string); ok && id != "" {
+		return id
+	}
+	return ""
+}
+
+func resolveResourceBase(base *url.URL, node map[string]any, draft04 bool) (*url.URL, bool) {
+	id := schemaResourceID(node, draft04)
+	if id == "" || strings.HasPrefix(id, "#") {
+		return base, false
+	}
+	parsed, err := url.Parse(id)
+	if err != nil {
+		return base, false
+	}
+	resolved := base.ResolveReference(parsed)
+	resolved.Fragment = ""
+	return resolved, true
+}
+
+func forEachSchemaChild(node map[string]any, fn func(any)) {
+	for k, member := range node {
+		switch k {
+		case "properties", "$defs", "definitions", "patternProperties", "dependentSchemas", "dependencies":
+			if named, ok := member.(map[string]any); ok {
+				for _, s := range named {
+					fn(s)
+				}
+			}
+		case "additionalProperties", "unevaluatedProperties", "propertyNames", "contains", "items", "prefixItems", "additionalItems", "unevaluatedItems", "not", "if", "then", "else", "contentSchema", "allOf", "anyOf", "oneOf":
+			switch v := member.(type) {
+			case map[string]any:
+				fn(v)
+			case []any:
+				for _, item := range v {
+					fn(item)
+				}
+			}
+		}
+	}
+}
+
+func collectEmbeddedResources(root map[string]any, base *url.URL, skip map[string]bool) map[string]any {
+	resources := map[string]any{}
+	rootDraft04 := isDraft04(root["$schema"])
+	rootBase, _ := resolveResourceBase(base, root, rootDraft04)
+	rootURL := rootBase.String()
+	var walk func(v any, cur *url.URL, curSchema any)
+	walk = func(v any, cur *url.URL, curSchema any) {
+		m, ok := v.(map[string]any)
+		if !ok {
+			return
+		}
+		if s, has := m["$schema"]; has {
+			curSchema = s
+		}
+		next, changed := resolveResourceBase(cur, m, isDraft04(curSchema))
+		if changed && next.String() != rootURL && !skip[next.String()] {
+			if _, exists := resources[next.String()]; !exists {
+				cp := maps.Clone(m)
+				if _, has := cp["$schema"]; !has && curSchema != nil {
+					cp["$schema"] = curSchema
+				}
+				if _, has := cp["$vocabulary"]; !has {
+					if rv, ok := root["$vocabulary"]; ok {
+						cp["$vocabulary"] = rv
+					}
+				}
+				resources[next.String()] = cp
+			}
+		}
+		forEachSchemaChild(m, func(child any) { walk(child, next, curSchema) })
+	}
+	walk(root, base, root["$schema"])
+	return resources
+}
+
+func collectResourceURLs(v any, base *url.URL, curSchema any, out map[string]bool) {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return
+	}
+	if s, has := m["$schema"]; has {
+		curSchema = s
+	}
+	next, changed := resolveResourceBase(base, m, isDraft04(curSchema))
+	if changed {
+		out[next.String()] = true
+	}
+	forEachSchemaChild(m, func(child any) { collectResourceURLs(child, next, curSchema, out) })
+}
+
+func buildPropertyProbe(resources []map[string]any, name string, prop any) map[string]any {
+	cur := map[string]any{"properties": map[string]any{name: prop}}
+	last := resources[len(resources)-1]
+	for _, key := range schemaMetaKeys {
+		if v, exists := last[key]; exists {
+			cur[key] = v
+		}
+	}
+	for i := len(resources) - 2; i >= 0; i-- {
+		outer := map[string]any{"allOf": []any{cur}}
+		for _, key := range schemaMetaKeys {
+			if v, exists := resources[i][key]; exists {
+				outer[key] = v
+			}
+		}
+		cur = outer
+	}
+	return cur
+}
+
+func pruneExternalProperties(root map[string]any, location string, compile func(any, map[string]any) error) {
+	dynamic := hasSchemaKeyword(root, "$dynamicRef", "$recursiveRef")
+	base, _ := url.Parse(location)
+	var walk func(v any, resources []map[string]any, curBase *url.URL, curSchema any)
+	walk = func(v any, resources []map[string]any, curBase *url.URL, curSchema any) {
+		m, ok := v.(map[string]any)
+		if !ok {
+			return
+		}
+		if s, has := m["$schema"]; has {
+			curSchema = s
+		}
+		draft04 := isDraft04(curSchema)
+		nextBase := curBase
+		nextResources := resources
+		if len(resources) == 0 {
+			nextBase, _ = resolveResourceBase(curBase, m, draft04)
+			nextResources = []map[string]any{m}
+		} else if schemaResourceID(m, draft04) != "" {
+			nextBase, _ = resolveResourceBase(curBase, m, draft04)
+			nextResources = append(slices.Clone(resources), m)
+		}
+		forEachSchemaChild(m, func(child any) { walk(child, nextResources, nextBase, curSchema) })
+		properties, ok := m["properties"].(map[string]any)
+		if !ok {
+			return
+		}
+		maps.DeleteFunc(properties, func(name string, prop any) bool {
+			if dynamic && hasSchemaKeyword(prop, "$dynamicAnchor", "$recursiveAnchor") {
+				return false
+			}
+			probe := buildPropertyProbe(nextResources, name, prop)
+			skip := map[string]bool{}
+			collectResourceURLs(probe, base, root["$schema"], skip)
+			extra := collectEmbeddedResources(root, base, skip)
+			var propExternal *jsonschema.LoadURLError
+			return errors.As(compile(probe, extra), &propExternal)
+		})
+	}
+	walk(root, nil, base, root["$schema"])
 }
 
 func hasSchemaKeyword(v any, names ...string) bool {
