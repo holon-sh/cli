@@ -30,7 +30,7 @@ try {
   const file = join(root, entry), exported = (await sandbox.import(file)).default;
   let handler = exported;
   if (typeof exported?.fetch !== "function") {
-    if (typeof exported?.registerTool !== "function") throw new Error("the default export is neither a createMcpHandler handler nor an McpServer");
+    if (typeof exported?.registerTool !== "function") throw new Error("make the default export an App of holon-sh/app, a createMcpHandler handler or an McpServer");
     const { createMcpHandler } = await sandbox.import(sandbox.resolve("@modelcontextprotocol/server", file));
     handler = createMcpHandler(async () => (await exported.close(), exported));
   }

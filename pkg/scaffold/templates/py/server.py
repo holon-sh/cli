@@ -1,19 +1,18 @@
 from pathlib import Path
 from typing import Annotated
 
-from holon.app import App, fn
+from holon.app import App
 from pydantic import Field
-from typing_extensions import TypedDict
+
+app = App(
+    "{{.Name}}",
+    version="0.1.0",
+    description="The {{.App}} app",
+    page=Path(__file__).parent / "dist",
+)
 
 
-class Greeting(TypedDict):
-    result: str
-
-
-@fn.read(page=True)
-def greet(name: Annotated[str, Field(description="Who to greet.")]) -> Greeting:
+@app.fn.read(page=True)
+def greet(name: Annotated[str, Field(description="Who to greet.")]) -> str:
     """Greet someone by name."""
-    return {"result": f"Hello, {name}!"}
-
-
-app = App(functions=[greet], page=Path(__file__).parent / "dist")
+    return f"Hello, {name}!"

@@ -326,15 +326,17 @@ func TestPythonClientAnnotations(t *testing.T) {
 	t.Cleanup(served.Close)
 
 	put(t, app, "main.py", `import asyncio
-from holon.app import fn
+from holon.app import App
 from holon.apps import apps
 
-@fn.read
+app = App("example.com/reader", version="1.0.0", description="Reads items.")
+
+@app.fn.read
 async def read_ok(id: str) -> str:
     """Read an item."""
     return (await apps.orders.tools.get_item(id=id))["id"]
 
-@fn.read
+@app.fn.read
 async def read_bad(id: str) -> str:
     """Try to delete an item."""
     return (await apps.orders.tools.delete_item(id=id))["id"]
@@ -369,7 +371,7 @@ func TestGoClients(t *testing.T) {
 	put(t, app, "server/server.json", `{"name":"example.com/shop","version":"1.2.0","description":"Shop"}`)
 	put(t, app, "server/server.go", `package main
 import (
-	"context"; "encoding/json"; "fmt"; "log"; "os"
+	"context"; "fmt"; "log"; "os"
 	holon "github.com/holon-sh/sdk-go"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"example.com/shop/holon/orders"; "example.com/shop/holon/petshop"
@@ -380,16 +382,16 @@ func main() {
 		mcp.AddTool(server, &mcp.Tool{Name: "sell" + os.Getenv("SECRET")}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) { return nil, nil, nil })
 		log.Fatal(holon.Serve(context.Background(), server))
 	}
-	dep := &holon.Dependency{Name: "orders", Tools: orders.Tools}
-	order, err := orders.Client{Caller: dep}.GetOrder(context.Background(), orders.GetOrderInput{Id: "1"})
-	call, _ := json.Marshal(dep.Prepare(orders.Client.GetOrder, orders.GetOrderInput{Id: "1"}))
-	fmt.Println(order.Caller != "", err, string(call), len(petshop.Tools))
+	session, err := holon.Connect(context.Background(), "orders")
+	if err != nil { log.Fatal(err) }
+	order, err := orders.Client{Caller: session}.GetOrder(context.Background(), orders.GetOrderInput{Id: "1"})
+	fmt.Println(order.Caller != "", err, len(petshop.Tools))
 }
 `)
 	for range 2 {
 		generateShop(t, app, "shop", "", orders)
 	}
-	runs(t, app, orders, `true <nil> {"app":"orders","name":"get_order","arguments":{"id":"1"}} 1`, "go", "run", "./server", "call")
+	runs(t, app, orders, "true <nil> 1", "go", "run", "./server", "call")
 	server := Path{Dir: filepath.Join(app, "server")}
 	doc := must(ResolveDocument(t.Context(), Source{Server: server}, Options{Env: []string{"SECRET=1"}}))(t)
 	if len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "sell" {

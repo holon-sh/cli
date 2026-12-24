@@ -236,7 +236,7 @@ func (p Project) nodePackageManager() string {
 
 func (p Project) templates() (map[string][]string, error) {
 	files := map[string][]string{}
-	for _, root := range []string{"templates/" + p.Language, "templates/ui", "templates/common"} {
+	for _, root := range []string{"templates/" + p.Language, "templates/ui"} {
 		err := fs.WalkDir(templates, root, func(name string, entry fs.DirEntry, err error) error {
 			if err != nil || entry.IsDir() {
 				return err
@@ -310,7 +310,7 @@ func (p Project) PythonRequirements() ([]string, []string) {
 	if v := p.releaseCLI(); v != "" {
 		cli += "==" + v
 	}
-	return []string{typegen.PythonRuntime + ">=0.0.1.dev72"}, []string{cli}
+	return []string{typegen.PythonRuntime + ">=0.0.1.dev74"}, []string{cli}
 }
 
 func appendLines(current, more []byte) []byte {
