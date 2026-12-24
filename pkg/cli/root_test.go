@@ -52,10 +52,14 @@ func TestProjectRunsForEachApp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	goMod := strings.Replace(testfiles.Read(t, "../..", "go.mod"), "module github.com/holon-sh/cli\n", "module example.com/pricing\n", 1)
+	goSum := testfiles.Read(t, "../..", "go.sum")
 	t.Chdir(root)
 	testfiles.Write(t, root, map[string]string{
 		"holon.yaml":         "apps:\n- {name: pricing, path: pricing}\n- {name: orders, path: orders}\n- {name: site, path: site}\n",
-		"pricing/go.mod":     "module example.com/pricing\nrequire github.com/holon-sh/sdk-go v0.0.1\n",
+		"pricing/go.mod":     goMod,
+		"pricing/go.sum":     goSum,
+		"pricing/pricing.go": "package pricing\n",
 		"orders/server.py":   pythonServer,
 		"orders/server.json": ordersDescriptor,
 		"site/index.html":    "<p>no runtime and no MCP server</p>",
@@ -66,7 +70,7 @@ func TestProjectRunsForEachApp(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
-	if output := run(t, false, "types", "check"); output != "pricing: run go vet ./... to type-check the Go code.\n" {
+	if output := run(t, false, "types", "check"); output != "pricing: typed contracts check passed.\n" {
 		t.Errorf("types check printed %q", output)
 	}
 	if output := run(t, false, "check"); !strings.Contains(output, "example.com/orders") || !strings.Contains(output, "provider") {

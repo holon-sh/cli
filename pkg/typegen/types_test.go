@@ -424,6 +424,104 @@ func main() {
 	})
 }
 
+func TestGoCheck(t *testing.T) {
+	t.Parallel()
+	newGoApp := func(t *testing.T, module string) string {
+		t.Helper()
+		app := t.TempDir()
+		for _, name := range []string{"go.mod", "go.sum"} {
+			put(t, app, name, strings.Replace(read(t, "../..", name), "module github.com/holon-sh/cli\n", "module "+module+"\n", 1))
+		}
+		put(t, app, "server.json", `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`)
+		put(t, app, "server.go", `package main
+import (
+	"context"
+	"log"
+	holon "github.com/holon-sh/sdk-go"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+func main() {
+	server := mcp.NewServer(&mcp.Implementation{Name: "example.com/orders", Version: "1.0.0"}, nil)
+	log.Fatal(holon.Serve(context.Background(), server))
+}
+`)
+		return app
+	}
+
+	t.Run("pure Go app", func(t *testing.T) {
+		t.Parallel()
+		app := newGoApp(t, "example.com/orders")
+		accepts(t, app)
+
+		put(t, app, "server.json", `{"name":"example.com/orders","version":"1.0.0","description":"Orders","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"peer":{}}}}}}`)
+		if _, err := check(t, app); err == nil || !strings.Contains(err.Error(), "has no generated clients; run holon types generate") {
+			t.Fatalf("missing Go clients = %v, want missing-clients error", err)
+		}
+
+		orders := ordersServer(t)
+		c := must(AppConsumer("orders", app))(t)
+		c.Sources = []Source{{Alias: "peer", Server: Endpoint(orders)}}
+		ok(t, Generate(t.Context(), []Consumer{*c}, Options{}))
+		accepts(t, app)
+
+		put(t, app, "worker/broken.go", `package worker
+import (
+	"context"
+	"example.com/orders/holon/peer"
+)
+func BadCall(ctx context.Context, c peer.Client) {
+	_, _ = c.NoSuchTool(ctx, 12345)
+}
+`)
+		if output, err := check(t, app); err == nil || !strings.Contains(output, "NoSuchTool") {
+			t.Fatalf("broken Go subpackage = %v\n%s", err, output)
+		}
+	})
+
+	t.Run("Go app with UI checks Go subpackages", func(t *testing.T) {
+		t.Parallel()
+		app := typeScriptApp(t)
+		for _, name := range []string{"go.mod", "go.sum"} {
+			put(t, app, name, strings.Replace(read(t, "../..", name), "module github.com/holon-sh/cli\n", "module example.com/orders\n", 1))
+		}
+		put(t, app, "package.json", `{"type":"module","dependencies":{"holon-ui":"^0.0.1"}}`)
+		put(t, app, "server.json", `{"name":"example.com/orders","version":"1.0.0","description":"Orders","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"peer":{}}}}}}`)
+		put(t, app, "server.go", `package main
+import (
+	"context"
+	"log"
+	holon "github.com/holon-sh/sdk-go"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+func main() {
+	server := mcp.NewServer(&mcp.Implementation{Name: "example.com/orders", Version: "1.0.0"}, nil)
+	log.Fatal(holon.Serve(context.Background(), server))
+}
+`)
+		put(t, app, "ui/page.ts", `import { connect } from "#holon-ui";
+export const run = () => connect();
+`)
+		orders := ordersServer(t)
+		c := must(AppConsumer("orders", app))(t)
+		c.Sources = []Source{{Alias: "peer", Server: Endpoint(orders)}}
+		ok(t, Generate(t.Context(), []Consumer{*c}, Options{}))
+		accepts(t, app)
+
+		put(t, app, "worker/broken.go", `package worker
+import (
+	"context"
+	"example.com/orders/holon/peer"
+)
+func BadCall(ctx context.Context, c peer.Client) {
+	_, _ = c.NoSuchTool(ctx, 12345)
+}
+`)
+		if output, err := check(t, app); err == nil || !strings.Contains(output, "NoSuchTool") {
+			t.Fatalf("Go+UI broken Go subpackage = %v\n%s", err, output)
+		}
+	})
+}
+
 func TestTypeScriptSignaturesFollowDependencies(t *testing.T) {
 	t.Parallel()
 	app, orders := typeScriptApp(t), t.TempDir()

@@ -698,6 +698,17 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 	var languages []string
 	for _, target := range c.Targets {
 		language := string(slots[target].language)
+		if target == TargetGo {
+			if files, err := readSlot(dir, target); err != nil {
+				if hasRequires || !errors.Is(err, os.ErrNotExist) {
+					return fmt.Errorf("%s has no generated clients; run holon types generate", slotDirectory(dir, target))
+				}
+			} else if hasRequires && len(files) == 0 {
+				return fmt.Errorf("%s has no generated clients; run holon types generate", slotDirectory(dir, target))
+			}
+			languages = append(languages, language)
+			continue
+		}
 		if _, ok := typeLanguages[language]; !ok {
 			continue
 		}
@@ -725,12 +736,21 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 		languages = append(languages, language)
 	}
 	if len(languages) == 0 {
-		fmt.Fprintf(o.Stdout, "%s: run go vet ./... to type-check the Go code.\n", filepath.Base(dir))
 		return nil
 	}
 	hasConfig := findUp(dir, "tsconfig.json") != ""
 	slices.Sort(languages)
 	for _, language := range slices.Compact(languages) {
+		if language == "go" {
+			program, err := exec.LookPath("go")
+			if err != nil {
+				return fmt.Errorf("install go to check %s: %w", filepath.Base(dir), err)
+			}
+			if err := commandenv.RunStreaming(ctx, dir, program, []string{"vet", "./..."}, commandenv.Environ(o.Env), o.Stdout, o.Stderr); err != nil {
+				return fmt.Errorf("%s does not type-check against its typed contracts: %w", filepath.Base(dir), err)
+			}
+			continue
+		}
 		if language == "typescript" && !hasConfig {
 			return fmt.Errorf("%s: no tsconfig.json here or in a parent directory; checking a project needs one", dir)
 		}
