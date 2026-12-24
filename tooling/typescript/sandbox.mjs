@@ -329,7 +329,11 @@ const inNodeModules = path => path.split(sep).includes("node_modules");
 const realpath = path => realpathSync.native(path);
 const readable = path => !process.permission || process.permission.has("fs.read", path);
 const hasFile = path => { try { return readable(path) && existsSync(path); } catch { return false; } };
-const manifestOf = d => JSON.parse(readFileSync(join(d, "package.json"), "utf8"));
+const manifests = new Map();
+const manifestOf = d => {
+  if (!manifests.has(d)) manifests.set(d, JSON.parse(readFileSync(join(d, "package.json"), "utf8")));
+  return manifests.get(d);
+};
 const fail = message => { throw new Error(message); };
 const packageScope = file => [...ancestors(file)].find(d => hasFile(join(d, "package.json")));
 
