@@ -249,7 +249,8 @@ export function checkClientImports(root, files, targets) {
   };
   const matchPath = targetPath => targets.find(({ dir }) => inside(targetPath, dir))?.target;
   const checkSpecifiers = (file, specifiers, withTypes) => {
-    for (const { specifier, conditions } of specifiers) {
+    for (const { specifier, conditions, runtimeOnly } of specifiers) {
+      if (withTypes && runtimeOnly) continue;
       if (/^(\.{1,2}(\/|$)|\/)/.test(specifier) || specifier.startsWith("file:")) {
         const matched = matchPath(specifier.startsWith("file:") ? toPath(specifier) : resolve(dirname(file), specifier));
         if (matched) return matched;
@@ -391,7 +392,7 @@ function collectSpecifiers(file, text, includeTypes = false, staticMode = "impor
       const specifier = ts.isStringLiteralLike(arg) ? arg.text : ts.isIdentifier(arg) ? consts[arg.text] : undefined;
       if (specifier) {
         if (node.expression.kind === ts.SyntaxKind.ImportKeyword) found.push({ specifier, conditions: ["import", "node"] });
-        else if (ts.isIdentifier(node.expression) && requireFns.has(node.expression.text)) found.push({ specifier, conditions: ["require", "node"] });
+        else if (ts.isIdentifier(node.expression) && requireFns.has(node.expression.text)) found.push({ specifier, conditions: ["require", "node"], runtimeOnly: node.expression.text !== "require" });
       }
     }
     ts.forEachChild(node, child => visit(child, consts));

@@ -144,6 +144,7 @@ test("client-imports detects generated client references in JavaScript and ignor
         "#req-split": { types: "./local.d.mts", require: "./generated/holon-sh/index.cjs", import: "./helper.mjs" },
         "#mode-import-ok": { import: { types: "./local.d.mts", default: "./helper.mjs" }, require: "./generated/holon-sh/index.cjs" },
         "#mode-require-ok": { require: { types: "./local.d.mts", default: "./helper.cjs" }, import: "./generated/holon-sh/index.mjs" },
+        "#runtime-helper": { types: "./generated/holon-sh/helper.d.cts", require: "./helper.cjs" },
       },
     }),
     "tsconfig.json": JSON.stringify({
@@ -180,6 +181,7 @@ test("client-imports detects generated client references in JavaScript and ignor
     "cts-preserve-req.cts": 'import helper = require("#req-split");\nexport const x = helper.apps;\n',
     "rebased-req.mjs": 'import { createRequire } from "node:module";\nconst load = createRequire(new URL("./packages/worker/package.json", import.meta.url));\nexport const x = load("#helper");\n',
     "self-url-req.mjs": 'import { createRequire } from "node:module";\nimport { fileURLToPath } from "node:url";\nconst load = createRequire(fileURLToPath(import.meta.url));\nexport const x = load("./generated/holon-sh/index.cjs");\n',
+    "mts-runtime-req.mts": 'import { createRequire } from "node:module";\nimport { fileURLToPath } from "node:url";\nconst load = createRequire(fileURLToPath(import.meta.url));\nexport const x = load("#runtime-helper");\n',
     "es5-dyn.mts": 'const name = "#typed-split";\nexport const load = () => import(name);\n',
     "path-existing.ts": 'import { existing } from "@app/existing";\nexport const x = existing;\n',
     "path-fallback.ts": 'import { apps } from "@app/index.mjs";\nexport const x = apps;\n',
@@ -212,6 +214,7 @@ test("client-imports detects generated client references in JavaScript and ignor
   assert.deepEqual(check("mts-req-erased.mts"), {});
   assert.deepEqual(check("rebased-req.mjs"), {});
   assert.deepEqual(check("self-url-req.mjs"), { target: "ts" });
+  assert.deepEqual(check("mts-runtime-req.mts"), {});
   assert.deepEqual(check("cts-mode-import.cts"), {});
   assert.deepEqual(check("mts-mode-require.mts"), {});
   assert.deepEqual(check("path-existing.ts"), {});
