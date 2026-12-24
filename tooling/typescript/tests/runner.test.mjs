@@ -183,6 +183,8 @@ test("client-imports detects generated client references in JavaScript and ignor
     "self-url-req.mjs": 'import { createRequire } from "node:module";\nimport { fileURLToPath } from "node:url";\nconst load = createRequire(fileURLToPath(import.meta.url));\nexport const x = load("./generated/holon-sh/index.cjs");\n',
     "mts-runtime-req.mts": 'import { createRequire } from "node:module";\nimport { fileURLToPath } from "node:url";\nconst load = createRequire(fileURLToPath(import.meta.url));\nexport const x = load("#runtime-helper");\n',
     "cts-runtime-req.cts": 'import { createRequire } from "node:module";\nconst load = createRequire(__filename);\nexport const x = load("./generated/holon-sh/index.cjs");\n',
+    "cts-shadowed-req.cts": 'import { createRequire } from "node:module";\nconst load = createRequire(__filename);\nexport const meta = load("./package.json");\nexport function startWorker() {\n  const load = createRequire("./packages/worker/package.json");\n  return load("#holon-sh");\n}\n',
+    "cts-bare-req.cts": 'import { createRequire } from "node:module";\nconst load = createRequire(__filename);\nexport const log = load("@app/logger");\n',
     "es5-dyn.mts": 'const name = "#typed-split";\nexport const load = () => import(name);\n',
     "path-existing.ts": 'import { existing } from "@app/existing";\nexport const x = existing;\n',
     "path-fallback.ts": 'import { apps } from "@app/index.mjs";\nexport const x = apps;\n',
@@ -217,6 +219,8 @@ test("client-imports detects generated client references in JavaScript and ignor
   assert.deepEqual(check("self-url-req.mjs"), { target: "ts" });
   assert.deepEqual(check("mts-runtime-req.mts"), {});
   assert.deepEqual(check("cts-runtime-req.cts"), { target: "ts" });
+  assert.deepEqual(check("cts-shadowed-req.cts"), {});
+  assert.deepEqual(check("cts-bare-req.cts"), {});
   assert.deepEqual(check("cts-mode-import.cts"), {});
   assert.deepEqual(check("mts-mode-require.mts"), {});
   assert.deepEqual(check("path-existing.ts"), {});

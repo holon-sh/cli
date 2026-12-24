@@ -276,6 +276,7 @@ export function checkClientImports(root, files, targets) {
         }
         continue;
       }
+      if (runtimeOnly) continue;
       const mappedPaths = paths(specifier);
       if (!mappedPaths.some(candidate)) {
         for (const mapped of mappedPaths) {
@@ -339,8 +340,19 @@ const isSelfRequireArg = (arg, fileURLToPaths) => Boolean(arg && (
 ));
 
 function collectSpecifiers(file, text, includeTypes = false, staticMode = "import") {
-  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false);
-  const top = Object.create(null), found = [], createRequires = new Set(), fileURLToPaths = new Set(), requireFns = new Set(["require"]);
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+  const top = Object.create(null), topLoaders = Object.assign(Object.create(null), { require: "require" });
+  const found = [], createRequires = new Set(), fileURLToPaths = new Set();
+  const isSelfLoader = init => Boolean(init && ts.isCallExpression(init)
+    && ts.isIdentifier(init.expression) && createRequires.has(init.expression.text)
+    && isSelfRequireArg(init.arguments[0], fileURLToPaths));
+  const bindNames = (name, fn) => {
+    if (!name) return;
+    if (ts.isIdentifier(name)) fn(name.text);
+    else if (ts.isObjectBindingPattern(name) || ts.isArrayBindingPattern(name)) {
+      for (const el of name.elements) if (ts.isBindingElement(el)) bindNames(el.name, fn);
+    }
+  };
   for (const stmt of source.statements) {
     if (ts.isImportDeclaration(stmt) && ts.isStringLiteralLike(stmt.moduleSpecifier)) {
       const mod = stmt.moduleSpecifier.text, named = stmt.importClause?.namedBindings;
@@ -355,20 +367,33 @@ function collectSpecifiers(file, text, includeTypes = false, staticMode = "impor
     if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & ts.NodeFlags.Const)) {
       for (const d of stmt.declarationList.declarations) {
         if (ts.isIdentifier(d.name) && d.initializer && ts.isStringLiteralLike(d.initializer)) top[d.name.text] = d.initializer.text;
-        if (ts.isIdentifier(d.name) && d.initializer && ts.isCallExpression(d.initializer)
-          && ts.isIdentifier(d.initializer.expression) && createRequires.has(d.initializer.expression.text)
-          && isSelfRequireArg(d.initializer.arguments[0], fileURLToPaths)) {
-          requireFns.add(d.name.text);
-        }
+        if (ts.isIdentifier(d.name) && isSelfLoader(d.initializer)) topLoaders[d.name.text] = "createRequire";
       }
     }
   }
   const typeOnlyBindings = bindings => bindings && "elements" in bindings && bindings.elements.length > 0 && bindings.elements.every(e => e.isTypeOnly);
-  const visit = (node, consts) => {
-    if (ts.isBlock(node) || ts.isFunctionLike(node)) consts = Object.create(consts);
-    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer && ts.isStringLiteralLike(node.initializer)
-      && (ts.getCombinedNodeFlags(node) & ts.NodeFlags.Const)) {
-      consts[node.name.text] = node.initializer.text;
+  const visit = (node, consts, loaders) => {
+    if (ts.isBlock(node) || ts.isFunctionLike(node) || ts.isCatchClause(node) || ts.isForStatement(node) || ts.isForInStatement(node) || ts.isForOfStatement(node)) {
+      consts = Object.create(consts);
+      loaders = Object.create(loaders);
+    }
+    if (ts.isFunctionLike(node)) {
+      if (node.name && ts.isIdentifier(node.name)) { consts[node.name.text] = undefined; loaders[node.name.text] = false; }
+      for (const p of node.parameters) bindNames(p.name, n => { consts[n] = undefined; loaders[n] = false; });
+    }
+    if (ts.isCatchClause(node) && node.variableDeclaration) bindNames(node.variableDeclaration.name, n => { consts[n] = undefined; loaders[n] = false; });
+    if (ts.isVariableDeclaration(node)) {
+      const isConst = Boolean(ts.getCombinedNodeFlags(node) & ts.NodeFlags.Const);
+      bindNames(node.name, n => { consts[n] = undefined; loaders[n] = false; });
+      if (ts.isIdentifier(node.name) && node.initializer && ts.isStringLiteralLike(node.initializer) && isConst) {
+        consts[node.name.text] = node.initializer.text;
+      }
+      if (ts.isIdentifier(node.name) && isConst && isSelfLoader(node.initializer)) {
+        loaders[node.name.text] = "createRequire";
+      }
+    } else if ((ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node)) && node.name) {
+      consts[node.name.text] = undefined;
+      loaders[node.name.text] = false;
     }
     if (ts.isImportDeclaration(node) && ts.isStringLiteralLike(node.moduleSpecifier)) {
       const clause = node.importClause;
@@ -392,12 +417,14 @@ function collectSpecifiers(file, text, includeTypes = false, staticMode = "impor
       const specifier = ts.isStringLiteralLike(arg) ? arg.text : ts.isIdentifier(arg) ? consts[arg.text] : undefined;
       if (specifier) {
         if (node.expression.kind === ts.SyntaxKind.ImportKeyword) found.push({ specifier, conditions: ["import", "node"] });
-        else if (ts.isIdentifier(node.expression) && requireFns.has(node.expression.text)) found.push({ specifier, conditions: ["require", "node"], runtimeOnly: node.expression.text !== "require" });
+        else if (ts.isIdentifier(node.expression) && loaders[node.expression.text]) {
+          found.push({ specifier, conditions: ["require", "node"], runtimeOnly: loaders[node.expression.text] !== "require" });
+        }
       }
     }
-    ts.forEachChild(node, child => visit(child, consts));
+    ts.forEachChild(node, child => visit(child, consts, loaders));
   };
-  visit(source, top);
+  visit(source, top, topLoaders);
   return found;
 }
 
