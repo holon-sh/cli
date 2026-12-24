@@ -373,13 +373,20 @@ function collectSpecifiers(file, text, includeTypes = false, staticMode = "impor
   }
   const typeOnlyBindings = bindings => bindings && "elements" in bindings && bindings.elements.length > 0 && bindings.elements.every(e => e.isTypeOnly);
   const visit = (node, consts, loaders) => {
-    if (ts.isBlock(node) || ts.isFunctionLike(node) || ts.isCatchClause(node) || ts.isForStatement(node) || ts.isForInStatement(node) || ts.isForOfStatement(node)) {
+    if (ts.isBlock(node) || ts.isCaseBlock(node) || ts.isFunctionLike(node) || ts.isCatchClause(node) || ts.isForStatement(node) || ts.isForInStatement(node) || ts.isForOfStatement(node) || ts.isClassExpression(node)) {
       consts = Object.create(consts);
       loaders = Object.create(loaders);
     }
     if (ts.isFunctionLike(node)) {
-      if (node.name && ts.isIdentifier(node.name)) { consts[node.name.text] = undefined; loaders[node.name.text] = false; }
+      if ((ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node)) && node.name) {
+        consts[node.name.text] = undefined;
+        loaders[node.name.text] = false;
+      }
       for (const p of node.parameters) bindNames(p.name, n => { consts[n] = undefined; loaders[n] = false; });
+    }
+    if (ts.isClassExpression(node) && node.name) {
+      consts[node.name.text] = undefined;
+      loaders[node.name.text] = false;
     }
     if (ts.isCatchClause(node) && node.variableDeclaration) bindNames(node.variableDeclaration.name, n => { consts[n] = undefined; loaders[n] = false; });
     if (ts.isVariableDeclaration(node)) {
