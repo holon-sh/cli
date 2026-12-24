@@ -205,7 +205,7 @@ func TestChanges(t *testing.T) {
 	get := func(in, out string) Tool {
 		return Tool{Name: "get", Input: json.RawMessage(in), Output: json.RawMessage(out)}
 	}
-	list := Tool{Name: "list", Input: json.RawMessage(order)}
+	list, told := Tool{Name: "list", Input: json.RawMessage(order)}, Tool{Name: "list", Input: json.RawMessage(order), Returns: "text"}
 	typed, added := Tool{Name: "list", Input: list.Input, Output: list.Input}, Tool{Name: "new", Input: list.Input, Output: list.Input}
 	tools := []Tool{get(order, order), list}
 	expected := contract(tools, order, order, order)
@@ -221,6 +221,7 @@ func TestChanges(t *testing.T) {
 		{"a value named like an annotation", expected, contract([]Tool{get(order, untitled), list}, order, order, order), 1},
 		{"a custom keyword's schema named like an annotation", contract(nil, `{"x":{"title":{}}}`, order, order), contract(nil, `{"x":{"title":{"type":"string"}}}`, order, order), 1},
 		{"an output more", expected, contract([]Tool{get(order, order), typed}, order, order, order), 1},
+		{"another kind of output", expected, contract([]Tool{get(order, order), told}, order, order, order), 1},
 		{"a resource's contents", expected, contract(tools, named, order, order), 1},
 		{"an event's arguments", expected, contract(tools, order, named, order), 1},
 		{"an event's data", expected, contract(tools, order, order, named), 1},

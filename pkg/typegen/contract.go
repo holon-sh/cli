@@ -59,6 +59,7 @@ type Tool struct {
 	Input       json.RawMessage `json:"inputSchema"`
 	Output      json.RawMessage `json:"outputSchema,omitempty"`
 	Annotations json.RawMessage `json:"annotations,omitempty"`
+	Returns     string          `json:"returns,omitempty"`
 }
 
 func byName(a, b Tool) int { return cmp.Compare(a.Name, b.Name) }
@@ -199,7 +200,12 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 		}
 		for _, data := range listed {
 			var page struct {
-				Tools     []Tool
+				Tools []struct {
+					Tool
+					Meta struct {
+						Function struct{ Output string } `json:"sh.holon/fn"`
+					} `json:"_meta"`
+				}
 				Resources []struct {
 					URI  string
 					Meta map[string]json.RawMessage `json:"_meta"`
@@ -209,7 +215,13 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 			if err := json.Unmarshal(data, &page); err != nil {
 				return nil, fmt.Errorf("%s: %w", method, err)
 			}
-			contract.Tools, contract.Events = append(contract.Tools, page.Tools...), append(contract.Events, page.Events...)
+			for _, t := range page.Tools {
+				if t.Returns = t.Meta.Function.Output; t.Returns == "object" {
+					t.Returns = ""
+				}
+				contract.Tools = append(contract.Tools, t.Tool)
+			}
+			contract.Events = append(contract.Events, page.Events...)
 			for _, r := range page.Resources {
 				contract.Resources = append(contract.Resources, Resource{URI: r.URI, Output: json.RawMessage(cmp.Or(string(r.Meta["sh.holon/outputSchema"]), "{}"))})
 			}
@@ -311,7 +323,7 @@ func Changes(expected, published *Metadata) []string {
 				change = " removed"
 			case normalized(was.Input) != normalized(lists[i][now].Input):
 				change = " " + kind.input + " changed"
-			case normalized(was.Output) != normalized(lists[i][now].Output):
+			case was.Returns != lists[i][now].Returns, normalized(was.Output) != normalized(lists[i][now].Output):
 				change = " " + kind.output + " changed"
 			default:
 				continue

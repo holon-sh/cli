@@ -70,6 +70,19 @@ func ordersServer(t *testing.T) string {
 	server.AddTool(&mcp.Tool{Name: "get_order", InputSchema: id, OutputSchema: caller, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}, func(_ context.Context, r *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return &mcp.CallToolResult{StructuredContent: map[string]string{"caller": r.ClientInfo().Name + "@" + r.ClientInfo().Version, "added": "later"}}, nil
 	})
+	for name, returned := range map[string]struct {
+		output string
+		schema any
+		result mcp.CallToolResult
+	}{
+		"count": {"text", nil, mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "2 orders"}}}},
+		"sync":  {"void", nil, mcp.CallToolResult{Content: []mcp.Content{}}},
+		"ids":   {"value", json.RawMessage(`{"type":"object","properties":{"result":{"type":"array","items":{"type":"string"}}},"required":["result"]}`), mcp.CallToolResult{StructuredContent: map[string][]string{"result": {"1"}}}},
+	} {
+		server.AddTool(&mcp.Tool{Name: name, InputSchema: json.RawMessage(`{"type":"object"}`), OutputSchema: returned.schema, Meta: mcp.Meta{"sh.holon/fn": map[string]string{"output": returned.output}}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &returned.result, nil
+		})
+	}
 	server.AddResource(&mcp.Resource{URI: "orders://summary", Name: "summary", Meta: mcp.Meta{"sh.holon/outputSchema": caller}}, func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: "orders://summary", MIMEType: "application/json", Text: `{"caller":"anyone","payment":{"added":"later"}}`}}}, nil
 	})
@@ -165,14 +178,19 @@ const clients: Apps["orders"][] = [bound.orders, apps.orders.asApp(), apps.order
 const callers = await Promise.all(clients.map(async client => (await client.tools.get_order(input)).caller));
 if (read.payment && "reason" in read.payment) console.log(read.payment.reason.trim());
 console.log(caller, JSON.stringify(read), ...callers, called.app, typeof paid);
+const count: string = await apps.orders.tools.count();
+const ids: Outputs["orders"]["ids"] = await apps.orders.tools.ids();
+console.log(count, ids.map(id => id.length), await apps.orders.tools.sync());
 await apps.orders.close();
 `)
 	put(t, app, "page.ts", `import { connect, createApps } from "#holon-ui";
 Object.assign(globalThis, { location: { origin: process.env.ORDERS_MCP_URL } });
 const page = await connect();
 const { caller } = await page.tools.get_order({ id: "1" });
-const bound = createApps({ shop: { endpoint: process.env.ORDERS_MCP_URL!, scoped: true } });
-console.log(caller, (await bound.shop.tools.get_order({ id: "1" })).caller);
+const endpoint = process.env.ORDERS_MCP_URL!;
+const bound = createApps({ shop: { endpoint, scoped: true }, orders: { endpoint, scoped: true } });
+const count: string = await bound.orders.tools.count();
+console.log(caller, (await bound.shop.tools.get_order({ id: "1" })).caller, count);
 await page.close();
 `)
 	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{}); err != nil || IsFile(filepath.Join(app, "generated/holon-sh/index.mjs")) {
@@ -216,10 +234,11 @@ await page.close();
 	ok(t, os.RemoveAll(filepath.Join(app, "hooks")))
 	ok(t, os.RemoveAll(filepath.Join(app, "lib")))
 	put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","types":["node"],"allowImportingTsExtensions":true}}`)
-	runs(t, app, orders, `example.com/shop@1.2.0 {"caller":"anyone","payment":{"added":"later"}}`+strings.Repeat(" example.com/shop@1.2.0", 3)+" shop function", "node", "main.ts")
-	runs(t, app, orders, "example.com/shop@1.2.0 example.com/shop@1.2.0", "node", "page.ts")
+	runs(t, app, orders, `example.com/shop@1.2.0 {"caller":"anyone","payment":{"added":"later"}}`+strings.Repeat(" example.com/shop@1.2.0", 3)+" shop function\n2 orders [ 1 ] undefined", "node", "main.ts")
+	runs(t, app, orders, "example.com/shop@1.2.0 example.com/shop@1.2.0 2 orders", "node", "page.ts")
 	rejectsEachLine(t, app, "wrong.ts", "import { apps, createApps, type Inputs, type Resources } from \"#holon-sh\";\nimport { connect, createApps as bind } from \"#holon-ui\";\nconst page = await connect();\n",
 		`apps.orders.tools.get_order({ order: "1" });`, `(await apps.orders.tools.get_order({ id: "1" })).total;`,
+		`(await apps.orders.tools.count()).content;`, `(await apps.orders.tools.ids()).result;`,
 		`apps.orders.resources["orders://other"];`, `(await apps.orders.resources["orders://summary"].read()).total;`,
 		`apps.orders.ext.events.subscribe("order.paid", { order: "1" });`, `(await apps["pet-shop"].tools.getPet({ id: "1" })).nmae;`,
 		`apps["pet-shop"].resources["orders://summary"];`, `apps.shop.tools.get_order({ id: "1" });`,
