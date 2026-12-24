@@ -141,6 +141,9 @@ test("client-imports detects generated client references in JavaScript and ignor
         "#cjs-ok": { import: "./generated/holon-sh/index.mjs", require: "./helper.cjs" },
         "#typed-split": { types: "./local.d.mts", import: "./generated/holon-sh/index.mjs" },
         "#cts-split": { types: "./local.d.mts", require: "./helper.cjs", import: "./generated/holon-sh/index.mjs" },
+        "#req-split": { types: "./local.d.mts", require: "./generated/holon-sh/index.cjs", import: "./helper.mjs" },
+        "#mode-import-ok": { import: { types: "./local.d.mts", default: "./helper.mjs" }, require: "./generated/holon-sh/index.cjs" },
+        "#mode-require-ok": { require: { types: "./local.d.mts", default: "./helper.cjs" }, import: "./generated/holon-sh/index.mjs" },
       },
     }),
     "tsconfig.json": JSON.stringify({
@@ -169,6 +172,13 @@ test("client-imports detects generated client references in JavaScript and ignor
     "decl.d.mts": 'import { apps } from "#typed-split";\nexport type X = typeof apps;\n',
     "cts-static.cts": 'import { apps } from "#cts-split";\nexport const x = apps;\n',
     "cts-dynamic.cts": 'export const load = () => import("#cts-split");\n',
+    "mts-req-live.mts": 'import helper = require("#req-split");\nexport const x = helper.apps;\n',
+    "mts-req-erased.mts": 'import helper = require("#req-split");\nexport type X = typeof helper;\n',
+    "cts-mode-import.cts": 'import type { apps } from "#mode-import-ok" with { "resolution-mode": "import" };\nexport type X = typeof apps;\n',
+    "mts-mode-require.mts": 'import type { apps } from "#mode-require-ok" with { "resolution-mode": "require" };\nexport type X = typeof apps;\n',
+    "cts-preserve-import.cts": 'import { apps } from "#req-split";\nexport const x = apps;\n',
+    "cts-preserve-req.cts": 'import helper = require("#req-split");\nexport const x = helper.apps;\n',
+    "es5-dyn.mts": 'const name = "#typed-split";\nexport const load = () => import(name);\n',
     "path-existing.ts": 'import { existing } from "@app/existing";\nexport const x = existing;\n',
     "path-fallback.ts": 'import { apps } from "@app/index.mjs";\nexport const x = apps;\n',
     "packages/worker/package.json": '{"type":"module","imports":{"#holon-sh":"./generated/holon-sh/index.mjs"}}',
@@ -196,10 +206,18 @@ test("client-imports detects generated client references in JavaScript and ignor
   assert.deepEqual(check("decl.d.mts"), {});
   assert.deepEqual(check("cts-static.cts"), {});
   assert.deepEqual(check("cts-dynamic.cts"), { target: "ts" });
+  assert.deepEqual(check("mts-req-live.mts"), { target: "ts" });
+  assert.deepEqual(check("mts-req-erased.mts"), {});
+  assert.deepEqual(check("cts-mode-import.cts"), {});
+  assert.deepEqual(check("mts-mode-require.mts"), {});
   assert.deepEqual(check("path-existing.ts"), {});
   assert.deepEqual(check("path-fallback.ts"), { target: "ts" });
   assert.deepEqual(check("packages/worker/index.js"), {});
-  writeFileSync(join(app, "tsconfig.json"), JSON.stringify({ compilerOptions: { module: "NodeNext", moduleResolution: "NodeNext", verbatimModuleSyntax: true, noEmit: true } }));
+  writeFileSync(join(app, "tsconfig.json"), JSON.stringify({ compilerOptions: { module: "NodeNext", moduleResolution: "NodeNext", target: "ES5", verbatimModuleSyntax: true, noEmit: true } }));
   assert.deepEqual(check("erased.mts"), { target: "ts" });
   assert.deepEqual(check("decl.d.mts"), {});
+  assert.deepEqual(check("es5-dyn.mts"), { target: "ts" });
+  writeFileSync(join(app, "tsconfig.json"), JSON.stringify({ compilerOptions: { module: "Preserve", noEmit: true } }));
+  assert.deepEqual(check("cts-preserve-import.cts"), {});
+  assert.deepEqual(check("cts-preserve-req.cts"), { target: "ts" });
 });

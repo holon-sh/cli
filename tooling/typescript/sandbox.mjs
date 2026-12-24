@@ -212,17 +212,28 @@ export function checkImports(root, entry) {
 }
 
 const nodeModuleKinds = new Set([ts.ModuleKind.Node16, ts.ModuleKind.Node18, ts.ModuleKind.Node20, ts.ModuleKind.NodeNext]);
+const nodeResolutionKinds = new Set([ts.ModuleResolutionKind.Node16, ts.ModuleResolutionKind.NodeNext]);
 
 function moduleMode(file, options) {
-  if (/\.cts$/i.test(file)) return { staticMode: "require", emitModule: ts.ModuleKind.NodeNext };
-  if (/\.mts$/i.test(file)) return { staticMode: "import", emitModule: ts.ModuleKind.ESNext };
-  if (options.module === ts.ModuleKind.CommonJS) return { staticMode: "require", emitModule: ts.ModuleKind.CommonJS };
-  if (!options.module || nodeModuleKinds.has(options.module)) {
-    return formatOf(file) === "module"
-      ? { staticMode: "import", emitModule: ts.ModuleKind.ESNext }
-      : { staticMode: "require", emitModule: ts.ModuleKind.NodeNext };
+  const cjsExt = /\.cts$/i.test(file), esmExt = /\.mts$/i.test(file);
+  const isNodeModule = !options.module || nodeModuleKinds.has(options.module);
+  const isNodeRes = nodeResolutionKinds.has(options.moduleResolution) || (!options.moduleResolution && isNodeModule);
+  let staticMode = "import";
+  if (cjsExt && isNodeRes) staticMode = "require";
+  else if (!esmExt && (options.module === ts.ModuleKind.CommonJS || (isNodeRes && formatOf(file) === "commonjs"))) staticMode = "require";
+  if (options.module === ts.ModuleKind.Preserve) return { staticMode, emitModule: ts.ModuleKind.Preserve, transpileName: file };
+  if (cjsExt) return { staticMode, emitModule: ts.ModuleKind.NodeNext, transpileName: file };
+  if (esmExt) return { staticMode, emitModule: options.module === ts.ModuleKind.CommonJS ? ts.ModuleKind.CommonJS : ts.ModuleKind.NodeNext, transpileName: file };
+  if (options.module === ts.ModuleKind.CommonJS) return { staticMode, emitModule: ts.ModuleKind.CommonJS, transpileName: file };
+  if (isNodeModule) {
+    if (formatOf(file) === "module") {
+      return /\.ts$/i.test(file)
+        ? { staticMode, emitModule: ts.ModuleKind.NodeNext, transpileName: file.replace(/\.ts$/i, ".mts") }
+        : { staticMode, emitModule: ts.ModuleKind.ESNext, transpileName: file };
+    }
+    return { staticMode, emitModule: ts.ModuleKind.NodeNext, transpileName: file };
   }
-  return { staticMode: "import", emitModule: options.module };
+  return { staticMode, emitModule: options.module, transpileName: file };
 }
 
 export function checkClientImports(root, files, targets) {
@@ -282,16 +293,16 @@ export function checkClientImports(root, files, targets) {
       if (matched) return { target: matched };
       continue;
     }
-    const { staticMode, emitModule } = moduleMode(file, options);
+    const { staticMode, emitModule, transpileName } = moduleMode(file, options);
     const typeMatch = checkSpecifiers(file, collectSpecifiers(file, text, true, staticMode), true);
     if (typeMatch) return { target: typeMatch };
     if (isDecl) continue;
     const { outputText } = ts.transpileModule(text, {
-      fileName: file,
+      fileName: transpileName,
       compilerOptions: {
         ...options,
         module: emitModule,
-        target: options.target ?? ts.ScriptTarget.ES2023,
+        target: ts.ScriptTarget.ESNext,
         jsx: options.jsx ?? ts.JsxEmit.ReactJSX,
         noEmit: false,
         declaration: false,
@@ -307,13 +318,31 @@ export function checkClientImports(root, files, targets) {
   return {};
 }
 
+function resolutionMode(attrs, fallback) {
+  const el = attrs?.elements?.find(e => e.name.text === "resolution-mode");
+  return el && ts.isStringLiteralLike(el.value) && (el.value.text === "import" || el.value.text === "require") ? el.value.text : fallback;
+}
+
 function collectSpecifiers(file, text, includeTypes = false, staticMode = "import") {
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false);
-  const top = Object.create(null), found = [];
+  const top = Object.create(null), found = [], createRequires = new Set(), requireFns = new Set(["require"]);
   for (const stmt of source.statements) {
+    if (ts.isImportDeclaration(stmt) && ts.isStringLiteralLike(stmt.moduleSpecifier)
+      && (stmt.moduleSpecifier.text === "module" || stmt.moduleSpecifier.text === "node:module")) {
+      const named = stmt.importClause?.namedBindings;
+      if (named && ts.isNamedImports(named)) {
+        for (const spec of named.elements) {
+          if ((spec.propertyName ?? spec.name).text === "createRequire") createRequires.add(spec.name.text);
+        }
+      }
+    }
     if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & ts.NodeFlags.Const)) {
       for (const d of stmt.declarationList.declarations) {
         if (ts.isIdentifier(d.name) && d.initializer && ts.isStringLiteralLike(d.initializer)) top[d.name.text] = d.initializer.text;
+        if (ts.isIdentifier(d.name) && d.initializer && ts.isCallExpression(d.initializer)
+          && ts.isIdentifier(d.initializer.expression) && createRequires.has(d.initializer.expression.text)) {
+          requireFns.add(d.name.text);
+        }
       }
     }
   }
@@ -327,20 +356,26 @@ function collectSpecifiers(file, text, includeTypes = false, staticMode = "impor
     if (ts.isImportDeclaration(node) && ts.isStringLiteralLike(node.moduleSpecifier)) {
       const clause = node.importClause;
       const typeOnly = Boolean(clause && (clause.isTypeOnly || (!clause.name && typeOnlyBindings(clause.namedBindings))));
-      if (includeTypes || !typeOnly) found.push({ specifier: node.moduleSpecifier.text, conditions: [staticMode, "node"] });
+      if (includeTypes || !typeOnly) {
+        const mode = typeOnly ? resolutionMode(node.attributes, staticMode) : staticMode;
+        found.push({ specifier: node.moduleSpecifier.text, conditions: [mode, "node"] });
+      }
     } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier)) {
       const typeOnly = Boolean(node.isTypeOnly || typeOnlyBindings(node.exportClause));
-      if (includeTypes || !typeOnly) found.push({ specifier: node.moduleSpecifier.text, conditions: [staticMode, "node"] });
+      if (includeTypes || !typeOnly) {
+        const mode = typeOnly ? resolutionMode(node.attributes, staticMode) : staticMode;
+        found.push({ specifier: node.moduleSpecifier.text, conditions: [mode, "node"] });
+      }
     } else if (includeTypes && ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference) && ts.isStringLiteralLike(node.moduleReference.expression)) {
       found.push({ specifier: node.moduleReference.expression.text, conditions: ["require", "node"] });
     } else if (includeTypes && ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) && ts.isStringLiteralLike(node.argument.literal)) {
-      found.push({ specifier: node.argument.literal.text, conditions: [staticMode, "types", "node"] });
+      found.push({ specifier: node.argument.literal.text, conditions: [resolutionMode(node.attributes, staticMode), "types", "node"] });
     } else if (ts.isCallExpression(node) && node.arguments.length >= 1) {
       const arg = node.arguments[0];
       const specifier = ts.isStringLiteralLike(arg) ? arg.text : ts.isIdentifier(arg) ? consts[arg.text] : undefined;
       if (specifier) {
         if (node.expression.kind === ts.SyntaxKind.ImportKeyword) found.push({ specifier, conditions: ["import", "node"] });
-        else if (ts.isIdentifier(node.expression) && node.expression.text === "require") found.push({ specifier, conditions: ["require", "node"] });
+        else if (ts.isIdentifier(node.expression) && requireFns.has(node.expression.text)) found.push({ specifier, conditions: ["require", "node"] });
       }
     }
     ts.forEachChild(node, child => visit(child, consts));
