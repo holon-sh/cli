@@ -280,21 +280,26 @@ func makesServer(root, entry string) (bool, error) {
 	}
 	project, here := os.DirFS(root), path.Dir(entry)
 	for _, imported := range localImport.FindAllStringSubmatch(string(data), -1) {
-		module := strings.ReplaceAll(imported[2], ".", "/")
-		stems := []string{path.Join(here, module)}
-		if script := imported[1]; script != "" {
-			stems[0] = path.Join(here, strings.TrimSuffix(script, path.Ext(script)))
-		} else if !strings.HasPrefix(module, "/") {
-			stems = append(stems, module)
+		var files []string
+		if script := path.Join(here, imported[1]); imported[1] != "" {
+			files = []string{script, strings.TrimSuffix(script, "js") + "ts"}
+			for _, suffix := range []string{".ts", ".tsx", ".mts", ".js", ".mjs", "/index.ts", "/index.js"} {
+				files = append(files, script+suffix)
+			}
+		} else {
+			module := strings.ReplaceAll(imported[2], ".", "/")
+			if !strings.HasPrefix(module, "/") {
+				files = []string{module + "/__init__.py", module + ".py"}
+			}
+			module = path.Join(here, module)
+			files = append(files, module+"/__init__.py", module+".py")
 		}
-		for _, stem := range stems {
-			for _, pattern := range []string{stem + ".*", stem + "/index.*", stem + "/__init__.py"} {
-				files, _ := fs.Glob(project, pattern)
-				for _, file := range files {
-					if data, err := fs.ReadFile(project, file); err == nil && appMention.Match(data) {
-						return true, nil
-					}
+		for _, file := range files {
+			if data, err := fs.ReadFile(project, file); err == nil {
+				if appMention.Match(data) {
+					return true, nil
 				}
+				break
 			}
 		}
 	}
