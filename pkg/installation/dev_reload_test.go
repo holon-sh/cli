@@ -1083,9 +1083,9 @@ func TestDevReloadWithoutManifest(t *testing.T) {
 		rec := &recordingWatcher{ev: make(chan fsnotify.Event, 4), errs: make(chan error)}
 		out, _ := newProgressOutput(io.Discard, io.Discard, false)
 		w, err := newDevWatcher(manifestSpec{
-			file:        filepath.Join(root, manifestFileName),
-			baseDir:     root,
-			discoverDir: root,
+			file:      filepath.Join(root, manifestFileName),
+			baseDir:   root,
+			discovers: true,
 		}, func() (fileWatcher, error) { return rec, nil }, out)
 		ok(t, err)
 		defer func() { _ = w.Close() }()
@@ -1113,20 +1113,20 @@ func TestDevReloadWithoutManifest(t *testing.T) {
 		testfiles.Write(t, root, map[string]string{
 			"server.json":  `{"name":"io.github.acme/rootapp","version":"1.0.0","description":"Root"}`,
 			"notes":        "hello\n",
-			"other/README": "empty\n",
+			"other/src/README": "empty\n",
 		})
 		rec := &recordingWatcher{ev: make(chan fsnotify.Event, 8), errs: make(chan error)}
 		out, _ := newProgressOutput(io.Discard, io.Discard, false)
 		w, err := newDevWatcher(manifestSpec{
-			baseDir:     root,
-			discoverDir: root,
-			discovered:  []manifestApp{{App: manifest.App{Name: "rootapp", Path: root}}},
+			baseDir:    root,
+			discovers:  true,
+			discovered: []manifestApp{{App: manifest.App{Name: "rootapp", Path: root}}},
 		}, func() (fileWatcher, error) { return rec, nil }, out)
 		ok(t, err)
 		defer func() { _ = w.Close() }()
 
 		otherDir := filepath.Join(root, "other")
-		if !rec.has(otherDir) {
+		if !rec.has(filepath.Join(otherDir, "src")) {
 			t.Fatalf("watcher did not pre-register existing child directory %s; watched=%v", otherDir, rec.list())
 		}
 
@@ -1140,15 +1140,15 @@ func TestDevReloadWithoutManifest(t *testing.T) {
 		}
 
 		ok(t, os.Remove(filepath.Join(root, "server.json")))
-		testfiles.Write(t, otherDir, map[string]string{"server.json": `{"name":"io.github.acme/other","version":"1.0.0","description":"Other"}`})
-		rec.ev <- fsnotify.Event{Name: filepath.Join(otherDir, "server.json"), Op: fsnotify.Create}
+		testfiles.Write(t, otherDir, map[string]string{"server.py": "", "pyproject.toml": alphaProject + "dependencies = [\"holon-sh\"]\n"})
+		rec.ev <- fsnotify.Event{Name: filepath.Join(otherDir, "server.py"), Op: fsnotify.Create}
 		select {
 		case change := <-w.changes:
 			if !change.manifest {
-				t.Fatalf("expected manifest change for other/server.json, got %+v", change)
+				t.Fatalf("expected manifest change for other/server.py, got %+v", change)
 			}
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for other/server.json change")
+			t.Fatal("timed out waiting for other/server.py change")
 		}
 
 		manifestPath := filepath.Join(root, manifestFileName)

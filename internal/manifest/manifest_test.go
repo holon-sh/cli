@@ -46,6 +46,22 @@ func TestDiscoverApps(t *testing.T) {
 		}
 	})
 
+	t.Run("single app without a descriptor is named by its project", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "checkout-123")
+		testfiles.Write(t, dir, map[string]string{
+			"package.json":  `{"name":"@acme/orders_api","dependencies":{"@modelcontextprotocol/server":"^2.6.0"}}`,
+			"src/server.ts": "",
+		})
+		got, err := DiscoverApps(dir)
+		if want := []App{{Name: "orders-api", Path: dir}}; err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("got = %+v, %v; want %+v", got, err, want)
+		}
+		testfiles.Write(t, dir, map[string]string{"other/server.json": `{"name":"io.github.acme/other","version":"1.0.0"}`})
+		if _, err := DiscoverApps(dir); err == nil || !strings.Contains(err.Error(), "list the ones to run") {
+			t.Fatalf("with another app in a folder err = %v", err)
+		}
+	})
+
 	t.Run("single app falls back to bare name and directory name", func(t *testing.T) {
 		bareDir := filepath.Join(t.TempDir(), "checkout-1")
 		testfiles.Write(t, bareDir, map[string]string{
@@ -94,7 +110,14 @@ func TestDiscoverApps(t *testing.T) {
 		root := t.TempDir()
 		testfiles.Write(t, root, map[string]string{
 			"alpha/server.json":        `{"name":"io.github.acme/alpha","version":"1.0.0"}`,
-			"beta/server.json":         `{"name":"io.github.acme/beta","version":"1.0.0"}`,
+			"beta/server.py":           "",
+			"beta/server.go":           "",
+			"beta/pyproject.toml":      "[project]\ndependencies = [\"holon-sh==0.0.1\"]\n",
+			"dist/server.js":           "import { McpServer } from \"@modelcontextprotocol/server\";\n",
+			"site/server.ts":           "import { apps } from \"#holon-sh\";\n",
+			"site/package.json":        `{"dependencies":{"holon-sh":"^0.0.1"},"overrides":{"@modelcontextprotocol/server":"2.6.0"}}`,
+			"tool/server.go":           "package main\n",
+			"tool/package.json":        `{"dependencies":{"@modelcontextprotocol/server":"^2.6.0"}}`,
 			".hidden/server.json":      `{"name":"io.github.acme/hidden","version":"1.0.0"}`,
 			"node_modules/server.json": `{"name":"io.github.acme/mod","version":"1.0.0"}`,
 			"Bad_Name/server.json":     `{"name":"io.github.acme/bad","version":"1.0.0"}`,

@@ -63,6 +63,7 @@ var (
 	pythonImport             = regexp.MustCompile(`(?m)^\s*(?:from\s+(\.*)([\w.]*)\s+import\s*(?:\(([^)]*)\)|(.*))|import\s+(\w[\w.]*))`)
 	pythonName               = regexp.MustCompile(`(\w+)(?:\s+as\s+\w+)?`)
 	pythonRuntimeRequirement = regexp.MustCompile(`(?i)^\s*holon[-_.]+sh(?:$|[^A-Za-z0-9._-])`)
+	pythonServerRequirement  = regexp.MustCompile(`(?i)^\s*(?:holon[-_.]+sh|mcp)(?:$|[^A-Za-z0-9._-])`)
 )
 
 type Source struct {
@@ -274,8 +275,7 @@ func serverEntry(p string) (root, entry string, err error) {
 	return root, filepath.ToSlash(entry), nil
 }
 
-// MakesServer reports whether a server entry in dir, or a file of the project that the entry imports, makes an MCP server.
-func MakesServer(dir string) bool {
+func makesServer(dir string) bool {
 	var files []string
 	for _, entry := range entryFiles {
 		files = append(files, filepath.Join(dir, entry))
@@ -359,7 +359,7 @@ func AppConsumer(name, dir string) (*Consumer, error) {
 		own = Path{Dir: root}
 	}
 	for _, root := range []string{dir, filepath.Join(dir, "server")} {
-		if own.Dir == "" && MakesServer(root) {
+		if own.Dir == "" && makesServer(root) {
 			own = Path{Dir: root}
 		}
 	}
@@ -527,13 +527,35 @@ func AddPackageMember(data []byte, object, name, value string) ([]byte, error) {
 	return member(open, end, "", strconv.Quote(object)+": {"+newline+indent+indent+entry+newline+indent+"}"), nil
 }
 
-func DeclaredTargets(dir string) ([]string, error) {
-	var targets []string
-	var manifest PackageJSON
+// RunsFromSource reports whether Holon runs dir's server entry: its project depends on an MCP server SDK, or can't be read.
+func RunsFromSource(dir string) bool {
+	return slices.ContainsFunc(entryFiles, func(entry string) bool {
+		if _, err := os.Lstat(filepath.Join(dir, entry)); err != nil {
+			return false
+		}
+		switch filepath.Ext(entry) {
+		case ".py":
+			found, err := pythonRequires(dir, pythonServerRequirement)
+			return found || err != nil
+		case ".ts", ".js":
+			manifest, err := readPackageJSON(dir)
+			return err != nil || manifest.Declares("@modelcontextprotocol/server")
+		}
+		return false
+	})
+}
+
+func readPackageJSON(dir string) (manifest PackageJSON, err error) {
 	data, err := readOptional(filepath.Join(dir, "package.json"))
 	if err == nil && data != nil {
 		err = json.Unmarshal(data, &manifest)
 	}
+	return manifest, err
+}
+
+func DeclaredTargets(dir string) ([]string, error) {
+	var targets []string
+	manifest, err := readPackageJSON(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -542,7 +564,7 @@ func DeclaredTargets(dir string) ([]string, error) {
 			targets = append(targets, target)
 		}
 	}
-	if hasPython, err := hasPythonRuntime(dir); err != nil {
+	if hasPython, err := pythonRequires(dir, pythonRuntimeRequirement); err != nil {
 		return nil, err
 	} else if hasPython {
 		targets = append(targets, TargetPy)
@@ -555,9 +577,9 @@ func DeclaredTargets(dir string) ([]string, error) {
 	return targets, nil
 }
 
-func hasPythonRuntime(dir string) (bool, error) {
+func pythonRequires(dir string, requirement *regexp.Regexp) (bool, error) {
 	found := false
-	check := func(reqs ...string) { found = found || slices.ContainsFunc(reqs, pythonRuntimeRequirement.MatchString) }
+	check := func(reqs ...string) { found = found || slices.ContainsFunc(reqs, requirement.MatchString) }
 	for _, name := range []string{"requirements.txt", "requirements.in"} {
 		if data, err := os.ReadFile(filepath.Join(dir, name)); err == nil {
 			for line := range strings.Lines(string(data)) {
@@ -621,6 +643,12 @@ func hasPythonRuntime(dir string) (bool, error) {
 		}
 	}
 	return found, nil
+}
+
+// ProjectName is the app name that dir's pyproject.toml or package.json gives it, such as orders-api for orders_api.
+func ProjectName(dir string) string {
+	identity, _ := manifestIdentity(dir, []string{TargetPy, TargetTS})
+	return ServerKey(identity.Name)
 }
 
 func manifestIdentity(dir string, targets []string) (Identity, error) {

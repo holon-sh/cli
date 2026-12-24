@@ -29,7 +29,7 @@ import (
 )
 
 const dependencyHelp = "Leverages sh.holon.requires in the publisher-provided metadata field (https://modelcontextprotocol.io/registry/faq#can-i-add-custom-metadata-when-publishing) to resolve dependencies, or the -s list for explicit dependencies.\n\n" +
-	"In a directory with a holon.yaml, ./server.json, or ./*/server.json, runs for each app, as holon dev does once they start; a dependency named after another app in the project uses that app."
+	"In a project, runs for each app that holon dev finds, as holon dev does once they start; a dependency named after another app in the project uses that app."
 
 const generateExamples = `  # Generate for the current project
   holon types generate
@@ -49,7 +49,7 @@ const generateExamples = `  # Generate for the current project
   # A remote MCP server that requires a token: DOCS_MCP_TOKEN is sent to it as a bearer token
   DOCS_MCP_TOKEN=... holon types generate -s docs=https://mcp.example.com/mcp
 
-  # Print one server's contract, or commit it beside its server.json
+  # Print one server's contract, or commit it beside its server
   holon types generate --contract ../orders
   holon types generate --contract ../orders -o ../orders/holon-contract.json`
 
@@ -94,73 +94,49 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		}
 		file = ProjectFile(dir)
 	}
-	var apps []manifest.App
-	var siblingPaths map[string]typegen.Path
-	originFile := file
-	if file != "" {
-		data, err := clientutil.ReadRegularFile(file, "manifest", 0)
-		if err != nil {
-			return nil, "", fmt.Errorf("read manifest %s: %w", file, err)
+	apps, found, err := projectApps(file, dir)
+	if err != nil && len(servers) == 0 {
+		return nil, "", err
+	}
+	project := EnclosingWorkspace{File: file, siblings: siblingPathMap(apps, dir)}
+	if i := appIndex(apps, dir); i >= 0 {
+		project.App = apps[i].Name
+	}
+	if file == "" && (len(servers) > 0 || len(apps) == 0 || project.App != "") {
+		name := project.App
+		if project = enclosingProject(dir); project.Err != nil && len(servers) == 0 {
+			return nil, "", project.Err
 		}
-		project, err := manifest.Parse(data, file)
-		if err != nil {
+		project.App = cmp.Or(project.App, name)
+	}
+	var consumers []typegen.Consumer
+	switch {
+	case len(servers) > 0:
+		c, err := consumer(project.App, dir, nil, servers, resolve, requireRuntime, allowInstalled)
+		if errors.Is(err, typegen.ErrNoRuntime) {
+			err = fmt.Errorf("%w; -s names one app's dependencies, so pass that app's DIR", err)
+		}
+		return []typegen.Consumer{c}, project.File, err
+	case !found:
+	case project.App != "" && len(apps) == 1:
+		apps[0].Name = project.App
+	default:
+		c, err := consumer(project.App, dir, project.siblings, nil, resolve, requireRuntime || len(apps) > 0, allowInstalled)
+		switch {
+		case err == nil && len(apps) == 0:
+			return []typegen.Consumer{c}, project.File, nil
+		case err == nil:
+			if !resolve && typegen.IsFile(filepath.Join(dir, "tsconfig.json")) {
+				consumers = append(consumers, c)
+			}
+		case !errors.Is(err, typegen.ErrNoRuntime), len(apps) == 0 && file == "":
 			return nil, "", err
-		}
-		apps = project.Apps
-		if len(apps) == 0 {
-			apps, err = manifest.DiscoverApps(dir)
-			if err != nil {
-				return nil, "", err
-			}
-			if len(apps) == 0 {
-				c, err := consumer("", dir, nil, servers, resolve, requireRuntime, allowInstalled)
-				if err != nil {
-					if errors.Is(err, typegen.ErrNoRuntime) {
-						return nil, "", fmt.Errorf("%s: no apps declared and no server.json or ./*/server.json found", file)
-					}
-					return nil, "", err
-				}
-				return []typegen.Consumer{c}, file, nil
-			}
-		}
-	} else {
-		discovered, err := manifest.DiscoverApps(dir)
-		if err != nil {
-			return nil, "", err
-		}
-		if len(discovered) == 0 {
-			enc := enclosingProject(dir)
-			if enc.Err != nil {
-				return nil, "", enc.Err
-			}
-			c, err := consumer(enc.App, dir, enc.siblings, servers, resolve, requireRuntime, allowInstalled)
-			return []typegen.Consumer{c}, enc.File, err
-		}
-		apps = discovered
-		if len(apps) == 1 && isDir(apps[0].Path, dir) {
-			enc := enclosingProject(dir)
-			if enc.Err != nil {
-				return nil, "", enc.Err
-			}
-			originFile, siblingPaths = enc.File, enc.siblings
-			if enc.App != "" {
-				apps[0].Name = enc.App
-			}
+		case len(apps) == 0:
+			return nil, "", fmt.Errorf("%s: %w", file, manifest.ErrNoApps)
 		}
 	}
-	if len(servers) > 0 {
-		local := slices.DeleteFunc(slices.Clone(apps), func(app manifest.App) bool { return app.Path == "" })
-		if len(local) != 1 || !isDir(local[0].Path, dir) {
-			return nil, "", errors.New("-s names one app's dependencies; pass that app's DIR")
-		}
-		c, err := consumer(local[0].Name, dir, nil, servers, resolve, requireRuntime, allowInstalled)
-		return []typegen.Consumer{c}, originFile, err
-	}
-	label := cmp.Or(file, dir)
-	paths := maps.Clone(siblingPaths)
-	if paths == nil {
-		paths = map[string]typegen.Path{}
-	}
+	label, paths := cmp.Or(file, dir), map[string]typegen.Path{}
+	maps.Copy(paths, project.siblings)
 	for _, app := range apps {
 		if app.Path != "" {
 			p, err := clientDir(app.Path)
@@ -170,7 +146,6 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 			paths[app.Name] = typegen.Path{Dir: p}
 		}
 	}
-	var consumers []typegen.Consumer
 	declared, seen := make([]protocol.App, 0, len(apps)), make(map[string]bool, len(apps))
 	for _, app := range apps {
 		var c *typegen.Consumer
@@ -211,28 +186,18 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		}
 	}
 	local := declared
-	for _, app := range slices.Clone(declared) {
-		for _, name := range app.Requires {
-			if !seen[name] {
-				binding := false
-				if p, ok := siblingPaths[name]; ok {
-					if d, err := typegen.Descriptor(p.Dir); err == nil && d != nil {
-						binding = d.Binding
-					}
-				}
-				declared, seen[name] = append(declared, protocol.App{Name: name, BuildRuntime: protocol.BuildRuntime{Binding: binding}}), true
+	for _, app := range local {
+		for _, name := range slices.Concat(app.Requires, app.Bindings) {
+			if seen[name] {
+				continue
 			}
-		}
-		for _, name := range app.Bindings {
-			if !seen[name] {
-				binding := true
-				if p, ok := siblingPaths[name]; ok {
-					if d, err := typegen.Descriptor(p.Dir); err == nil && d != nil {
-						binding = d.Binding
-					}
+			binding := !slices.Contains(app.Requires, name)
+			if p, ok := project.siblings[name]; ok {
+				if d, err := typegen.Descriptor(p.Dir); err == nil && d != nil {
+					binding = d.Binding
 				}
-				declared, seen[name] = append(declared, protocol.App{Name: name, BuildRuntime: protocol.BuildRuntime{Binding: binding}}), true
 			}
+			declared, seen[name] = append(declared, protocol.App{Name: name, BuildRuntime: protocol.BuildRuntime{Binding: binding}}), true
 		}
 	}
 	if problems := protocol.Dependencies(declared); len(problems) != 0 {
@@ -244,7 +209,7 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 	if len(consumers) == 0 && (resolve || requireRuntime || len(paths) > 0) {
 		return nil, "", fmt.Errorf("%s: no path app declares a Holon SDK runtime or keeps an MCP server", label)
 	}
-	return consumers, originFile, nil
+	return consumers, project.File, nil
 }
 
 func isDir(path, dir string) bool {
@@ -278,81 +243,65 @@ func sameCheckout(dir, parent string) bool {
 }
 
 func enclosingProject(dir string) EnclosingWorkspace {
-	seen := map[string]bool{}
-	for root := filepath.Dir(dir); root != "" && root != dir; root = filepath.Dir(root) {
-		seen[root] = true
-		if file := ProjectFile(root); file != "" {
-			data, err := clientutil.ReadRegularFile(file, "manifest", 0)
-			if err != nil {
-				return EnclosingWorkspace{File: file, Dir: root, Err: fmt.Errorf("read manifest %s: %w", file, err)}
-			}
-			project, err := manifest.Parse(data, file)
-			if err != nil {
-				return EnclosingWorkspace{File: file, Dir: root, Err: err}
-			}
-			apps := project.Apps
-			if len(apps) == 0 {
-				apps, err = manifest.DiscoverApps(root)
-				if err != nil {
-					return EnclosingWorkspace{File: file, Dir: root, Err: err}
-				}
-			}
-			if idx := slices.IndexFunc(apps, func(app manifest.App) bool {
-				return app.Path != "" && isDir(app.Path, dir)
-			}); idx >= 0 {
-				return EnclosingWorkspace{File: file, Dir: root, App: apps[idx].Name, siblings: siblingPathMap(apps, dir)}
-			}
-		}
-		if root == filepath.Dir(root) {
-			break
-		}
-	}
+	parent, roots := filepath.Dir(dir), ancestors(filepath.Dir(dir))
 	if working, err := clientDir("."); err == nil {
-		for root := working; root != ""; root = filepath.Dir(root) {
-			if !seen[root] {
-				if file := ProjectFile(root); file != "" {
-					if data, err := clientutil.ReadRegularFile(file, "manifest", 0); err == nil {
-						if project, err := manifest.Parse(data, file); err == nil {
-							apps := project.Apps
-							if len(apps) == 0 {
-								apps, _ = manifest.DiscoverApps(root)
-							}
-							if idx := slices.IndexFunc(apps, func(app manifest.App) bool {
-								return app.Path != "" && isDir(app.Path, dir)
-							}); idx >= 0 {
-								return EnclosingWorkspace{File: file, Dir: root, App: apps[idx].Name, siblings: siblingPathMap(apps, dir)}
-							}
-						}
-					}
-				}
-			}
-			if root == filepath.Dir(root) {
-				break
+		roots = append(roots, ancestors(working)...)
+	}
+	for _, root := range roots {
+		if file := ProjectFile(root); file != "" {
+			if ws := workspaceAt(file, root, dir); ws.App != "" || ws.Err != nil && clientutil.PathInside(dir, root) {
+				return ws
 			}
 		}
 	}
-	parent := filepath.Dir(dir)
-	if parent != dir && ProjectFile(parent) == "" && sameCheckout(dir, parent) {
-		if _, err := os.Lstat(filepath.Join(parent, "server.json")); errors.Is(err, os.ErrNotExist) {
-			if apps, err := manifest.DiscoverApps(parent); err == nil && len(apps) >= 1 {
-				if idx := slices.IndexFunc(apps, func(app manifest.App) bool {
-					return app.Path != "" && isDir(app.Path, dir)
-				}); idx >= 0 {
-					return EnclosingWorkspace{Dir: parent, App: apps[idx].Name, siblings: siblingPathMap(apps, dir)}
-				}
-			}
+	if ProjectFile(parent) == "" && sameCheckout(dir, parent) {
+		if ws := workspaceAt("", parent, dir); ws.App != "" {
+			return ws
 		}
 	}
 	return EnclosingWorkspace{}
 }
 
+func ancestors(dir string) []string {
+	dirs := []string{dir}
+	for ; filepath.Dir(dir) != dir; dir = filepath.Dir(dir) {
+		dirs = append(dirs, filepath.Dir(dir))
+	}
+	return dirs
+}
+
+func workspaceAt(file, root, dir string) EnclosingWorkspace {
+	apps, _, err := projectApps(file, root)
+	ws := EnclosingWorkspace{File: file, Dir: root, Err: err, siblings: siblingPathMap(apps, dir)}
+	if i := appIndex(apps, dir); i >= 0 {
+		ws.App = apps[i].Name
+	}
+	return ws
+}
+
+func appIndex(apps []manifest.App, dir string) int {
+	return slices.IndexFunc(apps, func(app manifest.App) bool { return app.Path != "" && isDir(app.Path, dir) })
+}
+
+func projectApps(file, dir string) (apps []manifest.App, found bool, err error) {
+	if file != "" {
+		data, err := clientutil.ReadRegularFile(file, "manifest", 0)
+		if err != nil {
+			return nil, false, fmt.Errorf("read manifest %s: %w", file, err)
+		}
+		project, err := manifest.Parse(data, file)
+		if err != nil || len(project.Apps) > 0 {
+			return project.Apps, false, err
+		}
+	}
+	apps, err = manifest.DiscoverApps(dir)
+	return apps, true, err
+}
+
 func siblingPathMap(apps []manifest.App, self string) map[string]typegen.Path {
 	paths := make(map[string]typegen.Path, len(apps))
 	for _, app := range apps {
-		if app.Path == "" || isDir(app.Path, self) {
-			continue
-		}
-		if p, err := clientDir(app.Path); err == nil {
+		if p, err := clientDir(app.Path); app.Path != "" && err == nil && p != self {
 			paths[app.Name] = typegen.Path{Dir: p}
 		}
 	}
@@ -484,7 +433,7 @@ func checkTools(cmd *cobra.Command, c typegen.Consumer) error {
 func newCheck(short, long, example string, requireRuntime bool, checks ...func(*cobra.Command, typegen.Consumer) error) *cobra.Command {
 	var manifestFile string
 	cmd := &cobra.Command{
-		Use: "check [DIR]", Short: short, Long: long + "\n\nIn a directory with a holon.yaml, ./server.json, or ./*/server.json, checks each app.",
+		Use: "check [DIR]", Short: short, Long: long + "\n\nIn a project, checks each app that holon dev finds.",
 		Example: example, Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			consumers, _, err := selectConsumers(cmd, manifestFile, nil, false, requireRuntime, false)
