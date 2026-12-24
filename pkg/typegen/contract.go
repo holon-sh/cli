@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
@@ -12,6 +13,7 @@ import (
 	"maps"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -351,17 +353,138 @@ func (p ecmaPattern) MatchString(s string) bool {
 	return matched
 }
 
+type externalStubExt struct{ reached *bool }
+
+func (e externalStubExt) Validate(_ *jsonschema.ValidatorContext, _ any) {
+	*e.reached = true
+}
+
+type externalStub struct {
+	pointers map[string]bool
+	anchors  map[string]bool
+}
+
+func (s *externalStub) doc(metaURL, extKeyword, nonce string) map[string]any {
+	root := map[string]any{
+		"$schema":  metaURL,
+		extKeyword: true,
+	}
+	for _, ptr := range slices.Sorted(maps.Keys(s.pointers)) {
+		cur := root
+		segs := strings.Split(ptr[1:], "/")
+		ok := true
+		for i, seg := range segs {
+			if decoded, err := url.PathUnescape(seg); err == nil {
+				seg = decoded
+			}
+			seg = strings.ReplaceAll(strings.ReplaceAll(seg, "~1", "/"), "~0", "~")
+			if i == 0 && (seg == "$schema" || seg == extKeyword) {
+				ok = false
+				break
+			}
+			next, exists := cur[seg]
+			if !exists {
+				child := map[string]any{}
+				cur[seg] = child
+				cur = child
+				continue
+			}
+			child, isMap := next.(map[string]any)
+			if !isMap {
+				ok = false
+				break
+			}
+			cur = child
+		}
+		if ok {
+			cur[extKeyword] = true
+		}
+	}
+	if len(s.anchors) > 0 {
+		defs, ok := root["$defs"].(map[string]any)
+		if !ok {
+			defs = map[string]any{}
+			root["$defs"] = defs
+		}
+		for i, anchor := range slices.Sorted(maps.Keys(s.anchors)) {
+			defs["anchor-"+nonce+"-"+strconv.Itoa(i)] = map[string]any{
+				"$anchor":  anchor,
+				extKeyword: true,
+			}
+		}
+	}
+	return root
+}
+
+type stubURLLoader struct {
+	metaSchemas map[string]bool
+	stubs       map[string]*externalStub
+	metaURL     string
+	extKeyword  string
+	nonce       string
+}
+
+func (l *stubURLLoader) Load(u string) (any, error) {
+	if l.metaSchemas[u] {
+		return nil, fmt.Errorf("external meta-schema %s is unavailable", u)
+	}
+	stub, ok := l.stubs[u]
+	if !ok {
+		stub = &externalStub{pointers: map[string]bool{}, anchors: map[string]bool{}}
+		l.stubs[u] = stub
+	}
+	return stub.doc(l.metaURL, l.extKeyword, l.nonce), nil
+}
+
+func collectMetaSchemaURLs(doc any) map[string]bool {
+	out := map[string]bool{}
+	var walk func(any)
+	walk = func(v any) {
+		switch v := v.(type) {
+		case map[string]any:
+			if s, ok := v["$schema"].(string); ok && s != "" {
+				raw, _, _ := strings.Cut(s, "#")
+				out[raw] = true
+			}
+			for k, member := range v {
+				switch k {
+				case "properties", "$defs", "definitions", "patternProperties", "dependentSchemas", "dependencies":
+					if named, ok := member.(map[string]any); ok {
+						for _, s := range named {
+							walk(s)
+						}
+					}
+				case "additionalProperties", "unevaluatedProperties", "propertyNames", "contains", "items", "prefixItems", "additionalItems", "unevaluatedItems", "not", "if", "then", "else", "contentSchema", "allOf", "anyOf", "oneOf":
+					walk(member)
+				}
+			}
+		case []any:
+			for _, item := range v {
+				walk(item)
+			}
+		}
+	}
+	walk(doc)
+	return out
+}
+
 func validateBindingInput(raw json.RawMessage) error {
 	invalid := errors.New("must accept an empty object")
 	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
 	if err != nil {
 		return invalid
 	}
-	const location = "https://holon.invalid/binding.json"
+	nonce := rand.Text()
+	location := "https://binding.holon.invalid/" + nonce + "/schema.json"
+	metaURL := "https://meta.holon.invalid/" + nonce + "/schema.json"
+	vocabURL := "https://meta.holon.invalid/" + nonce + "/vocab"
+	extKeyword := "x-holon-external-" + nonce
+
 	var failed error
-	compile := func(target any, extra map[string]any) (*jsonschema.Schema, error) {
+	var reachedExternal bool
+	newCompiler := func(loader jsonschema.URLLoader) *jsonschema.Compiler {
 		compiler := jsonschema.NewCompiler()
-		compiler.UseLoader(jsonschema.SchemeURLLoader{})
+		compiler.UseLoader(loader)
 		// https://json-schema.org/draft/2020-12/json-schema-core#section-6.4
 		compiler.UseRegexpEngine(func(pattern string) (jsonschema.Regexp, error) {
 			re, err := regexp2.Compile(pattern, regexp2.ECMAScript|regexp2.Unicode)
@@ -371,238 +494,90 @@ func validateBindingInput(raw json.RawMessage) error {
 			re.MatchTimeout = time.Second
 			return ecmaPattern{re, &failed}, nil
 		})
-		if err := compiler.AddResource(location, target); err != nil {
-			return nil, err
-		}
-		for resURL, res := range extra {
-			if err := compiler.AddResource(resURL, res); err != nil {
+		return compiler
+	}
+	compile := func(loader jsonschema.URLLoader, registerStubMeta bool) (*jsonschema.Schema, error) {
+		compiler := newCompiler(loader)
+		if registerStubMeta {
+			compiler.RegisterVocabulary(&jsonschema.Vocabulary{
+				URL: vocabURL,
+				Compile: func(_ *jsonschema.CompilerContext, obj map[string]any) (jsonschema.SchemaExt, error) {
+					if _, ok := obj[extKeyword]; !ok {
+						return nil, nil
+					}
+					return externalStubExt{reached: &reachedExternal}, nil
+				},
+			})
+			metaDoc := map[string]any{
+				"$schema": "https://json-schema.org/draft/2020-12/schema",
+				"$id":     metaURL,
+				"$vocabulary": map[string]any{
+					"https://json-schema.org/draft/2020-12/vocab/core": true,
+					vocabURL: true,
+				},
+				"$dynamicAnchor": "meta",
+				"allOf": []any{
+					map[string]any{"$ref": "https://json-schema.org/draft/2020-12/meta/core"},
+				},
+			}
+			if err := compiler.AddResource(metaURL, metaDoc); err != nil {
 				return nil, err
 			}
 		}
+		if err := compiler.AddResource(location, doc); err != nil {
+			return nil, err
+		}
 		return compiler.Compile(location)
 	}
-	schema, err := compile(doc, nil)
+
+	schema, err := compile(jsonschema.SchemeURLLoader{}, false)
 	var external *jsonschema.LoadURLError
-	if root, ok := doc.(map[string]any); ok && errors.As(err, &external) {
-		pruneExternalProperties(root, location, func(target any, extra map[string]any) error {
-			_, err := compile(target, extra)
-			return err
-		})
-		schema, err = compile(doc, nil)
+	if errors.As(err, &external) {
+		loader := &stubURLLoader{
+			metaSchemas: collectMetaSchemaURLs(doc),
+			stubs:       map[string]*externalStub{},
+			metaURL:     metaURL,
+			extKeyword:  extKeyword,
+			nonce:       nonce,
+		}
+		for range max(64, len(raw)) {
+			schema, err = compile(loader, true)
+			if err == nil {
+				break
+			}
+			var ptrErr *jsonschema.JSONPointerNotFoundError
+			if errors.As(err, &ptrErr) {
+				baseURL, frag, hasFrag := strings.Cut(ptrErr.URL, "#")
+				if stub, ok := loader.stubs[baseURL]; ok && hasFrag && strings.HasPrefix(frag, "/") && !stub.pointers[frag] {
+					stub.pointers[frag] = true
+					continue
+				}
+			}
+			var anchorErr *jsonschema.AnchorNotFoundError
+			if errors.As(err, &anchorErr) {
+				baseURL, anchor, hasFrag := strings.Cut(anchorErr.Reference, "#")
+				if stub, ok := loader.stubs[baseURL]; ok && hasFrag && anchor != "" && !stub.anchors[anchor] {
+					stub.anchors[anchor] = true
+					continue
+				}
+			}
+			break
+		}
 	}
 	if err != nil {
 		return invalid
 	}
 	for accepted, samples := range bindingSamples {
 		for _, sample := range samples {
+			reachedExternal = false
 			valid := schema.Validate(sample) == nil
 			if failed != nil {
 				return fmt.Errorf("has a pattern that cannot be checked: %w", failed)
 			}
-			if valid != accepted {
+			if reachedExternal || valid != accepted {
 				return invalid
 			}
 		}
 	}
 	return nil
-}
-
-var schemaMetaKeys = []string{"$schema", "$id", "id", "$defs", "definitions", "$vocabulary"}
-
-func isDraft04(schema any) bool {
-	s, ok := schema.(string)
-	return ok && strings.Contains(s, "draft-04")
-}
-
-func schemaResourceID(node map[string]any, draft04 bool) string {
-	key := "$id"
-	if draft04 {
-		key = "id"
-	}
-	if id, ok := node[key].(string); ok && id != "" {
-		return id
-	}
-	return ""
-}
-
-func resolveResourceBase(base *url.URL, node map[string]any, draft04 bool) (*url.URL, bool) {
-	id := schemaResourceID(node, draft04)
-	if id == "" || strings.HasPrefix(id, "#") {
-		return base, false
-	}
-	parsed, err := url.Parse(id)
-	if err != nil {
-		return base, false
-	}
-	resolved := base.ResolveReference(parsed)
-	resolved.Fragment = ""
-	return resolved, true
-}
-
-func forEachSchemaChild(node map[string]any, fn func(any)) {
-	for k, member := range node {
-		switch k {
-		case "properties", "$defs", "definitions", "patternProperties", "dependentSchemas", "dependencies":
-			if named, ok := member.(map[string]any); ok {
-				for _, s := range named {
-					fn(s)
-				}
-			}
-		case "additionalProperties", "unevaluatedProperties", "propertyNames", "contains", "items", "prefixItems", "additionalItems", "unevaluatedItems", "not", "if", "then", "else", "contentSchema", "allOf", "anyOf", "oneOf":
-			switch v := member.(type) {
-			case map[string]any:
-				fn(v)
-			case []any:
-				for _, item := range v {
-					fn(item)
-				}
-			}
-		}
-	}
-}
-
-func collectEmbeddedResources(root map[string]any, base *url.URL, skip map[string]bool) map[string]any {
-	resources := map[string]any{}
-	rootDraft04 := isDraft04(root["$schema"])
-	rootBase, _ := resolveResourceBase(base, root, rootDraft04)
-	rootURL := rootBase.String()
-	var walk func(v any, cur *url.URL, curSchema any)
-	walk = func(v any, cur *url.URL, curSchema any) {
-		m, ok := v.(map[string]any)
-		if !ok {
-			return
-		}
-		if s, has := m["$schema"]; has {
-			curSchema = s
-		}
-		next, changed := resolveResourceBase(cur, m, isDraft04(curSchema))
-		if changed && next.String() != rootURL && !skip[next.String()] {
-			if _, exists := resources[next.String()]; !exists {
-				cp := maps.Clone(m)
-				if _, has := cp["$schema"]; !has && curSchema != nil {
-					cp["$schema"] = curSchema
-				}
-				if _, has := cp["$vocabulary"]; !has {
-					if rv, ok := root["$vocabulary"]; ok {
-						cp["$vocabulary"] = rv
-					}
-				}
-				resources[next.String()] = cp
-			}
-		}
-		forEachSchemaChild(m, func(child any) { walk(child, next, curSchema) })
-	}
-	walk(root, base, root["$schema"])
-	return resources
-}
-
-func collectResourceURLs(v any, base *url.URL, curSchema any, out map[string]bool) {
-	m, ok := v.(map[string]any)
-	if !ok {
-		return
-	}
-	if s, has := m["$schema"]; has {
-		curSchema = s
-	}
-	next, changed := resolveResourceBase(base, m, isDraft04(curSchema))
-	if changed {
-		out[next.String()] = true
-	}
-	forEachSchemaChild(m, func(child any) { collectResourceURLs(child, next, curSchema, out) })
-}
-
-func buildPropertyProbe(resources []map[string]any, name string, prop any) map[string]any {
-	cur := map[string]any{"properties": map[string]any{name: prop}}
-	last := resources[len(resources)-1]
-	for _, key := range schemaMetaKeys {
-		if v, exists := last[key]; exists {
-			cur[key] = v
-		}
-	}
-	for i := len(resources) - 2; i >= 0; i-- {
-		outer := map[string]any{"allOf": []any{cur}}
-		for _, key := range schemaMetaKeys {
-			if v, exists := resources[i][key]; exists {
-				outer[key] = v
-			}
-		}
-		cur = outer
-	}
-	return cur
-}
-
-func pruneExternalProperties(root map[string]any, location string, compile func(any, map[string]any) error) {
-	dynamic := hasSchemaKeyword(root, "$dynamicRef", "$recursiveRef")
-	base, _ := url.Parse(location)
-	var walk func(v any, resources []map[string]any, curBase *url.URL, curSchema any)
-	walk = func(v any, resources []map[string]any, curBase *url.URL, curSchema any) {
-		m, ok := v.(map[string]any)
-		if !ok {
-			return
-		}
-		if s, has := m["$schema"]; has {
-			curSchema = s
-		}
-		draft04 := isDraft04(curSchema)
-		nextBase := curBase
-		nextResources := resources
-		if len(resources) == 0 {
-			nextBase, _ = resolveResourceBase(curBase, m, draft04)
-			nextResources = []map[string]any{m}
-		} else if schemaResourceID(m, draft04) != "" {
-			nextBase, _ = resolveResourceBase(curBase, m, draft04)
-			nextResources = append(slices.Clone(resources), m)
-		}
-		forEachSchemaChild(m, func(child any) { walk(child, nextResources, nextBase, curSchema) })
-		properties, ok := m["properties"].(map[string]any)
-		if !ok {
-			return
-		}
-		maps.DeleteFunc(properties, func(name string, prop any) bool {
-			if dynamic && hasSchemaKeyword(prop, "$dynamicAnchor", "$recursiveAnchor") {
-				return false
-			}
-			probe := buildPropertyProbe(nextResources, name, prop)
-			skip := map[string]bool{}
-			collectResourceURLs(probe, base, root["$schema"], skip)
-			extra := collectEmbeddedResources(root, base, skip)
-			var propExternal *jsonschema.LoadURLError
-			return errors.As(compile(probe, extra), &propExternal)
-		})
-	}
-	walk(root, nil, base, root["$schema"])
-}
-
-func hasSchemaKeyword(v any, names ...string) bool {
-	switch v := v.(type) {
-	case map[string]any:
-		for k, member := range v {
-			if slices.Contains(names, k) {
-				if k == "$recursiveAnchor" {
-					if _, ok := member.(bool); ok {
-						return true
-					}
-				} else if _, ok := member.(string); ok {
-					return true
-				}
-			}
-			switch k {
-			case "properties", "$defs", "definitions", "patternProperties", "dependentSchemas", "dependencies":
-				if named, ok := member.(map[string]any); ok {
-					for _, s := range named {
-						if hasSchemaKeyword(s, names...) {
-							return true
-						}
-					}
-				}
-			case "additionalProperties", "unevaluatedProperties", "propertyNames", "contains", "items", "prefixItems", "additionalItems", "unevaluatedItems", "not", "if", "then", "else", "contentSchema", "allOf", "anyOf", "oneOf":
-				if hasSchemaKeyword(member, names...) {
-					return true
-				}
-			}
-		}
-	case []any:
-		return slices.ContainsFunc(v, func(item any) bool { return hasSchemaKeyword(item, names...) })
-	}
-	return false
 }
