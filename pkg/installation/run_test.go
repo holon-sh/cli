@@ -1018,6 +1018,15 @@ func TestOptionalManifestDeployAndDev(t *testing.T) {
 		})
 	}
 
+	initGit := func(t *testing.T, dir string) {
+		t.Helper()
+		cmd := exec.Command("git", "-C", dir, "init")
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git init %s: %v\n%s", dir, err, out)
+		}
+	}
+
 	t.Run("child directory deploy uses workspace app name and sibling dependencies", func(t *testing.T) {
 		for _, tc := range []struct {
 			name     string
@@ -1042,6 +1051,8 @@ func TestOptionalManifestDeployAndDev(t *testing.T) {
 				if tc.manifest != "" {
 					files["holon.yaml"] = "origin: " + deployH.origin() + "\n"
 					testfiles.Write(t, deployH.run.Auth.ConfigDir, map[string]string{"config.json": `{"origin":"https://wrong.example"}`})
+				} else {
+					initGit(t, root)
 				}
 				testfiles.Write(t, root, files)
 				t.Chdir(filepath.Join(root, "web"))
@@ -1053,10 +1064,13 @@ func TestOptionalManifestDeployAndDev(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit manifest resolves unlisted local dependency in working directory", func(t *testing.T) {
+	t.Run("explicit manifest does not pull unlisted local dependency off disk", func(t *testing.T) {
 		for _, sub := range []string{"", "web"} {
 			t.Run(cmp.Or(sub, "root"), func(t *testing.T) {
 				deployH, deployed := setupDeployHarness(t)
+				deployH.control.onMatch(map[string]string{"session": protocol.ProductionName, "app": "orders"}, func(w http.ResponseWriter, _ *http.Request) {
+					writeJSON(w, json.RawMessage(servedContract))
+				}, protocol.ToolGetAppContract)
 				root := must(filepath.EvalSymlinks(t.TempDir()))(t)
 				testfiles.Write(t, root, map[string]string{
 					"holon.yaml":                "apps:\n  - name: web\n    path: web\n",
@@ -1064,25 +1078,109 @@ func TestOptionalManifestDeployAndDev(t *testing.T) {
 					"web/server.py":             "from mcp.server import MCPServer\n",
 					"web/pyproject.toml":        "[project]\nname = \"web\"\nversion = \"1\"\n",
 					"web/uv.lock":               "version = 1\n",
-					"web/orders/server.json":    `{"name":"io.github.acme/nested-orders","version":"1.0.0","description":"Nested decoy","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"egress":[{"host":"nested.example","ports":[443]}]}}}}`,
+					"web/orders/server.json":    `{"name":"io.github.acme/nested-orders","version":"1.0.0","description":"Nested decoy"}`,
 					"web/orders/server.py":      "from mcp.server import MCPServer\n",
 					"web/orders/pyproject.toml": "[project]\nname = \"orders\"\nversion = \"1\"\n",
 					"web/orders/uv.lock":        "version = 1\n",
-					"orders/server.json":        `{"name":"io.github.acme/orders","version":"1.0.0","description":"Orders","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"egress":[{"host":"sibling.example","ports":[443]}]}}}}`,
+					"orders/server.json":        `{"name":"io.github.acme/orders","version":"1.0.0","description":"Orders"}`,
 					"orders/server.py":          "from mcp.server import MCPServer\n",
 					"orders/pyproject.toml":     "[project]\nname = \"orders\"\nversion = \"1\"\n",
 					"orders/uv.lock":            "version = 1\n",
 				})
 				t.Chdir(filepath.Join(root, sub))
 				ok(t, executeCommand(t.Context(), []string{"deploy"}, nil, nil, deployH.run))
-				if got := appNames(*deployed); !slices.Equal(got, []string{"orders", "web"}) {
-					t.Fatalf("explicit manifest unlisted sibling deploy = %v, want [orders web]", got)
-				}
-				orders := (*deployed)[slices.IndexFunc(*deployed, func(a protocol.App) bool { return a.Name == "orders" })]
-				if len(orders.Egress) != 1 || orders.Egress[0].Host != "sibling.example" {
-					t.Fatalf("deployed orders = %+v, want sibling.example egress", orders)
+				if got := appNames(*deployed); !slices.Equal(got, []string{"web"}) {
+					t.Fatalf("explicit manifest deploy = %v, want [web]", got)
 				}
 			})
+		}
+	})
+
+	t.Run("single app root deploy ignores nested helper server.json", func(t *testing.T) {
+		deployH, deployed := setupDeployHarness(t)
+		deployH.control.onMatch(map[string]string{"session": protocol.ProductionName, "app": "helper"}, func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, json.RawMessage(servedContract))
+		}, protocol.ToolGetAppContract)
+		root := must(filepath.EvalSymlinks(t.TempDir()))(t)
+		testfiles.Write(t, root, map[string]string{
+			"server.json":           `{"name":"io.github.acme/web","version":"1.0.0","description":"Web","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"requires":{"helper":{}}}}}}`,
+			"server.py":             "from mcp.server import MCPServer\n",
+			"pyproject.toml":        "[project]\nname = \"web\"\nversion = \"1\"\n",
+			"uv.lock":               "version = 1\n",
+			"helper/server.json":    `{"name":"io.github.acme/helper","version":"1.0.0","description":"Helper"}`,
+			"helper/server.py":      "from mcp.server import MCPServer\n",
+			"helper/pyproject.toml": "[project]\nname = \"helper\"\nversion = \"1\"\n",
+			"helper/uv.lock":        "version = 1\n",
+		})
+		t.Chdir(root)
+		ok(t, executeCommand(t.Context(), []string{"deploy"}, nil, nil, deployH.run))
+		if got := appNames(*deployed); !slices.Equal(got, []string{"web"}) {
+			t.Fatalf("root single-app deploy = %v, want [web]", got)
+		}
+	})
+
+	t.Run("sibling standalone git repos are never merged on deploy", func(t *testing.T) {
+		deployH, deployed := setupDeployHarness(t)
+		deployH.control.onMatch(map[string]string{"session": protocol.ProductionName, "app": "helper"}, func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, json.RawMessage(servedContract))
+		}, protocol.ToolGetAppContract)
+		parent := must(filepath.EvalSymlinks(t.TempDir()))(t)
+		testfiles.Write(t, parent, map[string]string{
+			"my-orders/server.json":    `{"name":"io.github.acme/orders","version":"1.0.0","description":"Orders","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"requires":{"helper":{}}}}}}`,
+			"my-orders/server.py":      "from mcp.server import MCPServer\n",
+			"my-orders/pyproject.toml": "[project]\nname = \"orders\"\nversion = \"1\"\n",
+			"my-orders/uv.lock":        "version = 1\n",
+			"helper/server.json":       `{"name":"io.github.acme/helper","version":"1.0.0","description":"Helper"}`,
+			"helper/server.py":         "from mcp.server import MCPServer\n",
+			"helper/pyproject.toml":    "[project]\nname = \"helper\"\nversion = \"1\"\n",
+			"helper/uv.lock":           "version = 1\n",
+		})
+		initGit(t, filepath.Join(parent, "my-orders"))
+		initGit(t, filepath.Join(parent, "helper"))
+		t.Chdir(filepath.Join(parent, "my-orders"))
+		ok(t, executeCommand(t.Context(), []string{"deploy"}, nil, nil, deployH.run))
+		if got := appNames(*deployed); !slices.Equal(got, []string{"orders"}) {
+			t.Fatalf("standalone repo deploy = %v, want [orders]", got)
+		}
+	})
+
+	t.Run("single subdirectory git repo deploys identically from root and child", func(t *testing.T) {
+		for _, sub := range []string{"", "web"} {
+			t.Run(cmp.Or(sub, "root"), func(t *testing.T) {
+				deployH, deployed := setupDeployHarness(t)
+				repo := must(filepath.EvalSymlinks(t.TempDir()))(t)
+				testfiles.Write(t, repo, map[string]string{
+					"web/server.json":    `{"name":"io.github.acme/billing","version":"1.0.0","description":"Web"}`,
+					"web/server.py":      "from mcp.server import MCPServer\n",
+					"web/pyproject.toml": "[project]\nname = \"web\"\nversion = \"1\"\n",
+					"web/uv.lock":        "version = 1\n",
+				})
+				initGit(t, repo)
+				t.Chdir(filepath.Join(repo, sub))
+				ok(t, executeCommand(t.Context(), []string{"deploy"}, nil, nil, deployH.run))
+				if got := appNames(*deployed); !slices.Equal(got, []string{"web"}) {
+					t.Fatalf("single-subdir deploy from %q = %v, want [web]", sub, got)
+				}
+			})
+		}
+	})
+
+	t.Run("corrupt parent holon.yaml fails resolveOrigin and deploy", func(t *testing.T) {
+		deployH, _ := setupDeployHarness(t)
+		parent := must(filepath.EvalSymlinks(t.TempDir()))(t)
+		testfiles.Write(t, parent, map[string]string{
+			"holon.yaml":           "origin: [invalid\n",
+			"alpha/server.json":    `{"name":"io.github.acme/alpha","version":"1.0.0","description":"Alpha"}`,
+			"alpha/server.py":      "from mcp.server import MCPServer\n",
+			"alpha/pyproject.toml": "[project]\nname = \"alpha\"\nversion = \"1\"\n",
+			"alpha/uv.lock":        "version = 1\n",
+		})
+		t.Chdir(filepath.Join(parent, "alpha"))
+		if _, err := resolveOrigin(deployH.run.Auth, deployH.run.Auth.ConfigDir, nil); err == nil || !strings.Contains(err.Error(), "holon.yaml") {
+			t.Fatalf("resolveOrigin err = %v, want holon.yaml error", err)
+		}
+		if err := executeCommand(t.Context(), []string{"deploy"}, nil, nil, deployH.run); err == nil || !strings.Contains(err.Error(), "holon.yaml") {
+			t.Fatalf("deploy err = %v, want holon.yaml error", err)
 		}
 	})
 
@@ -1109,6 +1207,40 @@ func TestOptionalManifestDeployAndDev(t *testing.T) {
 		b := client.sessionRecordPath(manifestSpec{baseDir: "/tmp/app-b"}, nil)
 		if a == b {
 			t.Fatalf("sessionRecordPath collided for distinct dirs: %s", a)
+		}
+	})
+
+	t.Run("symlinked baseDir shares session record path with canonical path", func(t *testing.T) {
+		base := must(filepath.EvalSymlinks(t.TempDir()))(t)
+		realDir := filepath.Join(base, "real")
+		linkDir := filepath.Join(base, "link")
+		testfiles.Write(t, realDir, map[string]string{
+			"server.json": `{"name":"io.github.acme/orders","version":"1.0.0","description":"Orders"}`,
+		})
+		ok(t, os.Symlink(realDir, linkDir))
+		client := &Client{baseURL: testOrigin, statePath: filepath.Join(t.TempDir(), "tokens.json")}
+
+		t.Chdir(realDir)
+		realSpec := must(resolveManifestFile(""))(t)
+		t.Chdir(linkDir)
+		linkSpec := must(resolveManifestFile(""))(t)
+		if realSpec.baseDir != linkSpec.baseDir {
+			t.Fatalf("baseDir mismatch: real=%q link=%q", realSpec.baseDir, linkSpec.baseDir)
+		}
+		if a, b := client.sessionRecordPath(realSpec, nil), client.sessionRecordPath(linkSpec, nil); a != b {
+			t.Fatalf("manifestless sessionRecordPath mismatch: real=%s link=%s", a, b)
+		}
+		if a, b := client.sessionRecordPath(manifestSpec{baseDir: realDir}, nil), client.sessionRecordPath(manifestSpec{baseDir: linkDir}, nil); a != b {
+			t.Fatalf("direct sessionRecordPath mismatch: real=%s link=%s", a, b)
+		}
+
+		testfiles.Write(t, realDir, map[string]string{"holon.yaml": "origin: acme.holon.tools\n"})
+		t.Chdir(realDir)
+		realManifestSpec := must(resolveManifestFile(""))(t)
+		t.Chdir(linkDir)
+		linkManifestSpec := must(resolveManifestFile(""))(t)
+		if a, b := client.sessionRecordPath(realManifestSpec, nil), client.sessionRecordPath(linkManifestSpec, nil); a != b {
+			t.Fatalf("manifest sessionRecordPath mismatch: real=%s link=%s", a, b)
 		}
 	})
 }

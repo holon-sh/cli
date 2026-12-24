@@ -615,6 +615,25 @@ fi
 	if got := testfiles.Read(t, explicitApps, "holon.yaml"); !strings.Contains(got, "name: second") || !strings.Contains(got, "path: second") {
 		t.Fatalf("explicit-apps holon.yaml not updated:\n%s", got)
 	}
+
+	originInPlace, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	originApp := filepath.Join(originInPlace, "orders")
+	testfiles.Write(t, originApp, map[string]string{"holon.yaml": originManifest})
+	t.Chdir(originApp)
+	out = run(t, false, "init", "--lang", "py")
+	if !strings.Contains(out, "holon dev") {
+		t.Fatalf("in-place origin-only init output:\n%s", out)
+	}
+	if got := testfiles.Read(t, originApp, "holon.yaml"); got != originManifest {
+		t.Fatalf("in-place origin-only holon.yaml changed:\n%s", got)
+	}
+	if _, err := os.Stat(filepath.Join(originApp, "server.json")); err != nil {
+		t.Fatalf("missing in-place server.json: %v", err)
+	}
+	run(t, false, "check", originApp)
 }
 
 func TestOptionalManifestDiscovery(t *testing.T) {
@@ -647,6 +666,8 @@ func TestOptionalManifestDiscovery(t *testing.T) {
 			}
 			if tc.manifest != "" {
 				files["holon.yaml"] = tc.manifest
+			} else {
+				files[".git/HEAD"] = "ref: refs/heads/main\n"
 			}
 			testfiles.Write(t, root, files)
 			if err := os.Symlink(nodeModules, filepath.Join(root, "alpha", "node_modules")); err != nil {
@@ -746,6 +767,127 @@ func TestOptionalManifestDiscovery(t *testing.T) {
 		testfiles.Write(t, originNoApps, map[string]string{"holon.yaml": "origin: chakra.holon.tools\n"})
 		if _, err := runCLI(t, true, "check", originNoApps); !strings.Contains(err.Error(), "no apps declared") {
 			t.Fatalf("origin-only without apps err = %v", err)
+		}
+	})
+
+	t.Run("sibling standalone git repos are never merged as a workspace", func(t *testing.T) {
+		parent, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ordersRepo := filepath.Join(parent, "my-orders")
+		helperRepo := filepath.Join(parent, "helper")
+		testfiles.Write(t, ordersRepo, map[string]string{
+			".git/HEAD":     "ref: refs/heads/main\n",
+			"server.json":   `{"name":"io.github.acme/orders","version":"1.0.0","description":"Orders","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"helper":{}}}}}}`,
+			"server.py":     pythonServer,
+			".gitignore":    "node_modules\n",
+			"package.json":  `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
+			"tsconfig.json": tsconfig,
+		})
+		testfiles.Write(t, helperRepo, map[string]string{
+			".git/HEAD":   "ref: refs/heads/main\n",
+			"server.json": `{"name":"io.github.acme/helper","version":"1.0.0","description":"Helper"}`,
+			"server.py":   pythonServer,
+		})
+		if err := os.Symlink(nodeModules, filepath.Join(ordersRepo, "node_modules")); err != nil {
+			t.Fatal(err)
+		}
+		if ws := EnclosingProject(ordersRepo); ws.Dir != "" || ws.App != "" || ws.Err != nil {
+			t.Fatalf("EnclosingProject(standalone repo) = %+v, want empty", ws)
+		}
+		t.Chdir(ordersRepo)
+		if _, err := runCLI(t, true, "types", "generate"); !strings.Contains(err.Error(), "dependency helper has no server") {
+			t.Fatalf("standalone repo hijacked sibling helper: err = %v", err)
+		}
+	})
+
+	t.Run("single subdirectory git repo resolves identically from root and child", func(t *testing.T) {
+		repo, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		testfiles.Write(t, repo, map[string]string{
+			".git/HEAD":            "ref: refs/heads/main\n",
+			"orders/server.json":   `{"name":"io.github.acme/billing","version":"1.0.0","description":"Orders"}`,
+			"orders/server.py":     pythonServer,
+			"orders/.gitignore":    "node_modules\n",
+			"orders/package.json":  `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
+			"orders/tsconfig.json": tsconfig,
+		})
+		if err := os.Symlink(nodeModules, filepath.Join(repo, "orders", "node_modules")); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(filepath.Join(repo, "orders"))
+		run(t, false, "types", "generate")
+		if _, err := os.Stat(filepath.Join(repo, "orders", "generated", "holon-sh", "tools", "orders", "index.d.mts")); err != nil {
+			t.Fatalf("child single-subdir own client not named orders: %v", err)
+		}
+		run(t, false, "check")
+	})
+
+	t.Run("nested workspace directory inside git repo resolves sibling dependencies", func(t *testing.T) {
+		repo, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		testfiles.Write(t, repo, map[string]string{
+			".git/HEAD":              "ref: refs/heads/main\n",
+			"apps/web/server.json":   alphaDesc,
+			"apps/web/server.py":     pythonServer,
+			"apps/web/.gitignore":    "node_modules\n",
+			"apps/web/package.json":  `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
+			"apps/web/tsconfig.json": tsconfig,
+			"apps/beta/server.json":  betaDesc,
+			"apps/beta/server.py":    pythonServer,
+		})
+		if err := os.Symlink(nodeModules, filepath.Join(repo, "apps", "web", "node_modules")); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(filepath.Join(repo, "apps", "web"))
+		run(t, false, "types", "generate")
+		if _, err := os.Stat(filepath.Join(repo, "apps", "web", "generated", "holon-sh", "tools", "beta", "index.mjs")); err != nil {
+			t.Fatalf("nested workspace child generate missing sibling beta client: %v", err)
+		}
+		run(t, false, "check")
+	})
+
+	t.Run("corrupt parent holon.yaml surfaces error instead of falling back", func(t *testing.T) {
+		parent, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		testfiles.Write(t, parent, map[string]string{
+			"holon.yaml":        "origin: [invalid\n",
+			"alpha/server.json": betaDesc,
+			"alpha/server.py":   pythonServer,
+		})
+		t.Chdir(filepath.Join(parent, "alpha"))
+		if _, err := runCLI(t, true, "check"); !strings.Contains(err.Error(), "holon.yaml") {
+			t.Fatalf("corrupt parent manifest check err = %v, want holon.yaml error", err)
+		}
+	})
+
+	t.Run("single app root ignores nested helper server.json", func(t *testing.T) {
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		testfiles.Write(t, root, map[string]string{
+			"server.json":        `{"name":"io.github.acme/web","version":"1.0.0","description":"Web","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"helper":{}}}}}}`,
+			"server.py":          pythonServer,
+			".gitignore":         "node_modules\n",
+			"package.json":       `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
+			"tsconfig.json":      tsconfig,
+			"helper/server.json": `{"name":"io.github.acme/helper","version":"1.0.0","description":"Helper"}`,
+			"helper/server.py":   pythonServer,
+		})
+		if err := os.Symlink(nodeModules, filepath.Join(root, "node_modules")); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(root)
+		if _, err := runCLI(t, true, "types", "generate"); !strings.Contains(err.Error(), "dependency helper has no server") {
+			t.Fatalf("root server.json unexpectedly resolved nested helper: %v", err)
 		}
 	})
 }

@@ -130,12 +130,18 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		}
 		if len(discovered) == 0 {
 			enc := enclosingProject(dir)
+			if enc.Err != nil {
+				return nil, "", enc.Err
+			}
 			c, err := consumer(enc.App, dir, enc.siblings, servers, resolve, requireRuntime, allowInstalled)
 			return []typegen.Consumer{c}, enc.File, err
 		}
 		apps = discovered
 		if len(apps) == 1 && isDir(apps[0].Path, dir) {
 			enc := enclosingProject(dir)
+			if enc.Err != nil {
+				return nil, "", enc.Err
+			}
 			originFile, siblingPaths = enc.File, enc.siblings
 			if enc.App != "" {
 				apps[0].Name = enc.App
@@ -250,6 +256,7 @@ type EnclosingWorkspace struct {
 	File     string
 	Dir      string
 	App      string
+	Err      error
 	siblings map[string]typegen.Path
 }
 
@@ -265,22 +272,56 @@ func EnclosingProject(dir string) EnclosingWorkspace {
 	return enclosingProject(resolved)
 }
 
+func sameCheckout(dir, parent string) bool {
+	root := typegen.CheckoutRoot(dir)
+	return root != "" && root == typegen.CheckoutRoot(parent)
+}
+
 func enclosingProject(dir string) EnclosingWorkspace {
-	working, _ := clientDir(".")
-	for _, from := range []string{filepath.Dir(dir), working} {
-		for root := from; root != ""; root = filepath.Dir(root) {
-			file := ProjectFile(root)
-			if file != "" {
-				if data, err := clientutil.ReadRegularFile(file, "manifest", 0); err == nil {
-					if project, err := manifest.Parse(data, file); err == nil {
-						apps := project.Apps
-						if len(apps) == 0 {
-							apps, _ = manifest.DiscoverApps(root)
-						}
-						if idx := slices.IndexFunc(apps, func(app manifest.App) bool {
-							return app.Path != "" && isDir(app.Path, dir)
-						}); idx >= 0 {
-							return EnclosingWorkspace{File: file, Dir: root, App: apps[idx].Name, siblings: siblingPathMap(apps, dir)}
+	seen := map[string]bool{}
+	for root := filepath.Dir(dir); root != "" && root != dir; root = filepath.Dir(root) {
+		seen[root] = true
+		if file := ProjectFile(root); file != "" {
+			data, err := clientutil.ReadRegularFile(file, "manifest", 0)
+			if err != nil {
+				return EnclosingWorkspace{File: file, Dir: root, Err: fmt.Errorf("read manifest %s: %w", file, err)}
+			}
+			project, err := manifest.Parse(data, file)
+			if err != nil {
+				return EnclosingWorkspace{File: file, Dir: root, Err: err}
+			}
+			apps := project.Apps
+			if len(apps) == 0 {
+				apps, err = manifest.DiscoverApps(root)
+				if err != nil {
+					return EnclosingWorkspace{File: file, Dir: root, Err: err}
+				}
+			}
+			if idx := slices.IndexFunc(apps, func(app manifest.App) bool {
+				return app.Path != "" && isDir(app.Path, dir)
+			}); idx >= 0 {
+				return EnclosingWorkspace{File: file, Dir: root, App: apps[idx].Name, siblings: siblingPathMap(apps, dir)}
+			}
+		}
+		if root == filepath.Dir(root) {
+			break
+		}
+	}
+	if working, err := clientDir("."); err == nil {
+		for root := working; root != ""; root = filepath.Dir(root) {
+			if !seen[root] {
+				if file := ProjectFile(root); file != "" {
+					if data, err := clientutil.ReadRegularFile(file, "manifest", 0); err == nil {
+						if project, err := manifest.Parse(data, file); err == nil {
+							apps := project.Apps
+							if len(apps) == 0 {
+								apps, _ = manifest.DiscoverApps(root)
+							}
+							if idx := slices.IndexFunc(apps, func(app manifest.App) bool {
+								return app.Path != "" && isDir(app.Path, dir)
+							}); idx >= 0 {
+								return EnclosingWorkspace{File: file, Dir: root, App: apps[idx].Name, siblings: siblingPathMap(apps, dir)}
+							}
 						}
 					}
 				}
@@ -291,9 +332,9 @@ func enclosingProject(dir string) EnclosingWorkspace {
 		}
 	}
 	parent := filepath.Dir(dir)
-	if parent != dir {
+	if parent != dir && ProjectFile(parent) == "" && sameCheckout(dir, parent) {
 		if _, err := os.Lstat(filepath.Join(parent, "server.json")); errors.Is(err, os.ErrNotExist) {
-			if apps, err := manifest.DiscoverApps(parent); err == nil && len(apps) > 1 {
+			if apps, err := manifest.DiscoverApps(parent); err == nil && len(apps) >= 1 {
 				if idx := slices.IndexFunc(apps, func(app manifest.App) bool {
 					return app.Path != "" && isDir(app.Path, dir)
 				}); idx >= 0 {

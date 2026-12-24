@@ -67,14 +67,18 @@ var (
 )
 
 type manifestSpec struct {
-	Origin      string
-	Apps        []manifestApp
-	discovered  []manifestApp
-	file        string
-	baseDir     string
-	discoverDir string
-	defaultApp  string
-	sources     []manifestApp
+	Origin            string
+	Apps              []manifestApp
+	discovered        []manifestApp
+	file              string
+	baseDir           string
+	discoverDir       string
+	startDir          string
+	watchManifestDirs []string
+	defaultApp        string
+	explicitFile      bool
+	implicitApps      bool
+	sources           []manifestApp
 }
 
 type resolvedApp struct {
@@ -179,6 +183,7 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 			p.discovered = discovered
 		}
 	}
+	p.implicitApps = len(args) == 0
 	if len(args) == 0 {
 		if p.defaultApp != "" {
 			if _, err := p.appLookup().app(p.defaultApp); err != nil {
@@ -194,6 +199,7 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 		}
 		return nil, nil
 	}
+	p.defaultApp = ""
 	lookup := p.appLookup()
 	for _, name := range names {
 		if _, err := lookup.app(name); err != nil {
@@ -204,8 +210,7 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 }
 
 type manifestAppLookup struct {
-	apps        map[string]manifestApp
-	fallbackDir string
+	apps map[string]manifestApp
 }
 
 func (p manifestSpec) appLookup() manifestAppLookup {
@@ -215,11 +220,7 @@ func (p manifestSpec) appLookup() manifestAppLookup {
 			lookup[app.Name] = app
 		}
 	}
-	fallbackDir := ""
-	if p.defaultApp != "" {
-		fallbackDir = p.baseDir
-	}
-	return manifestAppLookup{apps: lookup, fallbackDir: fallbackDir}
+	return manifestAppLookup{apps: lookup}
 }
 
 func (lookup manifestAppLookup) app(name string) (manifestApp, error) {
@@ -229,18 +230,7 @@ func (lookup manifestAppLookup) app(name string) (manifestApp, error) {
 	if app, ok := lookup.apps[name]; ok {
 		return app, nil
 	}
-	target := name
-	if lookup.fallbackDir != "" {
-		target = filepath.Join(lookup.fallbackDir, name)
-	}
-	p, err := filepath.Abs(target)
-	if err != nil {
-		return manifestApp{}, fmt.Errorf("unknown app %q", name)
-	}
-	if info, statErr := os.Lstat(filepath.Join(p, "server.json")); statErr != nil || !info.Mode().IsRegular() {
-		return manifestApp{}, fmt.Errorf("unknown app %q", name)
-	}
-	return manifestApp{App: manifest.App{Name: name, Path: p}}, nil
+	return manifestApp{}, fmt.Errorf("unknown app %q", name)
 }
 
 func resolveManifest(ctx context.Context, options buildOptions, manifest manifestSpec, deployed []protocol.App, apps ...string) (manifestSpec, error) {

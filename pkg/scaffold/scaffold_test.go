@@ -162,3 +162,30 @@ func TestWriteScaffoldsGoDockerfileAndDockerignore(t *testing.T) {
 		})
 	}
 }
+
+func TestDetectIgnoresProjectManifestOnlyDirectory(t *testing.T) {
+	for _, name := range []string{"holon.yaml", "holon.yml"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			testfiles.Write(t, dir, map[string]string{name: "origin: acme.holon.tools\n"})
+			langs, existing, err := Detect(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if existing || !slices.Equal(langs, Languages) {
+				t.Fatalf("Detect(%s-only) = (%v, %t), want (%v, false)", name, langs, existing, Languages)
+			}
+			if err := (Project{Dir: dir, Language: "py", Name: "io.github.acme/orders"}).Check(); err != nil {
+				t.Fatalf("Check(%s-only) = %v", name, err)
+			}
+			testfiles.Write(t, dir, map[string]string{"notes.txt": "keep\n"})
+			langs, existing, err = Detect(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !existing || len(langs) != 0 {
+				t.Fatalf("Detect(%s + notes.txt) = (%v, %t), want ([], true)", name, langs, existing)
+			}
+		})
+	}
+}
