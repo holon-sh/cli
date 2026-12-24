@@ -653,6 +653,23 @@ def get_item(id: str) -> str:
 		if output, err := check(t, app); err == nil || !strings.Contains(output, "TS18003") {
 			t.Fatalf("TS 5 unmatched include = %v, want TS18003\n%s", err, output)
 		}
+
+		t.Run("without ts.sys.getAccessibleFileSystemEntries", func(t *testing.T) {
+			t.Parallel()
+			legacy := typeScriptApp(t)
+			ok(t, os.Remove(filepath.Join(legacy, "node_modules", "typescript")))
+			put(t, legacy, "node_modules/typescript/package.json", `{"name":"typescript","version":"5.3.3","main":"./index.cjs"}`)
+			put(t, legacy, "node_modules/typescript/index.cjs", fmt.Sprintf("const ts = require(%q);\nconst sys = { ...ts.sys };\ndelete sys.getAccessibleFileSystemEntries;\nmodule.exports = { ...ts, sys };\n", ts5))
+			put(t, legacy, "package.json", `{"type":"module","dependencies":{"holon-sh":"^0.0.1"},"imports":{"#holon-sh":"./generated/holon-sh/index.mjs"}}`)
+			put(t, legacy, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","types":["node"],"allowImportingTsExtensions":true},"include":["src/**/*.ts"]}`)
+			put(t, legacy, "server.json", plain)
+			put(t, legacy, "src/main.ts", "import { apps } from \"#holon-sh\";\nexport const ready = Boolean(apps);\n")
+			accepts(t, legacy)
+			put(t, legacy, "src/main.ts", "import { apps } from \"#holon-sh\";\nexport const orders = apps.orders;\n")
+			if output, err := check(t, legacy); err == nil || !strings.Contains(output, "Property 'orders' does not exist") {
+				t.Fatalf("TS 5.3 undeclared app = %v\n%s", err, output)
+			}
+		})
 	})
 
 	t.Run("typescript 7.0 capability selection", func(t *testing.T) {

@@ -34,6 +34,33 @@ function unsupportedCompilerError(version) {
   return `checking without generated clients needs TypeScript 5 or TypeScript 7.1 or later; this project has ${version} (run holon types generate first)`;
 }
 
+function readDiskEntries(dir) {
+  try {
+    const files = [], directories = [];
+    for (const dirent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const name = dirent.name;
+      if (name === "." || name === "..") continue;
+      let isFile = dirent.isFile(), isDirectory = dirent.isDirectory();
+      if (dirent.isSymbolicLink()) {
+        try {
+          const stat = fs.statSync(p.join(dir, name));
+          isFile = stat.isFile();
+          isDirectory = stat.isDirectory();
+        } catch {
+          continue;
+        }
+      }
+      if (isFile) files.push(name);
+      else if (isDirectory) directories.push(name);
+    }
+    files.sort();
+    directories.sort();
+    return { files, directories };
+  } catch {
+    return { files: [], directories: [] };
+  }
+}
+
 function checkWithTS5(ts, cwd, config, entries) {
   const resolvePath = f => p.resolve(cwd, f || ".");
   const key = f => {
@@ -64,7 +91,7 @@ function checkWithTS5(ts, cwd, config, entries) {
   }
   const realpath = f => overlay.has(key(f)) || overlayDirs.has(key(f)) ? resolvePath(f) : (ts.sys.realpath ? ts.sys.realpath(f) : f);
   const getFileSystemEntries = dir => {
-    const disk = ts.sys.getAccessibleFileSystemEntries(dir);
+    const disk = readDiskEntries(resolvePath(dir));
     const virtual = overlayChildren.get(key(dir));
     if (!virtual) return disk;
     return {
