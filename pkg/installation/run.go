@@ -400,7 +400,11 @@ func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.Se
 	defer output.measure(accepted.Name, "rollout")()
 	session := accepted
 	for {
-		if session.UID != accepted.UID || len(protocol.ChangedApps(session.Apps, accepted.Apps)) != 0 || session.Generation < accepted.Generation {
+		replaced := len(protocol.ChangedApps(session.Apps, accepted.Apps)) != 0
+		if accepted.Operation != nil {
+			replaced = session.Operation == nil || session.Operation.ID != accepted.Operation.ID
+		}
+		if session.UID != accepted.UID || session.Generation < accepted.Generation || replaced {
 			return session, errors.New("deployment was superseded")
 		}
 		reportSessionProgress(session, output, true)
@@ -420,7 +424,7 @@ func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.Se
 
 func reportSessionProgress(session protocol.SessionResponse, output *progressOutput, rollout bool) {
 	headline, state := watching, ansi.ProgramStateIdle
-	if lifecyclePending(session) && session.Lifecycle != nil && session.Lifecycle.Hook != "" {
+	if lifecyclePending(session) && lifecycleCurrent(session) && session.Lifecycle.Hook != "" {
 		headline, state = strings.TrimSuffix("Running "+session.Lifecycle.Hook+" for "+session.Lifecycle.App, " for "), ansi.ProgramStateWorking
 	} else if rollout || lifecyclePending(session) {
 		headline, state = deployingApps, ansi.ProgramStateWorking
@@ -628,16 +632,20 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 	return protocol.SessionResponse{}, errors.New("execution kept changing after three write attempts")
 }
 
+func lifecycleCurrent(s protocol.SessionResponse) bool {
+	return s.Operation != nil && s.Lifecycle != nil && s.Lifecycle.ID == s.Operation.ID
+}
+
 func lifecyclePending(s protocol.SessionResponse) bool {
-	return s.Operation != nil && (s.Lifecycle == nil || s.Lifecycle.ID != s.Operation.ID || s.Lifecycle.Phase != protocol.PhaseSucceeded)
+	return s.Operation != nil && (!lifecycleCurrent(s) || s.Lifecycle.Phase != protocol.PhaseSucceeded)
 }
 
 func lifecycleFailed(s protocol.SessionResponse) bool {
-	return s.Operation != nil && s.Lifecycle != nil && s.Lifecycle.Phase == protocol.PhaseFailed && s.Lifecycle.Retry == s.Operation.Retry
+	return lifecycleCurrent(s) && s.Lifecycle.Phase == protocol.PhaseFailed && s.Lifecycle.Retry == s.Operation.Retry
 }
 
 func (m *Client) authorizeOperation(ctx context.Context, s protocol.SessionResponse) error {
-	if !lifecyclePending(s) || m.info.OAuth == nil || s.Lifecycle == nil || s.Lifecycle.ID != s.Operation.ID || s.Lifecycle.Hook == "" || s.Lifecycle.Phase == protocol.PhaseFailed {
+	if !lifecyclePending(s) || m.info.OAuth == nil || !lifecycleCurrent(s) || s.Lifecycle.Hook == "" || s.Lifecycle.Phase == protocol.PhaseFailed {
 		return nil
 	}
 	key := s.UID + "/" + s.Operation.ID

@@ -102,9 +102,9 @@ func TestRunDeployLifecycle(t *testing.T) {
 	var mu sync.Mutex
 	var existing, forceConflict, loseResponse bool
 	var desired protocol.AppsRequest
-	var written []protocol.App
+	var written, released []protocol.App
 	var sent *protocol.Revision
-	var rolloutFailure string
+	var rolloutFailure, failedOperation string
 	revision := 7
 	h := newRunHarness(t)
 	h.grantHost = "admin." + h.baseHost
@@ -136,7 +136,12 @@ func TestRunDeployLifecycle(t *testing.T) {
 					desired.Apps[1].Port = 4001
 				}
 			}
-			writeJSON(w, protocol.SessionResponse{Name: "production", UID: "production-uid", Apps: desired.Apps, Generation: gen, Revision: strconv.Itoa(revision), Conditions: conds})
+			session := protocol.SessionResponse{Name: "production", UID: "production-uid", Apps: desired.Apps, Generation: gen, Revision: strconv.Itoa(revision), Conditions: conds}
+			if failedOperation != "" && toolArgs(r)["revision"] != nil {
+				session.Apps, session.Operation = released, &protocol.LifecycleOperation{ID: failedOperation}
+				session.Lifecycle = &protocol.LifecycleStatus{ID: failedOperation, Phase: protocol.PhaseFailed, Message: "prod: no such file"}
+			}
+			writeJSON(w, session)
 		case protocol.ToolUpdateSession:
 			var input protocol.UpdateSessionRequest
 			if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
@@ -157,7 +162,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 				w.WriteHeader(http.StatusPreconditionFailed)
 				return
 			}
-			written = input.Desired.Apps
+			written, released = input.Desired.Apps, slices.Clone(desired.Apps)
 			desired.Apps = append(slices.DeleteFunc(desired.Apps, func(a protocol.App) bool {
 				return slices.ContainsFunc(written, func(u protocol.App) bool { return u.Name == a.Name })
 			}), written...)
@@ -167,10 +172,15 @@ func TestRunDeployLifecycle(t *testing.T) {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
-			writeJSON(w, protocol.SessionResponse{
+			accepted := protocol.SessionResponse{
 				Name: "production", UID: "production-uid", Apps: desired.Apps, Generation: int64(revision), Revision: strconv.Itoa(revision),
 				Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: "False", Reason: "Provisioning"}},
-			})
+			}
+			if failedOperation != "" {
+				accepted.Operation = &protocol.LifecycleOperation{ID: "deploy"}
+				accepted.Lifecycle = &protocol.LifecycleStatus{ID: "previous", Phase: protocol.PhaseFailed}
+			}
+			writeJSON(w, accepted)
 		}
 	}, protocol.ToolGetSession, protocol.ToolUpdateSession)
 	h.start(t)
@@ -287,10 +297,13 @@ func TestRunDeployLifecycle(t *testing.T) {
 		t.Errorf("deploy from a changed checkout sent revision %+v, want commit %s and dirty", sent, head)
 	}
 	mu.Unlock()
-	for _, sc := range []struct{ name, msg string }{{"progress deadline", "prod: unready replacement"}, {"superseded", ""}} {
+	for _, sc := range []struct{ name, operation, msg string }{
+		{"progress deadline", "", "prod: unready replacement"}, {"superseded", "", "superseded"},
+		{"rolled back", "deploy", "prod: no such file"}, {"superseded by a failed deploy", "later", "superseded"},
+	} {
 		t.Run(sc.name, func(t *testing.T) {
 			mu.Lock()
-			forceConflict, rolloutFailure = false, sc.name
+			forceConflict, rolloutFailure, failedOperation = false, sc.name, sc.operation
 			mu.Unlock()
 			output.Reset()
 			if err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, h.run); err == nil || sc.msg != "" && !strings.Contains(err.Error(), sc.msg) {
@@ -304,7 +317,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 	for _, sc := range []string{"disjoint update", "lost accepted response"} {
 		t.Run(sc, func(t *testing.T) {
 			mu.Lock()
-			desired, existing, rolloutFailure, forceConflict, loseResponse = protocol.AppsRequest{Apps: slices.Clone(initial)}, true, "", sc == "disjoint update", sc == "lost accepted response"
+			desired, existing, rolloutFailure, failedOperation, forceConflict, loseResponse = protocol.AppsRequest{Apps: slices.Clone(initial)}, true, "", "", sc == "disjoint update", sc == "lost accepted response"
 			mu.Unlock()
 			rc := h.run
 			rc.RegistryHTTPClient = httpClient(func(*http.Request) (*http.Response, error) {
