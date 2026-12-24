@@ -371,6 +371,16 @@ function collectSpecifiers(file, text, includeTypes = false, staticMode = "impor
       }
     }
   }
+  const hoistVars = (container, fnConsts, fnLoaders) => {
+    const scan = node => {
+      if (node !== container && ts.isFunctionLike(node)) return;
+      if (ts.isVariableDeclaration(node) && !(ts.getCombinedNodeFlags(node) & (ts.NodeFlags.Let | ts.NodeFlags.Const))) {
+        bindNames(node.name, n => { fnConsts[n] = undefined; fnLoaders[n] = false; });
+      }
+      ts.forEachChild(node, scan);
+    };
+    ts.forEachChild(container, scan);
+  };
   const typeOnlyBindings = bindings => bindings && "elements" in bindings && bindings.elements.length > 0 && bindings.elements.every(e => e.isTypeOnly);
   const visit = (node, consts, loaders) => {
     if (ts.isBlock(node) || ts.isCaseBlock(node) || ts.isFunctionLike(node) || ts.isCatchClause(node) || ts.isForStatement(node) || ts.isForInStatement(node) || ts.isForOfStatement(node) || ts.isClassExpression(node)) {
@@ -383,6 +393,7 @@ function collectSpecifiers(file, text, includeTypes = false, staticMode = "impor
         loaders[node.name.text] = false;
       }
       for (const p of node.parameters) bindNames(p.name, n => { consts[n] = undefined; loaders[n] = false; });
+      if (node.body) hoistVars(node.body, consts, loaders);
     }
     if (ts.isClassExpression(node) && node.name) {
       consts[node.name.text] = undefined;
@@ -390,8 +401,11 @@ function collectSpecifiers(file, text, includeTypes = false, staticMode = "impor
     }
     if (ts.isCatchClause(node) && node.variableDeclaration) bindNames(node.variableDeclaration.name, n => { consts[n] = undefined; loaders[n] = false; });
     if (ts.isVariableDeclaration(node)) {
-      const isConst = Boolean(ts.getCombinedNodeFlags(node) & ts.NodeFlags.Const);
-      bindNames(node.name, n => { consts[n] = undefined; loaders[n] = false; });
+      const flags = ts.getCombinedNodeFlags(node);
+      const isConst = Boolean(flags & ts.NodeFlags.Const);
+      if (flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) {
+        bindNames(node.name, n => { consts[n] = undefined; loaders[n] = false; });
+      }
       if (ts.isIdentifier(node.name) && node.initializer && ts.isStringLiteralLike(node.initializer) && isConst) {
         consts[node.name.text] = node.initializer.text;
       }
@@ -431,6 +445,7 @@ function collectSpecifiers(file, text, includeTypes = false, staticMode = "impor
     }
     ts.forEachChild(node, child => visit(child, consts, loaders));
   };
+  hoistVars(source, top, topLoaders);
   visit(source, top, topLoaders);
   return found;
 }
