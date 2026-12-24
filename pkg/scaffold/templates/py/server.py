@@ -1,24 +1,18 @@
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, TypedDict
 
-from mcp.server import MCPServer
-from mcp.server.apps import APP_MIME_TYPE
-from mcp.types import ToolAnnotations
+from holon.app import App, fn
 from pydantic import Field
 
-here = Path(__file__).parent
-frontend = here / "dist/web"
-view = "ui://{{.App}}/view.html"
 
-server = MCPServer("{{.Name}}", version="0.1.0", description="The {{.App}} app")
+class Greeting(TypedDict):
+    result: str
 
 
-@server.tool(annotations=ToolAnnotations(read_only_hint=True), meta={"ui": {"resourceUri": view}})
-def greet(name: Annotated[str, Field(description="Who to greet.")]) -> str:
+@fn.read(page=True)
+def greet(name: Annotated[str, Field(description="Who to greet.")]) -> Greeting:
     """Greet someone by name."""
-    return f"Hello, {name}!"
+    return {"result": f"Hello, {name}!"}
 
 
-@server.resource(view, name="View", mime_type=APP_MIME_TYPE)
-def read_view() -> str:
-    return (here / "dist/mcp/index.html").read_text()
+app = App(functions=[greet], page=Path(__file__).parent / "dist")

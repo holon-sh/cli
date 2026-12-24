@@ -598,6 +598,7 @@ fi
 	if _, err := os.Stat(filepath.Join(originOnly, "my-app", "holon.yaml")); !os.IsNotExist(err) {
 		t.Fatalf("init unexpectedly wrote my-app/holon.yaml: %v", err)
 	}
+	run(t, false, "check", filepath.Join(originOnly, "my-app"))
 	out = run(t, false, "init", "services/orders", "--lang", "ts")
 	if !strings.Contains(out, "holon dev orders=services/orders") {
 		t.Fatalf("nested origin-only init output:\n%s", out)
