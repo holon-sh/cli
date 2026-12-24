@@ -252,7 +252,10 @@ func normalized(schema json.RawMessage) string {
 		for k, member := range v {
 			switch k {
 			case "description", "title", "$comment", "examples":
-				delete(v, k)
+				switch member.(type) {
+				case string, []any:
+					delete(v, k)
+				}
 			case "required", "enum", "type":
 				if items, ok := member.([]any); ok {
 					slices.SortFunc(items, func(a, b any) int { return strings.Compare(encoded(a), encoded(b)) })

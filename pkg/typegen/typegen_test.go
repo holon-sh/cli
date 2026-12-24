@@ -219,6 +219,7 @@ func TestChanges(t *testing.T) {
 		{"everything gone", expected, &Metadata{Identity: expected.Identity, Schema: &Contract{}}, 4},
 		{"a property named like an annotation", expected, contract([]Tool{get(order, named), list}, order, order, order), 1},
 		{"a value named like an annotation", expected, contract([]Tool{get(order, untitled), list}, order, order, order), 1},
+		{"a custom keyword's schema named like an annotation", contract(nil, `{"x":{"title":{}}}`, order, order), contract(nil, `{"x":{"title":{"type":"string"}}}`, order, order), 1},
 		{"an output more", expected, contract([]Tool{get(order, order), typed}, order, order, order), 1},
 		{"a resource's contents", expected, contract(tools, named, order, order), 1},
 		{"an event's arguments", expected, contract(tools, order, named, order), 1},
