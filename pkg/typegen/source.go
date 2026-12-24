@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -277,14 +278,23 @@ func makesServer(root, entry string) (bool, error) {
 	if err != nil || serverMention.Match(data) {
 		return err == nil, err
 	}
+	project, here := os.DirFS(root), path.Dir(entry)
 	for _, imported := range localImport.FindAllStringSubmatch(string(data), -1) {
-		file := imported[1]
-		if file == "" {
-			file = strings.ReplaceAll(imported[2], ".", "/") + ".py"
+		module := strings.ReplaceAll(imported[2], ".", "/")
+		stems := []string{path.Join(here, module)}
+		if script := imported[1]; script != "" {
+			stems[0] = path.Join(here, strings.TrimSuffix(script, path.Ext(script)))
+		} else if !strings.HasPrefix(module, "/") {
+			stems = append(stems, module)
 		}
-		for _, base := range []string{root, filepath.Join(root, filepath.Dir(entry))} {
-			if data, err := os.ReadFile(filepath.Join(base, file)); err == nil && appMention.Match(data) {
-				return true, nil
+		for _, stem := range stems {
+			for _, pattern := range []string{stem + ".*", stem + "/index.*", stem + "/__init__.py"} {
+				files, _ := fs.Glob(project, pattern)
+				for _, file := range files {
+					if data, err := fs.ReadFile(project, file); err == nil && appMention.Match(data) {
+						return true, nil
+					}
+				}
 			}
 		}
 	}
