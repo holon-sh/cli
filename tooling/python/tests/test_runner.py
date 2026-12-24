@@ -58,9 +58,7 @@ def write(directory: Path, files: dict[str, str]) -> Path:
     return directory
 
 
-def extract(
-    root: Path, entry: str = "server.py", clients: dict[str, str] | None = None
-) -> dict:
+def extract(root: Path, entry: str = "server.py") -> dict:
     run = subprocess.run(
         [
             sys.executable,
@@ -68,7 +66,7 @@ def extract(
             str(root),
             entry,
             "{}",
-            json.dumps(clients or {}),
+            "{}",
             "tools/list",
         ],
         capture_output=True,
@@ -85,8 +83,8 @@ def extract(
     }
 
 
-def tools(root: Path, entry: str, clients: dict[str, str] | None = None) -> list[str]:
-    return sorted(tool["name"] for tool in extract(root, entry, clients)["tools"])
+def tools(root: Path, entry: str) -> list[str]:
+    return sorted(tool["name"] for tool in extract(root, entry)["tools"])
 
 
 def test_the_bundle_extracts_each_servers_catalog(tmp_path):
@@ -177,18 +175,3 @@ def test_a_nested_server_loads_as_a_module_of_its_package(tmp_path):
         "src/app.py": APP,
     }
     assert tools(write(tmp_path, files), "src/server.py") == ["extra", "lookup"]
-
-
-def test_a_client_loads_without_its_parent_package(tmp_path):
-    source = """
-        from generated.apps import label
-        from mcp.server import MCPServer
-        server = MCPServer("orders")
-        @server.tool(name=label)
-        def ping() -> str:
-            return "ok"
-    """
-    clients = {"generated/apps/__init__.py": "label = 'stubbed'"}
-    assert tools(write(tmp_path, {"server.py": source}), "server.py", clients) == [
-        "stubbed"
-    ]

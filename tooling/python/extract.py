@@ -36,17 +36,15 @@ class Clients(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     def find_spec(
         self, name: str, path: Sequence[str] | None, target: ModuleType | None = None
     ) -> importlib.machinery.ModuleSpec | None:
-        client = name in self.clients
-        if client or any(module.startswith(f"{name}.") for module in self.clients):
+        if name in self.clients:
             spec = importlib.machinery.PathFinder.find_spec(name, path, target)
-            if spec is None or (client and spec.origin is None):
-                return importlib.machinery.ModuleSpec(name, self, is_package=True)
+            if spec is None or spec.origin is None:
+                return importlib.machinery.ModuleSpec(name, self)
         return None
 
     def exec_module(self, module: ModuleType) -> None:
-        if module.__name__ in self.clients:
-            filename, source = self.clients[module.__name__]
-            exec(compile(source, filename, "exec"), module.__dict__)  # noqa: S102
+        filename, source = self.clients[module.__name__]
+        exec(compile(source, filename, "exec"), module.__dict__)  # noqa: S102
 
 
 class FrozenDatetime(datetime.datetime):
