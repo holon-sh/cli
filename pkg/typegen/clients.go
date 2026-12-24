@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -164,6 +165,22 @@ func writeSlot(dir, target string, files map[string][]byte) error {
 		return err
 	}
 	return os.RemoveAll(backup)
+}
+
+func stageSlot(dir, target string, files map[string][]byte) (restore func(), err error) {
+	written, err := validateSlot(dir, target)
+	if err != nil {
+		return nil, err
+	}
+	return func() {
+		if len(written) > 0 {
+			_ = writeSlot(dir, target, written)
+			return
+		}
+		directory := slotDirectory(dir, target)
+		_ = os.RemoveAll(directory)
+		_ = os.Remove(filepath.Dir(directory))
+	}, writeSlot(dir, target, files)
 }
 
 type slotFiles struct {
@@ -333,6 +350,17 @@ type typeScriptEntry struct {
 	Alias    string
 	Prepared bool
 	Kinds    []string
+	Contract *Contract
+}
+
+func (e typeScriptEntry) Annotations() map[string]json.RawMessage {
+	annotations := map[string]json.RawMessage{}
+	for _, tool := range e.Contract.Tools {
+		if tool.Annotations != nil {
+			annotations[tool.Name] = tool.Annotations
+		}
+	}
+	return annotations
 }
 
 func (e typeScriptEntry) Type(kind, name string) string {
@@ -349,7 +377,7 @@ var (
 {{end}}{{end}}{{end}}export { ToolCallError } from "{{.Runtime}}";
 const identity = {{literal .Identity}};
 const requires = {
-{{range $app := .Apps}}{{if not .Prepared}}  {{literal .Alias}}: { {{range $i, $kind := .Kinds}}{{if $i}}, {{end}}{{$kind}}: {{$kind}}{{$app.Index}}{{end}} },
+{{range $app := .Apps}}{{if not .Prepared}}  {{literal .Alias}}: { {{range $i, $kind := .Kinds}}{{if $i}}, {{end}}{{$kind}}: {{$kind}}{{$app.Index}}{{end}}{{with .Annotations}}, annotations: {{literal .}}{{end}} },
 {{end}}{{end}}};
 {{if not .Page}}export const apps = create(identity, requires{{with .Own}}, {{literal .}}{{end}});
 {{else if .Own}}export const connect = options => open({ identity, own: {{literal .Own}}, contract: requires[{{literal .Own}}], endpoint: {{literal .Endpoint}} }, options);
@@ -378,7 +406,7 @@ func typeScriptSlot(target string, identity Identity, app, own string, contracts
 	slot := slotFiles{target, map[string][]byte{}, map[string]string{}}
 	var apps []typeScriptEntry
 	for i, alias := range slices.Sorted(maps.Keys(contracts)) {
-		entry := typeScriptEntry{Index: i, Alias: alias, Prepared: target == TargetTS && alias == own}
+		entry := typeScriptEntry{Index: i, Alias: alias, Prepared: target == TargetTS && alias == own, Contract: contracts[alias]}
 		for j, tools := range contracts[alias].lists() {
 			if j != toolKind && (len(tools) == 0 || entry.Prepared) {
 				continue

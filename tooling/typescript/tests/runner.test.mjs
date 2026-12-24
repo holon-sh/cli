@@ -17,9 +17,9 @@ const writeFiles = (root, entries) => {
 const tooling = realpathSync(mkdtempSync(join(tmpdir(), "holon-tooling-")));
 after(() => rmSync(tooling, { recursive: true, force: true }));
 writeFiles(tooling, unzipSync(readFileSync(new URL("../../../pkg/tooling/cli-tooling-ts.zip", import.meta.url))));
+const runner = (...read) => ["--permission", "--disallow-code-generation-from-strings", ...[tooling, ...read].map(dir => `--allow-fs-read=${dir}`), "--experimental-vm-modules", "--no-warnings", join(tooling, "runner.mjs")];
 const extract = (path, entry, { clients = {}, env = process.env, read = [path] } = {}) => {
-  const flags = ["--permission", "--disallow-code-generation-from-strings", ...[tooling, ...read].map(dir => `--allow-fs-read=${dir}`), "--experimental-vm-modules", "--no-warnings"];
-  const { status, stdout, stderr } = spawnSync(process.execPath, [...flags, join(tooling, "runner.mjs"), path, entry, "{}", JSON.stringify(clients), "tools/list"], { encoding: "utf8", env });
+  const { status, stdout, stderr } = spawnSync(process.execPath, [...runner(...read), path, entry, "{}", JSON.stringify(clients), "tools/list"], { encoding: "utf8", env });
   assert.ok([0, 2, 3].includes(status), stderr);
   if (status !== 0) return { diagnostic: stderr };
   const parsed = JSON.parse(stdout);
@@ -129,4 +129,50 @@ test("factory errors inside createMcpHandler surface a non-empty diagnostic inst
   assert.match(dup, /already registered[\s\S]*\/dup\.ts:/);
   assert.doesNotMatch(dup, /Version negotiation failed/);
   assert.ok(extract(app, "blank.ts").diagnostic, "blank factory throw must not report empty list error");
+});
+
+const extractSigned = app =>
+  spawnSync(process.execPath, [join(tooling, "extract.mjs"), ...runner(app), app, "server.ts", "{}", "{}", "tools/list"], { encoding: "utf8" });
+const signingPackage = signatures => ({
+  "package.json": '{"type":"module","dependencies":{"holon-sh":"^0.0.1"}}',
+  "tsconfig.json": "{}",
+  "node_modules/holon-sh/package.json": '{"name":"holon-sh","type":"module","exports":{"./app":"./app.mjs","./signatures":"./signatures.mjs"}}',
+  "node_modules/holon-sh/signatures.mjs": signatures,
+});
+
+test("a server's signatures reach the file that calls the SDK", t => {
+  const signatures = { version: 1, files: { "src/tools.ts": { greet: { description: "Greets." } } } };
+  const app = application(t, {
+    ...signingPackage(`export const deriveAll = () => (${JSON.stringify(signatures)});`),
+    "node_modules/holon-sh/app.mjs": `import { relative } from "node:path";
+import { fileURLToPath } from "node:url";
+import { getCallSites } from "node:util";
+import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
+export function newApp() {
+  const { scriptName } = getCallSites().find(site => site.scriptName !== import.meta.url);
+  const { greet } = globalThis[Symbol.for("holon.signatures")].files[relative(process.cwd(), fileURLToPath(scriptName))];
+  return createMcpHandler(() => {
+    const server = new McpServer({ name: "orders", version: "1" });
+    server.registerTool("greet", greet, () => ({ content: [] }));
+    return server;
+  });
+}`,
+    "src/tools.ts": 'import { newApp } from "holon-sh/app";\nexport const app = newApp();\n',
+    "server.ts": 'export { app as default } from "./src/tools.ts";\n',
+  });
+  const { status, stdout, stderr } = extractSigned(app);
+  assert.equal(status, 0, stderr);
+  const served = JSON.parse(stdout);
+  assert.equal(served.lists["tools/list"].pages[0].tools[0].description, "Greets.");
+  assert.deepEqual(served.signatures, signatures);
+});
+
+test("signatures that cannot be derived fail only a server that needs them", t => {
+  const app = application(t, { ...signingPackage('export function deriveAll() { throw Object.assign(new Error("install typescript"), { name: "MissingTypeScript" }); }'), "server.ts": "export default {};" });
+  const { status, stderr } = extractSigned(app);
+  assert.deepEqual([status, stderr.trimEnd().split("\n").at(-1)], [3, "typescript"]);
+  writeFileSync(join(app, "server.ts"), mcpServer("orders", "", "server.registerTool(\"read\", {}, () => ({ content: [] }));"));
+  const plain = extractSigned(app);
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.equal(JSON.parse(plain.stdout).lists["tools/list"].pages[0].tools[0].name, "read");
 });

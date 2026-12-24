@@ -63,10 +63,52 @@ func (c commandConfig) buildOptions(manager *Client, host protocol.Host) buildOp
 	return buildOptions{manager: manager, host: host, HTTPClient: c.RegistryHTTPClient, Env: c.Auth.Env, output: c.output}
 }
 
+func canonicalDir(dir string) (string, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved, nil
+	}
+	return abs, nil
+}
+
+func canonicalFile(file string) string {
+	if file == "" {
+		return ""
+	}
+	if dir, err := canonicalDir(filepath.Dir(file)); err == nil {
+		return filepath.Join(dir, filepath.Base(file))
+	}
+	return file
+}
+
 func resolveManifestFile(arg string) (manifestSpec, error) {
+	return resolveManifestFileIn(arg, ".")
+}
+
+func resolveManifestFileIn(arg, workDir string) (manifestSpec, error) {
+	explicitFile := arg != ""
+	startDir, defaultApp := "", ""
 	if arg == "" {
-		if arg = cli.ProjectFile("."); arg == "" {
-			return manifestSpec{}, nil
+		var err error
+		if startDir, err = canonicalDir(workDir); err != nil {
+			return manifestSpec{}, fmt.Errorf("resolve working directory: %w", err)
+		}
+		if arg = cli.ProjectFile(startDir); arg == "" {
+			ws := cli.EnclosingProject(startDir)
+			if ws.Err != nil {
+				return manifestSpec{}, ws.Err
+			}
+			if ws.App != "" {
+				if ws.File == "" {
+					return manifestSpec{baseDir: ws.Dir, discoverDir: ws.Dir, startDir: startDir, defaultApp: ws.App}, nil
+				}
+				arg, defaultApp = ws.File, ws.App
+			} else {
+				return manifestSpec{baseDir: startDir, discoverDir: startDir, startDir: startDir}, nil
+			}
 		}
 	}
 	absolute, err := filepath.Abs(arg)
@@ -77,7 +119,12 @@ func resolveManifestFile(arg string) (manifestSpec, error) {
 	if err != nil {
 		return manifestSpec{}, fmt.Errorf("read manifest %s: %w", absolute, err)
 	}
-	return parseManifest(data, absolute)
+	absolute = canonicalFile(absolute)
+	spec, err := parseManifest(data, absolute)
+	spec.startDir = startDir
+	spec.defaultApp = defaultApp
+	spec.explicitFile = explicitFile
+	return spec, err
 }
 
 func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config commandConfig, devOpts devOptions) error {
@@ -111,9 +158,12 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 		return err
 	}
 	dev := &devLoop{
-		buildOptions: options, apps: config.apps, watch: config.watch, manifest: resolved, started: time.Now(),
+		buildOptions: options, auth: config.Auth, apps: config.apps, watch: config.watch, manifest: resolved, started: time.Now(),
 		session: session, sent: map[string]string{}, hooked: map[string]string{}, recording: map[string]context.CancelCauseFunc{},
 		prepared: map[string]*typegen.Prepared{}, served: map[string]bool{},
+	}
+	if devOpts.ttl == nil {
+		dev.recordPath = recordPath
 	}
 	if dev.unlock, err = lockSources(resolved); err != nil {
 		return err
@@ -183,7 +233,7 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 		return err
 	}
 	err = dev.run(ctx, stdout)
-	_ = writePrivateFile(recordPath, true, []byte(dev.session.Name))
+	_ = writePrivateFile(manager.sessionRecordPath(dev.manifest, dev.apps), true, []byte(dev.session.Name))
 	return err
 }
 
@@ -194,9 +244,23 @@ func deleteSessionWithTimeout(ctx context.Context, manager *Client, name, uid st
 }
 
 func (m *Client) sessionRecordPath(manifest manifestSpec, selection []string) string {
-	fields := []string{m.baseURL, manifest.file}
+	keyPath := canonicalFile(manifest.file)
+	if keyPath == "" && manifest.baseDir != "" {
+		if resolved, err := canonicalDir(manifest.baseDir); err == nil {
+			keyPath = resolved
+		} else {
+			keyPath = manifest.baseDir
+		}
+	}
+	fields := []string{m.baseURL, keyPath}
 	for _, app := range manifest.sources {
-		fields = append(fields, app.Name, app.Path)
+		appPath := app.Path
+		if appPath != "" {
+			if resolved, err := canonicalDir(appPath); err == nil {
+				appPath = resolved
+			}
+		}
+		fields = append(fields, app.Name, appPath, app.remote)
 	}
 	fields = append(fields, strings.Join(selection, "\x00"))
 	return filepath.Join(filepath.Dir(m.statePath), digest.FromString(strings.Join(fields, "\x00")).Encoded()+".dev-session")

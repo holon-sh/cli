@@ -30,6 +30,15 @@ LOW_LEVEL = """
         return types.ListToolsResult(tools=[types.Tool(name="lookup", input_schema={"type": "object"})])
     server = Server("low", on_list_tools=tools, lifespan=lifespan)
 """
+APP = """
+    from mcp.server import MCPServer
+    class App(MCPServer):
+        __holon_app__ = True
+    app = App("orders")
+    @app.tool()
+    def lookup(id: str) -> str:
+        return id
+"""
 FROZEN = """
     import os, random, time
     from datetime import datetime
@@ -72,6 +81,10 @@ def extract(root: Path, entry: str = "server.py") -> dict:
         "diagnostic": run.stderr,
         "missing": run.stderr.splitlines()[-1] if run.returncode == 3 else None,
     }
+
+
+def tools(root: Path, entry: str) -> list[str]:
+    return sorted(tool["name"] for tool in extract(root, entry)["tools"])
 
 
 def test_the_bundle_extracts_each_servers_catalog(tmp_path):
@@ -135,3 +148,30 @@ def test_module_must_expose_server_attribute(tmp_path):
         assert "LookupError" in result["diagnostic"], result
         assert "module attribute server" in result["diagnostic"], result
         assert expected in result["diagnostic"], result
+
+
+def test_a_server_is_preferred_to_an_app(tmp_path):
+    source = (
+        APP
+        + """
+    server = MCPServer("primary")
+    @server.tool()
+    def primary() -> str:
+        return "ok"
+"""
+    )
+    assert tools(write(tmp_path, {"server.py": source}), "server.py") == ["primary"]
+
+
+def test_a_nested_server_loads_as_a_module_of_its_package(tmp_path):
+    files = {
+        "src/__init__.py": """
+            from .server import app
+            @app.tool()
+            def extra() -> str:
+                return "ok"
+        """,
+        "src/server.py": "from .app import app",
+        "src/app.py": APP,
+    }
+    assert tools(write(tmp_path, files), "src/server.py") == ["extra", "lookup"]

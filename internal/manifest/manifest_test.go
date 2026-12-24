@@ -1,0 +1,139 @@
+package manifest
+
+import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/holon-sh/cli/internal/testfiles"
+)
+
+func TestParseOptionalApps(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "holon.yaml")
+
+	got, err := Parse([]byte("origin: chakra.holon.tools\n"), file)
+	if err != nil {
+		t.Fatalf("Parse origin-only manifest: %v", err)
+	}
+	if got.Origin != "chakra.holon.tools" || len(got.Apps) != 0 {
+		t.Fatalf("got = %+v", got)
+	}
+
+	if _, err := Parse([]byte("{}\n"), file); err == nil || !strings.Contains(err.Error(), "origin or at least one app") {
+		t.Fatalf("empty manifest err = %v", err)
+	}
+	if _, err := Parse([]byte("origin: http://bad/path\n"), file); err == nil || !strings.Contains(err.Error(), "origin") {
+		t.Fatalf("invalid origin-only manifest err = %v", err)
+	}
+}
+
+func TestDiscoverApps(t *testing.T) {
+	t.Run("single app uses descriptor tail over checkout directory name", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "checkout-123")
+		testfiles.Write(t, dir, map[string]string{
+			"server.json": `{"name":"io.github.acme/orders","version":"1.0.0","description":"Orders"}`,
+		})
+		got, err := DiscoverApps(dir)
+		if err != nil {
+			t.Fatalf("DiscoverApps: %v", err)
+		}
+		want := []App{{Name: "orders", Path: dir}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("single app falls back to bare name and directory name", func(t *testing.T) {
+		bareDir := filepath.Join(t.TempDir(), "checkout-1")
+		testfiles.Write(t, bareDir, map[string]string{
+			"server.json": `{"name":"billing","version":"1.0.0","description":"Billing"}`,
+		})
+		got, err := DiscoverApps(bareDir)
+		if err != nil || !reflect.DeepEqual(got, []App{{Name: "billing", Path: bareDir}}) {
+			t.Fatalf("bare name = %+v, %v", got, err)
+		}
+
+		fallbackDir := filepath.Join(t.TempDir(), "my-app")
+		testfiles.Write(t, fallbackDir, map[string]string{
+			"server.json": `{"name":"io.github.acme/auth","version":"1.0.0","description":"Reserved tail"}`,
+		})
+		got, err = DiscoverApps(fallbackDir)
+		if err != nil || !reflect.DeepEqual(got, []App{{Name: "my-app", Path: fallbackDir}}) {
+			t.Fatalf("fallback = %+v, %v", got, err)
+		}
+
+		badDir := filepath.Join(t.TempDir(), "auth")
+		testfiles.Write(t, badDir, map[string]string{
+			"server.json": `{"name":"io.github.acme/auth","version":"1.0.0","description":"Reserved both"}`,
+		})
+		if _, err := DiscoverApps(badDir); err == nil {
+			t.Fatal("DiscoverApps accepted reserved app name")
+		}
+	})
+
+	t.Run("single app rejects symlinked server.json", func(t *testing.T) {
+		root := t.TempDir()
+		target := filepath.Join(root, "real.json")
+		appDir := filepath.Join(root, "orders")
+		testfiles.Write(t, root, map[string]string{"real.json": `{"name":"io.github.acme/orders","version":"1.0.0"}`})
+		if err := os.MkdirAll(appDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(appDir, "server.json")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := DiscoverApps(appDir); err == nil || !strings.Contains(err.Error(), "regular file") {
+			t.Fatalf("symlink err = %v", err)
+		}
+	})
+
+	t.Run("multi app skips hidden, node_modules, invalid, non-dir, and symlinked entries", func(t *testing.T) {
+		root := t.TempDir()
+		testfiles.Write(t, root, map[string]string{
+			"alpha/server.json":        `{"name":"io.github.acme/alpha","version":"1.0.0"}`,
+			"beta/server.json":         `{"name":"io.github.acme/beta","version":"1.0.0"}`,
+			".hidden/server.json":      `{"name":"io.github.acme/hidden","version":"1.0.0"}`,
+			"node_modules/server.json": `{"name":"io.github.acme/mod","version":"1.0.0"}`,
+			"Bad_Name/server.json":     `{"name":"io.github.acme/bad","version":"1.0.0"}`,
+			"auth/server.json":         `{"name":"io.github.acme/auth","version":"1.0.0"}`,
+			"empty/README.md":          "not an app",
+			"plain-file":               "not a dir",
+		})
+		if err := os.Symlink(filepath.Join(root, "alpha"), filepath.Join(root, "linked-dir")); err != nil {
+			t.Fatal(err)
+		}
+		linkedDesc := filepath.Join(root, "linked-desc")
+		if err := os.MkdirAll(linkedDesc, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(root, "alpha", "server.json"), filepath.Join(linkedDesc, "server.json")); err != nil {
+			t.Fatal(err)
+		}
+		got, err := DiscoverApps(root)
+		if err != nil {
+			t.Fatalf("DiscoverApps: %v", err)
+		}
+		want := []App{
+			{Name: "alpha", Path: filepath.Join(root, "alpha")},
+			{Name: "beta", Path: filepath.Join(root, "beta")},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("nested server directory under single app is not treated as multi-app", func(t *testing.T) {
+		root := t.TempDir()
+		testfiles.Write(t, root, map[string]string{
+			"package.json":       `{"type":"module"}`,
+			"server/server.json": `{"name":"io.github.acme/orders","version":"1.0.0"}`,
+		})
+		got, err := DiscoverApps(root)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("nested server = %+v, %v; want empty", got, err)
+		}
+	})
+}

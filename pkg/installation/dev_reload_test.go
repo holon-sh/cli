@@ -2,6 +2,7 @@ package installation
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -16,10 +17,13 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
+	"github.com/holon-sh/cli/internal/manifest"
 	"github.com/holon-sh/cli/internal/testfiles"
+	sharedcli "github.com/holon-sh/cli/pkg/cli"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
@@ -759,4 +763,1241 @@ func TestDevPreDeployHookAndBindings(t *testing.T) {
 			t.Fatalf("binding provider reload failed contract generation: stderr=%q", f.stderr.String())
 		}
 	})
+}
+
+func TestDevReloadWithoutManifest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		parent := must(filepath.EvalSymlinks(t.TempDir()))(t)
+		root := filepath.Join(parent, "checkout-123")
+		testfiles.Write(t, root, map[string]string{
+			"server.json":    `{"name":"io.github.acme/orders","version":"1.0.0","description":"Orders"}`,
+			"server.py":      "app = None",
+			"tools.py":       "first",
+			"pyproject.toml": strings.ReplaceAll(alphaProject, "alpha", "orders"),
+			"uv.lock":        strings.ReplaceAll(alphaLock, "alpha", "orders"),
+		})
+		t.Chdir(root)
+
+		h := newRunHarness(t)
+		h.grantHost = "dev." + h.baseHost
+		var mu sync.Mutex
+		var served []protocol.App
+		var updates, revision int
+		changed := make(chan struct{})
+		running := map[string][]byte{}
+		session := func() protocol.SessionResponse {
+			return protocol.SessionResponse{
+				Name: "gentle-otter-482", UID: sessionUID, Apps: served, Revision: strconv.Itoa(revision),
+				Endpoints:  []protocol.SessionEndpoint{{Name: "orders"}},
+				Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: "True", Reason: "Ready"}},
+			}
+		}
+		h.control.on(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			var input struct {
+				Apps    []protocol.App `json:"apps"`
+				Desired struct {
+					Apps []protocol.App `json:"apps"`
+				} `json:"desired"`
+				Revision string `json:"revision"`
+			}
+			ok(t, json.NewDecoder(r.Body).Decode(&input))
+			switch toolName(r) {
+			case protocol.ToolCreateSession:
+				served = input.Apps
+			case protocol.ToolUpdateSession:
+				served = input.Desired.Apps
+				updates++
+				revision++
+				close(changed)
+				changed = make(chan struct{})
+			case protocol.ToolGetSession:
+				for input.Revision == strconv.Itoa(revision) && r.Context().Err() == nil {
+					ch := changed
+					mu.Unlock()
+					select {
+					case <-ch:
+					case <-r.Context().Done():
+					}
+					mu.Lock()
+				}
+			}
+			writeJSON(w, session())
+		}, protocol.ToolCreateSession, protocol.ToolGetSession, protocol.ToolRenewSession, protocol.ToolUpdateSession)
+		h.control.on(func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, json.RawMessage(servedContract))
+		}, protocol.ToolGetAppContract)
+		h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			running[r.PathValue("app")] = body
+			mu.Unlock()
+			writeJSON(w, protocol.ReloadAppResult{Output: installed})
+		})
+		h.startSynced(t)
+
+		_, stderr, stop := startDev(t, h.run)
+		defer func() { _ = stop() }()
+		await := func(check func() bool) {
+			t.Helper()
+			for range 200 {
+				synctest.Wait()
+				if check() {
+					return
+				}
+				time.Sleep(time.Second)
+			}
+			t.Fatalf("condition not met; stderr=%q", stderr.String())
+		}
+		await(func() bool { return strings.Contains(stderr.String(), "Watching for changes.") })
+		mu.Lock()
+		if len(served) != 1 || served[0].Name != "orders" || len(served[0].Egress) != 0 {
+			mu.Unlock()
+			t.Fatalf("initial served = %+v", served)
+		}
+		mu.Unlock()
+
+		h.files.save(t, root, map[string]string{
+			"server.json": `{"name":"io.github.acme/orders","version":"1.0.0","description":"Orders","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"egress":[{"host":"api.example.com","ports":[443]}]}}}}`,
+		})
+		await(func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return updates >= 1 && len(served) == 1 && len(served[0].Egress) == 1 && served[0].Egress[0].Host == "api.example.com"
+		})
+	})
+
+	t.Run("origin-only multi-app adds required sibling on server.json edit", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			root := must(filepath.EvalSymlinks(t.TempDir()))(t)
+			h := newRunHarness(t)
+			h.grantHost = "dev." + h.baseHost
+			testfiles.Write(t, root, map[string]string{
+				manifestFileName:       "origin: " + h.origin() + "\n",
+				"alpha/server.json":    `{"name":"io.github.acme/alpha","version":"1.0.0","description":"Alpha"}`,
+				"alpha/server.py":      "app = None",
+				"alpha/pyproject.toml": alphaProject,
+				"alpha/uv.lock":        alphaLock,
+				"beta/server.json":     `{"name":"io.github.acme/beta","version":"1.0.0","description":"Beta"}`,
+				"beta/server.py":       "app = None",
+				"beta/pyproject.toml":  strings.ReplaceAll(alphaProject, "alpha", "beta"),
+				"beta/uv.lock":         strings.ReplaceAll(alphaLock, "alpha", "beta"),
+			})
+			t.Chdir(root)
+
+			var mu sync.Mutex
+			var served []protocol.App
+			var updates, revision int
+			changed := make(chan struct{})
+			session := func() protocol.SessionResponse {
+				return protocol.SessionResponse{
+					Name: "gentle-otter-482", UID: sessionUID, Apps: served, Revision: strconv.Itoa(revision),
+					Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: "True", Reason: "Ready"}},
+				}
+			}
+			h.control.on(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				var input struct {
+					Apps    []protocol.App `json:"apps"`
+					Desired struct {
+						Apps []protocol.App `json:"apps"`
+					} `json:"desired"`
+					Revision string `json:"revision"`
+				}
+				ok(t, json.NewDecoder(r.Body).Decode(&input))
+				switch toolName(r) {
+				case protocol.ToolCreateSession:
+					served = input.Apps
+				case protocol.ToolUpdateSession:
+					served = input.Desired.Apps
+					updates++
+					revision++
+					close(changed)
+					changed = make(chan struct{})
+				case protocol.ToolGetSession:
+					for input.Revision == strconv.Itoa(revision) && r.Context().Err() == nil {
+						ch := changed
+						mu.Unlock()
+						select {
+						case <-ch:
+						case <-r.Context().Done():
+						}
+						mu.Lock()
+					}
+				}
+				writeJSON(w, session())
+			}, protocol.ToolCreateSession, protocol.ToolGetSession, protocol.ToolRenewSession, protocol.ToolUpdateSession)
+			h.control.on(func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, json.RawMessage(servedContract))
+			}, protocol.ToolGetAppContract)
+			h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, protocol.ReloadAppResult{Output: installed})
+			})
+			h.startSynced(t)
+			testfiles.Write(t, h.run.Auth.ConfigDir, map[string]string{"config.json": `{"origin":"https://wrong.example"}`})
+
+			_, stderr, stop := startDev(t, h.run, "alpha")
+			defer func() { _ = stop() }()
+			await := func(check func() bool) {
+				t.Helper()
+				for range 200 {
+					synctest.Wait()
+					if check() {
+						return
+					}
+					time.Sleep(time.Second)
+				}
+				t.Fatalf("condition not met; stderr=%q", stderr.String())
+			}
+			await(func() bool { return strings.Contains(stderr.String(), "Watching for changes.") })
+			mu.Lock()
+			if len(served) != 1 || served[0].Name != "alpha" {
+				mu.Unlock()
+				t.Fatalf("initial served = %+v", served)
+			}
+			mu.Unlock()
+
+			h.files.save(t, root, map[string]string{
+				"alpha/server.json": `{"name":"io.github.acme/alpha","version":"1.0.0","description":"Alpha","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"requires":{"beta":{}}}}}}`,
+			})
+			await(func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				return updates >= 1 && len(served) == 2 &&
+					slices.ContainsFunc(served, func(a protocol.App) bool { return a.Name == "alpha" }) &&
+					slices.ContainsFunc(served, func(a protocol.App) bool { return a.Name == "beta" })
+			})
+		})
+	})
+
+	t.Run("origin-only dev session discovers newly added sibling app", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			root := must(filepath.EvalSymlinks(t.TempDir()))(t)
+			h := newRunHarness(t)
+			h.grantHost = "dev." + h.baseHost
+			testfiles.Write(t, root, map[string]string{
+				manifestFileName:       "origin: " + h.origin() + "\n",
+				"alpha/server.json":    `{"name":"io.github.acme/alpha","version":"1.0.0","description":"Alpha"}`,
+				"alpha/server.py":      "app = None",
+				"alpha/pyproject.toml": alphaProject,
+				"alpha/uv.lock":        alphaLock,
+			})
+			t.Chdir(root)
+
+			var mu sync.Mutex
+			var served []protocol.App
+			var updates, revision int
+			changed := make(chan struct{})
+			session := func() protocol.SessionResponse {
+				return protocol.SessionResponse{
+					Name: "gentle-otter-482", UID: sessionUID, Apps: served, Revision: strconv.Itoa(revision),
+					Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: "True", Reason: "Ready"}},
+				}
+			}
+			h.control.on(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				var input struct {
+					Apps    []protocol.App `json:"apps"`
+					Desired struct {
+						Apps []protocol.App `json:"apps"`
+					} `json:"desired"`
+					Revision string `json:"revision"`
+				}
+				ok(t, json.NewDecoder(r.Body).Decode(&input))
+				switch toolName(r) {
+				case protocol.ToolCreateSession:
+					served = input.Apps
+				case protocol.ToolUpdateSession:
+					served = input.Desired.Apps
+					updates++
+					revision++
+					close(changed)
+					changed = make(chan struct{})
+				case protocol.ToolGetSession:
+					for input.Revision == strconv.Itoa(revision) && r.Context().Err() == nil {
+						ch := changed
+						mu.Unlock()
+						select {
+						case <-ch:
+						case <-r.Context().Done():
+						}
+						mu.Lock()
+					}
+				}
+				writeJSON(w, session())
+			}, protocol.ToolCreateSession, protocol.ToolGetSession, protocol.ToolRenewSession, protocol.ToolUpdateSession)
+			h.control.on(func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, json.RawMessage(servedContract))
+			}, protocol.ToolGetAppContract)
+			h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, protocol.ReloadAppResult{Output: installed})
+			})
+			h.startSynced(t)
+
+			_, stderr, stop := startDev(t, h.run)
+			defer func() { _ = stop() }()
+			await := func(check func() bool) {
+				t.Helper()
+				for range 200 {
+					synctest.Wait()
+					if check() {
+						return
+					}
+					time.Sleep(time.Second)
+				}
+				t.Fatalf("condition not met; stderr=%q", stderr.String())
+			}
+			await(func() bool { return strings.Contains(stderr.String(), "Watching for changes.") })
+			mu.Lock()
+			if len(served) != 1 || served[0].Name != "alpha" {
+				mu.Unlock()
+				t.Fatalf("initial served = %+v", served)
+			}
+			mu.Unlock()
+
+			h.files.save(t, root, map[string]string{
+				"orders/server.json":    `{"name":"io.github.acme/orders","version":"1.0.0","description":"Orders"}`,
+				"orders/server.py":      "app = None",
+				"orders/pyproject.toml": strings.ReplaceAll(alphaProject, "alpha", "orders"),
+				"orders/uv.lock":        strings.ReplaceAll(alphaLock, "alpha", "orders"),
+			})
+			await(func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				return updates >= 1 && len(served) == 2 &&
+					slices.ContainsFunc(served, func(a protocol.App) bool { return a.Name == "alpha" }) &&
+					slices.ContainsFunc(served, func(a protocol.App) bool { return a.Name == "orders" })
+			})
+		})
+	})
+
+	t.Run("discovery watcher registers new child directory even when manifest event is pending", func(t *testing.T) {
+		root := must(filepath.EvalSymlinks(t.TempDir()))(t)
+		testfiles.Write(t, root, map[string]string{
+			manifestFileName:    "origin: acme.holon.tools\n",
+			"alpha/server.json": `{"name":"io.github.acme/alpha","version":"1.0.0","description":"Alpha"}`,
+		})
+		rec := &recordingWatcher{ev: make(chan fsnotify.Event, 4), errs: make(chan error)}
+		out, _ := newProgressOutput(io.Discard, io.Discard, false)
+		w, err := newDevWatcher(manifestSpec{
+			file:        filepath.Join(root, manifestFileName),
+			baseDir:     root,
+			discoverDir: root,
+		}, func() (fileWatcher, error) { return rec, nil }, out)
+		ok(t, err)
+		defer func() { _ = w.Close() }()
+
+		ordersDir := filepath.Join(root, "orders")
+		ok(t, os.MkdirAll(ordersDir, 0o755))
+		rec.ev <- fsnotify.Event{Name: filepath.Join(root, manifestFileName), Op: fsnotify.Write}
+		rec.ev <- fsnotify.Event{Name: ordersDir, Op: fsnotify.Create}
+
+		select {
+		case change := <-w.changes:
+			if !change.manifest {
+				t.Fatalf("expected manifest change, got %+v", change)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for change")
+		}
+		if !rec.has(ordersDir) {
+			t.Fatalf("watcher did not register new directory %s; watched=%v", ordersDir, rec.list())
+		}
+	})
+
+	t.Run("discovery watcher ignores unrelated file removal, detects new holon.yaml, and watches child dirs across root server.json removal", func(t *testing.T) {
+		root := must(filepath.EvalSymlinks(t.TempDir()))(t)
+		testfiles.Write(t, root, map[string]string{
+			"server.json":  `{"name":"io.github.acme/rootapp","version":"1.0.0","description":"Root"}`,
+			"notes":        "hello\n",
+			"other/README": "empty\n",
+		})
+		rec := &recordingWatcher{ev: make(chan fsnotify.Event, 8), errs: make(chan error)}
+		out, _ := newProgressOutput(io.Discard, io.Discard, false)
+		w, err := newDevWatcher(manifestSpec{
+			baseDir:     root,
+			discoverDir: root,
+			discovered:  []manifestApp{{App: manifest.App{Name: "rootapp", Path: root}}},
+		}, func() (fileWatcher, error) { return rec, nil }, out)
+		ok(t, err)
+		defer func() { _ = w.Close() }()
+
+		otherDir := filepath.Join(root, "other")
+		if !rec.has(otherDir) {
+			t.Fatalf("watcher did not pre-register existing child directory %s; watched=%v", otherDir, rec.list())
+		}
+
+		notesPath := filepath.Join(root, "notes")
+		ok(t, os.Remove(notesPath))
+		rec.ev <- fsnotify.Event{Name: notesPath, Op: fsnotify.Remove}
+		select {
+		case change := <-w.changes:
+			t.Fatalf("unrelated file removal fired unexpected change: %+v", change)
+		case <-time.After(150 * time.Millisecond):
+		}
+
+		ok(t, os.Remove(filepath.Join(root, "server.json")))
+		testfiles.Write(t, otherDir, map[string]string{"server.json": `{"name":"io.github.acme/other","version":"1.0.0","description":"Other"}`})
+		rec.ev <- fsnotify.Event{Name: filepath.Join(otherDir, "server.json"), Op: fsnotify.Create}
+		select {
+		case change := <-w.changes:
+			if !change.manifest {
+				t.Fatalf("expected manifest change for other/server.json, got %+v", change)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for other/server.json change")
+		}
+
+		manifestPath := filepath.Join(root, manifestFileName)
+		testfiles.Write(t, root, map[string]string{manifestFileName: "origin: acme.holon.tools\n"})
+		rec.ev <- fsnotify.Event{Name: manifestPath, Op: fsnotify.Create}
+		select {
+		case change := <-w.changes:
+			if !change.manifest {
+				t.Fatalf("expected manifest change for new holon.yaml, got %+v", change)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for holon.yaml creation")
+		}
+	})
+
+	t.Run("manifestless dev picks up newly created holon.yaml and reverts when removed", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			root := must(filepath.EvalSymlinks(t.TempDir()))(t)
+			testfiles.Write(t, root, map[string]string{
+				"alpha/server.json":    `{"name":"io.github.acme/alpha","version":"1.0.0","description":"Alpha"}`,
+				"alpha/server.py":      "app = None",
+				"alpha/pyproject.toml": alphaProject,
+				"alpha/uv.lock":        alphaLock,
+			})
+			t.Chdir(root)
+
+			h := newRunHarness(t)
+			var mu sync.Mutex
+			var served []protocol.App
+			revision := 1
+			changed := make(chan struct{})
+			session := func() protocol.SessionResponse {
+				return protocol.SessionResponse{
+					Name: "gentle-otter-482", UID: sessionUID, Apps: served, Revision: strconv.Itoa(revision),
+					Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: "True", Reason: "Ready"}},
+				}
+			}
+			h.control.on(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				var input struct {
+					Apps    []protocol.App `json:"apps"`
+					Desired struct {
+						Apps []protocol.App `json:"apps"`
+					} `json:"desired"`
+					Revision string `json:"revision"`
+				}
+				ok(t, json.NewDecoder(r.Body).Decode(&input))
+				switch toolName(r) {
+				case protocol.ToolCreateSession:
+					served = input.Apps
+				case protocol.ToolUpdateSession:
+					served = input.Desired.Apps
+					revision++
+					close(changed)
+					changed = make(chan struct{})
+				case protocol.ToolGetSession:
+					for input.Revision == strconv.Itoa(revision) && r.Context().Err() == nil {
+						ch := changed
+						mu.Unlock()
+						select {
+						case <-ch:
+						case <-r.Context().Done():
+						}
+						mu.Lock()
+					}
+				}
+				writeJSON(w, session())
+			}, protocol.ToolCreateSession, protocol.ToolGetSession, protocol.ToolRenewSession, protocol.ToolUpdateSession)
+			h.control.on(func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, json.RawMessage(servedContract))
+			}, protocol.ToolGetAppContract)
+			h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, protocol.ReloadAppResult{Output: installed})
+			})
+			h.startSynced(t)
+
+			_, stderr, stop := startDev(t, h.run)
+			defer func() { _ = stop() }()
+			await := func(check func() bool) {
+				t.Helper()
+				for range 200 {
+					synctest.Wait()
+					if check() {
+						return
+					}
+					time.Sleep(time.Second)
+				}
+				t.Fatalf("condition not met; stderr=%q", stderr.String())
+			}
+			await(func() bool { return strings.Contains(stderr.String(), "Watching for changes.") })
+
+			h.files.save(t, root, map[string]string{
+				manifestFileName: "apps:\n  - name: renamed\n    path: alpha\n",
+			})
+			await(func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				return len(served) == 1 && served[0].Name == "renamed"
+			})
+
+			ok(t, os.Remove(filepath.Join(root, manifestFileName)))
+			h.files.mu.Lock()
+			h.files.watcher <- fsnotify.Event{Name: filepath.Join(root, manifestFileName), Op: fsnotify.Remove}
+			h.files.mu.Unlock()
+			await(func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				return len(served) == 1 && served[0].Name == "alpha"
+			})
+		})
+	})
+
+	t.Run("renaming an app in holon.yaml updates child default selection and rejects explicit name", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			subdir     string
+			args       []string
+			wantRename bool
+		}{
+			{"implicit child default selection tracks rename", "alpha", nil, true},
+			{"explicit app argument rejects renamed app instead of resurrecting disk dir", "", []string{"alpha"}, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					root := must(filepath.EvalSymlinks(t.TempDir()))(t)
+					testfiles.Write(t, root, map[string]string{
+						manifestFileName:       "apps:\n  - name: alpha\n    path: alpha\n",
+						"alpha/server.json":    `{"name":"io.github.acme/alpha","version":"1.0.0","description":"Alpha"}`,
+						"alpha/server.py":      "app = None",
+						"alpha/pyproject.toml": alphaProject,
+						"alpha/uv.lock":        alphaLock,
+					})
+					t.Chdir(filepath.Join(root, tc.subdir))
+
+					h := newRunHarness(t)
+					var mu sync.Mutex
+					var served []protocol.App
+					revision := 1
+					changed := make(chan struct{})
+					session := func() protocol.SessionResponse {
+						return protocol.SessionResponse{
+							Name: "gentle-otter-482", UID: sessionUID, Apps: served, Revision: strconv.Itoa(revision),
+							Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: "True", Reason: "Ready"}},
+						}
+					}
+					h.control.on(func(w http.ResponseWriter, r *http.Request) {
+						mu.Lock()
+						defer mu.Unlock()
+						var input struct {
+							Apps    []protocol.App `json:"apps"`
+							Desired struct {
+								Apps []protocol.App `json:"apps"`
+							} `json:"desired"`
+							Revision string `json:"revision"`
+						}
+						ok(t, json.NewDecoder(r.Body).Decode(&input))
+						switch toolName(r) {
+						case protocol.ToolCreateSession:
+							served = input.Apps
+						case protocol.ToolUpdateSession:
+							served = input.Desired.Apps
+							revision++
+							close(changed)
+							changed = make(chan struct{})
+						case protocol.ToolGetSession:
+							for input.Revision == strconv.Itoa(revision) && r.Context().Err() == nil {
+								ch := changed
+								mu.Unlock()
+								select {
+								case <-ch:
+								case <-r.Context().Done():
+								}
+								mu.Lock()
+							}
+						}
+						writeJSON(w, session())
+					}, protocol.ToolCreateSession, protocol.ToolGetSession, protocol.ToolRenewSession, protocol.ToolUpdateSession)
+					h.control.on(func(w http.ResponseWriter, _ *http.Request) {
+						writeJSON(w, json.RawMessage(servedContract))
+					}, protocol.ToolGetAppContract)
+					h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, _ *http.Request) {
+						writeJSON(w, protocol.ReloadAppResult{Output: installed})
+					})
+					h.startSynced(t)
+
+					_, stderr, stop := startDev(t, h.run, tc.args...)
+					defer func() { _ = stop() }()
+					await := func(check func() bool) {
+						t.Helper()
+						for range 200 {
+							synctest.Wait()
+							if check() {
+								return
+							}
+							time.Sleep(time.Second)
+						}
+						t.Fatalf("condition not met; stderr=%q", stderr.String())
+					}
+					await(func() bool { return strings.Contains(stderr.String(), "Watching for changes.") })
+
+					h.files.save(t, root, map[string]string{
+						manifestFileName: "apps:\n  - name: renamed\n    path: alpha\n",
+					})
+					if tc.wantRename {
+						await(func() bool {
+							mu.Lock()
+							defer mu.Unlock()
+							return len(served) == 1 && served[0].Name == "renamed"
+						})
+					} else {
+						await(func() bool {
+							return strings.Contains(stderr.String(), `unknown app "alpha"`)
+						})
+					}
+				})
+			})
+		}
+	})
+
+	t.Run("app path under symlinked parent directory still hot reloads on save", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			base := must(filepath.EvalSymlinks(t.TempDir()))(t)
+			shared := filepath.Join(base, "shared")
+			root := filepath.Join(base, "workspace")
+			testfiles.Write(t, shared, map[string]string{
+				"orders/server.json":    `{"name":"io.github.acme/orders","version":"1.0.0","description":"Orders"}`,
+				"orders/server.py":      "app = None",
+				"orders/tools.py":       "first",
+				"orders/pyproject.toml": strings.ReplaceAll(alphaProject, "alpha", "orders"),
+				"orders/uv.lock":        strings.ReplaceAll(alphaLock, "alpha", "orders"),
+			})
+			testfiles.Write(t, root, map[string]string{
+				manifestFileName: "apps:\n  - name: orders\n    path: linked/orders\n",
+			})
+			ok(t, os.Symlink(shared, filepath.Join(root, "linked")))
+			t.Chdir(root)
+
+			h := newRunHarness(t)
+			var mu sync.Mutex
+			var served []protocol.App
+			reloads := 0
+			session := func() protocol.SessionResponse {
+				return protocol.SessionResponse{
+					Name: "gentle-otter-482", UID: sessionUID, Apps: served, Revision: "1",
+					Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: "True", Reason: "Ready"}},
+				}
+			}
+			h.control.on(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				var input struct {
+					Apps     []protocol.App `json:"apps"`
+					Revision string         `json:"revision"`
+				}
+				ok(t, json.NewDecoder(r.Body).Decode(&input))
+				switch toolName(r) {
+				case protocol.ToolCreateSession:
+					served = input.Apps
+				case protocol.ToolGetSession:
+					if input.Revision == "1" {
+						mu.Unlock()
+						<-r.Context().Done()
+						mu.Lock()
+					}
+				}
+				writeJSON(w, session())
+			}, protocol.ToolCreateSession, protocol.ToolGetSession, protocol.ToolRenewSession)
+			h.control.on(func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, json.RawMessage(servedContract))
+			}, protocol.ToolGetAppContract)
+			h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, _ *http.Request) {
+				mu.Lock()
+				reloads++
+				mu.Unlock()
+				writeJSON(w, protocol.ReloadAppResult{Output: installed})
+			})
+			h.startSynced(t)
+
+			_, stderr, stop := startDev(t, h.run)
+			defer func() { _ = stop() }()
+			await := func(check func() bool) {
+				t.Helper()
+				for range 200 {
+					synctest.Wait()
+					if check() {
+						return
+					}
+					time.Sleep(time.Second)
+				}
+				t.Fatalf("condition not met; stderr=%q", stderr.String())
+			}
+			await(func() bool { return strings.Contains(stderr.String(), "Watching for changes.") })
+
+			h.files.save(t, shared, map[string]string{"orders/tools.py": "second"})
+			await(func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				return reloads >= 2
+			})
+		})
+	})
+
+	t.Run("child dev adopts newly created child holon.yaml and persists effective session record", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			root := must(filepath.EvalSymlinks(t.TempDir()))(t)
+			testfiles.Write(t, root, map[string]string{
+				manifestFileName:        "apps:\n  - name: orders\n    path: orders\n",
+				"orders/server.json":    `{"name":"io.github.acme/orders","version":"1.0.0","description":"Orders"}`,
+				"orders/server.py":      "app = None",
+				"orders/pyproject.toml": strings.ReplaceAll(alphaProject, "alpha", "orders"),
+				"orders/uv.lock":        strings.ReplaceAll(alphaLock, "alpha", "orders"),
+			})
+			ordersDir := filepath.Join(root, "orders")
+			t.Chdir(ordersDir)
+
+			h := newRunHarness(t)
+			var mu sync.Mutex
+			var served []protocol.App
+			revision := 1
+			changed := make(chan struct{})
+			creates, renews := 0, 0
+			session := func() protocol.SessionResponse {
+				return protocol.SessionResponse{
+					Name: "gentle-otter-482", UID: sessionUID, Apps: served, Revision: strconv.Itoa(revision),
+					Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: "True", Reason: "Ready"}},
+				}
+			}
+			h.control.on(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				var input struct {
+					Apps    []protocol.App `json:"apps"`
+					Desired struct {
+						Apps []protocol.App `json:"apps"`
+					} `json:"desired"`
+					Revision string `json:"revision"`
+				}
+				ok(t, json.NewDecoder(r.Body).Decode(&input))
+				switch toolName(r) {
+				case protocol.ToolCreateSession:
+					creates++
+					served = input.Apps
+				case protocol.ToolRenewSession:
+					renews++
+				case protocol.ToolUpdateSession:
+					served = input.Desired.Apps
+					revision++
+					close(changed)
+					changed = make(chan struct{})
+				case protocol.ToolGetSession:
+					for input.Revision == strconv.Itoa(revision) && r.Context().Err() == nil {
+						ch := changed
+						mu.Unlock()
+						select {
+						case <-ch:
+						case <-r.Context().Done():
+						}
+						mu.Lock()
+					}
+				}
+				writeJSON(w, session())
+			}, protocol.ToolCreateSession, protocol.ToolGetSession, protocol.ToolRenewSession, protocol.ToolUpdateSession)
+			h.control.on(func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, json.RawMessage(servedContract))
+			}, protocol.ToolGetAppContract)
+			h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, protocol.ReloadAppResult{Output: installed})
+			})
+			h.startSynced(t)
+
+			_, stderr, stop := startDev(t, h.run)
+			await := func(out *observedOutput, check func() bool) {
+				t.Helper()
+				for range 200 {
+					synctest.Wait()
+					if check() {
+						return
+					}
+					time.Sleep(time.Second)
+				}
+				t.Fatalf("condition not met; stderr=%q", out.String())
+			}
+			await(stderr, func() bool { return strings.Contains(stderr.String(), "Watching for changes.") })
+
+			h.files.save(t, ordersDir, map[string]string{
+				manifestFileName: "apps:\n  - name: orders\n    path: .\n    mount: /custom\n",
+			})
+			await(stderr, func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				return len(served) == 1 && served[0].Mount == "/custom"
+			})
+			ok(t, stop())
+
+			_, stderr2, stop2 := startDev(t, h.run)
+			defer func() { _ = stop2(); time.Sleep(time.Second); synctest.Wait() }()
+			await(stderr2, func() bool { return strings.Contains(stderr2.String(), "Watching for changes.") })
+			mu.Lock()
+			gotCreates, gotRenews := creates, renews
+			mu.Unlock()
+			if gotCreates != 1 || gotRenews < 1 {
+				t.Fatalf("restart after adopting child manifest: creates=%d renews=%d, want 1 create and >=1 renew", gotCreates, gotRenews)
+			}
+		})
+	})
+
+	t.Run("manifestless dev adopting origin-only holon.yaml reuses session on restart", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			root := must(filepath.EvalSymlinks(t.TempDir()))(t)
+			testfiles.Write(t, root, map[string]string{
+				"alpha/server.json":    `{"name":"io.github.acme/alpha","version":"1.0.0","description":"Alpha"}`,
+				"alpha/server.py":      "app = None",
+				"alpha/pyproject.toml": alphaProject,
+				"alpha/uv.lock":        alphaLock,
+			})
+			t.Chdir(root)
+
+			h := newRunHarness(t)
+			var mu sync.Mutex
+			var served []protocol.App
+			creates, renews := 0, 0
+			session := func() protocol.SessionResponse {
+				return protocol.SessionResponse{
+					Name: "gentle-otter-482", UID: sessionUID, Apps: served, Revision: "1",
+					Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: "True", Reason: "Ready"}},
+				}
+			}
+			h.control.on(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				var input struct {
+					Apps    []protocol.App `json:"apps"`
+					Desired struct {
+						Apps []protocol.App `json:"apps"`
+					} `json:"desired"`
+					Revision string `json:"revision"`
+				}
+				ok(t, json.NewDecoder(r.Body).Decode(&input))
+				switch toolName(r) {
+				case protocol.ToolCreateSession:
+					creates++
+					served = input.Apps
+				case protocol.ToolRenewSession:
+					renews++
+				case protocol.ToolUpdateSession:
+					served = input.Desired.Apps
+				case protocol.ToolGetSession:
+					if input.Revision == "1" {
+						mu.Unlock()
+						<-r.Context().Done()
+						mu.Lock()
+					}
+				}
+				writeJSON(w, session())
+			}, protocol.ToolCreateSession, protocol.ToolGetSession, protocol.ToolRenewSession, protocol.ToolUpdateSession)
+			h.control.on(func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, json.RawMessage(servedContract))
+			}, protocol.ToolGetAppContract)
+			h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, protocol.ReloadAppResult{Output: installed})
+			})
+			h.startSynced(t)
+
+			_, stderr, stop := startDev(t, h.run)
+			await := func(out *observedOutput, check func() bool) {
+				t.Helper()
+				for range 200 {
+					synctest.Wait()
+					if check() {
+						return
+					}
+					time.Sleep(time.Second)
+				}
+				t.Fatalf("condition not met; stderr=%q", out.String())
+			}
+			await(stderr, func() bool { return strings.Contains(stderr.String(), "Watching for changes.") })
+
+			h.files.save(t, root, map[string]string{
+				manifestFileName: "origin: " + h.origin() + "\n",
+			})
+			synctest.Wait()
+			time.Sleep(time.Second)
+			synctest.Wait()
+			ok(t, stop())
+
+			_, stderr2, stop2 := startDev(t, h.run)
+			defer func() { _ = stop2(); time.Sleep(time.Second); synctest.Wait() }()
+			await(stderr2, func() bool { return strings.Contains(stderr2.String(), "Watching for changes.") })
+			mu.Lock()
+			gotCreates, gotRenews := creates, renews
+			mu.Unlock()
+			if gotCreates != 1 || gotRenews < 1 {
+				t.Fatalf("restart after adopting origin-only manifest: creates=%d renews=%d, want 1 create and >=1 renew", gotCreates, gotRenews)
+			}
+		})
+	})
+
+	t.Run("child manifest targeting another installation is rejected without deploying", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			root := must(filepath.EvalSymlinks(t.TempDir()))(t)
+			h := newRunHarness(t)
+			testfiles.Write(t, root, map[string]string{
+				manifestFileName:        "origin: " + h.origin() + "\napps:\n  - name: orders\n    path: orders\n",
+				"orders/server.json":    `{"name":"io.github.acme/orders","version":"1.0.0","description":"Orders"}`,
+				"orders/server.py":      "app = None",
+				"orders/pyproject.toml": strings.ReplaceAll(alphaProject, "alpha", "orders"),
+				"orders/uv.lock":        strings.ReplaceAll(alphaLock, "alpha", "orders"),
+				"extra/server.json":     `{"name":"io.github.acme/extra","version":"1.0.0","description":"Extra"}`,
+				"extra/server.py":       "app = None",
+				"extra/pyproject.toml":  strings.ReplaceAll(alphaProject, "alpha", "extra"),
+				"extra/uv.lock":         strings.ReplaceAll(alphaLock, "alpha", "extra"),
+			})
+			ordersDir := filepath.Join(root, "orders")
+			t.Chdir(ordersDir)
+
+			var mu sync.Mutex
+			var served []protocol.App
+			updates := 0
+			session := func() protocol.SessionResponse {
+				return protocol.SessionResponse{
+					Name: "gentle-otter-482", UID: sessionUID, Apps: served, Revision: "1",
+					Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: "True", Reason: "Ready"}},
+				}
+			}
+			h.control.on(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				var input struct {
+					Apps    []protocol.App `json:"apps"`
+					Desired struct {
+						Apps []protocol.App `json:"apps"`
+					} `json:"desired"`
+					Revision string `json:"revision"`
+				}
+				ok(t, json.NewDecoder(r.Body).Decode(&input))
+				switch toolName(r) {
+				case protocol.ToolCreateSession:
+					served = input.Apps
+				case protocol.ToolUpdateSession:
+					updates++
+					served = input.Desired.Apps
+				case protocol.ToolGetSession:
+					if input.Revision == "1" {
+						mu.Unlock()
+						<-r.Context().Done()
+						mu.Lock()
+					}
+				}
+				writeJSON(w, session())
+			}, protocol.ToolCreateSession, protocol.ToolGetSession, protocol.ToolRenewSession, protocol.ToolUpdateSession)
+			h.control.on(func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, json.RawMessage(servedContract))
+			}, protocol.ToolGetAppContract)
+			h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, protocol.ReloadAppResult{Output: installed})
+			})
+			h.startSynced(t)
+
+			_, stderr, stop := startDev(t, h.run)
+			defer func() { _ = stop(); time.Sleep(time.Second); synctest.Wait() }()
+			await := func(check func() bool) {
+				t.Helper()
+				for range 200 {
+					synctest.Wait()
+					if check() {
+						return
+					}
+					time.Sleep(time.Second)
+				}
+				t.Fatalf("condition not met; stderr=%q", stderr.String())
+			}
+			await(func() bool { return strings.Contains(stderr.String(), "Watching for changes.") })
+
+			h.files.save(t, ordersDir, map[string]string{
+				manifestFileName: "origin: team-b.holon.tools\napps:\n  - name: orders\n    path: .\n  - name: extra\n    path: ../extra\n",
+			})
+			await(func() bool { return strings.Contains(stderr.String(), "installation changed") && strings.Contains(stderr.String(), "restart holon dev") })
+			mu.Lock()
+			gotUpdates := updates
+			gotServed := slices.Clone(served)
+			mu.Unlock()
+			if gotUpdates != 0 || len(gotServed) != 1 || gotServed[0].Name != "orders" {
+				t.Fatalf("wrong-installation manifest updated session: updates=%d served=%+v", gotUpdates, gotServed)
+			}
+		})
+	})
+
+	t.Run("removing and restoring an ancestor manifest reloads its configuration", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			root := must(filepath.EvalSymlinks(t.TempDir()))(t)
+			const rootManifest = "apps:\n  - name: orders\n    path: apps/orders\n    mount: /custom\n"
+			testfiles.Write(t, root, map[string]string{
+				".git/HEAD":                  "ref: refs/heads/main\n",
+				manifestFileName:             rootManifest,
+				"apps/orders/server.json":    `{"name":"io.github.acme/orders","version":"1.0.0","description":"Orders"}`,
+				"apps/orders/server.py":      "app = None",
+				"apps/orders/pyproject.toml": strings.ReplaceAll(alphaProject, "alpha", "orders"),
+				"apps/orders/uv.lock":        strings.ReplaceAll(alphaLock, "alpha", "orders"),
+			})
+			t.Chdir(filepath.Join(root, "apps", "orders"))
+
+			h := newRunHarness(t)
+			var mu sync.Mutex
+			var served []protocol.App
+			revision := 1
+			changed := make(chan struct{})
+			session := func() protocol.SessionResponse {
+				return protocol.SessionResponse{
+					Name: "gentle-otter-482", UID: sessionUID, Apps: served, Revision: strconv.Itoa(revision),
+					Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: "True", Reason: "Ready"}},
+				}
+			}
+			h.control.on(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				var input struct {
+					Apps    []protocol.App `json:"apps"`
+					Desired struct {
+						Apps []protocol.App `json:"apps"`
+					} `json:"desired"`
+					Revision string `json:"revision"`
+				}
+				ok(t, json.NewDecoder(r.Body).Decode(&input))
+				switch toolName(r) {
+				case protocol.ToolCreateSession:
+					served = input.Apps
+				case protocol.ToolUpdateSession:
+					served = input.Desired.Apps
+					revision++
+					close(changed)
+					changed = make(chan struct{})
+				case protocol.ToolGetSession:
+					for input.Revision == strconv.Itoa(revision) && r.Context().Err() == nil {
+						ch := changed
+						mu.Unlock()
+						select {
+						case <-ch:
+						case <-r.Context().Done():
+						}
+						mu.Lock()
+					}
+				}
+				writeJSON(w, session())
+			}, protocol.ToolCreateSession, protocol.ToolGetSession, protocol.ToolRenewSession, protocol.ToolUpdateSession)
+			h.control.on(func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, json.RawMessage(servedContract))
+			}, protocol.ToolGetAppContract)
+			h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, protocol.ReloadAppResult{Output: installed})
+			})
+			h.startSynced(t)
+
+			_, stderr, stop := startDev(t, h.run)
+			defer func() { _ = stop(); time.Sleep(time.Second); synctest.Wait() }()
+			await := func(check func() bool) {
+				t.Helper()
+				for range 200 {
+					synctest.Wait()
+					if check() {
+						return
+					}
+					time.Sleep(time.Second)
+				}
+				t.Fatalf("condition not met; stderr=%q", stderr.String())
+			}
+			await(func() bool { return strings.Contains(stderr.String(), "Watching for changes.") })
+			mu.Lock()
+			if len(served) != 1 || served[0].Mount != "/custom" {
+				mu.Unlock()
+				t.Fatalf("initial served = %+v, want mount /custom", served)
+			}
+			mu.Unlock()
+
+			ok(t, os.Remove(filepath.Join(root, manifestFileName)))
+			h.files.mu.Lock()
+			h.files.watcher <- fsnotify.Event{Name: filepath.Join(root, manifestFileName), Op: fsnotify.Remove}
+			h.files.mu.Unlock()
+			await(func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				return len(served) == 1 && served[0].Mount == ""
+			})
+
+			h.files.save(t, root, map[string]string{manifestFileName: rootManifest})
+			await(func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				return len(served) == 1 && served[0].Mount == "/custom"
+			})
+		})
+	})
+
+	t.Run("watcher started at git root does not watch parent directory", func(t *testing.T) {
+		parent := must(filepath.EvalSymlinks(t.TempDir()))(t)
+		repo := filepath.Join(parent, "orders")
+		testfiles.Write(t, repo, map[string]string{
+			".git/HEAD":      "ref: refs/heads/main\n",
+			manifestFileName: "apps:\n  - name: orders\n    path: .\n",
+			"server.json":    `{"name":"io.github.acme/orders","version":"1.0.0","description":"Orders"}`,
+		})
+		rec := &recordingWatcher{ev: make(chan fsnotify.Event, 4), errs: make(chan error)}
+		out, _ := newProgressOutput(io.Discard, io.Discard, false)
+		w, err := newDevWatcher(manifestSpec{
+			file:     filepath.Join(repo, manifestFileName),
+			baseDir:  repo,
+			startDir: repo,
+		}, func() (fileWatcher, error) { return rec, nil }, out)
+		ok(t, err)
+		defer func() { _ = w.Close() }()
+		if !rec.has(repo) {
+			t.Fatalf("watcher did not watch git root %s; watched=%v", repo, rec.list())
+		}
+		if rec.has(parent) {
+			t.Fatalf("watcher escaped git root to parent %s; watched=%v", parent, rec.list())
+		}
+	})
+
+	t.Run("exported HOLON_ORIGIN keeps manifest reload on the overridden installation", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			root := must(filepath.EvalSymlinks(t.TempDir()))(t)
+			testfiles.Write(t, root, map[string]string{
+				manifestFileName:       "origin: team-b.holon.tools\napps:\n  - name: alpha\n    path: alpha\n",
+				"alpha/server.json":    `{"name":"io.github.acme/alpha","version":"1.0.0","description":"Alpha"}`,
+				"alpha/server.py":      "app = None",
+				"alpha/pyproject.toml": alphaProject,
+				"alpha/uv.lock":        alphaLock,
+			})
+			t.Chdir(root)
+
+			h := newRunHarness(t)
+			t.Setenv("HOLON_ORIGIN", h.origin())
+			var mu sync.Mutex
+			var served []protocol.App
+			revision := 1
+			changed := make(chan struct{})
+			session := func() protocol.SessionResponse {
+				return protocol.SessionResponse{
+					Name: "gentle-otter-482", UID: sessionUID, Apps: served, Revision: strconv.Itoa(revision),
+					Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: "True", Reason: "Ready"}},
+				}
+			}
+			h.control.on(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				var input struct {
+					Apps    []protocol.App `json:"apps"`
+					Desired struct {
+						Apps []protocol.App `json:"apps"`
+					} `json:"desired"`
+					Revision string `json:"revision"`
+				}
+				ok(t, json.NewDecoder(r.Body).Decode(&input))
+				switch toolName(r) {
+				case protocol.ToolCreateSession:
+					served = input.Apps
+				case protocol.ToolUpdateSession:
+					served = input.Desired.Apps
+					revision++
+					close(changed)
+					changed = make(chan struct{})
+				case protocol.ToolGetSession:
+					for input.Revision == strconv.Itoa(revision) && r.Context().Err() == nil {
+						ch := changed
+						mu.Unlock()
+						select {
+						case <-ch:
+						case <-r.Context().Done():
+						}
+						mu.Lock()
+					}
+				}
+				writeJSON(w, session())
+			}, protocol.ToolCreateSession, protocol.ToolGetSession, protocol.ToolRenewSession, protocol.ToolUpdateSession)
+			h.control.on(func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, json.RawMessage(servedContract))
+			}, protocol.ToolGetAppContract)
+			h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, protocol.ReloadAppResult{Output: installed})
+			})
+			h.startSynced(t)
+
+			ctx, cancel := context.WithCancel(t.Context())
+			stderr := &observedOutput{}
+			done := make(chan error, 1)
+			go func() {
+				cmd := sharedcli.NewCommand("dev", nil, h.run.Auth.AppContracts)
+				cmd.AddCommand(newCommands(h.run)...)
+				cmd.SetArgs([]string{"dev"})
+				cmd.SetOut(io.Discard)
+				cmd.SetErr(stderr)
+				done <- cmd.ExecuteContext(ctx)
+			}()
+			defer func() { cancel(); _ = <-done; time.Sleep(time.Second); synctest.Wait() }()
+
+			await := func(check func() bool) {
+				t.Helper()
+				for range 200 {
+					synctest.Wait()
+					if check() {
+						return
+					}
+					time.Sleep(time.Second)
+				}
+				t.Fatalf("condition not met; stderr=%q", stderr.String())
+			}
+			await(func() bool { return strings.Contains(stderr.String(), "Watching for changes.") })
+
+			h.files.save(t, root, map[string]string{
+				manifestFileName: "origin: team-b.holon.tools\napps:\n  - name: alpha\n    path: alpha\n    mount: /custom\n",
+			})
+			await(func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				return len(served) == 1 && served[0].Mount == "/custom"
+			})
+		})
+	})
+}
+
+type recordingWatcher struct {
+	mu      sync.Mutex
+	watched []string
+	ev      chan fsnotify.Event
+	errs    chan error
+}
+
+func (r *recordingWatcher) Add(p string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.watched = append(r.watched, p)
+	return nil
+}
+
+func (r *recordingWatcher) Close() error {
+	close(r.ev)
+	return nil
+}
+
+func (r *recordingWatcher) events() (<-chan fsnotify.Event, <-chan error) { return r.ev, r.errs }
+
+func (r *recordingWatcher) has(p string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Contains(r.watched, p)
+}
+
+func (r *recordingWatcher) list() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.watched)
 }

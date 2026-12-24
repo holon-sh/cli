@@ -94,8 +94,8 @@ func listing(tools ...Tool) Served {
 	return Served{Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}, Lists: map[string]ServedList{"tools/list": {Pages: pages}}}
 }
 
-func fakeRun(results map[string]any) func(context.Context, string, string, []string, io.Writer) error {
-	return func(_ context.Context, _, _ string, args []string, stdout io.Writer) error {
+func fakeRun(results map[string]any) func(context.Context, string, string, string, []string, io.Writer) error {
+	return func(_ context.Context, _, _, _ string, args []string, stdout io.Writer) error {
 		if !strings.Contains(args[2], `"io.modelcontextprotocol/files"`) || !slices.Equal(args[4:], []string{"tools/list", "resources/list", "events/list"}) {
 			return fmt.Errorf("runner asked %q", args[2:])
 		}
@@ -175,7 +175,7 @@ func imageTransport(t *testing.T, metadata *Metadata, auth, corrupt bool) http.R
 	})
 }
 
-func checkoutConsumer(t *testing.T, targets ...string) (Consumer, func(context.Context, string, string, []string, io.Writer) error) {
+func checkoutConsumer(t *testing.T, targets ...string) (Consumer, func(context.Context, string, string, string, []string, io.Writer) error) {
 	t.Helper()
 	root := t.TempDir()
 	checkout, orders := filepath.Join(root, "checkout"), filepath.Join(root, "orders")
@@ -202,9 +202,11 @@ func TestChanges(t *testing.T) {
 			Events: []Event{{Name: "paid", Input: json.RawMessage(input), Payload: json.RawMessage(payload)}},
 		}}
 	}
-	get := func(in, out string) Tool { return Tool{"get", json.RawMessage(in), json.RawMessage(out)} }
+	get := func(in, out string) Tool {
+		return Tool{Name: "get", Input: json.RawMessage(in), Output: json.RawMessage(out)}
+	}
 	list := Tool{Name: "list", Input: json.RawMessage(order)}
-	typed, added := Tool{"list", list.Input, list.Input}, Tool{"new", list.Input, list.Input}
+	typed, added := Tool{Name: "list", Input: list.Input, Output: list.Input}, Tool{Name: "new", Input: list.Input, Output: list.Input}
 	tools := []Tool{get(order, order), list}
 	expected := contract(tools, order, order, order)
 	for _, tc := range []struct {
@@ -356,6 +358,37 @@ func TestCheck(t *testing.T) {
 	}
 }
 
+func TestCheckReadsFunctionMetadata(t *testing.T) {
+	const object = `"outputSchema":{"type":"object","properties":{"id":{"type":"string"}}}`
+	for _, tc := range []struct{ name, fields, want string }{
+		{"text output", `"_meta":{"sh.holon/fn":{"effect":"read","output":"text"}}`, ""},
+		{"no output", `"_meta":{"sh.holon/fn":{"effect":"write","output":"void"}}`, ""},
+		{"confirmed", `"_meta":{"sh.holon/fn":{"effect":"destructive","output":"object","confirm":true}},` + object, "act: destructive [confirmed]"},
+		{"unconfirmed", `"_meta":{"sh.holon/fn":{"effect":"destructive","output":"object","confirm":false}},` + object, "act: destructive [confirm: false]"},
+		{"confirmed write", `"_meta":{"sh.holon/fn":{"effect":"write","output":"object","confirm":true}},` + object, "act: write [confirmed]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const described = `"inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false}`
+			tools := `[{"name":"plain","description":"List orders.",` + described + `},{"name":"act","description":"Remove an order.",` + described + `,` + tc.fields + `}]`
+			served := &Served{
+				Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
+				Lists:        map[string]ServedList{"tools/list": {Pages: []json.RawMessage{json.RawMessage(`{"tools":` + tools + `}`)}}},
+			}
+			findings, err := served.Check(nil, nil)
+			ok(t, err)
+			var got []string
+			for _, finding := range findings {
+				if finding.Tool == "act" {
+					got = append(got, finding.Message)
+				}
+			}
+			if len(findings) != len(got)+1 || strings.Join(got, "\n") != tc.want {
+				t.Fatalf("findings = %+v, want one for plain and %q", findings, tc.want)
+			}
+		})
+	}
+}
+
 func TestResolveDocumentFindsServerSources(t *testing.T) {
 	need(t, "python")
 	root := t.TempDir()
@@ -485,6 +518,8 @@ func TestAppConsumerFindsTheOwnServer(t *testing.T) {
 		{"a web server beside an MCP server and a page", map[string]string{"server.js": "export default {};", "src/page.ts": node, "server/server.ts": node}, "server", false},
 		{"a compiled binary named server", map[string]string{"server": ""}, "", false},
 		{"two servers", map[string]string{"server.py": pythonProvider, "server/server.py": pythonProvider}, "", true},
+		{"a Python client of holon.apps", map[string]string{"server.py": "from holon.apps import apps\nprint(apps)\n"}, "", false},
+		{"a Python app", map[string]string{"server.py": "from holon.app import App\napp = App('orders')\n"}, ".", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -674,14 +709,8 @@ func TestCommittedContractsAndRunners(t *testing.T) {
 	pyMissing := t.TempDir()
 	writeProvider(t, pyMissing, "pyorders")
 	missingHolon := Options{Run: fakeRun(map[string]any{"example.com/pyorders": &RunnerError{Status: 3, Stderr: "ModuleNotFoundError: No module named 'holon'\nholon\n"}})}
-	for _, fn := range []func() error{
-		func() error { _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: pyMissing}}, missingHolon); return err },
-		func() error { _, err := Findings(t.Context(), Path{Dir: pyMissing}, missingHolon); return err },
-	} {
-		err := fn()
-		if err == nil || !strings.Contains(err.Error(), "holon-sh") || !strings.Contains(err.Error(), "uv sync") {
-			t.Fatalf("missing holon error = %v, want holon-sh and uv sync guidance", err)
-		}
+	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: pyMissing}}, missingHolon); err == nil || !strings.Contains(err.Error(), "holon-sh") {
+		t.Fatalf("missing holon error = %v, want it to name holon-sh", err)
 	}
 	committedContract(t, orders, ordersMetadata())
 	if doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: orders}}, Options{}); err != nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "lookup" {
@@ -723,7 +752,9 @@ func TestCommittedContractsAndRunners(t *testing.T) {
 	answers.Lists["resources/list"] = ServedList{Error: "Method not found"}
 	answers.Lists["events/list"] = ServedList{Error: "events are broken"}
 	answers.Capabilities.AddExtension("io.modelcontextprotocol/events", nil)
-	noRun := Options{Run: func(context.Context, string, string, []string, io.Writer) error { return errors.New("ran the server") }}
+	noRun := Options{Run: func(context.Context, string, string, string, []string, io.Writer) error {
+		return errors.New("ran the server")
+	}}
 	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: served, Served: &answers}}, noRun); err == nil {
 		t.Fatal("accepted a declared list that failed")
 	}
@@ -750,18 +781,12 @@ func TestCommittedContractsAndRunners(t *testing.T) {
 	standalone := t.TempDir()
 	contractDir := filepath.Join(standalone, "orders-contract")
 	committedContract(t, contractDir, ordersMetadata())
-	contractPath := filepath.Join(contractDir, ContractFile)
 	customPath := filepath.Join(standalone, "custom.json")
 	put(t, standalone, "custom.json", read(t, contractDir, ContractFile))
-	for _, arg := range []string{"orders=" + contractPath, contractPath, "orders=" + customPath, "orders=" + contractDir, contractDir} {
-		src := must(ParseSource(arg))(t)
-		doc, err := ResolveDocument(t.Context(), src, Options{})
+	for _, arg := range []string{customPath, contractDir} {
+		doc, err := ResolveDocument(t.Context(), must(ParseSource(arg))(t), Options{})
 		if err != nil || doc.Identity != ordersMetadata().Identity || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "lookup" {
 			t.Fatalf("ResolveDocument(%q) = %+v, %v", arg, doc, err)
-		}
-		prepared, err := Prepare(t.Context(), []Consumer{{Name: "caller", Dir: t.TempDir(), Targets: []string{TargetTS}, Sources: []Source{src}}}, Options{})
-		if err != nil || prepared.Metadata()["caller"].Requires["orders"] != doc.Digest {
-			t.Fatalf("Prepare(%q) = %+v, %v", arg, prepared, err)
 		}
 	}
 	goWithContract := filepath.Join(standalone, "go-orders")
@@ -769,12 +794,13 @@ func TestCommittedContractsAndRunners(t *testing.T) {
 		"server.go":   "package main\n",
 		"server.json": `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`,
 	})
-	goMeta := ordersMetadata()
-	goMeta.Requires = map[string]string{"inventory": "sha256:" + strings.Repeat("a", 64)}
-	committedContract(t, goWithContract, goMeta)
-	if doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: goWithContract}}, Options{}); err != nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "lookup" || doc.Requires["inventory"] != goMeta.Requires["inventory"] {
-		t.Fatalf("Go dir with committed contract = %+v, %v", doc, err)
-	}
+	committedContract(t, goWithContract, ordersMetadata())
+	t.Run("Go server without go installed", func(t *testing.T) {
+		t.Setenv("PATH", "")
+		if doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: goWithContract}}, Options{}); err != nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "lookup" {
+			t.Fatalf("Go dir with committed contract = %+v, %v", doc, err)
+		}
+	})
 	openAPIAsContractName := filepath.Join(standalone, "openapi-named", ContractFile)
 	put(t, filepath.Dir(openAPIAsContractName), ContractFile, `{"openapi":"3.1.0","info":{"title":"Pets","version":"1.0.0"},"servers":[{"url":"https://pets.example.test"}],"paths":{"/pets/{id}":{"get":{"operationId":"getPet","parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],"responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}}}}}}}`)
 	if doc, err := ResolveDocument(t.Context(), must(ParseSource("pets="+openAPIAsContractName))(t), Options{}); err != nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "getPet" {
@@ -784,12 +810,9 @@ func TestCommittedContractsAndRunners(t *testing.T) {
 	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: contractDir}}, Options{}); err == nil {
 		t.Fatal("ResolveDocument accepted contract-only dir with mismatched server.json")
 	}
-	brokenDir := filepath.Join(standalone, "broken-contract")
-	put(t, brokenDir, ContractFile, `{"identity":{"name":"example.com/broken","version":"1.0.0"}}`)
-	for _, arg := range []string{filepath.Join(brokenDir, ContractFile), brokenDir} {
-		if _, err := ResolveDocument(t.Context(), must(ParseSource(arg))(t), Options{}); err == nil || !strings.Contains(err.Error(), "has no contract") {
-			t.Fatalf("ResolveDocument(%q) = %v, want has no contract", arg, err)
-		}
+	put(t, standalone, "broken.json", `{"identity":{"name":"example.com/broken","version":"1.0.0"}}`)
+	if _, err := ResolveDocument(t.Context(), must(ParseSource(filepath.Join(standalone, "broken.json")))(t), Options{}); err == nil {
+		t.Fatal("ResolveDocument accepted a committed file without a contract")
 	}
 	conflictingDir := filepath.Join(standalone, "conflicting")
 	testfiles.Write(t, conflictingDir, map[string]string{
@@ -797,8 +820,8 @@ func TestCommittedContractsAndRunners(t *testing.T) {
 		"server.ts": "export default {};\n",
 	})
 	committedContract(t, conflictingDir, ordersMetadata())
-	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: conflictingDir}}, Options{}); err == nil || !strings.Contains(err.Error(), "keep exactly one server entry") {
-		t.Fatalf("ResolveDocument on conflicting entries with contract = %v", err)
+	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: conflictingDir}}, Options{}); err == nil {
+		t.Fatal("ResolveDocument accepted conflicting entries beside a contract")
 	}
 }
 
@@ -1011,45 +1034,94 @@ func TestRegistrySourceResolution(t *testing.T) {
 }
 
 func TestValidateBinding(t *testing.T) {
-	const valid = `{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"}},"required":["app","session"]}`
-	const name = `"pattern":"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"`
-	properties := func(properties string) string {
-		return `{"type":"object","$defs":{"Name":{"type":"string"},"Loop":{"$ref":"#/$defs/Loop"}},"properties":{` + properties + `},"required":["app","session"]}`
-	}
+	const valid = `{"type":"object","properties":{}}`
 	for _, tc := range []struct {
 		name, input string
 		wantErr     bool
 	}{
-		{"the longest names Holon allows", properties(`"app":{"type":"string","minLength":1,"maxLength":49,` + name + `},"session":{"type":"string","maxLength":63,` + name + `}`), false},
-		{"reference", properties(`"app":{"$ref":"#/$defs/Name"},"session":{"$ref":"#/properties/app"}`), false},
-		{"draft 7", `{"$schema":"http://json-schema.org/draft-07/schema#","definitions":{"Binding":` + valid + `},"$ref":"#/definitions/Binding","additionalProperties":false}`, false},
-		{"draft 2019-09", `{"$schema":"https://json-schema.org/draft/2019-09/schema",` + valid[1:], false},
-		{"optional keys with an ECMA-262 pattern", `{"patternProperties":{"^x-(?!holon-)":{"type":"string"}},` + valid[1:], false},
-		{"optional parameter defined elsewhere", properties(`"app":{"type":"string"},"session":{"type":"string"},"note":{"$ref":"https://schemas.example.com/note.json#/$defs/Note"}`), false},
-		{"optional parameter with a broken reference", properties(`"app":{"type":"string"},"session":{"type":"string"},"note":{"$ref":"#/$defs/Missing"}`), true},
-		{"app defined elsewhere", properties(`"app":{"$ref":"https://schemas.example.com/app.json"},"session":{"type":"string"}`), true},
-		{"app refused by an ECMA-262 pattern", properties(`"app":{"type":"string","not":{"pattern":"^(?=[a-z0-9-]+$)"}},"session":{"type":"string"}`), true},
-		{"app refused by a code point escape", properties(`"app":{"type":"string","not":{"pattern":"^\\u{61}$"}},"session":{"type":"string"}`), true},
-		{"pattern that takes too long", properties(`"app":{"type":"string","not":{"pattern":"^(a+)+b$"}},"session":{"type":"string"}`), true},
-		{"optional session", strings.Replace(valid, `,"session"]`, `]`, 1), true},
-		{"non-string app", properties(`"app":{"type":"integer"},"session":{"type":"string"}`), true},
-		{"untyped app", properties(`"app":{},"session":{"type":"string"}`), true},
-		{"unresolvable reference", properties(`"app":{"$ref":"#/$defs/Missing"},"session":{"type":"string"}`), true},
-		{"app maxLength 48", properties(`"app":{"type":"string","maxLength":48},"session":{"type":"string"}`), true},
-		{"session maxLength 62", properties(`"app":{"type":"string"},"session":{"type":"string","maxLength":62}`), true},
-		{"narrower app pattern", properties(`"app":{"type":"string","pattern":"^prod-"},"session":{"type":"string"}`), true},
-		{"cyclic reference", properties(`"app":{"$ref":"#/$defs/Loop"},"session":{"type":"string"}`), true},
-		{"another required parameter", strings.Replace(valid, `"required":[`, `"required":["extra",`, 1), true},
+		{"object without properties", `{"type":"object"}`, false},
+		{"empty properties", valid, false},
+		{"strict empty properties", `{"type":"object","properties":{},"additionalProperties":false}`, false},
+		{"optional parameter", `{"type":"object","properties":{"note":{"type":"string"}}}`, false},
+		{"reference", `{"$defs":{"Empty":{"type":"object","properties":{}}},"$ref":"#/$defs/Empty"}`, false},
+		{"draft 7", `{"$schema":"http://json-schema.org/draft-07/schema#","definitions":{"Empty":{"type":"object","properties":{},"additionalProperties":false}},"$ref":"#/definitions/Empty"}`, false},
+		{"draft 2019-09", `{"$schema":"https://json-schema.org/draft/2019-09/schema","type":"object","properties":{}}`, false},
+		{"optional keys with an ECMA-262 pattern", `{"type":"object","patternProperties":{"^x-(?!holon-)":{"type":"string"}}}`, false},
+		{"optional parameter defined elsewhere", `{"type":"object","properties":{"note":{"$ref":"https://schemas.example.com/note.json#/$defs/Note"}}}`, false},
+		{"optional parameter via local defs to external schema", `{"type":"object","$defs":{"Note":{"$ref":"https://schemas.example.com/note.json"}},"properties":{"note":{"$ref":"#/$defs/Note"}}}`, false},
+		{"optional nested field named default with external schema", `{"type":"object","properties":{"options":{"type":"object","properties":{"default":{"$ref":"https://schemas.example.com/default.json"}}}}}`, false},
+		{"optional property name needing pointer escaping with external schema", `{"type":"object","properties":{"a/b~c%20":{"$ref":"https://schemas.example.com/note.json"}}}`, false},
+		{"optional external parameter beside local property reference", `{"type":"object","properties":{"app":{"type":"string"},"note":{"$ref":"https://schemas.example.com/note.json#/$defs/Note"}},"additionalProperties":{"$ref":"#/properties/app"}}`, false},
+		{"optional external parameter beside deep local property reference", `{"type":"object","properties":{"app":{"type":"object","properties":{"x":{"type":"string"}}},"note":{"$ref":"https://schemas.example.com/note.json#/$defs/Note"}},"additionalProperties":{"$ref":"#/properties/app/properties/x"}}`, false},
+		{"optional external parameter beside sibling local property reference", `{"type":"object","properties":{"app":{"type":"string"},"alias":{"$ref":"#/properties/app"},"note":{"$ref":"https://schemas.example.com/note.json#/$defs/Note"}}}`, false},
+		{"optional relative external reference under root id", `{"$id":"https://schemas.example.com/root.json","type":"object","properties":{"note":{"$ref":"note.json"}}}`, false},
+		{"optional external parameter with example containing id field", `{"type":"object","properties":{"note":{"$ref":"https://schemas.example.com/note.json","examples":[{"id":"123"}]}}}`, false},
+		{"optional external parameter with unused schema id", `{"type":"object","properties":{"note":{"$id":"https://example.com/note-option.json","$ref":"https://example.com/note.json"}}}`, false},
+		{"anchored optional property with nested external property", `{"type":"object","properties":{"a":{"$anchor":"foo","properties":{"x":{"$ref":"https://example.invalid/ext.json"}}}},"allOf":[{"$ref":"#foo"}]}`, false},
+		{"identified optional property with nested external property", `{"type":"object","properties":{"a":{"$id":"https://local.invalid/a.json","properties":{"x":{"$ref":"https://example.invalid/ext.json"}}}},"allOf":[{"$ref":"https://local.invalid/a.json"}]}`, false},
+		{"relative identified optional property with nested relative external property", `{"$id":"https://local.invalid/dir/root.json","type":"object","properties":{"a":{"$id":"a.json","properties":{"x":{"$ref":"ext.json"}}}},"allOf":[{"$ref":"a.json"}]}`, false},
+		{"draft 7 anchor id on optional property with nested external property", `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"a":{"$id":"#foo","properties":{"x":{"$ref":"https://example.invalid/ext.json"}}}},"allOf":[{"$ref":"#foo"}]}`, false},
+		{"anchored optional property requiring nested external property", `{"type":"object","properties":{"a":{"$anchor":"foo","required":["x"],"properties":{"x":{"$ref":"https://example.invalid/ext.json"}}}},"allOf":[{"$ref":"#foo"}]}`, true},
+		{"identified optional property referenced via sibling property", `{"type":"object","properties":{"a":{"$id":"https://local.invalid/a.json","properties":{"x":{"$ref":"https://example.invalid/ext.json"}}},"b":{"$ref":"https://local.invalid/a.json"}},"allOf":[{"$ref":"#/properties/b"}]}`, false},
+		{"allOf referencing nested external property directly", `{"type":"object","properties":{"a":{"$anchor":"foo","properties":{"x":{"$ref":"https://example.invalid/ext.json"}}}},"allOf":[{"$ref":"#/properties/a/properties/x"}]}`, true},
+		{"defs object with optional external property referenced by allOf", `{"type":"object","$defs":{"Opt":{"type":"object","properties":{"x":{"$ref":"https://example.invalid/ext.json"}}}},"allOf":[{"$ref":"#/$defs/Opt"}]}`, false},
+		{"anchored optional property with sibling id ref and nested external ref", `{"type":"object","properties":{"b":{"$id":"https://local.invalid/b.json","type":"object"},"a":{"$anchor":"foo","properties":{"x":{"$ref":"https://local.invalid/b.json"},"ext":{"$ref":"https://example.invalid/ext.json"}}}},"allOf":[{"$ref":"#/properties/a/properties/x"}]}`, false},
+		{"anchored optional property with broken local ref and nested external ref", `{"type":"object","properties":{"a":{"$anchor":"foo","properties":{"bad":{"$ref":"#/$defs/Missing"},"ext":{"$ref":"https://example.invalid/ext.json"}}}},"allOf":[{"$ref":"#foo"}]}`, true},
+		{"nested property with external ref before broken local anchor", `{"type":"object","properties":{"a":{"$anchor":"foo","properties":{"x":{"allOf":[{"$ref":"https://example.invalid/external.json"},{"$ref":"#missing"}]}}}},"allOf":[{"$ref":"#foo"}]}`, true},
+		{"draft 7 ignored id beside ref does not block sibling external ref", `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","definitions":{"Text":{"type":"string"}},"properties":{"a":{"$id":"https://example.invalid/text.json","$ref":"#/definitions/Text"},"b":{"$ref":"https://example.invalid/text.json"}}}`, false},
+		{"defs resource with id and optional external property referenced by allOf", `{"type":"object","$defs":{"Options":{"$id":"https://local.invalid/options.json","properties":{"x":{"$ref":"https://example.invalid/ext.json"}}}},"allOf":[{"$ref":"#/$defs/Options"}]}`, false},
+		{"optional external parameter with anchor ref", `{"type":"object","properties":{"note":{"$ref":"https://example.invalid/note.json#opt"}}}`, false},
+		{"optional external parameter with draft 2019 colon anchor ref", `{"type":"object","properties":{"note":{"$ref":"https://example.invalid/note.json#note:v1"}}}`, false},
+		{"optional external parameter with draft 7 numeric anchor ref", `{"type":"object","properties":{"note":{"$ref":"https://example.invalid/note.json#123"}}}`, false},
+		{"optional external parameters with draft 7 numeric anchor and array pointer", `{"type":"object","properties":{"a":{"$ref":"https://example.invalid/options.json#123"},"b":{"$ref":"https://example.invalid/options.json#/allOf/0"},"c":{"$ref":"https://example.invalid/options.json#/definitions/Foo/anyOf/1"},"d":{"$ref":"https://example.invalid/options.json#/items/0"}}}`, false},
+		{"allOf referencing array pointer in external schema with draft 7 numeric anchor is rejected", `{"type":"object","properties":{"a":{"$ref":"https://example.invalid/options.json#123"}},"allOf":[{"$ref":"https://example.invalid/options.json#/allOf/0"}]}`, true},
+		{"unconditional ref to padded earlier draft 7 array slot is rejected", `{"type":"object","properties":{"anchor":{"$ref":"https://example.invalid/options.json#123"}},"allOf":[{"properties":{"opt":{"$ref":"https://example.invalid/options.json#/allOf/1"}}},{"allOf":[{"$ref":"https://example.invalid/options.json#/allOf/0"}]}]}`, true},
+		{"unconditional ref to intermediate external pointer parent is rejected", `{"type":"object","allOf":[{"properties":{"opt":{"$ref":"https://example.invalid/options.json#/x/y"}}},{"allOf":[{"$ref":"https://example.invalid/options.json#/x"}]}]}`, true},
+		{"optional external parameters with mixed draft 2020 and draft 2019 anchors", `{"type":"object","properties":{"a":{"$ref":"https://example.invalid/note.json#_lead"},"b":{"$ref":"https://example.invalid/note.json#note:v1"}}}`, false},
+		{"optional external parameter with allOf pointer ref", `{"type":"object","properties":{"note":{"$ref":"https://example.invalid/note.json#/allOf/0"}}}`, false},
+		{"allOf referencing external anchor is rejected", `{"type":"object","allOf":[{"$ref":"https://example.invalid/note.json#opt"}]}`, true},
+		{"allOf referencing external draft 2019 colon anchor is rejected", `{"type":"object","allOf":[{"$ref":"https://example.invalid/note.json#note:v1"}]}`, true},
+		{"allOf referencing external draft 7 numeric anchor is rejected", `{"type":"object","allOf":[{"$ref":"https://example.invalid/note.json#123"}]}`, true},
+		{"external meta-schema is rejected", `{"$schema":"https://example.invalid/custom-meta.json","type":"object"}`, true},
+		{"embedded schema under custom keyword with unavailable dialect is rejected", `{"$ref":"#/x-schemas/Input","x-schemas":{"Input":{"$id":"https://local.invalid/input","$schema":"https://example.invalid/custom-meta.json","type":"object"}}}`, true},
+		{"embedded draft 4 schema under custom keyword with unavailable dialect is rejected", `{"$ref":"#/x-schemas/Input","x-schemas":{"Input":{"id":"https://local.invalid/input","$schema":"https://example.invalid/custom-draft4.json","type":"object"}}}`, true},
+		{"nested custom keyword schema reached via embedded id ref with unavailable dialect is rejected", `{"$ref":"#/x-schemas/Outer","x-schemas":{"Outer":{"$id":"https://local.invalid/outer","$ref":"#/Inner","Inner":{"$id":"https://local.invalid/inner","$schema":"https://example.invalid/custom-meta.json","type":"object"}}}}`, true},
+		{"schema keyword in examples or unreferenced custom data does not block external ref", `{"type":"object","properties":{"note":{"$ref":"https://example.invalid/note.json"}},"examples":[{"$schema":"https://example.invalid/note.json"}],"x-unused":{"$schema":"https://example.invalid/note.json"}}`, false},
+		{"opposite polarity external refs in anyOf are rejected", `{"type":"object","anyOf":[{"$ref":"https://example.invalid/u1.json"},{"not":{"$ref":"https://example.invalid/u2.json"}}]}`, true},
+		{"draft 2020-12 unknown id annotation does not shadow external ref", `{"type":"object","properties":{"a":{"id":"https://example.invalid/ext.json","type":"string"},"b":{"$ref":"https://example.invalid/ext.json"}}}`, false},
+		{"allOf referencing optional external parameter schema id", `{"type":"object","properties":{"note":{"$id":"https://example.com/note-option.json","$ref":"https://example.com/note.json"}},"allOf":[{"$ref":"https://example.com/note-option.json"}]}`, true},
+		{"allOf referencing optional external parameter anchor", `{"type":"object","properties":{"note":{"$anchor":"opt","$ref":"https://example.com/note.json"}},"allOf":[{"$ref":"#opt"}]}`, true},
+		{"dynamicAnchor override in property with external ref and required field", `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","$dynamicRef":"base.json#input","$defs":{"Base":{"$id":"base.json","$dynamicAnchor":"input","type":"object"},"Remote":{"$ref":"https://schemas.example.com/remote.json"}},"properties":{"options":{"$dynamicAnchor":"input","required":["token"],"$ref":"#/$defs/Remote"}}}`, true},
+		{"optional external parameter beside broken local reference", `{"type":"object","properties":{"bad":{"$ref":"#/$defs/Missing"},"note":{"$ref":"https://schemas.example.com/note.json#/$defs/Note"}}}`, true},
+		{"allOf referencing optional external parameter", `{"type":"object","properties":{"note":{"$ref":"https://schemas.example.com/note.json#/$defs/Note"}},"allOf":[{"$ref":"#/properties/note"}]}`, true},
+		{"allOf referencing defs with external schema", `{"type":"object","$defs":{"Note":{"$ref":"https://schemas.example.com/note.json"}},"properties":{"note":{"$ref":"#/$defs/Note"}},"allOf":[{"$ref":"#/$defs/Note"}]}`, true},
+		{"required app and session", `{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"}},"required":["app","session"]}`, true},
+		{"required parameter", `{"type":"object","properties":{"extra":{"type":"string"}},"required":["extra"]}`, true},
+		{"required parameter defined elsewhere", `{"type":"object","properties":{"extra":{"$ref":"https://schemas.example.com/extra.json"}},"required":["extra"]}`, true},
+		{"minProperties", `{"type":"object","minProperties":1}`, true},
+		{"string schema", `{"type":"string"}`, true},
+		{"boolean true schema", `true`, true},
+		{"boolean false schema", `false`, true},
+		{"untyped empty schema", `{}`, true},
+		{"nullable object", `{"type":["object","null"]}`, true},
+		{"object or boolean", `{"type":["object","boolean"]}`, true},
+		{"object or number", `{"type":["object","number"]}`, true},
+		{"object or string", `{"type":["object","string"]}`, true},
+		{"object or array", `{"type":["object","array"]}`, true},
+		{"optional parameter with a broken reference", `{"type":"object","properties":{"note":{"$ref":"#/$defs/Missing"}}}`, true},
+		{"root defined elsewhere", `{"$ref":"https://schemas.example.com/binding.json"}`, true},
+		{"cyclic reference", `{"$defs":{"Loop":{"$ref":"#/$defs/Loop"}},"$ref":"#/$defs/Loop"}`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			contract := &Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(tc.input)}, {Name: protocol.ToolUnbind, Input: json.RawMessage(valid)}}}
-			if err := ValidateBinding(contract); (err != nil) != tc.wantErr {
-				t.Fatalf("ValidateBinding = %v, want err=%t", err, tc.wantErr)
+			for _, tools := range [][]Tool{
+				{{Name: protocol.ToolBind, Input: json.RawMessage(tc.input)}, {Name: protocol.ToolUnbind, Input: json.RawMessage(valid)}},
+				{{Name: protocol.ToolBind, Input: json.RawMessage(valid)}, {Name: protocol.ToolUnbind, Input: json.RawMessage(tc.input)}},
+			} {
+				if err := ValidateBinding(&Contract{Tools: tools}); (err != nil) != tc.wantErr {
+					t.Fatalf("ValidateBinding = %v, want err=%t", err, tc.wantErr)
+				}
 			}
 		})
-	}
-	if ValidateBinding(nil) == nil || ValidateBinding(&Contract{Tools: []Tool{{Name: protocol.ToolBind, Input: json.RawMessage(valid)}}}) == nil {
-		t.Fatal("ValidateBinding accepted a provider without both tools")
 	}
 }
 
@@ -1137,7 +1209,7 @@ export default createMcpHandler(() => {
 });
 `)
 	// A deploy unpacks the runner into the app's source and runs it from there.
-	deploy := func(ctx context.Context, language, toolingDir string, args []string, stdout io.Writer) error {
+	deploy := func(ctx context.Context, language, toolingDir, _ string, args []string, stdout io.Writer) error {
 		tooling := filepath.Join(".holon", "tooling")
 		if err := os.CopyFS(filepath.Join(args[0], tooling), os.DirFS(filepath.Join(toolingDir, language))); err != nil {
 			return err

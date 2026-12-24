@@ -30,7 +30,7 @@ const notices = [...packages].sort().map(directory => {
   }
 });
 
-const files = { "runner.mjs": outputFiles[0].contents, "THIRD-PARTY-NOTICES.txt": Buffer.from(notices.join("\n\n")) };
+const files = { "runner.mjs": outputFiles[0].contents, "extract.mjs": readFileSync(join(root, "extract.mjs")), "THIRD-PARTY-NOTICES.txt": Buffer.from(notices.join("\n\n")) };
 for (const directory of vendored) {
   for (const file of readdirSync(directory, { recursive: true })) {
     if (/(^|\/)(package\.json|[^/]*\.m?js|licen[sc]e[^/]*)$/i.test(file) && !file.startsWith("src/")) files[`vendor/${relative(root, directory)}/${file}`] = readFileSync(join(directory, file));

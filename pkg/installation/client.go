@@ -31,6 +31,7 @@ import (
 	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/commandenv"
 	"github.com/holon-sh/cli/internal/manifest"
+	"github.com/holon-sh/cli/pkg/cli"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
@@ -720,14 +721,26 @@ func canonicalOrigin(raw string) (string, error) {
 func resolveOrigin(auth ClientConfig, dir string, env []string) (string, error) {
 	origin := cmp.Or(auth.Origin, commandenv.Value(env, "HOLON_ORIGIN"))
 	if origin == "" && !auth.noManifest {
-		manifest, err := resolveManifestFile(auth.file)
-		if err != nil {
-			return "", err
+		file := auth.file
+		if file == "" {
+			if file = cli.ProjectFile("."); file == "" {
+				ws := cli.EnclosingProject(".")
+				if ws.Err != nil {
+					return "", ws.Err
+				}
+				file = ws.File
+			}
 		}
-		if manifest.Origin != "" && (commandenv.Value(env, "HOLON_CLIENT_SECRET") != "" || commandenv.Value(env, "HOLON_ID_TOKEN") != "") {
-			return "", errors.New("HOLON_CLIENT_* and HOLON_ID_TOKEN go only to the installation HOLON_ORIGIN or --origin names, not to the origin in holon.yaml; set HOLON_ORIGIN")
+		if file != "" {
+			manifest, err := resolveManifestFile(file)
+			if err != nil {
+				return "", err
+			}
+			if manifest.Origin != "" && (commandenv.Value(env, "HOLON_CLIENT_SECRET") != "" || commandenv.Value(env, "HOLON_ID_TOKEN") != "") {
+				return "", errors.New("HOLON_CLIENT_* and HOLON_ID_TOKEN go only to the installation HOLON_ORIGIN or --origin names, not to the origin in holon.yaml; set HOLON_ORIGIN")
+			}
+			origin = manifest.Origin
 		}
-		origin = manifest.Origin
 	}
 	if origin != "" {
 		return canonicalOrigin(origin)

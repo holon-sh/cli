@@ -6,7 +6,6 @@ import asyncio
 import datetime
 import importlib.abc
 import importlib.machinery
-import importlib.util
 import json
 import os
 import random
@@ -123,12 +122,15 @@ async def catalog(
     servers = {
         k: v for k, v in vars(module).items() if isinstance(v, (MCPServer, Server))
     }
-    if "server" not in servers:
+    if "server" in servers:
+        server = servers["server"]
+    elif getattr(servers.get("app"), "__holon_app__", False) is True:
+        server = servers["app"]
+    else:
         found = ", ".join(sorted(servers)) or "none"
         raise LookupError(
             f"expose an MCPServer or Server as the module attribute server (found {found})"
         )
-    server = servers["server"]
 
     # A lifespan is the server's startup, which an in-process Client enters before listing
     # (https://github.com/modelcontextprotocol/python-sdk/blob/v2.3.0/src/mcp/client/client.py#L118).
@@ -190,18 +192,13 @@ if __name__ == "__main__":
     os.dup2(2, 1)
     root = Path(root_arg).resolve()
     os.chdir(root)
-    path = root / entry
-    sys.path[:0] = list(dict.fromkeys([str(root), str(path.parent)]))
+    sys.path.insert(0, str(root))
     if clients := json.loads(clients_json):
         sys.meta_path.insert(0, Clients(root, clients))
     loop = Loop()
     try:
         freeze(root)
-        spec = importlib.util.spec_from_file_location(path.stem, path)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"cannot import {path}")
-        module = sys.modules[path.stem] = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        module = importlib.import_module(".".join(Path(entry).with_suffix("").parts))
         result = loop.run_until_complete(
             catalog(module, json.loads(extensions_json), methods)
         )

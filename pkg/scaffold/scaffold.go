@@ -54,11 +54,23 @@ func Relative(p string) string {
 
 func Detect(dir string) (languages []string, existing bool, err error) {
 	entries, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) || err == nil && len(entries) == 0 {
+	if errors.Is(err, fs.ErrNotExist) {
 		return Languages, false, nil
 	}
 	if err != nil {
 		return nil, false, err
+	}
+	hasOther := false
+	for _, entry := range entries {
+		name := entry.Name()
+		if (name == "holon.yaml" || name == "holon.yml") && !entry.IsDir() {
+			continue
+		}
+		hasOther = true
+		break
+	}
+	if !hasOther {
+		return Languages, false, nil
 	}
 	for _, language := range Languages {
 		if typegen.IsFile(filepath.Join(dir, typegen.Manifests[language])) {
@@ -269,7 +281,7 @@ func (p Project) addPackages(data []byte) ([]byte, string, error) {
 		return nil, "", err
 	}
 	dependencies := map[string]string{"@modelcontextprotocol/ext-apps": "^2.2.0", typegen.NodePackages[typegen.TargetUI]: "latest"}
-	dev := map[string]string{"@types/node": "^26.6.6", "typescript": "^7.1.0", "vite": "^8.3.7"}
+	dev := map[string]string{"@types/node": "^26.6.6", "typescript": "^7.1.2", "vite": "^8.3.7"}
 	if p.Language == typegen.TargetTS {
 		dependencies["@modelcontextprotocol/server"], dependencies[typegen.NodePackages[typegen.TargetTS]], dependencies["zod"] = "^2.6.0", "latest", "^4.6.7"
 		dev[cliPackage] = cmp.Or(p.releaseCLI(), "latest")

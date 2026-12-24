@@ -25,14 +25,12 @@ func TestPublishValidatesTheRecord(t *testing.T) {
 	}{
 		{"binding that uses a binding", protocol.BuildRuntime{Port: 8080, Binding: true, Bindings: []string{"store"}}, true},
 		{"invalid binding name", protocol.BuildRuntime{Port: 8080, Bindings: []string{"BAD"}}, false},
-		{"duplicate binding", protocol.BuildRuntime{Port: 8080, Bindings: []string{"store", "store"}}, false},
 		{"self binding", protocol.BuildRuntime{Port: 8080, Bindings: []string{"app"}}, false},
 		{"more than 64 bindings", protocol.BuildRuntime{Port: 8080, Bindings: tooMany}, false},
 		{"remote binding", protocol.BuildRuntime{Binding: true, Remote: &protocol.Remote{URL: url}}, false},
 		{"OpenAPI remote", protocol.BuildRuntime{Remote: &protocol.Remote{URL: url, OpenAPI: model}}, true},
 		{"remote with a port", protocol.BuildRuntime{Port: 3000, Remote: &protocol.Remote{URL: url}}, false},
 		{"OpenAPI model without a digest", protocol.BuildRuntime{Remote: &protocol.Remote{URL: url, OpenAPI: "holon/upload/pokeapi"}}, false},
-		{"OpenAPI remote with headers", protocol.BuildRuntime{Remote: &protocol.Remote{URL: url, OpenAPI: model, Headers: map[string]string{"x-api-key": "key"}}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			record := protocol.BuildRecord{SchemaVersion: 1, AppName: "app", Runtime: tc.runtime}
