@@ -58,7 +58,9 @@ def write(directory: Path, files: dict[str, str]) -> Path:
     return directory
 
 
-def extract(root: Path, entry: str = "server.py") -> dict:
+def extract(
+    root: Path, entry: str = "server.py", clients: dict[str, str] | None = None
+) -> dict:
     run = subprocess.run(
         [
             sys.executable,
@@ -66,7 +68,7 @@ def extract(root: Path, entry: str = "server.py") -> dict:
             str(root),
             entry,
             "{}",
-            "{}",
+            json.dumps(clients or {}),
             "tools/list",
         ],
         capture_output=True,
@@ -175,3 +177,55 @@ def test_a_nested_server_loads_as_a_module_of_its_package(tmp_path):
         "src/app.py": APP,
     }
     assert tools(write(tmp_path, files), "src/server.py") == ["extra", "lookup"]
+
+
+def test_staged_client_packages_load_submodules_and_missing_dep_is_not_missing_runtime(
+    tmp_path,
+):
+    server = """
+        from typing import TypedDict
+        from mcp.server import MCPServer
+        from holon.apps.orders import Inputs, Outputs, Tools
+
+        server = MCPServer("checkout")
+
+        @server.tool()
+        def inspect(item: Inputs.get) -> Outputs.get:
+            _ = Tools
+            return {"total": 1}
+    """
+    orders_pkg = """
+        from typing import TypedDict
+
+        class GetIn(TypedDict):
+            id: str
+
+        class GetOut(TypedDict):
+            total: int
+
+        class Inputs:
+            get = GetIn
+
+        class Outputs:
+            get = GetOut
+
+        class Tools:
+            pass
+    """
+    app = write(tmp_path / "staged", {"server.py": server})
+    staged = extract(
+        app,
+        clients={
+            "holon/apps/__init__.py": "apps = object()\n",
+            "holon/apps/orders/__init__.py": dedent(orders_pkg),
+        },
+    )
+    assert [tool["name"] for tool in staged["tools"]] == ["inspect"]
+
+    missing = extract(
+        app,
+        clients={"holon/apps/__init__.py": "apps = object()\n"},
+    )
+    assert missing["missing"] is None, missing
+    assert "No module named 'holon.apps.orders'" in missing["diagnostic"]
+    assert "is not a package" not in missing["diagnostic"]

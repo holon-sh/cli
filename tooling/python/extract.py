@@ -25,25 +25,47 @@ WRITES = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
 
 class Clients(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     def __init__(self, root: Path, clients: dict[str, str]) -> None:
-        self.clients = {
-            ".".join(Path(p).with_suffix("").parts).removesuffix(".__init__"): (
-                str(root / p),
-                src,
-            )
-            for p, src in clients.items()
-        }
+        self.clients: dict[str, tuple[str, str, bool]] = {}
+        for p, src in clients.items():
+            parts = Path(p).with_suffix("").parts
+            is_package = bool(parts) and parts[-1] == "__init__"
+            name = ".".join(parts[:-1] if is_package else parts)
+            self.clients[name] = (str(root / p), src, is_package)
+        for name in list(self.clients):
+            segments = name.split(".")
+            for i in range(1, len(segments)):
+                parent = ".".join(segments[:i])
+                if parent in self.clients:
+                    filename, src, _ = self.clients[parent]
+                    self.clients[parent] = (filename, src, True)
+                elif i >= 2:
+                    self.clients[parent] = (
+                        str(root.joinpath(*segments[:i], "__init__.py")),
+                        "",
+                        True,
+                    )
 
     def find_spec(
         self, name: str, path: Sequence[str] | None, target: ModuleType | None = None
     ) -> importlib.machinery.ModuleSpec | None:
-        if name in self.clients:
-            spec = importlib.machinery.PathFinder.find_spec(name, path, target)
-            if spec is None or spec.origin is None:
-                return importlib.machinery.ModuleSpec(name, self)
+        entry = self.clients.get(name)
+        if entry is None:
+            return None
+        spec = importlib.machinery.PathFinder.find_spec(name, path, target)
+        if spec is None or spec.origin is None:
+            filename, _, is_package = entry
+            staged = importlib.machinery.ModuleSpec(
+                name, self, origin=filename, is_package=is_package
+            )
+            if is_package and spec is not None and spec.submodule_search_locations:
+                staged.submodule_search_locations = list(
+                    spec.submodule_search_locations
+                )
+            return staged
         return None
 
     def exec_module(self, module: ModuleType) -> None:
-        filename, source = self.clients[module.__name__]
+        filename, source, _ = self.clients[module.__name__]
         exec(compile(source, filename, "exec"), module.__dict__)  # noqa: S102
 
 
@@ -201,7 +223,12 @@ if __name__ == "__main__":
         )
     except (Exception, SystemExit) as error:  # noqa: BLE001
         sys.stderr.write(f"{entry}: {diagnostic(error)}")
-        if isinstance(error, ModuleNotFoundError) and error.name:
+        if (
+            isinstance(error, ModuleNotFoundError)
+            and error.name
+            and error.name != "holon.apps"
+            and not error.name.startswith("holon.apps.")
+        ):
             sys.stderr.write(error.name.partition(".")[0] + "\n")
             sys.exit(3)
         sys.exit(2)

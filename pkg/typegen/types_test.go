@@ -527,6 +527,30 @@ def inspect() -> Outputs.get:
 			t.Fatalf("generation with %s in the dependency = %s", field, own)
 		}
 	}
+
+	t.Run("missing holon.apps submodule does not report holon-sh as uninstalled", func(t *testing.T) {
+		t.Parallel()
+		fresh := pythonApp(t)
+		put(t, fresh, "server.json", `{"name":"example.com/checkout","version":"1.0.0","description":"Checkout"}`)
+		put(t, fresh, "server.py", `from mcp.server import MCPServer
+from holon.apps.orders import Inputs, Outputs, TOOLS
+server = MCPServer("checkout")
+@server.tool()
+def hi() -> str:
+    return str((Inputs, Outputs, TOOLS))
+`)
+		committedContract(t, fresh, &Metadata{Identity: Identity{"example.com/checkout", "1.0.0"}, Schema: &Contract{Tools: []Tool{statusTool}}})
+		_, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: fresh}}, Options{})
+		if err == nil {
+			t.Fatal("ResolveDocument fell back to committed contract instead of reporting missing holon.apps.orders")
+		}
+		if strings.Contains(err.Error(), "is not installed") || strings.Contains(err.Error(), "is not a package") {
+			t.Fatalf("ResolveDocument misreported missing generated client: %v", err)
+		}
+		if !strings.Contains(err.Error(), "No module named 'holon.apps.orders'") {
+			t.Fatalf("ResolveDocument err = %v, want missing holon.apps.orders", err)
+		}
+	})
 }
 
 func TestCheckWithoutGeneratedClients(t *testing.T) {
