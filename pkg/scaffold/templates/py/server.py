@@ -1,8 +1,9 @@
 from pathlib import Path
-from typing import Annotated, TypedDict
+from typing import Annotated
 
 from holon.app import App, fn
 from pydantic import Field
+from typing_extensions import TypedDict
 
 
 class Greeting(TypedDict):
