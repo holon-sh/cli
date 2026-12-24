@@ -186,6 +186,11 @@ test("client-imports detects generated client references in JavaScript and ignor
     "cts-shadowed-req.cts": 'import { createRequire } from "node:module";\nconst load = createRequire(__filename);\nexport const meta = load("./package.json");\nexport function startWorker() {\n  const load = createRequire("./packages/worker/package.json");\n  return load("#holon-sh");\n}\n',
     "cts-bare-req.cts": 'import { createRequire } from "node:module";\nconst load = createRequire(__filename);\nexport const log = load("@app/logger");\n',
     "switch-var-shadow.cjs": 'const target = "./generated/holon-sh/index.cjs";\nfunction run(k) {\n  switch (k) {\n    case 1: var target = "./helper.cjs"; break;\n    default: var target = "./helper.cjs";\n  }\n  return require(target);\n}\nmodule.exports = { target, run };\n',
+    "static-block-inner.cjs": 'const target = "./generated/holon-sh/index.cjs";\nclass C {\n  static {\n    var target = "./helper.cjs";\n    require(target);\n  }\n}\nmodule.exports = { target, C };\n',
+    "static-block-outer.cjs": 'const target = "./generated/holon-sh/index.cjs";\nclass C {\n  static { var target = "./helper.cjs"; }\n  load() { return require(target); }\n}\nmodule.exports = C;\n',
+    "catch-shadow.cjs": 'const target = "./generated/holon-sh/index.cjs";\nfunction run() {\n  try {} catch ({ target }) { void target; }\n  return require(target);\n}\nmodule.exports = run;\n',
+    "param-default.cjs": 'const target = "./generated/holon-sh/index.cjs";\nfunction start(client = require(target)) {\n  var target = "./helper.cjs";\n  return client;\n}\nmodule.exports = start;\n',
+    "computed-method.cjs": 'const target = "./generated/holon-sh/index.cjs";\nclass C {\n  [require(target)]() {\n    var target = "./helper.cjs";\n    return target;\n  }\n}\nmodule.exports = C;\n',
     "es5-dyn.mts": 'const name = "#typed-split";\nexport const load = () => import(name);\n',
     "path-existing.ts": 'import { existing } from "@app/existing";\nexport const x = existing;\n',
     "path-fallback.ts": 'import { apps } from "@app/index.mjs";\nexport const x = apps;\n',
@@ -223,6 +228,11 @@ test("client-imports detects generated client references in JavaScript and ignor
   assert.deepEqual(check("cts-shadowed-req.cts"), {});
   assert.deepEqual(check("cts-bare-req.cts"), {});
   assert.deepEqual(check("switch-var-shadow.cjs"), {});
+  assert.deepEqual(check("static-block-inner.cjs"), {});
+  assert.deepEqual(check("static-block-outer.cjs"), { target: "ts" });
+  assert.deepEqual(check("catch-shadow.cjs"), { target: "ts" });
+  assert.deepEqual(check("param-default.cjs"), { target: "ts" });
+  assert.deepEqual(check("computed-method.cjs"), { target: "ts" });
   assert.deepEqual(check("cts-mode-import.cts"), {});
   assert.deepEqual(check("mts-mode-require.mts"), {});
   assert.deepEqual(check("path-existing.ts"), {});

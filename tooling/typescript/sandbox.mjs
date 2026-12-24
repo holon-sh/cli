@@ -371,10 +371,12 @@ function collectSpecifiers(file, text, includeTypes = false, staticMode = "impor
       }
     }
   }
+  const isVarScope = node => ts.isFunctionLike(node) || ts.isClassStaticBlockDeclaration(node) || ts.isModuleBlock(node);
   const hoistVars = (container, fnConsts, fnLoaders) => {
     const scan = node => {
-      if (node !== container && ts.isFunctionLike(node)) return;
-      if (ts.isVariableDeclaration(node) && !(ts.getCombinedNodeFlags(node) & (ts.NodeFlags.Let | ts.NodeFlags.Const))) {
+      if (node !== container && isVarScope(node)) return;
+      if (ts.isVariableDeclaration(node) && node.parent && ts.isVariableDeclarationList(node.parent)
+        && !(node.parent.flags & ts.NodeFlags.BlockScoped)) {
         bindNames(node.name, n => { fnConsts[n] = undefined; fnLoaders[n] = false; });
       }
       ts.forEachChild(node, scan);
@@ -383,27 +385,48 @@ function collectSpecifiers(file, text, includeTypes = false, staticMode = "impor
   };
   const typeOnlyBindings = bindings => bindings && "elements" in bindings && bindings.elements.length > 0 && bindings.elements.every(e => e.isTypeOnly);
   const visit = (node, consts, loaders) => {
-    if (ts.isBlock(node) || ts.isCaseBlock(node) || ts.isFunctionLike(node) || ts.isCatchClause(node) || ts.isForStatement(node) || ts.isForInStatement(node) || ts.isForOfStatement(node) || ts.isClassExpression(node)) {
-      consts = Object.create(consts);
-      loaders = Object.create(loaders);
-    }
     if (ts.isFunctionLike(node)) {
-      if ((ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node)) && node.name) {
+      if (ts.isFunctionDeclaration(node) && node.name) {
         consts[node.name.text] = undefined;
         loaders[node.name.text] = false;
       }
-      for (const p of node.parameters) bindNames(p.name, n => { consts[n] = undefined; loaders[n] = false; });
-      if (node.body) hoistVars(node.body, consts, loaders);
+      if (node.modifiers) for (const m of node.modifiers) visit(m, consts, loaders);
+      if (node.name) visit(node.name, consts, loaders);
+      const fnConsts = Object.create(consts), fnLoaders = Object.create(loaders);
+      if (ts.isFunctionExpression(node) && node.name) {
+        fnConsts[node.name.text] = undefined;
+        fnLoaders[node.name.text] = false;
+      }
+      if (node.typeParameters) for (const tp of node.typeParameters) visit(tp, fnConsts, fnLoaders);
+      for (const p of node.parameters) {
+        visit(p, fnConsts, fnLoaders);
+        bindNames(p.name, n => { fnConsts[n] = undefined; fnLoaders[n] = false; });
+      }
+      if (node.type) visit(node.type, fnConsts, fnLoaders);
+      if (node.body) {
+        const bodyConsts = Object.create(fnConsts), bodyLoaders = Object.create(fnLoaders);
+        hoistVars(node.body, bodyConsts, bodyLoaders);
+        if (ts.isBlock(node.body)) ts.forEachChild(node.body, child => visit(child, bodyConsts, bodyLoaders));
+        else visit(node.body, bodyConsts, bodyLoaders);
+      }
+      return;
+    }
+    if (ts.isBlock(node) || ts.isCaseBlock(node) || ts.isClassStaticBlockDeclaration(node) || ts.isModuleBlock(node) || ts.isCatchClause(node) || ts.isForStatement(node) || ts.isForInStatement(node) || ts.isForOfStatement(node) || ts.isClassExpression(node)) {
+      consts = Object.create(consts);
+      loaders = Object.create(loaders);
+    }
+    if (ts.isClassStaticBlockDeclaration(node) || ts.isModuleBlock(node)) {
+      hoistVars(node, consts, loaders);
     }
     if (ts.isClassExpression(node) && node.name) {
       consts[node.name.text] = undefined;
       loaders[node.name.text] = false;
     }
     if (ts.isCatchClause(node) && node.variableDeclaration) bindNames(node.variableDeclaration.name, n => { consts[n] = undefined; loaders[n] = false; });
-    if (ts.isVariableDeclaration(node)) {
-      const flags = ts.getCombinedNodeFlags(node);
+    if (ts.isVariableDeclaration(node) && node.parent && ts.isVariableDeclarationList(node.parent)) {
+      const flags = node.parent.flags;
       const isConst = Boolean(flags & ts.NodeFlags.Const);
-      if (flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) {
+      if (flags & ts.NodeFlags.BlockScoped) {
         bindNames(node.name, n => { consts[n] = undefined; loaders[n] = false; });
       }
       if (ts.isIdentifier(node.name) && node.initializer && ts.isStringLiteralLike(node.initializer) && isConst) {
@@ -412,7 +435,7 @@ function collectSpecifiers(file, text, includeTypes = false, staticMode = "impor
       if (ts.isIdentifier(node.name) && isConst && isSelfLoader(node.initializer)) {
         loaders[node.name.text] = "createRequire";
       }
-    } else if ((ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node)) && node.name) {
+    } else if (ts.isClassDeclaration(node) && node.name) {
       consts[node.name.text] = undefined;
       loaders[node.name.text] = false;
     }
