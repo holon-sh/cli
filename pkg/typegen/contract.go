@@ -490,7 +490,7 @@ func (s *externalStub) doc(metaURL, meta2019URL, unsupportedMetaVocabURL, extKey
 							}
 						}
 						for len(arr) <= idx {
-							arr = append(arr, map[string]any{})
+							arr = append(arr, map[string]any{extKeyword: true})
 						}
 						cur[seg] = arr
 						child, isMap := arr[idx].(map[string]any)
@@ -506,7 +506,7 @@ func (s *externalStub) doc(metaURL, meta2019URL, unsupportedMetaVocabURL, extKey
 			}
 			next, exists := cur[seg]
 			if !exists {
-				child := map[string]any{}
+				child := map[string]any{extKeyword: true}
 				cur[seg] = child
 				cur = child
 			} else {
