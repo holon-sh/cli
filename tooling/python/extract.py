@@ -125,7 +125,7 @@ async def catalog(
     if "server" not in servers:
         found = ", ".join(sorted(servers)) or "none"
         raise LookupError(
-            f"define app, an App of holon.app, or server, an MCPServer or Server (found {found})"
+            f"define app, an App of the latest holon-sh, or server, an MCPServer or Server (found {found})"
         )
     server = servers["server"]
 
