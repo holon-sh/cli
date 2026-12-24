@@ -699,12 +699,10 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 	for _, target := range c.Targets {
 		language := string(slots[target].language)
 		if target == TargetGo {
-			if files, err := readSlot(dir, target); err != nil {
-				if hasRequires || !errors.Is(err, os.ErrNotExist) {
+			if hasRequires {
+				if files, err := readSlot(dir, target); err != nil || len(files) == 0 {
 					return fmt.Errorf("%s has no generated clients; run holon types generate", slotDirectory(dir, target))
 				}
-			} else if hasRequires && len(files) == 0 {
-				return fmt.Errorf("%s has no generated clients; run holon types generate", slotDirectory(dir, target))
 			}
 			languages = append(languages, language)
 			continue

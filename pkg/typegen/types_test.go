@@ -453,6 +453,10 @@ func main() {
 		app := newGoApp(t, "example.com/orders")
 		accepts(t, app)
 
+		put(t, app, "holon/helpers.go", "package holon\nfunc Helper() string { return \"ok\" }\n")
+		accepts(t, app)
+		ok(t, os.RemoveAll(filepath.Join(app, "holon")))
+
 		put(t, app, "server.json", `{"name":"example.com/orders","version":"1.0.0","description":"Orders","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"peer":{}}}}}}`)
 		if _, err := check(t, app); err == nil || !strings.Contains(err.Error(), "has no generated clients; run holon types generate") {
 			t.Fatalf("missing Go clients = %v, want missing-clients error", err)
