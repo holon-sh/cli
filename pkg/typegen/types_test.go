@@ -396,17 +396,27 @@ export const newApp = () => createMcpHandler(() => {
 		return read(t, app, "generated/holon-sh/tools/checkout/index.d.mts") + read(t, app, "generated/holon-sh/tools/orders/index.d.mts")
 	}
 
+	stale := func(field string) error {
+		committedContract(t, app, &Metadata{Identity: Identity{"example.com/checkout", "1.0.0"}, Schema: &Contract{Tools: []Tool{statusTool}}})
+		defer os.Remove(filepath.Join(app, ContractFile))
+		return generate(field)
+	}
+
+	if err := stale("total"); err == nil {
+		t.Fatal("generated with a stale contract")
+	}
+	if _, err := os.Stat(filepath.Join(app, "generated")); !os.IsNotExist(err) {
+		t.Fatalf("failed first generation left clients: %v", err)
+	}
 	ok(t, generate("total"))
 	before := generated()
 	if !strings.Contains(before, "inspect_total") {
 		t.Fatalf("first generation = %s", before)
 	}
 
-	committedContract(t, app, &Metadata{Identity: Identity{"example.com/checkout", "1.0.0"}, Schema: &Contract{Tools: []Tool{statusTool}}})
-	if err := generate("cents"); err == nil || generated() != before {
+	if err := stale("cents"); err == nil || generated() != before {
 		t.Fatalf("generation with a stale contract = %v, clients = %s", err, generated())
 	}
-	ok(t, os.Remove(filepath.Join(app, ContractFile)))
 
 	ok(t, generate("cents"))
 	if after := generated(); !strings.Contains(after, "inspect_cents") {
@@ -421,47 +431,49 @@ export const newApp = () => createMcpHandler(() => {
 	}
 }
 
+func TestPythonServerFollowsDependencies(t *testing.T) {
+	t.Parallel()
+	need(t, "python")
+	app, orders := t.TempDir(), t.TempDir()
+	put(t, app, "server.json", `{"name":"example.com/checkout","version":"1.0.0","description":"Checkout"}`)
+	put(t, app, "server.py", `from mcp.server import MCPServer
+from holon.apps.orders import Outputs
+server = MCPServer("checkout")
+@server.tool()
+def inspect() -> Outputs.get:
+    return {}
+`)
+	for _, field := range []string{"total", "cents"} {
+		committedContract(t, orders, &Metadata{Identity: Identity{"example.com/orders", "1.0.0"}, Schema: &Contract{Tools: []Tool{{
+			Name: "get", Input: json.RawMessage(`{"type":"object"}`), Output: json.RawMessage(`{"type":"object","properties":{"` + field + `":{"type":"number"}}}`),
+		}}}})
+		ok(t, Generate(t.Context(), []Consumer{{
+			Name: "checkout", Dir: app, Server: Path{Dir: app}, Targets: []string{TargetPy}, Sources: []Source{{Alias: "orders", Server: Path{Dir: orders}}},
+		}}, Options{}))
+		if own := read(t, app, "holon/apps/checkout/__init__.py"); !strings.Contains(own, field) {
+			t.Fatalf("generation with %s in the dependency = %s", field, own)
+		}
+	}
+}
+
 func TestCheckWithoutGeneratedClients(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name                          string
-		app                           func(*testing.T) string
-		file, mentions, wrong, usages string
+		name, file, client string
+		app                func(*testing.T) string
 	}{
-		{"TypeScript", typeScriptApp, "server.ts", `// from "#holon-sh"
-/* from "./generated/holon-sh/index.mjs" */
-export const note = 'from "#holon-sh"';
-`, `export const wrong: number = "";`, `import { apps } from "#holon-sh";
-export const used = apps;
-`},
-		{"Python", pythonApp, "server.py", `# from holon.apps import apps
-"""
-from holon.apps import apps
-"""
-`, `wrong: int = ""`, `from holon.apps import apps
-_ = apps
-`},
+		{"TypeScript", "server.ts", `export { apps } from "#holon-sh";`, typeScriptApp},
+		{"Python", "server.py", "from holon.apps import apps", pythonApp},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			app := tc.app(t)
-			put(t, app, tc.file, tc.mentions)
+			put(t, app, tc.file, "")
 			accepts(t, app)
-			put(t, app, tc.file, tc.wrong)
-			if _, err := check(t, app); err == nil {
-				t.Fatal("accepted a type error")
+			put(t, app, tc.file, tc.client)
+			if _, err := check(t, app); err == nil || !strings.Contains(err.Error(), "run holon types generate") {
+				t.Fatalf("check = %v, want missing generated clients", err)
 			}
-			needsClients := func() {
-				t.Helper()
-				if _, err := check(t, app); err == nil || !strings.Contains(err.Error(), "has no generated clients") {
-					t.Fatalf("check = %v, want missing generated clients", err)
-				}
-			}
-			put(t, app, tc.file, tc.usages)
-			needsClients()
-			put(t, app, tc.file, tc.mentions)
-			put(t, app, "server.json", `{"name":"example.com/checkout","version":"1.0.0","description":"Checkout","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"orders":{}}}}}}`)
-			needsClients()
 		})
 	}
 }

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { unzipSync } from "fflate";
 
@@ -17,9 +17,9 @@ const writeFiles = (root, entries) => {
 const tooling = realpathSync(mkdtempSync(join(tmpdir(), "holon-tooling-")));
 after(() => rmSync(tooling, { recursive: true, force: true }));
 writeFiles(tooling, unzipSync(readFileSync(new URL("../../../pkg/tooling/cli-tooling-ts.zip", import.meta.url))));
+const runner = (...read) => ["--permission", "--disallow-code-generation-from-strings", ...[tooling, ...read].map(dir => `--allow-fs-read=${dir}`), "--experimental-vm-modules", "--no-warnings", join(tooling, "runner.mjs")];
 const extract = (path, entry, { clients = {}, env = process.env, read = [path] } = {}) => {
-  const flags = ["--permission", "--disallow-code-generation-from-strings", ...[tooling, ...read].map(dir => `--allow-fs-read=${dir}`), "--experimental-vm-modules", "--no-warnings"];
-  const { status, stdout, stderr } = spawnSync(process.execPath, [...flags, join(tooling, "runner.mjs"), path, entry, "{}", JSON.stringify(clients), "tools/list"], { encoding: "utf8", env });
+  const { status, stdout, stderr } = spawnSync(process.execPath, [...runner(...read), path, entry, "{}", JSON.stringify(clients), "tools/list"], { encoding: "utf8", env });
   assert.ok([0, 2, 3].includes(status), stderr);
   if (status !== 0) return { diagnostic: stderr };
   const parsed = JSON.parse(stdout);
@@ -131,8 +131,8 @@ test("factory errors inside createMcpHandler surface a non-empty diagnostic inst
   assert.ok(extract(app, "blank.ts").diagnostic, "blank factory throw must not report empty list error");
 });
 
-const extractInstalled = (app, clients, flags = []) =>
-  spawnSync(process.execPath, [join(tooling, "extract.mjs"), ...flags, app, "server.ts", "{}", JSON.stringify(clients), "tools/list"], { encoding: "utf8" });
+const extractSigned = app =>
+  spawnSync(process.execPath, [join(tooling, "extract.mjs"), ...runner(app), app, "server.ts", "{}", "{}", "tools/list"], { encoding: "utf8" });
 const signingPackage = signatures => ({
   "package.json": '{"type":"module","dependencies":{"holon-sh":"^0.0.1"}}',
   "tsconfig.json": "{}",
@@ -140,60 +140,39 @@ const signingPackage = signatures => ({
   "node_modules/holon-sh/signatures.mjs": signatures,
 });
 
-test("signatures derive with the app's TypeScript and reach the file that calls the SDK", t => {
+test("a server's signatures reach the file that calls the SDK", t => {
+  const signatures = { version: 1, files: { "src/tools.ts": { greet: { description: "Greets." } } } };
   const app = application(t, {
-    ...signingPackage(`import { join } from "node:path";
-import { API } from "typescript/sync";
-export function deriveAll(root) {
-  const api = new API({ cwd: root }), config = join(root, "tsconfig.json");
-  try {
-    const { program } = api.createSnapshot({ openProjects: [config] }).getConfiguredProject(config);
-    return { version: 1, files: { "server.ts": { greet: program.getSourceFile(join(root, "generated/holon-sh/index.d.mts")).text } } };
-  } finally {
-    api.close();
-  }
-}`),
-    "node_modules/holon-sh/app.mjs": `import { getCallSites } from "node:util";
+    ...signingPackage(`export const deriveAll = () => (${JSON.stringify(signatures)});`),
+    "node_modules/holon-sh/app.mjs": `import { relative } from "node:path";
+import { fileURLToPath } from "node:url";
+import { getCallSites } from "node:util";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 export function newApp() {
   const { scriptName } = getCallSites().find(site => site.scriptName !== import.meta.url);
-  const { greet } = globalThis[Symbol.for("holon.signatures")].files["server.ts"];
+  const { greet } = globalThis[Symbol.for("holon.signatures")].files[relative(process.cwd(), fileURLToPath(scriptName))];
   return createMcpHandler(() => {
     const server = new McpServer({ name: "orders", version: "1" });
-    server.registerTool("greet", { description: JSON.stringify([scriptName, greet]) }, () => ({ content: [] }));
+    server.registerTool("greet", greet, () => ({ content: [] }));
     return server;
   });
 }`,
-    "server.ts": 'import { newApp } from "holon-sh/app";\nexport default newApp();\n',
+    "src/tools.ts": 'import { newApp } from "holon-sh/app";\nexport const app = newApp();\n',
+    "server.ts": 'export { app as default } from "./src/tools.ts";\n',
   });
-  for (const [name, source] of [["typescript", "typescript-7"], ["@typescript", "@typescript"]]) {
-    symlinkSync(realpathSync(fileURLToPath(new URL(`../node_modules/${source}`, import.meta.url))), join(app, "node_modules", name));
-  }
-  const { status, stdout, stderr } = extractInstalled(app, { "generated/holon-sh/index.d.mts": "export {};" });
+  const { status, stdout, stderr } = extractSigned(app);
   assert.equal(status, 0, stderr);
-  const { lists, signatures } = JSON.parse(stdout), greet = "export {};";
-  assert.deepEqual(JSON.parse(lists["tools/list"].pages[0].tools[0].description), [pathToFileURL(realpathSync(join(app, "server.ts"))).href, greet]);
-  assert.deepEqual(signatures, { version: 1, files: { "server.ts": { greet } } });
-  assert.ok(!existsSync(join(app, "generated")));
+  const served = JSON.parse(stdout);
+  assert.equal(served.lists["tools/list"].pages[0].tools[0].description, "Greets.");
+  assert.deepEqual(served.signatures, signatures);
 });
 
 test("signatures that cannot be derived fail only a server that needs them", t => {
   const app = application(t, { ...signingPackage('export function deriveAll() { throw Object.assign(new Error("install typescript"), { name: "MissingTypeScript" }); }'), "server.ts": "export default {};" });
-  const { status, stderr } = extractInstalled(app, {});
+  const { status, stderr } = extractSigned(app);
   assert.deepEqual([status, stderr.trimEnd().split("\n").at(-1)], [3, "typescript"]);
   writeFileSync(join(app, "server.ts"), mcpServer("orders", "", "server.registerTool(\"read\", {}, () => ({ content: [] }));"));
-  const plain = extractInstalled(app, {});
+  const plain = extractSigned(app);
   assert.equal(plain.status, 0, plain.stderr);
   assert.equal(JSON.parse(plain.stdout).lists["tools/list"].pages[0].tools[0].name, "read");
-});
-
-test("fresh clients replace the ones on disk", t => {
-  const app = application(t, {
-    "package.json": '{"type":"module","imports":{"#holon-sh":"./generated/holon-sh/index.mjs"}}',
-    "generated/holon-sh/index.mjs": 'export const label = "disk";',
-    "server.ts": mcpServer("orders", 'import { label } from "#holon-sh";', "server.registerTool(label, {}, () => ({ content: [] }));"),
-  });
-  const { status, stdout, stderr } = extractInstalled(app, { "generated/holon-sh/index.mjs": 'export const label = "fresh";' }, ["--fresh-clients"]);
-  assert.equal(status, 0, stderr);
-  assert.equal(JSON.parse(stdout).lists["tools/list"].pages[0].tools[0].name, "fresh");
 });

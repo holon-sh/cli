@@ -12,23 +12,15 @@ Object.defineProperty(Error, "prepareStackTrace", { value: undefined, writable: 
 delete globalThis.fetch;
 delete globalThis.WebSocket;
 process.env.TZ = "UTC";
-const argv = process.argv.slice(2);
-let signatures, clientsFile, freshClients = false;
-while (argv[0]?.startsWith("--")) {
-  const flag = argv.shift();
-  if (flag === "--signatures") signatures = readFileSync(0, "utf8");
-  else if (flag.startsWith("--clients-file=")) clientsFile = flag.slice("--clients-file=".length);
-  else if (flag === "--fresh-clients") freshClients = true;
-  else break;
-}
-const [rootArg, entry, extensions, clientsArg, ...methods] = argv;
+const args = process.argv.slice(2);
+const signatures = args[0] === "--signatures" ? readFileSync(0, "utf8") : undefined;
+const [rootArg, entry, extensions, clients, ...methods] = signatures ? args.slice(1) : args;
 const root = resolve(rootArg);
 if (extensions === "--imports") {
   await new Promise(done => process.stdout.write(JSON.stringify(checkImports(root, entry)), done));
   process.exit(0);
 }
-const parsedClients = JSON.parse(clientsFile ? readFileSync(clientsFile, "utf8") : clientsArg);
-const sandbox = createSandbox(root, join(dirname(realpathSync(process.argv[1])), "vendor", "node_modules"), parsedClients, { signatures, freshClients });
+const sandbox = createSandbox(root, join(dirname(realpathSync(process.argv[1])), "vendor", "node_modules"), JSON.parse(clients), signatures);
 const cause = (error, fallback) => {
   const captured = sandbox.handlerError(), text = captured !== undefined && sandbox.diagnostic(captured);
   return text ? { error: captured, text } : { error, text: sandbox.diagnostic(error) || fallback };
@@ -70,12 +62,7 @@ try {
   }
 } catch (error) {
   const { error: reported, text } = cause(error, "Contract extraction failed");
-  const missing = reported instanceof MissingPackage
-    ? reported.cause
-    : reported?.name === "MissingTypeScript"
-      ? "typescript"
-      : undefined;
-  result = { diagnostic: `${entry}: ${text}`, ...(missing && { missing }) };
+  result = { diagnostic: `${entry}: ${text}`, ...(reported instanceof MissingPackage && { missing: reported.cause }) };
 }
 if (result.diagnostic) process.stderr.write(`${result.diagnostic}\n${result.missing ? `${result.missing}\n` : ""}`, () => process.exit(result.missing ? 3 : 2));
 else process.stdout.write(JSON.stringify(result), () => process.exit(0));

@@ -1,26 +1,21 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import vm from "node:vm";
 import module from "node:module";
 import util from "node:util";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import path, { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
 
 const mcpServerPackage = "@modelcontextprotocol/server";
 const schemaPackages = new Set(["zod", mcpServerPackage, "@modelcontextprotocol/core"]);
 const capabilities = { fs: "filesystem", "fs/promises": "filesystem", net: "network", http: "network", https: "network", http2: "network", dns: "network", "dns/promises": "network", tls: "network", dgram: "network", child_process: "child processes", cluster: "child processes", worker_threads: "child processes", timers: "timers", "timers/promises": "timers", os: "host information" };
-const provided = {
-  async_hooks: ["AsyncLocalStorage"],
-  url: ["fileURLToPath", "pathToFileURL"],
-  path: ["basename", "delimiter", "dirname", "extname", "format", "isAbsolute", "join", "normalize", "parse", "posix", "relative", "sep"],
-  "path/posix": ["basename", "delimiter", "dirname", "extname", "format", "isAbsolute", "join", "normalize", "parse", "relative", "sep"],
-};
 const globalCapabilities = { fetch: "network", XMLHttpRequest: "network", WebSocket: "network", setTimeout: "timers", setInterval: "timers", setImmediate: "timers", Buffer: "Node.js buffers", require: "require", __dirname: "filesystem", __filename: "filesystem" };
 const extensions = [".ts", ".tsx", ".mts", ".js", ".mjs", ".cjs", ".json", "/index.ts", "/index.tsx", "/index.js", "/index.mjs"];
 
 export class MissingPackage extends Error {}
 
-export function createSandbox(root, vendor, clients, { signatures, freshClients = false } = {}) {
+export function createSandbox(root, vendor, clients, signatures) {
   vendor = realpath(vendor);
   const context = vm.createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false } });
   for (const name of ["URL", "URLSearchParams", "Headers", "Request", "Response", "ReadableStream", "TextEncoder", "TextDecoder", "AbortController", "AbortSignal", "Event", "EventTarget", "TransformStream"]) context[name] = globalThis[name];
@@ -55,33 +50,26 @@ export function createSandbox(root, vendor, clients, { signatures, freshClients 
       } : factory,
       { ...options, onerror(error) { onHandler(error); options?.onerror?.(error); } },
     ) : orig;
-    const wrapCallSites = read => (...args) => JSON.parse(read(...args));
+    const wrapCallSites = read => () => JSON.parse(read());
     return [stub, JSON.parse, () => ({ exports: {} }), wrapHandler, wrapCallSites];
   }`, context, { filename: "holon:stub" })(root, process.versions.node, line => { process.stderr.write(`${line}\n`); }, onFactoryError, onHandlerError);
-  if (signatures !== undefined) {
-    context[Symbol.for("holon.signatures")] = parse(signatures);
-  }
+  if (signatures) context[Symbol.for("holon.signatures")] = parse(signatures);
+  const callers = () => util.getCallSites(20).map(({ scriptName }) => ({ scriptName })).filter(({ scriptName }) => scriptName !== import.meta.url && scriptName !== "holon:stub");
+  const inRoot = path => ({ ...path, resolve: (...parts) => path.resolve(root, ...parts) });
+  const provided = {
+    async_hooks: { AsyncLocalStorage },
+    path: inRoot(path),
+    "path/posix": inRoot(path.posix),
+    url: { fileURLToPath, pathToFileURL },
+    util: { getCallSites: wrapCallSites(() => JSON.stringify(callers())) },
+  };
   const wrapCjs = loaded => typeof loaded?.createMcpHandler === "function" ? { ...loaded, createMcpHandler: wrapHandler(loaded.createMcpHandler) } : loaded;
   const modules = new Map(), commonjs = new Map(), builtins = new Map(), maps = new Map(), wrappers = new Map();
   const vendored = new Set(), undeclared = new Set(), boundaries = new Set([root]);
   const paths = tsconfigPaths(root);
-  const getCallSites = wrapCallSites(() => JSON.stringify(util.getCallSites(20).map(({ scriptName }) => ({ scriptName }))
-    .filter(({ scriptName }) => scriptName !== import.meta.url && scriptName !== "holon:stub")));
-  // clientSource is the clients module the runner was given for a path where the application has none yet,
-  // or freshly generated clients that supersede stale on-disk files during topological extraction.
-  const clientSource = target => {
-    if (inNodeModules(target)) return undefined;
-    const rel = relative(root, target).split(sep).join("/");
-    const hit = Object.hasOwn(clients, rel)
-      ? clients[rel]
-      : Object.entries(clients).find(([p]) => target.endsWith(sep + join(p)))?.[1];
-    if (hit === undefined) return undefined;
-    return freshClients || !candidate(target) ? hit : undefined;
-  };
-  const localFile = target => {
-    if (freshClients && clientSource(target) !== undefined) return target;
-    return candidate(target) ?? (clientSource(target) === undefined ? undefined : target);
-  };
+  // clientSource is the clients module the runner was given for a path where the application has none yet.
+  const clientSource = target => inNodeModules(target) || candidate(target) ? undefined : Object.entries(clients).find(([path]) => target.endsWith(sep + join(path)))?.[1];
+  const localFile = target => candidate(target) ?? (clientSource(target) === undefined ? undefined : target);
 
   function resolveSpecifier(specifier, referrer, conditions, track = true) {
     const resolved = classifySpecifier(specifier, referrer, paths, conditions, localFile);
@@ -125,11 +113,7 @@ export function createSandbox(root, vendor, clients, { signatures, freshClients 
     if (name === "process") return context.process;
     return memo(builtins, name, () => {
       const real = module.createRequire(import.meta.url)(`node:${name}`), capability = capabilities[name] ?? `node:${name}`;
-      let overrides;
-      if (name === "util") overrides = { getCallSites };
-      else if (name === "path" || name === "path/posix") overrides = { resolve: (...parts) => resolve(root, ...parts) };
-      const keys = new Set([...Object.keys(real).filter(n => n !== "default"), ...Object.keys(overrides ?? {})]);
-      return Object.fromEntries([...keys].map(n => [n, overrides && Object.hasOwn(overrides, n) ? overrides[n] : provided[name]?.includes(n) ? real[n] : stub(`node:${name} ${n}`, capability)]));
+      return { ...Object.fromEntries(Object.keys(real).filter(n => n !== "default").map(n => [n, stub(`node:${name} ${n}`, capability)])), ...provided[name] };
     });
   }
 

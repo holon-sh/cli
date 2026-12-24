@@ -93,8 +93,8 @@ func listing(tools ...Tool) Served {
 	return Served{Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}, Lists: map[string]ServedList{"tools/list": {Pages: pages}}}
 }
 
-func fakeRun(results map[string]any) func(context.Context, string, string, []string, io.Writer) error {
-	return func(_ context.Context, _, _ string, args []string, stdout io.Writer) error {
+func fakeRun(results map[string]any) func(context.Context, string, string, string, []string, io.Writer) error {
+	return func(_ context.Context, _, _, _ string, args []string, stdout io.Writer) error {
 		if !strings.Contains(args[2], `"io.modelcontextprotocol/files"`) || !slices.Equal(args[4:], []string{"tools/list", "resources/list", "events/list"}) {
 			return fmt.Errorf("runner asked %q", args[2:])
 		}
@@ -174,7 +174,7 @@ func imageTransport(t *testing.T, metadata *Metadata, auth, corrupt bool) http.R
 	})
 }
 
-func checkoutConsumer(t *testing.T, targets ...string) (Consumer, func(context.Context, string, string, []string, io.Writer) error) {
+func checkoutConsumer(t *testing.T, targets ...string) (Consumer, func(context.Context, string, string, string, []string, io.Writer) error) {
 	t.Helper()
 	root := t.TempDir()
 	checkout, orders := filepath.Join(root, "checkout"), filepath.Join(root, "orders")
@@ -714,7 +714,9 @@ func TestCommittedContractsAndRunners(t *testing.T) {
 	answers.Lists["resources/list"] = ServedList{Error: "Method not found"}
 	answers.Lists["events/list"] = ServedList{Error: "events are broken"}
 	answers.Capabilities.AddExtension("io.modelcontextprotocol/events", nil)
-	noRun := Options{Run: func(context.Context, string, string, []string, io.Writer) error { return errors.New("ran the server") }}
+	noRun := Options{Run: func(context.Context, string, string, string, []string, io.Writer) error {
+		return errors.New("ran the server")
+	}}
 	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: served, Served: &answers}}, noRun); err == nil {
 		t.Fatal("accepted a declared list that failed")
 	}
@@ -1137,7 +1139,7 @@ export default createMcpHandler(() => {
 });
 `)
 	// A deploy unpacks the runner into the app's source and runs it from there.
-	deploy := func(ctx context.Context, language, toolingDir string, args []string, stdout io.Writer) error {
+	deploy := func(ctx context.Context, language, toolingDir, _ string, args []string, stdout io.Writer) error {
 		tooling := filepath.Join(".holon", "tooling")
 		if err := os.CopyFS(filepath.Join(args[0], tooling), os.DirFS(filepath.Join(toolingDir, language))); err != nil {
 			return err

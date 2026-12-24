@@ -24,33 +24,27 @@ WRITES = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
 
 
 class Clients(importlib.abc.MetaPathFinder, importlib.abc.Loader):
-    def __init__(self, root: Path, clients: dict[str, str], *, fresh: bool) -> None:
-        self.fresh = fresh
+    def __init__(self, root: Path, clients: dict[str, str]) -> None:
         self.clients = {
             ".".join(Path(p).with_suffix("").parts).removesuffix(".__init__"): (
                 str(root / p),
                 src,
             )
             for p, src in clients.items()
-            if p.endswith(".py")
         }
 
     def find_spec(
         self, name: str, path: Sequence[str] | None, target: ModuleType | None = None
     ) -> importlib.machinery.ModuleSpec | None:
-        client = name in self.clients
-        if client or any(module.startswith(f"{name}.") for module in self.clients):
-            spec = None
-            if not (client and self.fresh):
-                spec = importlib.machinery.PathFinder.find_spec(name, path, target)
-            if spec is None or (client and spec.origin is None):
-                return importlib.machinery.ModuleSpec(name, self, is_package=True)
+        if name in self.clients:
+            spec = importlib.machinery.PathFinder.find_spec(name, path, target)
+            if spec is None or spec.origin is None:
+                return importlib.machinery.ModuleSpec(name, self)
         return None
 
     def exec_module(self, module: ModuleType) -> None:
-        if module.__name__ in self.clients:
-            filename, source = self.clients[module.__name__]
-            exec(compile(source, filename, "exec"), module.__dict__)  # noqa: S102
+        filename, source = self.clients[module.__name__]
+        exec(compile(source, filename, "exec"), module.__dict__)  # noqa: S102
 
 
 class FrozenDatetime(datetime.datetime):
@@ -193,16 +187,14 @@ if __name__ == "__main__":
             [sys.executable, "-s", "-P", "-B", *sys.argv],
             {"PYTHONHASHSEED": "0", "HOLON_EXTRACT": "1"},
         )
-    root_arg, entry, extensions_json, clients_json, *raw_methods = sys.argv[1:]
-    fresh_clients = "--fresh-clients" in raw_methods
-    methods = [m for m in raw_methods if m != "--fresh-clients"]
+    root_arg, entry, extensions_json, clients_json, *methods = sys.argv[1:]
     stdout = os.fdopen(os.dup(1), "w")
     os.dup2(2, 1)
     root = Path(root_arg).resolve()
     os.chdir(root)
     sys.path.insert(0, str(root))
     if clients := json.loads(clients_json):
-        sys.meta_path.insert(0, Clients(root, clients, fresh=fresh_clients))
+        sys.meta_path.insert(0, Clients(root, clients))
     loop = Loop()
     try:
         freeze(root)
