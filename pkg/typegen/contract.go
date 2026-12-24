@@ -247,40 +247,46 @@ func (s *Served) Document(name string) (*Document, error) {
 }
 
 func normalized(schema json.RawMessage) string {
-	dec := json.NewDecoder(bytes.NewReader(schema))
-	dec.UseNumber()
-	var value any
-	_ = dec.Decode(&value)
-	var walk func(any)
-	walk = func(v any) {
-		switch v := v.(type) {
-		case map[string]any:
-			for k, member := range v {
-				switch k {
-				case "description", "title", "$comment", "examples":
+	value, _ := jsonschema.UnmarshalJSON(bytes.NewReader(schema))
+	eachSchema(value, func(v map[string]any) {
+		for k, member := range v {
+			switch k {
+			case "description", "title", "$comment", "examples":
+				switch member.(type) {
+				case string, []any:
 					delete(v, k)
-				case "required", "enum", "type":
-					if items, ok := member.([]any); ok {
-						slices.SortFunc(items, func(a, b any) int { return strings.Compare(encoded(a), encoded(b)) })
-					}
-				case "properties", "$defs", "definitions", "patternProperties", "dependentSchemas", "dependencies":
-					if named, ok := member.(map[string]any); ok {
-						for _, s := range named {
-							walk(s)
-						}
-					}
-				case "additionalProperties", "unevaluatedProperties", "propertyNames", "contains", "items", "prefixItems", "additionalItems", "unevaluatedItems", "not", "if", "then", "else", "contentSchema", "allOf", "anyOf", "oneOf":
-					walk(member)
+				}
+			case "required", "enum", "type":
+				if items, ok := member.([]any); ok {
+					slices.SortFunc(items, func(a, b any) int { return strings.Compare(encoded(a), encoded(b)) })
 				}
 			}
-		case []any:
-			for _, item := range v {
-				walk(item)
+		}
+	})
+	return encoded(value)
+}
+
+func eachSchema(v any, visit func(map[string]any)) {
+	switch v := v.(type) {
+	case map[string]any:
+		visit(v)
+		for k, member := range v {
+			switch k {
+			case "const", "enum", "default", "examples", "dependentRequired":
+			case "properties", "$defs", "definitions", "patternProperties", "dependentSchemas", "dependencies":
+				named, _ := member.(map[string]any)
+				for _, s := range named {
+					eachSchema(s, visit)
+				}
+			default:
+				eachSchema(member, visit)
 			}
 		}
+	case []any:
+		for _, item := range v {
+			eachSchema(item, visit)
+		}
 	}
-	walk(value)
-	return encoded(value)
 }
 
 func encoded(value any) string { data, _ := json.Marshal(value); return string(data) }

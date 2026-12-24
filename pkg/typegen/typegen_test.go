@@ -27,6 +27,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/santhosh-tekuri/jsonschema/v6"
 	"oras.land/oras-go/v2/content"
 )
 
@@ -218,6 +219,7 @@ func TestChanges(t *testing.T) {
 		{"everything gone", expected, &Metadata{Identity: expected.Identity, Schema: &Contract{}}, 4},
 		{"a property named like an annotation", expected, contract([]Tool{get(order, named), list}, order, order, order), 1},
 		{"a value named like an annotation", expected, contract([]Tool{get(order, untitled), list}, order, order, order), 1},
+		{"a custom keyword's schema named like an annotation", contract(nil, `{"x":{"title":{}}}`, order, order), contract(nil, `{"x":{"title":{"type":"string"}}}`, order, order), 1},
 		{"an output more", expected, contract([]Tool{get(order, order), typed}, order, order, order), 1},
 		{"a resource's contents", expected, contract(tools, named, order, order), 1},
 		{"an event's arguments", expected, contract(tools, order, named, order), 1},
@@ -278,6 +280,41 @@ func TestLocalDependencyDocumentsAreComplete(t *testing.T) {
 	orders.Sources = []Source{{Server: Path{Dir: checkout.Dir}}}
 	if _, err := Prepare(t.Context(), []Consumer{checkout, orders}, Options{Run: extract}); err == nil {
 		t.Fatal("Prepare accepted a cyclic document graph")
+	}
+}
+
+func TestClientsAcceptNewOutputFields(t *testing.T) {
+	const closed = `{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}`
+	const detailed = `{"type":"object","properties":{"id":{"type":"string"},"detail":{"type":"string"}},"required":["id","detail"],"additionalProperties":false}`
+	const defs = `"$defs":{"A":` + closed + `,"id":` + detailed + `}`
+	for _, tc := range []struct {
+		name, schema, value string
+		accepted            bool
+	}{
+		{"new field", `{"additionalProperties":{"type":"array","items":{"$ref":"#/$defs/A"}},` + defs + `}`, `{"a":[{"id":"1","new":1}]}`, true},
+		{"new unevaluated field", `{"allOf":[{"properties":{"id":true}}],"unevaluatedProperties":false}`, `{"id":"1","new":1}`, true},
+		{"new field of a variant", `{"oneOf":[{"$ref":"#/$defs/A"},{"$ref":"#/$defs/id"}],` + defs + `}`, `{"id":"1","detail":"x","new":1}`, true},
+		{"missing field of a variant", `{"oneOf":[{"$ref":"#/$defs/A"},{"$ref":"#/$defs/id"}],` + defs + `}`, `{"detail":"x"}`, false},
+		{"string format of a pattern", `{"patternProperties":{"^at":{"format":"date"}},"additionalProperties":false}`, `{"at":"soon"}`, false},
+		{"property named like a keyword", `{"properties":{"not":{"$ref":"#/$defs/A"},"additionalProperties":false},"additionalProperties":false,` + defs + `}`, `{"new":1}`, true},
+		{"constant", `{"const":{"additionalProperties":false},"enum":[{"additionalProperties":false}]}`, `{"additionalProperties":false}`, true},
+		{"dependent property", `{"dependentRequired":{"oneOf":["a"]}}`, `{"anyOf":1}`, true},
+		{"condition", `{"if":` + closed + `,"then":false}`, `{"id":"1","new":1}`, true},
+		{"condition on a definition", `{"$ref":"#/x/A","x":{"A":{"not":{"$ref":"#/$defs/A"}}},` + defs + `}`, `{"id":"1","new":1}`, true},
+		{"at most one match", `{"contains":` + closed + `,"maxContains":1}`, `[{"id":"1"},{"id":"2","new":1}]`, true},
+		{"two unions", `{"anyOf":[{"required":["detail"]}],"oneOf":[` + closed + `]}`, `{"id":"1"}`, false},
+		{"reference to a variant", `{"properties":{"a":{"oneOf":[` + closed + `]},"b":{"$ref":"#/properties/a/oneOf/0"}}}`, `{"b":{"id":"1"}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tool := must(jsonschema.UnmarshalJSON(bytes.NewReader(acceptNewFields(json.RawMessage(`{"outputSchema":` + tc.schema + `}`)))))(t).(map[string]any)
+			compiler := jsonschema.NewCompiler()
+			compiler.AssertFormat()
+			ok(t, compiler.AddResource("output.json", tool["outputSchema"]))
+			err := must(compiler.Compile("output.json"))(t).Validate(must(jsonschema.UnmarshalJSON(strings.NewReader(tc.value)))(t))
+			if (err == nil) != tc.accepted {
+				t.Fatalf("%s: %v", tc.value, err)
+			}
+		})
 	}
 }
 

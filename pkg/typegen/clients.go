@@ -18,6 +18,7 @@ import (
 
 	"github.com/holon-sh/cli/internal/flong"
 	"github.com/holon-sh/protocol"
+	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 const (
@@ -193,7 +194,13 @@ func (s slotFiles) add(directory, name, list string, tools []Tool) error {
 	if other, taken := s.lists[directory]; taken {
 		return fmt.Errorf("%s and %s both become %s/%s; write ALIAS= for one of them", other, list, slots[s.target].directory, directory)
 	}
-	generated, err := flong.Generate(flong.GenerateRequest{Target: slots[s.target].language, Name: name, Tools: listed(tools)})
+	listing := listed(tools)
+	if s.target != TargetGo {
+		for i := range listing {
+			listing[i] = acceptNewFields(listing[i])
+		}
+	}
+	generated, err := flong.Generate(flong.GenerateRequest{Target: slots[s.target].language, Name: name, Tools: listing})
 	if err != nil {
 		return fmt.Errorf("%s: %w", list, err)
 	}
@@ -202,6 +209,37 @@ func (s slotFiles) add(directory, name, list string, tools []Tool) error {
 		s.files[directory+"/"+file] = []byte(text)
 	}
 	return nil
+}
+
+func acceptNewFields(tool json.RawMessage) json.RawMessage {
+	value, _ := jsonschema.UnmarshalJSON(bytes.NewReader(tool))
+	keep := false
+	eachSchema(value.(map[string]any)["outputSchema"], func(v map[string]any) {
+		delete(v, "id")
+		for _, k := range []string{"not", "if", "contains"} {
+			if v[k] != nil {
+				condition := encoded(v[k])
+				keep = keep || strings.Contains(condition, `"$`)
+				v[k] = json.RawMessage(condition)
+			}
+		}
+		if branches, found := v["oneOf"]; found {
+			keep = keep || v["anyOf"] != nil
+			v["anyOf"] = branches
+			delete(v, "oneOf")
+		}
+		keep = keep || strings.Contains(encoded(v["$ref"]), "/oneOf/")
+		if v["additionalProperties"] == false || v["unevaluatedProperties"] == false {
+			patterns := map[string]any{"^": true}
+			named, _ := v["patternProperties"].(map[string]any)
+			maps.Copy(patterns, named)
+			v["patternProperties"] = patterns
+		}
+	})
+	if keep {
+		return tool
+	}
+	return json.RawMessage(encoded(value))
 }
 
 func (s slotFiles) write(name string, text *template.Template, data any) {
