@@ -178,6 +178,7 @@ test("client-imports detects generated client references in JavaScript and ignor
     "mts-mode-require.mts": 'import type { apps } from "#mode-require-ok" with { "resolution-mode": "require" };\nexport type X = typeof apps;\n',
     "cts-preserve-import.cts": 'import { apps } from "#req-split";\nexport const x = apps;\n',
     "cts-preserve-req.cts": 'import helper = require("#req-split");\nexport const x = helper.apps;\n',
+    "rebased-req.mjs": 'import { createRequire } from "node:module";\nconst load = createRequire(new URL("./packages/worker/package.json", import.meta.url));\nexport const x = load("#helper");\n',
     "es5-dyn.mts": 'const name = "#typed-split";\nexport const load = () => import(name);\n',
     "path-existing.ts": 'import { existing } from "@app/existing";\nexport const x = existing;\n',
     "path-fallback.ts": 'import { apps } from "@app/index.mjs";\nexport const x = apps;\n',
@@ -208,6 +209,7 @@ test("client-imports detects generated client references in JavaScript and ignor
   assert.deepEqual(check("cts-dynamic.cts"), { target: "ts" });
   assert.deepEqual(check("mts-req-live.mts"), { target: "ts" });
   assert.deepEqual(check("mts-req-erased.mts"), {});
+  assert.deepEqual(check("rebased-req.mjs"), {});
   assert.deepEqual(check("cts-mode-import.cts"), {});
   assert.deepEqual(check("mts-mode-require.mts"), {});
   assert.deepEqual(check("path-existing.ts"), {});

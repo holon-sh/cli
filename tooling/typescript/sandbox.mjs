@@ -323,6 +323,14 @@ function resolutionMode(attrs, fallback) {
   return el && ts.isStringLiteralLike(el.value) && (el.value.text === "import" || el.value.text === "require") ? el.value.text : fallback;
 }
 
+const isSelfRequireArg = arg => Boolean(arg && (
+  (ts.isIdentifier(arg) && arg.text === "__filename") ||
+  (ts.isPropertyAccessExpression(arg) && ts.isMetaProperty(arg.expression)
+    && arg.expression.keywordToken === ts.SyntaxKind.ImportKeyword
+    && arg.expression.name.text === "meta"
+    && (arg.name.text === "url" || arg.name.text === "filename"))
+));
+
 function collectSpecifiers(file, text, includeTypes = false, staticMode = "import") {
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false);
   const top = Object.create(null), found = [], createRequires = new Set(), requireFns = new Set(["require"]);
@@ -340,7 +348,8 @@ function collectSpecifiers(file, text, includeTypes = false, staticMode = "impor
       for (const d of stmt.declarationList.declarations) {
         if (ts.isIdentifier(d.name) && d.initializer && ts.isStringLiteralLike(d.initializer)) top[d.name.text] = d.initializer.text;
         if (ts.isIdentifier(d.name) && d.initializer && ts.isCallExpression(d.initializer)
-          && ts.isIdentifier(d.initializer.expression) && createRequires.has(d.initializer.expression.text)) {
+          && ts.isIdentifier(d.initializer.expression) && createRequires.has(d.initializer.expression.text)
+          && isSelfRequireArg(d.initializer.arguments[0])) {
           requireFns.add(d.name.text);
         }
       }
