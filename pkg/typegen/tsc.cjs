@@ -26,37 +26,82 @@ function readOverlay(root, overlayRoot) {
   return entries;
 }
 
-function checkWithTS5(cwd, config, entries) {
-  const ts = require(resolve("typescript"));
-  const overlay = new Map(entries.map(([file, text]) => [p.resolve(file), text]));
+function tryResolve(specifier) {
+  try { return resolve(specifier); } catch { return undefined; }
+}
+
+function unsupportedCompilerError(version) {
+  return `checking without generated clients needs TypeScript 5 or TypeScript 7.1 or later; this project has ${version} (run holon types generate first)`;
+}
+
+function checkWithTS5(ts, cwd, config, entries) {
+  const resolvePath = f => p.resolve(cwd, f || ".");
+  const key = f => {
+    const abs = resolvePath(f);
+    return ts.sys.useCaseSensitiveFileNames ? abs : abs.toLowerCase();
+  };
+  const overlay = new Map();
   const overlayDirs = new Set();
-  for (const file of overlay.keys()) {
-    for (let d = p.dirname(file); d !== cwd && d !== p.dirname(d); d = p.dirname(d)) overlayDirs.add(d);
-    overlayDirs.add(cwd);
+  const overlayChildren = new Map();
+  const childrenOf = dir => {
+    const k = key(dir);
+    let child = overlayChildren.get(k);
+    if (!child) {
+      child = { files: new Set(), directories: new Set() };
+      overlayChildren.set(k, child);
+    }
+    return child;
+  };
+  for (const [file, text] of entries) {
+    const abs = resolvePath(file);
+    overlay.set(key(abs), text);
+    childrenOf(p.dirname(abs)).files.add(p.basename(abs));
+    for (let d = p.dirname(abs); d !== cwd && d !== p.dirname(d); d = p.dirname(d)) {
+      overlayDirs.add(key(d));
+      childrenOf(p.dirname(d)).directories.add(p.basename(d));
+    }
+    overlayDirs.add(key(cwd));
   }
+  const realpath = f => overlay.has(key(f)) || overlayDirs.has(key(f)) ? resolvePath(f) : (ts.sys.realpath ? ts.sys.realpath(f) : f);
+  const getFileSystemEntries = dir => {
+    const disk = ts.sys.getAccessibleFileSystemEntries(dir);
+    const virtual = overlayChildren.get(key(dir));
+    if (!virtual) return disk;
+    return {
+      files: [...new Set([...disk.files, ...virtual.files])].sort(),
+      directories: [...new Set([...disk.directories, ...virtual.directories])].sort(),
+    };
+  };
   const parseHost = {
     ...ts.sys,
     useCaseSensitiveFileNames: ts.sys.useCaseSensitiveFileNames,
-    fileExists: f => overlay.has(p.resolve(f)) || ts.sys.fileExists(f),
-    readFile: (f, enc) => overlay.get(p.resolve(f)) ?? ts.sys.readFile(f, enc),
-    readDirectory: (root, exts, excl, incl, depth) => {
-      const base = ts.sys.readDirectory(root, exts, excl, incl, depth);
-      const rootAbs = p.resolve(root);
-      const extra = [...overlay.keys()].filter(f => f.startsWith(rootAbs + p.sep) && (!exts || exts.some(e => f.endsWith(e))));
-      return [...new Set([...base, ...extra])];
-    },
+    getCurrentDirectory: () => cwd,
+    fileExists: f => overlay.has(key(f)) || ts.sys.fileExists(f),
+    readFile: (f, enc) => overlay.get(key(f)) ?? ts.sys.readFile(f, enc),
+    readDirectory: (root, exts, excl, incl, depth) => ts.matchFiles(root, exts, excl, incl, ts.sys.useCaseSensitiveFileNames, cwd, depth, getFileSystemEntries, realpath),
   };
   const read = ts.readConfigFile(config, parseHost.readFile);
-  const parsed = ts.parseJsonConfigFileContent(read.config, parseHost, p.dirname(config), { noEmit: true }, config);
-  const host = ts.createCompilerHost(parsed.options);
-  const origFileExists = host.fileExists.bind(host), origReadFile = host.readFile.bind(host);
-  const origDirExists = host.directoryExists?.bind(host), origRealpath = host.realpath?.bind(host);
-  host.fileExists = f => overlay.has(p.resolve(f)) || origFileExists(f);
-  host.readFile = f => overlay.get(p.resolve(f)) ?? origReadFile(f);
-  host.directoryExists = d => overlayDirs.has(p.resolve(d)) || (origDirExists ? origDirExists(d) : false);
-  host.realpath = f => overlay.has(p.resolve(f)) || overlayDirs.has(p.resolve(f)) ? p.resolve(f) : (origRealpath ? origRealpath(f) : f);
-  const program = ts.createProgram({ rootNames: parsed.fileNames, options: parsed.options, projectReferences: parsed.projectReferences, host });
-  const diagnostics = [...(read.error ? [read.error] : []), ...parsed.errors, ...ts.getPreEmitDiagnostics(program)];
+  let diagnostics;
+  if (read.error) {
+    diagnostics = [read.error];
+  } else {
+    const parsed = ts.parseJsonConfigFileContent(read.config, parseHost, p.dirname(config), { noEmit: true }, config);
+    const host = ts.createCompilerHost(parsed.options);
+    host.getCurrentDirectory = () => cwd;
+    const origFileExists = host.fileExists.bind(host), origReadFile = host.readFile.bind(host);
+    const origDirExists = host.directoryExists?.bind(host), origGetDirs = host.getDirectories?.bind(host), origRealpath = host.realpath?.bind(host);
+    host.fileExists = f => overlay.has(key(f)) || origFileExists(f);
+    host.readFile = f => overlay.get(key(f)) ?? origReadFile(f);
+    host.directoryExists = d => overlayDirs.has(key(d)) || (origDirExists ? origDirExists(d) : false);
+    host.getDirectories = d => {
+      const base = origGetDirs ? origGetDirs(d) : [];
+      const virtual = overlayChildren.get(key(d));
+      return virtual ? [...new Set([...base, ...virtual.directories])].sort() : base;
+    };
+    host.realpath = f => overlay.has(key(f)) || overlayDirs.has(key(f)) ? resolvePath(f) : (origRealpath ? origRealpath(f) : f);
+    const program = ts.createProgram({ rootNames: parsed.fileNames, options: parsed.options, projectReferences: parsed.projectReferences, host });
+    diagnostics = [...parsed.errors, ...ts.getPreEmitDiagnostics(program)];
+  }
   if (diagnostics.length) {
     process.stdout.write(ts.formatDiagnostics(diagnostics, {
       getCurrentDirectory: () => cwd,
@@ -67,50 +112,50 @@ function checkWithTS5(cwd, config, entries) {
   process.exitCode = diagnostics.length ? 2 : 0;
 }
 
-async function checkProject(cwd, config, hooks) {
-  const { version } = require(resolve("typescript/package.json"));
-  const entries = readOverlay(cwd, overlayDir);
-  if (parseFloat(version) < 7.1) {
-    if (mode === "hooks") throw `checking deploy hooks needs TypeScript 7.1 or later; this project has ${version}`;
-    return checkWithTS5(cwd, config, entries);
+async function checkWithTS7(syncModule, fsModule, version, cwd, config, hooks, entries) {
+  const { API, formatDiagnostics } = await import(pathToFileURL(syncModule));
+  if (typeof API !== "function" || typeof formatDiagnostics !== "function") {
+    throw unsupportedCompilerError(version);
   }
-  const { API, formatDiagnostics } = await import(pathToFileURL(resolve("typescript/sync")));
   const api = new API({ cwd }), seen = new Set(), found = new Set();
   const report = diagnostics => diagnostics.forEach(diagnostic => found.add(formatDiagnostics([diagnostic], api)));
   let snap;
-  if (entries.length) {
-    const { createFileSystemLayer } = await import(pathToFileURL(resolve("typescript/fs")));
-    snap = api.createSnapshot({ fileSystem: createFileSystemLayer(entries) });
-  }
-  const check = (file, extraHooks) => {
-    if (seen.has(file) || !fs.existsSync(file)) return;
-    seen.add(file);
-    let fileNames, options, projectReferences = [], configDiagnostics = [];
-    if (snap) {
-      snap = snap.update({ openProjects: [file] });
-      const configured = snap.getConfiguredProject(file);
-      ({ fileNames, options, projectReferences = [] } = configured.parsedCommandLine);
-      configDiagnostics = configured.program.getConfigFileParsingDiagnostics();
-    } else {
-      const { error } = api.readConfigFile(file);
-      const parsed = api.parseConfigFile(file);
-      ({ fileNames, options, projectReferences = [] } = parsed);
-      configDiagnostics = [...(error ? [error] : []), ...(parsed.errors ?? [])];
-    }
-    const added = extraHooks.filter(hook => !fileNames.includes(hook) && (options.allowJs || !/\.[cm]?js$/i.test(hook)));
-    const create = files => {
-      if (!snap) return api.createProgram(files, { ...options, noEmit: true }, { projectReferences });
-      snap = snap.update({ createPrograms: [{ rootFiles: files, compilerOptions: { ...options, noEmit: true }, options: { projectReferences } }] });
-      return snap.operation.createdPrograms[0];
-    };
-    const project = create(fileNames), program = added.length ? create([...fileNames, ...added]) : project;
-    const own = new Set(project.getSourceFileNames()), raised = new Set(program.getProgramDiagnostics().map(({ text }) => text));
-    report([...configDiagnostics, ...project.getProgramDiagnostics(), ...program.getSyntacticDiagnostics()]);
-    report(program.getGlobalDiagnostics().filter(({ text }) => !raised.has(text)));
-    report(program.getSemanticDiagnostics().filter(({ code, fileName }) => code !== outsideRootDir || own.has(fileName)));
-    for (const { path } of projectReferences) check(p.extname(path) === ".json" ? path : p.join(path, "tsconfig.json"), []);
-  };
   try {
+    if (entries.length) {
+      const fsPkg = fsModule ? await import(pathToFileURL(fsModule)) : undefined;
+      if (typeof fsPkg?.createFileSystemLayer !== "function" || typeof api.createSnapshot !== "function") {
+        throw unsupportedCompilerError(version);
+      }
+      snap = api.createSnapshot({ fileSystem: fsPkg.createFileSystemLayer(entries) });
+    }
+    const check = (file, extraHooks) => {
+      if (seen.has(file) || !fs.existsSync(file)) return;
+      seen.add(file);
+      let fileNames, options, projectReferences = [], configDiagnostics = [];
+      if (snap) {
+        snap = snap.update({ openProjects: [file] });
+        const configured = snap.getConfiguredProject(file);
+        ({ fileNames, options, projectReferences = [] } = configured.parsedCommandLine);
+        configDiagnostics = configured.program.getConfigFileParsingDiagnostics();
+      } else {
+        const { error } = api.readConfigFile(file);
+        const parsed = api.parseConfigFile(file);
+        ({ fileNames, options, projectReferences = [] } = parsed);
+        configDiagnostics = [...(error ? [error] : []), ...(parsed.errors ?? [])];
+      }
+      const added = extraHooks.filter(hook => !fileNames.includes(hook) && (options.allowJs || !/\.[cm]?js$/i.test(hook)));
+      const create = files => {
+        if (!snap) return api.createProgram(files, { ...options, noEmit: true }, { projectReferences });
+        snap = snap.update({ createPrograms: [{ rootFiles: files, compilerOptions: { ...options, noEmit: true }, options: { projectReferences } }] });
+        return snap.operation.createdPrograms[0];
+      };
+      const project = create(fileNames), program = added.length ? create([...fileNames, ...added]) : project;
+      const own = new Set(project.getSourceFileNames()), raised = new Set(program.getProgramDiagnostics().map(({ text }) => text));
+      report([...configDiagnostics, ...project.getProgramDiagnostics(), ...program.getSyntacticDiagnostics()]);
+      report(program.getGlobalDiagnostics().filter(({ text }) => !raised.has(text)));
+      report(program.getSemanticDiagnostics().filter(({ code, fileName }) => code !== outsideRootDir || own.has(fileName)));
+      for (const { path } of projectReferences) check(p.extname(path) === ".json" ? path : p.join(path, "tsconfig.json"), []);
+    };
     check(config, hooks.map(file => p.resolve(cwd, file)));
   } finally {
     snap?.dispose();
@@ -118,6 +163,24 @@ async function checkProject(cwd, config, hooks) {
   }
   process.stdout.write([...found].join(""));
   process.exitCode = found.size ? 2 : 0;
+}
+
+async function checkProject(cwd, config, hooks) {
+  const { version } = require(resolve("typescript/package.json"));
+  const entries = readOverlay(cwd, overlayDir);
+  if (mode === "hooks" && parseFloat(version) < 7.1) {
+    throw `checking deploy hooks needs TypeScript 7.1 or later; this project has ${version}`;
+  }
+  const syncModule = tryResolve("typescript/sync") ?? tryResolve("typescript/unstable/sync");
+  if (syncModule) {
+    const fsModule = tryResolve("typescript/fs") ?? tryResolve("typescript/unstable/fs");
+    return checkWithTS7(syncModule, fsModule, version, cwd, config, hooks, entries);
+  }
+  const ts = require(resolve("typescript"));
+  if (ts?.sys && typeof ts.parseJsonConfigFileContent === "function" && typeof ts.createCompilerHost === "function" && typeof ts.createProgram === "function" && typeof ts.matchFiles === "function") {
+    return checkWithTS5(ts, cwd, config, entries);
+  }
+  throw unsupportedCompilerError(version);
 }
 
 function findConfig(directory) {
