@@ -479,11 +479,12 @@ func TestAppConsumerFindsTheOwnServer(t *testing.T) {
 		want  string
 		fails bool
 	}{
-		{"a web server beside an MCP server and a page", map[string]string{"server.js": "export default {};", "src/page.ts": node, "server/server.ts": node}, "server", false},
+		{"a web server beside an MCP server and a page", map[string]string{"server.json": "{}", "server.js": "export default {};", "src/page.ts": node, "server/server.ts": node}, "server", false},
 		{"a compiled binary named server", map[string]string{"server": ""}, "", false},
 		{"two servers", map[string]string{"server.py": pythonProvider, "server/server.py": pythonProvider}, "", true},
 		{"a Python client of holon.apps", map[string]string{"server.py": "from holon.apps import apps\nprint(apps)\n"}, "", false},
 		{"a Python app", map[string]string{"server.py": "from holon.app import App\napp = App('orders')\n"}, ".", false},
+		{"an entry that imports its app", map[string]string{"server.json": "{}", "server.py": "from orders import app\n"}, ".", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()

@@ -275,7 +275,7 @@ func AppConsumer(name, dir string) (*Consumer, error) {
 	if err != nil {
 		return nil, err
 	}
-	var own Path
+	var own, described Path
 	for _, root := range []string{dir, filepath.Join(dir, "server")} {
 		if info, err := os.Stat(root); err != nil || !info.IsDir() {
 			continue
@@ -290,6 +290,9 @@ func AppConsumer(name, dir string) (*Consumer, error) {
 		if data, err := os.ReadFile(filepath.Join(root, entry)); err != nil {
 			return nil, err
 		} else if !serverMention.Match(data) {
+			if IsFile(filepath.Join(root, "server.json")) {
+				described = Path{Dir: root}
+			}
 			continue
 		}
 		if own.Dir != "" {
@@ -297,6 +300,7 @@ func AppConsumer(name, dir string) (*Consumer, error) {
 		}
 		own = Path{Dir: root}
 	}
+	own = cmp.Or(own, described)
 	if len(targets) == 0 && own.Dir == "" {
 		return nil, nil
 	}
