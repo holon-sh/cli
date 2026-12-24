@@ -29,7 +29,7 @@ import (
 )
 
 const dependencyHelp = "Leverages sh.holon.requires in the publisher-provided metadata field (https://modelcontextprotocol.io/registry/faq#can-i-add-custom-metadata-when-publishing) to resolve dependencies, or the -s list for explicit dependencies.\n\n" +
-	"In a directory with a holon.yaml, ./server.json, or ./*/server.json, runs for each app, as holon dev does once they start; a dependency named after another app in the project uses that app."
+	"In a project, runs for each app that holon dev finds, as holon dev does once they start; a dependency named after another app in the project uses that app."
 
 const generateExamples = `  # Generate for the current project
   holon types generate
@@ -49,7 +49,7 @@ const generateExamples = `  # Generate for the current project
   # A remote MCP server that requires a token: DOCS_MCP_TOKEN is sent to it as a bearer token
   DOCS_MCP_TOKEN=... holon types generate -s docs=https://mcp.example.com/mcp
 
-  # Print one server's contract, or commit it beside its server.json
+  # Print one server's contract, or commit it beside its server
   holon types generate --contract ../orders
   holon types generate --contract ../orders -o ../orders/holon-contract.json`
 
@@ -116,7 +116,7 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 				c, err := consumer("", dir, nil, servers, resolve, requireRuntime, allowInstalled)
 				if err != nil {
 					if errors.Is(err, typegen.ErrNoRuntime) {
-						return nil, "", fmt.Errorf("%s: no apps declared and no server.json or ./*/server.json found", file)
+						return nil, "", fmt.Errorf("%s: %w", file, manifest.ErrNoApps)
 					}
 					return nil, "", err
 				}
@@ -333,13 +333,9 @@ func enclosingProject(dir string) EnclosingWorkspace {
 	}
 	parent := filepath.Dir(dir)
 	if parent != dir && ProjectFile(parent) == "" && sameCheckout(dir, parent) {
-		if _, err := os.Lstat(filepath.Join(parent, "server.json")); errors.Is(err, os.ErrNotExist) {
-			if apps, err := manifest.DiscoverApps(parent); err == nil && len(apps) >= 1 {
-				if idx := slices.IndexFunc(apps, func(app manifest.App) bool {
-					return app.Path != "" && isDir(app.Path, dir)
-				}); idx >= 0 {
-					return EnclosingWorkspace{Dir: parent, App: apps[idx].Name, siblings: siblingPathMap(apps, dir)}
-				}
+		if apps, err := manifest.DiscoverApps(parent); err == nil {
+			if idx := slices.IndexFunc(apps, func(app manifest.App) bool { return isDir(app.Path, dir) }); idx >= 0 {
+				return EnclosingWorkspace{Dir: parent, App: apps[idx].Name, siblings: siblingPathMap(apps, dir)}
 			}
 		}
 	}
@@ -484,7 +480,7 @@ func checkTools(cmd *cobra.Command, c typegen.Consumer) error {
 func newCheck(short, long, example string, requireRuntime bool, checks ...func(*cobra.Command, typegen.Consumer) error) *cobra.Command {
 	var manifestFile string
 	cmd := &cobra.Command{
-		Use: "check [DIR]", Short: short, Long: long + "\n\nIn a directory with a holon.yaml, ./server.json, or ./*/server.json, checks each app.",
+		Use: "check [DIR]", Short: short, Long: long + "\n\nIn a project, checks each app that holon dev finds.",
 		Example: example, Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			consumers, _, err := selectConsumers(cmd, manifestFile, nil, false, requireRuntime, false)

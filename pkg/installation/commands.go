@@ -24,9 +24,9 @@ import (
 )
 
 const (
-	appsHelp = "APP is an app in holon.yaml (or -f FILE), else discovered from ./server.json or ./APP/server.json. " +
+	appsHelp = "APP is an app in holon.yaml (or -f FILE), else the app in this folder or in ./APP. " +
 		"APP=SOURCE names an app's source: a directory, an MCP Registry server version URL, or an https MCP endpoint. " +
-		"Without APP arguments, every app in holon.yaml runs, or without apps in holon.yaml every discovered ./server.json or ./*/server.json app.\n\n" +
+		"Without APP arguments, every app in holon.yaml runs, or without apps in holon.yaml the app in this folder or every app in the folders in it. An app is a folder with a server.py, server.ts, server.js or server.go that makes an MCP server.\n\n" +
 		"An app keeps the access rule and registries its session already has. " +
 		"A new app requires sign-in, or is public on an installation without an identity provider; holon access set changes it."
 	everyDevelopmentSession = "Without --env or --session, it acts on the app in every development session that has it."
