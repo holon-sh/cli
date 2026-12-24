@@ -130,3 +130,119 @@ test("factory errors inside createMcpHandler surface a non-empty diagnostic inst
   assert.doesNotMatch(dup, /Version negotiation failed/);
   assert.ok(extract(app, "blank.ts").diagnostic, "blank factory throw must not report empty list error");
 });
+
+test("client-imports detects generated client references in JavaScript and ignores comments", t => {
+  const app = application(t, {
+    "package.json": JSON.stringify({
+      type: "module",
+      imports: {
+        "#clients": "./generated/holon-sh/index.mjs",
+        "#helper": { require: "./generated/holon-sh/index.cjs", import: "./helper.mjs" },
+        "#cjs-ok": { import: "./generated/holon-sh/index.mjs", require: "./helper.cjs" },
+        "#typed-split": { types: "./local.d.mts", import: "./generated/holon-sh/index.mjs" },
+        "#cts-split": { types: "./local.d.mts", require: "./helper.cjs", import: "./generated/holon-sh/index.mjs" },
+        "#req-split": { types: "./local.d.mts", require: "./generated/holon-sh/index.cjs", import: "./helper.mjs" },
+        "#mode-import-ok": { import: { types: "./local.d.mts", default: "./helper.mjs" }, require: "./generated/holon-sh/index.cjs" },
+        "#mode-require-ok": { require: { types: "./local.d.mts", default: "./helper.cjs" }, import: "./generated/holon-sh/index.mjs" },
+        "#runtime-helper": { types: "./generated/holon-sh/helper.d.cts", require: "./helper.cjs" },
+      },
+    }),
+    "tsconfig.json": JSON.stringify({
+      compilerOptions: {
+        module: "NodeNext",
+        moduleResolution: "NodeNext",
+        noEmit: true,
+        paths: {
+          "@app/*": ["./src/*", "./generated/holon-sh/*"],
+        },
+      },
+    }),
+    "local.d.mts": "export declare const apps: Record<string, never>;\n",
+    "helper.mjs": "export const ok = 1;\n",
+    "helper.cjs": "module.exports = { ok: 1 };\n",
+    "src/existing.ts": "export const existing = 1;\n",
+    "ok.js": '// import { apps } from "#holon-sh";\nexport const note = "from #holon-sh";\n',
+    "direct.js": 'import { apps } from "#holon-sh";\nexport const x = apps;\n',
+    "alias.js": 'import { apps } from "#clients";\nexport const x = apps;\n',
+    "esm-branch.mts": 'import { ok } from "#helper";\nexport const x = ok;\n',
+    "cjs-branch.cjs": 'const h = require("#helper");\nmodule.exports = h;\n',
+    "cjs-ok.cjs": 'const h = require("#cjs-ok");\nmodule.exports = h;\n',
+    "typed-value.mts": 'import { apps } from "#typed-split";\nexport const x = apps;\n',
+    "typed-only.mts": 'import type { apps } from "#typed-split";\nexport type X = typeof apps;\n',
+    "erased.mts": 'import { apps } from "#typed-split";\nexport type X = typeof apps;\n',
+    "decl.d.mts": 'import { apps } from "#typed-split";\nexport type X = typeof apps;\n',
+    "cts-static.cts": 'import { apps } from "#cts-split";\nexport const x = apps;\n',
+    "cts-dynamic.cts": 'export const load = () => import("#cts-split");\n',
+    "mts-req-live.mts": 'import helper = require("#req-split");\nexport const x = helper.apps;\n',
+    "mts-req-erased.mts": 'import helper = require("#req-split");\nexport type X = typeof helper;\n',
+    "cts-mode-import.cts": 'import type { apps } from "#mode-import-ok" with { "resolution-mode": "import" };\nexport type X = typeof apps;\n',
+    "mts-mode-require.mts": 'import type { apps } from "#mode-require-ok" with { "resolution-mode": "require" };\nexport type X = typeof apps;\n',
+    "cts-preserve-import.cts": 'import { apps } from "#req-split";\nexport const x = apps;\n',
+    "cts-preserve-req.cts": 'import helper = require("#req-split");\nexport const x = helper.apps;\n',
+    "rebased-req.mjs": 'import { createRequire } from "node:module";\nconst load = createRequire(new URL("./packages/worker/package.json", import.meta.url));\nexport const x = load("#helper");\n',
+    "self-url-req.mjs": 'import { createRequire } from "node:module";\nimport { fileURLToPath } from "node:url";\nconst load = createRequire(fileURLToPath(import.meta.url));\nexport const x = load("./generated/holon-sh/index.cjs");\n',
+    "mts-runtime-req.mts": 'import { createRequire } from "node:module";\nimport { fileURLToPath } from "node:url";\nconst load = createRequire(fileURLToPath(import.meta.url));\nexport const x = load("#runtime-helper");\n',
+    "cts-runtime-req.cts": 'import { createRequire } from "node:module";\nconst load = createRequire(__filename);\nexport const x = load("./generated/holon-sh/index.cjs");\n',
+    "cts-shadowed-req.cts": 'import { createRequire } from "node:module";\nconst load = createRequire(__filename);\nexport const meta = load("./package.json");\nexport function startWorker() {\n  const load = createRequire("./packages/worker/package.json");\n  return load("#holon-sh");\n}\n',
+    "cts-bare-req.cts": 'import { createRequire } from "node:module";\nconst load = createRequire(__filename);\nexport const log = load("@app/logger");\n',
+    "switch-var-shadow.cjs": 'const target = "./generated/holon-sh/index.cjs";\nfunction run(k) {\n  switch (k) {\n    case 1: var target = "./helper.cjs"; break;\n    default: var target = "./helper.cjs";\n  }\n  return require(target);\n}\nmodule.exports = { target, run };\n',
+    "static-block-inner.cjs": 'const target = "./generated/holon-sh/index.cjs";\nclass C {\n  static {\n    var target = "./helper.cjs";\n    require(target);\n  }\n}\nmodule.exports = { target, C };\n',
+    "static-block-outer.cjs": 'const target = "./generated/holon-sh/index.cjs";\nclass C {\n  static { var target = "./helper.cjs"; }\n  load() { return require(target); }\n}\nmodule.exports = C;\n',
+    "catch-shadow.cjs": 'const target = "./generated/holon-sh/index.cjs";\nfunction run() {\n  try {} catch ({ target }) { void target; }\n  return require(target);\n}\nmodule.exports = run;\n',
+    "param-default.cjs": 'const target = "./generated/holon-sh/index.cjs";\nfunction start(client = require(target)) {\n  var target = "./helper.cjs";\n  return client;\n}\nmodule.exports = start;\n',
+    "computed-method.cjs": 'const target = "./generated/holon-sh/index.cjs";\nclass C {\n  [require(target)]() {\n    var target = "./helper.cjs";\n    return target;\n  }\n}\nmodule.exports = C;\n',
+    "es5-dyn.mts": 'const name = "#typed-split";\nexport const load = () => import(name);\n',
+    "path-existing.ts": 'import { existing } from "@app/existing";\nexport const x = existing;\n',
+    "path-fallback.ts": 'import { apps } from "@app/index.mjs";\nexport const x = apps;\n',
+    "packages/worker/package.json": '{"type":"module","imports":{"#holon-sh":"./generated/holon-sh/index.mjs"}}',
+    "packages/worker/generated/holon-sh/index.mjs": "export const apps = {};\n",
+    "packages/worker/index.js": 'import { apps } from "#holon-sh";\nexport const x = apps;\n',
+  });
+  const check = file => {
+    const list = join(tooling, "files.json");
+    writeFileSync(list, JSON.stringify([join(app, file)]));
+    const targets = [{ target: "ts", pkg: "#holon-sh", dir: join(app, "generated", "holon-sh") }];
+    const flags = ["--permission", "--disallow-code-generation-from-strings", `--allow-fs-read=${tooling}`, `--allow-fs-read=${app}`, "--experimental-vm-modules", "--no-warnings"];
+    const { status, stdout, stderr } = spawnSync(process.execPath, [...flags, join(tooling, "runner.mjs"), app, list, "--client-imports", JSON.stringify(targets)], { encoding: "utf8" });
+    assert.equal(status, 0, stderr);
+    return JSON.parse(stdout);
+  };
+  assert.deepEqual(check("ok.js"), {});
+  assert.deepEqual(check("direct.js"), { target: "ts" });
+  assert.deepEqual(check("alias.js"), { target: "ts" });
+  assert.deepEqual(check("esm-branch.mts"), {});
+  assert.deepEqual(check("cjs-branch.cjs"), { target: "ts" });
+  assert.deepEqual(check("cjs-ok.cjs"), {});
+  assert.deepEqual(check("typed-value.mts"), { target: "ts" });
+  assert.deepEqual(check("typed-only.mts"), {});
+  assert.deepEqual(check("erased.mts"), {});
+  assert.deepEqual(check("decl.d.mts"), {});
+  assert.deepEqual(check("cts-static.cts"), {});
+  assert.deepEqual(check("cts-dynamic.cts"), { target: "ts" });
+  assert.deepEqual(check("mts-req-live.mts"), { target: "ts" });
+  assert.deepEqual(check("mts-req-erased.mts"), {});
+  assert.deepEqual(check("rebased-req.mjs"), {});
+  assert.deepEqual(check("self-url-req.mjs"), { target: "ts" });
+  assert.deepEqual(check("mts-runtime-req.mts"), {});
+  assert.deepEqual(check("cts-runtime-req.cts"), { target: "ts" });
+  assert.deepEqual(check("cts-shadowed-req.cts"), {});
+  assert.deepEqual(check("cts-bare-req.cts"), {});
+  assert.deepEqual(check("switch-var-shadow.cjs"), {});
+  assert.deepEqual(check("static-block-inner.cjs"), {});
+  assert.deepEqual(check("static-block-outer.cjs"), { target: "ts" });
+  assert.deepEqual(check("catch-shadow.cjs"), { target: "ts" });
+  assert.deepEqual(check("param-default.cjs"), { target: "ts" });
+  assert.deepEqual(check("computed-method.cjs"), { target: "ts" });
+  assert.deepEqual(check("cts-mode-import.cts"), {});
+  assert.deepEqual(check("mts-mode-require.mts"), {});
+  assert.deepEqual(check("path-existing.ts"), {});
+  assert.deepEqual(check("path-fallback.ts"), { target: "ts" });
+  assert.deepEqual(check("packages/worker/index.js"), {});
+  writeFileSync(join(app, "tsconfig.json"), JSON.stringify({ compilerOptions: { module: "NodeNext", moduleResolution: "NodeNext", target: "ES5", verbatimModuleSyntax: true, noEmit: true } }));
+  assert.deepEqual(check("erased.mts"), { target: "ts" });
+  assert.deepEqual(check("decl.d.mts"), {});
+  assert.deepEqual(check("es5-dyn.mts"), { target: "ts" });
+  writeFileSync(join(app, "tsconfig.json"), JSON.stringify({ compilerOptions: { module: "Preserve", noEmit: true } }));
+  assert.deepEqual(check("cts-preserve-import.cts"), {});
+  assert.deepEqual(check("cts-preserve-req.cts"), { target: "ts" });
+});
