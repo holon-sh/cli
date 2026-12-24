@@ -95,7 +95,7 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		file = ProjectFile(dir)
 	}
 	apps, found, err := projectApps(file, dir)
-	if err != nil && (!found || len(servers) == 0) {
+	if err != nil && len(servers) == 0 {
 		return nil, "", err
 	}
 	project := EnclosingWorkspace{File: file, siblings: siblingPathMap(apps, dir)}
@@ -104,7 +104,7 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 	}
 	if file == "" && (len(servers) > 0 || len(apps) == 0 || project.App != "") {
 		name := project.App
-		if project = enclosingProject(dir); project.Err != nil {
+		if project = enclosingProject(dir); project.Err != nil && len(servers) == 0 {
 			return nil, "", project.Err
 		}
 		project.App = cmp.Or(project.App, name)
