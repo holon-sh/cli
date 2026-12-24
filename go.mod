@@ -13,10 +13,10 @@ require (
 	github.com/holon-sh/mcp-bridge v0.0.16
 	github.com/holon-sh/om v0.0.14
 	github.com/holon-sh/protocol v0.0.1-dev.26.0.20261223200439-428a717dc579
-	github.com/holon-sh/sdk-go v0.0.1-dev.10
+	github.com/holon-sh/sdk-go v0.0.1-dev.14
 	github.com/klauspost/compress v1.19.2
 	github.com/moby/patternmatcher v0.6.1
-	github.com/modelcontextprotocol/go-sdk v1.9.0-pre.1
+	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/opencontainers/go-digest v1.0.0
 	github.com/opencontainers/image-spec v1.1.1
 	github.com/pelletier/go-toml/v2 v2.4.3
@@ -25,7 +25,7 @@ require (
 	go.yaml.in/yaml/v4 v4.0.0
 	golang.org/x/mod v0.41.0
 	golang.org/x/oauth2 v0.37.0
-	golang.org/x/sync v0.23.0
+	golang.org/x/sync v0.25.0
 	golang.org/x/term v0.46.0
 	oras.land/oras-go/v2 v2.6.2
 )
@@ -46,7 +46,7 @@ require (
 	github.com/spf13/pflag v1.0.10 // indirect
 	github.com/yosida95/uritemplate/v3 v3.0.2 // indirect
 	golang.org/x/net v0.59.0 // indirect
-	golang.org/x/sys v0.48.0 // indirect
+	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.42.0 // indirect
 	golang.org/x/time v0.16.0 // indirect
 	gopkg.in/warnings.v0 v0.1.2 // indirect

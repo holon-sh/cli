@@ -523,7 +523,7 @@ fi
 	testfiles.Write(t, workspace, map[string]string{"holon.yaml": initialManifest})
 	t.Chdir(workspace)
 	out := run(t, false, "init", "orders", "--lang", "go", "--name", "io.github.acme/orders")
-	for _, want := range []string{"docker build -t <registry>/orders orders", "descriptor: orders/server.json"} {
+	for _, want := range []string{"docker build -t <registry>/orders orders", "image: <registry>/orders@sha256:<digest>"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("workspace init output missing %q:\n%s", want, out)
 		}
@@ -570,9 +570,6 @@ fi
 	out := run(t, false, "init", "my-app", "--lang", "py")
 	if !strings.Contains(out, "cd my-app") || !strings.Contains(out, "holon dev") {
 		t.Fatalf("standalone init output:\n%s", out)
-	}
-	if _, err := os.Stat(filepath.Join(standalone, "my-app", "server.json")); err != nil {
-		t.Fatalf("missing my-app/server.json: %v", err)
 	}
 	for _, p := range []string{filepath.Join(standalone, "holon.yaml"), filepath.Join(standalone, "my-app", "holon.yaml")} {
 		if _, err := os.Stat(p); !os.IsNotExist(err) {
@@ -630,9 +627,6 @@ fi
 	}
 	if got := testfiles.Read(t, originApp, "holon.yaml"); got != originManifest {
 		t.Fatalf("in-place origin-only holon.yaml changed:\n%s", got)
-	}
-	if _, err := os.Stat(filepath.Join(originApp, "server.json")); err != nil {
-		t.Fatalf("missing in-place server.json: %v", err)
 	}
 	run(t, false, "check", originApp)
 }

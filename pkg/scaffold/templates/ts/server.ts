@@ -1,6 +1,11 @@
 import { App } from "holon-sh/app";
 
-const app = new App({ page: new URL("./dist/", import.meta.url) });
+const app = new App({
+  name: "{{.Name}}",
+  version: "0.1.0",
+  description: "The {{.App}} app",
+  page: new URL("./dist/", import.meta.url),
+});
 export default app;
 
 /** Greet someone by name. */

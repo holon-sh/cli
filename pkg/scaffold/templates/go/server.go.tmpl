@@ -2,54 +2,34 @@ package main
 
 import (
 	"context"
-	"errors"
 	"log"
-	"os"
-	"os/signal"
-	"syscall"
 
 	holon "github.com/holon-sh/sdk-go"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const (
-	view     = "ui://{{.App}}/view.html"
-	mimeType = "text/html;profile=mcp-app"
-)
+var app = holon.MustNewApp(holon.AppConfig{
+	Name:        "{{.Name}}",
+	Version:     "0.1.0",
+	Description: "The {{.App}} app",
+	PageDir:     "dist",
+})
 
-type greetInput struct {
+type person struct {
 	Name string `json:"name" jsonschema:"Who to greet."`
 }
 
-type greetOutput struct {
+type greeting struct {
 	Result string `json:"result"`
 }
 
-func greet(_ context.Context, _ *mcp.CallToolRequest, input greetInput) (*mcp.CallToolResult, greetOutput, error) {
-	return nil, greetOutput{Result: "Hello, " + input.Name + "!"}, nil
+func greet(_ context.Context, who person) (greeting, error) {
+	return greeting{"Hello, " + who.Name + "!"}, nil
 }
 
-func main() {
-	server := mcp.NewServer(&mcp.Implementation{Name: "{{.Name}}", Version: "0.1.0"}, nil)
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "greet",
-		Description: "Greet someone by name.",
-		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
-		Meta:        mcp.Meta{"ui": map[string]any{"resourceUri": view}},
-	}, greet)
-	server.AddResource(&mcp.Resource{URI: view, Name: "View", MIMEType: mimeType},
-		func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-			page, err := os.ReadFile("dist/mcp/index.html")
-			if err != nil {
-				return nil, err
-			}
-			contents := &mcp.ResourceContents{URI: view, MIMEType: mimeType, Text: string(page)}
-			return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{contents}}, nil
-		})
+var Greet = app.Fn.Read("Greet someone by name.", greet, holon.WithPage())
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	if err := holon.Serve(ctx, server, holon.WithFrontend("dist/web")); err != nil && !errors.Is(err, context.Canceled) {
+func main() {
+	if err := app.Serve(context.Background()); err != nil {
 		log.Fatal(err)
 	}
 }

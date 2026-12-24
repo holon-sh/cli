@@ -146,7 +146,7 @@ def test_module_must_expose_server_attribute(tmp_path):
     ):
         result = extract(write(tmp_path / name, {"server.py": sources[name]}))
         assert "LookupError" in result["diagnostic"], result
-        assert "module attribute server" in result["diagnostic"], result
+        assert "define app" in result["diagnostic"], result
         assert expected in result["diagnostic"], result
 
 

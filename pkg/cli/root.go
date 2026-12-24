@@ -11,7 +11,6 @@ import (
 	"maps"
 	"os"
 	"os/exec"
-	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -730,13 +729,13 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 			fmt.Fprintf(out, "  docker build -t <registry>/%s .\n", app)
 			fmt.Fprintf(out, "  docker push <registry>/%s\n", app)
 			fmt.Fprintf(out, "  # Add the pushed image digest to %s:\n", manifestName)
-			fmt.Fprintf(out, "  #   apps:\n  #     - name: %s\n  #       image: <registry>/%s@sha256:<digest>\n  #       descriptor: server.json\n", app, app)
+			fmt.Fprintf(out, "  #   apps:\n  #     - name: %s\n  #       image: <registry>/%s@sha256:<digest>\n", app, app)
 			fmt.Fprintln(out, "  holon dev")
 		} else {
 			fmt.Fprintf(out, "  docker build -t <registry>/%s %s\n", app, appPath)
 			fmt.Fprintf(out, "  docker push <registry>/%s\n", app)
 			fmt.Fprintf(out, "  # Add the pushed image digest to %s:\n", scaffold.Relative(manifestPath))
-			fmt.Fprintf(out, "  #   - name: %s\n  #     image: <registry>/%s@sha256:<digest>\n  #     descriptor: %s\n", app, app, path.Join(appPath, "server.json"))
+			fmt.Fprintf(out, "  #   - name: %s\n  #     image: <registry>/%s@sha256:<digest>\n", app, app)
 			fmt.Fprintf(out, "  holon dev %s\n", app)
 		}
 		return nil

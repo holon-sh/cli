@@ -125,7 +125,7 @@ async def catalog(
     if "server" not in servers:
         found = ", ".join(sorted(servers)) or "none"
         raise LookupError(
-            f"expose an MCPServer or Server as the module attribute server (found {found})"
+            f"define app, an App of holon.app, or server, an MCPServer or Server (found {found})"
         )
     server = servers["server"]
 
