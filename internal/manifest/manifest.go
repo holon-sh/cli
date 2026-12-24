@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -103,10 +104,10 @@ func Parse(data []byte, file string) (Spec, error) {
 }
 
 // ErrNoApps says what makes a folder an app.
-var ErrNoApps = errors.New("no apps found: declare them in holon.yaml, or give this folder or one in it a server.py, server.ts, server.js or server.go that makes an MCP server")
+var ErrNoApps = errors.New("no apps found: declare them in holon.yaml, or give this folder or one in it a server.py, server.ts or server.js that makes an MCP server")
 
 // DiscoverApps finds the app in dir or, when dir is not an app, those in the folders in it. An app is a folder with a
-// server entry that makes an MCP server, or with a server.json.
+// server.py, server.ts or server.js that makes an MCP server, or with a server.json.
 func DiscoverApps(dir string) ([]App, error) {
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
@@ -120,13 +121,13 @@ func DiscoverApps(dir string) ([]App, error) {
 		}
 	case !errors.Is(err, fs.ErrNotExist):
 		return nil, err
-	case typegen.MakesServer(absDir):
+	case runsFromSource(absDir):
 		declared.Name = typegen.ProjectName(absDir)
 	default:
 		return discoverChildren(absDir)
 	}
-	for _, name := range []string{declared.Name, filepath.Base(absDir)} {
-		if name = typegen.ServerKey(name); protocol.ValidAppName(name) {
+	for _, name := range []string{path.Base(declared.Name), scaffold.AppName(absDir)} {
+		if protocol.ValidAppName(name) {
 			return []App{{Name: name, Path: absDir}}, nil
 		}
 	}
@@ -141,7 +142,7 @@ func discoverChildren(dir string) ([]App, error) {
 	var apps []App
 	for _, entry := range entries {
 		name, sub := entry.Name(), filepath.Join(dir, entry.Name())
-		if entry.IsDir() && protocol.ValidAppName(name) && (hasFile(sub, "server.json") || typegen.MakesServer(sub)) {
+		if entry.IsDir() && protocol.ValidAppName(name) && (hasFile(sub, "server.json") || runsFromSource(sub)) {
 			apps = append(apps, App{Name: name, Path: sub})
 		}
 	}
@@ -150,6 +151,8 @@ func discoverChildren(dir string) ([]App, error) {
 	}
 	return apps, nil
 }
+
+func runsFromSource(dir string) bool { return !hasFile(dir, "server.go") && typegen.MakesServer(dir) }
 
 var projectFiles = []string{"package.json", "pyproject.toml", "go.mod"}
 

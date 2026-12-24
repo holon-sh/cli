@@ -623,9 +623,9 @@ func hasPythonRuntime(dir string) (bool, error) {
 	return found, nil
 }
 
-// ProjectName is the name that dir's pyproject.toml, package.json or go.mod gives it.
+// ProjectName is the name that dir's pyproject.toml or package.json gives it.
 func ProjectName(dir string) string {
-	identity, _ := manifestIdentity(dir, []string{TargetPy, TargetTS, TargetGo})
+	identity, _ := manifestIdentity(dir, []string{TargetPy, TargetTS})
 	return identity.Name
 }
 

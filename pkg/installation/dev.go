@@ -128,7 +128,7 @@ func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), out
 		}
 	}
 	w := &devWatcher{
-		watcher: watcher, metadata: metadata, contexts: map[string][]string{}, discoverDir: discoverDir, discovered: discoveryState(manifest.discovered, nil),
+		watcher: watcher, metadata: metadata, contexts: map[string][]string{}, discoverDir: discoverDir, discovered: discoveryState(manifest.discoverDir, manifest.discovered, nil),
 		changes: make(chan devChange), output: output, done: make(chan struct{}),
 	}
 	for _, app := range manifest.Apps {
@@ -202,14 +202,16 @@ func (w *devWatcher) isDiscoveryChange(p string) bool {
 	}
 	_ = w.watchDiscovery()
 	before := w.discovered
-	w.discovered = discoveryState(discoverManifestApps(w.discoverDir))
+	apps, err := discoverManifestApps(w.discoverDir)
+	w.discovered = discoveryState(w.discoverDir, apps, err)
 	return w.discovered != before
 }
 
-func discoveryState(apps []manifestApp, err error) string {
+func discoveryState(dir string, apps []manifestApp, err error) string {
 	state := fmt.Sprint(err)
 	for _, app := range apps {
-		state += " " + app.Name + "=" + filepath.Base(app.Path)
+		path, _ := filepath.Rel(dir, app.Path)
+		state += " " + app.Name + "=" + path
 	}
 	return state
 }

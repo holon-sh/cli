@@ -110,6 +110,7 @@ func TestDiscoverApps(t *testing.T) {
 			"alpha/server.json":        `{"name":"io.github.acme/alpha","version":"1.0.0"}`,
 			"beta/server.py":           "from mcp.server import MCPServer\n",
 			"site/server.ts":           "import { apps } from \"#holon-sh\";\n",
+			"tool/server.go":           "package main\n\nvar server = mcp.NewServer(nil, nil)\n",
 			".hidden/server.json":      `{"name":"io.github.acme/hidden","version":"1.0.0"}`,
 			"node_modules/server.json": `{"name":"io.github.acme/mod","version":"1.0.0"}`,
 			"Bad_Name/server.json":     `{"name":"io.github.acme/bad","version":"1.0.0"}`,
