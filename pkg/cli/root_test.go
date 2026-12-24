@@ -648,6 +648,9 @@ func TestOptionalManifestDiscovery(t *testing.T) {
 				"alpha/tsconfig.json": tsconfig,
 				"beta/server.py":      betaServer,
 				"beta/pyproject.toml": "[project]\ndependencies = [\"mcp>=2.4\"]\n",
+				"site/server.js":      "import { apps } from \"#holon-sh\";\n",
+				"site/package.json":   `{"private":true,"dependencies":{"@modelcontextprotocol/server":"^2.6.0","holon-sh":"^0.0.1"}}`,
+				"site/tsconfig.json":  tsconfig,
 			}
 			if tc.manifest != "" {
 				files["holon.yaml"] = tc.manifest
@@ -655,13 +658,18 @@ func TestOptionalManifestDiscovery(t *testing.T) {
 				files[".git/HEAD"] = "ref: refs/heads/main\n"
 			}
 			testfiles.Write(t, root, files)
-			if err := os.Symlink(nodeModules, filepath.Join(root, "alpha", "node_modules")); err != nil {
-				t.Fatal(err)
+			for _, app := range []string{"alpha", "site"} {
+				if err := os.Symlink(nodeModules, filepath.Join(root, app, "node_modules")); err != nil {
+					t.Fatal(err)
+				}
 			}
 			t.Chdir(root)
+			run(t, false, "types", "generate", "site", "-s", "beta=./beta")
 			run(t, false, "types", "generate")
-			if _, err := os.Stat(filepath.Join(root, "alpha", "generated", "holon-sh", "tools", "beta", "index.mjs")); err != nil {
-				t.Fatalf("root generate missing beta client: %v", err)
+			for _, app := range []string{"alpha", "site"} {
+				if _, err := os.Stat(filepath.Join(root, app, "generated", "holon-sh", "tools", "beta", "index.mjs")); err != nil {
+					t.Fatalf("root generate missing beta client: %v", err)
+				}
 			}
 			run(t, false, "check")
 			if _, err := runCLI(t, true, "types", "generate", "-s", "./beta"); !strings.Contains(err.Error(), "-s names one app's dependencies") {

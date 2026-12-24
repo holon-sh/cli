@@ -180,6 +180,8 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 			return nil, "", fmt.Errorf("%s: %w", app.Name, typegen.ValidateBinding(nil))
 		case c != nil && app.Name == "" && resolve:
 			return nil, "", errors.New("consumer name is required")
+		case c != nil && resolve && d == nil && c.Server.Dir == "" && c.Dir != dir:
+			// Only -s says which servers this project calls, so its clients stay as they are.
 		case c != nil:
 			consumers = append(consumers, *c)
 		}
