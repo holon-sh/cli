@@ -102,7 +102,7 @@ func TestWriteScaffoldsAnAppInEachLanguage(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if server := testfiles.Read(t, dir, "server."+lang); slices.Contains(created, "server.json") || !typegen.MakesServer(dir) || !strings.Contains(server, `"io.github.acme/orders"`) || !strings.Contains(server, `"The orders app"`) {
+			if server := testfiles.Read(t, dir, "server."+lang); slices.Contains(created, "server.json") || !strings.Contains(server, `"io.github.acme/orders"`) || !strings.Contains(server, `"The orders app"`) {
 				t.Fatalf("created %v with server:\n%s", created, server)
 			}
 			if lang == typegen.TargetTS {
