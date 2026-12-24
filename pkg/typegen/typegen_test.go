@@ -484,8 +484,10 @@ func TestAppConsumerFindsTheOwnServer(t *testing.T) {
 		{"two servers", map[string]string{"server.py": pythonProvider, "server/server.py": pythonProvider}, "", true},
 		{"a Python client of holon.apps", map[string]string{"server.py": "from holon.apps import apps\nprint(apps)\n"}, "", false},
 		{"a Python app", map[string]string{"server.py": "from holon.app import App\napp = App('orders')\n"}, ".", false},
-		{"a Python entry whose imports lead to its app", map[string]string{"src/server.py": "from .orders import app\n", "src/orders/__init__.py": "from . import (\n    listing,\n)\nimport src.app\n", "src/orders/listing.py": "", "src/app.py": "from holon.app import App\n"}, ".", false},
+		{"a Python entry whose imports lead to its app", map[string]string{"src/server.py": "from .orders import app\n", "src/orders/__init__.py": "from . import (\n    listing as app,\n)\nimport shop.stock\n", "src/orders/listing.py": "", "shop/stock.py": "", "shop/__init__.py": "from holon.app import App\n"}, ".", false},
 		{"a TypeScript entry whose imports lead to its app", map[string]string{"src/server.ts": "export { app as default } from \"./tools/index.js\";\n", "src/tools/index.ts": "import \"./greet\";\n", "src/tools/greet.ts": "import { App } from \"holon-sh/app\";\n"}, ".", false},
+		{"a Go package that makes its app beside its entry", map[string]string{"server.go": "package main\n\nfunc main() { serve(app) }\n", "app.go": "package main\n\nvar app = holon.MustNewApp(config)\n"}, ".", false},
+		{"a web server whose agent calls MCP servers", map[string]string{"server.ts": "import { apps } from \"#holon-sh\";\nimport { run } from \"./agent.js\";\nimport type { Order } from \"./server/server.js\";\n// import \"./server/server.js\";\n", "server/server.ts": node, "agent.ts": "export const run = () => query({ options: { mcpServers: { orders: apps.orders } } });\n"}, "server", false},
 		{"a web server that imports a client of other apps", map[string]string{"server.json": "{}", "src/server.py": "from orders import total\n", "orders.py": "from holon.apps import apps\n", "src/orders.py": pythonProvider}, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
