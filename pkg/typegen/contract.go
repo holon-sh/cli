@@ -291,6 +291,17 @@ func eachSchema(v any, visit func(map[string]any)) {
 
 func encoded(value any) string { data, _ := json.Marshal(value); return string(data) }
 
+func normalizedAnnotations(raw json.RawMessage) string {
+	var value any
+	if err := json.Unmarshal(raw, &value); err != nil || value == nil {
+		return "{}"
+	}
+	if obj, ok := value.(map[string]any); ok && len(obj) == 0 {
+		return "{}"
+	}
+	return encoded(value)
+}
+
 func Changes(expected, published *Metadata) []string {
 	switch {
 	case expected.Schema == nil:
@@ -313,6 +324,8 @@ func Changes(expected, published *Metadata) []string {
 				change = " " + kind.input + " changed"
 			case normalized(was.Output) != normalized(lists[i][now].Output):
 				change = " " + kind.output + " changed"
+			case i == toolKind && normalizedAnnotations(was.Annotations) != normalizedAnnotations(lists[i][now].Annotations):
+				change = " annotations changed"
 			default:
 				continue
 			}
