@@ -350,6 +350,111 @@ func main() {
 	})
 }
 
+func TestTypeScriptSignaturesFollowDependencies(t *testing.T) {
+	t.Parallel()
+	app, orders := typeScriptApp(t), t.TempDir()
+	ok(t, os.Remove(filepath.Join(app, "node_modules", "holon-sh")))
+	put(t, app, "package.json", `{"type":"module","imports":{"#holon-sh":"./generated/holon-sh/index.mjs"},"dependencies":{"holon-sh":"^0.0.1","@modelcontextprotocol/server":"^2.6.0"}}`)
+	put(t, app, "server.json", `{"name":"example.com/checkout","version":"1.0.0","description":"Checkout"}`)
+	put(t, app, "server.ts", `import type { Outputs } from "#holon-sh";
+import { newApp } from "holon-sh/app";
+export type Order = Outputs["orders"]["get"];
+export default newApp();
+`)
+	put(t, app, "node_modules/holon-sh/package.json", `{"name":"holon-sh","type":"module","exports":{"./app":"./app.mjs","./signatures":"./signatures.mjs"}}`)
+	put(t, app, "node_modules/holon-sh/signatures.mjs", `import { createRequire } from "node:module";
+import { join } from "node:path";
+export function deriveAll(dir) {
+  const { API } = createRequire(join(dir, "package.json"))("typescript/sync");
+  const api = new API({ cwd: dir }), config = join(dir, "tsconfig.json");
+  try {
+    const { program } = api.createSnapshot({ openProjects: [config] }).getConfiguredProject(config);
+    const { text } = program.getSourceFile(join(dir, "generated/holon-sh/tools/orders/index.d.mts"));
+    const [field] = text.match(/total|cents/);
+    return { version: 1, files: { "server.ts": { ["inspect_" + field]: { description: "Inspect." } } } };
+  } finally {
+    api.close();
+  }
+}
+`)
+	put(t, app, "node_modules/holon-sh/app.mjs", `import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
+export const newApp = () => createMcpHandler(() => {
+  const server = new McpServer({ name: "example.com/checkout", version: "1.0.0" });
+  for (const [name, signature] of Object.entries(globalThis[Symbol.for("holon.signatures")].files["server.ts"])) server.registerTool(name, signature, () => ({ content: [] }));
+  return server;
+});
+`)
+	generate := func(field string) error {
+		committedContract(t, orders, &Metadata{Identity: Identity{"example.com/orders", "1.0.0"}, Schema: &Contract{Tools: []Tool{{
+			Name: "get", Input: json.RawMessage(`{"type":"object"}`), Output: json.RawMessage(`{"type":"object","properties":{"` + field + `":{"type":"number"}}}`),
+		}}}})
+		return Generate(t.Context(), []Consumer{{
+			Name: "checkout", Dir: app, Server: Path{Dir: app}, Targets: []string{TargetTS}, Sources: []Source{{Alias: "orders", Server: Path{Dir: orders}}},
+		}}, Options{})
+	}
+	generated := func() string {
+		return read(t, app, "generated/holon-sh/tools/checkout/index.d.mts") + read(t, app, "generated/holon-sh/tools/orders/index.d.mts")
+	}
+
+	stale := func(field string) error {
+		committedContract(t, app, &Metadata{Identity: Identity{"example.com/checkout", "1.0.0"}, Schema: &Contract{Tools: []Tool{statusTool}}})
+		defer os.Remove(filepath.Join(app, ContractFile))
+		return generate(field)
+	}
+
+	if err := stale("total"); err == nil {
+		t.Fatal("generated with a stale contract")
+	}
+	if _, err := os.Stat(filepath.Join(app, "generated")); !os.IsNotExist(err) {
+		t.Fatalf("failed first generation left clients: %v", err)
+	}
+	ok(t, generate("total"))
+	before := generated()
+	if !strings.Contains(before, "inspect_total") {
+		t.Fatalf("first generation = %s", before)
+	}
+
+	if err := stale("cents"); err == nil || generated() != before {
+		t.Fatalf("generation with a stale contract = %v, clients = %s", err, generated())
+	}
+
+	ok(t, generate("cents"))
+	if after := generated(); !strings.Contains(after, "inspect_cents") {
+		t.Fatalf("generation after the dependency changed = %s", after)
+	}
+
+	outside, clients := t.TempDir(), filepath.Join(app, "generated", "holon-sh")
+	ok(t, os.RemoveAll(clients))
+	ok(t, os.Symlink(outside, clients))
+	if err, written := generate("total"), must(os.ReadDir(outside))(t); err == nil || len(written) > 0 {
+		t.Fatalf("generation through a link = %v, wrote %v", err, written)
+	}
+}
+
+func TestPythonServerFollowsDependencies(t *testing.T) {
+	t.Parallel()
+	app, orders := pythonApp(t), t.TempDir()
+	put(t, app, "server.json", `{"name":"example.com/checkout","version":"1.0.0","description":"Checkout"}`)
+	put(t, app, "server.py", `from mcp.server import MCPServer
+from holon.apps.orders import Outputs
+server = MCPServer("checkout")
+@server.tool()
+def inspect() -> Outputs.get:
+    return {}
+`)
+	for _, field := range []string{"total", "cents"} {
+		committedContract(t, orders, &Metadata{Identity: Identity{"example.com/orders", "1.0.0"}, Schema: &Contract{Tools: []Tool{{
+			Name: "get", Input: json.RawMessage(`{"type":"object"}`), Output: json.RawMessage(`{"type":"object","properties":{"` + field + `":{"type":"number"}}}`),
+		}}}})
+		ok(t, Generate(t.Context(), []Consumer{{
+			Name: "checkout", Dir: app, Server: Path{Dir: app}, Targets: []string{TargetPy}, Sources: []Source{{Alias: "orders", Server: Path{Dir: orders}}},
+		}}, Options{}))
+		if own := read(t, app, "holon/apps/checkout/__init__.py"); !strings.Contains(own, field) {
+			t.Fatalf("generation with %s in the dependency = %s", field, own)
+		}
+	}
+}
+
 func TestCheckWithoutGeneratedClients(t *testing.T) {
 	t.Parallel()
 	t.Run("python", func(t *testing.T) {

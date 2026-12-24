@@ -12,7 +12,9 @@ Object.defineProperty(Error, "prepareStackTrace", { value: undefined, writable: 
 delete globalThis.fetch;
 delete globalThis.WebSocket;
 process.env.TZ = "UTC";
-const [rootArg, entry, extensions, clients, ...methods] = process.argv.slice(2);
+const args = process.argv.slice(2);
+const signatures = args[0] === "--signatures" ? readFileSync(0, "utf8") : undefined;
+const [rootArg, entry, extensions, clients, ...methods] = signatures ? args.slice(1) : args;
 const root = resolve(rootArg);
 if (extensions === "--imports") {
   await new Promise(done => process.stdout.write(JSON.stringify(checkImports(root, entry)), done));
@@ -23,7 +25,7 @@ if (extensions === "--client-imports") {
   await new Promise(done => process.stdout.write(JSON.stringify(checkClientImports(root, files, JSON.parse(clients))), done));
   process.exit(0);
 }
-const sandbox = createSandbox(root, join(dirname(realpathSync(process.argv[1])), "vendor", "node_modules"), JSON.parse(clients));
+const sandbox = createSandbox(root, join(dirname(realpathSync(process.argv[1])), "vendor", "node_modules"), JSON.parse(clients), signatures);
 const cause = (error, fallback) => {
   const captured = sandbox.handlerError(), text = captured !== undefined && sandbox.diagnostic(captured);
   return text ? { error: captured, text } : { error, text: sandbox.diagnostic(error) || fallback };

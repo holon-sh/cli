@@ -908,7 +908,7 @@ func (b *buildSession) close(ctx context.Context) error {
 	return deleteSessionWithTimeout(ctx, b.options.manager, b.session.Name, b.session.UID, time.Minute)
 }
 
-func (b *buildSession) extract(ctx context.Context, language, toolingDir string, args []string, stdout io.Writer) error {
+func (b *buildSession) extract(ctx context.Context, language, toolingDir, clientsDir string, args []string, stdout io.Writer) error {
 	var src *sourceBuild
 	for _, name := range slices.Sorted(maps.Keys(b.sources)) {
 		if s := b.sources[name]; s.app.Path == args[0] {
@@ -927,7 +927,7 @@ func (b *buildSession) extract(ctx context.Context, language, toolingDir string,
 		return err
 	}
 	command := slices.Concat([]string{contractRunners[language].program}, typegen.RunnerCommand(language, path.Join(".holon", "tooling"), "."), []string{"."}, args[1:])
-	reply, err := b.build(ctx, src.app.Name, []string{holon, src.root}, runtimecontract.Plan{Install: runtimecontract.Install{Commands: src.recipe.Deploy.Install}}, runtimecontract.Build{Run: command})
+	reply, err := b.build(ctx, src.app.Name, []string{holon, clientsDir, src.root}, runtimecontract.Plan{Install: runtimecontract.Install{Commands: src.recipe.Deploy.Install}}, runtimecontract.Build{Run: command})
 	if err != nil {
 		return err
 	}
@@ -939,6 +939,13 @@ func (b *buildSession) extract(ctx context.Context, language, toolingDir string,
 		if json.Unmarshal([]byte(reply.Ran.Stdout), &served) == nil {
 			if err := served.CheckNodePackages(src.app.Name); err != nil {
 				return err
+			}
+			for _, s := range b.sources {
+				if s.app.Path == args[0] && served.Signatures != nil {
+					if err := writeHolonFile(s.root, ".holon/signatures.json", served.Signatures); err != nil {
+						return err
+					}
+				}
 			}
 		}
 	}

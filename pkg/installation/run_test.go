@@ -800,6 +800,63 @@ func TestTypesGenerateFromInstallation(t *testing.T) {
 	}
 }
 
+func TestDeployShipsSignatures(t *testing.T) {
+	t.Parallel()
+	const sigBundle = `{"version":1,"files":{"server.ts":{"inspect":{"description":"Inspect order."}}}}`
+	checkoutContract := `{"serverInfo":{"name":"example.com/checkout","version":"1.0.0","description":"Checkout"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"inspect","inputSchema":{"type":"object"}}]}]}},"signatures":` + sigBundle + `}`
+	root := t.TempDir()
+	testfiles.Write(t, root, map[string]string{
+		"holon.yaml":                 "apps:\n  - name: orders\n    path: apps/orders\n  - name: checkout\n    path: apps/checkout\n  - name: checkout-preview\n    path: apps/checkout\n",
+		"apps/orders/package.json":   `{"private":true,"type":"module","dependencies":{"@modelcontextprotocol/server":"^2.6.0"}}`,
+		"apps/orders/server.ts":      `import { McpServer } from "@modelcontextprotocol/server"; export default new McpServer({ name: "example.com/orders", version: "1.0.0" });`,
+		"apps/orders/server.json":    `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`,
+		"apps/checkout/package.json": `{"private":true,"type":"module","dependencies":{"holon-sh":"^0.0.1"}}`,
+		"apps/checkout/server.ts":    `import { App } from "holon-sh/app"; export default new App({});`,
+		"apps/checkout/server.json":  `{"name":"example.com/checkout","version":"1.0.0","description":"Checkout","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"requires":{"orders":{}}}}}}`,
+	})
+	h := newRunHarness(t)
+	h.grantHost = "admin." + h.baseHost
+	builds := serveBuilds(t, h)
+	builds.contractByApp = map[string]*runtimecontract.Ran{
+		"orders":           {Stdout: servedContract},
+		"checkout":         {Stdout: checkoutContract},
+		"checkout-preview": {Stdout: checkoutContract},
+	}
+	var deployed []protocol.App
+	h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
+		if toolName(r) == protocol.ToolUpdateSession {
+			var input protocol.UpdateSessionRequest
+			ok(t, json.NewDecoder(r.Body).Decode(&input))
+			deployed = input.Desired.Apps
+		} else if len(deployed) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		writeJSON(w, protocol.SessionResponse{
+			Name: protocol.ProductionName, UID: "production-uid", Apps: deployed, Generation: 1, Revision: "1",
+			Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}},
+		})
+	}, protocol.ToolGetSession, protocol.ToolUpdateSession)
+	h.start(t)
+	ok(t, executeCommand(t.Context(), []string{"deploy", "--file", filepath.Join(root, "holon.yaml")}, nil, nil, h.run))
+
+	builds.mu.Lock()
+	defer builds.mu.Unlock()
+	frozen := map[string]map[string][]byte{}
+	for _, call := range builds.calls {
+		if call.build.Freeze != nil {
+			frozen[call.app] = call.files
+		} else if call.app != "orders" && (!slices.Contains(call.build.Run, ".holon/tooling/extract.mjs") || !hasClient(call.files, "generated/holon-sh", "lookup")) {
+			t.Fatalf("checkout extraction ran %v without its dependency's client", call.build.Run)
+		}
+	}
+	for _, app := range []string{"checkout", "checkout-preview"} {
+		if got := string(frozen[app][".holon/signatures.json"]); got != sigBundle {
+			t.Fatalf("%s signatures = %q, want %q", app, got, sigBundle)
+		}
+	}
+}
+
 func TestOptionalManifestDeployAndDev(t *testing.T) {
 	setupDeployHarness := func(t *testing.T) (*runHarness, *[]protocol.App) {
 		t.Helper()
