@@ -371,12 +371,13 @@ function collectSpecifiers(file, text, includeTypes = false, staticMode = "impor
       }
     }
   }
+  const isAmbient = node => Boolean(ts.getCombinedModifierFlags(node) & ts.ModifierFlags.Ambient);
   const isVarScope = node => ts.isFunctionLike(node) || ts.isClassStaticBlockDeclaration(node) || ts.isModuleBlock(node);
   const hoistVars = (container, fnConsts, fnLoaders) => {
     const scan = node => {
       if (node !== container && isVarScope(node)) return;
       if (ts.isVariableDeclaration(node) && node.parent && ts.isVariableDeclarationList(node.parent)
-        && !(node.parent.flags & ts.NodeFlags.BlockScoped)) {
+        && !(node.parent.flags & ts.NodeFlags.BlockScoped) && !isAmbient(node)) {
         bindNames(node.name, n => { fnConsts[n] = undefined; fnLoaders[n] = false; });
       }
       ts.forEachChild(node, scan);
@@ -386,7 +387,7 @@ function collectSpecifiers(file, text, includeTypes = false, staticMode = "impor
   const typeOnlyBindings = bindings => bindings && "elements" in bindings && bindings.elements.length > 0 && bindings.elements.every(e => e.isTypeOnly);
   const visit = (node, consts, loaders) => {
     if (ts.isFunctionLike(node)) {
-      if (ts.isFunctionDeclaration(node) && node.name) {
+      if (ts.isFunctionDeclaration(node) && node.name && node.body && !isAmbient(node)) {
         consts[node.name.text] = undefined;
         loaders[node.name.text] = false;
       }
@@ -423,7 +424,7 @@ function collectSpecifiers(file, text, includeTypes = false, staticMode = "impor
       loaders[node.name.text] = false;
     }
     if (ts.isCatchClause(node) && node.variableDeclaration) bindNames(node.variableDeclaration.name, n => { consts[n] = undefined; loaders[n] = false; });
-    if (ts.isVariableDeclaration(node) && node.parent && ts.isVariableDeclarationList(node.parent)) {
+    if (ts.isVariableDeclaration(node) && node.parent && ts.isVariableDeclarationList(node.parent) && !isAmbient(node)) {
       const flags = node.parent.flags;
       const isConst = Boolean(flags & ts.NodeFlags.Const);
       if (flags & ts.NodeFlags.BlockScoped) {
@@ -435,7 +436,7 @@ function collectSpecifiers(file, text, includeTypes = false, staticMode = "impor
       if (ts.isIdentifier(node.name) && isConst && isSelfLoader(node.initializer)) {
         loaders[node.name.text] = "createRequire";
       }
-    } else if (ts.isClassDeclaration(node) && node.name) {
+    } else if (ts.isClassDeclaration(node) && node.name && !isAmbient(node)) {
       consts[node.name.text] = undefined;
       loaders[node.name.text] = false;
     }
