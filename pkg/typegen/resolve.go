@@ -696,6 +696,13 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 		return err
 	}
 	var languages []string
+	var tempDir string
+	defer func() {
+		if tempDir != "" {
+			_ = os.RemoveAll(tempDir)
+		}
+	}()
+	staged := map[string]bool{}
 	for _, target := range c.Targets {
 		language := string(slots[target].language)
 		if _, ok := typeLanguages[language]; !ok {
@@ -711,16 +718,27 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 				return fmt.Errorf("%s has no generated clients; run holon types generate", slotDirectory(dir, target))
 			}
 			fresh := preparedConsumer{Consumer: c}
-			fresh.ServerUnread = c.Server.Dir != "" && appName.MatchString(cmp.Or(c.Alias, c.Name))
-			empty, err := fresh.clients(target, &Metadata{Identity: Identity{Name: c.Name, Version: unversioned}}, nil)
+			fresh.ServerUnread = false
+			if c.Server.Dir != "" && appName.MatchString(cmp.Or(c.Alias, c.Name)) {
+				fresh.server = &preparedSource{}
+			}
+			meta, err := checkMetadata(c)
 			if err != nil {
 				return fmt.Errorf("%s: %w", c.Name, err)
 			}
-			restore, err := stageSlot(dir, target, empty)
+			empty, err := fresh.clients(target, meta, nil)
 			if err != nil {
+				return fmt.Errorf("%s: %w", c.Name, err)
+			}
+			if tempDir == "" {
+				if tempDir, err = os.MkdirTemp("", "holon-check-"); err != nil {
+					return err
+				}
+			}
+			if err := writeSlot(tempDir, target, empty); err != nil {
 				return err
 			}
-			defer restore()
+			staged[language] = true
 		}
 		languages = append(languages, language)
 	}
@@ -748,12 +766,43 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 		if language == "typescript" {
 			extra = HookFiles(dir, language)
 		}
-		if err := commandenv.RunStreaming(ctx, dir, program, CheckArgs(CheckSpec{Language: language, Extra: extra, HasConfig: hasConfig, DevNull: os.DevNull}), append(commandenv.Environ(o.Env), "PYTHONDONTWRITEBYTECODE=1"), o.Stdout, o.Stderr); err != nil {
+		env := append(commandenv.Environ(o.Env), "PYTHONDONTWRITEBYTECODE=1")
+		if staged[language] {
+			switch language {
+			case "python":
+				mypyPath := tempDir
+				if existing := commandenv.Value(env, "MYPYPATH"); existing != "" {
+					mypyPath += string(os.PathListSeparator) + existing
+				}
+				env = append(env, "MYPYPATH="+mypyPath)
+			case "typescript":
+				env = append(env, "HOLON_CHECK_CLIENTS="+tempDir)
+			}
+		}
+		if err := commandenv.RunStreaming(ctx, dir, program, CheckArgs(CheckSpec{Language: language, Extra: extra, HasConfig: hasConfig, DevNull: os.DevNull}), env, o.Stdout, o.Stderr); err != nil {
 			return fmt.Errorf("%s does not type-check against its typed contracts: %w", filepath.Base(dir), err)
 		}
 	}
 	fmt.Fprintf(o.Stdout, "%s: typed contracts check passed.\n", filepath.Base(dir))
 	return nil
+}
+
+func checkMetadata(c Consumer) (*Metadata, error) {
+	meta := &Metadata{Identity: Identity{Name: c.Name, Version: unversioned}}
+	if c.Server.Served == nil {
+		return meta, nil
+	}
+	contract, err := listCatalog(c.Server.Served.Capabilities, c.Server.Served.pages)
+	if err != nil {
+		return nil, err
+	}
+	meta.Schema = contract
+	if d, err := Descriptor(c.Server.Dir); err == nil && d != nil {
+		meta.Identity = Identity{Name: d.Name, Version: d.Version}
+	} else if d, err := parseDescriptor(c.Server.Served.ServerInfo); err == nil && d != nil {
+		meta.Identity = Identity{Name: d.Name, Version: d.Version}
+	}
+	return meta, nil
 }
 
 func pythonEnvironment(dir string) string {
@@ -850,25 +899,25 @@ func (s *Served) Check(descriptor *mcpregistry.Descriptor, rules map[string]prot
 	return findings, nil
 }
 
-func Findings(ctx context.Context, server Path, options Options) ([]Finding, error) {
+func Findings(ctx context.Context, server Path, options Options) ([]Finding, *Served, error) {
 	origin, entry, err := serverEntry(server.Dir)
 	source := &preparedSource{origin: origin, entry: entry}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	descriptor, err := Descriptor(origin)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	toolingDir, remove := unpackedTooling()
 	defer remove()
 	served, err := runServer(ctx, toolingDir, source, options.defaults())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	findings, err := served.Check(descriptor, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if descriptor != nil && descriptor.Binding {
 		contract, err := listCatalog(&mcp.ServerCapabilities{Tools: cmp.Or(served.Capabilities, &mcp.ServerCapabilities{}).Tools}, served.pages)
@@ -876,15 +925,15 @@ func Findings(ctx context.Context, server Path, options Options) ([]Finding, err
 			err = ValidateBinding(contract)
 		}
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	if source.language() == "typescript" {
 		if err := served.CheckNodePackages(origin); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return findings, nil
+	return findings, served, nil
 }
 
 func (s *Served) CheckNodePackages(label string) error {

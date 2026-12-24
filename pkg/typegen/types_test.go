@@ -559,11 +559,16 @@ func TestCheckWithoutGeneratedClients(t *testing.T) {
 			put(t, app, tc.config, tc.settings)
 			put(t, app, "server.json", plain)
 			put(t, app, tc.file, tc.unrelated)
+			ok(t, os.Chmod(app, 0o555))
+			t.Cleanup(func() { _ = os.Chmod(app, 0o755) })
 			accepts(t, app)
+			ok(t, os.Chmod(app, 0o755))
 			put(t, app, tc.file, tc.imports+tc.undeclared+"\n")
+			ok(t, os.Chmod(app, 0o555))
 			if output, err := check(t, app); err == nil || !strings.Contains(output, tc.missing) {
 				t.Errorf("undeclared app = %v, want %q\n%s", err, tc.missing, output)
 			}
+			ok(t, os.Chmod(app, 0o755))
 			if _, err := os.Stat(filepath.Join(app, tc.directory)); !errors.Is(err, os.ErrNotExist) {
 				t.Errorf("clients left behind: %v", err)
 			}
@@ -574,4 +579,52 @@ func TestCheckWithoutGeneratedClients(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("python own tools checked without _Unlisted wildcard", func(t *testing.T) {
+		t.Parallel()
+		app := pythonApp(t)
+		put(t, app, "server.json", `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`)
+		put(t, app, "server.py", `from mcp.server import MCPServer
+from holon.apps import apps
+
+server = MCPServer("example.com/orders")
+
+@server.tool()
+def get_item(id: str) -> str:
+    _ = apps.orders.prepare(apps.orders.Tools.NO_SUCH_TOOL, bogus_arg=999)
+    return id
+`)
+		c := must(AppConsumer("orders", app))(t)
+		var out bytes.Buffer
+		if err := Check(t.Context(), *c, Options{Stdout: &out, Stderr: &out}); err == nil || !strings.Contains(out.String(), "NO_SUCH_TOOL") {
+			t.Fatalf("types check accepted nonexistent own tool: err=%v\n%s", err, out.String())
+		}
+		_, served, err := Findings(t.Context(), c.Server, Options{})
+		ok(t, err)
+		c.Server.Served = served
+		out.Reset()
+		if err := Check(t.Context(), *c, Options{Stdout: &out, Stderr: &out}); err == nil || !strings.Contains(out.String(), "NO_SUCH_TOOL") {
+			t.Fatalf("check with extracted server accepted nonexistent own tool: err=%v\n%s", err, out.String())
+		}
+
+		put(t, app, "server.py", `from mcp.server import MCPServer
+from holon.apps import apps
+
+server = MCPServer("example.com/orders")
+
+@server.tool()
+def get_item(id: str) -> str:
+    _ = apps.orders.prepare(apps.orders.Tools.get_item, id=id)
+    return id
+`)
+		ok(t, os.Chmod(app, 0o555))
+		t.Cleanup(func() { _ = os.Chmod(app, 0o755) })
+		_, served, err = Findings(t.Context(), c.Server, Options{})
+		ok(t, err)
+		c.Server.Served = served
+		out.Reset()
+		if err := Check(t.Context(), *c, Options{Stdout: &out, Stderr: &out}); err != nil {
+			t.Fatalf("check with extracted server rejected valid own tool: %v\n%s", err, out.String())
+		}
+	})
 }

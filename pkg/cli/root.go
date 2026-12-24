@@ -400,14 +400,14 @@ func appConsumer(name, dir string, paths map[string]typegen.Path, resolve, allow
 	return c, desc, nil
 }
 
-func checkTypes(cmd *cobra.Command, c typegen.Consumer) error {
+func checkTypes(cmd *cobra.Command, c *typegen.Consumer) error {
 	if len(c.Targets) == 0 {
 		return nil
 	}
-	return typegen.Check(cmd.Context(), c, typegen.Options{Stdout: cmd.OutOrStdout(), Stderr: cmd.ErrOrStderr()})
+	return typegen.Check(cmd.Context(), *c, typegen.Options{Stdout: cmd.OutOrStdout(), Stderr: cmd.ErrOrStderr()})
 }
 
-func checkTools(cmd *cobra.Command, c typegen.Consumer) error {
+func checkTools(cmd *cobra.Command, c *typegen.Consumer) error {
 	if c.Server.Dir == "" {
 		for _, root := range descriptorRoots(c.Dir) {
 			if d, err := typegen.Descriptor(root); err != nil {
@@ -421,17 +421,18 @@ func checkTools(cmd *cobra.Command, c typegen.Consumer) error {
 		}
 		return nil
 	}
-	findings, err := typegen.Findings(cmd.Context(), c.Server, typegen.Options{Stderr: cmd.ErrOrStderr()})
+	findings, served, err := typegen.Findings(cmd.Context(), c.Server, typegen.Options{Stderr: cmd.ErrOrStderr()})
 	if err != nil {
 		return fmt.Errorf("%s: %w", c.Name, err)
 	}
+	c.Server.Served = served
 	for _, finding := range findings {
 		fmt.Fprintf(cmd.OutOrStdout(), "%s: %s\n", c.Name, finding.Message)
 	}
 	return nil
 }
 
-func newCheck(short, long, example string, requireRuntime bool, checks ...func(*cobra.Command, typegen.Consumer) error) *cobra.Command {
+func newCheck(short, long, example string, requireRuntime bool, checks ...func(*cobra.Command, *typegen.Consumer) error) *cobra.Command {
 	var manifestFile string
 	cmd := &cobra.Command{
 		Use: "check [DIR]", Short: short, Long: long + "\n\nIn a project, checks each app that holon dev finds.",
@@ -441,9 +442,9 @@ func newCheck(short, long, example string, requireRuntime bool, checks ...func(*
 			if err != nil {
 				return err
 			}
-			for _, c := range consumers {
+			for i := range consumers {
 				for _, check := range checks {
-					if err := check(cmd, c); err != nil {
+					if err := check(cmd, &consumers[i]); err != nil {
 						return err
 					}
 				}
