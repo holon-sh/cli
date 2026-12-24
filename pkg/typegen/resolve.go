@@ -725,7 +725,8 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 		languages = append(languages, language)
 	}
 	if len(languages) == 0 {
-		return fmt.Errorf("%s: Go clients are generated; run go test ./... to check the project", dir)
+		fmt.Fprintf(o.Stdout, "%s: run go vet ./... to type-check the Go code.\n", filepath.Base(dir))
+		return nil
 	}
 	hasConfig := findUp(dir, "tsconfig.json") != ""
 	slices.Sort(languages)

@@ -104,7 +104,8 @@ export function createSandbox(root, vendor, clients, signatures) {
   function source(file, url, kind) {
     const text = clientSource(file) ?? readFileSync(file, "utf8");
     if (!/\.[mc]?tsx?$/.test(file)) return text;
-    const { outputText, sourceMapText } = ts.transpileModule(text, { fileName: file, compilerOptions: { module: kind, target: ts.ScriptTarget.ES2022, sourceMap: true, jsx: ts.JsxEmit.ReactJSX, verbatimModuleSyntax: kind === ts.ModuleKind.ESNext, experimentalDecorators: true, esModuleInterop: true } });
+    const { outputText, sourceMapText, diagnostics } = ts.transpileModule(text, { fileName: file, reportDiagnostics: true, compilerOptions: { module: kind, target: ts.ScriptTarget.ES2022, sourceMap: true, jsx: ts.JsxEmit.ReactJSX, verbatimModuleSyntax: kind === ts.ModuleKind.ESNext, experimentalDecorators: true, esModuleInterop: true } });
+    if (diagnostics.length) throw new SyntaxError(ts.formatDiagnostics(diagnostics, { getCurrentDirectory: () => root, getCanonicalFileName: name => name, getNewLine: () => "\n" }));
     maps.set(url, new module.SourceMap(JSON.parse(sourceMapText)));
     return outputText.replace(/\/\/# sourceMappingURL=.*\s*$/, "");
   }

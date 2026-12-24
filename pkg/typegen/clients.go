@@ -445,7 +445,7 @@ const requires = {
 {{else if .Own}}export const connect = options => open({ identity, own: {{literal .Own}}, contract: requires[{{literal .Own}}], endpoint: {{literal .Endpoint}} }, options);
 {{end}}export const createApps = (bindings, options) => bindApps(identity, requires, bindings, options);
 `, encoded)
-	typeScriptTypes = parseTemplate(`import type { {{if not .Page}}OwnClient, ToolCall, {{else if .Own}}Connect, {{end}}CreateOptions, EndpointBinding, ToolClient } from "{{.Runtime}}";
+	typeScriptTypes = parseTemplate(`import type { {{if not .Page}}HolonClient, OwnClient, ToolCall, {{else if .Own}}Connect, {{end}}CreateOptions, EndpointBinding, ToolClient } from "{{.Runtime}}";
 {{range $app := .Apps}}{{range .Kinds}}import type * as {{.}}{{$app.Index}} from "./{{.}}/{{$app.Alias}}/index.mjs";
 {{end}}{{end}}export { ToolCallError } from "{{.Runtime}}";
 export type { CreateOptions, EndpointBinding{{if not .Page}}, ToolCall{{end}} };
@@ -458,7 +458,7 @@ export type Outputs = { {{range .Apps}}{{literal .Alias}}: {{.Type "tools" "Outp
 export type InputTypes = { {{range .Apps}}{{literal .Alias}}: {{.Type "tools" "InputTypes"}}; {{end}}};
 export type OutputTypes = { {{range .Apps}}{{literal .Alias}}: {{.Type "tools" "OutputTypes"}}; {{end}}};
 export type Resources = { {{range .Apps}}{{literal .Alias}}: {{.Type "resources" "Outputs"}}; {{end}}};
-{{if not .Page}}export declare const apps: Apps;
+{{if not .Page}}export declare const apps: { [A in keyof Apps]: Apps[A] extends ToolClient<infer I, infer O, infer R, infer E, infer D> ? HolonClient<I, O, R, E, D> : Apps[A] };
 {{else if .Own}}export declare const connect: Connect<Apps[{{literal .Own}}]>;
 {{end}}export declare function createApps<K extends {{if or .Page (not .Own)}}keyof Apps{{else}}Exclude<keyof Apps, {{literal .Own}}>{{end}}>(bindings: { [A in K]: EndpointBinding }, options?: CreateOptions): Pick<Apps, K>;
 `, encoded)
