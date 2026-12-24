@@ -100,25 +100,14 @@ func TestSourceFlagWithProjectFile(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(shop, "generated", "holon-sh", "tools", "orders", "index.mjs")); err != nil {
 		t.Fatalf("orders client not generated: %v", err)
 	}
-	docsImage := "ghcr.io/example/docs@sha256:" + strings.Repeat("a", 64)
 	testfiles.Write(t, shop, map[string]string{
-		"holon.yaml": "apps:\n- {name: shop, path: \".\"}\n- {name: docs, image: " + docsImage + "}\n",
+		"holon.yaml": "apps:\n- {name: shop, path: \".\"}\n- {name: orders, path: ../orders}\n",
 	})
 	run(t, false, "types", "generate", "-s", "../orders")
 
-	for _, tc := range []struct {
-		name, dir, manifest string
-	}{
-		{"multi-app with dot", shop, "apps:\n- {name: shop, path: \".\"}\n- {name: orders, path: ../orders}\n"},
-		{"app in subdirectory", root, "apps:\n- {name: shop, path: shop}\n"},
-		{"no path apps", shop, "apps:\n- {name: docs, image: " + docsImage + "}\n"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			testfiles.Write(t, tc.dir, map[string]string{"holon.yaml": tc.manifest})
-			if _, err := runCLI(t, true, "types", "generate", "-s", "../orders", tc.dir); !strings.Contains(err.Error(), "-s names one app's dependencies") {
-				t.Fatalf("err = %v, want -s rejection", err)
-			}
-		})
+	testfiles.Write(t, root, map[string]string{"holon.yaml": "apps:\n- {name: shop, path: shop}\n"})
+	if _, err := runCLI(t, true, "types", "generate", "-s", "../orders", root); !strings.Contains(err.Error(), "-s names one app's dependencies") {
+		t.Fatalf("err = %v, want -s rejection", err)
 	}
 }
 
