@@ -303,15 +303,20 @@ func TestGoClients(t *testing.T) {
 	for _, name := range []string{"go.mod", "go.sum"} {
 		put(t, app, name, strings.Replace(read(t, "../..", name), "module github.com/holon-sh/cli\n", "module example.com/shop\n", 1))
 	}
-	put(t, app, "server.json", `{"name":"example.com/shop","version":"1.2.0","description":"Shop"}`)
-	put(t, app, "server.go", "package main\n\nconst protocol = \"mcp\"\n")
-	put(t, app, "main.go", `package main
+	put(t, app, "server/server.json", `{"name":"example.com/shop","version":"1.2.0","description":"Shop"}`)
+	put(t, app, "server/server.go", `package main
 import (
-	"context"; "encoding/json"; "fmt"
+	"context"; "encoding/json"; "fmt"; "log"; "os"
 	holon "github.com/holon-sh/sdk-go"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"example.com/shop/holon/orders"; "example.com/shop/holon/petshop"
 )
 func main() {
+	if len(os.Args) == 1 {
+		server := mcp.NewServer(&mcp.Implementation{Name: "example.com/shop", Version: "1.2.0"}, nil)
+		mcp.AddTool(server, &mcp.Tool{Name: "sell" + os.Getenv("SECRET")}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) { return nil, nil, nil })
+		log.Fatal(holon.Serve(context.Background(), server))
+	}
 	dep := &holon.Dependency{Name: "orders", Tools: orders.Tools}
 	order, err := orders.Client{Caller: dep}.GetOrder(context.Background(), orders.GetOrderInput{Id: "1"})
 	call, _ := json.Marshal(dep.Prepare(orders.Client.GetOrder, orders.GetOrderInput{Id: "1"}))
@@ -321,12 +326,24 @@ func main() {
 	for range 2 {
 		generateShop(t, app, "shop", "", orders)
 	}
-	runs(t, app, orders, `true <nil> {"app":"orders","name":"get_order","arguments":{"id":"1"}} 1`, "go", "run", ".")
+	runs(t, app, orders, `true <nil> {"app":"orders","name":"get_order","arguments":{"id":"1"}} 1`, "go", "run", "./server", "call")
+	server := Path{Dir: filepath.Join(app, "server")}
+	doc := must(ResolveDocument(t.Context(), Source{Server: server}, Options{Env: []string{"SECRET=1"}}))(t)
+	if len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "sell" {
+		t.Fatalf("contract = %+v, want the tool sell", doc.Schema)
+	}
+	committedContract(t, server.Dir, &Metadata{Identity: doc.Identity, Schema: &Contract{Tools: []Tool{statusTool}}})
+	if _, err := Prepare(t.Context(), []Consumer{{Name: "shop", Dir: app, Server: server}}, Options{}); err == nil {
+		t.Fatal("Prepare accepted a stale committed contract")
+	}
+	put(t, app, "server/server.go", "package main\nfunc main() { panic(\"no database\") }\n")
+	if _, err := ResolveDocument(t.Context(), Source{Server: server}, Options{}); err == nil || !strings.Contains(err.Error(), "no database") {
+		t.Fatalf("a server that does not start = %v, want its output", err)
+	}
 	t.Run("page without server contract", func(t *testing.T) {
 		ui := typeScriptApp(t)
 		put(t, ui, "package.json", `{"type":"module","dependencies":{"holon-ui":"^0.0.1"}}`)
 		put(t, ui, "server.json", `{"name":"example.com/shop","version":"1.2.0","description":"Shop"}`)
-		put(t, ui, "server.go", "package main\n\nconst protocol = \"mcp\"\n")
 		generateShop(t, ui, "shop", "", orders)
 		runs(t, ui, orders, "false true", "node", "--input-type=module", "-e", `import * as ui from "#holon-ui"; console.log("connect" in ui, "createApps" in ui);`)
 		rejectsEachLine(t, ui, "wrong.ts", "", `import { connect } from "#holon-ui"; export const c = connect;`)

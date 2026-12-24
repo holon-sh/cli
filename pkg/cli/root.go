@@ -646,7 +646,7 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 		}
 		fmt.Fprintf(stderr, "%s: added to %s\n", app, scaffold.Relative(manifestPath))
 	}
-	steps, err := func() ([][]string, error) {
+	err = func() error {
 		var commands [][]string
 		switch language {
 		case typegen.TargetGo:
@@ -657,26 +657,24 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 				append([]string{"uv", "add", "--frozen", "--dev"}, dev...), []string{"uv", "lock"})
 		}
 		if err := commandenv.RunEach(cmd.Context(), dir, app, commands, nil, stderr); err != nil {
-			return nil, err
+			return err
 		}
 		options := typegen.Options{Stdout: io.Discard, Stderr: stderr}
 		steps, err := typegen.Install(cmd.Context(), dir, options)
+		if err == nil && language == typegen.TargetGo {
+			err = commandenv.RunEach(cmd.Context(), dir, app, append(steps, []string{"go", "mod", "tidy"}), nil, stderr)
+		}
 		var c typegen.Consumer
 		if err == nil {
 			c, err = consumer(app, dir, nil, nil, true, true, false)
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
-		return steps, typegen.Generate(cmd.Context(), []typegen.Consumer{c}, options)
+		return typegen.Generate(cmd.Context(), []typegen.Consumer{c}, options)
 	}()
 	if err != nil {
 		return fmt.Errorf("%w\nthe app is written; run holon types generate in %s once that is fixed", err, dirArg)
-	}
-	if language == typegen.TargetGo {
-		if err := commandenv.RunEach(cmd.Context(), dir, app, append(steps, []string{"go", "mod", "tidy"}), nil, stderr); err != nil {
-			return err
-		}
 	}
 	for _, note := range notes {
 		fmt.Fprintf(stderr, "%s: %s\n", app, note)
