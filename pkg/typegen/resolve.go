@@ -882,6 +882,8 @@ func (l ListedTools) Decode(page []json.RawMessage) ([]*mcp.Tool, error) {
 
 func (l ListedTools) check(page []json.RawMessage) ([]*mcp.Tool, []Finding, error) {
 	decoded, refused := make([]*mcp.Tool, 0, len(page)), error(nil)
+	textOrVoid := map[string]bool{}
+	var summaries []Finding
 	for _, raw := range page {
 		var tool struct {
 			mcp.Tool
@@ -901,12 +903,23 @@ func (l ListedTools) check(page []json.RawMessage) ([]*mcp.Tool, []Finding, erro
 		if tool.OutputSchema != nil {
 			tool.Tool.OutputSchema = tool.OutputSchema
 		}
+		fn, _ := tool.Tool.Meta["sh.holon/fn"].(map[string]any)
+		textOrVoid[tool.Name] = fn["output"] == "text" || fn["output"] == "void"
+		effect, confirmed := fn["effect"], fn["confirm"] == true
+		if effect == "destructive" || effect == "write" && confirmed {
+			state := "[confirm: false]"
+			if confirmed {
+				state = "[confirmed]"
+			}
+			summaries = append(summaries, Finding{Tool: tool.Name, Message: fmt.Sprintf("%s: %s %s", tool.Name, effect, state)})
+		}
 	}
 	findings, err := flong.Check(page[:len(decoded)])
 	if err := cmp.Or(err, refused); err != nil {
 		return nil, nil, err
 	}
-	return decoded, findings, nil
+	findings = slices.DeleteFunc(findings, func(f Finding) bool { return f.Rule == "output-schema" && textOrVoid[f.Tool] })
+	return decoded, append(findings, summaries...), nil
 }
 
 func (s *Served) Check(descriptor *mcpregistry.Descriptor, rules map[string]protocol.AccessRule) ([]Finding, error) {

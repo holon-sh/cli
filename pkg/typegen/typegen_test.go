@@ -320,6 +320,37 @@ func TestCheck(t *testing.T) {
 	}
 }
 
+func TestCheckReadsFunctionMetadata(t *testing.T) {
+	const object = `"outputSchema":{"type":"object","properties":{"id":{"type":"string"}}}`
+	for _, tc := range []struct{ name, fields, want string }{
+		{"text output", `"_meta":{"sh.holon/fn":{"effect":"read","output":"text"}}`, ""},
+		{"no output", `"_meta":{"sh.holon/fn":{"effect":"write","output":"void"}}`, ""},
+		{"confirmed", `"_meta":{"sh.holon/fn":{"effect":"destructive","output":"object","confirm":true}},` + object, "act: destructive [confirmed]"},
+		{"unconfirmed", `"_meta":{"sh.holon/fn":{"effect":"destructive","output":"object","confirm":false}},` + object, "act: destructive [confirm: false]"},
+		{"confirmed write", `"_meta":{"sh.holon/fn":{"effect":"write","output":"object","confirm":true}},` + object, "act: write [confirmed]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const described = `"inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false}`
+			tools := `[{"name":"plain","description":"List orders.",` + described + `},{"name":"act","description":"Remove an order.",` + described + `,` + tc.fields + `}]`
+			served := &Served{
+				Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
+				Lists:        map[string]ServedList{"tools/list": {Pages: []json.RawMessage{json.RawMessage(`{"tools":` + tools + `}`)}}},
+			}
+			findings, err := served.Check(nil, nil)
+			ok(t, err)
+			var got []string
+			for _, finding := range findings {
+				if finding.Tool == "act" {
+					got = append(got, finding.Message)
+				}
+			}
+			if len(findings) != len(got)+1 || strings.Join(got, "\n") != tc.want {
+				t.Fatalf("findings = %+v, want one for plain and %q", findings, tc.want)
+			}
+		})
+	}
+}
+
 func TestResolveDocumentFindsServerSources(t *testing.T) {
 	need(t, "python")
 	root := t.TempDir()

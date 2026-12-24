@@ -33,6 +33,8 @@ type GenerateRequest struct {
 }
 
 type Finding struct {
+	Rule    string `json:"rule,omitempty"`
+	Tool    string `json:"tool,omitempty"`
 	Message string `json:"message"`
 }
 
