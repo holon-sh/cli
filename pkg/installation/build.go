@@ -67,17 +67,18 @@ var (
 )
 
 type manifestSpec struct {
-	Origin       string
-	Apps         []manifestApp
-	discovered   []manifestApp
-	file         string
-	baseDir      string
-	discoverDir  string
-	startDir     string
-	defaultApp   string
-	explicitFile bool
-	implicitApps bool
-	sources      []manifestApp
+	Origin            string
+	Apps              []manifestApp
+	discovered        []manifestApp
+	file              string
+	baseDir           string
+	discoverDir       string
+	startDir          string
+	watchManifestDirs []string
+	defaultApp        string
+	explicitFile      bool
+	implicitApps      bool
+	sources           []manifestApp
 }
 
 type resolvedApp struct {

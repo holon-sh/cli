@@ -29,6 +29,7 @@ import (
 	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/registry/remote"
 
+	"github.com/holon-sh/cli/internal/commandenv"
 	"github.com/holon-sh/cli/pkg/recipe"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
@@ -90,7 +91,18 @@ func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), out
 		metadata[canonicalFile(manifest.file)] = true
 	}
 	if !manifest.explicitFile {
-		for _, dir := range []string{manifest.baseDir, manifest.startDir} {
+		dirs := slices.Concat([]string{manifest.baseDir, manifest.startDir}, manifest.watchManifestDirs)
+		if manifest.startDir != "" {
+			if checkout := typegen.CheckoutRoot(manifest.startDir); checkout != "" {
+				for cur := filepath.Dir(manifest.startDir); cur != ""; cur = filepath.Dir(cur) {
+					dirs = append(dirs, cur)
+					if cur == checkout || cur == filepath.Dir(cur) {
+						break
+					}
+				}
+			}
+		}
+		for _, dir := range dirs {
 			if dir == "" {
 				continue
 			}
@@ -327,6 +339,7 @@ func (w *devWatcher) Close() error { err := w.watcher.Close(); <-w.done; return 
 
 type devLoop struct {
 	buildOptions
+	auth               ClientConfig
 	apps               []string
 	watch              func() (fileWatcher, error)
 	manifest           manifestSpec
@@ -540,6 +553,45 @@ func (d *devLoop) syncSessionRecord() {
 	}
 }
 
+func (d *devLoop) checkOrigin(manifest manifestSpec) error {
+	if d.auth.Origin != "" || commandenv.Value(d.auth.Env, "HOLON_ORIGIN") != "" || d.auth.noManifest {
+		return nil
+	}
+	auth := d.auth
+	if manifest.file != "" {
+		auth.file = manifest.file
+	} else {
+		auth.noManifest = true
+	}
+	dir, err := clientConfigDir(auth.ConfigDir)
+	if err != nil {
+		return err
+	}
+	origin, err := resolveOrigin(auth, dir, auth.Env)
+	if err != nil {
+		return err
+	}
+	if origin != d.manager.baseURL {
+		return fmt.Errorf("installation changed from %s to %s; restart holon dev", d.manager.baseURL, origin)
+	}
+	return nil
+}
+
+func appendUniqueDir(dirs []string, dir string) []string {
+	if dir == "" {
+		return dirs
+	}
+	if canon, err := canonicalDir(dir); err == nil {
+		dir = canon
+	} else {
+		dir = filepath.Clean(dir)
+	}
+	if slices.Contains(dirs, dir) {
+		return dirs
+	}
+	return append(dirs, dir)
+}
+
 func (d *devLoop) apply(ctx context.Context) (bool, bool, error) {
 	var manifest manifestSpec
 	var err error
@@ -551,9 +603,18 @@ func (d *devLoop) apply(ctx context.Context) (bool, bool, error) {
 	if err != nil {
 		return false, false, err
 	}
+	if err := d.checkOrigin(manifest); err != nil {
+		return false, false, err
+	}
 	manifest.explicitFile = d.manifest.explicitFile
 	manifest.implicitApps = d.manifest.implicitApps
 	manifest.sources = d.manifest.sources
+	watchDirs := slices.Clone(d.manifest.watchManifestDirs)
+	if !manifest.explicitFile {
+		watchDirs = appendUniqueDir(watchDirs, d.manifest.baseDir)
+		watchDirs = appendUniqueDir(watchDirs, manifest.baseDir)
+	}
+	manifest.watchManifestDirs = watchDirs
 	apps := d.apps
 	if manifest.implicitApps {
 		if manifest.defaultApp != "" {
