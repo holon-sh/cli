@@ -272,12 +272,9 @@ func EnclosingProject(dir string) EnclosingWorkspace {
 	return enclosingProject(resolved)
 }
 
-func hasGitBoundary(dir, parent string) bool {
-	if _, err := os.Lstat(filepath.Join(dir, ".git")); !errors.Is(err, os.ErrNotExist) {
-		return false
-	}
-	_, err := os.Lstat(filepath.Join(parent, ".git"))
-	return err == nil
+func sameCheckout(dir, parent string) bool {
+	root := typegen.CheckoutRoot(dir)
+	return root != "" && root == typegen.CheckoutRoot(parent)
 }
 
 func enclosingProject(dir string) EnclosingWorkspace {
@@ -335,7 +332,7 @@ func enclosingProject(dir string) EnclosingWorkspace {
 		}
 	}
 	parent := filepath.Dir(dir)
-	if parent != dir && ProjectFile(parent) == "" && hasGitBoundary(dir, parent) {
+	if parent != dir && ProjectFile(parent) == "" && sameCheckout(dir, parent) {
 		if _, err := os.Lstat(filepath.Join(parent, "server.json")); errors.Is(err, os.ErrNotExist) {
 			if apps, err := manifest.DiscoverApps(parent); err == nil && len(apps) >= 1 {
 				if idx := slices.IndexFunc(apps, func(app manifest.App) bool {

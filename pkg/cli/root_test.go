@@ -826,6 +826,32 @@ func TestOptionalManifestDiscovery(t *testing.T) {
 		run(t, false, "check")
 	})
 
+	t.Run("nested workspace directory inside git repo resolves sibling dependencies", func(t *testing.T) {
+		repo, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		testfiles.Write(t, repo, map[string]string{
+			".git/HEAD":              "ref: refs/heads/main\n",
+			"apps/web/server.json":   alphaDesc,
+			"apps/web/server.py":     pythonServer,
+			"apps/web/.gitignore":    "node_modules\n",
+			"apps/web/package.json":  `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
+			"apps/web/tsconfig.json": tsconfig,
+			"apps/beta/server.json":  betaDesc,
+			"apps/beta/server.py":    pythonServer,
+		})
+		if err := os.Symlink(nodeModules, filepath.Join(repo, "apps", "web", "node_modules")); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(filepath.Join(repo, "apps", "web"))
+		run(t, false, "types", "generate")
+		if _, err := os.Stat(filepath.Join(repo, "apps", "web", "generated", "holon-sh", "tools", "beta", "index.mjs")); err != nil {
+			t.Fatalf("nested workspace child generate missing sibling beta client: %v", err)
+		}
+		run(t, false, "check")
+	})
+
 	t.Run("corrupt parent holon.yaml surfaces error instead of falling back", func(t *testing.T) {
 		parent, err := filepath.EvalSymlinks(t.TempDir())
 		if err != nil {

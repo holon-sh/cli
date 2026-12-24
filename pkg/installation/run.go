@@ -85,29 +85,29 @@ func canonicalFile(file string) string {
 }
 
 func resolveManifestFile(arg string) (manifestSpec, error) {
+	return resolveManifestFileIn(arg, ".")
+}
+
+func resolveManifestFileIn(arg, workDir string) (manifestSpec, error) {
 	explicitFile := arg != ""
-	defaultApp, defaultAppDir := "", ""
+	startDir, defaultApp := "", ""
 	if arg == "" {
-		if arg = cli.ProjectFile("."); arg == "" {
-			ws := cli.EnclosingProject(".")
+		var err error
+		if startDir, err = canonicalDir(workDir); err != nil {
+			return manifestSpec{}, fmt.Errorf("resolve working directory: %w", err)
+		}
+		if arg = cli.ProjectFile(startDir); arg == "" {
+			ws := cli.EnclosingProject(startDir)
 			if ws.Err != nil {
 				return manifestSpec{}, ws.Err
 			}
 			if ws.App != "" {
-				cwd, err := canonicalDir(".")
-				if err != nil {
-					return manifestSpec{}, fmt.Errorf("resolve working directory: %w", err)
-				}
 				if ws.File == "" {
-					return manifestSpec{baseDir: ws.Dir, discoverDir: ws.Dir, defaultApp: ws.App, defaultAppDir: cwd}, nil
+					return manifestSpec{baseDir: ws.Dir, discoverDir: ws.Dir, startDir: startDir, defaultApp: ws.App}, nil
 				}
-				arg, defaultApp, defaultAppDir = ws.File, ws.App, cwd
+				arg, defaultApp = ws.File, ws.App
 			} else {
-				baseDir, err := canonicalDir(".")
-				if err != nil {
-					return manifestSpec{}, fmt.Errorf("resolve working directory: %w", err)
-				}
-				return manifestSpec{baseDir: baseDir, discoverDir: baseDir}, nil
+				return manifestSpec{baseDir: startDir, discoverDir: startDir, startDir: startDir}, nil
 			}
 		}
 	}
@@ -121,8 +121,8 @@ func resolveManifestFile(arg string) (manifestSpec, error) {
 	}
 	absolute = canonicalFile(absolute)
 	spec, err := parseManifest(data, absolute)
+	spec.startDir = startDir
 	spec.defaultApp = defaultApp
-	spec.defaultAppDir = defaultAppDir
 	spec.explicitFile = explicitFile
 	return spec, err
 }
@@ -161,6 +161,9 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 		buildOptions: options, apps: config.apps, watch: config.watch, manifest: resolved, started: time.Now(),
 		session: session, sent: map[string]string{}, hooked: map[string]string{}, recording: map[string]context.CancelCauseFunc{},
 		prepared: map[string]*typegen.Prepared{}, served: map[string]bool{},
+	}
+	if devOpts.ttl == nil {
+		dev.recordPath = recordPath
 	}
 	if dev.unlock, err = lockSources(resolved); err != nil {
 		return err
@@ -230,7 +233,7 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 		return err
 	}
 	err = dev.run(ctx, stdout)
-	_ = writePrivateFile(recordPath, true, []byte(dev.session.Name))
+	_ = writePrivateFile(manager.sessionRecordPath(dev.manifest, dev.apps), true, []byte(dev.session.Name))
 	return err
 }
 

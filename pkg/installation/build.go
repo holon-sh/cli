@@ -67,16 +67,17 @@ var (
 )
 
 type manifestSpec struct {
-	Origin        string
-	Apps          []manifestApp
-	discovered    []manifestApp
-	file          string
-	baseDir       string
-	discoverDir   string
-	defaultApp    string
-	defaultAppDir string
-	explicitFile  bool
-	sources       []manifestApp
+	Origin       string
+	Apps         []manifestApp
+	discovered   []manifestApp
+	file         string
+	baseDir      string
+	discoverDir  string
+	startDir     string
+	defaultApp   string
+	explicitFile bool
+	implicitApps bool
+	sources      []manifestApp
 }
 
 type resolvedApp struct {
@@ -181,6 +182,7 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 			p.discovered = discovered
 		}
 	}
+	p.implicitApps = len(args) == 0
 	if len(args) == 0 {
 		if p.defaultApp != "" {
 			if _, err := p.appLookup().app(p.defaultApp); err != nil {
@@ -196,7 +198,7 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 		}
 		return nil, nil
 	}
-	p.defaultApp, p.defaultAppDir = "", ""
+	p.defaultApp = ""
 	lookup := p.appLookup()
 	for _, name := range names {
 		if _, err := lookup.app(name); err != nil {
