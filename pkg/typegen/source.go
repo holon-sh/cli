@@ -58,6 +58,8 @@ var (
 	wildcardVersion          = regexp.MustCompile(`(^|\.)[xX](\.|$)`)
 	notKey                   = regexp.MustCompile(`[^a-z0-9-]+`)
 	serverMention            = regexp.MustCompile(`(?i)mcp|modelcontextprotocol|holon[-_]sh|\bholon\.app\b`)
+	appMention               = regexp.MustCompile(`(?i)mcpserver|\bholon-sh/app\b|\bholon\.app\b`)
+	localImport              = regexp.MustCompile(`(?m)\bfrom\s*["'](\.[^"']+)["']|^from\s+([\w.]+)\s+import\b`)
 	pythonRuntimeRequirement = regexp.MustCompile(`(?i)^\s*holon[-_.]+sh(?:$|[^A-Za-z0-9._-])`)
 )
 
@@ -270,12 +272,31 @@ func serverEntry(p string) (root, entry string, err error) {
 	return root, filepath.ToSlash(entry), nil
 }
 
+func makesServer(root, entry string) (bool, error) {
+	data, err := os.ReadFile(filepath.Join(root, entry))
+	if err != nil || serverMention.Match(data) {
+		return err == nil, err
+	}
+	for _, imported := range localImport.FindAllStringSubmatch(string(data), -1) {
+		file := imported[1]
+		if file == "" {
+			file = strings.ReplaceAll(imported[2], ".", "/") + ".py"
+		}
+		for _, base := range []string{root, filepath.Join(root, filepath.Dir(entry))} {
+			if data, err := os.ReadFile(filepath.Join(base, file)); err == nil && appMention.Match(data) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
 func AppConsumer(name, dir string) (*Consumer, error) {
 	targets, err := DeclaredTargets(dir)
 	if err != nil {
 		return nil, err
 	}
-	var own, described Path
+	var own Path
 	for _, root := range []string{dir, filepath.Join(dir, "server")} {
 		if info, err := os.Stat(root); err != nil || !info.IsDir() {
 			continue
@@ -287,12 +308,9 @@ func AppConsumer(name, dir string) (*Consumer, error) {
 		if entry == "" {
 			continue
 		}
-		if data, err := os.ReadFile(filepath.Join(root, entry)); err != nil {
+		if found, err := makesServer(root, entry); err != nil {
 			return nil, err
-		} else if !serverMention.Match(data) {
-			if IsFile(filepath.Join(root, "server.json")) {
-				described = Path{Dir: root}
-			}
+		} else if !found {
 			continue
 		}
 		if own.Dir != "" {
@@ -300,7 +318,6 @@ func AppConsumer(name, dir string) (*Consumer, error) {
 		}
 		own = Path{Dir: root}
 	}
-	own = cmp.Or(own, described)
 	if len(targets) == 0 && own.Dir == "" {
 		return nil, nil
 	}
