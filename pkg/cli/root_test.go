@@ -684,6 +684,7 @@ func TestOptionalManifestDiscovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			run(t, false, "types", "generate", "-s", "beta=./beta")
+			run(t, false, "types", "generate")
 			if _, err := os.Stat(filepath.Join(root, "generated", "holon-sh", "tools", "beta", "index.d.mts")); err != nil {
 				t.Fatalf("website at the root missing beta client: %v", err)
 			}

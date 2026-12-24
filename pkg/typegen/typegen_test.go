@@ -482,7 +482,7 @@ func TestAppConsumerFindsTheOwnServer(t *testing.T) {
 		{"a web server beside an MCP server and a page", map[string]string{"server.js": "import \"./server/server.ts\";", "src/page.ts": node, "server/server.ts": node}, "server", false},
 		{"a compiled binary named server", map[string]string{"server": ""}, "", false},
 		{"two servers", map[string]string{"server.py": pythonProvider, "server/server.py": pythonProvider}, "", true},
-		{"a Python client of holon.apps", map[string]string{"server.py": "from holon.apps import apps\nprint(apps)\n"}, "", false},
+		{"a Python client of holon.apps", map[string]string{"server.py": "from holon.apps import apps\nimport .tools\nprint(apps)\n"}, "", false},
 		{"a Python app", map[string]string{"server.py": "from holon.app import App\napp = App('orders')\n"}, ".", false},
 		{"a Python entry whose imports lead to its app", map[string]string{"src/server.py": "from .orders import app\n", "src/orders/__init__.py": "from . import (\n    listing as app,\n)\nimport shop.stock\n", "src/orders/listing.py": "", "shop/stock.py": "", "shop/__init__.py": "from holon.app import App\n"}, ".", false},
 		{"a TypeScript entry whose imports lead to its app", map[string]string{"src/server.ts": "export { app as default } from \"./tools/index.js\";\n", "src/tools/index.ts": "import \"./greet\";\n", "src/tools/greet.ts": "import { App } from \"holon-sh/app\";\n"}, ".", false},
