@@ -2,6 +2,7 @@ package installation
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/holon-sh/cli/internal/manifest"
 	"github.com/holon-sh/cli/internal/testfiles"
+	sharedcli "github.com/holon-sh/cli/pkg/cli"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
@@ -1832,6 +1834,132 @@ func TestDevReloadWithoutManifest(t *testing.T) {
 			})
 
 			h.files.save(t, root, map[string]string{manifestFileName: rootManifest})
+			await(func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				return len(served) == 1 && served[0].Mount == "/custom"
+			})
+		})
+	})
+
+	t.Run("watcher started at git root does not watch parent directory", func(t *testing.T) {
+		parent := must(filepath.EvalSymlinks(t.TempDir()))(t)
+		repo := filepath.Join(parent, "orders")
+		testfiles.Write(t, repo, map[string]string{
+			".git/HEAD":      "ref: refs/heads/main\n",
+			manifestFileName: "apps:\n  - name: orders\n    path: .\n",
+			"server.json":    `{"name":"io.github.acme/orders","version":"1.0.0","description":"Orders"}`,
+		})
+		rec := &recordingWatcher{ev: make(chan fsnotify.Event, 4), errs: make(chan error)}
+		out, _ := newProgressOutput(io.Discard, io.Discard, false)
+		w, err := newDevWatcher(manifestSpec{
+			file:     filepath.Join(repo, manifestFileName),
+			baseDir:  repo,
+			startDir: repo,
+		}, func() (fileWatcher, error) { return rec, nil }, out)
+		ok(t, err)
+		defer func() { _ = w.Close() }()
+		if !rec.has(repo) {
+			t.Fatalf("watcher did not watch git root %s; watched=%v", repo, rec.list())
+		}
+		if rec.has(parent) {
+			t.Fatalf("watcher escaped git root to parent %s; watched=%v", parent, rec.list())
+		}
+	})
+
+	t.Run("exported HOLON_ORIGIN keeps manifest reload on the overridden installation", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			root := must(filepath.EvalSymlinks(t.TempDir()))(t)
+			testfiles.Write(t, root, map[string]string{
+				manifestFileName:       "origin: team-b.holon.tools\napps:\n  - name: alpha\n    path: alpha\n",
+				"alpha/server.json":    `{"name":"io.github.acme/alpha","version":"1.0.0","description":"Alpha"}`,
+				"alpha/server.py":      "app = None",
+				"alpha/pyproject.toml": alphaProject,
+				"alpha/uv.lock":        alphaLock,
+			})
+			t.Chdir(root)
+
+			h := newRunHarness(t)
+			t.Setenv("HOLON_ORIGIN", h.origin())
+			var mu sync.Mutex
+			var served []protocol.App
+			revision := 1
+			changed := make(chan struct{})
+			session := func() protocol.SessionResponse {
+				return protocol.SessionResponse{
+					Name: "gentle-otter-482", UID: sessionUID, Apps: served, Revision: strconv.Itoa(revision),
+					Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: "True", Reason: "Ready"}},
+				}
+			}
+			h.control.on(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				var input struct {
+					Apps    []protocol.App `json:"apps"`
+					Desired struct {
+						Apps []protocol.App `json:"apps"`
+					} `json:"desired"`
+					Revision string `json:"revision"`
+				}
+				ok(t, json.NewDecoder(r.Body).Decode(&input))
+				switch toolName(r) {
+				case protocol.ToolCreateSession:
+					served = input.Apps
+				case protocol.ToolUpdateSession:
+					served = input.Desired.Apps
+					revision++
+					close(changed)
+					changed = make(chan struct{})
+				case protocol.ToolGetSession:
+					for input.Revision == strconv.Itoa(revision) && r.Context().Err() == nil {
+						ch := changed
+						mu.Unlock()
+						select {
+						case <-ch:
+						case <-r.Context().Done():
+						}
+						mu.Lock()
+					}
+				}
+				writeJSON(w, session())
+			}, protocol.ToolCreateSession, protocol.ToolGetSession, protocol.ToolRenewSession, protocol.ToolUpdateSession)
+			h.control.on(func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, json.RawMessage(servedContract))
+			}, protocol.ToolGetAppContract)
+			h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, protocol.ReloadAppResult{Output: installed})
+			})
+			h.startSynced(t)
+
+			ctx, cancel := context.WithCancel(t.Context())
+			stderr := &observedOutput{}
+			done := make(chan error, 1)
+			go func() {
+				cmd := sharedcli.NewCommand("dev", nil, h.run.Auth.AppContracts)
+				cmd.AddCommand(newCommands(h.run)...)
+				cmd.SetArgs([]string{"dev"})
+				cmd.SetOut(io.Discard)
+				cmd.SetErr(stderr)
+				done <- cmd.ExecuteContext(ctx)
+			}()
+			defer func() { cancel(); _ = <-done; time.Sleep(time.Second); synctest.Wait() }()
+
+			await := func(check func() bool) {
+				t.Helper()
+				for range 200 {
+					synctest.Wait()
+					if check() {
+						return
+					}
+					time.Sleep(time.Second)
+				}
+				t.Fatalf("condition not met; stderr=%q", stderr.String())
+			}
+			await(func() bool { return strings.Contains(stderr.String(), "Watching for changes.") })
+
+			h.files.save(t, root, map[string]string{
+				manifestFileName: "origin: team-b.holon.tools\napps:\n  - name: alpha\n    path: alpha\n    mount: /custom\n",
+			})
 			await(func() bool {
 				mu.Lock()
 				defer mu.Unlock()

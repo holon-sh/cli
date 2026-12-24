@@ -93,8 +93,12 @@ func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), out
 	if !manifest.explicitFile {
 		dirs := slices.Concat([]string{manifest.baseDir, manifest.startDir}, manifest.watchManifestDirs)
 		if manifest.startDir != "" {
-			if checkout := typegen.CheckoutRoot(manifest.startDir); checkout != "" {
-				for cur := filepath.Dir(manifest.startDir); cur != ""; cur = filepath.Dir(cur) {
+			start, err := canonicalDir(manifest.startDir)
+			if err != nil {
+				start = filepath.Clean(manifest.startDir)
+			}
+			if checkout := typegen.CheckoutRoot(start); checkout != "" && checkout != start {
+				for cur := filepath.Dir(start); cur != ""; cur = filepath.Dir(cur) {
 					dirs = append(dirs, cur)
 					if cur == checkout || cur == filepath.Dir(cur) {
 						break
@@ -554,7 +558,8 @@ func (d *devLoop) syncSessionRecord() {
 }
 
 func (d *devLoop) checkOrigin(manifest manifestSpec) error {
-	if d.auth.Origin != "" || commandenv.Value(d.auth.Env, "HOLON_ORIGIN") != "" || d.auth.noManifest {
+	env := commandenv.Environ(d.auth.Env)
+	if d.auth.Origin != "" || commandenv.Value(env, "HOLON_ORIGIN") != "" || d.auth.noManifest {
 		return nil
 	}
 	auth := d.auth
@@ -567,7 +572,7 @@ func (d *devLoop) checkOrigin(manifest manifestSpec) error {
 	if err != nil {
 		return err
 	}
-	origin, err := resolveOrigin(auth, dir, auth.Env)
+	origin, err := resolveOrigin(auth, dir, env)
 	if err != nil {
 		return err
 	}
