@@ -319,7 +319,7 @@ func isContractOnlyDir(p string) bool {
 }
 
 func consumer(name, dir string, paths map[string]typegen.Path, servers []string, resolve, requireRuntime, allowInstalled bool) (typegen.Consumer, error) {
-	name = cmp.Or(name, filepath.Base(dir))
+	name = cmp.Or(name, typegen.ProjectName(dir), filepath.Base(dir))
 	c, d, err := appConsumer(name, dir, paths, resolve && len(servers) == 0, allowInstalled)
 	switch {
 	case c == nil && err == nil && d != nil && d.Binding:
@@ -651,9 +651,9 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 			return err
 		}
 		options := typegen.Options{Stdout: io.Discard, Stderr: stderr}
-		steps, err := typegen.Install(cmd.Context(), dir, options)
+		err := typegen.Install(cmd.Context(), dir, options)
 		if err == nil && language == typegen.TargetGo {
-			err = commandenv.RunEach(cmd.Context(), dir, app, append(steps, []string{"go", "mod", "tidy"}), nil, stderr)
+			err = commandenv.RunEach(cmd.Context(), dir, app, [][]string{{"go", "mod", "tidy"}}, nil, stderr)
 		}
 		var c typegen.Consumer
 		if err == nil {
