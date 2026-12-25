@@ -32,8 +32,8 @@ import (
 	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/commandenv"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
-	"github.com/holon-sh/cli/pkg/recipe"
 	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/protocol/recipe"
 )
 
 const (
@@ -478,7 +478,7 @@ func Install(ctx context.Context, dir string, options Options) error {
 	rules, err := resolvedRules(dir)
 	var steps recipe.Recipe
 	if err == nil {
-		steps, err = recipe.Read(sourceFS{os.DirFS(rules.root), rules}, "")
+		steps, err = recipe.Project(sourceFS{os.DirFS(rules.root), rules}, recipe.Development)
 	}
 	if err != nil {
 		return fmt.Errorf("%s: %w", dir, err)

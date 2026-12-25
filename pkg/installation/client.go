@@ -782,33 +782,28 @@ func httpFailure(req *http.Request, response *http.Response, data []byte, token 
 	return failure
 }
 
-type apiRequest struct {
-	Host        protocol.Host
-	Path        string
-	Token       string
-	Body        io.Reader
-	ContentType string
-}
-
-func (m *Client) sendJSON(ctx context.Context, req apiRequest, result any) error {
+// sendJSON posts body as JSON, or sends a GET without one.
+func (m *Client) sendJSON(ctx context.Context, host protocol.Host, path, token string, body, result any) error {
 	client, method, timeout := *m.httpClient, http.MethodGet, defaultHTTPTimeout
-	if req.Body != nil {
-		method, timeout, client.Timeout = http.MethodPost, 5*time.Minute, 0
+	var content io.Reader
+	if body != nil {
+		data, _ := json.Marshal(body)
+		content, method, timeout, client.Timeout = bytes.NewReader(data), http.MethodPost, 5*time.Minute, 0
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	origin, _ := protocol.HostOrigin(m.baseURL, req.Host, "")
-	request, err := http.NewRequestWithContext(ctx, method, origin+req.Path, req.Body)
+	origin, _ := protocol.HostOrigin(m.baseURL, host, "")
+	request, err := http.NewRequestWithContext(ctx, method, origin+path, content)
 	if err != nil {
 		return err
 	}
-	if req.ContentType != "" {
-		request.Header.Set(protocol.HeaderContentType, req.ContentType)
+	if body != nil {
+		request.Header.Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
 	}
 	if uid := m.info.Installation.UID; uid != "" {
 		request.Header.Set(protocol.HeaderInstallationUID, uid)
 	}
-	response, err := client.Do(clientutil.Bearer(request, origin, req.Token))
+	response, err := client.Do(clientutil.Bearer(request, origin, token))
 	if err != nil {
 		return cmp.Or(ctx.Err(), err)
 	}
@@ -820,7 +815,7 @@ func (m *Client) sendJSON(ctx context.Context, req apiRequest, result any) error
 	case err != nil:
 		return errMalformedResponse
 	case response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices:
-		return httpFailure(request, response, data, req.Token)
+		return httpFailure(request, response, data, token)
 	case result != nil && json.Unmarshal(data, result) != nil:
 		return errMalformedResponse
 	}
@@ -953,7 +948,7 @@ func responseError(data []byte, token string, status int) (string, string) {
 
 func (m *Client) fetchInfo(ctx context.Context) (protocol.Info, error) {
 	var info protocol.Info
-	if err := m.sendJSON(ctx, apiRequest{Host: protocol.BaseHost, Path: protocol.APIPathInfo}, &info); err != nil {
+	if err := m.sendJSON(ctx, protocol.BaseHost, protocol.APIPathInfo, "", nil, &info); err != nil {
 		if failure, ok := errors.AsType[*httpError](err); ok && failure.MovedTo != "" {
 			return protocol.Info{}, fmt.Errorf("this installation moved to %s; run holon login %s", failure.MovedTo, failure.MovedTo)
 		}

@@ -80,12 +80,18 @@ func FetchJSON(ctx context.Context, source content.Fetcher, descriptor ocispec.D
 	return unmarshalOCI(data, value)
 }
 
-func FetchReferenceJSON(ctx context.Context, target oras.ReadOnlyTarget, ref string, value any) error {
-	_, data, err := oras.FetchBytes(ctx, target, ref, oras.DefaultFetchBytesOptions)
-	if err != nil {
-		return err
+// WithPlatform returns manifest, an image manifest's descriptor, with the platform the image runs on.
+func WithPlatform(ctx context.Context, source content.Fetcher, manifest ocispec.Descriptor) (ocispec.Descriptor, error) {
+	var image ocispec.Manifest
+	var config ocispec.Image
+	if err := FetchJSON(ctx, source, manifest, &image); err != nil {
+		return ocispec.Descriptor{}, err
 	}
-	return unmarshalOCI(data, value)
+	if err := FetchJSON(ctx, source, image.Config, &config); err != nil {
+		return ocispec.Descriptor{}, err
+	}
+	manifest.Platform = &config.Platform
+	return manifest, nil
 }
 
 func IndexBytes(artifactType string, manifests []ocispec.Descriptor, annotations map[string]string) []byte {
@@ -145,16 +151,10 @@ func Copy(ctx context.Context, source oras.ReadOnlyTarget, destination oras.Targ
 		}
 		children = index.Manifests
 	case IsManifestType(descriptor.MediaType):
-		var manifest ocispec.Manifest
-		var config ocispec.Image
-		if err := FetchJSON(ctx, source, descriptor, &manifest); err != nil {
+		child, err := WithPlatform(ctx, source, descriptor)
+		if err != nil {
 			return ocispec.Descriptor{}, err
 		}
-		if err := FetchJSON(ctx, source, manifest.Config, &config); err != nil {
-			return ocispec.Descriptor{}, err
-		}
-		child := descriptor
-		child.Platform = &config.Platform
 		children = []ocispec.Descriptor{child}
 	default:
 		return ocispec.Descriptor{}, fmt.Errorf("unsupported image manifest %q", descriptor.MediaType)

@@ -12,12 +12,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -30,10 +33,12 @@ import (
 	"oras.land/oras-go/v2/content"
 
 	"github.com/holon-sh/cli/internal/testfiles"
+	"github.com/holon-sh/cli/pkg/appartifact"
 	sharedcli "github.com/holon-sh/cli/pkg/cli"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/protocol/recipe"
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
@@ -523,12 +528,12 @@ func (r *imageRegistry) addManifest(repo, artifactType string, cfg ocispec.Descr
 	})
 }
 
-func (r *imageRegistry) addImage(repo string, config ocispec.ImageConfig) ocispec.Descriptor {
+func (r *imageRegistry) addImage(repo string, config ocispec.ImageConfig, createdBy string) ocispec.Descriptor {
 	layer := r.add(repo, "blobs", ocispec.MediaTypeImageLayer, []byte("system"))
 	platform := ocispec.Platform{OS: "linux", Architecture: "amd64"}
 	cfg := r.add(repo, "blobs", ocispec.MediaTypeImageConfig, ocispec.Image{
 		Platform: platform, Config: config, RootFS: ocispec.RootFS{Type: "layers", DiffIDs: []digest.Digest{layer.Digest}},
-		History: []ocispec.History{{CreatedBy: "original image"}},
+		History: []ocispec.History{{CreatedBy: createdBy}},
 	})
 	img := r.addManifest(repo, "", cfg, []ocispec.Descriptor{layer}, nil)
 	img.Platform = &platform
@@ -536,7 +541,7 @@ func (r *imageRegistry) addImage(repo string, config ocispec.ImageConfig) ocispe
 }
 
 func (r *imageRegistry) addIndex(repo string, config ocispec.ImageConfig) ocispec.Descriptor {
-	return r.add(repo, "manifests", ocispec.MediaTypeImageIndex, ociimage.IndexBytes("", []ocispec.Descriptor{r.addImage(repo, config)}, nil))
+	return r.add(repo, "manifests", ocispec.MediaTypeImageIndex, ociimage.IndexBytes("", []ocispec.Descriptor{r.addImage(repo, config, "original image")}, nil))
 }
 
 func (r *imageRegistry) fetch(repo string) content.Fetcher {
@@ -552,27 +557,40 @@ func (r *imageRegistry) fetch(repo string) content.Fetcher {
 	})
 }
 
-func (r *imageRegistry) addFrozenImage(app string, base digest.Digest) digest.Digest {
-	repo := "holon/upload/" + app
-	image := ocispec.Image{Platform: ocispec.Platform{OS: "linux", Architecture: "amd64"}, Config: ocispec.ImageConfig{WorkingDir: "/app/source"}}
-	var layers []ocispec.Descriptor
-	for _, layer := range []string{"dependencies", "source"} {
-		layers = append(layers, r.add(repo, "blobs", ocispec.MediaTypeImageLayerZstd, []byte(layer+" of "+app)))
-		image.RootFS.DiffIDs = append(image.RootFS.DiffIDs, digest.FromString("tar "+layer+" of "+app))
+// overlay reads the files of the overlay that a request names in app's repository.
+func (r *imageRegistry) overlay(t *testing.T, app, source string) map[string][]byte {
+	t.Helper()
+	r.mu.Lock()
+	overlay, held := r.items["holon/upload/"+app+"/blobs/"+source]
+	r.mu.Unlock()
+	if !held {
+		t.Errorf("a request names %s, which %s's repository does not hold", source, app)
+		return nil
 	}
-	return r.addManifest(repo, "", r.add(repo, "blobs", ocispec.MediaTypeImageConfig, image), layers,
-		map[string]string{ocispec.AnnotationBaseImageDigest: base.String()}).Digest
+	return overlayEntries(t, overlay.data)
 }
 
 type buildCall struct {
 	app   string
-	plan  runtimecontract.Plan
 	build runtimecontract.Build
 	files map[string][]byte
+	image ocispec.Descriptor
+}
+
+// readSourceRequest reads what r asks an app's pod to do.
+func readSourceRequest[T any](t *testing.T, r *http.Request) (request T) {
+	t.Helper()
+	if kind := r.Header.Get(protocol.HeaderContentType); kind != protocol.MIMEApplicationJSON {
+		t.Errorf("request to %s has a %q body", r.URL.Path, kind)
+	}
+	data, err := io.ReadAll(r.Body)
+	if err = cmp.Or(err, protocol.DecodeJSONStrict(data, &request)); err != nil {
+		t.Errorf("request to %s: %v", r.URL.Path, err)
+	}
+	return request
 }
 
 type buildFixture struct {
-	base                  digest.Digest
 	failure               string
 	contractRan, checkRan *runtimecontract.Ran
 	contractByApp         map[string]*runtimecontract.Ran
@@ -586,13 +604,19 @@ type buildFixture struct {
 
 func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 	t.Helper()
-	f := &buildFixture{base: h.registry.addIndex(protocol.BaseRepository, ocispec.ImageConfig{
-		User: "10001:10001", WorkingDir: "/app", Entrypoint: []string{"/holon-mcp-runtime"}, Labels: map[string]string{"base": "development"},
-		Env: []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/app", "HOLON_RELOAD_DIR=/app/source"},
-	}).Digest}
+	f := &buildFixture{}
 	session := protocol.SessionResponse{
 		Name: buildSessionName, UID: "build-uid", Revision: "1", Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: "True"}},
 	}
+	t.Cleanup(func() {
+		contracts := map[string]buildCall{}
+		for _, call := range f.calls {
+			if contract, read := contracts[call.app]; read && call.build.Freeze != nil {
+				sameProject(t, call.app, contract.files, call.files)
+			}
+			contracts[call.app] = call
+		}
+	})
 	h.control.on(func(w http.ResponseWriter, r *http.Request) {
 		assertOrigin(t, r, "dev."+h.baseHost)
 		var req protocol.AppsRequest
@@ -631,38 +655,28 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 		writeJSON(w, protocol.DeleteSessionResult{Deleted: true})
 	}, protocol.ToolGetSession, protocol.ToolDeleteSession)
 	h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(r.Body)
-		if err != nil || r.PathValue("id") != buildSessionName {
-			t.Errorf("source request for %s: %v", r.PathValue("id"), err)
-			return
+		reload := readSourceRequest[runtimecontract.Reload](t, r)
+		if r.PathValue("id") != buildSessionName || reload.Hook {
+			t.Errorf("source request for %s: %+v", r.PathValue("id"), reload)
 		}
-		call := buildCall{app: r.PathValue("app"), files: overlayEntries(t, body)}
-		if err := json.Unmarshal(call.files[runtimecontract.PlanFile], &call.plan); err != nil {
-			t.Error(err)
-		}
+		call := buildCall{app: r.PathValue("app"), build: runtimecontract.Build{Source: reload.Source, Page: reload.Page}}
+		call.files = h.registry.overlay(t, call.app, reload.Source)
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		f.calls, f.started = append(f.calls, call), map[string]bool{call.app: true}
 		writeJSON(w, protocol.ReloadAppResult{})
 	})
 	h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/build", func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(r.Body)
-		if err != nil || r.PathValue("id") != buildSessionName {
-			t.Errorf("build request for %s: %v", r.PathValue("id"), err)
-			return
+		if r.PathValue("id") != buildSessionName {
+			t.Errorf("build request for %s", r.PathValue("id"))
 		}
-		call := buildCall{app: r.PathValue("app"), files: overlayEntries(t, body)}
-		if err := errors.Join(json.Unmarshal(call.files[runtimecontract.PlanFile], &call.plan), json.Unmarshal(call.files[runtimecontract.BuildFile], &call.build)); err != nil {
-			t.Error(err)
-		}
+		call := buildCall{app: r.PathValue("app"), build: readSourceRequest[runtimecontract.Build](t, r)}
+		call.files = h.registry.overlay(t, call.app, call.build.Source)
 		for _, arg := range call.build.Run {
 			if strings.HasPrefix(arg, ".holon/") && call.files[arg] == nil {
 				t.Errorf("build of %s runs %s, which its overlay lacks", call.app, arg)
 			}
 		}
-		f.mu.Lock()
-		f.calls = append(f.calls, call)
-		f.mu.Unlock()
 		reply := runtimecontract.BuildReply{Ran: cmp.Or(f.contractByApp[call.app], f.contractRan, &runtimecontract.Ran{Stdout: servedContract})}
 		if call.build.Freeze != nil {
 			if f.duringFreeze != nil {
@@ -673,11 +687,44 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 				_, _ = io.WriteString(w, f.failure)
 				return
 			}
-			reply.Ran, reply.Image = cmp.Or(f.checkRan, &runtimecontract.Ran{}), h.registry.addFrozenImage(call.app, f.base).String()
+			call.image = h.registry.addImage("holon/upload/"+call.app, ocispec.ImageConfig{Labels: call.build.Freeze.Labels}, appartifact.FrozenBy)
+			reply.Ran, reply.Image = cmp.Or(f.checkRan, &runtimecontract.Ran{}), call.image.Digest.String()
 		}
+		f.mu.Lock()
+		f.calls = append(f.calls, call)
+		f.mu.Unlock()
 		writeJSON(w, reply)
 	})
 	return f
+}
+
+// sameProject checks that the two overlays of a deploy differ only in what the CLI adds to a project, none of which
+// decides an install, so that a pod can use one install for both.
+func sameProject(t *testing.T, app string, contract, frozen map[string][]byte) {
+	t.Helper()
+	read := func(overlay map[string][]byte) (fstest.MapFS, []string) {
+		files := fstest.MapFS{}
+		for name, data := range overlay {
+			files[name] = &fstest.MapFile{Data: data}
+		}
+		for name := range overlay {
+			delete(files, path.Dir(name)) // the entry of a folder
+		}
+		steps, err := recipe.Read(files, recipe.Deployment)
+		if err != nil {
+			t.Errorf("%s: %v", app, err)
+		}
+		maps.DeleteFunc(files, func(name string, _ *fstest.MapFile) bool {
+			return slices.ContainsFunc(recipe.Generated, func(dir string) bool { return strings.HasPrefix(name, dir+"/") })
+		})
+		return files, steps.Inputs
+	}
+	before, installs := read(contract)
+	after, reinstalls := read(frozen)
+	if !reflect.DeepEqual(before, after) || !slices.Equal(installs, reinstalls) {
+		t.Errorf("%s: a deploy sends %v, which installs from %v, and then %v, which installs from %v", app,
+			slices.Sorted(maps.Keys(before)), installs, slices.Sorted(maps.Keys(after)), reinstalls)
+	}
 }
 
 // serveProduction holds the production session deployments write, which starts with the given apps.
@@ -701,18 +748,13 @@ func serveProduction(t *testing.T, h *runHarness, deployed ...protocol.App) *[]p
 	return &deployed
 }
 
-func assembledImage(t *testing.T, registry *imageRegistry, image string) (index ocispec.Index, manifest ocispec.Manifest, config ocispec.Image) {
+// deployedIndex reads the index that image, an app's image in the registry, names.
+func deployedIndex(t *testing.T, registry *imageRegistry, image string) (index ocispec.Index) {
 	t.Helper()
-	repo, ref, _ := strings.Cut(strings.TrimPrefix(image, testRegistry+"/"), "@")
-	read := func(name string, v any) {
-		registry.mu.Lock()
-		defer registry.mu.Unlock()
-		ok(t, json.Unmarshal(registry.items[repo+name].data, v))
-	}
-	read("/manifests/"+ref, &index)
-	read("/manifests/"+index.Manifests[0].Digest.String(), &manifest)
-	read("/blobs/"+manifest.Config.Digest.String(), &config)
-	return index, manifest, config
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	ok(t, json.Unmarshal(registry.items[strings.Replace(strings.TrimPrefix(image, testRegistry+"/"), "@", "/manifests/", 1)].data, &index))
+	return index
 }
 
 func descriptorDocument(name string) map[string]any {
