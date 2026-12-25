@@ -192,7 +192,7 @@ type slotFiles struct {
 
 func (s slotFiles) add(directory, name, list string, tools []Tool) error {
 	if other, taken := s.lists[directory]; taken {
-		return fmt.Errorf("%s and %s both become %s/%s; write ALIAS= for one of them", other, list, slots[s.target].directory, directory)
+		return fmt.Errorf("%s and %s both become %s/%s; rename one key under sh.holon.requires in server.json or pass -s ALIAS= for one of them", other, list, slots[s.target].directory, directory)
 	}
 	listing := listed(tools)
 	if s.target != TargetGo {

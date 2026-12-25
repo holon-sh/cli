@@ -140,11 +140,20 @@ func ValidServerName(name string) bool {
 
 func ParseSource(arg string) (Source, error) {
 	var source Source
-	if alias, rest, ok := strings.Cut(arg, "="); ok && appName.MatchString(alias) {
-		source.Alias, arg = alias, rest
+	if alias, rest, ok := strings.Cut(arg, "="); ok && alias != "" && !strings.ContainsAny(alias, "/\\") {
+		if appName.MatchString(alias) {
+			if len(alias) > 49 {
+				return Source{}, fmt.Errorf("alias %q must be a lowercase DNS label of at most 49 characters", alias)
+			}
+			source.Alias, arg = alias, rest
+		} else if !isHTTPURL(arg) {
+			if _, statErr := os.Lstat(arg); errors.Is(statErr, fs.ErrNotExist) {
+				return Source{}, fmt.Errorf("alias %q must be a lowercase DNS label of at most 49 characters", alias)
+			}
+		}
 	}
 	if arg == "" {
-		return source, errors.New("a server path or URL is required")
+		return Source{}, errors.New("a server path or URL is required")
 	}
 	p, err := filepath.Abs(arg)
 	switch filepath.Ext(p) {
@@ -163,10 +172,12 @@ func ParseSource(arg string) (Source, error) {
 			source.Server, err = Endpoint(arg), mcpregistry.ValidateEndpoint(arg)
 		}
 	}
-	if len(source.Alias) > 49 {
-		err = fmt.Errorf("alias %q must be a DNS label of at most 49 characters", source.Alias)
-	}
 	return source, err
+}
+
+func isHTTPURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https")
 }
 
 func (s Source) key() string {
@@ -395,7 +406,7 @@ func Requires(dir string) (map[string]mcpregistry.Requirement, error) {
 func RequiredSource(alias string, r mcpregistry.Requirement, p Path) (Source, error) {
 	source, err := Source{Alias: alias}, error(nil)
 	if !appName.MatchString(alias) || len(alias) > 49 {
-		return source, fmt.Errorf("alias %q must be a DNS label of at most 49 characters", alias)
+		return source, fmt.Errorf("alias %q must be a lowercase DNS label of at most 49 characters", alias)
 	}
 	switch {
 	case p.Dir != "":

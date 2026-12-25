@@ -459,13 +459,28 @@ func TestParseAndRequiredSources(t *testing.T) {
 		{"https://huggingface.co/mcp", Source{Server: Endpoint("https://huggingface.co/mcp")}},
 		{"pets=./pets.yml", Source{Alias: "pets", Server: OpenAPI(filepath.Join(cwd, "pets.yml"))}},
 		{"https://api.example.test/openapi.json", Source{Server: Endpoint("https://api.example.test/openapi.json")}},
+		{"https://mcp.example/mcp?foo=bar", Source{Server: Endpoint("https://mcp.example/mcp?foo=bar")}},
+		{"./dir=with=equals/server.py", Source{Server: Path{Dir: filepath.Join(cwd, "dir=with=equals/server.py")}}},
 		{"orders=", Source{}},
+		{"foo_bar=./peer.json", Source{}},
+		{"Foo=https://mcp.example/mcp", Source{}},
+		{"123=./peer", Source{}},
+		{strings.Repeat("a", 50) + "=./peer", Source{}},
 		{"https://registry.example/v0/servers/example.com%2Forders/versions/latest", Source{}},
 		{"https://user:secret@x.example/mcp", Source{}},
 	} {
 		if got, err := ParseSource(tc.arg); (err != nil) != (tc.want.Server == nil) || err == nil && got != tc.want {
 			t.Errorf("ParseSource(%q) = %+v, %v; want %+v", tc.arg, got, err, tc.want)
 		}
+	}
+	if _, err := ParseSource("foo_bar=./peer.json"); err == nil || !strings.Contains(err.Error(), `alias "foo_bar" must be a lowercase DNS label of at most 49 characters`) {
+		t.Errorf("ParseSource(invalid alias) = %v", err)
+	}
+	literalDir := t.TempDir()
+	put(t, literalDir, "a_b=c.json", "{}")
+	t.Chdir(literalDir)
+	if got, err := ParseSource("a_b=c.json"); err != nil || got.Alias != "" || got.Server != OpenAPI(filepath.Join(literalDir, "a_b=c.json")) {
+		t.Errorf("ParseSource(existing file with =) = %+v, %v", got, err)
 	}
 	const prefix = `{"name":"example.com/checkout","version":"1.0.0","description":"Checkout","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":`
 	for _, tc := range []struct {
@@ -605,7 +620,7 @@ func TestPrepareRejectsWhatItCannotResolve(t *testing.T) {
 		{name: "invalid derived alias", sources: []Source{source("odd")}},
 		{name: "duplicate alias", sources: []Source{orders, source("orders-copy")}},
 		{name: "own server outside the consumer", server: orders.Server.(Path)},
-		{name: "two aliases in one Go package", target: TargetGo, unread: true, sources: []Source{eventSource("my-orders"), eventSource("myorders")}},
+		{name: "two aliases in one Go package", target: TargetGo, unread: true, sources: []Source{eventSource("my-orders"), eventSource("myorders")}, want: "sh.holon.requires in server.json or pass -s ALIAS="},
 		{name: "a dependency under the own server's name", target: TargetTS, unread: true, sources: []Source{eventSource("app")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
