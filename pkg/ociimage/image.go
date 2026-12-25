@@ -245,36 +245,24 @@ func rewrite(ctx context.Context, repository oras.Target, descriptor ocispec.Des
 		if err := FetchJSON(ctx, repository, descriptor, &doc); err != nil {
 			return ocispec.Descriptor{}, err
 		}
-		return edit(ctx, repository, repository, descriptor.MediaType, doc, platform, transform)
+		image := Image{Layers: doc.Layers, platform: platform, layerMediaType: ocispec.MediaTypeImageLayerGzip}
+		if err := FetchJSON(ctx, repository, doc.Config, &image); err != nil {
+			return ocispec.Descriptor{}, err
+		}
+		if descriptor.MediaType == dockerManifestV2 {
+			image.layerMediaType = dockerLayerGzip
+		}
+		if err := transform(&image); err != nil {
+			return ocispec.Descriptor{}, err
+		}
+		newConfig, err := oras.PushBytes(ctx, repository, doc.Config.MediaType, marshalOCI(image))
+		if err != nil {
+			return ocispec.Descriptor{}, err
+		}
+		doc.Config.Digest, doc.Config.Size, doc.Config.Data, doc.Config.URLs = newConfig.Digest, newConfig.Size, nil, nil
+		doc.Layers = image.Layers
+		return oras.PushBytes(ctx, repository, descriptor.MediaType, marshalOCI(doc))
 	default:
 		return ocispec.Descriptor{}, fmt.Errorf("unsupported stdio image manifest %q", descriptor.MediaType)
 	}
-}
-
-func Edit(ctx context.Context, source content.Fetcher, destination oras.Target, mediaType string, manifest []byte, transform func(*Image) error) (ocispec.Descriptor, error) {
-	var doc rawManifest
-	if err := unmarshalOCI(manifest, &doc); err != nil {
-		return ocispec.Descriptor{}, err
-	}
-	return edit(ctx, source, destination, mediaType, doc, nil, transform)
-}
-
-func edit(ctx context.Context, source content.Fetcher, destination oras.Target, mediaType string, doc rawManifest, platform *ocispec.Platform, transform func(*Image) error) (ocispec.Descriptor, error) {
-	image := Image{Layers: doc.Layers, platform: platform, layerMediaType: ocispec.MediaTypeImageLayerGzip}
-	if err := FetchJSON(ctx, source, doc.Config, &image); err != nil {
-		return ocispec.Descriptor{}, err
-	}
-	if mediaType == dockerManifestV2 {
-		image.layerMediaType = dockerLayerGzip
-	}
-	if err := transform(&image); err != nil {
-		return ocispec.Descriptor{}, err
-	}
-	newConfig, err := oras.PushBytes(ctx, destination, doc.Config.MediaType, marshalOCI(image))
-	if err != nil {
-		return ocispec.Descriptor{}, err
-	}
-	doc.Config.Digest, doc.Config.Size, doc.Config.Data, doc.Config.URLs = newConfig.Digest, newConfig.Size, nil, nil
-	doc.Layers = image.Layers
-	return oras.PushBytes(ctx, destination, mediaType, marshalOCI(doc))
 }
