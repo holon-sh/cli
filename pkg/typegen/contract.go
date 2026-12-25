@@ -335,16 +335,12 @@ func ValidateBinding(contract *Contract) error {
 	if contract == nil {
 		return errors.New("binding must expose bind and unbind tools")
 	}
-	tools := make(map[string]Tool, len(contract.Tools))
-	for _, tool := range contract.Tools {
-		tools[tool.Name] = tool
-	}
 	for _, name := range []string{protocol.ToolBind, protocol.ToolUnbind} {
-		tool, ok := tools[name]
-		if !ok {
+		i := slices.IndexFunc(contract.Tools, func(t Tool) bool { return t.Name == name })
+		if i < 0 {
 			return fmt.Errorf("binding must expose tool %q", name)
 		}
-		if err := validateBindingInput(tool.Input); err != nil {
+		if err := validateBindingInput(contract.Tools[i].Input); err != nil {
 			return fmt.Errorf("binding tool %q %w", name, err)
 		}
 	}
