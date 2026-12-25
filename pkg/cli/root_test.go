@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -254,6 +255,41 @@ func TestListAndCall(t *testing.T) {
 	}
 	run(t, true, "call", live.URL, "write")
 	run(t, true, "call", live.URL, "read", `id="0"`)
+}
+
+func TestCallSignsInForAToolTheServerDoesNotList(t *testing.T) {
+	server := mcp.NewServer(&mcp.Implementation{Name: "example.com/orders", Version: "1.0.0"}, nil)
+	mcp.AddTool(server, &mcp.Tool{Name: "refund"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, map[string]bool, error) {
+		return nil, map[string]bool{"refunded": true}, nil
+	})
+	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
+			if method == "tools/list" {
+				return &mcp.ListToolsResult{Tools: []*mcp.Tool{{Name: "read", InputSchema: json.RawMessage(`{"type":"object"}`)}}}, nil
+			}
+			return next(ctx, method, request)
+		}
+	})
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	live := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		if bytes.Contains(body, []byte(`"tools/call"`)) && r.Header.Get("Authorization") != "Bearer signed-in" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(live.Close)
+	if got := run(t, false, "call", live.URL, "refund"); got != "{\n  \"refunded\": true\n}\n" {
+		t.Errorf("call printed %s", got)
+	}
+	if _, err := runCLI(t, true, "call", live.URL, "write"); !strings.Contains(err.Error(), `unknown tool "write"; `+live.URL+` lists read`) {
+		t.Errorf("calling a tool the server lacks = %v", err)
+	}
 }
 
 func TestListWithUnsupportedResourceTemplates(t *testing.T) {
@@ -530,7 +566,7 @@ esac
 	run(t, false, "types", "check", filepath.Join(workspace, "orders"))
 	page := testfiles.Read(t, filepath.Join(workspace, "orders"), "ui/main.ts")
 	testfiles.Write(t, filepath.Join(workspace, "orders"), map[string]string{
-		"ui/main.ts": strings.Replace(page, "tools.greet(", "tools.great(", 1),
+		"ui/main.ts": strings.Replace(page, "app.greet(", "app.great(", 1),
 	})
 	run(t, true, "types", "check", filepath.Join(workspace, "orders"))
 }
