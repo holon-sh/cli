@@ -28,7 +28,6 @@ import (
 	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/registry/remote"
 
-	"github.com/holon-sh/cli/internal/commandenv"
 	"github.com/holon-sh/cli/pkg/recipe"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
@@ -471,8 +470,7 @@ func (d *devLoop) recordSession() {
 }
 
 func (d *devLoop) checkOrigin(manifest manifestSpec) error {
-	env := commandenv.Environ(d.auth.Env)
-	if d.auth.Origin != "" || commandenv.Value(env, "HOLON_ORIGIN") != "" || d.auth.noManifest {
+	if d.auth.Origin != "" || os.Getenv("HOLON_ORIGIN") != "" || d.auth.noManifest {
 		return nil
 	}
 	auth := d.auth
@@ -485,7 +483,7 @@ func (d *devLoop) checkOrigin(manifest manifestSpec) error {
 	if err != nil {
 		return err
 	}
-	origin, err := resolveOrigin(auth, dir, env)
+	origin, err := resolveOrigin(auth, dir)
 	if err != nil {
 		return err
 	}

@@ -29,7 +29,6 @@ import (
 	"golang.org/x/oauth2/clientcredentials"
 
 	"github.com/holon-sh/cli/internal/clientutil"
-	"github.com/holon-sh/cli/internal/commandenv"
 	"github.com/holon-sh/cli/internal/manifest"
 	"github.com/holon-sh/cli/pkg/cli"
 	"github.com/holon-sh/cli/pkg/typegen"
@@ -103,7 +102,6 @@ func HTTPStatus(err error) int {
 }
 
 type ClientConfig struct {
-	Env         []string
 	Origin      string
 	ConfigDir   string
 	Output      io.Writer
@@ -175,24 +173,21 @@ func (m *Client) oauthCtx(ctx context.Context) context.Context {
 }
 
 func newLocalAuthManager(config ClientConfig) (*Client, error) {
-	env := commandenv.Environ(config.Env)
 	manager := &Client{
 		state: authState{Access: map[string]*oauth2.Token{}}, output: cmp.Or(config.Output, io.Discard),
 		interactive: config.Interactive, hookSent: map[string]time.Time{},
 	}
-	if slices.ContainsFunc(env, func(e string) bool {
-		k, _, _ := strings.Cut(e, "=")
-		return k == "HOLON_CLIENT_ID" || k == "HOLON_CLIENT_SECRET"
-	}) {
-		id, secret := commandenv.Value(env, "HOLON_CLIENT_ID"), commandenv.Value(env, "HOLON_CLIENT_SECRET")
+	id, hasID := os.LookupEnv("HOLON_CLIENT_ID")
+	secret, hasSecret := os.LookupEnv("HOLON_CLIENT_SECRET")
+	if hasID || hasSecret {
 		if !validToken(id) || !validToken(secret) {
 			return nil, errors.New("service-account authentication requires HOLON_CLIENT_ID and HOLON_CLIENT_SECRET together")
 		}
 		manager.machine = &clientcredentials.Config{ClientID: id, ClientSecret: secret, AuthStyle: oauth2.AuthStyleInHeader}
-	} else if token := commandenv.Value(env, "HOLON_ID_TOKEN"); token != "" {
+	} else if token := os.Getenv("HOLON_ID_TOKEN"); token != "" {
 		manager.assertion = func(context.Context) (string, error) { return token, nil }
-	} else if request := commandenv.Value(env, "ACTIONS_ID_TOKEN_REQUEST_URL"); request != "" {
-		runner := commandenv.Value(env, "ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+	} else if request := os.Getenv("ACTIONS_ID_TOKEN_REQUEST_URL"); request != "" {
+		runner := os.Getenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
 		manager.assertion = func(ctx context.Context) (string, error) { return manager.githubAssertion(ctx, request, runner) }
 	}
 	if manager.assertion != nil {
@@ -201,7 +196,7 @@ func newLocalAuthManager(config ClientConfig) (*Client, error) {
 	dir, err := clientConfigDir(config.ConfigDir)
 	var origin string
 	if err == nil {
-		origin, err = resolveOrigin(config, dir, env)
+		origin, err = resolveOrigin(config, dir)
 	}
 	if err != nil {
 		return nil, err
@@ -716,8 +711,8 @@ func clientConfigDir(override string) (string, error) {
 	return filepath.Join(dir, "holon"), nil
 }
 
-func resolveOrigin(auth ClientConfig, dir string, env []string) (string, error) {
-	origin := cmp.Or(auth.Origin, commandenv.Value(env, "HOLON_ORIGIN"))
+func resolveOrigin(auth ClientConfig, dir string) (string, error) {
+	origin := cmp.Or(auth.Origin, os.Getenv("HOLON_ORIGIN"))
 	if origin == "" && !auth.noManifest {
 		file := auth.file
 		if file == "" {
@@ -734,7 +729,7 @@ func resolveOrigin(auth ClientConfig, dir string, env []string) (string, error) 
 			if err != nil {
 				return "", err
 			}
-			if project.Origin != "" && (commandenv.Value(env, "HOLON_CLIENT_SECRET") != "" || commandenv.Value(env, "HOLON_ID_TOKEN") != "") {
+			if project.Origin != "" && (os.Getenv("HOLON_CLIENT_SECRET") != "" || os.Getenv("HOLON_ID_TOKEN") != "") {
 				return "", errors.New("HOLON_CLIENT_* and HOLON_ID_TOKEN go only to the installation HOLON_ORIGIN or --origin names, not to the origin in holon.yaml; set HOLON_ORIGIN")
 			}
 			origin = project.Origin
