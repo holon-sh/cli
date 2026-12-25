@@ -248,12 +248,20 @@ func enclosingProject(dir string) EnclosingWorkspace {
 	if working, err := clientDir("."); err == nil {
 		roots = append(roots, ancestors(working)...)
 	}
+	var fallback EnclosingWorkspace
 	for _, root := range roots {
 		if file := ProjectFile(root); file != "" {
-			if ws := workspaceAt(file, root, dir); ws.App != "" || ws.Err != nil && clientutil.PathInside(dir, root) {
+			ws := workspaceAt(file, root, dir)
+			if ws.App != "" || ws.Err != nil && clientutil.PathInside(dir, root) {
 				return ws
 			}
+			if fallback.File == "" && clientutil.PathInside(dir, root) {
+				fallback = ws
+			}
 		}
+	}
+	if fallback.File != "" {
+		return fallback
 	}
 	if ProjectFile(parent) == "" && sameCheckout(dir, parent) {
 		if ws := workspaceAt("", parent, dir); ws.App != "" {

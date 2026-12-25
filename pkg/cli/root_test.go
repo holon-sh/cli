@@ -897,3 +897,51 @@ func TestOptionalManifestDiscovery(t *testing.T) {
 		}
 	})
 }
+
+func TestEnclosingManifestExposesSiblingsToUnlistedSubdirs(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := "ghcr.io/example/shop@sha256:" + strings.Repeat("a", 64)
+	reqOrders := `{"name":"io.github.acme/shop","version":"1.0.0","description":"Shop","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"orders":{}}}}}}`
+	testfiles.Write(t, root, map[string]string{
+		"holon.yaml":          "origin: acme.holon.tools\napps:\n- {name: orders, path: orders}\n- {name: shop, image: " + digest + "}\n",
+		"orders/server.json":  ordersDescriptor,
+		"orders/server.py":    pythonServer,
+		"shop/server.json":    reqOrders,
+		"shop/package.json":   `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
+		"shop/.gitignore":     "node_modules\n",
+		"newapp/server.json":  strings.ReplaceAll(reqOrders, "shop", "newapp"),
+		"newapp/package.json": `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
+		"newapp/.gitignore":   "node_modules\n",
+	})
+	for _, sub := range []string{"shop", "newapp"} {
+		dir := filepath.Join(root, sub)
+		if err := os.Symlink(nodeModules, filepath.Join(dir, "node_modules")); err != nil {
+			t.Fatal(err)
+		}
+		ws := EnclosingProject(dir)
+		if ws.File != filepath.Join(root, "holon.yaml") || ws.App != "" {
+			t.Fatalf("EnclosingProject(%s) = %+v, want parent holon.yaml with empty App", sub, ws)
+		}
+		t.Chdir(dir)
+		run(t, false, "types", "generate")
+		if _, err := os.Stat(filepath.Join(dir, "generated", "holon-sh", "tools", "orders", "index.mjs")); err != nil {
+			t.Fatalf("%s did not resolve sibling orders client: %v", sub, err)
+		}
+	}
+
+	outer, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	testfiles.Write(t, outer, map[string]string{
+		"holon.yaml":       "apps:\n- {name: web, path: inner/web}\n",
+		"inner/holon.yaml": "apps:\n- {name: other, path: other}\n",
+		"inner/web/README": "",
+	})
+	if ws := EnclosingProject(filepath.Join(outer, "inner", "web")); ws.File != filepath.Join(outer, "holon.yaml") || ws.App != "web" {
+		t.Fatalf("explicit outer match lost to inner fallback: %+v", ws)
+	}
+}
