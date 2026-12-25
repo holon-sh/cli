@@ -668,9 +668,10 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 				return fmt.Errorf("%s has no generated clients; run holon types generate", slotDirectory(dir, target))
 			}
 			fresh := preparedConsumer{Consumer: c}
-			fresh.ServerUnread = false
 			if c.Server.Dir != "" && appName.MatchString(cmp.Or(c.Alias, c.Name)) {
-				fresh.server = &preparedSource{}
+				if fresh.ServerUnread = c.Server.Served == nil; !fresh.ServerUnread {
+					fresh.server = &preparedSource{}
+				}
 			}
 			meta := &Metadata{Identity: Identity{Name: c.Name, Version: unversioned}}
 			if c.Server.Dir != "" {

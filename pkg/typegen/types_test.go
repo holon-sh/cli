@@ -660,16 +660,16 @@ func TestCheckWithoutGeneratedClients(t *testing.T) {
 			err := Check(t.Context(), consumer, Options{Stdout: &out, Stderr: &out})
 			return out.String(), err
 		}
-		for _, withServed := range []bool{false, true} {
-			if out, err := checkOwn(withServed); err == nil || !strings.Contains(out, "no_such_tool") {
-				t.Fatalf("withServed=%v accepted nonexistent own tool: err=%v\n%s", withServed, err, out)
-			}
+		if out, err := checkOwn(true); err == nil || !strings.Contains(out, "no_such_tool") {
+			t.Fatalf("accepted nonexistent own tool: err=%v\n%s", err, out)
 		}
 		put(t, app, "server.py", ownServer(`prepare(apps.orders.get_item, id=id)`))
 		ok(t, os.Chmod(app, 0o555))
 		t.Cleanup(func() { _ = os.Chmod(app, 0o755) })
-		if out, err := checkOwn(true); err != nil {
-			t.Fatalf("valid own tool rejected: %v\n%s", err, out)
+		for _, withServed := range []bool{false, true} {
+			if out, err := checkOwn(withServed); err != nil {
+				t.Fatalf("withServed=%v rejected valid own tool: %v\n%s", withServed, err, out)
+			}
 		}
 	})
 
