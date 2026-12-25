@@ -32,6 +32,7 @@ type GenerateRequest struct {
 	Tools      []json.RawMessage `json:"tools"`
 	Reserved   []string          `json:"reserved,omitempty"`
 	Structured bool              `json:"structured,omitempty"`
+	FileModule string            `json:"fileModule,omitempty"`
 }
 
 type Finding struct {
