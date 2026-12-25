@@ -131,8 +131,7 @@ func (f *controlFixtures) onMatch(match map[string]string, handler http.HandlerF
 }
 
 var codeByStatus = map[int]string{
-	400: "invalid_request", 403: "forbidden", 404: "not_found",
-	409: "conflict", 412: "precondition_failed", 428: "precondition_required",
+	403: "forbidden", 404: "not_found", 412: "precondition_failed",
 }
 
 func (f *controlFixtures) find(name string, args map[string]any) http.HandlerFunc {
@@ -242,13 +241,8 @@ func (w *observedOutput) String() string {
 	return w.buffer.String()
 }
 
-func mountDeviceAuth(t *testing.T, mux *http.ServeMux, issuer string,
-	check func(*http.Request), expiresIn, interval int64, tokenHandler http.HandlerFunc,
-) {
+func mountDeviceAuth(t *testing.T, mux *http.ServeMux, issuer string, check func(*http.Request), tokenHandler http.HandlerFunc) {
 	t.Helper()
-	if check == nil {
-		check = func(*http.Request) {}
-	}
 	base := strings.TrimSuffix(issuer, "/")
 	mux.HandleFunc(protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
 		check(r)
@@ -276,7 +270,7 @@ func mountDeviceAuth(t *testing.T, mux *http.ServeMux, issuer string,
 		}
 		writeJSON(w, map[string]any{
 			"device_code": "device-secret", "user_code": "ABCD-EFGH",
-			"verification_uri": issuer + "/activate", "expires_in": expiresIn, "interval": interval,
+			"verification_uri": issuer + "/activate", "expires_in": 3600, "interval": 1,
 		})
 	})
 	mux.HandleFunc("/token-exchange", func(w http.ResponseWriter, r *http.Request) {
@@ -410,7 +404,7 @@ func newRunHarness(t *testing.T) *runHarness {
 		if h.onAuth != nil {
 			h.onAuth(r)
 		}
-	}, 3600, 1, func(w http.ResponseWriter, r *http.Request) {
+	}, func(w http.ResponseWriter, r *http.Request) {
 		if h.onToken != nil {
 			h.onToken(w, r)
 			return
@@ -568,6 +562,23 @@ func (r *imageRegistry) overlay(t *testing.T, app, source string) map[string][]b
 		return nil
 	}
 	return overlayEntries(t, overlay.data)
+}
+
+// release returns the one release record in app's repository.
+func (r *imageRegistry) release(t *testing.T, app string) ocispec.Descriptor {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var releases []ocispec.Descriptor
+	for name, item := range r.items {
+		if strings.HasPrefix(name, "holon/upload/"+app+"/manifests/"+appartifact.ReleasePrefix) {
+			releases = append(releases, content.NewDescriptorFromBytes(item.mediaType, item.data))
+		}
+	}
+	if len(releases) != 1 {
+		t.Fatalf("%s has %d releases", app, len(releases))
+	}
+	return releases[0]
 }
 
 type buildCall struct {
