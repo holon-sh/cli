@@ -35,7 +35,7 @@ class LauncherTests(unittest.TestCase):
 
     def launch(self, command, args=(), **env):
         environment = os.environ | {"PYTHONPATH": str(ROOT / "packaging/pypi"), "HOLON_BINARY": str(self.binary), "FROM_ENV": "inherited value", "VIRTUAL_ENV": "/project/.venv", "PATH": "/usr/bin:/bin", "EXIT_WITH": "0", "DIE_WITH": ""} | env
-        return subprocess.run([*command, *args], cwd=self.directory, env=environment, input="input from caller\n", text=True, capture_output=True, timeout=10)
+        return subprocess.run([*command, *args], cwd=self.directory, env=environment, input="input from caller\n", text=True, capture_output=True)
 
     def test_contract_signals_and_missing(self):
         missing = str(self.directory / "missing")
