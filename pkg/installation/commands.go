@@ -20,6 +20,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/holon-sh/cli/internal/clientutil"
+	"github.com/holon-sh/cli/internal/manifest"
 	"github.com/holon-sh/protocol"
 )
 
@@ -150,7 +151,7 @@ func newCommands(config commandConfig) []*cobra.Command {
 			if !cmd.Flags().Changed("origin") {
 				return nil
 			}
-			_, err := canonicalOrigin(config.Auth.Origin)
+			_, err := manifest.CanonicalOrigin(config.Auth.Origin)
 			return err
 		}
 	}

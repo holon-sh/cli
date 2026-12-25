@@ -488,7 +488,7 @@ func (m *Client) withLock(ctx context.Context, fn func() error) error {
 }
 
 func readPrivateFile(path string) ([]byte, error) {
-	data, err := readRegularFile(path, "", maxStateBytes)
+	data, err := clientutil.ReadRegularFile(path, "", maxStateBytes)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, errNotAuthenticated
 	}
@@ -714,10 +714,6 @@ func clientConfigDir(override string) (string, error) {
 	return filepath.Join(dir, "holon"), nil
 }
 
-func canonicalOrigin(raw string) (string, error) {
-	return manifest.CanonicalOrigin(raw)
-}
-
 func resolveOrigin(auth ClientConfig, dir string, env []string) (string, error) {
 	origin := cmp.Or(auth.Origin, commandenv.Value(env, "HOLON_ORIGIN"))
 	if origin == "" && !auth.noManifest {
@@ -732,18 +728,18 @@ func resolveOrigin(auth ClientConfig, dir string, env []string) (string, error) 
 			}
 		}
 		if file != "" {
-			manifest, err := resolveManifestFile(file)
+			project, err := resolveManifestFile(file)
 			if err != nil {
 				return "", err
 			}
-			if manifest.Origin != "" && (commandenv.Value(env, "HOLON_CLIENT_SECRET") != "" || commandenv.Value(env, "HOLON_ID_TOKEN") != "") {
+			if project.Origin != "" && (commandenv.Value(env, "HOLON_CLIENT_SECRET") != "" || commandenv.Value(env, "HOLON_ID_TOKEN") != "") {
 				return "", errors.New("HOLON_CLIENT_* and HOLON_ID_TOKEN go only to the installation HOLON_ORIGIN or --origin names, not to the origin in holon.yaml; set HOLON_ORIGIN")
 			}
-			origin = manifest.Origin
+			origin = project.Origin
 		}
 	}
 	if origin != "" {
-		return canonicalOrigin(origin)
+		return manifest.CanonicalOrigin(origin)
 	}
 	noSelection := errors.New("no Holon installation selected; run holon login <team>.holon.tools")
 	path := filepath.Join(dir, "config.json")
@@ -763,7 +759,7 @@ func resolveOrigin(auth ClientConfig, dir string, env []string) (string, error) 
 	if config.Origin == "" {
 		return "", noSelection
 	}
-	return canonicalOrigin(config.Origin)
+	return manifest.CanonicalOrigin(config.Origin)
 }
 
 func (m *Client) saveOrigin() error {
