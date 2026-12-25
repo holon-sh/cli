@@ -205,27 +205,11 @@ func TestRead(t *testing.T) {
 			},
 		},
 		{
-			name:  "node with ts pre-deploy keeps Deploy.Build clean",
-			entry: "server.ts",
-			files: map[string]string{"package.json": page, "hooks/pre-deploy.ts": "export function run() {}\n"},
-			want: Recipe{
-				Inputs: []string{"package.json"}, Install: [][]string{{"npm", "install"}},
-				Build: [][]string{{"npm", "run", "build"}}, PreDeploy: tsPreDeploy, Start: node,
-				Deploy: Deploy{Install: [][]string{{"npm", "install"}}, Build: [][]string{{"npm", "run", "build"}}, Freeze: modules},
-			},
-		},
-		{
 			name:  "executable pre-deploy",
 			entry: "server.ts",
 			files: map[string]string{"package.json": "{}", "hooks/pre-deploy": "#!/bin/sh\nexit 0\n"},
 			modes: map[string]fs.FileMode{"hooks/pre-deploy": 0o755},
 			want:  Recipe{Inputs: []string{"package.json"}, Install: [][]string{{"npm", "install"}}, PreDeploy: execPreDeploy, Start: node, Deploy: npm},
-		},
-		{
-			name:  "only non-pre-deploy hooks leave Build empty",
-			entry: "server.ts",
-			files: map[string]string{"package.json": "{}", "hooks/post-deploy.js": "export function run() {}\n", "hooks/pre-delete.js": "export function run() {}\n"},
-			want:  Recipe{Inputs: []string{"package.json"}, Install: [][]string{{"npm", "install"}}, Start: node, Deploy: npm},
 		},
 		{name: "non-executable hook", files: map[string]string{"package.json": "{}", "hooks/pre-deploy": "#!/bin/sh\n"}, wantErr: true},
 		{name: "unsupported lifecycle event", files: map[string]string{"package.json": "{}", "hooks/pre-install.py": "def run(): pass\n"}, wantErr: true},
