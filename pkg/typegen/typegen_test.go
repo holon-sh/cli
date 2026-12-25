@@ -273,7 +273,7 @@ const functionsPage = `{"tools":[
 	{"name":"export_orders","inputSchema":{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]},"outputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]},
 		"annotations":{"readOnlyHint":false,"destructiveHint":false},"_meta":{"sh.holon/fn":{"effect":"write","output":"object","confirm":false,"task":true}}},
 	{"name":"look","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true,"sh.holon/fn":{"effect":"read","task":true}}},
-	{"name":"order_placed","inputSchema":{"type":"object","properties":{"store":{"type":"string"},"since":{"type":"string"}},"required":["store"]},
+	{"name":"order_placed","inputSchema":{"type":"object","properties":{"store":{"type":"string","maxLength":64},"since":{"type":"string"}},"required":["store"]},
 		"outputSchema":{"$ref":"#/$defs/Page","$defs":{
 			"Page":{"type":"object","properties":{"orders":{"type":["null","array"],"items":{"$ref":"#/$defs/Order"}},"more":{"type":"boolean"}},"required":["orders"]},
 			"Order":{"type":"object","properties":{"id":{"type":"string"},"sku":{"type":"string"}},"required":["id","sku"]}}},
@@ -320,7 +320,7 @@ func TestContractsKeepWhatFunctionsDeclare(t *testing.T) {
 		t.Fatalf("events = %+v, want audit and order_placed", contract.Events)
 	}
 	placed := contract.Events[1]
-	if want := `{"properties":{"store":{"type":"string"}},"required":["store"],"type":"object"}`; string(placed.Input) != want {
+	if want := `{"properties":{"store":{"maxLength":64,"type":"string"}},"required":["store"],"type":"object"}`; string(placed.Input) != want {
 		t.Errorf("arguments = %s, want %s", placed.Input, want)
 	}
 	if !strings.HasPrefix(string(placed.Payload), `{"$defs":{"Order":`) || !strings.HasSuffix(string(placed.Payload), `"$ref":"#/$defs/Order"}`) {
@@ -341,7 +341,7 @@ func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
 		TargetTS: {
 			"index.mjs":                   {`"re-ports": { tools: tools0, events: events0, annotations: {"export_orders":{"destructiveHint":false,"readOnlyHint":false},`, `tasks: {"export_orders":true,"summary":true}, reads: {"order_placed":true,"orders":true,"summary":true} },`},
 			"index.d.mts":                 {`occurrences: events0.Outputs; tasks: {"export_orders":true,"summary":true}; reads: {"order_placed":true,"orders":true,"summary":true} };`, `occurrences: {} };`},
-			"events/re-ports/index.d.mts": {`order_placed: { store: string; };`, `order_placed: OutputOrder;`},
+			"events/re-ports/index.d.mts": {"order_placed: {\n    /** @maxLength 64 */\n    store: string;\n  };", `order_placed: OutputOrder;`},
 		},
 		TargetUI: {
 			"index.mjs":   {`"shop": { tools: tools1, events: events1,`, `reads: {"order_placed":true,"orders":true,"summary":true} },`},
@@ -351,7 +351,7 @@ func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
 			"__init__.py": {`"export_orders": {"destructiveHint": False, "readOnlyHint": False, "sh.holon/fn": {"task": True}}`, "from . import re_ports as _re_ports\nfrom . import shop as _shop\n\n"},
 			"re_ports/__init__.pyi": {
 				"\nfrom holon.client import EventMark as _EventMark, ReadMark as _ReadMark, TaskMark as _TaskMark\nfrom .events import Outputs as _Events\n",
-				"\nclass OrderPlacedInput(TypedDict):\n    since: NotRequired[str]\n    store: str\n", "\nclass _OrderPlacedInput(TypedDict):\n    since: NotRequired[Union[str, None]]\n    store: str\n",
+				"\nclass OrderPlacedInput(TypedDict):\n    since: NotRequired[str]\n\n    store: str\n", "\nclass _OrderPlacedInput(TypedDict):\n    since: NotRequired[Union[str, None]]\n\n    store: str\n    \"\"\"maxLength 64\"\"\"\n",
 				`    async def export_orders(self, _: _TaskMark = ..., /, **arguments: Unpack[InputStore]) -> ExportOrdersOutput: ...`,
 				`    async def look(self, /, **arguments: object) -> _CallToolResult:`,
 				`    async def order_placed(self, _: _ReadMark = ..., _event: _EventMark[_Events.order_placed] = ..., /, **arguments: Unpack[_OrderPlacedInput]) -> OutputPage:`,

@@ -180,10 +180,10 @@ func (s slotFiles) pythonNames(pkg string) (methods map[string]string, err error
 // that has not saved one yet passes None, and the runtime sends none then. Other functions may share the arguments' type,
 // and their servers refuse a null.
 func resumable(stub, arguments string) string {
-	declared := regexp.MustCompile(`(?m)^(?:class ` + arguments + `\(TypedDict\):\n(?:    .+\n)+|` + arguments + ` = TypedDict\("` + arguments + `", .+\n)`).FindString(stub)
+	declared := regexp.MustCompile(`(?m)^(?:class ` + arguments + `\(TypedDict\):\n(?:(?:    .+)?\n)+|` + arguments + ` = TypedDict\("` + arguments + `", .+\n)`).FindString(stub)
 	named := strings.NewReplacer("class "+arguments, "class _"+arguments, arguments+` = TypedDict("`+arguments, "_"+arguments+` = TypedDict("_`+arguments).Replace(declared)
 	if copied := pythonCursor.ReplaceAllString(named, "${1}Union[str, None]]"); copied != named {
-		return copied
+		return strings.TrimRight(copied, "\n") + "\n"
 	}
 	return ""
 }
