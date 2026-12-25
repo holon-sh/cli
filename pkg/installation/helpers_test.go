@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -552,17 +553,26 @@ func (r *imageRegistry) fetch(repo string) content.Fetcher {
 	})
 }
 
+// blob returns the overlay that a request names in app's repository.
+func (r *imageRegistry) blob(t *testing.T, app, source string) []byte {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	overlay, held := r.items["holon/upload/"+app+"/blobs/"+source]
+	if !held {
+		t.Errorf("a request names %s, which %s's repository does not hold", source, app)
+	}
+	return overlay.data
+}
+
 // overlay reads the files of the overlay that a request names in app's repository.
 func (r *imageRegistry) overlay(t *testing.T, app, source string) map[string][]byte {
 	t.Helper()
-	r.mu.Lock()
-	overlay, held := r.items["holon/upload/"+app+"/blobs/"+source]
-	r.mu.Unlock()
-	if !held {
-		t.Errorf("a request names %s, which %s's repository does not hold", source, app)
-		return nil
+	files := map[string][]byte{}
+	for _, entry := range readOverlay(t, r.blob(t, app, source)) {
+		files[entry.Name] = entry.held
 	}
-	return overlayEntries(t, overlay.data)
+	return files
 }
 
 // release returns the one release record in app's repository.
@@ -798,20 +808,62 @@ func pythonApp(dir, name, holon string) map[string]string {
 	}
 }
 
-func overlayEntries(t *testing.T, overlay []byte) map[string][]byte {
+type overlayEntry struct {
+	*tar.Header
+	held []byte // a file's bytes, or a link's target
+}
+
+func (e overlayEntry) String() string {
+	switch e.Typeflag {
+	case tar.TypeDir:
+		return "folder"
+	case tar.TypeSymlink:
+		return "link to " + string(e.held)
+	}
+	return fmt.Sprintf("file %o %s", e.Mode, digest.FromBytes(e.held))
+}
+
+func readOverlay(t *testing.T, overlay []byte) (entries []overlayEntry) {
 	t.Helper()
 	decoder := must(zstd.NewReader(bytes.NewReader(overlay)))(t)
 	defer decoder.Close()
-	entries := map[string][]byte{}
 	for archive := tar.NewReader(decoder); ; {
 		header, err := archive.Next()
 		if errors.Is(err, io.EOF) {
 			return entries
 		}
 		ok(t, err)
-		data, _ := io.ReadAll(archive)
-		entries[header.Name] = append(data, header.Linkname...)
+		data := must(io.ReadAll(archive))(t)
+		entries = append(entries, overlayEntry{header, append(data, header.Linkname...)})
 	}
+}
+
+// layOver returns what a pod holds once the entries of source lie over base: each takes the place of what is at its
+// path, and a whiteout that of what it names.
+func layOver(t *testing.T, base, source []overlayEntry) map[string]overlayEntry {
+	t.Helper()
+	tree := map[string]overlayEntry{}
+	for _, entry := range base {
+		tree[entry.Name] = entry
+	}
+	for _, entry := range source {
+		dir, file := path.Split(entry.Name)
+		if above, held := tree[path.Clean(dir)]; dir != "" && (!held || above.Typeflag != tar.TypeDir) {
+			t.Errorf("an overlay puts %s in %s, which is no directory", entry.Name, dir)
+		}
+		name, gone := strings.CutPrefix(file, runtimecontract.WhiteoutPrefix)
+		name = dir + name
+		if gone && (entry.Typeflag != tar.TypeReg || entry.Size != 0) {
+			t.Errorf("the whiteout %s holds %q", entry.Name, entry.held)
+		}
+		if gone || entry.Typeflag != tar.TypeDir {
+			maps.DeleteFunc(tree, func(at string, _ overlayEntry) bool { return at == name || strings.HasPrefix(at, name+"/") })
+		}
+		if !gone {
+			tree[name] = entry
+		}
+	}
+	return tree
 }
 
 func hasClient(files map[string][]byte, slot, token string) bool {
