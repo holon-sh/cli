@@ -97,16 +97,16 @@ func TestProjectBesideAnImageOnlyManifest(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "orders")
 	testfiles.Write(t, dir, map[string]string{
 		"holon.yaml":  "apps:\n- {name: orders, image: \"ghcr.io/example/orders@sha256:" + strings.Repeat("a", 64) + "\"}\n",
-		"go.mod":      "module example.com/orders\nrequire github.com/holon-sh/sdk-go v0.0.1\n",
 		"server.py":   pythonServer,
 		"server.json": ordersDescriptor,
 	})
+	if output := run(t, false, "check", dir); !strings.Contains(output, "provider") {
+		t.Errorf("check printed %q, want the server's findings", output)
+	}
+	testfiles.Write(t, dir, map[string]string{"go.mod": "module example.com/orders\nrequire github.com/holon-sh/sdk-go v0.0.1\n"})
 	run(t, false, "types", "generate", dir)
 	if output := run(t, false, "types", "check", dir); output != "orders: run go vet ./... to type-check the Go code.\n" {
 		t.Errorf("types check printed %q", output)
-	}
-	if output := run(t, false, "check", dir); !strings.Contains(output, "provider") {
-		t.Errorf("check printed %q, want the server's findings", output)
 	}
 }
 
@@ -170,9 +170,9 @@ func TestContractOfAPathSource(t *testing.T) {
 	}
 	shop := filepath.Join(parent, "shop")
 	testfiles.Write(t, shop, map[string]string{
-		"package.json":                             `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
-		"server.py":                                pythonServer,
-		"server.json":                              `{"name":"example.com/shop","version":"1.0.0","description":"Shop"}`,
+		"package.json":                             `{"name":"@acme/orders","private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
+		"server/server.py":                         pythonServer,
+		"server/server.json":                       `{"name":"example.com/shop","version":"1.0.0","description":"Shop"}`,
 		".gitignore":                               "node_modules\n",
 		"contracts/orders/" + typegen.ContractFile: output,
 	})
@@ -293,6 +293,27 @@ func TestBindings(t *testing.T) {
 	run(t, true, "check", standalone)
 	testfiles.Write(t, standalone, map[string]string{"server.py": legacyBinding})
 	run(t, true, "check", standalone)
+
+	image := t.TempDir()
+	testfiles.Write(t, image, map[string]string{
+		"server.json": strings.Replace(bindingDesc, `"DB"`, `"`+strings.Repeat("DB", 60)+`"`, 1),
+		"holon.yaml":  "apps:\n- name: db\n  descriptor: server.json\n  image: ghcr.io/example/db@sha256:" + strings.Repeat("a", 64) + "\n",
+	})
+	run(t, false, "check", image)
+	testfiles.Write(t, image, map[string]string{
+		"go.mod":      "module example.com/db\nrequire github.com/holon-sh/sdk-go v0.0.1\n",
+		"server.json": bindingDesc,
+	})
+	run(t, false, "check", image)
+	if err := os.Remove(filepath.Join(image, "holon.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	run(t, true, "check", image)
+	if err := os.Remove(filepath.Join(image, "server.json")); err != nil {
+		t.Fatal(err)
+	}
+	testfiles.Write(t, image, map[string]string{"server/server.json": bindingDesc})
+	run(t, true, "check", image)
 
 	if venv, err := filepath.Abs("../../tooling/python/.venv"); err == nil {
 		if _, err := os.Stat(filepath.Join(venv, "bin", "python")); err == nil {
@@ -538,10 +559,14 @@ esac
 
 	workspace := t.TempDir()
 	initialManifest := "apps:\n  - name: existing\n    path: existing\n"
-	testfiles.Write(t, workspace, map[string]string{"holon.yaml": initialManifest})
+	testfiles.Write(t, workspace, map[string]string{
+		"holon.yaml":          initialManifest,
+		"orders/go.mod":       "module orders\n",
+		"orders/package.json": `{"name":"@acme/orders-web","private":true}`,
+	})
 	t.Chdir(workspace)
 	out := run(t, false, "init", "orders", "--lang", "go", "--name", "io.github.acme/orders")
-	for _, want := range []string{"docker build -t <registry>/orders orders", "image: <registry>/orders@sha256:<digest>"} {
+	for _, want := range []string{"docker build -t <registry>/orders-web orders", "name: orders-web\n", "image: <registry>/orders-web@sha256:<digest>"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("workspace init output missing %q:\n%s", want, out)
 		}
@@ -560,7 +585,7 @@ esac
 		}
 		return string(out)
 	}
-	testfiles.Write(t, "orders", map[string]string{"holon.yaml": "apps:\n- name: orders\n  image: ghcr.io/example/orders@sha256:" + strings.Repeat("a", 64) + "\n"})
+	testfiles.Write(t, "orders", map[string]string{"holon.yaml": "apps:\n- name: orders-web\n  image: ghcr.io/example/orders@sha256:" + strings.Repeat("a", 64) + "\n"})
 	command("orders", "git", "init")
 	command("orders", "git", "add", "-A")
 	command("orders", "git", "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "orders")

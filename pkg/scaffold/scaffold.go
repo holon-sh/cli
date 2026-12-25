@@ -15,8 +15,11 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/holon-sh/protocol"
 	"golang.org/x/mod/semver"
 
+	"github.com/holon-sh/cli/internal/clientutil"
+	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/recipe"
 	"github.com/holon-sh/cli/pkg/typegen"
 )
@@ -38,7 +41,24 @@ var (
 	shared    = []string{"package.json", ".gitignore", ".dockerignore", "tsconfig.json", "pyproject.toml", "go.mod", ".python-version"}
 )
 
-func AppName(dir string) string { return typegen.ServerKey(filepath.Base(dir)) }
+func AppName(dir string) (string, error) {
+	var declared struct{ Name string }
+	file := filepath.Join(dir, "server.json")
+	data, err := clientutil.ReadRegularFile(file, "server descriptor", mcpregistry.MaxDescriptorBytes)
+	if err == nil {
+		if err := json.Unmarshal(data, &declared); err != nil {
+			return "", fmt.Errorf("%s: %w", Relative(file), err)
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	}
+	for _, name := range []string{path.Base(declared.Name), typegen.ProjectName(dir), typegen.ServerKey(filepath.Base(dir))} {
+		if protocol.ValidAppName(name) {
+			return name, nil
+		}
+	}
+	return "", fmt.Errorf("%s cannot name an app: name the directory with a lowercase DNS label, such as orders", filepath.Base(dir))
+}
 
 func Relative(p string) string {
 	if working, err := os.Getwd(); err == nil {
@@ -145,6 +165,10 @@ func (p Project) Write() (created, changed, notes []string, err error) {
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	app, err := AppName(p.Dir)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	nodeInstall := "COPY . .\nRUN if [ -f package-lock.json ]; then npm ci; else npm install; fi"
 	nodeBuild := "npm run build"
 	if p.nodePackageManager() == "pnpm" {
@@ -152,7 +176,7 @@ func (p Project) Write() (created, changed, notes []string, err error) {
 		nodeBuild = "pnpm run build"
 	}
 	fill := strings.NewReplacer(
-		"{{.App}}", AppName(p.Dir),
+		"{{.App}}", app,
 		"{{.Name}}", p.Name,
 		"{{.Key}}", typegen.ServerKey(p.Name),
 		"{{.NodeInstall}}", nodeInstall,
