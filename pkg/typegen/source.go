@@ -776,7 +776,7 @@ func (s *SourceRules) Ignored(p string, dir bool) (ignored, below bool, err erro
 	}
 	rel = filepath.ToSlash(rel)
 	for part := range strings.SplitSeq(rel, "/") {
-		if part == ".git" || strings.HasPrefix(part, generatedTemp) {
+		if part == ".git" || slices.Contains(recipe.DependencyDirs, part) || strings.HasPrefix(part, generatedTemp) {
 			return true, true, nil
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -353,6 +354,36 @@ func TestDevSaves(t *testing.T) {
 					}
 				} else if f.updates != updates {
 					t.Fatalf("unexpected session updates: %d", f.updates-updates)
+				}
+			})
+		})
+	}
+}
+
+func TestDevLeavesInstalledDependenciesOut(t *testing.T) {
+	sent := []string{".holon", ".holon/plan.json", "modules", "modules/index.js", "pyproject.toml", "server.py", "tools.py", "uv.lock", "web", "web/index.js"}
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+		want  []string
+	}{
+		{name: "of a project without ignore files", want: sent},
+		{name: "of a project whose ignore files name them", files: map[string]string{"alpha/.gitignore": "node_modules\n.venv\n"}, want: append([]string{".gitignore"}, sent...)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withReload(t, true, []map[string]string{{
+				"alpha/.venv/lib/mcp.py": "first", "alpha/node_modules/left-pad/index.js": "first", "alpha/web/node_modules/left-pad/index.js": "first",
+				"alpha/modules/index.js": "first", "alpha/web/index.js": "first",
+			}, tc.files}, func(t *testing.T, f *reloadFixture) {
+				started := len(f.reloadRequests())
+				f.save(map[string]string{"alpha/.venv/lib/mcp.py": "second", "alpha/node_modules/left-pad/index.js": "second", "alpha/web/node_modules/left-pad/index.js": "second"}, "")
+				if reloads := len(f.reloadRequests()) - started; reloads != 0 {
+					t.Fatalf("changed dependencies were sent %d times", reloads)
+				}
+				f.save(map[string]string{"alpha/web/index.js": "second"}, "alpha ready")
+				reloads := f.reloadRequests()
+				if files := slices.Sorted(maps.Keys(overlayEntries(t, reloads[len(reloads)-1].body))); len(reloads) != started+1 || !slices.Equal(files, tc.want) {
+					t.Fatalf("a changed file was sent %d times, with %v, want %v", len(reloads)-started, files, tc.want)
 				}
 			})
 		})

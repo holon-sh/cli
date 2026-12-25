@@ -15,6 +15,14 @@ import (
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
+const (
+	nodeModules = "node_modules"
+	virtualEnv  = ".venv"
+)
+
+// DependencyDirs names the directories into which a project's dependencies install, for the platform that installs them.
+var DependencyDirs = []string{nodeModules, virtualEnv}
+
 type Recipe struct {
 	Inputs    []string
 	Install   [][]string
@@ -72,7 +80,7 @@ func readProject(source fs.FS, files []string, entry string, hasNodeHook bool) (
 				return path.Base(n) == "pyproject.toml" || slices.Contains([]string{"uv.lock", "uv.toml", ".python-version"}, n)
 			}),
 			Install: [][]string{{"uv", "sync"}}, Start: []string{".venv/bin/python", "-m", "holon.serve", entry},
-			Deploy: Deploy{Install: [][]string{{"uv", "sync", "--locked", "--no-dev"}}, Freeze: runtimecontract.Freeze{Dependencies: []string{".venv"}}},
+			Deploy: Deploy{Install: [][]string{{"uv", "sync", "--locked", "--no-dev"}}, Freeze: runtimecontract.Freeze{Dependencies: []string{virtualEnv}}},
 		}
 	case slices.Contains(files, "go.mod") && (ext == ".go" || entry == ""):
 		const server = ".holon/server"
@@ -165,7 +173,7 @@ func node(source fs.FS, files []string, entry string) (Recipe, error) {
 	})
 	r := Recipe{
 		Inputs: nodeInputs, Install: [][]string{{manager, "install"}}, Start: []string{"node_modules/.bin/holon-serve", entry},
-		Deploy: Deploy{Install: [][]string{{manager, "install"}}, Freeze: runtimecontract.Freeze{Dependencies: []string{"node_modules"}}},
+		Deploy: Deploy{Install: [][]string{{manager, "install"}}, Freeze: runtimecontract.Freeze{Dependencies: []string{nodeModules}}},
 	}
 	if manifest.Scripts["build"] != "" {
 		r.Build = [][]string{{manager, "run", "build"}}
