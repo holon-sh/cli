@@ -421,21 +421,12 @@ func ServerJSONSchema() ([]byte, error) {
 			} `json:"_meta,omitempty"`
 		}
 	)
-	var firstErr error
-	infer := func(t reflect.Type, opts *jsonschema.ForOptions) *jsonschema.Schema {
-		if firstErr != nil {
-			return nil
-		}
-		s, err := jsonschema.ForType(t, opts)
-		firstErr = err
-		return s
-	}
-	del := infer(reflect.TypeFor[delegation](), nil)
-	reg := infer(reflect.TypeFor[registryRequirement](), nil)
-	ep := infer(reflect.TypeFor[endpointRequirement](), nil)
-	dest := infer(reflect.TypeFor[egressDestination](), nil)
-	if firstErr != nil {
-		return nil, firstErr
+	del, delErr := jsonschema.For[delegation](nil)
+	reg, regErr := jsonschema.For[registryRequirement](nil)
+	ep, epErr := jsonschema.For[endpointRequirement](nil)
+	dest, destErr := jsonschema.For[egressDestination](nil)
+	if err := cmp.Or(delErr, regErr, epErr, destErr); err != nil {
+		return nil, err
 	}
 	ep.Properties["url"].Format = "uri"
 	ports := dest.Properties["ports"]
