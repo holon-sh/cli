@@ -5,20 +5,24 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
-	"log"
-	"net"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
-	"testing/synctest"
+	"testing/fstest"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -30,10 +34,14 @@ import (
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2/content"
 
+	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/testfiles"
+	"github.com/holon-sh/cli/pkg/appartifact"
 	sharedcli "github.com/holon-sh/cli/pkg/cli"
+	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/protocol/recipe"
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
@@ -44,8 +52,25 @@ const (
 	testHost         = "apps.example"
 	testOrigin       = "https://" + testHost
 	testRegistry     = "registry.example"
+	tokenLife        = 5 * time.Minute
 	servedContract   = `{"serverInfo":{"name":"example.com/alpha","version":"1","description":"alpha"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"lookup","inputSchema":{"type":"object"}}]}]}}}`
 )
+
+// TestMain clears the credentials and selections that GitHub Actions, a Git hook or a developer's shell can set.
+func TestMain(m *testing.M) {
+	for _, entry := range os.Environ() {
+		if name, _, _ := strings.Cut(entry, "="); strings.HasPrefix(name, "HOLON_") || strings.HasPrefix(name, "ACTIONS_") || strings.HasPrefix(name, "GIT_") {
+			_ = os.Unsetenv(name)
+		}
+	}
+	docker, err := os.MkdirTemp("", "docker-config-")
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(docker)
+	_ = os.Setenv("DOCKER_CONFIG", docker)
+	m.Run()
+}
 
 func ok(t *testing.T, err error) {
 	t.Helper()
@@ -64,31 +89,11 @@ func writeJSON(w http.ResponseWriter, value any) {
 }
 
 func httpClient(rt func(*http.Request) (*http.Response, error)) *http.Client {
-	return &http.Client{Transport: roundTripFunc(rt)}
+	return &http.Client{Transport: clientutil.RoundTripFunc(rt)}
 }
 
-type oneConnListener struct{ conn net.Conn }
-
-func (l *oneConnListener) Accept() (net.Conn, error) {
-	c := l.conn
-	if c == nil {
-		return nil, net.ErrClosed
-	}
-	l.conn = nil
-	return c, nil
-}
-func (*oneConnListener) Close() error   { return nil }
-func (*oneConnListener) Addr() net.Addr { return &net.TCPAddr{} }
-
-func muxClient(h http.Handler) *http.Client {
-	dial := func(context.Context, string, string) (net.Conn, error) {
-		c1, c2 := net.Pipe()
-		go func() {
-			_ = (&http.Server{Handler: h, ErrorLog: log.New(io.Discard, "", 0)}).Serve(&oneConnListener{c2})
-		}()
-		return c1, nil
-	}
-	return &http.Client{Transport: &http.Transport{DialContext: dial, DialTLSContext: dial, DisableKeepAlives: true}}
+func muxClient(t *testing.T, h http.Handler) *http.Client {
+	return httptest.NewTestServer(t, h).Client()
 }
 
 func assertOrigin(t *testing.T, r *http.Request, want string) {
@@ -130,8 +135,7 @@ func (f *controlFixtures) onMatch(match map[string]string, handler http.HandlerF
 }
 
 var codeByStatus = map[int]string{
-	400: "invalid_request", 403: "forbidden", 404: "not_found",
-	409: "conflict", 412: "precondition_failed", 428: "precondition_required",
+	403: "forbidden", 404: "not_found", 412: "precondition_failed",
 }
 
 func (f *controlFixtures) find(name string, args map[string]any) http.HandlerFunc {
@@ -241,13 +245,8 @@ func (w *observedOutput) String() string {
 	return w.buffer.String()
 }
 
-func mountDeviceAuth(t *testing.T, mux *http.ServeMux, issuer string,
-	check func(*http.Request), expiresIn, interval int64, tokenHandler http.HandlerFunc,
-) {
+func mountDeviceAuth(t *testing.T, mux *http.ServeMux, issuer string, check func(*http.Request), tokenHandler http.HandlerFunc) {
 	t.Helper()
-	if check == nil {
-		check = func(*http.Request) {}
-	}
 	base := strings.TrimSuffix(issuer, "/")
 	mux.HandleFunc(protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
 		check(r)
@@ -275,7 +274,7 @@ func mountDeviceAuth(t *testing.T, mux *http.ServeMux, issuer string,
 		}
 		writeJSON(w, map[string]any{
 			"device_code": "device-secret", "user_code": "ABCD-EFGH",
-			"verification_uri": issuer + "/activate", "expires_in": expiresIn, "interval": interval,
+			"verification_uri": issuer + "/activate", "expires_in": 3600, "interval": 1,
 		})
 	})
 	mux.HandleFunc("/token-exchange", func(w http.ResponseWriter, r *http.Request) {
@@ -296,7 +295,6 @@ func executeCommand(ctx context.Context, args []string, stdout, stderr io.Writer
 }
 
 func executeCommandWithInput(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, config commandConfig) error {
-	config.Auth.Env = append([]string{"HOLON_ORIGIN="}, config.Auth.Env...)
 	cmd := sharedcli.NewCommand("dev", nil, config.Auth.AppContracts)
 	cmd.AddCommand(newCommands(config)...)
 	cmd.SetArgs(args)
@@ -306,31 +304,64 @@ func executeCommandWithInput(ctx context.Context, args []string, stdin io.Reader
 	return cmd.ExecuteContext(ctx)
 }
 
-type fakeWatcher chan fsnotify.Event
+type fakeWatcher struct {
+	mu      sync.Mutex
+	watched map[string]bool
+	changes chan fsnotify.Event
+}
 
-func (fakeWatcher) Add(string) error                                { return nil }
-func (w fakeWatcher) Close() error                                  { close(w); return nil }
-func (w fakeWatcher) events() (<-chan fsnotify.Event, <-chan error) { return w, nil }
+func (w *fakeWatcher) Close() error                                  { close(w.changes); return nil }
+func (w *fakeWatcher) events() (<-chan fsnotify.Event, <-chan error) { return w.changes, nil }
+func (w *fakeWatcher) Add(dir string) error {
+	_, err := os.Stat(dir)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.watched[canonicalDir(dir)] = err == nil
+	return err
+}
+
+func (w *fakeWatcher) watches(dir string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.watched[dir]
+}
 
 type fakeFiles struct {
 	mu      sync.Mutex
-	watcher fakeWatcher
+	watcher *fakeWatcher
 }
 
 func (f *fakeFiles) watch() (fileWatcher, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.watcher = make(fakeWatcher)
+	f.watcher = &fakeWatcher{watched: map[string]bool{}, changes: make(chan fsnotify.Event)}
 	return f.watcher, nil
 }
 
-func (f *fakeFiles) save(t *testing.T, root string, files map[string]string) {
+// save writes files and deletes removed. As from the operating system, the watcher hears only of changes directly in
+// the directories it watches: of files in a new directory, it hears that the directory was created.
+func (f *fakeFiles) save(t *testing.T, root string, files map[string]string, removed ...string) {
 	t.Helper()
+	changes := map[string]fsnotify.Op{}
+	for name := range files {
+		p := filepath.Join(root, name)
+		for _, err := os.Stat(filepath.Dir(p)); err != nil; _, err = os.Stat(filepath.Dir(p)) {
+			p = filepath.Dir(p)
+		}
+		changes[p] = fsnotify.Create | fsnotify.Write
+	}
 	testfiles.Write(t, root, files)
+	for _, name := range removed {
+		p := filepath.Join(root, name)
+		changes[p] = fsnotify.Remove
+		ok(t, os.Remove(p))
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for name := range files {
-		f.watcher <- fsnotify.Event{Name: filepath.Join(root, name), Op: fsnotify.Write}
+	for _, p := range slices.Sorted(maps.Keys(changes)) {
+		if f.watcher.watches(filepath.Dir(p)) {
+			f.watcher.changes <- fsnotify.Event{Name: p, Op: changes[p]}
+		}
 	}
 }
 
@@ -342,6 +373,7 @@ type runHarness struct {
 	grantHost string
 	onAuth    func(*http.Request)
 	onToken   http.HandlerFunc
+	onGrant   func(*protocol.UploadGrant)
 	files     fakeFiles
 	run       commandConfig
 }
@@ -350,7 +382,7 @@ func (h *runHarness) origin() string { return "https://" + h.baseHost }
 
 func newRunHarness(t *testing.T) *runHarness {
 	t.Helper()
-	h := &runHarness{mux: http.NewServeMux(), registry: &imageRegistry{items: map[string]registryItem{}}, baseHost: testHost}
+	h := &runHarness{mux: http.NewServeMux(), registry: &imageRegistry{items: map[string]registryItem{}, open: map[string]bool{}}, baseHost: testHost}
 	h.control = newControlFixtures(t, h.mux)
 	h.control.on(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, map[string]any{"identity": map[string]any{"issuer": "https://identity.example", "subject": "user-1"}})
@@ -367,17 +399,21 @@ func newRunHarness(t *testing.T) *runHarness {
 		for _, app := range input.Apps {
 			repos[app] = "holon/upload/" + app
 		}
-		writeJSON(w, protocol.UploadGrant{
+		grant := protocol.UploadGrant{
 			Grant: "grant-secret", Registry: testRegistry, Repositories: repos,
 			ExpiresAt: time.Now().Add(time.Hour).Format(time.RFC3339),
-		})
+		}
+		if h.onGrant != nil {
+			h.onGrant(&grant)
+		}
+		writeJSON(w, grant)
 	}, protocol.ToolUploadGrant)
 	mountDeviceAuth(t, h.mux, h.origin()+"/", func(r *http.Request) {
 		assertOrigin(t, r, h.baseHost)
 		if h.onAuth != nil {
 			h.onAuth(r)
 		}
-	}, 3600, 1, func(w http.ResponseWriter, r *http.Request) {
+	}, func(w http.ResponseWriter, r *http.Request) {
 		if h.onToken != nil {
 			h.onToken(w, r)
 			return
@@ -387,24 +423,13 @@ func newRunHarness(t *testing.T) *runHarness {
 	return h
 }
 
-func (h *runHarness) start(t *testing.T)       { t.Helper(); h.init(t, false) }
-func (h *runHarness) startSynced(t *testing.T) { t.Helper(); h.init(t, true) }
-
-func (h *runHarness) init(t *testing.T, synced bool) {
+// start logs in to the installation. It runs, like every test of a command, in a synctest bubble.
+func (h *runHarness) start(t *testing.T) {
 	t.Helper()
-	auth := ClientConfig{
-		Env: []string{"DOCKER_HOST=unix:///tmp/holon-test.sock"}, ConfigDir: t.TempDir(), HTTPClient: muxClient(h.mux),
-	}
-	login := func(t *testing.T) {
-		ok(t, executeCommand(t.Context(), []string{"login", h.origin()}, nil, nil, commandConfig{Auth: auth}))
-		time.Sleep(defaultHTTPTimeout)
-	}
-	if synced {
-		login(t)
-	} else {
-		synctest.Test(t, login)
-	}
-	h.run = commandConfig{RegistryHTTPClient: muxClient(h.registry), Auth: auth, watch: h.files.watch}
+	auth := ClientConfig{ConfigDir: t.TempDir(), HTTPClient: muxClient(t, h.mux)}
+	ok(t, executeCommand(t.Context(), []string{"login", h.origin()}, nil, nil, commandConfig{Auth: auth}))
+	time.Sleep(defaultHTTPTimeout)
+	h.run = commandConfig{RegistryHTTPClient: muxClient(t, h.registry), Auth: auth, watch: h.files.watch}
 }
 
 func startDev(t *testing.T, config commandConfig, args ...string) (stdout, stderr *observedOutput, stop func() error) {
@@ -423,7 +448,8 @@ type registryItem struct {
 type imageRegistry struct {
 	mu        sync.Mutex
 	items     map[string]registryItem
-	uploads   int
+	open      map[string]bool // where the uploads are that nothing was put to
+	uploads   int             // how many something was put to
 	onRequest func(http.ResponseWriter, *http.Request) bool
 }
 
@@ -443,14 +469,18 @@ func (r *imageRegistry) ServeHTTP(w http.ResponseWriter, request *http.Request) 
 	r.mu.Lock()
 	q := request.URL.Query()
 	if repo, _, ok := strings.Cut(p, "/blobs/uploads"); ok {
-		loc, status, blobs := repo+"/blobs/uploads/"+strconv.Itoa(r.uploads), http.StatusAccepted, repo+"/blobs/"
+		loc, status, blobs := repo+"/blobs/uploads/"+rand.Text(), http.StatusAccepted, repo+"/blobs/"
 		if item, held := r.items[q.Get("from")+"/blobs/"+q.Get("mount")]; held {
 			loc, status = blobs+q.Get("mount"), http.StatusCreated
 			r.items[loc] = item
-		} else if request.Method == http.MethodPut {
-			status, r.items[blobs+q.Get("digest")] = http.StatusCreated, registryItem{data: body}
-		} else {
+		} else if request.Method != http.MethodPut {
+			r.open[loc] = true
+		} else if loc = blobs + q.Get("digest"); r.open[p] {
+			delete(r.open, p)
+			status, r.items[loc] = http.StatusCreated, registryItem{data: body}
 			r.uploads++
+		} else {
+			status = http.StatusNotFound
 		}
 		r.mu.Unlock()
 		w.Header().Set("Location", "/v2/"+loc)
@@ -487,6 +517,29 @@ func (r *imageRegistry) ServeHTTP(w http.ResponseWriter, request *http.Request) 
 	_, _ = w.Write(item.data)
 }
 
+// handOutTokens has r ask for a token that the grant buys and that expires after tokenLife, in place of the grant.
+func (r *imageRegistry) handOutTokens() {
+	inner, expires := r.onRequest, map[string]time.Time{}
+	r.onRequest = func(w http.ResponseWriter, request *http.Request) bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if _, grant, _ := request.BasicAuth(); request.URL.Path == "/token" && grant == "grant-secret" {
+			token := rand.Text()
+			expires[token] = time.Now().Add(tokenLife)
+			writeJSON(w, map[string]string{"token": token})
+			return true
+		}
+		if !time.Now().Before(expires[strings.TrimPrefix(request.Header.Get("Authorization"), "Bearer ")]) {
+			repo, _, _ := strings.Cut(strings.TrimPrefix(request.URL.Path, "/v2/"), "/blobs/")
+			w.Header().Set("WWW-Authenticate", `Bearer realm="https://`+testRegistry+`/token",service="registry",scope="repository:`+repo+`:pull,push"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return true
+		}
+		request.SetBasicAuth(protocol.UploadUsername, "grant-secret")
+		return inner(w, request)
+	}
+}
+
 func (r *imageRegistry) add(repo, kind, mediaType string, value any) ocispec.Descriptor {
 	data, isBytes := value.([]byte)
 	if !isBytes {
@@ -506,12 +559,12 @@ func (r *imageRegistry) addManifest(repo, artifactType string, cfg ocispec.Descr
 	})
 }
 
-func (r *imageRegistry) addImage(repo string, config ocispec.ImageConfig) ocispec.Descriptor {
+func (r *imageRegistry) addImage(repo string, config ocispec.ImageConfig, createdBy string) ocispec.Descriptor {
 	layer := r.add(repo, "blobs", ocispec.MediaTypeImageLayer, []byte("system"))
 	platform := ocispec.Platform{OS: "linux", Architecture: "amd64"}
 	cfg := r.add(repo, "blobs", ocispec.MediaTypeImageConfig, ocispec.Image{
 		Platform: platform, Config: config, RootFS: ocispec.RootFS{Type: "layers", DiffIDs: []digest.Digest{layer.Digest}},
-		History: []ocispec.History{{CreatedBy: "original image"}},
+		History: []ocispec.History{{CreatedBy: createdBy}},
 	})
 	img := r.addManifest(repo, "", cfg, []ocispec.Descriptor{layer}, nil)
 	img.Platform = &platform
@@ -519,7 +572,7 @@ func (r *imageRegistry) addImage(repo string, config ocispec.ImageConfig) ocispe
 }
 
 func (r *imageRegistry) addIndex(repo string, config ocispec.ImageConfig) ocispec.Descriptor {
-	return r.add(repo, "manifests", ocispec.MediaTypeImageIndex, ociimage.IndexBytes("", []ocispec.Descriptor{r.addImage(repo, config)}, nil))
+	return r.add(repo, "manifests", ocispec.MediaTypeImageIndex, ociimage.IndexBytes("", []ocispec.Descriptor{r.addImage(repo, config, "original image")}, nil))
 }
 
 func (r *imageRegistry) fetch(repo string) content.Fetcher {
@@ -535,27 +588,66 @@ func (r *imageRegistry) fetch(repo string) content.Fetcher {
 	})
 }
 
-func (r *imageRegistry) addFrozenImage(app string, base digest.Digest) digest.Digest {
-	repo := "holon/upload/" + app
-	image := ocispec.Image{Platform: ocispec.Platform{OS: "linux", Architecture: "amd64"}, Config: ocispec.ImageConfig{WorkingDir: "/app/source"}}
-	var layers []ocispec.Descriptor
-	for _, layer := range []string{"dependencies", "source"} {
-		layers = append(layers, r.add(repo, "blobs", ocispec.MediaTypeImageLayerZstd, []byte(layer+" of "+app)))
-		image.RootFS.DiffIDs = append(image.RootFS.DiffIDs, digest.FromString("tar "+layer+" of "+app))
+// blob returns the overlay that a request names in app's repository.
+func (r *imageRegistry) blob(t *testing.T, app, source string) []byte {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	overlay, held := r.items["holon/upload/"+app+"/blobs/"+source]
+	if !held {
+		t.Errorf("a request names %s, which %s's repository does not hold", source, app)
 	}
-	return r.addManifest(repo, "", r.add(repo, "blobs", ocispec.MediaTypeImageConfig, image), layers,
-		map[string]string{ocispec.AnnotationBaseImageDigest: base.String()}).Digest
+	return overlay.data
+}
+
+// overlay reads the files of the overlay that a request names in app's repository.
+func (r *imageRegistry) overlay(t *testing.T, app, source string) map[string][]byte {
+	t.Helper()
+	files := map[string][]byte{}
+	for _, entry := range readOverlay(t, r.blob(t, app, source)) {
+		files[entry.Name] = entry.held
+	}
+	return files
+}
+
+// release returns the one release record in app's repository.
+func (r *imageRegistry) release(t *testing.T, app string) ocispec.Descriptor {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var releases []ocispec.Descriptor
+	for name, item := range r.items {
+		if strings.HasPrefix(name, "holon/upload/"+app+"/manifests/"+appartifact.ReleasePrefix) {
+			releases = append(releases, content.NewDescriptorFromBytes(item.mediaType, item.data))
+		}
+	}
+	if len(releases) != 1 {
+		t.Fatalf("%s has %d releases", app, len(releases))
+	}
+	return releases[0]
 }
 
 type buildCall struct {
 	app   string
-	plan  runtimecontract.Plan
 	build runtimecontract.Build
 	files map[string][]byte
+	image ocispec.Descriptor
+}
+
+// readSourceRequest reads what r asks an app's pod to do.
+func readSourceRequest[T any](t *testing.T, r *http.Request) (request T) {
+	t.Helper()
+	if kind := r.Header.Get(protocol.HeaderContentType); kind != protocol.MIMEApplicationJSON {
+		t.Errorf("request to %s has a %q body", r.URL.Path, kind)
+	}
+	data, err := io.ReadAll(r.Body)
+	if err = cmp.Or(err, protocol.DecodeJSONStrict(data, &request)); err != nil {
+		t.Errorf("request to %s: %v", r.URL.Path, err)
+	}
+	return request
 }
 
 type buildFixture struct {
-	base                  digest.Digest
 	failure               string
 	contractRan, checkRan *runtimecontract.Ran
 	contractByApp         map[string]*runtimecontract.Ran
@@ -563,18 +655,25 @@ type buildFixture struct {
 	mu                    sync.Mutex
 	sessions, deleted     int
 	running               []protocol.App
+	started               map[string]bool
 	calls                 []buildCall
 }
 
 func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 	t.Helper()
-	f := &buildFixture{base: h.registry.addIndex(protocol.BaseRepository, ocispec.ImageConfig{
-		User: "10001:10001", WorkingDir: "/app", Entrypoint: []string{"/holon-mcp-runtime"}, Labels: map[string]string{"base": "development"},
-		Env: []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/app", "HOLON_RELOAD_DIR=/app/source"},
-	}).Digest}
+	f := &buildFixture{}
 	session := protocol.SessionResponse{
 		Name: buildSessionName, UID: "build-uid", Revision: "1", Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: "True"}},
 	}
+	t.Cleanup(func() {
+		contracts := map[string]buildCall{}
+		for _, call := range f.calls {
+			if contract, read := contracts[call.app]; read && call.build.Freeze != nil {
+				sameProject(t, call.app, contract.files, call.files)
+			}
+			contracts[call.app] = call
+		}
+	})
 	h.control.on(func(w http.ResponseWriter, r *http.Request) {
 		assertOrigin(t, r, "dev."+h.baseHost)
 		var req protocol.AppsRequest
@@ -596,7 +695,7 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 		name := toolArgs(r)["app"]
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		if !slices.ContainsFunc(f.running, func(a protocol.App) bool { return !a.Source && a.Name == name }) {
+		if !slices.ContainsFunc(f.running, func(a protocol.App) bool { return a.Name == name && (!a.Source || f.started[a.Name]) }) {
 			http.NotFound(w, r)
 			return
 		}
@@ -612,24 +711,29 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 		f.mu.Unlock()
 		writeJSON(w, protocol.DeleteSessionResult{Deleted: true})
 	}, protocol.ToolGetSession, protocol.ToolDeleteSession)
+	h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, r *http.Request) {
+		reload := readSourceRequest[runtimecontract.Reload](t, r)
+		if r.PathValue("id") != buildSessionName || reload.Hook {
+			t.Errorf("source request for %s: %+v", r.PathValue("id"), reload)
+		}
+		call := buildCall{app: r.PathValue("app"), build: runtimecontract.Build{Source: reload.Source, Page: reload.Page}}
+		call.files = h.registry.overlay(t, call.app, reload.Source)
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.calls, f.started = append(f.calls, call), map[string]bool{call.app: true}
+		writeJSON(w, protocol.ReloadAppResult{})
+	})
 	h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/build", func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(r.Body)
-		if err != nil || r.PathValue("id") != buildSessionName {
-			t.Errorf("build request for %s: %v", r.PathValue("id"), err)
-			return
+		if r.PathValue("id") != buildSessionName {
+			t.Errorf("build request for %s", r.PathValue("id"))
 		}
-		call := buildCall{app: r.PathValue("app"), files: overlayEntries(t, body)}
-		if err := errors.Join(json.Unmarshal(call.files[runtimecontract.PlanFile], &call.plan), json.Unmarshal(call.files[runtimecontract.BuildFile], &call.build)); err != nil {
-			t.Error(err)
-		}
+		call := buildCall{app: r.PathValue("app"), build: readSourceRequest[runtimecontract.Build](t, r)}
+		call.files = h.registry.overlay(t, call.app, call.build.Source)
 		for _, arg := range call.build.Run {
 			if strings.HasPrefix(arg, ".holon/") && call.files[arg] == nil {
 				t.Errorf("build of %s runs %s, which its overlay lacks", call.app, arg)
 			}
 		}
-		f.mu.Lock()
-		f.calls = append(f.calls, call)
-		f.mu.Unlock()
 		reply := runtimecontract.BuildReply{Ran: cmp.Or(f.contractByApp[call.app], f.contractRan, &runtimecontract.Ran{Stdout: servedContract})}
 		if call.build.Freeze != nil {
 			if f.duringFreeze != nil {
@@ -640,25 +744,74 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 				_, _ = io.WriteString(w, f.failure)
 				return
 			}
-			reply.Ran, reply.Image = cmp.Or(f.checkRan, &runtimecontract.Ran{}), h.registry.addFrozenImage(call.app, f.base).String()
+			call.image = h.registry.addImage("holon/upload/"+call.app, ocispec.ImageConfig{Labels: call.build.Freeze.Labels}, appartifact.FrozenBy)
+			reply.Ran, reply.Image = cmp.Or(f.checkRan, &runtimecontract.Ran{}), call.image.Digest.String()
 		}
+		f.mu.Lock()
+		f.calls = append(f.calls, call)
+		f.mu.Unlock()
 		writeJSON(w, reply)
 	})
 	return f
 }
 
-func assembledImage(t *testing.T, registry *imageRegistry, image string) (index ocispec.Index, manifest ocispec.Manifest, config ocispec.Image) {
+// sameProject checks that the two overlays of a deploy differ only in what the CLI adds to a project, none of which
+// decides an install, so that a pod can use one install for both.
+func sameProject(t *testing.T, app string, contract, frozen map[string][]byte) {
 	t.Helper()
-	repo, ref, _ := strings.Cut(strings.TrimPrefix(image, testRegistry+"/"), "@")
-	read := func(name string, v any) {
-		registry.mu.Lock()
-		defer registry.mu.Unlock()
-		ok(t, json.Unmarshal(registry.items[repo+name].data, v))
+	read := func(overlay map[string][]byte) (fstest.MapFS, []string) {
+		files := fstest.MapFS{}
+		for name, data := range overlay {
+			files[name] = &fstest.MapFile{Data: data}
+		}
+		for name := range overlay {
+			delete(files, path.Dir(name)) // the entry of a folder
+		}
+		steps, err := recipe.Read(files, recipe.Deployment)
+		if err != nil {
+			t.Errorf("%s: %v", app, err)
+		}
+		maps.DeleteFunc(files, func(name string, _ *fstest.MapFile) bool {
+			return slices.ContainsFunc(recipe.Generated, func(dir string) bool { return strings.HasPrefix(name, dir+"/") })
+		})
+		return files, steps.Inputs
 	}
-	read("/manifests/"+ref, &index)
-	read("/manifests/"+index.Manifests[0].Digest.String(), &manifest)
-	read("/blobs/"+manifest.Config.Digest.String(), &config)
-	return index, manifest, config
+	before, installs := read(contract)
+	after, reinstalls := read(frozen)
+	if !reflect.DeepEqual(before, after) || !slices.Equal(installs, reinstalls) {
+		t.Errorf("%s: a deploy sends %v, which installs from %v, and then %v, which installs from %v", app,
+			slices.Sorted(maps.Keys(before)), installs, slices.Sorted(maps.Keys(after)), reinstalls)
+	}
+}
+
+// serveProduction holds the production session deployments write, which starts with the given apps.
+func serveProduction(t *testing.T, h *runHarness, deployed ...protocol.App) *[]protocol.App {
+	t.Helper()
+	h.grantHost = "admin." + h.baseHost
+	h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
+		if toolName(r) == protocol.ToolUpdateSession {
+			var input protocol.UpdateSessionRequest
+			ok(t, json.NewDecoder(r.Body).Decode(&input))
+			deployed = input.Desired.Apps
+		} else if len(deployed) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		writeJSON(w, protocol.SessionResponse{
+			Name: protocol.ProductionName, UID: "production-uid", Apps: deployed, Generation: 1, Revision: "1",
+			Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}},
+		})
+	}, protocol.ToolGetSession, protocol.ToolUpdateSession)
+	return &deployed
+}
+
+// deployedIndex reads the index that image, an app's image in the registry, names.
+func deployedIndex(t *testing.T, registry *imageRegistry, image string) (index ocispec.Index) {
+	t.Helper()
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	ok(t, json.Unmarshal(registry.items[strings.Replace(strings.TrimPrefix(image, testRegistry+"/"), "@", "/manifests/", 1)].data, &index))
+	return index
 }
 
 func descriptorDocument(name string) map[string]any {
@@ -678,20 +831,74 @@ func writeDescriptor(t *testing.T, p string, document map[string]any) {
 	testfiles.Write(t, filepath.Dir(p), map[string]string{filepath.Base(p): string(data)})
 }
 
-func overlayEntries(t *testing.T, overlay []byte) map[string][]byte {
+// serverJSON is the descriptor of an app whose sh.holon extension holds the given fields.
+func serverJSON(name, holon string) string {
+	return `{"name":"io.github.acme/` + name + `","version":"1.0.0","description":"App","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{` + holon + `}}}}`
+}
+
+func pythonApp(dir, name, holon string) map[string]string {
+	return map[string]string{
+		filepath.Join(dir, "server.json"): serverJSON(name, holon), filepath.Join(dir, "server.py"): "from mcp.server import MCPServer\n", filepath.Join(dir, "tools.py"): "first",
+		filepath.Join(dir, "pyproject.toml"): strings.ReplaceAll(alphaProject, "alpha", name), filepath.Join(dir, "uv.lock"): strings.ReplaceAll(alphaLock, "alpha", name),
+	}
+}
+
+type overlayEntry struct {
+	*tar.Header
+	held []byte // a file's bytes, or a link's target
+}
+
+func (e overlayEntry) String() string {
+	switch e.Typeflag {
+	case tar.TypeDir:
+		return "folder"
+	case tar.TypeSymlink:
+		return "link to " + string(e.held)
+	}
+	return fmt.Sprintf("file %o %s", e.Mode, digest.FromBytes(e.held))
+}
+
+func readOverlay(t *testing.T, overlay []byte) (entries []overlayEntry) {
 	t.Helper()
 	decoder := must(zstd.NewReader(bytes.NewReader(overlay)))(t)
 	defer decoder.Close()
-	entries := map[string][]byte{}
 	for archive := tar.NewReader(decoder); ; {
 		header, err := archive.Next()
 		if errors.Is(err, io.EOF) {
 			return entries
 		}
 		ok(t, err)
-		data, _ := io.ReadAll(archive)
-		entries[header.Name] = append(data, header.Linkname...)
+		data := must(io.ReadAll(archive))(t)
+		entries = append(entries, overlayEntry{header, append(data, header.Linkname...)})
 	}
+}
+
+// layOver returns what a pod holds once the entries of source lie over base: each takes the place of what is at its
+// path, and a whiteout that of what it names.
+func layOver(t *testing.T, base, source []overlayEntry) map[string]overlayEntry {
+	t.Helper()
+	tree := map[string]overlayEntry{}
+	for _, entry := range base {
+		tree[entry.Name] = entry
+	}
+	for _, entry := range source {
+		dir, file := path.Split(entry.Name)
+		if above, held := tree[path.Clean(dir)]; dir != "" && (!held || above.Typeflag != tar.TypeDir) {
+			t.Errorf("an overlay puts %s in %s, which is no directory", entry.Name, dir)
+		}
+		name, gone := strings.CutPrefix(file, runtimecontract.WhiteoutPrefix)
+		name = dir + name
+		if gone && (entry.Typeflag != tar.TypeReg || entry.Size != 0) {
+			t.Errorf("the whiteout %s holds %q", entry.Name, entry.held)
+		}
+		if gone || entry.Typeflag != tar.TypeDir {
+			maps.DeleteFunc(tree, func(at string, _ overlayEntry) bool { return at == name || strings.HasPrefix(at, name+"/") })
+		}
+		if !gone {
+			tree[name] = entry
+		}
+	}
+	return tree
 }
 
 func hasClient(files map[string][]byte, slot, token string) bool {
