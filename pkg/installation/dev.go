@@ -481,20 +481,18 @@ func (d *devLoop) apply(ctx context.Context, changed map[string]bool) (bool, boo
 	if err := d.checkOrigin(manifest); err != nil {
 		return false, false, err
 	}
-	manifest.implicitApps = d.manifest.implicitApps
 	manifest.sources = d.manifest.sources
 	manifest.watchManifestDirs = d.manifest.watchManifestDirs
 	if !slices.Contains(manifest.watchManifestDirs, d.manifest.baseDir) {
 		manifest.watchManifestDirs = append(slices.Clone(manifest.watchManifestDirs), d.manifest.baseDir)
 	}
 	apps := d.apps
-	if manifest.implicitApps {
-		apps = nil
-		if manifest.defaultApp != "" {
-			apps = []string{manifest.defaultApp}
-		}
+	if d.manifest.implicitApps {
+		apps, err = manifest.selectApps(nil)
+	} else {
+		err = manifest.discover(apps)
 	}
-	if err := manifest.discover(apps); err != nil {
+	if err != nil {
 		return false, false, err
 	}
 	resolved, err := resolveManifest(ctx, d.buildOptions, manifest, d.session.Apps, apps...)
