@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -32,6 +33,7 @@ import (
 
 	"github.com/holon-sh/cli/internal/testfiles"
 	sharedcli "github.com/holon-sh/cli/pkg/cli"
+	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
@@ -46,6 +48,11 @@ const (
 	testRegistry     = "registry.example"
 	servedContract   = `{"serverInfo":{"name":"example.com/alpha","version":"1","description":"alpha"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"lookup","inputSchema":{"type":"object"}}]}]}}}`
 )
+
+func TestMain(m *testing.M) {
+	_ = os.Unsetenv("HOLON_ORIGIN")
+	m.Run()
+}
 
 func ok(t *testing.T, err error) {
 	t.Helper()
@@ -296,7 +303,6 @@ func executeCommand(ctx context.Context, args []string, stdout, stderr io.Writer
 }
 
 func executeCommandWithInput(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, config commandConfig) error {
-	config.Auth.Env = append([]string{"HOLON_ORIGIN="}, config.Auth.Env...)
 	cmd := sharedcli.NewCommand("dev", nil, config.Auth.AppContracts)
 	cmd.AddCommand(newCommands(config)...)
 	cmd.SetArgs(args)
@@ -306,31 +312,64 @@ func executeCommandWithInput(ctx context.Context, args []string, stdin io.Reader
 	return cmd.ExecuteContext(ctx)
 }
 
-type fakeWatcher chan fsnotify.Event
+type fakeWatcher struct {
+	mu      sync.Mutex
+	watched map[string]bool
+	changes chan fsnotify.Event
+}
 
-func (fakeWatcher) Add(string) error                                { return nil }
-func (w fakeWatcher) Close() error                                  { close(w); return nil }
-func (w fakeWatcher) events() (<-chan fsnotify.Event, <-chan error) { return w, nil }
+func (w *fakeWatcher) Close() error                                  { close(w.changes); return nil }
+func (w *fakeWatcher) events() (<-chan fsnotify.Event, <-chan error) { return w.changes, nil }
+func (w *fakeWatcher) Add(dir string) error {
+	_, err := os.Stat(dir)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.watched[canonicalDir(dir)] = err == nil
+	return err
+}
+
+func (w *fakeWatcher) watches(dir string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.watched[dir]
+}
 
 type fakeFiles struct {
 	mu      sync.Mutex
-	watcher fakeWatcher
+	watcher *fakeWatcher
 }
 
 func (f *fakeFiles) watch() (fileWatcher, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.watcher = make(fakeWatcher)
+	f.watcher = &fakeWatcher{watched: map[string]bool{}, changes: make(chan fsnotify.Event)}
 	return f.watcher, nil
 }
 
-func (f *fakeFiles) save(t *testing.T, root string, files map[string]string) {
+// save writes files and deletes removed. As from the operating system, the watcher hears only of changes directly in
+// the directories it watches: of files in a new directory, it hears that the directory was created.
+func (f *fakeFiles) save(t *testing.T, root string, files map[string]string, removed ...string) {
 	t.Helper()
+	changes := map[string]fsnotify.Op{}
+	for name := range files {
+		p := filepath.Join(root, name)
+		for _, err := os.Stat(filepath.Dir(p)); err != nil; _, err = os.Stat(filepath.Dir(p)) {
+			p = filepath.Dir(p)
+		}
+		changes[p] = fsnotify.Create | fsnotify.Write
+	}
 	testfiles.Write(t, root, files)
+	for _, name := range removed {
+		p := filepath.Join(root, name)
+		changes[p] = fsnotify.Remove
+		ok(t, os.Remove(p))
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for name := range files {
-		f.watcher <- fsnotify.Event{Name: filepath.Join(root, name), Op: fsnotify.Write}
+	for p, op := range changes {
+		if f.watcher.watches(filepath.Dir(p)) {
+			f.watcher.changes <- fsnotify.Event{Name: p, Op: op}
+		}
 	}
 }
 
@@ -663,6 +702,27 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 	return f
 }
 
+// serveProduction holds the production session deployments write, which starts with the given apps.
+func serveProduction(t *testing.T, h *runHarness, deployed ...protocol.App) *[]protocol.App {
+	t.Helper()
+	h.grantHost = "admin." + h.baseHost
+	h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
+		if toolName(r) == protocol.ToolUpdateSession {
+			var input protocol.UpdateSessionRequest
+			ok(t, json.NewDecoder(r.Body).Decode(&input))
+			deployed = input.Desired.Apps
+		} else if len(deployed) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		writeJSON(w, protocol.SessionResponse{
+			Name: protocol.ProductionName, UID: "production-uid", Apps: deployed, Generation: 1, Revision: "1",
+			Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}},
+		})
+	}, protocol.ToolGetSession, protocol.ToolUpdateSession)
+	return &deployed
+}
+
 func assembledImage(t *testing.T, registry *imageRegistry, image string) (index ocispec.Index, manifest ocispec.Manifest, config ocispec.Image) {
 	t.Helper()
 	repo, ref, _ := strings.Cut(strings.TrimPrefix(image, testRegistry+"/"), "@")
@@ -692,6 +752,18 @@ func writeDescriptor(t *testing.T, p string, document map[string]any) {
 	t.Helper()
 	data, _ := json.Marshal(document)
 	testfiles.Write(t, filepath.Dir(p), map[string]string{filepath.Base(p): string(data)})
+}
+
+// serverJSON is the descriptor of an app whose sh.holon extension holds the given fields.
+func serverJSON(name, holon string) string {
+	return `{"name":"io.github.acme/` + name + `","version":"1.0.0","description":"App","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{` + holon + `}}}}`
+}
+
+func pythonApp(dir, name, holon string) map[string]string {
+	return map[string]string{
+		filepath.Join(dir, "server.json"): serverJSON(name, holon), filepath.Join(dir, "server.py"): "from mcp.server import MCPServer\n", filepath.Join(dir, "tools.py"): "first",
+		filepath.Join(dir, "pyproject.toml"): strings.ReplaceAll(alphaProject, "alpha", name), filepath.Join(dir, "uv.lock"): strings.ReplaceAll(alphaLock, "alpha", name),
+	}
 }
 
 func overlayEntries(t *testing.T, overlay []byte) map[string][]byte {

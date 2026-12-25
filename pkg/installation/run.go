@@ -133,10 +133,9 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 	}
 	defer manager.Close()
 	options := config.buildOptions(manager, protocol.DevHost)
-	recordPath := manager.sessionRecordPath(config.manifest, apps)
 	var session, stored protocol.SessionResponse
 	if devOpts.ttl == nil {
-		if name, err := readPrivateFile(recordPath); err == nil &&
+		if name, err := readPrivateFile(manager.sessionRecordPath(config.manifest, apps)); err == nil &&
 			manager.Call(ctx, protocol.DevHost, protocol.ToolRenewSession, protocol.SessionRequest{Session: string(name)}, &session) == nil {
 			stored = session
 		} else {
@@ -155,9 +154,6 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 		buildOptions: options, auth: config.Auth, apps: config.apps, watch: config.watch, manifest: resolved, started: time.Now(),
 		session: session, sent: map[string]string{}, hooked: map[string]string{}, recording: map[string]context.CancelCauseFunc{},
 		prepared: map[string]*typegen.Prepared{}, served: map[string]bool{},
-	}
-	if devOpts.ttl == nil {
-		dev.recordPath = recordPath
 	}
 	if dev.unlock, err = lockSources(resolved); err != nil {
 		return err
@@ -227,7 +223,7 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 		return err
 	}
 	err = dev.run(ctx, stdout)
-	_ = writePrivateFile(manager.sessionRecordPath(dev.manifest, dev.apps), true, []byte(dev.session.Name))
+	dev.recordSession()
 	return err
 }
 
@@ -238,11 +234,7 @@ func deleteSessionWithTimeout(ctx context.Context, manager *Client, name, uid st
 }
 
 func (m *Client) sessionRecordPath(manifest manifestSpec, selection []string) string {
-	keyPath := canonicalFile(manifest.file)
-	if keyPath == "" && manifest.baseDir != "" {
-		keyPath = canonicalDir(manifest.baseDir)
-	}
-	fields := []string{m.baseURL, keyPath}
+	fields := []string{m.baseURL, cmp.Or(manifest.file, manifest.baseDir)}
 	for _, app := range manifest.sources {
 		appPath := app.Path
 		if appPath != "" {
