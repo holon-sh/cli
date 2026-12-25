@@ -316,6 +316,12 @@ func runDeploy(ctx context.Context, selection []string, stdout io.Writer, config
 	accepted, err := replaceExecution(ctx, manager, protocol.ProductionName, current, desired)
 	var ready protocol.SessionResponse
 	if err == nil {
+		// The deploy goes ahead whatever its apps used in development, so a read that fails says nothing.
+		var answer sessionAnswer
+		request := protocol.GetSessionRequest{SessionRequest: protocol.SessionRequest{Session: protocol.ProductionName}}
+		if manager.Call(ctx, protocol.AdminHost, protocol.ToolGetSession, request, &answer) == nil {
+			writePeaks(config.output, answer.Compute, desired.Apps)
+		}
 		ready, err = waitSessionReady(ctx, manager, accepted, config.output)
 	}
 	if err != nil {

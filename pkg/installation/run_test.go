@@ -138,7 +138,10 @@ func TestRunDeployLifecycle(t *testing.T) {
 					session.Apps, session.Operation = released, &protocol.LifecycleOperation{ID: failedOperation}
 					session.Lifecycle = &protocol.LifecycleStatus{ID: failedOperation, Phase: protocol.PhaseFailed, Message: "prod: no such file"}
 				}
-				writeJSON(w, session)
+				writeJSON(w, sessionAnswer{SessionResponse: session, Compute: sessionCompute{Apps: []appCompute{
+					{App: "prod", Effective: &compute{MemoryMiB: 1024}, Peak: &peak{MemoryMiB: 1638, LimitMiB: 2048}},
+					{App: "worker", Effective: &compute{MemoryMiB: 1024}, Peak: &peak{MemoryMiB: 1024, LimitMiB: 2048}},
+				}}})
 			case protocol.ToolUpdateSession:
 				var input protocol.UpdateSessionRequest
 				if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
@@ -221,6 +224,10 @@ func TestRunDeployLifecycle(t *testing.T) {
 		}
 		if strings.Contains(diagnostics.String(), "Timing ") || !strings.Contains(diagnostics.String(), "prod ready") || strings.ContainsAny(diagnostics.String(), "\x1b\r") {
 			t.Fatalf("compact deployment output: %q", diagnostics.String())
+		}
+		if peaks := "prod used 1.6 GiB in development, under a 2 GiB limit, and has 1 GiB in production.\n"; !strings.Contains(diagnostics.String(), peaks) ||
+			strings.Contains(diagnostics.String(), "worker used") {
+			t.Fatalf("deploy said of the apps' peaks in development: %q", diagnostics.String())
 		}
 		wantOutput := "Ready MCP tools (all apps) https://" + h.baseHost + "/mcp hosted MCP https://" + h.baseHost + "/mcp/hosted " +
 			"prod Browser https://" + h.baseHost + "/ MCP https://" + h.baseHost + "/mcp/prod worker MCP https://" + h.baseHost + "/mcp/worker"
