@@ -118,16 +118,12 @@ paths:
       operationId: getPet
       parameters: [{name: id, in: path, required: true, schema: {type: string}}]
       responses:
-        '200': {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Pet'}}}}
+        '200': {description: ok, content: {application/json: {schema: {type: object, required: [name], properties: {name: {type: string}}}}}}
   /adoptions:
     get:
       operationId: watchAdoptions
-      parameters: [{name: shelter, in: query, required: true, schema: {type: string}}]
       responses:
         '200': {description: ok, content: {text/event-stream: {schema: {type: object, properties: {data: {type: string}}}}}}
-components:
-  schemas:
-    Pet: {type: object, required: [name], properties: {name: {type: string}}}
 `
 
 func generateShop(t *testing.T, app, name, alias, orders string, others ...Source) {
@@ -191,7 +187,7 @@ const { caller }: Outputs["orders"]["get_order"] = await apps.orders.get_order(i
 const read: Resources["orders"]["orders://summary"] = await apps.orders.resources["orders://summary"].read();
 const bound = createApps({ orders: { endpoint: process.env.ORDERS_MCP_URL! } });
 const paid = async () => { for await (const { data } of await apps.orders.events.subscribe("order.paid", { id: "1" })) return data.caller; };
-export const adopted = async () => { for await (const { data } of await apps["pet-shop"].events.subscribe("watchAdoptions", { shelter: "1" })) return data.data.trim(); };
+export const adopted = async () => { for await (const { data } of await apps["pet-shop"].events.subscribe("watchAdoptions", {})) return data.data.trim(); };
 const called: { app: string; name: string } = apps.shop.get_order.prepare(input);
 export const filed = apps.orders.attach.prepare({ receipt: { id: "1", mimeType: "text/plain", size: 4, data: "cGFpZA==" } });
 export type Types = [InputTypes["orders"], OutputTypes["orders"], Inputs["shop"]["get_order"], Inputs["pet-shop"]["getPet"]];

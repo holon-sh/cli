@@ -230,23 +230,6 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 	return contract, nil
 }
 
-func paged(list func(cursor string) (any, error)) ([]json.RawMessage, error) {
-	var pages []json.RawMessage
-	for cursor := ""; ; {
-		result, err := list(cursor)
-		if err != nil {
-			return nil, err
-		}
-		page, _ := json.Marshal(result)
-		var next struct{ NextCursor string }
-		_ = json.Unmarshal(page, &next)
-		if pages = append(pages, page); next.NextCursor == "" {
-			return pages, nil
-		}
-		cursor = next.NextCursor
-	}
-}
-
 func (s *Served) Document(name string) (*Document, error) {
 	contract, err := listCatalog(s.Capabilities, s.pages)
 	if err != nil {

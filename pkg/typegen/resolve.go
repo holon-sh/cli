@@ -577,15 +577,29 @@ func listServer(ctx context.Context, address string) (*Served, error) {
 }
 
 func sessionPages(ctx context.Context, session *mcp.ClientSession, method string) ([]json.RawMessage, error) {
-	return paged(func(cursor string) (any, error) {
+	var pages []json.RawMessage
+	for cursor := ""; ; {
+		var result mcp.Result
+		var err error
 		switch method {
 		case "tools/list":
-			return session.ListTools(ctx, &mcp.ListToolsParams{Cursor: cursor})
+			result, err = session.ListTools(ctx, &mcp.ListToolsParams{Cursor: cursor})
 		case "resources/list":
-			return session.ListResources(ctx, &mcp.ListResourcesParams{Cursor: cursor})
+			result, err = session.ListResources(ctx, &mcp.ListResourcesParams{Cursor: cursor})
+		default:
+			result, err = mcp.CallCustomMethod[*listEventsParams, *listEventsResult](ctx, session, method, &listEventsParams{Cursor: cursor})
 		}
-		return mcp.CallCustomMethod[*listEventsParams, *listEventsResult](ctx, session, method, &listEventsParams{Cursor: cursor})
-	})
+		if err != nil {
+			return nil, err
+		}
+		page, _ := json.Marshal(result)
+		var next struct{ NextCursor string }
+		_ = json.Unmarshal(page, &next)
+		if pages = append(pages, page); next.NextCursor == "" {
+			return pages, nil
+		}
+		cursor = next.NextCursor
+	}
 }
 
 func derivesSignatures(origin string) bool {
@@ -962,19 +976,11 @@ func compileOpenAPI(ctx context.Context, p OpenAPI) (*Document, error) {
 		return nil, fmt.Errorf("%s: %w", p, err)
 	}
 	identity := Identity{Name: compiled.Document.Title, Version: cmp.Or(compiled.Document.Version, unversioned)}
-	document, err := liveContract(ctx, "https://openapi.invalid", &identity, &http.Client{Transport: inProcess{server}})
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", p, err)
-	}
-	return document, nil
-}
-
-type inProcess struct{ http.Handler }
-
-func (h inProcess) RoundTrip(request *http.Request) (*http.Response, error) {
-	recorder := httptest.NewRecorder()
-	h.ServeHTTP(recorder, request)
-	return recorder.Result(), nil
+	return liveContract(ctx, "https://openapi.invalid", &identity, &http.Client{Transport: clientutil.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		recorder := httptest.NewRecorder()
+		server.ServeHTTP(recorder, r)
+		return recorder.Result(), nil
+	})})
 }
 
 func endpointClient(alias string, location Endpoint, o Options) *http.Client {
