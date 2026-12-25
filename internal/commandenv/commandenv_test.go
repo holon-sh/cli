@@ -58,3 +58,12 @@ func TestRunStreamingDoesNotWaitForAProcessInAnotherGroup(t *testing.T) {
 		t.Errorf("RunStreaming = %v with output %q after %s", err, &stdout, waited)
 	}
 }
+
+func TestRunStreamingReportsOutputThatCannotBeWritten(t *testing.T) {
+	full := errors.New("no space left")
+	reader, stdout := io.Pipe()
+	_ = reader.CloseWithError(full)
+	if err := RunStreaming(t.Context(), "", "echo", []string{"done"}, nil, stdout, io.Discard); !errors.Is(err, full) {
+		t.Errorf("RunStreaming = %v, want %v", err, full)
+	}
+}
