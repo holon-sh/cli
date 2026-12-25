@@ -13,13 +13,13 @@ import (
 	"github.com/holon-sh/cli/internal/clientutil"
 )
 
-const version = "v0.0.1-dev.10"
+const version = "v0.0.2"
 
 var libraries = map[string]struct{ target, sha256 string }{
-	"darwin_amd64": {"x86_64-apple-darwin", "83fe02bab09c86f357fa7a8d143e4e8a0b1a15c4b593b4e26e214af5f86689a0"},
-	"darwin_arm64": {"aarch64-apple-darwin", "86f04f750ff312f09b05dadce7b605d15e0f872ae91544e48486955c529cf3b1"},
-	"linux_amd64":  {"x86_64-unknown-linux-gnu", "f155d365d6a6b9ff11b1102963d5b2d80a33cc3a9b890ed741b0abe249295cba"},
-	"linux_arm64":  {"aarch64-unknown-linux-gnu", "a80df06ffc96e4ae686c2fab182b470ed3d6ae79969cdf5db080acb8392eef7a"},
+	"darwin_amd64": {"x86_64-apple-darwin", "ecaaa01c92495863b62ce7e1e241a9c96341661508c5e480a3ce9550a91465d7"},
+	"darwin_arm64": {"aarch64-apple-darwin", "ea605d328edf733390a0bb43dba9a07b013b589885ca5b096a0400f718366775"},
+	"linux_amd64":  {"x86_64-unknown-linux-gnu", "181ac4d368ce1a9b783eb01e793fb06cc181e5c442827306319d13bc189460f3"},
+	"linux_arm64":  {"aarch64-unknown-linux-gnu", "8c91e372d8d430675ea1d01c7aaec977b70336267468c6cc3f282817199524b5"},
 }
 
 func main() {
