@@ -926,7 +926,7 @@ var app = holon.MustNewApp(holon.AppConfig{PageDir: "dist"})
 		t.Fatalf("deployed %d apps from %d builds, want one from a contract and a build", len(deployed), len(builds.calls))
 	}
 	compile, start := []string{"go", "build", "-buildvcs=false", "-trimpath", "-ldflags=-s -w", "-o", ".holon/server", "."}, []string{".holon/server"}
-	install := runtimecontract.Install{Commands: [][]string{{"go", "mod", "download"}, {"npm", "install"}}}
+	install := runtimecontract.Install{Commands: [][]string{{"npm", "install"}}}
 	contract, build := builds.calls[0], builds.calls[1]
 	if want := (runtimecontract.Plan{Install: install, Prepare: [][]string{compile}, Start: start}); !reflect.DeepEqual(contract.plan, want) {
 		t.Errorf("contract plan = %+v, want %+v", contract.plan, want)

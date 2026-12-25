@@ -829,14 +829,13 @@ var app = holon.MustNewApp(holon.AppConfig{PageDir: "dist"})
 			}
 		}
 		compile, start := []string{"go", "build", "-buildvcs=false", "-trimpath", "-ldflags=-s -w", "-o", ".holon/server", "."}, []string{".holon/server"}
-		download := []string{"go", "mod", "download"}
-		withPage := runtimecontract.Install{Commands: [][]string{download, {"npm", "install"}}}
+		withPage := runtimecontract.Install{Commands: [][]string{{"npm", "install"}}}
 		want := map[string][]runtimecontract.Plan{
 			"orders": {
 				{Install: withPage, Prepare: [][]string{compile}, Start: start},
 				{Install: withPage, Prepare: [][]string{{"npm", "run", "build"}, compile}, Start: start},
 			},
-			"plain": {{Install: runtimecontract.Install{Commands: [][]string{download}}, Prepare: [][]string{compile}, Start: start}},
+			"plain": {{Prepare: [][]string{compile}, Start: start}},
 		}
 		if !reflect.DeepEqual(plans, want) {
 			t.Errorf("plans = %+v, want %+v", plans, want)

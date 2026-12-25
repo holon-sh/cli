@@ -76,13 +76,13 @@ func readProject(source fs.FS, files []string, entry string, hasNodeHook bool) (
 		}
 	case slices.Contains(files, "go.mod") && (ext == ".go" || entry == ""):
 		const server = ".holon/server"
-		download, compile := [][]string{{"go", "mod", "download"}}, [][]string{{"go", "build", "-buildvcs=false", "-trimpath", "-ldflags=-s -w", "-o", server, "."}}
+		compile := [][]string{{"go", "build", "-buildvcs=false", "-trimpath", "-ldflags=-s -w", "-o", server, "."}}
 		r = Recipe{
 			Inputs: keep(files, func(n string) bool {
 				return slices.Contains([]string{"go.mod", "go.sum", "go.work", "go.work.sum"}, path.Base(n))
 			}),
-			Install: download, Compile: compile, Start: []string{server},
-			Deploy: Deploy{Install: download, Build: compile, Freeze: runtimecontract.Freeze{Dependencies: []string{server}}},
+			Compile: compile, Start: []string{server},
+			Deploy: Deploy{Build: compile, Freeze: runtimecontract.Freeze{Dependencies: []string{server}}},
 		}
 	case ext == ".py", ext == ".go", !slices.Contains(files, "package.json"):
 		return Recipe{}, errors.New("found neither go.mod, package.json nor pyproject.toml")
