@@ -3,9 +3,9 @@ package commandenv
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strings"
 	"syscall"
@@ -33,15 +33,20 @@ func RunStreaming(ctx context.Context, dir, executable string, args []string, en
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		return nil
 	}
-	// A process that the command left behind may hold its output open, and once the command itself has exited, ctx no
-	// longer ends the wait for that output.
+	// Once the command has exited, ctx no longer ends the wait for its output, which a process it left behind may hold
+	// open.
 	cmd.Cancel, cmd.WaitDelay = endGroup, time.Second
-	err := cmd.Run()
-	if cmd.Process != nil {
+	err := cmd.Start()
+	if err == nil {
+		// The ID of the group is free for other processes once the command has exited and the group is empty, so the group
+		// is ended before the wait for the rest of the output.
+		var state *os.ProcessState
+		state, err = cmd.Process.Wait()
 		_ = endGroup()
-	}
-	if errors.Is(err, exec.ErrWaitDelay) {
-		err = ctx.Err()
+		_ = cmd.Wait()
+		if err == nil && !state.Success() {
+			err = &exec.ExitError{ProcessState: state}
+		}
 	}
 	if err != nil {
 		return cmp.Or(ctx.Err(), fmt.Errorf("%s: %w", executable, err))

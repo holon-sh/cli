@@ -48,3 +48,13 @@ func TestRunStreamingEndsWhatTheCommandLeavesBehind(t *testing.T) {
 		})
 	}
 }
+
+func TestRunStreamingDoesNotWaitForAProcessInAnotherGroup(t *testing.T) {
+	const script = `my $child = fork; if (!$child) { sleep 30; exit } setpgrp($child, $child); print "done\n"`
+	var stdout bytes.Buffer
+	start := time.Now()
+	err := RunStreaming(t.Context(), "", "perl", []string{"-e", script}, nil, &stdout, io.Discard)
+	if waited := time.Since(start); err != nil || stdout.String() != "done\n" || waited > 20*time.Second {
+		t.Errorf("RunStreaming = %v with output %q after %s", err, &stdout, waited)
+	}
+}
