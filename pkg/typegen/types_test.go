@@ -626,6 +626,10 @@ func TestCheckWithoutGeneratedClients(t *testing.T) {
 		t.Cleanup(func() { _ = os.Chmod(app, 0o755) })
 		accepts(t, app)
 		ok(t, os.Chmod(app, 0o755))
+		accepts(t, app)
+		if _, err := os.Stat(filepath.Join(app, "tsconfig.tsbuildinfo")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("incremental check wrote tsconfig.tsbuildinfo: %v", err)
+		}
 
 		put(t, app, "src/main.ts", "import { apps } from \"#holon-sh\";\nexport const orders = apps.orders;\n")
 		if output, err := check(t, app); err == nil || !strings.Contains(output, "Property 'orders' does not exist") {

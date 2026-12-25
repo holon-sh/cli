@@ -1,5 +1,5 @@
 // Runs the application's own TypeScript, adding deploy hooks its tsconfig.json leaves out.
-const cp = require("node:child_process"), fs = require("node:fs"), p = require("node:path"), { pathToFileURL } = require("node:url");
+const cp = require("node:child_process"), fs = require("node:fs"), os = require("node:os"), p = require("node:path"), { pathToFileURL } = require("node:url");
 const { resolve } = require("node:module").createRequire(p.join(process.cwd(), "package.json"));
 const [mode, ...args] = process.argv.slice(1); // tsc FLAG... or hooks FILE...
 const overlayDir = process.env.HOLON_CHECK_CLIENTS;
@@ -40,8 +40,10 @@ function readOverlay(root, overlayRoot) {
 
 function patchFS(cwd, overlayRoot) {
   const bases = [...new Set([cwd, process.cwd()])];
-  const { existsSync, statSync, lstatSync, readFileSync, readdirSync, realpathSync } = fs;
+  const { existsSync, statSync, lstatSync, readFileSync, readdirSync, realpathSync, openSync } = fs;
   const realpathNative = realpathSync.native;
+  const writeFlags = fs.constants.O_WRONLY | fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_TRUNC;
+  const isWrite = flags => typeof flags === "string" ? /[wa+]/.test(flags) : typeof flags === "number" && Boolean(flags & writeFlags);
   const remap = target => {
     if (typeof target !== "string" && !Buffer.isBuffer(target)) return undefined;
     const text = String(target);
@@ -73,6 +75,8 @@ function patchFS(cwd, overlayRoot) {
   fs.readFileSync = mappedCall(readFileSync);
   fs.realpathSync = virtualRealpath(realpathSync);
   if (realpathNative) fs.realpathSync.native = virtualRealpath(realpathNative);
+  fs.mkdirSync = fs.writeFileSync = fs.unlinkSync = fs.utimesSync = () => undefined;
+  fs.openSync = (target, flags, mode) => isWrite(flags) ? openSync(os.devNull, "w") : openSync(target, flags, mode);
   fs.readdirSync = (target, opts) => {
     const hit = remap(target);
     let entries;
@@ -103,7 +107,7 @@ async function checkProject(cwd, config, hooks) {
     if (!require(resolve("typescript"))?.sys) throw unsupportedCompilerError(version);
     patchFS(cwd, overlayDir);
     const bin = tscBin();
-    process.argv = [process.execPath, bin, ...args, "--tsBuildInfoFile", p.join(overlayDir, ".tsbuildinfo")];
+    process.argv = [process.execPath, bin, ...args];
     require(bin);
     return;
   }
