@@ -119,6 +119,12 @@ paths:
       parameters: [{name: id, in: path, required: true, schema: {type: string}}]
       responses:
         '200': {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/Pet'}}}}
+  /adoptions:
+    get:
+      operationId: watchAdoptions
+      parameters: [{name: shelter, in: query, required: true, schema: {type: string}}]
+      responses:
+        '200': {description: ok, content: {text/event-stream: {schema: {type: object, properties: {data: {type: string}}}}}}
 components:
   schemas:
     Pet: {type: object, required: [name], properties: {name: {type: string}}}
@@ -185,6 +191,7 @@ const { caller }: Outputs["orders"]["get_order"] = await apps.orders.get_order(i
 const read: Resources["orders"]["orders://summary"] = await apps.orders.resources["orders://summary"].read();
 const bound = createApps({ orders: { endpoint: process.env.ORDERS_MCP_URL! } });
 const paid = async () => { for await (const { data } of await apps.orders.events.subscribe("order.paid", { id: "1" })) return data.caller; };
+export const adopted = async () => { for await (const { data } of await apps["pet-shop"].events.subscribe("watchAdoptions", { shelter: "1" })) return data.data.trim(); };
 const called: { app: string; name: string } = apps.shop.get_order.prepare(input);
 export const filed = apps.orders.attach.prepare({ receipt: { id: "1", mimeType: "text/plain", size: 4, data: "cGFpZA==" } });
 export type Types = [InputTypes["orders"], OutputTypes["orders"], Inputs["shop"]["get_order"], Inputs["pet-shop"]["getPet"]];
@@ -260,7 +267,7 @@ await close();
 		`apps.orders.attach({ receipt: { id: "1", mimeType: "text/plain", size: 4 } });`, `apps.orders.attach({ receipt: { type: "text/plain", size: 4, stream: "paid" } });`,
 		`apps.orders.attach.prepare({ receipt: new Blob(["paid"]) });`,
 		`apps.orders.resources["orders://other"];`, `(await apps.orders.resources["orders://summary"].read()).total;`,
-		`apps.orders.events.subscribe("order.paid", { order: "1" });`, `(await apps["pet-shop"].getPet({ id: "1" })).nmae;`,
+		`apps.orders.events.subscribe("order.paid", { order: "1" });`, `(await apps["pet-shop"].getPet({ id: "1" })).nmae;`, `apps["pet-shop"].events.subscribe("watchAdoptions", {});`,
 		`apps["pet-shop"].resources["orders://summary"];`, `apps.shop.get_order({ id: "1" });`,
 		`apps.shop.get_order.prepare({ order: "1" });`, `createApps({ shop: { endpoint: "" } });`,
 		`apps.asApp().asApp();`, `createApps({ orders: { endpoint: "" } }).asApp();`,

@@ -20,6 +20,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/ociimage"
@@ -135,10 +136,6 @@ func fakeRun(results map[string]any) func(context.Context, string, string, strin
 	}
 }
 
-type registryResponse func(*http.Request) (*http.Response, error)
-
-func (r registryResponse) RoundTrip(req *http.Request) (*http.Response, error) { return r(req) }
-
 func imageTransport(t *testing.T, metadata *Metadata, auth, corrupt bool) http.RoundTripper {
 	t.Helper()
 	type doc struct {
@@ -158,7 +155,7 @@ func imageTransport(t *testing.T, metadata *Metadata, auth, corrupt bool) http.R
 	}
 	index.SchemaVersion = 2
 	docs["1.0.0"] = docs[add(ocispec.MediaTypeImageIndex, index).Digest.String()]
-	return registryResponse(func(r *http.Request) (*http.Response, error) {
+	return clientutil.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		rec, cl := httptest.NewRecorder(), int64(-1)
 		if auth {
 			if user, password, ok := r.BasicAuth(); !ok || user != "user" || password != "secret" {
@@ -998,7 +995,7 @@ func TestRegistrySourceResolution(t *testing.T) {
 	original := append([]byte(" "), mustJSON(t, ordersMetadata())...)
 	defaultImg := imageTransport(t, ordersMetadata(), false, false)
 	var img http.RoundTripper
-	client := &http.Client{Transport: registryResponse(func(r *http.Request) (*http.Response, error) {
+	client := &http.Client{Transport: clientutil.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		switch r.URL.Host {
 		case "images.example":
 			return img.RoundTrip(r)

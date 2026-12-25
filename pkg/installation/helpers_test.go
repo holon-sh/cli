@@ -32,6 +32,7 @@ import (
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2/content"
 
+	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/appartifact"
 	sharedcli "github.com/holon-sh/cli/pkg/cli"
@@ -85,7 +86,7 @@ func writeJSON(w http.ResponseWriter, value any) {
 }
 
 func httpClient(rt func(*http.Request) (*http.Response, error)) *http.Client {
-	return &http.Client{Transport: roundTripFunc(rt)}
+	return &http.Client{Transport: clientutil.RoundTripFunc(rt)}
 }
 
 func muxClient(t *testing.T, h http.Handler) *http.Client {
