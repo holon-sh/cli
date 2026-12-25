@@ -1,5 +1,6 @@
 import { after, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
+import { subscribe } from "node:diagnostics_channel";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,18 +10,20 @@ const write = (name, value) => writeFileSync(join(dir, name), typeof value === "
 after(() => rmSync(dir, { recursive: true }));
 function fakeHolon(dir, args) {
   const fs = require("node:fs"), file = (name) => `${dir}/${name}`, flag = (name) => args[args.indexOf(name) + 1];
+  const read = (name) => fs.readFileSync(file(name), "utf8");
   fs.appendFileSync(file("calls"), args.join(" ") + "\n");
-  const sessions = JSON.parse(fs.readFileSync(file("sessions.json"), "utf8"));
+  const sessions = JSON.parse(read("sessions.json"));
   if (args[2] === "session" && sessions[args[4]]) sessions[args[4]] = "deleting";
   if (args[2] === "dev") {
-    JSON.parse(fs.readFileSync(file("progress"), "utf8")).forEach((chunk, index) => {
-      if (index) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
-      fs.writeSync(2, chunk);
-    });
-    const failure = fs.readFileSync(file("fail"), "utf8");
+    for (const [output, reports] of JSON.parse(read("progress"))) {
+      fs.writeSync(2, output);
+      // Go on once Holon Cloud has received that many reports. Without a limit, a report that never comes would hang the test.
+      for (let tries = 0; tries < 3000 && Number(read("received")) < reports; tries++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
+    const failure = read("fail");
     if (failure) { process.stderr.write(failure); process.exitCode = 1; return; }
     sessions[flag("--session")] = new Date(Date.parse("2026-12-17T18:03:00Z") + parseInt(flag("--ttl")) * 3600 * 1000).toISOString();
-    process.stdout.write(JSON.stringify({ ...JSON.parse(fs.readFileSync(file("session.json"), "utf8")), expiresAt: sessions[flag("--session")] }));
+    process.stdout.write(JSON.stringify({ ...JSON.parse(read("session.json")), expiresAt: sessions[flag("--session")] }));
   }
   fs.writeFileSync(file("sessions.json"), JSON.stringify(sessions));
 }
@@ -36,7 +39,8 @@ const session = {
   endpoints: [{ name: "website", url: "https://preview.test/mcp/website" }],
   pages: [{ name: "website", url: "https://preview.test/" }, { name: "docs", url: "https://preview.test/docs/" }],
 };
-const built = ["website building\ndocs building\nagent building\ngithub building\n", "website ready in 38.2 s\ndocs ready in 40.0 s\nagent ready in 0.6 s\ngithub ready in 0.6 s\n"];
+const started = "website building\ndocs building\nagent building\ngithub building\n";
+const finished = "website ready in 38.2 s\ndocs ready in 40.0 s\nagent ready in 0.6 s\ngithub ready in 0.6 s\n";
 const ready = {
   state: "ready", sha: "abc", kept: false, origin: "https://preview.test", expires: "2026-12-24T18:03:00.000Z",
   apps: [
@@ -45,10 +49,12 @@ const ready = {
   ],
 };
 
-let cloud, imports = 0;
+let cloud, holonExit, imports = 0;
+// The action handles holon's exit before an immediate runs.
+subscribe("child_process", ({ process: holon }) => { holonExit = new Promise((resolve) => holon.once("close", () => setImmediate(resolve))); });
 beforeEach(() => {
-  cloud = { reports: [], sweeps: 0, delay: 0, answer: () => "posted" };
-  write("session.json", session); write("sessions.json", "{}"); write("progress", built); write("fail", ""); write("summary", "");
+  cloud = { received: 0, reports: [], sweeps: 0, answer: () => "posted" };
+  write("received", "0"); write("session.json", session); write("sessions.json", "{}"); write("progress", [[started + finished, 0]]); write("fail", ""); write("summary", "");
 });
 
 globalThis.fetch = async (url, { headers, body } = {}) => {
@@ -62,9 +68,9 @@ globalThis.fetch = async (url, { headers, body } = {}) => {
   const { name, arguments: { token, preview } } = JSON.parse(body).params;
   assert.equal(token, "job-token");
   if (name === "expire_previews") { cloud.sweeps++; return Response.json({ result: { structuredContent: { delivery: "posted", body: "" } } }); }
-  await new Promise((resolve) => setTimeout(resolve, preview.state === "building" ? cloud.delay : 0));
+  write("received", `${++cloud.received}`);
+  const delivery = await cloud.answer(preview);
   cloud.reports.push(preview);
-  const delivery = cloud.answer(preview);
   if (delivery === "error") return Response.json({ result: { isError: true, content: [{ text: "Error executing tool report_preview: GitHub answered 502" }] } });
   return Response.json({ result: { structuredContent: { delivery, body: `${preview.state} body` } } });
 };
@@ -89,9 +95,10 @@ const sessions = () => JSON.parse(readFileSync(join(dir, "sessions.json"), "utf8
 const building = (...apps) => ({ state: "building", sha: "abc", kept: false, apps });
 
 test("opened reports each app as it builds, then its page, the MCP endpoint and the expiry, with the job's token for Holon", async () => {
-  cloud.delay = 500;
+  write("progress", [[started, 2], [finished, 0]]);
+  // Holon finishes while Holon Cloud still handles the report of the apps building, so no report of its last lines follows.
+  cloud.answer = async ({ state, apps }) => { if (state === "building" && apps.length) await holonExit; return "posted"; };
   assert.deepEqual(await act(), [dev]);
-  await new Promise((resolve) => setTimeout(resolve, 3 * cloud.delay));
   assert.deepEqual(cloud.reports, [building(), building(...session.apps.map(({ name }) => ({ name, state: "building" }))), ready]);
 });
 
@@ -99,22 +106,22 @@ test("a ready preview reports only the apps this run built, and passes apps and 
   const others = Array.from({ length: 368 }, (_, index) => ({ name: `app-${index}` }));
   const pages = [{ name: "app-0", url: "https://preview.test/app-0/" }, { name: "directory", url: "https://preview.test/directory/" }];
   write("session.json", { ...session, apps: [...others, { name: "directory" }], pages });
-  write("progress", ["directory building\n", "directory ready in 10.2 s\n"]);
+  write("progress", [["directory building\ndirectory ready in 10.2 s\n", 0]]);
   assert.deepEqual(await act({ apps: " directory  docs ", ref: "v0.0.1-dev.104" }), [dev.replace("latest dev", "0.0.1-dev.104 dev directory docs")]);
   assert.deepEqual(cloud.reports.at(-1).apps, [{ name: "directory", state: "ready", seconds: 10, path: "/directory/" }]);
 });
 
 test("a failed push reports each app's state as it changes, a failed app's output and holon's reason, and fails the job", async () => {
   const long = ["x".repeat(1500), "y".repeat(1500)];
-  write("progress", ["website building\ndocs building\n", `docs failed: npm install: exit status 1\n  npm error 404\n  not found\nagent failed\n  ${long.join("\n  ")}\n`]);
+  write("progress", [["website building\ndocs building\n", 2], [`docs failed: npm install: exit status 1\n  npm error 404\n  not found\nagent failed\n  ${long.join("\n  ")}\n`, 3]]);
   write("fail", "holon: an app did not start from its source\n");
   await act({ sha: "def", fail: true });
   const failed = [
     { name: "docs", state: "failed", reason: "npm install: exit status 1", output: "npm error 404\nnot found" },
     { name: "agent", state: "failed", output: long.join("\n").slice(-2000) },
   ];
-  assert.deepEqual(cloud.reports.slice(-2), [
-    { ...building({ name: "website", state: "building" }, ...failed), sha: "def" },
+  assert.deepEqual(cloud.reports, [
+    ...[[], ["website", "docs"].map((name) => ({ name, state: "building" })), [{ name: "website", state: "building" }, ...failed]].map((apps) => ({ ...building(...apps), sha: "def" })),
     { state: "failed", sha: "def", kept: false, apps: [{ name: "website", state: "building" }, ...failed], error: "holon: an app did not start from its source" },
   ]);
   const refusal = "holon: acme.holon.tools does not trust subject repo:acme/website:pull_request; connect it at https://holon.tools/cloud/?connect=acme.holon.tools";
