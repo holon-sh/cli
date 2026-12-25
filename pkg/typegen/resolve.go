@@ -971,11 +971,15 @@ func compileOpenAPI(ctx context.Context, p OpenAPI) (*Document, error) {
 		return nil, fmt.Errorf("%s: %w", p, err)
 	}
 	identity := Identity{Name: compiled.Document.Title, Version: cmp.Or(compiled.Document.Version, unversioned)}
-	return liveContract(ctx, "https://openapi.invalid", &identity, &http.Client{Transport: clientutil.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+	document, err := liveContract(ctx, "https://openapi.invalid", &identity, &http.Client{Transport: clientutil.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		recorder := httptest.NewRecorder()
 		server.ServeHTTP(recorder, r)
 		return recorder.Result(), nil
 	})})
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", p, err)
+	}
+	return document, nil
 }
 
 func endpointClient(alias string, location Endpoint, o Options) *http.Client {
