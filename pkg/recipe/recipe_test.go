@@ -258,6 +258,14 @@ func TestRead(t *testing.T) {
 			want:  Recipe{Inputs: []string{"package.json"}, Install: [][]string{{"npm", "install"}}, Build: [][]string{{"npm", "run", "build"}}, Serve: node, Deploy: built},
 		},
 		{
+			name:  "python server beside a go tool in src",
+			files: map[string]string{"go.mod": "", "src/server.go": "", "pyproject.toml": "", "uv.lock": "", "server.py": ""},
+			want: Recipe{
+				Inputs: []string{"pyproject.toml", "uv.lock"}, Install: [][]string{{"uv", "sync"}}, Serve: []string{".venv/bin/python", "-m", "holon.serve"},
+				Deploy: Deploy{Install: [][]string{{"uv", "sync", "--locked", "--no-dev"}}, Freeze: runtimecontract.Freeze{Dependencies: []string{".venv"}}},
+			},
+		},
+		{
 			name:  "go server beside a pyproject.toml",
 			files: map[string]string{"go.mod": "", "pyproject.toml": "", "uv.lock": "", "server.go": ""},
 			want: Recipe{
