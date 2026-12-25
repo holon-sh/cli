@@ -219,7 +219,7 @@ func (r rootFilesFS) ReadDir(name string) ([]fs.DirEntry, error) {
 		return nil, err
 	}
 	return slices.DeleteFunc(entries, func(e fs.DirEntry) bool {
-		return e.IsDir() || slices.Contains([]string{"pyproject.toml", "requirements.txt", "poetry.lock", "pdm.lock", "uv.lock"}, e.Name())
+		return e.IsDir() || slices.Contains([]string{"go.mod", "pyproject.toml", "requirements.txt", "poetry.lock", "pdm.lock", "uv.lock"}, e.Name())
 	}), nil
 }
 
@@ -227,7 +227,7 @@ func (p Project) nodePackageManager() string {
 	if !typegen.IsFile(filepath.Join(p.Dir, "package.json")) {
 		return "npm"
 	}
-	r, err := recipe.Read(rootFilesFS{os.DirFS(p.Dir)})
+	r, err := recipe.Read(rootFilesFS{os.DirFS(p.Dir)}, "")
 	if err == nil && len(r.Install) > 0 && len(r.Install[0]) > 0 {
 		return r.Install[0][0]
 	}

@@ -956,7 +956,7 @@ func (m *Client) postOverlay(ctx context.Context, session, app, route, overlay s
 
 func overlayPlan(root, entry string, page bool) (runtimecontract.Plan, []string, error) {
 	source := os.DirFS(root)
-	steps, err := recipe.Read(source)
+	steps, err := recipe.Read(source, entry)
 	if err != nil {
 		return runtimecontract.Plan{}, nil, err
 	}
@@ -969,9 +969,15 @@ func overlayPlan(root, entry string, page bool) (runtimecontract.Plan, []string,
 		_, _ = fmt.Fprintf(inputs.Hash(), "%s\x00%d\x00", name, len(data))
 		_, _ = inputs.Hash().Write(data)
 	}
-	plan := runtimecontract.Plan{Install: runtimecontract.Install{Inputs: inputs.Digest().String(), Commands: steps.Install}, Start: slices.Concat(steps.Serve, []string{entry})}
-	if page {
-		plan.Prepare = steps.Build
+	plan := runtimecontract.Plan{
+		Install: runtimecontract.Install{Inputs: inputs.Digest().String(), Commands: steps.Install},
+		Prepare: steps.Compile,
+		Start:   steps.Start,
 	}
-	return plan, steps.PreDeploy, nil
+	if page {
+		plan.Prepare = slices.Concat(steps.Build, steps.Compile)
+	} else if len(steps.Build) > 0 && len(steps.Compile) > 0 {
+		err = stubEmbeds(root, root)
+	}
+	return plan, steps.PreDeploy, err
 }

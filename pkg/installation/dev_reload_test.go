@@ -765,6 +765,61 @@ func TestDevPreDeployHookAndBindings(t *testing.T) {
 	})
 }
 
+func TestDevGoSourceApp(t *testing.T) {
+	const goMod = "module example.com/app\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n"
+	withReload(t, true, []map[string]string{{
+		manifestFileName:      "apps:\n- name: orders\n  path: ./orders\n- name: plain\n  path: ./plain\n",
+		"orders/go.mod":       goMod,
+		"orders/server.json":  `{"name":"io.github.acme/orders","version":"0.1.0","description":"Orders"}`,
+		"orders/package.json": `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-ui":"^0.0.1"}}`,
+		"orders/server.go": `package main
+
+import (
+	"embed"
+
+	holon "github.com/holon-sh/sdk-go"
+)
+
+//go:embed all:dist/*
+var page embed.FS
+
+var app = holon.MustNewApp(holon.AppConfig{Page: page})
+`,
+		"plain/go.mod":      goMod,
+		"plain/server.json": `{"name":"io.github.acme/plain","version":"0.1.0","description":"Plain"}`,
+		"plain/server.go":   "package main\n\nimport holon \"github.com/holon-sh/sdk-go\"\n\nvar app = holon.MustNewApp(holon.AppConfig{})\n",
+	}}, func(t *testing.T, f *reloadFixture) {
+		plans, stubbed, client := map[string][]runtimecontract.Plan{}, []bool{}, false
+		for _, r := range f.reloadRequests() {
+			files := overlayEntries(t, r.body)
+			var plan runtimecontract.Plan
+			ok(t, json.Unmarshal(files[runtimecontract.PlanFile], &plan))
+			plan.Install.Inputs = ""
+			plans[r.App] = append(plans[r.App], plan)
+			if r.App == "orders" {
+				_, stub := files["dist/stub"]
+				stubbed, client = append(stubbed, stub), hasClient(files, "generated/holon-ui", "lookup")
+			}
+		}
+		compile, start := []string{"go", "build", "-buildvcs=false", "-trimpath", "-ldflags=-s -w", "-o", ".holon/server", "."}, []string{".holon/server"}
+		download := []string{"go", "mod", "download"}
+		withPage := runtimecontract.Install{Commands: [][]string{download, {"npm", "install"}}}
+		want := map[string][]runtimecontract.Plan{
+			"orders": {
+				{Install: withPage, Prepare: [][]string{compile}, Start: start},
+				{Install: withPage, Prepare: [][]string{{"npm", "run", "build"}, compile}, Start: start},
+			},
+			"plain": {{Install: runtimecontract.Install{Commands: [][]string{download}}, Prepare: [][]string{compile}, Start: start}},
+		}
+		if !reflect.DeepEqual(plans, want) {
+			t.Errorf("plans = %+v, want %+v", plans, want)
+		}
+		if !slices.Equal(stubbed, []bool{true, false}) || !client {
+			t.Errorf("embedded page stubbed = %v, want only before its build; typed client in the last upload = %t", stubbed, client)
+		}
+	})
+}
+
 func TestDevReloadWithoutManifest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		parent := must(filepath.EvalSymlinks(t.TempDir()))(t)
@@ -1111,8 +1166,8 @@ func TestDevReloadWithoutManifest(t *testing.T) {
 	t.Run("discovery watcher ignores unrelated file removal, detects new holon.yaml, and watches child dirs across root server.json removal", func(t *testing.T) {
 		root := must(filepath.EvalSymlinks(t.TempDir()))(t)
 		testfiles.Write(t, root, map[string]string{
-			"server.json":  `{"name":"io.github.acme/rootapp","version":"1.0.0","description":"Root"}`,
-			"notes":        "hello\n",
+			"server.json":      `{"name":"io.github.acme/rootapp","version":"1.0.0","description":"Root"}`,
+			"notes":            "hello\n",
 			"other/src/README": "empty\n",
 		})
 		rec := &recordingWatcher{ev: make(chan fsnotify.Event, 8), errs: make(chan error)}
@@ -1726,7 +1781,9 @@ func TestDevReloadWithoutManifest(t *testing.T) {
 			h.files.save(t, ordersDir, map[string]string{
 				manifestFileName: "origin: team-b.holon.tools\napps:\n  - name: orders\n    path: .\n  - name: extra\n    path: ../extra\n",
 			})
-			await(func() bool { return strings.Contains(stderr.String(), "installation changed") && strings.Contains(stderr.String(), "restart holon dev") })
+			await(func() bool {
+				return strings.Contains(stderr.String(), "installation changed") && strings.Contains(stderr.String(), "restart holon dev")
+			})
 			mu.Lock()
 			gotUpdates := updates
 			gotServed := slices.Clone(served)

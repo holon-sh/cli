@@ -282,6 +282,9 @@ func HookFiles(dir, language string) []string {
 }
 
 func CheckArgs(spec CheckSpec) []string {
+	if spec.Language == "go" {
+		return []string{"vet", "./..."}
+	}
 	if spec.Language == "python" {
 		args := []string{"-P", "-m", "mypy", "--no-incremental", "--cache-dir", spec.DevNull, "--check-untyped-defs", "--explicit-package-bases", "--exclude", `/(\.venv|venv|node_modules)/`}
 		if spec.Entry == "" && len(spec.Extra) == 0 {
@@ -459,7 +462,7 @@ func extractSources(ctx context.Context, toolingDir func() (string, error), sour
 }
 
 func runServer(ctx context.Context, toolingDir func() (string, error), s *preparedSource, o Options) (*Served, error) {
-	if s.language() == "go" {
+	if s.language() == "go" && o.Run == nil {
 		return runGo(ctx, s, o.Env)
 	}
 	dir, err := toolingDir()
@@ -467,10 +470,13 @@ func runServer(ctx context.Context, toolingDir func() (string, error), s *prepar
 		return nil, err
 	}
 	language, target, name, text := s.language(), TargetPy, pythonModule, pythonEmpty
-	if language == "typescript" {
+	switch language {
+	case "typescript":
 		target = TargetTS
 		files, _ := typeScriptSlot(target, Identity{"holon-contract", unversioned}, "", "", nil)
 		name, text = typeScriptModule, string(files[typeScriptModule])
+	case "go":
+		target = TargetGo
 	}
 	args := append([]string{s.origin, s.entry, encoded(clientExtensions), encoded(map[string]string{path.Join(slots[target].directory, name): text})}, runtimecontract.CatalogMethods...)
 	var stdout bytes.Buffer
