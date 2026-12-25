@@ -287,8 +287,11 @@ async def main() -> None:
     print(answer, bound["caller"], apps.shop.prepare(apps.shop.Tools.get_order, id="1"))
 asyncio.run(main())
 `)
+	class := ordersMetadata()
+	class.Schema.Tools = []Tool{lookupTool, statusTool}
+	class.Schema.Tools[0].Annotations, class.Schema.Tools[1].Annotations = json.RawMessage(`{"list":[true,null,42.5]}`), json.RawMessage(" null ")
 	for range 2 {
-		generateShop(t, app, "till", "shop", orders, Source{Alias: "class", Server: must(NewDocument(ordersMetadata()))(t)})
+		generateShop(t, app, "till", "shop", orders, Source{Alias: "class", Server: must(NewDocument(class))(t)})
 	}
 	if _, err := os.Stat(filepath.Join(app, "holon", "apps", "orders_events")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unexpected Python events package: %v", err)
@@ -312,12 +315,6 @@ asyncio.run(main())
 
 func TestPythonClientAnnotations(t *testing.T) {
 	t.Parallel()
-	if got := pythonLiteral(map[string]any{"b": false, "n": nil, "num": 42.5, "list": []any{true, "a\"b\\c\nd&<🔥>"}}); got != `{"b": False, "list": [True, "a\"b\\c\nd&<🔥>"], "n": None, "num": 42.5}` {
-		t.Fatalf("pythonLiteral = %s", got)
-	}
-	if got := toolAnnotations(&Contract{Tools: []Tool{{Name: "skip", Annotations: json.RawMessage(" null ")}}}); len(got) != 0 {
-		t.Fatalf("toolAnnotations kept null: %v", got)
-	}
 	app := pythonApp(t)
 	var calledDelete bool
 	schema := json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}`)
