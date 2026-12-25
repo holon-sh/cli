@@ -268,7 +268,7 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 		case app.Descriptor != "":
 			app.resolved.descriptor, err = readServerDescriptor(app.Descriptor)
 		case app.registry != nil:
-			app.resolved.descriptor, err = mcpregistry.Fetch(ctx, nil, *app.registry)
+			app.resolved.descriptor, err = mcpregistry.Fetch(ctx, options.HTTPClient, *app.registry)
 		}
 		if err != nil {
 			return manifestSpec{}, fmt.Errorf("%s descriptor: %w", app.Name, err)
