@@ -4,6 +4,9 @@ inputs:
   apps:
     description: Apps to preview, separated by spaces. Every app in holon.yaml by default.
     default: ""
+  version:
+    description: Holon CLI release to run, such as 0.0.1-dev.138. By default, the release tag the action is called by, or else the latest.
+    default: ""
   cloud:
     description: Holon Cloud, which posts the comment and deployment as Holon[bot].
     default: https://holon.tools

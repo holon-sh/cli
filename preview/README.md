@@ -33,4 +33,4 @@ jobs:
 
 The job signs in with the token GitHub gives it, so the workflow stores no secret. The same token tells Holon Cloud which repository and pull request the job is for, and Holon Cloud posts the comment and deployment as Holon[bot]. The daily run takes the links out of the comments of previews that expired. Without Holon[bot] on the repository, the preview is still built, the job's summary shows the comment instead, and closing the pull request always deletes the preview. Until the repository is connected to the project, the job fails with a link that connects it; an owner of the project follows it and re-runs the job.
 
-To preview only some apps, list them, separated by spaces: `with: {apps: website}`. `@main` runs the latest CLI. A release tag such as `@v0.0.1-dev.104` runs the CLI of that release.
+To preview only some apps, list them, separated by spaces: `with: {apps: website}`. `@main` runs the latest CLI. A release tag such as `@v0.0.1-dev.104` runs the CLI of that release. A commit also runs the latest CLI, so when you pin the action to a commit, name the release too: `with: {version: 0.0.1-dev.138}`.

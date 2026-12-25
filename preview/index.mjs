@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 
 const changed = "The pull request has changed since this event.";
 const { pull_request: pull, repository } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
-const version = /^v(\d.*)$/.exec(process.env.GITHUB_ACTION_REF)?.[1] ?? "latest";
+const version = process.env.INPUT_VERSION || /^v(\d.*)$/.exec(process.env.GITHUB_ACTION_REF)?.[1] || "latest";
 let last;
 
 function holon(args, progress) {

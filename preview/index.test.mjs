@@ -75,8 +75,8 @@ globalThis.fetch = async (url, { headers, body } = {}) => {
   return Response.json({ result: { structuredContent: { delivery, body: `${preview.state} body` } } });
 };
 
-async function act({ state = "open", sha = "abc", fork = "acme/website", ref = "main", apps = "", event = "pull_request", fail = false } = {}) {
-  Object.assign(process.env, { GITHUB_ACTION_REF: ref, INPUT_APPS: apps });
+async function act({ state = "open", sha = "abc", fork = "acme/website", ref = "main", apps = "", version = "", event = "pull_request", fail = false } = {}) {
+  Object.assign(process.env, { GITHUB_ACTION_REF: ref, INPUT_APPS: apps, INPUT_VERSION: version });
   const pull = { number: 7, id: 123, state, head: { sha, repo: { full_name: fork } } };
   write("event.json", event === "pull_request" ? { repository: { name: "website" }, pull_request: pull } : { schedule: "0 6 * * *" });
   write("calls", "");
@@ -109,6 +109,12 @@ test("a ready preview reports only the apps this run built, and passes apps and 
   write("progress", [["directory building\ndirectory ready in 10.2 s\n", 0]]);
   assert.deepEqual(await act({ apps: " directory  docs ", ref: "v0.0.1-dev.104" }), [dev.replace("latest dev", "0.0.1-dev.104 dev directory docs")]);
   assert.deepEqual(cloud.reports.at(-1).apps, [{ name: "directory", state: "ready", seconds: 10, path: "/directory/" }]);
+});
+
+test("the version input chooses the CLI for any ref", async () => {
+  for (const ref of ["655ba7fbdefe58da7f6a6497dd01c2fba83ed3f3", "v0.0.1-dev.104"]) {
+    assert.deepEqual(await act({ ref, version: "0.0.1-dev.138" }), [dev.replace("latest", "0.0.1-dev.138")]);
+  }
 });
 
 test("a failed push reports each app's state as it changes, a failed app's output and holon's reason, and fails the job", async () => {
