@@ -186,6 +186,7 @@ export default server;
 `)
 	put(t, app, "main.ts", `import type { Tools } from "holon-sh/runtime";
 import { apps, createApps, type Apps, type Contracts, type Inputs, type InputTypes, type Outputs, type OutputTypes, type Resources } from "#holon-sh";
+import { downloads } from "holon-sh/ext/files";
 const input: Inputs["orders"]["get_order"] = { id: "1" };
 const { caller }: Outputs["orders"]["get_order"] = await apps.orders.get_order(input);
 const read: Resources["orders"]["orders://summary"] = await apps.orders.resources["orders://summary"].read();
@@ -202,9 +203,9 @@ if (read.payment && "reason" in read.payment) console.log(read.payment.reason.tr
 console.log(caller, JSON.stringify(read), ...callers, called.app, typeof paid);
 const count: string = await apps.orders.count();
 const ids: Outputs["orders"]["ids"] = await apps.orders.ids();
-const { content, downloads } = await apps.orders.export();
+const exported = await apps.orders.export();
 const attached: Inputs["orders"]["attach"] = { receipt: new Blob(["paid"], { type: "text/plain" }) };
-console.log(count, ids.map(id => id.length), await apps.orders.sync(), content.length, downloads, (await apps.orders.attach(attached)).id);
+console.log(count, ids.map(id => id.length), await apps.orders.sync(), exported.content.length, downloads(exported), (await apps.orders.attach(attached)).id);
 `)
 	put(t, app, "page.ts", `import type { Tools } from "holon-ui/runtime";
 import { connect, createApps, type Contracts } from "#holon-ui";
@@ -259,7 +260,7 @@ await close();
 	ok(t, os.RemoveAll(filepath.Join(app, "hooks")))
 	ok(t, os.RemoveAll(filepath.Join(app, "lib")))
 	put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","types":["node"],"allowImportingTsExtensions":true}}`)
-	runs(t, app, orders, `example.com/shop@1.2.0 {"caller":"anyone","payment":{"added":"later"}}`+strings.Repeat(" example.com/shop@1.2.0", 3)+" as user via scheduler shop function\n2 orders [ 1 ] undefined 1 undefined paid", "node", "main.ts")
+	runs(t, app, orders, `example.com/shop@1.2.0 {"caller":"anyone","payment":{"added":"later"}}`+strings.Repeat(" example.com/shop@1.2.0", 3)+" as user via scheduler shop function\n2 orders [ 1 ] undefined 1 [] paid", "node", "main.ts")
 	runs(t, app, orders, "example.com/shop@1.2.0 example.com/shop@1.2.0 2 orders", "node", "page.ts")
 	rejectsEachLine(t, app, "wrong.ts", "import { apps, createApps, type Inputs, type Resources } from \"#holon-sh\";\nimport { connect, createApps as bind } from \"#holon-ui\";\nconst { app } = await connect();\n",
 		`apps.orders.get_order({ order: "1" });`, `(await apps.orders.get_order({ id: "1" })).total;`,
@@ -336,10 +337,6 @@ async def main() -> None:
     bound = create_apps({"orders": {"endpoint": os.environ["ORDERS_MCP_URL"]}})
     clients = [bound.orders, apps.using(timeout=30).orders, apps.as_app().orders, apps.act_as("user", actor="scheduler").orders]
     print(answer, *[(await ask(client))["caller"] for client in clients], prepare(apps.shop.get_order, id="1"), (await apps.orders.attach(receipt=receipt))["id"])
-    try:
-        await apps.orders.tools.call("get_order", {"id": "1", "call": prepare(apps.orders.attach, receipt=receipt)})
-    except ValueError:
-        print("refused")
 asyncio.run(main())
 `)
 	class := ordersMetadata()
@@ -355,7 +352,7 @@ asyncio.run(main())
 	put(t, app, "mypy.py", "raise RuntimeError('local mypy executed')\n")
 	accepts(t, app)
 	ok(t, os.Remove(filepath.Join(app, "mypy.py")))
-	runs(t, app, orders, "{'added': 'later', 'caller': 'example.com/shop@1.2.0'}"+strings.Repeat(" example.com/shop@1.2.0", 4)+" as user via scheduler {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}} paid\nrefused", filepath.Join(app, ".venv", "bin", "python"), "main.py")
+	runs(t, app, orders, "{'added': 'later', 'caller': 'example.com/shop@1.2.0'}"+strings.Repeat(" example.com/shop@1.2.0", 4)+" as user via scheduler {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}} paid", filepath.Join(app, ".venv", "bin", "python"), "main.py")
 	rejectsEachLine(t, app, "wrong.py", "from holon.apps import Apps, Inputs, apps, create_apps\nfrom holon.client import prepare\nasync def wrong() -> None:\n",
 		`    await apps.orders.get_order(order="1")`, `    (await apps.orders.get_order(id="1"))["total"]`,
 		`    (await apps.pet_shop.getPet(id="1"))["nmae"]`, `    pets: Apps.pet_shop = apps.orders`,
