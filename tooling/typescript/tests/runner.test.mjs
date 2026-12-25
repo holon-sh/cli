@@ -129,6 +129,7 @@ test("factory errors inside createMcpHandler surface a non-empty diagnostic inst
   });
   const dup = extract(app, "dup.ts").diagnostic;
   assert.match(dup, /already registered[\s\S]*\/dup\.ts:/);
+  assert.doesNotMatch(dup, /Version negotiation failed/);
   assert.ok(extract(app, "blank.ts").diagnostic, "blank factory throw must not report empty list error");
 });
 
