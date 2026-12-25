@@ -481,7 +481,7 @@ func newAccessCommand(config *commandConfig) *cobra.Command {
 			"The rule keeps the apps that may call it unless --callers or --any-caller names them again. " + everyDevelopmentSession,
 		Example: "  # Require sign-in for an app in every development session, with or without scopes\n  holon access set chat oauth\n  holon access set chat oauth app:chat:read\n\n  # Let anyone call an app in production, without signing in\n  holon access set chat public --env prod\n\n  # Replace the rule of one tool\n  holon access set chat/send_message oauth app:chat:write\n\n  # Let only the finance app call agent; --callers '' lets no app call, --any-caller lets every app call\n  holon access set agent public --callers finance\n\n  # Production, or one development session\n  holon access set chat oauth --env prod\n  holon access set chat oauth --session my-session",
 	}, func(cmd *cobra.Command, args []string, scope configurationScope) error {
-		rule := protocol.AccessRule{}
+		rule := protocol.AccessRule{Callers: callers}
 		switch {
 		case args[1] == "oauth":
 			rule.OAuth = &protocol.OAuthRequirement{Scopes: args[2:]}
@@ -491,9 +491,6 @@ func newAccessCommand(config *commandConfig) *cobra.Command {
 			return errors.New("public access takes no scopes")
 		}
 		named := cmd.Flags().Changed("callers") || anyCaller
-		if cmd.Flags().Changed("callers") {
-			rule.Callers = callers
-		}
 		return updateAccess(cmd, config, scope, args[0], func(access *protocol.AppAccess, tool string) error {
 			replaced := rule
 			if tool == "" {

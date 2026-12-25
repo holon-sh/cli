@@ -155,10 +155,6 @@ func (p *manifestSpec) discover(names []string) error {
 }
 
 func (p *manifestSpec) selectApps(args []string) ([]string, error) {
-	explicit := make(map[string]manifestApp, len(p.Apps)+len(p.sources))
-	for _, app := range slices.Concat(p.Apps, p.sources) {
-		explicit[app.Name] = app
-	}
 	var names []string
 	for _, arg := range args {
 		source, err := typegen.ParseSource(arg)
@@ -169,7 +165,7 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 			names = append(names, arg)
 			continue
 		}
-		if _, exists := explicit[source.Alias]; exists {
+		if slices.ContainsFunc(slices.Concat(p.Apps, p.sources), func(app manifestApp) bool { return app.Name == source.Alias }) {
 			return nil, fmt.Errorf("app %s is declared twice", source.Alias)
 		}
 		app := manifestApp{App: manifest.App{Name: source.Alias}}
@@ -183,7 +179,7 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 		case typegen.OpenAPI:
 			return nil, fmt.Errorf("%s: an OpenAPI document is a source of types only (holon types generate -s)", arg)
 		}
-		p.sources, explicit[app.Name], names = append(p.sources, app), app, append(names, app.Name)
+		p.sources, names = append(p.sources, app), append(names, app.Name)
 	}
 	if err := p.discover(names); err != nil {
 		return nil, err
@@ -332,36 +328,24 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 	return resolved, nil
 }
 
-func externalApps(apps []manifestApp, deployed []protocol.App, production bool) []protocol.App {
+func externalApps(apps []manifestApp, deployed []protocol.App, production bool) (external []protocol.App) {
 	seen := make(map[string]bool, len(apps))
 	for _, app := range apps {
 		seen[app.Name] = true
 	}
-	byDeployed := make(map[string]protocol.App, len(deployed))
-	for _, app := range deployed {
-		byDeployed[app.Name] = app
-	}
-	var external []protocol.App
-	add := func(name string, binding bool) {
-		if seen[name] {
-			return
-		}
-		seen[name] = true
-		if existing, ok := byDeployed[name]; ok {
-			external = append(external, protocol.App{Name: existing.Name, Binding: existing.Binding})
-			return
-		}
-		if binding && production {
-			return
-		}
-		external = append(external, protocol.App{Name: name, Binding: binding})
-	}
 	for _, app := range apps {
-		for _, name := range app.resolved.Requires {
-			add(name, false)
-		}
-		for _, name := range app.resolved.Bindings {
-			add(name, true)
+		for _, name := range slices.Concat(app.resolved.Requires, app.resolved.Bindings) {
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			binding := slices.Contains(app.resolved.Bindings, name)
+			if i := slices.IndexFunc(deployed, func(d protocol.App) bool { return d.Name == name }); i >= 0 {
+				binding = deployed[i].Binding
+			} else if binding && production {
+				continue
+			}
+			external = append(external, protocol.App{Name: name, Binding: binding})
 		}
 	}
 	return external
@@ -540,7 +524,7 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 		names[i] = app.Name
 	}
 	upload := &imageUpload{buildOptions: options, apps: names}
-	if err := shipApps(ctx, apps, upload, options); err != nil {
+	if err := shipApps(ctx, apps, upload); err != nil {
 		return protocol.AppsRequest{}, err
 	}
 	parent, err := os.MkdirTemp("", "holon-types-")
@@ -574,7 +558,7 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 		return protocol.AppsRequest{RequestID: strings.ToLower(rand.Text()), Apps: declarations(apps)}, nil
 	}
 
-	bs := &buildSession{options: options, upload: upload, snapDir: parent, sources: map[string]*sourceBuild{}}
+	bs := &buildSession{upload: upload, snapDir: parent, sources: map[string]*sourceBuild{}}
 	defer func() { err = errors.Join(err, bs.close(ctx)) }()
 	prepared, err := prepareContracts(ctx, apps, deployed, options, "", nil, bs)
 	if err != nil {
@@ -761,7 +745,7 @@ func prepareContracts(ctx context.Context, apps []manifestApp, deployed []protoc
 	return prepared, nil
 }
 
-func shipApps(ctx context.Context, apps []manifestApp, upload *imageUpload, options buildOptions) error {
+func shipApps(ctx context.Context, apps []manifestApp, upload *imageUpload) error {
 	group, ctx := errgroup.WithContext(ctx)
 	for i := range apps {
 		app := &apps[i]
@@ -769,15 +753,15 @@ func shipApps(ctx context.Context, apps []manifestApp, upload *imageUpload, opti
 			continue
 		}
 		group.Go(func() error {
-			defer options.output.measure(app.Name, "build and upload")()
+			defer upload.output.measure(app.Name, "build and upload")()
 			if app.resolved.pkg != nil {
-				build, err := importRegistryBuild(ctx, options.manager, options.host, *app)
+				build, err := importRegistryBuild(ctx, upload.manager, upload.host, *app)
 				app.resolved.Image, app.resolved.Port = build.Image, build.Runtime.Port
 				return err
 			}
 			var err error
 			app.resolved.Image, err = upload.push(ctx, *app, func(repository *remote.Repository) (ocispec.Descriptor, error) {
-				source, err := typegen.ImageRepository(app.resolved.Image, cmp.Or(options.HTTPClient, retry.DefaultClient))
+				source, err := typegen.ImageRepository(app.resolved.Image, cmp.Or(upload.HTTPClient, retry.DefaultClient))
 				var image ocispec.Descriptor
 				if err == nil {
 					image, err = ociimage.Copy(ctx, source, repository, app.resolved.Image)
@@ -787,7 +771,7 @@ func shipApps(ctx context.Context, apps []manifestApp, upload *imageUpload, opti
 				}
 				if app.resolved.stdio {
 					opts := ociimage.AdaptOptions{
-						Origin: options.manager.baseURL, Source: repository.Reference.String() + "@" + image.Digest.String(),
+						Origin: upload.manager.baseURL, Source: repository.Reference.String() + "@" + image.Digest.String(),
 						CheckedLayers: &checkedLayers, Bridges: bridges,
 					}
 					image, err = ociimage.Rewrite(ctx, repository, image, func(c *ociimage.Image) error {
@@ -806,7 +790,6 @@ func shipApps(ctx context.Context, apps []manifestApp, upload *imageUpload, opti
 }
 
 type buildSession struct {
-	options buildOptions
 	upload  *imageUpload
 	snapDir string
 	session protocol.SessionResponse
@@ -830,13 +813,13 @@ func (b *buildSession) start(ctx context.Context, apps []*manifestApp, dependenc
 		app.Requires, app.MayAct, app.Bindings = nil, nil, nil
 		request.Apps = append(request.Apps, app)
 	}
-	created := b.options.output.measure("build session", "create")
-	err := b.options.manager.Call(ctx, protocol.DevHost, protocol.ToolCreateSession, request, &b.session)
+	created := b.upload.output.measure("build session", "create")
+	err := b.upload.manager.Call(ctx, protocol.DevHost, protocol.ToolCreateSession, request, &b.session)
 	created()
 	if err != nil {
 		return err
 	}
-	b.session, err = waitSessionReady(ctx, b.options.manager, b.session, b.options.output)
+	b.session, err = waitSessionReady(ctx, b.upload.manager, b.session, b.upload.output)
 	return err
 }
 
@@ -844,7 +827,7 @@ func (b *buildSession) close(ctx context.Context) error {
 	if b.session.Name == "" {
 		return nil
 	}
-	return deleteSessionWithTimeout(ctx, b.options.manager, b.session.Name, b.session.UID, time.Minute)
+	return deleteSessionWithTimeout(ctx, b.upload.manager, b.session.Name, b.session.UID, time.Minute)
 }
 
 func (b *buildSession) extract(ctx context.Context, language, toolingDir, clientsDir string, args []string, stdout io.Writer) error {
@@ -855,7 +838,7 @@ func (b *buildSession) extract(ctx context.Context, language, toolingDir, client
 			break
 		}
 	}
-	defer b.options.output.measure(src.app.Name, "contract")()
+	defer b.upload.output.measure(src.app.Name, "contract")()
 	if language == "go" {
 		served, err := b.serve(ctx, src, clientsDir)
 		if err != nil {
@@ -908,7 +891,7 @@ func (b *buildSession) serve(ctx context.Context, src *sourceBuild, clientsDir s
 	if err != nil {
 		return nil, err
 	}
-	return b.options.manager.appContract(ctx, b.session.Name, src.app.Name)
+	return b.upload.manager.appContract(ctx, b.session.Name, src.app.Name)
 }
 
 func (b *buildSession) build(ctx context.Context, app string, build runtimecontract.Build, roots ...string) (reply runtimecontract.BuildReply, err error) {
@@ -919,7 +902,7 @@ func (b *buildSession) build(ctx context.Context, app string, build runtimecontr
 }
 
 func (b *buildSession) post(ctx context.Context, app, route string, body, reply any) error {
-	err := b.options.manager.postSource(ctx, b.session.Name, app, route, body, reply)
+	err := b.upload.manager.postSource(ctx, b.session.Name, app, route, body, reply)
 	if failure, ok := errors.AsType[*httpError](err); ok && failure.Message != "" {
 		return fmt.Errorf("build %s: %s\n%s", app, failure.Message, strings.TrimSpace(failure.Output))
 	} else if err != nil {
@@ -947,7 +930,7 @@ func (b *buildSession) buildSource(ctx context.Context, src *sourceBuild, prepar
 			HasConfig: typegen.IsFile(filepath.Join(src.root, "tsconfig.json")), DevNull: "/dev/null",
 		}))
 	}
-	built := b.options.output.measure(app.Name, "build")
+	built := b.upload.output.measure(app.Name, "build")
 	reply, err := b.build(ctx, app.Name, build, src.root)
 	built()
 	if err != nil {

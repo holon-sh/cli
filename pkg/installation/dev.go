@@ -428,20 +428,13 @@ func (d *devLoop) poll(current protocol.SessionResponse, err error) error {
 func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 	rewatch := false
 	if change.manifest || d.unapplied {
-		redeployed, watchChanged, err := d.apply(ctx)
+		redeployed, watchChanged, err := d.apply(ctx, change.contexts)
 		if ctx.Err() != nil {
 			return false
 		}
 		d.unapplied = err != nil
 		d.output.problem("manifest", err)
 		if redeployed {
-			for _, app := range d.manifest.Apps {
-				if app.Path != "" && change.contexts[app.Path] {
-					delete(d.sent, app.Name)
-					delete(d.prepared, app.Name)
-					delete(d.served, app.Name)
-				}
-			}
 			return true
 		}
 		rewatch = watchChanged
@@ -460,15 +453,8 @@ func (d *devLoop) recordSession() {
 }
 
 func (d *devLoop) checkOrigin(manifest manifestSpec) error {
-	if d.auth.Origin != "" || os.Getenv("HOLON_ORIGIN") != "" || d.auth.noManifest {
-		return nil
-	}
 	auth := d.auth
-	if manifest.file != "" {
-		auth.file = manifest.file
-	} else {
-		auth.noManifest = true
-	}
+	auth.file, auth.noManifest = manifest.file, manifest.file == ""
 	dir, err := clientConfigDir(auth.ConfigDir)
 	if err != nil {
 		return err
@@ -483,7 +469,7 @@ func (d *devLoop) checkOrigin(manifest manifestSpec) error {
 	return nil
 }
 
-func (d *devLoop) apply(ctx context.Context) (bool, bool, error) {
+func (d *devLoop) apply(ctx context.Context, changed map[string]bool) (bool, bool, error) {
 	file := ""
 	if d.manifest.explicitFile {
 		file = d.manifest.file
@@ -543,7 +529,7 @@ func (d *devLoop) apply(ctx context.Context) (bool, bool, error) {
 			continue
 		}
 		i := slices.IndexFunc(d.manifest.Apps, func(old manifestApp) bool { return old.Name == app.Name })
-		if i < 0 || d.manifest.Apps[i].Path != app.Path {
+		if i < 0 || d.manifest.Apps[i].Path != app.Path || changed[app.Path] {
 			delete(d.sent, app.Name)
 			delete(d.prepared, app.Name)
 			delete(d.served, app.Name)
