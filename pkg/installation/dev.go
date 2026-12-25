@@ -2,6 +2,7 @@ package installation
 
 import (
 	"archive/tar"
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -271,6 +272,7 @@ type devLoop struct {
 	manifest           manifestSpec
 	started            time.Time
 	session            protocol.SessionResponse
+	attached           bool
 	unapplied, rollout bool
 	syncs              *bool // what takesSyncs found
 	sent               map[string]heldSource
@@ -293,6 +295,11 @@ type devPlan struct {
 	runtimecontract.Plan
 	hook       []string // the pre-deploy hook, which ends Prepare when it runs
 	buildsPage bool     // whether Prepare builds the page
+}
+
+// pageReads reports whether only the app's page reads the file name.
+func (p devPlan) pageReads(name string) bool {
+	return p.Page != nil && slices.ContainsFunc(p.Page.Paths, func(only string) bool { return name == only || strings.HasPrefix(name, only+"/") })
 }
 
 type sessionRead struct {
@@ -473,8 +480,11 @@ func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 		}
 		rewatch = watchChanged
 	}
-	if len(change.contexts) != 0 && d.reload(ctx, d.filterApps(func(app manifestApp) bool { return !change.contexts[app.Path] })) && !d.rollout {
-		d.regenerate(ctx)
+	if len(change.contexts) != 0 {
+		reloaded, contracts := d.reload(ctx, d.filterApps(func(app manifestApp) bool { return !change.contexts[app.Path] }))
+		if reloaded && contracts && !d.rollout {
+			d.regenerate(ctx)
+		}
 	}
 	if !d.rollout {
 		d.output.finishApps(true)
@@ -674,7 +684,7 @@ func (d *devLoop) generate(ctx context.Context) error {
 					continue
 				}
 				d.prepared[app.Name], d.served[app.Name] = prepared, served[app.Name] != nil
-				if !d.reload(ctx, []manifestApp{app}) {
+				if reloaded, _ := d.reload(ctx, []manifestApp{app}); !reloaded {
 					failed[app.Name] = true
 					continue
 				}
@@ -698,7 +708,7 @@ func (d *devLoop) generate(ctx context.Context) error {
 					d.prepared[app.Name], d.served[app.Name] = prepared, served[app.Name] != nil
 				}
 			}
-			if !d.reload(ctx, apps) {
+			if reloaded, _ := d.reload(ctx, apps); !reloaded {
 				return errUnstarted
 			}
 		}
@@ -709,16 +719,19 @@ func (d *devLoop) generate(ctx context.Context) error {
 	}
 }
 
-func (d *devLoop) reload(ctx context.Context, apps []manifestApp) bool {
-	reloaded := true
+// reload sends each app's source to its runtime. It reports whether all of them took it, and whether an app may serve
+// another contract than before, which one whose page alone changed does not.
+func (d *devLoop) reload(ctx context.Context, apps []manifestApp) (reloaded, contracts bool) {
+	reloaded = true
 	for _, app := range apps {
 		if app.Path == "" {
 			continue
 		}
-		err := errors.New("application removed from the session")
-		if slices.ContainsFunc(d.session.Apps, func(c protocol.App) bool { return c.Name == app.Name }) {
-			err = d.reloadApp(ctx, app)
+		page, err := false, errors.New("application removed from the session")
+		if i := slices.IndexFunc(d.session.Apps, func(c protocol.App) bool { return c.Name == app.Name }); i >= 0 {
+			page, err = d.reloadApp(ctx, app, browserURL("", d.session.Apps[i]))
 		}
+		contracts = contracts || !page
 		if err != nil {
 			reason, output := err.Error(), ""
 			if failure, ok := errors.AsType[*httpError](err); ok && failure.Message != "" {
@@ -728,14 +741,15 @@ func (d *devLoop) reload(ctx context.Context, apps []manifestApp) bool {
 			reloaded = false
 		}
 	}
-	return reloaded
+	return reloaded, contracts
 }
 
-func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
+// reloadApp sends the source of the app served at mount to its runtime, and reports whether only its page changed.
+func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, mount string) (bool, error) {
 	defer d.output.measure(app.Name, "reload")()
 	directory, err := os.MkdirTemp("", "holon-overlay-")
 	if err != nil {
-		return err
+		return false, err
 	}
 	recorded, cleanup := false, func() { _ = os.RemoveAll(directory) }
 	defer func() {
@@ -744,27 +758,28 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 		}
 	}()
 	root := filepath.Join(directory, "source")
-	fp, plan, err := d.writeSource(app, root)
+	fp, plan, err := d.writeSource(ctx, app, mount, root)
 	if err != nil {
-		return err
+		return false, err
 	}
 	files, err := digestFiles(ctx, root)
 	if err != nil {
-		return err
+		return false, err
 	}
 	held, seeded := d.sent[app.Name]
 	names := maps.Clone(files)
 	maps.Copy(names, held.files)
 	changed := slices.DeleteFunc(slices.Sorted(maps.Keys(names)), func(name string) bool { return files[name] == held.files[name] })
 	if len(changed) == 0 {
-		return nil
+		return false, nil
 	}
+	page := !slices.ContainsFunc(changed, func(name string) bool { return !plan.pageReads(name) })
 	runHook := false
-	if plan.hook != nil {
+	if plan.hook != nil && !page {
 		if runHook = d.hooked[app.Name] != fp; runHook {
 			plan.Prepare = append(slices.Clone(plan.Prepare), plan.hook)
 			if err := writeHolonFile(root, runtimecontract.PlanFile, plan.Plan); err != nil {
-				return err
+				return false, err
 			}
 		}
 		if !slices.Contains(changed, runtimecontract.PlanFile) {
@@ -776,7 +791,11 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 		// An earlier run's source can be this one, which its name tells without the files.
 		changed = nil
 	}
-	d.output.status(app.Name, "building", ansi.ProgramStateWorking)
+	working := "building"
+	if page {
+		working = "updating page"
+	}
+	d.output.status(app.Name, working, ansi.ProgramStateWorking)
 	listed, _ := json.Marshal(files)
 	next := heldSource{digest.FromBytes(listed).String(), files}
 	started, synced := held.name != "" || seeded && d.served[app.Name], false
@@ -794,7 +813,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	if err != nil {
 		delete(d.sent, app.Name)
 		delete(d.hooked, app.Name)
-		return err
+		return false, err
 	}
 	d.sent[app.Name] = next
 	if plan.hook == nil {
@@ -805,12 +824,12 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	_, _ = io.WriteString(d.output.logs(), result.Output)
 	recorded = true
 	d.record(ctx, app, root, overlay, packed, cleanup)
-	return nil
+	return page, nil
 }
 
 // writeSource writes the source that the app's runtime is to hold to root. It returns the source's plan, which does not
 // run the pre-deploy hook, and a fingerprint of what the hook depends on.
-func (d *devLoop) writeSource(app manifestApp, root string) (string, devPlan, error) {
+func (d *devLoop) writeSource(ctx context.Context, app manifestApp, mount, root string) (string, devPlan, error) {
 	fp, err := snapshotSource(app, root)
 	if err != nil {
 		return "", devPlan{}, err
@@ -829,7 +848,11 @@ func (d *devLoop) writeSource(app manifestApp, root string) (string, devPlan, er
 	if err != nil {
 		return "", devPlan{}, err
 	}
-	plan, err := overlayPlan(root, entry, d.served[app.Name])
+	var page *runtimecontract.Page
+	if d.attached && d.served[app.Name] && d.takesSyncs(ctx, app.Name, root) {
+		page = pageServer(app.Path, root, mount)
+	}
+	plan, err := overlayPlan(root, entry, d.served[app.Name], page)
 	if err != nil {
 		return "", devPlan{}, fmt.Errorf("%s: %w", app.Name, err)
 	}
@@ -1075,7 +1098,31 @@ func (m *Client) postOverlay(ctx context.Context, session, app, route, overlay s
 	}, result)
 }
 
-func overlayPlan(root, entry string, page bool) (devPlan, error) {
+// pageServer returns how to serve the page of the source in root at mount from its development server, or nil if the
+// holon-ui installed for the app in dir has none, or if it is not holon-ui that builds the page.
+func pageServer(dir, root, mount string) *runtimecontract.Page {
+	const command = "holon-ui-dev"
+	var installed struct {
+		Bin map[string]string `json:"bin"`
+	}
+	data, err := os.ReadFile(typegen.InstalledPackage(dir, typegen.NodePackages[typegen.TargetUI]))
+	if err != nil || json.Unmarshal(data, &installed) != nil || installed.Bin[command] == "" {
+		return nil
+	}
+	configs, _ := fs.Glob(os.DirFS(root), "vite.config.*")
+	if !slices.ContainsFunc(configs, func(name string) bool {
+		config, _ := os.ReadFile(filepath.Join(root, name))
+		return bytes.Contains(config, []byte("holon-ui/vite"))
+	}) {
+		return nil
+	}
+	return &runtimecontract.Page{
+		Serve: []string{"node_modules/.bin/" + command}, Mount: mount, Paths: append([]string{"ui", typegen.PageClient}, configs...),
+	}
+}
+
+// overlayPlan plans how the source in root runs. Its page comes from the server given, or else is built if it is to have one.
+func overlayPlan(root, entry string, page bool, server *runtimecontract.Page) (devPlan, error) {
 	source := os.DirFS(root)
 	steps, err := recipe.Read(source, entry)
 	if err != nil {
@@ -1095,10 +1142,12 @@ func overlayPlan(root, entry string, page bool) (devPlan, error) {
 		Prepare: steps.Compile,
 		Start:   steps.Start,
 	}}
-	if page {
+	if page && server == nil {
 		plan.Prepare, plan.buildsPage = slices.Concat(steps.Build, steps.Compile), len(steps.Build) > 0
-	} else if len(steps.Build) > 0 && len(steps.Compile) > 0 {
-		err = stubEmbeds(root, root)
+	} else if len(steps.Build) > 0 {
+		if plan.Page = server; len(steps.Compile) > 0 {
+			err = stubEmbeds(root, root)
+		}
 	}
 	return plan, err
 }

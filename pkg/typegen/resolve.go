@@ -606,7 +606,7 @@ func sessionPages(ctx context.Context, session *mcp.ClientSession, method string
 
 func derivesSignatures(origin string) bool {
 	var manifest struct{ Exports map[string]json.RawMessage }
-	data, _ := os.ReadFile(findUp(origin, filepath.Join("node_modules", NodePackages[TargetTS], "package.json")))
+	data, _ := os.ReadFile(InstalledPackage(origin, NodePackages[TargetTS]))
 	return json.Unmarshal(data, &manifest) == nil && manifest.Exports["./signatures"] != nil
 }
 

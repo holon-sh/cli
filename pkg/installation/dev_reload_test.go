@@ -60,7 +60,7 @@ type reloadFixture struct {
 	updates, creates, revision                    int
 	served                                        []protocol.App
 	changed                                       chan struct{}
-	reads                                         int
+	reads, contracts                              int
 	lastRead                                      string
 	reloads                                       []sentSource
 	running                                       map[string]runningApp
@@ -135,6 +135,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 		assertOrigin(t, r, "dev."+h.baseHost)
 		app := toolArgs(r)["app"].(string)
 		f.mu.Lock()
+		f.contracts++
 		running, runningOK := f.running[app]
 		binding := slices.ContainsFunc(f.served, func(s protocol.App) bool { return s.Name == app && s.Binding })
 		inherited := slices.ContainsFunc(f.served, func(s protocol.App) bool { return s.Name == app && s.Inherited })
@@ -517,6 +518,102 @@ func TestDevSendsTheWholeSourceToAPlatformWithoutSyncs(t *testing.T) {
 			})
 		})
 	}
+}
+
+// pageFiles is an app's page in dir, built by holon-ui, whose installed version has a development server for it.
+func pageFiles(dir string) map[string]string {
+	return map[string]string{
+		dir + "/package.json":                       `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-ui":"0.0.1"}}`,
+		dir + "/vite.config.ts":                     "import { holon } from \"holon-ui/vite\";\nexport default { plugins: [holon()] };\n",
+		dir + "/ui/index.html":                      "first",
+		dir + "/node_modules/holon-ui/package.json": `{"name":"holon-ui","bin":{"holon-ui-dev":"dist/dev.js"}}`,
+	}
+}
+
+func TestDevServesThePageFromItsDevelopmentServer(t *testing.T) {
+	served := func(mount string) *runtimecontract.Page {
+		return &runtimecontract.Page{Serve: []string{"node_modules/.bin/holon-ui-dev"}, Mount: mount, Paths: []string{"ui", "generated/holon-ui", "vite.config.ts"}}
+	}
+	build := []string{"npm", "run", "build"}
+	compile := []string{"go", "build", "-buildvcs=false", "-trimpath", "-ldflags=-s -w", "-o", ".holon/server", "."}
+	for _, tc := range []struct {
+		name    string
+		files   map[string]string
+		removed string
+		args    []string
+		refusal int
+		page    *runtimecontract.Page
+		prepare [][]string
+	}{
+		{name: "at the app's name", page: served("/alpha/")},
+		{name: "at the app's mount", files: map[string]string{manifestFileName: alphaManifest + "  mount: /docs\n"}, page: served("/docs/")},
+		{name: "at the root", files: map[string]string{manifestFileName: alphaManifest + "  mount: /\n"}, page: served("/")},
+		{
+			name: "beside a server that is compiled", removed: "alpha/server.py", page: served("/alpha/"), prepare: [][]string{compile},
+			files: map[string]string{
+				"alpha/go.mod": "module example.com/app\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n", "alpha/server.json": serverJSON("alpha", ""),
+				"alpha/server.go": "package main\n\nimport holon \"github.com/holon-sh/sdk-go\"\n\nvar app = holon.MustNewApp(holon.AppConfig{PageDir: \"dist\"})\n",
+			},
+		},
+		{name: "but not in a session that outlives the command", args: []string{"--detach"}, prepare: [][]string{build}},
+		{name: "but not on a platform without syncs", refusal: http.StatusNotFound, prepare: [][]string{build}},
+		{name: "but not with a holon-ui that has none", files: map[string]string{"alpha/node_modules/holon-ui/package.json": `{"name":"holon-ui"}`}, prepare: [][]string{build}},
+		{name: "but not when something else builds it", files: map[string]string{"alpha/vite.config.ts": "export default {};\n"}, prepare: [][]string{build}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newReloadFixture(t, true, map[string]string{
+					manifestFileName: alphaManifest, "alpha/server.py": "import mcp\n", "alpha/tools.py": "first", "alpha/pyproject.toml": alphaProject, "alpha/uv.lock": alphaLock,
+				}, pageFiles("alpha"), tc.files)
+				if tc.removed != "" {
+					ok(t, os.Remove(filepath.Join(f.root, tc.removed)))
+				}
+				f.refusal = tc.refusal
+				f.start(tc.args...)
+				defer func() { _ = f.stop() }()
+				f.await(time.Second, func() bool { return strings.Contains(f.stderr.String(), "alpha ready") })
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				var plan runtimecontract.Plan
+				ok(t, json.Unmarshal(f.running["alpha"].files[runtimecontract.PlanFile], &plan))
+				if !reflect.DeepEqual(plan.Page, tc.page) || !reflect.DeepEqual(plan.Prepare, tc.prepare) {
+					t.Fatalf("alpha serves its page with %+v after preparing %v, want %+v after %v; stderr=%q", plan.Page, plan.Prepare, tc.page, tc.prepare, f.stderr.String())
+				}
+			})
+		})
+	}
+}
+
+func TestDevLeavesTheServerAloneWhenOnlyThePageChanges(t *testing.T) {
+	hook := map[string]string{"alpha/server.py": "import mcp\n", "alpha/hooks/pre-deploy.py": "def run():\n    pass\n"}
+	withReload(t, true, []map[string]string{pageFiles("alpha"), hook}, func(t *testing.T, f *reloadFixture) {
+		for _, step := range []struct {
+			files map[string]string
+			want  string // the files sent
+			page  bool
+		}{
+			{files: map[string]string{"alpha/ui/index.html": "second"}, want: "ui/index.html", page: true},
+			{files: map[string]string{"alpha/ui/index.html": "third", "alpha/tools.py": "second"}, want: ".holon/plan.json tools.py ui/index.html"},
+			{files: map[string]string{"alpha/vite.config.ts": "import { holon } from 'holon-ui/vite';\n", "alpha/ui/main.ts": "first"}, want: "ui/main.ts vite.config.ts", page: true},
+			{files: map[string]string{"alpha/uipage.py": "first"}, want: ".holon/plan.json uipage.py"},
+		} {
+			f.mu.Lock()
+			reloads, contracts, printed := len(f.reloads), f.contracts, len(f.stderr.String())
+			f.mu.Unlock()
+			f.save(step.files, "alpha ready")
+			f.mu.Lock()
+			sent := overlayEntries(t, f.reloads[reloads].body)
+			delete(sent, runtimecontract.SyncFile)
+			output := f.stderr.String()[printed:]
+			if files := strings.Join(slices.Sorted(maps.Keys(sent)), " "); files != step.want {
+				t.Errorf("a save of %v sent %s, want %s", step.files, files, step.want)
+			}
+			if step.page != (f.contracts == contracts) || step.page != strings.HasPrefix(output, "alpha updating page\n") || step.page == strings.HasPrefix(output, "alpha building\n") {
+				t.Errorf("after a save of %v the contract was read %d times and holon dev printed %q", step.files, f.contracts-contracts, output)
+			}
+			f.mu.Unlock()
+		}
+	})
 }
 
 func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {

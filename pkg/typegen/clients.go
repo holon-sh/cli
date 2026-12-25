@@ -29,6 +29,9 @@ const (
 	typeScriptModule       = "index.mjs"
 	typeScriptDeclarations = "index.d.mts"
 	typeScriptServer       = "server.mjs"
+
+	// PageClient is the directory, beside an app's code, of the client generated for its page.
+	PageClient = "generated/holon-ui"
 )
 
 var (
@@ -37,7 +40,7 @@ var (
 		language           flong.Target
 	}{
 		TargetTS: {"generated/holon-sh", "//", flong.TargetTypeScript},
-		TargetUI: {"generated/holon-ui", "//", flong.TargetTypeScript},
+		TargetUI: {PageClient, "//", flong.TargetTypeScript},
 		TargetPy: {"holon/apps", "#", flong.TargetPython},
 		TargetGo: {"holon", "//", flong.TargetGo},
 	}
@@ -62,8 +65,13 @@ func findUp(dir string, rels ...string) string {
 	}
 }
 
+// InstalledPackage returns the package.json of the npm package that code in dir imports as pkg, or "" if none is installed.
+func InstalledPackage(dir, pkg string) string {
+	return findUp(dir, filepath.Join("node_modules", pkg, "package.json"))
+}
+
 func installedRuntime(root, pkg string) error {
-	if findUp(root, filepath.Join("node_modules", pkg, "package.json")) == "" {
+	if InstalledPackage(root, pkg) == "" {
 		return fmt.Errorf("%s is not installed for %s; install it before generating types", pkg, root)
 	}
 	return nil

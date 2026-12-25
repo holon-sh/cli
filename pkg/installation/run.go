@@ -152,7 +152,7 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 	}
 	dev := &devLoop{
 		buildOptions: options, auth: config.Auth, apps: config.apps, watch: config.watch, manifest: resolved, started: time.Now(),
-		session: session, sent: map[string]heldSource{}, hooked: map[string]string{}, recording: map[string]context.CancelCauseFunc{},
+		session: session, attached: devOpts.ttl == nil, sent: map[string]heldSource{}, hooked: map[string]string{}, recording: map[string]context.CancelCauseFunc{},
 		prepared: map[string]*typegen.Prepared{}, served: map[string]bool{},
 	}
 	if dev.unlock, err = lockSources(resolved); err != nil {
