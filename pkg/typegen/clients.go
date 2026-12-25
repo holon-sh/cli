@@ -410,7 +410,7 @@ func pythonSlot(identity Identity, own string, unread bool, contracts map[string
 			index.Own = entry
 			continue
 		}
-		if err := slot.pythonCalls(entry.Package, alias, contract); err != nil {
+		if err := slot.pythonMarks(entry.Package, alias, contract); err != nil {
 			return nil, fmt.Errorf("the tools of alias %s: %w", alias, err)
 		}
 		entry.Annotations = toolAnnotations(contract)

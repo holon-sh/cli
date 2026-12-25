@@ -542,7 +542,7 @@ if (!view) console.log((await (await app.export_orders.start({ store: "sf" })).r
 func TestPythonFunctions(t *testing.T) {
 	t.Parallel()
 	app := pythonApp(t)
-	needFunctions(t, app, filepath.Join(app, ".venv", "bin", "python"), "-c", "from holon.client import EventCall")
+	needFunctions(t, app, filepath.Join(app, ".venv", "bin", "python"), "-c", "from holon.client import EventMark")
 	generateReports(t, app, TargetPy)
 	put(t, app, "main.py", `from holon.apps import Outputs, apps
 from holon.client import Done, Task, Working, prepare, start, subscribe, task, watch
@@ -567,6 +567,7 @@ async def main(saved: str | None) -> None:
 `)
 	accepts(t, app)
 	rejectsEachLine(t, app, "wrong.py", "from holon.apps import apps\nfrom holon.client import start, subscribe, task, watch\nasync def wrong() -> None:\n",
+		`    apps.reports.export_orders(store="sf")`, `    apps.reports.orders(store="sf")`,
 		`    await start(apps.reports.pack, id="1")`, `    task(apps.reports.orders, "1")`, `    await start(apps.reports.export_orders, shop="sf")`,
 		`    watch(apps.reports.pack, id="1")`, `    watch(apps.reports.export_orders, store="sf")`, `    watch(apps.reports.look)`,
 		`    (await (await start(apps.reports.export_orders, store="sf")).result())["total"]`,

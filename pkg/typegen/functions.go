@@ -161,7 +161,7 @@ func (c *Contract) addSources() error {
 
 var (
 	pythonMethods   = regexp.MustCompile(`(?m)^_METHODS: .* = (\{.*\})$`)
-	pythonMethod    = regexp.MustCompile(`(?m)^    async def (\w+)(\(self[^)]*\) -> )(.*?)(:(?: \.\.\.)?)$`)
+	pythonMethod    = regexp.MustCompile(`(?m)^(    async def (\w+)\(self)(, /.*)$`)
 	pythonArguments = regexp.MustCompile(`Unpack\[(\w+)\]`)
 	pythonImports   = regexp.MustCompile(`(?m)^from `)
 	pythonCursor    = regexp.MustCompile(`(?m)((?:^    |")` + cursorArgument + `"?: NotRequired\[)str\]`)
@@ -188,9 +188,10 @@ func resumable(stub, arguments string) string {
 	return ""
 }
 
-// pythonCalls declares each function of an app to return the holon.client type that says what it is, which start, task,
-// watch and subscribe take. Each is a coroutine of the same output, so that a plain await is unchanged.
-func (s slotFiles) pythonCalls(pkg, alias string, contract *Contract) error {
+// pythonMarks gives each function of an app a parameter whose holon.client type says what the function is, which start,
+// task, watch and subscribe ask for. A call passes nothing for it. The mark is not in the type that the function returns,
+// since type checkers report a forgotten await only of a plain coroutine.
+func (s slotFiles) pythonMarks(pkg, alias string, contract *Contract) error {
 	methods, err := s.pythonNames(pkg)
 	if err != nil {
 		return err
@@ -205,47 +206,51 @@ func (s slotFiles) pythonCalls(pkg, alias string, contract *Contract) error {
 			return err
 		}
 	}
-	calls, declared := map[string]Tool{}, map[string]bool{}
+	marked, imported := map[string]Tool{}, map[string]bool{}
 	for _, t := range contract.Tools {
 		if method, f := methods[t.Name], t.function(); method != "" && (f.Task || isRead(f)) {
-			calls[method] = t
+			marked[method] = t
 		}
 	}
 	resumed := map[string]string{}
 	stub := pkg + "/" + pythonModule + "i"
 	text := pythonMethod.ReplaceAllStringFunc(string(s.files[stub]), func(line string) string {
 		part := pythonMethod.FindStringSubmatch(line)
-		t, ok := calls[part[1]]
+		t, ok := marked[part[2]]
 		if !ok {
 			return line
 		}
-		f, kind, output := t.function(), "", part[3]
-		switch row := rows[t.Name]; {
-		case row != "":
-			kind, output = "Event", output+", _Events."+row
-			if arguments := pythonArguments.FindStringSubmatch(part[2]); arguments != nil {
+		var marks []string
+		mark := func(name string) string {
+			imported[name] = true
+			return "_" + name
+		}
+		f, rest := t.function(), part[3]
+		if isRead(f) {
+			marks = append(marks, mark("ReadMark"))
+		}
+		if f.Task {
+			marks = append(marks, mark("TaskMark"))
+		}
+		parameters := ", _: " + strings.Join(marks, " | ") + " = ..."
+		if row := rows[t.Name]; row != "" {
+			parameters += ", _event: " + mark("EventMark") + "[_Events." + row + "] = ..."
+			if arguments := pythonArguments.FindStringSubmatch(rest); arguments != nil {
 				if resumed[arguments[1]] = resumable(string(s.files[stub]), arguments[1]); resumed[arguments[1]] != "" {
-					part[2] = pythonArguments.ReplaceAllString(part[2], "Unpack[_$1]")
+					rest = pythonArguments.ReplaceAllString(rest, "Unpack[_$1]")
 				}
 			}
-		case isRead(f) && f.Task:
-			kind = "ReadTask"
-		case isRead(f):
-			kind = "Read"
-		default:
-			kind = "Task"
 		}
-		declared[kind+"Call"] = true
-		return fmt.Sprintf("    def %s%s_%sCall[%s]%s", part[1], part[2], kind, output, part[4])
+		return part[1] + parameters + rest
 	})
-	if len(declared) == 0 {
-		if len(calls) != 0 {
+	if len(imported) == 0 {
+		if len(marked) != 0 {
 			return fmt.Errorf("%s declares none of its methods", stub)
 		}
 		return nil
 	}
 	var names []string
-	for _, name := range slices.Sorted(maps.Keys(declared)) {
+	for _, name := range slices.Sorted(maps.Keys(imported)) {
 		names = append(names, name+" as _"+name)
 	}
 	imports := "from holon.client import " + strings.Join(names, ", ") + "\n"
