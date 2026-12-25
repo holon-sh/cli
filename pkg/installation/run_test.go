@@ -40,7 +40,6 @@ func TestRunPreparationFailures(t *testing.T) {
 		name, command, pkg, prefix, edit, failure, want string
 		files                                           map[string]string
 		contractRan, checkRan                           *runtimecontract.Ran
-		base                                            *digest.Digest
 		session                                         bool
 	}{
 		{name: "start script", command: "dev", pkg: `{"private":true,"main":"index.js"}`},
@@ -50,7 +49,7 @@ func TestRunPreparationFailures(t *testing.T) {
 		{name: "contract diagnostic", command: "deploy", session: true, contractRan: &runtimecontract.Ran{ExitCode: 2, Stderr: "server.js: the server raised ValueError\n"}, want: "server.js: the server raised ValueError"},
 		{name: "build failure", command: "deploy", session: true, failure: `{"error":{"code":"invalid_request","message":"the install or build failed: exit status 1"},"output":"npm error missing: fixture-package\n"}`, want: "npm error missing: fixture-package"},
 		{name: "type check", command: "deploy", session: true, checkRan: &runtimecontract.Ran{ExitCode: 2, Stdout: "server.js(1,7): error TS2322: Type 'string' is not assignable to type 'number'.\n"}, want: "server.js(1,7): error TS2322"},
-		{name: "missing base", command: "deploy", session: true, base: new(digest.FromString("missing"))},
+		{name: "older installation", command: "deploy", session: true, failure: `{"error":{"code":"invalid_request","message":"the body must be application/vnd.holon.source-overlay.v0.tar+zstd"}}`, want: "upgrade the installation"},
 		{name: "source changed", command: "deploy", session: true, edit: "logic.ts"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -64,9 +63,6 @@ func TestRunPreparationFailures(t *testing.T) {
 				builds.failure, builds.contractRan, builds.checkRan = tc.failure, tc.contractRan, tc.checkRan
 				if tc.edit != "" {
 					builds.duringFreeze = func() { testfiles.Write(t, root, map[string]string{tc.edit: "edited"}) }
-				}
-				if tc.base != nil {
-					builds.base = *tc.base
 				}
 				h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
 					writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: h.origin(), UID: "test-installation"}, ImageRepositoryPrefix: tc.prefix})
@@ -98,7 +94,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 		document["_meta"] = map[string]any{mcpregistry.PublisherMetadata: map[string]any{"sh.holon": map[string]any{"requires": map[string]any{"worker": map[string]any{}}}}}
 		writeDescriptor(t, filepath.Join(root, "server.json"), document)
 		testfiles.Write(t, root, map[string]string{
-			"server.js": "export const mcp = 1", "pnpm-lock.yaml": "", ".holon/app.txt": "application file", ".holon/build.json": "{}",
+			"server.js": "export const mcp = 1", "pnpm-lock.yaml": "", ".holon/app.txt": "application file",
 			"package.json": `{"private":true,"packageManager":"pnpm@10.34.9","scripts":{"build":"vite build"},"dependencies":{"holon-sh":"^0.0.1"}}`,
 		})
 		var mu sync.Mutex
@@ -193,33 +189,16 @@ func TestRunDeployLifecycle(t *testing.T) {
 		mu.Unlock()
 		builds.mu.Lock()
 		build := builds.calls[slices.IndexFunc(builds.calls, func(c buildCall) bool { return c.build.Freeze != nil })]
-		wantPlan := runtimecontract.Plan{
-			Install: runtimecontract.Install{Commands: [][]string{{"pnpm", "install", "--frozen-lockfile"}}},
-			Prepare: [][]string{{"pnpm", "run", "build"}, {"rm", "-f", "node_modules/.modules.yaml", "node_modules/.pnpm-workspace-state-v1.json"}},
-		}
-		if builds.sessions != 1 || builds.deleted != 1 || !reflect.DeepEqual(build.plan, wantPlan) || string(build.files[".holon/app.txt"]) != "application file" || !hasClient(build.files, "generated/holon-sh", "lookup") ||
-			slices.ContainsFunc(builds.calls, func(c buildCall) bool { return c.build.Freeze == nil && c.plan.Prepare != nil }) ||
+		if builds.sessions != 1 || builds.deleted != 1 || !build.build.Page || build.build.Freeze.Labels["io.modelcontextprotocol.server.name"] != "io.github.acme/prod" || string(build.files[".holon/app.txt"]) != "application file" || !hasClient(build.files, "generated/holon-sh", "lookup") ||
+			slices.ContainsFunc(builds.calls, func(c buildCall) bool { return c.build.Freeze == nil && c.build.Page }) ||
 			!slices.ContainsFunc(builds.calls, func(c buildCall) bool {
 				return c.build.Freeze == nil && c.build.Run != nil && string(c.files[".holon/app.txt"]) == "application file"
 			}) {
 			t.Fatalf("%d build sessions, deleted %d times, build calls %+v", builds.sessions, builds.deleted, builds.calls)
 		}
 		builds.mu.Unlock()
-		index, manifest, config := assembledImage(t, h.registry, initial[slices.IndexFunc(initial, func(a protocol.App) bool { return a.Name == "prod" })].Image)
-		if manifest.Layers[1].Digest != digest.FromString("dependencies of prod") || len(config.RootFS.DiffIDs) != 3 || config.RootFS.DiffIDs[2] != digest.FromString("tar source of prod") {
-			t.Fatalf("image layers %+v, diff IDs %v", manifest.Layers, config.RootFS.DiffIDs)
-		}
-		wantConfig := ocispec.ImageConfig{
-			User: "10001:10001", WorkingDir: "/app/source", Entrypoint: []string{"node_modules/.bin/holon-serve", "server.js"},
-			Env: []string{"HOLON_RELOAD_DIR=/app/source", "HOME=/tmp", "NODE_ENV=production", "PATH=/usr/local/bin:/usr/bin:/bin", "PYTHONUNBUFFERED=1"},
-		}
-		labels := config.Config.Labels
-		config.Config.Labels = nil
-		slices.Sort(config.Config.Env)
-		if !reflect.DeepEqual(config.Config, wantConfig) || labels["io.modelcontextprotocol.server.name"] != "io.github.acme/prod" {
-			t.Fatalf("image config %+v, labels %v", config.Config, labels)
-		}
-		if len(index.Manifests) != 2 || index.Manifests[1].ArtifactType != ociimage.ContractMediaType || index.Annotations[ociimage.DigestAnnotation] == "" ||
+		index := deployedIndex(t, h.registry, initial[slices.IndexFunc(initial, func(a protocol.App) bool { return a.Name == "prod" })].Image)
+		if len(index.Manifests) != 2 || !reflect.DeepEqual(index.Manifests[0], build.image) || index.Manifests[1].ArtifactType != ociimage.ContractMediaType || index.Annotations[ociimage.DigestAnnotation] == "" ||
 			!reflect.DeepEqual(index.Manifests[1].Platform, &ocispec.Platform{OS: "unknown", Architecture: "unknown"}) {
 			t.Fatalf("image index %+v", index)
 		}
@@ -245,7 +224,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 		if input := record.Runtime.Env["TOKEN"]; !input.IsSecret || !input.IsRequired {
 			t.Fatal("secret declaration was lost")
 		}
-		if source, err := appartifact.SourceLayer(t.Context(), prod, executable); err != nil || source.Digest != digest.FromString("source of prod") {
+		if source, err := appartifact.SourceLayer(t.Context(), prod, executable); err != nil || source.Digest != digest.FromString("system") {
 			t.Fatalf("source layer %+v: %v", source, err)
 		}
 		if _, err := appartifact.SourceLayer(t.Context(), h.registry.fetch("source"), worker); !errors.Is(err, appartifact.ErrNoSource) {
@@ -621,7 +600,7 @@ func publishTypeMetadata(t *testing.T, fixture *imageRegistry, registry, reposit
 	artifact := fixture.addManifest(repository, ociimage.ContractMediaType, fixture.add(repository, "blobs", ocispec.MediaTypeEmptyJSON, []byte("{}")), layers, nil)
 	artifact.Platform = &ocispec.Platform{OS: "unknown", Architecture: "unknown"}
 	index := fixture.add(repository, "manifests", ocispec.MediaTypeImageIndex,
-		ociimage.IndexBytes("", []ocispec.Descriptor{fixture.addImage(repository, ocispec.ImageConfig{}), artifact}, map[string]string{ociimage.DigestAnnotation: own.Digest}))
+		ociimage.IndexBytes("", []ocispec.Descriptor{fixture.addImage(repository, ocispec.ImageConfig{}, "original image"), artifact}, map[string]string{ociimage.DigestAnnotation: own.Digest}))
 	return registry + "/" + repository + "@" + index.Digest.String()
 }
 
@@ -696,7 +675,7 @@ func TestDeployBindingsAndProvider(t *testing.T) {
 			i := slices.IndexFunc(builds.calls, func(c buildCall) bool { return c.app == "consumer" && c.build.Freeze != nil })
 			freeze := builds.calls[i]
 			builds.mu.Unlock()
-			if freeze.plan.Prepare != nil || !slices.Contains(freeze.build.Run, "hooks/pre-deploy.py") || hasClient(freeze.files, "holon/apps/db", "") {
+			if !slices.Contains(freeze.build.Run, "hooks/pre-deploy.py") || hasClient(freeze.files, "holon/apps/db", "") {
 				t.Fatalf("consumer freeze = %+v", freeze)
 			}
 			for _, check := range []struct {
@@ -948,23 +927,15 @@ var app = holon.MustNewApp(holon.AppConfig{PageDir: "dist"})
 		if len(deployed) != 1 || len(builds.calls) != 2 {
 			t.Fatalf("deployed %d apps from %d builds, want one from a contract and a build", len(deployed), len(builds.calls))
 		}
-		compile, start := []string{"go", "build", "-buildvcs=false", "-trimpath", "-ldflags=-s -w", "-o", ".holon/server", "."}, []string{".holon/server"}
-		install := runtimecontract.Install{Commands: [][]string{{"npm", "install"}}}
 		contract, build := builds.calls[0], builds.calls[1]
-		if want := (runtimecontract.Plan{Install: install, Prepare: [][]string{compile}, Start: start}); !reflect.DeepEqual(contract.plan, want) {
-			t.Errorf("contract plan = %+v, want %+v", contract.plan, want)
+		if want := (runtimecontract.Build{Source: contract.build.Source}); !reflect.DeepEqual(contract.build, want) {
+			t.Errorf("contract request = %+v, want %+v", contract.build, want)
 		}
-		if want := (runtimecontract.Plan{Install: install, Prepare: [][]string{{"npm", "run", "build"}, {"rm", "-rf", "node_modules"}, compile}}); !reflect.DeepEqual(build.plan, want) {
-			t.Errorf("build plan = %+v, want %+v", build.plan, want)
-		}
-		if want := (runtimecontract.Build{Freeze: &runtimecontract.Freeze{Dependencies: start}, Run: []string{"go", "vet", "./..."}}); !reflect.DeepEqual(build.build, want) {
-			t.Errorf("build = %+v, want %+v", build.build, want)
+		if want := (runtimecontract.Build{Source: build.build.Source, Page: true, Freeze: build.build.Freeze, Run: []string{"go", "vet", "./..."}}); build.build.Freeze == nil || !reflect.DeepEqual(build.build, want) {
+			t.Errorf("build request = %+v, want %+v", build.build, want)
 		}
 		if !hasClient(build.files, "generated/holon-ui", "lookup") {
 			t.Error("the page build lacks its typed client")
-		}
-		if _, _, config := assembledImage(t, h.registry, deployed[0].Image); !slices.Equal(config.Config.Entrypoint, start) || config.Config.Cmd != nil {
-			t.Errorf("entrypoint = %v, cmd = %v; want %v, nil", config.Config.Entrypoint, config.Config.Cmd, start)
 		}
 	})
 }
