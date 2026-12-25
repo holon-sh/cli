@@ -613,6 +613,7 @@ fi
 	}
 	for i, tc := range []struct{ before, after string }{
 		{"apps: []\n", "apps:\n  - name: %s\n    path: %s\n"},
+		{"origin: acme.holon.tools\napps: []\n", "origin: acme.holon.tools\napps: []\n"},
 		{"apps:\n", "apps:\n  - name: %s\n    path: %s\n"},
 		{"apps:\n  - {name: %s, path: ./%s}\n", "apps:\n  - {name: %s, path: ./%s}\n"},
 	} {
