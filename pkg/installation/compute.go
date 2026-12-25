@@ -1,6 +1,11 @@
 package installation
 
 import (
+	"fmt"
+	"io"
+	"math"
+	"slices"
+	"strconv"
 	"time"
 
 	"github.com/holon-sh/protocol"
@@ -18,9 +23,20 @@ type (
 		Apps []appCompute `json:"apps"`
 	}
 	appCompute struct {
-		App     string   `json:"app"`
-		Session string   `json:"session"`
-		Notices []notice `json:"notices"`
+		App     string `json:"app"`
+		Session string `json:"session"`
+		// Effective is what a new instance of the app is given, and Peak the most memory the app itself used in
+		// development in the last week with the limit it ran under there. A limit of zero is none.
+		Effective *compute `json:"effective"`
+		Peak      *peak    `json:"peak"`
+		Notices   []notice `json:"notices"`
+	}
+	compute struct {
+		MemoryMiB int64 `json:"memoryMiB"`
+	}
+	peak struct {
+		MemoryMiB int64 `json:"memoryMiB"`
+		LimitMiB  int64 `json:"limitMiB"`
 	}
 	// notice is one thing that happened to an app, in the installation's own sentence.
 	notice struct {
@@ -29,3 +45,27 @@ type (
 		Message string    `json:"message"`
 	}
 )
+
+// writePeaks says which of apps used more memory in development than production gives them. It names no size to set,
+// because an app that collects garbage uses more of a larger limit.
+func writePeaks(out io.Writer, answer sessionCompute, apps []protocol.App) {
+	for _, app := range answer.Apps {
+		if app.Peak == nil || app.Effective == nil || app.Effective.MemoryMiB == 0 || app.Peak.MemoryMiB <= app.Effective.MemoryMiB ||
+			!slices.ContainsFunc(apps, func(deployed protocol.App) bool { return deployed.Name == app.App }) {
+			continue
+		}
+		under := ""
+		if app.Peak.LimitMiB != 0 {
+			under = ", under a " + memorySize(app.Peak.LimitMiB) + " limit,"
+		}
+		_, _ = fmt.Fprintf(out, "%s used %s in development%s and has %s in production.\n",
+			app.App, memorySize(app.Peak.MemoryMiB), under, memorySize(app.Effective.MemoryMiB))
+	}
+}
+
+func memorySize(mib int64) string {
+	if mib < 1024 {
+		return strconv.FormatInt(mib, 10) + " MiB"
+	}
+	return strconv.FormatFloat(math.Round(float64(mib)/1024*10)/10, 'f', -1, 64) + " GiB"
+}
