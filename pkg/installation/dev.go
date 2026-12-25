@@ -958,8 +958,6 @@ func overlayPlan(root, entry string, page bool) (runtimecontract.Plan, []string,
 	}
 	if page {
 		plan.Prepare = slices.Concat(steps.Build, steps.Compile)
-	} else if len(steps.Build) > 0 && len(steps.Compile) > 0 {
-		err = stubEmbeds(root, root)
 	}
-	return plan, steps.PreDeploy, err
+	return plan, steps.PreDeploy, nil
 }

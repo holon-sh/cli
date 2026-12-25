@@ -164,16 +164,12 @@ func TestRead(t *testing.T) {
 			},
 		},
 		{
-			name:  "go in a workspace",
+			name:  "go, which installs nothing",
 			entry: "server.go",
-			files: map[string]string{"go.mod": "", "go.sum": "", "go.work": "", "go.work.sum": "", "sub/go.mod": "", "server.go": ""},
+			files: map[string]string{"go.mod": "", "go.sum": "", "vendor/modules.txt": "", "server.go": ""},
 			want: Recipe{
-				Inputs:  []string{"go.mod", "go.sum", "go.work", "go.work.sum", "sub/go.mod"},
-				Install: [][]string{{"go", "mod", "download"}}, Compile: [][]string{goBuild}, Start: goServer,
-				Deploy: Deploy{
-					Install: [][]string{{"go", "mod", "download"}}, Build: [][]string{goBuild},
-					Freeze: runtimecontract.Freeze{Dependencies: goServer},
-				},
+				Compile: [][]string{goBuild}, Start: goServer,
+				Deploy: Deploy{Build: [][]string{goBuild}, Freeze: runtimecontract.Freeze{Dependencies: goServer}},
 			},
 		},
 		{
@@ -181,11 +177,11 @@ func TestRead(t *testing.T) {
 			entry: "server.go",
 			files: map[string]string{"go.mod": "", "server.go": "", "package.json": page, "pyproject.toml": "", "uv.lock": ""},
 			want: Recipe{
-				Inputs:  []string{"go.mod", "package.json"},
-				Install: [][]string{{"go", "mod", "download"}, {"npm", "install"}},
+				Inputs:  []string{"package.json"},
+				Install: [][]string{{"npm", "install"}},
 				Build:   [][]string{{"npm", "run", "build"}}, Compile: [][]string{goBuild}, Start: goServer,
 				Deploy: Deploy{
-					Install: [][]string{{"go", "mod", "download"}, {"npm", "install"}},
+					Install: [][]string{{"npm", "install"}},
 					Build:   [][]string{{"npm", "run", "build"}, {"rm", "-rf", "node_modules"}, goBuild},
 					Freeze:  runtimecontract.Freeze{Dependencies: goServer},
 				},
@@ -198,11 +194,11 @@ func TestRead(t *testing.T) {
 				"go.mod": "", "package.json": page, "pnpm-lock.yaml": "", "hooks/pre-deploy.ts": "export function run() {}\n",
 			},
 			want: Recipe{
-				Inputs:  []string{"go.mod", "package.json", "pnpm-lock.yaml"},
-				Install: [][]string{{"go", "mod", "download"}, {"pnpm", "install"}},
+				Inputs:  []string{"package.json", "pnpm-lock.yaml"},
+				Install: [][]string{{"pnpm", "install"}},
 				Build:   [][]string{{"pnpm", "run", "build"}}, Compile: [][]string{goBuild}, PreDeploy: tsPreDeploy, Start: goServer,
 				Deploy: Deploy{
-					Install: [][]string{{"go", "mod", "download"}, {"pnpm", "install", "--frozen-lockfile"}},
+					Install: [][]string{{"pnpm", "install", "--frozen-lockfile"}},
 					Build:   [][]string{{"pnpm", "run", "build"}, pnpmState, goBuild},
 					Freeze:  runtimecontract.Freeze{Dependencies: []string{".holon/server", "node_modules"}},
 				},

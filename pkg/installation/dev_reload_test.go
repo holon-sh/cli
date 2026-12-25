@@ -809,22 +809,15 @@ func TestDevGoSourceApp(t *testing.T) {
 		"orders/package.json": `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-ui":"^0.0.1"}}`,
 		"orders/server.go": `package main
 
-import (
-	"embed"
+import holon "github.com/holon-sh/sdk-go"
 
-	holon "github.com/holon-sh/sdk-go"
-)
-
-//go:embed all:dist/*
-var page embed.FS
-
-var app = holon.MustNewApp(holon.AppConfig{Page: page})
+var app = holon.MustNewApp(holon.AppConfig{PageDir: "dist"})
 `,
 		"plain/go.mod":      goMod,
 		"plain/server.json": `{"name":"io.github.acme/plain","version":"0.1.0","description":"Plain"}`,
 		"plain/server.go":   "package main\n\nimport holon \"github.com/holon-sh/sdk-go\"\n\nvar app = holon.MustNewApp(holon.AppConfig{})\n",
 	}}, func(t *testing.T, f *reloadFixture) {
-		plans, stubbed, client := map[string][]runtimecontract.Plan{}, []bool{}, false
+		plans, client := map[string][]runtimecontract.Plan{}, false
 		for _, r := range f.reloadRequests() {
 			files := overlayEntries(t, r.body)
 			var plan runtimecontract.Plan
@@ -832,25 +825,23 @@ var app = holon.MustNewApp(holon.AppConfig{Page: page})
 			plan.Install.Inputs = ""
 			plans[r.App] = append(plans[r.App], plan)
 			if r.App == "orders" {
-				_, stub := files["dist/stub"]
-				stubbed, client = append(stubbed, stub), hasClient(files, "generated/holon-ui", "lookup")
+				client = hasClient(files, "generated/holon-ui", "lookup")
 			}
 		}
 		compile, start := []string{"go", "build", "-buildvcs=false", "-trimpath", "-ldflags=-s -w", "-o", ".holon/server", "."}, []string{".holon/server"}
-		download := []string{"go", "mod", "download"}
-		withPage := runtimecontract.Install{Commands: [][]string{download, {"npm", "install"}}}
+		withPage := runtimecontract.Install{Commands: [][]string{{"npm", "install"}}}
 		want := map[string][]runtimecontract.Plan{
 			"orders": {
 				{Install: withPage, Prepare: [][]string{compile}, Start: start},
 				{Install: withPage, Prepare: [][]string{{"npm", "run", "build"}, compile}, Start: start},
 			},
-			"plain": {{Install: runtimecontract.Install{Commands: [][]string{download}}, Prepare: [][]string{compile}, Start: start}},
+			"plain": {{Prepare: [][]string{compile}, Start: start}},
 		}
 		if !reflect.DeepEqual(plans, want) {
 			t.Errorf("plans = %+v, want %+v", plans, want)
 		}
-		if !slices.Equal(stubbed, []bool{true, false}) || !client {
-			t.Errorf("embedded page stubbed = %v, want only before its build; typed client in the last upload = %t", stubbed, client)
+		if !client {
+			t.Error("the page build lacks its typed client")
 		}
 	})
 }

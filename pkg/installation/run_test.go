@@ -919,9 +919,8 @@ func TestDeployGoSourceApp(t *testing.T) {
 
 import holon "github.com/holon-sh/sdk-go"
 
-var app = holon.MustNewApp(holon.AppConfig{Page: page})
+var app = holon.MustNewApp(holon.AppConfig{PageDir: "dist"})
 `,
-			"page_linux.go": "package main\n\nimport \"embed\"\n\n//go:embed all:dist dist/index.html\nvar page embed.FS\n",
 		})
 		h := newRunHarness(t)
 		h.grantHost = "admin." + h.baseHost
@@ -950,13 +949,10 @@ var app = holon.MustNewApp(holon.AppConfig{Page: page})
 			t.Fatalf("deployed %d apps from %d builds, want one from a contract and a build", len(deployed), len(builds.calls))
 		}
 		compile, start := []string{"go", "build", "-buildvcs=false", "-trimpath", "-ldflags=-s -w", "-o", ".holon/server", "."}, []string{".holon/server"}
-		install := runtimecontract.Install{Commands: [][]string{{"go", "mod", "download"}, {"npm", "install"}}}
+		install := runtimecontract.Install{Commands: [][]string{{"npm", "install"}}}
 		contract, build := builds.calls[0], builds.calls[1]
 		if want := (runtimecontract.Plan{Install: install, Prepare: [][]string{compile}, Start: start}); !reflect.DeepEqual(contract.plan, want) {
 			t.Errorf("contract plan = %+v, want %+v", contract.plan, want)
-		}
-		if _, stubbed := contract.files["dist/index.html"]; !stubbed {
-			t.Error("the server compiles for its contract without a stand-in for the page it embeds")
 		}
 		if want := (runtimecontract.Plan{Install: install, Prepare: [][]string{{"npm", "run", "build"}, {"rm", "-rf", "node_modules"}, compile}}); !reflect.DeepEqual(build.plan, want) {
 			t.Errorf("build plan = %+v, want %+v", build.plan, want)
@@ -964,8 +960,8 @@ var app = holon.MustNewApp(holon.AppConfig{Page: page})
 		if want := (runtimecontract.Build{Freeze: &runtimecontract.Freeze{Dependencies: start}, Run: []string{"go", "vet", "./..."}}); !reflect.DeepEqual(build.build, want) {
 			t.Errorf("build = %+v, want %+v", build.build, want)
 		}
-		if _, stubbed := build.files["dist/index.html"]; stubbed || !hasClient(build.files, "generated/holon-ui", "lookup") {
-			t.Errorf("the page build holds a stand-in page (%t) or lacks its typed client", stubbed)
+		if !hasClient(build.files, "generated/holon-ui", "lookup") {
+			t.Error("the page build lacks its typed client")
 		}
 		if _, _, config := assembledImage(t, h.registry, deployed[0].Image); !slices.Equal(config.Config.Entrypoint, start) || config.Config.Cmd != nil {
 			t.Errorf("entrypoint = %v, cmd = %v; want %v, nil", config.Config.Entrypoint, config.Config.Cmd, start)
