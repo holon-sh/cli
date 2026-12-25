@@ -398,6 +398,7 @@ func extractSources(ctx context.Context, toolingDir func() (string, error), sour
 	type job struct {
 		src       *preparedSource
 		committed *Document
+		invalid   error
 		served    *Served
 		err       error
 	}
@@ -407,10 +408,10 @@ func extractSources(ctx context.Context, toolingDir func() (string, error), sour
 			continue
 		}
 		doc, err := readCommittedContract(s.origin, s.metadata.Identity)
-		if err != nil {
+		if drift && err != nil {
 			return err
 		}
-		jobs = append(jobs, job{src: s, committed: doc})
+		jobs = append(jobs, job{src: s, committed: doc, invalid: err})
 	}
 	var group sync.WaitGroup
 	for i := range jobs {
@@ -420,6 +421,9 @@ func extractSources(ctx context.Context, toolingDir func() (string, error), sour
 	for _, j := range jobs {
 		s := j.src
 		if missing, ok := errors.AsType[*missingPackage](j.err); ok {
+			if j.invalid != nil {
+				return j.invalid
+			}
 			if j.committed == nil {
 				return fmt.Errorf("%s: %s, or commit its contract (holon types generate --contract %s -o %s)\n%s", s.origin, missing, s.origin, filepath.Join(s.origin, ContractFile), missing.diagnostic)
 			}
