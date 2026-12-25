@@ -982,6 +982,10 @@ func stubEmbeds(root, stubs string) error {
 			if found, _ := filepath.Glob(filepath.Join(dir, pattern)); len(found) > 0 {
 				continue
 			}
+			if !strings.Contains(filepath.Base(pattern), "*") && filepath.Ext(pattern) == "" {
+				// Another pattern may name a file in this directory.
+				pattern = filepath.Join(pattern, "*")
+			}
 			relative, _ := filepath.Rel(root, dir)
 			stub := filepath.Join(stubs, relative, strings.ReplaceAll(pattern, "*", "stub"))
 			if err := errors.Join(os.MkdirAll(filepath.Dir(stub), 0o755), os.WriteFile(stub, nil, 0o644)); err != nil {
