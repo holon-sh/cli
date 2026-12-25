@@ -411,8 +411,12 @@ func main() {
 		t.Fatal("Prepare accepted a stale committed contract")
 	}
 	put(t, app, "server/server.go", "package main\nfunc main() { panic(\"no database\") }\n")
-	if _, err := ResolveDocument(t.Context(), Source{Server: server}, Options{}); err == nil || !strings.Contains(err.Error(), "no database") {
-		t.Fatalf("a server that does not start = %v, want its output", err)
+	if _, err := ResolveDocument(t.Context(), Source{Server: server}, Options{}); err == nil || !strings.Contains(err.Error(), "no database") || !strings.Contains(err.Error(), extractEnvHint) {
+		t.Fatalf("a server that does not start = %v, want its output and env hint", err)
+	}
+	put(t, app, "server/server.go", "package main\nfunc main() { broken_syntax(\n")
+	if _, err := ResolveDocument(t.Context(), Source{Server: server}, Options{}); err == nil || strings.Contains(err.Error(), extractEnvHint) {
+		t.Fatalf("go build failure = %v, should not include env hint", err)
 	}
 	t.Run("page without server contract", func(t *testing.T) {
 		ui := typeScriptApp(t)
@@ -527,6 +531,32 @@ def inspect() -> Outputs.get:
 			t.Fatalf("generation with %s in the dependency = %s", field, own)
 		}
 	}
+}
+
+func TestExtractStrippedEnvHint(t *testing.T) {
+	t.Parallel()
+	t.Run("python", func(t *testing.T) {
+		t.Parallel()
+		app := pythonApp(t)
+		put(t, app, "server.json", `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`)
+		put(t, app, "server.py", "import os\nDSN = os.environ['DATABASE_URL']\n")
+		if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{Env: []string{"DATABASE_URL=postgres://secret"}}); err == nil || !strings.Contains(err.Error(), "DATABASE_URL") || !strings.Contains(err.Error(), extractEnvHint) {
+			t.Fatalf("missing env in python = %v, want hint", err)
+		}
+		put(t, app, "server.py", "def broken(:\n")
+		if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{}); err == nil || strings.Contains(err.Error(), extractEnvHint) {
+			t.Fatalf("syntax error in python = %v, should not include env hint", err)
+		}
+	})
+	t.Run("typescript", func(t *testing.T) {
+		t.Parallel()
+		app := typeScriptApp(t)
+		put(t, app, "server.json", `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`)
+		put(t, app, "server.ts", "if (!process.env.DATABASE_URL) throw new Error('missing DATABASE_URL');\nexport default {};\n")
+		if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{Env: []string{"DATABASE_URL=postgres://secret"}}); err == nil || !strings.Contains(err.Error(), "missing DATABASE_URL") || !strings.Contains(err.Error(), extractEnvHint) {
+			t.Fatalf("missing env in typescript = %v, want hint", err)
+		}
+	})
 }
 
 func TestCheckWithoutGeneratedClients(t *testing.T) {

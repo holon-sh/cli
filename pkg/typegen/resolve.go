@@ -42,9 +42,26 @@ import (
 )
 
 const (
-	ContractFile = "holon-contract.json"
-	unversioned  = "0.0.0"
+	ContractFile   = "holon-contract.json"
+	unversioned    = "0.0.0"
+	extractEnvHint = "Contract extraction runs without runtime environment variables like DATABASE_URL and secrets. Open external connections lazily inside handlers rather than at startup."
 )
+
+func shouldHintExtractEnv(stderr string) bool {
+	for _, skip := range []string{
+		"contract evaluation has no ",
+		"SyntaxError",
+		"IndentationError",
+		"define app, an App of holon.app",
+		"make the default export an App",
+		"contract runner requires Node.js --permission",
+	} {
+		if strings.Contains(stderr, skip) {
+			return false
+		}
+	}
+	return true
+}
 
 //go:embed tsc.cjs
 var tscScript string
@@ -495,7 +512,13 @@ func runServer(ctx context.Context, toolingDir func() (string, error), s *prepar
 		lines := strings.Split(strings.TrimRight(failed.Stderr, "\n"), "\n")
 		return nil, &missingPackage{language: language, name: lines[len(lines)-1], diagnostic: strings.Join(lines[:len(lines)-1], "\n")}
 	} else if ok && failed.Status == 2 {
-		return nil, fmt.Errorf("%s: %s", s.origin, strings.TrimSpace(failed.Stderr))
+		msg := strings.TrimSpace(failed.Stderr)
+		if shouldHintExtractEnv(msg) {
+			return nil, fmt.Errorf("%s: %s\n%s", s.origin, msg, extractEnvHint)
+		}
+		return nil, fmt.Errorf("%s: %s", s.origin, msg)
+	} else if ok {
+		return nil, fmt.Errorf("%s: %w\n%s", s.origin, err, extractEnvHint)
 	} else if err != nil {
 		return nil, fmt.Errorf("%s: %w", s.origin, err)
 	}
@@ -553,6 +576,7 @@ func runGo(ctx context.Context, s *preparedSource, env []string) (*Served, error
 	ended := limited.Err()
 	cancel()
 	exit := <-exited
+	hint := ""
 	switch {
 	case err == nil:
 		return served, nil
@@ -560,8 +584,18 @@ func runGo(ctx context.Context, s *preparedSource, env []string) (*Served, error
 		err = fmt.Errorf("no catalog within %s", serverTimeout)
 	case ended != nil:
 		err = cmp.Or(exit, errors.New("the server exited before it listed its catalog"))
+		if ctx.Err() == nil {
+			hint = extractEnvHint
+		}
 	}
-	return nil, fmt.Errorf("%s: %w\n%s", s.origin, err, &stderr)
+	var detail strings.Builder
+	if out := strings.TrimSpace(stderr.String()); out != "" {
+		detail.WriteString("\n" + out)
+	}
+	if hint != "" {
+		detail.WriteString("\n" + hint)
+	}
+	return nil, fmt.Errorf("%s: %w%s", s.origin, err, detail.String())
 }
 
 func listServer(ctx context.Context, address string) (*Served, error) {
