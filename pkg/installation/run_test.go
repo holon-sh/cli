@@ -594,6 +594,7 @@ func TestDeployBindingsAndProvider(t *testing.T) {
 		testfiles.Write(t, root, map[string]string{
 			"holon.yaml": manifest, "consumer/hooks/pre-deploy.py": "def run() -> None:\n    pass\n",
 			"consumer/pyproject.toml": "[project]\nname = \"consumer\"\nversion = \"1\"\ndependencies = [\"holon-sh\"]\n",
+			"caller/server.json":      serverJSON("caller", `"requires":{"db":{}}`),
 		})
 		h := newRunHarness(t)
 		builds := serveBuilds(t, h)
@@ -643,6 +644,7 @@ func TestDeployBindingsAndProvider(t *testing.T) {
 	}{
 		{"invalid binding tools", "apps:\n  - name: db\n    path: db\n", invalidProvider, `tool "unbind"`, nil},
 		{"binding with mount", "apps:\n  - name: db\n    path: db\n    mount: /db\n", validProvider, "browser routing", nil},
+		{"binding in requires", "apps:\n  - name: db\n    path: db\n  - name: caller\n    path: caller\n", validProvider, "is a binding; use bindings", nil},
 		{"non-binding in bindings", "apps:\n  - name: consumer\n    path: consumer\n", validProvider, "is not a binding", []protocol.App{{Name: "db", Image: "registry.example/db@sha256:" + strings.Repeat("a", 64), Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}}},
 		{"missing binding in production", "apps:\n  - name: consumer\n    path: consumer\n", validProvider, "has no runtime", nil},
 	} {
