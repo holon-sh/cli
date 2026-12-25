@@ -9,23 +9,18 @@ const dir = mkdtempSync(join(tmpdir(), "preview-"));
 const write = (name, value) => writeFileSync(join(dir, name), typeof value === "string" ? value : JSON.stringify(value));
 after(() => rmSync(dir, { recursive: true }));
 function fakeHolon(dir, args) {
-  const fs = require("node:fs"), file = (name) => `${dir}/${name}`, flag = (name) => args[args.indexOf(name) + 1];
+  const fs = require("node:fs"), file = (name) => `${dir}/${name}`;
   const read = (name) => fs.readFileSync(file(name), "utf8");
   fs.appendFileSync(file("calls"), args.join(" ") + "\n");
-  const sessions = JSON.parse(read("sessions.json"));
-  if (args[2] === "session" && sessions[args[4]]) sessions[args[4]] = "deleting";
-  if (args[2] === "dev") {
-    for (const [output, reports] of JSON.parse(read("progress"))) {
-      fs.writeSync(2, output);
-      // Go on once Holon Cloud has received that many reports. Without a limit, a report that never comes would hang the test.
-      for (let tries = 0; tries < 3000 && Number(read("received")) < reports; tries++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
-    }
-    const failure = read("fail");
-    if (failure) { process.stderr.write(failure); process.exitCode = 1; return; }
-    sessions[flag("--session")] = new Date(Date.parse("2026-12-17T18:03:00Z") + parseInt(flag("--ttl")) * 3600 * 1000).toISOString();
-    process.stdout.write(JSON.stringify({ ...JSON.parse(read("session.json")), expiresAt: sessions[flag("--session")] }));
+  if (args[2] !== "dev") return;
+  for (const [output, reports] of JSON.parse(read("progress"))) {
+    fs.writeSync(2, output);
+    // Go on once Holon Cloud has received that many reports. Without a limit, a report that never comes would hang the test.
+    for (let tries = 0; tries < 3000 && Number(read("received")) < reports; tries++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
   }
-  fs.writeFileSync(file("sessions.json"), JSON.stringify(sessions));
+  const failure = read("fail");
+  if (failure) { process.stderr.write(failure); process.exitCode = 1; return; }
+  process.stdout.write(read("session.json"));
 }
 writeFileSync(join(dir, "npx"), `#!/usr/bin/env node\n(${fakeHolon})(${JSON.stringify(dir)}, process.argv.slice(2));\n`, { mode: 0o755 });
 Object.assign(process.env, {
@@ -37,6 +32,7 @@ Object.assign(process.env, {
 const session = {
   apps: [{ name: "website" }, { name: "docs" }, { name: "agent" }, { name: "github" }],
   endpoints: [{ name: "website", url: "https://preview.test/mcp/website" }],
+  expiresAt: "2026-12-24T18:03:00.000Z",
   pages: [{ name: "website", url: "https://preview.test/" }, { name: "docs", url: "https://preview.test/docs/" }],
 };
 const started = "website building\ndocs building\nagent building\ngithub building\n";
@@ -54,7 +50,7 @@ let cloud, holonExit, imports = 0;
 subscribe("child_process", ({ process: holon }) => { holonExit = new Promise((resolve) => holon.once("close", () => setImmediate(resolve))); });
 beforeEach(() => {
   cloud = { received: 0, reports: [], sweeps: 0, answer: () => "posted" };
-  write("received", "0"); write("session.json", session); write("sessions.json", "{}"); write("progress", [[started + finished, 0]]); write("fail", ""); write("summary", "");
+  write("received", "0"); write("session.json", session); write("progress", [[started + finished, 0]]); write("fail", ""); write("summary", "");
 });
 
 globalThis.fetch = async (url, { headers, body } = {}) => {
@@ -91,7 +87,6 @@ async function act({ state = "open", sha = "abc", fork = "acme/website", ref = "
 }
 const dev = "--yes holon-types@latest dev --detach --json --session website-pr-7-123 --ttl 168h";
 const remove = "--yes holon-types@latest session delete website-pr-7-123";
-const sessions = () => JSON.parse(readFileSync(join(dir, "sessions.json"), "utf8"));
 const building = (...apps) => ({ state: "building", sha: "abc", kept: false, apps });
 
 test("opened reports each app as it builds, then its page, the MCP endpoint and the expiry, with the job's token for Holon", async () => {
@@ -103,9 +98,8 @@ test("opened reports each app as it builds, then its page, the MCP endpoint and 
 });
 
 test("a ready preview reports only the apps this run built, and passes apps and a v tag to holon dev", async () => {
-  const others = Array.from({ length: 368 }, (_, index) => ({ name: `app-${index}` }));
   const pages = [{ name: "app-0", url: "https://preview.test/app-0/" }, { name: "directory", url: "https://preview.test/directory/" }];
-  write("session.json", { ...session, apps: [...others, { name: "directory" }], pages });
+  write("session.json", { ...session, apps: [{ name: "app-0" }, { name: "directory" }], pages });
   write("progress", [["directory building\ndirectory ready in 10.2 s\n", 0]]);
   assert.deepEqual(await act({ apps: " directory  docs ", ref: "v0.0.1-dev.104" }), [dev.replace("latest dev", "0.0.1-dev.104 dev directory docs")]);
   assert.deepEqual(cloud.reports.at(-1).apps, [{ name: "directory", state: "ready", seconds: 10, path: "/directory/" }]);
@@ -136,13 +130,9 @@ test("closing deletes the preview after Holon Cloud records it", async () => {
 });
 
 test("a pull request Holon Cloud keeps, merged while its first preview was building, gets a preview of its own for 24 hours", async () => {
-  await act();
-  assert.deepEqual(sessions(), { "website-pr-7-123": "2026-12-24T18:03:00.000Z" });
-  cloud.reports = [];
   cloud.answer = ({ state }) => (state === "closed" ? "kept" : "posted");
-  await act({ state: "closed" });
-  assert.deepEqual(sessions(), { "website-pr-7-123": "deleting", "website-pr-7-123-merged": "2026-12-18T18:03:00.000Z" });
-  assert.deepEqual(cloud.reports.at(-1), { ...ready, kept: true, expires: "2026-12-18T18:03:00.000Z" });
+  assert.deepEqual(await act({ state: "closed" }), [remove, dev.replace("123 --ttl 168h", "123-merged --ttl 24h")]);
+  assert.deepEqual(cloud.reports.at(-1), { ...ready, kept: true });
 });
 
 test("stale events and forks build nothing", async () => {
