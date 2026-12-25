@@ -3,11 +3,13 @@ package commandenv
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os/exec"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // RunEach runs commands in dir in order, naming each on stderr after label, and stops at the first that fails.
@@ -21,6 +23,8 @@ func RunEach(ctx context.Context, dir, label string, commands [][]string, env []
 	return nil
 }
 
+// RunStreaming runs a command in a process group of its own, which a cancel ends. What the command itself leaves running
+// keeps running, and holds up the return for at most a second.
 func RunStreaming(ctx context.Context, dir, executable string, args []string, env []string, stdout, stderr io.Writer) error {
 	cmd := exec.CommandContext(ctx, executable, args...)
 	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = dir, env, stdout, stderr
@@ -29,7 +33,14 @@ func RunStreaming(ctx context.Context, dir, executable string, args []string, en
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		return nil
 	}
-	if err := cmd.Run(); err != nil {
+	// A process that the command leaves running may hold its output open, and once the command itself has exited, ctx no
+	// longer ends the wait for that output.
+	cmd.WaitDelay = time.Second
+	err := cmd.Run()
+	if errors.Is(err, exec.ErrWaitDelay) {
+		err = ctx.Err()
+	}
+	if err != nil {
 		return cmp.Or(ctx.Err(), fmt.Errorf("%s: %w", executable, err))
 	}
 	return nil
