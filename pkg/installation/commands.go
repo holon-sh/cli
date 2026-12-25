@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"net"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,18 +21,21 @@ import (
 	"golang.org/x/term"
 
 	"github.com/holon-sh/cli/internal/clientutil"
+	"github.com/holon-sh/cli/internal/manifest"
 	"github.com/holon-sh/protocol"
 )
 
 const (
 	appsHelp = "APP is an app in holon.yaml (or -f FILE), else the app in this folder or in ./APP. " +
 		"APP=SOURCE names an app's source: a directory, an MCP Registry server version URL, or an https MCP endpoint. " +
-		"Without APP arguments, every app in holon.yaml runs, or without apps in holon.yaml the app in this folder or every app in the folders in it. An app is a folder with a server.py, server.ts or server.js and a pyproject.toml or package.json that depends on an MCP server SDK.\n\n" +
+		"Without APP arguments, every app in holon.yaml runs, or without apps in holon.yaml the app in this folder or every app in the folders in it. An app is a folder with a server.go, server.py, server.ts or server.js and a go.mod, pyproject.toml or package.json that depends on an MCP server SDK.\n\n" +
 		"An app keeps the access rule and registries its session already has. " +
 		"A new app requires sign-in, or is public on an installation without an identity provider; holon access set changes it."
 	everyDevelopmentSession = "Without --env or --session, it acts on the app in every development session that has it."
 	egressAllApps           = "*"
 )
+
+var remoteURL = regexp.MustCompile(`^(?:[^/?#]*://)?(?:[^/?#]*@)?([^/?#]*)`)
 
 func Commands() []*cobra.Command { return newCommands(commandConfig{watch: watchFiles}) }
 
@@ -150,7 +154,7 @@ func newCommands(config commandConfig) []*cobra.Command {
 			if !cmd.Flags().Changed("origin") {
 				return nil
 			}
-			_, err := canonicalOrigin(config.Auth.Origin)
+			_, err := manifest.CanonicalOrigin(config.Auth.Origin)
 			return err
 		}
 	}
@@ -257,7 +261,7 @@ func withScope(cmd *cobra.Command, run func(*cobra.Command, []string, configurat
 		if environment != "dev" && environment != "prod" {
 			return errors.New("--env must be dev or prod")
 		}
-		if session != "" && (!protocol.ValidDNSLabel(session) || session == protocol.ProductionName) {
+		if session != "" && !protocol.ValidSessionName(session) {
 			return errors.New("--session requires a development session name")
 		}
 		if environment == "prod" {
@@ -355,7 +359,7 @@ func scopedExample(title, command string) string {
 func withProject(cmd *cobra.Command, config *commandConfig) *cobra.Command {
 	cmd.Flags().StringVarP(&config.Auth.file, "file", "f", config.Auth.file, "App manifest file (default holon.yaml or holon.yml)")
 	cmd.PreRunE = func(_ *cobra.Command, args []string) error {
-		manifest, err := resolveManifestFile(config.Auth.file)
+		manifest, err := resolveManifestFile(config.Auth.file, ".")
 		if err == nil {
 			config.apps, err = manifest.selectApps(args)
 			config.manifest = manifest
@@ -480,7 +484,7 @@ func newAccessCommand(config *commandConfig) *cobra.Command {
 			"The rule keeps the apps that may call it unless --callers or --any-caller names them again. " + everyDevelopmentSession,
 		Example: "  # Require sign-in for an app in every development session, with or without scopes\n  holon access set chat oauth\n  holon access set chat oauth app:chat:read\n\n  # Let anyone call an app in production, without signing in\n  holon access set chat public --env prod\n\n  # Replace the rule of one tool\n  holon access set chat/send_message oauth app:chat:write\n\n  # Let only the finance app call agent; --callers '' lets no app call, --any-caller lets every app call\n  holon access set agent public --callers finance\n\n  # Production, or one development session\n  holon access set chat oauth --env prod\n  holon access set chat oauth --session my-session",
 	}, func(cmd *cobra.Command, args []string, scope configurationScope) error {
-		rule := protocol.AccessRule{}
+		rule := protocol.AccessRule{Callers: callers}
 		switch {
 		case args[1] == "oauth":
 			rule.OAuth = &protocol.OAuthRequirement{Scopes: args[2:]}
@@ -490,9 +494,6 @@ func newAccessCommand(config *commandConfig) *cobra.Command {
 			return errors.New("public access takes no scopes")
 		}
 		named := cmd.Flags().Changed("callers") || anyCaller
-		if cmd.Flags().Changed("callers") {
-			rule.Callers = callers
-		}
 		return updateAccess(cmd, config, scope, args[0], func(access *protocol.AppAccess, tool string) error {
 			replaced := rule
 			if tool == "" {
@@ -629,10 +630,8 @@ func runEgress(cmd *cobra.Command, config *commandConfig, app string, policy *pr
 }
 
 func runRegistries(cmd *cobra.Command, config *commandConfig, name string, update bool, registries []string) error {
-	if update {
-		if err := protocol.ValidateRegistries(registries); err != nil {
-			return err
-		}
+	if err := protocol.ValidateRegistries(registries); err != nil {
+		return err
 	}
 	return withSessionApps(cmd, config, protocol.ProductionName, name, func(manager *Client, targets []sessionTarget) error {
 		session := targets[0].session
@@ -735,34 +734,20 @@ func accessRule(rule protocol.AccessRule) string {
 	return text + " (callers: " + cmp.Or(strings.Join(rule.Callers, " "), "none") + ")"
 }
 
-func remoteHost(remote protocol.Remote) string {
-	host := remote.URL
-	if scheme, rest, ok := strings.Cut(host, "://"); ok && !strings.ContainsAny(scheme, "/?#") {
-		host = rest
-	}
-	if i := strings.IndexAny(host, "/?#"); i >= 0 {
-		host = host[:i]
-	}
-	if i := strings.LastIndexByte(host, '@'); i >= 0 {
-		host = host[i+1:]
-	}
-	return host
-}
+// remoteHost cuts the host, without any user info, out of the URL's text, because the URL may have placeholders that no
+// URL parser takes.
+func remoteHost(remote protocol.Remote) string { return remoteURL.FindStringSubmatch(remote.URL)[1] }
 
 func egressSummary(app protocol.App) string {
 	if app.Remote != nil {
 		host := remoteHost(*app.Remote)
-		h, port, err := net.SplitHostPort(host)
-		if err == nil && h != "" && port != "" {
-			return host
-		}
-		if err != nil {
-			h = strings.Trim(host, "[]")
-		}
-		if h == "" {
+		if host == "" || host[0] == ':' {
 			return ""
 		}
-		return net.JoinHostPort(h, "443")
+		if _, port, _ := net.SplitHostPort(host); port != "" {
+			return host
+		}
+		return strings.TrimSuffix(host, ":") + ":443"
 	}
 	if app.Egress == nil {
 		return "any"

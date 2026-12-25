@@ -24,6 +24,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/holon-sh/cli/internal/clientutil"
+	"github.com/holon-sh/cli/internal/manifest"
 	"github.com/holon-sh/cli/pkg/cli"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
@@ -60,7 +61,7 @@ type devOptions struct {
 }
 
 func (c commandConfig) buildOptions(manager *Client, host protocol.Host) buildOptions {
-	return buildOptions{manager: manager, host: host, HTTPClient: c.RegistryHTTPClient, Env: c.Auth.Env, output: c.output}
+	return buildOptions{manager: manager, host: host, HTTPClient: c.RegistryHTTPClient, output: c.output}
 }
 
 func canonicalDir(dir string) string {
@@ -75,50 +76,38 @@ func canonicalDir(dir string) string {
 }
 
 func canonicalFile(file string) string {
-	if file == "" {
-		return ""
-	}
 	return filepath.Join(canonicalDir(filepath.Dir(file)), filepath.Base(file))
 }
 
-func resolveManifestFile(arg string) (manifestSpec, error) {
-	return resolveManifestFileIn(arg, ".")
-}
-
-func resolveManifestFileIn(arg, workDir string) (manifestSpec, error) {
-	explicitFile := arg != ""
-	startDir, defaultApp := "", ""
-	if arg == "" {
-		startDir = canonicalDir(workDir)
-		if arg = cli.ProjectFile(startDir); arg == "" {
+// resolveManifestFile reads the manifest at file, or else the one that workDir is in, if any.
+func resolveManifestFile(file, workDir string) (manifestSpec, error) {
+	var spec manifestSpec
+	if file == "" {
+		startDir := canonicalDir(workDir)
+		spec = manifestSpec{startDir: startDir, baseDir: startDir, discovers: true}
+		if file = cli.ProjectFile(startDir); file == "" {
 			ws := cli.EnclosingProject(startDir)
 			if ws.Err != nil {
 				return manifestSpec{}, ws.Err
 			}
-			if ws.App != "" {
-				if ws.File == "" {
-					return manifestSpec{baseDir: ws.Dir, discovers: true, startDir: startDir, defaultApp: ws.App}, nil
-				}
-				arg, defaultApp = ws.File, ws.App
-			} else {
-				return manifestSpec{baseDir: startDir, discovers: true, startDir: startDir}, nil
-			}
+			file, spec.defaultApp, spec.baseDir = ws.File, ws.App, cmp.Or(ws.Dir, startDir)
+		}
+		if file == "" {
+			return spec, nil
 		}
 	}
-	absolute, err := filepath.Abs(arg)
+	absolute, err := filepath.Abs(file)
 	if err != nil {
 		return manifestSpec{}, fmt.Errorf("resolve config file: %w", err)
 	}
-	data, err := readRegularFile(absolute, "manifest", 0)
+	spec.file = canonicalFile(absolute)
+	project, err := manifest.Read(spec.file)
 	if err != nil {
-		return manifestSpec{}, fmt.Errorf("read manifest %s: %w", absolute, err)
+		return manifestSpec{}, err
 	}
-	absolute = canonicalFile(absolute)
-	spec, err := parseManifest(data, absolute)
-	spec.startDir = startDir
-	spec.defaultApp = defaultApp
-	spec.explicitFile = explicitFile
-	return spec, err
+	spec.Origin, spec.Apps = project.Origin, manifestApps(project.Apps)
+	spec.baseDir, spec.discovers = filepath.Dir(spec.file), len(project.Apps) == 0
+	return spec, nil
 }
 
 func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config commandConfig, devOpts devOptions) error {
@@ -133,10 +122,9 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 	}
 	defer manager.Close()
 	options := config.buildOptions(manager, protocol.DevHost)
-	recordPath := manager.sessionRecordPath(config.manifest, apps)
 	var session, stored protocol.SessionResponse
 	if devOpts.ttl == nil {
-		if name, err := readPrivateFile(recordPath); err == nil &&
+		if name, err := clientutil.ReadRegularFile(manager.sessionRecordPath(config.manifest, apps), "", maxStateBytes); err == nil &&
 			manager.Call(ctx, protocol.DevHost, protocol.ToolRenewSession, protocol.SessionRequest{Session: string(name)}, &session) == nil {
 			stored = session
 		} else {
@@ -153,20 +141,16 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 	}
 	dev := &devLoop{
 		buildOptions: options, auth: config.Auth, apps: config.apps, watch: config.watch, manifest: resolved, started: time.Now(),
-		session: session, sent: map[string]string{}, hooked: map[string]string{}, recording: map[string]context.CancelCauseFunc{},
+		session: session, attached: devOpts.ttl == nil, bases: map[string]baseOverlay{}, uploads: map[string]*imageUpload{}, sent: map[string]heldSource{}, hooked: map[string]string{},
 		prepared: map[string]*typegen.Prepared{}, served: map[string]bool{},
-	}
-	if devOpts.ttl == nil {
-		dev.recordPath = recordPath
 	}
 	if dev.unlock, err = lockSources(resolved); err != nil {
 		return err
 	}
 	defer func() { dev.unlock() }()
-	defer dev.records.Wait()
 	for _, app := range dev.session.Apps {
 		if app.Source {
-			dev.sent[app.Name] = ""
+			dev.sent[app.Name] = heldSource{}
 		}
 	}
 	printStarting := func(name string) error {
@@ -227,7 +211,7 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 		return err
 	}
 	err = dev.run(ctx, stdout)
-	_ = writePrivateFile(manager.sessionRecordPath(dev.manifest, dev.apps), true, []byte(dev.session.Name))
+	dev.recordSession()
 	return err
 }
 
@@ -238,11 +222,7 @@ func deleteSessionWithTimeout(ctx context.Context, manager *Client, name, uid st
 }
 
 func (m *Client) sessionRecordPath(manifest manifestSpec, selection []string) string {
-	keyPath := canonicalFile(manifest.file)
-	if keyPath == "" && manifest.baseDir != "" {
-		keyPath = canonicalDir(manifest.baseDir)
-	}
-	fields := []string{m.baseURL, keyPath}
+	fields := []string{m.baseURL, cmp.Or(manifest.file, manifest.baseDir)}
 	for _, app := range manifest.sources {
 		appPath := app.Path
 		if appPath != "" {
@@ -505,7 +485,7 @@ func (m *Client) StreamLogs(ctx context.Context, input protocol.SessionLogsReque
 		} else if !errors.Is(err, errRefreshFailed) {
 			return err
 		}
-		if status := HTTPStatus(err); status != 0 && status < http.StatusInternalServerError || errors.Is(err, errMalformedResponse) || errors.Is(err, errResponseTooLarge) {
+		if status := HTTPStatus(err); status != 0 && status < http.StatusInternalServerError || errors.Is(err, errMalformedResponse) || errors.Is(err, clientutil.ErrContentTooLarge) {
 			return err
 		}
 		delay = min(2*delay, 30*time.Second)

@@ -32,8 +32,8 @@ import (
 	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/commandenv"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
-	"github.com/holon-sh/cli/pkg/recipe"
 	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/protocol/recipe"
 )
 
 const (
@@ -52,7 +52,7 @@ var (
 	NodePackages             = map[string]string{TargetTS: "holon-sh", TargetUI: "holon-ui"}
 	Manifests                = map[string]string{TargetTS: "package.json", TargetUI: "package.json", TargetPy: "pyproject.toml", TargetGo: "go.mod"}
 	entryFiles               = []string{"server.py", "src/server.py", "server.ts", "src/server.ts", "server.js", "src/server.js", "server.go"}
-	entryLanguages           = map[string]string{".py": "python", ".ts": "typescript", ".js": "typescript", ".go": "go"}
+	entryTargets             = map[string]string{".py": TargetPy, ".ts": TargetTS, ".js": TargetTS, ".go": TargetGo}
 	appName                  = regexp.MustCompile(`^[a-z]([-a-z0-9]*[a-z0-9])?$`)
 	registryPath             = regexp.MustCompile(`^/v0(?:\.1)?/servers/([^/]+)/versions/([^/]+)$`)
 	serverNamePattern        = regexp.MustCompile(`^[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+$`)
@@ -473,17 +473,17 @@ func (f sourceFS) ReadDir(name string) ([]fs.DirEntry, error) {
 	}), err
 }
 
-func Install(ctx context.Context, dir string, options Options) ([][]string, error) {
+func Install(ctx context.Context, dir string, options Options) error {
 	o := options.defaults()
 	rules, err := resolvedRules(dir)
 	var steps recipe.Recipe
 	if err == nil {
-		steps, err = recipe.Read(sourceFS{os.DirFS(rules.root), rules})
+		steps, err = recipe.Project(sourceFS{os.DirFS(rules.root), rules}, recipe.Development)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", dir, err)
+		return fmt.Errorf("%s: %w", dir, err)
 	}
-	return steps.Build, commandenv.RunEach(ctx, dir, filepath.Base(dir), steps.Install, commandenv.Environ(o.Env), o.Stderr)
+	return commandenv.RunEach(ctx, dir, filepath.Base(dir), steps.Install, os.Environ(), o.Stderr)
 }
 
 func AddPackageMember(data []byte, object, name, value string) ([]byte, error) {
@@ -553,14 +553,33 @@ func RunsFromSource(dir string) bool {
 			found, err := pythonRequires(dir, pythonServerRequirement)
 			return found || err != nil
 		case ".ts", ".js":
-			manifest, err := readPackageJSON(dir)
+			manifest, err := ReadPackageJSON(dir)
 			return err != nil || manifest.Declares("@modelcontextprotocol/server")
+		case ".go":
+			found, err := goRequires(dir, GoRuntimeModule, "github.com/modelcontextprotocol/go-sdk")
+			return found || err != nil
 		}
 		return false
 	})
 }
 
-func readPackageJSON(dir string) (manifest PackageJSON, err error) {
+func goRequires(dir string, modules ...string) (bool, error) {
+	p := filepath.Join(dir, "go.mod")
+	data, err := readOptional(p)
+	if err != nil || data == nil {
+		return false, err
+	}
+	file, err := modfile.ParseLax(p, data, nil)
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(file.Require, func(r *modfile.Require) bool {
+		return slices.Contains(modules, r.Mod.Path)
+	}), nil
+}
+
+// ReadPackageJSON reads dir's package.json, and returns an empty one if dir has none.
+func ReadPackageJSON(dir string) (manifest PackageJSON, err error) {
 	data, err := readOptional(filepath.Join(dir, "package.json"))
 	if err == nil && data != nil {
 		err = json.Unmarshal(data, &manifest)
@@ -570,7 +589,7 @@ func readPackageJSON(dir string) (manifest PackageJSON, err error) {
 
 func DeclaredTargets(dir string) ([]string, error) {
 	var targets []string
-	manifest, err := readPackageJSON(dir)
+	manifest, err := ReadPackageJSON(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -584,10 +603,10 @@ func DeclaredTargets(dir string) ([]string, error) {
 	} else if hasPython {
 		targets = append(targets, TargetPy)
 	}
-	if data, err := os.ReadFile(filepath.Join(dir, "go.mod")); err == nil {
-		if file, err := modfile.ParseLax("go.mod", data, nil); err == nil && slices.ContainsFunc(file.Require, func(r *modfile.Require) bool { return r.Mod.Path == GoRuntimeModule }) {
-			targets = append(targets, TargetGo)
-		}
+	if hasGo, err := goRequires(dir, GoRuntimeModule); err != nil {
+		return nil, err
+	} else if hasGo {
+		targets = append(targets, TargetGo)
 	}
 	return targets, nil
 }
@@ -660,9 +679,9 @@ func pythonRequires(dir string, requirement *regexp.Regexp) (bool, error) {
 	return found, nil
 }
 
-// ProjectName is the app name that dir's pyproject.toml or package.json gives it, such as orders-api for orders_api.
+// ProjectName is the app name that dir's pyproject.toml, go.mod or package.json gives it, such as orders-api for orders_api.
 func ProjectName(dir string) string {
-	identity, _ := manifestIdentity(dir, []string{TargetPy, TargetTS})
+	identity, _ := manifestIdentity(dir, []string{TargetPy, TargetGo, TargetTS})
 	return ServerKey(identity.Name)
 }
 
@@ -698,11 +717,21 @@ func manifestIdentity(dir string, targets []string) (Identity, error) {
 }
 
 type SourceRules struct {
-	root, top  string
-	docker     *patternmatcher.PatternMatcher
-	submodules map[string]bool
-	patterns   map[string][]gitignore.Pattern
-	generated  []string
+	root, top    string
+	docker       *patternmatcher.PatternMatcher
+	submodules   map[string]bool
+	patterns     map[string][]gitignore.Pattern
+	generated    []string
+	dependencies []string
+}
+
+// topFS is a source without its folders. Where a project's dependencies install shows in the files beside them, so
+// telling does not take a walk through the dependencies.
+type topFS struct{ fs.FS }
+
+func (f topFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	entries, err := fs.ReadDir(f.FS, name)
+	return slices.DeleteFunc(entries, fs.DirEntry.IsDir), err
 }
 
 func CheckoutRoot(dir string) string {
@@ -733,6 +762,10 @@ func ReadSourceRules(root string) (*SourceRules, error) {
 			s.generated = append(s.generated, slotDirectory(root, target))
 		}
 	}
+	// A project without a recipe has nothing installed for it, and whoever runs it reports why.
+	if steps, err := recipe.Project(topFS{os.DirFS(root)}, recipe.Development); err == nil {
+		s.dependencies = steps.Dependencies
+	}
 	data, err = readOptional(filepath.Join(s.top, ".gitmodules"))
 	if err != nil {
 		return nil, err
@@ -757,8 +790,9 @@ func (s *SourceRules) Ignored(p string, dir bool) (ignored, below bool, err erro
 		return false, false, nil
 	}
 	rel = filepath.ToSlash(rel)
+	// The packages of a workspace have dependencies in their own folders too.
 	for part := range strings.SplitSeq(rel, "/") {
-		if part == ".git" || strings.HasPrefix(part, generatedTemp) {
+		if part == ".git" || slices.Contains(s.dependencies, part) || strings.HasPrefix(part, generatedTemp) {
 			return true, true, nil
 		}
 	}

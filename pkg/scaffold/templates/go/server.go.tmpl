@@ -18,12 +18,8 @@ type person struct {
 	Name string `json:"name" jsonschema:"Who to greet."`
 }
 
-type greeting struct {
-	Result string `json:"result"`
-}
-
-func greet(_ context.Context, who person) (greeting, error) {
-	return greeting{"Hello, " + who.Name + "!"}, nil
+func greet(_ context.Context, who person) (string, error) {
+	return "Hello, " + who.Name + "!", nil
 }
 
 var Greet = app.Fn.Read("Greet someone by name.", greet, holon.WithPage())

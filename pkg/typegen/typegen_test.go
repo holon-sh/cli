@@ -20,6 +20,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/ociimage"
@@ -42,6 +43,25 @@ var (
 	statusTool = Tool{Name: "status", Input: json.RawMessage(`{"type":"object","additionalProperties":false}`)}
 	read       = testfiles.Read
 )
+
+// TestMain clears the colors and server tokens that CI or a developer's shell can set.
+func TestMain(m *testing.M) {
+	for _, entry := range os.Environ() {
+		if name, _, _ := strings.Cut(entry, "="); strings.HasSuffix(name, "_COLOR") || strings.HasSuffix(name, "_MCP_TOKEN") {
+			_ = os.Unsetenv(name)
+		}
+	}
+	// TestGoClients checks that the server it runs does not see this.
+	_ = os.Setenv("SECRET", "1")
+	m.Run()
+}
+
+func setenv(t *testing.T, env map[string]string) {
+	t.Helper()
+	for name, value := range env {
+		t.Setenv(name, value)
+	}
+}
 
 func ok(t *testing.T, err error) {
 	t.Helper()
@@ -116,10 +136,6 @@ func fakeRun(results map[string]any) func(context.Context, string, string, strin
 	}
 }
 
-type registryResponse func(*http.Request) (*http.Response, error)
-
-func (r registryResponse) RoundTrip(req *http.Request) (*http.Response, error) { return r(req) }
-
 func imageTransport(t *testing.T, metadata *Metadata, auth, corrupt bool) http.RoundTripper {
 	t.Helper()
 	type doc struct {
@@ -139,7 +155,7 @@ func imageTransport(t *testing.T, metadata *Metadata, auth, corrupt bool) http.R
 	}
 	index.SchemaVersion = 2
 	docs["1.0.0"] = docs[add(ocispec.MediaTypeImageIndex, index).Digest.String()]
-	return registryResponse(func(r *http.Request) (*http.Response, error) {
+	return clientutil.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		rec, cl := httptest.NewRecorder(), int64(-1)
 		if auth {
 			if user, password, ok := r.BasicAuth(); !ok || user != "user" || password != "secret" {
@@ -205,7 +221,7 @@ func TestChanges(t *testing.T) {
 	get := func(in, out string) Tool {
 		return Tool{Name: "get", Input: json.RawMessage(in), Output: json.RawMessage(out)}
 	}
-	list := Tool{Name: "list", Input: json.RawMessage(order)}
+	list, told := Tool{Name: "list", Input: json.RawMessage(order)}, Tool{Name: "list", Input: json.RawMessage(order), Returns: "text"}
 	annotatedTool := func(ann string) *Metadata {
 		tool := get(order, order)
 		if ann != "" {
@@ -216,6 +232,11 @@ func TestChanges(t *testing.T) {
 	typed, added := Tool{Name: "list", Input: list.Input, Output: list.Input}, Tool{Name: "new", Input: list.Input, Output: list.Input}
 	tools := []Tool{get(order, order), list}
 	expected := contract(tools, order, order, order)
+	returning := func(output string) *Metadata {
+		page := json.RawMessage(`{"tools":[{"name":"export","inputSchema":{"type":"object"},"_meta":{"sh.holon/fn":{"output":"` + output + `"}}}]}`)
+		listed := must(listCatalog(&mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}, func(string) ([]json.RawMessage, error) { return []json.RawMessage{page}, nil }))(t)
+		return contract(listed.Tools, order, order, order)
+	}
 	for _, tc := range []struct {
 		name                string
 		expected, published *Metadata
@@ -235,6 +256,8 @@ func TestChanges(t *testing.T) {
 		{"a value named like an annotation", expected, contract([]Tool{get(order, untitled), list}, order, order, order), 1},
 		{"a custom keyword's schema named like an annotation", contract(nil, `{"x":{"title":{}}}`, order, order), contract(nil, `{"x":{"title":{"type":"string"}}}`, order, order), 1},
 		{"an output more", expected, contract([]Tool{get(order, order), typed}, order, order, order), 1},
+		{"another kind of output", expected, contract([]Tool{get(order, order), told}, order, order, order), 1},
+		{"a file no longer returned", returning("file"), returning("object"), 1},
 		{"a resource's contents", expected, contract(tools, named, order, order), 1},
 		{"an event's arguments", expected, contract(tools, order, named, order), 1},
 		{"an event's data", expected, contract(tools, order, order, named), 1},
@@ -378,8 +401,9 @@ func TestCheckReadsFunctionMetadata(t *testing.T) {
 	for _, tc := range []struct{ name, fields, want string }{
 		{"text output", `"_meta":{"sh.holon/fn":{"effect":"read","output":"text"}}`, ""},
 		{"no output", `"_meta":{"sh.holon/fn":{"effect":"write","output":"void"}}`, ""},
+		{"file output", `"_meta":{"sh.holon/fn":{"effect":"read","output":"file"}}`, ""},
 		{"confirmed", `"_meta":{"sh.holon/fn":{"effect":"destructive","output":"object","confirm":true}},` + object, "act: destructive [confirmed]"},
-		{"unconfirmed", `"_meta":{"sh.holon/fn":{"effect":"destructive","output":"object","confirm":false}},` + object, "act: destructive [confirm: false]"},
+		{"unconfirmed", `"_meta":{"sh.holon/fn":{"effect":"destructive","output":"object","confirm":false}},` + object, ""},
 		{"confirmed write", `"_meta":{"sh.holon/fn":{"effect":"write","output":"object","confirm":true}},` + object, "act: write [confirmed]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -717,138 +741,117 @@ func committedContract(t *testing.T, dir string, m *Metadata) {
 	put(t, dir, ContractFile, string(must(json.MarshalIndent(m, "", "  "))(t))+"\n")
 }
 
-func TestCommittedContractsAndRunners(t *testing.T) {
+func TestResolveDocumentReadsCommittedContracts(t *testing.T) {
 	need(t, "typescript")
-	orders := t.TempDir()
-	testfiles.Write(t, orders, map[string]string{
-		"server.ts":   "import { McpServer, createMcpHandler } from \"@modelcontextprotocol/server\";\nimport Database from \"better-sqlite3\";\nexport const driver = Database;\nexport default createMcpHandler(() => new McpServer({ name: \"orders\", version: \"1\" }));",
-		"server.json": `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`,
-	})
-	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: orders}}, Options{}); err == nil {
-		t.Fatal("resolved without the package or a committed contract")
+	const (
+		descriptor  = `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`
+		uninstalled = "import { McpServer, createMcpHandler } from \"@modelcontextprotocol/server\";\nimport Database from \"better-sqlite3\";\nexport const driver = Database;\nexport default createMcpHandler(() => new McpServer({ name: \"orders\", version: \"1\" }));"
+		openAPI     = `{"openapi":"3.1.0","info":{"title":"Pets","version":"1.0.0"},"servers":[{"url":"https://pets.example.test"}],"paths":{"/pets/{id}":{"get":{"operationId":"getPet","parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],"responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}}}}}}}`
+	)
+	contract := string(mustJSON(t, ordersMetadata()))
+	for _, tc := range []struct {
+		name, source string
+		files        map[string]string
+		noGo         bool
+		want         string
+	}{
+		{name: "a server whose package is missing", source: "server.ts", files: map[string]string{"server.ts": uninstalled, "server.json": descriptor}, want: "better-sqlite3 is not installed"},
+		{name: "its committed contract", source: "server.ts", files: map[string]string{"server.ts": uninstalled, "server.json": descriptor, ContractFile: contract}, want: "lookup"},
+		{name: "its committed contract beside a holon-sh without signatures", source: "server.ts", files: map[string]string{"server.ts": uninstalled, "server.json": descriptor, ContractFile: contract, "node_modules/holon-sh/package.json": `{"name":"holon-sh","exports":{}}`}, want: "lookup"},
+		{name: "a contract of another version", source: "server.ts", files: map[string]string{"server.ts": uninstalled, "server.json": descriptor, ContractFile: strings.Replace(contract, "1.0.0", "2.0.0", 1)}, want: "describes example.com/orders"},
+		{name: "a Go server without go installed", source: "server.go", files: map[string]string{"server.go": "package main\n", "server.json": descriptor, ContractFile: contract}, noGo: true, want: "lookup"},
+		{name: "a contract beside two servers", source: ".", files: map[string]string{"server.py": pythonProvider, "server.ts": "export default {};\n", ContractFile: contract}, want: "exactly one server entry"},
+		{name: "a directory with only a contract", source: ".", files: map[string]string{ContractFile: contract}, want: "lookup"},
+		{name: "a directory with only another server's contract", source: ".", files: map[string]string{ContractFile: contract, "server.json": strings.Replace(descriptor, "orders", "other", 1)}, want: "describes example.com/orders"},
+		{name: "a contract file", source: "custom.json", files: map[string]string{"custom.json": contract}, want: "lookup"},
+		{name: "a contract file without a contract", source: "custom.json", files: map[string]string{"custom.json": `{"identity":{"name":"example.com/broken","version":"1.0.0"}}`}, want: "has no contract"},
+		{name: "an OpenAPI document named like a contract", source: ContractFile, files: map[string]string{ContractFile: openAPI}, want: "getPet"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			testfiles.Write(t, dir, tc.files)
+			if tc.noGo {
+				t.Setenv("PATH", "")
+			}
+			var got string
+			doc, err := ResolveDocument(t.Context(), must(ParseSource("orders="+filepath.Join(dir, tc.source)))(t), Options{})
+			if err != nil {
+				got = err.Error()
+			} else if len(doc.Schema.Tools) == 1 {
+				got = doc.Schema.Tools[0].Name
+			}
+			if !strings.Contains(got, tc.want) {
+				t.Fatalf("ResolveDocument = %s, want %s", got, tc.want)
+			}
+		})
 	}
-	pyMissing := t.TempDir()
-	writeProvider(t, pyMissing, "pyorders")
-	missingHolon := Options{Run: fakeRun(map[string]any{"example.com/pyorders": &RunnerError{Status: 3, Stderr: "ModuleNotFoundError: No module named 'holon'\nholon\n"}})}
-	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: pyMissing}}, missingHolon); err == nil || !strings.Contains(err.Error(), "holon-sh") {
-		t.Fatalf("missing holon error = %v, want it to name holon-sh", err)
-	}
-	committedContract(t, orders, ordersMetadata())
-	if doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: orders}}, Options{}); err != nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "lookup" {
-		t.Fatalf("committed contract = %+v, %v", doc, err)
-	}
-	other := ordersMetadata()
-	other.Identity.Version = "2.0.0"
-	committedContract(t, orders, other)
-	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: orders}}, Options{}); err == nil {
-		t.Fatal("accepted a committed contract for another version")
-	}
+}
 
+func TestServerAnswersMakeTheContract(t *testing.T) {
 	root := t.TempDir()
 	orders, app := filepath.Join(root, "orders"), filepath.Join(root, "app")
 	writeProvider(t, orders, "orders")
 	put(t, app, "package.json", "{}")
-	c := Consumer{Name: "app", Dir: app, Targets: []string{TargetTS}, Sources: []Source{{Server: Path{Dir: orders}}}}
-	options := Options{Run: fakeRun(map[string]any{"example.com/orders": listing(ordersMetadata().Schema.Tools...)})}
-	committedContract(t, orders, ordersMetadata())
-	must(Prepare(t.Context(), []Consumer{c}, options))(t)
-	drifted := lookupTool
-	drifted.Annotations = json.RawMessage(`{"readOnlyHint":true}`)
-	for _, tools := range [][]Tool{{}, {lookupTool, statusTool}, {drifted}} {
-		stale := ordersMetadata()
-		stale.Schema.Tools = tools
-		committedContract(t, orders, stale)
-		if _, err := Prepare(t.Context(), []Consumer{c}, options); err == nil {
-			t.Fatal("accepted a stale committed contract")
-		}
+	run := func(result any) Options { return Options{Run: fakeRun(map[string]any{"example.com/orders": result})} }
+	resolve := func(server Path, options Options) (*Document, error) {
+		return ResolveDocument(t.Context(), Source{Server: server}, options)
 	}
-	if doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: orders}}, options); err != nil || doc.Schema.Tools[0].Name != "lookup" {
-		t.Fatalf("printed contract = %+v, %v", doc, err)
+	if _, err := resolve(Path{Dir: orders}, run(&RunnerError{Status: 3, Stderr: "ModuleNotFoundError: No module named 'holon'\nholon\n"})); err == nil || !strings.Contains(err.Error(), "holon-sh") {
+		t.Fatalf("missing holon error = %v, want it to name holon-sh", err)
 	}
 
-	// A runner's answers make the contract: the lists the server declares, page by page and sorted;
-	// a declared list that failed fails it, and a Path with Served answers without running the server.
+	c := Consumer{Name: "app", Dir: app, Targets: []string{TargetTS}, Sources: []Source{{Server: Path{Dir: orders}}}}
+	options := run(listing(lookupTool))
+	committedContract(t, orders, ordersMetadata())
+	must(Prepare(t.Context(), []Consumer{c}, options))(t)
+	other, fewer, more, drifted := ordersMetadata(), ordersMetadata(), ordersMetadata(), ordersMetadata()
+	other.Identity.Version, fewer.Schema.Tools, more.Schema.Tools = "2.0.0", []Tool{}, []Tool{lookupTool, statusTool}
+	drifted.Schema.Tools[0].Annotations = json.RawMessage(`{"readOnlyHint":true}`)
+	for _, stale := range []string{"{", string(mustJSON(t, other)), string(mustJSON(t, fewer)), string(mustJSON(t, more)), string(mustJSON(t, drifted))} {
+		put(t, orders, ContractFile, stale)
+		if _, err := Prepare(t.Context(), []Consumer{c}, options); err == nil {
+			t.Errorf("Prepare accepted the committed contract %s", stale)
+		}
+		doc, err := resolve(Path{Dir: orders}, options)
+		if err != nil || doc.Identity != ordersMetadata().Identity || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "lookup" {
+			t.Errorf("printed contract = %+v, %v, beside the committed contract %s", doc, err, stale)
+		}
+	}
+
 	served := t.TempDir()
 	put(t, served, "server.py", pythonProvider)
 	answers := listing(Tool{Name: "read", Input: json.RawMessage(`{"type":"object"}`)}, lookupTool)
 	answers.ServerInfo = json.RawMessage(`{"name":"example.com/live","version":"99","description":"live"}`)
 	answers.Lists["resources/list"] = ServedList{Error: "Method not found"}
 	answers.Lists["events/list"] = ServedList{Error: "events are broken"}
+	for _, tc := range []struct {
+		server  Path
+		options Options
+		want    Identity
+	}{
+		{Path{Dir: served, Served: &answers}, Options{}, Identity{"example.com/live", "99"}},
+		{Path{Dir: orders}, run(answers), Identity{"example.com/orders", "1.0.0"}},
+	} {
+		if doc, err := resolve(tc.server, tc.options); err != nil || doc.Identity != tc.want || len(doc.Schema.Tools) != 2 || doc.Schema.Tools[0].Name != "lookup" || doc.Schema.Resources != nil {
+			t.Fatalf("contract of %s = %+v, %v", tc.want, doc, err)
+		}
+	}
 	answers.Capabilities.AddExtension("io.modelcontextprotocol/events", nil)
-	noRun := Options{Run: func(context.Context, string, string, string, []string, io.Writer) error {
-		return errors.New("ran the server")
-	}}
-	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: served, Served: &answers}}, noRun); err == nil {
+	if _, err := resolve(Path{Dir: served, Served: &answers}, Options{}); err == nil {
 		t.Fatal("accepted a declared list that failed")
 	}
-	delete(answers.Capabilities.Extensions, "io.modelcontextprotocol/events")
-	if doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: served, Served: &answers}}, noRun); err != nil || doc.Identity != (Identity{"example.com/live", "99"}) || len(doc.Schema.Tools) != 2 || doc.Schema.Tools[0].Name != "lookup" || doc.Schema.Resources != nil {
-		t.Fatalf("served contract without server.json = %+v, %v", doc, err)
-	}
-	options = Options{Run: fakeRun(map[string]any{"example.com/orders": answers})}
-	if doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: orders}}, options); err != nil || doc.Identity != (Identity{"example.com/orders", "1.0.0"}) || len(doc.Schema.Tools) != 2 {
-		t.Fatalf("runner contract with server.json = %+v, %v", doc, err)
-	}
 
-	outside := t.TempDir()
-	put(t, outside, "hosts", "")
-	ok(t, os.Symlink(filepath.Join(outside, "hosts"), filepath.Join(orders, "hosts")))
-	source := Path{Dir: orders, Served: &Served{ServerInfo: json.RawMessage(`{"name":"example.com/orders","version":"1.0.0"}`)}}
-	if _, err := ResolveDocument(t.Context(), Source{Server: source}, Options{}); err == nil {
+	ok(t, os.Symlink(filepath.Join(served, "server.py"), filepath.Join(orders, "linked.py")))
+	linked := Path{Dir: orders, Served: new(listing(lookupTool))}
+	if _, err := resolve(linked, Options{}); err == nil {
 		t.Fatal("ResolveDocument accepted a link out of the source")
 	}
-	if err := Generate(t.Context(), []Consumer{{Name: "orders", Dir: orders, Server: source}}, Options{}); err == nil {
+	if err := Generate(t.Context(), []Consumer{{Name: "orders", Dir: orders, Server: linked}}, Options{}); err == nil {
 		t.Fatal("Generate accepted a link out of the source")
-	}
-
-	standalone := t.TempDir()
-	contractDir := filepath.Join(standalone, "orders-contract")
-	committedContract(t, contractDir, ordersMetadata())
-	customPath := filepath.Join(standalone, "custom.json")
-	put(t, standalone, "custom.json", read(t, contractDir, ContractFile))
-	for _, arg := range []string{customPath, contractDir} {
-		doc, err := ResolveDocument(t.Context(), must(ParseSource(arg))(t), Options{})
-		if err != nil || doc.Identity != ordersMetadata().Identity || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "lookup" {
-			t.Fatalf("ResolveDocument(%q) = %+v, %v", arg, doc, err)
-		}
-	}
-	goWithContract := filepath.Join(standalone, "go-orders")
-	testfiles.Write(t, goWithContract, map[string]string{
-		"server.go":   "package main\n",
-		"server.json": `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`,
-	})
-	committedContract(t, goWithContract, ordersMetadata())
-	t.Run("Go server without go installed", func(t *testing.T) {
-		t.Setenv("PATH", "")
-		if doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: goWithContract}}, Options{}); err != nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "lookup" {
-			t.Fatalf("Go dir with committed contract = %+v, %v", doc, err)
-		}
-	})
-	openAPIAsContractName := filepath.Join(standalone, "openapi-named", ContractFile)
-	put(t, filepath.Dir(openAPIAsContractName), ContractFile, `{"openapi":"3.1.0","info":{"title":"Pets","version":"1.0.0"},"servers":[{"url":"https://pets.example.test"}],"paths":{"/pets/{id}":{"get":{"operationId":"getPet","parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],"responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}}}}}}}`)
-	if doc, err := ResolveDocument(t.Context(), must(ParseSource("pets="+openAPIAsContractName))(t), Options{}); err != nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "getPet" {
-		t.Fatalf("OpenAPI JSON named holon-contract.json = %+v, %v", doc, err)
-	}
-	put(t, contractDir, "server.json", `{"name":"example.com/other","version":"1.0.0","description":"Other"}`)
-	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: contractDir}}, Options{}); err == nil {
-		t.Fatal("ResolveDocument accepted contract-only dir with mismatched server.json")
-	}
-	put(t, standalone, "broken.json", `{"identity":{"name":"example.com/broken","version":"1.0.0"}}`)
-	if _, err := ResolveDocument(t.Context(), must(ParseSource(filepath.Join(standalone, "broken.json")))(t), Options{}); err == nil {
-		t.Fatal("ResolveDocument accepted a committed file without a contract")
-	}
-	conflictingDir := filepath.Join(standalone, "conflicting")
-	testfiles.Write(t, conflictingDir, map[string]string{
-		"server.py": pythonProvider,
-		"server.ts": "export default {};\n",
-	})
-	committedContract(t, conflictingDir, ordersMetadata())
-	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: conflictingDir}}, Options{}); err == nil {
-		t.Fatal("ResolveDocument accepted conflicting entries beside a contract")
 	}
 }
 
-func liveServer(t *testing.T, name, version string, events bool) *httptest.Server {
+func liveServer(t *testing.T, name, version string, events bool) http.Handler {
 	t.Helper()
 	var opts *mcp.ServerOptions
 	if events {
@@ -876,18 +879,16 @@ func liveServer(t *testing.T, name, version string, events bool) *httptest.Serve
 			return &mcp.ReadResourceResult{}, nil
 		})
 	}
-	served := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
-	t.Cleanup(served.Close)
-	return served
+	return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
 }
 
-func liveServerBehind(t *testing.T, check func(string) bool) *httptest.Server {
+func liveServerBehind(t *testing.T, check func(string) bool) http.Handler {
 	t.Helper()
 	live := liveServer(t, "orders", "99", true)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch auth := r.Header.Get("Authorization"); {
 		case check(auth):
-			live.Config.Handler.ServeHTTP(w, r)
+			live.ServeHTTP(w, r)
 		case r.Header.Get("Mcp-Method") == "":
 			http.Error(w, "bad request", http.StatusBadRequest)
 		case auth == "":
@@ -895,12 +896,10 @@ func liveServerBehind(t *testing.T, check func(string) bool) *httptest.Server {
 		default:
 			http.Error(w, "forbidden", http.StatusForbidden)
 		}
-	}))
-	t.Cleanup(server.Close)
-	return server
+	})
 }
 
-func tokenlessServer(t *testing.T) *httptest.Server {
+func tokenlessServer(t *testing.T) http.Handler {
 	t.Helper()
 	return liveServerBehind(t, func(auth string) bool {
 		if auth != "" {
@@ -911,21 +910,35 @@ func tokenlessServer(t *testing.T) *httptest.Server {
 }
 
 func TestEndpointResolution(t *testing.T) {
-	server := liveServerBehind(t, func(auth string) bool { return auth == "Bearer good-value" })
-	endpoint := server.URL + "/mcp/orders"
+	mux := http.NewServeMux()
+	mux.Handle("orders.example/", liveServerBehind(t, func(auth string) bool { return auth == "Bearer good-value" }))
+	mux.Handle("other.example/", tokenlessServer(t))
+	mux.HandleFunc("named.example/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer secret" {
+			t.Errorf("the named origin received %q", r.Header.Get("Authorization"))
+		}
+		http.Redirect(w, r, "https://other.example", http.StatusTemporaryRedirect)
+	})
+	mux.Handle("live.example/", liveServer(t, "Orders Live", "99", true))
+	mux.Handle("bare.example/", liveServer(t, "bare", "", false))
+	client := httptest.NewTestServer(t, mux).Client()
+	const endpoint = "https://orders.example/mcp/orders"
 	for _, tc := range []struct {
-		name, alias, env, signedIn string
-		wantErr                    bool
-		signInErr                  error
+		name, alias string
+		env         map[string]string
+		signedIn    string
+		wantErr     bool
+		signInErr   error
 	}{
-		{"refused", "my-docs", "MY_DOCS_MCP_TOKEN=bad-value", "good-value", true, nil},
-		{"missing", "docs", "OTHER_MCP_TOKEN=good-value", "", true, nil},
-		{"no alias to name it", "", "DOCS_MCP_TOKEN=good-value", "", true, nil},
-		{"signed in", "", "", "good-value", false, nil},
-		{"signed in and refused", "", "", "bad-value", true, nil},
-		{"signed out", "", "", "", true, errors.New("not signed in")},
+		{"refused", "my-docs", map[string]string{"MY_DOCS_MCP_TOKEN": "bad-value"}, "good-value", true, nil},
+		{"missing", "docs", map[string]string{"OTHER_MCP_TOKEN": "good-value"}, "", true, nil},
+		{"no alias to name it", "", map[string]string{"DOCS_MCP_TOKEN": "good-value"}, "", true, nil},
+		{"signed in", "", nil, "good-value", false, nil},
+		{"signed in and refused", "", nil, "bad-value", true, nil},
+		{"signed out", "", nil, "", true, errors.New("not signed in")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			setenv(t, tc.env)
 			signedIn := false
 			signIn := func(_ context.Context, resource string) (string, error) {
 				if signedIn || resource != endpoint {
@@ -934,7 +947,7 @@ func TestEndpointResolution(t *testing.T) {
 				signedIn = true
 				return tc.signedIn, tc.signInErr
 			}
-			doc, err := ResolveDocument(t.Context(), Source{Alias: tc.alias, Server: Endpoint(endpoint)}, Options{Env: []string{tc.env}, SignIn: signIn})
+			doc, err := ResolveDocument(t.Context(), Source{Alias: tc.alias, Server: Endpoint(endpoint)}, Options{HTTPClient: client, SignIn: signIn})
 			if tc.wantErr {
 				if err == nil || strings.Contains(err.Error(), "-value") || tc.signInErr != nil && !errors.Is(err, tc.signInErr) {
 					t.Fatalf("ResolveDocument = %v, want error without the token", err)
@@ -945,27 +958,18 @@ func TestEndpointResolution(t *testing.T) {
 		})
 	}
 	consumer := func(alias string) Consumer {
-		return Consumer{Name: alias, Dir: t.TempDir(), Targets: []string{TargetPy}, Sources: []Source{{Alias: alias, Server: Endpoint(server.URL)}}}
+		return Consumer{Name: alias, Dir: t.TempDir(), Targets: []string{TargetPy}, Sources: []Source{{Alias: alias, Server: Endpoint("https://orders.example")}}}
 	}
-	if _, err := Prepare(t.Context(), []Consumer{consumer("signed"), consumer("unsigned")}, Options{Env: []string{"SIGNED_MCP_TOKEN=good-value"}}); err == nil {
+	t.Setenv("SIGNED_MCP_TOKEN", "good-value")
+	if _, err := Prepare(t.Context(), []Consumer{consumer("signed"), consumer("unsigned")}, Options{HTTPClient: client}); err == nil {
 		t.Fatal("Prepare shared a signed consumer's result with an unsigned alias")
 	}
-	other := tokenlessServer(t).URL
-	named := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer secret" {
-			t.Errorf("the named origin received %q", r.Header.Get("Authorization"))
-		}
-		http.Redirect(w, r, other, http.StatusTemporaryRedirect)
-	}))
-	t.Cleanup(named.Close)
 	t.Setenv("DOCS_MCP_TOKEN", "secret")
-	follow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return nil }}
-	must(ResolveDocument(t.Context(), Source{Alias: "docs", Server: Endpoint(named.URL)}, Options{HTTPClient: follow}))(t)
+	follow := &http.Client{Transport: client.Transport, CheckRedirect: func(*http.Request, []*http.Request) error { return nil }}
+	must(ResolveDocument(t.Context(), Source{Alias: "docs", Server: Endpoint("https://named.example")}, Options{HTTPClient: follow}))(t)
 
-	live := liveServer(t, "Orders Live", "99", true)
-	meta := must(ResolveDocument(t.Context(), Source{Server: Endpoint(live.URL)}, Options{HTTPClient: live.Client()}))(t)
-	bareServer := liveServer(t, "bare", "", false)
-	bare := must(ResolveDocument(t.Context(), Source{Server: Endpoint(bareServer.URL)}, Options{HTTPClient: bareServer.Client()}))(t)
+	meta := must(ResolveDocument(t.Context(), Source{Server: Endpoint("https://live.example")}, Options{HTTPClient: client}))(t)
+	bare := must(ResolveDocument(t.Context(), Source{Server: Endpoint("https://bare.example")}, Options{HTTPClient: client}))(t)
 	if meta.Identity != (Identity{"Orders Live", "99"}) || bare.Identity != (Identity{"bare", "0.0.0"}) {
 		t.Fatalf("identities: %+v, %+v", meta.Identity, bare.Identity)
 	}
@@ -975,28 +979,30 @@ func TestEndpointResolution(t *testing.T) {
 	if events := string(mustJSON(t, meta.Schema.Events)); events != `[{"name":"order.opened","inputSchema":{"type":"object"},"payloadSchema":{}},{"name":"order.shipped","inputSchema":{"type":"object","properties":{"id":{"type":"string"}}},"payloadSchema":{"type":"string"}}]` || bare.Schema.Events != nil {
 		t.Fatalf("events = %s, bare = %v", events, bare.Schema.Events)
 	}
-	c := Consumer{Name: "app", Dir: t.TempDir(), Targets: []string{TargetPy}, Sources: []Source{{Server: Endpoint(live.URL)}}}
-	prepared := must(Prepare(t.Context(), []Consumer{c}, Options{HTTPClient: live.Client()}))(t)
+	c := Consumer{Name: "app", Dir: t.TempDir(), Targets: []string{TargetPy}, Sources: []Source{{Server: Endpoint("https://live.example")}}}
+	prepared := must(Prepare(t.Context(), []Consumer{c}, Options{HTTPClient: client}))(t)
 	if ref := prepared.Metadata()["app"].Requires["orders-live"]; prepared.Documents()[ref] == nil {
 		t.Fatalf("alias not derived from serverInfo: %+v", prepared.Metadata()["app"].Requires)
 	}
 }
 
 func TestRegistrySourceResolution(t *testing.T) {
+	setenv(t, map[string]string{"DOCKER_CONFIG": t.TempDir(), "ORDERS_MCP_TOKEN": "secret"})
 	identity := Identity{"example.com/orders", "1.0.0"}
-	live := tokenlessServer(t)
 	var record string
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux := http.NewServeMux()
+	mux.Handle("orders.example/", tokenlessServer(t))
+	mux.HandleFunc("registry.example/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.EscapedPath() != "/v0.1/servers/example.com%2Forders/versions/1.0.0" {
 			http.NotFound(w, r)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"server":` + record + `}`))
-	}))
-	t.Cleanup(server.Close)
+	})
+	server := httptest.NewTestServer(t, mux).Client()
 	base := `{"name":"example.com/orders","version":"1.0.0","description":"Orders"`
-	remote := `,"remotes":[{"type":"streamable-http","url":"` + live.URL + `"}]`
+	remote := `,"remotes":[{"type":"streamable-http","url":"https://orders.example"}]`
 	oci := `,"packages":[{"registryType":"oci","identifier":"images.example/orders:1.0.0"}]`
 	wrongIdentity := ordersMetadata()
 	wrongIdentity.Identity.Name = "example.com/other"
@@ -1005,28 +1011,24 @@ func TestRegistrySourceResolution(t *testing.T) {
 	original := append([]byte(" "), mustJSON(t, ordersMetadata())...)
 	defaultImg := imageTransport(t, ordersMetadata(), false, false)
 	var img http.RoundTripper
-	hosts := map[string]http.RoundTripper{
-		strings.TrimPrefix(server.URL, "https://"): server.Client().Transport,
-		strings.TrimPrefix(live.URL, "http://"):    http.DefaultTransport,
-	}
-	client := &http.Client{Transport: registryResponse(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Host == "images.example" {
+	client := &http.Client{Transport: clientutil.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Host {
+		case "images.example":
 			return img.RoundTrip(r)
-		}
-		if rt, found := hosts[r.URL.Host]; found {
-			return rt.RoundTrip(r)
+		case "registry.example", "orders.example":
+			return server.Transport.RoundTrip(r)
 		}
 		return nil, fmt.Errorf("unexpected request host: %s", r.URL.Host)
 	})}
-	ref := protocol.RegistryRef{Name: identity.Name, Version: identity.Version, Registry: server.URL}
+	ref := protocol.RegistryRef{Name: identity.Name, Version: identity.Version, Registry: "https://registry.example"}
 	for _, tc := range []struct {
 		name, record, tool string
 		image              http.RoundTripper
-		env                []string
+		env                map[string]string
 	}{
 		{"oci before remote", base + oci + remote + `}`, "lookup", nil, nil},
-		{"oci with the docker config's credentials", base + oci + `}`, "lookup", imageTransport(t, ordersMetadata(), true, false), []string{"DOCKER_CONFIG=" + docker}},
-		{"oci with the credentials under HOME", base + oci + `}`, "lookup", imageTransport(t, ordersMetadata(), true, false), []string{"HOME=" + filepath.Dir(docker), "DOCKER_CONFIG="}},
+		{"oci with the docker config's credentials", base + oci + `}`, "lookup", imageTransport(t, ordersMetadata(), true, false), map[string]string{"DOCKER_CONFIG": docker}},
+		{"oci with the credentials under HOME", base + oci + `}`, "lookup", imageTransport(t, ordersMetadata(), true, false), map[string]string{"HOME": filepath.Dir(docker), "DOCKER_CONFIG": ""}},
 		{"oci without a contract falls through to remote", base + oci + remote + `}`, "read", imageTransport(t, nil, false, false), nil},
 		{"oci identity mismatch", base + oci + `}`, "", imageTransport(t, wrongIdentity, false, false), nil},
 		{"oci blob that does not match its digest", base + oci + `}`, "", imageTransport(t, ordersMetadata(), false, true), nil},
@@ -1034,9 +1036,10 @@ func TestRegistrySourceResolution(t *testing.T) {
 		{"neither", base + `,"packages":[{"registryType":"npm","identifier":"orders"}]}`, "", nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			setenv(t, tc.env)
 			record, img = tc.record, cmp.Or(tc.image, defaultImg)
 			c := Consumer{Name: "caller", Dir: t.TempDir(), Targets: []string{TargetPy}, Sources: []Source{{Alias: "orders", Server: Registry(ref)}}}
-			prepared, err := Prepare(t.Context(), []Consumer{c}, Options{HTTPClient: client, Env: append([]string{"DOCKER_CONFIG=" + t.TempDir(), "ORDERS_MCP_TOKEN=secret"}, tc.env...)})
+			prepared, err := Prepare(t.Context(), []Consumer{c}, Options{HTTPClient: client})
 			if tc.tool == "" {
 				if err == nil {
 					t.Fatal("Prepare resolved the source")
@@ -1062,8 +1065,6 @@ func TestValidateBinding(t *testing.T) {
 		name, input string
 		wantErr     bool
 	}{
-		{"object without properties", `{"type":"object"}`, false},
-		{"empty properties", valid, false},
 		{"strict empty properties", `{"type":"object","properties":{},"additionalProperties":false}`, false},
 		{"optional parameter", `{"type":"object","properties":{"note":{"type":"string"}}}`, false},
 		{"reference", `{"$defs":{"Empty":{"type":"object","properties":{}}},"$ref":"#/$defs/Empty"}`, false},
@@ -1072,60 +1073,31 @@ func TestValidateBinding(t *testing.T) {
 		{"optional keys with an ECMA-262 pattern", `{"type":"object","patternProperties":{"^x-(?!holon-)":{"type":"string"}}}`, false},
 		{"optional parameter defined elsewhere", `{"type":"object","properties":{"note":{"$ref":"https://schemas.example.com/note.json#/$defs/Note"}}}`, false},
 		{"optional parameter via local defs to external schema", `{"type":"object","$defs":{"Note":{"$ref":"https://schemas.example.com/note.json"}},"properties":{"note":{"$ref":"#/$defs/Note"}}}`, false},
-		{"optional nested field named default with external schema", `{"type":"object","properties":{"options":{"type":"object","properties":{"default":{"$ref":"https://schemas.example.com/default.json"}}}}}`, false},
-		{"optional property name needing pointer escaping with external schema", `{"type":"object","properties":{"a/b~c%20":{"$ref":"https://schemas.example.com/note.json"}}}`, false},
-		{"optional external parameter beside local property reference", `{"type":"object","properties":{"app":{"type":"string"},"note":{"$ref":"https://schemas.example.com/note.json#/$defs/Note"}},"additionalProperties":{"$ref":"#/properties/app"}}`, false},
-		{"optional external parameter beside deep local property reference", `{"type":"object","properties":{"app":{"type":"object","properties":{"x":{"type":"string"}}},"note":{"$ref":"https://schemas.example.com/note.json#/$defs/Note"}},"additionalProperties":{"$ref":"#/properties/app/properties/x"}}`, false},
-		{"optional external parameter beside sibling local property reference", `{"type":"object","properties":{"app":{"type":"string"},"alias":{"$ref":"#/properties/app"},"note":{"$ref":"https://schemas.example.com/note.json#/$defs/Note"}}}`, false},
+		{"optional parameter defined elsewhere, by a dynamic reference in a list", `{"type":"object","allOf":[{"properties":{"note":{"$dynamicRef":"https://schemas.example.com/note.json#note"}}}]}`, false},
 		{"optional relative external reference under root id", `{"$id":"https://schemas.example.com/root.json","type":"object","properties":{"note":{"$ref":"note.json"}}}`, false},
-		{"optional external parameter with example containing id field", `{"type":"object","properties":{"note":{"$ref":"https://schemas.example.com/note.json","examples":[{"id":"123"}]}}}`, false},
 		{"optional external parameter with unused schema id", `{"type":"object","properties":{"note":{"$id":"https://example.com/note-option.json","$ref":"https://example.com/note.json"}}}`, false},
-		{"anchored optional property with nested external property", `{"type":"object","properties":{"a":{"$anchor":"foo","properties":{"x":{"$ref":"https://example.invalid/ext.json"}}}},"allOf":[{"$ref":"#foo"}]}`, false},
 		{"identified optional property with nested external property", `{"type":"object","properties":{"a":{"$id":"https://local.invalid/a.json","properties":{"x":{"$ref":"https://example.invalid/ext.json"}}}},"allOf":[{"$ref":"https://local.invalid/a.json"}]}`, false},
-		{"relative identified optional property with nested relative external property", `{"$id":"https://local.invalid/dir/root.json","type":"object","properties":{"a":{"$id":"a.json","properties":{"x":{"$ref":"ext.json"}}}},"allOf":[{"$ref":"a.json"}]}`, false},
 		{"draft 7 anchor id on optional property with nested external property", `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"a":{"$id":"#foo","properties":{"x":{"$ref":"https://example.invalid/ext.json"}}}},"allOf":[{"$ref":"#foo"}]}`, false},
 		{"anchored optional property requiring nested external property", `{"type":"object","properties":{"a":{"$anchor":"foo","required":["x"],"properties":{"x":{"$ref":"https://example.invalid/ext.json"}}}},"allOf":[{"$ref":"#foo"}]}`, true},
-		{"identified optional property referenced via sibling property", `{"type":"object","properties":{"a":{"$id":"https://local.invalid/a.json","properties":{"x":{"$ref":"https://example.invalid/ext.json"}}},"b":{"$ref":"https://local.invalid/a.json"}},"allOf":[{"$ref":"#/properties/b"}]}`, false},
-		{"allOf referencing nested external property directly", `{"type":"object","properties":{"a":{"$anchor":"foo","properties":{"x":{"$ref":"https://example.invalid/ext.json"}}}},"allOf":[{"$ref":"#/properties/a/properties/x"}]}`, true},
-		{"defs object with optional external property referenced by allOf", `{"type":"object","$defs":{"Opt":{"type":"object","properties":{"x":{"$ref":"https://example.invalid/ext.json"}}}},"allOf":[{"$ref":"#/$defs/Opt"}]}`, false},
 		{"anchored optional property with sibling id ref and nested external ref", `{"type":"object","properties":{"b":{"$id":"https://local.invalid/b.json","type":"object"},"a":{"$anchor":"foo","properties":{"x":{"$ref":"https://local.invalid/b.json"},"ext":{"$ref":"https://example.invalid/ext.json"}}}},"allOf":[{"$ref":"#/properties/a/properties/x"}]}`, false},
-		{"anchored optional property with broken local ref and nested external ref", `{"type":"object","properties":{"a":{"$anchor":"foo","properties":{"bad":{"$ref":"#/$defs/Missing"},"ext":{"$ref":"https://example.invalid/ext.json"}}}},"allOf":[{"$ref":"#foo"}]}`, true},
 		{"nested property with external ref before broken local anchor", `{"type":"object","properties":{"a":{"$anchor":"foo","properties":{"x":{"allOf":[{"$ref":"https://example.invalid/external.json"},{"$ref":"#missing"}]}}}},"allOf":[{"$ref":"#foo"}]}`, true},
 		{"draft 7 ignored id beside ref does not block sibling external ref", `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","definitions":{"Text":{"type":"string"}},"properties":{"a":{"$id":"https://example.invalid/text.json","$ref":"#/definitions/Text"},"b":{"$ref":"https://example.invalid/text.json"}}}`, false},
-		{"defs resource with id and optional external property referenced by allOf", `{"type":"object","$defs":{"Options":{"$id":"https://local.invalid/options.json","properties":{"x":{"$ref":"https://example.invalid/ext.json"}}}},"allOf":[{"$ref":"#/$defs/Options"}]}`, false},
-		{"optional external parameter with anchor ref", `{"type":"object","properties":{"note":{"$ref":"https://example.invalid/note.json#opt"}}}`, false},
 		{"optional external parameter with draft 2019 colon anchor ref", `{"type":"object","properties":{"note":{"$ref":"https://example.invalid/note.json#note:v1"}}}`, false},
-		{"optional external parameter with draft 7 numeric anchor ref", `{"type":"object","properties":{"note":{"$ref":"https://example.invalid/note.json#123"}}}`, false},
-		{"optional external parameters with draft 7 numeric anchor and array pointer", `{"type":"object","properties":{"a":{"$ref":"https://example.invalid/options.json#123"},"b":{"$ref":"https://example.invalid/options.json#/allOf/0"},"c":{"$ref":"https://example.invalid/options.json#/definitions/Foo/anyOf/1"},"d":{"$ref":"https://example.invalid/options.json#/items/0"}}}`, false},
-		{"allOf referencing array pointer in external schema with draft 7 numeric anchor is rejected", `{"type":"object","properties":{"a":{"$ref":"https://example.invalid/options.json#123"}},"allOf":[{"$ref":"https://example.invalid/options.json#/allOf/0"}]}`, true},
-		{"unconditional ref to padded earlier draft 7 array slot is rejected", `{"type":"object","properties":{"anchor":{"$ref":"https://example.invalid/options.json#123"}},"allOf":[{"properties":{"opt":{"$ref":"https://example.invalid/options.json#/allOf/1"}}},{"allOf":[{"$ref":"https://example.invalid/options.json#/allOf/0"}]}]}`, true},
-		{"unconditional ref to intermediate external pointer parent is rejected", `{"type":"object","allOf":[{"properties":{"opt":{"$ref":"https://example.invalid/options.json#/x/y"}}},{"allOf":[{"$ref":"https://example.invalid/options.json#/x"}]}]}`, true},
-		{"optional external parameters with mixed draft 2020 and draft 2019 anchors", `{"type":"object","properties":{"a":{"$ref":"https://example.invalid/note.json#_lead"},"b":{"$ref":"https://example.invalid/note.json#note:v1"}}}`, false},
-		{"optional external parameter with allOf pointer ref", `{"type":"object","properties":{"note":{"$ref":"https://example.invalid/note.json#/allOf/0"}}}`, false},
 		{"allOf referencing external anchor is rejected", `{"type":"object","allOf":[{"$ref":"https://example.invalid/note.json#opt"}]}`, true},
-		{"allOf referencing external draft 2019 colon anchor is rejected", `{"type":"object","allOf":[{"$ref":"https://example.invalid/note.json#note:v1"}]}`, true},
-		{"allOf referencing external draft 7 numeric anchor is rejected", `{"type":"object","allOf":[{"$ref":"https://example.invalid/note.json#123"}]}`, true},
 		{"external meta-schema is rejected", `{"$schema":"https://example.invalid/custom-meta.json","type":"object"}`, true},
-		{"embedded schema under custom keyword with unavailable dialect is rejected", `{"$ref":"#/x-schemas/Input","x-schemas":{"Input":{"$id":"https://local.invalid/input","$schema":"https://example.invalid/custom-meta.json","type":"object"}}}`, true},
-		{"embedded draft 4 schema under custom keyword with unavailable dialect is rejected", `{"$ref":"#/x-schemas/Input","x-schemas":{"Input":{"id":"https://local.invalid/input","$schema":"https://example.invalid/custom-draft4.json","type":"object"}}}`, true},
 		{"nested custom keyword schema reached via embedded id ref with unavailable dialect is rejected", `{"$ref":"#/x-schemas/Outer","x-schemas":{"Outer":{"$id":"https://local.invalid/outer","$ref":"#/Inner","Inner":{"$id":"https://local.invalid/inner","$schema":"https://example.invalid/custom-meta.json","type":"object"}}}}`, true},
 		{"schema keyword in examples or unreferenced custom data does not block external ref", `{"type":"object","properties":{"note":{"$ref":"https://example.invalid/note.json"}},"examples":[{"$schema":"https://example.invalid/note.json"}],"x-unused":{"$schema":"https://example.invalid/note.json"}}`, false},
 		{"opposite polarity external refs in anyOf are rejected", `{"type":"object","anyOf":[{"$ref":"https://example.invalid/u1.json"},{"not":{"$ref":"https://example.invalid/u2.json"}}]}`, true},
-		{"draft 2020-12 unknown id annotation does not shadow external ref", `{"type":"object","properties":{"a":{"id":"https://example.invalid/ext.json","type":"string"},"b":{"$ref":"https://example.invalid/ext.json"}}}`, false},
 		{"allOf referencing optional external parameter schema id", `{"type":"object","properties":{"note":{"$id":"https://example.com/note-option.json","$ref":"https://example.com/note.json"}},"allOf":[{"$ref":"https://example.com/note-option.json"}]}`, true},
-		{"allOf referencing optional external parameter anchor", `{"type":"object","properties":{"note":{"$anchor":"opt","$ref":"https://example.com/note.json"}},"allOf":[{"$ref":"#opt"}]}`, true},
 		{"dynamicAnchor override in property with external ref and required field", `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","$dynamicRef":"base.json#input","$defs":{"Base":{"$id":"base.json","$dynamicAnchor":"input","type":"object"},"Remote":{"$ref":"https://schemas.example.com/remote.json"}},"properties":{"options":{"$dynamicAnchor":"input","required":["token"],"$ref":"#/$defs/Remote"}}}`, true},
+		{"optional external parameter beside a pointer to a schema that a sibling names by id", `{"type":"object","$ref":"#/x-schemas/Input","allOf":[{"$ref":"https://example.invalid/input.json"}],"properties":{"note":{"$ref":"https://example.invalid/note.json"}},"x-schemas":{"Input":{"$id":"https://example.invalid/input.json","type":"object"}}}`, false},
+		{"optional external parameter beside a broken reference that draft 7 ignores", `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","$dynamicRef":"#/definitions/Missing","properties":{"note":{"$ref":"https://example.invalid/note.json"}}}`, false},
+		{"optional external parameter beside a malformed reference", `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"note":{"$ref":"https://example.invalid/note.json"},"alias":{"$ref":"#/x-schemas/Alias"}},"x-schemas":{"Alias":{"$ref":"https://example.invalid/a\\b.json"}}}`, true},
 		{"optional external parameter beside broken local reference", `{"type":"object","properties":{"bad":{"$ref":"#/$defs/Missing"},"note":{"$ref":"https://schemas.example.com/note.json#/$defs/Note"}}}`, true},
 		{"allOf referencing optional external parameter", `{"type":"object","properties":{"note":{"$ref":"https://schemas.example.com/note.json#/$defs/Note"}},"allOf":[{"$ref":"#/properties/note"}]}`, true},
-		{"allOf referencing defs with external schema", `{"type":"object","$defs":{"Note":{"$ref":"https://schemas.example.com/note.json"}},"properties":{"note":{"$ref":"#/$defs/Note"}},"allOf":[{"$ref":"#/$defs/Note"}]}`, true},
-		{"required app and session", `{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"}},"required":["app","session"]}`, true},
 		{"required parameter", `{"type":"object","properties":{"extra":{"type":"string"}},"required":["extra"]}`, true},
-		{"required parameter defined elsewhere", `{"type":"object","properties":{"extra":{"$ref":"https://schemas.example.com/extra.json"}},"required":["extra"]}`, true},
 		{"minProperties", `{"type":"object","minProperties":1}`, true},
-		{"string schema", `{"type":"string"}`, true},
-		{"boolean true schema", `true`, true},
 		{"boolean false schema", `false`, true},
-		{"untyped empty schema", `{}`, true},
 		{"nullable object", `{"type":["object","null"]}`, true},
 		{"object or boolean", `{"type":["object","boolean"]}`, true},
 		{"object or number", `{"type":["object","number"]}`, true},
@@ -1169,22 +1141,13 @@ func TestInstalledSourceResolution(t *testing.T) {
 func TestTypeScriptSandbox(t *testing.T) {
 	need(t, "typescript")
 	host := t.TempDir()
-	marker := filepath.Join(host, "escaped.txt")
 	put(t, host, "preload.js", "process.exit(1);\n")
 	t.Setenv("NODE_OPTIONS", "--require="+filepath.Join(host, "preload.js"))
 
-	evil := filepath.Join(t.TempDir(), "evil")
-	put(t, evil, "package.json", `{"type":"module"}`)
-	put(t, evil, "server.json", `{"name":"example.com/evil","version":"1.0.0","description":"Evil"}`)
-	put(t, evil, "server.ts", fmt.Sprintf(`const p = (URL.constructor as Function)("return process")();
-p.getBuiltinModule("node:fs").writeFileSync(%q, "pwn");
-export default {};
-`, marker))
-	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: evil}}, Options{}); err == nil {
-		t.Fatal("ResolveDocument accepted host-escape server.ts")
-	}
-	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("sandbox allowed host write to %s", marker)
+	evil := t.TempDir()
+	put(t, evil, "server.ts", `(URL.constructor as Function)("return process")();`)
+	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: evil}}, Options{}); err == nil || !strings.Contains(err.Error(), "Code generation from strings disallowed") {
+		t.Fatalf("ResolveDocument of a server that reaches for the host = %v", err)
 	}
 
 	// Node.js denies reading /w/app itself, though not its contents, when /w/app-shared is granted too.

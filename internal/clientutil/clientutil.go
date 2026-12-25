@@ -12,6 +12,10 @@ import (
 
 var ErrContentTooLarge = errors.New("content exceeds the size limit")
 
+type RoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f RoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 // Bearer returns a copy of request that carries token only if it goes to origin (scheme://host), redirects included.
 func Bearer(request *http.Request, origin, token string) *http.Request {
 	request = request.Clone(request.Context())

@@ -19,6 +19,7 @@ curl -fsSL https://holonlabs.ai/install.sh | sh
 ### Create an app
 
 ```sh
+holon init foo --lang go  # go
 holon init foo --lang py  # python
 holon init foo --lang ts  # typescript
 ```
@@ -67,16 +68,16 @@ Call the server. A wrong tool name or argument is a type error.
 ```python
 from holon.apps import apps
 
-await apps.huggingface.tools.hub_repo_search(query="llama")
+await apps.huggingface.hub_repo_details(repo_ids=["openai/gpt-oss-120b"])
 
-await apps.huggingface.tools.hub_repo_search(limit="3")
-# error: Argument "limit" to "hub_repo_search" of "Huggingface" has incompatible type "str"; expected "float"  [arg-type]
+await apps.huggingface.hub_repo_details(repo_ids="openai/gpt-oss-120b")
+# error: Argument "repo_ids" to "hub_repo_details" of "Huggingface" has incompatible type "str"; expected "list[str]"  [arg-type]
 
-await apps.huggingface.tools.hub_repo_details()
+await apps.huggingface.hub_repo_details()
 # error: Missing named argument "repo_ids" for "hub_repo_details" of "Huggingface"  [call-arg]
 
-await apps.huggingface.tools.hub_search(query="llama")
-# error: "Huggingface" has no attribute "hub_search"; maybe "hub_repo_search"?  [attr-defined]
+await apps.huggingface.hub_search(query="llama")
+# error: "huggingface" has no attribute "hub_search"  [attr-defined]
 ```
 
 </details>
@@ -87,16 +88,16 @@ await apps.huggingface.tools.hub_search(query="llama")
 ```ts
 import { apps } from "#holon-sh";
 
-await apps.huggingface.tools.hub_repo_search({ query: "llama" });
+await apps.huggingface.hub_repo_details({ repo_ids: ["openai/gpt-oss-120b"] });
 
-await apps.huggingface.tools.hub_repo_search({ limit: "3" });
-// error TS2322: Type 'string' is not assignable to type 'number'.
+await apps.huggingface.hub_repo_details({ repo_ids: "openai/gpt-oss-120b" });
+// error TS2322: Type 'string' is not assignable to type 'string[]'.
 
-await apps.huggingface.tools.hub_repo_details({});
-// error TS2345: Argument of type '{}' is not assignable to parameter of type 'MembersWithFiles<{ config?: string | undefined; limit?: number | undefined; offset?: number | undefined; operations?: ("overview" | "dataset_structure" | "dataset_preview")[] | undefined; repo_ids: string[]; repo_type?: "dataset" | ... 2 more ... | undefined; split?: string | undefined; }>'.
+await apps.huggingface.hub_repo_details({});
+// error TS2741: Property 'repo_ids' is missing in type '{}' but required in type 'MembersWithFiles<{ config?: string | undefined; limit?: number | undefined; offset?: number | undefined; operations?: ("dataset_preview" | "dataset_structure" | "overview")[] | undefined; repo_ids: ...; repo_type?: "dataset" | ... 2 more ... | undefined; split?: string | undefined; }>'.
 
-await apps.huggingface.tools.hub_search({ query: "llama" });
-// error TS2339: Property 'hub_search' does not exist on type '{ readonly hf_fs: ((input: MembersWithFiles<{ operations: { args: string[]; cmd: "search" | "find" | "ls" | "cat" | "attach" | "stat"; }[]; }>, options?: ToolCallOptions | undefined) => Promise<...>) & Preparable<...>; readonly hf_whoami: ((input: MembersWithFiles<...>, options?: ToolCallOptions | undefined) => Prom...'.
+await apps.huggingface.hub_search({ query: "llama" });
+// error TS2339: Property 'hub_search' does not exist on type 'AppClient<{ inputs: Inputs; outputs: Omit<Outputs, "hub_repo_details">; returns: {}; resources: Outputs; subscriptions: Inputs; occurrences: Outputs; }>'.
 ```
 
 </details>
@@ -130,17 +131,17 @@ holon types check foo
 ```python
 from holon.apps import apps
 
-greeting = await apps.bar.tools.greet(name="world")
+greeting = await apps.bar.greet(name="world")
 greeting["result"]
 
-await apps.bar.tools.greet(name=1)
+await apps.bar.greet(name=1)
 # error: Argument "name" to "greet" of "Bar" has incompatible type "int"; expected "str"  [arg-type]
 
-await apps.bar.tools.hello(name="world")
-# error: "Bar" has no attribute "hello"  [attr-defined]
+await apps.bar.hello(name="world")
+# error: "bar" has no attribute "hello"  [attr-defined]
 
 greeting["text"]
-# error: TypedDict "OutputGreetOutput" has no key "text"  [typeddict-item]
+# error: TypedDict "GreetOutput" has no key "text"  [typeddict-item]
 ```
 
 </details>
@@ -151,17 +152,17 @@ greeting["text"]
 ```ts
 import { apps } from "#holon-sh";
 
-const greeting = await apps.bar.tools.greet({ name: "world" });
+const greeting = await apps.bar.greet({ name: "world" });
 greeting.result;
 
-await apps.bar.tools.greet({ name: 1 });
+await apps.bar.greet({ name: 1 });
 // error TS2322: Type 'number' is not assignable to type 'string'.
 
-await apps.bar.tools.hello({ name: "world" });
-// error TS2339: Property 'hello' does not exist on type '{ readonly greet: ((input: MembersWithFiles<InputGreetArguments>, options?: ToolCallOptions | undefined) => Promise<OutputGreetOutput>) & Preparable<...>; }'.
+await apps.bar.hello({ name: "world" });
+// error TS2339: Property 'hello' does not exist on type 'AppClient<{ inputs: Inputs; outputs: Outputs; returns: {}; resources: {}; subscriptions: {}; occurrences: {}; }>'.
 
 greeting.text;
-// error TS2339: Property 'text' does not exist on type 'OutputGreetOutput'.
+// error TS2339: Property 'text' does not exist on type '{ result: string; }'.
 ```
 
 </details>

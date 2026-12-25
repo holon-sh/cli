@@ -45,12 +45,16 @@ func CanonicalOrigin(raw string) (string, error) {
 	return canonical, nil
 }
 
-func Parse(data []byte, file string) (Spec, error) {
+func Read(file string) (Spec, error) {
+	data, err := clientutil.ReadRegularFile(file, "manifest", 0)
+	if err != nil {
+		return Spec{}, fmt.Errorf("read manifest %s: %w", file, err)
+	}
 	sourceName := scaffold.Relative(file)
 	var raw any
 	var doc []byte
 	var p Spec
-	err := yaml.Unmarshal(data, &raw)
+	err = yaml.Unmarshal(data, &raw)
 	if err == nil {
 		doc, err = json.Marshal(raw)
 	}
@@ -104,11 +108,11 @@ func Parse(data []byte, file string) (Spec, error) {
 }
 
 // ErrNoApps says what makes a folder an app.
-var ErrNoApps = errors.New("no apps found: declare them in holon.yaml, or give this folder or one in it a server.py, server.ts or server.js and a pyproject.toml or package.json that depends on an MCP server SDK")
+var ErrNoApps = errors.New("no apps found: declare them in holon.yaml, or give this folder or one in it a server.go, server.py, server.ts or server.js and a go.mod, pyproject.toml or package.json that depends on an MCP server SDK")
 
 // DiscoverApps finds the app in dir or, when dir is not an app, those in the folders in it. An app is a folder with a
-// server.json, or with a server.py, server.ts or server.js and a pyproject.toml or package.json that depends on an MCP
-// server SDK.
+// server.json, or with a server.go, server.py, server.ts or server.js and a go.mod, pyproject.toml or package.json that
+// depends on an MCP server SDK.
 func DiscoverApps(dir string) ([]App, error) {
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
