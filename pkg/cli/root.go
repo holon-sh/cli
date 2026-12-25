@@ -635,7 +635,7 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 		if err := os.WriteFile(manifestPath, manifestData, 0o644); err != nil {
 			return err
 		}
-		fmt.Fprintf(stderr, "%s: added to %s\n", app, scaffold.Relative(manifestPath))
+		fmt.Fprintf(stderr, "%s: listed in %s\n", app, scaffold.Relative(manifestPath))
 	}
 	err = func() error {
 		var commands [][]string
@@ -686,6 +686,7 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 	return nil
 }
 
+// addApp returns file's content with app listed in its apps, or nil if file declares no apps.
 func addApp(file, app, path string) ([]byte, error) {
 	item := manifest.App{Name: app, Path: path}
 	data, err := os.ReadFile(file)
@@ -706,23 +707,30 @@ func addApp(file, app, path string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", file, err)
 	}
-	singleDoc := errors.Is(dec.Decode(&extra), io.EOF)
-	if len(project.Apps) == 0 && singleDoc {
-		return nil, nil
-	}
-	if slices.ContainsFunc(project.Apps, func(a manifest.App) bool { return a.Name == app }) {
+	if i := slices.IndexFunc(project.Apps, func(a manifest.App) bool { return a.Name == app }); i >= 0 {
+		if declared := project.Apps[i].Path; declared != "" && filepath.Clean(declared) == filepath.Clean(path) {
+			return data, nil
+		}
 		return nil, fmt.Errorf("%s already has an app named %s", file, app)
 	}
+	singleDoc := errors.Is(dec.Decode(&extra), io.EOF)
 	if singleDoc && len(doc.Content) == 1 && doc.Content[0].Kind == yaml.MappingNode {
 		entries := doc.Content[0].Content
 		for i := 0; i+1 < len(entries); i += 2 {
-			if entries[i].Value == "apps" && entries[i+1].Kind == yaml.SequenceNode {
+			apps := entries[i+1]
+			if entries[i].Value == "apps" && (apps.Kind == yaml.SequenceNode || apps.Tag == "!!null") {
+				if len(apps.Content) == 0 {
+					apps.Kind, apps.Tag, apps.Value, apps.Style = yaml.SequenceNode, "", "", 0
+				}
 				var node yaml.Node
 				_ = node.Encode(item)
-				entries[i+1].Content = append(entries[i+1].Content, &node)
+				apps.Content = append(apps.Content, &node)
 				return yaml.Dump(&doc, yaml.WithIndent(2), yaml.WithCompactSeqIndent(false))
 			}
 		}
+	}
+	if singleDoc && len(project.Apps) == 0 {
+		return nil, nil
 	}
 	return nil, fmt.Errorf("could not add %s to the apps list in %s; add it there:\n  - name: %s\n    path: %q\n", app, file, app, path)
 }
