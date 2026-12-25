@@ -20,8 +20,8 @@ async function checkHooks(config) {
   const check = (file, hooks) => {
     if (seen.has(file) || !fs.existsSync(file)) return;
     seen.add(file);
-    const { error } = api.readConfigFile(file), parsed = api.parseConfigFile(file), { options, errors = [] } = parsed;
-    const { fileNames, projectReferences = [] } = mode === "hooks" ? parsed : { fileNames: [] };
+    const { error } = api.readConfigFile(file), { fileNames: listed, options, projectReferences = [], errors = [] } = api.parseConfigFile(file);
+    const fileNames = mode === "hooks" ? listed : listed.filter(name => /\.d\.[cm]?ts$/.test(name)); // global types apply to a hook too
     const added = hooks.filter(hook => !fileNames.includes(hook) && (options.allowJs || !/\.[cm]?js$/i.test(hook)));
     const create = files => api.createProgram(files, { ...options, noEmit: true }, { projectReferences });
     const project = create(fileNames), program = added.length ? create([...fileNames, ...added]) : project;
@@ -29,7 +29,7 @@ async function checkHooks(config) {
     report([...(error ? [error] : []), ...errors, ...project.getProgramDiagnostics(), ...program.getSyntacticDiagnostics()]);
     report(program.getGlobalDiagnostics().filter(({ text }) => !raised.has(text)));
     report(program.getSemanticDiagnostics().filter(({ code, fileName }) => code !== outsideRootDir || own.has(fileName)));
-    for (const { path } of projectReferences) check(p.extname(path) === ".json" ? path : p.join(path, "tsconfig.json"), []);
+    if (mode === "hooks") for (const { path } of projectReferences) check(p.extname(path) === ".json" ? path : p.join(path, "tsconfig.json"), []);
   };
   try {
     check(config, args.map(file => p.resolve(file)));
