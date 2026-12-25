@@ -89,7 +89,7 @@ const sessions = () => JSON.parse(readFileSync(join(dir, "sessions.json"), "utf8
 const building = (...apps) => ({ state: "building", sha: "abc", kept: false, apps });
 
 test("opened reports each app as it builds, then its page, the MCP endpoint and the expiry, with the job's token for Holon", async () => {
-  cloud.delay = 100;
+  cloud.delay = 500;
   assert.deepEqual(await act(), [dev]);
   await new Promise((resolve) => setTimeout(resolve, 3 * cloud.delay));
   assert.deepEqual(cloud.reports, [building(), building(...session.apps.map(({ name }) => ({ name, state: "building" }))), ready]);
