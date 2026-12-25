@@ -45,12 +45,16 @@ func CanonicalOrigin(raw string) (string, error) {
 	return canonical, nil
 }
 
-func Parse(data []byte, file string) (Spec, error) {
+func Read(file string) (Spec, error) {
+	data, err := clientutil.ReadRegularFile(file, "manifest", 0)
+	if err != nil {
+		return Spec{}, fmt.Errorf("read manifest %s: %w", file, err)
+	}
 	sourceName := scaffold.Relative(file)
 	var raw any
 	var doc []byte
 	var p Spec
-	err := yaml.Unmarshal(data, &raw)
+	err = yaml.Unmarshal(data, &raw)
 	if err == nil {
 		doc, err = json.Marshal(raw)
 	}

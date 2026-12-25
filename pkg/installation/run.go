@@ -24,6 +24,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/holon-sh/cli/internal/clientutil"
+	"github.com/holon-sh/cli/internal/manifest"
 	"github.com/holon-sh/cli/pkg/cli"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
@@ -75,50 +76,38 @@ func canonicalDir(dir string) string {
 }
 
 func canonicalFile(file string) string {
-	if file == "" {
-		return ""
-	}
 	return filepath.Join(canonicalDir(filepath.Dir(file)), filepath.Base(file))
 }
 
-func resolveManifestFile(arg string) (manifestSpec, error) {
-	return resolveManifestFileIn(arg, ".")
-}
-
-func resolveManifestFileIn(arg, workDir string) (manifestSpec, error) {
-	explicitFile := arg != ""
-	startDir, defaultApp := "", ""
-	if arg == "" {
-		startDir = canonicalDir(workDir)
-		if arg = cli.ProjectFile(startDir); arg == "" {
+// resolveManifestFile reads the manifest at file, or else the one that workDir is in, if any.
+func resolveManifestFile(file, workDir string) (manifestSpec, error) {
+	var spec manifestSpec
+	if file == "" {
+		startDir := canonicalDir(workDir)
+		spec = manifestSpec{startDir: startDir, baseDir: startDir, discovers: true}
+		if file = cli.ProjectFile(startDir); file == "" {
 			ws := cli.EnclosingProject(startDir)
 			if ws.Err != nil {
 				return manifestSpec{}, ws.Err
 			}
-			if ws.App != "" {
-				if ws.File == "" {
-					return manifestSpec{baseDir: ws.Dir, discovers: true, startDir: startDir, defaultApp: ws.App}, nil
-				}
-				arg, defaultApp = ws.File, ws.App
-			} else {
-				return manifestSpec{baseDir: startDir, discovers: true, startDir: startDir}, nil
-			}
+			file, spec.defaultApp, spec.baseDir = ws.File, ws.App, cmp.Or(ws.Dir, startDir)
+		}
+		if file == "" {
+			return spec, nil
 		}
 	}
-	absolute, err := filepath.Abs(arg)
+	absolute, err := filepath.Abs(file)
 	if err != nil {
 		return manifestSpec{}, fmt.Errorf("resolve config file: %w", err)
 	}
-	data, err := clientutil.ReadRegularFile(absolute, "manifest", 0)
+	spec.file = canonicalFile(absolute)
+	project, err := manifest.Read(spec.file)
 	if err != nil {
-		return manifestSpec{}, fmt.Errorf("read manifest %s: %w", absolute, err)
+		return manifestSpec{}, err
 	}
-	absolute = canonicalFile(absolute)
-	spec, err := parseManifest(data, absolute)
-	spec.startDir = startDir
-	spec.defaultApp = defaultApp
-	spec.explicitFile = explicitFile
-	return spec, err
+	spec.Origin, spec.Apps = project.Origin, manifestApps(project.Apps)
+	spec.baseDir, spec.discovers = filepath.Dir(spec.file), len(project.Apps) == 0
+	return spec, nil
 }
 
 func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config commandConfig, devOpts devOptions) error {

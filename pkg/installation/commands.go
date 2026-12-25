@@ -359,7 +359,7 @@ func scopedExample(title, command string) string {
 func withProject(cmd *cobra.Command, config *commandConfig) *cobra.Command {
 	cmd.Flags().StringVarP(&config.Auth.file, "file", "f", config.Auth.file, "App manifest file (default holon.yaml or holon.yml)")
 	cmd.PreRunE = func(_ *cobra.Command, args []string) error {
-		manifest, err := resolveManifestFile(config.Auth.file)
+		manifest, err := resolveManifestFile(config.Auth.file, ".")
 		if err == nil {
 			config.apps, err = manifest.selectApps(args)
 			config.manifest = manifest

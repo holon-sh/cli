@@ -553,7 +553,7 @@ func RunsFromSource(dir string) bool {
 			found, err := pythonRequires(dir, pythonServerRequirement)
 			return found || err != nil
 		case ".ts", ".js":
-			manifest, err := readPackageJSON(dir)
+			manifest, err := ReadPackageJSON(dir)
 			return err != nil || manifest.Declares("@modelcontextprotocol/server")
 		case ".go":
 			found, err := goRequires(dir, GoRuntimeModule, "github.com/modelcontextprotocol/go-sdk")
@@ -578,7 +578,8 @@ func goRequires(dir string, modules ...string) (bool, error) {
 	}), nil
 }
 
-func readPackageJSON(dir string) (manifest PackageJSON, err error) {
+// ReadPackageJSON reads dir's package.json, and returns an empty one if dir has none.
+func ReadPackageJSON(dir string) (manifest PackageJSON, err error) {
 	data, err := readOptional(filepath.Join(dir, "package.json"))
 	if err == nil && data != nil {
 		err = json.Unmarshal(data, &manifest)
@@ -588,7 +589,7 @@ func readPackageJSON(dir string) (manifest PackageJSON, err error) {
 
 func DeclaredTargets(dir string) ([]string, error) {
 	var targets []string
-	manifest, err := readPackageJSON(dir)
+	manifest, err := ReadPackageJSON(dir)
 	if err != nil {
 		return nil, err
 	}

@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/holon-sh/cli/internal/testfiles"
-	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
@@ -28,18 +27,12 @@ const (
 	alphaManifest  = "apps:\n- name: alpha\n  path: ./alpha\n"
 	betaApp        = "- name: beta\n  path: ./beta\n"
 	alphaLock      = "version = 1\n\n[[package]]\nname = \"alpha\"\nversion = \"1\"\nsource = { virtual = \".\" }\n"
-	requiresAlpha  = `{"name":"example.com/gamma","version":"1","description":"gamma","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"alpha":{}}}}}}`
 	gammaManifest  = alphaManifest + "- name: gamma\n  path: ./gamma\n"
 	installed      = "added 1 package\n"
 	installFailure = `{"error":{"code":"invalid_request","message":"npm install: exit status 1"},"output":"npm error 404\n\n1\n2\n3\n4\n5\n6\n7\n8\n9\nnot found\n"}`
 	failureTail    = "  1\n  2\n  3\n  4\n  5\n  6\n  7\n  8\n  9\n  not found\n"
 	sessionUID     = "5b0c2f1e-7d4a-4c8e-9a61-2f3b8e0d4c71"
 )
-
-var betaFiles = map[string]string{
-	"beta/server.py": "app = None", "beta/tools.py": "first",
-	"beta/pyproject.toml": strings.ReplaceAll(alphaProject, "alpha", "beta"), "beta/uv.lock": strings.ReplaceAll(alphaLock, "alpha", "beta"),
-}
 
 type reloadFixture struct {
 	t                          *testing.T
@@ -271,16 +264,6 @@ func (f *reloadFixture) save(files map[string]string, line string, removed ...st
 	})
 }
 
-func (f *reloadFixture) apps() (names []string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, a := range f.served {
-		names = append(names, a.Name)
-	}
-	slices.Sort(names)
-	return names
-}
-
 // serving lists the session's apps, each with its mount and the hosts it reaches.
 func (f *reloadFixture) serving() string {
 	f.mu.Lock()
@@ -393,8 +376,8 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 				if creates != tc.creates {
 					t.Fatalf("creates = %d, want %d; stderr=%q", creates, tc.creates, f.stderr.String())
 				}
-				if names := f.apps(); !slices.Equal(names, []string{"alpha", "linear"}) {
-					t.Fatalf("session apps = %v", names)
+				if apps := f.serving(); apps != "alpha linear" {
+					t.Fatalf("session apps = %s", apps)
 				}
 				failed := strings.Contains(f.stderr.String(), "alpha failed")
 				if failed == strings.Contains(f.stderr.String(), "alpha ready") || failed == strings.Contains(f.stdout.String(), "\nReady\n") {
@@ -458,7 +441,7 @@ func TestDevResumesTheAppsAnEarlierRunStarted(t *testing.T) {
 }
 
 func TestDevAppliesProjectChanges(t *testing.T) {
-	withReload(t, true, []map[string]string{betaFiles}, func(t *testing.T, f *reloadFixture) {
+	withReload(t, true, []map[string]string{pythonApp("beta", "beta", "")}, func(t *testing.T, f *reloadFixture) {
 		for _, step := range []struct {
 			files        map[string]string
 			fail         bool
@@ -470,8 +453,8 @@ func TestDevAppliesProjectChanges(t *testing.T) {
 		} {
 			f.update(func() { f.failSave = step.fail })
 			f.save(step.files, step.line)
-			if apps := strings.Join(f.apps(), " "); apps != step.served {
-				t.Fatalf("session apps = %v, want %v", apps, step.served)
+			if apps := f.serving(); apps != step.served {
+				t.Fatalf("session apps = %s, want %s", apps, step.served)
 			}
 		}
 		sent := len(f.reloadRequests())
@@ -484,7 +467,7 @@ func TestDevAppliesProjectChanges(t *testing.T) {
 }
 
 func TestDevSessionLifecycle(t *testing.T) {
-	withReload(t, true, []map[string]string{betaFiles, {manifestFileName: alphaManifest + betaApp}}, func(t *testing.T, f *reloadFixture) {
+	withReload(t, true, []map[string]string{pythonApp("beta", "beta", ""), {manifestFileName: alphaManifest + betaApp}}, func(t *testing.T, f *reloadFixture) {
 		f.mu.Lock()
 		app := f.served[0]
 		f.mu.Unlock()
@@ -540,9 +523,9 @@ func TestDevSendsClientsAndPagesOnFirstStart(t *testing.T) {
 		{
 			name: "a dependency chain starts each server with the clients of the apps it requires, its session's own among them", app: "gamma", slot: "generated/holon-sh",
 			files: map[string]string{
-				manifestFileName: gammaManifest + betaApp, "beta/server.json": strings.ReplaceAll(requiresAlpha, "/gamma", "/beta"),
+				manifestFileName: gammaManifest + betaApp, "beta/server.json": serverJSON("beta", `"requires":{"alpha":{}}`),
 				"beta/server.ts": "import { apps } from \"#holon-sh\";\nimport { McpServer } from \"@modelcontextprotocol/server\";\n", "beta/package.json": `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`,
-				"gamma/server.json": strings.ReplaceAll(requiresAlpha, `"alpha":{}`, `"beta":{},"linear":{}`),
+				"gamma/server.json": serverJSON("gamma", `"requires":{"beta":{},"linear":{}}`),
 				"gamma/server.ts":   "import { apps } from \"#holon-sh\";\nimport { McpServer } from \"@modelcontextprotocol/server\";\n", "gamma/package.json": `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-sh":"0.0.1","holon-ui":"0.0.1"}}`,
 			},
 			want: send{clients: true, page: true},
@@ -550,7 +533,7 @@ func TestDevSendsClientsAndPagesOnFirstStart(t *testing.T) {
 		{
 			name: "a server starts and detaches with the clients it can read when a required app's contract cannot be read", app: "gamma", slot: "generated/holon-sh",
 			files: map[string]string{
-				manifestFileName: gammaManifest, "gamma/server.json": strings.ReplaceAll(requiresAlpha, `"alpha":{}`, `"alpha":{},"delta":{}`),
+				manifestFileName: gammaManifest, "gamma/server.json": serverJSON("gamma", `"requires":{"alpha":{},"delta":{}}`),
 				"gamma/server.ts": "import { apps } from \"#holon-sh\";\nimport { McpServer } from \"@modelcontextprotocol/server\";\n", "gamma/package.json": `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`,
 			},
 			want: send{clients: true}, detach: true,
@@ -695,8 +678,8 @@ func TestDevShowsReloadDetailsOnlyWhenVerbose(t *testing.T) {
 			out := f.stderr.String()
 			return strings.Contains(out, installed) && strings.Contains(out, "Timing ") && strings.Contains(f.stdout.String(), "alpha starting up")
 		})
-		if apps := f.apps(); !slices.Equal(apps, []string{"alpha", "delta", "linear"}) || !strings.Contains(f.stdout.String(), "/mcp/delta") {
-			t.Fatalf("session apps = %v; stdout=%q", apps, f.stdout.String())
+		if apps := f.serving(); apps != "alpha delta linear" || !strings.Contains(f.stdout.String(), "/mcp/delta") {
+			t.Fatalf("session apps = %s; stdout=%q", apps, f.stdout.String())
 		}
 		f.update(func() { f.reload = failInstall })
 		f.save(map[string]string{"alpha/tools.py": "fourth"}, "alpha failed: npm install: exit status 1\n  npm error 404\n"+failureTail)
@@ -726,16 +709,11 @@ func TestDevStartupInstallsNothingOnThisMachine(t *testing.T) {
 func TestDevPreDeployHookAndBindings(t *testing.T) {
 	files := map[string]string{
 		manifestFileName:            gammaManifest + "- name: db\n  path: ./db\n",
-		"db/server.py":              "import mcp\n",
-		"db/tools.py":               "first",
-		"db/pyproject.toml":         strings.ReplaceAll(alphaProject, "alpha", "db"),
-		"db/uv.lock":                strings.ReplaceAll(alphaLock, "alpha", "db"),
-		"db/server.json":            `{"name":"example.com/db","version":"1.0.0","description":"DB","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"binding":true}}}}`,
 		"alpha/server.py":           "import mcp\n",
-		"alpha/server.json":         `{"name":"example.com/alpha","version":"1.0.0","description":"Alpha","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"bindings":["db"]}}}}`,
+		"alpha/server.json":         serverJSON("alpha", `"bindings":["db"]`),
 		"alpha/package.json":        `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-ui":"0.0.1"}}`,
 		"alpha/hooks/pre-deploy.py": "def run():\n    pass\n",
-		"gamma/server.json":         requiresAlpha,
+		"gamma/server.json":         serverJSON("gamma", `"requires":{"alpha":{}}`),
 		"gamma/server.ts":           "import { apps } from \"#holon-sh\";\nimport { McpServer } from \"@modelcontextprotocol/server\";\n",
 		"gamma/package.json":        `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`,
 		"gamma/hooks/pre-deploy.ts": "export function run() {}\n",
@@ -749,16 +727,13 @@ func TestDevPreDeployHookAndBindings(t *testing.T) {
 		}
 		return out
 	}
-	withReload(t, true, []map[string]string{files}, func(t *testing.T, f *reloadFixture) {
+	withReload(t, true, []map[string]string{files, pythonApp("db", "db", `"binding":true`)}, func(t *testing.T, f *reloadFixture) {
 		f.mu.Lock()
 		alpha := f.served[slices.IndexFunc(f.served, func(a protocol.App) bool { return a.Name == "alpha" })]
 		db := f.served[slices.IndexFunc(f.served, func(a protocol.App) bool { return a.Name == "db" })]
 		f.mu.Unlock()
 		if !slices.Equal(alpha.Bindings, []string{"db"}) || !db.Binding {
 			t.Fatalf("session alpha bindings = %v, db binding = %t", alpha.Bindings, db.Binding)
-		}
-		if strings.Contains(f.stderr.String(), "MCP types") || strings.Contains(f.stderr.String(), "forbidden") {
-			t.Fatalf("binding provider failed contract generation: stderr=%q", f.stderr.String())
 		}
 		startup := f.reloadRequests()
 		if !slices.ContainsFunc(startup, func(r sentSource) bool { return r.App == "db" }) {
@@ -780,7 +755,7 @@ func TestDevPreDeployHookAndBindings(t *testing.T) {
 		}
 		f.save(map[string]string{"db/tools.py": "second"}, "db ready")
 		if strings.Contains(f.stderr.String(), "MCP types") || strings.Contains(f.stderr.String(), "forbidden") {
-			t.Fatalf("binding provider reload failed contract generation: stderr=%q", f.stderr.String())
+			t.Fatalf("binding provider failed contract generation: stderr=%q", f.stderr.String())
 		}
 	})
 }
