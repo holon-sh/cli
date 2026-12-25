@@ -935,35 +935,42 @@ type imageUpload struct {
 	mu      sync.Mutex
 	grant   protocol.UploadGrant
 	renewed bool
+	// signedIn keeps each app's repository, whose client remembers how it signed in, for later uploads. A nil map keeps
+	// none.
+	signedIn map[string]*remote.Repository
 }
 
 // overlay packs what roots hold, pushes it to the app's repository, and returns the digest that names it there.
 func (u *imageUpload) overlay(ctx context.Context, app string, roots ...string) (string, error) {
 	defer u.output.measure(app, "source upload")()
-	file, err := os.CreateTemp("", "holon-overlay-")
+	files, err := listSource(roots...)
 	if err != nil {
 		return "", err
 	}
-	defer func() { _ = os.Remove(file.Name()) }()
-	overlay, err := packOverlay(ctx, file, roots...)
-	if err = errors.Join(err, file.Close()); err != nil {
+	overlay, err := packOverlay(ctx, files)
+	if err != nil {
 		return "", err
 	}
+	defer overlay.remove()
+	return overlay.Digest.String(), u.pushOverlay(ctx, app, overlay)
+}
+
+func (u *imageUpload) pushOverlay(ctx context.Context, app string, overlay packedOverlay) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	err = u.repository(ctx, app, func(repository *remote.Repository, _ protocol.UploadGrant) error {
+	err := u.repository(ctx, app, func(repository *remote.Repository, _ protocol.UploadGrant) error {
 		// Each attempt opens the file, because a push closes what it sends.
-		file, err := os.Open(file.Name())
+		file, err := os.Open(overlay.file)
 		if err != nil {
 			return err
 		}
 		defer func() { _ = file.Close() }()
-		return repository.Blobs().Push(ctx, overlay, file)
+		return repository.Blobs().Push(ctx, overlay.Descriptor, file)
 	})
 	if err != nil {
-		return "", fmt.Errorf("upload the source of %s: %w", app, err)
+		return fmt.Errorf("upload the source of %s: %w", app, err)
 	}
-	return overlay.Digest.String(), nil
+	return nil
 }
 
 func (u *imageUpload) push(ctx context.Context, app manifestApp, image func(*remote.Repository) (ocispec.Descriptor, error)) (string, error) {
@@ -1026,13 +1033,26 @@ func (u *imageUpload) destination(ctx context.Context, app, rejected string) (*r
 			u.renewed = true
 		}
 		u.grant = grant
+		clear(u.signedIn)
+	}
+	if repo := u.signedIn[app]; repo != nil {
+		return repo, u.grant, nil
 	}
 	var credential auth.CredentialFunc
 	if u.grant.Grant != "" {
 		credential = auth.StaticCredential(u.grant.Registry, auth.Credential{Username: protocol.UploadUsername, Password: u.grant.Grant})
 	}
 	repo, err := typegen.Repository(u.grant.Registry+"/"+u.grant.Repositories[app], u.HTTPClient, credential)
+	if err == nil && u.signedIn != nil {
+		u.signedIn[app] = repo
+	}
 	return repo, u.grant, err
+}
+
+// lasts reports whether u can still upload: with a grant that is not about to expire, or without a need for one.
+func (u *imageUpload) lasts() bool {
+	expiry, err := time.Parse(time.RFC3339, u.grant.ExpiresAt)
+	return u.grant.Grant == "" || err == nil && time.Until(expiry) > accessSafety
 }
 
 func (u *imageUpload) repository(ctx context.Context, app string, operation func(*remote.Repository, protocol.UploadGrant) error) error {
