@@ -381,8 +381,9 @@ func TestPythonClientAnnotations(t *testing.T) {
 	app := pythonApp(t)
 	var calledDelete bool
 	schema := json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}`)
+	item := json.RawMessage(`{"type":"object","properties":{"id":{"$ref":"#/properties/id/$defs/ID","$defs":{"ID":{"type":"string"}}}},"required":["id"]}`)
 	server := mcp.NewServer(&mcp.Implementation{Name: "example.com/items", Version: "1.0.0"}, nil)
-	server.AddTool(&mcp.Tool{Name: "get_item", InputSchema: schema, OutputSchema: schema, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	server.AddTool(&mcp.Tool{Name: "get_item", InputSchema: schema, OutputSchema: item, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return &mcp.CallToolResult{StructuredContent: map[string]string{"id": "1"}}, nil
 	})
 	server.AddTool(&mcp.Tool{Name: "delete_item", InputSchema: schema, OutputSchema: schema, Annotations: &mcp.ToolAnnotations{DestructiveHint: new(true), Title: "Delete \"item\" & <log>\n🔥"}}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {

@@ -271,9 +271,15 @@ func structuredOutput(tool json.RawMessage) json.RawMessage {
 	value, _ := jsonschema.UnmarshalJSON(bytes.NewReader(tool))
 	eachSchema(value.(map[string]any)["outputSchema"], func(v map[string]any) {
 		properties, _ := v["properties"].(map[string]any)
-		for name, property := range properties {
-			if text, _ := property.(map[string]any); len(properties) == 1 && (text["type"] == "string" || text["$ref"] != nil) {
-				properties[name] = map[string]any{"anyOf": []any{text, text}}
+		for _, property := range properties {
+			text, _ := property.(map[string]any)
+			for _, k := range []string{"$ref", "type"} {
+				if len(properties) == 1 && (k == "$ref" && text[k] != nil || text[k] == "string") {
+					same := map[string]any{k: text[k]}
+					all, _ := text["allOf"].([]any)
+					text["allOf"] = append(all, map[string]any{"anyOf": []any{same, same}})
+					delete(text, k)
+				}
 			}
 		}
 	})
