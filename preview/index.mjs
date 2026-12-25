@@ -5,11 +5,19 @@ import { promisify } from "node:util";
 
 const changed = "The pull request has changed since this event.";
 const { pull_request: pull, repository } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
-const version = /^v(\d.*)$/.exec(process.env.GITHUB_ACTION_REF)?.[1] ?? "latest";
+const ref = process.env.GITHUB_ACTION_REF;
 let last;
 
-function holon(args, progress) {
-  const command = promisify(execFile)("npx", ["--yes", `holon-types@${version}`, ...args], { maxBuffer: Infinity });
+async function release() {
+  if (!/^[0-9a-f]{40}$/.test(ref)) return /^v(\d.*)$/.exec(ref)?.[1] ?? "latest";
+  const { stdout } = await promisify(execFile)("git", ["ls-remote", "--tags", "https://github.com/holon-sh/cli"]);
+  const version = new RegExp(`^${ref}\trefs/tags/v(\\d.*)$`, "m").exec(stdout)?.[1];
+  if (!version) throw new Error(`holon-sh/cli has no release at ${ref}. Pin the action to a release's commit.`);
+  return version;
+}
+
+async function holon(args, progress) {
+  const command = promisify(execFile)("npx", ["--yes", `holon-types@${await release()}`, ...args], { maxBuffer: Infinity });
   command.child.stdin.end();
   command.child.stderr.pipe(process.stderr);
   if (progress) createInterface({ input: command.child.stderr }).on("line", progress);
