@@ -110,14 +110,14 @@ test("module-scope effects, host realm escapes, and unsandboxed invocation fail"
     "url.ts": `const p = (URL.constructor as Function)("return process")(); p.getBuiltinModule("node:fs").writeFileSync(${JSON.stringify(marker)}, "pwn"); export default {};\n`,
     "console.ts": `const s = (console as any)._stderr ?? (console.log.constructor as Function)("return process")(); export default s;\n`,
     "async.ts": `import { AsyncLocalStorage } from "node:async_hooks"; export default (AsyncLocalStorage.constructor as Function)("return process")();\n`,
-    "stream.ts": 'export default await WebAssembly.compileStreaming(new Response());\n',
+    "stream.ts": 'export default await (WebAssembly.compileStreaming ?? WebAssembly.instantiateStreaming)(new Response());\n',
     "outside.ts": `import secret from ${JSON.stringify(join(host, "secret.txt"))}; export default secret;\n`,
   });
   assert.match(extract(app, "fetch.ts").diagnostic, /no network[\s\S]*\/fetch\.ts:2:/);
   assert.match(extract(app, "fs.ts").diagnostic, /no filesystem[\s\S]*\/fs\.ts:2:/);
   assert.match(extract(app, "syntax.ts").diagnostic, /SyntaxError: broken\.ts\(2,23\): /);
   assert.match(extract(app, "process.ts").diagnostic, /getBuiltinModule is not a function/);
-  assert.match(extract(app, "stream.ts").diagnostic, /compileStreaming is not a function/);
+  assert.match(extract(app, "stream.ts").diagnostic, /TypeError: .* is not a function/);
   for (const file of ["url.ts", "console.ts", "async.ts", "outside.ts"]) {
     assert.ok(extract(app, file).diagnostic, `${file} should fail`);
   }
