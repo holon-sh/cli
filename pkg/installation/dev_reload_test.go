@@ -42,22 +42,23 @@ var betaFiles = map[string]string{
 }
 
 type reloadFixture struct {
-	t                                    *testing.T
-	root                                 string
-	harness                              *runHarness
-	stdout, stderr                       *observedOutput
-	stop                                 func() error
-	mu                                   sync.Mutex
-	ready, ambiguous, failNext, failSave bool
-	upload                               http.HandlerFunc // answers the next upload in the registry's place
-	outage                               map[string]bool
-	updates, creates, revision           int
-	served                               []protocol.App
-	changed                              chan struct{}
-	reads                                int
-	lastRead                             string
-	reloads                              []sentSource
-	running                              map[string]map[string][]byte
+	t                          *testing.T
+	root                       string
+	harness                    *runHarness
+	stdout, stderr             *observedOutput
+	stop                       func() error
+	mu                         sync.Mutex
+	ready, ambiguous, failSave bool
+	upload                     http.HandlerFunc // answers the next upload in the registry's place
+	reload                     http.HandlerFunc // answers the next reload in the pod's place
+	outage                     map[string]bool
+	updates, creates, revision int
+	served                     []protocol.App
+	changed                    chan struct{}
+	reads                      int
+	lastRead                   string
+	reloads                    []sentSource
+	running                    map[string]map[string][]byte
 }
 
 type sentSource struct {
@@ -206,10 +207,9 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		f.reloads = append(f.reloads, sent)
-		if f.failNext {
-			f.failNext = false
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = io.WriteString(w, installFailure)
+		if answer := f.reload; answer != nil {
+			f.reload = nil
+			answer(w, r)
 			return
 		}
 		f.running[sent.App] = sent.files
@@ -297,21 +297,28 @@ func (f *reloadFixture) serving() string {
 	return strings.Join(apps, " ")
 }
 
+func failInstall(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusBadRequest)
+	_, _ = io.WriteString(w, installFailure)
+}
+
 func TestDevSaves(t *testing.T) {
+	unconfirmed := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }
 	expired := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) }
 	stalled := func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }
 	for _, tc := range []struct {
-		name                  string
-		files                 map[string]string
-		rule, want            *protocol.AppAccess
-		inherited, failReload bool
-		upload                http.HandlerFunc
-		saves                 []map[string]string
-		lines                 []string
-		reloads               int
+		name           string
+		files          map[string]string
+		rule, want     *protocol.AppAccess
+		inherited      bool
+		upload, reload http.HandlerFunc
+		saves          []map[string]string
+		lines          []string
+		reloads        int
 	}{
 		{name: "files an editor writes while saving do nothing", saves: []map[string]string{{"alpha/.tools.py.swp": "swap", "alpha/tools.py~": "first", manifestFileName: alphaManifest + "# comment\n"}, {"alpha/tools.py": "second"}}, lines: []string{"", "alpha ready"}, reloads: 1},
-		{name: "a failed reload is reported, and the source before it is sent again", failReload: true, saves: []map[string]string{{"alpha/tools.py": "second"}, {"alpha/tools.py": "first"}}, lines: []string{"alpha failed", "alpha ready"}, reloads: 2},
+		{name: "a failed reload is reported, and the source before it is sent again", reload: failInstall, saves: []map[string]string{{"alpha/tools.py": "second"}, {"alpha/tools.py": "first"}}, lines: []string{"alpha failed", "alpha ready"}, reloads: 2},
+		{name: "a save the installation could not confirm is sent once more", reload: unconfirmed, saves: []map[string]string{{"alpha/tools.py": "second"}}, lines: []string{"alpha ready"}, reloads: 2},
 		{name: "a source whose upload grant expires is sent whole with a new one", upload: expired, saves: []map[string]string{{"alpha/tools.py": "second"}}, lines: []string{"alpha ready"}, reloads: 1},
 		{name: "a source whose upload stalls fails, and the next save is sent", upload: stalled, saves: []map[string]string{{"alpha/tools.py": "second"}, {"alpha/tools.py": "third"}}, lines: []string{"alpha failed", "alpha ready"}, reloads: 1},
 		{name: "a holon.yaml change keeps the session's rule, whose tool rule for a tool the app stops listing is reported", rule: &protocol.AppAccess{Server: &protocol.AccessRule{}, Tools: map[string]protocol.AccessRule{"lookup_first": {}}}, want: &protocol.AppAccess{Server: &protocol.AccessRule{}, Tools: map[string]protocol.AccessRule{"lookup_first": {}}}, saves: []map[string]string{{manifestFileName: alphaManifest + "# comment\n"}, {"alpha/tools.py": "second"}}, lines: []string{"alpha ready", "lookup_first"}, reloads: 1},
@@ -322,7 +329,7 @@ func TestDevSaves(t *testing.T) {
 				started := len(f.reloadRequests())
 				var updates int
 				f.update(func() {
-					f.failNext, f.upload, updates = tc.failReload, tc.upload, f.updates
+					f.reload, f.upload, updates = tc.reload, tc.upload, f.updates
 					if tc.rule != nil {
 						f.served[0].Access, f.served[0].Inherited = tc.rule, tc.inherited
 					}
@@ -356,7 +363,7 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 		between func(*testing.T, *reloadFixture)
 		creates int
 	}{
-		{name: "a reload that fails is not reported ready", creates: 1, between: func(_ *testing.T, f *reloadFixture) { f.failNext = true }},
+		{name: "a reload that fails is not reported ready", creates: 1, between: func(_ *testing.T, f *reloadFixture) { f.reload = failInstall }},
 		{name: "an app that no longer runs is started", creates: 1, between: func(_ *testing.T, f *reloadFixture) { f.running = map[string]map[string][]byte{} }},
 		{name: "the same apps from another directory start their own session", creates: 2, between: func(t *testing.T, f *reloadFixture) {
 			moved := filepath.Join(t.TempDir(), "elsewhere")
@@ -674,7 +681,7 @@ func TestDevContractErrorDoesNotBlockIndependentApp(t *testing.T) {
 func TestDevShowsReloadDetailsOnlyWhenVerbose(t *testing.T) {
 	withReload(t, true, nil, func(t *testing.T, f *reloadFixture) {
 		f.save(map[string]string{"alpha/tools.py": "second"}, "alpha ready")
-		f.update(func() { f.failNext = true })
+		f.update(func() { f.reload = failInstall })
 		f.save(map[string]string{"alpha/tools.py": "third"}, "alpha failed: npm install: exit status 1\n"+failureTail)
 		ok(t, f.stop())
 		for _, hidden := range []string{installed, "npm error 404", "Timing ", "grant-secret", "alpha starting up"} {
@@ -691,7 +698,7 @@ func TestDevShowsReloadDetailsOnlyWhenVerbose(t *testing.T) {
 		if apps := f.apps(); !slices.Equal(apps, []string{"alpha", "delta", "linear"}) || !strings.Contains(f.stdout.String(), "/mcp/delta") {
 			t.Fatalf("session apps = %v; stdout=%q", apps, f.stdout.String())
 		}
-		f.update(func() { f.failNext = true })
+		f.update(func() { f.reload = failInstall })
 		f.save(map[string]string{"alpha/tools.py": "fourth"}, "alpha failed: npm install: exit status 1\n  npm error 404\n"+failureTail)
 	})
 }

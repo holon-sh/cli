@@ -750,6 +750,10 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	var result protocol.ReloadAppResult
 	if reload.Source, err = upload.overlay(ctx, app.Name, root); err == nil {
 		err = d.manager.postSource(ctx, d.session.Name, app.Name, "source", reload, &result)
+		// The pod may have recorded a save that it could not confirm. It then runs that save, and answers at once.
+		if failure, ok := errors.AsType[*httpError](err); ok && failure.StatusCode == http.StatusServiceUnavailable {
+			err = d.manager.postSource(ctx, d.session.Name, app.Name, "source", reload, &result)
+		}
 	}
 	if err != nil {
 		delete(d.sent, app.Name)
