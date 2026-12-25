@@ -17,7 +17,7 @@ export class MissingPackage extends Error {}
 
 export function createSandbox(root, vendor, clients, signatures) {
   vendor = realpath(vendor);
-  const context = vm.createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false } });
+  const context = vm.createContext(Object.create(null), { codeGeneration: { strings: false } });
   for (const name of ["URL", "URLSearchParams", "Headers", "Request", "Response", "ReadableStream", "TextEncoder", "TextDecoder", "AbortController", "AbortSignal", "Event", "EventTarget", "TransformStream"]) context[name] = globalThis[name];
   let factoryError, fallbackError;
   const onFactoryError = error => { factoryError ??= error; };
