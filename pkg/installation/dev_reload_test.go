@@ -765,6 +765,76 @@ func TestDevPreDeployHookAndBindings(t *testing.T) {
 	})
 }
 
+func TestDevGoSourceApp(t *testing.T) {
+	goCompile := []string{"go", "build", "-buildvcs=false", "-trimpath", "-o", ".holon/server", "."}
+	for _, tc := range []struct {
+		name        string
+		files       map[string]string
+		wantInstall [][]string
+		wantPrepare [][][]string
+		wantClient  bool
+	}{
+		{
+			name: "pure go compiles on first start without redundant second reload",
+			files: map[string]string{
+				manifestFileName:     "apps:\n- name: orders\n  path: ./orders\n",
+				"orders/go.mod":      "module example.com/orders\n\ngo 1.27.0\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n",
+				"orders/go.sum":      "",
+				"orders/server.json": `{"name":"io.github.acme/orders","version":"0.1.0","description":"Orders"}`,
+				"orders/server.go": `package main
+import holon "github.com/holon-sh/sdk-go"
+var app = holon.MustNewApp(holon.AppConfig{})
+`,
+			},
+			wantInstall: [][]string{{"go", "mod", "download"}},
+			wantPrepare: [][][]string{{goCompile}},
+		},
+		{
+			name: "go with ui compiles first, then builds typed page and server",
+			files: map[string]string{
+				manifestFileName:      "apps:\n- name: orders\n  path: ./orders\n",
+				"orders/go.mod":       "module example.com/orders\n\ngo 1.27.0\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n",
+				"orders/go.sum":       "",
+				"orders/server.json":  `{"name":"io.github.acme/orders","version":"0.1.0","description":"Orders"}`,
+				"orders/package.json": `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-ui":"^0.0.1"}}`,
+				"orders/server.go": `package main
+import holon "github.com/holon-sh/sdk-go"
+var app = holon.MustNewApp(holon.AppConfig{})
+`,
+			},
+			wantInstall: [][]string{{"go", "mod", "download"}, {"npm", "install"}},
+			wantPrepare: [][][]string{{goCompile}, {{"npm", "run", "build"}, goCompile}},
+			wantClient:  true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withReload(t, true, []map[string]string{tc.files}, func(t *testing.T, f *reloadFixture) {
+				var plans []runtimecontract.Plan
+				var lastOverlay map[string][]byte
+				for _, r := range f.reloadRequests() {
+					if r.App == "orders" {
+						lastOverlay = overlayEntries(t, r.body)
+						var plan runtimecontract.Plan
+						ok(t, json.Unmarshal(lastOverlay[runtimecontract.PlanFile], &plan))
+						plans = append(plans, plan)
+					}
+				}
+				if len(plans) != len(tc.wantPrepare) {
+					t.Fatalf("plans = %+v, want %d reloads", plans, len(tc.wantPrepare))
+				}
+				for i, plan := range plans {
+					if !reflect.DeepEqual(plan.Install.Commands, tc.wantInstall) || !reflect.DeepEqual(plan.Prepare, tc.wantPrepare[i]) || !slices.Equal(plan.Start, []string{".holon/server"}) {
+						t.Fatalf("plan[%d] = %+v, want install=%v prepare=%v start=[.holon/server]", i, plan, tc.wantInstall, tc.wantPrepare[i])
+					}
+				}
+				if tc.wantClient && !hasClient(lastOverlay, "generated/holon-ui", "lookup") {
+					t.Fatalf("last overlay missing generated/holon-ui client")
+				}
+			})
+		})
+	}
+}
+
 func TestDevReloadWithoutManifest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		parent := must(filepath.EvalSymlinks(t.TempDir()))(t)

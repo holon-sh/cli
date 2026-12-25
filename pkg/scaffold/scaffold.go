@@ -219,7 +219,7 @@ func (r rootFilesFS) ReadDir(name string) ([]fs.DirEntry, error) {
 		return nil, err
 	}
 	return slices.DeleteFunc(entries, func(e fs.DirEntry) bool {
-		return e.IsDir() || slices.Contains([]string{"pyproject.toml", "requirements.txt", "poetry.lock", "pdm.lock", "uv.lock"}, e.Name())
+		return e.IsDir() || slices.Contains([]string{"go.mod", "pyproject.toml", "requirements.txt", "poetry.lock", "pdm.lock", "uv.lock"}, e.Name())
 	}), nil
 }
 

@@ -1234,3 +1234,32 @@ export default createMcpHandler(() => {
 		t.Fatalf("ResolveDocument with the runner inside the app = %+v, %v", doc, err)
 	}
 }
+
+func TestGoSourceDiscoveryAndCheckArgs(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+		runs  bool
+		proj  string
+	}{
+		{"sdk-go", map[string]string{"server.go": "package main\n", "go.mod": "module example.com/orders_api\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n"}, true, "orders-api"},
+		{"go-sdk with page package.json", map[string]string{"server.go": "package main\n", "go.mod": "module example.com/billing\n\nrequire github.com/modelcontextprotocol/go-sdk v1.9.1\n", "package.json": `{"name":"ui"}`}, true, "billing"},
+		{"plain go server", map[string]string{"server.go": "package main\n", "go.mod": "module example.com/plain\n"}, false, "plain"},
+		{"server.go without go.mod", map[string]string{"server.go": "package main\n"}, false, ""},
+		{"malformed go.mod", map[string]string{"server.go": "package main\n", "go.mod": "module (\n"}, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			testfiles.Write(t, dir, tc.files)
+			if got := RunsFromSource(dir); got != tc.runs {
+				t.Errorf("RunsFromSource = %t, want %t", got, tc.runs)
+			}
+			if got := ProjectName(dir); got != tc.proj {
+				t.Errorf("ProjectName = %q, want %q", got, tc.proj)
+			}
+		})
+	}
+	if got := CheckArgs(CheckSpec{Language: "go", Entry: "server.go"}); !slices.Equal(got, []string{"vet", "./..."}) {
+		t.Fatalf("CheckArgs(go) = %v, want [vet ./...]", got)
+	}
+}

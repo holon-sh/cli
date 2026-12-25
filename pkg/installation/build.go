@@ -63,6 +63,7 @@ var (
 	}{
 		"typescript": {"node", []string{"node"}},
 		"python":     {".venv/bin/python", []string{"uv", "run", "--no-sync", "--with", "mypy==2.4.0", "python"}},
+		"go":         {"go", []string{"go"}},
 	}
 )
 
@@ -1005,7 +1006,7 @@ func (b *buildSession) buildSource(ctx context.Context, src *sourceBuild, prepar
 				ocispec.AnnotationURL: d.WebsiteURL, ocispec.AnnotationSource: d.Repository.URL,
 			}
 		}
-		manifest, err := assembleImage(ctx, repository, development, frozen, slices.Concat(src.recipe.Serve, []string{src.entry}), labels)
+		manifest, err := assembleImage(ctx, repository, development, frozen, src.recipe.Start(src.entry), labels)
 		if err != nil {
 			return ocispec.Descriptor{}, err
 		}
@@ -1297,8 +1298,8 @@ func sourceAppEntry(app manifestApp, root string) (string, error) {
 			return "", err
 		}
 	}
-	if app.resolved.stdio || pkg.Launches() || !slices.Contains([]string{".py", ".ts", ".js"}, ext) {
-		return "", fmt.Errorf("%s: holon dev and holon deploy run an app from a server.py, server.ts or server.js entry; ship it as an image: app", app.Name)
+	if app.resolved.stdio || pkg.Launches() || !slices.Contains([]string{".go", ".py", ".ts", ".js"}, ext) {
+		return "", fmt.Errorf("%s: holon dev and holon deploy run an app from a server.go, server.py, server.ts or server.js entry; ship it as an image: app", app.Name)
 	}
 	return entry, nil
 }

@@ -969,9 +969,10 @@ func overlayPlan(root, entry string, page bool) (runtimecontract.Plan, []string,
 		_, _ = fmt.Fprintf(inputs.Hash(), "%s\x00%d\x00", name, len(data))
 		_, _ = inputs.Hash().Write(data)
 	}
-	plan := runtimecontract.Plan{Install: runtimecontract.Install{Inputs: inputs.Digest().String(), Commands: steps.Install}, Start: slices.Concat(steps.Serve, []string{entry})}
-	if page {
-		plan.Prepare = steps.Build
+	plan := runtimecontract.Plan{
+		Install: runtimecontract.Install{Inputs: inputs.Digest().String(), Commands: steps.Install},
+		Prepare: steps.Prepare(page),
+		Start:   steps.Start(entry),
 	}
 	return plan, steps.PreDeploy, nil
 }

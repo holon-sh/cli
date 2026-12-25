@@ -555,9 +555,27 @@ func RunsFromSource(dir string) bool {
 		case ".ts", ".js":
 			manifest, err := readPackageJSON(dir)
 			return err != nil || manifest.Declares("@modelcontextprotocol/server")
+		case ".go":
+			found, err := goRequires(dir, GoRuntimeModule, "github.com/modelcontextprotocol/go-sdk")
+			return found || err != nil
 		}
 		return false
 	})
+}
+
+func goRequires(dir string, modules ...string) (bool, error) {
+	p := filepath.Join(dir, "go.mod")
+	data, err := readOptional(p)
+	if err != nil || data == nil {
+		return false, err
+	}
+	file, err := modfile.ParseLax(p, data, nil)
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(file.Require, func(r *modfile.Require) bool {
+		return slices.Contains(modules, r.Mod.Path)
+	}), nil
 }
 
 func readPackageJSON(dir string) (manifest PackageJSON, err error) {
@@ -584,10 +602,10 @@ func DeclaredTargets(dir string) ([]string, error) {
 	} else if hasPython {
 		targets = append(targets, TargetPy)
 	}
-	if data, err := os.ReadFile(filepath.Join(dir, "go.mod")); err == nil {
-		if file, err := modfile.ParseLax("go.mod", data, nil); err == nil && slices.ContainsFunc(file.Require, func(r *modfile.Require) bool { return r.Mod.Path == GoRuntimeModule }) {
-			targets = append(targets, TargetGo)
-		}
+	if hasGo, err := goRequires(dir, GoRuntimeModule); err != nil {
+		return nil, err
+	} else if hasGo {
+		targets = append(targets, TargetGo)
 	}
 	return targets, nil
 }
@@ -660,9 +678,9 @@ func pythonRequires(dir string, requirement *regexp.Regexp) (bool, error) {
 	return found, nil
 }
 
-// ProjectName is the app name that dir's pyproject.toml or package.json gives it, such as orders-api for orders_api.
+// ProjectName is the app name that dir's pyproject.toml, go.mod or package.json gives it, such as orders-api for orders_api.
 func ProjectName(dir string) string {
-	identity, _ := manifestIdentity(dir, []string{TargetPy, TargetTS})
+	identity, _ := manifestIdentity(dir, []string{TargetPy, TargetGo, TargetTS})
 	return ServerKey(identity.Name)
 }
 
