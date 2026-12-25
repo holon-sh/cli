@@ -470,7 +470,7 @@ func runServer(ctx context.Context, toolingDir func() (string, error), s *prepar
 			}
 			defer restore()
 		}
-		err = runLocal(ctx, dir, language, args, &stdout, language == "typescript" && derivesSignatures(s.origin))
+		err = runLocal(ctx, dir, language, args, &stdout, language == "typescript" && installedRuntime(s.origin, NodePackages[TargetTS]) == nil)
 	}
 	if failed, ok := errors.AsType[*RunnerError](err); ok && failed.Status == 3 {
 		lines := strings.Split(strings.TrimRight(failed.Stderr, "\n"), "\n")
@@ -586,12 +586,6 @@ func sessionPages(ctx context.Context, session *mcp.ClientSession, method string
 		}
 		return mcp.CallCustomMethod[*listEventsParams, *listEventsResult](ctx, session, method, &listEventsParams{Cursor: cursor})
 	})
-}
-
-func derivesSignatures(origin string) bool {
-	var manifest struct{ Exports map[string]json.RawMessage }
-	data, _ := os.ReadFile(findUp(origin, filepath.Join("node_modules", NodePackages[TargetTS], "package.json")))
-	return json.Unmarshal(data, &manifest) == nil && manifest.Exports["./signatures"] != nil
 }
 
 func runLocal(ctx context.Context, toolingDir, language string, args []string, stdout io.Writer, signed bool) error {
