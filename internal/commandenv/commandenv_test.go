@@ -2,21 +2,29 @@ package commandenv
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"os"
 	"os/exec"
+	"strconv"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
 
-func TestRunStreamingEndsWhatTheCommandLeavesBehind(t *testing.T) {
+type writerFunc func([]byte) (int, error)
+
+func (w writerFunc) Write(p []byte) (int, error) { return w(p) }
+
+func TestRunStreamingLeavesWhatTheCommandLeavesRunning(t *testing.T) {
 	for _, tc := range []struct {
 		name, script string
 		status       int
 	}{
-		{"after a success", "sleep 60 & echo done", 0},
-		{"after a failure", "sleep 60 & echo done; exit 3", 3},
+		{"after a success", "sleep 30 & echo $!", 0},
+		{"after a failure", "sleep 30 & echo $!; exit 3", 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -26,44 +34,68 @@ func TestRunStreamingEndsWhatTheCommandLeavesBehind(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer held.Close()
-			if err := held.SetReadDeadline(time.Now().Add(20 * time.Second)); err != nil {
-				t.Fatal(err)
-			}
 			var stdout bytes.Buffer
-			returned := make(chan error, 1)
-			go func() {
-				returned <- RunStreaming(t.Context(), "", "sh", []string{"-c", tc.script}, nil, &stdout, stderr)
-				_ = stderr.Close()
-			}()
-			if _, err := io.ReadAll(held); err != nil {
-				t.Fatalf("the sleep still runs: %v", err)
-			}
-			err, status := <-returned, 0
+			start := time.Now()
+			err = RunStreaming(t.Context(), "", "sh", []string{"-c", tc.script}, nil, &stdout, stderr)
+			waited, status := time.Since(start), 0
+			_ = stderr.Close()
 			if exit, ok := errors.AsType[*exec.ExitError](err); ok {
 				err, status = nil, exit.ExitCode()
 			}
-			if err != nil || status != tc.status || stdout.String() != "done\n" {
-				t.Errorf("RunStreaming = status %d, %v with output %q, want status %d", status, err, &stdout, tc.status)
+			if err != nil || status != tc.status || waited > 20*time.Second {
+				t.Errorf("RunStreaming = status %d, %v after %s, want status %d", status, err, waited, tc.status)
+			}
+			_ = held.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+			if _, err := io.ReadAll(held); !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("the sleep is gone: %v", err)
+			}
+			sleep, err := strconv.Atoi(strings.TrimSpace(stdout.String()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := syscall.Kill(sleep, syscall.SIGKILL); err != nil {
+				t.Error(err)
 			}
 		})
 	}
 }
 
 func TestRunStreamingDoesNotWaitForAProcessInAnotherGroup(t *testing.T) {
-	const script = `my $child = fork; if (!$child) { sleep 30; exit } setpgrp($child, $child); print "done\n"`
+	// The child holds stdout, and what the command itself printed still arrives complete.
+	const script = `my $child = fork; if (!$child) { sleep 30; exit } setpgrp($child, $child); print "x" x 5_000_000`
 	var stdout bytes.Buffer
 	start := time.Now()
 	err := RunStreaming(t.Context(), "", "perl", []string{"-e", script}, nil, &stdout, io.Discard)
-	if waited := time.Since(start); err != nil || stdout.String() != "done\n" || waited > 20*time.Second {
-		t.Errorf("RunStreaming = %v with output %q after %s", err, &stdout, waited)
+	if waited := time.Since(start); err != nil || stdout.Len() != 5_000_000 || waited > 20*time.Second {
+		t.Errorf("RunStreaming = %v with %d bytes of output after %s", err, stdout.Len(), waited)
+	}
+}
+
+func TestRunStreamingEndsTheGroupOnACancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// Both sleeps hold stderr, so held ends only once they are gone.
+	held, stderr, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	started := writerFunc(func(p []byte) (int, error) { cancel(); return len(p), nil })
+	err = RunStreaming(ctx, "", "sh", []string{"-c", "sleep 30 & echo started; sleep 30"}, nil, started, stderr)
+	_ = stderr.Close()
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("RunStreaming = %v, want %v", err, context.Canceled)
+	}
+	_ = held.SetReadDeadline(time.Now().Add(20 * time.Second))
+	if _, err := io.ReadAll(held); err != nil {
+		t.Errorf("a sleep still runs: %v", err)
 	}
 }
 
 func TestRunStreamingReportsOutputThatCannotBeWritten(t *testing.T) {
 	full := errors.New("no space left")
-	reader, stdout := io.Pipe()
-	_ = reader.CloseWithError(full)
-	if err := RunStreaming(t.Context(), "", "echo", []string{"done"}, nil, stdout, io.Discard); !errors.Is(err, full) {
+	disk := writerFunc(func([]byte) (int, error) { return 0, full })
+	if err := RunStreaming(t.Context(), "", "echo", []string{"done"}, nil, disk, io.Discard); !errors.Is(err, full) {
 		t.Errorf("RunStreaming = %v, want %v", err, full)
 	}
 }
