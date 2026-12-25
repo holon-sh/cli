@@ -19,8 +19,9 @@ type Recipe struct {
 	Inputs    []string
 	Install   [][]string
 	Build     [][]string
+	Compile   [][]string
 	PreDeploy []string
-	Serve     []string
+	Start     []string
 	Deploy    Deploy
 }
 
@@ -30,7 +31,9 @@ type Deploy struct {
 	Freeze  runtimecontract.Freeze
 }
 
-func Read(source fs.FS) (Recipe, error) {
+// Read plans how to install, build and start the project in source. The language of entry, its server, picks the
+// toolchain; without an entry, the project's manifests do.
+func Read(source fs.FS, entry string) (Recipe, error) {
 	var files []string
 	if err := fs.WalkDir(source, ".", func(name string, entry fs.DirEntry, err error) error {
 		if err == nil && !entry.IsDir() {
@@ -45,7 +48,7 @@ func Read(source fs.FS) (Recipe, error) {
 		return Recipe{}, err
 	}
 	hasNodeHook := slices.ContainsFunc(hooks, func(h protocol.Hook) bool { return h.Runtime == "node" })
-	r, err := readProject(source, files, hasNodeHook)
+	r, err := readProject(source, files, entry, hasNodeHook)
 	if err != nil {
 		return Recipe{}, err
 	}
@@ -55,40 +58,53 @@ func Read(source fs.FS) (Recipe, error) {
 	return r, nil
 }
 
-func readProject(source fs.FS, files []string, hasNodeHook bool) (Recipe, error) {
-	if python := keep([]string{"pyproject.toml", "requirements.txt", "poetry.lock", "pdm.lock", "uv.lock"}, func(n string) bool { return slices.Contains(files, n) }); len(python) > 0 {
+func readProject(source fs.FS, files []string, entry string, hasNodeHook bool) (Recipe, error) {
+	python := keep([]string{"pyproject.toml", "requirements.txt", "poetry.lock", "pdm.lock", "uv.lock"}, func(n string) bool { return slices.Contains(files, n) })
+	ext := path.Ext(entry)
+	var r Recipe
+	switch {
+	case len(python) > 0 && (ext == ".py" || entry == ""):
 		if !slices.Contains(files, "uv.lock") {
 			return Recipe{}, fmt.Errorf("found %s but no uv.lock: Python projects install with uv from a pyproject.toml and its uv.lock", strings.Join(python, ", "))
 		}
-		page, err := node(source, files)
-		pyInputs := keep(files, func(n string) bool {
-			return path.Base(n) == "pyproject.toml" || slices.Contains([]string{"uv.lock", "uv.toml", ".python-version"}, n)
-		})
-		r := Recipe{
-			Inputs: append(pyInputs, page.Inputs...), Install: append([][]string{{"uv", "sync"}}, page.Install...),
-			Build: page.Build, Serve: []string{".venv/bin/python", "-m", "holon.serve"},
-			Deploy: Deploy{Install: append([][]string{{"uv", "sync", "--locked", "--no-dev"}}, page.Deploy.Install...), Freeze: runtimecontract.Freeze{Dependencies: []string{".venv"}}},
+		r = Recipe{
+			Inputs: keep(files, func(n string) bool {
+				return path.Base(n) == "pyproject.toml" || slices.Contains([]string{"uv.lock", "uv.toml", ".python-version"}, n)
+			}),
+			Install: [][]string{{"uv", "sync"}}, Start: []string{".venv/bin/python", "-m", "holon.serve", entry},
+			Deploy: Deploy{Install: [][]string{{"uv", "sync", "--locked", "--no-dev"}}, Freeze: runtimecontract.Freeze{Dependencies: []string{".venv"}}},
 		}
-		if page.Install != nil {
-			if hasNodeHook {
-				r.Deploy.Build = page.Deploy.Build
-				r.Deploy.Freeze.Dependencies = append(r.Deploy.Freeze.Dependencies, page.Deploy.Freeze.Dependencies...)
-			} else {
-				r.Deploy.Build = slices.Concat(page.Build, [][]string{{"rm", "-rf", "node_modules"}})
-			}
+	case slices.Contains(files, "go.mod") && (ext == ".go" || entry == ""):
+		const server = ".holon/server"
+		download, compile := [][]string{{"go", "mod", "download"}}, [][]string{{"go", "build", "-buildvcs=false", "-trimpath", "-ldflags=-s -w", "-o", server, "."}}
+		r = Recipe{
+			Inputs: keep(files, func(n string) bool {
+				return slices.Contains([]string{"go.mod", "go.sum", "go.work", "go.work.sum"}, path.Base(n))
+			}),
+			Install: download, Compile: compile, Start: []string{server},
+			Deploy: Deploy{Install: download, Build: compile, Freeze: runtimecontract.Freeze{Dependencies: []string{server}}},
 		}
-		return r, err
+	case ext == ".py", ext == ".go", !slices.Contains(files, "package.json"):
+		return Recipe{}, errors.New("found neither go.mod, package.json nor pyproject.toml")
+	default:
+		return node(source, files, entry)
 	}
 	if !slices.Contains(files, "package.json") {
-		return Recipe{}, errors.New("found neither package.json nor pyproject.toml")
+		return r, nil
 	}
-	return node(source, files)
+	page, err := node(source, files, entry)
+	r.Inputs, r.Install, r.Build = append(r.Inputs, page.Inputs...), slices.Concat(r.Install, page.Install), page.Build
+	r.Deploy.Install = slices.Concat(r.Deploy.Install, page.Deploy.Install)
+	if hasNodeHook {
+		r.Deploy.Build = slices.Concat(page.Deploy.Build, r.Deploy.Build)
+		r.Deploy.Freeze.Dependencies = append(r.Deploy.Freeze.Dependencies, page.Deploy.Freeze.Dependencies...)
+	} else {
+		r.Deploy.Build = slices.Concat(page.Build, [][]string{{"rm", "-rf", "node_modules"}}, r.Deploy.Build)
+	}
+	return r, err
 }
 
-func node(source fs.FS, files []string) (Recipe, error) {
-	if !slices.Contains(files, "package.json") {
-		return Recipe{}, nil
-	}
+func node(source fs.FS, files []string, entry string) (Recipe, error) {
 	if other := keep([]string{"bun.lock", "bun.lockb", ".bun-version", "yarn.lock"}, func(n string) bool { return slices.Contains(files, n) }); len(other) > 0 {
 		return Recipe{}, fmt.Errorf("found %s: Node.js projects install with npm or pnpm", other[0])
 	}
@@ -148,7 +164,7 @@ func node(source fs.FS, files []string) (Recipe, error) {
 			slices.Contains([]string{"package.json", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "binding.gyp", ".npmrc", ".pnpmfile.cjs", "pnpmfile.cjs"}, path.Base(n))
 	})
 	r := Recipe{
-		Inputs: nodeInputs, Install: [][]string{{manager, "install"}}, Serve: []string{"node_modules/.bin/holon-serve"},
+		Inputs: nodeInputs, Install: [][]string{{manager, "install"}}, Start: []string{"node_modules/.bin/holon-serve", entry},
 		Deploy: Deploy{Install: [][]string{{manager, "install"}}, Freeze: runtimecontract.Freeze{Dependencies: []string{"node_modules"}}},
 	}
 	if manifest.Scripts["build"] != "" {
