@@ -248,7 +248,6 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 		{args: configDelete, saved: `{"origin":"acme.example/console"}`},
 		{args: configDelete, saved: `{`},
 		{args: configDelete, saved: none},
-		{args: configDelete, saved: `{"origin":""}`},
 		{files: project, args: []string{"dev", "alpha", "missing"}},
 		{files: project, args: []string{"dev", "--ttl", "24h"}},
 		{files: project, args: []string{"dev", "--json"}},

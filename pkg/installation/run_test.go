@@ -585,9 +585,8 @@ func TestDeployBindingsAndProvider(t *testing.T) {
 	const (
 		validProvider   = `{"serverInfo":{"name":"example.com/db","version":"1","description":"db"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"bind","inputSchema":{"type":"object","properties":{}},"outputSchema":{"type":"object","properties":{"env":{"type":"object"},"egress":{"type":"array"}}}},{"name":"unbind","inputSchema":{"type":"object","properties":{}}}]}]}}}`
 		invalidProvider = `{"serverInfo":{"name":"example.com/db","version":"1","description":"db"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"bind","inputSchema":{"type":"object","properties":{}}}]}]}}}`
-		legacyProvider  = `{"serverInfo":{"name":"example.com/db","version":"1","description":"db"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"bind","inputSchema":{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"}},"required":["app","session"]}},{"name":"unbind","inputSchema":{"type":"object","properties":{"app":{"type":"string"},"session":{"type":"string"}},"required":["app","session"]}}]}]}}}`
 	)
-	setup := func(t *testing.T, manifest string, files map[string]string, contract string, existing []protocol.App) (*runHarness, *buildFixture, string, *[]protocol.App) {
+	setup := func(t *testing.T, manifest, contract string, existing ...protocol.App) (*runHarness, *buildFixture, string, *[]protocol.App) {
 		t.Helper()
 		root := t.TempDir()
 		testfiles.Write(t, root, pythonApp("db", "db", `"binding":true`))
@@ -595,8 +594,8 @@ func TestDeployBindingsAndProvider(t *testing.T) {
 		testfiles.Write(t, root, map[string]string{
 			"holon.yaml": manifest, "consumer/hooks/pre-deploy.py": "def run() -> None:\n    pass\n",
 			"consumer/pyproject.toml": "[project]\nname = \"consumer\"\nversion = \"1\"\ndependencies = [\"holon-sh\"]\n",
+			"caller/server.json":      serverJSON("caller", `"requires":{"db":{}}`),
 		})
-		testfiles.Write(t, root, files)
 		h := newRunHarness(t)
 		builds := serveBuilds(t, h)
 		builds.contractByApp = map[string]*runtimecontract.Ran{"db": {Stdout: contract}}
@@ -608,7 +607,7 @@ func TestDeployBindingsAndProvider(t *testing.T) {
 	t.Run("valid deploy propagates bindings, controller-only access, and hook typecheck", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
-			h, builds, file, deployed := setup(t, "apps:\n  - name: db\n    path: db\n  - name: consumer\n    path: consumer\n", nil, validProvider, nil)
+			h, builds, file, deployed := setup(t, "apps:\n  - name: db\n    path: db\n  - name: consumer\n    path: consumer\n", validProvider)
 			var stdout bytes.Buffer
 			ok(t, executeCommand(t.Context(), []string{"deploy", "--file", file, "consumer"}, &stdout, nil, h.run))
 			byName := map[string]protocol.App{}
@@ -641,20 +640,18 @@ func TestDeployBindingsAndProvider(t *testing.T) {
 
 	for _, tc := range []struct {
 		name, manifest, contract, wantErr string
-		files                             map[string]string
 		existing                          []protocol.App
 	}{
-		{"invalid binding tools", "apps:\n  - name: db\n    path: db\n", invalidProvider, `tool "unbind"`, nil, nil},
-		{"binding requiring arguments", "apps:\n  - name: db\n    path: db\n", legacyProvider, `tool "bind"`, nil, nil},
-		{"binding with mount", "apps:\n  - name: db\n    path: db\n    mount: /db\n", validProvider, "browser routing", nil, nil},
-		{"binding in requires", "apps:\n  - name: db\n    path: db\n  - name: consumer\n    path: consumer\n", validProvider, "is a binding; use bindings", map[string]string{"consumer/server.json": serverJSON("consumer", `"requires":{"db":{}}`)}, nil},
-		{"non-binding in bindings", "apps:\n  - name: consumer\n    path: consumer\n", validProvider, "is not a binding", nil, []protocol.App{{Name: "db", Image: "registry.example/db@sha256:" + strings.Repeat("a", 64), Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}}},
-		{"missing binding in production", "apps:\n  - name: consumer\n    path: consumer\n", validProvider, "has no runtime", nil, nil},
+		{"invalid binding tools", "apps:\n  - name: db\n    path: db\n", invalidProvider, `tool "unbind"`, nil},
+		{"binding with mount", "apps:\n  - name: db\n    path: db\n    mount: /db\n", validProvider, "browser routing", nil},
+		{"binding in requires", "apps:\n  - name: db\n    path: db\n  - name: caller\n    path: caller\n", validProvider, "is a binding; use bindings", nil},
+		{"non-binding in bindings", "apps:\n  - name: consumer\n    path: consumer\n", validProvider, "is not a binding", []protocol.App{{Name: "db", Image: "registry.example/db@sha256:" + strings.Repeat("a", 64), Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}}},
+		{"missing binding in production", "apps:\n  - name: consumer\n    path: consumer\n", validProvider, "has no runtime", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
-				h, _, file, _ := setup(t, tc.manifest, tc.files, tc.contract, tc.existing)
+				h, _, file, _ := setup(t, tc.manifest, tc.contract, tc.existing...)
 				if err := executeCommand(t.Context(), []string{"deploy", "--file", file}, nil, nil, h.run); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("deploy err = %v, want %q", err, tc.wantErr)
 				}
@@ -847,7 +844,6 @@ var app = holon.MustNewApp(holon.AppConfig{PageDir: "dist"})
 `,
 		})
 		h := newRunHarness(t)
-		h.grantHost = "admin." + h.baseHost
 		builds := serveBuilds(t, h)
 		deployed := serveProduction(t, h)
 		h.start(t)

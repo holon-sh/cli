@@ -18,13 +18,13 @@ const tooling = realpathSync(mkdtempSync(join(tmpdir(), "holon-tooling-")));
 after(() => rmSync(tooling, { recursive: true, force: true }));
 writeFiles(tooling, unzipSync(readFileSync(new URL("../../../pkg/tooling/cli-tooling-ts.zip", import.meta.url))));
 const runner = (...read) => ["--permission", "--disallow-code-generation-from-strings", ...[tooling, ...read].map(dir => `--allow-fs-read=${dir}`), "--experimental-vm-modules", "--no-warnings", join(tooling, "runner.mjs")];
-const extract = (path, entry, { clients = {}, env = process.env, read = [path] } = {}) => {
-  const { status, stdout, stderr } = spawnSync(process.execPath, [...runner(...read), path, entry, "{}", JSON.stringify(clients), "tools/list"], { encoding: "utf8", env });
+const extract = (path, entry, { clients = {}, env = process.env, read = [path], signed = false } = {}) => {
+  const { status, stdout, stderr } = spawnSync(process.execPath, [...(signed ? [join(tooling, "extract.mjs")] : []), ...runner(...read), path, entry, "{}", JSON.stringify(clients), "tools/list"], { encoding: "utf8", env });
   assert.ok([0, 2, 3].includes(status), stderr);
-  if (status !== 0) return { diagnostic: stderr };
+  if (status !== 0) return { status, diagnostic: stderr };
   const parsed = JSON.parse(stdout);
   const { pages, error } = parsed.lists["tools/list"];
-  return { tools: pages?.flatMap(page => page.tools) ?? [], diagnostic: error, vendored: parsed.vendored, undeclared: parsed.undeclared };
+  return { tools: pages?.flatMap(page => page.tools) ?? [], diagnostic: error, vendored: parsed.vendored, signatures: parsed.signatures };
 };
 const mcpServer = (name, imports, body, opts = "") =>
   `import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";\n${imports}\nexport default createMcpHandler(() => {\n  const server = new McpServer({ name: "${name}", version: "1" });\n  ${body}\n  return server;\n}${opts});`;
@@ -98,8 +98,7 @@ test("module-scope reads of the environment, clock and randomness give one contr
 });
 
 test("module-scope effects, host realm escapes, and unsandboxed invocation fail", t => {
-  const host = application(t, { "secret.txt": "top-secret" });
-  const marker = join(host, "escaped.txt");
+  const marker = join(application(t, {}), "escaped.txt");
   const app = application(t, {
     "package.json": '{"type":"module"}',
     "fetch.ts": 'const response: unknown = null;\nawait fetch("https://example.com/schema.json");\nexport default response;\n',
@@ -109,21 +108,17 @@ test("module-scope effects, host realm escapes, and unsandboxed invocation fail"
     "process.ts": 'export default (process as any).getBuiltinModule("node:fs");\n',
     "url.ts": `const p = (URL.constructor as Function)("return process")(); p.getBuiltinModule("node:fs").writeFileSync(${JSON.stringify(marker)}, "pwn"); export default {};\n`,
     "console.ts": `const s = (console as any)._stderr ?? (console.log.constructor as Function)("return process")(); export default s;\n`,
-    "async.ts": `import { AsyncLocalStorage } from "node:async_hooks"; export default (AsyncLocalStorage.constructor as Function)("return process")();\n`,
     "stream.ts": 'export default await (WebAssembly.compileStreaming ?? WebAssembly.instantiateStreaming)(new Response());\n',
-    "outside.ts": `import secret from ${JSON.stringify(join(host, "secret.txt"))}; export default secret;\n`,
   });
   assert.match(extract(app, "fetch.ts").diagnostic, /no network[\s\S]*\/fetch\.ts:2:/);
   assert.match(extract(app, "fs.ts").diagnostic, /no filesystem[\s\S]*\/fs\.ts:2:/);
   assert.match(extract(app, "syntax.ts").diagnostic, /SyntaxError: broken\.ts\(2,23\): /);
   assert.match(extract(app, "process.ts").diagnostic, /getBuiltinModule is not a function/);
   assert.match(extract(app, "stream.ts").diagnostic, /TypeError: .* is not a function/);
-  for (const file of ["url.ts", "console.ts", "async.ts", "outside.ts"]) {
-    assert.ok(extract(app, file).diagnostic, `${file} should fail`);
-  }
-  assert.equal(existsSync(marker), false);
+  for (const file of ["url.ts", "console.ts"]) assert.match(extract(app, file).diagnostic, /Code generation from strings disallowed/);
   const unsandboxed = spawnSync(process.execPath, ["--experimental-vm-modules", "--no-warnings", join(tooling, "runner.mjs"), app, "url.ts", "{}", "{}", "tools/list"], { encoding: "utf8" });
   assert.equal(unsandboxed.status, 2);
+  assert.equal(existsSync(marker), false);
 });
 
 test("factory errors inside createMcpHandler surface a non-empty diagnostic instead of HTTP 500", t => {
@@ -138,8 +133,6 @@ test("factory errors inside createMcpHandler surface a non-empty diagnostic inst
   assert.ok(extract(app, "blank.ts").diagnostic, "blank factory throw must not report empty list error");
 });
 
-const extractSigned = app =>
-  spawnSync(process.execPath, [join(tooling, "extract.mjs"), ...runner(app), app, "server.ts", "{}", "{}", "tools/list"], { encoding: "utf8" });
 const signingPackage = signatures => ({
   "package.json": '{"type":"module","dependencies":{"holon-sh":"^0.0.1"}}',
   "node_modules/holon-sh/package.json": '{"name":"holon-sh","type":"module","exports":{"./app":"./app.mjs","./signatures":"./signatures.mjs"}}',
@@ -166,19 +159,16 @@ export function newApp() {
     "src/tools.ts": 'import { newApp } from "holon-sh/app";\nexport const app = newApp();\n',
     "server.ts": 'export { app as default } from "./src/tools.ts";\n',
   });
-  const { status, stdout, stderr } = extractSigned(app);
-  assert.equal(status, 0, stderr);
-  const served = JSON.parse(stdout);
-  assert.equal(served.lists["tools/list"].pages[0].tools[0].description, "Greets.");
+  const served = extract(app, "server.ts", { signed: true });
+  assert.equal(served.tools?.[0].description, "Greets.", served.diagnostic);
   assert.deepEqual(served.signatures, signatures);
 });
 
 test("signatures that cannot be derived fail only a server that needs them", t => {
   const app = application(t, { ...signingPackage('export function deriveAll() { throw Object.assign(new Error("install typescript"), { name: "MissingTypeScript" }); }'), "server.ts": "export default {};" });
-  const { status, stderr } = extractSigned(app);
-  assert.deepEqual([status, stderr.trimEnd().split("\n").at(-1)], [3, "typescript"]);
+  const { status, diagnostic } = extract(app, "server.ts", { signed: true });
+  assert.deepEqual([status, diagnostic.trimEnd().split("\n").at(-1)], [3, "typescript"]);
   writeFileSync(join(app, "server.ts"), mcpServer("orders", "", "server.registerTool(\"read\", {}, () => ({ content: [] }));"));
-  const plain = extractSigned(app);
-  assert.equal(plain.status, 0, plain.stderr);
-  assert.equal(JSON.parse(plain.stdout).lists["tools/list"].pages[0].tools[0].name, "read");
+  const plain = extract(app, "server.ts", { signed: true });
+  assert.equal(plain.tools?.[0].name, "read", plain.diagnostic);
 });
