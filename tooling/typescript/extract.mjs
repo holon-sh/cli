@@ -6,7 +6,7 @@ try {
   const { deriveAll } = await import("holon-sh/signatures");
   process.stdout.write(JSON.stringify(deriveAll(process.cwd())));
 } catch (error) {
-  if (error.code !== "ERR_PACKAGE_PATH_NOT_EXPORTED" && !error.message.startsWith("Cannot find package 'holon-sh'")) {
+  if (!error.message.startsWith("Cannot find package 'holon-sh'")) {
     const missing = error.name === "MissingTypeScript";
     process.stderr.write(entry + ": " + error.message + "\\n" + (missing ? "typescript\\n" : ""));
     process.exitCode = missing ? 3 : 2;
