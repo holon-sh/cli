@@ -666,7 +666,7 @@ func (d *devLoop) generate(ctx context.Context) error {
 				if !pending[app.Name] || blocked(app) {
 					continue
 				}
-				prepared, err := prepareContracts(ctx, []manifestApp{app}, d.session.Apps, d.buildOptions, devContractTarget{session: d.session.Name, served: served})
+				prepared, err := prepareContracts(ctx, []manifestApp{app}, d.session.Apps, d.buildOptions, d.session.Name, served, nil)
 				if err != nil {
 					if d.clearSeeded() {
 						return d.generate(ctx)
@@ -688,7 +688,7 @@ func (d *devLoop) generate(ctx context.Context) error {
 		}
 		apps := d.filterApps(func(app manifestApp) bool { return failed[app.Name] || blocked(app) })
 		if len(apps) > 0 {
-			prepared, err := prepareContracts(ctx, apps, d.session.Apps, d.buildOptions, devContractTarget{session: d.session.Name, served: served})
+			prepared, err := prepareContracts(ctx, apps, d.session.Apps, d.buildOptions, d.session.Name, served, nil)
 			if err != nil {
 				if d.clearSeeded() {
 					return d.generate(ctx)
