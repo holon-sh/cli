@@ -535,7 +535,7 @@ func newInit() *cobra.Command {
 	var language, name string
 	cmd := &cobra.Command{
 		Use: "init [DIR]", Short: "Create an app: an MCP server and the view it serves",
-		Long:    "Create an app in DIR, or the working directory: an MCP server in Go, Python or TypeScript, and a\nview it serves as an MCP App and as a page. The app is named after DIR.\n\nIn an empty or absent DIR, holon init writes a new project.\n\nholon init installs the dependencies and generates the clients. For Python and TypeScript apps, if an\nexisting holon.yaml declares an apps list, holon init adds the app there. Go apps include a Dockerfile\nand ship as image: entries in holon.yaml.",
+		Long:    "Create an app in DIR, or the working directory: an MCP server in Go, Python or TypeScript, and a\nview it serves as an MCP App and as a page. The app is named after DIR.\n\nIn an empty or absent DIR, holon init writes a new project.\n\nholon init installs the dependencies and generates the clients. If an existing holon.yaml declares an\napps list, holon init adds the app there.",
 		Example: "  # A Go app in ./orders\n  holon init orders --lang go\n\n  # A Python app in ./orders\n  holon init orders --lang py\n\n  # A TypeScript app in the working directory, with its MCP server name\n  holon init --lang ts --name io.github.acme/orders\n\n  # Add an app to the Python project in the working directory\n  holon init",
 		Args:    cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -616,7 +616,7 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 		manifestPath, appPath = file, filepath.ToSlash(relative)
 	}
 	var manifestData []byte
-	if language != typegen.TargetGo && manifestPath != "" {
+	if manifestPath != "" {
 		manifestData, err = addApp(manifestPath, app, appPath)
 	}
 	var created, changed, notes []string
@@ -632,16 +632,18 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 		fmt.Fprintf(stderr, "%s: updated %s\n", app, strings.Join(changed, ", "))
 	}
 	if manifestData != nil {
-		if err := os.WriteFile(manifestPath, manifestData, 0o644); err != nil {
-			return err
+		if current, _ := os.ReadFile(manifestPath); !bytes.Equal(current, manifestData) {
+			if err := os.WriteFile(manifestPath, manifestData, 0o644); err != nil {
+				return err
+			}
 		}
-		fmt.Fprintf(stderr, "%s: added to %s\n", app, scaffold.Relative(manifestPath))
+		fmt.Fprintf(stderr, "%s: listed in %s\n", app, scaffold.Relative(manifestPath))
 	}
 	err = func() error {
 		var commands [][]string
 		switch language {
 		case typegen.TargetGo:
-			commands = append(commands, []string{"go", "get", typegen.GoRuntimeModule + "@latest"})
+			commands = append(commands, []string{"go", "get", typegen.GoRuntimeModule + "@latest"}, []string{"go", "mod", "tidy"})
 		case typegen.TargetPy:
 			dependencies, dev := project.PythonRequirements()
 			commands = append(commands, append([]string{"uv", "add", "--frozen"}, dependencies...),
@@ -651,10 +653,7 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 			return err
 		}
 		options := typegen.Options{Stdout: io.Discard, Stderr: stderr}
-		steps, err := typegen.Install(cmd.Context(), dir, options)
-		if err == nil && language == typegen.TargetGo {
-			err = commandenv.RunEach(cmd.Context(), dir, app, append(steps, []string{"go", "mod", "tidy"}), nil, stderr)
-		}
+		err := typegen.Install(cmd.Context(), dir, options)
 		var c typegen.Consumer
 		if err == nil {
 			c, err = consumer(app, dir, nil, nil, true, true, false)
@@ -672,29 +671,6 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 	}
 	out := cmd.OutOrStdout()
 	fmt.Fprintln(out, "Next:")
-	if language == typegen.TargetGo {
-		manifestName := "holon.yaml"
-		if manifestPath != "" {
-			manifestName = filepath.Base(manifestPath)
-		}
-		if appPath == "." {
-			if dirArg != "." {
-				fmt.Fprintf(out, "  cd %s\n", dirArg)
-			}
-			fmt.Fprintf(out, "  docker build -t <registry>/%s .\n", app)
-			fmt.Fprintf(out, "  docker push <registry>/%s\n", app)
-			fmt.Fprintf(out, "  # Add the pushed image digest to %s:\n", manifestName)
-			fmt.Fprintf(out, "  #   apps:\n  #     - name: %s\n  #       image: <registry>/%s@sha256:<digest>\n", app, app)
-			fmt.Fprintln(out, "  holon dev")
-		} else {
-			fmt.Fprintf(out, "  docker build -t <registry>/%s %s\n", app, appPath)
-			fmt.Fprintf(out, "  docker push <registry>/%s\n", app)
-			fmt.Fprintf(out, "  # Add the pushed image digest to %s:\n", scaffold.Relative(manifestPath))
-			fmt.Fprintf(out, "  #   - name: %s\n  #     image: <registry>/%s@sha256:<digest>\n", app, app)
-			fmt.Fprintf(out, "  holon dev %s\n", app)
-		}
-		return nil
-	}
 	if appPath == "." {
 		if dirArg != "." {
 			fmt.Fprintf(out, "  cd %s\n", dirArg)
@@ -712,6 +688,8 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 	return nil
 }
 
+// addApp returns file's content with app listed in its apps, or nil if file declares no apps. An empty list beside an
+// origin stays empty: holon then runs the apps it finds in the folders, which a first entry would hide.
 func addApp(file, app, path string) ([]byte, error) {
 	item := manifest.App{Name: app, Path: path}
 	data, err := os.ReadFile(file)
@@ -732,23 +710,33 @@ func addApp(file, app, path string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", file, err)
 	}
-	singleDoc := errors.Is(dec.Decode(&extra), io.EOF)
-	if len(project.Apps) == 0 && singleDoc {
-		return nil, nil
-	}
-	if slices.ContainsFunc(project.Apps, func(a manifest.App) bool { return a.Name == app }) {
+	if i := slices.IndexFunc(project.Apps, func(a manifest.App) bool { return a.Name == app }); i >= 0 {
+		if declared := project.Apps[i].Path; declared != "" && filepath.Clean(declared) == filepath.Clean(path) {
+			return data, nil
+		}
 		return nil, fmt.Errorf("%s already has an app named %s", file, app)
+	}
+	singleDoc := errors.Is(dec.Decode(&extra), io.EOF)
+	if singleDoc && len(project.Apps) == 0 && project.Origin != "" {
+		return nil, nil
 	}
 	if singleDoc && len(doc.Content) == 1 && doc.Content[0].Kind == yaml.MappingNode {
 		entries := doc.Content[0].Content
 		for i := 0; i+1 < len(entries); i += 2 {
-			if entries[i].Value == "apps" && entries[i+1].Kind == yaml.SequenceNode {
+			apps := entries[i+1]
+			if entries[i].Value == "apps" && (apps.Kind == yaml.SequenceNode || apps.Tag == "!!null") {
+				if len(apps.Content) == 0 {
+					apps.Kind, apps.Tag, apps.Value, apps.Style = yaml.SequenceNode, "", "", 0
+				}
 				var node yaml.Node
 				_ = node.Encode(item)
-				entries[i+1].Content = append(entries[i+1].Content, &node)
+				apps.Content = append(apps.Content, &node)
 				return yaml.Dump(&doc, yaml.WithIndent(2), yaml.WithCompactSeqIndent(false))
 			}
 		}
+	}
+	if singleDoc && len(project.Apps) == 0 {
+		return nil, nil
 	}
 	return nil, fmt.Errorf("could not add %s to the apps list in %s; add it there:\n  - name: %s\n    path: %q\n", app, file, app, path)
 }

@@ -1468,7 +1468,7 @@ func Generate(ctx context.Context, consumers []Consumer, options Options) error 
 		for _, target := range c.Targets {
 			pkg, node := NodePackages[target]
 			if node && installedRuntime(c.Dir, pkg) != nil || target == TargetPy && pythonEnvironment(c.Dir) == "" {
-				_, err := Install(ctx, c.Dir, options)
+				err := Install(ctx, c.Dir, options)
 				if err == nil && node {
 					err = installedRuntime(c.Dir, pkg)
 				}
