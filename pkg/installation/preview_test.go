@@ -38,6 +38,7 @@ func newPreviewJob(t *testing.T) *previewJob {
 	t.Setenv("GITHUB_STEP_SUMMARY", job.summary)
 	t.Setenv("ACTIONS_ID_TOKEN_REQUEST_URL", "https://token.example/request?api-version=2.0")
 	t.Setenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "runner")
+	t.Setenv("CLOUD_MCP_TOKEN", "for another server")
 	job.h.mux.HandleFunc("GET /request", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer runner" {
 			t.Errorf("token request sent %q", r.Header.Get("Authorization"))
@@ -46,6 +47,9 @@ func newPreviewJob(t *testing.T) *previewJob {
 	})
 	cloudCall := func(r *http.Request) (preview previewReport) {
 		assertOrigin(t, r, "holon.tools")
+		if sent := r.Header.Get("Authorization"); sent != "" {
+			t.Errorf("Holon Cloud received the credential %q", sent)
+		}
 		var input struct {
 			Token   string
 			Preview previewReport

@@ -203,7 +203,7 @@ func (config commandConfig) callCloud(ctx context.Context, tool string, preview 
 	if preview != nil {
 		arguments["preview"] = preview
 	}
-	session, err := typegen.Connect(ctx, typegen.Source{Alias: "cloud", Server: typegen.Endpoint(cloudOrigin + protocol.MCPPath + "/cloud")}, typegen.Options{HTTPClient: config.Auth.HTTPClient})
+	session, err := typegen.Connect(ctx, typegen.Source{Server: typegen.Endpoint(cloudOrigin + protocol.MCPPath + "/cloud")}, typegen.Options{HTTPClient: config.Auth.HTTPClient})
 	if err != nil {
 		return answer, err
 	}
