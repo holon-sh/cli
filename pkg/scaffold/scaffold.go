@@ -15,12 +15,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/holon-sh/protocol"
 	"golang.org/x/mod/semver"
 
-	"github.com/holon-sh/cli/internal/clientutil"
-	"github.com/holon-sh/cli/pkg/mcpregistry"
-	"github.com/holon-sh/cli/pkg/recipe"
 	"github.com/holon-sh/cli/pkg/typegen"
 )
 
@@ -38,27 +34,10 @@ const (
 
 var (
 	Languages = []string{typegen.TargetGo, typegen.TargetPy, typegen.TargetTS}
-	shared    = []string{"package.json", ".gitignore", ".dockerignore", "tsconfig.json", "pyproject.toml", "go.mod", ".python-version"}
+	shared    = []string{"package.json", ".gitignore", "tsconfig.json", "pyproject.toml", "go.mod", ".python-version"}
 )
 
-func AppName(dir string) (string, error) {
-	var declared struct{ Name string }
-	file := filepath.Join(dir, "server.json")
-	data, err := clientutil.ReadRegularFile(file, "server descriptor", mcpregistry.MaxDescriptorBytes)
-	if err == nil {
-		if err := json.Unmarshal(data, &declared); err != nil {
-			return "", fmt.Errorf("%s: %w", Relative(file), err)
-		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return "", err
-	}
-	for _, name := range []string{path.Base(declared.Name), typegen.ProjectName(dir), typegen.ServerKey(filepath.Base(dir))} {
-		if protocol.ValidAppName(name) {
-			return name, nil
-		}
-	}
-	return "", fmt.Errorf("%s cannot name an app: name the directory with a lowercase DNS label, such as orders", filepath.Base(dir))
-}
+func AppName(dir string) string { return typegen.ServerKey(filepath.Base(dir)) }
 
 func Relative(p string) string {
 	if working, err := os.Getwd(); err == nil {
@@ -165,22 +144,9 @@ func (p Project) Write() (created, changed, notes []string, err error) {
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	app, err := AppName(p.Dir)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	nodeInstall := "COPY . .\nRUN if [ -f package-lock.json ]; then npm ci; else npm install; fi"
-	nodeBuild := "npm run build"
-	if p.nodePackageManager() == "pnpm" {
-		nodeInstall = "RUN npm install -g pnpm\nCOPY . .\nRUN if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; else pnpm install; fi"
-		nodeBuild = "pnpm run build"
-	}
 	fill := strings.NewReplacer(
-		"{{.App}}", app,
+		"{{.App}}", AppName(p.Dir),
 		"{{.Name}}", p.Name,
-		"{{.Key}}", typegen.ServerKey(p.Name),
-		"{{.NodeInstall}}", nodeInstall,
-		"{{.NodeBuild}}", nodeBuild,
 	)
 	for _, name := range slices.Sorted(maps.Keys(files)) {
 		var source []byte
@@ -202,7 +168,7 @@ func (p Project) Write() (created, changed, notes []string, err error) {
 				notes = append(notes, "kept tsconfig.json: holon types check uses it, so it must include ui/ with the DOM library and the node types")
 			}
 			continue
-		case (name == ".gitignore" || name == ".dockerignore") && present:
+		case name == ".gitignore" && present:
 			data = appendLines(current, data)
 		case name == "package.json":
 			if present {
@@ -230,32 +196,6 @@ func (p Project) Write() (created, changed, notes []string, err error) {
 		}
 	}
 	return created, changed, notes, nil
-}
-
-type rootFilesFS struct{ fs.FS }
-
-func (r rootFilesFS) ReadDir(name string) ([]fs.DirEntry, error) {
-	if name != "." {
-		return nil, fs.ErrNotExist
-	}
-	entries, err := fs.ReadDir(r.FS, ".")
-	if err != nil {
-		return nil, err
-	}
-	return slices.DeleteFunc(entries, func(e fs.DirEntry) bool {
-		return e.IsDir() || slices.Contains([]string{"pyproject.toml", "requirements.txt", "poetry.lock", "pdm.lock", "uv.lock"}, e.Name())
-	}), nil
-}
-
-func (p Project) nodePackageManager() string {
-	if !typegen.IsFile(filepath.Join(p.Dir, "package.json")) {
-		return "npm"
-	}
-	r, err := recipe.Read(rootFilesFS{os.DirFS(p.Dir)})
-	if err == nil && len(r.Install) > 0 && len(r.Install[0]) > 0 {
-		return r.Install[0][0]
-	}
-	return "npm"
 }
 
 func (p Project) templates() (map[string][]string, error) {

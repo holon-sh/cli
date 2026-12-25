@@ -18,10 +18,25 @@ import (
 type Recipe struct {
 	Inputs    []string
 	Install   [][]string
+	Compile   [][]string
 	Build     [][]string
 	PreDeploy []string
 	Serve     []string
 	Deploy    Deploy
+}
+
+func (r Recipe) Prepare(page bool) [][]string {
+	if page {
+		return slices.Concat(r.Build, r.Compile)
+	}
+	return slices.Clone(r.Compile)
+}
+
+func (r Recipe) Start(entry string) []string {
+	if len(r.Compile) > 0 {
+		return slices.Clone(r.Serve)
+	}
+	return slices.Concat(r.Serve, []string{entry})
 }
 
 type Deploy struct {
@@ -65,24 +80,49 @@ func readProject(source fs.FS, files []string, hasNodeHook bool) (Recipe, error)
 			return path.Base(n) == "pyproject.toml" || slices.Contains([]string{"uv.lock", "uv.toml", ".python-version"}, n)
 		})
 		r := Recipe{
-			Inputs: append(pyInputs, page.Inputs...), Install: append([][]string{{"uv", "sync"}}, page.Install...),
-			Build: page.Build, Serve: []string{".venv/bin/python", "-m", "holon.serve"},
-			Deploy: Deploy{Install: append([][]string{{"uv", "sync", "--locked", "--no-dev"}}, page.Deploy.Install...), Freeze: runtimecontract.Freeze{Dependencies: []string{".venv"}}},
+			Inputs: pyInputs, Install: [][]string{{"uv", "sync"}}, Serve: []string{".venv/bin/python", "-m", "holon.serve"},
+			Deploy: Deploy{Install: [][]string{{"uv", "sync", "--locked", "--no-dev"}}, Freeze: runtimecontract.Freeze{Dependencies: []string{".venv"}}},
 		}
-		if page.Install != nil {
-			if hasNodeHook {
-				r.Deploy.Build = page.Deploy.Build
-				r.Deploy.Freeze.Dependencies = append(r.Deploy.Freeze.Dependencies, page.Deploy.Freeze.Dependencies...)
-			} else {
-				r.Deploy.Build = slices.Concat(page.Build, [][]string{{"rm", "-rf", "node_modules"}})
-			}
+		return withPage(r, page, hasNodeHook), err
+	}
+	if slices.Contains(files, "go.mod") {
+		page, err := node(source, files)
+		goInputs := keep(files, func(n string) bool {
+			return slices.Contains([]string{"go.mod", "go.sum"}, path.Base(n)) || slices.Contains([]string{"go.work", "go.work.sum"}, n)
+		})
+		r := Recipe{
+			Inputs:  goInputs,
+			Install: [][]string{{"go", "mod", "download"}},
+			Compile: [][]string{{"go", "build", "-buildvcs=false", "-trimpath", "-o", ".holon/server", "."}},
+			Serve:   []string{".holon/server"},
+			Deploy: Deploy{
+				Install: [][]string{{"go", "mod", "download"}},
+				Build:   [][]string{{"go", "build", "-buildvcs=false", "-trimpath", "-ldflags=-s -w", "-o", ".holon/server", "."}},
+				Freeze:  runtimecontract.Freeze{Dependencies: []string{".holon/server"}},
+			},
 		}
-		return r, err
+		return withPage(r, page, hasNodeHook), err
 	}
 	if !slices.Contains(files, "package.json") {
-		return Recipe{}, errors.New("found neither package.json nor pyproject.toml")
+		return Recipe{}, errors.New("found neither go.mod, package.json nor pyproject.toml")
 	}
 	return node(source, files)
+}
+
+func withPage(r, page Recipe, hasNodeHook bool) Recipe {
+	r.Inputs = append(r.Inputs, page.Inputs...)
+	r.Install = append(r.Install, page.Install...)
+	r.Build = page.Build
+	r.Deploy.Install = append(r.Deploy.Install, page.Deploy.Install...)
+	if page.Install != nil {
+		if hasNodeHook {
+			r.Deploy.Build = slices.Concat(page.Deploy.Build, r.Deploy.Build)
+			r.Deploy.Freeze.Dependencies = append(r.Deploy.Freeze.Dependencies, page.Deploy.Freeze.Dependencies...)
+		} else {
+			r.Deploy.Build = slices.Concat(page.Build, [][]string{{"rm", "-rf", "node_modules"}}, r.Deploy.Build)
+		}
+	}
+	return r
 }
 
 func node(source fs.FS, files []string) (Recipe, error) {

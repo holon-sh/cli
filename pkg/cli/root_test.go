@@ -93,23 +93,6 @@ func TestProjectRunsForEachApp(t *testing.T) {
 	run(t, true, "types", "generate", "-s", "x")
 }
 
-func TestProjectBesideAnImageOnlyManifest(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "orders")
-	testfiles.Write(t, dir, map[string]string{
-		"holon.yaml":  "apps:\n- {name: orders, image: \"ghcr.io/example/orders@sha256:" + strings.Repeat("a", 64) + "\"}\n",
-		"server.py":   pythonServer,
-		"server.json": ordersDescriptor,
-	})
-	if output := run(t, false, "check", dir); !strings.Contains(output, "provider") {
-		t.Errorf("check printed %q, want the server's findings", output)
-	}
-	testfiles.Write(t, dir, map[string]string{"go.mod": "module example.com/orders\nrequire github.com/holon-sh/sdk-go v0.0.1\n"})
-	run(t, false, "types", "generate", dir)
-	if output := run(t, false, "types", "check", dir); output != "orders: run go vet ./... to type-check the Go code.\n" {
-		t.Errorf("types check printed %q", output)
-	}
-}
-
 func TestSourceFlagWithProjectFile(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -170,9 +153,9 @@ func TestContractOfAPathSource(t *testing.T) {
 	}
 	shop := filepath.Join(parent, "shop")
 	testfiles.Write(t, shop, map[string]string{
-		"package.json":                             `{"name":"@acme/orders","private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
-		"server/server.py":                         pythonServer,
-		"server/server.json":                       `{"name":"example.com/shop","version":"1.0.0","description":"Shop"}`,
+		"package.json":                             `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
+		"server.py":                                pythonServer,
+		"server.json":                              `{"name":"example.com/shop","version":"1.0.0","description":"Shop"}`,
 		".gitignore":                               "node_modules\n",
 		"contracts/orders/" + typegen.ContractFile: output,
 	})
@@ -293,27 +276,6 @@ func TestBindings(t *testing.T) {
 	run(t, true, "check", standalone)
 	testfiles.Write(t, standalone, map[string]string{"server.py": legacyBinding})
 	run(t, true, "check", standalone)
-
-	image := t.TempDir()
-	testfiles.Write(t, image, map[string]string{
-		"server.json": strings.Replace(bindingDesc, `"DB"`, `"`+strings.Repeat("DB", 60)+`"`, 1),
-		"holon.yaml":  "apps:\n- name: db\n  descriptor: server.json\n  image: ghcr.io/example/db@sha256:" + strings.Repeat("a", 64) + "\n",
-	})
-	run(t, false, "check", image)
-	testfiles.Write(t, image, map[string]string{
-		"go.mod":      "module example.com/db\nrequire github.com/holon-sh/sdk-go v0.0.1\n",
-		"server.json": bindingDesc,
-	})
-	run(t, false, "check", image)
-	if err := os.Remove(filepath.Join(image, "holon.yaml")); err != nil {
-		t.Fatal(err)
-	}
-	run(t, true, "check", image)
-	if err := os.Remove(filepath.Join(image, "server.json")); err != nil {
-		t.Fatal(err)
-	}
-	testfiles.Write(t, image, map[string]string{"server/server.json": bindingDesc})
-	run(t, true, "check", image)
 
 	if venv, err := filepath.Abs("../../tooling/python/.venv"); err == nil {
 		if _, err := os.Stat(filepath.Join(venv, "bin", "python")); err == nil {
@@ -532,7 +494,7 @@ func TestCheckValidatesManifest(t *testing.T) {
 	run(t, false, "check", nested)
 }
 
-func TestInitGoScaffoldsDockerfileAndImageInstructions(t *testing.T) {
+func TestInitGoScaffoldsSourceAppWithTypedPage(t *testing.T) {
 	bin := t.TempDir()
 	goTool, err := exec.LookPath("go")
 	if err != nil {
@@ -557,48 +519,48 @@ esac
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	workspace := t.TempDir()
-	initialManifest := "apps:\n  - name: existing\n    path: existing\n"
+	workspace, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	testfiles.Write(t, workspace, map[string]string{
-		"holon.yaml":          initialManifest,
-		"orders/go.mod":       "module orders\n",
-		"orders/package.json": `{"name":"@acme/orders-web","private":true}`,
+		"holon.yaml": "apps:\n  - name: existing\n    path: existing\n",
 	})
 	t.Chdir(workspace)
 	out := run(t, false, "init", "orders", "--lang", "go", "--name", "io.github.acme/orders")
-	for _, want := range []string{"docker build -t <registry>/orders-web orders", "name: orders-web\n", "image: <registry>/orders-web@sha256:<digest>"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("workspace init output missing %q:\n%s", want, out)
+	if !strings.Contains(out, "holon dev orders") || strings.Contains(out, "docker build") {
+		t.Errorf("workspace init output:\n%s", out)
+	}
+	if got := testfiles.Read(t, workspace, "holon.yaml"); !strings.Contains(got, "name: orders") || !strings.Contains(got, "path: orders") {
+		t.Fatalf("Go init did not add orders as path app in holon.yaml:\n%s", got)
+	}
+	for _, unwanted := range []string{"Dockerfile", ".dockerignore"} {
+		if _, err := os.Stat(filepath.Join(workspace, "orders", unwanted)); !os.IsNotExist(err) {
+			t.Errorf("Go init unexpectedly wrote %s: %v", unwanted, err)
 		}
 	}
-	if got := testfiles.Read(t, workspace, "holon.yaml"); got != initialManifest {
-		t.Fatalf("Go init modified workspace holon.yaml:\n%s", got)
-	}
+	run(t, false, "check", filepath.Join(workspace, "orders"))
+	run(t, false, "types", "check", filepath.Join(workspace, "orders"))
+	page := testfiles.Read(t, filepath.Join(workspace, "orders"), "ui/main.ts")
+	testfiles.Write(t, filepath.Join(workspace, "orders"), map[string]string{
+		"ui/main.ts": strings.Replace(page, "tools.greet(", "tools.great(", 1),
+	})
+	run(t, true, "types", "check", filepath.Join(workspace, "orders"))
 
-	command := func(dir, name string, args ...string) string {
-		t.Helper()
-		cmd := exec.Command(name, args...)
-		cmd.Dir = dir
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("%s %v: %v\n%s", name, args, err, out)
-		}
-		return string(out)
+	originOnly, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
 	}
-	testfiles.Write(t, "orders", map[string]string{"holon.yaml": "apps:\n- name: orders-web\n  image: ghcr.io/example/orders@sha256:" + strings.Repeat("a", 64) + "\n"})
-	command("orders", "git", "init")
-	command("orders", "git", "add", "-A")
-	command("orders", "git", "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "orders")
-	command(".", "git", "clone", "orders", "checkout")
-	command("checkout", "npm", "install")
-	run(t, false, "types", "check", "checkout")
-	run(t, false, "types", "generate", "checkout")
-	if changed := command("checkout", "git", "status", "--porcelain"); changed != "" {
-		t.Errorf("generating in a clone changed:\n%s", changed)
+	const originManifest = "origin: chakra.holon.tools\n"
+	testfiles.Write(t, originOnly, map[string]string{"holon.yaml": originManifest})
+	t.Chdir(originOnly)
+	out = run(t, false, "init", "orders", "--lang", "go")
+	if !strings.Contains(out, "holon dev orders") {
+		t.Errorf("origin-only Go init output:\n%s", out)
 	}
-	page := testfiles.Read(t, "checkout", "ui/main.ts")
-	testfiles.Write(t, "checkout", map[string]string{"ui/main.ts": strings.Replace(page, "tools.greet(", "tools.great(", 1)})
-	run(t, true, "types", "check", "checkout")
+	if got := testfiles.Read(t, originOnly, "holon.yaml"); got != originManifest {
+		t.Fatalf("origin-only holon.yaml changed:\n%s", got)
+	}
 }
 
 func TestInitOmitsManifestUnlessAppsListExists(t *testing.T) {

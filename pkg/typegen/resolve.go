@@ -282,7 +282,10 @@ func HookFiles(dir, language string) []string {
 }
 
 func CheckArgs(spec CheckSpec) []string {
-	if spec.Language == "python" {
+	switch spec.Language {
+	case "go":
+		return []string{"vet", "./..."}
+	case "python":
 		args := []string{"-P", "-m", "mypy", "--no-incremental", "--cache-dir", spec.DevNull, "--check-untyped-defs", "--explicit-package-bases", "--exclude", `/(\.venv|venv|node_modules)/`}
 		if spec.Entry == "" && len(spec.Extra) == 0 {
 			return append(args, ".")
@@ -291,16 +294,17 @@ func CheckArgs(spec CheckSpec) []string {
 			args = append(args, spec.Entry)
 		}
 		return append(args, spec.Extra...)
+	default:
+		if spec.HasConfig && len(spec.Extra) > 0 {
+			return slices.Concat([]string{"-e", tscScript, "--", "hooks"}, spec.Extra)
+		}
+		args := []string{"-e", tscScript, "--", "tsc", "--noEmit"}
+		if !spec.HasConfig {
+			args = append(args, "--strict", "--skipLibCheck", "--allowJs", "--target", "ES2023", "--module", "NodeNext", "--moduleResolution", "NodeNext", "--allowImportingTsExtensions", spec.Entry)
+			args = append(args, spec.Extra...)
+		}
+		return args
 	}
-	if spec.HasConfig && len(spec.Extra) > 0 {
-		return slices.Concat([]string{"-e", tscScript, "--", "hooks"}, spec.Extra)
-	}
-	args := []string{"-e", tscScript, "--", "tsc", "--noEmit"}
-	if !spec.HasConfig {
-		args = append(args, "--strict", "--skipLibCheck", "--allowJs", "--target", "ES2023", "--module", "NodeNext", "--moduleResolution", "NodeNext", "--allowImportingTsExtensions", spec.Entry)
-		args = append(args, spec.Extra...)
-	}
-	return args
 }
 
 func (l typeLanguage) localProgram(ctx context.Context) (string, error) {

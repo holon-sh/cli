@@ -108,35 +108,19 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		}
 		project.App = cmp.Or(project.App, name)
 	}
-	name := project.App
-	if entry, _ := typegen.SourceEntry(dir); name == "" && entry == "server.go" {
-		name, _ = scaffold.AppName(dir)
-	}
-	name = cmp.Or(name, filepath.Base(dir))
 	var consumers []typegen.Consumer
 	switch {
 	case len(servers) > 0:
-		c, err := consumer(name, dir, nil, servers, resolve, requireRuntime, allowInstalled)
+		c, err := consumer(project.App, dir, nil, servers, resolve, requireRuntime, allowInstalled)
 		if errors.Is(err, typegen.ErrNoRuntime) {
 			err = fmt.Errorf("%w; -s names one app's dependencies, so pass that app's DIR", err)
 		}
 		return []typegen.Consumer{c}, project.File, err
-	case !found && slices.ContainsFunc(apps, func(app manifest.App) bool { return app.Path != "" }):
 	case !found:
-		c, err := typegen.AppConsumer(name, dir)
-		if c != nil {
-			c, _, err = appConsumer(name, dir, project.siblings, resolve, allowInstalled)
-		}
-		if err != nil {
-			return nil, "", err
-		}
-		if c != nil && (!requireRuntime || len(c.Targets) > 0) {
-			consumers = append(consumers, *c)
-		}
 	case project.App != "" && len(apps) == 1:
 		apps[0].Name = project.App
 	default:
-		c, err := consumer(name, dir, project.siblings, nil, resolve, requireRuntime || len(apps) > 0, allowInstalled)
+		c, err := consumer(project.App, dir, project.siblings, nil, resolve, requireRuntime || len(apps) > 0, allowInstalled)
 		switch {
 		case err == nil && len(apps) == 0:
 			return []typegen.Consumer{c}, project.File, nil
@@ -192,7 +176,7 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 			continue
 		}
 		switch {
-		case d != nil && d.Binding && (c == nil || !requireRuntime && c.Server.Dir == ""):
+		case c == nil && d != nil && d.Binding:
 			return nil, "", fmt.Errorf("%s: %w", app.Name, typegen.ValidateBinding(nil))
 		case c != nil && app.Name == "" && resolve:
 			return nil, "", errors.New("consumer name is required")
@@ -335,9 +319,10 @@ func isContractOnlyDir(p string) bool {
 }
 
 func consumer(name, dir string, paths map[string]typegen.Path, servers []string, resolve, requireRuntime, allowInstalled bool) (typegen.Consumer, error) {
+	name = cmp.Or(name, filepath.Base(dir))
 	c, d, err := appConsumer(name, dir, paths, resolve && len(servers) == 0, allowInstalled)
 	switch {
-	case err == nil && d != nil && d.Binding && (c == nil || !requireRuntime && c.Server.Dir == ""):
+	case c == nil && err == nil && d != nil && d.Binding:
 		return typegen.Consumer{}, fmt.Errorf("%s: %w", name, typegen.ValidateBinding(nil))
 	case c == nil && err == nil, c != nil && requireRuntime && len(c.Targets) == 0:
 		return typegen.Consumer{}, fmt.Errorf("%s %w", dir, typegen.ErrNoRuntime)
@@ -424,6 +409,16 @@ func checkTypes(cmd *cobra.Command, c typegen.Consumer) error {
 
 func checkTools(cmd *cobra.Command, c typegen.Consumer) error {
 	if c.Server.Dir == "" {
+		for _, root := range descriptorRoots(c.Dir) {
+			if d, err := typegen.Descriptor(root); err != nil {
+				return fmt.Errorf("%s: %w", c.Name, err)
+			} else if d != nil {
+				if d.Binding {
+					return fmt.Errorf("%s: %w", c.Name, typegen.ValidateBinding(nil))
+				}
+				return nil
+			}
+		}
 		return nil
 	}
 	findings, err := typegen.Findings(cmd.Context(), c.Server, typegen.Options{Stderr: cmd.ErrOrStderr()})
@@ -540,7 +535,7 @@ func newInit() *cobra.Command {
 	var language, name string
 	cmd := &cobra.Command{
 		Use: "init [DIR]", Short: "Create an app: an MCP server and the view it serves",
-		Long:    "Create an app in DIR, or the working directory: an MCP server in Go, Python or TypeScript, and a\nview it serves as an MCP App and as a page. The app is named after its server.json or package,\nor after DIR.\n\nIn an empty or absent DIR, holon init writes a new project.\n\nholon init installs the dependencies and generates the clients. For Python and TypeScript apps, if an\nexisting holon.yaml declares an apps list, holon init adds the app there. Go apps include a Dockerfile\nand ship as image: entries in holon.yaml.",
+		Long:    "Create an app in DIR, or the working directory: an MCP server in Go, Python or TypeScript, and a\nview it serves as an MCP App and as a page. The app is named after DIR.\n\nIn an empty or absent DIR, holon init writes a new project.\n\nholon init installs the dependencies and generates the clients. If an existing holon.yaml declares an\napps list, holon init adds the app there.",
 		Example: "  # A Go app in ./orders\n  holon init orders --lang go\n\n  # A Python app in ./orders\n  holon init orders --lang py\n\n  # A TypeScript app in the working directory, with its MCP server name\n  holon init --lang ts --name io.github.acme/orders\n\n  # Add an app to the Python project in the working directory\n  holon init",
 		Args:    cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -557,9 +552,9 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 	if err != nil {
 		return err
 	}
-	app, err := scaffold.AppName(dir)
-	if err != nil {
-		return err
+	app := scaffold.AppName(dir)
+	if !protocol.ValidAppName(app) {
+		return fmt.Errorf("%s cannot name an app: name the directory with a lowercase DNS label, such as orders", filepath.Base(dir))
 	}
 	languages, existing, err := scaffold.Detect(dir)
 	if err != nil {
@@ -621,7 +616,7 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 		manifestPath, appPath = file, filepath.ToSlash(relative)
 	}
 	var manifestData []byte
-	if language != typegen.TargetGo && manifestPath != "" {
+	if manifestPath != "" {
 		manifestData, err = addApp(manifestPath, app, appPath)
 	}
 	var created, changed, notes []string
@@ -646,7 +641,7 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 		var commands [][]string
 		switch language {
 		case typegen.TargetGo:
-			commands = append(commands, []string{"go", "get", typegen.GoRuntimeModule + "@latest"})
+			commands = append(commands, []string{"go", "get", typegen.GoRuntimeModule + "@latest"}, []string{"go", "mod", "tidy"})
 		case typegen.TargetPy:
 			dependencies, dev := project.PythonRequirements()
 			commands = append(commands, append([]string{"uv", "add", "--frozen"}, dependencies...),
@@ -657,9 +652,6 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 		}
 		options := typegen.Options{Stdout: io.Discard, Stderr: stderr}
 		err := typegen.Install(cmd.Context(), dir, options)
-		if err == nil && language == typegen.TargetGo {
-			err = commandenv.RunEach(cmd.Context(), dir, app, [][]string{{"go", "mod", "tidy"}}, nil, stderr)
-		}
 		var c typegen.Consumer
 		if err == nil {
 			c, err = consumer(app, dir, nil, nil, true, true, false)
@@ -677,29 +669,6 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 	}
 	out := cmd.OutOrStdout()
 	fmt.Fprintln(out, "Next:")
-	if language == typegen.TargetGo {
-		manifestName := "holon.yaml"
-		if manifestPath != "" {
-			manifestName = filepath.Base(manifestPath)
-		}
-		if appPath == "." {
-			if dirArg != "." {
-				fmt.Fprintf(out, "  cd %s\n", dirArg)
-			}
-			fmt.Fprintf(out, "  docker build -t <registry>/%s .\n", app)
-			fmt.Fprintf(out, "  docker push <registry>/%s\n", app)
-			fmt.Fprintf(out, "  # Add the pushed image digest to %s:\n", manifestName)
-			fmt.Fprintf(out, "  #   apps:\n  #     - name: %s\n  #       image: <registry>/%s@sha256:<digest>\n", app, app)
-			fmt.Fprintln(out, "  holon dev")
-		} else {
-			fmt.Fprintf(out, "  docker build -t <registry>/%s %s\n", app, appPath)
-			fmt.Fprintf(out, "  docker push <registry>/%s\n", app)
-			fmt.Fprintf(out, "  # Add the pushed image digest to %s:\n", scaffold.Relative(manifestPath))
-			fmt.Fprintf(out, "  #   - name: %s\n  #     image: <registry>/%s@sha256:<digest>\n", app, app)
-			fmt.Fprintf(out, "  holon dev %s\n", app)
-		}
-		return nil
-	}
 	if appPath == "." {
 		if dirArg != "." {
 			fmt.Fprintf(out, "  cd %s\n", dirArg)

@@ -1257,3 +1257,107 @@ func TestOptionalManifestDeployAndDev(t *testing.T) {
 		}
 	})
 }
+
+func TestDeployGoSourceApp(t *testing.T) {
+	t.Parallel()
+	root := filepath.Join(t.TempDir(), "orders")
+	goMod := strings.Replace(testfiles.Read(t, "../..", "go.mod"), "module github.com/holon-sh/cli\n", "module example.com/orders\n", 1)
+	goSum := testfiles.Read(t, "../..", "go.sum")
+	testfiles.Write(t, root, map[string]string{
+		"go.mod":       goMod,
+		"go.sum":       goSum,
+		"package.json": `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-ui":"^0.0.1"}}`,
+		"server.go": `package main
+
+import (
+	"context"
+	"log"
+
+	holon "github.com/holon-sh/sdk-go"
+)
+
+var app = holon.MustNewApp(holon.AppConfig{
+	Name:        "io.github.acme/orders",
+	Version:     "0.1.0",
+	Description: "The orders app",
+	PageDir:     "dist",
+})
+
+type person struct {
+	Name string ` + "`json:\"name\" jsonschema:\"Who to greet.\"`" + `
+}
+
+type greeting struct {
+	Result string ` + "`json:\"result\"`" + `
+}
+
+func greet(_ context.Context, who person) (greeting, error) {
+	return greeting{"Hello, " + who.Name + "!"}, nil
+}
+
+var Greet = app.Fn.Read("Greet someone by name.", greet, holon.WithPage())
+
+func main() {
+	log.Fatal(app.Serve(context.Background()))
+}
+`,
+	})
+	h := newRunHarness(t)
+	h.grantHost = "admin." + h.baseHost
+	builds := serveBuilds(t, h)
+	var deployed []protocol.App
+	h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
+		if toolName(r) == protocol.ToolUpdateSession {
+			var input protocol.UpdateSessionRequest
+			ok(t, json.NewDecoder(r.Body).Decode(&input))
+			deployed = input.Desired.Apps
+		} else if len(deployed) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		writeJSON(w, protocol.SessionResponse{
+			Name: protocol.ProductionName, UID: "production-uid", Apps: deployed, Generation: 1, Revision: "1",
+			Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}},
+		})
+	}, protocol.ToolGetSession, protocol.ToolUpdateSession)
+	h.start(t)
+
+	ok(t, executeCommand(t.Context(), []string{"deploy", "orders=" + root}, nil, nil, h.run))
+	if len(deployed) != 1 || deployed[0].Name != "orders" {
+		t.Fatalf("deployed = %+v, want [orders]", deployed)
+	}
+	builds.mu.Lock()
+	i := slices.IndexFunc(builds.calls, func(c buildCall) bool { return c.app == "orders" && c.build.Freeze != nil })
+	if i < 0 {
+		builds.mu.Unlock()
+		t.Fatalf("no freeze build call recorded: %+v", builds.calls)
+	}
+	freeze := builds.calls[i]
+	builds.mu.Unlock()
+
+	wantPlan := runtimecontract.Plan{
+		Install: runtimecontract.Install{Commands: [][]string{{"go", "mod", "download"}, {"npm", "install"}}},
+		Prepare: [][]string{
+			{"npm", "run", "build"},
+			{"rm", "-rf", "node_modules"},
+			{"go", "build", "-buildvcs=false", "-trimpath", "-ldflags=-s -w", "-o", ".holon/server", "."},
+		},
+	}
+	if !reflect.DeepEqual(freeze.plan, wantPlan) {
+		t.Fatalf("freeze plan = %+v, want %+v", freeze.plan, wantPlan)
+	}
+	wantBuild := runtimecontract.Build{
+		Freeze: &runtimecontract.Freeze{Dependencies: []string{".holon/server"}},
+		Run:    []string{"go", "vet", "./..."},
+	}
+	if !reflect.DeepEqual(freeze.build, wantBuild) {
+		t.Fatalf("freeze build = %+v, want %+v", freeze.build, wantBuild)
+	}
+	if !hasClient(freeze.files, "generated/holon-ui", "greet") {
+		t.Fatalf("freeze overlay missing generated/holon-ui client for greet")
+	}
+	_, _, config := assembledImage(t, h.registry, deployed[0].Image)
+	if !slices.Equal(config.Config.Entrypoint, []string{".holon/server"}) || config.Config.Cmd != nil {
+		t.Fatalf("entrypoint = %v, cmd = %v; want [.holon/server], nil", config.Config.Entrypoint, config.Config.Cmd)
+	}
+}
