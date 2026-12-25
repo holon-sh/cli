@@ -84,26 +84,27 @@ func newCall(signIn typegen.SignIn) *cobra.Command {
 				return err
 			}
 			defer session.Close()
-			var found bool
+			var listed bool
 			var names []string
 			for tool, err := range session.Tools(cmd.Context(), nil) {
 				if err != nil {
 					return err
 				}
 				if tool.Name == args[1] {
-					found = true
+					listed = true
 					break
 				}
 				names = append(names, tool.Name)
-			}
-			if !found {
-				return fmt.Errorf("%s has no tool %q; it has %s", args[0], args[1], cmp.Or(strings.Join(names, ", "), "none"))
 			}
 			arguments, err := callArguments(args[2:], raw)
 			if err != nil {
 				return err
 			}
+			// A server may list only the tools open to everyone, and ask for a sign-in once another one is called.
 			result, err := session.CallTool(cmd.Context(), &mcp.CallToolParams{Name: args[1], Arguments: arguments})
+			if _, answered := errors.AsType[*jsonrpc.Error](err); answered && !listed {
+				return fmt.Errorf("%w; %s lists %s", err, args[0], cmp.Or(strings.Join(names, ", "), "no tools"))
+			}
 			if err != nil {
 				return err
 			}
