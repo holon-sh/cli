@@ -190,46 +190,24 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 	if err := p.discover(names); err != nil {
 		return nil, err
 	}
-	p.implicitApps = len(args) == 0
-	if len(args) == 0 {
-		if p.defaultApp != "" {
-			if _, err := p.appLookup().app(p.defaultApp); err != nil {
-				return nil, err
-			}
-			return []string{p.defaultApp}, nil
-		}
-		return nil, nil
+	if p.implicitApps = len(args) == 0; p.implicitApps && p.defaultApp != "" {
+		names = []string{p.defaultApp}
 	}
-	p.defaultApp = ""
-	lookup := p.appLookup()
 	for _, name := range names {
-		if _, err := lookup.app(name); err != nil {
+		if _, err := p.app(name); err != nil {
 			return nil, err
 		}
 	}
 	return names, nil
 }
 
-type manifestAppLookup struct {
-	apps map[string]manifestApp
-}
-
-func (p manifestSpec) appLookup() manifestAppLookup {
-	lookup := make(map[string]manifestApp, len(p.Apps)+len(p.sources)+len(p.discovered))
-	for _, app := range slices.Concat(p.Apps, p.sources, p.discovered) {
-		if _, exists := lookup[app.Name]; !exists {
-			lookup[app.Name] = app
-		}
-	}
-	return manifestAppLookup{apps: lookup}
-}
-
-func (lookup manifestAppLookup) app(name string) (manifestApp, error) {
+func (p manifestSpec) app(name string) (manifestApp, error) {
 	if !protocol.ValidAppName(name) {
 		return manifestApp{}, fmt.Errorf("invalid app name %q", name)
 	}
-	if app, ok := lookup.apps[name]; ok {
-		return app, nil
+	apps := slices.Concat(p.Apps, p.sources, p.discovered)
+	if i := slices.IndexFunc(apps, func(app manifestApp) bool { return app.Name == name }); i >= 0 {
+		return apps[i], nil
 	}
 	return manifestApp{}, fmt.Errorf("unknown app %q", name)
 }
@@ -238,7 +216,6 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 	if _, err := options.manager.bearerToken(ctx, ""); err != nil {
 		return manifestSpec{}, err
 	}
-	lookup := manifest.appLookup()
 	if len(apps) == 0 {
 		for _, app := range slices.Concat(manifest.Apps, manifest.discovered, manifest.sources) {
 			apps = append(apps, app.Name)
@@ -252,7 +229,7 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 		if done[name] {
 			continue
 		}
-		app, err := lookup.app(name)
+		app, err := manifest.app(name)
 		if err != nil {
 			if i >= roots || slices.Contains(apps[roots:], name) {
 				done[name] = true
@@ -393,14 +370,10 @@ func externalApps(apps []manifestApp, deployed []protocol.App, production bool) 
 }
 
 func installedApps(apps []manifestApp) (names []string) {
-	seen := make(map[string]bool, len(apps))
-	for _, app := range apps {
-		seen[app.Name] = true
-	}
 	for _, app := range apps {
 		for _, name := range app.resolved.Requires {
-			if !seen[name] {
-				names, seen[name] = append(names, name), true
+			if !slices.Contains(names, name) && !slices.ContainsFunc(apps, func(a manifestApp) bool { return a.Name == name }) {
+				names = append(names, name)
 			}
 		}
 	}
@@ -415,12 +388,8 @@ func declarations(apps []manifestApp) []protocol.App {
 	return out
 }
 
-func readRegularFile(p, label string, limit int64) ([]byte, error) {
-	return clientutil.ReadRegularFile(p, label, limit)
-}
-
 func readServerDescriptor(p string) (*mcpregistry.Descriptor, error) {
-	data, err := readRegularFile(p, "server descriptor", mcpregistry.MaxDescriptorBytes)
+	data, err := clientutil.ReadRegularFile(p, "server descriptor", mcpregistry.MaxDescriptorBytes)
 	if err != nil {
 		return nil, err
 	}

@@ -109,7 +109,7 @@ func resolveManifestFileIn(arg, workDir string) (manifestSpec, error) {
 	if err != nil {
 		return manifestSpec{}, fmt.Errorf("resolve config file: %w", err)
 	}
-	data, err := readRegularFile(absolute, "manifest", 0)
+	data, err := clientutil.ReadRegularFile(absolute, "manifest", 0)
 	if err != nil {
 		return manifestSpec{}, fmt.Errorf("read manifest %s: %w", absolute, err)
 	}
