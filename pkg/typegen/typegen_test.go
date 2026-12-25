@@ -621,10 +621,10 @@ func TestPrepareRejectsWhatItCannotResolve(t *testing.T) {
 	source := func(name string) Source { return Source{Server: Path{Dir: filepath.Join(root, name)}} }
 	orders := source("orders")
 	for _, tc := range []struct {
-		name, target, own, want string
-		server                  Path
-		unread                  bool
-		sources                 []Source
+		name, target, want string
+		server             Path
+		unread             bool
+		sources            []Source
 	}{
 		{name: "unnamed server", sources: []Source{source("nameless")}},
 		{name: "go without server.json", sources: []Source{source("go")}},
@@ -634,63 +634,11 @@ func TestPrepareRejectsWhatItCannotResolve(t *testing.T) {
 		{name: "own server outside the consumer", server: orders.Server.(Path)},
 		{name: "two aliases in one Go package", target: TargetGo, unread: true, sources: []Source{eventSource("my-orders"), eventSource("myorders")}},
 		{name: "a dependency under the own server's name", target: TargetTS, unread: true, sources: []Source{eventSource("app")}},
-		{name: "a Python client named act_as", target: TargetPy, sources: []Source{eventSource("act-as")}, want: "write ALIAS="},
-		{name: "a Python client named as_app", target: TargetPy, sources: []Source{eventSource("as-app")}, want: "write ALIAS="},
-		{name: "a Python client named using", target: TargetPy, sources: []Source{eventSource("using")}, want: "write ALIAS="},
-		{name: "an own Python client named using", target: TargetPy, own: "using", unread: true, want: "write ALIAS="},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := Consumer{Name: "app", Alias: tc.own, Dir: app, Targets: []string{cmp.Or(tc.target, TargetTS)}, Server: tc.server, ServerUnread: tc.unread, Sources: tc.sources}
+			c := Consumer{Name: "app", Dir: app, Targets: []string{cmp.Or(tc.target, TargetTS)}, Server: tc.server, ServerUnread: tc.unread, Sources: tc.sources}
 			if _, err := Prepare(t.Context(), []Consumer{c}, Options{Run: fakeRun(results)}); err == nil || (tc.want != "" && !strings.Contains(err.Error(), tc.want)) {
 				t.Fatalf("Prepare = %v, want %q", err, tc.want)
-			}
-		})
-	}
-}
-
-func TestGenerateNamesToolsWithoutAShortForm(t *testing.T) {
-	tools := make([]Tool, 0, 5)
-	for _, name := range []string{"tasks", "valueOf", "get-order", "get_order", "list"} {
-		tools = append(tools, Tool{Name: name, Input: json.RawMessage(`{"type":"object"}`)})
-	}
-	todo := must(NewDocument(&Metadata{Identity: Identity{Name: "example.com/todo", Version: "1"}, Schema: &Contract{Tools: tools}}))(t)
-	for target, want := range map[string][]string{
-		TargetTS: {
-			`my-todo: the tool "tasks" has no short form, because apps["my-todo"].tasks is MCP's namespace. Call it with apps["my-todo"].tools.call.`,
-			`my-todo: the tool "valueOf" has no short form, because JavaScript uses apps["my-todo"].valueOf itself. Call it with apps["my-todo"].tools.call.`,
-			`todo: the tool "tasks" has no short form, because apps.todo.tasks is MCP's namespace. Prepare it with apps.todo.tools.prepare.`,
-			`todo: the tool "valueOf" has no short form, because JavaScript uses apps.todo.valueOf itself. Prepare it with apps.todo.tools.prepare.`,
-		},
-		TargetUI: {
-			`my-todo: the tool "tasks" has no short form, because apps["my-todo"].tasks is MCP's namespace. Call it with apps["my-todo"].tools.call.`,
-			`my-todo: the tool "valueOf" has no short form, because JavaScript uses apps["my-todo"].valueOf itself. Call it with apps["my-todo"].tools.call.`,
-			`todo: the tool "tasks" has no short form, because app.tasks is MCP's namespace. Call it with app.tools.call.`,
-			`todo: the tool "valueOf" has no short form, because JavaScript uses app.valueOf itself. Call it with app.tools.call.`,
-		},
-		TargetPy: {
-			`my-todo: the tool "get-order" has no short form, because another tool or the client itself has its method's name. Call it with apps.my_todo.tools.call.`,
-			`my-todo: the tool "get_order" has no short form, because another tool or the client itself has its method's name. Call it with apps.my_todo.tools.call.`,
-			`my-todo: the tool "tasks" has no short form, because apps.my_todo.tasks is MCP's namespace. Call it with apps.my_todo.tools.call.`,
-			`todo: the tool "get-order" has no short form, because another tool or the client itself has its method's name. Prepare it with ToolCall(app="todo", name="get-order", arguments={}).`,
-			`todo: the tool "get_order" has no short form, because another tool or the client itself has its method's name. Prepare it with ToolCall(app="todo", name="get_order", arguments={}).`,
-			`todo: the tool "tasks" has no short form, because apps.todo.tasks is MCP's namespace. Prepare it with ToolCall(app="todo", name="tasks", arguments={}).`,
-		},
-		TargetGo: {
-			`my-todo: the tool "get-order" has no short form, because another tool or the client itself has its method's name. Call it with CallTool on its session.`,
-			`my-todo: the tool "get_order" has no short form, because another tool or the client itself has its method's name. Call it with CallTool on its session.`,
-		},
-	} {
-		t.Run(target, func(t *testing.T) {
-			dir := t.TempDir()
-			testfiles.Write(t, dir, map[string]string{"package.json": "{}", ".venv/bin/python": ""})
-			writeProvider(t, dir, "todo")
-			for _, pkg := range NodePackages {
-				runtimePackage(t, dir, pkg)
-			}
-			var stderr bytes.Buffer
-			ok(t, Generate(t.Context(), []Consumer{{Name: "todo", Dir: dir, Server: Path{Dir: dir}, Targets: []string{target}, Sources: []Source{{Alias: "my-todo", Server: todo}}}}, Options{Stderr: &stderr, Run: fakeRun(map[string]any{"example.com/todo": listing(tools...)})}))
-			if _, notes, _ := strings.Cut(stderr.String(), "my-todo: "); "my-todo: "+notes != strings.Join(want, "\n")+"\n" {
-				t.Fatalf("notes = %s", &stderr)
 			}
 		})
 	}

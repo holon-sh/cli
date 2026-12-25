@@ -47,31 +47,9 @@ var (
 		slots[TargetTS].directory + "/**/" + typeScriptDeclarations,
 		slots[TargetUI].directory + "/**/" + typeScriptDeclarations,
 	}
-	pythonKeywords = []string{"and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield"}
-	pythonClass    = regexp.MustCompile(`(?m)^class (\w+):\n    def __init__\(self, caller: Caller\)`)
-	pythonMembers  = []string{"act-as", "as-app", "using"}
-	namespaces     = []string{"tools", "tasks", "resources", "events"}
-	scriptMembers  = []string{"then", "toJSON", "toString", "valueOf", "toLocaleString"}
-	methodCalls    = map[string]struct{ file, call string }{
-		TargetPy: {pythonModule, "self._caller.call_tool("},
-		TargetGo: {"client.go", "c.Caller, "},
-	}
+	pythonTaken = []string{"act_as", "as_app", "using", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield"}
+	pythonClass = regexp.MustCompile(`(?m)^class (\w+):\n    def __init__\(self, caller: Caller\)`)
 )
-
-func clientName(alias string, targets ...string) bool {
-	return appName.MatchString(alias) && !(slices.Contains(targets, TargetPy) && slices.Contains(pythonMembers, alias))
-}
-
-func clientPackage(target, alias string) string {
-	if target == TargetGo {
-		return strings.ReplaceAll(alias, "-", "")
-	}
-	pkg := strings.ReplaceAll(alias, "-", "_")
-	if slices.Contains(pythonKeywords, pkg) {
-		pkg += "_"
-	}
-	return pkg
-}
 
 func findUp(dir string, rels ...string) string {
 	for ; ; dir = filepath.Dir(dir) {
@@ -226,7 +204,7 @@ func (s slotFiles) add(directory, name, list string, tools []Tool) error {
 		}
 	}
 	if s.target == TargetPy {
-		request.Reserved = namespaces
+		request.Reserved = []string{"tools", "tasks", "resources", "events"}
 	}
 	generated, err := flong.Generate(request)
 	if err != nil {
@@ -285,6 +263,7 @@ func parseTemplate(text string, literal func(any) string) *template.Template {
 func toolAnnotations(contract *Contract) map[string]json.RawMessage {
 	annotations := map[string]json.RawMessage{}
 	for _, tool := range contract.Tools {
+		annotations[tool.Name] = json.RawMessage("{}")
 		if trimmed := bytes.TrimSpace(tool.Annotations); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 			annotations[tool.Name] = trimmed
 		}
@@ -312,7 +291,7 @@ func (c *preparedConsumer) clients(target string, metadata *Metadata, documents 
 	case target == TargetUI && metadata.Schema != nil:
 		own = cmp.Or(c.Alias, ServerKey(metadata.Identity.Name), "app")
 	case served && (target == TargetTS || target == TargetPy):
-		if own = cmp.Or(c.Alias, c.Name); !clientName(own, target) {
+		if own = cmp.Or(c.Alias, c.Name); !appName.MatchString(own) {
 			return nil, fmt.Errorf("cannot derive a client name for the own server from %q; write ALIAS=<own server>", own)
 		}
 	}
@@ -326,66 +305,23 @@ func (c *preparedConsumer) clients(target string, metadata *Metadata, documents 
 	if own != "" {
 		apps[own] = cmp.Or(metadata.Schema, &Contract{})
 	}
-	var files map[string][]byte
-	var err error
 	switch target {
 	case TargetGo:
 		slot := slotFiles{TargetGo, map[string][]byte{}, map[string]string{}}
 		for _, alias := range slices.Sorted(maps.Keys(apps)) {
-			if err := slot.add(clientPackage(target, alias), alias, "the tools of alias "+alias, apps[alias].Tools); err != nil {
+			if err := slot.add(strings.ReplaceAll(alias, "-", ""), alias, "the tools of alias "+alias, apps[alias].Tools); err != nil {
 				return nil, err
 			}
 		}
-		files = slot.files
+		return slot.files, nil
 	case TargetPy:
-		files, err = pythonSlot(metadata.Identity, own, c.ServerUnread, apps)
-	default:
-		files, err = typeScriptSlot(target, metadata.Identity, c.Name, own, apps)
-		if err == nil && target == TargetUI && c.server != nil && c.server.declared != nil {
-			slotFiles{target: target, files: files}.write(typeScriptServer, typeScriptDeclared, c.server.declared)
-		}
+		return pythonSlot(metadata.Identity, own, c.ServerUnread, apps)
 	}
-	for alias, contract := range apps {
-		c.notes = append(c.notes, withoutShortForm(target, alias, alias == own, contract.Tools, files)...)
+	files, err := typeScriptSlot(target, metadata.Identity, c.Name, own, apps)
+	if err == nil && target == TargetUI && c.server != nil && c.server.declared != nil {
+		slotFiles{target: target, files: files}.write(typeScriptServer, typeScriptDeclared, c.server.declared)
 	}
 	return files, err
-}
-
-func withoutShortForm(target, alias string, own bool, tools []Tool, files map[string][]byte) (notes []string) {
-	pkg, app := clientPackage(target, alias), "apps."+alias
-	switch {
-	case target == TargetPy:
-		app = "apps." + pkg
-	case target == TargetUI && own:
-		app = "app"
-	case target != TargetGo && strings.Contains(alias, "-"):
-		app = fmt.Sprintf("apps[%q]", alias)
-	}
-	written, methods := methodCalls[target]
-	for _, tool := range tools {
-		var why string
-		switch {
-		case target != TargetGo && slices.Contains(namespaces, tool.Name):
-			why = fmt.Sprintf("%s.%s is MCP's namespace", app, tool.Name)
-		case !methods && slices.Contains(scriptMembers, tool.Name):
-			why = fmt.Sprintf("JavaScript uses %s.%s itself", app, tool.Name)
-		case methods && !bytes.Contains(files[pkg+"/"+written.file], []byte(written.call+encoded(tool.Name)+",")):
-			why = "another tool or the client itself has its method's name"
-		default:
-			continue
-		}
-		how := fmt.Sprintf("Call it with %s.tools.call.", app)
-		switch {
-		case target == TargetGo:
-			how = "Call it with CallTool on its session."
-		case own && target == TargetPy:
-			how = fmt.Sprintf("Prepare it with ToolCall(app=%q, name=%q, arguments={}).", alias, tool.Name)
-		case own && target == TargetTS:
-			how = fmt.Sprintf("Prepare it with %s.tools.prepare.", app)
-		}
-		notes = append(notes, fmt.Sprintf("%s: the tool %q has no short form, because %s. %s", alias, tool.Name, why, how))
-	}
-	return notes
 }
 
 const pythonEmpty = `from holon.client import Unread
@@ -398,31 +334,25 @@ type pythonEntry struct {
 	Annotations           map[string]json.RawMessage
 }
 
-func (e pythonEntry) Client() string {
-	return "_" + strings.ToUpper(e.Package[:1]) + e.Package[1:] + "Client"
-}
-
 var pythonIndex = parseTemplate(`from collections.abc import Mapping as _Mapping
 from typing import TypeAlias as _TypeAlias
 
 from holon.client import App as _App, Apps as _Base, Binding as _Binding, Link as _Link, Own as _Own, Unread as _Unread
 
 {{range .Packages}}from . import {{.}} as _{{.}}
-{{end}}{{range .Apps}}
+{{end}}
 
-class {{.Client}}(_App, _{{.Package}}.{{.Class}}):
-    pass
-{{end}}{{with .Own}}{{if .Class}}
-
-class {{.Client}}(_Own, _{{.Package}}.{{.Class}}):
-    pass
-{{end}}{{end}}
+class Apps:
+{{range .Apps}}    class {{.Package}}(_App, _{{.Package}}.{{.Class}}): ...
+{{end}}{{with .Own}}{{if .Class}}    class {{.Package}}(_Own, _{{.Package}}.{{.Class}}): ...
+{{end}}{{end}}{{if not .Packages}}    pass
+{{end}}
 
 class _Apps(_Base):
     def __init__(self, link: _Link) -> None:
         super().__init__(link)
-{{range .Apps}}        self.{{.Package}} = {{.Client}}(link, {{literal .Alias}}, _{{.Package}}.{{.Class}}, {{literal .Annotations}})
-{{end}}{{with .Own}}{{if .Class}}        self.{{.Package}} = {{.Client}}({{literal .Alias}}, _{{.Package}}.{{.Class}})
+{{range .Apps}}        self.{{.Package}} = Apps.{{.Package}}(link, {{literal .Alias}}, _{{.Package}}.{{.Class}}, {{literal .Annotations}})
+{{end}}{{with .Own}}{{if .Class}}        self.{{.Package}} = Apps.{{.Package}}({{literal .Alias}}, _{{.Package}}.{{.Class}})
 {{else if .Alias}}        self.{{.Package}} = _Unread()
 {{end}}{{end}}
 
@@ -440,12 +370,7 @@ apps = _HolonApps(_LINK)
 
 def create_apps(bindings: _Mapping[str, _Binding]) -> _Apps:
     return _Apps(_Link(_LINK.identity, bindings))
-
-
-class Apps:
-{{range .Apps}}    {{.Package}}: _TypeAlias = {{.Client}}
-{{else}}    pass
-{{end}}{{range $types := .Types}}
+{{range $types := .Types}}
 
 class {{$types}}:
 {{range $.Apps}}    {{.Package}}: _TypeAlias = _{{.Package}}.{{$types}}
@@ -461,7 +386,11 @@ func pythonSlot(identity Identity, own string, unread bool, contracts map[string
 		Packages, Types []string
 	}{Identity: identity, Types: []string{"Inputs", "Outputs", "InputTypes", "OutputTypes"}}
 	for _, alias := range slices.Sorted(maps.Keys(contracts)) {
-		entry, contract := pythonEntry{Package: clientPackage(TargetPy, alias), Alias: alias}, contracts[alias]
+		pkg := strings.ReplaceAll(alias, "-", "_")
+		if slices.Contains(pythonTaken, pkg) {
+			pkg += "_"
+		}
+		entry, contract := pythonEntry{Package: pkg, Alias: alias}, contracts[alias]
 		if alias == own && unread {
 			index.Own = entry
 			continue
@@ -474,11 +403,7 @@ func pythonSlot(identity Identity, own string, unread bool, contracts map[string
 			index.Own = entry
 			continue
 		}
-		entry.Annotations = map[string]json.RawMessage{}
-		for _, tool := range contract.Tools {
-			entry.Annotations[tool.Name] = json.RawMessage("{}")
-		}
-		maps.Copy(entry.Annotations, toolAnnotations(contract))
+		entry.Annotations = toolAnnotations(contract)
 		index.Apps = append(index.Apps, entry)
 	}
 	index.Packages = slices.Sorted(maps.Keys(slot.lists))

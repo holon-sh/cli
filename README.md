@@ -77,7 +77,7 @@ await apps.huggingface.hub_repo_details()
 # error: Missing named argument "repo_ids" for "hub_repo_details" of "Huggingface"  [call-arg]
 
 await apps.huggingface.hub_search(query="llama")
-# error: "_HuggingfaceClient" has no attribute "hub_search"  [attr-defined]
+# error: "huggingface" has no attribute "hub_search"  [attr-defined]
 ```
 
 </details>
@@ -138,7 +138,7 @@ await apps.bar.greet(name=1)
 # error: Argument "name" to "greet" of "Bar" has incompatible type "int"; expected "str"  [arg-type]
 
 await apps.bar.hello(name="world")
-# error: "_BarClient" has no attribute "hello"  [attr-defined]
+# error: "bar" has no attribute "hello"  [attr-defined]
 
 greeting["text"]
 # error: TypedDict "GreetOutput" has no key "text"  [typeddict-item]
