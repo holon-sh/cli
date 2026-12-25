@@ -28,12 +28,8 @@ func TestFetch(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if test.status == 302 && r.URL.Path != "/ok" {
-					w.Header().Set("Location", "https://user:pass@registry.example/ok")
-					w.WriteHeader(302)
-					return
-				}
 				if r.URL.Path != "/ok" {
+					w.Header().Set("Location", "https://user:pass@registry.example/ok")
 					w.WriteHeader(test.status)
 				}
 				_, _ = w.Write([]byte(test.body))
