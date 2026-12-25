@@ -269,17 +269,19 @@ func acceptNewFields(tool json.RawMessage) json.RawMessage {
 
 func structuredOutput(tool json.RawMessage) json.RawMessage {
 	value, _ := jsonschema.UnmarshalJSON(bytes.NewReader(tool))
-	eachSchema(value.(map[string]any)["outputSchema"], func(v map[string]any) {
+	output := value.(map[string]any)["outputSchema"]
+	alone := encoded(map[string]any{"name": "tool", "inputSchema": map[string]any{"type": "object"}, "outputSchema": output})
+	generated, _ := flong.Generate(flong.GenerateRequest{Target: flong.TargetTypeScript, Name: "tool", Tools: []json.RawMessage{json.RawMessage(alone)}})
+	if !strings.Contains(generated["index.d.mts"], "\n  tool: ContentResult & {") {
+		return tool
+	}
+	eachSchema(output, func(v map[string]any) {
 		properties, _ := v["properties"].(map[string]any)
 		for _, property := range properties {
-			text, _ := property.(map[string]any)
-			for _, k := range []string{"$ref", "type"} {
-				if len(properties) == 1 && (k == "$ref" && text[k] != nil || text[k] == "string") {
-					same := map[string]any{k: text[k]}
-					all, _ := text["allOf"].([]any)
-					text["allOf"] = append(all, map[string]any{"anyOf": []any{same, same}})
-					delete(text, k)
-				}
+			if text, _ := property.(map[string]any); text != nil {
+				all, _ := text["allOf"].([]any)
+				same := map[string]any{"type": "string"}
+				text["allOf"] = append(all, map[string]any{"anyOf": []any{same, same}})
 			}
 		}
 	})

@@ -382,13 +382,14 @@ func TestPythonClientAnnotations(t *testing.T) {
 	var calledDelete bool
 	schema := json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}`)
 	item := json.RawMessage(`{"type":"object","properties":{"id":{"$ref":"#/properties/id/$defs/ID","$defs":{"ID":{"type":"string"}}}},"required":["id"]}`)
+	deleted := json.RawMessage(`{"type":"object","properties":{"id":{"$ref":"#/$defs/ID","type":"integer"}},"required":["id"],"$defs":{"ID":{"type":["integer","string"]}}}`)
 	server := mcp.NewServer(&mcp.Implementation{Name: "example.com/items", Version: "1.0.0"}, nil)
 	server.AddTool(&mcp.Tool{Name: "get_item", InputSchema: schema, OutputSchema: item, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return &mcp.CallToolResult{StructuredContent: map[string]string{"id": "1"}}, nil
 	})
-	server.AddTool(&mcp.Tool{Name: "delete_item", InputSchema: schema, OutputSchema: schema, Annotations: &mcp.ToolAnnotations{DestructiveHint: new(true), Title: "Delete \"item\" & <log>\n🔥"}}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	server.AddTool(&mcp.Tool{Name: "delete_item", InputSchema: schema, OutputSchema: deleted, Annotations: &mcp.ToolAnnotations{DestructiveHint: new(true), Title: "Delete \"item\" & <log>\n🔥"}}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		calledDelete = true
-		return &mcp.CallToolResult{StructuredContent: map[string]string{"id": "1"}}, nil
+		return &mcp.CallToolResult{StructuredContent: map[string]int{"id": 1}}, nil
 	})
 	served := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true}))
 	t.Cleanup(served.Close)
@@ -405,7 +406,7 @@ async def read_ok(id: str) -> str:
     return (await apps.orders.get_item(id=id))["id"]
 
 @app.fn.read
-async def read_bad(id: str) -> str:
+async def read_bad(id: str) -> int:
     """Try to delete an item."""
     return (await apps.orders.delete_item(id=id))["id"]
 
