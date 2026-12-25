@@ -115,11 +115,8 @@ func manifestApps(apps []manifest.App) []manifestApp {
 }
 
 func discoverManifestApps(dir string) ([]manifestApp, error) {
-	discovered, err := manifest.DiscoverApps(cmp.Or(dir, "."))
-	if err != nil {
-		return nil, err
-	}
-	return manifestApps(discovered), nil
+	apps, err := manifest.DiscoverApps(dir)
+	return manifestApps(apps), err
 }
 
 func (p *manifestSpec) discover(names []string) error {
