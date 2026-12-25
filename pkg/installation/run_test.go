@@ -262,15 +262,10 @@ func TestRunDeployLifecycle(t *testing.T) {
 	}
 	output.Reset()
 	diagnostics.Reset()
-	git := func(args ...string) string {
-		cmd := exec.Command("git", append([]string{"-C", checkout, "-c", "user.name=test", "-c", "user.email=test@example.com"}, args...)...)
-		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
-		return strings.TrimSpace(string(must(cmd.Output())(t)))
-	}
-	git("init")
-	git("add", ".")
-	git("commit", "-m", "deploy")
-	head := git("rev-parse", "HEAD")
+	git(t, checkout, "init")
+	git(t, checkout, "add", ".")
+	git(t, checkout, "commit", "-m", "deploy")
+	head := git(t, checkout, "rev-parse", "HEAD")
 	testfiles.Write(t, checkout, map[string]string{"notes.md": "outside the app"})
 	mu.Lock()
 	desired.Apps[1].Image = strings.Replace(initial[1].Image, "registry.example/holon/upload/prod", "old-registry.example/prod", 1)
@@ -331,6 +326,13 @@ func TestRunDeployLifecycle(t *testing.T) {
 			}
 		})
 	}
+}
+
+func git(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=test", "-c", "user.email=test@example.com"}, args...)...)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
+	return strings.TrimSpace(string(must(cmd.Output())(t)))
 }
 
 func TestStreamLogsResumesAfterOutages(t *testing.T) {
@@ -622,34 +624,12 @@ func TestDeploySharedSourceDirectory(t *testing.T) {
 		"server/server.js":    "export const mcp = 1",
 	})
 	h := newRunHarness(t)
-	h.grantHost = "admin." + h.baseHost
 	serveBuilds(t, h)
-	var deployed []protocol.App
-	h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
-		switch toolName(r) {
-		case protocol.ToolGetSession:
-			if len(deployed) == 0 {
-				http.NotFound(w, r)
-				return
-			}
-			writeJSON(w, protocol.SessionResponse{
-				Name: protocol.ProductionName, UID: "production-uid", Apps: deployed, Generation: 1, Revision: "1",
-				Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}},
-			})
-		case protocol.ToolUpdateSession:
-			var input protocol.UpdateSessionRequest
-			ok(t, json.NewDecoder(r.Body).Decode(&input))
-			deployed = input.Desired.Apps
-			writeJSON(w, protocol.SessionResponse{
-				Name: protocol.ProductionName, UID: "production-uid", Apps: deployed, Generation: 1, Revision: "1",
-				Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}},
-			})
-		}
-	}, protocol.ToolGetSession, protocol.ToolUpdateSession)
+	deployed := serveProduction(t, h)
 	h.start(t)
 	ok(t, executeCommand(t.Context(), []string{"deploy", "--file", filepath.Join(root, "holon.yaml")}, nil, nil, h.run))
 	images := map[string]string{}
-	for _, app := range deployed {
+	for _, app := range *deployed {
 		images[app.Name] = app.Image
 	}
 	for _, name := range []string{"blue", "green"} {
@@ -679,26 +659,11 @@ func TestDeployBindingsAndProvider(t *testing.T) {
 		})
 		testfiles.Write(t, root, files)
 		h := newRunHarness(t)
-		h.grantHost = "admin." + h.baseHost
 		builds := serveBuilds(t, h)
 		builds.contractByApp = map[string]*runtimecontract.Ran{"db": {Stdout: contract}}
-		deployed := slices.Clone(existing)
-		h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
-			if toolName(r) == protocol.ToolUpdateSession {
-				var input protocol.UpdateSessionRequest
-				ok(t, json.NewDecoder(r.Body).Decode(&input))
-				deployed = input.Desired.Apps
-			} else if len(deployed) == 0 {
-				http.NotFound(w, r)
-				return
-			}
-			writeJSON(w, protocol.SessionResponse{
-				Name: protocol.ProductionName, UID: "production-uid", Apps: deployed, Generation: 1, Revision: "1",
-				Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}},
-			})
-		}, protocol.ToolGetSession, protocol.ToolUpdateSession)
+		deployed := serveProduction(t, h, existing...)
 		h.start(t)
-		return h, builds, filepath.Join(root, "holon.yaml"), &deployed
+		return h, builds, filepath.Join(root, "holon.yaml"), deployed
 	}
 
 	t.Run("valid deploy propagates bindings, controller-only access, and hook typecheck", func(t *testing.T) {
@@ -828,28 +793,13 @@ func TestDeployShipsSignatures(t *testing.T) {
 		"apps/checkout/server.json":  `{"name":"example.com/checkout","version":"1.0.0","description":"Checkout","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"requires":{"orders":{}}}}}}`,
 	})
 	h := newRunHarness(t)
-	h.grantHost = "admin." + h.baseHost
 	builds := serveBuilds(t, h)
 	builds.contractByApp = map[string]*runtimecontract.Ran{
 		"orders":           {Stdout: servedContract},
 		"checkout":         {Stdout: checkoutContract},
 		"checkout-preview": {Stdout: checkoutContract},
 	}
-	var deployed []protocol.App
-	h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
-		if toolName(r) == protocol.ToolUpdateSession {
-			var input protocol.UpdateSessionRequest
-			ok(t, json.NewDecoder(r.Body).Decode(&input))
-			deployed = input.Desired.Apps
-		} else if len(deployed) == 0 {
-			http.NotFound(w, r)
-			return
-		}
-		writeJSON(w, protocol.SessionResponse{
-			Name: protocol.ProductionName, UID: "production-uid", Apps: deployed, Generation: 1, Revision: "1",
-			Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}},
-		})
-	}, protocol.ToolGetSession, protocol.ToolUpdateSession)
+	serveProduction(t, h)
 	h.start(t)
 	ok(t, executeCommand(t.Context(), []string{"deploy", "--file", filepath.Join(root, "holon.yaml")}, nil, nil, h.run))
 
@@ -870,390 +820,68 @@ func TestDeployShipsSignatures(t *testing.T) {
 	}
 }
 
-func TestOptionalManifestDeployAndDev(t *testing.T) {
-	setupDeployHarness := func(t *testing.T) (*runHarness, *[]protocol.App) {
-		t.Helper()
-		h := newRunHarness(t)
-		h.grantHost = "admin." + h.baseHost
-		var deployed []protocol.App
-		serveBuilds(t, h)
-		h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
-			if toolName(r) == protocol.ToolUpdateSession {
-				var input protocol.UpdateSessionRequest
-				ok(t, json.NewDecoder(r.Body).Decode(&input))
-				deployed = input.Desired.Apps
-			} else if len(deployed) == 0 {
-				http.NotFound(w, r)
-				return
-			}
-			writeJSON(w, protocol.SessionResponse{
-				Name: protocol.ProductionName, UID: "production-uid", Apps: deployed, Generation: 1, Revision: "1",
-				Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}},
-			})
-		}, protocol.ToolGetSession, protocol.ToolUpdateSession)
-		h.start(t)
-		return h, &deployed
-	}
-
-	setupDevHarness := func(t *testing.T) (*runHarness, *[]protocol.App) {
-		t.Helper()
-		h := newRunHarness(t)
-		h.grantHost = "dev." + h.baseHost
-		var devApps []protocol.App
-		h.control.on(func(w http.ResponseWriter, r *http.Request) {
-			if toolName(r) == protocol.ToolCreateSession {
-				var input struct {
-					Apps []protocol.App `json:"apps"`
-				}
-				ok(t, json.NewDecoder(r.Body).Decode(&input))
-				devApps = input.Apps
-			}
-			writeJSON(w, protocol.SessionResponse{
-				Name: "calm-fox-42", UID: "dev-uid", Apps: devApps, Generation: 1, Revision: "1",
-				Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}},
-			})
-		}, protocol.ToolCreateSession, protocol.ToolGetSession)
-		h.control.on(func(w http.ResponseWriter, _ *http.Request) {
-			writeJSON(w, json.RawMessage(servedContract))
-		}, protocol.ToolGetAppContract)
-		h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, _ *http.Request) {
-			writeJSON(w, protocol.ReloadAppResult{Output: "ok\n"})
-		})
-		h.start(t)
-		return h, &devApps
-	}
-
-	appNames := func(apps []protocol.App) []string {
-		names := make([]string, len(apps))
-		for i, a := range apps {
-			names[i] = a.Name
-		}
-		slices.Sort(names)
-		return names
-	}
-
-	t.Run("single app cloned under arbitrary folder uses descriptor tail", func(t *testing.T) {
-		deployH, deployed := setupDeployHarness(t)
-		devH, devApps := setupDevHarness(t)
-		parent := must(filepath.EvalSymlinks(t.TempDir()))(t)
-		checkout := filepath.Join(parent, "checkout-123")
-		testfiles.Write(t, checkout, map[string]string{
-			"server.json":    `{"name":"io.github.acme/orders","version":"1.0.0","description":"Orders"}`,
-			"server.py":      "from mcp.server import MCPServer\n",
-			"pyproject.toml": "[project]\nname = \"orders\"\nversion = \"1\"\n",
-			"uv.lock":        "version = 1\n",
-		})
-		t.Chdir(checkout)
-		ok(t, executeCommand(t.Context(), []string{"deploy"}, nil, nil, deployH.run))
-		if got := appNames(*deployed); !slices.Equal(got, []string{"orders"}) {
-			t.Fatalf("deploy apps = %v, want [orders]", got)
-		}
-		*deployed = nil
-		ok(t, executeCommand(t.Context(), []string{"deploy", "orders"}, nil, nil, deployH.run))
-		if got := appNames(*deployed); !slices.Equal(got, []string{"orders"}) {
-			t.Fatalf("named deploy apps = %v, want [orders]", got)
-		}
-		ok(t, executeCommand(t.Context(), []string{"dev", "--detach"}, nil, nil, devH.run))
-		if got := appNames(*devApps); !slices.Equal(got, []string{"orders"}) {
-			t.Fatalf("dev apps = %v, want [orders]", got)
-		}
-	})
-
+func TestDeployFindsApps(t *testing.T) {
+	const originOnly = "origin: " + testOrigin + "\n"
+	project := func(files ...map[string]string) []map[string]string { return files }
+	manifest := func(text string) map[string]string { return map[string]string{manifestFileName: text} }
+	alpha, beta := pythonApp("alpha", "alpha", `"requires":{"beta":{}}`), pythonApp("beta", "beta", "")
+	web, orders := pythonApp("web", "orders", `"requires":{"orders":{}}`), pythonApp("orders", "orders", "")
 	for _, tc := range []struct {
-		name       string
-		originOnly bool
+		name  string
+		files []map[string]string
+		repos []string
+		// deploys maps each deploy, its folder and then its arguments, to the apps it deploys.
+		deploys map[string]string
 	}{
-		{"multi app without holon.yaml", false},
-		{"multi app with origin-only holon.yaml", true},
+		{"an app is named by its descriptor", project(pythonApp("checkout-123", "orders", "")), nil, map[string]string{"checkout-123": "orders", "checkout-123 orders": "orders"}},
+		{"every folder with an app is deployed", project(alpha, beta), nil, map[string]string{".": "alpha beta", ". alpha": "alpha beta", ". alpha=./beta": "alpha"}},
+		{"holon.yaml need only name the installation", project(manifest(originOnly), alpha, beta), nil, map[string]string{".": "alpha beta", ". alpha": "alpha beta", ". beta=./beta": "beta", "beta": "beta"}},
+		{"an app in a checkout is named by its folder and brings the siblings it requires", project(web, orders), []string{"."}, map[string]string{"web": "orders web"}},
+		{"an app below a holon.yaml is named by its folder and brings the siblings it requires", project(manifest(originOnly), web, orders), nil, map[string]string{"web": "orders web"}},
+		{"holon.yaml that lists apps deploys no other", project(manifest("apps:\n  - name: web\n    path: web\n"), web, orders, pythonApp("web/orders", "nested-orders", "")), nil, map[string]string{".": "web", "web": "web"}},
+		{"a folder in an app is not an app", project(pythonApp("", "web", `"requires":{"orders":{}}`), orders), nil, map[string]string{".": "web"}},
+		{"a sibling in another checkout is not deployed", project(pythonApp("mine", "web", `"requires":{"orders":{}}`), orders), []string{"mine", "orders"}, map[string]string{"mine": "web"}},
+		{"a checkout with one app deploys the same from its folder", project(pythonApp("web", "billing", "")), []string{"."}, map[string]string{".": "web", "web": "web"}},
+		{"a source is deployed from anywhere", project(orders, map[string]string{"empty/README": ""}), nil, map[string]string{"empty orders=../orders": "orders"}},
+		{"a broken holon.yaml above the app is reported", project(manifest("origin: [invalid\n"), alpha, beta), nil, map[string]string{"alpha": ""}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			deployH, deployed := setupDeployHarness(t)
-			devH, devApps := setupDevHarness(t)
-			root := must(filepath.EvalSymlinks(t.TempDir()))(t)
-			files := map[string]string{
-				"alpha/server.json":    `{"name":"io.github.acme/alpha","version":"1.0.0","description":"Alpha","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"requires":{"beta":{}}}}}}`,
-				"alpha/server.py":      "from mcp.server import MCPServer\n",
-				"alpha/pyproject.toml": "[project]\nname = \"alpha\"\nversion = \"1\"\n",
-				"alpha/uv.lock":        "version = 1\n",
-				"beta/server.json":     `{"name":"io.github.acme/beta","version":"1.0.0","description":"Beta"}`,
-				"beta/server.py":       "from mcp.server import MCPServer\n",
-				"beta/pyproject.toml":  "[project]\nname = \"beta\"\nversion = \"1\"\n",
-				"beta/uv.lock":         "version = 1\n",
-			}
-			if tc.originOnly {
-				files["holon.yaml"] = "origin: " + deployH.origin() + "\n"
-				testfiles.Write(t, deployH.run.Auth.ConfigDir, map[string]string{"config.json": `{"origin":"https://wrong.example"}`})
-			}
-			testfiles.Write(t, root, files)
-			t.Chdir(root)
-
-			ok(t, executeCommand(t.Context(), []string{"deploy"}, nil, nil, deployH.run))
-			if got := appNames(*deployed); !slices.Equal(got, []string{"alpha", "beta"}) {
-				t.Fatalf("deploy apps = %v, want [alpha beta]", got)
-			}
-			*deployed = nil
-			ok(t, executeCommand(t.Context(), []string{"deploy", "alpha"}, nil, nil, deployH.run))
-			if got := appNames(*deployed); !slices.Equal(got, []string{"alpha", "beta"}) {
-				t.Fatalf("deploy alpha apps = %v, want [alpha beta]", got)
-			}
-
-			if tc.originOnly {
-				testfiles.Write(t, root, map[string]string{"holon.yaml": "origin: " + devH.origin() + "\n"})
-				testfiles.Write(t, devH.run.Auth.ConfigDir, map[string]string{"config.json": `{"origin":"https://wrong.example"}`})
-			}
-			ok(t, executeCommand(t.Context(), []string{"dev", "--detach"}, nil, nil, devH.run))
-			if got := appNames(*devApps); !slices.Equal(got, []string{"alpha", "beta"}) {
-				t.Fatalf("dev apps = %v, want [alpha beta]", got)
-			}
-			*devApps = nil
-			ok(t, executeCommand(t.Context(), []string{"dev", "--detach", "alpha"}, nil, nil, devH.run))
-			if got := appNames(*devApps); !slices.Equal(got, []string{"alpha", "beta"}) {
-				t.Fatalf("dev alpha apps = %v, want [alpha beta]", got)
-			}
-
-			if tc.originOnly {
-				testfiles.Write(t, root, map[string]string{"holon.yaml": "origin: " + deployH.origin() + "\n"})
-			}
-			*deployed = nil
-			ok(t, executeCommand(t.Context(), []string{"deploy", "beta=./beta"}, nil, nil, deployH.run))
-			if got := appNames(*deployed); !slices.Equal(got, []string{"beta"}) {
-				t.Fatalf("explicit APP=SOURCE deploy = %v, want [beta]", got)
-			}
-
-			if tc.originOnly {
-				*deployed = nil
-				t.Chdir(filepath.Join(root, "beta"))
-				ok(t, executeCommand(t.Context(), []string{"deploy"}, nil, nil, deployH.run))
-				if got := appNames(*deployed); !slices.Equal(got, []string{"beta"}) {
-					t.Fatalf("child dir deploy with parent origin-only holon.yaml = %v, want [beta]", got)
-				}
-			}
-		})
-	}
-
-	initGit := func(t *testing.T, dir string) {
-		t.Helper()
-		cmd := exec.Command("git", "-C", dir, "init")
-		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git init %s: %v\n%s", dir, err, out)
-		}
-	}
-
-	t.Run("child directory deploy uses workspace app name and sibling dependencies", func(t *testing.T) {
-		for _, tc := range []struct {
-			name     string
-			manifest string
-		}{
-			{"without holon.yaml", ""},
-			{"origin-only holon.yaml", "origin: %s\n"},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				deployH, deployed := setupDeployHarness(t)
+		for deploy, want := range tc.deploys {
+			t.Run(tc.name+" "+deploy, func(t *testing.T) {
 				root := must(filepath.EvalSymlinks(t.TempDir()))(t)
-				files := map[string]string{
-					"web/server.json":       `{"name":"io.github.acme/orders","version":"1.0.0","description":"Web","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"requires":{"orders":{}}}}}}`,
-					"web/server.py":         "from mcp.server import MCPServer\n",
-					"web/pyproject.toml":    "[project]\nname = \"web\"\nversion = \"1\"\n",
-					"web/uv.lock":           "version = 1\n",
-					"orders/server.json":    `{"name":"io.github.acme/orders","version":"1.0.0","description":"Orders"}`,
-					"orders/server.py":      "from mcp.server import MCPServer\n",
-					"orders/pyproject.toml": "[project]\nname = \"orders\"\nversion = \"1\"\n",
-					"orders/uv.lock":        "version = 1\n",
+				for _, files := range tc.files {
+					testfiles.Write(t, root, files)
 				}
-				if tc.manifest != "" {
-					files["holon.yaml"] = "origin: " + deployH.origin() + "\n"
-					testfiles.Write(t, deployH.run.Auth.ConfigDir, map[string]string{"config.json": `{"origin":"https://wrong.example"}`})
-				} else {
-					initGit(t, root)
+				for _, repo := range tc.repos {
+					git(t, filepath.Join(root, repo), "init")
 				}
-				testfiles.Write(t, root, files)
-				t.Chdir(filepath.Join(root, "web"))
-				ok(t, executeCommand(t.Context(), []string{"deploy"}, nil, nil, deployH.run))
-				if got := appNames(*deployed); !slices.Equal(got, []string{"orders", "web"}) {
-					t.Fatalf("child deploy apps = %v, want [orders web]", got)
-				}
-			})
-		}
-	})
-
-	t.Run("explicit manifest does not pull unlisted local dependency off disk", func(t *testing.T) {
-		for _, sub := range []string{"", "web"} {
-			t.Run(cmp.Or(sub, "root"), func(t *testing.T) {
-				deployH, deployed := setupDeployHarness(t)
-				deployH.control.onMatch(map[string]string{"session": protocol.ProductionName, "app": "orders"}, func(w http.ResponseWriter, _ *http.Request) {
+				h := newRunHarness(t)
+				serveBuilds(t, h)
+				deployed := serveProduction(t, h)
+				h.control.onMatch(map[string]string{"session": protocol.ProductionName, "app": "orders"}, func(w http.ResponseWriter, _ *http.Request) {
 					writeJSON(w, json.RawMessage(servedContract))
 				}, protocol.ToolGetAppContract)
-				root := must(filepath.EvalSymlinks(t.TempDir()))(t)
-				testfiles.Write(t, root, map[string]string{
-					"holon.yaml":                "apps:\n  - name: web\n    path: web\n",
-					"web/server.json":           `{"name":"io.github.acme/web","version":"1.0.0","description":"Web","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"requires":{"orders":{}}}}}}`,
-					"web/server.py":             "from mcp.server import MCPServer\n",
-					"web/pyproject.toml":        "[project]\nname = \"web\"\nversion = \"1\"\n",
-					"web/uv.lock":               "version = 1\n",
-					"web/orders/server.json":    `{"name":"io.github.acme/nested-orders","version":"1.0.0","description":"Nested decoy"}`,
-					"web/orders/server.py":      "from mcp.server import MCPServer\n",
-					"web/orders/pyproject.toml": "[project]\nname = \"orders\"\nversion = \"1\"\n",
-					"web/orders/uv.lock":        "version = 1\n",
-					"orders/server.json":        `{"name":"io.github.acme/orders","version":"1.0.0","description":"Orders"}`,
-					"orders/server.py":          "from mcp.server import MCPServer\n",
-					"orders/pyproject.toml":     "[project]\nname = \"orders\"\nversion = \"1\"\n",
-					"orders/uv.lock":            "version = 1\n",
-				})
-				t.Chdir(filepath.Join(root, sub))
-				ok(t, executeCommand(t.Context(), []string{"deploy"}, nil, nil, deployH.run))
-				if got := appNames(*deployed); !slices.Equal(got, []string{"web"}) {
-					t.Fatalf("explicit manifest deploy = %v, want [web]", got)
+				h.start(t)
+				if tc.files[0][manifestFileName] == originOnly {
+					testfiles.Write(t, h.run.Auth.ConfigDir, map[string]string{"config.json": `{"origin":"https://wrong.example"}`})
+				}
+				args := strings.Fields(deploy)
+				t.Chdir(filepath.Join(root, args[0]))
+				err := executeCommand(t.Context(), append([]string{"deploy"}, args[1:]...), nil, nil, h.run)
+				if want == "" {
+					if err == nil || !strings.Contains(err.Error(), manifestFileName) {
+						t.Fatalf("error = %v, want one naming %s", err, manifestFileName)
+					}
+					return
+				}
+				ok(t, err)
+				var names []string
+				for _, app := range *deployed {
+					names = append(names, app.Name)
+				}
+				if slices.Sort(names); strings.Join(names, " ") != want {
+					t.Fatalf("deployed %v, want %s", names, want)
 				}
 			})
 		}
-	})
-
-	t.Run("single app root deploy ignores nested helper server.json", func(t *testing.T) {
-		deployH, deployed := setupDeployHarness(t)
-		deployH.control.onMatch(map[string]string{"session": protocol.ProductionName, "app": "helper"}, func(w http.ResponseWriter, _ *http.Request) {
-			writeJSON(w, json.RawMessage(servedContract))
-		}, protocol.ToolGetAppContract)
-		root := must(filepath.EvalSymlinks(t.TempDir()))(t)
-		testfiles.Write(t, root, map[string]string{
-			"server.json":           `{"name":"io.github.acme/web","version":"1.0.0","description":"Web","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"requires":{"helper":{}}}}}}`,
-			"server.py":             "from mcp.server import MCPServer\n",
-			"pyproject.toml":        "[project]\nname = \"web\"\nversion = \"1\"\n",
-			"uv.lock":               "version = 1\n",
-			"helper/server.json":    `{"name":"io.github.acme/helper","version":"1.0.0","description":"Helper"}`,
-			"helper/server.py":      "from mcp.server import MCPServer\n",
-			"helper/pyproject.toml": "[project]\nname = \"helper\"\nversion = \"1\"\n",
-			"helper/uv.lock":        "version = 1\n",
-		})
-		t.Chdir(root)
-		ok(t, executeCommand(t.Context(), []string{"deploy"}, nil, nil, deployH.run))
-		if got := appNames(*deployed); !slices.Equal(got, []string{"web"}) {
-			t.Fatalf("root single-app deploy = %v, want [web]", got)
-		}
-	})
-
-	t.Run("sibling standalone git repos are never merged on deploy", func(t *testing.T) {
-		deployH, deployed := setupDeployHarness(t)
-		deployH.control.onMatch(map[string]string{"session": protocol.ProductionName, "app": "helper"}, func(w http.ResponseWriter, _ *http.Request) {
-			writeJSON(w, json.RawMessage(servedContract))
-		}, protocol.ToolGetAppContract)
-		parent := must(filepath.EvalSymlinks(t.TempDir()))(t)
-		testfiles.Write(t, parent, map[string]string{
-			"my-orders/server.json":    `{"name":"io.github.acme/orders","version":"1.0.0","description":"Orders","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{"requires":{"helper":{}}}}}}`,
-			"my-orders/server.py":      "from mcp.server import MCPServer\n",
-			"my-orders/pyproject.toml": "[project]\nname = \"orders\"\nversion = \"1\"\n",
-			"my-orders/uv.lock":        "version = 1\n",
-			"helper/server.json":       `{"name":"io.github.acme/helper","version":"1.0.0","description":"Helper"}`,
-			"helper/server.py":         "from mcp.server import MCPServer\n",
-			"helper/pyproject.toml":    "[project]\nname = \"helper\"\nversion = \"1\"\n",
-			"helper/uv.lock":           "version = 1\n",
-		})
-		initGit(t, filepath.Join(parent, "my-orders"))
-		initGit(t, filepath.Join(parent, "helper"))
-		t.Chdir(filepath.Join(parent, "my-orders"))
-		ok(t, executeCommand(t.Context(), []string{"deploy"}, nil, nil, deployH.run))
-		if got := appNames(*deployed); !slices.Equal(got, []string{"orders"}) {
-			t.Fatalf("standalone repo deploy = %v, want [orders]", got)
-		}
-	})
-
-	t.Run("single subdirectory git repo deploys identically from root and child", func(t *testing.T) {
-		for _, sub := range []string{"", "web"} {
-			t.Run(cmp.Or(sub, "root"), func(t *testing.T) {
-				deployH, deployed := setupDeployHarness(t)
-				repo := must(filepath.EvalSymlinks(t.TempDir()))(t)
-				testfiles.Write(t, repo, map[string]string{
-					"web/server.json":    `{"name":"io.github.acme/billing","version":"1.0.0","description":"Web"}`,
-					"web/server.py":      "from mcp.server import MCPServer\n",
-					"web/pyproject.toml": "[project]\nname = \"web\"\nversion = \"1\"\n",
-					"web/uv.lock":        "version = 1\n",
-				})
-				initGit(t, repo)
-				t.Chdir(filepath.Join(repo, sub))
-				ok(t, executeCommand(t.Context(), []string{"deploy"}, nil, nil, deployH.run))
-				if got := appNames(*deployed); !slices.Equal(got, []string{"web"}) {
-					t.Fatalf("single-subdir deploy from %q = %v, want [web]", sub, got)
-				}
-			})
-		}
-	})
-
-	t.Run("corrupt parent holon.yaml fails resolveOrigin and deploy", func(t *testing.T) {
-		deployH, _ := setupDeployHarness(t)
-		parent := must(filepath.EvalSymlinks(t.TempDir()))(t)
-		testfiles.Write(t, parent, map[string]string{
-			"holon.yaml":           "origin: [invalid\n",
-			"alpha/server.json":    `{"name":"io.github.acme/alpha","version":"1.0.0","description":"Alpha"}`,
-			"alpha/server.py":      "from mcp.server import MCPServer\n",
-			"alpha/pyproject.toml": "[project]\nname = \"alpha\"\nversion = \"1\"\n",
-			"alpha/uv.lock":        "version = 1\n",
-		})
-		t.Chdir(filepath.Join(parent, "alpha"))
-		if _, err := resolveOrigin(deployH.run.Auth, deployH.run.Auth.ConfigDir, nil); err == nil || !strings.Contains(err.Error(), "holon.yaml") {
-			t.Fatalf("resolveOrigin err = %v, want holon.yaml error", err)
-		}
-		if err := executeCommand(t.Context(), []string{"deploy"}, nil, nil, deployH.run); err == nil || !strings.Contains(err.Error(), "holon.yaml") {
-			t.Fatalf("deploy err = %v, want holon.yaml error", err)
-		}
-	})
-
-	t.Run("explicit APP=SOURCE deploy works from an empty directory", func(t *testing.T) {
-		deployH, deployed := setupDeployHarness(t)
-		emptyDir := must(filepath.EvalSymlinks(t.TempDir()))(t)
-		pgDir := filepath.Join(must(filepath.EvalSymlinks(t.TempDir()))(t), "postgres")
-		testfiles.Write(t, pgDir, map[string]string{
-			"server.json":    `{"name":"io.github.acme/postgres","version":"1.0.0","description":"Postgres"}`,
-			"server.py":      "from mcp.server import MCPServer\n",
-			"pyproject.toml": "[project]\nname = \"postgres\"\nversion = \"1\"\n",
-			"uv.lock":        "version = 1\n",
-		})
-		t.Chdir(emptyDir)
-		ok(t, executeCommand(t.Context(), []string{"deploy", "postgres=" + pgDir}, nil, nil, deployH.run))
-		if got := appNames(*deployed); !slices.Equal(got, []string{"postgres"}) {
-			t.Fatalf("empty-dir explicit deploy = %v, want [postgres]", got)
-		}
-	})
-
-	t.Run("distinct manifest-less directories have distinct session record paths", func(t *testing.T) {
-		client := &Client{baseURL: testOrigin, statePath: filepath.Join(t.TempDir(), "tokens.json")}
-		a := client.sessionRecordPath(manifestSpec{baseDir: "/tmp/app-a"}, nil)
-		b := client.sessionRecordPath(manifestSpec{baseDir: "/tmp/app-b"}, nil)
-		if a == b {
-			t.Fatalf("sessionRecordPath collided for distinct dirs: %s", a)
-		}
-	})
-
-	t.Run("symlinked baseDir shares session record path with canonical path", func(t *testing.T) {
-		base := must(filepath.EvalSymlinks(t.TempDir()))(t)
-		realDir := filepath.Join(base, "real")
-		linkDir := filepath.Join(base, "link")
-		testfiles.Write(t, realDir, map[string]string{
-			"server.json": `{"name":"io.github.acme/orders","version":"1.0.0","description":"Orders"}`,
-		})
-		ok(t, os.Symlink(realDir, linkDir))
-		client := &Client{baseURL: testOrigin, statePath: filepath.Join(t.TempDir(), "tokens.json")}
-
-		t.Chdir(realDir)
-		realSpec := must(resolveManifestFile(""))(t)
-		t.Chdir(linkDir)
-		linkSpec := must(resolveManifestFile(""))(t)
-		if realSpec.baseDir != linkSpec.baseDir {
-			t.Fatalf("baseDir mismatch: real=%q link=%q", realSpec.baseDir, linkSpec.baseDir)
-		}
-		if a, b := client.sessionRecordPath(realSpec, nil), client.sessionRecordPath(linkSpec, nil); a != b {
-			t.Fatalf("manifestless sessionRecordPath mismatch: real=%s link=%s", a, b)
-		}
-		if a, b := client.sessionRecordPath(manifestSpec{baseDir: realDir}, nil), client.sessionRecordPath(manifestSpec{baseDir: linkDir}, nil); a != b {
-			t.Fatalf("direct sessionRecordPath mismatch: real=%s link=%s", a, b)
-		}
-
-		testfiles.Write(t, realDir, map[string]string{"holon.yaml": "origin: acme.holon.tools\n"})
-		t.Chdir(realDir)
-		realManifestSpec := must(resolveManifestFile(""))(t)
-		t.Chdir(linkDir)
-		linkManifestSpec := must(resolveManifestFile(""))(t)
-		if a, b := client.sessionRecordPath(realManifestSpec, nil), client.sessionRecordPath(linkManifestSpec, nil); a != b {
-			t.Fatalf("manifest sessionRecordPath mismatch: real=%s link=%s", a, b)
-		}
-	})
+	}
 }
