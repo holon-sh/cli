@@ -206,6 +206,13 @@ func TestChanges(t *testing.T) {
 		return Tool{Name: "get", Input: json.RawMessage(in), Output: json.RawMessage(out)}
 	}
 	list := Tool{Name: "list", Input: json.RawMessage(order)}
+	annotatedTool := func(ann string) *Metadata {
+		tool := get(order, order)
+		if ann != "" {
+			tool.Annotations = json.RawMessage(ann)
+		}
+		return contract([]Tool{tool, list}, order, order, order)
+	}
 	typed, added := Tool{Name: "list", Input: list.Input, Output: list.Input}, Tool{Name: "new", Input: list.Input, Output: list.Input}
 	tools := []Tool{get(order, order), list}
 	expected := contract(tools, order, order, order)
@@ -216,6 +223,13 @@ func TestChanges(t *testing.T) {
 	}{
 		{"annotations and order", expected, contract([]Tool{list, get(annotated, annotated)}, annotated, annotated, annotated), 0},
 		{"a tool more", expected, contract(append(tools, added), order, order, order), 0},
+		{"tool annotations read to destructive", annotatedTool(`{"readOnlyHint":true}`), annotatedTool(`{"readOnlyHint":false,"destructiveHint":true}`), 1},
+		{"tool annotations read to write", annotatedTool(`{"readOnlyHint":true}`), annotatedTool(`{"readOnlyHint":false,"destructiveHint":false}`), 1},
+		{"tool annotations nil to read", annotatedTool(""), annotatedTool(`{"readOnlyHint":true}`), 1},
+		{"tool annotations read to nil", annotatedTool(`{"readOnlyHint":true}`), annotatedTool(""), 1},
+		{"tool annotations nil vs empty object", annotatedTool(""), annotatedTool(`{}`), 0},
+		{"tool annotations empty object vs null", annotatedTool(`{}`), annotatedTool(`null`), 0},
+		{"tool annotations key order and whitespace", annotatedTool(`{"readOnlyHint":false,"destructiveHint":true}`), annotatedTool(`{ "destructiveHint": true, "readOnlyHint": false }`), 0},
 		{"everything gone", expected, &Metadata{Identity: expected.Identity, Schema: &Contract{}}, 4},
 		{"a property named like an annotation", expected, contract([]Tool{get(order, named), list}, order, order, order), 1},
 		{"a value named like an annotation", expected, contract([]Tool{get(order, untitled), list}, order, order, order), 1},
@@ -738,7 +752,9 @@ func TestCommittedContractsAndRunners(t *testing.T) {
 	options := Options{Run: fakeRun(map[string]any{"example.com/orders": listing(ordersMetadata().Schema.Tools...)})}
 	committedContract(t, orders, ordersMetadata())
 	must(Prepare(t.Context(), []Consumer{c}, options))(t)
-	for _, tools := range [][]Tool{{}, {lookupTool, statusTool}} {
+	drifted := lookupTool
+	drifted.Annotations = json.RawMessage(`{"readOnlyHint":true}`)
+	for _, tools := range [][]Tool{{}, {lookupTool, statusTool}, {drifted}} {
 		stale := ordersMetadata()
 		stale.Schema.Tools = tools
 		committedContract(t, orders, stale)

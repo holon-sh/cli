@@ -296,9 +296,6 @@ func normalizedAnnotations(raw json.RawMessage) string {
 	if err := json.Unmarshal(raw, &value); err != nil || value == nil {
 		return "{}"
 	}
-	if obj, ok := value.(map[string]any); ok && len(obj) == 0 {
-		return "{}"
-	}
 	return encoded(value)
 }
 
