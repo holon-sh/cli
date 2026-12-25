@@ -95,10 +95,17 @@ func TestRunStreamingEndsTheGroupOnACancel(t *testing.T) {
 func TestRunStreamingReportsACancelDuringTheWaitForOutput(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	// What the command leaves running prints once the command is gone, and still holds stdout after that.
-	const script = `(while kill -0 $$; do :; done; echo exited; sleep 30) 2>/dev/null &`
-	exited := writerFunc(func(p []byte) (int, error) { cancel(); return len(p), nil })
-	if err := RunStreaming(ctx, "", "sh", []string{"-c", script}, nil, exited, io.Discard); !errors.Is(err, context.Canceled) {
+	// RunStreaming cannot return before this write does, and the shell is gone once RunStreaming has waited for it.
+	exited := writerFunc(func(p []byte) (int, error) {
+		shell, err := strconv.Atoi(strings.TrimSpace(string(p)))
+		for err == nil && syscall.Kill(shell, 0) == nil {
+			time.Sleep(time.Millisecond)
+		}
+		cancel()
+		return len(p), err
+	})
+	err := RunStreaming(ctx, "", "sh", []string{"-c", "sleep 30 & echo $$"}, nil, exited, io.Discard)
+	if !errors.Is(err, context.Canceled) {
 		t.Errorf("RunStreaming = %v, want %v", err, context.Canceled)
 	}
 }
