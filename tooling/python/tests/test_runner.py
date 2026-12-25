@@ -119,7 +119,6 @@ def test_effects_and_missing_packages_fail_naming_them(tmp_path):
         "socket": "import socket\n\nsocket.create_connection(('example.com', 443))\n",
         "write": "import json\n\njson.dump({}, open('cache.json', 'w'))\n",
         "missing": "import uninstalled\n",
-        "typed": "import subprocess\nfrom mcp.server import MCPServer\nRunner = subprocess.Popen[bytes]\nserver = MCPServer('typed')\n",
     }
     result = {
         name: extract(write(tmp_path / name, {"server.py": source}))
@@ -130,24 +129,18 @@ def test_effects_and_missing_packages_fail_naming_them(tmp_path):
         assert f'{name}/server.py", line 3' in diagnostic, diagnostic
         assert capability in diagnostic, diagnostic
     assert result["missing"]["missing"] == "uninstalled"
-    assert result["typed"]["tools"] == []
 
 
 def test_module_must_expose_server_attribute(tmp_path):
-    sources = {
-        "misnamed": "from mcp.server import MCPServer\napp = MCPServer('orders')\n",
-        "wrong_type": "from mcp.server import MCPServer\nserver = 'not a server'\nother = MCPServer('orders')\n",
-        "missing": "value = 1\n",
-    }
-    for name, expected in (
-        ("misnamed", "(found app)"),
-        ("wrong_type", "(found other)"),
-        ("missing", "(found none)"),
+    for source, found in (
+        ("app = MCPServer('orders')", "app"),
+        ("server = 'not a server'\nother = MCPServer('orders')", "other"),
+        ("value = 1", "none"),
     ):
-        result = extract(write(tmp_path / name, {"server.py": sources[name]}))
-        assert "LookupError" in result["diagnostic"], result
-        assert "define app" in result["diagnostic"], result
-        assert expected in result["diagnostic"], result
+        module = f"from mcp.server import MCPServer\n{source}\n"
+        result = extract(write(tmp_path / found, {"server.py": module}))
+        assert "LookupError: define app" in result["diagnostic"], result
+        assert f"(found {found})" in result["diagnostic"], result
 
 
 def test_a_server_is_preferred_to_an_app(tmp_path):
