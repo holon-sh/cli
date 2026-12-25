@@ -703,39 +703,66 @@ func committedContract(t *testing.T, dir string, m *Metadata) {
 	put(t, dir, ContractFile, string(must(json.MarshalIndent(m, "", "  "))(t))+"\n")
 }
 
-func TestCommittedContractsAndRunners(t *testing.T) {
+func TestResolveDocumentReadsCommittedContracts(t *testing.T) {
 	need(t, "typescript")
-	orders := t.TempDir()
-	testfiles.Write(t, orders, map[string]string{
-		"server.ts":   "import { McpServer, createMcpHandler } from \"@modelcontextprotocol/server\";\nimport Database from \"better-sqlite3\";\nexport const driver = Database;\nexport default createMcpHandler(() => new McpServer({ name: \"orders\", version: \"1\" }));",
-		"server.json": `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`,
-	})
-	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: orders}}, Options{}); err == nil {
-		t.Fatal("resolved without the package or a committed contract")
+	const (
+		descriptor  = `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`
+		uninstalled = "import { McpServer, createMcpHandler } from \"@modelcontextprotocol/server\";\nimport Database from \"better-sqlite3\";\nexport const driver = Database;\nexport default createMcpHandler(() => new McpServer({ name: \"orders\", version: \"1\" }));"
+		openAPI     = `{"openapi":"3.1.0","info":{"title":"Pets","version":"1.0.0"},"servers":[{"url":"https://pets.example.test"}],"paths":{"/pets/{id}":{"get":{"operationId":"getPet","parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],"responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}}}}}}}`
+	)
+	contract := string(mustJSON(t, ordersMetadata()))
+	for _, tc := range []struct {
+		name, source string
+		files        map[string]string
+		noGo         bool
+		want         string
+	}{
+		{name: "a server whose package is missing", source: "server.ts", files: map[string]string{"server.ts": uninstalled, "server.json": descriptor}, want: "better-sqlite3 is not installed"},
+		{name: "its committed contract", source: "server.ts", files: map[string]string{"server.ts": uninstalled, "server.json": descriptor, ContractFile: contract}, want: "lookup"},
+		{name: "a contract of another version", source: "server.ts", files: map[string]string{"server.ts": uninstalled, "server.json": descriptor, ContractFile: strings.Replace(contract, "1.0.0", "2.0.0", 1)}, want: "describes example.com/orders"},
+		{name: "a Go server without go installed", source: "server.go", files: map[string]string{"server.go": "package main\n", "server.json": descriptor, ContractFile: contract}, noGo: true, want: "lookup"},
+		{name: "a contract beside two servers", source: ".", files: map[string]string{"server.py": pythonProvider, "server.ts": "export default {};\n", ContractFile: contract}, want: "exactly one server entry"},
+		{name: "a directory with only a contract", source: ".", files: map[string]string{ContractFile: contract}, want: "lookup"},
+		{name: "a directory with only another server's contract", source: ".", files: map[string]string{ContractFile: contract, "server.json": strings.Replace(descriptor, "orders", "other", 1)}, want: "describes example.com/orders"},
+		{name: "a contract file", source: "custom.json", files: map[string]string{"custom.json": contract}, want: "lookup"},
+		{name: "a contract file without a contract", source: "custom.json", files: map[string]string{"custom.json": `{"identity":{"name":"example.com/broken","version":"1.0.0"}}`}, want: "has no contract"},
+		{name: "an OpenAPI document named like a contract", source: ContractFile, files: map[string]string{ContractFile: openAPI}, want: "getPet"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			testfiles.Write(t, dir, tc.files)
+			if tc.noGo {
+				t.Setenv("PATH", "")
+			}
+			var got string
+			doc, err := ResolveDocument(t.Context(), must(ParseSource("orders="+filepath.Join(dir, tc.source)))(t), Options{})
+			if err != nil {
+				got = err.Error()
+			} else if len(doc.Schema.Tools) == 1 {
+				got = doc.Schema.Tools[0].Name
+			}
+			if !strings.Contains(got, tc.want) {
+				t.Fatalf("ResolveDocument = %s, want %s", got, tc.want)
+			}
+		})
 	}
-	pyMissing := t.TempDir()
-	writeProvider(t, pyMissing, "pyorders")
-	missingHolon := Options{Run: fakeRun(map[string]any{"example.com/pyorders": &RunnerError{Status: 3, Stderr: "ModuleNotFoundError: No module named 'holon'\nholon\n"}})}
-	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: pyMissing}}, missingHolon); err == nil || !strings.Contains(err.Error(), "holon-sh") {
-		t.Fatalf("missing holon error = %v, want it to name holon-sh", err)
-	}
-	committedContract(t, orders, ordersMetadata())
-	if doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: orders}}, Options{}); err != nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "lookup" {
-		t.Fatalf("committed contract = %+v, %v", doc, err)
-	}
-	other := ordersMetadata()
-	other.Identity.Version = "2.0.0"
-	committedContract(t, orders, other)
-	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: orders}}, Options{}); err == nil {
-		t.Fatal("accepted a committed contract for another version")
-	}
+}
 
+func TestServerAnswersMakeTheContract(t *testing.T) {
 	root := t.TempDir()
 	orders, app := filepath.Join(root, "orders"), filepath.Join(root, "app")
 	writeProvider(t, orders, "orders")
 	put(t, app, "package.json", "{}")
+	run := func(result any) Options { return Options{Run: fakeRun(map[string]any{"example.com/orders": result})} }
+	resolve := func(server Path, options Options) (*Document, error) {
+		return ResolveDocument(t.Context(), Source{Server: server}, options)
+	}
+	if _, err := resolve(Path{Dir: orders}, run(&RunnerError{Status: 3, Stderr: "ModuleNotFoundError: No module named 'holon'\nholon\n"})); err == nil || !strings.Contains(err.Error(), "holon-sh") {
+		t.Fatalf("missing holon error = %v, want it to name holon-sh", err)
+	}
+
 	c := Consumer{Name: "app", Dir: app, Targets: []string{TargetTS}, Sources: []Source{{Server: Path{Dir: orders}}}}
-	options := Options{Run: fakeRun(map[string]any{"example.com/orders": listing(ordersMetadata().Schema.Tools...)})}
+	options := run(listing(lookupTool))
 	committedContract(t, orders, ordersMetadata())
 	must(Prepare(t.Context(), []Consumer{c}, options))(t)
 	for _, tools := range [][]Tool{{}, {lookupTool, statusTool}} {
@@ -746,89 +773,40 @@ func TestCommittedContractsAndRunners(t *testing.T) {
 			t.Fatal("accepted a stale committed contract")
 		}
 	}
-	if doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: orders}}, options); err != nil || doc.Schema.Tools[0].Name != "lookup" {
-		t.Fatalf("printed contract = %+v, %v", doc, err)
+	if doc, err := resolve(Path{Dir: orders}, options); err != nil || len(doc.Schema.Tools) != 1 {
+		t.Fatalf("contract printed over a stale one = %+v, %v", doc, err)
 	}
 
-	// A runner's answers make the contract: the lists the server declares, page by page and sorted;
-	// a declared list that failed fails it, and a Path with Served answers without running the server.
 	served := t.TempDir()
 	put(t, served, "server.py", pythonProvider)
 	answers := listing(Tool{Name: "read", Input: json.RawMessage(`{"type":"object"}`)}, lookupTool)
 	answers.ServerInfo = json.RawMessage(`{"name":"example.com/live","version":"99","description":"live"}`)
 	answers.Lists["resources/list"] = ServedList{Error: "Method not found"}
 	answers.Lists["events/list"] = ServedList{Error: "events are broken"}
+	for _, tc := range []struct {
+		server  Path
+		options Options
+		want    Identity
+	}{
+		{Path{Dir: served, Served: &answers}, Options{}, Identity{"example.com/live", "99"}},
+		{Path{Dir: orders}, run(answers), Identity{"example.com/orders", "1.0.0"}},
+	} {
+		if doc, err := resolve(tc.server, tc.options); err != nil || doc.Identity != tc.want || len(doc.Schema.Tools) != 2 || doc.Schema.Tools[0].Name != "lookup" || doc.Schema.Resources != nil {
+			t.Fatalf("contract of %s = %+v, %v", tc.want, doc, err)
+		}
+	}
 	answers.Capabilities.AddExtension("io.modelcontextprotocol/events", nil)
-	noRun := Options{Run: func(context.Context, string, string, string, []string, io.Writer) error {
-		return errors.New("ran the server")
-	}}
-	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: served, Served: &answers}}, noRun); err == nil {
+	if _, err := resolve(Path{Dir: served, Served: &answers}, Options{}); err == nil {
 		t.Fatal("accepted a declared list that failed")
 	}
-	delete(answers.Capabilities.Extensions, "io.modelcontextprotocol/events")
-	if doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: served, Served: &answers}}, noRun); err != nil || doc.Identity != (Identity{"example.com/live", "99"}) || len(doc.Schema.Tools) != 2 || doc.Schema.Tools[0].Name != "lookup" || doc.Schema.Resources != nil {
-		t.Fatalf("served contract without server.json = %+v, %v", doc, err)
-	}
-	options = Options{Run: fakeRun(map[string]any{"example.com/orders": answers})}
-	if doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: orders}}, options); err != nil || doc.Identity != (Identity{"example.com/orders", "1.0.0"}) || len(doc.Schema.Tools) != 2 {
-		t.Fatalf("runner contract with server.json = %+v, %v", doc, err)
-	}
 
-	outside := t.TempDir()
-	put(t, outside, "hosts", "")
-	ok(t, os.Symlink(filepath.Join(outside, "hosts"), filepath.Join(orders, "hosts")))
-	source := Path{Dir: orders, Served: &Served{ServerInfo: json.RawMessage(`{"name":"example.com/orders","version":"1.0.0"}`)}}
-	if _, err := ResolveDocument(t.Context(), Source{Server: source}, Options{}); err == nil {
+	ok(t, os.Symlink(filepath.Join(served, "server.py"), filepath.Join(orders, "linked.py")))
+	linked := Path{Dir: orders, Served: new(listing(lookupTool))}
+	if _, err := resolve(linked, Options{}); err == nil {
 		t.Fatal("ResolveDocument accepted a link out of the source")
 	}
-	if err := Generate(t.Context(), []Consumer{{Name: "orders", Dir: orders, Server: source}}, Options{}); err == nil {
+	if err := Generate(t.Context(), []Consumer{{Name: "orders", Dir: orders, Server: linked}}, Options{}); err == nil {
 		t.Fatal("Generate accepted a link out of the source")
-	}
-
-	standalone := t.TempDir()
-	contractDir := filepath.Join(standalone, "orders-contract")
-	committedContract(t, contractDir, ordersMetadata())
-	customPath := filepath.Join(standalone, "custom.json")
-	put(t, standalone, "custom.json", read(t, contractDir, ContractFile))
-	for _, arg := range []string{customPath, contractDir} {
-		doc, err := ResolveDocument(t.Context(), must(ParseSource(arg))(t), Options{})
-		if err != nil || doc.Identity != ordersMetadata().Identity || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "lookup" {
-			t.Fatalf("ResolveDocument(%q) = %+v, %v", arg, doc, err)
-		}
-	}
-	goWithContract := filepath.Join(standalone, "go-orders")
-	testfiles.Write(t, goWithContract, map[string]string{
-		"server.go":   "package main\n",
-		"server.json": `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`,
-	})
-	committedContract(t, goWithContract, ordersMetadata())
-	t.Run("Go server without go installed", func(t *testing.T) {
-		t.Setenv("PATH", "")
-		if doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: goWithContract}}, Options{}); err != nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "lookup" {
-			t.Fatalf("Go dir with committed contract = %+v, %v", doc, err)
-		}
-	})
-	openAPIAsContractName := filepath.Join(standalone, "openapi-named", ContractFile)
-	put(t, filepath.Dir(openAPIAsContractName), ContractFile, `{"openapi":"3.1.0","info":{"title":"Pets","version":"1.0.0"},"servers":[{"url":"https://pets.example.test"}],"paths":{"/pets/{id}":{"get":{"operationId":"getPet","parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],"responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}}}}}}}`)
-	if doc, err := ResolveDocument(t.Context(), must(ParseSource("pets="+openAPIAsContractName))(t), Options{}); err != nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "getPet" {
-		t.Fatalf("OpenAPI JSON named holon-contract.json = %+v, %v", doc, err)
-	}
-	put(t, contractDir, "server.json", `{"name":"example.com/other","version":"1.0.0","description":"Other"}`)
-	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: contractDir}}, Options{}); err == nil {
-		t.Fatal("ResolveDocument accepted contract-only dir with mismatched server.json")
-	}
-	put(t, standalone, "broken.json", `{"identity":{"name":"example.com/broken","version":"1.0.0"}}`)
-	if _, err := ResolveDocument(t.Context(), must(ParseSource(filepath.Join(standalone, "broken.json")))(t), Options{}); err == nil {
-		t.Fatal("ResolveDocument accepted a committed file without a contract")
-	}
-	conflictingDir := filepath.Join(standalone, "conflicting")
-	testfiles.Write(t, conflictingDir, map[string]string{
-		"server.py": pythonProvider,
-		"server.ts": "export default {};\n",
-	})
-	committedContract(t, conflictingDir, ordersMetadata())
-	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: conflictingDir}}, Options{}); err == nil {
-		t.Fatal("ResolveDocument accepted conflicting entries beside a contract")
 	}
 }
 
