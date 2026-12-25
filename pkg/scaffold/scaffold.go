@@ -17,7 +17,6 @@ import (
 
 	"golang.org/x/mod/semver"
 
-	"github.com/holon-sh/cli/pkg/recipe"
 	"github.com/holon-sh/cli/pkg/typegen"
 )
 
@@ -35,7 +34,7 @@ const (
 
 var (
 	Languages = []string{typegen.TargetGo, typegen.TargetPy, typegen.TargetTS}
-	shared    = []string{"package.json", ".gitignore", ".dockerignore", "tsconfig.json", "pyproject.toml", "go.mod", ".python-version"}
+	shared    = []string{"package.json", ".gitignore", "tsconfig.json", "pyproject.toml", "go.mod", ".python-version"}
 )
 
 func AppName(dir string) string { return typegen.ServerKey(filepath.Base(dir)) }
@@ -51,22 +50,12 @@ func Relative(p string) string {
 
 func Detect(dir string) (languages []string, existing bool, err error) {
 	entries, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return Languages, false, nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, false, err
 	}
-	hasOther := false
-	for _, entry := range entries {
-		name := entry.Name()
-		if (name == "holon.yaml" || name == "holon.yml") && !entry.IsDir() {
-			continue
-		}
-		hasOther = true
-		break
-	}
-	if !hasOther {
+	if !slices.ContainsFunc(entries, func(entry fs.DirEntry) bool {
+		return entry.IsDir() || entry.Name() != "holon.yaml" && entry.Name() != "holon.yml"
+	}) {
 		return Languages, false, nil
 	}
 	for _, language := range Languages {
@@ -95,21 +84,13 @@ func (p Project) Check() error {
 			}
 		}
 	case typegen.TargetTS:
-		var pkg typegen.PackageJSON
-		data, err := os.ReadFile(manifest)
-		if err == nil {
-			err = json.Unmarshal(data, &pkg)
-		}
+		pkg, err := typegen.ReadPackageJSON(p.Dir)
 		if err != nil {
 			return err
 		}
 		if pkg.Launches() {
 			return fmt.Errorf("%s's package.json has main or a start script, which Holon would run instead of server.ts; create the app in its own directory instead, such as holon init %s", base, beside)
 		}
-	}
-	files, err := p.templates()
-	if err != nil {
-		return err
 	}
 	var conflicts []string
 	if entry, err := typegen.SourceEntry(p.Dir); err != nil || entry != "" {
@@ -125,7 +106,7 @@ func (p Project) Check() error {
 			conflicts = append(conflicts, filepath.Base(match))
 		}
 	}
-	for name := range files {
+	for name := range p.templates() {
 		if top, _, _ := strings.Cut(name, "/"); !slices.Contains(shared, name) {
 			if _, err := os.Lstat(filepath.Join(p.Dir, top)); err == nil {
 				conflicts = append(conflicts, top)
@@ -141,30 +122,15 @@ func (p Project) Check() error {
 
 func (p Project) Write() (created, changed, notes []string, err error) {
 	existing := typegen.IsFile(filepath.Join(p.Dir, typegen.Manifests[p.Language]))
-	files, err := p.templates()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	nodeInstall := "COPY . .\nRUN if [ -f package-lock.json ]; then npm ci; else npm install; fi"
-	nodeBuild := "npm run build"
-	if p.nodePackageManager() == "pnpm" {
-		nodeInstall = "RUN npm install -g pnpm\nCOPY . .\nRUN if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; else pnpm install; fi"
-		nodeBuild = "pnpm run build"
-	}
+	files := p.templates()
 	fill := strings.NewReplacer(
 		"{{.App}}", AppName(p.Dir),
 		"{{.Name}}", p.Name,
-		"{{.Key}}", typegen.ServerKey(p.Name),
-		"{{.NodeInstall}}", nodeInstall,
-		"{{.NodeBuild}}", nodeBuild,
 	)
 	for _, name := range slices.Sorted(maps.Keys(files)) {
 		var source []byte
 		for _, tmpl := range files[name] {
-			part, err := templates.ReadFile(tmpl)
-			if err != nil {
-				return created, changed, notes, err
-			}
+			part, _ := templates.ReadFile(tmpl)
 			source = appendLines(source, part)
 		}
 		data, target := []byte(fill.Replace(string(source))), filepath.Join(p.Dir, filepath.FromSlash(name))
@@ -178,7 +144,7 @@ func (p Project) Write() (created, changed, notes []string, err error) {
 				notes = append(notes, "kept tsconfig.json: holon types check uses it, so it must include ui/ with the DOM library and the node types")
 			}
 			continue
-		case (name == ".gitignore" || name == ".dockerignore") && present:
+		case name == ".gitignore" && present:
 			data = appendLines(current, data)
 		case name == "package.json":
 			if present {
@@ -208,33 +174,7 @@ func (p Project) Write() (created, changed, notes []string, err error) {
 	return created, changed, notes, nil
 }
 
-type rootFilesFS struct{ fs.FS }
-
-func (r rootFilesFS) ReadDir(name string) ([]fs.DirEntry, error) {
-	if name != "." {
-		return nil, fs.ErrNotExist
-	}
-	entries, err := fs.ReadDir(r.FS, ".")
-	if err != nil {
-		return nil, err
-	}
-	return slices.DeleteFunc(entries, func(e fs.DirEntry) bool {
-		return e.IsDir() || slices.Contains([]string{"pyproject.toml", "requirements.txt", "poetry.lock", "pdm.lock", "uv.lock"}, e.Name())
-	}), nil
-}
-
-func (p Project) nodePackageManager() string {
-	if !typegen.IsFile(filepath.Join(p.Dir, "package.json")) {
-		return "npm"
-	}
-	r, err := recipe.Read(rootFilesFS{os.DirFS(p.Dir)})
-	if err == nil && len(r.Install) > 0 && len(r.Install[0]) > 0 {
-		return r.Install[0][0]
-	}
-	return "npm"
-}
-
-func (p Project) templates() (map[string][]string, error) {
+func (p Project) templates() map[string][]string {
 	files := map[string][]string{}
 	for _, root := range []string{"templates/" + p.Language, "templates/ui"} {
 		err := fs.WalkDir(templates, root, func(name string, entry fs.DirEntry, err error) error {
@@ -245,16 +185,14 @@ func (p Project) templates() (map[string][]string, error) {
 			if base := path.Base(relative); strings.HasPrefix(base, "_") {
 				relative = path.Join(path.Dir(relative), "."+base[1:])
 			}
-			if _, ok := files[relative]; !ok || relative == ".gitignore" {
-				files[relative] = append(files[relative], name)
-			}
+			files[relative] = append(files[relative], name)
 			return nil
 		})
 		if err != nil {
-			return nil, err
+			panic(err)
 		}
 	}
-	return files, nil
+	return files
 }
 
 func (p Project) releaseCLI() string {
@@ -310,7 +248,7 @@ func (p Project) PythonRequirements() ([]string, []string) {
 	if v := p.releaseCLI(); v != "" {
 		cli += "==" + v
 	}
-	return []string{typegen.PythonRuntime + ">=0.0.1.dev74"}, []string{cli}
+	return []string{typegen.PythonRuntime + ">=0.0.1.dev95"}, []string{cli}
 }
 
 func appendLines(current, more []byte) []byte {

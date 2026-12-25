@@ -151,6 +151,15 @@ func (d *Descriptor) ValidateLocal() error {
 func ParseDescriptor(data []byte) (*Descriptor, error)      { return parseDescriptor(data, false) }
 func ParseLocalDescriptor(data []byte) (*Descriptor, error) { return parseDescriptor(data, true) }
 
+// ReadDescriptor reads the server.json at file, which must be a regular file.
+func ReadDescriptor(file string) (*Descriptor, error) {
+	data, err := clientutil.ReadRegularFile(file, "server descriptor", MaxDescriptorBytes)
+	if err != nil {
+		return nil, err
+	}
+	return ParseLocalDescriptor(data)
+}
+
 func parseDescriptor(data []byte, strict bool) (*Descriptor, error) {
 	var raw struct {
 		Descriptor
@@ -262,8 +271,6 @@ func Fetch(ctx context.Context, httpClient *http.Client, ref wire.RegistryRef) (
 
 func BuildRecord(app wire.App, d *Descriptor) wire.BuildRecord {
 	record := wire.BuildRecord{SchemaVersion: 1, AppName: app.Name, Runtime: app.BuildRuntime, UnsupportedReasons: []string{}}
-	record.Runtime.Env = map[string]wire.Input{}
-	maps.Copy(record.Runtime.Env, app.Env)
 	if app.OAuth != nil {
 		record.UnsupportedReasons = append(record.UnsupportedReasons, "This build requires deployment OAuth configuration; deploy it with the CLI.")
 	}
