@@ -722,9 +722,11 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 			if c.Server.Dir != "" && appName.MatchString(cmp.Or(c.Alias, c.Name)) {
 				fresh.server = &preparedSource{}
 			}
-			meta, err := checkMetadata(c)
-			if err != nil {
-				return fmt.Errorf("%s: %w", c.Name, err)
+			meta := &Metadata{Identity: Identity{Name: c.Name, Version: unversioned}}
+			if c.Server.Served != nil {
+				if meta.Schema, err = listCatalog(c.Server.Served.Capabilities, c.Server.Served.pages); err != nil {
+					return fmt.Errorf("%s: %w", c.Name, err)
+				}
 			}
 			empty, err := fresh.clients(target, meta, nil)
 			if err != nil {
@@ -785,24 +787,6 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 	}
 	fmt.Fprintf(o.Stdout, "%s: typed contracts check passed.\n", filepath.Base(dir))
 	return nil
-}
-
-func checkMetadata(c Consumer) (*Metadata, error) {
-	meta := &Metadata{Identity: Identity{Name: c.Name, Version: unversioned}}
-	if c.Server.Served == nil {
-		return meta, nil
-	}
-	contract, err := listCatalog(c.Server.Served.Capabilities, c.Server.Served.pages)
-	if err != nil {
-		return nil, err
-	}
-	meta.Schema = contract
-	if d, err := Descriptor(c.Server.Dir); err == nil && d != nil {
-		meta.Identity = Identity{Name: d.Name, Version: d.Version}
-	} else if d, err := parseDescriptor(c.Server.Served.ServerInfo); err == nil && d != nil {
-		meta.Identity = Identity{Name: d.Name, Version: d.Version}
-	}
-	return meta, nil
 }
 
 func pythonEnvironment(dir string) string {

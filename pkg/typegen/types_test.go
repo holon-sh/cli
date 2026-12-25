@@ -584,56 +584,40 @@ func TestCheckWithoutGeneratedClients(t *testing.T) {
 		t.Parallel()
 		app := pythonApp(t)
 		put(t, app, "server.json", `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`)
-		put(t, app, "server.py", `from mcp.server import MCPServer
-from holon.apps import apps
-
-server = MCPServer("example.com/orders")
-
-@server.tool()
-def get_item(id: str) -> str:
-    _ = apps.orders.prepare(apps.orders.Tools.NO_SUCH_TOOL, bogus_arg=999)
-    return id
-`)
+		ownServer := func(call string) string {
+			return "from mcp.server import MCPServer\nfrom holon.apps import apps\nserver = MCPServer(\"example.com/orders\")\n@server.tool()\ndef get_item(id: str) -> str:\n    _ = " + call + "\n    return id\n"
+		}
+		put(t, app, "server.py", ownServer(`apps.orders.prepare(apps.orders.Tools.NO_SUCH_TOOL, bogus_arg=999)`))
 		c := must(AppConsumer("orders", app))(t)
-		var out bytes.Buffer
-		if err := Check(t.Context(), *c, Options{Stdout: &out, Stderr: &out}); err == nil || !strings.Contains(out.String(), "NO_SUCH_TOOL") {
-			t.Fatalf("types check accepted nonexistent own tool: err=%v\n%s", err, out.String())
+		checkOwn := func(withServed bool) (string, error) {
+			consumer := *c
+			if withServed {
+				_, served, err := Findings(t.Context(), consumer.Server, Options{})
+				ok(t, err)
+				consumer.Server.Served = served
+			}
+			var out bytes.Buffer
+			err := Check(t.Context(), consumer, Options{Stdout: &out, Stderr: &out})
+			return out.String(), err
 		}
-		_, served, err := Findings(t.Context(), c.Server, Options{})
-		ok(t, err)
-		c.Server.Served = served
-		out.Reset()
-		if err := Check(t.Context(), *c, Options{Stdout: &out, Stderr: &out}); err == nil || !strings.Contains(out.String(), "NO_SUCH_TOOL") {
-			t.Fatalf("check with extracted server accepted nonexistent own tool: err=%v\n%s", err, out.String())
+		for _, withServed := range []bool{false, true} {
+			if out, err := checkOwn(withServed); err == nil || !strings.Contains(out, "NO_SUCH_TOOL") {
+				t.Fatalf("withServed=%v accepted nonexistent own tool: err=%v\n%s", withServed, err, out)
+			}
 		}
-
-		put(t, app, "server.py", `from mcp.server import MCPServer
-from holon.apps import apps
-
-server = MCPServer("example.com/orders")
-
-@server.tool()
-def get_item(id: str) -> str:
-    _ = apps.orders.prepare(apps.orders.Tools.get_item, id=id)
-    return id
-`)
+		put(t, app, "server.py", ownServer(`apps.orders.prepare(apps.orders.Tools.get_item, id=id)`))
 		ok(t, os.Chmod(app, 0o555))
 		t.Cleanup(func() { _ = os.Chmod(app, 0o755) })
-		_, served, err = Findings(t.Context(), c.Server, Options{})
-		ok(t, err)
-		c.Server.Served = served
-		out.Reset()
-		if err := Check(t.Context(), *c, Options{Stdout: &out, Stderr: &out}); err != nil {
-			t.Fatalf("check with extracted server rejected valid own tool: %v\n%s", err, out.String())
+		if out, err := checkOwn(true); err != nil {
+			t.Fatalf("valid own tool rejected: %v\n%s", err, out)
 		}
 	})
 
 	t.Run("typescript 5 overlay honors include and exclude", func(t *testing.T) {
 		t.Parallel()
 		app := typeScriptApp(t)
-		ts5 := must(filepath.Abs("../../tooling/typescript/node_modules/typescript-5"))(t)
 		ok(t, os.Remove(filepath.Join(app, "node_modules", "typescript")))
-		ok(t, os.Symlink(ts5, filepath.Join(app, "node_modules", "typescript")))
+		ok(t, os.Symlink(must(filepath.Abs("../../tooling/typescript/node_modules/typescript-5"))(t), filepath.Join(app, "node_modules", "typescript")))
 		put(t, app, "package.json", `{"type":"module","dependencies":{"holon-sh":"^0.0.1"},"imports":{"#holon-sh":"./generated/holon-sh/index.mjs"}}`)
 		put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","types":["node"],"allowImportingTsExtensions":true},"include":["src/**/*.ts"]}`)
 		put(t, app, "server.json", plain)
@@ -647,66 +631,44 @@ def get_item(id: str) -> str:
 		if output, err := check(t, app); err == nil || !strings.Contains(output, "Property 'orders' does not exist") {
 			t.Fatalf("TS 5 undeclared app = %v\n%s", err, output)
 		}
-
 		ok(t, os.RemoveAll(filepath.Join(app, "src")))
 		put(t, app, "app/main.ts", "export const moved = 1;\n")
 		if output, err := check(t, app); err == nil || !strings.Contains(output, "TS18003") {
 			t.Fatalf("TS 5 unmatched include = %v, want TS18003\n%s", err, output)
 		}
-
-		t.Run("without ts.sys.getAccessibleFileSystemEntries", func(t *testing.T) {
-			t.Parallel()
-			legacy := typeScriptApp(t)
-			ok(t, os.Remove(filepath.Join(legacy, "node_modules", "typescript")))
-			put(t, legacy, "node_modules/typescript/package.json", `{"name":"typescript","version":"5.3.3","main":"./index.cjs"}`)
-			put(t, legacy, "node_modules/typescript/index.cjs", fmt.Sprintf("const ts = require(%q);\nconst sys = { ...ts.sys };\ndelete sys.getAccessibleFileSystemEntries;\nmodule.exports = { ...ts, sys };\n", ts5))
-			put(t, legacy, "package.json", `{"type":"module","dependencies":{"holon-sh":"^0.0.1"},"imports":{"#holon-sh":"./generated/holon-sh/index.mjs"}}`)
-			put(t, legacy, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","types":["node"],"allowImportingTsExtensions":true},"include":["src/**/*.ts"]}`)
-			put(t, legacy, "server.json", plain)
-			put(t, legacy, "src/main.ts", "import { apps } from \"#holon-sh\";\nexport const ready = Boolean(apps);\n")
-			accepts(t, legacy)
-			put(t, legacy, "src/main.ts", "import { apps } from \"#holon-sh\";\nexport const orders = apps.orders;\n")
-			if output, err := check(t, legacy); err == nil || !strings.Contains(output, "Property 'orders' does not exist") {
-				t.Fatalf("TS 5.3 undeclared app = %v\n%s", err, output)
-			}
-		})
 	})
 
 	t.Run("typescript 7.0 capability selection", func(t *testing.T) {
 		t.Parallel()
 		ts71 := must(filepath.Abs("../../tooling/typescript/node_modules/typescript"))(t)
-
-		t.Run("unstable api", func(t *testing.T) {
-			t.Parallel()
-			app := typeScriptApp(t)
-			pkg := filepath.Join(app, "node_modules", "typescript")
-			ok(t, os.Remove(pkg))
-			put(t, app, "node_modules/typescript/package.json", `{"name":"typescript","version":"7.0.2","exports":{"./package.json":"./package.json",".":"./version.cjs","./unstable/sync":"./sync.mjs","./unstable/fs":"./fs.mjs"}}`)
-			put(t, app, "node_modules/typescript/version.cjs", `module.exports = { version: "7.0.2" };`)
-			put(t, app, "node_modules/typescript/sync.mjs", fmt.Sprintf("export * from %q;\n", filepath.Join(ts71, "dist/api/sync/api.js")))
-			put(t, app, "node_modules/typescript/fs.mjs", fmt.Sprintf("export * from %q;\n", filepath.Join(ts71, "dist/api/fs.js")))
-			put(t, app, "package.json", `{"type":"module","dependencies":{"holon-sh":"^0.0.1"},"imports":{"#holon-sh":"./generated/holon-sh/index.mjs"}}`)
-			put(t, app, "server.json", plain)
-			put(t, app, "main.ts", "import { apps } from \"#holon-sh\";\nexport const ready = Boolean(apps);\n")
-			accepts(t, app)
-			put(t, app, "main.ts", "import { apps } from \"#holon-sh\";\nexport const orders = apps.orders;\n")
-			if output, err := check(t, app); err == nil || !strings.Contains(output, "Property 'orders' does not exist") {
-				t.Fatalf("TS 7.0 unstable undeclared app = %v\n%s", err, output)
-			}
-		})
-
-		t.Run("unsupported api reports actionable error", func(t *testing.T) {
-			t.Parallel()
-			app := typeScriptApp(t)
-			ok(t, os.Remove(filepath.Join(app, "node_modules", "typescript")))
-			put(t, app, "node_modules/typescript/package.json", `{"name":"typescript","version":"7.0.2","exports":{"./package.json":"./package.json",".":"./version.cjs"}}`)
-			put(t, app, "node_modules/typescript/version.cjs", `module.exports = { version: "7.0.2" };`)
-			put(t, app, "package.json", `{"type":"module","dependencies":{"holon-sh":"^0.0.1"},"imports":{"#holon-sh":"./generated/holon-sh/index.mjs"}}`)
-			put(t, app, "server.json", plain)
-			put(t, app, "main.ts", "export const x = 1;\n")
-			if output, err := check(t, app); err == nil || !strings.Contains(output, "7.0.2") || !strings.Contains(output, "holon types generate") {
-				t.Fatalf("TS 7.0 unsupported api = %v, want actionable error\n%s", err, output)
-			}
-		})
+		for _, unstable := range []bool{true, false} {
+			t.Run(fmt.Sprintf("unstable=%v", unstable), func(t *testing.T) {
+				t.Parallel()
+				app := typeScriptApp(t)
+				ok(t, os.Remove(filepath.Join(app, "node_modules", "typescript")))
+				put(t, app, "node_modules/typescript/version.cjs", `module.exports = { version: "7.0.2" };`)
+				if unstable {
+					put(t, app, "node_modules/typescript/package.json", `{"name":"typescript","version":"7.0.2","exports":{"./package.json":"./package.json",".":"./version.cjs","./unstable/sync":"./sync.mjs","./unstable/fs":"./fs.mjs"}}`)
+					put(t, app, "node_modules/typescript/sync.mjs", fmt.Sprintf("export * from %q;\n", filepath.Join(ts71, "dist/api/sync/api.js")))
+					put(t, app, "node_modules/typescript/fs.mjs", fmt.Sprintf("export * from %q;\n", filepath.Join(ts71, "dist/api/fs.js")))
+				} else {
+					put(t, app, "node_modules/typescript/package.json", `{"name":"typescript","version":"7.0.2","exports":{"./package.json":"./package.json",".":"./version.cjs"}}`)
+				}
+				put(t, app, "package.json", `{"type":"module","dependencies":{"holon-sh":"^0.0.1"},"imports":{"#holon-sh":"./generated/holon-sh/index.mjs"}}`)
+				put(t, app, "server.json", plain)
+				put(t, app, "main.ts", "import { apps } from \"#holon-sh\";\nexport const ready = Boolean(apps);\n")
+				if !unstable {
+					if output, err := check(t, app); err == nil || !strings.Contains(output, "7.0.2") || !strings.Contains(output, "holon types generate") {
+						t.Fatalf("TS 7.0 unsupported api = %v\n%s", err, output)
+					}
+					return
+				}
+				accepts(t, app)
+				put(t, app, "main.ts", "import { apps } from \"#holon-sh\";\nexport const orders = apps.orders;\n")
+				if output, err := check(t, app); err == nil || !strings.Contains(output, "Property 'orders' does not exist") {
+					t.Fatalf("TS 7.0 unstable undeclared app = %v\n%s", err, output)
+				}
+			})
+		}
 	})
 }

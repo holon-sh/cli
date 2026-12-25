@@ -5,11 +5,23 @@ const [mode, ...args] = process.argv.slice(1); // tsc FLAG... or hooks FILE...
 const overlayDir = process.env.HOLON_CHECK_CLIENTS;
 const outsideRootDir = 6059;
 
-function compile(flags) {
+function tscBin() {
   const manifest = resolve("typescript/package.json"), { bin } = require(manifest);
-  const { error, status } = cp.spawnSync(process.execPath, [p.join(p.dirname(manifest), typeof bin === "string" ? bin : bin.tsc), ...flags], { stdio: "inherit" });
+  return p.join(p.dirname(manifest), typeof bin === "string" ? bin : bin.tsc);
+}
+
+function compile(flags) {
+  const { error, status } = cp.spawnSync(process.execPath, [tscBin(), ...flags], { stdio: "inherit" });
   if (error) throw error;
   process.exitCode = status ?? 1;
+}
+
+function tryResolve(specifier) {
+  try { return resolve(specifier); } catch { return undefined; }
+}
+
+function unsupportedCompilerError(version) {
+  return `checking without generated clients needs TypeScript 5 or TypeScript 7.1 or later; this project has ${version} (run holon types generate first)`;
 }
 
 function readOverlay(root, overlayRoot) {
@@ -26,129 +38,86 @@ function readOverlay(root, overlayRoot) {
   return entries;
 }
 
-function tryResolve(specifier) {
-  try { return resolve(specifier); } catch { return undefined; }
-}
-
-function unsupportedCompilerError(version) {
-  return `checking without generated clients needs TypeScript 5 or TypeScript 7.1 or later; this project has ${version} (run holon types generate first)`;
-}
-
-function readDiskEntries(dir) {
-  try {
-    const files = [], directories = [];
-    for (const dirent of fs.readdirSync(dir, { withFileTypes: true })) {
-      const name = dirent.name;
-      if (name === "." || name === "..") continue;
-      let isFile = dirent.isFile(), isDirectory = dirent.isDirectory();
-      if (dirent.isSymbolicLink()) {
-        try {
-          const stat = fs.statSync(p.join(dir, name));
-          isFile = stat.isFile();
-          isDirectory = stat.isDirectory();
-        } catch {
-          continue;
-        }
+function patchFS(cwd, overlayRoot) {
+  const bases = [...new Set([cwd, process.cwd()])];
+  const { existsSync, statSync, lstatSync, readFileSync, readdirSync, realpathSync } = fs;
+  const realpathNative = realpathSync.native;
+  const remap = target => {
+    if (typeof target !== "string" && !Buffer.isBuffer(target)) return undefined;
+    const text = String(target);
+    for (const base of bases) {
+      const abs = p.resolve(base, text || ".");
+      const rel = p.relative(base, abs);
+      if (rel !== ".." && !rel.startsWith(".." + p.sep) && !p.isAbsolute(rel)) {
+        return { abs: p.join(cwd, rel), mapped: p.join(overlayRoot, rel) };
       }
-      if (isFile) files.push(name);
-      else if (isDirectory) directories.push(name);
     }
-    files.sort();
-    directories.sort();
-    return { files, directories };
-  } catch {
-    return { files: [], directories: [] };
-  }
+  };
+  const onMissing = (fn, use) => (target, opts) => {
+    try {
+      const out = fn(target, opts);
+      if (out !== undefined) return out;
+      const hit = remap(target);
+      return hit && existsSync(hit.mapped) ? use(hit, opts) : undefined;
+    } catch (err) {
+      const hit = err?.code === "ENOENT" && remap(target);
+      if (hit && existsSync(hit.mapped)) return use(hit, opts);
+      throw err;
+    }
+  };
+  const mappedCall = fn => onMissing(fn, (hit, opts) => fn(hit.mapped, opts));
+  const virtualRealpath = fn => onMissing(fn, (hit, opts) => opts === "buffer" || opts?.encoding === "buffer" ? Buffer.from(hit.abs) : hit.abs);
+  fs.existsSync = target => existsSync(target) || Boolean(remap(target) && existsSync(remap(target).mapped));
+  fs.statSync = mappedCall(statSync);
+  fs.lstatSync = mappedCall(lstatSync);
+  fs.readFileSync = mappedCall(readFileSync);
+  fs.realpathSync = virtualRealpath(realpathSync);
+  if (realpathNative) fs.realpathSync.native = virtualRealpath(realpathNative);
+  fs.readdirSync = (target, opts) => {
+    const hit = remap(target);
+    let entries;
+    try {
+      entries = readdirSync(target, opts);
+    } catch (err) {
+      if (err?.code === "ENOENT" && hit && existsSync(hit.mapped)) return readdirSync(hit.mapped, opts);
+      throw err;
+    }
+    if (!hit || !existsSync(hit.mapped)) return entries;
+    try {
+      const seen = new Set(entries.map(e => typeof e === "string" ? e : e.name));
+      for (const extra of readdirSync(hit.mapped, opts)) {
+        if (!seen.has(typeof extra === "string" ? extra : extra.name)) entries.push(extra);
+      }
+    } catch {}
+    return entries;
+  };
 }
 
-function checkWithTS5(ts, cwd, config, entries) {
-  const resolvePath = f => p.resolve(cwd, f || ".");
-  const key = f => {
-    const abs = resolvePath(f);
-    return ts.sys.useCaseSensitiveFileNames ? abs : abs.toLowerCase();
-  };
-  const overlay = new Map();
-  const overlayDirs = new Set();
-  const overlayChildren = new Map();
-  const childrenOf = dir => {
-    const k = key(dir);
-    let child = overlayChildren.get(k);
-    if (!child) {
-      child = { files: new Set(), directories: new Set() };
-      overlayChildren.set(k, child);
-    }
-    return child;
-  };
-  for (const [file, text] of entries) {
-    const abs = resolvePath(file);
-    overlay.set(key(abs), text);
-    childrenOf(p.dirname(abs)).files.add(p.basename(abs));
-    for (let d = p.dirname(abs); d !== cwd && d !== p.dirname(d); d = p.dirname(d)) {
-      overlayDirs.add(key(d));
-      childrenOf(p.dirname(d)).directories.add(p.basename(d));
-    }
-    overlayDirs.add(key(cwd));
+async function checkProject(cwd, config, hooks) {
+  const { version } = require(resolve("typescript/package.json"));
+  if (mode === "hooks" && parseFloat(version) < 7.1) {
+    throw `checking deploy hooks needs TypeScript 7.1 or later; this project has ${version}`;
   }
-  const realpath = f => overlay.has(key(f)) || overlayDirs.has(key(f)) ? resolvePath(f) : (ts.sys.realpath ? ts.sys.realpath(f) : f);
-  const getFileSystemEntries = dir => {
-    const disk = readDiskEntries(resolvePath(dir));
-    const virtual = overlayChildren.get(key(dir));
-    if (!virtual) return disk;
-    return {
-      files: [...new Set([...disk.files, ...virtual.files])].sort(),
-      directories: [...new Set([...disk.directories, ...virtual.directories])].sort(),
-    };
-  };
-  const parseHost = {
-    ...ts.sys,
-    useCaseSensitiveFileNames: ts.sys.useCaseSensitiveFileNames,
-    getCurrentDirectory: () => cwd,
-    fileExists: f => overlay.has(key(f)) || ts.sys.fileExists(f),
-    readFile: (f, enc) => overlay.get(key(f)) ?? ts.sys.readFile(f, enc),
-    readDirectory: (root, exts, excl, incl, depth) => ts.matchFiles(root, exts, excl, incl, ts.sys.useCaseSensitiveFileNames, cwd, depth, getFileSystemEntries, realpath),
-  };
-  const read = ts.readConfigFile(config, parseHost.readFile);
-  let diagnostics;
-  if (read.error) {
-    diagnostics = [read.error];
-  } else {
-    const parsed = ts.parseJsonConfigFileContent(read.config, parseHost, p.dirname(config), { noEmit: true }, config);
-    const host = ts.createCompilerHost(parsed.options);
-    host.getCurrentDirectory = () => cwd;
-    const origFileExists = host.fileExists.bind(host), origReadFile = host.readFile.bind(host);
-    const origDirExists = host.directoryExists?.bind(host), origGetDirs = host.getDirectories?.bind(host), origRealpath = host.realpath?.bind(host);
-    host.fileExists = f => overlay.has(key(f)) || origFileExists(f);
-    host.readFile = f => overlay.get(key(f)) ?? origReadFile(f);
-    host.directoryExists = d => overlayDirs.has(key(d)) || (origDirExists ? origDirExists(d) : false);
-    host.getDirectories = d => {
-      const base = origGetDirs ? origGetDirs(d) : [];
-      const virtual = overlayChildren.get(key(d));
-      return virtual ? [...new Set([...base, ...virtual.directories])].sort() : base;
-    };
-    host.realpath = f => overlay.has(key(f)) || overlayDirs.has(key(f)) ? resolvePath(f) : (origRealpath ? origRealpath(f) : f);
-    const program = ts.createProgram({ rootNames: parsed.fileNames, options: parsed.options, projectReferences: parsed.projectReferences, host });
-    diagnostics = [...parsed.errors, ...ts.getPreEmitDiagnostics(program)];
+  const syncModule = tryResolve("typescript/sync") ?? tryResolve("typescript/unstable/sync");
+  if (!syncModule) {
+    if (!require(resolve("typescript"))?.sys) throw unsupportedCompilerError(version);
+    patchFS(cwd, overlayDir);
+    const bin = tscBin();
+    process.argv = [process.execPath, bin, ...args];
+    require(bin);
+    return;
   }
-  if (diagnostics.length) {
-    process.stdout.write(ts.formatDiagnostics(diagnostics, {
-      getCurrentDirectory: () => cwd,
-      getCanonicalFileName: f => ts.sys.useCaseSensitiveFileNames ? f : f.toLowerCase(),
-      getNewLine: () => "\n",
-    }));
-  }
-  process.exitCode = diagnostics.length ? 2 : 0;
-}
-
-async function checkWithTS7(syncModule, fsModule, version, cwd, config, hooks, entries) {
   const { API, formatDiagnostics } = await import(pathToFileURL(syncModule));
   if (typeof API !== "function" || typeof formatDiagnostics !== "function") {
     throw unsupportedCompilerError(version);
   }
+  const entries = readOverlay(cwd, overlayDir);
   const api = new API({ cwd }), seen = new Set(), found = new Set();
   const report = diagnostics => diagnostics.forEach(diagnostic => found.add(formatDiagnostics([diagnostic], api)));
   let snap;
   try {
     if (entries.length) {
+      const fsModule = tryResolve("typescript/fs") ?? tryResolve("typescript/unstable/fs");
       const fsPkg = fsModule ? await import(pathToFileURL(fsModule)) : undefined;
       if (typeof fsPkg?.createFileSystemLayer !== "function" || typeof api.createSnapshot !== "function") {
         throw unsupportedCompilerError(version);
@@ -190,24 +159,6 @@ async function checkWithTS7(syncModule, fsModule, version, cwd, config, hooks, e
   }
   process.stdout.write([...found].join(""));
   process.exitCode = found.size ? 2 : 0;
-}
-
-async function checkProject(cwd, config, hooks) {
-  const { version } = require(resolve("typescript/package.json"));
-  const entries = readOverlay(cwd, overlayDir);
-  if (mode === "hooks" && parseFloat(version) < 7.1) {
-    throw `checking deploy hooks needs TypeScript 7.1 or later; this project has ${version}`;
-  }
-  const syncModule = tryResolve("typescript/sync") ?? tryResolve("typescript/unstable/sync");
-  if (syncModule) {
-    const fsModule = tryResolve("typescript/fs") ?? tryResolve("typescript/unstable/fs");
-    return checkWithTS7(syncModule, fsModule, version, cwd, config, hooks, entries);
-  }
-  const ts = require(resolve("typescript"));
-  if (ts?.sys && typeof ts.parseJsonConfigFileContent === "function" && typeof ts.createCompilerHost === "function" && typeof ts.createProgram === "function" && typeof ts.matchFiles === "function") {
-    return checkWithTS5(ts, cwd, config, entries);
-  }
-  throw unsupportedCompilerError(version);
 }
 
 function findConfig(directory) {
