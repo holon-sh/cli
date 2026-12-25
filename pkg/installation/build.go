@@ -969,11 +969,14 @@ func (b *buildSession) serve(ctx context.Context, src *sourceBuild, holon, clien
 // stubEmbeds writes to stubs a file for each go:embed pattern under root that matches none, so that a server compiles
 // before the page it embeds is built.
 func stubEmbeds(root, stubs string) error {
+	// The server compiles on Linux, whatever this machine runs.
+	everyTarget := gobuild.Default
+	everyTarget.UseAllFiles = true
 	return filepath.WalkDir(root, func(dir string, entry fs.DirEntry, err error) error {
 		if err != nil || !entry.IsDir() {
 			return err
 		}
-		pkg, _ := gobuild.ImportDir(dir, 0)
+		pkg, _ := everyTarget.ImportDir(dir, 0)
 		for _, pattern := range pkg.EmbedPatterns {
 			pattern = filepath.FromSlash(strings.TrimPrefix(pattern, "all:"))
 			if found, _ := filepath.Glob(filepath.Join(dir, pattern)); len(found) > 0 {

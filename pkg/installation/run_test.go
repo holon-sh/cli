@@ -1266,17 +1266,11 @@ func TestDeployGoSourceApp(t *testing.T) {
 		"package.json": `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-ui":"^0.0.1"}}`,
 		"server.go": `package main
 
-import (
-	"embed"
-
-	holon "github.com/holon-sh/sdk-go"
-)
-
-//go:embed all:dist
-var page embed.FS
+import holon "github.com/holon-sh/sdk-go"
 
 var app = holon.MustNewApp(holon.AppConfig{Page: page})
 `,
+		"page_linux.go": "package main\n\nimport \"embed\"\n\n//go:embed all:dist\nvar page embed.FS\n",
 	})
 	h := newRunHarness(t)
 	h.grantHost = "admin." + h.baseHost
