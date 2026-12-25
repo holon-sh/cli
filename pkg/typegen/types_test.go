@@ -186,6 +186,7 @@ const read: Resources["orders"]["orders://summary"] = await apps.orders.resource
 const bound = createApps({ orders: { endpoint: process.env.ORDERS_MCP_URL! } });
 const paid = async () => { for await (const { data } of await apps.orders.events.subscribe("order.paid", { id: "1" })) return data.caller; };
 const called: { app: string; name: string } = apps.shop.get_order.prepare(input);
+export const filed = apps.orders.attach.prepare({ receipt: { id: "1", mimeType: "text/plain", size: 4, data: "cGFpZA==" } });
 export type Types = [InputTypes["orders"], OutputTypes["orders"], Inputs["shop"]["get_order"], Inputs["pet-shop"]["getPet"]];
 const clients: Apps["orders"][] = [bound.orders, apps.asApp().orders, apps.actAs("user", { actor: "scheduler" }).orders];
 const ask = async (orders: Tools<Contracts["orders"]>) => (await orders.get_order(input)).caller;
@@ -256,7 +257,8 @@ await close();
 	rejectsEachLine(t, app, "wrong.ts", "import { apps, createApps, type Inputs, type Resources } from \"#holon-sh\";\nimport { connect, createApps as bind } from \"#holon-ui\";\nconst { app } = await connect();\n",
 		`apps.orders.get_order({ order: "1" });`, `(await apps.orders.get_order({ id: "1" })).total;`,
 		`(await apps.orders.count()).content;`, `(await apps.orders.ids()).result;`,
-		`apps.orders.attach({ receipt: { id: "1", mimeType: "text/plain", size: 4 } });`,
+		`apps.orders.attach({ receipt: { id: "1", mimeType: "text/plain", size: 4 } });`, `apps.orders.attach({ receipt: { type: "text/plain", size: 4, stream: "paid" } });`,
+		`apps.orders.attach.prepare({ receipt: new Blob(["paid"]) });`,
 		`apps.orders.resources["orders://other"];`, `(await apps.orders.resources["orders://summary"].read()).total;`,
 		`apps.orders.events.subscribe("order.paid", { order: "1" });`, `(await apps["pet-shop"].getPet({ id: "1" })).nmae;`,
 		`apps["pet-shop"].resources["orders://summary"];`, `apps.shop.get_order({ id: "1" });`,
@@ -322,9 +324,14 @@ async def ask(orders: Apps.orders) -> Outputs.orders.get_order:
 async def main() -> None:
     order: Inputs.orders.get_order = {"id": "1"}
     answer = await apps.orders.get_order(**order)
+    receipt = File(b"paid", mime_type="text/plain")
     bound = create_apps({"orders": {"endpoint": os.environ["ORDERS_MCP_URL"]}})
     clients = [bound.orders, apps.using(timeout=30).orders, apps.as_app().orders, apps.act_as("user", actor="scheduler").orders]
-    print(answer, *[(await ask(client))["caller"] for client in clients], prepare(apps.shop.get_order, id="1"), (await apps.orders.attach(receipt=File(b"paid", mime_type="text/plain")))["id"])
+    print(answer, *[(await ask(client))["caller"] for client in clients], prepare(apps.shop.get_order, id="1"), (await apps.orders.attach(receipt=receipt))["id"])
+    try:
+        await apps.orders.tools.call("get_order", {"id": "1", "call": prepare(apps.orders.attach, receipt=receipt)})
+    except ValueError:
+        print("refused")
 asyncio.run(main())
 `)
 	class := ordersMetadata()
@@ -340,7 +347,7 @@ asyncio.run(main())
 	put(t, app, "mypy.py", "raise RuntimeError('local mypy executed')\n")
 	accepts(t, app)
 	ok(t, os.Remove(filepath.Join(app, "mypy.py")))
-	runs(t, app, orders, "{'added': 'later', 'caller': 'example.com/shop@1.2.0'}"+strings.Repeat(" example.com/shop@1.2.0", 4)+" as user via scheduler {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}} paid", filepath.Join(app, ".venv", "bin", "python"), "main.py")
+	runs(t, app, orders, "{'added': 'later', 'caller': 'example.com/shop@1.2.0'}"+strings.Repeat(" example.com/shop@1.2.0", 4)+" as user via scheduler {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}} paid\nrefused", filepath.Join(app, ".venv", "bin", "python"), "main.py")
 	rejectsEachLine(t, app, "wrong.py", "from holon.apps import Apps, Inputs, apps, create_apps\nfrom holon.client import prepare\nasync def wrong() -> None:\n",
 		`    await apps.orders.get_order(order="1")`, `    (await apps.orders.get_order(id="1"))["total"]`,
 		`    (await apps.pet_shop.getPet(id="1"))["nmae"]`, `    pets: Apps.pet_shop = apps.orders`,
