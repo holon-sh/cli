@@ -811,7 +811,7 @@ func TestServerAnswersMakeTheContract(t *testing.T) {
 	}
 }
 
-func liveServer(t *testing.T, name, version string, events bool) *httptest.Server {
+func liveServer(t *testing.T, name, version string, events bool) http.Handler {
 	t.Helper()
 	var opts *mcp.ServerOptions
 	if events {
@@ -839,18 +839,16 @@ func liveServer(t *testing.T, name, version string, events bool) *httptest.Serve
 			return &mcp.ReadResourceResult{}, nil
 		})
 	}
-	served := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
-	t.Cleanup(served.Close)
-	return served
+	return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
 }
 
-func liveServerBehind(t *testing.T, check func(string) bool) *httptest.Server {
+func liveServerBehind(t *testing.T, check func(string) bool) http.Handler {
 	t.Helper()
 	live := liveServer(t, "orders", "99", true)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch auth := r.Header.Get("Authorization"); {
 		case check(auth):
-			live.Config.Handler.ServeHTTP(w, r)
+			live.ServeHTTP(w, r)
 		case r.Header.Get("Mcp-Method") == "":
 			http.Error(w, "bad request", http.StatusBadRequest)
 		case auth == "":
@@ -858,12 +856,10 @@ func liveServerBehind(t *testing.T, check func(string) bool) *httptest.Server {
 		default:
 			http.Error(w, "forbidden", http.StatusForbidden)
 		}
-	}))
-	t.Cleanup(server.Close)
-	return server
+	})
 }
 
-func tokenlessServer(t *testing.T) *httptest.Server {
+func tokenlessServer(t *testing.T) http.Handler {
 	t.Helper()
 	return liveServerBehind(t, func(auth string) bool {
 		if auth != "" {
@@ -874,8 +870,19 @@ func tokenlessServer(t *testing.T) *httptest.Server {
 }
 
 func TestEndpointResolution(t *testing.T) {
-	server := liveServerBehind(t, func(auth string) bool { return auth == "Bearer good-value" })
-	endpoint := server.URL + "/mcp/orders"
+	mux := http.NewServeMux()
+	mux.Handle("orders.example/", liveServerBehind(t, func(auth string) bool { return auth == "Bearer good-value" }))
+	mux.Handle("other.example/", tokenlessServer(t))
+	mux.HandleFunc("named.example/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer secret" {
+			t.Errorf("the named origin received %q", r.Header.Get("Authorization"))
+		}
+		http.Redirect(w, r, "https://other.example", http.StatusTemporaryRedirect)
+	})
+	mux.Handle("live.example/", liveServer(t, "Orders Live", "99", true))
+	mux.Handle("bare.example/", liveServer(t, "bare", "", false))
+	client := httptest.NewTestServer(t, mux).Client()
+	const endpoint = "https://orders.example/mcp/orders"
 	for _, tc := range []struct {
 		name, alias, env, signedIn string
 		wantErr                    bool
@@ -897,7 +904,7 @@ func TestEndpointResolution(t *testing.T) {
 				signedIn = true
 				return tc.signedIn, tc.signInErr
 			}
-			doc, err := ResolveDocument(t.Context(), Source{Alias: tc.alias, Server: Endpoint(endpoint)}, Options{Env: []string{tc.env}, SignIn: signIn})
+			doc, err := ResolveDocument(t.Context(), Source{Alias: tc.alias, Server: Endpoint(endpoint)}, Options{HTTPClient: client, Env: []string{tc.env}, SignIn: signIn})
 			if tc.wantErr {
 				if err == nil || strings.Contains(err.Error(), "-value") || tc.signInErr != nil && !errors.Is(err, tc.signInErr) {
 					t.Fatalf("ResolveDocument = %v, want error without the token", err)
@@ -908,27 +915,17 @@ func TestEndpointResolution(t *testing.T) {
 		})
 	}
 	consumer := func(alias string) Consumer {
-		return Consumer{Name: alias, Dir: t.TempDir(), Targets: []string{TargetPy}, Sources: []Source{{Alias: alias, Server: Endpoint(server.URL)}}}
+		return Consumer{Name: alias, Dir: t.TempDir(), Targets: []string{TargetPy}, Sources: []Source{{Alias: alias, Server: Endpoint("https://orders.example")}}}
 	}
-	if _, err := Prepare(t.Context(), []Consumer{consumer("signed"), consumer("unsigned")}, Options{Env: []string{"SIGNED_MCP_TOKEN=good-value"}}); err == nil {
+	if _, err := Prepare(t.Context(), []Consumer{consumer("signed"), consumer("unsigned")}, Options{HTTPClient: client, Env: []string{"SIGNED_MCP_TOKEN=good-value"}}); err == nil {
 		t.Fatal("Prepare shared a signed consumer's result with an unsigned alias")
 	}
-	other := tokenlessServer(t).URL
-	named := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer secret" {
-			t.Errorf("the named origin received %q", r.Header.Get("Authorization"))
-		}
-		http.Redirect(w, r, other, http.StatusTemporaryRedirect)
-	}))
-	t.Cleanup(named.Close)
 	t.Setenv("DOCS_MCP_TOKEN", "secret")
-	follow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return nil }}
-	must(ResolveDocument(t.Context(), Source{Alias: "docs", Server: Endpoint(named.URL)}, Options{HTTPClient: follow}))(t)
+	follow := &http.Client{Transport: client.Transport, CheckRedirect: func(*http.Request, []*http.Request) error { return nil }}
+	must(ResolveDocument(t.Context(), Source{Alias: "docs", Server: Endpoint("https://named.example")}, Options{HTTPClient: follow}))(t)
 
-	live := liveServer(t, "Orders Live", "99", true)
-	meta := must(ResolveDocument(t.Context(), Source{Server: Endpoint(live.URL)}, Options{HTTPClient: live.Client()}))(t)
-	bareServer := liveServer(t, "bare", "", false)
-	bare := must(ResolveDocument(t.Context(), Source{Server: Endpoint(bareServer.URL)}, Options{HTTPClient: bareServer.Client()}))(t)
+	meta := must(ResolveDocument(t.Context(), Source{Server: Endpoint("https://live.example")}, Options{HTTPClient: client}))(t)
+	bare := must(ResolveDocument(t.Context(), Source{Server: Endpoint("https://bare.example")}, Options{HTTPClient: client}))(t)
 	if meta.Identity != (Identity{"Orders Live", "99"}) || bare.Identity != (Identity{"bare", "0.0.0"}) {
 		t.Fatalf("identities: %+v, %+v", meta.Identity, bare.Identity)
 	}
@@ -938,8 +935,8 @@ func TestEndpointResolution(t *testing.T) {
 	if events := string(mustJSON(t, meta.Schema.Events)); events != `[{"name":"order.opened","inputSchema":{"type":"object"},"payloadSchema":{}},{"name":"order.shipped","inputSchema":{"type":"object","properties":{"id":{"type":"string"}}},"payloadSchema":{"type":"string"}}]` || bare.Schema.Events != nil {
 		t.Fatalf("events = %s, bare = %v", events, bare.Schema.Events)
 	}
-	c := Consumer{Name: "app", Dir: t.TempDir(), Targets: []string{TargetPy}, Sources: []Source{{Server: Endpoint(live.URL)}}}
-	prepared := must(Prepare(t.Context(), []Consumer{c}, Options{HTTPClient: live.Client()}))(t)
+	c := Consumer{Name: "app", Dir: t.TempDir(), Targets: []string{TargetPy}, Sources: []Source{{Server: Endpoint("https://live.example")}}}
+	prepared := must(Prepare(t.Context(), []Consumer{c}, Options{HTTPClient: client}))(t)
 	if ref := prepared.Metadata()["app"].Requires["orders-live"]; prepared.Documents()[ref] == nil {
 		t.Fatalf("alias not derived from serverInfo: %+v", prepared.Metadata()["app"].Requires)
 	}
@@ -947,19 +944,20 @@ func TestEndpointResolution(t *testing.T) {
 
 func TestRegistrySourceResolution(t *testing.T) {
 	identity := Identity{"example.com/orders", "1.0.0"}
-	live := tokenlessServer(t)
 	var record string
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux := http.NewServeMux()
+	mux.Handle("orders.example/", tokenlessServer(t))
+	mux.HandleFunc("registry.example/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.EscapedPath() != "/v0.1/servers/example.com%2Forders/versions/1.0.0" {
 			http.NotFound(w, r)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"server":` + record + `}`))
-	}))
-	t.Cleanup(server.Close)
+	})
+	server := httptest.NewTestServer(t, mux).Client()
 	base := `{"name":"example.com/orders","version":"1.0.0","description":"Orders"`
-	remote := `,"remotes":[{"type":"streamable-http","url":"` + live.URL + `"}]`
+	remote := `,"remotes":[{"type":"streamable-http","url":"https://orders.example"}]`
 	oci := `,"packages":[{"registryType":"oci","identifier":"images.example/orders:1.0.0"}]`
 	wrongIdentity := ordersMetadata()
 	wrongIdentity.Identity.Name = "example.com/other"
@@ -968,20 +966,16 @@ func TestRegistrySourceResolution(t *testing.T) {
 	original := append([]byte(" "), mustJSON(t, ordersMetadata())...)
 	defaultImg := imageTransport(t, ordersMetadata(), false, false)
 	var img http.RoundTripper
-	hosts := map[string]http.RoundTripper{
-		strings.TrimPrefix(server.URL, "https://"): server.Client().Transport,
-		strings.TrimPrefix(live.URL, "http://"):    http.DefaultTransport,
-	}
 	client := &http.Client{Transport: registryResponse(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Host == "images.example" {
+		switch r.URL.Host {
+		case "images.example":
 			return img.RoundTrip(r)
-		}
-		if rt, found := hosts[r.URL.Host]; found {
-			return rt.RoundTrip(r)
+		case "registry.example", "orders.example":
+			return server.Transport.RoundTrip(r)
 		}
 		return nil, fmt.Errorf("unexpected request host: %s", r.URL.Host)
 	})}
-	ref := protocol.RegistryRef{Name: identity.Name, Version: identity.Version, Registry: server.URL}
+	ref := protocol.RegistryRef{Name: identity.Name, Version: identity.Version, Registry: "https://registry.example"}
 	for _, tc := range []struct {
 		name, record, tool string
 		image              http.RoundTripper
