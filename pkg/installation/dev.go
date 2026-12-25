@@ -2,7 +2,7 @@ package installation
 
 import (
 	"archive/tar"
-	"cmp"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,12 +25,10 @@ import (
 	"github.com/moby/patternmatcher"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
-	"oras.land/oras-go/v2"
-	"oras.land/oras-go/v2/registry/remote"
 
-	"github.com/holon-sh/cli/pkg/recipe"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/protocol/recipe"
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
@@ -39,11 +37,7 @@ const (
 	watching    = "Watching for changes."
 )
 
-var (
-	errUnstarted        = errors.New("an app did not start from its source")
-	errSourceSuperseded = errors.New("superseded by a newer save")
-	errSourceUnrecorded = errors.New("no answer within a minute")
-)
+var errUnstarted = errors.New("an app did not start from its source")
 
 type devChange struct {
 	contexts map[string]bool
@@ -271,8 +265,6 @@ type devLoop struct {
 	session            protocol.SessionResponse
 	unapplied, rollout bool
 	sent, hooked       map[string]string
-	recording          map[string]context.CancelCauseFunc
-	records            sync.WaitGroup
 	prepared           map[string]*typegen.Prepared
 	served             map[string]bool
 	unlock             func()
@@ -715,111 +707,65 @@ func (d *devLoop) reload(ctx context.Context, apps []manifestApp) bool {
 
 func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	defer d.output.measure(app.Name, "reload")()
-	directory, err := os.MkdirTemp("", "holon-overlay-")
+	root, err := os.MkdirTemp("", "holon-source-")
 	if err != nil {
 		return err
 	}
-	cleanup, root := func() { _ = os.RemoveAll(directory) }, filepath.Join(directory, "source")
-	var fp string
-	if fp, err = snapshotSource(app, root); err == nil {
-		if prepared := d.prepared[app.Name]; prepared != nil {
-			err = prepared.WriteClients(app.Name, root)
-			if meta := prepared.Metadata()[app.Name]; meta != nil {
-				for _, alias := range slices.Sorted(maps.Keys(meta.Requires)) {
-					fp += "\x00" + alias + "=" + meta.Requires[alias]
-				}
+	defer func() { _ = os.RemoveAll(root) }()
+	fp, err := snapshotSource(app, root)
+	if err != nil {
+		return err
+	}
+	if prepared := d.prepared[app.Name]; prepared != nil {
+		if err := prepared.WriteClients(app.Name, root); err != nil {
+			return err
+		}
+		if meta := prepared.Metadata()[app.Name]; meta != nil {
+			for _, alias := range slices.Sorted(maps.Keys(meta.Requires)) {
+				fp += "\x00" + alias + "=" + meta.Requires[alias]
 			}
 		}
 	}
-	var entry string
-	if err == nil {
-		entry, err = sourceAppEntry(app, root)
+	if err := checkSourceEntry(app, root); err != nil {
+		return err
 	}
-	var plan runtimecontract.Plan
-	var hook []string
-	if err == nil {
-		if plan, hook, err = overlayPlan(root, entry, d.served[app.Name]); err != nil {
-			err = fmt.Errorf("%s: %w", app.Name, err)
-		}
+	steps, err := recipe.Read(os.DirFS(root), recipe.Development)
+	if err != nil {
+		return fmt.Errorf("%s: %w", app.Name, err)
+	}
+	// The pod restarts the app for a page it is asked to build, so an app without a page does not ask.
+	reload := runtimecontract.Reload{
+		Page: d.served[app.Name] && len(steps.Build) != 0,
+		Hook: steps.Hook != nil && d.hooked[app.Name] != fp,
 	}
 	digester := digest.SHA256.Digester()
-	if err == nil {
-		if err = writeHolonFile(root, runtimecontract.PlanFile, plan); err == nil {
-			err = writeStableTar(ctx, digester.Hash(), typegen.TypeOnly, root)
-		}
+	_, _ = fmt.Fprintln(digester.Hash(), reload.Page)
+	if err := writeStableTar(ctx, digester.Hash(), typegen.TypeOnly, root); err != nil {
+		return err
 	}
-	if err == nil && digester.Digest().String() != d.sent[app.Name] {
-		runHook := hook != nil && d.hooked[app.Name] != fp
-		if runHook {
-			plan.Prepare = append(slices.Clone(plan.Prepare), hook)
-			err = writeHolonFile(root, runtimecontract.PlanFile, plan)
-		}
-		d.output.status(app.Name, "building", ansi.ProgramStateWorking)
-		var overlay ocispec.Descriptor
-		var file string
-		var result protocol.ReloadAppResult
-		if err == nil {
-			if overlay, file, err = packOverlay(ctx, root); err == nil {
-				err = d.manager.postOverlay(ctx, d.session.Name, app.Name, "source", file, &result)
-			}
-		}
-		if err == nil {
-			d.sent[app.Name] = digester.Digest().String()
-			if hook == nil {
-				delete(d.hooked, app.Name)
-			} else if runHook {
-				d.hooked[app.Name] = fp
-			}
-			_, _ = io.WriteString(d.output.logs(), result.Output)
-			d.record(ctx, app, overlay, file, cleanup)
-			return nil
-		}
+	sent := digester.Digest().String()
+	if sent == d.sent[app.Name] {
+		return nil
+	}
+	d.output.status(app.Name, "building", ansi.ProgramStateWorking)
+	upload := &imageUpload{buildOptions: d.buildOptions, apps: []string{app.Name}}
+	var result protocol.ReloadAppResult
+	if reload.Source, err = upload.overlay(ctx, app.Name, root); err == nil {
+		err = d.manager.postSource(ctx, d.session.Name, app.Name, "source", reload, &result)
+	}
+	if err != nil {
 		delete(d.sent, app.Name)
 		delete(d.hooked, app.Name)
+		return err
 	}
-	cleanup()
-	return err
-}
-
-func (d *devLoop) record(ctx context.Context, app manifestApp, overlay ocispec.Descriptor, name string, cleanup func()) {
-	if cancel := d.recording[app.Name]; cancel != nil {
-		cancel(errSourceSuperseded)
+	d.sent[app.Name] = sent
+	if steps.Hook == nil {
+		delete(d.hooked, app.Name)
+	} else {
+		d.hooked[app.Name] = fp
 	}
-	ctx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
-	d.recording[app.Name] = cancel
-	timer := time.AfterFunc(time.Minute, func() { cancel(errSourceUnrecorded) })
-	session, upload := d.session.UID, &imageUpload{buildOptions: d.buildOptions, apps: []string{app.Name}}
-	d.records.Go(func() {
-		defer timer.Stop()
-		defer cleanup()
-		uploaded := d.output.measure(app.Name, "source upload")
-		file, err := os.Open(name)
-		if err == nil {
-			defer func() { _ = file.Close() }()
-			err = upload.repository(ctx, app.Name, func(repository *remote.Repository, _ protocol.UploadGrant) error {
-				if _, err := file.Seek(0, io.SeekStart); err != nil {
-					return err
-				}
-				if err := repository.Blobs().Push(ctx, overlay, file); err != nil {
-					return err
-				}
-				manifest, err := oras.PackManifest(ctx, repository, oras.PackManifestVersion1_1, runtimecontract.OverlayMediaType,
-					oras.PackManifestOptions{Layers: []ocispec.Descriptor{overlay}})
-				if err != nil {
-					return err
-				}
-				return repository.Tag(ctx, manifest, session)
-			})
-		}
-		uploaded()
-		if cause := cmp.Or(context.Cause(ctx), err); err != nil && cause != errSourceSuperseded {
-			d.output.mu.Lock()
-			if d.output.rows[app.Name].state != ansi.ProgramStateError {
-				d.output.setLocked(app.Name, fmt.Sprintf("serves this save, but a restart loses it: %v", cause), ansi.ProgramStateError, "")
-			}
-			d.output.mu.Unlock()
-		}
-	})
+	_, _ = io.WriteString(d.output.logs(), result.Output)
+	return nil
 }
 
 func writeHolonFile(root, name string, value any) error {
@@ -895,67 +841,38 @@ func writeStableTar(ctx context.Context, w io.Writer, excluded []string, roots .
 	return tw.Close()
 }
 
-func packOverlay(ctx context.Context, roots ...string) (ocispec.Descriptor, string, error) {
-	name := roots[0] + ".tar.zst"
-	file, err := os.Create(name)
-	if err != nil {
-		return ocispec.Descriptor{}, "", err
-	}
-	defer func() { _ = file.Close() }()
+// packOverlay packs what roots hold into file, where a path in several roots is the first one's.
+func packOverlay(ctx context.Context, file *os.File, roots ...string) (ocispec.Descriptor, error) {
 	digester := digest.SHA256.Digester()
 	compressed, err := zstd.NewWriter(io.MultiWriter(file, digester.Hash()), zstd.WithEncoderConcurrency(1))
 	if err == nil {
 		err = errors.Join(writeStableTar(ctx, compressed, nil, roots...), compressed.Close())
 	}
 	if err != nil {
-		return ocispec.Descriptor{}, "", err
+		return ocispec.Descriptor{}, err
 	}
 	overlay := ocispec.Descriptor{MediaType: runtimecontract.OverlayMediaType, Digest: digester.Digest()}
 	overlay.Size, err = file.Seek(0, io.SeekCurrent)
-	return overlay, name, err
+	return overlay, err
 }
 
-func (m *Client) postOverlay(ctx context.Context, session, app, route, overlay string, result any) error {
-	file, err := os.Open(overlay)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = file.Close() }()
+// postSource asks the app's pod to do what body says with an overlay in the app's repository.
+func (m *Client) postSource(ctx context.Context, session, app, route string, body, result any) error {
 	token, err := m.bearerToken(ctx, "")
 	if err != nil {
 		return err
 	}
-	return m.sendJSON(ctx, apiRequest{
+	data, _ := json.Marshal(body)
+	err = m.sendJSON(ctx, apiRequest{
 		Host:        protocol.DevHost,
 		Path:        path.Join(protocol.APIPathSessions, session, "apps", app, route),
 		Token:       token,
-		Body:        file,
-		ContentType: runtimecontract.OverlayMediaType,
+		Body:        bytes.NewReader(data),
+		ContentType: protocol.MIMEApplicationJSON,
 	}, result)
-}
-
-func overlayPlan(root, entry string, page bool) (runtimecontract.Plan, []string, error) {
-	source := os.DirFS(root)
-	steps, err := recipe.Read(source, entry)
-	if err != nil {
-		return runtimecontract.Plan{}, nil, err
+	// An installation that takes the overlay itself, not its digest, answers this to any other body.
+	if failure, ok := errors.AsType[*httpError](err); ok && failure.Message == "the body must be "+runtimecontract.OverlayMediaType {
+		failure.Message = "this installation is too old for this version of holon; upgrade the installation"
 	}
-	inputs := digest.SHA256.Digester()
-	for _, name := range steps.Inputs {
-		data, err := fs.ReadFile(source, name)
-		if err != nil {
-			return runtimecontract.Plan{}, nil, err
-		}
-		_, _ = fmt.Fprintf(inputs.Hash(), "%s\x00%d\x00", name, len(data))
-		_, _ = inputs.Hash().Write(data)
-	}
-	plan := runtimecontract.Plan{
-		Install: runtimecontract.Install{Inputs: inputs.Digest().String(), Commands: steps.Install},
-		Prepare: steps.Compile,
-		Start:   steps.Start,
-	}
-	if page {
-		plan.Prepare = slices.Concat(steps.Build, steps.Compile)
-	}
-	return plan, steps.PreDeploy, nil
+	return err
 }
