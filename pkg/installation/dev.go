@@ -59,7 +59,7 @@ func watchFiles() (fileWatcher, error) {
 type devWatcher struct {
 	watcher     fileWatcher
 	metadata    map[string]bool
-	contexts    map[string][]string
+	contexts    map[string]string
 	discoverDir string
 	discovered  string
 	changes     chan devChange
@@ -94,7 +94,7 @@ func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), out
 		}
 	}
 	w := &devWatcher{
-		watcher: watcher, metadata: metadata, contexts: map[string][]string{}, discovered: fmt.Sprint(manifest.discovered, nil),
+		watcher: watcher, metadata: metadata, contexts: map[string]string{}, discovered: fmt.Sprint(manifest.discovered, nil),
 		changes: make(chan devChange), output: output, done: make(chan struct{}),
 	}
 	if manifest.discovers {
@@ -109,9 +109,7 @@ func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), out
 		}
 		canonPath := canonicalDir(app.Path)
 		w.metadata[filepath.Join(canonPath, "server.json")] = true
-		if !slices.Contains(w.contexts[canonPath], app.Path) {
-			w.contexts[canonPath] = append(w.contexts[canonPath], app.Path)
-		}
+		w.contexts[app.Path] = canonPath
 		rules, rErr := typegen.ReadSourceRules(canonPath)
 		if rErr == nil {
 			rErr = w.watchTree(rules, canonPath)
@@ -204,7 +202,7 @@ func (w *devWatcher) run() {
 				continue
 			}
 			pending.manifest = pending.manifest || w.metadata[p]
-			for canonRoot, appPaths := range w.contexts {
+			for appPath, canonRoot := range w.contexts {
 				if rel, _ := filepath.Rel(canonRoot, p); !filepath.IsLocal(rel) {
 					continue
 				}
@@ -217,18 +215,14 @@ func (w *devWatcher) run() {
 				}
 				if err == nil {
 					if slices.Contains([]string{dockerignoreFile, ".gitignore", ".gitmodules", ".git"}, filepath.Base(p)) {
-						for _, appPath := range appPaths {
-							pending.contexts[appPath] = true
-						}
+						pending.contexts[appPath] = true
 						err = w.watchTree(rules, filepath.Dir(p))
 					} else {
 						if dir && !below && event.Op.Has(fsnotify.Create) {
 							err = w.watchTree(rules, p)
 						}
 						if !ignored {
-							for _, appPath := range appPaths {
-								pending.contexts[appPath] = true
-							}
+							pending.contexts[appPath] = true
 						}
 					}
 				}
