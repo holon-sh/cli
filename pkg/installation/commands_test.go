@@ -520,6 +520,8 @@ func TestServerJSONSchema(t *testing.T) {
 		{`"requires":{},"reach":"person"`, true}, {`"requires":{},"reach":"everyone"`, false},
 		{`"requires":{},"wellKnown":["oauth-protected-resource"]`, true}, {`"requires":{},"wellKnown":["oauth-protected-resource/mcp"]`, false},
 		{`"requires":{},"bindings":["postgres"]`, true}, {`"requires":{},"bindings":["Bad_Name"]`, false},
+		{`"bindings":["db"],"bindingSettings":{"db":{"connection_limit":5}}`, true},
+		{`"bindings":["db"],"bindingSettings":{"db":{"connection_limit":"5"}}`, false},
 		{`"requires":{},"bindings":["db","db"]`, false}, {`"binding":true`, true}, {`"binding":"yes"`, false},
 	} {
 		var value any

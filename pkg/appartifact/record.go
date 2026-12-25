@@ -39,6 +39,9 @@ func validate(r protocol.BuildRecord) error {
 	if len(r.Runtime.Bindings) > 64 || !protocol.ValidAppNames(r.Runtime.Bindings) || slices.Contains(r.Runtime.Bindings, r.AppName) {
 		return errors.New("app build bindings must contain at most 64 unique, valid app names without self-reference")
 	}
+	if !protocol.ValidBindingSettings(r.Runtime.Bindings, r.Runtime.BindingSettings) {
+		return errors.New("app build binding settings must name declared bindings and valid parameters")
+	}
 	for name, input := range r.Runtime.Env {
 		if !protocol.ValidEnvName(name) {
 			return fmt.Errorf("invalid input %q", name)

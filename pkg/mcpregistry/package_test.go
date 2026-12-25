@@ -161,6 +161,9 @@ func TestDescriptorBindingsAndProvider(t *testing.T) {
 		{"duplicate binding", "", `"bindings":["db","db"]`, nil, false, true},
 		{"too many bindings", "", `"bindings":[` + strings.Join(tooMany, ",") + `]`, nil, false, true},
 		{"requires and bindings overlap", "", `"requires":{"db":{}},"bindings":["db"]`, nil, false, true},
+		{"settings on a binding", "", `"bindings":["db"],"bindingSettings":{"db":{"connection_limit":5}}`, []string{"db"}, false, false},
+		{"settings on an app it does not bind", "", `"bindings":["db"],"bindingSettings":{"cache":{"connection_limit":5}}`, nil, false, true},
+		{"setting that is not a whole number", "", `"bindings":["db"],"bindingSettings":{"db":{"connection_limit":"5"}}`, nil, false, true},
 		{"binding with wellKnown", "", `"binding":true,"wellKnown":["oauth-protected-resource"]`, nil, false, true},
 		{"remote-only binding", remote, `"binding":true`, nil, false, true},
 	} {
@@ -176,6 +179,9 @@ func TestDescriptorBindingsAndProvider(t *testing.T) {
 			d.Declare(&rt)
 			if !slices.Equal(rt.Bindings, tc.wantBindings) || rt.Binding != tc.wantProvider {
 				t.Fatalf("Declare = %v/%t, want %v/%t", rt.Bindings, rt.Binding, tc.wantBindings, tc.wantProvider)
+			}
+			if want := strings.Contains(tc.holon, "bindingSettings"); (rt.BindingSettings["db"]["connection_limit"] == 5) != want {
+				t.Fatalf("Declare binding settings = %v, want set=%t", rt.BindingSettings, want)
 			}
 		})
 	}
