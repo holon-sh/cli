@@ -602,6 +602,7 @@ type buildFixture struct {
 	mu                    sync.Mutex
 	sessions, deleted     int
 	running               []protocol.App
+	started               map[string]bool
 	calls                 []buildCall
 }
 
@@ -635,7 +636,7 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 		name := toolArgs(r)["app"]
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		if !slices.ContainsFunc(f.running, func(a protocol.App) bool { return !a.Source && a.Name == name }) {
+		if !slices.ContainsFunc(f.running, func(a protocol.App) bool { return a.Name == name && (!a.Source || f.started[a.Name]) }) {
 			http.NotFound(w, r)
 			return
 		}
@@ -651,6 +652,21 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 		f.mu.Unlock()
 		writeJSON(w, protocol.DeleteSessionResult{Deleted: true})
 	}, protocol.ToolGetSession, protocol.ToolDeleteSession)
+	h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || r.PathValue("id") != buildSessionName {
+			t.Errorf("source request for %s: %v", r.PathValue("id"), err)
+			return
+		}
+		call := buildCall{app: r.PathValue("app"), files: overlayEntries(t, body)}
+		if err := json.Unmarshal(call.files[runtimecontract.PlanFile], &call.plan); err != nil {
+			t.Error(err)
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.calls, f.started = append(f.calls, call), map[string]bool{call.app: true}
+		writeJSON(w, protocol.ReloadAppResult{})
+	})
 	h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/build", func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
 		if err != nil || r.PathValue("id") != buildSessionName {

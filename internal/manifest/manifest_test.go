@@ -60,6 +60,17 @@ func TestDiscoverApps(t *testing.T) {
 		if _, err := DiscoverApps(dir); err == nil || !strings.Contains(err.Error(), "list the ones to run") {
 			t.Fatalf("with another app in a folder err = %v", err)
 		}
+
+		goDir := filepath.Join(t.TempDir(), "checkout-456")
+		testfiles.Write(t, goDir, map[string]string{
+			"go.mod":       "module example.com/orders_api\n\ngo 1.27.0\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n",
+			"package.json": `{"name":"web","private":true}`,
+			"server.go":    "package main\n",
+		})
+		got, err = DiscoverApps(goDir)
+		if want := []App{{Name: "orders-api", Path: goDir}}; err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("go single app = %+v, %v; want %+v", got, err, want)
+		}
 	})
 
 	t.Run("single app falls back to bare name and directory name", func(t *testing.T) {
@@ -118,6 +129,12 @@ func TestDiscoverApps(t *testing.T) {
 			"site/package.json":        `{"dependencies":{"holon-sh":"^0.0.1"},"overrides":{"@modelcontextprotocol/server":"2.6.0"}}`,
 			"tool/server.go":           "package main\n",
 			"tool/package.json":        `{"dependencies":{"@modelcontextprotocol/server":"^2.6.0"}}`,
+			"plain/server.go":          "package main\n",
+			"plain/go.mod":             "module example.com/plain\n\ngo 1.27.0\n",
+			"gamma/server.go":          "package main\n",
+			"gamma/go.mod":             "module example.com/gamma\n\ngo 1.27.0\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n",
+			"delta/server.go":          "package main\n",
+			"delta/go.mod":             "module example.com/delta\n\ngo 1.27.0\n\nrequire github.com/modelcontextprotocol/go-sdk v1.9.1\n",
 			".hidden/server.json":      `{"name":"io.github.acme/hidden","version":"1.0.0"}`,
 			"node_modules/server.json": `{"name":"io.github.acme/mod","version":"1.0.0"}`,
 			"Bad_Name/server.json":     `{"name":"io.github.acme/bad","version":"1.0.0"}`,
@@ -142,6 +159,8 @@ func TestDiscoverApps(t *testing.T) {
 		want := []App{
 			{Name: "alpha", Path: filepath.Join(root, "alpha")},
 			{Name: "beta", Path: filepath.Join(root, "beta")},
+			{Name: "delta", Path: filepath.Join(root, "delta")},
+			{Name: "gamma", Path: filepath.Join(root, "gamma")},
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("got = %+v, want %+v", got, want)

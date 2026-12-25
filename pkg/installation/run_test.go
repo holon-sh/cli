@@ -885,3 +885,66 @@ func TestDeployFindsApps(t *testing.T) {
 		}
 	}
 }
+
+func TestDeployGoSourceApp(t *testing.T) {
+	t.Setenv("PATH", "")
+	root := filepath.Join(t.TempDir(), "orders")
+	testfiles.Write(t, root, map[string]string{
+		"go.mod":       "module example.com/orders\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n",
+		"package.json": `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-ui":"^0.0.1"}}`,
+		"server.go": `package main
+
+import holon "github.com/holon-sh/sdk-go"
+
+var app = holon.MustNewApp(holon.AppConfig{Page: page})
+`,
+		"page_linux.go": "package main\n\nimport \"embed\"\n\n//go:embed all:dist dist/index.html\nvar page embed.FS\n",
+	})
+	h := newRunHarness(t)
+	h.grantHost = "admin." + h.baseHost
+	builds := serveBuilds(t, h)
+	var deployed []protocol.App
+	h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
+		if toolName(r) == protocol.ToolUpdateSession {
+			var input protocol.UpdateSessionRequest
+			ok(t, json.NewDecoder(r.Body).Decode(&input))
+			deployed = input.Desired.Apps
+		} else if len(deployed) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		writeJSON(w, protocol.SessionResponse{
+			Name: protocol.ProductionName, UID: "production-uid", Apps: deployed, Generation: 1, Revision: "1",
+			Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}},
+		})
+	}, protocol.ToolGetSession, protocol.ToolUpdateSession)
+	h.start(t)
+
+	ok(t, executeCommand(t.Context(), []string{"deploy", "orders=" + root}, nil, nil, h.run))
+	builds.mu.Lock()
+	defer builds.mu.Unlock()
+	if len(deployed) != 1 || len(builds.calls) != 2 {
+		t.Fatalf("deployed %d apps from %d builds, want one from a contract and a build", len(deployed), len(builds.calls))
+	}
+	compile, start := []string{"go", "build", "-buildvcs=false", "-trimpath", "-ldflags=-s -w", "-o", ".holon/server", "."}, []string{".holon/server"}
+	install := runtimecontract.Install{Commands: [][]string{{"go", "mod", "download"}, {"npm", "install"}}}
+	contract, build := builds.calls[0], builds.calls[1]
+	if want := (runtimecontract.Plan{Install: install, Prepare: [][]string{compile}, Start: start}); !reflect.DeepEqual(contract.plan, want) {
+		t.Errorf("contract plan = %+v, want %+v", contract.plan, want)
+	}
+	if _, stubbed := contract.files["dist/index.html"]; !stubbed {
+		t.Error("the server compiles for its contract without a stand-in for the page it embeds")
+	}
+	if want := (runtimecontract.Plan{Install: install, Prepare: [][]string{{"npm", "run", "build"}, {"rm", "-rf", "node_modules"}, compile}}); !reflect.DeepEqual(build.plan, want) {
+		t.Errorf("build plan = %+v, want %+v", build.plan, want)
+	}
+	if want := (runtimecontract.Build{Freeze: &runtimecontract.Freeze{Dependencies: start}, Run: []string{"go", "vet", "./..."}}); !reflect.DeepEqual(build.build, want) {
+		t.Errorf("build = %+v, want %+v", build.build, want)
+	}
+	if _, stubbed := build.files["dist/index.html"]; stubbed || !hasClient(build.files, "generated/holon-ui", "lookup") {
+		t.Errorf("the page build holds a stand-in page (%t) or lacks its typed client", stubbed)
+	}
+	if _, _, config := assembledImage(t, h.registry, deployed[0].Image); !slices.Equal(config.Config.Entrypoint, start) || config.Config.Cmd != nil {
+		t.Errorf("entrypoint = %v, cmd = %v; want %v, nil", config.Config.Entrypoint, config.Config.Cmd, start)
+	}
+}

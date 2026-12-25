@@ -19,6 +19,7 @@ curl -fsSL https://holonlabs.ai/install.sh | sh
 ### Create an app
 
 ```sh
+holon init foo --lang go  # go
 holon init foo --lang py  # python
 holon init foo --lang ts  # typescript
 ```
