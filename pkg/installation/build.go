@@ -887,7 +887,8 @@ func (b *buildSession) extract(ctx context.Context, language, toolingDir, client
 			}
 			for _, s := range b.sources {
 				if s.app.Path == args[0] && served.Signatures != nil {
-					if err := writeHolonFile(s.root, ".holon/signatures.json", served.Signatures); err != nil {
+					holon := filepath.Join(s.root, ".holon")
+					if err := errors.Join(os.MkdirAll(holon, 0o755), os.WriteFile(filepath.Join(holon, "signatures.json"), served.Signatures, 0o644)); err != nil {
 						return err
 					}
 				}

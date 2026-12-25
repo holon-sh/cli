@@ -2,9 +2,7 @@ package installation
 
 import (
 	"archive/tar"
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -768,12 +766,6 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	return nil
 }
 
-func writeHolonFile(root, name string, value any) error {
-	data, _ := json.Marshal(value)
-	target := filepath.Join(root, filepath.FromSlash(name))
-	return errors.Join(os.MkdirAll(filepath.Dir(target), 0o755), os.WriteFile(target, data, 0o644))
-}
-
 func writeStableTar(ctx context.Context, w io.Writer, excluded []string, roots ...string) error {
 	matcher, err := patternmatcher.New(excluded)
 	if err != nil {
@@ -862,14 +854,7 @@ func (m *Client) postSource(ctx context.Context, session, app, route string, bod
 	if err != nil {
 		return err
 	}
-	data, _ := json.Marshal(body)
-	err = m.sendJSON(ctx, apiRequest{
-		Host:        protocol.DevHost,
-		Path:        path.Join(protocol.APIPathSessions, session, "apps", app, route),
-		Token:       token,
-		Body:        bytes.NewReader(data),
-		ContentType: protocol.MIMEApplicationJSON,
-	}, result)
+	err = m.sendJSON(ctx, protocol.DevHost, path.Join(protocol.APIPathSessions, session, "apps", app, route), token, body, result)
 	// An installation that takes the overlay itself, not its digest, answers this to any other body.
 	if failure, ok := errors.AsType[*httpError](err); ok && failure.Message == "the body must be "+runtimecontract.OverlayMediaType {
 		failure.Message = "this installation is too old for this version of holon; upgrade the installation"
