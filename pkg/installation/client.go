@@ -82,10 +82,6 @@ func (e *httpError) Error() string {
 	return strings.TrimSuffix(fmt.Sprintf("control API request returned status %d (%s): %s", e.StatusCode, e.Code, e.Message), ": ")
 }
 
-type roundTripFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
 func signedOut(err error) bool {
 	return errors.Is(err, errReauthenticationRequired) || errors.Is(err, errNotAuthenticated) || errors.Is(err, errEndpointChanged)
 }
@@ -878,7 +874,7 @@ func (m *Client) control(ctx context.Context, host protocol.Host) (*mcp.ClientSe
 	origin, _ := protocol.HostOrigin(m.baseURL, host, "")
 	client := *m.httpClient
 	base := cmp.Or(client.Transport, http.DefaultTransport)
-	client.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+	client.Transport = clientutil.RoundTripFunc(func(request *http.Request) (*http.Response, error) {
 		token, _ := request.Context().Value(bearerKey{}).(string)
 		request = clientutil.Bearer(request, origin, token)
 		request.Header.Set(protocol.HeaderInstallationUID, m.info.Installation.UID)
