@@ -47,6 +47,7 @@ var (
 	}
 	pythonKeywords = []string{"and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield"}
 	pythonClass    = regexp.MustCompile(`(?m)^class (\w+):\n    def __init__\(self, caller: Caller\)`)
+	pythonReserved = regexp.MustCompile(`(?m)^    async def (tools|tasks|resources|events)\(`)
 )
 
 func findUp(dir string, rels ...string) string {
@@ -373,47 +374,64 @@ const (
 `
 	pythonEmpty = pythonUnlisted + `
 
-apps = create_apps = Apps = Inputs = Outputs = InputTypes = OutputTypes = _Unlisted()
+apps = create_apps = Apps = Clients = Inputs = Outputs = InputTypes = OutputTypes = _Unlisted()
 `
 )
 
 type pythonEntry struct {
 	Package, Alias, Class string
 	Annotations           map[string]json.RawMessage
+	Tools, Others         bool
 }
 
 var pythonIndex = parseTemplate(`from collections.abc import Mapping as _Mapping
 from typing import TypeAlias as _TypeAlias
 
-from holon.client import App as _App
+from holon.client import ActAs as _ActAs
+from holon.client import Acting as _Acting
+{{if .Apps}}from holon.client import App as _App
+{{end}}from holon.client import AsApp as _AsApp
 from holon.client import Binding as _Binding
 {{if .Own.Class}}from holon.client import Own as _Own
+{{end}}{{if .Apps}}from holon.client import Tools as _Tools
 {{end}}
 {{range .Packages}}from . import {{.}} as _{{.}}
 {{end}}{{if and .Own.Alias (not .Own.Class)}}
 
-` + pythonUnlisted + `{{end}}
+`+pythonUnlisted+`{{end}}
 
-class _Apps:
-    def __init__(self, bindings: _Mapping[str, _Binding] | None = None) -> None:
+class Apps:
+{{range .Apps}}    class {{.Package}}(_App, _{{.Package}}.{{.Class}}):{{if .Others}}  # type: ignore[misc]{{end}}
+        tools: _Tools[_{{.Package}}.{{.Class}}]{{if .Tools}}  # type: ignore[assignment]{{end}}
+
+{{end}}{{if .Own.Class}}    class {{.Own.Package}}(_Own, _{{.Own.Package}}.{{.Own.Class}}, app={{literal .Own.Alias}}):{{if .Own.Tools}}  # type: ignore[misc]{{end}}
+        pass
+{{else if .Own.Alias}}    {{.Own.Package}} = _Unlisted()
+{{else if not .Apps}}    pass
+{{end}}
+
+class Clients:
+    def __init__(self, bindings: _Mapping[str, _Binding] | None = None, acting: _Acting | None = None) -> None:
 {{with .Apps}}        identity = {{literal $.Identity}}
-{{range .}}        self.{{.Package}} = _App(identity, {{literal .Alias}}, _{{.Package}}.{{.Class}}, bindings{{with .Annotations}}, annotations={{literal .}}{{end}})
-{{end}}{{end}}{{if .Own.Class}}        self.{{.Own.Package}} = _Own({{literal .Own.Alias}}, _{{.Own.Package}}.{{.Own.Class}})
-{{else if .Own.Alias}}        self.{{.Own.Package}} = _Unlisted()
+{{range .}}        self.{{.Package}} = Apps.{{.Package}}(identity, {{literal .Alias}}, bindings{{with .Annotations}}, annotations={{literal .}}{{end}}, acting=acting)
+{{end}}{{end}}{{if .Own.Alias}}        self.{{.Own.Package}} = Apps.{{.Own.Package}}
 {{else if not .Apps}}        pass
 {{end}}
+
+class _Apps(Clients):
+    def act_as(self, subject: str, *, actor: str | None = None) -> Clients:
+        return Clients(acting=_ActAs(subject, actor))
+
+    def as_app(self) -> Clients:
+        return Clients(acting=_AsApp())
+
 
 apps = _Apps()
 
 
-def create_apps(bindings: _Mapping[str, _Binding]) -> _Apps:
-    return _Apps(bindings)
-
-
-class Apps:
-{{range .Apps}}    {{.Package}}: _TypeAlias = _App[_{{.Package}}.{{.Class}}]
-{{else}}    pass
-{{end}}{{range $types := .Types}}
+def create_apps(bindings: _Mapping[str, _Binding]) -> Clients:
+    return Clients(bindings)
+{{range $types := .Types}}
 
 class {{$types}}:
 {{range $.Apps}}    {{.Package}}: _TypeAlias = _{{.Package}}.{{$types}}
@@ -422,12 +440,6 @@ class {{$types}}:
 
 func pythonSlot(identity Identity, own string, unread bool, contracts map[string]*Contract) (map[string][]byte, error) {
 	slot := slotFiles{TargetPy, map[string][]byte{}, map[string]string{}}
-	addClass := func(dir, name, list string, tools []Tool) (string, error) {
-		if err := slot.add(dir, name, list, tools); err != nil {
-			return "", err
-		}
-		return string(pythonClass.FindSubmatch(slot.files[dir+"/"+pythonModule])[1]), nil
-	}
 	index := struct {
 		Identity        Identity
 		Apps            []pythonEntry
@@ -436,7 +448,7 @@ func pythonSlot(identity Identity, own string, unread bool, contracts map[string
 	}{Identity: identity, Types: []string{"Inputs", "Outputs", "InputTypes", "OutputTypes"}}
 	for _, alias := range slices.Sorted(maps.Keys(contracts)) {
 		pkg := strings.ReplaceAll(alias, "-", "_")
-		if slices.Contains(pythonKeywords, pkg) {
+		if slices.Contains(pythonKeywords, pkg) || pkg == "act_as" || pkg == "as_app" {
 			pkg += "_"
 		}
 		entry, contract := pythonEntry{Package: pkg, Alias: alias}, contracts[alias]
@@ -444,9 +456,14 @@ func pythonSlot(identity Identity, own string, unread bool, contracts map[string
 			index.Own = entry
 			continue
 		}
-		var err error
-		if entry.Class, err = addClass(entry.Package, alias, "the tools of alias "+alias, contract.Tools); err != nil {
+		if err := slot.add(pkg, alias, "the tools of alias "+alias, contract.Tools); err != nil {
 			return nil, err
+		}
+		module := slot.files[pkg+"/"+pythonModule]
+		entry.Class = string(pythonClass.FindSubmatch(module)[1])
+		for _, reserved := range pythonReserved.FindAllSubmatch(module, -1) {
+			named := string(reserved[1]) == "tools"
+			entry.Tools, entry.Others = entry.Tools || named, entry.Others || !named
 		}
 		if alias == own {
 			index.Own = entry

@@ -290,29 +290,31 @@ func TestPythonClients(t *testing.T) {
 	app, orders := pythonApp(t), ordersServer(t)
 	put(t, app, "server.py", `from mcp.server import MCPServer
 from holon.apps import Apps, Inputs, InputTypes, Outputs, OutputTypes, apps, create_apps
-CALL = apps.shop.prepare(apps.shop.Tools.get_order, id="1")
+CALL = apps.shop.tools.prepare(apps.shop.get_order, id="1")
 server = MCPServer("example.com/shop", version="1.2.0", description="Shop")
 @server.tool()
 async def get_order(id: str) -> str:
-    return (await apps.orders.tools.get_order(id=id))["caller"]
+    return (await apps.orders.get_order(id=id))["caller"]
 `)
 	put(t, app, "main.py", `import asyncio, os
 from holon.apps import Apps, Inputs, InputTypes, Outputs, OutputTypes, apps, create_apps
-TYPES = (InputTypes.orders, OutputTypes.orders, Inputs.pet_shop.getPet, apps.class_.Tools.lookup)
+TYPES = (InputTypes.orders, OutputTypes.orders, Inputs.pet_shop.getPet, apps.class_.lookup, apps.class_.tools.using().tools, apps.class_.tools.using().tasks, apps.act_as_.lookup)
 async def ask(orders: Apps.orders) -> Outputs.orders.get_order:
-    return await orders.tools.get_order(id="1")
+    return await orders.get_order(id="1")
 async def main() -> None:
     order: Inputs.orders.get_order = {"id": "1"}
-    answer = await apps.orders.tools.get_order(**order)
+    answer = await apps.orders.get_order(**order)
+    as_user = await apps.act_as("user", actor="scheduler").orders.get_order(**order)
+    as_app = await ask(apps.as_app().orders)
     bound = await ask(create_apps({"orders": {"endpoint": os.environ.pop("ORDERS_MCP_URL")}}).orders)
-    print(answer, bound["caller"], apps.shop.prepare(apps.shop.Tools.get_order, id="1"))
+    print(answer, as_user == as_app == answer, bound["caller"], apps.shop.tools.prepare(apps.shop.get_order, id="1"))
 asyncio.run(main())
 `)
 	class := ordersMetadata()
-	class.Schema.Tools = []Tool{lookupTool, statusTool}
+	class.Schema.Tools = []Tool{lookupTool, statusTool, {Name: "tools", Input: statusTool.Input}, {Name: "tasks", Input: statusTool.Input}}
 	class.Schema.Tools[0].Annotations, class.Schema.Tools[1].Annotations = json.RawMessage(`{"list":[true,null,42.5]}`), json.RawMessage(" null ")
 	for range 2 {
-		generateShop(t, app, "till", "shop", orders, Source{Alias: "class", Server: must(NewDocument(class))(t)})
+		generateShop(t, app, "till", "shop", orders, Source{Alias: "class", Server: must(NewDocument(class))(t)}, Source{Alias: "act-as", Server: must(NewDocument(ordersMetadata()))(t)})
 	}
 	if _, err := os.Stat(filepath.Join(app, "holon", "apps", "orders_events")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unexpected Python events package: %v", err)
@@ -323,12 +325,13 @@ asyncio.run(main())
 	if index := read(t, app, "holon/apps/__init__.py"); !strings.Contains(index, `annotations={"get_order": {"idempotentHint": False, "readOnlyHint": True}}`) {
 		t.Fatalf("the client does not carry the tool's annotations:\n%s", index)
 	}
-	runs(t, app, orders, "{'added': 'later', 'caller': 'example.com/shop@1.2.0'} example.com/shop@1.2.0 {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}}", filepath.Join(app, ".venv", "bin", "python"), "main.py")
+	runs(t, app, orders, "{'added': 'later', 'caller': 'example.com/shop@1.2.0'} True example.com/shop@1.2.0 {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}}", filepath.Join(app, ".venv", "bin", "python"), "main.py")
 	rejectsEachLine(t, app, "wrong.py", "from holon.apps import Apps, Inputs, apps, create_apps\nasync def wrong() -> None:\n",
-		`    await apps.orders.tools.get_order(order="1")`, `    (await apps.orders.tools.get_order(id="1"))["total"]`,
-		`    (await apps.pet_shop.tools.getPet(id="1"))["nmae"]`, `    pets: Apps.pet_shop = apps.orders`,
-		`    apps.shop.tools`, `    apps.shop.prepare(apps.shop.Tools.get_order, order="1")`,
-		`    apps.shop.prepare(apps.orders.Tools.get_order, id="1")`, `    order: Inputs.orders.get_order = {"order": "1"}`,
+		`    await apps.orders.get_order(order="1")`, `    (await apps.orders.get_order(id="1"))["total"]`,
+		`    (await apps.pet_shop.getPet(id="1"))["nmae"]`, `    pets: Apps.pet_shop = apps.orders`,
+		`    await apps.shop.get_order(id="1")`, `    apps.shop.tools.prepare(apps.shop.get_order, order="1")`,
+		`    await apps.orders.tools.call(apps.orders.get_order, order="1")`, `    order: Inputs.orders.get_order = {"order": "1"}`,
+		`    await apps.class_.tasks()`,
 	)
 	ok(t, must(Prepare(t.Context(), []Consumer{{Name: "till", Alias: "shop", Dir: app, Targets: []string{TargetPy}, ServerUnread: true}}, Options{}))(t).WriteClients("till", app))
 	must(ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{}))(t)
@@ -359,12 +362,12 @@ app = App("example.com/reader", version="1.0.0", description="Reads items.")
 @app.fn.read
 async def read_ok(id: str) -> str:
     """Read an item."""
-    return (await apps.orders.tools.get_item(id=id))["id"]
+    return (await apps.orders.get_item(id=id))["id"]
 
 @app.fn.read
 async def read_bad(id: str) -> str:
     """Try to delete an item."""
-    return (await apps.orders.tools.delete_item(id=id))["id"]
+    return (await apps.orders.delete_item(id=id))["id"]
 
 async def main() -> None:
     got = await read_ok(id="1")

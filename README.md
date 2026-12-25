@@ -68,15 +68,15 @@ Call the server. A wrong tool name or argument is a type error.
 ```python
 from holon.apps import apps
 
-await apps.huggingface.tools.hub_repo_search(query="llama")
+await apps.huggingface.hub_repo_search(query="llama")
 
-await apps.huggingface.tools.hub_repo_search(limit="3")
+await apps.huggingface.hub_repo_search(limit="3")
 # error: Argument "limit" to "hub_repo_search" of "Huggingface" has incompatible type "str"; expected "float"  [arg-type]
 
-await apps.huggingface.tools.hub_repo_details()
+await apps.huggingface.hub_repo_details()
 # error: Missing named argument "repo_ids" for "hub_repo_details" of "Huggingface"  [call-arg]
 
-await apps.huggingface.tools.hub_search(query="llama")
+await apps.huggingface.hub_search(query="llama")
 # error: "Huggingface" has no attribute "hub_search"; maybe "hub_repo_search"?  [attr-defined]
 ```
 
@@ -131,13 +131,13 @@ holon types check foo
 ```python
 from holon.apps import apps
 
-greeting = await apps.bar.tools.greet(name="world")
+greeting = await apps.bar.greet(name="world")
 greeting["result"]
 
-await apps.bar.tools.greet(name=1)
+await apps.bar.greet(name=1)
 # error: Argument "name" to "greet" of "Bar" has incompatible type "int"; expected "str"  [arg-type]
 
-await apps.bar.tools.hello(name="world")
+await apps.bar.hello(name="world")
 # error: "Bar" has no attribute "hello"  [attr-defined]
 
 greeting["text"]
