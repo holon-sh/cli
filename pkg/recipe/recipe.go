@@ -78,9 +78,6 @@ func readProject(source fs.FS, files []string, entry string, hasNodeHook bool) (
 		const server = ".holon/server"
 		compile := [][]string{{"go", "build", "-buildvcs=false", "-trimpath", "-ldflags=-s -w", "-o", server, "."}}
 		r = Recipe{
-			Inputs: keep(files, func(n string) bool {
-				return slices.Contains([]string{"go.mod", "go.sum", "go.work", "go.work.sum"}, path.Base(n))
-			}),
 			Compile: compile, Start: []string{server},
 			Deploy: Deploy{Build: compile, Freeze: runtimecontract.Freeze{Dependencies: []string{server}}},
 		}

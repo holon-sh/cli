@@ -164,11 +164,10 @@ func TestRead(t *testing.T) {
 			},
 		},
 		{
-			name:  "go in a workspace",
+			name:  "go, which installs nothing",
 			entry: "server.go",
-			files: map[string]string{"go.mod": "", "go.sum": "", "go.work": "", "go.work.sum": "", "sub/go.mod": "", "server.go": ""},
+			files: map[string]string{"go.mod": "", "go.sum": "", "vendor/modules.txt": "", "server.go": ""},
 			want: Recipe{
-				Inputs:  []string{"go.mod", "go.sum", "go.work", "go.work.sum", "sub/go.mod"},
 				Compile: [][]string{goBuild}, Start: goServer,
 				Deploy: Deploy{Build: [][]string{goBuild}, Freeze: runtimecontract.Freeze{Dependencies: goServer}},
 			},
@@ -178,7 +177,7 @@ func TestRead(t *testing.T) {
 			entry: "server.go",
 			files: map[string]string{"go.mod": "", "server.go": "", "package.json": page, "pyproject.toml": "", "uv.lock": ""},
 			want: Recipe{
-				Inputs:  []string{"go.mod", "package.json"},
+				Inputs:  []string{"package.json"},
 				Install: [][]string{{"npm", "install"}},
 				Build:   [][]string{{"npm", "run", "build"}}, Compile: [][]string{goBuild}, Start: goServer,
 				Deploy: Deploy{
@@ -195,7 +194,7 @@ func TestRead(t *testing.T) {
 				"go.mod": "", "package.json": page, "pnpm-lock.yaml": "", "hooks/pre-deploy.ts": "export function run() {}\n",
 			},
 			want: Recipe{
-				Inputs:  []string{"go.mod", "package.json", "pnpm-lock.yaml"},
+				Inputs:  []string{"package.json", "pnpm-lock.yaml"},
 				Install: [][]string{{"pnpm", "install"}},
 				Build:   [][]string{{"pnpm", "run", "build"}}, Compile: [][]string{goBuild}, PreDeploy: tsPreDeploy, Start: goServer,
 				Deploy: Deploy{
