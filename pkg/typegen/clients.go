@@ -450,12 +450,12 @@ const requires = {
 {{end}}{{end}}};
 {{if not .Page}}export const apps = create(identity, requires{{with .Own}}, {{literal .}}{{end}});
 {{else if .Own}}export const connect = options => open({ identity, own: {{literal .Own}}, contract: requires[{{literal .Own}}], endpoint: {{literal .Endpoint}} }, options);
-{{end}}export const createApps = (bindings, options) => bindApps(identity, requires, bindings, options);
+{{end}}export const createApps = bindings => bindApps(identity, requires, bindings);
 `, encoded)
-	typeScriptTypes = parseTemplate(`import type { AppClient, {{if .Page}}Connect{{else}}HolonApps, OwnApp, ToolCall{{end}}, CreateOptions, EndpointBinding, Returned } from "{{.Runtime}}";
+	typeScriptTypes = parseTemplate(`import type { AppClient, {{if .Page}}Connect{{else}}HolonApps, OwnApp, ToolCall{{end}}, EndpointBinding, Returned } from "{{.Runtime}}";
 {{range $app := .Apps}}{{range .Kinds}}import type * as {{.}}{{$app.Index}} from "./{{.}}/{{$app.Alias}}/index.mjs";
 {{end}}{{end}}export { ToolCallError } from "{{.Runtime}}";
-export type { CreateOptions, EndpointBinding{{if not .Page}}, ToolCall{{end}} };
+export type { EndpointBinding{{if not .Page}}, ToolCall{{end}} };
 export type Contracts = {
 {{range .Apps}}  {{literal .Alias}}: { inputs: {{.Type "tools" "Inputs"}}; outputs: {{.Outputs}}; returns: {{literal .Returns}}; resources: {{.Type "resources" "Outputs"}}; subscriptions: {{.Type "events" "Inputs"}}; occurrences: {{.Type "events" "Outputs"}} };
 {{end}}};
@@ -469,7 +469,7 @@ export type OutputTypes = { {{range .Apps}}{{literal .Alias}}: {{.Type "tools" "
 export type Resources = { [A in keyof Contracts]: Contracts[A]["resources"] };
 {{if not .Page}}export declare const apps: HolonApps<Apps>;
 {{else if .Own}}export declare const connect: Connect<Contracts[{{literal .Own}}]>;
-{{end}}export declare function createApps<K extends {{if or .Page (not .Own)}}keyof Apps{{else}}Exclude<keyof Apps, {{literal .Own}}>{{end}}>(bindings: { [A in K]: EndpointBinding }, options?: CreateOptions): Pick<Apps, K>;
+{{end}}export declare function createApps<K extends {{if or .Page (not .Own)}}keyof Apps{{else}}Exclude<keyof Apps, {{literal .Own}}>{{end}}>(bindings: { [A in K]: EndpointBinding }): Pick<Apps, K>;
 `, encoded)
 )
 
