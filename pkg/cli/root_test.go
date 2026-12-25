@@ -566,7 +566,7 @@ esac
 	run(t, false, "types", "check", filepath.Join(workspace, "orders"))
 	page := testfiles.Read(t, filepath.Join(workspace, "orders"), "ui/main.ts")
 	testfiles.Write(t, filepath.Join(workspace, "orders"), map[string]string{
-		"ui/main.ts": strings.Replace(page, "tools.greet(", "tools.great(", 1),
+		"ui/main.ts": strings.Replace(page, "app.greet(", "app.great(", 1),
 	})
 	run(t, true, "types", "check", filepath.Join(workspace, "orders"))
 }
