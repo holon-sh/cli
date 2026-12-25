@@ -653,17 +653,16 @@ func (config ClientConfig) AppToken(ctx context.Context, resource string) (strin
 	return manager.bearerToken(ctx, resource)
 }
 
-func (config ClientConfig) AppContracts(manifestFile string) typegen.AppContract {
+// AppContracts returns the lookup of the installation's apps and the function that closes its client, to call once every lookup has returned.
+func (config ClientConfig) AppContracts(manifestFile string) (typegen.AppContract, func()) {
 	var once sync.Once
 	var manager *Client
 	var initErr error
-	return func(ctx context.Context, app string) (*typegen.Document, error) {
+	lookup := func(ctx context.Context, app string) (*typegen.Document, error) {
 		once.Do(func() {
 			cfg := config
 			cfg.file, cfg.noManifest = manifestFile, manifestFile == ""
-			if manager, initErr = NewClient(ctx, cfg); initErr == nil {
-				context.AfterFunc(ctx, manager.Close)
-			}
+			manager, initErr = NewClient(ctx, cfg)
 		})
 		if initErr != nil {
 			return nil, fmt.Errorf("%w; make %s a path app in holon.yaml, name its source with -s, or give it a published version or url in server.json", initErr, app)
@@ -676,6 +675,11 @@ func (config ClientConfig) AppContracts(manifestFile string) typegen.AppContract
 			return nil, fmt.Errorf("%w; or make %s a path app in holon.yaml, name its source with -s, or give it a published version or url in server.json", err, app)
 		}
 		return doc, err
+	}
+	return lookup, func() {
+		if manager != nil {
+			manager.Close()
+		}
 	}
 }
 
