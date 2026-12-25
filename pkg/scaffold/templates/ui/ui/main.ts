@@ -8,7 +8,7 @@ const app = await connect();
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
-  greeting.value = await app.tools.greet({ name: name.value });
+  greeting.value = await app.greet({ name: name.value });
 });
 
 const opened = await app.opened;

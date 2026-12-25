@@ -507,21 +507,23 @@ const requires = {
 {{else if .Own}}export const connect = options => open({ identity, own: {{literal .Own}}, contract: requires[{{literal .Own}}], endpoint: {{literal .Endpoint}} }, options);
 {{end}}export const createApps = (bindings, options) => bindApps(identity, requires, bindings, options);
 `, encoded)
-	typeScriptTypes = parseTemplate(`import type { {{if not .Page}}HolonClient, OwnClient, ToolCall, {{else if .Own}}Connect, {{end}}CreateOptions, EndpointBinding, Returned, ToolClient } from "{{.Runtime}}";
+	typeScriptTypes = parseTemplate(`import type { AppClient, {{if not .Page}}HolonApps, OwnApp, ToolCall, {{else if .Own}}Connect, {{end}}CreateOptions, EndpointBinding, Returned } from "{{.Runtime}}";
 {{range $app := .Apps}}{{range .Kinds}}import type * as {{.}}{{$app.Index}} from "./{{.}}/{{$app.Alias}}/index.mjs";
 {{end}}{{end}}export { ToolCallError } from "{{.Runtime}}";
 export type { CreateOptions, EndpointBinding{{if not .Page}}, ToolCall{{end}} };
-export type Apps = {
-{{range .Apps}}  readonly {{literal .Alias}}: {{if .Prepared}}OwnClient<{{.Type "tools" "Inputs"}}>
-{{- else}}ToolClient<{{.Type "tools" "Inputs"}}, {{.Type "tools" "Outputs"}}, {{.Type "resources" "Outputs"}}, {{.Type "events" "Inputs"}}, {{.Type "events" "Outputs"}}, {{literal .Returns}}>{{end}};
+type Servers = {
+{{range .Apps}}  {{literal .Alias}}: { inputs: {{.Type "tools" "Inputs"}}; outputs: {{.Type "tools" "Outputs"}}; returns: {{literal .Returns}}; resources: {{.Type "resources" "Outputs"}}; subscriptions: {{.Type "events" "Inputs"}}; occurrences: {{.Type "events" "Outputs"}} };
 {{end}}};
-export type Inputs = { {{range .Apps}}{{literal .Alias}}: {{.Type "tools" "Inputs"}}; {{end}}};
-export type Outputs = { {{range .Apps}}{{literal .Alias}}: Returned<{{.Type "tools" "Outputs"}}, {{literal .Returns}}>; {{end}}};
+export type Apps = {
+{{range .Apps}}  readonly {{literal .Alias}}: {{if .Prepared}}OwnApp{{else}}AppClient{{end}}<Servers[{{literal .Alias}}]>;
+{{end}}};
+export type Inputs = { [A in keyof Servers]: Servers[A]["inputs"] };
+export type Outputs = { [A in keyof Servers]: Returned<Servers[A]["outputs"], Servers[A]["returns"]> };
 export type InputTypes = { {{range .Apps}}{{literal .Alias}}: {{.Type "tools" "InputTypes"}}; {{end}}};
 export type OutputTypes = { {{range .Apps}}{{literal .Alias}}: {{.Type "tools" "OutputTypes"}}; {{end}}};
-export type Resources = { {{range .Apps}}{{literal .Alias}}: {{.Type "resources" "Outputs"}}; {{end}}};
-{{if not .Page}}export declare const apps: { [A in keyof Apps]: Apps[A] extends ToolClient<infer I, infer O, infer R, infer E, infer D, infer F> ? HolonClient<I, O, R, E, D, F> : Apps[A] };
-{{else if .Own}}export declare const connect: Connect<Apps[{{literal .Own}}]>;
+export type Resources = { [A in keyof Servers]: Servers[A]["resources"] };
+{{if not .Page}}export declare const apps: HolonApps<Apps>;
+{{else if .Own}}export declare const connect: Connect<Servers[{{literal .Own}}]>;
 {{end}}export declare function createApps<K extends {{if or .Page (not .Own)}}keyof Apps{{else}}Exclude<keyof Apps, {{literal .Own}}>{{end}}>(bindings: { [A in K]: EndpointBinding }, options?: CreateOptions): Pick<Apps, K>;
 `, encoded)
 )

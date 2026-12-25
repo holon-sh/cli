@@ -88,15 +88,15 @@ await apps.huggingface.hub_search(query="llama")
 ```ts
 import { apps } from "#holon-sh";
 
-await apps.huggingface.tools.hub_repo_search({ query: "llama" });
+await apps.huggingface.hub_repo_search({ query: "llama" });
 
-await apps.huggingface.tools.hub_repo_search({ limit: "3" });
+await apps.huggingface.hub_repo_search({ limit: "3" });
 // error TS2322: Type 'string' is not assignable to type 'number'.
 
-await apps.huggingface.tools.hub_repo_details({});
+await apps.huggingface.hub_repo_details({});
 // error TS2345: Argument of type '{}' is not assignable to parameter of type 'MembersWithFiles<{ config?: string | undefined; limit?: number | undefined; offset?: number | undefined; operations?: ("overview" | "dataset_structure" | "dataset_preview")[] | undefined; repo_ids: string[]; repo_type?: "dataset" | ... 2 more ... | undefined; split?: string | undefined; }>'.
 
-await apps.huggingface.tools.hub_search({ query: "llama" });
+await apps.huggingface.hub_search({ query: "llama" });
 // error TS2339: Property 'hub_search' does not exist on type '{ readonly hf_fs: ((input: MembersWithFiles<{ operations: { args: string[]; cmd: "search" | "find" | "ls" | "cat" | "attach" | "stat"; }[]; }>, options?: ToolCallOptions | undefined) => Promise<...>) & Preparable<...>; readonly hf_whoami: ((input: MembersWithFiles<...>, options?: ToolCallOptions | undefined) => Prom...'.
 ```
 
@@ -152,13 +152,13 @@ greeting["text"]
 ```ts
 import { apps } from "#holon-sh";
 
-const greeting = await apps.bar.tools.greet({ name: "world" });
+const greeting = await apps.bar.greet({ name: "world" });
 greeting.result;
 
-await apps.bar.tools.greet({ name: 1 });
+await apps.bar.greet({ name: 1 });
 // error TS2322: Type 'number' is not assignable to type 'string'.
 
-await apps.bar.tools.hello({ name: "world" });
+await apps.bar.hello({ name: "world" });
 // error TS2339: Property 'hello' does not exist on type '{ readonly greet: ((input: MembersWithFiles<InputGreetArguments>, options?: ToolCallOptions | undefined) => Promise<OutputGreetOutput>) & Preparable<...>; }'.
 
 greeting.text;
