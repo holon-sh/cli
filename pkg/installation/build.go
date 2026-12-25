@@ -29,7 +29,6 @@ import (
 	"oras.land/oras-go/v2/registry/remote"
 	"oras.land/oras-go/v2/registry/remote/auth"
 	"oras.land/oras-go/v2/registry/remote/errcode"
-	"oras.land/oras-go/v2/registry/remote/retry"
 
 	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/manifest"
@@ -761,7 +760,7 @@ func shipApps(ctx context.Context, apps []manifestApp, upload *imageUpload) erro
 			}
 			var err error
 			app.resolved.Image, err = upload.push(ctx, *app, func(repository *remote.Repository) (ocispec.Descriptor, error) {
-				source, err := typegen.ImageRepository(app.resolved.Image, cmp.Or(upload.HTTPClient, retry.DefaultClient))
+				source, err := typegen.ImageRepository(app.resolved.Image, upload.HTTPClient)
 				var image ocispec.Descriptor
 				if err == nil {
 					image, err = ociimage.Copy(ctx, source, repository, app.resolved.Image)
@@ -1057,7 +1056,11 @@ func (u *imageUpload) destination(ctx context.Context, app, rejected string) (*r
 		}
 		u.grant = grant
 	}
-	repo, err := imageRepository(u.grant.Registry+"/"+u.grant.Repositories[app], u.grant.Grant, u.HTTPClient)
+	var credential auth.CredentialFunc
+	if u.grant.Grant != "" {
+		credential = auth.StaticCredential(u.grant.Registry, auth.Credential{Username: protocol.UploadUsername, Password: u.grant.Grant})
+	}
+	repo, err := typegen.Repository(u.grant.Registry+"/"+u.grant.Repositories[app], u.HTTPClient, credential)
 	return repo, u.grant, err
 }
 
@@ -1103,21 +1106,6 @@ func importRegistryBuild(ctx context.Context, manager *Client, host protocol.Hos
 	return build, nil
 }
 
-func imageRepository(name, grant string, client *http.Client) (*remote.Repository, error) {
-	repository, err := remote.NewRepository(name)
-	if err != nil {
-		return nil, err
-	}
-	credential := auth.StaticCredential(repository.Reference.Registry, auth.Credential{Username: protocol.UploadUsername, Password: grant})
-	if grant == "" {
-		if credential, err = typegen.DockerCredential(); err != nil {
-			return nil, err
-		}
-	}
-	repository.Client = &auth.Client{Client: cmp.Or(client, retry.DefaultClient), Cache: auth.NewCache(), Credential: credential}
-	return repository, nil
-}
-
 func pushTypeMetadata(ctx context.Context, repository *remote.Repository, metadata *typegen.Metadata, documents map[string]*typegen.Document) (ocispec.Descriptor, string, error) {
 	own, err := typegen.NewDocument(metadata)
 	if err != nil {
@@ -1145,7 +1133,7 @@ func pushTypeMetadata(ctx context.Context, repository *remote.Repository, metada
 }
 
 func imageExpectations(ctx context.Context, image string, binding bool, options buildOptions) (string, map[string]*typegen.Metadata, error) {
-	repository, err := typegen.ImageRepository(image, cmp.Or(options.HTTPClient, retry.DefaultClient))
+	repository, err := typegen.ImageRepository(image, options.HTTPClient)
 	var descriptor ocispec.Descriptor
 	if err == nil {
 		if descriptor, err = repository.Resolve(ctx, image); err != nil {
