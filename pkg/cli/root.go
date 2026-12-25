@@ -226,10 +226,6 @@ type EnclosingWorkspace struct {
 	siblings map[string]typegen.Path
 }
 
-func EnclosingProjectFile(dir string) string {
-	return EnclosingProject(dir).File
-}
-
 func EnclosingProject(dir string) EnclosingWorkspace {
 	resolved, err := clientDir(dir)
 	if err != nil {
@@ -455,11 +451,7 @@ func newCheck(short, long, example string, requireRuntime bool, checks ...func(*
 	return cmd
 }
 
-func NewCommand(version string, signIn typegen.SignIn, contracts ...func(string) typegen.AppContract) *cobra.Command {
-	var resolveApp func(string) typegen.AppContract
-	if len(contracts) > 0 {
-		resolveApp = contracts[0]
-	}
+func NewCommand(version string, signIn typegen.SignIn, resolveApp func(string) typegen.AppContract) *cobra.Command {
 	root := &cobra.Command{Use: "holon", Short: "MCP developer client", Version: version, SilenceUsage: true, SilenceErrors: true}
 	root.CompletionOptions.DisableDefaultCmd = true
 	root.SetVersionTemplate("holon {{.Version}}\n")
