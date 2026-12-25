@@ -71,10 +71,9 @@ type manifestSpec struct {
 	file              string
 	baseDir           string
 	discovers         bool
-	startDir          string
+	startDir          string // where the search for file began; empty if a file was named
 	watchManifestDirs []string
 	defaultApp        string
-	explicitFile      bool
 	implicitApps      bool
 	sources           []manifestApp
 }
@@ -107,28 +106,17 @@ func poll(ctx context.Context, interval time.Duration, fn func(context.Context) 
 	}
 }
 
-func parseManifest(data []byte, file string) (manifestSpec, error) {
-	parsed, err := manifest.Parse(data, file)
-	if err != nil {
-		return manifestSpec{}, err
+func manifestApps(apps []manifest.App) []manifestApp {
+	converted := make([]manifestApp, len(apps))
+	for i, app := range apps {
+		converted[i] = manifestApp{App: app}
 	}
-	apps := make([]manifestApp, len(parsed.Apps))
-	for i, a := range parsed.Apps {
-		apps[i] = manifestApp{App: a}
-	}
-	return manifestSpec{Origin: parsed.Origin, Apps: apps, file: file, baseDir: filepath.Dir(file), discovers: len(apps) == 0}, nil
+	return converted
 }
 
 func discoverManifestApps(dir string) ([]manifestApp, error) {
-	discovered, err := manifest.DiscoverApps(cmp.Or(dir, "."))
-	if err != nil {
-		return nil, err
-	}
-	apps := make([]manifestApp, len(discovered))
-	for i, a := range discovered {
-		apps[i] = manifestApp{App: a}
-	}
-	return apps, nil
+	apps, err := manifest.DiscoverApps(dir)
+	return manifestApps(apps), err
 }
 
 func (p *manifestSpec) discover(names []string) error {
@@ -258,11 +246,11 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 			} else if !info.IsDir() {
 				return manifestSpec{}, fmt.Errorf("%s path must be a directory", app.Name)
 			}
-			if app.resolved.descriptor, err = readServerDescriptor(filepath.Join(app.Path, "server.json")); errors.Is(err, os.ErrNotExist) {
+			if app.resolved.descriptor, err = mcpregistry.ReadDescriptor(filepath.Join(app.Path, "server.json")); errors.Is(err, os.ErrNotExist) {
 				err = nil
 			}
 		case app.Descriptor != "":
-			app.resolved.descriptor, err = readServerDescriptor(app.Descriptor)
+			app.resolved.descriptor, err = mcpregistry.ReadDescriptor(app.Descriptor)
 		case app.registry != nil:
 			app.resolved.descriptor, err = mcpregistry.Fetch(ctx, options.HTTPClient, *app.registry)
 		}
@@ -384,14 +372,6 @@ func declarations(apps []manifestApp) []protocol.App {
 		out[i] = app.resolved.App
 	}
 	return out
-}
-
-func readServerDescriptor(p string) (*mcpregistry.Descriptor, error) {
-	data, err := clientutil.ReadRegularFile(p, "server descriptor", mcpregistry.MaxDescriptorBytes)
-	if err != nil {
-		return nil, err
-	}
-	return mcpregistry.ParseLocalDescriptor(data)
 }
 
 func marshalJSONSchema(s *jsonschema.Schema, id, title, desc string) ([]byte, error) {
@@ -1209,19 +1189,15 @@ func checkSourceEntry(app manifestApp, root string) error {
 	if err != nil {
 		return err
 	}
-	ext := filepath.Ext(entry)
-	var pkg typegen.PackageJSON
-	if !app.resolved.stdio && (ext == ".ts" || ext == ".js") {
-		if data, readErr := os.ReadFile(filepath.Join(root, "package.json")); readErr == nil {
-			err = json.Unmarshal(data, &pkg)
-		} else if !errors.Is(readErr, fs.ErrNotExist) {
-			err = readErr
-		}
+	refused := entry == "" || app.resolved.stdio
+	if ext := filepath.Ext(entry); !refused && (ext == ".ts" || ext == ".js") {
+		pkg, err := typegen.ReadPackageJSON(root)
 		if err != nil {
 			return err
 		}
+		refused = pkg.Launches()
 	}
-	if app.resolved.stdio || pkg.Launches() || !slices.Contains([]string{".go", ".py", ".ts", ".js"}, ext) {
+	if refused {
 		return fmt.Errorf("%s: holon dev and holon deploy run an app from a server.go, server.py, server.ts or server.js entry; ship it as an image: app", app.Name)
 	}
 	return nil
