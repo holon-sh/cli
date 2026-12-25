@@ -182,6 +182,7 @@ await page.close();
 		generateShop(t, app, "shop", "", orders)
 	}
 	accepts(t, app)
+	runs(t, app, orders, "example.com/shop 1.2.0 Shop", "node", "--input-type=module", "-e", `import server from "./generated/holon-ui/server.mjs"; console.log(server.name, server.version, server.description);`)
 	if index := read(t, app, "generated/holon-sh/index.mjs"); !strings.Contains(index, `annotations: {"get_order":{"idempotentHint":false,"readOnlyHint":true}}`) {
 		t.Fatalf("the client does not carry the tool's annotations:\n%s", index)
 	}

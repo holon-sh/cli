@@ -347,6 +347,7 @@ type preparedSource struct {
 	origin, entry string
 	metadata      *Metadata
 	server        *mcpregistry.Descriptor
+	declared      json.RawMessage
 	clientRoot    string
 	clients       map[string][]byte
 }
@@ -364,7 +365,7 @@ func (s *preparedSource) extract(result *Served) error {
 		if err != nil {
 			return fmt.Errorf("%s: %w; declare the server's name, version and description in its MCP constructor, or add a server.json", s.origin, err)
 		}
-		s.metadata.Identity, s.server = Identity{Name: descriptor.Name, Version: descriptor.Version}, descriptor
+		s.metadata.Identity, s.server, s.declared = Identity{Name: descriptor.Name, Version: descriptor.Version}, descriptor, result.ServerInfo
 	}
 	return nil
 }
