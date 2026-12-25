@@ -3,11 +3,10 @@
 // The output is byte-for-byte reproducible from package-lock.json.
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
-import { fileURLToPath } from "node:url";
 import { build } from "esbuild-wasm";
 import { zipSync } from "fflate";
 
-const root = dirname(fileURLToPath(import.meta.url));
+const root = import.meta.dirname;
 const destination = join(root, "..", "..", "pkg", "tooling");
 const nodeBanner = 'import { createRequire as _createRequire } from "node:module"; import { fileURLToPath as _fileURLToPath } from "node:url"; import { dirname as _dirname } from "node:path"; const require = _createRequire(import.meta.url); const __filename = _fileURLToPath(import.meta.url); const __dirname = _dirname(__filename);';
 const { metafile, outputFiles } = await build({ entryPoints: [join(root, "runner.mjs")], bundle: true, write: false, metafile: true, format: "esm", legalComments: "inline", absWorkingDir: root, platform: "node", target: "node22", banner: { js: nodeBanner }, outfile: "runner.mjs" });
@@ -36,7 +35,7 @@ for (const directory of vendored) {
     if (/(^|\/)(package\.json|[^/]*\.m?js|licen[sc]e[^/]*)$/i.test(file) && !file.startsWith("src/")) files[`vendor/${relative(root, directory)}/${file}`] = readFileSync(join(directory, file));
   }
 }
-const bytes = zipSync(Object.fromEntries(Object.entries(files).sort(([a], [b]) => a.localeCompare(b)).map(([name, data]) => [name, [new Uint8Array(data), { mtime: new Date(1980, 0, 1) }]])), { level: 9 });
+const bytes = zipSync(Object.fromEntries(Object.entries(files).sort(([a], [b]) => a.localeCompare(b))), { level: 9, mtime: new Date(1980, 0, 1) });
 const archive = join(destination, "cli-tooling-ts.zip");
 writeFileSync(archive, bytes);
 console.log(relative(process.cwd(), archive));
