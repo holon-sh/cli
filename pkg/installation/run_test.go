@@ -904,28 +904,14 @@ var app = holon.MustNewApp(holon.AppConfig{PageDir: "dist"})
 		h := newRunHarness(t)
 		h.grantHost = "admin." + h.baseHost
 		builds := serveBuilds(t, h)
-		var deployed []protocol.App
-		h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
-			if toolName(r) == protocol.ToolUpdateSession {
-				var input protocol.UpdateSessionRequest
-				ok(t, json.NewDecoder(r.Body).Decode(&input))
-				deployed = input.Desired.Apps
-			} else if len(deployed) == 0 {
-				http.NotFound(w, r)
-				return
-			}
-			writeJSON(w, protocol.SessionResponse{
-				Name: protocol.ProductionName, UID: "production-uid", Apps: deployed, Generation: 1, Revision: "1",
-				Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}},
-			})
-		}, protocol.ToolGetSession, protocol.ToolUpdateSession)
+		deployed := serveProduction(t, h)
 		h.start(t)
 
 		ok(t, executeCommand(t.Context(), []string{"deploy", "orders=" + root}, nil, nil, h.run))
 		builds.mu.Lock()
 		defer builds.mu.Unlock()
-		if len(deployed) != 1 || len(builds.calls) != 2 {
-			t.Fatalf("deployed %d apps from %d builds, want one from a contract and a build", len(deployed), len(builds.calls))
+		if len(*deployed) != 1 || len(builds.calls) != 2 {
+			t.Fatalf("deployed %d apps from %d builds, want one from a contract and a build", len(*deployed), len(builds.calls))
 		}
 		contract, build := builds.calls[0], builds.calls[1]
 		if want := (runtimecontract.Build{Source: contract.build.Source}); !reflect.DeepEqual(contract.build, want) {
