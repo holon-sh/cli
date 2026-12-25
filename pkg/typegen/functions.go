@@ -164,6 +164,7 @@ var (
 	pythonMethod    = regexp.MustCompile(`(?m)^    async def (\w+)(\(self[^)]*\) -> )(.*?)(:(?: \.\.\.)?)$`)
 	pythonArguments = regexp.MustCompile(`Unpack\[(\w+)\]`)
 	pythonImports   = regexp.MustCompile(`(?m)^from `)
+	pythonCursor    = regexp.MustCompile(`(?m)((?:^    |")` + cursorArgument + `"?: NotRequired\[)str\]`)
 )
 
 // pythonNames returns the method that flong wrote for each tool of a package. A tool whose name is taken has none.
@@ -173,6 +174,18 @@ func (s slotFiles) pythonNames(pkg string) (methods map[string]string, err error
 		return nil, fmt.Errorf("%s has no table of its methods", pkg)
 	}
 	return methods, json.Unmarshal(found[1], &methods)
+}
+
+// resumable returns the arguments of an event source in a type of their own, whose cursor may be None as well. A subscriber
+// that has not saved one yet passes None, and the runtime sends none then. Other functions may share the arguments' type,
+// and their servers refuse a null.
+func resumable(stub, arguments string) string {
+	declared := regexp.MustCompile(`(?m)^(?:class ` + arguments + `\(TypedDict\):\n(?:    .+\n)+|` + arguments + ` = TypedDict\("` + arguments + `", .+\n)`).FindString(stub)
+	named := strings.NewReplacer("class "+arguments, "class _"+arguments, arguments+` = TypedDict("`+arguments, "_"+arguments+` = TypedDict("_`+arguments).Replace(declared)
+	if copied := pythonCursor.ReplaceAllString(named, "${1}Union[str, None]]"); copied != named {
+		return copied
+	}
+	return ""
 }
 
 // pythonCalls declares each function of an app to return the holon.client type that says what it is, which start, task,
@@ -198,7 +211,7 @@ func (s slotFiles) pythonCalls(pkg, alias string, contract *Contract) error {
 			calls[method] = t
 		}
 	}
-	var resumed []string
+	resumed := map[string]string{}
 	stub := pkg + "/" + pythonModule + "i"
 	text := pythonMethod.ReplaceAllStringFunc(string(s.files[stub]), func(line string) string {
 		part := pythonMethod.FindStringSubmatch(line)
@@ -211,7 +224,9 @@ func (s slotFiles) pythonCalls(pkg, alias string, contract *Contract) error {
 		case row != "":
 			kind, output = "Event", output+", _Events."+row
 			if arguments := pythonArguments.FindStringSubmatch(part[2]); arguments != nil {
-				resumed = append(resumed, arguments[1])
+				if resumed[arguments[1]] = resumable(string(s.files[stub]), arguments[1]); resumed[arguments[1]] != "" {
+					part[2] = pythonArguments.ReplaceAllString(part[2], "Unpack[_$1]")
+				}
 			}
 		case isRead(f) && f.Task:
 			kind = "ReadTask"
@@ -229,10 +244,6 @@ func (s slotFiles) pythonCalls(pkg, alias string, contract *Contract) error {
 		}
 		return nil
 	}
-	// A subscriber that has not saved a cursor yet passes None.
-	for _, arguments := range resumed {
-		text = regexp.MustCompile(`(?m)^(class `+arguments+`\(TypedDict\):\n(?:    .+\n)*?    `+cursorArgument+`: NotRequired\[)str\]`).ReplaceAllString(text, "${1}Union[str, None]]")
-	}
 	var names []string
 	for _, name := range slices.Sorted(maps.Keys(declared)) {
 		names = append(names, name+" as _"+name)
@@ -242,7 +253,13 @@ func (s slotFiles) pythonCalls(pkg, alias string, contract *Contract) error {
 		imports += "from .events import Outputs as _Events\n"
 	}
 	at := pythonImports.FindStringIndex(text)[0]
-	s.files[stub] = []byte(text[:at] + imports + text[at:])
+	text = text[:at] + imports + text[at:]
+	for _, arguments := range slices.Sorted(maps.Keys(resumed)) {
+		if resumed[arguments] != "" {
+			text += "\n" + resumed[arguments]
+		}
+	}
+	s.files[stub] = []byte(text)
 	return nil
 }
 
