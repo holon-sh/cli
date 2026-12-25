@@ -40,7 +40,7 @@ var (
 		fileModule         string
 	}{
 		TargetTS: {"generated/holon-sh", "//", flong.TargetTypeScript, "holon-sh/ext/files"},
-		TargetUI: {"generated/holon-ui", "//", flong.TargetTypeScript, ""},
+		TargetUI: {"generated/holon-ui", "//", flong.TargetTypeScript, "holon-ui/ext/files"},
 		TargetPy: {"holon/apps", "#", flong.TargetPython, "holon.ext.files"},
 		TargetGo: {"holon", "//", flong.TargetGo, GoRuntimeModule + "/ext/files"},
 	}
