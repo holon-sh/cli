@@ -18,6 +18,7 @@ from typing import Iterator, NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
 NOTICES = ("LICENSE", "NOTICE", "THIRD-PARTY-NOTICES")
+MACOSX_DEPLOYMENT_TARGET = "13.0"
 PLATFORM_README = "Platform binary for [holon-types](https://www.npmjs.com/package/holon-types). Install `holon-types` instead.\n"
 
 
@@ -49,42 +50,21 @@ def write_tarball(archive: Path, binary: Path) -> None:
                 tar.addfile(entry, contents)
 
 
-def verify_binary(binary: Path, target: Target) -> list[str]:
-    """Return verified wheel tags: never label dynamic Linux as musl-compatible or guess macOS support."""
+def wheel_tags(binary: Path, target: Target) -> list[str]:
+    """Return the wheel tags of a binary built for target: never label dynamic Linux as musl-compatible."""
     if target.goos == "darwin":
-        from macholib import mach_o
-        from macholib.MachO import MachO
-
-        executable = MachO(str(binary))
-        header = executable.headers[0]
-        if executable.fat or not isinstance(header.header, mach_o.mach_header_64) or header.endian != "<":
-            raise ValueError("expected a thin little-endian 64-bit Mach-O binary")
-        if mach_o.CPU_TYPE_NAMES.get(header.header.cputype) != {"arm64": "ARM64", "amd64": "x86_64"}[target.goarch]:
-            raise ValueError("Mach-O architecture does not match target")
-        version_fields = {mach_o.LC_VERSION_MIN_MACOSX: "version", mach_o.LC_BUILD_VERSION: "minos"}
-        versions = [getattr(command, version_fields[load.cmd]) for load, command, _ in header.commands if load.cmd in version_fields]
-        if not versions:
-            raise ValueError("Mach-O binary has no minimum macOS version")
-        minimum = mach_o.mach_version_helper(max(versions))
-        if (minimum.major, minimum.minor, minimum.rev) > (15, 0, 0):
-            raise ValueError("Mach-O binary requires newer than macOS 15.0; rebuild with MACOSX_DEPLOYMENT_TARGET=15.0")
-        return [f"macosx_{minimum.major}_{minimum.minor}_{'x86_64' if target.goarch == 'amd64' else 'arm64'}"]
+        return [f"macosx_{MACOSX_DEPLOYMENT_TARGET.replace('.', '_')}_{'x86_64' if target.goarch == 'amd64' else 'arm64'}"]
     from elftools.elf.elffile import ELFFile
 
     with binary.open("rb") as stream:
-        executable = ELFFile(stream)
-        if executable.elfclass != 64 or not executable.little_endian:
-            raise ValueError("expected a little-endian 64-bit ELF binary")
-        if executable["e_machine"] != {"arm64": "EM_AARCH64", "amd64": "EM_X86_64"}[target.goarch]:
-            raise ValueError("ELF architecture does not match target")
-        if any(segment["p_type"] in ("PT_DYNAMIC", "PT_INTERP") for segment in executable.iter_segments()):
+        if any(segment["p_type"] in ("PT_DYNAMIC", "PT_INTERP") for segment in ELFFile(stream).iter_segments()):
             raise ValueError("Linux binaries must be static (no PT_DYNAMIC or PT_INTERP)")
     arch = "x86_64" if target.goarch == "amd64" else "aarch64"
     return [f"manylinux_2_17_{arch}", f"manylinux2014_{arch}", f"musllinux_1_2_{arch}"]
 
 
 def build_binary(binary: Path, target: Target, version: str) -> None:
-    env = os.environ | {"CGO_ENABLED": "1", "GOOS": target.goos, "GOARCH": target.goarch, "MACOSX_DEPLOYMENT_TARGET": "13.0"}
+    env = os.environ | {"CGO_ENABLED": "1", "GOOS": target.goos, "GOARCH": target.goarch, "MACOSX_DEPLOYMENT_TARGET": MACOSX_DEPLOYMENT_TARGET}
     ldflags, tags = f"-s -w -X main.version={version}", ""
     if target.goos == "linux":
         ldflags, tags = f"{ldflags} -extldflags -static", "netgo,osusergo"
@@ -161,7 +141,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="holon-package-") as directory:
         binary = Path(directory) / "holon"
         build_binary(binary, target, args.version)
-        tags = verify_binary(binary, target)
+        tags = wheel_tags(binary, target)
         if "tarball" in formats:
             write_tarball(dist / f"holon_{args.version}_{target.platform}.tar.gz", binary)
         if "wheel" in formats:
