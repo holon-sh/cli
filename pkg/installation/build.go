@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	gobuild "go/build"
 	"io"
 	"io/fs"
 	"maps"
@@ -909,45 +908,15 @@ func (b *buildSession) extract(ctx context.Context, language, toolingDir, client
 
 // serve reads the contract that a compiled app answers when it runs in the build session, before its page is built.
 func (b *buildSession) serve(ctx context.Context, src *sourceBuild, holon, clientsDir string) (*typegen.Served, error) {
-	if err := errors.Join(writeHolonFile(holon, runtimecontract.PlanFile, runtimecontract.Plan{
+	if err := writeHolonFile(holon, runtimecontract.PlanFile, runtimecontract.Plan{
 		Install: runtimecontract.Install{Commands: src.recipe.Install}, Prepare: src.recipe.Compile, Start: src.recipe.Start,
-	}), stubEmbeds(src.root, holon)); err != nil {
+	}); err != nil {
 		return nil, err
 	}
 	if err := b.post(ctx, src.app.Name, "source", new(protocol.ReloadAppResult), holon, clientsDir, src.root); err != nil {
 		return nil, err
 	}
 	return b.options.manager.appContract(ctx, b.session.Name, src.app.Name)
-}
-
-// stubEmbeds writes to stubs a file for each go:embed pattern under root that matches none, so that a server compiles
-// before the page it embeds is built.
-func stubEmbeds(root, stubs string) error {
-	// The server compiles on Linux, whatever this machine runs.
-	everyTarget := gobuild.Default
-	everyTarget.UseAllFiles = true
-	return filepath.WalkDir(root, func(dir string, entry fs.DirEntry, err error) error {
-		if err != nil || !entry.IsDir() {
-			return err
-		}
-		pkg, _ := everyTarget.ImportDir(dir, 0)
-		for _, pattern := range pkg.EmbedPatterns {
-			pattern = filepath.FromSlash(strings.TrimPrefix(pattern, "all:"))
-			if found, _ := filepath.Glob(filepath.Join(dir, pattern)); len(found) > 0 {
-				continue
-			}
-			if !strings.Contains(filepath.Base(pattern), "*") && filepath.Ext(pattern) == "" {
-				// Another pattern may name a file in this directory.
-				pattern = filepath.Join(pattern, "*")
-			}
-			relative, _ := filepath.Rel(root, dir)
-			stub := filepath.Join(stubs, relative, strings.ReplaceAll(pattern, "*", "stub"))
-			if err := errors.Join(os.MkdirAll(filepath.Dir(stub), 0o755), os.WriteFile(stub, nil, 0o644)); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
 }
 
 func (b *buildSession) build(ctx context.Context, app string, roots []string, plan runtimecontract.Plan, build runtimecontract.Build) (reply runtimecontract.BuildReply, err error) {
