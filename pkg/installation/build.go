@@ -614,7 +614,7 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 
 	bs := &buildSession{options: options, snapDir: parent, sources: map[string]*sourceBuild{}}
 	defer func() { err = errors.Join(err, bs.close(ctx)) }()
-	prepared, err := prepareContracts(ctx, apps, deployed, options, bs)
+	prepared, err := prepareContracts(ctx, apps, deployed, options, "", nil, bs)
 	if err != nil {
 		return protocol.AppsRequest{}, err
 	}
@@ -651,20 +651,9 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 	return protocol.AppsRequest{RequestID: strings.ToLower(rand.Text()), Apps: declarations(apps)}, nil
 }
 
-type contractTarget interface{ contractTarget() }
-
-type devContractTarget struct {
-	session string
-	served  map[string]*typegen.Served
-}
-
-func (devContractTarget) contractTarget() {}
-func (*buildSession) contractTarget()     {}
-
-func prepareContracts(ctx context.Context, apps []manifestApp, deployed []protocol.App, options buildOptions, target contractTarget) (*typegen.Prepared, error) {
+// prepareContracts reads contracts for a build when bs is set, and otherwise for a dev session whose apps answered with served.
+func prepareContracts(ctx context.Context, apps []manifestApp, deployed []protocol.App, options buildOptions, session string, served map[string]*typegen.Served, bs *buildSession) (*typegen.Prepared, error) {
 	defer options.output.measure("apps", "prepare contracts")()
-	dev, isDev := target.(devContractTarget)
-	bs, _ := target.(*buildSession)
 	byApp, typed := map[string]typegen.Server{}, map[string]bool{}
 	var consumers []typegen.Consumer
 	var pathApps []*manifestApp
@@ -674,11 +663,7 @@ func prepareContracts(ctx context.Context, apps []manifestApp, deployed []protoc
 		if app.Path == "" {
 			continue
 		}
-		var answer *typegen.Served
-		var ok bool
-		if isDev {
-			answer, ok = dev.served[app.Name]
-		}
+		answer, ok := served[app.Name]
 		if ok {
 			findings, err := answer.Check(app.resolved.descriptor, app.resolved.Access.Tools)
 			if err != nil {
@@ -692,7 +677,7 @@ func prepareContracts(ctx context.Context, apps []manifestApp, deployed []protoc
 		}
 		pathApps, byApp[app.Name] = append(pathApps, app), typegen.Path{Dir: app.Path, Served: answer}
 		if consumer != nil {
-			if isDev && !ok {
+			if bs == nil && !ok {
 				consumer.Server, consumer.ServerUnread = typegen.Path{}, consumer.Server.Dir != ""
 			} else if consumer.Server.Dir == app.Path {
 				consumer.Server.Served = answer
@@ -703,7 +688,7 @@ func prepareContracts(ctx context.Context, apps []manifestApp, deployed []protoc
 			consumers = append(consumers, *consumer)
 		}
 	}
-	if isDev {
+	if bs == nil {
 		if err := typegen.MapClients(consumers, typeOptions); err != nil {
 			return nil, err
 		}
@@ -730,7 +715,7 @@ func prepareContracts(ctx context.Context, apps []manifestApp, deployed []protoc
 			needed[name] = true
 		}
 	}
-	running := dev.session
+	running := session
 	if bs != nil {
 		if err := bs.start(ctx, pathApps, started); err != nil {
 			return nil, err
@@ -755,7 +740,7 @@ func prepareContracts(ctx context.Context, apps []manifestApp, deployed []protoc
 		if !needed[name] && slices.ContainsFunc(deployed, func(a protocol.App) bool { return !a.Inherited && a.Name == name }) {
 			continue
 		}
-		if err := readContract(cmp.Or(dev.session, protocol.ProductionName), name); HTTPStatus(err) == http.StatusNotFound {
+		if err := readContract(cmp.Or(session, protocol.ProductionName), name); HTTPStatus(err) == http.StatusNotFound {
 			return nil, fmt.Errorf("%s is neither an app in this project nor on the installation; declare it in holon.yaml or add it to the installation", name)
 		} else if err != nil {
 			unread[name] = err
@@ -796,7 +781,7 @@ func prepareContracts(ctx context.Context, apps []manifestApp, deployed []protoc
 			return nil, fmt.Errorf("%s: %w", app.Name, typegen.ValidateBinding(nil))
 		}
 	}
-	if isDev {
+	if bs == nil {
 		if err := prepared.Write(io.Discard); err != nil {
 			return nil, err
 		}
