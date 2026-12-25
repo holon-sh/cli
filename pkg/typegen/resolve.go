@@ -234,6 +234,7 @@ type CheckSpec struct {
 	Entry     string
 	Extra     []string
 	HasConfig bool
+	HooksOnly bool
 	DevNull   string
 }
 
@@ -260,11 +261,18 @@ func CheckArgs(spec CheckSpec) []string {
 		return []string{"vet", "./..."}
 	}
 	if spec.Language == "python" {
-		args := []string{"-P", "-m", "mypy", "--no-incremental", "--cache-dir", spec.DevNull, "--check-untyped-defs", "--explicit-package-bases", "--exclude", `/(\.venv|venv|node_modules)/`, cmp.Or(spec.Entry, ".")}
+		args := []string{"-P", "-m", "mypy", "--no-incremental", "--cache-dir", spec.DevNull, "--check-untyped-defs", "--explicit-package-bases", "--exclude", `/(\.venv|venv|node_modules)/`}
+		if !spec.HooksOnly {
+			args = append(args, cmp.Or(spec.Entry, "."))
+		}
 		return append(args, spec.Extra...)
 	}
 	if spec.HasConfig && len(spec.Extra) > 0 {
-		return slices.Concat([]string{"-e", tscScript, "--", "hooks"}, spec.Extra)
+		mode := "hooks"
+		if spec.HooksOnly {
+			mode = "only-hooks"
+		}
+		return slices.Concat([]string{"-e", tscScript, "--", mode}, spec.Extra)
 	}
 	args := []string{"-e", tscScript, "--", "tsc", "--noEmit"}
 	if !spec.HasConfig {
@@ -730,7 +738,7 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 			}
 			program = found.program
 		}
-		if err := commandenv.RunStreaming(ctx, dir, program, CheckArgs(CheckSpec{Language: language, Extra: hookExtra[language], HasConfig: hasConfig, DevNull: os.DevNull}), append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1"), o.Stdout, o.Stderr); err != nil {
+		if err := commandenv.RunStreaming(ctx, dir, program, CheckArgs(CheckSpec{Language: language, Extra: hookExtra[language], HasConfig: hasConfig, HooksOnly: !targetLangs[language], DevNull: os.DevNull}), append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1"), o.Stdout, o.Stderr); err != nil {
 			return fmt.Errorf("%s does not type-check against its typed contracts: %w", filepath.Base(dir), err)
 		}
 	}

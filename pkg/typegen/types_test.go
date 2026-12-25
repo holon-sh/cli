@@ -665,6 +665,7 @@ func TestCheckValidatesAndTypeChecksHooks(t *testing.T) {
 		ok(t, os.Symlink(venv, filepath.Join(app, ".venv")))
 		put(t, app, "main.ts", "export const ready = true;\n")
 		put(t, app, "hooks/pre-deploy.py", "def run() -> None:\n    pass\n")
+		put(t, app, "scripts/seed.py", "count: int = \"bad\"\n")
 		accepts(t, app)
 		put(t, app, "hooks/pre-deploy.py", "def run() -> None:\n    n: int = \"bad\"\n")
 		if output, err := check(t, app); err == nil || !strings.Contains(output, "hooks/pre-deploy.py") {
@@ -675,7 +676,8 @@ func TestCheckValidatesAndTypeChecksHooks(t *testing.T) {
 	t.Run("python app type-checks typescript hooks", func(t *testing.T) {
 		t.Parallel()
 		need(t, "typescript")
-		app := pythonApp(t)
+		python := pythonApp(t)
+		app := python
 		put(t, app, "server.py", "x: int = 1\n")
 		ok(t, os.MkdirAll(filepath.Join(app, "node_modules"), 0o755))
 		ok(t, os.Symlink(must(filepath.Abs("../../tooling/typescript/node_modules/typescript"))(t), filepath.Join(app, "node_modules", "typescript")))
@@ -684,6 +686,19 @@ func TestCheckValidatesAndTypeChecksHooks(t *testing.T) {
 		put(t, app, "hooks/pre-deploy.ts", "export const count: number = \"bad\";\n")
 		if output, err := check(t, app); err == nil || !strings.Contains(output, "hooks/pre-deploy.ts") {
 			t.Fatalf("invalid typescript hook in Python app = %v\n%s", err, output)
+		}
+		workspace := t.TempDir()
+		put(t, workspace, "tsconfig.json", `{"compilerOptions":{"strict":true,"module":"NodeNext"},"files":["site/page.ts"],"references":[{"path":"./lib"}]}`)
+		put(t, workspace, "site/page.ts", "export const title: string = 1;\n")
+		put(t, workspace, "lib/tsconfig.json", `{"compilerOptions":{"composite":true}}`)
+		put(t, workspace, "lib/index.ts", "export const size: number = \"bad\";\n")
+		app = filepath.Join(workspace, "app")
+		ok(t, os.Rename(python, app))
+		put(t, app, "hooks/pre-deploy.ts", "export function run(): void {}\n")
+		accepts(t, app)
+		put(t, app, "hooks/pre-deploy.ts", "export function run(count): void {}\n")
+		if output, err := check(t, app); err == nil || !strings.Contains(output, "TS7006") {
+			t.Fatalf("hook under a workspace tsconfig.json = %v\n%s", err, output)
 		}
 	})
 }
