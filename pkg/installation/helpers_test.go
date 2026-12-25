@@ -12,12 +12,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -35,6 +38,7 @@ import (
 	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/protocol/recipe"
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
@@ -604,6 +608,15 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 	session := protocol.SessionResponse{
 		Name: buildSessionName, UID: "build-uid", Revision: "1", Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: "True"}},
 	}
+	t.Cleanup(func() {
+		contracts := map[string]buildCall{}
+		for _, call := range f.calls {
+			if contract, read := contracts[call.app]; read && call.build.Freeze != nil {
+				sameProject(t, call.app, contract.files, call.files)
+			}
+			contracts[call.app] = call
+		}
+	})
 	h.control.on(func(w http.ResponseWriter, r *http.Request) {
 		assertOrigin(t, r, "dev."+h.baseHost)
 		var req protocol.AppsRequest
@@ -683,6 +696,35 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 		writeJSON(w, reply)
 	})
 	return f
+}
+
+// sameProject checks that the two overlays of a deploy differ only in what the CLI adds to a project, none of which
+// decides an install, so that a pod can use one install for both.
+func sameProject(t *testing.T, app string, contract, frozen map[string][]byte) {
+	t.Helper()
+	read := func(overlay map[string][]byte) (fstest.MapFS, []string) {
+		files := fstest.MapFS{}
+		for name, data := range overlay {
+			files[name] = &fstest.MapFile{Data: data}
+		}
+		for name := range overlay {
+			delete(files, path.Dir(name)) // the entry of a folder
+		}
+		steps, err := recipe.Read(files, recipe.Deployment)
+		if err != nil {
+			t.Errorf("%s: %v", app, err)
+		}
+		maps.DeleteFunc(files, func(name string, _ *fstest.MapFile) bool {
+			return slices.ContainsFunc(recipe.Generated, func(dir string) bool { return strings.HasPrefix(name, dir+"/") })
+		})
+		return files, steps.Inputs
+	}
+	before, installs := read(contract)
+	after, reinstalls := read(frozen)
+	if !reflect.DeepEqual(before, after) || !slices.Equal(installs, reinstalls) {
+		t.Errorf("%s: a deploy sends %v, which installs from %v, and then %v, which installs from %v", app,
+			slices.Sorted(maps.Keys(before)), installs, slices.Sorted(maps.Keys(after)), reinstalls)
+	}
 }
 
 // serveProduction holds the production session deployments write, which starts with the given apps.
