@@ -54,6 +54,12 @@ func TestMain(m *testing.M) {
 			_ = os.Unsetenv(name)
 		}
 	}
+	docker, err := os.MkdirTemp("", "docker-config-")
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(docker)
+	_ = os.Setenv("DOCKER_CONFIG", docker)
 	m.Run()
 }
 
@@ -412,7 +418,7 @@ func newRunHarness(t *testing.T) *runHarness {
 // start logs in to the installation. It runs, like every test of a command, in a synctest bubble.
 func (h *runHarness) start(t *testing.T) {
 	t.Helper()
-	auth := ClientConfig{Env: []string{"DOCKER_CONFIG=" + t.TempDir()}, ConfigDir: t.TempDir(), HTTPClient: muxClient(t, h.mux)}
+	auth := ClientConfig{ConfigDir: t.TempDir(), HTTPClient: muxClient(t, h.mux)}
 	ok(t, executeCommand(t.Context(), []string{"login", h.origin()}, nil, nil, commandConfig{Auth: auth}))
 	time.Sleep(defaultHTTPTimeout)
 	h.run = commandConfig{RegistryHTTPClient: muxClient(t, h.registry), Auth: auth, watch: h.files.watch}

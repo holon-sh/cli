@@ -469,7 +469,7 @@ func main() {
 		t.Fatalf("the client does not list the server's schemas:\n%s", client)
 	}
 	server := Path{Dir: filepath.Join(app, "server")}
-	doc := must(ResolveDocument(t.Context(), Source{Server: server}, Options{Env: []string{"SECRET=1"}}))(t)
+	doc := must(ResolveDocument(t.Context(), Source{Server: server}, Options{}))(t)
 	if len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "sell" {
 		t.Fatalf("contract = %+v, want the tool sell", doc.Schema)
 	}

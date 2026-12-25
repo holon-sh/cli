@@ -5,6 +5,8 @@ import (
 	"cmp"
 	"crypto/rand"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -290,62 +292,18 @@ func toolAnnotations(contract *Contract) map[string]json.RawMessage {
 	return annotations
 }
 
+var (
+	jsonToken       = regexp.MustCompile(`"(?:[^"\\]|\\.)*"|true|false|null`)
+	pythonConstants = map[string]string{"true": "True", "false": "False", "null": "None"}
+)
+
 func pythonLiteral(value any) string {
-	data, err := json.Marshal(value)
+	data, err := jsonv2.Marshal(value, json.DefaultOptionsV1(), jsontext.EscapeForHTML(false), jsontext.PreserveRawStrings(false),
+		jsontext.ReorderRawObjects(true), jsontext.SpaceAfterComma(true), jsontext.SpaceAfterColon(true))
 	if err != nil {
 		panic(err)
 	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	var decoded any
-	if err := dec.Decode(&decoded); err != nil {
-		panic(err)
-	}
-	var out bytes.Buffer
-	enc := json.NewEncoder(&out)
-	enc.SetEscapeHTML(false)
-	var write func(any)
-	write = func(v any) {
-		switch v := v.(type) {
-		case nil:
-			out.WriteString("None")
-		case bool:
-			if v {
-				out.WriteString("True")
-			} else {
-				out.WriteString("False")
-			}
-		case json.Number:
-			out.WriteString(string(v))
-		case string:
-			if err := enc.Encode(v); err != nil {
-				panic(err)
-			}
-			out.Truncate(out.Len() - 1)
-		case []any:
-			out.WriteByte('[')
-			for i, item := range v {
-				if i > 0 {
-					out.WriteString(", ")
-				}
-				write(item)
-			}
-			out.WriteByte(']')
-		case map[string]any:
-			out.WriteByte('{')
-			for i, key := range slices.Sorted(maps.Keys(v)) {
-				if i > 0 {
-					out.WriteString(", ")
-				}
-				write(key)
-				out.WriteString(": ")
-				write(v[key])
-			}
-			out.WriteByte('}')
-		}
-	}
-	write(decoded)
-	return out.String()
+	return jsonToken.ReplaceAllStringFunc(string(data), func(token string) string { return cmp.Or(pythonConstants[token], token) })
 }
 
 func (c *preparedConsumer) clients(target string, metadata *Metadata, documents map[string]*Document) (map[string][]byte, error) {

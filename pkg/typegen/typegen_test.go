@@ -50,7 +50,16 @@ func TestMain(m *testing.M) {
 			_ = os.Unsetenv(name)
 		}
 	}
+	// TestGoClients checks that the server it runs does not see this.
+	_ = os.Setenv("SECRET", "1")
 	m.Run()
+}
+
+func setenv(t *testing.T, env map[string]string) {
+	t.Helper()
+	for name, value := range env {
+		t.Setenv(name, value)
+	}
 }
 
 func ok(t *testing.T, err error) {
@@ -953,18 +962,21 @@ func TestEndpointResolution(t *testing.T) {
 	client := httptest.NewTestServer(t, mux).Client()
 	const endpoint = "https://orders.example/mcp/orders"
 	for _, tc := range []struct {
-		name, alias, env, signedIn string
-		wantErr                    bool
-		signInErr                  error
+		name, alias string
+		env         map[string]string
+		signedIn    string
+		wantErr     bool
+		signInErr   error
 	}{
-		{"refused", "my-docs", "MY_DOCS_MCP_TOKEN=bad-value", "good-value", true, nil},
-		{"missing", "docs", "OTHER_MCP_TOKEN=good-value", "", true, nil},
-		{"no alias to name it", "", "DOCS_MCP_TOKEN=good-value", "", true, nil},
-		{"signed in", "", "", "good-value", false, nil},
-		{"signed in and refused", "", "", "bad-value", true, nil},
-		{"signed out", "", "", "", true, errors.New("not signed in")},
+		{"refused", "my-docs", map[string]string{"MY_DOCS_MCP_TOKEN": "bad-value"}, "good-value", true, nil},
+		{"missing", "docs", map[string]string{"OTHER_MCP_TOKEN": "good-value"}, "", true, nil},
+		{"no alias to name it", "", map[string]string{"DOCS_MCP_TOKEN": "good-value"}, "", true, nil},
+		{"signed in", "", nil, "good-value", false, nil},
+		{"signed in and refused", "", nil, "bad-value", true, nil},
+		{"signed out", "", nil, "", true, errors.New("not signed in")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			setenv(t, tc.env)
 			signedIn := false
 			signIn := func(_ context.Context, resource string) (string, error) {
 				if signedIn || resource != endpoint {
@@ -973,7 +985,7 @@ func TestEndpointResolution(t *testing.T) {
 				signedIn = true
 				return tc.signedIn, tc.signInErr
 			}
-			doc, err := ResolveDocument(t.Context(), Source{Alias: tc.alias, Server: Endpoint(endpoint)}, Options{HTTPClient: client, Env: []string{tc.env}, SignIn: signIn})
+			doc, err := ResolveDocument(t.Context(), Source{Alias: tc.alias, Server: Endpoint(endpoint)}, Options{HTTPClient: client, SignIn: signIn})
 			if tc.wantErr {
 				if err == nil || strings.Contains(err.Error(), "-value") || tc.signInErr != nil && !errors.Is(err, tc.signInErr) {
 					t.Fatalf("ResolveDocument = %v, want error without the token", err)
@@ -986,7 +998,8 @@ func TestEndpointResolution(t *testing.T) {
 	consumer := func(alias string) Consumer {
 		return Consumer{Name: alias, Dir: t.TempDir(), Targets: []string{TargetPy}, Sources: []Source{{Alias: alias, Server: Endpoint("https://orders.example")}}}
 	}
-	if _, err := Prepare(t.Context(), []Consumer{consumer("signed"), consumer("unsigned")}, Options{HTTPClient: client, Env: []string{"SIGNED_MCP_TOKEN=good-value"}}); err == nil {
+	t.Setenv("SIGNED_MCP_TOKEN", "good-value")
+	if _, err := Prepare(t.Context(), []Consumer{consumer("signed"), consumer("unsigned")}, Options{HTTPClient: client}); err == nil {
 		t.Fatal("Prepare shared a signed consumer's result with an unsigned alias")
 	}
 	t.Setenv("DOCS_MCP_TOKEN", "secret")
@@ -1012,6 +1025,7 @@ func TestEndpointResolution(t *testing.T) {
 }
 
 func TestRegistrySourceResolution(t *testing.T) {
+	setenv(t, map[string]string{"DOCKER_CONFIG": t.TempDir(), "ORDERS_MCP_TOKEN": "secret"})
 	identity := Identity{"example.com/orders", "1.0.0"}
 	var record string
 	mux := http.NewServeMux()
@@ -1048,11 +1062,11 @@ func TestRegistrySourceResolution(t *testing.T) {
 	for _, tc := range []struct {
 		name, record, tool string
 		image              http.RoundTripper
-		env                []string
+		env                map[string]string
 	}{
 		{"oci before remote", base + oci + remote + `}`, "lookup", nil, nil},
-		{"oci with the docker config's credentials", base + oci + `}`, "lookup", imageTransport(t, ordersMetadata(), true, false), []string{"DOCKER_CONFIG=" + docker}},
-		{"oci with the credentials under HOME", base + oci + `}`, "lookup", imageTransport(t, ordersMetadata(), true, false), []string{"HOME=" + filepath.Dir(docker), "DOCKER_CONFIG="}},
+		{"oci with the docker config's credentials", base + oci + `}`, "lookup", imageTransport(t, ordersMetadata(), true, false), map[string]string{"DOCKER_CONFIG": docker}},
+		{"oci with the credentials under HOME", base + oci + `}`, "lookup", imageTransport(t, ordersMetadata(), true, false), map[string]string{"HOME": filepath.Dir(docker), "DOCKER_CONFIG": ""}},
 		{"oci without a contract falls through to remote", base + oci + remote + `}`, "read", imageTransport(t, nil, false, false), nil},
 		{"oci identity mismatch", base + oci + `}`, "", imageTransport(t, wrongIdentity, false, false), nil},
 		{"oci blob that does not match its digest", base + oci + `}`, "", imageTransport(t, ordersMetadata(), false, true), nil},
@@ -1060,9 +1074,10 @@ func TestRegistrySourceResolution(t *testing.T) {
 		{"neither", base + `,"packages":[{"registryType":"npm","identifier":"orders"}]}`, "", nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			setenv(t, tc.env)
 			record, img = tc.record, cmp.Or(tc.image, defaultImg)
 			c := Consumer{Name: "caller", Dir: t.TempDir(), Targets: []string{TargetPy}, Sources: []Source{{Alias: "orders", Server: Registry(ref)}}}
-			prepared, err := Prepare(t.Context(), []Consumer{c}, Options{HTTPClient: client, Env: append([]string{"DOCKER_CONFIG=" + t.TempDir(), "ORDERS_MCP_TOKEN=secret"}, tc.env...)})
+			prepared, err := Prepare(t.Context(), []Consumer{c}, Options{HTTPClient: client})
 			if tc.tool == "" {
 				if err == nil {
 					t.Fatal("Prepare resolved the source")

@@ -60,7 +60,7 @@ type devOptions struct {
 }
 
 func (c commandConfig) buildOptions(manager *Client, host protocol.Host) buildOptions {
-	return buildOptions{manager: manager, host: host, HTTPClient: c.RegistryHTTPClient, Env: c.Auth.Env, output: c.output}
+	return buildOptions{manager: manager, host: host, HTTPClient: c.RegistryHTTPClient, output: c.output}
 }
 
 func canonicalDir(dir string) string {

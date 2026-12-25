@@ -493,7 +493,6 @@ func ServerJSONSchema() ([]byte, error) {
 type buildOptions struct {
 	manager    *Client
 	host       protocol.Host
-	Env        []string
 	HTTPClient *http.Client
 	output     *progressOutput
 }
@@ -574,7 +573,7 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 			}
 			app.resolved.Port, app.resolved.Source = 0, true
 		}
-		if err := typegen.MapClients(consumers, typegen.Options{Env: options.Env, HTTPClient: options.HTTPClient, Stderr: options.output.logs()}); err != nil {
+		if err := typegen.MapClients(consumers, typegen.Options{HTTPClient: options.HTTPClient, Stderr: options.output.logs()}); err != nil {
 			return protocol.AppsRequest{}, err
 		}
 		return protocol.AppsRequest{RequestID: strings.ToLower(rand.Text()), Apps: declarations(apps)}, nil
@@ -625,7 +624,7 @@ func prepareContracts(ctx context.Context, apps []manifestApp, deployed []protoc
 	byApp, typed := map[string]typegen.Server{}, map[string]bool{}
 	var consumers []typegen.Consumer
 	var pathApps []*manifestApp
-	typeOptions := typegen.Options{Env: options.Env, HTTPClient: options.HTTPClient, Stderr: options.output.logs()}
+	typeOptions := typegen.Options{HTTPClient: options.HTTPClient, Stderr: options.output.logs()}
 	for i := range apps {
 		app := &apps[i]
 		if app.Path == "" {
@@ -783,7 +782,7 @@ func shipApps(ctx context.Context, apps []manifestApp, upload *imageUpload, opti
 			}
 			var err error
 			app.resolved.Image, err = upload.push(ctx, *app, func(repository *remote.Repository, _ protocol.UploadGrant) (ocispec.Descriptor, error) {
-				source, err := typegen.ImageRepository(app.resolved.Image, options.Env, cmp.Or(options.HTTPClient, retry.DefaultClient))
+				source, err := typegen.ImageRepository(app.resolved.Image, cmp.Or(options.HTTPClient, retry.DefaultClient))
 				var image ocispec.Descriptor
 				if err == nil {
 					image, err = ociimage.Copy(ctx, source, repository, app.resolved.Image)
@@ -1128,7 +1127,7 @@ func (u *imageUpload) destination(ctx context.Context, app, rejected string) (*r
 		}
 		u.grant = grant
 	}
-	repo, err := imageRepository(u.grant.Registry+"/"+u.grant.Repositories[app], u.grant.Grant, u.Env, u.HTTPClient)
+	repo, err := imageRepository(u.grant.Registry+"/"+u.grant.Repositories[app], u.grant.Grant, u.HTTPClient)
 	return repo, u.grant, err
 }
 
@@ -1174,14 +1173,14 @@ func importRegistryBuild(ctx context.Context, manager *Client, host protocol.Hos
 	return build, nil
 }
 
-func imageRepository(name, grant string, env []string, client *http.Client) (*remote.Repository, error) {
+func imageRepository(name, grant string, client *http.Client) (*remote.Repository, error) {
 	repository, err := remote.NewRepository(name)
 	if err != nil {
 		return nil, err
 	}
 	credential := auth.StaticCredential(repository.Reference.Registry, auth.Credential{Username: protocol.UploadUsername, Password: grant})
 	if grant == "" {
-		if credential, err = typegen.DockerCredential(env); err != nil {
+		if credential, err = typegen.DockerCredential(); err != nil {
 			return nil, err
 		}
 	}
@@ -1216,7 +1215,7 @@ func pushTypeMetadata(ctx context.Context, repository *remote.Repository, metada
 }
 
 func imageExpectations(ctx context.Context, image string, binding bool, options buildOptions) (string, map[string]*typegen.Metadata, error) {
-	repository, err := typegen.ImageRepository(image, options.Env, cmp.Or(options.HTTPClient, retry.DefaultClient))
+	repository, err := typegen.ImageRepository(image, cmp.Or(options.HTTPClient, retry.DefaultClient))
 	var descriptor ocispec.Descriptor
 	if err == nil {
 		if descriptor, err = repository.Resolve(ctx, image); err != nil {
