@@ -267,11 +267,15 @@ type CheckSpec struct {
 	DevNull   string
 }
 
-func HookFiles(dir, language string) []string {
+func HookFiles(dir, language string) ([]string, error) {
 	hooks, err := hookartifact.Discover(os.DirFS(dir))
 	if err != nil {
-		return nil
+		return nil, err
 	}
+	return hookFilesFor(hooks, language), nil
+}
+
+func hookFilesFor(hooks []protocol.Hook, language string) []string {
 	var files []string
 	for _, h := range hooks {
 		if language == "python" && h.Runtime == "python" || language == "typescript" && h.Runtime == "node" {
@@ -297,7 +301,10 @@ func CheckArgs(spec CheckSpec) []string {
 	}
 	args := []string{"-e", tscScript, "--", "tsc", "--noEmit"}
 	if !spec.HasConfig {
-		args = append(args, "--strict", "--skipLibCheck", "--allowJs", "--target", "ES2023", "--module", "NodeNext", "--moduleResolution", "NodeNext", "--allowImportingTsExtensions", spec.Entry)
+		args = append(args, "--strict", "--skipLibCheck", "--allowJs", "--target", "ES2023", "--module", "NodeNext", "--moduleResolution", "NodeNext", "--allowImportingTsExtensions")
+		if spec.Entry != "" {
+			args = append(args, spec.Entry)
+		}
 		args = append(args, spec.Extra...)
 	}
 	return args
@@ -691,11 +698,16 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 			return err
 		}
 	}
+	hooks, err := hookartifact.Discover(os.DirFS(dir))
+	if err != nil {
+		return fmt.Errorf("%s: %w", filepath.Base(dir), err)
+	}
 	hasRequires, err := consumerHasRequires(c)
 	if err != nil {
 		return err
 	}
 	var languages []string
+	targetLangs := map[string]bool{}
 	for _, target := range c.Targets {
 		language := string(slots[target].language)
 		if _, ok := typeLanguages[language]; !ok {
@@ -723,16 +735,39 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 			defer restore()
 		}
 		languages = append(languages, language)
+		targetLangs[language] = true
+	}
+	hookExtra := map[string][]string{}
+	if pyHooks := hookFilesFor(hooks, "python"); len(pyHooks) > 0 && !targetLangs["python"] {
+		languages = append(languages, "python")
+		hookExtra["python"] = pyHooks
+	}
+	hasTS := findUp(dir, filepath.Join("node_modules", "typescript", "package.json")) != ""
+	if tsHooks := hookFilesFor(hooks, "typescript"); len(tsHooks) > 0 {
+		hasTSFile := slices.ContainsFunc(tsHooks, func(p string) bool { return strings.HasSuffix(p, ".ts") })
+		if targetLangs["typescript"] || hasTSFile || hasTS {
+			hookExtra["typescript"] = tsHooks
+			if !targetLangs["typescript"] {
+				languages = append(languages, "typescript")
+			}
+		}
 	}
 	if len(languages) == 0 {
-		fmt.Fprintf(o.Stdout, "%s: run go vet ./... to type-check the Go code.\n", filepath.Base(dir))
+		if slices.Contains(c.Targets, TargetGo) {
+			fmt.Fprintf(o.Stdout, "%s: run go vet ./... to type-check the Go code.\n", filepath.Base(dir))
+		}
 		return nil
 	}
 	hasConfig := findUp(dir, "tsconfig.json") != ""
 	slices.Sort(languages)
 	for _, language := range slices.Compact(languages) {
-		if language == "typescript" && !hasConfig {
-			return fmt.Errorf("%s: no tsconfig.json here or in a parent directory; checking a project needs one", dir)
+		if language == "typescript" {
+			if targetLangs["typescript"] && !hasConfig {
+				return fmt.Errorf("%s: no tsconfig.json here or in a parent directory; checking a project needs one", dir)
+			}
+			if !targetLangs["typescript"] && !hasTS {
+				return fmt.Errorf("%s: install typescript to check %s", filepath.Base(dir), strings.Join(hookExtra["typescript"], ", "))
+			}
 		}
 		l, program := typeLanguages[language], ""
 		if language == "python" {
@@ -744,15 +779,17 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 				return err
 			}
 		}
-		var extra []string
-		if language == "typescript" {
-			extra = HookFiles(dir, language)
-		}
-		if err := commandenv.RunStreaming(ctx, dir, program, CheckArgs(CheckSpec{Language: language, Extra: extra, HasConfig: hasConfig, DevNull: os.DevNull}), append(commandenv.Environ(o.Env), "PYTHONDONTWRITEBYTECODE=1"), o.Stdout, o.Stderr); err != nil {
+		if err := commandenv.RunStreaming(ctx, dir, program, CheckArgs(CheckSpec{Language: language, Extra: hookExtra[language], HasConfig: hasConfig, DevNull: os.DevNull}), append(commandenv.Environ(o.Env), "PYTHONDONTWRITEBYTECODE=1"), o.Stdout, o.Stderr); err != nil {
 			return fmt.Errorf("%s does not type-check against its typed contracts: %w", filepath.Base(dir), err)
 		}
 	}
-	fmt.Fprintf(o.Stdout, "%s: typed contracts check passed.\n", filepath.Base(dir))
+	if len(c.Targets) > 0 {
+		if slices.Contains(c.Targets, TargetGo) && len(targetLangs) == 0 {
+			fmt.Fprintf(o.Stdout, "%s: run go vet ./... to type-check the Go code.\n", filepath.Base(dir))
+		} else {
+			fmt.Fprintf(o.Stdout, "%s: typed contracts check passed.\n", filepath.Base(dir))
+		}
+	}
 	return nil
 }
 

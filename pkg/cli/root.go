@@ -402,7 +402,9 @@ func appConsumer(name, dir string, paths map[string]typegen.Path, resolve, allow
 
 func checkTypes(cmd *cobra.Command, c typegen.Consumer) error {
 	if len(c.Targets) == 0 {
-		return nil
+		if _, err := os.Lstat(filepath.Join(c.Dir, "hooks")); errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 	}
 	return typegen.Check(cmd.Context(), c, typegen.Options{Stdout: cmd.OutOrStdout(), Stderr: cmd.ErrOrStderr()})
 }

@@ -417,6 +417,29 @@ func TestCheckRejectsMissingMcpServerPackage(t *testing.T) {
 	run(t, false, "check", apiDir)
 }
 
+func TestCheckValidatesHooksWithoutTargets(t *testing.T) {
+	dir := t.TempDir()
+	testfiles.Write(t, dir, map[string]string{
+		"server.json":         ordersDescriptor,
+		"server.py":           pythonServer,
+		"hooks/pre-deploy.sh": "#!/bin/sh\nexit 0\n",
+	})
+	if _, err := runCLI(t, true, "check", dir); !strings.Contains(err.Error(), "unsupported hook file") {
+		t.Fatalf("unsupported hook err = %v", err)
+	}
+	if err := os.Remove(filepath.Join(dir, "hooks", "pre-deploy.sh")); err != nil {
+		t.Fatal(err)
+	}
+	testfiles.Write(t, dir, map[string]string{"hooks/pre-deploy": "#!/bin/sh\nexit 0\n"})
+	if _, err := runCLI(t, true, "check", dir); !strings.Contains(err.Error(), "must be executable") {
+		t.Fatalf("non-executable hook err = %v", err)
+	}
+	if err := os.Chmod(filepath.Join(dir, "hooks", "pre-deploy"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run(t, false, "check", dir)
+}
+
 func TestCheckValidatesManifest(t *testing.T) {
 	validDigest := "ghcr.io/example/orders@sha256:" + strings.Repeat("a", 64)
 	for _, tc := range []struct {

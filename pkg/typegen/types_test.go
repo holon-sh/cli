@@ -575,3 +575,55 @@ func TestCheckWithoutGeneratedClients(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckValidatesAndTypeChecksHooks(t *testing.T) {
+	t.Parallel()
+	t.Run("go app validates hooks directory", func(t *testing.T) {
+		t.Parallel()
+		app := t.TempDir()
+		put(t, app, "go.mod", "module example.com/orders\nrequire github.com/holon-sh/sdk-go v0.0.1\n")
+		put(t, app, "hooks/pre-deploy.sh", "#!/bin/sh\nexit 0\n")
+		if _, err := check(t, app); err == nil || !strings.Contains(err.Error(), "unsupported hook file") {
+			t.Fatalf("unsupported hook = %v, want error", err)
+		}
+		ok(t, os.Remove(filepath.Join(app, "hooks", "pre-deploy.sh")))
+		put(t, app, "hooks/pre-deploy", "#!/bin/sh\nexit 0\n")
+		if _, err := check(t, app); err == nil || !strings.Contains(err.Error(), "must be executable") {
+			t.Fatalf("non-executable hook = %v, want error", err)
+		}
+		ok(t, os.Chmod(filepath.Join(app, "hooks", "pre-deploy"), 0o755))
+		accepts(t, app)
+	})
+
+	t.Run("typescript app type-checks python hooks", func(t *testing.T) {
+		t.Parallel()
+		venv, err := filepath.Abs("../../tooling/python/.venv")
+		if err != nil || exec.CommandContext(t.Context(), filepath.Join(venv, "bin", "python"), "-c", "import mypy").Run() != nil {
+			t.Skip("mypy is not installed in tooling/python/.venv")
+		}
+		app := typeScriptApp(t)
+		ok(t, os.Symlink(venv, filepath.Join(app, ".venv")))
+		put(t, app, "main.ts", "export const ready = true;\n")
+		put(t, app, "hooks/pre-deploy.py", "def run() -> None:\n    pass\n")
+		accepts(t, app)
+		put(t, app, "hooks/pre-deploy.py", "def run() -> None:\n    n: int = \"bad\"\n")
+		if output, err := check(t, app); err == nil || !strings.Contains(output, "hooks/pre-deploy.py") {
+			t.Fatalf("invalid python hook in TS app = %v\n%s", err, output)
+		}
+	})
+
+	t.Run("python app type-checks typescript hooks", func(t *testing.T) {
+		t.Parallel()
+		need(t, "typescript")
+		app := pythonApp(t)
+		put(t, app, "server.py", "x: int = 1\n")
+		ok(t, os.MkdirAll(filepath.Join(app, "node_modules"), 0o755))
+		ok(t, os.Symlink(must(filepath.Abs("../../tooling/typescript/node_modules/typescript"))(t), filepath.Join(app, "node_modules", "typescript")))
+		put(t, app, "hooks/pre-deploy.ts", "export function run(): void {}\n")
+		accepts(t, app)
+		put(t, app, "hooks/pre-deploy.ts", "export const count: number = \"bad\";\n")
+		if output, err := check(t, app); err == nil || !strings.Contains(output, "hooks/pre-deploy.ts") {
+			t.Fatalf("invalid typescript hook in Python app = %v\n%s", err, output)
+		}
+	})
+}
