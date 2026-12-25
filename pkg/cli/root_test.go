@@ -479,6 +479,62 @@ func TestCheckValidatesManifest(t *testing.T) {
 	run(t, false, "check", nested)
 }
 
+func TestCheckRejectsMissingGoServerEntry(t *testing.T) {
+	sdkMod := "module example.com/orders\nrequire github.com/holon-sh/sdk-go v0.0.1\n"
+	mcpMod := "module example.com/orders\nrequire github.com/modelcontextprotocol/go-sdk v1.0.0\n"
+	cmdServer := "package main\nimport holon \"github.com/holon-sh/sdk-go\"\nvar app = holon.MustNewApp(holon.AppConfig{})\nfunc main() {}\n"
+	cmdMCP := "package main\nimport \"github.com/modelcontextprotocol/go-sdk/mcp\"\nfunc main() { _ = mcp.NewServer(nil, nil) }\n"
+
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+		want  string
+	}{
+		{
+			name:  "sdk-go app under cmd/server/main.go",
+			files: map[string]string{"go.mod": sdkMod, "cmd/server/main.go": cmdServer},
+			want:  "cmd/server/main.go",
+		},
+		{
+			name:  "go-sdk app under cmd/server/main.go",
+			files: map[string]string{"go.mod": mcpMod, "cmd/server/main.go": cmdMCP},
+			want:  "cmd/server/main.go",
+		},
+		{
+			name:  "go app with server.json and no server.go",
+			files: map[string]string{"go.mod": sdkMod, "server.json": ordersDescriptor},
+			want:  "expected server.go",
+		},
+		{
+			name: "workspace manifest with broken Go path app",
+			files: map[string]string{
+				"holon.yaml":                "apps:\n- {name: orders, path: orders}\n",
+				"orders/go.mod":             mcpMod,
+				"orders/cmd/server/main.go": cmdMCP,
+			},
+			want: "cmd/server/main.go",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			testfiles.Write(t, dir, tc.files)
+			if _, err := runCLI(t, true, "check", dir); !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "server.go") {
+				t.Fatalf("check err = %v, want %q and server.go", err, tc.want)
+			}
+		})
+	}
+
+	t.Run("pure Go client without server.json passes", func(t *testing.T) {
+		dir := t.TempDir()
+		testfiles.Write(t, dir, map[string]string{
+			"go.mod":      sdkMod,
+			"client.go":   "package client\nimport holon \"github.com/holon-sh/sdk-go\"\nvar _ = holon.Connect\n",
+			"web/demo.go": "//go:build demo\n\npackage web\nimport holon \"github.com/holon-sh/sdk-go\"\nvar _ = holon.MustNewApp\n",
+		})
+		run(t, false, "check", dir)
+	})
+}
+
 func TestInitGoScaffoldsDockerfileAndImageInstructions(t *testing.T) {
 	bin := t.TempDir()
 	goTool, err := exec.LookPath("go")

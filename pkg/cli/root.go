@@ -178,6 +178,10 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		switch {
 		case c == nil && d != nil && d.Binding:
 			return nil, "", fmt.Errorf("%s: %w", app.Name, typegen.ValidateBinding(nil))
+		case c == nil && !resolve && !requireRuntime:
+			if err := missingGoServerError(app.Name, paths[app.Name].Dir, d, nil); err != nil {
+				return nil, "", err
+			}
 		case c != nil && app.Name == "" && resolve:
 			return nil, "", errors.New("consumer name is required")
 		case c != nil && resolve && d == nil && c.Server.Dir == "" && c.Dir != dir:
@@ -324,6 +328,11 @@ func consumer(name, dir string, paths map[string]typegen.Path, servers []string,
 	switch {
 	case c == nil && err == nil && d != nil && d.Binding:
 		return typegen.Consumer{}, fmt.Errorf("%s: %w", name, typegen.ValidateBinding(nil))
+	case c == nil && err == nil && !resolve && !requireRuntime:
+		if err := missingGoServerError(name, dir, d, nil); err != nil {
+			return typegen.Consumer{}, err
+		}
+		return typegen.Consumer{}, fmt.Errorf("%s %w", dir, typegen.ErrNoRuntime)
 	case c == nil && err == nil, c != nil && requireRuntime && len(c.Targets) == 0:
 		return typegen.Consumer{}, fmt.Errorf("%s %w", dir, typegen.ErrNoRuntime)
 	case c != nil && err != nil:
@@ -409,6 +418,7 @@ func checkTypes(cmd *cobra.Command, c typegen.Consumer) error {
 
 func checkTools(cmd *cobra.Command, c typegen.Consumer) error {
 	if c.Server.Dir == "" {
+		var descriptor *mcpregistry.Descriptor
 		for _, root := range descriptorRoots(c.Dir) {
 			if d, err := typegen.Descriptor(root); err != nil {
 				return fmt.Errorf("%s: %w", c.Name, err)
@@ -416,10 +426,11 @@ func checkTools(cmd *cobra.Command, c typegen.Consumer) error {
 				if d.Binding {
 					return fmt.Errorf("%s: %w", c.Name, typegen.ValidateBinding(nil))
 				}
-				return nil
+				descriptor = d
+				break
 			}
 		}
-		return nil
+		return missingGoServerError(c.Name, c.Dir, descriptor, c.Targets)
 	}
 	findings, err := typegen.Findings(cmd.Context(), c.Server, typegen.Options{Stderr: cmd.ErrOrStderr()})
 	if err != nil {
@@ -427,6 +438,16 @@ func checkTools(cmd *cobra.Command, c typegen.Consumer) error {
 	}
 	for _, finding := range findings {
 		fmt.Fprintf(cmd.OutOrStdout(), "%s: %s\n", c.Name, finding.Message)
+	}
+	return nil
+}
+
+func missingGoServerError(name, dir string, descriptor *mcpregistry.Descriptor, targets []string) error {
+	if found := typegen.MisplacedGoServer(dir); found != "" {
+		return fmt.Errorf("%s: found MCP server in %s; holon expects server.go at the app root (or server/server.go)", name, found)
+	}
+	if descriptor != nil && typegen.IsFile(filepath.Join(dir, "go.mod")) && !slices.Contains(targets, typegen.TargetTS) && !slices.Contains(targets, typegen.TargetPy) {
+		return fmt.Errorf("%s: has no server entry: expected server.go at the app root (or server/server.go)", name)
 	}
 	return nil
 }
