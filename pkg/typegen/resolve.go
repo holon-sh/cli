@@ -708,7 +708,7 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 				return fmt.Errorf("%s has no generated clients; run holon types generate", slotDirectory(dir, target))
 			}
 			fresh := preparedConsumer{Consumer: c}
-			fresh.ServerUnread = c.Server.Dir != "" && appName.MatchString(cmp.Or(c.Alias, c.Name))
+			fresh.ServerUnread = c.Server.Dir != "" && clientName(cmp.Or(c.Alias, c.Name), target)
 			empty, err := fresh.clients(target, &Metadata{Identity: Identity{Name: c.Name, Version: unversioned}}, nil)
 			if err != nil {
 				return fmt.Errorf("%s: %w", c.Name, err)
@@ -1204,6 +1204,7 @@ type preparedConsumer struct {
 	server   *preparedSource
 	packages map[string]map[string][]byte
 	document *Document
+	notes    []string
 }
 
 type Prepared struct {
@@ -1409,7 +1410,7 @@ func (p *preparer) prepareConsumer(ctx context.Context, c *preparedConsumer) err
 			return fmt.Errorf("%s: %s has no contract", c.Name, source.Server)
 		}
 		alias := cmp.Or(source.Alias, ServerKey(meta.Identity.Name))
-		if !appName.MatchString(alias) {
+		if !clientName(alias, c.Targets...) {
 			return fmt.Errorf("%s: cannot derive a client name from %q; write ALIAS=%s", c.Name, meta.Identity.Name, source.Server)
 		}
 		if prior, taken := aliases[alias]; taken {
@@ -1473,7 +1474,19 @@ func Generate(ctx context.Context, consumers []Consumer, options Options) error 
 	if err != nil {
 		return err
 	}
-	return prepared.Write(options.defaults().Stdout)
+	o := options.defaults()
+	if err := prepared.Write(o.Stdout); err != nil {
+		return err
+	}
+	var notes []string
+	for _, c := range prepared.consumers {
+		notes = append(notes, c.notes...)
+	}
+	slices.Sort(notes)
+	for _, note := range slices.Compact(notes) {
+		fmt.Fprintln(o.Stderr, note)
+	}
+	return nil
 }
 
 func (p *Prepared) Write(stdout io.Writer) error {
