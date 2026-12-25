@@ -535,7 +535,7 @@ func newInit() *cobra.Command {
 	var language, name string
 	cmd := &cobra.Command{
 		Use: "init [DIR]", Short: "Create an app: an MCP server and the view it serves",
-		Long:    "Create an app in DIR, or the working directory: an MCP server in Go, Python or TypeScript, and a\nview it serves as an MCP App and as a page. The app is named after DIR.\n\nIn an empty or absent DIR, holon init writes a new project.\n\nholon init installs the dependencies and generates the clients. For Python and TypeScript apps, if an\nexisting holon.yaml declares an apps list, holon init adds the app there. Go apps include a Dockerfile\nand ship as image: entries in holon.yaml.",
+		Long:    "Create an app in DIR, or the working directory: an MCP server in Go, Python or TypeScript, and a\nview it serves as an MCP App and as a page. The app is named after DIR.\n\nIn an empty or absent DIR, holon init writes a new project.\n\nholon init installs the dependencies and generates the clients. If an existing holon.yaml declares an\napps list, holon init adds the app there.",
 		Example: "  # A Go app in ./orders\n  holon init orders --lang go\n\n  # A Python app in ./orders\n  holon init orders --lang py\n\n  # A TypeScript app in the working directory, with its MCP server name\n  holon init --lang ts --name io.github.acme/orders\n\n  # Add an app to the Python project in the working directory\n  holon init",
 		Args:    cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -616,7 +616,7 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 		manifestPath, appPath = file, filepath.ToSlash(relative)
 	}
 	var manifestData []byte
-	if language != typegen.TargetGo && manifestPath != "" {
+	if manifestPath != "" {
 		manifestData, err = addApp(manifestPath, app, appPath)
 	}
 	var created, changed, notes []string
@@ -641,7 +641,7 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 		var commands [][]string
 		switch language {
 		case typegen.TargetGo:
-			commands = append(commands, []string{"go", "get", typegen.GoRuntimeModule + "@latest"})
+			commands = append(commands, []string{"go", "get", typegen.GoRuntimeModule + "@latest"}, []string{"go", "mod", "tidy"})
 		case typegen.TargetPy:
 			dependencies, dev := project.PythonRequirements()
 			commands = append(commands, append([]string{"uv", "add", "--frozen"}, dependencies...),
@@ -651,10 +651,7 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 			return err
 		}
 		options := typegen.Options{Stdout: io.Discard, Stderr: stderr}
-		steps, err := typegen.Install(cmd.Context(), dir, options)
-		if err == nil && language == typegen.TargetGo {
-			err = commandenv.RunEach(cmd.Context(), dir, app, append(steps, []string{"go", "mod", "tidy"}), nil, stderr)
-		}
+		err := typegen.Install(cmd.Context(), dir, options)
 		var c typegen.Consumer
 		if err == nil {
 			c, err = consumer(app, dir, nil, nil, true, true, false)
@@ -672,29 +669,6 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 	}
 	out := cmd.OutOrStdout()
 	fmt.Fprintln(out, "Next:")
-	if language == typegen.TargetGo {
-		manifestName := "holon.yaml"
-		if manifestPath != "" {
-			manifestName = filepath.Base(manifestPath)
-		}
-		if appPath == "." {
-			if dirArg != "." {
-				fmt.Fprintf(out, "  cd %s\n", dirArg)
-			}
-			fmt.Fprintf(out, "  docker build -t <registry>/%s .\n", app)
-			fmt.Fprintf(out, "  docker push <registry>/%s\n", app)
-			fmt.Fprintf(out, "  # Add the pushed image digest to %s:\n", manifestName)
-			fmt.Fprintf(out, "  #   apps:\n  #     - name: %s\n  #       image: <registry>/%s@sha256:<digest>\n", app, app)
-			fmt.Fprintln(out, "  holon dev")
-		} else {
-			fmt.Fprintf(out, "  docker build -t <registry>/%s %s\n", app, appPath)
-			fmt.Fprintf(out, "  docker push <registry>/%s\n", app)
-			fmt.Fprintf(out, "  # Add the pushed image digest to %s:\n", scaffold.Relative(manifestPath))
-			fmt.Fprintf(out, "  #   - name: %s\n  #     image: <registry>/%s@sha256:<digest>\n", app, app)
-			fmt.Fprintf(out, "  holon dev %s\n", app)
-		}
-		return nil
-	}
 	if appPath == "." {
 		if dirArg != "." {
 			fmt.Fprintf(out, "  cd %s\n", dirArg)

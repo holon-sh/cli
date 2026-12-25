@@ -105,6 +105,20 @@ func TestWriteScaffoldsAnAppInEachLanguage(t *testing.T) {
 			if server := testfiles.Read(t, dir, "server."+lang); slices.Contains(created, "server.json") || !strings.Contains(server, `"io.github.acme/orders"`) || !strings.Contains(server, `"The orders app"`) {
 				t.Fatalf("created %v with server:\n%s", created, server)
 			}
+			if page := testfiles.Read(t, dir, "ui/main.ts"); !strings.Contains(page, `import { connect } from "#holon-ui";`) {
+				t.Errorf("%s ui/main.ts:\n%s", lang, page)
+			}
+			if lang == typegen.TargetGo {
+				for _, unwanted := range []string{"Dockerfile", ".dockerignore"} {
+					if slices.Contains(created, unwanted) {
+						t.Errorf("go scaffold unexpectedly created %s", unwanted)
+					}
+				}
+				ignore := testfiles.Read(t, dir, ".gitignore")
+				if !strings.Contains(ignore, "holon/\n") || !strings.Contains(ignore, "generated/\n") {
+					t.Errorf("go .gitignore:\n%s", ignore)
+				}
+			}
 			if lang == typegen.TargetTS {
 				pkg := testfiles.Read(t, dir, "package.json")
 				if !strings.Contains(pkg, `"holon-sh"`) || !strings.Contains(pkg, `"@modelcontextprotocol/server"`) || strings.Contains(pkg, `"zod"`) {
@@ -116,52 +130,6 @@ func TestWriteScaffoldsAnAppInEachLanguage(t *testing.T) {
 				if !slices.Equal(deps, []string{"holon-sh>=0.0.1.dev74"}) {
 					t.Errorf("PythonRequirements deps = %v", deps)
 				}
-			}
-		})
-	}
-}
-
-func TestWriteScaffoldsGoDockerfileAndDockerignore(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		files map[string]string
-		want  []string
-	}{
-		{
-			name:  "npm app",
-			files: map[string]string{"go.mod": "module example.com/orders\n\ngo 1.27.0\n", ".dockerignore": ".env\n"},
-			want:  []string{`LABEL io.modelcontextprotocol.server.name="io.github.acme/orders"`, "RUN npm run build"},
-		},
-		{
-			name: "pnpm workspace project with uv.lock",
-			files: map[string]string{
-				"go.mod":              "module example.com/orders\n\ngo 1.27.0\n",
-				"pyproject.toml":      "[project]\nname = \"orders\"\n",
-				"uv.lock":             "version = 1\n",
-				"package.json":        `{"name":"orders","private":true,"dependencies":{"vite":"catalog:"}}`,
-				"pnpm-workspace.yaml": "catalog:\n  vite: ^8.3.7\n",
-			},
-			want: []string{"pnpm install --frozen-lockfile", "RUN pnpm run build"},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := filepath.Join(t.TempDir(), "orders")
-			testfiles.Write(t, dir, tc.files)
-			project := Project{Dir: dir, Language: "go", Name: "io.github.acme/orders"}
-			if err := project.Check(); err != nil {
-				t.Fatal(err)
-			}
-			if _, _, _, err := project.Write(); err != nil {
-				t.Fatal(err)
-			}
-			dockerfile := testfiles.Read(t, dir, "Dockerfile")
-			for _, want := range tc.want {
-				if !strings.Contains(dockerfile, want) {
-					t.Errorf("Dockerfile missing %q:\n%s", want, dockerfile)
-				}
-			}
-			if ignore := testfiles.Read(t, dir, ".dockerignore"); !strings.HasPrefix(ignore, tc.files[".dockerignore"]) || !strings.Contains(ignore, "node_modules/") {
-				t.Errorf(".dockerignore:\n%s", ignore)
 			}
 		})
 	}

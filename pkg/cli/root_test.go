@@ -26,6 +26,21 @@ const (
 // nodeModules holds the packages the TypeScript tooling installs, which tests link in place of an npm install.
 var nodeModules, _ = filepath.Abs("../../tooling/typescript/node_modules")
 
+var npmInstall = `#!/bin/sh
+if [ "$1" = "install" ]; then
+  mkdir -p node_modules/vite
+  for entry in "` + nodeModules + `"/*; do
+    name="$(basename "$entry")"
+    if [ "$name" = "typescript-5" ]; then
+      continue
+    fi
+    ln -s "$entry" "node_modules/$name"
+  done
+  printf '{"name":"vite","types":"index.d.ts"}\n' > node_modules/vite/package.json
+  printf 'export function defineConfig(config: unknown): unknown;\n' > node_modules/vite/index.d.ts
+fi
+`
+
 func run(t *testing.T, wantErr bool, args ...string) string {
 	t.Helper()
 	output, _ := runCLI(t, wantErr, args...)
@@ -479,7 +494,7 @@ func TestCheckValidatesManifest(t *testing.T) {
 	run(t, false, "check", nested)
 }
 
-func TestInitGoScaffoldsDockerfileAndImageInstructions(t *testing.T) {
+func TestInitGoScaffoldsSourceAppWithTypedPage(t *testing.T) {
 	bin := t.TempDir()
 	goTool, err := exec.LookPath("go")
 	if err != nil {
@@ -496,11 +511,7 @@ get) sed 's|^module .*|module orders|' "` + repository + `/go.mod" > go.mod && c
 build) exec "` + goTool + `" "$@" ;;
 esac
 `,
-		"npm": `#!/bin/sh
-if [ "$1" = "install" ]; then
-  ln -s "` + nodeModules + `" node_modules
-fi
-`,
+		"npm": npmInstall,
 	} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
 			t.Fatal(err)
@@ -508,18 +519,47 @@ fi
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	workspace := t.TempDir()
-	initialManifest := "apps:\n  - name: existing\n    path: existing\n"
-	testfiles.Write(t, workspace, map[string]string{"holon.yaml": initialManifest})
+	workspace, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	testfiles.Write(t, workspace, map[string]string{
+		"holon.yaml": "apps:\n  - name: existing\n    path: existing\n",
+	})
 	t.Chdir(workspace)
 	out := run(t, false, "init", "orders", "--lang", "go", "--name", "io.github.acme/orders")
-	for _, want := range []string{"docker build -t <registry>/orders orders", "image: <registry>/orders@sha256:<digest>"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("workspace init output missing %q:\n%s", want, out)
+	if !strings.Contains(out, "holon dev orders") || strings.Contains(out, "docker build") {
+		t.Errorf("workspace init output:\n%s", out)
+	}
+	if got := testfiles.Read(t, workspace, "holon.yaml"); !strings.Contains(got, "name: orders") || !strings.Contains(got, "path: orders") {
+		t.Fatalf("Go init did not add orders as path app in holon.yaml:\n%s", got)
+	}
+	for _, unwanted := range []string{"Dockerfile", ".dockerignore"} {
+		if _, err := os.Stat(filepath.Join(workspace, "orders", unwanted)); !os.IsNotExist(err) {
+			t.Errorf("Go init unexpectedly wrote %s: %v", unwanted, err)
 		}
 	}
-	if got := testfiles.Read(t, workspace, "holon.yaml"); got != initialManifest {
-		t.Fatalf("Go init modified workspace holon.yaml:\n%s", got)
+	run(t, false, "check", filepath.Join(workspace, "orders"))
+	run(t, false, "types", "check", filepath.Join(workspace, "orders"))
+	page := testfiles.Read(t, filepath.Join(workspace, "orders"), "ui/main.ts")
+	testfiles.Write(t, filepath.Join(workspace, "orders"), map[string]string{
+		"ui/main.ts": strings.Replace(page, "tools.greet(", "tools.great(", 1),
+	})
+	run(t, true, "types", "check", filepath.Join(workspace, "orders"))
+
+	originOnly, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const originManifest = "origin: chakra.holon.tools\n"
+	testfiles.Write(t, originOnly, map[string]string{"holon.yaml": originManifest})
+	t.Chdir(originOnly)
+	out = run(t, false, "init", "orders", "--lang", "go")
+	if !strings.Contains(out, "holon dev orders") {
+		t.Errorf("origin-only Go init output:\n%s", out)
+	}
+	if got := testfiles.Read(t, originOnly, "holon.yaml"); got != originManifest {
+		t.Fatalf("origin-only holon.yaml changed:\n%s", got)
 	}
 }
 
@@ -531,20 +571,7 @@ if [ "$1" = "lock" ]; then
   printf 'version = 1\n' > uv.lock
 fi
 `,
-		"npm": `#!/bin/sh
-if [ "$1" = "install" ]; then
-  mkdir -p node_modules/vite
-  for entry in "` + nodeModules + `"/*; do
-    name="$(basename "$entry")"
-    if [ "$name" = "typescript-5" ]; then
-      continue
-    fi
-    ln -s "$entry" "node_modules/$name"
-  done
-  printf '{"name":"vite","types":"index.d.ts"}\n' > node_modules/vite/package.json
-  printf 'export function defineConfig(config: unknown): unknown;\n' > node_modules/vite/index.d.ts
-fi
-`,
+		"npm": npmInstall,
 	} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
 			t.Fatal(err)
