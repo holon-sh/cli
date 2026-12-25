@@ -219,6 +219,11 @@ func TestChanges(t *testing.T) {
 	typed, added := Tool{Name: "list", Input: list.Input, Output: list.Input}, Tool{Name: "new", Input: list.Input, Output: list.Input}
 	tools := []Tool{get(order, order), list}
 	expected := contract(tools, order, order, order)
+	returning := func(output string) *Metadata {
+		page := json.RawMessage(`{"tools":[{"name":"export","inputSchema":{"type":"object"},"_meta":{"sh.holon/fn":{"output":"` + output + `"}}}]}`)
+		listed := must(listCatalog(&mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}, func(string) ([]json.RawMessage, error) { return []json.RawMessage{page}, nil }))(t)
+		return contract(listed.Tools, order, order, order)
+	}
 	for _, tc := range []struct {
 		name                string
 		expected, published *Metadata
@@ -232,6 +237,7 @@ func TestChanges(t *testing.T) {
 		{"a custom keyword's schema named like an annotation", contract(nil, `{"x":{"title":{}}}`, order, order), contract(nil, `{"x":{"title":{"type":"string"}}}`, order, order), 1},
 		{"an output more", expected, contract([]Tool{get(order, order), typed}, order, order, order), 1},
 		{"another kind of output", expected, contract([]Tool{get(order, order), told}, order, order, order), 1},
+		{"a file no longer returned", returning("file"), returning("object"), 1},
 		{"a resource's contents", expected, contract(tools, named, order, order), 1},
 		{"an event's arguments", expected, contract(tools, order, named, order), 1},
 		{"an event's data", expected, contract(tools, order, order, named), 1},
@@ -375,6 +381,7 @@ func TestCheckReadsFunctionMetadata(t *testing.T) {
 	for _, tc := range []struct{ name, fields, want string }{
 		{"text output", `"_meta":{"sh.holon/fn":{"effect":"read","output":"text"}}`, ""},
 		{"no output", `"_meta":{"sh.holon/fn":{"effect":"write","output":"void"}}`, ""},
+		{"file output", `"_meta":{"sh.holon/fn":{"effect":"read","output":"file"}}`, ""},
 		{"confirmed", `"_meta":{"sh.holon/fn":{"effect":"destructive","output":"object","confirm":true}},` + object, "act: destructive [confirmed]"},
 		{"unconfirmed", `"_meta":{"sh.holon/fn":{"effect":"destructive","output":"object","confirm":false}},` + object, ""},
 		{"confirmed write", `"_meta":{"sh.holon/fn":{"effect":"write","output":"object","confirm":true}},` + object, "act: write [confirmed]"},

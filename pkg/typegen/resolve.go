@@ -774,7 +774,7 @@ func (l ListedTools) Decode(page []json.RawMessage) ([]*mcp.Tool, error) {
 
 func (l ListedTools) check(page []json.RawMessage) ([]*mcp.Tool, []Finding, error) {
 	decoded, refused := make([]*mcp.Tool, 0, len(page)), error(nil)
-	textOrVoid := map[string]bool{}
+	schemaless := map[string]bool{}
 	var summaries []Finding
 	for _, raw := range page {
 		var tool struct {
@@ -796,7 +796,7 @@ func (l ListedTools) check(page []json.RawMessage) ([]*mcp.Tool, []Finding, erro
 			tool.Tool.OutputSchema = tool.OutputSchema
 		}
 		fn, _ := tool.Tool.Meta["sh.holon/fn"].(map[string]any)
-		textOrVoid[tool.Name] = fn["output"] == "text" || fn["output"] == "void"
+		schemaless[tool.Name] = fn["output"] == "text" || fn["output"] == "void" || fn["output"] == "file"
 		if fn["confirm"] == true {
 			summaries = append(summaries, Finding{Tool: tool.Name, Message: fmt.Sprintf("%s: %s [confirmed]", tool.Name, fn["effect"])})
 		}
@@ -805,7 +805,7 @@ func (l ListedTools) check(page []json.RawMessage) ([]*mcp.Tool, []Finding, erro
 	if err := cmp.Or(err, refused); err != nil {
 		return nil, nil, err
 	}
-	findings = slices.DeleteFunc(findings, func(f Finding) bool { return f.Rule == "output-schema" && textOrVoid[f.Tool] })
+	findings = slices.DeleteFunc(findings, func(f Finding) bool { return f.Rule == "output-schema" && schemaless[f.Tool] })
 	return decoded, append(findings, summaries...), nil
 }
 
