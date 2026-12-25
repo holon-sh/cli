@@ -10,7 +10,10 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"go/ast"
 	"go/build"
+	"go/parser"
+	"go/token"
 	"io"
 	"io/fs"
 	"net/url"
@@ -60,7 +63,6 @@ var (
 	notKey                   = regexp.MustCompile(`[^a-z0-9-]+`)
 	serverMention            = regexp.MustCompile(`(?i)mcp|modelcontextprotocol|\bholon-sh/app\b|\bholon\.app\b`)
 	serverSource             = regexp.MustCompile(`(?m)["'](?:holon-sh/app|(?:npm:)?@modelcontextprotocol/(?:sdk/)?server\b[^"']*|fastmcp)["']|^\s*(?:from|import)\s+(?:holon(?:\.|\s+import\s+)app|mcp(?:\.|\s+import\s+)server|fastmcp)\b|\b(?:mcp\.NewServer|holon\.(?:Must)?NewApp)\(`)
-	goServerSource           = regexp.MustCompile(`\b(?:mcp\.NewServer|holon\.(?:(?:Must)?NewApp|Serve))\(`)
 	scriptImport             = regexp.MustCompile(`\b(?:from|import|require)\s*\(?\s*["'](\.[^"']+)["']`)
 	goImport                 = regexp.MustCompile(`(?m)^\s*(?:import\s+)?(\w*)\s*"([^"]+)"`)
 	pythonImport             = regexp.MustCompile(`(?m)^\s*(?:from\s+(\.*)([\w.]*)\s+import\s*(?:\(([^)]*)\)|(.*))|import\s+(\w[\w.]*))`)
@@ -278,10 +280,40 @@ func serverEntry(p string) (root, entry string, err error) {
 	return root, filepath.ToSlash(entry), nil
 }
 
-func hasGoServerSource(data []byte) bool {
-	return goServerSource.Match(data) || slices.ContainsFunc(goImport.FindAllStringSubmatch(string(data), -1), func(found []string) bool {
-		return found[1] != "" && (found[2] == GoRuntimeModule || found[2] == "github.com/modelcontextprotocol/go-sdk/mcp") && regexp.MustCompile(`\b`+found[1]+`\.(?:NewServer|(?:Must)?NewApp|Serve)\(`).Match(data)
+var goServers = map[string]struct {
+	name  string
+	calls []string
+}{
+	GoRuntimeModule: {"holon", []string{"NewApp", "MustNewApp", "Serve"}},
+	"github.com/modelcontextprotocol/go-sdk/mcp": {"mcp", []string{"NewServer"}},
+}
+
+func makesGoServer(name string) bool {
+	file, err := parser.ParseFile(token.NewFileSet(), name, nil, parser.SkipObjectResolution)
+	if err != nil {
+		return false
+	}
+	calls := map[string][]string{}
+	for _, spec := range file.Imports {
+		module, _ := strconv.Unquote(spec.Path.Value)
+		if server, ok := goServers[module]; ok {
+			if spec.Name != nil {
+				server.name = spec.Name.Name
+			}
+			calls[server.name] = server.calls
+		}
+	}
+	var found bool
+	ast.Inspect(file, func(node ast.Node) bool {
+		if call, ok := node.(*ast.CallExpr); ok {
+			if function, ok := call.Fun.(*ast.SelectorExpr); ok {
+				module, _ := function.X.(*ast.Ident)
+				found = found || module != nil && slices.Contains(calls[module.Name], function.Sel.Name)
+			}
+		}
+		return !found
 	})
+	return found
 }
 
 // MisplacedGoServer reports the first Go file in dir that constructs or serves an MCP server outside server.go or server/server.go.
@@ -301,7 +333,7 @@ func MisplacedGoServer(dir string) string {
 		rel = filepath.ToSlash(rel)
 		if entry.IsDir() {
 			name := entry.Name()
-			if strings.HasPrefix(name, ".") || name == "vendor" || name == "node_modules" || name == "testdata" || rel == slots[TargetGo].directory {
+			if strings.HasPrefix(name, ".") || name == "vendor" || name == "node_modules" || name == "testdata" || rel == slots[TargetGo].directory || IsFile(filepath.Join(p, "go.mod")) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -312,7 +344,7 @@ func MisplacedGoServer(dir string) string {
 		if built, _ := build.Default.MatchFile(filepath.Split(p)); !built {
 			return nil
 		}
-		if data, err := os.ReadFile(p); err == nil && hasGoServerSource(data) {
+		if makesGoServer(p) {
 			found = rel
 			return fs.SkipAll
 		}

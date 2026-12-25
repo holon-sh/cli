@@ -561,9 +561,12 @@ func TestCheckRejectsMissingGoServerEntry(t *testing.T) {
 	t.Run("pure Go client without server.json passes", func(t *testing.T) {
 		dir := t.TempDir()
 		testfiles.Write(t, dir, map[string]string{
-			"go.mod":      sdkMod,
-			"client.go":   "package client\nimport holon \"github.com/holon-sh/sdk-go\"\nvar _ = holon.Connect\n",
-			"web/demo.go": "//go:build demo\n\npackage web\nimport holon \"github.com/holon-sh/sdk-go\"\nvar _ = holon.MustNewApp\n",
+			"go.mod":                    sdkMod,
+			"client.go":                 "package client\nimport holon \"github.com/holon-sh/sdk-go\"\nvar _ = holon.Connect\n",
+			"docs.go":                   "package client\n// Servers call mcp.NewServer(nil, nil).\nconst help = \"holon.NewApp(config)\"\n",
+			"examples/orders/go.mod":    mcpMod,
+			"examples/orders/server.go": cmdMCP,
+			"web/demo.go":               "//go:build demo\n\npackage web\nimport holon \"github.com/holon-sh/sdk-go\"\nvar _ = holon.MustNewApp\n",
 		})
 		run(t, false, "check", dir)
 	})
