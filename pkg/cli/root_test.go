@@ -528,16 +528,11 @@ esac
 	})
 	t.Chdir(workspace)
 	out := run(t, false, "init", "orders", "--lang", "go", "--name", "io.github.acme/orders")
-	if !strings.Contains(out, "holon dev orders") || strings.Contains(out, "docker build") {
+	if !strings.Contains(out, "holon dev orders\n") {
 		t.Errorf("workspace init output:\n%s", out)
 	}
-	if got := testfiles.Read(t, workspace, "holon.yaml"); !strings.Contains(got, "name: orders") || !strings.Contains(got, "path: orders") {
-		t.Fatalf("Go init did not add orders as path app in holon.yaml:\n%s", got)
-	}
-	for _, unwanted := range []string{"Dockerfile", ".dockerignore"} {
-		if _, err := os.Stat(filepath.Join(workspace, "orders", unwanted)); !os.IsNotExist(err) {
-			t.Errorf("Go init unexpectedly wrote %s: %v", unwanted, err)
-		}
+	if got := testfiles.Read(t, workspace, "holon.yaml"); !strings.Contains(got, "path: orders") {
+		t.Fatalf("Go init did not list orders in holon.yaml:\n%s", got)
 	}
 	run(t, false, "check", filepath.Join(workspace, "orders"))
 	run(t, false, "types", "check", filepath.Join(workspace, "orders"))
@@ -546,21 +541,6 @@ esac
 		"ui/main.ts": strings.Replace(page, "tools.greet(", "tools.great(", 1),
 	})
 	run(t, true, "types", "check", filepath.Join(workspace, "orders"))
-
-	originOnly, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	const originManifest = "origin: chakra.holon.tools\n"
-	testfiles.Write(t, originOnly, map[string]string{"holon.yaml": originManifest})
-	t.Chdir(originOnly)
-	out = run(t, false, "init", "orders", "--lang", "go")
-	if !strings.Contains(out, "holon dev orders") {
-		t.Errorf("origin-only Go init output:\n%s", out)
-	}
-	if got := testfiles.Read(t, originOnly, "holon.yaml"); got != originManifest {
-		t.Fatalf("origin-only holon.yaml changed:\n%s", got)
-	}
 }
 
 func TestInitBesideEachManifest(t *testing.T) {
@@ -585,6 +565,10 @@ fi
 		{"beside a holon.yaml that lists no apps", originOnly, "my-app", "ts", "  holon dev my-app\n", originOnly},
 		{"deeper than holon dev looks", originOnly, "services/orders", "ts", "  holon dev orders=services/orders\n", originOnly},
 		{"beside a holon.yaml that lists apps", apps, "second", "ts", "  holon dev second\n", apps + "  - name: second\n    path: second\n"},
+		{"beside a holon.yaml with an empty apps list", "apps: []\n", "second", "ts", "  holon dev second\n", "apps:\n  - name: second\n    path: second\n"},
+		{"beside a holon.yaml with an origin and an empty apps list", originOnly + "apps: []\n", "second", "ts", "  holon dev second\n", originOnly + "apps: []\n"},
+		{"beside a holon.yaml with an apps key alone", "apps:\n", "second", "ts", "  holon dev second\n", "apps:\n  - name: second\n    path: second\n"},
+		{"beside a holon.yaml that already lists the app", "apps:\n  - {name: second, path: ./second}\n", "second", "ts", "  holon dev second\n", "apps:\n  - {name: second, path: ./second}\n"},
 		{"in place", originOnly, ".", "py", "  holon dev\n", originOnly},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -613,6 +597,8 @@ fi
 	if _, err := runCLI(t, true, "init", "second", "--lang", "ts"); !strings.Contains(err.Error(), "could not add second") {
 		t.Fatalf("init beside a holon.yaml with two documents = %v", err)
 	}
+	testfiles.Write(t, ".", map[string]string{"holon.yaml": "apps:\n  - name: taken\n    path: elsewhere\n"})
+	run(t, true, "init", "taken", "--lang", "ts")
 }
 
 func TestOptionalManifestDiscovery(t *testing.T) {

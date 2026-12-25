@@ -478,7 +478,7 @@ func Install(ctx context.Context, dir string, options Options) error {
 	rules, err := resolvedRules(dir)
 	var steps recipe.Recipe
 	if err == nil {
-		steps, err = recipe.Read(sourceFS{os.DirFS(rules.root), rules})
+		steps, err = recipe.Read(sourceFS{os.DirFS(rules.root), rules}, "")
 	}
 	if err != nil {
 		return fmt.Errorf("%s: %w", dir, err)
