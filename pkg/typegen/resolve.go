@@ -111,10 +111,9 @@ type typeLanguage struct {
 var (
 	serverTimeout = 30 * time.Second
 	typeLanguages = map[string]typeLanguage{
-		"typescript": {[]string{"--experimental-vm-modules", "--no-warnings"}, "runner.mjs", []string{"node"}, []string{"-e", "process.exit(Number(process.versions.node.split('.')[0]) < 22 ? 1 : 0)"}},
+		"typescript": {[]string{"--experimental-vm-modules", "--no-warnings"}, "runner.mjs", []string{"node"}, []string{"-e", "if (Number(process.versions.node.split('.')[0]) < 22) process.exit(1); process.stdout.write(['--permission', '--experimental-permission'].find(flag => process.allowedNodeEnvironmentFlags.has(flag)) ?? '')"}},
 		"python":     {nil, "extract.py", []string{"python3", "python3.15", "python3.14", "python3.13", "python3.12", "python3.11"}, []string{"-I", "-c", "import sys; sys.exit(sys.version_info < (3, 11))"}},
 	}
-	nodePermissionFlags sync.Map
 )
 
 func RunnerCommand(language, dir string, readRoots ...string) []string {
@@ -146,23 +145,6 @@ func outermostRoots(roots []string) []string {
 		outermost = append(slices.DeleteFunc(outermost, func(kept string) bool { return lexicallyInside(kept, root) }), root)
 	}
 	return outermost
-}
-
-func nodePermissionFlag(ctx context.Context, program string) (string, error) {
-	key, _ := exec.LookPath(program)
-	key = cmp.Or(key, program)
-	if cached, ok := nodePermissionFlags.Load(key); ok {
-		return cached.(string), nil
-	}
-	for _, flag := range []string{"--permission", "--experimental-permission"} {
-		cmd := exec.CommandContext(ctx, program, flag, "--disallow-code-generation-from-strings", "-e", "")
-		cmd.Env = []string{"TZ=UTC"}
-		if cmd.Run() == nil {
-			nodePermissionFlags.Store(key, flag)
-			return flag, nil
-		}
-	}
-	return "", cmp.Or(ctx.Err(), fmt.Errorf("%s does not support Node.js --permission; install Node 22 or newer", program))
 }
 
 func evalPath(p string) string {
@@ -294,17 +276,19 @@ func CheckArgs(spec CheckSpec) []string {
 	return args
 }
 
-func (l typeLanguage) localProgram(ctx context.Context) (string, error) {
+type interpreter struct{ program, permFlag string }
+
+func (l typeLanguage) localProgram(ctx context.Context) (interpreter, error) {
 	for _, program := range l.programs {
 		cmd := exec.CommandContext(ctx, program, l.probe...)
 		if program == "node" {
 			cmd.Env = []string{"TZ=UTC"}
 		}
-		if cmd.Run() == nil {
-			return program, nil
+		if out, err := cmd.Output(); err == nil {
+			return interpreter{program, string(out)}, nil
 		}
 	}
-	return "", cmp.Or(ctx.Err(), fmt.Errorf("install a supported interpreter (%s)", strings.Join(l.programs, ", ")))
+	return interpreter{}, cmp.Or(ctx.Err(), fmt.Errorf("install a supported interpreter (%s)", strings.Join(l.programs, ", ")))
 }
 
 type missingPackage struct{ language, name, diagnostic string }
@@ -609,16 +593,15 @@ func sessionPages(ctx context.Context, session *mcp.ClientSession, method string
 
 func runLocal(ctx context.Context, toolingDir, language string, args []string, stdout io.Writer, signed bool) error {
 	l := typeLanguages[language]
-	run := func(program string) error {
+	run := func(with interpreter) error {
 		limited, cancel := context.WithTimeout(ctx, serverTimeout)
 		defer cancel()
 		var stderr bytes.Buffer
-		dir, runArgs, runEnv, permFlag := filepath.Join(toolingDir, language), args, os.Environ(), "--permission"
+		dir, runArgs, runEnv := filepath.Join(toolingDir, language), args, os.Environ()
 		var readRoots []string
 		if language == "typescript" {
-			var err error
-			if permFlag, err = nodePermissionFlag(ctx, program); err != nil {
-				return err
+			if with.permFlag == "" {
+				return fmt.Errorf("%s does not support Node.js --permission; install Node 22 or newer", with.program)
 			}
 			dir = cmp.Or(evalPath(dir), dir)
 			runArgs = slices.Clone(args)
@@ -626,11 +609,11 @@ func runLocal(ctx context.Context, toolingDir, language string, args []string, s
 			readRoots = sandboxReadRoots(runArgs[0])
 			runEnv = []string{"TZ=UTC"}
 		}
-		command := slices.Concat(runnerCommand(language, dir, permFlag, readRoots...), runArgs)
+		command := slices.Concat(runnerCommand(language, dir, with.permFlag, readRoots...), runArgs)
 		if signed {
 			command = slices.Insert(command, 0, filepath.Join(dir, "extract.mjs"))
 		}
-		err := commandenv.RunStreaming(limited, "", program, command, runEnv, stdout, &stderr)
+		err := commandenv.RunStreaming(limited, "", with.program, command, runEnv, stdout, &stderr)
 		if errors.Is(limited.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 			return fmt.Errorf("%s: no catalog within %s", args[1], serverTimeout)
 		}
@@ -641,18 +624,18 @@ func runLocal(ctx context.Context, toolingDir, language string, args []string, s
 	}
 	if language == "python" {
 		if own := pythonEnvironment(args[0]); own != "" && exec.CommandContext(ctx, own, l.probe...).Run() == nil {
-			err := run(own)
+			err := run(interpreter{program: own})
 			if failed, ok := errors.AsType[*RunnerError](err); !ok || failed.Status != 3 ||
 				!strings.HasSuffix(failed.Stderr, "\nmcp\n") && !strings.HasSuffix(failed.Stderr, "\npydantic\n") {
 				return err
 			}
 		}
 	}
-	program, err := l.localProgram(ctx)
+	found, err := l.localProgram(ctx)
 	if err != nil {
 		return err
 	}
-	return run(program)
+	return run(found)
 }
 
 func Check(ctx context.Context, c Consumer, options Options) error {
@@ -712,10 +695,11 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 			program = pythonEnvironment(dir)
 		}
 		if program == "" {
-			var err error
-			if program, err = l.localProgram(ctx); err != nil {
+			found, err := l.localProgram(ctx)
+			if err != nil {
 				return err
 			}
+			program = found.program
 		}
 		var extra []string
 		if language == "typescript" {
