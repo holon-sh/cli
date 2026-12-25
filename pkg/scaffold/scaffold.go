@@ -227,7 +227,7 @@ func (p Project) nodePackageManager() string {
 	if !typegen.IsFile(filepath.Join(p.Dir, "package.json")) {
 		return "npm"
 	}
-	r, err := recipe.Read(rootFilesFS{os.DirFS(p.Dir)})
+	r, err := recipe.Read(rootFilesFS{os.DirFS(p.Dir)}, "")
 	if err == nil && len(r.Install) > 0 && len(r.Install[0]) > 0 {
 		return r.Install[0][0]
 	}

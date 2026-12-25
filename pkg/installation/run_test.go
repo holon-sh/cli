@@ -1259,47 +1259,23 @@ func TestOptionalManifestDeployAndDev(t *testing.T) {
 }
 
 func TestDeployGoSourceApp(t *testing.T) {
-	t.Parallel()
+	t.Setenv("PATH", "")
 	root := filepath.Join(t.TempDir(), "orders")
-	goMod := strings.Replace(testfiles.Read(t, "../..", "go.mod"), "module github.com/holon-sh/cli\n", "module example.com/orders\n", 1)
-	goSum := testfiles.Read(t, "../..", "go.sum")
 	testfiles.Write(t, root, map[string]string{
-		"go.mod":       goMod,
-		"go.sum":       goSum,
+		"go.mod":       "module example.com/orders\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n",
 		"package.json": `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-ui":"^0.0.1"}}`,
 		"server.go": `package main
 
 import (
-	"context"
-	"log"
+	"embed"
 
 	holon "github.com/holon-sh/sdk-go"
 )
 
-var app = holon.MustNewApp(holon.AppConfig{
-	Name:        "io.github.acme/orders",
-	Version:     "0.1.0",
-	Description: "The orders app",
-	PageDir:     "dist",
-})
+//go:embed all:dist
+var page embed.FS
 
-type person struct {
-	Name string ` + "`json:\"name\" jsonschema:\"Who to greet.\"`" + `
-}
-
-type greeting struct {
-	Result string ` + "`json:\"result\"`" + `
-}
-
-func greet(_ context.Context, who person) (greeting, error) {
-	return greeting{"Hello, " + who.Name + "!"}, nil
-}
-
-var Greet = app.Fn.Read("Greet someone by name.", greet, holon.WithPage())
-
-func main() {
-	log.Fatal(app.Serve(context.Background()))
-}
+var app = holon.MustNewApp(holon.AppConfig{Page: page})
 `,
 	})
 	h := newRunHarness(t)
@@ -1323,41 +1299,30 @@ func main() {
 	h.start(t)
 
 	ok(t, executeCommand(t.Context(), []string{"deploy", "orders=" + root}, nil, nil, h.run))
-	if len(deployed) != 1 || deployed[0].Name != "orders" {
-		t.Fatalf("deployed = %+v, want [orders]", deployed)
-	}
 	builds.mu.Lock()
-	i := slices.IndexFunc(builds.calls, func(c buildCall) bool { return c.app == "orders" && c.build.Freeze != nil })
-	if i < 0 {
-		builds.mu.Unlock()
-		t.Fatalf("no freeze build call recorded: %+v", builds.calls)
+	defer builds.mu.Unlock()
+	if len(deployed) != 1 || len(builds.calls) != 2 {
+		t.Fatalf("deployed %d apps from %d builds, want one from a contract and a build", len(deployed), len(builds.calls))
 	}
-	freeze := builds.calls[i]
-	builds.mu.Unlock()
-
-	wantPlan := runtimecontract.Plan{
-		Install: runtimecontract.Install{Commands: [][]string{{"go", "mod", "download"}, {"npm", "install"}}},
-		Prepare: [][]string{
-			{"npm", "run", "build"},
-			{"rm", "-rf", "node_modules"},
-			{"go", "build", "-buildvcs=false", "-trimpath", "-ldflags=-s -w", "-o", ".holon/server", "."},
-		},
+	compile, start := []string{"go", "build", "-buildvcs=false", "-trimpath", "-ldflags=-s -w", "-o", ".holon/server", "."}, []string{".holon/server"}
+	install := runtimecontract.Install{Commands: [][]string{{"go", "mod", "download"}, {"npm", "install"}}}
+	contract, build := builds.calls[0], builds.calls[1]
+	if want := (runtimecontract.Plan{Install: install, Prepare: [][]string{compile}, Start: start}); !reflect.DeepEqual(contract.plan, want) {
+		t.Errorf("contract plan = %+v, want %+v", contract.plan, want)
 	}
-	if !reflect.DeepEqual(freeze.plan, wantPlan) {
-		t.Fatalf("freeze plan = %+v, want %+v", freeze.plan, wantPlan)
+	if _, stubbed := contract.files["dist"]; !stubbed {
+		t.Error("the server compiles for its contract without a stand-in for the page it embeds")
 	}
-	wantBuild := runtimecontract.Build{
-		Freeze: &runtimecontract.Freeze{Dependencies: []string{".holon/server"}},
-		Run:    []string{"go", "vet", "./..."},
+	if want := (runtimecontract.Plan{Install: install, Prepare: [][]string{{"npm", "run", "build"}, {"rm", "-rf", "node_modules"}, compile}}); !reflect.DeepEqual(build.plan, want) {
+		t.Errorf("build plan = %+v, want %+v", build.plan, want)
 	}
-	if !reflect.DeepEqual(freeze.build, wantBuild) {
-		t.Fatalf("freeze build = %+v, want %+v", freeze.build, wantBuild)
+	if want := (runtimecontract.Build{Freeze: &runtimecontract.Freeze{Dependencies: start}, Run: []string{"go", "vet", "./..."}}); !reflect.DeepEqual(build.build, want) {
+		t.Errorf("build = %+v, want %+v", build.build, want)
 	}
-	if !hasClient(freeze.files, "generated/holon-ui", "greet") {
-		t.Fatalf("freeze overlay missing generated/holon-ui client for greet")
+	if _, stubbed := build.files["dist"]; stubbed || !hasClient(build.files, "generated/holon-ui", "lookup") {
+		t.Errorf("the page build holds a stand-in page (%t) or lacks its typed client", stubbed)
 	}
-	_, _, config := assembledImage(t, h.registry, deployed[0].Image)
-	if !slices.Equal(config.Config.Entrypoint, []string{".holon/server"}) || config.Config.Cmd != nil {
-		t.Fatalf("entrypoint = %v, cmd = %v; want [.holon/server], nil", config.Config.Entrypoint, config.Config.Cmd)
+	if _, _, config := assembledImage(t, h.registry, deployed[0].Image); !slices.Equal(config.Config.Entrypoint, start) || config.Config.Cmd != nil {
+		t.Errorf("entrypoint = %v, cmd = %v; want %v, nil", config.Config.Entrypoint, config.Config.Cmd, start)
 	}
 }
