@@ -924,7 +924,7 @@ func (o *progressOutput) notices(compute sessionCompute) {
 		for _, n := range app.Notices {
 			if key := app.App + " " + n.Phase + " " + n.Reason; o.found[key] != n.LastAt {
 				o.found[key] = n.LastAt
-				o.emitLocked(app.line(n)+"\n", app.line(n)+"\n", "")
+				o.emitLocked(n.text()+"\n", n.text()+"\n", "")
 			}
 		}
 	}
