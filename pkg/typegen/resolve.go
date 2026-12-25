@@ -183,20 +183,12 @@ func projectScope(dir string) string {
 	return scope
 }
 
-func sandboxReadRoots(toolingDir, origin string) []string {
-	var roots []string
-	seen, visited := map[string]bool{}, map[string]bool{}
-	add := func(p string) {
-		for _, path := range []string{p, evalPath(p)} {
-			if path != "" && !seen[path] {
-				seen[path] = true
-				roots = append(roots, path)
-			}
-		}
-	}
+func sandboxReadRoots(origin string) []string {
+	scope := projectScope(origin)
+	roots, visited := []string{scope}, map[string]bool{}
 	addChain := func(p string) {
 		for range 16 {
-			add(p)
+			roots = append(roots, p, evalPath(p))
 			target, err := os.Readlink(p)
 			if err != nil {
 				return
@@ -219,7 +211,7 @@ func sandboxReadRoots(toolingDir, origin string) []string {
 		addChain(p)
 		for d := filepath.Dir(target); d != filepath.Dir(d); d = filepath.Dir(d) {
 			if filepath.Base(d) == "node_modules" {
-				add(d)
+				roots = append(roots, d)
 				break
 			}
 		}
@@ -249,12 +241,7 @@ func sandboxReadRoots(toolingDir, origin string) []string {
 			}
 		}
 	}
-	add(toolingDir)
-	resolved := cmp.Or(evalPath(origin), origin)
-	scope := projectScope(resolved)
-	add(origin)
-	add(scope)
-	walkNodeModules(resolved, scope)
+	walkNodeModules(origin, scope)
 	return roots
 }
 
@@ -622,7 +609,7 @@ func runLocal(ctx context.Context, toolingDir, language string, args []string, s
 			dir = cmp.Or(evalPath(dir), dir)
 			runArgs = slices.Clone(args)
 			runArgs[0] = cmp.Or(evalPath(args[0]), args[0])
-			readRoots = sandboxReadRoots(dir, runArgs[0])
+			readRoots = sandboxReadRoots(runArgs[0])
 			runEnv = []string{"TZ=UTC"}
 		}
 		command := slices.Concat(runnerCommand(language, dir, permFlag, readRoots...), runArgs)
