@@ -337,7 +337,8 @@ type preparedSource struct {
 	clients       map[string][]byte
 }
 
-func (s *preparedSource) language() string { return entryLanguages[filepath.Ext(s.entry)] }
+func (s *preparedSource) target() string   { return entryTargets[filepath.Ext(s.entry)] }
+func (s *preparedSource) language() string { return string(slots[s.target()].language) }
 
 func (s *preparedSource) extract(result *Served) error {
 	contract, err := listCatalog(result.Capabilities, result.pages)
@@ -445,14 +446,10 @@ func runServer(ctx context.Context, toolingDir func() (string, error), s *prepar
 	if err != nil {
 		return nil, err
 	}
-	language, target, name, text := s.language(), TargetPy, pythonModule, pythonEmpty
-	switch language {
-	case "typescript":
-		target = TargetTS
+	language, target, name, text := s.language(), s.target(), pythonModule, pythonEmpty
+	if language == "typescript" {
 		files, _ := typeScriptSlot(target, Identity{"holon-contract", unversioned}, "", "", nil)
 		name, text = typeScriptModule, string(files[typeScriptModule])
-	case "go":
-		target = TargetGo
 	}
 	args := append([]string{s.origin, s.entry, encoded(clientExtensions), encoded(map[string]string{path.Join(slots[target].directory, name): text})}, runtimecontract.CatalogMethods...)
 	var stdout bytes.Buffer
@@ -644,37 +641,16 @@ func runLocal(ctx context.Context, toolingDir, language string, args []string, s
 	return run(program)
 }
 
-func consumerHasRequires(c Consumer) (bool, error) {
-	if len(c.Sources) > 0 {
-		return true, nil
-	}
-	roots := []string{c.Dir}
-	if c.Server.Dir != "" && c.Server.Dir != c.Dir {
-		roots = append(roots, c.Server.Dir)
-	}
-	for _, root := range roots {
-		if root == "" {
-			continue
-		}
-		reqs, err := Requires(root)
-		if err != nil {
-			return false, err
-		}
-		if len(reqs) > 0 {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
 func Check(ctx context.Context, c Consumer, options Options) error {
 	o, dir := options.defaults(), c.Dir
-	if serverDir := cmp.Or(c.Server.Dir, dir); serverDir != "" {
-		if err := checkTypeScriptServerPackage(ctx, serverDir, o); err != nil {
-			return err
-		}
+	serverDir := cmp.Or(c.Server.Dir, dir)
+	if err := checkTypeScriptServerPackage(ctx, serverDir, o); err != nil {
+		return err
 	}
-	hasRequires, err := consumerHasRequires(c)
+	requires, err := Requires(dir)
+	if err == nil && len(requires) == 0 {
+		requires, err = Requires(serverDir)
+	}
 	if err != nil {
 		return err
 	}
@@ -690,7 +666,7 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 			}
 		}
 		if files, err := readSlot(dir, target); err != nil || len(files) == 0 {
-			if hasRequires || !errors.Is(err, os.ErrNotExist) {
+			if len(requires) > 0 || !errors.Is(err, os.ErrNotExist) {
 				return fmt.Errorf("%s has no generated clients; run holon types generate", slotDirectory(dir, target))
 			}
 			fresh := preparedConsumer{Consumer: c}
@@ -877,7 +853,7 @@ func (s *Served) CheckNodePackages(label string) error {
 
 func checkTypeScriptServerPackage(ctx context.Context, serverDir string, o Options) error {
 	origin, entry, err := serverEntry(serverDir)
-	if err != nil || entryLanguages[filepath.Ext(entry)] != "typescript" {
+	if err != nil || entryTargets[filepath.Ext(entry)] != TargetTS {
 		return nil
 	}
 	toolingDir, remove := unpackedTooling()
@@ -1262,17 +1238,12 @@ func Prepare(ctx context.Context, consumers []Consumer, options Options) (*Prepa
 	return prepare(ctx, consumers, options, false)
 }
 
-type fetch struct {
-	document *Document
-	err      error
-}
-
 // preparer holds what preparation shares between consumers: each path source extracted once, each
 // registry and endpoint source fetched once, and the consumers whose documents are being made.
 type preparer struct {
 	*Prepared
 	paths      map[string]*preparedSource
-	fetched    map[string]*fetch
+	fetched    map[string]func() (*Document, error)
 	visiting   map[*preparedConsumer]bool
 	toolingDir func() (string, error)
 	options    Options
@@ -1282,7 +1253,7 @@ func prepare(ctx context.Context, consumers []Consumer, options Options, snapsho
 	o := options.defaults()
 	p := &preparer{
 		Prepared: &Prepared{consumers: make([]*preparedConsumer, 0, len(consumers)), documents: map[string]*Document{}},
-		paths:    map[string]*preparedSource{}, fetched: map[string]*fetch{}, visiting: map[*preparedConsumer]bool{}, options: o,
+		paths:    map[string]*preparedSource{}, fetched: map[string]func() (*Document, error){}, visiting: map[*preparedConsumer]bool{}, options: o,
 	}
 	toolingDir, remove := unpackedTooling()
 	defer remove()
@@ -1306,9 +1277,9 @@ func prepare(ctx context.Context, consumers []Consumer, options Options, snapsho
 				p.paths[server.Dir], paths = s, append(paths, s)
 			case Registry, Endpoint, Installed:
 				if _, started := p.fetched[source.key()]; !started {
-					result := &fetch{}
-					p.fetched[source.key()] = result
-					group.Go(func() { result.document, result.err = ResolveDocument(ctx, source, o) })
+					fetch := sync.OnceValues(func() (*Document, error) { return ResolveDocument(ctx, source, o) })
+					p.fetched[source.key()] = fetch
+					group.Go(func() { _, _ = fetch() })
 				}
 			}
 		}
@@ -1320,7 +1291,6 @@ func prepare(ctx context.Context, consumers []Consumer, options Options, snapsho
 	if err := extractSources(ctx, toolingDir, upfront, o, true); err != nil {
 		return nil, err
 	}
-	group.Wait()
 	for _, c := range p.consumers {
 		if err := p.prepareConsumer(ctx, c); err != nil {
 			return nil, err
@@ -1339,11 +1309,11 @@ func (p *preparer) resolve(ctx context.Context, source Source) (*Document, error
 		}
 		return NewDocument(dep.metadata)
 	case Registry, Endpoint, Installed:
-		fetched := p.fetched[source.key()]
-		if fetched.err != nil {
-			return nil, fmt.Errorf("%s: %w", source.Server, fetched.err)
+		document, err := p.fetched[source.key()]()
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", source.Server, err)
 		}
-		return fetched.document, nil
+		return document, nil
 	}
 	return ResolveDocument(ctx, source, Options{})
 }
@@ -1392,8 +1362,7 @@ func (p *preparer) prepareConsumer(ctx context.Context, c *preparedConsumer) err
 		aliases[alias], own.Requires[alias], p.documents[meta.Digest] = source.Server, meta.Digest, meta
 	}
 	if s := c.server; s != nil && s.metadata.Schema == nil {
-		target := map[string]string{"typescript": TargetTS, "python": TargetPy, "go": TargetGo}[s.language()]
-		if slices.Contains(c.Targets, target) {
+		if target := s.target(); slices.Contains(c.Targets, target) {
 			unread := *c
 			unread.ServerUnread = true
 			clients, err := unread.clients(target, own, p.documents)
