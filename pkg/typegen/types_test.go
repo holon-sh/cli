@@ -492,20 +492,9 @@ func generateReports(t *testing.T, app string, target string) {
 	ok(t, writeSlot(app, target, must(c.clients(target, metadata, map[string]*Document{doc.Digest: doc}))(t)))
 }
 
-// needFunctions skips a test when the installed SDK is older than task functions.
-func needFunctions(t *testing.T, app string, command ...string) {
-	t.Helper()
-	probe := exec.CommandContext(t.Context(), command[0], command[1:]...)
-	probe.Dir = app
-	if output, err := probe.CombinedOutput(); err != nil {
-		t.Skipf("the installed SDK has no task functions: %s", output)
-	}
-}
-
 func TestTypeScriptFunctions(t *testing.T) {
 	t.Parallel()
 	app := typeScriptApp(t)
-	needFunctions(t, app, "node", "--input-type=module", "-e", `import { NotATask } from "holon-sh/runtime";`)
 	put(t, app, "package.json", `{"type":"module","dependencies":{"holon-sh":"^0.0.1","holon-ui":"^0.0.1"},"imports":{"#holon-sh":"./generated/holon-sh/index.mjs","#holon-ui":"./generated/holon-ui/index.mjs"}}`)
 	generateReports(t, app, TargetTS)
 	generateReports(t, app, TargetUI)
@@ -539,7 +528,6 @@ if (!view) console.log((await (await app.export_orders.start({ store: "sf" })).r
 func TestPythonFunctions(t *testing.T) {
 	t.Parallel()
 	app := pythonApp(t)
-	needFunctions(t, app, filepath.Join(app, ".venv", "bin", "python"), "-c", "from holon.client import EventMark")
 	generateReports(t, app, TargetPy)
 	put(t, app, "main.py", `from holon.apps import Outputs, apps
 from holon.client import Done, Task, Working, prepare, start, subscribe, task, watch
@@ -578,7 +566,6 @@ func TestGoFunctions(t *testing.T) {
 	for _, name := range []string{"go.mod", "go.sum"} {
 		put(t, app, name, strings.Replace(read(t, "../..", name), "module github.com/holon-sh/cli\n", "module example.com/shop\n", 1))
 	}
-	needFunctions(t, app, "go", "doc", "github.com/holon-sh/sdk-go.TaskFunc")
 	generateReports(t, app, TargetGo)
 	put(t, app, "main.go", `package main
 import (
