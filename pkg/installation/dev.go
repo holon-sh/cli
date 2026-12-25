@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,6 +34,9 @@ import (
 const (
 	devDebounce = 50 * time.Millisecond
 	watching    = "Watching for changes."
+	// smallOverlay is how large an overlay over a base may be, packed, however small the base is. It takes 100 ms at
+	// 20 Mbit/s, which is not worth sending the whole source for a new base.
+	smallOverlay = 256 << 10
 )
 
 var errUnstarted = errors.New("an app did not start from its source")
@@ -265,6 +269,8 @@ type devLoop struct {
 	unapplied, rollout bool
 	stale              bool  // a contract may have changed since types were last generated
 	mounts             *bool // whether pods take a mount, known once a save that asked for one has succeeded
+	layers             *bool // whether pods take a base, known likewise
+	bases              map[string]baseOverlay
 	sent               map[string]heldSource
 	hooked             map[string]string
 	prepared           map[string]*typegen.Prepared
@@ -286,6 +292,12 @@ func (h heldSource) changesPage(next heldSource) bool {
 	changed := h.pageFiles != next.pageFiles
 	h.pageFiles = next.pageFiles
 	return changed && h == next
+}
+
+// baseOverlay is the last whole overlay that this run pushed for an app, which later saves can lie over.
+type baseOverlay struct {
+	ocispec.Descriptor
+	files map[string]sourceFile
 }
 
 type sessionRead struct {
@@ -743,15 +755,22 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	if d.attached && reload.Page && len(steps.Serve) != 0 && (d.mounts == nil || *d.mounts) {
 		reload.Mount = browserURL("", app.resolved.App)
 	}
+	files, err := listSource(root)
+	if err != nil {
+		return err
+	}
+	if err := readFiles(ctx, files); err != nil {
+		return err
+	}
 	next := heldSource{page: reload.Page, mount: reload.Mount}
-	if next.files, err = digestSource(ctx, root, slices.Concat(steps.Page, typegen.TypeOnly)); err != nil {
+	if next.files, err = digestFiles(files, slices.Concat(steps.Page, typegen.TypeOnly)); err != nil {
 		return err
 	}
 	pageOnly := []string{"**"}
 	for _, name := range steps.Page {
 		pageOnly = append(pageOnly, "!"+name)
 	}
-	if next.pageFiles, err = digestSource(ctx, root, slices.Concat(pageOnly, typegen.TypeOnly)); err != nil {
+	if next.pageFiles, err = digestFiles(files, slices.Concat(pageOnly, typegen.TypeOnly)); err != nil {
 		return err
 	}
 	last := d.sent[app.Name]
@@ -767,35 +786,13 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	}
 	reload.Hook = steps.Hook != nil && !page && d.hooked[app.Name] != fp
 	d.output.status(app.Name, status, ansi.ProgramStateWorking)
-	upload := &imageUpload{buildOptions: d.buildOptions, apps: []string{app.Name}}
-	var result protocol.ReloadAppResult
-	post := func() error {
-		err := d.manager.postSource(ctx, d.session.Name, app.Name, "source", reload, &result)
-		// The pod may have recorded a save that it could not confirm. It then runs that save, and answers at once.
-		if failure, ok := errors.AsType[*httpError](err); ok && failure.StatusCode == http.StatusServiceUnavailable {
-			err = d.manager.postSource(ctx, d.session.Name, app.Name, "source", reload, &result)
-		}
-		return err
-	}
-	if reload.Source, err = upload.overlay(ctx, app.Name, root); err == nil {
-		err = post()
-		if reload.Mount != "" && d.mounts == nil {
-			// A pod that does not know mounts refuses the whole request. A save that fails to install or start gets
-			// the same status, and fails again without the mount.
-			if HTTPStatus(err) == http.StatusBadRequest {
-				reload.Mount, next.mount = "", ""
-				err = post()
-			}
-			if err == nil {
-				d.mounts = new(reload.Mount != "")
-			}
-		}
-	}
+	result, err := d.send(ctx, app.Name, files, &reload)
 	if err != nil {
 		delete(d.sent, app.Name)
 		delete(d.hooked, app.Name)
 		return err
 	}
+	next.mount = reload.Mount
 	d.sent[app.Name] = next
 	if steps.Hook == nil {
 		delete(d.hooked, app.Name)
@@ -806,50 +803,205 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	return nil
 }
 
-// digestSource digests what root holds but for excluded.
-func digestSource(ctx context.Context, root string, excluded []string) (string, error) {
-	digester := digest.SHA256.Digester()
-	err := writeStableTar(ctx, digester.Hash(), excluded, root)
-	return digester.Digest().String(), err
+// send pushes files and has the app's pod do what reload asks with them. A pod that does not know a field of reload
+// refuses the whole request, and a save that fails to install or start gets the same status. So a refused save is sent
+// again without each field that no pod of this run has taken yet, and fails again if the field was not the reason.
+func (d *devLoop) send(ctx context.Context, app string, files map[string]sourceFile, reload *runtimecontract.Reload) (result protocol.ReloadAppResult, err error) {
+	post := func() error {
+		err := d.manager.postSource(ctx, d.session.Name, app, "source", reload, &result)
+		// The pod may have recorded a save that it could not confirm. It then runs that save, and answers at once.
+		if failure, ok := errors.AsType[*httpError](err); ok && failure.StatusCode == http.StatusServiceUnavailable {
+			err = d.manager.postSource(ctx, d.session.Name, app, "source", reload, &result)
+		}
+		return err
+	}
+	if err = d.pushSource(ctx, app, files, reload); err != nil {
+		return result, err
+	}
+	err = post()
+	if reload.Base != "" && d.layers == nil && HTTPStatus(err) == http.StatusBadRequest {
+		delete(d.bases, app)
+		if err = d.pushSource(ctx, app, files, reload); err != nil {
+			return result, err
+		}
+		if err = post(); err == nil {
+			d.layers = new(false)
+		}
+	}
+	if reload.Mount != "" && d.mounts == nil && HTTPStatus(err) == http.StatusBadRequest {
+		reload.Mount = ""
+		if err = post(); err == nil {
+			d.mounts = new(false)
+		}
+	}
+	if err == nil && reload.Base != "" {
+		d.layers = new(true)
+	}
+	if err == nil && reload.Mount != "" {
+		d.mounts = new(true)
+	}
+	return result, err
 }
 
-func writeStableTar(ctx context.Context, w io.Writer, excluded []string, roots ...string) error {
-	matcher, err := patternmatcher.New(excluded)
+// pushSource pushes files to the app's repository and names them in reload. It sends what differs from the base that is
+// there, for as long as that is little, and otherwise all of them, as a new base.
+func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]sourceFile, reload *runtimecontract.Reload) error {
+	defer d.output.measure(app, "source upload")()
+	upload := &imageUpload{buildOptions: d.buildOptions, apps: []string{app}}
+	if base, pushed := d.bases[app]; pushed && d.attached && (d.layers == nil || *d.layers) {
+		if changes, ok := base.changes(files); ok {
+			overlay, err := packOverlay(ctx, changes)
+			if err != nil {
+				return err
+			}
+			defer overlay.remove()
+			if overlay.Size <= max(base.Size/4, smallOverlay) {
+				reload.Source, reload.Base = overlay.Digest.String(), base.Digest.String()
+				return upload.pushOverlay(ctx, app, overlay)
+			}
+		}
+	}
+	overlay, err := packOverlay(ctx, files)
 	if err != nil {
 		return err
 	}
-	type entry struct {
-		path string
-		info fs.FileInfo
+	defer overlay.remove()
+	if err := upload.pushOverlay(ctx, app, overlay); err != nil {
+		return err
 	}
-	entries := map[string]entry{}
+	reload.Source, reload.Base = overlay.Digest.String(), ""
+	d.bases[app] = baseOverlay{overlay.Descriptor, files}
+	return nil
+}
+
+// changes returns what an overlay over b has to hold to make files of it: each one that b lacks or holds otherwise, and a
+// whiteout for each path of b that is gone. There is no such overlay if one of them is named as a whiteout is.
+func (b baseOverlay) changes(files map[string]sourceFile) (map[string]sourceFile, bool) {
+	changes := map[string]sourceFile{}
+	reserved := func(name string) bool { return strings.Contains("/"+name, "/"+runtimecontract.WhiteoutPrefix) }
+	for name, file := range files {
+		if file.sourceEntry == b.files[name].sourceEntry {
+			continue
+		}
+		if reserved(name) {
+			return nil, false
+		}
+		changes[name] = file
+	}
+	for name := range b.files {
+		// What was below a path goes with it, whether that path is gone or no longer a directory.
+		dir, file := path.Split(name)
+		if _, stays := files[name]; stays || dir != "" && !files[path.Dir(name)].mode.IsDir() {
+			continue
+		}
+		if reserved(name) {
+			return nil, false
+		}
+		changes[dir+runtimecontract.WhiteoutPrefix+file] = sourceFile{}
+	}
+	return changes, true
+}
+
+// sourceEntry is what an overlay holds at a path: a directory, a link and where it points, or a file and its bytes' digest.
+type sourceEntry struct {
+	mode fs.FileMode
+	held string // empty until readFiles
+}
+
+// sourceFile is a file, link or directory of a source. The zero value stands for an empty file, as a whiteout is.
+type sourceFile struct {
+	sourceEntry
+	path string
+	info fs.FileInfo
+}
+
+// listSource returns what roots hold, where a path in several roots is the first one's. An overlay gives everyone the
+// permissions of a file's owner, but for writing.
+func listSource(roots ...string) (map[string]sourceFile, error) {
+	files := map[string]sourceFile{}
 	for _, root := range roots {
 		if err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
 			rel, _ := filepath.Rel(root, p)
-			if rel = filepath.ToSlash(rel); rel == "." || entries[rel].info != nil {
+			if rel = filepath.ToSlash(rel); rel == "." || files[rel].info != nil {
 				return nil
 			}
-			if skip, err := matcher.MatchesOrParentMatches(rel); err != nil || skip {
+			info, err := d.Info()
+			if err != nil {
 				return err
 			}
-			info, err := d.Info()
-			if err == nil {
-				entries[rel] = entry{p, info}
-			}
-			return err
+			owner := info.Mode().Perm() & 0o700
+			mode := info.Mode().Type() | owner | owner>>3&0o050 | owner>>6&0o005
+			files[rel] = sourceFile{sourceEntry{mode: mode}, p, info}
+			return nil
 		}); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	tw := tar.NewWriter(w)
-	for _, rel := range slices.Sorted(maps.Keys(entries)) {
+	return files, nil
+}
+
+// readFiles reads where each link of files points, and digests the rest of them.
+func readFiles(ctx context.Context, files map[string]sourceFile) error {
+	for name, file := range files {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		e, link := entries[rel], ""
+		switch file.mode.Type() {
+		case fs.ModeSymlink:
+			link, err := os.Readlink(file.path)
+			if err != nil {
+				return err
+			}
+			file.held = link
+		case 0:
+			f, err := os.Open(file.path)
+			if err != nil {
+				return err
+			}
+			sum, err := digest.SHA256.FromReader(f)
+			if err := errors.Join(err, f.Close()); err != nil {
+				return err
+			}
+			file.held = sum.String()
+		}
+		files[name] = file
+	}
+	return nil
+}
+
+// digestFiles digests what files hold but for excluded.
+func digestFiles(files map[string]sourceFile, excluded []string) (string, error) {
+	matcher, err := patternmatcher.New(excluded)
+	if err != nil {
+		return "", err
+	}
+	digester := digest.SHA256.Digester()
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		if skip, err := matcher.MatchesOrParentMatches(name); err != nil {
+			return "", err
+		} else if !skip {
+			_, _ = fmt.Fprintf(digester.Hash(), "%q %v %q\n", name, files[name].mode, files[name].held)
+		}
+	}
+	return digester.Digest().String(), nil
+}
+
+func writeStableTar(ctx context.Context, w io.Writer, files map[string]sourceFile) error {
+	tw := tar.NewWriter(w)
+	for _, rel := range slices.Sorted(maps.Keys(files)) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		e, link := files[rel], ""
+		if e.info == nil {
+			if err := tw.WriteHeader(&tar.Header{Name: rel, Typeflag: tar.TypeReg, ModTime: time.Unix(0, 0)}); err != nil {
+				return err
+			}
+			continue
+		}
 		if e.info.Mode()&os.ModeSymlink != 0 {
 			var err error
 			if link, err = os.Readlink(e.path); err != nil {
@@ -860,8 +1012,7 @@ func writeStableTar(ctx context.Context, w io.Writer, excluded []string, roots .
 		if err != nil {
 			return err
 		}
-		owner := e.info.Mode().Perm() & 0o700
-		hdr.Name, hdr.Mode, hdr.ModTime = rel, int64(owner|owner>>3&0o050|owner>>6&0o005), time.Unix(0, 0)
+		hdr.Name, hdr.Mode, hdr.ModTime = rel, int64(e.mode.Perm()), time.Unix(0, 0)
 		hdr.AccessTime, hdr.ChangeTime, hdr.Uid, hdr.Gid, hdr.Uname, hdr.Gname, hdr.PAXRecords = time.Time{}, time.Time{}, 0, 0, "", "", nil
 		if err := tw.WriteHeader(hdr); err != nil {
 			return err
@@ -880,17 +1031,34 @@ func writeStableTar(ctx context.Context, w io.Writer, excluded []string, roots .
 	return tw.Close()
 }
 
-// packOverlay packs what roots hold into file, where a path in several roots is the first one's.
-func packOverlay(ctx context.Context, file *os.File, roots ...string) (ocispec.Descriptor, error) {
+// packedOverlay is an overlay in a file of its own.
+type packedOverlay struct {
+	ocispec.Descriptor
+	file string
+}
+
+func (o packedOverlay) remove() { _ = os.Remove(o.file) }
+
+func packOverlay(ctx context.Context, files map[string]sourceFile) (overlay packedOverlay, err error) {
+	file, err := os.CreateTemp("", "holon-overlay-")
+	if err != nil {
+		return overlay, err
+	}
+	overlay.file = file.Name()
+	defer func() {
+		if err = errors.Join(err, file.Close()); err != nil {
+			overlay.remove()
+		}
+	}()
 	digester := digest.SHA256.Digester()
 	compressed, err := zstd.NewWriter(io.MultiWriter(file, digester.Hash()), zstd.WithEncoderConcurrency(1))
 	if err == nil {
-		err = errors.Join(writeStableTar(ctx, compressed, nil, roots...), compressed.Close())
+		err = errors.Join(writeStableTar(ctx, compressed, files), compressed.Close())
 	}
 	if err != nil {
-		return ocispec.Descriptor{}, err
+		return overlay, err
 	}
-	overlay := ocispec.Descriptor{MediaType: runtimecontract.OverlayMediaType, Digest: digester.Digest()}
+	overlay.MediaType, overlay.Digest = runtimecontract.OverlayMediaType, digester.Digest()
 	overlay.Size, err = file.Seek(0, io.SeekCurrent)
 	return overlay, err
 }

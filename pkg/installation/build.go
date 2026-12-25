@@ -940,30 +940,34 @@ type imageUpload struct {
 // overlay packs what roots hold, pushes it to the app's repository, and returns the digest that names it there.
 func (u *imageUpload) overlay(ctx context.Context, app string, roots ...string) (string, error) {
 	defer u.output.measure(app, "source upload")()
-	file, err := os.CreateTemp("", "holon-overlay-")
+	files, err := listSource(roots...)
 	if err != nil {
 		return "", err
 	}
-	defer func() { _ = os.Remove(file.Name()) }()
-	overlay, err := packOverlay(ctx, file, roots...)
-	if err = errors.Join(err, file.Close()); err != nil {
+	overlay, err := packOverlay(ctx, files)
+	if err != nil {
 		return "", err
 	}
+	defer overlay.remove()
+	return overlay.Digest.String(), u.pushOverlay(ctx, app, overlay)
+}
+
+func (u *imageUpload) pushOverlay(ctx context.Context, app string, overlay packedOverlay) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	err = u.repository(ctx, app, func(repository *remote.Repository, _ protocol.UploadGrant) error {
+	err := u.repository(ctx, app, func(repository *remote.Repository, _ protocol.UploadGrant) error {
 		// Each attempt opens the file, because a push closes what it sends.
-		file, err := os.Open(file.Name())
+		file, err := os.Open(overlay.file)
 		if err != nil {
 			return err
 		}
 		defer func() { _ = file.Close() }()
-		return repository.Blobs().Push(ctx, overlay, file)
+		return repository.Blobs().Push(ctx, overlay.Descriptor, file)
 	})
 	if err != nil {
-		return "", fmt.Errorf("upload the source of %s: %w", app, err)
+		return fmt.Errorf("upload the source of %s: %w", app, err)
 	}
-	return overlay.Digest.String(), nil
+	return nil
 }
 
 func (u *imageUpload) push(ctx context.Context, app manifestApp, image func(*remote.Repository) (ocispec.Descriptor, error)) (string, error) {
