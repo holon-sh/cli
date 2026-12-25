@@ -996,6 +996,8 @@ func (u *imageUpload) overlay(ctx context.Context, app string, roots ...string) 
 	if err = errors.Join(err, file.Close()); err != nil {
 		return "", err
 	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
 	err = u.repository(ctx, app, func(repository *remote.Repository, _ protocol.UploadGrant) error {
 		// Each attempt opens the file, because a push closes what it sends.
 		file, err := os.Open(file.Name())

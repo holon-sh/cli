@@ -42,21 +42,22 @@ var betaFiles = map[string]string{
 }
 
 type reloadFixture struct {
-	t                                                 *testing.T
-	root                                              string
-	harness                                           *runHarness
-	stdout, stderr                                    *observedOutput
-	stop                                              func() error
-	mu                                                sync.Mutex
-	ready, ambiguous, failNext, failSave, expireGrant bool
-	outage                                            map[string]bool
-	updates, creates, revision                        int
-	served                                            []protocol.App
-	changed                                           chan struct{}
-	reads                                             int
-	lastRead                                          string
-	reloads                                           []sentSource
-	running                                           map[string]map[string][]byte
+	t                                    *testing.T
+	root                                 string
+	harness                              *runHarness
+	stdout, stderr                       *observedOutput
+	stop                                 func() error
+	mu                                   sync.Mutex
+	ready, ambiguous, failNext, failSave bool
+	upload                               http.HandlerFunc // answers the next upload in the registry's place
+	outage                               map[string]bool
+	updates, creates, revision           int
+	served                               []protocol.App
+	changed                              chan struct{}
+	reads                                int
+	lastRead                             string
+	reloads                              []sentSource
+	running                              map[string]map[string][]byte
 }
 
 type sentSource struct {
@@ -99,15 +100,15 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 		testfiles.Write(t, f.root, some)
 	}
 	h.registry.onRequest = func(w http.ResponseWriter, r *http.Request) bool {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		if !f.expireGrant || r.Method != http.MethodPut {
-			return false
+		var answer http.HandlerFunc
+		if r.Method == http.MethodPut {
+			f.lock(func() { answer, f.upload = f.upload, nil })
 		}
-		f.expireGrant = false
-		_, _ = io.Copy(io.Discard, r.Body)
-		w.WriteHeader(http.StatusForbidden)
-		return true
+		if answer != nil {
+			_, _ = io.Copy(io.Discard, r.Body)
+			answer(w, r)
+		}
+		return answer != nil
 	}
 	h.control.on(func(w http.ResponseWriter, r *http.Request) {
 		assertOrigin(t, r, "dev."+h.baseHost)
@@ -232,7 +233,7 @@ func (f *reloadFixture) dev(args ...string) {
 
 func (f *reloadFixture) await(step time.Duration, check func() bool) {
 	f.t.Helper()
-	for range 200 {
+	for range 400 {
 		synctest.Wait()
 		if check() {
 			return
@@ -297,18 +298,22 @@ func (f *reloadFixture) serving() string {
 }
 
 func TestDevSaves(t *testing.T) {
+	expired := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) }
+	stalled := func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }
 	for _, tc := range []struct {
-		name                               string
-		files                              map[string]string
-		rule, want                         *protocol.AppAccess
-		inherited, failReload, expireGrant bool
-		saves                              []map[string]string
-		lines                              []string
-		reloads                            int
+		name                  string
+		files                 map[string]string
+		rule, want            *protocol.AppAccess
+		inherited, failReload bool
+		upload                http.HandlerFunc
+		saves                 []map[string]string
+		lines                 []string
+		reloads               int
 	}{
 		{name: "files an editor writes while saving do nothing", saves: []map[string]string{{"alpha/.tools.py.swp": "swap", "alpha/tools.py~": "first", manifestFileName: alphaManifest + "# comment\n"}, {"alpha/tools.py": "second"}}, lines: []string{"", "alpha ready"}, reloads: 1},
 		{name: "a failed reload is reported, and the source before it is sent again", failReload: true, saves: []map[string]string{{"alpha/tools.py": "second"}, {"alpha/tools.py": "first"}}, lines: []string{"alpha failed", "alpha ready"}, reloads: 2},
-		{name: "a source whose upload grant expires is sent whole with a new one", expireGrant: true, saves: []map[string]string{{"alpha/tools.py": "second"}}, lines: []string{"alpha ready"}, reloads: 1},
+		{name: "a source whose upload grant expires is sent whole with a new one", upload: expired, saves: []map[string]string{{"alpha/tools.py": "second"}}, lines: []string{"alpha ready"}, reloads: 1},
+		{name: "a source whose upload stalls fails, and the next save is sent", upload: stalled, saves: []map[string]string{{"alpha/tools.py": "second"}, {"alpha/tools.py": "third"}}, lines: []string{"alpha failed", "alpha ready"}, reloads: 1},
 		{name: "a holon.yaml change keeps the session's rule, whose tool rule for a tool the app stops listing is reported", rule: &protocol.AppAccess{Server: &protocol.AccessRule{}, Tools: map[string]protocol.AccessRule{"lookup_first": {}}}, want: &protocol.AppAccess{Server: &protocol.AccessRule{}, Tools: map[string]protocol.AccessRule{"lookup_first": {}}}, saves: []map[string]string{{manifestFileName: alphaManifest + "# comment\n"}, {"alpha/tools.py": "second"}}, lines: []string{"alpha ready", "lookup_first"}, reloads: 1},
 		{name: "a holon.yaml change sends an app the session only inherits with the sign-in default, not production's rule", rule: &protocol.AppAccess{Server: &protocol.AccessRule{}}, inherited: true, want: &protocol.AppAccess{Server: &protocol.AccessRule{OAuth: &protocol.OAuthRequirement{}}}, saves: []map[string]string{{manifestFileName: alphaManifest + "  mount: /notes\n"}}, lines: []string{"alpha ready"}},
 	} {
@@ -317,7 +322,7 @@ func TestDevSaves(t *testing.T) {
 				started := len(f.reloadRequests())
 				var updates int
 				f.update(func() {
-					f.failNext, f.expireGrant, updates = tc.failReload, tc.expireGrant, f.updates
+					f.failNext, f.upload, updates = tc.failReload, tc.upload, f.updates
 					if tc.rule != nil {
 						f.served[0].Access, f.served[0].Inherited = tc.rule, tc.inherited
 					}
@@ -330,8 +335,8 @@ func TestDevSaves(t *testing.T) {
 				}
 				f.mu.Lock()
 				defer f.mu.Unlock()
-				if f.expireGrant {
-					t.Fatal("the upload was not refused")
+				if f.upload != nil {
+					t.Fatal("nothing was uploaded")
 				}
 				if tc.want != nil {
 					if f.updates == updates || !reflect.DeepEqual(f.served[0].Access, tc.want) {
