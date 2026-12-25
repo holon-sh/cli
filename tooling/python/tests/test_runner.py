@@ -180,54 +180,45 @@ def test_a_nested_server_loads_as_a_module_of_its_package(tmp_path):
     assert tools(write(tmp_path, files), "src/server.py") == ["extra", "lookup"]
 
 
-def test_staged_client_packages_load_submodules_and_missing_dep_is_not_missing_runtime(
-    tmp_path,
-):
-    server = """
-        from mcp.server import MCPServer
-        from holon.apps.orders import Inputs, Outputs, Tools
-
-        server = MCPServer("checkout")
-
-        @server.tool()
-        def inspect(item: Inputs.get) -> Outputs.get:
-            _ = Tools
-            return {"total": 1}
-    """
-    orders_pkg = """
+def test_staged_client_packages_load_submodules(tmp_path):
+    app = write(
+        tmp_path / "staged",
+        {
+            "server.py": """
+                from mcp.server import MCPServer
+                from holon.apps.orders import Inputs, Outputs, Tools
+                server = MCPServer("checkout")
+                @server.tool()
+                def inspect(item: Inputs.get) -> Outputs.get:
+                    _ = Tools
+                    return {"total": 1}
+            """
+        },
+    )
+    orders_pkg = dedent("""
         from typing_extensions import TypedDict
-
         class GetIn(TypedDict):
             id: str
-
         class GetOut(TypedDict):
             total: int
-
-        class Inputs:
-            get = GetIn
-
-        class Outputs:
-            get = GetOut
-
-        class Tools:
-            pass
-    """
-    app = write(tmp_path / "staged", {"server.py": server})
+        class Inputs: get = GetIn
+        class Outputs: get = GetOut
+        class Tools: pass
+    """)
     staged = extract(
         app,
         clients={
             "holon/apps/__init__.py": "apps = object()\n",
-            "holon/apps/orders/__init__.py": dedent(orders_pkg),
+            "holon/apps/orders/__init__.py": orders_pkg,
         },
     )
-    assert "tools" in staged, staged
-    assert [tool["name"] for tool in staged["tools"]] == ["inspect"]
-
-    missing = extract(
-        app,
-        clients={"holon/apps/__init__.py": "apps = object()\n"},
+    assert "tools" in staged and [t["name"] for t in staged["tools"]] == ["inspect"], (
+        staged
     )
-    assert missing["missing"] is None, missing
-    assert missing["missing_client"] == "holon.apps.orders", missing
+
+    missing = extract(app, clients={"holon/apps/__init__.py": "apps = object()\n"})
+    assert (
+        missing["missing"] is None and missing["missing_client"] == "holon.apps.orders"
+    ), missing
     assert "No module named 'holon.apps.orders'" in missing["diagnostic"]
     assert "is not a package" not in missing["diagnostic"]

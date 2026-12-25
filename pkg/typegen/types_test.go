@@ -528,33 +528,23 @@ def inspect() -> Outputs.get:
 		}
 	}
 
-	t.Run("missing holon.apps submodule does not report holon-sh as uninstalled", func(t *testing.T) {
+	t.Run("missing holon.apps submodule", func(t *testing.T) {
 		t.Parallel()
-		fresh := pythonApp(t)
+		fresh, billing := pythonApp(t), pythonApp(t)
 		put(t, fresh, "server.json", `{"name":"example.com/checkout","version":"1.0.0","description":"Checkout"}`)
-		put(t, fresh, "server.py", `from mcp.server import MCPServer
-from holon.apps.orders import Inputs, Outputs, TOOLS
-server = MCPServer("checkout")
-@server.tool()
-def hi() -> str:
-    return str((Inputs, Outputs, TOOLS))
-`)
-		_, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: fresh}}, Options{})
-		if err == nil {
-			t.Fatal("ResolveDocument succeeded without generated holon.apps.orders or committed contract")
+		put(t, fresh, "server.py", "from mcp.server import MCPServer\nfrom holon.apps.orders import Inputs, Outputs, TOOLS\nserver = MCPServer(\"checkout\")\n@server.tool()\ndef hi() -> str:\n    return str((Inputs, Outputs, TOOLS))\n")
+		for _, commit := range []bool{false, true} {
+			if commit {
+				committedContract(t, fresh, &Metadata{Identity: Identity{"example.com/checkout", "1.0.0"}, Schema: &Contract{Tools: []Tool{statusTool}}})
+			}
+			err := func() error {
+				_, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: fresh}}, Options{})
+				return err
+			}()
+			if err == nil || strings.Contains(err.Error(), "is not installed") || strings.Contains(err.Error(), "is not a package") || !strings.Contains(err.Error(), "holon.apps.orders has no generated client; run holon types generate") {
+				t.Fatalf("ResolveDocument(committed=%v) = %v", commit, err)
+			}
 		}
-		if strings.Contains(err.Error(), "is not installed") || strings.Contains(err.Error(), "is not a package") {
-			t.Fatalf("ResolveDocument misreported missing generated client: %v", err)
-		}
-		if !strings.Contains(err.Error(), "holon.apps.orders has no generated client; run holon types generate") {
-			t.Fatalf("ResolveDocument err = %v, want missing-client guidance", err)
-		}
-
-		committedContract(t, fresh, &Metadata{Identity: Identity{"example.com/checkout", "1.0.0"}, Schema: &Contract{Tools: []Tool{statusTool}}})
-		if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: fresh}}, Options{}); err == nil || !strings.Contains(err.Error(), "holon.apps.orders has no generated client; run holon types generate") {
-			t.Fatalf("ResolveDocument with stale committed contract = %v, want missing-client error", err)
-		}
-		billing := pythonApp(t)
 		put(t, billing, "server.json", `{"name":"example.com/billing","version":"1.0.0","description":"Billing"}`)
 		ok(t, Generate(t.Context(), []Consumer{{
 			Name: "billing", Dir: billing, Targets: []string{TargetPy}, Sources: []Source{{Alias: "checkout", Server: Path{Dir: fresh}}},
@@ -562,11 +552,10 @@ def hi() -> str:
 		if client := read(t, billing, "holon/apps/checkout/__init__.py"); !strings.Contains(client, "status") {
 			t.Fatalf("consumer generated from committed contract = %s", client)
 		}
-
 		if err := Generate(t.Context(), []Consumer{{
 			Name: "checkout", Dir: fresh, Server: Path{Dir: fresh}, Targets: []string{TargetPy}, Sources: []Source{{Alias: "other", Server: Path{Dir: orders}}},
 		}}, Options{}); err == nil || !strings.Contains(err.Error(), "No module named 'holon.apps.orders'") {
-			t.Fatalf("consumer with staged clients and undeclared import = %v, want missing holon.apps.orders", err)
+			t.Fatalf("consumer with staged clients and undeclared import = %v", err)
 		}
 	})
 }

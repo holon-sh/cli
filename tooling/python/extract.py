@@ -36,8 +36,7 @@ class Clients(importlib.abc.MetaPathFinder, importlib.abc.Loader):
             for i in range(1, len(segments)):
                 parent = ".".join(segments[:i])
                 if parent in self.clients:
-                    filename, src, _ = self.clients[parent]
-                    self.clients[parent] = (filename, src, True)
+                    self.clients[parent] = (*self.clients[parent][:2], True)
                 elif i >= 2:
                     self.clients[parent] = (
                         str(root.joinpath(*segments[:i], "__init__.py")),
