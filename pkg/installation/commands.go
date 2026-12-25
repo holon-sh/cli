@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"net"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -33,6 +34,8 @@ const (
 	everyDevelopmentSession = "Without --env or --session, it acts on the app in every development session that has it."
 	egressAllApps           = "*"
 )
+
+var remoteURL = regexp.MustCompile(`^(?:[^/?#]*://)?(?:[^/?#]*@)?([^/?#]*)`)
 
 func Commands() []*cobra.Command { return newCommands(commandConfig{watch: watchFiles}) }
 
@@ -733,34 +736,20 @@ func accessRule(rule protocol.AccessRule) string {
 	return text + " (callers: " + cmp.Or(strings.Join(rule.Callers, " "), "none") + ")"
 }
 
-func remoteHost(remote protocol.Remote) string {
-	host := remote.URL
-	if scheme, rest, ok := strings.Cut(host, "://"); ok && !strings.ContainsAny(scheme, "/?#") {
-		host = rest
-	}
-	if i := strings.IndexAny(host, "/?#"); i >= 0 {
-		host = host[:i]
-	}
-	if i := strings.LastIndexByte(host, '@'); i >= 0 {
-		host = host[i+1:]
-	}
-	return host
-}
+// remoteHost cuts the host, without any user info, out of the URL's text, because the URL may have placeholders that no
+// URL parser takes.
+func remoteHost(remote protocol.Remote) string { return remoteURL.FindStringSubmatch(remote.URL)[1] }
 
 func egressSummary(app protocol.App) string {
 	if app.Remote != nil {
 		host := remoteHost(*app.Remote)
-		h, port, err := net.SplitHostPort(host)
-		if err == nil && h != "" && port != "" {
-			return host
-		}
-		if err != nil {
-			h = strings.Trim(host, "[]")
-		}
-		if h == "" {
+		if host == "" || host[0] == ':' {
 			return ""
 		}
-		return net.JoinHostPort(h, "443")
+		if _, port, _ := net.SplitHostPort(host); port != "" {
+			return host
+		}
+		return strings.TrimSuffix(host, ":") + ":443"
 	}
 	if app.Egress == nil {
 		return "any"
