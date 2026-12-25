@@ -269,6 +269,14 @@ func (f *reloadFixture) record(client *http.Client) {
 	})
 }
 
+// requested returns what holon dev asks for while it does something.
+func (f *reloadFixture) requested(something func()) (made []request) {
+	f.lock(func() { f.requests = nil })
+	something()
+	f.lock(func() { made = slices.Clone(f.requests) })
+	return made
+}
+
 func (f *reloadFixture) start(args ...string) {
 	f.t.Helper()
 	f.dev(append([]string{"--file", filepath.Join(f.root, manifestFileName)}, args...)...)
@@ -780,26 +788,83 @@ func TestDevFindsOutWhetherPodsTakeABase(t *testing.T) {
 func TestDevSavesCostLittle(t *testing.T) {
 	image := make([]byte, 1<<20)
 	_, _ = rand.NewChaCha8([32]byte{1}).Read(image)
-	withReload(t, true, []map[string]string{{"alpha/docs/image.png": string(image)}}, func(t *testing.T, f *reloadFixture) {
-		for _, tools := range []string{"second", "third"} {
-			f.lock(func() { f.requests = nil })
-			f.save(map[string]string{"alpha/tools.py": tools}, "alpha ready")
+	withReload(t, true, []map[string]string{pagedApp, {"alpha/docs/image.png": string(image)}}, func(t *testing.T, f *reloadFixture) {
+		for _, content := range []string{"second", "third"} {
+			requests := f.requested(func() { f.save(map[string]string{"alpha/ui/index.html": content}, "alpha ready") })
 			var made []string
-			f.lock(func() {
-				for _, r := range f.requests {
-					if made = append(made, r.what); r.size > 1<<10 {
-						t.Errorf("a save of one short file sent %d bytes with %s", r.size, r.what)
-					}
+			for _, r := range requests {
+				// The base is from before the page's client was generated, so each save sends that too.
+				if made = append(made, r.what); r.size > 4<<10 {
+					t.Errorf("a save of one short file sent %d bytes with %s", r.size, r.what)
 				}
-			})
-			if want := []string{
-				protocol.ToolUploadGrant + " 200", "POST alpha upload 401", "POST alpha upload 202", "PUT alpha upload 201", "POST source 200",
-				protocol.ToolGetAppContract + " 200",
-			}; !slices.Equal(made, want) {
+			}
+			if want := []string{"POST alpha upload 202", "PUT alpha upload 201", "POST source 200"}; !slices.Equal(made, want) {
 				t.Errorf("a save made the requests %q, want %q", made, want)
 			}
 		}
 	})
+}
+
+func TestDevSignsInToTheRegistryAgainWhenItHasTo(t *testing.T) {
+	const (
+		signIn = "issue_upload_grant 200, POST alpha upload 401, "
+		push   = "POST alpha upload 202, PUT alpha upload 201, POST source 200"
+	)
+	refuse := func(status int) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) }
+	}
+	type save struct {
+		after  time.Duration
+		upload http.HandlerFunc
+		line   string
+		asks   string
+	}
+	for _, tc := range []struct {
+		name  string
+		grant func(*protocol.UploadGrant)
+		saves []save
+	}{
+		{name: "for each save whose grant the registry refuses", saves: []save{
+			{upload: refuse(http.StatusForbidden), line: "alpha ready", asks: "POST alpha upload 202, PUT alpha upload 403, " + signIn + push},
+			{upload: refuse(http.StatusUnauthorized), line: "alpha ready", asks: "POST alpha upload 202, PUT alpha upload 401, " + signIn + push},
+			{line: "alpha ready", asks: push},
+		}},
+		{name: "after a save that it could not push", saves: []save{
+			{upload: refuse(http.StatusInternalServerError), line: "alpha failed", asks: "POST alpha upload 202, PUT alpha upload 500"},
+			{line: "alpha ready", asks: signIn + push + ", get_app_contract 200"},
+		}},
+		{
+			name:  "once its grant is about to expire",
+			grant: func(g *protocol.UploadGrant) { g.ExpiresAt = time.Now().Add(10 * time.Minute).Format(time.RFC3339) },
+			saves: []save{{after: 9 * time.Minute, line: "alpha ready", asks: push}, {after: 45 * time.Second, line: "alpha ready", asks: signIn + push}, {line: "alpha ready", asks: push}},
+		},
+		{
+			name:  "for every save if its grants do not say when they expire",
+			grant: func(g *protocol.UploadGrant) { g.ExpiresAt = "" },
+			saves: []save{{line: "alpha ready", asks: signIn + push}, {line: "alpha ready", asks: signIn + push}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newReloadFixture(t, true, map[string]string{manifestFileName: alphaManifest}, pythonApp("alpha", "alpha", ""), pagedApp)
+				f.harness.onGrant = tc.grant
+				f.start()
+				defer func() { _ = f.stop() }()
+				f.watching()
+				for i, save := range tc.saves {
+					time.Sleep(save.after)
+					f.update(func() { f.upload = save.upload })
+					var asks []string
+					for _, r := range f.requested(func() { f.save(map[string]string{"alpha/ui/index.html": strconv.Itoa(i)}, save.line) }) {
+						asks = append(asks, r.what)
+					}
+					if got := strings.Join(asks, ", "); got != save.asks {
+						t.Errorf("save %d made the requests %s, want %s", i, got, save.asks)
+					}
+				}
+			})
+		})
+	}
 }
 
 func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {

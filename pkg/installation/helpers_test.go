@@ -371,6 +371,7 @@ type runHarness struct {
 	grantHost string
 	onAuth    func(*http.Request)
 	onToken   http.HandlerFunc
+	onGrant   func(*protocol.UploadGrant)
 	files     fakeFiles
 	run       commandConfig
 }
@@ -396,10 +397,14 @@ func newRunHarness(t *testing.T) *runHarness {
 		for _, app := range input.Apps {
 			repos[app] = "holon/upload/" + app
 		}
-		writeJSON(w, protocol.UploadGrant{
+		grant := protocol.UploadGrant{
 			Grant: "grant-secret", Registry: testRegistry, Repositories: repos,
 			ExpiresAt: time.Now().Add(time.Hour).Format(time.RFC3339),
-		})
+		}
+		if h.onGrant != nil {
+			h.onGrant(&grant)
+		}
+		writeJSON(w, grant)
 	}, protocol.ToolUploadGrant)
 	mountDeviceAuth(t, h.mux, h.origin()+"/", func(r *http.Request) {
 		assertOrigin(t, r, h.baseHost)
