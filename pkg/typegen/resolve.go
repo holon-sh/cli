@@ -12,6 +12,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
@@ -955,17 +956,25 @@ func compileOpenAPI(ctx context.Context, p OpenAPI) (*Document, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", p, err)
 	}
-	server, options, err := compiled.Document.Implementation()
-	if err != nil {
-		return nil, err
-	}
-	contract, err := listCatalog(options.Capabilities, func(string) ([]json.RawMessage, error) {
-		return paged(func(cursor string) (any, error) { return compiled.Document.Tools(cursor) })
-	})
+	// Only the server om serves a document from lists the document's event types.
+	server, err := compiled.Document.Handler(func(context.Context, string) (string, bool) { return "", false }, nil)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", p, err)
 	}
-	return NewDocument(&Metadata{Identity: Identity{Name: server.Name, Version: cmp.Or(server.Version, unversioned)}, Schema: contract})
+	identity := Identity{Name: compiled.Document.Title, Version: cmp.Or(compiled.Document.Version, unversioned)}
+	document, err := liveContract(ctx, "https://openapi.invalid", &identity, &http.Client{Transport: inProcess{server}})
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", p, err)
+	}
+	return document, nil
+}
+
+type inProcess struct{ http.Handler }
+
+func (h inProcess) RoundTrip(request *http.Request) (*http.Response, error) {
+	recorder := httptest.NewRecorder()
+	h.ServeHTTP(recorder, request)
+	return recorder.Result(), nil
 }
 
 func endpointClient(alias string, location Endpoint, o Options) *http.Client {
