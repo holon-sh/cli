@@ -813,6 +813,14 @@ func (d *devLoop) send(ctx context.Context, app string, files map[string]sourceF
 		return result, err
 	}
 	err = post()
+	// The registry may no longer hold the base that this run pushed. The files then go whole, as the base of the next save.
+	if reload.Base != "" && HTTPStatus(err) == http.StatusNotFound {
+		delete(d.bases, app)
+		if err = d.pushSource(ctx, app, files, reload); err != nil {
+			return result, err
+		}
+		err = post()
+	}
 	if reload.Base != "" && d.layers == nil && HTTPStatus(err) == http.StatusBadRequest {
 		delete(d.bases, app)
 		if err = d.pushSource(ctx, app, files, reload); err != nil {

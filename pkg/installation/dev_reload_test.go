@@ -739,8 +739,14 @@ func TestDevSendsOnlyWhatChanged(t *testing.T) {
 
 func TestDevFindsOutWhetherPodsTakeABase(t *testing.T) {
 	broken := []http.HandlerFunc{failInstall}
+	lost := func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"the app's repository holds no such base"}}`)
+	}
 	type save struct {
 		failures []http.HandlerFunc
+		// survives says that the app is ready in spite of the failures.
+		survives bool
 		sends    string
 	}
 	for _, tc := range []struct {
@@ -750,6 +756,10 @@ func TestDevFindsOutWhetherPodsTakeABase(t *testing.T) {
 		saves               []save
 	}{
 		{name: "as they do", start: "whole, over/alpha/", saves: []save{{sends: "over/alpha/"}, {failures: broken, sends: "over/alpha/"}, {sends: "over/alpha/"}}},
+		{name: "as they do, until the registry loses the base", start: "whole, over/alpha/", saves: []save{
+			{sends: "over/alpha/"}, {failures: []http.HandlerFunc{lost}, survives: true, sends: "over/alpha/, whole/alpha/"}, {sends: "over/alpha/"},
+			{failures: []http.HandlerFunc{lost, lost}, sends: "over/alpha/, whole/alpha/"},
+		}},
 		{name: "as they do, but no mount", mountless: true, start: "whole, over/alpha/, whole/alpha/, whole", saves: []save{{sends: "over"}, {failures: broken, sends: "over"}}},
 		{name: "as they do not", baseless: true, start: "whole, over/alpha/, whole/alpha/", saves: []save{{sends: "whole/alpha/"}, {failures: broken, sends: "whole/alpha/"}}},
 		{name: "as they do not, and no mount", mountless: true, baseless: true, start: "whole, over/alpha/, whole/alpha/, whole", saves: []save{{sends: "over, whole"}, {sends: "whole"}}},
@@ -779,7 +789,7 @@ func TestDevFindsOutWhetherPodsTakeABase(t *testing.T) {
 				}
 				for i, save := range tc.saves {
 					line := "alpha ready"
-					if save.failures != nil {
+					if save.failures != nil && !save.survives {
 						line = "alpha failed"
 					}
 					f.update(func() { f.answers(save.failures...) })
