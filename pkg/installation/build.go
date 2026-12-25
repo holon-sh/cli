@@ -71,10 +71,9 @@ type manifestSpec struct {
 	file              string
 	baseDir           string
 	discovers         bool
-	startDir          string
+	startDir          string // where the search for file began; empty if a file was named
 	watchManifestDirs []string
 	defaultApp        string
-	explicitFile      bool
 	implicitApps      bool
 	sources           []manifestApp
 }

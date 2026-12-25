@@ -81,7 +81,7 @@ func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), out
 	if manifest.file != "" {
 		metadata[manifest.file] = true
 	}
-	if !manifest.explicitFile {
+	if manifest.startDir != "" {
 		dirs := slices.Concat([]string{manifest.baseDir, manifest.startDir}, manifest.watchManifestDirs)
 		if checkout := typegen.CheckoutRoot(manifest.startDir); checkout != "" {
 			for dir := manifest.startDir; dir != checkout; dir = filepath.Dir(dir) {
@@ -485,17 +485,16 @@ func (d *devLoop) checkOrigin(manifest manifestSpec) error {
 
 func (d *devLoop) apply(ctx context.Context) (bool, bool, error) {
 	file := ""
-	if d.manifest.explicitFile {
+	if d.manifest.startDir == "" {
 		file = d.manifest.file
 	}
-	manifest, err := resolveManifestFileIn(file, d.manifest.startDir)
+	manifest, err := resolveManifestFile(file, d.manifest.startDir)
 	if err != nil {
 		return false, false, err
 	}
 	if err := d.checkOrigin(manifest); err != nil {
 		return false, false, err
 	}
-	manifest.explicitFile = d.manifest.explicitFile
 	manifest.implicitApps = d.manifest.implicitApps
 	manifest.sources = d.manifest.sources
 	manifest.watchManifestDirs = d.manifest.watchManifestDirs
