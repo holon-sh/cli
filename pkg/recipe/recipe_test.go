@@ -16,6 +16,7 @@ func TestRead(t *testing.T) {
 	modules := runtimecontract.Freeze{Dependencies: []string{"node_modules"}}
 	node := []string{"node_modules/.bin/holon-serve"}
 	npm := Deploy{Install: [][]string{{"npm", "install"}}, Freeze: modules}
+	built := Deploy{Install: npm.Install, Build: [][]string{{"npm", "run", "build"}}, Freeze: modules}
 	pnpmState := []string{"rm", "-f", "node_modules/.modules.yaml", "node_modules/.pnpm-workspace-state-v1.json"}
 	goCompile := []string{"go", "build", "-buildvcs=false", "-trimpath", "-o", ".holon/server", "."}
 	goDeployBuild := []string{"go", "build", "-buildvcs=false", "-trimpath", "-ldflags=-s -w", "-o", ".holon/server", "."}
@@ -239,6 +240,31 @@ func TestRead(t *testing.T) {
 				Compile:   [][]string{goCompile},
 				PreDeploy: tsPreDeploy,
 				Serve:     goServe,
+				Deploy: Deploy{
+					Install: [][]string{{"go", "mod", "download"}},
+					Build:   [][]string{goDeployBuild},
+					Freeze:  goBinary,
+				},
+			},
+		},
+		{
+			name:  "typescript server beside a go.mod",
+			files: map[string]string{"go.mod": "", "go.sum": "", "package.json": page, "server.ts": ""},
+			want:  Recipe{Inputs: []string{"package.json"}, Install: [][]string{{"npm", "install"}}, Build: [][]string{{"npm", "run", "build"}}, Serve: node, Deploy: built},
+		},
+		{
+			name:  "typescript server in src beside a go.mod",
+			files: map[string]string{"go.mod": "", "package.json": page, "src/server.ts": ""},
+			want:  Recipe{Inputs: []string{"package.json"}, Install: [][]string{{"npm", "install"}}, Build: [][]string{{"npm", "run", "build"}}, Serve: node, Deploy: built},
+		},
+		{
+			name:  "go server beside a pyproject.toml",
+			files: map[string]string{"go.mod": "", "pyproject.toml": "", "uv.lock": "", "server.go": ""},
+			want: Recipe{
+				Inputs:  []string{"go.mod"},
+				Install: [][]string{{"go", "mod", "download"}},
+				Compile: [][]string{goCompile},
+				Serve:   goServe,
 				Deploy: Deploy{
 					Install: [][]string{{"go", "mod", "download"}},
 					Build:   [][]string{goDeployBuild},

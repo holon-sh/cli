@@ -70,8 +70,14 @@ func Read(source fs.FS) (Recipe, error) {
 	return r, nil
 }
 
+// readProject reads the project of the server entry in files. A project without an entry goes by its package files, where
+// Python comes before Go and Go before Node.js.
 func readProject(source fs.FS, files []string, hasNodeHook bool) (Recipe, error) {
-	if python := keep([]string{"pyproject.toml", "requirements.txt", "poetry.lock", "pdm.lock", "uv.lock"}, func(n string) bool { return slices.Contains(files, n) }); len(python) > 0 {
+	serves := func(names ...string) bool {
+		return slices.ContainsFunc(names, func(n string) bool { return slices.Contains(files, n) || slices.Contains(files, "src/"+n) })
+	}
+	hasGo := slices.Contains(files, "go.mod")
+	if python := keep([]string{"pyproject.toml", "requirements.txt", "poetry.lock", "pdm.lock", "uv.lock"}, func(n string) bool { return slices.Contains(files, n) }); len(python) > 0 && (!hasGo || !serves("server.go")) {
 		if !slices.Contains(files, "uv.lock") {
 			return Recipe{}, fmt.Errorf("found %s but no uv.lock: Python projects install with uv from a pyproject.toml and its uv.lock", strings.Join(python, ", "))
 		}
@@ -85,7 +91,7 @@ func readProject(source fs.FS, files []string, hasNodeHook bool) (Recipe, error)
 		}
 		return withPage(r, page, hasNodeHook), err
 	}
-	if slices.Contains(files, "go.mod") {
+	if hasGo && !serves("server.ts", "server.js") {
 		page, err := node(source, files)
 		goInputs := keep(files, func(n string) bool {
 			return slices.Contains([]string{"go.mod", "go.sum"}, path.Base(n)) || slices.Contains([]string{"go.work", "go.work.sum"}, n)
