@@ -81,7 +81,8 @@ func TestRunStreamingEndsTheGroupOnACancel(t *testing.T) {
 	}
 	defer held.Close()
 	started := writerFunc(func(p []byte) (int, error) { cancel(); return len(p), nil })
-	err = RunStreaming(ctx, "", "sh", []string{"-c", "sleep 30 & echo started; sleep 30"}, nil, started, stderr)
+	// The shell starts nothing after it prints: on macOS, a process that is being started as the group is ended can escape.
+	err = RunStreaming(ctx, "", "sh", []string{"-c", "sleep 30 & sleep 30 & echo started; wait"}, nil, started, stderr)
 	_ = stderr.Close()
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("RunStreaming = %v, want %v", err, context.Canceled)
