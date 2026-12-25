@@ -24,6 +24,7 @@ import (
 	"github.com/moby/patternmatcher"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"oras.land/oras-go/v2/registry/remote"
 
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
@@ -271,6 +272,7 @@ type devLoop struct {
 	mounts             *bool // whether pods take a mount, known once a save that asked for one has succeeded
 	layers             *bool // whether pods take a base, known likewise
 	bases              map[string]baseOverlay
+	uploads            map[string]*imageUpload
 	sent               map[string]heldSource
 	hooked             map[string]string
 	prepared           map[string]*typegen.Prepared
@@ -847,7 +849,6 @@ func (d *devLoop) send(ctx context.Context, app string, files map[string]sourceF
 // there, for as long as that is little, and otherwise all of them, as a new base.
 func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]sourceFile, reload *runtimecontract.Reload) error {
 	defer d.output.measure(app, "source upload")()
-	upload := &imageUpload{buildOptions: d.buildOptions, apps: []string{app}}
 	if base, pushed := d.bases[app]; pushed && d.attached && (d.layers == nil || *d.layers) {
 		if changes, ok := base.changes(files); ok {
 			overlay, err := packOverlay(ctx, changes)
@@ -857,7 +858,7 @@ func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]s
 			defer overlay.remove()
 			if overlay.Size <= max(base.Size/4, smallOverlay) {
 				reload.Source, reload.Base = overlay.Digest.String(), base.Digest.String()
-				return upload.pushOverlay(ctx, app, overlay)
+				return d.push(ctx, app, overlay)
 			}
 		}
 	}
@@ -866,12 +867,28 @@ func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]s
 		return err
 	}
 	defer overlay.remove()
-	if err := upload.pushOverlay(ctx, app, overlay); err != nil {
+	if err := d.push(ctx, app, overlay); err != nil {
 		return err
 	}
 	reload.Source, reload.Base = overlay.Digest.String(), ""
 	d.bases[app] = baseOverlay{overlay.Descriptor, files}
 	return nil
+}
+
+// push pushes overlay to the app's repository. An upload whose grant lasts is used for the app's next save too, which then
+// asks for no grant and does not sign in again. One that failed is not, so that the next save starts afresh.
+func (d *devLoop) push(ctx context.Context, app string, overlay packedOverlay) error {
+	upload := d.uploads[app]
+	delete(d.uploads, app)
+	if upload == nil || !upload.lasts() {
+		upload = &imageUpload{buildOptions: d.buildOptions, apps: []string{app}, signedIn: map[string]*remote.Repository{}}
+	}
+	upload.renewed = false
+	err := upload.pushOverlay(ctx, app, overlay)
+	if err == nil {
+		d.uploads[app] = upload
+	}
+	return err
 }
 
 // changes returns what an overlay over b has to hold to make files of it: each one that b lacks or holds otherwise, and a
