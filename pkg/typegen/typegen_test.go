@@ -743,6 +743,7 @@ func TestResolveDocumentReadsCommittedContracts(t *testing.T) {
 	}{
 		{name: "a server whose package is missing", source: "server.ts", files: map[string]string{"server.ts": uninstalled, "server.json": descriptor}, want: "better-sqlite3 is not installed"},
 		{name: "its committed contract", source: "server.ts", files: map[string]string{"server.ts": uninstalled, "server.json": descriptor, ContractFile: contract}, want: "lookup"},
+		{name: "its committed contract beside a holon-sh without signatures", source: "server.ts", files: map[string]string{"server.ts": uninstalled, "server.json": descriptor, ContractFile: contract, "node_modules/holon-sh/package.json": `{"name":"holon-sh","exports":{}}`}, want: "lookup"},
 		{name: "a contract of another version", source: "server.ts", files: map[string]string{"server.ts": uninstalled, "server.json": descriptor, ContractFile: strings.Replace(contract, "1.0.0", "2.0.0", 1)}, want: "describes example.com/orders"},
 		{name: "a Go server without go installed", source: "server.go", files: map[string]string{"server.go": "package main\n", "server.json": descriptor, ContractFile: contract}, noGo: true, want: "lookup"},
 		{name: "a contract beside two servers", source: ".", files: map[string]string{"server.py": pythonProvider, "server.ts": "export default {};\n", ContractFile: contract}, want: "exactly one server entry"},
