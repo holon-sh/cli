@@ -5,23 +5,10 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
-	"slices"
 	"strings"
 	"syscall"
 )
-
-func Value(env []string, key string) string {
-	for _, entry := range slices.Backward(env) {
-		if value, ok := strings.CutPrefix(entry, key+"="); ok {
-			return value
-		}
-	}
-	return ""
-}
-
-func Environ(extra []string) []string { return append(os.Environ(), extra...) }
 
 // RunEach runs commands in dir in order, naming each on stderr after label, and stops at the first that fails.
 func RunEach(ctx context.Context, dir, label string, commands [][]string, env []string, stderr io.Writer) error {

@@ -19,7 +19,6 @@ import (
 	"sync"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/gofrs/flock"
 	bridgeproxy "github.com/holon-sh/mcp-bridge/proxy"
@@ -29,9 +28,7 @@ import (
 	"golang.org/x/oauth2/clientcredentials"
 
 	"github.com/holon-sh/cli/internal/clientutil"
-	"github.com/holon-sh/cli/internal/commandenv"
 	"github.com/holon-sh/cli/internal/manifest"
-	"github.com/holon-sh/cli/pkg/cli"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
@@ -41,7 +38,6 @@ const (
 	defaultHTTPTimeout     = 15 * time.Second
 	maxHTTPBody            = 512 << 10
 	maxRequestBody         = 64 << 10
-	maxInfoField           = 4096
 	maxOAuthToken          = 16 << 10
 	maxStateBytes          = 16 << 10
 	maxCredentialBytes     = 4 * maxOAuthToken
@@ -55,7 +51,6 @@ const (
 
 var (
 	errMalformedResponse        = errors.New("malformed response")
-	errResponseTooLarge         = errors.New("response too large")
 	errOAuthFailed              = errors.New("OAuth request failed")
 	errNotAuthenticated         = errors.New("not signed in")
 	errCredentialUnavailable    = errors.New("credential store unavailable")
@@ -84,10 +79,6 @@ func (e *httpError) Error() string {
 	return strings.TrimSuffix(fmt.Sprintf("control API request returned status %d (%s): %s", e.StatusCode, e.Code, e.Message), ": ")
 }
 
-type roundTripFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
 func signedOut(err error) bool {
 	return errors.Is(err, errReauthenticationRequired) || errors.Is(err, errNotAuthenticated) || errors.Is(err, errEndpointChanged)
 }
@@ -103,7 +94,6 @@ func HTTPStatus(err error) int {
 }
 
 type ClientConfig struct {
-	Env         []string
 	Origin      string
 	ConfigDir   string
 	Output      io.Writer
@@ -175,24 +165,21 @@ func (m *Client) oauthCtx(ctx context.Context) context.Context {
 }
 
 func newLocalAuthManager(config ClientConfig) (*Client, error) {
-	env := commandenv.Environ(config.Env)
 	manager := &Client{
 		state: authState{Access: map[string]*oauth2.Token{}}, output: cmp.Or(config.Output, io.Discard),
 		interactive: config.Interactive, hookSent: map[string]time.Time{},
 	}
-	if slices.ContainsFunc(env, func(e string) bool {
-		k, _, _ := strings.Cut(e, "=")
-		return k == "HOLON_CLIENT_ID" || k == "HOLON_CLIENT_SECRET"
-	}) {
-		id, secret := commandenv.Value(env, "HOLON_CLIENT_ID"), commandenv.Value(env, "HOLON_CLIENT_SECRET")
+	id, hasID := os.LookupEnv("HOLON_CLIENT_ID")
+	secret, hasSecret := os.LookupEnv("HOLON_CLIENT_SECRET")
+	if hasID || hasSecret {
 		if !validToken(id) || !validToken(secret) {
 			return nil, errors.New("service-account authentication requires HOLON_CLIENT_ID and HOLON_CLIENT_SECRET together")
 		}
 		manager.machine = &clientcredentials.Config{ClientID: id, ClientSecret: secret, AuthStyle: oauth2.AuthStyleInHeader}
-	} else if token := commandenv.Value(env, "HOLON_ID_TOKEN"); token != "" {
+	} else if token := os.Getenv("HOLON_ID_TOKEN"); token != "" {
 		manager.assertion = func(context.Context) (string, error) { return token, nil }
-	} else if request := commandenv.Value(env, "ACTIONS_ID_TOKEN_REQUEST_URL"); request != "" {
-		runner := commandenv.Value(env, "ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+	} else if request := os.Getenv("ACTIONS_ID_TOKEN_REQUEST_URL"); request != "" {
+		runner := os.Getenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
 		manager.assertion = func(ctx context.Context) (string, error) { return manager.githubAssertion(ctx, request, runner) }
 	}
 	if manager.assertion != nil {
@@ -201,7 +188,7 @@ func newLocalAuthManager(config ClientConfig) (*Client, error) {
 	dir, err := clientConfigDir(config.ConfigDir)
 	var origin string
 	if err == nil {
-		origin, err = resolveOrigin(config, dir, env)
+		origin, err = resolveOrigin(config, dir)
 	}
 	if err != nil {
 		return nil, err
@@ -312,7 +299,7 @@ func (m *Client) readState() (authState, error) {
 	if err := protocol.DecodeJSONFields(data, &state, "oauth"); err != nil {
 		return authState{}, errReauthenticationRequired
 	}
-	if state.Version == "" || len(state.Version) > maxInfoField {
+	if state.Version == "" {
 		return authState{}, errCredentialUnavailable
 	}
 	if validateInfo(protocol.Info{OAuth: &state.OAuth}) != nil {
@@ -487,17 +474,6 @@ func (m *Client) withLock(ctx context.Context, fn func() error) error {
 	return fn()
 }
 
-func readPrivateFile(path string) ([]byte, error) {
-	data, err := readRegularFile(path, "", maxStateBytes)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, errNotAuthenticated
-	}
-	if err != nil {
-		return nil, errCredentialUnavailable
-	}
-	return data, nil
-}
-
 func writePrivateFile(path string, create bool, data []byte) error {
 	return withPrivateDir(path, create, func(root *os.Root, target string) error {
 		name := ".auth-" + rand.Text()
@@ -668,9 +644,7 @@ func (config ClientConfig) AppToken(ctx context.Context, resource string) (strin
 	if err != nil {
 		return "", err
 	}
-	origin := endpoint.Scheme + "://" + endpoint.Host
-	_, _, session := protocol.ParseSessionAudience(manager.baseURL, origin)
-	if _, control := protocol.ParseControlAudience(manager.baseURL, origin); !session && !control {
+	if _, _, ours := protocol.ParseHost(manager.baseURL, endpoint.Host); !ours || endpoint.Scheme != "https" {
 		return "", nil
 	}
 	if err := manager.connect(ctx); err != nil {
@@ -679,11 +653,12 @@ func (config ClientConfig) AppToken(ctx context.Context, resource string) (strin
 	return manager.bearerToken(ctx, resource)
 }
 
-func (config ClientConfig) AppContracts(manifestFile string) typegen.AppContract {
+// AppContracts returns the lookup of the installation's apps and the function that closes its client, to call once every lookup has returned.
+func (config ClientConfig) AppContracts(manifestFile string) (typegen.AppContract, func()) {
 	var once sync.Once
 	var manager *Client
 	var initErr error
-	return func(ctx context.Context, app string) (*typegen.Document, error) {
+	lookup := func(ctx context.Context, app string) (*typegen.Document, error) {
 		once.Do(func() {
 			cfg := config
 			cfg.file, cfg.noManifest = manifestFile, manifestFile == ""
@@ -701,6 +676,11 @@ func (config ClientConfig) AppContracts(manifestFile string) typegen.AppContract
 		}
 		return doc, err
 	}
+	return lookup, func() {
+		if manager != nil {
+			manager.Close()
+		}
+	}
 }
 
 func clientConfigDir(override string) (string, error) {
@@ -714,41 +694,25 @@ func clientConfigDir(override string) (string, error) {
 	return filepath.Join(dir, "holon"), nil
 }
 
-func canonicalOrigin(raw string) (string, error) {
-	return manifest.CanonicalOrigin(raw)
-}
-
-func resolveOrigin(auth ClientConfig, dir string, env []string) (string, error) {
-	origin := cmp.Or(auth.Origin, commandenv.Value(env, "HOLON_ORIGIN"))
+func resolveOrigin(auth ClientConfig, dir string) (string, error) {
+	origin := cmp.Or(auth.Origin, os.Getenv("HOLON_ORIGIN"))
 	if origin == "" && !auth.noManifest {
-		file := auth.file
-		if file == "" {
-			if file = cli.ProjectFile("."); file == "" {
-				ws := cli.EnclosingProject(".")
-				if ws.Err != nil {
-					return "", ws.Err
-				}
-				file = ws.File
-			}
+		project, err := resolveManifestFile(auth.file, ".")
+		if err != nil {
+			return "", err
 		}
-		if file != "" {
-			manifest, err := resolveManifestFile(file)
-			if err != nil {
-				return "", err
-			}
-			if manifest.Origin != "" && (commandenv.Value(env, "HOLON_CLIENT_SECRET") != "" || commandenv.Value(env, "HOLON_ID_TOKEN") != "") {
-				return "", errors.New("HOLON_CLIENT_* and HOLON_ID_TOKEN go only to the installation HOLON_ORIGIN or --origin names, not to the origin in holon.yaml; set HOLON_ORIGIN")
-			}
-			origin = manifest.Origin
+		if project.Origin != "" && (os.Getenv("HOLON_CLIENT_SECRET") != "" || os.Getenv("HOLON_ID_TOKEN") != "") {
+			return "", errors.New("HOLON_CLIENT_* and HOLON_ID_TOKEN go only to the installation HOLON_ORIGIN or --origin names, not to the origin in holon.yaml; set HOLON_ORIGIN")
 		}
+		origin = project.Origin
 	}
 	if origin != "" {
-		return canonicalOrigin(origin)
+		return manifest.CanonicalOrigin(origin)
 	}
 	noSelection := errors.New("no Holon installation selected; run holon login <team>.holon.tools")
 	path := filepath.Join(dir, "config.json")
-	data, err := readPrivateFile(path)
-	if errors.Is(err, errNotAuthenticated) {
+	data, err := clientutil.ReadRegularFile(path, "config.json", maxStateBytes)
+	if errors.Is(err, fs.ErrNotExist) {
 		return "", noSelection
 	}
 	var config struct {
@@ -763,7 +727,7 @@ func resolveOrigin(auth ClientConfig, dir string, env []string) (string, error) 
 	if config.Origin == "" {
 		return "", noSelection
 	}
-	return canonicalOrigin(config.Origin)
+	return manifest.CanonicalOrigin(config.Origin)
 }
 
 func (m *Client) saveOrigin() error {
@@ -789,57 +753,44 @@ func httpFailure(req *http.Request, response *http.Response, data []byte, token 
 	return failure
 }
 
-type apiRequest struct {
-	Host        protocol.Host
-	Path        string
-	Token       string
-	Body        io.Reader
-	ContentType string
-}
-
-func (m *Client) sendJSON(ctx context.Context, req apiRequest, result any) error {
+// sendJSON posts body as JSON, or sends a GET without one.
+func (m *Client) sendJSON(ctx context.Context, host protocol.Host, path, token string, body, result any) error {
 	client, method, timeout := *m.httpClient, http.MethodGet, defaultHTTPTimeout
-	if req.Body != nil {
-		method, timeout, client.Timeout = http.MethodPost, 5*time.Minute, 0
+	var content io.Reader
+	if body != nil {
+		data, _ := json.Marshal(body)
+		content, method, timeout, client.Timeout = bytes.NewReader(data), http.MethodPost, 5*time.Minute, 0
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	origin, _ := protocol.HostOrigin(m.baseURL, req.Host, "")
-	request, err := http.NewRequestWithContext(ctx, method, origin+req.Path, req.Body)
+	origin, _ := protocol.HostOrigin(m.baseURL, host, "")
+	request, err := http.NewRequestWithContext(ctx, method, origin+path, content)
 	if err != nil {
 		return err
 	}
-	if req.ContentType != "" {
-		request.Header.Set(protocol.HeaderContentType, req.ContentType)
+	if body != nil {
+		request.Header.Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
 	}
 	if uid := m.info.Installation.UID; uid != "" {
 		request.Header.Set(protocol.HeaderInstallationUID, uid)
 	}
-	response, err := client.Do(clientutil.Bearer(request, origin, req.Token))
+	response, err := client.Do(clientutil.Bearer(request, origin, token))
 	if err != nil {
 		return cmp.Or(ctx.Err(), err)
 	}
 	defer response.Body.Close()
-	data, err := readHTTPBody(response.Body, maxHTTPBody)
+	data, err := clientutil.ReadLimited(response.Body, maxHTTPBody)
 	switch {
-	case errors.Is(err, errResponseTooLarge):
+	case errors.Is(err, clientutil.ErrContentTooLarge):
 		return err
 	case err != nil:
 		return errMalformedResponse
 	case response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices:
-		return httpFailure(request, response, data, req.Token)
+		return httpFailure(request, response, data, token)
 	case result != nil && json.Unmarshal(data, result) != nil:
 		return errMalformedResponse
 	}
 	return nil
-}
-
-func readHTTPBody(body io.Reader, limit int64) ([]byte, error) {
-	data, err := clientutil.ReadLimited(body, limit)
-	if errors.Is(err, clientutil.ErrContentTooLarge) {
-		return nil, errResponseTooLarge
-	}
-	return data, err
 }
 
 type bearerKey struct{}
@@ -903,7 +854,7 @@ func (m *Client) control(ctx context.Context, host protocol.Host) (*mcp.ClientSe
 	origin, _ := protocol.HostOrigin(m.baseURL, host, "")
 	client := *m.httpClient
 	base := cmp.Or(client.Transport, http.DefaultTransport)
-	client.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+	client.Transport = clientutil.RoundTripFunc(func(request *http.Request) (*http.Response, error) {
 		token, _ := request.Context().Value(bearerKey{}).(string)
 		request = clientutil.Bearer(request, origin, token)
 		request.Header.Set(protocol.HeaderInstallationUID, m.info.Installation.UID)
@@ -912,7 +863,7 @@ func (m *Client) control(ctx context.Context, host protocol.Host) (*mcp.ClientSe
 			return nil, err
 		}
 		defer response.Body.Close()
-		data, err := readHTTPBody(response.Body, 2*typegen.MaxContractBytes+maxHTTPBody)
+		data, err := clientutil.ReadLimited(response.Body, 2*typegen.MaxContractBytes+maxHTTPBody)
 		if err != nil {
 			return nil, err
 		}
@@ -960,7 +911,7 @@ func responseError(data []byte, token string, status int) (string, string) {
 
 func (m *Client) fetchInfo(ctx context.Context) (protocol.Info, error) {
 	var info protocol.Info
-	if err := m.sendJSON(ctx, apiRequest{Host: protocol.BaseHost, Path: protocol.APIPathInfo}, &info); err != nil {
+	if err := m.sendJSON(ctx, protocol.BaseHost, protocol.APIPathInfo, "", nil, &info); err != nil {
 		if failure, ok := errors.AsType[*httpError](err); ok && failure.MovedTo != "" {
 			return protocol.Info{}, fmt.Errorf("this installation moved to %s; run holon login %s", failure.MovedTo, failure.MovedTo)
 		}
@@ -977,16 +928,14 @@ func (m *Client) fetchInfo(ctx context.Context) (protocol.Info, error) {
 }
 
 func validateInfo(info protocol.Info) error {
-	if len(info.Version) > maxInfoField || !protocol.ValidImageRepositoryPrefix(info.ImageRepositoryPrefix) {
+	if !protocol.ValidImageRepositoryPrefix(info.ImageRepositoryPrefix) {
 		return errMalformedResponse
 	}
 	if info.OAuth == nil {
 		return nil
 	}
 	oauth := info.OAuth
-	audience, err := url.Parse(oauth.AdminAudience)
-	if !validPrintable(oauth.CLIClientID, 1024) || !utf8.ValidString(oauth.CLIClientID) || strings.TrimSpace(oauth.CLIClientID) == "" ||
-		len(oauth.AdminAudience) > maxInfoField || err != nil || !audience.IsAbs() || strings.Contains(oauth.AdminAudience, "#") {
+	if !validPrintable(oauth.CLIClientID, 1024) || strings.TrimSpace(oauth.CLIClientID) == "" {
 		return errMalformedResponse
 	}
 	issuer, _ := url.Parse(oauth.Issuer)

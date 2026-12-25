@@ -84,26 +84,27 @@ func newCall(signIn typegen.SignIn) *cobra.Command {
 				return err
 			}
 			defer session.Close()
-			var found bool
+			var listed bool
 			var names []string
 			for tool, err := range session.Tools(cmd.Context(), nil) {
 				if err != nil {
 					return err
 				}
 				if tool.Name == args[1] {
-					found = true
+					listed = true
 					break
 				}
 				names = append(names, tool.Name)
-			}
-			if !found {
-				return fmt.Errorf("%s has no tool %q; it has %s", args[0], args[1], cmp.Or(strings.Join(names, ", "), "none"))
 			}
 			arguments, err := callArguments(args[2:], raw)
 			if err != nil {
 				return err
 			}
+			// A server may list only the tools open to everyone, and ask for a sign-in once another one is called.
 			result, err := session.CallTool(cmd.Context(), &mcp.CallToolParams{Name: args[1], Arguments: arguments})
+			if _, answered := errors.AsType[*jsonrpc.Error](err); answered && !listed {
+				return fmt.Errorf("%w; %s lists %s", err, args[0], cmp.Or(strings.Join(names, ", "), "no tools"))
+			}
 			if err != nil {
 				return err
 			}
@@ -238,8 +239,8 @@ func signature(schema any) string {
 	return strings.Join(append(first, rest...), ", ")
 }
 
-func callArguments(pairs []string, raw string) (map[string]any, error) {
-	arguments := map[string]any{}
+func callArguments(pairs []string, raw string) (map[string]json.RawMessage, error) {
+	arguments := map[string]json.RawMessage{}
 	if raw != "" {
 		if err := json.Unmarshal([]byte(raw), &arguments); err != nil || arguments == nil {
 			return nil, errors.New("--args must be a JSON object")
@@ -250,11 +251,11 @@ func callArguments(pairs []string, raw string) (map[string]any, error) {
 		if !ok || key == "" {
 			return nil, fmt.Errorf("%s: arguments are KEY=VALUE", pair)
 		}
-		var decoded any
-		if json.Unmarshal([]byte(value), &decoded) != nil {
-			decoded = value
+		encoded := json.RawMessage(value)
+		if json.Unmarshal(encoded, new(any)) != nil {
+			encoded, _ = json.Marshal(value)
 		}
-		arguments[key] = decoded
+		arguments[key] = encoded
 	}
 	return arguments, nil
 }

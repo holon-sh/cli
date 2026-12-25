@@ -77,7 +77,7 @@ func TestLogin(t *testing.T) {
 						"profile": map[string]any{"name": "Dev", "email": "dev@example.com"},
 					}})
 				}, protocol.ToolGetIdentity)
-				base := muxClient(h.mux)
+				base := muxClient(t, h.mux)
 				config := commandConfig{Auth: ClientConfig{ConfigDir: t.TempDir(), HTTPClient: httpClient(func(r *http.Request) (*http.Response, error) {
 					if down.Load() {
 						return nil, errors.New("unreachable")
@@ -144,12 +144,11 @@ func TestLogin(t *testing.T) {
 }
 
 func TestMachineCredentials(t *testing.T) {
-	t.Parallel()
-	cfg := func(h http.Handler) commandConfig {
-		return commandConfig{Auth: ClientConfig{
-			Env:        []string{"HOLON_ORIGIN=" + testOrigin, "HOLON_CLIENT_ID=ci-deployer", "HOLON_CLIENT_SECRET=ci-secret"},
-			HTTPClient: muxClient(h), ConfigDir: t.TempDir(),
-		}}
+	t.Setenv("HOLON_CLIENT_ID", "ci-deployer")
+	t.Setenv("HOLON_CLIENT_SECRET", "ci-secret")
+	t.Setenv("ACTIONS_ID_TOKEN_REQUEST_URL", "https://github.example/token?v=1")
+	cfg := func(t *testing.T, h http.Handler) commandConfig {
+		return commandConfig{Auth: ClientConfig{Origin: testOrigin, HTTPClient: muxClient(t, h), ConfigDir: t.TempDir()}}
 	}
 	for _, tc := range []struct {
 		name    string
@@ -162,60 +161,62 @@ func TestMachineCredentials(t *testing.T) {
 		{"invalid token", 200, `{"access_token":"invalid token ci-secret","token_type":"Bearer"}`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			mux := http.NewServeMux()
-			mux.HandleFunc(protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
-				assertOrigin(t, r, testHost)
-				writeJSON(w, protocol.Info{
-					Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}, Version: "test",
-					OAuth: &protocol.OAuthInfo{Issuer: "https://identity.example/realm", AdminAudience: adminAudience(testOrigin), CLIClientID: "human-cli"},
+			synctest.Test(t, func(t *testing.T) {
+				mux := http.NewServeMux()
+				mux.HandleFunc(protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
+					assertOrigin(t, r, testHost)
+					writeJSON(w, protocol.Info{
+						Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}, Version: "test",
+						OAuth: &protocol.OAuthInfo{Issuer: "https://identity.example/realm", AdminAudience: adminAudience(testOrigin), CLIClientID: "human-cli"},
+					})
 				})
-			})
-			mux.HandleFunc("/realm/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
-				assertOrigin(t, r, "identity.example")
-				writeJSON(w, map[string]any{"issuer": "https://identity.example/realm", "token_endpoint": "https://identity.example/token"})
-			})
-			mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
-				assertOrigin(t, r, "identity.example")
-				if id, secret, _ := r.BasicAuth(); id != "ci-deployer" || secret != "ci-secret" || r.PostFormValue("client_assertion") != "" || r.PostFormValue("scope") != "" {
-					t.Error("incorrect machine token request")
+				mux.HandleFunc("/realm/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
+					assertOrigin(t, r, "identity.example")
+					writeJSON(w, map[string]any{"issuer": "https://identity.example/realm", "token_endpoint": "https://identity.example/token"})
+				})
+				mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+					assertOrigin(t, r, "identity.example")
+					if id, secret, _ := r.BasicAuth(); id != "ci-deployer" || secret != "ci-secret" || r.PostFormValue("client_assertion") != "" || r.PostFormValue("scope") != "" {
+						t.Error("incorrect machine token request")
+					}
+					w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
+					w.WriteHeader(tc.status)
+					_, _ = io.WriteString(w, tc.body)
+				})
+				called := false
+				newControlFixtures(t, mux).on(func(w http.ResponseWriter, r *http.Request) {
+					called = true
+					if r.Header.Get(protocol.HeaderAuthorization) != "Bearer machine-token" {
+						t.Error("machine token missing")
+					}
+					writeJSON(w, struct{}{})
+				}, protocol.ToolDeleteValue)
+				config := cfg(t, mux)
+				var output strings.Builder
+				err := executeCommand(t.Context(), []string{"config", "delete", "chat", "REGION", "--env", "prod"}, &output, &output, config)
+				if (err != nil) != tc.wantErr || called == tc.wantErr || strings.Contains(fmt.Sprint(err)+output.String(), "ci-secret") || strings.Contains(output.String(), "machine-token") {
+					t.Fatalf("error = %v, called = %t, output = %q", err, called, output.String())
 				}
-				w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
-				w.WriteHeader(tc.status)
-				_, _ = io.WriteString(w, tc.body)
-			})
-			called := false
-			newControlFixtures(t, mux).on(func(w http.ResponseWriter, r *http.Request) {
-				called = true
-				if r.Header.Get(protocol.HeaderAuthorization) != "Bearer machine-token" {
-					t.Error("machine token missing")
+				if files, err := os.ReadDir(config.Auth.ConfigDir); err != nil || len(files) != 0 {
+					t.Fatalf("machine authentication wrote local credentials: files=%v error=%v", files, err)
 				}
-				writeJSON(w, struct{}{})
-			}, protocol.ToolDeleteValue)
-			config := cfg(mux)
-			config.Auth.Env = append(config.Auth.Env, "ACTIONS_ID_TOKEN_REQUEST_URL=https://github.example/token?v=1")
-			var output strings.Builder
-			err := executeCommand(t.Context(), []string{"config", "delete", "chat", "REGION", "--env", "prod"}, &output, &output, config)
-			if (err != nil) != tc.wantErr || called == tc.wantErr || strings.Contains(fmt.Sprint(err)+output.String(), "ci-secret") || strings.Contains(output.String(), "machine-token") {
-				t.Fatalf("error = %v, called = %t, output = %q", err, called, output.String())
-			}
-			if files, err := os.ReadDir(config.Auth.ConfigDir); err != nil || len(files) != 0 {
-				t.Fatalf("machine authentication wrote local credentials: files=%v error=%v", files, err)
-			}
+			})
 		})
 	}
-	anon := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != protocol.APIPathInfo {
-			t.Errorf("unexpected request %s on anonymous installation", r.URL.Path)
+	synctest.Test(t, func(t *testing.T) {
+		config := cfg(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != protocol.APIPathInfo {
+				t.Errorf("unexpected request %s on anonymous installation", r.URL.Path)
+			}
+			writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: "https://" + r.Host, UID: "test-installation"}})
+		}))
+		if err := executeCommand(t.Context(), []string{"config", "delete", "chat", "REGION", "--env", "prod"}, nil, nil, config); err == nil {
+			t.Fatal("machine authentication succeeded on anonymous installation")
 		}
-		writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: "https://" + r.Host, UID: "test-installation"}})
+		if err := executeCommand(t.Context(), []string{"logout"}, nil, nil, config); err == nil {
+			t.Fatal("machine logout succeeded")
+		}
 	})
-	if err := executeCommand(t.Context(), []string{"config", "delete", "chat", "REGION", "--env", "prod"}, nil, nil, cfg(anon)); err == nil {
-		t.Fatal("machine authentication succeeded on anonymous installation")
-	}
-	if err := executeCommand(t.Context(), []string{"logout"}, nil, nil, cfg(anon)); err == nil {
-		t.Fatal("machine logout succeeded")
-	}
 }
 
 func TestCommandsSelectAnInstallation(t *testing.T) {
@@ -226,27 +227,27 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 	for _, tc := range []struct {
 		host, resource, saved, info, moved string
 		files                              map[string]string
-		args, env                          []string
+		args                               []string
+		env                                map[string]string
 	}{
 		{args: configDelete, host: "saved.example", info: `{"installation":{"origin":"https://other.example","uid":"installation"},"oauth":null}`},
 		{args: configDelete, host: "saved.example", moved: "https://moved.example/"},
 		{files: project, args: configDelete, host: "project.example"},
 		{files: project, args: []string{"deploy", "--file", "other.yaml"}, host: "other.example"},
-		{files: project, args: configDelete, env: []string{"HOLON_ORIGIN=https://env.example/"}, host: "env.example"},
-		{files: project, args: append(configDelete, "--origin", "flag.example"), env: []string{"HOLON_ORIGIN=env.example"}, host: "flag.example"},
+		{files: project, args: configDelete, env: map[string]string{"HOLON_ORIGIN": "https://env.example/"}, host: "env.example"},
+		{files: project, args: append(configDelete, "--origin", "flag.example"), env: map[string]string{"HOLON_ORIGIN": "env.example"}, host: "flag.example"},
 		{files: project, resource: session + "/mcp", host: "project.example"},
-		{files: project, args: configDelete, env: []string{"ACTIONS_ID_TOKEN_REQUEST_URL=https://github.example/token?v=1"}, host: "project.example"},
-		{files: project, args: configDelete, env: []string{"HOLON_CLIENT_ID=ci", "HOLON_CLIENT_SECRET=ci-secret"}},
-		{files: project, args: configDelete, env: []string{"HOLON_ID_TOKEN=e30.e30.c2ln"}},
-		{args: configDelete, env: []string{"HOLON_CLIENT_ID=ci-deployer"}},
-		{args: configDelete, env: []string{"HOLON_CLIENT_ID=", "HOLON_CLIENT_SECRET="}},
+		{files: project, args: configDelete, env: map[string]string{"ACTIONS_ID_TOKEN_REQUEST_URL": "https://github.example/token?v=1"}, host: "project.example"},
+		{files: project, args: configDelete, env: map[string]string{"HOLON_CLIENT_ID": "ci", "HOLON_CLIENT_SECRET": "ci-secret"}},
+		{files: project, args: configDelete, env: map[string]string{"HOLON_ID_TOKEN": "e30.e30.c2ln"}},
+		{args: configDelete, env: map[string]string{"HOLON_CLIENT_ID": "ci-deployer"}},
+		{args: configDelete, env: map[string]string{"HOLON_CLIENT_ID": "", "HOLON_CLIENT_SECRET": ""}},
 		{files: map[string]string{manifestFileName: "origin: http://project.example\n" + alphaManifest}, args: configDelete},
 		{args: append(configDelete, "--origin=")},
 		{args: []string{"login", "https://one.example", "--origin", "https://two.example"}},
 		{args: configDelete, saved: `{"origin":"acme.example/console"}`},
 		{args: configDelete, saved: `{`},
 		{args: configDelete, saved: none},
-		{args: configDelete, saved: `{"origin":""}`},
 		{files: project, args: []string{"dev", "alpha", "missing"}},
 		{files: project, args: []string{"dev", "--ttl", "24h"}},
 		{files: project, args: []string{"dev", "--json"}},
@@ -262,44 +263,49 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 		{args: []string{"session", "delete", "production"}},
 	} {
 		t.Run(fmt.Sprint(tc.args, tc.env, tc.saved), func(t *testing.T) {
-			t.Chdir(t.TempDir())
-			testfiles.Write(t, ".", tc.files)
-			var contacted string
-			config := commandConfig{Auth: ClientConfig{
-				Env: tc.env, ConfigDir: t.TempDir(),
-				HTTPClient: httpClient(func(r *http.Request) (*http.Response, error) {
-					if r.URL.Path != protocol.APIPathInfo {
-						t.Errorf("unexpected request %s past installation info", r.URL.Path)
-					}
-					contacted = r.URL.Host
-					rec := httptest.NewRecorder()
-					switch {
-					case tc.info != "":
-						_, _ = io.WriteString(rec, tc.info)
-					case tc.moved != "":
-						http.Redirect(rec, r, tc.moved, http.StatusPermanentRedirect)
-					default:
-						return nil, errors.New("unreachable")
-					}
-					return rec.Result(), nil
-				}),
-			}}
-			selection := cmp.Or(tc.saved, saved)
-			if selection != none {
-				testfiles.Write(t, config.Auth.ConfigDir, map[string]string{"config.json": selection})
-			}
-			var err error
-			if tc.resource != "" {
-				_, err = config.Auth.AppToken(t.Context(), tc.resource)
-			} else {
-				err = executeCommand(t.Context(), tc.args, nil, nil, config)
-			}
-			if contacted != tc.host || err == nil || tc.moved != "" && !strings.Contains(err.Error(), strings.TrimSuffix(tc.moved, "/")) {
-				t.Fatalf("contacted %q, err %v; want %q", contacted, err, tc.host)
-			}
-			if selection != none && testfiles.Read(t, config.Auth.ConfigDir, "config.json") != selection {
-				t.Fatal("a command other than a completed login changed the selection")
-			}
+			synctest.Test(t, func(t *testing.T) {
+				t.Chdir(t.TempDir())
+				testfiles.Write(t, ".", tc.files)
+				for name, value := range tc.env {
+					t.Setenv(name, value)
+				}
+				var contacted string
+				config := commandConfig{Auth: ClientConfig{
+					ConfigDir: t.TempDir(),
+					HTTPClient: httpClient(func(r *http.Request) (*http.Response, error) {
+						if r.URL.Path != protocol.APIPathInfo {
+							t.Errorf("unexpected request %s past installation info", r.URL.Path)
+						}
+						contacted = r.URL.Host
+						rec := httptest.NewRecorder()
+						switch {
+						case tc.info != "":
+							_, _ = io.WriteString(rec, tc.info)
+						case tc.moved != "":
+							http.Redirect(rec, r, tc.moved, http.StatusPermanentRedirect)
+						default:
+							return nil, errors.New("unreachable")
+						}
+						return rec.Result(), nil
+					}),
+				}}
+				selection := cmp.Or(tc.saved, saved)
+				if selection != none {
+					testfiles.Write(t, config.Auth.ConfigDir, map[string]string{"config.json": selection})
+				}
+				var err error
+				if tc.resource != "" {
+					_, err = config.Auth.AppToken(t.Context(), tc.resource)
+				} else {
+					err = executeCommand(t.Context(), tc.args, nil, nil, config)
+				}
+				if contacted != tc.host || err == nil || tc.moved != "" && !strings.Contains(err.Error(), strings.TrimSuffix(tc.moved, "/")) {
+					t.Fatalf("contacted %q, err %v; want %q", contacted, err, tc.host)
+				}
+				if selection != none && testfiles.Read(t, config.Auth.ConfigDir, "config.json") != selection {
+					t.Fatal("a command other than a completed login changed the selection")
+				}
+			})
 		})
 	}
 }
@@ -399,7 +405,7 @@ func TestAppCommands(t *testing.T) {
 		h.control.onMatch(map[string]string{"session": "s-three"}, func(w http.ResponseWriter, _ *http.Request) {
 			writeJSON(w, map[string]any{"records": []map[string]string{{"time": "2026-11-09T10:00:00.1Z", "app": "hf", "body": "s-three"}}})
 		}, protocol.ToolGetLogs)
-		h.startSynced(t)
+		h.start(t)
 		now := time.Now().UTC()
 		sessions[0].ExpiresAt = now.Add(8*time.Minute + 20*time.Second).Format(time.RFC3339)
 		sessions[3].ExpiresAt = now.Add(23*time.Hour + 59*time.Minute).Format(time.RFC3339)
