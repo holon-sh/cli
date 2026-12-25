@@ -398,18 +398,8 @@ func isContractJSON(p string, data []byte) bool {
 		return false
 	}
 	var top map[string]json.RawMessage
-	if json.Unmarshal(data, &top) == nil {
-		if _, ok := top["openapi"]; ok {
-			return false
-		}
-		if _, ok := top["swagger"]; ok {
-			return false
-		}
-		if _, ok := top["identity"]; ok {
-			return true
-		}
-	}
-	return filepath.Base(p) == ContractFile
+	_ = json.Unmarshal(data, &top)
+	return top["openapi"] == nil && top["swagger"] == nil && (top["identity"] != nil || filepath.Base(p) == ContractFile)
 }
 
 func extractSources(ctx context.Context, toolingDir func() (string, error), sources []*preparedSource, o Options, drift bool) error {
@@ -1251,14 +1241,15 @@ func (p *Prepared) CheckEntry(consumer string) (entry, language string, ok bool)
 	return filepath.ToSlash(entry), c.server.language(), true
 }
 
+func ContractOnly(dir string) bool {
+	entry, err := SourceEntry(dir)
+	return err == nil && entry == "" && IsFile(filepath.Join(dir, ContractFile))
+}
+
 func prepareSource(p Path, snapshot bool) (*preparedSource, error) {
 	origin, entry, err := serverEntry(p.Dir)
 	if err != nil {
-		info, statErr := os.Stat(p.Dir)
-		if statErr != nil || !info.IsDir() || !IsFile(filepath.Join(p.Dir, ContractFile)) {
-			return nil, err
-		}
-		if found, entryErr := SourceEntry(p.Dir); entryErr != nil || found != "" {
+		if !ContractOnly(p.Dir) {
 			return nil, err
 		}
 		origin = p.Dir
