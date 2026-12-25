@@ -103,7 +103,7 @@ async function checkProject(cwd, config, hooks) {
     if (!require(resolve("typescript"))?.sys) throw unsupportedCompilerError(version);
     patchFS(cwd, overlayDir);
     const bin = tscBin();
-    process.argv = [process.execPath, bin, ...args];
+    process.argv = [process.execPath, bin, ...args, "--tsBuildInfoFile", p.join(overlayDir, ".tsbuildinfo")];
     require(bin);
     return;
   }

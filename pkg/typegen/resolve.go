@@ -723,6 +723,15 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 				fresh.server = &preparedSource{}
 			}
 			meta := &Metadata{Identity: Identity{Name: c.Name, Version: unversioned}}
+			if c.Server.Dir != "" {
+				if d, err := Descriptor(c.Server.Dir); err == nil && d != nil {
+					meta.Identity = Identity{Name: d.Name, Version: d.Version}
+				} else if c.Server.Served != nil {
+					if d, err := parseDescriptor(c.Server.Served.ServerInfo); err == nil && d != nil {
+						meta.Identity = Identity{Name: d.Name, Version: d.Version}
+					}
+				}
+			}
 			if c.Server.Served != nil {
 				if meta.Schema, err = listCatalog(c.Server.Served.Capabilities, c.Server.Served.pages); err != nil {
 					return fmt.Errorf("%s: %w", c.Name, err)

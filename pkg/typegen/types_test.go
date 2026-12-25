@@ -619,7 +619,7 @@ func TestCheckWithoutGeneratedClients(t *testing.T) {
 		ok(t, os.Remove(filepath.Join(app, "node_modules", "typescript")))
 		ok(t, os.Symlink(must(filepath.Abs("../../tooling/typescript/node_modules/typescript-5"))(t), filepath.Join(app, "node_modules", "typescript")))
 		put(t, app, "package.json", `{"type":"module","dependencies":{"holon-sh":"^0.0.1"},"imports":{"#holon-sh":"./generated/holon-sh/index.mjs"}}`)
-		put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","types":["node"],"allowImportingTsExtensions":true},"include":["src/**/*.ts"]}`)
+		put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"incremental":true,"skipLibCheck":false,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","types":["node"],"allowImportingTsExtensions":true},"include":["src/**/*.ts"]}`)
 		put(t, app, "server.json", plain)
 		put(t, app, "src/main.ts", "import { apps } from \"#holon-sh\";\nexport const ready = Boolean(apps);\n")
 		ok(t, os.Chmod(app, 0o555))
@@ -635,6 +635,31 @@ func TestCheckWithoutGeneratedClients(t *testing.T) {
 		put(t, app, "app/main.ts", "export const moved = 1;\n")
 		if output, err := check(t, app); err == nil || !strings.Contains(output, "TS18003") {
 			t.Fatalf("TS 5 unmatched include = %v, want TS18003\n%s", err, output)
+		}
+	})
+
+	t.Run("ui fresh check preserves server alias", func(t *testing.T) {
+		t.Parallel()
+		app := typeScriptApp(t)
+		put(t, app, "package.json", `{"type":"module","dependencies":{"holon-sh":"^0.0.1","holon-ui":"^0.0.1","@modelcontextprotocol/server":"^2.0.0"},"imports":{"#holon-sh":"./generated/holon-sh/index.mjs","#holon-ui":"./generated/holon-ui/index.mjs"}}`)
+		put(t, app, "server.json", `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`)
+		put(t, app, "server.ts", `import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
+export default createMcpHandler(() => {
+  const s = new McpServer({ name: "example.com/orders", version: "1.0.0" });
+  s.registerTool("lookup", { inputSchema: {} }, () => ({ content: [] }));
+  return s;
+});
+`)
+		put(t, app, "page.ts", "import type { Inputs } from \"#holon-ui\";\nexport type Lookup = Inputs[\"orders\"][\"lookup\"];\n")
+		c := must(AppConsumer("storefront", app))(t)
+		_, served, err := Findings(t.Context(), c.Server, Options{})
+		ok(t, err)
+		c.Server.Served = served
+		ok(t, os.Chmod(app, 0o555))
+		t.Cleanup(func() { _ = os.Chmod(app, 0o755) })
+		var out bytes.Buffer
+		if err := Check(t.Context(), *c, Options{Stdout: &out, Stderr: &out}); err != nil {
+			t.Fatalf("UI fresh check with differing project/server names = %v\n%s", err, out.String())
 		}
 	})
 
