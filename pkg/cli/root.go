@@ -660,7 +660,8 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 		}
 		fmt.Fprintln(out, "  holon dev")
 	} else if discovered, err := manifest.DiscoverApps("."); manifestData != nil || err == nil && slices.ContainsFunc(discovered, func(a manifest.App) bool {
-		return a.Name == app && isDir(a.Path, dir)
+		resolved, _ := clientDir(dir)
+		return a.Name == app && isDir(a.Path, resolved)
 	}) {
 		fmt.Fprintf(out, "  holon dev %s\n", app)
 	} else {
