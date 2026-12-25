@@ -88,25 +88,18 @@ func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), out
 	}()
 	metadata := map[string]bool{}
 	if manifest.file != "" {
-		metadata[canonicalFile(manifest.file)] = true
+		metadata[manifest.file] = true
 	}
 	if !manifest.explicitFile {
 		dirs := slices.Concat([]string{manifest.baseDir, manifest.startDir}, manifest.watchManifestDirs)
-		if manifest.startDir != "" {
-			start := canonicalDir(manifest.startDir)
-			if checkout := typegen.CheckoutRoot(start); checkout != "" {
-				for ; start != checkout; start = filepath.Dir(start) {
-					dirs = append(dirs, filepath.Dir(start))
-				}
+		if checkout := typegen.CheckoutRoot(manifest.startDir); checkout != "" {
+			for dir := manifest.startDir; dir != checkout; dir = filepath.Dir(dir) {
+				dirs = append(dirs, filepath.Dir(dir))
 			}
 		}
 		for _, dir := range dirs {
-			if dir == "" {
-				continue
-			}
-			canon := canonicalDir(dir)
-			metadata[filepath.Join(canon, "holon.yaml")] = true
-			metadata[filepath.Join(canon, "holon.yml")] = true
+			metadata[filepath.Join(dir, "holon.yaml")] = true
+			metadata[filepath.Join(dir, "holon.yml")] = true
 		}
 	}
 	w := &devWatcher{
@@ -275,7 +268,6 @@ type devLoop struct {
 	apps               []string
 	watch              func() (fileWatcher, error)
 	manifest           manifestSpec
-	recordPath         string
 	started            time.Time
 	session            protocol.SessionResponse
 	unapplied, rollout bool
@@ -474,15 +466,8 @@ func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 	return rewatch
 }
 
-func (d *devLoop) syncSessionRecord() {
-	if d.session.Name == "" || d.recordPath == "" {
-		return
-	}
-	next := d.manager.sessionRecordPath(d.manifest, d.apps)
-	if next != d.recordPath {
-		d.recordPath = next
-		_ = writePrivateFile(d.recordPath, true, []byte(d.session.Name))
-	}
+func (d *devLoop) recordSession() {
+	_ = writePrivateFile(d.manager.sessionRecordPath(d.manifest, d.apps), true, []byte(d.session.Name))
 }
 
 func (d *devLoop) checkOrigin(manifest manifestSpec) error {
@@ -511,13 +496,11 @@ func (d *devLoop) checkOrigin(manifest manifestSpec) error {
 }
 
 func (d *devLoop) apply(ctx context.Context) (bool, bool, error) {
-	var manifest manifestSpec
-	var err error
+	file := ""
 	if d.manifest.explicitFile {
-		manifest, err = resolveManifestFile(d.manifest.file)
-	} else {
-		manifest, err = resolveManifestFileIn("", cmp.Or(d.manifest.startDir, d.manifest.baseDir))
+		file = d.manifest.file
 	}
+	manifest, err := resolveManifestFileIn(file, d.manifest.startDir)
 	if err != nil {
 		return false, false, err
 	}
@@ -533,10 +516,9 @@ func (d *devLoop) apply(ctx context.Context) (bool, bool, error) {
 	}
 	apps := d.apps
 	if manifest.implicitApps {
+		apps = nil
 		if manifest.defaultApp != "" {
 			apps = []string{manifest.defaultApp}
-		} else {
-			apps = nil
 		}
 	}
 	if err := manifest.discover(apps); err != nil {
@@ -551,7 +533,7 @@ func (d *devLoop) apply(ctx context.Context) (bool, bool, error) {
 		if rewatch || resolved.defaultApp != d.manifest.defaultApp || resolved.Origin != d.manifest.Origin || !slices.Equal(apps, d.apps) {
 			d.manifest = resolved
 			d.apps = apps
-			d.syncSessionRecord()
+			d.recordSession()
 		}
 		return false, rewatch, nil
 	}
@@ -581,7 +563,7 @@ func (d *devLoop) apply(ctx context.Context) (bool, bool, error) {
 	}
 	d.manifest = resolved
 	d.apps = apps
-	d.syncSessionRecord()
+	d.recordSession()
 	return true, true, nil
 }
 
