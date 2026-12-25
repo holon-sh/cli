@@ -399,7 +399,8 @@ func (d *devLoop) readSession(ctx context.Context) (<-chan sessionRead, func()) 
 			case <-time.After(workflowPoll):
 			}
 		}
-		result <- sessionRead{session, err}
+		d.output.notices(session.Compute)
+		result <- sessionRead{session.SessionResponse, err}
 	})
 	return result, func() { stop(); wg.Wait() }
 }
