@@ -37,11 +37,12 @@ var (
 	slots = map[string]struct {
 		directory, comment string
 		language           flong.Target
+		fileModule         string
 	}{
-		TargetTS: {"generated/holon-sh", "//", flong.TargetTypeScript},
-		TargetUI: {"generated/holon-ui", "//", flong.TargetTypeScript},
-		TargetPy: {"holon/apps", "#", flong.TargetPython},
-		TargetGo: {"holon", "//", flong.TargetGo},
+		TargetTS: {"generated/holon-sh", "//", flong.TargetTypeScript, "holon-sh/ext/files"},
+		TargetUI: {"generated/holon-ui", "//", flong.TargetTypeScript, ""},
+		TargetPy: {"holon/apps", "#", flong.TargetPython, "holon.ext.files"},
+		TargetGo: {"holon", "//", flong.TargetGo, GoRuntimeModule + "/ext/files"},
 	}
 	TypeOnly = []string{
 		slots[TargetTS].directory + "/**/" + typeScriptDeclarations,
@@ -197,7 +198,8 @@ func (s slotFiles) add(directory, name, list string, tools []Tool) error {
 	if other, taken := s.lists[directory]; taken {
 		return fmt.Errorf("%s and %s both become %s/%s; write ALIAS= for one of them", other, list, slots[s.target].directory, directory)
 	}
-	request := flong.GenerateRequest{Target: slots[s.target].language, Name: name, Tools: listed(tools), Structured: true}
+	slot := slots[s.target]
+	request := flong.GenerateRequest{Target: slot.language, Name: name, Tools: listed(tools), Structured: true, FileModule: slot.fileModule}
 	if s.target != TargetGo {
 		for i, tool := range request.Tools {
 			request.Tools[i] = acceptNewFields(tool)
