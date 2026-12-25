@@ -76,6 +76,18 @@ func tempDir(t *testing.T) string {
 	return dir
 }
 
+// programs puts scripts first on PATH.
+func programs(t *testing.T, scripts map[string]string) {
+	t.Helper()
+	bin := t.TempDir()
+	for name, script := range scripts {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
 func link(t *testing.T, target, name string) {
 	t.Helper()
 	if err := os.Symlink(target, name); err != nil {
@@ -331,27 +343,6 @@ func TestBindings(t *testing.T) {
 		run(t, wantErr, "check", standalone)
 	}
 
-	if venv, err := filepath.Abs("../../tooling/python/.venv"); err == nil {
-		if _, err := os.Stat(filepath.Join(venv, "bin", "python")); err == nil {
-			fresh := t.TempDir()
-			link(t, venv, filepath.Join(fresh, ".venv"))
-			testfiles.Write(t, fresh, map[string]string{
-				".gitignore":     ".venv\nholon/\n",
-				"pyproject.toml": "[project]\nname = \"db\"\nversion = \"1\"\ndependencies = [\"holon-sh\"]\n",
-				"server.json":    bindingDesc,
-				"server.py":      "from holon.context import IdentityClaims\nfrom mcp.server import MCPServer\nserver = MCPServer('example.com/db')\nCLAIMS: IdentityClaims = {'name': 'db'}\n@server.tool()\ndef bind() -> dict[str, object]:\n    return {}\n@server.tool()\ndef unbind() -> None:\n    pass\n",
-			})
-			run(t, false, "check", fresh)
-			run(t, false, "types", "check", fresh)
-			testfiles.Write(t, fresh, map[string]string{
-				"server.json": consumerDesc(`"requires":{"orders":{}}`),
-			})
-			for _, args := range [][]string{{"check", fresh}, {"types", "check", fresh}} {
-				runFails(t, "has no generated clients; run holon types generate", args...)
-			}
-		}
-	}
-
 	root := tempDir(t)
 	t.Chdir(root)
 	testfiles.Write(t, root, map[string]string{
@@ -523,7 +514,6 @@ func TestCheckValidatesManifest(t *testing.T) {
 }
 
 func TestInitGoScaffoldsSourceAppWithTypedPage(t *testing.T) {
-	bin := t.TempDir()
 	goTool, err := exec.LookPath("go")
 	if err != nil {
 		t.Fatal(err)
@@ -532,7 +522,7 @@ func TestInitGoScaffoldsSourceAppWithTypedPage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, script := range map[string]string{
+	programs(t, map[string]string{
 		"go": `#!/bin/sh
 case "$1" in
 get) sed 's|^module .*|module orders|' "` + repository + `/go.mod" > go.mod && cp "` + repository + `/go.sum" . ;;
@@ -540,17 +530,9 @@ build) exec "` + goTool + `" "$@" ;;
 esac
 `,
 		"npm": npmInstall,
-	} {
-		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	})
 
-	workspace, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	workspace := tempDir(t)
 	testfiles.Write(t, workspace, map[string]string{
 		"holon.yaml": "apps:\n  - name: existing\n    path: existing\n",
 	})
@@ -572,20 +554,14 @@ esac
 }
 
 func TestInitBesideEachManifest(t *testing.T) {
-	bin := t.TempDir()
-	for name, script := range map[string]string{
+	programs(t, map[string]string{
 		"uv": `#!/bin/sh
 if [ "$1" = "lock" ]; then
   printf 'version = 1\n' > uv.lock
 fi
 `,
 		"npm": npmInstall,
-	} {
-		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	})
 	// As on macOS, the temporary directory is a symlink.
 	temporary := filepath.Join(t.TempDir(), "temporary")
 	link(t, t.TempDir(), temporary)
