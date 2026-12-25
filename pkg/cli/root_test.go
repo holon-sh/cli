@@ -550,6 +550,10 @@ fi
 		}
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// As on macOS, the temporary directory is a symlink.
+	temporary := filepath.Join(t.TempDir(), "temporary")
+	link(t, t.TempDir(), temporary)
+	t.Setenv("TMPDIR", temporary)
 
 	const originOnly, apps = "origin: acme.holon.tools\n", "apps:\n  - name: first\n    path: first\n"
 	for _, tc := range []struct{ name, manifest, dir, language, next, wantManifest string }{
