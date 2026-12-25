@@ -102,8 +102,8 @@ func newCall(signIn typegen.SignIn) *cobra.Command {
 			}
 			// A server may list only the tools open to everyone, and ask for a sign-in once another one is called.
 			result, err := session.CallTool(cmd.Context(), &mcp.CallToolParams{Name: args[1], Arguments: arguments})
-			if _, refused := errors.AsType[*jsonrpc.Error](err); refused && !listed {
-				return fmt.Errorf("%s has no tool %q; it has %s", args[0], args[1], cmp.Or(strings.Join(names, ", "), "none"))
+			if _, answered := errors.AsType[*jsonrpc.Error](err); answered && !listed {
+				return fmt.Errorf("%w; %s lists %s", err, args[0], cmp.Or(strings.Join(names, ", "), "no tools"))
 			}
 			if err != nil {
 				return err

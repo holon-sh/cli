@@ -287,7 +287,7 @@ func TestCallSignsInForAToolTheServerDoesNotList(t *testing.T) {
 	if got := run(t, false, "call", live.URL, "refund"); got != "{\n  \"refunded\": true\n}\n" {
 		t.Errorf("call printed %s", got)
 	}
-	if _, err := runCLI(t, true, "call", live.URL, "write"); !strings.Contains(err.Error(), `has no tool "write"; it has read`) {
+	if _, err := runCLI(t, true, "call", live.URL, "write"); !strings.Contains(err.Error(), `unknown tool "write"; `+live.URL+` lists read`) {
 		t.Errorf("calling a tool the server lacks = %v", err)
 	}
 }
