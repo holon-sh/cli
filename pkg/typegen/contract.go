@@ -344,7 +344,7 @@ var (
 		true:  {map[string]any{}},
 		false: {nil, true, json.Number("1"), "x", []any{}},
 	}
-	refKeywords = []string{"$ref", "$dynamicRef", "$recursiveRef"}
+	refKeywords = []string{"$ref", "$recursiveRef", "$dynamicRef"}
 )
 
 type ecmaPattern struct {
@@ -364,23 +364,27 @@ type reachedExternal struct{ reached *bool }
 
 func (e reachedExternal) Validate(*jsonschema.ValidatorContext, any) { *e.reached = true }
 
-// hideRefs moves every reference in v aside, under its keyword after prefix, and points the keyword at its own document.
-func hideRefs(v any, prefix string) {
+// withoutRefs copies v with every reference pointing at its own document. A schema that had one keeps the original
+// schema under key.
+func withoutRefs(v any, key string) any {
 	switch v := v.(type) {
 	case map[string]any:
-		for _, member := range v {
-			hideRefs(member, prefix)
-		}
-		for _, keyword := range refKeywords {
-			if ref, ok := v[keyword].(string); ok {
-				v[prefix+keyword], v[keyword] = ref, "#"
+		schema := make(map[string]any, len(v)+1)
+		for name, member := range v {
+			schema[name] = withoutRefs(member, key)
+			if _, ok := member.(string); ok && slices.Contains(refKeywords, name) {
+				schema[name], schema[key] = "#", v
 			}
 		}
+		return schema
 	case []any:
-		for _, item := range v {
-			hideRefs(item, prefix)
+		items := make([]any, len(v))
+		for i, item := range v {
+			items[i] = withoutRefs(item, key)
 		}
+		return items
 	}
+	return v
 }
 
 // validateBindingInput reports whether a schema accepts an empty object and nothing that is not an object. A reference
@@ -392,10 +396,10 @@ func validateBindingInput(raw json.RawMessage) error {
 		return invalid
 	}
 	var failed error
-	var reached bool
+	var reached, replaced bool
 	location := "https://holon.invalid/" + rand.Text()
 	external := location + "/external"
-	compile := func(restoreRefs bool) (*jsonschema.Schema, error) {
+	compile := func(doc any, unavailable string) (*jsonschema.Schema, error) {
 		compiler := jsonschema.NewCompiler()
 		compiler.UseLoader(jsonschema.SchemeURLLoader{})
 		// https://json-schema.org/draft/2020-12/json-schema-core#section-6.4
@@ -411,20 +415,20 @@ func validateBindingInput(raw json.RawMessage) error {
 			if schema[external] == true {
 				return reachedExternal{&reached}, nil
 			}
-			for _, keyword := range refKeywords {
-				ref, hidden := schema[external+keyword].(string)
-				if !hidden {
-					continue
+			original, _ := schema[external].(map[string]any)
+			// The compiler has applied the keywords that the schema's draft defines.
+			compiled := ctx.Enqueue(nil)
+			for i, applied := range []bool{compiled.Ref != nil, compiled.RecursiveRef != nil, compiled.DynamicRef != nil} {
+				if ref, ok := original[refKeywords[i]].(string); ok && applied {
+					_, err := ctx.EnqueueRef(ref)
+					if missing, ok := errors.AsType[*jsonschema.LoadURLError](err); ok && missing.URL == unavailable {
+						original[refKeywords[i]], replaced = external, true
+					}
 				}
-				_, err := ctx.EnqueueRef(ref)
-				if _, unavailable := errors.AsType[*jsonschema.LoadURLError](err); unavailable {
-					ref = external
-				}
-				schema[keyword] = ref
 			}
 			return nil, nil
 		}})
-		if restoreRefs {
+		if unavailable != "" {
 			compiler.AssertVocabs()
 		}
 		// A vocabulary applies to a draft-07 schema without a meta-schema that names it.
@@ -433,12 +437,20 @@ func validateBindingInput(raw json.RawMessage) error {
 		}
 		return compiler.Compile(location)
 	}
-	schema, err := compile(false)
-	if _, unavailable := errors.AsType[*jsonschema.LoadURLError](err); unavailable {
-		hideRefs(doc, external)
-		if _, err = compile(true); err == nil {
-			schema, err = compile(false)
+	schema, err := compile(doc, "")
+	for {
+		missing, ok := errors.AsType[*jsonschema.LoadURLError](err)
+		if !ok {
+			break
 		}
+		// The error does not say which references name the missing document, so look each one up in a copy that compiles
+		// without them.
+		replaced = false
+		_, _ = compile(withoutRefs(doc, external), missing.URL)
+		if !replaced {
+			break
+		}
+		schema, err = compile(doc, "")
 	}
 	if err != nil {
 		return invalid
