@@ -632,8 +632,10 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 		fmt.Fprintf(stderr, "%s: updated %s\n", app, strings.Join(changed, ", "))
 	}
 	if manifestData != nil {
-		if err := os.WriteFile(manifestPath, manifestData, 0o644); err != nil {
-			return err
+		if current, _ := os.ReadFile(manifestPath); !bytes.Equal(current, manifestData) {
+			if err := os.WriteFile(manifestPath, manifestData, 0o644); err != nil {
+				return err
+			}
 		}
 		fmt.Fprintf(stderr, "%s: listed in %s\n", app, scaffold.Relative(manifestPath))
 	}
@@ -686,7 +688,8 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 	return nil
 }
 
-// addApp returns file's content with app listed in its apps, or nil if file declares no apps.
+// addApp returns file's content with app listed in its apps, or nil if file declares no apps. An empty list beside an
+// origin stays empty: holon then runs the apps it finds in the folders, which a first entry would hide.
 func addApp(file, app, path string) ([]byte, error) {
 	item := manifest.App{Name: app, Path: path}
 	data, err := os.ReadFile(file)
@@ -714,6 +717,9 @@ func addApp(file, app, path string) ([]byte, error) {
 		return nil, fmt.Errorf("%s already has an app named %s", file, app)
 	}
 	singleDoc := errors.Is(dec.Decode(&extra), io.EOF)
+	if singleDoc && len(project.Apps) == 0 && project.Origin != "" {
+		return nil, nil
+	}
 	if singleDoc && len(doc.Content) == 1 && doc.Content[0].Kind == yaml.MappingNode {
 		entries := doc.Content[0].Content
 		for i := 0; i+1 < len(entries); i += 2 {
