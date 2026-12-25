@@ -274,13 +274,7 @@ func CheckArgs(spec CheckSpec) []string {
 		return []string{"vet", "./..."}
 	}
 	if spec.Language == "python" {
-		args := []string{"-P", "-m", "mypy", "--no-incremental", "--cache-dir", spec.DevNull, "--check-untyped-defs", "--explicit-package-bases", "--exclude", `/(\.venv|venv|node_modules)/`}
-		if spec.Entry == "" && len(spec.Extra) == 0 {
-			return append(args, ".")
-		}
-		if spec.Entry != "" {
-			args = append(args, spec.Entry)
-		}
+		args := []string{"-P", "-m", "mypy", "--no-incremental", "--cache-dir", spec.DevNull, "--check-untyped-defs", "--explicit-package-bases", "--exclude", `/(\.venv|venv|node_modules)/`, cmp.Or(spec.Entry, ".")}
 		return append(args, spec.Extra...)
 	}
 	if spec.HasConfig && len(spec.Extra) > 0 {
@@ -1204,7 +1198,7 @@ func (p *Prepared) Servers() map[string]*mcpregistry.Descriptor {
 
 func (p *Prepared) CheckEntry(consumer string) (entry, language string, ok bool) {
 	c := p.consumer(consumer)
-	if c == nil || c.server == nil || c.server.metadata.Schema == nil {
+	if c == nil || c.server == nil {
 		return "", "", false
 	}
 	entry, _ = filepath.Rel(c.Dir, filepath.Join(c.server.origin, c.server.entry))
