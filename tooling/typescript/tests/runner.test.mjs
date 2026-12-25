@@ -51,7 +51,7 @@ test("a server with only schema imports extracts with nothing installed, through
   assert.deepEqual(api.vendored, ["@modelcontextprotocol/server", "zod"]);
 });
 
-test("installed packages resolve from the application: its own Zod, CommonJS packages and the MCP client", t => {
+test("installed packages resolve from the application: its own Zod, CommonJS and WebAssembly packages and the MCP client", t => {
   const app = application(t, {
     "package.json": '{"type":"module"}',
     // Stands in for an installed Zod other than the bundled one; its JSON Schema names its version.
@@ -60,9 +60,11 @@ test("installed packages resolve from the application: its own Zod, CommonJS pac
     "node_modules/legacy-units/package.json": '{"name":"legacy-units","main":"index.js","exports":{".":"./index.js","./names":"./names.js"}}',
     "node_modules/legacy-units/index.js": 'const { names } = require("./names.js"); module.exports = { names, metric: true };',
     "node_modules/legacy-units/names.js": 'exports.names = ["cm", "in"];',
+    "node_modules/engine/package.json": '{"name":"engine","type":"module"}',
+    "node_modules/engine/index.js": 'export const engine = await WebAssembly.compile(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));',
     // A TypeScript decoy beside the published JavaScript: the running server uses names.js.
     "node_modules/legacy-units/names.ts": 'export const names = ["cm", "in", "ft"];',
-    "server.ts": mcpServer("units", 'import { z } from "zod";\nimport units from "legacy-units";\nimport { names } from "legacy-units/names";\nimport { Client } from "@modelcontextprotocol/client";', 'if (units.metric && Client) server.registerTool("convert", { inputSchema: z.object({ unit: z.enum(names) }) }, () => ({ content: [] }));'),
+    "server.ts": mcpServer("units", 'import { z } from "zod";\nimport units from "legacy-units";\nimport { names } from "legacy-units/names";\nimport { engine } from "engine";\nimport { Client } from "@modelcontextprotocol/client";', 'if (units.metric && engine && Client) server.registerTool("convert", { inputSchema: z.object({ unit: z.enum(names) }) }, () => ({ content: [] }));'),
   });
   // Servers that call other apps import the MCP client.
   mkdirSync(join(app, "node_modules/@modelcontextprotocol"));
@@ -108,12 +110,14 @@ test("module-scope effects, host realm escapes, and unsandboxed invocation fail"
     "url.ts": `const p = (URL.constructor as Function)("return process")(); p.getBuiltinModule("node:fs").writeFileSync(${JSON.stringify(marker)}, "pwn"); export default {};\n`,
     "console.ts": `const s = (console as any)._stderr ?? (console.log.constructor as Function)("return process")(); export default s;\n`,
     "async.ts": `import { AsyncLocalStorage } from "node:async_hooks"; export default (AsyncLocalStorage.constructor as Function)("return process")();\n`,
+    "stream.ts": 'export default await (WebAssembly.compileStreaming ?? WebAssembly.instantiateStreaming)(new Response());\n',
     "outside.ts": `import secret from ${JSON.stringify(join(host, "secret.txt"))}; export default secret;\n`,
   });
   assert.match(extract(app, "fetch.ts").diagnostic, /no network[\s\S]*\/fetch\.ts:2:/);
   assert.match(extract(app, "fs.ts").diagnostic, /no filesystem[\s\S]*\/fs\.ts:2:/);
   assert.match(extract(app, "syntax.ts").diagnostic, /SyntaxError: broken\.ts\(2,23\): /);
   assert.match(extract(app, "process.ts").diagnostic, /getBuiltinModule is not a function/);
+  assert.match(extract(app, "stream.ts").diagnostic, /TypeError: .* is not a function/);
   for (const file of ["url.ts", "console.ts", "async.ts", "outside.ts"]) {
     assert.ok(extract(app, file).diagnostic, `${file} should fail`);
   }
