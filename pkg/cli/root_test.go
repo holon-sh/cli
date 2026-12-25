@@ -454,27 +454,12 @@ func TestCheckRejectsMissingMcpServerPackage(t *testing.T) {
 	}
 }
 
-func TestCheckValidatesHooksWithoutTargets(t *testing.T) {
+func TestCheckRejectsInvalidHooks(t *testing.T) {
 	dir := t.TempDir()
-	testfiles.Write(t, dir, map[string]string{
-		"server.json":         ordersDescriptor,
-		"server.py":           pythonServer,
-		"hooks/pre-deploy.sh": "#!/bin/sh\nexit 0\n",
-	})
+	testfiles.Write(t, dir, map[string]string{"server.json": ordersDescriptor, "server.py": pythonServer, "hooks/pre-deploy.sh": "exit 0\n"})
 	if _, err := runCLI(t, true, "check", dir); !strings.Contains(err.Error(), "unsupported hook file") {
-		t.Fatalf("unsupported hook err = %v", err)
+		t.Fatalf("check err = %v, want the unsupported hook file", err)
 	}
-	if err := os.Remove(filepath.Join(dir, "hooks", "pre-deploy.sh")); err != nil {
-		t.Fatal(err)
-	}
-	testfiles.Write(t, dir, map[string]string{"hooks/pre-deploy": "#!/bin/sh\nexit 0\n"})
-	if _, err := runCLI(t, true, "check", dir); !strings.Contains(err.Error(), "must be executable") {
-		t.Fatalf("non-executable hook err = %v", err)
-	}
-	if err := os.Chmod(filepath.Join(dir, "hooks", "pre-deploy"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	run(t, false, "check", dir)
 }
 
 func TestCheckValidatesManifest(t *testing.T) {

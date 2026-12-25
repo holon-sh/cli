@@ -895,12 +895,8 @@ func (b *buildSession) buildSource(ctx context.Context, src *sourceBuild, prepar
 		}
 	}
 	if checked, language, ok := prepared.CheckEntry(app.Name); ok {
-		extra, err := typegen.HookFiles(src.root, language)
-		if err != nil {
-			return "", fmt.Errorf("%s: %w", app.Name, err)
-		}
 		build.Run = slices.Concat(contractRunners[language].check, typegen.CheckArgs(typegen.CheckSpec{
-			Language: language, Entry: checked, Extra: extra,
+			Language: language, Entry: checked, Extra: typegen.HookFiles(src.root, language),
 			HasConfig: typegen.IsFile(filepath.Join(src.root, "tsconfig.json")), DevNull: "/dev/null",
 		}))
 	}

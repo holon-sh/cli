@@ -1,7 +1,7 @@
 // Runs the application's own TypeScript, adding deploy hooks its tsconfig.json leaves out.
 const cp = require("node:child_process"), fs = require("node:fs"), p = require("node:path"), { pathToFileURL } = require("node:url");
 const { resolve } = require("node:module").createRequire(p.join(process.cwd(), "package.json"));
-const [mode, ...args] = process.argv.slice(1); // tsc FLAG..., hooks FILE... or only-hooks FILE...
+const [mode, ...args] = process.argv.slice(1); // tsc FLAG... or hooks FILE...
 const outsideRootDir = 6059;
 
 function compile(flags) {
@@ -20,8 +20,7 @@ async function checkHooks(config) {
   const check = (file, hooks) => {
     if (seen.has(file) || !fs.existsSync(file)) return;
     seen.add(file);
-    const { error } = api.readConfigFile(file), { fileNames: listed, options, projectReferences = [], errors = [] } = api.parseConfigFile(file);
-    const fileNames = mode === "hooks" ? listed : listed.filter(name => /\.d\.[cm]?ts$/.test(name)); // global types apply to a hook too
+    const { error } = api.readConfigFile(file), { fileNames, options, projectReferences = [], errors = [] } = api.parseConfigFile(file);
     const added = hooks.filter(hook => !fileNames.includes(hook) && (options.allowJs || !/\.[cm]?js$/i.test(hook)));
     const create = files => api.createProgram(files, { ...options, noEmit: true }, { projectReferences });
     const project = create(fileNames), program = added.length ? create([...fileNames, ...added]) : project;
@@ -29,7 +28,7 @@ async function checkHooks(config) {
     report([...(error ? [error] : []), ...errors, ...project.getProgramDiagnostics(), ...program.getSyntacticDiagnostics()]);
     report(program.getGlobalDiagnostics().filter(({ text }) => !raised.has(text)));
     report(program.getSemanticDiagnostics().filter(({ code, fileName }) => code !== outsideRootDir || own.has(fileName)));
-    if (mode === "hooks") for (const { path } of projectReferences) check(p.extname(path) === ".json" ? path : p.join(path, "tsconfig.json"), []);
+    for (const { path } of projectReferences) check(p.extname(path) === ".json" ? path : p.join(path, "tsconfig.json"), []);
   };
   try {
     check(config, args.map(file => p.resolve(file)));
@@ -45,9 +44,9 @@ function findConfig(directory) {
   return fs.existsSync(config) ? config : parent === directory ? undefined : findConfig(parent);
 }
 
-const config = mode !== "tsc" && findConfig(process.cwd());
+const config = mode === "hooks" && findConfig(process.cwd());
 if (config) checkHooks(config).catch(error => {
   console.error(error);
   process.exitCode = 1;
 });
-else compile(mode === "tsc" ? args : ["--noEmit"]);
+else compile(mode === "hooks" ? ["--noEmit"] : args);
