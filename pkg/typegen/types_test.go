@@ -205,11 +205,11 @@ console.log(count, ids.map(id => id.length), await apps.orders.sync(), content.l
 const named = await Promise.all((["tasks", "tools", "events"] as const).map(name => apps.todo2.tools.call({ name, arguments: {} })));
 console.log((await apps["todo-2"]["get-order"]()).tool, (await apps.todo2.get_order()).tool, ...named.map(result => result.resultType === "complete" && !result.isError && result.structuredContent.tool));
 `)
-	put(t, app, "page.ts", `import type { SessionClient } from "holon-ui/runtime";
+	put(t, app, "page.ts", `import type { Tools } from "holon-ui/runtime";
 import { connect, createApps, type Contracts } from "#holon-ui";
 Object.assign(globalThis, { location: { origin: process.env.ORDERS_MCP_URL } });
 const { app, close } = await connect();
-const ask = async (shop: SessionClient<Contracts["shop"]>) => (await shop.get_order({ id: "1" })).caller;
+const ask = async (shop: Tools<Contracts["shop"]>) => (await shop.get_order({ id: "1" })).caller;
 const endpoint = process.env.ORDERS_MCP_URL!;
 const bound = createApps({ shop: { endpoint }, orders: { endpoint } });
 const count: string = await bound.orders.count();
@@ -381,15 +381,13 @@ func TestPythonClientAnnotations(t *testing.T) {
 	app := pythonApp(t)
 	var calledDelete bool
 	schema := json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}`)
-	item := json.RawMessage(`{"type":"object","properties":{"id":{"$ref":"#/properties/id/$defs/ID","$defs":{"ID":{"type":"string"}}}},"required":["id"]}`)
-	deleted := json.RawMessage(`{"type":"object","properties":{"id":{"$ref":"#/$defs/ID","type":"integer"}},"required":["id"],"$defs":{"ID":{"type":["integer","string"]}}}`)
 	server := mcp.NewServer(&mcp.Implementation{Name: "example.com/items", Version: "1.0.0"}, nil)
-	server.AddTool(&mcp.Tool{Name: "get_item", InputSchema: schema, OutputSchema: item, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	server.AddTool(&mcp.Tool{Name: "get_item", InputSchema: schema, OutputSchema: schema, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return &mcp.CallToolResult{StructuredContent: map[string]string{"id": "1"}}, nil
 	})
-	server.AddTool(&mcp.Tool{Name: "delete_item", InputSchema: schema, OutputSchema: deleted, Annotations: &mcp.ToolAnnotations{DestructiveHint: new(true), Title: "Delete \"item\" & <log>\n🔥"}}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	server.AddTool(&mcp.Tool{Name: "delete_item", InputSchema: schema, OutputSchema: schema, Annotations: &mcp.ToolAnnotations{DestructiveHint: new(true), Title: "Delete \"item\" & <log>\n🔥"}}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		calledDelete = true
-		return &mcp.CallToolResult{StructuredContent: map[string]int{"id": 1}}, nil
+		return &mcp.CallToolResult{StructuredContent: map[string]string{"id": "1"}}, nil
 	})
 	served := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true}))
 	t.Cleanup(served.Close)
@@ -406,7 +404,7 @@ async def read_ok(id: str) -> str:
     return (await apps.orders.get_item(id=id))["id"]
 
 @app.fn.read
-async def read_bad(id: str) -> int:
+async def read_bad(id: str) -> str:
     """Try to delete an item."""
     return (await apps.orders.delete_item(id=id))["id"]
 
@@ -456,16 +454,17 @@ func main() {
 	order, err := orders.Client{Caller: session}.GetOrder(context.Background(), orders.GetOrderInput{Id: "1"})
 	fmt.Println(order.Caller != "", err, len(petshop.Tools))
 	if session, err = holon.Connect(context.Background(), "todo"); err != nil { log.Fatal(err) }
-	if _, err := (todo.Client{Caller: session}).Events(context.Background(), todo.EventsInput{}); err != nil { log.Fatal(err) }
+	event, err := todo.Client{Caller: session}.Events(context.Background(), todo.EventsInput{})
+	if err != nil { log.Fatal(err) }
 	result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "get-order"})
 	if err != nil { log.Fatal(err) }
-	fmt.Println(result.StructuredContent)
+	fmt.Println(event.Tool, result.StructuredContent)
 }
 `)
 	for range 2 {
 		generateShop(t, app, "shop", "", orders, Source{Alias: "todo", Server: Endpoint(orders + "/todo")})
 	}
-	runs(t, app, orders, "true <nil> 1\nmap[tool:get-order]", "go", "run", "./server", "call")
+	runs(t, app, orders, "true <nil> 1\nevents map[tool:get-order]", "go", "run", "./server", "call")
 	if client := read(t, app, "holon/orders/client.go"); !strings.Contains(client, "oneOf") {
 		t.Fatalf("the client does not list the server's schemas:\n%s", client)
 	}

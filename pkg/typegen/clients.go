@@ -217,10 +217,10 @@ func (s slotFiles) add(directory, name, list string, tools []Tool) error {
 	if other, taken := s.lists[directory]; taken {
 		return fmt.Errorf("%s and %s both become %s/%s; write ALIAS= for one of them", other, list, slots[s.target].directory, directory)
 	}
-	request := flong.GenerateRequest{Target: slots[s.target].language, Name: name, Tools: listed(tools)}
+	request := flong.GenerateRequest{Target: slots[s.target].language, Name: name, Tools: listed(tools), Structured: true}
 	if s.target != TargetGo {
 		for i, tool := range request.Tools {
-			request.Tools[i] = structuredOutput(acceptNewFields(tool))
+			request.Tools[i] = acceptNewFields(tool)
 		}
 	}
 	if s.target == TargetPy {
@@ -264,27 +264,6 @@ func acceptNewFields(tool json.RawMessage) json.RawMessage {
 	if keep {
 		return tool
 	}
-	return json.RawMessage(encoded(value))
-}
-
-func structuredOutput(tool json.RawMessage) json.RawMessage {
-	value, _ := jsonschema.UnmarshalJSON(bytes.NewReader(tool))
-	output := value.(map[string]any)["outputSchema"]
-	alone := encoded(map[string]any{"name": "tool", "inputSchema": map[string]any{"type": "object"}, "outputSchema": output})
-	generated, _ := flong.Generate(flong.GenerateRequest{Target: flong.TargetTypeScript, Name: "tool", Tools: []json.RawMessage{json.RawMessage(alone)}})
-	if !strings.Contains(generated["index.d.mts"], "\n  tool: ContentResult & {") {
-		return tool
-	}
-	eachSchema(output, func(v map[string]any) {
-		properties, _ := v["properties"].(map[string]any)
-		for _, property := range properties {
-			if text, _ := property.(map[string]any); text != nil {
-				all, _ := text["allOf"].([]any)
-				same := map[string]any{"type": "string"}
-				text["allOf"] = append(all, map[string]any{"anyOf": []any{same, same}})
-			}
-		}
-	})
 	return json.RawMessage(encoded(value))
 }
 

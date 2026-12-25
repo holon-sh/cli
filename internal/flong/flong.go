@@ -27,10 +27,11 @@ const (
 )
 
 type GenerateRequest struct {
-	Target   Target            `json:"target"`
-	Name     string            `json:"name"`
-	Tools    []json.RawMessage `json:"tools"`
-	Reserved []string          `json:"reserved,omitempty"`
+	Target     Target            `json:"target"`
+	Name       string            `json:"name"`
+	Tools      []json.RawMessage `json:"tools"`
+	Reserved   []string          `json:"reserved,omitempty"`
+	Structured bool              `json:"structured,omitempty"`
 }
 
 type Finding struct {
