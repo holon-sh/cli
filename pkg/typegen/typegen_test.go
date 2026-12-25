@@ -365,6 +365,7 @@ func TestCheckReadsFunctionMetadata(t *testing.T) {
 	for _, tc := range []struct{ name, fields, want string }{
 		{"text output", `"_meta":{"sh.holon/fn":{"effect":"read","output":"text"}}`, ""},
 		{"no output", `"_meta":{"sh.holon/fn":{"effect":"write","output":"void"}}`, ""},
+		{"file output", `"_meta":{"sh.holon/fn":{"effect":"read","output":"file"}}`, ""},
 		{"confirmed", `"_meta":{"sh.holon/fn":{"effect":"destructive","output":"object","confirm":true}},` + object, "act: destructive [confirmed]"},
 		{"unconfirmed", `"_meta":{"sh.holon/fn":{"effect":"destructive","output":"object","confirm":false}},` + object, ""},
 		{"confirmed write", `"_meta":{"sh.holon/fn":{"effect":"write","output":"object","confirm":true}},` + object, "act: write [confirmed]"},

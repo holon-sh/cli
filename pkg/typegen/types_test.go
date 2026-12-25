@@ -75,9 +75,10 @@ func ordersServer(t *testing.T) string {
 		schema any
 		result mcp.CallToolResult
 	}{
-		"count": {"text", nil, mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "2 orders"}}}},
-		"sync":  {"void", nil, mcp.CallToolResult{Content: []mcp.Content{}}},
-		"ids":   {"value", json.RawMessage(`{"type":"object","properties":{"result":{"type":"array","items":{"type":"string"}}},"required":["result"]}`), mcp.CallToolResult{StructuredContent: map[string][]string{"result": {"1"}}}},
+		"count":  {"text", nil, mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "2 orders"}}}},
+		"export": {"file", nil, mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "orders.csv (text/csv, 2 bytes)"}}}},
+		"sync":   {"void", nil, mcp.CallToolResult{Content: []mcp.Content{}}},
+		"ids":    {"value", json.RawMessage(`{"type":"object","properties":{"result":{"type":"array","items":{"type":"string"}}},"required":["result"]}`), mcp.CallToolResult{StructuredContent: map[string][]string{"result": {"1"}}}},
 	} {
 		server.AddTool(&mcp.Tool{Name: name, InputSchema: json.RawMessage(`{"type":"object"}`), OutputSchema: returned.schema, Meta: mcp.Meta{"sh.holon/fn": map[string]string{"output": returned.output}}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			return &returned.result, nil
@@ -180,7 +181,8 @@ if (read.payment && "reason" in read.payment) console.log(read.payment.reason.tr
 console.log(caller, JSON.stringify(read), ...callers, called.app, typeof paid);
 const count: string = await apps.orders.tools.count();
 const ids: Outputs["orders"]["ids"] = await apps.orders.tools.ids();
-console.log(count, ids.map(id => id.length), await apps.orders.tools.sync());
+const { content, downloads } = await apps.orders.tools.export();
+console.log(count, ids.map(id => id.length), await apps.orders.tools.sync(), content.length, downloads);
 await apps.orders.close();
 `)
 	put(t, app, "page.ts", `import { connect, createApps } from "#holon-ui";
@@ -235,7 +237,7 @@ await page.close();
 	ok(t, os.RemoveAll(filepath.Join(app, "hooks")))
 	ok(t, os.RemoveAll(filepath.Join(app, "lib")))
 	put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","types":["node"],"allowImportingTsExtensions":true}}`)
-	runs(t, app, orders, `example.com/shop@1.2.0 {"caller":"anyone","payment":{"added":"later"}}`+strings.Repeat(" example.com/shop@1.2.0", 3)+" shop function\n2 orders [ 1 ] undefined", "node", "main.ts")
+	runs(t, app, orders, `example.com/shop@1.2.0 {"caller":"anyone","payment":{"added":"later"}}`+strings.Repeat(" example.com/shop@1.2.0", 3)+" shop function\n2 orders [ 1 ] undefined 1 undefined", "node", "main.ts")
 	runs(t, app, orders, "example.com/shop@1.2.0 example.com/shop@1.2.0 2 orders", "node", "page.ts")
 	rejectsEachLine(t, app, "wrong.ts", "import { apps, createApps, type Inputs, type Resources } from \"#holon-sh\";\nimport { connect, createApps as bind } from \"#holon-ui\";\nconst page = await connect();\n",
 		`apps.orders.tools.get_order({ order: "1" });`, `(await apps.orders.tools.get_order({ id: "1" })).total;`,
