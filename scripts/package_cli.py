@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
-from contextlib import chdir, contextmanager
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator, NamedTuple
 
@@ -109,19 +109,16 @@ def install_exec(source: Path, dest: Path) -> None:
 
 def write_wheel(dist: Path, metadata: dict, settings: dict, source: Path, binary: Path | None = None) -> None:
     """Build a pdm wheel from source with license files and optional binary."""
-    from pdm.backend import build_wheel
-    from pdm.backend.config import Config
+    from pdm.backend.wheel import WheelBuilder
 
     with staged("holon-wheel-") as package:
         shutil.copytree(source, package, ignore=shutil.ignore_patterns("create", "__pycache__"), dirs_exist_ok=True)
         if binary is not None:
             install_exec(binary, package / "holon_types/bin/holon")
             shutil.copyfile(ROOT / "README.md", package / "README.md")
-        config = Config.from_pyproject(package)
-        config.metadata.update(metadata)
-        config.write_to(package / "pyproject.toml")
-        with chdir(package):
-            build_wheel(str(dist), settings)
+        with WheelBuilder(package, settings) as builder:
+            builder.config.metadata.update(metadata)
+            builder.build(str(dist))
 
 
 def write_npm_package(dist: Path, manifest: dict, source: Path, executable: str, readme: str) -> None:
