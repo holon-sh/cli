@@ -39,6 +39,7 @@ import (
 	"oras.land/oras-go/v2/registry/remote"
 	"oras.land/oras-go/v2/registry/remote/auth"
 	"oras.land/oras-go/v2/registry/remote/credentials"
+	"oras.land/oras-go/v2/registry/remote/retry"
 )
 
 const (
@@ -1085,24 +1086,24 @@ func ImageRepository(image string, client *http.Client) (*remote.Repository, err
 	if err != nil {
 		return nil, err
 	}
-	repo, err := remote.NewRepository(named.Name())
-	if err != nil {
-		return nil, err
-	}
-	cred, err := DockerCredential()
-	if err != nil {
-		return nil, err
-	}
-	repo.Client = &auth.Client{Client: client, Cache: auth.NewCache(), Credential: cred}
-	return repo, nil
+	return Repository(named.Name(), client, nil)
 }
 
-func DockerCredential() (auth.CredentialFunc, error) {
-	store, err := credentials.NewStoreFromDocker(credentials.StoreOptions{})
+// Repository opens a repository with credential, or with Docker's own where credential is nil.
+func Repository(name string, client *http.Client, credential auth.CredentialFunc) (*remote.Repository, error) {
+	repository, err := remote.NewRepository(name)
 	if err != nil {
-		return nil, fmt.Errorf("read source registry credentials: %w", err)
+		return nil, err
 	}
-	return credentials.Credential(store), nil
+	if credential == nil {
+		store, err := credentials.NewStoreFromDocker(credentials.StoreOptions{})
+		if err != nil {
+			return nil, fmt.Errorf("read source registry credentials: %w", err)
+		}
+		credential = credentials.Credential(store)
+	}
+	repository.Client = &auth.Client{Client: cmp.Or(client, retry.DefaultClient), Cache: auth.NewCache(), Credential: credential}
+	return repository, nil
 }
 
 func ReadDocument(ctx context.Context, repository *remote.Repository, descriptor ocispec.Descriptor) (*Document, error) {
