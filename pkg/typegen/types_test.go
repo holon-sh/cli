@@ -62,6 +62,7 @@ func ordersServer(t *testing.T) string {
 	t.Helper()
 	caps := &mcp.ServerCapabilities{}
 	caps.AddExtension("io.modelcontextprotocol/events", nil)
+	caps.AddExtension("io.modelcontextprotocol/files", map[string]any{"maxInlineBytes": 8})
 	server := mcp.NewServer(&mcp.Implementation{Name: "example.com/orders", Version: "1.0.0"}, &mcp.ServerOptions{Capabilities: caps})
 	id := json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}`)
 	caller := json.RawMessage(`{"type":"object","properties":{"caller":{"type":"string"},"payment":{"$ref":"#/$defs/Payment"}},"required":["caller"],"additionalProperties":false,"$defs":{
@@ -88,6 +89,12 @@ func ordersServer(t *testing.T) string {
 			return &returned.result, nil
 		})
 	}
+	server.AddTool(&mcp.Tool{Name: "attach", OutputSchema: id, InputSchema: json.RawMessage(`{"type":"object","properties":{"receipt":{"type":"object","x-mcp-file":{"maxSize":8},"properties":{
+		"id":{"type":"string"},"name":{"type":"string"},"mimeType":{"type":"string"},"size":{"type":"integer"},"data":{"type":"string"}},"required":["id","mimeType","size"]}},"required":["receipt"]}`)}, func(_ context.Context, r *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var sent struct{ Receipt struct{ Data []byte } }
+		err := json.Unmarshal(r.Params.Arguments, &sent)
+		return &mcp.CallToolResult{StructuredContent: map[string]string{"id": string(sent.Receipt.Data)}}, err
+	})
 	server.AddResource(&mcp.Resource{URI: "orders://summary", Name: "summary", Meta: mcp.Meta{"sh.holon/outputSchema": caller}}, func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: "orders://summary", MIMEType: "application/json", Text: `{"caller":"anyone","payment":{"added":"later"}}`}}}, nil
 	})
@@ -188,7 +195,8 @@ console.log(caller, JSON.stringify(read), ...callers, called.app, typeof paid);
 const count: string = await apps.orders.count();
 const ids: Outputs["orders"]["ids"] = await apps.orders.ids();
 const { content, downloads } = await apps.orders.export();
-console.log(count, ids.map(id => id.length), await apps.orders.sync(), content.length, downloads);
+const attached: Inputs["orders"]["attach"] = { receipt: new Blob(["paid"], { type: "text/plain" }) };
+console.log(count, ids.map(id => id.length), await apps.orders.sync(), content.length, downloads, (await apps.orders.attach(attached)).id);
 `)
 	put(t, app, "page.ts", `import type { Tools } from "holon-ui/runtime";
 import { connect, createApps, type Contracts } from "#holon-ui";
@@ -243,11 +251,12 @@ await close();
 	ok(t, os.RemoveAll(filepath.Join(app, "hooks")))
 	ok(t, os.RemoveAll(filepath.Join(app, "lib")))
 	put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","types":["node"],"allowImportingTsExtensions":true}}`)
-	runs(t, app, orders, `example.com/shop@1.2.0 {"caller":"anyone","payment":{"added":"later"}}`+strings.Repeat(" example.com/shop@1.2.0", 3)+" as user via scheduler shop function\n2 orders [ 1 ] undefined 1 undefined", "node", "main.ts")
+	runs(t, app, orders, `example.com/shop@1.2.0 {"caller":"anyone","payment":{"added":"later"}}`+strings.Repeat(" example.com/shop@1.2.0", 3)+" as user via scheduler shop function\n2 orders [ 1 ] undefined 1 undefined paid", "node", "main.ts")
 	runs(t, app, orders, "example.com/shop@1.2.0 example.com/shop@1.2.0 2 orders", "node", "page.ts")
 	rejectsEachLine(t, app, "wrong.ts", "import { apps, createApps, type Inputs, type Resources } from \"#holon-sh\";\nimport { connect, createApps as bind } from \"#holon-ui\";\nconst { app } = await connect();\n",
 		`apps.orders.get_order({ order: "1" });`, `(await apps.orders.get_order({ id: "1" })).total;`,
 		`(await apps.orders.count()).content;`, `(await apps.orders.ids()).result;`,
+		`apps.orders.attach({ receipt: { id: "1", mimeType: "text/plain", size: 4 } });`,
 		`apps.orders.resources["orders://other"];`, `(await apps.orders.resources["orders://summary"].read()).total;`,
 		`apps.orders.events.subscribe("order.paid", { order: "1" });`, `(await apps["pet-shop"].getPet({ id: "1" })).nmae;`,
 		`apps["pet-shop"].resources["orders://summary"];`, `apps.shop.get_order({ id: "1" });`,
@@ -306,6 +315,7 @@ async def get_order(id: str) -> str:
 	put(t, app, "main.py", `import asyncio, os
 from holon.apps import Apps, Inputs, InputTypes, Outputs, OutputTypes, apps, create_apps
 from holon.client import prepare
+from holon.ext.files import File
 TYPES = (InputTypes.orders, OutputTypes.orders, Inputs.pet_shop.getPet, apps.class_.lookup)
 async def ask(orders: Apps.orders) -> Outputs.orders.get_order:
     return await orders.get_order(id="1")
@@ -314,7 +324,7 @@ async def main() -> None:
     answer = await apps.orders.get_order(**order)
     bound = create_apps({"orders": {"endpoint": os.environ["ORDERS_MCP_URL"]}})
     clients = [bound.orders, apps.using(timeout=30).orders, apps.as_app().orders, apps.act_as("user", actor="scheduler").orders]
-    print(answer, *[(await ask(client))["caller"] for client in clients], prepare(apps.shop.get_order, id="1"))
+    print(answer, *[(await ask(client))["caller"] for client in clients], prepare(apps.shop.get_order, id="1"), (await apps.orders.attach(receipt=File(b"paid", mime_type="text/plain")))["id"])
 asyncio.run(main())
 `)
 	class := ordersMetadata()
@@ -330,13 +340,13 @@ asyncio.run(main())
 	put(t, app, "mypy.py", "raise RuntimeError('local mypy executed')\n")
 	accepts(t, app)
 	ok(t, os.Remove(filepath.Join(app, "mypy.py")))
-	runs(t, app, orders, "{'added': 'later', 'caller': 'example.com/shop@1.2.0'}"+strings.Repeat(" example.com/shop@1.2.0", 4)+" as user via scheduler {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}}", filepath.Join(app, ".venv", "bin", "python"), "main.py")
+	runs(t, app, orders, "{'added': 'later', 'caller': 'example.com/shop@1.2.0'}"+strings.Repeat(" example.com/shop@1.2.0", 4)+" as user via scheduler {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}} paid", filepath.Join(app, ".venv", "bin", "python"), "main.py")
 	rejectsEachLine(t, app, "wrong.py", "from holon.apps import Apps, Inputs, apps, create_apps\nfrom holon.client import prepare\nasync def wrong() -> None:\n",
 		`    await apps.orders.get_order(order="1")`, `    (await apps.orders.get_order(id="1"))["total"]`,
 		`    (await apps.pet_shop.getPet(id="1"))["nmae"]`, `    pets: Apps.pet_shop = apps.orders`,
 		`    apps.shop.tools`, `    prepare(apps.shop.get_order, order="1")`,
 		`    await apps.class_.tasks()`, `    apps.as_app().as_app()`, `    create_apps({}).as_app()`,
-		`    order: Inputs.orders.get_order = {"order": "1"}`,
+		`    order: Inputs.orders.get_order = {"order": "1"}`, `    await apps.orders.attach(receipt={"id": "1", "mimeType": "text/plain", "size": 4})`,
 	)
 	ok(t, must(Prepare(t.Context(), []Consumer{{Name: "till", Alias: "shop", Dir: app, Targets: []string{TargetPy}, ServerUnread: true}}, Options{}))(t).WriteClients("till", app))
 	must(ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{}))(t)
@@ -404,8 +414,9 @@ func TestGoClients(t *testing.T) {
 	put(t, app, "server/server.json", `{"name":"example.com/shop","version":"1.2.0","description":"Shop"}`)
 	put(t, app, "server/server.go", `package main
 import (
-	"context"; "fmt"; "log"; "os"
+	"context"; "fmt"; "log"; "os"; "strings"
 	holon "github.com/holon-sh/sdk-go"
+	"github.com/holon-sh/sdk-go/ext/files"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"example.com/shop/holon/orders"; "example.com/shop/holon/petshop"
 )
@@ -418,13 +429,16 @@ func main() {
 	session, err := holon.Connect(context.Background(), "orders")
 	if err != nil { log.Fatal(err) }
 	order, err := orders.Client{Caller: session}.GetOrder(context.Background(), orders.GetOrderInput{Id: "1"})
-	fmt.Println(order.Caller != "", err, len(petshop.Tools))
+	attach := orders.AttachInput{Receipt: files.Reader("", "text/plain", 4, strings.NewReader("paid"))}
+	var _ files.File = attach.Receipt
+	paid, failed := orders.Client{Caller: session}.Attach(context.Background(), attach)
+	fmt.Println(order.Caller != "", err, len(petshop.Tools), paid.Id, failed)
 }
 `)
 	for range 2 {
 		generateShop(t, app, "shop", "", orders)
 	}
-	runs(t, app, orders, "true <nil> 1", "go", "run", "./server", "call")
+	runs(t, app, orders, "true <nil> 1 paid <nil>", "go", "run", "./server", "call")
 	if client := read(t, app, "holon/orders/client.go"); !strings.Contains(client, "oneOf") {
 		t.Fatalf("the client does not list the server's schemas:\n%s", client)
 	}
@@ -447,6 +461,10 @@ func main() {
 		put(t, ui, "server.json", `{"name":"example.com/shop","version":"1.2.0","description":"Shop"}`)
 		generateShop(t, ui, "shop", "", orders)
 		runs(t, ui, orders, "false true", "node", "--input-type=module", "-e", `import * as ui from "#holon-ui"; console.log("connect" in ui, "createApps" in ui);`)
+		ok(t, os.Remove(filepath.Join(ui, "node_modules", "holon-sh")))
+		put(t, ui, "page.ts", `import { createApps } from "#holon-ui";
+export const paid = createApps({ orders: { endpoint: "" } }).orders.attach({ receipt: new Blob(["paid"]) });`)
+		accepts(t, ui)
 		rejectsEachLine(t, ui, "wrong.ts", "", `import { connect } from "#holon-ui"; export const c = connect;`)
 	})
 }
