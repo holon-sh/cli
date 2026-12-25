@@ -261,7 +261,7 @@ func withScope(cmd *cobra.Command, run func(*cobra.Command, []string, configurat
 		if environment != "dev" && environment != "prod" {
 			return errors.New("--env must be dev or prod")
 		}
-		if session != "" && (!protocol.ValidDNSLabel(session) || session == protocol.ProductionName) {
+		if session != "" && !protocol.ValidSessionName(session) {
 			return errors.New("--session requires a development session name")
 		}
 		if environment == "prod" {
@@ -630,10 +630,8 @@ func runEgress(cmd *cobra.Command, config *commandConfig, app string, policy *pr
 }
 
 func runRegistries(cmd *cobra.Command, config *commandConfig, name string, update bool, registries []string) error {
-	if update {
-		if err := protocol.ValidateRegistries(registries); err != nil {
-			return err
-		}
+	if err := protocol.ValidateRegistries(registries); err != nil {
+		return err
 	}
 	return withSessionApps(cmd, config, protocol.ProductionName, name, func(manager *Client, targets []sessionTarget) error {
 		session := targets[0].session
