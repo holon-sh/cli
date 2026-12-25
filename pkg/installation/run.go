@@ -317,10 +317,13 @@ func runDeploy(ctx context.Context, selection []string, stdout io.Writer, config
 	accepted, err := replaceExecution(ctx, manager, protocol.ProductionName, current, desired)
 	var ready protocol.SessionResponse
 	if err == nil {
-		// The deploy goes ahead whatever its apps used in development, so a read that fails says nothing.
-		if answer, err := manager.awaitSession(ctx, protocol.ProductionName, ""); err == nil {
+		// The deploy goes ahead whatever its apps used in development, so a read that fails or is slow says nothing and
+		// does not hold up the rollout.
+		reading, stop := context.WithTimeout(ctx, 2*time.Second)
+		if answer, err := manager.awaitSession(reading, protocol.ProductionName, ""); err == nil {
 			writePeaks(config.output, answer.Compute, desired.Apps)
 		}
+		stop()
 		ready, err = waitSessionReady(ctx, manager, accepted, config.output)
 	}
 	if err != nil {
