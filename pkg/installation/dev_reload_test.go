@@ -39,6 +39,7 @@ const (
 	installFailure = `{"error":{"code":"invalid_request","message":"npm install: exit status 1"},"output":"npm error 404\n\n1\n2\n3\n4\n5\n6\n7\n8\n9\nnot found\n"}`
 	failureTail    = "  1\n  2\n  3\n  4\n  5\n  6\n  7\n  8\n  9\n  not found\n"
 	sessionUID     = "5b0c2f1e-7d4a-4c8e-9a61-2f3b8e0d4c71"
+	roundTrip      = time.Second // of each request while requested looks on
 )
 
 type reloadFixture struct {
@@ -61,12 +62,15 @@ type reloadFixture struct {
 	reloads                    []sentSource
 	running                    map[string]sentSource
 	requests                   []request
+	saved                      time.Time     // when save last changed files
+	link                       time.Duration // the round trip that each request takes
 }
 
-// request is one that holon dev made of the installation or its registry.
+// request is one that holon dev made of the installation or its registry, so long after a save.
 type request struct {
-	what string
-	size int64
+	what  string
+	size  int64
+	after time.Duration
 }
 
 type sentSource struct {
@@ -253,6 +257,14 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 func (f *reloadFixture) record(client *http.Client) {
 	inner := client.Transport
 	client.Transport = clientutil.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		var after, link time.Duration
+		f.lock(func() { after, link = time.Since(f.saved), f.link })
+		if link != 0 {
+			select {
+			case <-time.After(link):
+			case <-r.Context().Done():
+			}
+		}
 		response, err := inner.RoundTrip(r)
 		what, method := toolName(r), r.Header.Get("Mcp-Method")
 		if repository, _, upload := strings.Cut(r.URL.Path, "/blobs/uploads/"); upload {
@@ -262,18 +274,18 @@ func (f *reloadFixture) record(client *http.Client) {
 		}
 		if response != nil && what != protocol.ToolGetSession && what != protocol.ToolRenewSession && method != "notifications/cancelled" {
 			f.lock(func() {
-				f.requests = append(f.requests, request{fmt.Sprint(what, " ", response.StatusCode), r.ContentLength})
+				f.requests = append(f.requests, request{fmt.Sprint(what, " ", response.StatusCode), r.ContentLength, after})
 			})
 		}
 		return response, err
 	})
 }
 
-// requested returns what holon dev asks for while it does something.
+// requested returns what holon dev asks for while it does something, when each request takes a roundTrip.
 func (f *reloadFixture) requested(something func()) (made []request) {
-	f.lock(func() { f.requests = nil })
+	f.lock(func() { f.requests, f.link = nil, roundTrip })
 	something()
-	f.lock(func() { made = slices.Clone(f.requests) })
+	f.lock(func() { made, f.link = slices.Clone(f.requests), 0 })
 	return made
 }
 
@@ -318,6 +330,7 @@ func (f *reloadFixture) save(files map[string]string, line string, removed ...st
 		return reads > 0 && f.lastRead == strconv.Itoa(f.revision)
 	})
 	from := len(f.stderr.String())
+	f.lock(func() { f.saved = time.Now() })
 	f.harness.files.save(f.t, f.root, files, removed...)
 	f.await(time.Second, func() bool {
 		if line != "" {
@@ -790,15 +803,16 @@ func TestDevSavesCostLittle(t *testing.T) {
 	_, _ = rand.NewChaCha8([32]byte{1}).Read(image)
 	withReload(t, true, []map[string]string{pagedApp, {"alpha/docs/image.png": string(image)}}, func(t *testing.T, f *reloadFixture) {
 		for _, content := range []string{"second", "third"} {
-			requests := f.requested(func() { f.save(map[string]string{"alpha/ui/index.html": content}, "alpha ready") })
+			requests := f.requested(func() { f.save(map[string]string{"alpha/ui/index.html": content}, "alpha ready in 3.0 s") })
 			var made []string
 			for _, r := range requests {
 				// The base is from before the page's client was generated, so each save sends that too.
-				if made = append(made, r.what); r.size > 4<<10 {
+				if made = append(made, fmt.Sprint(r.what, " after ", r.after)); r.size > 4<<10 {
 					t.Errorf("a save of one short file sent %d bytes with %s", r.size, r.what)
 				}
 			}
-			if want := []string{"POST alpha upload 202", "PUT alpha upload 201", "POST source 200"}; !slices.Equal(made, want) {
+			// It waits for the debounce and then only for these, not for the end of the session read that it cuts short.
+			if want := []string{"POST alpha upload 202 after 50ms", "PUT alpha upload 201 after 1.05s", "POST source 200 after 2.05s"}; !slices.Equal(made, want) {
 				t.Errorf("a save made the requests %q, want %q", made, want)
 			}
 		}
