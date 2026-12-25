@@ -117,6 +117,18 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		}
 		return []typegen.Consumer{c}, project.File, err
 	case !found && slices.ContainsFunc(apps, func(app manifest.App) bool { return app.Path != "" }):
+	case !found:
+		name := filepath.Base(dir)
+		c, err := typegen.AppConsumer(name, dir)
+		if c != nil {
+			c, _, err = appConsumer(name, dir, project.siblings, resolve, allowInstalled)
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		if c != nil && (!requireRuntime || len(c.Targets) > 0) {
+			consumers = append(consumers, *c)
+		}
 	case project.App != "" && len(apps) == 1:
 		apps[0].Name = project.App
 	default:
@@ -125,7 +137,7 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		case err == nil && len(apps) == 0:
 			return []typegen.Consumer{c}, project.File, nil
 		case err == nil:
-			if !found || !resolve && typegen.IsFile(filepath.Join(dir, "tsconfig.json")) {
+			if !resolve && typegen.IsFile(filepath.Join(dir, "tsconfig.json")) {
 				consumers = append(consumers, c)
 			}
 		case !errors.Is(err, typegen.ErrNoRuntime), len(apps) == 0 && file == "":
@@ -176,7 +188,7 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 			continue
 		}
 		switch {
-		case c == nil && d != nil && d.Binding:
+		case d != nil && d.Binding && (c == nil || !requireRuntime && c.Server.Dir == ""):
 			return nil, "", fmt.Errorf("%s: %w", app.Name, typegen.ValidateBinding(nil))
 		case c != nil && app.Name == "" && resolve:
 			return nil, "", errors.New("consumer name is required")
@@ -322,7 +334,7 @@ func consumer(name, dir string, paths map[string]typegen.Path, servers []string,
 	name = cmp.Or(name, filepath.Base(dir))
 	c, d, err := appConsumer(name, dir, paths, resolve && len(servers) == 0, allowInstalled)
 	switch {
-	case c == nil && err == nil && d != nil && d.Binding:
+	case err == nil && d != nil && d.Binding && (c == nil || !requireRuntime && c.Server.Dir == ""):
 		return typegen.Consumer{}, fmt.Errorf("%s: %w", name, typegen.ValidateBinding(nil))
 	case c == nil && err == nil, c != nil && requireRuntime && len(c.Targets) == 0:
 		return typegen.Consumer{}, fmt.Errorf("%s %w", dir, typegen.ErrNoRuntime)
@@ -409,16 +421,6 @@ func checkTypes(cmd *cobra.Command, c typegen.Consumer) error {
 
 func checkTools(cmd *cobra.Command, c typegen.Consumer) error {
 	if c.Server.Dir == "" {
-		for _, root := range descriptorRoots(c.Dir) {
-			if d, err := typegen.Descriptor(root); err != nil {
-				return fmt.Errorf("%s: %w", c.Name, err)
-			} else if d != nil {
-				if d.Binding {
-					return fmt.Errorf("%s: %w", c.Name, typegen.ValidateBinding(nil))
-				}
-				return nil
-			}
-		}
 		return nil
 	}
 	findings, err := typegen.Findings(cmd.Context(), c.Server, typegen.Options{Stderr: cmd.ErrOrStderr()})
