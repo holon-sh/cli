@@ -28,6 +28,7 @@ const (
 	pythonModule           = "__init__.py"
 	typeScriptModule       = "index.mjs"
 	typeScriptDeclarations = "index.d.mts"
+	typeScriptServer       = "server.mjs"
 )
 
 var (
@@ -355,7 +356,11 @@ func (c *preparedConsumer) clients(target string, metadata *Metadata, documents 
 	case TargetPy:
 		return pythonSlot(metadata.Identity, own, c.ServerUnread, apps)
 	}
-	return typeScriptSlot(target, metadata.Identity, c.Name, own, apps)
+	files, err := typeScriptSlot(target, metadata.Identity, c.Name, own, apps)
+	if err == nil && target == TargetUI && c.server != nil && c.server.declared != nil {
+		slotFiles{target: target, files: files}.write(typeScriptServer, typeScriptDeclared, c.server.declared)
+	}
+	return files, err
 }
 
 const (
@@ -471,7 +476,8 @@ func (e typeScriptEntry) Type(kind, name string) string {
 }
 
 var (
-	typeScriptIndex = parseTemplate(`import { bindApps
+	typeScriptDeclared = parseTemplate("export default {{literal .}};\n", encoded)
+	typeScriptIndex    = parseTemplate(`import { bindApps
 {{- if not .Page}}, createApps as create{{else if .Own}}, connect as open{{end}} } from "{{.Runtime}}";
 {{range $app := .Apps}}{{if not .Prepared}}{{range .Kinds}}import { tools as {{.}}{{$app.Index}} } from "./{{.}}/{{$app.Alias}}/index.mjs";
 {{end}}{{end}}{{end}}export { ToolCallError } from "{{.Runtime}}";
