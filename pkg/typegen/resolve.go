@@ -56,7 +56,6 @@ type (
 )
 
 type Options struct {
-	Env            []string
 	HTTPClient     *http.Client
 	Stdout, Stderr io.Writer
 	SignIn         SignIn
@@ -453,7 +452,7 @@ func extractSources(ctx context.Context, toolingDir func() (string, error), sour
 
 func runServer(ctx context.Context, toolingDir func() (string, error), s *preparedSource, o Options) (*Served, error) {
 	if s.language() == "go" && o.Run == nil {
-		return runGo(ctx, s, o.Env)
+		return runGo(ctx, s)
 	}
 	dir, err := toolingDir()
 	if err != nil {
@@ -486,7 +485,7 @@ func runServer(ctx context.Context, toolingDir func() (string, error), s *prepar
 			}
 			defer restore()
 		}
-		err = runLocal(ctx, dir, language, args, &stdout, o.Env, language == "typescript" && derivesSignatures(s.origin))
+		err = runLocal(ctx, dir, language, args, &stdout, language == "typescript" && derivesSignatures(s.origin))
 	}
 	if failed, ok := errors.AsType[*RunnerError](err); ok && failed.Status == 3 {
 		lines := strings.Split(strings.TrimRight(failed.Stderr, "\n"), "\n")
@@ -503,7 +502,7 @@ func runServer(ctx context.Context, toolingDir func() (string, error), s *prepar
 	return result, nil
 }
 
-func runGo(ctx context.Context, s *preparedSource, env []string) (*Served, error) {
+func runGo(ctx context.Context, s *preparedSource) (*Served, error) {
 	program, err := exec.LookPath("go")
 	if err != nil {
 		return nil, &missingPackage{language: "go", name: "go", diagnostic: err.Error()}
@@ -526,7 +525,7 @@ func runGo(ctx context.Context, s *preparedSource, env []string) (*Served, error
 		return nil, err
 	}
 	var stderr bytes.Buffer
-	if err := commandenv.RunStreaming(ctx, s.origin, program, []string{"build", "-buildvcs=false", "-buildmode=exe", "-overlay", overlays, "-o", server, "."}, commandenv.Environ(env), io.Discard, &stderr); err != nil {
+	if err := commandenv.RunStreaming(ctx, s.origin, program, []string{"build", "-buildvcs=false", "-buildmode=exe", "-overlay", overlays, "-o", server, "."}, os.Environ(), io.Discard, &stderr); err != nil {
 		return nil, fmt.Errorf("%s: %w\n%s", s.origin, err, &stderr)
 	}
 	stderr.Reset()
@@ -610,13 +609,13 @@ func derivesSignatures(origin string) bool {
 	return json.Unmarshal(data, &manifest) == nil && manifest.Exports["./signatures"] != nil
 }
 
-func runLocal(ctx context.Context, toolingDir, language string, args []string, stdout io.Writer, env []string, signed bool) error {
+func runLocal(ctx context.Context, toolingDir, language string, args []string, stdout io.Writer, signed bool) error {
 	l := typeLanguages[language]
 	run := func(program string) error {
 		limited, cancel := context.WithTimeout(ctx, serverTimeout)
 		defer cancel()
 		var stderr bytes.Buffer
-		dir, runArgs, runEnv, permFlag := filepath.Join(toolingDir, language), args, commandenv.Environ(env), "--permission"
+		dir, runArgs, runEnv, permFlag := filepath.Join(toolingDir, language), args, os.Environ(), "--permission"
 		var readRoots []string
 		if language == "typescript" {
 			var err error
@@ -745,7 +744,7 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 		if language == "typescript" {
 			extra = HookFiles(dir, language)
 		}
-		if err := commandenv.RunStreaming(ctx, dir, program, CheckArgs(CheckSpec{Language: language, Extra: extra, HasConfig: hasConfig, DevNull: os.DevNull}), append(commandenv.Environ(o.Env), "PYTHONDONTWRITEBYTECODE=1"), o.Stdout, o.Stderr); err != nil {
+		if err := commandenv.RunStreaming(ctx, dir, program, CheckArgs(CheckSpec{Language: language, Extra: extra, HasConfig: hasConfig, DevNull: os.DevNull}), append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1"), o.Stdout, o.Stderr); err != nil {
 			return fmt.Errorf("%s does not type-check against its typed contracts: %w", filepath.Base(dir), err)
 		}
 	}
@@ -901,7 +900,7 @@ func checkTypeScriptServerPackage(ctx context.Context, serverDir string, o Optio
 		return err
 	}
 	var stdout bytes.Buffer
-	if err := runLocal(ctx, dir, "typescript", []string{origin, entry, "--imports"}, &stdout, o.Env, false); err != nil {
+	if err := runLocal(ctx, dir, "typescript", []string{origin, entry, "--imports"}, &stdout, false); err != nil {
 		return err
 	}
 	var served Served
@@ -1011,7 +1010,7 @@ func endpointClient(alias string, location Endpoint, o Options) *http.Client {
 	transport := &endpointTransport{RoundTripper: cmp.Or(o.HTTPClient.Transport, http.DefaultTransport), origin: endpoint.Scheme + "://" + endpoint.Host, resource: string(location), signIn: o.SignIn}
 	if alias != "" {
 		transport.variable = strings.TrimSuffix(protocol.DependencyEnvName(alias), "_URL") + "_TOKEN"
-		transport.token = cmp.Or(commandenv.Value(o.Env, transport.variable), os.Getenv(transport.variable))
+		transport.token = os.Getenv(transport.variable)
 	}
 	client := *o.HTTPClient
 	client.Transport = transport
@@ -1092,7 +1091,7 @@ func resolveRegistry(ctx context.Context, ref Registry, o Options) (doc *Documen
 	identity := Identity{Name: d.Name, Version: d.Version}
 	if i := slices.IndexFunc(d.Packages, func(p mcpregistry.Package) bool { return p.RegistryType == "oci" }); i >= 0 {
 		id := d.Packages[i].Identifier
-		repo, err := ImageRepository(id, o.Env, o.HTTPClient)
+		repo, err := ImageRepository(id, o.HTTPClient)
 		var metadata *Document
 		if err == nil {
 			desc, rErr := repo.Resolve(ctx, id)
@@ -1118,7 +1117,7 @@ func resolveRegistry(ctx context.Context, ref Registry, o Options) (doc *Documen
 	return nil, errors.New("publishes neither an OCI package with a contract nor a streamable-http remote")
 }
 
-func ImageRepository(image string, env []string, client *http.Client) (*remote.Repository, error) {
+func ImageRepository(image string, client *http.Client) (*remote.Repository, error) {
 	named, err := ociimage.Parse(image)
 	if err != nil {
 		return nil, err
@@ -1127,7 +1126,7 @@ func ImageRepository(image string, env []string, client *http.Client) (*remote.R
 	if err != nil {
 		return nil, err
 	}
-	cred, err := DockerCredential(env)
+	cred, err := DockerCredential()
 	if err != nil {
 		return nil, err
 	}
@@ -1135,20 +1134,8 @@ func ImageRepository(image string, env []string, client *http.Client) (*remote.R
 	return repo, nil
 }
 
-func DockerCredential(env []string) (auth.CredentialFunc, error) {
-	env = commandenv.Environ(env)
-	configDir := commandenv.Value(env, "DOCKER_CONFIG")
-	if configDir == "" {
-		home := commandenv.Value(env, "HOME")
-		if home == "" {
-			var err error
-			if home, err = os.UserHomeDir(); err != nil {
-				return nil, err
-			}
-		}
-		configDir = filepath.Join(home, ".docker")
-	}
-	store, err := credentials.NewStore(filepath.Join(configDir, "config.json"), credentials.StoreOptions{})
+func DockerCredential() (auth.CredentialFunc, error) {
+	store, err := credentials.NewStoreFromDocker(credentials.StoreOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("read source registry credentials: %w", err)
 	}

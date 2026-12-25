@@ -483,7 +483,7 @@ func Install(ctx context.Context, dir string, options Options) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", dir, err)
 	}
-	return commandenv.RunEach(ctx, dir, filepath.Base(dir), steps.Install, commandenv.Environ(o.Env), o.Stderr)
+	return commandenv.RunEach(ctx, dir, filepath.Base(dir), steps.Install, os.Environ(), o.Stderr)
 }
 
 func AddPackageMember(data []byte, object, name, value string) ([]byte, error) {

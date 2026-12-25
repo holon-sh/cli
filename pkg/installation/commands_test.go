@@ -144,12 +144,11 @@ func TestLogin(t *testing.T) {
 }
 
 func TestMachineCredentials(t *testing.T) {
-	t.Parallel()
+	t.Setenv("HOLON_CLIENT_ID", "ci-deployer")
+	t.Setenv("HOLON_CLIENT_SECRET", "ci-secret")
+	t.Setenv("ACTIONS_ID_TOKEN_REQUEST_URL", "https://github.example/token?v=1")
 	cfg := func(t *testing.T, h http.Handler) commandConfig {
-		return commandConfig{Auth: ClientConfig{
-			Env:        []string{"HOLON_ORIGIN=" + testOrigin, "HOLON_CLIENT_ID=ci-deployer", "HOLON_CLIENT_SECRET=ci-secret"},
-			HTTPClient: muxClient(t, h), ConfigDir: t.TempDir(),
-		}}
+		return commandConfig{Auth: ClientConfig{Origin: testOrigin, HTTPClient: muxClient(t, h), ConfigDir: t.TempDir()}}
 	}
 	for _, tc := range []struct {
 		name    string
@@ -162,7 +161,6 @@ func TestMachineCredentials(t *testing.T) {
 		{"invalid token", 200, `{"access_token":"invalid token ci-secret","token_type":"Bearer"}`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				mux := http.NewServeMux()
 				mux.HandleFunc(protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
@@ -194,7 +192,6 @@ func TestMachineCredentials(t *testing.T) {
 					writeJSON(w, struct{}{})
 				}, protocol.ToolDeleteValue)
 				config := cfg(t, mux)
-				config.Auth.Env = append(config.Auth.Env, "ACTIONS_ID_TOKEN_REQUEST_URL=https://github.example/token?v=1")
 				var output strings.Builder
 				err := executeCommand(t.Context(), []string{"config", "delete", "chat", "REGION", "--env", "prod"}, &output, &output, config)
 				if (err != nil) != tc.wantErr || called == tc.wantErr || strings.Contains(fmt.Sprint(err)+output.String(), "ci-secret") || strings.Contains(output.String(), "machine-token") {
@@ -230,20 +227,21 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 	for _, tc := range []struct {
 		host, resource, saved, info, moved string
 		files                              map[string]string
-		args, env                          []string
+		args                               []string
+		env                                map[string]string
 	}{
 		{args: configDelete, host: "saved.example", info: `{"installation":{"origin":"https://other.example","uid":"installation"},"oauth":null}`},
 		{args: configDelete, host: "saved.example", moved: "https://moved.example/"},
 		{files: project, args: configDelete, host: "project.example"},
 		{files: project, args: []string{"deploy", "--file", "other.yaml"}, host: "other.example"},
-		{files: project, args: configDelete, env: []string{"HOLON_ORIGIN=https://env.example/"}, host: "env.example"},
-		{files: project, args: append(configDelete, "--origin", "flag.example"), env: []string{"HOLON_ORIGIN=env.example"}, host: "flag.example"},
+		{files: project, args: configDelete, env: map[string]string{"HOLON_ORIGIN": "https://env.example/"}, host: "env.example"},
+		{files: project, args: append(configDelete, "--origin", "flag.example"), env: map[string]string{"HOLON_ORIGIN": "env.example"}, host: "flag.example"},
 		{files: project, resource: session + "/mcp", host: "project.example"},
-		{files: project, args: configDelete, env: []string{"ACTIONS_ID_TOKEN_REQUEST_URL=https://github.example/token?v=1"}, host: "project.example"},
-		{files: project, args: configDelete, env: []string{"HOLON_CLIENT_ID=ci", "HOLON_CLIENT_SECRET=ci-secret"}},
-		{files: project, args: configDelete, env: []string{"HOLON_ID_TOKEN=e30.e30.c2ln"}},
-		{args: configDelete, env: []string{"HOLON_CLIENT_ID=ci-deployer"}},
-		{args: configDelete, env: []string{"HOLON_CLIENT_ID=", "HOLON_CLIENT_SECRET="}},
+		{files: project, args: configDelete, env: map[string]string{"ACTIONS_ID_TOKEN_REQUEST_URL": "https://github.example/token?v=1"}, host: "project.example"},
+		{files: project, args: configDelete, env: map[string]string{"HOLON_CLIENT_ID": "ci", "HOLON_CLIENT_SECRET": "ci-secret"}},
+		{files: project, args: configDelete, env: map[string]string{"HOLON_ID_TOKEN": "e30.e30.c2ln"}},
+		{args: configDelete, env: map[string]string{"HOLON_CLIENT_ID": "ci-deployer"}},
+		{args: configDelete, env: map[string]string{"HOLON_CLIENT_ID": "", "HOLON_CLIENT_SECRET": ""}},
 		{files: map[string]string{manifestFileName: "origin: http://project.example\n" + alphaManifest}, args: configDelete},
 		{args: append(configDelete, "--origin=")},
 		{args: []string{"login", "https://one.example", "--origin", "https://two.example"}},
@@ -269,9 +267,12 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				t.Chdir(t.TempDir())
 				testfiles.Write(t, ".", tc.files)
+				for name, value := range tc.env {
+					t.Setenv(name, value)
+				}
 				var contacted string
 				config := commandConfig{Auth: ClientConfig{
-					Env: tc.env, ConfigDir: t.TempDir(),
+					ConfigDir: t.TempDir(),
 					HTTPClient: httpClient(func(r *http.Request) (*http.Response, error) {
 						if r.URL.Path != protocol.APIPathInfo {
 							t.Errorf("unexpected request %s past installation info", r.URL.Path)
