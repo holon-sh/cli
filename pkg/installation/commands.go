@@ -35,7 +35,7 @@ const (
 	egressAllApps           = "*"
 )
 
-var remoteURL = regexp.MustCompile(`^(?:[^/?#]*://)?([^/?#]*)`)
+var remoteURL = regexp.MustCompile(`^(?:[^/?#]*://)?(?:[^/?#]*@)?([^/?#]*)`)
 
 func Commands() []*cobra.Command { return newCommands(commandConfig{watch: watchFiles}) }
 
@@ -739,12 +739,16 @@ func accessRule(rule protocol.AccessRule) string {
 	return text + " (callers: " + cmp.Or(strings.Join(rule.Callers, " "), "none") + ")"
 }
 
-// remoteHost cuts the host out of the URL's text, because the URL may have placeholders that no URL parser takes.
+// remoteHost cuts the host, without any user info, out of the URL's text, because the URL may have placeholders that no
+// URL parser takes.
 func remoteHost(remote protocol.Remote) string { return remoteURL.FindStringSubmatch(remote.URL)[1] }
 
 func egressSummary(app protocol.App) string {
 	if app.Remote != nil {
 		host := remoteHost(*app.Remote)
+		if host == "" || host[0] == ':' {
+			return ""
+		}
 		if _, port, _ := net.SplitHostPort(host); port != "" {
 			return host
 		}

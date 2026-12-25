@@ -567,7 +567,12 @@ func TestRemoteHost(t *testing.T) {
 		{"https://{ACCOUNT}.blob.example:8443/path?x=1#frag", "{ACCOUNT}.blob.example:8443", "{ACCOUNT}.blob.example:8443"},
 		{"https://{ACCOUNT}.example:{PORT}/mcp", "{ACCOUNT}.example:{PORT}", "{ACCOUNT}.example:{PORT}"},
 		{"{BASE_URL}/mcp?next=https://other.example", "{BASE_URL}", "{BASE_URL}:443"},
+		{"https://user:pass@{ACCOUNT}.example/mcp", "{ACCOUNT}.example", "{ACCOUNT}.example:443"},
+		{"https://[::1]/mcp", "[::1]", "[::1]:443"},
+		{"https://[::1]:8443/mcp", "[::1]:8443", "[::1]:8443"},
 		{"https://api.example:/mcp", "api.example:", "api.example:443"},
+		{"https://:/mcp", ":", ""},
+		{"", "", ""},
 	} {
 		remote := protocol.Remote{URL: tc.raw}
 		if got := remoteHost(remote); got != tc.host {
