@@ -47,8 +47,13 @@ const (
 	servedContract   = `{"serverInfo":{"name":"example.com/alpha","version":"1","description":"alpha"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"lookup","inputSchema":{"type":"object"}}]}]}}}`
 )
 
+// TestMain clears the credentials and selections that GitHub Actions, a Git hook or a developer's shell can set.
 func TestMain(m *testing.M) {
-	_ = os.Unsetenv("HOLON_ORIGIN")
+	for _, entry := range os.Environ() {
+		if name, _, _ := strings.Cut(entry, "="); strings.HasPrefix(name, "HOLON_") || strings.HasPrefix(name, "ACTIONS_") || strings.HasPrefix(name, "GIT_") {
+			_ = os.Unsetenv(name)
+		}
+	}
 	m.Run()
 }
 

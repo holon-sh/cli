@@ -43,6 +43,16 @@ var (
 	read       = testfiles.Read
 )
 
+// TestMain clears the colors and server tokens that CI or a developer's shell can set.
+func TestMain(m *testing.M) {
+	for _, entry := range os.Environ() {
+		if name, _, _ := strings.Cut(entry, "="); strings.HasSuffix(name, "_COLOR") || strings.HasSuffix(name, "_MCP_TOKEN") {
+			_ = os.Unsetenv(name)
+		}
+	}
+	m.Run()
+}
+
 func ok(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
