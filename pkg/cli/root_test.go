@@ -97,16 +97,16 @@ func TestProjectBesideAnImageOnlyManifest(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "orders")
 	testfiles.Write(t, dir, map[string]string{
 		"holon.yaml":  "apps:\n- {name: orders, image: \"ghcr.io/example/orders@sha256:" + strings.Repeat("a", 64) + "\"}\n",
-		"go.mod":      "module example.com/orders\nrequire github.com/holon-sh/sdk-go v0.0.1\n",
 		"server.py":   pythonServer,
 		"server.json": ordersDescriptor,
 	})
+	if output := run(t, false, "check", dir); !strings.Contains(output, "provider") {
+		t.Errorf("check printed %q, want the server's findings", output)
+	}
+	testfiles.Write(t, dir, map[string]string{"go.mod": "module example.com/orders\nrequire github.com/holon-sh/sdk-go v0.0.1\n"})
 	run(t, false, "types", "generate", dir)
 	if output := run(t, false, "types", "check", dir); output != "orders: run go vet ./... to type-check the Go code.\n" {
 		t.Errorf("types check printed %q", output)
-	}
-	if output := run(t, false, "check", dir); !strings.Contains(output, "provider") {
-		t.Errorf("check printed %q, want the server's findings", output)
 	}
 }
 
@@ -293,6 +293,27 @@ func TestBindings(t *testing.T) {
 	run(t, true, "check", standalone)
 	testfiles.Write(t, standalone, map[string]string{"server.py": legacyBinding})
 	run(t, true, "check", standalone)
+
+	image := t.TempDir()
+	testfiles.Write(t, image, map[string]string{
+		"server.json": strings.Replace(bindingDesc, `"DB"`, `"`+strings.Repeat("DB", 60)+`"`, 1),
+		"holon.yaml":  "apps:\n- name: db\n  descriptor: server.json\n  image: ghcr.io/example/db@sha256:" + strings.Repeat("a", 64) + "\n",
+	})
+	run(t, false, "check", image)
+	testfiles.Write(t, image, map[string]string{
+		"go.mod":      "module example.com/db\nrequire github.com/holon-sh/sdk-go v0.0.1\n",
+		"server.json": bindingDesc,
+	})
+	run(t, false, "check", image)
+	if err := os.Remove(filepath.Join(image, "holon.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	run(t, true, "check", image)
+	if err := os.Remove(filepath.Join(image, "server.json")); err != nil {
+		t.Fatal(err)
+	}
+	testfiles.Write(t, image, map[string]string{"server/server.json": bindingDesc})
+	run(t, true, "check", image)
 
 	if venv, err := filepath.Abs("../../tooling/python/.venv"); err == nil {
 		if _, err := os.Stat(filepath.Join(venv, "bin", "python")); err == nil {
