@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	gobuild "go/build"
 	"io"
 	"io/fs"
 	"maps"
@@ -872,7 +873,7 @@ func (b *buildSession) start(ctx context.Context, apps []*manifestApp, dependenc
 	for _, app := range apps {
 		src := b.sources[app.Name]
 		var err error
-		if src.recipe, err = recipe.Read(os.DirFS(src.root)); err != nil {
+		if src.recipe, err = recipe.Read(os.DirFS(src.root), src.entry); err != nil {
 			return fmt.Errorf("%s: %w; ship it as an image: app", app.Name, err)
 		}
 		request.Apps = append(request.Apps, protocol.App{
@@ -915,6 +916,13 @@ func (b *buildSession) extract(ctx context.Context, language, toolingDir, client
 	}
 	defer func() { _ = os.RemoveAll(directory) }()
 	holon := filepath.Join(directory, "holon")
+	if language == "go" {
+		served, err := b.serve(ctx, src, holon, clientsDir)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(stdout).Encode(served)
+	}
 	if err := os.CopyFS(filepath.Join(holon, ".holon", "tooling"), os.DirFS(filepath.Join(toolingDir, language))); err != nil {
 		return err
 	}
@@ -945,23 +953,62 @@ func (b *buildSession) extract(ctx context.Context, language, toolingDir, client
 	return err
 }
 
-func (b *buildSession) build(ctx context.Context, app string, roots []string, plan runtimecontract.Plan, build runtimecontract.Build) (runtimecontract.BuildReply, error) {
-	if err := errors.Join(writeHolonFile(roots[0], runtimecontract.PlanFile, plan), writeHolonFile(roots[0], runtimecontract.BuildFile, build)); err != nil {
-		return runtimecontract.BuildReply{}, err
+// serve reads the contract that a compiled app answers when it runs in the build session, before its page is built.
+func (b *buildSession) serve(ctx context.Context, src *sourceBuild, holon, clientsDir string) (*typegen.Served, error) {
+	if err := errors.Join(writeHolonFile(holon, runtimecontract.PlanFile, runtimecontract.Plan{
+		Install: runtimecontract.Install{Commands: src.recipe.Install}, Prepare: src.recipe.Compile, Start: src.recipe.Start,
+	}), stubEmbeds(src.root, holon)); err != nil {
+		return nil, err
 	}
+	if err := b.post(ctx, src.app.Name, "source", new(protocol.ReloadAppResult), holon, clientsDir, src.root); err != nil {
+		return nil, err
+	}
+	return b.options.manager.appContract(ctx, b.session.Name, src.app.Name)
+}
+
+// stubEmbeds writes to stubs a file for each go:embed pattern under root that matches none, so that a server compiles
+// before the page it embeds is built.
+func stubEmbeds(root, stubs string) error {
+	return filepath.WalkDir(root, func(dir string, entry fs.DirEntry, err error) error {
+		if err != nil || !entry.IsDir() {
+			return err
+		}
+		pkg, _ := gobuild.ImportDir(dir, 0)
+		for _, pattern := range pkg.EmbedPatterns {
+			pattern = filepath.FromSlash(strings.TrimPrefix(pattern, "all:"))
+			if found, _ := filepath.Glob(filepath.Join(dir, pattern)); len(found) > 0 {
+				continue
+			}
+			relative, _ := filepath.Rel(root, dir)
+			stub := filepath.Join(stubs, relative, strings.ReplaceAll(pattern, "*", "stub"))
+			if err := errors.Join(os.MkdirAll(filepath.Dir(stub), 0o755), os.WriteFile(stub, nil, 0o644)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (b *buildSession) build(ctx context.Context, app string, roots []string, plan runtimecontract.Plan, build runtimecontract.Build) (reply runtimecontract.BuildReply, err error) {
+	if err = errors.Join(writeHolonFile(roots[0], runtimecontract.PlanFile, plan), writeHolonFile(roots[0], runtimecontract.BuildFile, build)); err == nil {
+		err = b.post(ctx, app, "build", &reply, roots...)
+	}
+	return reply, err
+}
+
+func (b *buildSession) post(ctx context.Context, app, route string, reply any, roots ...string) error {
 	_, file, err := packOverlay(ctx, roots...)
 	if err != nil {
-		return runtimecontract.BuildReply{}, err
+		return err
 	}
 	defer func() { _ = os.Remove(file) }()
-	var reply runtimecontract.BuildReply
-	if err = b.options.manager.postOverlay(ctx, b.session.Name, app, "build", file, &reply); err == nil {
-		return reply, nil
-	}
+	err = b.options.manager.postOverlay(ctx, b.session.Name, app, route, file, reply)
 	if failure, ok := errors.AsType[*httpError](err); ok && failure.Message != "" {
-		return reply, fmt.Errorf("build %s: %s\n%s", app, failure.Message, strings.TrimSpace(failure.Output))
+		return fmt.Errorf("build %s: %s\n%s", app, failure.Message, strings.TrimSpace(failure.Output))
+	} else if err != nil {
+		return fmt.Errorf("build %s: %w", app, err)
 	}
-	return reply, fmt.Errorf("build %s: %w", app, err)
+	return nil
 }
 
 func (b *buildSession) buildSource(ctx context.Context, src *sourceBuild, prepared *typegen.Prepared, meta *typegen.Metadata, upload *imageUpload) (string, error) {
@@ -1006,7 +1053,7 @@ func (b *buildSession) buildSource(ctx context.Context, src *sourceBuild, prepar
 				ocispec.AnnotationURL: d.WebsiteURL, ocispec.AnnotationSource: d.Repository.URL,
 			}
 		}
-		manifest, err := assembleImage(ctx, repository, development, frozen, src.recipe.Start(src.entry), labels)
+		manifest, err := assembleImage(ctx, repository, development, frozen, src.recipe.Start, labels)
 		if err != nil {
 			return ocispec.Descriptor{}, err
 		}

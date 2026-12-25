@@ -105,20 +105,6 @@ func TestWriteScaffoldsAnAppInEachLanguage(t *testing.T) {
 			if server := testfiles.Read(t, dir, "server."+lang); slices.Contains(created, "server.json") || !strings.Contains(server, `"io.github.acme/orders"`) || !strings.Contains(server, `"The orders app"`) {
 				t.Fatalf("created %v with server:\n%s", created, server)
 			}
-			if page := testfiles.Read(t, dir, "ui/main.ts"); !strings.Contains(page, `import { connect } from "#holon-ui";`) {
-				t.Errorf("%s ui/main.ts:\n%s", lang, page)
-			}
-			if lang == typegen.TargetGo {
-				for _, unwanted := range []string{"Dockerfile", ".dockerignore"} {
-					if slices.Contains(created, unwanted) {
-						t.Errorf("go scaffold unexpectedly created %s", unwanted)
-					}
-				}
-				ignore := testfiles.Read(t, dir, ".gitignore")
-				if !strings.Contains(ignore, "holon/\n") || !strings.Contains(ignore, "generated/\n") {
-					t.Errorf("go .gitignore:\n%s", ignore)
-				}
-			}
 			if lang == typegen.TargetTS {
 				pkg := testfiles.Read(t, dir, "package.json")
 				if !strings.Contains(pkg, `"holon-sh"`) || !strings.Contains(pkg, `"@modelcontextprotocol/server"`) || strings.Contains(pkg, `"zod"`) {

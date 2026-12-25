@@ -282,10 +282,10 @@ func HookFiles(dir, language string) []string {
 }
 
 func CheckArgs(spec CheckSpec) []string {
-	switch spec.Language {
-	case "go":
+	if spec.Language == "go" {
 		return []string{"vet", "./..."}
-	case "python":
+	}
+	if spec.Language == "python" {
 		args := []string{"-P", "-m", "mypy", "--no-incremental", "--cache-dir", spec.DevNull, "--check-untyped-defs", "--explicit-package-bases", "--exclude", `/(\.venv|venv|node_modules)/`}
 		if spec.Entry == "" && len(spec.Extra) == 0 {
 			return append(args, ".")
@@ -294,17 +294,16 @@ func CheckArgs(spec CheckSpec) []string {
 			args = append(args, spec.Entry)
 		}
 		return append(args, spec.Extra...)
-	default:
-		if spec.HasConfig && len(spec.Extra) > 0 {
-			return slices.Concat([]string{"-e", tscScript, "--", "hooks"}, spec.Extra)
-		}
-		args := []string{"-e", tscScript, "--", "tsc", "--noEmit"}
-		if !spec.HasConfig {
-			args = append(args, "--strict", "--skipLibCheck", "--allowJs", "--target", "ES2023", "--module", "NodeNext", "--moduleResolution", "NodeNext", "--allowImportingTsExtensions", spec.Entry)
-			args = append(args, spec.Extra...)
-		}
-		return args
 	}
+	if spec.HasConfig && len(spec.Extra) > 0 {
+		return slices.Concat([]string{"-e", tscScript, "--", "hooks"}, spec.Extra)
+	}
+	args := []string{"-e", tscScript, "--", "tsc", "--noEmit"}
+	if !spec.HasConfig {
+		args = append(args, "--strict", "--skipLibCheck", "--allowJs", "--target", "ES2023", "--module", "NodeNext", "--moduleResolution", "NodeNext", "--allowImportingTsExtensions", spec.Entry)
+		args = append(args, spec.Extra...)
+	}
+	return args
 }
 
 func (l typeLanguage) localProgram(ctx context.Context) (string, error) {
@@ -347,6 +346,7 @@ type preparedSource struct {
 	origin, entry string
 	metadata      *Metadata
 	server        *mcpregistry.Descriptor
+	declared      json.RawMessage
 	clientRoot    string
 	clients       map[string][]byte
 }
@@ -364,7 +364,7 @@ func (s *preparedSource) extract(result *Served) error {
 		if err != nil {
 			return fmt.Errorf("%s: %w; declare the server's name, version and description in its MCP constructor, or add a server.json", s.origin, err)
 		}
-		s.metadata.Identity, s.server = Identity{Name: descriptor.Name, Version: descriptor.Version}, descriptor
+		s.metadata.Identity, s.server, s.declared = Identity{Name: descriptor.Name, Version: descriptor.Version}, descriptor, result.ServerInfo
 	}
 	return nil
 }
@@ -462,7 +462,7 @@ func extractSources(ctx context.Context, toolingDir func() (string, error), sour
 }
 
 func runServer(ctx context.Context, toolingDir func() (string, error), s *preparedSource, o Options) (*Served, error) {
-	if s.language() == "go" {
+	if s.language() == "go" && o.Run == nil {
 		return runGo(ctx, s, o.Env)
 	}
 	dir, err := toolingDir()
@@ -470,10 +470,13 @@ func runServer(ctx context.Context, toolingDir func() (string, error), s *prepar
 		return nil, err
 	}
 	language, target, name, text := s.language(), TargetPy, pythonModule, pythonEmpty
-	if language == "typescript" {
+	switch language {
+	case "typescript":
 		target = TargetTS
 		files, _ := typeScriptSlot(target, Identity{"holon-contract", unversioned}, "", "", nil)
 		name, text = typeScriptModule, string(files[typeScriptModule])
+	case "go":
+		target = TargetGo
 	}
 	args := append([]string{s.origin, s.entry, encoded(clientExtensions), encoded(map[string]string{path.Join(slots[target].directory, name): text})}, runtimecontract.CatalogMethods...)
 	var stdout bytes.Buffer
