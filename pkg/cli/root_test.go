@@ -228,7 +228,7 @@ func ordersServer(t *testing.T) *httptest.Server {
 		if err := json.Unmarshal(request.Params.Arguments, &arguments); err != nil {
 			return nil, err
 		}
-		return &mcp.CallToolResult{StructuredContent: arguments, IsError: arguments["id"] == "0", Content: []mcp.Content{&mcp.TextContent{Text: "unused"}}}, nil
+		return &mcp.CallToolResult{StructuredContent: request.Params.Arguments, IsError: arguments["id"] == "0", Content: []mcp.Content{&mcp.TextContent{Text: "unused"}}}, nil
 	})
 	server.AddPrompt(&mcp.Prompt{Name: "summarize", Arguments: []*mcp.PromptArgument{{Name: "id", Required: true}, {Name: "tone"}}}, func(context.Context, *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
 		return &mcp.GetPromptResult{}, nil
@@ -259,10 +259,10 @@ func TestListAndCall(t *testing.T) {
 	dir := t.TempDir()
 	testfiles.Write(t, dir, map[string]string{"server.json": `{"name":"example.com/shop","version":"0.1.0","description":"Shop","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"orders":{"url":"` + live.URL + `"}}}}}}`})
 	t.Chdir(dir)
-	if got := run(t, false, "call", "orders", "read", "id=A-1", "count=2"); got != "{\n  \"count\": 2,\n  \"id\": \"A-1\"\n}\n" {
+	if got := run(t, false, "call", "orders", "read", "id=A-1", "count=9007199254740993"); got != "{\n  \"count\": 9007199254740993,\n  \"id\": \"A-1\"\n}\n" {
 		t.Errorf("call printed %s", got)
 	}
-	if got := run(t, false, "call", live.URL, "read", `--args={"id":"9","count":1}`, "count=3"); got != "{\n  \"count\": 3,\n  \"id\": \"9\"\n}\n" {
+	if got := run(t, false, "call", live.URL, "read", `--args={"id":"9","count":9007199254740993}`, "id=12e4567"); got != "{\n  \"count\": 9007199254740993,\n  \"id\": \"12e4567\"\n}\n" {
 		t.Errorf("--args with an overriding pair sent %s", got)
 	}
 	run(t, true, "call", live.URL, "write")

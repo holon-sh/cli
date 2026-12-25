@@ -435,7 +435,7 @@ func newCheck(short, long, example string, requireRuntime bool, checks ...func(*
 	return cmd
 }
 
-func NewCommand(version string, signIn typegen.SignIn, resolveApp func(string) typegen.AppContract) *cobra.Command {
+func NewCommand(version string, signIn typegen.SignIn, resolveApp func(string) (typegen.AppContract, func())) *cobra.Command {
 	root := &cobra.Command{Use: "holon", Short: "MCP developer client", Version: version, SilenceUsage: true, SilenceErrors: true}
 	root.CompletionOptions.DisableDefaultCmd = true
 	root.SetVersionTemplate("holon {{.Version}}\n")
@@ -447,7 +447,7 @@ func NewCommand(version string, signIn typegen.SignIn, resolveApp func(string) t
 	return root
 }
 
-func newTypes(resolveApp func(string) typegen.AppContract) *cobra.Command {
+func newTypes(resolveApp func(string) (typegen.AppContract, func())) *cobra.Command {
 	types := &cobra.Command{Use: "types", Short: "Generate and check typed MCP clients and print MCP contracts", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() }}
 	var verbose bool
 	var contract, output string
@@ -491,7 +491,9 @@ func newTypes(resolveApp func(string) typegen.AppContract) *cobra.Command {
 			}
 			var appContract typegen.AppContract
 			if resolveApp != nil {
-				appContract = resolveApp(manifestFile)
+				var closeClient func()
+				appContract, closeClient = resolveApp(manifestFile)
+				defer closeClient()
 			}
 			return typegen.Generate(cmd.Context(), consumers, typegen.Options{Stdout: progress, Stderr: cmd.ErrOrStderr(), AppContract: appContract})
 		},

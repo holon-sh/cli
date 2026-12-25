@@ -124,7 +124,7 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 	options := config.buildOptions(manager, protocol.DevHost)
 	var session, stored protocol.SessionResponse
 	if devOpts.ttl == nil {
-		if name, err := readPrivateFile(manager.sessionRecordPath(config.manifest, apps)); err == nil &&
+		if name, err := clientutil.ReadRegularFile(manager.sessionRecordPath(config.manifest, apps), "", maxStateBytes); err == nil &&
 			manager.Call(ctx, protocol.DevHost, protocol.ToolRenewSession, protocol.SessionRequest{Session: string(name)}, &session) == nil {
 			stored = session
 		} else {
@@ -141,7 +141,7 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 	}
 	dev := &devLoop{
 		buildOptions: options, auth: config.Auth, apps: config.apps, watch: config.watch, manifest: resolved, started: time.Now(),
-		session: session, sent: map[string]string{}, hooked: map[string]string{},
+		session: session, attached: devOpts.ttl == nil, bases: map[string]baseOverlay{}, sent: map[string]heldSource{}, hooked: map[string]string{},
 		prepared: map[string]*typegen.Prepared{}, served: map[string]bool{},
 	}
 	if dev.unlock, err = lockSources(resolved); err != nil {
@@ -150,7 +150,7 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 	defer func() { dev.unlock() }()
 	for _, app := range dev.session.Apps {
 		if app.Source {
-			dev.sent[app.Name] = ""
+			dev.sent[app.Name] = heldSource{}
 		}
 	}
 	printStarting := func(name string) error {
@@ -485,7 +485,7 @@ func (m *Client) StreamLogs(ctx context.Context, input protocol.SessionLogsReque
 		} else if !errors.Is(err, errRefreshFailed) {
 			return err
 		}
-		if status := HTTPStatus(err); status != 0 && status < http.StatusInternalServerError || errors.Is(err, errMalformedResponse) || errors.Is(err, errResponseTooLarge) {
+		if status := HTTPStatus(err); status != 0 && status < http.StatusInternalServerError || errors.Is(err, errMalformedResponse) || errors.Is(err, clientutil.ErrContentTooLarge) {
 			return err
 		}
 		delay = min(2*delay, 30*time.Second)

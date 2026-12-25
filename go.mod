@@ -5,14 +5,14 @@ go 1.27.0
 require (
 	github.com/charmbracelet/x/ansi v0.11.9
 	github.com/distribution/reference v0.6.0
-	github.com/dlclark/regexp2 v1.11.0
+	github.com/dlclark/regexp2 v1.12.0
 	github.com/fsnotify/fsnotify v1.10.1
 	github.com/go-git/go-git/v5 v5.19.3
 	github.com/gofrs/flock v0.13.1
 	github.com/google/jsonschema-go v0.4.3
-	github.com/holon-sh/mcp-bridge v0.0.16
-	github.com/holon-sh/om v0.0.14
-	github.com/holon-sh/protocol v0.0.1-dev.26.0.20261225075210-2ad29b9046d5
+	github.com/holon-sh/mcp-bridge v0.0.20
+	github.com/holon-sh/om v0.0.31
+	github.com/holon-sh/protocol v0.0.1-dev.26.0.20261225101049-603867cbc355
 	github.com/holon-sh/sdk-go v0.0.1-dev.18
 	github.com/klauspost/compress v1.19.2
 	github.com/moby/patternmatcher v0.6.1
@@ -31,6 +31,7 @@ require (
 )
 
 require (
+	github.com/agnivade/levenshtein v1.2.2 // indirect
 	github.com/clipperhouse/displaywidth v0.11.0 // indirect
 	github.com/clipperhouse/uax29/v2 v2.7.0 // indirect
 	github.com/getkin/kin-openapi v0.153.0 // indirect
@@ -44,6 +45,7 @@ require (
 	github.com/segmentio/asm v1.1.3 // indirect
 	github.com/segmentio/encoding v0.5.4 // indirect
 	github.com/spf13/pflag v1.0.10 // indirect
+	github.com/vektah/gqlparser/v2 v2.5.64 // indirect
 	github.com/yosida95/uritemplate/v3 v3.0.2 // indirect
 	golang.org/x/net v0.59.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect

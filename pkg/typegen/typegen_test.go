@@ -20,6 +20,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/ociimage"
@@ -135,10 +136,6 @@ func fakeRun(results map[string]any) func(context.Context, string, string, strin
 	}
 }
 
-type registryResponse func(*http.Request) (*http.Response, error)
-
-func (r registryResponse) RoundTrip(req *http.Request) (*http.Response, error) { return r(req) }
-
 func imageTransport(t *testing.T, metadata *Metadata, auth, corrupt bool) http.RoundTripper {
 	t.Helper()
 	type doc struct {
@@ -158,7 +155,7 @@ func imageTransport(t *testing.T, metadata *Metadata, auth, corrupt bool) http.R
 	}
 	index.SchemaVersion = 2
 	docs["1.0.0"] = docs[add(ocispec.MediaTypeImageIndex, index).Digest.String()]
-	return registryResponse(func(r *http.Request) (*http.Response, error) {
+	return clientutil.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		rec, cl := httptest.NewRecorder(), int64(-1)
 		if auth {
 			if user, password, ok := r.BasicAuth(); !ok || user != "user" || password != "secret" {
@@ -746,6 +743,7 @@ func TestResolveDocumentReadsCommittedContracts(t *testing.T) {
 	}{
 		{name: "a server whose package is missing", source: "server.ts", files: map[string]string{"server.ts": uninstalled, "server.json": descriptor}, want: "better-sqlite3 is not installed"},
 		{name: "its committed contract", source: "server.ts", files: map[string]string{"server.ts": uninstalled, "server.json": descriptor, ContractFile: contract}, want: "lookup"},
+		{name: "its committed contract beside a holon-sh without signatures", source: "server.ts", files: map[string]string{"server.ts": uninstalled, "server.json": descriptor, ContractFile: contract, "node_modules/holon-sh/package.json": `{"name":"holon-sh","exports":{}}`}, want: "lookup"},
 		{name: "a contract of another version", source: "server.ts", files: map[string]string{"server.ts": uninstalled, "server.json": descriptor, ContractFile: strings.Replace(contract, "1.0.0", "2.0.0", 1)}, want: "describes example.com/orders"},
 		{name: "a Go server without go installed", source: "server.go", files: map[string]string{"server.go": "package main\n", "server.json": descriptor, ContractFile: contract}, noGo: true, want: "lookup"},
 		{name: "a contract beside two servers", source: ".", files: map[string]string{"server.py": pythonProvider, "server.ts": "export default {};\n", ContractFile: contract}, want: "exactly one server entry"},
@@ -792,16 +790,17 @@ func TestServerAnswersMakeTheContract(t *testing.T) {
 	options := run(listing(lookupTool))
 	committedContract(t, orders, ordersMetadata())
 	must(Prepare(t.Context(), []Consumer{c}, options))(t)
-	for _, tools := range [][]Tool{{}, {lookupTool, statusTool}} {
-		stale := ordersMetadata()
-		stale.Schema.Tools = tools
-		committedContract(t, orders, stale)
+	other, fewer, more := ordersMetadata(), ordersMetadata(), ordersMetadata()
+	other.Identity.Version, fewer.Schema.Tools, more.Schema.Tools = "2.0.0", []Tool{}, []Tool{lookupTool, statusTool}
+	for _, stale := range []string{"{", string(mustJSON(t, other)), string(mustJSON(t, fewer)), string(mustJSON(t, more))} {
+		put(t, orders, ContractFile, stale)
 		if _, err := Prepare(t.Context(), []Consumer{c}, options); err == nil {
-			t.Fatal("accepted a stale committed contract")
+			t.Errorf("Prepare accepted the committed contract %s", stale)
 		}
-	}
-	if doc, err := resolve(Path{Dir: orders}, options); err != nil || len(doc.Schema.Tools) != 1 {
-		t.Fatalf("contract printed over a stale one = %+v, %v", doc, err)
+		doc, err := resolve(Path{Dir: orders}, options)
+		if err != nil || doc.Identity != ordersMetadata().Identity || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "lookup" {
+			t.Errorf("printed contract = %+v, %v, beside the committed contract %s", doc, err, stale)
+		}
 	}
 
 	served := t.TempDir()
@@ -997,7 +996,7 @@ func TestRegistrySourceResolution(t *testing.T) {
 	original := append([]byte(" "), mustJSON(t, ordersMetadata())...)
 	defaultImg := imageTransport(t, ordersMetadata(), false, false)
 	var img http.RoundTripper
-	client := &http.Client{Transport: registryResponse(func(r *http.Request) (*http.Response, error) {
+	client := &http.Client{Transport: clientutil.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		switch r.URL.Host {
 		case "images.example":
 			return img.RoundTrip(r)
