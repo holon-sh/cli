@@ -27,10 +27,9 @@ func TestFetch(t *testing.T) {
 		{"redirect off a valid registry", record, 302, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			var server *httptest.Server
-			server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if test.status == 302 && r.URL.Path != "/ok" {
-					w.Header().Set("Location", strings.Replace(server.URL, "http://", "http://user:pass@", 1)+"/ok")
+					w.Header().Set("Location", "https://user:pass@registry.example/ok")
 					w.WriteHeader(302)
 					return
 				}
@@ -39,8 +38,7 @@ func TestFetch(t *testing.T) {
 				}
 				_, _ = w.Write([]byte(test.body))
 			}))
-			defer server.Close()
-			descriptor, err := Fetch(t.Context(), nil, protocol.RegistryRef{Name: "com.example/analytics", Version: "1.0.0", Registry: server.URL})
+			descriptor, err := Fetch(t.Context(), server.Client(), protocol.RegistryRef{Name: "com.example/analytics", Version: "1.0.0", Registry: "https://registry.example"})
 			if (err == nil) != test.valid || test.valid && descriptor.Requires["search"].Name != "com.example/search" {
 				t.Fatalf("Fetch = %+v, %v; valid=%t", descriptor, err, test.valid)
 			}

@@ -687,7 +687,9 @@ func (config ClientConfig) AppContracts(manifestFile string) typegen.AppContract
 		once.Do(func() {
 			cfg := config
 			cfg.file, cfg.noManifest = manifestFile, manifestFile == ""
-			manager, initErr = NewClient(ctx, cfg)
+			if manager, initErr = NewClient(ctx, cfg); initErr == nil {
+				context.AfterFunc(ctx, manager.Close)
+			}
 		})
 		if initErr != nil {
 			return nil, fmt.Errorf("%w; make %s a path app in holon.yaml, name its source with -s, or give it a published version or url in server.json", initErr, app)

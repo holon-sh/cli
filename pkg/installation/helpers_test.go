@@ -8,8 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
-	"net"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,7 +18,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -49,8 +47,13 @@ const (
 	servedContract   = `{"serverInfo":{"name":"example.com/alpha","version":"1","description":"alpha"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"lookup","inputSchema":{"type":"object"}}]}]}}}`
 )
 
+// TestMain clears the credentials and selections that GitHub Actions, a Git hook or a developer's shell can set.
 func TestMain(m *testing.M) {
-	_ = os.Unsetenv("HOLON_ORIGIN")
+	for _, entry := range os.Environ() {
+		if name, _, _ := strings.Cut(entry, "="); strings.HasPrefix(name, "HOLON_") || strings.HasPrefix(name, "ACTIONS_") || strings.HasPrefix(name, "GIT_") {
+			_ = os.Unsetenv(name)
+		}
+	}
 	m.Run()
 }
 
@@ -74,28 +77,8 @@ func httpClient(rt func(*http.Request) (*http.Response, error)) *http.Client {
 	return &http.Client{Transport: roundTripFunc(rt)}
 }
 
-type oneConnListener struct{ conn net.Conn }
-
-func (l *oneConnListener) Accept() (net.Conn, error) {
-	c := l.conn
-	if c == nil {
-		return nil, net.ErrClosed
-	}
-	l.conn = nil
-	return c, nil
-}
-func (*oneConnListener) Close() error   { return nil }
-func (*oneConnListener) Addr() net.Addr { return &net.TCPAddr{} }
-
-func muxClient(h http.Handler) *http.Client {
-	dial := func(context.Context, string, string) (net.Conn, error) {
-		c1, c2 := net.Pipe()
-		go func() {
-			_ = (&http.Server{Handler: h, ErrorLog: log.New(io.Discard, "", 0)}).Serve(&oneConnListener{c2})
-		}()
-		return c1, nil
-	}
-	return &http.Client{Transport: &http.Transport{DialContext: dial, DialTLSContext: dial, DisableKeepAlives: true}}
+func muxClient(t *testing.T, h http.Handler) *http.Client {
+	return httptest.NewTestServer(t, h).Client()
 }
 
 func assertOrigin(t *testing.T, r *http.Request, want string) {
@@ -366,9 +349,9 @@ func (f *fakeFiles) save(t *testing.T, root string, files map[string]string, rem
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for p, op := range changes {
+	for _, p := range slices.Sorted(maps.Keys(changes)) {
 		if f.watcher.watches(filepath.Dir(p)) {
-			f.watcher.changes <- fsnotify.Event{Name: p, Op: op}
+			f.watcher.changes <- fsnotify.Event{Name: p, Op: changes[p]}
 		}
 	}
 }
@@ -426,24 +409,13 @@ func newRunHarness(t *testing.T) *runHarness {
 	return h
 }
 
-func (h *runHarness) start(t *testing.T)       { t.Helper(); h.init(t, false) }
-func (h *runHarness) startSynced(t *testing.T) { t.Helper(); h.init(t, true) }
-
-func (h *runHarness) init(t *testing.T, synced bool) {
+// start logs in to the installation. It runs, like every test of a command, in a synctest bubble.
+func (h *runHarness) start(t *testing.T) {
 	t.Helper()
-	auth := ClientConfig{
-		Env: []string{"DOCKER_HOST=unix:///tmp/holon-test.sock"}, ConfigDir: t.TempDir(), HTTPClient: muxClient(h.mux),
-	}
-	login := func(t *testing.T) {
-		ok(t, executeCommand(t.Context(), []string{"login", h.origin()}, nil, nil, commandConfig{Auth: auth}))
-		time.Sleep(defaultHTTPTimeout)
-	}
-	if synced {
-		login(t)
-	} else {
-		synctest.Test(t, login)
-	}
-	h.run = commandConfig{RegistryHTTPClient: muxClient(h.registry), Auth: auth, watch: h.files.watch}
+	auth := ClientConfig{Env: []string{"DOCKER_CONFIG=" + t.TempDir()}, ConfigDir: t.TempDir(), HTTPClient: muxClient(t, h.mux)}
+	ok(t, executeCommand(t.Context(), []string{"login", h.origin()}, nil, nil, commandConfig{Auth: auth}))
+	time.Sleep(defaultHTTPTimeout)
+	h.run = commandConfig{RegistryHTTPClient: muxClient(t, h.registry), Auth: auth, watch: h.files.watch}
 }
 
 func startDev(t *testing.T, config commandConfig, args ...string) (stdout, stderr *observedOutput, stop func() error) {

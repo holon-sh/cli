@@ -222,7 +222,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 		f.running[r.PathValue("app")] = body
 		writeJSON(w, protocol.ReloadAppResult{Output: installed})
 	})
-	h.startSynced(t)
+	h.start(t)
 	return f
 }
 
