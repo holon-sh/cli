@@ -10,6 +10,6 @@ export default app;
 
 /** Greet someone by name. */
 export const greet = app.fn.read(
-  ({ name }: { /** Who to greet. */ name: string }): { result: string } => ({ result: `Hello, ${name}!` }),
+  ({ name }: { /** Who to greet. */ name: string }): string => `Hello, ${name}!`,
   { page: true },
 );
