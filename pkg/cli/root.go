@@ -155,10 +155,7 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 			c, d, err = appConsumer(app.Name, paths[app.Name].Dir, paths, resolve, allowInstalled)
 			validateDesc = typegen.IsFile(filepath.Join(paths[app.Name].Dir, "server.json"))
 		} else if app.Descriptor != "" {
-			var raw []byte
-			if raw, err = clientutil.ReadRegularFile(app.Descriptor, "server descriptor", mcpregistry.MaxDescriptorBytes); err == nil {
-				d, err = mcpregistry.ParseLocalDescriptor(raw)
-			}
+			d, err = mcpregistry.ReadDescriptor(app.Descriptor)
 			validateDesc = true
 		}
 		if err == nil && d != nil && validateDesc {
@@ -282,11 +279,7 @@ func appIndex(apps []manifest.App, dir string) int {
 
 func projectApps(file, dir string) (apps []manifest.App, found bool, err error) {
 	if file != "" {
-		data, err := clientutil.ReadRegularFile(file, "manifest", 0)
-		if err != nil {
-			return nil, false, fmt.Errorf("read manifest %s: %w", file, err)
-		}
-		project, err := manifest.Parse(data, file)
+		project, err := manifest.Read(file)
 		if err != nil || len(project.Apps) > 0 {
 			return project.Apps, false, err
 		}
