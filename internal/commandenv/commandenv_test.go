@@ -92,6 +92,17 @@ func TestRunStreamingEndsTheGroupOnACancel(t *testing.T) {
 	}
 }
 
+func TestRunStreamingReportsACancelDuringTheWaitForOutput(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// What the command leaves running prints once the command is gone, and still holds stdout after that.
+	const script = `(while kill -0 $$; do :; done; echo exited; sleep 30) 2>/dev/null &`
+	exited := writerFunc(func(p []byte) (int, error) { cancel(); return len(p), nil })
+	if err := RunStreaming(ctx, "", "sh", []string{"-c", script}, nil, exited, io.Discard); !errors.Is(err, context.Canceled) {
+		t.Errorf("RunStreaming = %v, want %v", err, context.Canceled)
+	}
+}
+
 func TestRunStreamingReportsOutputThatCannotBeWritten(t *testing.T) {
 	full := errors.New("no space left")
 	disk := writerFunc(func([]byte) (int, error) { return 0, full })

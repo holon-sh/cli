@@ -36,7 +36,11 @@ func RunStreaming(ctx context.Context, dir, executable string, args []string, en
 	// A process that the command leaves running may hold its output open, and once the command itself has exited, ctx no
 	// longer ends the wait for that output.
 	cmd.WaitDelay = time.Second
-	if err := cmd.Run(); err != nil && !errors.Is(err, exec.ErrWaitDelay) {
+	err := cmd.Run()
+	if errors.Is(err, exec.ErrWaitDelay) {
+		err = ctx.Err()
+	}
+	if err != nil {
 		return cmp.Or(ctx.Err(), fmt.Errorf("%s: %w", executable, err))
 	}
 	return nil
