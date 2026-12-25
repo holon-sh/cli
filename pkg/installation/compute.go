@@ -28,8 +28,8 @@ type (
 		Session string `json:"session"`
 		// Effective is what a new instance of the app is given, and Peak the most memory the app itself used in
 		// development in the last week with the limit it ran under there. A limit of zero is none.
-		Effective *compute `json:"effective"`
-		Peak      *peak    `json:"peak"`
+		Effective compute  `json:"effective"`
+		Peak      peak     `json:"peak"`
 		Notices   []notice `json:"notices"`
 	}
 	compute struct {
@@ -52,7 +52,7 @@ type (
 // because an app that collects garbage uses more of a larger limit.
 func writePeaks(out io.Writer, answer sessionCompute, apps []protocol.App) {
 	for _, app := range answer.Apps {
-		if app.Peak == nil || app.Effective == nil || app.Effective.MemoryMiB == 0 || app.Peak.MemoryMiB <= app.Effective.MemoryMiB ||
+		if app.Effective.MemoryMiB == 0 || app.Peak.MemoryMiB <= app.Effective.MemoryMiB ||
 			!slices.ContainsFunc(apps, func(deployed protocol.App) bool { return deployed.Name == app.App }) {
 			continue
 		}

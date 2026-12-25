@@ -139,8 +139,8 @@ func TestRunDeployLifecycle(t *testing.T) {
 					session.Lifecycle = &protocol.LifecycleStatus{ID: failedOperation, Phase: protocol.PhaseFailed, Message: "prod: no such file"}
 				}
 				writeJSON(w, sessionAnswer{SessionResponse: session, Compute: sessionCompute{Apps: []appCompute{
-					{App: "prod", Effective: &compute{MemoryMiB: 1024}, Peak: &peak{MemoryMiB: 1638, LimitMiB: 2048}},
-					{App: "worker", Effective: &compute{MemoryMiB: 1024}, Peak: &peak{MemoryMiB: 1024, LimitMiB: 2048}},
+					{App: "prod", Effective: compute{MemoryMiB: 1024}, Peak: peak{MemoryMiB: 1638, LimitMiB: 2048}},
+					{App: "worker", Effective: compute{MemoryMiB: 1024}, Peak: peak{MemoryMiB: 1024, LimitMiB: 2048}},
 				}}})
 			case protocol.ToolUpdateSession:
 				var input protocol.UpdateSessionRequest
