@@ -164,6 +164,7 @@ func TestDescriptorBindingsAndProvider(t *testing.T) {
 		{"settings on a binding", "", `"bindings":["db"],"bindingSettings":{"db":{"connection_limit":5}}`, []string{"db"}, false, false},
 		{"settings on an app it does not bind", "", `"bindings":["db"],"bindingSettings":{"cache":{"connection_limit":5}}`, nil, false, true},
 		{"setting that is not a whole number", "", `"bindings":["db"],"bindingSettings":{"db":{"connection_limit":"5"}}`, nil, false, true},
+		{"null setting", "", `"bindings":["db"],"bindingSettings":{"db":{"connection_limit":null}}`, nil, false, true},
 		{"binding with wellKnown", "", `"binding":true,"wellKnown":["oauth-protected-resource"]`, nil, false, true},
 		{"remote-only binding", remote, `"binding":true`, nil, false, true},
 	} {

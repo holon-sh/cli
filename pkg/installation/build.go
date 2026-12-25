@@ -879,7 +879,7 @@ func (b *buildSession) start(ctx context.Context, apps []*manifestApp, dependenc
 		})
 	}
 	for _, app := range dependencies {
-		app.Requires, app.MayAct, app.Bindings = nil, nil, nil
+		app.Requires, app.MayAct, app.Bindings, app.BindingSettings = nil, nil, nil, nil
 		request.Apps = append(request.Apps, app)
 	}
 	created := b.options.output.measure("build session", "create")

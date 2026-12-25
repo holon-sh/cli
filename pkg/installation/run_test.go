@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1256,4 +1257,22 @@ func TestOptionalManifestDeployAndDev(t *testing.T) {
 			t.Fatalf("manifest sessionRecordPath mismatch: real=%s link=%s", a, b)
 		}
 	})
+}
+
+func TestBuildSessionStartsDependenciesWithoutBindings(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t)
+	builds := serveBuilds(t, h)
+	h.start(t)
+	out, _ := newProgressOutput(io.Discard, io.Discard, false)
+	session := &buildSession{options: buildOptions{manager: must(NewClient(t.Context(), h.run.Auth))(t), output: out}}
+	orders := protocol.App{Name: "orders", BuildRuntime: protocol.BuildRuntime{
+		Bindings: []string{"db"}, BindingSettings: map[string]protocol.BindingSettings{"db": {"connection_limit": 40}},
+	}}
+	ok(t, session.start(t.Context(), nil, []protocol.App{orders}))
+	builds.mu.Lock()
+	defer builds.mu.Unlock()
+	if problems := protocol.Dependencies(builds.running); len(builds.running) != 1 || len(problems) != 0 {
+		t.Fatalf("build session apps = %+v, problems %v", builds.running, problems)
+	}
 }
