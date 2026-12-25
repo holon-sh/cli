@@ -28,9 +28,6 @@ function fakeHolon(dir, args) {
   fs.writeFileSync(file("sessions.json"), JSON.stringify(sessions));
 }
 writeFileSync(join(dir, "npx"), `#!/usr/bin/env node\n(${fakeHolon})(${JSON.stringify(dir)}, process.argv.slice(2));\n`, { mode: 0o755 });
-const released = "655ba7fbdefe58da7f6a6497dd01c2fba83ed3f3", unreleased = "e309dce766b8025c3f16352014a2575fa26d86b8";
-write("tags", `${unreleased}\trefs/tags/pkg/oauthscope/v0.0.1\n${"0".repeat(40)}\trefs/tags/v0.0.1-dev.104\n${released}\trefs/tags/v0.0.1-dev.138\n`);
-writeFileSync(join(dir, "git"), `#!/bin/sh\ncat ${dir}/tags\n`, { mode: 0o755 });
 Object.assign(process.env, {
   PATH: `${dir}:${process.env.PATH}`, GITHUB_EVENT_PATH: join(dir, "event.json"), GITHUB_REPOSITORY: "acme/website",
   GITHUB_STEP_SUMMARY: join(dir, "summary"), ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.test/request?api-version=2.0",
@@ -112,12 +109,6 @@ test("a ready preview reports only the apps this run built, and passes apps and 
   write("progress", [["directory building\ndirectory ready in 10.2 s\n", 0]]);
   assert.deepEqual(await act({ apps: " directory  docs ", ref: "v0.0.1-dev.104" }), [dev.replace("latest dev", "0.0.1-dev.104 dev directory docs")]);
   assert.deepEqual(cloud.reports.at(-1).apps, [{ name: "directory", state: "ready", seconds: 10, path: "/directory/" }]);
-});
-
-test("a commit runs the release made from it, and a commit without a release builds nothing", async () => {
-  assert.deepEqual(await act({ ref: released }), [dev.replace("latest", "0.0.1-dev.138")]);
-  assert.deepEqual(await act({ ref: unreleased, fail: true }), []);
-  assert.equal(cloud.reports.at(-1).error, `holon-sh/cli has no release at ${unreleased}. Pin the action to a release's commit.`);
 });
 
 test("a failed push reports each app's state as it changes, a failed app's output and holon's reason, and fails the job", async () => {

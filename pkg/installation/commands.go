@@ -104,6 +104,7 @@ func newCommands(config commandConfig) []*cobra.Command {
 				return manager.logout(cmd.Context())
 			}),
 		newDevCommand(&config),
+		newPreviewCommand(&config),
 		commandGroup("session", "Delete development sessions", subcmd("delete NAME", "Delete a development session", "", cobra.ExactArgs(1),
 			func(cmd *cobra.Command, args []string) error {
 				if !protocol.ValidSessionName(args[0]) {
@@ -162,7 +163,7 @@ func newCommands(config commandConfig) []*cobra.Command {
 }
 
 func newDevCommand(config *commandConfig) *cobra.Command {
-	var detached bool
+	var detached, asJSON bool
 	var ttl time.Duration
 	var opts devOptions
 	cmd := &cobra.Command{
@@ -188,11 +189,23 @@ func newDevCommand(config *commandConfig) *cobra.Command {
 				}
 				opts.ttl = new(int64(ttl / time.Second))
 			}
+			if asJSON {
+				opts.ready = func(manager *Client, session protocol.SessionResponse) error {
+					pages, err := manager.pages(cmd.Context(), session)
+					if err != nil {
+						return err
+					}
+					return json.NewEncoder(cmd.OutOrStdout()).Encode(struct {
+						protocol.SessionResponse
+						Pages []protocol.SessionEndpoint `json:"pages"`
+					}{session, pages})
+				}
+			}
 			return runDev(cmd.Context(), config.apps, cmd.OutOrStdout(), cmd.ErrOrStderr(), *config, opts)
 		},
 	}
 	cmd.Flags().BoolVar(&detached, "detach", false, "Exit after readiness and retain the session until its fixed expiry")
-	cmd.Flags().BoolVar(&opts.json, "json", false, "Write the ready API session, with the apps that serve a page, as JSON (requires --detach)")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Write the ready API session, with the apps that serve a page, as JSON (requires --detach)")
 	cmd.Flags().DurationVar(&ttl, "ttl", 24*time.Hour, "Detached session lifetime (whole seconds, at most 168h)")
 	cmd.Flags().StringVar(&opts.session, "session", "", "Name the detached session to create, or to update in place (requires --detach)")
 	return withProject(withProgress(cmd, config, "Done"), config)
@@ -358,15 +371,17 @@ func scopedExample(title, command string) string {
 
 func withProject(cmd *cobra.Command, config *commandConfig) *cobra.Command {
 	cmd.Flags().StringVarP(&config.Auth.file, "file", "f", config.Auth.file, "App manifest file (default holon.yaml or holon.yml)")
-	cmd.PreRunE = func(_ *cobra.Command, args []string) error {
-		manifest, err := resolveManifestFile(config.Auth.file, ".")
-		if err == nil {
-			config.apps, err = manifest.selectApps(args)
-			config.manifest = manifest
-		}
-		return err
-	}
+	cmd.PreRunE = func(_ *cobra.Command, args []string) error { return config.selectProject(args) }
 	return cmd
+}
+
+func (config *commandConfig) selectProject(args []string) error {
+	manifest, err := resolveManifestFile(config.Auth.file, ".")
+	if err == nil {
+		config.apps, err = manifest.selectApps(args)
+		config.manifest = manifest
+	}
+	return err
 }
 
 func withProgress(cmd *cobra.Command, config *commandConfig, message string) *cobra.Command {

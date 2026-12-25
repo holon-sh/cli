@@ -167,6 +167,33 @@ greeting.text;
 
 </details>
 
+## Pull Request Previews
+
+`holon preview` gives each pull request its own development session. [Install Holon[bot]](https://github.com/apps/holon-bot/installations/new) on the repository to show it in one comment and a GitHub deployment, name the installation as `origin` in `holon.yaml`, and add `.github/workflows/preview.yml`:
+
+```yaml
+name: Preview
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+  schedule:
+    - cron: "0 6 * * *"
+permissions:
+  contents: read
+  id-token: write
+concurrency: preview-${{ github.event.number }}
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: npx --yes holon-types preview
+```
+
+This runs the latest CLI. To pin it, name a release: `holon-types@VERSION`.
+
+The job signs in with the token GitHub gives it, so the workflow stores no secret. Until the repository is connected to the project, the job fails with a link that connects it. Closing the pull request deletes the session, unless it merged before its preview was ready: that preview stays for 24 hours. Any other preview expires 7 days after its last push, and the daily run takes its links out of the comment. Pull requests from forks get none.
+
 ## Community
 
 Ask questions and share what you're building on the [Holon Discord](https://discord.gg/jXExyBdy).

@@ -155,7 +155,7 @@ func (f *controlFixtures) find(name string, args map[string]any) http.HandlerFun
 func newControlFixtures(t *testing.T, mux *http.ServeMux) *controlFixtures {
 	t.Helper()
 	fixtures := &controlFixtures{}
-	mux.HandleFunc("POST /mcp", func(w http.ResponseWriter, r *http.Request) {
+	serve := func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			ID     json.RawMessage `json:"id"`
 			Method string          `json:"method"`
@@ -214,7 +214,9 @@ func newControlFixtures(t *testing.T, mux *http.ServeMux) *controlFixtures {
 			return
 		}
 		writeJSON(w, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": mcp.CallToolResult{StructuredContent: json.RawMessage(rec.Body.Bytes())}})
-	})
+	}
+	mux.HandleFunc("POST /mcp", serve)
+	mux.HandleFunc("POST /mcp/cloud", serve)
 	return fixtures
 }
 

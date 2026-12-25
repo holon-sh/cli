@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -57,7 +56,7 @@ type commandConfig struct {
 type devOptions struct {
 	ttl     *int64
 	session string
-	json    bool
+	ready   func(*Client, protocol.SessionResponse) error
 }
 
 func (c commandConfig) buildOptions(manager *Client, host protocol.Host) buildOptions {
@@ -111,8 +110,7 @@ func resolveManifestFile(file, workDir string) (manifestSpec, error) {
 }
 
 func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config commandConfig, devOpts devOptions) error {
-	resultWriter := stdout
-	if devOpts.json {
+	if devOpts.ready != nil {
 		stdout = stderr
 	}
 	config.output.status("", deployingApps, ansi.ProgramStateWorking)
@@ -194,15 +192,8 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 			return errors.Join(err, deleteSessionWithTimeout(ctx, manager, dev.session.Name, dev.session.UID, 30*time.Minute))
 		}
 		config.output.finishApps(true)
-		if devOpts.json {
-			pages, err := manager.pages(ctx, dev.session)
-			if err != nil {
-				return err
-			}
-			return json.NewEncoder(resultWriter).Encode(struct {
-				protocol.SessionResponse
-				Pages []protocol.SessionEndpoint `json:"pages"`
-			}{dev.session, pages})
+		if devOpts.ready != nil {
+			return devOpts.ready(manager, dev.session)
 		}
 		if err := config.output.endpoints(stdout, "Ready", manager, dev.session.Name, resolved.Apps, false); err != nil {
 			return err
@@ -695,9 +686,10 @@ func (m *Client) DeleteSession(ctx context.Context, name, uid string, skip bool)
 }
 
 type progressRow struct {
-	message string
-	state   ansi.ProgramState
-	started time.Time
+	message, reason, output string
+	state                   ansi.ProgramState
+	started                 time.Time
+	took                    time.Duration
 }
 
 type progressOutput struct {
@@ -834,9 +826,10 @@ func (o *progressOutput) finishApps(ok bool) {
 	for _, name := range slices.Sorted(maps.Keys(o.rows)) {
 		if r := o.rows[name]; name != "" && r.state == ansi.ProgramStateWorking {
 			if ok {
-				o.setLocked(name, fmt.Sprintf("ready in %.1f s", time.Since(r.started).Seconds()), ansi.ProgramStateDone, "")
+				took := time.Since(r.started)
+				o.setLocked(name, progressRow{message: fmt.Sprintf("ready in %.1f s", took.Seconds()), state: ansi.ProgramStateDone, took: took})
 			} else {
-				o.setLocked(name, "failed", ansi.ProgramStateError, "")
+				o.setLocked(name, progressRow{message: "failed", state: ansi.ProgramStateError})
 			}
 		}
 	}
@@ -847,37 +840,36 @@ func (o *progressOutput) failed(app, reason, output string) {
 	if !o.verbose {
 		lines = lines[max(0, len(lines)-10):]
 	}
-	message := strings.TrimSuffix("failed: "+reason, ": ")
-	detail := ""
-	if len(lines) > 0 {
-		detail = strings.TrimSpace(app+" "+message) + "\n  " + strings.Join(lines, "\n  ") + "\n"
-	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.setLocked(app, message, ansi.ProgramStateError, detail)
+	o.setLocked(app, progressRow{message: strings.TrimSuffix("failed: "+reason, ": "), reason: reason, output: strings.Join(lines, "\n"), state: ansi.ProgramStateError})
 }
 
 func (o *progressOutput) status(name, message string, state ansi.ProgramState) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.setLocked(name, message, state, "")
+	o.setLocked(name, progressRow{message: message, state: state})
 }
 
-func (o *progressOutput) setLocked(name, message string, state ansi.ProgramState, detail string) {
+func (o *progressOutput) setLocked(name string, row progressRow) {
 	prev, shown := o.rows[name]
-	if detail == "" && shown && prev.message == message && prev.state == state {
+	if row.output == "" && shown && prev.message == row.message && prev.state == row.state {
 		return
 	}
-	started := prev.started
-	if state == ansi.ProgramStateWorking && prev.state != ansi.ProgramStateWorking {
-		started = time.Now()
+	row.started = prev.started
+	if row.state == ansi.ProgramStateWorking && prev.state != ansi.ProgramStateWorking {
+		row.started = time.Now()
 	}
-	o.rows[name] = progressRow{message, state, started}
-	plain := detail
-	if plain == "" && message != "" {
-		plain = strings.TrimSpace(name+" "+message) + "\n"
+	o.rows[name] = row
+	var plain, detail string
+	if row.message != "" {
+		plain = strings.TrimSpace(name+" "+row.message) + "\n"
 	}
-	o.emitLocked(detail, plain, setProgramStatus(name, message, state))
+	if row.output != "" {
+		plain += "  " + strings.ReplaceAll(row.output, "\n", "\n  ") + "\n"
+		detail = plain
+	}
+	o.emitLocked(detail, plain, setProgramStatus(name, row.message, row.state))
 }
 
 func (o *progressOutput) problem(name string, err error) {
