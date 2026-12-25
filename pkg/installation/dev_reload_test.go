@@ -927,6 +927,35 @@ func TestDevAppliesProjectChanges(t *testing.T) {
 	})
 }
 
+func TestDevLeavesInstalledDependenciesOut(t *testing.T) {
+	installed := func(version string) map[string]string {
+		return map[string]string{"alpha/.venv/lib/mcp.py": version, "alpha/node_modules/left-pad/index.js": version, "alpha/web/node_modules/left-pad/index.js": version}
+	}
+	const source = "package.json pyproject.toml server.py tools.py uv.lock web web/index.js"
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+		want  string
+	}{
+		{name: "of a project without ignore files", want: source},
+		{name: "of a project whose ignore files name them", files: map[string]string{"alpha/.gitignore": "node_modules\n.venv\n"}, want: ".gitignore " + source},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withReload(t, true, []map[string]string{{"alpha/package.json": `{"private":true}`, "alpha/web/index.js": "first"}, installed("first"), tc.files}, func(t *testing.T, f *reloadFixture) {
+				started := len(f.reloadRequests())
+				f.save(installed("second"), "")
+				if sent := len(f.reloadRequests()) - started; sent != 0 {
+					t.Fatalf("changed dependencies were sent %d times", sent)
+				}
+				f.save(map[string]string{"alpha/web/index.js": "second"}, "alpha ready")
+				if files := strings.Join(slices.Sorted(maps.Keys(f.reloadRequests()[started].files)), " "); files != tc.want {
+					t.Fatalf("a save sent %s, want %s", files, tc.want)
+				}
+			})
+		})
+	}
+}
+
 func TestDevSessionLifecycle(t *testing.T) {
 	withReload(t, true, []map[string]string{pythonApp("beta", "beta", ""), {manifestFileName: alphaManifest + betaApp}}, func(t *testing.T, f *reloadFixture) {
 		f.mu.Lock()
