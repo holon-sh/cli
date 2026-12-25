@@ -740,17 +740,23 @@ func pythonApp(dir, name, holon string) map[string]string {
 
 func overlayEntries(t *testing.T, overlay []byte) map[string][]byte {
 	t.Helper()
+	_, entries := unpackOverlay(t, overlay)
+	return entries
+}
+
+func unpackOverlay(t *testing.T, overlay []byte) (names []string, entries map[string][]byte) {
+	t.Helper()
 	decoder := must(zstd.NewReader(bytes.NewReader(overlay)))(t)
 	defer decoder.Close()
-	entries := map[string][]byte{}
+	entries = map[string][]byte{}
 	for archive := tar.NewReader(decoder); ; {
 		header, err := archive.Next()
 		if errors.Is(err, io.EOF) {
-			return entries
+			return names, entries
 		}
 		ok(t, err)
 		data, _ := io.ReadAll(archive)
-		entries[header.Name] = append(data, header.Linkname...)
+		names, entries[header.Name] = append(names, header.Name), append(data, header.Linkname...)
 	}
 }
 

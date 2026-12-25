@@ -3,6 +3,7 @@ package installation
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -54,6 +55,7 @@ type reloadFixture struct {
 	stop                                          func() error
 	mu                                            sync.Mutex
 	ready, ambiguous, failNext, failSave, unsaved bool
+	refusal, refused                              int // the status that answers syncs on a platform that takes none, and how many it answered
 	outage                                        map[string]bool
 	updates, creates, revision                    int
 	served                                        []protocol.App
@@ -61,12 +63,28 @@ type reloadFixture struct {
 	reads                                         int
 	lastRead                                      string
 	reloads                                       []sentSource
-	running                                       map[string][]byte
+	running                                       map[string]runningApp
 }
 
+// runningApp is the source an app's runtime holds.
+type runningApp struct {
+	source string
+	files  map[string][]byte
+}
+
+// sentSource is an overlay sent to an app: its whole source, unless sync says what the overlay changes.
 type sentSource struct {
 	Session, App, Digest string
 	body                 []byte
+	sync                 *runtimecontract.Sync
+}
+
+// name is what the app's runtime calls the source once it holds it.
+func (s sentSource) name() string {
+	if s.sync != nil {
+		return s.sync.Source
+	}
+	return s.Digest
 }
 
 func (f *reloadFixture) lock(fn func())       { f.mu.Lock(); defer f.mu.Unlock(); fn() }
@@ -134,7 +152,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		tools := string(overlayEntries(t, running)["tools.py"])
+		tools := string(running.files["tools.py"])
 		writeJSON(w, json.RawMessage(strings.NewReplacer(`"lookup"`, `"lookup_`+tools+`"`, `"description":"alpha"`, `"description":"`+tools+`"`).Replace(servedContract)))
 	}, protocol.ToolGetAppContract)
 	session := func() protocol.SessionResponse {
@@ -170,7 +188,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 		case tool == protocol.ToolCreateSession:
 			f.creates++
 			f.served = append(input.Apps, protocol.App{Name: "linear", Inherited: true, Remote: &protocol.Remote{URL: "https://linear.example/mcp"}})
-			f.running = map[string][]byte{}
+			f.running = map[string]runningApp{}
 			if f.ambiguous {
 				panic(http.ErrAbortHandler)
 			}
@@ -202,7 +220,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 	h.control.on(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, map[string]any{"records": []map[string]string{{"time": "2026-11-09T10:00:00.1Z", "app": "alpha", "body": "starting up"}}})
 	}, protocol.ToolGetLogs)
-	h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, r *http.Request) {
+	h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/{route}", func(w http.ResponseWriter, r *http.Request) {
 		assertOrigin(t, r, "dev."+h.baseHost)
 		if kind := r.Header.Get(protocol.HeaderContentType); kind != runtimecontract.OverlayMediaType {
 			t.Errorf("source request: %q", kind)
@@ -213,14 +231,43 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		f.reloads = append(f.reloads, sentSource{r.PathValue("id"), r.PathValue("app"), digest.FromBytes(body).String(), body})
-		if f.failNext {
+		sent := sentSource{Session: r.PathValue("id"), App: r.PathValue("app"), Digest: digest.FromBytes(body).String(), body: body}
+		app, conflict := f.running[sent.App], false
+		names, files := unpackOverlay(t, body)
+		if r.PathValue("route") == "sync" {
+			if f.refusal != 0 {
+				f.refused++
+				w.WriteHeader(f.refusal)
+				return
+			}
+			sent.sync = &runtimecontract.Sync{}
+			if err := protocol.DecodeJSONStrict(files[names[0]], sent.sync); err != nil || names[0] != runtimecontract.SyncFile {
+				t.Errorf("a sync begins with %s: %v", names[0], err)
+			}
+			conflict = sent.name() != app.source && (app.source == "" || sent.sync.Base != app.source)
+			delete(files, runtimecontract.SyncFile)
+			for name, data := range app.files {
+				if _, replaced := files[name]; !replaced && !slices.Contains(sent.sync.Removed, name) {
+					files[name] = data
+				}
+			}
+		}
+		if sent.name() != "" {
+			f.reloads = append(f.reloads, sent)
+		}
+		switch {
+		case conflict:
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, `{"error":{"code":"conflict","message":"the app runs another source"}}`)
+			return
+		case f.failNext && sent.name() != "":
 			f.failNext = false
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = io.WriteString(w, installFailure)
 			return
+		case sent.name() != app.source:
+			f.running[sent.App] = runningApp{sent.name(), files}
 		}
-		f.running[r.PathValue("app")] = body
 		writeJSON(w, protocol.ReloadAppResult{Output: installed})
 	})
 	h.start(t)
@@ -381,10 +428,92 @@ func TestDevLeavesInstalledDependenciesOut(t *testing.T) {
 					t.Fatalf("changed dependencies were sent %d times", reloads)
 				}
 				f.save(map[string]string{"alpha/web/index.js": "second"}, "alpha ready")
-				reloads := f.reloadRequests()
-				if files := slices.Sorted(maps.Keys(overlayEntries(t, reloads[len(reloads)-1].body))); len(reloads) != started+1 || !slices.Equal(files, tc.want) {
-					t.Fatalf("a changed file was sent %d times, with %v, want %v", len(reloads)-started, files, tc.want)
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				if files := slices.Sorted(maps.Keys(f.running["alpha"].files)); len(f.reloads) != started+1 || !slices.Equal(files, tc.want) {
+					t.Fatalf("after %d saves of a file alpha holds %v, want %v", len(f.reloads)-started, files, tc.want)
 				}
+			})
+		})
+	}
+}
+
+func TestDevSendsTheFilesASaveChanges(t *testing.T) {
+	withReload(t, true, []map[string]string{{"alpha/notes/todo.txt": "first", "alpha/tools.py": "first"}}, func(t *testing.T, f *reloadFixture) {
+		for _, step := range []struct {
+			name    string
+			before  func()
+			files   map[string]string
+			removed []string
+			line    string
+			sent    []string // the files of each overlay sent, those of a sync after what it removes
+		}{
+			{name: "a changed file", files: map[string]string{"alpha/tools.py": "second"}, line: "alpha ready", sent: []string{"[] tools.py"}},
+			{name: "an unchanged file", files: map[string]string{"alpha/tools.py": "second"}},
+			{name: "a new and a removed file", files: map[string]string{"alpha/notes/done.txt": "second"}, removed: []string{"alpha/notes/todo.txt"}, line: "alpha ready", sent: []string{"[notes/todo.txt] notes/done.txt"}},
+			{
+				name: "a file changed after the runtime restarted with an older source", files: map[string]string{"alpha/tools.py": "third"}, line: "alpha ready",
+				before: func() {
+					f.running["alpha"] = runningApp{source: "older", files: map[string][]byte{"tools.py": []byte("first")}}
+				},
+				sent: []string{"[] tools.py", ".holon .holon/plan.json notes notes/done.txt pyproject.toml server.py tools.py uv.lock"},
+			},
+			{name: "a file changed after the runtime was sent the whole source", files: map[string]string{"alpha/tools.py": "fourth"}, line: "alpha ready", sent: []string{"[] tools.py"}},
+			{name: "a file that the app fails to start with", before: func() { f.failNext = true }, files: map[string]string{"alpha/tools.py": "fifth"}, line: "alpha failed", sent: []string{"[] tools.py"}},
+			{name: "a file changed after the app failed to start", files: map[string]string{"alpha/tools.py": "sixth"}, line: "alpha ready", sent: []string{".holon .holon/plan.json notes notes/done.txt pyproject.toml server.py tools.py uv.lock"}},
+		} {
+			requests := f.reloadRequests()
+			held := requests[len(requests)-1].name()
+			if step.before != nil {
+				f.lock(step.before)
+			}
+			f.save(step.files, step.line, step.removed...)
+			var sent []string
+			for _, r := range f.reloadRequests()[len(requests):] {
+				files := overlayEntries(t, r.body)
+				delete(files, runtimecontract.SyncFile)
+				names := strings.Join(slices.Sorted(maps.Keys(files)), " ")
+				if r.sync != nil {
+					names = fmt.Sprint(r.sync.Removed, " ", names)
+					if r.sync.Base != held {
+						t.Errorf("%s: the sync changes %s, want the source sent last, %s", step.name, r.sync.Base, held)
+					}
+				}
+				held, sent = r.name(), append(sent, names)
+			}
+			if !slices.Equal(sent, step.sent) {
+				t.Errorf("%s: sent %q, want %q", step.name, sent, step.sent)
+			}
+			for name, want := range step.files {
+				f.lock(func() {
+					if got := f.running["alpha"].files[strings.TrimPrefix(name, "alpha/")]; step.line == "alpha ready" && string(got) != want {
+						t.Errorf("%s: alpha runs with %s = %q, want %q", step.name, name, got, want)
+					}
+				})
+			}
+		}
+	})
+}
+
+func TestDevSendsTheWholeSourceToAPlatformWithoutSyncs(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusServiceUnavailable} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newReloadFixture(t, true, pythonApp("", "alpha", ""))
+				f.refusal = status
+				t.Chdir(f.root)
+				f.dev()
+				defer func() { _ = f.stop() }()
+				f.watching()
+				started := len(f.reloadRequests())
+				for _, tools := range []string{"second", "third"} {
+					f.save(map[string]string{"tools.py": tools}, "alpha ready")
+				}
+				f.lock(func() {
+					if len(f.reloads) != started+2 || string(f.running["alpha"].files["tools.py"]) != "third" || f.refused != 1 {
+						t.Fatalf("two saves sent %d sources and left alpha with %q, after %d refused syncs", len(f.reloads)-started, f.running["alpha"].files["tools.py"], f.refused)
+					}
+				})
 			})
 		})
 	}
@@ -397,7 +526,7 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 		creates, uploads int
 	}{
 		{name: "a reload that fails is neither reported ready nor uploaded", creates: 1, between: func(_ *testing.T, f *reloadFixture) { f.failNext = true }},
-		{name: "an app that no longer runs is started", creates: 1, uploads: 1, between: func(_ *testing.T, f *reloadFixture) { f.running = map[string][]byte{} }},
+		{name: "an app that no longer runs is started", creates: 1, uploads: 1, between: func(_ *testing.T, f *reloadFixture) { f.running = map[string]runningApp{} }},
 		{name: "the same apps from another directory start their own session", creates: 2, uploads: 1, between: func(t *testing.T, f *reloadFixture) {
 			moved := filepath.Join(t.TempDir(), "elsewhere")
 			ok(t, os.Rename(f.root, moved))
@@ -471,14 +600,14 @@ func TestDevResumesTheAppsAnEarlierRunStarted(t *testing.T) {
 			return before, f.reloadRequests()[len(before):]
 		}
 		ok(t, os.Chmod(filepath.Join(f.root, "alpha", "tools.py"), 0o600))
-		if before, after := resume("first"); len(after) != 1 || after[0].Digest != before[len(before)-1].Digest {
+		if before, after := resume("first"); len(after) != 1 || after[0].name() != before[len(before)-1].name() {
 			t.Fatalf("a source changed only in its group's and others' permissions was sent %d times, not as it runs", len(after))
 		}
 		runs := func(tools string) {
 			t.Helper()
 			resume(tools)
 			f.mu.Lock()
-			running := overlayEntries(t, f.running["alpha"])
+			running := f.running["alpha"].files
 			f.mu.Unlock()
 			if string(running["tools.py"]) != tools || !hasClient(running, "generated/holon-ui", "lookup_"+tools) {
 				t.Fatalf("after an edit to %q alpha runs %q without generated client", tools, running["tools.py"])
@@ -529,11 +658,13 @@ func TestDevSessionLifecycle(t *testing.T) {
 		before := len(f.reloadRequests())
 		f.harness.files.save(t, f.root, map[string]string{"alpha/tools.py": "second"})
 		f.await(time.Second, func() bool { return len(f.reloadRequests()) > before })
-		sent := f.reloadRequests()
-		f.await(0, func() bool {
-			var tagged ocispec.Manifest
-			return json.Unmarshal(f.item("manifests/"+sessionUID), &tagged) == nil && len(tagged.Layers) == 1 && tagged.Layers[0].Digest.String() == sent[len(sent)-1].Digest
-		})
+		recorded := func() (tagged ocispec.Manifest, files map[string][]byte) {
+			if json.Unmarshal(f.item("manifests/"+sessionUID), &tagged) == nil && len(tagged.Layers) == 1 {
+				files = overlayEntries(t, f.item("blobs/"+tagged.Layers[0].Digest.String()))
+			}
+			return tagged, files
+		}
+		f.await(0, func() bool { _, files := recorded(); return string(files["tools.py"]) == "second" })
 		f.update(func() { f.outage = map[string]bool{} })
 		f.await(time.Minute, func() bool {
 			f.mu.Lock()
@@ -549,10 +680,11 @@ func TestDevSessionLifecycle(t *testing.T) {
 			t.Fatalf("updates = %d, sources sent = %d, the last to %s %s; stdout=%q", f.updates, len(requests), req.Session, req.App, f.stdout.String())
 		}
 		f.mu.Unlock()
-		var tagged ocispec.Manifest
-		if err := json.Unmarshal(f.item("manifests/"+sessionUID), &tagged); err != nil || tagged.ArtifactType != runtimecontract.OverlayMediaType || len(tagged.Layers) != 1 ||
-			tagged.Layers[0].Digest.String() != req.Digest || !bytes.Equal(f.item("blobs/"+req.Digest), req.body) || string(overlayEntries(t, req.body)["tools.py"]) != "second" {
-			t.Fatalf("the session's tag names %+v, want %s: %v", tagged.Layers, req.Digest, err)
+		f.mu.Lock()
+		running := f.running["alpha"].files
+		f.mu.Unlock()
+		if tagged, files := recorded(); tagged.ArtifactType != runtimecontract.OverlayMediaType || !maps.EqualFunc(files, running, bytes.Equal) {
+			t.Fatalf("the session's tag names %+v with %v, want the source that runs", tagged, slices.Sorted(maps.Keys(files)))
 		}
 		testfiles.Write(t, config, map[string]string{"config.json": `{"origin":"` + f.harness.origin() + `"}`})
 		f.update(func() { f.ambiguous = true })

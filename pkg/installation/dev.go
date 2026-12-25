@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -271,12 +272,27 @@ type devLoop struct {
 	started            time.Time
 	session            protocol.SessionResponse
 	unapplied, rollout bool
-	sent, hooked       map[string]string
+	syncs              *bool // what takesSyncs found
+	sent               map[string]heldSource
+	hooked             map[string]string
 	recording          map[string]context.CancelCauseFunc
 	records            sync.WaitGroup
 	prepared           map[string]*typegen.Prepared
 	served             map[string]bool
 	unlock             func()
+}
+
+// heldSource is the source an app's runtime holds. It is empty for one that an earlier run sent.
+type heldSource struct {
+	name  string            // what a sync calls it
+	files map[string]string // the digest of each file, by its path
+}
+
+// devPlan is a plan together with what the runtime is not told of it.
+type devPlan struct {
+	runtimecontract.Plan
+	hook       []string // the pre-deploy hook, which ends Prepare when it runs
+	buildsPage bool     // whether Prepare builds the page
 }
 
 type sessionRead struct {
@@ -611,7 +627,7 @@ func (d *devLoop) regenerate(ctx context.Context) bool {
 
 func (d *devLoop) clearSeeded() bool {
 	seeded := len(d.sent)
-	maps.DeleteFunc(d.sent, func(_, sent string) bool { return sent == "" })
+	maps.DeleteFunc(d.sent, func(_ string, sent heldSource) bool { return sent.name == "" })
 	return len(d.sent) != seeded
 }
 
@@ -626,11 +642,11 @@ func (d *devLoop) generate(ctx context.Context) error {
 			if sent, running := d.sent[app.Name]; running && !app.resolved.Binding {
 				if answer, err := d.manager.appContract(ctx, d.session.Name, app.Name); err == nil {
 					served[app.Name] = answer
-				} else if sent != "" {
+				} else if sent.name != "" {
 					return fmt.Errorf("%s: %w", app.Name, err)
 				}
 			}
-			if app.Path != "" && d.sent[app.Name] == "" {
+			if app.Path != "" && d.sent[app.Name].name == "" {
 				pending[app.Name] = true
 			}
 		}
@@ -721,69 +737,151 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	if err != nil {
 		return err
 	}
-	cleanup, root := func() { _ = os.RemoveAll(directory) }, filepath.Join(directory, "source")
-	var fp string
-	if fp, err = snapshotSource(app, root); err == nil {
-		if prepared := d.prepared[app.Name]; prepared != nil {
-			err = prepared.WriteClients(app.Name, root)
-			if meta := prepared.Metadata()[app.Name]; meta != nil {
-				for _, alias := range slices.Sorted(maps.Keys(meta.Requires)) {
-					fp += "\x00" + alias + "=" + meta.Requires[alias]
-				}
+	recorded, cleanup := false, func() { _ = os.RemoveAll(directory) }
+	defer func() {
+		if !recorded {
+			cleanup()
+		}
+	}()
+	root := filepath.Join(directory, "source")
+	fp, plan, err := d.writeSource(app, root)
+	if err != nil {
+		return err
+	}
+	files, err := digestFiles(ctx, root)
+	if err != nil {
+		return err
+	}
+	held, seeded := d.sent[app.Name]
+	names := maps.Clone(files)
+	maps.Copy(names, held.files)
+	changed := slices.DeleteFunc(slices.Sorted(maps.Keys(names)), func(name string) bool { return files[name] == held.files[name] })
+	if len(changed) == 0 {
+		return nil
+	}
+	runHook := false
+	if plan.hook != nil {
+		if runHook = d.hooked[app.Name] != fp; runHook {
+			plan.Prepare = append(slices.Clone(plan.Prepare), plan.hook)
+			if err := writeHolonFile(root, runtimecontract.PlanFile, plan.Plan); err != nil {
+				return err
 			}
 		}
-	}
-	var entry string
-	if err == nil {
-		entry, err = sourceAppEntry(app, root)
-	}
-	var plan runtimecontract.Plan
-	var hook []string
-	if err == nil {
-		if plan, hook, err = overlayPlan(root, entry, d.served[app.Name]); err != nil {
-			err = fmt.Errorf("%s: %w", app.Name, err)
+		if !slices.Contains(changed, runtimecontract.PlanFile) {
+			// The plan held may run the hook where this one does not.
+			changed = append(changed, runtimecontract.PlanFile)
 		}
 	}
-	digester := digest.SHA256.Digester()
-	if err == nil {
-		if err = writeHolonFile(root, runtimecontract.PlanFile, plan); err == nil {
-			err = writeStableTar(ctx, digester.Hash(), typegen.TypeOnly, root)
+	if held.name == "" {
+		// An earlier run's source can be this one, which its name tells without the files.
+		changed = nil
+	}
+	d.output.status(app.Name, "building", ansi.ProgramStateWorking)
+	listed, _ := json.Marshal(files)
+	next := heldSource{digest.FromBytes(listed).String(), files}
+	started, synced := held.name != "" || seeded && d.served[app.Name], false
+	var result protocol.ReloadAppResult
+	if started && !plan.buildsPage && d.takesSyncs(ctx, app.Name, root) {
+		synced, err = d.sync(ctx, app.Name, root, held.name, next, changed, &result)
+	}
+	var overlay ocispec.Descriptor
+	var packed string
+	if err == nil && !synced {
+		if overlay, packed, err = packOverlay(ctx, root); err == nil {
+			next.name, err = overlay.Digest.String(), d.manager.postOverlay(ctx, d.session.Name, app.Name, "source", packed, &result)
 		}
 	}
-	if err == nil && digester.Digest().String() != d.sent[app.Name] {
-		runHook := hook != nil && d.hooked[app.Name] != fp
-		if runHook {
-			plan.Prepare = append(slices.Clone(plan.Prepare), hook)
-			err = writeHolonFile(root, runtimecontract.PlanFile, plan)
-		}
-		d.output.status(app.Name, "building", ansi.ProgramStateWorking)
-		var overlay ocispec.Descriptor
-		var file string
-		var result protocol.ReloadAppResult
-		if err == nil {
-			if overlay, file, err = packOverlay(ctx, root); err == nil {
-				err = d.manager.postOverlay(ctx, d.session.Name, app.Name, "source", file, &result)
-			}
-		}
-		if err == nil {
-			d.sent[app.Name] = digester.Digest().String()
-			if hook == nil {
-				delete(d.hooked, app.Name)
-			} else if runHook {
-				d.hooked[app.Name] = fp
-			}
-			_, _ = io.WriteString(d.output.logs(), result.Output)
-			d.record(ctx, app, overlay, file, cleanup)
-			return nil
-		}
+	if err != nil {
 		delete(d.sent, app.Name)
 		delete(d.hooked, app.Name)
+		return err
 	}
-	cleanup()
-	return err
+	d.sent[app.Name] = next
+	if plan.hook == nil {
+		delete(d.hooked, app.Name)
+	} else if runHook {
+		d.hooked[app.Name] = fp
+	}
+	_, _ = io.WriteString(d.output.logs(), result.Output)
+	recorded = true
+	d.record(ctx, app, root, overlay, packed, cleanup)
+	return nil
 }
 
-func (d *devLoop) record(ctx context.Context, app manifestApp, overlay ocispec.Descriptor, name string, cleanup func()) {
+// writeSource writes the source that the app's runtime is to hold to root. It returns the source's plan, which does not
+// run the pre-deploy hook, and a fingerprint of what the hook depends on.
+func (d *devLoop) writeSource(app manifestApp, root string) (string, devPlan, error) {
+	fp, err := snapshotSource(app, root)
+	if err != nil {
+		return "", devPlan{}, err
+	}
+	if prepared := d.prepared[app.Name]; prepared != nil {
+		if err := prepared.WriteClients(app.Name, root); err != nil {
+			return "", devPlan{}, err
+		}
+		if meta := prepared.Metadata()[app.Name]; meta != nil {
+			for _, alias := range slices.Sorted(maps.Keys(meta.Requires)) {
+				fp += "\x00" + alias + "=" + meta.Requires[alias]
+			}
+		}
+	}
+	entry, err := sourceAppEntry(app, root)
+	if err != nil {
+		return "", devPlan{}, err
+	}
+	plan, err := overlayPlan(root, entry, d.served[app.Name])
+	if err != nil {
+		return "", devPlan{}, fmt.Errorf("%s: %w", app.Name, err)
+	}
+	return fp, plan, writeHolonFile(root, runtimecontract.PlanFile, plan.Plan)
+}
+
+// takesSyncs reports whether the platform takes syncs. The first call asks the runtime of app, which must have started.
+func (d *devLoop) takesSyncs(ctx context.Context, app, root string) bool {
+	if d.syncs == nil {
+		// A sync from no source to no source changes nothing, whatever the runtime holds.
+		_, err := d.sync(ctx, app, root, "", heldSource{}, nil, nil)
+		d.syncs = new(err == nil)
+	}
+	return *d.syncs
+}
+
+// sync sends the app's runtime the changed files of next, the source in root, to apply to the source it calls base. It
+// reports whether the runtime then holds next, which it does not if it held another source than these two.
+func (d *devLoop) sync(ctx context.Context, app, root, base string, next heldSource, changed []string, result any) (bool, error) {
+	header := runtimecontract.Sync{Base: base, Source: next.name}
+	entries := []sourceEntry{{name: runtimecontract.SyncFile, path: root + ".sync.json"}}
+	for _, name := range changed {
+		if next.files[name] == "" {
+			header.Removed = append(header.Removed, name)
+		} else {
+			entries = append(entries, sourceEntry{name: name, path: filepath.Join(root, filepath.FromSlash(name))})
+		}
+	}
+	data, _ := json.Marshal(header)
+	if err := os.WriteFile(entries[0].path, data, 0o644); err != nil {
+		return false, err
+	}
+	for i, e := range entries {
+		info, err := os.Lstat(e.path)
+		if err != nil {
+			return false, err
+		}
+		entries[i].info = info
+	}
+	_, packed, err := packEntries(ctx, root+".sync.tar.zst", entries)
+	if err != nil {
+		return false, err
+	}
+	err = d.manager.postOverlay(ctx, d.session.Name, app, "sync", packed, result)
+	if HTTPStatus(err) == http.StatusConflict {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// record uploads the source in root, from which the app starts again if its runtime restarts. A reload has packed it.
+func (d *devLoop) record(ctx context.Context, app manifestApp, root string, overlay ocispec.Descriptor, packed string, cleanup func()) {
 	if cancel := d.recording[app.Name]; cancel != nil {
 		cancel(errSourceSuperseded)
 	}
@@ -795,7 +893,14 @@ func (d *devLoop) record(ctx context.Context, app manifestApp, overlay ocispec.D
 		defer timer.Stop()
 		defer cleanup()
 		uploaded := d.output.measure(app.Name, "source upload")
-		file, err := os.Open(name)
+		var err error
+		if packed == "" {
+			overlay, packed, err = packOverlay(ctx, root)
+		}
+		var file *os.File
+		if err == nil {
+			file, err = os.Open(packed)
+		}
 		if err == nil {
 			defer func() { _ = file.Close() }()
 			err = upload.repository(ctx, app.Name, func(repository *remote.Repository, _ protocol.UploadGrant) error {
@@ -830,16 +935,19 @@ func writeHolonFile(root, name string, value any) error {
 	return errors.Join(os.MkdirAll(filepath.Dir(target), 0o755), os.WriteFile(target, data, 0o644))
 }
 
-func writeStableTar(ctx context.Context, w io.Writer, excluded []string, roots ...string) error {
+// sourceEntry is a file, link or directory of a source, at the slash-separated path name there and at path here.
+type sourceEntry struct {
+	name, path string
+	info       fs.FileInfo
+}
+
+// listSource lists the source that roots make together, in the order of its paths. The first root with a path provides it.
+func listSource(excluded []string, roots ...string) ([]sourceEntry, error) {
 	matcher, err := patternmatcher.New(excluded)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	type entry struct {
-		path string
-		info fs.FileInfo
-	}
-	entries := map[string]entry{}
+	entries := map[string]sourceEntry{}
 	for _, root := range roots {
 		if err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
@@ -854,19 +962,43 @@ func writeStableTar(ctx context.Context, w io.Writer, excluded []string, roots .
 			}
 			info, err := d.Info()
 			if err == nil {
-				entries[rel] = entry{p, info}
+				entries[rel] = sourceEntry{rel, p, info}
 			}
 			return err
 		}); err != nil {
-			return err
+			return nil, err
 		}
 	}
+	return slices.SortedFunc(maps.Values(entries), func(a, b sourceEntry) int { return strings.Compare(a.name, b.name) }), nil
+}
+
+// digestFiles digests each file and link of the source in root, by its path, but for those that only type checks read.
+func digestFiles(ctx context.Context, root string) (map[string]string, error) {
+	entries, err := listSource(typegen.TypeOnly, root)
+	if err != nil {
+		return nil, err
+	}
+	files := make(map[string]string, len(entries))
+	for _, e := range entries {
+		if e.info.IsDir() {
+			continue
+		}
+		digester := digest.SHA256.Digester()
+		if err := writeStableTar(ctx, digester.Hash(), []sourceEntry{e}); err != nil {
+			return nil, err
+		}
+		files[e.name] = digester.Digest().String()
+	}
+	return files, nil
+}
+
+func writeStableTar(ctx context.Context, w io.Writer, entries []sourceEntry) error {
 	tw := tar.NewWriter(w)
-	for _, rel := range slices.Sorted(maps.Keys(entries)) {
+	for _, e := range entries {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		e, link := entries[rel], ""
+		link := ""
 		if e.info.Mode()&os.ModeSymlink != 0 {
 			var err error
 			if link, err = os.Readlink(e.path); err != nil {
@@ -878,7 +1010,7 @@ func writeStableTar(ctx context.Context, w io.Writer, excluded []string, roots .
 			return err
 		}
 		owner := e.info.Mode().Perm() & 0o700
-		hdr.Name, hdr.Mode, hdr.ModTime = rel, int64(owner|owner>>3&0o050|owner>>6&0o005), time.Unix(0, 0)
+		hdr.Name, hdr.Mode, hdr.ModTime = e.name, int64(owner|owner>>3&0o050|owner>>6&0o005), time.Unix(0, 0)
 		hdr.AccessTime, hdr.ChangeTime, hdr.Uid, hdr.Gid, hdr.Uname, hdr.Gname, hdr.PAXRecords = time.Time{}, time.Time{}, 0, 0, "", "", nil
 		if err := tw.WriteHeader(hdr); err != nil {
 			return err
@@ -898,7 +1030,14 @@ func writeStableTar(ctx context.Context, w io.Writer, excluded []string, roots .
 }
 
 func packOverlay(ctx context.Context, roots ...string) (ocispec.Descriptor, string, error) {
-	name := roots[0] + ".tar.zst"
+	entries, err := listSource(nil, roots...)
+	if err != nil {
+		return ocispec.Descriptor{}, "", err
+	}
+	return packEntries(ctx, roots[0]+".tar.zst", entries)
+}
+
+func packEntries(ctx context.Context, name string, entries []sourceEntry) (ocispec.Descriptor, string, error) {
 	file, err := os.Create(name)
 	if err != nil {
 		return ocispec.Descriptor{}, "", err
@@ -907,7 +1046,7 @@ func packOverlay(ctx context.Context, roots ...string) (ocispec.Descriptor, stri
 	digester := digest.SHA256.Digester()
 	compressed, err := zstd.NewWriter(io.MultiWriter(file, digester.Hash()), zstd.WithEncoderConcurrency(1))
 	if err == nil {
-		err = errors.Join(writeStableTar(ctx, compressed, nil, roots...), compressed.Close())
+		err = errors.Join(writeStableTar(ctx, compressed, entries), compressed.Close())
 	}
 	if err != nil {
 		return ocispec.Descriptor{}, "", err
@@ -936,30 +1075,30 @@ func (m *Client) postOverlay(ctx context.Context, session, app, route, overlay s
 	}, result)
 }
 
-func overlayPlan(root, entry string, page bool) (runtimecontract.Plan, []string, error) {
+func overlayPlan(root, entry string, page bool) (devPlan, error) {
 	source := os.DirFS(root)
 	steps, err := recipe.Read(source, entry)
 	if err != nil {
-		return runtimecontract.Plan{}, nil, err
+		return devPlan{}, err
 	}
 	inputs := digest.SHA256.Digester()
 	for _, name := range steps.Inputs {
 		data, err := fs.ReadFile(source, name)
 		if err != nil {
-			return runtimecontract.Plan{}, nil, err
+			return devPlan{}, err
 		}
 		_, _ = fmt.Fprintf(inputs.Hash(), "%s\x00%d\x00", name, len(data))
 		_, _ = inputs.Hash().Write(data)
 	}
-	plan := runtimecontract.Plan{
+	plan := devPlan{hook: steps.PreDeploy, Plan: runtimecontract.Plan{
 		Install: runtimecontract.Install{Inputs: inputs.Digest().String(), Commands: steps.Install},
 		Prepare: steps.Compile,
 		Start:   steps.Start,
-	}
+	}}
 	if page {
-		plan.Prepare = slices.Concat(steps.Build, steps.Compile)
+		plan.Prepare, plan.buildsPage = slices.Concat(steps.Build, steps.Compile), len(steps.Build) > 0
 	} else if len(steps.Build) > 0 && len(steps.Compile) > 0 {
 		err = stubEmbeds(root, root)
 	}
-	return plan, steps.PreDeploy, err
+	return plan, err
 }
