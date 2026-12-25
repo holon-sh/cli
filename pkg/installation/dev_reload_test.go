@@ -45,14 +45,15 @@ type reloadFixture struct {
 	ready, ambiguous, failSave bool
 	upload                     http.HandlerFunc // answers the next upload in the registry's place
 	reload                     http.HandlerFunc // answers the next reload in the pod's place
+	mountless                  bool             // the pods are from before reloads had a mount
 	outage                     map[string]bool
 	updates, creates, revision int
 	served                     []protocol.App
 	changed                    chan struct{}
-	reads                      int
+	reads, contracts           int
 	lastRead                   string
 	reloads                    []sentSource
-	running                    map[string]map[string][]byte
+	running                    map[string]sentSource
 }
 
 type sentSource struct {
@@ -109,6 +110,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 		assertOrigin(t, r, "dev."+h.baseHost)
 		app := toolArgs(r)["app"].(string)
 		f.mu.Lock()
+		f.contracts++
 		running, runningOK := f.running[app]
 		binding := slices.ContainsFunc(f.served, func(s protocol.App) bool { return s.Name == app && s.Binding })
 		inherited := slices.ContainsFunc(f.served, func(s protocol.App) bool { return s.Name == app && s.Inherited })
@@ -126,7 +128,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		tools := string(running["tools.py"])
+		tools := string(running.files["tools.py"])
 		writeJSON(w, json.RawMessage(strings.NewReplacer(`"lookup"`, `"lookup_`+tools+`"`, `"description":"alpha"`, `"description":"`+tools+`"`).Replace(servedContract)))
 	}, protocol.ToolGetAppContract)
 	session := func() protocol.SessionResponse {
@@ -162,7 +164,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 		case tool == protocol.ToolCreateSession:
 			f.creates++
 			f.served = append(input.Apps, protocol.App{Name: "linear", Inherited: true, Remote: &protocol.Remote{URL: "https://linear.example/mcp"}})
-			f.running = map[string]map[string][]byte{}
+			f.running = map[string]sentSource{}
 			if f.ambiguous {
 				panic(http.ErrAbortHandler)
 			}
@@ -206,7 +208,12 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 			answer(w, r)
 			return
 		}
-		f.running[sent.App] = sent.files
+		if f.mountless && sent.Mount != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"code":"invalid_request","message":"json: unknown field \"mount\""}}`)
+			return
+		}
+		f.running[sent.App] = sent
 		writeJSON(w, protocol.ReloadAppResult{Output: installed})
 	})
 	h.start(t)
@@ -286,8 +293,18 @@ func failInstall(w http.ResponseWriter, _ *http.Request) {
 	_, _ = io.WriteString(w, installFailure)
 }
 
+func unconfirmed(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusServiceUnavailable)
+}
+
+// answers has the next reloads answered in turn, in the pod's place.
+func (f *reloadFixture) answers(in ...http.HandlerFunc) {
+	if f.reload = nil; len(in) > 0 {
+		f.reload = func(w http.ResponseWriter, r *http.Request) { f.answers(in[1:]...); in[0](w, r) }
+	}
+}
+
 func TestDevSaves(t *testing.T) {
-	unconfirmed := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }
 	expired := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) }
 	stalled := func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }
 	for _, tc := range []struct {
@@ -341,6 +358,182 @@ func TestDevSaves(t *testing.T) {
 	}
 }
 
+// pagedApp is what the app alpha has beside its server when holon-ui builds a page for it: the page, and a hook.
+var pagedApp = map[string]string{
+	"alpha/server.py": "import mcp\n", "alpha/hooks/pre-deploy.py": "def run():\n    pass\n", "alpha/ui/index.html": "first", "alpha/ui/old.ts": "first",
+	"alpha/package.json":   `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-ui":"0.0.1"}}`,
+	"alpha/vite.config.ts": "import { holon } from \"holon-ui/vite\";\n",
+}
+
+// asks lists what each of reloads asks of a pod: to run the hook, and to build the page or serve it at a mount.
+func asks(reloads []sentSource) string {
+	var all []string
+	for _, r := range reloads {
+		var steps []string
+		if r.Hook {
+			steps = append(steps, "hook")
+		}
+		if r.Page {
+			steps = append(steps, "page"+r.Mount)
+		}
+		all = append(all, "["+strings.Join(steps, " ")+"]")
+	}
+	return strings.Join(all, " ")
+}
+
+func TestDevHasThePodServeThePage(t *testing.T) {
+	const manifest, tools, config = manifestFileName, "alpha/tools.py", "alpha/vite.config.ts"
+	otherPage := map[string]string{config: "export default {};\n"}
+	type save struct {
+		file, content string
+		failures      []http.HandlerFunc
+		asks          string
+	}
+	for _, tc := range []struct {
+		name      string
+		files     map[string]string
+		args      []string
+		mountless bool
+		asks      string
+		saves     []save
+	}{
+		{name: "at the app's name", asks: "[hook] [page/alpha/]", saves: []save{{file: tools, content: "second", asks: "[hook page/alpha/] [page/alpha/]"}}},
+		{
+			name: "at the app's mount", files: map[string]string{manifest: alphaManifest + "  mount: /docs\n"}, asks: "[hook] [page/docs/]",
+			saves: []save{{file: manifest, content: alphaManifest + "  mount: /\n", asks: "[page/]"}},
+		},
+		{name: "but not in a session that outlives the command", args: []string{"--detach"}, asks: "[hook] [page]"},
+		{name: "but not if something else than holon-ui builds it", files: otherPage, asks: "[hook] [page]"},
+		{
+			name: "but not once a pod took a save only without a mount", mountless: true, asks: "[hook] [page/alpha/] [page]",
+			saves: []save{{file: tools, content: "second", asks: "[hook page] [page]"}, {file: tools, content: "third", failures: []http.HandlerFunc{failInstall}, asks: "[hook page]"}},
+		},
+		{
+			name: "and tries a save that fails without a mount too, but only until one with a mount succeeds", files: otherPage, asks: "[hook] [page]",
+			saves: []save{
+				{file: config, content: pagedApp[config], failures: []http.HandlerFunc{failInstall, failInstall}, asks: "[hook page/alpha/] [hook page]"},
+				{file: tools, content: "second", failures: []http.HandlerFunc{unconfirmed, unconfirmed}, asks: "[hook page/alpha/] [hook page/alpha/]"},
+				{file: tools, content: "third", asks: "[hook page/alpha/] [page/alpha/]"},
+				{file: tools, content: "fourth", failures: []http.HandlerFunc{failInstall}, asks: "[hook page/alpha/]"},
+				{file: tools, content: "fifth", asks: "[hook page/alpha/] [page/alpha/]"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newReloadFixture(t, true, map[string]string{manifest: alphaManifest}, pythonApp("alpha", "alpha", ""), pagedApp, tc.files)
+				f.mountless = tc.mountless
+				f.start(tc.args...)
+				defer func() { _ = f.stop() }()
+				f.await(time.Second, func() bool { return strings.Contains(f.stdout.String(), "\nReady\n") })
+				if got := asks(f.reloadRequests()); got != tc.asks {
+					t.Fatalf("the start asked for %s, want %s", got, tc.asks)
+				}
+				for _, save := range tc.saves {
+					line, before := "alpha ready", f.reloadRequests()
+					if save.failures != nil {
+						line = "alpha failed"
+					}
+					f.update(func() { f.answers(save.failures...) })
+					f.save(map[string]string{save.file: save.content}, line)
+					after := f.reloadRequests()
+					if got := asks(after[len(before):]); got != save.asks {
+						t.Fatalf("%s as %q asked for %s, want %s; stderr=%q", save.file, save.content, got, save.asks, f.stderr.String())
+					}
+					f.lock(func() {
+						if pod := f.running["alpha"]; (save.failures == nil) != (pod.Source == after[len(after)-1].Source) {
+							t.Fatalf("after %s as %q, for which holon dev printed %q, the pod runs %q", save.file, save.content, line, pod.files)
+						}
+					})
+				}
+			})
+		})
+	}
+}
+
+func TestDevLeavesTheAppAloneWhenOnlyItsPageChanges(t *testing.T) {
+	const updating, building = "alpha updating page\nalpha ready ", "alpha building\n"
+	client := func(f *reloadFixture) string {
+		data, _ := os.ReadFile(filepath.Join(f.root, "alpha/generated/holon-ui/index.mjs"))
+		return string(data)
+	}
+	for _, tc := range []struct {
+		name      string
+		mountless bool
+		mount     string
+	}{
+		{name: "that the pod serves", mount: "/alpha/"},
+		{name: "that the pod builds", mountless: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newReloadFixture(t, true, map[string]string{manifestFileName: alphaManifest + betaApp}, pythonApp("alpha", "alpha", ""), pagedApp, pythonApp("beta", "beta", ""))
+				f.mountless = tc.mountless
+				f.start()
+				defer func() { _ = f.stop() }()
+				f.watching()
+				page := "[page" + tc.mount + "]"
+				for _, step := range []struct {
+					files        map[string]string
+					removed      []string
+					asks, prints string
+				}{
+					{files: map[string]string{"alpha/ui/index.html": "second"}, asks: page, prints: updating},
+					{files: map[string]string{"alpha/ui/index.html": "third", "alpha/tools.py": "second"}, asks: "[hook page" + tc.mount + "] " + page, prints: building},
+					{files: map[string]string{"alpha/ui/main.ts": "first", "alpha/vite.config.ts": pagedApp["alpha/vite.config.ts"] + "\n"}, removed: []string{"alpha/ui/old.ts"}, asks: page, prints: updating},
+					{files: map[string]string{"alpha/uipage.py": "first"}, asks: "[hook page" + tc.mount + "]", prints: building},
+				} {
+					var contracts int
+					f.lock(func() { contracts = f.contracts })
+					sent, printed := len(f.reloadRequests()), len(f.stderr.String())
+					f.save(step.files, "alpha ready", step.removed...)
+					if got, output := asks(f.reloadRequests()[sent:]), f.stderr.String()[printed:]; got != step.asks || !strings.HasPrefix(output, step.prints) {
+						t.Fatalf("a save of %v asked for %s, want %s, and printed %q", step.files, got, step.asks, output)
+					}
+					f.lock(func() {
+						if read := f.contracts != contracts; read != (step.prints == building) {
+							t.Fatalf("a save of %v had contracts read: %t", step.files, read)
+						}
+						pod := f.running["alpha"].files
+						for name, content := range step.files {
+							if string(pod[strings.TrimPrefix(name, "alpha/")]) != content {
+								t.Fatalf("after a save of %s the pod runs %q", name, pod)
+							}
+						}
+						if _, held := pod["ui/old.ts"]; held && step.removed != nil {
+							t.Fatal("the pod still holds a page file that was removed")
+						}
+					})
+				}
+				if !strings.Contains(client(f), "lookup_second") {
+					t.Fatalf("the page's client is %s", client(f))
+				}
+			})
+		})
+	}
+	t.Run("but generates types that were removed", func(t *testing.T) {
+		withReload(t, true, []map[string]string{pagedApp}, func(t *testing.T, f *reloadFixture) {
+			ok(t, os.RemoveAll(filepath.Join(f.root, "alpha/generated/holon-ui")))
+			f.save(nil, "", "alpha/generated")
+			if client(f) == "" {
+				t.Fatal("the page has no client")
+			}
+		})
+	})
+	t.Run("but generates the types that an earlier save left out of date", func(t *testing.T) {
+		withReload(t, true, []map[string]string{{manifestFileName: alphaManifest + betaApp}, pagedApp, pythonApp("beta", "beta", "")}, func(t *testing.T, f *reloadFixture) {
+			f.save(map[string]string{"alpha/tools.py": "second"}, "beta failed", "beta/uv.lock")
+			if strings.Contains(client(f), "lookup_second") {
+				t.Fatal("types were generated while an app failed")
+			}
+			f.save(map[string]string{"alpha/ui/index.html": "second"}, "alpha ready")
+			if !strings.Contains(client(f), "lookup_second") {
+				t.Fatalf("the page's client is %s", client(f))
+			}
+		})
+	})
+}
+
 func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -348,7 +541,7 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 		creates int
 	}{
 		{name: "a reload that fails is not reported ready", creates: 1, between: func(_ *testing.T, f *reloadFixture) { f.reload = failInstall }},
-		{name: "an app that no longer runs is started", creates: 1, between: func(_ *testing.T, f *reloadFixture) { f.running = map[string]map[string][]byte{} }},
+		{name: "an app that no longer runs is started", creates: 1, between: func(_ *testing.T, f *reloadFixture) { f.running = map[string]sentSource{} }},
 		{name: "the same apps from another directory start their own session", creates: 2, between: func(t *testing.T, f *reloadFixture) {
 			moved := filepath.Join(t.TempDir(), "elsewhere")
 			ok(t, os.Rename(f.root, moved))
@@ -429,7 +622,7 @@ func TestDevResumesTheAppsAnEarlierRunStarted(t *testing.T) {
 			t.Helper()
 			resume(tools)
 			f.mu.Lock()
-			running := f.running["alpha"]
+			running := f.running["alpha"].files
 			f.mu.Unlock()
 			if string(running["tools.py"]) != tools || !hasClient(running, "generated/holon-ui", "lookup_"+tools) {
 				t.Fatalf("after an edit to %q alpha runs %q without generated client", tools, running["tools.py"])

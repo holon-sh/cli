@@ -255,11 +255,31 @@ type devLoop struct {
 	manifest           manifestSpec
 	started            time.Time
 	session            protocol.SessionResponse
+	attached           bool // the run goes on once the apps are ready, and sends their saves
 	unapplied, rollout bool
-	sent, hooked       map[string]string
+	stale              bool  // a contract may have changed since types were last generated
+	mounts             *bool // whether pods take a mount, known once a save that asked for one has succeeded
+	sent               map[string]heldSource
+	hooked             map[string]string
 	prepared           map[string]*typegen.Prepared
 	served             map[string]bool
 	unlock             func()
+}
+
+// heldSource is what an app's pod was last sent. It is empty for an app that an earlier run sent.
+type heldSource struct {
+	page  bool   // whether the pod was asked for the page
+	mount string // where the pod was asked to serve it
+	// files digests the source without what only the page is made from, which pageFiles digests.
+	files, pageFiles string
+}
+
+// changesPage reports whether next differs from h only in what the page is made from, on which neither the app's
+// contract nor its hook depends.
+func (h heldSource) changesPage(next heldSource) bool {
+	changed := h.pageFiles != next.pageFiles
+	h.pageFiles = next.pageFiles
+	return changed && h == next
 }
 
 type sessionRead struct {
@@ -272,7 +292,7 @@ func (d *devLoop) filterApps(drop func(manifestApp) bool) []manifestApp {
 }
 
 func (d *devLoop) markBuilding(apps []protocol.App) {
-	d.rollout = true
+	d.rollout, d.stale = true, true
 	for _, app := range apps {
 		d.output.status(app.Name, "building", ansi.ProgramStateWorking)
 	}
@@ -433,7 +453,7 @@ func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 		}
 		rewatch = watchChanged
 	}
-	if len(change.contexts) != 0 && d.reload(ctx, d.filterApps(func(app manifestApp) bool { return !change.contexts[app.Path] })) && !d.rollout {
+	if len(change.contexts) != 0 && d.reload(ctx, d.filterApps(func(app manifestApp) bool { return !change.contexts[app.Path] })) && d.stale && !d.rollout {
 		d.regenerate(ctx)
 	}
 	if !d.rollout {
@@ -567,6 +587,7 @@ func (m *Client) appDocument(ctx context.Context, session, app string) (*typegen
 
 func (d *devLoop) regenerate(ctx context.Context) bool {
 	err := d.generate(ctx)
+	d.stale = err != nil
 	if errors.Is(err, errUnstarted) {
 		return false
 	}
@@ -576,7 +597,7 @@ func (d *devLoop) regenerate(ctx context.Context) bool {
 
 func (d *devLoop) clearSeeded() bool {
 	seeded := len(d.sent)
-	maps.DeleteFunc(d.sent, func(_, sent string) bool { return sent == "" })
+	maps.DeleteFunc(d.sent, func(_ string, sent heldSource) bool { return sent == heldSource{} })
 	return len(d.sent) != seeded
 }
 
@@ -591,11 +612,11 @@ func (d *devLoop) generate(ctx context.Context) error {
 			if sent, running := d.sent[app.Name]; running && !app.resolved.Binding {
 				if answer, err := d.manager.appContract(ctx, d.session.Name, app.Name); err == nil {
 					served[app.Name] = answer
-				} else if sent != "" {
+				} else if sent != (heldSource{}) {
 					return fmt.Errorf("%s: %w", app.Name, err)
 				}
 			}
-			if app.Path != "" && d.sent[app.Name] == "" {
+			if app.Path != "" && d.sent[app.Name] == (heldSource{}) {
 				pending[app.Name] = true
 			}
 		}
@@ -708,28 +729,58 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", app.Name, err)
 	}
-	// The pod restarts the app for a page it is asked to build, so an app without a page does not ask.
-	reload := runtimecontract.Reload{
-		Page: d.served[app.Name] && len(steps.Build) != 0,
-		Hook: steps.Hook != nil && d.hooked[app.Name] != fp,
+	// The pod restarts the app for a page it is asked to build, so an app without a page does not ask. A mount asks it to
+	// serve the page instead, for as long as the page is being developed.
+	reload := runtimecontract.Reload{Page: d.served[app.Name] && len(steps.Build) != 0}
+	if d.attached && reload.Page && len(steps.Serve) != 0 && (d.mounts == nil || *d.mounts) {
+		reload.Mount = browserURL("", app.resolved.App)
 	}
-	digester := digest.SHA256.Digester()
-	_, _ = fmt.Fprintln(digester.Hash(), reload.Page)
-	if err := writeStableTar(ctx, digester.Hash(), typegen.TypeOnly, root); err != nil {
+	next := heldSource{page: reload.Page, mount: reload.Mount}
+	if next.files, err = digestSource(ctx, root, slices.Concat(steps.Page, typegen.TypeOnly)); err != nil {
 		return err
 	}
-	sent := digester.Digest().String()
-	if sent == d.sent[app.Name] {
+	pageOnly := []string{"**"}
+	for _, name := range steps.Page {
+		pageOnly = append(pageOnly, "!"+name)
+	}
+	if next.pageFiles, err = digestSource(ctx, root, slices.Concat(pageOnly, typegen.TypeOnly)); err != nil {
+		return err
+	}
+	last := d.sent[app.Name]
+	page := last.changesPage(next)
+	// A save that changes nothing here may have removed the generated clients, which are then to be written again.
+	d.stale = d.stale || !page
+	if next == last {
 		return nil
 	}
-	d.output.status(app.Name, "building", ansi.ProgramStateWorking)
+	status := "building"
+	if page {
+		status = "updating page"
+	}
+	reload.Hook = steps.Hook != nil && !page && d.hooked[app.Name] != fp
+	d.output.status(app.Name, status, ansi.ProgramStateWorking)
 	upload := &imageUpload{buildOptions: d.buildOptions, apps: []string{app.Name}}
 	var result protocol.ReloadAppResult
-	if reload.Source, err = upload.overlay(ctx, app.Name, root); err == nil {
-		err = d.manager.postSource(ctx, d.session.Name, app.Name, "source", reload, &result)
+	post := func() error {
+		err := d.manager.postSource(ctx, d.session.Name, app.Name, "source", reload, &result)
 		// The pod may have recorded a save that it could not confirm. It then runs that save, and answers at once.
 		if failure, ok := errors.AsType[*httpError](err); ok && failure.StatusCode == http.StatusServiceUnavailable {
 			err = d.manager.postSource(ctx, d.session.Name, app.Name, "source", reload, &result)
+		}
+		return err
+	}
+	if reload.Source, err = upload.overlay(ctx, app.Name, root); err == nil {
+		err = post()
+		if reload.Mount != "" && d.mounts == nil {
+			// A pod that does not know mounts refuses the whole request. A save that fails to install or start gets
+			// the same status, and fails again without the mount.
+			if HTTPStatus(err) == http.StatusBadRequest {
+				reload.Mount, next.mount = "", ""
+				err = post()
+			}
+			if err == nil {
+				d.mounts = new(reload.Mount != "")
+			}
 		}
 	}
 	if err != nil {
@@ -737,7 +788,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 		delete(d.hooked, app.Name)
 		return err
 	}
-	d.sent[app.Name] = sent
+	d.sent[app.Name] = next
 	if steps.Hook == nil {
 		delete(d.hooked, app.Name)
 	} else {
@@ -745,6 +796,13 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	}
 	_, _ = io.WriteString(d.output.logs(), result.Output)
 	return nil
+}
+
+// digestSource digests what root holds but for excluded.
+func digestSource(ctx context.Context, root string, excluded []string) (string, error) {
+	digester := digest.SHA256.Digester()
+	err := writeStableTar(ctx, digester.Hash(), excluded, root)
+	return digester.Digest().String(), err
 }
 
 func writeStableTar(ctx context.Context, w io.Writer, excluded []string, roots ...string) error {
