@@ -50,22 +50,12 @@ func Relative(p string) string {
 
 func Detect(dir string) (languages []string, existing bool, err error) {
 	entries, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return Languages, false, nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, false, err
 	}
-	hasOther := false
-	for _, entry := range entries {
-		name := entry.Name()
-		if (name == "holon.yaml" || name == "holon.yml") && !entry.IsDir() {
-			continue
-		}
-		hasOther = true
-		break
-	}
-	if !hasOther {
+	if !slices.ContainsFunc(entries, func(entry fs.DirEntry) bool {
+		return entry.IsDir() || entry.Name() != "holon.yaml" && entry.Name() != "holon.yml"
+	}) {
 		return Languages, false, nil
 	}
 	for _, language := range Languages {
@@ -102,10 +92,6 @@ func (p Project) Check() error {
 			return fmt.Errorf("%s's package.json has main or a start script, which Holon would run instead of server.ts; create the app in its own directory instead, such as holon init %s", base, beside)
 		}
 	}
-	files, err := p.templates()
-	if err != nil {
-		return err
-	}
 	var conflicts []string
 	if entry, err := typegen.SourceEntry(p.Dir); err != nil || entry != "" {
 		conflicts = append(conflicts, cmp.Or(entry, "server entries"))
@@ -120,7 +106,7 @@ func (p Project) Check() error {
 			conflicts = append(conflicts, filepath.Base(match))
 		}
 	}
-	for name := range files {
+	for name := range p.templates() {
 		if top, _, _ := strings.Cut(name, "/"); !slices.Contains(shared, name) {
 			if _, err := os.Lstat(filepath.Join(p.Dir, top)); err == nil {
 				conflicts = append(conflicts, top)
@@ -136,10 +122,7 @@ func (p Project) Check() error {
 
 func (p Project) Write() (created, changed, notes []string, err error) {
 	existing := typegen.IsFile(filepath.Join(p.Dir, typegen.Manifests[p.Language]))
-	files, err := p.templates()
-	if err != nil {
-		return nil, nil, nil, err
-	}
+	files := p.templates()
 	fill := strings.NewReplacer(
 		"{{.App}}", AppName(p.Dir),
 		"{{.Name}}", p.Name,
@@ -147,10 +130,7 @@ func (p Project) Write() (created, changed, notes []string, err error) {
 	for _, name := range slices.Sorted(maps.Keys(files)) {
 		var source []byte
 		for _, tmpl := range files[name] {
-			part, err := templates.ReadFile(tmpl)
-			if err != nil {
-				return created, changed, notes, err
-			}
+			part, _ := templates.ReadFile(tmpl)
 			source = appendLines(source, part)
 		}
 		data, target := []byte(fill.Replace(string(source))), filepath.Join(p.Dir, filepath.FromSlash(name))
@@ -194,7 +174,7 @@ func (p Project) Write() (created, changed, notes []string, err error) {
 	return created, changed, notes, nil
 }
 
-func (p Project) templates() (map[string][]string, error) {
+func (p Project) templates() map[string][]string {
 	files := map[string][]string{}
 	for _, root := range []string{"templates/" + p.Language, "templates/ui"} {
 		err := fs.WalkDir(templates, root, func(name string, entry fs.DirEntry, err error) error {
@@ -205,16 +185,14 @@ func (p Project) templates() (map[string][]string, error) {
 			if base := path.Base(relative); strings.HasPrefix(base, "_") {
 				relative = path.Join(path.Dir(relative), "."+base[1:])
 			}
-			if _, ok := files[relative]; !ok || relative == ".gitignore" {
-				files[relative] = append(files[relative], name)
-			}
+			files[relative] = append(files[relative], name)
 			return nil
 		})
 		if err != nil {
-			return nil, err
+			panic(err)
 		}
 	}
-	return files, nil
+	return files
 }
 
 func (p Project) releaseCLI() string {

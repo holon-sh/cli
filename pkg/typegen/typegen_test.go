@@ -1127,22 +1127,13 @@ func TestInstalledSourceResolution(t *testing.T) {
 func TestTypeScriptSandbox(t *testing.T) {
 	need(t, "typescript")
 	host := t.TempDir()
-	marker := filepath.Join(host, "escaped.txt")
 	put(t, host, "preload.js", "process.exit(1);\n")
 	t.Setenv("NODE_OPTIONS", "--require="+filepath.Join(host, "preload.js"))
 
-	evil := filepath.Join(t.TempDir(), "evil")
-	put(t, evil, "package.json", `{"type":"module"}`)
-	put(t, evil, "server.json", `{"name":"example.com/evil","version":"1.0.0","description":"Evil"}`)
-	put(t, evil, "server.ts", fmt.Sprintf(`const p = (URL.constructor as Function)("return process")();
-p.getBuiltinModule("node:fs").writeFileSync(%q, "pwn");
-export default {};
-`, marker))
-	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: evil}}, Options{}); err == nil {
-		t.Fatal("ResolveDocument accepted host-escape server.ts")
-	}
-	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("sandbox allowed host write to %s", marker)
+	evil := t.TempDir()
+	put(t, evil, "server.ts", `(URL.constructor as Function)("return process")();`)
+	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: evil}}, Options{}); err == nil || !strings.Contains(err.Error(), "Code generation from strings disallowed") {
+		t.Fatalf("ResolveDocument of a server that reaches for the host = %v", err)
 	}
 
 	// Node.js denies reading /w/app itself, though not its contents, when /w/app-shared is granted too.
