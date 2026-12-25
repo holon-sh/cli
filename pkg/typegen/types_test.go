@@ -526,8 +526,8 @@ await apps.reports.order_placed.watch({ store: "sf" }, ({ orders }) => console.l
 const placed = await apps.reports.events.subscribe("order_placed", { store: "sf" }, { cursor: null, signal });
 for await (const { data } of placed) console.log(data.sku.trim(), placed.cursor);
 await run.cancel();
-const { app } = await connect();
-console.log((await (await app.export_orders.start({ store: "sf" })).result()).url);
+const { app, view } = await connect();
+if (!view) console.log((await (await app.export_orders.start({ store: "sf" })).result()).url);
 `)
 	accepts(t, app)
 	rejectsEachLine(t, app, "wrong.ts", "import { apps } from \"#holon-sh\";\n",
@@ -544,11 +544,11 @@ func TestPythonFunctions(t *testing.T) {
 	app := pythonApp(t)
 	needFunctions(t, app, filepath.Join(app, ".venv", "bin", "python"), "-c", "from holon.client import EventCall")
 	generateReports(t, app, TargetPy)
-	put(t, app, "main.py", `from holon.apps import apps
+	put(t, app, "main.py", `from holon.apps import Outputs, apps
 from holon.client import Done, Task, Working, prepare, start, subscribe, task, watch
 async def main(saved: str | None) -> None:
     held: str = (await apps.reports.export_orders(store="sf"))["url"]
-    run: Task[apps.reports.Outputs.export_orders] = await start(apps.reports.export_orders, store="sf")
+    run: Task[Outputs.reports.export_orders] = await start(apps.reports.export_orders, store="sf")
     match await task(apps.as_app().reports.export_orders, run.id).status():
         case Done(value=export):
             print(export["url"].strip(), held)

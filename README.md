@@ -118,7 +118,7 @@ report = await run.result()
 await task(apps.reports.export_orders, run.id).cancel()
 
 async for orders in watch(apps.shop.orders, store="sf"):
-    print(orders["result"])
+    print(orders["orders"])
 
 async for event in await subscribe(apps.shop.order_placed, store="sf"):
     print(event.data["sku"])
@@ -141,7 +141,7 @@ await apps.shop.orders.watch({ store: "sf" }, ({ orders }) => console.log(orders
 for await (const { data } of await apps.shop.events.subscribe("orderPlaced", { store: "sf" })) console.log(data.sku);
 
 await apps.shop.placeOrder.start({ sku: "mug" });
-// error TS2339: Property 'start' does not exist on type 'Tool<{ sku: string; }, { id: string; sku: string; }>'.
+// error TS2339: Property 'start' does not exist on type '((input: MembersWithFiles<{ sku: string; }, File>, options?: ToolCallOptions | undefined) => Promise<{ id: number; }>) & Preparable<...>'.
 ```
 
 </details>

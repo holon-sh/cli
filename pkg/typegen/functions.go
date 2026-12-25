@@ -259,8 +259,8 @@ import (
 )
 
 // plain gives the runtime a typed call that it can make with a Caller of its own.
-func plain[Input, Output any](method func(Client, context.Context, Input) (Output, error)) func(context.Context, holon.Caller, Input) (Output, error) {
-	return func(ctx context.Context, caller holon.Caller, input Input) (Output, error) {
+func plain[Input, Output any](method func(Client, context.Context, Input) (Output, error)) func(context.Context, holon.ToolCaller, Input) (Output, error) {
+	return func(ctx context.Context, caller holon.ToolCaller, input Input) (Output, error) {
 		return method(Client{Caller: caller}, ctx, input)
 	}
 }
