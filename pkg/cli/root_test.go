@@ -35,7 +35,7 @@ func run(t *testing.T, wantErr bool, args ...string) string {
 func runCLI(t *testing.T, wantErr bool, args ...string) (string, error) {
 	t.Helper()
 	var output bytes.Buffer
-	command := NewCommand("test", func(context.Context, string) (string, error) { return "signed-in", nil })
+	command := NewCommand("test", func(context.Context, string) (string, error) { return "signed-in", nil }, nil)
 	command.SetArgs(args)
 	command.SetIn(strings.NewReader(""))
 	command.SetOut(&output)
