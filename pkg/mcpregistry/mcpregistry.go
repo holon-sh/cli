@@ -151,6 +151,15 @@ func (d *Descriptor) ValidateLocal() error {
 func ParseDescriptor(data []byte) (*Descriptor, error)      { return parseDescriptor(data, false) }
 func ParseLocalDescriptor(data []byte) (*Descriptor, error) { return parseDescriptor(data, true) }
 
+// ReadDescriptor reads the server.json at file, which must be a regular file.
+func ReadDescriptor(file string) (*Descriptor, error) {
+	data, err := clientutil.ReadRegularFile(file, "server descriptor", MaxDescriptorBytes)
+	if err != nil {
+		return nil, err
+	}
+	return ParseLocalDescriptor(data)
+}
+
 func parseDescriptor(data []byte, strict bool) (*Descriptor, error) {
 	var raw struct {
 		Descriptor

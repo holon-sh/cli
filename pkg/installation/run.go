@@ -24,6 +24,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/holon-sh/cli/internal/clientutil"
+	"github.com/holon-sh/cli/internal/manifest"
 	"github.com/holon-sh/cli/pkg/cli"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
@@ -109,16 +110,15 @@ func resolveManifestFileIn(arg, workDir string) (manifestSpec, error) {
 	if err != nil {
 		return manifestSpec{}, fmt.Errorf("resolve config file: %w", err)
 	}
-	data, err := clientutil.ReadRegularFile(absolute, "manifest", 0)
+	file := canonicalFile(absolute)
+	project, err := manifest.Read(file)
 	if err != nil {
-		return manifestSpec{}, fmt.Errorf("read manifest %s: %w", absolute, err)
+		return manifestSpec{}, err
 	}
-	absolute = canonicalFile(absolute)
-	spec, err := parseManifest(data, absolute)
-	spec.startDir = startDir
-	spec.defaultApp = defaultApp
-	spec.explicitFile = explicitFile
-	return spec, err
+	return manifestSpec{
+		Origin: project.Origin, Apps: manifestApps(project.Apps), file: file, baseDir: filepath.Dir(file), discovers: len(project.Apps) == 0,
+		startDir: startDir, defaultApp: defaultApp, explicitFile: explicitFile,
+	}, nil
 }
 
 func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config commandConfig, devOpts devOptions) error {
