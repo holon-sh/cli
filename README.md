@@ -102,6 +102,50 @@ await apps.huggingface.hub_search({ query: "llama" });
 
 </details>
 
+### Tasks, events and watches
+
+An app's function has more than a plain call when its declaration says so. A function declared with `task: true` can be started and collected later, a read can be watched, and a read with `now` is an event to subscribe to. The generated types follow the declaration, so anything else is a type error.
+
+<details open>
+<summary><h4>Python</h4></summary>
+
+```python
+from holon.apps import apps
+from holon.client import start, subscribe, task, watch
+
+run = await start(apps.reports.export_orders, store="sf")
+report = await run.result()
+await task(apps.reports.export_orders, run.id).cancel()
+
+async for orders in watch(apps.shop.orders, store="sf"):
+    print(orders["result"])
+
+async for event in await subscribe(apps.shop.order_placed, store="sf"):
+    print(event.data["sku"])
+```
+
+</details>
+
+<details open>
+<summary><h4>TypeScript</h4></summary>
+
+```ts
+import { apps } from "#holon-sh";
+
+const run = await apps.reports.exportOrders.start({ store: "sf" });
+const report = await run.result();
+await apps.reports.exportOrders.task(run.id).cancel();
+
+await apps.shop.orders.watch({ store: "sf" }, ({ orders }) => console.log(orders));
+
+for await (const { data } of await apps.shop.events.subscribe("orderPlaced", { store: "sf" })) console.log(data.sku);
+
+await apps.shop.placeOrder.start({ sku: "mug" });
+// error TS2339: Property 'start' does not exist on type 'Tool<{ sku: string; }, { id: string; sku: string; }>'.
+```
+
+</details>
+
 ### Development Servers
 
 Let's say you have a server that you're still developing, and it's not in any [MCP Registry](https://modelcontextprotocol.io/registry/about) yet.
