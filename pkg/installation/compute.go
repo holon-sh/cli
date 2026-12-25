@@ -2,6 +2,7 @@ package installation
 
 import (
 	"strings"
+	"unicode"
 
 	"github.com/holon-sh/protocol"
 )
@@ -45,10 +46,18 @@ func (c sessionCompute) lines(app string) []string {
 	return lines
 }
 
-// text is the notice as the installation wrote it, with its output indented under it.
+// text is the notice as the installation wrote it, with its output indented under it. The output began as an app's
+// log, so no control character but its line breaks and tabs reaches a terminal, or the reader of a preview's progress,
+// which takes a carriage return for the end of a line.
 func (n notice) text() string {
-	if n.Output == "" {
+	output := strings.TrimRight(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) && r != '\n' && r != '\t' {
+			return -1
+		}
+		return r
+	}, n.Output), "\n")
+	if output == "" {
 		return n.Message
 	}
-	return n.Message + "\n  " + strings.ReplaceAll(strings.TrimRight(n.Output, "\n"), "\n", "\n  ")
+	return n.Message + "\n  " + strings.ReplaceAll(output, "\n", "\n  ")
 }

@@ -342,7 +342,7 @@ func TestAppCommands(t *testing.T) {
 		var hookFailure string
 		const exited = "chat exited with code 139 in session s-one 2 minutes ago."
 		died := sessionCompute{Apps: []appCompute{{App: "chat", Notices: []notice{
-			{Reason: "exit", LastAt: time.Now().Add(-2 * time.Minute).Format(time.RFC3339), Message: exited, Output: "Error: boom\n    at main (/app/index.js:5:11)\n"},
+			{Reason: "exit", LastAt: time.Now().Add(-2 * time.Minute).Format(time.RFC3339), Message: exited, Output: "\aError: boom\r\n    at main (/app/index.js:5:11)\n"},
 		}}}}
 		h.control.on(func(w http.ResponseWriter, _ *http.Request) {
 			items := []any{sessionAnswer{sessions[0], died}}

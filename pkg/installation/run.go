@@ -922,7 +922,8 @@ func (o *progressOutput) notices(compute sessionCompute) {
 	defer o.mu.Unlock()
 	for _, app := range compute.Apps {
 		for _, n := range app.Notices {
-			if key := app.App + " " + n.Phase + " " + n.Reason; o.found[key] != n.LastAt {
+			key := app.App + " " + n.Phase + " " + n.Reason
+			if at, shown := o.found[key]; !shown || at != n.LastAt {
 				o.found[key] = n.LastAt
 				o.emitLocked(n.text()+"\n", n.text()+"\n", "")
 			}
@@ -980,7 +981,9 @@ func (o *progressOutput) finish(err error, message string) {
 	if errors.Is(err, context.Canceled) {
 		state, message = ansi.ProgramStateIdle, "Canceled"
 	} else if err != nil {
-		state, message = ansi.ProgramStateError, err.Error()
+		// The status is one line. The command prints the whole error under it, with whatever stands under its first line.
+		state = ansi.ProgramStateError
+		message, _, _ = strings.Cut(err.Error(), "\n")
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
