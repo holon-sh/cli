@@ -170,9 +170,9 @@ func TestContractOfAPathSource(t *testing.T) {
 	}
 	shop := filepath.Join(parent, "shop")
 	testfiles.Write(t, shop, map[string]string{
-		"package.json":                             `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
-		"server.py":                                pythonServer,
-		"server.json":                              `{"name":"example.com/shop","version":"1.0.0","description":"Shop"}`,
+		"package.json":                             `{"name":"@acme/orders","private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
+		"server/server.py":                         pythonServer,
+		"server/server.json":                       `{"name":"example.com/shop","version":"1.0.0","description":"Shop"}`,
 		".gitignore":                               "node_modules\n",
 		"contracts/orders/" + typegen.ContractFile: output,
 	})
@@ -559,10 +559,14 @@ esac
 
 	workspace := t.TempDir()
 	initialManifest := "apps:\n  - name: existing\n    path: existing\n"
-	testfiles.Write(t, workspace, map[string]string{"holon.yaml": initialManifest})
+	testfiles.Write(t, workspace, map[string]string{
+		"holon.yaml":          initialManifest,
+		"orders/go.mod":       "module orders\n",
+		"orders/package.json": `{"name":"@acme/orders-web","private":true}`,
+	})
 	t.Chdir(workspace)
 	out := run(t, false, "init", "orders", "--lang", "go", "--name", "io.github.acme/orders")
-	for _, want := range []string{"docker build -t <registry>/orders orders", "image: <registry>/orders@sha256:<digest>"} {
+	for _, want := range []string{"docker build -t <registry>/orders-web orders", "name: orders-web\n", "image: <registry>/orders-web@sha256:<digest>"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("workspace init output missing %q:\n%s", want, out)
 		}
@@ -581,7 +585,7 @@ esac
 		}
 		return string(out)
 	}
-	testfiles.Write(t, "orders", map[string]string{"holon.yaml": "apps:\n- name: orders\n  image: ghcr.io/example/orders@sha256:" + strings.Repeat("a", 64) + "\n"})
+	testfiles.Write(t, "orders", map[string]string{"holon.yaml": "apps:\n- name: orders-web\n  image: ghcr.io/example/orders@sha256:" + strings.Repeat("a", 64) + "\n"})
 	command("orders", "git", "init")
 	command("orders", "git", "add", "-A")
 	command("orders", "git", "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "orders")

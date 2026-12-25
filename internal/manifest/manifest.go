@@ -6,15 +6,12 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path"
 	"path/filepath"
 	"slices"
 	"strings"
 
 	"go.yaml.in/yaml/v4"
 
-	"github.com/holon-sh/cli/internal/clientutil"
-	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/scaffold"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
@@ -114,15 +111,7 @@ func DiscoverApps(dir string) ([]App, error) {
 	if err != nil {
 		return nil, err
 	}
-	var declared struct{ Name string }
-	switch data, err := clientutil.ReadRegularFile(filepath.Join(absDir, "server.json"), "server descriptor", mcpregistry.MaxDescriptorBytes); {
-	case err == nil:
-		if err := json.Unmarshal(data, &declared); err != nil {
-			return nil, fmt.Errorf("%s: %w", scaffold.Relative(filepath.Join(absDir, "server.json")), err)
-		}
-	case !errors.Is(err, fs.ErrNotExist):
-		return nil, err
-	default:
+	if _, err := os.Lstat(filepath.Join(absDir, "server.json")); errors.Is(err, fs.ErrNotExist) {
 		apps, err := discoverChildren(absDir)
 		if err != nil || !typegen.RunsFromSource(absDir) {
 			return apps, err
@@ -130,14 +119,12 @@ func DiscoverApps(dir string) ([]App, error) {
 		if len(apps) > 0 {
 			return nil, fmt.Errorf("both %s and %s look like apps: list the ones to run under apps in holon.yaml", scaffold.Relative(absDir), scaffold.Relative(apps[0].Path))
 		}
-		declared.Name = typegen.ProjectName(absDir)
 	}
-	for _, name := range []string{path.Base(declared.Name), scaffold.AppName(absDir)} {
-		if protocol.ValidAppName(name) {
-			return []App{{Name: name, Path: absDir}}, nil
-		}
+	name, err := scaffold.AppName(absDir)
+	if err != nil {
+		return nil, err
 	}
-	return nil, fmt.Errorf("%s: cannot derive a valid app name from %q or the directory's name", scaffold.Relative(absDir), declared.Name)
+	return []App{{Name: name, Path: absDir}}, nil
 }
 
 func discoverChildren(dir string) ([]App, error) {

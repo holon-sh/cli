@@ -108,17 +108,21 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		}
 		project.App = cmp.Or(project.App, name)
 	}
+	name := project.App
+	if entry, _ := typegen.SourceEntry(dir); name == "" && entry == "server.go" {
+		name, _ = scaffold.AppName(dir)
+	}
+	name = cmp.Or(name, filepath.Base(dir))
 	var consumers []typegen.Consumer
 	switch {
 	case len(servers) > 0:
-		c, err := consumer(project.App, dir, nil, servers, resolve, requireRuntime, allowInstalled)
+		c, err := consumer(name, dir, nil, servers, resolve, requireRuntime, allowInstalled)
 		if errors.Is(err, typegen.ErrNoRuntime) {
 			err = fmt.Errorf("%w; -s names one app's dependencies, so pass that app's DIR", err)
 		}
 		return []typegen.Consumer{c}, project.File, err
 	case !found && slices.ContainsFunc(apps, func(app manifest.App) bool { return app.Path != "" }):
 	case !found:
-		name := filepath.Base(dir)
 		c, err := typegen.AppConsumer(name, dir)
 		if c != nil {
 			c, _, err = appConsumer(name, dir, project.siblings, resolve, allowInstalled)
@@ -132,7 +136,7 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 	case project.App != "" && len(apps) == 1:
 		apps[0].Name = project.App
 	default:
-		c, err := consumer(project.App, dir, project.siblings, nil, resolve, requireRuntime || len(apps) > 0, allowInstalled)
+		c, err := consumer(name, dir, project.siblings, nil, resolve, requireRuntime || len(apps) > 0, allowInstalled)
 		switch {
 		case err == nil && len(apps) == 0:
 			return []typegen.Consumer{c}, project.File, nil
@@ -331,7 +335,6 @@ func isContractOnlyDir(p string) bool {
 }
 
 func consumer(name, dir string, paths map[string]typegen.Path, servers []string, resolve, requireRuntime, allowInstalled bool) (typegen.Consumer, error) {
-	name = cmp.Or(name, typegen.ProjectName(dir), filepath.Base(dir))
 	c, d, err := appConsumer(name, dir, paths, resolve && len(servers) == 0, allowInstalled)
 	switch {
 	case err == nil && d != nil && d.Binding && (c == nil || !requireRuntime && c.Server.Dir == ""):
@@ -537,7 +540,7 @@ func newInit() *cobra.Command {
 	var language, name string
 	cmd := &cobra.Command{
 		Use: "init [DIR]", Short: "Create an app: an MCP server and the view it serves",
-		Long:    "Create an app in DIR, or the working directory: an MCP server in Go, Python or TypeScript, and a\nview it serves as an MCP App and as a page. The app is named after DIR.\n\nIn an empty or absent DIR, holon init writes a new project.\n\nholon init installs the dependencies and generates the clients. For Python and TypeScript apps, if an\nexisting holon.yaml declares an apps list, holon init adds the app there. Go apps include a Dockerfile\nand ship as image: entries in holon.yaml.",
+		Long:    "Create an app in DIR, or the working directory: an MCP server in Go, Python or TypeScript, and a\nview it serves as an MCP App and as a page. The app is named after its server.json or package,\nor after DIR.\n\nIn an empty or absent DIR, holon init writes a new project.\n\nholon init installs the dependencies and generates the clients. For Python and TypeScript apps, if an\nexisting holon.yaml declares an apps list, holon init adds the app there. Go apps include a Dockerfile\nand ship as image: entries in holon.yaml.",
 		Example: "  # A Go app in ./orders\n  holon init orders --lang go\n\n  # A Python app in ./orders\n  holon init orders --lang py\n\n  # A TypeScript app in the working directory, with its MCP server name\n  holon init --lang ts --name io.github.acme/orders\n\n  # Add an app to the Python project in the working directory\n  holon init",
 		Args:    cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -554,9 +557,9 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 	if err != nil {
 		return err
 	}
-	app := scaffold.AppName(dir)
-	if !protocol.ValidAppName(app) {
-		return fmt.Errorf("%s cannot name an app: name the directory with a lowercase DNS label, such as orders", filepath.Base(dir))
+	app, err := scaffold.AppName(dir)
+	if err != nil {
+		return err
 	}
 	languages, existing, err := scaffold.Detect(dir)
 	if err != nil {
