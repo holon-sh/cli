@@ -1270,7 +1270,7 @@ import holon "github.com/holon-sh/sdk-go"
 
 var app = holon.MustNewApp(holon.AppConfig{Page: page})
 `,
-		"page_linux.go": "package main\n\nimport \"embed\"\n\n//go:embed all:dist\nvar page embed.FS\n",
+		"page_linux.go": "package main\n\nimport \"embed\"\n\n//go:embed all:dist dist/index.html\nvar page embed.FS\n",
 	})
 	h := newRunHarness(t)
 	h.grantHost = "admin." + h.baseHost
@@ -1304,7 +1304,7 @@ var app = holon.MustNewApp(holon.AppConfig{Page: page})
 	if want := (runtimecontract.Plan{Install: install, Prepare: [][]string{compile}, Start: start}); !reflect.DeepEqual(contract.plan, want) {
 		t.Errorf("contract plan = %+v, want %+v", contract.plan, want)
 	}
-	if _, stubbed := contract.files["dist"]; !stubbed {
+	if _, stubbed := contract.files["dist/index.html"]; !stubbed {
 		t.Error("the server compiles for its contract without a stand-in for the page it embeds")
 	}
 	if want := (runtimecontract.Plan{Install: install, Prepare: [][]string{{"npm", "run", "build"}, {"rm", "-rf", "node_modules"}, compile}}); !reflect.DeepEqual(build.plan, want) {
@@ -1313,7 +1313,7 @@ var app = holon.MustNewApp(holon.AppConfig{Page: page})
 	if want := (runtimecontract.Build{Freeze: &runtimecontract.Freeze{Dependencies: start}, Run: []string{"go", "vet", "./..."}}); !reflect.DeepEqual(build.build, want) {
 		t.Errorf("build = %+v, want %+v", build.build, want)
 	}
-	if _, stubbed := build.files["dist"]; stubbed || !hasClient(build.files, "generated/holon-ui", "lookup") {
+	if _, stubbed := build.files["dist/index.html"]; stubbed || !hasClient(build.files, "generated/holon-ui", "lookup") {
 		t.Errorf("the page build holds a stand-in page (%t) or lacks its typed client", stubbed)
 	}
 	if _, _, config := assembledImage(t, h.registry, deployed[0].Image); !slices.Equal(config.Config.Entrypoint, start) || config.Config.Cmd != nil {
