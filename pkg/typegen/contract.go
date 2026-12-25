@@ -213,7 +213,7 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 				return nil, fmt.Errorf("%s: %w", method, err)
 			}
 			for _, t := range page.Tools {
-				if t.Returns = t.Meta.Function.Output; t.Returns == "object" || t.Returns == "file" {
+				if t.Returns = t.Meta.Function.Output; t.Returns == "object" {
 					t.Returns = ""
 				}
 				contract.Tools = append(contract.Tools, t.Tool)
