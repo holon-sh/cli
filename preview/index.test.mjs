@@ -108,7 +108,8 @@ test("a ready preview reports only the apps this run built, and passes apps and 
 test("a failed push reports each app's state as it changes, a failed app's output and holon's reason, and fails the job", async () => {
   const long = ["x".repeat(1500), "y".repeat(1500)];
   write("progress", [["website building\ndocs building\n", 2], [`docs failed: npm install: exit status 1\n  npm error 404\n  not found\nagent failed\n  ${long.join("\n  ")}\n`, 3]]);
-  write("fail", "holon: an app did not start from its source\n");
+  const failure = "holon: an app did not start from its source", crashed = `agent exited with code 1 in session pr-1 just now.\n  ${"z".repeat(4100)}`;
+  write("fail", `${failure}\n${crashed}\n`);
   await act({ sha: "def", fail: true });
   const failed = [
     { name: "docs", state: "failed", reason: "npm install: exit status 1", output: "npm error 404\nnot found" },
@@ -116,7 +117,7 @@ test("a failed push reports each app's state as it changes, a failed app's outpu
   ];
   assert.deepEqual(cloud.reports, [
     ...[[], ["website", "docs"].map((name) => ({ name, state: "building" })), [{ name: "website", state: "building" }, ...failed]].map((apps) => ({ ...building(...apps), sha: "def" })),
-    { state: "failed", sha: "def", kept: false, apps: [{ name: "website", state: "building" }, ...failed], error: "holon: an app did not start from its source" },
+    { state: "failed", sha: "def", kept: false, apps: [{ name: "website", state: "building" }, ...failed], error: `${failure}\n${crashed.slice(failure.length - 3999)}` },
   ]);
   const refusal = "holon: acme.holon.tools does not trust subject repo:acme/website:pull_request; connect it at https://holon.tools/cloud/?connect=acme.holon.tools";
   write("progress", "[]"); write("fail", `${refusal}\n`);
