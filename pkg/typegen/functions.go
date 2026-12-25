@@ -268,7 +268,7 @@ func (s slotFiles) pythonMarks(pkg, alias string, contract *Contract) error {
 	return nil
 }
 
-type goFunction struct{ Name, Input, Output string }
+type goFunction struct{ Name, Input, Output, Row string }
 
 var goFunctions = parseTemplate(`package {{.Package}}
 
@@ -313,8 +313,8 @@ type Events struct {
 	Caller Caller
 }
 {{range .}}
-func (e Events) {{.Name}}(ctx context.Context, input {{.Input}}) (*holon.Subscription[{{.Name}}Row], error) {
-	return holon.Subscribe[{{.Name}}Row](ctx, e.Caller, plain(Client.{{.Name}}), input)
+func (e Events) {{.Name}}(ctx context.Context, input {{.Input}}) (*holon.Subscription[{{.Row}}], error) {
+	return holon.Subscribe[{{.Row}}](ctx, e.Caller, plain(Client.{{.Name}}), input)
 }
 {{end}}{{end}}`, encoded)
 
@@ -346,7 +346,7 @@ func (client goFile) methods() map[string]goFunction {
 		ast.Inspect(f.Body, func(n ast.Node) bool {
 			if name, ok := n.(*ast.BasicLit); ok && name.Kind == token.STRING {
 				tool, _ := strconv.Unquote(name.Value)
-				methods[tool] = goFunction{f.Name.Name, client.text(f.Type.Params.List[1].Type), client.text(f.Type.Results.List[0].Type)}
+				methods[tool] = goFunction{Name: f.Name.Name, Input: client.text(f.Type.Params.List[1].Type), Output: client.text(f.Type.Results.List[0].Type)}
 			}
 			return true
 		})
@@ -354,10 +354,10 @@ func (client goFile) methods() map[string]goFunction {
 	return methods
 }
 
-// row returns the type of the items in the one list of the output named name.
-func (types goFile) row(name string) (string, error) {
+// named returns the types that a file declares.
+func (f goFile) named() map[string]ast.Expr {
 	named := map[string]ast.Expr{}
-	for _, decl := range types.Decls {
+	for _, decl := range f.Decls {
 		if d, ok := decl.(*ast.GenDecl); ok && d.Tok == token.TYPE {
 			for _, spec := range d.Specs {
 				t := spec.(*ast.TypeSpec)
@@ -365,6 +365,12 @@ func (types goFile) row(name string) (string, error) {
 			}
 		}
 	}
+	return named
+}
+
+// row returns the type of the items in the one list of the output named name.
+func (types goFile) row(name string) (string, error) {
+	named := types.named()
 	underlying := func(t ast.Expr) ast.Expr {
 		for {
 			switch at := t.(type) {
@@ -423,8 +429,12 @@ func (s slotFiles) goAbilities(pkg string, contract *Contract) error {
 			if err != nil {
 				return err
 			}
+			method.Row = method.Name + "Row"
+			for declared := types.named(); declared[method.Row] != nil; {
+				method.Row += "_"
+			}
 			// Declared beside the output, whose imports the row's type needs too.
-			s.files[pkg+"/types.go"] = fmt.Appendf(s.files[pkg+"/types.go"], "\ntype %sRow = %s\n", method.Name, row)
+			s.files[pkg+"/types.go"] = fmt.Appendf(s.files[pkg+"/types.go"], "\ntype %s = %s\n", method.Row, row)
 			data.Sources = append(data.Sources, method)
 		}
 	}
