@@ -323,9 +323,10 @@ async def get_order(id: str) -> str:
 `)
 	put(t, app, "main.py", `import asyncio, os
 from holon.apps import Apps, Inputs, InputTypes, Outputs, OutputTypes, apps, create_apps
-from holon.client import prepare
+from holon.client import ToolCall, prepare
 from holon.ext.files import File
 TYPES = (InputTypes.orders, OutputTypes.orders, Inputs.pet_shop.getPet, apps.class_.lookup)
+FIND: ToolCall = prepare(apps.class_.find, order=1)
 async def ask(orders: Apps.orders) -> Outputs.orders.get_order:
     return await orders.get_order(id="1")
 async def main() -> None:
@@ -342,7 +343,7 @@ async def main() -> None:
 asyncio.run(main())
 `)
 	class := ordersMetadata()
-	class.Schema.Tools = []Tool{lookupTool, statusTool}
+	class.Schema.Tools = []Tool{lookupTool, statusTool, {Name: "find", Input: json.RawMessage(`{"oneOf":[{"type":"object","properties":{"email":{"type":"string"}},"required":["email"]},{"type":"object","properties":{"order":{"type":"integer"}},"required":["order"]}]}`)}}
 	class.Schema.Tools[1].Name = "tasks"
 	class.Schema.Tools[0].Annotations, class.Schema.Tools[1].Annotations = json.RawMessage(`{"list":[true,null,42.5]}`), json.RawMessage(" null ")
 	for range 2 {
