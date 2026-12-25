@@ -3,6 +3,7 @@ package installation
 import (
 	"archive/tar"
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -50,9 +51,9 @@ type reloadFixture struct {
 	stop                       func() error
 	mu                         sync.Mutex
 	ready, ambiguous, failSave bool
-	upload                     http.HandlerFunc // answers the next upload in the registry's place
-	reload                     http.HandlerFunc // answers the next reload in the pod's place
-	mountless, baseless        bool             // the pods are from before reloads had a mount, or a base
+	opens, puts                []http.HandlerFunc // answer the next requests to open and to fill an upload in the registry's place
+	reload                     http.HandlerFunc   // answers the next reload in the pod's place
+	mountless, baseless        bool               // the pods are from before reloads had a mount, or a base
 	outage                     map[string]bool
 	updates, creates, revision int
 	served                     []protocol.App
@@ -116,9 +117,12 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 	}
 	h.registry.onRequest = func(w http.ResponseWriter, r *http.Request) bool {
 		var answer http.HandlerFunc
-		if r.Method == http.MethodPut {
-			f.lock(func() { answer, f.upload = f.upload, nil })
-		}
+		f.lock(func() {
+			answers := map[string]*[]http.HandlerFunc{http.MethodPost: &f.opens, http.MethodPut: &f.puts}[r.Method]
+			if answers != nil && len(*answers) != 0 {
+				answer, *answers = (*answers)[0], (*answers)[1:]
+			}
+		})
 		if answer != nil {
 			_, _ = io.Copy(io.Discard, r.Body)
 			answer(w, r)
@@ -281,11 +285,13 @@ func (f *reloadFixture) record(client *http.Client) {
 	})
 }
 
-// requested returns what holon dev asks for while it does something, when each request takes a roundTrip.
+// requested returns what holon dev asks for while it does something, when each request takes a roundTrip. Requests that
+// start together are in the order of their names.
 func (f *reloadFixture) requested(something func()) (made []request) {
 	f.lock(func() { f.requests, f.link = nil, roundTrip })
 	something()
 	f.lock(func() { made, f.link = slices.Clone(f.requests), 0 })
+	slices.SortFunc(made, func(a, b request) int { return cmp.Or(cmp.Compare(a.after, b.after), strings.Compare(a.what, b.what)) })
 	return made
 }
 
@@ -382,7 +388,7 @@ func TestDevSaves(t *testing.T) {
 		files      map[string]string
 		rule, want *protocol.AppAccess
 		inherited  bool
-		upload     http.HandlerFunc
+		puts       []http.HandlerFunc
 		reload     []http.HandlerFunc
 		saves      []map[string]string
 		lines      []string
@@ -391,8 +397,8 @@ func TestDevSaves(t *testing.T) {
 		{name: "files an editor writes while saving do nothing", saves: []map[string]string{{"alpha/.tools.py.swp": "swap", "alpha/tools.py~": "first", manifestFileName: alphaManifest + "# comment\n"}, {"alpha/tools.py": "second"}}, lines: []string{"", "alpha ready"}, reloads: 1},
 		{name: "a failed reload is reported, and the source before it is sent again", reload: []http.HandlerFunc{failInstall, failInstall}, saves: []map[string]string{{"alpha/tools.py": "second"}, {"alpha/tools.py": "first"}}, lines: []string{"alpha failed", "alpha ready"}, reloads: 3},
 		{name: "a save the installation could not confirm is sent once more", reload: []http.HandlerFunc{unconfirmed}, saves: []map[string]string{{"alpha/tools.py": "second"}}, lines: []string{"alpha ready"}, reloads: 2},
-		{name: "a source whose upload grant expires is sent whole with a new one", upload: expired, saves: []map[string]string{{"alpha/tools.py": "second"}}, lines: []string{"alpha ready"}, reloads: 1},
-		{name: "a source whose upload stalls fails, and the next save is sent", upload: stalled, saves: []map[string]string{{"alpha/tools.py": "second"}, {"alpha/tools.py": "third"}}, lines: []string{"alpha failed", "alpha ready"}, reloads: 1},
+		{name: "a source whose upload grant expires is sent whole with a new one", puts: []http.HandlerFunc{expired, expired}, saves: []map[string]string{{"alpha/tools.py": "second"}}, lines: []string{"alpha ready"}, reloads: 1},
+		{name: "a source whose upload stalls fails, and the next save is sent", puts: []http.HandlerFunc{stalled}, saves: []map[string]string{{"alpha/tools.py": "second"}, {"alpha/tools.py": "third"}}, lines: []string{"alpha failed", "alpha ready"}, reloads: 1},
 		{name: "a holon.yaml change keeps the session's rule, whose tool rule for a tool the app stops listing is reported", rule: &protocol.AppAccess{Server: &protocol.AccessRule{}, Tools: map[string]protocol.AccessRule{"lookup_first": {}}}, want: &protocol.AppAccess{Server: &protocol.AccessRule{}, Tools: map[string]protocol.AccessRule{"lookup_first": {}}}, saves: []map[string]string{{manifestFileName: alphaManifest + "# comment\n"}, {"alpha/tools.py": "second"}}, lines: []string{"alpha ready", "lookup_first"}, reloads: 1},
 		{name: "a holon.yaml change sends an app the session only inherits with the sign-in default, not production's rule", rule: &protocol.AppAccess{Server: &protocol.AccessRule{}}, inherited: true, want: &protocol.AppAccess{Server: &protocol.AccessRule{OAuth: &protocol.OAuthRequirement{}}}, saves: []map[string]string{{manifestFileName: alphaManifest + "  mount: /notes\n"}}, lines: []string{"alpha ready"}},
 	} {
@@ -402,7 +408,7 @@ func TestDevSaves(t *testing.T) {
 				var updates int
 				f.update(func() {
 					f.answers(tc.reload...)
-					f.upload, updates = tc.upload, f.updates
+					f.puts, updates = tc.puts, f.updates
 					if tc.rule != nil {
 						f.served[0].Access, f.served[0].Inherited = tc.rule, tc.inherited
 					}
@@ -415,8 +421,8 @@ func TestDevSaves(t *testing.T) {
 				}
 				f.mu.Lock()
 				defer f.mu.Unlock()
-				if f.upload != nil {
-					t.Fatal("nothing was uploaded")
+				if len(f.puts) != 0 {
+					t.Fatalf("%d uploads were not made", len(f.puts))
 				}
 				if tc.want != nil {
 					if f.updates == updates || !reflect.DeepEqual(f.served[0].Access, tc.want) {
@@ -794,6 +800,11 @@ func TestDevFindsOutWhetherPodsTakeABase(t *testing.T) {
 			if reloads := f.reloadRequests(); len(reloads) != 2 || reloads[0].Base != "" || reloads[1].Base != "" {
 				t.Fatalf("holon dev --detach sent %+v", reloads)
 			}
+			f.harness.registry.mu.Lock()
+			defer f.harness.registry.mu.Unlock()
+			if open := len(f.harness.registry.open); open != 0 {
+				t.Fatalf("holon dev --detach left %d uploads open", open)
+			}
 		})
 	})
 }
@@ -803,7 +814,7 @@ func TestDevSavesCostLittle(t *testing.T) {
 	_, _ = rand.NewChaCha8([32]byte{1}).Read(image)
 	withReload(t, true, []map[string]string{pagedApp, {"alpha/docs/image.png": string(image)}}, func(t *testing.T, f *reloadFixture) {
 		for _, content := range []string{"second", "third"} {
-			requests := f.requested(func() { f.save(map[string]string{"alpha/ui/index.html": content}, "alpha ready in 3.0 s") })
+			requests := f.requested(func() { f.save(map[string]string{"alpha/ui/index.html": content}, "alpha ready in 2.0 s") })
 			var made []string
 			for _, r := range requests {
 				// The base is from before the page's client was generated, so each save sends that too.
@@ -811,69 +822,113 @@ func TestDevSavesCostLittle(t *testing.T) {
 					t.Errorf("a save of one short file sent %d bytes with %s", r.size, r.what)
 				}
 			}
-			// It waits for the debounce and then only for these, not for the end of the session read that it cuts short.
-			if want := []string{"POST alpha upload 202 after 50ms", "PUT alpha upload 201 after 1.05s", "POST source 200 after 2.05s"}; !slices.Equal(made, want) {
+			// It waits for the debounce and then only to send the source and to have the pod take it, not for the end of the
+			// session read that it cuts short. The upload that it opens is for the next save, as its own was open.
+			if want := []string{"PUT alpha upload 201 after 50ms", "POST alpha upload 202 after 1.05s", "POST source 200 after 1.05s"}; !slices.Equal(made, want) {
 				t.Errorf("a save made the requests %q, want %q", made, want)
 			}
 		}
 	})
 }
 
-func TestDevSignsInToTheRegistryAgainWhenItHasTo(t *testing.T) {
+func TestDevRepeatsWhatItHasToOfAPush(t *testing.T) {
 	const (
 		signIn = "issue_upload_grant 200, POST alpha upload 401, "
-		push   = "POST alpha upload 202, PUT alpha upload 201, POST source 200"
+		open   = "POST alpha upload 202, "
+		push   = "PUT alpha upload 201, POST alpha upload 202 beside POST source 200"
 	)
 	refuse := func(status int) http.HandlerFunc {
 		return func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) }
 	}
+	stalled := func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }
+	elsewhere := func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "https://elsewhere.example/v2/holon/upload/alpha/blobs/uploads/1")
+		w.WriteHeader(http.StatusAccepted)
+	}
 	type save struct {
-		after  time.Duration
-		upload http.HandlerFunc
-		line   string
-		asks   string
+		after       time.Duration
+		opens, puts []http.HandlerFunc
+		line        string
+		asks        string
 	}
 	for _, tc := range []struct {
-		name  string
-		grant func(*protocol.UploadGrant)
-		saves []save
+		name   string
+		grant  func(*protocol.UploadGrant)
+		tokens bool // the registry hands out tokens, as the platform's does
+		saves  []save
 	}{
-		{name: "for each save whose grant the registry refuses", saves: []save{
-			{upload: refuse(http.StatusForbidden), line: "alpha ready", asks: "POST alpha upload 202, PUT alpha upload 403, " + signIn + push},
-			{upload: refuse(http.StatusUnauthorized), line: "alpha ready", asks: "POST alpha upload 202, PUT alpha upload 401, " + signIn + push},
+		{name: "all, with a new grant, for each save whose grant the registry refuses", saves: []save{
+			{
+				puts: []http.HandlerFunc{refuse(http.StatusForbidden), refuse(http.StatusForbidden)}, line: "alpha ready",
+				asks: "PUT alpha upload 403, " + open + "PUT alpha upload 403, " + signIn + open + push,
+			},
+			{
+				puts: []http.HandlerFunc{refuse(http.StatusUnauthorized), refuse(http.StatusUnauthorized)}, line: "alpha ready",
+				asks: "PUT alpha upload 401, " + open + "PUT alpha upload 401, " + signIn + open + push,
+			},
 			{line: "alpha ready", asks: push},
 		}},
-		{name: "after a save that it could not push", saves: []save{
-			{upload: refuse(http.StatusInternalServerError), line: "alpha failed", asks: "POST alpha upload 202, PUT alpha upload 500"},
-			{line: "alpha ready", asks: signIn + push + ", get_app_contract 200"},
+		{name: "all, with a new grant, after a save that it could not push", saves: []save{
+			{
+				puts: []http.HandlerFunc{refuse(http.StatusInternalServerError), refuse(http.StatusInternalServerError)}, line: "alpha failed",
+				asks: "PUT alpha upload 500, " + open + "PUT alpha upload 500",
+			},
+			{line: "alpha ready", asks: signIn + open + push + ", get_app_contract 200"},
 		}},
 		{
-			name:  "once its grant is about to expire",
+			name:  "all, with a new grant, once its grant is about to expire",
 			grant: func(g *protocol.UploadGrant) { g.ExpiresAt = time.Now().Add(10 * time.Minute).Format(time.RFC3339) },
-			saves: []save{{after: 9 * time.Minute, line: "alpha ready", asks: push}, {after: 45 * time.Second, line: "alpha ready", asks: signIn + push}, {line: "alpha ready", asks: push}},
+			saves: []save{{after: 9 * time.Minute, line: "alpha ready", asks: push}, {after: 45 * time.Second, line: "alpha ready", asks: signIn + open + push}, {line: "alpha ready", asks: push}},
 		},
 		{
-			name:  "for every save if its grants do not say when they expire",
+			name:  "all, with a new grant, for every save if its grants do not say when they expire",
 			grant: func(g *protocol.UploadGrant) { g.ExpiresAt = "" },
-			saves: []save{{line: "alpha ready", asks: signIn + push}, {line: "alpha ready", asks: signIn + push}},
+			saves: []save{
+				{line: "alpha ready", asks: signIn + open + "PUT alpha upload 201, POST source 200"},
+				{line: "alpha ready", asks: signIn + open + "PUT alpha upload 201, POST source 200"},
+			},
 		},
+		{name: "what sends the source, if its token expired since it opened the upload", tokens: true, saves: []save{
+			{line: "alpha ready", asks: push},
+			{after: tokenLife, line: "alpha ready", asks: "PUT alpha upload 401, GET token 200, " + push},
+			{line: "alpha ready", asks: push},
+		}},
+		{name: "the upload, if the registry no longer knows the one that is open", saves: []save{
+			{puts: []http.HandlerFunc{refuse(http.StatusNotFound)}, line: "alpha ready", asks: "PUT alpha upload 404, " + open + push},
+			{line: "alpha ready", asks: push},
+		}},
+		{name: "opening the upload, if the registry opened none, has not answered yet, or names another host", saves: []save{
+			{opens: []http.HandlerFunc{refuse(http.StatusInternalServerError)}, line: "alpha ready", asks: "PUT alpha upload 201, POST alpha upload 500 beside POST source 200"},
+			{opens: []http.HandlerFunc{nil, stalled}, line: "alpha ready", asks: open + "PUT alpha upload 201, POST source 200"},
+			{opens: []http.HandlerFunc{nil, elsewhere}, line: "alpha ready", asks: open + push},
+			{line: "alpha ready", asks: open + push},
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newReloadFixture(t, true, map[string]string{manifestFileName: alphaManifest}, pythonApp("alpha", "alpha", ""), pagedApp)
 				f.harness.onGrant = tc.grant
+				if tc.tokens {
+					f.harness.registry.handOutTokens()
+				}
 				f.start()
 				defer func() { _ = f.stop() }()
 				f.watching()
 				for i, save := range tc.saves {
 					time.Sleep(save.after)
-					f.update(func() { f.upload = save.upload })
-					var asks []string
+					f.update(func() { f.opens, f.puts = save.opens, save.puts })
+					var asks string
+					var last time.Duration
 					for _, r := range f.requested(func() { f.save(map[string]string{"alpha/ui/index.html": strconv.Itoa(i)}, save.line) }) {
-						asks = append(asks, r.what)
+						if r.after == last {
+							asks += " beside "
+						} else if asks != "" {
+							asks += ", "
+						}
+						asks, last = asks+r.what, r.after
 					}
-					if got := strings.Join(asks, ", "); got != save.asks {
-						t.Errorf("save %d made the requests %s, want %s", i, got, save.asks)
+					if asks != save.asks {
+						t.Errorf("save %d made the requests %s, want %s", i, asks, save.asks)
 					}
 				}
 			})
