@@ -271,6 +271,7 @@ type devLoop struct {
 	hooked             map[string]string
 	prepared           map[string]*typegen.Prepared
 	served             map[string]bool
+	background         sync.WaitGroup
 	unlock             func()
 }
 
@@ -326,9 +327,8 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 	}
 	defer func() { _ = watcher.Close() }()
 	ctx, cancel := context.WithCancel(ctx)
-	var background sync.WaitGroup
 	session := d.session.Name
-	background.Go(func() {
+	d.background.Go(func() {
 		ticker := time.NewTicker(renewalInterval)
 		defer ticker.Stop()
 		for {
@@ -341,7 +341,7 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 		}
 	})
 	if d.output.verbose {
-		background.Go(func() {
+		d.background.Go(func() {
 			input := protocol.SessionLogsRequest{Since: d.started.Format(time.RFC3339Nano)}
 			input.Session = session
 			if err := d.manager.StreamLogs(ctx, input, stdout); ctx.Err() == nil {
@@ -349,7 +349,7 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 			}
 		})
 	}
-	defer func() { cancel(); background.Wait() }()
+	defer func() { cancel(); d.background.Wait() }()
 	for ctx.Err() == nil {
 		if err := d.manager.authorizeOperation(ctx, d.session); err != nil {
 			return err
@@ -891,7 +891,7 @@ func (d *devLoop) push(ctx context.Context, app string, overlay packedOverlay) e
 	}
 	d.uploads[app] = upload
 	if d.attached && upload.lasts() {
-		upload.openNext(ctx, app)
+		upload.openNext(ctx, &d.background, app)
 	}
 	return nil
 }

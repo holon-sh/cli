@@ -985,21 +985,25 @@ func (u *imageUpload) pushOverlay(ctx context.Context, app string, overlay packe
 // openNext opens an upload in the app's repository for u's next overlay, which then waits for one request less. It returns
 // at once: an overlay that comes before the registry has answered opens an upload of its own, as one does for which the
 // registry opened none. The registry drops an upload that nothing was put to, the platform's after a week.
-func (u *imageUpload) openNext(ctx context.Context, app string) {
+func (u *imageUpload) openNext(ctx context.Context, group *sync.WaitGroup, app string) {
 	repository, opened := u.signedIn[app], make(chan *url.URL, 1)
 	u.opened = opened
-	go func() {
+	group.Go(func() {
 		if location := openUpload(ctx, repository); location != nil {
 			opened <- location
 		}
-	}()
+	})
 }
 
 // openUpload opens an upload in repository and returns where to put what it is for, or nil if it opened none.
 func openUpload(ctx context.Context, repository *remote.Repository) *url.URL {
 	ctx, cancel := context.WithTimeout(ctx, defaultHTTPTimeout)
 	defer cancel()
-	at := url.URL{Scheme: "https", Host: repository.Reference.Host(), Path: "/v2/" + repository.Reference.Repository + "/blobs/uploads/"}
+	scheme := "https"
+	if repository.PlainHTTP {
+		scheme = "http"
+	}
+	at := url.URL{Scheme: scheme, Host: repository.Reference.Host(), Path: "/v2/" + repository.Reference.Repository + "/blobs/uploads/"}
 	request, err := http.NewRequestWithContext(pushScope(ctx, repository), http.MethodPost, at.String(), nil)
 	if err != nil {
 		return nil
@@ -1009,6 +1013,9 @@ func openUpload(ctx context.Context, repository *remote.Repository) *url.URL {
 		return nil
 	}
 	_ = response.Body.Close()
+	if response.StatusCode != http.StatusAccepted {
+		return nil
+	}
 	location, err := response.Location()
 	// The source of an app goes to no other host than its registry.
 	if err != nil || location.Scheme != at.Scheme || location.Host != at.Host {

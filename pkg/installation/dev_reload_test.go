@@ -19,9 +19,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"oras.land/oras-go/v2/registry/remote"
 
 	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/testfiles"
@@ -855,6 +858,10 @@ func TestDevRepeatsWhatItHasToOfAPush(t *testing.T) {
 		w.Header().Set("Location", "https://elsewhere.example/v2/holon/upload/alpha/blobs/uploads/1")
 		w.WriteHeader(http.StatusAccepted)
 	}
+	created := func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "https://"+testRegistry+"/v2/holon/upload/alpha/blobs/sha256:abc")
+		w.WriteHeader(http.StatusCreated)
+	}
 	type save struct {
 		after       time.Duration
 		opens, puts []http.HandlerFunc
@@ -907,10 +914,11 @@ func TestDevRepeatsWhatItHasToOfAPush(t *testing.T) {
 			{puts: []http.HandlerFunc{refuse(http.StatusNotFound)}, line: "alpha ready", asks: "PUT alpha upload 404, " + open + push},
 			{line: "alpha ready", asks: push},
 		}},
-		{name: "opening the upload, if the registry opened none, has not answered yet, or names another host", saves: []save{
+		{name: "opening the upload, if the registry opened none, has not answered yet, names another host, or does not answer 202", saves: []save{
 			{opens: []http.HandlerFunc{refuse(http.StatusInternalServerError)}, line: "alpha ready", asks: "PUT alpha upload 201, POST alpha upload 500 beside POST source 200"},
 			{opens: []http.HandlerFunc{nil, stalled}, line: "alpha ready", asks: open + "PUT alpha upload 201, POST source 200"},
 			{opens: []http.HandlerFunc{nil, elsewhere}, line: "alpha ready", asks: open + push},
+			{opens: []http.HandlerFunc{nil, created}, line: "alpha ready", asks: open + "PUT alpha upload 201, POST alpha upload 201 beside POST source 200"},
 			{line: "alpha ready", asks: open + push},
 		}},
 	} {
@@ -944,6 +952,56 @@ func TestDevRepeatsWhatItHasToOfAPush(t *testing.T) {
 			})
 		})
 	}
+	t.Run("openUpload honors PlainHTTP and requires 202", func(t *testing.T) {
+		repo := must(remote.NewRepository("registry.local/holon/upload/alpha"))(t)
+		repo.PlainHTTP = true
+		for _, tc := range []struct {
+			status         int
+			location, want string
+		}{
+			{http.StatusAccepted, "/v2/holon/upload/alpha/blobs/uploads/1", "http://registry.local/v2/holon/upload/alpha/blobs/uploads/1"},
+			{http.StatusCreated, "/v2/holon/upload/alpha/blobs/sha256:abc", "<nil>"},
+			{http.StatusAccepted, "https://registry.local/v2/holon/upload/alpha/blobs/uploads/1", "<nil>"},
+		} {
+			repo.Client = httpClient(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: tc.status, Header: http.Header{"Location": {tc.location}}, Body: http.NoBody, Request: r}, nil
+			})
+			if got := fmt.Sprint(openUpload(t.Context(), repo)); got != tc.want {
+				t.Errorf("openUpload(%d, %q) = %s, want %s", tc.status, tc.location, got, tc.want)
+			}
+		}
+	})
+	t.Run("waits for an in-flight pre-opened upload when dev stops", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newReloadFixture(t, true, map[string]string{manifestFileName: alphaManifest}, pythonApp("alpha", "alpha", ""), pagedApp)
+			started, release, stopped := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+			var intercept atomic.Bool
+			inner := f.harness.run.RegistryHTTPClient.Transport
+			f.harness.run.RegistryHTTPClient.Transport = clientutil.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/blobs/uploads/") && intercept.CompareAndSwap(true, false) {
+					close(started)
+					<-r.Context().Done()
+					<-release
+					return nil, r.Context().Err()
+				}
+				return inner.RoundTrip(r)
+			})
+			f.start()
+			f.watching()
+			intercept.Store(true)
+			f.save(map[string]string{"alpha/ui/index.html": "second"}, "alpha ready")
+			<-started
+			go func() { stopped <- f.stop() }()
+			synctest.Wait()
+			select {
+			case err := <-stopped:
+				t.Fatalf("dev exited while openNext was still in flight: %v", err)
+			default:
+			}
+			close(release)
+			ok(t, <-stopped)
+		})
+	})
 }
 
 func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
