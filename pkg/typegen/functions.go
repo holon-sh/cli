@@ -73,7 +73,7 @@ func (c *Contract) functions(has func(function) bool) map[string]bool {
 }
 
 func isTask(f function) bool   { return f.Task }
-func isRead(f function) bool   { return f.Effect == effectRead }
+func isRead(f function) bool   { return f.Effect == effectRead && !f.Task }
 func isSource(f function) bool { return f.Now }
 
 var (
@@ -138,19 +138,15 @@ func (s slotFiles) pythonMarks(pkg, alias string, contract *Contract) error {
 		if !ok {
 			return line
 		}
-		var marks []string
 		mark := func(name string) string {
 			imported[name] = true
 			return "_" + name
 		}
-		f, rest := t.function(), part[3]
-		if isRead(f) {
-			marks = append(marks, mark("ReadMark"))
+		kind, rest := "ReadMark", part[3]
+		if isTask(t.function()) {
+			kind = "TaskMark"
 		}
-		if f.Task {
-			marks = append(marks, mark("TaskMark"))
-		}
-		parameters := ", _: " + strings.Join(marks, " | ") + " = ..."
+		parameters := ", _: " + mark(kind) + " = ..."
 		if row := rows[t.Name]; row != "" {
 			parameters += ", _event: " + mark("EventMark") + "[_Events." + row + "] = ..."
 			if arguments := pythonArguments.FindStringSubmatch(rest); arguments != nil {

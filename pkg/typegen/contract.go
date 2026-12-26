@@ -321,9 +321,9 @@ func Changes(expected, published *Metadata) []string {
 				change = " " + kind.input + " changed"
 			case was.Returns != lists[i][now].Returns, normalized(was.Output) != normalized(lists[i][now].Output):
 				change = " " + kind.output + " changed"
-			case was.function().Task && !lists[i][now].function().Task:
-				change = " is no longer a task"
-			case (isRead(was.function()) || was.readOnly()) && !isRead(lists[i][now].function()) && !lists[i][now].readOnly():
+			case was.function().Task != lists[i][now].function().Task:
+				change = map[bool]string{true: " is a task now", false: " is no longer a task"}[lists[i][now].function().Task]
+			case (was.function().Effect == effectRead || was.readOnly()) && lists[i][now].function().Effect != effectRead && !lists[i][now].readOnly():
 				change = " is no longer a read"
 			default:
 				continue
