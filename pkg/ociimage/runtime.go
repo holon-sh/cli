@@ -10,9 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"os"
 	"path"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -33,30 +31,6 @@ type AdaptOptions struct {
 	Origin, Source string
 	CheckedLayers  *sync.Map
 	Bridges        fs.FS
-}
-
-func WriteBridges(dir string, binaries fs.FS) error {
-	names, err := fs.Glob(binaries, "linux-*")
-	if err != nil {
-		return err
-	}
-	for _, name := range names {
-		executable, err := fs.ReadFile(binaries, name)
-		if err != nil {
-			return err
-		}
-		var compressed bytes.Buffer
-		zipper := gzip.NewWriter(&compressed)
-		writer := tar.NewWriter(zipper)
-		_ = writer.WriteHeader(&tar.Header{Name: strings.TrimPrefix(BridgePath, "/"), Mode: 0o755, Size: int64(len(executable)), Typeflag: tar.TypeReg})
-		_, _ = writer.Write(executable)
-		_ = writer.Close()
-		_ = zipper.Close()
-		if err := os.WriteFile(filepath.Join(dir, name+".tar.gz"), compressed.Bytes(), 0o644); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func bridgeLayerDigests(layer digest.Digest, data []byte) (bridgeDigests, error) {
