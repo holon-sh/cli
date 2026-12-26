@@ -973,7 +973,9 @@ func (o *progressOutput) finish(err error, message string) {
 	if errors.Is(err, context.Canceled) {
 		state, message = ansi.ProgramStateIdle, "Canceled"
 	} else if err != nil {
-		state, message = ansi.ProgramStateError, err.Error()
+		// The status is one line. The command prints the whole error under it, with whatever stands under its first line.
+		state = ansi.ProgramStateError
+		message, _, _ = strings.Cut(err.Error(), "\n")
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
