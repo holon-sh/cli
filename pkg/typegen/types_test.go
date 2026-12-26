@@ -491,12 +491,12 @@ func TestTypeScriptFunctions(t *testing.T) {
 	generateReports(t, app, TargetUI)
 	put(t, app, "main.ts", `import { apps } from "#holon-sh";
 import { connect } from "#holon-ui";
-import { TaskInterrupted, type Task } from "holon-sh/runtime";
+import type { Task } from "holon-sh/runtime";
 const { signal } = new AbortController();
 const run: Task<{ url: string }> = await apps.reports.export_orders.start({ store: "sf" });
 const { url }: { url: string } = await run.result({ signal });
 const state = await apps.asApp().reports.export_orders.task(run.id).status();
-console.log(url, state.done ? state.value.url : state.message?.trim(), TaskInterrupted.name);
+console.log(url, state.done ? state.value.url : state.message?.trim());
 const summary: string = await (await apps.reports.summary.start()).result();
 for await (const ids of apps.reports.orders.watch({ store: "sf" }, { signal })) console.log(ids.map(id => id.trim()), summary);
 const placed = await apps.reports.events.subscribe("order_placed", { store: "sf" }, { cursor: null, signal });
@@ -559,7 +559,7 @@ func TestGoFunctions(t *testing.T) {
 	generateReports(t, app, TargetGo)
 	put(t, app, "main.go", `package main
 import (
-	"context"; "errors"; "fmt"; "log"
+	"context"; "fmt"; "log"
 	holon "github.com/holon-sh/sdk-go"
 	"example.com/shop/holon/reports"
 )
@@ -570,7 +570,6 @@ func run(ctx context.Context) error {
 	started, err := tasks.ExportOrders().Start(ctx, reports.ExportOrdersInput{Store: "sf"})
 	if err != nil { return err }
 	export, err := started.Result(ctx)
-	if errors.Is(err, holon.ErrTaskInterrupted) { return err }
 	export, done, err := tasks.ExportOrders().Get(started.ID()).Poll(ctx)
 	fmt.Println(export.Url, done, err, started.Cancel(ctx))
 	for orders, err := range (reports.Watches{Caller: session}).Orders(ctx, reports.OrdersInput{Store: "sf"}) {
