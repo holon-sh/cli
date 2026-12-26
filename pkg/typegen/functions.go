@@ -397,6 +397,25 @@ func (types goFile) row(name string) (string, error) {
 	return "", fmt.Errorf("%s holds no list", name)
 }
 
+// withoutMethod returns the tools that callers in Go or Python cannot name, because their name is taken there.
+func withoutMethod(tools []string) ([]string, error) {
+	goClient, python := slotFiles{TargetGo, map[string][]byte{}, map[string]string{}}, slotFiles{TargetPy, map[string][]byte{}, map[string]string{}}
+	declared := make([]Tool, len(tools))
+	for i, name := range tools {
+		declared[i] = Tool{Name: name, Input: json.RawMessage(`{"type":"object"}`)}
+	}
+	if err := errors.Join(goClient.add("app", "app", "the tools", declared), python.add("app", "app", "the tools", declared)); err != nil {
+		return nil, err
+	}
+	client, goErr := parsedGo(goClient.files["app/client.go"])
+	names, pythonErr := python.pythonNames("app")
+	if err := errors.Join(goErr, pythonErr); err != nil {
+		return nil, err
+	}
+	methods := client.methods()
+	return slices.DeleteFunc(tools, func(tool string) bool { return methods[tool].Name != "" && names[tool] != "" }), nil
+}
+
 // goAbilities writes a client for each thing a caller can do with an app's functions beyond a plain call.
 func (s slotFiles) goAbilities(pkg string, contract *Contract) error {
 	if len(contract.functions(func(f function) bool { return f != (function{}) })) == 0 {

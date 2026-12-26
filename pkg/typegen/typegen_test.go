@@ -516,6 +516,7 @@ func TestCheck(t *testing.T) {
 		{"rule for an unlisted tool", []string{"[" + get + "]"}, map[string]protocol.AccessRule{"remove": {}}, "", "", true, -1},
 		{"listed twice", []string{"[" + get + "]", "[" + get + "]"}, nil, "", "", true, -1},
 		{"matching server.json name", nil, nil, "example.com/orders", `{"name":"example.com/orders"}`, false, 0},
+		{"names taken in a client", []string{`[{"name":"render_video","inputSchema":{"type":"object"}},{"name":"renderVideo","inputSchema":{"type":"object"}}]`}, nil, "", "", false, 6},
 		{"mismatched server.json name", nil, nil, "example.com/orders", `{"name":"orders"}`, false, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

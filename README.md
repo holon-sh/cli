@@ -47,10 +47,9 @@ Declare dependencies under `sh.holon.requires` in a [`server.json`](https://mode
 
 ### Types
 
-Generate the typed clients, then type-check the calls to them. `holon types check` only reads, so it also runs beside `holon dev`, which keeps the clients current.
+`holon types check` generates the typed clients and type-checks the calls to them. `holon types generate` only generates, for your editor. While `holon dev` runs, it keeps the clients current instead.
 
 ```sh
-holon types generate
 holon types check
 ```
 
@@ -59,6 +58,8 @@ Or name the servers yourself. Any `-s` replaces the whole `requires` list, so `s
 ```sh
 holon types generate -s huggingface=https://huggingface.co/mcp
 ```
+
+To read an app's functions, Holon starts the app without its environment and secrets. So connect to other services when a function runs, not before.
 
 Call the server. A wrong tool name or argument is a type error.
 

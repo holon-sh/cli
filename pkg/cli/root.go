@@ -73,7 +73,7 @@ func clientDir(path string) (string, error) {
 	return filepath.EvalSymlinks(dir)
 }
 
-func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, resolve, requireRuntime, allowInstalled bool) ([]typegen.Consumer, string, error) {
+func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, requireRuntime, allowInstalled bool) ([]typegen.Consumer, string, error) {
 	var dir, file string
 	if manifestFile != "" {
 		if cmd.Flags().NArg() > 0 {
@@ -111,7 +111,7 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 	var consumers []typegen.Consumer
 	switch {
 	case len(servers) > 0:
-		c, err := consumer(project.App, dir, nil, servers, resolve, requireRuntime, allowInstalled)
+		c, err := consumer(project.App, dir, nil, servers, requireRuntime, allowInstalled)
 		if errors.Is(err, typegen.ErrNoRuntime) {
 			err = fmt.Errorf("%w; -s names one app's dependencies, so pass that app's DIR", err)
 		}
@@ -120,12 +120,12 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 	case project.App != "" && len(apps) == 1:
 		apps[0].Name = project.App
 	default:
-		c, err := consumer(project.App, dir, project.siblings, nil, resolve, requireRuntime || len(apps) > 0, allowInstalled)
+		c, err := consumer(project.App, dir, project.siblings, nil, requireRuntime || len(apps) > 0, allowInstalled)
 		switch {
 		case err == nil && len(apps) == 0:
 			return []typegen.Consumer{c}, project.File, nil
 		case err == nil:
-			if !resolve && typegen.IsFile(filepath.Join(dir, "tsconfig.json")) {
+			if typegen.IsFile(filepath.Join(dir, "tsconfig.json")) {
 				consumers = append(consumers, c)
 			}
 		case !errors.Is(err, typegen.ErrNoRuntime), len(apps) == 0 && file == "":
@@ -152,7 +152,7 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		var err error
 		var validateDesc bool
 		if app.Path != "" {
-			c, d, err = appConsumer(app.Name, paths[app.Name].Dir, paths, resolve, allowInstalled)
+			c, d, err = appConsumer(app.Name, paths[app.Name].Dir, paths, true, allowInstalled)
 			validateDesc = typegen.IsFile(filepath.Join(paths[app.Name].Dir, "server.json"))
 		} else if app.Descriptor != "" {
 			d, err = mcpregistry.ReadDescriptor(app.Descriptor)
@@ -175,10 +175,8 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		switch {
 		case c == nil && d != nil && d.Binding:
 			return nil, "", fmt.Errorf("%s: %w", app.Name, typegen.ValidateBinding(nil))
-		case c != nil && app.Name == "" && resolve:
+		case c != nil && app.Name == "":
 			return nil, "", errors.New("consumer name is required")
-		case c != nil && resolve && d == nil && c.Server.Dir == "" && c.Dir != dir:
-			// Only -s says which servers this project calls, so its clients stay as they are.
 		case c != nil:
 			consumers = append(consumers, *c)
 		}
@@ -204,7 +202,7 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 	if err := protocol.ValidateAppMounts(local); err != nil {
 		return nil, "", err
 	}
-	if len(consumers) == 0 && (resolve || requireRuntime || len(paths) > 0) {
+	if len(consumers) == 0 && (requireRuntime || len(paths) > 0) {
 		return nil, "", fmt.Errorf("%s: no path app declares a Holon SDK runtime or keeps an MCP server", label)
 	}
 	return consumers, project.File, nil
@@ -298,9 +296,9 @@ func siblingPathMap(apps []manifest.App, self string) map[string]typegen.Path {
 	return paths
 }
 
-func consumer(name, dir string, paths map[string]typegen.Path, servers []string, resolve, requireRuntime, allowInstalled bool) (typegen.Consumer, error) {
+func consumer(name, dir string, paths map[string]typegen.Path, servers []string, requireRuntime, allowInstalled bool) (typegen.Consumer, error) {
 	name = cmp.Or(name, filepath.Base(dir))
-	c, d, err := appConsumer(name, dir, paths, resolve && len(servers) == 0, allowInstalled)
+	c, d, err := appConsumer(name, dir, paths, len(servers) == 0, allowInstalled)
 	switch {
 	case c == nil && err == nil && d != nil && d.Binding:
 		return typegen.Consumer{}, fmt.Errorf("%s: %w", name, typegen.ValidateBinding(nil))
@@ -411,14 +409,34 @@ func checkTools(cmd *cobra.Command, c typegen.Consumer) error {
 	return nil
 }
 
-func newCheck(short, long, example string, requireRuntime bool, checks ...func(*cobra.Command, typegen.Consumer) error) *cobra.Command {
+type appResolver func(manifestFile string) (typegen.AppContract, func())
+
+func generateClients(cmd *cobra.Command, manifestFile string, servers []string, requireRuntime bool, resolveApp appResolver, progress io.Writer) ([]typegen.Consumer, error) {
+	consumers, project, err := selectConsumers(cmd, manifestFile, servers, requireRuntime, resolveApp != nil)
+	if err != nil {
+		return nil, err
+	}
+	var appContract typegen.AppContract
+	if resolveApp != nil {
+		var closeClient func()
+		appContract, closeClient = resolveApp(project)
+		defer closeClient()
+	}
+	declared := slices.DeleteFunc(slices.Clone(consumers), func(c typegen.Consumer) bool {
+		// Only -s says which servers this app calls, so without it the app's clients stay as they are.
+		return len(c.Sources) == 0 && c.Server.Dir == "" && !typegen.IsFile(filepath.Join(c.Dir, "server.json"))
+	})
+	return consumers, typegen.Generate(cmd.Context(), declared, typegen.Options{Stdout: progress, Stderr: cmd.ErrOrStderr(), AppContract: appContract})
+}
+
+func newCheck(short, long, example string, requireRuntime bool, resolveApp appResolver, checks ...func(*cobra.Command, typegen.Consumer) error) *cobra.Command {
 	var manifestFile string
 	cmd := &cobra.Command{
-		Use: "check [DIR]", Short: short, Long: long + "\n\nIn a project, checks each app that holon dev finds.",
+		Use: "check [DIR]", Short: short, Long: long + " It generates the clients first, unless holon dev keeps them current.\n\nIn a project, checks each app that holon dev finds.",
 		Example: example, Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			consumers, _, err := selectConsumers(cmd, manifestFile, nil, false, requireRuntime, false)
-			if err != nil {
+			consumers, err := generateClients(cmd, manifestFile, nil, requireRuntime, resolveApp, io.Discard)
+			if err != nil && !errors.Is(err, typegen.ErrManaged) {
 				return err
 			}
 			for _, c := range consumers {
@@ -435,19 +453,19 @@ func newCheck(short, long, example string, requireRuntime bool, checks ...func(*
 	return cmd
 }
 
-func NewCommand(version string, signIn typegen.SignIn, resolveApp func(string) (typegen.AppContract, func())) *cobra.Command {
+func NewCommand(version string, signIn typegen.SignIn, resolveApp appResolver) *cobra.Command {
 	root := &cobra.Command{Use: "holon", Short: "MCP developer client", Version: version, SilenceUsage: true, SilenceErrors: true}
 	root.CompletionOptions.DisableDefaultCmd = true
 	root.SetVersionTemplate("holon {{.Version}}\n")
 	check := newCheck("Check the project's MCP tools and its calls to MCP servers",
 		"Check the tools the project's own MCP server lists with flong, print flong's findings in them, and type-check the project's calls "+
 			"to the MCP servers it requires, as holon types check does. holon dev does the same on every change.",
-		"  # Check the current project\n  holon check", false, checkTools, checkTypes)
+		"  # Check the current project\n  holon check", false, resolveApp, checkTools, checkTypes)
 	root.AddCommand(newInit(), newTypes(resolveApp), check, newList(signIn), newCall(signIn))
 	return root
 }
 
-func newTypes(resolveApp func(string) (typegen.AppContract, func())) *cobra.Command {
+func newTypes(resolveApp appResolver) *cobra.Command {
 	types := &cobra.Command{Use: "types", Short: "Generate and check typed MCP clients and print MCP contracts", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() }}
 	var verbose bool
 	var contract, output string
@@ -485,17 +503,8 @@ func newTypes(resolveApp func(string) (typegen.AppContract, func())) *cobra.Comm
 			if verbose {
 				progress = cmd.ErrOrStderr()
 			}
-			consumers, manifestFile, err := selectConsumers(cmd, "", servers, true, true, resolveApp != nil)
-			if err != nil {
-				return err
-			}
-			var appContract typegen.AppContract
-			if resolveApp != nil {
-				var closeClient func()
-				appContract, closeClient = resolveApp(manifestFile)
-				defer closeClient()
-			}
-			return typegen.Generate(cmd.Context(), consumers, typegen.Options{Stdout: progress, Stderr: cmd.ErrOrStderr(), AppContract: appContract})
+			_, err := generateClients(cmd, "", servers, true, resolveApp, progress)
+			return err
 		},
 	}
 	generate.Flags().StringVar(&contract, "contract", "", "Print one server's MCP contract instead of generating")
@@ -503,9 +512,8 @@ func newTypes(resolveApp func(string) (typegen.AppContract, func())) *cobra.Comm
 	generate.Flags().StringArrayVarP(&servers, "server", "s", nil, "A dependency, [ALIAS=]PATH or URL, paths relative to the working directory")
 	generate.Flags().BoolVarP(&verbose, "verbose", "v", false, "Show generation details")
 	types.AddCommand(generate, newCheck("Type-check the project's calls to MCP servers",
-		"Type-check the project's calls to the MCP servers it requires, using the clients that holon types generate or holon dev wrote. "+
-			"It reads only: no network, no installs, no writes, so it runs beside holon dev, which holds the clients' lock.",
-		"  # Type-check the current project\n  holon types check\n\n  # After changing its dependencies, generate the clients first\n  holon types generate && holon types check", true, checkTypes))
+		"Type-check the project's calls to the MCP servers it requires, using their generated clients.",
+		"  # Type-check the current project\n  holon types check", true, resolveApp, checkTypes))
 	return types
 }
 
@@ -634,7 +642,7 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 		err := typegen.Install(cmd.Context(), dir, options)
 		var c typegen.Consumer
 		if err == nil {
-			c, err = consumer(app, dir, nil, nil, true, true, false)
+			c, err = consumer(app, dir, nil, nil, true, false)
 		}
 		if err != nil {
 			return err

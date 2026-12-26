@@ -655,20 +655,13 @@ export const newApp = () => createMcpHandler(() => {
 		return generate(field)
 	}
 
-	if err := stale("total"); err == nil {
-		t.Fatal("generated with a stale contract")
-	}
-	if _, err := os.Stat(filepath.Join(app, "generated")); !os.IsNotExist(err) {
-		t.Fatalf("failed first generation left clients: %v", err)
+	// An app that cannot be read still gets the clients it calls, which its own code may need to be read at all.
+	if err := stale("total"); err == nil || !strings.Contains(generated(), "total") || strings.Contains(generated(), "inspect_total") {
+		t.Fatalf("generation with a stale contract = %v, clients = %s", err, generated())
 	}
 	ok(t, generate("total"))
-	before := generated()
-	if !strings.Contains(before, "inspect_total") {
-		t.Fatalf("first generation = %s", before)
-	}
-
-	if err := stale("cents"); err == nil || generated() != before {
-		t.Fatalf("generation with a stale contract = %v, clients = %s", err, generated())
+	if first := generated(); !strings.Contains(first, "inspect_total") {
+		t.Fatalf("first generation = %s", first)
 	}
 
 	ok(t, generate("cents"))
@@ -708,49 +701,25 @@ def inspect() -> Outputs.get:
 	}
 }
 
-func TestCheckWithoutGeneratedClients(t *testing.T) {
+func TestGenerateGoesOnPastAFailedApp(t *testing.T) {
 	t.Parallel()
-	const (
-		plain    = `{"name":"example.com/db","version":"1.0.0","description":"DB"}`
-		requires = `{"name":"example.com/db","version":"1.0.0","description":"DB","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"orders":{}}}}}}`
-	)
-	for language, tc := range map[string]struct {
-		app                                     func(*testing.T) string
-		config, settings, file, directory       string
-		unrelated, imports, undeclared, missing string
-	}{
-		"python": {
-			pythonApp, "pyproject.toml", "[project]\nname = \"db\"\nversion = \"1\"\ndependencies = [\"holon-sh\"]\n[tool.mypy]\nignore_missing_imports = true\n",
-			"server.py", "holon/apps",
-			"from holon.context import IdentityClaims\nclaims: IdentityClaims = {'name': 'db'}\n",
-			"from holon.apps import apps\n", "_ = apps.orders", `has no attribute "orders"`,
-		},
-		"typescript": {
-			typeScriptApp, "package.json", `{"type":"module","dependencies":{"holon-sh":"^0.0.1"},"imports":{"#holon-sh":"./generated/holon-sh/index.mjs"}}`,
-			"main.ts", "generated/holon-sh",
-			"import type { IdentityClaims } from \"holon-sh/context\";\nexport const claims: IdentityClaims = { name: \"db\" };\n",
-			"import { apps } from \"#holon-sh\";\n", "export const orders = apps.orders;", "Property 'orders' does not exist",
-		},
-	} {
-		t.Run(language, func(t *testing.T) {
-			t.Parallel()
-			app := tc.app(t)
-			put(t, app, tc.config, tc.settings)
-			put(t, app, "server.json", plain)
-			put(t, app, tc.file, tc.unrelated)
-			accepts(t, app)
-			put(t, app, tc.file, tc.imports+tc.undeclared+"\n")
-			if output, err := check(t, app); err == nil || !strings.Contains(output, tc.missing) {
-				t.Errorf("undeclared app = %v, want %q\n%s", err, tc.missing, output)
-			}
-			if _, err := os.Stat(filepath.Join(app, tc.directory)); !errors.Is(err, os.ErrNotExist) {
-				t.Errorf("clients left behind: %v", err)
-			}
-			put(t, app, tc.file, tc.unrelated)
-			put(t, app, "server.json", requires)
-			if _, err := check(t, app); err == nil || !strings.Contains(err.Error(), "has no generated clients; run holon types generate") {
-				t.Errorf("declared app = %v, want missing-clients error", err)
-			}
-		})
+	stock, broken, shop, till := Endpoint(ordersServer(t)), pythonApp(t), t.TempDir(), t.TempDir()
+	put(t, broken, "server.json", `{"name":"example.com/broken","version":"1.0.0","description":"Broken"}`)
+	put(t, broken, "server.py", "import os\nos.environ['DATABASE_URL']\n")
+	for _, app := range []string{shop, till} {
+		put(t, app, "go.mod", "module example.com/app\n")
+		put(t, app, "server.go", "package main\n\nfunc main() { panic(\"no app calls this one, so nothing runs it\") }\n")
+	}
+	calls := func(name, dir, target string, requires Server) Consumer {
+		return Consumer{Name: name, Dir: dir, Server: Path{Dir: dir}, Targets: []string{target}, Sources: []Source{{Alias: "requires", Server: requires}}}
+	}
+	err := Generate(t.Context(), []Consumer{calls("broken", broken, TargetPy, stock), calls("shop", shop, TargetGo, Path{Dir: broken}), calls("till", till, TargetGo, stock)}, Options{})
+	for _, want := range []string{"KeyError: 'DATABASE_URL'", readingHint, "shop: it requires broken, which failed"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("Generate = %v, want %q", err, want)
+		}
+	}
+	if !IsFile(filepath.Join(broken, "holon/apps/requires/__init__.py")) || !IsFile(filepath.Join(till, "holon/requires/client.go")) || IsFile(filepath.Join(shop, "holon/requires/client.go")) {
+		t.Error("want the clients of every app but shop")
 	}
 }

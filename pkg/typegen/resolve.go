@@ -46,6 +46,7 @@ import (
 const (
 	ContractFile = "holon-contract.json"
 	unversioned  = "0.0.0"
+	readingHint  = "holon starts the app to read its functions, without its environment and secrets. Connect to other services when a function runs, not before."
 )
 
 //go:embed tsc.cjs
@@ -313,8 +314,8 @@ type preparedSource struct {
 	metadata      *Metadata
 	server        *mcpregistry.Descriptor
 	declared      json.RawMessage
-	clientRoot    string
 	clients       map[string][]byte
+	read          func() error // reads its functions, once
 }
 
 func (s *preparedSource) target() string   { return entryTargets[filepath.Ext(s.entry)] }
@@ -372,54 +373,33 @@ func isContractJSON(p string, data []byte) bool {
 	return top["openapi"] == nil && top["swagger"] == nil && (top["identity"] != nil || filepath.Base(p) == ContractFile)
 }
 
-func extractSources(ctx context.Context, toolingDir func() (string, error), sources []*preparedSource, o Options, drift bool) error {
-	type job struct {
-		src       *preparedSource
-		committed *Document
-		invalid   error
-		served    *Served
-		err       error
+func extractSource(ctx context.Context, toolingDir func() (string, error), s *preparedSource, o Options, drift bool) error {
+	if s.metadata.Schema != nil {
+		return nil
 	}
-	var jobs []job
-	for _, s := range sources {
-		if s.metadata.Schema != nil {
-			continue
-		}
-		doc, err := readCommittedContract(s.origin, s.metadata.Identity)
-		if drift && err != nil {
-			return err
-		}
-		jobs = append(jobs, job{src: s, committed: doc, invalid: err})
+	committed, invalid := readCommittedContract(s.origin, s.metadata.Identity)
+	if drift && invalid != nil {
+		return invalid
 	}
-	var group sync.WaitGroup
-	for i := range jobs {
-		group.Go(func() { jobs[i].served, jobs[i].err = runServer(ctx, toolingDir, jobs[i].src, o) })
+	served, err := runServer(ctx, toolingDir, s, o)
+	if missing, ok := errors.AsType[*missingPackage](err); ok {
+		if invalid != nil {
+			return invalid
+		}
+		if committed == nil {
+			return fmt.Errorf("%s: %s, or commit its contract (holon types generate --contract %s -o %s)\n%s", s.origin, missing, s.origin, filepath.Join(s.origin, ContractFile), missing.diagnostic)
+		}
+		s.metadata.Identity, s.metadata.Schema = committed.Identity, committed.Schema
+		return nil
 	}
-	group.Wait()
-	for _, j := range jobs {
-		s := j.src
-		if missing, ok := errors.AsType[*missingPackage](j.err); ok {
-			if j.invalid != nil {
-				return j.invalid
-			}
-			if j.committed == nil {
-				return fmt.Errorf("%s: %s, or commit its contract (holon types generate --contract %s -o %s)\n%s", s.origin, missing, s.origin, filepath.Join(s.origin, ContractFile), missing.diagnostic)
-			}
-			s.metadata.Identity, s.metadata.Schema = j.committed.Identity, j.committed.Schema
-			continue
-		}
-		if j.err != nil {
-			return j.err
-		}
-		if err := s.extract(j.served); err != nil {
-			return err
-		}
-		if drift && j.committed != nil && len(Changes(j.committed.Metadata, s.metadata))+len(Changes(s.metadata, j.committed.Metadata)) != 0 {
-			contract := filepath.Join(s.origin, ContractFile)
-			return fmt.Errorf("%s is stale: the server answers a different contract; regenerate it with holon types generate --contract %s -o %s", contract, s.origin, contract)
-		}
+	if err == nil {
+		err = s.extract(served)
 	}
-	return nil
+	if err == nil && drift && committed != nil && len(Changes(committed.Metadata, s.metadata))+len(Changes(s.metadata, committed.Metadata)) != 0 {
+		contract := filepath.Join(s.origin, ContractFile)
+		err = fmt.Errorf("%s is stale: the server answers a different contract; regenerate it with holon types generate --contract %s -o %s", contract, s.origin, contract)
+	}
+	return err
 }
 
 func runServer(ctx context.Context, toolingDir func() (string, error), s *preparedSource, o Options) (*Served, error) {
@@ -446,20 +426,13 @@ func runServer(ctx context.Context, toolingDir func() (string, error), s *prepar
 			err = o.Run(ctx, language, dir, clientsDir, args, &stdout)
 		}
 	} else {
-		if s.clients != nil {
-			restore, err := stageSlot(s.clientRoot, target, s.clients)
-			if err != nil {
-				return nil, err
-			}
-			defer restore()
-		}
 		err = runLocal(ctx, dir, language, args, &stdout, language == "typescript" && installedRuntime(s.origin, NodePackages[TargetTS]) == nil)
 	}
 	if failed, ok := errors.AsType[*RunnerError](err); ok && failed.Status == 3 {
 		lines := strings.Split(strings.TrimRight(failed.Stderr, "\n"), "\n")
 		return nil, &missingPackage{language: language, name: lines[len(lines)-1], diagnostic: strings.Join(lines[:len(lines)-1], "\n")}
 	} else if ok && failed.Status == 2 {
-		return nil, fmt.Errorf("%s: %s", s.origin, strings.TrimSpace(failed.Stderr))
+		return nil, fmt.Errorf("%s: %s\n%s", s.origin, strings.TrimSpace(failed.Stderr), readingHint)
 	} else if err != nil {
 		return nil, fmt.Errorf("%s: %w", s.origin, err)
 	}
@@ -480,20 +453,9 @@ func runGo(ctx context.Context, s *preparedSource) (*Served, error) {
 		return nil, err
 	}
 	defer os.RemoveAll(dir)
-	overlay := map[string]string{}
-	for name, content := range s.clients {
-		file := filepath.Join(dir, fmt.Sprintf("client-%d", len(overlay)))
-		if err := os.WriteFile(file, content, 0o600); err != nil {
-			return nil, err
-		}
-		overlay[filepath.Join(slotDirectory(cmp.Or(evalPath(s.clientRoot), s.clientRoot), TargetGo), name)] = file
-	}
-	overlays, server := filepath.Join(dir, "overlay.json"), filepath.Join(dir, "server")
-	if err := os.WriteFile(overlays, []byte(encoded(map[string]any{"Replace": overlay})), 0o600); err != nil {
-		return nil, err
-	}
+	server := filepath.Join(dir, "server")
 	var stderr bytes.Buffer
-	if err := commandenv.RunStreaming(ctx, s.origin, program, []string{"build", "-buildvcs=false", "-buildmode=exe", "-overlay", overlays, "-o", server, "."}, os.Environ(), io.Discard, &stderr); err != nil {
+	if err := commandenv.RunStreaming(ctx, s.origin, program, []string{"build", "-buildvcs=false", "-buildmode=exe", "-o", server, "."}, os.Environ(), io.Discard, &stderr); err != nil {
 		return nil, fmt.Errorf("%s: %w\n%s", s.origin, err, &stderr)
 	}
 	stderr.Reset()
@@ -525,7 +487,7 @@ func runGo(ctx context.Context, s *preparedSource) (*Served, error) {
 	case ended != nil:
 		err = cmp.Or(exit, errors.New("the server exited before it listed its catalog"))
 	}
-	return nil, fmt.Errorf("%s: %w\n%s", s.origin, err, &stderr)
+	return nil, fmt.Errorf("%s: %w\n%s\n%s", s.origin, err, strings.TrimSpace(stderr.String()), readingHint)
 }
 
 func listServer(ctx context.Context, address string) (*Served, error) {
@@ -632,55 +594,30 @@ func runLocal(ctx context.Context, toolingDir, language string, args []string, s
 	return run(found)
 }
 
+// Check type-checks the app's calls against its generated clients, which [Generate] keeps current.
 func Check(ctx context.Context, c Consumer, options Options) error {
 	o, dir := options.defaults(), c.Dir
-	serverDir := cmp.Or(c.Server.Dir, dir)
-	if err := checkTypeScriptServerPackage(ctx, serverDir, o); err != nil {
-		return err
-	}
-	requires, err := Requires(dir)
-	if err == nil && len(requires) == 0 {
-		requires, err = Requires(serverDir)
-	}
-	if err != nil {
+	if err := checkTypeScriptServerPackage(ctx, cmp.Or(c.Server.Dir, dir), o); err != nil {
 		return err
 	}
 	var languages []string
 	for _, target := range c.Targets {
-		language := string(slots[target].language)
-		if _, ok := typeLanguages[language]; !ok {
-			continue
-		}
 		if pkg, ok := NodePackages[target]; ok {
 			if err := installedRuntime(dir, pkg); err != nil {
 				return err
 			}
 		}
-		if files, err := readSlot(dir, target); err != nil || len(files) == 0 {
-			if len(requires) > 0 || !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("%s has no generated clients; run holon types generate", slotDirectory(dir, target))
-			}
-			fresh := preparedConsumer{Consumer: c}
-			fresh.ServerUnread = c.Server.Dir != "" && appName.MatchString(cmp.Or(c.Alias, c.Name))
-			empty, err := fresh.clients(target, &Metadata{Identity: Identity{Name: c.Name, Version: unversioned}}, nil)
-			if err != nil {
-				return fmt.Errorf("%s: %w", c.Name, err)
-			}
-			restore, err := stageSlot(dir, target, empty)
-			if err != nil {
-				return err
-			}
-			defer restore()
-		}
-		languages = append(languages, language)
-	}
-	if len(languages) == 0 {
-		fmt.Fprintf(o.Stdout, "%s: run go vet ./... to type-check the Go code.\n", filepath.Base(dir))
-		return nil
+		languages = append(languages, string(slots[target].language))
 	}
 	hasConfig := findUp(dir, "tsconfig.json") != ""
 	slices.Sort(languages)
 	for _, language := range slices.Compact(languages) {
+		if language == "go" {
+			if err := commandenv.RunStreaming(ctx, dir, "go", []string{"vet", "./..."}, os.Environ(), o.Stdout, o.Stderr); err != nil {
+				return fmt.Errorf("%s does not type-check against its typed contracts: %w", filepath.Base(dir), err)
+			}
+			continue
+		}
 		if language == "typescript" && !hasConfig {
 			return fmt.Errorf("%s: no tsconfig.json here or in a parent directory; checking a project needs one", dir)
 		}
@@ -788,6 +725,13 @@ func (s *Served) Check(descriptor *mcpregistry.Descriptor, rules map[string]prot
 			findings = append(findings, found...)
 		}
 	}
+	lost, err := withoutMethod(slices.Sorted(maps.Keys(listed)))
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range lost {
+		findings = append(findings, Finding{Rule: "client-name", Tool: name, Message: name + " has no method in a generated client, since another tool or the client itself takes its name"})
+	}
 	for _, name := range slices.Sorted(maps.Keys(rules)) {
 		if !listed[name] {
 			return nil, fmt.Errorf("access.tools[%s] names a tool the app does not list", name)
@@ -875,7 +819,7 @@ func ResolveDocument(ctx context.Context, source Source, options Options) (*Docu
 		}
 		toolingDir, remove := unpackedTooling()
 		defer remove()
-		if err := extractSources(ctx, toolingDir, []*preparedSource{prepared}, o, false); err != nil {
+		if err := extractSource(ctx, toolingDir, prepared, o, false); err != nil {
 			return nil, err
 		}
 		return NewDocument(prepared.metadata)
@@ -1149,7 +1093,9 @@ type preparedConsumer struct {
 	Consumer
 	server   *preparedSource
 	packages map[string]map[string][]byte
+	own      *Metadata // the app's identity and requirements, and its functions once they are read
 	document *Document
+	err      error
 }
 
 type Prepared struct {
@@ -1235,7 +1181,7 @@ func Prepare(ctx context.Context, consumers []Consumer, options Options) (*Prepa
 }
 
 // preparer holds what preparation shares between consumers: each path source extracted once, each
-// registry and endpoint source fetched once, and the consumers whose documents are being made.
+// registry and endpoint source fetched once, and the consumers whose requirements are being resolved.
 type preparer struct {
 	*Prepared
 	paths      map[string]*preparedSource
@@ -1243,13 +1189,17 @@ type preparer struct {
 	visiting   map[*preparedConsumer]bool
 	toolingDir func() (string, error)
 	options    Options
+	generate   bool
 }
 
-func prepare(ctx context.Context, consumers []Consumer, options Options, snapshot bool) (*Prepared, error) {
+// prepare prepares every consumer that it can, and returns the errors of the others too. With generate it reads only
+// the functions that a client is generated from, and first writes the clients that the app needs to be read.
+func prepare(ctx context.Context, consumers []Consumer, options Options, generate bool) (*Prepared, error) {
 	o := options.defaults()
 	p := &preparer{
 		Prepared: &Prepared{consumers: make([]*preparedConsumer, 0, len(consumers)), documents: map[string]*Document{}},
-		paths:    map[string]*preparedSource{}, fetched: map[string]func() (*Document, error){}, visiting: map[*preparedConsumer]bool{}, options: o,
+		paths:    map[string]*preparedSource{}, fetched: map[string]func() (*Document, error){}, visiting: map[*preparedConsumer]bool{},
+		options: o, generate: generate,
 	}
 	toolingDir, remove := unpackedTooling()
 	defer remove()
@@ -1258,7 +1208,6 @@ func prepare(ctx context.Context, consumers []Consumer, options Options, snapsho
 	var group sync.WaitGroup
 	defer group.Wait()
 	defer cancel()
-	var paths []*preparedSource
 	for _, c := range consumers {
 		for _, source := range append([]Source{{Server: c.Server}}, c.Sources...) {
 			switch server := source.Server.(type) {
@@ -1266,11 +1215,12 @@ func prepare(ctx context.Context, consumers []Consumer, options Options, snapsho
 				if _, done := p.paths[server.Dir]; server.Dir == "" || done {
 					continue
 				}
-				s, err := prepareSource(server, snapshot)
+				s, err := prepareSource(server, generate)
 				if err != nil {
-					return nil, err
+					return p.Prepared, err
 				}
-				p.paths[server.Dir], paths = s, append(paths, s)
+				s.read = sync.OnceValue(func() error { return extractSource(ctx, toolingDir, s, o, true) })
+				p.paths[server.Dir] = s
 			case Registry, Endpoint, Installed:
 				if _, started := p.fetched[source.key()]; !started {
 					fetch := sync.OnceValues(func() (*Document, error) { return ResolveDocument(ctx, source, o) })
@@ -1281,18 +1231,23 @@ func prepare(ctx context.Context, consumers []Consumer, options Options, snapsho
 		}
 		p.consumers = append(p.consumers, &preparedConsumer{Consumer: c, server: p.paths[c.Server.Dir], packages: map[string]map[string][]byte{}})
 	}
-	upfront := slices.DeleteFunc(paths, func(s *preparedSource) bool {
-		return slices.ContainsFunc(p.consumers, func(c *preparedConsumer) bool { return c.server == s && len(c.Sources) > 0 })
-	})
-	if err := extractSources(ctx, toolingDir, upfront, o, true); err != nil {
-		return nil, err
-	}
-	for _, c := range p.consumers {
-		if err := p.prepareConsumer(ctx, c); err != nil {
-			return nil, err
+	var reading sync.WaitGroup
+	for _, s := range p.paths {
+		if !slices.ContainsFunc(p.consumers, func(c *preparedConsumer) bool { return c.server == s && (len(c.Sources) > 0 || !p.reads(c)) }) {
+			reading.Go(func() { _ = s.read() })
 		}
 	}
-	return p.Prepared, nil
+	reading.Wait()
+	var failed []error
+	for _, c := range p.consumers {
+		failed = append(failed, p.prepareConsumer(ctx, c, p.reads(c)))
+	}
+	return p.Prepared, errors.Join(failed...)
+}
+
+// reads reports whether c's own functions are part of what is prepared. A Go client has none of them.
+func (p *preparer) reads(c *preparedConsumer) bool {
+	return !p.generate || slices.ContainsFunc(c.Targets, func(target string) bool { return target != TargetGo })
 }
 
 func (p *preparer) resolve(ctx context.Context, source Source) (*Document, error) {
@@ -1300,8 +1255,17 @@ func (p *preparer) resolve(ctx context.Context, source Source) (*Document, error
 	case Path:
 		dep := p.paths[server.Dir]
 		if i := slices.IndexFunc(p.consumers, func(c *preparedConsumer) bool { return c.server != nil && c.server.origin == dep.origin }); i >= 0 {
-			err := p.prepareConsumer(ctx, p.consumers[i])
-			return p.consumers[i].document, err
+			c := p.consumers[i]
+			if p.visiting[c] {
+				return nil, fmt.Errorf("contract dependency cycle at %s", c.Name)
+			}
+			if p.prepareConsumer(ctx, c, true) != nil {
+				return nil, fmt.Errorf("it requires %s, which failed", c.Name)
+			}
+			return c.document, nil
+		}
+		if err := dep.read(); err != nil {
+			return nil, err
 		}
 		return NewDocument(dep.metadata)
 	case Registry, Endpoint, Installed:
@@ -1314,14 +1278,53 @@ func (p *preparer) resolve(ctx context.Context, source Source) (*Document, error
 	return ResolveDocument(ctx, source, Options{})
 }
 
-func (p *preparer) prepareConsumer(ctx context.Context, c *preparedConsumer) error {
-	if c.document != nil {
-		return nil
+// prepareConsumer prepares the clients that c needs to be read, and with read set then reads its functions.
+func (p *preparer) prepareConsumer(ctx context.Context, c *preparedConsumer, read bool) error {
+	if c.own == nil && c.err == nil {
+		p.visiting[c] = true
+		if c.err = p.resolveSources(ctx, c); c.err == nil {
+			c.err = p.prepareClients(c)
+		}
+		p.visiting[c] = false
 	}
-	if p.visiting[c] {
-		return fmt.Errorf("contract dependency cycle at %s", c.Name)
+	if read && c.document == nil && c.err == nil {
+		c.err = p.readConsumer(c)
 	}
-	p.visiting[c] = true
+	return c.err
+}
+
+func (p *preparer) prepareClients(c *preparedConsumer) (err error) {
+	for _, target := range c.Targets {
+		if c.packages[target], err = c.clients(target, c.own, p.documents); err != nil {
+			return fmt.Errorf("%s: %w", c.Name, err)
+		}
+	}
+	if p.generate {
+		return c.write(c.Dir)
+	}
+	return nil
+}
+
+func (p *preparer) readConsumer(c *preparedConsumer) (err error) {
+	if s := c.server; s != nil {
+		s.clients = c.packages[s.target()]
+		if err := s.read(); err != nil {
+			return err
+		}
+		c.own.Identity, c.own.Schema = s.metadata.Identity, s.metadata.Schema
+	}
+	if c.document, err = NewDocument(c.own); err != nil {
+		return err
+	}
+	p.documents[c.document.Digest] = c.document
+	if c.ServerUnread && c.server != nil {
+		c.ServerUnread = false
+		return p.prepareClients(c)
+	}
+	return nil
+}
+
+func (p *preparer) resolveSources(ctx context.Context, c *preparedConsumer) error {
 	identity := Identity{Name: c.Name, Version: unversioned}
 	var schema *Contract
 	if c.server != nil {
@@ -1357,34 +1360,11 @@ func (p *preparer) prepareConsumer(ctx context.Context, c *preparedConsumer) err
 		}
 		aliases[alias], own.Requires[alias], p.documents[meta.Digest] = source.Server, meta.Digest, meta
 	}
-	if s := c.server; s != nil && s.metadata.Schema == nil {
-		if target := s.target(); slices.Contains(c.Targets, target) {
-			unread := *c
-			unread.ServerUnread = true
-			clients, err := unread.clients(target, own, p.documents)
-			if err != nil {
-				return fmt.Errorf("%s: %w", c.Name, err)
-			}
-			s.clientRoot, s.clients = c.Dir, clients
-		}
-		if err := extractSources(ctx, p.toolingDir, []*preparedSource{s}, p.options, true); err != nil {
-			return err
-		}
-		own.Identity, own.Schema = s.metadata.Identity, s.metadata.Schema
-	}
-	document, err := NewDocument(own)
-	if err != nil {
-		return err
-	}
-	for _, target := range c.Targets {
-		if c.packages[target], err = c.clients(target, own, p.documents); err != nil {
-			return fmt.Errorf("%s: %w", c.Name, err)
-		}
-	}
-	p.documents[document.Digest], c.document = document, document
+	c.own, c.ServerUnread = own, c.ServerUnread || c.server != nil && schema == nil
 	return nil
 }
 
+// Generate writes the clients of every consumer that it can, and returns the errors of the others.
 func Generate(ctx context.Context, consumers []Consumer, options Options) error {
 	release, err := AcquireLocks(consumers)
 	if err != nil {
@@ -1408,15 +1388,16 @@ func Generate(ctx context.Context, consumers []Consumer, options Options) error 
 			}
 		}
 	}
-	prepared, err := prepare(ctx, consumers, options, true)
-	if err != nil {
-		return err
-	}
-	return prepared.Write(options.defaults().Stdout)
+	o := options.defaults()
+	prepared, err := prepare(ctx, consumers, o, true)
+	return errors.Join(err, prepared.Write(o.Stdout))
 }
 
 func (p *Prepared) Write(stdout io.Writer) error {
 	for _, c := range p.consumers {
+		if c.err != nil {
+			continue
+		}
 		if err := c.write(c.Dir); err != nil {
 			return err
 		}
@@ -1435,13 +1416,16 @@ func (p *Prepared) WriteClients(consumer, dir string) error {
 }
 
 func (c *preparedConsumer) write(dir string) error {
-	for _, target := range c.Targets {
+	for _, target := range slices.Sorted(maps.Keys(c.packages)) {
 		if err := writeSlot(dir, target, c.packages[target]); err != nil {
 			return fmt.Errorf("%s: %w", c.Name, err)
 		}
 	}
 	return nil
 }
+
+// ErrManaged is the error of an app whose clients another holon command, such as holon dev, keeps current.
+var ErrManaged = errors.New("already managed by another holon command")
 
 func AcquireLocks(consumers []Consumer) (func(), error) {
 	cache, err := os.UserCacheDir()
@@ -1470,7 +1454,7 @@ func AcquireLocks(consumers []Consumer) (func(), error) {
 		lock := flock.New(filepath.Join(dir, digest.FromString(p).Encoded()+".lock"))
 		ok, err := lock.TryLock()
 		if err == nil && !ok {
-			err = fmt.Errorf("%s is already managed by another holon command; stop it before changing dependency bindings", p)
+			err = fmt.Errorf("%s is %w; stop it before changing dependency bindings", p, ErrManaged)
 		}
 		if err != nil {
 			release()
