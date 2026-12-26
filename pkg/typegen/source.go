@@ -284,6 +284,9 @@ func makesServer(dir string) bool {
 	}
 	for i := 0; i < len(files); i++ {
 		data, _ := os.ReadFile(files[i])
+		if len(data) == 0 {
+			continue
+		}
 		if serverSource.Match(data) || slices.ContainsFunc(goImport.FindAllStringSubmatch(string(data), -1), func(found []string) bool {
 			return found[1] != "" && (found[2] == GoRuntimeModule || found[2] == "github.com/modelcontextprotocol/go-sdk/mcp") && regexp.MustCompile(`\b`+found[1]+`\.(?:NewServer|(?:Must)?NewApp)\(`).Match(data)
 		}) {
@@ -313,7 +316,7 @@ func importedFiles(root, file, source string) (files []string) {
 		}
 		return slices.DeleteFunc(files, func(name string) bool {
 			built, _ := build.Default.MatchFile(filepath.Split(name))
-			return source == "" || !built || strings.HasSuffix(name, "_test.go")
+			return !built || strings.HasSuffix(name, "_test.go")
 		})
 	case ".py":
 		for _, found := range pythonImport.FindAllStringSubmatch(source, -1) {
@@ -820,7 +823,7 @@ func (s *SourceRules) Ignored(p string, dir bool) (ignored, below bool, err erro
 					patterns = append(patterns, gitignore.ParsePattern(line, nil))
 				}
 			}
-			s.patterns[strings.Clone(folder)] = patterns
+			s.patterns[folder] = patterns
 		}
 		for _, pat := range slices.Backward(patterns) {
 			if match := pat.Match(parts[i:], dir); match != gitignore.NoMatch {
