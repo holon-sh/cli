@@ -262,8 +262,8 @@ func (w *devWatcher) Close() error { err := w.watcher.Close(); <-w.done; return 
 
 type devLoop struct {
 	buildOptions
-	originFlag string
-	apps       []string
+	originFlag         string
+	apps               []string
 	watch              func() (fileWatcher, error)
 	manifest           manifestSpec
 	started            time.Time
