@@ -112,11 +112,12 @@ An app's function has more than a plain call when its declaration says so. A fun
 
 ```python
 from holon.apps import apps
-from holon.client import start, subscribe, task, watch
+from holon.client import subscribe, watch
+from holon.tasks import Task, start
 
 run = await start(apps.reports.export_orders, store="sf")
 report = await run.result()
-await task(apps.reports.export_orders, run.id).cancel()
+await Task(apps.reports.export_orders, run.id).cancel()
 
 async for orders in watch(apps.shop.orders, store="sf"):
     print(orders["orders"])

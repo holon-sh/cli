@@ -21,8 +21,8 @@ const (
 	effectRead  = "read"
 )
 
-// A function is what an app declares of a function that callers other than a plain call rely on: Task if it can be started
-// as a task, and Now if it is an event source. Effect is "read" for a read, which can be watched, and empty otherwise.
+// A function is what an app declares of a function that callers other than a plain call rely on: Task if it starts a task,
+// and Now if it is an event source. Effect is "read" for a read, which can be watched if it is no task, and empty otherwise.
 //
 // A contract carries it in the tool's annotations, since released CLIs refuse a tool with a member they do not know.
 type function struct {
@@ -107,7 +107,7 @@ func resumable(stub, arguments string) string {
 }
 
 // pythonMarks gives each function of an app a parameter whose holon.client type says what the function is, which start,
-// task, watch and subscribe ask for. A call passes nothing for it. The mark is not in the type that the function returns,
+// Task, watch and subscribe ask for. A call passes nothing for it. The mark is not in the type that the function returns,
 // since type checkers report a forgotten await only of a plain coroutine.
 func (s slotFiles) pythonMarks(pkg, alias string, contract *Contract) error {
 	methods, err := s.pythonNames(pkg)
