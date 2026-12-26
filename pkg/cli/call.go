@@ -239,8 +239,8 @@ func signature(schema any) string {
 	return strings.Join(append(first, rest...), ", ")
 }
 
-func callArguments(pairs []string, raw string) (map[string]any, error) {
-	arguments := map[string]any{}
+func callArguments(pairs []string, raw string) (map[string]json.RawMessage, error) {
+	arguments := map[string]json.RawMessage{}
 	if raw != "" {
 		if err := json.Unmarshal([]byte(raw), &arguments); err != nil || arguments == nil {
 			return nil, errors.New("--args must be a JSON object")
@@ -251,11 +251,11 @@ func callArguments(pairs []string, raw string) (map[string]any, error) {
 		if !ok || key == "" {
 			return nil, fmt.Errorf("%s: arguments are KEY=VALUE", pair)
 		}
-		var decoded any
-		if json.Unmarshal([]byte(value), &decoded) != nil {
-			decoded = value
+		encoded := json.RawMessage(value)
+		if json.Unmarshal(encoded, new(any)) != nil {
+			encoded, _ = json.Marshal(value)
 		}
-		arguments[key] = decoded
+		arguments[key] = encoded
 	}
 	return arguments, nil
 }

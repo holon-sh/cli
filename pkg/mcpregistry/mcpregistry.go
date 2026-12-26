@@ -271,8 +271,6 @@ func Fetch(ctx context.Context, httpClient *http.Client, ref wire.RegistryRef) (
 
 func BuildRecord(app wire.App, d *Descriptor) wire.BuildRecord {
 	record := wire.BuildRecord{SchemaVersion: 1, AppName: app.Name, Runtime: app.BuildRuntime, UnsupportedReasons: []string{}}
-	record.Runtime.Env = map[string]wire.Input{}
-	maps.Copy(record.Runtime.Env, app.Env)
 	if app.OAuth != nil {
 		record.UnsupportedReasons = append(record.UnsupportedReasons, "This build requires deployment OAuth configuration; deploy it with the CLI.")
 	}

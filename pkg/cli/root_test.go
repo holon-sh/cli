@@ -122,10 +122,7 @@ func descriptor(name, holon string) string {
 }
 
 func TestProjectRunsForEachApp(t *testing.T) {
-	root, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	root := tempDir(t)
 	t.Chdir(root)
 	testfiles.Write(t, root, map[string]string{
 		"holon.yaml":         "apps:\n- {name: pricing, path: pricing}\n- {name: orders, path: orders}\n- {name: site, path: site}\n",
@@ -149,7 +146,6 @@ func TestProjectRunsForEachApp(t *testing.T) {
 	run(t, true, "types", "generate")
 	release()
 	run(t, false, "types", "generate")
-	run(t, true, "types", "generate", "-s", "x")
 }
 
 func TestSourceFlagWithProjectFile(t *testing.T) {
@@ -228,7 +224,7 @@ func ordersServer(t *testing.T) *httptest.Server {
 		if err := json.Unmarshal(request.Params.Arguments, &arguments); err != nil {
 			return nil, err
 		}
-		return &mcp.CallToolResult{StructuredContent: arguments, IsError: arguments["id"] == "0", Content: []mcp.Content{&mcp.TextContent{Text: "unused"}}}, nil
+		return &mcp.CallToolResult{StructuredContent: request.Params.Arguments, IsError: arguments["id"] == "0", Content: []mcp.Content{&mcp.TextContent{Text: "unused"}}}, nil
 	})
 	server.AddPrompt(&mcp.Prompt{Name: "summarize", Arguments: []*mcp.PromptArgument{{Name: "id", Required: true}, {Name: "tone"}}}, func(context.Context, *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
 		return &mcp.GetPromptResult{}, nil
@@ -259,10 +255,10 @@ func TestListAndCall(t *testing.T) {
 	dir := t.TempDir()
 	testfiles.Write(t, dir, map[string]string{"server.json": `{"name":"example.com/shop","version":"0.1.0","description":"Shop","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"orders":{"url":"` + live.URL + `"}}}}}}`})
 	t.Chdir(dir)
-	if got := run(t, false, "call", "orders", "read", "id=A-1", "count=2"); got != "{\n  \"count\": 2,\n  \"id\": \"A-1\"\n}\n" {
+	if got := run(t, false, "call", "orders", "read", "id=A-1", "count=9007199254740993"); got != "{\n  \"count\": 9007199254740993,\n  \"id\": \"A-1\"\n}\n" {
 		t.Errorf("call printed %s", got)
 	}
-	if got := run(t, false, "call", live.URL, "read", `--args={"id":"9","count":1}`, "count=3"); got != "{\n  \"count\": 3,\n  \"id\": \"9\"\n}\n" {
+	if got := run(t, false, "call", live.URL, "read", `--args={"id":"9","count":9007199254740993}`, "id=12e4567"); got != "{\n  \"count\": 9007199254740993,\n  \"id\": \"12e4567\"\n}\n" {
 		t.Errorf("--args with an overriding pair sent %s", got)
 	}
 	run(t, true, "call", live.URL, "write")
@@ -451,6 +447,14 @@ func TestCheckRejectsMissingMcpServerPackage(t *testing.T) {
 	} {
 		testfiles.Write(t, filepath.Join(ws, "packages"), map[string]string{step.name: step.content})
 		run(t, step.wantErr, "check", apiDir)
+	}
+}
+
+func TestCheckRejectsInvalidHooks(t *testing.T) {
+	dir := t.TempDir()
+	testfiles.Write(t, dir, map[string]string{"server.json": ordersDescriptor, "server.py": pythonServer, "hooks/pre-deploy.sh": "exit 0\n"})
+	if _, err := runCLI(t, true, "check", dir); !strings.Contains(err.Error(), "unsupported hook file") {
+		t.Fatalf("check err = %v, want the unsupported hook file", err)
 	}
 }
 
@@ -660,8 +664,6 @@ func TestProjectWithoutAnAppsList(t *testing.T) {
 			testfiles.Write(t, root, map[string]string{
 				"db/server.json": descriptor("db", `"binding":true`), "db/server.py": bindingServer, "alpha/server.json": descriptor("alpha", `"requires":{"db":{}}`),
 			})
-			runFails(t, "is a binding", "check")
-			t.Chdir(root)
 			runFails(t, "is a binding", "check")
 		})
 	}

@@ -122,7 +122,7 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 	options := config.buildOptions(manager, protocol.DevHost)
 	var session, stored protocol.SessionResponse
 	if devOpts.ttl == nil {
-		if name, err := readPrivateFile(manager.sessionRecordPath(config.manifest, apps)); err == nil &&
+		if name, err := clientutil.ReadRegularFile(manager.sessionRecordPath(config.manifest, apps), "", maxStateBytes); err == nil &&
 			manager.Call(ctx, protocol.DevHost, protocol.ToolRenewSession, protocol.SessionRequest{Session: string(name)}, &session) == nil {
 			stored = session
 		} else {
@@ -139,7 +139,7 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 	}
 	dev := &devLoop{
 		buildOptions: options, auth: config.Auth, apps: config.apps, watch: config.watch, manifest: resolved, started: time.Now(),
-		session: session, sent: map[string]string{}, hooked: map[string]string{},
+		session: session, attached: devOpts.ttl == nil, bases: map[string]baseOverlay{}, uploads: map[string]*imageUpload{}, sent: map[string]heldSource{}, hooked: map[string]string{},
 		prepared: map[string]*typegen.Prepared{}, served: map[string]bool{},
 	}
 	if dev.unlock, err = lockSources(resolved); err != nil {
@@ -148,7 +148,7 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 	defer func() { dev.unlock() }()
 	for _, app := range dev.session.Apps {
 		if app.Source {
-			dev.sent[app.Name] = ""
+			dev.sent[app.Name] = heldSource{}
 		}
 	}
 	printStarting := func(name string) error {
@@ -241,11 +241,12 @@ func ControlPlane(name string) protocol.Host {
 }
 
 func (m *Client) Session(ctx context.Context, name string) (protocol.SessionResponse, error) {
-	return m.awaitSession(ctx, name, "")
+	session, err := m.awaitSession(ctx, name, "")
+	return session.SessionResponse, err
 }
 
-func (m *Client) awaitSession(ctx context.Context, name, revision string) (protocol.SessionResponse, error) {
-	var session protocol.SessionResponse
+func (m *Client) awaitSession(ctx context.Context, name, revision string) (sessionAnswer, error) {
+	var session sessionAnswer
 	request := protocol.GetSessionRequest{SessionRequest: protocol.SessionRequest{Session: name}, Revision: revision}
 	err := m.Call(ctx, ControlPlane(name), protocol.ToolGetSession, request, &session)
 	return session, err
@@ -357,7 +358,7 @@ func sourceRevision(ctx context.Context, apps []manifestApp) (*protocol.Revision
 
 func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.SessionResponse, output *progressOutput) (protocol.SessionResponse, error) {
 	defer output.measure(accepted.Name, "rollout")()
-	session := accepted
+	session, compute := accepted, sessionCompute{}
 	for {
 		replaced := len(protocol.ChangedApps(session.Apps, accepted.Apps)) != 0
 		if accepted.Operation != nil {
@@ -370,6 +371,7 @@ func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.Se
 		if err := manager.authorizeOperation(ctx, session); err != nil {
 			return session, err
 		}
+		output.notices(compute)
 		if ready, err := SessionReady(session); ready || err != nil {
 			return session, err
 		}
@@ -377,7 +379,7 @@ func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.Se
 		if err != nil {
 			return session, err
 		}
-		session = next
+		session, compute = next.SessionResponse, next.Compute
 	}
 }
 
@@ -476,7 +478,7 @@ func (m *Client) StreamLogs(ctx context.Context, input protocol.SessionLogsReque
 		} else if !errors.Is(err, errRefreshFailed) {
 			return err
 		}
-		if status := HTTPStatus(err); status != 0 && status < http.StatusInternalServerError || errors.Is(err, errMalformedResponse) || errors.Is(err, errResponseTooLarge) {
+		if status := HTTPStatus(err); status != 0 && status < http.StatusInternalServerError || errors.Is(err, errMalformedResponse) || errors.Is(err, clientutil.ErrContentTooLarge) {
 			return err
 		}
 		delay = min(2*delay, 30*time.Second)
@@ -898,6 +900,21 @@ func (o *progressOutput) findings(app string, findings []typegen.Finding) {
 	}
 }
 
+// notices prints each notice once, and again when what it tells of happens again.
+func (o *progressOutput) notices(compute sessionCompute) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for _, app := range compute.Apps {
+		for _, n := range app.Notices {
+			key := app.App + " " + n.Phase + " " + n.Reason
+			if at, shown := o.found[key]; !shown || at != n.LastAt {
+				o.found[key] = n.LastAt
+				o.emitLocked(n.text()+"\n", n.text()+"\n", "")
+			}
+		}
+	}
+}
+
 func (o *progressOutput) endpoints(stdout io.Writer, heading string, manager *Client, name string, apps []manifestApp, provisional bool) error {
 	audience, err := manager.sessionAudience(name)
 	if err != nil || len(apps) == 0 {
@@ -948,7 +965,9 @@ func (o *progressOutput) finish(err error, message string) {
 	if errors.Is(err, context.Canceled) {
 		state, message = ansi.ProgramStateIdle, "Canceled"
 	} else if err != nil {
-		state, message = ansi.ProgramStateError, err.Error()
+		// The status is one line. The command prints the whole error under it, with whatever stands under its first line.
+		state = ansi.ProgramStateError
+		message, _, _ = strings.Cut(err.Error(), "\n")
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()

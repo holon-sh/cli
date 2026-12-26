@@ -42,10 +42,7 @@ import (
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
-const (
-	dockerignoreFile    = ".dockerignore"
-	buildSessionSeconds = 60 * 60
-)
+const buildSessionSeconds = 60 * 60
 
 //go:embed bridge-payloads/*
 var bridgePayloads embed.FS
@@ -58,7 +55,7 @@ var (
 		check   []string
 	}{
 		"typescript": {"node", []string{"node"}},
-		"python":     {".venv/bin/python", []string{"uv", "run", "--no-sync", "--with", "mypy==2.4.0", "python"}},
+		"python":     {".venv/bin/python", []string{"uv", "run", "--no-sync", "--with", "mypy==2.4.1", "python"}},
 		"go":         {"go", []string{"go"}},
 	}
 )
@@ -935,35 +932,118 @@ type imageUpload struct {
 	mu      sync.Mutex
 	grant   protocol.UploadGrant
 	renewed bool
+	// signedIn keeps each app's repository, whose client remembers how it signed in, for later uploads. A nil map keeps
+	// none.
+	signedIn map[string]*remote.Repository
+	opened   chan *url.URL // receives where to put the next overlay, once openNext has opened an upload for it
 }
 
 // overlay packs what roots hold, pushes it to the app's repository, and returns the digest that names it there.
 func (u *imageUpload) overlay(ctx context.Context, app string, roots ...string) (string, error) {
 	defer u.output.measure(app, "source upload")()
-	file, err := os.CreateTemp("", "holon-overlay-")
+	files, err := listSource(roots...)
 	if err != nil {
 		return "", err
 	}
-	defer func() { _ = os.Remove(file.Name()) }()
-	overlay, err := packOverlay(ctx, file, roots...)
-	if err = errors.Join(err, file.Close()); err != nil {
+	overlay, err := packOverlay(ctx, files)
+	if err != nil {
 		return "", err
 	}
+	defer overlay.remove()
+	return overlay.Digest.String(), u.pushOverlay(ctx, app, overlay)
+}
+
+func (u *imageUpload) pushOverlay(ctx context.Context, app string, overlay packedOverlay) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	err = u.repository(ctx, app, func(repository *remote.Repository, _ protocol.UploadGrant) error {
+	err := u.repository(ctx, app, func(repository *remote.Repository, _ protocol.UploadGrant) error {
+		select {
+		case location := <-u.opened:
+			// The registry may no longer know the upload, or take the grant. The push below finds out which.
+			if putOverlay(ctx, repository, location, overlay) {
+				return nil
+			}
+		default:
+		}
 		// Each attempt opens the file, because a push closes what it sends.
-		file, err := os.Open(file.Name())
+		file, err := os.Open(overlay.file)
 		if err != nil {
 			return err
 		}
 		defer func() { _ = file.Close() }()
-		return repository.Blobs().Push(ctx, overlay, file)
+		return repository.Blobs().Push(ctx, overlay.Descriptor, file)
 	})
 	if err != nil {
-		return "", fmt.Errorf("upload the source of %s: %w", app, err)
+		return fmt.Errorf("upload the source of %s: %w", app, err)
 	}
-	return overlay.Digest.String(), nil
+	return nil
+}
+
+// openNext opens an upload in the app's repository for u's next overlay, which then waits for one request less. It returns
+// at once: an overlay that comes before the registry has answered opens an upload of its own, as one does for which the
+// registry opened none. The registry drops an upload that nothing was put to, the platform's after a week.
+func (u *imageUpload) openNext(ctx context.Context, app string) {
+	repository, opened := u.signedIn[app], make(chan *url.URL, 1)
+	u.opened = opened
+	go func() {
+		if location := openUpload(ctx, repository); location != nil {
+			opened <- location
+		}
+	}()
+}
+
+// openUpload opens an upload in repository and returns where to put what it is for, or nil if it opened none.
+func openUpload(ctx context.Context, repository *remote.Repository) *url.URL {
+	ctx, cancel := context.WithTimeout(ctx, defaultHTTPTimeout)
+	defer cancel()
+	at := url.URL{Scheme: "https", Host: repository.Reference.Host(), Path: "/v2/" + repository.Reference.Repository + "/blobs/uploads/"}
+	request, err := http.NewRequestWithContext(pushScope(ctx, repository), http.MethodPost, at.String(), nil)
+	if err != nil {
+		return nil
+	}
+	response, err := repository.Client.Do(request)
+	if err != nil {
+		return nil
+	}
+	_ = response.Body.Close()
+	location, err := response.Location()
+	// The source of an app goes to no other host than its registry.
+	if err != nil || location.Scheme != at.Scheme || location.Host != at.Host {
+		return nil
+	}
+	return location
+}
+
+// putOverlay puts overlay at location, which openUpload returned, and reports whether the registry took it. Since then
+// the sign-in may have expired, which the platform's does after five minutes. A push with oras would send the expired one
+// and fail. This request has its client sign in again, for which it has to be able to send the file twice.
+func putOverlay(ctx context.Context, repository *remote.Repository, location *url.URL, overlay packedOverlay) bool {
+	open := func() (io.ReadCloser, error) { return os.Open(overlay.file) }
+	file, err := open()
+	if err != nil {
+		return false
+	}
+	query := location.Query()
+	query.Set("digest", overlay.Digest.String())
+	location.RawQuery = query.Encode()
+	request, err := http.NewRequestWithContext(pushScope(ctx, repository), http.MethodPut, location.String(), file)
+	if err != nil {
+		_ = file.Close()
+		return false
+	}
+	request.ContentLength, request.GetBody = overlay.Size, open
+	request.Header.Set(protocol.HeaderContentType, "application/octet-stream")
+	response, err := repository.Client.Do(request)
+	if err != nil {
+		return false
+	}
+	_ = response.Body.Close()
+	return response.StatusCode == http.StatusCreated
+}
+
+// pushScope has a request to repository use the sign-in that a push to it uses.
+func pushScope(ctx context.Context, repository *remote.Repository) context.Context {
+	return auth.AppendRepositoryScope(ctx, repository.Reference, auth.ActionPull, auth.ActionPush)
 }
 
 func (u *imageUpload) push(ctx context.Context, app manifestApp, image func(*remote.Repository) (ocispec.Descriptor, error)) (string, error) {
@@ -1026,13 +1106,26 @@ func (u *imageUpload) destination(ctx context.Context, app, rejected string) (*r
 			u.renewed = true
 		}
 		u.grant = grant
+		clear(u.signedIn)
+	}
+	if repo := u.signedIn[app]; repo != nil {
+		return repo, u.grant, nil
 	}
 	var credential auth.CredentialFunc
 	if u.grant.Grant != "" {
 		credential = auth.StaticCredential(u.grant.Registry, auth.Credential{Username: protocol.UploadUsername, Password: u.grant.Grant})
 	}
 	repo, err := typegen.Repository(u.grant.Registry+"/"+u.grant.Repositories[app], u.HTTPClient, credential)
+	if err == nil && u.signedIn != nil {
+		u.signedIn[app] = repo
+	}
 	return repo, u.grant, err
+}
+
+// lasts reports whether u can still upload: with a grant that is not about to expire, or without a need for one.
+func (u *imageUpload) lasts() bool {
+	expiry, err := time.Parse(time.RFC3339, u.grant.ExpiresAt)
+	return u.grant.Grant == "" || err == nil && time.Until(expiry) > accessSafety
 }
 
 func (u *imageUpload) repository(ctx context.Context, app string, operation func(*remote.Repository, protocol.UploadGrant) error) error {

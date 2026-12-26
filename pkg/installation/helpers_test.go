@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -32,6 +34,7 @@ import (
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2/content"
 
+	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/appartifact"
 	sharedcli "github.com/holon-sh/cli/pkg/cli"
@@ -49,6 +52,7 @@ const (
 	testHost         = "apps.example"
 	testOrigin       = "https://" + testHost
 	testRegistry     = "registry.example"
+	tokenLife        = 5 * time.Minute
 	servedContract   = `{"serverInfo":{"name":"example.com/alpha","version":"1","description":"alpha"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"lookup","inputSchema":{"type":"object"}}]}]}}}`
 )
 
@@ -85,7 +89,7 @@ func writeJSON(w http.ResponseWriter, value any) {
 }
 
 func httpClient(rt func(*http.Request) (*http.Response, error)) *http.Client {
-	return &http.Client{Transport: roundTripFunc(rt)}
+	return &http.Client{Transport: clientutil.RoundTripFunc(rt)}
 }
 
 func muxClient(t *testing.T, h http.Handler) *http.Client {
@@ -371,6 +375,7 @@ type runHarness struct {
 	grantHost string
 	onAuth    func(*http.Request)
 	onToken   http.HandlerFunc
+	onGrant   func(*protocol.UploadGrant)
 	files     fakeFiles
 	run       commandConfig
 }
@@ -379,7 +384,7 @@ func (h *runHarness) origin() string { return "https://" + h.baseHost }
 
 func newRunHarness(t *testing.T) *runHarness {
 	t.Helper()
-	h := &runHarness{mux: http.NewServeMux(), registry: &imageRegistry{items: map[string]registryItem{}}, baseHost: testHost}
+	h := &runHarness{mux: http.NewServeMux(), registry: &imageRegistry{items: map[string]registryItem{}, open: map[string]bool{}}, baseHost: testHost}
 	h.control = newControlFixtures(t, h.mux)
 	h.control.on(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, map[string]any{"identity": map[string]any{"issuer": "https://identity.example", "subject": "user-1"}})
@@ -396,10 +401,14 @@ func newRunHarness(t *testing.T) *runHarness {
 		for _, app := range input.Apps {
 			repos[app] = "holon/upload/" + app
 		}
-		writeJSON(w, protocol.UploadGrant{
+		grant := protocol.UploadGrant{
 			Grant: "grant-secret", Registry: testRegistry, Repositories: repos,
 			ExpiresAt: time.Now().Add(time.Hour).Format(time.RFC3339),
-		})
+		}
+		if h.onGrant != nil {
+			h.onGrant(&grant)
+		}
+		writeJSON(w, grant)
 	}, protocol.ToolUploadGrant)
 	mountDeviceAuth(t, h.mux, h.origin()+"/", func(r *http.Request) {
 		assertOrigin(t, r, h.baseHost)
@@ -441,7 +450,8 @@ type registryItem struct {
 type imageRegistry struct {
 	mu        sync.Mutex
 	items     map[string]registryItem
-	uploads   int
+	open      map[string]bool // where the uploads are that nothing was put to
+	uploads   int             // how many something was put to
 	onRequest func(http.ResponseWriter, *http.Request) bool
 }
 
@@ -461,14 +471,18 @@ func (r *imageRegistry) ServeHTTP(w http.ResponseWriter, request *http.Request) 
 	r.mu.Lock()
 	q := request.URL.Query()
 	if repo, _, ok := strings.Cut(p, "/blobs/uploads"); ok {
-		loc, status, blobs := repo+"/blobs/uploads/"+strconv.Itoa(r.uploads), http.StatusAccepted, repo+"/blobs/"
+		loc, status, blobs := repo+"/blobs/uploads/"+rand.Text(), http.StatusAccepted, repo+"/blobs/"
 		if item, held := r.items[q.Get("from")+"/blobs/"+q.Get("mount")]; held {
 			loc, status = blobs+q.Get("mount"), http.StatusCreated
 			r.items[loc] = item
-		} else if request.Method == http.MethodPut {
-			status, r.items[blobs+q.Get("digest")] = http.StatusCreated, registryItem{data: body}
-		} else {
+		} else if request.Method != http.MethodPut {
+			r.open[loc] = true
+		} else if loc = blobs + q.Get("digest"); r.open[p] {
+			delete(r.open, p)
+			status, r.items[loc] = http.StatusCreated, registryItem{data: body}
 			r.uploads++
+		} else {
+			status = http.StatusNotFound
 		}
 		r.mu.Unlock()
 		w.Header().Set("Location", "/v2/"+loc)
@@ -503,6 +517,29 @@ func (r *imageRegistry) ServeHTTP(w http.ResponseWriter, request *http.Request) 
 	w.Header().Set("Content-Length", strconv.Itoa(len(item.data)))
 	w.Header().Set("Docker-Content-Digest", digest.FromBytes(item.data).String())
 	_, _ = w.Write(item.data)
+}
+
+// handOutTokens has r ask for a token that the grant buys and that expires after tokenLife, in place of the grant.
+func (r *imageRegistry) handOutTokens() {
+	inner, expires := r.onRequest, map[string]time.Time{}
+	r.onRequest = func(w http.ResponseWriter, request *http.Request) bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if _, grant, _ := request.BasicAuth(); request.URL.Path == "/token" && grant == "grant-secret" {
+			token := rand.Text()
+			expires[token] = time.Now().Add(tokenLife)
+			writeJSON(w, map[string]string{"token": token})
+			return true
+		}
+		if !time.Now().Before(expires[strings.TrimPrefix(request.Header.Get("Authorization"), "Bearer ")]) {
+			repo, _, _ := strings.Cut(strings.TrimPrefix(request.URL.Path, "/v2/"), "/blobs/")
+			w.Header().Set("WWW-Authenticate", `Bearer realm="https://`+testRegistry+`/token",service="registry",scope="repository:`+repo+`:pull,push"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return true
+		}
+		request.SetBasicAuth(protocol.UploadUsername, "grant-secret")
+		return inner(w, request)
+	}
 }
 
 func (r *imageRegistry) add(repo, kind, mediaType string, value any) ocispec.Descriptor {
@@ -553,17 +590,26 @@ func (r *imageRegistry) fetch(repo string) content.Fetcher {
 	})
 }
 
+// blob returns the overlay that a request names in app's repository.
+func (r *imageRegistry) blob(t *testing.T, app, source string) []byte {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	overlay, held := r.items["holon/upload/"+app+"/blobs/"+source]
+	if !held {
+		t.Errorf("a request names %s, which %s's repository does not hold", source, app)
+	}
+	return overlay.data
+}
+
 // overlay reads the files of the overlay that a request names in app's repository.
 func (r *imageRegistry) overlay(t *testing.T, app, source string) map[string][]byte {
 	t.Helper()
-	r.mu.Lock()
-	overlay, held := r.items["holon/upload/"+app+"/blobs/"+source]
-	r.mu.Unlock()
-	if !held {
-		t.Errorf("a request names %s, which %s's repository does not hold", source, app)
-		return nil
+	files := map[string][]byte{}
+	for _, entry := range readOverlay(t, r.blob(t, app, source)) {
+		files[entry.Name] = entry.held
 	}
-	return overlayEntries(t, overlay.data)
+	return files
 }
 
 // release returns the one release record in app's repository.
@@ -799,20 +845,62 @@ func pythonApp(dir, name, holon string) map[string]string {
 	}
 }
 
-func overlayEntries(t *testing.T, overlay []byte) map[string][]byte {
+type overlayEntry struct {
+	*tar.Header
+	held []byte // a file's bytes, or a link's target
+}
+
+func (e overlayEntry) String() string {
+	switch e.Typeflag {
+	case tar.TypeDir:
+		return "folder"
+	case tar.TypeSymlink:
+		return "link to " + string(e.held)
+	}
+	return fmt.Sprintf("file %o %s", e.Mode, digest.FromBytes(e.held))
+}
+
+func readOverlay(t *testing.T, overlay []byte) (entries []overlayEntry) {
 	t.Helper()
 	decoder := must(zstd.NewReader(bytes.NewReader(overlay)))(t)
 	defer decoder.Close()
-	entries := map[string][]byte{}
 	for archive := tar.NewReader(decoder); ; {
 		header, err := archive.Next()
 		if errors.Is(err, io.EOF) {
 			return entries
 		}
 		ok(t, err)
-		data, _ := io.ReadAll(archive)
-		entries[header.Name] = append(data, header.Linkname...)
+		data := must(io.ReadAll(archive))(t)
+		entries = append(entries, overlayEntry{header, append(data, header.Linkname...)})
 	}
+}
+
+// layOver returns what a pod holds once the entries of source lie over base: each takes the place of what is at its
+// path, and a whiteout that of what it names.
+func layOver(t *testing.T, base, source []overlayEntry) map[string]overlayEntry {
+	t.Helper()
+	tree := map[string]overlayEntry{}
+	for _, entry := range base {
+		tree[entry.Name] = entry
+	}
+	for _, entry := range source {
+		dir, file := path.Split(entry.Name)
+		if above, held := tree[path.Clean(dir)]; dir != "" && (!held || above.Typeflag != tar.TypeDir) {
+			t.Errorf("an overlay puts %s in %s, which is no directory", entry.Name, dir)
+		}
+		name, gone := strings.CutPrefix(file, runtimecontract.WhiteoutPrefix)
+		name = dir + name
+		if gone && (entry.Typeflag != tar.TypeReg || entry.Size != 0) {
+			t.Errorf("the whiteout %s holds %q", entry.Name, entry.held)
+		}
+		if gone || entry.Typeflag != tar.TypeDir {
+			maps.DeleteFunc(tree, func(at string, _ overlayEntry) bool { return at == name || strings.HasPrefix(at, name+"/") })
+		}
+		if !gone {
+			tree[name] = entry
+		}
+	}
+	return tree
 }
 
 func hasClient(files map[string][]byte, slot, token string) bool {
