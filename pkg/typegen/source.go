@@ -138,20 +138,12 @@ func ValidServerName(name string) bool {
 	return len(name) <= 200 && serverNamePattern.MatchString(name)
 }
 
-func ParseSource(arg string) (Source, error) {
-	var source Source
+func ParseSource(arg string) (source Source, err error) {
 	if alias, rest, ok := strings.Cut(arg, "="); ok && appName.MatchString(alias) {
 		source.Alias, arg = alias, rest
 	}
 	if arg == "" {
 		return source, errors.New("a server path or URL is required")
-	}
-	p, err := filepath.Abs(arg)
-	switch filepath.Ext(p) {
-	case ".json", ".yaml", ".yml":
-		source.Server = OpenAPI(p)
-	default:
-		source.Server = Path{Dir: p}
 	}
 	if u, parseErr := url.Parse(arg); parseErr == nil && (u.Scheme == "http" || u.Scheme == "https") {
 		if m := registryPath.FindStringSubmatch(u.EscapedPath()); m != nil {
@@ -162,6 +154,10 @@ func ParseSource(arg string) (Source, error) {
 		} else {
 			source.Server, err = Endpoint(arg), mcpregistry.ValidateEndpoint(arg)
 		}
+	} else if p, absErr := filepath.Abs(arg); slices.Contains([]string{".json", ".yaml", ".yml"}, filepath.Ext(p)) {
+		source.Server, err = OpenAPI(p), absErr
+	} else {
+		source.Server, err = Path{Dir: p}, absErr
 	}
 	if len(source.Alias) > 49 {
 		err = fmt.Errorf("alias %q must be a DNS label of at most 49 characters", source.Alias)
@@ -284,6 +280,9 @@ func makesServer(dir string) bool {
 	}
 	for i := 0; i < len(files); i++ {
 		data, _ := os.ReadFile(files[i])
+		if len(data) == 0 {
+			continue
+		}
 		if serverSource.Match(data) || slices.ContainsFunc(goImport.FindAllStringSubmatch(string(data), -1), func(found []string) bool {
 			return found[1] != "" && (found[2] == GoRuntimeModule || found[2] == "github.com/modelcontextprotocol/go-sdk/mcp") && regexp.MustCompile(`\b`+found[1]+`\.(?:NewServer|(?:Must)?NewApp)\(`).Match(data)
 		}) {
@@ -305,15 +304,16 @@ func importedFiles(root, file, source string) (files []string) {
 		files, _ = filepath.Glob(filepath.Join(here, "*.go"))
 		manifest := findUp(here, "go.mod")
 		data, _ := os.ReadFile(manifest)
+		module := modfile.ModulePath(data)
 		for _, found := range goImport.FindAllStringSubmatch(source, -1) {
-			if folder, ok := strings.CutPrefix(found[2]+"/", modfile.ModulePath(data)+"/"); ok {
+			if folder, ok := strings.CutPrefix(found[2]+"/", module+"/"); module != "" && ok {
 				imported, _ := filepath.Glob(filepath.Join(filepath.Dir(manifest), folder, "*.go"))
 				files = append(files, imported...)
 			}
 		}
 		return slices.DeleteFunc(files, func(name string) bool {
 			built, _ := build.Default.MatchFile(filepath.Split(name))
-			return source == "" || !built || strings.HasSuffix(name, "_test.go")
+			return !built || strings.HasSuffix(name, "_test.go")
 		})
 	case ".py":
 		for _, found := range pythonImport.FindAllStringSubmatch(source, -1) {

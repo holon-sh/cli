@@ -262,13 +262,17 @@ func parseTemplate(text string, literal func(any) string) *template.Template {
 	return template.Must(template.New("").Funcs(template.FuncMap{"literal": literal}).Parse(text))
 }
 
-func toolAnnotations(contract *Contract) map[string]json.RawMessage {
-	annotations := map[string]json.RawMessage{}
+func toolAnnotations(contract *Contract, stripFn bool) map[string]json.RawMessage {
+	annotations := make(map[string]json.RawMessage, len(contract.Tools))
 	for _, tool := range contract.Tools {
-		annotations[tool.Name] = json.RawMessage("{}")
+		raw := json.RawMessage("{}")
 		if trimmed := bytes.TrimSpace(tool.Annotations); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
-			annotations[tool.Name] = trimmed
+			raw = trimmed
+			if stripFn {
+				raw = annotated(raw, function{})
+			}
 		}
+		annotations[tool.Name] = raw
 	}
 	return annotations
 }
@@ -413,7 +417,7 @@ func pythonSlot(identity Identity, own string, unread bool, contracts map[string
 		if err := slot.pythonMarks(entry.Package, alias, contract); err != nil {
 			return nil, fmt.Errorf("the tools of alias %s: %w", alias, err)
 		}
-		entry.Annotations = toolAnnotations(contract)
+		entry.Annotations = toolAnnotations(contract, false)
 		index.Apps = append(index.Apps, entry)
 	}
 	slices.Sort(index.Packages)
@@ -487,12 +491,12 @@ func typeScriptSlot(target string, identity Identity, app, own string, contracts
 	slot := slotFiles{target, map[string][]byte{}, map[string]string{}}
 	var apps []typeScriptEntry
 	for i, alias := range slices.Sorted(maps.Keys(contracts)) {
-		entry := typeScriptEntry{Index: i, Alias: alias, Prepared: target == TargetTS && alias == own, Annotations: toolAnnotations(contracts[alias]), Returns: map[string]string{}}
+		entry := typeScriptEntry{Index: i, Alias: alias, Prepared: target == TargetTS && alias == own, Returns: map[string]string{}}
 		if !entry.Prepared {
+			entry.Annotations = toolAnnotations(contracts[alias], true)
 			entry.Tasks, entry.Reads = contracts[alias].functions(isTask), contracts[alias].functions(isRead)
 		}
 		for _, tool := range contracts[alias].Tools {
-			entry.Annotations[tool.Name] = annotated(entry.Annotations[tool.Name], function{})
 			if tool.Returns != "" && tool.Returns != "file" {
 				entry.Returns[tool.Name] = tool.Returns
 			}
