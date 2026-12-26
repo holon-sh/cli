@@ -8,7 +8,7 @@ import { zipSync } from "fflate";
 
 const root = import.meta.dirname;
 const destination = join(root, "..", "..", "pkg", "tooling");
-const nodeBanner = 'import { createRequire as _createRequire } from "node:module"; import { fileURLToPath as _fileURLToPath } from "node:url"; import { dirname as _dirname } from "node:path"; const require = _createRequire(import.meta.url); const __filename = _fileURLToPath(import.meta.url); const __dirname = _dirname(__filename);';
+const nodeBanner = 'import { createRequire as _createRequire } from "node:module"; const require = _createRequire(import.meta.url); const __filename = import.meta.filename, __dirname = import.meta.dirname;';
 const { metafile, outputFiles } = await build({ entryPoints: [join(root, "runner.mjs")], bundle: true, write: false, metafile: true, format: "esm", legalComments: "inline", absWorkingDir: root, platform: "node", target: "node22", banner: { js: nodeBanner }, outfile: "runner.mjs" });
 
 // Zod and the MCP SDK ship as published ES modules for applications that have not installed them.

@@ -25,10 +25,7 @@ type Project struct {
 	Dir, Language, Name string
 }
 
-const (
-	build      = "vite build"
-	cliPackage = "holon-types"
-)
+const build = "vite build"
 
 var (
 	Languages = []string{typegen.TargetGo, typegen.TargetPy, typegen.TargetTS}
@@ -65,14 +62,13 @@ func Detect(dir string) (languages []string, existing bool, err error) {
 }
 
 func (p Project) Check() error {
-	_, existing, err := Detect(p.Dir)
+	languages, existing, err := Detect(p.Dir)
 	if err != nil || !existing {
 		return err
 	}
 	base, beside := filepath.Base(p.Dir), Relative(filepath.Join(p.Dir, "mcp"))
-	manifest := filepath.Join(p.Dir, typegen.Manifests[p.Language])
-	if !typegen.IsFile(manifest) {
-		return fmt.Errorf("%s has no %s: holon init adds a %s app beside one, or creates the app in an empty directory", base, filepath.Base(manifest), p.Language)
+	if !slices.Contains(languages, p.Language) {
+		return fmt.Errorf("%s has no %s: holon init adds a %s app beside one, or creates the app in an empty directory", base, typegen.Manifests[p.Language], p.Language)
 	}
 	switch p.Language {
 	case typegen.TargetPy:
@@ -202,7 +198,7 @@ func (p Project) addPackages(data []byte) ([]byte, string, error) {
 	dev := map[string]string{"@types/node": "^26.6.6", "typescript": "^7.1.2", "vite": "^8.3.7"}
 	if p.Language == typegen.TargetTS {
 		dependencies["@modelcontextprotocol/server"], dependencies[typegen.NodePackages[typegen.TargetTS]] = "^2.6.0", "latest"
-		dev[cliPackage] = "latest"
+		dev["holon-types"] = "latest"
 	}
 	add := func(section, name, value string) error {
 		updated, err := typegen.AddPackageMember(data, section, name, value)
@@ -232,10 +228,6 @@ func (p Project) addPackages(data []byte) ([]byte, string, error) {
 	default:
 		return data, "kept package.json's build script: Holon builds the view with it, so it must also run " + build, nil
 	}
-}
-
-func (p Project) PythonRequirements() ([]string, []string) {
-	return []string{typegen.PythonRuntime + ">=0.0.1.dev123"}, []string{cliPackage}
 }
 
 func appendLines(current, more []byte) []byte {
