@@ -81,6 +81,9 @@ func TestMemory(t *testing.T) {
 			set = append(set, toolArgs(r)["app"], toolArgs(r)["memory"])
 			writeJSON(w, struct{}{})
 		}, "set_app_memory")
+		control.on(func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, map[string]any{"items": []protocol.SessionResponse{{Name: "dev-one", Apps: []protocol.App{{Name: "chat"}}}}})
+		}, protocol.ToolListSessions)
 		elsewhere, _ := memoryHarness(t, "holon.example", "", handler)
 		for _, tc := range []struct {
 			config           commandConfig
@@ -90,6 +93,7 @@ func TestMemory(t *testing.T) {
 		}{
 			{config: onCloud, args: "set chat 1GiB", set: []any{"chat", "1Gi"}, out: "chat has 1GiB memory in every development session"},
 			{config: onCloud, args: "delete chat", set: []any{"chat", nil}, out: "chat has default memory"},
+			{config: onCloud, args: "set chta 1GiB", err: "app chta is not in any development session"},
 			{config: onCloud, args: "set chat 3GiB --env prod", stdin: "y\n", set: []any{change{"p1", "chat", 2, 3}}, out: "chat gets 3 GiB of memory", prompt: "This adds $9 a month. [y/N]"},
 			{config: onCloud, args: "set chat 3GiB --env prod", err: "not confirmed", prompt: "This adds $9 a month. [y/N]"},
 			{config: onCloud, args: "delete chat --env prod", set: []any{change{"p1", "chat", 2, 1}}, out: "chat gets 1 GiB of memory"},

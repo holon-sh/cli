@@ -29,30 +29,27 @@ func newMemoryCommand(config *commandConfig) *cobra.Command {
 		var environment string
 		cmd := subcmd(use, short, example, args, func(cmd *cobra.Command, args []string) error {
 			app, memory := args[0], strings.Join(args[1:], "")
-			if !protocol.ValidAppName(app) {
-				return fmt.Errorf("invalid app name %q", app)
-			}
 			if len(args) == 2 && memory == "" {
 				return errors.New("the memory is empty; holon memory delete returns an app to the default")
 			}
-			if environment != "dev" && environment != "prod" {
-				return errors.New("--env must be dev or prod")
-			}
-			return withClient(cmd, config, func(manager *Client) error {
-				if environment == "prod" {
-					return setProductionMemory(cmd, config, manager, app, memory)
-				}
-				input := map[string]string{"app": app}
-				if memory != "" {
-					input["memory"] = strings.TrimSuffix(memory, "B")
-				}
-				if err := manager.Call(cmd.Context(), protocol.DevHost, "set_app_memory", input, &struct{}{}); err != nil {
+			switch environment {
+			case "prod":
+				return withClient(cmd, config, func(manager *Client) error { return setProductionMemory(cmd, config, manager, app, memory) })
+			case "dev":
+				return withSessionApps(cmd, config, "", app, func(manager *Client, _ []sessionTarget) error {
+					input := map[string]string{"app": app}
+					if memory != "" {
+						input["memory"] = strings.TrimSuffix(memory, "B")
+					}
+					if err := manager.Call(cmd.Context(), protocol.DevHost, "set_app_memory", input, &struct{}{}); err != nil {
+						return err
+					}
+					_, err := fmt.Fprintf(cmd.OutOrStdout(), "%s has %s memory in every development session on %s. Sessions that run it restart it.\n",
+						app, cmp.Or(memory, "default"), manager.baseURL)
 					return err
-				}
-				_, err := fmt.Fprintf(cmd.OutOrStdout(), "%s has %s memory in every development session on %s. Sessions that run it restart it.\n",
-					app, cmp.Or(memory, "default"), manager.baseURL)
-				return err
-			})
+				})
+			}
+			return errors.New("--env must be dev or prod")
 		})
 		cmd.Long = short + ". In development it applies to every session and costs nothing. In production on Holon Cloud, an owner of the " +
 			"organization pays for each GiB above the included memory: the command shows the price and asks before it raises the memory. " +
