@@ -596,6 +596,20 @@ func TestDevLeavesTheAppAloneWhenOnlyItsPageChanges(t *testing.T) {
 			if client(f) == "" {
 				t.Fatal("the page has no client")
 			}
+			ok(t, os.RemoveAll(filepath.Join(f.root, "alpha/generated/holon-ui")))
+			f.save(map[string]string{"alpha/ui/index.html": "second"}, "alpha ready")
+			if client(f) == "" {
+				t.Fatal("the page has no client after a page-only save")
+			}
+		})
+	})
+	t.Run("but not when the app has no page", func(t *testing.T) {
+		withReload(t, true, []map[string]string{pagedApp, {"alpha/server.json": serverJSON("alpha", `"binding":true`)}}, func(t *testing.T, f *reloadFixture) {
+			sent, printed := len(f.reloadRequests()), len(f.stderr.String())
+			f.save(map[string]string{"alpha/ui/index.html": "second"}, "alpha ready")
+			if got, out := asks(f.reloadRequests()[sent:]), f.stderr.String()[printed:]; got != "[hook]" || !strings.HasPrefix(out, building) {
+				t.Fatalf("save asked for %s and printed %q", got, out)
+			}
 		})
 	})
 	t.Run("but generates the types that an earlier save left out of date", func(t *testing.T) {

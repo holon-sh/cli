@@ -1434,6 +1434,20 @@ func (p *Prepared) WriteClients(consumer, dir string) error {
 	return nil
 }
 
+func (p *Prepared) ClientsMatch(consumer, dir string) bool {
+	if p == nil {
+		return true
+	}
+	if c := p.consumer(consumer); c != nil {
+		for _, target := range c.Targets {
+			if written, err := validateSlot(dir, target); err != nil || !maps.EqualFunc(written, c.packages[target], bytes.Equal) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (c *preparedConsumer) write(dir string) error {
 	for _, target := range c.Targets {
 		if err := writeSlot(dir, target, c.packages[target]); err != nil {

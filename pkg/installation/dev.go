@@ -287,7 +287,7 @@ type heldSource struct {
 func (h heldSource) changesPage(next heldSource) bool {
 	changed := h.pageFiles != next.pageFiles
 	h.pageFiles = next.pageFiles
-	return changed && h == next
+	return next.page && changed && h == next
 }
 
 // baseOverlay is the last whole overlay that this run pushed for an app, which later saves can lie over.
@@ -771,7 +771,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	last := d.sent[app.Name]
 	page := last.changesPage(next)
 	// A save that changes nothing here may have removed the generated clients, which are then to be written again.
-	d.stale = d.stale || !page
+	d.stale = d.stale || !page || !d.prepared[app.Name].ClientsMatch(app.Name, app.Path)
 	if next == last {
 		return nil
 	}
