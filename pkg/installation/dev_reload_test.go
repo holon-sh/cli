@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -110,7 +111,7 @@ func withReload(t *testing.T, ready bool, files []map[string]string, fn func(*te
 func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *reloadFixture {
 	t.Helper()
 	h := newRunHarness(t)
-	h.grantHost = "dev." + h.baseHost
+	h.grantHost = "dev." + testHost
 	f := &reloadFixture{t: t, root: must(filepath.EvalSymlinks(t.TempDir()))(t), harness: h, ready: ready, changed: make(chan struct{})}
 	for _, some := range files {
 		testfiles.Write(t, f.root, some)
@@ -130,7 +131,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 		return answer != nil
 	}
 	h.control.on(func(w http.ResponseWriter, r *http.Request) {
-		assertOrigin(t, r, "dev."+h.baseHost)
+		assertOrigin(t, r, "dev."+testHost)
 		app := toolArgs(r)["app"].(string)
 		f.mu.Lock()
 		f.contracts++
@@ -165,7 +166,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 		}
 	}
 	h.control.on(func(w http.ResponseWriter, r *http.Request) {
-		assertOrigin(t, r, "dev."+h.baseHost)
+		assertOrigin(t, r, "dev."+testHost)
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		var input struct {
@@ -220,7 +221,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 		writeJSON(w, map[string]any{"records": []map[string]string{{"time": "2026-11-09T10:00:00.1Z", "app": "alpha", "body": "starting up"}}})
 	}, protocol.ToolGetLogs)
 	h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, r *http.Request) {
-		assertOrigin(t, r, "dev."+h.baseHost)
+		assertOrigin(t, r, "dev."+testHost)
 		sent := sentSource{Session: r.PathValue("id"), App: r.PathValue("app"), Reload: readSourceRequest[runtimecontract.Reload](t, r)}
 		sent.pushed = readOverlay(t, h.registry.blob(t, sent.App, sent.Source))
 		if sent.Base == "" {
@@ -302,9 +303,13 @@ func (f *reloadFixture) start(args ...string) {
 
 func (f *reloadFixture) dev(args ...string) {
 	f.t.Helper()
-	var stop func() error
-	f.stdout, f.stderr, stop = startDev(f.t, f.harness.run, args...)
-	f.stop = sync.OnceValue(stop)
+	ctx, cancel := context.WithCancel(f.t.Context())
+	f.stdout, f.stderr = &observedOutput{}, &observedOutput{}
+	done := make(chan error, 1)
+	go func() {
+		done <- executeCommand(ctx, append([]string{"dev"}, args...), f.stdout, f.stderr, f.harness.run)
+	}()
+	f.stop = sync.OnceValue(func() error { cancel(); return <-done })
 }
 
 func (f *reloadFixture) await(step time.Duration, check func() bool) {
@@ -1124,7 +1129,7 @@ func TestDevSessionLifecycle(t *testing.T) {
 			}
 		}
 		f.harness.registry.mu.Unlock()
-		testfiles.Write(t, config, map[string]string{"config.json": `{"origin":"` + f.harness.origin() + `"}`})
+		testfiles.Write(t, config, map[string]string{"config.json": `{"origin":"` + testOrigin + `"}`})
 		f.update(func() { f.ambiguous = true })
 		f.start("--detach")
 		f.await(time.Second, func() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.creates == 2 })
@@ -1318,7 +1323,7 @@ func TestDevStartupInstallsNothingOnThisMachine(t *testing.T) {
 		if stderr := f.stderr.String(); !strings.Contains(stderr, "alpha building\n") || strings.Index(stderr, "alpha ready in ") < strings.Index(stderr, "alpha building\n") {
 			t.Fatalf("stderr = %q", stderr)
 		}
-		if strings.Count(f.stdout.String(), "Browser  https://gentle-otter-482."+f.harness.baseHost+"/docs/\n") != 1 || !strings.Contains(f.stdout.String(), "\nReady\n") {
+		if strings.Count(f.stdout.String(), "Browser  https://gentle-otter-482."+testHost+"/docs/\n") != 1 || !strings.Contains(f.stdout.String(), "\nReady\n") {
 			t.Fatalf("stdout = %q", f.stdout.String())
 		}
 		f.harness.files.save(t, f.root, map[string]string{"alpha/package.json": `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`})

@@ -64,7 +64,7 @@ func TestRunPreparationFailures(t *testing.T) {
 					builds.duringFreeze = func() { testfiles.Write(t, root, map[string]string{tc.edit: "edited"}) }
 				}
 				h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
-					writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: h.origin(), UID: "test-installation"}, ImageRepositoryPrefix: tc.prefix})
+					writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}, ImageRepositoryPrefix: tc.prefix})
 				})
 				h.control.on(func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, protocol.SessionResponse{}) }, protocol.ToolGetSession)
 				h.start(t)
@@ -91,9 +91,9 @@ func TestRunDeployLifecycle(t *testing.T) {
 		document["icons"] = []any{map[string]any{"src": "https://example.com/icon.png", "theme": "light"}}
 		document["packages"].([]any)[0].(map[string]any)["environmentVariables"] = []any{map[string]any{"name": "TOKEN", "isSecret": true, "isRequired": true}}
 		document["_meta"] = map[string]any{mcpregistry.PublisherMetadata: map[string]any{"sh.holon": map[string]any{"requires": map[string]any{"worker": map[string]any{}}}}}
-		writeDescriptor(t, filepath.Join(root, "server.json"), document)
+		rawDoc, _ := json.Marshal(document)
 		testfiles.Write(t, root, map[string]string{
-			"server.js": "export const mcp = 1", "pnpm-lock.yaml": "", ".holon/app.txt": "application file",
+			"server.json": string(rawDoc), "server.js": "export const mcp = 1", "pnpm-lock.yaml": "", ".holon/app.txt": "application file",
 			"package.json": `{"private":true,"packageManager":"pnpm@10.34.9","scripts":{"build":"vite build"},"dependencies":{"holon-sh":"^0.0.1"}}`,
 		})
 		var mu sync.Mutex
@@ -103,13 +103,13 @@ func TestRunDeployLifecycle(t *testing.T) {
 		var rolloutFailure, failedOperation string
 		revision := 7
 		h := newRunHarness(t)
-		h.grantHost = "admin." + h.baseHost
-		worker := h.registry.addIndex("source", ocispec.ImageConfig{})
+		h.grantHost = "admin." + testHost
+		worker := h.registry.add("source", "manifests", ocispec.MediaTypeImageIndex, ociimage.IndexBytes("", []ocispec.Descriptor{h.registry.addImage("source", ocispec.ImageConfig{}, "original image")}, nil))
 		manifestPath := filepath.Join(root, "holon.yaml")
 		ok(t, os.WriteFile(manifestPath, []byte("apps:\n  - name: prod\n    mount: /\n    path: .\n  - name: worker\n    image: registry.example/source@"+worker.Digest.String()+"\n"), 0o644))
 		builds := serveBuilds(t, h)
 		h.control.onMatch(map[string]string{"session": "production"}, func(w http.ResponseWriter, r *http.Request) {
-			assertOrigin(t, r, "admin."+h.baseHost)
+			assertOrigin(t, r, "admin."+testHost)
 			mu.Lock()
 			defer mu.Unlock()
 			switch toolName(r) {
@@ -215,8 +215,8 @@ func TestRunDeployLifecycle(t *testing.T) {
 		if strings.Contains(diagnostics.String(), "Timing ") || !strings.Contains(diagnostics.String(), "prod ready") || strings.ContainsAny(diagnostics.String(), "\x1b\r") {
 			t.Fatalf("compact deployment output: %q", diagnostics.String())
 		}
-		wantOutput := "Ready MCP tools (all apps) https://" + h.baseHost + "/mcp hosted MCP https://" + h.baseHost + "/mcp/hosted " +
-			"prod Browser https://" + h.baseHost + "/ MCP https://" + h.baseHost + "/mcp/prod worker MCP https://" + h.baseHost + "/mcp/worker"
+		wantOutput := "Ready MCP tools (all apps) " + testOrigin + "/mcp hosted MCP " + testOrigin + "/mcp/hosted " +
+			"prod Browser " + testOrigin + "/ MCP " + testOrigin + "/mcp/prod worker MCP " + testOrigin + "/mcp/worker"
 		if strings.Join(strings.Fields(output.String()), " ") != wantOutput {
 			t.Fatalf("endpoint = %q", output.String())
 		}
@@ -461,7 +461,7 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					if err := json.Unmarshal(output.Bytes(), &result); err != nil {
 						t.Fatalf("stdout must contain only JSON: %v, output=%s", err, output.String())
 					}
-					audience, _ := protocol.SessionAudience(h.origin(), protocol.ModeDevelopment, "gentle-otter-482")
+					audience, _ := protocol.SessionAudience(testOrigin, protocol.ModeDevelopment, "gentle-otter-482")
 					if len(result.Endpoints) != 1 || result.Endpoints[0].URL != "https://preview.example/mcp/echo" ||
 						!reflect.DeepEqual(result.Pages, []protocol.SessionEndpoint{{Name: "echo", URL: audience + "/echo/"}}) {
 						t.Fatalf("detached JSON = %+v", result)
@@ -524,7 +524,7 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 					args = append(args, "pokeapi=https://pokeapi.example/mcp")
 				}
 				h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
-					writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: h.origin(), UID: "test-installation"}})
+					writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}})
 				})
 				h.control.onMatch(map[string]string{"session": protocol.ProductionName, "app": "pokeapi"}, func(w http.ResponseWriter, _ *http.Request) {
 					if tc.status != 0 {
@@ -649,7 +649,7 @@ func TestTypesGenerateFromInstallation(t *testing.T) {
 		}
 		h := newRunHarness(t)
 		h.control.onMatch(map[string]string{"session": protocol.ProductionName, "app": "hosted"}, func(w http.ResponseWriter, r *http.Request) {
-			assertOrigin(t, r, "admin."+h.baseHost)
+			assertOrigin(t, r, "admin."+testHost)
 			writeJSON(w, json.RawMessage(servedContract))
 		}, protocol.ToolGetAppContract)
 		h.control.onMatch(map[string]string{"session": protocol.ProductionName, "app": "missing"}, func(w http.ResponseWriter, _ *http.Request) {
@@ -668,7 +668,7 @@ func TestTypesGenerateFromInstallation(t *testing.T) {
 
 		workspace := t.TempDir()
 		project, sibling := filepath.Join(workspace, "project"), filepath.Join(workspace, "sibling")
-		testfiles.Write(t, project, map[string]string{"holon.yaml": "origin: " + h.origin() + "\napps:\n  - name: consumer\n    path: consumer\n  - name: sibling\n    path: ../sibling\n"})
+		testfiles.Write(t, project, map[string]string{"holon.yaml": "origin: " + testOrigin + "\napps:\n  - name: consumer\n    path: consumer\n  - name: sibling\n    path: ../sibling\n"})
 		writeApp(t, filepath.Join(project, "consumer"), "hosted")
 		writeApp(t, sibling, "hosted")
 		t.Chdir(project)

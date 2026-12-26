@@ -404,7 +404,7 @@ func TestAppCommands(t *testing.T) {
 		}, protocol.ToolUpdateSession)
 		h.control.on(func(w http.ResponseWriter, r *http.Request) {
 			body, _ := io.ReadAll(r.Body)
-			updates = append(updates, strings.TrimSuffix(r.Host, h.baseHost)+" "+toolName(r)+" "+string(body))
+			updates = append(updates, strings.TrimSuffix(r.Host, testHost)+" "+toolName(r)+" "+string(body))
 			var input protocol.SetEgressRequest
 			_ = json.Unmarshal(body, &input)
 			writeJSON(w, protocol.EgressResponse{AppEgressPolicy: input.Policy, Revision: "1"})
