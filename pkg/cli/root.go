@@ -22,6 +22,7 @@ import (
 	"github.com/holon-sh/cli/pkg/scaffold"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/protocol/hookartifact"
 	"github.com/spf13/cobra"
 	"go.yaml.in/yaml/v4"
 	"golang.org/x/term"
@@ -381,6 +382,9 @@ func appConsumer(name, dir string, paths map[string]typegen.Path, resolve, allow
 }
 
 func checkTypes(cmd *cobra.Command, c typegen.Consumer) error {
+	if _, err := hookartifact.Discover(os.DirFS(c.Dir)); err != nil {
+		return fmt.Errorf("%s: %w", c.Name, err)
+	}
 	if len(c.Targets) == 0 {
 		return nil
 	}
