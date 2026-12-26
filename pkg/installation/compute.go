@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
+	"unicode"
 
 	"github.com/holon-sh/protocol"
 )
@@ -24,8 +24,7 @@ type (
 		Apps []appCompute `json:"apps"`
 	}
 	appCompute struct {
-		App     string `json:"app"`
-		Session string `json:"session"`
+		App string `json:"app"`
 		// Effective is what a new instance of the app is given, and Peak the most memory the app itself used in
 		// development in the last week with the limit it ran under there. A limit of zero is none.
 		Effective compute  `json:"effective"`
@@ -39,12 +38,14 @@ type (
 		MemoryMiB int64 `json:"memoryMiB"`
 		LimitMiB  int64 `json:"limitMiB"`
 	}
-	// notice is one thing that happened to an app, in the installation's own sentence.
+	// notice is one thing that happened to an app, in the installation's own sentence. Output is what the app last wrote
+	// before an exit that nothing explains.
 	notice struct {
 		Reason  string `json:"reason"`
 		Phase   string `json:"phase"`
 		LastAt  string `json:"lastAt"`
 		Message string `json:"message"`
+		Output  string `json:"output"`
 	}
 )
 
@@ -72,32 +73,31 @@ func memorySize(mib int64) string {
 	return strconv.FormatFloat(math.Round(float64(mib)/1024*10)/10, 'f', -1, 64) + " GiB"
 }
 
-// lines are the notices of app, or of every app when app is empty.
+// lines are the notices of app, or of every app when app is empty, each with its output under it.
 func (c sessionCompute) lines(app string) []string {
 	var lines []string
 	for _, a := range c.Apps {
 		for _, n := range a.Notices {
 			if app == "" || app == a.App {
-				lines = append(lines, a.line(n))
+				lines = append(lines, n.text())
 			}
 		}
 	}
 	return lines
 }
 
-// line is the notice as the installation wrote it. After the app's exit that nothing explains, it adds the command that
-// shows the app's log from before it.
-func (a appCompute) line(n notice) string {
-	if n.Reason != "exit" || n.Phase == "hook" {
+// text is the notice as the installation wrote it, with its output indented under it. The output began as an app's
+// log, so no control character but its line breaks and tabs reaches a terminal, or the reader of a preview's progress,
+// which takes a carriage return for the end of a line.
+func (n notice) text() string {
+	output := strings.TrimRight(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) && r != '\n' && r != '\t' {
+			return -1
+		}
+		return r
+	}, n.Output), "\n")
+	if output == "" {
 		return n.Message
 	}
-	scope := "--session " + a.Session
-	if a.Session == protocol.ProductionName {
-		scope = "--env prod"
-	}
-	since := 10 * time.Minute
-	if at, err := time.Parse(time.RFC3339, n.LastAt); err == nil {
-		since = max(since, (time.Since(at) + 5*time.Minute).Round(time.Minute))
-	}
-	return fmt.Sprintf("%s Its log may say why: holon logs %s %s --since %s", n.Message, a.App, scope, strings.TrimSuffix(since.String(), "0s"))
+	return n.Message + "\n  " + strings.ReplaceAll(output, "\n", "\n  ")
 }

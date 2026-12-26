@@ -225,6 +225,11 @@ func TestChanges(t *testing.T) {
 	typed, added := Tool{Name: "list", Input: list.Input, Output: list.Input}, Tool{Name: "new", Input: list.Input, Output: list.Input}
 	tools := []Tool{get(order, order), list}
 	expected := contract(tools, order, order, order)
+	declared := func(annotations string) *Metadata {
+		export := get(order, order)
+		export.Annotations = json.RawMessage(annotations)
+		return contract([]Tool{export}, order, order, order)
+	}
 	returning := func(output string) *Metadata {
 		page := json.RawMessage(`{"tools":[{"name":"export","inputSchema":{"type":"object"},"_meta":{"sh.holon/fn":{"output":"` + output + `"}}}]}`)
 		listed := must(listCatalog(&mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}, func(string) ([]json.RawMessage, error) { return []json.RawMessage{page}, nil }))(t)
@@ -244,6 +249,11 @@ func TestChanges(t *testing.T) {
 		{"an output more", expected, contract([]Tool{get(order, order), typed}, order, order, order), 1},
 		{"another kind of output", expected, contract([]Tool{get(order, order), told}, order, order, order), 1},
 		{"a file no longer returned", returning("file"), returning("object"), 1},
+		{"a task no more", declared(`{"sh.holon/fn":{"task":true}}`), declared(`{}`), 1},
+		{"a task now", declared(`{}`), declared(`{"sh.holon/fn":{"task":true}}`), 0},
+		{"a read no more", declared(`{"readOnlyHint":true,"sh.holon/fn":{"effect":"read"}}`), declared(`{"readOnlyHint":false}`), 1},
+		{"a read without its hint", declared(`{"readOnlyHint":true,"sh.holon/fn":{"effect":"read"}}`), declared(`{"sh.holon/fn":{"effect":"read"}}`), 0},
+		{"a read in a contract of an older CLI", declared(`{"readOnlyHint":true,"sh.holon/fn":{"effect":"read"}}`), declared(`{"readOnlyHint":true}`), 0},
 		{"a resource's contents", expected, contract(tools, named, order, order), 1},
 		{"an event's arguments", expected, contract(tools, order, named, order), 1},
 		{"an event's data", expected, contract(tools, order, order, named), 1},
@@ -254,6 +264,157 @@ func TestChanges(t *testing.T) {
 	} {
 		if changes := Changes(tc.expected, tc.published); len(changes) != tc.want {
 			t.Errorf("%s: %q (%d), want %d", tc.name, changes, len(changes), tc.want)
+		}
+	}
+}
+
+// functionsPage lists what the SDKs list for functions declared with app.fn, and a read-only tool of another kind.
+const functionsPage = `{"tools":[
+	{"name":"export_orders","inputSchema":{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]},"outputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]},
+		"annotations":{"readOnlyHint":false,"destructiveHint":false},"_meta":{"sh.holon/fn":{"effect":"write","output":"object","confirm":false,"task":true}}},
+	{"name":"look","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true,"sh.holon/fn":{"effect":"read","task":true}}},
+	{"name":"order_placed","inputSchema":{"type":"object","properties":{"store":{"type":"string","maxLength":64},"since":{"type":"string"}},"required":["store"]},
+		"outputSchema":{"$ref":"#/$defs/Page","$defs":{
+			"Page":{"type":"object","properties":{"orders":{"type":["null","array"],"items":{"$ref":"#/$defs/Order"}},"more":{"type":"boolean"}},"required":["orders"]},
+			"Order":{"type":"object","properties":{"id":{"type":"string"},"sku":{"type":"string"}},"required":["id","sku"]}}},
+		"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"effect":"read","output":"object","confirm":false,"now":true}}},
+	{"name":"orders","inputSchema":{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]},"outputSchema":{"type":"object","properties":{"result":{"type":"array","items":{"type":"string"}}},"required":["result"]},
+		"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"effect":"read","output":"value","confirm":false}}},
+	{"name":"pack","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},"annotations":{"readOnlyHint":false,"destructiveHint":false},"_meta":{"sh.holon/fn":{"effect":"write","output":"void","confirm":false}}},
+	{"name":"summary","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"effect":"read","output":"text","confirm":false,"task":true}}}
+]}`
+
+func functionsContract(t *testing.T, events string) (*Contract, error) {
+	t.Helper()
+	caps := &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}
+	caps.AddExtension(eventsExtension, nil)
+	return listCatalog(caps, func(method string) ([]json.RawMessage, error) {
+		if method == "events/list" {
+			return []json.RawMessage{json.RawMessage(`{"events":` + events + `}`)}, nil
+		}
+		return []json.RawMessage{json.RawMessage(functionsPage)}, nil
+	})
+}
+
+func TestContractsKeepWhatFunctionsDeclare(t *testing.T) {
+	const listed = `{"name":"order_placed","inputSchema":{"type":"object"},"payloadSchema":{}}`
+	contract := must(functionsContract(t, `[`+listed+`,{"name":"audit","inputSchema":{"type":"object"},"payloadSchema":{}}]`))(t)
+	if alone := must(functionsContract(t, `[{"name":"audit","inputSchema":{"type":"object"},"payloadSchema":{}}]`))(t); encoded(alone) != encoded(contract) {
+		t.Errorf("an app's contract depends on whether Holon lists its events:\n%s\n%s", encoded(alone), encoded(contract))
+	}
+	got := map[string]string{}
+	for _, tool := range must(NewDocument(&Metadata{Identity: Identity{"a", "1"}, Schema: contract}))(t).Schema.Tools {
+		got[tool.Name] = string(tool.Annotations)
+	}
+	if want := map[string]string{
+		"export_orders": `{"destructiveHint":false,"readOnlyHint":false,"sh.holon/fn":{"task":true}}`,
+		"look":          `{"readOnlyHint":true}`,
+		"order_placed":  `{"readOnlyHint":true,"sh.holon/fn":{"effect":"read","now":true}}`,
+		"orders":        `{"readOnlyHint":true,"sh.holon/fn":{"effect":"read"}}`,
+		"pack":          `{"readOnlyHint":false,"destructiveHint":false}`,
+		"summary":       `{"readOnlyHint":true,"sh.holon/fn":{"effect":"read","task":true}}`,
+	}; !maps.Equal(got, want) {
+		t.Errorf("annotations = %v, want %v", got, want)
+	}
+	if len(contract.Events) != 2 || contract.Events[1].Name != "order_placed" {
+		t.Fatalf("events = %+v, want audit and order_placed", contract.Events)
+	}
+	placed := contract.Events[1]
+	if want := `{"properties":{"store":{"maxLength":64,"type":"string"}},"required":["store"],"type":"object"}`; string(placed.Input) != want {
+		t.Errorf("arguments = %s, want %s", placed.Input, want)
+	}
+	if !strings.HasPrefix(string(placed.Payload), `{"$defs":{"Order":`) || !strings.HasSuffix(string(placed.Payload), `"$ref":"#/$defs/Order"}`) {
+		t.Errorf("data = %s, want an Order", placed.Payload)
+	}
+	for _, output := range []string{``, `,"outputSchema":{"type":"object","properties":{"a":{"type":"string"}}}`, `,"outputSchema":{"type":"object","properties":{"a":{"type":"array"},"b":{"type":"array"}}}`} {
+		page := json.RawMessage(`{"tools":[{"name":"get","inputSchema":{"type":"object"}` + output + `,"_meta":{"sh.holon/fn":{"effect":"read","now":true}}}]}`)
+		if _, err := listCatalog(&mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}, func(string) ([]json.RawMessage, error) { return []json.RawMessage{page}, nil }); err == nil {
+			t.Errorf("accepted an event source without one list: %s", page)
+		}
+	}
+}
+
+func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
+	doc := must(NewDocument(&Metadata{Identity: Identity{"example.com/reports", "1"}, Schema: must(functionsContract(t, `[]`))(t)}))(t)
+	metadata := &Metadata{Identity: Identity{"example.com/shop", "1"}, Requires: map[string]string{"re-ports": doc.Digest}, Schema: doc.Schema}
+	for target, want := range map[string]map[string][]string{
+		TargetTS: {
+			"index.mjs":                   {`"re-ports": { tools: tools0, events: events0, annotations: {"export_orders":{"destructiveHint":false,"readOnlyHint":false},`, `tasks: {"export_orders":true,"summary":true}, reads: {"order_placed":true,"orders":true,"summary":true} },`},
+			"index.d.mts":                 {`occurrences: events0.Outputs; tasks: {"export_orders":true,"summary":true}; reads: {"order_placed":true,"orders":true,"summary":true} };`, `occurrences: {} };`},
+			"events/re-ports/index.d.mts": {"order_placed: {\n    /** @maxLength 64 */\n    store: string;\n  };", `order_placed: OutputOrder;`},
+		},
+		TargetUI: {
+			"index.mjs":   {`"shop": { tools: tools1, events: events1,`, `reads: {"order_placed":true,"orders":true,"summary":true} },`},
+			"index.d.mts": {`export declare const connect: Connect<Contracts["shop"]>;`},
+		},
+		TargetPy: {
+			"__init__.py": {`"export_orders": {"destructiveHint": False, "readOnlyHint": False, "sh.holon/fn": {"task": True}}`, "from . import re_ports as _re_ports\nfrom . import shop as _shop\n\n"},
+			"re_ports/__init__.pyi": {
+				"\nfrom holon.client import EventMark as _EventMark, ReadMark as _ReadMark, TaskMark as _TaskMark\nfrom .events import Outputs as _Events\n",
+				"\nclass OrderPlacedInput(TypedDict):\n    since: NotRequired[str]\n\n    store: str\n", "\nclass _OrderPlacedInput(TypedDict):\n    since: NotRequired[Union[str, None]]\n\n    store: str\n    \"\"\"maxLength 64\"\"\"\n",
+				`    async def export_orders(self, _: _TaskMark = ..., /, **arguments: Unpack[InputStore]) -> ExportOrdersOutput: ...`,
+				`    async def look(self, /, **arguments: object) -> _CallToolResult:`,
+				`    async def order_placed(self, _: _ReadMark = ..., _event: _EventMark[_Events.order_placed] = ..., /, **arguments: Unpack[_OrderPlacedInput]) -> OutputPage:`,
+				`    async def orders(self, _: _ReadMark = ..., /, **arguments: Unpack[InputStore]) -> OrdersOutput:`,
+				`    async def pack(self, /, **arguments: Unpack[PackInput]) -> _CallToolResult: ...`,
+				`    async def summary(self, _: _ReadMark | _TaskMark = ..., /, **arguments: object) -> _CallToolResult:`,
+			},
+			"shop/__init__.pyi": {`    async def export_orders(self, /, **arguments: Unpack[InputStore]) -> ExportOrdersOutput: ...`},
+		},
+		TargetGo: {
+			"reports/types.go": {"\ntype OrderPlacedRow = OutputOrder\n"},
+			"reports/functions.go": {
+				`func (t Tasks) ExportOrders() holon.TaskFunc[ExportOrdersInput, ExportOrdersOutput] {`,
+				`func (t Tasks) Summary() holon.TaskFunc[SummaryInput, *mcp.CallToolResult] {`,
+				`func (w Watches) Orders(ctx context.Context, input OrdersInput) iter.Seq2[OrdersOutput, error] {`,
+				`func (e Events) OrderPlaced(ctx context.Context, input OrderPlacedInput) (*holon.Subscription[OrderPlacedRow], error) {`,
+			},
+		},
+	} {
+		c := &preparedConsumer{Consumer: Consumer{Name: "shop", Alias: "shop"}, server: &preparedSource{}}
+		files := must(c.clients(target, metadata, map[string]*Document{doc.Digest: doc}))(t)
+		for file, lines := range want {
+			for _, line := range lines {
+				if !strings.Contains(string(files[file]), line) {
+					t.Errorf("%s %s has no %s\n%s", target, file, line, files[file])
+				}
+			}
+		}
+	}
+	plain := must(NewDocument(&Metadata{Identity: Identity{"example.com/reports", "1"}, Schema: &Contract{Tools: []Tool{lookupTool, statusTool}}}))(t)
+	for target, file := range map[string]string{TargetPy: "reports/events/__init__.py", TargetGo: "reports/functions.go"} {
+		c := &preparedConsumer{Consumer: Consumer{Name: "shop"}}
+		files := must(c.clients(target, &Metadata{Identity: metadata.Identity, Requires: map[string]string{"reports": plain.Digest}}, map[string]*Document{plain.Digest: plain}))(t)
+		if files[file] != nil || strings.Contains(string(files["reports/__init__.pyi"]), "holon.client") {
+			t.Errorf("%s writes %s for an app without functions", target, file)
+		}
+	}
+}
+
+func TestEventSourcesKeepTheirNamesApart(t *testing.T) {
+	for _, tc := range []struct {
+		target, source, row string
+		want                map[string]string
+	}{
+		{TargetGo, "output_order", "OrderRow", map[string]string{
+			"reports/types.go":     "\ntype OutputOrderRow_ = OutputOrderRow\n",
+			"reports/functions.go": `(*holon.Subscription[OutputOrderRow_], error) {`,
+		}},
+		{TargetPy, "list", "Order", map[string]string{
+			"reports/__init__.pyi": "/, **arguments: _typing.Unpack[_ListInput]) -> ListOutput: ...\n\n" +
+				"class _ListInput(_typing.TypedDict):\n    since: _typing.NotRequired[_typing.Union[_builtins.str, None]]\n",
+		}},
+	} {
+		page := json.RawMessage(`{"tools":[{"name":"` + tc.source + `","inputSchema":{"type":"object","properties":{"since":{"type":"string"}}},"_meta":{"sh.holon/fn":{"effect":"read","now":true}},
+			"outputSchema":{"type":"object","properties":{"orders":{"type":"array","items":{"$ref":"#/$defs/` + tc.row + `"}}},"$defs":{"` + tc.row + `":{"type":"object","properties":{"id":{"type":"string"}}}}}}]}`)
+		contract := must(listCatalog(&mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}, func(string) ([]json.RawMessage, error) { return []json.RawMessage{page}, nil }))(t)
+		doc := must(NewDocument(&Metadata{Identity: Identity{"example.com/reports", "1"}, Schema: contract}))(t)
+		c := &preparedConsumer{Consumer: Consumer{Name: "shop"}, server: &preparedSource{}}
+		files := must(c.clients(tc.target, &Metadata{Identity: Identity{"example.com/shop", "1"}, Requires: map[string]string{"reports": doc.Digest}}, map[string]*Document{doc.Digest: doc}))(t)
+		for file, text := range tc.want {
+			if !strings.Contains(string(files[file]), text) {
+				t.Errorf("%s has no %s\n%s", file, text, files[file])
+			}
 		}
 	}
 }

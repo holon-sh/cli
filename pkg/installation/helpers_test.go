@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,6 +52,7 @@ const (
 	testHost         = "apps.example"
 	testOrigin       = "https://" + testHost
 	testRegistry     = "registry.example"
+	tokenLife        = 5 * time.Minute
 	servedContract   = `{"serverInfo":{"name":"example.com/alpha","version":"1","description":"alpha"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"lookup","inputSchema":{"type":"object"}}]}]}}}`
 )
 
@@ -380,7 +382,7 @@ func (h *runHarness) origin() string { return "https://" + h.baseHost }
 
 func newRunHarness(t *testing.T) *runHarness {
 	t.Helper()
-	h := &runHarness{mux: http.NewServeMux(), registry: &imageRegistry{items: map[string]registryItem{}}, baseHost: testHost}
+	h := &runHarness{mux: http.NewServeMux(), registry: &imageRegistry{items: map[string]registryItem{}, open: map[string]bool{}}, baseHost: testHost}
 	h.control = newControlFixtures(t, h.mux)
 	h.control.on(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, map[string]any{"identity": map[string]any{"issuer": "https://identity.example", "subject": "user-1"}})
@@ -446,7 +448,8 @@ type registryItem struct {
 type imageRegistry struct {
 	mu        sync.Mutex
 	items     map[string]registryItem
-	uploads   int
+	open      map[string]bool // where the uploads are that nothing was put to
+	uploads   int             // how many something was put to
 	onRequest func(http.ResponseWriter, *http.Request) bool
 }
 
@@ -466,14 +469,18 @@ func (r *imageRegistry) ServeHTTP(w http.ResponseWriter, request *http.Request) 
 	r.mu.Lock()
 	q := request.URL.Query()
 	if repo, _, ok := strings.Cut(p, "/blobs/uploads"); ok {
-		loc, status, blobs := repo+"/blobs/uploads/"+strconv.Itoa(r.uploads), http.StatusAccepted, repo+"/blobs/"
+		loc, status, blobs := repo+"/blobs/uploads/"+rand.Text(), http.StatusAccepted, repo+"/blobs/"
 		if item, held := r.items[q.Get("from")+"/blobs/"+q.Get("mount")]; held {
 			loc, status = blobs+q.Get("mount"), http.StatusCreated
 			r.items[loc] = item
-		} else if request.Method == http.MethodPut {
-			status, r.items[blobs+q.Get("digest")] = http.StatusCreated, registryItem{data: body}
-		} else {
+		} else if request.Method != http.MethodPut {
+			r.open[loc] = true
+		} else if loc = blobs + q.Get("digest"); r.open[p] {
+			delete(r.open, p)
+			status, r.items[loc] = http.StatusCreated, registryItem{data: body}
 			r.uploads++
+		} else {
+			status = http.StatusNotFound
 		}
 		r.mu.Unlock()
 		w.Header().Set("Location", "/v2/"+loc)
@@ -508,6 +515,29 @@ func (r *imageRegistry) ServeHTTP(w http.ResponseWriter, request *http.Request) 
 	w.Header().Set("Content-Length", strconv.Itoa(len(item.data)))
 	w.Header().Set("Docker-Content-Digest", digest.FromBytes(item.data).String())
 	_, _ = w.Write(item.data)
+}
+
+// handOutTokens has r ask for a token that the grant buys and that expires after tokenLife, in place of the grant.
+func (r *imageRegistry) handOutTokens() {
+	inner, expires := r.onRequest, map[string]time.Time{}
+	r.onRequest = func(w http.ResponseWriter, request *http.Request) bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if _, grant, _ := request.BasicAuth(); request.URL.Path == "/token" && grant == "grant-secret" {
+			token := rand.Text()
+			expires[token] = time.Now().Add(tokenLife)
+			writeJSON(w, map[string]string{"token": token})
+			return true
+		}
+		if !time.Now().Before(expires[strings.TrimPrefix(request.Header.Get("Authorization"), "Bearer ")]) {
+			repo, _, _ := strings.Cut(strings.TrimPrefix(request.URL.Path, "/v2/"), "/blobs/")
+			w.Header().Set("WWW-Authenticate", `Bearer realm="https://`+testRegistry+`/token",service="registry",scope="repository:`+repo+`:pull,push"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return true
+		}
+		request.SetBasicAuth(protocol.UploadUsername, "grant-secret")
+		return inner(w, request)
+	}
 }
 
 func (r *imageRegistry) add(repo, kind, mediaType string, value any) ocispec.Descriptor {

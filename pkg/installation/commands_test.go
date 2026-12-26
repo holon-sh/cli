@@ -341,8 +341,8 @@ func TestAppCommands(t *testing.T) {
 		var updates []string
 		var hookFailure string
 		const exited = "chat exited with code 139 in session s-one 2 minutes ago."
-		died := sessionCompute{Apps: []appCompute{{App: "chat", Session: "s-one", Notices: []notice{
-			{Reason: "exit", LastAt: time.Now().Add(-2 * time.Minute).Format(time.RFC3339), Message: exited},
+		died := sessionCompute{Apps: []appCompute{{App: "chat", Notices: []notice{
+			{Reason: "exit", LastAt: time.Now().Add(-2 * time.Minute).Format(time.RFC3339), Message: exited, Output: "\aError: boom\r\n    at main (/app/index.js:5:11)\n"},
 		}}}}
 		h.control.on(func(w http.ResponseWriter, _ *http.Request) {
 			items := []any{sessionAnswer{sessions[0], died}}
@@ -428,11 +428,11 @@ func TestAppCommands(t *testing.T) {
 			wantErr            bool
 			errContains        []string
 		}{
-			{args: []string{"app", "list"}, output: []string{"s-one 8m chat https://s-one.example/chat/mcp image registry.example/chat@", "s-one 8m other - ", "s-two - chat", "s-two - draft - source", "s-three - hf - remote huggingface.co public huggingface.co:443", "s-three - storage - remote {ACCOUNT}.blob.example public {ACCOUNT}.blob.example:443", "s-empty 23h59m -\n\n" + exited + " Its log may say why: holon logs chat --session s-one --since 10m\n"}},
+			{args: []string{"app", "list"}, output: []string{"s-one 8m chat https://s-one.example/chat/mcp image registry.example/chat@", "s-one 8m other - ", "s-two - chat", "s-two - draft - source", "s-three - hf - remote huggingface.co public huggingface.co:443", "s-three - storage - remote {ACCOUNT}.blob.example public {ACCOUNT}.blob.example:443", "s-empty 23h59m -\n\n" + exited + "\n Error: boom\n at main (/app/index.js:5:11)\n"}},
 			{args: []string{"access", "set", "chat", "oauth", "app:chat:read"}, updates: []string{`s-one remove= {"access":{"server":{"oauth":{"scopes":["app:chat:read"]}}},"name":"chat"}`, `s-two remove= {"access":{"server":{"oauth":{"scopes":["app:chat:read"]},"callers":["other"]}},"name":"chat"}`}},
 			{args: []string{"app", "remove", "chat"}, updates: []string{"s-one remove=chat", "s-two remove=chat"}},
 			{args: []string{"app", "remove", "chat", "--session", "s-two"}, hookFailure: "BackoffLimitExceeded", updates: []string{"s-two remove=chat"}, wantErr: true, errContains: []string{"pre-delete: BackoffLimitExceeded\n" + exited}},
-			{args: []string{"app", "get", "chat"}, output: []string{"# dev session s-one", "notices:\n - '" + exited, "# dev session s-two"}},
+			{args: []string{"app", "get", "chat"}, output: []string{"# dev session s-one", "notices:\n - |-\n " + exited + "\n Error: boom\n at main (/app/index.js:5:11)\n", "# dev session s-two"}},
 			{args: []string{"access", "set", "chat", "public", "--callers", "finance,live"}, updates: []string{`s-one remove= {"access":{"server":{"callers":["finance","live"]}},"name":"chat"}`, `s-two remove= {"access":{"server":{"callers":["finance","live"]}},"name":"chat"}`}},
 			{args: []string{"access", "set", "chat", "public", "--session", "s-two", "--callers", ""}, updates: []string{`s-two remove= {"access":{"server":{"callers":[]}},"name":"chat"}`}},
 			{args: []string{"access", "set", "chat", "oauth", "--session", "s-two", "--any-caller"}, updates: []string{`s-two remove= {"access":{"server":{"oauth":{}}},"name":"chat"}`}},
