@@ -271,17 +271,17 @@ func TestChanges(t *testing.T) {
 // functionsPage lists what the SDKs list for functions declared with app.fn, and a read-only tool of another kind.
 const functionsPage = `{"tools":[
 	{"name":"export_orders","inputSchema":{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]},"outputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]},
-		"annotations":{"readOnlyHint":false,"destructiveHint":false},"_meta":{"sh.holon/fn":{"effect":"write","output":"object","confirm":false,"task":true}}},
+		"annotations":{"readOnlyHint":false,"destructiveHint":false},"_meta":{"sh.holon/fn":{"output":"object","task":true}}},
 	{"name":"look","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true,"sh.holon/fn":{"effect":"read","task":true}}},
 	{"name":"order_placed","inputSchema":{"type":"object","properties":{"store":{"type":"string","maxLength":64},"since":{"type":"string"}},"required":["store"]},
 		"outputSchema":{"$ref":"#/$defs/Page","$defs":{
 			"Page":{"type":"object","properties":{"orders":{"type":["null","array"],"items":{"$ref":"#/$defs/Order"}},"more":{"type":"boolean"}},"required":["orders"]},
 			"Order":{"type":"object","properties":{"id":{"type":"string"},"sku":{"type":"string"}},"required":["id","sku"]}}},
-		"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"effect":"read","output":"object","confirm":false}}},
+		"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"output":"object"}}},
 	{"name":"orders","inputSchema":{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]},"outputSchema":{"type":"object","properties":{"result":{"type":"array","items":{"type":"string"}}},"required":["result"]},
-		"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"effect":"read","output":"value","confirm":false}}},
-	{"name":"pack","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},"annotations":{"readOnlyHint":false,"destructiveHint":false},"_meta":{"sh.holon/fn":{"effect":"write","output":"void","confirm":false}}},
-	{"name":"summary","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"effect":"read","output":"text","confirm":false,"task":true}}}
+		"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"output":"value"}}},
+	{"name":"pack","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},"annotations":{"readOnlyHint":false,"destructiveHint":false},"_meta":{"sh.holon/fn":{"output":"void"}}},
+	{"name":"summary","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"output":"text","task":true}}}
 ]}`
 
 // functionsEvents lists what the SDKs list for the one function above that is an event source, and an event of another kind.
@@ -385,13 +385,13 @@ func TestEventSourcesKeepTheirNamesApart(t *testing.T) {
 			"reports/functions.go": `(*holon.Subscription[OutputOrderRow_], error) {`,
 		}},
 		{TargetPy, "list", "Order", map[string]string{
-			"reports/__init__.pyi": "/, **arguments: _typing.Unpack[_ListInput]) -> ListOutput: ...\n\n" +
+			"reports/__init__.pyi": "/, **arguments: _typing.Unpack[_ListInput]) -> ListOutput:\n        \"\"\"\n        Hints:\n            readOnlyHint\n        \"\"\"\n\n" +
 				"class _ListInput(_typing.TypedDict):\n    since: _typing.NotRequired[_typing.Union[_builtins.str, None]]\n",
 		}},
 	} {
 		row := `{"$ref":"#/$defs/` + tc.row + `"}`
 		defs := `"$defs":{"` + tc.row + `":{"type":"object","properties":{"id":{"type":"string"}}}}`
-		contract := contractOf(t, `{"tools":[{"name":"`+tc.source+`","inputSchema":{"type":"object","properties":{"since":{"type":"string"}}},"_meta":{"sh.holon/fn":{"effect":"read"}},
+		contract := contractOf(t, `{"tools":[{"name":"`+tc.source+`","inputSchema":{"type":"object","properties":{"since":{"type":"string"}}},"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{}},
 			"outputSchema":{"type":"object","properties":{"orders":{"type":"array","items":`+row+`}},`+defs+`}}]}`,
 			`{"events":[{"name":"`+tc.source+`","inputSchema":{"type":"object"},"payloadSchema":{"$ref":"#/$defs/`+tc.row+`",`+defs+`}}]}`)
 		doc := must(NewDocument(&Metadata{Identity: Identity{"example.com/reports", "1"}, Schema: contract}))(t)
@@ -531,34 +531,16 @@ func TestCheck(t *testing.T) {
 }
 
 func TestCheckReadsFunctionMetadata(t *testing.T) {
-	const object = `"outputSchema":{"type":"object","properties":{"id":{"type":"string"}}}`
-	for _, tc := range []struct{ name, fields, want string }{
-		{"text output", `"_meta":{"sh.holon/fn":{"effect":"read","output":"text"}}`, ""},
-		{"no output", `"_meta":{"sh.holon/fn":{"effect":"write","output":"void"}}`, ""},
-		{"file output", `"_meta":{"sh.holon/fn":{"effect":"read","output":"file"}}`, ""},
-		{"confirmed", `"_meta":{"sh.holon/fn":{"effect":"destructive","output":"object","confirm":true}},` + object, "act: destructive [confirmed]"},
-		{"unconfirmed", `"_meta":{"sh.holon/fn":{"effect":"destructive","output":"object","confirm":false}},` + object, ""},
-		{"confirmed write", `"_meta":{"sh.holon/fn":{"effect":"write","output":"object","confirm":true}},` + object, "act: write [confirmed]"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			const described = `"inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false}`
-			tools := `[{"name":"plain","description":"List orders.",` + described + `},{"name":"act","description":"Remove an order.",` + described + `,` + tc.fields + `}]`
-			served := &Served{
-				Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
-				Lists:        map[string]ServedList{"tools/list": {Pages: []json.RawMessage{json.RawMessage(`{"tools":` + tools + `}`)}}},
-			}
-			findings, err := served.Check(nil, nil)
-			ok(t, err)
-			var got []string
-			for _, finding := range findings {
-				if finding.Tool == "act" {
-					got = append(got, finding.Message)
-				}
-			}
-			if len(findings) != len(got)+1 || strings.Join(got, "\n") != tc.want {
-				t.Fatalf("findings = %+v, want one for plain and %q", findings, tc.want)
-			}
-		})
+	for _, output := range []string{"text", "void", "file"} {
+		const described = `"inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false}`
+		tools := `[{"name":"plain","description":"List orders.",` + described + `},{"name":"act","description":"Remove an order.",` + described + `,"_meta":{"sh.holon/fn":{"output":"` + output + `"}}}]`
+		served := &Served{
+			Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
+			Lists:        map[string]ServedList{"tools/list": {Pages: []json.RawMessage{json.RawMessage(`{"tools":` + tools + `}`)}}},
+		}
+		if findings := must(served.Check(nil, nil))(t); len(findings) != 1 || findings[0].Tool != "plain" {
+			t.Errorf("%s: findings = %+v, want one for plain", output, findings)
+		}
 	}
 }
 
