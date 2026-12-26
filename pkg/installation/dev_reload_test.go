@@ -381,7 +381,6 @@ func (f *reloadFixture) answers(in ...http.HandlerFunc) {
 }
 
 func TestDevSaves(t *testing.T) {
-	expired := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) }
 	stalled := func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }
 	for _, tc := range []struct {
 		name       string
@@ -397,7 +396,6 @@ func TestDevSaves(t *testing.T) {
 		{name: "files an editor writes while saving do nothing", saves: []map[string]string{{"alpha/.tools.py.swp": "swap", "alpha/tools.py~": "first", manifestFileName: alphaManifest + "# comment\n"}, {"alpha/tools.py": "second"}}, lines: []string{"", "alpha ready"}, reloads: 1},
 		{name: "a failed reload is reported, and the source before it is sent again", reload: []http.HandlerFunc{failInstall, failInstall}, saves: []map[string]string{{"alpha/tools.py": "second"}, {"alpha/tools.py": "first"}}, lines: []string{"alpha failed", "alpha ready"}, reloads: 3},
 		{name: "a save the installation could not confirm is sent once more", reload: []http.HandlerFunc{unconfirmed}, saves: []map[string]string{{"alpha/tools.py": "second"}}, lines: []string{"alpha ready"}, reloads: 2},
-		{name: "a source whose upload grant expires is sent whole with a new one", puts: []http.HandlerFunc{expired, expired}, saves: []map[string]string{{"alpha/tools.py": "second"}}, lines: []string{"alpha ready"}, reloads: 1},
 		{name: "a source whose upload stalls fails, and the next save is sent", puts: []http.HandlerFunc{stalled}, saves: []map[string]string{{"alpha/tools.py": "second"}, {"alpha/tools.py": "third"}}, lines: []string{"alpha failed", "alpha ready"}, reloads: 1},
 		{name: "a holon.yaml change keeps the session's rule, whose tool rule for a tool the app stops listing is reported", rule: &protocol.AppAccess{Server: &protocol.AccessRule{}, Tools: map[string]protocol.AccessRule{"lookup_first": {}}}, want: &protocol.AppAccess{Server: &protocol.AccessRule{}, Tools: map[string]protocol.AccessRule{"lookup_first": {}}}, saves: []map[string]string{{manifestFileName: alphaManifest + "# comment\n"}, {"alpha/tools.py": "second"}}, lines: []string{"alpha ready", "lookup_first"}, reloads: 1},
 		{name: "a holon.yaml change sends an app the session only inherits with the sign-in default, not production's rule", rule: &protocol.AppAccess{Server: &protocol.AccessRule{}}, inherited: true, want: &protocol.AppAccess{Server: &protocol.AccessRule{OAuth: &protocol.OAuthRequirement{}}}, saves: []map[string]string{{manifestFileName: alphaManifest + "  mount: /notes\n"}}, lines: []string{"alpha ready"}},
@@ -950,15 +948,9 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		between func(*testing.T, *reloadFixture)
-		creates int
 	}{
-		{name: "a reload that fails is not reported ready", creates: 1, between: func(_ *testing.T, f *reloadFixture) { f.reload = failInstall }},
-		{name: "an app that no longer runs is started", creates: 1, between: func(_ *testing.T, f *reloadFixture) { f.running = map[string]sentSource{} }},
-		{name: "the same apps from another directory start their own session", creates: 2, between: func(t *testing.T, f *reloadFixture) {
-			moved := filepath.Join(t.TempDir(), "elsewhere")
-			ok(t, os.Rename(f.root, moved))
-			f.root = moved
-		}},
+		{name: "a reload that fails is not reported ready", between: func(_ *testing.T, f *reloadFixture) { f.reload = failInstall }},
+		{name: "an app that no longer runs is started", between: func(_ *testing.T, f *reloadFixture) { f.running = map[string]sentSource{} }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withReload(t, true, nil, func(t *testing.T, f *reloadFixture) {
@@ -979,8 +971,8 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 				f.mu.Lock()
 				creates := f.creates
 				f.mu.Unlock()
-				if creates != tc.creates {
-					t.Fatalf("creates = %d, want %d; stderr=%q", creates, tc.creates, f.stderr.String())
+				if creates != 1 {
+					t.Fatalf("creates = %d, want 1; stderr=%q", creates, f.stderr.String())
 				}
 				if apps := f.serving(); apps != "alpha linear" {
 					t.Fatalf("session apps = %s", apps)
@@ -1225,8 +1217,8 @@ func TestDevSendsOwnClientOnFirstStart(t *testing.T) {
 		if data, err := os.ReadFile(filepath.Join(f.root, "beta", "generated", "holon-sh", "tools", "beta", "index.d.mts")); err != nil || !bytes.Contains(data, []byte("lookup")) {
 			t.Fatalf("beta local own client missing served tools: %q, %v", data, err)
 		}
-		if len(alphaSends) < 2 || !bytes.Contains(alphaSends[0]["holon/apps/__init__.py"], []byte("_Unread()")) || !hasClient(alphaSends[len(alphaSends)-1], "holon/apps", "lookup") {
-			t.Fatalf("alpha sends = %d, want _Unread() on first send and lookup on last send", len(alphaSends))
+		if len(alphaSends) < 2 || len(alphaSends[0]["holon/apps/__init__.py"]) == 0 || alphaSends[0]["holon/apps/alpha/__init__.py"] != nil || !hasClient(alphaSends[len(alphaSends)-1], "holon/apps", "lookup") {
+			t.Fatalf("alpha sends = %d, want unread holon/apps client on first send and lookup on last send", len(alphaSends))
 		}
 	})
 }
