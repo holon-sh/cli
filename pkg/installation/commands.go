@@ -396,7 +396,7 @@ func writeTable(out io.Writer, header string, write func(io.Writer)) error {
 }
 
 func newAppCommand(config *commandConfig) *cobra.Command {
-	return commandGroup("app", "Inspect and remove deployed apps",
+	return commandGroup("app", "Inspect, scale and remove deployed apps",
 		withScope(&cobra.Command{Use: "list", Short: "List apps with their source, access and egress", Args: cobra.NoArgs,
 			Example: scopedExample("List the apps of every development session", "holon app list")},
 			func(cmd *cobra.Command, _ []string, scope configurationScope) error {
@@ -479,6 +479,7 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 					return nil
 				})
 			}), config, "Done"),
+		newScaleCommand(config),
 	)
 }
 
