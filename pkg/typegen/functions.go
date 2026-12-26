@@ -107,7 +107,7 @@ func resumable(stub, arguments string) string {
 }
 
 // pythonMarks gives each function of an app a parameter whose holon.client type says what the function is, which start,
-// task, watch and subscribe ask for. A call passes nothing for it. The mark is not in the type that the function returns,
+// Task, watch and subscribe ask for. A call passes nothing for it. The mark is not in the type that the function returns,
 // since type checkers report a forgotten await only of a plain coroutine.
 func (s slotFiles) pythonMarks(pkg, alias string, contract *Contract) error {
 	methods, err := s.pythonNames(pkg)
