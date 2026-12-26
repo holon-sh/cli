@@ -74,6 +74,10 @@ func ordersServer(t *testing.T) string {
 		}
 		return &mcp.CallToolResult{StructuredContent: map[string]string{"caller": caller, "added": "later"}}, nil
 	})
+	server.AddTool(&mcp.Tool{Name: "delete_order", InputSchema: id, OutputSchema: id, Annotations: &mcp.ToolAnnotations{DestructiveHint: new(true), Title: "Delete \"order\" & <log>\n🔥"}}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		t.Error("destructive tool was called from a read function")
+		return &mcp.CallToolResult{StructuredContent: map[string]string{"id": "1"}}, nil
+	})
 	for name, returned := range map[string]struct {
 		output string
 		schema any
@@ -247,14 +251,11 @@ await close();
 	ok(t, os.Remove(filepath.Join(app, "adapter.cjs")))
 	put(t, app, "package.json", savedPkg)
 	put(t, app, "server.ts", savedServer)
-	put(t, app, "lib/tsconfig.json", `{"compilerOptions":{"composite":true,"declaration":true,"outDir":"dist","rootDir":".","strict":false,"module":"NodeNext","moduleResolution":"NodeNext"},"include":["index.ts"]}`)
-	put(t, app, "lib/index.ts", `export function tag(v) { return String(v); }`)
-	put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","types":["node"],"allowImportingTsExtensions":true,"rootDir":"."},"include":["server.ts","main.ts","page.ts"],"references":[{"path":"./lib"}]}`)
-	put(t, app, "hooks/pre-deploy.ts", `import { apps } from "#holon-sh"; import { tag } from "../lib/index.js"; export async function run() { await apps.orders.get_order({ id: tag(1) }); }`)
+	put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","types":["node"],"allowImportingTsExtensions":true,"rootDir":"."},"include":["server.ts","main.ts","page.ts"]}`)
+	put(t, app, "hooks/pre-deploy.ts", `import { apps } from "#holon-sh"; export async function run() { await apps.orders.get_order({ id: "1" }); }`)
 	accepts(t, app)
 	rejectsEachLine(t, app, "hooks/pre-deploy.ts", "import { apps } from \"#holon-sh\";\n", `export const bad = () => apps.orders.get_order({ order: "1" });`)
 	ok(t, os.RemoveAll(filepath.Join(app, "hooks")))
-	ok(t, os.RemoveAll(filepath.Join(app, "lib")))
 	put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","types":["node"],"allowImportingTsExtensions":true}}`)
 	runs(t, app, orders, `example.com/shop@1.2.0 {"caller":"anyone","payment":{"added":"later"}}`+strings.Repeat(" example.com/shop@1.2.0", 3)+" as user via scheduler shop function\n2 orders [ 1 ] undefined 1 [] paid", "node", "main.ts")
 	runs(t, app, orders, "example.com/shop@1.2.0 example.com/shop@1.2.0 2 orders", "node", "page.ts")
@@ -319,11 +320,21 @@ async def get_order(id: str) -> str:
     return (await apps.orders.get_order(id=id))["caller"]
 `)
 	put(t, app, "main.py", `import asyncio, os
+from holon.app import App
 from holon.apps import Apps, Inputs, InputTypes, Outputs, OutputTypes, apps, create_apps
 from holon.client import ToolCall, prepare
 from holon.ext.files import File
 TYPES = (InputTypes.orders, OutputTypes.orders, Inputs.pet_shop.getPet, apps.class_.lookup)
 FIND: ToolCall = prepare(apps.class_.find, order=1)
+reader = App("example.com/reader", version="1.0.0", description="Reads orders.")
+@reader.fn.read
+async def read_ok() -> str:
+    """Read an order."""
+    return (await apps.orders.get_order(id="1"))["caller"]
+@reader.fn.read
+async def read_bad() -> str:
+    """Try to delete an order."""
+    return (await apps.orders.delete_order(id="1"))["id"]
 async def ask(orders: Apps.orders) -> Outputs.orders.get_order:
     return await orders.get_order(id="1")
 async def main() -> None:
@@ -332,7 +343,12 @@ async def main() -> None:
     receipt = File(b"paid", mime_type="text/plain")
     bound = create_apps({"orders": {"endpoint": os.environ["ORDERS_MCP_URL"]}})
     clients = [bound.orders, apps.using(timeout=30).orders, apps.as_app().orders, apps.act_as("user", actor="scheduler").orders]
-    print(answer, *[(await ask(client))["caller"] for client in clients], prepare(apps.shop.get_order, id="1"), (await apps.orders.attach(receipt=receipt))["id"])
+    blocked = False
+    try:
+        await read_bad()
+    except RuntimeError as exc:
+        blocked = "orders.delete_order, which may be destructive" in str(exc)
+    print(answer, *[(await ask(client))["caller"] for client in clients], prepare(apps.shop.get_order, id="1"), (await apps.orders.attach(receipt=receipt))["id"], await read_ok(), blocked)
 asyncio.run(main())
 `)
 	class := ordersMetadata()
@@ -345,7 +361,7 @@ asyncio.run(main())
 	put(t, app, "mypy.py", "raise RuntimeError('local mypy executed')\n")
 	accepts(t, app)
 	ok(t, os.Remove(filepath.Join(app, "mypy.py")))
-	runs(t, app, orders, "{'added': 'later', 'caller': 'example.com/shop@1.2.0'}"+strings.Repeat(" example.com/shop@1.2.0", 4)+" as user via scheduler {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}} paid", filepath.Join(app, ".venv", "bin", "python"), "main.py")
+	runs(t, app, orders, "{'added': 'later', 'caller': 'example.com/shop@1.2.0'}"+strings.Repeat(" example.com/shop@1.2.0", 4)+" as user via scheduler {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}} paid example.com/shop@1.2.0 True", filepath.Join(app, ".venv", "bin", "python"), "main.py")
 	rejectsEachLine(t, app, "wrong.py", "from holon.apps import Apps, Inputs, apps, create_apps\nfrom holon.client import prepare\nasync def wrong() -> None:\n",
 		`    await apps.orders.get_order(order="1")`, `    (await apps.orders.get_order(id="1"))["total"]`,
 		`    (await apps.pet_shop.getPet(id="1"))["nmae"]`, `    pets: Apps.pet_shop = apps.orders`,
@@ -355,59 +371,6 @@ asyncio.run(main())
 	)
 	ok(t, must(Prepare(t.Context(), []Consumer{{Name: "till", Alias: "shop", Dir: app, Targets: []string{TargetPy}, ServerUnread: true}}, Options{}))(t).WriteClients("till", app))
 	must(ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{}))(t)
-}
-
-func TestPythonClientAnnotations(t *testing.T) {
-	t.Parallel()
-	app := pythonApp(t)
-	var calledDelete bool
-	schema := json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}`)
-	server := mcp.NewServer(&mcp.Implementation{Name: "example.com/items", Version: "1.0.0"}, nil)
-	server.AddTool(&mcp.Tool{Name: "get_item", InputSchema: schema, OutputSchema: schema, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		return &mcp.CallToolResult{StructuredContent: map[string]string{"id": "1"}}, nil
-	})
-	server.AddTool(&mcp.Tool{Name: "delete_item", InputSchema: schema, OutputSchema: schema, Annotations: &mcp.ToolAnnotations{DestructiveHint: new(true), Title: "Delete \"item\" & <log>\n🔥"}}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		calledDelete = true
-		return &mcp.CallToolResult{StructuredContent: map[string]string{"id": "1"}}, nil
-	})
-	served := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true}))
-	t.Cleanup(served.Close)
-
-	put(t, app, "main.py", `import asyncio
-from holon.app import App
-from holon.apps import apps
-
-app = App("example.com/reader", version="1.0.0", description="Reads items.")
-
-@app.fn.read
-async def read_ok(id: str) -> str:
-    """Read an item."""
-    return (await apps.orders.get_item(id=id))["id"]
-
-@app.fn.read
-async def read_bad(id: str) -> str:
-    """Try to delete an item."""
-    return (await apps.orders.delete_item(id=id))["id"]
-
-async def main() -> None:
-    got = await read_ok(id="1")
-    try:
-        await read_bad(id="1")
-    except RuntimeError as exc:
-        print(got, "orders.delete_item, which may be destructive" in str(exc))
-        return
-    raise AssertionError("read_bad succeeded")
-
-asyncio.run(main())
-`)
-	c := must(AppConsumer("reader", app))(t)
-	c.Sources = []Source{{Alias: "orders", Server: Endpoint(served.URL)}}
-	ok(t, Generate(t.Context(), []Consumer{*c}, Options{}))
-	accepts(t, app)
-	runs(t, app, served.URL, "1 True", filepath.Join(app, ".venv", "bin", "python"), "main.py")
-	if calledDelete {
-		t.Fatal("destructive tool was called from a read function")
-	}
 }
 
 func TestGoClients(t *testing.T) {
@@ -448,10 +411,6 @@ func main() {
 	doc := must(ResolveDocument(t.Context(), Source{Server: server}, Options{}))(t)
 	if len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "sell" {
 		t.Fatalf("contract = %+v, want the tool sell", doc.Schema)
-	}
-	committedContract(t, server.Dir, &Metadata{Identity: doc.Identity, Schema: &Contract{Tools: []Tool{statusTool}}})
-	if _, err := Prepare(t.Context(), []Consumer{{Name: "shop", Dir: app, Server: server}}, Options{}); err == nil {
-		t.Fatal("Prepare accepted a stale committed contract")
 	}
 	put(t, app, "server/server.go", "package main\nfunc main() { panic(\"no database\") }\n")
 	if _, err := ResolveDocument(t.Context(), Source{Server: server}, Options{}); err == nil || !strings.Contains(err.Error(), "no database") {

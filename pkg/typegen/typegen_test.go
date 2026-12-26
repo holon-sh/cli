@@ -93,11 +93,6 @@ func writeProvider(t *testing.T, root, name string) {
 	})
 }
 
-func runtimePackage(t *testing.T, app, pkg string) {
-	t.Helper()
-	put(t, filepath.Join(app, "node_modules", pkg), "package.json", `{"name":"`+pkg+`","version":"0.0.1"}`)
-}
-
 func need(t *testing.T, language string) {
 	t.Helper()
 	if _, err := typeLanguages[language].localProgram(context.Background()); err != nil {
@@ -466,21 +461,26 @@ func TestClientsAcceptNewOutputFields(t *testing.T) {
 }
 
 func TestCheck(t *testing.T) {
-	const get, run = `{"name":"get","inputSchema":{"type":"object"}}`, `{"name":"run","inputSchema":{"type":"object"}}`
+	const (
+		get       = `{"name":"get","inputSchema":{"type":"object"}}`
+		run       = `{"name":"run","inputSchema":{"type":"object"}}`
+		described = `"inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false}`
+	)
 	for _, tc := range []struct {
-		name                   string
-		pages                  []string
-		rules                  map[string]protocol.AccessRule
-		descriptor, serverInfo string
-		refused                bool
-		findings               int
+		name                             string
+		pages                            []string
+		rules                            map[string]protocol.AccessRule
+		descriptor, serverInfo, wantTool string
+		refused                          bool
+		findings                         int
 	}{
-		{"rules for listed tools", []string{"[" + get + "]", "[" + run + "]", "null"}, map[string]protocol.AccessRule{"get": {}, "run": {}}, "", "", false, -1},
-		{"rule for an unlisted tool", []string{"[" + get + "]"}, map[string]protocol.AccessRule{"remove": {}}, "", "", true, -1},
-		{"listed twice", []string{"[" + get + "]", "[" + get + "]"}, nil, "", "", true, -1},
-		{"matching server.json name", nil, nil, "example.com/orders", `{"name":"example.com/orders"}`, false, 0},
-		{"names taken in a client", []string{`[{"name":"render_video","inputSchema":{"type":"object"}},{"name":"renderVideo","inputSchema":{"type":"object"}}]`}, nil, "", "", false, 6},
-		{"mismatched server.json name", nil, nil, "example.com/orders", `{"name":"orders"}`, false, 1},
+		{"rules for listed tools", []string{"[" + get + "]", "[" + run + "]", "null"}, map[string]protocol.AccessRule{"get": {}, "run": {}}, "", "", "", false, -1},
+		{"rule for an unlisted tool", []string{"[" + get + "]"}, map[string]protocol.AccessRule{"remove": {}}, "", "", "", true, -1},
+		{"listed twice", []string{"[" + get + "]", "[" + get + "]"}, nil, "", "", "", true, -1},
+		{"matching server.json name", nil, nil, "example.com/orders", `{"name":"example.com/orders"}`, "", false, 0},
+		{"names taken in a client", []string{`[{"name":"render_video","inputSchema":{"type":"object"}},{"name":"renderVideo","inputSchema":{"type":"object"}}]`}, nil, "", "", "", false, 6},
+		{"mismatched server.json name", nil, nil, "example.com/orders", `{"name":"orders"}`, "", false, 1},
+		{"schemaless function outputs skip output-schema", []string{`[{"name":"plain","description":"List orders.",` + described + `},{"name":"as_text","description":"Count orders.",` + described + `,"_meta":{"sh.holon/fn":{"output":"text"}}},{"name":"as_void","description":"Delete order.",` + described + `,"_meta":{"sh.holon/fn":{"output":"void"}}},{"name":"as_file","description":"Export orders.",` + described + `,"_meta":{"sh.holon/fn":{"output":"file"}}}]`}, nil, "", "", "plain", false, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			served := &Served{ServerInfo: json.RawMessage(tc.serverInfo), Capabilities: &mcp.ServerCapabilities{}}
@@ -500,24 +500,10 @@ func TestCheck(t *testing.T) {
 			if (err != nil) != tc.refused {
 				t.Fatalf("Check = %v, want refused %t", err, tc.refused)
 			}
-			if tc.findings >= 0 && len(findings) != tc.findings {
-				t.Fatalf("findings = %+v, want %d", findings, tc.findings)
+			if tc.findings >= 0 && len(findings) != tc.findings || tc.wantTool != "" && (len(findings) == 0 || findings[0].Tool != tc.wantTool) {
+				t.Fatalf("findings = %+v, want %d (%q)", findings, tc.findings, tc.wantTool)
 			}
 		})
-	}
-}
-
-func TestCheckReadsFunctionMetadata(t *testing.T) {
-	for _, output := range []string{"text", "void", "file"} {
-		const described = `"inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false}`
-		tools := `[{"name":"plain","description":"List orders.",` + described + `},{"name":"act","description":"Remove an order.",` + described + `,"_meta":{"sh.holon/fn":{"output":"` + output + `"}}}]`
-		served := &Served{
-			Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
-			Lists:        map[string]ServedList{"tools/list": {Pages: []json.RawMessage{json.RawMessage(`{"tools":` + tools + `}`)}}},
-		}
-		if findings := must(served.Check(nil, nil))(t); len(findings) != 1 || findings[0].Tool != "plain" {
-			t.Errorf("%s: findings = %+v, want one for plain", output, findings)
-		}
 	}
 }
 
@@ -765,9 +751,8 @@ func TestGenerateKeepsFilesItDidNotWrite(t *testing.T) {
 		{target: TargetGo, name: "holon/apps/orders/__init__.py", text: "#" + generated, kept: true},
 	} {
 		dir := t.TempDir()
-		testfiles.Write(t, dir, map[string]string{"package.json": "{}", ".venv/bin/python": "", tc.name: tc.text})
+		testfiles.Write(t, dir, map[string]string{"package.json": "{}", ".venv/bin/python": "", "node_modules/holon-sh/package.json": `{"name":"holon-sh","version":"0.0.1"}`, tc.name: tc.text})
 		writeProvider(t, dir, "orders")
-		runtimePackage(t, dir, "holon-sh")
 		if tc.link != "" {
 			ok(t, errors.Join(os.MkdirAll(filepath.Join(dir, filepath.Dir(tc.link)), 0o755), os.Symlink(filepath.Join(dir, tc.to), filepath.Join(dir, tc.link))))
 		}
