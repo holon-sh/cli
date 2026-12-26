@@ -702,6 +702,10 @@ type progressRow struct {
 	started time.Time
 }
 
+type noticeKey struct {
+	app, phase, reason, lastAt string
+}
+
 type progressOutput struct {
 	mu               sync.Mutex
 	stderr           io.Writer
@@ -712,11 +716,12 @@ type progressOutput struct {
 	frame, lines     int
 	rows             map[string]progressRow
 	found            map[string]string
+	seenNotices      map[noticeKey]bool
 	preview, printed string
 }
 
 func newProgressOutput(stdout, stderr io.Writer, verbose bool) (*progressOutput, io.Writer) {
-	o := &progressOutput{stderr: stderr, verbose: verbose, rows: map[string]progressRow{}, found: map[string]string{}}
+	o := &progressOutput{stderr: stderr, verbose: verbose, rows: map[string]progressRow{}, found: map[string]string{}, seenNotices: map[noticeKey]bool{}}
 	_, outTerm := terminalFile(stdout)
 	errFile, errTerm := terminalFile(stderr)
 	if !outTerm || !errTerm {
@@ -914,10 +919,11 @@ func (o *progressOutput) notices(compute sessionCompute) {
 	defer o.mu.Unlock()
 	for _, app := range compute.Apps {
 		for _, n := range app.Notices {
-			key := app.App + " " + n.Phase + " " + n.Reason
-			if at, shown := o.found[key]; !shown || at != n.LastAt {
-				o.found[key] = n.LastAt
-				o.emitLocked(n.text()+"\n", n.text()+"\n", "")
+			key := noticeKey{app.App, n.Phase, n.Reason, n.LastAt}
+			if !o.seenNotices[key] {
+				o.seenNotices[key] = true
+				text := n.text() + "\n"
+				o.emitLocked(text, text, "")
 			}
 		}
 	}

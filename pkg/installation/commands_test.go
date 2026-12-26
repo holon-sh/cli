@@ -22,6 +22,7 @@ import (
 	"github.com/google/jsonschema-go/jsonschema"
 
 	"github.com/holon-sh/cli/internal/testfiles"
+	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
 )
 
@@ -591,4 +592,49 @@ func TestRemoteHost(t *testing.T) {
 			t.Errorf("egressSummary(%q) = %q, want %q", tc.raw, got, tc.egress)
 		}
 	}
+}
+
+func TestSessionNotices(t *testing.T) {
+	t.Parallel()
+	n := func(at, msg string) notice { return notice{Phase: "run", Reason: "exit", LastAt: at, Message: msg} }
+	of := func(ns ...notice) sessionCompute {
+		return sessionCompute{Apps: []appCompute{{App: "chat", Notices: ns}}}
+	}
+	var stderr bytes.Buffer
+	out, _ := newProgressOutput(io.Discard, &stderr, false)
+	out.findings("chat", []typegen.Finding{{Message: "unused"}})
+	stderr.Reset()
+	compute := of(n("t1", "first"), n("t2", "second"))
+	out.notices(compute)
+	out.notices(compute)
+	out.findings("chat", []typegen.Finding{{Message: "unused"}})
+	out.notices(of(n("t1", "first"), n("t2", "second"), n("t3", "third")))
+	if got := stderr.String(); got != "first\nsecond\nthird\n" || len(out.found) != 1 || out.found["chat"] != "chat: unused\n" {
+		t.Fatalf("notices = %q, found = %v", got, out.found)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		h := newRunHarness(t)
+		replies := []any{
+			map[string]any{"name": "s-one", "revision": 123, "compute": of(n("t4", "bad"))},
+			sessionAnswer{SessionResponse: protocol.SessionResponse{Name: "s-one", Revision: "2"}, Compute: of(n("t5", "good"))},
+		}
+		var calls atomic.Int32
+		h.control.on(func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, replies[min(int(calls.Add(1))-1, len(replies)-1)])
+		}, protocol.ToolGetSession)
+		h.start(t)
+		manager := must(NewClient(t.Context(), h.run.Auth))(t)
+		defer manager.Close()
+		stderr.Reset()
+		loopOut, _ := newProgressOutput(io.Discard, &stderr, false)
+		loop := &devLoop{manager: manager, session: protocol.SessionResponse{Name: "s-one", Revision: "1"}, output: loopOut}
+		for _, want := range []string{"", "good\n"} {
+			read, stop := loop.readSession(t.Context())
+			res := <-read
+			stop()
+			if (res.err != nil) != (want == "") || stderr.String() != want {
+				t.Fatalf("readSession: err=%v stderr=%q, want %q", res.err, stderr.String(), want)
+			}
+		}
+	})
 }
