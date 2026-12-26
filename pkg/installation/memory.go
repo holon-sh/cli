@@ -20,49 +20,58 @@ import (
 
 const (
 	// cloudOrigin is fixed, so that no installation can name another place for the caller to sign in and buy memory.
-	cloudOrigin   = "https://holon.tools"
-	cloudMCP      = cloudOrigin + "/mcp/cloud"
-	defaultMemory = "default"
+	cloudOrigin = "https://holon.tools"
+	cloudMCP    = cloudOrigin + "/mcp/cloud"
 )
 
-func newScaleCommand(config *commandConfig) *cobra.Command {
-	var environment, memory string
-	cmd := subcmd("scale APP", "Set the memory of an app",
-		"  # Give an app 1 GiB in every development session\n  holon app scale chat --memory 1GiB\n\n  # Give it 2 GiB in production, on Holon Cloud\n  holon app scale chat --memory 2GiB --env prod\n\n  # Return it to the default\n  holon app scale chat --memory default",
-		cobra.ExactArgs(1), func(cmd *cobra.Command, args []string) error {
-			app := args[0]
+func newMemoryCommand(config *commandConfig) *cobra.Command {
+	action := func(use, short, example string, args cobra.PositionalArgs) *cobra.Command {
+		var environment string
+		cmd := subcmd(use, short, example, args, func(cmd *cobra.Command, args []string) error {
+			app, memory := args[0], strings.Join(args[1:], "")
 			if !protocol.ValidAppName(app) {
 				return fmt.Errorf("invalid app name %q", app)
+			}
+			if len(args) == 2 && memory == "" {
+				return errors.New("the memory is empty; holon memory delete returns an app to the default")
 			}
 			if environment != "dev" && environment != "prod" {
 				return errors.New("--env must be dev or prod")
 			}
 			return withClient(cmd, config, func(manager *Client) error {
 				if environment == "prod" {
-					return scaleProduction(cmd, config, manager, app, memory)
+					return setProductionMemory(cmd, config, manager, app, memory)
 				}
 				input := map[string]string{"app": app}
-				if memory != defaultMemory {
+				if memory != "" {
 					input["memory"] = strings.TrimSuffix(memory, "B")
 				}
-				if err := manager.Call(cmd.Context(), protocol.DevHost, "scale_app", input, &struct{}{}); err != nil {
+				if err := manager.Call(cmd.Context(), protocol.DevHost, "set_app_memory", input, &struct{}{}); err != nil {
 					return err
 				}
-				_, err := fmt.Fprintf(cmd.OutOrStdout(), "%s has %s memory in every development session on %s. Sessions that run it restart it.\n", app, memory, manager.baseURL)
+				_, err := fmt.Fprintf(cmd.OutOrStdout(), "%s has %s memory in every development session on %s. Sessions that run it restart it.\n",
+					app, cmp.Or(memory, "default"), manager.baseURL)
 				return err
 			})
 		})
-	cmd.Long = "Set the memory of an app. In development it applies to every session and costs nothing. In production on Holon Cloud, an owner of the " +
-		"organization pays for each GiB above the included memory: the command shows the price and asks before it raises the memory. " +
-		"The app restarts with its new memory."
-	cmd.Flags().StringVar(&environment, "env", "dev", "Target environment: dev or prod")
-	cmd.Flags().StringVar(&memory, "memory", "", "Memory such as 512MiB or 2GiB, whole GiB in production, or default")
-	_ = cmd.MarkFlagRequired("memory")
-	return cmd
+		cmd.Long = short + ". In development it applies to every session and costs nothing. In production on Holon Cloud, an owner of the " +
+			"organization pays for each GiB above the included memory: the command shows the price and asks before it raises the memory. " +
+			"The app restarts with its new memory."
+		cmd.Flags().StringVar(&environment, "env", "dev", "Target environment: dev or prod")
+		return cmd
+	}
+	return commandGroup("memory", "Manage how much memory each app has",
+		action("set APP SIZE", "Set the memory of an app",
+			"  # Give an app 1 GiB in every development session\n  holon memory set chat 1GiB\n\n  # Give it 2 GiB in production, on Holon Cloud, in whole GiB\n  holon memory set chat 2GiB --env prod",
+			cobra.ExactArgs(2)),
+		action("delete APP", "Return an app to the default memory",
+			"  # Return an app to the default in every development session\n  holon memory delete chat\n\n  # Return it to the included memory in production\n  holon memory delete chat --env prod",
+			cobra.ExactArgs(1)),
+	)
 }
 
-// scaleProduction sets the memory on Holon Cloud, which sells it and applies it to the installation.
-func scaleProduction(cmd *cobra.Command, config *commandConfig, manager *Client, app, memory string) error {
+// setProductionMemory sets the memory on Holon Cloud, which sells it and applies it to the installation.
+func setProductionMemory(cmd *cobra.Command, config *commandConfig, manager *Client, app, memory string) error {
 	if manager.info.OAuth == nil || !strings.HasPrefix(manager.info.OAuth.TrustURL, cloudOrigin+"/") {
 		return fmt.Errorf("%s is not on Holon Cloud; set apps.memory in its Helm values, such as --set apps.memory.%s=2Gi", manager.baseURL, app)
 	}
@@ -148,7 +157,7 @@ func scaleProduction(cmd *cobra.Command, config *commandConfig, manager *Client,
 		return errors.New("only a paid plan past its trial can add production memory")
 	}
 	gib := listed.Memory.IncludedGiB
-	if memory != defaultMemory {
+	if memory != "" {
 		whole, isGiB := strings.CutSuffix(strings.TrimSuffix(memory, "B"), "Gi")
 		if gib, err = strconv.Atoi(whole); !isGiB || err != nil || gib < listed.Memory.IncludedGiB || gib > listed.Memory.MaxGiB {
 			return fmt.Errorf("an app gets from %d to %d whole GiB of memory in production, such as 2GiB", listed.Memory.IncludedGiB, listed.Memory.MaxGiB)

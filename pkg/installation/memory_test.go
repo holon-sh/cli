@@ -13,7 +13,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-func scaleHarness(t *testing.T, host, trustURL string, cloud http.Handler) (commandConfig, *controlFixtures) {
+func memoryHarness(t *testing.T, host, trustURL string, cloud http.Handler) (commandConfig, *controlFixtures) {
 	t.Helper()
 	token := func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"token_type": "Bearer", "access_token": "for:" + r.FormValue("resource"), "refresh_token": "refresh", "expires_in": 3600})
@@ -41,7 +41,7 @@ func scaleHarness(t *testing.T, host, trustURL string, cloud http.Handler) (comm
 	return config, control
 }
 
-func TestScale(t *testing.T) {
+func TestMemory(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		type change struct {
@@ -75,36 +75,36 @@ func TestScale(t *testing.T) {
 			return nil, nil, nil
 		})
 		handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return cloud }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
-		onCloud, control := scaleHarness(t, "acme.holon.tools", cloudOrigin+"/cloud/", handler)
+		onCloud, control := memoryHarness(t, "acme.holon.tools", cloudOrigin+"/cloud/", handler)
 		control.on(func(w http.ResponseWriter, r *http.Request) {
 			assertOrigin(t, r, "dev.acme.holon.tools")
 			set = append(set, toolArgs(r)["app"], toolArgs(r)["memory"])
 			writeJSON(w, struct{}{})
-		}, "scale_app")
-		elsewhere, _ := scaleHarness(t, "holon.example", "", handler)
+		}, "set_app_memory")
+		elsewhere, _ := memoryHarness(t, "holon.example", "", handler)
 		for _, tc := range []struct {
 			config           commandConfig
 			args, stdin      string
 			set              []any
 			out, prompt, err string
 		}{
-			{config: onCloud, args: "--memory 1GiB", set: []any{"chat", "1Gi"}, out: "chat has 1GiB memory in every development session"},
-			{config: onCloud, args: "--memory default", set: []any{"chat", nil}, out: "chat has default memory"},
-			{config: onCloud, args: "--memory 3GiB --env prod", stdin: "y\n", set: []any{change{"p1", "chat", 2, 3}}, out: "chat gets 3 GiB of memory", prompt: "This adds $9 a month. [y/N]"},
-			{config: onCloud, args: "--memory 3GiB --env prod", err: "not confirmed", prompt: "This adds $9 a month. [y/N]"},
-			{config: onCloud, args: "--memory default --env prod", set: []any{change{"p1", "chat", 2, 1}}, out: "chat gets 1 GiB of memory"},
-			{config: onCloud, args: "--memory defaultB --env prod", err: "from 1 to 4 whole GiB"},
-			{config: onCloud, args: "--memory 1536MiB --env prod", err: "from 1 to 4 whole GiB"},
-			{config: elsewhere, args: "--memory 3GiB --env prod", err: "--set apps.memory.chat=2Gi"},
+			{config: onCloud, args: "set chat 1GiB", set: []any{"chat", "1Gi"}, out: "chat has 1GiB memory in every development session"},
+			{config: onCloud, args: "delete chat", set: []any{"chat", nil}, out: "chat has default memory"},
+			{config: onCloud, args: "set chat 3GiB --env prod", stdin: "y\n", set: []any{change{"p1", "chat", 2, 3}}, out: "chat gets 3 GiB of memory", prompt: "This adds $9 a month. [y/N]"},
+			{config: onCloud, args: "set chat 3GiB --env prod", err: "not confirmed", prompt: "This adds $9 a month. [y/N]"},
+			{config: onCloud, args: "delete chat --env prod", set: []any{change{"p1", "chat", 2, 1}}, out: "chat gets 1 GiB of memory"},
+			{config: onCloud, args: "set chat defaultB --env prod", err: "from 1 to 4 whole GiB"},
+			{config: onCloud, args: "set chat 1536MiB --env prod", err: "from 1 to 4 whole GiB"},
+			{config: elsewhere, args: "set chat 3GiB --env prod", err: "--set apps.memory.chat=2Gi"},
 		} {
 			set = nil
 			var out, prompt bytes.Buffer
-			err := executeCommandWithInput(t.Context(), append([]string{"app", "scale", "chat"}, strings.Fields(tc.args)...), strings.NewReader(tc.stdin), &out, &prompt, tc.config)
+			err := executeCommandWithInput(t.Context(), append([]string{"memory"}, strings.Fields(tc.args)...), strings.NewReader(tc.stdin), &out, &prompt, tc.config)
 			if (err == nil) != (tc.err == "") || err != nil && !strings.Contains(err.Error(), tc.err) {
-				t.Errorf("scale %s: err = %v, want %q", tc.args, err, tc.err)
+				t.Errorf("memory %s: err = %v, want %q", tc.args, err, tc.err)
 			}
 			if !slices.Equal(set, tc.set) || !strings.Contains(out.String(), tc.out) || !strings.Contains(prompt.String(), tc.prompt) {
-				t.Errorf("scale %s: set %v, out %q, prompt %q", tc.args, set, out.String(), prompt.String())
+				t.Errorf("memory %s: set %v, out %q, prompt %q", tc.args, set, out.String(), prompt.String())
 			}
 		}
 	})

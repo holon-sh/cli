@@ -130,6 +130,7 @@ func newCommands(config commandConfig) []*cobra.Command {
 			Example: scopedExample("Set the config REGION of the app chat for development", "holon config set chat REGION us-east1"),
 		}, func(_ *cobra.Command, args []string) (string, error) { return args[2], nil }),
 		newAppCommand(&config),
+		newMemoryCommand(&config),
 		newAccessCommand(&config),
 		newEgressCommand(&config),
 		commandGroup("registries", "Choose the MCP registries that list production apps",
@@ -396,7 +397,7 @@ func writeTable(out io.Writer, header string, write func(io.Writer)) error {
 }
 
 func newAppCommand(config *commandConfig) *cobra.Command {
-	return commandGroup("app", "Inspect, scale and remove deployed apps",
+	return commandGroup("app", "Inspect and remove deployed apps",
 		withScope(&cobra.Command{Use: "list", Short: "List apps with their source, access and egress", Args: cobra.NoArgs,
 			Example: scopedExample("List the apps of every development session", "holon app list")},
 			func(cmd *cobra.Command, _ []string, scope configurationScope) error {
@@ -479,7 +480,6 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 					return nil
 				})
 			}), config, "Done"),
-		newScaleCommand(config),
 	)
 }
 
