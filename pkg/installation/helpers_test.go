@@ -39,7 +39,6 @@ import (
 	"github.com/holon-sh/cli/pkg/appartifact"
 	sharedcli "github.com/holon-sh/cli/pkg/cli"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
-	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/recipe"
 	"github.com/holon-sh/protocol/runtimecontract"
@@ -51,6 +50,7 @@ const (
 	buildSessionName = "build-session"
 	testHost         = "apps.example"
 	testOrigin       = "https://" + testHost
+	testAdminOrigin  = "https://admin." + testHost
 	testRegistry     = "registry.example"
 	tokenLife        = 5 * time.Minute
 	servedContract   = `{"serverInfo":{"name":"example.com/alpha","version":"1","description":"alpha"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"lookup","inputSchema":{"type":"object"}}]}]}}}`
@@ -101,11 +101,6 @@ func assertOrigin(t *testing.T, r *http.Request, want string) {
 	if r.Host != want {
 		t.Errorf("request host = %q, want %q", r.Host, want)
 	}
-}
-
-func adminAudience(origin string) string {
-	a, _ := protocol.HostOrigin(origin, protocol.AdminHost, "")
-	return a
 }
 
 func toolName(r *http.Request) string { return r.Header.Get("Mcp-Name") }
@@ -245,51 +240,6 @@ func (w *observedOutput) String() string {
 	return w.buffer.String()
 }
 
-func mountDeviceAuth(t *testing.T, mux *http.ServeMux, issuer string, check func(*http.Request), tokenHandler http.HandlerFunc) {
-	t.Helper()
-	base := strings.TrimSuffix(issuer, "/")
-	mux.HandleFunc(protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
-		check(r)
-		writeJSON(w, protocol.Info{
-			Installation: protocol.InstallationReference{Origin: "https://" + r.Host, UID: "test-installation"}, Version: "test",
-			OAuth: &protocol.OAuthInfo{Issuer: issuer, AdminAudience: adminAudience(base), CLIClientID: "cli-test"},
-		})
-	})
-	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, map[string]any{
-			"issuer": issuer, "token_endpoint": base + "/token-exchange",
-			"device_authorization_endpoint": base + "/device-authorization", "revocation_endpoint": base + "/revoke",
-		})
-	})
-	mux.HandleFunc("/revoke", func(_ http.ResponseWriter, r *http.Request) {
-		check(r)
-		if r.FormValue("client_id") != "cli-test" || r.FormValue("token_type_hint") != "refresh_token" || r.FormValue("token") == "" {
-			t.Errorf("unexpected revocation form: %s", r.Form.Encode())
-		}
-	})
-	mux.HandleFunc("/device-authorization", func(w http.ResponseWriter, r *http.Request) {
-		check(r)
-		if r.FormValue("client_id") != "cli-test" || r.Form.Has("resource") || r.FormValue("audience") != "" {
-			t.Errorf("unexpected device request form: %s", r.Form.Encode())
-		}
-		writeJSON(w, map[string]any{
-			"device_code": "device-secret", "user_code": "ABCD-EFGH",
-			"verification_uri": issuer + "/activate", "expires_in": 3600, "interval": 1,
-		})
-	})
-	mux.HandleFunc("/token-exchange", func(w http.ResponseWriter, r *http.Request) {
-		check(r)
-		valid := !r.Form.Has("resource")
-		if r.FormValue("grant_type") == "refresh_token" {
-			valid = len(r.Form["resource"]) == 1
-		}
-		if !valid || r.FormValue("audience") != "" {
-			t.Errorf("unexpected token request target: %s", r.Form.Encode())
-		}
-		tokenHandler(w, r)
-	})
-}
-
 func executeCommand(ctx context.Context, args []string, stdout, stderr io.Writer, config commandConfig) error {
 	return executeCommandWithInput(ctx, args, nil, stdout, stderr, config)
 }
@@ -369,7 +319,6 @@ type runHarness struct {
 	mux       *http.ServeMux
 	control   *controlFixtures
 	registry  *imageRegistry
-	baseHost  string
 	grantHost string
 	onAuth    func(*http.Request)
 	onToken   http.HandlerFunc
@@ -378,11 +327,9 @@ type runHarness struct {
 	run       commandConfig
 }
 
-func (h *runHarness) origin() string { return "https://" + h.baseHost }
-
 func newRunHarness(t *testing.T) *runHarness {
 	t.Helper()
-	h := &runHarness{mux: http.NewServeMux(), registry: &imageRegistry{items: map[string]registryItem{}, open: map[string]bool{}}, baseHost: testHost}
+	h := &runHarness{mux: http.NewServeMux(), registry: &imageRegistry{items: map[string]registryItem{}, open: map[string]bool{}}}
 	h.control = newControlFixtures(t, h.mux)
 	h.control.on(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, map[string]any{"identity": map[string]any{"issuer": "https://identity.example", "subject": "user-1"}})
@@ -408,12 +355,51 @@ func newRunHarness(t *testing.T) *runHarness {
 		}
 		writeJSON(w, grant)
 	}, protocol.ToolUploadGrant)
-	mountDeviceAuth(t, h.mux, h.origin()+"/", func(r *http.Request) {
-		assertOrigin(t, r, h.baseHost)
+	check := func(r *http.Request) {
+		assertOrigin(t, r, testHost)
 		if h.onAuth != nil {
 			h.onAuth(r)
 		}
-	}, func(w http.ResponseWriter, r *http.Request) {
+	}
+	issuer := testOrigin + "/"
+	h.mux.HandleFunc(protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
+		check(r)
+		writeJSON(w, protocol.Info{
+			Installation: protocol.InstallationReference{Origin: "https://" + r.Host, UID: "test-installation"}, Version: "test",
+			OAuth: &protocol.OAuthInfo{Issuer: issuer, AdminAudience: testAdminOrigin, CLIClientID: "cli-test"},
+		})
+	})
+	h.mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, map[string]any{
+			"issuer": issuer, "token_endpoint": testOrigin + "/token-exchange",
+			"device_authorization_endpoint": testOrigin + "/device-authorization", "revocation_endpoint": testOrigin + "/revoke",
+		})
+	})
+	h.mux.HandleFunc("/revoke", func(_ http.ResponseWriter, r *http.Request) {
+		check(r)
+		if r.FormValue("client_id") != "cli-test" || r.FormValue("token_type_hint") != "refresh_token" || r.FormValue("token") == "" {
+			t.Errorf("unexpected revocation form: %s", r.Form.Encode())
+		}
+	})
+	h.mux.HandleFunc("/device-authorization", func(w http.ResponseWriter, r *http.Request) {
+		check(r)
+		if r.FormValue("client_id") != "cli-test" || r.Form.Has("resource") || r.FormValue("audience") != "" {
+			t.Errorf("unexpected device request form: %s", r.Form.Encode())
+		}
+		writeJSON(w, map[string]any{
+			"device_code": "device-secret", "user_code": "ABCD-EFGH",
+			"verification_uri": issuer + "/activate", "expires_in": 3600, "interval": 1,
+		})
+	})
+	h.mux.HandleFunc("/token-exchange", func(w http.ResponseWriter, r *http.Request) {
+		check(r)
+		valid := !r.Form.Has("resource")
+		if r.FormValue("grant_type") == "refresh_token" {
+			valid = len(r.Form["resource"]) == 1
+		}
+		if !valid || r.FormValue("audience") != "" {
+			t.Errorf("unexpected token request target: %s", r.Form.Encode())
+		}
 		if h.onToken != nil {
 			h.onToken(w, r)
 			return
@@ -427,17 +413,9 @@ func newRunHarness(t *testing.T) *runHarness {
 func (h *runHarness) start(t *testing.T) {
 	t.Helper()
 	auth := ClientConfig{ConfigDir: t.TempDir(), HTTPClient: muxClient(t, h.mux)}
-	ok(t, executeCommand(t.Context(), []string{"login", h.origin()}, nil, nil, commandConfig{Auth: auth}))
+	ok(t, executeCommand(t.Context(), []string{"login", testOrigin}, nil, nil, commandConfig{Auth: auth}))
 	time.Sleep(defaultHTTPTimeout)
 	h.run = commandConfig{RegistryHTTPClient: muxClient(t, h.registry), Auth: auth, watch: h.files.watch}
-}
-
-func startDev(t *testing.T, config commandConfig, args ...string) (stdout, stderr *observedOutput, stop func() error) {
-	ctx, cancel := context.WithCancel(t.Context())
-	stdout, stderr = &observedOutput{}, &observedOutput{}
-	done := make(chan error, 1)
-	go func() { done <- executeCommand(ctx, append([]string{"dev"}, args...), stdout, stderr, config) }()
-	return stdout, stderr, func() error { cancel(); return <-done }
 }
 
 type registryItem struct {
@@ -571,10 +549,6 @@ func (r *imageRegistry) addImage(repo string, config ocispec.ImageConfig, create
 	return img
 }
 
-func (r *imageRegistry) addIndex(repo string, config ocispec.ImageConfig) ocispec.Descriptor {
-	return r.add(repo, "manifests", ocispec.MediaTypeImageIndex, ociimage.IndexBytes("", []ocispec.Descriptor{r.addImage(repo, config, "original image")}, nil))
-}
-
 func (r *imageRegistry) fetch(repo string) content.Fetcher {
 	return content.FetcherFunc(func(_ context.Context, target ocispec.Descriptor) (io.ReadCloser, error) {
 		r.mu.Lock()
@@ -675,7 +649,7 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 		}
 	})
 	h.control.on(func(w http.ResponseWriter, r *http.Request) {
-		assertOrigin(t, r, "dev."+h.baseHost)
+		assertOrigin(t, r, "dev."+testHost)
 		var req protocol.AppsRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Error(err)
@@ -787,7 +761,7 @@ func sameProject(t *testing.T, app string, contract, frozen map[string][]byte) {
 // serveProduction holds the production session deployments write, which starts with the given apps.
 func serveProduction(t *testing.T, h *runHarness, deployed ...protocol.App) *[]protocol.App {
 	t.Helper()
-	h.grantHost = "admin." + h.baseHost
+	h.grantHost = "admin." + testHost
 	h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
 		if toolName(r) == protocol.ToolUpdateSession {
 			var input protocol.UpdateSessionRequest
@@ -823,12 +797,6 @@ func descriptorDocument(name string) map[string]any {
 			"transport": map[string]any{"type": "streamable-http", "url": "http://localhost:3000/mcp"},
 		}},
 	}
-}
-
-func writeDescriptor(t *testing.T, p string, document map[string]any) {
-	t.Helper()
-	data, _ := json.Marshal(document)
-	testfiles.Write(t, filepath.Dir(p), map[string]string{filepath.Base(p): string(data)})
 }
 
 // serverJSON is the descriptor of an app whose sh.holon extension holds the given fields.

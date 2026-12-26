@@ -167,7 +167,7 @@ func TestMachineCredentials(t *testing.T) {
 					assertOrigin(t, r, testHost)
 					writeJSON(w, protocol.Info{
 						Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}, Version: "test",
-						OAuth: &protocol.OAuthInfo{Issuer: "https://identity.example/realm", AdminAudience: adminAudience(testOrigin), CLIClientID: "human-cli"},
+						OAuth: &protocol.OAuthInfo{Issuer: "https://identity.example/realm", AdminAudience: testAdminOrigin, CLIClientID: "human-cli"},
 					})
 				})
 				mux.HandleFunc("/realm/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
@@ -404,7 +404,7 @@ func TestAppCommands(t *testing.T) {
 		}, protocol.ToolUpdateSession)
 		h.control.on(func(w http.ResponseWriter, r *http.Request) {
 			body, _ := io.ReadAll(r.Body)
-			updates = append(updates, strings.TrimSuffix(r.Host, h.baseHost)+" "+toolName(r)+" "+string(body))
+			updates = append(updates, strings.TrimSuffix(r.Host, testHost)+" "+toolName(r)+" "+string(body))
 			var input protocol.SetEgressRequest
 			_ = json.Unmarshal(body, &input)
 			writeJSON(w, protocol.EgressResponse{AppEgressPolicy: input.Policy, Revision: "1"})
