@@ -13,7 +13,7 @@ require (
 	github.com/holon-sh/mcp-bridge v0.0.20
 	github.com/holon-sh/om v0.0.31
 	github.com/holon-sh/protocol v0.0.1-dev.26.0.20261225101049-603867cbc355
-	github.com/holon-sh/sdk-go v0.0.1-dev.19
+	github.com/holon-sh/sdk-go v0.0.1-dev.23
 	github.com/klauspost/compress v1.20.5
 	github.com/moby/patternmatcher v0.6.1
 	github.com/modelcontextprotocol/go-sdk v1.9.1
