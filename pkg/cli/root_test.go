@@ -176,18 +176,13 @@ func TestCheckGeneratesFirst(t *testing.T) {
 
 func TestSourceFlagWithProjectFile(t *testing.T) {
 	root := tempDir(t)
+	shop := filepath.Join(root, "shop")
+	writeCaller(t, shop, "shop", "")
 	testfiles.Write(t, root, map[string]string{
 		"orders/server.py":   pythonServer,
 		"orders/server.json": ordersDescriptor,
 		"shop/holon.yaml":    "apps:\n- {name: shop, path: \".\"}\n",
-		"shop/package.json":  `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
-		"shop/server.py":     pythonServer,
-		"shop/server.json":   `{"name":"example.com/shop","version":"1.0.0","description":"Shop"}`,
-		"shop/.gitignore":    "node_modules\n",
-		"shop/tsconfig.json": tsconfig,
 	})
-	shop := filepath.Join(root, "shop")
-	link(t, nodeModules, filepath.Join(shop, "node_modules"))
 	t.Chdir(shop)
 	run(t, false, "types", "generate", "-s", "../orders")
 	if !clientFor(shop, "orders") {
@@ -227,14 +222,8 @@ func TestContractOfAPathSource(t *testing.T) {
 
 	parent := tempDir(t)
 	shop := filepath.Join(parent, "shop")
-	testfiles.Write(t, shop, map[string]string{
-		"package.json": `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
-		"server.py":    pythonServer,
-		"server.json":  `{"name":"example.com/shop","version":"1.0.0","description":"Shop"}`,
-		".gitignore":   "node_modules\n",
-		"contracts/orders/" + typegen.ContractFile: output,
-	})
-	link(t, nodeModules, filepath.Join(shop, "node_modules"))
+	writeCaller(t, shop, "shop", "")
+	testfiles.Write(t, shop, map[string]string{"contracts/orders/" + typegen.ContractFile: output})
 	t.Chdir(shop)
 	run(t, false, "types", "generate", "-s", "orders=./contracts/orders")
 	if !clientFor(shop, "orders") {
@@ -283,7 +272,7 @@ func TestListAndCall(t *testing.T) {
 		t.Errorf("list printed resources the server does not advertise:\n%s", got)
 	}
 	dir := t.TempDir()
-	testfiles.Write(t, dir, map[string]string{"server.json": `{"name":"example.com/shop","version":"0.1.0","description":"Shop","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"orders":{"url":"` + live.URL + `"}}}}}}`})
+	testfiles.Write(t, dir, map[string]string{"server.json": descriptor("shop", `"requires":{"orders":{"url":"`+live.URL+`"}}`)})
 	t.Chdir(dir)
 	if got := run(t, false, "call", "orders", "read", "id=A-1", "count=9007199254740993"); got != "{\n  \"count\": 9007199254740993,\n  \"id\": \"A-1\"\n}\n" {
 		t.Errorf("call printed %s", got)
@@ -325,9 +314,7 @@ func TestCallSignsInForAToolTheServerDoesNotList(t *testing.T) {
 	if got := run(t, false, "call", live.URL, "refund"); got != "{\n  \"refunded\": true\n}\n" {
 		t.Errorf("call printed %s", got)
 	}
-	if _, err := runCLI(t, true, "call", live.URL, "write"); !strings.Contains(err.Error(), `unknown tool "write"; `+live.URL+` lists read`) {
-		t.Errorf("calling a tool the server lacks = %v", err)
-	}
+	runFails(t, `unknown tool "write"; `+live.URL+` lists read`, "call", live.URL, "write")
 }
 
 func TestListWithUnsupportedResourceTemplates(t *testing.T) {
@@ -371,6 +358,7 @@ func TestBindings(t *testing.T) {
 
 	root := tempDir(t)
 	t.Chdir(root)
+	writeCaller(t, filepath.Join(root, "consumer"), "consumer", `"requires":{"orders":{}},"bindings":["db","external-db"]`)
 	testfiles.Write(t, root, map[string]string{
 		"holon.yaml":                  "apps:\n- {name: db, path: db}\n- {name: orders, path: orders}\n- {name: binapp, path: binapp}\n- {name: consumer, path: consumer}\n",
 		"db/server.json":              bindingDesc,
@@ -378,14 +366,8 @@ func TestBindings(t *testing.T) {
 		"orders/server.json":          ordersDescriptor,
 		"orders/server.py":            pythonServer,
 		"binapp/server":               "compiled-binary",
-		"consumer/server.json":        consumerDesc(`"requires":{"orders":{}},"bindings":["db","external-db"]`),
 		"consumer/server/server.json": consumerDesc(`"requires":{"orders":{}}`),
-		"consumer/server.py":          pythonServer,
-		"consumer/.gitignore":         "node_modules\n",
-		"consumer/package.json":       `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
-		"consumer/tsconfig.json":      tsconfig,
 	})
-	link(t, nodeModules, filepath.Join(root, "consumer", "node_modules"))
 	run(t, false, "types", "generate")
 	if !clientFor(filepath.Join(root, "consumer"), "orders") {
 		t.Fatal("no client for orders")
@@ -483,9 +465,7 @@ func TestCheckRejectsMissingMcpServerPackage(t *testing.T) {
 func TestCheckRejectsInvalidHooks(t *testing.T) {
 	dir := t.TempDir()
 	testfiles.Write(t, dir, map[string]string{"server.json": ordersDescriptor, "server.py": pythonServer, "hooks/pre-deploy.sh": "exit 0\n"})
-	if _, err := runCLI(t, true, "check", dir); !strings.Contains(err.Error(), "unsupported hook file") {
-		t.Fatalf("check err = %v, want the unsupported hook file", err)
-	}
+	runFails(t, "unsupported hook file", "check", dir)
 }
 
 func TestCheckValidatesManifest(t *testing.T) {
@@ -636,9 +616,7 @@ fi
 	}
 	t.Chdir(t.TempDir())
 	testfiles.Write(t, ".", map[string]string{"holon.yaml": apps + "---\nnotes: keep\n"})
-	if _, err := runCLI(t, true, "init", "second", "--lang", "ts"); !strings.Contains(err.Error(), "could not add second") {
-		t.Fatalf("init beside a holon.yaml with two documents = %v", err)
-	}
+	runFails(t, "could not add second", "init", "second", "--lang", "ts")
 	testfiles.Write(t, ".", map[string]string{"holon.yaml": "apps:\n  - name: taken\n    path: elsewhere\n"})
 	run(t, true, "init", "taken", "--lang", "ts")
 }
