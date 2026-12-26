@@ -508,7 +508,6 @@ const state = await apps.asApp().reports.export_orders.task(run.id).status();
 console.log(url, state.done ? state.value.url : state.message?.trim(), TaskInterrupted.name);
 const summary: string = await (await apps.reports.summary.start()).result();
 for await (const ids of apps.reports.orders.watch({ store: "sf" }, { signal })) console.log(ids.map(id => id.trim()), summary);
-for await (const { orders } of apps.reports.order_placed.watch({ store: "sf" })) console.log(orders?.map(({ sku }) => sku.trim()));
 const placed = await apps.reports.events.subscribe("order_placed", { store: "sf" }, { cursor: null, signal });
 for await (const { data } of placed) console.log(data.sku.trim(), placed.cursor);
 await run.cancel();
