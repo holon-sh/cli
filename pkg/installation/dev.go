@@ -916,10 +916,11 @@ func (b baseOverlay) changes(files map[string]sourceFile) (map[string]sourceFile
 		if _, stays := files[name]; stays || dir != "" && !files[path.Dir(name)].mode.IsDir() {
 			continue
 		}
-		if reserved(name) {
+		whiteout := dir + runtimecontract.WhiteoutPrefix + file
+		if _, clash := files[whiteout]; clash || reserved(name) {
 			return nil, false
 		}
-		changes[dir+runtimecontract.WhiteoutPrefix+file] = sourceFile{}
+		changes[whiteout] = sourceFile{}
 	}
 	return changes, true
 }

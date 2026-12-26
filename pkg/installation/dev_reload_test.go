@@ -681,9 +681,9 @@ func TestDevSendsOnlyWhatChanged(t *testing.T) {
 			ok(t, os.Symlink("docs/deep", filepath.Join(dir, "latest")))
 		}, []string{"latest", tools}}}},
 		{name: "a file that becomes executable", saves: []save{{func(t *testing.T, dir string) { ok(t, os.Chmod(filepath.Join(dir, "script"), 0o700)) }, []string{"script", tools}}}},
-		{name: "but not a file or folder that is named as a whiteout is", files: map[string]string{"alpha/.wh.x": "first", "alpha/.wh.y/z": "first"}, saves: []save{
+		{name: "but not a file or folder that is named as a whiteout is", files: map[string]string{"alpha/x": "first", "alpha/.wh.x": "first", "alpha/.wh.y/z": "first", "alpha/docs/.wh.a.md": "first"}, saves: []save{
 			{write("script", "second"), []string{"script", tools}}, {write(".wh.x", "second"), nil}, {write("script", "third"), []string{"script", tools}},
-			{write(".wh.y/z", "second"), nil}, {remove(".wh.x"), nil},
+			{write(".wh.y/z", "second"), nil}, {remove("x"), nil}, {remove("docs/a.md"), nil}, {remove(".wh.x"), nil},
 		}},
 		{name: "but not when so much differs that a new whole source is worth it", files: map[string]string{"alpha/image": noise(2 << 10)}, saves: []save{
 			{write("big", noise(300)), []string{"big", tools}}, {write("big", noise(600)), nil}, {write("script", "second"), []string{"script", tools}},
