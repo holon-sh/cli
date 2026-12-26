@@ -311,8 +311,12 @@ func (c *preparedConsumer) clients(target string, metadata *Metadata, documents 
 	case TargetGo:
 		slot := slotFiles{TargetGo, map[string][]byte{}, map[string]string{}}
 		for _, alias := range slices.Sorted(maps.Keys(apps)) {
-			if err := slot.add(strings.ReplaceAll(alias, "-", ""), alias, "the tools of alias "+alias, apps[alias].Tools); err != nil {
+			pkg := strings.ReplaceAll(alias, "-", "")
+			if err := slot.add(pkg, alias, "the tools of alias "+alias, apps[alias].Tools); err != nil {
 				return nil, err
+			}
+			if err := slot.goAbilities(pkg, apps[alias]); err != nil {
+				return nil, fmt.Errorf("the tools of alias %s: %w", alias, err)
 			}
 		}
 		return slot.files, nil
@@ -400,15 +404,19 @@ func pythonSlot(identity Identity, own string, unread bool, contracts map[string
 		if err := slot.add(entry.Package, alias, "the tools of alias "+alias, contract.Tools); err != nil {
 			return nil, err
 		}
+		index.Packages = append(index.Packages, entry.Package)
 		entry.Class = string(pythonClass.FindSubmatch(slot.files[entry.Package+"/"+pythonModule])[1])
 		if alias == own {
 			index.Own = entry
 			continue
 		}
+		if err := slot.pythonMarks(entry.Package, alias, contract); err != nil {
+			return nil, fmt.Errorf("the tools of alias %s: %w", alias, err)
+		}
 		entry.Annotations = toolAnnotations(contract)
 		index.Apps = append(index.Apps, entry)
 	}
-	index.Packages = slices.Sorted(maps.Keys(slot.lists))
+	slices.Sort(index.Packages)
 	slot.write(pythonModule, pythonIndex, index)
 	return slot.files, nil
 }
@@ -421,6 +429,8 @@ type typeScriptEntry struct {
 	Schemaless  []string
 	Annotations map[string]json.RawMessage
 	Returns     map[string]string
+	Tasks       map[string]bool
+	Reads       map[string]bool
 }
 
 func (e typeScriptEntry) Type(kind, name string) string {
@@ -446,7 +456,7 @@ var (
 {{end}}{{end}}{{end}}export { ToolCallError } from "{{.Runtime}}";
 const identity = {{literal .Identity}};
 const requires = {
-{{range $app := .Apps}}{{if not .Prepared}}  {{literal .Alias}}: { {{range $i, $kind := .Kinds}}{{if $i}}, {{end}}{{$kind}}: {{$kind}}{{$app.Index}}{{end}}{{with .Annotations}}, annotations: {{literal .}}{{end}}{{with .Returns}}, returns: {{literal .}}{{end}} },
+{{range $app := .Apps}}{{if not .Prepared}}  {{literal .Alias}}: { {{range $i, $kind := .Kinds}}{{if $i}}, {{end}}{{$kind}}: {{$kind}}{{$app.Index}}{{end}}{{with .Annotations}}, annotations: {{literal .}}{{end}}{{with .Returns}}, returns: {{literal .}}{{end}}{{with .Tasks}}, tasks: {{literal .}}{{end}}{{with .Reads}}, reads: {{literal .}}{{end}} },
 {{end}}{{end}}};
 {{if not .Page}}export const apps = create(identity, requires{{with .Own}}, {{literal .}}{{end}});
 {{else if .Own}}export const connect = options => open({ identity, own: {{literal .Own}}, contract: requires[{{literal .Own}}], endpoint: {{literal .Endpoint}} }, options);
@@ -457,7 +467,7 @@ const requires = {
 {{end}}{{end}}export { ToolCallError } from "{{.Runtime}}";
 export type { EndpointBinding{{if not .Page}}, ToolCall{{end}} };
 export type Contracts = {
-{{range .Apps}}  {{literal .Alias}}: { inputs: {{.Type "tools" "Inputs"}}; outputs: {{.Outputs}}; returns: {{literal .Returns}}; resources: {{.Type "resources" "Outputs"}}; subscriptions: {{.Type "events" "Inputs"}}; occurrences: {{.Type "events" "Outputs"}} };
+{{range .Apps}}  {{literal .Alias}}: { inputs: {{.Type "tools" "Inputs"}}; outputs: {{.Outputs}}; returns: {{literal .Returns}}; resources: {{.Type "resources" "Outputs"}}; subscriptions: {{.Type "events" "Inputs"}}; occurrences: {{.Type "events" "Outputs"}}{{with .Tasks}}; tasks: {{literal .}}{{end}}{{with .Reads}}; reads: {{literal .}}{{end}} };
 {{end}}};
 export type Apps = {
 {{range .Apps}}  readonly {{literal .Alias}}: {{if .Prepared}}OwnApp{{else}}AppClient{{end}}<Contracts[{{literal .Alias}}]>;
@@ -478,7 +488,11 @@ func typeScriptSlot(target string, identity Identity, app, own string, contracts
 	var apps []typeScriptEntry
 	for i, alias := range slices.Sorted(maps.Keys(contracts)) {
 		entry := typeScriptEntry{Index: i, Alias: alias, Prepared: target == TargetTS && alias == own, Annotations: toolAnnotations(contracts[alias]), Returns: map[string]string{}}
+		if !entry.Prepared {
+			entry.Tasks, entry.Reads = contracts[alias].functions(isTask), contracts[alias].functions(isRead)
+		}
 		for _, tool := range contracts[alias].Tools {
+			entry.Annotations[tool.Name] = annotated(entry.Annotations[tool.Name], function{})
 			if tool.Returns != "" && tool.Returns != "file" {
 				entry.Returns[tool.Name] = tool.Returns
 			}
