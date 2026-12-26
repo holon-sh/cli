@@ -118,3 +118,37 @@ func TestRunStreamingReportsOutputThatCannotBeWritten(t *testing.T) {
 		t.Errorf("RunStreaming = %v, want %v", err, full)
 	}
 }
+
+func TestRunStreamingReportsWriteErrorWhileAChildHoldsStderr(t *testing.T) {
+	t.Parallel()
+	full := errors.New("no space left")
+	disk := writerFunc(func([]byte) (int, error) { return 0, full })
+	var stderr bytes.Buffer
+	err := RunStreaming(t.Context(), "", "sh", []string{"-c", "sleep 30 >/dev/null & echo $! >&2; echo done"}, nil, disk, &stderr)
+	sleep, parseErr := strconv.Atoi(strings.TrimSpace(stderr.String()))
+	if parseErr != nil {
+		t.Fatalf("parse sleep pid %q: %v", stderr.String(), parseErr)
+	}
+	_ = syscall.Kill(sleep, syscall.SIGKILL)
+	if !errors.Is(err, full) {
+		t.Errorf("RunStreaming = %v, want %v", err, full)
+	}
+}
+
+func TestRunStreamingDoesNotTruncateASlowWriter(t *testing.T) {
+	t.Parallel()
+	var got bytes.Buffer
+	slow := writerFunc(func(p []byte) (int, error) { time.Sleep(1200 * time.Millisecond); return got.Write(p) })
+	if err := RunStreaming(t.Context(), "", "perl", []string{"-e", `print "x" x 50_000`}, nil, slow, io.Discard); err != nil || got.Len() != 50_000 {
+		t.Errorf("RunStreaming = %v with %d bytes, want 50000", err, got.Len())
+	}
+}
+
+func TestRunStreamingSharesOnePipeForSameWriter(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	if err := RunStreaming(t.Context(), "", "sh", []string{"-c", "echo out; echo err >&2"}, nil, &buf, &buf); err != nil ||
+		!strings.Contains(buf.String(), "out\n") || !strings.Contains(buf.String(), "err\n") {
+		t.Errorf("RunStreaming = %v, output = %q", err, buf.String())
+	}
+}
