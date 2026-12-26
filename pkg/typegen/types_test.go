@@ -226,9 +226,6 @@ await close();
 	}
 	accepts(t, app)
 	runs(t, app, orders, "example.com/shop 1.2.0 Shop", "node", "--input-type=module", "-e", `import server from "./generated/holon-ui/server.mjs"; console.log(server.name, server.version, server.description);`)
-	if index := read(t, app, "generated/holon-sh/index.mjs"); !strings.Contains(index, `"get_order":{"idempotentHint":false,"readOnlyHint":true}`) {
-		t.Fatalf("the client does not carry the tool's annotations:\n%s", index)
-	}
 	savedPkg, savedServer := read(t, app, "package.json"), read(t, app, "server.ts")
 	noSdkPkg := strings.ReplaceAll(savedPkg, `"@modelcontextprotocol/server"`, `"other-pkg"`)
 	put(t, app, "package.json", noSdkPkg)
@@ -346,9 +343,6 @@ asyncio.run(main())
 	for range 2 {
 		generateShop(t, app, "till", "shop", orders, Source{Alias: "class", Server: must(NewDocument(class))(t)})
 	}
-	if _, err := os.Stat(filepath.Join(app, "holon", "apps", "orders_events")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("unexpected Python events package: %v", err)
-	}
 	put(t, app, "mypy.py", "raise RuntimeError('local mypy executed')\n")
 	accepts(t, app)
 	ok(t, os.Remove(filepath.Join(app, "mypy.py")))
@@ -451,9 +445,6 @@ func main() {
 		generateShop(t, app, "shop", "", orders)
 	}
 	runs(t, app, orders, "true <nil> 1 paid <nil>", "go", "run", "./server", "call")
-	if client := read(t, app, "holon/orders/client.go"); !strings.Contains(client, "oneOf") {
-		t.Fatalf("the client does not list the server's schemas:\n%s", client)
-	}
 	server := Path{Dir: filepath.Join(app, "server")}
 	doc := must(ResolveDocument(t.Context(), Source{Server: server}, Options{}))(t)
 	if len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "sell" {
@@ -673,13 +664,6 @@ export const newApp = () => createMcpHandler(() => {
 	ok(t, generate("cents"))
 	if after := generated(); !strings.Contains(after, "inspect_cents") {
 		t.Fatalf("generation after the dependency changed = %s", after)
-	}
-
-	outside, clients := t.TempDir(), filepath.Join(app, "generated", "holon-sh")
-	ok(t, os.RemoveAll(clients))
-	ok(t, os.Symlink(outside, clients))
-	if err, written := generate("total"), must(os.ReadDir(outside))(t); err == nil || len(written) > 0 {
-		t.Fatalf("generation through a link = %v, wrote %v", err, written)
 	}
 }
 

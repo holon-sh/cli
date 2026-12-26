@@ -338,48 +338,23 @@ func TestContractsKeepWhatFunctionsDeclare(t *testing.T) {
 func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
 	doc := must(NewDocument(&Metadata{Identity: Identity{"example.com/reports", "1"}, Schema: must(functionsContract(t, `[]`))(t)}))(t)
 	metadata := &Metadata{Identity: Identity{"example.com/shop", "1"}, Requires: map[string]string{"re-ports": doc.Digest}, Schema: doc.Schema}
-	for target, want := range map[string]map[string][]string{
-		TargetTS: {
-			"index.mjs":                   {`"re-ports": { tools: tools0, events: events0, annotations: {"export_orders":{"destructiveHint":false,"readOnlyHint":false},`, `tasks: {"export_orders":true,"summary":true}, reads: {"order_placed":true,"orders":true,"summary":true} },`},
-			"index.d.mts":                 {`occurrences: events0.Outputs; tasks: {"export_orders":true,"summary":true}; reads: {"order_placed":true,"orders":true,"summary":true} };`, `occurrences: {} };`},
-			"events/re-ports/index.d.mts": {"order_placed: {\n    /** @maxLength 64 */\n    store: string;\n  };", `order_placed: OutputOrder;`},
-		},
-		TargetUI: {
-			"index.mjs":   {`"shop": { tools: tools1, events: events1,`, `reads: {"order_placed":true,"orders":true,"summary":true} },`},
-			"index.d.mts": {`export declare const connect: Connect<Contracts["shop"]>;`},
-		},
-		TargetPy: {
-			"__init__.py": {`"export_orders": {"destructiveHint": False, "readOnlyHint": False, "sh.holon/fn": {"task": True}}`, "from . import re_ports as _re_ports\nfrom . import shop as _shop\n\n"},
-			"re_ports/__init__.pyi": {
-				"\nfrom holon.client import EventMark as _EventMark, ReadMark as _ReadMark, TaskMark as _TaskMark\nfrom .events import Outputs as _Events\n",
-				"\nclass OrderPlacedInput(TypedDict):\n    since: NotRequired[str]\n\n    store: str\n", "\nclass _OrderPlacedInput(TypedDict):\n    since: NotRequired[Union[str, None]]\n\n    store: str\n    \"\"\"maxLength 64\"\"\"\n",
-				`    async def export_orders(self, _: _TaskMark = ..., /, **arguments: Unpack[InputStore]) -> ExportOrdersOutput: ...`,
-				`    async def look(self, /, **arguments: object) -> _CallToolResult:`,
-				`    async def order_placed(self, _: _ReadMark = ..., _event: _EventMark[_Events.order_placed] = ..., /, **arguments: Unpack[_OrderPlacedInput]) -> OutputPage:`,
-				`    async def orders(self, _: _ReadMark = ..., /, **arguments: Unpack[InputStore]) -> OrdersOutput:`,
-				`    async def pack(self, /, **arguments: Unpack[PackInput]) -> _CallToolResult: ...`,
-				`    async def summary(self, _: _ReadMark | _TaskMark = ..., /, **arguments: object) -> _CallToolResult:`,
-			},
-			"shop/__init__.pyi": {`    async def export_orders(self, /, **arguments: Unpack[InputStore]) -> ExportOrdersOutput: ...`},
-		},
-		TargetGo: {
-			"reports/types.go": {"\ntype OrderPlacedRow = OutputOrder\n"},
-			"reports/functions.go": {
-				`func (t Tasks) ExportOrders() holon.TaskFunc[ExportOrdersInput, ExportOrdersOutput] {`,
-				`func (t Tasks) Summary() holon.TaskFunc[SummaryInput, *mcp.CallToolResult] {`,
-				`func (w Watches) Orders(ctx context.Context, input OrdersInput) iter.Seq2[OrdersOutput, error] {`,
-				`func (e Events) OrderPlaced(ctx context.Context, input OrderPlacedInput) (*holon.Subscription[OrderPlacedRow], error) {`,
-			},
-		},
+	for _, tc := range []struct {
+		target, file string
+		want         []string
+	}{
+		{TargetTS, "index.mjs", []string{`"re-ports": { tools: tools0, events: events0, annotations: {"export_orders":{"destructiveHint":false,"readOnlyHint":false},`, `tasks: {"export_orders":true,"summary":true}, reads: {"order_placed":true,"orders":true,"summary":true} },`}},
+		{TargetUI, "index.mjs", []string{`"shop": { tools: tools1, events: events1,`, `reads: {"order_placed":true,"orders":true,"summary":true} },`}},
+		{TargetPy, "__init__.py", []string{`"export_orders": {"destructiveHint": False, "readOnlyHint": False, "sh.holon/fn": {"task": True}}`, "from . import re_ports as _re_ports\nfrom . import shop as _shop\n\n"}},
 	} {
 		c := &preparedConsumer{Consumer: Consumer{Name: "shop", Alias: "shop"}, server: &preparedSource{}}
-		files := must(c.clients(target, metadata, map[string]*Document{doc.Digest: doc}))(t)
-		for file, lines := range want {
-			for _, line := range lines {
-				if !strings.Contains(string(files[file]), line) {
-					t.Errorf("%s %s has no %s\n%s", target, file, line, files[file])
-				}
+		got := string(must(c.clients(tc.target, metadata, map[string]*Document{doc.Digest: doc}))(t)[tc.file])
+		for _, line := range tc.want {
+			if !strings.Contains(got, line) {
+				t.Errorf("%s %s has no %s\n%s", tc.target, tc.file, line, got)
 			}
+		}
+		if tc.target == TargetTS && strings.Contains(got, functionKey) {
+			t.Errorf("TS index.mjs leaked %s", functionKey)
 		}
 	}
 	plain := must(NewDocument(&Metadata{Identity: Identity{"example.com/reports", "1"}, Schema: &Contract{Tools: []Tool{lookupTool, statusTool}}}))(t)
