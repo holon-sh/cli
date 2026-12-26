@@ -391,19 +391,30 @@ func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
 	}
 }
 
-func TestGoEventRowsKeepTheirNamesApart(t *testing.T) {
-	page := json.RawMessage(`{"tools":[{"name":"output_order","inputSchema":{"type":"object"},"_meta":{"sh.holon/fn":{"effect":"read","now":true}},
-		"outputSchema":{"type":"object","properties":{"orders":{"type":"array","items":{"$ref":"#/$defs/OrderRow"}}},"$defs":{"OrderRow":{"type":"object","properties":{"id":{"type":"string"}}}}}}]}`)
-	contract := must(listCatalog(&mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}, func(string) ([]json.RawMessage, error) { return []json.RawMessage{page}, nil }))(t)
-	doc := must(NewDocument(&Metadata{Identity: Identity{"example.com/reports", "1"}, Schema: contract}))(t)
-	c := &preparedConsumer{Consumer: Consumer{Name: "shop"}, server: &preparedSource{}}
-	files := must(c.clients(TargetGo, &Metadata{Identity: Identity{"example.com/shop", "1"}, Requires: map[string]string{"reports": doc.Digest}}, map[string]*Document{doc.Digest: doc}))(t)
-	for file, line := range map[string]string{
-		"reports/types.go":     "\ntype OutputOrderRow_ = OutputOrderRow\n",
-		"reports/functions.go": `(*holon.Subscription[OutputOrderRow_], error) {`,
+func TestEventSourcesKeepTheirNamesApart(t *testing.T) {
+	for _, tc := range []struct {
+		target, source, row string
+		want                map[string]string
+	}{
+		{TargetGo, "output_order", "OrderRow", map[string]string{
+			"reports/types.go":     "\ntype OutputOrderRow_ = OutputOrderRow\n",
+			"reports/functions.go": `(*holon.Subscription[OutputOrderRow_], error) {`,
+		}},
+		{TargetPy, "list", "Order", map[string]string{
+			"reports/__init__.pyi": "/, **arguments: _typing.Unpack[_ListInput]) -> ListOutput: ...\n\n" +
+				"class _ListInput(_typing.TypedDict):\n    since: _typing.NotRequired[_typing.Union[_builtins.str, None]]\n",
+		}},
 	} {
-		if !strings.Contains(string(files[file]), line) {
-			t.Errorf("%s has no %s\n%s", file, line, files[file])
+		page := json.RawMessage(`{"tools":[{"name":"` + tc.source + `","inputSchema":{"type":"object","properties":{"since":{"type":"string"}}},"_meta":{"sh.holon/fn":{"effect":"read","now":true}},
+			"outputSchema":{"type":"object","properties":{"orders":{"type":"array","items":{"$ref":"#/$defs/` + tc.row + `"}}},"$defs":{"` + tc.row + `":{"type":"object","properties":{"id":{"type":"string"}}}}}}]}`)
+		contract := must(listCatalog(&mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}, func(string) ([]json.RawMessage, error) { return []json.RawMessage{page}, nil }))(t)
+		doc := must(NewDocument(&Metadata{Identity: Identity{"example.com/reports", "1"}, Schema: contract}))(t)
+		c := &preparedConsumer{Consumer: Consumer{Name: "shop"}, server: &preparedSource{}}
+		files := must(c.clients(tc.target, &Metadata{Identity: Identity{"example.com/shop", "1"}, Requires: map[string]string{"reports": doc.Digest}}, map[string]*Document{doc.Digest: doc}))(t)
+		for file, text := range tc.want {
+			if !strings.Contains(string(files[file]), text) {
+				t.Errorf("%s has no %s\n%s", file, text, files[file])
+			}
 		}
 	}
 }

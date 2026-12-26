@@ -164,7 +164,8 @@ var (
 	pythonMethod    = regexp.MustCompile(`(?m)^(    async def (\w+)\(self)(, /.*)$`)
 	pythonArguments = regexp.MustCompile(`Unpack\[(\w+)\]`)
 	pythonImports   = regexp.MustCompile(`(?m)^from `)
-	pythonCursor    = regexp.MustCompile(`(?m)((?:^    |")` + cursorArgument + `"?: NotRequired\[)str\]`)
+	// flong writes _typing.NotRequired[_builtins.str] for an app with a function named like a type, such as list.
+	pythonCursor = regexp.MustCompile(`(?m)((?:^    |")` + cursorArgument + `"?: (_typing\.|)NotRequired\[)((?:_builtins\.)?str)\]`)
 )
 
 // pythonNames returns the method that flong wrote for each tool of a package. A tool whose name is taken has none.
@@ -180,9 +181,9 @@ func (s slotFiles) pythonNames(pkg string) (methods map[string]string, err error
 // that has not saved one yet passes None, and the runtime sends none then. Other functions may share the arguments' type,
 // and their servers refuse a null.
 func resumable(stub, arguments string) string {
-	declared := regexp.MustCompile(`(?m)^(?:class ` + arguments + `\(TypedDict\):\n(?:(?:    .+)?\n)+|` + arguments + ` = TypedDict\("` + arguments + `", .+\n)`).FindString(stub)
-	named := strings.NewReplacer("class "+arguments, "class _"+arguments, arguments+` = TypedDict("`+arguments, "_"+arguments+` = TypedDict("_`+arguments).Replace(declared)
-	if copied := pythonCursor.ReplaceAllString(named, "${1}Union[str, None]]"); copied != named {
+	declared := regexp.MustCompile(`(?m)^(?:class ` + arguments + `\((?:_typing\.)?TypedDict\):\n(?:(?:    .+)?\n)+|` + arguments + ` = (?:_typing\.)?TypedDict\("` + arguments + `", .+\n)`).FindString(stub)
+	named := strings.Replace(strings.Replace(declared, arguments, "_"+arguments, 1), `TypedDict("`+arguments, `TypedDict("_`+arguments, 1)
+	if copied := pythonCursor.ReplaceAllString(named, "${1}${2}Union[$3, None]]"); copied != named {
 		return strings.TrimRight(copied, "\n") + "\n"
 	}
 	return ""
