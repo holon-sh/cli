@@ -27,6 +27,7 @@ import (
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2/registry/remote"
 
+	"github.com/holon-sh/cli/internal/manifest"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/recipe"
@@ -34,9 +35,8 @@ import (
 )
 
 const (
-	dockerignoreFile = ".dockerignore"
-	devDebounce      = 50 * time.Millisecond
-	watching         = "Watching for changes."
+	devDebounce = 50 * time.Millisecond
+	watching    = "Watching for changes."
 	// smallOverlay is how large an overlay over a base may be, packed, however small the base is. It takes 100 ms at
 	// 20 Mbit/s, which is not worth sending the whole source for a new base.
 	smallOverlay = 256 << 10
@@ -68,7 +68,7 @@ type devWatcher struct {
 	metadata    map[string]bool
 	contexts    map[string]string
 	discoverDir string
-	discovered  []manifestApp
+	discovered  []manifest.App
 	discoverErr string
 	changes     chan devChange
 	output      *progressOutput
@@ -163,12 +163,12 @@ func (w *devWatcher) discover() bool {
 		return false
 	}
 	_ = w.watchDiscovery()
-	apps, err := discoverManifestApps(w.discoverDir)
+	apps, err := manifest.DiscoverApps(w.discoverDir)
 	errText := ""
 	if err != nil {
 		errText = err.Error()
 	}
-	changed := !slices.EqualFunc(w.discovered, apps, func(a, b manifestApp) bool { return a.App == b.App }) || w.discoverErr != errText
+	changed := !slices.Equal(w.discovered, apps) || w.discoverErr != errText
 	w.discovered, w.discoverErr = apps, errText
 	return changed
 }
@@ -227,7 +227,7 @@ func (w *devWatcher) run() {
 					ignored, below, err = rules.Ignored(p, dir)
 				}
 				if err == nil {
-					if slices.Contains([]string{dockerignoreFile, ".gitignore", ".gitmodules", ".git"}, filepath.Base(p)) {
+					if slices.Contains([]string{".dockerignore", ".gitignore", ".gitmodules", ".git"}, filepath.Base(p)) {
 						pending.contexts[appPath] = true
 						err = w.watchTree(rules, filepath.Dir(p))
 					} else {
@@ -262,7 +262,7 @@ func (w *devWatcher) Close() error { err := w.watcher.Close(); <-w.done; return 
 
 type devLoop struct {
 	buildOptions
-	auth               ClientConfig
+	originFlag         string
 	apps               []string
 	watch              func() (fileWatcher, error)
 	manifest           manifestSpec
@@ -490,13 +490,7 @@ func (d *devLoop) recordSession() {
 }
 
 func (d *devLoop) checkOrigin(manifest manifestSpec) error {
-	auth := d.auth
-	auth.file, auth.noManifest = manifest.file, manifest.file == ""
-	dir, err := clientConfigDir(auth.ConfigDir)
-	if err != nil {
-		return err
-	}
-	origin, err := resolveOrigin(auth, dir)
+	origin, err := resolveOrigin(ClientConfig{Origin: d.originFlag, noManifest: manifest.file == ""}, d.manager.configDir(), &manifest.Origin)
 	if err != nil {
 		return err
 	}

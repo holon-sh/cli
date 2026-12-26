@@ -63,7 +63,7 @@ var (
 type manifestSpec struct {
 	Origin            string
 	Apps              []manifestApp
-	discovered        []manifestApp
+	discovered        []manifest.App
 	file              string
 	baseDir           string
 	discovers         bool
@@ -110,16 +110,11 @@ func manifestApps(apps []manifest.App) []manifestApp {
 	return converted
 }
 
-func discoverManifestApps(dir string) ([]manifestApp, error) {
-	apps, err := manifest.DiscoverApps(dir)
-	return manifestApps(apps), err
-}
-
 func (p *manifestSpec) discover(names []string) error {
 	if len(p.Apps) != 0 {
 		return nil
 	}
-	discovered, err := discoverManifestApps(p.baseDir)
+	discovered, err := manifest.DiscoverApps(p.baseDir)
 	if err != nil {
 		if len(names) == 0 || slices.ContainsFunc(names, func(name string) bool {
 			return !slices.ContainsFunc(p.sources, func(app manifestApp) bool { return app.Name == name })
@@ -183,7 +178,7 @@ func (p manifestSpec) app(name string) (manifestApp, error) {
 	if !protocol.ValidAppName(name) {
 		return manifestApp{}, fmt.Errorf("invalid app name %q", name)
 	}
-	apps := slices.Concat(p.Apps, p.sources, p.discovered)
+	apps := slices.Concat(p.Apps, p.sources, manifestApps(p.discovered))
 	if i := slices.IndexFunc(apps, func(app manifestApp) bool { return app.Name == name }); i >= 0 {
 		return apps[i], nil
 	}
@@ -195,7 +190,7 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 		return manifestSpec{}, err
 	}
 	if len(apps) == 0 {
-		for _, app := range slices.Concat(manifest.Apps, manifest.discovered, manifest.sources) {
+		for _, app := range slices.Concat(manifest.Apps, manifestApps(manifest.discovered), manifest.sources) {
 			apps = append(apps, app.Name)
 		}
 	}
