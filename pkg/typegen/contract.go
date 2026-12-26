@@ -200,7 +200,10 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 				Tools []struct {
 					Tool
 					Meta struct {
-						Function struct{ Output string } `json:"sh.holon/fn"`
+						Function struct {
+							function
+							Output string
+						} `json:"sh.holon/fn"`
 					} `json:"_meta"`
 				}
 				Resources []struct {
@@ -216,6 +219,11 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 				if t.Returns = t.Meta.Function.Output; t.Returns == "object" {
 					t.Returns = ""
 				}
+				f := t.Meta.Function.function
+				if f.Effect != effectRead {
+					f.Effect = ""
+				}
+				t.Annotations = annotated(t.Annotations, f)
 				contract.Tools = append(contract.Tools, t.Tool)
 			}
 			contract.Events = append(contract.Events, page.Events...)
@@ -223,6 +231,9 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 				contract.Resources = append(contract.Resources, Resource{URI: r.URI, Output: json.RawMessage(cmp.Or(string(r.Meta["sh.holon/outputSchema"]), "{}"))})
 			}
 		}
+	}
+	if err := contract.addSources(); err != nil {
+		return nil, err
 	}
 	slices.SortFunc(contract.Tools, byName)
 	slices.SortFunc(contract.Resources, func(a, b Resource) int { return cmp.Compare(a.URI, b.URI) })
@@ -305,6 +316,10 @@ func Changes(expected, published *Metadata) []string {
 				change = " " + kind.input + " changed"
 			case was.Returns != lists[i][now].Returns, normalized(was.Output) != normalized(lists[i][now].Output):
 				change = " " + kind.output + " changed"
+			case was.function().Task && !lists[i][now].function().Task:
+				change = " is no longer a task"
+			case isRead(was.function()) && !isRead(lists[i][now].function()) && !lists[i][now].readOnly():
+				change = " is no longer a read"
 			default:
 				continue
 			}

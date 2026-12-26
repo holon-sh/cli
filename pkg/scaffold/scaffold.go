@@ -248,7 +248,7 @@ func (p Project) PythonRequirements() ([]string, []string) {
 	if v := p.releaseCLI(); v != "" {
 		cli += "==" + v
 	}
-	return []string{typegen.PythonRuntime + ">=0.0.1.dev95"}, []string{cli}
+	return []string{typegen.PythonRuntime + ">=0.0.1.dev103"}, []string{cli}
 }
 
 func appendLines(current, more []byte) []byte {

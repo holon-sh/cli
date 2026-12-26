@@ -481,6 +481,128 @@ export const paid = createApps({ orders: { endpoint: "" } }).orders.attach({ rec
 	})
 }
 
+// generateReports gives app the clients of an app whose functions are tasks, reads and an event source, as reports and as
+// its own server.
+func generateReports(t *testing.T, app string, target string) {
+	t.Helper()
+	contract := must(functionsContract(t, `[]`))(t)
+	c := &preparedConsumer{Consumer: Consumer{Name: "shop"}, server: &preparedSource{}}
+	doc := must(NewDocument(&Metadata{Identity: Identity{"example.com/reports", "1.0.0"}, Schema: contract}))(t)
+	metadata := &Metadata{Identity: Identity{"example.com/shop", "1.0.0"}, Requires: map[string]string{"reports": doc.Digest}, Schema: contract}
+	ok(t, writeSlot(app, target, must(c.clients(target, metadata, map[string]*Document{doc.Digest: doc}))(t)))
+}
+
+func TestTypeScriptFunctions(t *testing.T) {
+	t.Parallel()
+	app := typeScriptApp(t)
+	put(t, app, "package.json", `{"type":"module","dependencies":{"holon-sh":"^0.0.1","holon-ui":"^0.0.1"},"imports":{"#holon-sh":"./generated/holon-sh/index.mjs","#holon-ui":"./generated/holon-ui/index.mjs"}}`)
+	generateReports(t, app, TargetTS)
+	generateReports(t, app, TargetUI)
+	put(t, app, "main.ts", `import { apps } from "#holon-sh";
+import { connect } from "#holon-ui";
+import { TaskInterrupted, type Task } from "holon-sh/runtime";
+const { signal } = new AbortController();
+const run: Task<{ url: string }> = await apps.reports.export_orders.start({ store: "sf" });
+const { url }: { url: string } = await run.result({ signal });
+const state = await apps.asApp().reports.export_orders.task(run.id).status();
+console.log(url, state.done ? state.value.url : state.message?.trim(), TaskInterrupted.name);
+const summary: string = await (await apps.reports.summary.start()).result();
+await apps.reports.orders.watch({ store: "sf" }, ids => console.log(ids.map(id => id.trim()), summary), { signal });
+await apps.reports.order_placed.watch({ store: "sf" }, ({ orders }) => console.log(orders?.map(({ sku }) => sku.trim())), { signal });
+const placed = await apps.reports.events.subscribe("order_placed", { store: "sf" }, { cursor: null, signal });
+for await (const { data } of placed) console.log(data.sku.trim(), placed.cursor);
+await run.cancel();
+const { app, view } = await connect();
+if (!view) console.log((await (await app.export_orders.start({ store: "sf" })).result()).url);
+`)
+	accepts(t, app)
+	rejectsEachLine(t, app, "wrong.ts", "import { apps } from \"#holon-sh\";\n",
+		`apps.reports.pack.start({ id: "1" });`, `apps.reports.orders.task("1");`, `apps.reports.export_orders.start({ shop: "sf" });`,
+		`apps.reports.pack.watch({ id: "1" }, () => {});`, `apps.reports.export_orders.watch({ store: "sf" }, () => {});`, `apps.reports.look.watch({}, () => {});`,
+		`(await apps.reports.export_orders.task("1").status()).value.url;`, `(await (await apps.reports.export_orders.start({ store: "sf" })).result()).total;`,
+		`apps.reports.events.subscribe("orders", { store: "sf" });`, `apps.reports.events.subscribe("order_placed", { store: "sf", since: "1" });`,
+		`apps.shop.export_orders.start({ store: "sf" });`,
+	)
+}
+
+func TestPythonFunctions(t *testing.T) {
+	t.Parallel()
+	app := pythonApp(t)
+	generateReports(t, app, TargetPy)
+	put(t, app, "main.py", `from holon.apps import Outputs, apps
+from holon.client import Done, Task, Working, prepare, start, subscribe, task, watch
+async def main(saved: str | None) -> None:
+    held: str = (await apps.reports.export_orders(store="sf"))["url"]
+    run: Task[Outputs.reports.export_orders] = await start(apps.reports.export_orders, store="sf")
+    match await task(apps.as_app().reports.export_orders, run.id).status():
+        case Done(value=export):
+            print(export["url"].strip(), held)
+        case Working(message=message):
+            print(message)
+    print((await run.result())["url"].strip(), await (await start(apps.reports.summary)).result())
+    await run.cancel()
+    async for orders in watch(apps.reports.orders, store="sf"):
+        print([order.strip() for order in orders["result"]])
+    async for page in watch(apps.reports.order_placed, store="sf"):
+        print(page["orders"])
+    placed = await subscribe(apps.reports.order_placed, store="sf", since=saved)
+    async for event in placed:
+        print(event.data["sku"].strip(), placed.cursor)
+    print(prepare(apps.reports.export_orders, store="sf"), prepare(apps.shop.export_orders, store="sf"))
+`)
+	accepts(t, app)
+	rejectsEachLine(t, app, "wrong.py", "from holon.apps import apps\nfrom holon.client import start, subscribe, task, watch\nasync def wrong() -> None:\n",
+		`    apps.reports.export_orders(store="sf")`, `    apps.reports.orders(store="sf")`,
+		`    await start(apps.reports.pack, id="1")`, `    task(apps.reports.orders, "1")`, `    await start(apps.reports.export_orders, shop="sf")`,
+		`    watch(apps.reports.pack, id="1")`, `    watch(apps.reports.export_orders, store="sf")`, `    watch(apps.reports.look)`,
+		`    (await (await start(apps.reports.export_orders, store="sf")).result())["total"]`,
+		`    await subscribe(apps.reports.orders, store="sf")`, `    await start(apps.shop.export_orders, store="sf")`,
+	)
+}
+
+func TestGoFunctions(t *testing.T) {
+	t.Parallel()
+	app := t.TempDir()
+	for _, name := range []string{"go.mod", "go.sum"} {
+		put(t, app, name, strings.Replace(read(t, "../..", name), "module github.com/holon-sh/cli\n", "module example.com/shop\n", 1))
+	}
+	generateReports(t, app, TargetGo)
+	put(t, app, "main.go", `package main
+import (
+	"context"; "errors"; "fmt"; "log"
+	holon "github.com/holon-sh/sdk-go"
+	"example.com/shop/holon/reports"
+)
+func run(ctx context.Context) error {
+	session, err := holon.Connect(ctx, "reports")
+	if err != nil { return err }
+	tasks := reports.Tasks{Caller: session}
+	started, err := tasks.ExportOrders().Start(ctx, reports.ExportOrdersInput{Store: "sf"})
+	if err != nil { return err }
+	export, err := started.Result(ctx)
+	if errors.Is(err, holon.ErrTaskInterrupted) { return err }
+	export, done, err := tasks.ExportOrders().Get(started.ID()).Poll(ctx)
+	fmt.Println(export.Url, done, err, started.Cancel(ctx))
+	for orders, err := range (reports.Watches{Caller: session}).Orders(ctx, reports.OrdersInput{Store: "sf"}) {
+		fmt.Println(orders.Result, err)
+	}
+	placed, err := reports.Events{Caller: session}.OrderPlaced(ctx, reports.OrderPlacedInput{Store: "sf"})
+	if err != nil { return err }
+	for event, err := range placed.All() {
+		var row reports.OrderPlacedRow = event.Data
+		fmt.Println(row.Sku, placed.Cursor(), err)
+	}
+	return nil
+}
+func main() { log.Fatal(run(context.Background())) }
+`)
+	vet := exec.CommandContext(t.Context(), "go", "vet", "./...")
+	vet.Dir = app
+	if output, err := vet.CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, output)
+	}
+}
+
 func TestTypeScriptSignaturesFollowDependencies(t *testing.T) {
 	t.Parallel()
 	app, orders := typeScriptApp(t), t.TempDir()
