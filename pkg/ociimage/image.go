@@ -66,8 +66,7 @@ type rawManifest struct {
 	Extra  jsontext.Value       `json:",embed"`
 }
 
-func unmarshalOCI(data []byte, v any) error { return jsonv2.Unmarshal(data, v, json.DefaultOptionsV1()) }
-func marshalOCI(v any) []byte               { data, _ := jsonv2.Marshal(v, json.DefaultOptionsV1()); return data }
+func marshalOCI(v any) []byte { data, _ := jsonv2.Marshal(v, json.DefaultOptionsV1()); return data }
 
 func FetchJSON(ctx context.Context, source content.Fetcher, descriptor ocispec.Descriptor, value any) error {
 	if descriptor.Size <= 0 || descriptor.Size > 4<<20 {
@@ -77,7 +76,7 @@ func FetchJSON(ctx context.Context, source content.Fetcher, descriptor ocispec.D
 	if err != nil {
 		return err
 	}
-	return unmarshalOCI(data, value)
+	return jsonv2.Unmarshal(data, value, json.DefaultOptionsV1())
 }
 
 // WithPlatform returns manifest, an image manifest's descriptor, with the platform the image runs on.
