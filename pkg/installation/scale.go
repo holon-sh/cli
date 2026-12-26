@@ -30,7 +30,7 @@ func newScaleCommand(config *commandConfig) *cobra.Command {
 	cmd := subcmd("scale APP", "Set the memory of an app",
 		"  # Give an app 1 GiB in every development session\n  holon app scale chat --memory 1GiB\n\n  # Give it 2 GiB in production, on Holon Cloud\n  holon app scale chat --memory 2GiB --env prod\n\n  # Return it to the default\n  holon app scale chat --memory default",
 		cobra.ExactArgs(1), func(cmd *cobra.Command, args []string) error {
-			app, size := args[0], strings.TrimSuffix(memory, "B")
+			app := args[0]
 			if !protocol.ValidAppName(app) {
 				return fmt.Errorf("invalid app name %q", app)
 			}
@@ -39,11 +39,11 @@ func newScaleCommand(config *commandConfig) *cobra.Command {
 			}
 			return withClient(cmd, config, func(manager *Client) error {
 				if environment == "prod" {
-					return scaleProduction(cmd, config, manager, app, size)
+					return scaleProduction(cmd, config, manager, app, memory)
 				}
 				input := map[string]string{"app": app}
 				if memory != defaultMemory {
-					input["memory"] = size
+					input["memory"] = strings.TrimSuffix(memory, "B")
 				}
 				if err := manager.Call(cmd.Context(), protocol.DevHost, "scale_app", input, &struct{}{}); err != nil {
 					return err
@@ -62,7 +62,7 @@ func newScaleCommand(config *commandConfig) *cobra.Command {
 }
 
 // scaleProduction sets the memory on Holon Cloud, which sells it and applies it to the installation.
-func scaleProduction(cmd *cobra.Command, config *commandConfig, manager *Client, app, size string) error {
+func scaleProduction(cmd *cobra.Command, config *commandConfig, manager *Client, app, memory string) error {
 	if manager.info.OAuth == nil || !strings.HasPrefix(manager.info.OAuth.TrustURL, cloudOrigin+"/") {
 		return fmt.Errorf("%s is not on Holon Cloud; set apps.memory in its Helm values, such as --set apps.memory.%s=2Gi", manager.baseURL, app)
 	}
@@ -87,11 +87,21 @@ func scaleProduction(cmd *cobra.Command, config *commandConfig, manager *Client,
 	})
 	confirm := func(_ context.Context, request *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
 		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "%s [y/N] ", request.Params.Message)
-		answer, _ := bufio.NewReader(cmd.InOrStdin()).ReadString('\n')
-		if answer = strings.ToLower(strings.TrimSpace(answer)); answer == "y" || answer == "yes" {
-			return &mcp.ElicitResult{Action: "accept"}, nil
+		// Reading does not end with the context, which is what an interrupt cancels.
+		answered := make(chan string, 1)
+		go func() {
+			line, _ := bufio.NewReader(cmd.InOrStdin()).ReadString('\n')
+			answered <- strings.ToLower(strings.TrimSpace(line))
+		}()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case answer := <-answered:
+			if answer == "y" || answer == "yes" {
+				return &mcp.ElicitResult{Action: "accept"}, nil
+			}
+			return &mcp.ElicitResult{Action: "decline"}, nil
 		}
-		return &mcp.ElicitResult{Action: "decline"}, nil
 	}
 	session, err := mcp.NewClient(&mcp.Implementation{Name: "holon", Version: "cli"}, &mcp.ClientOptions{ElicitationHandler: confirm}).
 		Connect(ctx, &mcp.StreamableClientTransport{Endpoint: cloudMCP, HTTPClient: &client, DisableStandaloneSSE: true}, nil)
@@ -138,8 +148,8 @@ func scaleProduction(cmd *cobra.Command, config *commandConfig, manager *Client,
 		return errors.New("only a paid plan past its trial can add production memory")
 	}
 	gib := listed.Memory.IncludedGiB
-	if size != defaultMemory {
-		whole, isGiB := strings.CutSuffix(size, "Gi")
+	if memory != defaultMemory {
+		whole, isGiB := strings.CutSuffix(strings.TrimSuffix(memory, "B"), "Gi")
 		if gib, err = strconv.Atoi(whole); !isGiB || err != nil || gib < listed.Memory.IncludedGiB || gib > listed.Memory.MaxGiB {
 			return fmt.Errorf("an app gets from %d to %d whole GiB of memory in production, such as 2GiB", listed.Memory.IncludedGiB, listed.Memory.MaxGiB)
 		}

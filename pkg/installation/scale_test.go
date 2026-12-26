@@ -93,6 +93,7 @@ func TestScale(t *testing.T) {
 			{config: onCloud, args: "--memory 3GiB --env prod", stdin: "y\n", set: []any{change{"p1", "chat", 2, 3}}, out: "chat gets 3 GiB of memory", prompt: "This adds $9 a month. [y/N]"},
 			{config: onCloud, args: "--memory 3GiB --env prod", err: "not confirmed", prompt: "This adds $9 a month. [y/N]"},
 			{config: onCloud, args: "--memory default --env prod", set: []any{change{"p1", "chat", 2, 1}}, out: "chat gets 1 GiB of memory"},
+			{config: onCloud, args: "--memory defaultB --env prod", err: "from 1 to 4 whole GiB"},
 			{config: onCloud, args: "--memory 1536MiB --env prod", err: "from 1 to 4 whole GiB"},
 			{config: elsewhere, args: "--memory 3GiB --env prod", err: "--set apps.memory.chat=2Gi"},
 		} {
