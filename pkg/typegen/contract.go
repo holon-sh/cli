@@ -232,8 +232,10 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 			}
 		}
 	}
-	if err := contract.addSources(); err != nil {
-		return nil, err
+	for i, t := range contract.Tools {
+		f := t.function()
+		f.Now = isRead(f) && slices.ContainsFunc(contract.Events, func(e Event) bool { return e.Name == t.Name })
+		contract.Tools[i].Annotations = annotated(t.Annotations, f)
 	}
 	slices.SortFunc(contract.Tools, byName)
 	slices.SortFunc(contract.Resources, func(a, b Resource) int { return cmp.Compare(a.URI, b.URI) })

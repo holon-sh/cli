@@ -485,7 +485,7 @@ export const paid = createApps({ orders: { endpoint: "" } }).orders.attach({ rec
 // its own server.
 func generateReports(t *testing.T, app string, target string) {
 	t.Helper()
-	contract := must(functionsContract(t, `[]`))(t)
+	contract := contractOf(t, functionsPage, functionsEvents)
 	c := &preparedConsumer{Consumer: Consumer{Name: "shop"}, server: &preparedSource{}}
 	doc := must(NewDocument(&Metadata{Identity: Identity{"example.com/reports", "1.0.0"}, Schema: contract}))(t)
 	metadata := &Metadata{Identity: Identity{"example.com/shop", "1.0.0"}, Requires: map[string]string{"reports": doc.Digest}, Schema: contract}

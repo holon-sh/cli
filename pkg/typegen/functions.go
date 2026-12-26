@@ -14,15 +14,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-
-	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 const (
 	functionKey = "sh.holon/fn"
 	effectRead  = "read"
-	// cursorArgument is the argument of an event source that says where to resume.
-	cursorArgument = "since"
 )
 
 // A function is what an app declares of a function that callers other than a plain call rely on: Task if it can be started
@@ -80,92 +76,13 @@ func isTask(f function) bool   { return f.Task }
 func isRead(f function) bool   { return f.Effect == effectRead }
 func isSource(f function) bool { return f.Now }
 
-// pointed follows the references of a schema to the definitions of its own document.
-func pointed(document, schema any) map[string]any {
-	for range 100 {
-		at, _ := schema.(map[string]any)
-		ref, _ := at["$ref"].(string)
-		pointer, local := strings.CutPrefix(ref, "#/")
-		if !local {
-			return at
-		}
-		schema = document
-		for _, name := range strings.Split(pointer, "/") {
-			within, _ := schema.(map[string]any)
-			schema = within[strings.NewReplacer("~1", "/", "~0", "~").Replace(name)]
-		}
-	}
-	return nil
-}
-
-func isList(schema map[string]any) bool {
-	types, _ := schema["type"].([]any)
-	return schema["type"] == "array" || slices.Contains(types, any("array"))
-}
-
-// event describes the event of a source as a server's events/list does: a subscriber passes the function's arguments
-// without the cursor, and each occurrence is an item of the one list that the function returns.
-func (t Tool) event() (Event, error) {
-	input, err := jsonschema.UnmarshalJSON(bytes.NewReader(t.Input))
-	if err != nil {
-		return Event{}, fmt.Errorf("tool %s: %w", t.Name, err)
-	}
-	if arguments, ok := input.(map[string]any); ok {
-		properties, _ := arguments["properties"].(map[string]any)
-		delete(properties, cursorArgument)
-		required, _ := arguments["required"].([]any)
-		if required = slices.DeleteFunc(required, func(name any) bool { return name == cursorArgument }); len(required) == 0 {
-			delete(arguments, "required")
-		} else {
-			arguments["required"] = required
-		}
-	}
-	output, _ := jsonschema.UnmarshalJSON(bytes.NewReader(t.Output))
-	var lists []map[string]any
-	properties, _ := pointed(output, output)["properties"].(map[string]any)
-	for _, property := range properties {
-		if list := pointed(output, property); isList(list) {
-			lists = append(lists, list)
-		}
-	}
-	if len(lists) != 1 {
-		return Event{}, fmt.Errorf("tool %s is an event source, so its output must hold exactly one list, not %d", t.Name, len(lists))
-	}
-	item, _ := lists[0]["items"].(map[string]any)
-	payload := map[string]any{}
-	for _, definitions := range []string{"$defs", "definitions"} {
-		if defined, ok := output.(map[string]any)[definitions]; ok {
-			payload[definitions] = defined
-		}
-	}
-	maps.Copy(payload, item)
-	return Event{Name: t.Name, Input: json.RawMessage(encoded(input)), Payload: json.RawMessage(encoded(payload))}, nil
-}
-
-// addSources adds the event of each source, in place of one that the server lists by the same name. An app that runs by
-// itself lists none, because Holon's endpoint serves them.
-func (c *Contract) addSources() error {
-	sources := c.functions(isSource)
-	c.Events = slices.DeleteFunc(c.Events, func(e Event) bool { return sources[e.Name] })
-	for _, t := range c.Tools {
-		if sources[t.Name] {
-			event, err := t.event()
-			if err != nil {
-				return err
-			}
-			c.Events = append(c.Events, event)
-		}
-	}
-	return nil
-}
-
 var (
 	pythonMethods   = regexp.MustCompile(`(?m)^_METHODS: .* = (\{.*\})$`)
 	pythonMethod    = regexp.MustCompile(`(?m)^(    async def (\w+)\(self)(, /.*)$`)
 	pythonArguments = regexp.MustCompile(`Unpack\[(\w+)\]`)
 	pythonImports   = regexp.MustCompile(`(?m)^from `)
 	// flong writes _typing.NotRequired[_builtins.str] for an app with a function named like a type, such as list.
-	pythonCursor = regexp.MustCompile(`(?m)((?:^    |")` + cursorArgument + `"?: (_typing\.|)NotRequired\[)((?:_builtins\.)?str)\]`)
+	pythonCursor = regexp.MustCompile(`(?m)((?:^    |")since"?: (_typing\.|)NotRequired\[)((?:_builtins\.)?str)\]`)
 )
 
 // pythonNames returns the method that flong wrote for each tool of a package. A tool whose name is taken has none.

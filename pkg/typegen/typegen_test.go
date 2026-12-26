@@ -277,31 +277,31 @@ const functionsPage = `{"tools":[
 		"outputSchema":{"$ref":"#/$defs/Page","$defs":{
 			"Page":{"type":"object","properties":{"orders":{"type":["null","array"],"items":{"$ref":"#/$defs/Order"}},"more":{"type":"boolean"}},"required":["orders"]},
 			"Order":{"type":"object","properties":{"id":{"type":"string"},"sku":{"type":"string"}},"required":["id","sku"]}}},
-		"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"effect":"read","output":"object","confirm":false,"now":true}}},
+		"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"effect":"read","output":"object","confirm":false}}},
 	{"name":"orders","inputSchema":{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]},"outputSchema":{"type":"object","properties":{"result":{"type":"array","items":{"type":"string"}}},"required":["result"]},
 		"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"effect":"read","output":"value","confirm":false}}},
 	{"name":"pack","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},"annotations":{"readOnlyHint":false,"destructiveHint":false},"_meta":{"sh.holon/fn":{"effect":"write","output":"void","confirm":false}}},
 	{"name":"summary","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"effect":"read","output":"text","confirm":false,"task":true}}}
 ]}`
 
-func functionsContract(t *testing.T, events string) (*Contract, error) {
+// functionsEvents lists what the SDKs list for the one function above that is an event source, and an event of another kind.
+const functionsEvents = `{"events":[
+	{"name":"order_placed","delivery":["poll"],"inputSchema":{"type":"object","properties":{"store":{"type":"string","maxLength":64}},"required":["store"]},
+		"payloadSchema":{"$ref":"#/$defs/Order","$defs":{"Order":{"type":"object","properties":{"id":{"type":"string"},"sku":{"type":"string"}},"required":["id","sku"]}}}},
+	{"name":"pack","delivery":["push"],"inputSchema":{"type":"object"},"payloadSchema":{}}
+]}`
+
+func contractOf(t *testing.T, tools, events string) *Contract {
 	t.Helper()
 	caps := &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}
 	caps.AddExtension(eventsExtension, nil)
-	return listCatalog(caps, func(method string) ([]json.RawMessage, error) {
-		if method == "events/list" {
-			return []json.RawMessage{json.RawMessage(`{"events":` + events + `}`)}, nil
-		}
-		return []json.RawMessage{json.RawMessage(functionsPage)}, nil
-	})
+	return must(listCatalog(caps, func(method string) ([]json.RawMessage, error) {
+		return []json.RawMessage{json.RawMessage(map[string]string{"tools/list": tools, "events/list": events}[method])}, nil
+	}))(t)
 }
 
 func TestContractsKeepWhatFunctionsDeclare(t *testing.T) {
-	const listed = `{"name":"order_placed","inputSchema":{"type":"object"},"payloadSchema":{}}`
-	contract := must(functionsContract(t, `[`+listed+`,{"name":"audit","inputSchema":{"type":"object"},"payloadSchema":{}}]`))(t)
-	if alone := must(functionsContract(t, `[{"name":"audit","inputSchema":{"type":"object"},"payloadSchema":{}}]`))(t); encoded(alone) != encoded(contract) {
-		t.Errorf("an app's contract depends on whether Holon lists its events:\n%s\n%s", encoded(alone), encoded(contract))
-	}
+	contract := contractOf(t, functionsPage, functionsEvents)
 	got := map[string]string{}
 	for _, tool := range must(NewDocument(&Metadata{Identity: Identity{"a", "1"}, Schema: contract}))(t).Schema.Tools {
 		got[tool.Name] = string(tool.Annotations)
@@ -316,26 +316,10 @@ func TestContractsKeepWhatFunctionsDeclare(t *testing.T) {
 	}; !maps.Equal(got, want) {
 		t.Errorf("annotations = %v, want %v", got, want)
 	}
-	if len(contract.Events) != 2 || contract.Events[1].Name != "order_placed" {
-		t.Fatalf("events = %+v, want audit and order_placed", contract.Events)
-	}
-	placed := contract.Events[1]
-	if want := `{"properties":{"store":{"maxLength":64,"type":"string"}},"required":["store"],"type":"object"}`; string(placed.Input) != want {
-		t.Errorf("arguments = %s, want %s", placed.Input, want)
-	}
-	if !strings.HasPrefix(string(placed.Payload), `{"$defs":{"Order":`) || !strings.HasSuffix(string(placed.Payload), `"$ref":"#/$defs/Order"}`) {
-		t.Errorf("data = %s, want an Order", placed.Payload)
-	}
-	for _, output := range []string{``, `,"outputSchema":{"type":"object","properties":{"a":{"type":"string"}}}`, `,"outputSchema":{"type":"object","properties":{"a":{"type":"array"},"b":{"type":"array"}}}`} {
-		page := json.RawMessage(`{"tools":[{"name":"get","inputSchema":{"type":"object"}` + output + `,"_meta":{"sh.holon/fn":{"effect":"read","now":true}}}]}`)
-		if _, err := listCatalog(&mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}, func(string) ([]json.RawMessage, error) { return []json.RawMessage{page}, nil }); err == nil {
-			t.Errorf("accepted an event source without one list: %s", page)
-		}
-	}
 }
 
 func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
-	doc := must(NewDocument(&Metadata{Identity: Identity{"example.com/reports", "1"}, Schema: must(functionsContract(t, `[]`))(t)}))(t)
+	doc := must(NewDocument(&Metadata{Identity: Identity{"example.com/reports", "1"}, Schema: contractOf(t, functionsPage, functionsEvents)}))(t)
 	metadata := &Metadata{Identity: Identity{"example.com/shop", "1"}, Requires: map[string]string{"re-ports": doc.Digest}, Schema: doc.Schema}
 	for target, want := range map[string]map[string][]string{
 		TargetTS: {
@@ -405,9 +389,11 @@ func TestEventSourcesKeepTheirNamesApart(t *testing.T) {
 				"class _ListInput(_typing.TypedDict):\n    since: _typing.NotRequired[_typing.Union[_builtins.str, None]]\n",
 		}},
 	} {
-		page := json.RawMessage(`{"tools":[{"name":"` + tc.source + `","inputSchema":{"type":"object","properties":{"since":{"type":"string"}}},"_meta":{"sh.holon/fn":{"effect":"read","now":true}},
-			"outputSchema":{"type":"object","properties":{"orders":{"type":"array","items":{"$ref":"#/$defs/` + tc.row + `"}}},"$defs":{"` + tc.row + `":{"type":"object","properties":{"id":{"type":"string"}}}}}}]}`)
-		contract := must(listCatalog(&mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}, func(string) ([]json.RawMessage, error) { return []json.RawMessage{page}, nil }))(t)
+		row := `{"$ref":"#/$defs/` + tc.row + `"}`
+		defs := `"$defs":{"` + tc.row + `":{"type":"object","properties":{"id":{"type":"string"}}}}`
+		contract := contractOf(t, `{"tools":[{"name":"`+tc.source+`","inputSchema":{"type":"object","properties":{"since":{"type":"string"}}},"_meta":{"sh.holon/fn":{"effect":"read"}},
+			"outputSchema":{"type":"object","properties":{"orders":{"type":"array","items":`+row+`}},`+defs+`}}]}`,
+			`{"events":[{"name":"`+tc.source+`","inputSchema":{"type":"object"},"payloadSchema":{"$ref":"#/$defs/`+tc.row+`",`+defs+`}}]}`)
 		doc := must(NewDocument(&Metadata{Identity: Identity{"example.com/reports", "1"}, Schema: contract}))(t)
 		c := &preparedConsumer{Consumer: Consumer{Name: "shop"}, server: &preparedSource{}}
 		files := must(c.clients(tc.target, &Metadata{Identity: Identity{"example.com/shop", "1"}, Requires: map[string]string{"reports": doc.Digest}}, map[string]*Document{doc.Digest: doc}))(t)
