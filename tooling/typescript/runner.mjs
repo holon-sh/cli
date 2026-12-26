@@ -4,10 +4,8 @@ import { dirname, join, resolve } from "node:path";
 import { checkImports, createSandbox, MissingPackage } from "./sandbox.mjs";
 
 const anything = { "~standard": { version: 1, vendor: "holon", validate: value => ({ value }) } };
-if (!process.permission || process.permission.has("fs.write")) {
-  await new Promise(done => process.stderr.write("contract runner requires Node.js --permission without fs.write\n", done));
-  process.exit(2);
-}
+const exit = (stream, text, code) => new Promise(() => stream.write(text, () => process.exit(code)));
+if (!process.permission || process.permission.has("fs.write")) await exit(process.stderr, "contract runner requires Node.js --permission without fs.write\n", 2);
 Object.defineProperty(Error, "prepareStackTrace", { value: undefined, writable: false, configurable: false });
 delete globalThis.fetch;
 delete globalThis.WebSocket;
@@ -16,10 +14,7 @@ const args = process.argv.slice(2);
 const signatures = args[0] === "--signatures" ? readFileSync(0, "utf8") : undefined;
 const [rootArg, entry, extensions, clients, ...methods] = signatures ? args.slice(1) : args;
 const root = resolve(rootArg);
-if (extensions === "--imports") {
-  await new Promise(done => process.stdout.write(JSON.stringify(checkImports(root, entry)), done));
-  process.exit(0);
-}
+if (extensions === "--imports") await exit(process.stdout, JSON.stringify(checkImports(root, entry)), 0);
 const sandbox = createSandbox(root, join(dirname(realpathSync(process.argv[1])), "vendor", "node_modules"), JSON.parse(clients), signatures);
 const cause = (error, fallback) => {
   const captured = sandbox.handlerError(), text = captured !== undefined && sandbox.diagnostic(captured);
@@ -48,13 +43,11 @@ try {
         lists[method] = { error: cause(error, `Failed to list ${method}`).text };
       }
     }
-    const vendored = sandbox.vendored(), undeclared = sandbox.undeclared();
     result = {
       serverInfo: client.getServerVersion(),
       capabilities: client.getServerCapabilities() ?? {},
       lists,
-      ...(vendored.length && { vendored }),
-      ...(undeclared.length && { undeclared }),
+      ...sandbox.packages(),
     };
   } finally {
     await client.close();
@@ -64,5 +57,5 @@ try {
   const { error: reported, text } = cause(error, "Contract extraction failed");
   result = { diagnostic: `${entry}: ${text}`, ...(reported instanceof MissingPackage && { missing: reported.cause }) };
 }
-if (result.diagnostic) process.stderr.write(`${result.diagnostic}\n${result.missing ? `${result.missing}\n` : ""}`, () => process.exit(result.missing ? 3 : 2));
-else process.stdout.write(JSON.stringify(result), () => process.exit(0));
+if (result.diagnostic) await exit(process.stderr, `${result.diagnostic}\n${result.missing ? `${result.missing}\n` : ""}`, result.missing ? 3 : 2);
+await exit(process.stdout, JSON.stringify(result), 0);

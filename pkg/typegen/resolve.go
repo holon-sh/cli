@@ -118,15 +118,14 @@ var (
 )
 
 func RunnerCommand(language, dir string, readRoots ...string) []string {
-	command := runnerCommand(language, dir, "--permission", readRoots...)
-	if language == "typescript" {
-		command = slices.Insert(command, 0, filepath.Join(dir, "extract.mjs"))
-	}
-	return command
+	return runnerCommand(language, dir, "--permission", language == "typescript", readRoots...)
 }
 
-func runnerCommand(language, dir, permFlag string, readRoots ...string) []string {
+func runnerCommand(language, dir, permFlag string, signed bool, readRoots ...string) []string {
 	var args []string
+	if signed {
+		args = append(args, filepath.Join(dir, "extract.mjs"))
+	}
 	if language == "typescript" {
 		args = append(args, permFlag, "--disallow-code-generation-from-strings")
 		for _, root := range outermostRoots(append([]string{dir}, readRoots...)) {
@@ -565,10 +564,7 @@ func runLocal(ctx context.Context, toolingDir, language string, args []string, s
 			readRoots = sandboxReadRoots(runArgs[0])
 			runEnv = []string{"TZ=UTC"}
 		}
-		command := slices.Concat(runnerCommand(language, dir, with.permFlag, readRoots...), runArgs)
-		if signed {
-			command = slices.Insert(command, 0, filepath.Join(dir, "extract.mjs"))
-		}
+		command := append(runnerCommand(language, dir, with.permFlag, signed, readRoots...), runArgs...)
 		err := commandenv.RunStreaming(limited, "", with.program, command, runEnv, stdout, &stderr)
 		if errors.Is(limited.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 			return fmt.Errorf("%s: no catalog within %s", args[1], serverTimeout)
@@ -597,7 +593,7 @@ func runLocal(ctx context.Context, toolingDir, language string, args []string, s
 // Check type-checks the app's calls against its generated clients, which [Generate] keeps current.
 func Check(ctx context.Context, c Consumer, options Options) error {
 	o, dir := options.defaults(), c.Dir
-	if err := checkTypeScriptServerPackage(ctx, cmp.Or(c.Server.Dir, dir), o); err != nil {
+	if err := checkTypeScriptServerPackage(ctx, cmp.Or(c.Server.Dir, dir)); err != nil {
 		return err
 	}
 	var languages []string
@@ -612,29 +608,25 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 	hasConfig := findUp(dir, "tsconfig.json") != ""
 	slices.Sort(languages)
 	for _, language := range slices.Compact(languages) {
-		if language == "go" {
-			if err := commandenv.RunStreaming(ctx, dir, "go", []string{"vet", "./..."}, os.Environ(), o.Stdout, o.Stderr); err != nil {
-				return fmt.Errorf("%s does not type-check against its typed contracts: %w", filepath.Base(dir), err)
+		var program string
+		var extra []string
+		switch language {
+		case "go":
+			program = "go"
+		case "typescript":
+			if !hasConfig {
+				return fmt.Errorf("%s: no tsconfig.json here or in a parent directory; checking a project needs one", dir)
 			}
-			continue
-		}
-		if language == "typescript" && !hasConfig {
-			return fmt.Errorf("%s: no tsconfig.json here or in a parent directory; checking a project needs one", dir)
-		}
-		l, program := typeLanguages[language], ""
-		if language == "python" {
+			extra = HookFiles(dir, language)
+		case "python":
 			program = pythonEnvironment(dir)
 		}
 		if program == "" {
-			found, err := l.localProgram(ctx)
+			found, err := typeLanguages[language].localProgram(ctx)
 			if err != nil {
 				return err
 			}
 			program = found.program
-		}
-		var extra []string
-		if language == "typescript" {
-			extra = HookFiles(dir, language)
 		}
 		if err := commandenv.RunStreaming(ctx, dir, program, CheckArgs(CheckSpec{Language: language, Extra: extra, HasConfig: hasConfig, DevNull: os.DevNull}), append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1"), o.Stdout, o.Stderr); err != nil {
 			return fmt.Errorf("%s does not type-check against its typed contracts: %w", filepath.Base(dir), err)
@@ -764,10 +756,8 @@ func Findings(ctx context.Context, server Path, options Options) ([]Finding, err
 			return nil, err
 		}
 	}
-	if source.language() == "typescript" {
-		if err := served.CheckNodePackages(origin); err != nil {
-			return nil, err
-		}
+	if err := served.CheckNodePackages(origin); err != nil {
+		return nil, err
 	}
 	return findings, nil
 }
@@ -782,7 +772,7 @@ func (s *Served) CheckNodePackages(label string) error {
 	return nil
 }
 
-func checkTypeScriptServerPackage(ctx context.Context, serverDir string, o Options) error {
+func checkTypeScriptServerPackage(ctx context.Context, serverDir string) error {
 	origin, entry, err := serverEntry(serverDir)
 	if err != nil || entryTargets[filepath.Ext(entry)] != TargetTS {
 		return nil
@@ -1179,12 +1169,10 @@ func Prepare(ctx context.Context, consumers []Consumer, options Options) (*Prepa
 // registry and endpoint source fetched once, and the consumers whose requirements are being resolved.
 type preparer struct {
 	*Prepared
-	paths      map[string]*preparedSource
-	fetched    map[string]func() (*Document, error)
-	visiting   map[*preparedConsumer]bool
-	toolingDir func() (string, error)
-	options    Options
-	generate   bool
+	paths    map[string]*preparedSource
+	fetched  map[string]func() (*Document, error)
+	visiting map[*preparedConsumer]bool
+	generate bool
 }
 
 // prepare prepares every consumer that it can, and returns the errors of the others too. With generate it reads only
@@ -1194,11 +1182,10 @@ func prepare(ctx context.Context, consumers []Consumer, options Options, generat
 	p := &preparer{
 		Prepared: &Prepared{consumers: make([]*preparedConsumer, 0, len(consumers)), documents: map[string]*Document{}},
 		paths:    map[string]*preparedSource{}, fetched: map[string]func() (*Document, error){}, visiting: map[*preparedConsumer]bool{},
-		options: o, generate: generate,
+		generate: generate,
 	}
 	toolingDir, remove := unpackedTooling()
 	defer remove()
-	p.toolingDir = toolingDir
 	ctx, cancel := context.WithCancel(ctx)
 	var group sync.WaitGroup
 	defer group.Wait()
@@ -1206,7 +1193,7 @@ func prepare(ctx context.Context, consumers []Consumer, options Options, generat
 	for _, c := range consumers {
 		var failed error
 		if generate {
-			failed = installRuntimes(ctx, c, options)
+			failed = installRuntimes(ctx, c, o)
 		}
 		for _, source := range append([]Source{{Server: c.Server}}, c.Sources...) {
 			switch server := source.Server.(type) {

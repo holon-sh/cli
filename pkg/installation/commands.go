@@ -130,6 +130,7 @@ func newCommands(config commandConfig) []*cobra.Command {
 			Example: scopedExample("Set the config REGION of the app chat for development", "holon config set chat REGION us-east1"),
 		}, func(_ *cobra.Command, args []string) (string, error) { return args[2], nil }),
 		newAppCommand(&config),
+		newMemoryCommand(&config),
 		newAccessCommand(&config),
 		newEgressCommand(&config),
 		commandGroup("registries", "Choose the MCP registries that list production apps",
