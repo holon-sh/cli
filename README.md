@@ -137,7 +137,7 @@ const run = await apps.reports.exportOrders.start({ store: "sf" });
 const report = await run.result();
 await apps.reports.exportOrders.task(run.id).cancel();
 
-await apps.shop.orders.watch({ store: "sf" }, ({ orders }) => console.log(orders));
+for await (const { orders } of apps.shop.orders.watch({ store: "sf" })) console.log(orders);
 
 for await (const { data } of await apps.shop.events.subscribe("orderPlaced", { store: "sf" })) console.log(data.sku);
 

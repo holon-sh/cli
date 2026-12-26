@@ -380,17 +380,9 @@ func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.Se
 		if err := manager.authorizeOperation(ctx, session); err != nil {
 			return session, err
 		}
-		ready, err := SessionReady(session)
-		if lines := compute.lines(""); err != nil && len(lines) > 0 {
-			// Whoever shows only the error, as a preview's comment does, shows the notices with it.
-			err = fmt.Errorf("%w\n%s", err, strings.Join(lines, "\n"))
-		}
-		if err != nil {
-			return session, err
-		}
 		output.notices(compute)
-		if ready {
-			return session, nil
+		if ready, err := SessionReady(session); ready || err != nil {
+			return session, err
 		}
 		next, err := manager.awaitSession(ctx, accepted.Name, session.Revision)
 		if err != nil {

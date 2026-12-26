@@ -22,6 +22,7 @@ import (
 	"github.com/holon-sh/cli/pkg/scaffold"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/protocol/hookartifact"
 	"github.com/spf13/cobra"
 	"go.yaml.in/yaml/v4"
 	"golang.org/x/term"
@@ -54,7 +55,8 @@ const generateExamples = `  # Generate for the current project
 
 func ProjectFile(dir string) string {
 	for _, name := range []string{"holon.yaml", "holon.yml"} {
-		if p := filepath.Join(dir, name); func() bool { _, err := os.Lstat(p); return !errors.Is(err, os.ErrNotExist) }() {
+		p := filepath.Join(dir, name)
+		if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
 			return p
 		}
 	}
@@ -175,8 +177,6 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		switch {
 		case c == nil && d != nil && d.Binding:
 			return nil, "", fmt.Errorf("%s: %w", app.Name, typegen.ValidateBinding(nil))
-		case c != nil && app.Name == "":
-			return nil, "", errors.New("consumer name is required")
 		case c != nil:
 			consumers = append(consumers, *c)
 		}
@@ -379,6 +379,9 @@ func appConsumer(name, dir string, paths map[string]typegen.Path, resolve, allow
 }
 
 func checkTypes(cmd *cobra.Command, c typegen.Consumer) error {
+	if _, err := hookartifact.Discover(os.DirFS(c.Dir)); err != nil {
+		return fmt.Errorf("%s: %w", c.Name, err)
+	}
 	if len(c.Targets) == 0 {
 		return nil
 	}
@@ -631,30 +634,29 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 		}
 		fmt.Fprintf(stderr, "%s: listed in %s\n", app, scaffold.Relative(manifestPath))
 	}
-	err = func() error {
-		var commands [][]string
-		switch language {
-		case typegen.TargetGo:
-			commands = append(commands, []string{"go", "get", typegen.GoRuntimeModule + "@latest"}, []string{"go", "mod", "tidy"})
-		case typegen.TargetPy:
-			dependencies, dev := project.PythonRequirements()
-			commands = append(commands, append([]string{"uv", "add", "--frozen"}, dependencies...),
-				append([]string{"uv", "add", "--frozen", "--dev"}, dev...), []string{"uv", "lock"})
+	var commands [][]string
+	switch language {
+	case typegen.TargetGo:
+		commands = [][]string{{"go", "get", typegen.GoRuntimeModule + "@latest"}, {"go", "mod", "tidy"}}
+	case typegen.TargetPy:
+		dependencies, dev := project.PythonRequirements()
+		commands = [][]string{
+			append([]string{"uv", "add", "--frozen"}, dependencies...),
+			append([]string{"uv", "add", "--frozen", "--dev"}, dev...),
+			{"uv", "lock"},
 		}
-		if err := commandenv.RunEach(cmd.Context(), dir, app, commands, nil, stderr); err != nil {
-			return err
-		}
-		options := typegen.Options{Stdout: io.Discard, Stderr: stderr}
-		err := typegen.Install(cmd.Context(), dir, options)
-		var c typegen.Consumer
-		if err == nil {
-			c, err = consumer(app, dir, nil, nil, true, false)
-		}
-		if err != nil {
-			return err
-		}
-		return typegen.Generate(cmd.Context(), []typegen.Consumer{c}, options)
-	}()
+	}
+	options := typegen.Options{Stdout: io.Discard, Stderr: stderr}
+	var c typegen.Consumer
+	if err = commandenv.RunEach(cmd.Context(), dir, app, commands, nil, stderr); err == nil {
+		err = typegen.Install(cmd.Context(), dir, options)
+	}
+	if err == nil {
+		c, err = consumer(app, dir, nil, nil, true, false)
+	}
+	if err == nil {
+		err = typegen.Generate(cmd.Context(), []typegen.Consumer{c}, options)
+	}
 	if err != nil {
 		return fmt.Errorf("%w\nthe app is written; run holon types generate in %s once that is fixed", err, dirArg)
 	}

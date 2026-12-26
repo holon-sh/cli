@@ -2,6 +2,7 @@ package installation
 
 import (
 	"archive/tar"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -33,8 +34,9 @@ import (
 )
 
 const (
-	devDebounce = 50 * time.Millisecond
-	watching    = "Watching for changes."
+	dockerignoreFile = ".dockerignore"
+	devDebounce      = 50 * time.Millisecond
+	watching         = "Watching for changes."
 	// smallOverlay is how large an overlay over a base may be, packed, however small the base is. It takes 100 ms at
 	// 20 Mbit/s, which is not worth sending the whole source for a new base.
 	smallOverlay = 256 << 10
@@ -66,7 +68,8 @@ type devWatcher struct {
 	metadata    map[string]bool
 	contexts    map[string]string
 	discoverDir string
-	discovered  string
+	discovered  []manifestApp
+	discoverErr string
 	changes     chan devChange
 	output      *progressOutput
 	done        chan struct{}
@@ -99,7 +102,7 @@ func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), out
 		}
 	}
 	w := &devWatcher{
-		watcher: watcher, metadata: metadata, contexts: map[string]string{}, discovered: fmt.Sprint(manifest.discovered, nil),
+		watcher: watcher, metadata: metadata, contexts: map[string]string{}, discovered: manifest.discovered,
 		changes: make(chan devChange), output: output, done: make(chan struct{}),
 	}
 	if manifest.discovers {
@@ -160,9 +163,14 @@ func (w *devWatcher) discover() bool {
 		return false
 	}
 	_ = w.watchDiscovery()
-	before := w.discovered
-	w.discovered = fmt.Sprint(discoverManifestApps(w.discoverDir))
-	return w.discovered != before
+	apps, err := discoverManifestApps(w.discoverDir)
+	errText := ""
+	if err != nil {
+		errText = err.Error()
+	}
+	changed := !slices.EqualFunc(w.discovered, apps, func(a, b manifestApp) bool { return a.App == b.App }) || w.discoverErr != errText
+	w.discovered, w.discoverErr = apps, errText
+	return changed
 }
 
 func (w *devWatcher) watchTree(rules *typegen.SourceRules, dir string) error {
@@ -618,6 +626,7 @@ func (d *devLoop) clearSeeded() bool {
 
 func (d *devLoop) generate(ctx context.Context) error {
 	failed := map[string]bool{}
+restart:
 	for {
 		served, pending := map[string]*typegen.Served{}, map[string]bool{}
 		for _, app := range d.manifest.Apps {
@@ -652,7 +661,8 @@ func (d *devLoop) generate(ctx context.Context) error {
 				prepared, err := prepareContracts(ctx, []manifestApp{app}, d.session.Apps, d.buildOptions, d.session.Name, served, nil)
 				if err != nil {
 					if d.clearSeeded() {
-						return d.generate(ctx)
+						clear(failed)
+						continue restart
 					}
 					d.output.failed(app.Name, err.Error(), "")
 					failed[app.Name] = true
@@ -674,7 +684,8 @@ func (d *devLoop) generate(ctx context.Context) error {
 			prepared, err := prepareContracts(ctx, apps, d.session.Apps, d.buildOptions, d.session.Name, served, nil)
 			if err != nil {
 				if d.clearSeeded() {
-					return d.generate(ctx)
+					clear(failed)
+					continue
 				}
 				return err
 			}
@@ -758,14 +769,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 		return err
 	}
 	next := heldSource{page: reload.Page, mount: reload.Mount}
-	if next.files, err = digestFiles(files, slices.Concat(steps.Page, typegen.TypeOnly)); err != nil {
-		return err
-	}
-	pageOnly := []string{"**"}
-	for _, name := range steps.Page {
-		pageOnly = append(pageOnly, "!"+name)
-	}
-	if next.pageFiles, err = digestFiles(files, slices.Concat(pageOnly, typegen.TypeOnly)); err != nil {
+	if next.files, next.pageFiles, err = digestSource(files, steps.Page); err != nil {
 		return err
 	}
 	last := d.sent[app.Name]
@@ -814,20 +818,14 @@ func (d *devLoop) send(ctx context.Context, app string, files map[string]sourceF
 		return result, err
 	}
 	err = post()
-	// The registry may no longer hold the base that this run pushed. The files then go whole, as the base of the next save.
-	if reload.Base != "" && HTTPStatus(err) == http.StatusNotFound {
+	// The registry may no longer hold the base that this run pushed, or the pod may not take a base yet.
+	if reload.Base != "" && (HTTPStatus(err) == http.StatusNotFound || d.layers == nil && HTTPStatus(err) == http.StatusBadRequest) {
+		probing := HTTPStatus(err) == http.StatusBadRequest
 		delete(d.bases, app)
 		if err = d.pushSource(ctx, app, files, reload); err != nil {
 			return result, err
 		}
-		err = post()
-	}
-	if reload.Base != "" && d.layers == nil && HTTPStatus(err) == http.StatusBadRequest {
-		delete(d.bases, app)
-		if err = d.pushSource(ctx, app, files, reload); err != nil {
-			return result, err
-		}
-		if err = post(); err == nil {
+		if err = post(); err == nil && probing {
 			d.layers = new(false)
 		}
 	}
@@ -994,21 +992,25 @@ func readFiles(ctx context.Context, files map[string]sourceFile) error {
 	return nil
 }
 
-// digestFiles digests what files hold but for excluded.
-func digestFiles(files map[string]sourceFile, excluded []string) (string, error) {
-	matcher, err := patternmatcher.New(excluded)
-	if err != nil {
-		return "", err
+// digestSource digests files split between what only the page is made from and the rest, leaving type-only files out of both.
+func digestSource(files map[string]sourceFile, page []string) (app, pageFiles string, err error) {
+	pageMatcher, pErr := patternmatcher.New(page)
+	typeMatcher, tErr := patternmatcher.New(typegen.TypeOnly)
+	if err = cmp.Or(pErr, tErr); err != nil {
+		return "", "", err
 	}
-	digester := digest.SHA256.Digester()
+	digests := map[bool]digest.Digester{false: digest.SHA256.Digester(), true: digest.SHA256.Digester()}
 	for _, name := range slices.Sorted(maps.Keys(files)) {
-		if skip, err := matcher.MatchesOrParentMatches(name); err != nil {
-			return "", err
-		} else if !skip {
-			_, _ = fmt.Fprintf(digester.Hash(), "%q %v %q\n", name, files[name].mode, files[name].held)
+		skip, sErr := typeMatcher.MatchesOrParentMatches(name)
+		inPage, mErr := pageMatcher.MatchesOrParentMatches(name)
+		if err = cmp.Or(sErr, mErr); err != nil {
+			return "", "", err
+		}
+		if !skip {
+			_, _ = fmt.Fprintf(digests[inPage].Hash(), "%q %v %q\n", name, files[name].mode, files[name].held)
 		}
 	}
-	return digester.Digest().String(), nil
+	return digests[false].Digest().String(), digests[true].Digest().String(), nil
 }
 
 func writeStableTar(ctx context.Context, w io.Writer, files map[string]sourceFile) error {

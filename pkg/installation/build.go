@@ -42,10 +42,7 @@ import (
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
-const (
-	dockerignoreFile    = ".dockerignore"
-	buildSessionSeconds = 60 * 60
-)
+const buildSessionSeconds = 60 * 60
 
 //go:embed bridge-payloads/*
 var bridgePayloads embed.FS

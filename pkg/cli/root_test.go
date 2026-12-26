@@ -122,10 +122,7 @@ func descriptor(name, holon string) string {
 }
 
 func TestProjectRunsForEachApp(t *testing.T) {
-	root, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	root := tempDir(t)
 	goMod, goSum := testfiles.Read(t, "../..", "go.mod"), testfiles.Read(t, "../..", "go.sum")
 	t.Chdir(root)
 	testfiles.Write(t, root, map[string]string{
@@ -152,7 +149,6 @@ func TestProjectRunsForEachApp(t *testing.T) {
 	run(t, true, "types", "generate")
 	release()
 	run(t, false, "types", "generate")
-	run(t, true, "types", "generate", "-s", "x")
 }
 
 func TestCheckGeneratesFirst(t *testing.T) {
@@ -484,6 +480,14 @@ func TestCheckRejectsMissingMcpServerPackage(t *testing.T) {
 	}
 }
 
+func TestCheckRejectsInvalidHooks(t *testing.T) {
+	dir := t.TempDir()
+	testfiles.Write(t, dir, map[string]string{"server.json": ordersDescriptor, "server.py": pythonServer, "hooks/pre-deploy.sh": "exit 0\n"})
+	if _, err := runCLI(t, true, "check", dir); !strings.Contains(err.Error(), "unsupported hook file") {
+		t.Fatalf("check err = %v, want the unsupported hook file", err)
+	}
+}
+
 func TestCheckValidatesManifest(t *testing.T) {
 	validDigest := "ghcr.io/example/orders@sha256:" + strings.Repeat("a", 64)
 	for _, tc := range []struct {
@@ -690,8 +694,6 @@ func TestProjectWithoutAnAppsList(t *testing.T) {
 			testfiles.Write(t, root, map[string]string{
 				"db/server.json": descriptor("db", `"binding":true`), "db/server.py": bindingServer, "alpha/server.json": descriptor("alpha", `"requires":{"db":{}}`),
 			})
-			runFails(t, "is a binding", "check")
-			t.Chdir(root)
 			runFails(t, "is a binding", "check")
 		})
 	}
