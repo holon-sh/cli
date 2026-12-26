@@ -172,22 +172,6 @@ func writeSlot(dir, target string, files map[string][]byte) error {
 	return os.RemoveAll(backup)
 }
 
-func stageSlot(dir, target string, files map[string][]byte) (restore func(), err error) {
-	written, err := validateSlot(dir, target)
-	if err != nil {
-		return nil, err
-	}
-	return func() {
-		if len(written) > 0 {
-			_ = writeSlot(dir, target, written)
-			return
-		}
-		directory := slotDirectory(dir, target)
-		_ = os.RemoveAll(directory)
-		_ = os.Remove(filepath.Dir(directory))
-	}, writeSlot(dir, target, files)
-}
-
 type slotFiles struct {
 	target string
 	files  map[string][]byte

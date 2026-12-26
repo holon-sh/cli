@@ -123,10 +123,13 @@ func descriptor(name, holon string) string {
 
 func TestProjectRunsForEachApp(t *testing.T) {
 	root := tempDir(t)
+	goMod, goSum := testfiles.Read(t, "../..", "go.mod"), testfiles.Read(t, "../..", "go.sum")
 	t.Chdir(root)
 	testfiles.Write(t, root, map[string]string{
 		"holon.yaml":         "apps:\n- {name: pricing, path: pricing}\n- {name: orders, path: orders}\n- {name: site, path: site}\n",
-		"pricing/go.mod":     "module example.com/pricing\nrequire github.com/holon-sh/sdk-go v0.0.1\n",
+		"pricing/go.mod":     strings.Replace(goMod, "module github.com/holon-sh/cli\n", "module example.com/pricing\n", 1),
+		"pricing/go.sum":     goSum,
+		"pricing/pricing.go": "package pricing\n",
 		"orders/server.py":   pythonServer,
 		"orders/server.json": ordersDescriptor,
 		"site/index.html":    "<p>no runtime and no MCP server</p>",
@@ -137,7 +140,7 @@ func TestProjectRunsForEachApp(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
-	if output := run(t, false, "types", "check"); output != "pricing: run go vet ./... to type-check the Go code.\n" {
+	if output := run(t, false, "types", "check"); output != "pricing: typed contracts check passed.\n" {
 		t.Errorf("types check printed %q", output)
 	}
 	if output := run(t, false, "check"); !strings.Contains(output, "example.com/orders") || !strings.Contains(output, "provider") {
@@ -146,6 +149,29 @@ func TestProjectRunsForEachApp(t *testing.T) {
 	run(t, true, "types", "generate")
 	release()
 	run(t, false, "types", "generate")
+}
+
+func TestCheckGeneratesFirst(t *testing.T) {
+	root := tempDir(t)
+	t.Chdir(root)
+	writeCaller(t, filepath.Join(root, "shop"), "shop", `"requires":{"orders":{}}`)
+	testfiles.Write(t, root, map[string]string{
+		"holon.yaml":         "apps:\n- {name: orders, path: orders}\n- {name: shop, path: shop}\n",
+		"orders/server.json": ordersDescriptor, "orders/server.py": pythonServer,
+		"shop/package.json": `{"type":"module","dependencies":{"holon-sh":"^0.0.1"},"imports":{"#holon-sh":"./generated/holon-sh/index.mjs"}}`,
+		"shop/main.ts":      "import { apps } from \"#holon-sh\";\nexport const order = apps.orders.read({ id: \"1\" });\n",
+	})
+	run(t, false, "types", "check")
+	// Beside a holon dev of orders alone, a check still generates shop's clients.
+	release, err := typegen.AcquireLocks([]typegen.Consumer{{Dir: filepath.Join(root, "orders")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	testfiles.Write(t, root, map[string]string{"orders/server.py": strings.Replace(pythonServer, "def read(", "def find(", 1)})
+	if output, _ := runCLI(t, true, "types", "check"); !strings.Contains(output, "Property 'read' does not exist") {
+		t.Fatalf("check after the function was renamed printed %s", output)
+	}
 }
 
 func TestSourceFlagWithProjectFile(t *testing.T) {
@@ -158,6 +184,7 @@ func TestSourceFlagWithProjectFile(t *testing.T) {
 		"shop/server.py":     pythonServer,
 		"shop/server.json":   `{"name":"example.com/shop","version":"1.0.0","description":"Shop"}`,
 		"shop/.gitignore":    "node_modules\n",
+		"shop/tsconfig.json": tsconfig,
 	})
 	shop := filepath.Join(root, "shop")
 	link(t, nodeModules, filepath.Join(shop, "node_modules"))
@@ -169,7 +196,10 @@ func TestSourceFlagWithProjectFile(t *testing.T) {
 	testfiles.Write(t, shop, map[string]string{
 		"holon.yaml": "apps:\n- {name: shop, path: \".\"}\n- {name: orders, path: ../orders}\n",
 	})
-	run(t, false, "types", "generate", "-s", "../orders")
+	run(t, false, "types", "check", "-s", "../orders")
+	if !clientFor(shop, "orders") {
+		t.Fatal("check removed the client for orders")
+	}
 
 	testfiles.Write(t, root, map[string]string{"holon.yaml": "apps:\n- {name: shop, path: shop}\n"})
 	runFails(t, "-s names one app's dependencies", "types", "generate", "-s", "../orders", root)

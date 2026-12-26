@@ -200,8 +200,8 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 				Tools []struct {
 					Tool
 					Meta struct {
-						Function struct {
-							function
+						Function *struct {
+							Task   bool
 							Output string
 						} `json:"sh.holon/fn"`
 					} `json:"_meta"`
@@ -216,12 +216,15 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 				return nil, fmt.Errorf("%s: %w", method, err)
 			}
 			for _, t := range page.Tools {
-				if t.Returns = t.Meta.Function.Output; t.Returns == "object" {
-					t.Returns = ""
-				}
-				f := t.Meta.Function.function
-				if f.Effect != effectRead {
-					f.Effect = ""
+				var f function
+				t.Returns = ""
+				if declared := t.Meta.Function; declared != nil {
+					if f.Task = declared.Task; declared.Output != "object" {
+						t.Returns = declared.Output
+					}
+					if t.readOnly() {
+						f.Effect = effectRead
+					}
 				}
 				t.Annotations = annotated(t.Annotations, f)
 				contract.Tools = append(contract.Tools, t.Tool)
@@ -232,8 +235,10 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 			}
 		}
 	}
-	if err := contract.addSources(); err != nil {
-		return nil, err
+	for i, t := range contract.Tools {
+		f := t.function()
+		f.Now = isRead(f) && slices.ContainsFunc(contract.Events, func(e Event) bool { return e.Name == t.Name })
+		contract.Tools[i].Annotations = annotated(t.Annotations, f)
 	}
 	slices.SortFunc(contract.Tools, byName)
 	slices.SortFunc(contract.Resources, func(a, b Resource) int { return cmp.Compare(a.URI, b.URI) })
