@@ -507,7 +507,7 @@ if (!view) console.log((await (await app.export_orders.start({ store: "sf" })).r
 	accepts(t, app)
 	rejectsEachLine(t, app, "wrong.ts", "import { apps } from \"#holon-sh\";\n",
 		`apps.reports.pack.start({ id: "1" });`, `apps.reports.orders.task("1");`, `apps.reports.export_orders.start({ shop: "sf" });`,
-		`apps.reports.pack.watch({ id: "1" });`, `apps.reports.export_orders.watch({ store: "sf" });`, `apps.reports.look.watch();`,
+		`apps.reports.pack.watch({ id: "1" });`, `apps.reports.export_orders.watch({ store: "sf" });`, `apps.reports.look.watch();`, `apps.reports.summary.watch();`,
 		`(await apps.reports.export_orders.task("1").status()).value.url;`, `(await (await apps.reports.export_orders.start({ store: "sf" })).result()).total;`,
 		`apps.reports.events.subscribe("orders", { store: "sf" });`, `apps.reports.events.subscribe("order_placed", { store: "sf", since: "1" });`,
 		`apps.shop.export_orders.start({ store: "sf" });`,
@@ -543,7 +543,7 @@ async def main(saved: str | None) -> None:
 	rejectsEachLine(t, app, "wrong.py", "from holon.apps import apps\nfrom holon.client import start, subscribe, task, watch\nasync def wrong() -> None:\n",
 		`    apps.reports.export_orders(store="sf")`, `    apps.reports.orders(store="sf")`,
 		`    await start(apps.reports.pack, id="1")`, `    task(apps.reports.orders, "1")`, `    await start(apps.reports.export_orders, shop="sf")`,
-		`    watch(apps.reports.pack, id="1")`, `    watch(apps.reports.export_orders, store="sf")`, `    watch(apps.reports.look)`,
+		`    watch(apps.reports.pack, id="1")`, `    watch(apps.reports.export_orders, store="sf")`, `    watch(apps.reports.look)`, `    watch(apps.reports.summary)`,
 		`    (await (await start(apps.reports.export_orders, store="sf")).result())["total"]`,
 		`    await subscribe(apps.reports.orders, store="sf")`, `    await start(apps.shop.export_orders, store="sf")`,
 	)

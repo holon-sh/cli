@@ -105,7 +105,7 @@ await apps.huggingface.hub_search({ query: "llama" });
 
 ### Tasks, events and watches
 
-An app's function has more than a plain call when its declaration says so. A function declared with `task` can be started and collected later, a read can be watched, and a read with `now` is an event to subscribe to. The generated types follow the declaration, so anything else is a type error.
+An app's function has more than a plain call when its declaration says so. A function declared with `task` can be started and collected later, any other read can be watched, and a read with `now` is an event to subscribe to. The generated types follow the declaration, so anything else is a type error.
 
 <details open>
 <summary><h4>Python</h4></summary>

@@ -250,7 +250,7 @@ func TestChanges(t *testing.T) {
 		{"another kind of output", expected, contract([]Tool{get(order, order), told}, order, order, order), 1},
 		{"a file no longer returned", returning("file"), returning("object"), 1},
 		{"a task no more", declared(`{"sh.holon/fn":{"task":true}}`), declared(`{}`), 1},
-		{"a task now", declared(`{}`), declared(`{"sh.holon/fn":{"task":true}}`), 0},
+		{"a task now", declared(`{}`), declared(`{"sh.holon/fn":{"task":true}}`), 1},
 		{"a read no more", declared(`{"readOnlyHint":true,"sh.holon/fn":{"effect":"read"}}`), declared(`{"readOnlyHint":false}`), 1},
 		{"a read-only tool made destructive", declared(`{"readOnlyHint":true}`), declared(`{"readOnlyHint":false,"destructiveHint":true}`), 1},
 		{"a read without its hint", declared(`{"readOnlyHint":true,"sh.holon/fn":{"effect":"read"}}`), declared(`{"sh.holon/fn":{"effect":"read"}}`), 0},
@@ -326,8 +326,8 @@ func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
 		target, file string
 		want         []string
 	}{
-		{TargetTS, "index.mjs", []string{`"re-ports": { tools: tools0, events: events0, annotations: {"export_orders":{"destructiveHint":false,"readOnlyHint":false},`, `tasks: {"export_orders":true,"summary":true}, reads: {"order_placed":true,"orders":true,"summary":true} },`}},
-		{TargetUI, "index.mjs", []string{`"shop": { tools: tools1, events: events1,`, `reads: {"order_placed":true,"orders":true,"summary":true} },`}},
+		{TargetTS, "index.mjs", []string{`"re-ports": { tools: tools0, events: events0, annotations: {"export_orders":{"destructiveHint":false,"readOnlyHint":false},`, `tasks: {"export_orders":true,"summary":true}, reads: {"order_placed":true,"orders":true} },`}},
+		{TargetUI, "index.mjs", []string{`"shop": { tools: tools1, events: events1,`, `reads: {"order_placed":true,"orders":true} },`}},
 		{TargetPy, "__init__.py", []string{`"export_orders": {"destructiveHint": False, "readOnlyHint": False, "sh.holon/fn": {"task": True}}`, "from . import re_ports as _re_ports\nfrom . import shop as _shop\n\n"}},
 	} {
 		c := &preparedConsumer{Consumer: Consumer{Name: "shop", Alias: "shop"}, server: &preparedSource{}}
