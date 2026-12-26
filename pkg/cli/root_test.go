@@ -234,8 +234,7 @@ func TestContractOfAPathSource(t *testing.T) {
 	}
 }
 
-func ordersServer(t *testing.T) *httptest.Server {
-	t.Helper()
+func TestListAndCall(t *testing.T) {
 	server := mcp.NewServer(&mcp.Implementation{Name: "example.com/orders", Version: "1.2.0"}, &mcp.ServerOptions{Instructions: "Look orders up by id."})
 	schema := json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"},"count":{"type":"integer"}},"required":["id"]}`)
 	server.AddTool(&mcp.Tool{Name: "read", Description: "Read an order.\nMore detail.", InputSchema: schema}, func(_ context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -257,11 +256,6 @@ func ordersServer(t *testing.T) *httptest.Server {
 		handler.ServeHTTP(w, r)
 	}))
 	t.Cleanup(live.Close)
-	return live
-}
-
-func TestListAndCall(t *testing.T) {
-	live := ordersServer(t)
 	got := run(t, false, "list", live.URL)
 	for _, want := range []string{"example.com/orders 1.2.0 (protocol ", "\nLook orders up by id.\n", "\nTools (1)\n  read(id, count?)\n      Read an order.\n\nPrompts (1)\n  summarize(id, tone?)\n"} {
 		if !strings.Contains(got, want) {
