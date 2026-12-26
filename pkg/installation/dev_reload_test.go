@@ -314,9 +314,6 @@ func (f *reloadFixture) await(step time.Duration, check func() bool) {
 		if check() {
 			return
 		}
-		if step == 0 {
-			break
-		}
 		time.Sleep(step)
 	}
 	f.t.Fatal("condition not met")
@@ -373,6 +370,8 @@ func unconfirmed(w http.ResponseWriter, _ *http.Request) {
 	w.WriteHeader(http.StatusServiceUnavailable)
 }
 
+func stalled(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }
+
 // answers has the next reloads answered in turn, in the pod's place.
 func (f *reloadFixture) answers(in ...http.HandlerFunc) {
 	if f.reload = nil; len(in) > 0 {
@@ -381,10 +380,8 @@ func (f *reloadFixture) answers(in ...http.HandlerFunc) {
 }
 
 func TestDevSaves(t *testing.T) {
-	stalled := func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }
 	for _, tc := range []struct {
 		name       string
-		files      map[string]string
 		rule, want *protocol.AppAccess
 		inherited  bool
 		puts       []http.HandlerFunc
@@ -401,7 +398,7 @@ func TestDevSaves(t *testing.T) {
 		{name: "a holon.yaml change sends an app the session only inherits with the sign-in default, not production's rule", rule: &protocol.AppAccess{Server: &protocol.AccessRule{}}, inherited: true, want: &protocol.AppAccess{Server: &protocol.AccessRule{OAuth: &protocol.OAuthRequirement{}}}, saves: []map[string]string{{manifestFileName: alphaManifest + "  mount: /notes\n"}}, lines: []string{"alpha ready"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			withReload(t, true, []map[string]string{tc.files}, func(t *testing.T, f *reloadFixture) {
+			withReload(t, true, nil, func(t *testing.T, f *reloadFixture) {
 				started := len(f.reloadRequests())
 				var updates int
 				f.update(func() {
@@ -441,10 +438,13 @@ var pagedApp = map[string]string{
 	"alpha/vite.config.ts": "import { holon } from \"holon-ui/vite\";\n",
 }
 
-// asks lists what each of reloads asks of a pod: to run the hook, and to build the page or serve it at a mount.
-func asks(reloads []sentSource) string {
+// asks lists what each of reloads (for app, or all apps when empty) asks of a pod: to run the hook, and to build the page or serve it at a mount.
+func asks(reloads []sentSource, app string) string {
 	var all []string
 	for _, r := range reloads {
+		if app != "" && r.App != app {
+			continue
+		}
 		var steps []string
 		if r.Hook {
 			steps = append(steps, "hook")
@@ -468,7 +468,6 @@ func TestDevHasThePodServeThePage(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		files     map[string]string
-		args      []string
 		mountless bool
 		asks      string
 		saves     []save
@@ -478,7 +477,6 @@ func TestDevHasThePodServeThePage(t *testing.T) {
 			name: "at the app's mount", files: map[string]string{manifest: alphaManifest + "  mount: /docs\n"}, asks: "[hook] [page/docs/]",
 			saves: []save{{file: manifest, content: alphaManifest + "  mount: /\n", asks: "[page/]"}},
 		},
-		{name: "but not in a session that outlives the command", args: []string{"--detach"}, asks: "[hook] [page]"},
 		{name: "but not if something else than holon-ui builds it", files: otherPage, asks: "[hook] [page]"},
 		{
 			name: "but not once a pod took a save only without a mount", mountless: true, asks: "[hook] [page/alpha/] [page/alpha/] [page]",
@@ -499,10 +497,10 @@ func TestDevHasThePodServeThePage(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newReloadFixture(t, true, map[string]string{manifest: alphaManifest}, pythonApp("alpha", "alpha", ""), pagedApp, tc.files)
 				f.mountless = tc.mountless
-				f.start(tc.args...)
+				f.start()
 				defer func() { _ = f.stop() }()
 				f.await(time.Second, func() bool { return strings.Contains(f.stdout.String(), "\nReady\n") })
-				if got := asks(f.reloadRequests()); got != tc.asks {
+				if got := asks(f.reloadRequests(), ""); got != tc.asks {
 					t.Fatalf("the start asked for %s, want %s", got, tc.asks)
 				}
 				for _, save := range tc.saves {
@@ -513,7 +511,7 @@ func TestDevHasThePodServeThePage(t *testing.T) {
 					f.update(func() { f.answers(save.failures...) })
 					f.save(map[string]string{save.file: save.content}, line)
 					after := f.reloadRequests()
-					if got := asks(after[len(before):]); got != save.asks {
+					if got := asks(after[len(before):], ""); got != save.asks {
 						t.Fatalf("%s as %q asked for %s, want %s; stderr=%q", save.file, save.content, got, save.asks, f.stderr.String())
 					}
 					f.lock(func() {
@@ -563,7 +561,7 @@ func TestDevLeavesTheAppAloneWhenOnlyItsPageChanges(t *testing.T) {
 					f.lock(func() { contracts = f.contracts })
 					sent, printed := len(f.reloadRequests()), len(f.stderr.String())
 					f.save(step.files, "alpha ready", step.removed...)
-					if got, output := asks(f.reloadRequests()[sent:]), f.stderr.String()[printed:]; got != step.asks || !strings.HasPrefix(output, step.prints) {
+					if got, output := asks(f.reloadRequests()[sent:], ""), f.stderr.String()[printed:]; got != step.asks || !strings.HasPrefix(output, step.prints) {
 						t.Fatalf("a save of %v asked for %s, want %s, and printed %q", step.files, got, step.asks, output)
 					}
 					f.lock(func() {
@@ -635,13 +633,14 @@ func onDisk(t *testing.T, dir string) map[string]string {
 	return tree
 }
 
+func noise(kilobytes int) string {
+	data := make([]byte, kilobytes<<10)
+	_, _ = rand.NewChaCha8([32]byte{1}).Read(data)
+	return string(data)
+}
+
 func TestDevSendsOnlyWhatChanged(t *testing.T) {
 	const tools = "tools.py"
-	noise := func(kilobytes int) string {
-		data := make([]byte, kilobytes<<10)
-		_, _ = rand.NewChaCha8([32]byte{1}).Read(data)
-		return string(data)
-	}
 	write := func(name, content string) func(*testing.T, string) {
 		return func(t *testing.T, dir string) { testfiles.Write(t, dir, map[string]string{name: content}) }
 	}
@@ -805,7 +804,7 @@ func TestDevFindsOutWhetherPodsTakeABase(t *testing.T) {
 			f.start("--detach")
 			f.await(time.Second, func() bool { return strings.Contains(f.stdout.String(), "\nReady\n") })
 			ok(t, f.stop())
-			if reloads := f.reloadRequests(); len(reloads) != 2 || reloads[0].Base != "" || reloads[1].Base != "" {
+			if reloads := f.reloadRequests(); asks(reloads, "") != "[hook] [page]" || reloads[0].Base != "" || reloads[1].Base != "" {
 				t.Fatalf("holon dev --detach sent %+v", reloads)
 			}
 			f.harness.registry.mu.Lock()
@@ -818,9 +817,7 @@ func TestDevFindsOutWhetherPodsTakeABase(t *testing.T) {
 }
 
 func TestDevSavesCostLittle(t *testing.T) {
-	image := make([]byte, 1<<20)
-	_, _ = rand.NewChaCha8([32]byte{1}).Read(image)
-	withReload(t, true, []map[string]string{pagedApp, {"alpha/docs/image.png": string(image)}}, func(t *testing.T, f *reloadFixture) {
+	withReload(t, true, []map[string]string{pagedApp, {"alpha/docs/image.png": noise(1024)}}, func(t *testing.T, f *reloadFixture) {
 		for _, content := range []string{"second", "third"} {
 			requests := f.requested(func() { f.save(map[string]string{"alpha/ui/index.html": content}, "alpha ready in 2.0 s") })
 			var made []string
@@ -848,7 +845,6 @@ func TestDevRepeatsWhatItHasToOfAPush(t *testing.T) {
 	refuse := func(status int) http.HandlerFunc {
 		return func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) }
 	}
-	stalled := func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }
 	elsewhere := func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Location", "https://elsewhere.example/v2/holon/upload/alpha/blobs/uploads/1")
 		w.WriteHeader(http.StatusAccepted)
@@ -1345,15 +1341,6 @@ func TestDevPreDeployHookAndBindings(t *testing.T) {
 		"gamma/package.json":        `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`,
 		"gamma/hooks/pre-deploy.ts": "export function run() {}\n",
 	}
-	type options struct{ page, hook bool }
-	asked := func(reloads []sentSource, app string) (out []options) {
-		for _, r := range reloads {
-			if r.App == app {
-				out = append(out, options{r.Page, r.Hook})
-			}
-		}
-		return out
-	}
 	withReload(t, true, []map[string]string{files, pythonApp("db", "db", `"binding":true`)}, func(t *testing.T, f *reloadFixture) {
 		f.mu.Lock()
 		alpha := f.served[slices.IndexFunc(f.served, func(a protocol.App) bool { return a.Name == "alpha" })]
@@ -1366,19 +1353,19 @@ func TestDevPreDeployHookAndBindings(t *testing.T) {
 		if !slices.ContainsFunc(startup, func(r sentSource) bool { return r.App == "db" }) {
 			t.Fatalf("binding provider db was not uploaded: reloads=%+v", startup)
 		}
-		if got := asked(startup, "alpha"); !slices.Equal(got, []options{{hook: true}, {page: true}}) {
-			t.Fatalf("alpha startup options = %+v", got)
+		if got := asks(startup, "alpha"); got != "[hook] [page]" {
+			t.Fatalf("alpha startup options = %s", got)
 		}
-		if got := asked(startup, "gamma"); !slices.Equal(got, []options{{hook: true}}) {
-			t.Fatalf("gamma startup options = %+v", got)
+		if got := asks(startup, "gamma"); got != "[hook]" {
+			t.Fatalf("gamma startup options = %s", got)
 		}
 		f.save(map[string]string{"alpha/tools.py": "second"}, "gamma ready")
 		after := f.reloadRequests()[len(startup):]
-		if got := asked(after, "alpha"); !slices.Equal(got, []options{{page: true, hook: true}, {page: true}}) {
-			t.Fatalf("alpha reload options = %+v", got)
+		if got := asks(after, "alpha"); got != "[hook page] [page]" {
+			t.Fatalf("alpha reload options = %s", got)
 		}
-		if got := asked(after, "gamma"); !slices.Equal(got, []options{{hook: true}}) {
-			t.Fatalf("gamma peer-reload options = %+v", got)
+		if got := asks(after, "gamma"); got != "[hook]" {
+			t.Fatalf("gamma peer-reload options = %s", got)
 		}
 		f.save(map[string]string{"db/tools.py": "second"}, "db ready")
 		if strings.Contains(f.stderr.String(), "MCP types") || strings.Contains(f.stderr.String(), "forbidden") {
