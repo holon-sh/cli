@@ -406,8 +406,10 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 						return err
 					}
 					now := time.Now()
-					return writeTable(cmd.OutOrStdout(), "SESSION\tEXPIRES\tAPP\tURL\tSOURCE\tACCESS\tEGRESS\tRESTRICTED", func(table io.Writer) {
+					var notices []string
+					err = writeTable(cmd.OutOrStdout(), "SESSION\tEXPIRES\tAPP\tURL\tSOURCE\tACCESS\tEGRESS\tRESTRICTED", func(table io.Writer) {
 						for _, s := range sessions {
+							notices = append(notices, s.Compute.lines("")...)
 							expires := "-"
 							if expiry, err := time.Parse(time.RFC3339, s.ExpiresAt); err == nil {
 								expires = strings.TrimSuffix(max(expiry.Sub(now), time.Minute).Round(time.Minute).String(), "0s")
@@ -422,10 +424,14 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 									url = s.Endpoints[i].URL
 								}
 								_, _ = fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", s.Name, expires, app.Name, url,
-									appSource(app), accessSummary(app.Access), egressSummary(app), deniedEgress(s, app.Name))
+									appSource(app), accessSummary(app.Access), egressSummary(app), deniedEgress(s.SessionResponse, app.Name))
 							}
 						}
 					})
+					if err == nil && len(notices) > 0 {
+						_, err = fmt.Fprintln(cmd.OutOrStdout(), "\n"+strings.Join(notices, "\n"))
+					}
+					return err
 				})
 			}),
 		withScope(&cobra.Command{Use: "get APP", Short: "Print an app's declaration as YAML", Args: cobra.ExactArgs(1),
@@ -436,8 +442,9 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 					for _, target := range targets {
 						raw, _ := json.Marshal(struct {
 							protocol.App
-							EgressRestricted string `json:"egressRestricted,omitempty"`
-						}{target.app, deniedEgress(target.session, args[0])})
+							EgressRestricted string   `json:"egressRestricted,omitempty"`
+							Notices          []string `json:"notices,omitempty"`
+						}{target.app, deniedEgress(target.session, args[0]), target.notices})
 						var doc any
 						_ = json.Unmarshal(raw, &doc)
 						data, err := yaml.Marshal(doc)
@@ -658,6 +665,7 @@ func runRegistries(cmd *cobra.Command, config *commandConfig, name string, updat
 type sessionTarget struct {
 	session protocol.SessionResponse
 	app     protocol.App
+	notices []string
 }
 
 func (t sessionTarget) label() string { return configurationScope(t.session.Name).label() }
@@ -666,12 +674,14 @@ func (t sessionTarget) replace(ctx context.Context, manager *Client, apps []prot
 	return replaceExecution(ctx, manager, t.session.Name, t.session, protocol.AppsRequest{Apps: protocol.WritableApps(apps)}, remove...)
 }
 
-func scopeSessions(ctx context.Context, manager *Client, scope configurationScope) ([]protocol.SessionResponse, error) {
+func scopeSessions(ctx context.Context, manager *Client, scope configurationScope) ([]sessionAnswer, error) {
 	if scope != "" {
-		s, err := manager.Session(ctx, string(scope))
-		return []protocol.SessionResponse{s}, err
+		s, err := manager.awaitSession(ctx, string(scope), "")
+		return []sessionAnswer{s}, err
 	}
-	var list protocol.Sessions
+	var list struct {
+		Items []sessionAnswer `json:"items"`
+	}
 	err := manager.Call(ctx, protocol.DevHost, protocol.ToolListSessions, struct{}{}, &list)
 	return list.Items, err
 }
@@ -688,7 +698,7 @@ func withSessionApps(cmd *cobra.Command, config *commandConfig, scope configurat
 		var targets []sessionTarget
 		for _, s := range sessions {
 			if i := slices.IndexFunc(s.Apps, func(a protocol.App) bool { return a.Name == name }); i >= 0 {
-				targets = append(targets, sessionTarget{s, s.Apps[i]})
+				targets = append(targets, sessionTarget{s.SessionResponse, s.Apps[i], s.Compute.lines(name)})
 			}
 		}
 		if len(targets) == 0 {
