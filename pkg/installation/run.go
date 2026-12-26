@@ -250,11 +250,12 @@ func ControlPlane(name string) protocol.Host {
 }
 
 func (m *Client) Session(ctx context.Context, name string) (protocol.SessionResponse, error) {
-	return m.awaitSession(ctx, name, "")
+	session, err := m.awaitSession(ctx, name, "")
+	return session.SessionResponse, err
 }
 
-func (m *Client) awaitSession(ctx context.Context, name, revision string) (protocol.SessionResponse, error) {
-	var session protocol.SessionResponse
+func (m *Client) awaitSession(ctx context.Context, name, revision string) (sessionAnswer, error) {
+	var session sessionAnswer
 	request := protocol.GetSessionRequest{SessionRequest: protocol.SessionRequest{Session: name}, Revision: revision}
 	err := m.Call(ctx, ControlPlane(name), protocol.ToolGetSession, request, &session)
 	return session, err
@@ -366,7 +367,7 @@ func sourceRevision(ctx context.Context, apps []manifestApp) (*protocol.Revision
 
 func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.SessionResponse, output *progressOutput) (protocol.SessionResponse, error) {
 	defer output.measure(accepted.Name, "rollout")()
-	session := accepted
+	session, compute := accepted, sessionCompute{}
 	for {
 		replaced := len(protocol.ChangedApps(session.Apps, accepted.Apps)) != 0
 		if accepted.Operation != nil {
@@ -379,14 +380,23 @@ func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.Se
 		if err := manager.authorizeOperation(ctx, session); err != nil {
 			return session, err
 		}
-		if ready, err := SessionReady(session); ready || err != nil {
+		ready, err := SessionReady(session)
+		if lines := compute.lines(""); err != nil && len(lines) > 0 {
+			// Whoever shows only the error, as a preview's comment does, shows the notices with it.
+			err = fmt.Errorf("%w\n%s", err, strings.Join(lines, "\n"))
+		}
+		if err != nil {
 			return session, err
+		}
+		output.notices(compute)
+		if ready {
+			return session, nil
 		}
 		next, err := manager.awaitSession(ctx, accepted.Name, session.Revision)
 		if err != nil {
 			return session, err
 		}
-		session = next
+		session, compute = next.SessionResponse, next.Compute
 	}
 }
 
@@ -906,6 +916,21 @@ func (o *progressOutput) findings(app string, findings []typegen.Finding) {
 	}
 }
 
+// notices prints each notice once, and again when what it tells of happens again.
+func (o *progressOutput) notices(compute sessionCompute) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for _, app := range compute.Apps {
+		for _, n := range app.Notices {
+			key := app.App + " " + n.Phase + " " + n.Reason
+			if at, shown := o.found[key]; !shown || at != n.LastAt {
+				o.found[key] = n.LastAt
+				o.emitLocked(n.text()+"\n", n.text()+"\n", "")
+			}
+		}
+	}
+}
+
 func (o *progressOutput) endpoints(stdout io.Writer, heading string, manager *Client, name string, apps []manifestApp, provisional bool) error {
 	audience, err := manager.sessionAudience(name)
 	if err != nil || len(apps) == 0 {
@@ -956,7 +981,9 @@ func (o *progressOutput) finish(err error, message string) {
 	if errors.Is(err, context.Canceled) {
 		state, message = ansi.ProgramStateIdle, "Canceled"
 	} else if err != nil {
-		state, message = ansi.ProgramStateError, err.Error()
+		// The status is one line. The command prints the whole error under it, with whatever stands under its first line.
+		state = ansi.ProgramStateError
+		message, _, _ = strings.Cut(err.Error(), "\n")
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()

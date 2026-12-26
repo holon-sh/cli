@@ -70,8 +70,11 @@ async function main() {
     dev = JSON.parse(await holon(["dev", ...process.env.INPUT_APPS.split(/\s+/).filter(Boolean), "--detach", "--json", "--session", target, "--ttl", `${hours}h`], progress).finally(() => ((done = true), edits)));
   } catch (error) {
     const lines = (error.stderr || error.message).trim().split("\n");
-    const reason = lines.slice(lines.findLastIndex((line) => line.startsWith("holon: "))).join("\n");
-    await update({ state: "failed", error: reason.slice(-4000) || "holon dev failed" });
+    // The first line is the failure. What stands under it, such as an app's last output, gives way to it.
+    const [failure, ...under] = lines.slice(lines.findLastIndex((line) => line.startsWith("holon: ")));
+    const room = 3999 - failure.length;
+    const reason = room > 0 && under.length ? `${failure}\n${under.join("\n").slice(-room)}` : failure.slice(-4000);
+    await update({ state: "failed", error: reason || "holon dev failed" });
     process.exitCode = 1;
     return;
   }
