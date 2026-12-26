@@ -228,8 +228,11 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 			for _, entry := range sent.pushed {
 				sent.tree[entry.Name] = entry
 			}
+		} else if base, ok := h.registry.findBlob(sent.App, sent.Base); !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
 		} else {
-			sent.tree = layOver(t, readOverlay(t, h.registry.blob(t, sent.App, sent.Base)), sent.pushed)
+			sent.tree = layOver(t, readOverlay(t, base), sent.pushed)
 		}
 		sent.files = map[string][]byte{}
 		for name, entry := range sent.tree {
@@ -1547,5 +1550,45 @@ func TestDevReloadWithoutManifest(t *testing.T) {
 			f.watching()
 			f.save(map[string]string{"shared/orders/tools.py": "second"}, "orders ready")
 		})
+	})
+}
+
+func TestDevRenewsGrantAcrossRepositories(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newReloadFixture(t, true, map[string]string{manifestFileName: alphaManifest}, pythonApp("alpha", "alpha", ""), pagedApp)
+		f.harness.onGrant = func(g *protocol.UploadGrant) {
+			if len(f.reloadRequests()) > 1 {
+				g.Repositories["alpha"] = "holon/upload/alpha-v2"
+				f.harness.registry.mu.Lock()
+				f.harness.registry.repos = map[string]string{"alpha": "holon/upload/alpha-v2"}
+				f.harness.registry.mu.Unlock()
+			}
+		}
+		f.start()
+		defer func() { _ = f.stop() }()
+		f.watching()
+		refuse := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusUnauthorized) }
+		f.update(func() { f.puts = []http.HandlerFunc{refuse, refuse} })
+		f.save(map[string]string{"alpha/ui/index.html": "second"}, "alpha ready")
+		f.save(map[string]string{"alpha/ui/index.html": "third"}, "alpha ready")
+		reloads := f.reloadRequests()
+		if last := reloads[len(reloads)-1]; last.Base == "" {
+			t.Fatalf("save after new-repository base sent whole source instead of delta: %+v", last)
+		}
+		// Deploy uploads (signedIn == nil) still refuse a destination change mid-renewal.
+		manager := must(NewClient(t.Context(), f.harness.run.Auth))(t)
+		defer manager.Close()
+		var calls int
+		f.harness.onGrant = func(g *protocol.UploadGrant) {
+			if calls++; calls > 1 {
+				g.Repositories["alpha"] = "holon/upload/alpha-v3"
+			}
+		}
+		upload := &imageUpload{buildOptions: f.harness.run.buildOptions(manager, protocol.DevHost), apps: []string{"alpha"}}
+		_, grant, err := upload.destination(t.Context(), "alpha", "")
+		ok(t, err)
+		if _, _, err = upload.destination(t.Context(), "alpha", grant.Grant); err == nil || !strings.Contains(err.Error(), "upload destination changed during renewal") {
+			t.Fatalf("deploy renewal error = %v", err)
+		}
 	})
 }

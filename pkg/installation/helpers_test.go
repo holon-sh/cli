@@ -449,7 +449,8 @@ type imageRegistry struct {
 	mu        sync.Mutex
 	items     map[string]registryItem
 	open      map[string]bool // where the uploads are that nothing was put to
-	uploads   int             // how many something was put to
+	repos     map[string]string
+	uploads   int // how many something was put to
 	onRequest func(http.ResponseWriter, *http.Request) bool
 }
 
@@ -588,16 +589,21 @@ func (r *imageRegistry) fetch(repo string) content.Fetcher {
 	})
 }
 
+func (r *imageRegistry) findBlob(app, source string) ([]byte, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	overlay, held := r.items[cmp.Or(r.repos[app], "holon/upload/"+app)+"/blobs/"+source]
+	return overlay.data, held
+}
+
 // blob returns the overlay that a request names in app's repository.
 func (r *imageRegistry) blob(t *testing.T, app, source string) []byte {
 	t.Helper()
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	overlay, held := r.items["holon/upload/"+app+"/blobs/"+source]
+	overlay, held := r.findBlob(app, source)
 	if !held {
 		t.Errorf("a request names %s, which %s's repository does not hold", source, app)
 	}
-	return overlay.data
+	return overlay
 }
 
 // overlay reads the files of the overlay that a request names in app's repository.

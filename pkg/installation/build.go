@@ -1103,13 +1103,16 @@ func (u *imageUpload) destination(ctx context.Context, app, rejected string) (*r
 			return nil, grant, err
 		}
 		if u.grant.Registry != "" {
-			if grant.Registry != u.grant.Registry || !maps.Equal(grant.Repositories, u.grant.Repositories) {
+			if u.signedIn == nil && (grant.Registry != u.grant.Registry || !maps.Equal(grant.Repositories, u.grant.Repositories)) {
 				return nil, grant, errors.New("upload destination changed during renewal")
 			}
 			u.renewed = true
 		}
 		u.grant = grant
-		clear(u.signedIn)
+		if u.signedIn != nil {
+			clear(u.signedIn)
+			u.opened = nil
+		}
 	}
 	if repo := u.signedIn[app]; repo != nil {
 		return repo, u.grant, nil
