@@ -380,17 +380,9 @@ func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.Se
 		if err := manager.authorizeOperation(ctx, session); err != nil {
 			return session, err
 		}
-		ready, err := SessionReady(session)
-		if lines := compute.lines(""); err != nil && len(lines) > 0 {
-			// Whoever shows only the error, as a preview's comment does, shows the notices with it.
-			err = fmt.Errorf("%w\n%s", err, strings.Join(lines, "\n"))
-		}
-		if err != nil {
-			return session, err
-		}
 		output.notices(compute)
-		if ready {
-			return session, nil
+		if ready, err := SessionReady(session); ready || err != nil {
+			return session, err
 		}
 		next, err := manager.awaitSession(ctx, accepted.Name, session.Revision)
 		if err != nil {
@@ -981,9 +973,7 @@ func (o *progressOutput) finish(err error, message string) {
 	if errors.Is(err, context.Canceled) {
 		state, message = ansi.ProgramStateIdle, "Canceled"
 	} else if err != nil {
-		// The status is one line. The command prints the whole error under it, with whatever stands under its first line.
-		state = ansi.ProgramStateError
-		message, _, _ = strings.Cut(err.Error(), "\n")
+		state, message = ansi.ProgramStateError, err.Error()
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
