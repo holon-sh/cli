@@ -77,7 +77,7 @@ func TestLogin(t *testing.T) {
 						"profile": map[string]any{"name": "Dev", "email": "dev@example.com"},
 					}})
 				}, protocol.ToolGetIdentity)
-				base := muxClient(t, h.mux)
+				base := httptest.NewTestServer(t, h.mux).Client()
 				config := commandConfig{Auth: ClientConfig{ConfigDir: t.TempDir(), HTTPClient: httpClient(func(r *http.Request) (*http.Response, error) {
 					if down.Load() {
 						return nil, errors.New("unreachable")
@@ -148,7 +148,7 @@ func TestMachineCredentials(t *testing.T) {
 	t.Setenv("HOLON_CLIENT_SECRET", "ci-secret")
 	t.Setenv("ACTIONS_ID_TOKEN_REQUEST_URL", "https://github.example/token?v=1")
 	cfg := func(t *testing.T, h http.Handler) commandConfig {
-		return commandConfig{Auth: ClientConfig{Origin: testOrigin, HTTPClient: muxClient(t, h), ConfigDir: t.TempDir()}}
+		return commandConfig{Auth: ClientConfig{Origin: testOrigin, HTTPClient: httptest.NewTestServer(t, h).Client(), ConfigDir: t.TempDir()}}
 	}
 	for _, tc := range []struct {
 		name    string
@@ -481,11 +481,7 @@ func TestAppCommands(t *testing.T) {
 		} {
 			updates, hookFailure = nil, tc.hookFailure
 			var out bytes.Buffer
-			var stdin io.Reader
-			if tc.stdin != "" {
-				stdin = strings.NewReader(tc.stdin)
-			}
-			err := executeCommandWithInput(t.Context(), tc.args, stdin, &out, nil, h.run)
+			err := executeCommandWithInput(t.Context(), tc.args, strings.NewReader(tc.stdin), &out, nil, h.run)
 			if (err != nil) != tc.wantErr || err != nil && strings.Contains(err.Error(), "sensitive") {
 				t.Fatalf("holon %v: err=%v, want err=%t", tc.args, err, tc.wantErr)
 			}

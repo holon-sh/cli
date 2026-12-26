@@ -600,8 +600,7 @@ func prepareContracts(ctx context.Context, apps []manifestApp, deployed []protoc
 		if err := typegen.MapClients(consumers, typeOptions); err != nil {
 			return nil, err
 		}
-	}
-	if bs != nil {
+	} else {
 		for _, app := range pathApps {
 			if options.manager.info.ImageRepositoryPrefix != "" {
 				return nil, fmt.Errorf("%s: holon deploy builds source apps in the installation's registry, which this installation turns off; ship it as an image: app", app.Name)

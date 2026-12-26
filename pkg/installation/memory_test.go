@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -36,7 +37,7 @@ func memoryHarness(t *testing.T, host, trustURL string, cloud http.Handler) (com
 	here.Handle(strings.TrimPrefix(cloudOrigin, "https://")+"/", there)
 	control := newControlFixtures(t, here)
 	control.on(func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, protocol.Caller{}) }, protocol.ToolGetIdentity)
-	config := commandConfig{Auth: ClientConfig{Origin: origin, ConfigDir: t.TempDir(), HTTPClient: muxClient(t, here)}}
+	config := commandConfig{Auth: ClientConfig{Origin: origin, ConfigDir: t.TempDir(), HTTPClient: httptest.NewTestServer(t, here).Client()}}
 	ok(t, executeCommand(t.Context(), []string{"login", origin}, nil, nil, config))
 	return config, control
 }

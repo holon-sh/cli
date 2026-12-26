@@ -91,10 +91,6 @@ func httpClient(rt func(*http.Request) (*http.Response, error)) *http.Client {
 	return &http.Client{Transport: clientutil.RoundTripFunc(rt)}
 }
 
-func muxClient(t *testing.T, h http.Handler) *http.Client {
-	return httptest.NewTestServer(t, h).Client()
-}
-
 func assertOrigin(t *testing.T, r *http.Request, want string) {
 	t.Helper()
 	if r.Host != want {
@@ -422,10 +418,10 @@ func newRunHarness(t *testing.T) *runHarness {
 // start logs in to the installation. It runs, like every test of a command, in a synctest bubble.
 func (h *runHarness) start(t *testing.T) {
 	t.Helper()
-	auth := ClientConfig{ConfigDir: t.TempDir(), HTTPClient: muxClient(t, h.mux)}
+	auth := ClientConfig{ConfigDir: t.TempDir(), HTTPClient: httptest.NewTestServer(t, h.mux).Client()}
 	ok(t, executeCommand(t.Context(), []string{"login", testOrigin}, nil, nil, commandConfig{Auth: auth}))
 	time.Sleep(defaultHTTPTimeout)
-	h.run = commandConfig{RegistryHTTPClient: muxClient(t, h.registry), Auth: auth, watch: h.files.watch}
+	h.run = commandConfig{RegistryHTTPClient: httptest.NewTestServer(t, h.registry).Client(), Auth: auth, watch: h.files.watch}
 }
 
 type registryItem struct {
