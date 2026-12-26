@@ -507,8 +507,8 @@ const { url }: { url: string } = await run.result({ signal });
 const state = await apps.asApp().reports.export_orders.task(run.id).status();
 console.log(url, state.done ? state.value.url : state.message?.trim(), TaskInterrupted.name);
 const summary: string = await (await apps.reports.summary.start()).result();
-await apps.reports.orders.watch({ store: "sf" }, ids => console.log(ids.map(id => id.trim()), summary), { signal });
-await apps.reports.order_placed.watch({ store: "sf" }, ({ orders }) => console.log(orders?.map(({ sku }) => sku.trim())), { signal });
+for await (const ids of apps.reports.orders.watch({ store: "sf" }, { signal })) console.log(ids.map(id => id.trim()), summary);
+for await (const { orders } of apps.reports.order_placed.watch({ store: "sf" })) console.log(orders?.map(({ sku }) => sku.trim()));
 const placed = await apps.reports.events.subscribe("order_placed", { store: "sf" }, { cursor: null, signal });
 for await (const { data } of placed) console.log(data.sku.trim(), placed.cursor);
 await run.cancel();
@@ -518,7 +518,7 @@ if (!view) console.log((await (await app.export_orders.start({ store: "sf" })).r
 	accepts(t, app)
 	rejectsEachLine(t, app, "wrong.ts", "import { apps } from \"#holon-sh\";\n",
 		`apps.reports.pack.start({ id: "1" });`, `apps.reports.orders.task("1");`, `apps.reports.export_orders.start({ shop: "sf" });`,
-		`apps.reports.pack.watch({ id: "1" }, () => {});`, `apps.reports.export_orders.watch({ store: "sf" }, () => {});`, `apps.reports.look.watch({}, () => {});`,
+		`apps.reports.pack.watch({ id: "1" });`, `apps.reports.export_orders.watch({ store: "sf" });`, `apps.reports.look.watch();`,
 		`(await apps.reports.export_orders.task("1").status()).value.url;`, `(await (await apps.reports.export_orders.start({ store: "sf" })).result()).total;`,
 		`apps.reports.events.subscribe("orders", { store: "sf" });`, `apps.reports.events.subscribe("order_placed", { store: "sf", since: "1" });`,
 		`apps.shop.export_orders.start({ store: "sf" });`,
