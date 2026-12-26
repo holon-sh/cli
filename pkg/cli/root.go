@@ -168,7 +168,7 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 			continue
 		}
 		switch {
-		case (c == nil || c.Server.Dir == "") && d != nil && d.Binding:
+		case c == nil && d != nil && d.Binding:
 			return nil, "", fmt.Errorf("%s: %w", app.Name, typegen.ValidateBinding(nil))
 		case c != nil:
 			consumers = append(consumers, *c)
@@ -311,10 +311,14 @@ func consumer(name, dir string, paths map[string]typegen.Path, servers []string,
 			c.Server, c.Alias, named = path, source.Alias, true
 		}
 	}
-	if c.Server.Dir == "" && d != nil && d.Binding {
-		return typegen.Consumer{}, fmt.Errorf("%s: %w", c.Name, typegen.ValidateBinding(nil))
-	}
 	return *c, nil
+}
+
+func descriptorRoots(dir string) []string {
+	if info, err := os.Stat(filepath.Join(dir, "server")); err == nil && info.IsDir() {
+		return []string{dir, filepath.Join(dir, "server")}
+	}
+	return []string{dir}
 }
 
 func appConsumer(name, dir string, paths map[string]typegen.Path, resolve, allowInstalled bool) (*typegen.Consumer, *mcpregistry.Descriptor, error) {
@@ -322,11 +326,9 @@ func appConsumer(name, dir string, paths map[string]typegen.Path, resolve, allow
 	if err != nil {
 		return nil, nil, err
 	}
-	roots := []string{dir}
-	if c == nil || c.Server.Dir != dir {
-		if info, err := os.Stat(filepath.Join(dir, "server")); err == nil && info.IsDir() {
-			roots = append(roots, filepath.Join(dir, "server"))
-		}
+	roots := descriptorRoots(dir)
+	if c != nil && c.Server.Dir == dir {
+		roots = []string{dir}
 	}
 	var desc *mcpregistry.Descriptor
 	for _, root := range roots {
@@ -370,6 +372,16 @@ func checkTypes(cmd *cobra.Command, c typegen.Consumer) error {
 
 func checkTools(cmd *cobra.Command, c typegen.Consumer) error {
 	if c.Server.Dir == "" {
+		for _, root := range descriptorRoots(c.Dir) {
+			if d, err := typegen.Descriptor(root); err != nil {
+				return fmt.Errorf("%s: %w", c.Name, err)
+			} else if d != nil {
+				if d.Binding {
+					return fmt.Errorf("%s: %w", c.Name, typegen.ValidateBinding(nil))
+				}
+				return nil
+			}
+		}
 		return nil
 	}
 	findings, err := typegen.Findings(cmd.Context(), c.Server, typegen.Options{Stderr: cmd.ErrOrStderr()})
