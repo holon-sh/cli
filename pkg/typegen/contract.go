@@ -318,7 +318,7 @@ func Changes(expected, published *Metadata) []string {
 				change = " " + kind.output + " changed"
 			case was.function().Task && !lists[i][now].function().Task:
 				change = " is no longer a task"
-			case isRead(was.function()) && !isRead(lists[i][now].function()) && !lists[i][now].readOnly():
+			case (isRead(was.function()) || was.readOnly()) && !isRead(lists[i][now].function()) && !lists[i][now].readOnly():
 				change = " is no longer a read"
 			default:
 				continue

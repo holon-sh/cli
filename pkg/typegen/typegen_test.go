@@ -252,6 +252,7 @@ func TestChanges(t *testing.T) {
 		{"a task no more", declared(`{"sh.holon/fn":{"task":true}}`), declared(`{}`), 1},
 		{"a task now", declared(`{}`), declared(`{"sh.holon/fn":{"task":true}}`), 0},
 		{"a read no more", declared(`{"readOnlyHint":true,"sh.holon/fn":{"effect":"read"}}`), declared(`{"readOnlyHint":false}`), 1},
+		{"a read-only tool made destructive", declared(`{"readOnlyHint":true}`), declared(`{"readOnlyHint":false,"destructiveHint":true}`), 1},
 		{"a read without its hint", declared(`{"readOnlyHint":true,"sh.holon/fn":{"effect":"read"}}`), declared(`{"sh.holon/fn":{"effect":"read"}}`), 0},
 		{"a read in a contract of an older CLI", declared(`{"readOnlyHint":true,"sh.holon/fn":{"effect":"read"}}`), declared(`{"readOnlyHint":true}`), 0},
 		{"a resource's contents", expected, contract(tools, named, order, order), 1},
