@@ -15,8 +15,6 @@ import (
 	"slices"
 	"strings"
 
-	"golang.org/x/mod/semver"
-
 	"github.com/holon-sh/cli/pkg/typegen"
 )
 
@@ -24,7 +22,7 @@ import (
 var templates embed.FS
 
 type Project struct {
-	Dir, Language, Name, CLIVersion string
+	Dir, Language, Name string
 }
 
 const (
@@ -195,13 +193,6 @@ func (p Project) templates() map[string][]string {
 	return files
 }
 
-func (p Project) releaseCLI() string {
-	if semver.IsValid("v"+p.CLIVersion) && semver.Build("v"+p.CLIVersion) == "" {
-		return p.CLIVersion
-	}
-	return ""
-}
-
 func (p Project) addPackages(data []byte) ([]byte, string, error) {
 	var pkg typegen.PackageJSON
 	if err := json.Unmarshal(data, &pkg); err != nil {
@@ -211,7 +202,7 @@ func (p Project) addPackages(data []byte) ([]byte, string, error) {
 	dev := map[string]string{"@types/node": "^26.6.6", "typescript": "^7.1.2", "vite": "^8.3.7"}
 	if p.Language == typegen.TargetTS {
 		dependencies["@modelcontextprotocol/server"], dependencies[typegen.NodePackages[typegen.TargetTS]] = "^2.6.0", "latest"
-		dev[cliPackage] = cmp.Or(p.releaseCLI(), "latest")
+		dev[cliPackage] = "latest"
 	}
 	add := func(section, name, value string) error {
 		updated, err := typegen.AddPackageMember(data, section, name, value)
@@ -244,11 +235,7 @@ func (p Project) addPackages(data []byte) ([]byte, string, error) {
 }
 
 func (p Project) PythonRequirements() ([]string, []string) {
-	cli := cliPackage
-	if v := p.releaseCLI(); v != "" {
-		cli += "==" + v
-	}
-	return []string{typegen.PythonRuntime + ">=0.0.1.dev103"}, []string{cli}
+	return []string{typegen.PythonRuntime + ">=0.0.1.dev103"}, []string{cliPackage}
 }
 
 func appendLines(current, more []byte) []byte {

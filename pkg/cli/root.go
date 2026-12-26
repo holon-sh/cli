@@ -602,7 +602,7 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 			return fmt.Errorf("a %s app needs %s; install it and run holon init again", language, tool)
 		}
 	}
-	project := scaffold.Project{Dir: dir, Language: language, Name: name, CLIVersion: cmd.Root().Version}
+	project := scaffold.Project{Dir: dir, Language: language, Name: name}
 	if err := project.Check(); err != nil {
 		return err
 	}
