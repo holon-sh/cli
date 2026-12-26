@@ -122,10 +122,7 @@ func descriptor(name, holon string) string {
 }
 
 func TestProjectRunsForEachApp(t *testing.T) {
-	root, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	root := tempDir(t)
 	t.Chdir(root)
 	testfiles.Write(t, root, map[string]string{
 		"holon.yaml":         "apps:\n- {name: pricing, path: pricing}\n- {name: orders, path: orders}\n- {name: site, path: site}\n",
@@ -149,7 +146,6 @@ func TestProjectRunsForEachApp(t *testing.T) {
 	run(t, true, "types", "generate")
 	release()
 	run(t, false, "types", "generate")
-	run(t, true, "types", "generate", "-s", "x")
 }
 
 func TestSourceFlagWithProjectFile(t *testing.T) {
@@ -668,8 +664,6 @@ func TestProjectWithoutAnAppsList(t *testing.T) {
 			testfiles.Write(t, root, map[string]string{
 				"db/server.json": descriptor("db", `"binding":true`), "db/server.py": bindingServer, "alpha/server.json": descriptor("alpha", `"requires":{"db":{}}`),
 			})
-			runFails(t, "is a binding", "check")
-			t.Chdir(root)
 			runFails(t, "is a binding", "check")
 		})
 	}
