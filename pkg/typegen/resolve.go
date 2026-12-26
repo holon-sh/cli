@@ -1424,8 +1424,16 @@ func (c *preparedConsumer) write(dir string) error {
 	return nil
 }
 
-// ErrManaged is the error of an app whose clients another holon command, such as holon dev, keeps current.
-var ErrManaged = errors.New("already managed by another holon command")
+var errManaged = errors.New("already managed by another holon command")
+
+// Managed reports whether another holon command, such as holon dev, keeps the clients of the app current.
+func Managed(c Consumer) bool {
+	release, err := AcquireLocks([]Consumer{c})
+	if err == nil {
+		release()
+	}
+	return errors.Is(err, errManaged)
+}
 
 func AcquireLocks(consumers []Consumer) (func(), error) {
 	cache, err := os.UserCacheDir()
@@ -1454,7 +1462,7 @@ func AcquireLocks(consumers []Consumer) (func(), error) {
 		lock := flock.New(filepath.Join(dir, digest.FromString(p).Encoded()+".lock"))
 		ok, err := lock.TryLock()
 		if err == nil && !ok {
-			err = fmt.Errorf("%s is %w; stop it before changing dependency bindings", p, ErrManaged)
+			err = fmt.Errorf("%s is %w; stop it before changing dependency bindings", p, errManaged)
 		}
 		if err != nil {
 			release()

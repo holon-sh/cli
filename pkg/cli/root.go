@@ -411,7 +411,7 @@ func checkTools(cmd *cobra.Command, c typegen.Consumer) error {
 
 type appResolver func(manifestFile string) (typegen.AppContract, func())
 
-func generateClients(cmd *cobra.Command, manifestFile string, servers []string, requireRuntime bool, resolveApp appResolver, progress io.Writer) ([]typegen.Consumer, error) {
+func generateClients(cmd *cobra.Command, manifestFile string, servers []string, requireRuntime, keepManaged bool, resolveApp appResolver, progress io.Writer) ([]typegen.Consumer, error) {
 	consumers, project, err := selectConsumers(cmd, manifestFile, servers, requireRuntime, resolveApp != nil)
 	if err != nil {
 		return nil, err
@@ -424,19 +424,20 @@ func generateClients(cmd *cobra.Command, manifestFile string, servers []string, 
 	}
 	declared := slices.DeleteFunc(slices.Clone(consumers), func(c typegen.Consumer) bool {
 		// Only -s says which servers this app calls, so without it the app's clients stay as they are.
-		return len(c.Sources) == 0 && c.Server.Dir == "" && !typegen.IsFile(filepath.Join(c.Dir, "server.json"))
+		return len(c.Sources) == 0 && c.Server.Dir == "" && !typegen.IsFile(filepath.Join(c.Dir, "server.json")) || keepManaged && typegen.Managed(c)
 	})
 	return consumers, typegen.Generate(cmd.Context(), declared, typegen.Options{Stdout: progress, Stderr: cmd.ErrOrStderr(), AppContract: appContract})
 }
 
 func newCheck(short, long, example string, requireRuntime bool, resolveApp appResolver, checks ...func(*cobra.Command, typegen.Consumer) error) *cobra.Command {
 	var manifestFile string
+	var servers []string
 	cmd := &cobra.Command{
 		Use: "check [DIR]", Short: short, Long: long + " It generates the clients first, unless holon dev keeps them current.\n\nIn a project, checks each app that holon dev finds.",
 		Example: example, Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			consumers, err := generateClients(cmd, manifestFile, nil, requireRuntime, resolveApp, io.Discard)
-			if err != nil && !errors.Is(err, typegen.ErrManaged) {
+			consumers, err := generateClients(cmd, manifestFile, servers, requireRuntime, true, resolveApp, io.Discard)
+			if err != nil {
 				return err
 			}
 			for _, c := range consumers {
@@ -450,7 +451,12 @@ func newCheck(short, long, example string, requireRuntime bool, resolveApp appRe
 		},
 	}
 	cmd.Flags().StringVarP(&manifestFile, "file", "f", "", "App manifest file (default holon.yaml or holon.yml)")
+	serverFlag(cmd, &servers)
 	return cmd
+}
+
+func serverFlag(cmd *cobra.Command, servers *[]string) {
+	cmd.Flags().StringArrayVarP(servers, "server", "s", nil, "A dependency, [ALIAS=]PATH or URL, paths relative to the working directory")
 }
 
 func NewCommand(version string, signIn typegen.SignIn, resolveApp appResolver) *cobra.Command {
@@ -503,13 +509,13 @@ func newTypes(resolveApp appResolver) *cobra.Command {
 			if verbose {
 				progress = cmd.ErrOrStderr()
 			}
-			_, err := generateClients(cmd, "", servers, true, resolveApp, progress)
+			_, err := generateClients(cmd, "", servers, true, false, resolveApp, progress)
 			return err
 		},
 	}
 	generate.Flags().StringVar(&contract, "contract", "", "Print one server's MCP contract instead of generating")
 	generate.Flags().StringVarP(&output, "output", "o", "", "Write the --contract document to FILE, such as holon-contract.json")
-	generate.Flags().StringArrayVarP(&servers, "server", "s", nil, "A dependency, [ALIAS=]PATH or URL, paths relative to the working directory")
+	serverFlag(generate, &servers)
 	generate.Flags().BoolVarP(&verbose, "verbose", "v", false, "Show generation details")
 	types.AddCommand(generate, newCheck("Type-check the project's calls to MCP servers",
 		"Type-check the project's calls to the MCP servers it requires, using their generated clients.",

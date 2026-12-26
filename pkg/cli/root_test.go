@@ -166,6 +166,12 @@ func TestCheckGeneratesFirst(t *testing.T) {
 		"shop/main.ts":      "import { apps } from \"#holon-sh\";\nexport const order = apps.orders.read({ id: \"1\" });\n",
 	})
 	run(t, false, "types", "check")
+	// Beside a holon dev of orders alone, a check still generates shop's clients.
+	release, err := typegen.AcquireLocks([]typegen.Consumer{{Dir: filepath.Join(root, "orders")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
 	testfiles.Write(t, root, map[string]string{"orders/server.py": strings.Replace(pythonServer, "def read(", "def find(", 1)})
 	if output, _ := runCLI(t, true, "types", "check"); !strings.Contains(output, "Property 'read' does not exist") {
 		t.Fatalf("check after the function was renamed printed %s", output)
@@ -182,6 +188,7 @@ func TestSourceFlagWithProjectFile(t *testing.T) {
 		"shop/server.py":     pythonServer,
 		"shop/server.json":   `{"name":"example.com/shop","version":"1.0.0","description":"Shop"}`,
 		"shop/.gitignore":    "node_modules\n",
+		"shop/tsconfig.json": tsconfig,
 	})
 	shop := filepath.Join(root, "shop")
 	link(t, nodeModules, filepath.Join(shop, "node_modules"))
@@ -193,7 +200,10 @@ func TestSourceFlagWithProjectFile(t *testing.T) {
 	testfiles.Write(t, shop, map[string]string{
 		"holon.yaml": "apps:\n- {name: shop, path: \".\"}\n- {name: orders, path: ../orders}\n",
 	})
-	run(t, false, "types", "generate", "-s", "../orders")
+	run(t, false, "types", "check", "-s", "../orders")
+	if !clientFor(shop, "orders") {
+		t.Fatal("check removed the client for orders")
+	}
 
 	testfiles.Write(t, root, map[string]string{"holon.yaml": "apps:\n- {name: shop, path: shop}\n"})
 	runFails(t, "-s names one app's dependencies", "types", "generate", "-s", "../orders", root)

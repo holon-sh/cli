@@ -56,7 +56,7 @@ holon types check
 Or name the servers yourself. Any `-s` replaces the whole `requires` list, so `server.json` is not needed.
 
 ```sh
-holon types generate -s huggingface=https://huggingface.co/mcp
+holon types check -s huggingface=https://huggingface.co/mcp
 ```
 
 To read an app's functions, Holon starts the app without its environment and secrets. So connect to other services when a function runs, not before.
@@ -166,8 +166,7 @@ def greet(name: str) -> str:
 Pass its entry file with `-s`.
 
 ```sh
-holon types generate foo -s bar/server.py
-holon types check foo
+holon types check foo -s bar/server.py
 ```
 
 <details open>
