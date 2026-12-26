@@ -683,6 +683,22 @@ def inspect() -> Outputs.get:
 	}
 }
 
+func TestOnlyHolonDevManagesClients(t *testing.T) {
+	app := Consumer{Dir: t.TempDir()}
+	release, err := acquireLocks([]Consumer{app}, ".lock") // as Generate does
+	ok(t, err)
+	if Managed(app) {
+		t.Error("an app is managed while its clients are generated")
+	}
+	release()
+	release, err = AcquireLocks([]Consumer{app})
+	ok(t, err)
+	defer release()
+	if !Managed(app) {
+		t.Error("an app is not managed while holon dev holds its locks")
+	}
+}
+
 func TestGenerateGoesOnPastAFailedApp(t *testing.T) {
 	t.Parallel()
 	stock, broken, shop, till := Endpoint(ordersServer(t)), pythonApp(t), t.TempDir(), t.TempDir()
@@ -695,8 +711,18 @@ func TestGenerateGoesOnPastAFailedApp(t *testing.T) {
 	calls := func(name, dir, target string, requires Server) Consumer {
 		return Consumer{Name: name, Dir: dir, Server: Path{Dir: dir}, Targets: []string{target}, Sources: []Source{{Alias: "requires", Server: requires}}}
 	}
-	err := Generate(t.Context(), []Consumer{calls("broken", broken, TargetPy, stock), calls("shop", shop, TargetGo, Path{Dir: broken}), calls("till", till, TargetGo, stock)}, Options{})
-	for _, want := range []string{"KeyError: 'DATABASE_URL'", readingHint, "shop: it requires broken, which failed"} {
+	uninstalled, astray, nowhere := t.TempDir(), t.TempDir(), t.TempDir()
+	put(t, uninstalled, "pyproject.toml", "not TOML")
+	var stdout strings.Builder
+	err := Generate(t.Context(), []Consumer{
+		calls("broken", broken, TargetPy, stock), calls("shop", shop, TargetGo, Path{Dir: broken}),
+		{Name: "uninstalled", Dir: uninstalled, Targets: []string{TargetPy}}, {Name: "astray", Dir: astray, Targets: []string{TargetGo}, Sources: []Source{{Alias: "requires", Server: Path{Dir: nowhere}}}},
+		calls("till", till, TargetGo, stock),
+	}, Options{Stdout: &stdout})
+	if stdout.String() != "till: generated go types\n" {
+		t.Errorf("Generate printed %q", stdout.String())
+	}
+	for _, want := range []string{"KeyError: 'DATABASE_URL'", readingHint, "shop: it requires broken, which failed", "uninstalled: ", nowhere} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("Generate = %v, want %q", err, want)
 		}

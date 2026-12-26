@@ -1204,6 +1204,10 @@ func prepare(ctx context.Context, consumers []Consumer, options Options, generat
 	defer group.Wait()
 	defer cancel()
 	for _, c := range consumers {
+		var failed error
+		if generate {
+			failed = installRuntimes(ctx, c, options)
+		}
 		for _, source := range append([]Source{{Server: c.Server}}, c.Sources...) {
 			switch server := source.Server.(type) {
 			case Path:
@@ -1212,7 +1216,8 @@ func prepare(ctx context.Context, consumers []Consumer, options Options, generat
 				}
 				s, err := prepareSource(server, generate)
 				if err != nil {
-					return p.Prepared, err
+					failed = errors.Join(failed, err)
+					continue
 				}
 				s.read = sync.OnceValue(func() error { return extractSource(ctx, toolingDir, s, o, true) })
 				p.paths[server.Dir] = s
@@ -1224,7 +1229,7 @@ func prepare(ctx context.Context, consumers []Consumer, options Options, generat
 				}
 			}
 		}
-		p.consumers = append(p.consumers, &preparedConsumer{Consumer: c, server: p.paths[c.Server.Dir], packages: map[string]map[string][]byte{}})
+		p.consumers = append(p.consumers, &preparedConsumer{Consumer: c, server: p.paths[c.Server.Dir], packages: map[string]map[string][]byte{}, err: failed})
 	}
 	var reading sync.WaitGroup
 	for _, s := range p.paths {
@@ -1361,7 +1366,7 @@ func (p *preparer) resolveSources(ctx context.Context, c *preparedConsumer) erro
 
 // Generate writes the clients of every consumer that it can, and returns the errors of the others.
 func Generate(ctx context.Context, consumers []Consumer, options Options) error {
-	release, err := AcquireLocks(consumers)
+	release, err := acquireLocks(consumers, ".lock")
 	if err != nil {
 		return err
 	}
@@ -1369,23 +1374,24 @@ func Generate(ctx context.Context, consumers []Consumer, options Options) error 
 	if err := MapClients(consumers, options); err != nil {
 		return err
 	}
-	for _, c := range consumers {
-		for _, target := range c.Targets {
-			pkg, node := NodePackages[target]
-			if node && installedRuntime(c.Dir, pkg) != nil || target == TargetPy && pythonEnvironment(c.Dir) == "" {
-				err := Install(ctx, c.Dir, options)
-				if err == nil && node {
-					err = installedRuntime(c.Dir, pkg)
-				}
-				if err != nil {
-					return fmt.Errorf("%s: %w", c.Name, err)
-				}
+	prepared, err := prepare(ctx, consumers, options, true)
+	return errors.Join(err, prepared.Write(options.defaults().Stdout))
+}
+
+func installRuntimes(ctx context.Context, c Consumer, options Options) error {
+	for _, target := range c.Targets {
+		pkg, node := NodePackages[target]
+		if node && installedRuntime(c.Dir, pkg) != nil || target == TargetPy && pythonEnvironment(c.Dir) == "" {
+			err := Install(ctx, c.Dir, options)
+			if err == nil && node {
+				err = installedRuntime(c.Dir, pkg)
+			}
+			if err != nil {
+				return fmt.Errorf("%s: %w", c.Name, err)
 			}
 		}
 	}
-	o := options.defaults()
-	prepared, err := prepare(ctx, consumers, o, true)
-	return errors.Join(err, prepared.Write(o.Stdout))
+	return nil
 }
 
 func (p *Prepared) Write(stdout io.Writer) error {
@@ -1421,16 +1427,21 @@ func (c *preparedConsumer) write(dir string) error {
 
 var errManaged = errors.New("already managed by another holon command")
 
-// Managed reports whether another holon command, such as holon dev, keeps the clients of the app current.
+// Managed reports whether holon dev keeps the clients of the app current.
 func Managed(c Consumer) bool {
-	release, err := AcquireLocks([]Consumer{c})
+	release, err := acquireLocks([]Consumer{c}, ".dev.lock")
 	if err == nil {
 		release()
 	}
 	return errors.Is(err, errManaged)
 }
 
+// AcquireLocks takes the clients of the apps for a command that keeps them current until it releases them.
 func AcquireLocks(consumers []Consumer) (func(), error) {
+	return acquireLocks(consumers, ".lock", ".dev.lock")
+}
+
+func acquireLocks(consumers []Consumer, suffixes ...string) (func(), error) {
 	cache, err := os.UserCacheDir()
 	if err != nil {
 		return nil, err
@@ -1454,16 +1465,18 @@ func AcquireLocks(consumers []Consumer) (func(), error) {
 		}
 	}
 	for _, p := range slices.Sorted(maps.Keys(paths)) {
-		lock := flock.New(filepath.Join(dir, digest.FromString(p).Encoded()+".lock"))
-		ok, err := lock.TryLock()
-		if err == nil && !ok {
-			err = fmt.Errorf("%s is %w; stop it before changing dependency bindings", p, errManaged)
+		for _, suffix := range suffixes {
+			lock := flock.New(filepath.Join(dir, digest.FromString(p).Encoded()+suffix))
+			ok, err := lock.TryLock()
+			if err == nil && !ok {
+				err = fmt.Errorf("%s is %w; stop it before changing dependency bindings", p, errManaged)
+			}
+			if err != nil {
+				release()
+				return nil, err
+			}
+			locks = append(locks, lock)
 		}
-		if err != nil {
-			release()
-			return nil, err
-		}
-		locks = append(locks, lock)
 	}
 	return release, nil
 }
