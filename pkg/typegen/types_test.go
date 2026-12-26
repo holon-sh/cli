@@ -421,7 +421,7 @@ func TestGoClients(t *testing.T) {
 import (
 	"context"; "fmt"; "log"; "os"; "strings"
 	holon "github.com/holon-sh/sdk-go"
-	"github.com/holon-sh/sdk-go/ext/files"
+	"github.com/holon-sh/sdk-go/files"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"example.com/shop/holon/orders"; "example.com/shop/holon/petshop"
 )
