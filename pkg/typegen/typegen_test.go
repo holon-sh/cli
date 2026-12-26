@@ -252,6 +252,8 @@ func TestChanges(t *testing.T) {
 		{"a task no more", declared(`{"sh.holon/fn":{"task":true}}`), declared(`{}`), 1},
 		{"a task now", declared(`{}`), declared(`{"sh.holon/fn":{"task":true}}`), 0},
 		{"a read no more", declared(`{"readOnlyHint":true,"sh.holon/fn":{"effect":"read"}}`), declared(`{"readOnlyHint":false}`), 1},
+		{"a read changed to write keeping readOnlyHint", declared(`{"readOnlyHint":true,"sh.holon/fn":{"effect":"read"}}`), declared(`{"readOnlyHint":true,"sh.holon/fn":{"effect":"write"}}`), 1},
+		{"a read changed to task keeping readOnlyHint", declared(`{"readOnlyHint":true,"sh.holon/fn":{"effect":"read"}}`), declared(`{"readOnlyHint":true,"sh.holon/fn":{"task":true}}`), 1},
 		{"a read-only tool made destructive", declared(`{"readOnlyHint":true}`), declared(`{"readOnlyHint":false,"destructiveHint":true}`), 1},
 		{"a read without its hint", declared(`{"readOnlyHint":true,"sh.holon/fn":{"effect":"read"}}`), declared(`{"sh.holon/fn":{"effect":"read"}}`), 0},
 		{"a read in a contract of an older CLI", declared(`{"readOnlyHint":true,"sh.holon/fn":{"effect":"read"}}`), declared(`{"readOnlyHint":true}`), 0},
@@ -276,12 +278,12 @@ const functionsPage = `{"tools":[
 	{"name":"look","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true,"sh.holon/fn":{"effect":"read","task":true}}},
 	{"name":"order_placed","inputSchema":{"type":"object","properties":{"store":{"type":"string","maxLength":64},"since":{"type":"string"}},"required":["store"]},
 		"outputSchema":{"$ref":"#/$defs/Page","$defs":{
-			"Page":{"type":"object","properties":{"orders":{"type":["null","array"],"items":{"$ref":"#/$defs/Order"}},"more":{"type":"boolean"}},"required":["orders"]},
+			"Page":{"type":"object","properties":{"a_tags":{"anyOf":[{"type":"array","items":{"type":"string"}},{"type":"null"}]},"orders":{"type":["null","array"],"items":{"$ref":"#/$defs/Order"}},"more":{"type":"boolean"}},"required":["orders"]},
 			"Order":{"type":"object","properties":{"id":{"type":"string"},"sku":{"type":"string"}},"required":["id","sku"]}}},
 		"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"effect":"read","output":"object","confirm":false,"now":true}}},
 	{"name":"orders","inputSchema":{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]},"outputSchema":{"type":"object","properties":{"result":{"type":"array","items":{"type":"string"}}},"required":["result"]},
 		"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"effect":"read","output":"value","confirm":false}}},
-	{"name":"pack","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},"annotations":{"readOnlyHint":false,"destructiveHint":false},"_meta":{"sh.holon/fn":{"effect":"write","output":"void","confirm":false}}},
+	{"name":"pack","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},"annotations":{"readOnlyHint":false,"destructiveHint":false},"_meta":{"sh.holon/fn":{"effect":"write","output":"void","confirm":false,"now":true}}},
 	{"name":"summary","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"effect":"read","output":"text","confirm":false,"task":true}}}
 ]}`
 
@@ -331,6 +333,27 @@ func TestContractsKeepWhatFunctionsDeclare(t *testing.T) {
 		page := json.RawMessage(`{"tools":[{"name":"get","inputSchema":{"type":"object"}` + output + `,"_meta":{"sh.holon/fn":{"effect":"read","now":true}}}]}`)
 		if _, err := listCatalog(&mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}, func(string) ([]json.RawMessage, error) { return []json.RawMessage{page}, nil }); err == nil {
 			t.Errorf("accepted an event source without one list: %s", page)
+		}
+	}
+	writeROPage := json.RawMessage(`{"tools":[{"name":"mut","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"effect":"write","now":true}}}]}`)
+	writeRO := must(listCatalog(&mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}, func(string) ([]json.RawMessage, error) { return []json.RawMessage{writeROPage}, nil }))(t)
+	if len(writeRO.Events) != 0 || string(writeRO.Tools[0].Annotations) != `{"readOnlyHint":true,"sh.holon/fn":{"effect":"write"}}` {
+		t.Fatalf("write+readOnlyHint: events=%+v annotations=%s", writeRO.Events, writeRO.Tools[0].Annotations)
+	}
+	for _, tc := range []struct{ name, input, output, absent, want string }{
+		{"$ref+allOf cursor", `{"$ref":"#/$defs/A","$defs":{"A":{"allOf":[{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]},{"$ref":"#/$defs/C"}]},"C":{"type":"object","properties":{"since":{"type":"string"}},"required":["since"]}}}`, `{"type":"object","properties":{"o":{"type":"array","items":{"type":"string"}}}}`, `"since"`, `"store"`},
+		{"item $defs + local $ref", `{"type":"object","properties":{"since":{"type":"string"}}}`, `{"type":"object","$defs":{"Order":{"type":"number"},"Cur":{"type":"string"}},"properties":{"sample":{"type":"object","properties":{"c":{"$ref":"#/$defs/Cur"}}},"o":{"type":"array","items":{"type":"object","$defs":{"Order":{"type":"string"}},"properties":{"a":{"$ref":"#/$defs/Order"},"b":{"$ref":"#/properties/sample"},"d":{"$ref":"#/properties/sample"}}}}}}`, `#/properties/sample`, `"Order":{"type":"string"}`},
+		{"cyclic local $ref", `{"$ref":"#/$defs/L","$defs":{"L":{"$ref":"#/$defs/L","properties":{"since":{"type":"string"}}}}}`, `{"type":"object","properties":{"sample":{"type":"object","properties":{"sku":{"type":"string"},"next":{"$ref":"#/properties/sample"}}},"o":{"type":"array","items":{"$ref":"#/properties/sample"}}}}`, `"since"`, `"sku":{"type":"string"}`},
+	} {
+		ev := must(Tool{Name: "f", Input: json.RawMessage(tc.input), Output: json.RawMessage(tc.output)}.event())(t)
+		both := string(ev.Input) + string(ev.Payload)
+		if strings.Contains(both, tc.absent) || !strings.Contains(both, tc.want) {
+			t.Errorf("%s: in=%s out=%s", tc.name, ev.Input, ev.Payload)
+		}
+		if tc.name == "item $defs + local $ref" {
+			c := jsonschema.NewCompiler()
+			ok(t, c.AddResource("p.json", must(jsonschema.UnmarshalJSON(bytes.NewReader(ev.Payload)))(t)))
+			ok(t, must(c.Compile("p.json"))(t).Validate(map[string]any{"a": "ok", "b": map[string]any{"c": "USD"}, "d": map[string]any{"c": "EUR"}}))
 		}
 	}
 }
@@ -417,6 +440,43 @@ func TestEventSourcesKeepTheirNamesApart(t *testing.T) {
 				t.Errorf("%s has no %s\n%s", file, text, files[file])
 			}
 		}
+	}
+}
+
+func TestFunctionAbilitiesEdgeCases(t *testing.T) {
+	noAbility := []Tool{
+		{Name: "n", Input: json.RawMessage(`{"type":"object"}`), Annotations: json.RawMessage(`{"sh.holon/fn":{"now":true}}`)},
+		{Name: "w", Input: json.RawMessage(`{"type":"object"}`), Annotations: json.RawMessage(`{"readOnlyHint":true,"sh.holon/fn":{"effect":"write"}}`)},
+	}
+	doc := must(NewDocument(&Metadata{Identity: Identity{"example.com/reports", "1"}, Schema: &Contract{Tools: noAbility}}))(t)
+	for target, file := range map[string]string{TargetPy: "reports/events/__init__.py", TargetGo: "reports/functions.go", TargetTS: "events/reports/index.mjs"} {
+		files := must((&preparedConsumer{Consumer: Consumer{Name: "shop"}}).clients(target, &Metadata{Identity: Identity{"example.com/shop", "1"}, Requires: map[string]string{"reports": doc.Digest}}, map[string]*Document{doc.Digest: doc}))(t)
+		if files[file] != nil || strings.Contains(string(files["reports/__init__.pyi"]), "holon.client") {
+			t.Errorf("%s writes %s for an app without function abilities", target, file)
+		}
+	}
+	goClient := must(parsedGo([]byte("package r\nfunc (c Client) H() string { return \"x\" }\nfunc (c Client) R(ctx context.Context, in I) (O, error) { _ = \"decoy\"; _, o, e := structured[O](ctx, c.Caller, \"real\", in); return o, e }\n")))(t)
+	if m := goClient.methods(); len(m) != 1 || m["real"].Name != "R" {
+		t.Fatalf("methods = %+v", m)
+	}
+	if cyc := must(parsedGo([]byte("package r\ntype A = *B\ntype B = *A\n")))(t); func() error { _, err := cyc.row("A", "o", cyc.named()); return err }() == nil {
+		t.Fatal("cyclic types.row() succeeded")
+	}
+	emptyGo := slotFiles{target: TargetGo, files: map[string][]byte{"r/client.go": []byte("package r\ntype Client struct{}\n")}}
+	if ok(t, emptyGo.goAbilities("r", &Contract{Tools: []Tool{{Name: "m", Annotations: json.RawMessage(`{"sh.holon/fn":{"task":true}}`)}}})); emptyGo.files["r/functions.go"] != nil {
+		t.Fatalf("wrote empty functions.go: %s", emptyGo.files["r/functions.go"])
+	}
+	for _, tc := range []struct{ stub, want string }{
+		{"# Code generated by flong. DO NOT EDIT.\nfrom __future__ import annotations\n\nclass R:\n    async def run(self, /) -> None: ...\n", "from __future__ import annotations\nfrom holon.client import TaskMark as _TaskMark\n"},
+		{"# Code generated by flong. DO NOT EDIT.\n\nclass R:\n    async def run(self, /) -> None: ...\n", "# Code generated by flong. DO NOT EDIT.\n\nfrom holon.client import TaskMark as _TaskMark\nclass R:"},
+	} {
+		s := slotFiles{target: TargetPy, files: map[string][]byte{"r/__init__.py": []byte("_METHODS: dict[str, str] = {\"run\": \"run\"}\n"), "r/__init__.pyi": []byte(tc.stub)}}
+		if ok(t, s.pythonMarks("r", "r", &Contract{Tools: []Tool{{Name: "run", Annotations: json.RawMessage(`{"sh.holon/fn":{"task":true}}`)}}})); !strings.Contains(string(s.files["r/__init__.pyi"]), tc.want) {
+			t.Errorf("stub = %s", s.files["r/__init__.pyi"])
+		}
+	}
+	if got := resumable("class I(TypedDict):\n    since: str\n", "I"); got != "class _I(TypedDict):\n    since: NotRequired[Union[str, None]]\n" {
+		t.Errorf("resumable(required since) = %q", got)
 	}
 }
 

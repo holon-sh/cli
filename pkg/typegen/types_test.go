@@ -482,14 +482,24 @@ export const paid = createApps({ orders: { endpoint: "" } }).orders.attach({ rec
 }
 
 // generateReports gives app the clients of an app whose functions are tasks, reads and an event source, as reports and as
-// its own server.
+// its own server, plus an edge source (required since behind $ref/allOf, non-$defs payload $ref, functional _typing.TypedDict).
 func generateReports(t *testing.T, app string, target string) {
 	t.Helper()
 	contract := must(functionsContract(t, `[]`))(t)
+	edgePage := json.RawMessage(`{"tools":[
+		{"name":"order_feed","inputSchema":{"$ref":"#/$defs/A","$defs":{"A":{"allOf":[{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]},{"type":"object","properties":{"since":{"type":"string"}},"required":["since"]}]}}},
+			"outputSchema":{"type":"object","properties":{"sample":{"type":"object","properties":{"sku":{"type":"string"}},"required":["sku"]},"orders":{"type":["null","array"],"items":{"$ref":"#/properties/sample"}}},"required":["orders"]},
+			"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"effect":"read","output":"object","now":true}}},
+		{"name":"list","inputSchema":{"type":"object","properties":{"a-b":{"type":"string"},"store":{"type":"string"},"since":{"type":"string"}},"required":["store","since"]},
+			"outputSchema":{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"sku":{"type":"string"}},"required":["sku"]}}},"required":["items"]},
+			"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"effect":"read","output":"object","now":true}}}
+	]}`)
+	edgeContract := must(listCatalog(&mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}, func(string) ([]json.RawMessage, error) { return []json.RawMessage{edgePage}, nil }))(t)
 	c := &preparedConsumer{Consumer: Consumer{Name: "shop"}, server: &preparedSource{}}
 	doc := must(NewDocument(&Metadata{Identity: Identity{"example.com/reports", "1.0.0"}, Schema: contract}))(t)
-	metadata := &Metadata{Identity: Identity{"example.com/shop", "1.0.0"}, Requires: map[string]string{"reports": doc.Digest}, Schema: contract}
-	ok(t, writeSlot(app, target, must(c.clients(target, metadata, map[string]*Document{doc.Digest: doc}))(t)))
+	edge := must(NewDocument(&Metadata{Identity: Identity{"example.com/edge", "1.0.0"}, Schema: edgeContract}))(t)
+	metadata := &Metadata{Identity: Identity{"example.com/shop", "1.0.0"}, Requires: map[string]string{"reports": doc.Digest, "edge": edge.Digest}, Schema: contract}
+	ok(t, writeSlot(app, target, must(c.clients(target, metadata, map[string]*Document{doc.Digest: doc, edge.Digest: edge}))(t)))
 }
 
 func TestTypeScriptFunctions(t *testing.T) {
@@ -510,6 +520,8 @@ const summary: string = await (await apps.reports.summary.start()).result();
 for await (const ids of apps.reports.orders.watch({ store: "sf" }, { signal })) console.log(ids.map(id => id.trim()), summary);
 const placed = await apps.reports.events.subscribe("order_placed", { store: "sf" }, { cursor: null, signal });
 for await (const { data } of placed) console.log(data.sku.trim(), placed.cursor);
+const feed = await apps.edge.events.subscribe("order_feed", { store: "sf" }, { cursor: null, signal });
+for await (const { data } of feed) console.log(data.sku.trim());
 await run.cancel();
 const { app, view } = await connect();
 if (!view) console.log((await (await app.export_orders.start({ store: "sf" })).result()).url);
@@ -520,6 +532,7 @@ if (!view) console.log((await (await app.export_orders.start({ store: "sf" })).r
 		`apps.reports.pack.watch({ id: "1" });`, `apps.reports.export_orders.watch({ store: "sf" });`, `apps.reports.look.watch();`,
 		`(await apps.reports.export_orders.task("1").status()).value.url;`, `(await (await apps.reports.export_orders.start({ store: "sf" })).result()).total;`,
 		`apps.reports.events.subscribe("orders", { store: "sf" });`, `apps.reports.events.subscribe("order_placed", { store: "sf", since: "1" });`,
+		`apps.edge.events.subscribe("order_feed", { store: "sf", since: "1" });`, `apps.reports.events.subscribe("pack", { id: "1" });`,
 		`apps.shop.export_orders.start({ store: "sf" });`,
 	)
 }
@@ -547,6 +560,9 @@ async def main(saved: str | None) -> None:
     placed = await subscribe(apps.reports.order_placed, store="sf", since=saved)
     async for event in placed:
         print(event.data["sku"].strip(), placed.cursor)
+    for feed in [await subscribe(apps.edge.order_feed, store="sf"), await subscribe(apps.edge.order_feed, store="sf", since=saved), await subscribe(apps.edge.list, store="sf"), await subscribe(apps.edge.list, store="sf", since=saved)]:
+        async for ev in feed:
+            print(ev.data["sku"].strip())
     print(prepare(apps.reports.export_orders, store="sf"), prepare(apps.shop.export_orders, store="sf"))
 `)
 	accepts(t, app)
@@ -555,7 +571,8 @@ async def main(saved: str | None) -> None:
 		`    await start(apps.reports.pack, id="1")`, `    task(apps.reports.orders, "1")`, `    await start(apps.reports.export_orders, shop="sf")`,
 		`    watch(apps.reports.pack, id="1")`, `    watch(apps.reports.export_orders, store="sf")`, `    watch(apps.reports.look)`,
 		`    (await (await start(apps.reports.export_orders, store="sf")).result())["total"]`,
-		`    await subscribe(apps.reports.orders, store="sf")`, `    await start(apps.shop.export_orders, store="sf")`,
+		`    await subscribe(apps.reports.orders, store="sf")`, `    await subscribe(apps.reports.pack, id="1")`, `    await start(apps.shop.export_orders, store="sf")`,
+		`    await subscribe(apps.edge.order_feed, store="sf", since=1)`, `    await subscribe(apps.edge.list, store="sf", since=1)`,
 	)
 }
 

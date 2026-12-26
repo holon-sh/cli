@@ -3,13 +3,13 @@ package typegen
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"go/ast"
 	"go/format"
 	"go/parser"
 	"go/token"
 	"maps"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -26,7 +26,8 @@ const (
 )
 
 // A function is what an app declares of a function that callers other than a plain call rely on: Task if it can be started
-// as a task, and Now if it is an event source. Effect is "read" for a read, which can be watched, and empty otherwise.
+// as a task, and Now if it is an event source. Effect is "read" for a read, which can be watched, a non-read effect when it
+// contradicts readOnlyHint, and empty otherwise.
 //
 // A contract carries it in the tool's annotations, since released CLIs refuse a tool with a member they do not know.
 type function struct {
@@ -47,6 +48,8 @@ func (t Tool) function() (f function) {
 	_ = json.Unmarshal(members(t.Annotations)[functionKey], &f)
 	return f
 }
+
+func (t Tool) hasFunction() bool { _, ok := members(t.Annotations)[functionKey]; return ok }
 
 func (t Tool) readOnly() (hint bool) {
 	_ = json.Unmarshal(members(t.Annotations)["readOnlyHint"], &hint)
@@ -78,29 +81,85 @@ func (c *Contract) functions(has func(function) bool) map[string]bool {
 
 func isTask(f function) bool   { return f.Task }
 func isRead(f function) bool   { return f.Effect == effectRead }
-func isSource(f function) bool { return f.Now }
+func isSource(f function) bool { return isRead(f) && f.Now }
+
+func lookup(doc any, pointer string) any {
+	for _, name := range strings.Split(pointer, "/") {
+		within, _ := doc.(map[string]any)
+		doc = within[strings.NewReplacer("~1", "/", "~0", "~").Replace(name)]
+	}
+	return doc
+}
 
 // pointed follows the references of a schema to the definitions of its own document.
 func pointed(document, schema any) map[string]any {
 	for range 100 {
 		at, _ := schema.(map[string]any)
-		ref, _ := at["$ref"].(string)
-		pointer, local := strings.CutPrefix(ref, "#/")
-		if !local {
-			return at
+		if ref, _ := at["$ref"].(string); strings.HasPrefix(ref, "#/") {
+			schema = lookup(document, ref[2:])
+			continue
 		}
-		schema = document
-		for _, name := range strings.Split(pointer, "/") {
-			within, _ := schema.(map[string]any)
-			schema = within[strings.NewReplacer("~1", "/", "~0", "~").Replace(name)]
-		}
+		return at
 	}
 	return nil
 }
 
-func isList(schema map[string]any) bool {
-	types, _ := schema["type"].([]any)
-	return schema["type"] == "array" || slices.Contains(types, any("array"))
+func listProperty(output any) (propName string, list map[string]any, err error) {
+	props, _ := pointed(output, output)["properties"].(map[string]any)
+	count := 0
+	for name, property := range props {
+		c := pointed(output, property)
+		types, _ := c["type"].([]any)
+		if c["type"] == "array" || slices.Contains(types, any("array")) {
+			propName, list, count = name, c, count+1
+		}
+	}
+	if count != 1 {
+		return "", nil, fmt.Errorf("output must hold exactly one list, not %d", count)
+	}
+	return propName, list, nil
+}
+
+// stripCursor removes cursorArgument from properties and required through local $refs and allOf branches.
+func stripCursor(doc, schema any, seen map[string]bool) bool {
+	at, ok := schema.(map[string]any)
+	if !ok {
+		return false
+	}
+	props, _ := at["properties"].(map[string]any)
+	_, stripped := props[cursorArgument]
+	delete(props, cursorArgument)
+	if req, ok := at["required"].([]any); ok {
+		if kept := slices.DeleteFunc(req, func(v any) bool { return v == cursorArgument }); len(kept) != len(req) {
+			stripped = true
+			if len(kept) == 0 {
+				delete(at, "required")
+			} else {
+				at["required"] = kept
+			}
+		}
+	}
+	if ref, _ := at["$ref"].(string); strings.HasPrefix(ref, "#/") {
+		if _, visited := seen[ref]; !visited {
+			seen[ref] = false
+			seen[ref] = stripCursor(doc, lookup(doc, ref[2:]), seen)
+		}
+		stripped = stripped || seen[ref]
+	}
+	if branches, ok := at["allOf"].([]any); ok {
+		if kept := slices.DeleteFunc(slices.Clone(branches), func(b any) bool {
+			if !stripCursor(doc, b, seen) {
+				return false
+			}
+			stripped = true
+			t := pointed(doc, b)
+			p, ok := t["properties"].(map[string]any)
+			return ok && len(p) == 0 && (len(t) == 1 || len(t) == 2 && t["type"] == "object")
+		}); len(kept) > 0 {
+			at["allOf"] = kept
+		}
+	}
+	return stripped
 }
 
 // event describes the event of a source as a server's events/list does: a subscriber passes the function's arguments
@@ -110,35 +169,49 @@ func (t Tool) event() (Event, error) {
 	if err != nil {
 		return Event{}, fmt.Errorf("tool %s: %w", t.Name, err)
 	}
-	if arguments, ok := input.(map[string]any); ok {
-		properties, _ := arguments["properties"].(map[string]any)
-		delete(properties, cursorArgument)
-		required, _ := arguments["required"].([]any)
-		if required = slices.DeleteFunc(required, func(name any) bool { return name == cursorArgument }); len(required) == 0 {
-			delete(arguments, "required")
-		} else {
-			arguments["required"] = required
-		}
-	}
+	stripCursor(input, input, map[string]bool{})
 	output, _ := jsonschema.UnmarshalJSON(bytes.NewReader(t.Output))
-	var lists []map[string]any
-	properties, _ := pointed(output, output)["properties"].(map[string]any)
-	for _, property := range properties {
-		if list := pointed(output, property); isList(list) {
-			lists = append(lists, list)
-		}
+	_, list, err := listProperty(output)
+	if err != nil {
+		return Event{}, fmt.Errorf("tool %s is an event source, so its %w", t.Name, err)
 	}
-	if len(lists) != 1 {
-		return Event{}, fmt.Errorf("tool %s is an event source, so its output must hold exactly one list, not %d", t.Name, len(lists))
+	active, cyclic := map[string]bool{}, map[string]bool{}
+	var inline func(any)
+	inline = func(v any) {
+		eachSchema(v, func(s map[string]any) {
+			ref, _ := s["$ref"].(string)
+			if !strings.HasPrefix(ref, "#/") || strings.HasPrefix(ref, "#/$defs/") || strings.HasPrefix(ref, "#/definitions/") || cyclic[ref] {
+				return
+			}
+			if active[ref] || len(active) >= 100 {
+				cyclic[ref] = true
+				return
+			}
+			if target, ok := lookup(output, ref[2:]).(map[string]any); ok {
+				copied := maps.Clone(target)
+				active[ref] = true
+				inline(copied)
+				delete(active, ref)
+				delete(s, "$ref")
+				maps.Copy(copied, s)
+				maps.Copy(s, copied)
+			}
+		})
 	}
-	item, _ := lists[0]["items"].(map[string]any)
+	item, _ := list["items"].(map[string]any)
 	payload := map[string]any{}
-	for _, definitions := range []string{"$defs", "definitions"} {
-		if defined, ok := output.(map[string]any)[definitions]; ok {
-			payload[definitions] = defined
+	maps.Copy(payload, item)
+	inline(payload)
+	outMap, _ := output.(map[string]any)
+	for _, key := range []string{"$defs", "definitions"} {
+		if src, ok := outMap[key].(map[string]any); ok && len(src) > 0 {
+			own, _ := payload[key].(map[string]any)
+			dst := maps.Clone(src)
+			maps.Copy(dst, own)
+			payload[key] = dst
 		}
 	}
-	maps.Copy(payload, item)
+	inline(payload)
 	return Event{Name: t.Name, Input: json.RawMessage(encoded(input)), Payload: json.RawMessage(encoded(payload))}, nil
 }
 
@@ -161,11 +234,11 @@ func (c *Contract) addSources() error {
 
 var (
 	pythonMethods   = regexp.MustCompile(`(?m)^_METHODS: .* = (\{.*\})$`)
-	pythonMethod    = regexp.MustCompile(`(?m)^(    async def (\w+)\(self)(, /.*)$`)
+	pythonMethod    = regexp.MustCompile(`(?m)^    async def \w+\(self, /.*$`)
 	pythonArguments = regexp.MustCompile(`Unpack\[(\w+)\]`)
 	pythonImports   = regexp.MustCompile(`(?m)^from `)
-	// flong writes _typing.NotRequired[_builtins.str] for an app with a function named like a type, such as list.
-	pythonCursor = regexp.MustCompile(`(?m)((?:^    |")` + cursorArgument + `"?: (_typing\.|)NotRequired\[)((?:_builtins\.)?str)\]`)
+	// flong writes _typing.NotRequired[_builtins.str] or _builtins.str for an app with a function named like a type, such as list.
+	pythonCursor = regexp.MustCompile(`(?m)(^    ` + cursorArgument + `: |"` + cursorArgument + `": )(?:(?:_typing\.)?NotRequired\[((?:_builtins\.)?str)\]|(?:_typing\.)?Union\[(?:((?:_builtins\.)?str), None|None, ((?:_builtins\.)?str))\]|((?:_builtins\.)?str))([,}\n]|$)`)
 )
 
 // pythonNames returns the method that flong wrote for each tool of a package. A tool whose name is taken has none.
@@ -181,9 +254,13 @@ func (s slotFiles) pythonNames(pkg string) (methods map[string]string, err error
 // that has not saved one yet passes None, and the runtime sends none then. Other functions may share the arguments' type,
 // and their servers refuse a null.
 func resumable(stub, arguments string) string {
-	declared := regexp.MustCompile(`(?m)^(?:class ` + arguments + `\((?:_typing\.)?TypedDict\):\n(?:(?:    .+)?\n)+|` + arguments + ` = (?:_typing\.)?TypedDict\("` + arguments + `", .+\n)`).FindString(stub)
+	declared := regexp.MustCompile(`(?m)^(?:class ` + arguments + `\((?:_typing\.)?TypedDict\):\n(?:(?:    .+)?\n)+|` + arguments + ` = (?:_typing\.)?TypedDict\("` + arguments + `", .+(?:\n|$))`).FindString(stub)
 	named := strings.Replace(strings.Replace(declared, arguments, "_"+arguments, 1), `TypedDict("`+arguments, `TypedDict("_`+arguments, 1)
-	if copied := pythonCursor.ReplaceAllString(named, "${1}${2}Union[$3, None]]"); copied != named {
+	prefix := ""
+	if strings.Contains(declared, "_typing.TypedDict") {
+		prefix = "_typing."
+	}
+	if copied := pythonCursor.ReplaceAllString(named, "${1}"+prefix+"NotRequired["+prefix+"Union[${2}${3}${4}${5}, None]]${6}"); copied != named {
 		return strings.TrimRight(copied, "\n") + "\n"
 	}
 	return ""
@@ -198,7 +275,12 @@ func (s slotFiles) pythonMarks(pkg, alias string, contract *Contract) error {
 		return err
 	}
 	sources, rows := contract.functions(isSource), map[string]string{}
-	events := slices.DeleteFunc(contract.lists()[eventKind], func(e Tool) bool { return !sources[e.Name] })
+	var events []Tool
+	for _, e := range contract.Events {
+		if sources[e.Name] {
+			events = append(events, Tool{Name: e.Name, Input: e.Input, Output: e.Payload})
+		}
+	}
 	if len(events) != 0 {
 		if err := s.add(pkg+"/events", alias, "the events of alias "+alias, events); err != nil {
 			return err
@@ -213,11 +295,11 @@ func (s slotFiles) pythonMarks(pkg, alias string, contract *Contract) error {
 			marked[method] = t
 		}
 	}
-	resumed := map[string]string{}
-	stub := pkg + "/" + pythonModule + "i"
-	text := pythonMethod.ReplaceAllStringFunc(string(s.files[stub]), func(line string) string {
-		part := pythonMethod.FindStringSubmatch(line)
-		t, ok := marked[part[2]]
+	resumed, stub := map[string]string{}, pkg+"/"+pythonModule+"i"
+	original := string(s.files[stub])
+	text := pythonMethod.ReplaceAllStringFunc(original, func(line string) string {
+		head, tail, _ := strings.Cut(line, ", /")
+		t, ok := marked[head[len("    async def "):len(head)-len("(self")]]
 		if !ok {
 			return line
 		}
@@ -226,7 +308,7 @@ func (s slotFiles) pythonMarks(pkg, alias string, contract *Contract) error {
 			imported[name] = true
 			return "_" + name
 		}
-		f, rest := t.function(), part[3]
+		f, rest := t.function(), ", /"+tail
 		if isRead(f) {
 			marks = append(marks, mark("ReadMark"))
 		}
@@ -237,12 +319,15 @@ func (s slotFiles) pythonMarks(pkg, alias string, contract *Contract) error {
 		if row := rows[t.Name]; row != "" {
 			parameters += ", _event: " + mark("EventMark") + "[_Events." + row + "] = ..."
 			if arguments := pythonArguments.FindStringSubmatch(rest); arguments != nil {
-				if resumed[arguments[1]] = resumable(string(s.files[stub]), arguments[1]); resumed[arguments[1]] != "" {
+				if _, done := resumed[arguments[1]]; !done {
+					resumed[arguments[1]] = resumable(original, arguments[1])
+				}
+				if resumed[arguments[1]] != "" {
 					rest = pythonArguments.ReplaceAllString(rest, "Unpack[_$1]")
 				}
 			}
 		}
-		return part[1] + parameters + rest
+		return head + parameters + rest
 	})
 	if len(imported) == 0 {
 		if len(marked) != 0 {
@@ -258,7 +343,22 @@ func (s slotFiles) pythonMarks(pkg, alias string, contract *Contract) error {
 	if len(events) != 0 {
 		imports += "from .events import Outputs as _Events\n"
 	}
-	at := pythonImports.FindStringIndex(text)[0]
+	at := 0
+	for _, m := range pythonImports.FindAllStringIndex(text, -1) {
+		if !strings.HasPrefix(text[m[0]:], "from __future__ ") {
+			at = m[0]
+			break
+		}
+		if nl := strings.IndexByte(text[m[1]:], '\n'); nl >= 0 {
+			at = m[1] + nl + 1
+		}
+	}
+	if at == 0 {
+		for rest := text; strings.HasPrefix(rest, "#") || strings.HasPrefix(rest, "\n"); {
+			_, rest, _ = strings.Cut(rest, "\n")
+			at = len(text) - len(rest)
+		}
+	}
 	text = text[:at] + imports + text[at:]
 	for _, arguments := range slices.Sorted(maps.Keys(resumed)) {
 		if resumed[arguments] != "" {
@@ -341,13 +441,22 @@ func (client goFile) methods() map[string]goFunction {
 	methods := map[string]goFunction{}
 	for _, decl := range client.Decls {
 		f, ok := decl.(*ast.FuncDecl)
-		if !ok || f.Recv == nil || client.text(f.Recv.List[0].Type) != "Client" {
+		if !ok || f.Recv == nil || client.text(f.Recv.List[0].Type) != "Client" || f.Body == nil || len(f.Type.Params.List) < 2 || f.Type.Results == nil {
 			continue
 		}
 		ast.Inspect(f.Body, func(n ast.Node) bool {
-			if name, ok := n.(*ast.BasicLit); ok && name.Kind == token.STRING {
-				tool, _ := strconv.Unquote(name.Value)
-				methods[tool] = goFunction{Name: f.Name.Name, Input: client.text(f.Type.Params.List[1].Type), Output: client.text(f.Type.Results.List[0].Type)}
+			if call, ok := n.(*ast.CallExpr); ok && len(call.Args) >= 3 {
+				fn := call.Fun
+				if idx, ok := fn.(*ast.IndexExpr); ok {
+					fn = idx.X
+				}
+				if id, ok := fn.(*ast.Ident); ok && (id.Name == "call" || id.Name == "structured") {
+					if lit, ok := call.Args[2].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+						tool, _ := strconv.Unquote(lit.Value)
+						methods[tool] = goFunction{Name: f.Name.Name, Input: client.text(f.Type.Params.List[1].Type), Output: client.text(f.Type.Results.List[0].Type)}
+						return false
+					}
+				}
 			}
 			return true
 		})
@@ -369,44 +478,51 @@ func (f goFile) named() map[string]ast.Expr {
 	return named
 }
 
-// row returns the type of the items in the one list of the output named name.
-func (types goFile) row(name string) (string, error) {
-	named := types.named()
+// row returns the type of the items in the list property of the output named name.
+func (types goFile) row(name, property string, named map[string]ast.Expr) (string, error) {
 	underlying := func(t ast.Expr) ast.Expr {
-		for {
+		for range 100 {
 			switch at := t.(type) {
 			case *ast.StarExpr:
 				t = at.X
-				continue
 			case *ast.Ident:
-				if named[at.Name] != nil {
-					t = named[at.Name]
-					continue
+				if named[at.Name] == nil {
+					return t
 				}
+				t = named[at.Name]
+			default:
+				return t
 			}
-			return t
 		}
+		return nil
 	}
 	if output, ok := underlying(ast.NewIdent(name)).(*ast.StructType); ok {
 		for _, field := range output.Fields.List {
-			if list, ok := underlying(field.Type).(*ast.ArrayType); ok {
-				return types.text(list.Elt), nil
+			if field.Tag != nil {
+				raw, _ := strconv.Unquote(field.Tag.Value)
+				tag, ok := reflect.StructTag(raw).Lookup("json")
+				if fieldName, _, _ := strings.Cut(tag, ","); ok && tag != "-" && fieldName == property {
+					if list, ok := underlying(field.Type).(*ast.ArrayType); ok {
+						return types.text(list.Elt), nil
+					}
+				}
 			}
 		}
 	}
-	return "", fmt.Errorf("%s holds no list", name)
+	return "", fmt.Errorf("%s holds no list property %q", name, property)
 }
 
 // goAbilities writes a client for each thing a caller can do with an app's functions beyond a plain call.
 func (s slotFiles) goAbilities(pkg string, contract *Contract) error {
-	if len(contract.functions(func(f function) bool { return f != (function{}) })) == 0 {
+	if len(contract.functions(func(f function) bool { return f.Task || isRead(f) })) == 0 {
 		return nil
 	}
-	client, clientErr := parsedGo(s.files[pkg+"/client.go"])
-	types, typesErr := parsedGo(s.files[pkg+"/types.go"])
-	if err := errors.Join(clientErr, typesErr); err != nil {
+	client, err := parsedGo(s.files[pkg+"/client.go"])
+	if err != nil {
 		return err
 	}
+	var types goFile
+	var named map[string]ast.Expr
 	data := struct {
 		Package               string
 		MCP                   bool
@@ -415,7 +531,7 @@ func (s slotFiles) goAbilities(pkg string, contract *Contract) error {
 	methods := client.methods()
 	for _, t := range contract.Tools {
 		f, method := t.function(), methods[t.Name]
-		if method.Name == "" || f == (function{}) {
+		if method.Name == "" || (!f.Task && !isRead(f)) {
 			continue
 		}
 		data.MCP = data.MCP || strings.Contains(method.Output, "mcp.")
@@ -425,19 +541,33 @@ func (s slotFiles) goAbilities(pkg string, contract *Contract) error {
 		if isRead(f) {
 			data.Reads = append(data.Reads, method)
 		}
-		if f.Now {
-			row, err := types.row(method.Output)
+		if isSource(f) {
+			if named == nil {
+				if types, err = parsedGo(s.files[pkg+"/types.go"]); err != nil {
+					return err
+				}
+				named = types.named()
+			}
+			output, _ := jsonschema.UnmarshalJSON(bytes.NewReader(t.Output))
+			propName, _, err := listProperty(output)
+			if err != nil {
+				return fmt.Errorf("tool %s is an event source, so its %w", t.Name, err)
+			}
+			row, err := types.row(method.Output, propName, named)
 			if err != nil {
 				return err
 			}
-			method.Row = method.Name + "Row"
-			for declared := types.named(); declared[method.Row] != nil; {
+			for method.Row = method.Name + "Row"; named[method.Row] != nil; {
 				method.Row += "_"
 			}
+			named[method.Row] = &ast.BadExpr{}
 			// Declared beside the output, whose imports the row's type needs too.
 			s.files[pkg+"/types.go"] = fmt.Appendf(s.files[pkg+"/types.go"], "\ntype %s = %s\n", method.Row, row)
 			data.Sources = append(data.Sources, method)
 		}
+	}
+	if len(data.Tasks)+len(data.Reads)+len(data.Sources) == 0 {
+		return nil
 	}
 	file := pkg + "/functions.go"
 	s.write(file, goFunctions, data)

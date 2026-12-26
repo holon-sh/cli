@@ -220,8 +220,11 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 					t.Returns = ""
 				}
 				f := t.Meta.Function.function
-				if f.Effect != effectRead {
-					f.Effect = ""
+				if !isRead(f) {
+					f.Now = false
+					if !t.readOnly() {
+						f.Effect = ""
+					}
 				}
 				t.Annotations = annotated(t.Annotations, f)
 				contract.Tools = append(contract.Tools, t.Tool)
@@ -318,7 +321,7 @@ func Changes(expected, published *Metadata) []string {
 				change = " " + kind.output + " changed"
 			case was.function().Task && !lists[i][now].function().Task:
 				change = " is no longer a task"
-			case (isRead(was.function()) || was.readOnly()) && !isRead(lists[i][now].function()) && !lists[i][now].readOnly():
+			case (isRead(was.function()) || was.readOnly()) && !isRead(lists[i][now].function()) && (lists[i][now].hasFunction() || !lists[i][now].readOnly()):
 				change = " is no longer a read"
 			default:
 				continue
