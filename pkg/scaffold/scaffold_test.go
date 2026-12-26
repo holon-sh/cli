@@ -113,7 +113,7 @@ func TestWriteScaffoldsAnAppInEachLanguage(t *testing.T) {
 			}
 			if lang == typegen.TargetPy {
 				deps, _ := (Project{Dir: dir, Language: lang, Name: "io.github.acme/orders"}).PythonRequirements()
-				if !slices.Equal(deps, []string{"holon-sh>=0.0.1.dev103"}) {
+				if !slices.Equal(deps, []string{"holon-sh>=0.0.1.dev123"}) {
 					t.Errorf("PythonRequirements deps = %v", deps)
 				}
 			}

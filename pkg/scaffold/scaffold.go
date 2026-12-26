@@ -235,7 +235,7 @@ func (p Project) addPackages(data []byte) ([]byte, string, error) {
 }
 
 func (p Project) PythonRequirements() ([]string, []string) {
-	return []string{typegen.PythonRuntime + ">=0.0.1.dev103"}, []string{cliPackage}
+	return []string{typegen.PythonRuntime + ">=0.0.1.dev123"}, []string{cliPackage}
 }
 
 func appendLines(current, more []byte) []byte {
