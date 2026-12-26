@@ -39,10 +39,10 @@ var (
 		language           flong.Target
 		fileModule         string
 	}{
-		TargetTS: {"generated/holon-sh", "//", flong.TargetTypeScript, "holon-sh/ext/files"},
-		TargetUI: {"generated/holon-ui", "//", flong.TargetTypeScript, "holon-ui/ext/files"},
-		TargetPy: {"holon/apps", "#", flong.TargetPython, "holon.ext.files"},
-		TargetGo: {"holon", "//", flong.TargetGo, GoRuntimeModule + "/ext/files"},
+		TargetTS: {"generated/holon-sh", "//", flong.TargetTypeScript, "holon-sh/files"},
+		TargetUI: {"generated/holon-ui", "//", flong.TargetTypeScript, "holon-ui/files"},
+		TargetPy: {"holon/apps", "#", flong.TargetPython, "holon.files"},
+		TargetGo: {"holon", "//", flong.TargetGo, GoRuntimeModule + "/files"},
 	}
 	TypeOnly = []string{
 		slots[TargetTS].directory + "/**/" + typeScriptDeclarations,

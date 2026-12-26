@@ -189,7 +189,7 @@ export default server;
 `)
 	put(t, app, "main.ts", `import type { Tools } from "holon-sh/runtime";
 import { apps, createApps, type Apps, type Contracts, type Inputs, type InputTypes, type Outputs, type OutputTypes, type Resources } from "#holon-sh";
-import { downloads } from "holon-sh/ext/files";
+import { downloads } from "holon-sh/files";
 const input: Inputs["orders"]["get_order"] = { id: "1" };
 const { caller }: Outputs["orders"]["get_order"] = await apps.orders.get_order(input);
 const read: Resources["orders"]["orders://summary"] = await apps.orders.resources["orders://summary"].read();
@@ -323,7 +323,7 @@ async def get_order(id: str) -> str:
 from holon.app import App
 from holon.apps import Apps, Inputs, InputTypes, Outputs, OutputTypes, apps, create_apps
 from holon.client import ToolCall, prepare
-from holon.ext.files import File
+from holon.files import File
 TYPES = (InputTypes.orders, OutputTypes.orders, Inputs.pet_shop.getPet, apps.class_.lookup)
 FIND: ToolCall = prepare(apps.class_.find, order=1)
 reader = App("example.com/reader", version="1.0.0", description="Reads orders.")
@@ -384,7 +384,7 @@ func TestGoClients(t *testing.T) {
 import (
 	"context"; "fmt"; "log"; "os"; "strings"
 	holon "github.com/holon-sh/sdk-go"
-	"github.com/holon-sh/sdk-go/ext/files"
+	"github.com/holon-sh/sdk-go/files"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"example.com/shop/holon/orders"; "example.com/shop/holon/petshop"
 )
