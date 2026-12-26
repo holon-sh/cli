@@ -116,7 +116,7 @@ func newCommands(config commandConfig) []*cobra.Command {
 			Long:    "Deploy every app, or the named apps and their required dependencies, to production. Production apps this deploy does not name keep running; holon app remove removes one.\n\n" + appsHelp,
 			Example: "  # Deploy every app in holon.yaml\n  holon deploy\n\n  # Deploy an app and the apps it requires\n  holon deploy chat\n\n  # Deploy an app from a directory, then let anyone call it\n  holon deploy notes=../notes\n  holon access set notes public --env prod",
 			RunE: func(cmd *cobra.Command, _ []string) error {
-				return runDeploy(cmd.Context(), config.apps, cmd.OutOrStdout(), config)
+				return runDeploy(cmd.Context(), cmd.OutOrStdout(), config)
 			},
 		}, &config, "Deployment ready"), &config),
 		newLogsCommand(&config),
@@ -188,7 +188,7 @@ func newDevCommand(config *commandConfig) *cobra.Command {
 				}
 				opts.ttl = new(int64(ttl / time.Second))
 			}
-			return runDev(cmd.Context(), config.apps, cmd.OutOrStdout(), cmd.ErrOrStderr(), *config, opts)
+			return runDev(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), *config, opts)
 		},
 	}
 	cmd.Flags().BoolVar(&detached, "detach", false, "Exit after readiness and retain the session until its fixed expiry")

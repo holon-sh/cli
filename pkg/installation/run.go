@@ -110,7 +110,7 @@ func resolveManifestFile(file, workDir string) (manifestSpec, error) {
 	return spec, nil
 }
 
-func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config commandConfig, devOpts devOptions) error {
+func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig, devOpts devOptions) error {
 	resultWriter := stdout
 	if devOpts.json {
 		stdout = stderr
@@ -124,7 +124,7 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 	options := config.buildOptions(manager, protocol.DevHost)
 	var session, stored protocol.SessionResponse
 	if devOpts.ttl == nil {
-		if name, err := clientutil.ReadRegularFile(manager.sessionRecordPath(config.manifest, apps), "", maxStateBytes); err == nil &&
+		if name, err := clientutil.ReadRegularFile(manager.sessionRecordPath(config.manifest, config.apps), "", maxStateBytes); err == nil &&
 			manager.Call(ctx, protocol.DevHost, protocol.ToolRenewSession, protocol.SessionRequest{Session: string(name)}, &session) == nil {
 			stored = session
 		} else {
@@ -135,12 +135,12 @@ func runDev(ctx context.Context, apps []string, stdout, stderr io.Writer, config
 			return err
 		}
 	}
-	resolved, err := resolveManifest(ctx, options, config.manifest, stored.Apps, apps...)
+	resolved, err := resolveManifest(ctx, options, config.manifest, stored.Apps, config.apps...)
 	if err != nil {
 		return err
 	}
 	dev := &devLoop{
-		buildOptions: options, auth: config.Auth, apps: config.apps, watch: config.watch, manifest: resolved, started: time.Now(),
+		buildOptions: options, originFlag: config.Auth.Origin, apps: config.apps, watch: config.watch, manifest: resolved, started: time.Now(),
 		session: session, attached: devOpts.ttl == nil, bases: map[string]baseOverlay{}, uploads: map[string]*imageUpload{}, sent: map[string]heldSource{}, hooked: map[string]string{},
 		prepared: map[string]*typegen.Prepared{}, served: map[string]bool{},
 	}
@@ -285,7 +285,7 @@ func terminalCondition(condition protocol.Condition) bool {
 	}, condition.Reason)
 }
 
-func runDeploy(ctx context.Context, selection []string, stdout io.Writer, config commandConfig) error {
+func runDeploy(ctx context.Context, stdout io.Writer, config commandConfig) error {
 	defer config.output.measure("production", "deploy")()
 	config.output.status("", deployingApps, ansi.ProgramStateWorking)
 	manager, err := NewClient(ctx, config.Auth)
@@ -298,7 +298,7 @@ func runDeploy(ctx context.Context, selection []string, stdout io.Writer, config
 		return err
 	}
 	options := config.buildOptions(manager, protocol.AdminHost)
-	resolved, err := resolveManifest(ctx, options, config.manifest, current.Apps, selection...)
+	resolved, err := resolveManifest(ctx, options, config.manifest, current.Apps, config.apps...)
 	var revision *protocol.Revision
 	if err == nil {
 		revision, err = sourceRevision(ctx, resolved.Apps)

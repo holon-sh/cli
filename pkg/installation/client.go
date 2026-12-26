@@ -188,7 +188,7 @@ func newLocalAuthManager(config ClientConfig) (*Client, error) {
 	dir, err := clientConfigDir(config.ConfigDir)
 	var origin string
 	if err == nil {
-		origin, err = resolveOrigin(config, dir)
+		origin, err = resolveOrigin(config, dir, nil)
 	}
 	if err != nil {
 		return nil, err
@@ -694,17 +694,20 @@ func clientConfigDir(override string) (string, error) {
 	return filepath.Join(dir, "holon"), nil
 }
 
-func resolveOrigin(auth ClientConfig, dir string) (string, error) {
+func resolveOrigin(auth ClientConfig, dir string, manifestOrigin *string) (string, error) {
 	origin := cmp.Or(auth.Origin, os.Getenv("HOLON_ORIGIN"))
 	if origin == "" && !auth.noManifest {
-		project, err := resolveManifestFile(auth.file, ".")
-		if err != nil {
-			return "", err
+		if manifestOrigin == nil {
+			project, err := resolveManifestFile(auth.file, ".")
+			if err != nil {
+				return "", err
+			}
+			manifestOrigin = &project.Origin
 		}
-		if project.Origin != "" && (os.Getenv("HOLON_CLIENT_SECRET") != "" || os.Getenv("HOLON_ID_TOKEN") != "") {
+		if *manifestOrigin != "" && (os.Getenv("HOLON_CLIENT_SECRET") != "" || os.Getenv("HOLON_ID_TOKEN") != "") {
 			return "", errors.New("HOLON_CLIENT_* and HOLON_ID_TOKEN go only to the installation HOLON_ORIGIN or --origin names, not to the origin in holon.yaml; set HOLON_ORIGIN")
 		}
-		origin = project.Origin
+		origin = *manifestOrigin
 	}
 	if origin != "" {
 		return manifest.CanonicalOrigin(origin)
@@ -730,8 +733,10 @@ func resolveOrigin(auth ClientConfig, dir string) (string, error) {
 	return manifest.CanonicalOrigin(config.Origin)
 }
 
+func (m *Client) configDir() string { return filepath.Dir(filepath.Dir(m.statePath)) }
+
 func (m *Client) saveOrigin() error {
-	path := filepath.Join(filepath.Dir(filepath.Dir(m.statePath)), "config.json")
+	path := filepath.Join(m.configDir(), "config.json")
 	data, _ := json.Marshal(map[string]string{"origin": m.baseURL})
 	if err := writePrivateFile(path, true, data); err != nil {
 		return fmt.Errorf("save Holon configuration %s: %w", path, err)
