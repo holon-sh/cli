@@ -92,7 +92,8 @@ func TestMemory(t *testing.T) {
 			out, prompt, err string
 		}{
 			{config: onCloud, args: "set chat 1GiB", set: []any{"chat", "1Gi"}, out: "chat has 1GiB memory in every development session"},
-			{config: onCloud, args: "delete chat", set: []any{"chat", nil}, out: "chat has default memory"},
+			{config: onCloud, args: "delete gone", set: []any{"gone", nil}, out: "gone has default memory"},
+			{config: onCloud, args: "set chat B", err: "the memory is empty"},
 			{config: onCloud, args: "set chta 1GiB", err: "app chta is not in any development session"},
 			{config: onCloud, args: "set chat 3GiB --env prod", stdin: "y\n", set: []any{change{"p1", "chat", 2, 3}}, out: "chat gets 3 GiB of memory", prompt: "This adds $9 a month. [y/N]"},
 			{config: onCloud, args: "set chat 3GiB --env prod", err: "not confirmed", prompt: "This adds $9 a month. [y/N]"},
