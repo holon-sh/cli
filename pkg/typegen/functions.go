@@ -21,8 +21,8 @@ const (
 	effectRead  = "read"
 )
 
-// A function is what an app declares of a function that callers other than a plain call rely on: Task if it can be started
-// as a task, and Now if it is an event source. Effect is "read" for a read, which can be watched, and empty otherwise.
+// A function is what an app declares of a function that callers other than a plain call rely on: Task if it starts a task,
+// and Now if it is an event source. Effect is "read" for a read, which can be watched if it is no task, and empty otherwise.
 //
 // A contract carries it in the tool's annotations, since released CLIs refuse a tool with a member they do not know.
 type function struct {

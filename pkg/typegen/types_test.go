@@ -449,7 +449,7 @@ func TestTypeScriptFunctions(t *testing.T) {
 	generateReports(t, app, TargetUI)
 	put(t, app, "main.ts", `import { apps } from "#holon-sh";
 import { connect } from "#holon-ui";
-import type { Task } from "holon-sh/runtime";
+import type { Task } from "holon-sh/tasks";
 const { signal } = new AbortController();
 const run: Task<{ url: string }> = await apps.reports.export_orders.start({ store: "sf" });
 const { url }: { url: string } = await run.result({ signal });
@@ -478,12 +478,13 @@ func TestPythonFunctions(t *testing.T) {
 	app := pythonApp(t)
 	generateReports(t, app, TargetPy)
 	put(t, app, "main.py", `from holon.apps import Outputs, apps
-from holon.client import Done, Task, Working, prepare, start, subscribe, task, watch
+from holon.client import prepare, subscribe, watch
+from holon.tasks import Completed, Task, Working, start
 async def main(saved: str | None) -> None:
     held: str = (await apps.reports.export_orders(store="sf"))["url"]
     run: Task[Outputs.reports.export_orders] = await start(apps.reports.export_orders, store="sf")
-    match await task(apps.as_app().reports.export_orders, run.id).status():
-        case Done(value=export):
+    match await Task(apps.as_app().reports.export_orders, run.id).status():
+        case Completed(value=export):
             print(export["url"].strip(), held)
         case Working(message=message):
             print(message)
@@ -499,9 +500,9 @@ async def main(saved: str | None) -> None:
     print(prepare(apps.reports.export_orders, store="sf"), prepare(apps.shop.export_orders, store="sf"))
 `)
 	accepts(t, app)
-	rejectsEachLine(t, app, "wrong.py", "from holon.apps import apps\nfrom holon.client import start, subscribe, task, watch\nasync def wrong() -> None:\n",
+	rejectsEachLine(t, app, "wrong.py", "from holon.apps import apps\nfrom holon.client import subscribe, watch\nfrom holon.tasks import Task, start\nasync def wrong() -> None:\n",
 		`    apps.reports.export_orders(store="sf")`, `    apps.reports.orders(store="sf")`,
-		`    await start(apps.reports.pack, id="1")`, `    task(apps.reports.orders, "1")`, `    await start(apps.reports.export_orders, shop="sf")`,
+		`    await start(apps.reports.pack, id="1")`, `    Task(apps.reports.orders, "1")`, `    await start(apps.reports.export_orders, shop="sf")`,
 		`    watch(apps.reports.pack, id="1")`, `    watch(apps.reports.export_orders, store="sf")`, `    watch(apps.reports.look)`, `    watch(apps.reports.summary)`,
 		`    (await (await start(apps.reports.export_orders, store="sf")).result())["total"]`,
 		`    await subscribe(apps.reports.orders, store="sf")`, `    await start(apps.shop.export_orders, store="sf")`,
