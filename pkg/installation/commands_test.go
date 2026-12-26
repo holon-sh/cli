@@ -167,7 +167,7 @@ func TestMachineCredentials(t *testing.T) {
 					assertOrigin(t, r, testHost)
 					writeJSON(w, protocol.Info{
 						Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}, Version: "test",
-						OAuth: &protocol.OAuthInfo{Issuer: "https://identity.example/realm", AdminAudience: testAdminOrigin, CLIClientID: "human-cli"},
+						OAuth: &protocol.OAuthInfo{Issuer: "https://identity.example/realm", AdminAudience: adminAudience(testOrigin), CLIClientID: "human-cli"},
 					})
 				})
 				mux.HandleFunc("/realm/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {

@@ -306,7 +306,9 @@ func (f *reloadFixture) dev(args ...string) {
 	ctx, cancel := context.WithCancel(f.t.Context())
 	f.stdout, f.stderr = &observedOutput{}, &observedOutput{}
 	done := make(chan error, 1)
-	go func() { done <- executeCommand(ctx, append([]string{"dev"}, args...), f.stdout, f.stderr, f.harness.run) }()
+	go func() {
+		done <- executeCommand(ctx, append([]string{"dev"}, args...), f.stdout, f.stderr, f.harness.run)
+	}()
 	f.stop = sync.OnceValue(func() error { cancel(); return <-done })
 }
 

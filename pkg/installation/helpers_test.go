@@ -50,7 +50,6 @@ const (
 	buildSessionName = "build-session"
 	testHost         = "apps.example"
 	testOrigin       = "https://" + testHost
-	testAdminOrigin  = "https://admin." + testHost
 	testRegistry     = "registry.example"
 	tokenLife        = 5 * time.Minute
 	servedContract   = `{"serverInfo":{"name":"example.com/alpha","version":"1","description":"alpha"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"lookup","inputSchema":{"type":"object"}}]}]}}}`
@@ -101,6 +100,11 @@ func assertOrigin(t *testing.T, r *http.Request, want string) {
 	if r.Host != want {
 		t.Errorf("request host = %q, want %q", r.Host, want)
 	}
+}
+
+func adminAudience(origin string) string {
+	a, _ := protocol.HostOrigin(origin, protocol.AdminHost, "")
+	return a
 }
 
 func toolName(r *http.Request) string { return r.Header.Get("Mcp-Name") }
@@ -240,6 +244,51 @@ func (w *observedOutput) String() string {
 	return w.buffer.String()
 }
 
+func mountDeviceAuth(t *testing.T, mux *http.ServeMux, issuer string, check func(*http.Request), tokenHandler http.HandlerFunc) {
+	t.Helper()
+	base := strings.TrimSuffix(issuer, "/")
+	mux.HandleFunc(protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
+		check(r)
+		writeJSON(w, protocol.Info{
+			Installation: protocol.InstallationReference{Origin: "https://" + r.Host, UID: "test-installation"}, Version: "test",
+			OAuth: &protocol.OAuthInfo{Issuer: issuer, AdminAudience: adminAudience(base), CLIClientID: "cli-test"},
+		})
+	})
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, map[string]any{
+			"issuer": issuer, "token_endpoint": base + "/token-exchange",
+			"device_authorization_endpoint": base + "/device-authorization", "revocation_endpoint": base + "/revoke",
+		})
+	})
+	mux.HandleFunc("/revoke", func(_ http.ResponseWriter, r *http.Request) {
+		check(r)
+		if r.FormValue("client_id") != "cli-test" || r.FormValue("token_type_hint") != "refresh_token" || r.FormValue("token") == "" {
+			t.Errorf("unexpected revocation form: %s", r.Form.Encode())
+		}
+	})
+	mux.HandleFunc("/device-authorization", func(w http.ResponseWriter, r *http.Request) {
+		check(r)
+		if r.FormValue("client_id") != "cli-test" || r.Form.Has("resource") || r.FormValue("audience") != "" {
+			t.Errorf("unexpected device request form: %s", r.Form.Encode())
+		}
+		writeJSON(w, map[string]any{
+			"device_code": "device-secret", "user_code": "ABCD-EFGH",
+			"verification_uri": issuer + "/activate", "expires_in": 3600, "interval": 1,
+		})
+	})
+	mux.HandleFunc("/token-exchange", func(w http.ResponseWriter, r *http.Request) {
+		check(r)
+		valid := !r.Form.Has("resource")
+		if r.FormValue("grant_type") == "refresh_token" {
+			valid = len(r.Form["resource"]) == 1
+		}
+		if !valid || r.FormValue("audience") != "" {
+			t.Errorf("unexpected token request target: %s", r.Form.Encode())
+		}
+		tokenHandler(w, r)
+	})
+}
+
 func executeCommand(ctx context.Context, args []string, stdout, stderr io.Writer, config commandConfig) error {
 	return executeCommandWithInput(ctx, args, nil, stdout, stderr, config)
 }
@@ -355,51 +404,12 @@ func newRunHarness(t *testing.T) *runHarness {
 		}
 		writeJSON(w, grant)
 	}, protocol.ToolUploadGrant)
-	check := func(r *http.Request) {
+	mountDeviceAuth(t, h.mux, testOrigin+"/", func(r *http.Request) {
 		assertOrigin(t, r, testHost)
 		if h.onAuth != nil {
 			h.onAuth(r)
 		}
-	}
-	issuer := testOrigin + "/"
-	h.mux.HandleFunc(protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
-		check(r)
-		writeJSON(w, protocol.Info{
-			Installation: protocol.InstallationReference{Origin: "https://" + r.Host, UID: "test-installation"}, Version: "test",
-			OAuth: &protocol.OAuthInfo{Issuer: issuer, AdminAudience: testAdminOrigin, CLIClientID: "cli-test"},
-		})
-	})
-	h.mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, map[string]any{
-			"issuer": issuer, "token_endpoint": testOrigin + "/token-exchange",
-			"device_authorization_endpoint": testOrigin + "/device-authorization", "revocation_endpoint": testOrigin + "/revoke",
-		})
-	})
-	h.mux.HandleFunc("/revoke", func(_ http.ResponseWriter, r *http.Request) {
-		check(r)
-		if r.FormValue("client_id") != "cli-test" || r.FormValue("token_type_hint") != "refresh_token" || r.FormValue("token") == "" {
-			t.Errorf("unexpected revocation form: %s", r.Form.Encode())
-		}
-	})
-	h.mux.HandleFunc("/device-authorization", func(w http.ResponseWriter, r *http.Request) {
-		check(r)
-		if r.FormValue("client_id") != "cli-test" || r.Form.Has("resource") || r.FormValue("audience") != "" {
-			t.Errorf("unexpected device request form: %s", r.Form.Encode())
-		}
-		writeJSON(w, map[string]any{
-			"device_code": "device-secret", "user_code": "ABCD-EFGH",
-			"verification_uri": issuer + "/activate", "expires_in": 3600, "interval": 1,
-		})
-	})
-	h.mux.HandleFunc("/token-exchange", func(w http.ResponseWriter, r *http.Request) {
-		check(r)
-		valid := !r.Form.Has("resource")
-		if r.FormValue("grant_type") == "refresh_token" {
-			valid = len(r.Form["resource"]) == 1
-		}
-		if !valid || r.FormValue("audience") != "" {
-			t.Errorf("unexpected token request target: %s", r.Form.Encode())
-		}
+	}, func(w http.ResponseWriter, r *http.Request) {
 		if h.onToken != nil {
 			h.onToken(w, r)
 			return
