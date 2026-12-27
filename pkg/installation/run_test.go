@@ -602,7 +602,7 @@ func TestDeployBindingsAndProvider(t *testing.T) {
 			i := slices.IndexFunc(builds.calls, func(c buildCall) bool { return c.app == "consumer" && c.build.Freeze != nil })
 			freeze := builds.calls[i]
 			builds.mu.Unlock()
-			if !slices.Contains(freeze.build.Run, "hooks/pre-deploy.py") || hasClient(freeze.files, "holon_apps/db", "") {
+			if !slices.Contains(freeze.build.Run, "hooks/pre-deploy.py") || hasClient(freeze.files, "holon/apps/db", "") {
 				t.Fatalf("consumer freeze = %+v", freeze)
 			}
 			for _, check := range []struct {

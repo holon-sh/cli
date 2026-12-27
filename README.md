@@ -67,7 +67,7 @@ Call the server. A wrong tool name or argument is a type error.
 <summary><h4>Python</h4></summary>
 
 ```python
-from holon_apps import apps
+from holon.apps import apps
 
 await apps.huggingface.hub_repo_details(repo_ids=["openai/gpt-oss-120b"])
 
@@ -111,7 +111,7 @@ An app's function has more than a plain call when its declaration says so. A tas
 <summary><h4>Python</h4></summary>
 
 ```python
-from holon_apps import apps
+from holon.apps import apps
 
 run = await apps.reports.export_orders.start(store="sf")
 report = await run.result()
@@ -174,7 +174,7 @@ holon types check foo -s bar/server.py
 <summary><h4>Python</h4></summary>
 
 ```python
-from holon_apps import apps
+from holon.apps import apps
 
 greeting = await apps.bar.greet(name="world")
 greeting["result"]

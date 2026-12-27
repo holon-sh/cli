@@ -41,7 +41,7 @@ var (
 	}{
 		TargetTS: {"generated/holon-sh", "//", flong.TargetTypeScript, "holon-sh"},
 		TargetUI: {"generated/holon-ui", "//", flong.TargetTypeScript, "holon-ui/files"},
-		TargetPy: {"holon_apps", "#", flong.TargetPython, "holon"},
+		TargetPy: {"holon/apps", "#", flong.TargetPython, "holon.app"},
 		TargetGo: {"holon", "//", flong.TargetGo, GoRuntimeModule + "/files"},
 	}
 	TypeOnly = []string{
@@ -77,11 +77,7 @@ func slotDirectory(dir, target string) string {
 }
 
 func readSlot(dir, target string) (map[string][]byte, error) {
-	return readSlotDir(slotDirectory(dir, target), slots[target].comment)
-}
-
-func readSlotDir(directory, comment string) (map[string][]byte, error) {
-	files := map[string][]byte{}
+	directory, files := slotDirectory(dir, target), map[string][]byte{}
 	return files, filepath.WalkDir(directory, func(p string, entry fs.DirEntry, err error) error {
 		switch {
 		case err != nil:
@@ -98,7 +94,7 @@ func readSlotDir(directory, comment string) (map[string][]byte, error) {
 			}
 		}
 		line, _, _ := bytes.Cut(text, []byte("\n"))
-		if by, ok := strings.CutPrefix(string(line), comment+" "); !ok || by != header && by != flongHeader {
+		if by, ok := strings.CutPrefix(string(line), slots[target].comment+" "); !ok || by != header && by != flongHeader {
 			return fmt.Errorf("refusing to overwrite %s, which has no generated-code header; move or delete it", p)
 		}
 		name, _ := filepath.Rel(directory, p)
@@ -107,28 +103,11 @@ func readSlotDir(directory, comment string) (map[string][]byte, error) {
 	})
 }
 
-func removeLegacyPythonSlot(dir string) {
-	holonDir := filepath.Join(dir, "holon")
-	if info, err := os.Lstat(holonDir); err != nil || !info.IsDir() {
-		return
-	}
-	legacy := filepath.Join(holonDir, "apps")
-	if info, err := os.Lstat(legacy); err != nil || !info.IsDir() {
-		return
-	}
-	if _, err := readSlotDir(legacy, "#"); err != nil {
-		return
-	}
-	if os.RemoveAll(legacy) == nil {
-		_ = os.Remove(holonDir)
-	}
-}
-
 func validateSlot(dir, target string) (map[string][]byte, error) {
 	if target == TargetPy {
-		for _, name := range []string{"holon_apps.py", "holon.py", filepath.Join("holon", "__init__.py")} {
+		for _, name := range []string{"holon.py", filepath.Join("holon", "__init__.py")} {
 			if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
-				return nil, fmt.Errorf("%s shadows a Python package required by generated clients; remove or rename it before generating types", name)
+				return nil, fmt.Errorf("%s shadows the holon namespace package; remove it before generating types", name)
 			} else if !errors.Is(err, os.ErrNotExist) {
 				return nil, err
 			}
@@ -153,14 +132,8 @@ func validateSlot(dir, target string) (map[string][]byte, error) {
 
 func writeSlot(dir, target string, files map[string][]byte) error {
 	written, err := validateSlot(dir, target)
-	if err != nil {
+	if err != nil || maps.EqualFunc(written, files, bytes.Equal) {
 		return err
-	}
-	if maps.EqualFunc(written, files, bytes.Equal) {
-		if target == TargetPy {
-			removeLegacyPythonSlot(dir)
-		}
-		return nil
 	}
 	directory := slotDirectory(dir, target)
 	parent := filepath.Dir(directory)
@@ -195,9 +168,6 @@ func writeSlot(dir, target string, files map[string][]byte) error {
 			err = errors.Join(err, os.Rename(backup, directory))
 		}
 		return err
-	}
-	if target == TargetPy {
-		removeLegacyPythonSlot(dir)
 	}
 	return os.RemoveAll(backup)
 }

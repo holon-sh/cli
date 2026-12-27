@@ -59,11 +59,11 @@ var (
 	wildcardVersion          = regexp.MustCompile(`(^|\.)[xX](\.|$)`)
 	notKey                   = regexp.MustCompile(`[^a-z0-9-]+`)
 	serverMention            = regexp.MustCompile(`(?i)mcp|modelcontextprotocol`)
-	serverSource             = regexp.MustCompile(`(?m)["'](?:(?:npm:)?@modelcontextprotocol/(?:sdk/)?server\b[^"']*|fastmcp)["']|^\s*(?:from|import)\s+(?:mcp(?:\.|\s+import\s+)server|fastmcp)\b|\b(?:mcp\.NewServer|holon\.NewApp)\(|^\s*from\s+holon\s+import\s+(?:\([^)]*\bApp\b[^)]*\)|[^\n#]*\bApp\b)`)
+	serverSource             = regexp.MustCompile(`(?m)["'](?:(?:npm:)?@modelcontextprotocol/(?:sdk/)?server\b[^"']*|fastmcp)["']|^\s*(?:from|import)\s+(?:mcp(?:\.|\s+import\s+)server|fastmcp)\b|\b(?:mcp\.NewServer|holon\.NewApp)\(|^\s*from\s+holon\.app\s+import\s+(?:\([^)]*\bApp\b[^)]*\)|[^\n#]*\bApp\b)`)
 	tsHolonImport            = regexp.MustCompile(`(?s)\bimport\s*\{([^}]*)\}\s*from\s*["']holon-sh["']`)
 	tsHolonRoot              = regexp.MustCompile(`["']holon-sh["']`)
 	tsNewApp                 = regexp.MustCompile(`\bnew\s+(?:\w+\.)?App\(`)
-	pyImportHolon            = regexp.MustCompile(`(?m)^\s*import\s+holon\b`)
+	pyImportHolon            = regexp.MustCompile(`(?m)^\s*(?:import\s+holon\.|from\s+holon\s+import\s+)app\b`)
 	pyCallApp                = regexp.MustCompile(`\bApp\(`)
 	goServerCtors            = map[string]string{GoRuntimeModule: "NewApp", "github.com/modelcontextprotocol/go-sdk/mcp": "NewServer"}
 	scriptImport             = regexp.MustCompile(`\b(?:from|import|require)\s*\(?\s*["'](\.[^"']+)["']`)

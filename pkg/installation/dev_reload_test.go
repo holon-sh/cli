@@ -1196,7 +1196,7 @@ func TestDevSendsClientsAndPagesOnFirstStart(t *testing.T) {
 func TestDevSendsOwnClientOnFirstStart(t *testing.T) {
 	files := map[string]string{
 		manifestFileName:       alphaManifest + betaApp,
-		"alpha/server.py":      "import mcp\nfrom holon_apps import apps\n",
+		"alpha/server.py":      "import mcp\nfrom holon.apps import apps\n",
 		"alpha/pyproject.toml": alphaProject + "dependencies = [\"holon-sh\"]\n",
 		"beta/server.ts":       "import { apps } from \"#holon-sh\";\nimport { McpServer } from \"@modelcontextprotocol/server\";\n",
 		"beta/package.json":    `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`,
@@ -1218,8 +1218,8 @@ func TestDevSendsOwnClientOnFirstStart(t *testing.T) {
 		if data, err := os.ReadFile(filepath.Join(f.root, "beta", "generated", "holon-sh", "tools", "beta", "index.d.mts")); err != nil || !bytes.Contains(data, []byte("lookup")) {
 			t.Fatalf("beta local own client missing served tools: %q, %v", data, err)
 		}
-		if len(alphaSends) < 2 || len(alphaSends[0]["holon_apps/__init__.py"]) == 0 || alphaSends[0]["holon_apps/alpha/__init__.py"] != nil || !hasClient(alphaSends[len(alphaSends)-1], "holon_apps", "lookup") {
-			t.Fatalf("alpha sends = %d, want unread holon_apps client on first send and lookup on last send", len(alphaSends))
+		if len(alphaSends) < 2 || len(alphaSends[0]["holon/apps/__init__.py"]) == 0 || alphaSends[0]["holon/apps/alpha/__init__.py"] != nil || !hasClient(alphaSends[len(alphaSends)-1], "holon/apps", "lookup") {
+			t.Fatalf("alpha sends = %d, want unread holon/apps client on first send and lookup on last send", len(alphaSends))
 		}
 	})
 }

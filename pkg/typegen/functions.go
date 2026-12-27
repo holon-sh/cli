@@ -309,7 +309,7 @@ func (s slotFiles) pythonClient(pkg, alias, className string, contract *Contract
 		case "file":
 			out, stubOut = "_File", "_File"
 			holonImports["File as _File"] = true
-			clientImports = append(clientImports, "from holon import File as _File")
+			clientImports = append(clientImports, "from holon.app import File as _File")
 		case "value":
 			valType, ok := pythonTypedDictField(preamble, sig.ret, "result")
 			if !ok {
@@ -355,7 +355,7 @@ func (s slotFiles) pythonClient(pkg, alias, className string, contract *Contract
 	}
 	stubImports := []string{"import builtins as _builtins", "import typing as _typing"}
 	if len(holonImports) > 0 {
-		stubImports = append(stubImports, "from holon import "+strings.Join(slices.Sorted(maps.Keys(holonImports)), ", "))
+		stubImports = append(stubImports, "from holon.app import "+strings.Join(slices.Sorted(maps.Keys(holonImports)), ", "))
 	}
 	if len(emittedEvents) > 0 {
 		stubImports = append(stubImports, "from . import events as _events")
@@ -385,7 +385,7 @@ func (s slotFiles) pythonClient(pkg, alias, className string, contract *Contract
 		s.files[clientPath] = []byte(replacePythonOutputs(prependPythonImports(string(s.files[clientPath]), clientImports), stubOutputs))
 		pyMod := string(s.files[pyPath])
 		if hasFile {
-			pyMod = prependPythonImports(pyMod, []string{"from holon import File as _File"})
+			pyMod = prependPythonImports(pyMod, []string{"from holon.app import File as _File"})
 		}
 		s.files[pyPath] = []byte(replacePythonOutputs(pyMod, pyOutputs))
 	}

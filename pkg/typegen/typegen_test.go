@@ -681,9 +681,10 @@ func TestAppConsumerFindsTheOwnServer(t *testing.T) {
 		{"a web server beside an MCP server and a page", map[string]string{"server.js": "import \"./server/server.ts\";", "src/page.ts": node, "server/server.ts": node}, "server", false},
 		{"a compiled binary named server", map[string]string{"server": ""}, "", false},
 		{"two servers", map[string]string{"server.py": pythonProvider, "server/server.py": pythonProvider}, "", true},
-		{"a Python client of holon_apps", map[string]string{"server.py": "from holon import File, Working\nfrom holon_apps import apps\nimport .tools\nprint(apps)\n"}, "", false},
-		{"a Python app", map[string]string{"server.py": "from holon import (\n    App,\n    ToolError,\n)\napp = App('orders')\n"}, ".", false},
-		{"a Python entry whose imports lead to its app", map[string]string{"src/server.py": "from .orders import app\n", "src/orders/__init__.py": "from . import (\n    listing as app,\n)\nimport shop.stock\n", "src/orders/listing.py": "", "shop/stock.py": "", "shop/__init__.py": "from holon import App\n"}, ".", false},
+		{"a Python client of holon.apps", map[string]string{"server.py": "from holon.app import File, Working\nfrom holon.apps import apps\nimport .tools\nprint(apps)\n"}, "", false},
+		{"a Python app", map[string]string{"server.py": "from holon.app import (\n    App,\n    ToolError,\n)\napp = App('orders')\n"}, ".", false},
+		{"a Python app that imports the module", map[string]string{"server.py": "from holon import app as sdk\napp = sdk.App('orders')\n"}, ".", false},
+		{"a Python entry whose imports lead to its app", map[string]string{"src/server.py": "from .orders import app\n", "src/orders/__init__.py": "from . import (\n    listing as app,\n)\nimport shop.stock\n", "src/orders/listing.py": "", "shop/stock.py": "", "shop/__init__.py": "from holon.app import App\n"}, ".", false},
 		{"a TypeScript app", map[string]string{"server.ts": "import { App, context } from \"holon-sh\";\nexport default new App();\n"}, ".", false},
 		{"a TypeScript client of holon-sh/runtime", map[string]string{"server.ts": "import { apps } from \"#holon-sh\";\nimport { ToolCallError } from \"holon-sh/runtime\";\nimport { context } from \"holon-sh\";\nconsole.log(apps, ToolCallError, context);\n"}, "", false},
 		{"a TypeScript client with type-only App import", map[string]string{"server.ts": "import { type App, context } from \"holon-sh\";\nimport type { App as A } from \"holon-sh\";\nexport type T = [App, A];\nconsole.log(context);\n"}, "", false},
@@ -793,11 +794,10 @@ func TestGenerateKeepsFilesItDidNotWrite(t *testing.T) {
 		{target: TargetTS, name: "generated/holon-sh/tools/gone/index.mjs", text: "//" + generated},
 		{target: TargetTS, name: "elsewhere/holon-sh/index.mjs", text: "//" + generated, link: "generated", to: "elsewhere", kept: true},
 		{target: TargetTS, name: "index.mjs", text: "//" + generated, link: "generated/holon-sh/index.mjs", to: "index.mjs", kept: true},
-		{target: TargetPy, name: "holon_apps.py", text: mine, kept: true},
 		{target: TargetPy, name: "holon.py", text: mine, kept: true},
 		{target: TargetPy, name: "holon/__init__.py", text: mine, kept: true},
-		{target: TargetPy, name: "holon_apps/orders/__pycache__/x.pyc", text: mine},
-		{target: TargetPy, name: "holon_apps/orders/__init__.py", text: "#" + generated},
+		{target: TargetPy, name: "holon/apps/orders/__pycache__/x.pyc", text: mine},
+		{target: TargetPy, name: "holon/apps/orders/__init__.py", text: "#" + generated},
 		{target: TargetGo, name: "holon/apps/orders/__init__.py", text: "#" + generated, kept: true},
 	} {
 		dir := t.TempDir()
@@ -811,29 +811,6 @@ func TestGenerateKeepsFilesItDidNotWrite(t *testing.T) {
 			t.Errorf("%+v: %v", tc, err)
 		}
 	}
-	t.Run("legacy holon/apps cleanup", func(t *testing.T) {
-		for _, tc := range []struct {
-			name       string
-			files      map[string]string
-			wantLegacy bool
-			wantHolon  bool
-		}{
-			{"generated only", map[string]string{"holon/apps/__init__.py": "#" + generated}, false, false},
-			{"user file inside legacy", map[string]string{"holon/apps/mine.py": mine}, true, true},
-			{"sibling in holon dir", map[string]string{"holon/apps/__init__.py": "#" + generated, "holon/other.py": mine}, false, true},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				dir := t.TempDir()
-				testfiles.Write(t, dir, tc.files)
-				ok(t, writeSlot(dir, TargetPy, map[string][]byte{"__init__.py": []byte("# " + header + "\n")}))
-				_, legacyErr := os.Lstat(filepath.Join(dir, "holon/apps"))
-				_, holonErr := os.Lstat(filepath.Join(dir, "holon"))
-				if (legacyErr == nil) != tc.wantLegacy || (holonErr == nil) != tc.wantHolon {
-					t.Fatalf("legacy exists=%t (want %t), holon exists=%t (want %t)", legacyErr == nil, tc.wantLegacy, holonErr == nil, tc.wantHolon)
-				}
-			})
-		}
-	})
 }
 
 func TestGenerateInstallsADeclaredRuntime(t *testing.T) {

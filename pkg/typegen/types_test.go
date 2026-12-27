@@ -355,7 +355,7 @@ func TestPythonClients(t *testing.T) {
 	t.Parallel()
 	app, orders := pythonApp(t), ordersServer(t)
 	put(t, app, "server.py", `from mcp.server import MCPServer
-from holon_apps import Apps, Inputs, InputTypes, Outputs, OutputTypes, apps, create_apps
+from holon.apps import Apps, Inputs, InputTypes, Outputs, OutputTypes, apps, create_apps
 CALL = apps.shop.get_order.prepare(id="1")
 server = MCPServer("example.com/shop", version="1.2.0", description="Shop")
 @server.tool()
@@ -363,8 +363,8 @@ async def get_order(id: str) -> str:
     return (await apps.orders.get_order(id=id))["caller"]
 `)
 	put(t, app, "main.py", `import asyncio, os
-from holon import App, File, ToolCall
-from holon_apps import Apps, Inputs, InputTypes, Outputs, OutputTypes, apps, create_apps
+from holon.app import App, File, ToolCall
+from holon.apps import Apps, Inputs, InputTypes, Outputs, OutputTypes, apps, create_apps
 TYPES = (InputTypes.orders, OutputTypes.orders, Inputs.pet_shop.getPet, apps.class_.lookup)
 FIND: ToolCall[object] = apps.class_.find.prepare(order=1)
 reader = App("example.com/reader", version="1.0.0", description="Reads orders.")
@@ -425,7 +425,7 @@ asyncio.run(main())
 	accepts(t, app)
 	ok(t, os.Remove(filepath.Join(app, "mypy.py")))
 	runs(t, app, orders, "{'added': 'later', 'caller': 'example.com/shop@1.2.0'}"+strings.Repeat(" example.com/shop@1.2.0", 4)+" as user via scheduler {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}} paid example.com/shop@1.2.0 True 2 orders ['1'] orders.csv b'ok' 2026-12-01 123 ('2026-12-01', 1)", filepath.Join(app, ".venv", "bin", "python"), "main.py")
-	rejectsEachLine(t, app, "wrong.py", "from holon_apps import Apps, Inputs, apps, create_apps\nasync def wrong() -> None:\n",
+	rejectsEachLine(t, app, "wrong.py", "from holon.apps import Apps, Inputs, apps, create_apps\nasync def wrong() -> None:\n",
 		`    await apps.orders.get_order(order="1")`, `    (await apps.orders.get_order(id="1"))["total"]`,
 		`    (await apps.orders.ids())["result"]`, `    (await apps.orders.count()).content`, `    synced = await apps.orders.sync()`,
 		`    apps.orders.audit.subscribe(since="2026-12-01")`, `    apps.orders.audit.subscribe(order_id="123")`,
@@ -550,8 +550,8 @@ func TestPythonFunctions(t *testing.T) {
 	t.Parallel()
 	app := pythonApp(t)
 	generateReports(t, app, TargetPy)
-	put(t, app, "main.py", `from holon import Completed, Task, Working
-from holon_apps import Outputs, apps
+	put(t, app, "main.py", `from holon.app import Completed, Task, Working
+from holon.apps import Outputs, apps
 async def main() -> None:
     held: str = (await apps.reports.export_orders(store="sf"))["url"]
     run: Task[Outputs.reports.export_orders] = await apps.reports.export_orders.start(store="sf")
@@ -576,7 +576,7 @@ async def main() -> None:
     print(apps.reports.export_orders.prepare(store="sf"), apps.shop.export_orders.prepare(store="sf"))
 `)
 	accepts(t, app)
-	rejectsEachLine(t, app, "wrong.py", "from holon_apps import apps\nasync def wrong() -> None:\n",
+	rejectsEachLine(t, app, "wrong.py", "from holon.apps import apps\nasync def wrong() -> None:\n",
 		`    apps.reports.export_orders(store="sf")`, `    apps.reports.orders(store="sf")`,
 		`    await apps.reports.pack.start(id="1")`, `    apps.reports.orders.task("1")`, `    await apps.reports.export_orders.start(shop="sf")`,
 		`    apps.reports.pack.watch(id="1")`, `    apps.reports.export_orders.watch(store="sf")`, `    apps.reports.look.watch()`, `    apps.reports.summary.watch()`,
@@ -854,7 +854,7 @@ func TestPythonServerFollowsDependencies(t *testing.T) {
 	app, orders := pythonApp(t), t.TempDir()
 	put(t, app, "server.json", `{"name":"example.com/checkout","version":"1.0.0","description":"Checkout"}`)
 	put(t, app, "server.py", `from mcp.server import MCPServer
-from holon_apps.orders import Outputs
+from holon.apps.orders import Outputs
 server = MCPServer("checkout")
 @server.tool()
 def inspect() -> Outputs.get:
@@ -867,7 +867,7 @@ def inspect() -> Outputs.get:
 		ok(t, Generate(t.Context(), []Consumer{{
 			Name: "checkout", Dir: app, Server: Path{Dir: app}, Targets: []string{TargetPy}, Sources: []Source{{Alias: "orders", Server: Path{Dir: orders}}},
 		}}, Options{}))
-		if own := read(t, app, "holon_apps/checkout/__init__.py"); !strings.Contains(own, field) {
+		if own := read(t, app, "holon/apps/checkout/__init__.py"); !strings.Contains(own, field) {
 			t.Fatalf("generation with %s in the dependency = %s", field, own)
 		}
 	}
@@ -917,7 +917,7 @@ func TestGenerateGoesOnPastAFailedApp(t *testing.T) {
 			t.Errorf("Generate = %v, want %q", err, want)
 		}
 	}
-	if !IsFile(filepath.Join(broken, "holon_apps/requires/__init__.py")) || !IsFile(filepath.Join(till, "holon/requires/client.go")) || IsFile(filepath.Join(shop, "holon/requires/client.go")) {
+	if !IsFile(filepath.Join(broken, "holon/apps/requires/__init__.py")) || !IsFile(filepath.Join(till, "holon/requires/client.go")) || IsFile(filepath.Join(shop, "holon/requires/client.go")) {
 		t.Error("want the clients of every app but shop")
 	}
 }

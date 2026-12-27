@@ -752,7 +752,7 @@ func sameProject(t *testing.T, app string, contract, frozen map[string][]byte) {
 			t.Errorf("%s: %v", app, err)
 		}
 		maps.DeleteFunc(files, func(name string, _ *fstest.MapFile) bool {
-			return strings.HasPrefix(name, "holon_apps/") || slices.ContainsFunc(recipe.Generated, func(dir string) bool { return strings.HasPrefix(name, dir+"/") })
+			return slices.ContainsFunc(recipe.Generated, func(dir string) bool { return strings.HasPrefix(name, dir+"/") })
 		})
 		return files, steps.Inputs
 	}
