@@ -830,7 +830,7 @@ var app = holon.MustNewApp(holon.AppConfig{PageDir: "dist"})
 		if want := (runtimecontract.Build{Source: contract.build.Source}); !reflect.DeepEqual(contract.build, want) {
 			t.Errorf("contract request = %+v, want %+v", contract.build, want)
 		}
-		if want := (runtimecontract.Build{Source: build.build.Source, Page: true, Freeze: build.build.Freeze, Run: []string{"go", "vet", "./..."}}); build.build.Freeze == nil || !reflect.DeepEqual(build.build, want) {
+		if want := (runtimecontract.Build{Source: build.build.Source, Page: true, Freeze: build.build.Freeze, Run: []string{"go", "vet", "-trimpath", "./..."}}); build.build.Freeze == nil || !reflect.DeepEqual(build.build, want) {
 			t.Errorf("build request = %+v, want %+v", build.build, want)
 		}
 		if !hasClient(build.files, "generated/holon-ui", "lookup") {
