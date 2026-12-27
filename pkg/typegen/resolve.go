@@ -253,7 +253,7 @@ func HookFiles(dir, language string) []string {
 
 func CheckArgs(spec CheckSpec) []string {
 	if spec.Language == "go" {
-		return []string{"vet", "./..."}
+		return []string{"vet", "-trimpath", "./..."}
 	}
 	if spec.Language == "python" {
 		args := []string{"-P", "-m", "mypy", "--no-incremental", "--cache-dir", spec.DevNull, "--check-untyped-defs", "--explicit-package-bases", "--exclude", `/(\.venv|venv|node_modules)/`, cmp.Or(spec.Entry, ".")}
