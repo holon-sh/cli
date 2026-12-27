@@ -103,10 +103,13 @@ func ordersServer(t *testing.T) string {
 	})
 	sinceFilter := json.RawMessage(`{"oneOf":[{"type":"object","properties":{"since":{"type":"string"}},"required":["since"]},{"type":"object","properties":{"order_id":{"type":"string"}},"required":["order_id"]}]}`)
 	sincePayload := json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"},"since":{"type":"string"},"order_id":{"type":"string"}},"required":["id"]}`)
+	openSinceFilter := json.RawMessage(`{"type":"object","properties":{"since":{"type":"string"}},"required":["since"],"additionalProperties":true}`)
+	openSincePayload := json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"},"since":{"type":"string"},"extra":{"type":"integer"}},"required":["id"]}`)
 	ok(t, mcp.AddReceivingCustomMethod(server, "events/list", func(context.Context, *mcp.ServerSession, *listEventsParams) (*listEventsResult, error) {
 		return &listEventsResult{Events: []Event{
 			{Name: "order.paid", Input: id, Payload: caller},
 			{Name: "audit", Input: sinceFilter, Payload: sincePayload},
+			{Name: "open_audit", Input: openSinceFilter, Payload: openSincePayload},
 		}}, nil
 	}))
 	type pollParams struct {
@@ -133,12 +136,17 @@ func ordersServer(t *testing.T) string {
 		var args struct {
 			Since   string `json:"since"`
 			OrderID string `json:"order_id"`
+			Extra   int    `json:"extra"`
 		}
 		_ = json.Unmarshal(p.Arguments, &args)
 		if p.Cursor == nil {
 			return &pollResult{ResultType: "complete", Events: []pollOccurrence{}, Cursor: "c0", NextPollMs: 1000}, nil
 		}
-		data, _ := json.Marshal(map[string]string{"id": "e1", "since": args.Since, "order_id": args.OrderID})
+		payload := map[string]any{"id": "e1", "since": args.Since, "order_id": args.OrderID}
+		if p.Name == "open_audit" {
+			payload = map[string]any{"id": "e1", "since": args.Since, "extra": args.Extra}
+		}
+		data, _ := json.Marshal(payload)
 		return &pollResult{ResultType: "complete", Events: []pollOccurrence{{EventID: "e1", Name: p.Name, Timestamp: "2026-01-01T00:00:00Z", Data: data}}, Cursor: "e1", NextPollMs: 1000}, nil
 	}))
 	handler, mux := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true}), http.NewServeMux()
@@ -398,7 +406,12 @@ async def main() -> None:
     async for ev in apps.orders.audit.subscribe(since=audit_cursor, order_id="123"):
         audit_order = ev.data.get("order_id", "")
         break
-    print(answer, *[(await ask(client))["caller"] for client in clients], apps.shop.get_order.prepare(id="1"), (await apps.orders.attach(receipt=receipt))["id"], await read_ok(), blocked, count, ids, exported.name, await exported.read(), audit_since, audit_order)
+    open_cursor = await apps.orders.open_audit.now(since="2026-12-01", extra=1)
+    open_got: tuple[object, object] = ("", 0)
+    async for open_ev in apps.orders.open_audit.subscribe(open_cursor, since="2026-12-01", extra=1):
+        open_got = (open_ev.data.get("since", ""), open_ev.data.get("extra", 0))
+        break
+    print(answer, *[(await ask(client))["caller"] for client in clients], apps.shop.get_order.prepare(id="1"), (await apps.orders.attach(receipt=receipt))["id"], await read_ok(), blocked, count, ids, exported.name, await exported.read(), audit_since, audit_order, open_got)
 asyncio.run(main())
 `)
 	class := ordersMetadata()
@@ -411,11 +424,12 @@ asyncio.run(main())
 	put(t, app, "mypy.py", "raise RuntimeError('local mypy executed')\n")
 	accepts(t, app)
 	ok(t, os.Remove(filepath.Join(app, "mypy.py")))
-	runs(t, app, orders, "{'added': 'later', 'caller': 'example.com/shop@1.2.0'}"+strings.Repeat(" example.com/shop@1.2.0", 4)+" as user via scheduler {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}} paid example.com/shop@1.2.0 True 2 orders ['1'] orders.csv b'ok' 2026-12-01 123", filepath.Join(app, ".venv", "bin", "python"), "main.py")
+	runs(t, app, orders, "{'added': 'later', 'caller': 'example.com/shop@1.2.0'}"+strings.Repeat(" example.com/shop@1.2.0", 4)+" as user via scheduler {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}} paid example.com/shop@1.2.0 True 2 orders ['1'] orders.csv b'ok' 2026-12-01 123 ('2026-12-01', 1)", filepath.Join(app, ".venv", "bin", "python"), "main.py")
 	rejectsEachLine(t, app, "wrong.py", "from holon_apps import Apps, Inputs, apps, create_apps\nasync def wrong() -> None:\n",
 		`    await apps.orders.get_order(order="1")`, `    (await apps.orders.get_order(id="1"))["total"]`,
 		`    (await apps.orders.ids())["result"]`, `    (await apps.orders.count()).content`, `    synced = await apps.orders.sync()`,
 		`    apps.orders.audit.subscribe(since="2026-12-01")`, `    apps.orders.audit.subscribe(order_id="123")`,
+		`    apps.orders.open_audit.subscribe(since="2026-12-01")`,
 		`    (await apps.pet_shop.getPet(id="1"))["nmae"]`, `    pets: Apps.pet_shop = apps.orders`,
 		`    apps.shop.tools`, `    await apps.shop.get_order(id="1")`, `    apps.shop.get_order.prepare(order="1")`,
 		`    await apps.class_.tasks()`, `    apps.as_app().as_app()`, `    create_apps({}).as_app()`,
@@ -557,7 +571,7 @@ async def main() -> None:
         print(event.data["sku"].strip(), event.cursor)
     await apps.reports.pack(id="1")
     pack_since: str = await apps.reports.pack.now()
-    async for pack_event in apps.reports.pack.subscribe(since=pack_since):
+    async for pack_event in apps.reports.pack.subscribe(pack_since):
         print(pack_event.cursor)
     print(apps.reports.export_orders.prepare(store="sf"), apps.shop.export_orders.prepare(store="sf"))
 `)

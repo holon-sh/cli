@@ -262,6 +262,8 @@ func (s slotFiles) pythonClient(pkg, alias, className string, contract *Contract
 			for i, p := range sig.params {
 				if m := pythonUnpackType.FindStringSubmatch(p); m != nil {
 					_, variantHasSince[i] = pythonTypedDictField(eventsPreamble, m[1], "since")
+				} else if strings.Contains(p, "**") {
+					variantHasSince[i] = true
 				}
 				if variantHasSince[i] {
 					totalDefs++
