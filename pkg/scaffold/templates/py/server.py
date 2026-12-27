@@ -1,7 +1,7 @@
 from pathlib import Path
 from typing import Annotated
 
-from holon.app import App
+from holon import App
 from pydantic import Field
 
 app = App(

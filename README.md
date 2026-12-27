@@ -67,7 +67,7 @@ Call the server. A wrong tool name or argument is a type error.
 <summary><h4>Python</h4></summary>
 
 ```python
-from holon.apps import apps
+from holon_apps import apps
 
 await apps.huggingface.hub_repo_details(repo_ids=["openai/gpt-oss-120b"])
 
@@ -105,24 +105,23 @@ await apps.huggingface.hub_search({ query: "llama" });
 
 ### Tasks, events and watches
 
-An app's function has more than a plain call when its declaration says so. A function declared with `task` can be started and collected later, any other read can be watched, and a read with `now` is an event to subscribe to. The generated types follow the declaration, so anything else is a type error.
+An app's function has more than a plain call when its declaration says so. A task can be started and inspected later, a read can be watched, and an event can be subscribed to from a saved cursor. The generated types follow the declaration, so anything else is a type error.
 
 <details open>
 <summary><h4>Python</h4></summary>
 
 ```python
-from holon.apps import apps
-from holon.client import subscribe, watch
-from holon.tasks import Task, start
+from holon_apps import apps
 
-run = await start(apps.reports.export_orders, store="sf")
+run = await apps.reports.export_orders.start(store="sf")
 report = await run.result()
-await Task(apps.reports.export_orders, run.id).cancel()
+await apps.reports.export_orders.task(run.id).cancel()
 
-async for orders in watch(apps.shop.orders, store="sf"):
-    print(orders["orders"])
+async for orders in apps.shop.orders.watch(store="sf"):
+    print(orders)
 
-async for event in await subscribe(apps.shop.order_placed, store="sf"):
+since = await apps.shop.order_placed.now(store="sf")
+async for event in apps.shop.order_placed.subscribe(store="sf", since=since):
     print(event.data["sku"])
 ```
 
@@ -138,12 +137,13 @@ const run = await apps.reports.exportOrders.start({ store: "sf" });
 const report = await run.result();
 await apps.reports.exportOrders.task(run.id).cancel();
 
-for await (const { orders } of apps.shop.orders.watch({ store: "sf" })) console.log(orders);
+for await (const orders of apps.shop.orders.watch({ store: "sf" })) console.log(orders);
 
-for await (const { data } of await apps.shop.events.subscribe("orderPlaced", { store: "sf" })) console.log(data.sku);
+const since = await apps.shop.orderPlaced.now({ store: "sf" });
+for await (const { data } of apps.shop.orderPlaced.subscribe({ store: "sf" }, { since })) console.log(data.sku);
 
 await apps.shop.placeOrder.start({ sku: "mug" });
-// error TS2339: Property 'start' does not exist on type '((input: MembersWithFiles<{ sku: string; }, File>, options?: ToolCallOptions | undefined) => Promise<{ id: number; }>) & Preparable<...>'.
+// error TS2339: Property 'start' does not exist on type 'Tool<{ sku: string; }, { id: number; }>'.
 ```
 
 </details>
@@ -174,7 +174,7 @@ holon types check foo -s bar/server.py
 <summary><h4>Python</h4></summary>
 
 ```python
-from holon.apps import apps
+from holon_apps import apps
 
 greeting = await apps.bar.greet(name="world")
 greeting["result"]

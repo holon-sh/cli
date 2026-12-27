@@ -712,6 +712,22 @@ func (s *Served) Check(descriptor *mcpregistry.Descriptor, rules map[string]prot
 			findings = append(findings, found...)
 		}
 	}
+	listedEvents := map[string]bool{}
+	if _, hasEvents := cmp.Or(s.Capabilities, &mcp.ServerCapabilities{}).Extensions[eventsExtension]; hasEvents {
+		pages, err := s.pages("events/list")
+		if err != nil {
+			return nil, err
+		}
+		for _, data := range pages {
+			var page struct{ Events []Event }
+			if err := json.Unmarshal(data, &page); err != nil {
+				return nil, fmt.Errorf("events/list: %w", err)
+			}
+			for _, e := range page.Events {
+				listedEvents[e.Name] = true
+			}
+		}
+	}
 	lost, err := withoutMethod(slices.Sorted(maps.Keys(listed)))
 	if err != nil {
 		return nil, err
@@ -720,7 +736,7 @@ func (s *Served) Check(descriptor *mcpregistry.Descriptor, rules map[string]prot
 		findings = append(findings, Finding{Rule: "client-name", Tool: name, Message: name + " has no method in a generated client, since another tool or the client itself takes its name"})
 	}
 	for _, name := range slices.Sorted(maps.Keys(rules)) {
-		if !listed[name] {
+		if !listed[name] && !listedEvents[name] {
 			return nil, fmt.Errorf("access.tools[%s] names a tool the app does not list", name)
 		}
 	}

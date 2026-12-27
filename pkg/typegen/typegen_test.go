@@ -265,25 +265,20 @@ func TestChanges(t *testing.T) {
 	}
 }
 
-// functionsPage lists what the SDKs list for functions declared with app.fn, and a read-only tool of another kind.
+// functionsPage lists what the SDKs list for functions and tasks declared with app.fn / app.task, and a plain read-only MCP tool.
 const functionsPage = `{"tools":[
 	{"name":"export_orders","inputSchema":{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]},"outputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]},
 		"annotations":{"readOnlyHint":false,"destructiveHint":false},"_meta":{"sh.holon/fn":{"output":"object","task":true}}},
 	{"name":"look","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true,"sh.holon/fn":{"effect":"read","task":true}}},
-	{"name":"order_placed","inputSchema":{"type":"object","properties":{"store":{"type":"string","maxLength":64},"since":{"type":"string"}},"required":["store"]},
-		"outputSchema":{"$ref":"#/$defs/Page","$defs":{
-			"Page":{"type":"object","properties":{"orders":{"type":["null","array"],"items":{"$ref":"#/$defs/Order"}},"more":{"type":"boolean"}},"required":["orders"]},
-			"Order":{"type":"object","properties":{"id":{"type":"string"},"sku":{"type":"string"}},"required":["id","sku"]}}},
-		"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"output":"object"}}},
 	{"name":"orders","inputSchema":{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]},"outputSchema":{"type":"object","properties":{"result":{"type":"array","items":{"type":"string"}}},"required":["result"]},
 		"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"output":"value"}}},
 	{"name":"pack","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},"annotations":{"readOnlyHint":false,"destructiveHint":false},"_meta":{"sh.holon/fn":{"output":"void"}}},
 	{"name":"summary","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"output":"text","task":true}}}
 ]}`
 
-// functionsEvents lists what the SDKs list for the one function above that is an event source, and an event of another kind.
+// functionsEvents lists what the SDKs list on events/list for standalone events declared with app.event.
 const functionsEvents = `{"events":[
-	{"name":"order_placed","delivery":["poll"],"inputSchema":{"type":"object","properties":{"store":{"type":"string","maxLength":64}},"required":["store"]},
+	{"name":"order_placed","description":"An order was placed.","delivery":["poll"],"inputSchema":{"type":"object","properties":{"store":{"type":"string","maxLength":64}},"required":["store"]},
 		"payloadSchema":{"$ref":"#/$defs/Order","$defs":{"Order":{"type":"object","properties":{"id":{"type":"string"},"sku":{"type":"string"}},"required":["id","sku"]}}}},
 	{"name":"pack","delivery":["push"],"inputSchema":{"type":"object"},"payloadSchema":{}}
 ]}`
@@ -306,12 +301,14 @@ func TestContractsKeepWhatFunctionsDeclare(t *testing.T) {
 	if want := map[string]string{
 		"export_orders": `{"destructiveHint":false,"readOnlyHint":false,"sh.holon/fn":{"task":true}}`,
 		"look":          `{"readOnlyHint":true}`,
-		"order_placed":  `{"readOnlyHint":true,"sh.holon/fn":{"effect":"read","now":true}}`,
 		"orders":        `{"readOnlyHint":true,"sh.holon/fn":{"effect":"read"}}`,
 		"pack":          `{"readOnlyHint":false,"destructiveHint":false}`,
 		"summary":       `{"readOnlyHint":true,"sh.holon/fn":{"effect":"read","task":true}}`,
 	}; !maps.Equal(got, want) {
 		t.Errorf("annotations = %v, want %v", got, want)
+	}
+	if len(contract.Events) != 2 || contract.Events[0].Name != "order_placed" || contract.Events[0].Description != "An order was placed." {
+		t.Errorf("events = %+v", contract.Events)
 	}
 }
 
@@ -322,9 +319,10 @@ func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
 		target, file string
 		want         []string
 	}{
-		{TargetTS, "index.mjs", []string{`"re-ports": { tools: tools0, events: events0, annotations: {"export_orders":{"destructiveHint":false,"readOnlyHint":false},`, `tasks: {"export_orders":true,"summary":true}, reads: {"order_placed":true,"orders":true} },`}},
-		{TargetUI, "index.mjs", []string{`"shop": { tools: tools1, events: events1,`, `reads: {"order_placed":true,"orders":true} },`}},
-		{TargetPy, "__init__.py", []string{`"export_orders": {"destructiveHint": False, "readOnlyHint": False, "sh.holon/fn": {"task": True}}`, "from . import re_ports as _re_ports\nfrom . import shop as _shop\n\n"}},
+		{TargetTS, "index.mjs", []string{`"re-ports": { tools: tools0, events: events0, annotations: {"export_orders":{"destructiveHint":false,"readOnlyHint":false},`, `tasks: {"export_orders":true,"summary":true}, reads: {"orders":true} },`}},
+		{TargetUI, "index.mjs", []string{`"shop": { tools: tools1, events: events1,`, `reads: {"orders":true} },`}},
+		{TargetPy, "__init__.py", []string{`"export_orders": {"destructiveHint": False, "readOnlyHint": False, "sh.holon/fn": {"task": True}}`, `"orders": {"readOnlyHint": True, "sh.holon/fn": {"effect": "read", "output": "value"}}`, `"order_placed": {"name": "order_placed",`, "from . import re_ports as _re_ports\nfrom . import shop as _shop\n\n"}},
+		{TargetGo, "reports/functions.go", []string{"func Connect(ctx context.Context, opts ...holon.ConnectOption) (*Client, error)", "func (c Client) WatchOrders(", "func (c Client) StartExportOrders(", "func (c Client) ExportOrdersTask(", "func (c Client) OrderPlacedNow(", "func (c Client) SubscribeOrderPlaced("}},
 	} {
 		c := &preparedConsumer{Consumer: Consumer{Name: "shop", Alias: "shop"}, server: &preparedSource{}}
 		got := string(must(c.clients(tc.target, metadata, map[string]*Document{doc.Digest: doc}))(t)[tc.file])
@@ -338,34 +336,58 @@ func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
 		}
 	}
 	plain := must(NewDocument(&Metadata{Identity: Identity{"example.com/reports", "1"}, Schema: &Contract{Tools: []Tool{lookupTool, statusTool}}}))(t)
-	for target, file := range map[string]string{TargetPy: "reports/events/__init__.py", TargetGo: "reports/functions.go"} {
-		c := &preparedConsumer{Consumer: Consumer{Name: "shop"}}
-		files := must(c.clients(target, &Metadata{Identity: metadata.Identity, Requires: map[string]string{"reports": plain.Digest}}, map[string]*Document{plain.Digest: plain}))(t)
-		if files[file] != nil || strings.Contains(string(files["reports/__init__.pyi"]), "holon.client") {
-			t.Errorf("%s writes %s for an app without functions", target, file)
+	c := &preparedConsumer{Consumer: Consumer{Name: "shop"}}
+	pyFiles := must(c.clients(TargetPy, &Metadata{Identity: metadata.Identity, Requires: map[string]string{"reports": plain.Digest}}, map[string]*Document{plain.Digest: plain}))(t)
+	if pyFiles["reports/events/__init__.py"] != nil {
+		t.Error("py writes reports/events/__init__.py for an app without events")
+	}
+	goFiles := must(c.clients(TargetGo, &Metadata{Identity: metadata.Identity, Requires: map[string]string{"reports": plain.Digest}}, map[string]*Document{plain.Digest: plain}))(t)
+	if fn := string(goFiles["reports/functions.go"]); !strings.Contains(fn, "func Connect(") || strings.Contains(fn, "type Tasks struct") || strings.Contains(fn, "type Watches struct") || strings.Contains(fn, "type Events struct") {
+		t.Errorf("go functions.go = %s", fn)
+	}
+	eventOnly := must(NewDocument(&Metadata{Identity: Identity{"example.com/events", "1"}, Schema: &Contract{
+		Tools: []Tool{},
+		Events: []Event{{
+			Name:    "order_placed",
+			Input:   json.RawMessage(`{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]}`),
+			Payload: json.RawMessage(`{"type":"object","properties":{"id":{"type":"integer"},"item":{"type":"string"}},"required":["id","item"]}`),
+		}},
+	}}))(t)
+	evMeta := &Metadata{Identity: metadata.Identity, Requires: map[string]string{"events": eventOnly.Digest}}
+	evDocs := map[string]*Document{eventOnly.Digest: eventOnly}
+	for _, tc := range []struct {
+		target, file, want string
+	}{
+		{TargetTS, "index.d.mts", `subscriptions: events0.Inputs; occurrences: events0.Outputs`},
+		{TargetPy, "events/__init__.pyi", `order_placed: _Event_order_placed`},
+		{TargetGo, "events/functions.go", `func (c Client) SubscribeOrderPlaced(ctx context.Context, input OrderPlacedInput, since string) iter.Seq2[holon.Event[OrderPlacedOutput], error]`},
+	} {
+		files := must(c.clients(tc.target, evMeta, evDocs))(t)
+		if !strings.Contains(string(files[tc.file]), tc.want) {
+			t.Errorf("event-only %s %s missing %q\n%s", tc.target, tc.file, tc.want, files[tc.file])
 		}
 	}
 }
 
 func TestEventSourcesKeepTheirNamesApart(t *testing.T) {
 	for _, tc := range []struct {
-		target, source, row string
+		target, tool, event string
 		want                map[string]string
 	}{
-		{TargetGo, "output_order", "OrderRow", map[string]string{
-			"reports/types.go":     "\ntype OutputOrderRow_ = OutputOrderRow\n",
-			"reports/functions.go": `(*holon.Subscription[OutputOrderRow_], error) {`,
+		{TargetGo, "output_order", "output_order", map[string]string{
+			"reports/types.go":     "type OutputOrderEventOutput = OutputOrderRow",
+			"reports/functions.go": "func (c Client) SubscribeOutputOrder(ctx context.Context, input OutputOrderEventInput, since string) iter.Seq2[holon.Event[OutputOrderEventOutput], error]",
 		}},
-		{TargetPy, "list", "Order", map[string]string{
-			"reports/__init__.pyi": "/, **arguments: _typing.Unpack[_ListInput]) -> ListOutput:\n        \"\"\"\n        Hints:\n            readOnlyHint\n        \"\"\"\n\n" +
-				"class _ListInput(_typing.TypedDict):\n    since: _typing.NotRequired[_typing.Union[_builtins.str, None]]\n",
+		{TargetPy, "list", "order_placed", map[string]string{
+			"reports/__init__.pyi": "class _Event_order_placed:\n    async def now(self, /, **arguments: _typing.Unpack[_events.OrderPlacedInput]) -> _builtins.str: ...\n" +
+				"    @_typing.overload\n    def subscribe(self, since: _builtins.str, /, **arguments: _typing.Unpack[_events.OrderPlacedInput]) -> _Subscription[_events.Outputs.order_placed]: ...\n" +
+				"    @_typing.overload\n    def subscribe(self, /, *, since: _builtins.str, **arguments: _typing.Unpack[_events.OrderPlacedInput]) -> _Subscription[_events.Outputs.order_placed]: ...",
 		}},
 	} {
-		row := `{"$ref":"#/$defs/` + tc.row + `"}`
-		defs := `"$defs":{"` + tc.row + `":{"type":"object","properties":{"id":{"type":"string"}}}}`
-		contract := contractOf(t, `{"tools":[{"name":"`+tc.source+`","inputSchema":{"type":"object","properties":{"since":{"type":"string"}}},"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{}},
-			"outputSchema":{"type":"object","properties":{"orders":{"type":"array","items":`+row+`}},`+defs+`}}]}`,
-			`{"events":[{"name":"`+tc.source+`","inputSchema":{"type":"object"},"payloadSchema":{"$ref":"#/$defs/`+tc.row+`",`+defs+`}}]}`)
+		defs := `"$defs":{"OrderRow":{"type":"object","properties":{"id":{"type":"string"}}}}`
+		contract := contractOf(t, `{"tools":[{"name":"`+tc.tool+`","inputSchema":{"type":"object","properties":{"since":{"type":"string"}}},"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"output":"object"}},
+			"outputSchema":{"type":"object","properties":{"orders":{"type":"array","items":{"$ref":"#/$defs/OrderRow"}}},`+defs+`}}]}`,
+			`{"events":[{"name":"`+tc.event+`","inputSchema":{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]},"payloadSchema":{"$ref":"#/$defs/OrderRow",`+defs+`}}]}`)
 		doc := must(NewDocument(&Metadata{Identity: Identity{"example.com/reports", "1"}, Schema: contract}))(t)
 		c := &preparedConsumer{Consumer: Consumer{Name: "shop"}, server: &preparedSource{}}
 		files := must(c.clients(tc.target, &Metadata{Identity: Identity{"example.com/shop", "1"}, Requires: map[string]string{"reports": doc.Digest}}, map[string]*Document{doc.Digest: doc}))(t)
@@ -448,10 +470,10 @@ func TestClientsAcceptNewOutputFields(t *testing.T) {
 		{"reference to a variant", `{"properties":{"a":{"oneOf":[` + closed + `]},"b":{"$ref":"#/properties/a/oneOf/0"}}}`, `{"b":{"id":"1"}}`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tool := must(jsonschema.UnmarshalJSON(bytes.NewReader(acceptNewFields(json.RawMessage(`{"outputSchema":` + tc.schema + `}`)))))(t).(map[string]any)
+			schema := must(jsonschema.UnmarshalJSON(bytes.NewReader(relaxSchema(json.RawMessage(tc.schema)))))(t)
 			compiler := jsonschema.NewCompiler()
 			compiler.AssertFormat()
-			ok(t, compiler.AddResource("output.json", tool["outputSchema"]))
+			ok(t, compiler.AddResource("output.json", schema))
 			err := must(compiler.Compile("output.json"))(t).Validate(must(jsonschema.UnmarshalJSON(strings.NewReader(tc.value)))(t))
 			if (err == nil) != tc.accepted {
 				t.Fatalf("%s: %v", tc.value, err)
@@ -468,29 +490,38 @@ func TestCheck(t *testing.T) {
 	)
 	for _, tc := range []struct {
 		name                             string
-		pages                            []string
+		pages, events                    []string
 		rules                            map[string]protocol.AccessRule
 		descriptor, serverInfo, wantTool string
 		refused                          bool
 		findings                         int
 	}{
-		{"rules for listed tools", []string{"[" + get + "]", "[" + run + "]", "null"}, map[string]protocol.AccessRule{"get": {}, "run": {}}, "", "", "", false, -1},
-		{"rule for an unlisted tool", []string{"[" + get + "]"}, map[string]protocol.AccessRule{"remove": {}}, "", "", "", true, -1},
-		{"listed twice", []string{"[" + get + "]", "[" + get + "]"}, nil, "", "", "", true, -1},
-		{"matching server.json name", nil, nil, "example.com/orders", `{"name":"example.com/orders"}`, "", false, 0},
-		{"names taken in a client", []string{`[{"name":"render_video","inputSchema":{"type":"object"}},{"name":"renderVideo","inputSchema":{"type":"object"}}]`}, nil, "", "", "", false, 6},
-		{"mismatched server.json name", nil, nil, "example.com/orders", `{"name":"orders"}`, "", false, 1},
-		{"schemaless function outputs skip output-schema", []string{`[{"name":"plain","description":"List orders.",` + described + `},{"name":"as_text","description":"Count orders.",` + described + `,"_meta":{"sh.holon/fn":{"output":"text"}}},{"name":"as_void","description":"Delete order.",` + described + `,"_meta":{"sh.holon/fn":{"output":"void"}}},{"name":"as_file","description":"Export orders.",` + described + `,"_meta":{"sh.holon/fn":{"output":"file"}}}]`}, nil, "", "", "plain", false, 1},
+		{"rules for listed tools", []string{"[" + get + "]", "[" + run + "]", "null"}, nil, map[string]protocol.AccessRule{"get": {}, "run": {}}, "", "", "", false, -1},
+		{"rules for listed events", []string{"[" + get + "]"}, []string{`{"events":[{"name":"order_placed","inputSchema":{"type":"object"},"payloadSchema":{}}]}`}, map[string]protocol.AccessRule{"get": {}, "order_placed": {}}, "", "", "", false, -1},
+		{"rule for an unlisted tool", []string{"[" + get + "]"}, nil, map[string]protocol.AccessRule{"remove": {}}, "", "", "", true, -1},
+		{"listed twice", []string{"[" + get + "]", "[" + get + "]"}, nil, nil, "", "", "", true, -1},
+		{"matching server.json name", nil, nil, nil, "example.com/orders", `{"name":"example.com/orders"}`, "", false, 0},
+		{"names taken in a client", []string{`[{"name":"render_video","inputSchema":{"type":"object"}},{"name":"renderVideo","inputSchema":{"type":"object"}}]`}, nil, nil, "", "", "", false, 6},
+		{"mismatched server.json name", nil, nil, nil, "example.com/orders", `{"name":"orders"}`, "", false, 1},
+		{"schemaless function outputs skip output-schema", []string{`[{"name":"plain","description":"List orders.",` + described + `},{"name":"as_text","description":"Count orders.",` + described + `,"_meta":{"sh.holon/fn":{"output":"text"}}},{"name":"as_void","description":"Delete order.",` + described + `,"_meta":{"sh.holon/fn":{"output":"void"}}},{"name":"as_file","description":"Export orders.",` + described + `,"_meta":{"sh.holon/fn":{"output":"file"}}}]`}, nil, nil, "", "", "plain", false, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			served := &Served{ServerInfo: json.RawMessage(tc.serverInfo), Capabilities: &mcp.ServerCapabilities{}}
+			served := &Served{ServerInfo: json.RawMessage(tc.serverInfo), Capabilities: &mcp.ServerCapabilities{}, Lists: map[string]ServedList{}}
 			if tc.pages != nil {
 				var pages []json.RawMessage
 				for _, page := range tc.pages {
 					pages = append(pages, json.RawMessage(`{"tools":`+page+`}`))
 				}
 				served.Capabilities.Tools = &mcp.ToolCapabilities{}
-				served.Lists = map[string]ServedList{"tools/list": {Pages: pages}}
+				served.Lists["tools/list"] = ServedList{Pages: pages}
+			}
+			if tc.events != nil {
+				var pages []json.RawMessage
+				for _, page := range tc.events {
+					pages = append(pages, json.RawMessage(page))
+				}
+				served.Capabilities.AddExtension(eventsExtension, nil)
+				served.Lists["events/list"] = ServedList{Pages: pages}
 			}
 			var desc *mcpregistry.Descriptor
 			if tc.descriptor != "" {
@@ -636,13 +667,15 @@ func TestAppConsumerFindsTheOwnServer(t *testing.T) {
 		{"a web server beside an MCP server and a page", map[string]string{"server.js": "import \"./server/server.ts\";", "src/page.ts": node, "server/server.ts": node}, "server", false},
 		{"a compiled binary named server", map[string]string{"server": ""}, "", false},
 		{"two servers", map[string]string{"server.py": pythonProvider, "server/server.py": pythonProvider}, "", true},
-		{"a Python client of holon.apps", map[string]string{"server.py": "from holon.apps import apps\nimport .tools\nprint(apps)\n"}, "", false},
-		{"a Python app", map[string]string{"server.py": "from holon.app import App\napp = App('orders')\n"}, ".", false},
-		{"a Python entry whose imports lead to its app", map[string]string{"src/server.py": "from .orders import app\n", "src/orders/__init__.py": "from . import (\n    listing as app,\n)\nimport shop.stock\n", "src/orders/listing.py": "", "shop/stock.py": "", "shop/__init__.py": "from holon.app import App\n"}, ".", false},
-		{"a TypeScript entry whose imports lead to its app", map[string]string{"src/server.ts": "export { app as default } from \"./tools/index.js\";\n", "src/tools/index.ts": "import \"./greet\";\n", "src/tools/greet.ts": "import { App } from \"holon-sh/app\";\n"}, ".", false},
-		{"a Go package that makes its app beside its entry", map[string]string{"server.go": "package main\n\nfunc main() { serve(app) }\n", "app.go": "package main\n\nvar app = holon.MustNewApp(config)\n"}, ".", false},
-		{"a Go module that makes its app in its own package, under another import name", map[string]string{"go.mod": "module example.com/shop\n", "server.go": "package main\n\nimport \"example.com/shop/orders\"\n\nfunc main() { orders.App.Serve(ctx) }\n", "orders/orders.go": "package orders\n\nimport sdk \"github.com/holon-sh/sdk-go\"\n\nvar App = sdk.MustNewApp(config)\n"}, ".", false},
-		{"a Go web server that calls apps", map[string]string{"go.mod": "module example.com/shop\n", "server.go": "package main\n\nimport (\n\tholon \"github.com/holon-sh/sdk-go\"\n\t\"example.com/shop/web\"\n)\n\nfunc main() { web.NewApp(holon.Peer).Listen() }\n", "web/web.go": "package web\n\nfunc NewApp(peer Peer) *App { return &App{peer} }\n", "web/demo.go": "//go:build demo\n\npackage web\n\nvar demo = holon.MustNewApp(config)\n"}, "", false},
+		{"a Python client of holon_apps", map[string]string{"server.py": "from holon import File, Working\nfrom holon_apps import apps\nimport .tools\nprint(apps)\n"}, "", false},
+		{"a Python app", map[string]string{"server.py": "from holon import (\n    App,\n    ToolError,\n)\napp = App('orders')\n"}, ".", false},
+		{"a Python entry whose imports lead to its app", map[string]string{"src/server.py": "from .orders import app\n", "src/orders/__init__.py": "from . import (\n    listing as app,\n)\nimport shop.stock\n", "src/orders/listing.py": "", "shop/stock.py": "", "shop/__init__.py": "from holon import App\n"}, ".", false},
+		{"a TypeScript app", map[string]string{"server.ts": "import { App, context } from \"holon-sh\";\nexport default new App();\n"}, ".", false},
+		{"a TypeScript client of holon-sh/runtime", map[string]string{"server.ts": "import { apps } from \"#holon-sh\";\nimport { ToolCallError } from \"holon-sh/runtime\";\nimport { context } from \"holon-sh\";\nconsole.log(apps, ToolCallError, context);\n"}, "", false},
+		{"a TypeScript entry whose imports lead to its app", map[string]string{"src/server.ts": "export { app as default } from \"./tools/index.js\";\n", "src/tools/index.ts": "import \"./greet\";\n", "src/tools/greet.ts": "import { App } from \"holon-sh\";\n"}, ".", false},
+		{"a Go package that makes its app beside its entry", map[string]string{"server.go": "package main\n\nfunc main() { serve(app) }\n", "app.go": "package main\n\nvar app = holon.NewApp(config)\n"}, ".", false},
+		{"a Go module that makes its app in its own package, under another import name", map[string]string{"go.mod": "module example.com/shop\n", "server.go": "package main\n\nimport \"example.com/shop/orders\"\n\nfunc main() { orders.App.Serve(ctx) }\n", "orders/orders.go": "package orders\n\nimport sdk \"github.com/holon-sh/sdk-go\"\n\nvar App = sdk.NewApp(config)\n"}, ".", false},
+		{"a Go web server that calls apps", map[string]string{"go.mod": "module example.com/shop\n", "server.go": "package main\n\nimport (\n\tholon \"github.com/holon-sh/sdk-go\"\n\t\"example.com/shop/web\"\n)\n\nfunc main() { web.NewApp(holon.Peer).Listen() }\n", "web/web.go": "package web\n\nfunc NewApp(peer Peer) *App { return &App{peer} }\n", "web/demo.go": "//go:build demo\n\npackage web\n\nvar demo = holon.NewApp(config)\n"}, "", false},
 		{"a web server whose agent calls MCP servers", map[string]string{"server.ts": "import { apps } from \"#holon-sh\";\nimport { run } from \"./agent.js\";\n", "agent.ts": "export const run = () => query({ options: { mcpServers: { orders: apps.orders } } });\n"}, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -745,9 +778,9 @@ func TestGenerateKeepsFilesItDidNotWrite(t *testing.T) {
 		{target: TargetTS, name: "generated/holon-sh/tools/gone/index.mjs", text: "//" + generated},
 		{target: TargetTS, name: "elsewhere/holon-sh/index.mjs", text: "//" + generated, link: "generated", to: "elsewhere", kept: true},
 		{target: TargetTS, name: "index.mjs", text: "//" + generated, link: "generated/holon-sh/index.mjs", to: "index.mjs", kept: true},
-		{target: TargetPy, name: "holon/__init__.py", text: mine, kept: true},
-		{target: TargetPy, name: "holon/apps/orders/__pycache__/x.pyc", text: mine},
-		{target: TargetPy, name: "holon/apps/orders/__init__.py", text: "#" + generated},
+		{target: TargetPy, name: "holon_apps.py", text: mine, kept: true},
+		{target: TargetPy, name: "holon_apps/orders/__pycache__/x.pyc", text: mine},
+		{target: TargetPy, name: "holon_apps/orders/__init__.py", text: "#" + generated},
 		{target: TargetGo, name: "holon/apps/orders/__init__.py", text: "#" + generated, kept: true},
 	} {
 		dir := t.TempDir()
@@ -761,6 +794,29 @@ func TestGenerateKeepsFilesItDidNotWrite(t *testing.T) {
 			t.Errorf("%+v: %v", tc, err)
 		}
 	}
+	t.Run("legacy holon/apps cleanup", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			files      map[string]string
+			wantLegacy bool
+			wantHolon  bool
+		}{
+			{"generated only", map[string]string{"holon/apps/__init__.py": "#" + generated}, false, false},
+			{"user file inside legacy", map[string]string{"holon/apps/mine.py": mine}, true, true},
+			{"sibling in holon dir", map[string]string{"holon/apps/__init__.py": "#" + generated, "holon/other.py": mine}, false, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				testfiles.Write(t, dir, tc.files)
+				ok(t, writeSlot(dir, TargetPy, map[string][]byte{"__init__.py": []byte("# " + header + "\n")}))
+				_, legacyErr := os.Lstat(filepath.Join(dir, "holon/apps"))
+				_, holonErr := os.Lstat(filepath.Join(dir, "holon"))
+				if (legacyErr == nil) != tc.wantLegacy || (holonErr == nil) != tc.wantHolon {
+					t.Fatalf("legacy exists=%t (want %t), holon exists=%t (want %t)", legacyErr == nil, tc.wantLegacy, holonErr == nil, tc.wantHolon)
+				}
+			})
+		}
+	})
 }
 
 func TestGenerateInstallsADeclaredRuntime(t *testing.T) {

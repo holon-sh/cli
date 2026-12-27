@@ -602,7 +602,7 @@ func TestDeployBindingsAndProvider(t *testing.T) {
 			i := slices.IndexFunc(builds.calls, func(c buildCall) bool { return c.app == "consumer" && c.build.Freeze != nil })
 			freeze := builds.calls[i]
 			builds.mu.Unlock()
-			if !slices.Contains(freeze.build.Run, "hooks/pre-deploy.py") || hasClient(freeze.files, "holon/apps/db", "") {
+			if !slices.Contains(freeze.build.Run, "hooks/pre-deploy.py") || hasClient(freeze.files, "holon_apps/db", "") {
 				t.Fatalf("consumer freeze = %+v", freeze)
 			}
 			for _, check := range []struct {
@@ -702,7 +702,7 @@ func TestDeployShipsSignatures(t *testing.T) {
 			"apps/orders/server.ts":      `import { McpServer } from "@modelcontextprotocol/server"; export default new McpServer({ name: "example.com/orders", version: "1.0.0" });`,
 			"apps/orders/server.json":    `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`,
 			"apps/checkout/package.json": `{"private":true,"type":"module","dependencies":{"holon-sh":"^0.0.1"}}`,
-			"apps/checkout/server.ts":    `import { App } from "holon-sh/app"; export default new App({});`,
+			"apps/checkout/server.ts":    `import { App } from "holon-sh"; export default new App({});`,
 			"apps/checkout/server.json":  serverJSON("checkout", `"requires":{"orders":{}}`),
 		})
 		h := newRunHarness(t)
@@ -812,7 +812,7 @@ func TestDeployGoSourceApp(t *testing.T) {
 
 import holon "github.com/holon-sh/sdk-go"
 
-var app = holon.MustNewApp(holon.AppConfig{PageDir: "dist"})
+var app = holon.NewApp(holon.AppConfig{PageDir: "dist"})
 `,
 		})
 		h := newRunHarness(t)

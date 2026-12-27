@@ -1,4 +1,4 @@
-import { App } from "holon-sh/app";
+import { App } from "holon-sh";
 
 const app = new App({
   name: "{{.Name}}",

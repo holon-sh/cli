@@ -58,8 +58,13 @@ var (
 	serverNamePattern        = regexp.MustCompile(`^[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+$`)
 	wildcardVersion          = regexp.MustCompile(`(^|\.)[xX](\.|$)`)
 	notKey                   = regexp.MustCompile(`[^a-z0-9-]+`)
-	serverMention            = regexp.MustCompile(`(?i)mcp|modelcontextprotocol|\bholon-sh/app\b|\bholon\.app\b`)
-	serverSource             = regexp.MustCompile(`(?m)["'](?:holon-sh/app|(?:npm:)?@modelcontextprotocol/(?:sdk/)?server\b[^"']*|fastmcp)["']|^\s*(?:from|import)\s+(?:holon(?:\.|\s+import\s+)app|mcp(?:\.|\s+import\s+)server|fastmcp)\b|\b(?:mcp\.NewServer|holon\.(?:Must)?NewApp)\(`)
+	serverMention            = regexp.MustCompile(`(?i)mcp|modelcontextprotocol`)
+	serverSource             = regexp.MustCompile(`(?m)["'](?:(?:npm:)?@modelcontextprotocol/(?:sdk/)?server\b[^"']*|fastmcp)["']|^\s*(?:from|import)\s+(?:mcp(?:\.|\s+import\s+)server|fastmcp)\b|\b(?:mcp\.NewServer|holon\.NewApp)\(|import\s*\{[^}]*\bApp\b[^}]*\}\s*from\s*["']holon-sh["']|^\s*from\s+holon\s+import\s+(?:\([^)]*\bApp\b[^)]*\)|[^\n#]*\bApp\b)`)
+	tsHolonRoot              = regexp.MustCompile(`["']holon-sh["']`)
+	tsNewApp                 = regexp.MustCompile(`\bnew\s+(?:\w+\.)?App\(`)
+	pyImportHolon            = regexp.MustCompile(`(?m)^\s*import\s+holon\b`)
+	pyCallApp                = regexp.MustCompile(`\bApp\(`)
+	goServerCtors            = map[string]string{GoRuntimeModule: "NewApp", "github.com/modelcontextprotocol/go-sdk/mcp": "NewServer"}
 	scriptImport             = regexp.MustCompile(`\b(?:from|import|require)\s*\(?\s*["'](\.[^"']+)["']`)
 	goImport                 = regexp.MustCompile(`(?m)^\s*(?:import\s+)?(\w*)\s*"([^"]+)"`)
 	pythonImport             = regexp.MustCompile(`(?m)^\s*(?:from\s+(\.*)([\w.]*)\s+import\s*(?:\(([^)]*)\)|(.*))|import\s+(\w[\w.]*))`)
@@ -277,6 +282,18 @@ func serverEntry(p string) (root, entry string, err error) {
 	return root, filepath.ToSlash(entry), nil
 }
 
+func isServerSource(data []byte) bool {
+	if serverSource.Match(data) ||
+		tsHolonRoot.Match(data) && tsNewApp.Match(data) ||
+		pyImportHolon.Match(data) && pyCallApp.Match(data) {
+		return true
+	}
+	return slices.ContainsFunc(goImport.FindAllStringSubmatch(string(data), -1), func(found []string) bool {
+		ctor := goServerCtors[found[2]]
+		return found[1] != "" && ctor != "" && regexp.MustCompile(`\b`+found[1]+`\.`+ctor+`\(`).Match(data)
+	})
+}
+
 func makesServer(dir string) bool {
 	var files []string
 	for _, entry := range entryFiles {
@@ -287,9 +304,7 @@ func makesServer(dir string) bool {
 		if len(data) == 0 {
 			continue
 		}
-		if serverSource.Match(data) || slices.ContainsFunc(goImport.FindAllStringSubmatch(string(data), -1), func(found []string) bool {
-			return found[1] != "" && (found[2] == GoRuntimeModule || found[2] == "github.com/modelcontextprotocol/go-sdk/mcp") && regexp.MustCompile(`\b`+found[1]+`\.(?:NewServer|(?:Must)?NewApp)\(`).Match(data)
-		}) {
+		if isServerSource(data) {
 			return true
 		}
 		for _, file := range importedFiles(dir, files[i], string(data)) {
@@ -368,7 +383,7 @@ func AppConsumer(name, dir string) (*Consumer, error) {
 		}
 		if data, err := os.ReadFile(filepath.Join(root, entry)); err != nil {
 			return nil, err
-		} else if !serverMention.Match(data) {
+		} else if !serverMention.Match(data) && !isServerSource(data) {
 			continue
 		}
 		if own.Dir != "" {
