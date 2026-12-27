@@ -101,8 +101,8 @@ func ordersServer(t *testing.T) string {
 	server.AddResource(&mcp.Resource{URI: "orders://summary", Name: "summary", Meta: mcp.Meta{"sh.holon/outputSchema": caller}}, func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: "orders://summary", MIMEType: "application/json", Text: `{"caller":"anyone","payment":{"added":"later"}}`}}}, nil
 	})
-	sinceFilter := json.RawMessage(`{"type":"object","properties":{"since":{"type":"string"}},"required":["since"]}`)
-	sincePayload := json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"},"since":{"type":"string"}},"required":["id","since"]}`)
+	sinceFilter := json.RawMessage(`{"oneOf":[{"type":"object","properties":{"since":{"type":"string"}},"required":["since"]},{"type":"object","properties":{"order_id":{"type":"string"}},"required":["order_id"]}]}`)
+	sincePayload := json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"},"since":{"type":"string"},"order_id":{"type":"string"}},"required":["id"]}`)
 	ok(t, mcp.AddReceivingCustomMethod(server, "events/list", func(context.Context, *mcp.ServerSession, *listEventsParams) (*listEventsResult, error) {
 		return &listEventsResult{Events: []Event{
 			{Name: "order.paid", Input: id, Payload: caller},
@@ -130,12 +130,15 @@ func ordersServer(t *testing.T) string {
 		NextPollMs int              `json:"nextPollMs"`
 	}
 	ok(t, mcp.AddReceivingCustomMethod(server, "events/poll", func(_ context.Context, _ *mcp.ServerSession, p *pollParams) (*pollResult, error) {
-		var args struct{ Since string }
+		var args struct {
+			Since   string `json:"since"`
+			OrderID string `json:"order_id"`
+		}
 		_ = json.Unmarshal(p.Arguments, &args)
 		if p.Cursor == nil {
 			return &pollResult{ResultType: "complete", Events: []pollOccurrence{}, Cursor: "c0", NextPollMs: 1000}, nil
 		}
-		data, _ := json.Marshal(map[string]string{"id": "e1", "since": args.Since})
+		data, _ := json.Marshal(map[string]string{"id": "e1", "since": args.Since, "order_id": args.OrderID})
 		return &pollResult{ResultType: "complete", Events: []pollOccurrence{{EventID: "e1", Name: p.Name, Timestamp: "2026-01-01T00:00:00Z", Data: data}}, Cursor: "e1", NextPollMs: 1000}, nil
 	}))
 	handler, mux := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true}), http.NewServeMux()
@@ -389,9 +392,13 @@ async def main() -> None:
     audit_cursor = await apps.orders.audit.now(since="2026-12-01")
     audit_since = ""
     async for ev in apps.orders.audit.subscribe(audit_cursor, since="2026-12-01"):
-        audit_since = ev.data["since"]
+        audit_since = ev.data.get("since", "")
         break
-    print(answer, *[(await ask(client))["caller"] for client in clients], apps.shop.get_order.prepare(id="1"), (await apps.orders.attach(receipt=receipt))["id"], await read_ok(), blocked, count, ids, exported.name, await exported.read(), audit_since)
+    audit_order = ""
+    async for ev in apps.orders.audit.subscribe(since=audit_cursor, order_id="123"):
+        audit_order = ev.data.get("order_id", "")
+        break
+    print(answer, *[(await ask(client))["caller"] for client in clients], apps.shop.get_order.prepare(id="1"), (await apps.orders.attach(receipt=receipt))["id"], await read_ok(), blocked, count, ids, exported.name, await exported.read(), audit_since, audit_order)
 asyncio.run(main())
 `)
 	class := ordersMetadata()
@@ -404,11 +411,11 @@ asyncio.run(main())
 	put(t, app, "mypy.py", "raise RuntimeError('local mypy executed')\n")
 	accepts(t, app)
 	ok(t, os.Remove(filepath.Join(app, "mypy.py")))
-	runs(t, app, orders, "{'added': 'later', 'caller': 'example.com/shop@1.2.0'}"+strings.Repeat(" example.com/shop@1.2.0", 4)+" as user via scheduler {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}} paid example.com/shop@1.2.0 True 2 orders ['1'] orders.csv b'ok' 2026-12-01", filepath.Join(app, ".venv", "bin", "python"), "main.py")
+	runs(t, app, orders, "{'added': 'later', 'caller': 'example.com/shop@1.2.0'}"+strings.Repeat(" example.com/shop@1.2.0", 4)+" as user via scheduler {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}} paid example.com/shop@1.2.0 True 2 orders ['1'] orders.csv b'ok' 2026-12-01 123", filepath.Join(app, ".venv", "bin", "python"), "main.py")
 	rejectsEachLine(t, app, "wrong.py", "from holon_apps import Apps, Inputs, apps, create_apps\nasync def wrong() -> None:\n",
 		`    await apps.orders.get_order(order="1")`, `    (await apps.orders.get_order(id="1"))["total"]`,
 		`    (await apps.orders.ids())["result"]`, `    (await apps.orders.count()).content`, `    synced = await apps.orders.sync()`,
-		`    apps.orders.audit.subscribe(since="2026-12-01")`,
+		`    apps.orders.audit.subscribe(since="2026-12-01")`, `    apps.orders.audit.subscribe(order_id="123")`,
 		`    (await apps.pet_shop.getPet(id="1"))["nmae"]`, `    pets: Apps.pet_shop = apps.orders`,
 		`    apps.shop.tools`, `    await apps.shop.get_order(id="1")`, `    apps.shop.get_order.prepare(order="1")`,
 		`    await apps.class_.tasks()`, `    apps.as_app().as_app()`, `    create_apps({}).as_app()`,
@@ -640,7 +647,7 @@ func main() { log.Fatal(run(context.Background())) }
 		t.Fatalf("%v\n%s", err, output)
 	}
 	t.Run("normalizes empty collections on tasks and events", func(t *testing.T) {
-		tagsInput := json.RawMessage(`{"type":"object","properties":{"tags":{"type":"array","items":{"type":"string"}}},"required":["tags"]}`)
+		tagsInput := json.RawMessage(`{"type":"object","properties":{"tags":{"type":"array","items":{"type":"string"}},"next":{"$ref":"#"}},"required":["tags"]}`)
 		countOutput := json.RawMessage(`{"type":"object","properties":{"count":{"type":"integer"}},"required":["count"]}`)
 		rowPayload := json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}}},"required":["id","tags"]}`)
 		caps := &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}
@@ -735,6 +742,18 @@ func main() {
 		fmt.Println(res.Count, ev.ID, len(ev.Data.Tags))
 		break
 	}
+	var cyclicTask orders.ExportInput
+	cyclicTask.Next = &cyclicTask
+	if _, err := c.StartExport(ctx, cyclicTask); err == nil { log.Fatal("expected cycle error on task start") }
+	var cyclicEvent orders.OrderPlacedInput
+	cyclicEvent.Next = &cyclicEvent
+	if _, err := c.OrderPlacedNow(ctx, cyclicEvent); err == nil { log.Fatal("expected cycle error on event now") }
+	var subErr error
+	for _, err := range c.SubscribeOrderPlaced(ctx, cyclicEvent, since) {
+		subErr = err
+		break
+	}
+	if subErr == nil { log.Fatal("expected cycle error on event subscribe") }
 }
 `)
 		runs(t, normApp, served.URL, "0 e1 0", "go", "run", ".")
