@@ -270,9 +270,7 @@ type devLoop struct {
 	session            protocol.SessionResponse
 	attached           bool // the run goes on once the apps are ready, and sends their saves
 	unapplied, rollout bool
-	stale              bool  // a contract may have changed since types were last generated
-	mounts             *bool // whether pods take a mount, known once a save that asked for one has succeeded
-	layers             *bool // whether pods take a base, known likewise
+	stale              bool // a contract may have changed since types were last generated
 	bases              map[string]baseOverlay
 	uploads            map[string]*imageUpload
 	sent               map[string]heldSource
@@ -752,7 +750,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	// The pod restarts the app for a page it is asked to build, so an app without a page does not ask. A mount asks it to
 	// serve the page instead, for as long as the page is being developed.
 	reload := runtimecontract.Reload{Page: d.served[app.Name] && len(steps.Build) != 0}
-	if d.attached && reload.Page && len(steps.Serve) != 0 && (d.mounts == nil || *d.mounts) {
+	if d.attached && reload.Page && len(steps.Serve) != 0 {
 		reload.Mount = browserURL("", app.resolved.App)
 	}
 	files, err := listSource(root)
@@ -796,9 +794,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	return nil
 }
 
-// send pushes files and has the app's pod do what reload asks with them. A pod that does not know a field of reload
-// refuses the whole request, and a save that fails to install or start gets the same status. So a refused save is sent
-// again without each field that no pod of this run has taken yet, and fails again if the field was not the reason.
+// send pushes files and has the app's pod do what reload asks with them.
 func (d *devLoop) send(ctx context.Context, app string, files map[string]sourceFile, reload *runtimecontract.Reload) (result protocol.ReloadAppResult, err error) {
 	post := func() error {
 		err := d.manager.postSource(ctx, d.session.Name, app, "source", reload, &result)
@@ -812,28 +808,13 @@ func (d *devLoop) send(ctx context.Context, app string, files map[string]sourceF
 		return result, err
 	}
 	err = post()
-	// The registry may no longer hold the base that this run pushed, or the pod may not take a base yet.
-	if reload.Base != "" && (HTTPStatus(err) == http.StatusNotFound || d.layers == nil && HTTPStatus(err) == http.StatusBadRequest) {
-		probing := HTTPStatus(err) == http.StatusBadRequest
+	// The registry may no longer hold the base that this run pushed; resend the full overlay once.
+	if reload.Base != "" && HTTPStatus(err) == http.StatusNotFound {
 		delete(d.bases, app)
 		if err = d.pushSource(ctx, app, files, reload); err != nil {
 			return result, err
 		}
-		if err = post(); err == nil && probing {
-			d.layers = new(false)
-		}
-	}
-	if reload.Mount != "" && d.mounts == nil && HTTPStatus(err) == http.StatusBadRequest {
-		reload.Mount = ""
-		if err = post(); err == nil {
-			d.mounts = new(false)
-		}
-	}
-	if err == nil && reload.Base != "" {
-		d.layers = new(true)
-	}
-	if err == nil && reload.Mount != "" {
-		d.mounts = new(true)
+		err = post()
 	}
 	return result, err
 }
@@ -842,7 +823,7 @@ func (d *devLoop) send(ctx context.Context, app string, files map[string]sourceF
 // there, for as long as that is little, and otherwise all of them, as a new base.
 func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]sourceFile, reload *runtimecontract.Reload) error {
 	defer d.output.measure(app, "source upload")()
-	if base, pushed := d.bases[app]; pushed && d.attached && (d.layers == nil || *d.layers) {
+	if base, pushed := d.bases[app]; pushed && d.attached {
 		if changes, ok := base.changes(files); ok {
 			overlay, err := packOverlay(ctx, changes)
 			if err != nil {
@@ -1087,10 +1068,5 @@ func (m *Client) postSource(ctx context.Context, session, app, route string, bod
 	if err != nil {
 		return err
 	}
-	err = m.sendJSON(ctx, protocol.DevHost, path.Join(protocol.APIPathSessions, session, "apps", app, route), token, body, result)
-	// An installation that takes the overlay itself, not its digest, answers this to any other body.
-	if failure, ok := errors.AsType[*httpError](err); ok && failure.Message == "the body must be "+runtimecontract.OverlayMediaType {
-		failure.Message = "this installation is too old for this version of holon; upgrade the installation"
-	}
-	return err
+	return m.sendJSON(ctx, protocol.DevHost, path.Join(protocol.APIPathSessions, session, "apps", app, route), token, body, result)
 }

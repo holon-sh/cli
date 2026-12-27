@@ -48,7 +48,6 @@ func TestRunPreparationFailures(t *testing.T) {
 		{name: "contract diagnostic", command: "deploy", session: true, contractRan: &runtimecontract.Ran{ExitCode: 2, Stderr: "server.js: the server raised ValueError\n"}, want: "server.js: the server raised ValueError"},
 		{name: "build failure", command: "deploy", session: true, failure: `{"error":{"code":"invalid_request","message":"the install or build failed: exit status 1"},"output":"npm error missing: fixture-package\n"}`, want: "npm error missing: fixture-package"},
 		{name: "type check", command: "deploy", session: true, checkRan: &runtimecontract.Ran{ExitCode: 2, Stdout: "server.js(1,7): error TS2322: Type 'string' is not assignable to type 'number'.\n"}, want: "server.js(1,7): error TS2322"},
-		{name: "older installation", command: "deploy", session: true, failure: `{"error":{"code":"invalid_request","message":"the body must be application/vnd.holon.source-overlay.v0.tar+zstd"}}`, want: "upgrade the installation"},
 		{name: "source changed", command: "deploy", session: true, edit: "logic.ts"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

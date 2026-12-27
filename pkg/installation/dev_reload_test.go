@@ -54,7 +54,6 @@ type reloadFixture struct {
 	ready, ambiguous, failSave bool
 	opens, puts                []http.HandlerFunc // answer the next requests to open and to fill an upload in the registry's place
 	reload                     http.HandlerFunc   // answers the next reload in the pod's place
-	mountless, baseless        bool               // the pods are from before reloads had a mount, or a base
 	outage                     map[string]bool
 	updates, creates, revision int
 	served                     []protocol.App
@@ -244,11 +243,6 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 			answer(w, r)
 			return
 		}
-		if f.mountless && sent.Mount != "" || f.baseless && sent.Base != "" {
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = io.WriteString(w, `{"error":{"code":"invalid_request","message":"json: unknown field"}}`)
-			return
-		}
 		f.running[sent.App] = sent
 		writeJSON(w, protocol.ReloadAppResult{Output: installed})
 	})
@@ -396,7 +390,7 @@ func TestDevSaves(t *testing.T) {
 		reloads    int
 	}{
 		{name: "files an editor writes while saving do nothing", saves: []map[string]string{{"alpha/.tools.py.swp": "swap", "alpha/tools.py~": "first", manifestFileName: alphaManifest + "# comment\n"}, {"alpha/tools.py": "second"}}, lines: []string{"", "alpha ready"}, reloads: 1},
-		{name: "a failed reload is reported, and the source before it is sent again", reload: []http.HandlerFunc{failInstall, failInstall}, saves: []map[string]string{{"alpha/tools.py": "second"}, {"alpha/tools.py": "first"}}, lines: []string{"alpha failed", "alpha ready"}, reloads: 3},
+		{name: "a failed reload is reported, and the source before it is sent again", reload: []http.HandlerFunc{failInstall}, saves: []map[string]string{{"alpha/tools.py": "second"}, {"alpha/tools.py": "first"}}, lines: []string{"alpha failed", "alpha ready"}, reloads: 2},
 		{name: "a save the installation could not confirm is sent once more", reload: []http.HandlerFunc{unconfirmed}, saves: []map[string]string{{"alpha/tools.py": "second"}}, lines: []string{"alpha ready"}, reloads: 2},
 		{name: "a source whose upload stalls fails, and the next save is sent", puts: []http.HandlerFunc{stalled}, saves: []map[string]string{{"alpha/tools.py": "second"}, {"alpha/tools.py": "third"}}, lines: []string{"alpha failed", "alpha ready"}, reloads: 1},
 		{name: "a holon.yaml change keeps the session's rule, whose tool rule for a tool the app stops listing is reported", rule: &protocol.AppAccess{Server: &protocol.AccessRule{}, Tools: map[string]protocol.AccessRule{"lookup_first": {}}}, want: &protocol.AppAccess{Server: &protocol.AccessRule{}, Tools: map[string]protocol.AccessRule{"lookup_first": {}}}, saves: []map[string]string{{manifestFileName: alphaManifest + "# comment\n"}, {"alpha/tools.py": "second"}}, lines: []string{"alpha ready", "lookup_first"}, reloads: 1},
@@ -471,11 +465,10 @@ func TestDevHasThePodServeThePage(t *testing.T) {
 		asks          string
 	}
 	for _, tc := range []struct {
-		name      string
-		files     map[string]string
-		mountless bool
-		asks      string
-		saves     []save
+		name  string
+		files map[string]string
+		asks  string
+		saves []save
 	}{
 		{name: "at the app's name", asks: "[hook] [page/alpha/]", saves: []save{{file: tools, content: "second", asks: "[hook page/alpha/] [page/alpha/]"}}},
 		{
@@ -483,25 +476,10 @@ func TestDevHasThePodServeThePage(t *testing.T) {
 			saves: []save{{file: manifest, content: alphaManifest + "  mount: /\n", asks: "[page/]"}},
 		},
 		{name: "but not if something else than holon-ui builds it", files: otherPage, asks: "[hook] [page]"},
-		{
-			name: "but not once a pod took a save only without a mount", mountless: true, asks: "[hook] [page/alpha/] [page/alpha/] [page]",
-			saves: []save{{file: tools, content: "second", asks: "[hook page] [page]"}, {file: tools, content: "third", failures: []http.HandlerFunc{failInstall}, asks: "[hook page]"}},
-		},
-		{
-			name: "and tries a save that fails without a mount too, but only until one with a mount succeeds", files: otherPage, asks: "[hook] [page]",
-			saves: []save{
-				{file: config, content: pagedApp[config], failures: []http.HandlerFunc{failInstall, failInstall}, asks: "[hook page/alpha/] [hook page]"},
-				{file: tools, content: "second", failures: []http.HandlerFunc{unconfirmed, unconfirmed}, asks: "[hook page/alpha/] [hook page/alpha/]"},
-				{file: tools, content: "third", asks: "[hook page/alpha/] [page/alpha/]"},
-				{file: tools, content: "fourth", failures: []http.HandlerFunc{failInstall}, asks: "[hook page/alpha/]"},
-				{file: tools, content: "fifth", asks: "[hook page/alpha/] [page/alpha/]"},
-			},
-		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newReloadFixture(t, true, map[string]string{manifest: alphaManifest}, pythonApp("alpha", "alpha", ""), pagedApp, tc.files)
-				f.mountless = tc.mountless
 				f.start()
 				defer func() { _ = f.stop() }()
 				f.await(time.Second, func() bool { return strings.Contains(f.stdout.String(), "\nReady\n") })
@@ -537,17 +515,14 @@ func TestDevLeavesTheAppAloneWhenOnlyItsPageChanges(t *testing.T) {
 		return string(data)
 	}
 	for _, tc := range []struct {
-		name      string
-		mountless bool
-		mount     string
+		name  string
+		mount string
 	}{
 		{name: "that the pod serves", mount: "/alpha/"},
-		{name: "that the pod builds", mountless: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newReloadFixture(t, true, map[string]string{manifestFileName: alphaManifest + betaApp}, pythonApp("alpha", "alpha", ""), pagedApp, pythonApp("beta", "beta", ""))
-				f.mountless = tc.mountless
 				f.start()
 				defer func() { _ = f.stop() }()
 				f.watching()
@@ -752,24 +727,19 @@ func TestDevFindsOutWhetherPodsTakeABase(t *testing.T) {
 		sends    string
 	}
 	for _, tc := range []struct {
-		name                string
-		mountless, baseless bool
-		start               string
-		saves               []save
+		name  string
+		start string
+		saves []save
 	}{
 		{name: "as they do", start: "whole, over/alpha/", saves: []save{{sends: "over/alpha/"}, {failures: broken, sends: "over/alpha/"}, {sends: "over/alpha/"}}},
 		{name: "as they do, until the registry loses the base", start: "whole, over/alpha/", saves: []save{
 			{sends: "over/alpha/"}, {failures: []http.HandlerFunc{lost}, survives: true, sends: "over/alpha/, whole/alpha/"}, {sends: "over/alpha/"},
 			{failures: []http.HandlerFunc{lost, lost}, sends: "over/alpha/, whole/alpha/"},
 		}},
-		{name: "as they do, but no mount", mountless: true, start: "whole, over/alpha/, whole/alpha/, whole", saves: []save{{sends: "over"}, {failures: broken, sends: "over"}}},
-		{name: "as they do not", baseless: true, start: "whole, over/alpha/, whole/alpha/", saves: []save{{sends: "whole/alpha/"}, {failures: broken, sends: "whole/alpha/"}}},
-		{name: "as they do not, and no mount", mountless: true, baseless: true, start: "whole, over/alpha/, whole/alpha/, whole", saves: []save{{sends: "over, whole"}, {sends: "whole"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newReloadFixture(t, true, map[string]string{manifestFileName: alphaManifest}, pythonApp("alpha", "alpha", ""), pagedApp)
-				f.mountless, f.baseless = tc.mountless, tc.baseless
 				f.start()
 				defer func() { _ = f.stop() }()
 				f.watching()
