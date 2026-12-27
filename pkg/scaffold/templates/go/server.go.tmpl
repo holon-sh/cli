@@ -7,13 +7,6 @@ import (
 	holon "github.com/holon-sh/sdk-go"
 )
 
-var app = holon.MustNewApp(holon.AppConfig{
-	Name:        "{{.Name}}",
-	Version:     "0.1.0",
-	Description: "The {{.App}} app",
-	PageDir:     "dist",
-})
-
 type person struct {
 	Name string `json:"name" jsonschema:"Who to greet."`
 }
@@ -22,9 +15,14 @@ func greet(_ context.Context, who person) (string, error) {
 	return "Hello, " + who.Name + "!", nil
 }
 
-var Greet = app.Fn.Read("Greet someone by name.", greet, holon.WithPage())
-
 func main() {
+	app := holon.NewApp(holon.AppConfig{
+		Name:        "{{.Name}}",
+		Version:     "0.1.0",
+		Description: "The {{.App}} app",
+		PageDir:     "dist",
+	})
+	app.Fn.Read("greet", "Greet someone by name.", greet).Page()
 	if err := app.Serve(context.Background()); err != nil {
 		log.Fatal(err)
 	}

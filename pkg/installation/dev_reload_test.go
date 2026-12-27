@@ -1360,11 +1360,11 @@ func TestDevGoSourceApp(t *testing.T) {
 
 import holon "github.com/holon-sh/sdk-go"
 
-var app = holon.MustNewApp(holon.AppConfig{PageDir: "dist"})
+var app = holon.NewApp(holon.AppConfig{PageDir: "dist"})
 `,
 		"plain/go.mod":      goMod,
 		"plain/server.json": `{"name":"io.github.acme/plain","version":"0.1.0","description":"Plain"}`,
-		"plain/server.go":   "package main\n\nimport holon \"github.com/holon-sh/sdk-go\"\n\nvar app = holon.MustNewApp(holon.AppConfig{})\n",
+		"plain/server.go":   "package main\n\nimport holon \"github.com/holon-sh/sdk-go\"\n\nvar app = holon.NewApp(holon.AppConfig{})\n",
 	}}, func(t *testing.T, f *reloadFixture) {
 		asked, client := map[string][]bool{}, false
 		for _, r := range f.reloadRequests() {

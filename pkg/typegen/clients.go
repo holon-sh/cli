@@ -39,9 +39,9 @@ var (
 		language           flong.Target
 		fileModule         string
 	}{
-		TargetTS: {"generated/holon-sh", "//", flong.TargetTypeScript, "holon-sh/files"},
+		TargetTS: {"generated/holon-sh", "//", flong.TargetTypeScript, "holon-sh"},
 		TargetUI: {"generated/holon-ui", "//", flong.TargetTypeScript, "holon-ui/files"},
-		TargetPy: {"holon/apps", "#", flong.TargetPython, "holon.files"},
+		TargetPy: {"holon/apps", "#", flong.TargetPython, "holon.app"},
 		TargetGo: {"holon", "//", flong.TargetGo, GoRuntimeModule + "/files"},
 	}
 	TypeOnly = []string{
@@ -183,12 +183,13 @@ func (s slotFiles) add(directory, name, list string, tools []Tool) error {
 		return fmt.Errorf("%s and %s both become %s/%s; write ALIAS= for one of them", other, list, slots[s.target].directory, directory)
 	}
 	slot := slots[s.target]
-	request := flong.GenerateRequest{Target: slot.language, Name: name, Tools: listed(tools), Structured: true, FileModule: slot.fileModule}
 	if s.target != TargetGo {
-		for i, tool := range request.Tools {
-			request.Tools[i] = acceptNewFields(tool)
+		tools = slices.Clone(tools)
+		for i := range tools {
+			tools[i].Output = relaxSchema(tools[i].Output)
 		}
 	}
+	request := flong.GenerateRequest{Target: slot.language, Name: name, Tools: listed(tools), Structured: true, FileModule: slot.fileModule}
 	if s.target == TargetPy {
 		request.Reserved = []string{"tools", "tasks", "resources", "events"}
 	}
@@ -203,10 +204,13 @@ func (s slotFiles) add(directory, name, list string, tools []Tool) error {
 	return nil
 }
 
-func acceptNewFields(tool json.RawMessage) json.RawMessage {
-	value, _ := jsonschema.UnmarshalJSON(bytes.NewReader(tool))
+func relaxSchema(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	value, _ := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
 	keep := false
-	eachSchema(value.(map[string]any)["outputSchema"], func(v map[string]any) {
+	eachSchema(value, func(v map[string]any) {
 		delete(v, "id")
 		for _, k := range []string{"not", "if", "contains"} {
 			if v[k] != nil {
@@ -228,7 +232,7 @@ func acceptNewFields(tool json.RawMessage) json.RawMessage {
 		}
 	})
 	if keep {
-		return tool
+		return raw
 	}
 	return json.RawMessage(encoded(value))
 }
@@ -296,11 +300,8 @@ func (c *preparedConsumer) clients(target string, metadata *Metadata, documents 
 		slot := slotFiles{TargetGo, map[string][]byte{}, map[string]string{}}
 		for _, alias := range slices.Sorted(maps.Keys(apps)) {
 			pkg := strings.ReplaceAll(alias, "-", "")
-			if err := slot.add(pkg, alias, "the tools of alias "+alias, apps[alias].Tools); err != nil {
+			if err := slot.goClient(pkg, alias, apps[alias]); err != nil {
 				return nil, err
-			}
-			if err := slot.goAbilities(pkg, apps[alias]); err != nil {
-				return nil, fmt.Errorf("the tools of alias %s: %w", alias, err)
 			}
 		}
 		return slot.files, nil
@@ -314,7 +315,7 @@ func (c *preparedConsumer) clients(target string, metadata *Metadata, documents 
 	return files, err
 }
 
-const pythonEmpty = `from holon.client import Unread
+const pythonEmpty = `from holon._client import Unread
 
 apps = create_apps = Apps = Inputs = Outputs = InputTypes = OutputTypes = Unread()
 `
@@ -322,12 +323,18 @@ apps = create_apps = Apps = Inputs = Outputs = InputTypes = OutputTypes = Unread
 type pythonEntry struct {
 	Package, Alias, Class string
 	Annotations           map[string]json.RawMessage
+	Events                map[string]pythonEvent
+}
+
+type pythonEvent struct {
+	Name          string          `json:"name"`
+	PayloadSchema json.RawMessage `json:"payloadSchema"`
 }
 
 var pythonIndex = parseTemplate(`from collections.abc import Mapping as _Mapping
 from typing import TypeAlias as _TypeAlias
 
-from holon.client import App as _App, Apps as _Base, Binding as _Binding, Link as _Link, Own as _Own, Unread as _Unread
+from holon._client import App as _App, Apps as _Base, Binding as _Binding, Link as _Link, Own as _Own, Unread as _Unread
 
 {{range .Packages}}from . import {{.}} as _{{.}}
 {{end}}
@@ -341,7 +348,7 @@ class Apps:
 class _Apps(_Base):
     def __init__(self, link: _Link) -> None:
         super().__init__(link)
-{{range .Apps}}        self.{{.Package}} = Apps.{{.Package}}(link, {{literal .Alias}}, _{{.Package}}.{{.Class}}, {{literal .Annotations}})
+{{range .Apps}}        self.{{.Package}} = Apps.{{.Package}}(link, {{literal .Alias}}, _{{.Package}}.{{.Class}}, {{literal .Annotations}}{{with .Events}}, {{literal .}}{{end}})
 {{end}}{{with .Own}}{{if .Class}}        self.{{.Package}} = Apps.{{.Package}}({{literal .Alias}}, _{{.Package}}.{{.Class}})
 {{else if .Alias}}        self.{{.Package}} = _Unread()
 {{end}}{{end}}
@@ -367,6 +374,21 @@ class {{$types}}:
 {{else}}    pass
 {{end}}{{end}}`, pythonLiteral)
 
+func pythonAnnotations(contract *Contract) map[string]json.RawMessage {
+	annotations := toolAnnotations(contract)
+	for _, tool := range contract.Tools {
+		if tool.Returns == "" {
+			continue
+		}
+		hints := members(annotations[tool.Name])
+		fn := members(hints[functionKey])
+		fn["output"] = json.RawMessage(encoded(tool.Returns))
+		hints[functionKey] = json.RawMessage(encoded(fn))
+		annotations[tool.Name] = json.RawMessage(encoded(hints))
+	}
+	return annotations
+}
+
 func pythonSlot(identity Identity, own string, unread bool, contracts map[string]*Contract) (map[string][]byte, error) {
 	slot := slotFiles{TargetPy, map[string][]byte{}, map[string]string{}}
 	index := struct {
@@ -390,14 +412,16 @@ func pythonSlot(identity Identity, own string, unread bool, contracts map[string
 		}
 		index.Packages = append(index.Packages, entry.Package)
 		entry.Class = string(pythonClass.FindSubmatch(slot.files[entry.Package+"/"+pythonModule])[1])
+		events, err := slot.pythonClient(entry.Package, alias, entry.Class, contract, alias == own)
+		if err != nil {
+			return nil, fmt.Errorf("the tools of alias %s: %w", alias, err)
+		}
 		if alias == own {
 			index.Own = entry
 			continue
 		}
-		if err := slot.pythonMarks(entry.Package, alias, contract); err != nil {
-			return nil, fmt.Errorf("the tools of alias %s: %w", alias, err)
-		}
-		entry.Annotations = toolAnnotations(contract)
+		entry.Events = events
+		entry.Annotations = pythonAnnotations(contract)
 		index.Apps = append(index.Apps, entry)
 	}
 	slices.Sort(index.Packages)
@@ -477,7 +501,7 @@ func typeScriptSlot(target string, identity Identity, app, own string, contracts
 		}
 		for _, tool := range contracts[alias].Tools {
 			entry.Annotations[tool.Name] = annotated(entry.Annotations[tool.Name], function{})
-			if tool.Returns != "" && tool.Returns != "file" {
+			if tool.Returns != "" {
 				entry.Returns[tool.Name] = tool.Returns
 			}
 			if len(tool.Output) == 0 {

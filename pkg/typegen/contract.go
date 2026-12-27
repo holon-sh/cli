@@ -201,6 +201,7 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 					Tool
 					Meta struct {
 						Function *struct {
+							Effect string
 							Task   bool
 							Output string
 						} `json:"sh.holon/fn"`
@@ -222,7 +223,7 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 					if f.Task = declared.Task; declared.Output != "object" {
 						t.Returns = declared.Output
 					}
-					if t.readOnly() {
+					if t.readOnly() || declared.Effect == effectRead {
 						f.Effect = effectRead
 					}
 				}
@@ -234,11 +235,6 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 				contract.Resources = append(contract.Resources, Resource{URI: r.URI, Output: json.RawMessage(cmp.Or(string(r.Meta["sh.holon/outputSchema"]), "{}"))})
 			}
 		}
-	}
-	for i, t := range contract.Tools {
-		f := t.function()
-		f.Now = isRead(f) && slices.ContainsFunc(contract.Events, func(e Event) bool { return e.Name == t.Name })
-		contract.Tools[i].Annotations = annotated(t.Annotations, f)
 	}
 	slices.SortFunc(contract.Tools, byName)
 	slices.SortFunc(contract.Resources, func(a, b Resource) int { return cmp.Compare(a.URI, b.URI) })

@@ -135,7 +135,7 @@ test("factory errors inside createMcpHandler surface a non-empty diagnostic inst
 
 const signingPackage = signatures => ({
   "package.json": '{"type":"module","dependencies":{"holon-sh":"^0.0.1"}}',
-  "node_modules/holon-sh/package.json": '{"name":"holon-sh","type":"module","exports":{"./app":"./app.mjs","./signatures":"./signatures.mjs"}}',
+  "node_modules/holon-sh/package.json": '{"name":"holon-sh","type":"module","exports":{".":"./index.mjs","./signatures":"./signatures.mjs"}}',
   "node_modules/holon-sh/signatures.mjs": signatures,
 });
 
@@ -143,20 +143,22 @@ test("a server's signatures reach the file that calls the SDK", t => {
   const signatures = { version: 1, files: { "src/tools.ts": { greet: { description: "Greets." } } } };
   const app = application(t, {
     ...signingPackage(`export const deriveAll = () => (${JSON.stringify(signatures)});`),
-    "node_modules/holon-sh/app.mjs": `import { relative } from "node:path";
+    "node_modules/holon-sh/index.mjs": `import { relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getCallSites } from "node:util";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
-export function newApp() {
-  const { scriptName } = getCallSites().find(site => site.scriptName !== import.meta.url);
-  const { greet } = globalThis[Symbol.for("holon.signatures")].files[relative(process.cwd(), fileURLToPath(scriptName))];
-  return createMcpHandler(() => {
-    const server = new McpServer({ name: "orders", version: "1" });
-    server.registerTool("greet", greet, () => ({ content: [] }));
-    return server;
-  });
+export class App {
+  constructor() {
+    const { scriptName } = getCallSites().find(site => site.scriptName !== import.meta.url);
+    const { greet } = globalThis[Symbol.for("holon.signatures")].files[relative(process.cwd(), fileURLToPath(scriptName))];
+    return createMcpHandler(() => {
+      const server = new McpServer({ name: "orders", version: "1" });
+      server.registerTool("greet", greet, () => ({ content: [] }));
+      return server;
+    });
+  }
 }`,
-    "src/tools.ts": 'import { newApp } from "holon-sh/app";\nexport const app = newApp();\n',
+    "src/tools.ts": 'import { App } from "holon-sh";\nexport const app = new App();\n',
     "server.ts": 'export { app as default } from "./src/tools.ts";\n',
   });
   const served = extract(app, "server.ts", { signed: true });
