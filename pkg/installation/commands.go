@@ -206,12 +206,9 @@ func newLogsCommand(config *commandConfig) *cobra.Command {
 		Use: "logs [APP]", Short: "Show what apps write to stdout and stderr, and each MCP call", Args: cobra.MaximumNArgs(1),
 		Long:    "Show what an app, or every app, writes to stdout and stderr, with Holon's record of each MCP call. Without --env or --session, it reads the development session that runs the app.",
 		Example: "  # The development session's logs\n  holon logs chat\n\n  # Production, from the last hour on, then as they arrive\n  holon logs chat --env prod --since 1h -f\n\n  # Every app in one development session\n  holon logs --session my-session",
-	}, func(cmd *cobra.Command, args []string, scope configurationScope) error {
+	}, func(cmd *cobra.Command, _ []string, scope configurationScope) error {
 		return withClient(cmd, config, func(manager *Client) error {
-			input := protocol.SessionLogsRequest{AppRequest: protocol.AppRequest{SessionRequest: protocol.SessionRequest{Session: string(scope)}}, Since: since}
-			if len(args) > 0 {
-				input.App = args[0]
-			}
+			input := protocol.SessionLogsRequest{AppRequest: protocol.AppRequest{SessionRequest: protocol.SessionRequest{Session: string(scope)}, App: cmd.Flags().Arg(0)}, Since: since}
 			if scope == "" {
 				sessions, err := scopeSessions(cmd.Context(), manager, "")
 				if err != nil {
@@ -552,11 +549,10 @@ func updateAccess(cmd *cobra.Command, config *commandConfig, scope configuration
 			}
 			access := *t.app.Access
 			access.Tools = maps.Clone(access.Tools)
-			t.app.Access = &access
-			if err := change(t.app.Access, tool); err != nil {
+			if err := change(&access, tool); err != nil {
 				return fmt.Errorf("%s: %w", t.label(), err)
 			}
-			targets[i].app = t.app
+			targets[i].app.Access = &access
 		}
 		for _, t := range targets {
 			if _, err := t.replace(cmd.Context(), manager, []protocol.App{t.app}); err != nil {
