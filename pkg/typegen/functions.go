@@ -115,19 +115,79 @@ func parsePythonClass(stub, className string) (preamble string, sigs []pythonMet
 }
 
 func pythonValueType(preamble, className string) (string, error) {
-	re := regexp.MustCompile(`(?m)^class ` + regexp.QuoteMeta(className) + `\((?:_typing\.)?TypedDict\):\n    result: ([^\n]+)`)
-	m := re.FindStringSubmatch(preamble)
-	if m == nil {
+	for range 8 {
+		alias := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(className) + `: (?:_typing\.)?TypeAlias = (\w+)\n`).FindStringSubmatch(preamble)
+		if alias == nil {
+			break
+		}
+		className = alias[1]
+	}
+	header := regexp.MustCompile(`(?m)^class ` + regexp.QuoteMeta(className) + `\([^)\n]*TypedDict[^)\n]*\):\n`).FindStringIndex(preamble)
+	if header == nil {
 		return "", fmt.Errorf("%s has no result field", className)
 	}
-	return strings.TrimSpace(m[1]), nil
+	inDoc := false
+	for line := range strings.Lines(preamble[header[1]:]) {
+		trimmed := strings.TrimRight(line, "\r\n")
+		if trimmed == "" {
+			continue
+		}
+		if !strings.HasPrefix(trimmed, "    ") {
+			break
+		}
+		inner := trimmed[4:]
+		if strings.HasPrefix(inner, `"""`) {
+			if !inDoc && len(inner) >= 6 && strings.HasSuffix(inner, `"""`) {
+				continue
+			}
+			inDoc = !inDoc
+			continue
+		}
+		if inDoc {
+			if strings.HasSuffix(inner, `"""`) {
+				inDoc = false
+			}
+			continue
+		}
+		if typ, ok := strings.CutPrefix(inner, "result: "); ok {
+			return strings.TrimSpace(typ), nil
+		}
+	}
+	return "", fmt.Errorf("%s has no result field", className)
 }
 
-func schemaHasProperty(schema json.RawMessage, prop string) bool {
-	var parsed struct {
-		Properties map[string]json.RawMessage `json:"properties"`
+func schemaHasProperty(raw json.RawMessage, prop string) bool {
+	var doc map[string]any
+	if json.Unmarshal(raw, &doc) != nil {
+		return false
 	}
-	return json.Unmarshal(schema, &parsed) == nil && parsed.Properties[prop] != nil
+	defs, _ := doc["$defs"].(map[string]any)
+	seen := map[string]bool{}
+	var has func(map[string]any) bool
+	has = func(s map[string]any) bool {
+		if props, ok := s["properties"].(map[string]any); ok && props[prop] != nil {
+			return true
+		}
+		if ref, ok := s["$ref"].(string); ok {
+			if name, ok := strings.CutPrefix(ref, "#/$defs/"); ok && !seen[name] {
+				seen[name] = true
+				if target, ok := defs[name].(map[string]any); ok && has(target) {
+					return true
+				}
+			}
+		}
+		for _, key := range []string{"oneOf", "anyOf", "allOf"} {
+			if items, ok := s[key].([]any); ok {
+				for _, item := range items {
+					if branch, ok := item.(map[string]any); ok && has(branch) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	return has(doc)
 }
 
 func prependPythonImports(source string, lines []string) string {
@@ -240,8 +300,10 @@ func (s slotFiles) pythonClient(pkg, alias, className string, contract *Contract
 				if overloaded {
 					body.WriteString("    @_typing.overload\n")
 				}
-				fmt.Fprintf(&body, "    def subscribe(self, since: _builtins.str, /, %s) -> %s: ...\n", p, subRet)
-				if !hasSince {
+				if hasSince {
+					fmt.Fprintf(&body, "    def subscribe(self, _cursor: _builtins.str, /, %s) -> %s: ...\n", p, subRet)
+				} else {
+					fmt.Fprintf(&body, "    def subscribe(self, since: _builtins.str, /, %s) -> %s: ...\n", p, subRet)
 					body.WriteString("    @_typing.overload\n")
 					fmt.Fprintf(&body, "    def subscribe(self, /, *, since: _builtins.str, %s) -> %s: ...\n", p, subRet)
 				}
@@ -361,6 +423,7 @@ import (
 	{{if .JSON}}"encoding/json"{{end}}
 	{{if .NeedFileHelper}}"errors"{{end}}
 	{{if or .Reads .Events}}"iter"{{end}}
+	{{if or .Tasks .Events}}"reflect"{{end}}
 
 	holon "`+GoRuntimeModule+`"
 	{{if .Files}}files "`+GoRuntimeModule+`/files"{{end}}
@@ -375,7 +438,15 @@ func Connect(ctx context.Context, opts ...holon.ConnectOption) (*Client, error) 
 	}
 	return &Client{Caller: session}, nil
 }
-{{if .NeedFileHelper}}
+{{if or .Tasks .Events}}
+func normalized(input any) any {
+	value := reflect.ValueOf(input)
+	if input == nil || value.Kind() != reflect.Struct && value.IsZero() {
+		value = reflect.ValueOf(struct{}{})
+	}
+	return filled(value).Interface()
+}
+{{end}}{{if .NeedFileHelper}}
 func fileFromResult(tool string, result *mcp.CallToolResult) (files.File, error) {
 	got := files.Downloads(result)
 	if len(got) == 0 {
@@ -409,7 +480,7 @@ func decoder[Input, Output any](method func(Client, context.Context, Input) (Out
 }
 {{range .Tasks}}
 func (c Client) Start{{.Name}}(ctx context.Context, input {{.Input}}) (*holon.Task[{{.Output}}], error) {
-	return holon.StartTask(ctx, c.Caller, {{literal .Wire}}, input, decoder({{if .Void}}voidCall(Client.{{.Name}}){{else}}Client.{{.Name}}{{end}}))
+	return holon.StartTask(ctx, c.Caller, {{literal .Wire}}, normalized(input), decoder({{if .Void}}voidCall(Client.{{.Name}}){{else}}Client.{{.Name}}{{end}}))
 }
 
 func (c Client) {{.Name}}Task(id string) *holon.Task[{{.Output}}] {
@@ -421,11 +492,11 @@ func (c Client) Watch{{.Name}}(ctx context.Context, input {{.Input}}) iter.Seq2[
 }
 {{end}}{{range .Events}}
 func (c Client) {{.Name}}Now(ctx context.Context, input {{.Input}}) (string, error) {
-	return holon.EventNow(ctx, c.Caller, {{literal .Wire}}, input)
+	return holon.EventNow(ctx, c.Caller, {{literal .Wire}}, normalized(input))
 }
 
 func (c Client) Subscribe{{.Name}}(ctx context.Context, input {{.Input}}, since string) iter.Seq2[holon.Event[{{.Output}}], error] {
-	return holon.SubscribeEvent[{{.Input}}, {{.Output}}](ctx, c.Caller, {{literal .Wire}}, input, since)
+	return holon.SubscribeEvent[any, {{.Output}}](ctx, c.Caller, {{literal .Wire}}, normalized(input), since)
 }
 {{end}}`, encoded)
 

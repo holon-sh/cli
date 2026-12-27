@@ -67,10 +67,9 @@ type Resource struct {
 }
 
 type Event struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	Input       json.RawMessage `json:"inputSchema"`
-	Payload     json.RawMessage `json:"payloadSchema"`
+	Name    string          `json:"name"`
+	Input   json.RawMessage `json:"inputSchema"`
+	Payload json.RawMessage `json:"payloadSchema"`
 }
 
 type Contract struct {

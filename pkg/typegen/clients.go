@@ -126,10 +126,12 @@ func removeLegacyPythonSlot(dir string) {
 
 func validateSlot(dir, target string) (map[string][]byte, error) {
 	if target == TargetPy {
-		if _, err := os.Lstat(filepath.Join(dir, "holon_apps.py")); err == nil {
-			return nil, errors.New("holon_apps.py shadows the holon_apps package; remove it before generating types")
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, err
+		for _, name := range []string{"holon_apps.py", "holon.py", filepath.Join("holon", "__init__.py")} {
+			if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
+				return nil, fmt.Errorf("%s shadows a Python package required by generated clients; remove or rename it before generating types", name)
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			}
 		}
 	}
 	p := dir
@@ -154,10 +156,10 @@ func writeSlot(dir, target string, files map[string][]byte) error {
 	if err != nil {
 		return err
 	}
-	if target == TargetPy {
-		removeLegacyPythonSlot(dir)
-	}
 	if maps.EqualFunc(written, files, bytes.Equal) {
+		if target == TargetPy {
+			removeLegacyPythonSlot(dir)
+		}
 		return nil
 	}
 	directory := slotDirectory(dir, target)
@@ -193,6 +195,9 @@ func writeSlot(dir, target string, files map[string][]byte) error {
 			err = errors.Join(err, os.Rename(backup, directory))
 		}
 		return err
+	}
+	if target == TargetPy {
+		removeLegacyPythonSlot(dir)
 	}
 	return os.RemoveAll(backup)
 }

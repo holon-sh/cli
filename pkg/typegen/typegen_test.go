@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -270,7 +271,7 @@ const functionsPage = `{"tools":[
 	{"name":"export_orders","inputSchema":{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]},"outputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]},
 		"annotations":{"readOnlyHint":false,"destructiveHint":false},"_meta":{"sh.holon/fn":{"output":"object","task":true}}},
 	{"name":"look","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true,"sh.holon/fn":{"effect":"read","task":true}}},
-	{"name":"orders","inputSchema":{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]},"outputSchema":{"type":"object","properties":{"result":{"type":"array","items":{"type":"string"}}},"required":["result"]},
+	{"name":"orders","inputSchema":{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]},"outputSchema":{"type":"object","description":"Current order ids.\nresult: not a field","properties":{"result":{"type":"array","items":{"type":"string"}}},"required":["result"]},
 		"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"output":"value"}}},
 	{"name":"pack","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},"annotations":{"readOnlyHint":false,"destructiveHint":false},"_meta":{"sh.holon/fn":{"output":"void"}}},
 	{"name":"summary","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"output":"text","task":true}}}
@@ -294,8 +295,9 @@ func contractOf(t *testing.T, tools, events string) *Contract {
 
 func TestContractsKeepWhatFunctionsDeclare(t *testing.T) {
 	contract := contractOf(t, functionsPage, functionsEvents)
+	doc := must(NewDocument(&Metadata{Identity: Identity{"a", "1"}, Schema: contract}))(t)
 	got := map[string]string{}
-	for _, tool := range must(NewDocument(&Metadata{Identity: Identity{"a", "1"}, Schema: contract}))(t).Schema.Tools {
+	for _, tool := range doc.Schema.Tools {
 		got[tool.Name] = string(tool.Annotations)
 	}
 	if want := map[string]string{
@@ -307,8 +309,20 @@ func TestContractsKeepWhatFunctionsDeclare(t *testing.T) {
 	}; !maps.Equal(got, want) {
 		t.Errorf("annotations = %v, want %v", got, want)
 	}
-	if len(contract.Events) != 2 || contract.Events[0].Name != "order_placed" || contract.Events[0].Description != "An order was placed." {
-		t.Errorf("events = %+v", contract.Events)
+	var legacy struct {
+		Identity Identity `json:"identity"`
+		Schema   struct {
+			Tools  []Tool `json:"tools"`
+			Events []struct {
+				Name    string          `json:"name"`
+				Input   json.RawMessage `json:"inputSchema"`
+				Payload json.RawMessage `json:"payloadSchema"`
+			} `json:"events"`
+		} `json:"schema"`
+	}
+	ok(t, jsonv2.Unmarshal(doc.Data, &legacy, jsonv2.RejectUnknownMembers(true)))
+	if len(legacy.Schema.Events) != 2 || legacy.Schema.Events[0].Name != "order_placed" {
+		t.Errorf("events = %+v", legacy.Schema.Events)
 	}
 }
 
@@ -672,6 +686,7 @@ func TestAppConsumerFindsTheOwnServer(t *testing.T) {
 		{"a Python entry whose imports lead to its app", map[string]string{"src/server.py": "from .orders import app\n", "src/orders/__init__.py": "from . import (\n    listing as app,\n)\nimport shop.stock\n", "src/orders/listing.py": "", "shop/stock.py": "", "shop/__init__.py": "from holon import App\n"}, ".", false},
 		{"a TypeScript app", map[string]string{"server.ts": "import { App, context } from \"holon-sh\";\nexport default new App();\n"}, ".", false},
 		{"a TypeScript client of holon-sh/runtime", map[string]string{"server.ts": "import { apps } from \"#holon-sh\";\nimport { ToolCallError } from \"holon-sh/runtime\";\nimport { context } from \"holon-sh\";\nconsole.log(apps, ToolCallError, context);\n"}, "", false},
+		{"a TypeScript client with type-only App import", map[string]string{"server.ts": "import { type App, context } from \"holon-sh\";\nimport type { App as A } from \"holon-sh\";\nexport type T = [App, A];\nconsole.log(context);\n"}, "", false},
 		{"a TypeScript entry whose imports lead to its app", map[string]string{"src/server.ts": "export { app as default } from \"./tools/index.js\";\n", "src/tools/index.ts": "import \"./greet\";\n", "src/tools/greet.ts": "import { App } from \"holon-sh\";\n"}, ".", false},
 		{"a Go package that makes its app beside its entry", map[string]string{"server.go": "package main\n\nfunc main() { serve(app) }\n", "app.go": "package main\n\nvar app = holon.NewApp(config)\n"}, ".", false},
 		{"a Go module that makes its app in its own package, under another import name", map[string]string{"go.mod": "module example.com/shop\n", "server.go": "package main\n\nimport \"example.com/shop/orders\"\n\nfunc main() { orders.App.Serve(ctx) }\n", "orders/orders.go": "package orders\n\nimport sdk \"github.com/holon-sh/sdk-go\"\n\nvar App = sdk.NewApp(config)\n"}, ".", false},
@@ -779,6 +794,8 @@ func TestGenerateKeepsFilesItDidNotWrite(t *testing.T) {
 		{target: TargetTS, name: "elsewhere/holon-sh/index.mjs", text: "//" + generated, link: "generated", to: "elsewhere", kept: true},
 		{target: TargetTS, name: "index.mjs", text: "//" + generated, link: "generated/holon-sh/index.mjs", to: "index.mjs", kept: true},
 		{target: TargetPy, name: "holon_apps.py", text: mine, kept: true},
+		{target: TargetPy, name: "holon.py", text: mine, kept: true},
+		{target: TargetPy, name: "holon/__init__.py", text: mine, kept: true},
 		{target: TargetPy, name: "holon_apps/orders/__pycache__/x.pyc", text: mine},
 		{target: TargetPy, name: "holon_apps/orders/__init__.py", text: "#" + generated},
 		{target: TargetGo, name: "holon/apps/orders/__init__.py", text: "#" + generated, kept: true},

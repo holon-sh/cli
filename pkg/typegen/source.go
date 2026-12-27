@@ -59,7 +59,8 @@ var (
 	wildcardVersion          = regexp.MustCompile(`(^|\.)[xX](\.|$)`)
 	notKey                   = regexp.MustCompile(`[^a-z0-9-]+`)
 	serverMention            = regexp.MustCompile(`(?i)mcp|modelcontextprotocol`)
-	serverSource             = regexp.MustCompile(`(?m)["'](?:(?:npm:)?@modelcontextprotocol/(?:sdk/)?server\b[^"']*|fastmcp)["']|^\s*(?:from|import)\s+(?:mcp(?:\.|\s+import\s+)server|fastmcp)\b|\b(?:mcp\.NewServer|holon\.NewApp)\(|import\s*\{[^}]*\bApp\b[^}]*\}\s*from\s*["']holon-sh["']|^\s*from\s+holon\s+import\s+(?:\([^)]*\bApp\b[^)]*\)|[^\n#]*\bApp\b)`)
+	serverSource             = regexp.MustCompile(`(?m)["'](?:(?:npm:)?@modelcontextprotocol/(?:sdk/)?server\b[^"']*|fastmcp)["']|^\s*(?:from|import)\s+(?:mcp(?:\.|\s+import\s+)server|fastmcp)\b|\b(?:mcp\.NewServer|holon\.NewApp)\(|^\s*from\s+holon\s+import\s+(?:\([^)]*\bApp\b[^)]*\)|[^\n#]*\bApp\b)`)
+	tsHolonImport            = regexp.MustCompile(`(?s)\bimport\s*\{([^}]*)\}\s*from\s*["']holon-sh["']`)
 	tsHolonRoot              = regexp.MustCompile(`["']holon-sh["']`)
 	tsNewApp                 = regexp.MustCompile(`\bnew\s+(?:\w+\.)?App\(`)
 	pyImportHolon            = regexp.MustCompile(`(?m)^\s*import\s+holon\b`)
@@ -282,8 +283,20 @@ func serverEntry(p string) (root, entry string, err error) {
 	return root, filepath.ToSlash(entry), nil
 }
 
+func importsTSApp(data []byte) bool {
+	for _, m := range tsHolonImport.FindAllSubmatch(data, -1) {
+		for spec := range strings.SplitSeq(string(m[1]), ",") {
+			if fields := strings.Fields(spec); len(fields) > 0 && fields[0] == "App" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func isServerSource(data []byte) bool {
 	if serverSource.Match(data) ||
+		importsTSApp(data) ||
 		tsHolonRoot.Match(data) && tsNewApp.Match(data) ||
 		pyImportHolon.Match(data) && pyCallApp.Match(data) {
 		return true

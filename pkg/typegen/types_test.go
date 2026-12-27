@@ -101,8 +101,42 @@ func ordersServer(t *testing.T) string {
 	server.AddResource(&mcp.Resource{URI: "orders://summary", Name: "summary", Meta: mcp.Meta{"sh.holon/outputSchema": caller}}, func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: "orders://summary", MIMEType: "application/json", Text: `{"caller":"anyone","payment":{"added":"later"}}`}}}, nil
 	})
+	sinceFilter := json.RawMessage(`{"type":"object","properties":{"since":{"type":"string"}},"required":["since"]}`)
+	sincePayload := json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"},"since":{"type":"string"}},"required":["id","since"]}`)
 	ok(t, mcp.AddReceivingCustomMethod(server, "events/list", func(context.Context, *mcp.ServerSession, *listEventsParams) (*listEventsResult, error) {
-		return &listEventsResult{Events: []Event{{Name: "order.paid", Input: id, Payload: caller}}}, nil
+		return &listEventsResult{Events: []Event{
+			{Name: "order.paid", Input: id, Payload: caller},
+			{Name: "audit", Input: sinceFilter, Payload: sincePayload},
+		}}, nil
+	}))
+	type pollParams struct {
+		mcp.ParamsBase
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+		Cursor    *string         `json:"cursor"`
+	}
+	type pollOccurrence struct {
+		EventID   string          `json:"eventId"`
+		Name      string          `json:"name"`
+		Timestamp string          `json:"timestamp"`
+		Data      json.RawMessage `json:"data"`
+	}
+	type pollResult struct {
+		mcp.ResultBase
+		ResultType string           `json:"resultType"`
+		Events     []pollOccurrence `json:"events"`
+		Cursor     string           `json:"cursor"`
+		HasMore    bool             `json:"hasMore"`
+		NextPollMs int              `json:"nextPollMs"`
+	}
+	ok(t, mcp.AddReceivingCustomMethod(server, "events/poll", func(_ context.Context, _ *mcp.ServerSession, p *pollParams) (*pollResult, error) {
+		var args struct{ Since string }
+		_ = json.Unmarshal(p.Arguments, &args)
+		if p.Cursor == nil {
+			return &pollResult{ResultType: "complete", Events: []pollOccurrence{}, Cursor: "c0", NextPollMs: 1000}, nil
+		}
+		data, _ := json.Marshal(map[string]string{"id": "e1", "since": args.Since})
+		return &pollResult{ResultType: "complete", Events: []pollOccurrence{{EventID: "e1", Name: p.Name, Timestamp: "2026-01-01T00:00:00Z", Data: data}}, Cursor: "e1", NextPollMs: 1000}, nil
 	}))
 	handler, mux := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true}), http.NewServeMux()
 	mux.Handle("/{$}", handler)
@@ -352,7 +386,12 @@ async def main() -> None:
     wrapped = await apps.orders.tools.call(apps.orders.ids.prepare())
     assert structured.result_type == "complete" and not structured.is_error and structured.structured_content["caller"]
     assert wrapped.result_type == "complete" and not wrapped.is_error and wrapped.structured_content is not None
-    print(answer, *[(await ask(client))["caller"] for client in clients], apps.shop.get_order.prepare(id="1"), (await apps.orders.attach(receipt=receipt))["id"], await read_ok(), blocked, count, ids, exported.name, await exported.read())
+    audit_cursor = await apps.orders.audit.now(since="2026-12-01")
+    audit_since = ""
+    async for ev in apps.orders.audit.subscribe(audit_cursor, since="2026-12-01"):
+        audit_since = ev.data["since"]
+        break
+    print(answer, *[(await ask(client))["caller"] for client in clients], apps.shop.get_order.prepare(id="1"), (await apps.orders.attach(receipt=receipt))["id"], await read_ok(), blocked, count, ids, exported.name, await exported.read(), audit_since)
 asyncio.run(main())
 `)
 	class := ordersMetadata()
@@ -365,10 +404,11 @@ asyncio.run(main())
 	put(t, app, "mypy.py", "raise RuntimeError('local mypy executed')\n")
 	accepts(t, app)
 	ok(t, os.Remove(filepath.Join(app, "mypy.py")))
-	runs(t, app, orders, "{'added': 'later', 'caller': 'example.com/shop@1.2.0'}"+strings.Repeat(" example.com/shop@1.2.0", 4)+" as user via scheduler {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}} paid example.com/shop@1.2.0 True 2 orders ['1'] orders.csv b'ok'", filepath.Join(app, ".venv", "bin", "python"), "main.py")
+	runs(t, app, orders, "{'added': 'later', 'caller': 'example.com/shop@1.2.0'}"+strings.Repeat(" example.com/shop@1.2.0", 4)+" as user via scheduler {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}} paid example.com/shop@1.2.0 True 2 orders ['1'] orders.csv b'ok' 2026-12-01", filepath.Join(app, ".venv", "bin", "python"), "main.py")
 	rejectsEachLine(t, app, "wrong.py", "from holon_apps import Apps, Inputs, apps, create_apps\nasync def wrong() -> None:\n",
 		`    await apps.orders.get_order(order="1")`, `    (await apps.orders.get_order(id="1"))["total"]`,
 		`    (await apps.orders.ids())["result"]`, `    (await apps.orders.count()).content`, `    synced = await apps.orders.sync()`,
+		`    apps.orders.audit.subscribe(since="2026-12-01")`,
 		`    (await apps.pet_shop.getPet(id="1"))["nmae"]`, `    pets: Apps.pet_shop = apps.orders`,
 		`    apps.shop.tools`, `    await apps.shop.get_order(id="1")`, `    apps.shop.get_order.prepare(order="1")`,
 		`    await apps.class_.tasks()`, `    apps.as_app().as_app()`, `    create_apps({}).as_app()`,
@@ -599,6 +639,110 @@ func main() { log.Fatal(run(context.Background())) }
 	if output, err := vet.CombinedOutput(); err != nil {
 		t.Fatalf("%v\n%s", err, output)
 	}
+	t.Run("normalizes empty collections on tasks and events", func(t *testing.T) {
+		tagsInput := json.RawMessage(`{"type":"object","properties":{"tags":{"type":"array","items":{"type":"string"}}},"required":["tags"]}`)
+		countOutput := json.RawMessage(`{"type":"object","properties":{"count":{"type":"integer"}},"required":["count"]}`)
+		rowPayload := json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}}},"required":["id","tags"]}`)
+		caps := &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}
+		caps.AddExtension("io.modelcontextprotocol/tasks", map[string]any{})
+		caps.AddExtension("io.modelcontextprotocol/events", nil)
+		server := mcp.NewServer(&mcp.Implementation{Name: "example.com/norm", Version: "1.0.0"}, &mcp.ServerOptions{Capabilities: caps})
+		type taskResult struct {
+			mcp.ResultBase
+			ResultType    string              `json:"resultType"`
+			TaskID        string              `json:"taskId"`
+			Status        string              `json:"status"`
+			CreatedAt     string              `json:"createdAt"`
+			LastUpdatedAt string              `json:"lastUpdatedAt"`
+			TTLMs         *int64              `json:"ttlMs"`
+			Result        *mcp.CallToolResult `json:"result,omitempty"`
+		}
+		var seen []string
+		server.AddTool(&mcp.Tool{Name: "export", InputSchema: tagsInput, OutputSchema: countOutput, Meta: mcp.Meta{"sh.holon/fn": map[string]any{"output": "object", "task": true}}}, func(_ context.Context, r *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			seen = append(seen, "task:"+string(r.Params.Arguments))
+			return &mcp.CallToolResult{}, nil
+		})
+		server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+			return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+				res, err := next(ctx, method, req)
+				if err == nil && method == "tools/call" {
+					return &taskResult{ResultType: "task", TaskID: "export:1:raw", Status: "working", CreatedAt: "2026-01-01T00:00:00Z", LastUpdatedAt: "2026-01-01T00:00:00Z"}, nil
+				}
+				return res, err
+			}
+		})
+		type getTaskParams struct {
+			mcp.ParamsBase
+			TaskID string `json:"taskId"`
+		}
+		ok(t, mcp.AddReceivingCustomMethod(server, "tasks/get", func(_ context.Context, _ *mcp.ServerSession, p *getTaskParams) (*taskResult, error) {
+			return &taskResult{ResultType: "complete", TaskID: p.TaskID, Status: "completed", CreatedAt: "2026-01-01T00:00:00Z", LastUpdatedAt: "2026-01-01T00:00:00Z", Result: &mcp.CallToolResult{StructuredContent: map[string]int{"count": 0}}}, nil
+		}))
+		ok(t, mcp.AddReceivingCustomMethod(server, "events/list", func(context.Context, *mcp.ServerSession, *listEventsParams) (*listEventsResult, error) {
+			return &listEventsResult{Events: []Event{{Name: "order_placed", Input: tagsInput, Payload: rowPayload}}}, nil
+		}))
+		type pollParams struct {
+			mcp.ParamsBase
+			Name      string          `json:"name"`
+			Arguments json.RawMessage `json:"arguments"`
+			Cursor    *string         `json:"cursor"`
+		}
+		type pollOccurrence struct {
+			EventID string          `json:"eventId"`
+			Name    string          `json:"name"`
+			Data    json.RawMessage `json:"data"`
+		}
+		type pollResult struct {
+			mcp.ResultBase
+			ResultType string           `json:"resultType"`
+			Events     []pollOccurrence `json:"events"`
+			Cursor     string           `json:"cursor"`
+			NextPollMs int              `json:"nextPollMs"`
+		}
+		ok(t, mcp.AddReceivingCustomMethod(server, "events/poll", func(_ context.Context, _ *mcp.ServerSession, p *pollParams) (*pollResult, error) {
+			if p.Cursor == nil {
+				seen = append(seen, "now:"+string(p.Arguments))
+				return &pollResult{ResultType: "complete", Events: []pollOccurrence{}, Cursor: "c0", NextPollMs: 1000}, nil
+			}
+			seen = append(seen, "sub:"+string(p.Arguments))
+			return &pollResult{ResultType: "complete", Events: []pollOccurrence{{EventID: "e1", Name: p.Name, Data: json.RawMessage(`{"id":"e1","tags":[]}`)}}, Cursor: "e1", NextPollMs: 1000}, nil
+		}))
+		served := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true}))
+		t.Cleanup(served.Close)
+
+		normApp := t.TempDir()
+		for _, name := range []string{"go.mod", "go.sum"} {
+			put(t, normApp, name, strings.Replace(read(t, "../..", name), "module github.com/holon-sh/cli\n", "module example.com/norm\n", 1))
+		}
+		ok(t, Generate(t.Context(), []Consumer{{Name: "norm", Dir: normApp, Targets: []string{TargetGo}, Sources: []Source{{Alias: "orders", Server: Endpoint(served.URL)}}}}, Options{}))
+		put(t, normApp, "main.go", `package main
+import (
+	"context"; "fmt"; "log"
+	"example.com/norm/holon/orders"
+)
+func main() {
+	ctx := context.Background()
+	c, err := orders.Connect(ctx)
+	if err != nil { log.Fatal(err) }
+	started, err := c.StartExport(ctx, orders.ExportInput{})
+	if err != nil { log.Fatal(err) }
+	res, err := started.Result(ctx)
+	if err != nil { log.Fatal(err) }
+	since, err := c.OrderPlacedNow(ctx, orders.OrderPlacedInput{})
+	if err != nil { log.Fatal(err) }
+	for ev, err := range c.SubscribeOrderPlaced(ctx, orders.OrderPlacedInput{}, since) {
+		if err != nil { log.Fatal(err) }
+		fmt.Println(res.Count, ev.ID, len(ev.Data.Tags))
+		break
+	}
+}
+`)
+		runs(t, normApp, served.URL, "0 e1 0", "go", "run", ".")
+		want := `task:{"tags":[]}|now:{"tags":[]}|sub:{"tags":[]}`
+		if got := strings.Join(seen, "|"); got != want {
+			t.Fatalf("wire arguments = %s, want %s", got, want)
+		}
+	})
 }
 
 func TestTypeScriptSignaturesFollowDependencies(t *testing.T) {
