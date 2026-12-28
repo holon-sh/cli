@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -67,16 +68,16 @@ func newCall(signIn typegen.SignIn) *cobra.Command {
 		Long: "Call a tool on an MCP server and print its result: the structured content when the tool returns some, otherwise its text. A result the tool marks as an error exits 1.\n\n" +
 			"Each KEY=VALUE is one argument. VALUE is read as JSON (5, true, [1,2], {\"a\":1}), or else as a string, so q=hello sends \"hello\"; quote a string that reads as JSON, as in id='\"123\"'. --args supplies a JSON object of arguments, which KEY=VALUE pairs override.\n\n" + targetHelp,
 		Example: `  # Call a remote server's tool
-  holon call https://huggingface.co/mcp hub_repo_search query=llama limit=3
+  holon call https://huggingface.co/mcp hub_repo_details repo_ids='["openai/gpt-oss-120b"]'
 
   # A dependency the server.json here declares
-  holon call huggingface hub_repo_search query=llama limit=3
+  holon call huggingface hub_repo_details repo_ids='["openai/gpt-oss-120b"]'
 
   # Arguments as a JSON object
-  holon call huggingface hub_repo_search --args '{"query":"llama","limit":3}'
+  holon call huggingface hub_repo_details --args '{"repo_ids":["openai/gpt-oss-120b"]}'
 
   # The complete MCP result
-  holon call huggingface hub_repo_search query=llama limit=3 --json`,
+  holon call huggingface hub_repo_details repo_ids='["openai/gpt-oss-120b"]' --json`,
 		Args: cobra.MinimumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			session, err := connect(cmd, args[0], signIn)
@@ -127,14 +128,17 @@ func newCall(signIn typegen.SignIn) *cobra.Command {
 func connect(cmd *cobra.Command, arg string, signIn typegen.SignIn) (*mcp.ClientSession, error) {
 	source, err := typegen.ParseSource(arg)
 	if _, path := source.Server.(typegen.Path); err == nil && path {
-		requires, reqErr := typegen.Requires(".")
-		if reqErr != nil {
-			return nil, reqErr
+		d, err := typegen.Descriptor(".")
+		if err != nil {
+			return nil, err
 		}
-		if requirement, ok := requires[arg]; ok {
-			source, err = typegen.RequiredSource(arg, requirement, typegen.Path{})
-		} else {
+		requires := cmp.Or(d, &mcpregistry.Descriptor{}).Requires
+		requirement, ok := requires[arg]
+		if !ok {
 			return nil, fmt.Errorf("%s is not a URL or a dependency the server.json here declares (%s); for a server's source, pass the MCP URL it runs at, such as the one holon dev prints", arg, cmp.Or(strings.Join(slices.Sorted(maps.Keys(requires)), ", "), "none"))
+		}
+		if source, err = typegen.RequiredSource(arg, requirement, typegen.Path{}); err != nil {
+			return nil, err
 		}
 	}
 	if err != nil {

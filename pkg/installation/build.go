@@ -1160,20 +1160,13 @@ func importRegistryBuild(ctx context.Context, manager *Client, host protocol.Hos
 }
 
 func imageExpectations(ctx context.Context, image string, binding bool, options buildOptions) (string, map[string]*typegen.Metadata, error) {
-	repository, err := typegen.ImageRepository(image, options.HTTPClient)
-	var descriptor ocispec.Descriptor
-	if err == nil {
-		if descriptor, err = repository.Resolve(ctx, image); err != nil {
-			err = fmt.Errorf("resolve %s: %w", image, err)
-		}
-	}
+	repository, descriptor, own, err := typegen.ImageDocument(ctx, image, options.HTTPClient)
 	if err != nil {
 		return "", nil, err
 	}
 	pinned := repository.Reference.String() + "@" + descriptor.Digest.String()
-	own, err := typegen.ReadDocument(ctx, repository, descriptor)
-	if own == nil || err != nil {
-		return pinned, nil, err
+	if own == nil {
+		return pinned, nil, nil
 	}
 	if binding && own.Schema != nil {
 		if err := typegen.ValidateBinding(own.Schema); err != nil {
