@@ -24,6 +24,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/opencontainers/go-digest"
+
 	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/typegen"
@@ -65,6 +67,7 @@ type reloadFixture struct {
 	requests                   []request
 	saved                      time.Time     // when save last changed files
 	link                       time.Duration // the round trip that each request takes
+	carries                    int64         // how large an overlay the installation takes with a reload; an older one takes none
 }
 
 // request is one that holon dev made of the installation or its registry, so long after a save.
@@ -77,9 +80,10 @@ type request struct {
 type sentSource struct {
 	Session, App string
 	runtimecontract.Reload
-	pushed []overlayEntry // what Source holds
-	tree   map[string]overlayEntry
-	files  map[string][]byte // what each path of tree holds
+	carried bool           // whether the request brought Source
+	pushed  []overlayEntry // what Source holds
+	tree    map[string]overlayEntry
+	files   map[string][]byte // what each path of tree holds
 }
 
 func (f *reloadFixture) lock(fn func())       { f.mu.Lock(); defer f.mu.Unlock(); fn() }
@@ -161,7 +165,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 		}
 		return protocol.SessionResponse{
 			Name: "gentle-otter-482", UID: sessionUID, Apps: f.served, Revision: strconv.Itoa(f.revision),
-			Endpoints: []protocol.SessionEndpoint{{Name: "alpha"}}, Conditions: []protocol.Condition{condition},
+			Endpoints: []protocol.SessionEndpoint{{Name: "alpha"}}, Conditions: []protocol.Condition{condition}, MaxReloadOverlay: f.carries,
 		}
 	}
 	h.control.on(func(w http.ResponseWriter, r *http.Request) {
@@ -221,8 +225,16 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 	}, protocol.ToolGetLogs)
 	h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, r *http.Request) {
 		assertOrigin(t, r, "dev."+testHost)
-		sent := sentSource{Session: r.PathValue("id"), App: r.PathValue("app"), Reload: readSourceRequest[runtimecontract.Reload](t, r)}
-		sent.pushed = readOverlay(t, h.registry.blob(t, sent.App, sent.Source))
+		request := readSourceRequest[runtimecontract.ReloadRequest](t, r)
+		sent := sentSource{Session: r.PathValue("id"), App: r.PathValue("app"), Reload: request.Reload, carried: request.Overlay != nil}
+		overlay := request.Overlay
+		if !sent.carried {
+			overlay = h.registry.blob(t, sent.App, sent.Source)
+		}
+		if size := int64(len(request.Overlay)); size > f.carries || digest.FromBytes(overlay).String() != sent.Source {
+			t.Errorf("a reload that names %s carries %d bytes, where the installation takes %d", sent.Source, size, f.carries)
+		}
+		sent.pushed = readOverlay(t, overlay)
 		if sent.Base == "" {
 			sent.tree = map[string]overlayEntry{}
 			for _, entry := range sent.pushed {
@@ -244,6 +256,12 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 			return
 		}
 		f.running[sent.App] = sent
+		if sent.carried {
+			// The pod pushes what it runs, and nothing that does not start.
+			h.registry.mu.Lock()
+			h.registry.items["holon/upload/"+sent.App+"/blobs/"+sent.Source] = registryItem{data: overlay}
+			h.registry.mu.Unlock()
+		}
 		writeJSON(w, protocol.ReloadAppResult{Output: installed})
 	})
 	h.start(t)
@@ -766,6 +784,74 @@ func TestDevSavesCostLittle(t *testing.T) {
 			// session read that it cuts short. The upload that it opens is for the next save, as its own was open.
 			if want := []string{"PUT alpha upload 201 after 50ms", "POST alpha upload 202 after 1.05s", "POST source 200 after 1.05s"}; !slices.Equal(made, want) {
 				t.Errorf("a save made the requests %q, want %q", made, want)
+			}
+		}
+	})
+}
+
+// A pod keeps a carried overlay in the registry only if the app starts, and only an installation that says so takes one.
+func TestDevSendsSmallOverlaysWithTheReload(t *testing.T) {
+	const limit = 100 << 10
+	const signIn = "issue_upload_grant 200, POST alpha upload 401, POST alpha upload 202, PUT alpha upload 201, "
+	lost := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) }
+	synctest.Test(t, func(t *testing.T) {
+		f := newReloadFixture(t, true, map[string]string{manifestFileName: alphaManifest}, pythonApp("alpha", "alpha", ""), pagedApp)
+		f.carries = limit
+		f.start()
+		defer func() { _ = f.stop() }()
+		f.watching()
+		sent := 0
+		sends := func() string {
+			var all []string
+			for _, reload := range f.reloadRequests()[sent:] {
+				kind := "whole"
+				if reload.Base != "" {
+					kind = "over"
+				}
+				if !reload.carried {
+					kind += " named"
+				}
+				all = append(all, kind)
+			}
+			sent += len(all)
+			return strings.Join(all, ", ")
+		}
+		if got := sends(); got != "whole, over" {
+			t.Fatalf("the start sent %s", got)
+		}
+		f.lock(func() {
+			if slices.ContainsFunc(f.requests, func(r request) bool { return strings.Contains(r.what, "upload") }) {
+				t.Errorf("the start made the requests %v", f.requests)
+			}
+		})
+		for i, save := range []struct {
+			what    string
+			carries int64
+			answers []http.HandlerFunc
+			page    string
+			line    string
+			sends   string
+			asks    string
+		}{
+			{"a small one", limit, nil, "", "alpha ready", "over", "POST source 200"},
+			{"one that the pod could not confirm", limit, []http.HandlerFunc{unconfirmed}, "", "alpha ready", "over, over", "POST source 503, POST source 200"},
+			{"one that does not start", limit, []http.HandlerFunc{failInstall}, "", "alpha failed", "over", "POST source 400"},
+			{"one after that", limit, nil, "", "alpha ready", "over", "POST source 200, get_app_contract 200"},
+			{"a whole one that does not start", limit, []http.HandlerFunc{lost, failInstall}, "", "alpha failed", "over, whole", "POST source 404, POST source 400"},
+			{"one with no base in the registry", limit, nil, "", "alpha ready", "whole", "POST source 200, get_app_contract 200"},
+			{"one over that", limit, nil, "", "alpha ready", "over", "POST source 200"},
+			{"one over the limit", limit, nil, noise(110), "alpha ready", "over named", signIn + "POST alpha upload 202, POST source 200"},
+			{"a small one after that", limit, nil, "", "alpha ready", "over", "POST source 200"},
+			{"one to an installation that takes none any more", 0, nil, "", "alpha ready", "over named", "PUT alpha upload 201, POST alpha upload 202, POST source 200"},
+			{"one to an installation that does again", limit, nil, "", "alpha ready", "over", "POST source 200"},
+		} {
+			f.update(func() { f.carries = save.carries; f.answers(save.answers...) })
+			var asks []string
+			for _, r := range f.requested(func() { f.save(map[string]string{"alpha/ui/index.html": strconv.Itoa(i) + save.page}, save.line) }) {
+				asks = append(asks, r.what)
+			}
+			if got, asks := sends(), strings.Join(asks, ", "); got != save.sends || asks != save.asks {
+				t.Errorf("%s: sent %s with %s, want %s with %s", save.what, got, asks, save.sends, save.asks)
 			}
 		}
 	})

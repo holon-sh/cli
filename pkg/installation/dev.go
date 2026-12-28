@@ -788,16 +788,22 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	return nil
 }
 
-// send pushes files and has the app's pod do what reload asks with them.
+// send has the app's pod do what reload asks with files, which the request carries or pushSource has pushed.
 func (d *devLoop) send(ctx context.Context, app string, files map[string]sourceFile, reload *runtimecontract.Reload) (result protocol.ReloadAppResult, err error) {
 	for {
-		if err = d.pushSource(ctx, app, files, reload); err != nil {
+		carried, err := d.pushSource(ctx, app, files, reload)
+		if err != nil {
 			return result, err
 		}
-		err = d.manager.postSource(ctx, d.session.Name, app, "source", reload, &result)
+		request := runtimecontract.ReloadRequest{Reload: *reload, Overlay: carried}
+		err = d.manager.postSource(ctx, d.session.Name, app, "source", request, &result)
 		// The pod may have recorded a save that it could not confirm. It then runs that save, and answers at once.
 		if failure, ok := errors.AsType[*httpError](err); ok && failure.StatusCode == http.StatusServiceUnavailable {
-			err = d.manager.postSource(ctx, d.session.Name, app, "source", reload, &result)
+			err = d.manager.postSource(ctx, d.session.Name, app, "source", request, &result)
+		}
+		if err != nil && carried != nil && reload.Base == "" {
+			// The pod pushes what the request carried only for an app that starts, so no save can lie over this one.
+			delete(d.bases, app)
 		}
 		if reload.Base == "" || HTTPStatus(err) != http.StatusNotFound {
 			return result, err
@@ -807,15 +813,15 @@ func (d *devLoop) send(ctx context.Context, app string, files map[string]sourceF
 	}
 }
 
-// pushSource pushes files to the app's repository and names them in reload. It sends what differs from the base that is
-// there, for as long as that is little, and otherwise all of them, as a new base.
-func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]sourceFile, reload *runtimecontract.Reload) error {
+// pushSource packs files, names them in reload, and pushes them to the app's repository or returns them, as push does. It
+// takes what differs from the base that is there, for as long as that is little, and otherwise all of them, as a new base.
+func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]sourceFile, reload *runtimecontract.Reload) ([]byte, error) {
 	defer d.output.measure(app, "source upload")()
 	if base, pushed := d.bases[app]; pushed && d.attached {
 		if changes, ok := base.changes(files); ok {
 			overlay, err := packOverlay(ctx, changes)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			defer overlay.remove()
 			if overlay.Size <= max(base.Size/4, smallOverlay) {
@@ -826,21 +832,27 @@ func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]s
 	}
 	overlay, err := packOverlay(ctx, files)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer overlay.remove()
-	if err := d.push(ctx, app, overlay); err != nil {
-		return err
+	carried, err := d.push(ctx, app, overlay)
+	if err != nil {
+		return nil, err
 	}
 	reload.Source, reload.Base = overlay.Digest.String(), ""
 	d.bases[app] = baseOverlay{overlay.Descriptor, files}
-	return nil
+	return carried, nil
 }
 
-// push pushes overlay to the app's repository. An upload whose grant lasts is used for the app's next save too, which then
-// asks for no grant, does not sign in again, and finds an upload open. One that failed is not, so that the next save starts
-// afresh.
-func (d *devLoop) push(ctx context.Context, app string, overlay packedOverlay) error {
+// push returns overlay if a reload can carry one of its size, which the session tells: the app's pod then pushes it while
+// the app restarts. Otherwise push pushes overlay to the app's repository itself, and returns nothing.
+//
+// An upload whose grant lasts is used for the app's next save too, which then asks for no grant, does not sign in again,
+// and finds an upload open. One that failed is not, so that the next save starts afresh.
+func (d *devLoop) push(ctx context.Context, app string, overlay packedOverlay) ([]byte, error) {
+	if overlay.Size <= d.session.MaxReloadOverlay {
+		return os.ReadFile(overlay.file)
+	}
 	upload := d.uploads[app]
 	delete(d.uploads, app)
 	if upload == nil || !upload.lasts() {
@@ -848,13 +860,13 @@ func (d *devLoop) push(ctx context.Context, app string, overlay packedOverlay) e
 	}
 	upload.renewed = false
 	if err := upload.pushOverlay(ctx, app, overlay); err != nil {
-		return err
+		return nil, err
 	}
 	d.uploads[app] = upload
 	if d.attached && upload.lasts() {
 		upload.openNext(ctx, app)
 	}
-	return nil
+	return nil, nil
 }
 
 // changes returns what an overlay over b has to hold to make files of it: each one that b lacks or holds otherwise, and a
