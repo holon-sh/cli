@@ -16,19 +16,8 @@ import (
 	"strings"
 )
 
-const (
-	functionKey = "sh.holon/fn"
-	effectRead  = "read"
-)
-
-// A function is what an app declares of a function that callers other than a plain call rely on: Task if it starts a task,
-// and Effect "read" for a read, which can be watched, and empty otherwise.
-//
-// A contract carries it in the tool's annotations, since released CLIs refuse a tool with a member they do not know.
-type function struct {
-	Effect string `json:"effect,omitempty"`
-	Task   bool   `json:"task,omitempty"`
-}
+// A contract marks a tool that may start a task in its annotations, since released CLIs refuse a tool with a member they do not know.
+const functionKey = "sh.holon/fn"
 
 func members(annotations json.RawMessage) map[string]json.RawMessage {
 	var found map[string]json.RawMessage
@@ -38,9 +27,10 @@ func members(annotations json.RawMessage) map[string]json.RawMessage {
 	return found
 }
 
-func (t Tool) function() (f function) {
-	_ = json.Unmarshal(members(t.Annotations)[functionKey], &f)
-	return f
+func (t Tool) task() bool {
+	var mark struct{ Task bool }
+	_ = json.Unmarshal(members(t.Annotations)[functionKey], &mark)
+	return mark.Task
 }
 
 func (t Tool) readOnly() (hint bool) {
@@ -48,31 +38,28 @@ func (t Tool) readOnly() (hint bool) {
 	return hint
 }
 
-// annotated returns annotations with f in place of any function they name.
-func annotated(annotations json.RawMessage, f function) json.RawMessage {
+// annotated returns annotations with the mark of a task in place of any they have.
+func annotated(annotations json.RawMessage, task bool) json.RawMessage {
 	hints := members(annotations)
-	if _, named := hints[functionKey]; !named && f == (function{}) {
+	if _, named := hints[functionKey]; !named && !task {
 		return annotations
 	}
 	delete(hints, functionKey)
-	if f != (function{}) {
-		hints[functionKey] = json.RawMessage(encoded(f))
+	if task {
+		hints[functionKey] = json.RawMessage(`{"task":true}`)
 	}
 	return json.RawMessage(encoded(hints))
 }
 
-func (c *Contract) functions(has func(function) bool) map[string]bool {
+func (c *Contract) functions(has func(Tool) bool) map[string]bool {
 	names := map[string]bool{}
 	for _, t := range c.Tools {
-		if has(t.function()) {
+		if has(t) {
 			names[t.Name] = true
 		}
 	}
 	return names
 }
-
-func isTask(f function) bool { return f.Task }
-func isRead(f function) bool { return f.Effect == effectRead }
 
 var (
 	pythonMethods    = regexp.MustCompile(`(?m)^_METHODS: .* = (\{.*\})$`)
@@ -225,7 +212,7 @@ func (s slotFiles) pythonClient(pkg, alias, className string, contract *Contract
 		holonImports           = map[string]bool{}
 		stubOutputs, pyOutputs = map[string]string{}, map[string]string{}
 		valueAliases, attrs    []string
-		clientImports, fromDot []string
+		fromDot                []string
 		body                   strings.Builder
 		taken                  = map[string]bool{}
 		emittedEvents          = map[string]pythonEvent{}
@@ -297,13 +284,6 @@ func (s slotFiles) pythonClient(pkg, alias, className string, contract *Contract
 		switch tool.Returns {
 		case "void":
 			out, stubOut = "None", "None"
-		case "text":
-			out, stubOut = "_builtins.str", "_builtins.str"
-			clientImports = append(clientImports, "import builtins as _builtins")
-		case "file":
-			out, stubOut = "_File", "_File"
-			holonImports["File as _File"] = true
-			clientImports = append(clientImports, "from holon.app import File as _File")
 		case "value":
 			valType, ok := pythonTypedDictField(preamble, sig.ret, "result")
 			if !ok {
@@ -323,7 +303,6 @@ func (s slotFiles) pythonClient(pkg, alias, className string, contract *Contract
 			attrs = append(attrs, fmt.Sprintf("    %s: _Own_%s\n", sig.name, sig.name))
 			continue
 		}
-		f := tool.function()
 		if _, alsoEvent := emittedEvents[sig.name]; alsoEvent {
 			fmt.Fprintf(&body, "\nclass _Fn_%s(_Event_%s):\n", sig.name, sig.name)
 		} else {
@@ -331,11 +310,11 @@ func (s slotFiles) pythonClient(pkg, alias, className string, contract *Contract
 		}
 		writePythonOverloads(&body, "async def __call__", out, sig.params)
 		writePythonOverloads(&body, "def prepare", "_ToolCall["+out+"]", sig.params)
-		if isRead(f) {
+		if tool.readOnly() {
 			holonImports["WatchStream as _WatchStream"] = true
 			writePythonOverloads(&body, "def watch", "_WatchStream["+out+"]", sig.params)
 		}
-		if isTask(f) {
+		if tool.task() {
 			holonImports["Task as _Task"] = true
 			writePythonOverloads(&body, "async def start", "_Task["+out+"]", sig.params)
 			fmt.Fprintf(&body, "    def task(self, id: _builtins.str, /) -> _Task[%s]: ...\n", out)
@@ -372,8 +351,9 @@ func (s slotFiles) pythonClient(pkg, alias, className string, contract *Contract
 	s.files[stubPath] = []byte(outStub.String())
 
 	if len(stubOutputs) > 0 {
+		var clientImports []string
 		if len(fromDot) > 0 {
-			clientImports = append(clientImports, "from . import "+strings.Join(fromDot, ", "))
+			clientImports = []string{"from . import " + strings.Join(fromDot, ", ")}
 		}
 		clientPath, pyPath := pkg+"/client.pyi", pkg+"/"+pythonModule
 		s.files[clientPath] = []byte(replacePythonOutputs(prependPythonImports(string(s.files[clientPath]), clientImports), stubOutputs))
@@ -397,7 +377,6 @@ import (
 	"cmp"
 	"context"
 	{{if or .JSON .Tasks .Events}}"encoding/json"{{end}}
-	{{if .NeedFileHelper}}"errors"{{end}}
 	{{if or .Reads .Events}}"iter"{{end}}
 	{{if or .Tasks .Events}}"reflect"{{end}}
 	"strings"
@@ -436,14 +415,6 @@ func normalized(input any) (any, error) {
 		value = reflect.ValueOf(struct{}{})
 	}
 	return filled(value).Interface(), nil
-}
-{{end}}{{if .NeedFileHelper}}
-func fileFromResult(tool string, result *mcp.CallToolResult) (files.File, error) {
-	got := files.Downloads(result)
-	if len(got) == 0 {
-		return files.File{}, errors.New(tool + ": no file in result")
-	}
-	return got[0], nil
 }
 {{end}}{{if .Reads}}
 func plain[Input, Output any](method func(Client, context.Context, Input) (Output, error)) func(context.Context, holon.ToolCaller, Input) (Output, error) {
@@ -637,20 +608,11 @@ func ensureGoImports(file *ast.File, needed map[string]string) {
 	}
 }
 
-type goUnwrap struct {
-	kind, origOut, outType string
-}
+type goUnwrap struct{ origOut, outType string }
 
 func goUnwrappedMethod(name, input, wire string, u goUnwrap) *ast.FuncDecl {
-	var src string
-	switch u.kind {
-	case "void":
-		src = fmt.Sprintf("func (c Client) %s(ctx context.Context, input %s) error {\n\t_, err := call(ctx, c.Caller, %q, input)\n\treturn err\n}", name, input, wire)
-	case "text":
-		src = fmt.Sprintf("func (c Client) %s(ctx context.Context, input %s) (string, error) {\n\tresult, err := call(ctx, c.Caller, %q, input)\n\tif err != nil {\n\t\treturn \"\", err\n\t}\n\treturn Text(result), nil\n}", name, input, wire)
-	case "file":
-		src = fmt.Sprintf("func (c Client) %s(ctx context.Context, input %s) (files.File, error) {\n\tresult, err := call(ctx, c.Caller, %q, input)\n\tif err != nil {\n\t\treturn files.File{}, err\n\t}\n\treturn fileFromResult(%q, result)\n}", name, input, wire, wire)
-	case "value":
+	src := fmt.Sprintf("func (c Client) %s(ctx context.Context, input %s) error {\n\t_, err := call(ctx, c.Caller, %q, input)\n\treturn err\n}", name, input, wire)
+	if u.outType != "" {
 		src = fmt.Sprintf("func (c Client) %s(ctx context.Context, input %s) (%s, error) {\n\t_, output, err := structured[%s](ctx, c.Caller, %q, input)\n\treturn output.Result, err\n}", name, input, u.outType, u.origOut, wire)
 	}
 	f, err := parser.ParseFile(token.NewFileSet(), "", "package p\n"+src, parser.SkipObjectResolution)
@@ -670,7 +632,7 @@ func rewriteGoClient(raw []byte, events map[string]string, unwrap map[string]goU
 	}
 	needed := map[string]string{}
 	for _, u := range unwrap {
-		if u.kind == "file" || strings.Contains(u.outType, "files.") {
+		if strings.Contains(u.outType, "files.") {
 			needed[GoRuntimeModule+"/files"] = "files"
 		}
 		if strings.Contains(u.outType, "json.") {
@@ -693,7 +655,7 @@ func rewriteGoClient(raw []byte, events map[string]string, unwrap map[string]goU
 			if events[wire] != "" {
 				continue
 			}
-			if u := unwrap[wire]; u.kind != "" {
+			if u, ok := unwrap[wire]; ok {
 				decl = goUnwrappedMethod(d.Name.Name, client.text(d.Type.Params.List[1].Type), wire, u)
 			}
 		}
@@ -753,10 +715,9 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 	methods := client.methods()
 	unwrap := map[string]goUnwrap{}
 	data := struct {
-		Package, Alias           string
-		JSON, Files              bool
-		NeedVoid, NeedFileHelper bool
-		Tasks, Reads, Events     []goFunction
+		Package, Alias        string
+		JSON, Files, NeedVoid bool
+		Tasks, Reads, Events  []goFunction
 	}{Package: client.Name.Name, Alias: alias}
 	use := func(m goFunction) {
 		data.NeedVoid = data.NeedVoid || m.Void
@@ -773,28 +734,21 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 		toolMethodNames[method.Name] = true
 		switch t.Returns {
 		case "void":
-			unwrap[t.Name] = goUnwrap{kind: "void"}
+			unwrap[t.Name] = goUnwrap{}
 			method.Output, method.Void = "struct{}", true
-		case "text":
-			unwrap[t.Name] = goUnwrap{kind: "text"}
-			method.Output = "string"
-		case "file":
-			unwrap[t.Name] = goUnwrap{kind: "file"}
-			method.Output, data.NeedFileHelper = "files.File", true
 		case "value":
 			valType, err := types.valueType(method.Output)
 			if err != nil {
 				return fmt.Errorf("the tools of alias %s: %w", alias, err)
 			}
-			unwrap[t.Name] = goUnwrap{kind: "value", origOut: method.Output, outType: valType}
+			unwrap[t.Name] = goUnwrap{method.Output, valType}
 			method.Output = valType
 		}
-		f := t.function()
-		if f.Task {
+		if t.task() {
 			data.Tasks = append(data.Tasks, method)
 			use(method)
 		}
-		if isRead(f) {
+		if t.readOnly() {
 			data.Reads = append(data.Reads, method)
 			use(method)
 		}
@@ -812,7 +766,6 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 		data.Events = append(data.Events, method)
 		use(method)
 	}
-	data.Files = data.Files || data.NeedFileHelper
 
 	rewritten, err := rewriteGoClient(s.files[pkg+"/client.go"], eventWire, unwrap)
 	if err != nil {

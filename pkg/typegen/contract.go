@@ -199,12 +199,7 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 		}
 		for _, data := range listed {
 			var page struct {
-				Tools []struct {
-					Tool
-					Meta struct {
-						Function struct{ Output string } `json:"sh.holon/fn"`
-					} `json:"_meta"`
-				}
+				Tools     []Tool
 				Resources []struct {
 					URI  string
 					Meta map[string]json.RawMessage `json:"_meta"`
@@ -215,16 +210,8 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 				return nil, fmt.Errorf("%s: %w", method, err)
 			}
 			for _, t := range page.Tools {
-				f := function{Task: tasks}
-				if t.readOnly() {
-					f.Effect = effectRead
-				}
-				t.Returns = returns(t.Output)
-				if label := t.Meta.Function.Output; len(t.Output) == 0 && label != "object" {
-					t.Returns = label
-				}
-				t.Annotations = annotated(t.Annotations, f)
-				contract.Tools = append(contract.Tools, t.Tool)
+				t.Returns, t.Annotations = returns(t.Output), annotated(t.Annotations, tasks)
+				contract.Tools = append(contract.Tools, t)
 			}
 			contract.Events = append(contract.Events, page.Events...)
 			for _, r := range page.Resources {
@@ -239,24 +226,19 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 }
 
 func returns(output json.RawMessage) string {
-	schema := members(output)
-	for _, more := range []string{"patternProperties", "allOf", "anyOf", "oneOf"} {
-		if schema[more] != nil {
-			return ""
-		}
+	var schema struct {
+		Properties           map[string]struct{ Type any }
+		AdditionalProperties any
 	}
-	var fields map[string]struct{ Type any }
-	if cmp.Or(string(schema["additionalProperties"]), "false") != "false" || json.Unmarshal(schema["properties"], &fields) != nil || len(fields) != 1 {
+	_ = json.Unmarshal(output, &schema)
+	result, wrapped := schema.Properties["result"]
+	if !wrapped || len(schema.Properties) > 1 || cmp.Or(schema.AdditionalProperties, any(false)) != false {
 		return ""
 	}
-	switch result, wrapped := fields["result"]; {
-	case !wrapped:
-		return ""
-	case result.Type == "null":
+	if result.Type == "null" {
 		return "void"
-	default:
-		return "value"
 	}
+	return "value"
 }
 
 func (s *Served) Document(name string) (*Document, error) {
@@ -334,9 +316,9 @@ func Changes(expected, published *Metadata) []string {
 				change = " " + kind.input + " changed"
 			case was.Returns != lists[i][now].Returns, normalized(was.Output) != normalized(lists[i][now].Output):
 				change = " " + kind.output + " changed"
-			case was.function().Task != lists[i][now].function().Task:
-				change = map[bool]string{true: " is a task now", false: " is no longer a task"}[lists[i][now].function().Task]
-			case (was.function().Effect == effectRead || was.readOnly()) && lists[i][now].function().Effect != effectRead && !lists[i][now].readOnly():
+			case was.task() && !lists[i][now].task():
+				change = " is no longer a task"
+			case was.readOnly() && !lists[i][now].readOnly():
 				change = " is no longer a read"
 			default:
 				continue
