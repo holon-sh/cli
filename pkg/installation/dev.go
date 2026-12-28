@@ -636,8 +636,8 @@ func (d *devLoop) remember(app string, known knownContract) {
 	}
 }
 
-// startAsBefore starts an app that does not run yet with what its contract decides, which is its own client and its page,
-// and reports whether it did. It takes the contract that the app last answered with, if the source has not changed since.
+// startAsBefore starts an app that is new to the session with what its contract decides, its own client and its page, and
+// reports whether it did. It takes the contract that the app last answered with, if the source has not changed since.
 // The caller still reads what the app answers now, and reloads the app if that is something else.
 func (d *devLoop) startAsBefore(ctx context.Context, app manifestApp) bool {
 	var known knownContract
@@ -695,7 +695,7 @@ restart:
 				if !pending[app.Name] || blocked(app) {
 					continue
 				}
-				if served[app.Name] == nil && d.startAsBefore(ctx, app) {
+				if _, left := d.sent[app.Name]; !left && d.startAsBefore(ctx, app) {
 					progressed = true
 					continue
 				}

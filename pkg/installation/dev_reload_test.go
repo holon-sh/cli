@@ -1164,6 +1164,7 @@ func TestDevStartsAnAppAsTheLastSessionLeftIt(t *testing.T) {
 		name          string
 		save, between map[string]string
 		pod           func(*reloadFixture)
+		resumes       bool // the session of the earlier run
 		args          []string
 		asks          string
 		tool          string // the one that the app answers with in the end
@@ -1176,6 +1177,7 @@ func TestDevStartsAnAppAsTheLastSessionLeftIt(t *testing.T) {
 			name: "and reloads it if it answers something else now", asks: "[hook page/alpha/] [page/alpha/]", tool: "lookup_moved",
 			pod: func(f *reloadFixture) { f.environment = strings.NewReplacer("lookup_first", "lookup_moved") },
 		},
+		{name: "but not in that same session, where it stopped answering", resumes: true, pod: func(f *reloadFixture) { f.running = map[string]sentSource{} }, asks: "[hook] [page/alpha/]"},
 		{name: "and as in a first session if it does not start so", pod: func(f *reloadFixture) { f.answers(failInstall) }, asks: "[hook page/alpha/] [hook] [page/alpha/]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1187,8 +1189,10 @@ func TestDevStartsAnAppAsTheLastSessionLeftIt(t *testing.T) {
 					f.save(tc.save, "alpha ready")
 				}
 				ok(t, f.stop())
-				for _, record := range must(filepath.Glob(filepath.Join(f.harness.run.Auth.ConfigDir, "remotes", "*.dev-session")))(t) {
-					ok(t, os.Remove(record))
+				records, creates := must(filepath.Glob(filepath.Join(f.harness.run.Auth.ConfigDir, "remotes", "*.dev-session")))(t), 1
+				if !tc.resumes {
+					ok(t, os.Remove(records[0]))
+					creates++
 				}
 				testfiles.Write(t, f.root, tc.between)
 				if tc.pod != nil {
@@ -1199,7 +1203,7 @@ func TestDevStartsAnAppAsTheLastSessionLeftIt(t *testing.T) {
 				f.await(time.Second, func() bool { return strings.Contains(f.stdout.String(), "\nReady\n") })
 				ok(t, f.stop())
 				reloads, stderr := f.reloadRequests()[sent:], f.stderr.String()
-				if got := asks(reloads, "alpha"); got != tc.asks || f.creates != 2 {
+				if got := asks(reloads, "alpha"); got != tc.asks || f.creates != creates {
 					t.Fatalf("session %d asked for %s, want %s; stderr=%q", f.creates, got, tc.asks, stderr)
 				}
 				if got := asks(reloads, "gamma"); got != "[]" {
