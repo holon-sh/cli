@@ -62,9 +62,6 @@ func ReadRegularFile(p, label string, limit int64) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s must be a regular file, not a symlink or directory: %s", label, p)
 	}
-	if limit <= 0 {
-		return os.ReadFile(p)
-	}
 	file, err := os.Open(p)
 	if err != nil {
 		return nil, err

@@ -58,8 +58,7 @@ type (
 	Finding     = flong.Finding
 	SignIn      func(ctx context.Context, resource string) (string, error)
 	AppContract func(ctx context.Context, app string) (*Document, error)
-	// Elicit answers what a server asks during a call.
-	Elicit func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
+	Elicit      func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
 )
 
 type Options struct {
@@ -860,6 +859,8 @@ func Connect(ctx context.Context, source Source, options Options) (*mcp.ClientSe
 			return nil, fmt.Errorf("%s publishes no streamable-http remote to connect to", server)
 		}
 		fmt.Fprintf(o.Stderr, "%s: connecting to its remote %s\n", server, location)
+	case Installed:
+		return nil, fmt.Errorf("dependency %s %w", server, ErrNoServer)
 	}
 	session := *client
 	session.Timeout = 0
@@ -1120,16 +1121,14 @@ func AddDocument(ctx context.Context, image string, document *Document, client *
 }
 
 func liveContract(ctx context.Context, location string, identity *Identity, client *http.Client) (*Document, error) {
-	own, cancel := context.WithCancel(ctx)
-	defer cancel()
-	session, err := dial(own, location, client, nil)
+	session, err := dial(ctx, location, client, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = session.Close() }()
 	init := session.InitializeResult()
 	contract, err := listCatalog(init.Capabilities, func(method string) ([]json.RawMessage, error) {
-		return sessionPages(own, session, method)
+		return sessionPages(ctx, session, method)
 	})
 	if err != nil {
 		return nil, err

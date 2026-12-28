@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -9,11 +10,11 @@ import (
 	"io"
 	"iter"
 	"maps"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
 
-	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -81,30 +82,24 @@ func newCall(signIn typegen.SignIn) *cobra.Command {
   holon call huggingface hub_repo_details repo_ids='["openai/gpt-oss-120b"]' --json`,
 		Args: cobra.MinimumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			session, err := connect(cmd, args[0], typegen.Options{SignIn: signIn, Elicit: clientutil.Ask(cmd.Context(), cmd.InOrStdin(), cmd.ErrOrStderr())})
+			session, err := connect(cmd, args[0], typegen.Options{SignIn: signIn, Elicit: ask(cmd.Context(), cmd.InOrStdin(), cmd.ErrOrStderr())})
 			if err != nil {
 				return err
 			}
 			defer session.Close()
-			var listed bool
-			var names []string
-			for tool, err := range session.Tools(cmd.Context(), nil) {
-				if err != nil {
-					return err
-				}
-				if tool.Name == args[1] {
-					listed = true
-					break
-				}
-				names = append(names, tool.Name)
-			}
 			arguments, err := callArguments(args[2:], raw)
 			if err != nil {
 				return err
 			}
-			// A server may list only the tools open to everyone, and ask for a sign-in once another one is called.
 			result, err := session.CallTool(cmd.Context(), &mcp.CallToolParams{Name: args[1], Arguments: arguments})
-			if _, answered := errors.AsType[*jsonrpc.Error](err); answered && !listed {
+			if _, answered := errors.AsType[*jsonrpc.Error](err); answered {
+				var names []string
+				for tool, unlisted := range session.Tools(cmd.Context(), nil) {
+					if unlisted != nil || tool.Name == args[1] {
+						return err
+					}
+					names = append(names, tool.Name)
+				}
 				return fmt.Errorf("%w; %s lists %s", err, args[0], cmp.Or(strings.Join(names, ", "), "no tools"))
 			}
 			if err != nil {
@@ -124,6 +119,50 @@ func newCall(signIn typegen.SignIn) *cobra.Command {
 	cmd.Flags().StringVar(&raw, "args", "", "Arguments as a JSON object")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Print the complete MCP result as JSON")
 	return cmd
+}
+
+var controlCharacters = regexp.MustCompile(`[\x00-\x09\x0B-\x1F\x7F-\x9F]`)
+
+func ask(ctx context.Context, in io.Reader, out io.Writer) typegen.Elicit {
+	var asking sync.Mutex
+	lines := bufio.NewReader(in)
+	return func(_ context.Context, request *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+		asking.Lock()
+		defer asking.Unlock()
+		form, _ := request.Params.RequestedSchema.(map[string]any)
+		fields, _ := form["properties"].(map[string]any)
+		supported := request.Params.URL == "" && len(fields) <= 1
+		field, prompt := "", request.Params.Message+" [y/N] "
+		for name, schema := range fields {
+			schema, _ := schema.(map[string]any)
+			title, _ := schema["title"].(string)
+			field, prompt = name, request.Params.Message+"\n"+cmp.Or(title, name)+": "
+			supported = supported && schema["type"] == "string"
+		}
+		if !supported {
+			return nil, fmt.Errorf("holon can answer only yes or one text, and was asked: %s", strings.TrimSpace(request.Params.Message+" "+request.Params.URL))
+		}
+		if _, err := io.WriteString(out, controlCharacters.ReplaceAllString(prompt, "")); err != nil {
+			return nil, err
+		}
+		answered := make(chan string, 1)
+		go func() {
+			line, _ := lines.ReadString('\n')
+			answered <- strings.TrimRight(line, "\r\n")
+		}()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case answer := <-answered:
+			switch yes := strings.ToLower(strings.TrimSpace(answer)); {
+			case len(fields) == 1 && answer != "":
+				return &mcp.ElicitResult{Action: "accept", Content: map[string]any{field: answer}}, nil
+			case len(fields) == 0 && (yes == "y" || yes == "yes"):
+				return &mcp.ElicitResult{Action: "accept"}, nil
+			}
+			return &mcp.ElicitResult{Action: "decline"}, nil
+		}
+	}
 }
 
 func connect(cmd *cobra.Command, arg string, options typegen.Options) (*mcp.ClientSession, error) {

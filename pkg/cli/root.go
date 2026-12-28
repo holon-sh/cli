@@ -75,7 +75,7 @@ func clientDir(path string) (string, error) {
 	return filepath.EvalSymlinks(dir)
 }
 
-func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, requireRuntime, allowInstalled bool) ([]typegen.Consumer, string, error) {
+func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, requireRuntime bool) ([]typegen.Consumer, string, error) {
 	var dir, file string
 	var err error
 	if manifestFile != "" {
@@ -106,7 +106,7 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 	var consumers []typegen.Consumer
 	switch {
 	case len(servers) > 0:
-		c, err := consumer(project.App, dir, nil, servers, requireRuntime, allowInstalled)
+		c, err := consumer(project.App, dir, nil, servers, requireRuntime)
 		if errors.Is(err, typegen.ErrNoRuntime) {
 			err = fmt.Errorf("%w; -s names one app's dependencies, so pass that app's DIR", err)
 		}
@@ -115,7 +115,7 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 	case project.App != "" && len(apps) == 1:
 		apps[0].Name = project.App
 	default:
-		c, err := consumer(project.App, dir, project.siblings, nil, requireRuntime || len(apps) > 0, allowInstalled)
+		c, err := consumer(project.App, dir, project.siblings, nil, requireRuntime || len(apps) > 0)
 		switch {
 		case err == nil && len(apps) == 0:
 			return []typegen.Consumer{c}, project.File, nil
@@ -147,7 +147,7 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		var err error
 		var validateDesc bool
 		if app.Path != "" {
-			c, d, err = appConsumer(app.Name, paths[app.Name].Dir, paths, true, allowInstalled)
+			c, d, err = appConsumer(app.Name, paths[app.Name].Dir, paths, true)
 			validateDesc = typegen.IsFile(filepath.Join(paths[app.Name].Dir, "server.json"))
 		} else if app.Descriptor != "" {
 			d, err = mcpregistry.ReadDescriptor(app.Descriptor)
@@ -164,13 +164,7 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 			d.Declare(&a.BuildRuntime)
 		}
 		declared, seen[app.Name] = append(declared, a), true
-		if app.Path == "" {
-			continue
-		}
-		switch {
-		case c == nil && d != nil && d.Binding:
-			return nil, "", fmt.Errorf("%s: %w", app.Name, typegen.ValidateBinding(nil))
-		case c != nil:
+		if c != nil {
 			consumers = append(consumers, *c)
 		}
 	}
@@ -274,18 +268,14 @@ func projectApps(file, dir string) (apps []manifest.App, found bool, err error) 
 	return apps, true, err
 }
 
-func consumer(name, dir string, paths map[string]typegen.Path, servers []string, requireRuntime, allowInstalled bool) (typegen.Consumer, error) {
+func consumer(name, dir string, paths map[string]typegen.Path, servers []string, requireRuntime bool) (typegen.Consumer, error) {
 	name = cmp.Or(name, filepath.Base(dir))
-	c, d, err := appConsumer(name, dir, paths, len(servers) == 0, allowInstalled)
+	c, _, err := appConsumer(name, dir, paths, len(servers) == 0)
 	switch {
-	case c == nil && err == nil && d != nil && d.Binding:
-		return typegen.Consumer{}, fmt.Errorf("%s: %w", name, typegen.ValidateBinding(nil))
-	case c == nil && err == nil, c != nil && requireRuntime && len(c.Targets) == 0:
-		return typegen.Consumer{}, fmt.Errorf("%s %w", dir, typegen.ErrNoRuntime)
-	case c != nil && err != nil:
-		return typegen.Consumer{}, fmt.Errorf("%s: %w", c.Name, err)
 	case err != nil:
-		return typegen.Consumer{}, err
+		return typegen.Consumer{}, fmt.Errorf("%s: %w", name, err)
+	case c == nil, requireRuntime && len(c.Targets) == 0:
+		return typegen.Consumer{}, fmt.Errorf("%s %w", dir, typegen.ErrNoRuntime)
 	}
 	named := false
 	for _, arg := range servers {
@@ -293,12 +283,8 @@ func consumer(name, dir string, paths map[string]typegen.Path, servers []string,
 		path, isPath := source.Server.(typegen.Path)
 		own := isPath && clientutil.PathInside(path.Dir, dir) && !typegen.ContractOnly(path.Dir)
 		switch {
-		case err != nil && source.Server == nil:
-			return typegen.Consumer{}, fmt.Errorf("%s: %w", arg, err)
-		case err != nil && own:
-			return typegen.Consumer{}, fmt.Errorf("%s: %w", c.Name, err)
 		case err != nil:
-			return typegen.Consumer{}, fmt.Errorf("%s: %s: %w", c.Name, source.Server, err)
+			return typegen.Consumer{}, fmt.Errorf("%s: %w", arg, err)
 		case !own:
 			c.Sources = append(c.Sources, source)
 		case named:
@@ -310,7 +296,7 @@ func consumer(name, dir string, paths map[string]typegen.Path, servers []string,
 	return *c, nil
 }
 
-func appConsumer(name, dir string, paths map[string]typegen.Path, resolve, allowInstalled bool) (*typegen.Consumer, *mcpregistry.Descriptor, error) {
+func appConsumer(name, dir string, paths map[string]typegen.Path, resolve bool) (*typegen.Consumer, *mcpregistry.Descriptor, error) {
 	c, err := typegen.AppConsumer(name, dir)
 	if err != nil {
 		return nil, nil, err
@@ -334,17 +320,14 @@ func appConsumer(name, dir string, paths map[string]typegen.Path, resolve, allow
 		}
 		for _, alias := range slices.Sorted(maps.Keys(d.Requires)) {
 			source, err := typegen.RequiredSource(alias, d.Requires[alias], paths[alias])
-			if errors.Is(err, typegen.ErrNoServer) && allowInstalled {
-				source, err = typegen.Source{Alias: alias, Server: typegen.Installed(alias)}, nil
-			}
 			if err != nil {
-				if source.Server != nil {
-					err = fmt.Errorf("%s: %w", source.Server, err)
-				}
-				return c, desc, err
+				return c, desc, fmt.Errorf("%s: %w", alias, err)
 			}
 			c.Sources = append(c.Sources, source)
 		}
+	}
+	if resolve && desc != nil && desc.Binding && (c == nil || c.Server.Dir == "") {
+		return nil, nil, typegen.ValidateBinding(nil)
 	}
 	return c, desc, nil
 }
@@ -361,13 +344,6 @@ func checkTypes(cmd *cobra.Command, c typegen.Consumer) error {
 
 func checkTools(cmd *cobra.Command, c typegen.Consumer) error {
 	if c.Server.Dir == "" {
-		_, d, err := appConsumer(c.Name, c.Dir, nil, false, false)
-		if err == nil && d != nil && d.Binding {
-			err = typegen.ValidateBinding(nil)
-		}
-		if err != nil {
-			return fmt.Errorf("%s: %w", c.Name, err)
-		}
 		return nil
 	}
 	findings, err := typegen.Findings(cmd.Context(), c.Server, typegen.Options{Stderr: cmd.ErrOrStderr()})
@@ -383,16 +359,12 @@ func checkTools(cmd *cobra.Command, c typegen.Consumer) error {
 type appResolver func(manifestFile string) (typegen.AppContract, func())
 
 func generateClients(cmd *cobra.Command, manifestFile string, servers []string, requireRuntime, keepManaged bool, resolveApp appResolver, progress io.Writer) ([]typegen.Consumer, error) {
-	consumers, project, err := selectConsumers(cmd, manifestFile, servers, requireRuntime, resolveApp != nil)
+	consumers, project, err := selectConsumers(cmd, manifestFile, servers, requireRuntime)
 	if err != nil {
 		return nil, err
 	}
-	var appContract typegen.AppContract
-	if resolveApp != nil {
-		var closeClient func()
-		appContract, closeClient = resolveApp(project)
-		defer closeClient()
-	}
+	appContract, closeClient := resolveApp(project)
+	defer closeClient()
 	declared := slices.DeleteFunc(slices.Clone(consumers), func(c typegen.Consumer) bool {
 		// Only -s says which servers this app calls, so without it the app's clients stay as they are.
 		return len(c.Sources) == 0 && c.Server.Dir == "" && !typegen.IsFile(filepath.Join(c.Dir, "server.json")) || keepManaged && typegen.Managed(c)
@@ -634,7 +606,7 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 		err = typegen.Install(cmd.Context(), dir, options)
 	}
 	if err == nil {
-		c, err = consumer(app, dir, nil, nil, true, false)
+		c, err = consumer(app, dir, nil, nil, true)
 	}
 	if err == nil {
 		err = typegen.Generate(cmd.Context(), []typegen.Consumer{c}, options)
@@ -652,14 +624,7 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 			fmt.Fprintf(out, "  cd %s\n", dirArg)
 		}
 		fmt.Fprintln(out, "  holon dev")
-	} else if discovered, err := manifest.DiscoverApps("."); manifestData != nil || err == nil && slices.ContainsFunc(discovered, func(a manifest.App) bool {
-		if a.Name != app {
-			return false
-		}
-		got, gErr := clientDir(a.Path)
-		want, wErr := clientDir(dir)
-		return gErr == nil && wErr == nil && got == want
-	}) {
+	} else if resolved, _ := clientDir(dir); manifestData != nil || workspaceAt("", ".", resolved).App == app {
 		fmt.Fprintf(out, "  holon dev %s\n", app)
 	} else {
 		fmt.Fprintf(out, "  holon dev %s=%s\n", app, appPath)

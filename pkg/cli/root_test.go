@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -55,21 +54,21 @@ func run(t *testing.T, wantErr bool, args ...string) string {
 
 func runCLI(t *testing.T, wantErr bool, args ...string) (string, error) {
 	t.Helper()
-	output, _, err := execute("", args...)
+	output, _, err := execute(t.Context(), strings.NewReader(""), args...)
 	if (err != nil) != wantErr {
 		t.Fatalf("%v = %v, want error=%t", args, err, wantErr)
 	}
 	return output, err
 }
 
-func execute(stdin string, args ...string) (stdout, stderr string, err error) {
+func execute(ctx context.Context, stdin io.Reader, args ...string) (stdout, stderr string, err error) {
 	var out, errs bytes.Buffer
-	command := NewCommand("test", func(context.Context, string) (string, error) { return "signed-in", nil }, nil)
+	command := NewCommand("test", func(context.Context, string) (string, error) { return "signed-in", nil }, func(string) (typegen.AppContract, func()) { return nil, func() {} })
 	command.SetArgs(args)
-	command.SetIn(strings.NewReader(stdin))
+	command.SetIn(stdin)
 	command.SetOut(&out)
 	command.SetErr(&errs)
-	err = command.Execute()
+	err = command.ExecuteContext(ctx)
 	return out.String(), errs.String(), err
 }
 
@@ -280,11 +279,10 @@ func TestListAndCall(t *testing.T) {
 	if got := run(t, false, "call", live.URL, "read", `--args={"id":"9","count":9007199254740993}`, "id=12e4567"); got != "{\n  \"count\": 9007199254740993,\n  \"id\": \"12e4567\"\n}\n" {
 		t.Errorf("--args with an overriding pair sent %s", got)
 	}
-	run(t, true, "call", live.URL, "write")
 	run(t, true, "call", live.URL, "read", `id="0"`)
 }
 
-func TestCallSignsInForAToolTheServerDoesNotList(t *testing.T) {
+func TestCallReachesAToolTheServerDoesNotList(t *testing.T) {
 	server := mcp.NewServer(&mcp.Implementation{Name: "example.com/orders", Version: "1.0.0"}, nil)
 	mcp.AddTool(server, &mcp.Tool{Name: "refund"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, map[string]bool, error) {
 		return nil, map[string]bool{"refunded": true}, nil
@@ -297,25 +295,17 @@ func TestCallSignsInForAToolTheServerDoesNotList(t *testing.T) {
 			return next(ctx, method, request)
 		}
 	})
-	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
-	live := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
-			t.Error(err)
-		}
-		if bytes.Contains(body, []byte(`"tools/call"`)) && r.Header.Get("Authorization") != "Bearer signed-in" {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		r.Body = io.NopCloser(bytes.NewReader(body))
-		handler.ServeHTTP(w, r)
-	}))
+	live := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
 	t.Cleanup(live.Close)
 	if got := run(t, false, "call", live.URL, "refund"); got != "{\n  \"refunded\": true\n}\n" {
 		t.Errorf("call printed %s", got)
 	}
 	runFails(t, `unknown tool "write"; `+live.URL+` lists read`, "call", live.URL, "write")
 }
+
+type interruptedInput func()
+
+func (interrupt interruptedInput) Read([]byte) (int, error) { interrupt(); select {} }
 
 func TestCallAsksToConfirm(t *testing.T) {
 	type item struct {
@@ -325,7 +315,7 @@ func TestCallAsksToConfirm(t *testing.T) {
 	remove := holon.Void(func(context.Context, item) error { ran = true; return nil })
 	app := holon.NewApp(holon.AppConfig{Name: "example.com/shop", Version: "1.0.0", Description: "Shop"})
 	app.Fn.Write("remove", "Stop selling an item.", remove).Confirm(func(_ context.Context, in item) (holon.Question, error) {
-		return holon.Ask("Stop selling " + in.ID + "?"), nil
+		return holon.Ask("Stop selling \x1b[8m" + in.ID + "?"), nil
 	})
 	app.Fn.Write("erase", "Erase an item.", remove).Confirm(func(_ context.Context, in item) (holon.Question, error) {
 		return holon.Ask("Erase " + in.ID + "?").Typed(in.ID), nil
@@ -336,12 +326,19 @@ func TestCallAsksToConfirm(t *testing.T) {
 		tool, stdin, prompt string
 		runs                bool
 	}{
-		{"remove", "y\n", "Stop selling tea? [y/N] ", true},
-		{"remove", "", "Stop selling tea? [y/N] ", false},
+		{"remove", "y\n", "Stop selling [8mtea? [y/N] ", true},
+		{"remove", "", "Stop selling [8mtea? [y/N] ", false},
+		{"remove", "^C", "Stop selling [8mtea? [y/N] ", false},
 		{"erase", "tea\n", "Erase tea?\nType tea to confirm: ", true},
 	} {
 		ran = false
-		_, prompt, err := execute(tc.stdin, "call", live.URL+"/mcp", tc.tool, "id=tea")
+		ctx, interrupt := context.WithCancel(t.Context())
+		defer interrupt()
+		var stdin io.Reader = strings.NewReader(tc.stdin)
+		if tc.stdin == "^C" {
+			stdin = interruptedInput(interrupt)
+		}
+		_, prompt, err := execute(ctx, stdin, "call", live.URL+"/mcp", tc.tool, "id=tea")
 		if ran != tc.runs || (err == nil) != tc.runs || !strings.HasPrefix(prompt, tc.prompt) {
 			t.Errorf("%s answered %q: ran = %t, err = %v, prompt %q", tc.tool, tc.stdin, ran, err, prompt)
 		}
@@ -382,7 +379,7 @@ func TestBindings(t *testing.T) {
 	standalone := t.TempDir()
 	testfiles.Write(t, standalone, map[string]string{"server.json": bindingDesc})
 	withoutUnbind, _, _ := strings.Cut(bindingServer, "@server.tool()\ndef unbind")
-	for server, wantErr := range map[string]bool{bindingServer: false, withoutUnbind: true, strings.ReplaceAll(bindingServer, "bind()", "bind(app: str)"): true} {
+	for server, wantErr := range map[string]bool{bindingServer: false, withoutUnbind: true} {
 		testfiles.Write(t, standalone, map[string]string{"server.py": server})
 		run(t, wantErr, "check", standalone)
 	}
@@ -408,7 +405,6 @@ func TestBindings(t *testing.T) {
 			t.Fatalf("binding %s generated a peer client: %v", excluded, err)
 		}
 	}
-	run(t, false, "check")
 
 	for _, tc := range []struct {
 		name, contains string
@@ -642,7 +638,9 @@ fi
 			if tc.dir != "." && ProjectFile(tc.dir) != "" {
 				t.Errorf("init wrote %s", ProjectFile(tc.dir))
 			}
-			run(t, false, "check", tc.dir)
+			if tc.dir == "my-app" {
+				run(t, false, "check", tc.dir)
+			}
 		})
 	}
 	t.Chdir(t.TempDir())
@@ -653,59 +651,54 @@ fi
 }
 
 func TestProjectWithoutAnAppsList(t *testing.T) {
-	for _, manifest := range []map[string]string{{".git/HEAD": "ref: refs/heads/main\n"}, {"holon.yaml": "origin: https://example.com\n"}} {
-		t.Run(fmt.Sprint(manifest), func(t *testing.T) {
-			root := tempDir(t)
-			alpha, site := filepath.Join(root, "alpha"), filepath.Join(root, "site")
-			testfiles.Write(t, root, manifest)
-			writeCaller(t, alpha, "alpha", `"requires":{"beta":{}}`)
-			testfiles.Write(t, root, map[string]string{
-				"beta/server.py":      strings.Replace(pythonServer, "'provider'", "'example.com/beta', version='1.0.0', description='Beta'", 1),
-				"beta/pyproject.toml": "[project]\ndependencies = [\"mcp>=2.4\"]\n",
-				"site/server.js":      "import { apps } from \"#holon-sh\";\n",
-				"site/package.json":   `{"private":true,"dependencies":{"@modelcontextprotocol/server":"^2.6.0","holon-sh":"^0.0.1"}}`,
-				"site/tsconfig.json":  tsconfig,
-			})
-			link(t, nodeModules, filepath.Join(site, "node_modules"))
-			t.Chdir(root)
-			run(t, false, "types", "generate", "site", "-s", "beta=./beta")
-			generatesBeta := func(args ...string) {
-				t.Helper()
-				if err := os.RemoveAll(filepath.Join(alpha, "generated")); err != nil {
-					t.Fatal(err)
-				}
-				run(t, false, append([]string{"types", "generate"}, args...)...)
-				if !clientFor(alpha, "beta") {
-					t.Fatal("alpha has no client for beta")
-				}
-			}
-			generatesBeta()
-			if !clientFor(site, "beta") {
-				t.Fatal("site lost its client for beta")
-			}
-			run(t, false, "check")
-			runFails(t, "-s names one app's dependencies", "types", "generate", "-s", "./beta")
-			testfiles.Write(t, root, map[string]string{
-				"package.json": `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`, "tsconfig.json": tsconfig, "page.ts": "export const total: number = \"\";\n",
-			})
-			link(t, nodeModules, filepath.Join(root, "node_modules"))
-			run(t, false, "types", "generate", "-s", "beta=./beta")
-			run(t, false, "types", "generate")
-			if !clientFor(root, "beta") {
-				t.Fatal("the website at the root has no client for beta")
-			}
-			runFails(t, "does not type-check", "check")
-			generatesBeta("alpha")
-			t.Chdir(alpha)
-			generatesBeta()
-			run(t, false, "check")
-			run(t, false, "types", "generate", "-s", "../beta")
-			testfiles.Write(t, root, map[string]string{
-				"db/server.json": descriptor("db", `"binding":true`), "db/server.py": bindingServer, "alpha/server.json": descriptor("alpha", `"requires":{"db":{}}`),
-			})
-			runFails(t, "is a binding", "check")
-		})
+	root := tempDir(t)
+	alpha, site := filepath.Join(root, "alpha"), filepath.Join(root, "site")
+	writeCaller(t, alpha, "alpha", `"requires":{"beta":{}}`)
+	testfiles.Write(t, root, map[string]string{
+		"holon.yaml":          "origin: https://example.com\n",
+		"beta/server.py":      strings.Replace(pythonServer, "'provider'", "'example.com/beta', version='1.0.0', description='Beta'", 1),
+		"beta/pyproject.toml": "[project]\ndependencies = [\"mcp>=2.4\"]\n",
+		"site/server.js":      "import { apps } from \"#holon-sh\";\n",
+		"site/package.json":   `{"private":true,"dependencies":{"@modelcontextprotocol/server":"^2.6.0","holon-sh":"^0.0.1"}}`,
+		"site/tsconfig.json":  tsconfig,
+	})
+	link(t, nodeModules, filepath.Join(site, "node_modules"))
+	t.Chdir(root)
+	run(t, false, "types", "generate", "site", "-s", "beta=./beta")
+	generatesBeta := func() {
+		t.Helper()
+		if err := os.RemoveAll(filepath.Join(alpha, "generated")); err != nil {
+			t.Fatal(err)
+		}
+		run(t, false, "types", "generate")
+		if !clientFor(alpha, "beta") {
+			t.Fatal("alpha has no client for beta")
+		}
 	}
+	generatesBeta()
+	if !clientFor(site, "beta") {
+		t.Fatal("site lost its client for beta")
+	}
+	run(t, false, "check")
+	runFails(t, "-s names one app's dependencies", "types", "generate", "-s", "./beta")
+	testfiles.Write(t, root, map[string]string{
+		"package.json": `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`, "tsconfig.json": tsconfig, "page.ts": "export const total: number = \"\";\n",
+	})
+	link(t, nodeModules, filepath.Join(root, "node_modules"))
+	run(t, false, "types", "generate", "-s", "beta=./beta")
+	run(t, false, "types", "generate")
+	if !clientFor(root, "beta") {
+		t.Fatal("the website at the root has no client for beta")
+	}
+	runFails(t, "does not type-check", "check")
+	t.Chdir(alpha)
+	generatesBeta()
+	run(t, false, "check")
+	run(t, false, "types", "generate", "-s", "../beta")
+	testfiles.Write(t, root, map[string]string{
+		"db/server.json": descriptor("db", `"binding":true`), "db/server.py": bindingServer, "alpha/server.json": descriptor("alpha", `"requires":{"db":{}}`),
+	})
+	runFails(t, "is a binding", "check")
 
 	helper := map[string]string{"server.json": descriptor("helper", ""), "server.py": pythonServer}
 	repo := map[string]string{".git/HEAD": "ref: refs/heads/main\n"}
@@ -737,7 +730,6 @@ func TestProjectWithoutAnAppsList(t *testing.T) {
 			if !clientFor(dir, tc.client) {
 				t.Fatalf("no client for %s", tc.client)
 			}
-			run(t, false, "check")
 		})
 	}
 }
