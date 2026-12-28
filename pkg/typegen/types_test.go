@@ -448,7 +448,7 @@ func TestGoClients(t *testing.T) {
 	put(t, app, "server/server.json", `{"name":"example.com/shop","version":"1.2.0","description":"Shop"}`)
 	put(t, app, "server/server.go", `package main
 import (
-	"context"; "fmt"; "log"; "os"; "strings"
+	"context"; "encoding/json"; "errors"; "fmt"; "log"; "os"; "strings"
 	holon "github.com/holon-sh/sdk-go"
 	"github.com/holon-sh/sdk-go/files"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -471,12 +471,17 @@ func main() {
 	exported, expErr := client.Export(context.Background(), orders.ExportInput{})
 	syncErr := client.Sync(context.Background(), orders.SyncInput{})
 	fmt.Println(order.Caller != "", err, len(petshop.Tools), paid.Id, failed, count, countErr, ids, idsErr, exported.Name, expErr, syncErr)
+	for _, answer := range []string{`+"`"+`{"isError":true,"content":[{"type":"text","text":"Sign in first."}]}`+"`"+`, `+"`"+`{"resultType":"input_required","inputRequests":{"connect":{"method":"elicitation/create","params":{"mode":"url","message":"Connect your account.","url":"https://orders.example/connect","elicitationId":"1"}}}}`+"`"+`} {
+		result := new(mcp.CallToolResult)
+		if err := json.Unmarshal([]byte(answer), result); err != nil { log.Fatal(err) }
+		fmt.Println(errors.AsType[*holon.ToolError](error(&orders.Error{Tool: "sync", Result: result})))
+	}
 }
 `)
 	for range 2 {
 		generateShop(t, app, "shop", "", orders)
 	}
-	runs(t, app, orders, "true <nil> 1 paid <nil> 2 orders <nil> [1] <nil> orders.csv <nil> <nil>", "go", "run", "./server", "call")
+	runs(t, app, orders, "true <nil> 1 paid <nil> 2 orders <nil> [1] <nil> orders.csv <nil> <nil>\nSign in first. true\nsync: input required: Connect your account. https://orders.example/connect true", "go", "run", "./server", "call")
 	server := Path{Dir: filepath.Join(app, "server")}
 	doc := must(ResolveDocument(t.Context(), Source{Server: server}, Options{}))(t)
 	if len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "sell" {
