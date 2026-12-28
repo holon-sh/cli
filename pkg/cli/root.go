@@ -180,7 +180,7 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 					binding = d.Binding
 				}
 			}
-			declared, seen[name] = append(declared, protocol.App{Name: name, BuildRuntime: protocol.BuildRuntime{Binding: binding}}), true
+			declared, seen[name] = append(declared, protocol.App{Name: name, Binding: binding}), true
 		}
 	}
 	if problems := protocol.Dependencies(declared); len(problems) != 0 {

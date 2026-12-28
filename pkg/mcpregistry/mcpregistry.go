@@ -367,7 +367,7 @@ func (p Package) App() (wire.App, error) {
 	for _, spec := range p.RuntimeArguments {
 		if spec.Value != nil && (spec.Name == "-e" || spec.Name == "--env") && !slices.Contains([]string{"npm", "pypi"}, p.RegistryType) {
 			if name, value, assigns := strings.Cut(*spec.Value, "="); assigns {
-				specs = append(specs, DescriptorInput{InputFields: InputFields{Value: &value, IsRequired: spec.IsRequired}, Name: name, Variables: spec.Variables})
+				specs = append(specs, DescriptorInput{Value: &value, IsRequired: spec.IsRequired, Name: name, Variables: spec.Variables})
 			}
 		}
 	}

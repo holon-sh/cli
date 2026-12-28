@@ -339,8 +339,7 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 	})
 	if d.output.verbose {
 		background.Go(func() {
-			input := protocol.SessionLogsRequest{Since: d.started.Format(time.RFC3339Nano)}
-			input.Session = session
+			input := protocol.SessionLogsRequest{Session: session, Since: d.started.Format(time.RFC3339Nano)}
 			if err := d.manager.StreamLogs(ctx, input, stdout); ctx.Err() == nil {
 				d.output.problem("log stream", fmt.Errorf("stopped: %w", err))
 			}
@@ -583,7 +582,7 @@ func (d *devLoop) update(ctx context.Context, desired protocol.AppsRequest) erro
 func (m *Client) appContract(ctx context.Context, session, app string) (*typegen.Served, error) {
 	answer := &typegen.Served{}
 	return answer, m.Call(ctx, ControlPlane(session), protocol.ToolGetAppContract,
-		protocol.AppRequest{SessionRequest: protocol.SessionRequest{Session: session}, App: app}, answer)
+		protocol.AppRequest{Session: session, App: app}, answer)
 }
 
 func (m *Client) appDocument(ctx context.Context, session, app string) (*typegen.Document, error) {
@@ -743,7 +742,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	}
 	// The pod restarts the app for a page it is asked to build, so an app without a page does not ask. A mount asks it to
 	// serve the page instead, for as long as the page is being developed.
-	reload := runtimecontract.ReloadRequest{Reload: runtimecontract.Reload{Page: d.served[app.Name] && len(steps.Build) != 0}}
+	reload := runtimecontract.ReloadRequest{Page: d.served[app.Name] && len(steps.Build) != 0}
 	if d.attached && reload.Page && len(steps.Serve) != 0 {
 		reload.Mount = browserURL("", app.resolved.App)
 	}
