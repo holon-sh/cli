@@ -718,11 +718,11 @@ type progressOutput struct {
 	preview, printed string
 }
 
-func newProgressOutput(stdout, stderr io.Writer, verbose bool) (*progressOutput, io.Writer) {
-	o := &progressOutput{stderr: stderr, verbose: verbose, rows: map[string]progressRow{}, found: map[string]string{}}
+func newProgressOutput(stdout, stderr io.Writer, verbose, json bool) (*progressOutput, io.Writer) {
+	o := &progressOutput{stderr: stderr, verbose: verbose, json: json, rows: map[string]progressRow{}, found: map[string]string{}}
 	_, outTerm := terminalFile(stdout)
 	errFile, errTerm := terminalFile(stderr)
-	if !outTerm || !errTerm {
+	if json || !outTerm || !errTerm {
 		return o, stdout
 	}
 	o.tty, o.stop = errFile, make(chan struct{})
