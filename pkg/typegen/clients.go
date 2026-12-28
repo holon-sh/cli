@@ -281,7 +281,7 @@ func (c *preparedConsumer) clients(target string, metadata *Metadata, documents 
 	case target == TargetUI && metadata.Schema != nil:
 		own = cmp.Or(c.Alias, ServerKey(metadata.Identity.Name), "app")
 	case served && (target == TargetTS || target == TargetPy):
-		if own = cmp.Or(c.Alias, c.Name); !appName.MatchString(own) {
+		if own = cmp.Or(c.Alias, c.Name); !validAlias(own) {
 			return nil, fmt.Errorf("cannot derive a client name for the own server from %q; write ALIAS=<own server>", own)
 		}
 	}

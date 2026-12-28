@@ -315,7 +315,7 @@ var goFunctions = parseTemplate(`package {{.Package}}
 import (
 	"cmp"
 	"context"
-	{{if or .JSON .Tasks .Events}}"encoding/json"{{end}}
+	"encoding/json"
 	{{if or .Reads .Events}}"iter"{{end}}
 	{{if or .Tasks .Events}}"reflect"{{end}}
 	"strings"
@@ -323,6 +323,8 @@ import (
 	holon "`+GoRuntimeModule+`"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+var _ json.RawMessage // the type of a value may need the package
 
 // Connect opens a Client for the {{.Alias}} dependency.
 func Connect(ctx context.Context, opts ...holon.ConnectOption) (*Client, error) {
@@ -572,7 +574,7 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 	moved := map[string]bool{}
 	data := struct {
 		Package, Alias                  string
-		JSON, NeedVoid                  bool
+		NeedVoid                        bool
 		Unwrapped, Tasks, Reads, Events []goFunction
 	}{Package: client.Name.Name, Alias: alias}
 
@@ -616,10 +618,6 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 		}
 		method.Wire = wire
 		data.Events = append(data.Events, method)
-	}
-	for _, m := range data.Unwrapped {
-		// The tags of a struct may name anything.
-		data.JSON = data.JSON || strings.Contains(jsonToken.ReplaceAllString(m.Output, ""), "json.")
 	}
 	if len(moved) > 0 {
 		var err error
