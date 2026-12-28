@@ -113,8 +113,8 @@ func newCommands(config commandConfig) []*cobra.Command {
 			})),
 		withProject(withProgress(&cobra.Command{
 			Use: "deploy [APP[=SOURCE]...]", Short: "Deploy apps to production",
-			Long:    "Deploy every app, or the named apps and their required dependencies, to production. Production apps this deploy does not name keep running; holon app remove removes one.\n\n" + appsHelp,
-			Example: "  # Deploy every app in holon.yaml\n  holon deploy\n\n  # Deploy an app and the apps it requires\n  holon deploy chat\n\n  # Deploy an app from a directory, then let anyone call it\n  holon deploy notes=../notes\n  holon access set notes public --env prod",
+			Long:    "Deploy every app, or the named apps, to production, with any app they require that is not there yet. Production apps this deploy does not name keep running; holon app remove removes one.\n\n" + appsHelp,
+			Example: "  # Deploy every app in holon.yaml\n  holon deploy\n\n  # Deploy one app\n  holon deploy chat\n\n  # Deploy an app from a directory, then let anyone call it\n  holon deploy notes=../notes\n  holon access set notes public --env prod",
 			RunE: func(cmd *cobra.Command, _ []string) error {
 				return runDeploy(cmd.Context(), cmd.OutOrStdout(), config)
 			},

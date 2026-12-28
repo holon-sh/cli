@@ -614,6 +614,10 @@ func TestDeployBindingsAndProvider(t *testing.T) {
 					t.Fatalf("%s record = %+v, %v", check.app, rec.Runtime, err)
 				}
 			}
+			ok(t, executeCommand(t.Context(), []string{"deploy", "--file", file, "consumer"}, nil, nil, h.run))
+			if apps := *deployed; len(apps) != 1 || apps[0].Name != "consumer" {
+				t.Fatalf("with db in production, a deploy of consumer sent %+v", apps)
+			}
 		})
 	})
 
