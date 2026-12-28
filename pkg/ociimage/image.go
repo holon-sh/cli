@@ -202,66 +202,62 @@ func Copy(ctx context.Context, source oras.ReadOnlyTarget, destination oras.Targ
 }
 
 func Rewrite(ctx context.Context, repository oras.Target, descriptor ocispec.Descriptor, transform func(*Image) error) (ocispec.Descriptor, error) {
-	return rewrite(ctx, repository, descriptor, nil, transform)
+	if !IsIndexType(descriptor.MediaType) {
+		return rewriteManifest(ctx, repository, descriptor, nil, transform)
+	}
+	index, err := fetchIndex(ctx, repository, descriptor)
+	if err != nil {
+		return ocispec.Descriptor{}, err
+	}
+	manifests, executable := make([]ocispec.Descriptor, 0, len(index.Manifests)), false
+	for _, child := range index.Manifests {
+		if child.ArtifactType == ContractMediaType {
+			manifests = append(manifests, child)
+			continue
+		}
+		if child.ArtifactType != "" || child.Annotations["vnd.docker.reference.type"] == "attestation-manifest" {
+			continue
+		}
+		if child.Platform == nil || !SupportedPlatform(*child.Platform) {
+			return ocispec.Descriptor{}, errors.New("prepared images must contain only Linux amd64 or arm64 executable manifests")
+		}
+		prepared, err := rewriteManifest(ctx, repository, child, child.Platform, transform)
+		if err != nil {
+			return ocispec.Descriptor{}, err
+		}
+		child.Digest, child.Size, child.Data, child.URLs = prepared.Digest, prepared.Size, nil, nil
+		manifests, executable = append(manifests, child), true
+	}
+	if !executable {
+		return ocispec.Descriptor{}, errors.New("image index has no executable manifests")
+	}
+	index.Manifests = manifests
+	return oras.PushBytes(ctx, repository, descriptor.MediaType, marshalOCI(index))
 }
 
-func rewrite(ctx context.Context, repository oras.Target, descriptor ocispec.Descriptor, platform *ocispec.Platform, transform func(*Image) error) (ocispec.Descriptor, error) {
-	switch {
-	case IsIndexType(descriptor.MediaType):
-		if platform != nil {
-			return ocispec.Descriptor{}, errors.New("nested image indexes are unsupported")
-		}
-		index, err := fetchIndex(ctx, repository, descriptor)
-		if err != nil {
-			return ocispec.Descriptor{}, err
-		}
-		manifests, executable := make([]ocispec.Descriptor, 0, len(index.Manifests)), false
-		for _, child := range index.Manifests {
-			if child.ArtifactType == ContractMediaType {
-				manifests = append(manifests, child)
-				continue
-			}
-			if child.ArtifactType != "" || child.Annotations["vnd.docker.reference.type"] == "attestation-manifest" {
-				continue
-			}
-			if child.Platform == nil || !SupportedPlatform(*child.Platform) {
-				return ocispec.Descriptor{}, errors.New("prepared images must contain only Linux amd64 or arm64 executable manifests")
-			}
-			prepared, err := rewrite(ctx, repository, child, child.Platform, transform)
-			if err != nil {
-				return ocispec.Descriptor{}, err
-			}
-			child.Digest, child.Size, child.Data, child.URLs = prepared.Digest, prepared.Size, nil, nil
-			manifests, executable = append(manifests, child), true
-		}
-		if !executable {
-			return ocispec.Descriptor{}, errors.New("image index has no executable manifests")
-		}
-		index.Manifests = manifests
-		return oras.PushBytes(ctx, repository, descriptor.MediaType, marshalOCI(index))
-	case IsManifestType(descriptor.MediaType):
-		var doc rawManifest
-		if err := FetchJSON(ctx, repository, descriptor, &doc); err != nil {
-			return ocispec.Descriptor{}, err
-		}
-		image := Image{Layers: doc.Layers, platform: platform, layerMediaType: ocispec.MediaTypeImageLayerGzip}
-		if err := FetchJSON(ctx, repository, doc.Config, &image); err != nil {
-			return ocispec.Descriptor{}, err
-		}
-		if descriptor.MediaType == dockerManifestV2 {
-			image.layerMediaType = dockerLayerGzip
-		}
-		if err := transform(&image); err != nil {
-			return ocispec.Descriptor{}, err
-		}
-		newConfig, err := oras.PushBytes(ctx, repository, doc.Config.MediaType, marshalOCI(image))
-		if err != nil {
-			return ocispec.Descriptor{}, err
-		}
-		doc.Config.Digest, doc.Config.Size, doc.Config.Data, doc.Config.URLs = newConfig.Digest, newConfig.Size, nil, nil
-		doc.Layers = image.Layers
-		return oras.PushBytes(ctx, repository, descriptor.MediaType, marshalOCI(doc))
-	default:
+func rewriteManifest(ctx context.Context, repository oras.Target, descriptor ocispec.Descriptor, platform *ocispec.Platform, transform func(*Image) error) (ocispec.Descriptor, error) {
+	if !IsManifestType(descriptor.MediaType) {
 		return ocispec.Descriptor{}, fmt.Errorf("unsupported stdio image manifest %q", descriptor.MediaType)
 	}
+	var doc rawManifest
+	if err := FetchJSON(ctx, repository, descriptor, &doc); err != nil {
+		return ocispec.Descriptor{}, err
+	}
+	image := Image{Layers: doc.Layers, platform: platform, layerMediaType: ocispec.MediaTypeImageLayerGzip}
+	if err := FetchJSON(ctx, repository, doc.Config, &image); err != nil {
+		return ocispec.Descriptor{}, err
+	}
+	if descriptor.MediaType == dockerManifestV2 {
+		image.layerMediaType = dockerLayerGzip
+	}
+	if err := transform(&image); err != nil {
+		return ocispec.Descriptor{}, err
+	}
+	newConfig, err := oras.PushBytes(ctx, repository, doc.Config.MediaType, marshalOCI(image))
+	if err != nil {
+		return ocispec.Descriptor{}, err
+	}
+	doc.Config.Digest, doc.Config.Size, doc.Config.Data, doc.Config.URLs = newConfig.Digest, newConfig.Size, nil, nil
+	doc.Layers = image.Layers
+	return oras.PushBytes(ctx, repository, descriptor.MediaType, marshalOCI(doc))
 }
