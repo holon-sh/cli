@@ -162,7 +162,7 @@ func ParseSource(arg string) (Source, error) {
 	}
 	if u, parseErr := url.Parse(arg); parseErr == nil && (u.Scheme == "http" || u.Scheme == "https") {
 		parts := strings.Split(strings.TrimPrefix(u.EscapedPath(), "/"), "/")
-		if len(parts) == 5 && (parts[0] == "v0" || parts[0] == "v0.1") && parts[1] == "servers" && parts[3] == "versions" {
+		if len(parts) == 5 && (parts[0] == "v0" || parts[0] == "v0.1") && parts[1] == "servers" && parts[2] != "" && parts[3] == "versions" && parts[4] != "" {
 			name, _ := url.PathUnescape(parts[2])
 			version, _ := url.PathUnescape(parts[4])
 			ref := protocol.RegistryRef{Name: name, Version: version, Registry: u.Scheme + "://" + u.Host}
@@ -642,6 +642,9 @@ func requirementName(requirement string) string {
 	name := strings.ToLower(strings.TrimSpace(requirement))
 	if end := strings.IndexFunc(name, func(r rune) bool { return !separator(r) && !unicode.IsLetter(r) && !unicode.IsDigit(r) }); end >= 0 {
 		name = name[:end]
+	}
+	if strings.IndexFunc(name, separator) == 0 {
+		return "" // a path, such as ./plugins
 	}
 	return strings.Join(strings.FieldsFunc(name, separator), "-")
 }
