@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +28,7 @@ import (
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2/registry/remote"
 
+	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/manifest"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
@@ -40,6 +42,8 @@ const (
 	// smallOverlay is how large an overlay over a base may be, packed, however small the base is. It takes 100 ms at
 	// 20 Mbit/s, which is not worth sending the whole source for a new base.
 	smallOverlay = 256 << 10
+	// sourceRecordSuffix follows the path of a session's record in that of the record of its sources.
+	sourceRecordSuffix = ".sources"
 )
 
 var errUnstarted = errors.New("an app did not start from its source")
@@ -275,6 +279,7 @@ type devLoop struct {
 	bases              map[string]baseOverlay
 	uploads            map[string]*imageUpload
 	sent               map[string]heldSource
+	pushed             map[string]pushedSource // kept for the next run too
 	hooked             map[string]string
 	prepared           map[string]*typegen.Prepared
 	served             map[string]bool
@@ -295,6 +300,24 @@ func (h heldSource) changesPage(next heldSource) bool {
 	changed := h.pageFiles != next.pageFiles
 	h.pageFiles = next.pageFiles
 	return changed && h == next
+}
+
+// pushedSource is the last reload that an app's pod did, and the digests that heldSource has of its source. Whether the
+// pod still runs that is for the pod to tell: it answers the same reload at once if it does. The hook is left out, because
+// nothing tells whether another one ran since. The first reload of each run asks for it, which starts the app again.
+type pushedSource struct {
+	runtimecontract.Reload
+	Files     string `json:"files"`
+	PageFiles string `json:"pageFiles"`
+}
+
+func (p pushedSource) held() heldSource { return heldSource{p.Page, p.Mount, p.Files, p.PageFiles} }
+
+// sourceRecord is what a run leaves to the next one about the apps of its session, which the UID tells from another
+// session of the same name.
+type sourceRecord struct {
+	Session string                  `json:"session"`
+	Apps    map[string]pushedSource `json:"apps"`
 }
 
 // baseOverlay is the last whole overlay that this run pushed for an app, which later saves can lie over.
@@ -479,6 +502,24 @@ func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 
 func (d *devLoop) recordSession() {
 	_ = writePrivateFile(d.manager.sessionRecordPath(d.manifest, d.apps), true, []byte(d.session.Name))
+	d.recordSources()
+}
+
+// recordSources writes beside the session's name, which is all that an older holon expects of that file.
+func (d *devLoop) recordSources() {
+	data, _ := json.Marshal(sourceRecord{d.session.UID, d.pushed})
+	_ = writePrivateFile(d.manager.sessionRecordPath(d.manifest, d.apps)+sourceRecordSuffix, true, data)
+}
+
+// recordedSources returns what recordSources left beside record about the session with uid. Without it every app's source
+// is pushed.
+func recordedSources(record, uid string) map[string]pushedSource {
+	var left sourceRecord
+	data, err := clientutil.ReadRegularFile(record+sourceRecordSuffix, "", 0)
+	if err != nil || json.Unmarshal(data, &left) != nil || left.Session != uid || left.Apps == nil {
+		return map[string]pushedSource{}
+	}
+	return left.Apps
 }
 
 func (d *devLoop) checkOrigin(manifest manifestSpec) error {
@@ -770,6 +811,14 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 		status = "updating page"
 	}
 	reload.Hook = steps.Hook != nil && !page && d.hooked[app.Name] != fp
+	if pushed := d.pushed[app.Name]; pushed.held() == next {
+		reload.Source, reload.Base = pushed.Source, pushed.Base
+		if d.attached && d.uploads[app.Name] == nil {
+			// The next save finds an upload open, as it does after a push.
+			d.uploads[app.Name] = d.newUpload(app.Name)
+			d.uploads[app.Name].openNext(ctx, app.Name)
+		}
+	}
 	d.output.status(app.Name, status, ansi.ProgramStateWorking)
 	result, err := d.send(ctx, app.Name, files, &reload)
 	if err != nil {
@@ -779,6 +828,12 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	}
 	next.mount = reload.Mount
 	d.sent[app.Name] = next
+	reload.Hook = false
+	if pushed := (pushedSource{reload, next.files, next.pageFiles}); d.attached && pushed != d.pushed[app.Name] {
+		// It is written now, and not when the run ends, so that a run that is killed leaves it too.
+		d.pushed[app.Name] = pushed
+		d.recordSources()
+	}
 	if steps.Hook == nil {
 		delete(d.hooked, app.Name)
 	} else {
@@ -788,21 +843,23 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	return nil
 }
 
-// send pushes files and has the app's pod do what reload asks with them.
+// send has the app's pod do what reload asks with files, which it pushes unless reload names overlays of them already.
 func (d *devLoop) send(ctx context.Context, app string, files map[string]sourceFile, reload *runtimecontract.Reload) (result protocol.ReloadAppResult, err error) {
-	for {
-		if err = d.pushSource(ctx, app, files, reload); err != nil {
-			return result, err
+	for named := reload.Source != ""; ; named = false {
+		if !named {
+			if err = d.pushSource(ctx, app, files, reload); err != nil {
+				return result, err
+			}
 		}
 		err = d.manager.postSource(ctx, d.session.Name, app, "source", reload, &result)
 		// The pod may have recorded a save that it could not confirm. It then runs that save, and answers at once.
 		if failure, ok := errors.AsType[*httpError](err); ok && failure.StatusCode == http.StatusServiceUnavailable {
 			err = d.manager.postSource(ctx, d.session.Name, app, "source", reload, &result)
 		}
-		if reload.Base == "" || HTTPStatus(err) != http.StatusNotFound {
+		if !named && reload.Base == "" || HTTPStatus(err) != http.StatusNotFound {
 			return result, err
 		}
-		// The registry may no longer hold the base that this run pushed. Without one, the next push is the full overlay.
+		// The registry may no longer hold what was pushed before. Without a base, the next push is the full overlay.
 		delete(d.bases, app)
 	}
 }
@@ -837,6 +894,10 @@ func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]s
 	return nil
 }
 
+func (d *devLoop) newUpload(app string) *imageUpload {
+	return &imageUpload{buildOptions: d.buildOptions, apps: []string{app}, signedIn: map[string]*remote.Repository{}}
+}
+
 // push pushes overlay to the app's repository. An upload whose grant lasts is used for the app's next save too, which then
 // asks for no grant, does not sign in again, and finds an upload open. One that failed is not, so that the next save starts
 // afresh.
@@ -844,7 +905,7 @@ func (d *devLoop) push(ctx context.Context, app string, overlay packedOverlay) e
 	upload := d.uploads[app]
 	delete(d.uploads, app)
 	if upload == nil || !upload.lasts() {
-		upload = &imageUpload{buildOptions: d.buildOptions, apps: []string{app}, signedIn: map[string]*remote.Repository{}}
+		upload = d.newUpload(app)
 	}
 	upload.renewed = false
 	if err := upload.pushOverlay(ctx, app, overlay); err != nil {

@@ -62,6 +62,7 @@ type reloadFixture struct {
 	lastRead                   string
 	reloads                    []sentSource
 	running                    map[string]sentSource
+	restarts                   int // of apps, for reloads that asked for something else than what ran
 	requests                   []request
 	saved                      time.Time     // when save last changed files
 	link                       time.Duration // the round trip that each request takes
@@ -237,11 +238,16 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		reload := sent.Reload
 		f.reloads = append(f.reloads, sent)
 		if answer := f.reload; answer != nil {
 			f.reload = nil
 			answer(w, r)
 			return
+		}
+		sent.Hook = false
+		if running, runs := f.running[sent.App]; !runs || running.Reload != reload {
+			f.restarts++
 		}
 		f.running[sent.App] = sent
 		writeJSON(w, protocol.ReloadAppResult{Output: installed})
@@ -367,6 +373,11 @@ func failInstall(w http.ResponseWriter, _ *http.Request) {
 
 func unconfirmed(w http.ResponseWriter, _ *http.Request) {
 	w.WriteHeader(http.StatusServiceUnavailable)
+}
+
+func lost(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusNotFound)
+	_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"the app's repository holds no such base"}}`)
 }
 
 func stalled(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }
@@ -691,10 +702,6 @@ func TestDevSendsOnlyWhatChanged(t *testing.T) {
 }
 
 func TestDevFindsOutWhetherPodsTakeABase(t *testing.T) {
-	lost := func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"the app's repository holds no such base"}}`)
-	}
 	const over, again = "over/alpha/", "over/alpha/, whole/alpha/"
 	t.Run("as they do, until the registry loses the base", func(t *testing.T) {
 		withReload(t, true, []map[string]string{pagedApp}, func(t *testing.T, f *reloadFixture) {
@@ -905,6 +912,118 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 				failed := strings.Contains(f.stderr.String(), "alpha failed")
 				if failed == strings.Contains(f.stderr.String(), "alpha ready") || failed == strings.Contains(f.stdout.String(), "\nReady\n") {
 					t.Fatalf("stdout=%q stderr=%q", f.stdout.String(), f.stderr.String())
+				}
+			})
+		})
+	}
+}
+
+func TestDevGoesOnWithWhatThePodRuns(t *testing.T) {
+	unhooked := maps.Clone(pagedApp)
+	delete(unhooked, "alpha/hooks/pre-deploy.py")
+	// records reads the session's record and that of its sources.
+	records := func(t *testing.T, f *reloadFixture) map[string]string {
+		t.Helper()
+		files := map[string]string{}
+		for _, file := range must(filepath.Glob(filepath.Join(f.harness.run.Auth.ConfigDir, "*", "*.dev-session*")))(t) {
+			files[file] = string(must(os.ReadFile(file))(t))
+			if mode := must(os.Stat(file))(t).Mode(); mode != 0o600 {
+				t.Errorf("%s has the mode %v", file, mode)
+			}
+		}
+		return files
+	}
+	record := func(change func(string) string) func(*testing.T, *reloadFixture) {
+		return func(t *testing.T, f *reloadFixture) {
+			for file, text := range records(t, f) {
+				if strings.HasSuffix(file, sourceRecordSuffix) {
+					ok(t, os.WriteFile(file, []byte(change(text)), 0o600))
+				}
+			}
+		}
+	}
+	running := func(change func(map[string]sentSource)) func(*testing.T, *reloadFixture) {
+		return func(_ *testing.T, f *reloadFixture) { f.lock(func() { change(f.running) }) }
+	}
+	for _, tc := range []struct {
+		name     string
+		files    map[string]string
+		between  func(*testing.T, *reloadFixture)
+		sends    string // of each reload, whether it names again what the pod last took
+		pushes   int
+		restarts int
+	}{
+		{name: "and sends nothing", sends: "again"},
+		{name: "and sends nothing for an app whose page the pod serves", files: unhooked, sends: "again"},
+		{name: "but has the app's hook run", files: pagedApp, sends: "again with hook", restarts: 1},
+		{name: "but starts an app that no longer runs", between: running(func(pods map[string]sentSource) { clear(pods) }), sends: "again", restarts: 1},
+		{name: "but replaces what someone else sent", between: running(func(pods map[string]sentSource) {
+			other := pods["alpha"]
+			other.Source, other.files = other.Base, map[string][]byte{"tools.py": []byte("other")}
+			pods["alpha"] = other
+		}), sends: "again", restarts: 1},
+		{name: "but pushes what the registry lost", between: func(_ *testing.T, f *reloadFixture) { f.update(func() { f.reload = lost }) }, sends: "again, whole", pushes: 1, restarts: 1},
+		{name: "also after a detached run, which leaves the record alone", between: func(t *testing.T, f *reloadFixture) {
+			f.start("--detach")
+			f.await(time.Second, func() bool { return strings.Contains(f.stdout.String(), "Expires") })
+			ok(t, f.stop())
+		}, sends: "again", restarts: 1},
+		{name: "but pushes a source that changed since", between: func(t *testing.T, f *reloadFixture) {
+			testfiles.Write(t, f.root, map[string]string{"alpha/tools.py": "third"})
+		}, sends: "whole", pushes: 1, restarts: 1},
+		{name: "but pushes the source after an older holon, which left the session's name alone", between: func(t *testing.T, f *reloadFixture) {
+			for file, text := range records(t, f) {
+				if ok(t, os.Remove(file)); !strings.HasSuffix(file, sourceRecordSuffix) {
+					ok(t, os.WriteFile(file, []byte(text), 0o600))
+				}
+			}
+		}, sends: "whole", pushes: 1, restarts: 1},
+		{name: "but pushes the source if the record cannot be read", between: record(func(text string) string { return text[:len(text)/2] }), sends: "whole", pushes: 1, restarts: 1},
+		{name: "but pushes the source if the record is of another session", between: record(func(text string) string { return strings.ReplaceAll(text, sessionUID, "another") }), sends: "whole", pushes: 1, restarts: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withReload(t, true, []map[string]string{tc.files}, func(t *testing.T, f *reloadFixture) {
+				f.save(map[string]string{"alpha/tools.py": "second"}, "alpha ready")
+				killed := records(t, f)
+				ok(t, f.stop())
+				if stopped := records(t, f); len(killed) != 2 || !maps.Equal(killed, stopped) {
+					t.Fatalf("a run that is killed leaves %q, and one that is stopped %q", killed, stopped)
+				}
+				reloads := f.reloadRequests()
+				last := reloads[len(reloads)-1].Reload
+				if last.Base == "" {
+					t.Fatal("the pod runs no save that lies over a base")
+				}
+				if tc.between != nil {
+					tc.between(t, f)
+				}
+				before := len(f.reloadRequests())
+				f.lock(func() { f.restarts = 0 })
+				made := f.requested(func() { f.start(); f.watching() })
+				var sends []string
+				for _, r := range f.reloadRequests()[before:] {
+					kind, named := "whole", r.Reload
+					if named.Hook = false; named == last {
+						kind = "again"
+					} else if r.Base != "" {
+						kind = "over"
+					}
+					if r.Hook {
+						kind += " with hook"
+					}
+					sends = append(sends, kind)
+				}
+				pushes := len(slices.DeleteFunc(made, func(r request) bool { return !strings.HasPrefix(r.what, "PUT ") }))
+				f.lock(func() {
+					if got := strings.Join(sends, ", "); got != tc.sends || pushes != tc.pushes || f.restarts != tc.restarts {
+						t.Errorf("a new run sent %s in %d pushes and restarted the app %d times, want %s, %d and %d", got, pushes, f.restarts, tc.sends, tc.pushes, tc.restarts)
+					}
+					if disk := must(os.ReadFile(filepath.Join(f.root, "alpha/tools.py")))(t); !bytes.Equal(f.running["alpha"].files["tools.py"], disk) || !strings.Contains(f.stdout.String(), "\nReady\n") {
+						t.Errorf("the pod runs %q, not %q; stdout=%q", f.running["alpha"].files["tools.py"], disk, f.stdout.String())
+					}
+				})
+				if made := f.requested(func() { f.save(map[string]string{"alpha/tools.py": "fourth"}, "alpha ready") }); made[0].what != "PUT alpha upload 201" {
+					t.Errorf("the save after that began with %v, and not by sending what changed", made[0])
 				}
 			})
 		})

@@ -973,13 +973,18 @@ func (u *imageUpload) pushOverlay(ctx context.Context, app string, overlay packe
 	return nil
 }
 
-// openNext opens an upload in the app's repository for u's next overlay, which then waits for one request less. It returns
-// at once: an overlay that comes before the registry has answered opens an upload of its own, as one does for which the
-// registry opened none. The registry drops an upload that nothing was put to, the platform's after a week.
+// openNext opens an upload in the app's repository for u's next overlay, which then waits for one request less, or for
+// the sign-in too if u has yet to do that. It returns at once: an overlay that comes before the registry has answered
+// opens an upload of its own, as one does for which the registry opened none. The registry drops an upload that nothing
+// was put to, the platform's after a week.
 func (u *imageUpload) openNext(ctx context.Context, app string) {
-	repository, opened := u.signedIn[app], make(chan *url.URL, 1)
+	opened := make(chan *url.URL, 1)
 	u.opened = opened
 	go func() {
+		repository, _, err := u.destination(ctx, app, "")
+		if err != nil {
+			return
+		}
 		if location := openUpload(ctx, repository); location != nil {
 			opened <- location
 		}
@@ -1118,6 +1123,8 @@ func (u *imageUpload) destination(ctx context.Context, app, rejected string) (*r
 
 // lasts reports whether u can still upload: with a grant that is not about to expire, or without a need for one.
 func (u *imageUpload) lasts() bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
 	expiry, err := time.Parse(time.RFC3339, u.grant.ExpiresAt)
 	return u.grant.Grant == "" || err == nil && time.Until(expiry) > accessSafety
 }

@@ -123,10 +123,12 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	defer manager.Close()
 	options := config.buildOptions(manager, protocol.DevHost)
 	var session, stored protocol.SessionResponse
+	pushed := map[string]pushedSource{}
 	if devOpts.ttl == nil {
-		if name, err := clientutil.ReadRegularFile(manager.sessionRecordPath(config.manifest, config.apps), "", maxStateBytes); err == nil &&
+		record := manager.sessionRecordPath(config.manifest, config.apps)
+		if name, err := clientutil.ReadRegularFile(record, "", maxStateBytes); err == nil &&
 			manager.Call(ctx, protocol.DevHost, protocol.ToolRenewSession, protocol.SessionRequest{Session: string(name)}, &session) == nil {
-			stored = session
+			stored, pushed = session, recordedSources(record, session.UID)
 		} else {
 			session = protocol.SessionResponse{}
 		}
@@ -142,7 +144,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	dev := &devLoop{
 		buildOptions: options, originFlag: config.Auth.Origin, apps: config.apps, watch: config.watch, manifest: resolved, started: time.Now(),
 		session: session, attached: devOpts.ttl == nil, bases: map[string]baseOverlay{}, uploads: map[string]*imageUpload{}, sent: map[string]heldSource{}, hooked: map[string]string{},
-		prepared: map[string]*typegen.Prepared{}, served: map[string]bool{},
+		prepared: map[string]*typegen.Prepared{}, served: map[string]bool{}, pushed: pushed,
 	}
 	if dev.unlock, err = lockSources(resolved); err != nil {
 		return err
@@ -210,9 +212,9 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 		_, err = fmt.Fprintf(stdout, "Expires  %s\n", dev.session.ExpiresAt)
 		return err
 	}
-	err = dev.run(ctx, stdout)
+	// The next run picks up the session of this one even if this one is killed.
 	dev.recordSession()
-	return err
+	return dev.run(ctx, stdout)
 }
 
 func deleteSessionWithTimeout(ctx context.Context, manager *Client, name, uid string, timeout time.Duration) error {
