@@ -56,6 +56,8 @@ type reloadFixture struct {
 	reload                     http.HandlerFunc   // answers the next reload in the pod's place
 	outage                     map[string]bool
 	updates, creates, revision int
+	uid                        string
+	starts                     int // how often a pod had to start an app, as it did not run what it was asked for
 	served                     []protocol.App
 	changed                    chan struct{}
 	reads, contracts           int
@@ -111,7 +113,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 	t.Helper()
 	h := newRunHarness(t)
 	h.grantHost = "dev." + testHost
-	f := &reloadFixture{t: t, root: must(filepath.EvalSymlinks(t.TempDir()))(t), harness: h, ready: ready, changed: make(chan struct{})}
+	f := &reloadFixture{t: t, root: must(filepath.EvalSymlinks(t.TempDir()))(t), harness: h, ready: ready, uid: sessionUID, changed: make(chan struct{})}
 	for _, some := range files {
 		testfiles.Write(t, f.root, some)
 	}
@@ -160,7 +162,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 			condition = protocol.Condition{Type: protocol.ConditionReady, Status: "False", Reason: "Provisioning"}
 		}
 		return protocol.SessionResponse{
-			Name: "gentle-otter-482", UID: sessionUID, Apps: f.served, Revision: strconv.Itoa(f.revision),
+			Name: "gentle-otter-482", UID: f.uid, Apps: f.served, Revision: strconv.Itoa(f.revision),
 			Endpoints: []protocol.SessionEndpoint{{Name: "alpha"}}, Conditions: []protocol.Condition{condition},
 		}
 	}
@@ -243,6 +245,10 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 			answer(w, r)
 			return
 		}
+		if f.running[sent.App].Reload != sent.Reload {
+			f.starts++
+		}
+		sent.Hook = false
 		f.running[sent.App] = sent
 		writeJSON(w, protocol.ReloadAppResult{Output: installed})
 	})
@@ -690,11 +696,12 @@ func TestDevSendsOnlyWhatChanged(t *testing.T) {
 	}
 }
 
+func lost(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusNotFound)
+	_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"the app's repository holds no such base"}}`)
+}
+
 func TestDevFindsOutWhetherPodsTakeABase(t *testing.T) {
-	lost := func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"the app's repository holds no such base"}}`)
-	}
 	const over, again = "over/alpha/", "over/alpha/, whole/alpha/"
 	t.Run("as they do, until the registry loses the base", func(t *testing.T) {
 		withReload(t, true, []map[string]string{pagedApp}, func(t *testing.T, f *reloadFixture) {
@@ -905,6 +912,84 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 				failed := strings.Contains(f.stderr.String(), "alpha failed")
 				if failed == strings.Contains(f.stderr.String(), "alpha ready") || failed == strings.Contains(f.stdout.String(), "\nReady\n") {
 					t.Fatalf("stdout=%q stderr=%q", f.stdout.String(), f.stderr.String())
+				}
+			})
+		})
+	}
+}
+
+func TestDevSendsAgainOnlyWhatThePodMayNotRun(t *testing.T) {
+	const tools = "alpha/tools.py"
+	left := func(content string) func(*testing.T, *reloadFixture) {
+		return func(t *testing.T, f *reloadFixture) {
+			records := must(filepath.Glob(filepath.Join(f.harness.run.Auth.ConfigDir, "remotes", "*"+reloadsSuffix)))(t)
+			if len(records) != 1 {
+				t.Fatalf("the run left %q", records)
+			}
+			ok(t, os.WriteFile(records[0], []byte(content), 0o600))
+		}
+	}
+	page := maps.Clone(pagedApp)
+	delete(page, "alpha/hooks/pre-deploy.py")
+	for _, tc := range []struct {
+		name        string
+		files, save map[string]string // of the first run
+		between     func(*testing.T, *reloadFixture)
+		// What the second run pushes and asks of the pod, whether the pod then starts the app, and with which tools.
+		pushes int
+		asks   string
+		starts bool
+		tools  string
+	}{
+		{name: "nothing, when nothing changed", asks: "[]", tools: "first"},
+		{name: "nothing, after a save that went over a base", save: map[string]string{tools: "second"}, asks: "[]", tools: "second"},
+		{name: "nothing, for an app whose page the pod serves", files: page, asks: "[page/alpha/]", tools: "first"},
+		{name: "a source that changed since", between: func(t *testing.T, f *reloadFixture) {
+			testfiles.Write(t, f.root, map[string]string{tools: "second"})
+		}, pushes: 1, asks: "[]", starts: true, tools: "second"},
+		{name: "a page that changed since", files: page, between: func(t *testing.T, f *reloadFixture) {
+			testfiles.Write(t, f.root, map[string]string{"alpha/ui/index.html": "second"})
+		}, pushes: 1, asks: "[page/alpha/]", starts: true, tools: "first"},
+		{name: "nothing, but has a pod that something else was sent to go back", between: func(_ *testing.T, f *reloadFixture) {
+			other := f.running["alpha"]
+			other.Source, other.files = "sha256:other", map[string][]byte{"tools.py": []byte("other")}
+			f.running["alpha"] = other
+		}, asks: "[]", starts: true, tools: "first"},
+		{name: "a source that the registry no longer holds", between: func(_ *testing.T, f *reloadFixture) { f.answers(lost) }, pushes: 1, asks: "[] []", tools: "first"},
+		{name: "the source of an app that does not answer", between: func(_ *testing.T, f *reloadFixture) { clear(f.running) }, pushes: 1, asks: "[]", starts: true, tools: "first"},
+		{name: "the source of an app with a hook, which runs at each start", files: pagedApp, pushes: 1, asks: "[hook page/alpha/]", starts: true, tools: "first"},
+		{name: "a source that another session of that name was sent", between: func(_ *testing.T, f *reloadFixture) { f.uid = "another" }, pushes: 1, asks: "[]", tools: "first"},
+		{name: "a source of which the record cannot be read", between: left(`{"UID":"` + sessionUID + `","Apps":{"alpha":`), pushes: 1, asks: "[]", tools: "first"},
+		{name: "a source of which the record says nothing", between: left(`{"UID":"` + sessionUID + `"}`), pushes: 1, asks: "[]", tools: "first"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withReload(t, true, []map[string]string{tc.files}, func(t *testing.T, f *reloadFixture) {
+				if tc.save != nil {
+					f.save(tc.save, "alpha ready")
+				}
+				ok(t, f.stop())
+				if tc.between != nil {
+					f.lock(func() { tc.between(t, f) })
+				}
+				sent, starts := len(f.reloadRequests()), f.starts
+				pushes := 0
+				for _, r := range f.requested(func() { f.start(); f.watching() }) {
+					if r.what == "PUT alpha upload 201" {
+						pushes++
+					}
+				}
+				asked := asks(f.reloadRequests()[sent:], "")
+				if pushes != tc.pushes || asked != tc.asks || f.starts != starts && !tc.starts || f.starts == starts && tc.starts {
+					t.Errorf("the second run pushed %d times, asked for %s and had the app started %d times, want %d, %s and %t", pushes, asked, f.starts-starts, tc.pushes, tc.asks, tc.starts)
+				}
+				if ran := string(f.running["alpha"].files["tools.py"]); ran != tc.tools || !strings.Contains(f.stdout.String(), "\nReady\n") {
+					t.Errorf("the second run left tools.py as %q, want %q; stdout=%q", ran, tc.tools, f.stdout.String())
+				}
+				// A run that pushed nothing has no base, so its first save is a whole source.
+				sent = len(f.reloadRequests())
+				f.save(map[string]string{tools: "later"}, "alpha ready")
+				if next := f.reloadRequests()[sent]; string(next.files["tools.py"]) != "later" || (next.Base == "") != (tc.pushes == 0) {
+					t.Errorf("the next save sent tools.py as %q over %q", next.files["tools.py"], next.Base)
 				}
 			})
 		})

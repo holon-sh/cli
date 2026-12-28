@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +28,7 @@ import (
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2/registry/remote"
 
+	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/manifest"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
@@ -37,6 +39,8 @@ import (
 const (
 	devDebounce = 50 * time.Millisecond
 	watching    = "Watching for changes."
+	// reloadsSuffix names the file beside a session record that holds the session's sessionReloads.
+	reloadsSuffix = ".reloads"
 	// smallOverlay is how large an overlay over a base may be, packed, however small the base is. It takes 100 ms at
 	// 20 Mbit/s, which is not worth sending the whole source for a new base.
 	smallOverlay = 256 << 10
@@ -276,6 +280,7 @@ type devLoop struct {
 	uploads            map[string]*imageUpload
 	sent               map[string]heldSource
 	hooked             map[string]string
+	confirmed          map[string]confirmedReload
 	prepared           map[string]*typegen.Prepared
 	served             map[string]bool
 	unlock             func()
@@ -295,6 +300,32 @@ func (h heldSource) changesPage(next heldSource) bool {
 	changed := h.pageFiles != next.pageFiles
 	h.pageFiles = next.pageFiles
 	return changed && h == next
+}
+
+// confirmedReload is the last reload that an app's pod confirmed, with the digests of the source that it was of.
+type confirmedReload struct {
+	Files, PageFiles string
+	Reload           runtimecontract.Reload
+}
+
+func (c confirmedReload) held() heldSource {
+	return heldSource{page: c.Reload.Page, mount: c.Reload.Mount, files: c.Files, pageFiles: c.PageFiles}
+}
+
+// sessionReloads is what a run leaves for the next one of the same apps. Only the session with that UID has seen them.
+type sessionReloads struct {
+	UID  string
+	Apps map[string]confirmedReload
+}
+
+// readReloads returns the reloads that file holds for the session uid, or none.
+func readReloads(file, uid string) map[string]confirmedReload {
+	var left sessionReloads
+	data, err := clientutil.ReadRegularFile(file, "", 0)
+	if err != nil || json.Unmarshal(data, &left) != nil || left.UID != uid || left.Apps == nil {
+		return map[string]confirmedReload{}
+	}
+	return left.Apps
 }
 
 // baseOverlay is the last whole overlay that this run pushed for an app, which later saves can lie over.
@@ -478,7 +509,10 @@ func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 }
 
 func (d *devLoop) recordSession() {
-	_ = writePrivateFile(d.manager.sessionRecordPath(d.manifest, d.apps), true, []byte(d.session.Name))
+	file := d.manager.sessionRecordPath(d.manifest, d.apps)
+	_ = writePrivateFile(file, true, []byte(d.session.Name))
+	reloads, _ := json.Marshal(sessionReloads{d.session.UID, d.confirmed})
+	_ = writePrivateFile(file+reloadsSuffix, true, reloads)
 }
 
 func (d *devLoop) checkOrigin(manifest manifestSpec) error {
@@ -770,15 +804,22 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 		status = "updating page"
 	}
 	reload.Hook = steps.Hook != nil && !page && d.hooked[app.Name] != fp
+	// An app that answers, and that an earlier run started from this very source, needs no push: its pod does nothing if it
+	// still runs that reload, and otherwise goes back to it. A hook runs at each start, so an app with one is sent again.
+	if earlier := d.confirmed[app.Name]; d.served[app.Name] && steps.Hook == nil && earlier.held() == next {
+		reload = earlier.Reload
+	}
 	d.output.status(app.Name, status, ansi.ProgramStateWorking)
 	result, err := d.send(ctx, app.Name, files, &reload)
 	if err != nil {
 		delete(d.sent, app.Name)
 		delete(d.hooked, app.Name)
+		delete(d.confirmed, app.Name)
 		return err
 	}
 	next.mount = reload.Mount
 	d.sent[app.Name] = next
+	d.confirmed[app.Name] = confirmedReload{next.files, next.pageFiles, reload}
 	if steps.Hook == nil {
 		delete(d.hooked, app.Name)
 	} else {
@@ -788,22 +829,28 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	return nil
 }
 
-// send pushes files and has the app's pod do what reload asks with them.
+// send has the app's pod do what reload asks with files. It pushes them first, unless reload names what an earlier run
+// pushed of them.
 func (d *devLoop) send(ctx context.Context, app string, files map[string]sourceFile, reload *runtimecontract.Reload) (result protocol.ReloadAppResult, err error) {
 	for {
-		if err = d.pushSource(ctx, app, files, reload); err != nil {
-			return result, err
+		pushed := reload.Source != ""
+		if !pushed {
+			if err = d.pushSource(ctx, app, files, reload); err != nil {
+				return result, err
+			}
 		}
 		err = d.manager.postSource(ctx, d.session.Name, app, "source", reload, &result)
 		// The pod may have recorded a save that it could not confirm. It then runs that save, and answers at once.
 		if failure, ok := errors.AsType[*httpError](err); ok && failure.StatusCode == http.StatusServiceUnavailable {
 			err = d.manager.postSource(ctx, d.session.Name, app, "source", reload, &result)
 		}
-		if reload.Base == "" || HTTPStatus(err) != http.StatusNotFound {
+		if !pushed && reload.Base == "" || HTTPStatus(err) != http.StatusNotFound {
 			return result, err
 		}
-		// The registry may no longer hold the base that this run pushed. Without one, the next push is the full overlay.
+		// The registry may no longer hold what an earlier run pushed, or the base that this run did. Without a base, the
+		// next push is the full overlay.
 		delete(d.bases, app)
+		reload.Source = ""
 	}
 }
 
