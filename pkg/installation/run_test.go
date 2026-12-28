@@ -135,6 +135,12 @@ func TestRunDeployLifecycle(t *testing.T) {
 				if failedOperation != "" && toolArgs(r)["revision"] != nil {
 					session.Apps, session.Operation = released, &protocol.LifecycleOperation{ID: failedOperation}
 					session.Lifecycle = &protocol.LifecycleStatus{ID: failedOperation, Phase: protocol.PhaseFailed, Message: "prod: no such file"}
+					for _, app := range released {
+						if app.Name == "prod" {
+							app.Image = "registry.example/prod@sha256:" + strings.Repeat("0", 64)
+						}
+						session.Releases = append(session.Releases, protocol.InstalledRelease{Name: app.Name, Installed: &app})
+					}
 				}
 				writeJSON(w, session)
 			case protocol.ToolGetAppContract:
@@ -265,8 +271,12 @@ func TestRunDeployLifecycle(t *testing.T) {
 			rolloutFailure, failedOperation = sc.name, sc.operation
 			mu.Unlock()
 			output.Reset()
-			if err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, h.run); err == nil || !strings.Contains(err.Error(), sc.msg) {
+			diagnostics.Reset()
+			if err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, &diagnostics, h.run); err == nil || !strings.Contains(err.Error(), sc.msg) {
 				t.Fatalf("%s: rollout result: %v", sc.name, err)
+			}
+			if progress := diagnostics.String(); sc.name == "rolled back" && (!strings.Contains(progress, "worker ready in ") || !strings.Contains(progress, "prod not updated\n")) {
+				t.Errorf("a deploy that failed after worker went live reported %q", progress)
 			}
 			if output.Len() != 0 {
 				t.Fatalf("%s: failed rollout printed endpoints: %q", sc.name, output.String())
@@ -557,6 +567,53 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 				}
 				if apps := *deployed; !tc.declared && !tc.wantErr && (len(apps) != 1 || apps[0].Name != "checkout" || apps[0].Access.Server.OAuth != nil) {
 					t.Errorf("updated apps = %+v, want only checkout, public without an identity provider", apps)
+				}
+			})
+		})
+	}
+}
+
+func TestDeployOfAnAppThatOthersCall(t *testing.T) {
+	t.Parallel()
+	changed := strings.Replace(servedContract, `"lookup"`, `"search"`, 1)
+	for _, tc := range []struct {
+		name, live              string
+		image, together, warned bool
+	}{
+		{name: "a source app that changed", live: changed, warned: true},
+		{name: "an image that changed", live: changed, image: true, warned: true},
+		{name: "an app that offers the same", live: servedContract},
+		{name: "an image that changed together with a caller built for the old one", live: changed, image: true, together: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				h := newRunHarness(t)
+				serveBuilds(t, h)
+				var built, live typegen.Served
+				ok(t, errors.Join(json.Unmarshal([]byte(servedContract), &built), json.Unmarshal([]byte(tc.live), &live)))
+				alpha, was := must(built.Document("alpha"))(t), must(live.Document("alpha"))(t)
+				root, manifest := t.TempDir(), alphaManifest
+				if tc.image {
+					manifest = "apps:\n- name: alpha\n  image: " + publishTypeMetadata(t, h.registry, testRegistry, "alpha", alpha.Metadata) + "\n"
+				}
+				if tc.together {
+					manifest += "- name: support\n  image: " + publishTypeMetadata(t, h.registry, testRegistry, "support", &typegen.Metadata{Identity: alpha.Identity, Requires: map[string]string{"alpha": was.Digest}}, was) + "\n"
+				}
+				testfiles.Write(t, root, pythonApp("alpha", "alpha", ""))
+				testfiles.Write(t, root, map[string]string{manifestFileName: manifest})
+				h.control.onMatch(map[string]string{"session": protocol.ProductionName, "app": "alpha"}, func(w http.ResponseWriter, _ *http.Request) {
+					writeJSON(w, json.RawMessage(tc.live))
+				}, protocol.ToolGetAppContract)
+				serveProduction(t, h, protocol.App{Name: "alpha"}, protocol.App{Name: "support", BuildRuntime: protocol.BuildRuntime{Requires: []string{"alpha"}}})
+				h.start(t)
+				var stderr bytes.Buffer
+				err := executeCommand(t.Context(), []string{"deploy", "--file", filepath.Join(root, manifestFileName)}, nil, &stderr, h.run)
+				if refused := err != nil && strings.Contains(err.Error(), "alpha has changed the typed contract expected by support"); refused != tc.together || err != nil && !refused {
+					t.Fatalf("deploy = %v, want it refused = %t", err, tc.together)
+				}
+				if warned := strings.Contains(stderr.String(), "alpha: tool search removed; deploy its callers too: support\n"); warned != tc.warned {
+					t.Errorf("warned = %t, want %t; stderr = %q", warned, tc.warned, stderr.String())
 				}
 			})
 		})

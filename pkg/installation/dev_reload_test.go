@@ -1020,6 +1020,9 @@ func TestDevSendsClientsAndPagesOnFirstStart(t *testing.T) {
 				if len(sends) == 0 || sends[0].clients != tc.want.clients || sends[len(sends)-1] != tc.want || (err == nil) != tc.want.clients || strings.Count(f.stderr.String(), tc.app+" ready") != 1 {
 					t.Fatalf("%s sends = %+v, want %+v, local %s/index.mjs: %v; stderr=%q", tc.app, sends, tc.want, tc.slot, err, f.stderr.String())
 				}
+				if calls := strings.Contains(f.stdout.String(), "Called in production  linear\n"); calls != strings.Contains(tc.files["gamma/server.json"], "linear") {
+					t.Errorf("calls to an app outside the project are named = %t; stdout=%q", calls, f.stdout.String())
+				}
 				if tc.detach {
 					ok(t, f.stop())
 					f.start("--detach")
