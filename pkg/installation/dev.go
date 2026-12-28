@@ -818,7 +818,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	delete(d.sent, app.Name)
 	result, err := d.send(ctx, app.Name, files, &reload)
 	if err != nil {
-		if targets, _ := typegen.DeclaredTargets(root); reload.Page && reload.Mount == "" && last.started != fp && slices.Contains(targets, typegen.TargetUI) {
+		if targets, _ := typegen.DeclaredTargets(root); own == d.contracts[app.Name].served && reload.Page && reload.Mount == "" && last.started != fp && slices.Contains(targets, typegen.TargetUI) {
 			_, alone := d.reloadApp(ctx, app, nil)
 			err = cmp.Or(alone, err)
 		}

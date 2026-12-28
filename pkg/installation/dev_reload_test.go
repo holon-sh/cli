@@ -982,14 +982,16 @@ func TestDevSessionLifecycle(t *testing.T) {
 
 // TestDevStartsAnAppOnceInANewSession is of sessions after one in which the app ran.
 func TestDevStartsAnAppOnceInANewSession(t *testing.T) {
+	const paged = "export default {};\n"
 	for _, tc := range []struct {
 		name, tools, config, asks string
-		reload                    http.HandlerFunc
+		fails                     int
 	}{
 		{name: "that serves the same", tools: "first", asks: "[hook page/alpha/]"},
 		{name: "unless it serves something else", tools: "second", asks: "[hook page/alpha/] [page/alpha/]"},
-		{name: "or does not start with what it served before", tools: "second", reload: failInstall, asks: "[hook page/alpha/] [hook] [page/alpha/]"},
-		{name: "or its page is not built with that", tools: "second", config: "export default {};\n", reload: failInstall, asks: "[hook page] [hook] [page]"},
+		{name: "or does not start with what it served before", tools: "second", fails: 1, asks: "[hook page/alpha/] [hook] [page/alpha/]"},
+		{name: "or its page is not built with that", tools: "second", config: paged, fails: 1, asks: "[hook page] [hook] [page]"},
+		{name: "or does not start at all", tools: "second", config: paged, fails: 2, asks: "[hook page] [hook]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			config := map[string]string{"alpha/vite.config.ts": cmp.Or(tc.config, pagedApp["alpha/vite.config.ts"])}
@@ -999,12 +1001,12 @@ func TestDevStartsAnAppOnceInANewSession(t *testing.T) {
 					ok(t, os.Remove(record))
 				}
 				testfiles.Write(t, f.root, map[string]string{"alpha/tools.py": tc.tools})
-				f.update(func() { f.reload = tc.reload })
-				before := len(f.reloadRequests())
+				f.update(func() { f.answers(slices.Repeat([]http.HandlerFunc{failInstall}, tc.fails)...) })
+				before, runs := len(f.reloadRequests()), tc.fails < 2
 				f.start()
 				f.watching()
 				reloads := f.reloadRequests()[before:]
-				if got := asks(reloads, ""); got != tc.asks || !hasClient(reloads[len(reloads)-1].files, "generated/holon-ui", "lookup_"+tc.tools) || !strings.Contains(f.stdout.String(), "\nReady\n") {
+				if got := asks(reloads, ""); got != tc.asks || hasClient(reloads[len(reloads)-1].files, "generated/holon-ui", "lookup_"+tc.tools) != runs || strings.Contains(f.stdout.String(), "\nReady\n") != runs {
 					t.Fatalf("a new session asked for %s, want %s; stdout=%q stderr=%q", got, tc.asks, f.stdout.String(), f.stderr.String())
 				}
 			})
