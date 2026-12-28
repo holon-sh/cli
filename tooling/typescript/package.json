@@ -18,10 +18,10 @@
     "@types/node": "22.20.8",
     "esbuild-wasm": "0.28.2",
     "fflate": "0.8.4",
-    "holon-sh": "0.0.1-dev.184",
-    "holon-ui": "0.0.1-dev.70",
+    "holon-sh": "0.0.1-dev.190",
+    "holon-ui": "0.0.1-dev.78",
     "typescript": "7.1.2",
-    "typescript-5": "npm:typescript@~5.9.3",
+    "typescript-6": "npm:typescript@~6.0.3",
     "zod": "4.6.7"
   }
 }

@@ -36,7 +36,7 @@ if [ "$1" = "install" ]; then
   mkdir -p node_modules/vite
   for entry in "` + nodeModules + `"/*; do
     name="$(basename "$entry")"
-    if [ "$name" = "typescript-5" ]; then
+    if [ "$name" = "typescript-6" ]; then
       continue
     fi
     ln -s "$entry" "node_modules/$name"
