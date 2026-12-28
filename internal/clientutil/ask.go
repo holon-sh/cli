@@ -18,17 +18,7 @@ import (
 // when ctx ends, since the question of a server on an older protocol comes with a context of its own.
 func Ask(ctx context.Context, in io.Reader, out io.Writer) func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
 	var asking sync.Mutex
-	// Reading does not end with a context, so one reader serves every question, and a question that ended early leaves
-	// its line to the next.
-	lines := make(chan string)
-	read := sync.OnceFunc(func() {
-		go func() {
-			defer close(lines)
-			for scanner := bufio.NewScanner(in); scanner.Scan(); {
-				lines <- scanner.Text()
-			}
-		}()
-	})
+	lines, answers, reading := bufio.NewReader(in), make(chan string, 1), false
 	return func(asked context.Context, request *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
 		asking.Lock()
 		defer asking.Unlock()
@@ -54,13 +44,22 @@ func Ask(ctx context.Context, in io.Reader, out io.Writer) func(context.Context,
 		if _, err := io.WriteString(out, prompt); err != nil {
 			return nil, err
 		}
-		read()
+		// Reading does not end with a context, so a question takes over the read that a canceled one left. No other read
+		// starts before a question, since what a person types after an answer is for the shell.
+		if !reading {
+			reading = true
+			go func() {
+				line, _ := lines.ReadString('\n')
+				answers <- strings.TrimRight(line, "\r\n")
+			}()
+		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-asked.Done():
 			return nil, asked.Err()
-		case answer := <-lines:
+		case answer := <-answers:
+			reading = false
 			if len(fields) == 1 && answer != "" {
 				return &mcp.ElicitResult{Action: "accept", Content: map[string]any{field: answer}}, nil
 			}

@@ -41,7 +41,7 @@ func newList(signIn typegen.SignIn) *cobra.Command {
   holon list huggingface --json`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			session, err := connect(cmd, args[0], signIn)
+			session, err := connect(cmd, args[0], typegen.Options{SignIn: signIn})
 			if err != nil {
 				return err
 			}
@@ -81,7 +81,7 @@ func newCall(signIn typegen.SignIn) *cobra.Command {
   holon call huggingface hub_repo_details repo_ids='["openai/gpt-oss-120b"]' --json`,
 		Args: cobra.MinimumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			session, err := connect(cmd, args[0], signIn)
+			session, err := connect(cmd, args[0], typegen.Options{SignIn: signIn, Elicit: clientutil.Ask(cmd.Context(), cmd.InOrStdin(), cmd.ErrOrStderr())})
 			if err != nil {
 				return err
 			}
@@ -126,7 +126,7 @@ func newCall(signIn typegen.SignIn) *cobra.Command {
 	return cmd
 }
 
-func connect(cmd *cobra.Command, arg string, signIn typegen.SignIn) (*mcp.ClientSession, error) {
+func connect(cmd *cobra.Command, arg string, options typegen.Options) (*mcp.ClientSession, error) {
 	source, err := typegen.ParseSource(arg)
 	if _, path := source.Server.(typegen.Path); err == nil && path {
 		d, err := typegen.Descriptor(".")
@@ -145,7 +145,8 @@ func connect(cmd *cobra.Command, arg string, signIn typegen.SignIn) (*mcp.Client
 	if err != nil {
 		return nil, err
 	}
-	return typegen.Connect(cmd.Context(), source, typegen.Options{Stderr: cmd.ErrOrStderr(), SignIn: signIn, Elicit: clientutil.Ask(cmd.Context(), cmd.InOrStdin(), cmd.ErrOrStderr())})
+	options.Stderr = cmd.ErrOrStderr()
+	return typegen.Connect(cmd.Context(), source, options)
 }
 
 type catalog struct {
