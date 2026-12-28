@@ -20,13 +20,9 @@ func TestWriteBesideAProject(t *testing.T) {
 		"package.json":   "{\n  \"name\": \"billing\",\n  \"scripts\": {\n    \"build\": \"\"\n  },\n  \"devDependencies\": {\n    \"vite\": \"^7.0.0\"\n  }\n}\n",
 	})
 	project := Project{Dir: dir, Language: "py", Name: "com.example/billing"}
-	if err := project.Check(); err != nil {
-		t.Fatal(err)
-	}
+	testfiles.OK(t, project.Check())
 	created, changed, notes, err := project.Write()
-	if err != nil {
-		t.Fatal(err)
-	}
+	testfiles.OK(t, err)
 	if !slices.Contains(created, "server.py") || slices.Contains(created, ".python-version") || !slices.Equal(changed, []string{".gitignore", "package.json"}) {
 		t.Errorf("created %v, changed %v", created, changed)
 	}
@@ -61,21 +57,15 @@ func TestCheckRefusesWhatHolonWouldNotRun(t *testing.T) {
 
 func TestScaffoldedTsconfigChecksTsImportsAndSrc(t *testing.T) {
 	nodeModules, err := filepath.Abs("../../tooling/typescript/node_modules")
-	if err != nil {
-		t.Fatal(err)
-	}
+	testfiles.OK(t, err)
 	dir := filepath.Join(t.TempDir(), "orders")
 	if _, _, _, err := (Project{Dir: dir, Language: "ts", Name: "com.example/orders"}).Write(); err != nil {
 		t.Fatal(err)
 	}
 	for _, remove := range []string{"server.ts", "vite.config.ts", "ui"} {
-		if err := os.RemoveAll(filepath.Join(dir, remove)); err != nil {
-			t.Fatal(err)
-		}
+		testfiles.OK(t, os.RemoveAll(filepath.Join(dir, remove)))
 	}
-	if err := os.Symlink(nodeModules, filepath.Join(dir, "node_modules")); err != nil {
-		t.Fatal(err)
-	}
+	testfiles.OK(t, os.Symlink(nodeModules, filepath.Join(dir, "node_modules")))
 	testfiles.Write(t, dir, map[string]string{
 		"src/helper.ts": "export const answer: number = 42;\n",
 		"main.ts":       "import { answer } from \"./src/helper.ts\";\nexport const n: number = answer;\n",
@@ -99,9 +89,7 @@ func TestWriteScaffoldsAnAppInEachLanguage(t *testing.T) {
 		t.Run(lang, func(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "orders")
 			created, _, _, err := (Project{Dir: dir, Language: lang, Name: "io.github.acme/orders"}).Write()
-			if err != nil {
-				t.Fatal(err)
-			}
+			testfiles.OK(t, err)
 			if server := testfiles.Read(t, dir, "server."+lang); slices.Contains(created, "server.json") || !strings.Contains(server, `"io.github.acme/orders"`) || !strings.Contains(server, `"The orders app"`) {
 				t.Fatalf("created %v with server:\n%s", created, server)
 			}
@@ -121,9 +109,7 @@ func TestDetectIgnoresProjectManifestOnlyDirectory(t *testing.T) {
 			dir := t.TempDir()
 			testfiles.Write(t, dir, map[string]string{name: "origin: acme.holon.tools\n"})
 			langs, existing, err := Detect(dir)
-			if err != nil {
-				t.Fatal(err)
-			}
+			testfiles.OK(t, err)
 			if existing || !slices.Equal(langs, Languages) {
 				t.Fatalf("Detect(%s-only) = (%v, %t), want (%v, false)", name, langs, existing, Languages)
 			}
@@ -132,9 +118,7 @@ func TestDetectIgnoresProjectManifestOnlyDirectory(t *testing.T) {
 			}
 			testfiles.Write(t, dir, map[string]string{"notes.txt": "keep\n"})
 			langs, existing, err = Detect(dir)
-			if err != nil {
-				t.Fatal(err)
-			}
+			testfiles.OK(t, err)
 			if !existing || len(langs) != 0 {
 				t.Fatalf("Detect(%s + notes.txt) = (%v, %t), want ([], true)", name, langs, existing)
 			}

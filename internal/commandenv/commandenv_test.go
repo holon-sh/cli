@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/holon-sh/cli/internal/testfiles"
 )
 
 type writerFunc func([]byte) (int, error)
@@ -30,9 +32,7 @@ func TestRunStreamingLeavesWhatTheCommandLeavesRunning(t *testing.T) {
 			t.Parallel()
 			// The sleep holds both writers, so held ends only once the sleep is gone.
 			held, stderr, err := os.Pipe()
-			if err != nil {
-				t.Fatal(err)
-			}
+			testfiles.OK(t, err)
 			defer held.Close()
 			var stdout bytes.Buffer
 			start := time.Now()
@@ -50,9 +50,7 @@ func TestRunStreamingLeavesWhatTheCommandLeavesRunning(t *testing.T) {
 				t.Fatalf("the sleep is gone: %v", err)
 			}
 			sleep, err := strconv.Atoi(strings.TrimSpace(stdout.String()))
-			if err != nil {
-				t.Fatal(err)
-			}
+			testfiles.OK(t, err)
 			if err := syscall.Kill(sleep, syscall.SIGKILL); err != nil {
 				t.Error(err)
 			}
@@ -76,9 +74,7 @@ func TestRunStreamingEndsTheGroupOnACancel(t *testing.T) {
 	defer cancel()
 	// Both sleeps hold stderr, so held ends only once they are gone.
 	held, stderr, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
+	testfiles.OK(t, err)
 	defer held.Close()
 	started := writerFunc(func(p []byte) (int, error) { cancel(); return len(p), nil })
 	// The shell starts nothing after it prints: on macOS, a process that is being started as the group is ended can escape.
