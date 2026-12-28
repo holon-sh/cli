@@ -353,7 +353,7 @@ func acceptsEmptyObject(raw json.RawMessage) bool {
 	eachSchema(doc, func(schema map[string]any) {
 		for _, keyword := range []string{"$ref", "$recursiveRef", "$dynamicRef"} {
 			if ref, ok := schema[keyword].(string); ok && !strings.HasPrefix(ref, "#") {
-				clear(schema)
+				delete(schema, keyword)
 				schema["not"] = map[string]any{}
 			}
 		}
