@@ -292,7 +292,8 @@ type heldSource struct {
 // baseOverlay is the last whole overlay that was sent for an app, which later saves can lie over, also those of later runs.
 type baseOverlay struct {
 	ocispec.Descriptor
-	Files map[string]string // the sourceEntry at each path
+	Files  map[string]string // the sourceEntry at each path
+	Served *typegen.Served   `json:",omitempty"` // what the app last answered
 }
 
 type sessionRead struct {
@@ -468,6 +469,10 @@ func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 func (d *devLoop) recordSession() {
 	record := d.manager.sessionRecordPath(d.manifest, d.apps)
 	_ = writePrivateFile(record, true, []byte(d.session.Name))
+	for name, base := range d.bases {
+		base.Served = cmp.Or(d.contracts[name].served, base.Served)
+		d.bases[name] = base
+	}
 	bases, _ := json.Marshal(d.bases)
 	_ = writePrivateFile(record+basesSuffix, true, bases)
 }
@@ -669,7 +674,14 @@ func (d *devLoop) build(ctx context.Context, app manifestApp) (restarted bool, e
 	if !slices.ContainsFunc(d.session.Apps, func(c protocol.App) bool { return c.Name == app.Name }) {
 		return false, errors.New("application removed from the session")
 	}
-	if restarted, err = d.reloadApp(ctx, app, d.contracts[app.Name].served); restarted {
+	own := cmp.Or(d.contracts[app.Name].served, d.bases[app.Name].Served)
+	restarted, err = d.reloadApp(ctx, app, own)
+	if err != nil && own != d.contracts[app.Name].served {
+		// The app does not start with what it answered in an earlier session, so it goes without.
+		again, alone := d.reloadApp(ctx, app, nil)
+		restarted, err = restarted || again, alone
+	}
+	if restarted {
 		d.readOutside(ctx, app)
 	}
 	if _, runs := d.sent[app.Name]; restarted && runs && !app.resolved.Binding {
@@ -806,7 +818,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	delete(d.sent, app.Name)
 	result, err := d.send(ctx, app.Name, files, &reload)
 	if err != nil {
-		if targets, _ := typegen.DeclaredTargets(root); reload.Page && reload.Mount == "" && last.started != fp && slices.Contains(targets, typegen.TargetUI) {
+		if targets, _ := typegen.DeclaredTargets(root); own == d.contracts[app.Name].served && reload.Page && reload.Mount == "" && last.started != fp && slices.Contains(targets, typegen.TargetUI) {
 			_, alone := d.reloadApp(ctx, app, nil)
 			err = cmp.Or(alone, err)
 		}
@@ -867,7 +879,7 @@ func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]s
 		return err
 	}
 	reload.Source, reload.Base = overlay.Digest.String(), ""
-	base := baseOverlay{overlay.Descriptor, map[string]string{}}
+	base := baseOverlay{Descriptor: overlay.Descriptor, Files: map[string]string{}}
 	for name, file := range files {
 		base.Files[name] = fmt.Sprint(file.sourceEntry)
 	}
