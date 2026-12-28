@@ -58,6 +58,7 @@ type (
 	Finding     = flong.Finding
 	SignIn      func(ctx context.Context, resource string) (string, error)
 	AppContract func(ctx context.Context, app string) (*Document, error)
+	Elicit      func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
 )
 
 type Options struct {
@@ -66,6 +67,7 @@ type Options struct {
 	SignIn         SignIn
 	AppContract    AppContract
 	Identity       *Identity
+	Elicit         Elicit
 	Run            func(ctx context.Context, language, toolingDir, clientsDir string, args []string, stdout io.Writer) error
 }
 
@@ -505,7 +507,7 @@ func listServer(ctx context.Context, address string) (*Served, error) {
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
-	session, err := dial(ctx, "http://"+address+"/mcp", http.DefaultClient)
+	session, err := dial(ctx, "http://"+address+"/mcp", http.DefaultClient, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -857,6 +859,8 @@ func Connect(ctx context.Context, source Source, options Options) (*mcp.ClientSe
 			return nil, fmt.Errorf("%s publishes no streamable-http remote to connect to", server)
 		}
 		fmt.Fprintf(o.Stderr, "%s: connecting to its remote %s\n", server, location)
+	case Installed:
+		return nil, fmt.Errorf("dependency %s %w", server, ErrNoServer)
 	}
 	session := *client
 	session.Timeout = 0
@@ -865,14 +869,14 @@ func Connect(ctx context.Context, source Source, options Options) (*mcp.ClientSe
 		ctx, cancel = context.WithTimeout(ctx, client.Timeout)
 		defer cancel()
 	}
-	return dial(ctx, location, &session)
+	return dial(ctx, location, &session, o.Elicit)
 }
 
-func dial(ctx context.Context, location string, client *http.Client) (*mcp.ClientSession, error) {
+func dial(ctx context.Context, location string, client *http.Client, elicit Elicit) (*mcp.ClientSession, error) {
 	if err := mcpregistry.ValidateEndpoint(location); err != nil {
 		return nil, err
 	}
-	c := mcp.NewClient(&mcp.Implementation{Name: "holon", Version: "0.0.1"}, &mcp.ClientOptions{Capabilities: &mcp.ClientCapabilities{Extensions: clientExtensions}})
+	c := mcp.NewClient(&mcp.Implementation{Name: "holon", Version: "0.0.1"}, &mcp.ClientOptions{Capabilities: &mcp.ClientCapabilities{Extensions: clientExtensions}, ElicitationHandler: elicit})
 	if err := mcp.AddSendingCustomMethod[*listEventsParams, *listEventsResult](c, "events/list"); err != nil {
 		return nil, err
 	}
@@ -1117,16 +1121,14 @@ func AddDocument(ctx context.Context, image string, document *Document, client *
 }
 
 func liveContract(ctx context.Context, location string, identity *Identity, client *http.Client) (*Document, error) {
-	own, cancel := context.WithCancel(ctx)
-	defer cancel()
-	session, err := dial(own, location, client)
+	session, err := dial(ctx, location, client, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = session.Close() }()
 	init := session.InitializeResult()
 	contract, err := listCatalog(init.Capabilities, func(method string) ([]json.RawMessage, error) {
-		return sessionPages(own, session, method)
+		return sessionPages(ctx, session, method)
 	})
 	if err != nil {
 		return nil, err
