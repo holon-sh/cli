@@ -324,7 +324,7 @@ func TestAppCommands(t *testing.T) {
 		called.Access = &protocol.AppAccess{Server: &protocol.AccessRule{Callers: []string{"other"}}}
 		sessions := []protocol.SessionResponse{
 			{Name: "s-one", Revision: "1", Apps: []protocol.App{app("chat"), app("other")}, Endpoints: []protocol.SessionEndpoint{{Name: "chat", URL: "https://s-one.example/chat/mcp"}}},
-			{Name: "s-two", Revision: "1", Apps: []protocol.App{called, {Name: "draft", Source: true, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}}},
+			{Name: "s-two", Revision: "1", Apps: []protocol.App{called, {Name: "draft", Source: true, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}, {Name: "hf", Inherited: true, Remote: &protocol.Remote{URL: "https://huggingface.co/mcp"}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}}},
 			{Name: "s-three", Revision: "1", Apps: []protocol.App{app("other"), {Name: "hf", Remote: &protocol.Remote{URL: "https://huggingface.co/mcp"}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}, {Name: "storage", Remote: &protocol.Remote{URL: "https://{ACCOUNT}.blob.example/path?x=1"}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}}},
 			{Name: "s-empty", Revision: "1", Apps: []protocol.App{}},
 		}

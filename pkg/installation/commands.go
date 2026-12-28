@@ -216,7 +216,7 @@ func newLogsCommand(config *commandConfig) *cobra.Command {
 				}
 				var names []string
 				for _, s := range sessions {
-					if input.App == "" || slices.ContainsFunc(s.Apps, func(c protocol.App) bool { return c.Name == input.App }) {
+					if input.App == "" || slices.ContainsFunc(s.Apps, func(a protocol.App) bool { return !a.Inherited && a.Name == input.App }) {
 						names = append(names, s.Name)
 					}
 				}
@@ -227,7 +227,7 @@ func newLogsCommand(config *commandConfig) *cobra.Command {
 					if input.App == "" {
 						return errors.New("no development session is running; use --env prod for production")
 					}
-					return fmt.Errorf("app %s is not in any development session; use --env prod for production", input.App)
+					return fmt.Errorf("no development session runs app %s; use --env prod for production", input.App)
 				default:
 					return fmt.Errorf("choose a development session with --session: %s", strings.Join(names, ", "))
 				}
