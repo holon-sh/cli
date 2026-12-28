@@ -114,7 +114,7 @@ func validateSlot(dir, target string) (map[string][]byte, error) {
 		}
 	}
 	p := dir
-	for _, name := range strings.Split(slots[target].directory, "/") {
+	for name := range strings.SplitSeq(slots[target].directory, "/") {
 		p = filepath.Join(p, name)
 		info, err := os.Lstat(p)
 		if errors.Is(err, os.ErrNotExist) {

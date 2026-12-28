@@ -147,7 +147,7 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 		if slices.ContainsFunc(slices.Concat(p.Apps, p.sources), func(app manifestApp) bool { return app.Name == source.Alias }) {
 			return nil, fmt.Errorf("app %s is declared twice", source.Alias)
 		}
-		app := manifestApp{App: manifest.App{Name: source.Alias}}
+		app := manifestApp{Name: source.Alias}
 		switch server := source.Server.(type) {
 		case typegen.Path:
 			app.Path = server.Dir
@@ -214,9 +214,7 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 		if idx := slices.IndexFunc(deployed, func(a protocol.App) bool { return !a.Inherited && a.Name == name }); idx >= 0 {
 			stored = deployed[idx]
 		}
-		app.resolved = resolvedApp{App: protocol.App{
-			Name: app.Name, Mount: app.Mount, Image: app.Image, Access: stored.Access, Registries: stored.Registries,
-		}}
+		app.resolved = resolvedApp{Name: app.Name, Mount: app.Mount, Image: app.Image, Access: stored.Access, Registries: stored.Registries}
 		if app.remote != "" {
 			app.resolved.Remote = &protocol.Remote{URL: app.remote}
 		}

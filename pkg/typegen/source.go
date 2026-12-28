@@ -828,7 +828,7 @@ func (s *SourceRules) Ignored(p string, dir bool) (ignored, below bool, err erro
 		}
 	}
 	parts := strings.Split(topRel, "/")
-	for i := len(parts) - 1; i >= 0; i-- {
+	for i := range slices.Backward(parts) {
 		folder := strings.Join(parts[:i], "/")
 		patterns, ok := s.patterns[folder]
 		if !ok {
