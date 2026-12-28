@@ -1,7 +1,6 @@
 package installation
 
 import (
-	"bufio"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -96,25 +95,7 @@ func setProductionMemory(cmd *cobra.Command, config *commandConfig, manager *Cli
 	client.Transport = clientutil.RoundTripFunc(func(request *http.Request) (*http.Response, error) {
 		return base.RoundTrip(clientutil.Bearer(request, cloudOrigin, token))
 	})
-	confirm := func(_ context.Context, request *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
-		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "%s [y/N] ", request.Params.Message)
-		// Reading does not end with the context, which is what an interrupt cancels.
-		answered := make(chan string, 1)
-		go func() {
-			line, _ := bufio.NewReader(cmd.InOrStdin()).ReadString('\n')
-			answered <- strings.ToLower(strings.TrimSpace(line))
-		}()
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case answer := <-answered:
-			if answer == "y" || answer == "yes" {
-				return &mcp.ElicitResult{Action: "accept"}, nil
-			}
-			return &mcp.ElicitResult{Action: "decline"}, nil
-		}
-	}
-	session, err := mcp.NewClient(&mcp.Implementation{Name: "holon", Version: "cli"}, &mcp.ClientOptions{ElicitationHandler: confirm}).
+	session, err := mcp.NewClient(&mcp.Implementation{Name: "holon", Version: "cli"}, &mcp.ClientOptions{ElicitationHandler: clientutil.Ask(cmd.InOrStdin(), cmd.ErrOrStderr())}).
 		Connect(ctx, &mcp.StreamableClientTransport{Endpoint: cloudMCP, HTTPClient: &client, DisableStandaloneSSE: true}, nil)
 	if err != nil {
 		return err

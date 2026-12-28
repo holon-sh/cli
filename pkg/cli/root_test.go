@@ -16,6 +16,7 @@ import (
 
 	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/typegen"
+	holon "github.com/holon-sh/sdk-go"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -309,6 +310,45 @@ func TestCallSignsInForAToolTheServerDoesNotList(t *testing.T) {
 		t.Errorf("call printed %s", got)
 	}
 	runFails(t, `unknown tool "write"; `+live.URL+` lists read`, "call", live.URL, "write")
+}
+
+func TestCallAsksToConfirm(t *testing.T) {
+	type item struct {
+		ID string `json:"id"`
+	}
+	var removed []string
+	remove := func(_ context.Context, in item) error { removed = append(removed, in.ID); return nil }
+	app := holon.NewApp(holon.AppConfig{Name: "example.com/shop", Version: "1.0.0", Description: "Shop"})
+	app.Fn.Write("remove", "Stop selling an item.", holon.Void(remove)).Confirm(func(_ context.Context, in item) (holon.Question, error) {
+		return holon.Ask("Stop selling " + in.ID + "?"), nil
+	})
+	app.Fn.Write("erase", "Erase an item.", holon.Void(remove)).Confirm(func(_ context.Context, in item) (holon.Question, error) {
+		return holon.Ask("Erase " + in.ID + "?").Typed(in.ID), nil
+	})
+	live := httptest.NewServer(app.Handler(false))
+	t.Cleanup(live.Close)
+	for _, tc := range []struct {
+		tool, stdin, prompt string
+		runs                bool
+	}{
+		{"remove", "y\n", "Stop selling tea? [y/N] ", true},
+		{"remove", "n\n", "Stop selling tea? [y/N] ", false},
+		{"remove", "", "Stop selling tea? [y/N] ", false},
+		{"erase", "tea\n", "Erase tea?\nType tea to confirm: ", true},
+		{"erase", "y\n", "Erase tea?\nType tea to confirm: ", false},
+	} {
+		removed = nil
+		var out, prompt bytes.Buffer
+		command := NewCommand("test", nil, nil)
+		command.SetArgs([]string{"call", live.URL + "/mcp", tc.tool, "id=tea"})
+		command.SetIn(strings.NewReader(tc.stdin))
+		command.SetOut(&out)
+		command.SetErr(&prompt)
+		err := command.Execute()
+		if (err == nil) != tc.runs || (len(removed) == 1) != tc.runs || !strings.HasPrefix(prompt.String(), tc.prompt) {
+			t.Errorf("%s answered %q: err = %v, removed %q, prompt %q, out %q", tc.tool, tc.stdin, err, removed, prompt.String(), out.String())
+		}
+	}
 }
 
 func TestListWithUnsupportedResourceTemplates(t *testing.T) {

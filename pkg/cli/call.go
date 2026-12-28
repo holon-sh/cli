@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -65,7 +66,7 @@ func newCall(signIn typegen.SignIn) *cobra.Command {
 	var raw string
 	cmd := &cobra.Command{
 		Use: "call TARGET TOOL [KEY=VALUE...]", Short: "Call a tool on an MCP server",
-		Long: "Call a tool on an MCP server and print its result: the structured content when the tool returns some, otherwise its text. A result the tool marks as an error exits 1.\n\n" +
+		Long: "Call a tool on an MCP server and print its result: the structured content when the tool returns some, otherwise its text. A result the tool marks as an error exits 1. A tool that asks to confirm first asks in the terminal.\n\n" +
 			"Each KEY=VALUE is one argument. VALUE is read as JSON (5, true, [1,2], {\"a\":1}), or else as a string, so q=hello sends \"hello\"; quote a string that reads as JSON, as in id='\"123\"'. --args supplies a JSON object of arguments, which KEY=VALUE pairs override.\n\n" + targetHelp,
 		Example: `  # Call a remote server's tool
   holon call https://huggingface.co/mcp hub_repo_details repo_ids='["openai/gpt-oss-120b"]'
@@ -144,7 +145,7 @@ func connect(cmd *cobra.Command, arg string, signIn typegen.SignIn) (*mcp.Client
 	if err != nil {
 		return nil, err
 	}
-	return typegen.Connect(cmd.Context(), source, typegen.Options{Stderr: cmd.ErrOrStderr(), SignIn: signIn})
+	return typegen.Connect(cmd.Context(), source, typegen.Options{Stderr: cmd.ErrOrStderr(), SignIn: signIn, Elicit: clientutil.Ask(cmd.InOrStdin(), cmd.ErrOrStderr())})
 }
 
 type catalog struct {

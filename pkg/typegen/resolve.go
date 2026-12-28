@@ -66,6 +66,7 @@ type Options struct {
 	SignIn         SignIn
 	AppContract    AppContract
 	Identity       *Identity
+	Elicit         func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) // answers what a server asks during a call
 	Run            func(ctx context.Context, language, toolingDir, clientsDir string, args []string, stdout io.Writer) error
 }
 
@@ -505,7 +506,7 @@ func listServer(ctx context.Context, address string) (*Served, error) {
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
-	session, err := dial(ctx, "http://"+address+"/mcp", http.DefaultClient)
+	session, err := dial(ctx, "http://"+address+"/mcp", http.DefaultClient, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -865,14 +866,14 @@ func Connect(ctx context.Context, source Source, options Options) (*mcp.ClientSe
 		ctx, cancel = context.WithTimeout(ctx, client.Timeout)
 		defer cancel()
 	}
-	return dial(ctx, location, &session)
+	return dial(ctx, location, &session, o.Elicit)
 }
 
-func dial(ctx context.Context, location string, client *http.Client) (*mcp.ClientSession, error) {
+func dial(ctx context.Context, location string, client *http.Client, elicit func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)) (*mcp.ClientSession, error) {
 	if err := mcpregistry.ValidateEndpoint(location); err != nil {
 		return nil, err
 	}
-	c := mcp.NewClient(&mcp.Implementation{Name: "holon", Version: "0.0.1"}, &mcp.ClientOptions{Capabilities: &mcp.ClientCapabilities{Extensions: clientExtensions}})
+	c := mcp.NewClient(&mcp.Implementation{Name: "holon", Version: "0.0.1"}, &mcp.ClientOptions{Capabilities: &mcp.ClientCapabilities{Extensions: clientExtensions}, ElicitationHandler: elicit})
 	if err := mcp.AddSendingCustomMethod[*listEventsParams, *listEventsResult](c, "events/list"); err != nil {
 		return nil, err
 	}
@@ -1119,7 +1120,7 @@ func AddDocument(ctx context.Context, image string, document *Document, client *
 func liveContract(ctx context.Context, location string, identity *Identity, client *http.Client) (*Document, error) {
 	own, cancel := context.WithCancel(ctx)
 	defer cancel()
-	session, err := dial(own, location, client)
+	session, err := dial(own, location, client, nil)
 	if err != nil {
 		return nil, err
 	}
