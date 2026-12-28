@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -127,14 +128,17 @@ func newCall(signIn typegen.SignIn) *cobra.Command {
 func connect(cmd *cobra.Command, arg string, signIn typegen.SignIn) (*mcp.ClientSession, error) {
 	source, err := typegen.ParseSource(arg)
 	if _, path := source.Server.(typegen.Path); err == nil && path {
-		requires, reqErr := typegen.Requires(".")
-		if reqErr != nil {
-			return nil, reqErr
+		d, err := typegen.Descriptor(".")
+		if err != nil {
+			return nil, err
 		}
-		if requirement, ok := requires[arg]; ok {
-			source, err = typegen.RequiredSource(arg, requirement, typegen.Path{})
-		} else {
+		requires := cmp.Or(d, &mcpregistry.Descriptor{}).Requires
+		requirement, ok := requires[arg]
+		if !ok {
 			return nil, fmt.Errorf("%s is not a URL or a dependency the server.json here declares (%s); for a server's source, pass the MCP URL it runs at, such as the one holon dev prints", arg, cmp.Or(strings.Join(slices.Sorted(maps.Keys(requires)), ", "), "none"))
+		}
+		if source, err = typegen.RequiredSource(arg, requirement, typegen.Path{}); err != nil {
+			return nil, err
 		}
 	}
 	if err != nil {
