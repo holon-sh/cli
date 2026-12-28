@@ -38,6 +38,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/registry/remote"
 	"oras.land/oras-go/v2/registry/remote/auth"
 	"oras.land/oras-go/v2/registry/remote/credentials"
@@ -64,6 +65,7 @@ type Options struct {
 	Stdout, Stderr io.Writer
 	SignIn         SignIn
 	AppContract    AppContract
+	Identity       *Identity
 	Run            func(ctx context.Context, language, toolingDir, clientsDir string, args []string, stdout io.Writer) error
 }
 
@@ -828,7 +830,7 @@ func ResolveDocument(ctx context.Context, source Source, options Options) (*Docu
 	case Registry:
 		return resolveRegistry(ctx, server, o)
 	case Endpoint:
-		return liveContract(ctx, string(server), nil, endpointClient(source.Alias, server, o))
+		return liveContract(ctx, string(server), o.Identity, endpointClient(source.Alias, server, o))
 	case OpenAPI:
 		return compileOpenAPI(ctx, server)
 	case Installed:
@@ -1059,6 +1061,59 @@ func ImageDocument(ctx context.Context, image string, client *http.Client) (repo
 		document, err = FetchDocument(ctx, repository.Blobs(), ref)
 	}
 	return repository, descriptor, document, err
+}
+
+func WriteDocument(ctx context.Context, repository oras.Target, index ocispec.Index, metadata *Metadata, documents map[string]*Document) (ocispec.Descriptor, error) {
+	own, err := NewDocument(metadata)
+	if err != nil {
+		return ocispec.Descriptor{}, err
+	}
+	contents := []*Document{own}
+	for _, alias := range slices.Sorted(maps.Keys(metadata.Requires)) {
+		contents = append(contents, documents[metadata.Requires[alias]])
+	}
+	var layers []ocispec.Descriptor
+	for _, doc := range contents {
+		layer, err := oras.PushBytes(ctx, repository, ociimage.ContractMediaType, doc.Data)
+		if err != nil {
+			return ocispec.Descriptor{}, err
+		}
+		layers = append(layers, layer)
+	}
+	contract, err := oras.PackManifest(ctx, repository, oras.PackManifestVersion1_1, ociimage.ContractMediaType, oras.PackManifestOptions{
+		Layers: layers, ManifestAnnotations: map[string]string{ocispec.AnnotationCreated: "1970-01-01T00:00:00Z"},
+	})
+	if err != nil {
+		return ocispec.Descriptor{}, err
+	}
+	contract.Platform = &ocispec.Platform{OS: "unknown", Architecture: "unknown"}
+	annotations := map[string]string{}
+	maps.Copy(annotations, index.Annotations)
+	annotations[ociimage.DigestAnnotation] = own.Digest
+	return oras.PushBytes(ctx, repository, ocispec.MediaTypeImageIndex, ociimage.IndexBytes("", append(index.Manifests, contract), annotations))
+}
+
+func AddDocument(ctx context.Context, image string, document *Document, client *http.Client) (string, error) {
+	repository, err := ImageRepository(image, client)
+	if err != nil {
+		return "", err
+	}
+	descriptor, err := repository.Resolve(ctx, image)
+	var index ocispec.Index
+	if err == nil && ociimage.IsIndexType(descriptor.MediaType) {
+		err = ociimage.FetchJSON(ctx, repository, descriptor, &index)
+		index.Manifests = slices.DeleteFunc(index.Manifests, func(m ocispec.Descriptor) bool { return m.ArtifactType == ociimage.ContractMediaType })
+	} else if err == nil {
+		descriptor, err = ociimage.WithPlatform(ctx, repository, descriptor)
+		index.Manifests = []ocispec.Descriptor{descriptor}
+	}
+	if err == nil {
+		descriptor, err = WriteDocument(ctx, repository, index, &Metadata{Identity: document.Identity, Schema: document.Schema}, nil)
+	}
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", image, err)
+	}
+	return repository.Reference.String() + "@" + descriptor.Digest.String(), nil
 }
 
 func liveContract(ctx context.Context, location string, identity *Identity, client *http.Client) (*Document, error) {

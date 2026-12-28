@@ -908,15 +908,10 @@ func (b *buildSession) buildSource(ctx context.Context, src *sourceBuild, prepar
 		if err != nil {
 			return ocispec.Descriptor{}, fmt.Errorf("read the image the build made: %w", err)
 		}
-		entries, annotations := []ocispec.Descriptor{manifest}, map[string]string{}
 		if meta != nil {
-			metadata, ownDigest, err := pushTypeMetadata(ctx, repository, meta, prepared.Documents())
-			if err != nil {
-				return ocispec.Descriptor{}, err
-			}
-			entries, annotations[ociimage.DigestAnnotation] = append(entries, metadata), ownDigest
+			return typegen.WriteDocument(ctx, repository, ocispec.Index{Manifests: []ocispec.Descriptor{manifest}}, meta, prepared.Documents())
 		}
-		return oras.PushBytes(ctx, repository, ocispec.MediaTypeImageIndex, ociimage.IndexBytes("", entries, annotations))
+		return oras.PushBytes(ctx, repository, ocispec.MediaTypeImageIndex, ociimage.IndexBytes("", []ocispec.Descriptor{manifest}, nil))
 	})
 }
 
@@ -1162,32 +1157,6 @@ func importRegistryBuild(ctx context.Context, manager *Client, host protocol.Hos
 		return build, errors.New(strings.Join(build.UnsupportedReasons, "; "))
 	}
 	return build, nil
-}
-
-func pushTypeMetadata(ctx context.Context, repository *remote.Repository, metadata *typegen.Metadata, documents map[string]*typegen.Document) (ocispec.Descriptor, string, error) {
-	own, err := typegen.NewDocument(metadata)
-	if err != nil {
-		return ocispec.Descriptor{}, "", err
-	}
-	var layers []ocispec.Descriptor
-	push := func(doc *typegen.Document) error {
-		layer, err := oras.PushBytes(ctx, repository, ociimage.ContractMediaType, doc.Data)
-		layers = append(layers, layer)
-		return err
-	}
-	if err := push(own); err != nil {
-		return ocispec.Descriptor{}, "", err
-	}
-	for _, alias := range slices.Sorted(maps.Keys(metadata.Requires)) {
-		if err := push(documents[metadata.Requires[alias]]); err != nil {
-			return ocispec.Descriptor{}, "", err
-		}
-	}
-	descriptor, err := oras.PackManifest(ctx, repository, oras.PackManifestVersion1_1, ociimage.ContractMediaType, oras.PackManifestOptions{
-		Layers: layers, ManifestAnnotations: map[string]string{ocispec.AnnotationCreated: "1970-01-01T00:00:00Z"},
-	})
-	descriptor.Platform = &ocispec.Platform{OS: "unknown", Architecture: "unknown"}
-	return descriptor, own.Digest, err
 }
 
 func imageExpectations(ctx context.Context, image string, binding bool, options buildOptions) (string, map[string]*typegen.Metadata, error) {
