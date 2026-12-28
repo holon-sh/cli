@@ -3,7 +3,6 @@ package installation
 import (
 	"archive/tar"
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -52,7 +51,7 @@ type reloadFixture struct {
 	stop                       func() error
 	mu                         sync.Mutex
 	ready, ambiguous, failSave bool
-	opens, puts                []http.HandlerFunc // answer the next requests to open and to fill an upload in the registry's place
+	puts                       []http.HandlerFunc // answer the next uploads in the registry's place
 	reload                     http.HandlerFunc   // answers the next reload in the pod's place
 	outage                     map[string]bool
 	updates, creates, revision int
@@ -65,6 +64,7 @@ type reloadFixture struct {
 	requests                   []request
 	saved                      time.Time     // when save last changed files
 	link                       time.Duration // the round trip that each request takes
+	carries                    int64         // how large an overlay a reload may bring
 }
 
 // request is one that holon dev made of the installation or its registry, so long after a save.
@@ -111,16 +111,15 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 	t.Helper()
 	h := newRunHarness(t)
 	h.grantHost = "dev." + testHost
-	f := &reloadFixture{t: t, root: must(filepath.EvalSymlinks(t.TempDir()))(t), harness: h, ready: ready, changed: make(chan struct{})}
+	f := &reloadFixture{t: t, root: must(filepath.EvalSymlinks(t.TempDir()))(t), harness: h, ready: ready, changed: make(chan struct{}), carries: 45 << 10}
 	for _, some := range files {
 		testfiles.Write(t, f.root, some)
 	}
 	h.registry.onRequest = func(w http.ResponseWriter, r *http.Request) bool {
 		var answer http.HandlerFunc
 		f.lock(func() {
-			answers := map[string]*[]http.HandlerFunc{http.MethodPost: &f.opens, http.MethodPut: &f.puts}[r.Method]
-			if answers != nil && len(*answers) != 0 {
-				answer, *answers = (*answers)[0], (*answers)[1:]
+			if r.Method == http.MethodPut && len(f.puts) != 0 {
+				answer, f.puts = f.puts[0], f.puts[1:]
 			}
 		})
 		if answer != nil {
@@ -161,7 +160,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 		}
 		return protocol.SessionResponse{
 			Name: "gentle-otter-482", UID: sessionUID, Apps: f.served, Revision: strconv.Itoa(f.revision),
-			Endpoints: []protocol.SessionEndpoint{{Name: "alpha"}}, Conditions: []protocol.Condition{condition},
+			Endpoints: []protocol.SessionEndpoint{{Name: "alpha"}}, Conditions: []protocol.Condition{condition}, MaxReloadOverlay: f.carries,
 		}
 	}
 	h.control.on(func(w http.ResponseWriter, r *http.Request) {
@@ -221,7 +220,11 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 	}, protocol.ToolGetLogs)
 	h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, r *http.Request) {
 		assertOrigin(t, r, "dev."+testHost)
-		sent := sentSource{Session: r.PathValue("id"), App: r.PathValue("app"), Reload: readSourceRequest[runtimecontract.Reload](t, r)}
+		request := readSourceRequest[runtimecontract.ReloadRequest](t, r)
+		sent := sentSource{Session: r.PathValue("id"), App: r.PathValue("app"), Reload: request.Reload}
+		if request.Overlay != nil {
+			h.registry.add("holon/upload/"+sent.App, "blobs", runtimecontract.OverlayMediaType, request.Overlay)
+		}
 		sent.pushed = readOverlay(t, h.registry.blob(t, sent.App, sent.Source))
 		if sent.Base == "" {
 			sent.tree = map[string]overlayEntry{}
@@ -280,13 +283,11 @@ func (f *reloadFixture) record(client *http.Client) {
 	})
 }
 
-// requested returns what holon dev asks for while it does something, when each request takes a roundTrip. Requests that
-// start together are in the order of their names.
+// requested returns what holon dev asks for while it does something, when each request takes a roundTrip.
 func (f *reloadFixture) requested(something func()) (made []request) {
 	f.lock(func() { f.requests, f.link = nil, roundTrip })
 	something()
 	f.lock(func() { made, f.link = slices.Clone(f.requests), 0 })
-	slices.SortFunc(made, func(a, b request) int { return cmp.Or(cmp.Compare(a.after, b.after), strings.Compare(a.what, b.what)) })
 	return made
 }
 
@@ -369,6 +370,8 @@ func unconfirmed(w http.ResponseWriter, _ *http.Request) {
 	w.WriteHeader(http.StatusServiceUnavailable)
 }
 
+func expired(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusUnauthorized) }
+
 func stalled(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }
 
 // answers has the next reloads answered in turn, in the pod's place.
@@ -392,6 +395,7 @@ func TestDevSaves(t *testing.T) {
 		{name: "files an editor writes while saving do nothing", saves: []map[string]string{{"alpha/.tools.py.swp": "swap", "alpha/tools.py~": "first", manifestFileName: alphaManifest + "# comment\n"}, {"alpha/tools.py": "second"}}, lines: []string{"", "alpha ready"}, reloads: 1},
 		{name: "a failed reload is reported, and the source before it is sent again", reload: []http.HandlerFunc{failInstall}, saves: []map[string]string{{"alpha/tools.py": "second"}, {"alpha/tools.py": "first"}}, lines: []string{"alpha failed", "alpha ready"}, reloads: 2},
 		{name: "a save the installation could not confirm is sent once more", reload: []http.HandlerFunc{unconfirmed}, saves: []map[string]string{{"alpha/tools.py": "second"}}, lines: []string{"alpha ready"}, reloads: 2},
+		{name: "a source whose upload grant expires is sent with a new one", puts: []http.HandlerFunc{expired}, saves: []map[string]string{{"alpha/tools.py": "second"}}, lines: []string{"alpha ready"}, reloads: 1},
 		{name: "a source whose upload stalls fails, and the next save is sent", puts: []http.HandlerFunc{stalled}, saves: []map[string]string{{"alpha/tools.py": "second"}, {"alpha/tools.py": "third"}}, lines: []string{"alpha failed", "alpha ready"}, reloads: 1},
 		{name: "a holon.yaml change keeps the session's rule, whose tool rule for a tool the app stops listing is reported", rule: &protocol.AppAccess{Server: &protocol.AccessRule{}, Tools: map[string]protocol.AccessRule{"lookup_first": {}}}, want: &protocol.AppAccess{Server: &protocol.AccessRule{}, Tools: map[string]protocol.AccessRule{"lookup_first": {}}}, saves: []map[string]string{{manifestFileName: alphaManifest + "# comment\n"}, {"alpha/tools.py": "second"}}, lines: []string{"alpha ready", "lookup_first"}, reloads: 1},
 		{name: "a holon.yaml change sends an app the session only inherits with the sign-in default, not production's rule", rule: &protocol.AppAccess{Server: &protocol.AccessRule{}}, inherited: true, want: &protocol.AppAccess{Server: &protocol.AccessRule{OAuth: &protocol.OAuthRequirement{}}}, saves: []map[string]string{{manifestFileName: alphaManifest + "  mount: /notes\n"}}, lines: []string{"alpha ready"}},
@@ -402,7 +406,9 @@ func TestDevSaves(t *testing.T) {
 				var updates int
 				f.update(func() {
 					f.answers(tc.reload...)
-					f.puts, updates = tc.puts, f.updates
+					if f.puts, updates = tc.puts, f.updates; f.puts != nil {
+						f.carries = 0
+					}
 					if tc.rule != nil {
 						f.served[0].Access, f.served[0].Inherited = tc.rule, tc.inherited
 					}
@@ -618,7 +624,6 @@ func TestDevSendsOnlyWhatChanged(t *testing.T) {
 	}{
 		{name: "a changed file", saves: []save{{write(tools, "second"), []string{tools}}, {write("script", "second"), []string{"script", tools}}}},
 		{name: "a change that is taken back", saves: []save{{write("script", "second"), []string{"script", tools}}, {write("script", "first"), []string{tools}}}},
-		{name: "nothing, once everything is as it was", saves: []save{{write("script", "second"), []string{"script", tools}}, {write("script", "first"), []string{}}}},
 		{name: "a file in a new folder", saves: []save{{write("notes/today/x.md", "first"), []string{"notes", "notes/today", "notes/today/x.md", tools}}}},
 		{name: "a removed file", saves: []save{{remove("docs/a.md"), []string{"docs/.wh.a.md", tools}}, {write("docs/a.md", "first"), []string{tools}}}},
 		{name: "a removed folder", saves: []save{{remove("docs/deep", "script"), []string{".wh.script", "docs/.wh.deep", tools}}}},
@@ -641,19 +646,19 @@ func TestDevSendsOnlyWhatChanged(t *testing.T) {
 		{name: "but not when so much differs that a new whole source is worth it", files: map[string]string{"alpha/image": noise(2 << 10)}, saves: []save{
 			{write("big", noise(300)), []string{"big", tools}}, {write("big", noise(600)), nil}, {write("script", "second"), []string{"script", tools}},
 		}},
-		{name: "and small changes however small the source is", saves: []save{{write("big", noise(200)), []string{"big", tools}}, {write("big", noise(300)), nil}}},
+		{name: "and small changes however small the source is", saves: []save{{write("big", noise(30)), []string{"big", tools}}, {write("big", noise(60)), nil}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			withReload(t, true, []map[string]string{{"alpha/docs/a.md": "first", "alpha/docs/deep/b.md": "first", "alpha/docs/deep/c/d.md": "first", "alpha/script": "first"}, tc.files}, func(t *testing.T, f *reloadFixture) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newReloadFixture(t, true, map[string]string{
+					manifestFileName: alphaManifest, "alpha/docs/a.md": "first", "alpha/docs/deep/b.md": "first", "alpha/docs/deep/c/d.md": "first", "alpha/script": "first",
+				}, pythonApp("alpha", "alpha", ""), tc.files)
 				dir := filepath.Join(f.root, "alpha")
 				ok(t, os.Symlink("docs", filepath.Join(dir, "latest")))
-				ok(t, f.stop())
 				f.start()
+				defer func() { _ = f.stop() }()
 				f.watching()
-				base := f.reloadRequests()[1]
-				if base.Base != "" {
-					t.Fatal("the run began over a base")
-				}
+				base := f.reloadRequests()[0]
 				for i, save := range tc.saves {
 					save.change(t, dir)
 					content := strconv.Itoa(i)
@@ -674,7 +679,7 @@ func TestDevSendsOnlyWhatChanged(t *testing.T) {
 							t.Errorf("save %d sent %q, want %q", i, sends, save.sends)
 						}
 					}
-					if len(reloads) != i+3 || sent.Base != want {
+					if len(reloads) != i+2 || sent.Base != want {
 						t.Errorf("after save %d there were %d reloads, the last over %q, want %q", i, len(reloads), sent.Base, want)
 					}
 					tree := map[string]string{}
@@ -690,11 +695,42 @@ func TestDevSendsOnlyWhatChanged(t *testing.T) {
 	}
 }
 
+func TestDevSendsSmallChangesWithTheReload(t *testing.T) {
+	withReload(t, true, []map[string]string{{"alpha/image": noise(60)}}, func(t *testing.T, f *reloadFixture) {
+		restart := func() { ok(t, f.stop()); f.start(); f.watching() }
+		save := func(content string) { f.save(map[string]string{"alpha/tools.py": content}, "alpha ready") }
+		for _, step := range []struct {
+			name  string
+			do    func()
+			asks  string
+			again bool // for what the pod runs already, which it answers at once
+		}{
+			{name: "a run after one without a save", do: restart, asks: "POST source 200", again: true},
+			{name: "a save", do: func() { save("second") }, asks: "POST source 200"},
+			{name: "a run after one with a save", do: restart, asks: "POST source 200", again: true},
+			{name: "a save whose base is gone", do: func() { f.answers(lost); save("third") }, asks: "POST source 404, PUT alpha upload 201, POST source 200"},
+		} {
+			before := f.reloadRequests()
+			var asks []string
+			for _, r := range f.requested(step.do) {
+				if strings.HasPrefix(r.what, "PUT ") || strings.HasPrefix(r.what, "POST source") {
+					asks = append(asks, r.what)
+				}
+			}
+			again := f.reloadRequests()[len(before)].Reload == before[len(before)-1].Reload
+			if got := strings.Join(asks, ", "); got != step.asks || again != step.again {
+				t.Errorf("%s makes the requests %s, want %s; it asks for what runs already: %t", step.name, got, step.asks, again)
+			}
+		}
+	})
+}
+
+func lost(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusNotFound)
+	_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"the app's repository holds no such base"}}`)
+}
+
 func TestDevFindsOutWhetherPodsTakeABase(t *testing.T) {
-	lost := func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"the app's repository holds no such base"}}`)
-	}
 	const over, again = "over/alpha/", "over/alpha/, whole/alpha/"
 	t.Run("as they do, until the registry loses the base", func(t *testing.T) {
 		withReload(t, true, []map[string]string{pagedApp}, func(t *testing.T, f *reloadFixture) {
@@ -742,11 +778,6 @@ func TestDevFindsOutWhetherPodsTakeABase(t *testing.T) {
 			if reloads := f.reloadRequests(); asks(reloads, "") != "[hook] [page]" || reloads[0].Base != "" || reloads[1].Base != "" {
 				t.Fatalf("holon dev --detach sent %+v", reloads)
 			}
-			f.harness.registry.mu.Lock()
-			defer f.harness.registry.mu.Unlock()
-			if open := len(f.harness.registry.open); open != 0 {
-				t.Fatalf("holon dev --detach left %d uploads open", open)
-			}
 		})
 	})
 }
@@ -754,125 +785,14 @@ func TestDevFindsOutWhetherPodsTakeABase(t *testing.T) {
 func TestDevSavesCostLittle(t *testing.T) {
 	withReload(t, true, []map[string]string{pagedApp, {"alpha/docs/image.png": noise(1024)}}, func(t *testing.T, f *reloadFixture) {
 		for _, content := range []string{"second", "third"} {
-			requests := f.requested(func() { f.save(map[string]string{"alpha/ui/index.html": content}, "alpha ready in 2.0 s") })
-			var made []string
-			for _, r := range requests {
-				// The base is from before the page's client was generated, so each save sends that too.
-				if made = append(made, fmt.Sprint(r.what, " after ", r.after)); r.size > 4<<10 {
-					t.Errorf("a save of one short file sent %d bytes with %s", r.size, r.what)
-				}
-			}
-			// It waits for the debounce and then only to send the source and to have the pod take it, not for the end of the
-			// session read that it cuts short. The upload that it opens is for the next save, as its own was open.
-			if want := []string{"PUT alpha upload 201 after 50ms", "POST alpha upload 202 after 1.05s", "POST source 200 after 1.05s"}; !slices.Equal(made, want) {
-				t.Errorf("a save made the requests %q, want %q", made, want)
+			// The base is from before the page's client was generated, so each save sends that too. It waits for the debounce
+			// and then only for the reload, not for the end of the session read that it cuts short.
+			made := f.requested(func() { f.save(map[string]string{"alpha/ui/index.html": content}, "alpha ready in 1.0 s") })
+			if len(made) != 1 || made[0].what != "POST source 200" || made[0].after != 50*time.Millisecond || made[0].size > 4<<10 {
+				t.Errorf("a save of one short file made the requests %+v", made)
 			}
 		}
 	})
-}
-
-func TestDevRepeatsWhatItHasToOfAPush(t *testing.T) {
-	const (
-		signIn = "issue_upload_grant 200, POST alpha upload 401, "
-		open   = "POST alpha upload 202, "
-		push   = "PUT alpha upload 201, POST alpha upload 202 beside POST source 200"
-	)
-	refuse := func(status int) http.HandlerFunc {
-		return func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) }
-	}
-	elsewhere := func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Location", "https://elsewhere.example/v2/holon/upload/alpha/blobs/uploads/1")
-		w.WriteHeader(http.StatusAccepted)
-	}
-	type save struct {
-		after       time.Duration
-		opens, puts []http.HandlerFunc
-		line        string
-		asks        string
-	}
-	for _, tc := range []struct {
-		name   string
-		grant  func(*protocol.UploadGrant)
-		tokens bool // the registry hands out tokens, as the platform's does
-		saves  []save
-	}{
-		{name: "all, with a new grant, for each save whose grant the registry refuses", saves: []save{
-			{
-				puts: []http.HandlerFunc{refuse(http.StatusForbidden), refuse(http.StatusForbidden)}, line: "alpha ready",
-				asks: "PUT alpha upload 403, " + open + "PUT alpha upload 403, " + signIn + open + push,
-			},
-			{
-				puts: []http.HandlerFunc{refuse(http.StatusUnauthorized), refuse(http.StatusUnauthorized)}, line: "alpha ready",
-				asks: "PUT alpha upload 401, " + open + "PUT alpha upload 401, " + signIn + open + push,
-			},
-			{line: "alpha ready", asks: push},
-		}},
-		{name: "all, with a new grant, after a save that it could not push", saves: []save{
-			{
-				puts: []http.HandlerFunc{refuse(http.StatusInternalServerError), refuse(http.StatusInternalServerError)}, line: "alpha failed",
-				asks: "PUT alpha upload 500, " + open + "PUT alpha upload 500",
-			},
-			{line: "alpha ready", asks: signIn + open + push + ", get_app_contract 200"},
-		}},
-		{
-			name:  "all, with a new grant, once its grant is about to expire",
-			grant: func(g *protocol.UploadGrant) { g.ExpiresAt = time.Now().Add(10 * time.Minute).Format(time.RFC3339) },
-			saves: []save{{after: 9 * time.Minute, line: "alpha ready", asks: push}, {after: 45 * time.Second, line: "alpha ready", asks: signIn + open + push}, {line: "alpha ready", asks: push}},
-		},
-		{
-			name:  "all, with a new grant, for every save if its grants do not say when they expire",
-			grant: func(g *protocol.UploadGrant) { g.ExpiresAt = "" },
-			saves: []save{
-				{line: "alpha ready", asks: signIn + open + "PUT alpha upload 201, POST source 200"},
-				{line: "alpha ready", asks: signIn + open + "PUT alpha upload 201, POST source 200"},
-			},
-		},
-		{name: "what sends the source, if its token expired since it opened the upload", tokens: true, saves: []save{
-			{line: "alpha ready", asks: push},
-			{after: tokenLife, line: "alpha ready", asks: "PUT alpha upload 401, GET token 200, " + push},
-			{line: "alpha ready", asks: push},
-		}},
-		{name: "the upload, if the registry no longer knows the one that is open", saves: []save{
-			{puts: []http.HandlerFunc{refuse(http.StatusNotFound)}, line: "alpha ready", asks: "PUT alpha upload 404, " + open + push},
-			{line: "alpha ready", asks: push},
-		}},
-		{name: "opening the upload, if the registry opened none, has not answered yet, or names another host", saves: []save{
-			{opens: []http.HandlerFunc{refuse(http.StatusInternalServerError)}, line: "alpha ready", asks: "PUT alpha upload 201, POST alpha upload 500 beside POST source 200"},
-			{opens: []http.HandlerFunc{nil, stalled}, line: "alpha ready", asks: open + "PUT alpha upload 201, POST source 200"},
-			{opens: []http.HandlerFunc{nil, elsewhere}, line: "alpha ready", asks: open + push},
-			{line: "alpha ready", asks: open + push},
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				f := newReloadFixture(t, true, map[string]string{manifestFileName: alphaManifest}, pythonApp("alpha", "alpha", ""), pagedApp)
-				f.harness.onGrant = tc.grant
-				if tc.tokens {
-					f.harness.registry.handOutTokens()
-				}
-				f.start()
-				defer func() { _ = f.stop() }()
-				f.watching()
-				for i, save := range tc.saves {
-					time.Sleep(save.after)
-					f.update(func() { f.opens, f.puts = save.opens, save.puts })
-					var asks string
-					var last time.Duration
-					for _, r := range f.requested(func() { f.save(map[string]string{"alpha/ui/index.html": strconv.Itoa(i)}, save.line) }) {
-						if r.after == last {
-							asks += " beside "
-						} else if asks != "" {
-							asks += ", "
-						}
-						asks, last = asks+r.what, r.after
-					}
-					if asks != save.asks {
-						t.Errorf("save %d made the requests %s, want %s", i, asks, save.asks)
-					}
-				}
-			})
-		})
-	}
 }
 
 func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
