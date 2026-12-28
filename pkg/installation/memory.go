@@ -95,7 +95,7 @@ func setProductionMemory(cmd *cobra.Command, config *commandConfig, manager *Cli
 	client.Transport = clientutil.RoundTripFunc(func(request *http.Request) (*http.Response, error) {
 		return base.RoundTrip(clientutil.Bearer(request, cloudOrigin, token))
 	})
-	session, err := mcp.NewClient(&mcp.Implementation{Name: "holon", Version: "cli"}, &mcp.ClientOptions{ElicitationHandler: clientutil.Ask(cmd.InOrStdin(), cmd.ErrOrStderr())}).
+	session, err := mcp.NewClient(&mcp.Implementation{Name: "holon", Version: "cli"}, &mcp.ClientOptions{ElicitationHandler: clientutil.Ask(ctx, cmd.InOrStdin(), cmd.ErrOrStderr())}).
 		Connect(ctx, &mcp.StreamableClientTransport{Endpoint: cloudMCP, HTTPClient: &client, DisableStandaloneSSE: true}, nil)
 	if err != nil {
 		return err

@@ -145,7 +145,7 @@ func connect(cmd *cobra.Command, arg string, signIn typegen.SignIn) (*mcp.Client
 	if err != nil {
 		return nil, err
 	}
-	return typegen.Connect(cmd.Context(), source, typegen.Options{Stderr: cmd.ErrOrStderr(), SignIn: signIn, Elicit: clientutil.Ask(cmd.InOrStdin(), cmd.ErrOrStderr())})
+	return typegen.Connect(cmd.Context(), source, typegen.Options{Stderr: cmd.ErrOrStderr(), SignIn: signIn, Elicit: clientutil.Ask(cmd.Context(), cmd.InOrStdin(), cmd.ErrOrStderr())})
 }
 
 type catalog struct {

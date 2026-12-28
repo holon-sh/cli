@@ -8,16 +8,18 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // Ask returns an elicitation handler that writes a server's question to out and reads the answer from in: y or yes, or
-// the text to type where the question has a field for one. Any other answer declines, and so does none.
-func Ask(in io.Reader, out io.Writer) func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+// the text to type where the question has a field for one. Any other answer declines, and so does none. It stops asking
+// when ctx ends, since the question of a server on an older protocol comes with a context of its own.
+func Ask(ctx context.Context, in io.Reader, out io.Writer) func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
 	var asking sync.Mutex
 	lines := bufio.NewReader(in)
-	return func(ctx context.Context, request *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+	return func(asked context.Context, request *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
 		asking.Lock()
 		defer asking.Unlock()
 		form, _ := request.Params.RequestedSchema.(map[string]any)
@@ -32,7 +34,13 @@ func Ask(in io.Reader, out io.Writer) func(context.Context, *mcp.ElicitRequest) 
 		if !supported {
 			return nil, fmt.Errorf("holon can answer only yes or one text, and was asked: %s", strings.TrimSpace(request.Params.Message+" "+request.Params.URL))
 		}
-		_, _ = fmt.Fprint(out, prompt)
+		// A question can hold text of others, which must not hide what is asked.
+		_, _ = fmt.Fprint(out, strings.Map(func(r rune) rune {
+			if r != '\n' && unicode.IsControl(r) {
+				return -1
+			}
+			return r
+		}, prompt))
 		// Reading does not end with the context, which is what an interrupt cancels.
 		answered := make(chan string, 1)
 		go func() {
@@ -42,6 +50,8 @@ func Ask(in io.Reader, out io.Writer) func(context.Context, *mcp.ElicitRequest) 
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-asked.Done():
+			return nil, asked.Err()
 		case answer := <-answered:
 			if field != "" && answer != "" {
 				return &mcp.ElicitResult{Action: "accept", Content: map[string]any{field: answer}}, nil
