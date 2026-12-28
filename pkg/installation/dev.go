@@ -78,11 +78,12 @@ type devWatcher struct {
 func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), output *progressOutput) (_ *devWatcher, err error) {
 	watcher, err := watch()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("watch build contexts: %w", err)
 	}
 	defer func() {
 		if err != nil {
 			_ = watcher.Close()
+			err = fmt.Errorf("watch build contexts: %w", err)
 		}
 	}()
 	metadata := map[string]bool{}
@@ -319,14 +320,7 @@ func (d *devLoop) markBuilding(apps []protocol.App) {
 }
 
 func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
-	openWatcher := func() (*devWatcher, error) {
-		w, err := newDevWatcher(d.manifest, d.watch, d.output)
-		if err != nil {
-			return nil, fmt.Errorf("watch build contexts: %w", err)
-		}
-		return w, nil
-	}
-	watcher, err := openWatcher()
+	watcher, err := newDevWatcher(d.manifest, d.watch, d.output)
 	if err != nil {
 		return err
 	}
@@ -394,7 +388,7 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 		case change := <-changes:
 			stopRead()
 			if d.rebuild(ctx, change) {
-				next, err := openWatcher()
+				next, err := newDevWatcher(d.manifest, d.watch, d.output)
 				if err != nil {
 					return err
 				}
@@ -757,7 +751,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	if err != nil {
 		return err
 	}
-	if err := readFiles(ctx, files); err != nil {
+	if err := digestFiles(ctx, files); err != nil {
 		return err
 	}
 	next := heldSource{page: reload.Page, mount: reload.Mount}
@@ -796,27 +790,21 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 
 // send pushes files and has the app's pod do what reload asks with them.
 func (d *devLoop) send(ctx context.Context, app string, files map[string]sourceFile, reload *runtimecontract.Reload) (result protocol.ReloadAppResult, err error) {
-	post := func() error {
-		err := d.manager.postSource(ctx, d.session.Name, app, "source", reload, &result)
+	for {
+		if err = d.pushSource(ctx, app, files, reload); err != nil {
+			return result, err
+		}
+		err = d.manager.postSource(ctx, d.session.Name, app, "source", reload, &result)
 		// The pod may have recorded a save that it could not confirm. It then runs that save, and answers at once.
 		if failure, ok := errors.AsType[*httpError](err); ok && failure.StatusCode == http.StatusServiceUnavailable {
 			err = d.manager.postSource(ctx, d.session.Name, app, "source", reload, &result)
 		}
-		return err
-	}
-	if err = d.pushSource(ctx, app, files, reload); err != nil {
-		return result, err
-	}
-	err = post()
-	// The registry may no longer hold the base that this run pushed; resend the full overlay once.
-	if reload.Base != "" && HTTPStatus(err) == http.StatusNotFound {
-		delete(d.bases, app)
-		if err = d.pushSource(ctx, app, files, reload); err != nil {
+		if reload.Base == "" || HTTPStatus(err) != http.StatusNotFound {
 			return result, err
 		}
-		err = post()
+		// The registry may no longer hold the base that this run pushed. Without one, the next push is the full overlay.
+		delete(d.bases, app)
 	}
-	return result, err
 }
 
 // pushSource pushes files to the app's repository and names them in reload. It sends what differs from the base that is
@@ -900,7 +888,7 @@ func (b baseOverlay) changes(files map[string]sourceFile) (map[string]sourceFile
 // sourceEntry is what an overlay holds at a path: a directory, a link and where it points, or a file and its bytes' digest.
 type sourceEntry struct {
 	mode fs.FileMode
-	held string // empty until readFiles
+	held string // empty for a file until digestFiles
 }
 
 // sourceFile is a file, link or directory of a source. The zero value stands for an empty file, as a whiteout is.
@@ -929,8 +917,12 @@ func listSource(roots ...string) (map[string]sourceFile, error) {
 			}
 			owner := info.Mode().Perm() & 0o700
 			mode := info.Mode().Type() | owner | owner>>3&0o050 | owner>>6&0o005
-			files[rel] = sourceFile{sourceEntry{mode: mode}, p, info}
-			return nil
+			file := sourceFile{sourceEntry{mode: mode}, p, info}
+			if mode.Type() == fs.ModeSymlink {
+				file.held, err = os.Readlink(p)
+			}
+			files[rel] = file
+			return err
 		}); err != nil {
 			return nil, err
 		}
@@ -938,30 +930,23 @@ func listSource(roots ...string) (map[string]sourceFile, error) {
 	return files, nil
 }
 
-// readFiles reads where each link of files points, and digests the rest of them.
-func readFiles(ctx context.Context, files map[string]sourceFile) error {
+func digestFiles(ctx context.Context, files map[string]sourceFile) error {
 	for name, file := range files {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		switch file.mode.Type() {
-		case fs.ModeSymlink:
-			link, err := os.Readlink(file.path)
-			if err != nil {
-				return err
-			}
-			file.held = link
-		case 0:
-			f, err := os.Open(file.path)
-			if err != nil {
-				return err
-			}
-			sum, err := digest.SHA256.FromReader(f)
-			if err := errors.Join(err, f.Close()); err != nil {
-				return err
-			}
-			file.held = sum.String()
+		if !file.mode.IsRegular() {
+			continue
 		}
+		f, err := os.Open(file.path)
+		if err != nil {
+			return err
+		}
+		sum, err := digest.SHA256.FromReader(f)
+		if err := errors.Join(err, f.Close()); err != nil {
+			return err
+		}
+		file.held = sum.String()
 		files[name] = file
 	}
 	return nil
@@ -994,20 +979,14 @@ func writeStableTar(ctx context.Context, w io.Writer, files map[string]sourceFil
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		e, link := files[rel], ""
+		e := files[rel]
 		if e.info == nil {
 			if err := tw.WriteHeader(&tar.Header{Name: rel, Typeflag: tar.TypeReg, ModTime: time.Unix(0, 0)}); err != nil {
 				return err
 			}
 			continue
 		}
-		if e.info.Mode()&os.ModeSymlink != 0 {
-			var err error
-			if link, err = os.Readlink(e.path); err != nil {
-				return err
-			}
-		}
-		hdr, err := tar.FileInfoHeader(e.info, link)
+		hdr, err := tar.FileInfoHeader(e.info, e.held)
 		if err != nil {
 			return err
 		}
