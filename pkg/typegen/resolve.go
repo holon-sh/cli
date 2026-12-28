@@ -58,6 +58,8 @@ type (
 	Finding     = flong.Finding
 	SignIn      func(ctx context.Context, resource string) (string, error)
 	AppContract func(ctx context.Context, app string) (*Document, error)
+	// Elicit answers what a server asks during a call.
+	Elicit func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
 )
 
 type Options struct {
@@ -66,7 +68,7 @@ type Options struct {
 	SignIn         SignIn
 	AppContract    AppContract
 	Identity       *Identity
-	Elicit         func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) // answers what a server asks during a call
+	Elicit         Elicit
 	Run            func(ctx context.Context, language, toolingDir, clientsDir string, args []string, stdout io.Writer) error
 }
 
@@ -869,7 +871,7 @@ func Connect(ctx context.Context, source Source, options Options) (*mcp.ClientSe
 	return dial(ctx, location, &session, o.Elicit)
 }
 
-func dial(ctx context.Context, location string, client *http.Client, elicit func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)) (*mcp.ClientSession, error) {
+func dial(ctx context.Context, location string, client *http.Client, elicit Elicit) (*mcp.ClientSession, error) {
 	if err := mcpregistry.ValidateEndpoint(location); err != nil {
 		return nil, err
 	}

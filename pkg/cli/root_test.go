@@ -55,17 +55,22 @@ func run(t *testing.T, wantErr bool, args ...string) string {
 
 func runCLI(t *testing.T, wantErr bool, args ...string) (string, error) {
 	t.Helper()
-	var output bytes.Buffer
-	command := NewCommand("test", func(context.Context, string) (string, error) { return "signed-in", nil }, nil)
-	command.SetArgs(args)
-	command.SetIn(strings.NewReader(""))
-	command.SetOut(&output)
-	command.SetErr(new(bytes.Buffer))
-	err := command.Execute()
+	output, _, err := execute("", args...)
 	if (err != nil) != wantErr {
 		t.Fatalf("%v = %v, want error=%t", args, err, wantErr)
 	}
-	return output.String(), err
+	return output, err
+}
+
+func execute(stdin string, args ...string) (stdout, stderr string, err error) {
+	var out, errs bytes.Buffer
+	command := NewCommand("test", func(context.Context, string) (string, error) { return "signed-in", nil }, nil)
+	command.SetArgs(args)
+	command.SetIn(strings.NewReader(stdin))
+	command.SetOut(&out)
+	command.SetErr(&errs)
+	err = command.Execute()
+	return out.String(), errs.String(), err
 }
 
 func tempDir(t *testing.T) string {
@@ -316,13 +321,13 @@ func TestCallAsksToConfirm(t *testing.T) {
 	type item struct {
 		ID string `json:"id"`
 	}
-	var removed []string
-	remove := func(_ context.Context, in item) error { removed = append(removed, in.ID); return nil }
+	ran := false
+	remove := holon.Void(func(context.Context, item) error { ran = true; return nil })
 	app := holon.NewApp(holon.AppConfig{Name: "example.com/shop", Version: "1.0.0", Description: "Shop"})
-	app.Fn.Write("remove", "Stop selling an item.", holon.Void(remove)).Confirm(func(_ context.Context, in item) (holon.Question, error) {
+	app.Fn.Write("remove", "Stop selling an item.", remove).Confirm(func(_ context.Context, in item) (holon.Question, error) {
 		return holon.Ask("Stop selling " + in.ID + "?"), nil
 	})
-	app.Fn.Write("erase", "Erase an item.", holon.Void(remove)).Confirm(func(_ context.Context, in item) (holon.Question, error) {
+	app.Fn.Write("erase", "Erase an item.", remove).Confirm(func(_ context.Context, in item) (holon.Question, error) {
 		return holon.Ask("Erase " + in.ID + "?").Typed(in.ID), nil
 	})
 	live := httptest.NewServer(app.Handler(false))
@@ -335,16 +340,10 @@ func TestCallAsksToConfirm(t *testing.T) {
 		{"remove", "", "Stop selling tea? [y/N] ", false},
 		{"erase", "tea\n", "Erase tea?\nType tea to confirm: ", true},
 	} {
-		removed = nil
-		var out, prompt bytes.Buffer
-		command := NewCommand("test", nil, nil)
-		command.SetArgs([]string{"call", live.URL + "/mcp", tc.tool, "id=tea"})
-		command.SetIn(strings.NewReader(tc.stdin))
-		command.SetOut(&out)
-		command.SetErr(&prompt)
-		err := command.Execute()
-		if (err == nil) != tc.runs || (len(removed) == 1) != tc.runs || !strings.HasPrefix(prompt.String(), tc.prompt) {
-			t.Errorf("%s answered %q: err = %v, removed %q, prompt %q, out %q", tc.tool, tc.stdin, err, removed, prompt.String(), out.String())
+		ran = false
+		_, prompt, err := execute(tc.stdin, "call", live.URL+"/mcp", tc.tool, "id=tea")
+		if ran != tc.runs || (err == nil) != tc.runs || !strings.HasPrefix(prompt, tc.prompt) {
+			t.Errorf("%s answered %q: ran = %t, err = %v, prompt %q", tc.tool, tc.stdin, ran, err, prompt)
 		}
 	}
 }
