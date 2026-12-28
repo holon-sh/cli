@@ -1144,6 +1144,8 @@ func TestDevBuildsWhatASaveCallsFor(t *testing.T) {
 		runs  func(*reloadFixture, sentSource) bool
 		saves []save
 		want  string
+
+		client string
 	}{
 		{
 			name: "an app after the one it calls", files: map[string]string{"alpha/server.json": serverJSON("alpha", `"requires":{"beta":{}}`)},
@@ -1157,6 +1159,13 @@ func TestDevBuildsWhatASaveCallsFor(t *testing.T) {
 				return needs("alpha", "holon/apps/linear", "lookup_outside")(f, s) && (!s.Page || hasClient(s.files, "generated/holon-ui", "lookup_second"))
 			},
 			saves: []save{{map[string]string{"alpha/tools.py": "second"}, "alpha ready"}}, want: "alpha[page] alpha[] alpha[page] alpha[] alpha[page]",
+		},
+		{
+			name:  "a server alone once when its page does not build",
+			files: map[string]string{"alpha/hooks/pre-deploy.py": "def run():\n    pass\n", "alpha/package.json": `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-ui":"0.0.1"}}`},
+			runs:  func(_ *reloadFixture, s sentSource) bool { return !s.Page },
+			saves: []save{{map[string]string{"alpha/tools.py": "second"}, "alpha failed"}, {map[string]string{"alpha/notes": "second"}, "alpha failed"}},
+			want:  "alpha[hook page] alpha[hook] alpha[page] alpha[hook page] alpha[hook]", client: "lookup_second",
 		},
 		{
 			name: "a caller of an app that no longer builds", files: map[string]string{"beta/server.json": serverJSON("beta", `"requires":{"alpha":{}}`), "alpha/package.json": pagedApp["alpha/package.json"], "alpha/vite.config.ts": pagedApp["alpha/vite.config.ts"]},
@@ -1203,6 +1212,9 @@ func TestDevBuildsWhatASaveCallsFor(t *testing.T) {
 				}
 				if got := strings.Join(sent, " "); got != tc.want {
 					t.Errorf("sent %s, want %s; stderr=%q", got, tc.want, f.stderr.String())
+				}
+				if client, _ := os.ReadFile(filepath.Join(f.root, "alpha/generated/holon-ui/index.mjs")); !strings.Contains(string(client), tc.client) {
+					t.Errorf("the project's client lacks %s: %s", tc.client, client)
 				}
 				if failed := strings.Contains(f.stderr.String(), "failed"); failed != strings.Contains(tc.saves[0].line, "failed") {
 					t.Errorf("a failure is reported = %t; stderr=%q", failed, f.stderr.String())

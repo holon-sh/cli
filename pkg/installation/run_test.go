@@ -496,10 +496,12 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 		name, contract                       string
 		status                               int
 		untyped, deployed, declared, wantErr bool
+		image                                bool
 	}{
 		{name: "an app the deployment runs is read however long its catalog", contract: strings.Replace(servedContract, `"name":"lookup"`, `"name":"lookup","description":"`+strings.Repeat("a", 1<<20)+`"`, 1), deployed: true},
 		{name: "a contract that changed on the installation stops the deployment", contract: strings.Replace(servedContract, `"lookup"`, `"search"`, 1), deployed: true, wantErr: true},
 		{name: "an app in neither place stops the deployment of a caller that types no calls to it", status: http.StatusNotFound, untyped: true, wantErr: true},
+		{name: "or of an image without a descriptor that was built against it", status: http.StatusNotFound, image: true, wantErr: true},
 		{name: "an app the deployment runs is not read when the caller types no calls to it", status: http.StatusNotFound, untyped: true, deployed: true},
 		{name: "a contract the deployer cannot read does not stop the deployment", status: http.StatusForbidden, deployed: true},
 		{name: "a remote the deployment names never stops the deployment of a caller built against it", declared: true},
@@ -518,7 +520,8 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 				if tc.deployed {
 					production = []protocol.App{{Name: "pokeapi", Remote: &protocol.Remote{URL: "https://pokeapi.example/mcp"}}}
 				}
-				doc["packages"].([]any)[0].(map[string]any)["identifier"] = publishTypeMetadata(t, h.registry, testRegistry, "checkout", meta, docs...)
+				image := publishTypeMetadata(t, h.registry, testRegistry, "checkout", meta, docs...)
+				doc["packages"].([]any)[0].(map[string]any)["identifier"] = image
 				doc["_meta"] = map[string]any{mcpregistry.PublisherMetadata: map[string]any{"sh.holon": map[string]any{"requires": map[string]any{"pokeapi": map[string]any{"url": "https://pokeapi.example/mcp"}}}}}
 				h.registry.onRequest = func(w http.ResponseWriter, r *http.Request) bool {
 					catalog := r.Host == "catalog.example"
@@ -528,6 +531,11 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 					return catalog
 				}
 				args := []string{"deploy", "checkout=https://catalog.example/v0.1/servers/" + url.PathEscape(doc["name"].(string)) + "/versions/" + doc["version"].(string)}
+				if tc.image {
+					file := filepath.Join(t.TempDir(), "holon.yaml")
+					ok(t, os.WriteFile(file, []byte("apps:\n- name: checkout\n  image: "+image+"\n"), 0o600))
+					args = []string{"deploy", "--file", file}
+				}
 				if tc.declared {
 					args = append(args, "pokeapi=https://pokeapi.example/mcp")
 				}

@@ -286,7 +286,7 @@ type heldSource struct {
 	mount string // where the pod was asked to serve it
 	// files digests the source without what only the page is made from, which pageFiles digests.
 	files, pageFiles string
-	hooked           string
+	started          string
 }
 
 // baseOverlay is the last whole overlay that was sent for an app, which later saves can lie over, also those of later runs.
@@ -616,7 +616,6 @@ func (d *devLoop) sync(ctx context.Context) error {
 			}
 			continue
 		}
-		delete(d.sent, app.Name)
 		if pending(app.Name) {
 			continue
 		}
@@ -674,13 +673,16 @@ func (d *devLoop) build(ctx context.Context, app manifestApp) (restarted bool, e
 		d.readOutside(ctx, app)
 	}
 	if _, runs := d.sent[app.Name]; restarted && runs && !app.resolved.Binding {
-		err = cmp.Or(err, d.read(ctx, app.Name))
+		if unread := d.read(ctx, app.Name); unread != nil {
+			delete(d.sent, app.Name)
+			err = cmp.Or(err, unread)
+		}
 	}
 	return restarted, err
 }
 
 func (d *devLoop) readOutside(ctx context.Context, app manifestApp) {
-	for _, name := range app.resolved.Requires {
+	for _, name := range app.requires() {
 		if d.local(name) == nil {
 			_ = d.read(ctx, name)
 		}
@@ -754,8 +756,13 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 		return false, err
 	}
 	if prepared != nil {
-		if err := cmp.Or(prepared.Write(io.Discard), prepared.WriteClients(app.Name, root)); err != nil {
+		if err := prepared.WriteClients(app.Name, root); err != nil {
 			return false, err
+		}
+		if own == d.contracts[app.Name].served {
+			if err := prepared.Write(io.Discard); err != nil {
+				return false, err
+			}
 		}
 		fp += fmt.Sprint(prepared.Metadata()[app.Name].Requires)
 	}
@@ -780,7 +787,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 		return false, err
 	}
 	last := d.sent[app.Name]
-	next := heldSource{page: reload.Page, mount: reload.Mount, hooked: last.hooked}
+	next := heldSource{page: reload.Page, mount: reload.Mount, started: last.started}
 	if next.files, next.pageFiles, err = digestSource(files, steps.Page); err != nil {
 		return false, err
 	}
@@ -794,12 +801,12 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	if page {
 		status = "updating page"
 	}
-	reload.Hook, next.hooked = steps.Hook != nil && !page && last.hooked != fp, fp
+	reload.Hook, next.started = steps.Hook != nil && !page && last.started != fp, fp
 	d.output.status(app.Name, status, ansi.ProgramStateWorking)
 	delete(d.sent, app.Name)
 	result, err := d.send(ctx, app.Name, files, &reload)
 	if err != nil {
-		if targets, _ := typegen.DeclaredTargets(root); reload.Page && reload.Mount == "" && slices.Contains(targets, typegen.TargetUI) {
+		if targets, _ := typegen.DeclaredTargets(root); reload.Page && reload.Mount == "" && last.started != fp && slices.Contains(targets, typegen.TargetUI) {
 			_, alone := d.reloadApp(ctx, app, nil)
 			err = cmp.Or(alone, err)
 		}
