@@ -238,17 +238,16 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		reload := sent.Reload
 		f.reloads = append(f.reloads, sent)
 		if answer := f.reload; answer != nil {
 			f.reload = nil
 			answer(w, r)
 			return
 		}
-		sent.Hook = false
-		if running, runs := f.running[sent.App]; !runs || running.Reload != reload {
+		if running, runs := f.running[sent.App]; !runs || running.Reload != sent.Reload {
 			f.restarts++
 		}
+		sent.Hook = false
 		f.running[sent.App] = sent
 		writeJSON(w, protocol.ReloadAppResult{Output: installed})
 	})
@@ -927,7 +926,7 @@ func TestDevGoesOnWithWhatThePodRuns(t *testing.T) {
 		files := map[string]string{}
 		for _, file := range must(filepath.Glob(filepath.Join(f.harness.run.Auth.ConfigDir, "*", "*.dev-session*")))(t) {
 			files[file] = string(must(os.ReadFile(file))(t))
-			if mode := must(os.Stat(file))(t).Mode(); mode != 0o600 {
+			if mode := must(os.Stat(file))(t).Mode(); mode != privateFilePerm {
 				t.Errorf("%s has the mode %v", file, mode)
 			}
 		}
@@ -937,7 +936,7 @@ func TestDevGoesOnWithWhatThePodRuns(t *testing.T) {
 		return func(t *testing.T, f *reloadFixture) {
 			for file, text := range records(t, f) {
 				if strings.HasSuffix(file, sourceRecordSuffix) {
-					ok(t, os.WriteFile(file, []byte(change(text)), 0o600))
+					ok(t, os.WriteFile(file, []byte(change(text)), privateFilePerm))
 				}
 			}
 		}
@@ -974,7 +973,7 @@ func TestDevGoesOnWithWhatThePodRuns(t *testing.T) {
 		{name: "but pushes the source after an older holon, which left the session's name alone", between: func(t *testing.T, f *reloadFixture) {
 			for file, text := range records(t, f) {
 				if ok(t, os.Remove(file)); !strings.HasSuffix(file, sourceRecordSuffix) {
-					ok(t, os.WriteFile(file, []byte(text), 0o600))
+					ok(t, os.WriteFile(file, []byte(text), privateFilePerm))
 				}
 			}
 		}, sends: "whole", pushes: 1, restarts: 1},
