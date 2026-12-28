@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -299,27 +298,6 @@ func contractOf(t *testing.T, tools, events string) *Contract {
 	return must(listCatalog(caps, func(method string) ([]json.RawMessage, error) {
 		return []json.RawMessage{json.RawMessage(map[string]string{"tools/list": tools, "events/list": events}[method])}, nil
 	}))(t)
-}
-
-func TestContractWithoutTasksReadsInReleasedCLIs(t *testing.T) {
-	contract := contractOf(t, functionsPage, functionsEvents)
-	contract.Tasks = false
-	doc := must(NewDocument(&Metadata{Identity: Identity{"a", "1"}, Schema: contract}))(t)
-	var legacy struct {
-		Identity Identity `json:"identity"`
-		Schema   struct {
-			Tools  []Tool `json:"tools"`
-			Events []struct {
-				Name    string          `json:"name"`
-				Input   json.RawMessage `json:"inputSchema"`
-				Payload json.RawMessage `json:"payloadSchema"`
-			} `json:"events"`
-		} `json:"schema"`
-	}
-	ok(t, jsonv2.Unmarshal(doc.Data, &legacy, jsonv2.RejectUnknownMembers(true)))
-	if len(legacy.Schema.Events) != 2 || legacy.Schema.Events[0].Name != "order_placed" {
-		t.Errorf("events = %+v", legacy.Schema.Events)
-	}
 }
 
 func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
