@@ -54,11 +54,18 @@ func returned(tools []Tool) []Tool {
 		output, _ := value.(map[string]any)
 		properties, _ := output["properties"].(map[string]any)
 		result, _ := properties["result"].(map[string]any)
+		required, _ := output["required"].([]any)
 		maps.DeleteFunc(output, func(keyword string, _ any) bool { return keyword != "$defs" && keyword != "definitions" })
-		maps.Copy(output, result)
+		root := "#"
+		if slices.Contains(required, any("result")) {
+			maps.Copy(output, result)
+		} else {
+			// The runtime returns None for a result that the server left out.
+			root, output["anyOf"] = "#/anyOf/0", []any{result, map[string]any{"type": "null"}}
+		}
 		eachSchema(output, func(schema map[string]any) {
 			if ref, _ := schema["$ref"].(string); strings.HasPrefix(ref, "#/properties/result") {
-				schema["$ref"] = "#" + strings.TrimPrefix(ref, "#/properties/result")
+				schema["$ref"] = root + strings.TrimPrefix(ref, "#/properties/result")
 			}
 		})
 		tools[i].Output = json.RawMessage(encoded(output))
