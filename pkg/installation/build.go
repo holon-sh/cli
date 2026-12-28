@@ -55,7 +55,7 @@ var (
 		check   []string
 	}{
 		"typescript": {"node", []string{"node"}},
-		"python":     {".venv/bin/python", []string{"uv", "run", "--no-sync", "--with", "mypy==2.4.1", "python"}},
+		"python":     {".venv/bin/python", []string{"uv", "run", "--no-sync", "--with", "mypy==2.5.0", "python"}},
 		"go":         {"go", []string{"go"}},
 	}
 )

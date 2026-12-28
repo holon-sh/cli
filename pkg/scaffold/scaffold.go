@@ -194,8 +194,8 @@ func (p Project) addPackages(data []byte) ([]byte, string, error) {
 	if err := json.Unmarshal(data, &pkg); err != nil {
 		return nil, "", err
 	}
-	dependencies := map[string]string{"@modelcontextprotocol/ext-apps": "^2.0.4", typegen.NodePackages[typegen.TargetUI]: "latest"}
-	dev := map[string]string{"@types/node": "^26.6.6", "typescript": "^7.1.2", "vite": "^8.3.7"}
+	dependencies := map[string]string{"@modelcontextprotocol/ext-apps": "^2.2.0", typegen.NodePackages[typegen.TargetUI]: "latest"}
+	dev := map[string]string{"@types/node": "^26.6.12", "typescript": "^7.1.2", "vite": "^8.4.6"}
 	if p.Language == typegen.TargetTS {
 		dependencies["@modelcontextprotocol/server"], dependencies[typegen.NodePackages[typegen.TargetTS]] = "^2.6.0", "latest"
 		dev["holon-types"] = "latest"

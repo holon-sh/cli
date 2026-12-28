@@ -35,7 +35,7 @@ func typeScriptApp(t *testing.T) string {
 	modules, installed := must(filepath.Abs("../../tooling/typescript/node_modules"))(t), filepath.Join(app, "node_modules")
 	ok(t, os.Mkdir(installed, 0o755))
 	for _, entry := range must(os.ReadDir(modules))(t) {
-		if name := entry.Name(); name != "typescript-5" {
+		if name := entry.Name(); name != "typescript-6" {
 			ok(t, os.Symlink(filepath.Join(modules, name), filepath.Join(installed, name)))
 		}
 	}
