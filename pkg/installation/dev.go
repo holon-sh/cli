@@ -26,7 +26,6 @@ import (
 	"github.com/moby/patternmatcher"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
-	"oras.land/oras-go/v2/registry/remote"
 
 	"github.com/holon-sh/cli/internal/manifest"
 	"github.com/holon-sh/cli/pkg/typegen"
@@ -38,10 +37,7 @@ import (
 const (
 	devDebounce = 50 * time.Millisecond
 	watching    = "Watching for changes."
-	// smallOverlay is how large an overlay over a base may be, packed, however small the base is. It takes 100 ms at
-	// 20 Mbit/s, which is not worth sending the whole source for a new base.
-	smallOverlay = 256 << 10
-	basesSuffix  = ".bases" // of the file beside a session's record
+	basesSuffix = ".bases" // of the file beside a session's record
 )
 
 var errUnstarted = errors.New("an app did not start from its source")
@@ -275,7 +271,6 @@ type devLoop struct {
 	unapplied, rollout bool
 	stale              bool // a contract may have changed since types were last generated
 	bases              map[string]baseOverlay
-	uploads            map[string]*imageUpload
 	sent               map[string]heldSource
 	hooked             map[string]string
 	prepared           map[string]*typegen.Prepared
@@ -828,7 +823,7 @@ func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]s
 				return err
 			}
 			defer overlay.remove()
-			if overlay.Size <= max(base.Size/4, smallOverlay) {
+			if overlay.Size <= max(base.Size/4, d.session.MaxReloadOverlay) {
 				reload.Source, reload.Base = overlay.Digest.String(), base.Digest.String()
 				return d.push(ctx, app, overlay, reload)
 			}
@@ -852,28 +847,15 @@ func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]s
 }
 
 // push puts overlay in reload if the installation takes one of its size there, and otherwise pushes it to the app's
-// repository. An upload whose grant lasts is used for the app's next save too, which then asks for no grant, does not sign
-// in again, and finds an upload open. One that failed is not, so that the next save starts afresh.
+// repository.
 func (d *devLoop) push(ctx context.Context, app string, overlay packedOverlay, reload *runtimecontract.ReloadRequest) (err error) {
 	if overlay.Size <= d.session.MaxReloadOverlay {
 		reload.Overlay, err = os.ReadFile(overlay.file)
 		return err
 	}
 	reload.Overlay = nil
-	upload := d.uploads[app]
-	delete(d.uploads, app)
-	if upload == nil || !upload.lasts() {
-		upload = &imageUpload{buildOptions: d.buildOptions, apps: []string{app}, signedIn: map[string]*remote.Repository{}}
-	}
-	upload.renewed = false
-	if err := upload.pushOverlay(ctx, app, overlay); err != nil {
-		return err
-	}
-	d.uploads[app] = upload
-	if d.attached && upload.lasts() {
-		upload.openNext(ctx, app)
-	}
-	return nil
+	upload := &imageUpload{buildOptions: d.buildOptions, apps: []string{app}}
+	return upload.pushOverlay(ctx, app, overlay)
 }
 
 // changes returns what an overlay over b has to hold to make files of it: each one that b lacks or holds otherwise, and a
