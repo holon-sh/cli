@@ -37,10 +37,7 @@ import (
 const (
 	devDebounce = 50 * time.Millisecond
 	watching    = "Watching for changes."
-	// smallOverlay is how large an overlay over a base may be, packed, however small the base is. It takes 100 ms at
-	// 20 Mbit/s, which is not worth sending the whole source for a new base.
-	smallOverlay = 256 << 10
-	keptSuffix   = ".reloads"
+	keptSuffix  = ".sources"
 )
 
 var errUnstarted = errors.New("an app did not start from its source")
@@ -272,43 +269,33 @@ type devLoop struct {
 	session            protocol.SessionResponse
 	attached           bool // the run goes on once the apps are ready, and sends their saves
 	unapplied, rollout bool
-	stale              bool // a contract may have changed since types were last generated
-	bases              map[string]baseOverlay
-	sent               map[string]heldSource
-	kept               map[string]keptReload // the last reload of each app, also of an earlier run's
-	hooked             map[string]string
+	stale              bool            // a contract may have changed since types were last generated
+	sent               map[string]bool // the apps whose pod runs a source: the kept one, or else one that an earlier run sent
+	kept               keptSources
 	prepared           map[string]*typegen.Prepared
 	served             map[string]bool
 	unlock             func()
 }
 
-// heldSource is what an app's pod was last sent. It is empty for an app that an earlier run sent.
-type heldSource struct {
-	page  bool   // whether the pod was asked for the page
-	mount string // where the pod was asked to serve it
-	// files digests the source without what only the page is made from, which pageFiles digests.
-	files, pageFiles string
+// keptSources is what a run leaves to the next one about each app's source. The app's repository outlives the session, so
+// a new session's pod can run what it holds too.
+type keptSources struct {
+	Bases   map[string]baseOverlay
+	Reloads map[string]keptReload
 }
 
-// changesPage reports whether next differs from h only in what the page is made from, on which neither the app's
-// contract nor its hook depends.
-func (h heldSource) changesPage(next heldSource) bool {
-	changed := h.pageFiles != next.pageFiles
-	h.pageFiles = next.pageFiles
-	return changed && h == next
-}
-
-// keptReload is what a later run asks a pod for again while the app's source is From, in place of pushing that source. The
-// app's repository outlives the session, so a new session's pod can run it too.
-type keptReload struct {
-	runtimecontract.Reload
-	From, Files, PageFiles string
-}
-
-// baseOverlay is the last whole overlay that this run pushed for an app, which later saves can lie over.
+// baseOverlay is the last whole overlay that was sent for an app, which later saves can lie over.
 type baseOverlay struct {
 	ocispec.Descriptor
-	files map[string]sourceFile
+	Files map[string]sourceFile
+}
+
+// keptReload is the last one that an app's pod did. While the app's source is From, a later run asks for it again.
+type keptReload struct {
+	runtimecontract.Reload
+	From string
+	// Files digests what was sent, without what only the page is made from, which PageFiles digests.
+	Files, PageFiles string
 }
 
 type sessionRead struct {
@@ -617,7 +604,7 @@ func (d *devLoop) regenerate(ctx context.Context) bool {
 
 func (d *devLoop) clearSeeded() bool {
 	seeded := len(d.sent)
-	maps.DeleteFunc(d.sent, func(_ string, sent heldSource) bool { return sent == heldSource{} })
+	maps.DeleteFunc(d.sent, func(_ string, kept bool) bool { return !kept })
 	return len(d.sent) != seeded
 }
 
@@ -630,14 +617,14 @@ restart:
 			if failed[app.Name] {
 				continue
 			}
-			if sent, running := d.sent[app.Name]; running && !app.resolved.Binding {
+			if kept, running := d.sent[app.Name]; running && !app.resolved.Binding {
 				if answer, err := d.manager.appContract(ctx, d.session.Name, app.Name); err == nil {
 					served[app.Name] = answer
-				} else if sent != (heldSource{}) {
+				} else if kept {
 					return fmt.Errorf("%s: %w", app.Name, err)
 				}
 			}
-			if app.Path != "" && d.sent[app.Name] == (heldSource{}) {
+			if app.Path != "" && !d.sent[app.Name] {
 				pending[app.Name] = true
 			}
 		}
@@ -765,49 +752,43 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	if err := digestFiles(ctx, files); err != nil {
 		return err
 	}
-	next := heldSource{page: reload.Page, mount: reload.Mount}
-	if next.files, next.pageFiles, err = digestSource(files, steps.Page); err != nil {
+	appFiles, pageFiles, err := digestSource(files, steps.Page)
+	if err != nil {
 		return err
 	}
-	last := d.sent[app.Name]
-	page := last.changesPage(next)
+	last, sent := d.kept.Reloads[app.Name], d.sent[app.Name]
+	// Neither the app's contract nor its hook depends on what only the page is made from.
+	page := sent && last.Page == reload.Page && last.Mount == reload.Mount && last.Files == appFiles
+	unchanged := page && last.PageFiles == pageFiles
 	// A save that changes nothing here may have removed the generated clients, which are then to be written again.
-	d.stale = d.stale || !page
-	if next == last {
+	d.stale = d.stale || !page || unchanged
+	if unchanged {
 		return nil
 	}
 	status := "building"
 	if page {
 		status = "updating page"
 	}
-	reload.Hook = steps.Hook != nil && !page && d.hooked[app.Name] != fp
+	reload.Hook = steps.Hook != nil && !page && (!sent || last.From != fp)
 	d.output.status(app.Name, status, ansi.ProgramStateWorking)
 	var result protocol.ReloadAppResult
-	kept := d.kept[app.Name]
-	again := last == heldSource{} && kept.From == fp
+	again := !sent && last.From == fp
 	if again {
-		kept.Hook = reload.Hook
-		result, err = d.post(ctx, app.Name, &runtimecontract.ReloadRequest{Reload: kept.Reload})
+		last.Hook = reload.Hook
+		result, err = d.post(ctx, app.Name, &runtimecontract.ReloadRequest{Reload: last.Reload})
 		again = HTTPStatus(err) != http.StatusNotFound // the registry may no longer hold it
 	}
 	if !again {
 		result, err = d.send(ctx, app.Name, files, &reload)
-		kept = keptReload{reload.Reload, fp, next.files, next.pageFiles}
+		last = keptReload{reload.Reload, fp, appFiles, pageFiles}
 	}
 	if err != nil {
 		delete(d.sent, app.Name)
-		delete(d.hooked, app.Name)
 		return err
 	}
-	d.sent[app.Name] = heldSource{kept.Page, kept.Mount, kept.Files, kept.PageFiles}
+	d.sent[app.Name], d.kept.Reloads[app.Name] = true, last
 	if d.attached {
-		d.kept[app.Name] = kept
 		d.recordSession()
-	}
-	if steps.Hook == nil {
-		delete(d.hooked, app.Name)
-	} else {
-		d.hooked[app.Name] = fp
 	}
 	_, _ = io.WriteString(d.output.logs(), result.Output)
 	return nil
@@ -825,7 +806,7 @@ func (d *devLoop) send(ctx context.Context, app string, files map[string]sourceF
 		}
 		// The registry may no longer hold the base, or never did: the pod stops pushing one whose app does not start.
 		// Without a base, the next overlay is the full one.
-		delete(d.bases, app)
+		delete(d.kept.Bases, app)
 	}
 }
 
@@ -843,14 +824,15 @@ func (d *devLoop) post(ctx context.Context, app string, reload *runtimecontract.
 // little, and otherwise all of them, as a new base.
 func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]sourceFile, reload *runtimecontract.ReloadRequest) error {
 	defer d.output.measure(app, "source upload")()
-	if base, pushed := d.bases[app]; pushed && d.attached {
+	if base, sent := d.kept.Bases[app]; sent {
 		if changes, ok := base.changes(files); ok {
 			overlay, err := packOverlay(ctx, changes)
 			if err != nil {
 				return err
 			}
 			defer overlay.remove()
-			if overlay.Size <= max(base.Size/4, smallOverlay) {
+			// Once a request cannot bring the changes, a new base makes the next ones few again, unless it is much larger.
+			if overlay.Size <= max(base.Size/16, d.session.MaxReloadOverlay) {
 				reload.Source, reload.Base = overlay.Digest.String(), base.Digest.String()
 				return d.push(ctx, app, overlay, reload)
 			}
@@ -865,7 +847,7 @@ func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]s
 		return err
 	}
 	reload.Source, reload.Base = overlay.Digest.String(), ""
-	d.bases[app] = baseOverlay{overlay.Descriptor, files}
+	d.kept.Bases[app] = baseOverlay{overlay.Descriptor, files}
 	return nil
 }
 
@@ -886,7 +868,7 @@ func (b baseOverlay) changes(files map[string]sourceFile) (map[string]sourceFile
 	changes := map[string]sourceFile{}
 	reserved := func(name string) bool { return strings.Contains("/"+name, "/"+runtimecontract.WhiteoutPrefix) }
 	for name, file := range files {
-		if file.sourceEntry == b.files[name].sourceEntry {
+		if file.sourceEntry == b.Files[name].sourceEntry {
 			continue
 		}
 		if reserved(name) {
@@ -894,10 +876,10 @@ func (b baseOverlay) changes(files map[string]sourceFile) (map[string]sourceFile
 		}
 		changes[name] = file
 	}
-	for name := range b.files {
+	for name := range b.Files {
 		// What was below a path goes with it, whether that path is gone or no longer a directory.
 		dir, file := path.Split(name)
-		if _, stays := files[name]; stays || dir != "" && !files[path.Dir(name)].mode.IsDir() {
+		if _, stays := files[name]; stays || dir != "" && !files[path.Dir(name)].Mode.IsDir() {
 			continue
 		}
 		if reserved(name) {
@@ -910,8 +892,8 @@ func (b baseOverlay) changes(files map[string]sourceFile) (map[string]sourceFile
 
 // sourceEntry is what an overlay holds at a path: a directory, a link and where it points, or a file and its bytes' digest.
 type sourceEntry struct {
-	mode fs.FileMode
-	held string // empty for a file until digestFiles
+	Mode fs.FileMode
+	Held string // empty for a file until digestFiles
 }
 
 // sourceFile is a file, link or directory of a source. The zero value stands for an empty file, as a whiteout is.
@@ -940,9 +922,9 @@ func listSource(roots ...string) (map[string]sourceFile, error) {
 			}
 			owner := info.Mode().Perm() & 0o700
 			mode := info.Mode().Type() | owner | owner>>3&0o050 | owner>>6&0o005
-			file := sourceFile{sourceEntry{mode: mode}, p, info}
+			file := sourceFile{sourceEntry{Mode: mode}, p, info}
 			if mode.Type() == fs.ModeSymlink {
-				file.held, err = os.Readlink(p)
+				file.Held, err = os.Readlink(p)
 			}
 			files[rel] = file
 			return err
@@ -958,7 +940,7 @@ func digestFiles(ctx context.Context, files map[string]sourceFile) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if !file.mode.IsRegular() {
+		if !file.Mode.IsRegular() {
 			continue
 		}
 		f, err := os.Open(file.path)
@@ -969,7 +951,7 @@ func digestFiles(ctx context.Context, files map[string]sourceFile) error {
 		if err := errors.Join(err, f.Close()); err != nil {
 			return err
 		}
-		file.held = sum.String()
+		file.Held = sum.String()
 		files[name] = file
 	}
 	return nil
@@ -990,7 +972,7 @@ func digestSource(files map[string]sourceFile, page []string) (app, pageFiles st
 			return "", "", err
 		}
 		if !skip {
-			_, _ = fmt.Fprintf(digests[inPage].Hash(), "%q %v %q\n", name, files[name].mode, files[name].held)
+			_, _ = fmt.Fprintf(digests[inPage].Hash(), "%q %v %q\n", name, files[name].Mode, files[name].Held)
 		}
 	}
 	return digests[false].Digest().String(), digests[true].Digest().String(), nil
@@ -1009,11 +991,11 @@ func writeStableTar(ctx context.Context, w io.Writer, files map[string]sourceFil
 			}
 			continue
 		}
-		hdr, err := tar.FileInfoHeader(e.info, e.held)
+		hdr, err := tar.FileInfoHeader(e.info, e.Held)
 		if err != nil {
 			return err
 		}
-		hdr.Name, hdr.Mode, hdr.ModTime = rel, int64(e.mode.Perm()), time.Unix(0, 0)
+		hdr.Name, hdr.Mode, hdr.ModTime = rel, int64(e.Mode.Perm()), time.Unix(0, 0)
 		hdr.AccessTime, hdr.ChangeTime, hdr.Uid, hdr.Gid, hdr.Uname, hdr.Gname, hdr.PAXRecords = time.Time{}, time.Time{}, 0, 0, "", "", nil
 		if err := tw.WriteHeader(hdr); err != nil {
 			return err

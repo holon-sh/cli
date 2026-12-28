@@ -117,7 +117,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 	t.Helper()
 	h := newRunHarness(t)
 	h.grantHost = "dev." + testHost
-	f := &reloadFixture{t: t, root: must(filepath.EvalSymlinks(t.TempDir()))(t), harness: h, ready: ready, changed: make(chan struct{})}
+	f := &reloadFixture{t: t, root: must(filepath.EvalSymlinks(t.TempDir()))(t), harness: h, ready: ready, changed: make(chan struct{}), carries: 100 << 10}
 	for _, some := range files {
 		testfiles.Write(t, f.root, some)
 	}
@@ -422,7 +422,9 @@ func TestDevSaves(t *testing.T) {
 				var updates int
 				f.update(func() {
 					f.answers(tc.reload...)
-					f.puts, updates = tc.puts, f.updates
+					if f.puts, updates = tc.puts, f.updates; f.puts != nil {
+						f.carries = 0
+					}
 					if tc.rule != nil {
 						f.served[0].Access, f.served[0].Inherited = tc.rule, tc.inherited
 					}
@@ -659,21 +661,21 @@ func TestDevSendsOnlyWhatChanged(t *testing.T) {
 			{write(".wh.y/z", "second"), nil}, {remove(".wh.x"), nil},
 		}},
 		{name: "but not when so much differs that a new whole source is worth it", files: map[string]string{"alpha/image": noise(2 << 10)}, saves: []save{
-			{write("big", noise(300)), []string{"big", tools}}, {write("big", noise(600)), nil}, {write("script", "second"), []string{"script", tools}},
+			{write("big", noise(120)), []string{"big", tools}}, {write("big", noise(140)), nil}, {write("script", "second"), []string{"script", tools}},
 		}},
-		{name: "and small changes however small the source is", saves: []save{{write("big", noise(200)), []string{"big", tools}}, {write("big", noise(300)), nil}}},
+		{name: "and what a reload can bring however small the source is", saves: []save{{write("big", noise(90)), []string{"big", tools}}, {write("big", noise(200)), nil}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			withReload(t, true, []map[string]string{{"alpha/docs/a.md": "first", "alpha/docs/deep/b.md": "first", "alpha/docs/deep/c/d.md": "first", "alpha/script": "first"}, tc.files}, func(t *testing.T, f *reloadFixture) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newReloadFixture(t, true, map[string]string{
+					manifestFileName: alphaManifest, "alpha/docs/a.md": "first", "alpha/docs/deep/b.md": "first", "alpha/docs/deep/c/d.md": "first", "alpha/script": "first",
+				}, pythonApp("alpha", "alpha", ""), tc.files)
 				dir := filepath.Join(f.root, "alpha")
 				ok(t, os.Symlink("docs", filepath.Join(dir, "latest")))
-				ok(t, f.stop())
 				f.start()
+				defer func() { _ = f.stop() }()
 				f.watching()
-				base := f.reloadRequests()[1]
-				if base.Base != "" {
-					t.Fatal("the run began over a base")
-				}
+				base := f.reloadRequests()[0]
 				for i, save := range tc.saves {
 					save.change(t, dir)
 					content := strconv.Itoa(i)
@@ -694,7 +696,7 @@ func TestDevSendsOnlyWhatChanged(t *testing.T) {
 							t.Errorf("save %d sent %q, want %q", i, sends, save.sends)
 						}
 					}
-					if len(reloads) != i+3 || sent.Base != want {
+					if len(reloads) != i+2 || sent.Base != want {
 						t.Errorf("after save %d there were %d reloads, the last over %q, want %q", i, len(reloads), sent.Base, want)
 					}
 					tree := map[string]string{}
@@ -710,62 +712,21 @@ func TestDevSendsOnlyWhatChanged(t *testing.T) {
 	}
 }
 
-func TestDevFindsOutWhetherPodsTakeABase(t *testing.T) {
-	const over, again = "over/alpha/", "over/alpha/, whole/alpha/"
-	t.Run("as they do, until the registry loses the base", func(t *testing.T) {
-		withReload(t, true, []map[string]string{pagedApp}, func(t *testing.T, f *reloadFixture) {
-			sent := 0
-			sends := func() string {
-				var all []string
-				for _, r := range f.reloadRequests()[sent:] {
-					kind := "whole"
-					if r.Base != "" {
-						kind = "over"
-					}
-					all = append(all, kind+r.Mount)
-				}
-				sent += len(all)
-				return strings.Join(all, ", ")
-			}
-			if got := sends(); got != "whole, "+over {
-				t.Fatalf("the start sent %s", got)
-			}
-			for i, save := range []struct {
-				answers     []http.HandlerFunc
-				line, sends string
-			}{
-				{nil, "alpha ready", over},
-				{[]http.HandlerFunc{failInstall}, "alpha failed", over},
-				{nil, "alpha ready", over},
-				{[]http.HandlerFunc{lost}, "alpha ready", again},
-				{nil, "alpha ready", over},
-				{[]http.HandlerFunc{lost, lost}, "alpha failed", again},
-			} {
-				f.update(func() { f.answers(save.answers...) })
-				f.save(map[string]string{"alpha/ui/index.html": strconv.Itoa(i)}, save.line)
-				if got := sends(); got != save.sends {
-					t.Fatalf("save %d sent %s, want %s", i, got, save.sends)
-				}
-			}
-		})
-	})
-	t.Run("but not for a session that outlives the command", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			f := newReloadFixture(t, true, map[string]string{manifestFileName: alphaManifest}, pythonApp("alpha", "alpha", ""), pagedApp)
-			f.start("--detach")
-			f.await(time.Second, func() bool { return strings.Contains(f.stdout.String(), "\nReady\n") })
-			ok(t, f.stop())
-			if reloads := f.reloadRequests(); asks(reloads, "") != "[hook] [page]" || reloads[0].Base != "" || reloads[1].Base != "" {
-				t.Fatalf("holon dev --detach sent %+v", reloads)
-			}
-		})
+func TestDevBuildsThePageOfASessionThatOutlivesTheCommand(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newReloadFixture(t, true, map[string]string{manifestFileName: alphaManifest}, pythonApp("alpha", "alpha", ""), pagedApp)
+		f.start("--detach")
+		f.await(time.Second, func() bool { return strings.Contains(f.stdout.String(), "\nReady\n") })
+		ok(t, f.stop())
+		if got := asks(f.reloadRequests(), ""); got != "[hook] [page]" {
+			t.Fatalf("holon dev --detach asked for %s", got)
+		}
 	})
 }
 
 func TestDevSavesCostLittle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newReloadFixture(t, true, map[string]string{manifestFileName: alphaManifest, "alpha/docs/image.png": noise(1024)}, pythonApp("alpha", "alpha", ""), pagedApp)
-		f.carries = 100 << 10
 		f.start()
 		defer func() { _ = f.stop() }()
 		f.watching()
@@ -780,43 +741,47 @@ func TestDevSavesCostLittle(t *testing.T) {
 	})
 }
 
+// sends lists how each of reloads has its overlay, which it brings or else names in the registry, and what that lies over.
+func sends(reloads []sentSource) string {
+	var all []string
+	for _, r := range reloads {
+		how, over := "names", "a whole source"
+		if r.brought {
+			how = "brings"
+		}
+		if r.Base != "" {
+			over = "a change"
+		}
+		all = append(all, how+" "+over)
+	}
+	return strings.Join(all, ", ")
+}
+
 func TestDevSendsSmallOverlaysWithTheReload(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		f := newReloadFixture(t, true, map[string]string{manifestFileName: alphaManifest}, pythonApp("alpha", "alpha", ""))
-		f.carries = 100 << 10
-		f.start()
-		defer func() { _ = f.stop() }()
-		f.watching()
+	const change, unknownBase = "brings a change", "brings a change, brings a whole source"
+	withReload(t, true, nil, func(t *testing.T, f *reloadFixture) {
 		for _, save := range []struct {
 			name    string
 			file    string
 			data    string
 			answers []http.HandlerFunc
 			line    string
-			sends   string // of each reload, whether it brings its overlay, and what that lies over
+			sends   string
 		}{
-			{name: "a small save", data: "second", line: "alpha ready", sends: "[brought over a base]"},
-			{name: "a save over the limit whose base is gone", data: noise(110), answers: []http.HandlerFunc{lost}, line: "alpha ready", sends: "[pushed over a base] [pushed whole]"},
-			{name: "a small save over that, whose base is gone too", file: "more", answers: []http.HandlerFunc{lost}, line: "alpha ready", sends: "[brought over a base] [pushed whole]"},
-			{name: "a source whose app does not start", data: "third", answers: []http.HandlerFunc{lost, failInstall}, line: "alpha failed", sends: "[brought over a base] [brought whole]"},
-			{name: "a save over that source, which the pod did not push", data: "fourth", line: "alpha ready", sends: "[brought over a base] [brought whole]"},
+			{name: "a small save", data: "second", line: "alpha ready", sends: change},
+			{name: "one whose app does not start", data: "third", answers: []http.HandlerFunc{failInstall}, line: "alpha failed", sends: change},
+			{name: "one whose base is gone", data: "fourth", answers: []http.HandlerFunc{lost}, line: "alpha ready", sends: unknownBase},
+			{name: "one whose whole source is refused too", data: "fifth", answers: []http.HandlerFunc{lost, lost}, line: "alpha failed", sends: unknownBase},
+			{name: "one over a source that the pod did not push", data: "sixth", line: "alpha ready", sends: unknownBase},
+			{name: "one over the limit", data: noise(110), line: "alpha ready", sends: "names a whole source"},
+			{name: "a small save over that, whose base is gone", file: "more", data: "first", answers: []http.HandlerFunc{lost}, line: "alpha ready", sends: "brings a change, names a whole source"},
+			{name: "the next small save", file: "more", data: "second", line: "alpha ready", sends: change},
 		} {
 			f.update(func() { f.answers(save.answers...) })
 			before := len(f.reloadRequests())
 			f.save(map[string]string{"alpha/" + cmp.Or(save.file, "data"): save.data}, save.line)
-			var sends []string
-			for _, sent := range f.reloadRequests()[before:] {
-				how, over := "pushed", "whole"
-				if sent.brought {
-					how = "brought"
-				}
-				if sent.Base != "" {
-					over = "over a base"
-				}
-				sends = append(sends, "["+how+" "+over+"]")
-			}
-			if got := strings.Join(sends, " "); got != save.sends {
-				t.Errorf("%s was sent as %s, want %s", save.name, got, save.sends)
+			if got := sends(f.reloadRequests()[before:]); got != save.sends {
+				t.Errorf("%s %s, want %s", save.name, got, save.sends)
 			}
 		}
 	})
@@ -858,51 +823,41 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 	}
 }
 
-func TestDevAsksAgainForTheReloadAnEarlierRunLeft(t *testing.T) {
-	unhooked := maps.Clone(pagedApp)
-	delete(unhooked, "alpha/hooks/pre-deploy.py")
+func TestDevGoesOnFromWhatAnEarlierRunSent(t *testing.T) {
+	const again, change = "names a change", "brings a change"
 	for _, tc := range []struct {
 		name    string
 		between func(*testing.T, *reloadFixture)
-		sends   []string // of each reload, whether it is the one that the earlier run ended with, or names a new push
+		sends   string
 	}{
-		{name: "in its session", between: func(*testing.T, *reloadFixture) {}, sends: []string{"again"}},
+		{name: "in its session", between: func(*testing.T, *reloadFixture) {}, sends: again},
 		{name: "in a new session", between: func(t *testing.T, f *reloadFixture) {
 			for _, record := range must(filepath.Glob(filepath.Join(f.harness.run.Auth.ConfigDir, "*", "*.dev-session")))(t) {
 				ok(t, os.Remove(record))
 			}
-		}, sends: []string{"again"}},
-		{name: "unless the registry lost it", between: func(_ *testing.T, f *reloadFixture) {
-			f.answers(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) })
-		}, sends: []string{"again", "pushed"}},
+		}, sends: again},
+		{name: "unless the registry lost it", between: func(_ *testing.T, f *reloadFixture) { f.answers(lost) }, sends: again + ", " + change},
 		{name: "and sends new clients if the app then serves another contract", between: func(_ *testing.T, f *reloadFixture) {
 			f.harness.control.on(func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, json.RawMessage(servedContract)) }, protocol.ToolGetAppContract)
-		}, sends: []string{"again", "pushed"}},
-		{name: "unless the source changed", between: func(t *testing.T, f *reloadFixture) {
+		}, sends: again + ", " + change},
+		{name: "and sends what changed since", between: func(t *testing.T, f *reloadFixture) {
 			testfiles.Write(t, f.root, map[string]string{"alpha/server.py": "import mcp, os\n"})
-		}, sends: []string{"pushed"}},
+		}, sends: change},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			withReload(t, true, []map[string]string{unhooked}, func(t *testing.T, f *reloadFixture) {
+			withReload(t, true, []map[string]string{pagedApp}, func(t *testing.T, f *reloadFixture) {
 				f.save(map[string]string{"alpha/tools.py": "second"}, "alpha ready")
 				ok(t, f.stop())
 				tc.between(t, f)
-				before := f.reloadRequests()
-				made := f.requested(func() { f.start(); f.watching() })
-				var sends []string
-				for _, sent := range f.reloadRequests()[len(before):] {
-					if sent.Reload == before[len(before)-1].Reload {
-						sends = append(sends, "again")
-					} else {
-						sends = append(sends, "pushed")
-					}
+				before := len(f.reloadRequests())
+				made := fmt.Sprint(f.requested(func() { f.start(); f.watching() }))
+				sent := f.reloadRequests()[before:]
+				if got := sends(sent); got != tc.sends || !sent[0].Hook || strings.Contains(made, "PUT ") {
+					t.Errorf("the next run %s and asks for %s, want %s and the hook first; it made the requests %s", got, asks(sent, ""), tc.sends, made)
 				}
-				pushes := strings.Count(fmt.Sprint(made), "PUT ")
-				if !slices.Equal(sends, tc.sends) || pushes != strings.Count(fmt.Sprint(sends), "pushed") {
-					t.Errorf("the next run sent %q in %d pushes, want %q", sends, pushes, tc.sends)
-				}
-				if page := f.running["alpha"]; !page.Page || !hasClient(page.files, "generated/holon-ui", "lookup") {
-					t.Error("the pod does not serve the page with the app's client")
+				server := must(os.ReadFile(filepath.Join(f.root, "alpha/server.py")))(t)
+				if pod := f.running["alpha"]; !pod.Page || !hasClient(pod.files, "generated/holon-ui", "lookup") || !bytes.Equal(pod.files["server.py"], server) {
+					t.Errorf("the pod does not serve the app's source and its page with the app's client: %q", pod.files)
 				}
 			})
 		})

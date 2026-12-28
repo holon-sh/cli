@@ -123,7 +123,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	defer manager.Close()
 	options := config.buildOptions(manager, protocol.DevHost)
 	var session, stored protocol.SessionResponse
-	kept := map[string]keptReload{}
+	kept := keptSources{map[string]baseOverlay{}, map[string]keptReload{}}
 	if devOpts.ttl == nil {
 		record := manager.sessionRecordPath(config.manifest, config.apps)
 		if data, err := clientutil.ReadRegularFile(record+keptSuffix, "", 0); err == nil {
@@ -146,7 +146,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	}
 	dev := &devLoop{
 		buildOptions: options, originFlag: config.Auth.Origin, apps: config.apps, watch: config.watch, manifest: resolved, started: time.Now(),
-		session: session, attached: devOpts.ttl == nil, bases: map[string]baseOverlay{}, sent: map[string]heldSource{}, kept: kept, hooked: map[string]string{},
+		session: session, attached: devOpts.ttl == nil, kept: kept, sent: map[string]bool{},
 		prepared: map[string]*typegen.Prepared{}, served: map[string]bool{},
 	}
 	if dev.unlock, err = lockSources(resolved); err != nil {
@@ -155,7 +155,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	defer func() { dev.unlock() }()
 	for _, app := range dev.session.Apps {
 		if app.Source {
-			dev.sent[app.Name] = heldSource{}
+			dev.sent[app.Name] = false
 		}
 	}
 	printStarting := func(name string) error {
