@@ -215,9 +215,8 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 		_, err = fmt.Fprintf(stdout, "Expires  %s\n", dev.session.ExpiresAt)
 		return err
 	}
-	err = dev.run(ctx, stdout)
 	dev.recordSession()
-	return err
+	return dev.run(ctx, stdout)
 }
 
 func deleteSessionWithTimeout(ctx context.Context, manager *Client, name, uid string, timeout time.Duration) error {
