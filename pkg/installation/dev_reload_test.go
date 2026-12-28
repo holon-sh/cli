@@ -858,6 +858,57 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 	}
 }
 
+func TestDevAsksAgainForTheReloadAnEarlierRunLeft(t *testing.T) {
+	unhooked := maps.Clone(pagedApp)
+	delete(unhooked, "alpha/hooks/pre-deploy.py")
+	for _, tc := range []struct {
+		name    string
+		between func(*testing.T, *reloadFixture)
+		sends   []string // of each reload, whether it is the one that the earlier run ended with, or names a new push
+	}{
+		{name: "in its session", between: func(*testing.T, *reloadFixture) {}, sends: []string{"again"}},
+		{name: "in a new session", between: func(t *testing.T, f *reloadFixture) {
+			for _, record := range must(filepath.Glob(filepath.Join(f.harness.run.Auth.ConfigDir, "*", "*.dev-session")))(t) {
+				ok(t, os.Remove(record))
+			}
+		}, sends: []string{"again"}},
+		{name: "unless the registry lost it", between: func(_ *testing.T, f *reloadFixture) {
+			f.answers(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) })
+		}, sends: []string{"again", "pushed"}},
+		{name: "and sends new clients if the app then serves another contract", between: func(_ *testing.T, f *reloadFixture) {
+			f.harness.control.on(func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, json.RawMessage(servedContract)) }, protocol.ToolGetAppContract)
+		}, sends: []string{"again", "pushed"}},
+		{name: "unless the source changed", between: func(t *testing.T, f *reloadFixture) {
+			testfiles.Write(t, f.root, map[string]string{"alpha/server.py": "import mcp, os\n"})
+		}, sends: []string{"pushed"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withReload(t, true, []map[string]string{unhooked}, func(t *testing.T, f *reloadFixture) {
+				f.save(map[string]string{"alpha/tools.py": "second"}, "alpha ready")
+				ok(t, f.stop())
+				tc.between(t, f)
+				before := f.reloadRequests()
+				made := f.requested(func() { f.start(); f.watching() })
+				var sends []string
+				for _, sent := range f.reloadRequests()[len(before):] {
+					if sent.Reload == before[len(before)-1].Reload {
+						sends = append(sends, "again")
+					} else {
+						sends = append(sends, "pushed")
+					}
+				}
+				pushes := strings.Count(fmt.Sprint(made), "PUT ")
+				if !slices.Equal(sends, tc.sends) || pushes != strings.Count(fmt.Sprint(sends), "pushed") {
+					t.Errorf("the next run sent %q in %d pushes, want %q", sends, pushes, tc.sends)
+				}
+				if page := f.running["alpha"]; !page.Page || !hasClient(page.files, "generated/holon-ui", "lookup") {
+					t.Error("the pod does not serve the page with the app's client")
+				}
+			})
+		})
+	}
+}
+
 func TestDevSessionBelongsToItsFolder(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newReloadFixture(t, true, pythonApp("folder", "orders", ""), pythonApp("copy", "orders", ""))

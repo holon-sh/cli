@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -39,6 +40,7 @@ const (
 	// smallOverlay is how large an overlay over a base may be, packed, however small the base is. It takes 100 ms at
 	// 20 Mbit/s, which is not worth sending the whole source for a new base.
 	smallOverlay = 256 << 10
+	keptSuffix   = ".reloads"
 )
 
 var errUnstarted = errors.New("an app did not start from its source")
@@ -273,6 +275,7 @@ type devLoop struct {
 	stale              bool // a contract may have changed since types were last generated
 	bases              map[string]baseOverlay
 	sent               map[string]heldSource
+	kept               map[string]keptReload // the last reload of each app, also of an earlier run's
 	hooked             map[string]string
 	prepared           map[string]*typegen.Prepared
 	served             map[string]bool
@@ -293,6 +296,13 @@ func (h heldSource) changesPage(next heldSource) bool {
 	changed := h.pageFiles != next.pageFiles
 	h.pageFiles = next.pageFiles
 	return changed && h == next
+}
+
+// keptReload is what a later run asks a pod for again while the app's source is From, in place of pushing that source. The
+// app's repository outlives the session, so a new session's pod can run it too.
+type keptReload struct {
+	runtimecontract.Reload
+	From, Files, PageFiles string
 }
 
 // baseOverlay is the last whole overlay that this run pushed for an app, which later saves can lie over.
@@ -476,7 +486,10 @@ func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 }
 
 func (d *devLoop) recordSession() {
-	_ = writePrivateFile(d.manager.sessionRecordPath(d.manifest, d.apps), true, []byte(d.session.Name))
+	record := d.manager.sessionRecordPath(d.manifest, d.apps)
+	_ = writePrivateFile(record, true, []byte(d.session.Name))
+	kept, _ := json.Marshal(d.kept)
+	_ = writePrivateFile(record+keptSuffix, true, kept)
 }
 
 func (d *devLoop) checkOrigin(manifest manifestSpec) error {
@@ -769,14 +782,28 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	}
 	reload.Hook = steps.Hook != nil && !page && d.hooked[app.Name] != fp
 	d.output.status(app.Name, status, ansi.ProgramStateWorking)
-	result, err := d.send(ctx, app.Name, files, &reload)
+	var result protocol.ReloadAppResult
+	kept := d.kept[app.Name]
+	again := last == heldSource{} && kept.From == fp
+	if again {
+		kept.Hook = reload.Hook
+		result, err = d.post(ctx, app.Name, &runtimecontract.ReloadRequest{Reload: kept.Reload})
+		again = HTTPStatus(err) != http.StatusNotFound // the registry may no longer hold it
+	}
+	if !again {
+		result, err = d.send(ctx, app.Name, files, &reload)
+		kept = keptReload{reload.Reload, fp, next.files, next.pageFiles}
+	}
 	if err != nil {
 		delete(d.sent, app.Name)
 		delete(d.hooked, app.Name)
 		return err
 	}
-	next.mount = reload.Mount
-	d.sent[app.Name] = next
+	d.sent[app.Name] = heldSource{kept.Page, kept.Mount, kept.Files, kept.PageFiles}
+	if d.attached {
+		d.kept[app.Name] = kept
+		d.recordSession()
+	}
 	if steps.Hook == nil {
 		delete(d.hooked, app.Name)
 	} else {
@@ -792,11 +819,7 @@ func (d *devLoop) send(ctx context.Context, app string, files map[string]sourceF
 		if err = d.pushSource(ctx, app, files, reload); err != nil {
 			return result, err
 		}
-		err = d.manager.postSource(ctx, d.session.Name, app, "source", reload, &result)
-		// The pod may have recorded a save that it could not confirm. It then runs that save, and answers at once.
-		if failure, ok := errors.AsType[*httpError](err); ok && failure.StatusCode == http.StatusServiceUnavailable {
-			err = d.manager.postSource(ctx, d.session.Name, app, "source", reload, &result)
-		}
+		result, err = d.post(ctx, app, reload)
 		if reload.Base == "" || HTTPStatus(err) != http.StatusNotFound {
 			return result, err
 		}
@@ -804,6 +827,15 @@ func (d *devLoop) send(ctx context.Context, app string, files map[string]sourceF
 		// Without a base, the next overlay is the full one.
 		delete(d.bases, app)
 	}
+}
+
+func (d *devLoop) post(ctx context.Context, app string, reload *runtimecontract.ReloadRequest) (result protocol.ReloadAppResult, err error) {
+	err = d.manager.postSource(ctx, d.session.Name, app, "source", reload, &result)
+	// The pod may have recorded a save that it could not confirm. It then runs that save, and answers at once.
+	if failure, ok := errors.AsType[*httpError](err); ok && failure.StatusCode == http.StatusServiceUnavailable {
+		err = d.manager.postSource(ctx, d.session.Name, app, "source", reload, &result)
+	}
+	return result, err
 }
 
 // pushSource packs files and names them in reload, which brings them too if they are few enough for the installation. If

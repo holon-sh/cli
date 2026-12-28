@@ -123,8 +123,13 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	defer manager.Close()
 	options := config.buildOptions(manager, protocol.DevHost)
 	var session, stored protocol.SessionResponse
+	kept := map[string]keptReload{}
 	if devOpts.ttl == nil {
-		if name, err := clientutil.ReadRegularFile(manager.sessionRecordPath(config.manifest, config.apps), "", maxStateBytes); err == nil &&
+		record := manager.sessionRecordPath(config.manifest, config.apps)
+		if data, err := clientutil.ReadRegularFile(record+keptSuffix, "", 0); err == nil {
+			_ = json.Unmarshal(data, &kept)
+		}
+		if name, err := clientutil.ReadRegularFile(record, "", maxStateBytes); err == nil &&
 			manager.Call(ctx, protocol.DevHost, protocol.ToolRenewSession, protocol.SessionRequest{Session: string(name)}, &session) == nil {
 			stored = session
 		} else {
@@ -141,7 +146,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	}
 	dev := &devLoop{
 		buildOptions: options, originFlag: config.Auth.Origin, apps: config.apps, watch: config.watch, manifest: resolved, started: time.Now(),
-		session: session, attached: devOpts.ttl == nil, bases: map[string]baseOverlay{}, sent: map[string]heldSource{}, hooked: map[string]string{},
+		session: session, attached: devOpts.ttl == nil, bases: map[string]baseOverlay{}, sent: map[string]heldSource{}, kept: kept, hooked: map[string]string{},
 		prepared: map[string]*typegen.Prepared{}, served: map[string]bool{},
 	}
 	if dev.unlock, err = lockSources(resolved); err != nil {
@@ -210,9 +215,8 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 		_, err = fmt.Fprintf(stdout, "Expires  %s\n", dev.session.ExpiresAt)
 		return err
 	}
-	err = dev.run(ctx, stdout)
 	dev.recordSession()
-	return err
+	return dev.run(ctx, stdout)
 }
 
 func deleteSessionWithTimeout(ctx context.Context, manager *Client, name, uid string, timeout time.Duration) error {
