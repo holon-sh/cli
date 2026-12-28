@@ -343,7 +343,7 @@ func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
 		{TargetUI, "index.mjs", []string{`"shop": { tools: tools1, events: events1,`, `reads: {"look":true,"orders":true,"summary":true} },`}},
 		{TargetPy, "__init__.py", []string{`"export_orders": {"destructiveHint": False, "readOnlyHint": False, "sh.holon/fn": {"task": True}}`, `"orders": {"readOnlyHint": True, "sh.holon/fn": {"output": "value", "task": True}}`, `"order_placed": {"name": "order_placed",`, "from . import re_ports as _re_ports\nfrom . import shop as _shop\n\n"}},
 	} {
-		c := &preparedConsumer{Consumer: Consumer{Name: "shop", Alias: "shop"}, server: &preparedSource{}}
+		c := &preparedConsumer{Name: "shop", Alias: "shop", server: &preparedSource{}}
 		got := string(must(c.clients(tc.target, metadata, map[string]*Document{doc.Digest: doc}))(t)[tc.file])
 		for _, line := range tc.want {
 			if !strings.Contains(got, line) {
@@ -355,7 +355,7 @@ func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
 		}
 	}
 	plain := must(NewDocument(&Metadata{Identity: Identity{"example.com/reports", "1"}, Schema: &Contract{Tools: []Tool{lookupTool, statusTool}}}))(t)
-	c := &preparedConsumer{Consumer: Consumer{Name: "shop"}}
+	c := &preparedConsumer{Name: "shop"}
 	pyFiles := must(c.clients(TargetPy, &Metadata{Identity: metadata.Identity, Requires: map[string]string{"reports": plain.Digest}}, map[string]*Document{plain.Digest: plain}))(t)
 	if pyFiles["reports/events/__init__.py"] != nil {
 		t.Error("py writes reports/events/__init__.py for an app without events")
@@ -400,7 +400,7 @@ func TestEventSourcesKeepTheirNamesApart(t *testing.T) {
 			"outputSchema":{"type":"object","properties":{"orders":{"type":"array","items":{"$ref":"#/$defs/OrderRow"}}},`+defs+`}}]}`,
 			`{"events":[{"name":"`+tc.event+`","inputSchema":{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]},"payloadSchema":{"$ref":"#/$defs/OrderRow",`+defs+`}}]}`)
 		doc := must(NewDocument(&Metadata{Identity: Identity{"example.com/reports", "1"}, Schema: contract}))(t)
-		c := &preparedConsumer{Consumer: Consumer{Name: "shop"}, server: &preparedSource{}}
+		c := &preparedConsumer{Name: "shop", server: &preparedSource{}}
 		files := must(c.clients(tc.target, &Metadata{Identity: Identity{"example.com/shop", "1"}, Requires: map[string]string{"reports": doc.Digest}}, map[string]*Document{doc.Digest: doc}))(t)
 		for file, text := range tc.want {
 			if !strings.Contains(string(files[file]), text) {

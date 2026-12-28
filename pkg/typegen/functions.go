@@ -297,10 +297,6 @@ func (s slotFiles) pythonClient(pkg, alias, className string, contract *Contract
 		attrs = append(attrs, fmt.Sprintf("    %s: _Fn_%s\n", sig.name, sig.name))
 	}
 
-	hasFile := holonImports["File as _File"]
-	if strings.Contains(preamble, "File as _File") {
-		delete(holonImports, "File as _File")
-	}
 	stubImports := []string{"import builtins as _builtins", "import typing as _typing"}
 	if len(holonImports) > 0 {
 		stubImports = append(stubImports, "from holon.app import "+strings.Join(slices.Sorted(maps.Keys(holonImports)), ", "))
@@ -332,11 +328,7 @@ func (s slotFiles) pythonClient(pkg, alias, className string, contract *Contract
 		}
 		clientPath, pyPath := pkg+"/client.pyi", pkg+"/"+pythonModule
 		s.files[clientPath] = []byte(replacePythonOutputs(prependPythonImports(string(s.files[clientPath]), clientImports), stubOutputs))
-		pyMod := string(s.files[pyPath])
-		if hasFile {
-			pyMod = prependPythonImports(pyMod, []string{"from holon.app import File as _File"})
-		}
-		s.files[pyPath] = []byte(replacePythonOutputs(pyMod, pyOutputs))
+		s.files[pyPath] = []byte(replacePythonOutputs(string(s.files[pyPath]), pyOutputs))
 	}
 	return emittedEvents, nil
 }
@@ -358,7 +350,6 @@ import (
 	"strings"
 
 	holon "`+GoRuntimeModule+`"
-	{{if .Files}}files "`+GoRuntimeModule+`/files"{{end}}
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -610,7 +601,7 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 	moved := map[string]bool{}
 	data := struct {
 		Package, Alias                  string
-		JSON, Files, NeedVoid           bool
+		JSON, NeedVoid                  bool
 		Unwrapped, Tasks, Reads, Events []goFunction
 	}{Package: client.Name.Name, Alias: alias}
 
@@ -656,8 +647,8 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 		data.Events = append(data.Events, method)
 	}
 	for _, m := range data.Unwrapped {
-		output := jsonToken.ReplaceAllString(m.Output, "") // without the tags of a struct, which may name anything
-		data.Files, data.JSON = data.Files || strings.Contains(output, "files."), data.JSON || strings.Contains(output, "json.")
+		// The tags of a struct may name anything.
+		data.JSON = data.JSON || strings.Contains(jsonToken.ReplaceAllString(m.Output, ""), "json.")
 	}
 	if len(moved) > 0 {
 		var err error

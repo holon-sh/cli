@@ -260,7 +260,7 @@ func (m *Client) Session(ctx context.Context, name string) (protocol.SessionResp
 
 func (m *Client) awaitSession(ctx context.Context, name, revision string) (sessionAnswer, error) {
 	var session sessionAnswer
-	request := protocol.GetSessionRequest{SessionRequest: protocol.SessionRequest{Session: name}, Revision: revision}
+	request := protocol.GetSessionRequest{Session: name, Revision: revision}
 	err := m.Call(ctx, ControlPlane(name), protocol.ToolGetSession, request, &session)
 	return session, err
 }
@@ -567,9 +567,7 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 	}
 	for range 3 {
 		input := protocol.UpdateSessionRequest{
-			SessionRequest:    protocol.SessionRequest{Session: name},
-			WritePrecondition: protocol.WritePrecondition{ExpectedRevision: current.Revision, CreateOnly: current.Revision == ""},
-			Desired:           desired, Remove: remove,
+			Session: name, ExpectedRevision: current.Revision, CreateOnly: current.Revision == "", Desired: desired, Remove: remove,
 		}
 		var accepted protocol.SessionResponse
 		err := manager.Call(ctx, ControlPlane(name), protocol.ToolUpdateSession, input, &accepted)
@@ -635,7 +633,7 @@ func (m *Client) authorizeOperation(ctx context.Context, s protocol.SessionRespo
 		return fmt.Errorf("authorize lifecycle: %w", err)
 	}
 	err = m.Call(ctx, ControlPlane(s.Name), protocol.ToolAuthorizeLifecycle, protocol.AuthorizeLifecycleRequest{
-		SessionRequest: protocol.SessionRequest{Session: s.Name}, Operation: s.Operation.ID, AccessToken: token.AccessToken,
+		Session: s.Name, Operation: s.Operation.ID, AccessToken: token.AccessToken,
 	}, nil)
 	if err == nil {
 		m.hookSent[key] = time.Now().Add(min(time.Minute, time.Until(token.Expiry.Add(-accessSafety))))
@@ -649,7 +647,7 @@ func retryOperation(ctx context.Context, manager *Client, s protocol.SessionResp
 	}
 	var result protocol.SessionResponse
 	err := manager.Call(ctx, ControlPlane(s.Name), protocol.ToolRetryLifecycle, protocol.RetryLifecycleRequest{
-		SessionRequest: protocol.SessionRequest{Session: s.Name}, Operation: s.Operation.ID, ExpectedRevision: s.Revision,
+		Session: s.Name, Operation: s.Operation.ID, ExpectedRevision: s.Revision,
 	}, &result)
 	return result, err
 }
@@ -669,7 +667,7 @@ func (m *Client) DeleteSession(ctx context.Context, name, uid string, skip bool)
 		}
 		var result protocol.DeleteSessionResult
 		err = m.Call(ctx, ControlPlane(name), protocol.ToolDeleteSession, protocol.DeleteSessionRequest{
-			SessionRequest: protocol.SessionRequest{Session: name}, ExpectedRevision: current.Revision, SkipHooks: skip,
+			Session: name, ExpectedRevision: current.Revision, SkipHooks: skip,
 		}, &result)
 		if HTTPStatus(err) == http.StatusPreconditionFailed {
 			continue

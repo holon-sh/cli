@@ -351,7 +351,7 @@ func TestStreamLogsResumesAfterOutages(t *testing.T) {
 				cancel()
 			}
 		}}
-		input := protocol.SessionLogsRequest{AppRequest: protocol.AppRequest{SessionRequest: protocol.SessionRequest{Session: "alpha"}}, Since: "5m"}
+		input := protocol.SessionLogsRequest{Session: "alpha", Since: "5m"}
 		started := time.Now().Add(-5 * time.Minute)
 		if err := client.StreamLogs(ctx, input, output); !errors.Is(err, context.Canceled) {
 			t.Fatalf("stream error = %v", err)
