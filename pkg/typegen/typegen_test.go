@@ -261,6 +261,7 @@ func TestChanges(t *testing.T) {
 		{"an event's arguments", expected, contract(tools, order, named, order), 1},
 		{"an event's data", expected, contract(tools, order, order, named), 1},
 		{"another version", expected, &Metadata{Identity: Identity{"a", "2"}, Schema: expected.Schema}, 1},
+		{"an app on an installation, which has no version", expected, &Metadata{Identity: Identity{"alias", unversioned}, Schema: expected.Schema}, 0},
 		{"no contract", expected, &Metadata{Identity: expected.Identity}, 1},
 		{"nothing", expected, nil, 1},
 		{"no expected contract", &Metadata{Identity: expected.Identity}, expected, 1},

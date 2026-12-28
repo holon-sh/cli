@@ -302,7 +302,7 @@ func Changes(expected, published *Metadata) []string {
 		return []string{"no published contract"}
 	}
 	var changes []string
-	if expected.Identity != published.Identity {
+	if expected.Identity.Version != unversioned && published.Identity.Version != unversioned && expected.Identity != published.Identity {
 		changes = append(changes, fmt.Sprintf("identity %s expected, %s published", expected.Identity, published.Identity))
 	}
 	lists := published.Schema.lists()

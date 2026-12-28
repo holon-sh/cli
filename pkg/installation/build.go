@@ -199,20 +199,20 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 	done, roots := make(map[string]bool, len(apps)), len(apps)
 	for i := 0; i < len(apps); i++ {
 		name := apps[i]
-		if done[name] {
+		held := slices.IndexFunc(deployed, func(a protocol.App) bool { return !a.Inherited && a.Name == name })
+		if done[name] || i >= roots && held >= 0 && options.host == protocol.AdminHost {
 			continue
 		}
 		app, err := manifest.app(name)
 		if err != nil {
 			if i >= roots || slices.Contains(apps[roots:], name) {
-				done[name] = true
 				continue
 			}
 			return manifestSpec{}, err
 		}
 		var stored protocol.App
-		if idx := slices.IndexFunc(deployed, func(a protocol.App) bool { return !a.Inherited && a.Name == name }); idx >= 0 {
-			stored = deployed[idx]
+		if held >= 0 {
+			stored = deployed[held]
 		}
 		app.resolved = resolvedApp{Name: app.Name, Mount: app.Mount, Image: app.Image, Access: stored.Access, Registries: stored.Registries}
 		if app.remote != "" {
