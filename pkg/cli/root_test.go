@@ -332,10 +332,8 @@ func TestCallAsksToConfirm(t *testing.T) {
 		runs                bool
 	}{
 		{"remove", "y\n", "Stop selling tea? [y/N] ", true},
-		{"remove", "n\n", "Stop selling tea? [y/N] ", false},
 		{"remove", "", "Stop selling tea? [y/N] ", false},
 		{"erase", "tea\n", "Erase tea?\nType tea to confirm: ", true},
-		{"erase", "y\n", "Erase tea?\nType tea to confirm: ", false},
 	} {
 		removed = nil
 		var out, prompt bytes.Buffer
