@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -1178,6 +1179,82 @@ func TestRegistrySourceResolution(t *testing.T) {
 			}
 			if tc.tool == "lookup" && (digestRef != digest.FromBytes(original).String() || !bytes.Equal(doc.Data, original)) {
 				t.Fatal("dependency was not pinned to the registry's blob bytes")
+			}
+		})
+	}
+}
+
+// TestAddDocument gives an image that docker pushed a contract, and reads it back as a registry source does.
+func TestAddDocument(t *testing.T) {
+	stored := map[string]ocispec.Descriptor{}
+	contents := map[string][]byte{}
+	add := func(kind, mediaType string, value any) ocispec.Descriptor {
+		data, isBytes := value.([]byte)
+		if !isBytes {
+			data = mustJSON(t, value)
+		}
+		d := content.NewDescriptorFromBytes(mediaType, data)
+		stored[kind+"/"+d.Digest.String()], contents[kind+"/"+d.Digest.String()] = d, data
+		return d
+	}
+	client := &http.Client{Transport: clientutil.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		rec, key := httptest.NewRecorder(), strings.TrimPrefix(r.URL.Path, "/v2/orders/")
+		switch r.Method {
+		case http.MethodPost:
+			rec.Header().Set("Location", r.URL.Path+"1")
+			rec.WriteHeader(http.StatusAccepted)
+		case http.MethodPut:
+			kind, _, _ := strings.Cut(key, "/")
+			add(kind, r.Header.Get("Content-Type"), must(io.ReadAll(r.Body))(t))
+			rec.WriteHeader(http.StatusCreated)
+		default:
+			d, found := stored[key]
+			if !found {
+				rec.WriteHeader(http.StatusNotFound)
+				break
+			}
+			rec.Header().Set("Content-Type", d.MediaType)
+			rec.Header().Set("Content-Length", fmt.Sprint(d.Size))
+			rec.Header().Set("Docker-Content-Digest", d.Digest.String())
+			if r.Method == http.MethodGet {
+				_, _ = rec.Write(contents[key])
+			}
+		}
+		resp := rec.Result()
+		resp.Request = r
+		return resp, nil
+	})}
+	platform := ocispec.Platform{OS: "linux", Architecture: "arm64"}
+	image := add("manifests", ocispec.MediaTypeImageManifest, ocispec.Manifest{Config: add("blobs", ocispec.MediaTypeImageConfig, ocispec.Image{Platform: platform})})
+	attestation := add("manifests", ocispec.MediaTypeImageManifest, ocispec.Manifest{Annotations: map[string]string{"vnd.docker.reference.type": "attestation-manifest"}})
+	listed := image
+	listed.Platform = &platform
+	index := add("manifests", ocispec.MediaTypeImageIndex, ocispec.Index{Manifests: []ocispec.Descriptor{listed, attestation}, Annotations: map[string]string{"kept": "yes"}})
+	document := must(NewDocument(ordersMetadata()))(t)
+	for name, built := range map[string]ocispec.Descriptor{"an index": index, "one manifest": image} {
+		t.Run(name, func(t *testing.T) {
+			pinned := "images.example/orders@" + built.Digest.String()
+			for range 2 { // The second time, the image has a contract already.
+				pinned = must(AddDocument(t.Context(), pinned, document, client))(t)
+			}
+			repository := must(ImageRepository(pinned, client))(t)
+			descriptor := must(repository.Resolve(t.Context(), pinned))(t)
+			if read := must(ReadDocument(t.Context(), repository, descriptor))(t); read == nil || read.Digest != document.Digest {
+				t.Fatalf("read %+v, want the document that was added", read)
+			}
+			var written ocispec.Index
+			ok(t, ociimage.FetchJSON(t.Context(), repository, descriptor, &written))
+			want := []digest.Digest{image.Digest}
+			if built.Digest == index.Digest {
+				want = append(want, attestation.Digest)
+			}
+			var got []digest.Digest
+			for _, manifest := range written.Manifests[:len(written.Manifests)-1] {
+				got = append(got, manifest.Digest)
+			}
+			last := written.Manifests[len(written.Manifests)-1]
+			if !slices.Equal(got, want) || last.ArtifactType != ociimage.ContractMediaType || !reflect.DeepEqual(written.Manifests[0].Platform, &platform) || (built.Digest == index.Digest) != (written.Annotations["kept"] == "yes") {
+				t.Fatalf("index = %+v, want the image's manifests and one contract", written)
 			}
 		})
 	}

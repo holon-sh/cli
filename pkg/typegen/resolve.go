@@ -37,6 +37,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/registry/remote"
 	"oras.land/oras-go/v2/registry/remote/auth"
 	"oras.land/oras-go/v2/registry/remote/credentials"
@@ -1058,6 +1059,66 @@ func ReadDocument(ctx context.Context, repository *remote.Repository, descriptor
 		return FetchDocument(ctx, repository.Blobs(), ref)
 	}
 	return nil, nil
+}
+
+// WriteDocument pushes metadata's document, and those of documents that it requires, to repository. It returns an index of
+// image's manifests and them, which ReadDocument reads the document from.
+func WriteDocument(ctx context.Context, repository oras.Target, image ocispec.Descriptor, metadata *Metadata, documents map[string]*Document) (ocispec.Descriptor, error) {
+	own, err := NewDocument(metadata)
+	if err != nil {
+		return ocispec.Descriptor{}, err
+	}
+	contents := []*Document{own}
+	for _, alias := range slices.Sorted(maps.Keys(metadata.Requires)) {
+		contents = append(contents, documents[metadata.Requires[alias]])
+	}
+	var layers []ocispec.Descriptor
+	for _, doc := range contents {
+		layer, err := oras.PushBytes(ctx, repository, ociimage.ContractMediaType, doc.Data)
+		if err != nil {
+			return ocispec.Descriptor{}, err
+		}
+		layers = append(layers, layer)
+	}
+	contract, err := oras.PackManifest(ctx, repository, oras.PackManifestVersion1_1, ociimage.ContractMediaType, oras.PackManifestOptions{
+		Layers: layers, ManifestAnnotations: map[string]string{ocispec.AnnotationCreated: "1970-01-01T00:00:00Z"},
+	})
+	if err != nil {
+		return ocispec.Descriptor{}, err
+	}
+	contract.Platform = &ocispec.Platform{OS: "unknown", Architecture: "unknown"}
+	index := ocispec.Index{Manifests: []ocispec.Descriptor{image}}
+	if ociimage.IsIndexType(image.MediaType) {
+		if err := ociimage.FetchJSON(ctx, repository, image, &index); err != nil {
+			return ocispec.Descriptor{}, err
+		}
+		index.Manifests = slices.DeleteFunc(index.Manifests, func(m ocispec.Descriptor) bool { return m.ArtifactType == ociimage.ContractMediaType })
+	}
+	index.SchemaVersion, index.MediaType, index.Manifests = 2, ocispec.MediaTypeImageIndex, append(index.Manifests, contract)
+	index.Annotations = maps.Collect(maps.All(index.Annotations))
+	index.Annotations[ociimage.DigestAnnotation] = own.Digest
+	data, _ := json.Marshal(index)
+	return oras.PushBytes(ctx, repository, ocispec.MediaTypeImageIndex, data)
+}
+
+// AddDocument gives image, which was built elsewhere, document as its contract. It returns the name of the image that
+// has it.
+func AddDocument(ctx context.Context, image string, document *Document, client *http.Client) (string, error) {
+	repository, err := ImageRepository(image, client)
+	if err != nil {
+		return "", err
+	}
+	descriptor, err := repository.Resolve(ctx, image)
+	if err == nil && ociimage.IsManifestType(descriptor.MediaType) {
+		descriptor, err = ociimage.WithPlatform(ctx, repository, descriptor)
+	}
+	if err == nil {
+		descriptor, err = WriteDocument(ctx, repository, descriptor, &Metadata{Identity: document.Identity, Schema: document.Schema}, nil)
+	}
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", image, err)
+	}
+	return repository.Reference.String() + "@" + descriptor.Digest.String(), nil
 }
 
 func liveContract(ctx context.Context, location string, identity *Identity, client *http.Client) (*Document, error) {
