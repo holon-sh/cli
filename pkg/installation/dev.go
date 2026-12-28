@@ -278,6 +278,7 @@ type devLoop struct {
 	hooked             map[string]string
 	prepared           map[string]*typegen.Prepared
 	served             map[string]bool
+	sources            map[string]string // the contractSource that this run last started each app from
 	unlock             func()
 }
 
@@ -611,7 +612,7 @@ func (d *devLoop) clearSeeded() bool {
 }
 
 func (d *devLoop) generate(ctx context.Context) error {
-	failed := map[string]bool{}
+	failed, tried := map[string]bool{}, map[string]bool{}
 restart:
 	for {
 		served, pending := map[string]*typegen.Served{}, map[string]bool{}
@@ -643,6 +644,14 @@ restart:
 			for _, app := range d.manifest.Apps {
 				if !pending[app.Name] || blocked(app) {
 					continue
+				}
+				// The next pass reads the contract that the app then serves, and reloads it if that is not the expected one.
+				if served[app.Name] == nil && !tried[app.Name] {
+					tried[app.Name] = true
+					if contract := d.expectedContract(ctx, app); contract != nil && d.startExpecting(ctx, app, contract) {
+						progressed = true
+						continue
+					}
 				}
 				prepared, err := prepareContracts(ctx, []manifestApp{app}, d.session.Apps, d.buildOptions, d.session.Name, served, nil)
 				if err != nil {
@@ -682,6 +691,9 @@ restart:
 			}
 			if !d.reload(ctx, apps) {
 				return errUnstarted
+			}
+			for _, app := range apps {
+				d.keepContract(app, served[app.Name])
 			}
 		}
 		if len(failed) > 0 {
@@ -783,6 +795,9 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 		delete(d.hooked, app.Name)
 	} else {
 		d.hooked[app.Name] = fp
+	}
+	if !page {
+		d.sources[app.Name] = contractSource(files, steps.Page)
 	}
 	_, _ = io.WriteString(d.output.logs(), result.Output)
 	return nil
