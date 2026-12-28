@@ -64,6 +64,7 @@ type Options struct {
 	Stdout, Stderr io.Writer
 	SignIn         SignIn
 	AppContract    AppContract
+	Identity       *Identity // names the contract of a server that is read while it runs, in place of what it reports of itself
 	Run            func(ctx context.Context, language, toolingDir, clientsDir string, args []string, stdout io.Writer) error
 }
 
@@ -828,7 +829,7 @@ func ResolveDocument(ctx context.Context, source Source, options Options) (*Docu
 	case Registry:
 		return resolveRegistry(ctx, server, o)
 	case Endpoint:
-		return liveContract(ctx, string(server), nil, endpointClient(source.Alias, server, o))
+		return liveContract(ctx, string(server), o.Identity, endpointClient(source.Alias, server, o))
 	case OpenAPI:
 		return compileOpenAPI(ctx, server)
 	case Installed:
@@ -1062,8 +1063,8 @@ func ReadDocument(ctx context.Context, repository *remote.Repository, descriptor
 }
 
 // WriteDocument pushes metadata's document, and those of documents that it requires, to repository. It returns an index of
-// image's manifests and them, which ReadDocument reads the document from.
-func WriteDocument(ctx context.Context, repository oras.Target, image ocispec.Descriptor, metadata *Metadata, documents map[string]*Document) (ocispec.Descriptor, error) {
+// index's manifests and them, which ReadDocument reads the document from.
+func WriteDocument(ctx context.Context, repository oras.Target, index ocispec.Index, metadata *Metadata, documents map[string]*Document) (ocispec.Descriptor, error) {
 	own, err := NewDocument(metadata)
 	if err != nil {
 		return ocispec.Descriptor{}, err
@@ -1087,44 +1088,30 @@ func WriteDocument(ctx context.Context, repository oras.Target, image ocispec.De
 		return ocispec.Descriptor{}, err
 	}
 	contract.Platform = &ocispec.Platform{OS: "unknown", Architecture: "unknown"}
-	index := ocispec.Index{Manifests: []ocispec.Descriptor{image}}
-	if ociimage.IsIndexType(image.MediaType) {
-		if err := ociimage.FetchJSON(ctx, repository, image, &index); err != nil {
-			return ocispec.Descriptor{}, err
-		}
-		index.Manifests = slices.DeleteFunc(index.Manifests, func(m ocispec.Descriptor) bool { return m.ArtifactType == ociimage.ContractMediaType })
-	}
-	index.SchemaVersion, index.MediaType, index.Manifests = 2, ocispec.MediaTypeImageIndex, append(index.Manifests, contract)
-	index.Annotations = maps.Collect(maps.All(index.Annotations))
-	index.Annotations[ociimage.DigestAnnotation] = own.Digest
-	data, _ := json.Marshal(index)
-	return oras.PushBytes(ctx, repository, ocispec.MediaTypeImageIndex, data)
+	annotations := map[string]string{}
+	maps.Copy(annotations, index.Annotations)
+	annotations[ociimage.DigestAnnotation] = own.Digest
+	return oras.PushBytes(ctx, repository, ocispec.MediaTypeImageIndex, ociimage.IndexBytes("", append(index.Manifests, contract), annotations))
 }
 
-// AddDocument gives image, which was built elsewhere, source's document as its contract. A registry entry's image has to
-// name that entry, and a running server reports what its author wrote, so its contract takes the name and version of the
-// working directory's server.json where there is one. It returns the name of the image that has the contract.
-func AddDocument(ctx context.Context, image string, source Source, document *Document, client *http.Client) (string, error) {
-	metadata := &Metadata{Identity: document.Identity, Schema: document.Schema}
-	if _, running := source.Server.(Endpoint); running {
-		published, err := Descriptor(".")
-		if err != nil {
-			return "", err
-		}
-		if published != nil {
-			metadata.Identity = Identity{Name: published.Name, Version: published.Version}
-		}
-	}
+// AddDocument gives image, which was built elsewhere, document as its contract in place of one that it has. It returns
+// the name of the image that has the contract.
+func AddDocument(ctx context.Context, image string, document *Document, client *http.Client) (string, error) {
 	repository, err := ImageRepository(image, client)
 	if err != nil {
 		return "", err
 	}
 	descriptor, err := repository.Resolve(ctx, image)
-	if err == nil && ociimage.IsManifestType(descriptor.MediaType) {
+	var index ocispec.Index
+	if err == nil && ociimage.IsIndexType(descriptor.MediaType) {
+		err = ociimage.FetchJSON(ctx, repository, descriptor, &index)
+		index.Manifests = slices.DeleteFunc(index.Manifests, func(m ocispec.Descriptor) bool { return m.ArtifactType == ociimage.ContractMediaType })
+	} else if err == nil {
 		descriptor, err = ociimage.WithPlatform(ctx, repository, descriptor)
+		index.Manifests = []ocispec.Descriptor{descriptor}
 	}
 	if err == nil {
-		descriptor, err = WriteDocument(ctx, repository, descriptor, metadata, nil)
+		descriptor, err = WriteDocument(ctx, repository, index, &Metadata{Identity: document.Identity, Schema: document.Schema}, nil)
 	}
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", image, err)

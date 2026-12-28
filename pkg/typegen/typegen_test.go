@@ -31,6 +31,7 @@ import (
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/santhosh-tekuri/jsonschema/v6"
+	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/content"
 )
 
@@ -173,11 +174,18 @@ func imageTransport(t *testing.T, metadata *Metadata, auth, corrupt bool) http.R
 			t.Errorf("image dependency requested a different registry: %s", r.URL)
 			return nil, fmt.Errorf("unexpected registry request: %s", r.URL)
 		}
-		{
-			d, found := docs[filepath.Base(r.URL.Path)]
-			if !found {
-				return nil, fmt.Errorf("unexpected OCI document: %s", r.URL)
-			}
+		switch d, found := docs[filepath.Base(r.URL.Path)]; {
+		case r.Method == http.MethodPost:
+			rec.Header().Set("Location", r.URL.Path+"1")
+			rec.WriteHeader(http.StatusAccepted)
+		case r.Method == http.MethodPut:
+			data := must(io.ReadAll(r.Body))(t)
+			pushed := content.NewDescriptorFromBytes(r.Header.Get("Content-Type"), data)
+			docs[pushed.Digest.String()] = doc{pushed, data}
+			rec.WriteHeader(http.StatusCreated)
+		case !found:
+			rec.WriteHeader(http.StatusNotFound)
+		default:
 			body := d.data
 			if corrupt && strings.Contains(r.URL.Path, "/blobs/") {
 				body = bytes.Replace(body, []byte("lookup"), []byte("broken"), 1)
@@ -1095,8 +1103,9 @@ func TestEndpointResolution(t *testing.T) {
 
 	meta := must(ResolveDocument(t.Context(), Source{Server: Endpoint("https://live.example")}, Options{HTTPClient: client}))(t)
 	bare := must(ResolveDocument(t.Context(), Source{Server: Endpoint("https://bare.example")}, Options{HTTPClient: client}))(t)
-	if meta.Identity != (Identity{"Orders Live", "99"}) || bare.Identity != (Identity{"bare", "0.0.0"}) {
-		t.Fatalf("identities: %+v, %+v", meta.Identity, bare.Identity)
+	named := must(ResolveDocument(t.Context(), Source{Server: Endpoint("https://live.example")}, Options{HTTPClient: client, Identity: &Identity{"example.com/orders", "1.0.0"}}))(t)
+	if meta.Identity != (Identity{"Orders Live", "99"}) || bare.Identity != (Identity{"bare", "0.0.0"}) || named.Identity != (Identity{"example.com/orders", "1.0.0"}) {
+		t.Fatalf("identities: %+v, %+v, %+v", meta.Identity, bare.Identity, named.Identity)
 	}
 	if resources := string(mustJSON(t, meta.Schema.Resources)); resources != `[{"uri":"orders://typed","outputSchema":{"type":"string"}},{"uri":"orders://untyped","outputSchema":{}}]` {
 		t.Fatalf("resource schemas: %s", resources)
@@ -1186,88 +1195,38 @@ func TestRegistrySourceResolution(t *testing.T) {
 
 // TestAddDocument gives an image that docker pushed a contract, and reads it back as a registry source does.
 func TestAddDocument(t *testing.T) {
-	stored := map[string]ocispec.Descriptor{}
-	contents := map[string][]byte{}
-	add := func(kind, mediaType string, value any) ocispec.Descriptor {
-		data, isBytes := value.([]byte)
-		if !isBytes {
-			data = mustJSON(t, value)
-		}
-		d := content.NewDescriptorFromBytes(mediaType, data)
-		stored[kind+"/"+d.Digest.String()], contents[kind+"/"+d.Digest.String()] = d, data
-		return d
+	client := &http.Client{Transport: imageTransport(t, nil, false, false)}
+	docker := must(Repository("images.example/orders", client, nil))(t)
+	push := func(mediaType string, value any) ocispec.Descriptor {
+		return must(oras.PushBytes(t.Context(), docker, mediaType, mustJSON(t, value)))(t)
 	}
-	client := &http.Client{Transport: clientutil.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
-		rec, key := httptest.NewRecorder(), strings.TrimPrefix(r.URL.Path, "/v2/orders/")
-		switch r.Method {
-		case http.MethodPost:
-			rec.Header().Set("Location", r.URL.Path+"1")
-			rec.WriteHeader(http.StatusAccepted)
-		case http.MethodPut:
-			kind, _, _ := strings.Cut(key, "/")
-			add(kind, r.Header.Get("Content-Type"), must(io.ReadAll(r.Body))(t))
-			rec.WriteHeader(http.StatusCreated)
-		default:
-			d, found := stored[key]
-			if !found {
-				rec.WriteHeader(http.StatusNotFound)
-				break
-			}
-			rec.Header().Set("Content-Type", d.MediaType)
-			rec.Header().Set("Content-Length", fmt.Sprint(d.Size))
-			rec.Header().Set("Docker-Content-Digest", d.Digest.String())
-			if r.Method == http.MethodGet {
-				_, _ = rec.Write(contents[key])
-			}
-		}
-		resp := rec.Result()
-		resp.Request = r
-		return resp, nil
-	})}
 	platform := ocispec.Platform{OS: "linux", Architecture: "arm64"}
-	image := add("manifests", ocispec.MediaTypeImageManifest, ocispec.Manifest{Config: add("blobs", ocispec.MediaTypeImageConfig, ocispec.Image{Platform: platform})})
-	attestation := add("manifests", ocispec.MediaTypeImageManifest, ocispec.Manifest{Annotations: map[string]string{"vnd.docker.reference.type": "attestation-manifest"}})
-	listed := image
-	listed.Platform = &platform
-	index := add("manifests", ocispec.MediaTypeImageIndex, ocispec.Index{Manifests: []ocispec.Descriptor{listed, attestation}, Annotations: map[string]string{"kept": "yes"}})
-	reported := ordersMetadata()
-	reported.Identity = Identity{"orders", unversioned} // A server need not tell of itself what its registry entry names it.
-	document, published := must(NewDocument(reported))(t), must(NewDocument(ordersMetadata()))(t)
-	release := t.TempDir()
-	put(t, release, "server.json", `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`)
-	t.Chdir(release)
+	image := push(ocispec.MediaTypeImageManifest, ocispec.Manifest{Config: push(ocispec.MediaTypeImageConfig, ocispec.Image{Platform: platform})})
+	image.Platform = &platform
+	attestation := push(ocispec.MediaTypeImageManifest, ocispec.Manifest{Annotations: map[string]string{"vnd.docker.reference.type": "attestation-manifest"}})
+	index := push(ocispec.MediaTypeImageIndex, ocispec.Index{Manifests: []ocispec.Descriptor{image, attestation}, Annotations: map[string]string{"kept": "yes"}})
+	stale, document := must(NewDocument(&Metadata{Identity: Identity{"stale", unversioned}}))(t), must(NewDocument(ordersMetadata()))(t)
 	for _, tc := range []struct {
 		name   string
 		built  ocispec.Descriptor
-		server Server
-		want   *Document
+		pushed []ocispec.Descriptor
+		kept   string
 	}{
-		{"an index, of a project elsewhere", index, Path{Dir: t.TempDir()}, document},
-		{"one manifest, of a running server that server.json names", image, Endpoint("http://localhost:3000/mcp"), published},
+		{"an index", index, []ocispec.Descriptor{image, attestation}, "yes"},
+		{"one manifest", image, []ocispec.Descriptor{image}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			built, pinned := tc.built, "images.example/orders@"+tc.built.Digest.String()
-			for range 2 { // The second time, the image has a contract already.
-				pinned = must(AddDocument(t.Context(), pinned, Source{Server: tc.server}, document, client))(t)
-			}
+			pinned := must(AddDocument(t.Context(), "images.example/orders@"+tc.built.Digest.String(), stale, client))(t)
+			pinned = must(AddDocument(t.Context(), pinned, document, client))(t) // It replaces the contract that the image has.
 			repository := must(ImageRepository(pinned, client))(t)
 			descriptor := must(repository.Resolve(t.Context(), pinned))(t)
-			if read := must(ReadDocument(t.Context(), repository, descriptor))(t); read == nil || read.Digest != tc.want.Digest {
-				t.Fatalf("read %+v, want %+v", read, tc.want.Metadata)
+			if read := must(ReadDocument(t.Context(), repository, descriptor))(t); read == nil || read.Digest != document.Digest {
+				t.Fatalf("read %+v, want the document that was added last", read)
 			}
 			var written ocispec.Index
 			ok(t, ociimage.FetchJSON(t.Context(), repository, descriptor, &written))
-			want := []digest.Digest{image.Digest}
-			if built.Digest == index.Digest {
-				want = append(want, attestation.Digest)
-			}
-			var got []digest.Digest
-			for _, manifest := range written.Manifests[:len(written.Manifests)-1] {
-				got = append(got, manifest.Digest)
-			}
-			last := written.Manifests[len(written.Manifests)-1]
-			if !slices.Equal(got, want) || last.ArtifactType != ociimage.ContractMediaType || !reflect.DeepEqual(written.Manifests[0].Platform, &platform) || (built.Digest == index.Digest) != (written.Annotations["kept"] == "yes") {
-				t.Fatalf("index = %+v, want the image's manifests and one contract", written)
+			if n := len(tc.pushed); len(written.Manifests) != n+1 || !reflect.DeepEqual(written.Manifests[:n], tc.pushed) || written.Annotations["kept"] != tc.kept {
+				t.Fatalf("index = %+v, want what docker pushed and one contract", written)
 			}
 		})
 	}

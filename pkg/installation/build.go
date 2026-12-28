@@ -909,7 +909,7 @@ func (b *buildSession) buildSource(ctx context.Context, src *sourceBuild, prepar
 			return ocispec.Descriptor{}, fmt.Errorf("read the image the build made: %w", err)
 		}
 		if meta != nil {
-			return typegen.WriteDocument(ctx, repository, manifest, meta, prepared.Documents())
+			return typegen.WriteDocument(ctx, repository, ocispec.Index{Manifests: []ocispec.Descriptor{manifest}}, meta, prepared.Documents())
 		}
 		return oras.PushBytes(ctx, repository, ocispec.MediaTypeImageIndex, ociimage.IndexBytes("", []ocispec.Descriptor{manifest}, nil))
 	})

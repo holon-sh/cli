@@ -474,12 +474,20 @@ func newTypes(resolveApp appResolver) *cobra.Command {
 					return errors.New("--contract takes one SERVER and nothing else")
 				}
 				source, err := typegen.ParseSource(contract)
+				options, toImage := typegen.Options{Stderr: cmd.ErrOrStderr()}, cmd.Flags().Changed("image")
+				if err == nil && toImage {
+					// The registry entry that names the image is published from the server.json here.
+					var published *mcpregistry.Descriptor
+					if published, err = typegen.Descriptor("."); published != nil {
+						options.Identity = &typegen.Identity{Name: published.Name, Version: published.Version}
+					}
+				}
 				var document *typegen.Document
 				if err == nil {
-					document, err = typegen.ResolveDocument(cmd.Context(), source, typegen.Options{Stderr: cmd.ErrOrStderr()})
+					document, err = typegen.ResolveDocument(cmd.Context(), source, options)
 				}
-				if err == nil && cmd.Flags().Changed("image") {
-					if image, err = typegen.AddDocument(cmd.Context(), image, source, document, nil); err == nil {
+				if err == nil && toImage {
+					if image, err = typegen.AddDocument(cmd.Context(), image, document, nil); err == nil {
 						_, err = fmt.Fprintln(cmd.OutOrStdout(), image)
 					}
 					return err
