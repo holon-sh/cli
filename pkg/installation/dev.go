@@ -298,6 +298,8 @@ func (h heldSource) changesPage(next heldSource) bool {
 type baseOverlay struct {
 	ocispec.Descriptor
 	Files map[string]string // the sourceEntry at each path
+	// Served is what the app listed when it last ran, which a new session's first reload prepares its clients from.
+	Served *typegen.Served `json:",omitempty"`
 }
 
 type sessionRead struct {
@@ -614,7 +616,7 @@ func (d *devLoop) generate(ctx context.Context) error {
 	failed := map[string]bool{}
 restart:
 	for {
-		served, pending := map[string]*typegen.Served{}, map[string]bool{}
+		served, pending, guessed := map[string]*typegen.Served{}, map[string]bool{}, map[string]bool{}
 		for _, app := range d.manifest.Apps {
 			if failed[app.Name] {
 				continue
@@ -628,6 +630,11 @@ restart:
 			}
 			if app.Path != "" && d.sent[app.Name] == (heldSource{}) {
 				pending[app.Name] = true
+				// The app is likely to serve what it did in an earlier session. Where it does not start with that, it goes without.
+				if base := d.bases[app.Name]; served[app.Name] == nil && base.Served != nil {
+					served[app.Name], guessed[app.Name], base.Served = base.Served, true, nil
+					d.bases[app.Name] = base
+				}
 			}
 		}
 		blocked := func(app manifestApp) bool {
@@ -656,6 +663,9 @@ restart:
 				}
 				d.prepared[app.Name], d.served[app.Name] = prepared, served[app.Name] != nil
 				if !d.reload(ctx, []manifestApp{app}) {
+					if guessed[app.Name] {
+						continue restart
+					}
 					failed[app.Name] = true
 					continue
 				}
@@ -686,6 +696,12 @@ restart:
 		}
 		if len(failed) > 0 {
 			return errUnstarted
+		}
+		for app, answer := range served {
+			if base, pushed := d.bases[app]; pushed {
+				base.Served = answer
+				d.bases[app] = base
+			}
 		}
 		return nil
 	}
@@ -838,7 +854,7 @@ func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]s
 		return err
 	}
 	reload.Source, reload.Base = overlay.Digest.String(), ""
-	base := baseOverlay{overlay.Descriptor, map[string]string{}}
+	base := baseOverlay{overlay.Descriptor, map[string]string{}, nil}
 	for name, file := range files {
 		base.Files[name] = fmt.Sprint(file.sourceEntry)
 	}

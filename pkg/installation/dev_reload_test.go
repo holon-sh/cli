@@ -983,6 +983,41 @@ func TestDevSessionLifecycle(t *testing.T) {
 	})
 }
 
+// TestDevStartsAnAppOnceInANewSession is of sessions after one in which the app ran.
+func TestDevStartsAnAppOnceInANewSession(t *testing.T) {
+	for _, tc := range []struct {
+		name, tools string
+		reload      http.HandlerFunc
+		asks        string
+	}{
+		{name: "that serves the same", tools: "first", asks: "[hook page/alpha/]"},
+		{name: "unless it serves something else", tools: "second", asks: "[hook page/alpha/] [page/alpha/]"},
+		{name: "or does not start with what it served before", tools: "first", reload: failInstall, asks: "[hook page/alpha/] [hook] [page/alpha/]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withReload(t, true, []map[string]string{pagedApp}, func(t *testing.T, f *reloadFixture) {
+				ok(t, f.stop())
+				for _, record := range must(filepath.Glob(filepath.Join(f.harness.run.Auth.ConfigDir, "*", "*.dev-session")))(t) {
+					ok(t, os.Remove(record))
+				}
+				testfiles.Write(t, f.root, map[string]string{"alpha/tools.py": tc.tools})
+				f.update(func() { f.reload = tc.reload })
+				before := len(f.reloadRequests())
+				f.start()
+				f.watching()
+				ok(t, f.stop())
+				reloads := f.reloadRequests()[before:]
+				if got := asks(reloads, ""); f.creates != 2 || got != tc.asks || !strings.Contains(f.stdout.String(), "\nReady\n") {
+					t.Fatalf("session %d started with %s, want %s; stderr=%q", f.creates, got, tc.asks, f.stderr.String())
+				}
+				if last := reloads[len(reloads)-1]; !hasClient(last.files, "generated/holon-ui", "lookup_"+tc.tools) {
+					t.Fatalf("the page has no client of what the app serves: %q", last.files)
+				}
+			})
+		})
+	}
+}
+
 func TestDevSendsClientsAndPagesOnFirstStart(t *testing.T) {
 	type send struct{ clients, page bool }
 	for _, tc := range []struct {
