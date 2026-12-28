@@ -645,16 +645,16 @@ func TestParseAndRequiredSources(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			put(t, root, "server.json", tc.data)
-			requires, err := Requires(root)
+			d, err := Descriptor(root)
 			if tc.want == nil {
 				if err == nil {
-					t.Fatalf("Requires accepted %s", tc.data)
+					t.Fatalf("Descriptor accepted %s", tc.data)
 				}
 				return
 			}
 			ok(t, err)
 			got := map[string]Source{}
-			for alias, req := range requires {
+			for alias, req := range d.Requires {
 				got[alias] = must(RequiredSource(alias, req, Path{}))(t)
 			}
 			if !maps.Equal(got, tc.want) {

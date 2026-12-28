@@ -413,14 +413,6 @@ func AppConsumer(name, dir string) (*Consumer, error) {
 	return &Consumer{Name: name, Dir: dir, Targets: targets, Server: own}, nil
 }
 
-func Requires(dir string) (map[string]mcpregistry.Requirement, error) {
-	d, err := Descriptor(dir)
-	if err != nil || d == nil {
-		return nil, err
-	}
-	return d.Requires, nil
-}
-
 func RequiredSource(alias string, r mcpregistry.Requirement, p Path) (Source, error) {
 	source, err := Source{Alias: alias}, error(nil)
 	if !appName.MatchString(alias) || len(alias) > 49 {
