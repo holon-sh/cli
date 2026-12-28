@@ -30,6 +30,7 @@ import (
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/santhosh-tekuri/jsonschema/v6"
+	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/content"
 )
 
@@ -172,11 +173,18 @@ func imageTransport(t *testing.T, metadata *Metadata, auth, corrupt bool) http.R
 			t.Errorf("image dependency requested a different registry: %s", r.URL)
 			return nil, fmt.Errorf("unexpected registry request: %s", r.URL)
 		}
-		{
-			d, found := docs[filepath.Base(r.URL.Path)]
-			if !found {
-				return nil, fmt.Errorf("unexpected OCI document: %s", r.URL)
-			}
+		switch d, found := docs[filepath.Base(r.URL.Path)]; {
+		case r.Method == http.MethodPost:
+			rec.Header().Set("Location", r.URL.Path+"1")
+			rec.WriteHeader(http.StatusAccepted)
+		case r.Method == http.MethodPut:
+			data := must(io.ReadAll(r.Body))(t)
+			pushed := content.NewDescriptorFromBytes(r.Header.Get("Content-Type"), data)
+			docs[pushed.Digest.String()] = doc{pushed, data}
+			rec.WriteHeader(http.StatusCreated)
+		case !found:
+			rec.WriteHeader(http.StatusNotFound)
+		default:
 			body := d.data
 			if corrupt && strings.Contains(r.URL.Path, "/blobs/") {
 				body = bytes.Replace(body, []byte("lookup"), []byte("broken"), 1)
@@ -1101,8 +1109,9 @@ func TestEndpointResolution(t *testing.T) {
 
 	meta := must(ResolveDocument(t.Context(), Source{Server: Endpoint("https://live.example")}, Options{HTTPClient: client}))(t)
 	bare := must(ResolveDocument(t.Context(), Source{Server: Endpoint("https://bare.example")}, Options{HTTPClient: client}))(t)
-	if meta.Identity != (Identity{"Orders Live", "99"}) || bare.Identity != (Identity{"bare", "0.0.0"}) {
-		t.Fatalf("identities: %+v, %+v", meta.Identity, bare.Identity)
+	named := must(ResolveDocument(t.Context(), Source{Server: Endpoint("https://live.example")}, Options{HTTPClient: client, Identity: &Identity{"example.com/orders", "1.0.0"}}))(t)
+	if meta.Identity != (Identity{"Orders Live", "99"}) || bare.Identity != (Identity{"bare", "0.0.0"}) || named.Identity != (Identity{"example.com/orders", "1.0.0"}) {
+		t.Fatalf("identities: %+v, %+v, %+v", meta.Identity, bare.Identity, named.Identity)
 	}
 	if resources := string(mustJSON(t, meta.Schema.Resources)); resources != `[{"uri":"orders://typed","outputSchema":{"type":"string"}},{"uri":"orders://untyped","outputSchema":{}}]` {
 		t.Fatalf("resource schemas: %s", resources)
@@ -1185,6 +1194,34 @@ func TestRegistrySourceResolution(t *testing.T) {
 			}
 			if tc.tool == "lookup" && (digestRef != digest.FromBytes(original).String() || !bytes.Equal(doc.Data, original)) {
 				t.Fatal("dependency was not pinned to the registry's blob bytes")
+			}
+		})
+	}
+}
+
+func TestAddDocument(t *testing.T) {
+	client := &http.Client{Transport: imageTransport(t, nil, false, false)}
+	docker := must(Repository("images.example/orders", client, nil))(t)
+	push := func(mediaType string, value any) ocispec.Descriptor {
+		return must(oras.PushBytes(t.Context(), docker, mediaType, mustJSON(t, value)))(t)
+	}
+	platform := ocispec.Platform{OS: "linux", Architecture: "arm64"}
+	image := push(ocispec.MediaTypeImageManifest, ocispec.Manifest{Config: push(ocispec.MediaTypeImageConfig, ocispec.Image{Platform: platform})})
+	image.Platform = &platform
+	index := push(ocispec.MediaTypeImageIndex, ocispec.Index{Manifests: []ocispec.Descriptor{image}})
+	stale, document := must(NewDocument(&Metadata{Identity: Identity{"stale", unversioned}}))(t), must(NewDocument(ordersMetadata()))(t)
+	for name, built := range map[string]ocispec.Descriptor{"an index": index, "one manifest": image} {
+		t.Run(name, func(t *testing.T) {
+			pinned := must(AddDocument(t.Context(), "images.example/orders@"+built.Digest.String(), stale, client))(t)
+			pinned = must(AddDocument(t.Context(), pinned, document, client))(t)
+			repository, descriptor, read, err := ImageDocument(t.Context(), pinned, client)
+			if ok(t, err); read == nil || read.Digest != document.Digest {
+				t.Fatalf("read %+v, want the document that was added last", read)
+			}
+			var written ocispec.Index
+			ok(t, ociimage.FetchJSON(t.Context(), repository, descriptor, &written))
+			if !slices.ContainsFunc(written.Manifests, func(m ocispec.Descriptor) bool { return m.Digest == image.Digest }) {
+				t.Fatalf("index = %+v, want the image that docker pushed", written)
 			}
 		})
 	}

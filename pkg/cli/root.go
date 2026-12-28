@@ -445,7 +445,7 @@ func NewCommand(version string, signIn typegen.SignIn, resolveApp appResolver) *
 func newTypes(resolveApp appResolver) *cobra.Command {
 	types := &cobra.Command{Use: "types", Short: "Generate and check typed MCP clients and print MCP contracts", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() }}
 	var verbose bool
-	var contract, output string
+	var contract, output, image string
 	var servers []string
 	generate := &cobra.Command{
 		Use: "generate [DIR]", Short: "Generate typed clients for MCP servers", Long: "Generate typed clients for MCP servers.\n\n" + dependencyHelp,
@@ -456,9 +456,22 @@ func newTypes(resolveApp appResolver) *cobra.Command {
 					return errors.New("--contract takes one SERVER and nothing else")
 				}
 				source, err := typegen.ParseSource(contract)
+				options, toImage := typegen.Options{Stderr: cmd.ErrOrStderr()}, cmd.Flags().Changed("image")
+				if err == nil && toImage {
+					var published *mcpregistry.Descriptor
+					if published, err = typegen.Descriptor("."); published != nil {
+						options.Identity = &typegen.Identity{Name: published.Name, Version: published.Version}
+					}
+				}
 				var document *typegen.Document
 				if err == nil {
-					document, err = typegen.ResolveDocument(cmd.Context(), source, typegen.Options{Stderr: cmd.ErrOrStderr()})
+					document, err = typegen.ResolveDocument(cmd.Context(), source, options)
+				}
+				if err == nil && toImage {
+					if image, err = typegen.AddDocument(cmd.Context(), image, document, nil); err == nil {
+						_, err = fmt.Fprintln(cmd.OutOrStdout(), image)
+					}
+					return err
 				}
 				var buf bytes.Buffer
 				if err == nil {
@@ -473,8 +486,8 @@ func newTypes(resolveApp appResolver) *cobra.Command {
 				_, err = cmd.OutOrStdout().Write(buf.Bytes())
 				return err
 			}
-			if output != "" {
-				return errors.New("--output writes a --contract document")
+			if output != "" || image != "" {
+				return errors.New("--output and --image take a --contract document")
 			}
 			progress := io.Discard
 			if verbose {
@@ -486,6 +499,8 @@ func newTypes(resolveApp appResolver) *cobra.Command {
 	}
 	generate.Flags().StringVar(&contract, "contract", "", "Print one server's MCP contract instead of generating")
 	generate.Flags().StringVarP(&output, "output", "o", "", "Write the --contract document to FILE, such as holon-contract.json")
+	generate.Flags().StringVar(&image, "image", "", "Give IMAGE, which docker built and pushed, the --contract document, and print the image that has it")
+	generate.MarkFlagsMutuallyExclusive("output", "image")
 	serverFlag(generate, &servers)
 	generate.Flags().BoolVarP(&verbose, "verbose", "v", false, "Show generation details")
 	types.AddCommand(generate, newCheck("Type-check the project's calls to MCP servers",
