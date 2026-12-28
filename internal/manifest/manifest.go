@@ -46,7 +46,7 @@ func CanonicalOrigin(raw string) (string, error) {
 }
 
 func Read(file string) (Spec, error) {
-	data, err := clientutil.ReadRegularFile(file, "manifest", 0)
+	data, err := clientutil.ReadRegularFile(file, "manifest", mcpregistry.MaxDescriptorBytes)
 	if err != nil {
 		return Spec{}, fmt.Errorf("read manifest %s: %w", file, err)
 	}
