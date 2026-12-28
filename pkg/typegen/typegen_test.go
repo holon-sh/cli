@@ -1235,19 +1235,20 @@ func TestAddDocument(t *testing.T) {
 	document, published := must(NewDocument(reported))(t), must(NewDocument(ordersMetadata()))(t)
 	release := t.TempDir()
 	put(t, release, "server.json", `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`)
+	t.Chdir(release)
 	for _, tc := range []struct {
-		name  string
-		built ocispec.Descriptor
-		dir   string
-		want  *Document
+		name   string
+		built  ocispec.Descriptor
+		server Server
+		want   *Document
 	}{
-		{"an index", index, t.TempDir(), document},
-		{"one manifest, named by server.json", image, release, published},
+		{"an index, of a project elsewhere", index, Path{Dir: t.TempDir()}, document},
+		{"one manifest, of a running server that server.json names", image, Endpoint("http://localhost:3000/mcp"), published},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			built, pinned := tc.built, "images.example/orders@"+tc.built.Digest.String()
 			for range 2 { // The second time, the image has a contract already.
-				pinned = must(AddDocument(t.Context(), pinned, tc.dir, document, client))(t)
+				pinned = must(AddDocument(t.Context(), pinned, Source{Server: tc.server}, document, client))(t)
 			}
 			repository := must(ImageRepository(pinned, client))(t)
 			descriptor := must(repository.Resolve(t.Context(), pinned))(t)
