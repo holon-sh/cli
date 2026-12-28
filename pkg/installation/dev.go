@@ -286,14 +286,6 @@ type heldSource struct {
 	files, pageFiles string
 }
 
-// changesPage reports whether next differs from h only in what the page is made from, on which neither the app's
-// contract nor its hook depends.
-func (h heldSource) changesPage(next heldSource) bool {
-	changed := h.pageFiles != next.pageFiles
-	h.pageFiles = next.pageFiles
-	return changed && h == next
-}
-
 // baseOverlay is the last whole overlay that was sent for an app, which later saves can lie over, also those of later runs.
 type baseOverlay struct {
 	ocispec.Descriptor
@@ -464,7 +456,8 @@ func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 		}
 		rewatch = watchChanged
 	}
-	if len(change.contexts) != 0 && d.reload(ctx, d.filterApps(func(app manifestApp) bool { return !change.contexts[app.Path] })) && d.stale && !d.rollout {
+	d.reload(ctx, d.filterApps(func(app manifestApp) bool { return !change.contexts[app.Path] }))
+	if d.stale && !d.rollout {
 		d.regenerate(ctx)
 	}
 	if !d.rollout {
@@ -595,10 +588,11 @@ func (m *Client) appDocument(ctx context.Context, session, app string) (*typegen
 
 func (d *devLoop) regenerate(ctx context.Context) bool {
 	err := d.generate(ctx)
-	d.stale = err != nil
 	if errors.Is(err, errUnstarted) {
+		d.stale = false
 		return false
 	}
+	d.stale = err != nil
 	d.output.problem("MCP types", err)
 	return true
 }
@@ -758,12 +752,14 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 		return err
 	}
 	last := d.sent[app.Name]
-	page := last.changesPage(next)
-	// A save that changes nothing here may have removed the generated clients, which are then to be written again.
-	d.stale = d.stale || !page
 	if next == last {
+		// A save that changes nothing here may have removed the generated clients, which are then to be written again.
+		d.stale = true
 		return nil
 	}
+	// Neither the app's contract nor its hook depends on what only the page is made from.
+	last.pageFiles = next.pageFiles
+	page := next == last
 	status := "building"
 	if page {
 		status = "updating page"
@@ -778,6 +774,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	}
 	next.mount = reload.Mount
 	d.sent[app.Name] = next
+	d.stale = d.stale || !page
 	if steps.Hook == nil {
 		delete(d.hooked, app.Name)
 	} else {
