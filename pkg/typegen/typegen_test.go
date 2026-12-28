@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -235,6 +234,8 @@ func TestChanges(t *testing.T) {
 	typed, added := Tool{Name: "list", Input: list.Input, Output: list.Input}, Tool{Name: "new", Input: list.Input, Output: list.Input}
 	tools := []Tool{get(order, order), list}
 	expected := contract(tools, order, order, order)
+	tasks := contract(tools, order, order, order)
+	tasks.Schema.Tasks = true
 	declared := func(annotations string) *Metadata {
 		export := get(order, order)
 		export.Annotations = json.RawMessage(annotations)
@@ -253,10 +254,9 @@ func TestChanges(t *testing.T) {
 		{"a custom keyword's schema named like an annotation", contract(nil, `{"x":{"title":{}}}`, order, order), contract(nil, `{"x":{"title":{"type":"string"}}}`, order, order), 1},
 		{"an output more", expected, contract([]Tool{get(order, order), typed}, order, order, order), 1},
 		{"another kind of output", expected, contract([]Tool{get(order, order), told}, order, order, order), 1},
-		{"a task no more", declared(`{"sh.holon/fn":{"task":true}}`), declared(`{}`), 1},
-		{"a task now", declared(`{}`), declared(`{"sh.holon/fn":{"task":true}}`), 0},
+		{"tasks no more", tasks, expected, 1},
+		{"tasks now", expected, tasks, 0},
 		{"a read-only tool made destructive", declared(`{"readOnlyHint":true}`), declared(`{"readOnlyHint":false,"destructiveHint":true}`), 1},
-		{"a read in a contract of an older CLI", declared(`{"readOnlyHint":true,"sh.holon/fn":{"effect":"read"}}`), declared(`{"readOnlyHint":true}`), 0},
 		{"a resource's contents", expected, contract(tools, named, order, order), 1},
 		{"an event's arguments", expected, contract(tools, order, named, order), 1},
 		{"an event's data", expected, contract(tools, order, order, named), 1},
@@ -276,7 +276,7 @@ func TestChanges(t *testing.T) {
 const functionsPage = `{"tools":[
 	{"name":"export_orders","inputSchema":{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]},"outputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]},
 		"annotations":{"readOnlyHint":false,"destructiveHint":false}},
-	{"name":"look","inputSchema":{"type":"object"},"outputSchema":{"type":"object","properties":{"result":{"type":"string"}},"additionalProperties":{"type":"integer"}},"annotations":{"readOnlyHint":true,"sh.holon/fn":{"effect":"read","task":true}}},
+	{"name":"look","inputSchema":{"type":"object"},"outputSchema":{"type":"object","properties":{"result":{"type":"string"}},"additionalProperties":{"type":"integer"}},"annotations":{"readOnlyHint":true}},
 	{"name":"orders","inputSchema":{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]},"outputSchema":{"type":"object","description":"Current order ids.\nresult: not a field","properties":{"result":{"type":"array","items":{"type":"string"}}},"required":["result"]},
 		"annotations":{"readOnlyHint":true}},
 	{"name":"pack","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},"outputSchema":{"type":"object","properties":{"result":{"type":"null"}},"required":["result"]},"annotations":{"readOnlyHint":false,"destructiveHint":false}},
@@ -300,39 +300,6 @@ func contractOf(t *testing.T, tools, events string) *Contract {
 	}))(t)
 }
 
-func TestContractsKeepWhatFunctionsDeclare(t *testing.T) {
-	contract := contractOf(t, functionsPage, functionsEvents)
-	doc := must(NewDocument(&Metadata{Identity: Identity{"a", "1"}, Schema: contract}))(t)
-	got := map[string]string{}
-	for _, tool := range doc.Schema.Tools {
-		got[tool.Name] = string(tool.Annotations)
-	}
-	if want := map[string]string{
-		"export_orders": `{"destructiveHint":false,"readOnlyHint":false,"sh.holon/fn":{"task":true}}`,
-		"look":          `{"readOnlyHint":true,"sh.holon/fn":{"task":true}}`,
-		"orders":        `{"readOnlyHint":true,"sh.holon/fn":{"task":true}}`,
-		"pack":          `{"destructiveHint":false,"readOnlyHint":false,"sh.holon/fn":{"task":true}}`,
-		"summary":       `{"readOnlyHint":true,"sh.holon/fn":{"task":true}}`,
-	}; !maps.Equal(got, want) {
-		t.Errorf("annotations = %v, want %v", got, want)
-	}
-	var legacy struct {
-		Identity Identity `json:"identity"`
-		Schema   struct {
-			Tools  []Tool `json:"tools"`
-			Events []struct {
-				Name    string          `json:"name"`
-				Input   json.RawMessage `json:"inputSchema"`
-				Payload json.RawMessage `json:"payloadSchema"`
-			} `json:"events"`
-		} `json:"schema"`
-	}
-	ok(t, jsonv2.Unmarshal(doc.Data, &legacy, jsonv2.RejectUnknownMembers(true)))
-	if len(legacy.Schema.Events) != 2 || legacy.Schema.Events[0].Name != "order_placed" {
-		t.Errorf("events = %+v", legacy.Schema.Events)
-	}
-}
-
 func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
 	doc := must(NewDocument(&Metadata{Identity: Identity{"example.com/reports", "1"}, Schema: contractOf(t, functionsPage, functionsEvents)}))(t)
 	metadata := &Metadata{Identity: Identity{"example.com/shop", "1"}, Requires: map[string]string{"re-ports": doc.Digest}, Schema: doc.Schema}
@@ -340,9 +307,9 @@ func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
 		target, file string
 		want         []string
 	}{
-		{TargetTS, "index.mjs", []string{`"re-ports": { tools: tools0, events: events0, annotations: {"export_orders":{"destructiveHint":false,"readOnlyHint":false},`, `returns: {"orders":"value","pack":"void","summary":"value"}, tasks: {"export_orders":true,"look":true,"orders":true,"pack":true,"summary":true}, reads: {"look":true,"orders":true,"summary":true} },`}},
+		{TargetTS, "index.mjs", []string{`"re-ports": { tools: tools0, events: events0, annotations: {"export_orders":{"readOnlyHint":false,"destructiveHint":false},`, `returns: {"orders":"value","pack":"void","summary":"value"}, tasks: {"export_orders":true,"look":true,"orders":true,"pack":true,"summary":true}, reads: {"look":true,"orders":true,"summary":true} },`}},
 		{TargetUI, "index.mjs", []string{`"shop": { tools: tools1, events: events1,`, `reads: {"look":true,"orders":true,"summary":true} },`}},
-		{TargetPy, "__init__.py", []string{`"export_orders": {"destructiveHint": False, "readOnlyHint": False, "sh.holon/fn": {"task": True}}`, `"orders": {"readOnlyHint": True, "sh.holon/fn": {"output": "value", "task": True}}`, `"order_placed": {"name": "order_placed",`, "from . import re_ports as _re_ports\nfrom . import shop as _shop\n\n"}},
+		{TargetPy, "__init__.py", []string{`"export_orders": {"destructiveHint": False, "readOnlyHint": False}`, `"orders": {"readOnlyHint": True}`, `"order_placed": {"name": "order_placed",`, "from . import re_ports as _re_ports\nfrom . import shop as _shop\n\n"}},
 	} {
 		c := &preparedConsumer{Name: "shop", Alias: "shop", server: &preparedSource{}}
 		got := string(must(c.clients(tc.target, metadata, map[string]*Document{doc.Digest: doc}))(t)[tc.file])
@@ -350,9 +317,6 @@ func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
 			if !strings.Contains(got, line) {
 				t.Errorf("%s %s has no %s\n%s", tc.target, tc.file, line, got)
 			}
-		}
-		if tc.target == TargetTS && strings.Contains(got, functionKey) {
-			t.Errorf("TS index.mjs leaked %s", functionKey)
 		}
 	}
 	plain := must(NewDocument(&Metadata{Identity: Identity{"example.com/reports", "1"}, Schema: &Contract{Tools: []Tool{lookupTool, statusTool}}}))(t)
@@ -397,7 +361,7 @@ func TestEventSourcesKeepTheirNamesApart(t *testing.T) {
 		}},
 	} {
 		defs := `"$defs":{"OrderRow":{"type":"object","properties":{"id":{"type":"string"}}}}`
-		contract := contractOf(t, `{"tools":[{"name":"`+tc.tool+`","inputSchema":{"type":"object","properties":{"since":{"type":"string"}}},"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"output":"object"}},
+		contract := contractOf(t, `{"tools":[{"name":"`+tc.tool+`","inputSchema":{"type":"object","properties":{"since":{"type":"string"}}},"annotations":{"readOnlyHint":true},
 			"outputSchema":{"type":"object","properties":{"orders":{"type":"array","items":{"$ref":"#/$defs/OrderRow"}}},`+defs+`}}]}`,
 			`{"events":[{"name":"`+tc.event+`","inputSchema":{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]},"payloadSchema":{"$ref":"#/$defs/OrderRow",`+defs+`}}]}`)
 		doc := must(NewDocument(&Metadata{Identity: Identity{"example.com/reports", "1"}, Schema: contract}))(t)

@@ -75,6 +75,7 @@ type Event struct {
 
 type Contract struct {
 	Tools     []Tool     `json:"tools"`
+	Tasks     bool       `json:"tasks,omitempty"`
 	Resources []Resource `json:"resources,omitempty"`
 	Events    []Event    `json:"events,omitempty"`
 }
@@ -186,9 +187,9 @@ type listEventsResult struct {
 func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string) ([]json.RawMessage, error)) (*Contract, error) {
 	capabilities = cmp.Or(capabilities, &mcp.ServerCapabilities{})
 	_, events := capabilities.Extensions[eventsExtension]
-	_, tasks := capabilities.Extensions[tasksExtension]
 	declared := map[string]bool{"tools/list": capabilities.Tools != nil, "resources/list": capabilities.Resources != nil, "events/list": events}
 	contract := &Contract{Tools: []Tool{}}
+	_, contract.Tasks = capabilities.Extensions[tasksExtension]
 	for _, method := range runtimecontract.CatalogMethods {
 		if !declared[method] {
 			continue
@@ -210,7 +211,7 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 				return nil, fmt.Errorf("%s: %w", method, err)
 			}
 			for _, t := range page.Tools {
-				t.Returns, t.Annotations = returns(t.Output), annotated(t.Annotations, tasks)
+				t.Returns = returns(t.Output)
 				contract.Tools = append(contract.Tools, t)
 			}
 			contract.Events = append(contract.Events, page.Events...)
@@ -305,6 +306,9 @@ func Changes(expected, published *Metadata) []string {
 	if expected.Identity.Version != unversioned && published.Identity.Version != unversioned && expected.Identity != published.Identity {
 		changes = append(changes, fmt.Sprintf("identity %s expected, %s published", expected.Identity, published.Identity))
 	}
+	if expected.Schema.Tasks && !published.Schema.Tasks {
+		changes = append(changes, "tasks removed")
+	}
 	lists := published.Schema.lists()
 	for i, kind := range kinds {
 		for _, was := range slices.SortedFunc(slices.Values(expected.Schema.lists()[i]), byName) {
@@ -316,8 +320,6 @@ func Changes(expected, published *Metadata) []string {
 				change = " " + kind.input + " changed"
 			case was.Returns != lists[i][now].Returns, normalized(was.Output) != normalized(lists[i][now].Output):
 				change = " " + kind.output + " changed"
-			case was.task() && !lists[i][now].task():
-				change = " is no longer a task"
 			case was.readOnly() && !lists[i][now].readOnly():
 				change = " is no longer a read"
 			default:
