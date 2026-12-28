@@ -57,6 +57,40 @@ func pythonApp(t *testing.T) string {
 	return app
 }
 
+// goApp returns a directory with this module's dependencies under the module path.
+func goApp(t *testing.T, module string) string {
+	t.Helper()
+	app := t.TempDir()
+	for _, name := range []string{"go.mod", "go.sum"} {
+		put(t, app, name, strings.Replace(read(t, "../..", name), "module github.com/holon-sh/cli\n", "module "+module+"\n", 1))
+	}
+	return app
+}
+
+// The events/poll request and its answer, as the SDKs send and read them.
+type (
+	pollParams struct {
+		mcp.ParamsBase
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+		Cursor    *string         `json:"cursor"`
+	}
+	pollOccurrence struct {
+		EventID   string          `json:"eventId"`
+		Name      string          `json:"name"`
+		Timestamp string          `json:"timestamp"`
+		Data      json.RawMessage `json:"data"`
+	}
+	pollResult struct {
+		mcp.ResultBase
+		ResultType string           `json:"resultType"`
+		Events     []pollOccurrence `json:"events"`
+		Cursor     string           `json:"cursor"`
+		HasMore    bool             `json:"hasMore"`
+		NextPollMs int              `json:"nextPollMs"`
+	}
+)
+
 func ordersServer(t *testing.T) string {
 	t.Helper()
 	caps := &mcp.ServerCapabilities{}
@@ -112,26 +146,6 @@ func ordersServer(t *testing.T) string {
 			{Name: "open_audit", Input: openSinceFilter, Payload: openSincePayload},
 		}}, nil
 	}))
-	type pollParams struct {
-		mcp.ParamsBase
-		Name      string          `json:"name"`
-		Arguments json.RawMessage `json:"arguments"`
-		Cursor    *string         `json:"cursor"`
-	}
-	type pollOccurrence struct {
-		EventID   string          `json:"eventId"`
-		Name      string          `json:"name"`
-		Timestamp string          `json:"timestamp"`
-		Data      json.RawMessage `json:"data"`
-	}
-	type pollResult struct {
-		mcp.ResultBase
-		ResultType string           `json:"resultType"`
-		Events     []pollOccurrence `json:"events"`
-		Cursor     string           `json:"cursor"`
-		HasMore    bool             `json:"hasMore"`
-		NextPollMs int              `json:"nextPollMs"`
-	}
 	ok(t, mcp.AddReceivingCustomMethod(server, "events/poll", func(_ context.Context, _ *mcp.ServerSession, p *pollParams) (*pollResult, error) {
 		var args struct {
 			Since   string `json:"since"`
@@ -441,10 +455,7 @@ asyncio.run(main())
 
 func TestGoClients(t *testing.T) {
 	t.Parallel()
-	app, orders := t.TempDir(), ordersServer(t)
-	for _, name := range []string{"go.mod", "go.sum"} {
-		put(t, app, name, strings.Replace(read(t, "../..", name), "module github.com/holon-sh/cli\n", "module example.com/shop\n", 1))
-	}
+	app, orders := goApp(t, "example.com/shop"), ordersServer(t)
 	put(t, app, "server/server.json", `{"name":"example.com/shop","version":"1.2.0","description":"Shop"}`)
 	put(t, app, "server/server.go", `package main
 import (
@@ -588,22 +599,12 @@ async def main() -> None:
 
 func TestGoFunctions(t *testing.T) {
 	t.Parallel()
-	app := t.TempDir()
-	for _, name := range []string{"go.mod", "go.sum"} {
-		put(t, app, name, strings.Replace(read(t, "../..", name), "module github.com/holon-sh/cli\n", "module example.com/shop\n", 1))
-	}
+	app := goApp(t, "example.com/shop")
 	generateReports(t, app, TargetGo)
 	fileOnly := must(NewDocument(&Metadata{Identity: Identity{"example.com/files", "1.0.0"}, Schema: &Contract{
 		Tools: []Tool{{Name: "download", Input: json.RawMessage(`{"type":"object"}`), Returns: "file"}},
 	}}))(t)
-	eventOnly := must(NewDocument(&Metadata{Identity: Identity{"example.com/events", "1.0.0"}, Schema: &Contract{
-		Tools: []Tool{},
-		Events: []Event{{
-			Name:    "order_placed",
-			Input:   json.RawMessage(`{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]}`),
-			Payload: json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}`),
-		}},
-	}}))(t)
+	eventOnly := must(NewDocument(&Metadata{Identity: Identity{"example.com/events", "1.0.0"}, Schema: eventsContract}))(t)
 	extra := &preparedConsumer{Consumer: Consumer{Name: "shop"}}
 	extraMeta := &Metadata{Identity: Identity{"example.com/shop", "1.0.0"}, Requires: map[string]string{"filesonly": fileOnly.Digest, "eventsonly": eventOnly.Digest}}
 	for name, content := range must(extra.clients(TargetGo, extraMeta, map[string]*Document{fileOnly.Digest: fileOnly, eventOnly.Digest: eventOnly}))(t) {
@@ -702,39 +703,18 @@ func main() { log.Fatal(run(context.Background())) }
 		ok(t, mcp.AddReceivingCustomMethod(server, "events/list", func(context.Context, *mcp.ServerSession, *listEventsParams) (*listEventsResult, error) {
 			return &listEventsResult{Events: []Event{{Name: "order_placed", Input: tagsInput, Payload: rowPayload}}}, nil
 		}))
-		type pollParams struct {
-			mcp.ParamsBase
-			Name      string          `json:"name"`
-			Arguments json.RawMessage `json:"arguments"`
-			Cursor    *string         `json:"cursor"`
-		}
-		type pollOccurrence struct {
-			EventID string          `json:"eventId"`
-			Name    string          `json:"name"`
-			Data    json.RawMessage `json:"data"`
-		}
-		type pollResult struct {
-			mcp.ResultBase
-			ResultType string           `json:"resultType"`
-			Events     []pollOccurrence `json:"events"`
-			Cursor     string           `json:"cursor"`
-			NextPollMs int              `json:"nextPollMs"`
-		}
 		ok(t, mcp.AddReceivingCustomMethod(server, "events/poll", func(_ context.Context, _ *mcp.ServerSession, p *pollParams) (*pollResult, error) {
 			if p.Cursor == nil {
 				seen = append(seen, "now:"+string(p.Arguments))
 				return &pollResult{ResultType: "complete", Events: []pollOccurrence{}, Cursor: "c0", NextPollMs: 1000}, nil
 			}
 			seen = append(seen, "sub:"+string(p.Arguments))
-			return &pollResult{ResultType: "complete", Events: []pollOccurrence{{EventID: "e1", Name: p.Name, Data: json.RawMessage(`{"id":"e1","tags":[]}`)}}, Cursor: "e1", NextPollMs: 1000}, nil
+			return &pollResult{ResultType: "complete", Events: []pollOccurrence{{EventID: "e1", Name: p.Name, Timestamp: "2026-01-01T00:00:00Z", Data: json.RawMessage(`{"id":"e1","tags":[]}`)}}, Cursor: "e1", NextPollMs: 1000}, nil
 		}))
 		served := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true}))
 		t.Cleanup(served.Close)
 
-		normApp := t.TempDir()
-		for _, name := range []string{"go.mod", "go.sum"} {
-			put(t, normApp, name, strings.Replace(read(t, "../..", name), "module github.com/holon-sh/cli\n", "module example.com/norm\n", 1))
-		}
+		normApp := goApp(t, "example.com/norm")
 		ok(t, Generate(t.Context(), []Consumer{{Name: "norm", Dir: normApp, Targets: []string{TargetGo}, Sources: []Source{{Alias: "orders", Server: Endpoint(served.URL)}}}}, Options{}))
 		put(t, normApp, "main.go", `package main
 import (

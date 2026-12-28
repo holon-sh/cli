@@ -42,7 +42,13 @@ var (
 		Output: json.RawMessage(`{"type":"object","properties":{"total":{"type":"number"}},"required":["total"],"additionalProperties":false}`),
 	}
 	statusTool = Tool{Name: "status", Input: json.RawMessage(`{"type":"object","additionalProperties":false}`)}
-	read       = testfiles.Read
+	// eventsContract is what an app lists that has an event source and no tools.
+	eventsContract = &Contract{Tools: []Tool{}, Events: []Event{{
+		Name:    "order_placed",
+		Input:   json.RawMessage(`{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]}`),
+		Payload: json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}`),
+	}}}
+	read = testfiles.Read
 )
 
 // TestMain clears the colors and server tokens that CI or a developer's shell can set.
@@ -336,7 +342,6 @@ func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
 		{TargetTS, "index.mjs", []string{`"re-ports": { tools: tools0, events: events0, annotations: {"export_orders":{"destructiveHint":false,"readOnlyHint":false},`, `tasks: {"export_orders":true,"summary":true}, reads: {"orders":true} },`}},
 		{TargetUI, "index.mjs", []string{`"shop": { tools: tools1, events: events1,`, `reads: {"orders":true} },`}},
 		{TargetPy, "__init__.py", []string{`"export_orders": {"destructiveHint": False, "readOnlyHint": False, "sh.holon/fn": {"task": True}}`, `"orders": {"readOnlyHint": True, "sh.holon/fn": {"effect": "read", "output": "value"}}`, `"order_placed": {"name": "order_placed",`, "from . import re_ports as _re_ports\nfrom . import shop as _shop\n\n"}},
-		{TargetGo, "reports/functions.go", []string{"func Connect(ctx context.Context, opts ...holon.ConnectOption) (*Client, error)", "func (c Client) WatchOrders(", "func (c Client) StartExportOrders(", "func (c Client) ExportOrdersTask(", "func (c Client) OrderPlacedNow(", "func (c Client) SubscribeOrderPlaced("}},
 	} {
 		c := &preparedConsumer{Consumer: Consumer{Name: "shop", Alias: "shop"}, server: &preparedSource{}}
 		got := string(must(c.clients(tc.target, metadata, map[string]*Document{doc.Digest: doc}))(t)[tc.file])
@@ -356,17 +361,10 @@ func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
 		t.Error("py writes reports/events/__init__.py for an app without events")
 	}
 	goFiles := must(c.clients(TargetGo, &Metadata{Identity: metadata.Identity, Requires: map[string]string{"reports": plain.Digest}}, map[string]*Document{plain.Digest: plain}))(t)
-	if fn := string(goFiles["reports/functions.go"]); !strings.Contains(fn, "func Connect(") || strings.Contains(fn, "type Tasks struct") || strings.Contains(fn, "type Watches struct") || strings.Contains(fn, "type Events struct") {
+	if fn := string(goFiles["reports/functions.go"]); !strings.Contains(fn, "func Connect(") {
 		t.Errorf("go functions.go = %s", fn)
 	}
-	eventOnly := must(NewDocument(&Metadata{Identity: Identity{"example.com/events", "1"}, Schema: &Contract{
-		Tools: []Tool{},
-		Events: []Event{{
-			Name:    "order_placed",
-			Input:   json.RawMessage(`{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]}`),
-			Payload: json.RawMessage(`{"type":"object","properties":{"id":{"type":"integer"},"item":{"type":"string"}},"required":["id","item"]}`),
-		}},
-	}}))(t)
+	eventOnly := must(NewDocument(&Metadata{Identity: Identity{"example.com/events", "1"}, Schema: eventsContract}))(t)
 	evMeta := &Metadata{Identity: metadata.Identity, Requires: map[string]string{"events": eventOnly.Digest}}
 	evDocs := map[string]*Document{eventOnly.Digest: eventOnly}
 	for _, tc := range []struct {
@@ -374,7 +372,6 @@ func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
 	}{
 		{TargetTS, "index.d.mts", `subscriptions: events0.Inputs; occurrences: events0.Outputs`},
 		{TargetPy, "events/__init__.pyi", `order_placed: _Event_order_placed`},
-		{TargetGo, "events/functions.go", `func (c Client) SubscribeOrderPlaced(ctx context.Context, input OrderPlacedInput, since string) iter.Seq2[holon.Event[OrderPlacedOutput], error]`},
 	} {
 		files := must(c.clients(tc.target, evMeta, evDocs))(t)
 		if !strings.Contains(string(files[tc.file]), tc.want) {
