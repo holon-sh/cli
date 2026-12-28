@@ -433,7 +433,6 @@ type imageRegistry struct {
 	mu        sync.Mutex
 	items     map[string]registryItem
 	open      map[string]bool // where the uploads are that nothing was put to
-	uploads   int             // how many something was put to
 	onRequest func(http.ResponseWriter, *http.Request) bool
 }
 
@@ -462,7 +461,6 @@ func (r *imageRegistry) ServeHTTP(w http.ResponseWriter, request *http.Request) 
 		} else if loc = blobs + q.Get("digest"); r.open[p] {
 			delete(r.open, p)
 			status, r.items[loc] = http.StatusCreated, registryItem{data: body}
-			r.uploads++
 		} else {
 			status = http.StatusNotFound
 		}
