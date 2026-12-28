@@ -1101,9 +1101,18 @@ func WriteDocument(ctx context.Context, repository oras.Target, image ocispec.De
 	return oras.PushBytes(ctx, repository, ocispec.MediaTypeImageIndex, data)
 }
 
-// AddDocument gives image, which was built elsewhere, document as its contract. It returns the name of the image that
-// has it.
-func AddDocument(ctx context.Context, image string, document *Document, client *http.Client) (string, error) {
+// AddDocument gives image, which was built elsewhere, document as its contract. A registry entry's image has to name that
+// entry, so the contract takes the name and version of dir's server.json where it has one. It returns the name of the
+// image that has the contract.
+func AddDocument(ctx context.Context, image, dir string, document *Document, client *http.Client) (string, error) {
+	metadata := &Metadata{Identity: document.Identity, Schema: document.Schema}
+	published, err := Descriptor(dir)
+	if err != nil {
+		return "", err
+	}
+	if published != nil {
+		metadata.Identity = Identity{Name: published.Name, Version: published.Version}
+	}
 	repository, err := ImageRepository(image, client)
 	if err != nil {
 		return "", err
@@ -1113,7 +1122,7 @@ func AddDocument(ctx context.Context, image string, document *Document, client *
 		descriptor, err = ociimage.WithPlatform(ctx, repository, descriptor)
 	}
 	if err == nil {
-		descriptor, err = WriteDocument(ctx, repository, descriptor, &Metadata{Identity: document.Identity, Schema: document.Schema}, nil)
+		descriptor, err = WriteDocument(ctx, repository, descriptor, metadata, nil)
 	}
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", image, err)

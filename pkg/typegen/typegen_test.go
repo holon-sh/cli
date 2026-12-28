@@ -1230,17 +1230,29 @@ func TestAddDocument(t *testing.T) {
 	listed := image
 	listed.Platform = &platform
 	index := add("manifests", ocispec.MediaTypeImageIndex, ocispec.Index{Manifests: []ocispec.Descriptor{listed, attestation}, Annotations: map[string]string{"kept": "yes"}})
-	document := must(NewDocument(ordersMetadata()))(t)
-	for name, built := range map[string]ocispec.Descriptor{"an index": index, "one manifest": image} {
-		t.Run(name, func(t *testing.T) {
-			pinned := "images.example/orders@" + built.Digest.String()
+	reported := ordersMetadata()
+	reported.Identity = Identity{"orders", unversioned} // A server need not tell of itself what its registry entry names it.
+	document, published := must(NewDocument(reported))(t), must(NewDocument(ordersMetadata()))(t)
+	release := t.TempDir()
+	put(t, release, "server.json", `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`)
+	for _, tc := range []struct {
+		name  string
+		built ocispec.Descriptor
+		dir   string
+		want  *Document
+	}{
+		{"an index", index, t.TempDir(), document},
+		{"one manifest, named by server.json", image, release, published},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			built, pinned := tc.built, "images.example/orders@"+tc.built.Digest.String()
 			for range 2 { // The second time, the image has a contract already.
-				pinned = must(AddDocument(t.Context(), pinned, document, client))(t)
+				pinned = must(AddDocument(t.Context(), pinned, tc.dir, document, client))(t)
 			}
 			repository := must(ImageRepository(pinned, client))(t)
 			descriptor := must(repository.Resolve(t.Context(), pinned))(t)
-			if read := must(ReadDocument(t.Context(), repository, descriptor))(t); read == nil || read.Digest != document.Digest {
-				t.Fatalf("read %+v, want the document that was added", read)
+			if read := must(ReadDocument(t.Context(), repository, descriptor))(t); read == nil || read.Digest != tc.want.Digest {
+				t.Fatalf("read %+v, want %+v", read, tc.want.Metadata)
 			}
 			var written ocispec.Index
 			ok(t, ociimage.FetchJSON(t.Context(), repository, descriptor, &written))

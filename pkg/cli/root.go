@@ -53,7 +53,8 @@ const generateExamples = `  # Generate for the current project
   holon types generate --contract ../orders
   holon types generate --contract ../orders -o ../orders/holon-contract.json
 
-  # Give an image the contract of the server it runs, so that others generate clients from the registry entry that names it
+  # Give an image the contract of the server it runs, so that others generate clients from the registry entry that names
+  # it. The contract takes that entry's name and version from ./server.json where there is one
   holon types generate --contract http://localhost:3000/mcp --image ghcr.io/acme/orders@sha256:...`
 
 func ProjectFile(dir string) string {
@@ -477,8 +478,8 @@ func newTypes(resolveApp appResolver) *cobra.Command {
 				if err == nil {
 					document, err = typegen.ResolveDocument(cmd.Context(), source, typegen.Options{Stderr: cmd.ErrOrStderr()})
 				}
-				if err == nil && image != "" {
-					if image, err = typegen.AddDocument(cmd.Context(), image, document, nil); err == nil {
+				if err == nil && cmd.Flags().Changed("image") {
+					if image, err = typegen.AddDocument(cmd.Context(), image, ".", document, nil); err == nil {
 						_, err = fmt.Fprintln(cmd.OutOrStdout(), image)
 					}
 					return err
