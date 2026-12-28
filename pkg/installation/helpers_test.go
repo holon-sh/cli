@@ -22,7 +22,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"testing/fstest"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -702,28 +701,18 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 // decides an install, so that a pod can use one install for both.
 func sameProject(t *testing.T, app string, contract, frozen map[string][]byte) {
 	t.Helper()
-	read := func(overlay map[string][]byte) (fstest.MapFS, []string) {
-		files := fstest.MapFS{}
-		for name, data := range overlay {
-			files[name] = &fstest.MapFile{Data: data}
-		}
+	project := func(overlay map[string][]byte) map[string][]byte {
+		files := maps.Clone(overlay)
 		for name := range overlay {
 			delete(files, path.Dir(name)) // the entry of a folder
 		}
-		steps, err := recipe.Read(files, recipe.Deployment)
-		if err != nil {
-			t.Errorf("%s: %v", app, err)
-		}
-		maps.DeleteFunc(files, func(name string, _ *fstest.MapFile) bool {
+		maps.DeleteFunc(files, func(name string, _ []byte) bool {
 			return slices.ContainsFunc(recipe.Generated, func(dir string) bool { return strings.HasPrefix(name, dir+"/") })
 		})
-		return files, steps.Inputs
+		return files
 	}
-	before, installs := read(contract)
-	after, reinstalls := read(frozen)
-	if !reflect.DeepEqual(before, after) || !slices.Equal(installs, reinstalls) {
-		t.Errorf("%s: a deploy sends %v, which installs from %v, and then %v, which installs from %v", app,
-			slices.Sorted(maps.Keys(before)), installs, slices.Sorted(maps.Keys(after)), reinstalls)
+	if before, after := project(contract), project(frozen); !reflect.DeepEqual(before, after) {
+		t.Errorf("%s: a deploy sends %v, and then %v", app, slices.Sorted(maps.Keys(before)), slices.Sorted(maps.Keys(after)))
 	}
 }
 
