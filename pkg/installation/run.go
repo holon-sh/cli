@@ -123,8 +123,12 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	defer manager.Close()
 	options := config.buildOptions(manager, protocol.DevHost)
 	var session, stored protocol.SessionResponse
+	bases := map[string]baseOverlay{}
 	if devOpts.ttl == nil {
-		if name, err := clientutil.ReadRegularFile(manager.sessionRecordPath(config.manifest, config.apps), "", maxStateBytes); err == nil &&
+		record := manager.sessionRecordPath(config.manifest, config.apps)
+		data, _ := os.ReadFile(record + basesSuffix)
+		_ = json.Unmarshal(data, &bases)
+		if name, err := clientutil.ReadRegularFile(record, "", maxStateBytes); err == nil &&
 			manager.Call(ctx, protocol.DevHost, protocol.ToolRenewSession, protocol.SessionRequest{Session: string(name)}, &session) == nil {
 			stored = session
 		} else {
@@ -141,7 +145,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	}
 	dev := &devLoop{
 		buildOptions: options, originFlag: config.Auth.Origin, apps: config.apps, watch: config.watch, manifest: resolved, started: time.Now(),
-		session: session, attached: devOpts.ttl == nil, bases: map[string]baseOverlay{}, uploads: map[string]*imageUpload{}, sent: map[string]heldSource{}, hooked: map[string]string{},
+		session: session, attached: devOpts.ttl == nil, bases: bases, sent: map[string]heldSource{}, hooked: map[string]string{},
 		prepared: map[string]*typegen.Prepared{}, served: map[string]bool{},
 	}
 	if dev.unlock, err = lockSources(resolved); err != nil {

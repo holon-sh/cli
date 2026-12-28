@@ -51,7 +51,6 @@ const (
 	testHost         = "apps.example"
 	testOrigin       = "https://" + testHost
 	testRegistry     = "registry.example"
-	tokenLife        = 5 * time.Minute
 	servedContract   = `{"serverInfo":{"name":"example.com/alpha","version":"1","description":"alpha"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"lookup","inputSchema":{"type":"object"}}]}]}}}`
 )
 
@@ -367,14 +366,13 @@ type runHarness struct {
 	grantHost string
 	onAuth    func(*http.Request)
 	onToken   http.HandlerFunc
-	onGrant   func(*protocol.UploadGrant)
 	files     fakeFiles
 	run       commandConfig
 }
 
 func newRunHarness(t *testing.T) *runHarness {
 	t.Helper()
-	h := &runHarness{mux: http.NewServeMux(), registry: &imageRegistry{items: map[string]registryItem{}, open: map[string]bool{}}}
+	h := &runHarness{mux: http.NewServeMux(), registry: &imageRegistry{items: map[string]registryItem{}}}
 	h.control = newControlFixtures(t, h.mux)
 	h.control.on(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, map[string]any{"identity": map[string]any{"issuer": "https://identity.example", "subject": "user-1"}})
@@ -391,14 +389,10 @@ func newRunHarness(t *testing.T) *runHarness {
 		for _, app := range input.Apps {
 			repos[app] = "holon/upload/" + app
 		}
-		grant := protocol.UploadGrant{
+		writeJSON(w, protocol.UploadGrant{
 			Grant: "grant-secret", Registry: testRegistry, Repositories: repos,
 			ExpiresAt: time.Now().Add(time.Hour).Format(time.RFC3339),
-		}
-		if h.onGrant != nil {
-			h.onGrant(&grant)
-		}
-		writeJSON(w, grant)
+		})
 	}, protocol.ToolUploadGrant)
 	mountDeviceAuth(t, h.mux, testOrigin+"/", func(r *http.Request) {
 		assertOrigin(t, r, testHost)
@@ -432,7 +426,6 @@ type registryItem struct {
 type imageRegistry struct {
 	mu        sync.Mutex
 	items     map[string]registryItem
-	open      map[string]bool // where the uploads are that nothing was put to
 	onRequest func(http.ResponseWriter, *http.Request) bool
 }
 
@@ -456,13 +449,9 @@ func (r *imageRegistry) ServeHTTP(w http.ResponseWriter, request *http.Request) 
 		if item, held := r.items[q.Get("from")+"/blobs/"+q.Get("mount")]; held {
 			loc, status = blobs+q.Get("mount"), http.StatusCreated
 			r.items[loc] = item
-		} else if request.Method != http.MethodPut {
-			r.open[loc] = true
-		} else if loc = blobs + q.Get("digest"); r.open[p] {
-			delete(r.open, p)
-			status, r.items[loc] = http.StatusCreated, registryItem{data: body}
-		} else {
-			status = http.StatusNotFound
+		} else if request.Method == http.MethodPut {
+			loc, status = blobs+q.Get("digest"), http.StatusCreated
+			r.items[loc] = registryItem{data: body}
 		}
 		r.mu.Unlock()
 		w.Header().Set("Location", "/v2/"+loc)
@@ -497,29 +486,6 @@ func (r *imageRegistry) ServeHTTP(w http.ResponseWriter, request *http.Request) 
 	w.Header().Set("Content-Length", strconv.Itoa(len(item.data)))
 	w.Header().Set("Docker-Content-Digest", digest.FromBytes(item.data).String())
 	_, _ = w.Write(item.data)
-}
-
-// handOutTokens has r ask for a token that the grant buys and that expires after tokenLife, in place of the grant.
-func (r *imageRegistry) handOutTokens() {
-	inner, expires := r.onRequest, map[string]time.Time{}
-	r.onRequest = func(w http.ResponseWriter, request *http.Request) bool {
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		if _, grant, _ := request.BasicAuth(); request.URL.Path == "/token" && grant == "grant-secret" {
-			token := rand.Text()
-			expires[token] = time.Now().Add(tokenLife)
-			writeJSON(w, map[string]string{"token": token})
-			return true
-		}
-		if !time.Now().Before(expires[strings.TrimPrefix(request.Header.Get("Authorization"), "Bearer ")]) {
-			repo, _, _ := strings.Cut(strings.TrimPrefix(request.URL.Path, "/v2/"), "/blobs/")
-			w.Header().Set("WWW-Authenticate", `Bearer realm="https://`+testRegistry+`/token",service="registry",scope="repository:`+repo+`:pull,push"`)
-			w.WriteHeader(http.StatusUnauthorized)
-			return true
-		}
-		request.SetBasicAuth(protocol.UploadUsername, "grant-secret")
-		return inner(w, request)
-	}
 }
 
 func (r *imageRegistry) add(repo, kind, mediaType string, value any) ocispec.Descriptor {

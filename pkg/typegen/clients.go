@@ -497,10 +497,10 @@ func typeScriptSlot(target string, identity Identity, app, own string, contracts
 	for i, alias := range slices.Sorted(maps.Keys(contracts)) {
 		entry := typeScriptEntry{Index: i, Alias: alias, Prepared: target == TargetTS && alias == own, Annotations: toolAnnotations(contracts[alias]), Returns: map[string]string{}}
 		if !entry.Prepared {
-			entry.Tasks, entry.Reads = contracts[alias].functions(isTask), contracts[alias].functions(isRead)
+			entry.Tasks, entry.Reads = contracts[alias].functions(Tool.task), contracts[alias].functions(Tool.readOnly)
 		}
 		for _, tool := range contracts[alias].Tools {
-			entry.Annotations[tool.Name] = annotated(entry.Annotations[tool.Name], function{})
+			entry.Annotations[tool.Name] = annotated(entry.Annotations[tool.Name], false)
 			if tool.Returns != "" {
 				entry.Returns[tool.Name] = tool.Returns
 			}

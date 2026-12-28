@@ -16,19 +16,8 @@ import (
 	"strings"
 )
 
-const (
-	functionKey = "sh.holon/fn"
-	effectRead  = "read"
-)
-
-// A function is what an app declares of a function that callers other than a plain call rely on: Task if it starts a task,
-// and Effect "read" for a read, which can be watched if it is no task, and empty otherwise.
-//
-// A contract carries it in the tool's annotations, since released CLIs refuse a tool with a member they do not know.
-type function struct {
-	Effect string `json:"effect,omitempty"`
-	Task   bool   `json:"task,omitempty"`
-}
+// A contract marks a tool that may start a task in its annotations, since released CLIs refuse a tool with a member they do not know.
+const functionKey = "sh.holon/fn"
 
 func members(annotations json.RawMessage) map[string]json.RawMessage {
 	var found map[string]json.RawMessage
@@ -38,9 +27,10 @@ func members(annotations json.RawMessage) map[string]json.RawMessage {
 	return found
 }
 
-func (t Tool) function() (f function) {
-	_ = json.Unmarshal(members(t.Annotations)[functionKey], &f)
-	return f
+func (t Tool) task() bool {
+	var mark struct{ Task bool }
+	_ = json.Unmarshal(members(t.Annotations)[functionKey], &mark)
+	return mark.Task
 }
 
 func (t Tool) readOnly() (hint bool) {
@@ -48,37 +38,35 @@ func (t Tool) readOnly() (hint bool) {
 	return hint
 }
 
-// annotated returns annotations with f in place of any function they name.
-func annotated(annotations json.RawMessage, f function) json.RawMessage {
+// annotated returns annotations with the mark of a task in place of any they have.
+func annotated(annotations json.RawMessage, task bool) json.RawMessage {
 	hints := members(annotations)
-	if _, named := hints[functionKey]; !named && f == (function{}) {
+	if _, named := hints[functionKey]; !named && !task {
 		return annotations
 	}
 	delete(hints, functionKey)
-	if f != (function{}) {
-		hints[functionKey] = json.RawMessage(encoded(f))
+	if task {
+		hints[functionKey] = json.RawMessage(`{"task":true}`)
 	}
 	return json.RawMessage(encoded(hints))
 }
 
-func (c *Contract) functions(has func(function) bool) map[string]bool {
+func (c *Contract) functions(has func(Tool) bool) map[string]bool {
 	names := map[string]bool{}
 	for _, t := range c.Tools {
-		if has(t.function()) {
+		if has(t) {
 			names[t.Name] = true
 		}
 	}
 	return names
 }
 
-func isTask(f function) bool { return f.Task }
-func isRead(f function) bool { return f.Effect == effectRead && !f.Task }
-
 var (
 	pythonMethods    = regexp.MustCompile(`(?m)^_METHODS: .* = (\{.*\})$`)
 	pythonDefSig     = regexp.MustCompile(`(?m)^    async def (\w+)\(self, /, ([^)]*)\) -> ([^:\n]+):`)
 	pythonImports    = regexp.MustCompile(`(?m)^(?:import|from) `)
 	pythonUnpackType = regexp.MustCompile(`(?:_typing\.)?Unpack\[(\w+)\]`)
+	pythonDocstring  = regexp.MustCompile(`(?ms)^    """.*?"""$`)
 )
 
 // pythonNames returns the method that flong wrote for each tool of a package. A tool whose name is taken has none.
@@ -122,42 +110,16 @@ func pythonTypedDictField(preamble, className, field string) (string, bool) {
 		}
 		className = alias[1]
 	}
-	header := regexp.MustCompile(`(?m)^class ` + regexp.QuoteMeta(className) + `\([^)\n]*TypedDict[^)\n]*\):\n`).FindStringIndex(preamble)
-	if header == nil {
-		functional := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(className) + ` = (?:_typing\.)?TypedDict\("` + regexp.QuoteMeta(className) + `", \{[^}\n]*"` + regexp.QuoteMeta(field) + `": ([^,}\n]+)`).FindStringSubmatch(preamble)
-		if functional == nil {
-			return "", false
-		}
-		return strings.TrimSpace(functional[1]), true
+	var found []string
+	if class := regexp.MustCompile(`(?m)^class ` + regexp.QuoteMeta(className) + `\([^)\n]*TypedDict[^)\n]*\):\n((?:(?:    .*)?\n)*)`).FindStringSubmatch(preamble); class != nil {
+		found = regexp.MustCompile(`(?m)^    ` + regexp.QuoteMeta(field) + `: (.+)$`).FindStringSubmatch(pythonDocstring.ReplaceAllString(class[1], ""))
+	} else {
+		found = regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(className) + ` = (?:_typing\.)?TypedDict\("` + regexp.QuoteMeta(className) + `", \{[^}\n]*"` + regexp.QuoteMeta(field) + `": ([^,}\n]+)`).FindStringSubmatch(preamble)
 	}
-	inDoc := false
-	for line := range strings.Lines(preamble[header[1]:]) {
-		trimmed := strings.TrimRight(line, "\r\n")
-		if trimmed == "" {
-			continue
-		}
-		if !strings.HasPrefix(trimmed, "    ") {
-			break
-		}
-		inner := trimmed[4:]
-		if strings.HasPrefix(inner, `"""`) {
-			if !inDoc && len(inner) >= 6 && strings.HasSuffix(inner, `"""`) {
-				continue
-			}
-			inDoc = !inDoc
-			continue
-		}
-		if inDoc {
-			if strings.HasSuffix(inner, `"""`) {
-				inDoc = false
-			}
-			continue
-		}
-		if typ, ok := strings.CutPrefix(inner, field+": "); ok {
-			return strings.TrimSpace(typ), true
-		}
+	if found == nil {
+		return "", false
 	}
-	return "", false
+	return strings.TrimSpace(found[1]), true
 }
 
 func prependPythonImports(source string, lines []string) string {
@@ -225,7 +187,7 @@ func (s slotFiles) pythonClient(pkg, alias, className string, contract *Contract
 		holonImports           = map[string]bool{}
 		stubOutputs, pyOutputs = map[string]string{}, map[string]string{}
 		valueAliases, attrs    []string
-		clientImports, fromDot []string
+		fromDot                []string
 		body                   strings.Builder
 		taken                  = map[string]bool{}
 		emittedEvents          = map[string]pythonEvent{}
@@ -297,13 +259,6 @@ func (s slotFiles) pythonClient(pkg, alias, className string, contract *Contract
 		switch tool.Returns {
 		case "void":
 			out, stubOut = "None", "None"
-		case "text":
-			out, stubOut = "_builtins.str", "_builtins.str"
-			clientImports = append(clientImports, "import builtins as _builtins")
-		case "file":
-			out, stubOut = "_File", "_File"
-			holonImports["File as _File"] = true
-			clientImports = append(clientImports, "from holon.app import File as _File")
 		case "value":
 			valType, ok := pythonTypedDictField(preamble, sig.ret, "result")
 			if !ok {
@@ -323,7 +278,6 @@ func (s slotFiles) pythonClient(pkg, alias, className string, contract *Contract
 			attrs = append(attrs, fmt.Sprintf("    %s: _Own_%s\n", sig.name, sig.name))
 			continue
 		}
-		f := tool.function()
 		if _, alsoEvent := emittedEvents[sig.name]; alsoEvent {
 			fmt.Fprintf(&body, "\nclass _Fn_%s(_Event_%s):\n", sig.name, sig.name)
 		} else {
@@ -331,11 +285,11 @@ func (s slotFiles) pythonClient(pkg, alias, className string, contract *Contract
 		}
 		writePythonOverloads(&body, "async def __call__", out, sig.params)
 		writePythonOverloads(&body, "def prepare", "_ToolCall["+out+"]", sig.params)
-		if isRead(f) {
+		if tool.readOnly() {
 			holonImports["WatchStream as _WatchStream"] = true
 			writePythonOverloads(&body, "def watch", "_WatchStream["+out+"]", sig.params)
 		}
-		if isTask(f) {
+		if tool.task() {
 			holonImports["Task as _Task"] = true
 			writePythonOverloads(&body, "async def start", "_Task["+out+"]", sig.params)
 			fmt.Fprintf(&body, "    def task(self, id: _builtins.str, /) -> _Task[%s]: ...\n", out)
@@ -372,8 +326,9 @@ func (s slotFiles) pythonClient(pkg, alias, className string, contract *Contract
 	s.files[stubPath] = []byte(outStub.String())
 
 	if len(stubOutputs) > 0 {
+		var clientImports []string
 		if len(fromDot) > 0 {
-			clientImports = append(clientImports, "from . import "+strings.Join(fromDot, ", "))
+			clientImports = []string{"from . import " + strings.Join(fromDot, ", ")}
 		}
 		clientPath, pyPath := pkg+"/client.pyi", pkg+"/"+pythonModule
 		s.files[clientPath] = []byte(replacePythonOutputs(prependPythonImports(string(s.files[clientPath]), clientImports), stubOutputs))
@@ -398,7 +353,6 @@ import (
 	"cmp"
 	"context"
 	{{if or .JSON .Tasks .Events}}"encoding/json"{{end}}
-	{{if .NeedFileHelper}}"errors"{{end}}
 	{{if or .Reads .Events}}"iter"{{end}}
 	{{if or .Tasks .Events}}"reflect"{{end}}
 	"strings"
@@ -438,30 +392,14 @@ func normalized(input any) (any, error) {
 	}
 	return filled(value).Interface(), nil
 }
-{{end}}{{if .NeedFileHelper}}
-func fileFromResult(tool string, result *mcp.CallToolResult) (files.File, error) {
-	got := files.Downloads(result)
-	if len(got) == 0 {
-		return files.File{}, errors.New(tool + ": no file in result")
-	}
-	return got[0], nil
-}
 {{end}}{{range .Unwrapped}}
-func (c Client) {{.Name}}(ctx context.Context, input {{.Input}}) {{if .Void}}error{{else}}({{.Output}}, error){{end}} {
-{{- if .Void}}
+func (c Client) {{.Name}}(ctx context.Context, input {{.Input}}) {{if .Void}}error {
 	_, err := call(ctx, c.Caller, {{literal .Wire}}, input)
 	return err
-{{- else if .Struct}}
+}{{else}}({{.Output}}, error) {
 	_, output, err := structured[{{.Struct}}](ctx, c.Caller, {{literal .Wire}}, input)
 	return output.Result, err
-{{- else}}
-	result, err := call(ctx, c.Caller, {{literal .Wire}}, input)
-	if err != nil {
-		return *new({{.Output}}), err
-	}
-	return {{if eq .Output "string"}}Text(result), nil{{else}}fileFromResult({{literal .Wire}}, result){{end}}
-{{- end}}
-}
+}{{end}}
 {{end}}{{if .Reads}}
 func plain[Input, Output any](method func(Client, context.Context, Input) (Output, error)) func(context.Context, holon.ToolCaller, Input) (Output, error) {
 	return func(ctx context.Context, caller holon.ToolCaller, input Input) (Output, error) {
@@ -672,8 +610,7 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 	moved := map[string]bool{}
 	data := struct {
 		Package, Alias                  string
-		JSON, Files                     bool
-		NeedVoid, NeedFileHelper        bool
+		JSON, Files, NeedVoid           bool
 		Unwrapped, Tasks, Reads, Events []goFunction
 	}{Package: client.Name.Name, Alias: alias}
 
@@ -687,10 +624,6 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 		switch t.Returns {
 		case "void":
 			method.Output, method.Void = "struct{}", true
-		case "text":
-			method.Output = "string"
-		case "file":
-			method.Output, data.NeedFileHelper = "files.File", true
 		case "value":
 			result, err := types.valueType(method.Output)
 			if err != nil {
@@ -701,14 +634,13 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 		if method.Output != methods[t.Name].Output {
 			data.Unwrapped, moved[t.Name] = append(data.Unwrapped, method), true
 		}
-		f := t.function()
-		if f.Task {
+		if t.task() {
 			data.Tasks = append(data.Tasks, method)
 		}
-		if isRead(f) {
+		if t.readOnly() {
 			data.Reads = append(data.Reads, method)
 		}
-		data.NeedVoid = data.NeedVoid || method.Void && (f.Task || isRead(f))
+		data.NeedVoid = data.NeedVoid || method.Void && (t.task() || t.readOnly())
 	}
 	for _, key := range eventKeys {
 		moved[key] = true

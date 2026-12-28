@@ -239,7 +239,6 @@ type CheckSpec struct {
 	Entry     string
 	Extra     []string
 	HasConfig bool
-	DevNull   string
 }
 
 func HookFiles(dir, language string) []string {
@@ -261,7 +260,7 @@ func CheckArgs(spec CheckSpec) []string {
 		return []string{"vet", "-trimpath", "./..."}
 	}
 	if spec.Language == "python" {
-		args := []string{"-P", "-m", "mypy", "--no-incremental", "--cache-dir", spec.DevNull, "--check-untyped-defs", "--explicit-package-bases", "--exclude", `/(\.venv|venv|node_modules)/`, cmp.Or(spec.Entry, ".")}
+		args := []string{"-P", "-m", "mypy", "--no-incremental", "--cache-dir", os.DevNull, "--check-untyped-defs", "--explicit-package-bases", "--exclude", `/(\.venv|venv|node_modules)/`, cmp.Or(spec.Entry, ".")}
 		return append(args, spec.Extra...)
 	}
 	if spec.HasConfig && len(spec.Extra) > 0 {
@@ -610,7 +609,6 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 		}
 		languages = append(languages, string(slots[target].language))
 	}
-	hasConfig := findUp(dir, "tsconfig.json") != ""
 	slices.Sort(languages)
 	for _, language := range slices.Compact(languages) {
 		var program string
@@ -619,7 +617,7 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 		case "go":
 			program = "go"
 		case "typescript":
-			if !hasConfig {
+			if findUp(dir, "tsconfig.json") == "" {
 				return fmt.Errorf("%s: no tsconfig.json here or in a parent directory; checking a project needs one", dir)
 			}
 			extra = HookFiles(dir, language)
@@ -633,7 +631,7 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 			}
 			program = found.program
 		}
-		if err := commandenv.RunStreaming(ctx, dir, program, CheckArgs(CheckSpec{Language: language, Extra: extra, HasConfig: hasConfig, DevNull: os.DevNull}), append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1"), o.Stdout, o.Stderr); err != nil {
+		if err := commandenv.RunStreaming(ctx, dir, program, CheckArgs(CheckSpec{Language: language, Extra: extra, HasConfig: true}), append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1"), o.Stdout, o.Stderr); err != nil {
 			return fmt.Errorf("%s does not type-check against its typed contracts: %w", filepath.Base(dir), err)
 		}
 	}
@@ -662,7 +660,6 @@ func (l ListedTools) Decode(page []json.RawMessage) ([]*mcp.Tool, error) {
 
 func (l ListedTools) check(page []json.RawMessage) ([]*mcp.Tool, []Finding, error) {
 	decoded, refused := make([]*mcp.Tool, 0, len(page)), error(nil)
-	schemaless := map[string]bool{}
 	for _, raw := range page {
 		var tool struct {
 			mcp.Tool
@@ -682,14 +679,12 @@ func (l ListedTools) check(page []json.RawMessage) ([]*mcp.Tool, []Finding, erro
 		if tool.OutputSchema != nil {
 			tool.Tool.OutputSchema = tool.OutputSchema
 		}
-		fn, _ := tool.Tool.Meta["sh.holon/fn"].(map[string]any)
-		schemaless[tool.Name] = fn["output"] == "text" || fn["output"] == "void" || fn["output"] == "file"
 	}
 	findings, err := flong.Check(page[:len(decoded)])
 	if err := cmp.Or(err, refused); err != nil {
 		return nil, nil, err
 	}
-	return decoded, slices.DeleteFunc(findings, func(f Finding) bool { return f.Rule == "output-schema" && schemaless[f.Tool] }), nil
+	return decoded, findings, nil
 }
 
 func (s *Served) Check(descriptor *mcpregistry.Descriptor, rules map[string]protocol.AccessRule) ([]Finding, error) {
