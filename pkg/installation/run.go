@@ -324,21 +324,10 @@ func runDeploy(ctx context.Context, stdout io.Writer, config commandConfig) erro
 		ready, err = waitSessionReady(ctx, manager, accepted, config.output)
 	}
 	if err != nil {
-		config.output.finishApps(true, notInstalled(ready, desired.Apps)...)
 		return err
 	}
 	config.output.finishApps(true)
 	return config.output.endpoints(stdout, "Ready", manager, ready.Name, resolved.Apps, false)
-}
-
-func notInstalled(session protocol.SessionResponse, apps []protocol.App) []string {
-	var installed []protocol.App
-	for _, release := range session.Releases {
-		if release.Installed != nil {
-			installed = append(installed, *release.Installed)
-		}
-	}
-	return protocol.ChangedApps(installed, apps)
 }
 
 // sourceRevision reads the source apps' checkout from [git status porcelain v2].
@@ -844,11 +833,11 @@ func (o *progressOutput) Write(data []byte) (int, error) {
 	return o.stderr.Write(data)
 }
 
-func (o *progressOutput) finishApps(ok bool, except ...string) {
+func (o *progressOutput) finishApps(ok bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	for _, name := range slices.Sorted(maps.Keys(o.rows)) {
-		if r := o.rows[name]; name != "" && r.state == ansi.ProgramStateWorking && !slices.Contains(except, name) {
+		if r := o.rows[name]; name != "" && r.state == ansi.ProgramStateWorking {
 			if ok {
 				o.setLocked(name, fmt.Sprintf("ready in %.1f s", time.Since(r.started).Seconds()), ansi.ProgramStateDone, "")
 			} else {
@@ -981,13 +970,6 @@ func (o *progressOutput) endpoints(stdout io.Writer, heading string, manager *Cl
 }
 
 func (o *progressOutput) finish(err error, message string) {
-	o.mu.Lock()
-	for _, name := range slices.Sorted(maps.Keys(o.rows)) {
-		if name != "" && o.rows[name].state == ansi.ProgramStateWorking {
-			o.setLocked(name, "not updated", ansi.ProgramStateIdle, "")
-		}
-	}
-	o.mu.Unlock()
 	if o.tty == nil {
 		return
 	}
@@ -1005,6 +987,11 @@ func (o *progressOutput) finish(err error, message string) {
 	defer o.mu.Unlock()
 	preview := o.preview
 	o.preview, o.rows[""] = "", progressRow{message: message, state: state}
+	for name, r := range o.rows {
+		if name != "" && r.state == ansi.ProgramStateWorking {
+			o.rows[name] = progressRow{message: "not updated", state: ansi.ProgramStateIdle}
+		}
+	}
 	o.renderLocked(preview, "\n"+ansi.ClearProgramStatusID(progressItemsID)+setProgramStatus("", message, state)+ansi.ShowCursor)
 }
 
