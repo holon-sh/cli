@@ -18,7 +18,17 @@ import (
 // when ctx ends, since the question of a server on an older protocol comes with a context of its own.
 func Ask(ctx context.Context, in io.Reader, out io.Writer) func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
 	var asking sync.Mutex
-	lines := bufio.NewReader(in)
+	// Reading does not end with a context, so one reader serves every question, and a question that ended early leaves
+	// its line to the next.
+	lines := make(chan string)
+	read := sync.OnceFunc(func() {
+		go func() {
+			defer close(lines)
+			for scanner := bufio.NewScanner(in); scanner.Scan(); {
+				lines <- scanner.Text()
+			}
+		}()
+	})
 	return func(asked context.Context, request *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
 		asking.Lock()
 		defer asking.Unlock()
@@ -35,28 +45,26 @@ func Ask(ctx context.Context, in io.Reader, out io.Writer) func(context.Context,
 			return nil, fmt.Errorf("holon can answer only yes or one text, and was asked: %s", strings.TrimSpace(request.Params.Message+" "+request.Params.URL))
 		}
 		// A question can hold text of others, which must not hide what is asked.
-		_, _ = fmt.Fprint(out, strings.Map(func(r rune) rune {
+		prompt = strings.Map(func(r rune) rune {
 			if r != '\n' && unicode.IsControl(r) {
 				return -1
 			}
 			return r
-		}, prompt))
-		// Reading does not end with the context, which is what an interrupt cancels.
-		answered := make(chan string, 1)
-		go func() {
-			line, _ := lines.ReadString('\n')
-			answered <- strings.TrimRight(line, "\r\n")
-		}()
+		}, prompt)
+		if _, err := io.WriteString(out, prompt); err != nil {
+			return nil, err
+		}
+		read()
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-asked.Done():
 			return nil, asked.Err()
-		case answer := <-answered:
-			if field != "" && answer != "" {
+		case answer := <-lines:
+			if len(fields) == 1 && answer != "" {
 				return &mcp.ElicitResult{Action: "accept", Content: map[string]any{field: answer}}, nil
 			}
-			if yes := strings.ToLower(strings.TrimSpace(answer)); field == "" && (yes == "y" || yes == "yes") {
+			if yes := strings.ToLower(strings.TrimSpace(answer)); len(fields) == 0 && (yes == "y" || yes == "yes") {
 				return &mcp.ElicitResult{Action: "accept"}, nil
 			}
 			return &mcp.ElicitResult{Action: "decline"}, nil
