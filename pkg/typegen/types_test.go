@@ -597,9 +597,13 @@ func TestGoFunctions(t *testing.T) {
 	app := goApp(t, "example.com/shop")
 	generateReports(t, app, TargetGo)
 	eventOnly := must(NewDocument(&Metadata{Identity: Identity{"example.com/events", "1.0.0"}, Schema: eventsContract}))(t)
+	namedLikePackages := must(NewDocument(&Metadata{Identity: Identity{"example.com/sizes", "1.0.0"}, Schema: &Contract{Tools: []Tool{{
+		Name: "sizes", Input: json.RawMessage(`{"type":"object"}`), Returns: "value",
+		Output: json.RawMessage(`{"type":"object","properties":{"result":{"type":"object","properties":{"files.total":{"type":"integer"},"json.total":{"type":"integer"}}}},"required":["result"]}`),
+	}}}}))(t)
 	extra := &preparedConsumer{Consumer: Consumer{Name: "shop"}}
-	extraMeta := &Metadata{Identity: Identity{"example.com/shop", "1.0.0"}, Requires: map[string]string{"eventsonly": eventOnly.Digest}}
-	for name, content := range must(extra.clients(TargetGo, extraMeta, map[string]*Document{eventOnly.Digest: eventOnly}))(t) {
+	extraMeta := &Metadata{Identity: Identity{"example.com/shop", "1.0.0"}, Requires: map[string]string{"eventsonly": eventOnly.Digest, "sizes": namedLikePackages.Digest}}
+	for name, content := range must(extra.clients(TargetGo, extraMeta, map[string]*Document{eventOnly.Digest: eventOnly, namedLikePackages.Digest: namedLikePackages}))(t) {
 		put(t, app, filepath.Join("holon", name), string(content))
 	}
 	put(t, app, "main.go", `package main

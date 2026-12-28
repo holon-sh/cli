@@ -341,9 +341,10 @@ func (s slotFiles) pythonClient(pkg, alias, className string, contract *Contract
 	return emittedEvents, nil
 }
 
+// goFunction is a method of a generated Client. Struct is the output of flong's method if Output is its Result alone.
 type goFunction struct {
-	Name, Wire, Input, Output string
-	Void                      bool
+	Name, Wire, Input, Output, Struct string
+	Void                              bool
 }
 
 var goFunctions = parseTemplate(`package {{.Package}}
@@ -391,6 +392,14 @@ func normalized(input any) (any, error) {
 	}
 	return filled(value).Interface(), nil
 }
+{{end}}{{range .Unwrapped}}
+func (c Client) {{.Name}}(ctx context.Context, input {{.Input}}) {{if .Void}}error {
+	_, err := call(ctx, c.Caller, {{literal .Wire}}, input)
+	return err
+}{{else}}({{.Output}}, error) {
+	_, output, err := structured[{{.Struct}}](ctx, c.Caller, {{literal .Wire}}, input)
+	return output.Result, err
+}{{end}}
 {{end}}{{if .Reads}}
 func plain[Input, Output any](method func(Client, context.Context, Input) (Output, error)) func(context.Context, holon.ToolCaller, Input) (Output, error) {
 	return func(ctx context.Context, caller holon.ToolCaller, input Input) (Output, error) {
@@ -466,19 +475,16 @@ func (f goFile) text(node ast.Node) string {
 	return text.String()
 }
 
-func methodWire(body *ast.BlockStmt) string {
-	var wire string
-	ast.Inspect(body, func(n ast.Node) bool {
-		if wire != "" {
-			return false
+// firstString returns the first string literal in node. In flong's client it names the tool of a method or of an entry in
+// Tools.
+func firstString(node ast.Node) (text string) {
+	ast.Inspect(node, func(n ast.Node) bool {
+		if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING && text == "" {
+			text, _ = strconv.Unquote(lit.Value)
 		}
-		if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING {
-			wire, _ = strconv.Unquote(lit.Value)
-			return false
-		}
-		return true
+		return text == ""
 	})
-	return wire
+	return text
 }
 
 // methods returns the Client method that flong wrote for each tool of a package.
@@ -489,7 +495,7 @@ func (client goFile) methods() map[string]goFunction {
 		if !ok || f.Recv == nil || client.text(f.Recv.List[0].Type) != "Client" {
 			continue
 		}
-		if tool := methodWire(f.Body); tool != "" {
+		if tool := firstString(f.Body); tool != "" {
 			methods[tool] = goFunction{
 				Name:   f.Name.Name,
 				Wire:   tool,
@@ -538,111 +544,24 @@ func (types goFile) valueType(name string) (string, error) {
 	return "", fmt.Errorf("%s has no Result field", name)
 }
 
-func compositeField(expr ast.Expr, key string) string {
-	lit, ok := expr.(*ast.CompositeLit)
-	if !ok {
-		return ""
-	}
-	for _, elt := range lit.Elts {
-		if kv, ok := elt.(*ast.KeyValueExpr); ok {
-			if id, ok := kv.Key.(*ast.Ident); ok && id.Name == key {
-				if b, ok := kv.Value.(*ast.BasicLit); ok {
-					s, _ := strconv.Unquote(b.Value)
-					return s
-				}
+// without returns the client without the methods in moved, and without events among its Tools.
+func (client goFile) without(moved map[string]bool, events map[string]string) ([]byte, error) {
+	client.Decls = slices.DeleteFunc(client.Decls, func(decl ast.Decl) bool {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			return d.Recv != nil && client.text(d.Recv.List[0].Type) == "Client" && moved[firstString(d.Body)]
+		case *ast.GenDecl:
+			if v, ok := d.Specs[0].(*ast.ValueSpec); ok && v.Names[0].Name == "Tools" {
+				tools := v.Values[0].(*ast.CompositeLit)
+				tools.Elts = slices.DeleteFunc(tools.Elts, func(tool ast.Expr) bool { return events[firstString(tool)] != "" })
 			}
 		}
-	}
-	return ""
-}
-
-func ensureGoImports(file *ast.File, needed map[string]string) {
-	for _, imp := range file.Imports {
-		path, _ := strconv.Unquote(imp.Path.Value)
-		delete(needed, path)
-	}
-	if len(needed) == 0 {
-		return
-	}
-	for _, decl := range file.Decls {
-		d, ok := decl.(*ast.GenDecl)
-		if !ok || d.Tok != token.IMPORT {
-			continue
-		}
-		if !d.Lparen.IsValid() {
-			d.Lparen = d.Pos()
-		}
-		for _, path := range slices.Sorted(maps.Keys(needed)) {
-			spec := &ast.ImportSpec{Path: &ast.BasicLit{Kind: token.STRING, Value: strconv.Quote(path)}}
-			if alias := needed[path]; alias != "" {
-				spec.Name = ast.NewIdent(alias)
-			}
-			d.Specs = append(d.Specs, spec)
-		}
-		return
-	}
-}
-
-type goUnwrap struct{ origOut, outType string }
-
-func goUnwrappedMethod(name, input, wire string, u goUnwrap) *ast.FuncDecl {
-	src := fmt.Sprintf("func (c Client) %s(ctx context.Context, input %s) error {\n\t_, err := call(ctx, c.Caller, %q, input)\n\treturn err\n}", name, input, wire)
-	if u.outType != "" {
-		src = fmt.Sprintf("func (c Client) %s(ctx context.Context, input %s) (%s, error) {\n\t_, output, err := structured[%s](ctx, c.Caller, %q, input)\n\treturn output.Result, err\n}", name, input, u.outType, u.origOut, wire)
-	}
-	f, err := parser.ParseFile(token.NewFileSet(), "", "package p\n"+src, parser.SkipObjectResolution)
-	if err != nil {
-		panic(err)
-	}
-	return f.Decls[0].(*ast.FuncDecl)
-}
-
-func rewriteGoClient(raw []byte, events map[string]string, unwrap map[string]goUnwrap) ([]byte, error) {
-	if len(events) == 0 && len(unwrap) == 0 {
-		return raw, nil
-	}
-	client, err := parsedGo(raw)
-	if err != nil {
-		return nil, err
-	}
-	needed := map[string]string{}
-	for _, u := range unwrap {
-		if strings.Contains(u.outType, "files.") {
-			needed[GoRuntimeModule+"/files"] = "files"
-		}
-		if strings.Contains(u.outType, "json.") {
-			needed["encoding/json"] = ""
-		}
-	}
-	ensureGoImports(client.File, needed)
-	kept := client.Decls[:0]
-	for _, decl := range client.Decls {
-		if d, ok := decl.(*ast.GenDecl); ok && d.Tok == token.VAR && len(events) > 0 {
-			for _, spec := range d.Specs {
-				if vs, ok := spec.(*ast.ValueSpec); ok && vs.Names[0].Name == "Tools" {
-					if lit, ok := vs.Values[0].(*ast.CompositeLit); ok {
-						lit.Elts = slices.DeleteFunc(lit.Elts, func(elt ast.Expr) bool { return events[compositeField(elt, "Name")] != "" })
-					}
-				}
-			}
-		} else if d, ok := decl.(*ast.FuncDecl); ok && d.Recv != nil && client.text(d.Recv.List[0].Type) == "Client" {
-			wire := methodWire(d.Body)
-			if events[wire] != "" {
-				continue
-			}
-			if u, ok := unwrap[wire]; ok {
-				decl = goUnwrappedMethod(d.Name.Name, client.text(d.Type.Params.List[1].Type), wire, u)
-			}
-		}
-		kept = append(kept, decl)
-	}
-	client.Decls = kept
+		return false
+	})
 	var out bytes.Buffer
 	fmt.Fprintf(&out, "// %s\n\n", header)
-	if err := format.Node(&out, client.set, client.File); err != nil {
-		return nil, err
-	}
-	return format.Source(out.Bytes())
+	err := format.Node(&out, client.set, client.File)
+	return out.Bytes(), err
 }
 
 // withoutMethod returns the tools that callers in Go or Python cannot name, because their name is taken there.
@@ -688,17 +607,12 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 		return fmt.Errorf("the tools of alias %s: %w", alias, err)
 	}
 	methods := client.methods()
-	unwrap := map[string]goUnwrap{}
+	moved := map[string]bool{}
 	data := struct {
-		Package, Alias        string
-		JSON, Files, NeedVoid bool
-		Tasks, Reads, Events  []goFunction
+		Package, Alias                  string
+		JSON, Files, NeedVoid           bool
+		Unwrapped, Tasks, Reads, Events []goFunction
 	}{Package: client.Name.Name, Alias: alias}
-	use := func(m goFunction) {
-		data.NeedVoid = data.NeedVoid || m.Void
-		data.Files = data.Files || strings.Contains(m.Output, "files.")
-		data.JSON = data.JSON || strings.Contains(m.Output, "json.")
-	}
 
 	toolMethodNames := map[string]bool{}
 	for _, t := range contract.Tools {
@@ -709,26 +623,27 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 		toolMethodNames[method.Name] = true
 		switch t.Returns {
 		case "void":
-			unwrap[t.Name] = goUnwrap{}
 			method.Output, method.Void = "struct{}", true
 		case "value":
-			valType, err := types.valueType(method.Output)
+			result, err := types.valueType(method.Output)
 			if err != nil {
 				return fmt.Errorf("the tools of alias %s: %w", alias, err)
 			}
-			unwrap[t.Name] = goUnwrap{method.Output, valType}
-			method.Output = valType
+			method.Output, method.Struct = result, method.Output
+		}
+		if method.Output != methods[t.Name].Output {
+			data.Unwrapped, moved[t.Name] = append(data.Unwrapped, method), true
 		}
 		if t.task() {
 			data.Tasks = append(data.Tasks, method)
-			use(method)
 		}
 		if t.readOnly() {
 			data.Reads = append(data.Reads, method)
-			use(method)
 		}
+		data.NeedVoid = data.NeedVoid || method.Void && (t.task() || t.readOnly())
 	}
 	for _, key := range eventKeys {
+		moved[key] = true
 		method := methods[key]
 		if method.Name == "" {
 			continue
@@ -739,14 +654,17 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 		}
 		method.Wire = wire
 		data.Events = append(data.Events, method)
-		use(method)
 	}
-
-	rewritten, err := rewriteGoClient(s.files[pkg+"/client.go"], eventWire, unwrap)
-	if err != nil {
-		return fmt.Errorf("the tools of alias %s: %w", alias, err)
+	for _, m := range data.Unwrapped {
+		output := jsonToken.ReplaceAllString(m.Output, "") // without the tags of a struct, which may name anything
+		data.Files, data.JSON = data.Files || strings.Contains(output, "files."), data.JSON || strings.Contains(output, "json.")
 	}
-	s.files[pkg+"/client.go"] = rewritten
+	if len(moved) > 0 {
+		var err error
+		if s.files[pkg+"/client.go"], err = client.without(moved, eventWire); err != nil {
+			return fmt.Errorf("the tools of alias %s: %w", alias, err)
+		}
+	}
 
 	file := pkg + "/functions.go"
 	s.write(file, goFunctions, data)
