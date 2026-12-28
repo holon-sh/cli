@@ -792,13 +792,8 @@ func (b *buildSession) close(ctx context.Context) error {
 }
 
 func (b *buildSession) extract(ctx context.Context, language, toolingDir, clientsDir string, args []string, stdout io.Writer) error {
-	var src *sourceBuild
-	for _, name := range slices.Sorted(maps.Keys(b.sources)) {
-		if s := b.sources[name]; s.app.Path == args[0] {
-			src = s
-			break
-		}
-	}
+	sources := slices.DeleteFunc(slices.Collect(maps.Values(b.sources)), func(s *sourceBuild) bool { return s.app.Path != args[0] })
+	src := slices.MinFunc(sources, func(a, b *sourceBuild) int { return strings.Compare(a.app.Name, b.app.Name) })
 	defer b.upload.output.measure(src.app.Name, "contract")()
 	if language == "go" {
 		served, err := b.serve(ctx, src, clientsDir)
@@ -829,8 +824,8 @@ func (b *buildSession) extract(ctx context.Context, language, toolingDir, client
 			if err := served.CheckNodePackages(src.app.Name); err != nil {
 				return err
 			}
-			for _, s := range b.sources {
-				if s.app.Path == args[0] && served.Signatures != nil {
+			if served.Signatures != nil {
+				for _, s := range sources {
 					holon := filepath.Join(s.root, ".holon")
 					if err := errors.Join(os.MkdirAll(holon, 0o755), os.WriteFile(filepath.Join(holon, "signatures.json"), served.Signatures, 0o644)); err != nil {
 						return err
