@@ -66,6 +66,7 @@ var (
 	pythonDefSig     = regexp.MustCompile(`(?m)^    async def (\w+)\(self, /, ([^)]*)\) -> ([^:\n]+):`)
 	pythonImports    = regexp.MustCompile(`(?m)^(?:import|from) `)
 	pythonUnpackType = regexp.MustCompile(`(?:_typing\.)?Unpack\[(\w+)\]`)
+	pythonDocstring  = regexp.MustCompile(`(?ms)^    """.*?"""$`)
 )
 
 // pythonNames returns the method that flong wrote for each tool of a package. A tool whose name is taken has none.
@@ -109,42 +110,16 @@ func pythonTypedDictField(preamble, className, field string) (string, bool) {
 		}
 		className = alias[1]
 	}
-	header := regexp.MustCompile(`(?m)^class ` + regexp.QuoteMeta(className) + `\([^)\n]*TypedDict[^)\n]*\):\n`).FindStringIndex(preamble)
-	if header == nil {
-		functional := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(className) + ` = (?:_typing\.)?TypedDict\("` + regexp.QuoteMeta(className) + `", \{[^}\n]*"` + regexp.QuoteMeta(field) + `": ([^,}\n]+)`).FindStringSubmatch(preamble)
-		if functional == nil {
-			return "", false
-		}
-		return strings.TrimSpace(functional[1]), true
+	var found []string
+	if class := regexp.MustCompile(`(?m)^class ` + regexp.QuoteMeta(className) + `\([^)\n]*TypedDict[^)\n]*\):\n((?:(?:    .*)?\n)*)`).FindStringSubmatch(preamble); class != nil {
+		found = regexp.MustCompile(`(?m)^    ` + regexp.QuoteMeta(field) + `: (.+)$`).FindStringSubmatch(pythonDocstring.ReplaceAllString(class[1], ""))
+	} else {
+		found = regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(className) + ` = (?:_typing\.)?TypedDict\("` + regexp.QuoteMeta(className) + `", \{[^}\n]*"` + regexp.QuoteMeta(field) + `": ([^,}\n]+)`).FindStringSubmatch(preamble)
 	}
-	inDoc := false
-	for line := range strings.Lines(preamble[header[1]:]) {
-		trimmed := strings.TrimRight(line, "\r\n")
-		if trimmed == "" {
-			continue
-		}
-		if !strings.HasPrefix(trimmed, "    ") {
-			break
-		}
-		inner := trimmed[4:]
-		if strings.HasPrefix(inner, `"""`) {
-			if !inDoc && len(inner) >= 6 && strings.HasSuffix(inner, `"""`) {
-				continue
-			}
-			inDoc = !inDoc
-			continue
-		}
-		if inDoc {
-			if strings.HasSuffix(inner, `"""`) {
-				inDoc = false
-			}
-			continue
-		}
-		if typ, ok := strings.CutPrefix(inner, field+": "); ok {
-			return strings.TrimSpace(typ), true
-		}
+	if found == nil {
+		return "", false
 	}
-	return "", false
+	return strings.TrimSpace(found[1]), true
 }
 
 func prependPythonImports(source string, lines []string) string {

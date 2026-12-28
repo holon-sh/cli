@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -25,7 +26,6 @@ import (
 	"github.com/moby/patternmatcher"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
-	"oras.land/oras-go/v2/registry/remote"
 
 	"github.com/holon-sh/cli/internal/manifest"
 	"github.com/holon-sh/cli/pkg/typegen"
@@ -37,9 +37,7 @@ import (
 const (
 	devDebounce = 50 * time.Millisecond
 	watching    = "Watching for changes."
-	// smallOverlay is how large an overlay over a base may be, packed, however small the base is. It takes 100 ms at
-	// 20 Mbit/s, which is not worth sending the whole source for a new base.
-	smallOverlay = 256 << 10
+	basesSuffix = ".bases" // of the file beside a session's record
 )
 
 var errUnstarted = errors.New("an app did not start from its source")
@@ -273,7 +271,6 @@ type devLoop struct {
 	unapplied, rollout bool
 	stale              bool // a contract may have changed since types were last generated
 	bases              map[string]baseOverlay
-	uploads            map[string]*imageUpload
 	sent               map[string]heldSource
 	hooked             map[string]string
 	prepared           map[string]*typegen.Prepared
@@ -297,10 +294,10 @@ func (h heldSource) changesPage(next heldSource) bool {
 	return changed && h == next
 }
 
-// baseOverlay is the last whole overlay that this run pushed for an app, which later saves can lie over.
+// baseOverlay is the last whole overlay that was sent for an app, which later saves can lie over, also those of later runs.
 type baseOverlay struct {
 	ocispec.Descriptor
-	files map[string]sourceFile
+	Files map[string]string // the sourceEntry at each path
 }
 
 type sessionRead struct {
@@ -478,7 +475,10 @@ func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 }
 
 func (d *devLoop) recordSession() {
-	_ = writePrivateFile(d.manager.sessionRecordPath(d.manifest, d.apps), true, []byte(d.session.Name))
+	record := d.manager.sessionRecordPath(d.manifest, d.apps)
+	_ = writePrivateFile(record, true, []byte(d.session.Name))
+	bases, _ := json.Marshal(d.bases)
+	_ = writePrivateFile(record+basesSuffix, true, bases)
 }
 
 func (d *devLoop) checkOrigin(manifest manifestSpec) error {
@@ -743,7 +743,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	}
 	// The pod restarts the app for a page it is asked to build, so an app without a page does not ask. A mount asks it to
 	// serve the page instead, for as long as the page is being developed.
-	reload := runtimecontract.Reload{Page: d.served[app.Name] && len(steps.Build) != 0}
+	reload := runtimecontract.ReloadRequest{Reload: runtimecontract.Reload{Page: d.served[app.Name] && len(steps.Build) != 0}}
 	if d.attached && reload.Page && len(steps.Serve) != 0 {
 		reload.Mount = browserURL("", app.resolved.App)
 	}
@@ -789,8 +789,9 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 }
 
 // send pushes files and has the app's pod do what reload asks with them.
-func (d *devLoop) send(ctx context.Context, app string, files map[string]sourceFile, reload *runtimecontract.Reload) (result protocol.ReloadAppResult, err error) {
+func (d *devLoop) send(ctx context.Context, app string, files map[string]sourceFile, reload *runtimecontract.ReloadRequest) (result protocol.ReloadAppResult, err error) {
 	for {
+		_, based := d.bases[app]
 		if err = d.pushSource(ctx, app, files, reload); err != nil {
 			return result, err
 		}
@@ -799,28 +800,32 @@ func (d *devLoop) send(ctx context.Context, app string, files map[string]sourceF
 		if failure, ok := errors.AsType[*httpError](err); ok && failure.StatusCode == http.StatusServiceUnavailable {
 			err = d.manager.postSource(ctx, d.session.Name, app, "source", reload, &result)
 		}
-		if reload.Base == "" || HTTPStatus(err) != http.StatusNotFound {
+		if !based || HTTPStatus(err) != http.StatusNotFound {
 			return result, err
 		}
-		// The registry may no longer hold the base that this run pushed. Without one, the next push is the full overlay.
+		// The registry may no longer hold the base. Without one, the next push is the full overlay.
 		delete(d.bases, app)
 	}
 }
 
 // pushSource pushes files to the app's repository and names them in reload. It sends what differs from the base that is
 // there, for as long as that is little, and otherwise all of them, as a new base.
-func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]sourceFile, reload *runtimecontract.Reload) error {
+func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]sourceFile, reload *runtimecontract.ReloadRequest) error {
 	defer d.output.measure(app, "source upload")()
 	if base, pushed := d.bases[app]; pushed && d.attached {
 		if changes, ok := base.changes(files); ok {
+			if len(changes) == 0 {
+				reload.Source = base.Digest.String()
+				return nil
+			}
 			overlay, err := packOverlay(ctx, changes)
 			if err != nil {
 				return err
 			}
 			defer overlay.remove()
-			if overlay.Size <= max(base.Size/4, smallOverlay) {
+			if overlay.Size <= max(base.Size/4, d.session.MaxReloadOverlay) {
 				reload.Source, reload.Base = overlay.Digest.String(), base.Digest.String()
-				return d.push(ctx, app, overlay)
+				return d.push(ctx, app, overlay, reload)
 			}
 		}
 	}
@@ -829,32 +834,28 @@ func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]s
 		return err
 	}
 	defer overlay.remove()
-	if err := d.push(ctx, app, overlay); err != nil {
+	if err := d.push(ctx, app, overlay, reload); err != nil {
 		return err
 	}
 	reload.Source, reload.Base = overlay.Digest.String(), ""
-	d.bases[app] = baseOverlay{overlay.Descriptor, files}
+	base := baseOverlay{overlay.Descriptor, map[string]string{}}
+	for name, file := range files {
+		base.Files[name] = fmt.Sprint(file.sourceEntry)
+	}
+	d.bases[app] = base
 	return nil
 }
 
-// push pushes overlay to the app's repository. An upload whose grant lasts is used for the app's next save too, which then
-// asks for no grant, does not sign in again, and finds an upload open. One that failed is not, so that the next save starts
-// afresh.
-func (d *devLoop) push(ctx context.Context, app string, overlay packedOverlay) error {
-	upload := d.uploads[app]
-	delete(d.uploads, app)
-	if upload == nil || !upload.lasts() {
-		upload = &imageUpload{buildOptions: d.buildOptions, apps: []string{app}, signedIn: map[string]*remote.Repository{}}
-	}
-	upload.renewed = false
-	if err := upload.pushOverlay(ctx, app, overlay); err != nil {
+// push puts overlay in reload if the installation takes one of its size there, and otherwise pushes it to the app's
+// repository.
+func (d *devLoop) push(ctx context.Context, app string, overlay packedOverlay, reload *runtimecontract.ReloadRequest) (err error) {
+	if overlay.Size <= d.session.MaxReloadOverlay {
+		reload.Overlay, err = os.ReadFile(overlay.file)
 		return err
 	}
-	d.uploads[app] = upload
-	if d.attached && upload.lasts() {
-		upload.openNext(ctx, app)
-	}
-	return nil
+	reload.Overlay = nil
+	upload := &imageUpload{buildOptions: d.buildOptions, apps: []string{app}}
+	return upload.pushOverlay(ctx, app, overlay)
 }
 
 // changes returns what an overlay over b has to hold to make files of it: each one that b lacks or holds otherwise, and a
@@ -863,7 +864,7 @@ func (b baseOverlay) changes(files map[string]sourceFile) (map[string]sourceFile
 	changes := map[string]sourceFile{}
 	reserved := func(name string) bool { return strings.Contains("/"+name, "/"+runtimecontract.WhiteoutPrefix) }
 	for name, file := range files {
-		if file.sourceEntry == b.files[name].sourceEntry {
+		if fmt.Sprint(file.sourceEntry) == b.Files[name] {
 			continue
 		}
 		if reserved(name) {
@@ -871,7 +872,7 @@ func (b baseOverlay) changes(files map[string]sourceFile) (map[string]sourceFile
 		}
 		changes[name] = file
 	}
-	for name := range b.files {
+	for name := range b.Files {
 		// What was below a path goes with it, whether that path is gone or no longer a directory.
 		dir, file := path.Split(name)
 		if _, stays := files[name]; stays || dir != "" && !files[path.Dir(name)].mode.IsDir() {
