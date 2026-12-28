@@ -995,16 +995,7 @@ func resolveRegistry(ctx context.Context, ref Registry, o Options) (doc *Documen
 	identity := Identity{Name: d.Name, Version: d.Version}
 	if i := slices.IndexFunc(d.Packages, func(p mcpregistry.Package) bool { return p.RegistryType == "oci" }); i >= 0 {
 		id := d.Packages[i].Identifier
-		repo, err := ImageRepository(id, o.HTTPClient)
-		var metadata *Document
-		if err == nil {
-			desc, rErr := repo.Resolve(ctx, id)
-			if rErr != nil {
-				err = fmt.Errorf("resolve dependency contract for %s: %w", id, rErr)
-			} else {
-				metadata, err = ReadDocument(ctx, repo, desc)
-			}
-		}
+		_, _, metadata, err := ImageDocument(ctx, id, o.HTTPClient)
 		if err != nil {
 			return nil, fmt.Errorf("package %s: %w", id, err)
 		}
@@ -1046,18 +1037,22 @@ func Repository(name string, client *http.Client, credential auth.CredentialFunc
 	return repository, nil
 }
 
-func ReadDocument(ctx context.Context, repository *remote.Repository, descriptor ocispec.Descriptor) (*Document, error) {
-	if !ociimage.IsIndexType(descriptor.MediaType) {
-		return nil, nil
+// ImageDocument resolves image in its repository and reads its contract, which is nil if the image carries none.
+func ImageDocument(ctx context.Context, image string, client *http.Client) (repository *remote.Repository, descriptor ocispec.Descriptor, document *Document, err error) {
+	if repository, err = ImageRepository(image, client); err != nil {
+		return nil, descriptor, nil, err
+	}
+	if descriptor, err = repository.Resolve(ctx, image); err != nil {
+		return nil, descriptor, nil, fmt.Errorf("resolve %s: %w", image, err)
 	}
 	var index ocispec.Index
-	if err := ociimage.FetchJSON(ctx, repository, descriptor, &index); err != nil {
-		return nil, err
+	if ociimage.IsIndexType(descriptor.MediaType) {
+		err = ociimage.FetchJSON(ctx, repository, descriptor, &index)
 	}
-	if ref := index.Annotations[ociimage.DigestAnnotation]; ref != "" {
-		return FetchDocument(ctx, repository.Blobs(), ref)
+	if ref := index.Annotations[ociimage.DigestAnnotation]; err == nil && ref != "" {
+		document, err = FetchDocument(ctx, repository.Blobs(), ref)
 	}
-	return nil, nil
+	return repository, descriptor, document, err
 }
 
 func liveContract(ctx context.Context, location string, identity *Identity, client *http.Client) (*Document, error) {
@@ -1075,7 +1070,7 @@ func liveContract(ctx context.Context, location string, identity *Identity, clie
 	if err != nil {
 		return nil, err
 	}
-	id := Identity{}
+	var id Identity
 	if identity != nil {
 		id = *identity
 	} else if info := cmp.Or(init.ServerInfo, &mcp.Implementation{}); info.Name != "" {
