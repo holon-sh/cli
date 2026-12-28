@@ -231,6 +231,8 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 		sent := sentSource{Session: r.PathValue("id"), App: r.PathValue("app"), Reload: request.Reload, brought: request.Overlay != nil}
 		if !sent.brought {
 			request.Overlay = h.registry.blob(t, sent.App, sent.Source)
+		} else if held := digest.FromBytes(request.Overlay).String(); held != sent.Source {
+			t.Errorf("a reload that names %s brings %s", sent.Source, held)
 		}
 		sent.pushed = readOverlay(t, request.Overlay)
 		if sent.Base == "" {
