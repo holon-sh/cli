@@ -292,9 +292,8 @@ type heldSource struct {
 // baseOverlay is the last whole overlay that was sent for an app, which later saves can lie over, also those of later runs.
 type baseOverlay struct {
 	ocispec.Descriptor
-	Files map[string]string // the sourceEntry at each path
-	// Served is what the app last answered, which its first build in a new session has clients of.
-	Served *typegen.Served `json:",omitempty"`
+	Files  map[string]string // the sourceEntry at each path
+	Served *typegen.Served   `json:",omitempty"` // what the app last answered
 }
 
 type sessionRead struct {
@@ -675,18 +674,14 @@ func (d *devLoop) build(ctx context.Context, app manifestApp) (restarted bool, e
 	if !slices.ContainsFunc(d.session.Apps, func(c protocol.App) bool { return c.Name == app.Name }) {
 		return false, errors.New("application removed from the session")
 	}
-	if base := d.bases[app.Name]; d.contracts[app.Name].served == nil && base.Served != nil {
-		// The app is likely to answer what it did before. Where it does not start with that, it goes without.
-		d.contracts[app.Name], base.Served = heldContract{served: base.Served, err: errors.New("not read in this session")}, nil
-		d.bases[app.Name] = base
-		defer func() {
-			if d.contracts[app.Name].err != nil {
-				delete(d.contracts, app.Name)
-				d.dirty[app.Name] = true
-			}
-		}()
+	own := cmp.Or(d.contracts[app.Name].served, d.bases[app.Name].Served)
+	restarted, err = d.reloadApp(ctx, app, own)
+	if err != nil && own != d.contracts[app.Name].served {
+		// The app does not start with what it answered in an earlier session, so it goes without.
+		again, alone := d.reloadApp(ctx, app, nil)
+		restarted, err = restarted || again, alone
 	}
-	if restarted, err = d.reloadApp(ctx, app, d.contracts[app.Name].served); restarted {
+	if restarted {
 		d.readOutside(ctx, app)
 	}
 	if _, runs := d.sent[app.Name]; restarted && runs && !app.resolved.Binding {

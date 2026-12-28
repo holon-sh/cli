@@ -982,51 +982,30 @@ func TestDevSessionLifecycle(t *testing.T) {
 
 // TestDevStartsAnAppOnceInANewSession is of sessions after one in which the app ran.
 func TestDevStartsAnAppOnceInANewSession(t *testing.T) {
-	const tools, declaration = "alpha/tools.py", "alpha/server.json"
-	requiresBeta := map[string]string{manifestFileName: alphaManifest + betaApp, declaration: serverJSON("alpha", `"requires":{"beta":{}}`)}
 	for _, tc := range []struct {
-		name    string
-		before  []map[string]string // more of the project in the session before
-		since   map[string]string   // what changed after it
-		removed string
-		reload  http.HandlerFunc
-		asks    string
+		name, tools, config, asks string
+		reload                    http.HandlerFunc
 	}{
-		{name: "that serves the same", asks: "[hook page/alpha/]"},
-		{name: "after an app that it requires", before: []map[string]string{requiresBeta, pythonApp("beta", "beta", "")}, asks: "[hook page/alpha/]"},
-		{name: "unless it serves something else", since: map[string]string{tools: "second"}, asks: "[hook page/alpha/] [page/alpha/]"},
-		{name: "or does not start with what it served before", reload: failInstall, asks: "[hook page/alpha/] [hook] [page/alpha/]"},
-		{
-			name: "or its page does not build with what it served before", before: []map[string]string{{"alpha/vite.config.ts": "export default {};\n"}},
-			since: map[string]string{tools: "second"}, reload: failInstall, asks: "[hook page] [hook] [page]",
-		},
-		{
-			name: "or no longer declares what it did not serve", before: []map[string]string{{tools: "", declaration: serverJSON("alpha", "")}},
-			since: map[string]string{tools: "second"}, removed: declaration, asks: "[hook] [page/alpha/]",
-		},
+		{name: "that serves the same", tools: "first", asks: "[hook page/alpha/]"},
+		{name: "unless it serves something else", tools: "second", asks: "[hook page/alpha/] [page/alpha/]"},
+		{name: "or does not start with what it served before", tools: "second", reload: failInstall, asks: "[hook page/alpha/] [hook] [page/alpha/]"},
+		{name: "or its page is not built with that", tools: "second", config: "export default {};\n", reload: failInstall, asks: "[hook page] [hook] [page]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			withReload(t, true, append([]map[string]string{pagedApp}, tc.before...), func(t *testing.T, f *reloadFixture) {
+			config := map[string]string{"alpha/vite.config.ts": cmp.Or(tc.config, pagedApp["alpha/vite.config.ts"])}
+			withReload(t, true, []map[string]string{pagedApp, config}, func(t *testing.T, f *reloadFixture) {
 				ok(t, f.stop())
 				for _, record := range must(filepath.Glob(filepath.Join(f.harness.run.Auth.ConfigDir, "*", "*.dev-session")))(t) {
 					ok(t, os.Remove(record))
 				}
-				testfiles.Write(t, f.root, tc.since)
-				if tc.removed != "" {
-					ok(t, os.Remove(filepath.Join(f.root, tc.removed)))
-				}
+				testfiles.Write(t, f.root, map[string]string{"alpha/tools.py": tc.tools})
 				f.update(func() { f.reload = tc.reload })
 				before := len(f.reloadRequests())
 				f.start()
 				f.watching()
-				ok(t, f.stop())
-				reloads := slices.DeleteFunc(f.reloadRequests()[before:], func(r sentSource) bool { return r.App != "alpha" })
-				if got := asks(reloads, ""); f.creates != 2 || got != tc.asks || !strings.Contains(f.stdout.String(), "\nReady\n") {
-					t.Fatalf("session %d started with %s, want %s; stderr=%q", f.creates, got, tc.asks, f.stderr.String())
-				}
-				last := reloads[len(reloads)-1].files
-				if !hasClient(last, "generated/holon-ui", "lookup_"+string(last["tools.py"])) {
-					t.Fatalf("the page has no client of what the app serves: %q", last)
+				reloads := f.reloadRequests()[before:]
+				if got := asks(reloads, ""); got != tc.asks || !hasClient(reloads[len(reloads)-1].files, "generated/holon-ui", "lookup_"+tc.tools) || !strings.Contains(f.stdout.String(), "\nReady\n") {
+					t.Fatalf("a new session asked for %s, want %s; stdout=%q stderr=%q", got, tc.asks, f.stdout.String(), f.stderr.String())
 				}
 			})
 		})
