@@ -375,6 +375,7 @@ from holon.app import App, File, ToolCall
 from holon.apps import Apps, Inputs, InputTypes, Outputs, OutputTypes, apps, create_apps
 TYPES = (InputTypes.orders, OutputTypes.orders, Inputs.pet_shop.getPet, apps.class_.lookup)
 FIND: ToolCall[object] = apps.class_.find.prepare(order=1)
+WHATEVER: ToolCall[object | None] = apps.class_.whatever.prepare()
 reader = App("example.com/reader", version="1.0.0", description="Reads orders.")
 @reader.fn.read
 async def read_ok() -> str:
@@ -426,6 +427,7 @@ asyncio.run(main())
 	class.Schema.Tools = []Tool{lookupTool, statusTool, {Name: "find", Input: json.RawMessage(`{"oneOf":[{"type":"object","properties":{"email":{"type":"string"}},"required":["email"]},{"type":"object","properties":{"order":{"type":"integer"}},"required":["order"]}]}`)}}
 	class.Schema.Tools = append(class.Schema.Tools, Tool{Name: "prices", Input: json.RawMessage(`{"type":"object"}`), Returns: "value",
 		Output: json.RawMessage(`{"type":"object","properties":{"result":{"type":"array","items":{"type":"object","properties":{"net":{"type":"object","properties":{"cents":{"type":"integer"}},"required":["cents"]},"tax":{"$ref":"#/properties/result/items/properties/net"}},"required":["net","tax"]}}}}`)})
+	class.Schema.Tools = append(class.Schema.Tools, Tool{Name: "whatever", Input: json.RawMessage(`{"type":"object"}`), Returns: "value", Output: json.RawMessage(`{"type":"object","properties":{"result":true}}`)})
 	class.Schema.Tools[1].Name = "tasks"
 	class.Schema.Tools[0].Annotations, class.Schema.Tools[1].Annotations = json.RawMessage(`{"list":[true,null,42.5]}`), json.RawMessage(" null ")
 	for range 2 {

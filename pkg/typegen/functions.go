@@ -61,7 +61,7 @@ func returned(tools []Tool) []Tool {
 			maps.Copy(output, result)
 		} else {
 			// The runtime returns None for a result that the server left out.
-			root, output["anyOf"] = "#/anyOf/0", []any{result, map[string]any{"type": "null"}}
+			root, output["anyOf"] = "#/anyOf/0", []any{properties["result"], map[string]any{"type": "null"}}
 		}
 		eachSchema(output, func(schema map[string]any) {
 			if ref, _ := schema["$ref"].(string); strings.HasPrefix(ref, "#/properties/result") {
