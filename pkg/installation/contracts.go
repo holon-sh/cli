@@ -70,7 +70,7 @@ func (d *devLoop) keepContract(app manifestApp, served *typegen.Served) {
 func (d *devLoop) startExpecting(ctx context.Context, app manifestApp) bool {
 	var kept keptContract
 	data, err := clientutil.ReadRegularFile(d.manager.contractPath(app), "", typegen.MaxContractBytes)
-	if err != nil || json.Unmarshal(data, &kept) != nil || kept.Format != contractFormat {
+	if err != nil || json.Unmarshal(data, &kept) != nil || kept.Format != contractFormat || kept.Served == nil {
 		return false
 	}
 	root, fp, err := copySource(app)

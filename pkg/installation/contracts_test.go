@@ -76,6 +76,7 @@ func TestDevStartsAnAppWithTheContractItLastServed(t *testing.T) {
 		{name: "but not if that was lost", between: func(t *testing.T, f *reloadFixture) { ok(t, os.Remove(f.kept(".dev-contract")[0])) }, asks: twice},
 		{name: "but not if that was damaged", between: rewrite(func(kept string) string { return kept[:len(kept)/2] }), asks: twice},
 		{name: "but not if that is of another format", between: rewrite(func(kept string) string { return strings.Replace(kept, `"format":1`, `"format":0`, 1) }), asks: twice},
+		{name: "but not if that holds no contract", between: rewrite(func(kept string) string { return kept[:strings.Index(kept, `"served":`)] + `"served":null}` }), asks: twice},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
