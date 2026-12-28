@@ -231,7 +231,7 @@ func TestChanges(t *testing.T) {
 	get := func(in, out string) Tool {
 		return Tool{Name: "get", Input: json.RawMessage(in), Output: json.RawMessage(out)}
 	}
-	list, told := Tool{Name: "list", Input: json.RawMessage(order)}, Tool{Name: "list", Input: json.RawMessage(order), Returns: "text"}
+	list, told := Tool{Name: "list", Input: json.RawMessage(order)}, Tool{Name: "list", Input: json.RawMessage(order), Returns: "void"}
 	typed, added := Tool{Name: "list", Input: list.Input, Output: list.Input}, Tool{Name: "new", Input: list.Input, Output: list.Input}
 	tools := []Tool{get(order, order), list}
 	expected := contract(tools, order, order, order)
@@ -239,11 +239,6 @@ func TestChanges(t *testing.T) {
 		export := get(order, order)
 		export.Annotations = json.RawMessage(annotations)
 		return contract([]Tool{export}, order, order, order)
-	}
-	returning := func(output string) *Metadata {
-		page := json.RawMessage(`{"tools":[{"name":"export","inputSchema":{"type":"object"},"_meta":{"sh.holon/fn":{"output":"` + output + `"}}}]}`)
-		listed := must(listCatalog(&mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}, func(string) ([]json.RawMessage, error) { return []json.RawMessage{page}, nil }))(t)
-		return contract(listed.Tools, order, order, order)
 	}
 	for _, tc := range []struct {
 		name                string
@@ -258,13 +253,9 @@ func TestChanges(t *testing.T) {
 		{"a custom keyword's schema named like an annotation", contract(nil, `{"x":{"title":{}}}`, order, order), contract(nil, `{"x":{"title":{"type":"string"}}}`, order, order), 1},
 		{"an output more", expected, contract([]Tool{get(order, order), typed}, order, order, order), 1},
 		{"another kind of output", expected, contract([]Tool{get(order, order), told}, order, order, order), 1},
-		{"a file no longer returned", returning("file"), returning("object"), 1},
 		{"a task no more", declared(`{"sh.holon/fn":{"task":true}}`), declared(`{}`), 1},
-		{"a task now", declared(`{}`), declared(`{"sh.holon/fn":{"task":true}}`), 1},
-		{"a read no more", declared(`{"readOnlyHint":true,"sh.holon/fn":{"effect":"read"}}`), declared(`{"readOnlyHint":false}`), 1},
+		{"a task now", declared(`{}`), declared(`{"sh.holon/fn":{"task":true}}`), 0},
 		{"a read-only tool made destructive", declared(`{"readOnlyHint":true}`), declared(`{"readOnlyHint":false,"destructiveHint":true}`), 1},
-		{"a read without its hint", declared(`{"readOnlyHint":true,"sh.holon/fn":{"effect":"read"}}`), declared(`{"sh.holon/fn":{"effect":"read"}}`), 0},
-		{"a read that starts a task, without its hint", declared(`{"readOnlyHint":true,"sh.holon/fn":{"effect":"read","task":true}}`), declared(`{"sh.holon/fn":{"effect":"read","task":true}}`), 0},
 		{"a read in a contract of an older CLI", declared(`{"readOnlyHint":true,"sh.holon/fn":{"effect":"read"}}`), declared(`{"readOnlyHint":true}`), 0},
 		{"a resource's contents", expected, contract(tools, named, order, order), 1},
 		{"an event's arguments", expected, contract(tools, order, named, order), 1},
@@ -283,12 +274,12 @@ func TestChanges(t *testing.T) {
 // functionsPage lists what the SDKs list for functions and tasks declared with app.fn / app.task, and a plain read-only MCP tool.
 const functionsPage = `{"tools":[
 	{"name":"export_orders","inputSchema":{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]},"outputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]},
-		"annotations":{"readOnlyHint":false,"destructiveHint":false},"_meta":{"sh.holon/fn":{"output":"object","task":true}}},
-	{"name":"look","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true,"sh.holon/fn":{"effect":"read","task":true}}},
+		"annotations":{"readOnlyHint":false,"destructiveHint":false}},
+	{"name":"look","inputSchema":{"type":"object"},"outputSchema":{"type":"object","properties":{"result":{"type":"string"}},"additionalProperties":{"type":"integer"}},"annotations":{"readOnlyHint":true,"sh.holon/fn":{"effect":"read","task":true}}},
 	{"name":"orders","inputSchema":{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]},"outputSchema":{"type":"object","description":"Current order ids.\nresult: not a field","properties":{"result":{"type":"array","items":{"type":"string"}}},"required":["result"]},
-		"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"output":"value"}}},
-	{"name":"pack","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},"annotations":{"readOnlyHint":false,"destructiveHint":false},"_meta":{"sh.holon/fn":{"output":"void"}}},
-	{"name":"summary","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"output":"text","task":true}}}
+		"annotations":{"readOnlyHint":true}},
+	{"name":"pack","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},"outputSchema":{"type":"object","properties":{"result":{"type":"null"}},"required":["result"]},"annotations":{"readOnlyHint":false,"destructiveHint":false}},
+	{"name":"summary","inputSchema":{"type":"object"},"outputSchema":{"type":"object","properties":{"result":{"type":"string"}},"required":["result"]},"annotations":{"readOnlyHint":true}}
 ]}`
 
 // functionsEvents lists what the SDKs list on events/list for standalone events declared with app.event.
@@ -302,6 +293,7 @@ func contractOf(t *testing.T, tools, events string) *Contract {
 	t.Helper()
 	caps := &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}
 	caps.AddExtension(eventsExtension, nil)
+	caps.AddExtension(tasksExtension, nil)
 	return must(listCatalog(caps, func(method string) ([]json.RawMessage, error) {
 		return []json.RawMessage{json.RawMessage(map[string]string{"tools/list": tools, "events/list": events}[method])}, nil
 	}))(t)
@@ -316,10 +308,10 @@ func TestContractsKeepWhatFunctionsDeclare(t *testing.T) {
 	}
 	if want := map[string]string{
 		"export_orders": `{"destructiveHint":false,"readOnlyHint":false,"sh.holon/fn":{"task":true}}`,
-		"look":          `{"readOnlyHint":true}`,
-		"orders":        `{"readOnlyHint":true,"sh.holon/fn":{"effect":"read"}}`,
-		"pack":          `{"readOnlyHint":false,"destructiveHint":false}`,
-		"summary":       `{"readOnlyHint":true,"sh.holon/fn":{"effect":"read","task":true}}`,
+		"look":          `{"readOnlyHint":true,"sh.holon/fn":{"task":true}}`,
+		"orders":        `{"readOnlyHint":true,"sh.holon/fn":{"task":true}}`,
+		"pack":          `{"destructiveHint":false,"readOnlyHint":false,"sh.holon/fn":{"task":true}}`,
+		"summary":       `{"readOnlyHint":true,"sh.holon/fn":{"task":true}}`,
 	}; !maps.Equal(got, want) {
 		t.Errorf("annotations = %v, want %v", got, want)
 	}
@@ -347,9 +339,9 @@ func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
 		target, file string
 		want         []string
 	}{
-		{TargetTS, "index.mjs", []string{`"re-ports": { tools: tools0, events: events0, annotations: {"export_orders":{"destructiveHint":false,"readOnlyHint":false},`, `tasks: {"export_orders":true,"summary":true}, reads: {"orders":true} },`}},
-		{TargetUI, "index.mjs", []string{`"shop": { tools: tools1, events: events1,`, `reads: {"orders":true} },`}},
-		{TargetPy, "__init__.py", []string{`"export_orders": {"destructiveHint": False, "readOnlyHint": False, "sh.holon/fn": {"task": True}}`, `"orders": {"readOnlyHint": True, "sh.holon/fn": {"effect": "read", "output": "value"}}`, `"order_placed": {"name": "order_placed",`, "from . import re_ports as _re_ports\nfrom . import shop as _shop\n\n"}},
+		{TargetTS, "index.mjs", []string{`"re-ports": { tools: tools0, events: events0, annotations: {"export_orders":{"destructiveHint":false,"readOnlyHint":false},`, `returns: {"orders":"value","pack":"void","summary":"value"}, tasks: {"export_orders":true,"look":true,"orders":true,"pack":true,"summary":true}, reads: {"look":true,"orders":true,"summary":true} },`}},
+		{TargetUI, "index.mjs", []string{`"shop": { tools: tools1, events: events1,`, `reads: {"look":true,"orders":true,"summary":true} },`}},
+		{TargetPy, "__init__.py", []string{`"export_orders": {"destructiveHint": False, "readOnlyHint": False, "sh.holon/fn": {"task": True}}`, `"orders": {"readOnlyHint": True, "sh.holon/fn": {"output": "value", "task": True}}`, `"order_placed": {"name": "order_placed",`, "from . import re_ports as _re_ports\nfrom . import shop as _shop\n\n"}},
 	} {
 		c := &preparedConsumer{Consumer: Consumer{Name: "shop", Alias: "shop"}, server: &preparedSource{}}
 		got := string(must(c.clients(tc.target, metadata, map[string]*Document{doc.Digest: doc}))(t)[tc.file])
@@ -522,7 +514,6 @@ func TestCheck(t *testing.T) {
 		{"matching server.json name", nil, nil, nil, "example.com/orders", `{"name":"example.com/orders"}`, "", false, 0},
 		{"names taken in a client", []string{`[{"name":"render_video","inputSchema":{"type":"object"}},{"name":"renderVideo","inputSchema":{"type":"object"}}]`}, nil, nil, "", "", "", false, 6},
 		{"mismatched server.json name", nil, nil, nil, "example.com/orders", `{"name":"orders"}`, "", false, 1},
-		{"schemaless function outputs skip output-schema", []string{`[{"name":"plain","description":"List orders.",` + described + `},{"name":"as_text","description":"Count orders.",` + described + `,"_meta":{"sh.holon/fn":{"output":"text"}}},{"name":"as_void","description":"Delete order.",` + described + `,"_meta":{"sh.holon/fn":{"output":"void"}}},{"name":"as_file","description":"Export orders.",` + described + `,"_meta":{"sh.holon/fn":{"output":"file"}}}]`}, nil, nil, "", "", "plain", false, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			served := &Served{ServerInfo: json.RawMessage(tc.serverInfo), Capabilities: &mcp.ServerCapabilities{}, Lists: map[string]ServedList{}}

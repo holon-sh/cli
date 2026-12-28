@@ -660,7 +660,6 @@ func (l ListedTools) Decode(page []json.RawMessage) ([]*mcp.Tool, error) {
 
 func (l ListedTools) check(page []json.RawMessage) ([]*mcp.Tool, []Finding, error) {
 	decoded, refused := make([]*mcp.Tool, 0, len(page)), error(nil)
-	schemaless := map[string]bool{}
 	for _, raw := range page {
 		var tool struct {
 			mcp.Tool
@@ -680,14 +679,12 @@ func (l ListedTools) check(page []json.RawMessage) ([]*mcp.Tool, []Finding, erro
 		if tool.OutputSchema != nil {
 			tool.Tool.OutputSchema = tool.OutputSchema
 		}
-		fn, _ := tool.Tool.Meta["sh.holon/fn"].(map[string]any)
-		schemaless[tool.Name] = fn["output"] == "text" || fn["output"] == "void" || fn["output"] == "file"
 	}
 	findings, err := flong.Check(page[:len(decoded)])
 	if err := cmp.Or(err, refused); err != nil {
 		return nil, nil, err
 	}
-	return decoded, slices.DeleteFunc(findings, func(f Finding) bool { return f.Rule == "output-schema" && schemaless[f.Tool] }), nil
+	return decoded, findings, nil
 }
 
 func (s *Served) Check(descriptor *mcpregistry.Descriptor, rules map[string]protocol.AccessRule) ([]Finding, error) {

@@ -28,6 +28,7 @@ import (
 const (
 	MaxContractBytes = 16 << 20
 	eventsExtension  = "io.modelcontextprotocol/events"
+	tasksExtension   = "io.modelcontextprotocol/tasks"
 	toolKind         = iota
 	resourceKind
 	eventKind
@@ -185,6 +186,7 @@ type listEventsResult struct {
 func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string) ([]json.RawMessage, error)) (*Contract, error) {
 	capabilities = cmp.Or(capabilities, &mcp.ServerCapabilities{})
 	_, events := capabilities.Extensions[eventsExtension]
+	_, tasks := capabilities.Extensions[tasksExtension]
 	declared := map[string]bool{"tools/list": capabilities.Tools != nil, "resources/list": capabilities.Resources != nil, "events/list": events}
 	contract := &Contract{Tools: []Tool{}}
 	for _, method := range runtimecontract.CatalogMethods {
@@ -197,16 +199,7 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 		}
 		for _, data := range listed {
 			var page struct {
-				Tools []struct {
-					Tool
-					Meta struct {
-						Function *struct {
-							Effect string
-							Task   bool
-							Output string
-						} `json:"sh.holon/fn"`
-					} `json:"_meta"`
-				}
+				Tools     []Tool
 				Resources []struct {
 					URI  string
 					Meta map[string]json.RawMessage `json:"_meta"`
@@ -217,18 +210,8 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 				return nil, fmt.Errorf("%s: %w", method, err)
 			}
 			for _, t := range page.Tools {
-				var f function
-				t.Returns = ""
-				if declared := t.Meta.Function; declared != nil {
-					if f.Task = declared.Task; declared.Output != "object" {
-						t.Returns = declared.Output
-					}
-					if t.readOnly() || declared.Effect == effectRead {
-						f.Effect = effectRead
-					}
-				}
-				t.Annotations = annotated(t.Annotations, f)
-				contract.Tools = append(contract.Tools, t.Tool)
+				t.Returns, t.Annotations = returns(t.Output), annotated(t.Annotations, tasks)
+				contract.Tools = append(contract.Tools, t)
 			}
 			contract.Events = append(contract.Events, page.Events...)
 			for _, r := range page.Resources {
@@ -240,6 +223,22 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 	slices.SortFunc(contract.Resources, func(a, b Resource) int { return cmp.Compare(a.URI, b.URI) })
 	slices.SortFunc(contract.Events, func(a, b Event) int { return cmp.Compare(a.Name, b.Name) })
 	return contract, nil
+}
+
+func returns(output json.RawMessage) string {
+	var schema struct {
+		Properties           map[string]struct{ Type any }
+		AdditionalProperties any
+	}
+	_ = json.Unmarshal(output, &schema)
+	result, wrapped := schema.Properties["result"]
+	if !wrapped || len(schema.Properties) > 1 || cmp.Or(schema.AdditionalProperties, any(false)) != false {
+		return ""
+	}
+	if result.Type == "null" {
+		return "void"
+	}
+	return "value"
 }
 
 func (s *Served) Document(name string) (*Document, error) {
@@ -317,9 +316,9 @@ func Changes(expected, published *Metadata) []string {
 				change = " " + kind.input + " changed"
 			case was.Returns != lists[i][now].Returns, normalized(was.Output) != normalized(lists[i][now].Output):
 				change = " " + kind.output + " changed"
-			case was.function().Task != lists[i][now].function().Task:
-				change = map[bool]string{true: " is a task now", false: " is no longer a task"}[lists[i][now].function().Task]
-			case (was.function().Effect == effectRead || was.readOnly()) && lists[i][now].function().Effect != effectRead && !lists[i][now].readOnly():
+			case was.task() && !lists[i][now].task():
+				change = " is no longer a task"
+			case was.readOnly() && !lists[i][now].readOnly():
 				change = " is no longer a read"
 			default:
 				continue
