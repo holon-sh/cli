@@ -16,39 +16,10 @@ import (
 	"strings"
 )
 
-// A contract marks a tool that may start a task in its annotations, since released CLIs refuse a tool with a member they do not know.
-const functionKey = "sh.holon/fn"
-
-func members(annotations json.RawMessage) map[string]json.RawMessage {
-	var found map[string]json.RawMessage
-	if json.Unmarshal(annotations, &found) != nil || found == nil {
-		return map[string]json.RawMessage{}
-	}
-	return found
-}
-
-func (t Tool) task() bool {
-	var mark struct{ Task bool }
-	_ = json.Unmarshal(members(t.Annotations)[functionKey], &mark)
-	return mark.Task
-}
-
-func (t Tool) readOnly() (hint bool) {
-	_ = json.Unmarshal(members(t.Annotations)["readOnlyHint"], &hint)
-	return hint
-}
-
-// annotated returns annotations with the mark of a task in place of any they have.
-func annotated(annotations json.RawMessage, task bool) json.RawMessage {
-	hints := members(annotations)
-	if _, named := hints[functionKey]; !named && !task {
-		return annotations
-	}
-	delete(hints, functionKey)
-	if task {
-		hints[functionKey] = json.RawMessage(`{"task":true}`)
-	}
-	return json.RawMessage(encoded(hints))
+func (t Tool) readOnly() bool {
+	var hints struct{ ReadOnlyHint bool }
+	_ = json.Unmarshal(t.Annotations, &hints)
+	return hints.ReadOnlyHint
 }
 
 func (c *Contract) functions(has func(Tool) bool) map[string]bool {
@@ -289,7 +260,7 @@ func (s slotFiles) pythonClient(pkg, alias, className string, contract *Contract
 			holonImports["WatchStream as _WatchStream"] = true
 			writePythonOverloads(&body, "def watch", "_WatchStream["+out+"]", sig.params)
 		}
-		if tool.task() {
+		if contract.Tasks {
 			holonImports["Task as _Task"] = true
 			writePythonOverloads(&body, "async def start", "_Task["+out+"]", sig.params)
 			fmt.Fprintf(&body, "    def task(self, id: _builtins.str, /) -> _Task[%s]: ...\n", out)
@@ -625,13 +596,13 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 		if method.Output != methods[t.Name].Output {
 			data.Unwrapped, moved[t.Name] = append(data.Unwrapped, method), true
 		}
-		if t.task() {
+		if contract.Tasks {
 			data.Tasks = append(data.Tasks, method)
 		}
 		if t.readOnly() {
 			data.Reads = append(data.Reads, method)
 		}
-		data.NeedVoid = data.NeedVoid || method.Void && (t.task() || t.readOnly())
+		data.NeedVoid = data.NeedVoid || method.Void && (contract.Tasks || t.readOnly())
 	}
 	for _, key := range eventKeys {
 		moved[key] = true
