@@ -616,7 +616,7 @@ func (d *devLoop) generate(ctx context.Context) error {
 	failed := map[string]bool{}
 restart:
 	for {
-		served, pending, guessed := map[string]*typegen.Served{}, map[string]bool{}, map[string]bool{}
+		served, pending := map[string]*typegen.Served{}, map[string]bool{}
 		for _, app := range d.manifest.Apps {
 			if failed[app.Name] {
 				continue
@@ -630,11 +630,6 @@ restart:
 			}
 			if app.Path != "" && d.sent[app.Name] == (heldSource{}) {
 				pending[app.Name] = true
-				// The app is likely to serve what it did in an earlier session. Where it does not start with that, it goes without.
-				if base := d.bases[app.Name]; served[app.Name] == nil && base.Served != nil {
-					served[app.Name], guessed[app.Name], base.Served = base.Served, true, nil
-					d.bases[app.Name] = base
-				}
 			}
 		}
 		blocked := func(app manifestApp) bool {
@@ -651,25 +646,32 @@ restart:
 				if !pending[app.Name] || blocked(app) {
 					continue
 				}
+				// The app is likely to serve what it did before. Where it does not start with that, it goes without.
+				base := d.bases[app.Name]
+				guess := served[app.Name] == nil && base.Served != nil
+				if guess {
+					served[app.Name], base.Served = base.Served, nil
+					d.bases[app.Name] = base
+				}
 				prepared, err := prepareContracts(ctx, []manifestApp{app}, d.session.Apps, d.buildOptions, d.session.Name, served, nil)
+				if err == nil {
+					d.prepared[app.Name], d.served[app.Name] = prepared, served[app.Name] != nil
+					if d.reload(ctx, []manifestApp{app}) {
+						progressed = true
+						continue
+					}
+				}
+				if guess {
+					continue restart
+				}
 				if err != nil {
 					if d.clearSeeded() {
 						clear(failed)
 						continue restart
 					}
 					d.output.failed(app.Name, err.Error(), "")
-					failed[app.Name] = true
-					continue
 				}
-				d.prepared[app.Name], d.served[app.Name] = prepared, served[app.Name] != nil
-				if !d.reload(ctx, []manifestApp{app}) {
-					if guessed[app.Name] {
-						continue restart
-					}
-					failed[app.Name] = true
-					continue
-				}
-				progressed = true
+				failed[app.Name] = true
 			}
 			if progressed {
 				continue
