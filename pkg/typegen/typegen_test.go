@@ -1218,9 +1218,8 @@ func TestAddDocument(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			pinned := must(AddDocument(t.Context(), "images.example/orders@"+tc.built.Digest.String(), stale, client))(t)
 			pinned = must(AddDocument(t.Context(), pinned, document, client))(t) // It replaces the contract that the image has.
-			repository := must(ImageRepository(pinned, client))(t)
-			descriptor := must(repository.Resolve(t.Context(), pinned))(t)
-			if read := must(ReadDocument(t.Context(), repository, descriptor))(t); read == nil || read.Digest != document.Digest {
+			repository, descriptor, read, err := ImageDocument(t.Context(), pinned, client)
+			if ok(t, err); read == nil || read.Digest != document.Digest {
 				t.Fatalf("read %+v, want the document that was added last", read)
 			}
 			var written ocispec.Index

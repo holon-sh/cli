@@ -1058,7 +1058,7 @@ func ImageDocument(ctx context.Context, image string, client *http.Client) (repo
 }
 
 // WriteDocument pushes metadata's document, and those of documents that it requires, to repository. It returns an index of
-// index's manifests and them, which ReadDocument reads the document from.
+// index's manifests and them, which ImageDocument reads the document from.
 func WriteDocument(ctx context.Context, repository oras.Target, index ocispec.Index, metadata *Metadata, documents map[string]*Document) (ocispec.Descriptor, error) {
 	own, err := NewDocument(metadata)
 	if err != nil {
