@@ -938,11 +938,14 @@ func (t *endpointTransport) RoundTrip(request *http.Request) (*http.Response, er
 		return nil, refusal
 	}
 	refuse := func(err error) error { t.mu.Lock(); defer t.mu.Unlock(); t.refusal = err; return err }
+	reason := "" // what the server's JSON-RPC error says, when a refusal carries one
 	send := func(req *http.Request, tok string) (*http.Response, bool, error) {
 		resp, err := t.RoundTripper.RoundTrip(clientutil.Bearer(req, t.origin, tok))
 		denied := err == nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden)
 		if denied {
-			_ = resp.Body.Close()
+			var said struct{ Error struct{ Message string } }
+			_ = json.NewDecoder(resp.Body).Decode(&said)
+			_, reason = resp.Body.Close(), said.Error.Message
 		}
 		return resp, denied, err
 	}
@@ -950,7 +953,7 @@ func (t *endpointTransport) RoundTrip(request *http.Request) (*http.Response, er
 	if !denied {
 		return response, err
 	}
-	from := t.variable
+	from := cmp.Or(t.variable, "signing in")
 	if token == "" && t.signIn != nil {
 		if token, err = t.signIn(request.Context(), t.resource); err != nil {
 			return nil, refuse(err)
@@ -978,7 +981,7 @@ func (t *endpointTransport) RoundTrip(request *http.Request) (*http.Response, er
 	case t.variable != "":
 		hint = "if it needs a token, set " + t.variable
 	}
-	return nil, refuse(fmt.Errorf("server refused the request with HTTP %d; %s", response.StatusCode, hint))
+	return nil, refuse(fmt.Errorf("server refused the request with HTTP %d; %s", response.StatusCode, strings.TrimPrefix(reason+"; "+hint, "; ")))
 }
 
 func resolveRegistry(ctx context.Context, ref Registry, o Options) (doc *Document, err error) {

@@ -1018,7 +1018,7 @@ func liveServerBehind(t *testing.T, check func(string) bool) http.Handler {
 		case auth == "":
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 		default:
-			http.Error(w, "forbidden", http.StatusForbidden)
+			http.Error(w, `{"jsonrpc":"2.0","id":1,"error":{"code":1003,"message":"orders's access rule does not name this caller"}}`, http.StatusForbidden)
 		}
 	})
 }
@@ -1073,7 +1073,8 @@ func TestEndpointResolution(t *testing.T) {
 			}
 			doc, err := ResolveDocument(t.Context(), Source{Alias: tc.alias, Server: Endpoint(endpoint)}, Options{HTTPClient: client, SignIn: signIn})
 			if tc.wantErr {
-				if err == nil || strings.Contains(err.Error(), "-value") || tc.signInErr != nil && !errors.Is(err, tc.signInErr) {
+				if err == nil || strings.Contains(err.Error(), "-value") || tc.signInErr != nil && !errors.Is(err, tc.signInErr) ||
+					strings.Contains(err.Error(), "HTTP 403; orders's access rule does not name this caller; the token came from ") != strings.Contains(tc.name, "refused") {
 					t.Fatalf("ResolveDocument = %v, want error without the token", err)
 				}
 			} else if err != nil || len(doc.Schema.Tools) != 1 {
