@@ -295,16 +295,14 @@ func importsTSApp(data []byte) bool {
 }
 
 func isServerSource(data []byte) bool {
-	if serverSource.Match(data) ||
+	return serverSource.Match(data) ||
 		importsTSApp(data) ||
 		tsHolonRoot.Match(data) && tsNewApp.Match(data) ||
-		pyImportHolon.Match(data) && pyCallApp.Match(data) {
-		return true
-	}
-	return slices.ContainsFunc(goImport.FindAllStringSubmatch(string(data), -1), func(found []string) bool {
-		ctor := goServerCtors[found[2]]
-		return found[1] != "" && ctor != "" && regexp.MustCompile(`\b`+found[1]+`\.`+ctor+`\(`).Match(data)
-	})
+		pyImportHolon.Match(data) && pyCallApp.Match(data) ||
+		slices.ContainsFunc(goImport.FindAllStringSubmatch(string(data), -1), func(found []string) bool {
+			ctor := goServerCtors[found[2]]
+			return found[1] != "" && ctor != "" && regexp.MustCompile(`\b`+found[1]+`\.`+ctor+`\(`).Match(data)
+		})
 }
 
 func makesServer(dir string) bool {

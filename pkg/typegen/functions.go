@@ -258,24 +258,18 @@ func (s slotFiles) pythonClient(pkg, alias, className string, contract *Contract
 			holonImports["Subscription as _Subscription"] = true
 			params := make([]string, len(sig.params))
 			variantHasSince := make([]bool, len(sig.params))
-			totalDefs := 0
 			for i, p := range sig.params {
 				if m := pythonUnpackType.FindStringSubmatch(p); m != nil {
 					_, variantHasSince[i] = pythonTypedDictField(eventsPreamble, m[1], "since")
 				} else if strings.Contains(p, "**") {
 					variantHasSince[i] = true
 				}
-				if variantHasSince[i] {
-					totalDefs++
-				} else {
-					totalDefs += 2
-				}
 				p = pythonUnpackType.ReplaceAllString(p, "_typing.Unpack[_events.$1]")
 				params[i] = strings.ReplaceAll(p, "**arguments: object", "**arguments: _builtins.object")
 			}
 			fmt.Fprintf(&body, "\nclass _Event_%s:\n", sig.name)
 			writePythonOverloads(&body, "async def now", "_builtins.str", params)
-			overloaded := totalDefs > 1
+			overloaded := len(params) > 1 || slices.Contains(variantHasSince, false)
 			subRet := "_Subscription[_events.Outputs." + sig.name + "]"
 			for i, p := range params {
 				if overloaded {
@@ -548,10 +542,10 @@ func (client goFile) methods() map[string]goFunction {
 	return methods
 }
 
-// named returns the types that a file declares.
-func (f goFile) named() map[string]ast.Expr {
+// valueType returns the Go type expression of the Result field on the struct named name.
+func (types goFile) valueType(name string) (string, error) {
 	named := map[string]ast.Expr{}
-	for _, decl := range f.Decls {
+	for _, decl := range types.Decls {
 		if d, ok := decl.(*ast.GenDecl); ok && d.Tok == token.TYPE {
 			for _, spec := range d.Specs {
 				t := spec.(*ast.TypeSpec)
@@ -559,12 +553,6 @@ func (f goFile) named() map[string]ast.Expr {
 			}
 		}
 	}
-	return named
-}
-
-// valueType returns the Go type expression of the Result field on the struct named name.
-func (types goFile) valueType(name string) (string, error) {
-	named := types.named()
 	t := ast.Expr(ast.NewIdent(name))
 	for {
 		switch at := t.(type) {
@@ -589,14 +577,6 @@ func (types goFile) valueType(name string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("%s has no Result field", name)
-}
-
-func parseGoFunc(src string) *ast.FuncDecl {
-	f, err := parser.ParseFile(token.NewFileSet(), "", "package p\n"+src, parser.SkipObjectResolution)
-	if err != nil {
-		panic(err)
-	}
-	return f.Decls[0].(*ast.FuncDecl)
 }
 
 func compositeField(expr ast.Expr, key string) string {
@@ -660,7 +640,11 @@ func goUnwrappedMethod(name, input, wire string, u goUnwrap) *ast.FuncDecl {
 	case "value":
 		src = fmt.Sprintf("func (c Client) %s(ctx context.Context, input %s) (%s, error) {\n\t_, output, err := structured[%s](ctx, c.Caller, %q, input)\n\treturn output.Result, err\n}", name, input, u.outType, u.origOut, wire)
 	}
-	return parseGoFunc(src)
+	f, err := parser.ParseFile(token.NewFileSet(), "", "package p\n"+src, parser.SkipObjectResolution)
+	if err != nil {
+		panic(err)
+	}
+	return f.Decls[0].(*ast.FuncDecl)
 }
 
 func rewriteGoClient(raw []byte, events map[string]string, unwrap map[string]goUnwrap) ([]byte, error) {
@@ -734,15 +718,11 @@ func withoutMethod(tools []string) ([]string, error) {
 // Watch<Name>, Start<Name>/<Name>Task, and <Name>Now/Subscribe<Name> directly on Client.
 func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 	all := slices.Clone(contract.Tools)
-	taken := map[string]bool{}
-	for _, t := range contract.Tools {
-		taken[t.Name] = true
-	}
 	eventWire := map[string]string{}
 	eventKeys := make([]string, 0, len(contract.Events))
 	for _, e := range contract.Events {
 		key := e.Name
-		for taken[key] || eventWire[key] != "" {
+		for eventWire[key] != "" || slices.ContainsFunc(contract.Tools, func(t Tool) bool { return t.Name == key }) {
 			key += "_event"
 		}
 		eventWire[key] = e.Name
