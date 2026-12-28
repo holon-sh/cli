@@ -35,6 +35,13 @@ func (f *reloadFixture) startCold(args ...string) []sentSource {
 	return f.reloadRequests()[sent:]
 }
 
+// serve has the apps answer a contract with to in place of from, whatever their source.
+func (f *reloadFixture) serve(from, to string) {
+	f.harness.control.on(func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, json.RawMessage(strings.ReplaceAll(servedContract, from, to)))
+	}, protocol.ToolGetAppContract)
+}
+
 func TestDevStartsAnAppWithTheContractItLastServed(t *testing.T) {
 	const first, twice, once = "lookup_first", "[hook] [page/alpha/]", "[hook page/alpha/]"
 	write := func(files map[string]string) func(*testing.T, *reloadFixture) {
@@ -64,11 +71,7 @@ func TestDevStartsAnAppWithTheContractItLastServed(t *testing.T) {
 			pageless: map[string]string{"alpha/server.py": "import mcp\nfrom holon.apps import apps\n", "alpha/pyproject.toml": alphaProject + "dependencies = [\"holon-sh\"]\n"},
 		},
 		{name: "but not after a change to its source", between: write(map[string]string{"alpha/tools.py": "second"}), asks: twice, tool: "lookup_second"},
-		{name: "and again with the one it serves now", between: func(_ *testing.T, f *reloadFixture) {
-			f.harness.control.on(func(w http.ResponseWriter, _ *http.Request) {
-				writeJSON(w, json.RawMessage(strings.ReplaceAll(servedContract, `"lookup"`, `"lookup_moved"`)))
-			}, protocol.ToolGetAppContract)
-		}, asks: once + " [page/alpha/]", tool: "lookup_moved"},
+		{name: "and again with the one it serves now", between: func(_ *testing.T, f *reloadFixture) { f.serve(`"lookup"`, `"lookup_moved"`) }, asks: once + " [page/alpha/]", tool: "lookup_moved"},
 		{name: "and without it if it does not start with it", between: func(_ *testing.T, f *reloadFixture) { f.answers(failInstall) }, asks: once + " " + twice},
 		{name: "but not if that was lost", between: func(t *testing.T, f *reloadFixture) { ok(t, os.Remove(f.kept(".dev-contract")[0])) }, asks: twice},
 		{name: "but not if that was damaged", between: rewrite(func(kept string) string { return kept[:len(kept)/2] }), asks: twice},
@@ -120,11 +123,46 @@ func TestDevStartsAnAppWithTheContractItLastServed(t *testing.T) {
 	}
 }
 
-func TestDevKeepsNoContractOfAnAppThatDoesNotStartWithIt(t *testing.T) {
+func TestDevStartsAnAppAgainForNewTypesAlone(t *testing.T) {
+	for _, tc := range []struct {
+		name, scripts string
+		asks          []string // what the starts ask for with each of the inputs below
+	}{
+		{name: "if its page was built with others", scripts: `"scripts":{"build":"vite build"},`, asks: []string{"[] [page]", "[page]", "[page] [page]", "[page]"}},
+		{name: "but not if it has no page", asks: []string{"[]", "[]", "[]", "[]"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// The client that a TypeScript server has of itself is types only.
+				f := newReloadFixture(t, true, map[string]string{
+					manifestFileName: alphaManifest, "alpha/server.json": serverJSON("alpha", ""),
+					"alpha/server.ts":    "import { apps } from \"#holon-sh\";\nimport { McpServer } from \"@modelcontextprotocol/server\";\n",
+					"alpha/package.json": `{"private":true,` + tc.scripts + `"dependencies":{"holon-sh":"0.0.1"}}`,
+				})
+				defer func() { _ = f.stop() }()
+				for i, input := range []string{"query", "query", "question", "question"} {
+					f.serve(`{"type":"object"}`, `{"type":"object","properties":{"`+input+`":{"type":"string"}}}`)
+					sent := f.startCold()
+					last := sent[len(sent)-1]
+					if got := asks(sent, ""); got != tc.asks[i] || last.Page && !hasClient(last.files, "generated/holon-sh", input) {
+						t.Fatalf("start %d, with the input %s, asked for %s, want %s with a client for it", i, input, got, tc.asks[i])
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestDevKeepsNoContractThatAnAppDoesNotStartWith(t *testing.T) {
 	refuse := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusInternalServerError) }
 	synctest.Test(t, func(t *testing.T) {
 		f := newReloadFixture(t, true, map[string]string{manifestFileName: alphaManifest}, pythonApp("alpha", "alpha", ""), pagedApp)
-		f.puts = []http.HandlerFunc{nil, refuse, refuse}
+		defer func() { _ = f.stop() }()
+		f.startCold()
+		ok(t, os.Remove(f.kept(".dev-session")[0]))
+		// The app starts neither with the contract nor, once it has run without, with the page.
+		f.answers(failInstall)
+		f.puts = []http.HandlerFunc{nil, nil, refuse, refuse}
 		f.start()
 		f.await(time.Second, func() bool { return strings.Contains(f.stderr.String(), "alpha failed") })
 		ok(t, f.stop())

@@ -94,7 +94,7 @@ func (d *devLoop) expectedContract(ctx context.Context, app manifestApp) *typege
 }
 
 // startExpecting starts app with the clients and the page that go with contract, and reports whether it runs. If not, it
-// leaves everything, the report included, to a start without them.
+// leaves everything, the report included, to a start without them, and contract is kept no longer.
 func (d *devLoop) startExpecting(ctx context.Context, app manifestApp, contract *typegen.Served) bool {
 	before, served := d.prepared[app.Name], d.served[app.Name]
 	prepared, err := prepareContracts(ctx, []manifestApp{app}, d.session.Apps, d.buildOptions, d.session.Name, map[string]*typegen.Served{app.Name: contract}, nil)
@@ -104,6 +104,9 @@ func (d *devLoop) startExpecting(ctx context.Context, app manifestApp, contract 
 	}
 	if err != nil {
 		d.prepared[app.Name], d.served[app.Name] = before, served
+		if ctx.Err() == nil {
+			_ = os.Remove(d.manager.contractPath(app))
+		}
 		_, _ = fmt.Fprintf(d.output.logs(), "%s does not start with the contract it last served: %v\n", app.Name, err)
 	}
 	return err == nil

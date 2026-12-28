@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -1418,6 +1419,12 @@ func (p *Prepared) WriteClients(consumer, dir string) error {
 		return c.write(dir)
 	}
 	return nil
+}
+
+// SameClients reports whether p and other write the same files for consumer, their types included.
+func (p *Prepared) SameClients(consumer string, other *Prepared) bool {
+	c, o := p.consumer(consumer), other.consumer(consumer)
+	return c == o || c != nil && o != nil && reflect.DeepEqual(c.packages, o.packages)
 }
 
 func (c *preparedConsumer) write(dir string) error {

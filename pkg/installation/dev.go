@@ -279,6 +279,7 @@ type devLoop struct {
 	prepared           map[string]*typegen.Prepared
 	served             map[string]bool
 	sources            map[string]string // the contractSource that this run last started each app from
+	retyped            map[string]int    // how often an app's page was built with other types than the app had
 	unlock             func()
 }
 
@@ -612,7 +613,7 @@ func (d *devLoop) clearSeeded() bool {
 }
 
 func (d *devLoop) generate(ctx context.Context) error {
-	failed, tried := map[string]bool{}, map[string]bool{}
+	failed, expecting := map[string]bool{}, map[string]bool{}
 restart:
 	for {
 		served, pending := map[string]*typegen.Served{}, map[string]bool{}
@@ -646,9 +647,9 @@ restart:
 					continue
 				}
 				// The next pass reads the contract that the app then serves, and reloads it if that is not the expected one.
-				if served[app.Name] == nil && !tried[app.Name] {
-					tried[app.Name] = true
-					if contract := d.expectedContract(ctx, app); contract != nil && d.startExpecting(ctx, app, contract) {
+				if _, tried := expecting[app.Name]; !tried && served[app.Name] == nil {
+					contract := d.expectedContract(ctx, app)
+					if expecting[app.Name] = contract != nil && d.startExpecting(ctx, app, contract); expecting[app.Name] {
 						progressed = true
 						continue
 					}
@@ -686,6 +687,9 @@ restart:
 			}
 			for _, app := range apps {
 				if app.Path != "" {
+					if expecting[app.Name] && d.sent[app.Name].page && !prepared.SameClients(app.Name, d.prepared[app.Name]) {
+						d.retyped[app.Name]++
+					}
 					d.prepared[app.Name], d.served[app.Name] = prepared, served[app.Name] != nil
 				}
 			}
@@ -769,6 +773,10 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	next := heldSource{page: reload.Page, mount: reload.Mount}
 	if next.files, next.pageFiles, err = digestSource(files, steps.Page); err != nil {
 		return err
+	}
+	if builds := d.retyped[app.Name]; builds != 0 {
+		// The digests leave types out, so they do not tell that the page is to be built again.
+		next.files += fmt.Sprintf(" retyped %d", builds)
 	}
 	last := d.sent[app.Name]
 	page := last.changesPage(next)
