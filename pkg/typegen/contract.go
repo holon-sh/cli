@@ -199,12 +199,7 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 		}
 		for _, data := range listed {
 			var page struct {
-				Tools []struct {
-					Tool
-					Meta struct {
-						Function struct{ Output string } `json:"sh.holon/fn"`
-					} `json:"_meta"`
-				}
+				Tools     []Tool
 				Resources []struct {
 					URI  string
 					Meta map[string]json.RawMessage `json:"_meta"`
@@ -216,10 +211,7 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 			}
 			for _, t := range page.Tools {
 				t.Returns, t.Annotations = returns(t.Output), annotated(t.Annotations, tasks)
-				if t.Meta.Function.Output == "void" {
-					t.Returns = "void"
-				}
-				contract.Tools = append(contract.Tools, t.Tool)
+				contract.Tools = append(contract.Tools, t)
 			}
 			contract.Events = append(contract.Events, page.Events...)
 			for _, r := range page.Resources {
