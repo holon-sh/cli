@@ -8,11 +8,10 @@ const { pull_request: pull, repository } = JSON.parse(readFileSync(process.env.G
 const version = /^v(\d.*)$/.exec(process.env.GITHUB_ACTION_REF)?.[1] ?? "latest";
 let last;
 
-function holon(args, progress) {
+function holon(args, progress = console.error) {
   const command = promisify(execFile)("npx", ["--yes", `holon-types@${version}`, ...args], { maxBuffer: Infinity });
   command.child.stdin.end();
-  command.child.stderr.pipe(process.stderr);
-  if (progress) createInterface({ input: command.child.stderr }).on("line", progress);
+  createInterface({ input: command.child.stderr }).on("line", progress);
   return command.then(({ stdout }) => stdout);
 }
 
@@ -51,16 +50,14 @@ async function main() {
   const { sha } = pull.head;
   const apps = new Map();
   const update = (preview) => report({ sha, kept, apps: [...apps].map(([name, app]) => ({ name, ...app })), ...preview });
-  let edits = Promise.resolve(), queued, done = false, failed;
+  let edits = Promise.resolve(), queued, done = false;
   const progress = (line) => {
-    if (line.startsWith("  ")) {
-      if (failed) failed.output = [failed.output, line.slice(2)].filter(Boolean).join("\n").slice(-2000);
-      return;
-    }
-    const [, name, building, seconds, failure, reason] = /^([a-z0-9-]+) (?:(building)|ready in ([\d.]+) s|(failed)(?:: (.*))?)$/.exec(line) ?? [];
-    failed = failure && { state: "failed", reason: reason?.slice(0, 500) || undefined };
-    if (!name) return;
-    apps.set(name, building ? { state: "building" } : seconds ? { state: "ready", seconds: Math.round(seconds) } : failed);
+    let change;
+    try { change = JSON.parse(line); } catch {}
+    if (!change?.app) return console.error(line);
+    const { app, state, seconds, reason, output } = change;
+    console.error([`${app}: ${state}`, reason, output].filter(Boolean).join("\n  "));
+    apps.set(app, { state, seconds: seconds && Math.round(seconds), reason: reason?.slice(0, 500), output: output?.slice(-2000) });
     if (last?.delivery === "posted") queued ??= edits = edits.then(() => ((queued = undefined), done || update({ state: "building" })));
   };
   if ((await update({ state: "building" }))?.delivery === "stale") return console.log(changed);

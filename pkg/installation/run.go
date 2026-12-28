@@ -316,7 +316,7 @@ func runDeploy(ctx context.Context, stdout io.Writer, config commandConfig) erro
 	}
 	desired.Revision = revision
 	for _, app := range desired.Apps {
-		config.output.status(app.Name, "", ansi.ProgramStateWorking)
+		config.output.building(app.Name, "")
 	}
 	accepted, err := replaceExecution(ctx, manager, protocol.ProductionName, current, desired)
 	var ready protocol.SessionResponse
@@ -709,7 +709,7 @@ type progressOutput struct {
 	mu               sync.Mutex
 	stderr           io.Writer
 	tty              *os.File
-	verbose          bool
+	verbose, json    bool
 	stop             chan struct{}
 	wg               sync.WaitGroup
 	frame, lines     int
@@ -833,15 +833,31 @@ func (o *progressOutput) Write(data []byte) (int, error) {
 	return o.stderr.Write(data)
 }
 
+// appChange is what became of an app. With --json, each is a line of JSON on stderr.
+type appChange struct {
+	App     string   `json:"app"`
+	State   string   `json:"state"` // building, ready or failed
+	Seconds *float64 `json:"seconds,omitempty"`
+	Reason  string   `json:"reason,omitempty"`
+	Output  string   `json:"output,omitempty"`
+}
+
+func (o *progressOutput) building(app, message string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.setLocked(app, message, ansi.ProgramStateWorking, "", &appChange{App: app, State: "building"})
+}
+
 func (o *progressOutput) finishApps(ok bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	for _, name := range slices.Sorted(maps.Keys(o.rows)) {
 		if r := o.rows[name]; name != "" && r.state == ansi.ProgramStateWorking {
 			if ok {
-				o.setLocked(name, fmt.Sprintf("ready in %.1f s", time.Since(r.started).Seconds()), ansi.ProgramStateDone, "")
+				seconds := time.Since(r.started).Seconds()
+				o.setLocked(name, fmt.Sprintf("ready in %.1f s", seconds), ansi.ProgramStateDone, "", &appChange{App: name, State: "ready", Seconds: &seconds})
 			} else {
-				o.setLocked(name, "failed", ansi.ProgramStateError, "")
+				o.failedLocked(name, "", nil)
 			}
 		}
 	}
@@ -852,23 +868,27 @@ func (o *progressOutput) failed(app, reason, output string) {
 	if !o.verbose {
 		lines = lines[max(0, len(lines)-10):]
 	}
-	message := strings.TrimSuffix("failed: "+reason, ": ")
-	detail := ""
-	if len(lines) > 0 {
-		detail = strings.TrimSpace(app+" "+message) + "\n  " + strings.Join(lines, "\n  ") + "\n"
-	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.setLocked(app, message, ansi.ProgramStateError, detail)
+	o.failedLocked(app, reason, lines)
+}
+
+func (o *progressOutput) failedLocked(app, reason string, output []string) {
+	message := strings.TrimSuffix("failed: "+reason, ": ")
+	detail := ""
+	if len(output) > 0 {
+		detail = app + " " + message + "\n  " + strings.Join(output, "\n  ") + "\n"
+	}
+	o.setLocked(app, message, ansi.ProgramStateError, detail, &appChange{App: app, State: "failed", Reason: reason, Output: strings.Join(output, "\n")})
 }
 
 func (o *progressOutput) status(name, message string, state ansi.ProgramState) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.setLocked(name, message, state, "")
+	o.setLocked(name, message, state, "", nil)
 }
 
-func (o *progressOutput) setLocked(name, message string, state ansi.ProgramState, detail string) {
+func (o *progressOutput) setLocked(name, message string, state ansi.ProgramState, detail string, change *appChange) {
 	prev, shown := o.rows[name]
 	if detail == "" && shown && prev.message == message && prev.state == state {
 		return
@@ -881,6 +901,10 @@ func (o *progressOutput) setLocked(name, message string, state ansi.ProgramState
 	plain := detail
 	if plain == "" && message != "" {
 		plain = strings.TrimSpace(name+" "+message) + "\n"
+	}
+	if o.json && change != nil {
+		data, _ := json.Marshal(change)
+		plain = string(data) + "\n"
 	}
 	o.emitLocked(detail, plain, setProgramStatus(name, message, state))
 }

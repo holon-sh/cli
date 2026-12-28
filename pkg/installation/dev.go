@@ -304,7 +304,7 @@ type sessionRead struct {
 func (d *devLoop) markBuilding(apps []protocol.App) {
 	d.rollout = true
 	for _, app := range apps {
-		d.output.status(app.Name, "building", ansi.ProgramStateWorking)
+		d.output.building(app.Name, "building")
 	}
 }
 
@@ -814,7 +814,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 		status = "updating page"
 	}
 	reload.Hook, next.started = steps.Hook != nil && !page && last.started != fp, fp
-	d.output.status(app.Name, status, ansi.ProgramStateWorking)
+	d.output.building(app.Name, status)
 	delete(d.sent, app.Name)
 	result, err := d.send(ctx, app.Name, files, &reload)
 	if err != nil {
