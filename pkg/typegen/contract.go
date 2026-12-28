@@ -300,13 +300,10 @@ func Changes(expected, published *Metadata) []string {
 	switch {
 	case expected.Schema == nil:
 		return []string{"no expected contract"}
-	case published == nil || published.Schema == nil:
+	case published.Schema == nil:
 		return []string{"no published contract"}
 	}
 	var changes []string
-	if expected.Identity.Version != unversioned && published.Identity.Version != unversioned && expected.Identity != published.Identity {
-		changes = append(changes, fmt.Sprintf("identity %s expected, %s published", expected.Identity, published.Identity))
-	}
 	if expected.Schema.Tasks && !published.Schema.Tasks {
 		changes = append(changes, "tasks removed")
 	}
