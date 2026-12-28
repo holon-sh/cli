@@ -997,6 +997,10 @@ func TestDevStartsAnAppOnceInANewSession(t *testing.T) {
 		{name: "unless it serves something else", since: map[string]string{tools: "second"}, asks: "[hook page/alpha/] [page/alpha/]"},
 		{name: "or does not start with what it served before", reload: failInstall, asks: "[hook page/alpha/] [hook] [page/alpha/]"},
 		{
+			name: "or its page does not build with what it served before", before: []map[string]string{{"alpha/vite.config.ts": "export default {};\n"}},
+			since: map[string]string{tools: "second"}, reload: failInstall, asks: "[hook page] [hook] [page]",
+		},
+		{
 			name: "or no longer declares what it did not serve", before: []map[string]string{{tools: "", declaration: serverJSON("alpha", "")}},
 			since: map[string]string{tools: "second"}, removed: declaration, asks: "[hook] [page/alpha/]",
 		},

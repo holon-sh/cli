@@ -680,7 +680,7 @@ func (d *devLoop) build(ctx context.Context, app manifestApp) (restarted bool, e
 		d.contracts[app.Name], base.Served = heldContract{served: base.Served, err: errors.New("not read in this session")}, nil
 		d.bases[app.Name] = base
 		defer func() {
-			if err != nil {
+			if d.contracts[app.Name].err != nil {
 				delete(d.contracts, app.Name)
 				d.dirty[app.Name] = true
 			}
