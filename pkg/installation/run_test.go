@@ -96,10 +96,10 @@ func TestRunDeployLifecycle(t *testing.T) {
 			"package.json": `{"private":true,"packageManager":"pnpm@10.34.9","scripts":{"build":"vite build"},"dependencies":{"holon-sh":"^0.0.1"}}`,
 		})
 		var mu sync.Mutex
-		var existing, forceConflict, loseResponse bool
+		var existing, loseResponse bool
 		var desired, written, released []protocol.App
 		var sent *protocol.Revision
-		var rolloutFailure, failedOperation string
+		var conflict, rolloutFailure, failedOperation string
 		revision := 7
 		h := newRunHarness(t)
 		h.grantHost = "admin." + testHost
@@ -137,6 +137,8 @@ func TestRunDeployLifecycle(t *testing.T) {
 					session.Lifecycle = &protocol.LifecycleStatus{ID: failedOperation, Phase: protocol.PhaseFailed, Message: "prod: no such file"}
 				}
 				writeJSON(w, session)
+			case protocol.ToolGetAppContract:
+				writeJSON(w, json.RawMessage(servedContract))
 			case protocol.ToolUpdateSession:
 				var input protocol.UpdateSessionRequest
 				if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
@@ -144,8 +146,8 @@ func TestRunDeployLifecycle(t *testing.T) {
 					return
 				}
 				sent = input.Desired.Revision
-				if forceConflict {
-					desired[1].Port, revision, forceConflict = 4000, revision+1, false
+				if i := slices.IndexFunc(desired, func(a protocol.App) bool { return a.Name == conflict }); i >= 0 {
+					desired[i].Port, revision, conflict = desired[i].Port+1, revision+1, ""
 				}
 				if existing && input.ExpectedRevision != strconv.Itoa(revision) || !existing && !input.CreateOnly {
 					w.WriteHeader(http.StatusPreconditionFailed)
@@ -171,7 +173,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 				}
 				writeJSON(w, accepted)
 			}
-		}, protocol.ToolGetSession, protocol.ToolUpdateSession)
+		}, protocol.ToolGetSession, protocol.ToolGetAppContract, protocol.ToolUpdateSession)
 		h.start(t)
 		var output, diagnostics bytes.Buffer
 		ok(t, executeCommand(t.Context(), []string{"deploy", "--file", manifestPath, "hosted=https://mcp.example/mcp", "prod", "worker"}, &output, &diagnostics, h.run))
@@ -240,11 +242,15 @@ func TestRunDeployLifecycle(t *testing.T) {
 		if !reflect.DeepEqual(sent, &protocol.Revision{Commit: head}) {
 			t.Errorf("deploy from a clean checkout sent revision %+v, want commit %s", sent, head)
 		}
-		forceConflict = true
 		mu.Unlock()
 		testfiles.Write(t, root, map[string]string{"notes.md": "inside the app"})
-		if err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, h.run); err == nil {
-			t.Fatal("conditional conflict succeeded")
+		for _, app := range []string{"prod", "worker"} {
+			mu.Lock()
+			conflict = app
+			mu.Unlock()
+			if err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath, "prod"}, &output, nil, h.run); err == nil || !strings.Contains(err.Error(), "another deploy changed "+app) {
+				t.Fatalf("a deploy of prod, which requires worker, during one of %s: %v", app, err)
+			}
 		}
 		mu.Lock()
 		if !reflect.DeepEqual(sent, &protocol.Revision{Commit: head, Dirty: true}) {
@@ -256,7 +262,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 			{"rolled back", "deploy", "prod: no such file"}, {"superseded by a failed deploy", "later", "superseded"},
 		} {
 			mu.Lock()
-			forceConflict, rolloutFailure, failedOperation = false, sc.name, sc.operation
+			rolloutFailure, failedOperation = sc.name, sc.operation
 			mu.Unlock()
 			output.Reset()
 			if err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, h.run); err == nil || !strings.Contains(err.Error(), sc.msg) {
@@ -268,7 +274,10 @@ func TestRunDeployLifecycle(t *testing.T) {
 		}
 		for _, sc := range []string{"disjoint update", "lost accepted response"} {
 			mu.Lock()
-			desired, existing, rolloutFailure, failedOperation, forceConflict, loseResponse = slices.Clone(initial), true, "", "", sc == "disjoint update", sc == "lost accepted response"
+			desired, existing, rolloutFailure, failedOperation, loseResponse = slices.Clone(initial), true, "", "", sc == "lost accepted response"
+			if sc == "disjoint update" {
+				conflict = "prod"
+			}
 			mu.Unlock()
 			rc := h.run
 			rc.RegistryHTTPClient = httpClient(func(*http.Request) (*http.Response, error) {

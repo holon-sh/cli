@@ -3,6 +3,7 @@ package installation
 import (
 	"archive/tar"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -53,12 +54,14 @@ type reloadFixture struct {
 	ready, ambiguous, failSave bool
 	puts                       []http.HandlerFunc // answer the next uploads in the registry's place
 	reload                     http.HandlerFunc   // answers the next reload in the pod's place
+	runs                       func(sentSource) bool
 	outage                     map[string]bool
+	outside                    string
 	updates, creates, revision int
 	served                     []protocol.App
 	changed                    chan struct{}
 	reads, contracts           int
-	lastRead                   string
+	lastRead, unready          string
 	reloads                    []sentSource
 	running                    map[string]sentSource
 	requests                   []request
@@ -111,7 +114,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 	t.Helper()
 	h := newRunHarness(t)
 	h.grantHost = "dev." + testHost
-	f := &reloadFixture{t: t, root: must(filepath.EvalSymlinks(t.TempDir()))(t), harness: h, ready: ready, changed: make(chan struct{}), carries: 45 << 10}
+	f := &reloadFixture{t: t, root: must(filepath.EvalSymlinks(t.TempDir()))(t), harness: h, ready: ready, changed: make(chan struct{}), carries: 45 << 10, outside: servedContract}
 	for _, some := range files {
 		testfiles.Write(t, f.root, some)
 	}
@@ -135,7 +138,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 		f.contracts++
 		running, runningOK := f.running[app]
 		binding := slices.ContainsFunc(f.served, func(s protocol.App) bool { return s.Name == app && s.Binding })
-		inherited := slices.ContainsFunc(f.served, func(s protocol.App) bool { return s.Name == app && s.Inherited })
+		inherited, outside := slices.ContainsFunc(f.served, func(s protocol.App) bool { return s.Name == app && s.Inherited }), f.outside
 		f.mu.Unlock()
 		if binding {
 			w.WriteHeader(http.StatusForbidden)
@@ -143,7 +146,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 			return
 		}
 		if inherited {
-			writeJSON(w, json.RawMessage(servedContract))
+			writeJSON(w, json.RawMessage(outside))
 			return
 		}
 		if !runningOK {
@@ -156,7 +159,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 	session := func() protocol.SessionResponse {
 		condition := protocol.Condition{Type: protocol.ConditionReady, Status: "True", Reason: "Ready"}
 		if !f.ready {
-			condition = protocol.Condition{Type: protocol.ConditionReady, Status: "False", Reason: "Provisioning"}
+			condition = protocol.Condition{Type: protocol.ConditionReady, Status: "False", Reason: cmp.Or(f.unready, "Provisioning")}
 		}
 		return protocol.SessionResponse{
 			Name: "gentle-otter-482", UID: sessionUID, Apps: f.served, Revision: strconv.Itoa(f.revision),
@@ -244,6 +247,10 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 		if answer := f.reload; answer != nil {
 			f.reload = nil
 			answer(w, r)
+			return
+		}
+		if f.runs != nil && !f.runs(sent) {
+			failInstall(w, r)
 			return
 		}
 		f.running[sent.App] = sent
@@ -880,7 +887,9 @@ func TestDevAppliesProjectChanges(t *testing.T) {
 		}{
 			{files: map[string]string{manifestFileName: alphaManifest + betaApp}, fail: true, line: "manifest ", served: "alpha linear"},
 			{files: map[string]string{"alpha/tools.py": "second"}, line: "beta ready", served: "alpha beta linear"},
-			{files: map[string]string{manifestFileName: alphaManifest}, line: "beta removed", served: "alpha linear"},
+			{files: map[string]string{manifestFileName: alphaManifest, "beta/hooks/pre-deploy.py": "def run():\n    pass\n"}, line: "beta removed", served: "alpha linear"},
+			{files: map[string]string{"alpha/server.ts": "import { McpServer } from \"@modelcontextprotocol/server\";\n"}, line: "alpha failed", served: "alpha linear"},
+			{files: map[string]string{manifestFileName: alphaManifest + betaApp}, line: "beta ready", served: "alpha beta linear"},
 		} {
 			f.update(func() { f.failSave = step.fail })
 			f.save(step.files, step.line)
@@ -1101,15 +1110,15 @@ func TestDevReloadsChangedSourcePathBeforeCheckingImageExpects(t *testing.T) {
 
 func TestDevContractErrorDoesNotBlockIndependentApp(t *testing.T) {
 	withReload(t, true, []map[string]string{{
-		manifestFileName:         alphaManifest + "- name: catalog\n  path: ./catalog\n",
+		manifestFileName:         gammaManifest + "- name: catalog\n  path: ./catalog\n",
 		"alpha/server.py":        "import mcp\n",
 		"catalog/server.py":      "import mcp\n",
 		"catalog/pyproject.toml": alphaProject,
 		"catalog/uv.lock":        alphaLock,
 		"catalog/server.json":    `{"name":"example.com/catalog","version":"1.0.0"}`,
-	}}, func(t *testing.T, f *reloadFixture) {
+	}, pythonApp("gamma", "gamma", `"requires":{"catalog":{}}`)}, func(t *testing.T, f *reloadFixture) {
 		f.await(time.Second, func() bool {
-			return strings.Contains(f.stderr.String(), "alpha ready") && strings.Contains(f.stderr.String(), "catalog failed")
+			return strings.Contains(f.stderr.String(), "alpha ready") && strings.Contains(f.stderr.String(), "catalog failed") && strings.Contains(f.stderr.String(), "gamma failed: it requires catalog")
 		})
 		ok(t, f.stop())
 		if !slices.ContainsFunc(f.reloadRequests(), func(s sentSource) bool { return s.App == "alpha" }) {
@@ -1121,19 +1130,86 @@ func TestDevContractErrorDoesNotBlockIndependentApp(t *testing.T) {
 	})
 }
 
-func TestDevRebuildsACallerSavedWithTheAppItCalls(t *testing.T) {
-	withReload(t, true, []map[string]string{pythonApp("beta", "beta", ""), {
-		manifestFileName: alphaManifest + betaApp, "alpha/server.json": serverJSON("alpha", `"requires":{"beta":{}}`),
-		"alpha/pyproject.toml": alphaProject + "dependencies = [\"holon-sh\"]\n",
-	}}, func(t *testing.T, f *reloadFixture) {
-		f.update(func() { f.reload = failInstall })
-		f.save(map[string]string{"alpha/tools.py": "second", "beta/tools.py": "second"}, "alpha ready")
-		f.lock(func() {
-			if alpha := f.running["alpha"].files; !hasClient(alpha, "holon/apps/beta", "lookup_second") {
-				t.Fatalf("alpha runs without beta's new types: %q", alpha)
-			}
+func TestDevBuildsWhatASaveCallsFor(t *testing.T) {
+	type save struct {
+		files map[string]string
+		line  string
+	}
+	needs := func(app, slot, tool string) func(*reloadFixture, sentSource) bool {
+		return func(_ *reloadFixture, s sentSource) bool { return s.App != app || hasClient(s.files, slot, tool) }
+	}
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+		runs  func(*reloadFixture, sentSource) bool
+		saves []save
+		want  string
+	}{
+		{
+			name: "an app after the one it calls", files: map[string]string{"alpha/server.json": serverJSON("alpha", `"requires":{"beta":{}}`)},
+			runs:  needs("alpha", "holon/apps/beta", "lookup_second"),
+			saves: []save{{map[string]string{"alpha/tools.py": "second", "beta/tools.py": "second"}, "alpha ready"}}, want: "beta[] alpha[] alpha[]",
+		},
+		{
+			name:  "an app again with the new types of an app outside the project, and its page with the app's own",
+			files: map[string]string{"alpha/server.json": serverJSON("alpha", `"requires":{"linear":{}}`), "alpha/package.json": `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-ui":"0.0.1"}}`},
+			runs: func(f *reloadFixture, s sentSource) bool {
+				return needs("alpha", "holon/apps/linear", "lookup_outside")(f, s) && (!s.Page || hasClient(s.files, "generated/holon-ui", "lookup_second"))
+			},
+			saves: []save{{map[string]string{"alpha/tools.py": "second"}, "alpha ready"}}, want: "alpha[page] alpha[] alpha[page] alpha[] alpha[page]",
+		},
+		{
+			name: "a caller of an app that no longer builds", files: map[string]string{"beta/server.json": serverJSON("beta", `"requires":{"alpha":{}}`), "alpha/package.json": pagedApp["alpha/package.json"], "alpha/vite.config.ts": pagedApp["alpha/vite.config.ts"]},
+			runs:  func(_ *reloadFixture, s sentSource) bool { return s.App != "alpha" },
+			saves: []save{{map[string]string{"alpha/tools.py": "second"}, "alpha failed"}, {map[string]string{"beta/tools.py": "second"}, "beta ready"}}, want: "alpha[page/alpha/] beta[]",
+		},
+		{
+			name: "a failed app again after one it uses, not after another", files: map[string]string{"alpha/server.json": serverJSON("alpha", `"bindings":["db"]`), manifestFileName: alphaManifest + betaApp + "- name: db\n  path: ./db\n", "alpha/package.json": `{"private":true,"scripts":{"build":"vite build"}}`},
+			runs: func(f *reloadFixture, s sentSource) bool {
+				return s.App != "alpha" || string(f.running["db"].files["tools.py"]) == "second"
+			},
+			saves: []save{
+				{map[string]string{"alpha/tools.py": "second"}, "alpha failed"}, {map[string]string{"beta/tools.py": "second"}, "beta ready"},
+				{map[string]string{"db/tools.py": "second"}, "alpha ready"},
+			},
+			want: "alpha[page] beta[] db[] alpha[page] alpha[page]",
+		},
+		{
+			name: "an app whose tools differ at each start only when it is saved",
+			runs: func(_ *reloadFixture, s sentSource) bool {
+				s.files["tools.py"] = []byte(strconv.Itoa(rand.Int()))
+				return true
+			},
+			files: map[string]string{"alpha/package.json": `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-ui":"0.0.1"}}`},
+			saves: []save{{map[string]string{"alpha/tools.py": "second"}, "alpha ready"}, {map[string]string{"beta/tools.py": "second"}, "beta ready"}}, want: "alpha[page] alpha[page] alpha[page] beta[]",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withReload(t, true, []map[string]string{pythonApp("beta", "beta", ""), pythonApp("db", "db", `"binding":true`), {
+				manifestFileName: alphaManifest + betaApp, "alpha/server.py": "import mcp\n", "alpha/pyproject.toml": alphaProject + "dependencies = [\"holon-sh\"]\n",
+			}, tc.files}, func(t *testing.T, f *reloadFixture) {
+				f.update(func() {
+					f.outside = strings.ReplaceAll(servedContract, `"lookup"`, `"lookup_outside"`)
+					f.runs = func(s sentSource) bool { return tc.runs(f, s) }
+				})
+				started := len(f.reloadRequests())
+				for _, save := range tc.saves {
+					f.save(save.files, save.line)
+				}
+				f.watching()
+				var sent []string
+				for _, s := range f.reloadRequests()[started:] {
+					sent = append(sent, s.App+asks([]sentSource{s}, ""))
+				}
+				if got := strings.Join(sent, " "); got != tc.want {
+					t.Errorf("sent %s, want %s; stderr=%q", got, tc.want, f.stderr.String())
+				}
+				if failed := strings.Contains(f.stderr.String(), "failed"); failed != strings.Contains(tc.saves[0].line, "failed") {
+					t.Errorf("a failure is reported = %t; stderr=%q", failed, f.stderr.String())
+				}
+			})
 		})
-	})
+	}
 }
 
 func TestDevShowsReloadDetailsOnlyWhenVerbose(t *testing.T) {
@@ -1181,6 +1257,16 @@ func TestDevStartupInstallsNothingOnThisMachine(t *testing.T) {
 	})
 }
 
+func TestDevStartsASessionThatRecovers(t *testing.T) {
+	withReload(t, false, nil, func(t *testing.T, f *reloadFixture) {
+		f.await(time.Second, func() bool { return strings.Contains(f.stdout.String(), "Starting") })
+		f.update(func() { f.unready = protocol.ReasonProgressDeadline })
+		f.await(time.Second, func() bool { return strings.Contains(f.stderr.String(), "remote deployment") })
+		f.update(func() { f.ready = true })
+		f.await(time.Second, func() bool { return strings.Contains(f.stdout.String(), "\nReady\n") })
+	})
+}
+
 func TestDevPreDeployHookAndBindings(t *testing.T) {
 	files := map[string]string{
 		manifestFileName:            gammaManifest + "- name: db\n  path: ./db\n",
@@ -1202,8 +1288,8 @@ func TestDevPreDeployHookAndBindings(t *testing.T) {
 			t.Fatalf("session alpha bindings = %v, db binding = %t", alpha.Bindings, db.Binding)
 		}
 		startup := f.reloadRequests()
-		if !slices.ContainsFunc(startup, func(r sentSource) bool { return r.App == "db" }) {
-			t.Fatalf("binding provider db was not uploaded: reloads=%+v", startup)
+		if startup[0].App != "db" {
+			t.Fatalf("binding provider db did not start before the app it provides for: reloads=%+v", startup)
 		}
 		if got := asks(startup, "alpha"); got != "[hook] [page]" {
 			t.Fatalf("alpha startup options = %s", got)
@@ -1222,6 +1308,11 @@ func TestDevPreDeployHookAndBindings(t *testing.T) {
 		f.save(map[string]string{"db/tools.py": "second"}, "db ready")
 		if strings.Contains(f.stderr.String(), "MCP types") || strings.Contains(f.stderr.String(), "forbidden") {
 			t.Fatalf("binding provider failed contract generation: stderr=%q", f.stderr.String())
+		}
+		started := len(f.reloadRequests())
+		f.save(map[string]string{manifestFileName: strings.Replace(files[manifestFileName], "./alpha\n", "./alpha\n  mount: /docs\n", 1)}, "db ready")
+		if got := asks(f.reloadRequests()[started:], "db"); got != "[]" {
+			t.Fatalf("db reload options after its pod may have changed = %s", got)
 		}
 	})
 }

@@ -145,8 +145,8 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	}
 	dev := &devLoop{
 		buildOptions: options, originFlag: config.Auth.Origin, apps: config.apps, watch: config.watch, manifest: resolved, started: time.Now(),
-		session: session, attached: devOpts.ttl == nil, bases: bases, sent: map[string]heldSource{}, hooked: map[string]string{},
-		prepared: map[string]*typegen.Prepared{}, served: map[string]bool{},
+		session: session, attached: devOpts.ttl == nil, bases: bases, sent: map[string]heldSource{},
+		dirty: map[string]bool{}, failed: map[string]bool{}, contracts: map[string]heldContract{},
 	}
 	if dev.unlock, err = lockSources(resolved); err != nil {
 		return err
@@ -189,7 +189,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 		ready, err := waitSessionReady(ctx, manager, dev.session, config.output)
 		if err == nil {
 			dev.session = ready
-			err = dev.generate(ctx)
+			err = dev.start(ctx)
 		}
 		if err != nil {
 			if request.Session != "" {
@@ -560,10 +560,12 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 ) (protocol.SessionResponse, error) {
 	current := baseline
 	desired.RequestID = cmp.Or(desired.RequestID, strings.ToLower(rand.Text()))
-	filter := func(apps []protocol.App) []protocol.App {
-		return slices.DeleteFunc(slices.Clone(apps), func(a protocol.App) bool {
-			return !slices.Contains(remove, a.Name) && !slices.ContainsFunc(desired.Apps, func(d protocol.App) bool { return d.Name == a.Name })
-		})
+	named, used := slices.Clone(remove), slices.Clone(remove)
+	for _, app := range desired.Apps {
+		named, used = append(named, app.Name), append(append(used, app.Name), app.Requires...)
+	}
+	only := func(names []string, apps []protocol.App) []protocol.App {
+		return slices.DeleteFunc(slices.Clone(apps), func(a protocol.App) bool { return a.Inherited || !slices.Contains(names, a.Name) })
 	}
 	for range 3 {
 		input := protocol.UpdateSessionRequest{
@@ -586,8 +588,7 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		if current.UID != "" && latest.UID != current.UID {
 			return protocol.SessionResponse{}, errors.New("execution identity changed")
 		}
-		latestNamed := filter(latest.Apps)
-		if len(protocol.ChangedApps(latestNamed, desired.Apps)) == 0 {
+		if len(protocol.ChangedApps(only(named, latest.Apps), desired.Apps)) == 0 {
 			return retryOperation(ctx, manager, latest)
 		}
 		if !precondition {
@@ -596,7 +597,7 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		if baseline.Revision == "" {
 			return protocol.SessionResponse{}, errors.New("execution was created concurrently")
 		}
-		if concurrent := protocol.ChangedApps(filter(baseline.Apps), latestNamed); len(concurrent) != 0 {
+		if concurrent := protocol.ChangedApps(only(used, baseline.Apps), only(used, latest.Apps)); len(concurrent) != 0 {
 			return protocol.SessionResponse{}, errors.New("another deploy changed " + strings.Join(concurrent, ", ") + " while this one was in progress")
 		}
 		current = latest
