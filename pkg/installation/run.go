@@ -717,11 +717,11 @@ type progressOutput struct {
 	spinner      sync.WaitGroup
 }
 
-func newProgressOutput(stdout, stderr io.Writer, verbose bool) (*progressOutput, io.Writer) {
-	o := &progressOutput{stderr: stderr, verbose: verbose, rows: map[string]progressRow{}, said: map[string]string{}}
+func newProgressOutput(stdout, stderr io.Writer, verbose, json bool) (*progressOutput, io.Writer) {
+	o := &progressOutput{stderr: stderr, verbose: verbose, json: json, rows: map[string]progressRow{}, said: map[string]string{}}
 	_, outTerm := terminalFile(stdout)
 	errFile, errTerm := terminalFile(stderr)
-	if !outTerm || !errTerm {
+	if json || !outTerm || !errTerm {
 		return o, stdout
 	}
 	o.tty, o.stop = errFile, make(chan struct{})
@@ -766,7 +766,8 @@ func progressLine(name, message string) string {
 	return strings.TrimPrefix(name+": "+message, ": ") + "\n"
 }
 
-// render draws the rows again, below what scrollback adds above them.
+// render draws the rows again, below what scrollback adds above them. The cursor stays on the last of them, because a line
+// below it would push the first out of a terminal that they fill.
 func (o *progressOutput) render(scrollback, osc string) {
 	if scrollback != "" && !strings.HasSuffix(scrollback, "\n") {
 		scrollback += "\n"
@@ -782,18 +783,18 @@ func (o *progressOutput) render(scrollback, osc string) {
 			command = line
 		}
 	}
-	up := ""
+	view, up := strings.TrimSuffix(apps+command, "\n"), ""
 	if o.lines > 0 {
 		up = ansi.CursorUp(o.lines)
 	}
-	_, _ = io.WriteString(o.tty, ansi.SetModeSynchronizedOutput+"\r"+up+ansi.EraseScreenBelow+scrollback+apps+command+osc+ansi.ResetModeSynchronizedOutput)
+	_, _ = io.WriteString(o.tty, ansi.SetModeSynchronizedOutput+"\r"+up+ansi.EraseScreenBelow+scrollback+view+osc+ansi.ResetModeSynchronizedOutput)
 	width, _, err := term.GetSize(int(o.tty.Fd()))
 	if err != nil || width <= 0 {
 		width = 80
 	}
-	o.lines = 0
-	for line := range strings.Lines(apps + command) {
-		o.lines += max(1, (ansi.StringWidth(line)+width-1)/width)
+	o.lines = strings.Count(view, "\n")
+	for line := range strings.Lines(view) {
+		o.lines += max(0, ansi.StringWidth(line)-1) / width
 	}
 }
 
@@ -972,7 +973,11 @@ func (o *progressOutput) finish(err error, message string) {
 	}
 	maps.DeleteFunc(o.rows, func(_ string, row progressRow) bool { return row.working() })
 	o.rows[""] = last
-	o.render("", ansi.ClearProgramStatusID(progressItemsID)+setProgramStatus("", cmp.Or(last.message, message), last.state)+ansi.ShowCursor)
+	end := ""
+	if len(o.rows) > 1 || last.message != "" {
+		end = "\n"
+	}
+	o.render("", end+ansi.ClearProgramStatusID(progressItemsID)+setProgramStatus("", cmp.Or(last.message, message), last.state)+ansi.ShowCursor)
 }
 
 func (o *progressOutput) logs() io.Writer {

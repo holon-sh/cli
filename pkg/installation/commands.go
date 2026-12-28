@@ -373,10 +373,8 @@ func withProgress(cmd *cobra.Command, config *commandConfig, message string) *co
 	run := cmd.RunE
 	cmd.RunE = func(cmd *cobra.Command, args []string) (result error) {
 		stdout, stderr := cmd.OutOrStdout(), cmd.ErrOrStderr()
-		output, renderedOut := newProgressOutput(stdout, stderr, verbose)
-		if output.json, _ = cmd.Flags().GetBool("json"); output.json {
-			renderedOut = stdout
-		}
+		raw, _ := cmd.Flags().GetBool("json")
+		output, renderedOut := newProgressOutput(stdout, stderr, verbose, raw)
 		config.output, config.Auth.Output = output, output
 		cmd.SetOut(renderedOut)
 		cmd.SetErr(output)
