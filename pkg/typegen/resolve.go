@@ -65,7 +65,7 @@ type Options struct {
 	Stdout, Stderr io.Writer
 	SignIn         SignIn
 	AppContract    AppContract
-	Identity       *Identity // names the contract of a server that is read while it runs, in place of what it reports of itself
+	Identity       *Identity
 	Run            func(ctx context.Context, language, toolingDir, clientsDir string, args []string, stdout io.Writer) error
 }
 
@@ -1063,8 +1063,6 @@ func ImageDocument(ctx context.Context, image string, client *http.Client) (repo
 	return repository, descriptor, document, err
 }
 
-// WriteDocument pushes metadata's document, and those of documents that it requires, to repository. It returns an index of
-// index's manifests and them, which ImageDocument reads the document from.
 func WriteDocument(ctx context.Context, repository oras.Target, index ocispec.Index, metadata *Metadata, documents map[string]*Document) (ocispec.Descriptor, error) {
 	own, err := NewDocument(metadata)
 	if err != nil {
@@ -1095,8 +1093,6 @@ func WriteDocument(ctx context.Context, repository oras.Target, index ocispec.In
 	return oras.PushBytes(ctx, repository, ocispec.MediaTypeImageIndex, ociimage.IndexBytes("", append(index.Manifests, contract), annotations))
 }
 
-// AddDocument gives image, which was built elsewhere, document as its contract in place of one that it has. It returns
-// the name of the image that has the contract.
 func AddDocument(ctx context.Context, image string, document *Document, client *http.Client) (string, error) {
 	repository, err := ImageRepository(image, client)
 	if err != nil {

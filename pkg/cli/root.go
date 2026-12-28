@@ -51,11 +51,7 @@ const generateExamples = `  # Generate for the current project
 
   # Print one server's contract, or commit it beside its server
   holon types generate --contract ../orders
-  holon types generate --contract ../orders -o ../orders/holon-contract.json
-
-  # Give an image the contract of the server it runs, so that others generate clients from the registry entry that names
-  # it. A running server's contract takes that entry's name and version from ./server.json where there is one
-  holon types generate --contract http://localhost:3000/mcp --image ghcr.io/acme/orders@sha256:...`
+  holon types generate --contract ../orders -o ../orders/holon-contract.json`
 
 func ProjectFile(dir string) string {
 	for _, name := range []string{"holon.yaml", "holon.yml"} {
@@ -462,7 +458,6 @@ func newTypes(resolveApp appResolver) *cobra.Command {
 				source, err := typegen.ParseSource(contract)
 				options, toImage := typegen.Options{Stderr: cmd.ErrOrStderr()}, cmd.Flags().Changed("image")
 				if err == nil && toImage {
-					// The registry entry that names the image is published from the server.json here.
 					var published *mcpregistry.Descriptor
 					if published, err = typegen.Descriptor("."); published != nil {
 						options.Identity = &typegen.Identity{Name: published.Name, Version: published.Version}
