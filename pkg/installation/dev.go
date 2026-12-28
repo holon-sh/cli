@@ -802,7 +802,8 @@ func (d *devLoop) send(ctx context.Context, app string, files map[string]sourceF
 		if reload.Base == "" || HTTPStatus(err) != http.StatusNotFound {
 			return result, err
 		}
-		// The registry may no longer hold the base that this run pushed. Without one, the next push is the full overlay.
+		// The registry may no longer hold the base, or never did: the pod stops pushing one whose app does not start.
+		// Without a base, the next overlay is the full one.
 		delete(d.bases, app)
 	}
 }
@@ -838,9 +839,9 @@ func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]s
 	return nil
 }
 
-// push pushes overlay to the app's repository. An upload whose grant lasts is used for the app's next save too, which then
-// asks for no grant, does not sign in again, and finds an upload open. One that failed is not, so that the next save starts
-// afresh.
+// push puts overlay in reload if the installation takes one of its size there, and otherwise pushes it to the app's
+// repository. An upload whose grant lasts is used for the app's next save too, which then asks for no grant, does not sign
+// in again, and finds an upload open. One that failed is not, so that the next save starts afresh.
 func (d *devLoop) push(ctx context.Context, app string, overlay packedOverlay, reload *runtimecontract.ReloadRequest) (err error) {
 	if reload.Overlay = nil; overlay.Size <= d.session.MaxReloadOverlay {
 		reload.Overlay, err = os.ReadFile(overlay.file)

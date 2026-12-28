@@ -796,19 +796,21 @@ func TestDevSendsSmallOverlaysWithTheReload(t *testing.T) {
 		f.watching()
 		for _, save := range []struct {
 			name    string
+			file    string
 			data    string
 			answers []http.HandlerFunc
 			line    string
 			sends   string // of each reload, whether it brings its overlay, and what that lies over
 		}{
 			{name: "a small save", data: "second", line: "alpha ready", sends: "[brought over a base]"},
-			{name: "a save over the limit", data: noise(110), line: "alpha ready", sends: "[pushed over a base]"},
+			{name: "a save over the limit whose base is gone", data: noise(110), answers: []http.HandlerFunc{lost}, line: "alpha ready", sends: "[pushed over a base] [pushed whole]"},
+			{name: "a small save over that, whose base is gone too", file: "more", answers: []http.HandlerFunc{lost}, line: "alpha ready", sends: "[brought over a base] [pushed whole]"},
 			{name: "a source whose app does not start", data: "third", answers: []http.HandlerFunc{lost, failInstall}, line: "alpha failed", sends: "[brought over a base] [brought whole]"},
 			{name: "a save over that source, which the pod did not push", data: "fourth", line: "alpha ready", sends: "[brought over a base] [brought whole]"},
 		} {
 			f.update(func() { f.answers(save.answers...) })
 			before := len(f.reloadRequests())
-			f.save(map[string]string{"alpha/data": save.data}, save.line)
+			f.save(map[string]string{"alpha/" + cmp.Or(save.file, "data"): save.data}, save.line)
 			var sends []string
 			for _, sent := range f.reloadRequests()[before:] {
 				how, over := "pushed", "whole"
