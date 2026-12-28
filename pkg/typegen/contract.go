@@ -239,11 +239,17 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 }
 
 func returns(output json.RawMessage) string {
-	var schema struct{ Properties map[string]struct{ Type any } }
-	if json.Unmarshal(output, &schema) != nil || len(schema.Properties) != 1 {
+	schema := members(output)
+	for _, more := range []string{"patternProperties", "allOf", "anyOf", "oneOf"} {
+		if schema[more] != nil {
+			return ""
+		}
+	}
+	var fields map[string]struct{ Type any }
+	if cmp.Or(string(schema["additionalProperties"]), "false") != "false" || json.Unmarshal(schema["properties"], &fields) != nil || len(fields) != 1 {
 		return ""
 	}
-	switch result, wrapped := schema.Properties["result"]; {
+	switch result, wrapped := fields["result"]; {
 	case !wrapped:
 		return ""
 	case result.Type == "null":

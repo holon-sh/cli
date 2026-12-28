@@ -288,6 +288,7 @@ const functionsPage = `{"tools":[
 	{"name":"orders","inputSchema":{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]},"outputSchema":{"type":"object","description":"Current order ids.\nresult: not a field","properties":{"result":{"type":"array","items":{"type":"string"}}},"required":["result"]},
 		"annotations":{"readOnlyHint":true}},
 	{"name":"pack","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},"outputSchema":{"type":"object","properties":{"result":{"type":"null"}},"required":["result"]},"annotations":{"readOnlyHint":false,"destructiveHint":false}},
+	{"name":"refund","inputSchema":{"type":"object"},"outputSchema":{"type":"object","properties":{"result":{"type":"string"}},"additionalProperties":{"type":"integer"}}},
 	{"name":"summary","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"output":"text"}}}
 ]}`
 
@@ -320,6 +321,7 @@ func TestContractsKeepWhatFunctionsDeclare(t *testing.T) {
 		"look":          `{"readOnlyHint":true,"sh.holon/fn":{"effect":"read","task":true}}`,
 		"orders":        `{"readOnlyHint":true,"sh.holon/fn":{"effect":"read","task":true}}`,
 		"pack":          `{"destructiveHint":false,"readOnlyHint":false,"sh.holon/fn":{"task":true}}`,
+		"refund":        `{"sh.holon/fn":{"task":true}}`,
 		"summary":       `{"readOnlyHint":true,"sh.holon/fn":{"effect":"read","task":true}}`,
 	}; !maps.Equal(got, want) {
 		t.Errorf("annotations = %v, want %v", got, want)
@@ -348,7 +350,7 @@ func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
 		target, file string
 		want         []string
 	}{
-		{TargetTS, "index.mjs", []string{`"re-ports": { tools: tools0, events: events0, annotations: {"export_orders":{"destructiveHint":false,"readOnlyHint":false},`, `returns: {"orders":"value","pack":"void","summary":"text"}, tasks: {"export_orders":true,"look":true,"orders":true,"pack":true,"summary":true}, reads: {"look":true,"orders":true,"summary":true} },`}},
+		{TargetTS, "index.mjs", []string{`"re-ports": { tools: tools0, events: events0, annotations: {"export_orders":{"destructiveHint":false,"readOnlyHint":false},`, `returns: {"orders":"value","pack":"void","summary":"text"}, tasks: {"export_orders":true,"look":true,"orders":true,"pack":true,"refund":true,"summary":true}, reads: {"look":true,"orders":true,"summary":true} },`}},
 		{TargetUI, "index.mjs", []string{`"shop": { tools: tools1, events: events1,`, `reads: {"look":true,"orders":true,"summary":true} },`}},
 		{TargetPy, "__init__.py", []string{`"export_orders": {"destructiveHint": False, "readOnlyHint": False, "sh.holon/fn": {"task": True}}`, `"orders": {"readOnlyHint": True, "sh.holon/fn": {"effect": "read", "output": "value", "task": True}}`, `"order_placed": {"name": "order_placed",`, "from . import re_ports as _re_ports\nfrom . import shop as _shop\n\n"}},
 	} {
