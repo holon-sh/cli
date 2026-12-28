@@ -96,10 +96,10 @@ func TestRunDeployLifecycle(t *testing.T) {
 			"package.json": `{"private":true,"packageManager":"pnpm@10.34.9","scripts":{"build":"vite build"},"dependencies":{"holon-sh":"^0.0.1"}}`,
 		})
 		var mu sync.Mutex
-		var existing, forceConflict, loseResponse bool
+		var existing, loseResponse bool
 		var desired, written, released []protocol.App
 		var sent *protocol.Revision
-		var rolloutFailure, failedOperation string
+		var conflict, rolloutFailure, failedOperation string
 		revision := 7
 		h := newRunHarness(t)
 		h.grantHost = "admin." + testHost
@@ -137,6 +137,8 @@ func TestRunDeployLifecycle(t *testing.T) {
 					session.Lifecycle = &protocol.LifecycleStatus{ID: failedOperation, Phase: protocol.PhaseFailed, Message: "prod: no such file"}
 				}
 				writeJSON(w, session)
+			case protocol.ToolGetAppContract:
+				writeJSON(w, json.RawMessage(servedContract))
 			case protocol.ToolUpdateSession:
 				var input protocol.UpdateSessionRequest
 				if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
@@ -144,8 +146,8 @@ func TestRunDeployLifecycle(t *testing.T) {
 					return
 				}
 				sent = input.Desired.Revision
-				if forceConflict {
-					desired[1].Port, revision, forceConflict = 4000, revision+1, false
+				if i := slices.IndexFunc(desired, func(a protocol.App) bool { return a.Name == conflict }); i >= 0 {
+					desired[i].Port, revision, conflict = desired[i].Port+1, revision+1, ""
 				}
 				if existing && input.ExpectedRevision != strconv.Itoa(revision) || !existing && !input.CreateOnly {
 					w.WriteHeader(http.StatusPreconditionFailed)
@@ -171,7 +173,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 				}
 				writeJSON(w, accepted)
 			}
-		}, protocol.ToolGetSession, protocol.ToolUpdateSession)
+		}, protocol.ToolGetSession, protocol.ToolGetAppContract, protocol.ToolUpdateSession)
 		h.start(t)
 		var output, diagnostics bytes.Buffer
 		ok(t, executeCommand(t.Context(), []string{"deploy", "--file", manifestPath, "hosted=https://mcp.example/mcp", "prod", "worker"}, &output, &diagnostics, h.run))
@@ -240,11 +242,15 @@ func TestRunDeployLifecycle(t *testing.T) {
 		if !reflect.DeepEqual(sent, &protocol.Revision{Commit: head}) {
 			t.Errorf("deploy from a clean checkout sent revision %+v, want commit %s", sent, head)
 		}
-		forceConflict = true
 		mu.Unlock()
 		testfiles.Write(t, root, map[string]string{"notes.md": "inside the app"})
-		if err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, h.run); err == nil {
-			t.Fatal("conditional conflict succeeded")
+		for _, app := range []string{"prod", "worker"} {
+			mu.Lock()
+			conflict = app
+			mu.Unlock()
+			if err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath, "prod"}, &output, nil, h.run); err == nil || !strings.Contains(err.Error(), "another deploy changed "+app) {
+				t.Fatalf("a deploy of prod, which requires worker, during one of %s: %v", app, err)
+			}
 		}
 		mu.Lock()
 		if !reflect.DeepEqual(sent, &protocol.Revision{Commit: head, Dirty: true}) {
@@ -256,7 +262,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 			{"rolled back", "deploy", "prod: no such file"}, {"superseded by a failed deploy", "later", "superseded"},
 		} {
 			mu.Lock()
-			forceConflict, rolloutFailure, failedOperation = false, sc.name, sc.operation
+			rolloutFailure, failedOperation = sc.name, sc.operation
 			mu.Unlock()
 			output.Reset()
 			if err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, h.run); err == nil || !strings.Contains(err.Error(), sc.msg) {
@@ -268,7 +274,10 @@ func TestRunDeployLifecycle(t *testing.T) {
 		}
 		for _, sc := range []string{"disjoint update", "lost accepted response"} {
 			mu.Lock()
-			desired, existing, rolloutFailure, failedOperation, forceConflict, loseResponse = slices.Clone(initial), true, "", "", sc == "disjoint update", sc == "lost accepted response"
+			desired, existing, rolloutFailure, failedOperation, loseResponse = slices.Clone(initial), true, "", "", sc == "lost accepted response"
+			if sc == "disjoint update" {
+				conflict = "prod"
+			}
 			mu.Unlock()
 			rc := h.run
 			rc.RegistryHTTPClient = httpClient(func(*http.Request) (*http.Response, error) {
@@ -487,10 +496,12 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 		name, contract                       string
 		status                               int
 		untyped, deployed, declared, wantErr bool
+		image                                bool
 	}{
 		{name: "an app the deployment runs is read however long its catalog", contract: strings.Replace(servedContract, `"name":"lookup"`, `"name":"lookup","description":"`+strings.Repeat("a", 1<<20)+`"`, 1), deployed: true},
 		{name: "a contract that changed on the installation stops the deployment", contract: strings.Replace(servedContract, `"lookup"`, `"search"`, 1), deployed: true, wantErr: true},
 		{name: "an app in neither place stops the deployment of a caller that types no calls to it", status: http.StatusNotFound, untyped: true, wantErr: true},
+		{name: "or of an image without a descriptor that was built against it", status: http.StatusNotFound, image: true, wantErr: true},
 		{name: "an app the deployment runs is not read when the caller types no calls to it", status: http.StatusNotFound, untyped: true, deployed: true},
 		{name: "a contract the deployer cannot read does not stop the deployment", status: http.StatusForbidden, deployed: true},
 		{name: "a remote the deployment names never stops the deployment of a caller built against it", declared: true},
@@ -509,7 +520,8 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 				if tc.deployed {
 					production = []protocol.App{{Name: "pokeapi", Remote: &protocol.Remote{URL: "https://pokeapi.example/mcp"}}}
 				}
-				doc["packages"].([]any)[0].(map[string]any)["identifier"] = publishTypeMetadata(t, h.registry, testRegistry, "checkout", meta, docs...)
+				image := publishTypeMetadata(t, h.registry, testRegistry, "checkout", meta, docs...)
+				doc["packages"].([]any)[0].(map[string]any)["identifier"] = image
 				doc["_meta"] = map[string]any{mcpregistry.PublisherMetadata: map[string]any{"sh.holon": map[string]any{"requires": map[string]any{"pokeapi": map[string]any{"url": "https://pokeapi.example/mcp"}}}}}
 				h.registry.onRequest = func(w http.ResponseWriter, r *http.Request) bool {
 					catalog := r.Host == "catalog.example"
@@ -519,6 +531,11 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 					return catalog
 				}
 				args := []string{"deploy", "checkout=https://catalog.example/v0.1/servers/" + url.PathEscape(doc["name"].(string)) + "/versions/" + doc["version"].(string)}
+				if tc.image {
+					file := filepath.Join(t.TempDir(), "holon.yaml")
+					ok(t, os.WriteFile(file, []byte("apps:\n- name: checkout\n  image: "+image+"\n"), 0o600))
+					args = []string{"deploy", "--file", file}
+				}
 				if tc.declared {
 					args = append(args, "pokeapi=https://pokeapi.example/mcp")
 				}

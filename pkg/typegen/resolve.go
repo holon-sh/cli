@@ -398,7 +398,7 @@ func extractSource(ctx context.Context, toolingDir func() (string, error), s *pr
 	if err == nil {
 		err = s.extract(served)
 	}
-	if err == nil && drift && committed != nil && len(Changes(committed.Metadata, s.metadata))+len(Changes(s.metadata, committed.Metadata)) != 0 {
+	if err == nil && drift && committed != nil && (committed.Identity != s.metadata.Identity || len(Changes(committed.Metadata, s.metadata))+len(Changes(s.metadata, committed.Metadata)) != 0) {
 		contract := filepath.Join(s.origin, ContractFile)
 		err = fmt.Errorf("%s is stale: the server answers a different contract; regenerate it with holon types generate --contract %s -o %s", contract, s.origin, contract)
 	}
