@@ -11,8 +11,8 @@ const destination = join(root, "..", "..", "pkg", "tooling");
 const nodeBanner = 'import { createRequire as _createRequire } from "node:module"; const require = _createRequire(import.meta.url); const __filename = import.meta.filename, __dirname = import.meta.dirname;';
 const { metafile, outputFiles } = await build({ entryPoints: [join(root, "runner.mjs")], bundle: true, write: false, metafile: true, format: "esm", legalComments: "inline", absWorkingDir: root, platform: "node", target: "node22", banner: { js: nodeBanner }, outfile: "runner.mjs" });
 
-// Zod and the MCP SDK ship as published ES modules for applications that have not installed them.
-const vendored = ["zod", "@modelcontextprotocol/server", "@modelcontextprotocol/core"].map(name => join(root, "node_modules", name));
+// Zod and the MCP SDK, with what it depends on, ship as published ES modules for applications that have not installed them.
+const vendored = ["zod", "@modelcontextprotocol/server", "@modelcontextprotocol/core", "@opentelemetry/api"].map(name => join(root, "node_modules", name));
 const packages = new Set(vendored);
 for (const path of Object.keys(metafile.inputs)) {
   if (!path.includes("node_modules/")) continue;

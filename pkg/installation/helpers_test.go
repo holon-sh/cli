@@ -30,7 +30,6 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/opencontainers/go-digest"
-	"github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2/content"
 
@@ -502,7 +501,7 @@ func (r *imageRegistry) add(repo, kind, mediaType string, value any) ocispec.Des
 
 func (r *imageRegistry) addManifest(repo, artifactType string, cfg ocispec.Descriptor, layers []ocispec.Descriptor, ann map[string]string) ocispec.Descriptor {
 	return r.add(repo, "manifests", ocispec.MediaTypeImageManifest, ocispec.Manifest{
-		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageManifest,
+		SchemaVersion: 2, MediaType: ocispec.MediaTypeImageManifest,
 		ArtifactType: artifactType, Config: cfg, Layers: layers, Annotations: ann,
 	})
 }

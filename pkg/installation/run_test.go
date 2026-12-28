@@ -351,7 +351,7 @@ func TestStreamLogsResumesAfterOutages(t *testing.T) {
 				cancel()
 			}
 		}}
-		input := protocol.SessionLogsRequest{AppRequest: protocol.AppRequest{SessionRequest: protocol.SessionRequest{Session: "alpha"}}, Since: "5m"}
+		input := protocol.SessionLogsRequest{Session: "alpha", Since: "5m"}
 		started := time.Now().Add(-5 * time.Minute)
 		if err := client.StreamLogs(ctx, input, output); !errors.Is(err, context.Canceled) {
 			t.Fatalf("stream error = %v", err)
@@ -613,6 +613,10 @@ func TestDeployBindingsAndProvider(t *testing.T) {
 				if err != nil || rec.Runtime.Binding != check.provider || !slices.Equal(rec.Runtime.Bindings, check.bindings) {
 					t.Fatalf("%s record = %+v, %v", check.app, rec.Runtime, err)
 				}
+			}
+			ok(t, executeCommand(t.Context(), []string{"deploy", "--file", file, "consumer"}, nil, nil, h.run))
+			if apps := *deployed; len(apps) != 1 || apps[0].Name != "consumer" {
+				t.Fatalf("with db in production, a deploy of consumer sent %+v", apps)
 			}
 		})
 	})

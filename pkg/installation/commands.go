@@ -113,8 +113,8 @@ func newCommands(config commandConfig) []*cobra.Command {
 			})),
 		withProject(withProgress(&cobra.Command{
 			Use: "deploy [APP[=SOURCE]...]", Short: "Deploy apps to production",
-			Long:    "Deploy every app, or the named apps and their required dependencies, to production. Production apps this deploy does not name keep running; holon app remove removes one.\n\n" + appsHelp,
-			Example: "  # Deploy every app in holon.yaml\n  holon deploy\n\n  # Deploy an app and the apps it requires\n  holon deploy chat\n\n  # Deploy an app from a directory, then let anyone call it\n  holon deploy notes=../notes\n  holon access set notes public --env prod",
+			Long:    "Deploy every app, or the named apps, to production, with any app they require that is not there yet. Production apps this deploy does not name keep running; holon app remove removes one.\n\n" + appsHelp,
+			Example: "  # Deploy every app in holon.yaml\n  holon deploy\n\n  # Deploy one app\n  holon deploy chat\n\n  # Deploy an app from a directory, then let anyone call it\n  holon deploy notes=../notes\n  holon access set notes public --env prod",
 			RunE: func(cmd *cobra.Command, _ []string) error {
 				return runDeploy(cmd.Context(), cmd.OutOrStdout(), config)
 			},
@@ -208,7 +208,7 @@ func newLogsCommand(config *commandConfig) *cobra.Command {
 		Example: "  # The development session's logs\n  holon logs chat\n\n  # Production, from the last hour on, then as they arrive\n  holon logs chat --env prod --since 1h -f\n\n  # Every app in one development session\n  holon logs --session my-session",
 	}, func(cmd *cobra.Command, _ []string, scope configurationScope) error {
 		return withClient(cmd, config, func(manager *Client) error {
-			input := protocol.SessionLogsRequest{AppRequest: protocol.AppRequest{SessionRequest: protocol.SessionRequest{Session: string(scope)}, App: cmd.Flags().Arg(0)}, Since: since}
+			input := protocol.SessionLogsRequest{Session: string(scope), App: cmd.Flags().Arg(0), Since: since}
 			if scope == "" {
 				sessions, err := scopeSessions(cmd.Context(), manager, "")
 				if err != nil {
@@ -607,8 +607,7 @@ func runEgress(cmd *cobra.Command, config *commandConfig, app string, policy *pr
 		err := client.Call(cmd.Context(), protocol.AdminHost, protocol.ToolGetEgress, protocol.EgressRequest{App: app}, &result)
 		if err == nil && policy != nil {
 			input := protocol.SetEgressRequest{
-				EgressRequest: protocol.EgressRequest{App: app}, Policy: *policy,
-				WritePrecondition: protocol.WritePrecondition{ExpectedRevision: result.Revision, CreateOnly: result.Revision == ""},
+				App: app, Policy: *policy, ExpectedRevision: result.Revision, CreateOnly: result.Revision == "",
 			}
 			result = protocol.EgressResponse{}
 			err = client.Call(cmd.Context(), protocol.AdminHost, protocol.ToolSetEgress, input, &result)

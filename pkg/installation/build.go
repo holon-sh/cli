@@ -55,7 +55,7 @@ var (
 		check   []string
 	}{
 		"typescript": {"node", []string{"node"}},
-		"python":     {".venv/bin/python", []string{"uv", "run", "--no-sync", "--with", "mypy==2.4.1", "python"}},
+		"python":     {".venv/bin/python", []string{"uv", "run", "--no-sync", "--with", "mypy==2.5.0", "python"}},
 		"go":         {"go", []string{"go"}},
 	}
 )
@@ -147,7 +147,7 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 		if slices.ContainsFunc(slices.Concat(p.Apps, p.sources), func(app manifestApp) bool { return app.Name == source.Alias }) {
 			return nil, fmt.Errorf("app %s is declared twice", source.Alias)
 		}
-		app := manifestApp{App: manifest.App{Name: source.Alias}}
+		app := manifestApp{Name: source.Alias}
 		switch server := source.Server.(type) {
 		case typegen.Path:
 			app.Path = server.Dir
@@ -199,24 +199,22 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 	done, roots := make(map[string]bool, len(apps)), len(apps)
 	for i := 0; i < len(apps); i++ {
 		name := apps[i]
-		if done[name] {
+		held := slices.IndexFunc(deployed, func(a protocol.App) bool { return !a.Inherited && a.Name == name })
+		if done[name] || i >= roots && held >= 0 && options.host == protocol.AdminHost {
 			continue
 		}
 		app, err := manifest.app(name)
 		if err != nil {
 			if i >= roots || slices.Contains(apps[roots:], name) {
-				done[name] = true
 				continue
 			}
 			return manifestSpec{}, err
 		}
 		var stored protocol.App
-		if idx := slices.IndexFunc(deployed, func(a protocol.App) bool { return !a.Inherited && a.Name == name }); idx >= 0 {
-			stored = deployed[idx]
+		if held >= 0 {
+			stored = deployed[held]
 		}
-		app.resolved = resolvedApp{App: protocol.App{
-			Name: app.Name, Mount: app.Mount, Image: app.Image, Access: stored.Access, Registries: stored.Registries,
-		}}
+		app.resolved = resolvedApp{Name: app.Name, Mount: app.Mount, Image: app.Image, Access: stored.Access, Registries: stored.Registries}
 		if app.remote != "" {
 			app.resolved.Remote = &protocol.Remote{URL: app.remote}
 		}

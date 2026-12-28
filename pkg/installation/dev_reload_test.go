@@ -556,18 +556,6 @@ func TestDevLeavesTheAppAloneWhenOnlyItsPageChanges(t *testing.T) {
 			}
 		})
 	})
-	t.Run("but generates the types that an earlier save left out of date", func(t *testing.T) {
-		withReload(t, true, withBeta, func(t *testing.T, f *reloadFixture) {
-			f.save(map[string]string{"alpha/tools.py": "second"}, "beta failed", "beta/uv.lock")
-			if strings.Contains(client(f), "lookup_second") {
-				t.Fatal("types were generated while an app failed")
-			}
-			f.save(map[string]string{"alpha/ui/index.html": "second"}, "alpha ready")
-			if !strings.Contains(client(f), "lookup_second") {
-				t.Fatalf("the page's client is %s", client(f))
-			}
-		})
-	})
 }
 
 // onDisk describes what dir holds in the way that an overlayEntry does.
@@ -1130,6 +1118,21 @@ func TestDevContractErrorDoesNotBlockIndependentApp(t *testing.T) {
 		if strings.Contains(f.stdout.String(), "\nReady\n") {
 			t.Fatalf("session printed Ready while catalog failed to start: stdout=%q", f.stdout.String())
 		}
+	})
+}
+
+func TestDevRebuildsACallerSavedWithTheAppItCalls(t *testing.T) {
+	withReload(t, true, []map[string]string{pythonApp("beta", "beta", ""), {
+		manifestFileName: alphaManifest + betaApp, "alpha/server.json": serverJSON("alpha", `"requires":{"beta":{}}`),
+		"alpha/pyproject.toml": alphaProject + "dependencies = [\"holon-sh\"]\n",
+	}}, func(t *testing.T, f *reloadFixture) {
+		f.update(func() { f.reload = failInstall })
+		f.save(map[string]string{"alpha/tools.py": "second", "beta/tools.py": "second"}, "alpha ready")
+		f.lock(func() {
+			if alpha := f.running["alpha"].files; !hasClient(alpha, "holon/apps/beta", "lookup_second") {
+				t.Fatalf("alpha runs without beta's new types: %q", alpha)
+			}
+		})
 	})
 }
 

@@ -35,7 +35,7 @@ func typeScriptApp(t *testing.T) string {
 	modules, installed := must(filepath.Abs("../../tooling/typescript/node_modules"))(t), filepath.Join(app, "node_modules")
 	ok(t, os.Mkdir(installed, 0o755))
 	for _, entry := range must(os.ReadDir(modules))(t) {
-		if name := entry.Name(); name != "typescript-5" {
+		if name := entry.Name(); name != "typescript-6" {
 			ok(t, os.Symlink(filepath.Join(modules, name), filepath.Join(installed, name)))
 		}
 	}
@@ -511,7 +511,7 @@ export const paid = createApps({ orders: { endpoint: "" } }).orders.attach({ rec
 func generateReports(t *testing.T, app string, target string) {
 	t.Helper()
 	contract := contractOf(t, functionsPage, functionsEvents)
-	c := &preparedConsumer{Consumer: Consumer{Name: "shop"}, server: &preparedSource{}}
+	c := &preparedConsumer{Name: "shop", server: &preparedSource{}}
 	doc := must(NewDocument(&Metadata{Identity: Identity{"example.com/reports", "1.0.0"}, Schema: contract}))(t)
 	metadata := &Metadata{Identity: Identity{"example.com/shop", "1.0.0"}, Requires: map[string]string{"reports": doc.Digest}, Schema: contract}
 	ok(t, writeSlot(app, target, must(c.clients(target, metadata, map[string]*Document{doc.Digest: doc}))(t)))
@@ -601,7 +601,7 @@ func TestGoFunctions(t *testing.T) {
 		Name: "sizes", Input: json.RawMessage(`{"type":"object"}`), Returns: "value",
 		Output: json.RawMessage(`{"type":"object","properties":{"result":{"type":"object","properties":{"files.total":{"type":"integer"},"json.total":{"type":"integer"}}}},"required":["result"]}`),
 	}}}}))(t)
-	extra := &preparedConsumer{Consumer: Consumer{Name: "shop"}}
+	extra := &preparedConsumer{Name: "shop"}
 	extraMeta := &Metadata{Identity: Identity{"example.com/shop", "1.0.0"}, Requires: map[string]string{"eventsonly": eventOnly.Digest, "sizes": namedLikePackages.Digest}}
 	for name, content := range must(extra.clients(TargetGo, extraMeta, map[string]*Document{eventOnly.Digest: eventOnly, namedLikePackages.Digest: namedLikePackages}))(t) {
 		put(t, app, filepath.Join("holon", name), string(content))
