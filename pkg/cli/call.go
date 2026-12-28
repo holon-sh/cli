@@ -67,16 +67,16 @@ func newCall(signIn typegen.SignIn) *cobra.Command {
 		Long: "Call a tool on an MCP server and print its result: the structured content when the tool returns some, otherwise its text. A result the tool marks as an error exits 1.\n\n" +
 			"Each KEY=VALUE is one argument. VALUE is read as JSON (5, true, [1,2], {\"a\":1}), or else as a string, so q=hello sends \"hello\"; quote a string that reads as JSON, as in id='\"123\"'. --args supplies a JSON object of arguments, which KEY=VALUE pairs override.\n\n" + targetHelp,
 		Example: `  # Call a remote server's tool
-  holon call https://huggingface.co/mcp hub_repo_search query=llama limit=3
+  holon call https://huggingface.co/mcp hub_repo_details repo_ids='["openai/gpt-oss-120b"]'
 
   # A dependency the server.json here declares
-  holon call huggingface hub_repo_search query=llama limit=3
+  holon call huggingface hub_repo_details repo_ids='["openai/gpt-oss-120b"]'
 
   # Arguments as a JSON object
-  holon call huggingface hub_repo_search --args '{"query":"llama","limit":3}'
+  holon call huggingface hub_repo_details --args '{"repo_ids":["openai/gpt-oss-120b"]}'
 
   # The complete MCP result
-  holon call huggingface hub_repo_search query=llama limit=3 --json`,
+  holon call huggingface hub_repo_details repo_ids='["openai/gpt-oss-120b"]' --json`,
 		Args: cobra.MinimumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			session, err := connect(cmd, args[0], signIn)
