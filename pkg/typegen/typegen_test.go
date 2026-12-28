@@ -283,12 +283,12 @@ func TestChanges(t *testing.T) {
 // functionsPage lists what the SDKs list for functions and tasks declared with app.fn / app.task, and a plain read-only MCP tool.
 const functionsPage = `{"tools":[
 	{"name":"export_orders","inputSchema":{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]},"outputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]},
-		"annotations":{"readOnlyHint":false,"destructiveHint":false},"_meta":{"sh.holon/fn":{"output":"object","task":true}}},
+		"annotations":{"readOnlyHint":false,"destructiveHint":false}},
 	{"name":"look","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true,"sh.holon/fn":{"effect":"read","task":true}}},
 	{"name":"orders","inputSchema":{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]},"outputSchema":{"type":"object","description":"Current order ids.\nresult: not a field","properties":{"result":{"type":"array","items":{"type":"string"}}},"required":["result"]},
-		"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"output":"value"}}},
-	{"name":"pack","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},"annotations":{"readOnlyHint":false,"destructiveHint":false},"_meta":{"sh.holon/fn":{"output":"void"}}},
-	{"name":"summary","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"output":"text","task":true}}}
+		"annotations":{"readOnlyHint":true}},
+	{"name":"pack","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},"outputSchema":{"type":"object","properties":{"result":{"type":"null"}},"required":["result"]},"annotations":{"readOnlyHint":false,"destructiveHint":false}},
+	{"name":"summary","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true},"_meta":{"sh.holon/fn":{"output":"text"}}}
 ]}`
 
 // functionsEvents lists what the SDKs list on events/list for standalone events declared with app.event.
@@ -302,6 +302,7 @@ func contractOf(t *testing.T, tools, events string) *Contract {
 	t.Helper()
 	caps := &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}
 	caps.AddExtension(eventsExtension, nil)
+	caps.AddExtension(tasksExtension, nil)
 	return must(listCatalog(caps, func(method string) ([]json.RawMessage, error) {
 		return []json.RawMessage{json.RawMessage(map[string]string{"tools/list": tools, "events/list": events}[method])}, nil
 	}))(t)
@@ -316,9 +317,9 @@ func TestContractsKeepWhatFunctionsDeclare(t *testing.T) {
 	}
 	if want := map[string]string{
 		"export_orders": `{"destructiveHint":false,"readOnlyHint":false,"sh.holon/fn":{"task":true}}`,
-		"look":          `{"readOnlyHint":true}`,
-		"orders":        `{"readOnlyHint":true,"sh.holon/fn":{"effect":"read"}}`,
-		"pack":          `{"readOnlyHint":false,"destructiveHint":false}`,
+		"look":          `{"readOnlyHint":true,"sh.holon/fn":{"effect":"read","task":true}}`,
+		"orders":        `{"readOnlyHint":true,"sh.holon/fn":{"effect":"read","task":true}}`,
+		"pack":          `{"destructiveHint":false,"readOnlyHint":false,"sh.holon/fn":{"task":true}}`,
 		"summary":       `{"readOnlyHint":true,"sh.holon/fn":{"effect":"read","task":true}}`,
 	}; !maps.Equal(got, want) {
 		t.Errorf("annotations = %v, want %v", got, want)
@@ -347,9 +348,9 @@ func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
 		target, file string
 		want         []string
 	}{
-		{TargetTS, "index.mjs", []string{`"re-ports": { tools: tools0, events: events0, annotations: {"export_orders":{"destructiveHint":false,"readOnlyHint":false},`, `tasks: {"export_orders":true,"summary":true}, reads: {"orders":true} },`}},
-		{TargetUI, "index.mjs", []string{`"shop": { tools: tools1, events: events1,`, `reads: {"orders":true} },`}},
-		{TargetPy, "__init__.py", []string{`"export_orders": {"destructiveHint": False, "readOnlyHint": False, "sh.holon/fn": {"task": True}}`, `"orders": {"readOnlyHint": True, "sh.holon/fn": {"effect": "read", "output": "value"}}`, `"order_placed": {"name": "order_placed",`, "from . import re_ports as _re_ports\nfrom . import shop as _shop\n\n"}},
+		{TargetTS, "index.mjs", []string{`"re-ports": { tools: tools0, events: events0, annotations: {"export_orders":{"destructiveHint":false,"readOnlyHint":false},`, `returns: {"orders":"value","pack":"void","summary":"text"}, tasks: {"export_orders":true,"look":true,"orders":true,"pack":true,"summary":true}, reads: {"look":true,"orders":true,"summary":true} },`}},
+		{TargetUI, "index.mjs", []string{`"shop": { tools: tools1, events: events1,`, `reads: {"look":true,"orders":true,"summary":true} },`}},
+		{TargetPy, "__init__.py", []string{`"export_orders": {"destructiveHint": False, "readOnlyHint": False, "sh.holon/fn": {"task": True}}`, `"orders": {"readOnlyHint": True, "sh.holon/fn": {"effect": "read", "output": "value", "task": True}}`, `"order_placed": {"name": "order_placed",`, "from . import re_ports as _re_ports\nfrom . import shop as _shop\n\n"}},
 	} {
 		c := &preparedConsumer{Consumer: Consumer{Name: "shop", Alias: "shop"}, server: &preparedSource{}}
 		got := string(must(c.clients(tc.target, metadata, map[string]*Document{doc.Digest: doc}))(t)[tc.file])

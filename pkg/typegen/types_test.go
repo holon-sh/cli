@@ -119,8 +119,8 @@ func ordersServer(t *testing.T) string {
 	}{
 		"count":  {"text", nil, mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "2 orders"}}}},
 		"export": {"file", nil, mcp.CallToolResult{Content: []mcp.Content{&mcp.EmbeddedResource{Resource: &mcp.ResourceContents{URI: "orders.csv", MIMEType: "text/csv", Blob: []byte("ok")}}}}},
-		"sync":   {"void", nil, mcp.CallToolResult{Content: []mcp.Content{}}},
-		"ids":    {"value", json.RawMessage(`{"type":"object","properties":{"result":{"type":"array","items":{"type":"string"}}},"required":["result"]}`), mcp.CallToolResult{StructuredContent: map[string][]string{"result": {"1"}}}},
+		"sync":   {"", json.RawMessage(`{"type":"object","properties":{"result":{"type":"null"}},"required":["result"]}`), mcp.CallToolResult{StructuredContent: map[string]any{"result": nil}}},
+		"ids":    {"", json.RawMessage(`{"type":"object","properties":{"result":{"type":"array","items":{"type":"string"}}},"required":["result"]}`), mcp.CallToolResult{StructuredContent: map[string][]string{"result": {"1"}}}},
 	} {
 		server.AddTool(&mcp.Tool{Name: name, InputSchema: json.RawMessage(`{"type":"object"}`), OutputSchema: returned.schema, Meta: mcp.Meta{"sh.holon/fn": map[string]string{"output": returned.output}}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			return &returned.result, nil
@@ -326,7 +326,7 @@ await close();
 		`apps.orders["order.paid"].subscribe({ order: "1" }, { since: "1" });`, `(await apps["pet-shop"].getPet({ id: "1" })).nmae;`, `apps["pet-shop"].watchAdoptions.subscribe({}, { since: "1" });`,
 		`apps["pet-shop"].resources["orders://summary"];`, `apps.shop.get_order({ id: "1" });`,
 		`apps.shop.get_order.prepare({ order: "1" });`, `createApps({ shop: { endpoint: "" } });`,
-		`apps.asApp().asApp();`, `createApps({ orders: { endpoint: "" } }).asApp();`,
+		`apps.orders.get_order.start({ id: "1" });`, `apps.asApp().asApp();`, `createApps({ orders: { endpoint: "" } }).asApp();`,
 		`export const input: Inputs["orders"]["get_order"] = { order: "1" };`, `export const read: Resources["orders"]["orders://summary"] = { total: 1 };`,
 		`app.get_order({ order: "1" });`, `bind({ billing: { endpoint: "" } });`,
 	)
@@ -446,7 +446,7 @@ asyncio.run(main())
 		`    apps.orders.open_audit.subscribe(since="2026-12-01")`,
 		`    (await apps.pet_shop.getPet(id="1"))["nmae"]`, `    pets: Apps.pet_shop = apps.orders`,
 		`    apps.shop.tools`, `    await apps.shop.get_order(id="1")`, `    apps.shop.get_order.prepare(order="1")`,
-		`    await apps.class_.tasks()`, `    apps.as_app().as_app()`, `    create_apps({}).as_app()`,
+		`    await apps.class_.tasks()`, `    await apps.orders.get_order.start(id="1")`, `    apps.as_app().as_app()`, `    create_apps({}).as_app()`,
 		`    order: Inputs.orders.get_order = {"order": "1"}`, `    await apps.orders.attach(receipt={"id": "1", "mimeType": "text/plain", "size": 4})`,
 	)
 	ok(t, must(Prepare(t.Context(), []Consumer{{Name: "till", Alias: "shop", Dir: app, Targets: []string{TargetPy}, ServerUnread: true}}, Options{}))(t).WriteClients("till", app))
@@ -542,6 +542,8 @@ const { url }: { url: string } = await run.result({ signal });
 const state = await apps.asApp().reports.export_orders.task(run.id).status();
 console.log(url, state.status === "completed" ? state.value.url : state.status === "working" ? state.message?.trim() : state.status);
 const summary: string = await (await apps.reports.summary.start()).result();
+const packed: void = await (await apps.reports.pack.start({ id: "1" })).result();
+for await (const seen of apps.reports.summary.watch({ signal })) console.log(seen.trim(), packed);
 for await (const ids of apps.reports.orders.watch({ store: "sf" }, { signal })) console.log(ids.map(id => id.trim()), summary);
 const since = await apps.reports.order_placed.now({ store: "sf" });
 for await (const { data, cursor } of apps.reports.order_placed.subscribe({ store: "sf" }, { since, signal })) console.log(data.sku.trim(), cursor);
@@ -554,8 +556,8 @@ if (!view) console.log((await (await app.export_orders.start({ store: "sf" })).r
 `)
 	accepts(t, app)
 	rejectsEachLine(t, app, "wrong.ts", "import { apps } from \"#holon-sh\";\n",
-		`apps.reports.pack.start({ id: "1" });`, `apps.reports.orders.task("1");`, `apps.reports.export_orders.start({ shop: "sf" });`,
-		`apps.reports.pack.watch({ id: "1" });`, `apps.reports.export_orders.watch({ store: "sf" });`, `apps.reports.look.watch();`, `apps.reports.summary.watch();`,
+		`apps.reports.export_orders.start({ shop: "sf" });`,
+		`apps.reports.pack.watch({ id: "1" });`, `apps.reports.export_orders.watch({ store: "sf" });`,
 		`(await apps.reports.export_orders.task("1").status()).value.url;`, `(await (await apps.reports.export_orders.start({ store: "sf" })).result()).total;`,
 		`apps.reports.orders.now({ store: "sf" });`, `apps.reports.order_placed.subscribe({ store: "sf" }, {});`,
 		`apps.shop.export_orders.start({ store: "sf" });`,
@@ -578,6 +580,10 @@ async def main() -> None:
             print(message)
     print((await run.result())["url"].strip(), await (await apps.reports.summary.start()).result())
     await run.cancel()
+    packed: Task[None] = await apps.reports.pack.start(id="1")
+    await packed.cancel()
+    async for seen in apps.reports.summary.watch():
+        print(seen.strip())
     async for orders in apps.reports.orders.watch(store="sf"):
         print([order.strip() for order in orders])
     since: str = await apps.reports.order_placed.now(store="sf")
@@ -594,8 +600,8 @@ async def main() -> None:
 	accepts(t, app)
 	rejectsEachLine(t, app, "wrong.py", "from holon.apps import apps\nasync def wrong() -> None:\n",
 		`    apps.reports.export_orders(store="sf")`, `    apps.reports.orders(store="sf")`,
-		`    await apps.reports.pack.start(id="1")`, `    apps.reports.orders.task("1")`, `    await apps.reports.export_orders.start(shop="sf")`,
-		`    apps.reports.pack.watch(id="1")`, `    apps.reports.export_orders.watch(store="sf")`, `    apps.reports.look.watch()`, `    apps.reports.summary.watch()`,
+		`    await apps.reports.export_orders.start(shop="sf")`,
+		`    apps.reports.pack.watch(id="1")`, `    apps.reports.export_orders.watch(store="sf")`,
 		`    (await (await apps.reports.export_orders.start(store="sf")).result())["total"]`,
 		`    await apps.reports.orders.now(store="sf")`, `    apps.reports.order_placed.subscribe(store="sf")`,
 		`    await apps.shop.export_orders.start(store="sf")`,
@@ -631,6 +637,10 @@ func run(ctx context.Context) error {
 	export, err := started.Result(ctx)
 	state, err := rep.ExportOrdersTask(started.ID()).Status(ctx)
 	fmt.Println(export.Url, state.Status == holon.TaskWorking, err, started.Cancel(ctx))
+	packed, err := rep.StartPack(ctx, reports.PackInput{Id: "1"})
+	if err != nil { return err }
+	_, err = packed.Result(ctx)
+	fmt.Println(err)
 	for orders, err := range rep.WatchOrders(ctx, reports.OrdersInput{Store: "sf"}) {
 		var ids []string = orders
 		fmt.Println(ids, err)
@@ -685,7 +695,7 @@ func main() { log.Fatal(run(context.Background())) }
 			Result        *mcp.CallToolResult `json:"result,omitempty"`
 		}
 		var seen []string
-		server.AddTool(&mcp.Tool{Name: "export", InputSchema: tagsInput, OutputSchema: countOutput, Meta: mcp.Meta{"sh.holon/fn": map[string]any{"output": "object", "task": true}}}, func(_ context.Context, r *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		server.AddTool(&mcp.Tool{Name: "export", InputSchema: tagsInput, OutputSchema: countOutput}, func(_ context.Context, r *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			seen = append(seen, "task:"+string(r.Params.Arguments))
 			return &mcp.CallToolResult{}, nil
 		})

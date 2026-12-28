@@ -22,7 +22,7 @@ const (
 )
 
 // A function is what an app declares of a function that callers other than a plain call rely on: Task if it starts a task,
-// and Effect "read" for a read, which can be watched if it is no task, and empty otherwise.
+// and Effect "read" for a read, which can be watched, and empty otherwise.
 //
 // A contract carries it in the tool's annotations, since released CLIs refuse a tool with a member they do not know.
 type function struct {
@@ -72,7 +72,7 @@ func (c *Contract) functions(has func(function) bool) map[string]bool {
 }
 
 func isTask(f function) bool { return f.Task }
-func isRead(f function) bool { return f.Effect == effectRead && !f.Task }
+func isRead(f function) bool { return f.Effect == effectRead }
 
 var (
 	pythonMethods    = regexp.MustCompile(`(?m)^_METHODS: .* = (\{.*\})$`)

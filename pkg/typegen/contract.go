@@ -28,6 +28,7 @@ import (
 const (
 	MaxContractBytes = 16 << 20
 	eventsExtension  = "io.modelcontextprotocol/events"
+	tasksExtension   = "io.modelcontextprotocol/tasks"
 	toolKind         = iota
 	resourceKind
 	eventKind
@@ -185,6 +186,7 @@ type listEventsResult struct {
 func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string) ([]json.RawMessage, error)) (*Contract, error) {
 	capabilities = cmp.Or(capabilities, &mcp.ServerCapabilities{})
 	_, events := capabilities.Extensions[eventsExtension]
+	_, tasks := capabilities.Extensions[tasksExtension]
 	declared := map[string]bool{"tools/list": capabilities.Tools != nil, "resources/list": capabilities.Resources != nil, "events/list": events}
 	contract := &Contract{Tools: []Tool{}}
 	for _, method := range runtimecontract.CatalogMethods {
@@ -200,11 +202,7 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 				Tools []struct {
 					Tool
 					Meta struct {
-						Function *struct {
-							Effect string
-							Task   bool
-							Output string
-						} `json:"sh.holon/fn"`
+						Function struct{ Output string } `json:"sh.holon/fn"`
 					} `json:"_meta"`
 				}
 				Resources []struct {
@@ -217,15 +215,13 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 				return nil, fmt.Errorf("%s: %w", method, err)
 			}
 			for _, t := range page.Tools {
-				var f function
-				t.Returns = ""
-				if declared := t.Meta.Function; declared != nil {
-					if f.Task = declared.Task; declared.Output != "object" {
-						t.Returns = declared.Output
-					}
-					if t.readOnly() || declared.Effect == effectRead {
-						f.Effect = effectRead
-					}
+				f := function{Task: tasks}
+				if t.readOnly() {
+					f.Effect = effectRead
+				}
+				t.Returns = returns(t.Output)
+				if label := t.Meta.Function.Output; len(t.Output) == 0 && label != "object" {
+					t.Returns = label
 				}
 				t.Annotations = annotated(t.Annotations, f)
 				contract.Tools = append(contract.Tools, t.Tool)
@@ -240,6 +236,21 @@ func listCatalog(capabilities *mcp.ServerCapabilities, pages func(method string)
 	slices.SortFunc(contract.Resources, func(a, b Resource) int { return cmp.Compare(a.URI, b.URI) })
 	slices.SortFunc(contract.Events, func(a, b Event) int { return cmp.Compare(a.Name, b.Name) })
 	return contract, nil
+}
+
+func returns(output json.RawMessage) string {
+	var schema struct{ Properties map[string]struct{ Type any } }
+	if json.Unmarshal(output, &schema) != nil || len(schema.Properties) != 1 {
+		return ""
+	}
+	switch result, wrapped := schema.Properties["result"]; {
+	case !wrapped:
+		return ""
+	case result.Type == "null":
+		return "void"
+	default:
+		return "value"
+	}
 }
 
 func (s *Served) Document(name string) (*Document, error) {
