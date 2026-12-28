@@ -259,7 +259,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 			forceConflict, rolloutFailure, failedOperation = false, sc.name, sc.operation
 			mu.Unlock()
 			output.Reset()
-			if err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, h.run); err == nil || sc.msg != "" && !strings.Contains(err.Error(), sc.msg) {
+			if err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, h.run); err == nil || !strings.Contains(err.Error(), sc.msg) {
 				t.Fatalf("%s: rollout result: %v", sc.name, err)
 			}
 			if output.Len() != 0 {
