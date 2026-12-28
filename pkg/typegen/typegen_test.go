@@ -1018,7 +1018,7 @@ func liveServerBehind(t *testing.T, check func(string) bool) http.Handler {
 		case auth == "":
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 		default:
-			http.Error(w, `{"jsonrpc":"2.0","id":1,"error":{"code":1003,"message":"orders's access rule does not name this caller"}}`, http.StatusForbidden)
+			http.Error(w, `{"jsonrpc":"2.0","id":null,"error":{"code":403,"message":"orders's access rule does not name this caller"}}`, http.StatusForbidden)
 		}
 	})
 }
