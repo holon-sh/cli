@@ -55,7 +55,7 @@ var (
 		check   []string
 	}{
 		"typescript": {"node", []string{"node"}},
-		"python":     {".venv/bin/python", []string{"uv", "run", "--no-sync", "--with", "mypy==2.4.1", "python"}},
+		"python":     {".venv/bin/python", []string{"uv", "run", "--no-sync", "--with", "mypy==2.5.0", "python"}},
 		"go":         {"go", []string{"go"}},
 	}
 )
@@ -147,7 +147,7 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 		if slices.ContainsFunc(slices.Concat(p.Apps, p.sources), func(app manifestApp) bool { return app.Name == source.Alias }) {
 			return nil, fmt.Errorf("app %s is declared twice", source.Alias)
 		}
-		app := manifestApp{App: manifest.App{Name: source.Alias}}
+		app := manifestApp{Name: source.Alias}
 		switch server := source.Server.(type) {
 		case typegen.Path:
 			app.Path = server.Dir
@@ -199,24 +199,22 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 	done, roots := make(map[string]bool, len(apps)), len(apps)
 	for i := 0; i < len(apps); i++ {
 		name := apps[i]
-		if done[name] {
+		held := slices.IndexFunc(deployed, func(a protocol.App) bool { return !a.Inherited && a.Name == name })
+		if done[name] || i >= roots && held >= 0 && options.host == protocol.AdminHost {
 			continue
 		}
 		app, err := manifest.app(name)
 		if err != nil {
 			if i >= roots || slices.Contains(apps[roots:], name) {
-				done[name] = true
 				continue
 			}
 			return manifestSpec{}, err
 		}
 		var stored protocol.App
-		if idx := slices.IndexFunc(deployed, func(a protocol.App) bool { return !a.Inherited && a.Name == name }); idx >= 0 {
-			stored = deployed[idx]
+		if held >= 0 {
+			stored = deployed[held]
 		}
-		app.resolved = resolvedApp{App: protocol.App{
-			Name: app.Name, Mount: app.Mount, Image: app.Image, Access: stored.Access, Registries: stored.Registries,
-		}}
+		app.resolved = resolvedApp{Name: app.Name, Mount: app.Mount, Image: app.Image, Access: stored.Access, Registries: stored.Registries}
 		if app.remote != "" {
 			app.resolved.Remote = &protocol.Remote{URL: app.remote}
 		}
@@ -330,9 +328,15 @@ func externalApps(apps []manifestApp, deployed []protocol.App, production bool) 
 	return external
 }
 
+func (app manifestApp) requires() []string {
+	names := slices.AppendSeq(slices.Clone(app.resolved.Requires), maps.Keys(app.resolved.expects))
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
 func installedApps(apps []manifestApp) (names []string) {
 	for _, app := range apps {
-		for _, name := range app.resolved.Requires {
+		for _, name := range app.requires() {
 			if !slices.Contains(names, name) && !slices.ContainsFunc(apps, func(a manifestApp) bool { return a.Name == name }) {
 				names = append(names, name)
 			}
@@ -496,33 +500,28 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 	defer func() { _ = os.RemoveAll(parent) }()
 
 	if options.host == protocol.DevHost {
-		var consumers []typegen.Consumer
 		for i := range apps {
 			app := &apps[i]
 			if app.Path == "" {
 				continue
 			}
-			c, err := pathAppConsumer(*app)
-			if err != nil {
-				return protocol.AppsRequest{}, err
+			app.resolved.Port, app.resolved.Source = 0, true
+			if slices.ContainsFunc(deployed, func(d protocol.App) bool { return d.Name == app.Name && d.Source }) {
+				continue
 			}
-			if c != nil {
-				consumers = append(consumers, *c)
+			if _, err := pathAppConsumer(*app); err != nil {
+				return protocol.AppsRequest{}, err
 			}
 			if _, _, err := snapshotApp(*app, parent); err != nil {
 				return protocol.AppsRequest{}, err
 			}
-			app.resolved.Port, app.resolved.Source = 0, true
-		}
-		if err := typegen.MapClients(consumers, typegen.Options{HTTPClient: options.HTTPClient, Stderr: options.output.logs()}); err != nil {
-			return protocol.AppsRequest{}, err
 		}
 		return protocol.AppsRequest{RequestID: strings.ToLower(rand.Text()), Apps: declarations(apps)}, nil
 	}
 
 	bs := &buildSession{upload: upload, snapDir: parent, sources: map[string]*sourceBuild{}}
 	defer func() { err = errors.Join(err, bs.close(ctx)) }()
-	prepared, err := prepareContracts(ctx, apps, deployed, options, "", nil, bs)
+	prepared, err := prepareContracts(ctx, apps, deployed, options, bs)
 	if err != nil {
 		return protocol.AppsRequest{}, err
 	}
@@ -559,58 +558,35 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 	return protocol.AppsRequest{RequestID: strings.ToLower(rand.Text()), Apps: declarations(apps)}, nil
 }
 
-// prepareContracts reads contracts for a build when bs is set, and otherwise for a dev session whose apps answered with served.
-func prepareContracts(ctx context.Context, apps []manifestApp, deployed []protocol.App, options buildOptions, session string, served map[string]*typegen.Served, bs *buildSession) (*typegen.Prepared, error) {
+func prepareContracts(ctx context.Context, apps []manifestApp, deployed []protocol.App, options buildOptions, bs *buildSession) (*typegen.Prepared, error) {
 	defer options.output.measure("apps", "prepare contracts")()
 	byApp, typed := map[string]typegen.Server{}, map[string]bool{}
 	var consumers []typegen.Consumer
 	var pathApps []*manifestApp
-	typeOptions := typegen.Options{HTTPClient: options.HTTPClient, Stderr: options.output.logs()}
 	for i := range apps {
 		app := &apps[i]
 		if app.Path == "" {
 			continue
 		}
-		answer, ok := served[app.Name]
-		if ok {
-			findings, err := answer.Check(app.resolved.descriptor, app.resolved.Access.Tools)
-			if err != nil {
-				return nil, fmt.Errorf("%s: %w", app.Name, err)
-			}
-			options.output.findings(app.Name, findings)
-		}
 		consumer, err := pathAppConsumer(*app)
 		if err != nil {
 			return nil, err
 		}
-		pathApps, byApp[app.Name] = append(pathApps, app), typegen.Path{Dir: app.Path, Served: answer}
 		if consumer != nil {
-			if bs == nil && !ok {
-				consumer.Server, consumer.ServerUnread = typegen.Path{}, consumer.Server.Dir != ""
-			} else if consumer.Server.Dir == app.Path {
-				consumer.Server.Served = answer
-			}
 			for _, name := range app.resolved.Requires {
 				typed[name] = true
 			}
 			consumers = append(consumers, *consumer)
 		}
-	}
-	if bs == nil {
-		if err := typegen.MapClients(consumers, typeOptions); err != nil {
+		if options.manager.info.ImageRepositoryPrefix != "" {
+			return nil, fmt.Errorf("%s: holon deploy builds source apps in the installation's registry, which this installation turns off; ship it as an image: app", app.Name)
+		}
+		root, fp, err := snapshotApp(*app, bs.snapDir)
+		if err != nil {
 			return nil, err
 		}
-	} else {
-		for _, app := range pathApps {
-			if options.manager.info.ImageRepositoryPrefix != "" {
-				return nil, fmt.Errorf("%s: holon deploy builds source apps in the installation's registry, which this installation turns off; ship it as an image: app", app.Name)
-			}
-			root, fp, err := snapshotApp(*app, bs.snapDir)
-			if err != nil {
-				return nil, err
-			}
-			bs.sources[app.Name] = &sourceBuild{app: app, root: root, fingerprint: fp}
-		}
+		bs.sources[app.Name] = &sourceBuild{app: app, root: root, fingerprint: fp}
+		pathApps, byApp[app.Name] = append(pathApps, app), typegen.Path{Dir: app.Path}
 	}
 	var started []protocol.App
 	needed := maps.Clone(typed)
@@ -622,42 +598,32 @@ func prepareContracts(ctx context.Context, apps []manifestApp, deployed []protoc
 			needed[name] = true
 		}
 	}
-	running := session
-	if bs != nil {
-		if err := bs.start(ctx, pathApps, started); err != nil {
-			return nil, err
-		}
-		running, typeOptions.Run = bs.session.Name, bs.extract
+	if err := bs.start(ctx, pathApps, started); err != nil {
+		return nil, err
 	}
-	unread := map[string]error{}
+	var unread []error
 	readContract := func(sess, name string) error {
 		doc, err := options.manager.appDocument(ctx, sess, name)
 		if err != nil {
-			return err
+			return fmt.Errorf("%s: %w", name, err)
 		}
 		byApp[name] = doc
 		return nil
 	}
 	for _, app := range started {
-		if err := readContract(running, app.Name); err != nil {
-			unread[app.Name] = err
-		}
+		unread = append(unread, readContract(bs.session.Name, app.Name))
 	}
 	for _, name := range installedApps(apps) {
 		if !needed[name] && slices.ContainsFunc(deployed, func(a protocol.App) bool { return !a.Inherited && a.Name == name }) {
 			continue
 		}
-		if err := readContract(cmp.Or(session, protocol.ProductionName), name); HTTPStatus(err) == http.StatusNotFound {
+		err := readContract(protocol.ProductionName, name)
+		if HTTPStatus(err) == http.StatusNotFound {
 			return nil, fmt.Errorf("%s is neither an app in this project nor on the installation; declare it in holon.yaml or add it to the installation", name)
-		} else if err != nil {
-			unread[name] = err
 		}
+		unread = append(unread, err)
 	}
-	var reported []error
-	for _, name := range slices.Sorted(maps.Keys(unread)) {
-		reported = append(reported, fmt.Errorf("%s: %w", name, unread[name]))
-	}
-	options.output.problem("MCP contracts", errors.Join(reported...))
+	options.output.problem("MCP contracts", errors.Join(unread...))
 	for i := range consumers {
 		idx := slices.IndexFunc(apps, func(a manifestApp) bool { return a.Name == consumers[i].Name })
 		for _, name := range apps[idx].resolved.Requires {
@@ -666,7 +632,7 @@ func prepareContracts(ctx context.Context, apps []manifestApp, deployed []protoc
 			}
 		}
 	}
-	prepared, err := typegen.Prepare(ctx, consumers, typeOptions)
+	prepared, err := typegen.Prepare(ctx, consumers, typegen.Options{HTTPClient: options.HTTPClient, Stderr: options.output.logs(), Run: bs.extract})
 	if err != nil {
 		return nil, err
 	}
@@ -677,33 +643,30 @@ func prepareContracts(ctx context.Context, apps []manifestApp, deployed []protoc
 		}
 	}
 	for _, app := range apps {
-		if !app.resolved.Binding {
-			continue
+		if app.Path != "" {
+			metadata[app.Name] = cmp.Or(metadata[app.Name], &typegen.Metadata{})
 		}
-		if meta := metadata[app.Name]; meta != nil && meta.Schema != nil {
+		if meta := metadata[app.Name]; app.resolved.Binding && meta != nil && (app.Path != "" || meta.Schema != nil) {
 			if err := typegen.ValidateBinding(meta.Schema); err != nil {
 				return nil, fmt.Errorf("%s: %w", app.Name, err)
 			}
-		} else if bs != nil && app.Path != "" {
-			return nil, fmt.Errorf("%s: %w", app.Name, typegen.ValidateBinding(nil))
 		}
 	}
-	if bs == nil {
-		if err := prepared.Write(io.Discard); err != nil {
-			return nil, err
-		}
-	}
+	return prepared, checkExpectations(apps, metadata)
+}
+
+func checkExpectations(apps []manifestApp, published map[string]*typegen.Metadata) error {
 	for _, app := range apps {
 		for _, name := range slices.Sorted(maps.Keys(app.resolved.expects)) {
-			idx := slices.IndexFunc(apps, func(a manifestApp) bool { return a.Name == name })
-			if unread[name] == nil && (idx < 0 || apps[idx].Path != "") {
-				if changes := typegen.Changes(app.resolved.expects[name], metadata[name]); len(changes) != 0 {
-					return nil, fmt.Errorf("%s has changed the typed contract expected by %s (%s); rebuild and publish the caller", name, app.Name, strings.Join(changes, ", "))
-				}
+			if published[name] == nil {
+				continue
+			}
+			if changes := typegen.Changes(app.resolved.expects[name], published[name]); len(changes) != 0 {
+				return fmt.Errorf("%s has changed the typed contract expected by %s (%s); rebuild and publish the caller", name, app.Name, strings.Join(changes, ", "))
 			}
 		}
 	}
-	return prepared, nil
+	return nil
 }
 
 func shipApps(ctx context.Context, apps []manifestApp, upload *imageUpload) error {

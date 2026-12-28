@@ -145,8 +145,8 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	}
 	dev := &devLoop{
 		buildOptions: options, originFlag: config.Auth.Origin, apps: config.apps, watch: config.watch, manifest: resolved, started: time.Now(),
-		session: session, attached: devOpts.ttl == nil, bases: bases, sent: map[string]heldSource{}, hooked: map[string]string{},
-		prepared: map[string]*typegen.Prepared{}, served: map[string]bool{},
+		session: session, attached: devOpts.ttl == nil, bases: bases, sent: map[string]heldSource{},
+		dirty: map[string]bool{}, failed: map[string]bool{}, contracts: map[string]heldContract{},
 	}
 	if dev.unlock, err = lockSources(resolved); err != nil {
 		return err
@@ -189,7 +189,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 		ready, err := waitSessionReady(ctx, manager, dev.session, config.output)
 		if err == nil {
 			dev.session = ready
-			err = dev.generate(ctx)
+			err = dev.start(ctx)
 		}
 		if err != nil {
 			if request.Session != "" {
@@ -260,7 +260,7 @@ func (m *Client) Session(ctx context.Context, name string) (protocol.SessionResp
 
 func (m *Client) awaitSession(ctx context.Context, name, revision string) (sessionAnswer, error) {
 	var session sessionAnswer
-	request := protocol.GetSessionRequest{SessionRequest: protocol.SessionRequest{Session: name}, Revision: revision}
+	request := protocol.GetSessionRequest{Session: name, Revision: revision}
 	err := m.Call(ctx, ControlPlane(name), protocol.ToolGetSession, request, &session)
 	return session, err
 }
@@ -560,16 +560,16 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 ) (protocol.SessionResponse, error) {
 	current := baseline
 	desired.RequestID = cmp.Or(desired.RequestID, strings.ToLower(rand.Text()))
-	filter := func(apps []protocol.App) []protocol.App {
-		return slices.DeleteFunc(slices.Clone(apps), func(a protocol.App) bool {
-			return !slices.Contains(remove, a.Name) && !slices.ContainsFunc(desired.Apps, func(d protocol.App) bool { return d.Name == a.Name })
-		})
+	named, used := slices.Clone(remove), slices.Clone(remove)
+	for _, app := range desired.Apps {
+		named, used = append(named, app.Name), append(append(used, app.Name), app.Requires...)
+	}
+	only := func(names []string, apps []protocol.App) []protocol.App {
+		return slices.DeleteFunc(slices.Clone(apps), func(a protocol.App) bool { return a.Inherited || !slices.Contains(names, a.Name) })
 	}
 	for range 3 {
 		input := protocol.UpdateSessionRequest{
-			SessionRequest:    protocol.SessionRequest{Session: name},
-			WritePrecondition: protocol.WritePrecondition{ExpectedRevision: current.Revision, CreateOnly: current.Revision == ""},
-			Desired:           desired, Remove: remove,
+			Session: name, ExpectedRevision: current.Revision, CreateOnly: current.Revision == "", Desired: desired, Remove: remove,
 		}
 		var accepted protocol.SessionResponse
 		err := manager.Call(ctx, ControlPlane(name), protocol.ToolUpdateSession, input, &accepted)
@@ -588,8 +588,7 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		if current.UID != "" && latest.UID != current.UID {
 			return protocol.SessionResponse{}, errors.New("execution identity changed")
 		}
-		latestNamed := filter(latest.Apps)
-		if len(protocol.ChangedApps(latestNamed, desired.Apps)) == 0 {
+		if len(protocol.ChangedApps(only(named, latest.Apps), desired.Apps)) == 0 {
 			return retryOperation(ctx, manager, latest)
 		}
 		if !precondition {
@@ -598,7 +597,7 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		if baseline.Revision == "" {
 			return protocol.SessionResponse{}, errors.New("execution was created concurrently")
 		}
-		if concurrent := protocol.ChangedApps(filter(baseline.Apps), latestNamed); len(concurrent) != 0 {
+		if concurrent := protocol.ChangedApps(only(used, baseline.Apps), only(used, latest.Apps)); len(concurrent) != 0 {
 			return protocol.SessionResponse{}, errors.New("another deploy changed " + strings.Join(concurrent, ", ") + " while this one was in progress")
 		}
 		current = latest
@@ -635,7 +634,7 @@ func (m *Client) authorizeOperation(ctx context.Context, s protocol.SessionRespo
 		return fmt.Errorf("authorize lifecycle: %w", err)
 	}
 	err = m.Call(ctx, ControlPlane(s.Name), protocol.ToolAuthorizeLifecycle, protocol.AuthorizeLifecycleRequest{
-		SessionRequest: protocol.SessionRequest{Session: s.Name}, Operation: s.Operation.ID, AccessToken: token.AccessToken,
+		Session: s.Name, Operation: s.Operation.ID, AccessToken: token.AccessToken,
 	}, nil)
 	if err == nil {
 		m.hookSent[key] = time.Now().Add(min(time.Minute, time.Until(token.Expiry.Add(-accessSafety))))
@@ -649,7 +648,7 @@ func retryOperation(ctx context.Context, manager *Client, s protocol.SessionResp
 	}
 	var result protocol.SessionResponse
 	err := manager.Call(ctx, ControlPlane(s.Name), protocol.ToolRetryLifecycle, protocol.RetryLifecycleRequest{
-		SessionRequest: protocol.SessionRequest{Session: s.Name}, Operation: s.Operation.ID, ExpectedRevision: s.Revision,
+		Session: s.Name, Operation: s.Operation.ID, ExpectedRevision: s.Revision,
 	}, &result)
 	return result, err
 }
@@ -669,7 +668,7 @@ func (m *Client) DeleteSession(ctx context.Context, name, uid string, skip bool)
 		}
 		var result protocol.DeleteSessionResult
 		err = m.Call(ctx, ControlPlane(name), protocol.ToolDeleteSession, protocol.DeleteSessionRequest{
-			SessionRequest: protocol.SessionRequest{Session: name}, ExpectedRevision: current.Revision, SkipHooks: skip,
+			Session: name, ExpectedRevision: current.Revision, SkipHooks: skip,
 		}, &result)
 		if HTTPStatus(err) == http.StatusPreconditionFailed {
 			continue

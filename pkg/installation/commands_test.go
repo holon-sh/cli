@@ -519,6 +519,7 @@ func TestServerJSONSchema(t *testing.T) {
 	var schema jsonschema.Schema
 	ok(t, json.Unmarshal(generated, &schema))
 	resolved := must(schema.Resolve(nil))(t)
+	ok(t, resolved.Validate(map[string]any{"name": "io.github.acme/app", "version": "1.0.0"}))
 	for _, tc := range []struct {
 		holon string
 		valid bool

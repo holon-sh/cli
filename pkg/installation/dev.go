@@ -40,8 +40,6 @@ const (
 	basesSuffix = ".bases" // of the file beside a session's record
 )
 
-var errUnstarted = errors.New("an app did not start from its source")
-
 type devChange struct {
 	contexts map[string]bool
 	manifest bool
@@ -269,13 +267,17 @@ type devLoop struct {
 	session            protocol.SessionResponse
 	attached           bool // the run goes on once the apps are ready, and sends their saves
 	unapplied, rollout bool
-	stale              bool // a contract may have changed since types were last generated
 	bases              map[string]baseOverlay
 	sent               map[string]heldSource
-	hooked             map[string]string
-	prepared           map[string]*typegen.Prepared
-	served             map[string]bool
+	dirty, failed      map[string]bool
+	contracts          map[string]heldContract
 	unlock             func()
+}
+
+type heldContract struct {
+	served   *typegen.Served
+	document *typegen.Document
+	err      error
 }
 
 // heldSource is what an app's pod was last sent. It is empty for an app that an earlier run sent.
@@ -284,21 +286,14 @@ type heldSource struct {
 	mount string // where the pod was asked to serve it
 	// files digests the source without what only the page is made from, which pageFiles digests.
 	files, pageFiles string
-}
-
-// changesPage reports whether next differs from h only in what the page is made from, on which neither the app's
-// contract nor its hook depends.
-func (h heldSource) changesPage(next heldSource) bool {
-	changed := h.pageFiles != next.pageFiles
-	h.pageFiles = next.pageFiles
-	return changed && h == next
+	started          string
 }
 
 // baseOverlay is the last whole overlay that was sent for an app, which later saves can lie over, also those of later runs.
 type baseOverlay struct {
 	ocispec.Descriptor
 	Files map[string]string // the sourceEntry at each path
-	// Served is what the app listed when it last ran, which a new session's first reload prepares its clients from.
+	// Served is what the app last answered, which its first build in a new session has clients of.
 	Served *typegen.Served `json:",omitempty"`
 }
 
@@ -307,12 +302,8 @@ type sessionRead struct {
 	err     error
 }
 
-func (d *devLoop) filterApps(drop func(manifestApp) bool) []manifestApp {
-	return slices.DeleteFunc(slices.Clone(d.manifest.Apps), drop)
-}
-
 func (d *devLoop) markBuilding(apps []protocol.App) {
-	d.rollout, d.stale = true, true
+	d.rollout = true
 	for _, app := range apps {
 		d.output.status(app.Name, "building", ansi.ProgramStateWorking)
 	}
@@ -341,8 +332,7 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 	})
 	if d.output.verbose {
 		background.Go(func() {
-			input := protocol.SessionLogsRequest{Since: d.started.Format(time.RFC3339Nano)}
-			input.Session = session
+			input := protocol.SessionLogsRequest{Session: session, Since: d.started.Format(time.RFC3339Nano)}
 			if err := d.manager.StreamLogs(ctx, input, stdout); ctx.Err() == nil {
 				d.output.problem("log stream", fmt.Errorf("stopped: %w", err))
 			}
@@ -359,10 +349,9 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 				return err
 			}
 			if ready {
-				d.rollout = false
-				started := d.regenerate(ctx)
+				_ = d.start(ctx)
 				d.output.finishApps(true)
-				if started {
+				if len(d.failed) == 0 {
 					if err := d.output.endpoints(stdout, "Ready", d.manager, d.session.Name, d.manifest.Apps, false); err != nil {
 						return err
 					}
@@ -431,6 +420,7 @@ func (d *devLoop) poll(current protocol.SessionResponse, err error) error {
 	if err != nil {
 		return nil
 	}
+	d.rollout = d.rollout || terminalCondition(d.session.Condition(protocol.ConditionReady))
 	d.session = current
 	condition := current.Condition(protocol.ConditionReady)
 	if slices.Contains([]string{protocol.ReasonLeaseExpired, protocol.ReasonDeleting}, condition.Reason) {
@@ -448,7 +438,7 @@ func (d *devLoop) poll(current protocol.SessionResponse, err error) error {
 	}
 	d.output.problem("remote deployment",
 		fmt.Errorf("%s (generation %d): %s: %s", message, current.Generation, condition.Reason, condition.Message))
-	d.rollout = false
+	d.settle()
 	d.output.finishApps(false)
 	return nil
 }
@@ -456,7 +446,7 @@ func (d *devLoop) poll(current protocol.SessionResponse, err error) error {
 func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 	rewatch := false
 	if change.manifest || d.unapplied {
-		redeployed, watchChanged, err := d.apply(ctx, change.contexts)
+		redeployed, watchChanged, err := d.apply(ctx)
 		if ctx.Err() != nil {
 			return false
 		}
@@ -467,9 +457,10 @@ func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 		}
 		rewatch = watchChanged
 	}
-	if len(change.contexts) != 0 && d.reload(ctx, d.filterApps(func(app manifestApp) bool { return !change.contexts[app.Path] })) && d.stale && !d.rollout {
-		d.regenerate(ctx)
+	for _, app := range d.manifest.Apps {
+		d.dirty[app.Name] = d.dirty[app.Name] || change.contexts[app.Path]
 	}
+	_ = d.sync(ctx)
 	if !d.rollout {
 		d.output.finishApps(true)
 	}
@@ -479,6 +470,10 @@ func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 func (d *devLoop) recordSession() {
 	record := d.manager.sessionRecordPath(d.manifest, d.apps)
 	_ = writePrivateFile(record, true, []byte(d.session.Name))
+	for name, base := range d.bases {
+		base.Served = cmp.Or(d.contracts[name].served, base.Served)
+		d.bases[name] = base
+	}
 	bases, _ := json.Marshal(d.bases)
 	_ = writePrivateFile(record+basesSuffix, true, bases)
 }
@@ -494,7 +489,7 @@ func (d *devLoop) checkOrigin(manifest manifestSpec) error {
 	return nil
 }
 
-func (d *devLoop) apply(ctx context.Context, changed map[string]bool) (bool, bool, error) {
+func (d *devLoop) apply(ctx context.Context) (bool, bool, error) {
 	file := ""
 	if d.manifest.startDir == "" {
 		file = d.manifest.file
@@ -546,19 +541,9 @@ func (d *devLoop) apply(ctx context.Context, changed map[string]bool) (bool, boo
 	if err != nil {
 		return false, false, err
 	}
-	for _, app := range resolved.Apps {
-		if app.Path == "" {
-			continue
-		}
-		i := slices.IndexFunc(d.manifest.Apps, func(old manifestApp) bool { return old.Name == app.Name })
-		if i < 0 || d.manifest.Apps[i].Path != app.Path || changed[app.Path] {
-			delete(d.sent, app.Name)
-			delete(d.prepared, app.Name)
-			delete(d.served, app.Name)
-		}
-	}
 	d.manifest = resolved
 	d.apps = apps
+	maps.DeleteFunc(d.sent, func(name string, _ heldSource) bool { return d.local(name) == nil })
 	d.recordSession()
 	return true, true, nil
 }
@@ -585,7 +570,7 @@ func (d *devLoop) update(ctx context.Context, desired protocol.AppsRequest) erro
 func (m *Client) appContract(ctx context.Context, session, app string) (*typegen.Served, error) {
 	answer := &typegen.Served{}
 	return answer, m.Call(ctx, ControlPlane(session), protocol.ToolGetAppContract,
-		protocol.AppRequest{SessionRequest: protocol.SessionRequest{Session: session}, App: app}, answer)
+		protocol.AppRequest{Session: session, App: app}, answer)
 }
 
 func (m *Client) appDocument(ctx context.Context, session, app string) (*typegen.Document, error) {
@@ -596,214 +581,257 @@ func (m *Client) appDocument(ctx context.Context, session, app string) (*typegen
 	return answer.Document(app)
 }
 
-func (d *devLoop) regenerate(ctx context.Context) bool {
-	err := d.generate(ctx)
-	d.stale = err != nil
-	if errors.Is(err, errUnstarted) {
-		return false
-	}
-	d.output.problem("MCP types", err)
-	return true
-}
-
-func (d *devLoop) clearSeeded() bool {
-	seeded := len(d.sent)
-	maps.DeleteFunc(d.sent, func(_ string, sent heldSource) bool { return sent == heldSource{} })
-	return len(d.sent) != seeded
-}
-
-func (d *devLoop) generate(ctx context.Context) error {
-	failed := map[string]bool{}
-restart:
-	for {
-		served, pending := map[string]*typegen.Served{}, map[string]bool{}
-		for _, app := range d.manifest.Apps {
-			if failed[app.Name] {
-				continue
-			}
-			if sent, running := d.sent[app.Name]; running && !app.resolved.Binding {
-				if answer, err := d.manager.appContract(ctx, d.session.Name, app.Name); err == nil {
-					served[app.Name] = answer
-				} else if sent != (heldSource{}) {
-					return fmt.Errorf("%s: %w", app.Name, err)
-				}
-			}
-			if app.Path != "" && d.sent[app.Name] == (heldSource{}) {
-				pending[app.Name] = true
-			}
-		}
-		blocked := func(app manifestApp) bool {
-			for name := range app.resolved.expects {
-				if pending[name] || failed[name] {
-					return true
-				}
-			}
-			return slices.ContainsFunc(app.resolved.Requires, func(r string) bool { return pending[r] || failed[r] })
-		}
-		if len(pending) > 0 {
-			progressed := false
-			for _, app := range d.manifest.Apps {
-				if !pending[app.Name] || blocked(app) {
-					continue
-				}
-				// The app is likely to serve what it did before. Where it does not start with that, it goes without.
-				base := d.bases[app.Name]
-				guess := served[app.Name] == nil && base.Served != nil
-				if guess {
-					served[app.Name], base.Served = base.Served, nil
-					d.bases[app.Name] = base
-				}
-				prepared, err := prepareContracts(ctx, []manifestApp{app}, d.session.Apps, d.buildOptions, d.session.Name, served, nil)
-				if err == nil {
-					d.prepared[app.Name], d.served[app.Name] = prepared, served[app.Name] != nil
-					if d.reload(ctx, []manifestApp{app}) {
-						progressed = true
-						continue
-					}
-				}
-				if guess {
-					continue restart
-				}
-				if err != nil {
-					if d.clearSeeded() {
-						clear(failed)
-						continue restart
-					}
-					d.output.failed(app.Name, err.Error(), "")
-				}
-				failed[app.Name] = true
-			}
-			if progressed {
-				continue
-			}
-		}
-		apps := d.filterApps(func(app manifestApp) bool { return failed[app.Name] || blocked(app) })
-		if len(apps) > 0 {
-			prepared, err := prepareContracts(ctx, apps, d.session.Apps, d.buildOptions, d.session.Name, served, nil)
-			if err != nil {
-				if d.clearSeeded() {
-					clear(failed)
-					continue
-				}
-				return err
-			}
-			for _, app := range apps {
-				if app.Path != "" {
-					d.prepared[app.Name], d.served[app.Name] = prepared, served[app.Name] != nil
-				}
-			}
-			if !d.reload(ctx, apps) {
-				return errUnstarted
-			}
-		}
-		if len(failed) > 0 {
-			return errUnstarted
-		}
-		for app, answer := range served {
-			if base, pushed := d.bases[app]; pushed {
-				base.Served = answer
-				d.bases[app] = base
-			}
-		}
-		return nil
+func (d *devLoop) settle() {
+	d.rollout = false
+	clear(d.dirty)
+	clear(d.failed)
+	for _, app := range d.manifest.Apps {
+		d.dirty[app.Name] = true
 	}
 }
 
-func (d *devLoop) reload(ctx context.Context, apps []manifestApp) bool {
-	reloaded := true
-	for _, app := range apps {
-		if app.Path == "" {
+func (d *devLoop) start(ctx context.Context) error {
+	d.settle()
+	maps.DeleteFunc(d.contracts, func(name string, _ heldContract) bool { return d.local(name) == nil })
+	for _, app := range d.manifest.Apps {
+		d.readOutside(ctx, app)
+		if _, sent := d.sent[app.Name]; sent && d.read(ctx, app.Name) != nil {
+			delete(d.sent, app.Name)
+		}
+	}
+	return d.sync(ctx)
+}
+
+func (d *devLoop) sync(ctx context.Context) error {
+	turns := map[string]int{}
+	pending := func(name string) bool { return d.dirty[name] && turns[name] < 3 }
+	next := func(app manifestApp) bool {
+		return pending(app.Name) && !slices.ContainsFunc(app.uses(), pending)
+	}
+	for i := slices.IndexFunc(d.manifest.Apps, next); i >= 0; i = slices.IndexFunc(d.manifest.Apps, next) {
+		app := d.manifest.Apps[i]
+		turns[app.Name]++
+		delete(d.dirty, app.Name)
+		delete(d.failed, app.Name)
+		restarted, err := d.build(ctx, app)
+		if err == nil {
+			for _, user := range d.manifest.Apps {
+				if restarted && d.failed[user.Name] && slices.Contains(user.uses(), app.Name) {
+					d.dirty[user.Name] = true
+				}
+			}
 			continue
 		}
-		err := errors.New("application removed from the session")
-		if slices.ContainsFunc(d.session.Apps, func(c protocol.App) bool { return c.Name == app.Name }) {
-			err = d.reloadApp(ctx, app)
+		if pending(app.Name) {
+			continue
 		}
-		if err != nil {
-			reason, output := err.Error(), ""
-			if failure, ok := errors.AsType[*httpError](err); ok && failure.Message != "" {
-				reason, output = failure.Message, failure.Output
-			}
-			d.output.failed(app.Name, reason, output)
-			reloaded = false
+		d.failed[app.Name] = true
+		reason, output := err.Error(), ""
+		if failure, ok := errors.AsType[*httpError](err); ok && failure.Message != "" {
+			reason, output = failure.Message, failure.Output
+		}
+		d.output.failed(app.Name, reason, output)
+	}
+	clear(d.dirty)
+	var unread []error
+	published := map[string]*typegen.Metadata{}
+	for _, name := range slices.Sorted(maps.Keys(d.contracts)) {
+		if contract := d.contracts[name]; contract.err == nil {
+			published[name] = contract.document.Metadata
+		} else if d.local(name) == nil {
+			unread = append(unread, fmt.Errorf("%s: %w", name, contract.err))
 		}
 	}
-	return reloaded
+	d.output.problem("MCP contracts", errors.Join(unread...))
+	err := checkExpectations(d.manifest.Apps, published)
+	d.output.problem("MCP types", err)
+	if len(d.failed) != 0 {
+		return errors.New("an app did not start from its source")
+	}
+	return err
 }
 
-func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
+func (d *devLoop) local(name string) *manifestApp {
+	i := slices.IndexFunc(d.manifest.Apps, func(app manifestApp) bool { return app.Name == name && app.Path != "" })
+	if i < 0 {
+		return nil
+	}
+	return &d.manifest.Apps[i]
+}
+
+func (app manifestApp) uses() []string {
+	return slices.Concat(app.resolved.Requires, app.resolved.Bindings)
+}
+
+func (d *devLoop) build(ctx context.Context, app manifestApp) (restarted bool, err error) {
+	if app.Path == "" {
+		return false, nil
+	}
+	for _, name := range app.resolved.Requires {
+		if d.local(name) != nil && d.contracts[name].served == nil {
+			return false, fmt.Errorf("it requires %s, which has not started", name)
+		}
+	}
+	if !slices.ContainsFunc(d.session.Apps, func(c protocol.App) bool { return c.Name == app.Name }) {
+		return false, errors.New("application removed from the session")
+	}
+	if base := d.bases[app.Name]; d.contracts[app.Name].served == nil && base.Served != nil {
+		// The app is likely to answer what it did before. Where it does not start with that, it goes without.
+		d.contracts[app.Name], base.Served = heldContract{served: base.Served, err: errors.New("not read in this session")}, nil
+		d.bases[app.Name] = base
+		defer func() {
+			if err != nil {
+				delete(d.contracts, app.Name)
+				d.dirty[app.Name] = true
+			}
+		}()
+	}
+	if restarted, err = d.reloadApp(ctx, app, d.contracts[app.Name].served); restarted {
+		d.readOutside(ctx, app)
+	}
+	if _, runs := d.sent[app.Name]; restarted && runs && !app.resolved.Binding {
+		if unread := d.read(ctx, app.Name); unread != nil {
+			delete(d.sent, app.Name)
+			err = cmp.Or(err, unread)
+		}
+	}
+	return restarted, err
+}
+
+func (d *devLoop) readOutside(ctx context.Context, app manifestApp) {
+	for _, name := range app.requires() {
+		if d.local(name) == nil {
+			_ = d.read(ctx, name)
+		}
+	}
+}
+
+func (d *devLoop) read(ctx context.Context, name string) error {
+	last, next := d.contracts[name], heldContract{}
+	if next.served, next.err = d.manager.appContract(ctx, d.session.Name, name); next.err == nil {
+		next.document, next.err = next.served.Document(name)
+	}
+	if app := d.local(name); app != nil && next.err == nil {
+		next.err = d.check(ctx, *app, next.served)
+	}
+	if next.err != nil {
+		last.err = next.err
+		d.contracts[name] = last
+		return next.err
+	}
+	d.contracts[name] = next
+	for _, app := range d.manifest.Apps {
+		if app.Name == name || slices.Contains(app.resolved.Requires, name) {
+			d.dirty[app.Name] = d.dirty[app.Name] || !reflect.DeepEqual(next.served, last.served)
+		}
+	}
+	return nil
+}
+
+func (d *devLoop) check(ctx context.Context, app manifestApp, served *typegen.Served) error {
+	findings, err := served.Check(app.resolved.descriptor, app.resolved.Access.Tools)
+	if err == nil {
+		d.output.findings(app.Name, findings)
+		_, err = d.clients(ctx, app, served)
+	}
+	return err
+}
+
+func (d *devLoop) clients(ctx context.Context, app manifestApp, own *typegen.Served) (*typegen.Prepared, error) {
+	consumer, err := pathAppConsumer(app)
+	if err != nil || consumer == nil {
+		return nil, err
+	}
+	if consumer.Server.Served = own; own == nil {
+		consumer.Server, consumer.ServerUnread = typegen.Path{}, consumer.Server.Dir != ""
+	}
+	for _, name := range app.resolved.Requires {
+		if document := d.contracts[name].document; document != nil {
+			consumer.Sources = append(consumer.Sources, typegen.Source{Alias: name, Server: document})
+		}
+	}
+	consumers, options := []typegen.Consumer{*consumer}, typegen.Options{HTTPClient: d.HTTPClient, Stderr: d.output.logs()}
+	if err := typegen.MapClients(consumers, options); err != nil {
+		return nil, err
+	}
+	return typegen.Prepare(ctx, consumers, options)
+}
+
+func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.Served) (restarted bool, err error) {
 	defer d.output.measure(app.Name, "reload")()
+	prepared, err := d.clients(ctx, app, own)
+	if err != nil {
+		return false, err
+	}
 	root, err := os.MkdirTemp("", "holon-source-")
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() { _ = os.RemoveAll(root) }()
 	fp, err := snapshotSource(app, root)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if prepared := d.prepared[app.Name]; prepared != nil {
+	if prepared != nil {
 		if err := prepared.WriteClients(app.Name, root); err != nil {
-			return err
+			return false, err
 		}
-		if meta := prepared.Metadata()[app.Name]; meta != nil {
-			for _, alias := range slices.Sorted(maps.Keys(meta.Requires)) {
-				fp += "\x00" + alias + "=" + meta.Requires[alias]
+		if own == d.contracts[app.Name].served {
+			if err := prepared.Write(io.Discard); err != nil {
+				return false, err
 			}
 		}
+		fp += fmt.Sprint(prepared.Metadata()[app.Name].Requires)
 	}
 	if err := checkSourceEntry(app, root); err != nil {
-		return err
+		return false, err
 	}
 	steps, err := recipe.Read(os.DirFS(root), recipe.Development)
 	if err != nil {
-		return fmt.Errorf("%s: %w", app.Name, err)
+		return false, fmt.Errorf("%s: %w", app.Name, err)
 	}
 	// The pod restarts the app for a page it is asked to build, so an app without a page does not ask. A mount asks it to
 	// serve the page instead, for as long as the page is being developed.
-	reload := runtimecontract.ReloadRequest{Reload: runtimecontract.Reload{Page: d.served[app.Name] && len(steps.Build) != 0}}
+	reload := runtimecontract.ReloadRequest{Page: own != nil && len(steps.Build) != 0}
 	if d.attached && reload.Page && len(steps.Serve) != 0 {
 		reload.Mount = browserURL("", app.resolved.App)
 	}
 	files, err := listSource(root)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := digestFiles(ctx, files); err != nil {
-		return err
-	}
-	next := heldSource{page: reload.Page, mount: reload.Mount}
-	if next.files, next.pageFiles, err = digestSource(files, steps.Page); err != nil {
-		return err
+		return false, err
 	}
 	last := d.sent[app.Name]
-	page := last.changesPage(next)
-	// A save that changes nothing here may have removed the generated clients, which are then to be written again.
-	d.stale = d.stale || !page
-	if next == last {
-		return nil
+	next := heldSource{page: reload.Page, mount: reload.Mount, started: last.started}
+	if next.files, next.pageFiles, err = digestSource(files, steps.Page); err != nil {
+		return false, err
 	}
+	if next == last {
+		return false, nil
+	}
+	// Neither the app's contract nor its hook depends on what only the page is made from.
+	last.pageFiles = next.pageFiles
+	page := next == last
 	status := "building"
 	if page {
 		status = "updating page"
 	}
-	reload.Hook = steps.Hook != nil && !page && d.hooked[app.Name] != fp
+	reload.Hook, next.started = steps.Hook != nil && !page && last.started != fp, fp
 	d.output.status(app.Name, status, ansi.ProgramStateWorking)
+	delete(d.sent, app.Name)
 	result, err := d.send(ctx, app.Name, files, &reload)
 	if err != nil {
-		delete(d.sent, app.Name)
-		delete(d.hooked, app.Name)
-		return err
+		if targets, _ := typegen.DeclaredTargets(root); reload.Page && reload.Mount == "" && last.started != fp && slices.Contains(targets, typegen.TargetUI) {
+			_, alone := d.reloadApp(ctx, app, nil)
+			err = cmp.Or(alone, err)
+		}
+		return !page, err
 	}
-	next.mount = reload.Mount
 	d.sent[app.Name] = next
-	if steps.Hook == nil {
-		delete(d.hooked, app.Name)
-	} else {
-		d.hooked[app.Name] = fp
-	}
 	_, _ = io.WriteString(d.output.logs(), result.Output)
-	return nil
+	return !page, nil
 }
 
 // send pushes files and has the app's pod do what reload asks with them.
@@ -856,7 +884,7 @@ func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]s
 		return err
 	}
 	reload.Source, reload.Base = overlay.Digest.String(), ""
-	base := baseOverlay{overlay.Descriptor, map[string]string{}, nil}
+	base := baseOverlay{Descriptor: overlay.Descriptor, Files: map[string]string{}}
 	for name, file := range files {
 		base.Files[name] = fmt.Sprint(file.sourceEntry)
 	}

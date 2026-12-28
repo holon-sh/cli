@@ -11,7 +11,6 @@ import (
 
 	"github.com/distribution/reference"
 	"github.com/opencontainers/go-digest"
-	"github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/content"
@@ -95,7 +94,7 @@ func WithPlatform(ctx context.Context, source content.Fetcher, manifest ocispec.
 
 func IndexBytes(artifactType string, manifests []ocispec.Descriptor, annotations map[string]string) []byte {
 	data, _ := json.Marshal(ocispec.Index{
-		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageIndex,
+		SchemaVersion: 2, MediaType: ocispec.MediaTypeImageIndex,
 		ArtifactType: artifactType, Manifests: manifests, Annotations: annotations,
 	})
 	return data

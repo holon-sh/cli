@@ -114,7 +114,7 @@ func validateSlot(dir, target string) (map[string][]byte, error) {
 		}
 	}
 	p := dir
-	for _, name := range strings.Split(slots[target].directory, "/") {
+	for name := range strings.SplitSeq(slots[target].directory, "/") {
 		p = filepath.Join(p, name)
 		info, err := os.Lstat(p)
 		if errors.Is(err, os.ErrNotExist) {
@@ -374,21 +374,6 @@ class {{$types}}:
 {{else}}    pass
 {{end}}{{end}}`, pythonLiteral)
 
-func pythonAnnotations(contract *Contract) map[string]json.RawMessage {
-	annotations := toolAnnotations(contract)
-	for _, tool := range contract.Tools {
-		if tool.Returns == "" {
-			continue
-		}
-		hints := members(annotations[tool.Name])
-		fn := members(hints[functionKey])
-		fn["output"] = json.RawMessage(encoded(tool.Returns))
-		hints[functionKey] = json.RawMessage(encoded(fn))
-		annotations[tool.Name] = json.RawMessage(encoded(hints))
-	}
-	return annotations
-}
-
 func pythonSlot(identity Identity, own string, unread bool, contracts map[string]*Contract) (map[string][]byte, error) {
 	slot := slotFiles{TargetPy, map[string][]byte{}, map[string]string{}}
 	index := struct {
@@ -421,7 +406,7 @@ func pythonSlot(identity Identity, own string, unread bool, contracts map[string
 			continue
 		}
 		entry.Events = events
-		entry.Annotations = pythonAnnotations(contract)
+		entry.Annotations = toolAnnotations(contract)
 		index.Apps = append(index.Apps, entry)
 	}
 	slices.Sort(index.Packages)
@@ -497,10 +482,9 @@ func typeScriptSlot(target string, identity Identity, app, own string, contracts
 	for i, alias := range slices.Sorted(maps.Keys(contracts)) {
 		entry := typeScriptEntry{Index: i, Alias: alias, Prepared: target == TargetTS && alias == own, Annotations: toolAnnotations(contracts[alias]), Returns: map[string]string{}}
 		if !entry.Prepared {
-			entry.Tasks, entry.Reads = contracts[alias].functions(Tool.task), contracts[alias].functions(Tool.readOnly)
+			entry.Tasks, entry.Reads = contracts[alias].functions(func(Tool) bool { return contracts[alias].Tasks }), contracts[alias].functions(Tool.readOnly)
 		}
 		for _, tool := range contracts[alias].Tools {
-			entry.Annotations[tool.Name] = annotated(entry.Annotations[tool.Name], false)
 			if tool.Returns != "" {
 				entry.Returns[tool.Name] = tool.Returns
 			}

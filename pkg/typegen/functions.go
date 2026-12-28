@@ -16,39 +16,10 @@ import (
 	"strings"
 )
 
-// A contract marks a tool that may start a task in its annotations, since released CLIs refuse a tool with a member they do not know.
-const functionKey = "sh.holon/fn"
-
-func members(annotations json.RawMessage) map[string]json.RawMessage {
-	var found map[string]json.RawMessage
-	if json.Unmarshal(annotations, &found) != nil || found == nil {
-		return map[string]json.RawMessage{}
-	}
-	return found
-}
-
-func (t Tool) task() bool {
-	var mark struct{ Task bool }
-	_ = json.Unmarshal(members(t.Annotations)[functionKey], &mark)
-	return mark.Task
-}
-
-func (t Tool) readOnly() (hint bool) {
-	_ = json.Unmarshal(members(t.Annotations)["readOnlyHint"], &hint)
-	return hint
-}
-
-// annotated returns annotations with the mark of a task in place of any they have.
-func annotated(annotations json.RawMessage, task bool) json.RawMessage {
-	hints := members(annotations)
-	if _, named := hints[functionKey]; !named && !task {
-		return annotations
-	}
-	delete(hints, functionKey)
-	if task {
-		hints[functionKey] = json.RawMessage(`{"task":true}`)
-	}
-	return json.RawMessage(encoded(hints))
+func (t Tool) readOnly() bool {
+	var hints struct{ ReadOnlyHint bool }
+	_ = json.Unmarshal(t.Annotations, &hints)
+	return hints.ReadOnlyHint
 }
 
 func (c *Contract) functions(has func(Tool) bool) map[string]bool {
@@ -289,7 +260,7 @@ func (s slotFiles) pythonClient(pkg, alias, className string, contract *Contract
 			holonImports["WatchStream as _WatchStream"] = true
 			writePythonOverloads(&body, "def watch", "_WatchStream["+out+"]", sig.params)
 		}
-		if tool.task() {
+		if contract.Tasks {
 			holonImports["Task as _Task"] = true
 			writePythonOverloads(&body, "async def start", "_Task["+out+"]", sig.params)
 			fmt.Fprintf(&body, "    def task(self, id: _builtins.str, /) -> _Task[%s]: ...\n", out)
@@ -297,10 +268,6 @@ func (s slotFiles) pythonClient(pkg, alias, className string, contract *Contract
 		attrs = append(attrs, fmt.Sprintf("    %s: _Fn_%s\n", sig.name, sig.name))
 	}
 
-	hasFile := holonImports["File as _File"]
-	if strings.Contains(preamble, "File as _File") {
-		delete(holonImports, "File as _File")
-	}
 	stubImports := []string{"import builtins as _builtins", "import typing as _typing"}
 	if len(holonImports) > 0 {
 		stubImports = append(stubImports, "from holon.app import "+strings.Join(slices.Sorted(maps.Keys(holonImports)), ", "))
@@ -332,11 +299,7 @@ func (s slotFiles) pythonClient(pkg, alias, className string, contract *Contract
 		}
 		clientPath, pyPath := pkg+"/client.pyi", pkg+"/"+pythonModule
 		s.files[clientPath] = []byte(replacePythonOutputs(prependPythonImports(string(s.files[clientPath]), clientImports), stubOutputs))
-		pyMod := string(s.files[pyPath])
-		if hasFile {
-			pyMod = prependPythonImports(pyMod, []string{"from holon.app import File as _File"})
-		}
-		s.files[pyPath] = []byte(replacePythonOutputs(pyMod, pyOutputs))
+		s.files[pyPath] = []byte(replacePythonOutputs(string(s.files[pyPath]), pyOutputs))
 	}
 	return emittedEvents, nil
 }
@@ -358,7 +321,6 @@ import (
 	"strings"
 
 	holon "`+GoRuntimeModule+`"
-	{{if .Files}}files "`+GoRuntimeModule+`/files"{{end}}
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -610,7 +572,7 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 	moved := map[string]bool{}
 	data := struct {
 		Package, Alias                  string
-		JSON, Files, NeedVoid           bool
+		JSON, NeedVoid                  bool
 		Unwrapped, Tasks, Reads, Events []goFunction
 	}{Package: client.Name.Name, Alias: alias}
 
@@ -634,13 +596,13 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 		if method.Output != methods[t.Name].Output {
 			data.Unwrapped, moved[t.Name] = append(data.Unwrapped, method), true
 		}
-		if t.task() {
+		if contract.Tasks {
 			data.Tasks = append(data.Tasks, method)
 		}
 		if t.readOnly() {
 			data.Reads = append(data.Reads, method)
 		}
-		data.NeedVoid = data.NeedVoid || method.Void && (t.task() || t.readOnly())
+		data.NeedVoid = data.NeedVoid || method.Void && (contract.Tasks || t.readOnly())
 	}
 	for _, key := range eventKeys {
 		moved[key] = true
@@ -656,8 +618,8 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 		data.Events = append(data.Events, method)
 	}
 	for _, m := range data.Unwrapped {
-		output := jsonToken.ReplaceAllString(m.Output, "") // without the tags of a struct, which may name anything
-		data.Files, data.JSON = data.Files || strings.Contains(output, "files."), data.JSON || strings.Contains(output, "json.")
+		// The tags of a struct may name anything.
+		data.JSON = data.JSON || strings.Contains(jsonToken.ReplaceAllString(m.Output, ""), "json.")
 	}
 	if len(moved) > 0 {
 		var err error
