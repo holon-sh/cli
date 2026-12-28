@@ -1016,9 +1016,9 @@ func liveServerBehind(t *testing.T, check func(string) bool) http.Handler {
 		case r.Header.Get("Mcp-Method") == "":
 			http.Error(w, "bad request", http.StatusBadRequest)
 		case auth == "":
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			http.Error(w, `{"jsonrpc":"2.0","id":null,"error":{"code":401,"message":"orders needs a token"}}`, http.StatusUnauthorized)
 		default:
-			http.Error(w, "forbidden", http.StatusForbidden)
+			http.Error(w, `{"jsonrpc":"2.0","id":null,"error":{"code":403,"message":"orders's access rule does not name this caller"}}`, http.StatusForbidden)
 		}
 	})
 }
@@ -1045,6 +1045,9 @@ func TestEndpointResolution(t *testing.T) {
 	})
 	mux.Handle("live.example/", liveServer(t, "Orders Live", "99", true))
 	mux.Handle("bare.example/", liveServer(t, "bare", "", false))
+	mux.HandleFunc("rude.example/", func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, `{"error":{"message":"\u001b[2Jcleared"}}`, http.StatusForbidden)
+	})
 	client := httptest.NewTestServer(t, mux).Client()
 	const endpoint = "https://orders.example/mcp/orders"
 	for _, tc := range []struct {
@@ -1073,13 +1076,17 @@ func TestEndpointResolution(t *testing.T) {
 			}
 			doc, err := ResolveDocument(t.Context(), Source{Alias: tc.alias, Server: Endpoint(endpoint)}, Options{HTTPClient: client, SignIn: signIn})
 			if tc.wantErr {
-				if err == nil || strings.Contains(err.Error(), "-value") || tc.signInErr != nil && !errors.Is(err, tc.signInErr) {
+				if err == nil || strings.Contains(err.Error(), "-value") || tc.signInErr != nil && !(errors.Is(err, tc.signInErr) && strings.Contains(err.Error(), "orders needs a token; not signed in")) ||
+					strings.Contains(err.Error(), "HTTP 403; orders's access rule does not name this caller; the token came from ") != strings.Contains(tc.name, "refused") {
 					t.Fatalf("ResolveDocument = %v, want error without the token", err)
 				}
 			} else if err != nil || len(doc.Schema.Tools) != 1 {
 				t.Fatalf("ResolveDocument = %+v, %v", doc, err)
 			}
 		})
+	}
+	if _, err := ResolveDocument(t.Context(), Source{Server: Endpoint("https://rude.example")}, Options{HTTPClient: client}); err == nil || !strings.Contains(err.Error(), "HTTP 403; if it needs a token") {
+		t.Fatalf("ResolveDocument = %v, want the refusal without the server's control characters", err)
 	}
 	consumer := func(alias string) Consumer {
 		return Consumer{Name: alias, Dir: t.TempDir(), Targets: []string{TargetPy}, Sources: []Source{{Alias: alias, Server: Endpoint("https://orders.example")}}}
