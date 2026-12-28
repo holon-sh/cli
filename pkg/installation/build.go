@@ -888,7 +888,7 @@ func (b *buildSession) buildSource(ctx context.Context, src *sourceBuild, prepar
 	if checked, language, ok := prepared.CheckEntry(app.Name); ok {
 		build.Run = slices.Concat(contractRunners[language].check, typegen.CheckArgs(typegen.CheckSpec{
 			Language: language, Entry: checked, Extra: typegen.HookFiles(src.root, language),
-			HasConfig: typegen.IsFile(filepath.Join(src.root, "tsconfig.json")), DevNull: "/dev/null",
+			HasConfig: typegen.IsFile(filepath.Join(src.root, "tsconfig.json")),
 		}))
 	}
 	built := b.upload.output.measure(app.Name, "build")
