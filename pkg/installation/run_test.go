@@ -213,7 +213,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 		if _, err := appartifact.SourceLayer(t.Context(), prod, index.Manifests[0]); !errors.Is(err, appartifact.ErrNoSource) {
 			t.Fatalf("source layer of a plain manifest: %v", err)
 		}
-		if strings.Contains(diagnostics.String(), "Timing ") || !strings.Contains(diagnostics.String(), "prod ready") || strings.ContainsAny(diagnostics.String(), "\x1b\r") {
+		if strings.Contains(diagnostics.String(), "Timing ") || !strings.Contains(diagnostics.String(), "prod: ready") || strings.ContainsAny(diagnostics.String(), "\x1b\r") {
 			t.Fatalf("compact deployment output: %q", diagnostics.String())
 		}
 		wantOutput := "Ready MCP tools (all apps) " + testOrigin + "/mcp hosted MCP " + testOrigin + "/mcp/hosted " +

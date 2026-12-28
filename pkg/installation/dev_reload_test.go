@@ -399,13 +399,13 @@ func TestDevSaves(t *testing.T) {
 		lines      []string
 		reloads    int
 	}{
-		{name: "files an editor writes while saving do nothing", saves: []map[string]string{{"alpha/.tools.py.swp": "swap", "alpha/tools.py~": "first", manifestFileName: alphaManifest + "# comment\n"}, {"alpha/tools.py": "second"}}, lines: []string{"", "alpha ready"}, reloads: 1},
-		{name: "a failed reload is reported, and the source before it is sent again", reload: []http.HandlerFunc{failInstall}, saves: []map[string]string{{"alpha/tools.py": "second"}, {"alpha/tools.py": "first"}}, lines: []string{"alpha failed", "alpha ready"}, reloads: 2},
-		{name: "a save the installation could not confirm is sent once more", reload: []http.HandlerFunc{unconfirmed}, saves: []map[string]string{{"alpha/tools.py": "second"}}, lines: []string{"alpha ready"}, reloads: 2},
-		{name: "a source whose upload grant expires is sent with a new one", puts: []http.HandlerFunc{expired}, saves: []map[string]string{{"alpha/tools.py": "second"}}, lines: []string{"alpha ready"}, reloads: 1},
-		{name: "a source whose upload stalls fails, and the next save is sent", puts: []http.HandlerFunc{stalled}, saves: []map[string]string{{"alpha/tools.py": "second"}, {"alpha/tools.py": "third"}}, lines: []string{"alpha failed", "alpha ready"}, reloads: 1},
-		{name: "a holon.yaml change keeps the session's rule, whose tool rule for a tool the app stops listing is reported", rule: &protocol.AppAccess{Server: &protocol.AccessRule{}, Tools: map[string]protocol.AccessRule{"lookup_first": {}}}, want: &protocol.AppAccess{Server: &protocol.AccessRule{}, Tools: map[string]protocol.AccessRule{"lookup_first": {}}}, saves: []map[string]string{{manifestFileName: alphaManifest + "# comment\n"}, {"alpha/tools.py": "second"}}, lines: []string{"alpha ready", "lookup_first"}, reloads: 1},
-		{name: "a holon.yaml change sends an app the session only inherits with the sign-in default, not production's rule", rule: &protocol.AppAccess{Server: &protocol.AccessRule{}}, inherited: true, want: &protocol.AppAccess{Server: &protocol.AccessRule{OAuth: &protocol.OAuthRequirement{}}}, saves: []map[string]string{{manifestFileName: alphaManifest + "  mount: /notes\n"}}, lines: []string{"alpha ready"}},
+		{name: "files an editor writes while saving do nothing", saves: []map[string]string{{"alpha/.tools.py.swp": "swap", "alpha/tools.py~": "first", manifestFileName: alphaManifest + "# comment\n"}, {"alpha/tools.py": "second"}}, lines: []string{"", "alpha: ready"}, reloads: 1},
+		{name: "a failed reload is reported, and the source before it is sent again", reload: []http.HandlerFunc{failInstall}, saves: []map[string]string{{"alpha/tools.py": "second"}, {"alpha/tools.py": "first"}}, lines: []string{"alpha: failed", "alpha: ready"}, reloads: 2},
+		{name: "a save the installation could not confirm is sent once more", reload: []http.HandlerFunc{unconfirmed}, saves: []map[string]string{{"alpha/tools.py": "second"}}, lines: []string{"alpha: ready"}, reloads: 2},
+		{name: "a source whose upload grant expires is sent with a new one", puts: []http.HandlerFunc{expired}, saves: []map[string]string{{"alpha/tools.py": "second"}}, lines: []string{"alpha: ready"}, reloads: 1},
+		{name: "a source whose upload stalls fails, and the next save is sent", puts: []http.HandlerFunc{stalled}, saves: []map[string]string{{"alpha/tools.py": "second"}, {"alpha/tools.py": "third"}}, lines: []string{"alpha: failed", "alpha: ready"}, reloads: 1},
+		{name: "a holon.yaml change keeps the session's rule, whose tool rule for a tool the app stops listing is reported", rule: &protocol.AppAccess{Server: &protocol.AccessRule{}, Tools: map[string]protocol.AccessRule{"lookup_first": {}}}, want: &protocol.AppAccess{Server: &protocol.AccessRule{}, Tools: map[string]protocol.AccessRule{"lookup_first": {}}}, saves: []map[string]string{{manifestFileName: alphaManifest + "# comment\n"}, {"alpha/tools.py": "second"}}, lines: []string{"alpha: ready", "lookup_first"}, reloads: 1},
+		{name: "a holon.yaml change sends an app the session only inherits with the sign-in default, not production's rule", rule: &protocol.AppAccess{Server: &protocol.AccessRule{}}, inherited: true, want: &protocol.AppAccess{Server: &protocol.AccessRule{OAuth: &protocol.OAuthRequirement{}}}, saves: []map[string]string{{manifestFileName: alphaManifest + "  mount: /notes\n"}}, lines: []string{"alpha: ready"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withReload(t, true, nil, func(t *testing.T, f *reloadFixture) {
@@ -492,7 +492,7 @@ func TestDevHasThePodServeThePage(t *testing.T) {
 				if tc.save == nil {
 					return
 				}
-				f.save(tc.save, "alpha ready")
+				f.save(tc.save, "alpha: ready")
 				sent := f.reloadRequests()[len(started):]
 				if got := asks(sent, ""); got != tc.asks {
 					t.Fatalf("a save of %v asked for %s, want %s; stderr=%q", tc.save, got, tc.asks, f.stderr.String())
@@ -508,7 +508,7 @@ func TestDevHasThePodServeThePage(t *testing.T) {
 }
 
 func TestDevLeavesTheAppAloneWhenOnlyItsPageChanges(t *testing.T) {
-	const updating, building = "alpha updating page\nalpha ready ", "alpha building\n"
+	const updating, building = "alpha: updating page\nalpha: ready ", "alpha: building\n"
 	client := func(f *reloadFixture) string {
 		data, _ := os.ReadFile(filepath.Join(f.root, "alpha/generated/holon-ui/index.mjs"))
 		return string(data)
@@ -530,7 +530,7 @@ func TestDevLeavesTheAppAloneWhenOnlyItsPageChanges(t *testing.T) {
 				var contracts int
 				f.lock(func() { contracts = f.contracts })
 				sent, printed := len(f.reloadRequests()), len(f.stderr.String())
-				f.save(step.files, "alpha ready", step.removed...)
+				f.save(step.files, "alpha: ready", step.removed...)
 				if got, output := asks(f.reloadRequests()[sent:], ""), f.stderr.String()[printed:]; got != step.asks || !strings.HasPrefix(output, step.prints) {
 					t.Fatalf("a save of %v asked for %s, want %s, and printed %q", step.files, got, step.asks, output)
 				}
@@ -660,7 +660,7 @@ func TestDevSendsOnlyWhatChanged(t *testing.T) {
 					if save.sends != nil && !slices.Contains(save.sends, tools) {
 						content = "first"
 					}
-					f.save(map[string]string{"alpha/" + tools: content}, "alpha ready")
+					f.save(map[string]string{"alpha/" + tools: content}, "alpha: ready")
 					reloads := f.reloadRequests()
 					sent, want := reloads[len(reloads)-1], base.Source
 					if save.sends == nil {
@@ -693,7 +693,7 @@ func TestDevSendsOnlyWhatChanged(t *testing.T) {
 func TestDevSendsSmallChangesWithTheReload(t *testing.T) {
 	withReload(t, true, []map[string]string{{"alpha/image": noise(60)}}, func(t *testing.T, f *reloadFixture) {
 		restart := func() { ok(t, f.stop()); f.start(); f.watching() }
-		save := func(content string) { f.save(map[string]string{"alpha/tools.py": content}, "alpha ready") }
+		save := func(content string) { f.save(map[string]string{"alpha/tools.py": content}, "alpha: ready") }
 		for _, step := range []struct {
 			name  string
 			do    func()
@@ -749,12 +749,12 @@ func TestDevFindsOutWhetherPodsTakeABase(t *testing.T) {
 				answers     []http.HandlerFunc
 				line, sends string
 			}{
-				{nil, "alpha ready", over},
-				{[]http.HandlerFunc{failInstall}, "alpha failed", over},
-				{nil, "alpha ready", over},
-				{[]http.HandlerFunc{lost}, "alpha ready", again},
-				{nil, "alpha ready", over},
-				{[]http.HandlerFunc{lost, lost}, "alpha failed", again},
+				{nil, "alpha: ready", over},
+				{[]http.HandlerFunc{failInstall}, "alpha: failed", over},
+				{nil, "alpha: ready", over},
+				{[]http.HandlerFunc{lost}, "alpha: ready", again},
+				{nil, "alpha: ready", over},
+				{[]http.HandlerFunc{lost, lost}, "alpha: failed", again},
 			} {
 				f.update(func() { f.answers(save.answers...) })
 				f.save(map[string]string{"alpha/ui/index.html": strconv.Itoa(i)}, save.line)
@@ -782,7 +782,7 @@ func TestDevSavesCostLittle(t *testing.T) {
 		for _, content := range []string{"second", "third"} {
 			// The base is from before the page's client was generated, so each save sends that too. It waits for the debounce
 			// and then only for the reload, not for the end of the session read that it cuts short.
-			made := f.requested(func() { f.save(map[string]string{"alpha/ui/index.html": content}, "alpha ready in 1.0 s") })
+			made := f.requested(func() { f.save(map[string]string{"alpha/ui/index.html": content}, "alpha: ready in 1.0 s") })
 			if len(made) != 1 || made[0].what != "POST source 200" || made[0].after != 50*time.Millisecond || made[0].size > 4<<10 {
 				t.Errorf("a save of one short file made the requests %+v", made)
 			}
@@ -817,8 +817,8 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 				if apps := f.serving(); apps != "alpha linear" {
 					t.Fatalf("session apps = %s", apps)
 				}
-				failed := strings.Contains(f.stderr.String(), "alpha failed")
-				if failed == strings.Contains(f.stderr.String(), "alpha ready") || failed == strings.Contains(f.stdout.String(), "\nReady\n") {
+				failed := strings.Contains(f.stderr.String(), "alpha: failed")
+				if failed == strings.Contains(f.stderr.String(), "alpha: ready") || failed == strings.Contains(f.stdout.String(), "\nReady\n") {
 					t.Fatalf("stdout=%q stderr=%q", f.stdout.String(), f.stderr.String())
 				}
 			})
@@ -885,11 +885,11 @@ func TestDevAppliesProjectChanges(t *testing.T) {
 			fail         bool
 			line, served string
 		}{
-			{files: map[string]string{manifestFileName: alphaManifest + betaApp}, fail: true, line: "manifest ", served: "alpha linear"},
-			{files: map[string]string{"alpha/tools.py": "second"}, line: "beta ready", served: "alpha beta linear"},
-			{files: map[string]string{manifestFileName: alphaManifest, "beta/hooks/pre-deploy.py": "def run():\n    pass\n"}, line: "beta removed", served: "alpha linear"},
-			{files: map[string]string{"alpha/server.ts": "import { McpServer } from \"@modelcontextprotocol/server\";\n"}, line: "alpha failed", served: "alpha linear"},
-			{files: map[string]string{manifestFileName: alphaManifest + betaApp}, line: "beta ready", served: "alpha beta linear"},
+			{files: map[string]string{manifestFileName: alphaManifest + betaApp}, fail: true, line: "manifest: ", served: "alpha linear"},
+			{files: map[string]string{"alpha/tools.py": "second"}, line: "beta: ready", served: "alpha beta linear"},
+			{files: map[string]string{manifestFileName: alphaManifest, "beta/hooks/pre-deploy.py": "def run():\n    pass\n"}, line: "beta: removed", served: "alpha linear"},
+			{files: map[string]string{"alpha/server.ts": "import { McpServer } from \"@modelcontextprotocol/server\";\n"}, line: "alpha: failed", served: "alpha linear"},
+			{files: map[string]string{manifestFileName: alphaManifest + betaApp}, line: "beta: ready", served: "alpha beta linear"},
 		} {
 			f.update(func() { f.failSave = step.fail })
 			f.save(step.files, step.line)
@@ -899,7 +899,7 @@ func TestDevAppliesProjectChanges(t *testing.T) {
 		}
 		sent := len(f.reloadRequests())
 		f.update(func() { f.served = nil })
-		f.save(map[string]string{"alpha/tools.py": "third"}, "alpha failed")
+		f.save(map[string]string{"alpha/tools.py": "third"}, "alpha: failed")
 		if !strings.Contains(f.stdout.String(), "/mcp/beta") || len(f.reloadRequests()) != sent {
 			t.Fatalf("sources sent to an app removed from the session = %d; stdout=%q", len(f.reloadRequests())-sent, f.stdout.String())
 		}
@@ -926,7 +926,7 @@ func TestDevLeavesInstalledDependenciesOut(t *testing.T) {
 				if sent := len(f.reloadRequests()) - started; sent != 0 {
 					t.Fatalf("changed dependencies were sent %d times", sent)
 				}
-				f.save(map[string]string{"alpha/web/index.js": "second"}, "alpha ready")
+				f.save(map[string]string{"alpha/web/index.js": "second"}, "alpha: ready")
 				if files := strings.Join(slices.Sorted(maps.Keys(f.reloadRequests()[started].files)), " "); files != tc.want {
 					t.Fatalf("a save sent %s, want %s", files, tc.want)
 				}
@@ -1051,7 +1051,7 @@ func TestDevSendsClientsAndPagesOnFirstStart(t *testing.T) {
 					}
 				}
 				_, err := os.Stat(filepath.Join(f.root, tc.app, tc.slot, "index.mjs"))
-				if len(sends) == 0 || sends[0].clients != tc.want.clients || sends[len(sends)-1] != tc.want || (err == nil) != tc.want.clients || strings.Count(f.stderr.String(), tc.app+" ready") != 1 {
+				if len(sends) == 0 || sends[0].clients != tc.want.clients || sends[len(sends)-1] != tc.want || (err == nil) != tc.want.clients || strings.Count(f.stderr.String(), tc.app+": ready") != 1 {
 					t.Fatalf("%s sends = %+v, want %+v, local %s/index.mjs: %v; stderr=%q", tc.app, sends, tc.want, tc.slot, err, f.stderr.String())
 				}
 				if tc.detach {
@@ -1128,11 +1128,11 @@ func TestDevReloadsChangedSourcePathBeforeCheckingImageExpects(t *testing.T) {
 		}, v2Doc)
 		f.save(map[string]string{
 			manifestFileName: alphaManifest + "- name: caller\n  image: " + v1Image + "\n",
-		}, "caller ready")
+		}, "caller: ready")
 		before := len(f.reloadRequests())
 		f.save(map[string]string{
 			manifestFileName: "apps:\n- name: alpha\n  path: ./alpha-v2\n- name: caller\n  image: " + v2Image + "\n",
-		}, "caller ready")
+		}, "caller: ready")
 		if len(f.reloadRequests()) <= before {
 			t.Fatalf("alpha-v2 was not uploaded before checking caller v2 expectations")
 		}
@@ -1152,7 +1152,7 @@ func TestDevContractErrorDoesNotBlockIndependentApp(t *testing.T) {
 		"catalog/server.json":    `{"name":"example.com/catalog","version":"1.0.0"}`,
 	}, pythonApp("gamma", "gamma", `"requires":{"catalog":{}}`)}, func(t *testing.T, f *reloadFixture) {
 		f.await(time.Second, func() bool {
-			return strings.Contains(f.stderr.String(), "alpha ready") && strings.Contains(f.stderr.String(), "catalog failed") && strings.Contains(f.stderr.String(), "gamma failed: it requires catalog")
+			return strings.Contains(f.stderr.String(), "alpha: ready") && strings.Contains(f.stderr.String(), "catalog: failed") && strings.Contains(f.stderr.String(), "gamma: failed: it requires catalog")
 		})
 		ok(t, f.stop())
 		if !slices.ContainsFunc(f.reloadRequests(), func(s sentSource) bool { return s.App == "alpha" }) {
@@ -1184,7 +1184,7 @@ func TestDevBuildsWhatASaveCallsFor(t *testing.T) {
 		{
 			name: "an app after the one it calls", files: map[string]string{"alpha/server.json": serverJSON("alpha", `"requires":{"beta":{}}`)},
 			runs:  needs("alpha", "holon/apps/beta", "lookup_second"),
-			saves: []save{{map[string]string{"alpha/tools.py": "second", "beta/tools.py": "second"}, "alpha ready"}}, want: "beta[] alpha[] alpha[]",
+			saves: []save{{map[string]string{"alpha/tools.py": "second", "beta/tools.py": "second"}, "alpha: ready"}}, want: "beta[] alpha[] alpha[]",
 		},
 		{
 			name:  "an app again with the new types of an app outside the project, and its page with the app's own",
@@ -1192,19 +1192,19 @@ func TestDevBuildsWhatASaveCallsFor(t *testing.T) {
 			runs: func(f *reloadFixture, s sentSource) bool {
 				return needs("alpha", "holon/apps/linear", "lookup_outside")(f, s) && (!s.Page || hasClient(s.files, "generated/holon-ui", "lookup_second"))
 			},
-			saves: []save{{map[string]string{"alpha/tools.py": "second"}, "alpha ready"}}, want: "alpha[page] alpha[] alpha[page] alpha[] alpha[page]",
+			saves: []save{{map[string]string{"alpha/tools.py": "second"}, "alpha: ready"}}, want: "alpha[page] alpha[] alpha[page] alpha[] alpha[page]",
 		},
 		{
 			name:  "a server alone once when its page does not build",
 			files: map[string]string{"alpha/hooks/pre-deploy.py": "def run():\n    pass\n", "alpha/package.json": `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-ui":"0.0.1"}}`},
 			runs:  func(_ *reloadFixture, s sentSource) bool { return !s.Page },
-			saves: []save{{map[string]string{"alpha/tools.py": "second"}, "alpha failed"}, {map[string]string{"alpha/notes": "second"}, "alpha failed"}},
+			saves: []save{{map[string]string{"alpha/tools.py": "second"}, "alpha: failed"}, {map[string]string{"alpha/notes": "second"}, "alpha: failed"}},
 			want:  "alpha[hook page] alpha[hook] alpha[page] alpha[hook page] alpha[hook]", client: "lookup_second",
 		},
 		{
 			name: "a caller of an app that no longer builds", files: map[string]string{"beta/server.json": serverJSON("beta", `"requires":{"alpha":{}}`), "alpha/package.json": pagedApp["alpha/package.json"], "alpha/vite.config.ts": pagedApp["alpha/vite.config.ts"]},
 			runs:  func(_ *reloadFixture, s sentSource) bool { return s.App != "alpha" },
-			saves: []save{{map[string]string{"alpha/tools.py": "second"}, "alpha failed"}, {map[string]string{"beta/tools.py": "second"}, "beta ready"}}, want: "alpha[page/alpha/] beta[]",
+			saves: []save{{map[string]string{"alpha/tools.py": "second"}, "alpha: failed"}, {map[string]string{"beta/tools.py": "second"}, "beta: ready"}}, want: "alpha[page/alpha/] beta[]",
 		},
 		{
 			name: "a failed app again after one it uses, not after another", files: map[string]string{"alpha/server.json": serverJSON("alpha", `"bindings":["db"]`), manifestFileName: alphaManifest + betaApp + "- name: db\n  path: ./db\n", "alpha/package.json": `{"private":true,"scripts":{"build":"vite build"}}`},
@@ -1212,8 +1212,8 @@ func TestDevBuildsWhatASaveCallsFor(t *testing.T) {
 				return s.App != "alpha" || string(f.running["db"].files["tools.py"]) == "second"
 			},
 			saves: []save{
-				{map[string]string{"alpha/tools.py": "second"}, "alpha failed"}, {map[string]string{"beta/tools.py": "second"}, "beta ready"},
-				{map[string]string{"db/tools.py": "second"}, "alpha ready"},
+				{map[string]string{"alpha/tools.py": "second"}, "alpha: failed"}, {map[string]string{"beta/tools.py": "second"}, "beta: ready"},
+				{map[string]string{"db/tools.py": "second"}, "alpha: ready"},
 			},
 			want: "alpha[page] beta[] db[] alpha[page] alpha[page]",
 		},
@@ -1224,7 +1224,7 @@ func TestDevBuildsWhatASaveCallsFor(t *testing.T) {
 				return true
 			},
 			files: map[string]string{"alpha/package.json": `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-ui":"0.0.1"}}`},
-			saves: []save{{map[string]string{"alpha/tools.py": "second"}, "alpha ready"}, {map[string]string{"beta/tools.py": "second"}, "beta ready"}}, want: "alpha[page] alpha[page] alpha[page] beta[]",
+			saves: []save{{map[string]string{"alpha/tools.py": "second"}, "alpha: ready"}, {map[string]string{"beta/tools.py": "second"}, "beta: ready"}}, want: "alpha[page] alpha[page] alpha[page] beta[]",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1260,9 +1260,9 @@ func TestDevBuildsWhatASaveCallsFor(t *testing.T) {
 
 func TestDevShowsReloadDetailsOnlyWhenVerbose(t *testing.T) {
 	withReload(t, true, nil, func(t *testing.T, f *reloadFixture) {
-		f.save(map[string]string{"alpha/tools.py": "second"}, "alpha ready")
+		f.save(map[string]string{"alpha/tools.py": "second"}, "alpha: ready")
 		f.update(func() { f.reload = failInstall })
-		f.save(map[string]string{"alpha/tools.py": "third"}, "alpha failed: npm install: exit status 1\n"+failureTail)
+		f.save(map[string]string{"alpha/tools.py": "third"}, "alpha: failed: npm install: exit status 1\n"+failureTail)
 		ok(t, f.stop())
 		for _, hidden := range []string{installed, "npm error 404", "Timing ", "grant-secret", "alpha starting up"} {
 			if output := f.stdout.String() + f.stderr.String(); strings.Contains(output, hidden) {
@@ -1279,7 +1279,7 @@ func TestDevShowsReloadDetailsOnlyWhenVerbose(t *testing.T) {
 			t.Fatalf("session apps = %s; stdout=%q", apps, f.stdout.String())
 		}
 		f.update(func() { f.answers(failInstall, failInstall) })
-		f.save(map[string]string{"alpha/tools.py": "fourth"}, "alpha failed: npm install: exit status 1\n  npm error 404\n"+failureTail)
+		f.save(map[string]string{"alpha/tools.py": "fourth"}, "alpha: failed: npm install: exit status 1\n  npm error 404\n"+failureTail)
 		ok(t, f.stop())
 		f.update(func() { f.answers(failInstall) })
 		f.start("--detach", "--json", "--session", "gentle-otter-482", "alpha")
@@ -1291,10 +1291,10 @@ func TestDevShowsReloadDetailsOnlyWhenVerbose(t *testing.T) {
 func TestDevStartupInstallsNothingOnThisMachine(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	withReload(t, false, []map[string]string{{manifestFileName: alphaManifest + "  mount: /docs\n"}}, func(t *testing.T, f *reloadFixture) {
-		f.await(time.Second, func() bool { return strings.Contains(f.stdout.String(), "Starting") })
+		f.await(time.Second, func() bool { return strings.Contains(f.stdout.String(), "Session") })
 		f.update(func() { f.ready = true })
 		f.watching()
-		if stderr := f.stderr.String(); !strings.Contains(stderr, "alpha building\n") || strings.Index(stderr, "alpha ready in ") < strings.Index(stderr, "alpha building\n") {
+		if stderr := f.stderr.String(); !strings.Contains(stderr, "alpha: building\n") || strings.Index(stderr, "alpha: ready in ") < strings.Index(stderr, "alpha: building\n") {
 			t.Fatalf("stderr = %q", stderr)
 		}
 		if strings.Count(f.stdout.String(), "Browser  https://gentle-otter-482."+testHost+"/docs/\n") != 1 || !strings.Contains(f.stdout.String(), "\nReady\n") {
@@ -1310,7 +1310,7 @@ func TestDevStartupInstallsNothingOnThisMachine(t *testing.T) {
 
 func TestDevStartsASessionThatRecovers(t *testing.T) {
 	withReload(t, false, nil, func(t *testing.T, f *reloadFixture) {
-		f.await(time.Second, func() bool { return strings.Contains(f.stdout.String(), "Starting") })
+		f.await(time.Second, func() bool { return strings.Contains(f.stdout.String(), "Session") })
 		f.update(func() { f.unready = protocol.ReasonProgressDeadline })
 		f.await(time.Second, func() bool { return strings.Contains(f.stderr.String(), "remote deployment") })
 		f.update(func() { f.ready = true })
@@ -1348,7 +1348,7 @@ func TestDevPreDeployHookAndBindings(t *testing.T) {
 		if got := asks(startup, "gamma"); got != "[hook]" {
 			t.Fatalf("gamma startup options = %s", got)
 		}
-		f.save(map[string]string{"alpha/tools.py": "second"}, "gamma ready")
+		f.save(map[string]string{"alpha/tools.py": "second"}, "gamma: ready")
 		after := f.reloadRequests()[len(startup):]
 		if got := asks(after, "alpha"); got != "[hook page] [page]" {
 			t.Fatalf("alpha reload options = %s", got)
@@ -1356,12 +1356,12 @@ func TestDevPreDeployHookAndBindings(t *testing.T) {
 		if got := asks(after, "gamma"); got != "[hook]" {
 			t.Fatalf("gamma peer-reload options = %s", got)
 		}
-		f.save(map[string]string{"db/tools.py": "second"}, "db ready")
+		f.save(map[string]string{"db/tools.py": "second"}, "db: ready")
 		if strings.Contains(f.stderr.String(), "MCP types") || strings.Contains(f.stderr.String(), "forbidden") {
 			t.Fatalf("binding provider failed contract generation: stderr=%q", f.stderr.String())
 		}
 		started := len(f.reloadRequests())
-		f.save(map[string]string{manifestFileName: strings.Replace(files[manifestFileName], "./alpha\n", "./alpha\n  mount: /docs\n", 1)}, "db ready")
+		f.save(map[string]string{manifestFileName: strings.Replace(files[manifestFileName], "./alpha\n", "./alpha\n  mount: /docs\n", 1)}, "db: ready")
 		if got := asks(f.reloadRequests()[started:], "db"); got != "[]" {
 			t.Fatalf("db reload options after its pod may have changed = %s", got)
 		}
@@ -1518,7 +1518,7 @@ func TestDevReloadWithoutManifest(t *testing.T) {
 			f.dev()
 			defer func() { _ = f.stop() }()
 			f.watching()
-			f.save(map[string]string{"shared/orders/tools.py": "second"}, "orders ready")
+			f.save(map[string]string{"shared/orders/tools.py": "second"}, "orders: ready")
 		})
 	})
 }

@@ -40,10 +40,7 @@ const (
 	progressItemsID = "holon/items"
 )
 
-var (
-	spinnerFrames = [...]string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
-	progressGlyph = map[ansi.ProgramState]string{ansi.ProgramStateDone: "✓", ansi.ProgramStateError: "✗"}
-)
+var spinnerFrames = [...]string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
 type commandConfig struct {
 	manifest           manifestSpec
@@ -115,12 +112,12 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	if devOpts.json {
 		stdout = stderr
 	}
-	config.output.status("", deployingApps, ansi.ProgramStateWorking)
 	manager, err := NewClient(ctx, config.Auth)
 	if err != nil {
 		return err
 	}
 	defer manager.Close()
+	config.output.status("", deployingApps, ansi.ProgramStateWorking)
 	options := config.buildOptions(manager, protocol.DevHost)
 	var session, stored protocol.SessionResponse
 	bases := map[string]baseOverlay{}
@@ -157,14 +154,11 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 			dev.sent[app.Name] = heldSource{}
 		}
 	}
-	printStarting := func(name string) error {
-		if _, err := fmt.Fprintf(stdout, "Session  %s\n", name); err != nil {
-			return err
-		}
-		return config.output.endpoints(stdout, "Starting", manager, name, resolved.Apps, true)
+	printSession := func(name string) error {
+		return config.output.endpoints(stdout, "Session  "+name, manager, name, resolved.Apps)
 	}
 	if dev.session.Name != "" {
-		if err := printStarting(dev.session.Name); err != nil {
+		if err := printSession(dev.session.Name); err != nil {
 			return err
 		}
 	}
@@ -177,7 +171,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 		err = dev.update(ctx, request)
 	} else if err = manager.Call(ctx, protocol.DevHost, protocol.ToolCreateSession, request, &dev.session); err == nil {
 		dev.markBuilding(request.Apps)
-		err = printStarting(dev.session.Name)
+		err = printSession(dev.session.Name)
 	} else if status := HTTPStatus(err); status < http.StatusBadRequest || status >= http.StatusInternalServerError {
 		console, _ := protocol.HostOrigin(manager.baseURL, protocol.ConsoleHost, "")
 		err = fmt.Errorf("session creation outcome is unknown; inspect sessions at %s/?environment=%s before retrying: %w", console, protocol.ModeDevelopment, err)
@@ -208,7 +202,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 				Pages []protocol.SessionEndpoint `json:"pages"`
 			}{dev.session, pages})
 		}
-		if err := config.output.endpoints(stdout, "Ready", manager, dev.session.Name, resolved.Apps, false); err != nil {
+		if err := config.output.endpoints(stdout, "Ready", manager, dev.session.Name, resolved.Apps); err != nil {
 			return err
 		}
 		_, err = fmt.Fprintf(stdout, "Expires  %s\n", dev.session.ExpiresAt)
@@ -291,12 +285,12 @@ func terminalCondition(condition protocol.Condition) bool {
 
 func runDeploy(ctx context.Context, stdout io.Writer, config commandConfig) error {
 	defer config.output.measure("production", "deploy")()
-	config.output.status("", deployingApps, ansi.ProgramStateWorking)
 	manager, err := NewClient(ctx, config.Auth)
 	if err != nil {
 		return err
 	}
 	defer manager.Close()
+	config.output.status("", deployingApps, ansi.ProgramStateWorking)
 	current, err := manager.Session(ctx, protocol.ProductionName)
 	if err != nil && HTTPStatus(err) != http.StatusNotFound {
 		return err
@@ -316,7 +310,7 @@ func runDeploy(ctx context.Context, stdout io.Writer, config commandConfig) erro
 	}
 	desired.Revision = revision
 	for _, app := range desired.Apps {
-		config.output.building(app.Name, "")
+		config.output.building(app.Name, "deploying")
 	}
 	accepted, err := replaceExecution(ctx, manager, protocol.ProductionName, current, desired)
 	var ready protocol.SessionResponse
@@ -327,7 +321,7 @@ func runDeploy(ctx context.Context, stdout io.Writer, config commandConfig) erro
 		return err
 	}
 	config.output.finishApps(true)
-	return config.output.endpoints(stdout, "Ready", manager, ready.Name, resolved.Apps, false)
+	return config.output.endpoints(stdout, "Ready", manager, ready.Name, resolved.Apps)
 }
 
 // sourceRevision reads the source apps' checkout from [git status porcelain v2].
@@ -699,27 +693,32 @@ func (m *Client) DeleteSession(ctx context.Context, name, uid string, skip bool)
 	return errors.New("execution kept changing during deletion")
 }
 
+// progressRow is the latest that a command says of an app, or of itself under the name "".
 type progressRow struct {
 	message string
 	state   ansi.ProgramState
 	started time.Time
 }
 
+func (r progressRow) working() bool { return r.state == ansi.ProgramStateWorking }
+
+// progressOutput shows what a command does. On a terminal its rows stay below all that is printed, and elsewhere each
+// change of a row is a line.
 type progressOutput struct {
-	mu               sync.Mutex
-	stderr           io.Writer
-	tty              *os.File
-	verbose, json    bool
-	stop             chan struct{}
-	wg               sync.WaitGroup
-	frame, lines     int
-	rows             map[string]progressRow
-	found            map[string]string
-	preview, printed string
+	mu           sync.Mutex
+	stderr       io.Writer
+	tty          *os.File
+	verbose      bool
+	json         bool
+	frame, lines int
+	rows         map[string]progressRow
+	said         map[string]string
+	stop         chan struct{}
+	spinner      sync.WaitGroup
 }
 
 func newProgressOutput(stdout, stderr io.Writer, verbose bool) (*progressOutput, io.Writer) {
-	o := &progressOutput{stderr: stderr, verbose: verbose, rows: map[string]progressRow{}, found: map[string]string{}}
+	o := &progressOutput{stderr: stderr, verbose: verbose, rows: map[string]progressRow{}, said: map[string]string{}}
 	_, outTerm := terminalFile(stdout)
 	errFile, errTerm := terminalFile(stderr)
 	if !outTerm || !errTerm {
@@ -727,7 +726,7 @@ func newProgressOutput(stdout, stderr io.Writer, verbose bool) (*progressOutput,
 	}
 	o.tty, o.stop = errFile, make(chan struct{})
 	_, _ = io.WriteString(o.tty, ansi.HideCursor+ansi.ClearProgramStatusID("holon"))
-	o.wg.Go(func() {
+	o.spinner.Go(func() {
 		ticker := time.NewTicker(time.Second / 12)
 		defer ticker.Stop()
 		for {
@@ -736,12 +735,9 @@ func newProgressOutput(stdout, stderr io.Writer, verbose bool) (*progressOutput,
 				return
 			case <-ticker.C:
 				o.mu.Lock()
-				for _, r := range o.rows {
-					if r.state == ansi.ProgramStateWorking {
-						o.frame = (o.frame + 1) % len(spinnerFrames)
-						o.renderLocked("", "")
-						break
-					}
+				if slices.ContainsFunc(slices.Collect(maps.Values(o.rows)), progressRow.working) {
+					o.frame = (o.frame + 1) % len(spinnerFrames)
+					o.render("", "")
 				}
 				o.mu.Unlock()
 			}
@@ -766,71 +762,49 @@ func setProgramStatus(title, message string, state ansi.ProgramState) string {
 	return ansi.SetProgramStatus(ansi.ProgramStatus{App: "holon", ID: progressStatusID(title), Title: title, Message: message, State: state})
 }
 
-func (o *progressOutput) glyph(state ansi.ProgramState) string {
-	if state == ansi.ProgramStateWorking {
-		return spinnerFrames[o.frame]
-	}
-	return cmp.Or(progressGlyph[state], " ")
+func progressLine(name, message string) string {
+	return strings.TrimPrefix(name+": "+message, ": ") + "\n"
 }
 
-func (o *progressOutput) renderLocked(scrollback, osc string) {
-	var b strings.Builder
-	b.WriteString(o.preview)
+// render draws the rows again, below what scrollback adds above them.
+func (o *progressOutput) render(scrollback, osc string) {
+	if scrollback != "" && !strings.HasSuffix(scrollback, "\n") {
+		scrollback += "\n"
+	}
+	glyphs := map[ansi.ProgramState]string{ansi.ProgramStateWorking: spinnerFrames[o.frame], ansi.ProgramStateDone: "✓", ansi.ProgramStateError: "✗"}
+	var apps, command string
 	for _, name := range slices.Sorted(maps.Keys(o.rows)) {
+		row := o.rows[name]
+		line := cmp.Or(glyphs[row.state], " ") + " " + progressLine(name, row.message)
 		if name != "" {
-			r := o.rows[name]
-			_, _ = fmt.Fprintf(&b, "  %s %s  %s\n", o.glyph(r.state), name, r.message)
+			apps += "  " + line
+		} else if row.message != "" {
+			command = line
 		}
 	}
-	if head := o.rows[""]; head.message != "" {
-		_, _ = fmt.Fprintf(&b, "%s %s", o.glyph(head.state), head.message)
-	}
-	view := b.String()
-	var out strings.Builder
-	out.WriteString(ansi.SetModeSynchronizedOutput)
-	out.WriteByte('\r')
+	up := ""
 	if o.lines > 0 {
-		out.WriteString(ansi.CursorUp(o.lines))
+		up = ansi.CursorUp(o.lines)
 	}
-	out.WriteString(ansi.EraseScreenBelow)
-	if scrollback != "" {
-		out.WriteString(scrollback)
-		if !strings.HasSuffix(scrollback, "\n") {
-			out.WriteByte('\n')
-		}
-	}
-	out.WriteString(view)
-	out.WriteString(osc)
-	out.WriteString(ansi.ResetModeSynchronizedOutput)
-	_, _ = io.WriteString(o.tty, out.String())
+	_, _ = io.WriteString(o.tty, ansi.SetModeSynchronizedOutput+"\r"+up+ansi.EraseScreenBelow+scrollback+apps+command+osc+ansi.ResetModeSynchronizedOutput)
 	width, _, err := term.GetSize(int(o.tty.Fd()))
 	if err != nil || width <= 0 {
 		width = 80
 	}
-	o.lines = strings.Count(view, "\n")
-	for line := range strings.SplitSeq(view, "\n") {
-		if w := ansi.StringWidth(line); w > width {
-			o.lines += (w - 1) / width
-		}
-	}
-}
-
-func (o *progressOutput) emitLocked(ttyScroll, plain, osc string) {
-	if o.tty != nil {
-		o.renderLocked(ttyScroll, osc)
-	} else if plain != "" {
-		_, _ = io.WriteString(o.stderr, plain)
+	o.lines = 0
+	for line := range strings.Lines(apps + command) {
+		o.lines += max(1, (ansi.StringWidth(line)+width-1)/width)
 	}
 }
 
 func (o *progressOutput) Write(data []byte) (int, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.tty != nil {
-		o.renderLocked(string(data), "")
-		return len(data), nil
+	if o.tty == nil {
+		return o.stderr.Write(data)
 	}
-	return o.stderr.Write(data)
+	o.render(string(data), "")
+	return len(data), nil
 }
 
 // appChange is what became of an app. With --json, each is a line of JSON on stderr.
@@ -842,25 +816,38 @@ type appChange struct {
 	Output  string   `json:"output,omitempty"`
 }
 
-func (o *progressOutput) building(app, message string) {
+// set changes a row. What detail says of the change is printed below it.
+func (o *progressOutput) set(name, message string, state ansi.ProgramState, detail string, change *appChange) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.setLocked(app, message, ansi.ProgramStateWorking, "", &appChange{App: app, State: "building"})
+	last, shown := o.rows[name]
+	row := progressRow{message, state, last.started}
+	if row.working() && !last.working() {
+		row.started = time.Now()
+	}
+	if shown && row == last && detail == "" {
+		return
+	}
+	o.rows[name] = row
+	if detail != "" || o.tty == nil {
+		detail = progressLine(name, message) + detail
+	}
+	switch {
+	case o.tty != nil:
+		o.render(detail, setProgramStatus(name, message, state))
+	case o.json && change != nil:
+		_ = json.NewEncoder(o.stderr).Encode(change)
+	default:
+		_, _ = io.WriteString(o.stderr, detail)
+	}
 }
 
-func (o *progressOutput) finishApps(ok bool) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	for _, name := range slices.Sorted(maps.Keys(o.rows)) {
-		if r := o.rows[name]; name != "" && r.state == ansi.ProgramStateWorking {
-			if ok {
-				seconds := time.Since(r.started).Seconds()
-				o.setLocked(name, fmt.Sprintf("ready in %.1f s", seconds), ansi.ProgramStateDone, "", &appChange{App: name, State: "ready", Seconds: &seconds})
-			} else {
-				o.failedLocked(name, "", nil)
-			}
-		}
-	}
+func (o *progressOutput) status(name, message string, state ansi.ProgramState) {
+	o.set(name, message, state, "", nil)
+}
+
+func (o *progressOutput) building(app, message string) {
+	o.set(app, message, ansi.ProgramStateWorking, "", &appChange{App: app, State: "building"})
 }
 
 func (o *progressOutput) failed(app, reason, output string) {
@@ -868,47 +855,31 @@ func (o *progressOutput) failed(app, reason, output string) {
 	if !o.verbose {
 		lines = lines[max(0, len(lines)-10):]
 	}
+	var detail strings.Builder
+	for _, line := range lines {
+		detail.WriteString("  " + line + "\n")
+	}
+	o.set(app, strings.TrimSuffix("failed: "+reason, ": "), ansi.ProgramStateError, detail.String(),
+		&appChange{App: app, State: "failed", Reason: reason, Output: strings.Join(lines, "\n")})
+}
+
+func (o *progressOutput) finishApps(ok bool) {
 	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.failedLocked(app, reason, lines)
+	rows := maps.Clone(o.rows)
+	o.mu.Unlock()
+	for _, app := range slices.Sorted(maps.Keys(rows)) {
+		switch {
+		case app == "" || !rows[app].working():
+		case ok:
+			seconds := time.Since(rows[app].started).Seconds()
+			o.set(app, fmt.Sprintf("ready in %.1f s", seconds), ansi.ProgramStateDone, "", &appChange{App: app, State: "ready", Seconds: &seconds})
+		default:
+			o.failed(app, "", "")
+		}
+	}
 }
 
-func (o *progressOutput) failedLocked(app, reason string, output []string) {
-	message := strings.TrimSuffix("failed: "+reason, ": ")
-	detail := ""
-	if len(output) > 0 {
-		detail = app + " " + message + "\n  " + strings.Join(output, "\n  ") + "\n"
-	}
-	o.setLocked(app, message, ansi.ProgramStateError, detail, &appChange{App: app, State: "failed", Reason: reason, Output: strings.Join(output, "\n")})
-}
-
-func (o *progressOutput) status(name, message string, state ansi.ProgramState) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.setLocked(name, message, state, "", nil)
-}
-
-func (o *progressOutput) setLocked(name, message string, state ansi.ProgramState, detail string, change *appChange) {
-	prev, shown := o.rows[name]
-	if detail == "" && shown && prev.message == message && prev.state == state {
-		return
-	}
-	started := prev.started
-	if state == ansi.ProgramStateWorking && prev.state != ansi.ProgramStateWorking {
-		started = time.Now()
-	}
-	o.rows[name] = progressRow{message, state, started}
-	plain := detail
-	if plain == "" && message != "" {
-		plain = strings.TrimSpace(name+" "+message) + "\n"
-	}
-	if o.json && change != nil {
-		data, _ := json.Marshal(change)
-		plain = string(data) + "\n"
-	}
-	o.emitLocked(detail, plain, setProgramStatus(name, message, state))
-}
-
+// problem shows err in a row of its own until it is over.
 func (o *progressOutput) problem(name string, err error) {
 	if err != nil {
 		o.status(name, err.Error(), ansi.ProgramStateError)
@@ -916,43 +887,51 @@ func (o *progressOutput) problem(name string, err error) {
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if _, shown := o.rows[name]; shown {
-		delete(o.rows, name)
-		o.emitLocked("", strings.TrimSpace(name+" ok")+"\n", ansi.ClearProgramStatusID(progressStatusID(name)))
+	if _, shown := o.rows[name]; !shown {
+		return
 	}
+	delete(o.rows, name)
+	if o.tty != nil {
+		o.render("", ansi.ClearProgramStatusID(progressStatusID(name)))
+	} else {
+		_, _ = io.WriteString(o.stderr, progressLine(name, "ok"))
+	}
+}
+
+// fresh reports whether text is not the last that was said of a subject, and takes it as said.
+func (o *progressOutput) fresh(subject, text string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	last := o.said[subject]
+	o.said[subject] = text
+	return text != last
 }
 
 func (o *progressOutput) findings(app string, findings []typegen.Finding) {
 	var text strings.Builder
 	for _, f := range findings {
-		fmt.Fprintf(&text, "%s: %s\n", app, f.Message)
+		text.WriteString(progressLine(app, f.Message))
 	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if s := text.String(); o.found[app] != s {
-		o.found[app] = s
-		o.emitLocked(s, s, "")
+	if o.fresh("findings of "+app, text.String()) {
+		_, _ = io.WriteString(o, text.String())
 	}
 }
 
 // notices prints each notice once, and again when what it tells of happens again.
 func (o *progressOutput) notices(compute sessionCompute) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
 	for _, app := range compute.Apps {
 		for _, n := range app.Notices {
-			key := app.App + " " + n.Phase + " " + n.Reason
-			if at, shown := o.found[key]; !shown || at != n.LastAt {
-				o.found[key] = n.LastAt
-				o.emitLocked(n.text()+"\n", n.text()+"\n", "")
+			if o.fresh("notice "+app.App+" "+n.Phase+" "+n.Reason, n.LastAt+" "+n.text()) {
+				_, _ = io.WriteString(o, n.text()+"\n")
 			}
 		}
 	}
 }
 
-func (o *progressOutput) endpoints(stdout io.Writer, heading string, manager *Client, name string, apps []manifestApp, provisional bool) error {
+// endpoints prints heading, and under it where the apps are, unless that has not changed since it was last printed.
+func (o *progressOutput) endpoints(stdout io.Writer, heading string, manager *Client, name string, apps []manifestApp) error {
 	audience, err := manager.sessionAudience(name)
-	if err != nil || len(apps) == 0 {
+	if err != nil {
 		return err
 	}
 	block := fmt.Appendf(nil, "  MCP tools (all apps)  %s\n", audience+protocol.MCPPath)
@@ -967,25 +946,10 @@ func (o *progressOutput) endpoints(stdout io.Writer, heading string, manager *Cl
 		}
 		block = fmt.Appendf(block, "    MCP      %s\n", audience+protocol.AppPath(app.Name))
 	}
-	summary := string(append(block, '\n'))
-	text := "\n" + heading + "\n" + summary
-	o.mu.Lock()
-	if o.tty != nil {
-		if provisional {
-			o.preview = text
-			o.renderLocked("", "")
-		} else {
-			o.preview = ""
-			o.renderLocked(text, "")
-		}
-		o.mu.Unlock()
-		return nil
+	text := heading + "\n"
+	if o.fresh("endpoints", string(block)) {
+		text = "\n" + text + string(block) + "\n"
 	}
-	if summary == o.printed {
-		text = heading + "\n"
-	}
-	o.printed = summary
-	o.mu.Unlock()
 	_, err = io.WriteString(stdout, text)
 	return err
 }
@@ -995,25 +959,20 @@ func (o *progressOutput) finish(err error, message string) {
 		return
 	}
 	close(o.stop)
-	o.wg.Wait()
-	state := ansi.ProgramStateDone
-	if errors.Is(err, context.Canceled) {
-		state, message = ansi.ProgramStateIdle, "Canceled"
-	} else if err != nil {
-		// The status is one line. The command prints the whole error under it, with whatever stands under its first line.
-		state = ansi.ProgramStateError
-		message, _, _ = strings.Cut(err.Error(), "\n")
-	}
+	o.spinner.Wait()
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	preview := o.preview
-	o.preview, o.rows[""] = "", progressRow{message: message, state: state}
-	for name, r := range o.rows {
-		if name != "" && r.state == ansi.ProgramStateWorking {
-			o.rows[name] = progressRow{message: "not updated", state: ansi.ProgramStateIdle}
-		}
+	last := progressRow{message: message, state: ansi.ProgramStateDone}
+	if errors.Is(err, context.Canceled) {
+		last = progressRow{message: "Canceled", state: ansi.ProgramStateIdle}
+	} else if err != nil {
+		// The command prints the error itself.
+		last = progressRow{state: ansi.ProgramStateError}
+		message, _, _ = strings.Cut(err.Error(), "\n")
 	}
-	o.renderLocked(preview, "\n"+ansi.ClearProgramStatusID(progressItemsID)+setProgramStatus("", message, state)+ansi.ShowCursor)
+	maps.DeleteFunc(o.rows, func(_ string, row progressRow) bool { return row.working() })
+	o.rows[""] = last
+	o.render("", ansi.ClearProgramStatusID(progressItemsID)+setProgramStatus("", cmp.Or(last.message, message), last.state)+ansi.ShowCursor)
 }
 
 func (o *progressOutput) logs() io.Writer {
