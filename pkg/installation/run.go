@@ -140,7 +140,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 		return err
 	}
 	dev := &devLoop{
-		buildOptions: options, originFlag: config.Auth.Origin, apps: config.apps, watch: config.watch, manifest: resolved, started: time.Now(), sources: map[string]string{}, retyped: map[string]int{},
+		buildOptions: options, originFlag: config.Auth.Origin, apps: config.apps, watch: config.watch, manifest: resolved, started: time.Now(), sources: map[string]string{},
 		session: session, attached: devOpts.ttl == nil, bases: map[string]baseOverlay{}, uploads: map[string]*imageUpload{}, sent: map[string]heldSource{}, hooked: map[string]string{},
 		prepared: map[string]*typegen.Prepared{}, served: map[string]bool{},
 	}

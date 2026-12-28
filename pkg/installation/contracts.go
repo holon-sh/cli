@@ -44,8 +44,8 @@ func contractSource(files map[string]sourceFile, page []string) string {
 	return source
 }
 
-// keepContract keeps served, which app answered from the source that this run last sent, for the expectedContract of a
-// later run.
+// keepContract keeps served, which app answered from the source that this run last sent, for a later run to start the
+// app with.
 func (d *devLoop) keepContract(app manifestApp, served *typegen.Served) {
 	source := d.sources[app.Name]
 	if source == "" || served == nil {
@@ -61,46 +61,34 @@ func (d *devLoop) keepContract(app manifestApp, served *typegen.Served) {
 	}
 }
 
-// expectedContract returns the contract that app served when it last ran from the source that it has now, or nil if none
-// is kept. The app may answer otherwise this time, as its contract can also depend on what only its pod knows, such as
-// the versions that an install without a lockfile picks and the pod's environment, and on the contracts of the apps that
-// it requires. So what is made with this has to be checked against what the app then answers.
-func (d *devLoop) expectedContract(ctx context.Context, app manifestApp) *typegen.Served {
+// startExpecting starts app with the clients and the page that go with the contract that it served when it last ran from
+// the source that it has now, and reports whether it runs. The app may answer otherwise this time, as its contract can
+// also depend on what only its pod knows, such as the versions that an install without a lockfile picks and the pod's
+// environment, and on the contracts of the apps that it requires. So what is made with the contract has to be checked
+// against what the app then answers. If no such contract is kept, or the app does not start with it, everything is left,
+// the report included, to a start without one, and a contract that the app did not start with is kept no longer.
+func (d *devLoop) startExpecting(ctx context.Context, app manifestApp) bool {
 	var kept keptContract
 	data, err := clientutil.ReadRegularFile(d.manager.contractPath(app), "", typegen.MaxContractBytes)
 	if err != nil || json.Unmarshal(data, &kept) != nil || kept.Format != contractFormat {
-		return nil
+		return false
 	}
-	root, err := os.MkdirTemp("", "holon-source-")
+	root, fp, err := copySource(app)
 	if err != nil {
-		return nil
+		return false
 	}
 	defer func() { _ = os.RemoveAll(root) }()
-	var steps recipe.Recipe
-	var files map[string]sourceFile
-	if _, err = snapshotSource(app, root); err == nil {
-		steps, err = recipe.Read(os.DirFS(root), recipe.Development)
+	if steps, files, err := readSource(ctx, app.Name, root); err != nil || contractSource(files, steps.Page) != kept.Source {
+		return false
 	}
-	if err == nil {
-		files, err = listSource(root)
-	}
-	if err == nil {
-		err = digestFiles(ctx, files)
-	}
-	if err != nil || contractSource(files, steps.Page) != kept.Source {
-		return nil
-	}
-	return kept.Served
-}
-
-// startExpecting starts app with the clients and the page that go with contract, and reports whether it runs. If not, it
-// leaves everything, the report included, to a start without them, and contract is kept no longer.
-func (d *devLoop) startExpecting(ctx context.Context, app manifestApp, contract *typegen.Served) bool {
 	before, served := d.prepared[app.Name], d.served[app.Name]
-	prepared, err := prepareContracts(ctx, []manifestApp{app}, d.session.Apps, d.buildOptions, d.session.Name, map[string]*typegen.Served{app.Name: contract}, nil)
+	prepared, err := prepareContracts(ctx, []manifestApp{app}, d.session.Apps, d.buildOptions, d.session.Name, map[string]*typegen.Served{app.Name: kept.Served}, nil)
 	if err == nil {
 		d.prepared[app.Name], d.served[app.Name] = prepared, true
-		err = d.reloadApp(ctx, app)
+		// The copy that the kept contract was checked against is the one to send.
+		done := d.output.measure(app.Name, "reload")
+		err = d.reloadFrom(ctx, app, root, fp)
+		done()
 	}
 	if err != nil {
 		d.prepared[app.Name], d.served[app.Name] = before, served

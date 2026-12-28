@@ -279,7 +279,6 @@ type devLoop struct {
 	prepared           map[string]*typegen.Prepared
 	served             map[string]bool
 	sources            map[string]string // the contractSource that this run last started each app from
-	retyped            map[string]int    // how often an app's page was built with other types than the app had
 	unlock             func()
 }
 
@@ -648,8 +647,7 @@ restart:
 				}
 				// The next pass reads the contract that the app then serves, and reloads it if that is not the expected one.
 				if _, tried := expecting[app.Name]; !tried && served[app.Name] == nil {
-					contract := d.expectedContract(ctx, app)
-					if expecting[app.Name] = contract != nil && d.startExpecting(ctx, app, contract); expecting[app.Name] {
+					if expecting[app.Name] = d.startExpecting(ctx, app); expecting[app.Name] {
 						progressed = true
 						continue
 					}
@@ -687,8 +685,10 @@ restart:
 			}
 			for _, app := range apps {
 				if app.Path != "" {
-					if expecting[app.Name] && d.sent[app.Name].page && !prepared.SameClients(app.Name, d.prepared[app.Name]) {
-						d.retyped[app.Name]++
+					if sent := d.sent[app.Name]; expecting[app.Name] && sent.page && !prepared.SameClients(app.Name, d.prepared[app.Name]) {
+						// The digests leave types out, so they do not tell that the page is to be built again.
+						sent.files = ""
+						d.sent[app.Name] = sent
 					}
 					d.prepared[app.Name], d.served[app.Name] = prepared, served[app.Name] != nil
 				}
@@ -731,15 +731,42 @@ func (d *devLoop) reload(ctx context.Context, apps []manifestApp) bool {
 
 func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	defer d.output.measure(app.Name, "reload")()
-	root, err := os.MkdirTemp("", "holon-source-")
+	root, fp, err := copySource(app)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = os.RemoveAll(root) }()
-	fp, err := snapshotSource(app, root)
-	if err != nil {
-		return err
+	return d.reloadFrom(ctx, app, root, fp)
+}
+
+// copySource copies app's source into a directory of its own, which the caller removes, and returns it with what
+// snapshotSource returns of the copy.
+func copySource(app manifestApp) (root, fp string, err error) {
+	if root, err = os.MkdirTemp("", "holon-source-"); err != nil {
+		return "", "", err
 	}
+	if fp, err = snapshotSource(app, root); err != nil {
+		_ = os.RemoveAll(root)
+		return "", "", err
+	}
+	return root, fp, nil
+}
+
+// readSource returns the recipe of the app whose source root holds, and the source's files with their digests.
+func readSource(ctx context.Context, app, root string) (recipe.Recipe, map[string]sourceFile, error) {
+	steps, err := recipe.Read(os.DirFS(root), recipe.Development)
+	if err != nil {
+		return recipe.Recipe{}, nil, fmt.Errorf("%s: %w", app, err)
+	}
+	files, err := listSource(root)
+	if err == nil {
+		err = digestFiles(ctx, files)
+	}
+	return steps, files, err
+}
+
+// reloadFrom has app's pod run the copy of the app's source that copySource made in root, with fp.
+func (d *devLoop) reloadFrom(ctx context.Context, app manifestApp, root, fp string) error {
 	if prepared := d.prepared[app.Name]; prepared != nil {
 		if err := prepared.WriteClients(app.Name, root); err != nil {
 			return err
@@ -753,9 +780,9 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	if err := checkSourceEntry(app, root); err != nil {
 		return err
 	}
-	steps, err := recipe.Read(os.DirFS(root), recipe.Development)
+	steps, files, err := readSource(ctx, app.Name, root)
 	if err != nil {
-		return fmt.Errorf("%s: %w", app.Name, err)
+		return err
 	}
 	// The pod restarts the app for a page it is asked to build, so an app without a page does not ask. A mount asks it to
 	// serve the page instead, for as long as the page is being developed.
@@ -763,20 +790,9 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	if d.attached && reload.Page && len(steps.Serve) != 0 {
 		reload.Mount = browserURL("", app.resolved.App)
 	}
-	files, err := listSource(root)
-	if err != nil {
-		return err
-	}
-	if err := digestFiles(ctx, files); err != nil {
-		return err
-	}
 	next := heldSource{page: reload.Page, mount: reload.Mount}
 	if next.files, next.pageFiles, err = digestSource(files, steps.Page); err != nil {
 		return err
-	}
-	if builds := d.retyped[app.Name]; builds != 0 {
-		// The digests leave types out, so they do not tell that the page is to be built again.
-		next.files += fmt.Sprintf(" retyped %d", builds)
 	}
 	last := d.sent[app.Name]
 	page := last.changesPage(next)
