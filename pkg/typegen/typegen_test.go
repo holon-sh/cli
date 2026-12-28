@@ -673,9 +673,6 @@ func TestParseAndRequiredSources(t *testing.T) {
 			}
 		})
 	}
-	if _, err := RequiredSource("docs", mcpregistry.Requirement{}, Path{}); err == nil {
-		t.Fatal("RequiredSource accepted a requirement with no server")
-	}
 }
 
 func TestAppConsumerFindsTheOwnServer(t *testing.T) {

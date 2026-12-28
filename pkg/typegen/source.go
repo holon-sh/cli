@@ -426,7 +426,7 @@ func RequiredSource(alias string, r mcpregistry.Requirement, p Path) (Source, er
 	case r.Name != "":
 		source.Server, err = Registry(r.RegistryRef), validRegistryRef(r.RegistryRef)
 	default:
-		return source, fmt.Errorf("dependency %s %w", alias, ErrNoServer)
+		source.Server = Installed(alias)
 	}
 	return source, err
 }
