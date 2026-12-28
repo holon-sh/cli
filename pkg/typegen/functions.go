@@ -394,15 +394,17 @@ type goFunction struct {
 var goFunctions = parseTemplate(`package {{.Package}}
 
 import (
+	"cmp"
 	"context"
 	{{if or .JSON .Tasks .Events}}"encoding/json"{{end}}
 	{{if .NeedFileHelper}}"errors"{{end}}
 	{{if or .Reads .Events}}"iter"{{end}}
 	{{if or .Tasks .Events}}"reflect"{{end}}
+	"strings"
 
 	holon "`+GoRuntimeModule+`"
 	{{if .Files}}files "`+GoRuntimeModule+`/files"{{end}}
-	{{if .MCP}}"github.com/modelcontextprotocol/go-sdk/mcp"{{end}}
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // Connect opens a Client for the {{.Alias}} dependency.
@@ -412,6 +414,17 @@ func Connect(ctx context.Context, opts ...holon.ConnectOption) (*Client, error) 
 		return nil, err
 	}
 	return &Client{Caller: session}, nil
+}
+
+// Unwrap makes a function that returns e refuse its own caller with what the app said, or with what it asks.
+func (e *Error) Unwrap() error {
+	asks := e.Error()
+	for _, asked := range e.Result.InputRequests {
+		if question, ok := asked.(*mcp.ElicitParams); ok {
+			asks += strings.TrimRight(": "+question.Message+" "+question.URL, " ")
+		}
+	}
+	return &holon.ToolError{Message: cmp.Or(Text(e.Result), asks)}
 }
 {{if or .Tasks .Events}}
 func normalized(input any) (any, error) {
@@ -740,14 +753,13 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 	methods := client.methods()
 	unwrap := map[string]goUnwrap{}
 	data := struct {
-		Package, Alias              string
-		JSON, MCP, Files            bool
-		NeedVoid, NeedFileHelper    bool
-		Tasks, Reads, Events        []goFunction
+		Package, Alias           string
+		JSON, Files              bool
+		NeedVoid, NeedFileHelper bool
+		Tasks, Reads, Events     []goFunction
 	}{Package: client.Name.Name, Alias: alias}
 	use := func(m goFunction) {
 		data.NeedVoid = data.NeedVoid || m.Void
-		data.MCP = data.MCP || strings.Contains(m.Output, "mcp.")
 		data.Files = data.Files || strings.Contains(m.Output, "files.")
 		data.JSON = data.JSON || strings.Contains(m.Output, "json.")
 	}
@@ -800,7 +812,6 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 		data.Events = append(data.Events, method)
 		use(method)
 	}
-	data.MCP = data.MCP || len(data.Tasks) > 0 || data.NeedFileHelper
 	data.Files = data.Files || data.NeedFileHelper
 
 	rewritten, err := rewriteGoClient(s.files[pkg+"/client.go"], eventWire, unwrap)
