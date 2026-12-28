@@ -54,6 +54,7 @@ type reloadFixture struct {
 	ready, ambiguous, failSave bool
 	opens, puts                []http.HandlerFunc // answer the next requests to open and to fill an upload in the registry's place
 	reload                     http.HandlerFunc   // answers the next reload in the pod's place
+	environment                *strings.Replacer  // changes the contracts that apps answer with, whatever their source
 	outage                     map[string]bool
 	updates, creates, revision int
 	served                     []protocol.App
@@ -137,6 +138,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 		running, runningOK := f.running[app]
 		binding := slices.ContainsFunc(f.served, func(s protocol.App) bool { return s.Name == app && s.Binding })
 		inherited := slices.ContainsFunc(f.served, func(s protocol.App) bool { return s.Name == app && s.Inherited })
+		environment := cmp.Or(f.environment, strings.NewReplacer())
 		f.mu.Unlock()
 		if binding {
 			w.WriteHeader(http.StatusForbidden)
@@ -152,7 +154,8 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 			return
 		}
 		tools := string(running.files["tools.py"])
-		writeJSON(w, json.RawMessage(strings.NewReplacer(`"lookup"`, `"lookup_`+tools+`"`, `"description":"alpha"`, `"description":"`+tools+`"`).Replace(servedContract)))
+		contract := strings.NewReplacer(`"lookup"`, `"lookup_`+tools+`"`, `"description":"alpha"`, `"description":"`+tools+`"`).Replace(servedContract)
+		writeJSON(w, json.RawMessage(environment.Replace(contract)))
 	}, protocol.ToolGetAppContract)
 	session := func() protocol.SessionResponse {
 		condition := protocol.Condition{Type: protocol.ConditionReady, Status: "True", Reason: "Ready"}
@@ -1146,6 +1149,77 @@ func TestDevSendsOwnClientOnFirstStart(t *testing.T) {
 			t.Fatalf("alpha sends = %d, want unread holon/apps client on first send and lookup on last send", len(alphaSends))
 		}
 	})
+}
+
+func TestDevStartsAnAppAsTheLastSessionLeftIt(t *testing.T) {
+	const finding = ": has no outputSchema\n"
+	files := map[string]string{
+		manifestFileName:       gammaManifest,
+		"alpha/pyproject.toml": alphaProject + "dependencies = [\"holon-sh\"]\n",
+		"gamma/server.json":    serverJSON("gamma", `"requires":{"alpha":{}}`),
+		"gamma/server.ts":      "import { apps } from \"#holon-sh\";\nimport { McpServer } from \"@modelcontextprotocol/server\";\n",
+		"gamma/package.json":   `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`,
+	}
+	for _, tc := range []struct {
+		name          string
+		save, between map[string]string
+		pod           func(*reloadFixture)
+		args          []string
+		asks          string
+		tool          string // the one that the app answers with in the end
+	}{
+		{name: "with its client and its page at once", asks: "[hook page/alpha/]"},
+		{name: "also after a save of its page alone", save: map[string]string{"alpha/ui/index.html": "second"}, asks: "[hook page/alpha/]"},
+		{name: "also for a session that outlives the command", args: []string{"--detach"}, asks: "[hook page]"},
+		{name: "but not if its source has changed since", between: map[string]string{"alpha/tools.py": "second"}, asks: "[hook] [page/alpha/]", tool: "lookup_second"},
+		{
+			name: "and reloads it if it answers something else now", asks: "[hook page/alpha/] [page/alpha/]", tool: "lookup_moved",
+			pod: func(f *reloadFixture) { f.environment = strings.NewReplacer("lookup_first", "lookup_moved") },
+		},
+		{name: "and as in a first session if it does not start so", pod: func(f *reloadFixture) { f.answers(failInstall) }, asks: "[hook page/alpha/] [hook] [page/alpha/]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withReload(t, true, []map[string]string{pagedApp, files}, func(t *testing.T, f *reloadFixture) {
+				if got := asks(f.reloadRequests(), "alpha"); got != "[hook] [page/alpha/]" {
+					t.Fatalf("the first session asked for %s", got)
+				}
+				if tc.save != nil {
+					f.save(tc.save, "alpha ready")
+				}
+				ok(t, f.stop())
+				for _, record := range must(filepath.Glob(filepath.Join(f.harness.run.Auth.ConfigDir, "remotes", "*.dev-session")))(t) {
+					ok(t, os.Remove(record))
+				}
+				testfiles.Write(t, f.root, tc.between)
+				if tc.pod != nil {
+					f.update(func() { tc.pod(f) })
+				}
+				sent := len(f.reloadRequests())
+				f.start(tc.args...)
+				f.await(time.Second, func() bool { return strings.Contains(f.stdout.String(), "\nReady\n") })
+				ok(t, f.stop())
+				reloads, stderr := f.reloadRequests()[sent:], f.stderr.String()
+				if got := asks(reloads, "alpha"); got != tc.asks || f.creates != 2 {
+					t.Fatalf("session %d asked for %s, want %s; stderr=%q", f.creates, got, tc.asks, stderr)
+				}
+				if got := asks(reloads, "gamma"); got != "[]" {
+					t.Fatalf("the app that requires alpha was sent %s", got)
+				}
+				tool := cmp.Or(tc.tool, "lookup_first")
+				for app, slot := range map[string]string{"alpha": "holon/apps", "gamma": "generated/holon-sh"} {
+					if !hasClient(f.running[app].files, slot, tool) {
+						t.Errorf("%s runs without a client of %s", app, tool)
+					}
+				}
+				if client := testfiles.Read(t, f.root, "alpha/generated/holon-ui/index.mjs"); !strings.Contains(client, tool) {
+					t.Errorf("the page's client on this machine is %s", client)
+				}
+				if strings.Contains(stderr, "failed") || strings.Count(stderr, "alpha: "+tool+finding) != 1 || strings.Count(stderr, finding) != 2 {
+					t.Errorf("stderr = %q", stderr)
+				}
+			})
+		})
+	}
 }
 
 func TestDevReloadsChangedSourcePathBeforeCheckingImageExpects(t *testing.T) {

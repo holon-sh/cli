@@ -2,8 +2,10 @@ package installation
 
 import (
 	"archive/tar"
+	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -278,7 +280,14 @@ type devLoop struct {
 	hooked             map[string]string
 	prepared           map[string]*typegen.Prepared
 	served             map[string]bool
+	known              map[string]knownContract
 	unlock             func()
+}
+
+// knownContract is what an app answered with, and the source that it runs from. The contract is nil until it is read.
+type knownContract struct {
+	Source   string          `json:"source"`
+	Contract *typegen.Served `json:"contract"`
 }
 
 // heldSource is what an app's pod was last sent. It is empty for an app that an earlier run sent.
@@ -610,6 +619,47 @@ func (d *devLoop) clearSeeded() bool {
 	return len(d.sent) != seeded
 }
 
+func (d *devLoop) contractPath(app string) string {
+	name := digest.FromString(d.manager.baseURL + "\x00" + app).Encoded()
+	return filepath.Join(filepath.Dir(d.manager.statePath), name+".dev-contract")
+}
+
+// remember notes what is known of the app, for this run and for a later one that starts the app in a new session.
+func (d *devLoop) remember(app string, known knownContract) {
+	d.known[app] = known
+	if known.Source == "" || known.Contract == nil {
+		return
+	}
+	data, err := json.Marshal(known)
+	if held, _ := os.ReadFile(d.contractPath(app)); err == nil && !bytes.Equal(held, data) {
+		_ = writePrivateFile(d.contractPath(app), true, data)
+	}
+}
+
+// startAsBefore starts an app that does not run yet with what its contract decides, which is its own client and its page,
+// and reports whether it did. It takes the contract that the app last answered with, if the source has not changed since.
+// The caller still reads what the app answers now, and reloads the app if that is something else.
+func (d *devLoop) startAsBefore(ctx context.Context, app manifestApp) bool {
+	var known knownContract
+	data, err := os.ReadFile(d.contractPath(app.Name))
+	if err != nil || json.Unmarshal(data, &known) != nil || known.Contract == nil {
+		return false
+	}
+	if source, err := snapshotSource(app, ""); err != nil || source != known.Source {
+		return false
+	}
+	// The user is told of problems in the contract that the app answers with now, and not of any in this one.
+	options := d.buildOptions
+	options.output, _ = newProgressOutput(nil, io.Discard, false)
+	served := map[string]*typegen.Served{app.Name: known.Contract}
+	prepared, err := prepareContracts(ctx, []manifestApp{app}, d.session.Apps, options, d.session.Name, served, nil)
+	if err != nil {
+		return false
+	}
+	d.prepared[app.Name], d.served[app.Name] = prepared, true
+	return d.reloadApp(ctx, app) == nil
+}
+
 func (d *devLoop) generate(ctx context.Context) error {
 	failed := map[string]bool{}
 restart:
@@ -622,6 +672,7 @@ restart:
 			if sent, running := d.sent[app.Name]; running && !app.resolved.Binding {
 				if answer, err := d.manager.appContract(ctx, d.session.Name, app.Name); err == nil {
 					served[app.Name] = answer
+					d.remember(app.Name, knownContract{d.known[app.Name].Source, answer})
 				} else if sent != (heldSource{}) {
 					return fmt.Errorf("%s: %w", app.Name, err)
 				}
@@ -642,6 +693,10 @@ restart:
 			progressed := false
 			for _, app := range d.manifest.Apps {
 				if !pending[app.Name] || blocked(app) {
+					continue
+				}
+				if served[app.Name] == nil && d.startAsBefore(ctx, app) {
+					progressed = true
 					continue
 				}
 				prepared, err := prepareContracts(ctx, []manifestApp{app}, d.session.Apps, d.buildOptions, d.session.Name, served, nil)
@@ -724,6 +779,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	if err != nil {
 		return err
 	}
+	source := fp
 	if prepared := d.prepared[app.Name]; prepared != nil {
 		if err := prepared.WriteClients(app.Name, root); err != nil {
 			return err
@@ -784,6 +840,12 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp) error {
 	} else {
 		d.hooked[app.Name] = fp
 	}
+	known := d.known[app.Name]
+	if known.Source != source && !page {
+		known.Contract = nil
+	}
+	known.Source = source
+	d.remember(app.Name, known)
 	_, _ = io.WriteString(d.output.logs(), result.Output)
 	return nil
 }
