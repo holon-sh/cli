@@ -325,96 +325,66 @@ func TestConcurrentProductionChanges(t *testing.T) {
 	}
 }
 
-func TestReplaceExecutionWaitsOnActiveLifecycle(t *testing.T) {
-	t.Parallel()
-	app := func(name, version string) protocol.App {
-		return protocol.App{Name: name, Remote: &protocol.Remote{URL: "https://" + name + ".example/" + version}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}
+func TestReplaceExecutionConflicts(t *testing.T) {
+	app := func(name, version string, requires ...string) protocol.App {
+		return protocol.App{Name: name, Remote: &protocol.Remote{URL: "https://example.com/" + version}, Requires: requires}
 	}
-	hostedV1, hostedV2, hostedV3 := app("hosted", "v1"), app("hosted", "v2"), app("hosted", "v3")
-	otherV1, otherV2 := app("other", "v1"), app("other", "v2")
-	sess := func(rev int64, apps []protocol.App, phase string) protocol.SessionResponse {
+	session := func(revision, phase, hosted, worker, other string) protocol.SessionResponse {
 		s := protocol.SessionResponse{
-			Name: protocol.ProductionName, UID: "production-uid", Generation: rev, Revision: strconv.FormatInt(rev, 10), Apps: apps,
-			Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}},
+			Name: protocol.ProductionName, UID: "production-uid", Revision: revision,
+			Apps: []protocol.App{app("hosted", hosted, "worker"), app("worker", worker), app("other", other)},
 		}
 		if phase != "" {
-			s.Operation = &protocol.LifecycleOperation{ID: "other-op"}
-			s.Lifecycle = &protocol.LifecycleStatus{ID: "other-op", Phase: phase}
+			s.Operation, s.Lifecycle = &protocol.LifecycleOperation{ID: "op"}, &protocol.LifecycleStatus{ID: "op", Phase: phase}
 		}
 		return s
 	}
-
+	const running, succeeded, failed = "Running", protocol.PhaseSucceeded, protocol.PhaseFailed
+	var unread protocol.SessionResponse
 	for _, tc := range []struct {
-		name                      string
-		duringConflict, afterWait protocol.SessionResponse
-		wantErr                   string
-		wantUpdates               int
+		name          string
+		status        int
+		during, after protocol.SessionResponse
+		want, writes  string // writes holds the revision that each update expected
 	}{
-		{"unrelated active lifecycle succeeds then retry commits", sess(2, []protocol.App{hostedV1, otherV2}, "Running"), sess(3, []protocol.App{hostedV1, otherV2}, protocol.PhaseSucceeded), "", 2},
-		{"conflicting app changed during active lifecycle aborts", sess(2, []protocol.App{hostedV2, otherV1}, "Running"), sess(3, []protocol.App{hostedV2, otherV1}, ""), "another deploy changed hosted", 1},
-		{"desired state already live after wait succeeds", sess(2, []protocol.App{hostedV3, otherV1}, "Running"), sess(3, []protocol.App{hostedV3, otherV1}, protocol.PhaseSucceeded), "", 1},
-		{"failed lifecycle does not wait", sess(2, []protocol.App{hostedV1, otherV1}, protocol.PhaseFailed), protocol.SessionResponse{}, "Conflict", 1},
-		{"non-lifecycle conflict fails immediately", sess(1, []protocol.App{hostedV1, otherV1}, ""), protocol.SessionResponse{}, "Conflict", 1},
+		{"another app changes", 409, session("2", running, "v1", "v1", "v2"), session("3", succeeded, "v1", "v1", "v2"), "<nil>", "13"},
+		{"the app changes", 409, session("2", running, "v2", "v1", "v1"), session("3", "", "v2", "v1", "v1"), "another deploy changed hosted while", "1"},
+		{"the update goes live", 409, session("2", running, "v3", "v1", "v1"), session("3", succeeded, "v3", "v1", "v1"), "<nil>", "1"},
+		{"the session is replaced", 409, session("2", running, "v1", "v1", "v1"), protocol.SessionResponse{UID: "new"}, "execution identity changed", "1"},
+		{"the lifecycle failed", 409, session("2", failed, "v1", "v1", "v1"), unread, "Conflict", "1"},
+		{"nothing changed", 409, session("1", "", "v1", "v1", "v1"), unread, "Conflict", "1"},
+		{"a required app changes too, 409", 409, session("2", succeeded, "v3", "v2", "v1"), unread, "another deploy changed hosted, worker while", "1"},
+		{"a required app changes too, 412", 412, session("2", succeeded, "v3", "v2", "v1"), unread, "another deploy changed hosted, worker while", "1"},
+		{"a required app changes too, lost response", 503, session("2", succeeded, "v3", "v2", "v1"), unread, "<nil>", "1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
+				var writes string
 				h := newRunHarness(t)
-				var updates int
-				h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
-					switch toolName(r) {
-					case protocol.ToolGetSession:
-						switch {
-						case updates == 0:
-							writeJSON(w, sess(1, []protocol.App{hostedV1, otherV1}, ""))
-						case toolArgs(r)["revision"] == nil:
-							writeJSON(w, tc.duringConflict)
-						default:
-							writeJSON(w, tc.afterWait)
-						}
-					case protocol.ToolUpdateSession:
-						if updates++; updates == 1 {
-							w.WriteHeader(http.StatusConflict)
-							return
-						}
-						var input protocol.UpdateSessionRequest
-						ok(t, json.NewDecoder(r.Body).Decode(&input))
-						if input.ExpectedRevision != "3" {
-							t.Errorf("retry expectedRevision = %q, want 3", input.ExpectedRevision)
-						}
-						writeJSON(w, sess(4, append([]protocol.App{otherV2}, input.Desired.Apps...), ""))
+				h.control.on(func(w http.ResponseWriter, r *http.Request) {
+					if toolArgs(r)["revision"] == "2" {
+						writeJSON(w, tc.after)
+					} else {
+						writeJSON(w, tc.during)
 					}
-				}, protocol.ToolGetSession, protocol.ToolUpdateSession)
+				}, protocol.ToolGetSession)
+				h.control.on(func(w http.ResponseWriter, r *http.Request) {
+					if writes += toolArgs(r)["expectedRevision"].(string); writes == "1" {
+						w.WriteHeader(tc.status)
+					} else {
+						writeJSON(w, session("4", "", "v3", "v1", "v2"))
+					}
+				}, protocol.ToolUpdateSession)
 				h.start(t)
-				err := executeCommand(t.Context(), []string{"deploy", "hosted=" + hostedV3.Remote.URL}, nil, nil, h.run)
-				if (err != nil) != (tc.wantErr != "") || tc.wantErr != "" && !strings.Contains(err.Error(), tc.wantErr) || updates != tc.wantUpdates {
-					t.Fatalf("err=%v updates=%d, want err=%q updates=%d", err, updates, tc.wantErr, tc.wantUpdates)
+				client := must(NewClient(t.Context(), h.run.Auth))(t)
+				defer client.Close()
+				_, err := replaceExecution(t.Context(), client, protocol.ProductionName, session("1", "", "v1", "v1", "v1"), protocol.AppsRequest{Apps: []protocol.App{app("hosted", "v3", "worker")}})
+				if !strings.Contains(fmt.Sprint(err), tc.want) || writes != tc.writes {
+					t.Fatalf("err = %v, writes = %s, want %s and %s", err, writes, tc.want, tc.writes)
 				}
 			})
 		})
 	}
-
-	t.Run("required app changed while desired state is live aborts", func(t *testing.T) {
-		t.Parallel()
-		synctest.Test(t, func(t *testing.T) {
-			h := newRunHarness(t)
-			caller := hostedV1
-			caller.Requires = []string{"other"}
-			h.control.on(func(w http.ResponseWriter, _ *http.Request) {
-				w.WriteHeader(http.StatusConflict)
-			}, protocol.ToolUpdateSession)
-			h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, _ *http.Request) {
-				writeJSON(w, sess(2, []protocol.App{caller, otherV2}, protocol.PhaseSucceeded))
-			}, protocol.ToolGetSession)
-			h.start(t)
-			client := must(NewClient(t.Context(), h.run.Auth))(t)
-			defer client.Close()
-			_, err := replaceExecution(t.Context(), client, protocol.ProductionName, sess(1, []protocol.App{caller, otherV1}, ""), protocol.AppsRequest{Apps: []protocol.App{caller}})
-			if err == nil || !strings.Contains(err.Error(), "another deploy changed other") {
-				t.Fatalf("err = %v, want a conflict on other", err)
-			}
-		})
-	})
 }
 
 func git(t *testing.T, dir string, args ...string) string {
