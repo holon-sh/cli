@@ -1514,7 +1514,7 @@ func (c *preparedConsumer) write(dir string) error {
 	return nil
 }
 
-var errManaged = errors.New("already managed by another holon command")
+var errDevManaged = errors.New("holon dev already keeps these types current; stop it only to change -s overrides")
 
 // Managed reports whether holon dev keeps the clients of the app current.
 func Managed(c Consumer) bool {
@@ -1522,7 +1522,7 @@ func Managed(c Consumer) bool {
 	if err == nil {
 		release()
 	}
-	return errors.Is(err, errManaged)
+	return errors.Is(err, errDevManaged)
 }
 
 // AcquireLocks takes the clients of the apps for a command that keeps them current until it releases them.
@@ -1558,7 +1558,10 @@ func acquireLocks(consumers []Consumer, suffixes ...string) (func(), error) {
 			lock := flock.New(filepath.Join(dir, digest.FromString(p).Encoded()+suffix))
 			ok, err := lock.TryLock()
 			if err == nil && !ok {
-				err = fmt.Errorf("%s is %w; stop it before changing dependency bindings", p, errManaged)
+				err = fmt.Errorf("%s is already managed by another holon command; stop it before changing dependency bindings", p)
+				if suffix == ".dev.lock" || Managed(Consumer{Dir: p}) {
+					err = fmt.Errorf("%s: %w", p, errDevManaged)
+				}
 			}
 			if err != nil {
 				release()
