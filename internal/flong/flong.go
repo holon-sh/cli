@@ -41,10 +41,8 @@ type Finding struct {
 	Message string `json:"message"`
 }
 
-func Check(tools []json.RawMessage) ([]Finding, error) { return run[[]Finding]("check", tools) }
-func Generate(r GenerateRequest) (map[string]string, error) {
-	return run[map[string]string]("generate", r)
-}
+func Check(tools []json.RawMessage) ([]Finding, error)      { return run[[]Finding]("check", tools) }
+func Generate(r GenerateRequest) (map[string]string, error) { return run[map[string]string]("generate", r) }
 
 func run[T any](function string, argument any) (answer T, err error) {
 	request, err := jsonv2.Marshal(map[string]any{function: argument}, json.DefaultOptionsV1(), jsonv2.FormatNilSliceAsNull(false))
