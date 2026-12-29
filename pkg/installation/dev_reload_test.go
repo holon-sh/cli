@@ -1055,8 +1055,8 @@ func TestDevContractErrorDoesNotBlockIndependentApp(t *testing.T) {
 		if !slices.ContainsFunc(f.reloadRequests(), func(s sentSource) bool { return s.App == "alpha" }) {
 			t.Fatalf("independent app alpha was not uploaded: reloads=%+v", f.reloadRequests())
 		}
-		if strings.Contains(f.stdout.String(), "\nReady\n") {
-			t.Fatalf("session printed Ready while catalog failed to start: stdout=%q", f.stdout.String())
+		if out := f.stdout.String(); !strings.Contains(out, "/mcp/alpha") || strings.Contains(out, "Browser") || strings.Contains(out, "\nReady\n") {
+			t.Fatalf("stdout=%q", out)
 		}
 	})
 }

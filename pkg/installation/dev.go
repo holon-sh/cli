@@ -345,7 +345,7 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 				_ = d.start(ctx)
 				d.output.finishApps(true)
 				if len(d.failed) == 0 {
-					if err := d.output.endpoints(ctx, stdout, "Ready", d.manager, d.session.Name, d.manifest.Apps); err != nil {
+					if err := d.output.endpoints(ctx, stdout, "Ready", d.manager, d.session.Name, d.manifest.Apps, true); err != nil {
 						return err
 					}
 				}
@@ -457,7 +457,7 @@ func (d *devLoop) rebuild(ctx context.Context, stdout io.Writer, change devChang
 	if !d.rollout {
 		d.output.finishApps(true)
 		if restarted && len(d.failed) == 0 {
-			_ = d.output.endpoints(ctx, stdout, "", d.manager, d.session.Name, d.manifest.Apps)
+			_ = d.output.endpoints(ctx, stdout, "", d.manager, d.session.Name, d.manifest.Apps, true)
 		}
 	}
 	return rewatch

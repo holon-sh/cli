@@ -33,15 +33,16 @@ import (
 )
 
 const (
-	workflowPoll    = time.Second
-	renewalInterval = time.Minute
-	sessionWait     = 30 * time.Second
-	logPoll         = time.Second
-	logOverlap      = 10 * time.Second
-	maxLogPage      = 1000
-	maxLogPageBytes = 64 << 10 // in total of the bodies, cut between UTF-8 characters
-	deployingApps   = "Deploying apps"
-	progressItemsID = "holon/items"
+	workflowPoll     = time.Second
+	renewalInterval  = time.Minute
+	sessionWait      = 30 * time.Second
+	pageProbeTimeout = 3 * time.Second
+	logPoll          = time.Second
+	logOverlap       = 10 * time.Second
+	maxLogPage       = 1000
+	maxLogPageBytes  = 64 << 10 // in total of the bodies, cut between UTF-8 characters
+	deployingApps    = "Deploying apps"
+	progressItemsID  = "holon/items"
 )
 
 var spinnerFrames = [...]string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
@@ -156,8 +157,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 		}
 	}
 	printSession := func(name string) error {
-		_, err := fmt.Fprintf(stdout, "Session  %s\n", name)
-		return err
+		return config.output.endpoints(ctx, stdout, "Session  "+name, manager, name, resolved.Apps, false)
 	}
 	if dev.session.Name != "" {
 		if err := printSession(dev.session.Name); err != nil {
@@ -204,7 +204,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 				Pages []protocol.SessionEndpoint `json:"pages"`
 			}{dev.session, pages})
 		}
-		if err := config.output.endpoints(ctx, stdout, "Ready", manager, dev.session.Name, resolved.Apps); err != nil {
+		if err := config.output.endpoints(ctx, stdout, "Ready", manager, dev.session.Name, resolved.Apps, true); err != nil {
 			return err
 		}
 		_, err = fmt.Fprintf(stdout, "Expires  %s\n", dev.session.ExpiresAt)
@@ -325,7 +325,7 @@ func runDeploy(ctx context.Context, stdout io.Writer, config commandConfig) erro
 		return err
 	}
 	config.output.finishApps(true)
-	return config.output.endpoints(ctx, stdout, "Ready", manager, ready.Name, resolved.Apps)
+	return config.output.endpoints(ctx, stdout, "Ready", manager, ready.Name, resolved.Apps, true)
 }
 
 // sourceRevision reads the source apps' checkout from [git status porcelain v2].
@@ -1008,14 +1008,16 @@ func (o *progressOutput) notices(compute sessionCompute) {
 }
 
 // endpoints prints heading, and under it where the apps are, unless that has not changed since it was last printed.
-func (o *progressOutput) endpoints(ctx context.Context, stdout io.Writer, heading string, manager *Client, name string, apps []manifestApp) error {
+func (o *progressOutput) endpoints(ctx context.Context, stdout io.Writer, heading string, manager *Client, name string, apps []manifestApp, probe bool) error {
 	audience, err := manager.sessionAudience(name)
-	var pages []protocol.SessionEndpoint
-	if err == nil {
-		pages, err = manager.pages(ctx, name, declarations(apps))
-	}
 	if err != nil {
 		return err
+	}
+	var pages []protocol.SessionEndpoint
+	if probe {
+		probeCtx, cancel := context.WithTimeout(ctx, pageProbeTimeout)
+		pages, _ = manager.pages(probeCtx, name, declarations(apps))
+		cancel()
 	}
 	block := fmt.Appendf(nil, "  MCP tools (all apps)  %s\n", audience+protocol.MCPPath)
 	for _, app := range apps {
