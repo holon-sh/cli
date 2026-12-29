@@ -150,15 +150,13 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		} else if app.Descriptor != "" {
 			d, err = mcpregistry.ReadDescriptor(app.Descriptor)
 		}
+		a := protocol.App{Name: app.Name, Mount: app.Mount}
 		if err == nil && d != nil {
-			err = d.ValidateLocal()
+			d.Declare(&a.BuildRuntime)
+			_, err = d.ResolvePackage(&a.BuildRuntime, false)
 		}
 		if err != nil {
 			return nil, "", fmt.Errorf("%s: %w", app.Name, err)
-		}
-		a := protocol.App{Name: app.Name, Mount: app.Mount}
-		if d != nil {
-			d.Declare(&a.BuildRuntime)
 		}
 		declared, seen[app.Name] = append(declared, a), true
 		if c != nil {

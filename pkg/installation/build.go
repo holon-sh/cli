@@ -249,34 +249,21 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 		if app.resolved.Binding {
 			app.resolved.Access = &protocol.AppAccess{Server: &protocol.AccessRule{Callers: []string{}}}
 		}
-		if app.resolved.Remote != nil {
+		switch {
+		case app.resolved.Remote != nil:
 			err = app.resolved.Remote.Validate(nil)
-		} else {
+		case app.resolved.descriptor == nil:
+			app.resolved.Port = 3000
+		default:
 			var pkg mcpregistry.Package
-			var port int
-			if app.resolved.descriptor != nil && (len(app.resolved.descriptor.Packages) != 0 || app.registry != nil) {
-				registryType := "oci"
-				if app.registry != nil {
-					registryType = ""
-				}
-				if pkg, err = mcpregistry.SelectPackage(app.resolved.descriptor, protocol.PackageSelection{RegistryType: registryType}); err == nil {
-					port, err = pkg.Port()
-				}
-			}
-			if err == nil && app.registry != nil {
-				if pkg.RegistryType == "oci" {
-					app.resolved.Image = pkg.Identifier
-				} else {
-					app.resolved.pkg = &protocol.RegistrySource{RegistryRef: *app.registry, Package: &protocol.PackageSelection{RegistryType: pkg.RegistryType, Identifier: pkg.Identifier}}
-				}
-			}
-			if err == nil {
+			if pkg, err = app.resolved.descriptor.ResolvePackage(&app.resolved.BuildRuntime, app.registry != nil); err == nil {
 				app.resolved.stdio = pkg.Transport.Type == "stdio"
-				if catalog, cErr := pkg.App(); cErr != nil {
-					err = cErr
-				} else {
-					app.resolved.Env, app.resolved.EnvTemplates, app.resolved.Args, app.resolved.Port = catalog.Env, catalog.EnvTemplates, catalog.Args, int32(cmp.Or(port, 3000))
-					err = app.resolved.Egress.Validate(app.resolved.Env)
+				if app.registry != nil {
+					if pkg.RegistryType == "oci" {
+						app.resolved.Image = pkg.Identifier
+					} else {
+						app.resolved.pkg = &protocol.RegistrySource{RegistryRef: *app.registry, Package: &protocol.PackageSelection{RegistryType: pkg.RegistryType, Identifier: pkg.Identifier}}
+					}
 				}
 			}
 		}
