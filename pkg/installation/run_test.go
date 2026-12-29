@@ -503,6 +503,30 @@ func TestCanceledRemovalContinues(t *testing.T) {
 	})
 }
 
+func TestCanceledDeletionRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		h := newRunHarness(t)
+		h.control.on(func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, protocol.SessionResponse{
+				Name: "preview", UID: "preview-uid", Revision: "1", Operation: &protocol.LifecycleOperation{ID: "delete"},
+				Lifecycle: &protocol.LifecycleStatus{ID: "delete", Phase: protocol.PhaseFailed},
+			})
+		}, protocol.ToolGetSession)
+		h.control.on(func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, protocol.DeleteSessionResult{}) }, protocol.ToolDeleteSession)
+		h.control.on(func(w http.ResponseWriter, r *http.Request) {
+			cancel()
+			<-r.Context().Done()
+			writeJSON(w, struct{}{})
+		}, protocol.ToolRetryLifecycle)
+		h.start(t)
+		if err := executeCommand(ctx, []string{"session", "delete", "preview"}, nil, nil, h.run); fmt.Sprint(err) != "context canceled" {
+			t.Fatalf("error = %v, want context canceled", err)
+		}
+	})
+}
+
 func git(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=test", "-c", "user.email=test@example.com"}, args...)...)

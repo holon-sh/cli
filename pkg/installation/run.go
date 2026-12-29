@@ -597,7 +597,7 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		var accepted protocol.SessionResponse
 		err := manager.Call(ctx, ControlPlane(name), protocol.ToolUpdateSession, input, &accepted)
 		if err == nil {
-			return retryOperation(ctx, manager, accepted)
+			return retryUpdate(ctx, manager, accepted)
 		}
 		status := HTTPStatus(err)
 		conflict, unknown := status == http.StatusConflict, status == 0 || status >= 500
@@ -626,7 +626,7 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		requiredChanged := slices.ContainsFunc(concurrent, func(app string) bool { return !slices.Contains(named, app) })
 		switch {
 		case live && (unknown || !requiredChanged):
-			return retryOperation(ctx, manager, latest)
+			return retryUpdate(ctx, manager, latest)
 		case unknown:
 			return protocol.SessionResponse{}, errors.New("replacement outcome conflicts with current desired state")
 		case baseline.Revision == "":
@@ -705,6 +705,12 @@ func retryOperation(ctx context.Context, manager *Client, s protocol.SessionResp
 	err := manager.Call(ctx, ControlPlane(s.Name), protocol.ToolRetryLifecycle, protocol.RetryLifecycleRequest{
 		Session: s.Name, Operation: s.Operation.ID, ExpectedRevision: s.Revision,
 	}, &result)
+	return result, err
+}
+
+// retryUpdate retries the failed hooks of a submitted update.
+func retryUpdate(ctx context.Context, manager *Client, s protocol.SessionResponse) (protocol.SessionResponse, error) {
+	result, err := retryOperation(ctx, manager, s)
 	if errors.Is(err, context.Canceled) {
 		err = interruptedError("deployment was submitted, but retrying its lifecycle hooks was canceled")
 	}
