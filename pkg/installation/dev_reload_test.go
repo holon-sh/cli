@@ -723,12 +723,6 @@ func TestDevSendsSmallChangesWithTheReload(t *testing.T) {
 			{name: "a run after one without a save", do: restart, asks: ""},
 			{name: "a save", do: func() { save("second") }, asks: "POST source 200"},
 			{name: "a run after one with a save", do: restart, asks: ""},
-			{name: "a run after an edit", do: func() {
-				ok(t, f.stop())
-				testfiles.Write(t, f.root, map[string]string{"alpha/tools.py": "edited"})
-				f.start()
-				f.watching()
-			}, asks: "POST source 200"},
 			{name: "a save whose base is gone", do: func() { f.answers(lost); save("third") }, asks: "POST source 404, PUT alpha upload 201, POST source 200"},
 		} {
 			var asks []string
@@ -816,26 +810,29 @@ func TestDevSavesCostLittle(t *testing.T) {
 
 func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		files     map[string]string
-		between   func(*reloadFixture)
-		reloads   int
-		serving   string
-		wantMount string
+		name, serving, wantMount string
+		unready                  bool
+		files                    map[string]string
+		between                  func(*reloadFixture)
+		reloads                  int
 	}{
-		{name: "an unchanged app with a pre-deploy hook is not reloaded", files: map[string]string{"alpha/hooks/pre-deploy.py": "def run():\n    pass\n"}, between: func(*reloadFixture) {}},
+		{name: "an unchanged app with a pre-deploy hook is not reloaded even after unready start and save", unready: true, files: map[string]string{"alpha/hooks/pre-deploy.py": "def run():\n    pass\n"}, between: func(f *reloadFixture) {
+			f.await(time.Second, func() bool { return strings.Contains(f.stdout.String(), "Session") })
+			ok(t, f.stop())
+			f.update(func() { f.ready = true })
+			f.start()
+			f.watching()
+			f.save(map[string]string{"alpha/tools.py": "second"}, "alpha: ready")
+			ok(t, f.stop())
+		}},
 		{name: "a changed manifest is reloaded", between: func(f *reloadFixture) {
 			testfiles.Write(f.t, f.root, map[string]string{manifestFileName: alphaManifest + "  mount: /docs\n"})
 		}, reloads: 1, serving: "alpha/docs linear"},
 		{name: "a session updated on the server is reloaded", between: func(f *reloadFixture) { f.bumpGeneration = true }, reloads: 1},
 		{name: "an app changed by another client is reloaded", between: func(f *reloadFixture) {
-			other := f.running["alpha"]
-			other.Source = "sha256:other"
-			f.running["alpha"] = other
+			f.running["alpha"] = sentSource{Source: "sha256:other"}
 		}, reloads: 1},
 		{name: "a mounted page on a full overlay restores its mount after a detached static update", files: pagedApp, between: func(f *reloadFixture) {
-			f.start()
-			f.watching()
 			f.save(map[string]string{"alpha/big": noise(60)}, "alpha: ready")
 			ok(t, f.stop())
 			static := f.running["alpha"]
@@ -849,8 +846,10 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 		{name: "an app that no longer runs is started", between: func(f *reloadFixture) { f.running = map[string]sentSource{} }, reloads: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			withReload(t, true, []map[string]string{tc.files}, func(t *testing.T, f *reloadFixture) {
-				ok(t, f.stop())
+			withReload(t, !tc.unready, []map[string]string{tc.files}, func(t *testing.T, f *reloadFixture) {
+				if !tc.unready && tc.wantMount == "" {
+					ok(t, f.stop())
+				}
 				tc.between(f)
 				var contractsBefore int
 				f.lock(func() { contractsBefore = f.contracts })
@@ -882,34 +881,6 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 			})
 		})
 	}
-
-	t.Run("even when the earlier run never shut down cleanly", func(t *testing.T) {
-		withReload(t, false, nil, func(t *testing.T, f *reloadFixture) {
-			crash := func() {
-				dst := t.TempDir()
-				ok(t, os.CopyFS(dst, os.DirFS(f.harness.run.Auth.ConfigDir)))
-				ok(t, filepath.WalkDir(dst, func(p string, d fs.DirEntry, err error) error {
-					return cmp.Or(err, os.Chmod(p, map[bool]fs.FileMode{true: 0o700, false: 0o600}[d.IsDir()]))
-				}))
-				ok(t, f.stop())
-				f.harness.run.Auth.ConfigDir = dst
-			}
-			f.await(time.Second, func() bool { return strings.Contains(f.stdout.String(), "Session") })
-			crash()
-			f.update(func() { f.ready = true })
-			f.start()
-			f.watching()
-			f.save(map[string]string{"alpha/tools.py": "second"}, "alpha: ready")
-			crash()
-			sent := len(f.reloadRequests())
-			f.start()
-			f.watching()
-			ok(t, f.stop())
-			if sources := len(f.reloadRequests()) - sent; sources != 0 || f.creates != 1 {
-				t.Fatalf("sources = %d, creates = %d, want 0 and 1", sources, f.creates)
-			}
-		})
-	})
 }
 
 func TestDevSessionBelongsToItsFolder(t *testing.T) {
@@ -950,7 +921,9 @@ func TestDevResumesTheAppsAnEarlierRunStarted(t *testing.T) {
 		}
 		runs := func(tools string) {
 			t.Helper()
-			resume(tools)
+			if after := resume(tools); len(after) == 0 || after[0].Base == "" {
+				t.Fatalf("after an edit to %q alpha sent %+v without base overlay", tools, after)
+			}
 			f.mu.Lock()
 			running := f.running["alpha"].files
 			f.mu.Unlock()

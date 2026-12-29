@@ -125,11 +125,10 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 		record := manager.sessionRecordPath(config.manifest, config.apps)
 		data, _ := os.ReadFile(record + basesSuffix)
 		_ = json.Unmarshal(data, &bases)
+		var renewed protocol.SessionResponse
 		if name, err := clientutil.ReadRegularFile(record, "", maxStateBytes); err == nil &&
-			manager.Call(ctx, protocol.DevHost, protocol.ToolRenewSession, protocol.SessionRequest{Session: string(name)}, &session) == nil {
-			stored = session
-		} else {
-			session = protocol.SessionResponse{}
+			manager.Call(ctx, protocol.DevHost, protocol.ToolRenewSession, protocol.SessionRequest{Session: string(name)}, &renewed) == nil {
+			session, stored = renewed, renewed
 		}
 	} else if devOpts.session != "" {
 		if stored, err = manager.Session(ctx, devOpts.session); err != nil && HTTPStatus(err) != http.StatusNotFound {
@@ -220,9 +219,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 		_, err = fmt.Fprintf(stdout, "Expires  %s\n", dev.session.ExpiresAt)
 		return err
 	}
-	err = dev.run(ctx, stdout)
-	dev.recordSession()
-	return err
+	return dev.run(ctx, stdout)
 }
 
 func deleteSessionWithTimeout(ctx context.Context, manager *Client, name, uid string, timeout time.Duration) error {
@@ -437,7 +434,7 @@ func (m *Client) pages(ctx context.Context, session protocol.SessionResponse) ([
 			defer cancel()
 			if req, err := http.NewRequestWithContext(pCtx, http.MethodHead, endpoint.URL, nil); err == nil {
 				if resp, err := m.httpClient.Do(clientutil.Bearer(req, audience, token)); err == nil {
-					resp.Body.Close()
+					_ = resp.Body.Close()
 					if resp.StatusCode < http.StatusBadRequest {
 						pages[i] = endpoint
 					}
@@ -624,7 +621,8 @@ func lifecycleFailed(s protocol.SessionResponse) bool {
 }
 
 func (m *Client) authorizeOperation(ctx context.Context, s protocol.SessionResponse) error {
-	if !lifecyclePending(s) || m.info.OAuth == nil || !lifecycleCurrent(s) || s.Lifecycle.Hook == "" || s.Lifecycle.Phase == protocol.PhaseFailed {
+	if m.info.OAuth == nil || !lifecycleCurrent(s) || s.Lifecycle.Hook == "" ||
+		slices.Contains([]string{protocol.PhaseSucceeded, protocol.PhaseFailed}, s.Lifecycle.Phase) {
 		return nil
 	}
 	key := s.UID + "/" + s.Operation.ID
