@@ -373,18 +373,25 @@ func sourceRevision(ctx context.Context, apps []manifestApp) (*protocol.Revision
 	return &revision, nil
 }
 
-func scopedApps(names []string, apps []protocol.App) []protocol.App {
-	return slices.DeleteFunc(slices.Clone(apps), func(a protocol.App) bool {
-		return a.Inherited || len(names) > 0 && !slices.Contains(names, a.Name)
-	})
+func ownApps(apps []protocol.App) []protocol.App {
+	return slices.DeleteFunc(slices.Clone(apps), func(a protocol.App) bool { return a.Inherited })
 }
 
+func scopedApps(names []string, apps []protocol.App) []protocol.App {
+	return slices.DeleteFunc(ownApps(apps), func(a protocol.App) bool { return !slices.Contains(names, a.Name) })
+}
+
+// waitSessionReady fails if another deploy replaces the named apps, or any of the session's own apps when none are named.
 func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.SessionResponse, output *progressOutput, apps ...string) (protocol.SessionResponse, error) {
 	defer output.measure(accepted.Name, "rollout")()
 	session, compute := accepted, sessionCompute{}
-	expected := scopedApps(apps, accepted.Apps)
+	scope := ownApps
+	if len(apps) != 0 {
+		scope = func(all []protocol.App) []protocol.App { return scopedApps(apps, all) }
+	}
+	expected := scope(accepted.Apps)
 	for {
-		replaced := len(protocol.ChangedApps(scopedApps(apps, session.Apps), expected)) != 0
+		replaced := len(protocol.ChangedApps(scope(session.Apps), expected)) != 0
 		if accepted.Operation != nil && session.Operation != nil {
 			replaced = session.Operation.ID != accepted.Operation.ID
 		}
@@ -591,7 +598,8 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 			return retryOperation(ctx, manager, accepted)
 		}
 		status := HTTPStatus(err)
-		retryable := status == http.StatusPreconditionFailed || status == http.StatusConflict
+		conflict := status == http.StatusConflict
+		retryable := conflict || status == http.StatusPreconditionFailed
 		if status != 0 && !retryable && status < 500 {
 			return protocol.SessionResponse{}, err
 		}
@@ -602,21 +610,23 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		if readErr != nil {
 			return protocol.SessionResponse{}, errors.Join(err, readErr)
 		}
-		for status == http.StatusConflict && lifecyclePending(latest) && !lifecycleFailed(latest) && (current.UID == "" || latest.UID == current.UID) {
+		for {
+			if current.UID != "" && latest.UID != current.UID {
+				return protocol.SessionResponse{}, errors.New("execution identity changed")
+			}
+			if !conflict || !lifecyclePending(latest) || lifecycleFailed(latest) {
+				break
+			}
 			next, waitErr := manager.awaitSession(ctx, name, latest.Revision)
 			if waitErr != nil {
 				return protocol.SessionResponse{}, waitErr
 			}
 			latest = next.SessionResponse
 		}
-		if current.UID != "" && latest.UID != current.UID {
-			return protocol.SessionResponse{}, errors.New("execution identity changed")
+		if conflict && (lifecycleFailed(latest) || latest.Revision == current.Revision) {
+			return protocol.SessionResponse{}, err
 		}
-		if status == http.StatusConflict {
-			if lifecyclePending(latest) || latest.Revision == current.Revision {
-				return protocol.SessionResponse{}, err
-			}
-		} else if len(protocol.ChangedApps(scopedApps(named, latest.Apps), desired.Apps)) == 0 {
+		if len(protocol.ChangedApps(scopedApps(named, latest.Apps), desired.Apps)) == 0 {
 			return retryOperation(ctx, manager, latest)
 		}
 		if !retryable {
