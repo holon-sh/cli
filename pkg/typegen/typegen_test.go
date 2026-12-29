@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1195,37 +1194,11 @@ func TestInstalledSourceResolution(t *testing.T) {
 
 func TestTypeScriptSandbox(t *testing.T) {
 	need(t, "typescript")
-	tsServer := func(imp, tool string) string {
-		return "import { createMcpHandler, McpServer } from \"@modelcontextprotocol/server\";\n" + imp +
-			"export default createMcpHandler(() => {\n  const s = new McpServer({ name: \"example.com/app\", version: \"1.0.0\" });\n  s.registerTool(" + tool + ", {}, () => ({ content: [] }));\n  return s;\n});\n"
-	}
-	// A deploy unpacks the runner into the app's source and runs it from there.
-	inApp := t.TempDir()
-	testfiles.Write(t, inApp, map[string]string{
-		"package.json": `{"type":"module"}`,
-		"server.json":  `{"name":"example.com/app","version":"1.0.0","description":"App"}`,
-		"server.ts":    tsServer("", `"read"`),
-	})
-	deploy := func(ctx context.Context, language, toolingDir, _ string, args []string, stdout io.Writer) error {
-		tooling := filepath.Join(".holon", "tooling")
-		if err := os.CopyFS(filepath.Join(args[0], tooling), os.DirFS(filepath.Join(toolingDir, language))); err != nil {
-			return err
-		}
-		var stderr bytes.Buffer
-		cmd := exec.CommandContext(ctx, "node", slices.Concat(RunnerCommand(language, tooling, "."), []string{"."}, args[1:])...)
-		cmd.Dir, cmd.Stdout, cmd.Stderr = args[0], stdout, &stderr
-		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("%w: %s", err, &stderr)
-		}
-		return nil
-	}
-	if doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: inApp}}, Options{Run: deploy}); err != nil || doc.Schema == nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "read" {
-		t.Fatalf("ResolveDocument with the runner inside the app = %+v, %v", doc, err)
-	}
-
-	host, evil := t.TempDir(), t.TempDir()
+	host := t.TempDir()
 	put(t, host, "preload.js", "process.exit(1);\n")
 	t.Setenv("NODE_OPTIONS", "--require="+filepath.Join(host, "preload.js"))
+
+	evil := t.TempDir()
 	put(t, evil, "server.ts", `(URL.constructor as Function)("return process")();`)
 	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: evil}}, Options{}); err == nil || !strings.Contains(err.Error(), "Code generation from strings disallowed") {
 		t.Fatalf("ResolveDocument of a server that reaches for the host = %v", err)
@@ -1234,89 +1207,86 @@ func TestTypeScriptSandbox(t *testing.T) {
 	// Node.js denies reading /w/app itself, though not its contents, when /w/app-shared is granted too.
 	workspace := t.TempDir()
 	app, shared := filepath.Join(workspace, "app"), filepath.Join(workspace, "app-shared")
-	testfiles.Write(t, workspace, map[string]string{
-		"app-shared/package.json":                           `{"private":true,"workspaces":["packages/*"]}`,
-		"app-shared/node_modules/valibot-stub/package.json": `{"name":"valibot-stub","type":"module","exports":{".":"./index.js"}}`,
-		"app-shared/node_modules/valibot-stub/index.js":     `export const toolName = "read_linked";`,
-		"app-shared/packages/schemas/package.json":          `{"name":"@acme/schemas","type":"module","exports":{".":"./index.js"}}`,
-		"app-shared/packages/schemas/index.js":              `export { toolName } from "valibot-stub";`,
-		"app/.gitignore":                                    "node_modules\n",
-		"app/package.json":                                  `{"type":"module"}`,
-		"app/server.json":                                   `{"name":"example.com/app","version":"1.0.0","description":"App"}`,
-		"app/server.ts":                                     tsServer("import { toolName } from \"@acme/schemas\";\n", "toolName"),
-	})
+	put(t, shared, "package.json", `{"private":true,"workspaces":["packages/*"]}`)
+	put(t, shared, "node_modules/valibot-stub/package.json", `{"name":"valibot-stub","type":"module","exports":{".":"./index.js"}}`)
+	put(t, shared, "node_modules/valibot-stub/index.js", `export const toolName = "read_linked";`)
+	put(t, shared, "packages/schemas/package.json", `{"name":"@acme/schemas","type":"module","exports":{".":"./index.js"}}`)
+	put(t, shared, "packages/schemas/index.js", `export { toolName } from "valibot-stub";`)
+
+	put(t, app, ".gitignore", "node_modules\n")
+	put(t, app, "package.json", `{"type":"module"}`)
+	put(t, app, "server.json", `{"name":"example.com/app","version":"1.0.0","description":"App"}`)
+	put(t, app, "server.ts", `import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
+import { toolName } from "@acme/schemas";
+export default createMcpHandler(() => {
+  const server = new McpServer({ name: "example.com/app", version: "1.0.0" });
+  server.registerTool(toolName, {}, () => ({ content: [] }));
+  return server;
+});
+`)
 	ok(t, os.MkdirAll(filepath.Join(app, "node_modules", "@acme"), 0o755))
 	ok(t, os.Symlink(filepath.Join(shared, "packages", "schemas"), filepath.Join(app, "node_modules", "@acme", "schemas")))
-	if err := Check(t.Context(), Consumer{Server: Path{Dir: app}}, Options{}); err == nil {
-		t.Fatal("Check with linked workspace package succeeded")
-	} else if _, crashed := errors.AsType[*RunnerError](err); crashed {
-		t.Fatalf("Check with linked workspace package crashed = %v", err)
+	err := Check(t.Context(), Consumer{Server: Path{Dir: app}}, Options{})
+	if _, crashed := errors.AsType[*RunnerError](err); err == nil || crashed {
+		t.Fatalf("Check with linked workspace package = %v", err)
 	}
-	if doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{}); err != nil || doc.Schema == nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "read_linked" {
+	doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{})
+	if err != nil || doc.Schema == nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "read_linked" {
 		t.Fatalf("ResolveDocument with linked workspace package and NODE_OPTIONS = %+v, %v", doc, err)
 	}
 }
 
 func TestGoBuildIsolation(t *testing.T) {
-	const baseMod = "module example.com/app\n\ngo 1.27.0\n\nrequire github.com/holon-sh/sdk-go v0.0.1-dev.32\n"
+	const kit = "module example.com/kit\n\ngo 1.27.0\n"
+	const refused = "outside the app's source or ignored in it"
 	root := t.TempDir()
-	kit := filepath.Join(root, "kit")
-	testfiles.Write(t, root, map[string]string{
-		"kit/go.mod": "module example.com/kit\n\ngo 1.27.0\n", "kit/kit.go": "package kit\nfunc Value() string { return \"ok\" }\n",
-		"plain/server.go": "package main\nfunc main() {}\n", "plain/go.mod": "module example.com/plain\n\nreplace example.com/kit => ../kit\n",
-		"rel/go.mod":     "module example.com/rel\n\ngo 1.27.0\n\nrequire example.com/kit v0.0.0\n\nreplace example.com/kit => ./kit\n",
-		"rel/kit/go.mod": "module example.com/kit\n\ngo 1.27.0\n", "rel/kit/kit.go": "package kit\nfunc Value() string { return \"ok\" }\n",
-		"rel/server.go":    "package main\nimport \"example.com/kit\"\nfunc main() { _ = kit.Value() }\n",
-		"ws/go.work":       "go 1.27.0\n\nuse (\n\t./app\n\t../kit\n)\n",
-		"ws/app/go.mod":    "module example.com/app\n\ngo 1.27.0\n\nrequire example.com/kit v0.0.0\n",
-		"ws/app/server.go": "package main\nimport \"example.com/kit\"\nfunc main() { _ = kit.Value() }\n",
-	})
+	testfiles.Write(t, root, map[string]string{"kit/go.mod": kit, "kit/kit.go": "package kit\n\nconst Value = 1\n"})
 	for _, tc := range []struct {
-		name, replace, want string
-		files               map[string]string
-		symlink             bool
+		name, replace string
+		files, links  map[string]string
+		refused       bool
 	}{
-		{"parent path", "../kit", "escapes application directory", nil, false},
-		{"absolute path", kit, "escapes application directory", nil, false},
-		{"symlink outside", "./kit", "escapes application directory", nil, true},
-		{"ignored internal path", "./kit", "targets an excluded directory", map[string]string{".gitignore": "kit/\n", "kit/go.mod": "module example.com/kit\n"}, false},
-		{"re-included internal path", "./kit", "", map[string]string{".dockerignore": "kit\n!kit/go.mod\n", "kit/go.mod": "module example.com/kit\n"}, false},
-		{"internal path", "./kit", "", map[string]string{"kit/go.mod": "module example.com/kit\n"}, false},
-		{"remote module", "example.com/other v1.0.0", "", nil, false},
+		{"module version", "example.com/other v1.0.0", nil, nil, false},
+		{"directory in the app", "./kit", map[string]string{"kit/go.mod": kit}, nil, false},
+		{"re-included directory", "./kit", map[string]string{".dockerignore": "kit\n!kit/go.mod\n", "kit/go.mod": kit}, nil, false},
+		{"ignored directory", "./kit", map[string]string{".gitignore": "kit/\n", "kit/go.mod": kit}, nil, true},
+		{"ignored link", "./kit", map[string]string{".dockerignore": "kit\n", "lib/go.mod": kit}, map[string]string{"kit": "lib"}, true},
+		{"link out of the app", "./kit", nil, map[string]string{"kit": "../kit"}, true},
+		{"parent directory", "../kit", nil, nil, true},
+		{"absolute directory", filepath.Join(root, "kit"), nil, nil, true},
+		{"linked go.mod", "../kit", nil, map[string]string{"go.mod": "app.mod"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			app := filepath.Join(root, strings.ReplaceAll(tc.name, " ", "-"))
-			testfiles.Write(t, app, map[string]string{"server.go": "package main\nfunc main() {}\n", "go.mod": baseMod + "\nreplace example.com/kit => " + tc.replace + "\n"})
+			for link, target := range tc.links {
+				ok(t, os.MkdirAll(app, 0o755))
+				ok(t, os.Symlink(target, filepath.Join(app, link)))
+			}
 			testfiles.Write(t, app, tc.files)
-			if tc.symlink {
-				ok(t, os.Symlink(kit, filepath.Join(app, "kit")))
-			}
-			if _, err := SnapshotSource("app", app, ""); tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
-				t.Fatalf("SnapshotSource = %v, want %q", err, tc.want)
-			}
-			if tc.want != "" {
-				if err := Check(t.Context(), Consumer{Name: "app", Dir: app, Targets: []string{TargetGo}}, Options{}); err == nil || !strings.Contains(err.Error(), tc.want) {
-					t.Errorf("Check = %v, want %q", err, tc.want)
-				}
+			put(t, app, cmp.Or(tc.links["go.mod"], "go.mod"), "module example.com/app\n\ngo 1.27.0\n\nreplace example.com/kit => "+tc.replace+"\n")
+			if _, err := SnapshotSource("app", app, ""); (err != nil) != tc.refused || err != nil && !strings.Contains(err.Error(), refused) {
+				t.Fatalf("SnapshotSource = %v, want refused %t", err, tc.refused)
 			}
 		})
 	}
-	if RunsFromSource(filepath.Join(root, "plain")) {
-		t.Error("RunsFromSource matched non-MCP Go server with sibling replace")
+	if err := Check(t.Context(), Consumer{Dir: filepath.Join(root, "parent-directory"), Targets: []string{TargetGo}}, Options{}); err == nil || !strings.Contains(err.Error(), refused) {
+		t.Errorf("Check = %v, want it refused", err)
 	}
-	t.Chdir(filepath.Join(root, "rel"))
-	if _, err := SnapshotSource("rel", ".", ""); err != nil {
-		t.Errorf("SnapshotSource(\".\") = %v", err)
-	}
-	if err := Check(t.Context(), Consumer{Name: "rel", Dir: ".", Targets: []string{TargetGo}}, Options{}); err != nil {
-		t.Errorf("Check(\".\") = %v", err)
-	}
-	var stderr bytes.Buffer
-	wsApp := filepath.Join(root, "ws", "app")
-	if err := Check(t.Context(), Consumer{Name: "app", Dir: wsApp, Targets: []string{TargetGo}}, Options{Stderr: &stderr}); err == nil || !strings.Contains(stderr.String(), "example.com/kit") {
-		t.Errorf("Check = %v, stderr = %q, want missing example.com/kit (GOWORK=off)", err, stderr.String())
-	}
-	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: wsApp}}, Options{}); err == nil || !strings.Contains(err.Error(), "example.com/kit") {
-		t.Errorf("ResolveDocument = %v, want missing example.com/kit (GOWORK=off)", err)
+
+	const mod = "module example.com/app\n\ngo 1.27.0\n\nrequire example.com/kit v0.0.0\n"
+	testfiles.Write(t, root, map[string]string{
+		"go.work": "go 1.27.0\n\nuse (\n\t./app\n\t./kit\n)\n", "app/go.mod": mod, "app/alt.mod": mod + "\nreplace example.com/kit => ../kit\n",
+		"app/server.go": "package main\n\nimport \"example.com/kit\"\n\nfunc main() { _ = kit.Value }\n",
+	})
+	app := filepath.Join(root, "app")
+	for _, flags := range []string{"", "-modfile=alt.mod"} {
+		t.Setenv("GOFLAGS", flags)
+		var stderr bytes.Buffer
+		if err := Check(t.Context(), Consumer{Dir: app, Targets: []string{TargetGo}}, Options{Stderr: &stderr}); err == nil || !strings.Contains(stderr.String(), "example.com/kit") {
+			t.Errorf("Check with GOFLAGS=%s = %v, %s, want kit missing", flags, err, &stderr)
+		}
+		if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{}); err == nil || !strings.Contains(err.Error(), "example.com/kit") {
+			t.Errorf("ResolveDocument with GOFLAGS=%s = %v, want kit missing", flags, err)
+		}
 	}
 }

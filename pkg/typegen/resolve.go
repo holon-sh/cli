@@ -71,6 +71,7 @@ type Options struct {
 	AppContract    AppContract
 	Identity       *Identity
 	Elicit         Elicit
+	WriteDir       bool
 	Run            func(ctx context.Context, language, toolingDir, clientsDir string, args []string, stdout io.Writer) error
 }
 
@@ -124,10 +125,6 @@ var (
 		"python":     {nil, "extract.py", []string{"python3", "python3.15", "python3.14", "python3.13", "python3.12", "python3.11"}, []string{"-I", "-c", "import sys; sys.exit(sys.version_info < (3, 11))"}},
 	}
 )
-
-func RunnerCommand(language, dir string, readRoots ...string) []string {
-	return runnerCommand(language, dir, "--permission", language == "typescript", readRoots...)
-}
 
 func runnerCommand(language, dir, permFlag string, signed bool, readRoots ...string) []string {
 	var args []string
@@ -238,10 +235,12 @@ func sandboxReadRoots(origin string) []string {
 }
 
 type CheckSpec struct {
-	Language  string
-	Entry     string
-	Extra     []string
-	HasConfig bool
+	Language         string
+	Entry            string
+	Extra            []string
+	HasConfig        bool
+	PythonExecutable string
+	PythonVersion    string
 }
 
 func HookFiles(dir, language string) []string {
@@ -263,7 +262,14 @@ func CheckArgs(spec CheckSpec) []string {
 		return []string{"vet", "-trimpath", "./..."}
 	}
 	if spec.Language == "python" {
-		args := []string{"-P", "-m", "mypy", "--no-incremental", "--cache-dir", os.DevNull, "--check-untyped-defs", "--explicit-package-bases", "--exclude", `/(\.venv|venv|node_modules)/`, cmp.Or(spec.Entry, ".")}
+		args := []string{"-P", "-m", "mypy"}
+		if spec.PythonVersion != "" {
+			args = append(args, "--python-version", spec.PythonVersion)
+		}
+		if spec.PythonExecutable != "" {
+			args = append(args, "--python-executable", spec.PythonExecutable)
+		}
+		args = append(args, "--no-incremental", "--cache-dir", os.DevNull, "--check-untyped-defs", "--explicit-package-bases", "--exclude", `/(\.venv|venv|node_modules)/`, cmp.Or(spec.Entry, "."))
 		return append(args, spec.Extra...)
 	}
 	if spec.HasConfig && len(spec.Extra) > 0 {
@@ -320,6 +326,7 @@ type preparedSource struct {
 	metadata      *Metadata
 	server        *mcpregistry.Descriptor
 	declared      json.RawMessage
+	signatures    json.RawMessage
 	clients       map[string][]byte
 	read          func() error // reads its functions, once
 }
@@ -332,7 +339,7 @@ func (s *preparedSource) extract(result *Served) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", s.origin, err)
 	}
-	s.metadata.Schema = contract
+	s.metadata.Schema, s.signatures = contract, result.Signatures
 	if s.metadata.Identity == (Identity{}) {
 		descriptor, err := parseDescriptor(result.ServerInfo)
 		if err != nil {
@@ -399,7 +406,12 @@ func extractSource(ctx context.Context, toolingDir func() (string, error), s *pr
 		return nil
 	}
 	if err == nil {
-		err = s.extract(served)
+		if o.WriteDir {
+			err = served.CheckNodePackages(s.origin)
+		}
+		if err == nil {
+			err = s.extract(served)
+		}
 	}
 	if err == nil && drift && committed != nil && (committed.Identity != s.metadata.Identity || len(Changes(committed.Metadata, s.metadata))+len(Changes(s.metadata, committed.Metadata)) != 0) {
 		contract := filepath.Join(s.origin, ContractFile)
@@ -451,10 +463,11 @@ func runServer(ctx context.Context, toolingDir func() (string, error), s *prepar
 	return result, nil
 }
 
+// hermetic makes local builds see what a remote build sees. A GOFLAGS that is set, unlike an empty one, also hides the flags
+// that go env -w saved, such as a -modfile that nothing here checks.
+var hermetic = []string{"PYTHONDONTWRITEBYTECODE=1", "GOWORK=off", "GOFLAGS=-buildvcs=false"}
+
 func runGo(ctx context.Context, s *preparedSource) (*Served, error) {
-	if err := checkGoMod(s.origin, nil); err != nil {
-		return nil, err
-	}
 	program, err := exec.LookPath("go")
 	if err != nil {
 		return nil, &missingPackage{language: "go", name: "go", diagnostic: err.Error()}
@@ -466,7 +479,7 @@ func runGo(ctx context.Context, s *preparedSource) (*Served, error) {
 	defer os.RemoveAll(dir)
 	server := filepath.Join(dir, "server")
 	var stderr bytes.Buffer
-	if err := commandenv.RunStreaming(ctx, s.origin, program, []string{"build", "-buildvcs=false", "-buildmode=exe", "-o", server, "."}, append(os.Environ(), "GOWORK=off"), io.Discard, &stderr); err != nil {
+	if err := commandenv.RunStreaming(ctx, s.origin, program, []string{"build", "-buildmode=exe", "-o", server, "."}, append(os.Environ(), hermetic...), io.Discard, &stderr); err != nil {
 		return nil, fmt.Errorf("%s: %w\n%s", s.origin, err, &stderr)
 	}
 	stderr.Reset()
@@ -643,7 +656,11 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 		var extra []string
 		switch language {
 		case "go":
-			if err := checkGoMod(dir, nil); err != nil {
+			rules, err := resolvedRules(dir)
+			if err == nil {
+				err = rules.checkGoMod()
+			}
+			if err != nil {
 				return err
 			}
 			program = "go"
@@ -662,7 +679,7 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 			}
 			program = found.program
 		}
-		if err := commandenv.RunStreaming(ctx, dir, program, CheckArgs(CheckSpec{Language: language, Extra: extra, HasConfig: true}), append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1", "GOWORK=off"), o.Stdout, o.Stderr); err != nil {
+		if err := commandenv.RunStreaming(ctx, dir, program, CheckArgs(CheckSpec{Language: language, Extra: extra, HasConfig: true}), append(os.Environ(), hermetic...), o.Stdout, o.Stderr); err != nil {
 			return fmt.Errorf("%s does not type-check against its typed contracts: %w", filepath.Base(dir), err)
 		}
 	}
@@ -1218,6 +1235,13 @@ func (p *Prepared) Servers() map[string]*mcpregistry.Descriptor {
 	return result
 }
 
+func (p *Prepared) Signatures(consumer string) json.RawMessage {
+	if c := p.consumer(consumer); c != nil && c.server != nil {
+		return slices.Clone(c.server.signatures)
+	}
+	return nil
+}
+
 func (p *Prepared) CheckEntry(consumer string) (entry, language string, ok bool) {
 	c := p.consumer(consumer)
 	if c == nil || c.server == nil {
@@ -1276,6 +1300,7 @@ type preparer struct {
 	fetched  map[string]func() (*Document, error)
 	visiting map[*preparedConsumer]bool
 	generate bool
+	writeDir bool
 }
 
 // prepare prepares every consumer that it can, and returns the errors of the others too. With generate it reads only
@@ -1285,7 +1310,7 @@ func prepare(ctx context.Context, consumers []Consumer, options Options, generat
 	p := &preparer{
 		Prepared: &Prepared{consumers: make([]*preparedConsumer, 0, len(consumers)), documents: map[string]*Document{}},
 		paths:    map[string]*preparedSource{}, fetched: map[string]func() (*Document, error){}, visiting: map[*preparedConsumer]bool{},
-		generate: generate,
+		generate: generate, writeDir: generate || options.WriteDir,
 	}
 	toolingDir, remove := unpackedTooling()
 	defer remove()
@@ -1389,7 +1414,7 @@ func (p *preparer) prepareClients(c *preparedConsumer) (err error) {
 			return fmt.Errorf("%s: %w", c.Name, err)
 		}
 	}
-	if p.generate {
+	if p.writeDir {
 		return c.write(c.Dir)
 	}
 	return nil
@@ -1520,7 +1545,7 @@ func (c *preparedConsumer) write(dir string) error {
 	return nil
 }
 
-var errManaged = errors.New("already managed by another holon command")
+var errDevManaged = errors.New("holon dev already keeps these types current; stop it only to change -s overrides")
 
 // Managed reports whether holon dev keeps the clients of the app current.
 func Managed(c Consumer) bool {
@@ -1528,7 +1553,7 @@ func Managed(c Consumer) bool {
 	if err == nil {
 		release()
 	}
-	return errors.Is(err, errManaged)
+	return errors.Is(err, errDevManaged)
 }
 
 // AcquireLocks takes the clients of the apps for a command that keeps them current until it releases them.
@@ -1564,7 +1589,10 @@ func acquireLocks(consumers []Consumer, suffixes ...string) (func(), error) {
 			lock := flock.New(filepath.Join(dir, digest.FromString(p).Encoded()+suffix))
 			ok, err := lock.TryLock()
 			if err == nil && !ok {
-				err = fmt.Errorf("%s is %w; stop it before changing dependency bindings", p, errManaged)
+				err = fmt.Errorf("%s is already managed by another holon command; stop it before changing dependency bindings", p)
+				if suffix == ".dev.lock" || Managed(Consumer{Dir: p}) {
+					err = fmt.Errorf("%s: %w", p, errDevManaged)
+				}
 			}
 			if err != nil {
 				release()
