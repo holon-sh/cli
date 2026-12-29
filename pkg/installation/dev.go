@@ -966,14 +966,11 @@ func packSourceArchive(ctx context.Context, files map[string]sourceFile, include
 			generated = append(generated, p)
 		}
 	}
-	var planBytes []byte
+	var plan sourceFile
 	if includePlan {
 		slices.Sort(generated)
-		if planBytes, err = json.Marshal(runtimecontract.SourcePlan{Generated: generated}); err != nil {
-			enc.Reset(nil)
-			zstdEncoderPool.Put(enc)
-			return archive, err
-		}
+		planBytes, _ := json.Marshal(runtimecontract.SourcePlan{Generated: generated})
+		plan = sourceFile{mode: 0o644, size: int64(len(planBytes)), data: planBytes}
 		paths = append(paths, runtimecontract.SourcePlanPath)
 	}
 	slices.SortFunc(paths, func(a, b string) int {
@@ -991,32 +988,26 @@ func packSourceArchive(ctx context.Context, files map[string]sourceFile, include
 		if err = ctx.Err(); err != nil {
 			break
 		}
-		if p == runtimecontract.SourcePlanPath {
-			if err = tw.WriteHeader(&tar.Header{Name: p, Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(planBytes)), ModTime: epoch}); err == nil {
-				_, err = tw.Write(planBytes)
-			}
-		} else {
-			f := files[p]
-			hdr := &tar.Header{Name: p, Mode: int64(f.mode.Perm()), ModTime: epoch}
-			switch f.mode.Type() {
-			case fs.ModeDir:
-				hdr.Typeflag, hdr.Name = tar.TypeDir, p+"/"
-				err = tw.WriteHeader(hdr)
-			case fs.ModeSymlink:
-				hdr.Typeflag, hdr.Linkname = tar.TypeSymlink, f.held
-				err = tw.WriteHeader(hdr)
-			default:
-				hdr.Typeflag, hdr.Size = tar.TypeReg, f.size
-				if err = tw.WriteHeader(hdr); err == nil {
-					if f.data != nil {
-						_, err = tw.Write(f.data)
-					} else {
-						verifyHash.Reset()
-						if _, err = copyRegular(verified, f.path, buf[:], f.size); err == nil && f.held != "" && digest.NewDigest(digest.SHA256, verifyHash).String() != f.held {
-							err = errSourceChanged
-						}
-					}
-				}
+		f, ok := files[p]
+		if !ok {
+			f = plan
+		}
+		hdr := &tar.Header{Name: p, Typeflag: tar.TypeReg, Mode: int64(f.mode.Perm()), Size: f.size, ModTime: epoch}
+		switch f.mode.Type() {
+		case fs.ModeDir:
+			hdr.Typeflag, hdr.Name = tar.TypeDir, p+"/"
+		case fs.ModeSymlink:
+			hdr.Typeflag, hdr.Linkname = tar.TypeSymlink, f.held
+		}
+		if err = tw.WriteHeader(hdr); err != nil {
+			break
+		}
+		if f.data != nil {
+			_, err = tw.Write(f.data)
+		} else if f.path != "" {
+			verifyHash.Reset()
+			if _, err = copyRegular(verified, f.path, buf[:], f.size); err == nil && f.held != "" && digest.NewDigest(digest.SHA256, verifyHash).String() != f.held {
+				err = errSourceChanged
 			}
 		}
 		if err != nil {

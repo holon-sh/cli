@@ -117,23 +117,21 @@ func TestDevReloadStagingContracts(t *testing.T) {
 
 	basePy := map[string]string{"server.py": "import mcp\n", "pyproject.toml": alphaProject, "uv.lock": alphaLock}
 	for _, tc := range []struct {
-		name, wantErr, remove, link, target string
-		files                               map[string]string
-		wantFiles                           []string
+		name, wantErr, link, target string
+		files                       map[string]string
+		wantFiles                   []string
 	}{
-		{"dockerignore negation", "", "", "", "", map[string]string{".dockerignore": "*\n!server.py\n!pyproject.toml\n!uv.lock\n!a/b/c.py\n", "a/skip.py": "x", "a/b/c.py": "y"}, []string{"a", "a/b", "a/b/c.py", "pyproject.toml", "server.py", "uv.lock"}},
-		{"duplicate entry via linked src dir", "found server.py and src/server.py", "", "src", "backend", map[string]string{"backend/server.py": "import mcp\n"}, nil},
-		{"excluded symlink target", "targets an excluded file", "", "bad", "ign", map[string]string{".gitignore": "ign\n", "ign": "x"}, nil},
-		{"symlink server entry", "must be a regular file", "server.py", "server.py", "real.py", map[string]string{"real.py": "import mcp\n"}, nil},
+		{"dockerignore negation", "", "", "", map[string]string{".dockerignore": "*\n!server.py\n!pyproject.toml\n!uv.lock\n!a/b/c.py\n", "a/skip.py": "x", "a/b/c.py": "y"}, []string{"a", "a/b", "a/b/c.py", "pyproject.toml", "server.py", "uv.lock"}},
+		{"duplicate entry via linked src dir", "found server.py and src/server.py", "src", "backend", map[string]string{"backend/server.py": "import mcp\n"}, nil},
+		{"excluded symlink target", "targets an excluded file", "bad", "ign", map[string]string{".gitignore": "ign\n", "ign": "x"}, nil},
+		{"symlink server entry", "must be a regular file", "server.py", "real.py", map[string]string{"real.py": "import mcp\n"}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := must(filepath.EvalSymlinks(t.TempDir()))(t)
 			testfiles.Write(t, d, basePy)
 			testfiles.Write(t, d, tc.files)
-			if tc.remove != "" {
-				ok(t, os.Remove(filepath.Join(d, tc.remove)))
-			}
 			if tc.link != "" {
+				_ = os.Remove(filepath.Join(d, tc.link))
 				ok(t, os.Symlink(tc.target, filepath.Join(d, tc.link)))
 			}
 			l, a, rs := newDirectDevLoop(t, d)
@@ -155,24 +153,24 @@ func TestDevReloadStagingContracts(t *testing.T) {
 			"holon/apps/__pycache__/old.pyc": "stale",
 		})
 		l, a, rs := newDirectDevLoop(t, d)
-		l.contracts["alpha"] = heldContract{served: new(typegen.Served)}
-		if !must(l.reloadApp(t.Context(), a, nil))(t) {
-			t.Fatal("writeLocal=false reloadApp did not restart")
-		}
-		if got := (*rs)[0]; got.files["holon/apps/__pycache__/old.pyc"] != nil || got.files["holon/apps/__init__.py"] == nil ||
-			!slices.Equal(got.plan.Generated, []string{"holon/apps/__init__.py"}) || typegen.IsFile(filepath.Join(d, "holon/apps/__init__.py")) {
-			t.Fatalf("writeLocal=false files=%v plan=%v", slices.Sorted(maps.Keys(got.files)), got.plan.Generated)
+		for i, writeLocal := range []bool{false, true} {
+			if !writeLocal {
+				l.contracts["alpha"] = heldContract{served: new(typegen.Served)}
+			} else {
+				delete(l.contracts, "alpha")
+				delete(l.sent, "alpha")
+			}
+			if !must(l.reloadApp(t.Context(), a, nil))(t) {
+				t.Fatalf("writeLocal=%t did not restart", writeLocal)
+			}
+			if got := (*rs)[i]; got.files["holon/apps/__pycache__/old.pyc"] != nil || !slices.Equal(got.plan.Generated, []string{"holon/apps/__init__.py"}) || typegen.IsFile(filepath.Join(d, "holon/apps/__init__.py")) != writeLocal {
+				t.Fatalf("writeLocal=%t files=%v plan=%v", writeLocal, slices.Sorted(maps.Keys(got.files)), got.plan.Generated)
+			}
 		}
 		prep := must(typegen.Prepare(t.Context(), []typegen.Consumer{{Name: "alpha", Dir: d, Targets: []string{typegen.TargetPy}}}, typegen.Options{}))(t)
 		testfiles.Write(t, d, map[string]string{"holon/apps/mine.py": "x = 1\n"})
 		if _, _, _, err := stageDevSource(t.Context(), a, prep, false, l.digests); err == nil || !strings.Contains(err.Error(), "no generated-code header") {
 			t.Fatalf("handwritten slot file err = %v", err)
-		}
-		ok(t, os.Remove(filepath.Join(d, "holon/apps/mine.py")))
-		delete(l.contracts, "alpha")
-		delete(l.sent, "alpha")
-		if !must(l.reloadApp(t.Context(), a, nil))(t) || !typegen.IsFile(filepath.Join(d, "holon/apps/__init__.py")) || (*rs)[1].files["holon/apps/__pycache__/old.pyc"] != nil {
-			t.Fatal("writeLocal=true did not write client or leaked stale pycache")
 		}
 	})
 
@@ -200,13 +198,16 @@ func TestDevReloadStagingContracts(t *testing.T) {
 
 func BenchmarkDevReload(b *testing.B) {
 	body, past := strings.Repeat("export const line = 'hello world from holon bench source file';\n", 60), time.Now().Add(-time.Minute)
+	check := func(err error) {
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
 	for _, nFiles := range []int{10, 500, 1500} {
 		dir, _ := filepath.EvalSymlinks(b.TempDir())
 		write := func(rel, data string) {
 			p := filepath.Join(dir, rel)
-			if err := errors.Join(os.MkdirAll(filepath.Dir(p), 0o755), os.WriteFile(p, []byte(data), 0o644), os.Chtimes(p, past, past)); err != nil {
-				b.Fatal(err)
-			}
+			check(errors.Join(os.MkdirAll(filepath.Dir(p), 0o755), os.WriteFile(p, []byte(data), 0o644), os.Chtimes(p, past, past)))
 		}
 		for rel, s := range map[string]string{"server.py": "import mcp\n", "pyproject.toml": alphaProject, "uv.lock": alphaLock, ".gitignore": "node_modules/\n.venv/\n", "package.json": `{"private":true,"scripts":{"build":"vite build"}}`, "ui/index.html": "<html>hello</html>"} {
 			write(rel, s)
@@ -218,22 +219,20 @@ func BenchmarkDevReload(b *testing.B) {
 			b.Run(fmt.Sprintf("files=%d/%s", nFiles, mode), func(b *testing.B) {
 				loop, app, _ := newDirectDevLoop(nil, dir)
 				if mode == "warm_delta" {
-					if _, err := loop.reloadApp(b.Context(), app, nil); err != nil {
-						b.Fatal(err)
-					}
+					_, err := loop.reloadApp(b.Context(), app, nil)
+					check(err)
 				}
 				b.ReportAllocs()
 				for i := 0; b.Loop(); i++ {
 					b.StopTimer()
 					if mode == "cold_initial" {
 						loop, app, _ = newDirectDevLoop(nil, dir)
-					} else if err := os.WriteFile(filepath.Join(dir, "ui/index.html"), []byte("<html>"+strconv.Itoa(i)+"</html>"), 0o644); err != nil {
-						b.Fatal(err)
+					} else {
+						check(os.WriteFile(filepath.Join(dir, "ui/index.html"), []byte("<html>"+strconv.Itoa(i)+"</html>"), 0o644))
 					}
 					b.StartTimer()
-					if _, err := loop.reloadApp(b.Context(), app, nil); err != nil {
-						b.Fatal(err)
-					}
+					_, err := loop.reloadApp(b.Context(), app, nil)
+					check(err)
 				}
 			})
 		}

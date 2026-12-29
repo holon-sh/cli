@@ -76,10 +76,10 @@ func ensureDirs(files map[string]sourceFile, rel string) {
 
 func copyRegular(dst io.Writer, p string, buf []byte, expectSize int64) (fs.FileInfo, error) {
 	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if errors.Is(err, syscall.ELOOP) {
+		return nil, errSourceChanged
+	}
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
-			return nil, errSourceChanged
-		}
 		return nil, err
 	}
 	fi, err := f.Stat()
@@ -170,16 +170,15 @@ func stageDevSource(ctx context.Context, app manifestApp, prepared *typegen.Prep
 		return nil, "", nil, err
 	}
 	cache.mu.Lock()
-	if cache.gen == gen && cache.entries == nil {
-		cache.entries = make(map[string]sourceFile, min(len(pending), digestCacheLimit))
-	}
 	for i := range pending {
 		f := pending[i].file
 		files[pending[i].rel] = f
 		if cache.gen != gen || !pending[i].cache {
 			continue
 		}
-		if len(cache.entries) >= digestCacheLimit {
+		if cache.entries == nil {
+			cache.entries = make(map[string]sourceFile, min(len(pending), digestCacheLimit))
+		} else if len(cache.entries) >= digestCacheLimit {
 			for k := range cache.entries {
 				delete(cache.entries, k)
 				break
