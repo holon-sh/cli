@@ -320,11 +320,10 @@ func runDeploy(ctx context.Context, stdout io.Writer, config commandConfig) erro
 	}
 	ready, err := waitSessionReady(ctx, manager, accepted, config.output, deployed...)
 	if errors.Is(err, context.Canceled) {
-		msg := "deployment was submitted and continues rolling out"
 		if lifecyclePending(ready) {
-			msg = "deployment was submitted, but waiting was canceled while lifecycle hooks are pending"
+			return interruptedError("deployment was submitted, but waiting was canceled while lifecycle hooks are pending")
 		}
-		return interruptedError(msg)
+		return interruptedError("deployment was submitted and continues rolling out")
 	}
 	config.output.settled = true
 	if err != nil {
@@ -598,44 +597,38 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 			return retryOperation(ctx, manager, accepted)
 		}
 		status := HTTPStatus(err)
-		conflict := status == http.StatusConflict
-		retryable := conflict || status == http.StatusPreconditionFailed
-		if status != 0 && !retryable && status < 500 {
+		conflict, unknown := status == http.StatusConflict, status == 0 || status >= 500
+		if !conflict && !unknown && status != http.StatusPreconditionFailed {
 			return protocol.SessionResponse{}, err
 		}
-		latest, readErr := manager.Session(ctx, name)
-		if ctx.Err() != nil && status != http.StatusConflict {
+		answer, readErr := manager.awaitSession(ctx, name, "")
+		for readErr == nil && conflict && lifecyclePending(answer.SessionResponse) && !lifecycleFailed(answer.SessionResponse) {
+			answer, readErr = manager.awaitSession(ctx, name, answer.Revision)
+		}
+		if ctx.Err() != nil && !conflict {
 			return canceledUpdate(ctx, manager, name, current, desired, named, err)
 		}
 		if readErr != nil {
 			return protocol.SessionResponse{}, errors.Join(err, readErr)
 		}
-		for {
-			if current.UID != "" && latest.UID != current.UID {
-				return protocol.SessionResponse{}, errors.New("execution identity changed")
-			}
-			if !conflict || !lifecyclePending(latest) || lifecycleFailed(latest) {
-				break
-			}
-			next, waitErr := manager.awaitSession(ctx, name, latest.Revision)
-			if waitErr != nil {
-				return protocol.SessionResponse{}, waitErr
-			}
-			latest = next.SessionResponse
+		latest := answer.SessionResponse
+		if current.UID != "" && latest.UID != current.UID {
+			return protocol.SessionResponse{}, errors.New("execution identity changed")
 		}
 		if conflict && (lifecycleFailed(latest) || latest.Revision == current.Revision) {
 			return protocol.SessionResponse{}, err
 		}
-		if len(protocol.ChangedApps(scopedApps(named, latest.Apps), desired.Apps)) == 0 {
+		live := len(protocol.ChangedApps(scopedApps(named, latest.Apps), desired.Apps)) == 0
+		concurrent := protocol.ChangedApps(scopedApps(used, baseline.Apps), scopedApps(used, latest.Apps))
+		requiredChanged := slices.ContainsFunc(concurrent, func(app string) bool { return !slices.Contains(named, app) })
+		switch {
+		case live && (unknown || !requiredChanged):
 			return retryOperation(ctx, manager, latest)
-		}
-		if !retryable {
+		case unknown:
 			return protocol.SessionResponse{}, errors.New("replacement outcome conflicts with current desired state")
-		}
-		if baseline.Revision == "" {
+		case baseline.Revision == "":
 			return protocol.SessionResponse{}, errors.New("execution was created concurrently")
-		}
-		if concurrent := protocol.ChangedApps(scopedApps(used, baseline.Apps), scopedApps(used, latest.Apps)); len(concurrent) != 0 {
+		case len(concurrent) != 0:
 			return protocol.SessionResponse{}, errors.New("another deploy changed " + strings.Join(concurrent, ", ") + " while this one was in progress")
 		}
 		current = latest
@@ -758,14 +751,23 @@ func (m *Client) DeleteSession(ctx context.Context, name, uid string, skip bool)
 	return errors.New("execution kept changing during deletion")
 }
 
+const progressHeartbeat = 15 * time.Second
+
 // progressRow is the latest that a command says of an app, or of itself under the name "".
 type progressRow struct {
 	message string
 	state   ansi.ProgramState
-	started time.Time
+	started time.Time // of an app, when its work began; of the command, when its message did
 }
 
 func (r progressRow) working() bool { return r.state == ansi.ProgramStateWorking }
+
+func (r progressRow) text() string {
+	if elapsed := time.Since(r.started).Truncate(time.Second); r.working() && elapsed >= time.Second {
+		return fmt.Sprintf("%s (%s)", r.message, elapsed)
+	}
+	return r.message
+}
 
 // progressOutput shows what a command does. On a terminal its rows stay below all that is printed, and elsewhere each
 // change of a row is a line.
@@ -784,32 +786,63 @@ type progressOutput struct {
 }
 
 func newProgressOutput(stdout, stderr io.Writer, verbose, json bool) (*progressOutput, io.Writer) {
-	o := &progressOutput{stderr: stderr, verbose: verbose, json: json, rows: map[string]progressRow{}, said: map[string]string{}}
-	_, outTerm := terminalFile(stdout)
-	errFile, errTerm := terminalFile(stderr)
-	if json || !outTerm || !errTerm {
+	o := &progressOutput{stderr: stderr, verbose: verbose, json: json, rows: map[string]progressRow{}, said: map[string]string{}, stop: make(chan struct{})}
+	if json {
 		return o, stdout
 	}
-	o.tty, o.stop = errFile, make(chan struct{})
-	_, _ = io.WriteString(o.tty, ansi.HideCursor+ansi.ClearProgramStatusID("holon"))
+	_, outTerm := terminalFile(stdout)
+	errFile, errTerm := terminalFile(stderr)
+	ticker := time.NewTicker(progressHeartbeat)
+	o.stderr = heartbeatWriter{stderr, ticker}
+	var out io.Writer = heartbeatWriter{stdout, ticker}
+	if outTerm && errTerm {
+		o.tty, out = errFile, o
+		ticker.Reset(time.Second / 12)
+		_, _ = io.WriteString(o.tty, ansi.HideCursor+ansi.ClearProgramStatusID("holon"))
+	}
 	o.spinner.Go(func() {
-		ticker := time.NewTicker(time.Second / 12)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-o.stop:
 				return
 			case <-ticker.C:
-				o.mu.Lock()
-				if slices.ContainsFunc(slices.Collect(maps.Values(o.rows)), progressRow.working) {
-					o.frame = (o.frame + 1) % len(spinnerFrames)
-					o.render("", "")
-				}
-				o.mu.Unlock()
+				o.tick()
 			}
 		}
 	})
-	return o, o
+	return o, out
+}
+
+// heartbeatWriter puts off the next heartbeat whenever something is written.
+type heartbeatWriter struct {
+	io.Writer
+	ticker *time.Ticker
+}
+
+func (w heartbeatWriter) Write(data []byte) (int, error) {
+	w.ticker.Reset(progressHeartbeat)
+	return w.Writer.Write(data)
+}
+
+func (o *progressOutput) tick() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.tty != nil {
+		if slices.ContainsFunc(slices.Collect(maps.Values(o.rows)), progressRow.working) {
+			o.frame = (o.frame + 1) % len(spinnerFrames)
+			o.render("", "")
+		}
+		return
+	}
+	for _, name := range slices.Sorted(maps.Keys(o.rows)) {
+		if row := o.rows[name]; row.working() {
+			_, _ = io.WriteString(o.stderr, progressLine(name, row.text()))
+			if name == "" {
+				return
+			}
+		}
+	}
 }
 
 func terminalFile(stream any) (*os.File, bool) {
@@ -842,7 +875,7 @@ func (o *progressOutput) render(scrollback, osc string) {
 	var apps, command string
 	for _, name := range slices.Sorted(maps.Keys(o.rows)) {
 		row := o.rows[name]
-		line := cmp.Or(glyphs[row.state], " ") + " " + progressLine(name, row.message)
+		line := cmp.Or(glyphs[row.state], " ") + " " + progressLine(name, row.text())
 		if name != "" {
 			apps += "  " + line
 		} else if row.message != "" {
@@ -889,7 +922,7 @@ func (o *progressOutput) set(name, message string, state ansi.ProgramState, deta
 	defer o.mu.Unlock()
 	last, shown := o.rows[name]
 	row := progressRow{message, state, last.started}
-	if row.working() && !last.working() {
+	if row.working() && (!last.working() || name == "" && row.message != last.message) {
 		row.started = time.Now()
 	}
 	if shown && row == last && detail == "" {
@@ -1022,16 +1055,16 @@ func (o *progressOutput) endpoints(stdout io.Writer, heading string, manager *Cl
 }
 
 func (o *progressOutput) finish(ctx context.Context, err error, message string) {
+	close(o.stop)
+	o.spinner.Wait()
 	if o.tty == nil {
 		return
 	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	if !o.settled {
 		err = errors.Join(err, ctx.Err())
 	}
-	close(o.stop)
-	o.spinner.Wait()
-	o.mu.Lock()
-	defer o.mu.Unlock()
 	last := progressRow{message: message, state: ansi.ProgramStateDone}
 	if interrupted, ok := errors.AsType[interruptedError](err); ok {
 		last = progressRow{state: ansi.ProgramStateIdle}
