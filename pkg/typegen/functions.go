@@ -108,9 +108,9 @@ func (m pythonMethod) Def(head, returns string) string {
 	var out strings.Builder
 	for _, parameters := range m.Overloads {
 		if len(m.Overloads) > 1 {
-			out.WriteString("    @_typing.overload\n")
+			out.WriteString("        @_typing.overload\n")
 		}
-		fmt.Fprintf(&out, "    %s(self, %s) -> %s: ...\n", head, parameters, returns)
+		fmt.Fprintf(&out, "        %s(self, %s) -> %s: ...\n", head, parameters, returns)
 	}
 	return out.String()
 }
@@ -150,25 +150,42 @@ from holon.app import Subscription as _Subscription, Task as _Task, ToolCall as 
 `
 
 var (
-	pythonEvents = parseTemplate(pythonStubHead+`{{range .Methods}}
-class _Event_{{.Name}}:
+	pythonEvents = parseTemplate(pythonStubHead+`
+class _Event:
+    """The events as objects. A type checker names the class of an object in its errors."""
+{{range .Methods}}
+    class {{$.Class}}_{{.Name}}:
 {{.Def "async def now" "_builtins.str"}}{{$.Subscribe .}}{{end}}
 class {{.Class}}:
     def __init__(self, caller: Caller) -> None: ...
-{{range .Methods}}    {{.Name}}: _Event_{{.Name}}
+{{range .Methods}}    {{.Name}}: _Event.{{$.Class}}_{{.Name}}
 {{end}}`, encoded)
 
 	pythonTools = parseTemplate(pythonStubHead+`{{if .Events}}from . import events as _events
-{{end}}{{range .Methods}}{{$output := printf "Outputs.%s" .Name}}
-class _Fn_{{.Name}}{{if (index $.Events .Name).Name}}(_events._Event_{{.Name}}){{end}}:
-{{if not $.Own}}{{.Def "async def __call__" $output}}{{end}}{{.Def "def prepare" (printf "_ToolCall[%s]" $output)}}
+{{end}}
+_Call = _typing.TypeVar("_Call")
+
+class _Callable(_typing.Generic[_Call]):
+    __call__: _Call
+    def __init__(self, call: _Call) -> None: ...
+
+class _Methods:
+    class {{.Class}}:
+        """The functions as methods. A type checker names a method and its class in its errors."""
+{{range .Methods}}{{.Def (printf "async def %s" .Name) (printf "Outputs.%s" .Name)}}{{end}}
+class _Fn:
+    """The functions as objects. A type checker names the class of an object in its errors."""
+{{range .Methods}}{{$output := printf "Outputs.%s" .Name}}
+    class {{$.Class}}_{{.Name}}{{if (index $.Events .Name).Name}}(_events._Event.{{$.Class}}_{{.Name}}){{end}}:
+{{if not $.Own}}        __call__ = _Callable(_Methods.{{$.Class}}().{{.Name}})
+{{end}}{{.Def "def prepare" (printf "_ToolCall[%s]" $output)}}
 {{- if index $.Reads .Name}}{{.Def "def watch" (printf "_WatchStream[%s]" $output)}}{{end}}
-{{- if $.Tasks}}{{.Def "async def start" (printf "_Task[%s]" $output)}}    def task(self, id: _builtins.str, /) -> _Task[{{$output}}]: ...
+{{- if $.Tasks}}{{.Def "async def start" (printf "_Task[%s]" $output)}}        def task(self, id: _builtins.str, /) -> _Task[{{$output}}]: ...
 {{end}}{{end}}
 class {{.Class}}:
     def __init__(self, caller: Caller) -> None: ...
-{{range .Methods}}    {{.Name}}: _Fn_{{.Name}}
-{{end}}{{range $name, $event := .Events}}{{if not (index $.Tools $name)}}    {{$name}}: _events._Event_{{$name}}
+{{range .Methods}}    {{.Name}}: _Fn.{{$.Class}}_{{.Name}}
+{{end}}{{range $name, $event := .Events}}{{if not (index $.Tools $name)}}    {{$name}}: _events._Event.{{$.Class}}_{{$name}}
 {{end}}{{end}}`, encoded)
 )
 
