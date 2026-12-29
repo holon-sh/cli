@@ -368,18 +368,19 @@ func TestUpdateConflicts(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		status       int
+		authorized   int
 		states       states
 		want, writes string
 	}{
-		{"another app changes", 409, states{session("2", waiting, "v1", "v1", "v2"), session("3", running, "v1", "v1", "v2"), session("3", running, "v1", "v1", "v2"), session("4", succeeded, "v1", "v1", "v2")}, "<nil>", "14"},
-		{"the app changes", 409, states{session("2", running, "v2", "v1", "v1"), session("3", "", "v2", "v1", "v1")}, "another deploy changed hosted while", "1"},
-		{"the update goes live", 409, states{session("2", running, "v3", "v1", "v1"), session("3", succeeded, "v3", "v1", "v1")}, "<nil>", "1"},
-		{"the session is replaced", 409, states{session("2", running, "v1", "v1", "v1"), replaced}, "execution identity changed", "1"},
-		{"another deploy fails and rolls back to the update", 409, states{session("2", failed, "v3", "v1", "v1")}, "Conflict", "1"},
-		{"another deploy never gets its authorization", 409, states{session("2", waiting, "v1", "v1", "v1"), session("2", waiting, "v1", "v1", "v1")}, "Conflict\nForbidden", "1"},
-		{"nothing changed", 409, states{session("1", "", "v1", "v1", "v1")}, "Conflict", "1"},
-		{"a required app changes too, rejected", 412, states{session("2", succeeded, "v3", "v2", "v1")}, "another deploy changed hosted, worker while", "1"},
-		{"a required app changes too, lost response", 503, states{session("2", succeeded, "v3", "v2", "v1")}, "<nil>", "1"},
+		{"another app changes", 409, 403, states{session("2", waiting, "v1", "v1", "v2"), session("3", running, "v1", "v1", "v2"), session("3", running, "v1", "v1", "v2"), session("4", succeeded, "v1", "v1", "v2")}, "<nil>", "14"},
+		{"the app changes", 409, 200, states{session("2", running, "v2", "v1", "v1"), session("3", "", "v2", "v1", "v1")}, "another deploy changed hosted while", "1"},
+		{"the update goes live", 409, 200, states{session("2", running, "v3", "v1", "v1"), session("3", succeeded, "v3", "v1", "v1")}, "<nil>", "1"},
+		{"the session is replaced", 409, 403, states{session("2", running, "v1", "v1", "v1"), replaced}, "execution identity changed", "1"},
+		{"another deploy fails and rolls back to the update", 409, 403, states{session("2", failed, "v3", "v1", "v1")}, "Conflict", "1"},
+		{"another deploy never gets its authorization", 409, 403, states{session("2", waiting, "v1", "v1", "v1"), session("2", waiting, "v1", "v1", "v1")}, "Conflict\nForbidden", "1"},
+		{"nothing changed", 409, 403, states{session("1", "", "v1", "v1", "v1")}, "Conflict", "1"},
+		{"a required app changes too, rejected", 412, 403, states{session("2", succeeded, "v3", "v2", "v1")}, "another deploy changed hosted, worker while", "1"},
+		{"a required app changes too, lost response", 503, 403, states{session("2", succeeded, "v3", "v2", "v1")}, "<nil>", "1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -393,7 +394,8 @@ func TestUpdateConflicts(t *testing.T) {
 					writeJSON(w, production)
 				}, protocol.ToolGetSession)
 				h.control.on(func(w http.ResponseWriter, _ *http.Request) {
-					w.WriteHeader(http.StatusForbidden)
+					w.WriteHeader(tc.authorized)
+					writeJSON(w, struct{}{})
 				}, protocol.ToolAuthorizeLifecycle)
 				h.control.on(func(w http.ResponseWriter, r *http.Request) {
 					var input protocol.UpdateSessionRequest
