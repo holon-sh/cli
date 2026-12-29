@@ -904,6 +904,7 @@ func (m *Client) control(ctx context.Context, host protocol.Host) (*mcp.ClientSe
 	origin, _ := protocol.HostOrigin(m.baseURL, host, "")
 	client := *m.httpClient
 	client.Timeout = 0
+	const maxBody = 2*typegen.MaxContractBytes + maxHTTPBody
 	base := cmp.Or(client.Transport, http.DefaultTransport)
 	client.Transport = clientutil.RoundTripFunc(func(request *http.Request) (*http.Response, error) {
 		if request.Header.Get(bridgeproxy.HeaderMethod) == "notifications/cancelled" {
@@ -920,7 +921,7 @@ func (m *Client) control(ctx context.Context, host protocol.Host) (*mcp.ClientSe
 			return nil, err
 		}
 		defer response.Body.Close()
-		data, err := clientutil.ReadLimited(response.Body, 2*typegen.MaxContractBytes+maxHTTPBody)
+		data, err := clientutil.ReadLimited(response.Body, maxBody)
 		if err != nil {
 			return nil, err
 		}
@@ -945,7 +946,7 @@ func (m *Client) control(ctx context.Context, host protocol.Host) (*mcp.ClientSe
 	session, err := mcpClient.Connect(ctx,
 		&mcp.StreamableClientTransport{
 			Endpoint: origin + protocol.MCPPath, HTTPClient: &client,
-			DisableStandaloneSSE: true, MaxRetries: -1, MaxEventSize: 2*typegen.MaxContractBytes + maxHTTPBody,
+			DisableStandaloneSSE: true, MaxRetries: -1, MaxEventSize: maxBody,
 		},
 		&mcp.ClientSessionOptions{ProtocolVersion: bridgeproxy.CurrentVersion})
 	if err != nil {

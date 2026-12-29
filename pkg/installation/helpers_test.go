@@ -182,9 +182,16 @@ func newControlFixtures(t *testing.T, mux *http.ServeMux) *controlFixtures {
 		r.Body = io.NopCloser(bytes.NewReader(parsed.Params["arguments"]))
 		rec := httptest.NewRecorder()
 		handler(rec, r)
+		if r.Context().Err() != nil {
+			return
+		}
 		if rec.Code == 401 || rec.Code == 503 {
 			w.WriteHeader(rec.Code)
 			_, _ = w.Write(rec.Body.Bytes())
+			return
+		}
+		if rec.Code == http.StatusBadRequest {
+			writeJSON(w, map[string]any{"jsonrpc": "2.0", "id": parsed.Message.ID.Raw(), "error": map[string]any{"code": -32602, "message": rec.Body.String()}})
 			return
 		}
 		if rec.Code >= 400 {
@@ -202,7 +209,14 @@ func newControlFixtures(t *testing.T, mux *http.ServeMux) *controlFixtures {
 			http.Error(w, "fixture", http.StatusInternalServerError)
 			return
 		}
-		writeJSON(w, map[string]any{"jsonrpc": "2.0", "id": parsed.Message.ID.Raw(), "result": mcp.CallToolResult{StructuredContent: json.RawMessage(rec.Body.Bytes())}})
+		reply, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": parsed.Message.ID.Raw(), "result": mcp.CallToolResult{StructuredContent: json.RawMessage(rec.Body.Bytes())}})
+		if rec.Header().Get(protocol.HeaderContentType) == "text/event-stream" {
+			w.Header().Set(protocol.HeaderContentType, "text/event-stream")
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", reply)
+			return
+		}
+		w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
+		_, _ = w.Write(reply)
 	})
 	return fixtures
 }

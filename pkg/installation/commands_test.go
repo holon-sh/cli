@@ -20,8 +20,6 @@ import (
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
-	bridgeproxy "github.com/holon-sh/mcp-bridge/proxy"
-	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 
 	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/protocol"
@@ -80,7 +78,8 @@ func TestLogin(t *testing.T) {
 					writeJSON(w, struct{}{})
 				}, protocol.ToolDeleteValue)
 				h.control.on(func(w http.ResponseWriter, _ *http.Request) {
-					writeJSON(w, map[string]any{"identity": map[string]any{"profile": map[string]any{"email": "dev@example.com"}}})
+					w.Header().Set(protocol.HeaderContentType, "text/event-stream")
+					_ = json.NewEncoder(w).Encode(map[string]any{"identity": map[string]any{"profile": map[string]any{"email": "dev@example.com"}}})
 				}, protocol.ToolGetIdentity)
 				base := httptest.NewTestServer(t, h.mux).Client()
 				config := commandConfig{Auth: ClientConfig{ConfigDir: t.TempDir(), HTTPClient: httpClient(func(r *http.Request) (*http.Response, error) {
@@ -123,6 +122,27 @@ func TestLogin(t *testing.T) {
 					ok(t, executeCommand(t.Context(), deleteCmd, nil, nil, config))
 					checkApp(session+"/mcp/app-19", session+"/mcp/app-19")
 					ok(t, executeCommand(t.Context(), deleteCmd, nil, nil, config))
+
+					client := must(NewClient(t.Context(), config.Auth))(t)
+					defer client.Close()
+					for _, tc := range []struct {
+						name    string
+						handler func(http.ResponseWriter, *http.Request, context.CancelFunc)
+						want    error
+					}{
+						{"bearer redacted", func(w http.ResponseWriter, _ *http.Request, _ context.CancelFunc) { http.Error(w, "rejected access-secret", http.StatusBadRequest) }, errMalformedResponse},
+						{"null structured content", func(w http.ResponseWriter, _ *http.Request, _ context.CancelFunc) { writeJSON(w, nil) }, errMalformedResponse},
+						{"canceled call", func(_ http.ResponseWriter, r *http.Request, cancel context.CancelFunc) { cancel(); <-r.Context().Done() }, context.Canceled},
+					} {
+						callCtx, cancel := context.WithCancel(t.Context())
+						h.control.on(func(w http.ResponseWriter, r *http.Request) { tc.handler(w, r, cancel) }, protocol.ToolGetSession)
+						err := client.Call(callCtx, protocol.DevHost, protocol.ToolGetSession, protocol.GetSessionRequest{Session: "dev-one"}, nil)
+						cancel()
+						synctest.Wait()
+						if !errors.Is(err, tc.want) || strings.Contains(fmt.Sprint(err), "access-secret") {
+							t.Fatalf("%s: err=%v, want %v", tc.name, err, tc.want)
+						}
+					}
 				}
 				down.Store(tc.down)
 				if err := executeCommand(t.Context(), []string{"logout"}, nil, nil, config); tc.down != (err != nil) {
@@ -621,72 +641,6 @@ func TestMemory(t *testing.T) {
 			if !slices.Equal(set, tc.set) || !strings.Contains(out.String(), tc.out) {
 				t.Errorf("memory %s: set %v, out %q", tc.args, set, out.String())
 			}
-		}
-	})
-}
-
-func TestControlCall(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		var contentType, bodyFormat, wantTool string
-		var requests atomic.Int32
-		var cancelOnRequest context.CancelFunc
-		mux := http.NewServeMux()
-		mountDeviceAuth(t, mux, testOrigin, func(*http.Request) {}, func(w http.ResponseWriter, _ *http.Request) {
-			writeJSON(w, map[string]any{"token_type": "Bearer", "access_token": "bearer-secret", "refresh_token": "refresh-secret", "expires_in": 3600})
-		})
-		mux.HandleFunc("POST /mcp", func(w http.ResponseWriter, r *http.Request) {
-			requests.Add(1)
-			raw, _ := io.ReadAll(r.Body)
-			msg, err := jsonrpc.DecodeMessage(raw)
-			parsed, issue := bridgeproxy.ParseRequest(r.Header, msg, bridgeproxy.CurrentVersion)
-			if err != nil || issue != nil || parsed.Message.Method != bridgeproxy.MethodCallTool || parsed.Name != wantTool ||
-				r.Header.Get(protocol.HeaderInstallationUID) != "test-installation" || r.Header.Get(protocol.HeaderAuthorization) != "Bearer bearer-secret" {
-				t.Errorf("unexpected MCP request: err=%v issue=%v method=%v name=%q", err, issue, msg, parsed.Name)
-			}
-			if cancelOnRequest != nil {
-				cancelOnRequest()
-				<-r.Context().Done()
-				return
-			}
-			w.Header().Set(protocol.HeaderContentType, cmp.Or(contentType, protocol.MIMEApplicationJSON))
-			rawID, _ := json.Marshal(parsed.Message.ID.Raw())
-			_, _ = fmt.Fprintf(w, bodyFormat, rawID)
-		})
-		config := commandConfig{Auth: ClientConfig{Origin: testOrigin, ConfigDir: t.TempDir(), HTTPClient: httptest.NewTestServer(t, mux).Client()}}
-		wantTool, bodyFormat = protocol.ToolGetIdentity, `{"jsonrpc":"2.0","id":%s,"result":{"structuredContent":{}}}`
-		ok(t, executeCommand(t.Context(), []string{"login"}, nil, nil, config))
-		client := must(NewClient(t.Context(), config.Auth))(t)
-		defer client.Close()
-		wantTool = protocol.ToolGetSession
-
-		for _, tc := range []struct {
-			name, contentType, bodyFormat, wantName string
-			wantErr                                 error
-		}{
-			{name: "json", bodyFormat: `{"jsonrpc":"2.0","id":%s,"result":{"structuredContent":{"name":"dev-one"}}}`, wantName: "dev-one"},
-			{name: "sse", contentType: "text/event-stream", bodyFormat: "data: {\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"structuredContent\":{\"name\":\"dev-sse\"}}}\n\n", wantName: "dev-sse"},
-			{name: "bearer redacted", bodyFormat: `{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"rejected bearer-secret"}}`, wantErr: errMalformedResponse},
-			{name: "null structured content", bodyFormat: `{"jsonrpc":"2.0","id":%s,"result":{"structuredContent":null}}`, wantErr: errMalformedResponse},
-		} {
-			contentType, bodyFormat = tc.contentType, tc.bodyFormat
-			requests.Store(0)
-			var out protocol.SessionResponse
-			err := client.Call(t.Context(), protocol.DevHost, protocol.ToolGetSession, protocol.GetSessionRequest{Session: "dev-one"}, &out)
-			if requests.Load() != 1 || strings.Contains(fmt.Sprint(err), "bearer-secret") ||
-				tc.wantName != "" && (err != nil || out.Name != tc.wantName) ||
-				tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
-				t.Fatalf("%s: requests=%d out=%+v err=%v", tc.name, requests.Load(), out, err)
-			}
-		}
-
-		callCtx, cancel := context.WithCancel(t.Context())
-		cancelOnRequest = cancel
-		requests.Store(0)
-		err := client.Call(callCtx, protocol.DevHost, protocol.ToolGetSession, protocol.GetSessionRequest{Session: "dev-one"}, nil)
-		synctest.Wait()
-		if !errors.Is(err, context.Canceled) || requests.Load() != 1 {
-			t.Fatalf("canceled call: requests=%d err=%v, want 1 and context.Canceled", requests.Load(), err)
 		}
 	})
 }
