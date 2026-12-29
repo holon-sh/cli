@@ -471,8 +471,12 @@ import (
 	holon "github.com/holon-sh/sdk-go"
 	"github.com/holon-sh/sdk-go/files"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"example.com/shop/holon/orders"; "example.com/shop/holon/petshop"
+	"example.com/shop/holon/labels"; "example.com/shop/holon/orders"; "example.com/shop/holon/petshop"
 )
+type stub map[string]any
+func (s stub) CallTool(context.Context, *mcp.CallToolParams) (*mcp.CallToolResult, error) {
+	return &mcp.CallToolResult{StructuredContent: map[string]any(s)}, nil
+}
 func main() {
 	if len(os.Args) == 1 {
 		server := mcp.NewServer(&mcp.Implementation{Name: "example.com/shop", Version: "1.2.0"}, nil)
@@ -493,12 +497,23 @@ func main() {
 		if err := json.Unmarshal([]byte(answer), result); err != nil { log.Fatal(err) }
 		fmt.Println(errors.AsType[*holon.ToolError](error(&orders.Error{Tool: "sync", Result: result})))
 	}
+	_, missing := orders.Client{Caller: stub{"actor": "renamed"}}.GetOrder(context.Background(), orders.GetOrderInput{Id: "1"})
+	_, unwrapped := orders.Client{Caller: stub{"other": "1"}}.Ids(context.Background(), orders.IdsInput{})
+	void := orders.Client{Caller: stub{"result": "bad"}}.Sync(context.Background(), orders.SyncInput{})
+	_, relative := labels.Client{Caller: stub{"new": 1}}.Tag(context.Background(), labels.TagInput{})
+	_, foreign := labels.Client{Caller: stub{"new": 1}}.Import(context.Background(), labels.ImportInput{})
+	fmt.Println(missing != nil, unwrapped != nil, void != nil, relative != nil, foreign)
 }
 `)
+	put(t, app, "go.mod", regexp.MustCompile(`(?m)(santhosh-tekuri/jsonschema/v6 \S+)$`).ReplaceAllString(read(t, app, "go.mod"), "$1 // indirect"))
+	labels := must(NewDocument(&Metadata{Identity: Identity{"example.com/labels", "1.0.0"}, Schema: &Contract{Tools: []Tool{
+		{Name: "tag", Input: json.RawMessage(`{"type":"object"}`), Output: json.RawMessage(`{"type":"object","properties":{"label":{"$id":"label","type":"string"}},"required":["label"]}`)},
+		{Name: "import", Input: json.RawMessage(`{"type":"object"}`), Output: json.RawMessage(`{"type":"object","properties":{"label":{"$ref":"https://example.com/label.json"}},"required":["label"]}`)},
+	}}}))(t)
 	for range 2 {
-		generateShop(t, app, "shop", "", orders)
+		generateShop(t, app, "shop", "", orders, Source{Alias: "labels", Server: labels})
 	}
-	runs(t, app, orders, "true <nil> 1 paid <nil> [1] <nil> <nil>\nSign in first. true\nsync: input required: Connect your account. https://orders.example/connect true", "go", "run", "./server", "call")
+	runs(t, app, orders, "true <nil> 1 paid <nil> [1] <nil> <nil>\nSign in first. true\nsync: input required: Connect your account. https://orders.example/connect true\ntrue true true true <nil>", "go", "run", "-mod=readonly", "./server", "call")
 	server := Path{Dir: filepath.Join(app, "server")}
 	doc := must(ResolveDocument(t.Context(), Source{Server: server}, Options{}))(t)
 	if len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "sell" {
@@ -519,50 +534,6 @@ func main() {
 export const paid = createApps({ orders: { endpoint: "" } }).orders.attach({ receipt: new File(["paid"], "receipt.txt") });`)
 		accepts(t, ui)
 		rejectsEachLine(t, ui, "wrong.ts", "", `import { connect } from "#holon-ui"; export const c = connect;`)
-	})
-	t.Run("validates outputs against relaxed schemas", func(t *testing.T) {
-		valApp := goApp(t, "example.com/val")
-		put(t, valApp, "go.mod", regexp.MustCompile(`(?m)(github\.com/(?:santhosh-tekuri/jsonschema/v6|modelcontextprotocol/go-sdk) \S+)$`).ReplaceAllString(read(t, valApp, "go.mod"), "$1 // indirect"))
-		patternDoc := must(NewDocument(&Metadata{Identity: Identity{"example.com/pat", "1.0.0"}, Schema: &Contract{Tools: []Tool{{
-			Name: "tag", Input: json.RawMessage(`{"type":"object"}`),
-			Output: json.RawMessage(`{"type":"object","properties":{"label":{"type":"string","pattern":"^(?!holon-)[a-z-]+$"}},"required":["label"],"additionalProperties":false}`),
-		}}}}))(t)
-		ok(t, Generate(t.Context(), []Consumer{{Name: "val", Dir: valApp, Targets: []string{TargetGo}, Sources: []Source{
-			{Alias: "orders", Server: Endpoint(orders)},
-			{Alias: "pat", Server: patternDoc},
-		}}}, Options{}))
-		put(t, valApp, "main.go", `package main
-import (
-	"context"; "fmt"; "log"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"example.com/val/holon/orders"; "example.com/val/holon/pat"
-)
-type stub map[string]any
-func (s stub) CallTool(context.Context, *mcp.CallToolParams) (*mcp.CallToolResult, error) {
-	return &mcp.CallToolResult{StructuredContent: map[string]any(s)}, nil
-}
-func main() {
-	ctx := context.Background()
-	order, err := orders.Client{Caller: stub{"caller": "ok", "added": "later"}}.GetOrder(ctx, orders.GetOrderInput{Id: "1"})
-	if err != nil || order.Caller != "ok" { log.Fatalf("additive: %+v, %v", order, err) }
-	if tag, err := (pat.Client{Caller: stub{"label": "ok", "extra": 1}}).Tag(ctx, pat.TagInput{}); err != nil || tag.Label != "ok" {
-		log.Fatalf("lookahead pattern: %+v, %v", tag, err)
-	}
-	for name, callErr := range map[string]error{
-		"missing required":  func() error { _, err := orders.Client{Caller: stub{"actor": "renamed"}}.GetOrder(ctx, orders.GetOrderInput{Id: "1"}); return err }(),
-		"wrong type":        func() error { _, err := orders.Client{Caller: stub{"caller": 42}}.GetOrder(ctx, orders.GetOrderInput{Id: "1"}); return err }(),
-		"unwrapped missing": func() error { _, err := orders.Client{Caller: stub{"other": []string{"1"}}}.Ids(ctx, orders.IdsInput{}); return err }(),
-		"void non-null":     orders.Client{Caller: stub{"result": "bad"}}.Sync(ctx, orders.SyncInput{}),
-	} {
-		if callErr == nil { log.Fatalf("%s was accepted", name) }
-	}
-	if err := (orders.Client{Caller: stub{"result": nil, "extra": 1}}).Sync(ctx, orders.SyncInput{}); err != nil {
-		log.Fatalf("valid void: %v", err)
-	}
-	fmt.Println("validated")
-}
-`)
-		runs(t, valApp, orders, "validated", "go", "run", "-mod=readonly", ".")
 	})
 }
 

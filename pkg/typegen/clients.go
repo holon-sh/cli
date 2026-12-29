@@ -184,7 +184,7 @@ func (s slotFiles) add(directory, name, list string, tools []Tool) error {
 	slot := slots[s.target]
 	tools = slices.Clone(tools)
 	for i := range tools {
-		tools[i].Output = relaxSchema(tools[i].Output)
+		tools[i].Output = relaxSchema(tools[i].Output, s.target)
 	}
 	request := flong.GenerateRequest{Target: slot.language, Name: name, Tools: listed(tools), Structured: true, FileModule: slot.fileModule}
 	if s.target == TargetPy {
@@ -201,36 +201,56 @@ func (s slotFiles) add(directory, name, list string, tools []Tool) error {
 	return nil
 }
 
-func relaxSchema(raw json.RawMessage) json.RawMessage {
+// relaxSchema makes an output schema accept the fields that a newer server adds. A condition goes when what it matches could
+// change, because it refers to a definition, which is relaxed too, or because Go cannot compile its pattern.
+func relaxSchema(raw json.RawMessage, target string) json.RawMessage {
 	if len(raw) == 0 {
 		return raw
 	}
+	forGo := target == TargetGo
+	foreign := func(pattern string) bool {
+		_, err := regexp.Compile(pattern)
+		return forGo && err != nil
+	}
 	value, _ := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
-	keep := false
 	eachSchema(value, func(v map[string]any) {
-		delete(v, "id")
+		if !forGo {
+			delete(v, "id") // Ajv refuses it, though Go needs it to resolve the references of Draft 4
+		}
 		for _, k := range []string{"not", "if", "contains"} {
-			if v[k] != nil {
-				condition := encoded(v[k])
-				keep = keep || strings.Contains(condition, `"$`)
+			if condition := encoded(v[k]); strings.Contains(condition, `"$`) || forGo && strings.Contains(condition, `"pattern`) {
+				delete(v, k)
+			} else if v[k] != nil {
 				v[k] = json.RawMessage(condition)
 			}
 		}
+		if pattern, _ := v["pattern"].(string); foreign(pattern) {
+			delete(v, "pattern")
+		}
+		named, _ := v["patternProperties"].(map[string]any)
+		for pattern := range named {
+			if foreign(pattern) {
+				delete(named, pattern)
+				delete(v, "additionalProperties")
+			}
+		}
+		if ref, ok := v["$ref"].(string); ok {
+			v["$ref"] = strings.ReplaceAll(ref, "/oneOf/", "/anyOf/")
+		}
 		if branches, found := v["oneOf"]; found {
-			keep = keep || v["anyOf"] != nil
+			if v["anyOf"] != nil {
+				all, _ := v["allOf"].([]any)
+				v["allOf"] = append(all, map[string]any{"anyOf": v["anyOf"]})
+			}
 			v["anyOf"] = branches
 			delete(v, "oneOf")
 		}
-		keep = keep || strings.Contains(encoded(v["$ref"]), "/oneOf/")
 		for _, k := range []string{"additionalProperties", "unevaluatedProperties"} {
 			if v[k] == false {
 				delete(v, k)
 			}
 		}
 	})
-	if keep {
-		return raw
-	}
 	return json.RawMessage(encoded(value))
 }
 

@@ -433,13 +433,18 @@ func TestClientsAcceptNewOutputFields(t *testing.T) {
 		{"constant", `{"const":{"additionalProperties":false},"enum":[{"additionalProperties":false}]}`, `{"additionalProperties":false}`, true},
 		{"dependent property", `{"dependentRequired":{"oneOf":["a"]}}`, `{"anyOf":1}`, true},
 		{"condition", `{"if":` + closed + `,"then":false}`, `{"id":"1","new":1}`, true},
-		{"condition on a definition", `{"$ref":"#/x/A","x":{"A":{"not":{"$ref":"#/$defs/A"}}},` + defs + `}`, `{"id":"1","new":1}`, true},
+		{"condition on a definition", `{"properties":{"id":true},"not":{"$ref":"#/$defs/A"},"additionalProperties":false,` + defs + `}`, `{"id":"1","new":1}`, true},
+		{"condition on a lookahead", `{"not":{"pattern":"^(?!x)"}}`, `"xy"`, true},
+		{"field outside a lookahead", `{"properties":{"id":{"type":"integer"}},"patternProperties":{"^(?!id$)":{"type":"string"}},"additionalProperties":{"type":"null"}}`, `{"id":1,"new":"x"}`, true},
+		{"missing field beside a lookahead", `{"properties":{"id":{"pattern":"^(?!x)"}},"required":["id"]}`, `{}`, false},
+		{"named reference of Draft 4", `{"$schema":"http://json-schema.org/draft-04/schema#","definitions":{"A":{"id":"#A","type":"string"}},"properties":{"id":{"$ref":"#A"}}}`, `{"id":1}`, false},
 		{"at most one match", `{"contains":` + closed + `,"maxContains":1}`, `[{"id":"1"},{"id":"2","new":1}]`, true},
 		{"two unions", `{"anyOf":[{"required":["detail"]}],"oneOf":[` + closed + `]}`, `{"id":"1"}`, false},
-		{"reference to a variant", `{"properties":{"a":{"oneOf":[` + closed + `]},"b":{"$ref":"#/properties/a/oneOf/0"}}}`, `{"b":{"id":"1"}}`, true},
+		{"new field of two unions", `{"anyOf":[{"required":["detail"]}],"oneOf":[` + detailed + `]}`, `{"id":"1","detail":"x","new":1}`, true},
+		{"reference to a variant", `{"properties":{"a":{"oneOf":[` + closed + `]},"b":{"$ref":"#/properties/a/oneOf/0"}}}`, `{"b":{"id":"1","new":1}}`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			schema := must(jsonschema.UnmarshalJSON(bytes.NewReader(relaxSchema(json.RawMessage(tc.schema)))))(t)
+			schema := must(jsonschema.UnmarshalJSON(bytes.NewReader(relaxSchema(json.RawMessage(tc.schema), TargetGo))))(t)
 			compiler := jsonschema.NewCompiler()
 			compiler.AssertFormat()
 			ok(t, compiler.AddResource("output.json", schema))

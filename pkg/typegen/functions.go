@@ -209,7 +209,7 @@ func (s slotFiles) pythonClient(pkg, alias string, contract *Contract, own bool)
 	for _, tool := range contract.Tools {
 		stub.Tools[names[tool.Name]], stub.Reads[names[tool.Name]] = true, tool.readOnly() && !own
 		if tool.Returns != "" {
-			wrapped[tool.Name] = map[string]json.RawMessage{"outputSchema": relaxSchema(tool.Output)}
+			wrapped[tool.Name] = map[string]json.RawMessage{"outputSchema": relaxSchema(tool.Output, TargetPy)}
 		}
 	}
 	if !own && len(contract.Events) > 0 {
@@ -223,7 +223,7 @@ func (s slotFiles) pythonClient(pkg, alias string, contract *Contract, own bool)
 		}
 		for _, event := range contract.Events {
 			if name := names[event.Name]; name != "" {
-				stub.Events[name] = pythonEvent{Name: event.Name, PayloadSchema: relaxSchema(event.Payload)}
+				stub.Events[name] = pythonEvent{Name: event.Name, PayloadSchema: relaxSchema(event.Payload, TargetPy)}
 			}
 		}
 		s.write(within+"/"+pythonModule+"i", pythonEvents, s.pythonStub(within))
@@ -246,20 +246,19 @@ type goFunction struct {
 var goFunctions = parseTemplate(`package {{.Package}}
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
 	{{if or .Reads .Events}}"iter"{{end}}
 	{{if or .Tasks .Events}}"reflect"{{end}}
 	"strings"
-	{{if .Validate}}"bytes"
-	"fmt"
-	"regexp"
-	"sync"{{end}}
+	"sync"
 
 	holon "`+GoRuntimeModule+`"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	{{if .Validate}}"github.com/santhosh-tekuri/jsonschema/v6"{{end}}
+	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 var _ json.RawMessage // the type of a value may need the package
@@ -358,56 +357,36 @@ func (c Client) Subscribe{{.Name}}(ctx context.Context, input {{.Input}}, since 
 	}
 	return holon.SubscribeEvent[any, {{.Output}}](ctx, c.Caller, {{literal .Wire}}, args, since)
 }
-{{end}}{{if .Validate}}
-var outputSchemas sync.Map
-
-type anyRegexp string
-
-func (r anyRegexp) String() string          { return string(r) }
-func (r anyRegexp) MatchString(string) bool { return true }
-
-func validateOutput(name string, data []byte) error {
-	cached, ok := outputSchemas.Load(name)
-	if !ok {
-		var schema *jsonschema.Schema
-		for _, tool := range Tools {
-			if raw, ok := tool.OutputSchema.(json.RawMessage); tool.Name == name && ok && len(raw) > 0 {
-				doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
-				c := jsonschema.NewCompiler()
-				c.AssertFormat()
-				c.UseLoader(jsonschema.SchemeURLLoader{})
-				c.UseRegexpEngine(func(p string) (jsonschema.Regexp, error) {
-					if r, err := regexp.Compile(p); err == nil {
-						return r, nil
-					}
-					return anyRegexp(p), nil
-				})
-				if err == nil {
-					err = c.AddResource("urn:holon:output-schema", doc)
-				}
-				if err == nil {
-					schema, err = c.Compile("urn:holon:output-schema")
-				}
-				if err != nil {
-					return fmt.Errorf("invalid output schema for %s.%s: %w", {{literal .Alias}}, name, err)
-				}
-				break
+{{end}}
+// outputSchemas leaves out a schema that does not compile here, such as one that refers to another document.
+var outputSchemas = sync.OnceValue(func() map[string]*jsonschema.Schema {
+	schemas := map[string]*jsonschema.Schema{}
+	for _, tool := range Tools {
+		raw, _ := tool.OutputSchema.(json.RawMessage)
+		if schema, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw)); err == nil {
+			const location = "https://holon.invalid/output"
+			c := jsonschema.NewCompiler()
+			c.AssertFormat()
+			c.UseLoader(jsonschema.SchemeURLLoader{})
+			if c.AddResource(location, schema) == nil {
+				schemas[tool.Name], _ = c.Compile(location)
 			}
 		}
-		cached, _ = outputSchemas.LoadOrStore(name, schema)
 	}
-	if schema, _ := cached.(*jsonschema.Schema); schema != nil {
-		val, err := jsonschema.UnmarshalJSON(bytes.NewReader(data))
-		if err == nil {
-			err = schema.Validate(val)
-		}
-		if err != nil {
-			return fmt.Errorf("invalid structured output from %s.%s: %w", {{literal .Alias}}, name, err)
-		}
+	return schemas
+})
+
+func validateOutput(name string, data []byte) error {
+	value, err := jsonschema.UnmarshalJSON(bytes.NewReader(data))
+	if schema := outputSchemas()[name]; schema != nil && err == nil {
+		err = schema.Validate(value)
+	}
+	if err != nil {
+		return fmt.Errorf("invalid structured output from %s.%s: %w", {{literal .Alias}}, name, err)
 	}
 	return nil
 }
-{{end}}`, encoded)
+`, encoded)
 
 type goFile struct {
 	*ast.File
@@ -561,7 +540,7 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 	moved := map[string]bool{}
 	data := struct {
 		Package, Alias                  string
-		NeedVoid, Validate              bool
+		NeedVoid                        bool
 		Unwrapped, Tasks, Reads, Events []goFunction
 	}{Package: client.Name.Name, Alias: alias}
 
@@ -612,13 +591,9 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 			return fmt.Errorf("the tools of alias %s: %w", alias, err)
 		}
 	}
-	const unmarshal = "\tif json.Unmarshal(data, &output) != nil {"
-	if before, after, ok := bytes.Cut(s.files[pkg+"/client.go"], []byte(unmarshal)); ok {
-		s.files[pkg+"/client.go"] = slices.Concat(before, []byte("\tif err := validateOutput(name, data); err != nil {\n\t\treturn nil, output, err\n\t}\n"+unmarshal), after)
-		data.Validate = true
-	} else if bytes.Contains(s.files[pkg+"/client.go"], []byte("func structured[")) {
-		return fmt.Errorf("the tools of alias %s: unexpected structured decoder in generated client", alias)
-	}
+	const decode = "\tif json.Unmarshal(data, &output) != nil {"
+	const validate = "\tif err := validateOutput(name, data); err != nil {\n\t\treturn nil, output, err\n\t}\n"
+	s.files[pkg+"/client.go"] = bytes.Replace(s.files[pkg+"/client.go"], []byte(decode), []byte(validate+decode), 1)
 
 	file := pkg + "/functions.go"
 	s.write(file, goFunctions, data)
