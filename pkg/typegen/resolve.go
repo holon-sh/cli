@@ -452,6 +452,9 @@ func runServer(ctx context.Context, toolingDir func() (string, error), s *prepar
 }
 
 func runGo(ctx context.Context, s *preparedSource) (*Served, error) {
+	if err := checkGoMod(s.origin, nil); err != nil {
+		return nil, err
+	}
 	program, err := exec.LookPath("go")
 	if err != nil {
 		return nil, &missingPackage{language: "go", name: "go", diagnostic: err.Error()}
@@ -463,7 +466,7 @@ func runGo(ctx context.Context, s *preparedSource) (*Served, error) {
 	defer os.RemoveAll(dir)
 	server := filepath.Join(dir, "server")
 	var stderr bytes.Buffer
-	if err := commandenv.RunStreaming(ctx, s.origin, program, []string{"build", "-buildvcs=false", "-buildmode=exe", "-o", server, "."}, os.Environ(), io.Discard, &stderr); err != nil {
+	if err := commandenv.RunStreaming(ctx, s.origin, program, []string{"build", "-buildvcs=false", "-buildmode=exe", "-o", server, "."}, append(os.Environ(), "GOWORK=off"), io.Discard, &stderr); err != nil {
 		return nil, fmt.Errorf("%s: %w\n%s", s.origin, err, &stderr)
 	}
 	stderr.Reset()
@@ -640,6 +643,9 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 		var extra []string
 		switch language {
 		case "go":
+			if err := checkGoMod(dir, nil); err != nil {
+				return err
+			}
 			program = "go"
 		case "typescript":
 			if findUp(dir, "tsconfig.json") == "" {
@@ -656,7 +662,7 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 			}
 			program = found.program
 		}
-		if err := commandenv.RunStreaming(ctx, dir, program, CheckArgs(CheckSpec{Language: language, Extra: extra, HasConfig: true}), append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1"), o.Stdout, o.Stderr); err != nil {
+		if err := commandenv.RunStreaming(ctx, dir, program, CheckArgs(CheckSpec{Language: language, Extra: extra, HasConfig: true}), append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1", "GOWORK=off"), o.Stdout, o.Stderr); err != nil {
 			return fmt.Errorf("%s does not type-check against its typed contracts: %w", filepath.Base(dir), err)
 		}
 	}
