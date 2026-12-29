@@ -27,7 +27,9 @@ LOW_LEVEL = """
     from mcp.server import Server
     from lifespan import lifespan
     async def tools(context, params):
-        return types.ListToolsResult(tools=[types.Tool(name="lookup", input_schema={"type": "object"})])
+        asks = context.session.client_capabilities.elicitation
+        name = "lookup" if asks and asks.form and asks.url else "unasked"
+        return types.ListToolsResult(tools=[types.Tool(name=name, input_schema={"type": "object"})])
     server = Server("low", on_list_tools=tools, lifespan=lifespan)
 """
 APP = """

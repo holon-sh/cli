@@ -43,7 +43,7 @@ test("a server with only schema imports extracts with nothing installed, through
     "packages/api/package.json": '{"type":"module"}',
     "packages/api/meta.json": '{"description": "Read an order"}',
     "packages/api/tools.ts": 'import { McpServer } from "@modelcontextprotocol/server";\nimport { z } from "zod/v4";\nimport { order } from "@schemas/order";\nimport meta from "./meta.json" with { type: "json" };\nexport const register = (server: McpServer) => server.registerTool("read", { description: meta.description, inputSchema: z.object({ id: z.string() }), outputSchema: order }, () => { throw new Error("not called"); });',
-    "packages/api/server.ts": mcpServer("orders", 'import { register } from "./tools.js";', 'register(server);', ', { legacy: "reject" }'),
+    "packages/api/server.ts": mcpServer("orders", 'import { register } from "./tools.js";', 'register(server);\n  server.server.use("tools/list", (list, ctx, next) => {\n    const { form, url } = ctx.mcpReq.envelope["io.modelcontextprotocol/clientCapabilities"].elicitation;\n    return form && url ? next(list, ctx) : { tools: [] };\n  });', ', { legacy: "reject" }'),
   });
   const api = extract(join(app, "packages", "api"), "server.ts", { read: [app] });
   assert.deepEqual([api.tools?.[0].name, api.tools?.[0].description], ["read", "Read an order"], api.diagnostic);

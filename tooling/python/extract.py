@@ -139,9 +139,14 @@ async def catalog(
     class Page(BaseModel):
         model_config = ConfigDict(extra="allow")
 
+    async def answer(context: object, params: object) -> types.ElicitResult:
+        return types.ElicitResult(action="cancel")
+
     advertised = [advertise(name, settings) for name, settings in extensions.items()]
     lists: dict[str, Any] = {}
-    async with Client(server, extensions=advertised) as client:
+    async with Client(
+        server, extensions=advertised, elicitation_callback=answer
+    ) as client:
         for method in methods:
             pages: list[dict[str, Any]] = []
             try:

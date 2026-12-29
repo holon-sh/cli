@@ -34,12 +34,15 @@ const (
 	eventKind
 )
 
-// Generated clients send files and wait for tasks, so the contract lists the tools as a server shows them to clients that do
+// Generated clients send files, wait for tasks and have a person answer, so the contract lists the tools as a server shows them to clients that do
 // (https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md#backward-compatibility).
 var (
-	callExtensions   = map[string]any{"io.modelcontextprotocol/files": map[string]any{}}
-	clientExtensions = map[string]any{"io.modelcontextprotocol/files": map[string]any{}, tasksExtension: map[string]any{}}
-	kinds            = [...]struct{ name, input, output string }{
+	callCapabilities   = &mcp.ClientCapabilities{Extensions: map[string]any{"io.modelcontextprotocol/files": map[string]any{}}}
+	clientCapabilities = &mcp.ClientCapabilities{
+		Elicitation: &mcp.ElicitationCapabilities{Form: &mcp.FormElicitationCapabilities{}, URL: &mcp.URLElicitationCapabilities{}},
+		Extensions:  map[string]any{"io.modelcontextprotocol/files": map[string]any{}, tasksExtension: map[string]any{}},
+	}
+	kinds = [...]struct{ name, input, output string }{
 		toolKind:     {"tool", "input", "output"},
 		resourceKind: {"resource", "", "contents"},
 		eventKind:    {"event", "arguments", "data"},
