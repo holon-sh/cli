@@ -249,6 +249,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"io"
 	{{if or .Reads .Events}}"iter"{{end}}
 	{{if or .Tasks .Events}}"reflect"{{end}}
 	"strings"
@@ -266,6 +267,14 @@ func Connect(ctx context.Context, opts ...holon.ConnectOption) (*Client, error) 
 		return nil, err
 	}
 	return &Client{Caller: session}, nil
+}
+
+// Close closes the underlying session if c.Caller implements io.Closer.
+func (c Client) Close() error {
+	if closer, ok := c.Caller.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
 }
 
 // Unwrap makes a function that returns e refuse its own caller with what the app said, or with what it asks.

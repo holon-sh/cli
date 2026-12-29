@@ -192,6 +192,9 @@ func (s slotFiles) add(directory, name, list string, tools []Tool) error {
 	if s.target == TargetPy {
 		request.Reserved = []string{"tools", "tasks", "resources", "events"}
 	}
+	if s.target == TargetGo {
+		request.Reserved = []string{"Close"}
+	}
 	generated, err := flong.Generate(request)
 	if err != nil {
 		return fmt.Errorf("%s: %w", list, err)
