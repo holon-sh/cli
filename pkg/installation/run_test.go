@@ -299,8 +299,18 @@ func TestRunDeployLifecycle(t *testing.T) {
 
 func TestConcurrentProductionChanges(t *testing.T) {
 	for _, command := range []string{"deploy hosted=https://example.com/deployed", "app remove hosted --env prod --yes"} {
-		for changed, want := range map[string]string{"hosted": "deployment was superseded", "other": "<nil>"} {
-			t.Run(command+" while "+changed+" changes", func(t *testing.T) {
+		for _, tc := range []struct {
+			changed, want string
+			status        int
+		}{
+			{"hosted", "deployment was superseded", 200},
+			{"other", "<nil>", 200},
+			{"canceled", "canceled, but the update may still roll out", 200},
+			{"canceled", "canceled, but the update may still roll out", 503},
+			{"canceled", "Conflict\ncontext canceled", 409},
+			{"before update", "context canceled", 0},
+		} {
+			t.Run(fmt.Sprint(command, tc), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					app := func(name, path string) protocol.App {
 						return protocol.App{Name: name, Remote: &protocol.Remote{URL: "https://example.com/" + path}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}
@@ -309,20 +319,50 @@ func TestConcurrentProductionChanges(t *testing.T) {
 					replace := func(name string, apps ...protocol.App) {
 						session.Apps = append(slices.DeleteFunc(session.Apps, func(a protocol.App) bool { return a.Name == name }), apps...)
 					}
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					var fetched atomic.Bool
 					h := newRunHarness(t)
-					h.control.on(func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, session) }, protocol.ToolGetSession)
+					if tc.status == 0 && strings.HasPrefix(command, "app ") {
+						h.onToken = func(w http.ResponseWriter, _ *http.Request) {
+							if fetched.Load() {
+								cancel()
+								time.Sleep(time.Second)
+							}
+							writeJSON(w, map[string]any{"token_type": "Bearer", "access_token": "access-token", "refresh_token": "refresh-token"})
+						}
+					}
 					h.control.on(func(w http.ResponseWriter, r *http.Request) {
+						if tc.changed == "canceled" && session.Conditions != nil {
+							cancel()
+							<-r.Context().Done()
+						}
+						fetched.Store(true)
+						writeJSON(w, session)
+					}, protocol.ToolGetSession)
+					h.control.on(func(w http.ResponseWriter, r *http.Request) {
+						if tc.status == 0 {
+							t.Error("update sent after cancellation")
+							w.WriteHeader(http.StatusInternalServerError)
+							return
+						}
 						var input protocol.UpdateSessionRequest
 						ok(t, json.NewDecoder(r.Body).Decode(&input))
 						replace("hosted", input.Desired.Apps...)
 						session.Operation = &protocol.LifecycleOperation{ID: "finished before the next read"}
+						w.WriteHeader(tc.status)
 						writeJSON(w, session)
-						replace(changed, app(changed, "concurrent"))
+						replace(tc.changed, app(tc.changed, "concurrent"))
 						session.Operation, session.Conditions = nil, []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}}
 					}, protocol.ToolUpdateSession)
 					h.start(t)
-					if err := executeCommand(t.Context(), strings.Fields(command), nil, nil, h.run); fmt.Sprint(err) != want {
-						t.Fatalf("error = %v, want %s", err, want)
+					stderr := &observedOutput{onWrite: func(text string) {
+						if tc.status == 0 && strings.Contains(text, "hosted: deploying") {
+							cancel()
+						}
+					}}
+					if err := executeCommand(ctx, strings.Fields(command), nil, stderr, h.run); fmt.Sprint(err) != tc.want {
+						t.Fatalf("error = %v, want %s", err, tc.want)
 					}
 				})
 			})
