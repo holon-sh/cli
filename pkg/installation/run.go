@@ -598,6 +598,10 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		return len(protocol.ChangedApps(scopedApps(named, s.Apps), desired.Apps)) == 0
 	}
 	for range 3 {
+		alreadyLive := current.Revision != "" && live(current)
+		committed := func(s protocol.SessionResponse) bool {
+			return cmp.Or(current.UID, s.UID) == s.UID && s.Revision != current.Revision && live(s)
+		}
 		input := protocol.UpdateSessionRequest{
 			Session: name, ExpectedRevision: current.Revision, CreateOnly: current.Revision == "", Desired: desired, Remove: remove,
 		}
@@ -621,11 +625,17 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 			defer cancel()
 			latest, err := manager.Session(probe, name)
 			if err != nil && HTTPStatus(err) != http.StatusNotFound {
+				if readErr == nil && !alreadyLive && committed(answer.SessionResponse) {
+					return answer.SessionResponse, nil
+				}
 				return latest, interruptedError("update outcome is unknown; check the installation before retrying")
 			}
 			// Another session or an unchanged revision is not a commit, even if its apps are the desired ones.
-			if cmp.Or(current.UID, latest.UID) != latest.UID || latest.Revision == current.Revision || !live(latest) {
+			if !committed(latest) {
 				return latest, ctx.Err()
+			}
+			if alreadyLive {
+				return latest, interruptedError("update outcome is unknown; check the installation before retrying")
 			}
 			return latest, nil
 		}

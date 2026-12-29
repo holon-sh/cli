@@ -448,6 +448,7 @@ func TestDeployCancellationReporting(t *testing.T) {
 		{"committed and failed", true, old, session("2", v2, protocol.ReasonProgressDeadline), 0, "session failed: ProgressDeadlineExceeded", "", ansi.ProgramStateError},
 		{"not committed", true, old, session("2", v1, ""), 0, canceled, "Canceled", idle},
 		{"unchanged redeploy", true, unchanged, unchanged, 0, canceled, "Canceled", idle},
+		{"unchanged redeploy with concurrent update", true, unchanged, updated, 0, "update outcome is unknown; check the installation before retrying", "", idle},
 		{"first deploy not committed", true, none, none, 404, canceled, "Canceled", idle},
 		{"replaced session", true, old, replaced, 0, canceled, "Canceled", idle},
 		{"unknown", true, old, none, 503, "update outcome is unknown; check the installation before retrying", "", idle},
