@@ -238,12 +238,16 @@ func TestGoAppsInAFreshClone(t *testing.T) {
 		"caller/holon.yaml":      "apps:\n- {name: caller, path: .}\n- {name: stock, path: wrong}\n- {name: orders, path: ../shop}\n",
 		"caller/staging.yaml":    "apps:\n- {name: caller, path: .}\n- {name: solo, path: ../solo}\n",
 		"caller/wrong/server.go": "package main\n\nfunc main() {}\n", "caller/caller.go": "package caller\n",
+		"fork/holon.yaml": "apps:\n- {name: fork, path: .}\n- {name: depot, path: ../shop/depot}\n", "fork/server.json": descriptor("fork", `"requires":{"depot":{}}`),
+		"fork/server.go": "package main\n\nimport _ \"example.com/fork/holon/depot\"\n\nfunc main() {}\n",
+		"sdk/go.mod":     "module github.com/holon-sh/sdk-go\n\ngo 1.27.0\n", "sdk/holon.go": "package holon\n",
 	}
 	goMod := strings.Replace(testfiles.Read(t, "../..", "go.mod"), "modelcontextprotocol/go-sdk v1.9.1\n", "modelcontextprotocol/go-sdk v1.9.1 // indirect\n", 1)
-	for _, module := range []string{"loop", "shop", "solo", "caller"} {
+	for _, module := range []string{"loop", "shop", "solo", "caller", "fork"} {
 		files[module+"/go.mod"] = strings.Replace(goMod, "module github.com/holon-sh/cli\n", "module example.com/"+module+"\n", 1)
 		files[module+"/go.sum"] = testfiles.Read(t, "../..", "go.sum")
 	}
+	files["fork/go.mod"] += "\nreplace github.com/holon-sh/sdk-go => ../sdk\n"
 	for _, app := range []struct{ dir, name, imports, requires string }{
 		{"loop/a", "a", "example.com/loop/holon/b", `"b":{}`}, {"loop/b", "b", "example.com/loop/holon/a", `"a":{}`},
 		{"shop", "orders", "example.com/shop/holon/stock", `"stock":{}`}, {"shop/stock", "stock", "example.com/shop/holon/depot", `"depot":{}`}, {"shop/depot", "depot", "os", ""},
@@ -290,6 +294,7 @@ func main() { log.Fatal(app.Serve(context.Background())) }
 		}
 	}
 	runFails(t, "dependency cycle", "types", "generate", "--contract", "loop/a")
+	runFails(t, "sdk-go => ../sdk escapes the application directory", "types", "generate", "--contract", "fork")
 	run(t, false, "types", "generate", "-s", "shop", "caller")
 	if client := testfiles.Read(t, "caller", "holon/orders/client.go"); !strings.Contains(client, `"orders_status"`) {
 		t.Errorf("client of orders = %s", client)

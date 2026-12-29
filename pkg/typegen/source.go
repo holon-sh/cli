@@ -479,14 +479,14 @@ func RunsFromSource(dir string) bool {
 }
 
 // checkGoMod refuses a module outside dir in place of a required one, because a deploy uploads dir alone.
-func checkGoMod(ctx context.Context, program, dir string) error {
+func checkGoMod(ctx context.Context, program, dir, overlay string) error {
 	const replaced = `{{with .Module}}{{with .Replace}}{{if and $.Module.Dir (not .Version)}}{{$.Module.Path}}{{"\t"}}{{.Path}}{{"\t"}}{{$.Module.Dir}}{{end}}{{end}}{{end}}`
 	root, err := filepath.Abs(dir)
 	if err != nil || !IsFile(filepath.Join(dir, "go.mod")) {
 		return err
 	}
 	var stdout, stderr bytes.Buffer
-	if err := commandenv.RunStreaming(ctx, dir, program, []string{"list", "-e", "-deps", "-f", replaced, "."}, append(os.Environ(), hermetic...), &stdout, &stderr); err != nil {
+	if err := commandenv.RunStreaming(ctx, dir, program, []string{"list", "-e", "-deps", "-overlay=" + overlay, "-f", replaced, "."}, append(os.Environ(), hermetic...), &stdout, &stderr); err != nil {
 		return fmt.Errorf("%s: %w\n%s", dir, err, &stderr)
 	}
 	for line := range strings.Lines(stdout.String()) {

@@ -484,9 +484,6 @@ func runGo(ctx context.Context, s *preparedSource, o Options) (*Served, error) {
 	if err != nil {
 		return nil, &missingPackage{language: "go", name: "go", diagnostic: err.Error()}
 	}
-	if err := checkGoMod(ctx, program, s.origin); err != nil {
-		return nil, err
-	}
 	dir, err := os.MkdirTemp(os.Getenv("GOTMPDIR"), "holon-types-")
 	if err != nil {
 		return nil, err
@@ -495,6 +492,9 @@ func runGo(ctx context.Context, s *preparedSource, o Options) (*Served, error) {
 	server := filepath.Join(dir, "server")
 	var stderr bytes.Buffer
 	build := func(overlay string) error {
+		if err := checkGoMod(ctx, program, s.origin, overlay); err != nil {
+			return err
+		}
 		stderr.Reset()
 		if err := commandenv.RunStreaming(ctx, s.origin, program, []string{"build", "-buildmode=exe", "-overlay=" + overlay, "-o", server, "."}, append(os.Environ(), hermetic...), io.Discard, &stderr); err != nil {
 			return fmt.Errorf("%s: %w\n%s", s.origin, err, &stderr)
@@ -713,7 +713,7 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 		switch language {
 		case "go":
 			program = "go"
-			if err := checkGoMod(ctx, program, dir); err != nil {
+			if err := checkGoMod(ctx, program, dir, ""); err != nil {
 				return err
 			}
 		case "typescript":
