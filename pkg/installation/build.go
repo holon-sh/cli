@@ -463,15 +463,14 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 			if app.Path == "" {
 				continue
 			}
-			app.resolved.Port, app.resolved.Source = 0, true
+			app.resolved.Port, app.resolved.Source, app.resolved.Toolchain = 0, true, protocol.ToolchainPyNode
+			idx := slices.IndexFunc(deployed, func(d protocol.App) bool { return d.Name == app.Name && d.Source })
 			if steps, err := recipe.Read(os.DirFS(app.Path), recipe.Development); err == nil {
 				app.resolved.Toolchain = steps.Toolchain
-			} else if idx := slices.IndexFunc(deployed, func(d protocol.App) bool { return d.Name == app.Name && d.Source }); idx >= 0 && deployed[idx].Toolchain != "" {
+			} else if idx >= 0 && deployed[idx].Toolchain != "" {
 				app.resolved.Toolchain = deployed[idx].Toolchain
-			} else {
-				app.resolved.Toolchain = protocol.ToolchainPyNode
 			}
-			if slices.ContainsFunc(deployed, func(d protocol.App) bool { return d.Name == app.Name && d.Source }) {
+			if idx >= 0 {
 				continue
 			}
 			if _, err := pathAppConsumer(*app); err != nil {
@@ -481,10 +480,7 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 				return protocol.AppsRequest{}, err
 			}
 		}
-		return protocol.AppsRequest{RequestID: strings.ToLower(rand.Text()), Apps: declarations(apps)}, nil
-	}
-
-	if err := deploySources(ctx, apps, deployed, parent, upload); err != nil {
+	} else if err := deploySources(ctx, apps, deployed, parent, upload); err != nil {
 		return protocol.AppsRequest{}, err
 	}
 	return protocol.AppsRequest{RequestID: strings.ToLower(rand.Text()), Apps: declarations(apps)}, nil
