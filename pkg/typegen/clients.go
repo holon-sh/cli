@@ -315,6 +315,11 @@ func (c *preparedConsumer) clients(target string, metadata *Metadata, documents 
 				return nil, err
 			}
 		}
+		for alias, files := range c.bindings {
+			for name, source := range files {
+				slot.files[strings.ReplaceAll(alias, "-", "")+"/"+name] = []byte("// " + header + "\n\n" + source)
+			}
+		}
 		return slot.files, nil
 	case TargetPy:
 		return pythonSlot(metadata.Identity, own, c.ServerUnread, apps)

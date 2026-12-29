@@ -59,8 +59,9 @@ var (
 )
 
 type Source struct {
-	Alias  string
-	Server Server
+	Alias   string
+	Server  Server
+	Binding bool
 }
 
 type Server interface{ server() }
@@ -294,15 +295,21 @@ func AppConsumer(name, dir string, app bool) (*Consumer, error) {
 	return &Consumer{Name: name, Dir: dir, Targets: targets, Server: own}, nil
 }
 
-// RequiredSources returns the source of every requirement of an app, given the other apps in its workspace.
-func RequiredSources(requires map[string]mcpregistry.Requirement, paths map[string]Path) ([]Source, error) {
+// RequiredSources returns the source of every requirement of an app, and with TargetGo of every binding, given the other
+// apps in its workspace.
+func RequiredSources(app *mcpregistry.Descriptor, targets []string, paths map[string]Path) ([]Source, error) {
 	var sources []Source
-	for _, alias := range slices.Sorted(maps.Keys(requires)) {
-		source, err := RequiredSource(alias, requires[alias], paths[alias])
+	for _, alias := range slices.Sorted(maps.Keys(app.Requires)) {
+		source, err := RequiredSource(alias, app.Requires[alias], paths[alias])
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", alias, err)
 		}
 		sources = append(sources, source)
+	}
+	for _, name := range app.Bindings {
+		if slices.Contains(targets, TargetGo) && paths[name].Dir == "" {
+			sources = append(sources, Source{Alias: name, Server: Installed(name), Binding: true})
+		}
 	}
 	return sources, nil
 }
@@ -498,7 +505,7 @@ func checkGoMod(ctx context.Context, program, dir, overlay string) error {
 	return nil
 }
 
-func goRequires(dir string, modules ...string) (bool, error) {
+func goRequires(dir string, packages ...string) (bool, error) {
 	p := filepath.Join(dir, "go.mod")
 	data, err := readOptional(p)
 	if err != nil || data == nil {
@@ -509,7 +516,7 @@ func goRequires(dir string, modules ...string) (bool, error) {
 		return false, err
 	}
 	return slices.ContainsFunc(file.Require, func(r *modfile.Require) bool {
-		return slices.Contains(modules, r.Mod.Path)
+		return slices.ContainsFunc(packages, func(name string) bool { return strings.HasPrefix(name+"/", r.Mod.Path+"/") })
 	}), nil
 }
 

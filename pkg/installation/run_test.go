@@ -757,6 +757,18 @@ func publishTypeMetadata(t *testing.T, fixture *imageRegistry, registry, reposit
 	return registry + "/" + repository + "@" + index.Digest.String()
 }
 
+// publishBinding publishes a release of the binding db with a contract that has files, and returns the app that runs it.
+func publishBinding(t *testing.T, fixture *imageRegistry, version string, files map[string]string) (protocol.App, json.RawMessage) {
+	t.Helper()
+	release := &protocol.Release{Name: "example.com/db", Version: version}
+	metadata := &typegen.Metadata{Identity: typegen.Identity{Name: release.Name, Version: version}, Package: files}
+	document := descriptorDocument("db")
+	document["name"], document["version"] = release.Name, version
+	document["packages"].([]any)[0].(map[string]any)["identifier"] = publishTypeMetadata(t, fixture, testRegistry, "db", metadata)
+	fixture.items["/v0.1/servers/example.com/db/versions/"+version] = registryItem{protocol.MIMEApplicationJSON, must(json.Marshal(map[string]any{"server": document}))(t)}
+	return protocol.App{Name: "db", Binding: true, Release: release}, must(typegen.NewDocument(metadata))(t).Data
+}
+
 func TestDeployBindingsAndProvider(t *testing.T) {
 	t.Parallel()
 	const (
@@ -868,6 +880,32 @@ func TestTypesGenerateFromInstallation(t *testing.T) {
 		ok(t, executeCommand(t.Context(), []string{"types", "generate", standalone}, nil, nil, h.run))
 		if data := testfiles.Read(t, standalone, "generated/holon-sh/tools/hosted/index.mjs"); !strings.Contains(data, "lookup") {
 			t.Fatalf("standalone client missing lookup: %s", data)
+		}
+
+		db, _ := publishBinding(t, h.registry, "1.0.0", map[string]string{"db.go": "package db\n"})
+		publishBinding(t, h.registry, "2.0.0", nil)
+		h.registry.items["/v0.1/servers/example.com/db/versions/3.0.0"] = registryItem{}
+		h.mux.Handle("registry.modelcontextprotocol.io/", h.registry)
+		h.mux.Handle(testRegistry+"/", h.registry)
+		deployed, bound := serveProduction(t, h, db), t.TempDir()
+		testfiles.Write(t, bound, map[string]string{"go.mod": "module example.com/bound\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n", "server.json": serverJSON("bound", `"bindings":["db"]`)})
+		for _, tc := range []struct {
+			name              string
+			release           *protocol.Release
+			generates, failed bool
+		}{
+			{"a release with a package", db.Release, true, false},
+			{"a release without a package", &protocol.Release{Name: "example.com/db", Version: "2.0.0"}, false, false},
+			{"a release that the registry does not have", &protocol.Release{Name: "example.com/db", Version: "4.0.0"}, false, false},
+			{"no release", nil, false, false},
+			{"a release that the registry cannot read", &protocol.Release{Name: "example.com/db", Version: "3.0.0"}, false, true},
+		} {
+			ok(t, os.RemoveAll(filepath.Join(bound, "holon")))
+			(*deployed)[0].Release = tc.release
+			err := executeCommand(t.Context(), []string{"types", "generate", bound}, nil, nil, h.run)
+			if _, missing := os.Stat(filepath.Join(bound, "holon/db/db.go")); (err != nil) != tc.failed || (missing == nil) != tc.generates {
+				t.Errorf("%s: %v, %v", tc.name, err, missing)
+			}
 		}
 
 		workspace := t.TempDir()
@@ -1028,6 +1066,7 @@ func TestDeployGoSourceApp(t *testing.T) {
 		testfiles.Write(t, root, map[string]string{
 			"go.mod":       "module example.com/orders\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n",
 			"package.json": `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-ui":"^0.0.1"}}`,
+			"server.json":  serverJSON("orders", `"bindings":["cache","db"]`),
 			"server.go": `package main
 
 import holon "github.com/holon-sh/sdk-go"
@@ -1037,7 +1076,8 @@ var app = holon.NewApp(holon.AppConfig{PageDir: "dist"})
 		})
 		h := newRunHarness(t)
 		builds := serveBuilds(t, h)
-		deployed := serveProduction(t, h)
+		db, document := publishBinding(t, h.registry, "1.0.0", map[string]string{"db.go": "package db\n"})
+		deployed := serveProduction(t, h, db, protocol.App{Name: "cache", Binding: true})
 		h.start(t)
 
 		ok(t, executeCommand(t.Context(), []string{"deploy", "orders=" + root}, nil, nil, h.run))
@@ -1050,7 +1090,7 @@ var app = holon.NewApp(holon.AppConfig{PageDir: "dist"})
 			t.Fatalf("deployed %d apps from %d builds, want 1 app from 1 single-pass build", len(*deployed), len(builds.calls))
 		}
 		build := builds.calls[0]
-		if want := (runtimecontract.BuildSpec{App: "orders", SourceDigest: build.spec.SourceDigest, Page: true}); !reflect.DeepEqual(build.spec, want) {
+		if want := (runtimecontract.BuildSpec{App: "orders", SourceDigest: build.spec.SourceDigest, Page: true, Labels: build.spec.Labels, Dependencies: map[string]json.RawMessage{"db": document}}); !reflect.DeepEqual(build.spec, want) {
 			t.Errorf("build request = %+v, want %+v", build.spec, want)
 		}
 	})

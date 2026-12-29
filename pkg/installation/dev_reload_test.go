@@ -60,7 +60,7 @@ type reloadFixture struct {
 	outage                     map[string]bool
 	outside                    string
 	updates, creates, revision int
-	served                     []protocol.App
+	served, inherited          []protocol.App
 	changed                    chan struct{}
 	reads, contracts           int
 	lastRead, unready          string
@@ -179,7 +179,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 			return
 		case tool == protocol.ToolCreateSession:
 			f.creates++
-			f.served = append(input.Apps, protocol.App{Name: "linear", Inherited: true, Remote: &protocol.Remote{URL: "https://linear.example/mcp"}})
+			f.served = slices.Concat(input.Apps, []protocol.App{{Name: "linear", Inherited: true, Remote: &protocol.Remote{URL: "https://linear.example/mcp"}}}, f.inherited)
 			f.running = map[string]sentSource{}
 			if f.ambiguous {
 				panic(http.ErrAbortHandler)
@@ -1273,6 +1273,34 @@ var app = holon.NewApp(holon.AppConfig{PageDir: "dist"})
 		}
 		if !client {
 			t.Error("the page build lacks its typed client")
+		}
+	})
+}
+
+func TestDevPackageOfABinding(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newReloadFixture(t, true, pythonApp("report", "report", `"bindings":["db"]`), map[string]string{
+			manifestFileName: "apps:\n- {name: orders, path: orders}\n- {name: stock, path: stock}\n- {name: report, path: report}\n",
+			"orders/go.mod":  "module example.com/orders\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n", "orders/server.json": serverJSON("orders", `"bindings":["db"]`), "orders/server.go": "package main\n",
+			"stock/go.mod": "module example.com/stock\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n", "stock/server.json": serverJSON("stock", `"bindings":["db"]`), "stock/server.go": "package main\n",
+			"bin/go": "#!/bin/sh\n[ -f holon/db/db.go ] && echo \"require example.com/dep v1.0.0 // $*\" >> go.mod\n",
+		})
+		ok(t, os.Chmod(filepath.Join(f.root, "bin/go"), 0o755))
+		t.Setenv("PATH", filepath.Join(f.root, "bin"))
+		db, _ := publishBinding(t, f.harness.registry, "1.0.0", map[string]string{"db.go": "package db\n\nimport _ \"example.com/dep\"\n"})
+		db.Inherited = true
+		f.inherited = []protocol.App{db}
+		f.start()
+		defer func() { _ = f.stop() }()
+		f.watching()
+		f.save(map[string]string{"orders/server.go": "package main // changed\n"}, "orders: ready")
+		for _, sent := range f.reloadRequests() {
+			if sent.App != "report" && strings.Count(string(sent.files["go.mod"]), "// get ./holon/db\n") != 1 || (sent.App == "report") != (len(sent.files["holon/db/db.go"]) == 0) {
+				t.Errorf("%s was sent go.mod %s and the package %s", sent.App, sent.files["go.mod"], sent.files["holon/db/db.go"])
+			}
+		}
+		if read := slices.DeleteFunc(slices.Clone(f.requests), func(r request) bool { return r.what != "GET 1.0.0 200" }); len(read) != 1 || len(f.reloadRequests()) != 4 {
+			t.Errorf("read the release of the binding %d times for %d reloads, want once for the start of three apps and a save", len(read), len(f.reloadRequests()))
 		}
 	})
 }
