@@ -419,8 +419,12 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 								if i := slices.IndexFunc(s.Endpoints, func(e protocol.SessionEndpoint) bool { return e.Name == app.Name }); i >= 0 {
 									url = s.Endpoints[i].URL
 								}
+								source := appSource(app)
+								if app.Inherited {
+									source += " (from production)"
+								}
 								_, _ = fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", s.Name, expires, app.Name, url,
-									appSource(app), accessSummary(app.Access), egressSummary(app), deniedEgress(s.SessionResponse, app.Name))
+									source, accessSummary(app.Access), egressSummary(app), deniedEgress(s.SessionResponse, app.Name))
 							}
 						}
 					})

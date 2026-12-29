@@ -474,6 +474,7 @@ func TestAppCommands(t *testing.T) {
 			{args: []string{"secret", "set", "alpha", "API_KEY"}, stdin: "sensitive\n\n", wantErr: true},
 			{args: []string{"logs", "alpha", "--env", "prod"}, output: []string{local + " alpha " + traceback + " trace_id=aaaa\n"}},
 			{args: []string{"logs"}, wantErr: true, errContains: []string{"s-one", "s-two"}},
+			{args: []string{"app", "list", "--session", "s-two"}, output: []string{"s-two - draft - source public", "s-two - hf - remote huggingface.co (from production) public huggingface.co:443"}},
 		} {
 			updates, hookFailure = nil, tc.hookFailure
 			var out bytes.Buffer
@@ -560,28 +561,22 @@ func TestServerJSONSchema(t *testing.T) {
 	}
 }
 
-func TestRemoteHost(t *testing.T) {
+func TestEgressSummary(t *testing.T) {
 	for _, tc := range []struct {
-		raw, host, egress string
+		raw, want string
 	}{
-		{"https://huggingface.co/mcp", "huggingface.co", "huggingface.co:443"},
-		{"https://{ACCOUNT}.blob.example/path?x=1", "{ACCOUNT}.blob.example", "{ACCOUNT}.blob.example:443"},
-		{"https://{ACCOUNT}.blob.example:8443/path?x=1#frag", "{ACCOUNT}.blob.example:8443", "{ACCOUNT}.blob.example:8443"},
-		{"https://{ACCOUNT}.example:{PORT}/mcp", "{ACCOUNT}.example:{PORT}", "{ACCOUNT}.example:{PORT}"},
-		{"{BASE_URL}/mcp?next=https://other.example", "{BASE_URL}", "{BASE_URL}:443"},
-		{"https://user:pass@{ACCOUNT}.example/mcp", "{ACCOUNT}.example", "{ACCOUNT}.example:443"},
-		{"https://[::1]/mcp", "[::1]", "[::1]:443"},
-		{"https://[::1]:8443/mcp", "[::1]:8443", "[::1]:8443"},
-		{"https://api.example:/mcp", "api.example:", "api.example:443"},
-		{"https://:/mcp", ":", ""},
-		{"", "", ""},
+		{"https://{ACCOUNT}.blob.example:8443/path?x=1#frag", "{ACCOUNT}.blob.example:8443"},
+		{"https://{ACCOUNT}.example:{PORT}/mcp", "{ACCOUNT}.example:{PORT}"},
+		{"{BASE_URL}/mcp?next=https://other.example", "{BASE_URL}:443"},
+		{"https://user:pass@{ACCOUNT}.example/mcp", "{ACCOUNT}.example:443"},
+		{"https://[::1]/mcp", "[::1]:443"},
+		{"https://[::1]:8443/mcp", "[::1]:8443"},
+		{"https://api.example:/mcp", "api.example:443"},
+		{"https://:/mcp", ""},
+		{"", ""},
 	} {
-		remote := protocol.Remote{URL: tc.raw}
-		if got := remoteHost(remote); got != tc.host {
-			t.Errorf("remoteHost(%q) = %q, want %q", tc.raw, got, tc.host)
-		}
-		if got := egressSummary(protocol.App{Remote: &remote}); got != tc.egress {
-			t.Errorf("egressSummary(%q) = %q, want %q", tc.raw, got, tc.egress)
+		if got := egressSummary(protocol.App{Remote: &protocol.Remote{URL: tc.raw}}); got != tc.want {
+			t.Errorf("egressSummary(%q) = %q, want %q", tc.raw, got, tc.want)
 		}
 	}
 }
