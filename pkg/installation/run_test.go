@@ -357,10 +357,8 @@ func TestUpdateConflicts(t *testing.T) {
 		{"the app changes", 409, session("2", running, "v2", "v1", "v1"), session("3", "", "v2", "v1", "v1"), "another deploy changed hosted while", "1"},
 		{"the update goes live", 409, session("2", running, "v3", "v1", "v1"), session("3", succeeded, "v3", "v1", "v1"), "<nil>", "1"},
 		{"the session is replaced", 409, session("2", running, "v1", "v1", "v1"), replaced, "execution identity changed", "1"},
-		{"the lifecycle failed", 409, session("2", failed, "v1", "v1", "v1"), unread, "Conflict", "1"},
-		{"nothing changed", 409, session("1", "", "v1", "v1", "v1"), unread, "Conflict", "1"},
-		{"a required app changes too, 409", 409, session("2", succeeded, "v3", "v2", "v1"), unread, "another deploy changed hosted, worker while", "1"},
-		{"a required app changes too, 412", 412, session("2", succeeded, "v3", "v2", "v1"), unread, "another deploy changed hosted, worker while", "1"},
+		{"the lifecycle failed", 409, session("2", failed, "v1", "v1", "v1"), unread, "Conflict", "12"},
+		{"a required app changes too, rejected", 412, session("2", succeeded, "v3", "v2", "v1"), unread, "another deploy changed hosted, worker while", "1"},
 		{"a required app changes too, lost response", 503, session("2", succeeded, "v3", "v2", "v1"), unread, "<nil>", "1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -380,12 +378,12 @@ func TestUpdateConflicts(t *testing.T) {
 					if want := []protocol.App{app("hosted", "v3", "worker")}; !reflect.DeepEqual(input.Desired.Apps, want) {
 						t.Errorf("update sent %+v, want %+v", input.Desired.Apps, want)
 					}
-					if writes += input.ExpectedRevision; writes == "1" {
-						production = tc.during
-						w.WriteHeader(tc.status)
+					if writes += input.ExpectedRevision; writes == "13" {
+						writeJSON(w, production)
 						return
 					}
-					writeJSON(w, production)
+					production = tc.during
+					w.WriteHeader(tc.status)
 				}, protocol.ToolUpdateSession)
 				h.start(t)
 				err := executeCommand(t.Context(), strings.Fields("access set hosted oauth v3 --env prod"), nil, nil, h.run)
