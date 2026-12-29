@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -313,6 +315,7 @@ func TestLogsPagination(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var all []protocol.LogRecord
 		var requests []logsRequest
+		pageSize := 2
 		h := newRunHarness(t)
 		h.control.on(func(w http.ResponseWriter, r *http.Request) {
 			var req logsRequest
@@ -337,8 +340,20 @@ func TestLogsPagination(t *testing.T) {
 					matched = append(matched, item)
 				}
 			}
-			pageSize := min(2, cmp.Or(req.Limit, 200))
-			writeJSON(w, protocol.SessionLogs{Records: matched[max(0, len(matched)-pageSize):]})
+			if req.Limit < 0 || req.Limit > 1000 {
+				http.Error(w, "bad limit", http.StatusBadRequest)
+				return
+			}
+			page := slices.Clone(matched[max(0, len(matched)-min(pageSize, cmp.Or(req.Limit, 200))):])
+			left := maxLogPageBytes
+			for i, item := range slices.Backward(page) {
+				if len(item.Body) >= left {
+					page[i].Body, page = item.Body[len(item.Body)-left:], page[i:]
+					break
+				}
+				left -= len(item.Body)
+			}
+			writeJSON(w, protocol.SessionLogs{Records: page})
 		}, protocol.ToolGetLogs)
 		h.start(t)
 		now := time.Now().UTC().Truncate(time.Second)
@@ -368,6 +383,7 @@ func TestLogsPagination(t *testing.T) {
 			minRequests                      int
 		}{
 			{[]string{"--since", "60m"}, []string{"at-start\n", "tied-a\n", "tied-b\n", "mid\n", "recent\n", "newest\n"}, "", "", "older logs exist", 4},
+			{[]string{"--since", "60m", "--limit", strconv.Itoa(math.MaxInt)}, []string{"at-start\n", "tied-a\n", "tied-b\n", "mid\n", "recent\n", "newest\n"}, "", "", "logs", 4},
 			{[]string{"--since", "60m", "--limit", "3"}, []string{"mid\n", "recent\n", "newest\n"}, "tied-b", "--since " + now.Add(-60*time.Minute).Format(time.RFC3339Nano) + " --before " + cursor, "", 2},
 			{[]string{"--since", "60m", "--limit", "4"}, []string{"tied-b\n", "mid\n", "recent\n", "newest\n"}, "tied-a", "Increase --limit", "--before ", 2},
 			{[]string{"--since", "60m", "--before", cursor}, []string{"at-start\n", "tied-a\n", "tied-b\n"}, "mid\n", "", "older logs exist", 2},
@@ -384,21 +400,51 @@ func TestLogsPagination(t *testing.T) {
 			}
 		}
 
-		all = []protocol.LogRecord{rec(-4*time.Second, "omitted"), rec(-2*time.Second, "kept"), rec(-1*time.Second, "latest")}
-		ctx, cancel := context.WithCancel(t.Context())
-		followed := &observedOutput{onWrite: func(text string) {
-			if strings.Contains(text, "live") {
-				cancel()
-			} else if len(all) == 3 {
-				all = append(all, rec(0, "live"))
+		pageSize = 1000
+		large := strings.Repeat("x", maxLogPageBytes/2)
+		for _, tc := range []struct {
+			name   string
+			tied   []string
+			notice bool
+		}{
+			{"a page holds every tied log", slices.Repeat([]string{"tied"}, 999), false},
+			{"more tied logs than a page holds", slices.Repeat([]string{"tied"}, 1001), true},
+			{"tied logs larger than a page", []string{large, large, large}, true},
+		} {
+			all = []protocol.LogRecord{rec(-10*time.Minute, "older")}
+			for i, body := range tc.tied {
+				all = append(all, rec(-5*time.Minute, body+strconv.Itoa(i)))
 			}
-		}}
-		if err := executeCommand(ctx, []string{"logs", "chat", "--env", "prod", "--since", "60m", "--limit", "2", "-f"}, followed, nil, h.run); !errors.Is(err, context.Canceled) {
-			t.Fatalf("truncated follow = %v", err)
+			var out, stderr bytes.Buffer
+			ok(t, executeCommand(t.Context(), []string{"logs", "chat", "--env", "prod", "--limit", "2000"}, &out, &stderr, h.run))
+			if !strings.Contains(out.String(), "older\n") || strings.Contains(stderr.String(), "Logs may be missing at "+all[1].Time) != tc.notice {
+				t.Fatalf("%s: read %d lines, stderr=%q", tc.name, strings.Count(out.String(), "\n"), stderr.String())
+			}
 		}
-		wantOrder(followed.String(), "kept\n", "latest\n", "live\n")
-		if strings.Contains(followed.String(), "omitted") {
-			t.Fatalf("truncated follow replayed omitted log: %q", followed.String())
+
+		for _, tc := range []struct {
+			omitted time.Duration
+			want    []string
+		}{
+			{-4 * time.Second, []string{"kept\n", "latest\n", "late\n", "live\n"}},
+			{-2 * time.Second, []string{"kept\n", "latest\n", "live\n"}},
+		} {
+			all = []protocol.LogRecord{rec(tc.omitted, "omitted"), rec(-2*time.Second, "kept"), rec(-1*time.Second, "latest")}
+			ctx, cancel := context.WithCancel(t.Context())
+			followed := &observedOutput{onWrite: func(text string) {
+				if strings.Contains(text, "live") {
+					cancel()
+				} else if len(all) == 3 {
+					all = append(slices.Insert(all, 2, rec(-2*time.Second, "late")), rec(0, "live"))
+				}
+			}}
+			if err := executeCommand(ctx, []string{"logs", "chat", "--env", "prod", "--since", "60m", "--limit", "2", "-f"}, followed, nil, h.run); !errors.Is(err, context.Canceled) {
+				t.Fatalf("truncated follow = %v", err)
+			}
+			wantOrder(followed.String(), tc.want...)
+			if strings.Contains(followed.String(), "omitted") {
+				t.Fatalf("truncated follow replayed omitted log: %q", followed.String())
+			}
 		}
 
 		for _, bad := range [][]string{{"logs", "--env", "prod", "--limit", "0"}, {"logs", "--env", "prod", "--before", "bad"}, {"logs", "--env", "prod", "--before", cursor, "-f"}} {
