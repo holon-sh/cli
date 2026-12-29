@@ -693,6 +693,8 @@ func (m *Client) DeleteSession(ctx context.Context, name, uid string, skip bool)
 	return errors.New("execution kept changing during deletion")
 }
 
+const progressHeartbeat = 15 * time.Second
+
 // progressRow is the latest that a command says of an app, or of itself under the name "".
 type progressRow struct {
 	message string
@@ -701,6 +703,13 @@ type progressRow struct {
 }
 
 func (r progressRow) working() bool { return r.state == ansi.ProgramStateWorking }
+
+func (r progressRow) text(now time.Time) string {
+	if elapsed := now.Sub(r.started).Truncate(time.Second); r.working() && elapsed >= time.Second {
+		return fmt.Sprintf("%s (%s)", r.message, elapsed)
+	}
+	return r.message
+}
 
 // progressOutput shows what a command does. On a terminal its rows stay below all that is printed, and elsewhere each
 // change of a row is a line.
@@ -713,37 +722,62 @@ type progressOutput struct {
 	frame, lines int
 	rows         map[string]progressRow
 	said         map[string]string
+	lastOutput   time.Time
 	stop         chan struct{}
 	spinner      sync.WaitGroup
 }
 
 func newProgressOutput(stdout, stderr io.Writer, verbose, json bool) (*progressOutput, io.Writer) {
 	o := &progressOutput{stderr: stderr, verbose: verbose, json: json, rows: map[string]progressRow{}, said: map[string]string{}}
-	_, outTerm := terminalFile(stdout)
-	errFile, errTerm := terminalFile(stderr)
-	if json || !outTerm || !errTerm {
+	if json {
 		return o, stdout
 	}
-	o.tty, o.stop = errFile, make(chan struct{})
-	_, _ = io.WriteString(o.tty, ansi.HideCursor+ansi.ClearProgramStatusID("holon"))
+	_, outTerm := terminalFile(stdout)
+	errFile, errTerm := terminalFile(stderr)
+	writer, delay := stdout, progressHeartbeat
+	if outTerm && errTerm {
+		o.tty, writer, delay = errFile, o, time.Second/12
+		_, _ = io.WriteString(o.tty, ansi.HideCursor+ansi.ClearProgramStatusID("holon"))
+	}
+	o.stop = make(chan struct{})
 	o.spinner.Go(func() {
-		ticker := time.NewTicker(time.Second / 12)
-		defer ticker.Stop()
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
 		for {
 			select {
 			case <-o.stop:
 				return
-			case <-ticker.C:
-				o.mu.Lock()
-				if slices.ContainsFunc(slices.Collect(maps.Values(o.rows)), progressRow.working) {
-					o.frame = (o.frame + 1) % len(spinnerFrames)
-					o.render("", "")
-				}
-				o.mu.Unlock()
+			case now := <-timer.C:
+				timer.Reset(o.tick(now))
 			}
 		}
 	})
-	return o, o
+	return o, writer
+}
+
+func (o *progressOutput) tick(now time.Time) time.Duration {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.tty != nil {
+		if slices.ContainsFunc(slices.Collect(maps.Values(o.rows)), progressRow.working) {
+			o.frame = (o.frame + 1) % len(spinnerFrames)
+			o.render("", "")
+		}
+		return time.Second / 12
+	}
+	if rem := progressHeartbeat - now.Sub(o.lastOutput); rem > 0 {
+		return rem
+	}
+	for _, name := range slices.Sorted(maps.Keys(o.rows)) {
+		if row := o.rows[name]; row.working() {
+			o.lastOutput = now
+			_, _ = io.WriteString(o.stderr, progressLine(name, row.text(now)))
+			if name == "" {
+				break
+			}
+		}
+	}
+	return progressHeartbeat
 }
 
 func terminalFile(stream any) (*os.File, bool) {
@@ -773,10 +807,11 @@ func (o *progressOutput) render(scrollback, osc string) {
 		scrollback += "\n"
 	}
 	glyphs := map[ansi.ProgramState]string{ansi.ProgramStateWorking: spinnerFrames[o.frame], ansi.ProgramStateDone: "✓", ansi.ProgramStateError: "✗"}
+	now := time.Now()
 	var apps, command string
 	for _, name := range slices.Sorted(maps.Keys(o.rows)) {
 		row := o.rows[name]
-		line := cmp.Or(glyphs[row.state], " ") + " " + progressLine(name, row.message)
+		line := cmp.Or(glyphs[row.state], " ") + " " + progressLine(name, row.text(now))
 		if name != "" {
 			apps += "  " + line
 		} else if row.message != "" {
@@ -802,6 +837,7 @@ func (o *progressOutput) Write(data []byte) (int, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.tty == nil {
+		o.lastOutput = time.Now()
 		return o.stderr.Write(data)
 	}
 	o.render(string(data), "")
@@ -823,7 +859,7 @@ func (o *progressOutput) set(name, message string, state ansi.ProgramState, deta
 	defer o.mu.Unlock()
 	last, shown := o.rows[name]
 	row := progressRow{message, state, last.started}
-	if row.working() && !last.working() {
+	if row.working() && (!last.working() || name == "" && row.message != last.message) {
 		row.started = time.Now()
 	}
 	if shown && row == last && detail == "" {
@@ -839,6 +875,7 @@ func (o *progressOutput) set(name, message string, state ansi.ProgramState, deta
 	case o.json && change != nil:
 		_ = json.NewEncoder(o.stderr).Encode(change)
 	default:
+		o.lastOutput = time.Now()
 		_, _ = io.WriteString(o.stderr, detail)
 	}
 }
@@ -895,6 +932,7 @@ func (o *progressOutput) problem(name string, err error) {
 	if o.tty != nil {
 		o.render("", ansi.ClearProgramStatusID(progressStatusID(name)))
 	} else {
+		o.lastOutput = time.Now()
 		_, _ = io.WriteString(o.stderr, progressLine(name, "ok"))
 	}
 }
@@ -956,11 +994,13 @@ func (o *progressOutput) endpoints(stdout io.Writer, heading string, manager *Cl
 }
 
 func (o *progressOutput) finish(err error, message string) {
+	if o.stop != nil {
+		close(o.stop)
+		o.spinner.Wait()
+	}
 	if o.tty == nil {
 		return
 	}
-	close(o.stop)
-	o.spinner.Wait()
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	last := progressRow{message: message, state: ansi.ProgramStateDone}

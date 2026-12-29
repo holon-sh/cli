@@ -490,6 +490,58 @@ func TestDetachedDevLifecycle(t *testing.T) {
 	}
 }
 
+func TestProgressElapsedAndHeartbeat(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var out, jsonOut bytes.Buffer
+		text := &observedOutput{}
+		p, _ := newProgressOutput(&out, text, false, false)
+		p.building("hosted", "deploying")
+		time.Sleep(10 * time.Second)
+		_, _ = p.Write([]byte("waiting\n"))
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		if strings.Contains(text.String(), "(15s)") {
+			t.Fatalf("unexpected heartbeat right after output: %q", text.String())
+		}
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		if !strings.Contains(text.String(), "hosted: deploying (25s)\n") {
+			t.Fatalf("heartbeat = %q, want 25s after 15s silence", text.String())
+		}
+		reportSessionProgress(protocol.SessionResponse{}, p, true)
+		time.Sleep(10 * time.Second)
+		reportSessionProgress(protocol.SessionResponse{
+			Operation: &protocol.LifecycleOperation{ID: "1"},
+			Lifecycle: &protocol.LifecycleStatus{ID: "1", Hook: "pre-deploy", App: "chat"},
+		}, p, true)
+		time.Sleep(progressHeartbeat)
+		synctest.Wait()
+		p.finish(nil, "Done")
+		if !strings.Contains(text.String(), "Running pre-deploy for chat (15s)\n") {
+			t.Fatalf("headline reset heartbeat = %q", text.String())
+		}
+
+		jp, _ := newProgressOutput(&out, &jsonOut, false, true)
+		jp.building("hosted", "deploying")
+		time.Sleep(2 * progressHeartbeat)
+		jp.finish(nil, "Done")
+		if strings.Contains(jsonOut.String(), "deploying (") {
+			t.Fatalf("json heartbeat = %q", jsonOut.String())
+		}
+
+		tty := must(os.CreateTemp(t.TempDir(), "tty"))(t)
+		defer tty.Close()
+		tp := &progressOutput{stderr: tty, tty: tty, rows: map[string]progressRow{}, said: map[string]string{}}
+		tp.building("prod", "deploying")
+		time.Sleep(12 * time.Second)
+		_, _ = tp.Write([]byte("\n"))
+		if got := string(must(os.ReadFile(tty.Name()))(t)); !strings.Contains(got, "prod: deploying (12s)") {
+			t.Fatalf("tty = %q", got)
+		}
+	})
+}
+
 func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 	t.Parallel()
 	var built typegen.Served
