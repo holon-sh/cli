@@ -223,7 +223,6 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 	project := map[string]string{manifestFileName: "origin: project.example\n" + alphaManifest, "other.yaml": "origin: https://other.example/\n" + alphaManifest}
 	configDelete := []string{"config", "delete", "alpha", "REGION"}
 	session, _ := protocol.SessionAudience("https://project.example", protocol.ModeDevelopment, "s1")
-	devControl, _ := protocol.HostOrigin("https://project.example", protocol.DevHost, "")
 	const saved, none = `{"origin":"https://saved.example"}`, "none"
 	for _, tc := range []struct {
 		host, resource, contract, saved, info, moved string
@@ -238,7 +237,7 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 		{files: project, args: configDelete, env: map[string]string{"HOLON_ORIGIN": "https://env.example/"}, host: "dev.env.example"},
 		{files: project, args: append(configDelete, "--origin", "flag.example"), env: map[string]string{"HOLON_ORIGIN": "env.example"}, host: "dev.flag.example"},
 		{files: project, resource: session + "/mcp", host: "project.example"},
-		{files: project, resource: devControl + "/mcp", host: "dev.project.example"},
+		{files: project, resource: "https://dev.project.example/mcp", host: "dev.project.example"},
 		{contract: "alpha", host: "admin.saved.example"},
 		{files: project, args: configDelete, env: map[string]string{"ACTIONS_ID_TOKEN_REQUEST_URL": "https://github.example/token?v=1"}, host: "dev.project.example"},
 		{files: project, args: configDelete, env: map[string]string{"HOLON_CLIENT_ID": "ci", "HOLON_CLIENT_SECRET": "ci-secret"}},

@@ -145,13 +145,32 @@ func (m *Client) connect(ctx context.Context, host protocol.Host) error {
 	if _, err := fmt.Fprintf(m.output, "Running against %s\n", m.baseURL); err != nil {
 		return err
 	}
-	var err error
-	if m.info, err = m.fetchInfo(ctx, host); err != nil {
+	var info protocol.Info
+	for {
+		err := m.sendJSON(ctx, host, protocol.APIPathInfo, "", nil, &info)
+		if err == nil {
+			break
+		}
+		failure, ok := errors.AsType[*httpError](err)
+		if !ok || failure.MovedTo == "" {
+			return err
+		}
+		if host == protocol.BaseHost {
+			return fmt.Errorf("this installation moved to %s; run holon login %s", failure.MovedTo, failure.MovedTo)
+		}
+		host = protocol.BaseHost
+	}
+	if err := validateInfo(info); err != nil {
 		return err
 	}
-	if m.machine != nil && m.assertion == nil && m.info.OAuth == nil {
+	expectedAdmin, _ := protocol.HostOrigin(m.baseURL, protocol.AdminHost, "")
+	if info.Installation.Origin != m.baseURL || info.Installation.Validate() != nil || info.OAuth != nil && info.OAuth.AdminAudience != expectedAdmin {
+		return errMalformedResponse
+	}
+	if m.machine != nil && m.assertion == nil && info.OAuth == nil {
 		return errors.New("service-account authentication requires an identity-enabled installation")
 	}
+	m.info = info
 	return nil
 }
 
@@ -917,27 +936,6 @@ func responseError(data []byte, token string, status int) (string, string) {
 		message = ""
 	}
 	return value.Error.Code, message
-}
-
-func (m *Client) fetchInfo(ctx context.Context, host protocol.Host) (protocol.Info, error) {
-	var info protocol.Info
-	if err := m.sendJSON(ctx, host, protocol.APIPathInfo, "", nil, &info); err != nil {
-		if failure, ok := errors.AsType[*httpError](err); ok && failure.MovedTo != "" {
-			if host != protocol.BaseHost {
-				return m.fetchInfo(ctx, protocol.BaseHost)
-			}
-			return protocol.Info{}, fmt.Errorf("this installation moved to %s; run holon login %s", failure.MovedTo, failure.MovedTo)
-		}
-		return protocol.Info{}, err
-	}
-	if err := validateInfo(info); err != nil {
-		return protocol.Info{}, err
-	}
-	expectedAdmin, _ := protocol.HostOrigin(m.baseURL, protocol.AdminHost, "")
-	if info.Installation.Origin != m.baseURL || info.Installation.Validate() != nil || info.OAuth != nil && info.OAuth.AdminAudience != expectedAdmin {
-		return protocol.Info{}, errMalformedResponse
-	}
-	return info, nil
 }
 
 func validateInfo(info protocol.Info) error {
