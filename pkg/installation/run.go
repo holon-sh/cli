@@ -636,7 +636,11 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		}
 		answer, readErr := manager.awaitSession(ctx, name, "")
 		for readErr == nil && conflict && cmp.Or(current.UID, answer.UID) == answer.UID && lifecyclePending(answer.SessionResponse) && !lifecycleFailed(answer.SessionResponse) {
-			answer, readErr = manager.awaitSession(ctx, name, answer.Revision)
+			seen, denied := answer, manager.authorizeOperation(ctx, answer.SessionResponse)
+			answer, readErr = manager.awaitSession(ctx, name, seen.Revision)
+			if denied != nil && seen.Lifecycle.Phase == "WaitingForAuthorization" && answer.Revision == seen.Revision {
+				readErr = denied
+			}
 		}
 		latest := answer.SessionResponse
 		live := len(protocol.ChangedApps(scopedApps(named, latest.Apps), desired.Apps)) == 0
