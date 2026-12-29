@@ -403,7 +403,6 @@ func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.Se
 	}
 }
 
-// waitUpdateReady waits for an accepted update, and says what is left behind if that is canceled.
 func waitUpdateReady(ctx context.Context, manager *Client, accepted protocol.SessionResponse, output *progressOutput, apps ...string) (protocol.SessionResponse, error) {
 	session, err := waitSessionReady(ctx, manager, accepted, output, apps...)
 	output.settled = true
@@ -569,11 +568,9 @@ func writeLogs(out io.Writer, records []protocol.LogRecord, printed map[string]t
 	return newest, err
 }
 
-// interruptedError says what a canceled command left behind, in place of "context canceled".
 type interruptedError string
 
 func (e interruptedError) Error() string { return string(e) }
-func (interruptedError) Unwrap() error   { return context.Canceled }
 
 func submittedError(session protocol.SessionResponse, err error) error {
 	switch {
@@ -772,7 +769,7 @@ type progressOutput struct {
 	tty          *os.File
 	verbose      bool
 	json         bool
-	settled      bool // the command reached its outcome, so a later cancellation does not change what finish shows
+	settled      bool
 	frame, lines int
 	rows         map[string]progressRow
 	said         map[string]string

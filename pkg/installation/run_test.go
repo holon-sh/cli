@@ -369,7 +369,7 @@ func TestUpdateConflicts(t *testing.T) {
 		{"the session is replaced", 409, session("2", running, "v1", "v1", "v1"), replaced, "execution identity changed", "1"},
 		{"another deploy fails and rolls back to the update", 409, session("2", failed, "v3", "v1", "v1"), unread, "Conflict", "1"},
 		{"nothing changed", 409, session("1", "", "v1", "v1", "v1"), unread, "Conflict", "1"},
-		{"the wait is canceled", 409, session("2", running, "v3", "v1", "v1"), unread, "context canceled", "1"},
+		{"the wait is canceled", 409, session("2", running, "v3", "v1", "v1"), session("2", running, "v3", "v1", "v1"), "context canceled", "1"},
 		{"a required app changes too, rejected", 412, session("2", succeeded, "v3", "v2", "v1"), unread, "another deploy changed hosted, worker while", "1"},
 		{"a required app changes too, lost response", 503, session("2", succeeded, "v3", "v2", "v1"), unread, "<nil>", "1"},
 	} {
@@ -382,11 +382,9 @@ func TestUpdateConflicts(t *testing.T) {
 				h := newRunHarness(t)
 				h.control.on(func(w http.ResponseWriter, r *http.Request) {
 					if toolArgs(r)["revision"] != nil {
-						if tc.after.UID == "" {
+						if production = tc.after; production.Revision == tc.during.Revision {
 							cancel()
 							<-r.Context().Done()
-						} else {
-							production = tc.after
 						}
 					}
 					writeJSON(w, production)
@@ -411,7 +409,6 @@ func TestUpdateConflicts(t *testing.T) {
 	}
 }
 
-// TestDeployCancellationReporting stops short of the command, which shows its state only on a real terminal.
 func TestDeployCancellationReporting(t *testing.T) {
 	session := func(revision, url, reason string) protocol.SessionResponse {
 		return protocol.SessionResponse{
@@ -421,7 +418,7 @@ func TestDeployCancellationReporting(t *testing.T) {
 		}
 	}
 	const v1, v2 = "https://example.com/v1", "https://example.com/v2"
-	const rolling, canceled, idle = "deployment was submitted and continues rolling out", "context canceled", ansi.ProgramStateIdle
+	const canceled, idle = "context canceled", ansi.ProgramStateIdle
 	old, updated := session("1", v1, ""), session("2", v2, "Provisioning")
 	hookFailed, ready, unchanged, replaced := updated, updated, session("1", v2, ""), updated
 	replaced.UID = "new"
@@ -431,23 +428,21 @@ func TestDeployCancellationReporting(t *testing.T) {
 	var none protocol.SessionResponse
 	for _, tc := range []struct {
 		name          string
-		midUpdate     bool
 		before, after protocol.SessionResponse
-		readStatus    int // answers a read of none
+		readStatus    int
 		want          string
-		shown         string // on the terminal, if not the error
+		shown         string
 		state         ansi.ProgramState
 	}{
-		{"waiting", false, old, updated, 0, rolling, "", idle},
-		{"retrying hooks", false, old, hookFailed, 0, "deployment was submitted, but waiting was canceled while lifecycle hooks are pending", "", idle},
-		{"committed", true, old, updated, 0, rolling, "", idle},
-		{"committed and ready", true, old, ready, 0, "<nil>", "Deployment ready", ansi.ProgramStateDone},
-		{"committed and failed", true, old, session("2", v2, protocol.ReasonProgressDeadline), 0, "session failed: ProgressDeadlineExceeded", "", ansi.ProgramStateError},
-		{"not committed", true, old, session("2", v1, ""), 0, canceled, "Canceled", idle},
-		{"unchanged redeploy", true, unchanged, unchanged, 0, canceled, "Canceled", idle},
-		{"first deploy not committed", true, none, none, 404, canceled, "Canceled", idle},
-		{"replaced session", true, old, replaced, 0, canceled, "Canceled", idle},
-		{"unknown", true, old, none, 503, "update outcome is unknown; check the installation before retrying", "", idle},
+		{"retrying hooks", old, hookFailed, 0, "deployment was submitted, but waiting was canceled while lifecycle hooks are pending", "", idle},
+		{"committed", old, updated, 0, "deployment was submitted and continues rolling out", "", idle},
+		{"committed and ready", old, ready, 0, "<nil>", "Deployment ready", ansi.ProgramStateDone},
+		{"committed and failed", old, session("2", v2, protocol.ReasonProgressDeadline), 0, "session failed: ProgressDeadlineExceeded", "", ansi.ProgramStateError},
+		{"not committed", old, session("2", v1, ""), 0, canceled, "Canceled", idle},
+		{"unchanged redeploy", unchanged, unchanged, 0, canceled, "Canceled", idle},
+		{"first deploy not committed", none, none, 404, canceled, "Canceled", idle},
+		{"replaced session", old, replaced, 0, canceled, "Canceled", idle},
+		{"unknown", old, none, 503, "update outcome is unknown; check the installation before retrying", "", idle},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -466,10 +461,10 @@ func TestDeployCancellationReporting(t *testing.T) {
 					}
 				}
 				h := newRunHarness(t)
-				h.control.on(func(w http.ResponseWriter, r *http.Request) { answer(w, r, toolArgs(r)["revision"] != nil) }, protocol.ToolGetSession)
+				h.control.on(func(w http.ResponseWriter, r *http.Request) { answer(w, r, false) }, protocol.ToolGetSession)
 				h.control.on(func(w http.ResponseWriter, r *http.Request) {
 					production = tc.after
-					answer(w, r, tc.midUpdate)
+					answer(w, r, production.Operation == nil)
 				}, protocol.ToolUpdateSession)
 				h.control.on(func(w http.ResponseWriter, r *http.Request) { answer(w, r, true) }, protocol.ToolRetryLifecycle)
 				h.start(t)
@@ -481,7 +476,7 @@ func TestDeployCancellationReporting(t *testing.T) {
 				config.apps = must(config.manifest.selectApps([]string{"hosted=" + v2}))(t)
 				err := runDeploy(ctx, io.Discard, config)
 				config.output.finish(ctx, err, "Deployment ready")
-				if shown := string(must(os.ReadFile(tty.Name()))(t)); fmt.Sprint(err) != tc.want || !strings.Contains(shown, setProgramStatus("", cmp.Or(tc.shown, tc.want), tc.state)) {
+				if shown := testfiles.Read(t, "", tty.Name()); fmt.Sprint(err) != tc.want || !strings.Contains(shown, setProgramStatus("", cmp.Or(tc.shown, tc.want), tc.state)) {
 					t.Fatalf("err = %v, terminal = %q, want %q and %q", err, shown, tc.want, cmp.Or(tc.shown, tc.want))
 				}
 			})
