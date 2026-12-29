@@ -71,10 +71,10 @@ from holon.apps import apps
 await apps.huggingface.hub_repo_details(repo_ids=["openai/gpt-oss-120b"])
 
 await apps.huggingface.hub_repo_details(repo_ids="openai/gpt-oss-120b")
-# error: Argument "repo_ids" to "hub_repo_details" of "Huggingface" has incompatible type "str"; expected "list[str]"  [arg-type]
+# error: Argument "repo_ids" to "__call__" of "_Fn_hub_repo_details" has incompatible type "str"; expected "list[str]"  [arg-type]
 
 await apps.huggingface.hub_repo_details()
-# error: Missing named argument "repo_ids" for "hub_repo_details" of "Huggingface"  [call-arg]
+# error: Missing named argument "repo_ids" for "__call__" of "_Fn_hub_repo_details"  [call-arg]
 
 await apps.huggingface.hub_search(query="llama")
 # error: "huggingface" has no attribute "hub_search"  [attr-defined]
@@ -94,10 +94,10 @@ await apps.huggingface.hub_repo_details({ repo_ids: "openai/gpt-oss-120b" });
 // error TS2322: Type 'string' is not assignable to type 'string[]'.
 
 await apps.huggingface.hub_repo_details({});
-// error TS2741: Property 'repo_ids' is missing in type '{}' but required in type 'MembersWithFiles<{ config?: string | undefined; limit?: number | undefined; offset?: number | undefined; operations?: ("dataset_preview" | "dataset_structure" | "overview")[] | undefined; repo_ids: ...; repo_type?: "dataset" | ... 2 more ... | undefined; split?: string | undefined; }>'.
+// error TS2741: Property 'repo_ids' is missing in type '{}' but required in type '{ config?: string | undefined; limit?: number | undefined; offset?: number | undefined; operations?: ("dataset_preview" | "dataset_structure" | "overview")[] | undefined; repo_ids: ...; repo_type?: "dataset" | ... 2 more ... | undefined; split?: string | undefined; }'.
 
 await apps.huggingface.hub_search({ query: "llama" });
-// error TS2339: Property 'hub_search' does not exist on type 'AppClient<{ inputs: Inputs; outputs: Omit<Outputs, "hub_repo_details">; returns: {}; resources: Outputs; subscriptions: Inputs; occurrences: Outputs; }>'.
+// error TS2339: Property 'hub_search' does not exist on type 'AppClient<{ inputs: Inputs; outputs: Omit<Outputs, "hub_repo_details">; returns: {}; resources: Outputs; subscriptions: Inputs; occurrences: Outputs; reads: ...; }>'.
 ```
 
 </details>
@@ -142,7 +142,7 @@ const since = await apps.shop.orderPlaced.now({ store: "sf" });
 for await (const { data } of apps.shop.orderPlaced.subscribe({ store: "sf" }, { since })) console.log(data.sku);
 
 await apps.shop.placeOrder.start({ sku: "mug" });
-// error TS2339: Property 'start' does not exist on type 'Tool<{ sku: string; }, { id: number; }>'.
+// error TS2339: Property 'start' does not exist on type '((input: { sku: string; }, options?: ToolCallOptions | undefined) => Promise<{ id: number; }>) & Preparable<{ sku: string; }>'.
 ```
 
 </details>
@@ -179,13 +179,13 @@ greeting = await apps.bar.greet(name="world")
 greeting["result"]
 
 await apps.bar.greet(name=1)
-# error: Argument "name" to "greet" of "Bar" has incompatible type "int"; expected "str"  [arg-type]
+# error: Argument "name" to "__call__" of "_Fn_greet" has incompatible type "int"; expected "str"  [arg-type]
 
 await apps.bar.hello(name="world")
 # error: "bar" has no attribute "hello"  [attr-defined]
 
 greeting["text"]
-# error: TypedDict "GreetOutput" has no key "text"  [typeddict-item]
+# error: Invalid index type "str" for "str"; expected type "SupportsIndex | slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None]"  [index]
 ```
 
 </details>
@@ -203,10 +203,10 @@ await apps.bar.greet({ name: 1 });
 // error TS2322: Type 'number' is not assignable to type 'string'.
 
 await apps.bar.hello({ name: "world" });
-// error TS2339: Property 'hello' does not exist on type 'AppClient<{ inputs: Inputs; outputs: Outputs; returns: {}; resources: {}; subscriptions: {}; occurrences: {}; }>'.
+// error TS2339: Property 'hello' does not exist on type 'AppClient<{ inputs: Inputs; outputs: Outputs; returns: { greet: "value"; }; resources: {}; subscriptions: {}; occurrences: {}; }>'.
 
 greeting.text;
-// error TS2339: Property 'text' does not exist on type '{ result: string; }'.
+// error TS2339: Property 'text' does not exist on type 'string'.
 ```
 
 </details>
