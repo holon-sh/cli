@@ -1283,4 +1283,8 @@ func TestGoBuildIsolation(t *testing.T) {
 	if err := Check(t.Context(), Consumer{Dir: app, Targets: []string{TargetGo}}, Options{}); err != nil {
 		t.Errorf("Check of a vendored module = %v", err)
 	}
+	put(t, app, ".dockerignore", "vendor\n")
+	if err := Check(t.Context(), Consumer{Dir: app, Targets: []string{TargetGo}}, Options{}); err == nil {
+		t.Error("Check accepted an external replacement when .dockerignore excludes vendor")
+	}
 }

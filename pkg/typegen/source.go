@@ -480,9 +480,12 @@ func RunsFromSource(dir string) bool {
 
 // checkGoMod refuses a module outside dir in place of a required one, because a deploy uploads dir alone.
 func checkGoMod(dir string) error {
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
 	name := filepath.Join(dir, "go.mod")
 	data, err := readOptional(name)
-	if err != nil || IsFile(filepath.Join(dir, "vendor", "modules.txt")) {
+	if err != nil || data == nil || vendored(dir) {
 		return err
 	}
 	file, err := modfile.Parse(name, data, nil)
@@ -496,6 +499,18 @@ func checkGoMod(dir string) error {
 		}
 	}
 	return nil
+}
+
+func vendored(dir string) bool {
+	if !IsFile(filepath.Join(dir, "vendor", "modules.txt")) {
+		return false
+	}
+	rules, err := resolvedRules(dir)
+	if err != nil {
+		return false
+	}
+	ignored, _, err := rules.Ignored(filepath.Join(rules.root, "vendor", "modules.txt"), false)
+	return err == nil && !ignored
 }
 
 func goRequires(dir string, modules ...string) (bool, error) {
