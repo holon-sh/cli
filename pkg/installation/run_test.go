@@ -24,7 +24,6 @@ import (
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
-	"github.com/holon-sh/cli/internal/manifest"
 	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/appartifact"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
@@ -43,6 +42,8 @@ func TestRunPreparationFailures(t *testing.T) {
 		session                                         bool
 	}{
 		{name: "start script", command: "dev", pkg: `{"private":true,"main":"index.js"}`},
+		{name: "ignored entry", command: "dev", files: map[string]string{".gitignore": "server.js\n"}, want: "ship it as an image"},
+		{name: "invalid hook", command: "dev", files: map[string]string{".dockerignore": "hooks\n!hooks/bad.sh\n", "hooks/bad.sh": "#!/bin/sh\n"}, want: "unsupported hook file"},
 		{name: "registry off", command: "deploy", prefix: "registry.example/apps"},
 		{name: "unsupported recipe", command: "deploy", files: map[string]string{"bun.lock": ""}},
 		{name: "contract diagnostic", command: "deploy", session: true, contractRan: &runtimecontract.Ran{ExitCode: 2, Stderr: "server.js: the server raised ValueError\n"}, want: "server.js: the server raised ValueError"},
@@ -863,94 +864,44 @@ var app = holon.NewApp(holon.AppConfig{PageDir: "dist"})
 	})
 }
 
-func TestDevUploadManifestValidation(t *testing.T) {
-	notADir := filepath.Join(t.TempDir(), "not-a-dir")
-	ok(t, os.WriteFile(notADir, nil, 0o600))
-
-	for _, tc := range []struct {
-		name, wantErr string
-		files         map[string]string
-		setup         func(t *testing.T, root string) string
-	}{
-		{
-			name: "valid in place without temp dir",
-			files: map[string]string{
-				".gitignore":          "__pycache__/\n*.sh\n",
-				".dockerignore":       "hooks/sub\n!README.md\n",
-				"README.md":           "hi",
-				"lib/server.js":       "export const mcp = 1",
-				"package.json":        sourcePackage,
-				"hooks/pre-deploy.py": "def run():\n    pass\n",
-				"hooks/__pycache__/pre-deploy.cpython-312.pyc": "ignored",
-				"hooks/sub/ignored.txt":                        "ignored",
-			},
-			setup: func(t *testing.T, root string) string {
-				ok(t, os.Symlink("lib", filepath.Join(root, "src")))
-				return notADir
-			},
-		},
-		{
-			name:  "escaping symlink",
-			files: map[string]string{"server.js": "export const mcp = 1"},
-			setup: func(t *testing.T, root string) string {
-				outside := filepath.Join(t.TempDir(), "secret.txt")
-				ok(t, os.WriteFile(outside, []byte("secret"), 0o600))
-				ok(t, os.Symlink(outside, filepath.Join(root, "link.txt")))
-				return notADir
-			},
-			wantErr: "escapes application",
-		},
-		{
-			name:    "ignored server entry",
-			files:   map[string]string{"server.js": "export const mcp = 1", ".gitignore": "server.js\n"},
-			wantErr: "ship it as an image",
-		},
-		{
-			name:    "invalid hook after dockerignore negation",
-			files:   map[string]string{"server.js": "export const mcp = 1", ".dockerignore": "hooks\n!hooks/bad.sh\n", "hooks/bad.sh": "#!/bin/sh\n"},
-			wantErr: "unsupported hook file",
-		},
-		{
-			name:  "symlink hook",
-			files: map[string]string{"server.js": "export const mcp = 1"},
-			setup: func(t *testing.T, root string) string {
-				ok(t, os.MkdirAll(filepath.Join(root, "hooks"), 0o755))
-				ok(t, os.Symlink("../server.js", filepath.Join(root, "hooks", "pre-deploy.py")))
-				return notADir
-			},
-			wantErr: "hook must be a regular file",
-		},
-		{
-			name:  "build metadata inside source",
-			files: map[string]string{"server.js": "export const mcp = 1"},
-			setup: func(t *testing.T, root string) string {
-				nested := filepath.Join(root, "tmp")
-				ok(t, os.MkdirAll(nested, 0o755))
-				return nested
-			},
-			wantErr: "build metadata must be outside",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			root := t.TempDir()
-			testfiles.Write(t, root, tc.files)
-			tmpDir := notADir
-			if tc.setup != nil {
-				tmpDir = tc.setup(t, root)
-			}
-			t.Setenv("TMPDIR", tmpDir)
-			spec := manifestSpec{Apps: []manifestApp{{App: manifest.App{Name: "alpha", Path: root}, resolved: resolvedApp{App: protocol.App{Name: "alpha"}}}}}
-			req, err := uploadManifest(t.Context(), spec, nil, buildOptions{host: protocol.DevHost})
-			if tc.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-					t.Fatalf("uploadManifest() error = %v, want %q", err, tc.wantErr)
-				}
-				return
-			}
-			ok(t, err)
-			if len(req.Apps) != 1 || !req.Apps[0].Source || req.Apps[0].Port != 0 {
-				t.Fatalf("uploadManifest() apps = %+v", req.Apps)
-			}
+func TestDevResumedSessionPreflight(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root := t.TempDir()
+		file := filepath.Join(root, manifestFileName)
+		testfiles.Write(t, root, map[string]string{
+			manifestFileName: "apps:\n  - name: alpha\n    path: .\n",
+			"package.json":   sourcePackage,
+			"server.js":      "export const mcp = 1",
 		})
-	}
+		h := newRunHarness(t)
+		var renewed, updated atomic.Bool
+		h.control.on(func(w http.ResponseWriter, _ *http.Request) {
+			renewed.Store(true)
+			writeJSON(w, protocol.SessionResponse{Name: "s-1", UID: "uid-1", Revision: "1", Apps: []protocol.App{{Name: "web", Image: "registry.example/web@sha256:" + strings.Repeat("a", 64)}}})
+		}, protocol.ToolRenewSession)
+		h.control.on(func(w http.ResponseWriter, _ *http.Request) {
+			updated.Store(true)
+			writeJSON(w, protocol.SessionResponse{Name: "s-1", UID: "uid-1", Revision: "2"})
+		}, protocol.ToolUpdateSession)
+		h.start(t)
+		client := must(NewClient(t.Context(), h.run.Auth))(t)
+		defer client.Close()
+		ok(t, os.WriteFile(client.sessionRecordPath(manifestSpec{file: canonicalFile(file)}, nil), []byte("s-1"), 0o600))
+		notADir := filepath.Join(t.TempDir(), "not-a-dir")
+		ok(t, os.WriteFile(notADir, nil, 0o600))
+		t.Setenv("TMPDIR", notADir)
+		if err := executeCommand(t.Context(), []string{"dev", "--file", file}, nil, nil, h.run); err == nil || !renewed.Load() || updated.Load() {
+			t.Fatalf("unusable TMPDIR: err=%v renewed=%t updated=%t", err, renewed.Load(), updated.Load())
+		}
+		if os.Geteuid() != 0 {
+			t.Setenv("TMPDIR", t.TempDir())
+			asset := filepath.Join(root, "asset.bin")
+			ok(t, os.WriteFile(asset, []byte("secret"), 0o600))
+			ok(t, os.Chmod(asset, 0))
+			defer os.Chmod(asset, 0o600)
+			if err := executeCommand(t.Context(), []string{"dev", "--file", file}, nil, nil, h.run); err == nil || updated.Load() {
+				t.Fatalf("unreadable source: err=%v updated=%t", err, updated.Load())
+			}
+		}
+	})
 }

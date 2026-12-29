@@ -477,6 +477,12 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 	if err := shipApps(ctx, apps, upload); err != nil {
 		return protocol.AppsRequest{}, err
 	}
+	parent, err := os.MkdirTemp("", "holon-types-")
+	if err != nil {
+		return protocol.AppsRequest{}, err
+	}
+	defer func() { _ = os.RemoveAll(parent) }()
+
 	if options.host == protocol.DevHost {
 		for i := range apps {
 			app := &apps[i]
@@ -490,7 +496,7 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 			if _, err := pathAppConsumer(*app); err != nil {
 				return protocol.AppsRequest{}, err
 			}
-			if err := checkSourceContext(*app); err != nil {
+			if err := checkSourceContext(*app, parent); err != nil {
 				return protocol.AppsRequest{}, err
 			}
 			fsys, err := typegen.ValidateSource(app.Name, app.Path)
@@ -506,12 +512,6 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 		}
 		return protocol.AppsRequest{RequestID: strings.ToLower(rand.Text()), Apps: declarations(apps)}, nil
 	}
-
-	parent, err := os.MkdirTemp("", "holon-types-")
-	if err != nil {
-		return protocol.AppsRequest{}, err
-	}
-	defer func() { _ = os.RemoveAll(parent) }()
 
 	bs := &buildSession{upload: upload, snapDir: parent, sources: map[string]*sourceBuild{}}
 	defer func() { err = errors.Join(err, bs.close(ctx)) }()
@@ -575,8 +575,11 @@ func prepareContracts(ctx context.Context, apps []manifestApp, deployed []protoc
 		if options.manager.info.ImageRepositoryPrefix != "" {
 			return nil, fmt.Errorf("%s: holon deploy builds source apps in the installation's registry, which this installation turns off; ship it as an image: app", app.Name)
 		}
+		if err := checkSourceContext(*app, bs.snapDir); err != nil {
+			return nil, err
+		}
 		root := filepath.Join(bs.snapDir, "sources", app.Name)
-		fp, err := snapshotSource(*app, root)
+		fp, err := typegen.SnapshotSource(app.Name, app.Path, root)
 		if err == nil {
 			_, err = hookartifact.Discover(os.DirFS(root))
 		}
@@ -1051,8 +1054,8 @@ func imageExpectations(ctx context.Context, image string, binding bool, options 
 	return pinned, expects, nil
 }
 
-func checkSourceContext(app manifestApp) error {
-	if clientutil.PathInside(os.TempDir(), app.Path) {
+func checkSourceContext(app manifestApp, snapDir string) error {
+	if snapDir != "" && clientutil.PathInside(snapDir, app.Path) {
 		return fmt.Errorf("%s: build metadata must be outside application source", app.Name)
 	}
 	dir, err := clientConfigDir("")
@@ -1066,7 +1069,7 @@ func checkSourceContext(app manifestApp) error {
 }
 
 func snapshotSource(app manifestApp, destination string) (string, error) {
-	if err := checkSourceContext(app); err != nil {
+	if err := checkSourceContext(app, ""); err != nil {
 		return "", err
 	}
 	return typegen.SnapshotSource(app.Name, app.Path, destination)
