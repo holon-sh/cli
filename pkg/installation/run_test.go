@@ -106,13 +106,11 @@ func TestRunDeployLifecycle(t *testing.T) {
 		var conflict, rolloutFailure, failedOperation string
 		revision := 7
 		h := newRunHarness(t)
-		h.grantHost = "admin." + testHost
 		worker := h.registry.add("source", "manifests", ocispec.MediaTypeImageIndex, ociimage.IndexBytes("", []ocispec.Descriptor{h.registry.addImage("source", ocispec.ImageConfig{}, "original image")}, nil))
 		manifestPath := filepath.Join(root, "holon.yaml")
 		ok(t, os.WriteFile(manifestPath, []byte("apps:\n  - name: prod\n    mount: /\n    path: .\n  - name: worker\n    image: registry.example/source@"+worker.Digest.String()+"\n"), 0o644))
 		builds := serveBuilds(t, h)
 		h.control.onMatch(map[string]string{"session": "production"}, func(w http.ResponseWriter, r *http.Request) {
-			assertOrigin(t, r, "admin."+testHost)
 			mu.Lock()
 			defer mu.Unlock()
 			switch toolName(r) {
@@ -621,7 +619,7 @@ func TestDetachedDevLifecycle(t *testing.T) {
 				}, protocol.ToolDeleteSession)
 				h.control.on(func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, struct{}{}) }, protocol.ToolAuthorizeLifecycle)
 				h.mux.HandleFunc("HEAD /echo/", func(w http.ResponseWriter, r *http.Request) {
-					if r.Header.Get("Authorization") != "Bearer access-token" {
+					if r.Header.Get("Authorization") != "Bearer https://"+r.Host {
 						w.WriteHeader(http.StatusUnauthorized)
 					}
 				})
@@ -852,8 +850,7 @@ func TestTypesGenerateFromInstallation(t *testing.T) {
 			testfiles.Write(t, filepath.Join(dir, "node_modules", "holon-sh"), map[string]string{"package.json": `{"name":"holon-sh","version":"0.0.1"}`})
 		}
 		h := newRunHarness(t)
-		h.control.onMatch(map[string]string{"session": protocol.ProductionName, "app": "hosted"}, func(w http.ResponseWriter, r *http.Request) {
-			assertOrigin(t, r, "admin."+testHost)
+		h.control.onMatch(map[string]string{"session": protocol.ProductionName, "app": "hosted"}, func(w http.ResponseWriter, _ *http.Request) {
 			writeJSON(w, json.RawMessage(servedContract))
 		}, protocol.ToolGetAppContract)
 		h.control.onMatch(map[string]string{"session": protocol.ProductionName, "app": "missing"}, func(w http.ResponseWriter, _ *http.Request) {

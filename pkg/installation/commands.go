@@ -79,7 +79,7 @@ func newCommands(config commandConfig) []*cobra.Command {
 					}
 					if manager.info.OAuth != nil {
 						var caller protocol.Caller
-						if err := manager.Call(cmd.Context(), protocol.DevHost, protocol.ToolGetIdentity, struct{}{}, &caller); err != nil {
+						if err := manager.Call(cmd.Context(), protocol.ToolGetIdentity, struct{}{}, &caller); err != nil {
 							return err
 						}
 						var who string
@@ -263,13 +263,6 @@ func withScope(cmd *cobra.Command, run func(*cobra.Command, []string, configurat
 	return cmd
 }
 
-func (scope configurationScope) session() string {
-	if scope == protocol.ProductionName {
-		return ""
-	}
-	return string(scope)
-}
-
 func (scope configurationScope) label() string {
 	switch scope {
 	case protocol.ProductionName:
@@ -291,7 +284,7 @@ func newValuesCommand(config *commandConfig, kind, sample string, set *cobra.Com
 			if !protocol.ValidEnvName(variable) {
 				return fmt.Errorf("invalid variable name %q", variable)
 			}
-			req := protocol.VariableRequest{Session: scope.session(), Apps: []string{app}, Kind: kind, Variable: variable}
+			req := protocol.VariableRequest{Session: string(scope), Apps: []string{app}, Kind: kind, Variable: variable}
 			var input any = req
 			tool, verb := protocol.ToolDeleteValue, "Deleted"
 			if value != nil {
@@ -305,7 +298,7 @@ func newValuesCommand(config *commandConfig, kind, sample string, set *cobra.Com
 				input, tool, verb = protocol.SetValueRequest{VariableRequest: req, Value: &v}, protocol.ToolSetValue, "Stored"
 			}
 			return withClient(cmd, config, func(manager *Client) error {
-				if err := manager.Call(cmd.Context(), ControlPlane(string(scope)), tool, input, &struct{}{}); err != nil {
+				if err := manager.Call(cmd.Context(), tool, input, &struct{}{}); err != nil {
 					return err
 				}
 				_, err := fmt.Fprintf(cmd.OutOrStdout(), "%s %s %s for %s in %s on %s. Apps pick this up on their next deploy or the next time holon dev starts.\n",
@@ -323,7 +316,7 @@ func newValuesCommand(config *commandConfig, kind, sample string, set *cobra.Com
 		}
 		return withClient(cmd, config, func(manager *Client) error {
 			var listed protocol.ConfigValues
-			if err := manager.Call(cmd.Context(), ControlPlane(string(scope)), protocol.ToolListValues, struct{}{}, &listed); err != nil {
+			if err := manager.Call(cmd.Context(), protocol.ToolListValues, protocol.SessionRequest{Session: string(scope)}, &listed); err != nil {
 				return err
 			}
 			row := func(cols ...string) string {
@@ -339,8 +332,8 @@ func newValuesCommand(config *commandConfig, kind, sample string, set *cobra.Com
 			}
 			return writeTable(cmd.OutOrStdout(), row("SCOPE", "APP", "VARIABLE", "VALUE", "UPDATED", "UPDATED BY"), func(table io.Writer) {
 				for _, v := range listed.Values {
-					if v.Kind == kind && (len(args) == 0 || slices.Contains(v.Apps, args[0])) && (scope == "" || v.Session == scope.session()) {
-						_, _ = fmt.Fprintln(table, row(cmp.Or(v.Session, string(scope), "development"), cmp.Or(strings.Join(v.Apps, ","), "-"), v.Variable, *cmp.Or(v.Value, new("")), cmp.Or(v.UpdatedAt, "-"), cmp.Or(v.UpdatedBy, "-")))
+					if v.Kind == kind && (len(args) == 0 || slices.Contains(v.Apps, args[0])) {
+						_, _ = fmt.Fprintln(table, row(cmp.Or(v.Session, "development"), cmp.Or(strings.Join(v.Apps, ","), "-"), v.Variable, *cmp.Or(v.Value, new("")), cmp.Or(v.UpdatedAt, "-"), cmp.Or(v.UpdatedBy, "-")))
 					}
 				}
 			})
@@ -532,7 +525,7 @@ func newMemoryCommand(config *commandConfig) *cobra.Command {
 				return errors.New("the memory is empty; holon memory delete returns an app to the default")
 			}
 			return withClient(cmd, config, func(manager *Client) error {
-				if err := manager.Call(cmd.Context(), protocol.DevHost, "set_app_memory", input, &struct{}{}); err != nil {
+				if err := manager.Call(cmd.Context(), "set_app_memory", input, &struct{}{}); err != nil {
 					return err
 				}
 				_, err := fmt.Fprintf(cmd.OutOrStdout(), "%s has %s memory in every development session on %s. Sessions that run it restart it.\n",
@@ -673,13 +666,13 @@ func runEgress(cmd *cobra.Command, config *commandConfig, app string, policy *pr
 	}
 	return withClient(cmd, config, func(client *Client) error {
 		var result protocol.EgressResponse
-		err := client.Call(cmd.Context(), protocol.AdminHost, protocol.ToolGetEgress, protocol.EgressRequest{App: app}, &result)
+		err := client.Call(cmd.Context(), protocol.ToolGetEgress, protocol.EgressRequest{App: app}, &result)
 		if err == nil && policy != nil {
 			input := protocol.SetEgressRequest{
 				App: app, Policy: *policy, ExpectedRevision: result.Revision, CreateOnly: result.Revision == "",
 			}
 			result = protocol.EgressResponse{}
-			err = client.Call(cmd.Context(), protocol.AdminHost, protocol.ToolSetEgress, input, &result)
+			err = client.Call(cmd.Context(), protocol.ToolSetEgress, input, &result)
 		}
 		if err != nil {
 			return err
@@ -746,7 +739,7 @@ func scopeSessions(ctx context.Context, manager *Client, scope configurationScop
 	var list struct {
 		Items []sessionAnswer `json:"items"`
 	}
-	err := manager.Call(ctx, protocol.DevHost, protocol.ToolListSessions, struct{}{}, &list)
+	err := manager.Call(ctx, protocol.ToolListSessions, struct{}{}, &list)
 	return list.Items, err
 }
 

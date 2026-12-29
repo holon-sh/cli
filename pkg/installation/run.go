@@ -61,8 +61,8 @@ type devOptions struct {
 	json    bool
 }
 
-func (c commandConfig) buildOptions(manager *Client, host protocol.Host) buildOptions {
-	return buildOptions{manager: manager, host: host, HTTPClient: c.RegistryHTTPClient, output: c.output}
+func (c commandConfig) buildOptions(manager *Client, production bool) buildOptions {
+	return buildOptions{manager: manager, production: production, HTTPClient: c.RegistryHTTPClient, output: c.output}
 }
 
 func canonicalDir(dir string) string {
@@ -122,12 +122,12 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	}
 	defer manager.Close()
 	config.output.status("", deployingApps, ansi.ProgramStateWorking)
-	options := config.buildOptions(manager, protocol.DevHost)
+	options := config.buildOptions(manager, false)
 	var session, stored protocol.SessionResponse
 	if devOpts.ttl == nil {
 		record := manager.sessionRecordPath(config.manifest, config.apps)
 		if name, err := clientutil.ReadRegularFile(record, "", maxStateBytes); err == nil &&
-			manager.Call(ctx, protocol.DevHost, protocol.ToolRenewSession, protocol.SessionRequest{Session: string(name)}, &session) == nil {
+			manager.Call(ctx, protocol.ToolRenewSession, protocol.SessionRequest{Session: string(name)}, &session) == nil {
 			stored = session
 		} else {
 			session = protocol.SessionResponse{}
@@ -170,12 +170,11 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	request.Session, request.TTLSeconds = devOpts.session, devOpts.ttl
 	if dev.session.Name != "" {
 		err = dev.update(ctx, request)
-	} else if err = manager.Call(ctx, protocol.DevHost, protocol.ToolCreateSession, request, &dev.session); err == nil {
+	} else if err = manager.Call(ctx, protocol.ToolCreateSession, request, &dev.session); err == nil {
 		dev.markBuilding(request.Apps)
 		err = printSession(dev.session.Name)
 	} else if status := HTTPStatus(err); status < http.StatusBadRequest || status >= http.StatusInternalServerError {
-		console, _ := protocol.HostOrigin(manager.baseURL, protocol.ConsoleHost, "")
-		err = fmt.Errorf("session creation outcome is unknown; inspect sessions at %s/?environment=%s before retrying: %w", console, protocol.ModeDevelopment, err)
+		err = fmt.Errorf("session creation outcome is unknown; inspect sessions at %s/?environment=%s before retrying: %w", manager.console, protocol.ModeDevelopment, err)
 	}
 	if err != nil {
 		return err
@@ -241,13 +240,6 @@ func (m *Client) sessionAudience(name string) (string, error) {
 	return protocol.SessionAudience(m.baseURL, mode, name)
 }
 
-func ControlPlane(name string) protocol.Host {
-	if name == protocol.ProductionName {
-		return protocol.AdminHost
-	}
-	return protocol.DevHost
-}
-
 func (m *Client) Session(ctx context.Context, name string) (protocol.SessionResponse, error) {
 	session, err := m.awaitSession(ctx, name, "")
 	return session.SessionResponse, err
@@ -256,7 +248,7 @@ func (m *Client) Session(ctx context.Context, name string) (protocol.SessionResp
 func (m *Client) awaitSession(ctx context.Context, name, revision string) (sessionAnswer, error) {
 	var session sessionAnswer
 	request := protocol.GetSessionRequest{Session: name, Revision: revision}
-	err := m.Call(ctx, ControlPlane(name), protocol.ToolGetSession, request, &session)
+	err := m.Call(ctx, protocol.ToolGetSession, request, &session)
 	return session, err
 }
 
@@ -296,7 +288,7 @@ func runDeploy(ctx context.Context, stdout io.Writer, config commandConfig) erro
 	if err != nil && HTTPStatus(err) != http.StatusNotFound {
 		return err
 	}
-	options := config.buildOptions(manager, protocol.AdminHost)
+	options := config.buildOptions(manager, true)
 	resolved, err := resolveManifest(ctx, options, config.manifest, current.Apps, config.apps...)
 	var revision *protocol.Revision
 	if err == nil {
@@ -426,7 +418,7 @@ func (m *Client) pages(ctx context.Context, session protocol.SessionResponse) ([
 	audience, err := m.sessionAudience(session.Name)
 	var token string
 	if err == nil {
-		token, err = m.bearerToken(ctx, "")
+		token, err = m.bearerToken(ctx, audience)
 	}
 	if err != nil {
 		return nil, err
@@ -481,7 +473,7 @@ func (m *Client) logs(ctx context.Context, request logsRequest, follow bool, std
 		for request := request; ; {
 			request.Limit = min(limit-len(records), maxLogPage-1) + 1
 			var logs protocol.SessionLogs
-			if err := m.callTool(ctx, token, ControlPlane(request.Session), protocol.ToolGetLogs, request, &logs); err != nil {
+			if err := m.callTool(ctx, token, protocol.ToolGetLogs, request, &logs); err != nil {
 				return nil, omitted, err
 			}
 			page, size := logs.Records, 0
@@ -610,7 +602,7 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 			Session: name, ExpectedRevision: current.Revision, CreateOnly: current.Revision == "", Desired: desired, Remove: remove,
 		}
 		var accepted protocol.SessionResponse
-		err = manager.callTool(ctx, token, ControlPlane(name), protocol.ToolUpdateSession, input, &accepted)
+		err = manager.callTool(ctx, token, protocol.ToolUpdateSession, input, &accepted)
 		if err == nil {
 			result, err := retryOperation(ctx, manager, accepted)
 			return result, updateError(err)
@@ -682,7 +674,7 @@ func (m *Client) authorizeOperation(ctx context.Context, s protocol.SessionRespo
 	if err != nil {
 		return fmt.Errorf("authorize lifecycle: %w", err)
 	}
-	err = m.Call(ctx, ControlPlane(s.Name), protocol.ToolAuthorizeLifecycle, protocol.AuthorizeLifecycleRequest{
+	err = m.Call(ctx, protocol.ToolAuthorizeLifecycle, protocol.AuthorizeLifecycleRequest{
 		Session: s.Name, Operation: s.Operation.ID, AccessToken: token.AccessToken,
 	}, nil)
 	if err == nil {
@@ -696,7 +688,7 @@ func retryOperation(ctx context.Context, manager *Client, s protocol.SessionResp
 		return s, nil
 	}
 	var result protocol.SessionResponse
-	err := manager.Call(ctx, ControlPlane(s.Name), protocol.ToolRetryLifecycle, protocol.RetryLifecycleRequest{
+	err := manager.Call(ctx, protocol.ToolRetryLifecycle, protocol.RetryLifecycleRequest{
 		Session: s.Name, Operation: s.Operation.ID, ExpectedRevision: s.Revision,
 	}, &result)
 	return result, err
@@ -716,7 +708,7 @@ func (m *Client) DeleteSession(ctx context.Context, name, uid string, skip bool)
 			return errors.New("execution identity changed; refusing deletion")
 		}
 		var result protocol.DeleteSessionResult
-		err = m.Call(ctx, ControlPlane(name), protocol.ToolDeleteSession, protocol.DeleteSessionRequest{
+		err = m.Call(ctx, protocol.ToolDeleteSession, protocol.DeleteSessionRequest{
 			Session: name, ExpectedRevision: current.Revision, SkipHooks: skip,
 		}, &result)
 		if HTTPStatus(err) == http.StatusPreconditionFailed {

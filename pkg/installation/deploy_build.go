@@ -190,7 +190,7 @@ func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, 
 	var res runtimecontract.BuildResult
 	if err == nil {
 		body, _ := json.Marshal(spec)
-		err = upload.manager.send(ctx, upload.host, http.MethodPost, runtimecontract.BuildsPath, token, protocol.MIMEApplicationJSON, bytes.NewReader(body), int64(len(body)), 15*time.Minute, int64(3*typegen.MaxContractBytes+maxHTTPBody), &res)
+		err = upload.manager.send(ctx, http.MethodPost, upload.manager.console+runtimecontract.BuildsPath, token, protocol.MIMEApplicationJSON, bytes.NewReader(body), int64(len(body)), 15*time.Minute, int64(3*typegen.MaxContractBytes+maxHTTPBody), &res)
 	}
 	buildDone()
 	if failure, ok := errors.AsType[*httpError](err); ok && failure.Message != "" {
@@ -251,7 +251,7 @@ func inspectExternalDependencies(ctx context.Context, options buildOptions, depe
 	}
 	var session protocol.SessionResponse
 	created := options.output.measure("dependency inspection", "create")
-	err = options.manager.Call(ctx, protocol.DevHost, protocol.ToolCreateSession, request, &session)
+	err = options.manager.Call(ctx, protocol.ToolCreateSession, request, &session)
 	created()
 	if err != nil {
 		return nil, nil, err
