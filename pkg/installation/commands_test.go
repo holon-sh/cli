@@ -424,7 +424,7 @@ func TestAppCommands(t *testing.T) {
 			wantErr            bool
 			errContains        []string
 		}{
-			{args: []string{"app", "list"}, output: []string{"s-one 8m chat https://s-one.example/chat/mcp image registry.example/chat@", "s-one 8m other - ", "s-two - chat", "s-two - draft - source", "s-three - hf - remote huggingface.co public huggingface.co:443", "s-three - storage - remote {ACCOUNT}.blob.example public {ACCOUNT}.blob.example:443", "s-empty 23h59m -\n\n" + exited + "\n Error: boom\n at main (/app/index.js:5:11)\n"}},
+			{args: []string{"app", "list"}, output: []string{"SESSION ENV EXPIRES APP URL SOURCE ACCESS EGRESS RESTRICTED\n", "s-one dev 8m chat https://s-one.example/chat/mcp image registry.example/chat@", "s-one dev 8m other - ", "s-two dev - chat", "s-two dev - draft - source", "s-three dev - hf - remote huggingface.co public huggingface.co:443", "s-three dev - storage - remote {ACCOUNT}.blob.example public {ACCOUNT}.blob.example:443", "s-empty dev 23h59m -\n\n" + exited + "\n Error: boom\n at main (/app/index.js:5:11)\n"}},
 			{args: []string{"access", "set", "chat", "oauth", "app:chat:read"}, updates: []string{`s-one remove= {"access":{"server":{"oauth":{"scopes":["app:chat:read"]}}},"name":"chat"}`, `s-two remove= {"access":{"server":{"oauth":{"scopes":["app:chat:read"]},"callers":["other"]}},"name":"chat"}`}},
 			{args: []string{"app", "remove", "chat"}, updates: []string{"s-one remove=chat", "s-two remove=chat"}},
 			{args: []string{"app", "remove", "chat", "--session", "s-two"}, hookFailure: "BackoffLimitExceeded", updates: []string{"s-two remove=chat"}, wantErr: true, errContains: []string{"pre-delete: BackoffLimitExceeded"}},
@@ -474,7 +474,8 @@ func TestAppCommands(t *testing.T) {
 			{args: []string{"secret", "set", "alpha", "API_KEY"}, stdin: "sensitive\n\n", wantErr: true},
 			{args: []string{"logs", "alpha", "--env", "prod"}, output: []string{local + " alpha " + traceback + " trace_id=aaaa\n"}},
 			{args: []string{"logs"}, wantErr: true, errContains: []string{"s-one", "s-two"}},
-			{args: []string{"app", "list", "--session", "s-two"}, output: []string{"s-two - draft - source public", "s-two - hf - remote huggingface.co (from production) public huggingface.co:443"}},
+			{args: []string{"app", "list", "--session", "s-two"}, output: []string{"s-two dev - draft - source public", "s-two prod - hf - remote huggingface.co public huggingface.co:443"}},
+			{args: []string{"app", "list", "--env", "prod"}, output: []string{"production prod - weather - image registry.example/weather@"}},
 		} {
 			updates, hookFailure = nil, tc.hookFailure
 			var out bytes.Buffer

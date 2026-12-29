@@ -403,7 +403,13 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 					}
 					now := time.Now()
 					var notices []string
-					err = writeTable(cmd.OutOrStdout(), "SESSION\tEXPIRES\tAPP\tURL\tSOURCE\tACCESS\tEGRESS\tRESTRICTED", func(table io.Writer) {
+					env := func(prod bool) string {
+						if prod {
+							return "prod"
+						}
+						return "dev"
+					}
+					err = writeTable(cmd.OutOrStdout(), "SESSION\tENV\tEXPIRES\tAPP\tURL\tSOURCE\tACCESS\tEGRESS\tRESTRICTED", func(table io.Writer) {
 						for _, s := range sessions {
 							notices = append(notices, s.Compute.lines("")...)
 							expires := "-"
@@ -411,7 +417,7 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 								expires = strings.TrimSuffix(max(expiry.Sub(now), time.Minute).Round(time.Minute).String(), "0s")
 							}
 							if len(s.Apps) == 0 {
-								_, _ = fmt.Fprintf(table, "%s\t%s\t-\n", s.Name, expires)
+								_, _ = fmt.Fprintf(table, "%s\t%s\t%s\t-\n", s.Name, env(s.Name == protocol.ProductionName), expires)
 								continue
 							}
 							for _, app := range s.Apps {
@@ -419,12 +425,8 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 								if i := slices.IndexFunc(s.Endpoints, func(e protocol.SessionEndpoint) bool { return e.Name == app.Name }); i >= 0 {
 									url = s.Endpoints[i].URL
 								}
-								source := appSource(app)
-								if app.Inherited {
-									source += " (from production)"
-								}
-								_, _ = fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", s.Name, expires, app.Name, url,
-									source, accessSummary(app.Access), egressSummary(app), deniedEgress(s.SessionResponse, app.Name))
+								_, _ = fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", s.Name, env(s.Name == protocol.ProductionName || app.Inherited), expires, app.Name, url,
+									appSource(app), accessSummary(app.Access), egressSummary(app), deniedEgress(s.SessionResponse, app.Name))
 							}
 						}
 					})
