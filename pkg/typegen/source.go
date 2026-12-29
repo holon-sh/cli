@@ -482,7 +482,7 @@ func RunsFromSource(dir string) bool {
 func checkGoMod(ctx context.Context, program, dir string) error {
 	const replaced = `{{with .Module}}{{with .Replace}}{{if and $.Module.Dir (not .Version)}}{{$.Module.Path}}{{"\t"}}{{.Path}}{{"\t"}}{{$.Module.Dir}}{{end}}{{end}}{{end}}`
 	root, err := filepath.Abs(dir)
-	if err != nil {
+	if err != nil || !IsFile(filepath.Join(dir, "go.mod")) {
 		return err
 	}
 	var stdout, stderr bytes.Buffer
