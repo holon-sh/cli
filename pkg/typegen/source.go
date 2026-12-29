@@ -469,7 +469,7 @@ func RunsFromSource(dir string) bool {
 func checkGoMod(dir string) error {
 	name := filepath.Join(dir, "go.mod")
 	data, err := readOptional(name)
-	if err != nil {
+	if err != nil || IsFile(filepath.Join(dir, "vendor", "modules.txt")) {
 		return err
 	}
 	file, err := modfile.Parse(name, data, nil)

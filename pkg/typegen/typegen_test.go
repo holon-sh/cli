@@ -1244,7 +1244,7 @@ func TestGoBuildIsolation(t *testing.T) {
 	testfiles.Write(t, root, map[string]string{
 		"go.work": "go 1.27.0\n\nuse (\n\t./app\n\t./kit\n)\n", "kit/go.mod": kit, "kit/kit.go": "package kit\n",
 		"app/kit/go.mod": kit, "app/kit/kit.go": "package kit\n", "app/alt.mod": mod + "replace example.com/kit => ../kit\n",
-		"app/server.go": "package main\n\nimport _ \"example.com/kit\"\n\nfunc main() {}\n",
+		"app/server.go":     "package main\n\nimport _ \"example.com/kit\"\n\nfunc main() {}\n",
 		"py/pyproject.toml": "[project]\nname = \"orders_api\"\n[tool.uv]\ndev-dependencies = \"mistyped\"\n",
 	})
 	if got := ProjectName(filepath.Join(root, "py")); got != "orders-api" {
@@ -1271,5 +1271,12 @@ func TestGoBuildIsolation(t *testing.T) {
 				t.Errorf("Findings = %v, want a build %t", err, tc.builds)
 			}
 		})
+	}
+	testfiles.Write(t, app, map[string]string{
+		"go.mod": mod + "replace example.com/kit => ../kit\n", "vendor/example.com/kit/kit.go": "package kit\n",
+		"vendor/modules.txt": "# example.com/kit v0.0.0 => ../kit\n## explicit; go 1.27.0\nexample.com/kit\n# example.com/kit => ../kit\n",
+	})
+	if err := Check(t.Context(), Consumer{Dir: app, Targets: []string{TargetGo}}, Options{}); err != nil {
+		t.Errorf("Check of a vendored module = %v", err)
 	}
 }
