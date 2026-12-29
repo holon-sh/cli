@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -105,7 +106,7 @@ type PackageJSON struct {
 func (p PackageJSON) Launches() bool { return p.Main != "" || p.Scripts["start"] != "" }
 
 func (p PackageJSON) Declares(pkg string) bool {
-	return p.Dependencies[pkg] != "" || p.DevDependencies[pkg] != "" || p.PeerDependencies[pkg] != "" || p.OptionalDependencies[pkg] != ""
+	return cmp.Or(p.Dependencies[pkg], p.DevDependencies[pkg], p.PeerDependencies[pkg], p.OptionalDependencies[pkg]) != ""
 }
 
 func IsFile(path string) bool {
@@ -464,11 +465,11 @@ func RunsFromSource(dir string) bool {
 	})
 }
 
-// checkGoMod refuses a replacement of a module with a directory that a deploy does not upload.
-func (s *SourceRules) checkGoMod() error {
-	name := filepath.Join(s.root, "go.mod")
+// checkGoMod refuses a module outside dir in place of a required one, because a deploy uploads dir alone.
+func checkGoMod(dir string) error {
+	name := filepath.Join(dir, "go.mod")
 	data, err := readOptional(name)
-	if err != nil || data == nil {
+	if err != nil {
 		return err
 	}
 	file, err := modfile.Parse(name, data, nil)
@@ -476,23 +477,8 @@ func (s *SourceRules) checkGoMod() error {
 		return err
 	}
 	for _, r := range file.Replace {
-		if !modfile.IsDirectoryPath(r.New.Path) {
-			continue
-		}
-		dir, excluded := filepath.Join(s.root, r.New.Path), !filepath.IsLocal(r.New.Path)
-		// Go reads the module through any links on the way, so they have to be uploaded too.
-		for _, p := range []string{dir, cmp.Or(evalPath(dir), dir)} {
-			ignored, below, err := s.Ignored(p, true)
-			if ignored && !below {
-				ignored, _, err = s.Ignored(filepath.Join(p, "go.mod"), false)
-			}
-			if err != nil {
-				return err
-			}
-			excluded = excluded || ignored
-		}
-		if excluded {
-			return fmt.Errorf("%s: replace %s => %s: the directory is outside the app's source or ignored in it", name, r.Old.Path, r.New.Path)
+		if modfile.IsDirectoryPath(r.New.Path) && !filepath.IsLocal(r.New.Path) {
+			return fmt.Errorf("%s: replace %s => %s escapes the application directory", name, r.Old.Path, r.New.Path)
 		}
 	}
 	return nil
@@ -561,74 +547,70 @@ func requirementName(requirement string) string {
 	return strings.Join(strings.FieldsFunc(name, separator), "-")
 }
 
+type pyproject struct {
+	Project struct {
+		Identity
+		Dependencies         []string            `toml:"dependencies"`
+		OptionalDependencies map[string][]string `toml:"optional-dependencies"`
+	} `toml:"project"`
+	Groups map[string][]any `toml:"dependency-groups"`
+	Tool   struct {
+		UV struct {
+			Dev []string `toml:"dev-dependencies"`
+		} `toml:"uv"`
+		PDM struct {
+			Dev map[string][]string `toml:"dev-dependencies"`
+		} `toml:"pdm"`
+		Poetry struct {
+			poetryTable
+			Dev   map[string]any         `toml:"dev-dependencies"`
+			Group map[string]poetryTable `toml:"group"`
+		} `toml:"poetry"`
+	} `toml:"tool"`
+}
+
+type poetryTable struct {
+	Dependencies map[string]any `toml:"dependencies"`
+}
+
+// readManifest decodes the manifest of target in dir, and leaves value as it is if dir has none.
+func readManifest(dir, target string, decode func([]byte, any) error, value any) error {
+	file := filepath.Join(dir, Manifests[target])
+	data, err := readOptional(file)
+	if err == nil && data != nil {
+		err = decode(data, value)
+	}
+	if err != nil {
+		return fmt.Errorf("%s: %w", file, err)
+	}
+	return nil
+}
+
 func pythonRequires(dir string, names ...string) (bool, error) {
-	found := false
-	check := func(reqs ...string) {
-		found = found || slices.ContainsFunc(reqs, func(req string) bool { return slices.Contains(names, requirementName(req)) })
-	}
+	var py pyproject
+	err := readManifest(dir, TargetPy, toml.Unmarshal, &py)
+	reqs := slices.Concat(py.Project.Dependencies, py.Tool.UV.Dev)
 	for _, name := range []string{"requirements.txt", "requirements.in"} {
-		if data, err := os.ReadFile(filepath.Join(dir, name)); err == nil {
-			for line := range strings.Lines(string(data)) {
-				check(line)
-			}
-		}
+		data, _ := os.ReadFile(filepath.Join(dir, name))
+		reqs = append(reqs, strings.Split(string(data), "\n")...)
 	}
-	pyproject := filepath.Join(dir, "pyproject.toml")
-	data, err := readOptional(pyproject)
-	if err != nil || data == nil {
-		return found, err
-	}
-	type poetryTable struct {
-		Dependencies map[string]any `toml:"dependencies"`
-	}
-	var project struct {
-		Project struct {
-			Dependencies         []string            `toml:"dependencies"`
-			OptionalDependencies map[string][]string `toml:"optional-dependencies"`
-		} `toml:"project"`
-		Groups map[string][]any `toml:"dependency-groups"`
-		Tool   struct {
-			UV struct {
-				Dev []string `toml:"dev-dependencies"`
-			} `toml:"uv"`
-			Poetry struct {
-				poetryTable
-				Dev   map[string]any         `toml:"dev-dependencies"`
-				Group map[string]poetryTable `toml:"group"`
-			} `toml:"poetry"`
-			PDM struct {
-				Dev map[string][]string `toml:"dev-dependencies"`
-			} `toml:"pdm"`
-		} `toml:"tool"`
-	}
-	if err := toml.Unmarshal(data, &project); err != nil {
-		return false, fmt.Errorf("%s: %w", pyproject, err)
-	}
-	check(project.Project.Dependencies...)
-	check(project.Tool.UV.Dev...)
-	for _, entries := range project.Groups {
+	for _, entries := range py.Groups {
 		for _, entry := range entries {
-			if req, ok := entry.(string); ok {
-				check(req)
-			}
+			req, _ := entry.(string) // or a table that includes another group
+			reqs = append(reqs, req)
 		}
 	}
-	for _, groups := range []map[string][]string{project.Project.OptionalDependencies, project.Tool.PDM.Dev} {
+	for _, groups := range []map[string][]string{py.Project.OptionalDependencies, py.Tool.PDM.Dev} {
 		for _, list := range groups {
-			check(list...)
+			reqs = append(reqs, list...)
 		}
 	}
-	for _, table := range []map[string]any{project.Tool.Poetry.Dependencies, project.Tool.Poetry.Dev} {
-		for name := range table {
-			check(name)
-		}
+	reqs = slices.AppendSeq(reqs, maps.Keys(py.Tool.Poetry.Dependencies))
+	reqs = slices.AppendSeq(reqs, maps.Keys(py.Tool.Poetry.Dev))
+	for _, group := range py.Tool.Poetry.Group {
+		reqs = slices.AppendSeq(reqs, maps.Keys(group.Dependencies))
 	}
-	for _, group := range project.Tool.Poetry.Group {
-		for name := range group.Dependencies {
-			check(name)
-		}
-	}
-	return found, nil
+	return slices.ContainsFunc(reqs, func(req string) bool { return slices.Contains(names, requirementName(req)) }), err
 }
 
 // ProjectName is the app name that dir's pyproject.toml, go.mod or package.json gives it, such as orders-api for orders_api.
@@ -639,30 +621,23 @@ func ProjectName(dir string) string {
 
 func manifestIdentity(dir string, targets []string) (Identity, error) {
 	for _, target := range targets {
-		file := filepath.Join(dir, Manifests[target])
-		data, err := readOptional(file)
-		if err == nil && data == nil {
-			continue
-		}
 		var identity Identity
-		if err == nil {
-			switch target {
-			case TargetPy:
-				var manifest struct{ Project Identity }
-				err = toml.Unmarshal(data, &manifest)
-				identity = manifest.Project
-			case TargetGo:
-				identity.Name = modfile.ModulePath(data)
-			default:
-				err = json.Unmarshal(data, &identity)
-			}
+		var err error
+		switch target {
+		case TargetPy:
+			var py pyproject
+			err = readManifest(dir, target, toml.Unmarshal, &py)
+			identity = py.Project.Identity
+		case TargetGo:
+			var data []byte
+			data, err = readOptional(filepath.Join(dir, Manifests[target]))
+			identity.Name = modfile.ModulePath(data)
+		default:
+			err = readManifest(dir, target, json.Unmarshal, &identity)
 		}
-		if err != nil {
-			return Identity{}, fmt.Errorf("%s: %w", file, err)
-		}
-		if identity.Name != "" {
+		if err != nil || identity.Name != "" {
 			identity.Version = cmp.Or(identity.Version, unversioned)
-			return identity, nil
+			return identity, err
 		}
 	}
 	return Identity{}, nil
@@ -708,7 +683,7 @@ func ReadSourceRules(root string) (*SourceRules, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &SourceRules{root: root, top: cmp.Or(CheckoutRoot(root), root), docker: docker, patterns: map[string][]gitignore.Pattern{}}
+	s := &SourceRules{root: root, top: cmp.Or(CheckoutRoot(root), root), docker: docker, patterns: map[string][]gitignore.Pattern{}, dependencies: []string{".git"}}
 	for target := range slots {
 		if files, err := readSlot(root, target); err == nil && len(files) != 0 {
 			s.generated = append(s.generated, slotDirectory(root, target))
@@ -716,7 +691,7 @@ func ReadSourceRules(root string) (*SourceRules, error) {
 	}
 	// A project without a recipe has nothing installed for it, and whoever runs it reports why.
 	if steps, err := recipe.Project(topFS{os.DirFS(root)}, recipe.Development); err == nil {
-		s.dependencies = steps.Dependencies
+		s.dependencies = append(s.dependencies, steps.Dependencies...)
 	}
 	data, err = readOptional(filepath.Join(s.top, ".gitmodules"))
 	if err != nil {
@@ -744,7 +719,7 @@ func (s *SourceRules) Ignored(p string, dir bool) (ignored, below bool, err erro
 	rel = filepath.ToSlash(rel)
 	// The packages of a workspace have dependencies in their own folders too.
 	for part := range strings.SplitSeq(rel, "/") {
-		if part == ".git" || slices.Contains(s.dependencies, part) || strings.HasPrefix(part, generatedTemp) {
+		if slices.Contains(s.dependencies, part) || strings.HasPrefix(part, generatedTemp) {
 			return true, true, nil
 		}
 	}
@@ -794,9 +769,6 @@ func SnapshotSource(name, dir, destination string) (string, error) {
 	}
 	rules, err := resolvedRules(dir)
 	if err != nil {
-		return "", err
-	}
-	if err := rules.checkGoMod(); err != nil {
 		return "", err
 	}
 	root := rules.root

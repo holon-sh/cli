@@ -463,11 +463,14 @@ func runServer(ctx context.Context, toolingDir func() (string, error), s *prepar
 	return result, nil
 }
 
-// hermetic makes local builds see what a remote build sees. A GOFLAGS that is set, unlike an empty one, also hides the flags
-// that go env -w saved, such as a -modfile that nothing here checks.
+// hermetic runs local builds without the workspace and the flags of the user, which a remote build does not have. GOFLAGS has
+// a value because an empty one leaves those that go env -w saved.
 var hermetic = []string{"PYTHONDONTWRITEBYTECODE=1", "GOWORK=off", "GOFLAGS=-buildvcs=false"}
 
 func runGo(ctx context.Context, s *preparedSource) (*Served, error) {
+	if err := checkGoMod(s.origin); err != nil {
+		return nil, err
+	}
 	program, err := exec.LookPath("go")
 	if err != nil {
 		return nil, &missingPackage{language: "go", name: "go", diagnostic: err.Error()}
@@ -656,11 +659,7 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 		var extra []string
 		switch language {
 		case "go":
-			rules, err := resolvedRules(dir)
-			if err == nil {
-				err = rules.checkGoMod()
-			}
-			if err != nil {
+			if err := checkGoMod(dir); err != nil {
 				return err
 			}
 			program = "go"
