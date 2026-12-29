@@ -186,7 +186,8 @@ func (m *Client) postBuild(ctx context.Context, host protocol.Host, spec runtime
 		return runtimecontract.BuildResult{}, err
 	}
 	var result runtimecontract.BuildResult
-	err = m.sendJSON(ctx, host, runtimecontract.BuildsPath, token, spec, &result)
+	maxReply := int64(3*typegen.MaxContractBytes + maxHTTPBody)
+	err = m.sendJSONWithLimits(ctx, host, runtimecontract.BuildsPath, token, 15*time.Minute, maxReply, spec, &result)
 	if failure, ok := errors.AsType[*httpError](err); ok && failure.Message != "" {
 		return result, fmt.Errorf("build %s: %s\n%s", spec.App, failure.Message, strings.TrimSpace(failure.Output))
 	} else if err != nil {
@@ -303,6 +304,10 @@ func (b *deployBuilder) buildSource(ctx context.Context, src *sourceBuild, prepa
 	if err != nil {
 		return "", err
 	}
+	plan, err := recipe.PlanTree(tree.manifest, tree.openBlob, recipe.Deployment)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", app.Name, err)
+	}
 	sourceDigest, err := b.upload.pushSourceArchive(ctx, app.Name, tree, true)
 	if err != nil {
 		return "", err
@@ -343,6 +348,9 @@ func (b *deployBuilder) buildSource(ctx context.Context, src *sourceBuild, prepa
 		}
 		if language == "python" {
 			checkSpec.PythonExecutable = ".venv/bin/python"
+			if !hasConfiguredMypyPythonVersion(src.root) {
+				checkSpec.PythonVersion = plan.PythonVersion
+			}
 		}
 		spec.Run = slices.Concat(contractRunners[language].check, typegen.CheckArgs(checkSpec))
 	}
@@ -439,4 +447,48 @@ func inspectExternalDependencies(ctx context.Context, options buildOptions, depe
 		docs[app.Name] = doc
 	}
 	return docs, unread, nil
+}
+
+// hasConfiguredMypyPythonVersion reports whether root explicitly configures mypy's
+// python_version in mypy.ini, .mypy.ini, pyproject.toml, or setup.cfg.
+func hasConfiguredMypyPythonVersion(root string) bool {
+	for _, file := range []struct {
+		name      string
+		needsMypy bool
+	}{
+		{"mypy.ini", false},
+		{".mypy.ini", false},
+		{"pyproject.toml", true},
+		{"setup.cfg", true},
+	} {
+		data, err := os.ReadFile(filepath.Join(root, file.name))
+		if err != nil {
+			continue
+		}
+		inMypySection := !file.needsMypy
+		for rawLine := range strings.SplitSeq(string(data), "\n") {
+			line := strings.TrimSpace(rawLine)
+			if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+				continue
+			}
+			if strings.HasPrefix(line, "[") {
+				hdr := strings.Trim(line, "[] \t")
+				inMypySection = !file.needsMypy ||
+					hdr == "mypy" || strings.HasPrefix(hdr, "mypy-") || strings.HasPrefix(hdr, "mypy.") ||
+					hdr == "tool.mypy" || strings.HasPrefix(hdr, "tool.mypy.")
+				continue
+			}
+			if !inMypySection {
+				continue
+			}
+			key, _, ok := strings.Cut(line, "=")
+			if !ok {
+				key, _, ok = strings.Cut(line, ":")
+			}
+			if ok && strings.TrimSpace(key) == "python_version" {
+				return true
+			}
+		}
+	}
+	return false
 }

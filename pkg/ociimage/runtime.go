@@ -83,12 +83,13 @@ func AdaptRuntime(ctx context.Context, repository oras.Target, image *Image, opt
 	if image.Config == nil {
 		return errors.New("image has no runtime configuration")
 	}
-	entrypoint := stripTiniEntrypoint(image.Config.Entrypoint)
-	if args := slices.Concat(entrypoint, image.Config.Cmd); len(args) == 0 || args[0] == "" {
+	entrypoint, cmd := stripTiniCommand(image.Config.Entrypoint, image.Config.Cmd)
+	if args := slices.Concat(entrypoint, cmd); len(args) == 0 || args[0] == "" {
 		return errors.New("stdio image has no executable entrypoint or command")
 	}
 	launcher := []string{BridgePath, "serve", "--listen", ":3000", "--protocol-version", mcpbridge.ProtocolVersion, "--allow-origin", options.Origin, "--"}
 	image.Config.Entrypoint = append(launcher, entrypoint...)
+	image.Config.Cmd = cmd
 	image.Config.StopSignal = "SIGTERM"
 	if image.Config.Labels == nil {
 		image.Config.Labels = map[string]string{}
@@ -108,20 +109,22 @@ func AdaptRuntime(ctx context.Context, repository oras.Target, image *Image, opt
 	return nil
 }
 
-// stripTiniEntrypoint removes a leading tini or tini-static init wrapper so
-// /mcp-bridge runs the stdio server directly as PID 1 without non-PID-1 tini warnings.
-func stripTiniEntrypoint(entrypoint []string) []string {
+// stripTiniCommand removes a leading tini or tini-static init wrapper and its
+// getopt options across Entrypoint and Cmd so /mcp-bridge runs the stdio server
+// directly as PID 1 without non-PID-1 tini warnings or leftover wrapper flags.
+func stripTiniCommand(entrypoint, cmd []string) ([]string, []string) {
 	if len(entrypoint) == 0 {
-		return nil
+		return nil, cmd
 	}
 	switch path.Base(entrypoint[0]) {
 	case "tini", "tini-static":
 	default:
-		return entrypoint
+		return entrypoint, cmd
 	}
+	combined := slices.Concat(entrypoint, cmd)
 	i := 1
-	for i < len(entrypoint) {
-		arg := entrypoint[i]
+	for i < len(combined) {
+		arg := combined[i]
 		if arg == "--" {
 			i++
 			break
@@ -129,12 +132,31 @@ func stripTiniEntrypoint(entrypoint []string) []string {
 		if !strings.HasPrefix(arg, "-") || arg == "-" {
 			break
 		}
-		i++
-		if (arg == "-e" || arg == "-p") && i < len(entrypoint) {
+		if strings.HasPrefix(arg, "--") {
+			i++
+			continue
+		}
+		consumedNext := false
+		for j := 1; j < len(arg); j++ {
+			if arg[j] == 'e' || arg[j] == 'p' {
+				if j+1 == len(arg) {
+					i += 2
+					consumedNext = true
+				}
+				break
+			}
+		}
+		if !consumedNext {
 			i++
 		}
 	}
-	return entrypoint[i:]
+	if i >= len(combined) {
+		return nil, nil
+	}
+	if i <= len(entrypoint) {
+		return entrypoint[i:], cmd
+	}
+	return nil, cmd[i-len(entrypoint):]
 }
 
 func checkLayer(ctx context.Context, repository oras.Target, checkedLayers *sync.Map, descriptor ocispec.Descriptor) error {

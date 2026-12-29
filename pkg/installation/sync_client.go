@@ -292,7 +292,7 @@ func (m *Client) postSyncStream(
 	}
 	defer response.Body.Close()
 
-	data, err := clientutil.ReadLimited(response.Body, maxHTTPBody)
+	data, err := clientutil.ReadLimited(response.Body, max(int64(maxHTTPBody), runtimecontract.MaxSyncHeaderBytes))
 	if errors.Is(err, clientutil.ErrContentTooLarge) {
 		return response.StatusCode, runtimecontract.SyncReply{}, err
 	}

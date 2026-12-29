@@ -800,11 +800,22 @@ func httpFailure(req *http.Request, response *http.Response, data []byte, token 
 
 // sendJSON posts body as JSON, or sends a GET without one.
 func (m *Client) sendJSON(ctx context.Context, host protocol.Host, path, token string, body, result any) error {
+	return m.sendJSONWithLimits(ctx, host, path, token, 5*time.Minute, maxHTTPBody, body, result)
+}
+
+func (m *Client) sendJSONWithLimits(
+	ctx context.Context,
+	host protocol.Host,
+	path, token string,
+	postTimeout time.Duration,
+	maxBytes int64,
+	body, result any,
+) error {
 	client, method, timeout := *m.httpClient, http.MethodGet, defaultHTTPTimeout
 	var content io.Reader
 	if body != nil {
 		data, _ := json.Marshal(body)
-		content, method, timeout, client.Timeout = bytes.NewReader(data), http.MethodPost, 5*time.Minute, 0
+		content, method, timeout, client.Timeout = bytes.NewReader(data), http.MethodPost, postTimeout, 0
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -824,7 +835,7 @@ func (m *Client) sendJSON(ctx context.Context, host protocol.Host, path, token s
 		return cmp.Or(ctx.Err(), err)
 	}
 	defer response.Body.Close()
-	data, err := clientutil.ReadLimited(response.Body, maxHTTPBody)
+	data, err := clientutil.ReadLimited(response.Body, maxBytes)
 	switch {
 	case errors.Is(err, clientutil.ErrContentTooLarge):
 		return err

@@ -243,6 +243,7 @@ type CheckSpec struct {
 	Extra            []string
 	HasConfig        bool
 	PythonExecutable string
+	PythonVersion    string
 }
 
 func HookFiles(dir, language string) []string {
@@ -265,6 +266,9 @@ func CheckArgs(spec CheckSpec) []string {
 	}
 	if spec.Language == "python" {
 		args := []string{"-P", "-m", "mypy"}
+		if spec.PythonVersion != "" {
+			args = append(args, "--python-version", spec.PythonVersion)
+		}
 		if spec.PythonExecutable != "" {
 			args = append(args, "--python-executable", spec.PythonExecutable)
 		}

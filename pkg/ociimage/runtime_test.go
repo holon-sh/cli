@@ -72,6 +72,27 @@ func TestAdaptRuntimeEntrypoints(t *testing.T) {
 			wantCmd:        []string{"--stdio"},
 		},
 		{
+			name:           "tini with grouped flags and option argument",
+			entrypoint:     []string{"tini", "-sge", "143", "--", "node"},
+			cmd:            []string{"server.js"},
+			wantEntrypoint: append(slices.Clone(launcher), "node"),
+			wantCmd:        []string{"server.js"},
+		},
+		{
+			name:           "tini with inline option argument and separator in cmd",
+			entrypoint:     []string{"tini", "-ge143"},
+			cmd:            []string{"--", "node", "server.js"},
+			wantEntrypoint: launcher,
+			wantCmd:        []string{"node", "server.js"},
+		},
+		{
+			name:           "tini option argument spilling into cmd",
+			entrypoint:     []string{"tini", "-p"},
+			cmd:            []string{"SIGTERM", "--", "python3", "app.py"},
+			wantEntrypoint: launcher,
+			wantCmd:        []string{"python3", "app.py"},
+		},
+		{
 			name:           "plain executable entrypoint",
 			entrypoint:     []string{"node", "server.js"},
 			cmd:            []string{"--flag"},
