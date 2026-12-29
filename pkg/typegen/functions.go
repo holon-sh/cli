@@ -246,6 +246,7 @@ type goFunction struct {
 var goFunctions = parseTemplate(`package {{.Package}}
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -360,8 +361,10 @@ func (c Client) Subscribe{{.Name}}(ctx context.Context, input {{.Input}}, since 
 // complete refuses data without a field that output always encodes, which decoding leaves at its zero value.
 func complete(tool string, data []byte, output any) error {
 	var got, want any
+	raw := json.NewDecoder(bytes.NewReader(data))
+	raw.UseNumber()
 	encoded, err := json.Marshal(output)
-	if err = cmp.Or(err, json.Unmarshal(data, &got), json.Unmarshal(encoded, &want)); err != nil {
+	if err = cmp.Or(err, raw.Decode(&got), json.Unmarshal(encoded, &want)); err != nil {
 		return err
 	}
 	return lacks(tool, got, want)
