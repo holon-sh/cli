@@ -38,11 +38,12 @@ var (
 		directory, comment string
 		language           flong.Target
 		fileModule         string
+		reserved           []string
 	}{
-		TargetTS: {"generated/holon-sh", "//", flong.TargetTypeScript, "holon-sh"},
-		TargetUI: {"generated/holon-ui", "//", flong.TargetTypeScript, "holon-ui/files"},
-		TargetPy: {"holon/apps", "#", flong.TargetPython, "holon.app"},
-		TargetGo: {"holon", "//", flong.TargetGo, GoRuntimeModule + "/files"},
+		TargetTS: {"generated/holon-sh", "//", flong.TargetTypeScript, "holon-sh", nil},
+		TargetUI: {"generated/holon-ui", "//", flong.TargetTypeScript, "holon-ui/files", nil},
+		TargetPy: {"holon/apps", "#", flong.TargetPython, "holon.app", []string{"tools", "tasks", "resources", "events"}},
+		TargetGo: {"holon", "//", flong.TargetGo, GoRuntimeModule + "/files", []string{"Close"}},
 	}
 	TypeOnly = []string{
 		slots[TargetTS].directory + "/**/" + typeScriptDeclarations,
@@ -189,9 +190,7 @@ func (s slotFiles) add(directory, name, list string, tools []Tool) error {
 		}
 	}
 	request := flong.GenerateRequest{Target: slot.language, Name: name, Tools: listed(tools), Structured: true, FileModule: slot.fileModule}
-	if s.target == TargetPy {
-		request.Reserved = []string{"tools", "tasks", "resources", "events"}
-	}
+	request.Reserved = slot.reserved
 	generated, err := flong.Generate(request)
 	if err != nil {
 		return fmt.Errorf("%s: %w", list, err)

@@ -467,7 +467,7 @@ func TestGoClients(t *testing.T) {
 	put(t, app, "server/server.json", `{"name":"example.com/shop","version":"1.2.0","description":"Shop"}`)
 	put(t, app, "server/server.go", `package main
 import (
-	"context"; "encoding/json"; "errors"; "fmt"; "log"; "os"; "strings"
+	"context"; "encoding/json"; "errors"; "fmt"; "io"; "log"; "os"; "strings"
 	holon "github.com/holon-sh/sdk-go"
 	"github.com/holon-sh/sdk-go/files"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -481,13 +481,17 @@ func main() {
 	}
 	client, err := orders.Connect(context.Background())
 	if err != nil { log.Fatal(err) }
+	var _ io.Closer = *client
 	order, err := client.GetOrder(context.Background(), orders.GetOrderInput{Id: "1"})
 	attach := orders.AttachInput{Receipt: files.Reader("", "text/plain", 4, strings.NewReader("paid"))}
 	var _ files.File = attach.Receipt
 	paid, failed := client.Attach(context.Background(), attach)
 	ids, idsErr := client.Ids(context.Background(), orders.IdsInput{})
 	syncErr := client.Sync(context.Background(), orders.SyncInput{})
-	fmt.Println(order.Caller != "", err, len(petshop.Tools), paid.Id, failed, ids, idsErr, syncErr)
+	closeNilErr := orders.Client{}.Close()
+	closeErr := client.Close()
+	_, afterCloseErr := client.GetOrder(context.Background(), orders.GetOrderInput{Id: "1"})
+	fmt.Println(order.Caller != "", err, len(petshop.Tools), paid.Id, failed, ids, idsErr, syncErr, closeNilErr, closeErr, afterCloseErr != nil)
 	for _, answer := range []string{`+"`"+`{"isError":true,"content":[{"type":"text","text":"Sign in first."}]}`+"`"+`, `+"`"+`{"resultType":"input_required","inputRequests":{"connect":{"method":"elicitation/create","params":{"mode":"url","message":"Connect your account.","url":"https://orders.example/connect","elicitationId":"1"}}}}`+"`"+`} {
 		result := new(mcp.CallToolResult)
 		if err := json.Unmarshal([]byte(answer), result); err != nil { log.Fatal(err) }
@@ -498,7 +502,10 @@ func main() {
 	for range 2 {
 		generateShop(t, app, "shop", "", orders)
 	}
-	runs(t, app, orders, "true <nil> 1 paid <nil> [1] <nil> <nil>\nSign in first. true\nsync: input required: Connect your account. https://orders.example/connect true", "go", "run", "./server", "call")
+	runs(t, app, orders, "true <nil> 1 paid <nil> [1] <nil> <nil> <nil> <nil> true\nSign in first. true\nsync: input required: Connect your account. https://orders.example/connect true", "go", "run", "./server", "call")
+	if lost := must(withoutMethod([]string{"close", "open"}))(t); len(lost) != 1 || lost[0] != "close" {
+		t.Fatalf("withoutMethod(close, open) = %v, want [close]", lost)
+	}
 	server := Path{Dir: filepath.Join(app, "server")}
 	doc := must(ResolveDocument(t.Context(), Source{Server: server}, Options{}))(t)
 	if len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "sell" {
