@@ -678,7 +678,7 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 		if reply.ExitCode == 0 && reply.Error == "" {
 			archs := spec.Architectures
 			if len(archs) == 0 {
-				archs = []string{"amd64"}
+				archs = []string{"amd64", "arm64"}
 			}
 			if custom == nil {
 				reply.Contract = contractDocJSON(t, spec.App, servedContract)

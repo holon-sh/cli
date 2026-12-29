@@ -166,9 +166,7 @@ func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, 
 		return fmt.Errorf("upload the source of %s: %w", app.Name, err)
 	}
 
-	spec := runtimecontract.BuildSpec{
-		App: app.Name, SourceDigest: archive.Digest.String(), Page: true, Architectures: []string{"amd64", "arm64"},
-	}
+	spec := runtimecontract.BuildSpec{App: app.Name, SourceDigest: archive.Digest.String(), Page: true}
 	if d := app.resolved.descriptor; d != nil {
 		spec.Labels = map[string]string{
 			"io.modelcontextprotocol.server.name": d.Name, ocispec.AnnotationTitle: cmp.Or(d.Title, d.Name),

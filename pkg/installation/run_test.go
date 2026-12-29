@@ -187,7 +187,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 			t.Fatalf("%d build calls, %d inspect sessions, deleted %d times", len(builds.calls), builds.sessions, builds.deleted)
 		}
 		build := builds.calls[0]
-		if !build.spec.Page || !slices.Equal(build.spec.Architectures, []string{"amd64", "arm64"}) ||
+		if !build.spec.Page || len(build.spec.Architectures) != 0 ||
 			build.spec.Labels["io.modelcontextprotocol.server.name"] != "io.github.acme/prod" ||
 			string(build.files[".holon/app.txt"]) != "application file" ||
 			!bytes.Contains(build.spec.Dependencies["worker"], []byte(`"lookup"`)) {
@@ -877,7 +877,7 @@ var app = holon.NewApp(holon.AppConfig{PageDir: "dist"})
 			t.Fatalf("deployed %d apps from %d builds, want 1 app from 1 single-pass build", len(*deployed), len(builds.calls))
 		}
 		build := builds.calls[0]
-		if want := (runtimecontract.BuildSpec{App: "orders", SourceDigest: build.spec.SourceDigest, Page: true, Architectures: []string{"amd64", "arm64"}}); !reflect.DeepEqual(build.spec, want) {
+		if want := (runtimecontract.BuildSpec{App: "orders", SourceDigest: build.spec.SourceDigest, Page: true}); !reflect.DeepEqual(build.spec, want) {
 			t.Errorf("build request = %+v, want %+v", build.spec, want)
 		}
 	})
