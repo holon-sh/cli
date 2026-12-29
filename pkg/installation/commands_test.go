@@ -39,8 +39,9 @@ func TestLogin(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				h := newRunHarness(t)
-				var revoked, refreshes []string
-				var down, forApps atomic.Bool
+				var revoked []string
+				var down atomic.Bool
+				rotates, validUntil := 0, map[string]time.Time{}
 				if tc.bearer == "" {
 					h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
 						writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: "https://" + r.Host, UID: "test-installation"}})
@@ -52,19 +53,20 @@ func TestLogin(t *testing.T) {
 						}
 					}
 					h.onToken = func(w http.ResponseWriter, r *http.Request) {
-						if forApps.Load() {
-							refreshes = append(refreshes, r.FormValue("refresh_token")+"|"+r.FormValue("resource"))
-							expires := 3600
-							if len(refreshes) == 1 || strings.HasSuffix(r.FormValue("resource"), "/app-19") {
-								expires = 60
+						res, access, expires := r.FormValue("resource"), "access-secret", 120
+						if res == "" {
+							clear(validUntil)
+						} else {
+							if r.FormValue("refresh_token") != fmt.Sprintf("refresh-%d", rotates) || time.Until(validUntil[res]) > accessSafety {
+								t.Errorf("unexpected refresh for %s with %q (want refresh-%d)", res, r.FormValue("refresh_token"), rotates)
 							}
-							writeJSON(w, map[string]any{
-								"token_type": "Bearer", "access_token": r.FormValue("resource") + strings.Repeat("=", 4<<10),
-								"refresh_token": fmt.Sprintf("refresh-%d", len(refreshes)), "expires_in": expires,
-							})
-							return
+							rotates++
+							if res != adminAudience(testOrigin) {
+								access, expires = res+strings.Repeat("=", 4<<10), 3600
+							}
+							validUntil[res] = time.Now().Add(time.Duration(expires) * time.Second)
 						}
-						writeJSON(w, map[string]any{"token_type": "Bearer", "access_token": "access-secret", "refresh_token": "refresh-0", "expires_in": 120})
+						writeJSON(w, map[string]any{"token_type": "Bearer", "access_token": access, "refresh_token": fmt.Sprintf("refresh-%d", rotates), "expires_in": expires})
 					}
 				}
 				var deletions atomic.Int32
@@ -76,10 +78,7 @@ func TestLogin(t *testing.T) {
 					writeJSON(w, struct{}{})
 				}, protocol.ToolDeleteValue)
 				h.control.on(func(w http.ResponseWriter, _ *http.Request) {
-					writeJSON(w, map[string]any{"identity": map[string]any{
-						"issuer": "https://identity.example", "subject": "user-1", "scopes": []string{},
-						"profile": map[string]any{"name": "Dev", "email": "dev@example.com"},
-					}})
+					writeJSON(w, map[string]any{"identity": map[string]any{"profile": map[string]any{"email": "dev@example.com"}}})
 				}, protocol.ToolGetIdentity)
 				base := httptest.NewTestServer(t, h.mux).Client()
 				config := commandConfig{Auth: ClientConfig{ConfigDir: t.TempDir(), HTTPClient: httpClient(func(r *http.Request) (*http.Response, error) {
@@ -88,71 +87,52 @@ func TestLogin(t *testing.T) {
 					}
 					return base.Transport.RoundTrip(r)
 				})}}
+				deleteCmd := []string{"config", "delete", "chat", "REGION", "--env", "prod"}
 				var output, progress strings.Builder
-				for _, args := range [][]string{{"login", testOrigin}, {"login"}, {"config", "delete", "chat", "REGION", "--env", "prod"}} {
+				for _, args := range [][]string{{"login", testOrigin}, {"login"}, deleteCmd} {
 					ok(t, executeCommand(t.Context(), args, &output, &progress, config))
 				}
 				if tc.bearer != "" && (!strings.Contains(progress.String(), "ABCD-EFGH") || !strings.Contains(progress.String(), "dev@example.com")) {
 					t.Fatalf("login progress: %q", progress.String())
 				}
-				for _, secret := range []string{"access-secret", "device-secret", "refresh-0"} {
+				for _, secret := range []string{"access-secret", "device-secret", "refresh-0", fmt.Sprintf("refresh-%d", rotates)} {
 					if strings.Contains(output.String()+progress.String(), secret) {
 						t.Fatal("login exposed a credential")
 					}
 				}
 				if tc.bearer != "" && !tc.down {
-					forApps.Store(true)
 					session := must(protocol.SessionAudience(testOrigin, protocol.ModeDevelopment, "calm-fox-42"))(t)
 					control := must(protocol.HostOrigin(testOrigin, protocol.DevHost, ""))(t)
-					checkToken := func(ep, want string) {
-						t.Helper()
-						if token, err := config.Auth.AppToken(t.Context(), ep); strings.TrimRight(token, "=") != want || err != nil {
-							t.Fatalf("%s: token=%.40q error=%v", ep, token, err)
+					if tok := must(config.Auth.AppToken(t.Context(), "https://example.com/mcp/app"))(t); tok != "" {
+						t.Fatalf("external token = %q", tok)
+					}
+					endpoints := []string{testOrigin + "/mcp/app", session + "/mcp", control + "/mcp", session + "/mcp", control + "/mcp", testOrigin + "/mcp/app"}
+					for i := range 20 {
+						endpoints = append(endpoints, fmt.Sprintf("%s/mcp/app-%02d", session, i))
+					}
+					for _, ep := range endpoints {
+						if tok := must(config.Auth.AppToken(t.Context(), ep))(t); strings.TrimRight(tok, "=") != ep {
+							t.Fatalf("%s: token=%.40q", ep, tok)
 						}
 					}
-					originApp, sessionMCP, controlMCP := testOrigin+"/mcp/app", session+"/mcp", control+"/mcp"
-					checkToken("https://example.com/mcp/app", "")
-					for _, ep := range []string{originApp, sessionMCP, controlMCP, sessionMCP, controlMCP, originApp} {
-						checkToken(ep, ep)
+					time.Sleep(100 * time.Second)
+					ok(t, executeCommand(t.Context(), deleteCmd, nil, nil, config))
+					if last := endpoints[len(endpoints)-1]; strings.TrimRight(must(config.Auth.AppToken(t.Context(), last))(t), "=") != last {
+						t.Fatalf("cached endpoint %s lost after control refresh", last)
 					}
-					ok(t, executeCommand(t.Context(), []string{"config", "delete", "chat", "REGION", "--env", "prod"}, nil, nil, config))
-					time.Sleep(40 * time.Second)
-					for _, ep := range []string{originApp, sessionMCP, controlMCP} {
-						checkToken(ep, ep)
-					}
-					wantRefreshes := []string{originApp, sessionMCP, controlMCP, originApp}
-					for i := range 20 {
-						time.Sleep(time.Second)
-						ep := fmt.Sprintf("%s/mcp/app-%d", session, i)
-						checkToken(ep, ep)
-						wantRefreshes = append(wantRefreshes, ep)
-					}
-					for _, ep := range []string{fmt.Sprintf("%s/mcp/app-18", session), fmt.Sprintf("%s/mcp/app-19", session), fmt.Sprintf("%s/mcp/app-18", session)} {
-						checkToken(ep, ep)
-					}
-					var want []string
-					for i, ep := range wantRefreshes {
-						want = append(want, fmt.Sprintf("refresh-%d|%s", i, ep))
-					}
-					if !slices.Equal(refreshes, want) {
-						t.Fatalf("refreshes = %v, want %v", refreshes, want)
-					}
+					ok(t, executeCommand(t.Context(), deleteCmd, nil, nil, config))
 				}
 				down.Store(tc.down)
 				if err := executeCommand(t.Context(), []string{"logout"}, nil, nil, config); tc.down != (err != nil) {
 					t.Fatalf("logout error = %v, want error %v", err, tc.down)
 				}
 				down.Store(false)
-				before := deletions.Load()
-				if tc.bearer != "" {
-					if !tc.down && !slices.Equal(revoked, []string{fmt.Sprintf("refresh-%d", len(refreshes))}) {
-						t.Fatalf("revoked tokens = %v", revoked)
-					}
-					if err := executeCommand(t.Context(), []string{"config", "delete", "chat", "REGION", "--env", "prod"}, nil, nil, config); err == nil || deletions.Load() != before {
-						t.Fatalf("signed-out command: err=%v, deletions=%d (want %d)", err, deletions.Load(), before)
-					}
-				} else if err := executeCommand(t.Context(), []string{"config", "delete", "chat", "REGION", "--env", "prod"}, nil, nil, config); err != nil || deletions.Load() != before+1 {
-					t.Fatalf("anonymous command after logout failed: %v", err)
+				if tc.bearer != "" && !tc.down && !slices.Equal(revoked, []string{fmt.Sprintf("refresh-%d", rotates)}) {
+					t.Fatalf("revoked tokens = %v", revoked)
+				}
+				deletions.Store(0)
+				if err := executeCommand(t.Context(), deleteCmd, nil, nil, config); (err != nil) != (tc.bearer != "") || (deletions.Load() == 1) != (tc.bearer == "") {
+					t.Fatalf("post-logout command: err=%v, deletions=%d", err, deletions.Load())
 				}
 				time.Sleep(defaultHTTPTimeout)
 			})
