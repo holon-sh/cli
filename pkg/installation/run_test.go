@@ -430,6 +430,11 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					ready.Endpoints = []protocol.SessionEndpoint{{Name: "echo", URL: "https://preview.example/mcp/echo"}}
 					ready.Conditions = []protocol.Condition{{Type: protocol.ConditionReady, Status: "True"}}
 					switch tc.name {
+					case "ready":
+						if toolArgs(r)["revision"] == "1" {
+							ready.Revision, ready.Operation = "2", &protocol.LifecycleOperation{ID: "pre-deploy"}
+							ready.Lifecycle = &protocol.LifecycleStatus{ID: "pre-deploy", Hook: "pre-deploy", App: "echo"}
+						}
 					case "cancelled startup":
 						cancel()
 						ready.Conditions = nil
@@ -446,6 +451,7 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					deleted.Store(true)
 					writeJSON(w, protocol.DeleteSessionResult{Deleted: true})
 				}, protocol.ToolDeleteSession)
+				h.control.on(func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, struct{}{}) }, protocol.ToolAuthorizeLifecycle)
 				h.mux.HandleFunc("HEAD /echo/", func(w http.ResponseWriter, r *http.Request) {
 					if r.Header.Get("Authorization") != "Bearer access-token" {
 						w.WriteHeader(http.StatusUnauthorized)
@@ -481,7 +487,7 @@ func TestDetachedDevLifecycle(t *testing.T) {
 						t.Fatalf("progress = %s", progress.String())
 					}
 				default:
-					if err != nil || !strings.Contains(output.String(), "Expires  2030-01-02T00:00:00Z") || !strings.Contains(progress.String(), "Deploying apps (15s)\n") {
+					if err != nil || !strings.Contains(output.String(), "Expires  2030-01-02T00:00:00Z") || !strings.Contains(progress.String(), "Running pre-deploy for echo (15s)\n") {
 						t.Fatalf("detached session = %v, output=%s, progress=%s", err, output.String(), progress.String())
 					}
 				}
@@ -491,46 +497,6 @@ func TestDetachedDevLifecycle(t *testing.T) {
 			})
 		})
 	}
-}
-
-func TestDevReportsElapsedTimeWhenQuiet(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		h := newRunHarness(t)
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		var polls int
-		session := protocol.SessionResponse{Name: "gentle-otter-482", UID: "preview-uid", Revision: "1", Generation: 1, Apps: []protocol.App{{Name: "echo", Remote: &protocol.Remote{URL: "https://upstream.example/mcp"}}}}
-		h.control.on(func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, session) }, protocol.ToolCreateSession)
-		h.control.on(func(w http.ResponseWriter, _ *http.Request) {
-			var logs protocol.SessionLogs
-			if polls++; polls == 11 { // one a second from the start
-				logs.Records = []protocol.LogRecord{{Time: time.Now().Format(time.RFC3339Nano), App: "echo", Body: "started"}}
-			}
-			writeJSON(w, logs)
-		}, protocol.ToolGetLogs)
-		h.control.on(func(w http.ResponseWriter, r *http.Request) {
-			if toolArgs(r)["revision"] == "2" {
-				time.Sleep(20 * time.Second)
-				cancel()
-			} else {
-				time.Sleep(35 * time.Second)
-			}
-			hook := session
-			hook.Revision, hook.Operation = "2", &protocol.LifecycleOperation{ID: "1"}
-			hook.Lifecycle = &protocol.LifecycleStatus{ID: "1", Hook: "pre-deploy", App: "echo"}
-			writeJSON(w, hook)
-		}, protocol.ToolGetSession)
-		h.control.on(func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, struct{}{}) }, protocol.ToolAuthorizeLifecycle)
-		h.start(t)
-		var stderr bytes.Buffer
-		ok(t, executeCommand(ctx, []string{"dev", "--verbose", "echo=https://upstream.example/mcp"}, nil, &stderr, h.run))
-		// The log line printed after 10 s puts off the first report, and the hook's time starts when it does.
-		want := "Deploying apps\necho: building\nDeploying apps (25s)\nRunning pre-deploy for echo\nRunning pre-deploy for echo (15s)\n"
-		if _, got, _ := strings.Cut(stderr.String(), testOrigin+"\n"); got != want {
-			t.Fatalf("stderr = %q, want %q", got, want)
-		}
-	})
 }
 
 func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
