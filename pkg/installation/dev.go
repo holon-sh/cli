@@ -2,11 +2,15 @@ package installation
 
 import (
 	"archive/tar"
+	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"io/fs"
 	"maps"
@@ -833,12 +837,68 @@ type sourceFile struct {
 	generated bool
 }
 
+const maxMemArchiveBytes = 1 << 20
+
+var (
+	zstdEncoderPool = sync.Pool{New: func() any {
+		enc, _ := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedFastest))
+		return enc
+	}}
+	copyBufPool = sync.Pool{New: func() any { return new([32 << 10]byte) }}
+)
+
 type packedArchive struct {
 	ocispec.Descriptor
+	data []byte
 	file string
 }
 
-func (a packedArchive) remove() { _ = os.Remove(a.file) }
+func (a packedArchive) open() (io.ReadCloser, error) {
+	if a.file != "" {
+		return os.Open(a.file)
+	}
+	return io.NopCloser(bytes.NewReader(a.data)), nil
+}
+
+func (a packedArchive) remove() {
+	if a.file != "" {
+		_ = os.Remove(a.file)
+	}
+}
+
+type spillWriter struct {
+	buf  bytes.Buffer
+	file *os.File
+	hash hash.Hash
+	size int64
+}
+
+func (w *spillWriter) Write(p []byte) (int, error) {
+	if w.file == nil && w.buf.Len()+len(p) > maxMemArchiveBytes {
+		f, err := os.CreateTemp("", "holon-source-")
+		if err != nil {
+			return 0, err
+		}
+		if _, err := w.buf.WriteTo(f); err != nil {
+			_ = f.Close()
+			_ = os.Remove(f.Name())
+			return 0, err
+		}
+		w.file = f
+	}
+	var n int
+	var err error
+	if w.file != nil {
+		n, err = w.file.Write(p)
+	} else {
+		n, err = w.buf.Write(p)
+	}
+	if n > 0 {
+		_, _ = w.hash.Write(p[:n])
+		w.size += int64(n)
+	}
+	return n, err
+}
 
 func listSource(userRoot, genRoot string) (map[string]sourceFile, error) {
 	files := map[string]sourceFile{}
@@ -898,6 +958,10 @@ func digestSource(ctx context.Context, files map[string]sourceFile, page []strin
 	if err = cmp.Or(pErr, tErr); err != nil {
 		return "", "", err
 	}
+	buf := copyBufPool.Get().(*[32 << 10]byte)
+	defer copyBufPool.Put(buf)
+	fileHash := sha256.New()
+	var sum [sha256.Size]byte
 	digests := map[bool]digest.Digester{false: digest.SHA256.Digester(), true: digest.SHA256.Digester()}
 	for _, name := range slices.Sorted(maps.Keys(files)) {
 		if err := ctx.Err(); err != nil {
@@ -909,11 +973,12 @@ func digestSource(ctx context.Context, files map[string]sourceFile, page []strin
 			if err != nil {
 				return "", "", err
 			}
-			sum, hashErr := digest.SHA256.FromReader(f)
-			if err := errors.Join(hashErr, f.Close()); err != nil {
+			fileHash.Reset()
+			_, copyErr := io.CopyBuffer(fileHash, f, buf[:])
+			if err := errors.Join(copyErr, f.Close()); err != nil {
 				return "", "", err
 			}
-			file.held = sum.String()
+			file.held = "sha256:" + hex.EncodeToString(fileHash.Sum(sum[:0]))
 			files[name] = file
 		}
 		if file.generated {
@@ -934,23 +999,22 @@ func digestSource(ctx context.Context, files map[string]sourceFile, page []strin
 }
 
 func packSourceArchive(ctx context.Context, files map[string]sourceFile, includePlan bool) (archive packedArchive, err error) {
-	file, err := os.CreateTemp("", "holon-source-")
-	if err != nil {
-		return archive, err
-	}
-	archive.file = file.Name()
+	sw := &spillWriter{hash: sha256.New()}
 	defer func() {
-		if err = errors.Join(err, file.Close()); err != nil {
-			archive.remove()
+		if sw.file != nil {
+			err = errors.Join(err, sw.file.Close())
+			if err != nil {
+				_ = os.Remove(sw.file.Name())
+			}
 		}
 	}()
 
-	digester := digest.SHA256.Digester()
-	enc, err := zstd.NewWriter(io.MultiWriter(file, digester.Hash()), zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedFastest))
-	if err != nil {
-		return archive, err
-	}
+	enc := zstdEncoderPool.Get().(*zstd.Encoder)
+	enc.Reset(sw)
 	tw := tar.NewWriter(enc)
+	buf := copyBufPool.Get().(*[32 << 10]byte)
+	defer copyBufPool.Put(buf)
+
 	paths := make([]string, 0, len(files)+1)
 	var generated []string
 	for p, f := range files {
@@ -963,6 +1027,8 @@ func packSourceArchive(ctx context.Context, files map[string]sourceFile, include
 	if includePlan {
 		slices.Sort(generated)
 		if planBytes, err = json.Marshal(runtimecontract.SourcePlan{Generated: generated}); err != nil {
+			enc.Reset(nil)
+			zstdEncoderPool.Put(enc)
 			return archive, err
 		}
 		paths = append(paths, runtimecontract.SourcePlanPath)
@@ -1002,7 +1068,7 @@ func packSourceArchive(ctx context.Context, files map[string]sourceFile, include
 					if src, openErr := os.Open(f.path); openErr != nil {
 						err = openErr
 					} else {
-						n, copyErr := io.Copy(tw, io.LimitReader(src, f.size))
+						n, copyErr := io.CopyBuffer(tw, io.LimitReader(src, f.size), buf[:])
 						err = errors.Join(copyErr, src.Close())
 						if err == nil && n != f.size {
 							err = fmt.Errorf("source file %s changed size while archiving", p)
@@ -1015,12 +1081,19 @@ func packSourceArchive(ctx context.Context, files map[string]sourceFile, include
 			break
 		}
 	}
-	if err = errors.Join(err, tw.Close(), enc.Close()); err != nil {
+	err = errors.Join(err, tw.Close(), enc.Close())
+	enc.Reset(nil)
+	if err != nil {
 		return archive, err
 	}
-	archive.MediaType, archive.Digest = runtimecontract.SourceMediaType, digester.Digest()
-	archive.Size, err = file.Seek(0, io.SeekCurrent)
-	return archive, err
+	zstdEncoderPool.Put(enc)
+	archive.MediaType, archive.Digest, archive.Size = runtimecontract.SourceMediaType, digest.NewDigest(digest.SHA256, sw.hash), sw.size
+	if sw.file != nil {
+		archive.file = sw.file.Name()
+	} else {
+		archive.data = sw.buf.Bytes()
+	}
+	return archive, nil
 }
 
 type syncOptions struct {
@@ -1044,11 +1117,11 @@ func (m *Client) postSync(ctx context.Context, session, app string, archive pack
 	if err != nil {
 		return runtimecontract.SyncReply{}, err
 	}
-	file, err := os.Open(archive.file)
+	body, err := archive.open()
 	if err != nil {
 		return runtimecontract.SyncReply{}, err
 	}
-	defer func() { _ = file.Close() }()
+	defer func() { _ = body.Close() }()
 	q := url.Values{}
 	if opts.page {
 		q.Set("page", "1")
@@ -1067,5 +1140,5 @@ func (m *Client) postSync(ctx context.Context, session, app string, archive pack
 		endpoint += "?" + encoded
 	}
 	var reply runtimecontract.SyncReply
-	return reply, m.send(ctx, protocol.DevHost, http.MethodPost, endpoint, token, runtimecontract.SourceMediaType, file, archive.Size, 5*time.Minute, maxHTTPBody, &reply)
+	return reply, m.send(ctx, protocol.DevHost, http.MethodPost, endpoint, token, runtimecontract.SourceMediaType, body, archive.Size, 5*time.Minute, maxHTTPBody, &reply)
 }

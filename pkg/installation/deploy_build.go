@@ -153,12 +153,12 @@ func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, 
 		if exists, err := repository.Blobs().Exists(pushCtx, archive.Descriptor); err == nil && exists {
 			return nil
 		}
-		file, err := os.Open(archive.file)
+		body, err := archive.open()
 		if err != nil {
 			return err
 		}
-		defer func() { _ = file.Close() }()
-		return repository.Blobs().Push(pushCtx, archive.Descriptor, file)
+		defer func() { _ = body.Close() }()
+		return repository.Blobs().Push(pushCtx, archive.Descriptor, body)
 	})
 	cancel()
 	uploadDone()
