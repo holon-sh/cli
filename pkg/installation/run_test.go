@@ -366,9 +366,10 @@ func TestWaitSessionReadyScoping(t *testing.T) {
 func TestReplaceExecutionWaitsOnActiveLifecycle(t *testing.T) {
 	t.Parallel()
 	hostedV1, hostedV2 := remoteApp("hosted", "https://v1.example/mcp", false), remoteApp("hosted", "https://v2.example/mcp", false)
+	hostedV3 := remoteApp("hosted", "https://v3.example/mcp", false)
 	otherV1, otherV2 := remoteApp("other", "https://other-v1.example/mcp", false), remoteApp("other", "https://other-v2.example/mcp", false)
 	sess := func(rev string, apps []protocol.App, phase string) protocol.SessionResponse {
-		s := prodSession(rev, apps, phase == "" || phase == protocol.PhaseSucceeded)
+		s := prodSession(rev, apps, true)
 		if phase != "" {
 			s.Operation = &protocol.LifecycleOperation{ID: "other-op"}
 			s.Lifecycle = &protocol.LifecycleStatus{ID: "other-op", Phase: phase}
@@ -384,6 +385,7 @@ func TestReplaceExecutionWaitsOnActiveLifecycle(t *testing.T) {
 	}{
 		{"unrelated active lifecycle succeeds then retry commits", sess("2", []protocol.App{hostedV1, otherV2}, "Running"), sess("3", []protocol.App{hostedV1, otherV2}, protocol.PhaseSucceeded), "", 2},
 		{"conflicting app changed during active lifecycle aborts", sess("2", []protocol.App{hostedV2, otherV1}, "Running"), sess("3", []protocol.App{hostedV2, otherV1}, ""), "another deploy changed hosted", 1},
+		{"desired state already live after wait succeeds", sess("2", []protocol.App{hostedV3, otherV1}, "Running"), sess("3", []protocol.App{hostedV3, otherV1}, protocol.PhaseSucceeded), "", 1},
 		{"failed lifecycle does not wait", sess("2", []protocol.App{hostedV1, otherV1}, protocol.PhaseFailed), protocol.SessionResponse{}, "Conflict", 1},
 		{"non-lifecycle conflict fails immediately", sess("1", []protocol.App{hostedV1, otherV1}, ""), protocol.SessionResponse{}, "Conflict", 1},
 	} {
@@ -391,25 +393,25 @@ func TestReplaceExecutionWaitsOnActiveLifecycle(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				h := newRunHarness(t)
-				var updates, reads int
+				var updates int
 				h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
 					switch toolName(r) {
 					case protocol.ToolGetSession:
-						if reads++; reads == 1 {
+						switch {
+						case updates == 0:
 							writeJSON(w, sess("1", []protocol.App{hostedV1, otherV1}, ""))
-						} else if toolArgs(r)["revision"] == nil {
+						case toolArgs(r)["revision"] == nil:
 							writeJSON(w, tc.duringConflict)
-						} else {
+						default:
 							writeJSON(w, tc.afterWait)
 						}
 					case protocol.ToolUpdateSession:
-						updates++
-						var input protocol.UpdateSessionRequest
-						ok(t, json.NewDecoder(r.Body).Decode(&input))
-						if updates == 1 {
+						if updates++; updates == 1 {
 							w.WriteHeader(http.StatusConflict)
 							return
 						}
+						var input protocol.UpdateSessionRequest
+						ok(t, json.NewDecoder(r.Body).Decode(&input))
 						if input.ExpectedRevision != "3" {
 							t.Errorf("retry expectedRevision = %q, want 3", input.ExpectedRevision)
 						}
