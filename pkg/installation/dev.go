@@ -1,10 +1,8 @@
 package installation
 
 import (
-	"archive/tar"
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,20 +10,14 @@ import (
 	"maps"
 	"net/http"
 	"os"
-	"path"
 	"path/filepath"
 	"reflect"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/fsnotify/fsnotify"
-	"github.com/klauspost/compress/zstd"
-	"github.com/moby/patternmatcher"
-	"github.com/opencontainers/go-digest"
-	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
 	"github.com/holon-sh/cli/internal/manifest"
 	"github.com/holon-sh/cli/pkg/typegen"
@@ -37,7 +29,6 @@ import (
 const (
 	devDebounce = 50 * time.Millisecond
 	watching    = "Watching for changes."
-	basesSuffix = ".bases" // of the file beside a session's record
 )
 
 type devChange struct {
@@ -267,7 +258,7 @@ type devLoop struct {
 	session            protocol.SessionResponse
 	attached           bool // the run goes on once the apps are ready, and sends their saves
 	unapplied, rollout bool
-	bases              map[string]baseOverlay
+	knownBlobs         map[string]map[string]bool
 	sent               map[string]heldSource
 	dirty, failed      map[string]bool
 	contracts          map[string]heldContract
@@ -282,18 +273,11 @@ type heldContract struct {
 
 // heldSource is what an app's pod was last sent. It is empty for an app that an earlier run sent.
 type heldSource struct {
-	page  bool   // whether the pod was asked for the page
-	mount string // where the pod was asked to serve it
-	// files digests the source without what only the page is made from, which pageFiles digests.
-	files, pageFiles string
-	started          string
-}
-
-// baseOverlay is the last whole overlay that was sent for an app, which later saves can lie over, also those of later runs.
-type baseOverlay struct {
-	ocispec.Descriptor
-	Files  map[string]string // the sourceEntry at each path
-	Served *typegen.Served   `json:",omitempty"` // what the app last answered
+	page            bool   // whether the pod was asked for the page
+	mount           string // where the pod was asked to serve it
+	effectiveDigest string // digests the runtime-effective tree (excluding type-only files)
+	filteredTree    runtimecontract.TreeManifest
+	started         string
 }
 
 type sessionRead struct {
@@ -469,12 +453,6 @@ func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 func (d *devLoop) recordSession() {
 	record := d.manager.sessionRecordPath(d.manifest, d.apps)
 	_ = writePrivateFile(record, true, []byte(d.session.Name))
-	for name, base := range d.bases {
-		base.Served = cmp.Or(d.contracts[name].served, base.Served)
-		d.bases[name] = base
-	}
-	bases, _ := json.Marshal(d.bases)
-	_ = writePrivateFile(record+basesSuffix, true, bases)
 }
 
 func (d *devLoop) checkOrigin(manifest manifestSpec) error {
@@ -543,6 +521,7 @@ func (d *devLoop) apply(ctx context.Context) (bool, bool, error) {
 	d.manifest = resolved
 	d.apps = apps
 	maps.DeleteFunc(d.sent, func(name string, _ heldSource) bool { return d.local(name) == nil })
+	maps.DeleteFunc(d.knownBlobs, func(name string, _ map[string]bool) bool { return d.local(name) == nil })
 	d.recordSession()
 	return true, true, nil
 }
@@ -674,13 +653,8 @@ func (d *devLoop) build(ctx context.Context, app manifestApp) (restarted bool, e
 	if !slices.ContainsFunc(d.session.Apps, func(c protocol.App) bool { return c.Name == app.Name }) {
 		return false, errors.New("application removed from the session")
 	}
-	own := cmp.Or(d.contracts[app.Name].served, d.bases[app.Name].Served)
+	own := d.contracts[app.Name].served
 	restarted, err = d.reloadApp(ctx, app, own)
-	if err != nil && own != d.contracts[app.Name].served {
-		// The app does not start with what it answered in an earlier session, so it goes without.
-		again, alone := d.reloadApp(ctx, app, nil)
-		restarted, err = restarted || again, alone
-	}
 	if restarted {
 		d.readOutside(ctx, app)
 	}
@@ -758,17 +732,23 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	if err != nil {
 		return false, err
 	}
-	root, err := os.MkdirTemp("", "holon-source-")
+	userDir, err := os.MkdirTemp("", "holon-source-")
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = os.RemoveAll(root) }()
-	fp, err := snapshotSource(app, root)
+	defer func() { _ = os.RemoveAll(userDir) }()
+	fp, err := snapshotSource(app, userDir)
 	if err != nil {
 		return false, err
 	}
+	var genDir string
 	if prepared != nil {
-		if err := prepared.WriteClients(app.Name, root); err != nil {
+		genDir, err = os.MkdirTemp("", "holon-generated-")
+		if err != nil {
+			return false, err
+		}
+		defer func() { _ = os.RemoveAll(genDir) }()
+		if err := prepared.WriteClients(app.Name, genDir); err != nil {
 			return false, err
 		}
 		if own == d.contracts[app.Name].served {
@@ -778,316 +758,69 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 		}
 		fp += fmt.Sprint(prepared.Metadata()[app.Name].Requires)
 	}
-	if err := checkSourceEntry(app, root); err != nil {
+	if err := checkSourceEntry(app, userDir); err != nil {
 		return false, err
 	}
-	steps, err := recipe.Read(os.DirFS(root), recipe.Development)
+	tree, err := buildSourceTree(ctx, userDir, genDir)
+	if err != nil {
+		return false, err
+	}
+	plan, err := recipe.PlanTree(tree.manifest, tree.openBlob, recipe.Development)
 	if err != nil {
 		return false, fmt.Errorf("%s: %w", app.Name, err)
 	}
 	// The pod restarts the app for a page it is asked to build, so an app without a page does not ask. A mount asks it to
 	// serve the page instead, for as long as the page is being developed.
-	reload := runtimecontract.ReloadRequest{Page: own != nil && len(steps.Build) != 0}
-	if d.attached && reload.Page && len(steps.Serve) != 0 {
-		reload.Mount = browserURL("", app.resolved.App)
+	wantPage := own != nil && len(plan.Build) != 0
+	mount := ""
+	if d.attached && wantPage && len(plan.Serve) != 0 {
+		mount = browserURL("", app.resolved.App)
 	}
-	files, err := listSource(root)
+	filteredTree, err := filterTypeOnlyTree(tree.manifest)
 	if err != nil {
 		return false, err
 	}
-	if err := digestFiles(ctx, files); err != nil {
+	effectiveDigest, err := filteredTree.Digest()
+	if err != nil {
 		return false, err
 	}
 	last := d.sent[app.Name]
-	next := heldSource{page: reload.Page, mount: reload.Mount, started: last.started}
-	if next.files, next.pageFiles, err = digestSource(files, steps.Page); err != nil {
-		return false, err
-	}
-	if next == last {
+	if last.effectiveDigest != "" && last.page == wantPage && last.mount == mount && last.effectiveDigest == effectiveDigest {
 		return false, nil
 	}
 	// Neither the app's contract nor its hook depends on what only the page is made from.
-	last.pageFiles = next.pageFiles
-	page := next == last
+	pageOnly := last.effectiveDigest != "" && last.page == wantPage && last.mount == mount &&
+		recipe.IsPageOnlyChange(plan, last.filteredTree, filteredTree)
 	status := "building"
-	if page {
+	if pageOnly {
 		status = "updating page"
 	}
-	reload.Hook, next.started = steps.Hook != nil && !page && last.started != fp, fp
+	header := runtimecontract.SyncHeader{
+		Tree:           tree.manifest,
+		TreeDigest:     tree.digest,
+		Page:           wantPage,
+		Mount:          mount,
+		Hook:           len(plan.PreDeployHook) != 0 && !pageOnly && last.started != fp,
+		WaitCheckpoint: !d.attached,
+	}
+	next := heldSource{
+		page:            wantPage,
+		mount:           mount,
+		effectiveDigest: effectiveDigest,
+		filteredTree:    filteredTree,
+		started:         fp,
+	}
 	d.output.building(app.Name, status)
 	delete(d.sent, app.Name)
-	result, err := d.send(ctx, app.Name, files, &reload)
+	reply, err := d.syncApp(ctx, app.Name, header, tree)
 	if err != nil {
-		if targets, _ := typegen.DeclaredTargets(root); own == d.contracts[app.Name].served && reload.Page && reload.Mount == "" && last.started != fp && slices.Contains(targets, typegen.TargetUI) {
+		if targets, _ := typegen.DeclaredTargets(userDir); own == d.contracts[app.Name].served && header.Page && header.Mount == "" && last.started != fp && slices.Contains(targets, typegen.TargetUI) {
 			_, alone := d.reloadApp(ctx, app, nil)
 			err = cmp.Or(alone, err)
 		}
-		return !page, err
+		return !pageOnly, err
 	}
 	d.sent[app.Name] = next
-	_, _ = io.WriteString(d.output.logs(), result.Output)
-	return !page, nil
-}
-
-// send pushes files and has the app's pod do what reload asks with them.
-func (d *devLoop) send(ctx context.Context, app string, files map[string]sourceFile, reload *runtimecontract.ReloadRequest) (result protocol.ReloadAppResult, err error) {
-	for {
-		_, based := d.bases[app]
-		if err = d.pushSource(ctx, app, files, reload); err != nil {
-			return result, err
-		}
-		err = d.manager.postSource(ctx, d.session.Name, app, "source", reload, &result)
-		// The pod may have recorded a save that it could not confirm. It then runs that save, and answers at once.
-		if failure, ok := errors.AsType[*httpError](err); ok && failure.StatusCode == http.StatusServiceUnavailable {
-			err = d.manager.postSource(ctx, d.session.Name, app, "source", reload, &result)
-		}
-		if !based || HTTPStatus(err) != http.StatusNotFound {
-			return result, err
-		}
-		// The registry may no longer hold the base. Without one, the next push is the full overlay.
-		delete(d.bases, app)
-	}
-}
-
-// pushSource pushes files to the app's repository and names them in reload. It sends what differs from the base that is
-// there, for as long as that is little, and otherwise all of them, as a new base.
-func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]sourceFile, reload *runtimecontract.ReloadRequest) error {
-	defer d.output.measure(app, "source upload")()
-	if base, pushed := d.bases[app]; pushed && d.attached {
-		if changes, ok := base.changes(files); ok {
-			if len(changes) == 0 {
-				reload.Source = base.Digest.String()
-				return nil
-			}
-			overlay, err := packOverlay(ctx, changes)
-			if err != nil {
-				return err
-			}
-			defer overlay.remove()
-			if overlay.Size <= max(base.Size/4, d.session.MaxReloadOverlay) {
-				reload.Source, reload.Base = overlay.Digest.String(), base.Digest.String()
-				return d.push(ctx, app, overlay, reload)
-			}
-		}
-	}
-	overlay, err := packOverlay(ctx, files)
-	if err != nil {
-		return err
-	}
-	defer overlay.remove()
-	if err := d.push(ctx, app, overlay, reload); err != nil {
-		return err
-	}
-	reload.Source, reload.Base = overlay.Digest.String(), ""
-	base := baseOverlay{Descriptor: overlay.Descriptor, Files: map[string]string{}}
-	for name, file := range files {
-		base.Files[name] = fmt.Sprint(file.sourceEntry)
-	}
-	d.bases[app] = base
-	return nil
-}
-
-// push puts overlay in reload if the installation takes one of its size there, and otherwise pushes it to the app's
-// repository.
-func (d *devLoop) push(ctx context.Context, app string, overlay packedOverlay, reload *runtimecontract.ReloadRequest) (err error) {
-	if overlay.Size <= d.session.MaxReloadOverlay {
-		reload.Overlay, err = os.ReadFile(overlay.file)
-		return err
-	}
-	reload.Overlay = nil
-	upload := &imageUpload{buildOptions: d.buildOptions, apps: []string{app}}
-	return upload.pushOverlay(ctx, app, overlay)
-}
-
-// changes returns what an overlay over b has to hold to make files of it: each one that b lacks or holds otherwise, and a
-// whiteout for each path of b that is gone. There is no such overlay if one of them is named as a whiteout is.
-func (b baseOverlay) changes(files map[string]sourceFile) (map[string]sourceFile, bool) {
-	changes := map[string]sourceFile{}
-	reserved := func(name string) bool { return strings.Contains("/"+name, "/"+runtimecontract.WhiteoutPrefix) }
-	for name, file := range files {
-		if fmt.Sprint(file.sourceEntry) == b.Files[name] {
-			continue
-		}
-		if reserved(name) {
-			return nil, false
-		}
-		changes[name] = file
-	}
-	for name := range b.Files {
-		// What was below a path goes with it, whether that path is gone or no longer a directory.
-		dir, file := path.Split(name)
-		if _, stays := files[name]; stays || dir != "" && !files[path.Dir(name)].mode.IsDir() {
-			continue
-		}
-		if reserved(name) {
-			return nil, false
-		}
-		changes[dir+runtimecontract.WhiteoutPrefix+file] = sourceFile{}
-	}
-	return changes, true
-}
-
-// sourceEntry is what an overlay holds at a path: a directory, a link and where it points, or a file and its bytes' digest.
-type sourceEntry struct {
-	mode fs.FileMode
-	held string // empty for a file until digestFiles
-}
-
-// sourceFile is a file, link or directory of a source. The zero value stands for an empty file, as a whiteout is.
-type sourceFile struct {
-	sourceEntry
-	path string
-	info fs.FileInfo
-}
-
-// listSource returns what roots hold, where a path in several roots is the first one's. An overlay gives everyone the
-// permissions of a file's owner, but for writing.
-func listSource(roots ...string) (map[string]sourceFile, error) {
-	files := map[string]sourceFile{}
-	for _, root := range roots {
-		if err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			rel, _ := filepath.Rel(root, p)
-			if rel = filepath.ToSlash(rel); rel == "." || files[rel].info != nil {
-				return nil
-			}
-			info, err := d.Info()
-			if err != nil {
-				return err
-			}
-			owner := info.Mode().Perm() & 0o700
-			mode := info.Mode().Type() | owner | owner>>3&0o050 | owner>>6&0o005
-			file := sourceFile{sourceEntry{mode: mode}, p, info}
-			if mode.Type() == fs.ModeSymlink {
-				file.held, err = os.Readlink(p)
-			}
-			files[rel] = file
-			return err
-		}); err != nil {
-			return nil, err
-		}
-	}
-	return files, nil
-}
-
-func digestFiles(ctx context.Context, files map[string]sourceFile) error {
-	for name, file := range files {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if !file.mode.IsRegular() {
-			continue
-		}
-		f, err := os.Open(file.path)
-		if err != nil {
-			return err
-		}
-		sum, err := digest.SHA256.FromReader(f)
-		if err := errors.Join(err, f.Close()); err != nil {
-			return err
-		}
-		file.held = sum.String()
-		files[name] = file
-	}
-	return nil
-}
-
-// digestSource digests files split between what only the page is made from and the rest, leaving type-only files out of both.
-func digestSource(files map[string]sourceFile, page []string) (app, pageFiles string, err error) {
-	pageMatcher, pErr := patternmatcher.New(page)
-	typeMatcher, tErr := patternmatcher.New(typegen.TypeOnly)
-	if err = cmp.Or(pErr, tErr); err != nil {
-		return "", "", err
-	}
-	digests := map[bool]digest.Digester{false: digest.SHA256.Digester(), true: digest.SHA256.Digester()}
-	for _, name := range slices.Sorted(maps.Keys(files)) {
-		skip, sErr := typeMatcher.MatchesOrParentMatches(name)
-		inPage, mErr := pageMatcher.MatchesOrParentMatches(name)
-		if err = cmp.Or(sErr, mErr); err != nil {
-			return "", "", err
-		}
-		if !skip {
-			_, _ = fmt.Fprintf(digests[inPage].Hash(), "%q %v %q\n", name, files[name].mode, files[name].held)
-		}
-	}
-	return digests[false].Digest().String(), digests[true].Digest().String(), nil
-}
-
-func writeStableTar(ctx context.Context, w io.Writer, files map[string]sourceFile) error {
-	tw := tar.NewWriter(w)
-	for _, rel := range slices.Sorted(maps.Keys(files)) {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		e := files[rel]
-		if e.info == nil {
-			if err := tw.WriteHeader(&tar.Header{Name: rel, Typeflag: tar.TypeReg, ModTime: time.Unix(0, 0)}); err != nil {
-				return err
-			}
-			continue
-		}
-		hdr, err := tar.FileInfoHeader(e.info, e.held)
-		if err != nil {
-			return err
-		}
-		hdr.Name, hdr.Mode, hdr.ModTime = rel, int64(e.mode.Perm()), time.Unix(0, 0)
-		hdr.AccessTime, hdr.ChangeTime, hdr.Uid, hdr.Gid, hdr.Uname, hdr.Gname, hdr.PAXRecords = time.Time{}, time.Time{}, 0, 0, "", "", nil
-		if err := tw.WriteHeader(hdr); err != nil {
-			return err
-		}
-		if e.info.Mode().IsRegular() {
-			f, err := os.Open(e.path)
-			if err != nil {
-				return err
-			}
-			_, copyErr := io.Copy(tw, f)
-			if err := errors.Join(copyErr, f.Close()); err != nil {
-				return err
-			}
-		}
-	}
-	return tw.Close()
-}
-
-// packedOverlay is an overlay in a file of its own.
-type packedOverlay struct {
-	ocispec.Descriptor
-	file string
-}
-
-func (o packedOverlay) remove() { _ = os.Remove(o.file) }
-
-func packOverlay(ctx context.Context, files map[string]sourceFile) (overlay packedOverlay, err error) {
-	file, err := os.CreateTemp("", "holon-overlay-")
-	if err != nil {
-		return overlay, err
-	}
-	overlay.file = file.Name()
-	defer func() {
-		if err = errors.Join(err, file.Close()); err != nil {
-			overlay.remove()
-		}
-	}()
-	digester := digest.SHA256.Digester()
-	compressed, err := zstd.NewWriter(io.MultiWriter(file, digester.Hash()), zstd.WithEncoderConcurrency(1))
-	if err == nil {
-		err = errors.Join(writeStableTar(ctx, compressed, files), compressed.Close())
-	}
-	if err != nil {
-		return overlay, err
-	}
-	overlay.MediaType, overlay.Digest = runtimecontract.OverlayMediaType, digester.Digest()
-	overlay.Size, err = file.Seek(0, io.SeekCurrent)
-	return overlay, err
-}
-
-// postSource asks the app's pod to do what body says with an overlay in the app's repository.
-func (m *Client) postSource(ctx context.Context, session, app, route string, body, result any) error {
-	token, err := m.bearerToken(ctx, "")
-	if err != nil {
-		return err
-	}
-	return m.sendJSON(ctx, protocol.DevHost, path.Join(protocol.APIPathSessions, session, "apps", app, route), token, body, result)
+	_, _ = io.WriteString(d.output.logs(), reply.Output)
+	return !pageOnly, nil
 }

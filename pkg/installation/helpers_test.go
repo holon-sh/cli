@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -37,15 +36,15 @@ import (
 	"github.com/holon-sh/cli/pkg/appartifact"
 	sharedcli "github.com/holon-sh/cli/pkg/cli"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
+	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/protocol"
-	"github.com/holon-sh/protocol/recipe"
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
 const (
 	manifestFileName = "holon.yaml"
 	sourcePackage    = `{"private":true,"engines":{"node":">=22.20.0 <23"}}`
-	buildSessionName = "build-session"
+	inspectSessionName = "inspect-session"
 	testHost         = "apps.example"
 	testOrigin       = "https://" + testHost
 	testRegistry     = "registry.example"
@@ -502,9 +501,9 @@ func (r *imageRegistry) addManifest(repo, artifactType string, cfg ocispec.Descr
 	})
 }
 
-func (r *imageRegistry) addImage(repo string, config ocispec.ImageConfig, createdBy string) ocispec.Descriptor {
+func (r *imageRegistry) addImageForArch(repo, arch string, config ocispec.ImageConfig, createdBy string) ocispec.Descriptor {
 	layer := r.add(repo, "blobs", ocispec.MediaTypeImageLayer, []byte("system"))
-	platform := ocispec.Platform{OS: "linux", Architecture: "amd64"}
+	platform := ocispec.Platform{OS: "linux", Architecture: arch}
 	cfg := r.add(repo, "blobs", ocispec.MediaTypeImageConfig, ocispec.Image{
 		Platform: platform, Config: config, RootFS: ocispec.RootFS{Type: "layers", DiffIDs: []digest.Digest{layer.Digest}},
 		History: []ocispec.History{{CreatedBy: createdBy}},
@@ -512,6 +511,19 @@ func (r *imageRegistry) addImage(repo string, config ocispec.ImageConfig, create
 	img := r.addManifest(repo, "", cfg, []ocispec.Descriptor{layer}, nil)
 	img.Platform = &platform
 	return img
+}
+
+func (r *imageRegistry) addImage(repo string, config ocispec.ImageConfig, createdBy string) ocispec.Descriptor {
+	return r.addImageForArch(repo, "amd64", config, createdBy)
+}
+
+func (r *imageRegistry) addMultiArchImage(repo string, config ocispec.ImageConfig, createdBy string, archs []string) (ocispec.Descriptor, []ocispec.Descriptor) {
+	manifests := make([]ocispec.Descriptor, 0, len(archs))
+	for _, arch := range archs {
+		manifests = append(manifests, r.addImageForArch(repo, arch, config, createdBy))
+	}
+	idx := r.add(repo, "manifests", ocispec.MediaTypeImageIndex, ociimage.IndexBytes("", manifests, nil))
+	return idx, manifests
 }
 
 func (r *imageRegistry) fetch(repo string) content.Fetcher {
@@ -567,13 +579,16 @@ func (r *imageRegistry) release(t *testing.T, app string) ocispec.Descriptor {
 }
 
 type buildCall struct {
-	app   string
-	build runtimecontract.Build
-	files map[string][]byte
-	image ocispec.Descriptor
+	spec      runtimecontract.BuildSpec
+	files     map[string][]byte
+	userFiles map[string][]byte
+	generated map[string]bool
+	plan      runtimecontract.CheckpointPlan
+	image     ocispec.Descriptor
+	manifests []ocispec.Descriptor
 }
 
-// readSourceRequest reads what r asks an app's pod to do.
+// readSourceRequest reads what r asks an app's pod or build API to do.
 func readSourceRequest[T any](t *testing.T, r *http.Request) (request T) {
 	t.Helper()
 	if kind := r.Header.Get(protocol.HeaderContentType); kind != protocol.MIMEApplicationJSON {
@@ -587,30 +602,30 @@ func readSourceRequest[T any](t *testing.T, r *http.Request) (request T) {
 }
 
 type buildFixture struct {
-	failure               string
-	contractRan, checkRan *runtimecontract.Ran
-	contractByApp         map[string]*runtimecontract.Ran
-	duringFreeze          func()
-	mu                    sync.Mutex
-	sessions, deleted     int
-	running               []protocol.App
-	started               map[string]bool
-	calls                 []buildCall
+	failure                     string
+	contractResult, checkResult *runtimecontract.BuildResult
+	contractByApp               map[string]*runtimecontract.BuildResult
+	duringAssemble              func()
+	cached                      bool
+	mu                          sync.Mutex
+	sessions, deleted           int
+	running                     []protocol.App
+	calls                       []buildCall
 }
 
 func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 	t.Helper()
 	f := &buildFixture{}
 	session := protocol.SessionResponse{
-		Name: buildSessionName, UID: "build-uid", Revision: "1", Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: "True"}},
+		Name: inspectSessionName, UID: "inspect-uid", Revision: "1", Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: "True"}},
 	}
 	t.Cleanup(func() {
 		contracts := map[string]buildCall{}
 		for _, call := range f.calls {
-			if contract, read := contracts[call.app]; read && call.build.Freeze != nil {
-				sameProject(t, call.app, contract.files, call.files)
+			if contract, read := contracts[call.spec.App]; read && call.spec.Assemble {
+				sameProject(t, call.spec.App, contract.userFiles, call.userFiles)
 			}
-			contracts[call.app] = call
+			contracts[call.spec.App] = call
 		}
 	})
 	h.control.on(func(w http.ResponseWriter, r *http.Request) {
@@ -620,8 +635,8 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 			t.Error(err)
 		}
 		for _, app := range req.Apps {
-			if app.Source && (app.Access == nil || app.Access.Server == nil || app.Access.Server.Callers == nil || len(app.Access.Server.Callers) != 0) {
-				t.Errorf("build session lets callers reach %+v", app)
+			if app.Source {
+				t.Errorf("source app %s must never be started in a build session: %+v", app.Name, app)
 			}
 		}
 		f.mu.Lock()
@@ -630,17 +645,17 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 		f.mu.Unlock()
 		writeJSON(w, session)
 	}, protocol.ToolCreateSession)
-	h.control.onMatch(map[string]string{"session": buildSessionName}, func(w http.ResponseWriter, r *http.Request) {
+	h.control.onMatch(map[string]string{"session": inspectSessionName}, func(w http.ResponseWriter, r *http.Request) {
 		name := toolArgs(r)["app"]
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		if !slices.ContainsFunc(f.running, func(a protocol.App) bool { return a.Name == name && (!a.Source || f.started[a.Name]) }) {
+		if !slices.ContainsFunc(f.running, func(a protocol.App) bool { return a.Name == name }) {
 			http.NotFound(w, r)
 			return
 		}
 		writeJSON(w, json.RawMessage(servedContract))
 	}, protocol.ToolGetAppContract)
-	h.control.onMatch(map[string]string{"session": buildSessionName}, func(w http.ResponseWriter, r *http.Request) {
+	h.control.onMatch(map[string]string{"session": inspectSessionName}, func(w http.ResponseWriter, r *http.Request) {
 		if toolName(r) == protocol.ToolGetSession {
 			writeJSON(w, session)
 			return
@@ -650,41 +665,43 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 		f.mu.Unlock()
 		writeJSON(w, protocol.DeleteSessionResult{Deleted: true})
 	}, protocol.ToolGetSession, protocol.ToolDeleteSession)
-	h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, r *http.Request) {
-		reload := readSourceRequest[runtimecontract.Reload](t, r)
-		if r.PathValue("id") != buildSessionName || reload.Hook {
-			t.Errorf("source request for %s: %+v", r.PathValue("id"), reload)
-		}
-		call := buildCall{app: r.PathValue("app"), build: runtimecontract.Build{Source: reload.Source, Page: reload.Page}}
-		call.files = h.registry.overlay(t, call.app, reload.Source)
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		f.calls, f.started = append(f.calls, call), map[string]bool{call.app: true}
-		writeJSON(w, protocol.ReloadAppResult{})
-	})
-	h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/build", func(w http.ResponseWriter, r *http.Request) {
-		if r.PathValue("id") != buildSessionName {
-			t.Errorf("build request for %s", r.PathValue("id"))
-		}
-		call := buildCall{app: r.PathValue("app"), build: readSourceRequest[runtimecontract.Build](t, r)}
-		call.files = h.registry.overlay(t, call.app, call.build.Source)
-		for _, arg := range call.build.Run {
+	h.mux.HandleFunc("POST "+runtimecontract.BuildsPath, func(w http.ResponseWriter, r *http.Request) {
+		spec := readSourceRequest[runtimecontract.BuildSpec](t, r)
+		call := unpackBuildArchive(t, h.registry.blob(t, spec.App, spec.SourceDigest), spec)
+		for _, arg := range spec.Run {
 			if strings.HasPrefix(arg, ".holon/") && call.files[arg] == nil {
-				t.Errorf("build of %s runs %s, which its overlay lacks", call.app, arg)
+				t.Errorf("build of %s runs %s, which its source archive lacks", spec.App, arg)
 			}
 		}
-		reply := runtimecontract.BuildReply{Ran: cmp.Or(f.contractByApp[call.app], f.contractRan, &runtimecontract.Ran{Stdout: servedContract})}
-		if call.build.Freeze != nil {
-			if f.duringFreeze != nil {
-				f.duringFreeze()
+		var reply runtimecontract.BuildResult
+		if !spec.Assemble {
+			if custom := cmp.Or(f.contractByApp[spec.App], f.contractResult); custom != nil {
+				reply = *custom
+			} else {
+				reply = runtimecontract.BuildResult{Stdout: servedContract}
+			}
+		} else {
+			if f.duringAssemble != nil {
+				f.duringAssemble()
 			}
 			if f.failure != "" {
 				w.WriteHeader(http.StatusBadRequest)
 				_, _ = io.WriteString(w, f.failure)
 				return
 			}
-			call.image = h.registry.addImage("holon/upload/"+call.app, ocispec.ImageConfig{Labels: call.build.Freeze.Labels}, appartifact.FrozenBy)
-			reply.Ran, reply.Image = cmp.Or(f.checkRan, &runtimecontract.Ran{}), call.image.Digest.String()
+			if f.checkResult != nil && f.checkResult.ExitCode != 0 {
+				reply = *f.checkResult
+			} else {
+				archs := spec.Architectures
+				if len(archs) == 0 {
+					archs = []string{"amd64"}
+				}
+				call.image, call.manifests = h.registry.addMultiArchImage("holon/upload/"+spec.App, ocispec.ImageConfig{Labels: spec.Labels}, appartifact.FrozenBy, archs)
+				reply = runtimecontract.BuildResult{
+					Image:  call.image.Digest.String(),
+					Cached: f.cached,
+				}
+			}
 		}
 		f.mu.Lock()
 		f.calls = append(f.calls, call)
@@ -694,22 +711,78 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 	return f
 }
 
-// sameProject checks that the two overlays of a deploy differ only in what the CLI adds to a project, none of which
-// decides an install, so that a pod can use one install for both.
-func sameProject(t *testing.T, app string, contract, frozen map[string][]byte) {
+func unpackBuildArchive(t *testing.T, raw []byte, spec runtimecontract.BuildSpec) buildCall {
 	t.Helper()
-	project := func(overlay map[string][]byte) map[string][]byte {
-		files := maps.Clone(overlay)
-		for name := range overlay {
-			delete(files, path.Dir(name)) // the entry of a folder
-		}
-		maps.DeleteFunc(files, func(name string, _ []byte) bool {
-			return slices.ContainsFunc(recipe.Generated, func(dir string) bool { return strings.HasPrefix(name, dir+"/") })
-		})
-		return files
+	entries := readOverlay(t, raw)
+	call := buildCall{
+		spec:      spec,
+		files:     map[string][]byte{},
+		userFiles: map[string][]byte{},
+		generated: map[string]bool{},
 	}
-	if before, after := project(contract), project(frozen); !reflect.DeepEqual(before, after) {
-		t.Errorf("%s: a deploy sends %v, and then %v", app, slices.Sorted(maps.Keys(before)), slices.Sorted(maps.Keys(after)))
+	var hasPlan bool
+	for _, entry := range entries {
+		name := strings.TrimSuffix(entry.Name, "/")
+		if name == runtimecontract.CheckpointPlanPath {
+			ok(t, json.Unmarshal(entry.held, &call.plan))
+			hasPlan = true
+			continue
+		}
+		call.files[name] = entry.held
+	}
+	if !hasPlan {
+		t.Errorf("build archive for %s is missing %s", spec.App, runtimecontract.CheckpointPlanPath)
+	}
+	for _, g := range call.plan.Generated {
+		call.generated[g] = true
+	}
+	tree := runtimecontract.TreeManifest{
+		Files:     map[string]runtimecontract.FileEntry{},
+		Generated: map[string]runtimecontract.FileEntry{},
+	}
+	for _, entry := range entries {
+		name := strings.TrimSuffix(entry.Name, "/")
+		if name == runtimecontract.CheckpointPlanPath {
+			continue
+		}
+		var fe runtimecontract.FileEntry
+		switch entry.Typeflag {
+		case tar.TypeDir:
+			fe = runtimecontract.FileEntry{Kind: runtimecontract.KindDir, Mode: 0o755}
+		case tar.TypeSymlink:
+			fe = runtimecontract.FileEntry{Kind: runtimecontract.KindSymlink, Mode: 0o644, Target: entry.Linkname}
+		default:
+			fe = runtimecontract.FileEntry{
+				Kind:   runtimecontract.KindFile,
+				Mode:   entry.FileInfo().Mode().Perm(),
+				Digest: digest.FromBytes(entry.held).String(),
+				Size:   int64(len(entry.held)),
+			}
+		}
+		if call.generated[name] {
+			tree.Generated[name] = fe
+		} else {
+			tree.Files[name] = fe
+			if entry.Typeflag != tar.TypeDir {
+				call.userFiles[name] = entry.held
+			}
+		}
+	}
+	computed, err := tree.Digest()
+	if err != nil {
+		t.Errorf("build archive tree for %s invalid: %v", spec.App, err)
+	} else if computed != spec.TreeDigest {
+		t.Errorf("build %s treeDigest = %s, archive digest = %s", spec.App, spec.TreeDigest, computed)
+	}
+	return call
+}
+
+// sameProject checks that the extraction and assembly source archives of a deploy
+// carry identical user project files (separated from generated files via .holon/plan.json).
+func sameProject(t *testing.T, app string, contract, assembled map[string][]byte) {
+	t.Helper()
+	if !reflect.DeepEqual(contract, assembled) {
+		t.Errorf("%s: a deploy sends user files %v, and then %v", app, slices.Sorted(maps.Keys(contract)), slices.Sorted(maps.Keys(assembled)))
 	}
 }
 
@@ -794,34 +867,6 @@ func readOverlay(t *testing.T, overlay []byte) (entries []overlayEntry) {
 		data := must(io.ReadAll(archive))(t)
 		entries = append(entries, overlayEntry{header, append(data, header.Linkname...)})
 	}
-}
-
-// layOver returns what a pod holds once the entries of source lie over base: each takes the place of what is at its
-// path, and a whiteout that of what it names.
-func layOver(t *testing.T, base, source []overlayEntry) map[string]overlayEntry {
-	t.Helper()
-	tree := map[string]overlayEntry{}
-	for _, entry := range base {
-		tree[entry.Name] = entry
-	}
-	for _, entry := range source {
-		dir, file := path.Split(entry.Name)
-		if above, held := tree[path.Clean(dir)]; dir != "" && (!held || above.Typeflag != tar.TypeDir) {
-			t.Errorf("an overlay puts %s in %s, which is no directory", entry.Name, dir)
-		}
-		name, gone := strings.CutPrefix(file, runtimecontract.WhiteoutPrefix)
-		name = dir + name
-		if gone && (entry.Typeflag != tar.TypeReg || entry.Size != 0) {
-			t.Errorf("the whiteout %s holds %q", entry.Name, entry.held)
-		}
-		if gone || entry.Typeflag != tar.TypeDir {
-			maps.DeleteFunc(tree, func(at string, _ overlayEntry) bool { return at == name || strings.HasPrefix(at, name+"/") })
-		}
-		if !gone {
-			tree[name] = entry
-		}
-	}
-	return tree
 }
 
 func hasClient(files map[string][]byte, slot, token string) bool {

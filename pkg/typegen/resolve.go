@@ -238,10 +238,11 @@ func sandboxReadRoots(origin string) []string {
 }
 
 type CheckSpec struct {
-	Language  string
-	Entry     string
-	Extra     []string
-	HasConfig bool
+	Language         string
+	Entry            string
+	Extra            []string
+	HasConfig        bool
+	PythonExecutable string
 }
 
 func HookFiles(dir, language string) []string {
@@ -263,7 +264,11 @@ func CheckArgs(spec CheckSpec) []string {
 		return []string{"vet", "-trimpath", "./..."}
 	}
 	if spec.Language == "python" {
-		args := []string{"-P", "-m", "mypy", "--no-incremental", "--cache-dir", os.DevNull, "--check-untyped-defs", "--explicit-package-bases", "--exclude", `/(\.venv|venv|node_modules)/`, cmp.Or(spec.Entry, ".")}
+		args := []string{"-P", "-m", "mypy"}
+		if spec.PythonExecutable != "" {
+			args = append(args, "--python-executable", spec.PythonExecutable)
+		}
+		args = append(args, "--no-incremental", "--cache-dir", os.DevNull, "--check-untyped-defs", "--explicit-package-bases", "--exclude", `/(\.venv|venv|node_modules)/`, cmp.Or(spec.Entry, "."))
 		return append(args, spec.Extra...)
 	}
 	if spec.HasConfig && len(spec.Extra) > 0 {

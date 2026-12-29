@@ -83,11 +83,12 @@ func AdaptRuntime(ctx context.Context, repository oras.Target, image *Image, opt
 	if image.Config == nil {
 		return errors.New("image has no runtime configuration")
 	}
-	if args := slices.Concat(image.Config.Entrypoint, image.Config.Cmd); len(args) == 0 || args[0] == "" {
+	entrypoint := stripTiniEntrypoint(image.Config.Entrypoint)
+	if args := slices.Concat(entrypoint, image.Config.Cmd); len(args) == 0 || args[0] == "" {
 		return errors.New("stdio image has no executable entrypoint or command")
 	}
 	launcher := []string{BridgePath, "serve", "--listen", ":3000", "--protocol-version", mcpbridge.ProtocolVersion, "--allow-origin", options.Origin, "--"}
-	image.Config.Entrypoint = append(launcher, image.Config.Entrypoint...)
+	image.Config.Entrypoint = append(launcher, entrypoint...)
 	image.Config.StopSignal = "SIGTERM"
 	if image.Config.Labels == nil {
 		image.Config.Labels = map[string]string{}
@@ -105,6 +106,35 @@ func AdaptRuntime(ctx context.Context, repository oras.Target, image *Image, opt
 	}
 	image.AppendLayer(layer, payload.diffID, "holon stdio bridge")
 	return nil
+}
+
+// stripTiniEntrypoint removes a leading tini or tini-static init wrapper so
+// /mcp-bridge runs the stdio server directly as PID 1 without non-PID-1 tini warnings.
+func stripTiniEntrypoint(entrypoint []string) []string {
+	if len(entrypoint) == 0 {
+		return nil
+	}
+	switch path.Base(entrypoint[0]) {
+	case "tini", "tini-static":
+	default:
+		return entrypoint
+	}
+	i := 1
+	for i < len(entrypoint) {
+		arg := entrypoint[i]
+		if arg == "--" {
+			i++
+			break
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			break
+		}
+		i++
+		if (arg == "-e" || arg == "-p") && i < len(entrypoint) {
+			i++
+		}
+	}
+	return entrypoint[i:]
 }
 
 func checkLayer(ctx context.Context, repository oras.Target, checkedLayers *sync.Map, descriptor ocispec.Descriptor) error {

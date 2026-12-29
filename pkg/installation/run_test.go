@@ -38,17 +38,17 @@ func TestRunPreparationFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name, command, pkg, prefix, edit, failure, want string
 		files                                           map[string]string
-		contractRan, checkRan                           *runtimecontract.Ran
-		session                                         bool
+		contractResult, checkResult                     *runtimecontract.BuildResult
+		wantBuilds                                      bool
 	}{
 		{name: "start script", command: "dev", pkg: `{"private":true,"main":"index.js"}`},
 		{name: "registry off", command: "deploy", prefix: "registry.example/apps"},
 		{name: "unsupported recipe", command: "deploy", files: map[string]string{"bun.lock": ""}},
-		{name: "contract diagnostic", command: "deploy", session: true, contractRan: &runtimecontract.Ran{ExitCode: 2, Stderr: "server.js: the server raised ValueError\n"}, want: "server.js: the server raised ValueError"},
-		{name: "serves nothing", command: "deploy", session: true, contractRan: &runtimecontract.Ran{ExitCode: 4, Stderr: "server.js: define app"}, want: "serves no MCP (server.js: define app)"},
-		{name: "build failure", command: "deploy", session: true, failure: `{"error":{"code":"invalid_request","message":"the install or build failed: exit status 1"},"output":"npm error missing: fixture-package\n"}`, want: "npm error missing: fixture-package"},
-		{name: "type check", command: "deploy", session: true, checkRan: &runtimecontract.Ran{ExitCode: 2, Stdout: "server.js(1,7): error TS2322: Type 'string' is not assignable to type 'number'.\n"}, want: "server.js(1,7): error TS2322"},
-		{name: "source changed", command: "deploy", session: true, edit: "logic.ts"},
+		{name: "contract diagnostic", command: "deploy", wantBuilds: true, contractResult: &runtimecontract.BuildResult{ExitCode: 2, Stderr: "server.js: the server raised ValueError\n"}, want: "server.js: the server raised ValueError"},
+		{name: "serves nothing", command: "deploy", wantBuilds: true, contractResult: &runtimecontract.BuildResult{ExitCode: 4, Stderr: "server.js: define app"}, want: "serves no MCP (server.js: define app)"},
+		{name: "build failure", command: "deploy", wantBuilds: true, failure: `{"error":{"code":"invalid_request","message":"the install or build failed: exit status 1"},"output":"npm error missing: fixture-package\n"}`, want: "npm error missing: fixture-package"},
+		{name: "type check", command: "deploy", wantBuilds: true, checkResult: &runtimecontract.BuildResult{ExitCode: 2, Stdout: "server.js(1,7): error TS2322: Type 'string' is not assignable to type 'number'.\n"}, want: "server.js(1,7): error TS2322"},
+		{name: "source changed", command: "deploy", wantBuilds: true, edit: "logic.ts"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -58,9 +58,9 @@ func TestRunPreparationFailures(t *testing.T) {
 				testfiles.Write(t, root, tc.files)
 				h := newRunHarness(t)
 				builds := serveBuilds(t, h)
-				builds.failure, builds.contractRan, builds.checkRan = tc.failure, tc.contractRan, tc.checkRan
+				builds.failure, builds.contractResult, builds.checkResult = tc.failure, tc.contractResult, tc.checkResult
 				if tc.edit != "" {
-					builds.duringFreeze = func() { testfiles.Write(t, root, map[string]string{tc.edit: "edited"}) }
+					builds.duringAssemble = func() { testfiles.Write(t, root, map[string]string{tc.edit: "edited"}) }
 				}
 				h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
 					writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}, ImageRepositoryPrefix: tc.prefix})
@@ -73,8 +73,11 @@ func TestRunPreparationFailures(t *testing.T) {
 				}
 				builds.mu.Lock()
 				defer builds.mu.Unlock()
-				if (builds.sessions != 0) != tc.session || builds.deleted != builds.sessions {
-					t.Fatalf("build sessions created %d, deleted %d; want one created and deleted: %t", builds.sessions, builds.deleted, tc.session)
+				if builds.sessions != 0 || builds.deleted != 0 {
+					t.Fatalf("source build created %d sessions (deleted %d), want 0", builds.sessions, builds.deleted)
+				}
+				if (len(builds.calls) != 0) != tc.wantBuilds {
+					t.Fatalf("build calls = %d, want calls=%t", len(builds.calls), tc.wantBuilds)
 				}
 			})
 		})
@@ -181,18 +184,21 @@ func TestRunDeployLifecycle(t *testing.T) {
 		initial := slices.Clone(desired)
 		mu.Unlock()
 		builds.mu.Lock()
-		build := builds.calls[slices.IndexFunc(builds.calls, func(c buildCall) bool { return c.build.Freeze != nil })]
-		if builds.sessions != 1 || builds.deleted != 1 || !build.build.Page || build.build.Freeze.Labels["io.modelcontextprotocol.server.name"] != "io.github.acme/prod" || string(build.files[".holon/app.txt"]) != "application file" || !hasClient(build.files, "generated/holon-sh", "lookup") ||
-			slices.ContainsFunc(builds.calls, func(c buildCall) bool { return c.build.Freeze == nil && c.build.Page }) ||
+		build := builds.calls[slices.IndexFunc(builds.calls, func(c buildCall) bool { return c.spec.Assemble })]
+		if builds.sessions != 1 || builds.deleted != 1 || !build.spec.Page || !slices.Equal(build.spec.Architectures, []string{"amd64", "arm64"}) ||
+			build.spec.Labels["io.modelcontextprotocol.server.name"] != "io.github.acme/prod" ||
+			string(build.userFiles[".holon/app.txt"]) != "application file" || build.generated[".holon/app.txt"] ||
+			!hasClient(build.files, "generated/holon-sh", "lookup") ||
+			slices.ContainsFunc(builds.calls, func(c buildCall) bool { return !c.spec.Assemble && c.spec.Page }) ||
 			!slices.ContainsFunc(builds.calls, func(c buildCall) bool {
-				return c.build.Freeze == nil && c.build.Run != nil && string(c.files[".holon/app.txt"]) == "application file"
+				return !c.spec.Assemble && c.spec.Run != nil && string(c.userFiles[".holon/app.txt"]) == "application file"
 			}) {
-			t.Fatalf("%d build sessions, deleted %d times, build calls %+v", builds.sessions, builds.deleted, builds.calls)
+			t.Fatalf("%d inspect sessions, deleted %d times, build calls %+v", builds.sessions, builds.deleted, builds.calls)
 		}
 		builds.mu.Unlock()
 		index := deployedIndex(t, h.registry, initial[slices.IndexFunc(initial, func(a protocol.App) bool { return a.Name == "prod" })].Image)
-		if len(index.Manifests) != 2 || !reflect.DeepEqual(index.Manifests[0], build.image) || index.Manifests[1].ArtifactType != ociimage.ContractMediaType || index.Annotations[ociimage.DigestAnnotation] == "" ||
-			!reflect.DeepEqual(index.Manifests[1].Platform, &ocispec.Platform{OS: "unknown", Architecture: "unknown"}) {
+		if len(index.Manifests) != 3 || !reflect.DeepEqual(index.Manifests[:2], build.manifests) || index.Manifests[2].ArtifactType != ociimage.ContractMediaType || index.Annotations[ociimage.DigestAnnotation] == "" ||
+			!reflect.DeepEqual(index.Manifests[2].Platform, &ocispec.Platform{OS: "unknown", Architecture: "unknown"}) {
 			t.Fatalf("image index %+v", index)
 		}
 		prod := h.registry.fetch("holon/upload/prod")
@@ -597,7 +603,7 @@ func TestDeployBindingsAndProvider(t *testing.T) {
 		})
 		h := newRunHarness(t)
 		builds := serveBuilds(t, h)
-		builds.contractByApp = map[string]*runtimecontract.Ran{"db": {Stdout: contract}}
+		builds.contractByApp = map[string]*runtimecontract.BuildResult{"db": {Stdout: contract}}
 		deployed := serveProduction(t, h, existing...)
 		h.start(t)
 		return h, builds, filepath.Join(root, "holon.yaml"), deployed
@@ -618,11 +624,21 @@ func TestDeployBindingsAndProvider(t *testing.T) {
 				t.Fatalf("deployed=%+v stdout=%q", byName, stdout.String())
 			}
 			builds.mu.Lock()
-			i := slices.IndexFunc(builds.calls, func(c buildCall) bool { return c.app == "consumer" && c.build.Freeze != nil })
-			freeze := builds.calls[i]
+			i := slices.IndexFunc(builds.calls, func(c buildCall) bool { return c.spec.App == "consumer" && c.spec.Assemble })
+			assembled := builds.calls[i]
+			sessions := builds.sessions
 			builds.mu.Unlock()
-			if !slices.Contains(freeze.build.Run, "hooks/pre-deploy.py") || hasClient(freeze.files, "holon/apps/db", "") {
-				t.Fatalf("consumer freeze = %+v", freeze)
+			if sessions != 0 {
+				t.Fatalf("source deploy created %d sessions, want 0", sessions)
+			}
+			if !slices.Contains(assembled.spec.Run, "hooks/pre-deploy.py") ||
+				len(assembled.spec.Run) < 6 ||
+				assembled.spec.Run[0] != "/opt/holon/tools/mypy/bin/python" ||
+				!slices.Contains(assembled.spec.Run, "--python-executable") ||
+				!slices.Contains(assembled.spec.Run, ".venv/bin/python") ||
+				slices.Contains(assembled.spec.Run, "uv") ||
+				hasClient(assembled.files, "holon/apps/db", "") {
+				t.Fatalf("consumer build = %+v", assembled)
 			}
 			for _, check := range []struct {
 				app      string
@@ -730,7 +746,7 @@ func TestDeployShipsSignatures(t *testing.T) {
 		})
 		h := newRunHarness(t)
 		builds := serveBuilds(t, h)
-		builds.contractByApp = map[string]*runtimecontract.Ran{
+		builds.contractByApp = map[string]*runtimecontract.BuildResult{
 			"orders":           {Stdout: servedContract},
 			"checkout":         {Stdout: checkoutContract},
 			"checkout-preview": {Stdout: checkoutContract},
@@ -746,17 +762,20 @@ func TestDeployShipsSignatures(t *testing.T) {
 
 		builds.mu.Lock()
 		defer builds.mu.Unlock()
-		frozen := map[string]map[string][]byte{}
+		if builds.sessions != 0 {
+			t.Fatalf("source deploy created %d sessions, want 0", builds.sessions)
+		}
+		assembled := map[string]buildCall{}
 		for _, call := range builds.calls {
-			if call.build.Freeze != nil {
-				frozen[call.app] = call.files
-			} else if call.app != "orders" && (!slices.Contains(call.build.Run, ".holon/tooling/extract.mjs") || !hasClient(call.files, "generated/holon-sh", "lookup")) {
-				t.Fatalf("checkout extraction ran %v without its dependency's client", call.build.Run)
+			if call.spec.Assemble {
+				assembled[call.spec.App] = call
+			} else if call.spec.App != "orders" && (!slices.Contains(call.spec.Run, ".holon/tooling/extract.mjs") || !hasClient(call.files, "generated/holon-sh", "lookup")) {
+				t.Fatalf("checkout extraction ran %v without its dependency's client", call.spec.Run)
 			}
 		}
 		for _, app := range []string{"checkout", "checkout-preview"} {
-			if got := string(frozen[app][".holon/signatures.json"]); got != sigBundle {
-				t.Fatalf("%s signatures = %q, want %q", app, got, sigBundle)
+			if got := string(assembled[app].files[".holon/signatures.json"]); got != sigBundle || !assembled[app].generated[".holon/signatures.json"] {
+				t.Fatalf("%s signatures = %q (generated=%t), want %q", app, got, assembled[app].generated[".holon/signatures.json"], sigBundle)
 			}
 		}
 	})
@@ -846,18 +865,66 @@ var app = holon.NewApp(holon.AppConfig{PageDir: "dist"})
 		ok(t, executeCommand(t.Context(), []string{"deploy", "orders=" + root}, nil, nil, h.run))
 		builds.mu.Lock()
 		defer builds.mu.Unlock()
+		if builds.sessions != 0 {
+			t.Fatalf("Go deploy created %d sessions, want 0", builds.sessions)
+		}
 		if len(*deployed) != 1 || len(builds.calls) != 2 {
 			t.Fatalf("deployed %d apps from %d builds, want one from a contract and a build", len(*deployed), len(builds.calls))
 		}
 		contract, build := builds.calls[0], builds.calls[1]
-		if want := (runtimecontract.Build{Source: contract.build.Source}); !reflect.DeepEqual(contract.build, want) {
-			t.Errorf("contract request = %+v, want %+v", contract.build, want)
+		if want := (runtimecontract.BuildSpec{App: "orders", SourceDigest: contract.spec.SourceDigest, TreeDigest: contract.spec.TreeDigest, ExtractCatalog: true}); !reflect.DeepEqual(contract.spec, want) {
+			t.Errorf("contract request = %+v, want %+v", contract.spec, want)
 		}
-		if want := (runtimecontract.Build{Source: build.build.Source, Page: true, Freeze: build.build.Freeze, Run: []string{"go", "vet", "-trimpath", "./..."}}); build.build.Freeze == nil || !reflect.DeepEqual(build.build, want) {
-			t.Errorf("build request = %+v, want %+v", build.build, want)
+		if want := (runtimecontract.BuildSpec{App: "orders", SourceDigest: build.spec.SourceDigest, TreeDigest: build.spec.TreeDigest, Page: true, Assemble: true, Architectures: []string{"amd64", "arm64"}, Labels: build.spec.Labels, Run: []string{"go", "vet", "-trimpath", "./..."}}); !reflect.DeepEqual(build.spec, want) {
+			t.Errorf("build request = %+v, want %+v", build.spec, want)
 		}
 		if !hasClient(build.files, "generated/holon-ui", "lookup") {
 			t.Error("the page build lacks its typed client")
+		}
+	})
+}
+
+func TestDeployStaticImageDepSkipsSessionAndHandlesCacheHit(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var served typegen.Served
+		ok(t, json.Unmarshal([]byte(servedContract), &served))
+		workerDoc := must(served.Document("worker"))(t)
+		workerMeta := &typegen.Metadata{
+			Identity: typegen.Identity{Name: "example.com/worker", Version: "1.0.0"},
+			Schema:   workerDoc.Schema,
+		}
+
+		root := t.TempDir()
+		testfiles.Write(t, root, pythonApp("consumer", "consumer", `"requires":{"worker":{}}`))
+		testfiles.Write(t, root, map[string]string{
+			"consumer/pyproject.toml": "[project]\nname = \"consumer\"\nversion = \"1\"\ndependencies = [\"holon-sh\"]\n",
+		})
+		h := newRunHarness(t)
+		workerImage := publishTypeMetadata(t, h.registry, testRegistry, "worker", workerMeta)
+		manifestPath := filepath.Join(root, "holon.yaml")
+		ok(t, os.WriteFile(manifestPath, []byte("apps:\n  - name: consumer\n    path: consumer\n  - name: worker\n    image: "+workerImage+"\n"), 0o644))
+
+		builds := serveBuilds(t, h)
+		builds.cached = true
+		deployed := serveProduction(t, h)
+		h.start(t)
+
+		ok(t, executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, nil, nil, h.run))
+		builds.mu.Lock()
+		defer builds.mu.Unlock()
+		if builds.sessions != 0 {
+			t.Fatalf("deploy with static image contract created %d sessions, want 0", builds.sessions)
+		}
+		var consumerImg string
+		for _, a := range *deployed {
+			if a.Name == "consumer" {
+				consumerImg = a.Image
+			}
+		}
+		index := deployedIndex(t, h.registry, consumerImg)
+		if len(index.Manifests) != 3 || index.Manifests[0].Platform.Architecture != "amd64" || index.Manifests[1].Platform.Architecture != "arm64" || index.Manifests[2].ArtifactType != ociimage.ContractMediaType {
+			t.Fatalf("cached multi-arch index = %+v", index)
 		}
 	})
 }
