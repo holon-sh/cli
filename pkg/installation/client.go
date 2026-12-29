@@ -821,6 +821,10 @@ func (m *Client) sendJSON(ctx context.Context, host protocol.Host, path, token s
 }
 
 func (m *Client) send(ctx context.Context, host protocol.Host, method, endpoint, token, contentType string, body io.Reader, contentLength int64, timeout time.Duration, maxBytes int64, result any) error {
+	client := *m.httpClient
+	if method == http.MethodPost {
+		client.Timeout = 0
+	}
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	origin, _ := protocol.HostOrigin(m.baseURL, host, "")
@@ -835,11 +839,11 @@ func (m *Client) send(ctx context.Context, host protocol.Host, method, endpoint,
 	if uid := m.info.Installation.UID; uid != "" {
 		request.Header.Set(protocol.HeaderInstallationUID, uid)
 	}
-	response, err := m.clientWithTimeout(0).Do(clientutil.Bearer(request, origin, token))
+	response, err := client.Do(clientutil.Bearer(request, origin, token))
 	if err != nil {
 		return cmp.Or(ctx.Err(), reqCtx.Err(), err)
 	}
-	defer func() { _ = response.Body.Close() }()
+	defer response.Body.Close()
 	data, err := clientutil.ReadLimited(response.Body, maxBytes)
 	switch {
 	case errors.Is(err, clientutil.ErrContentTooLarge):
