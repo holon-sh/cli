@@ -203,13 +203,13 @@ func EnclosingProject(dir string) EnclosingWorkspace {
 	if err != nil {
 		return EnclosingWorkspace{}
 	}
-	parent, roots := filepath.Dir(dir), ancestors(filepath.Dir(dir))
+	parent, roots := filepath.Dir(dir), ancestors(dir)
 	if working, err := clientDir("."); err == nil {
 		roots = append(roots, ancestors(working)...)
 	}
 	for _, root := range roots {
 		if file := ProjectFile(root); file != "" {
-			if ws := workspaceAt(file, root, dir); ws.App != "" || ws.Err != nil && clientutil.PathInside(dir, root) {
+			if ws := workspaceAt(file, root, dir); ws.App != "" || ws.Err != nil && root != dir && clientutil.PathInside(dir, root) {
 				return ws
 			}
 		}
@@ -302,12 +302,8 @@ func appConsumer(name, dir string, paths map[string]typegen.Path, app, resolve b
 		return nil, nil, err
 	}
 	if desc != nil && c != nil && resolve {
-		for _, alias := range slices.Sorted(maps.Keys(desc.Requires)) {
-			source, err := typegen.RequiredSource(alias, desc.Requires[alias], paths[alias])
-			if err != nil {
-				return c, desc, fmt.Errorf("%s: %w", alias, err)
-			}
-			c.Sources = append(c.Sources, source)
+		if c.Sources, err = typegen.RequiredSources(desc.Requires, paths); err != nil {
+			return c, desc, err
 		}
 	}
 	if resolve && desc != nil && desc.Binding && (c == nil || c.Server.Dir == "") {
@@ -346,6 +342,20 @@ func checkTools(cmd *cobra.Command, c typegen.Consumer) error {
 
 type appResolver func(manifestFile string) (typegen.AppContract, func())
 
+func (resolveApp appResolver) workspace(selected string, explicit bool) typegen.Workspace {
+	return func(dir string) (map[string]typegen.Path, typegen.AppContract, func()) {
+		var project EnclosingWorkspace
+		if real, err := clientDir(dir); err == nil && explicit {
+			project = workspaceAt(selected, filepath.Dir(selected), real)
+		}
+		if project.App == "" {
+			project = EnclosingProject(dir)
+		}
+		installed, done := resolveApp(cmp.Or(project.File, selected))
+		return project.siblings, installed, done
+	}
+}
+
 func generateClients(cmd *cobra.Command, manifestFile string, servers []string, requireRuntime, keepManaged bool, resolveApp appResolver, progress io.Writer) ([]typegen.Consumer, error) {
 	consumers, project, err := selectConsumers(cmd, manifestFile, servers, requireRuntime)
 	if err != nil {
@@ -357,7 +367,7 @@ func generateClients(cmd *cobra.Command, manifestFile string, servers []string, 
 		// Only -s says which servers this app calls, so without it the app's clients stay as they are.
 		return len(c.Sources) == 0 && c.Server.Dir == "" && !typegen.IsFile(filepath.Join(c.Dir, "server.json")) || keepManaged && typegen.Managed(c)
 	})
-	return consumers, typegen.Generate(cmd.Context(), declared, typegen.Options{Stdout: progress, Stderr: cmd.ErrOrStderr(), AppContract: appContract})
+	return consumers, typegen.Generate(cmd.Context(), declared, typegen.Options{Stdout: progress, Stderr: cmd.ErrOrStderr(), AppContract: appContract, Workspace: resolveApp.workspace(project, manifestFile != "")})
 }
 
 func newCheck(short, long, example string, requireRuntime bool, resolveApp appResolver, checks ...func(*cobra.Command, typegen.Consumer) error) *cobra.Command {
@@ -416,7 +426,7 @@ func newTypes(resolveApp appResolver) *cobra.Command {
 					return errors.New("--contract takes one SERVER and nothing else")
 				}
 				source, err := typegen.ParseSource(contract)
-				options, toImage := typegen.Options{Stderr: cmd.ErrOrStderr()}, cmd.Flags().Changed("image")
+				options, toImage := typegen.Options{Stderr: cmd.ErrOrStderr(), Workspace: resolveApp.workspace("", false)}, cmd.Flags().Changed("image")
 				if err == nil && toImage {
 					var published *mcpregistry.Descriptor
 					if published, err = typegen.Descriptor("."); published != nil {

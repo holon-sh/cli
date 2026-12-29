@@ -227,6 +227,83 @@ func TestContractOfAPathSource(t *testing.T) {
 	}
 }
 
+func TestGoAppsInAFreshClone(t *testing.T) {
+	root := tempDir(t)
+	files := map[string]string{
+		"loop/holon.yaml":        "apps:\n- {name: a, path: a}\n- {name: b, path: b}\n",
+		"shop/holon.yaml":        "apps:\n- {name: orders, path: .}\n- {name: stock, path: stock}\n- {name: depot, path: depot}\n",
+		"shop/stock/holon.yaml":  "apps: {", // does not load
+		"shop/.gitignore":        "*.gen.go\n",
+		"solo/holon.yaml":        "apps:\n- {name: solo, path: .}\n",
+		"caller/holon.yaml":      "apps:\n- {name: caller, path: .}\n- {name: stock, path: wrong}\n- {name: orders, path: ../shop}\n",
+		"caller/staging.yaml":    "apps:\n- {name: caller, path: .}\n- {name: solo, path: ../solo}\n",
+		"caller/wrong/server.go": "package main\n\nfunc main() {}\n", "caller/caller.go": "package caller\n",
+		"fork/holon.yaml": "apps:\n- {name: fork, path: .}\n- {name: depot, path: ../shop/depot}\n", "fork/server.json": descriptor("fork", `"requires":{"depot":{}}`),
+		"fork/server.go": "package main\n\nimport _ \"example.com/fork/holon/depot\"\n\nfunc main() {}\n",
+		"sdk/go.mod":     "module github.com/holon-sh/sdk-go\n\ngo 1.27.0\n", "sdk/holon.go": "package holon\n",
+	}
+	goMod := strings.Replace(testfiles.Read(t, "../..", "go.mod"), "modelcontextprotocol/go-sdk v1.9.1\n", "modelcontextprotocol/go-sdk v1.9.1 // indirect\n", 1)
+	for _, module := range []string{"loop", "shop", "solo", "caller", "fork"} {
+		files[module+"/go.mod"] = strings.Replace(goMod, "module github.com/holon-sh/cli\n", "module example.com/"+module+"\n", 1)
+		files[module+"/go.sum"] = testfiles.Read(t, "../..", "go.sum")
+	}
+	files["fork/go.mod"] += "\nreplace github.com/holon-sh/sdk-go => ../sdk\n"
+	for _, app := range []struct{ dir, name, imports, requires string }{
+		{"loop/a", "a", "example.com/loop/holon/b", `"b":{}`}, {"loop/b", "b", "example.com/loop/holon/a", `"a":{}`},
+		{"shop", "orders", "example.com/shop/holon/stock", `"stock":{}`}, {"shop/stock", "stock", "example.com/shop/holon/depot", `"depot":{}`}, {"shop/depot", "depot", "os", ""},
+		{"solo", "solo", "example.com/solo/holon/stock", `"stock":{}`}, {"solo/unlisted", "unlisted", "example.com/solo/holon/stock", `"stock":{}`}, {"solo/installed", "stock", "os", ""},
+	} {
+		files[app.dir+"/server.json"] = descriptor(app.name, `"requires":{`+app.requires+`}`)
+		files[app.dir+"/server.go"] = strings.NewReplacer("NAME", app.name, "IMPORT", app.imports).Replace(`package main
+import ("context"; "log"; holon "github.com/holon-sh/sdk-go"; _ "IMPORT")
+var app = holon.NewApp(holon.AppConfig{Name: "example.com/NAME", Version: "1.0.0", Description: "App"})
+var _ = app.Fn.Read("NAME_status", "Status.", func(context.Context, struct{}) (string, error) { return status, nil })
+func main() { log.Fatal(app.Serve(context.Background())) }
+`)
+		files[app.dir+"/status.gen.go"] = "package main\n\nconst status = \"ok\"\n"
+	}
+	testfiles.Write(t, root, files)
+	t.Chdir(root)
+	t.Setenv("GOFLAGS", "-mod=mod")
+	link(t, ".", "link")
+	for dir, tool := range map[string]string{"link/shop": `"orders_status"`, "shop/stock": `"stock_status"`} {
+		t.Chdir(filepath.Join(root, dir))
+		if contract := run(t, false, "types", "generate", "--contract", "."); !strings.Contains(contract, tool) {
+			t.Errorf("contract of %s = %s", dir, contract)
+		}
+	}
+	t.Chdir(root)
+	for _, tc := range []struct{ args, installation string }{
+		{"generate --contract solo/server.go", "solo/holon.yaml"},
+		{"generate --contract alias=solo", "solo/holon.yaml"},
+		{"generate -s solo caller", "solo/holon.yaml"},
+		{"generate -s solo/unlisted caller", "caller/holon.yaml"},
+		{"check -s solo -f caller/staging.yaml", "caller/staging.yaml"},
+	} {
+		var used string
+		command := NewCommand("test", nil, func(manifestFile string) (typegen.AppContract, func()) {
+			return func(ctx context.Context, _ string) (*typegen.Document, error) {
+				used = manifestFile
+				return typegen.ResolveDocument(ctx, typegen.Source{Server: typegen.Path{Dir: filepath.Join(root, "solo/installed")}}, typegen.Options{})
+			}, func() {}
+		})
+		command.SetArgs(append([]string{"types"}, strings.Fields(tc.args)...))
+		command.SetOut(io.Discard)
+		if err := command.ExecuteContext(t.Context()); err != nil || used != filepath.Join(root, tc.installation) {
+			t.Errorf("%s used the installation of %q, %v; want %s", tc.args, used, err, tc.installation)
+		}
+	}
+	runFails(t, "dependency cycle", "types", "generate", "--contract", "loop/a")
+	runFails(t, "sdk-go => ../sdk escapes the application directory", "types", "generate", "--contract", "fork")
+	run(t, false, "types", "generate", "-s", "shop", "caller")
+	if client := testfiles.Read(t, "caller", "holon/orders/client.go"); !strings.Contains(client, `"orders_status"`) {
+		t.Errorf("client of orders = %s", client)
+	}
+	if _, err := os.Stat("shop/holon"); !os.IsNotExist(err) || testfiles.Read(t, "shop", "go.mod") != files["shop/go.mod"] {
+		t.Errorf("reading shop changed it: %v", err)
+	}
+}
+
 func TestListAndCall(t *testing.T) {
 	server := mcp.NewServer(&mcp.Implementation{Name: "example.com/orders", Version: "1.2.0"}, &mcp.ServerOptions{Instructions: "Look orders up by id."})
 	schema := json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"},"count":{"type":"integer"}},"required":["id"]}`)

@@ -294,6 +294,19 @@ func AppConsumer(name, dir string, app bool) (*Consumer, error) {
 	return &Consumer{Name: name, Dir: dir, Targets: targets, Server: own}, nil
 }
 
+// RequiredSources returns the source of every requirement of an app, given the other apps in its workspace.
+func RequiredSources(requires map[string]mcpregistry.Requirement, paths map[string]Path) ([]Source, error) {
+	var sources []Source
+	for _, alias := range slices.Sorted(maps.Keys(requires)) {
+		source, err := RequiredSource(alias, requires[alias], paths[alias])
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", alias, err)
+		}
+		sources = append(sources, source)
+	}
+	return sources, nil
+}
+
 func RequiredSource(alias string, r mcpregistry.Requirement, p Path) (Source, error) {
 	source, err := Source{Alias: alias}, error(nil)
 	if !validAlias(alias) || len(alias) > 49 {
@@ -466,14 +479,14 @@ func RunsFromSource(dir string) bool {
 }
 
 // checkGoMod refuses a module outside dir in place of a required one, because a deploy uploads dir alone.
-func checkGoMod(ctx context.Context, program, dir string) error {
+func checkGoMod(ctx context.Context, program, dir, overlay string) error {
 	const replaced = `{{with .Module}}{{with .Replace}}{{if and $.Module.Dir (not .Version)}}{{$.Module.Path}}{{"\t"}}{{.Path}}{{"\t"}}{{$.Module.Dir}}{{end}}{{end}}{{end}}`
 	root, err := filepath.Abs(dir)
 	if err != nil || !IsFile(filepath.Join(dir, "go.mod")) {
 		return err
 	}
 	var stdout, stderr bytes.Buffer
-	if err := commandenv.RunStreaming(ctx, dir, program, []string{"list", "-e", "-deps", "-f", replaced, "."}, append(os.Environ(), hermetic...), &stdout, &stderr); err != nil {
+	if err := commandenv.RunStreaming(ctx, dir, program, []string{"list", "-e", "-deps", "-overlay=" + overlay, "-f", replaced, "."}, append(os.Environ(), hermetic...), &stdout, &stderr); err != nil {
 		return fmt.Errorf("%s: %w\n%s", dir, err, &stderr)
 	}
 	for line := range strings.Lines(stdout.String()) {
