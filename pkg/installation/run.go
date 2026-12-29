@@ -450,52 +450,90 @@ func (m *Client) pages(ctx context.Context, session protocol.SessionResponse) ([
 	return slices.DeleteFunc(pages, func(p protocol.SessionEndpoint) bool { return p.Name == "" }), nil
 }
 
+type logsRequest struct {
+	protocol.SessionLogsRequest
+	Before string `json:"before,omitempty"`
+	Limit  int    `json:"limit,omitempty"`
+}
+
 func (m *Client) StreamLogs(ctx context.Context, input protocol.SessionLogsRequest, stdout io.Writer) error {
-	request := struct {
-		protocol.SessionLogsRequest
-		Before string `json:"before,omitempty"`
-		Limit  int    `json:"limit"`
-	}{SessionLogsRequest: input, Limit: 1000}
+	return m.logs(ctx, logsRequest{SessionLogsRequest: input}, true, stdout, nil)
+}
+
+func (m *Client) logs(ctx context.Context, req logsRequest, follow bool, stdout, stderr io.Writer) error {
+	limit := cmp.Or(req.Limit, 1000)
+	start, _ := time.Parse(time.RFC3339Nano, req.Since)
+	if age, err := time.ParseDuration(cmp.Or(req.Since, "15m")); err == nil && age > 0 {
+		start = time.Now().UTC().Add(-age)
+		req.Since = start.Format(time.RFC3339Nano)
+	}
+	windowStart := start
 	var newest time.Time
-	start, _ := time.Parse(time.RFC3339, input.Since)
-	if age, err := time.ParseDuration(cmp.Or(input.Since, "15m")); err == nil {
-		start = time.Now().Add(-age)
+	var printed map[string]time.Time
+	if follow {
+		printed = map[string]time.Time{}
 	}
-	if !start.IsZero() {
-		request.Since = start.Format(time.RFC3339Nano)
-	}
-	printed := map[string]time.Time{}
-	unread := func(token string) ([]protocol.LogRecord, error) {
+	readPages := func(token string) ([]protocol.LogRecord, bool, bool, error) {
 		var records []protocol.LogRecord
-		for request.Before = ""; ; {
+		pageReq := req
+		prevBefore, _ := time.Parse(time.RFC3339Nano, pageReq.Before)
+		maxRecords := 0
+		if newest.IsZero() {
+			maxRecords = limit
+		}
+		for {
+			pageReq.Limit = 1000
+			if maxRecords > 0 {
+				pageReq.Limit = min(1000, maxRecords+1-len(records))
+			}
 			var logs protocol.SessionLogs
-			if err := m.callTool(ctx, token, ControlPlane(input.Session), protocol.ToolGetLogs, request, &logs); err != nil {
-				return nil, err
+			if err := m.callTool(ctx, token, ControlPlane(pageReq.Session), protocol.ToolGetLogs, pageReq, &logs); err != nil {
+				return nil, false, false, err
 			}
-			page := logs.Records
-			joined := newest.IsZero() || len(page) == 0 || slices.ContainsFunc(page, func(r protocol.LogRecord) bool {
-				_, seen := printed[logKey(r)]
-				return seen
+			page := slices.DeleteFunc(logs.Records, func(r protocol.LogRecord) bool {
+				at, err := time.Parse(time.RFC3339Nano, r.Time)
+				return !prevBefore.IsZero() && err == nil && !at.Before(prevBefore)
 			})
-			if !joined {
-				at, err := time.Parse(time.RFC3339Nano, page[0].Time)
-				if reread := at.Add(time.Nanosecond).Format(time.RFC3339Nano); err == nil && len(page) > 1 && reread != request.Before {
-					request.Before, page = reread, page[1:]
-				} else {
-					request.Before = page[0].Time
-				}
+			if len(page) == 0 {
+				return records, false, false, nil
 			}
-			if records = append(page, records...); joined {
-				return records, nil
+			if maxRecords > 0 && len(page)+len(records) > maxRecords {
+				records = append(page, records...)
+				cut := len(records) - maxRecords
+				return records[cut:], true, records[cut-1].Time == records[cut].Time, nil
 			}
+			if len(printed) > 0 && slices.ContainsFunc(page, func(r protocol.LogRecord) bool { _, ok := printed[logKey(r)]; return ok }) {
+				return append(page, records...), false, false, nil
+			}
+			at, err := time.Parse(time.RFC3339Nano, page[0].Time)
+			if err != nil {
+				return append(page, records...), false, false, nil
+			}
+			keep := slices.IndexFunc(page, func(r protocol.LogRecord) bool {
+				rt, err := time.Parse(time.RFC3339Nano, r.Time)
+				return err != nil || !rt.Equal(at)
+			})
+			nextBefore := at
+			if reread := at.Add(time.Nanosecond); keep > 0 && (prevBefore.IsZero() || reread.Before(prevBefore)) {
+				nextBefore, page = reread, page[keep:]
+			}
+			records = append(page, records...)
+			if !windowStart.IsZero() && !nextBefore.After(windowStart) {
+				return records, false, false, nil
+			}
+			pageReq.Before, prevBefore = nextBefore.Format(time.RFC3339Nano), nextBefore
 		}
 	}
 	for delay := logPoll; ; {
 		var records []protocol.LogRecord
+		var more, tied bool
 		token, err := m.bearerToken(ctx, "")
 		if err == nil {
-			records, err = unread(token)
+			records, more, tied, err = readPages(token)
 		} else if !errors.Is(err, errRefreshFailed) {
+			return err
+		}
+		if !follow && err != nil {
 			return err
 		}
 		if status := HTTPStatus(err); status != 0 && status < http.StatusInternalServerError || errors.Is(err, errMalformedResponse) || errors.Is(err, clientutil.ErrContentTooLarge) {
@@ -507,14 +545,31 @@ func (m *Client) StreamLogs(ctx context.Context, input protocol.SessionLogsReque
 			if err != nil {
 				return err
 			}
+			if more && stderr != nil {
+				if tied {
+					_, _ = fmt.Fprintf(stderr, "Showing the newest %d logs; older logs exist at or before %s. Increase --limit to read them.\n",
+						len(records), records[0].Time)
+				} else {
+					_, _ = fmt.Fprintf(stderr, "Showing the newest %d logs; older logs exist before %s. Pass --since %s --before %s or increase --limit.\n",
+						len(records), records[0].Time, req.Since, records[0].Time)
+				}
+			}
+			if !follow {
+				return nil
+			}
+			if more {
+				if first, err := time.Parse(time.RFC3339Nano, records[0].Time); err == nil {
+					start = first.Add(time.Nanosecond)
+				}
+			}
 			if delay = logPoll; at.After(newest) {
 				newest = at
-				since := newest.Add(-logOverlap)
-				if since.Before(start) {
-					since = start
+				windowStart = newest.Add(-logOverlap)
+				if windowStart.Before(start) {
+					windowStart = start
 				}
-				request.Since = since.Format(time.RFC3339Nano)
-				maps.DeleteFunc(printed, func(_ string, at time.Time) bool { return at.Before(since) })
+				req.Since = windowStart.Format(time.RFC3339Nano)
+				maps.DeleteFunc(printed, func(_ string, at time.Time) bool { return at.Before(windowStart) })
 			}
 		}
 		select {

@@ -308,6 +308,107 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 	}
 }
 
+func TestLogsPagination(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var all []protocol.LogRecord
+		var requests []logsRequest
+		h := newRunHarness(t)
+		h.control.on(func(w http.ResponseWriter, r *http.Request) {
+			var req logsRequest
+			ok(t, json.NewDecoder(r.Body).Decode(&req))
+			requests = append(requests, req)
+			start, err := time.Parse(time.RFC3339Nano, req.Since)
+			if err != nil {
+				http.Error(w, "bad since", http.StatusBadRequest)
+				return
+			}
+			var before time.Time
+			if req.Before != "" {
+				if before, err = time.Parse(time.RFC3339Nano, req.Before); err != nil || !before.After(start) {
+					http.Error(w, "bad before", http.StatusBadRequest)
+					return
+				}
+			}
+			var matched []protocol.LogRecord
+			for _, item := range all {
+				rt, _ := time.Parse(time.RFC3339Nano, item.Time)
+				if !rt.Before(start) && (before.IsZero() || rt.Before(before)) {
+					matched = append(matched, item)
+				}
+			}
+			pageSize := min(2, cmp.Or(req.Limit, 200))
+			writeJSON(w, protocol.SessionLogs{Records: matched[max(0, len(matched)-pageSize):]})
+		}, protocol.ToolGetLogs)
+		h.start(t)
+		now := time.Now().UTC().Truncate(time.Second)
+		rec := func(offset time.Duration, body string) protocol.LogRecord {
+			return protocol.LogRecord{Time: now.Add(offset).Format(time.RFC3339Nano), Severity: "INFO", App: "chat", Body: body}
+		}
+		all = []protocol.LogRecord{
+			rec(-60*time.Minute, "at-start"), rec(-45*time.Minute, "tied-a"), rec(-45*time.Minute, "tied-b"),
+			rec(-30*time.Minute, "mid"), rec(-10*time.Minute, "recent"), rec(-1*time.Minute, "newest"),
+		}
+		wantOrder := func(got string, lines ...string) {
+			t.Helper()
+			prev := -1
+			for _, want := range lines {
+				if idx := strings.Index(got, want); strings.Count(got, want) != 1 || idx <= prev {
+					t.Fatalf("output = %q, want %q once in order", got, want)
+				} else {
+					prev = idx
+				}
+			}
+		}
+
+		cursor := now.Add(-30 * time.Minute).Format(time.RFC3339Nano)
+		for _, tc := range []struct {
+			args, want                       []string
+			forbid, wantStderr, forbidStderr string
+			minRequests                      int
+		}{
+			{[]string{"--since", "60m"}, []string{"at-start\n", "tied-a\n", "tied-b\n", "mid\n", "recent\n", "newest\n"}, "", "", "older logs exist", 4},
+			{[]string{"--since", "60m", "--limit", "3"}, []string{"mid\n", "recent\n", "newest\n"}, "tied-b", "--since " + now.Add(-60*time.Minute).Format(time.RFC3339Nano) + " --before " + cursor, "", 2},
+			{[]string{"--since", "60m", "--limit", "4"}, []string{"tied-b\n", "mid\n", "recent\n", "newest\n"}, "tied-a", "Increase --limit", "--before ", 2},
+			{[]string{"--since", "60m", "--before", cursor}, []string{"at-start\n", "tied-a\n", "tied-b\n"}, "mid\n", "", "older logs exist", 2},
+		} {
+			requests = nil
+			var out, stderr bytes.Buffer
+			ok(t, executeCommand(t.Context(), append([]string{"logs", "chat", "--env", "prod"}, tc.args...), &out, &stderr, h.run))
+			wantOrder(out.String(), tc.want...)
+			if tc.forbid != "" && strings.Contains(out.String(), tc.forbid) ||
+				tc.wantStderr != "" && !strings.Contains(stderr.String(), tc.wantStderr) ||
+				tc.forbidStderr != "" && strings.Contains(stderr.String(), tc.forbidStderr) ||
+				len(requests) < tc.minRequests || slices.ContainsFunc(requests[1:], func(r logsRequest) bool { return r.Since != requests[0].Since }) {
+				t.Fatalf("%v: out=%q stderr=%q requests=%+v", tc.args, out.String(), stderr.String(), requests)
+			}
+		}
+
+		all = []protocol.LogRecord{rec(-4*time.Second, "omitted"), rec(-2*time.Second, "kept"), rec(-1*time.Second, "latest")}
+		ctx, cancel := context.WithCancel(t.Context())
+		followed := &observedOutput{onWrite: func(text string) {
+			if strings.Contains(text, "live") {
+				cancel()
+			} else if len(all) == 3 {
+				all = append(all, rec(0, "live"))
+			}
+		}}
+		if err := executeCommand(ctx, []string{"logs", "chat", "--env", "prod", "--since", "60m", "--limit", "2", "-f"}, followed, nil, h.run); !errors.Is(err, context.Canceled) {
+			t.Fatalf("truncated follow = %v", err)
+		}
+		wantOrder(followed.String(), "kept\n", "latest\n", "live\n")
+		if strings.Contains(followed.String(), "omitted") {
+			t.Fatalf("truncated follow replayed omitted log: %q", followed.String())
+		}
+
+		for _, bad := range [][]string{{"logs", "--env", "prod", "--limit", "0"}, {"logs", "--env", "prod", "--before", "bad"}, {"logs", "--env", "prod", "--before", cursor, "-f"}} {
+			if err := executeCommand(t.Context(), bad, nil, nil, h.run); err == nil {
+				t.Fatalf("holon %v succeeded unexpectedly", bad)
+			}
+		}
+	})
+}
+
 func TestAppCommands(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const official, acme = protocol.MCPRegistryOrigin, "https://registry.acme.example"

@@ -201,13 +201,22 @@ func newDevCommand(config *commandConfig) *cobra.Command {
 }
 
 func newLogsCommand(config *commandConfig) *cobra.Command {
-	var since string
+	var since, before string
+	var limit int
 	var follow bool
 	cmd := withScope(&cobra.Command{
 		Use: "logs [APP]", Short: "Show what apps write to stdout and stderr, and each MCP call", Args: cobra.MaximumNArgs(1),
 		Long:    "Show what an app, or every app, writes to stdout and stderr, with Holon's record of each MCP call. " + singleDevelopmentSession,
 		Example: "  # The development session's logs\n  holon logs chat\n\n  # Production, from the last hour on, then as they arrive\n  holon logs chat --env prod --since 1h -f\n\n  # Every app in one development session\n  holon logs --session my-session",
 	}, func(cmd *cobra.Command, _ []string, scope configurationScope) error {
+		if limit < 1 {
+			return errors.New("--limit must be at least 1")
+		}
+		if before != "" {
+			if _, err := time.Parse(time.RFC3339Nano, before); err != nil {
+				return errors.New("--before must be an RFC 3339 time")
+			}
+		}
 		return withClient(cmd, config, func(manager *Client) error {
 			input := protocol.SessionLogsRequest{Session: string(scope), App: cmd.Flags().Arg(0), Since: since}
 			if scope == "" {
@@ -217,19 +226,14 @@ func newLogsCommand(config *commandConfig) *cobra.Command {
 				}
 				input.Session = session.Name
 			}
-			if follow {
-				return manager.StreamLogs(cmd.Context(), input, cmd.OutOrStdout())
-			}
-			var logs protocol.SessionLogs
-			if err := manager.Call(cmd.Context(), ControlPlane(input.Session), protocol.ToolGetLogs, input, &logs); err != nil {
-				return err
-			}
-			_, err := writeLogs(cmd.OutOrStdout(), logs.Records, nil)
-			return err
+			return manager.logs(cmd.Context(), logsRequest{SessionLogsRequest: input, Before: before, Limit: limit}, follow, cmd.OutOrStdout(), cmd.ErrOrStderr())
 		})
 	})
 	cmd.Flags().StringVar(&since, "since", "", "Start this duration ago or at this RFC 3339 time (default 15m)")
+	cmd.Flags().StringVar(&before, "before", "", "Read records strictly before this RFC 3339 time")
+	cmd.Flags().IntVar(&limit, "limit", 1000, "Maximum number of log records to return")
 	cmd.Flags().BoolVarP(&follow, "follow", "f", false, "Keep showing logs as they arrive")
+	cmd.MarkFlagsMutuallyExclusive("follow", "before")
 	return cmd
 }
 
