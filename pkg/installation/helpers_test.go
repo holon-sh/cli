@@ -120,10 +120,6 @@ func (f *controlFixtures) onMatch(match map[string]string, handler http.HandlerF
 	f.entries = append(f.entries, controlFixture{tools, match, handler})
 }
 
-var codeByStatus = map[int]string{
-	403: "forbidden", 404: "not_found", 409: "conflict", 412: "precondition_failed",
-}
-
 func (f *controlFixtures) find(name string, args map[string]any) http.HandlerFunc {
 	for _, specific := range []bool{true, false} {
 		for _, fx := range slices.Backward(f.entries) {
@@ -189,8 +185,8 @@ func newControlFixtures(t *testing.T, mux *http.ServeMux) *controlFixtures {
 			return
 		}
 		if rec.Code >= 400 {
-			code := codeByStatus[rec.Code]
-			if code == "" {
+			code := strings.ReplaceAll(strings.ToLower(http.StatusText(rec.Code)), " ", "_")
+			if statusByCode[code] != rec.Code {
 				t.Fatalf("unexpected fixture status %d", rec.Code)
 			}
 			writeJSON(w, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": mcp.CallToolResult{
