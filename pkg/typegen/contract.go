@@ -386,10 +386,42 @@ func schemaChanged(before, after json.RawMessage, breakingOnly, output bool) boo
 	if !breakingOnly {
 		return !reflect.DeepEqual(oldRoot, newRoot)
 	}
+	if oldErr != nil || newErr != nil {
+		return true
+	}
 	if output {
 		oldRoot, newRoot = newRoot, oldRoot
 	}
-	return oldErr != nil || newErr != nil || !subsumes(oldRoot, newRoot, output)
+	if oldRoot == false || newRoot == true || reflect.DeepEqual(oldRoot, newRoot) {
+		return false
+	}
+	return hasUnsafeRef(oldRoot) || hasUnsafeRef(newRoot) || !subsumes(oldRoot, newRoot, output)
+}
+
+func hasUnsafeRef(root any) bool {
+	atRoot := true
+	var hasRef, nestedID, badRef bool
+	eachSchema(root, func(v map[string]any) {
+		isRoot := atRoot
+		atRoot = false
+		if badRef {
+			return
+		}
+		if !isRoot && (v["$id"] != nil || v["id"] != nil) {
+			nestedID = true
+		}
+		if v["$dynamicRef"] != nil || v["$recursiveRef"] != nil {
+			badRef = true
+			return
+		}
+		if ref, ok := v["$ref"]; ok {
+			hasRef = true
+			if s, ok := ref.(string); !ok || !strings.HasPrefix(s, "#/$defs/") && !strings.HasPrefix(s, "#/definitions/") {
+				badRef = true
+			}
+		}
+	})
+	return badRef || hasRef && nestedID
 }
 
 func subsumes(sub, sup any, output bool) bool {
