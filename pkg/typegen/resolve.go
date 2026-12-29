@@ -480,12 +480,12 @@ func runServer(ctx context.Context, toolingDir func() (string, error), s *prepar
 var hermetic = []string{"PYTHONDONTWRITEBYTECODE=1", "GOWORK=off", "GOFLAGS=-buildvcs=false", "PWD="}
 
 func runGo(ctx context.Context, s *preparedSource, o Options) (*Served, error) {
-	if err := checkGoMod(s.origin); err != nil {
-		return nil, err
-	}
 	program, err := exec.LookPath("go")
 	if err != nil {
 		return nil, &missingPackage{language: "go", name: "go", diagnostic: err.Error()}
+	}
+	if err := checkGoMod(ctx, program, s.origin); err != nil {
+		return nil, err
 	}
 	dir, err := os.MkdirTemp(os.Getenv("GOTMPDIR"), "holon-types-")
 	if err != nil {
@@ -712,10 +712,10 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 		var extra []string
 		switch language {
 		case "go":
-			if err := checkGoMod(dir); err != nil {
+			program = "go"
+			if err := checkGoMod(ctx, program, dir); err != nil {
 				return err
 			}
-			program = "go"
 		case "typescript":
 			if findUp(dir, "tsconfig.json") == "" {
 				return fmt.Errorf("%s: no tsconfig.json here or in a parent directory; checking a project needs one", dir)

@@ -479,38 +479,23 @@ func RunsFromSource(dir string) bool {
 }
 
 // checkGoMod refuses a module outside dir in place of a required one, because a deploy uploads dir alone.
-func checkGoMod(dir string) error {
-	if abs, err := filepath.Abs(dir); err == nil {
-		dir = abs
-	}
-	name := filepath.Join(dir, "go.mod")
-	data, err := readOptional(name)
-	if err != nil || data == nil || vendored(dir) {
-		return err
-	}
-	file, err := modfile.Parse(name, data, nil)
+func checkGoMod(ctx context.Context, program, dir string) error {
+	const replaced = `{{with .Module}}{{with .Replace}}{{if and $.Module.Dir (not .Version)}}{{$.Module.Path}}{{"\t"}}{{.Path}}{{"\t"}}{{$.Module.Dir}}{{end}}{{end}}{{end}}`
+	root, err := filepath.Abs(dir)
 	if err != nil {
 		return err
 	}
-	for _, r := range file.Replace {
-		target := filepath.Join(dir, r.New.Path)
-		if _, err := os.Stat(target); modfile.IsDirectoryPath(r.New.Path) && (!filepath.IsLocal(r.New.Path) || err == nil && !clientutil.PathInside(target, dir)) {
-			return fmt.Errorf("%s: replace %s => %s escapes the application directory", name, r.Old.Path, r.New.Path)
+	var stdout, stderr bytes.Buffer
+	if err := commandenv.RunStreaming(ctx, dir, program, []string{"list", "-e", "-deps", "-f", replaced, "."}, append(os.Environ(), hermetic...), &stdout, &stderr); err != nil {
+		return fmt.Errorf("%s: %w\n%s", dir, err, &stderr)
+	}
+	for line := range strings.Lines(stdout.String()) {
+		module := strings.Split(strings.TrimSpace(line), "\t")
+		if !filepath.IsLocal(module[1]) || !clientutil.PathInside(module[2], root) {
+			return fmt.Errorf("%s: replace %s => %s escapes the application directory", filepath.Join(dir, "go.mod"), module[0], module[1])
 		}
 	}
 	return nil
-}
-
-func vendored(dir string) bool {
-	if !IsFile(filepath.Join(dir, "vendor", "modules.txt")) {
-		return false
-	}
-	rules, err := resolvedRules(dir)
-	if err != nil {
-		return false
-	}
-	ignored, _, err := rules.Ignored(filepath.Join(rules.root, "vendor", "modules.txt"), false)
-	return err == nil && !ignored
 }
 
 func goRequires(dir string, modules ...string) (bool, error) {
