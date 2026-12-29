@@ -113,17 +113,12 @@ func AdaptRuntime(ctx context.Context, repository oras.Target, image *Image, opt
 // getopt options across Entrypoint and Cmd so /mcp-bridge runs the stdio server
 // directly as PID 1 without non-PID-1 tini warnings or leftover wrapper flags.
 func stripTiniCommand(entrypoint, cmd []string) ([]string, []string) {
-	if len(entrypoint) == 0 {
-		return nil, cmd
-	}
-	switch path.Base(entrypoint[0]) {
-	case "tini", "tini-static":
-	default:
+	if len(entrypoint) == 0 || !slices.Contains([]string{"tini", "tini-static"}, path.Base(entrypoint[0])) {
 		return entrypoint, cmd
 	}
 	combined := slices.Concat(entrypoint, cmd)
 	i := 1
-	for i < len(combined) {
+	for ; i < len(combined); i++ {
 		arg := combined[i]
 		if arg == "--" {
 			i++
@@ -133,20 +128,9 @@ func stripTiniCommand(entrypoint, cmd []string) ([]string, []string) {
 			break
 		}
 		if strings.HasPrefix(arg, "--") {
-			i++
 			continue
 		}
-		consumedNext := false
-		for j := 1; j < len(arg); j++ {
-			if arg[j] == 'e' || arg[j] == 'p' {
-				if j+1 == len(arg) {
-					i += 2
-					consumedNext = true
-				}
-				break
-			}
-		}
-		if !consumedNext {
+		if j := strings.IndexAny(arg[1:], "ep"); j >= 0 && j+2 == len(arg) {
 			i++
 		}
 	}

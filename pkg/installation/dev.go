@@ -1,23 +1,32 @@
 package installation
 
 import (
+	"archive/tar"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/fsnotify/fsnotify"
+	"github.com/klauspost/compress/zstd"
+	"github.com/moby/patternmatcher"
+	"github.com/opencontainers/go-digest"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
 	"github.com/holon-sh/cli/internal/manifest"
 	"github.com/holon-sh/cli/pkg/typegen"
@@ -258,7 +267,6 @@ type devLoop struct {
 	session            protocol.SessionResponse
 	attached           bool // the run goes on once the apps are ready, and sends their saves
 	unapplied, rollout bool
-	knownBlobs         map[string]map[string]bool
 	sent               map[string]heldSource
 	dirty, failed      map[string]bool
 	contracts          map[string]heldContract
@@ -273,11 +281,9 @@ type heldContract struct {
 
 // heldSource is what an app's pod was last sent. It is empty for an app that an earlier run sent.
 type heldSource struct {
-	page            bool   // whether the pod was asked for the page
-	mount           string // where the pod was asked to serve it
-	effectiveDigest string // digests the runtime-effective tree (excluding type-only files)
-	filteredTree    runtimecontract.TreeManifest
-	started         string
+	page                      bool   // whether the pod was asked for the page
+	mount                     string // where the pod was asked to serve it
+	files, pageFiles, started string
 }
 
 type sessionRead struct {
@@ -521,7 +527,6 @@ func (d *devLoop) apply(ctx context.Context) (bool, bool, error) {
 	d.manifest = resolved
 	d.apps = apps
 	maps.DeleteFunc(d.sent, func(name string, _ heldSource) bool { return d.local(name) == nil })
-	maps.DeleteFunc(d.knownBlobs, func(name string, _ map[string]bool) bool { return d.local(name) == nil })
 	d.recordSession()
 	return true, true, nil
 }
@@ -761,60 +766,55 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	if err := checkSourceEntry(app, userDir); err != nil {
 		return false, err
 	}
-	tree, err := buildSourceTree(ctx, userDir, genDir)
-	if err != nil {
-		return false, err
-	}
-	plan, err := recipe.PlanTree(tree.manifest, tree.openBlob, recipe.Development)
+	steps, err := recipe.Read(os.DirFS(userDir), recipe.Development)
 	if err != nil {
 		return false, fmt.Errorf("%s: %w", app.Name, err)
 	}
 	// The pod restarts the app for a page it is asked to build, so an app without a page does not ask. A mount asks it to
 	// serve the page instead, for as long as the page is being developed.
-	wantPage := own != nil && len(plan.Build) != 0
+	wantPage := own != nil && len(steps.Build) != 0
 	mount := ""
-	if d.attached && wantPage && len(plan.Serve) != 0 {
+	if d.attached && wantPage && len(steps.Serve) != 0 {
 		mount = browserURL("", app.resolved.App)
 	}
-	filteredTree, err := filterTypeOnlyTree(tree.manifest)
+	files, err := listSource(userDir, genDir)
 	if err != nil {
 		return false, err
 	}
-	effectiveDigest, err := filteredTree.Digest()
+	appDigest, pageDigest, err := digestSource(ctx, files, steps.Page)
 	if err != nil {
 		return false, err
 	}
 	last := d.sent[app.Name]
-	if last.effectiveDigest != "" && last.page == wantPage && last.mount == mount && last.effectiveDigest == effectiveDigest {
+	next := heldSource{page: wantPage, mount: mount, files: appDigest, pageFiles: pageDigest, started: last.started}
+	if next == last {
 		return false, nil
 	}
 	// Neither the app's contract nor its hook depends on what only the page is made from.
-	pageOnly := last.effectiveDigest != "" && last.page == wantPage && last.mount == mount &&
-		recipe.IsPageOnlyChange(plan, last.filteredTree, filteredTree)
+	last.pageFiles = next.pageFiles
+	pageOnly := next == last
 	status := "building"
 	if pageOnly {
 		status = "updating page"
 	}
-	header := runtimecontract.SyncHeader{
-		Tree:           tree.manifest,
-		TreeDigest:     tree.digest,
-		Page:           wantPage,
-		Mount:          mount,
-		Hook:           len(plan.PreDeployHook) != 0 && !pageOnly && last.started != fp,
-		WaitCheckpoint: !d.attached,
+	opts := syncOptions{
+		page:           wantPage,
+		mount:          mount,
+		hook:           len(steps.Hook) != 0 && !pageOnly && last.started != fp,
+		waitCheckpoint: !d.attached,
 	}
-	next := heldSource{
-		page:            wantPage,
-		mount:           mount,
-		effectiveDigest: effectiveDigest,
-		filteredTree:    filteredTree,
-		started:         fp,
+	next.started = fp
+	archive, err := packSourceArchive(ctx, files, true)
+	if err != nil {
+		return false, err
 	}
+	defer archive.remove()
+
 	d.output.building(app.Name, status)
 	delete(d.sent, app.Name)
-	reply, err := d.syncApp(ctx, app.Name, header, tree)
+	reply, err := d.syncApp(ctx, app.Name, archive, opts)
 	if err != nil {
-		if targets, _ := typegen.DeclaredTargets(userDir); own == d.contracts[app.Name].served && header.Page && header.Mount == "" && last.started != fp && slices.Contains(targets, typegen.TargetUI) {
+		if targets, _ := typegen.DeclaredTargets(userDir); own == d.contracts[app.Name].served && opts.page && opts.mount == "" && last.started != fp && slices.Contains(targets, typegen.TargetUI) {
 			_, alone := d.reloadApp(ctx, app, nil)
 			err = cmp.Or(alone, err)
 		}
@@ -823,4 +823,249 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	d.sent[app.Name] = next
 	_, _ = io.WriteString(d.output.logs(), reply.Output)
 	return !pageOnly, nil
+}
+
+type sourceFile struct {
+	mode      fs.FileMode
+	path      string
+	held      string // symlink target, or sha256 digest after digestSource
+	size      int64
+	generated bool
+}
+
+type packedArchive struct {
+	ocispec.Descriptor
+	file string
+}
+
+func (a packedArchive) remove() { _ = os.Remove(a.file) }
+
+func listSource(userRoot, genRoot string) (map[string]sourceFile, error) {
+	files := map[string]sourceFile{}
+	walk := func(root string, generated bool) error {
+		if root == "" {
+			return nil
+		}
+		return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || generated && d.IsDir() {
+				return err
+			}
+			rel, _ := filepath.Rel(root, p)
+			if rel = filepath.ToSlash(rel); rel == "." || rel == runtimecontract.SourcePlanPath {
+				return nil
+			}
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			switch info.Mode().Type() {
+			case fs.ModeDir:
+				files[rel] = sourceFile{mode: fs.ModeDir | 0o755, path: p}
+			case fs.ModeSymlink:
+				target, err := os.Readlink(p)
+				if err != nil {
+					return err
+				}
+				files[rel] = sourceFile{mode: fs.ModeSymlink | 0o644, path: p, held: filepath.ToSlash(target), generated: generated}
+			case 0:
+				perm := fs.FileMode(0o644)
+				if info.Mode().Perm()&0o100 != 0 {
+					perm = 0o755
+				}
+				files[rel] = sourceFile{mode: perm, path: p, size: info.Size(), generated: generated}
+				if generated {
+					for dir := path.Dir(rel); dir != "."; dir = path.Dir(dir) {
+						if _, exists := files[dir]; !exists {
+							files[dir] = sourceFile{mode: fs.ModeDir | 0o755}
+						}
+					}
+				}
+			default:
+				return fmt.Errorf("unsupported source entry %s", rel)
+			}
+			return nil
+		})
+	}
+	if err := walk(userRoot, false); err != nil {
+		return nil, err
+	}
+	return files, walk(genRoot, true)
+}
+
+func digestSource(ctx context.Context, files map[string]sourceFile, page []string) (app, pageFiles string, err error) {
+	pageMatcher, pErr := patternmatcher.New(page)
+	typeMatcher, tErr := patternmatcher.New(typegen.TypeOnly)
+	if err = cmp.Or(pErr, tErr); err != nil {
+		return "", "", err
+	}
+	digests := map[bool]digest.Digester{false: digest.SHA256.Digester(), true: digest.SHA256.Digester()}
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		if err := ctx.Err(); err != nil {
+			return "", "", err
+		}
+		file := files[name]
+		if file.mode.IsRegular() {
+			f, err := os.Open(file.path)
+			if err != nil {
+				return "", "", err
+			}
+			sum, hashErr := digest.SHA256.FromReader(f)
+			if err := errors.Join(hashErr, f.Close()); err != nil {
+				return "", "", err
+			}
+			file.held = sum.String()
+			files[name] = file
+		}
+		if file.generated {
+			if skip, err := typeMatcher.MatchesOrParentMatches(name); err != nil || skip {
+				if err != nil {
+					return "", "", err
+				}
+				continue
+			}
+		}
+		inPage, err := pageMatcher.MatchesOrParentMatches(name)
+		if err != nil {
+			return "", "", err
+		}
+		_, _ = fmt.Fprintf(digests[inPage].Hash(), "%q %v %q %t\n", name, file.mode, file.held, file.generated)
+	}
+	return digests[false].Digest().String(), digests[true].Digest().String(), nil
+}
+
+func packSourceArchive(ctx context.Context, files map[string]sourceFile, includePlan bool) (archive packedArchive, err error) {
+	file, err := os.CreateTemp("", "holon-source-")
+	if err != nil {
+		return archive, err
+	}
+	archive.file = file.Name()
+	defer func() {
+		if err = errors.Join(err, file.Close()); err != nil {
+			archive.remove()
+		}
+	}()
+
+	digester := digest.SHA256.Digester()
+	enc, err := zstd.NewWriter(io.MultiWriter(file, digester.Hash()), zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedFastest))
+	if err != nil {
+		return archive, err
+	}
+	tw := tar.NewWriter(enc)
+	paths := make([]string, 0, len(files)+1)
+	var generated []string
+	for p, f := range files {
+		paths = append(paths, p)
+		if f.generated {
+			generated = append(generated, p)
+		}
+	}
+	var planBytes []byte
+	if includePlan {
+		slices.Sort(generated)
+		if planBytes, err = json.Marshal(runtimecontract.SourcePlan{Generated: generated}); err != nil {
+			return archive, err
+		}
+		paths = append(paths, runtimecontract.SourcePlanPath)
+	}
+	slices.SortFunc(paths, func(a, b string) int {
+		ka, kb := a, b
+		if files[a].mode.IsDir() {
+			ka += "/"
+		}
+		if files[b].mode.IsDir() {
+			kb += "/"
+		}
+		return strings.Compare(ka, kb)
+	})
+	epoch := time.Unix(0, 0).UTC()
+	for _, p := range paths {
+		if err = ctx.Err(); err != nil {
+			break
+		}
+		if p == runtimecontract.SourcePlanPath {
+			if err = tw.WriteHeader(&tar.Header{Name: p, Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(planBytes)), ModTime: epoch}); err == nil {
+				_, err = tw.Write(planBytes)
+			}
+		} else {
+			f := files[p]
+			hdr := &tar.Header{Name: p, Mode: int64(f.mode.Perm()), ModTime: epoch}
+			switch f.mode.Type() {
+			case fs.ModeDir:
+				hdr.Typeflag, hdr.Name = tar.TypeDir, p+"/"
+				err = tw.WriteHeader(hdr)
+			case fs.ModeSymlink:
+				hdr.Typeflag, hdr.Linkname = tar.TypeSymlink, f.held
+				err = tw.WriteHeader(hdr)
+			default:
+				hdr.Typeflag, hdr.Size = tar.TypeReg, f.size
+				if err = tw.WriteHeader(hdr); err == nil {
+					if src, openErr := os.Open(f.path); openErr != nil {
+						err = openErr
+					} else {
+						n, copyErr := io.Copy(tw, io.LimitReader(src, f.size))
+						err = errors.Join(copyErr, src.Close())
+						if err == nil && n != f.size {
+							err = fmt.Errorf("source file %s changed size while archiving", p)
+						}
+					}
+				}
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	if err = errors.Join(err, tw.Close(), enc.Close()); err != nil {
+		return archive, err
+	}
+	archive.MediaType, archive.Digest = runtimecontract.SourceMediaType, digester.Digest()
+	archive.Size, err = file.Seek(0, io.SeekCurrent)
+	return archive, err
+}
+
+type syncOptions struct {
+	page, hook, waitCheckpoint bool
+	mount                      string
+}
+
+func (d *devLoop) syncApp(ctx context.Context, app string, archive packedArchive, opts syncOptions) (runtimecontract.SyncReply, error) {
+	defer d.output.measure(app, "sync")()
+	reply, err := d.manager.postSync(ctx, d.session.Name, app, archive, opts)
+	if failure, ok := errors.AsType[*httpError](err); ok &&
+		failure.StatusCode == http.StatusServiceUnavailable &&
+		failure.Code != "storage_exhausted" {
+		return d.manager.postSync(ctx, d.session.Name, app, archive, opts)
+	}
+	return reply, err
+}
+
+func (m *Client) postSync(ctx context.Context, session, app string, archive packedArchive, opts syncOptions) (runtimecontract.SyncReply, error) {
+	token, err := m.bearerToken(ctx, "")
+	if err != nil {
+		return runtimecontract.SyncReply{}, err
+	}
+	file, err := os.Open(archive.file)
+	if err != nil {
+		return runtimecontract.SyncReply{}, err
+	}
+	defer func() { _ = file.Close() }()
+	q := url.Values{}
+	if opts.page {
+		q.Set("page", "1")
+	}
+	if opts.mount != "" {
+		q.Set("mount", opts.mount)
+	}
+	if opts.hook {
+		q.Set("hook", "1")
+	}
+	if opts.waitCheckpoint {
+		q.Set("waitCheckpoint", "1")
+	}
+	endpoint := path.Join(protocol.APIPathSessions, session, "apps", app, "source")
+	if encoded := q.Encode(); encoded != "" {
+		endpoint += "?" + encoded
+	}
+	var reply runtimecontract.SyncReply
+	return reply, m.send(ctx, protocol.DevHost, http.MethodPost, endpoint, token, runtimecontract.SourceMediaType, file, archive.Size, 5*time.Minute, maxHTTPBody, &reply)
 }

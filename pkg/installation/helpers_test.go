@@ -15,7 +15,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -37,6 +36,7 @@ import (
 	sharedcli "github.com/holon-sh/cli/pkg/cli"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/ociimage"
+	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
 )
@@ -581,36 +581,27 @@ func (r *imageRegistry) release(t *testing.T, app string) ocispec.Descriptor {
 type buildCall struct {
 	spec      runtimecontract.BuildSpec
 	files     map[string][]byte
-	userFiles map[string][]byte
-	generated map[string]bool
-	plan      runtimecontract.CheckpointPlan
 	image     ocispec.Descriptor
 	manifests []ocispec.Descriptor
 }
 
-// readSourceRequest reads what r asks an app's pod or build API to do.
-func readSourceRequest[T any](t *testing.T, r *http.Request) (request T) {
-	t.Helper()
-	if kind := r.Header.Get(protocol.HeaderContentType); kind != protocol.MIMEApplicationJSON {
-		t.Errorf("request to %s has a %q body", r.URL.Path, kind)
-	}
-	data, err := io.ReadAll(r.Body)
-	if err = cmp.Or(err, protocol.DecodeJSONStrict(data, &request)); err != nil {
-		t.Errorf("request to %s: %v", r.URL.Path, err)
-	}
-	return request
+type buildFixture struct {
+	failure     string
+	result      *runtimecontract.BuildResult
+	resultByApp map[string]*runtimecontract.BuildResult
+	duringBuild func()
+	mu          sync.Mutex
+	sessions    int
+	deleted     int
+	running     []protocol.App
+	calls       []buildCall
 }
 
-type buildFixture struct {
-	failure                     string
-	contractResult, checkResult *runtimecontract.BuildResult
-	contractByApp               map[string]*runtimecontract.BuildResult
-	duringAssemble              func()
-	cached                      bool
-	mu                          sync.Mutex
-	sessions, deleted           int
-	running                     []protocol.App
-	calls                       []buildCall
+func contractDocJSON(t *testing.T, app, servedJSON string) json.RawMessage {
+	t.Helper()
+	var served typegen.Served
+	ok(t, json.Unmarshal([]byte(servedJSON), &served))
+	return must(served.Document(app))(t).Data
 }
 
 func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
@@ -619,15 +610,6 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 	session := protocol.SessionResponse{
 		Name: inspectSessionName, UID: "inspect-uid", Revision: "1", Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: "True"}},
 	}
-	t.Cleanup(func() {
-		contracts := map[string]buildCall{}
-		for _, call := range f.calls {
-			if contract, read := contracts[call.spec.App]; read && call.spec.Assemble {
-				sameProject(t, call.spec.App, contract.userFiles, call.userFiles)
-			}
-			contracts[call.spec.App] = call
-		}
-	})
 	h.control.on(func(w http.ResponseWriter, r *http.Request) {
 		assertOrigin(t, r, "dev."+testHost)
 		var req protocol.AppsRequest
@@ -666,124 +648,56 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 		writeJSON(w, protocol.DeleteSessionResult{Deleted: true})
 	}, protocol.ToolGetSession, protocol.ToolDeleteSession)
 	h.mux.HandleFunc("POST "+runtimecontract.BuildsPath, func(w http.ResponseWriter, r *http.Request) {
-		spec := readSourceRequest[runtimecontract.BuildSpec](t, r)
-		call := unpackBuildArchive(t, h.registry.blob(t, spec.App, spec.SourceDigest), spec)
-		for _, arg := range spec.Run {
-			if strings.HasPrefix(arg, ".holon/") && call.files[arg] == nil {
-				t.Errorf("build of %s runs %s, which its source archive lacks", spec.App, arg)
-			}
+		if kind := r.Header.Get(protocol.HeaderContentType); kind != protocol.MIMEApplicationJSON {
+			t.Errorf("build request has %q body", kind)
 		}
-		var reply runtimecontract.BuildResult
-		if !spec.Assemble {
-			if custom := cmp.Or(f.contractByApp[spec.App], f.contractResult); custom != nil {
-				reply = *custom
-			} else {
-				reply = runtimecontract.BuildResult{Stdout: servedContract}
-			}
-		} else {
-			if f.duringAssemble != nil {
-				f.duringAssemble()
-			}
-			if f.failure != "" {
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = io.WriteString(w, f.failure)
-				return
-			}
-			if f.checkResult != nil && f.checkResult.ExitCode != 0 {
-				reply = *f.checkResult
-			} else {
-				archs := spec.Architectures
-				if len(archs) == 0 {
-					archs = []string{"amd64"}
-				}
-				call.image, call.manifests = h.registry.addMultiArchImage("holon/upload/"+spec.App, ocispec.ImageConfig{Labels: spec.Labels}, appartifact.FrozenBy, archs)
-				reply = runtimecontract.BuildResult{
-					Image:  call.image.Digest.String(),
-					Cached: f.cached,
-				}
-			}
+		var spec runtimecontract.BuildSpec
+		if data, err := io.ReadAll(r.Body); cmp.Or(err, protocol.DecodeJSONStrict(data, &spec)) != nil {
+			t.Errorf("build request: %v", cmp.Or(err, protocol.DecodeJSONStrict(data, &spec)))
+		}
+		call := buildCall{spec: spec, files: h.registry.overlay(t, spec.App, spec.SourceDigest)}
+		if _, hasPlan := call.files[runtimecontract.SourcePlanPath]; hasPlan {
+			t.Errorf("deploy archive for %s should not carry %s", spec.App, runtimecontract.SourcePlanPath)
 		}
 		f.mu.Lock()
 		f.calls = append(f.calls, call)
 		f.mu.Unlock()
+		if f.duringBuild != nil {
+			f.duringBuild()
+		}
+		if f.failure != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, f.failure)
+			return
+		}
+		reply := runtimecontract.BuildResult{}
+		if custom := cmp.Or(f.resultByApp[spec.App], f.result); custom != nil {
+			reply = *custom
+		}
+		if reply.ExitCode == 0 && reply.Error == "" {
+			archs := spec.Architectures
+			if len(archs) == 0 {
+				archs = []string{"amd64"}
+			}
+			if len(reply.Contract) == 0 {
+				reply.Contract = contractDocJSON(t, spec.App, servedContract)
+			}
+			repo := "holon/upload/" + spec.App
+			_, manifests := h.registry.addMultiArchImage(repo, ocispec.ImageConfig{Labels: spec.Labels}, appartifact.FrozenBy, archs)
+			docLayer := h.registry.add(repo, "blobs", ociimage.ContractMediaType, []byte(reply.Contract))
+			contractManifest := h.registry.addManifest(repo, ociimage.ContractMediaType, h.registry.add(repo, "blobs", ocispec.MediaTypeEmptyJSON, []byte("{}")), []ocispec.Descriptor{docLayer}, nil)
+			contractManifest.ArtifactType = ociimage.ContractMediaType
+			contractManifest.Platform = &ocispec.Platform{OS: "unknown", Architecture: "unknown"}
+			idx := h.registry.add(repo, "manifests", ocispec.MediaTypeImageIndex,
+				ociimage.IndexBytes("", append(slices.Clone(manifests), contractManifest), map[string]string{ociimage.DigestAnnotation: docLayer.Digest.String()}))
+			f.mu.Lock()
+			f.calls[len(f.calls)-1].image, f.calls[len(f.calls)-1].manifests = idx, manifests
+			f.mu.Unlock()
+			reply.Image = idx.Digest.String()
+		}
 		writeJSON(w, reply)
 	})
 	return f
-}
-
-func unpackBuildArchive(t *testing.T, raw []byte, spec runtimecontract.BuildSpec) buildCall {
-	t.Helper()
-	entries := readOverlay(t, raw)
-	call := buildCall{
-		spec:      spec,
-		files:     map[string][]byte{},
-		userFiles: map[string][]byte{},
-		generated: map[string]bool{},
-	}
-	var hasPlan bool
-	for _, entry := range entries {
-		name := strings.TrimSuffix(entry.Name, "/")
-		if name == runtimecontract.CheckpointPlanPath {
-			ok(t, json.Unmarshal(entry.held, &call.plan))
-			hasPlan = true
-			continue
-		}
-		call.files[name] = entry.held
-	}
-	if !hasPlan {
-		t.Errorf("build archive for %s is missing %s", spec.App, runtimecontract.CheckpointPlanPath)
-	}
-	for _, g := range call.plan.Generated {
-		call.generated[g] = true
-	}
-	tree := runtimecontract.TreeManifest{
-		Files:     map[string]runtimecontract.FileEntry{},
-		Generated: map[string]runtimecontract.FileEntry{},
-	}
-	for _, entry := range entries {
-		name := strings.TrimSuffix(entry.Name, "/")
-		if name == runtimecontract.CheckpointPlanPath {
-			continue
-		}
-		var fe runtimecontract.FileEntry
-		switch entry.Typeflag {
-		case tar.TypeDir:
-			fe = runtimecontract.FileEntry{Kind: runtimecontract.KindDir, Mode: 0o755}
-		case tar.TypeSymlink:
-			fe = runtimecontract.FileEntry{Kind: runtimecontract.KindSymlink, Mode: 0o644, Target: entry.Linkname}
-		default:
-			fe = runtimecontract.FileEntry{
-				Kind:   runtimecontract.KindFile,
-				Mode:   entry.FileInfo().Mode().Perm(),
-				Digest: digest.FromBytes(entry.held).String(),
-				Size:   int64(len(entry.held)),
-			}
-		}
-		if call.generated[name] {
-			tree.Generated[name] = fe
-		} else {
-			tree.Files[name] = fe
-			if entry.Typeflag != tar.TypeDir {
-				call.userFiles[name] = entry.held
-			}
-		}
-	}
-	computed, err := tree.Digest()
-	if err != nil {
-		t.Errorf("build archive tree for %s invalid: %v", spec.App, err)
-	} else if computed != spec.TreeDigest {
-		t.Errorf("build %s treeDigest = %s, archive digest = %s", spec.App, spec.TreeDigest, computed)
-	}
-	return call
-}
-
-// sameProject checks that the extraction and assembly source archives of a deploy
-// carry identical user project files (separated from generated files via .holon/plan.json).
-func sameProject(t *testing.T, app string, contract, assembled map[string][]byte) {
-	t.Helper()
-	if !reflect.DeepEqual(contract, assembled) {
-		t.Errorf("%s: a deploy sends user files %v, and then %v", app, slices.Sorted(maps.Keys(contract)), slices.Sorted(maps.Keys(assembled)))
-	}
 }
 
 // serveProduction holds the production session deployments write, which starts with the given apps.

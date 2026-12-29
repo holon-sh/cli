@@ -24,7 +24,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/klauspost/compress/zstd"
 	"github.com/opencontainers/go-digest"
 
 	"github.com/holon-sh/cli/internal/clientutil"
@@ -65,7 +64,6 @@ type reloadFixture struct {
 	changed                    chan struct{}
 	reads, contracts           int
 	lastRead, unready          string
-	podCAS                     map[string]map[string][]byte
 	reloads                    []sentSource
 	running                    map[string]sentSource
 	requests                   []request
@@ -81,10 +79,11 @@ type request struct {
 }
 
 type sentSource struct {
-	Session, App string
-	runtimecontract.SyncHeader
-	sentBlobs map[string][]byte // blobs transmitted in HSY1 frames on this request
-	files     map[string][]byte // materialized content from pod CAS for all paths in Tree
+	Session, App, Digest, Mount string
+	Page, Hook, WaitCheckpoint  bool
+	plan                        runtimecontract.SourcePlan
+	entries                     []overlayEntry
+	files                       map[string][]byte
 }
 
 func (f *reloadFixture) lock(fn func())       { f.mu.Lock(); defer f.mu.Unlock(); fn() }
@@ -118,7 +117,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 	h.grantHost = "dev." + testHost
 	f := &reloadFixture{
 		t: t, root: must(filepath.EvalSymlinks(t.TempDir()))(t), harness: h, ready: ready,
-		changed: make(chan struct{}), outside: servedContract, podCAS: map[string]map[string][]byte{},
+		changed: make(chan struct{}), outside: servedContract,
 	}
 	for _, some := range files {
 		testfiles.Write(t, f.root, some)
@@ -182,7 +181,6 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 			f.creates++
 			f.served = append(input.Apps, protocol.App{Name: "linear", Inherited: true, Remote: &protocol.Remote{URL: "https://linear.example/mcp"}})
 			f.running = map[string]sentSource{}
-			f.podCAS = map[string]map[string][]byte{}
 			if f.ambiguous {
 				panic(http.ErrAbortHandler)
 			}
@@ -225,110 +223,40 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 			intercept(w, r)
 			return
 		}
-		if ct := r.Header.Get(protocol.HeaderContentType); ct != runtimecontract.SyncMediaType {
-			t.Errorf("sync Content-Type = %q, want %q", ct, runtimecontract.SyncMediaType)
+		if ct := r.Header.Get(protocol.HeaderContentType); ct != runtimecontract.SourceMediaType {
+			t.Errorf("sync Content-Type = %q, want %q", ct, runtimecontract.SourceMediaType)
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		header, err := runtimecontract.ReadSyncHeader(r.Body)
+		raw, err := io.ReadAll(r.Body)
 		if err != nil {
-			t.Errorf("ReadSyncHeader: %v", err)
+			t.Errorf("read sync body: %v", err)
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		wanted := map[string]int64{}
-		for _, section := range []map[string]runtimecontract.FileEntry{header.Tree.Files, header.Tree.Generated} {
-			for _, e := range section {
-				if e.Kind == runtimecontract.KindFile {
-					wanted[e.Digest] = e.Size
-				}
-			}
-		}
-		sentBlobs := map[string][]byte{}
-		for {
-			frame, err := runtimecontract.NextSyncBlobFrame(r.Body)
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				t.Errorf("NextSyncBlobFrame: %v", err)
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			wantSize, referenced := wanted[frame.Digest]
-			if !referenced {
-				t.Errorf("unreferenced blob frame %s", frame.Digest)
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			var raw []byte
-			switch frame.Encoding {
-			case runtimecontract.BlobRaw:
-				raw, err = io.ReadAll(frame.Body)
-			case runtimecontract.BlobZstd:
-				var dec *zstd.Decoder
-				dec, err = zstd.NewReader(frame.Body, zstd.WithDecoderConcurrency(1))
-				if err == nil {
-					raw, err = io.ReadAll(dec)
-					dec.Close()
-				}
-			default:
-				t.Errorf("unsupported blob encoding %d", frame.Encoding)
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			if err != nil || int64(len(raw)) != wantSize || digest.FromBytes(raw).String() != frame.Digest {
-				t.Errorf("blob %s verification failed: err=%v len=%d want=%d", frame.Digest, err, len(raw), wantSize)
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			sentBlobs[frame.Digest] = raw
-		}
-
-		app := r.PathValue("app")
+		q := r.URL.Query()
 		sent := sentSource{
-			Session:    r.PathValue("id"),
-			App:        app,
-			SyncHeader: header,
-			sentBlobs:  sentBlobs,
-			files:      map[string][]byte{},
+			Session:        r.PathValue("id"),
+			App:            r.PathValue("app"),
+			Digest:         digest.FromBytes(raw).String(),
+			Page:           q.Get("page") == "1",
+			Mount:          q.Get("mount"),
+			Hook:           q.Get("hook") == "1",
+			WaitCheckpoint: q.Get("waitCheckpoint") == "1",
+			files:          map[string][]byte{},
+		}
+		for _, entry := range readOverlay(t, raw) {
+			name := strings.TrimSuffix(entry.Name, "/")
+			if name == runtimecontract.SourcePlanPath {
+				ok(t, json.Unmarshal(entry.held, &sent.plan))
+				continue
+			}
+			sent.entries = append(sent.entries, entry)
+			sent.files[name] = entry.held
 		}
 
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		cas := f.podCAS[app]
-		if cas == nil {
-			cas = map[string][]byte{}
-			f.podCAS[app] = cas
-		}
-		for dgst, data := range sentBlobs {
-			cas[dgst] = data
-		}
-		var missing []string
-		for dgst := range wanted {
-			if _, ok := cas[dgst]; !ok {
-				missing = append(missing, dgst)
-			}
-		}
-		slices.Sort(missing)
-		if len(missing) > 0 {
-			f.reloads = append(f.reloads, sent)
-			w.WriteHeader(http.StatusConflict)
-			writeJSON(w, runtimecontract.SyncReply{TreeDigest: header.TreeDigest, Missing: missing})
-			return
-		}
-		for _, section := range []map[string]runtimecontract.FileEntry{header.Tree.Files, header.Tree.Generated} {
-			for name, e := range section {
-				switch e.Kind {
-				case runtimecontract.KindFile:
-					sent.files[name] = cas[e.Digest]
-				case runtimecontract.KindSymlink:
-					sent.files[name] = []byte(e.Target)
-				case runtimecontract.KindDir:
-					sent.files[name] = nil
-				}
-			}
-		}
 		f.reloads = append(f.reloads, sent)
 		if answer := f.reload; answer != nil {
 			f.reload = nil
@@ -340,7 +268,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 			return
 		}
 		f.running[sent.App] = sent
-		writeJSON(w, runtimecontract.SyncReply{TreeDigest: header.TreeDigest, Output: installed})
+		writeJSON(w, runtimecontract.SyncReply{Digest: sent.Digest, Output: installed})
 	})
 	h.start(t)
 	f.record(h.run.Auth.HTTPClient)
@@ -591,8 +519,8 @@ func TestDevHasThePodServeThePage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			withReload(t, true, []map[string]string{pagedApp, tc.files}, func(t *testing.T, f *reloadFixture) {
 				started := f.reloadRequests()
-				if got := asks(started, ""); got != tc.start || !strings.Contains(f.stdout.String(), "\nReady\n") {
-					t.Fatalf("the start asked for %s, want %s; stdout=%q", got, tc.start, f.stdout.String())
+				if got := asks(started, ""); got != tc.start || !strings.Contains(f.stdout.String(), "\nReady\n") || slices.ContainsFunc(started, func(r sentSource) bool { return r.WaitCheckpoint }) {
+					t.Fatalf("the start asked for %s (waitCheckpoint=%t), want %s; stdout=%q", got, slices.ContainsFunc(started, func(r sentSource) bool { return r.WaitCheckpoint }), tc.start, f.stdout.String())
 				}
 				if tc.save == nil {
 					return
@@ -603,7 +531,7 @@ func TestDevHasThePodServeThePage(t *testing.T) {
 					t.Fatalf("a save of %v asked for %s, want %s; stderr=%q", tc.save, got, tc.asks, f.stderr.String())
 				}
 				f.lock(func() {
-					if pod := f.running["alpha"]; pod.TreeDigest != sent[len(sent)-1].TreeDigest {
+					if pod := f.running["alpha"]; pod.Digest != sent[len(sent)-1].Digest {
 						t.Fatalf("after a save of %v the pod runs %q", tc.save, pod.files)
 					}
 				})
@@ -695,191 +623,64 @@ func onDisk(t *testing.T, dir string) map[string]string {
 	return tree
 }
 
-func noise(kilobytes int) string {
-	data := make([]byte, kilobytes<<10)
-	_, _ = rand.NewChaCha8([32]byte{1}).Read(data)
-	return string(data)
-}
-
-func describeTree(t *testing.T, sent sentSource) map[string]string {
-	t.Helper()
+func describeArchive(sent sentSource) map[string]string {
 	tree := map[string]string{}
-	for _, section := range []map[string]runtimecontract.FileEntry{sent.Tree.Files, sent.Tree.Generated} {
-		for name, fe := range section {
-			entry := overlayEntry{Header: &tar.Header{Mode: int64(fe.NormalizedPerm())}}
-			switch fe.Kind {
-			case runtimecontract.KindDir:
-				entry.Typeflag = tar.TypeDir
-			case runtimecontract.KindSymlink:
-				entry.Typeflag, entry.held = tar.TypeSymlink, []byte(fe.Target)
-			default:
-				entry.held = sent.files[name]
-			}
-			tree[name] = entry.String()
-		}
+	for _, entry := range sent.entries {
+		tree[strings.TrimSuffix(entry.Name, "/")] = entry.String()
 	}
 	return tree
 }
 
-func TestDevSendsOnlyChangedBlobs(t *testing.T) {
-	const tools = "tools.py"
-	write := func(name, content string) func(*testing.T, string) {
-		return func(t *testing.T, dir string) { testfiles.Write(t, dir, map[string]string{name: content}) }
-	}
-	remove := func(names ...string) func(*testing.T, string) {
-		return func(t *testing.T, dir string) {
-			for _, name := range names {
-				ok(t, os.RemoveAll(filepath.Join(dir, name)))
-			}
-		}
-	}
-	type save struct {
-		change    func(t *testing.T, dir string)
-		wantBlobs []string // file contents expected to be transmitted as new HSY1 blob frames
-	}
-	for _, tc := range []struct {
-		name  string
-		files map[string]string
-		saves []save
-	}{
-		{name: "a changed file", saves: []save{{write(tools, "second"), []string{"0"}}, {write("script", "second"), []string{"second", "1"}}}},
-		{name: "a change that is taken back reuses known blobs", saves: []save{{write("script", "second"), []string{"second", "0"}}, {write("script", "first"), []string{"1"}}}},
-		{name: "a file in a new folder", saves: []save{{write("notes/today/x.md", "brand-new"), []string{"brand-new", "0"}}}},
-		{name: "a removed file and folder", saves: []save{{remove("docs/deep", "script"), []string{"0"}}}},
-		{name: "a folder in place of a file", saves: []save{{func(t *testing.T, dir string) { remove("script")(t, dir); write("script/run", "run-script")(t, dir) }, []string{"run-script", "0"}}}},
-		{name: "a file in place of a folder", saves: []save{{func(t *testing.T, dir string) { remove("docs")(t, dir); write("docs", "flat-file")(t, dir) }, []string{"flat-file", "0"}}}},
-		{name: "a link in place of a folder", saves: []save{{func(t *testing.T, dir string) {
-			remove("docs/deep")(t, dir)
-			ok(t, os.Symlink("../script", filepath.Join(dir, "docs/deep")))
-		}, []string{"0"}}}},
-		{name: "a folder in place of a link", saves: []save{{func(t *testing.T, dir string) { remove("latest")(t, dir); write("latest/a.md", "new-dir-file")(t, dir) }, []string{"new-dir-file", "0"}}}},
-		{name: "a link that points elsewhere", saves: []save{{func(t *testing.T, dir string) {
-			remove("latest")(t, dir)
-			ok(t, os.Symlink("docs/deep", filepath.Join(dir, "latest")))
-		}, []string{"0"}}}},
-		{name: "a file that becomes executable sends no duplicate blob", saves: []save{{func(t *testing.T, dir string) { ok(t, os.Chmod(filepath.Join(dir, "script"), 0o700)) }, []string{"0"}}}},
-		{name: "a user file under holon/ stays in Files separate from Generated", files: map[string]string{"alpha/holon/config.py": "CFG = 1\n"}, saves: []save{{write("holon/config.py", "CFG = 2\n"), []string{"CFG = 2\n", "0"}}}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				f := newReloadFixture(t, true, map[string]string{
-					manifestFileName: alphaManifest, "alpha/docs/a.md": "first", "alpha/docs/deep/b.md": "first", "alpha/docs/deep/c/d.md": "first", "alpha/script": "first",
-				}, pythonApp("alpha", "alpha", ""), tc.files)
-				dir := filepath.Join(f.root, "alpha")
-				ok(t, os.Symlink("docs", filepath.Join(dir, "latest")))
-				f.start()
-				defer func() { _ = f.stop() }()
-				f.watching()
-				for i, save := range tc.saves {
-					save.change(t, dir)
-					content := strconv.Itoa(i)
-					f.save(map[string]string{"alpha/" + tools: content}, "alpha: ready")
-					reloads := f.reloadRequests()
-					sent := reloads[len(reloads)-1]
-					wantDigests := make([]string, len(save.wantBlobs))
-					for j, body := range save.wantBlobs {
-						wantDigests[j] = digest.FromString(body).String()
-					}
-					slices.Sort(wantDigests)
-					gotDigests := slices.Sorted(maps.Keys(sent.sentBlobs))
-					if !slices.Equal(gotDigests, wantDigests) {
-						t.Errorf("save %d sent blob digests %q, want %q", i, gotDigests, wantDigests)
-					}
-					if _, inFiles := sent.Tree.Files["holon/config.py"]; tc.files["alpha/holon/config.py"] != "" && !inFiles {
-						t.Errorf("user file holon/config.py missing from Tree.Files")
-					}
-					if _, inGen := sent.Tree.Generated["holon/config.py"]; inGen {
-						t.Errorf("user file holon/config.py leaked into Tree.Generated")
-					}
-					if len(reloads) != i+2 {
-						t.Errorf("after save %d there were %d reloads, want %d", i, len(reloads), i+2)
-					}
-					if tree, disk := describeTree(t, sent), onDisk(t, dir); !reflect.DeepEqual(tree, disk) {
-						t.Errorf("after save %d the pod holds %q, want %q", i, tree, disk)
-					}
-				}
-			})
-		})
-	}
-}
+func TestDevSyncsSourceArchiveAndSeparatesGenerated(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newReloadFixture(t, true, map[string]string{
+			manifestFileName: alphaManifest, "alpha/docs/a.md": "first", "alpha/docs/deep/b.md": "first",
+			"alpha/script": "first", "alpha/holon/config.py": "CFG = 1\n",
+		}, pythonApp("alpha", "alpha", ""))
+		dir := filepath.Join(f.root, "alpha")
+		ok(t, os.Symlink("docs", filepath.Join(dir, "latest")))
+		f.start()
+		defer func() { _ = f.stop() }()
+		f.watching()
 
-func TestDevRecoversFromPodCASRestart(t *testing.T) {
-	withReload(t, true, []map[string]string{{"alpha/image": noise(60)}}, func(t *testing.T, f *reloadFixture) {
-		imageDigest := digest.FromString(testfiles.Read(t, f.root, "alpha/image")).String()
-
-		// Simulate a pod restart with a fresh empty /app/cas store.
-		f.lock(func() { f.podCAS["alpha"] = map[string][]byte{} })
-		before := len(f.reloadRequests())
-		var asks []string
-		for _, r := range f.requested(func() {
-			f.save(map[string]string{"alpha/tools.py": "second"}, "alpha: ready")
-		}) {
-			if strings.HasPrefix(r.what, "POST source") {
-				asks = append(asks, r.what)
-			}
-		}
-		if got := strings.Join(asks, ", "); got != "POST source 409, POST source 200" {
-			t.Fatalf("pod restart recovery requests = %s, want POST source 409, POST source 200", got)
-		}
-		reloads := f.reloadRequests()[before:]
-		if len(reloads) != 2 {
-			t.Fatalf("recovery sent %d syncs, want 2", len(reloads))
-		}
-		// First attempt sent only changed tools.py (not unchanged image); retry sent ONLY missing blobs including image.
-		if _, sentImage := reloads[0].sentBlobs[imageDigest]; sentImage {
-			t.Fatal("first attempt resent unchanged image blob before 409")
-		}
-		if _, sentImage := reloads[1].sentBlobs[imageDigest]; !sentImage {
-			t.Fatal("409 retry did not send missing image blob")
-		}
-		if _, resentTools := reloads[1].sentBlobs[digest.FromString("second").String()]; resentTools {
-			t.Fatal("409 retry resent tools.py blob that pod already received")
-		}
-
-		// Subsequent save sends only the newly edited blob with zero 409s.
-		before = len(f.reloadRequests())
-		f.save(map[string]string{"alpha/tools.py": "third"}, "alpha: ready")
-		after := f.reloadRequests()[before:]
-		if len(after) != 1 || len(after[0].sentBlobs) != 1 {
-			t.Fatalf("post-recovery save sent %d syncs (%d blobs), want 1 sync with 1 blob", len(after), len(after[0].sentBlobs))
-		}
-	})
-}
-
-func TestDevDetachedWaitsForCheckpoint(t *testing.T) {
-	t.Run("attached streams without blocking on checkpoint", func(t *testing.T) {
-		withReload(t, true, []map[string]string{pagedApp}, func(t *testing.T, f *reloadFixture) {
-			for i, r := range f.reloadRequests() {
-				if r.WaitCheckpoint {
-					t.Errorf("attached sync %d set WaitCheckpoint=true, want false", i)
-				}
-			}
-		})
-	})
-	t.Run("detached waits for durable checkpoint before exiting", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			f := newReloadFixture(t, true, map[string]string{manifestFileName: alphaManifest}, pythonApp("alpha", "alpha", ""), pagedApp)
-			f.start("--detach")
-			f.await(time.Second, func() bool { return strings.Contains(f.stdout.String(), "\nReady\n") })
-			ok(t, f.stop())
+		for i, step := range []func(){
+			func() {
+				testfiles.Write(t, dir, map[string]string{"notes/today/x.md": "new", "holon/config.py": "CFG = 2\n"})
+				ok(t, os.Chmod(filepath.Join(dir, "script"), 0o700))
+				ok(t, os.RemoveAll(filepath.Join(dir, "docs/deep")))
+			},
+			func() {
+				ok(t, os.Remove(filepath.Join(dir, "script")))
+				testfiles.Write(t, dir, map[string]string{"script/run": "run"})
+				ok(t, os.RemoveAll(filepath.Join(dir, "docs")))
+				testfiles.Write(t, dir, map[string]string{"docs": "flat"})
+				ok(t, os.Remove(filepath.Join(dir, "latest")))
+				ok(t, os.Symlink("script/run", filepath.Join(dir, "latest")))
+				ok(t, os.RemoveAll(filepath.Join(dir, "notes")))
+				ok(t, os.Symlink("docs", filepath.Join(dir, "notes")))
+			},
+			func() {
+				ok(t, os.Remove(filepath.Join(dir, "latest")))
+				testfiles.Write(t, dir, map[string]string{"latest/a.md": "dir"})
+			},
+		} {
+			step()
+			f.save(map[string]string{"alpha/tools.py": strconv.Itoa(i)}, "alpha: ready")
 			reloads := f.reloadRequests()
-			if asks(reloads, "") != "[hook] [page]" {
-				t.Fatalf("holon dev --detach sent %s, want [hook] [page]", asks(reloads, ""))
+			sent := reloads[len(reloads)-1]
+			if _, ok := sent.files["holon/config.py"]; !ok || slices.Contains(sent.plan.Generated, "holon/config.py") {
+				t.Errorf("user file holon/config.py mishandled: plan.Generated=%v", sent.plan.Generated)
 			}
-			for i, r := range reloads {
-				if !r.WaitCheckpoint {
-					t.Errorf("detached sync %d set WaitCheckpoint=false, want true", i)
-				}
+			if tree, disk := describeArchive(sent), onDisk(t, dir); !reflect.DeepEqual(tree, disk) {
+				t.Errorf("step %d: pod holds %q, want %q", i, tree, disk)
 			}
-		})
+		}
 	})
 }
 
 func TestDevSavesCostLittle(t *testing.T) {
-	withReload(t, true, []map[string]string{pagedApp, {"alpha/docs/image.png": noise(1024)}}, func(t *testing.T, f *reloadFixture) {
+	withReload(t, true, []map[string]string{pagedApp}, func(t *testing.T, f *reloadFixture) {
 		for _, content := range []string{"second", "third"} {
-			// Unchanged blobs (including the 1 MiB image.png) are already in pod CAS; each save
-			// streams only the header and the edited page blob in a single POST source request.
 			made := f.requested(func() { f.save(map[string]string{"alpha/ui/index.html": content}, "alpha: ready in 1.0 s") })
 			if len(made) != 1 || made[0].what != "POST source 200" || made[0].after != 50*time.Millisecond || made[0].size > 4<<10 {
 				t.Errorf("a save of one short file made the requests %+v", made)
@@ -957,7 +758,7 @@ func TestDevResumesTheAppsAnEarlierRunStarted(t *testing.T) {
 			return before, f.reloadRequests()[len(before):]
 		}
 		ok(t, os.Chmod(filepath.Join(f.root, "alpha", "tools.py"), 0o600))
-		if before, after := resume("first"); len(after) != 1 || after[0].TreeDigest != before[len(before)-1].TreeDigest {
+		if before, after := resume("first"); len(after) != 1 || after[0].Digest != before[len(before)-1].Digest {
 			t.Fatalf("a source changed only in its group's and others' permissions was sent %d times, not as it runs", len(after))
 		}
 		runs := func(tools string) {
@@ -1038,7 +839,7 @@ func TestDevSessionLifecycle(t *testing.T) {
 		f.mu.Lock()
 		app := f.served[0]
 		f.mu.Unlock()
-		if app.Image != "" || app.Port != 0 || !app.Source {
+		if app.Image != "" || app.Port != 0 || !app.Source || app.Toolchain != protocol.ToolchainPyNode {
 			t.Fatalf("session app = %+v", app)
 		}
 		config := f.harness.run.Auth.ConfigDir
@@ -1120,9 +921,13 @@ func TestDevSendsClientsAndPagesOnFirstStart(t *testing.T) {
 				}
 				if tc.detach {
 					ok(t, f.stop())
+					before := len(f.reloadRequests())
 					f.start("--detach")
 					f.await(time.Second, func() bool { return strings.Contains(f.stdout.String(), "Expires") })
 					ok(t, f.stop())
+					if detached := f.reloadRequests()[before:]; len(detached) == 0 || slices.ContainsFunc(detached, func(r sentSource) bool { return !r.WaitCheckpoint }) {
+						t.Fatalf("detached syncs missing waitCheckpoint: %+v", detached)
+					}
 					if !strings.Contains(f.stderr.String(), "delta") {
 						t.Fatalf("detached start did not report the unreadable contract: %q", f.stderr.String())
 					}
@@ -1449,6 +1254,13 @@ var app = holon.NewApp(holon.AppConfig{PageDir: "dist"})
 		"plain/server.json": `{"name":"io.github.acme/plain","version":"0.1.0","description":"Plain"}`,
 		"plain/server.go":   "package main\n\nimport holon \"github.com/holon-sh/sdk-go\"\n\nvar app = holon.NewApp(holon.AppConfig{})\n",
 	}}, func(t *testing.T, f *reloadFixture) {
+		f.mu.Lock()
+		for _, app := range f.served {
+			if app.Source && app.Toolchain != protocol.ToolchainGo {
+				t.Errorf("Go app %s toolchain = %q, want %q", app.Name, app.Toolchain, protocol.ToolchainGo)
+			}
+		}
+		f.mu.Unlock()
 		asked, client := map[string][]bool{}, false
 		for _, r := range f.reloadRequests() {
 			asked[r.App] = append(asked[r.App], r.Page)
