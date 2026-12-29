@@ -27,6 +27,7 @@ import (
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
+	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/manifest"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
@@ -267,6 +268,7 @@ type devLoop struct {
 	session            protocol.SessionResponse
 	attached           bool // the run goes on once the apps are ready, and sends their saves
 	unapplied, rollout bool
+	mu                 sync.Mutex
 	bases              map[string]baseOverlay
 	sent               map[string]heldSource
 	dirty, failed      map[string]bool
@@ -589,49 +591,138 @@ func (d *devLoop) settle() {
 	}
 }
 
+func pathsOverlap(a, b string) bool {
+	return a != "" && b != "" && (clientutil.PathInside(a, b) || clientutil.PathInside(b, a))
+}
+
+func (d *devLoop) served(name string) *typegen.Served {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.contracts[name].served
+}
+
 func (d *devLoop) start(ctx context.Context) error {
 	d.settle()
 	maps.DeleteFunc(d.contracts, func(name string, _ heldContract) bool { return d.local(name) == nil })
+	var wg sync.WaitGroup
+	outside := map[string]bool{}
+	var resumed []manifestApp
 	for _, app := range d.manifest.Apps {
-		d.readOutside(ctx, app)
-		if _, sent := d.sent[app.Name]; sent && d.read(ctx, app.Name) != nil {
-			delete(d.sent, app.Name)
+		for _, name := range app.requires() {
+			if d.local(name) == nil && !outside[name] {
+				outside[name] = true
+				wg.Go(func() { _ = d.read(ctx, name) })
+			}
+		}
+		if _, sent := d.sent[app.Name]; sent {
+			resumed = append(resumed, app)
 		}
 	}
+	wg.Wait()
+	var dirs []string
+	for _, app := range resumed {
+		if slices.ContainsFunc(dirs, func(dir string) bool { return pathsOverlap(app.Path, dir) }) {
+			wg.Wait()
+			dirs = nil
+		}
+		dirs = append(dirs, app.Path)
+		wg.Go(func() {
+			if d.read(ctx, app.Name) != nil {
+				d.mu.Lock()
+				delete(d.sent, app.Name)
+				d.mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
 	return d.sync(ctx)
 }
 
 func (d *devLoop) sync(ctx context.Context) error {
-	turns := map[string]int{}
-	pending := func(name string) bool { return d.dirty[name] && turns[name] < 3 }
-	next := func(app manifestApp) bool {
-		return pending(app.Name) && !slices.ContainsFunc(app.uses(), pending)
+	type buildResult struct {
+		app       manifestApp
+		restarted bool
+		err       error
 	}
-	for i := slices.IndexFunc(d.manifest.Apps, next); i >= 0; i = slices.IndexFunc(d.manifest.Apps, next) {
-		app := d.manifest.Apps[i]
-		turns[app.Name]++
-		delete(d.dirty, app.Name)
-		delete(d.failed, app.Name)
-		restarted, err := d.build(ctx, app)
-		if err == nil {
-			for _, user := range d.manifest.Apps {
-				if restarted && d.failed[user.Name] && slices.Contains(user.uses(), app.Name) {
-					d.dirty[user.Name] = true
+	turns := map[string]int{}
+	running := map[string]string{}
+	byName := make(map[string]manifestApp, len(d.manifest.Apps))
+	for _, app := range d.manifest.Apps {
+		byName[app.Name] = app
+	}
+	pending := func(name string) bool { return d.dirty[name] && turns[name] < 3 }
+	active := func(name string) bool { _, on := running[name]; return on || pending(name) }
+	var blocked func(string) bool
+	blocked = func(name string) bool {
+		return slices.ContainsFunc(byName[name].uses(), func(dep string) bool {
+			return active(dep) || blocked(dep)
+		})
+	}
+	pathBusy := func(dir string) bool {
+		for _, other := range running {
+			if pathsOverlap(dir, other) {
+				return true
+			}
+		}
+		return false
+	}
+	done := make(chan buildResult, len(d.manifest.Apps))
+	launch := func() {
+		if ctx.Err() != nil {
+			return
+		}
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		for _, app := range d.manifest.Apps {
+			if _, on := running[app.Name]; on || !pending(app.Name) || blocked(app.Name) || pathBusy(app.Path) {
+				continue
+			}
+			turns[app.Name]++
+			delete(d.dirty, app.Name)
+			delete(d.failed, app.Name)
+			running[app.Name] = app.Path
+			go func() {
+				restarted, err := d.build(ctx, app)
+				done <- buildResult{app, restarted, err}
+			}()
+		}
+	}
+	for launch(); len(running) > 0; launch() {
+		result := <-done
+		app := result.app
+		delete(running, app.Name)
+		if ctx.Err() != nil {
+			continue
+		}
+		if result.err == nil {
+			if result.restarted {
+				d.mu.Lock()
+				for _, user := range d.manifest.Apps {
+					if d.failed[user.Name] && slices.Contains(user.uses(), app.Name) {
+						d.dirty[user.Name] = true
+					}
 				}
+				d.mu.Unlock()
 			}
 			continue
 		}
-		if pending(app.Name) {
+		d.mu.Lock()
+		retry := pending(app.Name)
+		d.mu.Unlock()
+		if retry {
 			continue
 		}
 		d.failed[app.Name] = true
-		reason, output := err.Error(), ""
-		if failure, ok := errors.AsType[*httpError](err); ok && failure.Message != "" {
+		reason, output := result.err.Error(), ""
+		if failure, ok := errors.AsType[*httpError](result.err); ok && failure.Message != "" {
 			reason, output = failure.Message, failure.Output
 		}
 		d.output.failed(app.Name, reason, output)
 	}
 	clear(d.dirty)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	var unread []error
 	published := map[string]*typegen.Metadata{}
 	for _, name := range slices.Sorted(maps.Keys(d.contracts)) {
@@ -666,17 +757,20 @@ func (d *devLoop) build(ctx context.Context, app manifestApp) (restarted bool, e
 	if app.Path == "" {
 		return false, nil
 	}
+	d.mu.Lock()
 	for _, name := range app.resolved.Requires {
 		if d.local(name) != nil && d.contracts[name].served == nil {
+			d.mu.Unlock()
 			return false, fmt.Errorf("it requires %s, which has not started", name)
 		}
 	}
+	own := cmp.Or(d.contracts[app.Name].served, d.bases[app.Name].Served)
+	d.mu.Unlock()
 	if !slices.ContainsFunc(d.session.Apps, func(c protocol.App) bool { return c.Name == app.Name }) {
 		return false, errors.New("application removed from the session")
 	}
-	own := cmp.Or(d.contracts[app.Name].served, d.bases[app.Name].Served)
 	restarted, err = d.reloadApp(ctx, app, own)
-	if err != nil && own != d.contracts[app.Name].served {
+	if err != nil && own != d.served(app.Name) {
 		// The app does not start with what it answered in an earlier session, so it goes without.
 		again, alone := d.reloadApp(ctx, app, nil)
 		restarted, err = restarted || again, alone
@@ -684,9 +778,14 @@ func (d *devLoop) build(ctx context.Context, app manifestApp) (restarted bool, e
 	if restarted {
 		d.readOutside(ctx, app)
 	}
-	if _, runs := d.sent[app.Name]; restarted && runs && !app.resolved.Binding {
+	d.mu.Lock()
+	_, runs := d.sent[app.Name]
+	d.mu.Unlock()
+	if restarted && runs && !app.resolved.Binding {
 		if unread := d.read(ctx, app.Name); unread != nil {
+			d.mu.Lock()
 			delete(d.sent, app.Name)
+			d.mu.Unlock()
 			err = cmp.Or(err, unread)
 		}
 	}
@@ -694,21 +793,26 @@ func (d *devLoop) build(ctx context.Context, app manifestApp) (restarted bool, e
 }
 
 func (d *devLoop) readOutside(ctx context.Context, app manifestApp) {
+	var wg sync.WaitGroup
 	for _, name := range app.requires() {
 		if d.local(name) == nil {
-			_ = d.read(ctx, name)
+			wg.Go(func() { _ = d.read(ctx, name) })
 		}
 	}
+	wg.Wait()
 }
 
 func (d *devLoop) read(ctx context.Context, name string) error {
-	last, next := d.contracts[name], heldContract{}
+	var next heldContract
 	if next.served, next.err = d.manager.appContract(ctx, d.session.Name, name); next.err == nil {
 		next.document, next.err = next.served.Document(name)
 	}
 	if app := d.local(name); app != nil && next.err == nil {
 		next.err = d.check(ctx, *app, next.served)
 	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	last := d.contracts[name]
 	if next.err != nil {
 		last.err = next.err
 		d.contracts[name] = last
@@ -740,11 +844,13 @@ func (d *devLoop) clients(ctx context.Context, app manifestApp, own *typegen.Ser
 	if consumer.Server.Served = own; own == nil {
 		consumer.Server, consumer.ServerUnread = typegen.Path{}, consumer.Server.Dir != ""
 	}
+	d.mu.Lock()
 	for _, name := range app.resolved.Requires {
 		if document := d.contracts[name].document; document != nil {
 			consumer.Sources = append(consumer.Sources, typegen.Source{Alias: name, Server: document})
 		}
 	}
+	d.mu.Unlock()
 	consumers, options := []typegen.Consumer{*consumer}, typegen.Options{HTTPClient: d.HTTPClient, Stderr: d.output.logs()}
 	if err := typegen.MapClients(consumers, options); err != nil {
 		return nil, err
@@ -771,7 +877,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 		if err := prepared.WriteClients(app.Name, root); err != nil {
 			return false, err
 		}
-		if own == d.contracts[app.Name].served {
+		if own == d.served(app.Name) {
 			if err := prepared.Write(io.Discard); err != nil {
 				return false, err
 			}
@@ -798,7 +904,9 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	if err := digestFiles(ctx, files); err != nil {
 		return false, err
 	}
+	d.mu.Lock()
 	last := d.sent[app.Name]
+	d.mu.Unlock()
 	next := heldSource{page: reload.Page, mount: reload.Mount, started: last.started}
 	if next.files, next.pageFiles, err = digestSource(files, steps.Page); err != nil {
 		return false, err
@@ -815,16 +923,20 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	}
 	reload.Hook, next.started = steps.Hook != nil && !page && last.started != fp, fp
 	d.output.building(app.Name, status)
+	d.mu.Lock()
 	delete(d.sent, app.Name)
+	d.mu.Unlock()
 	result, err := d.send(ctx, app.Name, files, &reload)
 	if err != nil {
-		if targets, _ := typegen.DeclaredTargets(root); own == d.contracts[app.Name].served && reload.Page && reload.Mount == "" && last.started != fp && slices.Contains(targets, typegen.TargetUI) {
+		if targets, _ := typegen.DeclaredTargets(root); own == d.served(app.Name) && reload.Page && reload.Mount == "" && last.started != fp && slices.Contains(targets, typegen.TargetUI) {
 			_, alone := d.reloadApp(ctx, app, nil)
 			err = cmp.Or(alone, err)
 		}
 		return !page, err
 	}
+	d.mu.Lock()
 	d.sent[app.Name] = next
+	d.mu.Unlock()
 	_, _ = io.WriteString(d.output.logs(), result.Output)
 	return !page, nil
 }
@@ -832,7 +944,9 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 // send pushes files and has the app's pod do what reload asks with them.
 func (d *devLoop) send(ctx context.Context, app string, files map[string]sourceFile, reload *runtimecontract.ReloadRequest) (result protocol.ReloadAppResult, err error) {
 	for {
+		d.mu.Lock()
 		_, based := d.bases[app]
+		d.mu.Unlock()
 		if err = d.pushSource(ctx, app, files, reload); err != nil {
 			return result, err
 		}
@@ -845,7 +959,9 @@ func (d *devLoop) send(ctx context.Context, app string, files map[string]sourceF
 			return result, err
 		}
 		// The registry may no longer hold the base. Without one, the next push is the full overlay.
+		d.mu.Lock()
 		delete(d.bases, app)
+		d.mu.Unlock()
 	}
 }
 
@@ -853,7 +969,10 @@ func (d *devLoop) send(ctx context.Context, app string, files map[string]sourceF
 // there, for as long as that is little, and otherwise all of them, as a new base.
 func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]sourceFile, reload *runtimecontract.ReloadRequest) error {
 	defer d.output.measure(app, "source upload")()
-	if base, pushed := d.bases[app]; pushed && d.attached {
+	d.mu.Lock()
+	base, pushed := d.bases[app]
+	d.mu.Unlock()
+	if pushed && d.attached {
 		if changes, ok := base.changes(files); ok {
 			if len(changes) == 0 {
 				reload.Source = base.Digest.String()
@@ -879,11 +998,13 @@ func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]s
 		return err
 	}
 	reload.Source, reload.Base = overlay.Digest.String(), ""
-	base := baseOverlay{Descriptor: overlay.Descriptor, Files: map[string]string{}}
+	base = baseOverlay{Descriptor: overlay.Descriptor, Files: map[string]string{}}
 	for name, file := range files {
 		base.Files[name] = fmt.Sprint(file.sourceEntry)
 	}
+	d.mu.Lock()
 	d.bases[app] = base
+	d.mu.Unlock()
 	return nil
 }
 
