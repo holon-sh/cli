@@ -870,10 +870,11 @@ func (f filteredFS) resolve(name string) (target string, ok bool) {
 }
 
 func (f filteredFS) Open(name string) (fs.File, error) {
-	if target, _ := f.resolve(name); target == "" {
+	target, _ := f.resolve(name)
+	if target == "" {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
 	}
-	return f.fsys.Open(name)
+	return f.fsys.Open(target)
 }
 
 func (f filteredFS) Lstat(name string) (fs.FileInfo, error) {
