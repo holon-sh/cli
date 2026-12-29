@@ -310,14 +310,20 @@ func rolloutSession(name string, revision int64, apps []protocol.App, ready bool
 func TestWaitSessionReadyScoping(t *testing.T) {
 	t.Parallel()
 	hosted, other := remoteApp("hosted", "https://hosted.example/mcp", false), remoteApp("other", "https://other.example/mcp", false)
+	hostedV2, otherV2 := remoteApp("hosted", "https://hosted-v2.example/mcp", false), remoteApp("other", "https://other-v2.example/mcp", false)
+	deploy, remove := []string{"deploy", "hosted=https://hosted.example/mcp"}, []string{"app", "remove", "hosted", "--env", "prod"}
+	with, without := []protocol.App{hosted, other}, []protocol.App{other}
 
 	for _, tc := range []struct {
-		name    string
-		next    []protocol.App
-		wantErr string
+		name                    string
+		args                    []string
+		current, accepted, next []protocol.App
+		wantErr                 string
 	}{
-		{"unrelated app updated after operation clears", []protocol.App{hosted, remoteApp("other", "https://other-v2.example/mcp", false)}, ""},
-		{"deployed app replaced after operation clears", []protocol.App{remoteApp("hosted", "https://hosted-v2.example/mcp", false), other}, "superseded"},
+		{"unrelated app updated after operation clears", deploy, without, with, []protocol.App{hosted, otherV2}, ""},
+		{"deployed app replaced after operation clears", deploy, without, with, []protocol.App{hostedV2, other}, "superseded"},
+		{"unrelated app updated during removal", remove, with, without, []protocol.App{otherV2}, ""},
+		{"removed app deployed again during removal", remove, with, without, []protocol.App{hostedV2, other}, "superseded"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -326,19 +332,19 @@ func TestWaitSessionReadyScoping(t *testing.T) {
 				h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
 					switch toolName(r) {
 					case protocol.ToolUpdateSession:
-						s := rolloutSession(protocol.ProductionName, 2, []protocol.App{hosted, other}, false)
+						s := rolloutSession(protocol.ProductionName, 2, tc.accepted, false)
 						s.Operation = &protocol.LifecycleOperation{ID: "op-1"}
 						writeJSON(w, s)
 					case protocol.ToolGetSession:
 						if toolArgs(r)["revision"] == nil {
-							writeJSON(w, rolloutSession(protocol.ProductionName, 1, []protocol.App{other}, true))
+							writeJSON(w, rolloutSession(protocol.ProductionName, 1, tc.current, true))
 							return
 						}
 						writeJSON(w, rolloutSession(protocol.ProductionName, 3, tc.next, true))
 					}
 				}, protocol.ToolGetSession, protocol.ToolUpdateSession)
 				h.start(t)
-				err := executeCommand(t.Context(), []string{"deploy", "hosted=https://hosted.example/mcp"}, nil, nil, h.run)
+				err := executeCommand(t.Context(), tc.args, nil, nil, h.run)
 				if (err != nil) != (tc.wantErr != "") || tc.wantErr != "" && !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("err = %v, want %q", err, tc.wantErr)
 				}
