@@ -206,7 +206,7 @@ func (w *devWatcher) run() {
 				continue
 			}
 			p := canonicalFile(filepath.Clean(event.Name))
-			w.digests.delete(p)
+			w.digests.invalidate(p)
 			if !event.Has(changeOps) {
 				continue
 			}
@@ -253,7 +253,7 @@ func (w *devWatcher) run() {
 				return
 			}
 			if errors.Is(err, fsnotify.ErrEventOverflow) {
-				w.digests.reset()
+				w.digests.invalidate("")
 			}
 			w.output.problem("file watcher", err)
 		}
@@ -765,15 +765,14 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 		return false, err
 	}
 	root := app.Path
-	staged, err := stageDevSource(ctx, app, prepared, own == d.contracts[app.Name].served, &d.digests)
+	files, fp, fsys, err := stageDevSource(ctx, app, prepared, own == d.contracts[app.Name].served, &d.digests)
 	if err != nil {
 		return false, err
 	}
-	defer staged.close()
-	if err := checkSourceEntry(app, staged.fsys); err != nil {
+	if err := checkSourceEntry(app, fsys); err != nil {
 		return false, err
 	}
-	steps, err := recipe.Read(staged.fsys, recipe.Development)
+	steps, err := recipe.Read(fsys, recipe.Development)
 	if err != nil {
 		return false, fmt.Errorf("%s: %w", app.Name, err)
 	}
@@ -783,7 +782,6 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	if d.attached && reload.Page && len(steps.Serve) != 0 {
 		reload.Mount = browserURL("", app.resolved.App)
 	}
-	fp, files := staged.fp, staged.files
 	last := d.sent[app.Name]
 	next := heldSource{page: reload.Page, mount: reload.Mount, started: last.started}
 	if next.files, next.pageFiles, err = digestSource(files, steps.Page); err != nil {
@@ -867,7 +865,7 @@ func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]s
 	reload.Source, reload.Base = overlay.Digest.String(), ""
 	base := baseOverlay{Descriptor: overlay.Descriptor, Files: map[string]string{}}
 	for name, file := range files {
-		base.Files[name] = fmt.Sprint(file.sourceEntry)
+		base.Files[name] = file.entryKey()
 	}
 	d.bases[app] = base
 	return nil
@@ -891,7 +889,7 @@ func (b baseOverlay) changes(files map[string]sourceFile) (map[string]sourceFile
 	changes := map[string]sourceFile{}
 	reserved := func(name string) bool { return strings.Contains("/"+name, "/"+runtimecontract.WhiteoutPrefix) }
 	for name, file := range files {
-		if fmt.Sprint(file.sourceEntry) == b.Files[name] {
+		if file.entryKey() == b.Files[name] {
 			continue
 		}
 		if reserved(name) {

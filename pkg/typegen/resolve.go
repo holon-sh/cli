@@ -1505,6 +1505,19 @@ func (p *Prepared) WriteClients(consumer, dir string) error {
 	return nil
 }
 
+func (p *Prepared) ClientFiles(consumer string) map[string][]byte {
+	files := map[string][]byte{}
+	if c := p.consumer(consumer); c != nil {
+		for target, pkg := range c.packages {
+			dir := slots[target].directory
+			for rel, data := range pkg {
+				files[path.Join(dir, rel)] = data
+			}
+		}
+	}
+	return files
+}
+
 func (c *preparedConsumer) write(dir string) error {
 	for _, target := range slices.Sorted(maps.Keys(c.packages)) {
 		if err := writeSlot(dir, target, c.packages[target]); err != nil {

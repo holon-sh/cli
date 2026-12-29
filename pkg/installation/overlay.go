@@ -49,39 +49,30 @@ var (
 	}}
 )
 
-type sourceEntry struct {
+type sourceFile struct {
 	mode fs.FileMode
 	held string
-}
-
-type sourceFile struct {
-	sourceEntry
 	path string
 	info fs.FileInfo
+	data []byte
 }
 
-type cachedDigest struct {
-	info   fs.FileInfo
-	digest string
-}
+func (f sourceFile) entryKey() string { return fmt.Sprintf("{%v %s}", f.mode, f.held) }
 
 type digestCache struct {
 	mu      sync.RWMutex
-	entries map[string]cachedDigest
+	entries map[string]sourceFile
 	gen     uint64
 }
 
-func (c *digestCache) delete(p string) {
+func (c *digestCache) invalidate(p string) {
 	c.mu.Lock()
 	c.gen++
-	delete(c.entries, p)
-	c.mu.Unlock()
-}
-
-func (c *digestCache) reset() {
-	c.mu.Lock()
-	c.gen++
-	clear(c.entries)
+	if p == "" {
+		clear(c.entries)
+	} else {
+		delete(c.entries, p)
+	}
 	c.mu.Unlock()
 }
 
@@ -92,6 +83,12 @@ func sameFileState(a, b fs.FileInfo) bool {
 func normalizeFileMode(m fs.FileMode) fs.FileMode {
 	owner := m.Perm() & 0o700
 	return m.Type() | owner | owner>>3&0o050 | owner>>6&0o005
+}
+
+func ensureDirs(files map[string]sourceFile, rel string) {
+	for d := path.Dir(rel); d != "." && !files[d].mode.IsDir(); d = path.Dir(d) {
+		files[d] = sourceFile{mode: fs.ModeDir | 0o755}
+	}
 }
 
 func copyRegular(dst io.Writer, p string, buf []byte) (fs.FileInfo, error) {
@@ -107,43 +104,52 @@ func copyRegular(dst io.Writer, p string, buf []byte) (fs.FileInfo, error) {
 	return fi, errors.Join(copyErr, f.Close())
 }
 
-func hashRegular(p string) (fs.FileInfo, string, error) {
-	bufPtr := copyBufPool.Get().(*[]byte)
-	defer copyBufPool.Put(bufPtr)
-	h := sha256.New()
-	fi, err := copyRegular(h, p, *bufPtr)
-	if err != nil {
-		return nil, "", err
+func stageDevSource(ctx context.Context, app manifestApp, prepared *typegen.Prepared, writeLocal bool, cache *digestCache) (map[string]sourceFile, string, fs.FS, error) {
+	if err := checkSourceContext(app, ""); err != nil {
+		return nil, "", nil, err
 	}
-	return fi, digest.NewDigest(digest.SHA256, h).String(), nil
-}
-
-type stagedSource struct {
-	files      map[string]sourceFile
-	fp         string
-	fsys       fs.FS
-	clientsDir string
-}
-
-func (s stagedSource) close() { _ = os.RemoveAll(s.clientsDir) }
-
-type pendingFile struct {
-	rel, path string
-	entry     fs.DirEntry
-	info      fs.FileInfo
-	digest    string
-	cacheable bool
-}
-
-func resolveRegulars(ctx context.Context, cache *digestCache, items []pendingFile) error {
+	type pendingItem struct {
+		rel   string
+		entry fs.DirEntry
+		file  sourceFile
+		cache bool
+	}
+	files := map[string]sourceFile{}
+	var pending []pendingItem
+	fsys, err := typegen.WalkSource(app.Name, app.Path, func(p, rel string, item fs.DirEntry, link string) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		slash := filepath.ToSlash(rel)
+		if slash == "." {
+			return nil
+		}
+		switch {
+		case item.IsDir():
+			files[slash] = sourceFile{mode: fs.ModeDir | 0o755}
+		case link != "":
+			fi, err := item.Info()
+			if err != nil {
+				return err
+			}
+			files[slash] = sourceFile{mode: fs.ModeSymlink | 0o755, held: link, path: p, info: fi}
+		default:
+			pending = append(pending, pendingItem{rel: slash, entry: item, file: sourceFile{path: p}})
+		}
+		ensureDirs(files, slash)
+		return nil
+	})
+	if err != nil {
+		return nil, "", nil, err
+	}
 	cutoff := time.Now().Add(-racyModWindow)
 	cache.mu.RLock()
 	gen := cache.gen
 	cache.mu.RUnlock()
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(max(1, runtime.GOMAXPROCS(0)))
-	for i := range items {
-		item := &items[i]
+	for i := range pending {
+		item := &pending[i]
 		g.Go(func() error {
 			if gctx.Err() != nil {
 				return gctx.Err()
@@ -155,93 +161,49 @@ func resolveRegulars(ctx context.Context, cache *digestCache, items []pendingFil
 			if !info.Mode().IsRegular() {
 				return errSourceChanged
 			}
-			item.info = info
 			cache.mu.RLock()
-			cached, hit := cache.entries[item.path]
+			cached, hit := cache.entries[item.file.path]
 			cache.mu.RUnlock()
 			if hit && sameFileState(cached.info, info) {
-				item.digest = cached.digest
+				item.file = cached
 				return nil
 			}
-			fi, sum, err := hashRegular(item.path)
+			bufPtr := copyBufPool.Get().(*[]byte)
+			defer copyBufPool.Put(bufPtr)
+			h := sha256.New()
+			fi, err := copyRegular(h, item.file.path, *bufPtr)
 			if err != nil {
 				return err
 			}
-			item.digest = sum
+			item.file.mode, item.file.held, item.file.info = normalizeFileMode(info.Mode()), digest.NewDigest(digest.SHA256, h).String(), info
 			if sameFileState(fi, info) && !fi.ModTime().After(cutoff) {
-				item.info, item.cacheable = fi, true
+				item.file.info, item.cache = fi, true
 			}
 			return nil
 		})
 	}
 	if err := g.Wait(); err != nil {
-		return err
+		return nil, "", nil, err
 	}
 	cache.mu.Lock()
-	defer cache.mu.Unlock()
-	if cache.gen != gen {
-		return nil
+	if cache.gen == gen && cache.entries == nil {
+		cache.entries = make(map[string]sourceFile, min(len(pending), digestCacheLimit))
 	}
-	if cache.entries == nil {
-		cache.entries = make(map[string]cachedDigest, min(len(items), digestCacheLimit))
-	}
-	for i := range items {
-		if !items[i].cacheable {
+	for i := range pending {
+		files[pending[i].rel] = pending[i].file
+		if cache.gen != gen || !pending[i].cache {
 			continue
 		}
-		p := items[i].path
+		p := pending[i].file.path
 		if _, exists := cache.entries[p]; !exists && len(cache.entries) >= digestCacheLimit {
 			for k := range cache.entries {
 				delete(cache.entries, k)
 				break
 			}
 		}
-		cache.entries[p] = cachedDigest{info: items[i].info, digest: items[i].digest}
+		cache.entries[p] = pending[i].file
 	}
-	return nil
-}
-
-func stageDevSource(ctx context.Context, app manifestApp, prepared *typegen.Prepared, writeLocal bool, cache *digestCache) (staged stagedSource, err error) {
-	if err = checkSourceContext(app, ""); err != nil {
-		return staged, err
-	}
-	files := map[string]sourceFile{}
-	var pending []pendingFile
-	fsys, err := typegen.WalkSource(app.Name, app.Path, func(p, rel string, item fs.DirEntry, link string) error {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		slash := filepath.ToSlash(rel)
-		if slash == "." {
-			return nil
-		}
-		switch {
-		case item.IsDir():
-			files[slash] = sourceFile{sourceEntry: sourceEntry{mode: fs.ModeDir | 0o755}}
-		case link != "":
-			fi, err := item.Info()
-			if err != nil {
-				return err
-			}
-			files[slash] = sourceFile{sourceEntry{mode: fs.ModeSymlink | 0o755, held: link}, p, fi}
-		default:
-			pending = append(pending, pendingFile{rel: slash, path: p, entry: item})
-		}
-		for d := path.Dir(slash); d != "." && !files[d].mode.IsDir(); d = path.Dir(d) {
-			files[d] = sourceFile{sourceEntry: sourceEntry{mode: fs.ModeDir | 0o755}}
-		}
-		return nil
-	})
-	if err == nil {
-		err = resolveRegulars(ctx, cache, pending)
-	}
-	if err != nil {
-		return staged, err
-	}
-	for i := range pending {
-		item := &pending[i]
-		files[item.rel] = sourceFile{sourceEntry{normalizeFileMode(item.info.Mode()), item.digest}, item.path, item.info}
-	}
+	cache.mu.Unlock()
 	fpHash := sha256.New()
 	for _, rel := range slices.Sorted(maps.Keys(files)) {
 		if f := files[rel]; !f.mode.IsDir() {
@@ -249,45 +211,20 @@ func stageDevSource(ctx context.Context, app manifestApp, prepared *typegen.Prep
 		}
 	}
 	delete(files, dockerignoreName)
-	staged = stagedSource{files: files, fp: hex.EncodeToString(fpHash.Sum(nil)), fsys: fsys}
-	if prepared == nil {
-		return staged, nil
-	}
-	staged.clientsDir, err = os.MkdirTemp("", "holon-clients-")
-	if err != nil {
-		return stagedSource{}, err
-	}
-	defer func() {
-		if err != nil {
-			staged.close()
-			staged = stagedSource{}
-		}
-	}()
-	if err = prepared.WriteClients(app.Name, staged.clientsDir); err == nil && writeLocal {
-		err = prepared.Write(io.Discard)
-	}
-	staged.fp += fmt.Sprint(prepared.Metadata()[app.Name].Requires)
-	var clientFiles map[string]sourceFile
-	if err == nil {
-		clientFiles, err = listSource(staged.clientsDir)
-	}
-	if err != nil {
-		return staged, err
-	}
-	for rel, f := range clientFiles {
-		if f.mode.IsRegular() {
-			if err = ctx.Err(); err != nil {
-				return staged, err
-			}
-			if _, f.held, err = hashRegular(f.path); err != nil {
-				return staged, err
+	fp := hex.EncodeToString(fpHash.Sum(nil))
+	if prepared != nil {
+		if writeLocal {
+			if err := prepared.Write(io.Discard); err != nil {
+				return nil, "", nil, err
 			}
 		}
-		if !f.mode.IsDir() || !files[rel].mode.IsDir() {
-			files[rel] = f
+		fp += fmt.Sprint(prepared.Metadata()[app.Name].Requires)
+		for rel, data := range prepared.ClientFiles(app.Name) {
+			ensureDirs(files, rel)
+			files[rel] = sourceFile{mode: 0o644, held: digest.FromBytes(data).String(), data: data}
 		}
 	}
-	return staged, nil
+	return files, fp, fsys, nil
 }
 
 func listSource(roots ...string) (map[string]sourceFile, error) {
@@ -306,7 +243,7 @@ func listSource(roots ...string) (map[string]sourceFile, error) {
 				return err
 			}
 			mode := normalizeFileMode(info.Mode())
-			file := sourceFile{sourceEntry{mode: mode}, p, info}
+			file := sourceFile{mode: mode, path: p, info: info}
 			if mode.Type() == fs.ModeSymlink {
 				file.held, err = os.Readlink(p)
 			}
@@ -355,13 +292,20 @@ func writeStableTar(ctx context.Context, w io.Writer, files map[string]sourceFil
 			hdr.Typeflag = tar.TypeDir
 		case e.mode.Type() == fs.ModeSymlink:
 			hdr.Typeflag, hdr.Linkname = tar.TypeSymlink, e.held
+		case e.data != nil:
+			hdr.Size = int64(len(e.data))
 		case e.info != nil:
 			hdr.Size = e.info.Size()
 		}
 		if err := tw.WriteHeader(hdr); err != nil {
 			return err
 		}
-		if e.info != nil && e.mode.IsRegular() {
+		switch {
+		case e.data != nil:
+			if _, err := tw.Write(e.data); err != nil {
+				return err
+			}
+		case e.info != nil && e.mode.IsRegular():
 			var dst io.Writer = tw
 			if e.held != "" {
 				verifyHash.Reset()
