@@ -414,7 +414,7 @@ func TestBindings(t *testing.T) {
 		{"binding in requires", "is a binding", map[string]string{"consumer/server.json": consumerDesc(`"requires":{"db":{}}`)}, nil},
 		{"non-binding in bindings", "is not a binding", map[string]string{"consumer/server.json": consumerDesc(`"bindings":["orders"]`)}, nil},
 		{"binding with mount", "browser mount", map[string]string{"holon.yaml": "apps:\n- {name: db, path: db, mount: /db}\n- {name: orders, path: orders}\n- {name: consumer, path: consumer}\n", "consumer/server.json": consumerDesc(`"bindings":["db"]`)}, nil},
-		{"nested binding missing server", "bind and unbind", map[string]string{"holon.yaml": "apps:\n- {name: db, path: db}\n- {name: orders, path: orders}\n", "db/server/server.json": bindingDesc}, []string{"db/server.json", "db/server.py"}},
+		{"binding without a server", "bind and unbind", map[string]string{"holon.yaml": "apps:\n- {name: db, path: db}\n- {name: orders, path: orders}\n", "db/server.json": bindingDesc}, []string{"db/server.py"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, p := range tc.remove {
@@ -489,6 +489,34 @@ func TestCheckRejectsMissingMcpServerPackage(t *testing.T) {
 	}
 }
 
+func TestCheckOfAServerEntry(t *testing.T) {
+	goMod, goSum := testfiles.Read(t, "../..", "go.mod"), testfiles.Read(t, "../..", "go.sum")
+	python := "[project]\ndependencies = [\"mcp>=2.4\"]\n"
+	const listen = "package main\n\nimport (\n\t\"net/http\"\n\t\"os\"\n)\n\nfunc main() {\n\thttp.HandleFunc(\"/{$}\", func(http.ResponseWriter, *http.Request) {})\n\t_ = http.ListenAndServe(\"127.0.0.1:\"+os.Getenv(\"PORT\"), nil)\n}\n"
+	for _, tc := range []struct {
+		name, prints, wantErr string
+		files                 map[string]string
+	}{
+		{name: "a Python web server that only calls apps", prints: "serves no MCP", files: map[string]string{"pyproject.toml": python, "server.py": "from mcp import Client\n\nclass Web:\n    @property\n    def server(self) -> object:\n        raise RuntimeError('no request')\n\nrequest = Web()\n"}},
+		{name: "a Go web server that only calls apps", prints: "serves no MCP", files: map[string]string{"go.mod": goMod, "go.sum": goSum, "server.go": listen}},
+		{name: "a server under a name that nothing runs", wantErr: "found orders", files: map[string]string{"pyproject.toml": python, "server.py": "from mcp.server import MCPServer\norders = MCPServer('orders')\n"}},
+		{name: "an app whose entry only imports it", files: map[string]string{"pyproject.toml": python, "server.py": "from shop.orders import server\n", "shop/orders.py": pythonServer}},
+		{name: "a web server under another name", wantErr: "declares no runtime", files: map[string]string{"pyproject.toml": python, "web.py": "raise RuntimeError('started')\n"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := tempDir(t)
+			testfiles.Write(t, dir, tc.files)
+			if tc.wantErr != "" {
+				runFails(t, tc.wantErr, "check", dir)
+				return
+			}
+			if _, printed, err := execute(t.Context(), strings.NewReader(""), "check", dir); err != nil || strings.Contains(printed, "serves no MCP") != (tc.prints != "") {
+				t.Fatalf("check = %v, printed %q", err, printed)
+			}
+		})
+	}
+}
+
 func TestCheckRejectsInvalidHooks(t *testing.T) {
 	dir := t.TempDir()
 	testfiles.Write(t, dir, map[string]string{"server.json": ordersDescriptor, "server.py": pythonServer, "hooks/pre-deploy.sh": "exit 0\n"})
@@ -545,13 +573,6 @@ func TestCheckValidatesManifest(t *testing.T) {
 	link(t, filepath.Join(root, "real.yaml"), filepath.Join(root, "link.yaml"))
 	run(t, true, "check", "-f", filepath.Join(root, "link.yaml"))
 	run(t, true, "check", "-f", filepath.Join(root, "real.yaml"), root)
-	nested := t.TempDir()
-	testfiles.Write(t, nested, map[string]string{
-		"holon.yaml":                "apps:\n- name: orders\n  path: orders\n",
-		"orders/server/server.py":   pythonServer,
-		"orders/server/server.json": `{"name":"example.com/orders","version":"1.0.0","description":"Orders","packages":[{"registryType":"npm","identifier":"orders","transport":{"type":"stdio"}}]}`,
-	})
-	run(t, false, "check", nested)
 }
 
 func TestInitGoScaffoldsSourceAppWithTypedPage(t *testing.T) {
@@ -659,7 +680,7 @@ func TestProjectWithoutAnAppsList(t *testing.T) {
 		"beta/server.py":      strings.Replace(pythonServer, "'provider'", "'example.com/beta', version='1.0.0', description='Beta'", 1),
 		"beta/pyproject.toml": "[project]\ndependencies = [\"mcp>=2.4\"]\n",
 		"site/server.js":      "import { apps } from \"#holon-sh\";\n",
-		"site/package.json":   `{"private":true,"dependencies":{"@modelcontextprotocol/server":"^2.6.0","holon-sh":"^0.0.1"}}`,
+		"site/package.json":   `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
 		"site/tsconfig.json":  tsconfig,
 	})
 	link(t, nodeModules, filepath.Join(site, "node_modules"))

@@ -628,48 +628,6 @@ func TestParseAndRequiredSources(t *testing.T) {
 	}
 }
 
-func TestAppConsumerFindsTheOwnServer(t *testing.T) {
-	const node = `import { McpServer } from "@modelcontextprotocol/server";`
-	for _, tc := range []struct {
-		name  string
-		files map[string]string
-		want  string
-		fails bool
-	}{
-		{"a web server beside an MCP server and a page", map[string]string{"server.js": "import \"./server/server.ts\";", "src/page.ts": node, "server/server.ts": node}, "server", false},
-		{"a compiled binary named server", map[string]string{"server": ""}, "", false},
-		{"two servers", map[string]string{"server.py": pythonProvider, "server/server.py": pythonProvider}, "", true},
-		{"a Python client of holon.apps", map[string]string{"server.py": "from holon.app import File, Working\nfrom holon.apps import apps\nimport .tools\nprint(apps)\n"}, "", false},
-		{"a Python app", map[string]string{"server.py": "from holon.app import (\n    App,\n    ToolError,\n)\napp = App('orders')\n"}, ".", false},
-		{"a Python app that imports the module", map[string]string{"server.py": "from holon import app as sdk\napp = sdk.App('orders')\n"}, ".", false},
-		{"a Python entry whose imports lead to its app", map[string]string{"src/server.py": "from .orders import app\n", "src/orders/__init__.py": "from . import (\n    listing as app,\n)\nimport shop.stock\n", "src/orders/listing.py": "", "shop/stock.py": "", "shop/__init__.py": "from holon.app import App\n"}, ".", false},
-		{"a TypeScript app", map[string]string{"server.ts": "import { App, context } from \"holon-sh\";\nexport default new App();\n"}, ".", false},
-		{"a TypeScript client of holon-sh/runtime", map[string]string{"server.ts": "import { apps } from \"#holon-sh\";\nimport { ToolCallError } from \"holon-sh/runtime\";\nimport { context } from \"holon-sh\";\nconsole.log(apps, ToolCallError, context);\n"}, "", false},
-		{"a TypeScript client with type-only App import", map[string]string{"server.ts": "import { type App, context } from \"holon-sh\";\nimport type { App as A } from \"holon-sh\";\nexport type T = [App, A];\nconsole.log(context);\n"}, "", false},
-		{"a TypeScript entry whose imports lead to its app", map[string]string{"src/server.ts": "export { app as default } from \"./tools/index.js\";\n", "src/tools/index.ts": "import \"./greet\";\n", "src/tools/greet.ts": "import { App } from \"holon-sh\";\n"}, ".", false},
-		{"a Go package that makes its app beside its entry", map[string]string{"server.go": "package main\n\nfunc main() { serve(app) }\n", "app.go": "package main\n\nvar app = holon.NewApp(config)\n"}, ".", false},
-		{"a Go module that makes its app in its own package, under another import name", map[string]string{"go.mod": "module example.com/shop\n", "server.go": "package main\n\nimport \"example.com/shop/orders\"\n\nfunc main() { orders.App.Serve(ctx) }\n", "orders/orders.go": "package orders\n\nimport sdk \"github.com/holon-sh/sdk-go\"\n\nvar App = sdk.NewApp(config)\n"}, ".", false},
-		{"a Go web server that calls apps", map[string]string{"go.mod": "module example.com/shop\n", "server.go": "package main\n\nimport (\n\tholon \"github.com/holon-sh/sdk-go\"\n\t\"example.com/shop/web\"\n)\n\nfunc main() { web.NewApp(holon.Peer).Listen() }\n", "web/web.go": "package web\n\nfunc NewApp(peer Peer) *App { return &App{peer} }\n", "web/demo.go": "//go:build demo\n\npackage web\n\nvar demo = holon.NewApp(config)\n"}, "", false},
-		{"a web server whose agent calls MCP servers", map[string]string{"server.ts": "import { apps } from \"#holon-sh\";\nimport { run } from \"./agent.js\";\n", "agent.ts": "export const run = () => query({ options: { mcpServers: { orders: apps.orders } } });\n"}, "", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			testfiles.Write(t, dir, tc.files)
-			c, err := AppConsumer("app", dir)
-			if (err != nil) != tc.fails {
-				t.Fatalf("AppConsumer error = %v, want failure %t", err, tc.fails)
-			}
-			var got string
-			if c != nil {
-				got, _ = filepath.Rel(dir, c.Server.Dir)
-			}
-			if got != tc.want {
-				t.Fatalf("own server = %q, want %q", got, tc.want)
-			}
-		})
-	}
-}
-
 func TestConsumersAnnounceTheirManifestIdentity(t *testing.T) {
 	const node = `{"name":"@example/checkout","version":"1.2.3","dependencies":{"holon-sh":"*"}}`
 	const python = "[build-system]\nrequires = ['hatchling']\n\n[project]\nname = 'checkout'\nversion = \"2.0\"\ndependencies = [\"holon-sh\"]\n\n[project.urls]\nname = \"https://example.com\"\n"

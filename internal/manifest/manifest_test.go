@@ -31,7 +31,6 @@ func TestDiscoverApps(t *testing.T) {
 		{name: "a reserved name", dir: "auth", files: map[string]string{"server.json": descriptor("io.github.acme/auth")}, wantErr: "cannot derive a valid app name"},
 		{name: "an app in a folder of an app without a descriptor", dir: "orders", files: map[string]string{"other/server.json": descriptor("io.github.acme/other"), "package.json": project["package.json"], "src/server.ts": ""}, wantErr: "list the ones to run"},
 		{name: "a symlinked descriptor", dir: "orders", files: map[string]string{"real.json": descriptor("io.github.acme/orders")}, links: map[string]string{"server.json": "real.json"}, wantErr: "regular file"},
-		{name: "the server folder of a project", dir: "orders", files: map[string]string{"package.json": `{"type":"module"}`, "server/server.json": descriptor("io.github.acme/orders")}},
 		{
 			name: "only folders that are apps", dir: "project", want: "alpha:alpha beta:beta delta:delta gamma:gamma",
 			files: map[string]string{

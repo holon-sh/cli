@@ -73,13 +73,14 @@ def extract(root: Path, entry: str = "server.py") -> dict:
         text=True,
         check=False,
     )
-    assert run.returncode in (0, 2, 3), run.stderr
+    assert run.returncode in (0, 2, 3, 4), run.stderr
     if run.returncode == 0:
         pages = json.loads(run.stdout)["lists"]["tools/list"]["pages"]
         return {"tools": [tool for page in pages for tool in page["tools"]]}
     return {
         "diagnostic": run.stderr,
         "missing": run.stderr.splitlines()[-1] if run.returncode == 3 else None,
+        "serves_nothing": run.returncode == 4,
     }
 
 
@@ -135,12 +136,14 @@ def test_module_must_expose_server_attribute(tmp_path):
     for source, found in (
         ("app = MCPServer('orders')", "app"),
         ("server = 'not a server'\nother = MCPServer('orders')", "other"),
-        ("value = 1", "none"),
     ):
         module = f"from mcp.server import MCPServer\n{source}\n"
         result = extract(write(tmp_path / found, {"server.py": module}))
         assert "LookupError: define app" in result["diagnostic"], result
         assert f"(found {found})" in result["diagnostic"], result
+    none = extract(write(tmp_path / "none", {"server.py": "value = 1"}))
+    assert none["serves_nothing"], none
+    assert none["diagnostic"].startswith("server.py: define app"), none
 
 
 def test_a_server_is_preferred_to_an_app(tmp_path):
