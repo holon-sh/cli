@@ -943,7 +943,9 @@ func (o *progressOutput) endpoints(stdout io.Writer, heading string, manager *Cl
 			continue
 		}
 		if app.Path != "" && !app.resolved.stdio {
-			block = fmt.Appendf(block, "    Browser  %s\n", browserURL(audience, app.resolved.App))
+			if pkg, err := typegen.ReadPackageJSON(app.Path); app.Mount != "" || err == nil && pkg.Scripts["build"] != "" {
+				block = fmt.Appendf(block, "    Browser  %s\n", browserURL(audience, app.resolved.App))
+			}
 		}
 		block = fmt.Appendf(block, "    MCP      %s\n", audience+protocol.AppPath(app.Name))
 	}

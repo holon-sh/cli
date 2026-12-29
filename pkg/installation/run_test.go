@@ -713,6 +713,30 @@ func TestTypesGenerateFromInstallation(t *testing.T) {
 	})
 }
 
+func TestEndpointsOmitBrowserWithoutPage(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		root := t.TempDir()
+		testfiles.Write(t, root, pythonApp("headless", "headless", ""))
+		testfiles.Write(t, root, pythonApp("mounted", "mounted", ""))
+		testfiles.Write(t, root, map[string]string{
+			"holon.yaml":      "apps:\n  - name: headless\n    path: headless\n  - name: mounted\n    path: mounted\n    mount: /docs\n  - name: ui\n    path: ui\n",
+			"ui/package.json": `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-sh":"^0.0.1"}}`,
+			"ui/server.ts":    `import { App } from "holon-sh"; export default new App({});`,
+		})
+		h := newRunHarness(t)
+		serveBuilds(t, h)
+		serveProduction(t, h)
+		h.start(t)
+		var stdout bytes.Buffer
+		ok(t, executeCommand(t.Context(), []string{"deploy", "--file", filepath.Join(root, "holon.yaml")}, &stdout, nil, h.run))
+		out := stdout.String()
+		if strings.Contains(out, "/headless/") || !strings.Contains(out, "Browser  "+testOrigin+"/docs/\n") || !strings.Contains(out, "Browser  "+testOrigin+"/ui/\n") || !strings.Contains(out, "MCP      "+testOrigin+"/mcp/headless\n") {
+			t.Fatalf("stdout = %s", out)
+		}
+	})
+}
+
 func TestDeployShipsSignatures(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
