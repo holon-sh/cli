@@ -10,6 +10,7 @@ import (
 	"go/parser"
 	"go/token"
 	"maps"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -357,6 +358,8 @@ func (c Client) Subscribe{{.Name}}(ctx context.Context, input {{.Input}}, since 
 }
 {{end}}`, encoded)
 
+var goCaller = regexp.MustCompile(`(?m)^(\t(?:return|_, output, err :=) \S+\(ctx, )c\.Caller\b`)
+
 type goFile struct {
 	*ast.File
 	set *token.FileSet
@@ -500,7 +503,7 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 	if err := s.add(pkg, alias, "the tools of alias "+alias, all); err != nil {
 		return err
 	}
-	s.files[pkg+"/client.go"] = bytes.ReplaceAll(s.files[pkg+"/client.go"], []byte("(ctx, c.Caller, "), []byte("(ctx, c.caller(), "))
+	s.files[pkg+"/client.go"] = goCaller.ReplaceAll(s.files[pkg+"/client.go"], []byte("${1}c.caller()"))
 	client, clientErr := parsedGo(s.files[pkg+"/client.go"])
 	types, typesErr := parsedGo(s.files[pkg+"/types.go"])
 	if err := errors.Join(clientErr, typesErr); err != nil {
