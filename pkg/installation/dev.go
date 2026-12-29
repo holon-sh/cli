@@ -619,22 +619,49 @@ func (d *devLoop) start(ctx context.Context) error {
 }
 
 func (d *devLoop) sync(ctx context.Context) error {
+	type appState struct {
+		app     manifestApp
+		turns   int
+		running bool
+		err     error
+	}
 	type buildEvent struct {
-		app       manifestApp
+		s         *appState
 		worker    devLoop
 		restarted bool
+		contract  *heldContract
 		err       error
 	}
 	type readEvent struct {
 		name     string
-		seq      int
 		contract heldContract
 	}
-	turns, reading, latest, recorded := map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}
-	running, deferred := map[string]bool{}, map[string]error{}
-	pending := func(name string) bool { return d.dirty[name] && turns[name] < 3 && d.local(name) != nil }
-	active := func(name string) bool { return running[name] || reading[name] > 0 || pending(name) }
-	builds, reads := make(chan buildEvent, len(d.manifest.Apps)), make(chan readEvent)
+	var local []*appState
+	states := map[string]*appState{}
+	for _, app := range d.manifest.Apps {
+		if app.Path != "" {
+			s := &appState{app: app}
+			local, states[app.Name] = append(local, s), s
+		}
+	}
+	extReads, inFlight := map[string]int{}, 0
+	builds, reads := make(chan buildEvent, len(local)), make(chan readEvent)
+	startRead := func(name string) {
+		extReads[name] = 1
+		inFlight++
+		go func() { reads <- readEvent{name, d.read(ctx, name)} }()
+	}
+	active := func(name string) bool {
+		if s := states[name]; s != nil {
+			return s.running || (d.dirty[name] && s.turns < 3)
+		}
+		return extReads[name] > 0
+	}
+	overlaps := func(a string) bool {
+		return slices.ContainsFunc(local, func(s *appState) bool {
+			return s.running && (clientutil.PathInside(a, s.app.Path) || clientutil.PathInside(s.app.Path, a))
+		})
+	}
 	launch := func() {
 		if ctx.Err() != nil {
 			return
@@ -652,69 +679,57 @@ func (d *devLoop) sync(ctx context.Context) error {
 			memo[name] = v
 			return v
 		}
-		overlaps := func(a string) bool {
-			return slices.ContainsFunc(d.manifest.Apps, func(b manifestApp) bool {
-				return running[b.Name] && (clientutil.PathInside(a, b.Path) || clientutil.PathInside(b.Path, a))
-			})
-		}
-		for _, app := range d.manifest.Apps {
-			if running[app.Name] || blocked(app.Name) {
+		for _, s := range local {
+			app := s.app
+			if s.running || blocked(app.Name) {
 				continue
 			}
-			if err := deferred[app.Name]; err != nil {
-				delete(deferred, app.Name)
-				if !pending(app.Name) {
+			if !d.dirty[app.Name] || s.turns >= 3 {
+				if err := s.err; err != nil {
+					s.err = nil
 					reason, output := err.Error(), ""
 					if failure, ok := errors.AsType[*httpError](err); ok && failure.Message != "" {
 						reason, output = failure.Message, failure.Output
 					}
 					d.output.failed(app.Name, reason, output)
 				}
-			}
-			if !pending(app.Name) || overlaps(app.Path) {
 				continue
 			}
-			turns[app.Name]++
+			s.err = nil
+			if overlaps(app.Path) {
+				continue
+			}
+			s.turns++
 			delete(d.dirty, app.Name)
 			delete(d.failed, app.Name)
-			running[app.Name] = true
+			s.running = true
+			inFlight++
 			worker := *d
 			worker.bases, worker.sent, worker.contracts = maps.Clone(d.bases), maps.Clone(d.sent), maps.Clone(d.contracts)
-			worker.dirty, worker.failed = map[string]bool{}, nil
+			worker.dirty, worker.failed = nil, nil
 			go func() {
-				restarted, err := worker.build(ctx, app)
-				builds <- buildEvent{app, worker, restarted, err}
+				restarted, contract, err := worker.build(ctx, app)
+				builds <- buildEvent{s, worker, restarted, contract, err}
 			}()
 		}
 	}
-	for launch(); len(running) > 0 || len(reading) > 0; launch() {
+	for launch(); inFlight > 0; launch() {
 		select {
 		case ev := <-reads:
-			if reading[ev.name]--; reading[ev.name] == 0 {
-				delete(reading, ev.name)
-			}
+			inFlight--
 			if ctx.Err() != nil {
 				continue
 			}
-			if ev.contract.err != nil {
-				if ev.seq == latest[ev.name] {
-					_ = d.recordContract(ev.name, ev.contract)
-				}
-				continue
-			}
-			if ev.seq > recorded[ev.name] {
-				recorded[ev.name] = ev.seq
-				prevErr := d.contracts[ev.name].err
-				_ = d.recordContract(ev.name, ev.contract)
-				if ev.seq < latest[ev.name] {
-					c := d.contracts[ev.name]
-					c.err = prevErr
-					d.contracts[ev.name] = c
-				}
+			_ = d.recordContract(ev.name, ev.contract)
+			if extReads[ev.name] > 1 {
+				startRead(ev.name)
+			} else {
+				delete(extReads, ev.name)
 			}
 		case result := <-builds:
-			app, worker := result.app, result.worker
-			delete(running, app.Name)
+			s, app, worker := result.s, result.s.app, result.worker
+			inFlight--
+			s.running = false
 			if base, ok := worker.bases[app.Name]; ok {
 				d.bases[app.Name] = base
 			} else {
@@ -725,33 +740,31 @@ func (d *devLoop) sync(ctx context.Context) error {
 			} else {
 				delete(d.sent, app.Name)
 			}
-			if contract, ok := worker.contracts[app.Name]; ok {
-				_ = d.recordContract(app.Name, contract)
+			if result.contract != nil {
+				_ = d.recordContract(app.Name, *result.contract)
 			}
 			if ctx.Err() != nil {
 				continue
 			}
 			if result.restarted {
 				for _, name := range app.requires() {
-					if d.local(name) != nil {
-						continue
-					}
-					latest[name]++
-					seq := latest[name]
-					reading[name]++
-					go func() { reads <- readEvent{name, seq, d.read(ctx, name)} }()
-				}
-			}
-			if result.err == nil {
-				for _, user := range d.manifest.Apps {
-					if result.restarted && d.failed[user.Name] && slices.Contains(user.uses(), app.Name) {
-						d.dirty[user.Name] = true
+					if states[name] == nil {
+						if extReads[name]++; extReads[name] == 1 {
+							startRead(name)
+						}
 					}
 				}
-				continue
 			}
-			d.failed[app.Name] = true
-			deferred[app.Name] = result.err
+			if result.err != nil {
+				d.failed[app.Name] = true
+				s.err = result.err
+			} else if result.restarted {
+				for _, user := range local {
+					if d.failed[user.app.Name] && slices.Contains(user.app.uses(), app.Name) {
+						d.dirty[user.app.Name] = true
+					}
+				}
+			}
 		}
 	}
 	clear(d.dirty)
@@ -763,7 +776,7 @@ func (d *devLoop) sync(ctx context.Context) error {
 	for _, name := range slices.Sorted(maps.Keys(d.contracts)) {
 		if contract := d.contracts[name]; contract.err == nil {
 			published[name] = contract.document.Metadata
-		} else if d.local(name) == nil {
+		} else if states[name] == nil {
 			unread = append(unread, fmt.Errorf("%s: %w", name, contract.err))
 		}
 	}
@@ -788,17 +801,14 @@ func (app manifestApp) uses() []string {
 	return slices.Concat(app.resolved.Requires, app.resolved.Bindings)
 }
 
-func (d *devLoop) build(ctx context.Context, app manifestApp) (restarted bool, err error) {
-	if app.Path == "" {
-		return false, nil
-	}
+func (d *devLoop) build(ctx context.Context, app manifestApp) (restarted bool, contract *heldContract, err error) {
 	for _, name := range app.resolved.Requires {
 		if d.local(name) != nil && d.contracts[name].served == nil {
-			return false, fmt.Errorf("it requires %s, which has not started", name)
+			return false, nil, fmt.Errorf("it requires %s, which has not started", name)
 		}
 	}
 	if !slices.ContainsFunc(d.session.Apps, func(c protocol.App) bool { return c.Name == app.Name }) {
-		return false, errors.New("application removed from the session")
+		return false, nil, errors.New("application removed from the session")
 	}
 	own := cmp.Or(d.contracts[app.Name].served, d.bases[app.Name].Served)
 	restarted, err = d.reloadApp(ctx, app, own)
@@ -808,12 +818,14 @@ func (d *devLoop) build(ctx context.Context, app manifestApp) (restarted bool, e
 		restarted, err = restarted || again, alone
 	}
 	if _, runs := d.sent[app.Name]; restarted && runs && !app.resolved.Binding {
-		if unread := d.recordContract(app.Name, d.read(ctx, app.Name)); unread != nil {
+		next := d.read(ctx, app.Name)
+		contract = &next
+		if next.err != nil {
 			delete(d.sent, app.Name)
-			err = cmp.Or(err, unread)
+			err = cmp.Or(err, next.err)
 		}
 	}
-	return restarted, err
+	return restarted, contract, err
 }
 
 func (d *devLoop) read(ctx context.Context, name string) (next heldContract) {
