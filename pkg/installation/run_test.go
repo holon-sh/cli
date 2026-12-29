@@ -327,11 +327,16 @@ func TestConcurrentProductionChanges(t *testing.T) {
 
 func TestReplaceExecutionWaitsOnActiveLifecycle(t *testing.T) {
 	t.Parallel()
-	hostedV1, hostedV2 := remoteApp("hosted", "https://v1.example/mcp", false), remoteApp("hosted", "https://v2.example/mcp", false)
-	hostedV3 := remoteApp("hosted", "https://v3.example/mcp", false)
-	otherV1, otherV2 := remoteApp("other", "https://other-v1.example/mcp", false), remoteApp("other", "https://other-v2.example/mcp", false)
-	sess := func(rev string, apps []protocol.App, phase string) protocol.SessionResponse {
-		s := prodSession(rev, apps, true)
+	app := func(name, version string) protocol.App {
+		return protocol.App{Name: name, Remote: &protocol.Remote{URL: "https://" + name + ".example/" + version}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}
+	}
+	hostedV1, hostedV2, hostedV3 := app("hosted", "v1"), app("hosted", "v2"), app("hosted", "v3")
+	otherV1, otherV2 := app("other", "v1"), app("other", "v2")
+	sess := func(rev int64, apps []protocol.App, phase string) protocol.SessionResponse {
+		s := protocol.SessionResponse{
+			Name: protocol.ProductionName, UID: "production-uid", Generation: rev, Revision: strconv.FormatInt(rev, 10), Apps: apps,
+			Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}},
+		}
 		if phase != "" {
 			s.Operation = &protocol.LifecycleOperation{ID: "other-op"}
 			s.Lifecycle = &protocol.LifecycleStatus{ID: "other-op", Phase: phase}
@@ -345,11 +350,11 @@ func TestReplaceExecutionWaitsOnActiveLifecycle(t *testing.T) {
 		wantErr                   string
 		wantUpdates               int
 	}{
-		{"unrelated active lifecycle succeeds then retry commits", sess("2", []protocol.App{hostedV1, otherV2}, "Running"), sess("3", []protocol.App{hostedV1, otherV2}, protocol.PhaseSucceeded), "", 2},
-		{"conflicting app changed during active lifecycle aborts", sess("2", []protocol.App{hostedV2, otherV1}, "Running"), sess("3", []protocol.App{hostedV2, otherV1}, ""), "another deploy changed hosted", 1},
-		{"desired state already live after wait succeeds", sess("2", []protocol.App{hostedV3, otherV1}, "Running"), sess("3", []protocol.App{hostedV3, otherV1}, protocol.PhaseSucceeded), "", 1},
-		{"failed lifecycle does not wait", sess("2", []protocol.App{hostedV1, otherV1}, protocol.PhaseFailed), protocol.SessionResponse{}, "Conflict", 1},
-		{"non-lifecycle conflict fails immediately", sess("1", []protocol.App{hostedV1, otherV1}, ""), protocol.SessionResponse{}, "Conflict", 1},
+		{"unrelated active lifecycle succeeds then retry commits", sess(2, []protocol.App{hostedV1, otherV2}, "Running"), sess(3, []protocol.App{hostedV1, otherV2}, protocol.PhaseSucceeded), "", 2},
+		{"conflicting app changed during active lifecycle aborts", sess(2, []protocol.App{hostedV2, otherV1}, "Running"), sess(3, []protocol.App{hostedV2, otherV1}, ""), "another deploy changed hosted", 1},
+		{"desired state already live after wait succeeds", sess(2, []protocol.App{hostedV3, otherV1}, "Running"), sess(3, []protocol.App{hostedV3, otherV1}, protocol.PhaseSucceeded), "", 1},
+		{"failed lifecycle does not wait", sess(2, []protocol.App{hostedV1, otherV1}, protocol.PhaseFailed), protocol.SessionResponse{}, "Conflict", 1},
+		{"non-lifecycle conflict fails immediately", sess(1, []protocol.App{hostedV1, otherV1}, ""), protocol.SessionResponse{}, "Conflict", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -361,7 +366,7 @@ func TestReplaceExecutionWaitsOnActiveLifecycle(t *testing.T) {
 					case protocol.ToolGetSession:
 						switch {
 						case updates == 0:
-							writeJSON(w, sess("1", []protocol.App{hostedV1, otherV1}, ""))
+							writeJSON(w, sess(1, []protocol.App{hostedV1, otherV1}, ""))
 						case toolArgs(r)["revision"] == nil:
 							writeJSON(w, tc.duringConflict)
 						default:
@@ -377,11 +382,11 @@ func TestReplaceExecutionWaitsOnActiveLifecycle(t *testing.T) {
 						if input.ExpectedRevision != "3" {
 							t.Errorf("retry expectedRevision = %q, want 3", input.ExpectedRevision)
 						}
-						writeJSON(w, sess("4", append([]protocol.App{otherV2}, input.Desired.Apps...), ""))
+						writeJSON(w, sess(4, append([]protocol.App{otherV2}, input.Desired.Apps...), ""))
 					}
 				}, protocol.ToolGetSession, protocol.ToolUpdateSession)
 				h.start(t)
-				err := executeCommand(t.Context(), []string{"deploy", "hosted=https://v3.example/mcp"}, nil, nil, h.run)
+				err := executeCommand(t.Context(), []string{"deploy", "hosted=" + hostedV3.Remote.URL}, nil, nil, h.run)
 				if (err != nil) != (tc.wantErr != "") || tc.wantErr != "" && !strings.Contains(err.Error(), tc.wantErr) || updates != tc.wantUpdates {
 					t.Fatalf("err=%v updates=%d, want err=%q updates=%d", err, updates, tc.wantErr, tc.wantUpdates)
 				}
