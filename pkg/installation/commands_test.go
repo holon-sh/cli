@@ -247,6 +247,8 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 		{args: []string{"config", "set", "--session", "production", "chat", "API_URL", "value"}},
 		{args: []string{"config", "set", "chat", "not-valid", "value"}},
 		{args: []string{"config", "set", "Chat", "API_URL", "value"}},
+		{args: []string{"config", "list", ""}},
+		{args: []string{"config", "list", "Invalid_App"}},
 		{args: []string{"session", "delete", "production"}},
 	} {
 		t.Run(fmt.Sprint(tc.args, tc.env, tc.saved), func(t *testing.T) {
@@ -316,21 +318,23 @@ func TestAppCommands(t *testing.T) {
 				Access: &protocol.AppAccess{Server: &protocol.AccessRule{}},
 			}
 		}
-		called := app("chat")
+		called, inherited := app("chat"), app("weather")
+		inherited.Inherited = true
 		called.Access = &protocol.AppAccess{Server: &protocol.AccessRule{Callers: []string{"other"}}}
 		sessions := []protocol.SessionResponse{
 			{Name: "s-one", Revision: "1", Apps: []protocol.App{app("chat"), app("other")}, Endpoints: []protocol.SessionEndpoint{{Name: "chat", URL: "https://s-one.example/chat/mcp"}}},
-			{Name: "s-two", Revision: "1", Apps: []protocol.App{called, {Name: "draft", Source: true, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}, {Name: "hf", Inherited: true, Remote: &protocol.Remote{URL: "https://huggingface.co/mcp"}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}}},
+			{Name: "s-two", Revision: "1", Apps: []protocol.App{called, {Name: "draft", Source: true, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}, {Name: "hf", Inherited: true, Remote: &protocol.Remote{URL: "https://huggingface.co/mcp"}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}, inherited}},
 			{Name: "s-three", Revision: "1", Apps: []protocol.App{app("other"), {Name: "hf", Remote: &protocol.Remote{URL: "https://huggingface.co/mcp"}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}, {Name: "storage", Remote: &protocol.Remote{URL: "https://{ACCOUNT}.blob.example/path?x=1"}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}}},
 			{Name: "s-empty", Revision: "1", Apps: []protocol.App{}},
 		}
-		demo, hosted, db := app("demo"), app("hosted"), app("db")
+		weather, demo, hosted, db := app("weather"), app("demo"), app("hosted"), app("db")
+		weather.Bindings = []string{"db"}
 		demo.Release, demo.Registries = &protocol.Release{Name: "com.example/demo", Version: "1.0.0"}, []string{acme}
 		hosted.Access.Server.OAuth, hosted.Registries = &protocol.OAuthRequirement{Scopes: []string{"app:hosted:read"}}, []string{}
 		db.Binding = true
 		db.Access = &protocol.AppAccess{Server: &protocol.AccessRule{Callers: []string{}}}
 		production := protocol.SessionResponse{
-			Name: protocol.ProductionName, Revision: "1", Apps: []protocol.App{app("weather"), demo, hosted, db},
+			Name: protocol.ProductionName, Revision: "1", Apps: []protocol.App{weather, demo, hosted, db},
 			Listings: []protocol.Listing{{App: "weather", Name: "com.example/weather", Version: "1.2.0", Registries: []string{official, acme}}},
 		}
 		h := newRunHarness(t)
@@ -364,7 +368,7 @@ func TestAppCommands(t *testing.T) {
 			}
 			for _, s := range append(sessions, production) {
 				if s.Name == input.Session {
-					writeJSON(w, s)
+					writeJSON(w, sessionAnswer{s, died})
 					return
 				}
 			}
@@ -405,6 +409,20 @@ func TestAppCommands(t *testing.T) {
 			_ = json.Unmarshal(body, &input)
 			writeJSON(w, protocol.EgressResponse{AppEgressPolicy: input.Policy, Revision: "1"})
 		}, protocol.ToolSetValue, protocol.ToolDeleteValue, protocol.ToolGetEgress, protocol.ToolSetEgress)
+		h.control.on(func(w http.ResponseWriter, r *http.Request) {
+			values := []protocol.ConfigValue{
+				{Apps: []string{"chat", "orders"}, Kind: "config", Variable: "REGION", Value: new("us-east1"), UpdatedAt: "2026-12-01T10:00:00Z", UpdatedBy: "dev@example.com"},
+				{Session: "s-one", Apps: []string{"chat"}, Kind: "config", Variable: "REGION", Value: new("us\teast1\x1b[31m"), UpdatedBy: "ops\tdev"},
+				{Apps: []string{"chat"}, Kind: "secret", Variable: "API_KEY", Value: new("never-print-secret"), UpdatedBy: "ops@example.com"},
+			}
+			if strings.HasPrefix(r.Host, "admin.") {
+				values = []protocol.ConfigValue{
+					{Apps: []string{"chat"}, Kind: "config", Variable: "REGION", Value: new("us-west2")},
+					{Apps: []string{"chat"}, Kind: "secret", Variable: "API_KEY", UpdatedBy: "admin@example.com"},
+				}
+			}
+			writeJSON(w, protocol.ConfigValues{Values: values})
+		}, protocol.ToolListValues)
 		h.control.onMatch(map[string]string{"session": "production"}, func(w http.ResponseWriter, _ *http.Request) {
 			writeJSON(w, map[string]any{"records": []map[string]string{{"time": "2026-11-09T10:00:00.2Z", "app": "alpha", "body": traceback, "traceId": "aaaa"}}})
 		}, protocol.ToolGetLogs)
@@ -424,12 +442,22 @@ func TestAppCommands(t *testing.T) {
 			wantErr            bool
 			errContains        []string
 		}{
-			{args: []string{"app", "list"}, output: []string{"s-one 8m chat https://s-one.example/chat/mcp image registry.example/chat@", "s-one 8m other - ", "s-two - chat", "s-two - draft - source", "s-three - hf - remote huggingface.co public huggingface.co:443", "s-three - storage - remote {ACCOUNT}.blob.example public {ACCOUNT}.blob.example:443", "s-empty 23h59m -\n\n" + exited + "\n Error: boom\n at main (/app/index.js:5:11)\n"}},
-			{args: []string{"access", "set", "chat", "oauth", "app:chat:read"}, updates: []string{`s-one remove= {"access":{"server":{"oauth":{"scopes":["app:chat:read"]}}},"name":"chat"}`, `s-two remove= {"access":{"server":{"oauth":{"scopes":["app:chat:read"]},"callers":["other"]}},"name":"chat"}`}},
-			{args: []string{"app", "remove", "chat"}, updates: []string{"s-one remove=chat", "s-two remove=chat"}},
+			{args: []string{"app", "list"}, output: []string{"SESSION ENV EXPIRES APP URL SOURCE ACCESS EGRESS RESTRICTED\n", "s-one dev 8m chat https://s-one.example/chat/mcp image registry.example/chat@", "s-one dev 8m other - ", "s-two dev - chat", "s-two dev - draft - source", "s-three dev - hf - remote huggingface.co public huggingface.co:443", "s-three dev - storage - remote {ACCOUNT}.blob.example public {ACCOUNT}.blob.example:443", "s-empty dev 23h59m -\n\n" + exited + "\n Error: boom\n at main (/app/index.js:5:11)\n"}},
+			{args: []string{"access", "set", "chat", "oauth", "app:chat:read"}, wantErr: true, errContains: []string{"choose a development session with --session: s-one, s-two"}},
+			{args: []string{"access", "set", "chat", "oauth", "app:chat:read", "--session", "s-one"}, updates: []string{`s-one remove= {"access":{"server":{"oauth":{"scopes":["app:chat:read"]}}},"name":"chat"}`}},
+			{args: []string{"access", "set", "chat", "oauth", "app:chat:read", "--session", "s-two"}, updates: []string{`s-two remove= {"access":{"server":{"oauth":{"scopes":["app:chat:read"]},"callers":["other"]}},"name":"chat"}`}},
+			{args: []string{"access", "set", "hf", "oauth"}, updates: []string{`s-three remove= {"access":{"server":{"oauth":{}}},"name":"hf","remote":{"url":"https://huggingface.co/mcp"}}`}},
+			{args: []string{"app", "remove", "chat"}, wantErr: true, errContains: []string{"choose a development session with --session: s-one, s-two"}},
+			{args: []string{"app", "remove", "hf"}, updates: []string{"s-three remove=hf"}},
+			{args: []string{"app", "remove", "weather"}, wantErr: true, errContains: []string{"app weather is not in any development session", "--env prod"}},
+			{args: []string{"app", "remove", "weather", "--env", "prod"}, wantErr: true, errContains: []string{"--yes", "db"}},
+			{args: []string{"app", "remove", "weather", "--env", "prod", "--yes"}, updates: []string{"production remove=weather"}, output: []string{"Removed weather from production."}},
+			{args: []string{"app", "remove", "hosted", "--env", "prod", "-y"}, updates: []string{"production remove=hosted"}},
 			{args: []string{"app", "remove", "chat", "--session", "s-two"}, hookFailure: "BackoffLimitExceeded", updates: []string{"s-two remove=chat"}, wantErr: true, errContains: []string{"pre-delete: BackoffLimitExceeded"}},
-			{args: []string{"app", "get", "chat"}, output: []string{"# dev session s-one", "notices:\n - |-\n " + exited + "\n Error: boom\n at main (/app/index.js:5:11)\n", "# dev session s-two"}},
-			{args: []string{"access", "set", "chat", "public", "--callers", "finance,live"}, updates: []string{`s-one remove= {"access":{"server":{"callers":["finance","live"]}},"name":"chat"}`, `s-two remove= {"access":{"server":{"callers":["finance","live"]}},"name":"chat"}`}},
+			{args: []string{"app", "get", "chat"}, wantErr: true, errContains: []string{"choose a development session with --session: s-one, s-two"}},
+			{args: []string{"app", "get", "chat", "--session", "s-one"}, output: []string{"notices:\n - |-\n " + exited + "\n Error: boom\n at main (/app/index.js:5:11)\n"}},
+			{args: []string{"app", "get", "hf"}, output: []string{"name: hf\n", "url: https://huggingface.co/mcp\n"}},
+			{args: []string{"access", "set", "chat", "public", "--session", "s-one", "--callers", "finance,live"}, updates: []string{`s-one remove= {"access":{"server":{"callers":["finance","live"]}},"name":"chat"}`}},
 			{args: []string{"access", "set", "chat", "public", "--session", "s-two", "--callers", ""}, updates: []string{`s-two remove= {"access":{"server":{"callers":[]}},"name":"chat"}`}},
 			{args: []string{"access", "set", "chat", "oauth", "--session", "s-two", "--any-caller"}, updates: []string{`s-two remove= {"access":{"server":{"oauth":{}}},"name":"chat"}`}},
 			{args: []string{"access", "set", "db", "public", "--env", "prod"}, wantErr: true, errContains: []string{"db is a binding and admits only the platform controller"}},
@@ -474,6 +502,8 @@ func TestAppCommands(t *testing.T) {
 			{args: []string{"secret", "set", "alpha", "API_KEY"}, stdin: "sensitive\n\n", wantErr: true},
 			{args: []string{"logs", "alpha", "--env", "prod"}, output: []string{local + " alpha " + traceback + " trace_id=aaaa\n"}},
 			{args: []string{"logs"}, wantErr: true, errContains: []string{"s-one", "s-two"}},
+			{args: []string{"app", "list", "--session", "s-two"}, output: []string{"s-two dev - draft - source public", "s-two prod - hf - remote huggingface.co public huggingface.co:443"}},
+			{args: []string{"app", "list", "--env", "prod"}, output: []string{"production prod - weather - image registry.example/weather@"}},
 		} {
 			updates, hookFailure = nil, tc.hookFailure
 			var out bytes.Buffer
@@ -506,6 +536,24 @@ func TestAppCommands(t *testing.T) {
 		}
 		if want := local + "  hf s-three\n"; followed.String() != want {
 			t.Fatalf("followed = %q, want %q", followed.String(), want)
+		}
+		const (
+			configHeader = "SCOPE APP VARIABLE VALUE UPDATED UPDATED BY\n"
+			secretHeader = "SCOPE APP VARIABLE UPDATED UPDATED BY\n"
+		)
+		for _, tc := range []struct{ args, want string }{
+			{"config list", configHeader + "development chat,orders REGION us-east1 2026-12-01T10:00:00Z dev@example.com\ns-one chat REGION \"us\\teast1\\x1b[31m\" - \"ops\\tdev\"\n"},
+			{"config list orders", configHeader + "development chat,orders REGION us-east1 2026-12-01T10:00:00Z dev@example.com\n"},
+			{"config list --session s-one", configHeader + "s-one chat REGION \"us\\teast1\\x1b[31m\" - \"ops\\tdev\"\n"},
+			{"config list --env prod", configHeader + "production chat REGION us-west2 - -\n"},
+			{"secret list", secretHeader + "development chat API_KEY - ops@example.com\n"},
+			{"secret list chat --env prod", secretHeader + "production chat API_KEY - admin@example.com\n"},
+		} {
+			var out bytes.Buffer
+			ok(t, executeCommand(t.Context(), strings.Fields(tc.args), &out, nil, h.run))
+			if got := columnGap.ReplaceAllString(out.String(), " "); got != tc.want {
+				t.Fatalf("holon %s: got %q, want %q", tc.args, got, tc.want)
+			}
 		}
 	})
 }
@@ -560,28 +608,22 @@ func TestServerJSONSchema(t *testing.T) {
 	}
 }
 
-func TestRemoteHost(t *testing.T) {
+func TestEgressSummary(t *testing.T) {
 	for _, tc := range []struct {
-		raw, host, egress string
+		raw, want string
 	}{
-		{"https://huggingface.co/mcp", "huggingface.co", "huggingface.co:443"},
-		{"https://{ACCOUNT}.blob.example/path?x=1", "{ACCOUNT}.blob.example", "{ACCOUNT}.blob.example:443"},
-		{"https://{ACCOUNT}.blob.example:8443/path?x=1#frag", "{ACCOUNT}.blob.example:8443", "{ACCOUNT}.blob.example:8443"},
-		{"https://{ACCOUNT}.example:{PORT}/mcp", "{ACCOUNT}.example:{PORT}", "{ACCOUNT}.example:{PORT}"},
-		{"{BASE_URL}/mcp?next=https://other.example", "{BASE_URL}", "{BASE_URL}:443"},
-		{"https://user:pass@{ACCOUNT}.example/mcp", "{ACCOUNT}.example", "{ACCOUNT}.example:443"},
-		{"https://[::1]/mcp", "[::1]", "[::1]:443"},
-		{"https://[::1]:8443/mcp", "[::1]:8443", "[::1]:8443"},
-		{"https://api.example:/mcp", "api.example:", "api.example:443"},
-		{"https://:/mcp", ":", ""},
-		{"", "", ""},
+		{"https://{ACCOUNT}.blob.example:8443/path?x=1#frag", "{ACCOUNT}.blob.example:8443"},
+		{"https://{ACCOUNT}.example:{PORT}/mcp", "{ACCOUNT}.example:{PORT}"},
+		{"{BASE_URL}/mcp?next=https://other.example", "{BASE_URL}:443"},
+		{"https://user:pass@{ACCOUNT}.example/mcp", "{ACCOUNT}.example:443"},
+		{"https://[::1]/mcp", "[::1]:443"},
+		{"https://[::1]:8443/mcp", "[::1]:8443"},
+		{"https://api.example:/mcp", "api.example:443"},
+		{"https://:/mcp", ""},
+		{"", ""},
 	} {
-		remote := protocol.Remote{URL: tc.raw}
-		if got := remoteHost(remote); got != tc.host {
-			t.Errorf("remoteHost(%q) = %q, want %q", tc.raw, got, tc.host)
-		}
-		if got := egressSummary(protocol.App{Remote: &remote}); got != tc.egress {
-			t.Errorf("egressSummary(%q) = %q, want %q", tc.raw, got, tc.egress)
+		if got := egressSummary(protocol.App{Remote: &protocol.Remote{URL: tc.raw}}); got != tc.want {
+			t.Errorf("egressSummary(%q) = %q, want %q", tc.raw, got, tc.want)
 		}
 	}
 }
@@ -596,19 +638,19 @@ func TestMemory(t *testing.T) {
 			set = append(set, toolArgs(r)["app"], toolArgs(r)["memory"])
 			writeJSON(w, struct{}{})
 		}, "set_app_memory")
-		h.control.on(func(w http.ResponseWriter, _ *http.Request) {
-			writeJSON(w, map[string]any{"items": []protocol.SessionResponse{{Name: "dev-one", Apps: []protocol.App{{Name: "chat"}}}}})
-		}, protocol.ToolListSessions)
 		h.start(t)
 		for _, tc := range []struct {
 			args, out, err string
 			set            []any
 		}{
 			{args: "set chat 1GiB", set: []any{"chat", "1Gi"}, out: "chat has 1GiB memory in every development session"},
-			{args: "delete gone", set: []any{"gone", nil}, out: "gone has default memory"},
+			{args: "delete chat --env dev", set: []any{"chat", ""}, out: "chat has default memory"},
 			{args: "set chat B", err: "the memory is empty"},
-			{args: "set chta 1GiB", err: "app chta is not in any development session"},
+			{args: "set Chat! 1GiB", err: `invalid app name "Chat!"`},
+			{args: "delete Chat!", err: `invalid app name "Chat!"`},
 			{args: "set chat 3GiB --env prod", err: "--set apps.memory.chat=2Gi"},
+			{args: "delete chat --env prod", err: "--set apps.memory.chat=2Gi"},
+			{args: "set chat 1GiB --env staging", err: "--env must be dev or prod"},
 		} {
 			set = nil
 			var out bytes.Buffer
