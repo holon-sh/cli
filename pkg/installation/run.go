@@ -315,11 +315,18 @@ func runDeploy(ctx context.Context, stdout io.Writer, config commandConfig) erro
 		config.output.building(app.Name, "deploying")
 	}
 	accepted, err := replaceExecution(ctx, manager, protocol.ProductionName, current, desired)
-	var ready protocol.SessionResponse
-	if err == nil {
-		ready, err = waitSessionReady(ctx, manager, accepted, config.output, deployed...)
-	}
 	if err != nil {
+		return err
+	}
+	ready, err := waitSessionReady(ctx, manager, accepted, config.output, deployed...)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			msg := "deployment was submitted and continues rolling out"
+			if lifecyclePending(ready) {
+				msg = "deployment was submitted, but waiting was canceled while lifecycle hooks are pending"
+			}
+			return interruptedError{msg, err}
+		}
 		return err
 	}
 	config.output.finishApps(true)
@@ -558,6 +565,14 @@ func writeLogs(out io.Writer, records []protocol.LogRecord, printed map[string]t
 	return newest, err
 }
 
+type interruptedError struct {
+	message string
+	cause   error
+}
+
+func (e interruptedError) Error() string { return e.message }
+func (e interruptedError) Unwrap() error { return e.cause }
+
 func replaceExecution(ctx context.Context, manager *Client, name string,
 	baseline protocol.SessionResponse, desired protocol.AppsRequest, remove ...string,
 ) (protocol.SessionResponse, error) {
@@ -581,8 +596,19 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		if status != 0 && !retryable && status < 500 {
 			return protocol.SessionResponse{}, err
 		}
-		latest, readErr := manager.Session(ctx, name)
+		checkCtx, cancel := ctx, func() {}
+		if ctx.Err() != nil {
+			checkCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		}
+		latest, readErr := manager.Session(checkCtx, name)
+		cancel()
 		if readErr != nil {
+			if ctx.Err() != nil {
+				if baseline.Revision == "" && HTTPStatus(readErr) == http.StatusNotFound {
+					return protocol.SessionResponse{}, err
+				}
+				return protocol.SessionResponse{}, interruptedError{"update outcome is unknown; check the installation before retrying", err}
+			}
 			return protocol.SessionResponse{}, errors.Join(err, readErr)
 		}
 		for status == http.StatusConflict && lifecyclePending(latest) && !lifecycleFailed(latest) && (current.UID == "" || latest.UID == current.UID) {
@@ -600,7 +626,15 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 				return protocol.SessionResponse{}, err
 			}
 		} else if len(protocol.ChangedApps(scopedApps(named, latest.Apps), desired.Apps)) == 0 {
-			return retryOperation(ctx, manager, latest)
+			if ctx.Err() == nil {
+				return retryOperation(ctx, manager, latest)
+			}
+			if latest.Revision != current.Revision {
+				return latest, nil
+			}
+		}
+		if ctx.Err() != nil {
+			return protocol.SessionResponse{}, err
 		}
 		if !retryable {
 			return protocol.SessionResponse{}, errors.New("replacement outcome conflicts with current desired state")
@@ -981,7 +1015,10 @@ func (o *progressOutput) finish(err error, message string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	last := progressRow{message: message, state: ansi.ProgramStateDone}
-	if errors.Is(err, context.Canceled) {
+	if interrupted, ok := errors.AsType[interruptedError](err); ok {
+		last = progressRow{state: ansi.ProgramStateIdle}
+		message = interrupted.message
+	} else if errors.Is(err, context.Canceled) {
 		last = progressRow{message: "Canceled", state: ansi.ProgramStateIdle}
 	} else if err != nil {
 		// The command prints the error itself.

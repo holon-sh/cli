@@ -426,6 +426,86 @@ func TestReplaceExecutionWaitsOnActiveLifecycle(t *testing.T) {
 	}
 }
 
+func TestDeployCancellationReporting(t *testing.T) {
+	t.Parallel()
+	hostedV1, hostedV2 := remoteApp("hosted", "https://v1.example/mcp", false), remoteApp("hosted", "https://v2.example/mcp", false)
+
+	for _, tc := range []struct {
+		name                                                    string
+		cancelDuringWrite, committed, probe, unchanged, pending bool
+		wantMsg                                                 string
+		wantCanceledTTY                                         bool
+	}{
+		{"canceled while waiting after commit", false, true, false, false, false, "continues rolling out", false},
+		{"canceled while waiting with pending lifecycle", false, true, false, false, true, "lifecycle hooks", false},
+		{"canceled mid-update when server committed", true, true, false, false, false, "continues rolling out", false},
+		{"canceled mid-update when server did not commit", true, false, false, false, false, "", true},
+		{"canceled mid-update on unchanged ready redeploy", true, false, false, true, false, "", true},
+		{"canceled mid-update when verification fails", true, false, true, false, false, "outcome is unknown", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				h := newRunHarness(t)
+				var reads int
+				initial := hostedV1
+				if tc.unchanged {
+					initial = hostedV2
+				}
+				h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
+					switch toolName(r) {
+					case protocol.ToolGetSession:
+						if reads++; reads == 1 {
+							writeJSON(w, prodSession("1", []protocol.App{initial}, true))
+						} else if !tc.cancelDuringWrite {
+							cancel()
+							<-r.Context().Done()
+							writeJSON(w, struct{}{})
+						} else if tc.probe {
+							w.WriteHeader(http.StatusServiceUnavailable)
+						} else if tc.unchanged {
+							writeJSON(w, prodSession("1", []protocol.App{hostedV2}, true))
+						} else {
+							app := hostedV1
+							if tc.committed {
+								app = hostedV2
+							}
+							writeJSON(w, prodSession("2", []protocol.App{app}, false))
+						}
+					case protocol.ToolUpdateSession:
+						if tc.cancelDuringWrite {
+							cancel()
+							<-r.Context().Done()
+							writeJSON(w, struct{}{})
+							return
+						}
+						resp := prodSession("2", []protocol.App{hostedV2}, false)
+						if tc.pending {
+							resp.Operation = &protocol.LifecycleOperation{ID: "deploy-op"}
+						}
+						writeJSON(w, resp)
+					}
+				}, protocol.ToolGetSession, protocol.ToolUpdateSession)
+				h.start(t)
+				err := executeCommand(ctx, []string{"deploy", "hosted=https://v2.example/mcp"}, nil, nil, h.run)
+				if !errors.Is(err, context.Canceled) || tc.wantMsg != "" && !strings.Contains(err.Error(), tc.wantMsg) || tc.wantMsg == "" && strings.Contains(err.Error(), "rolling out") {
+					t.Fatalf("err = %v, want %q", err, tc.wantMsg)
+				}
+				tty := must(os.CreateTemp(t.TempDir(), "tty"))(t)
+				defer tty.Close()
+				o := &progressOutput{stderr: tty, tty: tty, rows: map[string]progressRow{}, said: map[string]string{}, stop: make(chan struct{})}
+				o.building("hosted", "deploying")
+				o.finish(errors.Join(err, context.Canceled), "Deployment ready")
+				if strings.Contains(string(must(os.ReadFile(tty.Name()))(t)), "Canceled") != tc.wantCanceledTTY {
+					t.Fatalf("tty finish mismatch for wantCanceledTTY=%t", tc.wantCanceledTTY)
+				}
+			})
+		})
+	}
+}
+
 func git(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=test", "-c", "user.email=test@example.com"}, args...)...)
