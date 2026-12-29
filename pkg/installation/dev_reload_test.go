@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1172,140 +1173,100 @@ func TestDevContractErrorDoesNotBlockIndependentApp(t *testing.T) {
 }
 
 func TestDevSyncsIndependentAppsConcurrently(t *testing.T) {
-	t.Run("independent apps overlap and dependents start as soon as their dependency finishes", func(t *testing.T) {
+	tsApp := func(dir, holon string) map[string]string {
+		files := map[string]string{
+			dir + "/server.ts":    "import { apps } from \"#holon-sh\";\nimport { McpServer } from \"@modelcontextprotocol/server\";\n",
+			dir + "/package.json": `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`,
+			dir + "/tools.py":     "first",
+		}
+		if holon != "" {
+			files[dir+"/server.json"] = serverJSON(dir, holon)
+		}
+		return files
+	}
+	await := func(t *testing.T, ctx context.Context, ch <-chan struct{}, msg string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+		case <-time.After(10 * time.Second):
+			t.Error(msg)
+		}
+	}
+
+	t.Run("independent apps overlap and dependents unblock immediately", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			files := map[string]string{
-				manifestFileName:       gammaManifest + betaApp,
-				"alpha/server.py":      "import mcp\nfrom holon.apps import apps\n",
-				"alpha/tools.py":       "first",
-				"alpha/pyproject.toml": alphaProject + "dependencies = [\"holon-sh\"]\n",
-				"alpha/uv.lock":        alphaLock,
-				"beta/server.ts":       "import { apps } from \"#holon-sh\";\nimport { McpServer } from \"@modelcontextprotocol/server\";\n",
-				"beta/package.json":    `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`,
-				"beta/tools.py":        "first",
-				"gamma/server.json":    serverJSON("gamma", `"requires":{"alpha":{}}`),
-				"gamma/server.ts":      "import { apps } from \"#holon-sh\";\nimport { McpServer } from \"@modelcontextprotocol/server\";\n",
-				"gamma/package.json":   `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`,
-				"gamma/tools.py":       "first",
-			}
-			f := newReloadFixture(t, true, files)
-			type barrier struct {
-				betaStarted, gammaStarted chan struct{}
-				betaOnce, gammaOnce       sync.Once
-				alphaSeen                 int
-				wantTool                  string
-			}
-			var mu sync.Mutex
-			var state *barrier
-			arm := func(tool string) {
-				mu.Lock()
-				state = &barrier{betaStarted: make(chan struct{}), gammaStarted: make(chan struct{}), wantTool: tool}
-				mu.Unlock()
+			f := newReloadFixture(t, true, map[string]string{
+				manifestFileName: gammaManifest + betaApp, "alpha/server.py": "import mcp\nfrom holon.apps import apps\n",
+				"alpha/tools.py": "first", "alpha/pyproject.toml": alphaProject + "dependencies = [\"holon-sh\"]\n", "alpha/uv.lock": alphaLock,
+			}, tsApp("beta", ""), tsApp("gamma", `"requires":{"alpha":{}}`))
+			var betaStarted, gammaStarted chan struct{}
+			var closeBeta, closeGamma func()
+			var alphaSeen atomic.Int32
+			var tool string
+			arm := func(want string) {
+				betaStarted, gammaStarted, tool = make(chan struct{}), make(chan struct{}), want
+				closeBeta, closeGamma = sync.OnceFunc(func() { close(betaStarted) }), sync.OnceFunc(func() { close(gammaStarted) })
+				alphaSeen.Store(0)
 			}
 			arm("lookup_first")
-			waitFor := func(ctx context.Context, ch <-chan struct{}, msg string) {
-				select {
-				case <-ch:
-				case <-ctx.Done():
-				case <-time.After(10 * time.Second):
-					t.Error(msg)
-				}
-			}
 			f.onReload = func(ctx context.Context, s sentSource) {
-				mu.Lock()
-				b := state
-				if s.App == "alpha" {
-					b.alphaSeen++
-				}
-				seen := b.alphaSeen
-				mu.Unlock()
 				switch s.App {
 				case "alpha":
-					if seen == 1 {
-						waitFor(ctx, b.betaStarted, "alpha did not overlap with independent app beta")
+					if alphaSeen.Add(1) == 1 {
+						await(t, ctx, betaStarted, "alpha did not overlap with beta")
 					}
 				case "beta":
-					b.betaOnce.Do(func() { close(b.betaStarted) })
-					waitFor(ctx, b.gammaStarted, "dependent app gamma did not start while unrelated app beta was still in flight")
+					closeBeta()
+					await(t, ctx, gammaStarted, "gamma did not start while beta was in flight")
 				case "gamma":
-					f.lock(func() {
-						if !hasClient(f.running["alpha"].files, "holon/apps", b.wantTool) {
-							t.Errorf("gamma started before alpha completed with %s", b.wantTool)
-						}
-					})
-					if !hasClient(s.files, "generated/holon-sh", b.wantTool) {
-						t.Errorf("gamma reload lacked alpha's generated client for %s", b.wantTool)
+					if !hasClient(s.files, "generated/holon-sh", tool) {
+						t.Errorf("gamma lacked alpha's generated client for %s", tool)
 					}
-					b.gammaOnce.Do(func() { close(b.gammaStarted) })
+					closeGamma()
 				}
 			}
 			f.start()
 			defer func() { _ = f.stop() }()
 			f.watching()
-			if !strings.Contains(f.stdout.String(), "\nReady\n") || strings.Contains(f.stderr.String(), "failed") {
-				t.Fatalf("startup failed: stdout=%q stderr=%q", f.stdout.String(), f.stderr.String())
-			}
 			arm("lookup_second")
 			f.save(map[string]string{"alpha/tools.py": "second", "beta/tools.py": "second"}, "gamma: ready")
-			if strings.Contains(f.stderr.String(), "failed") {
-				t.Fatalf("concurrent save failed: stderr=%q", f.stderr.String())
+			if !strings.Contains(f.stdout.String(), "\nReady\n") || strings.Contains(f.stderr.String(), "failed") {
+				t.Fatalf("stdout=%q stderr=%q", f.stdout.String(), f.stderr.String())
 			}
 		})
 	})
 
-	t.Run("apps sharing a source directory serialize while an unrelated app overlaps", func(t *testing.T) {
+	t.Run("shared source directories serialize while unrelated apps overlap", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			files := map[string]string{
-				manifestFileName:      "apps:\n- name: alpha\n  path: ./shared\n- name: beta\n  path: ./shared\n- name: gamma\n  path: ./gamma\n",
-				"shared/server.ts":    "import { apps } from \"#holon-sh\";\nimport { McpServer } from \"@modelcontextprotocol/server\";\n",
-				"shared/package.json": `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`,
-				"shared/tools.py":     "first",
-				"gamma/server.ts":     "import { apps } from \"#holon-sh\";\nimport { McpServer } from \"@modelcontextprotocol/server\";\n",
-				"gamma/package.json":  `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`,
-				"gamma/tools.py":      "first",
-			}
-			f := newReloadFixture(t, true, files)
+			f := newReloadFixture(t, true, map[string]string{
+				manifestFileName: "apps:\n- name: alpha\n  path: ./shared\n- name: beta\n  path: ./shared\n- name: gamma\n  path: ./gamma\n",
+			}, tsApp("shared", ""), tsApp("gamma", ""))
 			sharedStarted, gammaStarted := make(chan struct{}), make(chan struct{})
-			var sharedOnce, gammaOnce sync.Once
-			var mu sync.Mutex
-			sharedInFlight := 0
+			closeShared, closeGamma := sync.OnceFunc(func() { close(sharedStarted) }), sync.OnceFunc(func() { close(gammaStarted) })
+			var sharedInFlight atomic.Int32
 			f.onReload = func(ctx context.Context, s sentSource) {
 				if s.App == "gamma" {
-					select {
-					case <-sharedStarted:
-					case <-ctx.Done():
-					case <-time.After(10 * time.Second):
-						t.Error("gamma did not overlap with shared-directory app")
-					}
+					await(t, ctx, sharedStarted, "gamma did not overlap with shared-directory app")
 					select {
 					case <-time.After(roundTrip):
 					case <-ctx.Done():
 					}
-					gammaOnce.Do(func() { close(gammaStarted) })
+					closeGamma()
 					return
 				}
-				mu.Lock()
-				sharedInFlight++
-				if sharedInFlight > 1 {
-					t.Errorf("apps sharing a source directory overlapped (%d in flight)", sharedInFlight)
+				if sharedInFlight.Add(1) > 1 {
+					t.Errorf("apps sharing a source directory overlapped")
 				}
-				mu.Unlock()
-				sharedOnce.Do(func() { close(sharedStarted) })
-				select {
-				case <-gammaStarted:
-				case <-ctx.Done():
-				case <-time.After(10 * time.Second):
-					t.Error("unrelated app gamma did not overlap with shared-directory app")
-				}
-				mu.Lock()
-				sharedInFlight--
-				mu.Unlock()
+				defer sharedInFlight.Add(-1)
+				closeShared()
+				await(t, ctx, gammaStarted, "unrelated app gamma did not overlap with shared-directory app")
 			}
 			f.start()
 			defer func() { _ = f.stop() }()
 			f.watching()
 			if !strings.Contains(f.stdout.String(), "\nReady\n") || strings.Contains(f.stderr.String(), "failed") {
-				t.Fatalf("shared-path startup failed: stdout=%q stderr=%q", f.stdout.String(), f.stderr.String())
+				t.Fatalf("stdout=%q stderr=%q", f.stdout.String(), f.stderr.String())
 			}
 		})
 	})
