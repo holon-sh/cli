@@ -205,7 +205,7 @@ func accepts(t *testing.T, app string) {
 	}
 }
 
-func rejectsEachLine(t *testing.T, app, file, imports string, uses ...string) {
+func rejectsEachLine(t *testing.T, app, file, imports string, uses ...string) (output string) {
 	t.Helper()
 	put(t, app, file, imports+strings.Join(uses, "\n")+"\n")
 	output, err := check(t, app)
@@ -216,6 +216,16 @@ func rejectsEachLine(t *testing.T, app, file, imports string, uses ...string) {
 		line := strings.Count(imports, "\n") + 1 + i
 		if !regexp.MustCompile(fmt.Sprintf(`(?m)^%s[(:]%d[,:]`, regexp.QuoteMeta(file), line)).MatchString(output) {
 			t.Errorf("accepted %s\n%s", use, output)
+		}
+	}
+	return output
+}
+
+func says(t *testing.T, output string, messages ...string) {
+	t.Helper()
+	for _, message := range messages {
+		if !strings.Contains(output, message) {
+			t.Errorf("no error says %s\n%s", message, output)
 		}
 	}
 }
@@ -543,12 +553,17 @@ const { app, view } = await connect();
 if (!view) console.log((await (await app.export_orders.start({ store: "sf" })).result()).url);
 `)
 	accepts(t, app)
-	rejectsEachLine(t, app, "wrong.ts", "import { apps } from \"#holon-sh\";\n",
+	output := rejectsEachLine(t, app, "wrong.ts", "import { apps } from \"#holon-sh\";\n",
 		`apps.reports.export_orders.start({ shop: "sf" });`,
 		`apps.reports.pack.watch({ id: "1" });`, `apps.reports.export_orders.watch({ store: "sf" });`,
 		`(await apps.reports.export_orders.task("1").status()).value.url;`, `(await (await apps.reports.export_orders.start({ store: "sf" })).result()).total;`,
 		`apps.reports.orders.now({ store: "sf" });`, `apps.reports.order_placed.subscribe({ store: "sf" }, {});`,
 		`apps.shop.export_orders.start({ store: "sf" });`,
+		`apps.reports.export_order({ store: "sf" });`, `apps.shop.export_order;`,
+	)
+	says(t, output,
+		`Property 'export_order' does not exist on type 'AppClient<"reports">'. Did you mean 'export_orders'?`,
+		`Property 'export_order' does not exist on type 'OwnApp<"shop">'. Did you mean 'export_orders'?`,
 	)
 }
 
@@ -582,13 +597,21 @@ async def main() -> None:
     print(apps.reports.export_orders.prepare(store="sf"), apps.shop.export_orders.prepare(store="sf"))
 `)
 	accepts(t, app)
-	rejectsEachLine(t, app, "wrong.py", "from holon.apps import apps\nasync def wrong() -> None:\n",
+	output := rejectsEachLine(t, app, "wrong.py", "from holon.apps import apps\nasync def wrong() -> None:\n",
 		`    apps.reports.export_orders(store="sf")`, `    apps.reports.orders(store="sf")`,
 		`    await apps.reports.export_orders.start(shop="sf")`,
 		`    apps.reports.pack.watch(id="1")`, `    apps.reports.export_orders.watch(store="sf")`,
 		`    (await (await apps.reports.export_orders.start(store="sf")).result())["total"]`,
 		`    await apps.reports.orders.now(store="sf")`, `    apps.reports.order_placed.subscribe(store="sf")`,
 		`    await apps.shop.export_orders.start(store="sf")`,
+		`    await apps.reports.export_orders(store=1)`, `    await apps.reports.orders()`,
+	)
+	says(t, output,
+		`Argument "store" to "__call__" of "reports_export_orders" has incompatible type "int"; expected "str"`,
+		`Missing named argument "store" for "__call__" of "reports_orders"`,
+		`Unexpected keyword argument "shop" for "start" of "reports_export_orders"`,
+		`"reports_export_orders" has no attribute "watch"`, `"reports_pack" has no attribute "watch"`,
+		`"reports_orders" has no attribute "now"`, `"shop_export_orders" has no attribute "start"`,
 	)
 }
 

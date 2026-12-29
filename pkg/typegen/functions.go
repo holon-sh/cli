@@ -38,6 +38,7 @@ var (
 	pythonImports    = regexp.MustCompile(`(?m)^(?:import|from) `)
 	pythonUnpackType = regexp.MustCompile(`(?:_typing\.)?Unpack\[(\w+)\]`)
 	pythonDocstring  = regexp.MustCompile(`(?ms)^    """.*?"""$`)
+	pythonLine       = regexp.MustCompile(`(?m)^.`)
 )
 
 // pythonNames returns the method that flong wrote for each tool of a package. A tool whose name is taken has none.
@@ -159,10 +160,17 @@ func (s slotFiles) pythonClient(pkg, alias, className string, contract *Contract
 		stubOutputs, pyOutputs = map[string]string{}, map[string]string{}
 		valueAliases, attrs    []string
 		fromDot                []string
-		body                   strings.Builder
+		classes                strings.Builder
 		taken                  = map[string]bool{}
+		eventMethods           = map[string]string{}
 		emittedEvents          = map[string]pythonEvent{}
 	)
+	// A type checker names the class of a function in its errors, so each is named after its app and itself.
+	addFunction := func(name, methods string) {
+		class := pkg + "_" + name
+		fmt.Fprintf(&classes, "\n    class %s:\n%s", class, pythonLine.ReplaceAllString(methods, "    $0"))
+		attrs = append(attrs, fmt.Sprintf("    %s: _Fn.%s\n", name, class))
+	}
 	for _, sig := range toolSigs {
 		taken[sig.name] = true
 	}
@@ -200,7 +208,7 @@ func (s slotFiles) pythonClient(pkg, alias, className string, contract *Contract
 				p = pythonUnpackType.ReplaceAllString(p, "_typing.Unpack[_events.$1]")
 				params[i] = strings.ReplaceAll(p, "**arguments: object", "**arguments: _builtins.object")
 			}
-			fmt.Fprintf(&body, "\nclass _Event_%s:\n", sig.name)
+			var body strings.Builder
 			writePythonOverloads(&body, "async def now", "_builtins.str", params)
 			overloaded := len(params) > 1 || slices.Contains(variantHasSince, false)
 			subRet := "_Subscription[_events.Outputs." + sig.name + "]"
@@ -216,8 +224,9 @@ func (s slotFiles) pythonClient(pkg, alias, className string, contract *Contract
 					fmt.Fprintf(&body, "    def subscribe(self, /, *, since: _builtins.str, %s) -> %s: ...\n", p, subRet)
 				}
 			}
+			eventMethods[sig.name] = body.String()
 			if !taken[sig.name] {
-				attrs = append(attrs, fmt.Sprintf("    %s: _Event_%s\n", sig.name, sig.name))
+				addFunction(sig.name, eventMethods[sig.name])
 			}
 		}
 		if len(emittedEvents) == 0 {
@@ -243,29 +252,22 @@ func (s slotFiles) pythonClient(pkg, alias, className string, contract *Contract
 			stubOutputs[sig.name], pyOutputs[sig.name] = stubOut, out
 		}
 		holonImports["ToolCall as _ToolCall"] = true
-		if own {
-			fmt.Fprintf(&body, "\nclass _Own_%s:\n", sig.name)
-			writePythonOverloads(&body, "def prepare", "_ToolCall["+out+"]", sig.params)
-			attrs = append(attrs, fmt.Sprintf("    %s: _Own_%s\n", sig.name, sig.name))
-			continue
+		var body strings.Builder
+		if !own {
+			body.WriteString(eventMethods[sig.name])
+			writePythonOverloads(&body, "async def __call__", out, sig.params)
 		}
-		if _, alsoEvent := emittedEvents[sig.name]; alsoEvent {
-			fmt.Fprintf(&body, "\nclass _Fn_%s(_Event_%s):\n", sig.name, sig.name)
-		} else {
-			fmt.Fprintf(&body, "\nclass _Fn_%s:\n", sig.name)
-		}
-		writePythonOverloads(&body, "async def __call__", out, sig.params)
 		writePythonOverloads(&body, "def prepare", "_ToolCall["+out+"]", sig.params)
-		if tool.readOnly() {
+		if !own && tool.readOnly() {
 			holonImports["WatchStream as _WatchStream"] = true
 			writePythonOverloads(&body, "def watch", "_WatchStream["+out+"]", sig.params)
 		}
-		if contract.Tasks {
+		if !own && contract.Tasks {
 			holonImports["Task as _Task"] = true
 			writePythonOverloads(&body, "async def start", "_Task["+out+"]", sig.params)
 			fmt.Fprintf(&body, "    def task(self, id: _builtins.str, /) -> _Task[%s]: ...\n", out)
 		}
-		attrs = append(attrs, fmt.Sprintf("    %s: _Fn_%s\n", sig.name, sig.name))
+		addFunction(sig.name, body.String())
 	}
 
 	stubImports := []string{"import builtins as _builtins", "import typing as _typing"}
@@ -281,7 +283,9 @@ func (s slotFiles) pythonClient(pkg, alias, className string, contract *Contract
 	if len(valueAliases) > 0 {
 		outStub.WriteString("\n" + strings.Join(valueAliases, ""))
 	}
-	outStub.WriteString(body.String())
+	if classes.Len() > 0 {
+		outStub.WriteString("\nclass _Fn:" + classes.String())
+	}
 	fmt.Fprintf(&outStub, "\nclass %s:\n", className)
 	if !own {
 		outStub.WriteString("    def __init__(self, caller: Caller) -> None: ...\n")
