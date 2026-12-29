@@ -1,7 +1,6 @@
 package installation
 
 import (
-	"archive/tar"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -22,9 +21,6 @@ import (
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/fsnotify/fsnotify"
-	"github.com/klauspost/compress/zstd"
-	"github.com/moby/patternmatcher"
-	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
 	"github.com/holon-sh/cli/internal/manifest"
@@ -758,30 +754,16 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	if err != nil {
 		return false, err
 	}
-	root, err := os.MkdirTemp("", "holon-source-")
+	root := app.Path
+	staged, err := stageDevSource(ctx, app, prepared, own == d.contracts[app.Name].served)
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = os.RemoveAll(root) }()
-	fp, err := snapshotSource(app, root)
-	if err != nil {
+	defer staged.cleanup()
+	if err := checkStagedEntry(app, staged.fsys); err != nil {
 		return false, err
 	}
-	if prepared != nil {
-		if err := prepared.WriteClients(app.Name, root); err != nil {
-			return false, err
-		}
-		if own == d.contracts[app.Name].served {
-			if err := prepared.Write(io.Discard); err != nil {
-				return false, err
-			}
-		}
-		fp += fmt.Sprint(prepared.Metadata()[app.Name].Requires)
-	}
-	if err := checkSourceEntry(app, root); err != nil {
-		return false, err
-	}
-	steps, err := recipe.Read(os.DirFS(root), recipe.Development)
+	steps, err := recipe.Read(staged.fsys, recipe.Development)
 	if err != nil {
 		return false, fmt.Errorf("%s: %w", app.Name, err)
 	}
@@ -791,13 +773,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	if d.attached && reload.Page && len(steps.Serve) != 0 {
 		reload.Mount = browserURL("", app.resolved.App)
 	}
-	files, err := listSource(root)
-	if err != nil {
-		return false, err
-	}
-	if err := digestFiles(ctx, files); err != nil {
-		return false, err
-	}
+	fp, files := staged.fp, staged.files
 	last := d.sent[app.Name]
 	next := heldSource{page: reload.Page, mount: reload.Mount, started: last.started}
 	if next.files, next.pageFiles, err = digestSource(files, steps.Page); err != nil {
@@ -859,7 +835,7 @@ func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]s
 				reload.Source = base.Digest.String()
 				return nil
 			}
-			overlay, err := packOverlay(ctx, changes)
+			overlay, err := packOverlayLimit(ctx, changes, d.session.MaxReloadOverlay)
 			if err != nil {
 				return err
 			}
@@ -870,7 +846,7 @@ func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]s
 			}
 		}
 	}
-	overlay, err := packOverlay(ctx, files)
+	overlay, err := packOverlayLimit(ctx, files, d.session.MaxReloadOverlay)
 	if err != nil {
 		return err
 	}
@@ -879,9 +855,9 @@ func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]s
 		return err
 	}
 	reload.Source, reload.Base = overlay.Digest.String(), ""
-	base := baseOverlay{Descriptor: overlay.Descriptor, Files: map[string]string{}}
+	base := baseOverlay{Descriptor: overlay.Descriptor, Files: make(map[string]string, len(files))}
 	for name, file := range files {
-		base.Files[name] = fmt.Sprint(file.sourceEntry)
+		base.Files[name] = file.sourceEntry.key()
 	}
 	d.bases[app] = base
 	return nil
@@ -891,6 +867,10 @@ func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]s
 // repository.
 func (d *devLoop) push(ctx context.Context, app string, overlay packedOverlay, reload *runtimecontract.ReloadRequest) (err error) {
 	if overlay.Size <= d.session.MaxReloadOverlay {
+		if overlay.data != nil {
+			reload.Overlay = overlay.data
+			return nil
+		}
 		reload.Overlay, err = os.ReadFile(overlay.file)
 		return err
 	}
@@ -905,7 +885,7 @@ func (b baseOverlay) changes(files map[string]sourceFile) (map[string]sourceFile
 	changes := map[string]sourceFile{}
 	reserved := func(name string) bool { return strings.Contains("/"+name, "/"+runtimecontract.WhiteoutPrefix) }
 	for name, file := range files {
-		if fmt.Sprint(file.sourceEntry) == b.Files[name] {
+		if file.sourceEntry.key() == b.Files[name] {
 			continue
 		}
 		if reserved(name) {
@@ -925,162 +905,6 @@ func (b baseOverlay) changes(files map[string]sourceFile) (map[string]sourceFile
 		changes[dir+runtimecontract.WhiteoutPrefix+file] = sourceFile{}
 	}
 	return changes, true
-}
-
-// sourceEntry is what an overlay holds at a path: a directory, a link and where it points, or a file and its bytes' digest.
-type sourceEntry struct {
-	mode fs.FileMode
-	held string // empty for a file until digestFiles
-}
-
-// sourceFile is a file, link or directory of a source. The zero value stands for an empty file, as a whiteout is.
-type sourceFile struct {
-	sourceEntry
-	path string
-	info fs.FileInfo
-}
-
-// listSource returns what roots hold, where a path in several roots is the first one's. An overlay gives everyone the
-// permissions of a file's owner, but for writing.
-func listSource(roots ...string) (map[string]sourceFile, error) {
-	files := map[string]sourceFile{}
-	for _, root := range roots {
-		if err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			rel, _ := filepath.Rel(root, p)
-			if rel = filepath.ToSlash(rel); rel == "." || files[rel].info != nil {
-				return nil
-			}
-			info, err := d.Info()
-			if err != nil {
-				return err
-			}
-			owner := info.Mode().Perm() & 0o700
-			mode := info.Mode().Type() | owner | owner>>3&0o050 | owner>>6&0o005
-			file := sourceFile{sourceEntry{mode: mode}, p, info}
-			if mode.Type() == fs.ModeSymlink {
-				file.held, err = os.Readlink(p)
-			}
-			files[rel] = file
-			return err
-		}); err != nil {
-			return nil, err
-		}
-	}
-	return files, nil
-}
-
-func digestFiles(ctx context.Context, files map[string]sourceFile) error {
-	for name, file := range files {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if !file.mode.IsRegular() {
-			continue
-		}
-		f, err := os.Open(file.path)
-		if err != nil {
-			return err
-		}
-		sum, err := digest.SHA256.FromReader(f)
-		if err := errors.Join(err, f.Close()); err != nil {
-			return err
-		}
-		file.held = sum.String()
-		files[name] = file
-	}
-	return nil
-}
-
-// digestSource digests files split between what only the page is made from and the rest, leaving type-only files out of both.
-func digestSource(files map[string]sourceFile, page []string) (app, pageFiles string, err error) {
-	pageMatcher, pErr := patternmatcher.New(page)
-	typeMatcher, tErr := patternmatcher.New(typegen.TypeOnly)
-	if err = cmp.Or(pErr, tErr); err != nil {
-		return "", "", err
-	}
-	digests := map[bool]digest.Digester{false: digest.SHA256.Digester(), true: digest.SHA256.Digester()}
-	for _, name := range slices.Sorted(maps.Keys(files)) {
-		skip, sErr := typeMatcher.MatchesOrParentMatches(name)
-		inPage, mErr := pageMatcher.MatchesOrParentMatches(name)
-		if err = cmp.Or(sErr, mErr); err != nil {
-			return "", "", err
-		}
-		if !skip {
-			_, _ = fmt.Fprintf(digests[inPage].Hash(), "%q %v %q\n", name, files[name].mode, files[name].held)
-		}
-	}
-	return digests[false].Digest().String(), digests[true].Digest().String(), nil
-}
-
-func writeStableTar(ctx context.Context, w io.Writer, files map[string]sourceFile) error {
-	tw := tar.NewWriter(w)
-	for _, rel := range slices.Sorted(maps.Keys(files)) {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		e := files[rel]
-		if e.info == nil {
-			if err := tw.WriteHeader(&tar.Header{Name: rel, Typeflag: tar.TypeReg, ModTime: time.Unix(0, 0)}); err != nil {
-				return err
-			}
-			continue
-		}
-		hdr, err := tar.FileInfoHeader(e.info, e.held)
-		if err != nil {
-			return err
-		}
-		hdr.Name, hdr.Mode, hdr.ModTime = rel, int64(e.mode.Perm()), time.Unix(0, 0)
-		hdr.AccessTime, hdr.ChangeTime, hdr.Uid, hdr.Gid, hdr.Uname, hdr.Gname, hdr.PAXRecords = time.Time{}, time.Time{}, 0, 0, "", "", nil
-		if err := tw.WriteHeader(hdr); err != nil {
-			return err
-		}
-		if e.info.Mode().IsRegular() {
-			f, err := os.Open(e.path)
-			if err != nil {
-				return err
-			}
-			_, copyErr := io.Copy(tw, f)
-			if err := errors.Join(copyErr, f.Close()); err != nil {
-				return err
-			}
-		}
-	}
-	return tw.Close()
-}
-
-// packedOverlay is an overlay in a file of its own.
-type packedOverlay struct {
-	ocispec.Descriptor
-	file string
-}
-
-func (o packedOverlay) remove() { _ = os.Remove(o.file) }
-
-func packOverlay(ctx context.Context, files map[string]sourceFile) (overlay packedOverlay, err error) {
-	file, err := os.CreateTemp("", "holon-overlay-")
-	if err != nil {
-		return overlay, err
-	}
-	overlay.file = file.Name()
-	defer func() {
-		if err = errors.Join(err, file.Close()); err != nil {
-			overlay.remove()
-		}
-	}()
-	digester := digest.SHA256.Digester()
-	compressed, err := zstd.NewWriter(io.MultiWriter(file, digester.Hash()), zstd.WithEncoderConcurrency(1))
-	if err == nil {
-		err = errors.Join(writeStableTar(ctx, compressed, files), compressed.Close())
-	}
-	if err != nil {
-		return overlay, err
-	}
-	overlay.MediaType, overlay.Digest = runtimecontract.OverlayMediaType, digester.Digest()
-	overlay.Size, err = file.Seek(0, io.SeekCurrent)
-	return overlay, err
 }
 
 // postSource asks the app's pod to do what body says with an overlay in the app's repository.
