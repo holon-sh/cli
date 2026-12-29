@@ -860,6 +860,7 @@ func TestDevSavesCostLittle(t *testing.T) {
 			f.harness.control.onMatch(map[string]string{"app": "linear"}, func(w http.ResponseWriter, _ *http.Request) {
 				tool := "lookup_v2"
 				if linearReads.Add(1) == 1 {
+					time.Sleep(4 * roundTrip)
 					tool = "lookup_v1"
 				}
 				writeJSON(w, json.RawMessage(strings.ReplaceAll(servedContract, `"lookup"`, `"`+tool+`"`)))
