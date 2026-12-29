@@ -205,17 +205,17 @@ func newLogsCommand(config *commandConfig) *cobra.Command {
 	var follow bool
 	cmd := withScope(&cobra.Command{
 		Use: "logs [APP]", Short: "Show what apps write to stdout and stderr, and each MCP call", Args: cobra.MaximumNArgs(1),
-		Long:    "Show what an app, or every app, writes to stdout and stderr, with Holon's record of each MCP call. Without --env or --session, it reads the development session that runs the app.",
+		Long:    "Show what an app, or every app, writes to stdout and stderr, with Holon's record of each MCP call. " + singleDevelopmentSession,
 		Example: "  # The development session's logs\n  holon logs chat\n\n  # Production, from the last hour on, then as they arrive\n  holon logs chat --env prod --since 1h -f\n\n  # Every app in one development session\n  holon logs --session my-session",
 	}, func(cmd *cobra.Command, _ []string, scope configurationScope) error {
 		return withClient(cmd, config, func(manager *Client) error {
 			input := protocol.SessionLogsRequest{Session: string(scope), App: cmd.Flags().Arg(0), Since: since}
 			if scope == "" {
-				target, err := sessionApp(cmd.Context(), manager, "", input.App)
+				session, err := developmentSession(cmd.Context(), manager, input.App)
 				if err != nil {
 					return err
 				}
-				input.Session = target.session.Name
+				input.Session = session.Name
 			}
 			if follow {
 				return manager.StreamLogs(cmd.Context(), input, cmd.OutOrStdout())
@@ -509,7 +509,7 @@ func newMemoryCommand(config *commandConfig) *cobra.Command {
 		cmd.Long = cmd.Short + ". It applies to every development session, including ones that start later. " +
 			"Production takes its memory from the installation's Helm values."
 		return withEnvironment(cmd, func(cmd *cobra.Command, args []string, scope configurationScope) error {
-			app, memory := args[0], strings.Join(args[1:], "")
+			app, memory := args[0], cmd.Flags().Arg(1)
 			if !protocol.ValidAppName(app) {
 				return fmt.Errorf("invalid app name %q", app)
 			}
@@ -562,20 +562,19 @@ func newAccessCommand(config *commandConfig) *cobra.Command {
 		}
 		named := cmd.Flags().Changed("callers") || anyCaller
 		return updateAccess(cmd, config, scope, args[0], func(access *protocol.AppAccess, tool string) error {
-			replaced := rule
 			if tool == "" {
 				if !named {
-					replaced.Callers = access.Server.Callers
+					rule.Callers = access.Server.Callers
 				}
-				access.Server = &replaced
+				access.Server = &rule
 			} else {
 				if !named {
-					replaced.Callers = access.Tools[tool].Callers
+					rule.Callers = access.Tools[tool].Callers
 				}
 				if access.Tools == nil {
 					access.Tools = map[string]protocol.AccessRule{}
 				}
-				access.Tools[tool] = replaced
+				access.Tools[tool] = rule
 			}
 			return nil
 		})
@@ -586,6 +585,7 @@ func newAccessCommand(config *commandConfig) *cobra.Command {
 	return commandGroup("access", "Set the access rules of deployed apps", set,
 		withScope(&cobra.Command{
 			Use: "delete APP/TOOL", Short: "Delete a tool rule so the tool follows the server rule", Args: cobra.ExactArgs(1),
+			Long:    "Delete a tool rule so the tool follows the server rule. " + singleDevelopmentSession,
 			Example: scopedExample("Make a tool follow its app's rule again in its development session", "holon access delete chat/send_message"),
 		}, func(cmd *cobra.Command, args []string, scope configurationScope) error {
 			return updateAccess(cmd, config, scope, args[0], func(access *protocol.AppAccess, tool string) error {
@@ -697,10 +697,9 @@ func runRegistries(cmd *cobra.Command, config *commandConfig, name string, updat
 	return withSessionApp(cmd, config, protocol.ProductionName, name, func(manager *Client, target sessionTarget) error {
 		session := target.session
 		if update {
-			app := target.app
-			app.Registries = registries
+			target.app.Registries = registries
 			var err error
-			if session, err = target.replace(cmd.Context(), manager, []protocol.App{app}); err != nil {
+			if session, err = target.replace(cmd.Context(), manager, []protocol.App{target.app}); err != nil {
 				return err
 			}
 		}
@@ -740,31 +739,28 @@ func scopeSessions(ctx context.Context, manager *Client, scope configurationScop
 	return list.Items, err
 }
 
-func sessionApp(ctx context.Context, manager *Client, scope configurationScope, name string) (sessionTarget, error) {
-	sessions, err := scopeSessions(ctx, manager, scope)
+// developmentSession returns the one development session that runs app or, for an empty app, the only session.
+func developmentSession(ctx context.Context, manager *Client, app string) (sessionAnswer, error) {
+	sessions, err := scopeSessions(ctx, manager, "")
 	if err != nil {
-		return sessionTarget{}, err
+		return sessionAnswer{}, err
 	}
-	var match sessionTarget
+	var match sessionAnswer
 	var names []string
 	for _, s := range sessions {
-		if name == "" {
-			match, names = sessionTarget{session: s.SessionResponse}, append(names, s.Name)
-		} else if i := slices.IndexFunc(s.Apps, func(a protocol.App) bool { return a.Name == name && (scope != "" || !a.Inherited) }); i >= 0 {
-			match, names = sessionTarget{s.SessionResponse, s.Apps[i], s.Compute.lines(name)}, append(names, s.Name)
+		if app == "" || slices.ContainsFunc(s.Apps, func(a protocol.App) bool { return !a.Inherited && a.Name == app }) {
+			match, names = s, append(names, s.Name)
 		}
 	}
 	switch {
-	case len(names) == 0 && name == "":
-		return sessionTarget{}, errors.New("no development session is running; use --env prod for production")
-	case len(names) == 0 && scope == "":
-		return sessionTarget{}, fmt.Errorf("app %s is not in any development session; use --env prod for production", name)
-	case len(names) == 0:
-		return sessionTarget{}, fmt.Errorf("app %s is not in %s", name, scope.label())
+	case len(names) == 1:
+		return match, nil
 	case len(names) > 1:
-		return sessionTarget{}, fmt.Errorf("choose a development session with --session: %s", strings.Join(names, ", "))
+		return sessionAnswer{}, fmt.Errorf("choose a development session with --session: %s", strings.Join(names, ", "))
+	case app == "":
+		return sessionAnswer{}, errors.New("no development session is running; use --env prod for production")
 	}
-	return match, nil
+	return sessionAnswer{}, fmt.Errorf("app %s is not in any development session; use --env prod for production", app)
 }
 
 func withSessionApp(cmd *cobra.Command, config *commandConfig, scope configurationScope, name string, fn func(*Client, sessionTarget) error) error {
@@ -772,11 +768,21 @@ func withSessionApp(cmd *cobra.Command, config *commandConfig, scope configurati
 		return fmt.Errorf("invalid app name %q", name)
 	}
 	return withClient(cmd, config, func(manager *Client) error {
-		target, err := sessionApp(cmd.Context(), manager, scope, name)
+		var s sessionAnswer
+		var err error
+		if scope == "" {
+			s, err = developmentSession(cmd.Context(), manager, name)
+		} else {
+			s, err = manager.awaitSession(cmd.Context(), string(scope), "")
+		}
 		if err != nil {
 			return err
 		}
-		return fn(manager, target)
+		i := slices.IndexFunc(s.Apps, func(a protocol.App) bool { return a.Name == name })
+		if i < 0 {
+			return fmt.Errorf("app %s is not in %s", name, scope.label())
+		}
+		return fn(manager, sessionTarget{s.SessionResponse, s.Apps[i], s.Compute.lines(name)})
 	})
 }
 
