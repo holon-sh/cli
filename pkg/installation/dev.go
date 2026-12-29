@@ -200,10 +200,14 @@ func (w *devWatcher) run() {
 			if !ok {
 				return
 			}
-			if !event.Has(fsnotify.Write | fsnotify.Create | fsnotify.Remove | fsnotify.Rename) {
+			if !event.Has(fsnotify.Write | fsnotify.Create | fsnotify.Remove | fsnotify.Rename | fsnotify.Chmod) {
 				continue
 			}
 			p := canonicalFile(filepath.Clean(event.Name))
+			invalidateDigest(p)
+			if !event.Has(fsnotify.Write | fsnotify.Create | fsnotify.Remove | fsnotify.Rename) {
+				continue
+			}
 			if slices.ContainsFunc(editorPatterns, func(pat string) bool { m, _ := filepath.Match(pat, filepath.Base(p)); return m }) {
 				continue
 			}

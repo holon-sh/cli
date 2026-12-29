@@ -76,8 +76,15 @@ type fileStatKey struct {
 }
 
 type cachedDigest struct {
+	info   fs.FileInfo
 	stat   fileStatKey
 	digest string
+}
+
+func invalidateDigest(p string) {
+	sourceDigests.mu.Lock()
+	delete(sourceDigests.entries, p)
+	sourceDigests.mu.Unlock()
 }
 
 func statKey(info fs.FileInfo) fileStatKey {
@@ -110,6 +117,7 @@ type regularTarget struct {
 	entry     fs.DirEntry
 	info      fs.FileInfo
 	digest    string
+	cacheInfo fs.FileInfo
 	cacheStat fileStatKey
 	cacheable bool
 }
@@ -119,7 +127,7 @@ func hashFile(t *regularTarget, cutoff time.Time) error {
 	sourceDigests.mu.RLock()
 	cached, hit := sourceDigests.entries[t.path]
 	sourceDigests.mu.RUnlock()
-	if hit && cached.stat == key {
+	if hit && cached.stat == key && os.SameFile(cached.info, t.info) {
 		t.digest = cached.digest
 		return nil
 	}
@@ -139,8 +147,8 @@ func hashFile(t *regularTarget, cutoff time.Time) error {
 	if err := errors.Join(statErr, f.Close()); err != nil {
 		return err
 	}
-	if fKey := statKey(fi); fKey == key && !fi.ModTime().After(cutoff) {
-		t.cacheStat, t.cacheable = fKey, true
+	if fKey := statKey(fi); fKey == key && os.SameFile(fi, t.info) && !fi.ModTime().After(cutoff) {
+		t.cacheInfo, t.cacheStat, t.cacheable = fi, fKey, true
 	}
 	return nil
 }
@@ -180,7 +188,7 @@ func resolveRegulars(ctx context.Context, items []regularTarget) error {
 	}
 	for i := range items {
 		if items[i].cacheable {
-			sourceDigests.entries[items[i].path] = cachedDigest{stat: items[i].cacheStat, digest: items[i].digest}
+			sourceDigests.entries[items[i].path] = cachedDigest{info: items[i].cacheInfo, stat: items[i].cacheStat, digest: items[i].digest}
 		}
 	}
 	sourceDigests.mu.Unlock()

@@ -88,7 +88,18 @@ func TestDevReloadOverlayContracts(t *testing.T) {
 		mutate  func()
 		want    string
 		wantMod int64
-	}{{func() { writeInPlace("bbbbb") }, "bbbbb", 0}, {func() { overlayNow = origNow; writeInPlace("ccccc") }, "ccccc", 0}, {func() { ok(t, os.Chmod(filepath.Join(dir, "run.sh"), 0o755)) }, "ccccc", 0o755}} {
+	}{
+		{func() { writeInPlace("bbbbb") }, "bbbbb", 0},
+		{func() {
+			orig := must(os.Stat(filepath.Join(dir, "tools.py")))(t)
+			rep := filepath.Join(t.TempDir(), "rep.py")
+			ok(t, os.WriteFile(rep, []byte("ddddd"), 0o644))
+			ok(t, os.Chtimes(rep, orig.ModTime(), orig.ModTime()))
+			ok(t, os.Rename(rep, filepath.Join(dir, "tools.py")))
+		}, "ddddd", 0},
+		{func() { overlayNow = origNow; writeInPlace("ccccc") }, "ccccc", 0},
+		{func() { ok(t, os.Chmod(filepath.Join(dir, "run.sh"), 0o755)) }, "ccccc", 0o755},
+	} {
 		before := len(*reloads)
 		step.mutate()
 		if restarted, err := loop.reloadApp(t.Context(), app, nil); err != nil || !restarted || len(*reloads) != before+1 {
