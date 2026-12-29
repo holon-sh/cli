@@ -64,10 +64,11 @@ type devWatcher struct {
 	discoverErr string
 	changes     chan devChange
 	output      *progressOutput
+	digests     *digestCache
 	done        chan struct{}
 }
 
-func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), output *progressOutput) (_ *devWatcher, err error) {
+func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), output *progressOutput, digests *digestCache) (_ *devWatcher, err error) {
 	watcher, err := watch()
 	if err != nil {
 		return nil, fmt.Errorf("watch build contexts: %w", err)
@@ -96,7 +97,7 @@ func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), out
 	}
 	w := &devWatcher{
 		watcher: watcher, metadata: metadata, contexts: map[string]string{}, discovered: manifest.discovered,
-		changes: make(chan devChange), output: output, done: make(chan struct{}),
+		changes: make(chan devChange), output: output, digests: digests, done: make(chan struct{}),
 	}
 	if manifest.discovers {
 		w.discoverDir = manifest.baseDir
@@ -204,7 +205,7 @@ func (w *devWatcher) run() {
 				continue
 			}
 			p := canonicalFile(filepath.Clean(event.Name))
-			invalidateDigest(p)
+			w.digests.delete(p)
 			if !event.Has(fsnotify.Write | fsnotify.Create | fsnotify.Remove | fsnotify.Rename) {
 				continue
 			}
@@ -272,6 +273,7 @@ type devLoop struct {
 	dirty, failed      map[string]bool
 	contracts          map[string]heldContract
 	unlock             func()
+	digests            *digestCache
 }
 
 type heldContract struct {
@@ -309,7 +311,7 @@ func (d *devLoop) markBuilding(apps []protocol.App) {
 }
 
 func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
-	watcher, err := newDevWatcher(d.manifest, d.watch, d.output)
+	watcher, err := newDevWatcher(d.manifest, d.watch, d.output, d.digests)
 	if err != nil {
 		return err
 	}
@@ -375,7 +377,7 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 		case change := <-changes:
 			stopRead()
 			if d.rebuild(ctx, change) {
-				next, err := newDevWatcher(d.manifest, d.watch, d.output)
+				next, err := newDevWatcher(d.manifest, d.watch, d.output, d.digests)
 				if err != nil {
 					return err
 				}
@@ -759,12 +761,12 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 		return false, err
 	}
 	root := app.Path
-	staged, err := stageDevSource(ctx, app, prepared, own == d.contracts[app.Name].served)
+	staged, err := stageDevSource(ctx, app, prepared, own == d.contracts[app.Name].served, d.digests)
 	if err != nil {
 		return false, err
 	}
 	defer staged.cleanup()
-	if err := checkStagedEntry(app, staged.fsys); err != nil {
+	if err := checkSourceEntry(app, staged.fsys); err != nil {
 		return false, err
 	}
 	steps, err := recipe.Read(staged.fsys, recipe.Development)

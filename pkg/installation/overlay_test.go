@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/opencontainers/go-digest"
+
 	"github.com/holon-sh/cli/internal/manifest"
 	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/protocol"
@@ -39,12 +41,13 @@ func newDirectDevLoop(dir string, onSource http.HandlerFunc) (*devLoop, manifest
 		buildOptions: buildOptions{manager: &Client{baseURL: testOrigin, httpClient: rt(mux), info: protocol.Info{ImageRepositoryPrefix: testRegistry + "/holon/upload"}}, host: protocol.DevHost, HTTPClient: rt(reg), output: output},
 		session:      protocol.SessionResponse{Name: "test-session", Apps: []protocol.App{{Name: "alpha", Source: true}}, MaxReloadOverlay: 45 << 10},
 		attached:     true, bases: map[string]baseOverlay{}, sent: map[string]heldSource{}, dirty: map[string]bool{}, failed: map[string]bool{}, contracts: map[string]heldContract{},
+		digests: newDigestCache(),
 	}
 	return loop, manifestApp{App: manifest.App{Name: "alpha", Path: dir}, resolved: resolvedApp{App: protocol.App{Name: "alpha", Source: true}}}, reg
 }
 
 func TestDevReloadOverlayContracts(t *testing.T) {
-	record := func(t *testing.T, dir string) (*devLoop, manifestApp, *[]sentSource) {
+	record := func(t *testing.T, dir string) (*devLoop, manifestApp, *[]sentSource, *imageRegistry) {
 		var reloads []sentSource
 		var reg *imageRegistry
 		loop, app, r := newDirectDevLoop(dir, func(w http.ResponseWriter, r *http.Request) {
@@ -66,38 +69,54 @@ func TestDevReloadOverlayContracts(t *testing.T) {
 			writeJSON(w, protocol.ReloadAppResult{})
 		})
 		reg = r
-		return loop, app, &reloads
+		return loop, app, &reloads, reg
 	}
 
 	dir, outside := must(filepath.EvalSymlinks(t.TempDir()))(t), filepath.Join(t.TempDir(), "secret")
 	ok(t, os.WriteFile(outside, []byte("x"), 0o644))
-	testfiles.Write(t, dir, map[string]string{"server.py": "import mcp\n", "pyproject.toml": alphaProject, "uv.lock": alphaLock, "tools.py": "aaaaa", "run.sh": "x"})
-	origNow := overlayNow
-	overlayNow = func() time.Time { return time.Now().Add(time.Minute) }
-	t.Cleanup(func() { overlayNow = origNow })
-	loop, app, reloads := record(t, dir)
+	initial := map[string]string{"server.py": "import mcp\n", "pyproject.toml": alphaProject, "uv.lock": alphaLock, "tools.py": "aaaaa", "run.sh": "x"}
+	testfiles.Write(t, dir, initial)
+	past := time.Now().Add(-time.Minute)
+	for rel := range initial {
+		ok(t, os.Chtimes(filepath.Join(dir, rel), past, past))
+	}
+	loop, app, reloads, reg1 := record(t, dir)
 	if restarted, err := loop.reloadApp(t.Context(), app, nil); err != nil || !restarted {
 		t.Fatalf("initial reloadApp = (%t, %v)", restarted, err)
 	}
+	loop2, app2, reloads2, reg2 := record(t, dir)
+	if restarted, err := loop2.reloadApp(t.Context(), app2, nil); err != nil || !restarted {
+		t.Fatalf("second reloadApp = (%t, %v)", restarted, err)
+	}
+	if s1, s2 := (*reloads)[0].Source, (*reloads2)[0].Source; s1 != s2 || !bytes.Equal(reg1.blob(t, "alpha", s1), reg2.blob(t, "alpha", s2)) {
+		t.Fatalf("nondeterministic overlay: %s != %s", s1, s2)
+	}
+
 	writeInPlace := func(s string) {
 		f := must(os.OpenFile(filepath.Join(dir, "tools.py"), os.O_WRONLY|os.O_TRUNC, 0))(t)
 		_, err := io.WriteString(f, s)
 		ok(t, errors.Join(err, f.Close()))
 	}
+	var freshMtime time.Time
 	for _, step := range []struct {
 		mutate  func()
 		want    string
 		wantMod int64
 	}{
-		{func() { writeInPlace("bbbbb") }, "bbbbb", 0},
 		{func() {
-			orig := must(os.Stat(filepath.Join(dir, "tools.py")))(t)
 			rep := filepath.Join(t.TempDir(), "rep.py")
 			ok(t, os.WriteFile(rep, []byte("ddddd"), 0o644))
-			ok(t, os.Chtimes(rep, orig.ModTime(), orig.ModTime()))
+			ok(t, os.Chtimes(rep, past, past))
 			ok(t, os.Rename(rep, filepath.Join(dir, "tools.py")))
 		}, "ddddd", 0},
-		{func() { overlayNow = origNow; writeInPlace("ccccc") }, "ccccc", 0},
+		{func() {
+			writeInPlace("bbbbb")
+			freshMtime = must(os.Stat(filepath.Join(dir, "tools.py")))(t).ModTime()
+		}, "bbbbb", 0},
+		{func() {
+			writeInPlace("ccccc")
+			ok(t, os.Chtimes(filepath.Join(dir, "tools.py"), freshMtime, freshMtime))
+		}, "ccccc", 0},
 		{func() { ok(t, os.Chmod(filepath.Join(dir, "run.sh"), 0o755)) }, "ccccc", 0o755},
 	} {
 		before := len(*reloads)
@@ -119,6 +138,7 @@ func TestDevReloadOverlayContracts(t *testing.T) {
 		wantFiles     []string
 	}{
 		{"dockerignore negation", "", map[string]string{".dockerignore": "*\n!server.py\n!pyproject.toml\n!uv.lock\n!a/b/c.py\n", "server.py": "import mcp\n", "pyproject.toml": alphaProject, "uv.lock": alphaLock, "a/skip.py": "x", "a/b/c.py": "y"}, nil, []string{"a", "a/b", "a/b/c.py", "pyproject.toml", "server.py", "uv.lock"}},
+		{"symlink into skipped checkout", "open package.json: file does not exist", map[string]string{"server.js": "export const mcp = 1\n", "frontend/.git/HEAD": "ref: refs/heads/main\n", "frontend/package.json": `{"private":true,"scripts":{"start":"node index.js"}}`, "pyproject.toml": alphaProject, "uv.lock": alphaLock}, func(d string) { ok(t, os.Symlink("frontend/package.json", filepath.Join(d, "package.json"))) }, nil},
 		{"duplicate entry via linked src dir", "found server.py and src/server.py", map[string]string{"server.py": "import mcp\n", "backend/server.py": "import mcp\n", "pyproject.toml": alphaProject, "uv.lock": alphaLock}, func(d string) { ok(t, os.Symlink("backend", filepath.Join(d, "src"))) }, nil},
 		{"escaping symlink", "escapes application", basePy, func(d string) { ok(t, os.Symlink(outside, filepath.Join(d, "bad"))) }, nil},
 		{"excluded symlink target", "targets an excluded file", map[string]string{"server.py": "import mcp\n", "pyproject.toml": alphaProject, "uv.lock": alphaLock, ".gitignore": "ign\n", "ign": "x"}, func(d string) { ok(t, os.Symlink("ign", filepath.Join(d, "bad"))) }, nil},
@@ -130,7 +150,7 @@ func TestDevReloadOverlayContracts(t *testing.T) {
 			if tc.setup != nil {
 				tc.setup(d)
 			}
-			l, a, rs := record(t, d)
+			l, a, rs, _ := record(t, d)
 			if _, err := l.reloadApp(t.Context(), a, nil); tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("err = %v, want %q", err, tc.wantErr)
@@ -142,17 +162,13 @@ func TestDevReloadOverlayContracts(t *testing.T) {
 	}
 
 	files := must(listSource(dir))(t)
-	ok(t, digestFiles(t.Context(), files))
-	o1, o2 := must(packOverlay(t.Context(), files))(t), must(packOverlay(t.Context(), files))(t)
-	defer o1.remove()
-	defer o2.remove()
-	if o1.Digest != o2.Digest || !bytes.Equal(must(os.ReadFile(o1.file))(t), must(os.ReadFile(o2.file))(t)) {
-		t.Fatalf("nondeterministic packOverlay: %s != %s", o1.Digest, o2.Digest)
-	}
+	f := files["tools.py"]
+	f.held = digest.FromString("ccccc").String()
+	files["tools.py"] = f
 	writeInPlace("zzzzz")
-	if ov, err := packOverlay(t.Context(), files); err == nil {
+	if ov, err := packOverlay(t.Context(), files); !errors.Is(err, errSourceChanged) {
 		ov.remove()
-		t.Fatal("packOverlay accepted mutated file")
+		t.Fatalf("packOverlay err = %v, want %v", err, errSourceChanged)
 	}
 }
 
@@ -168,16 +184,18 @@ func BenchmarkDevReload(b *testing.B) {
 			if r, err := filepath.EvalSymlinks(dir); err == nil {
 				dir = r
 			}
-			for rel, content := range map[string]string{"server.py": "import mcp\n", "pyproject.toml": alphaProject, "uv.lock": alphaLock, ".gitignore": "node_modules/\n.venv/\n", "package.json": `{"private":true,"scripts":{"build":"vite build"}}`, "ui/index.html": "<html>hello</html>"} {
-				if err := errors.Join(os.MkdirAll(filepath.Join(dir, filepath.Dir(rel)), 0o755), os.WriteFile(filepath.Join(dir, rel), []byte(content), 0o644)); err != nil {
+			past := time.Now().Add(-time.Minute)
+			write := func(rel string, data []byte) {
+				p := filepath.Join(dir, rel)
+				if err := errors.Join(os.MkdirAll(filepath.Dir(p), 0o755), os.WriteFile(p, data, 0o644), os.Chtimes(p, past, past)); err != nil {
 					b.Fatal(err)
 				}
 			}
+			for rel, content := range map[string]string{"server.py": "import mcp\n", "pyproject.toml": alphaProject, "uv.lock": alphaLock, ".gitignore": "node_modules/\n.venv/\n", "package.json": `{"private":true,"scripts":{"build":"vite build"}}`, "ui/index.html": "<html>hello</html>"} {
+				write(rel, []byte(content))
+			}
 			for i := range nFiles {
-				p := filepath.Join(dir, fmt.Sprintf("src/pkg%02d/mod_%04d.py", i%20, i))
-				if err := errors.Join(os.MkdirAll(filepath.Dir(p), 0o755), os.WriteFile(p, fmt.Appendf(nil, "# file %d\n%s", i, body), 0o644)); err != nil {
-					b.Fatal(err)
-				}
+				write(fmt.Sprintf("src/pkg%02d/mod_%04d.py", i%20, i), fmt.Appendf(nil, "# file %d\n%s", i, body))
 			}
 			return dir
 		}
@@ -186,9 +204,6 @@ func BenchmarkDevReload(b *testing.B) {
 			b.ReportAllocs()
 			for b.ResetTimer(); b.Loop(); {
 				b.StopTimer()
-				sourceDigests.mu.Lock()
-				clear(sourceDigests.entries)
-				sourceDigests.mu.Unlock()
 				loop, app, _ := newDirectDevLoop(dir, discard)
 				b.StartTimer()
 				if _, err := loop.reloadApp(context.Background(), app, nil); err != nil {
@@ -198,7 +213,6 @@ func BenchmarkDevReload(b *testing.B) {
 		})
 		b.Run(fmt.Sprintf("files=%d/warm_delta", nFiles), func(b *testing.B) {
 			dir := populate()
-			time.Sleep(2100 * time.Millisecond)
 			loop, app, _ := newDirectDevLoop(dir, discard)
 			if _, err := loop.reloadApp(context.Background(), app, nil); err != nil {
 				b.Fatal(err)

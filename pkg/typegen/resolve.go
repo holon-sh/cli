@@ -1253,7 +1253,7 @@ func prepareSource(p Path, snapshot bool) (*preparedSource, error) {
 		err = s.extract(p.Served)
 	}
 	if err == nil && snapshot {
-		_, err = SnapshotSource(origin, origin, "")
+		_, err = ValidateSource(origin, origin)
 	}
 	return s, err
 }

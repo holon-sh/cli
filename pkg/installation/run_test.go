@@ -38,10 +38,31 @@ func TestRunPreparationFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name, command, pkg, prefix, edit, failure, want string
 		files                                           map[string]string
+		setup                                           func(*testing.T, string)
 		contractRan, checkRan                           *runtimecontract.Ran
 		session                                         bool
 	}{
 		{name: "start script", command: "dev", pkg: `{"private":true,"main":"index.js"}`},
+		{name: "ignored entry", command: "dev", files: map[string]string{".gitignore": "server.js\n"}, want: "ship it as an image"},
+		{name: "invalid hook", command: "dev", files: map[string]string{".dockerignore": "hooks\n!hooks/bad.sh\n", "hooks/bad.sh": "#!/bin/sh\n"}, want: "unsupported hook file"},
+		{name: "unreadable source", command: "dev", setup: func(t *testing.T, root string) {
+			if os.Geteuid() == 0 {
+				t.Skip("root ignores read permissions")
+			}
+			asset := filepath.Join(root, "asset.bin")
+			ok(t, os.WriteFile(asset, []byte("secret"), 0o600))
+			ok(t, os.Chmod(asset, 0))
+			t.Cleanup(func() { _ = os.Chmod(asset, 0o600) })
+		}},
+		{name: "symlinked package", command: "dev", want: "ship it as an image", setup: func(t *testing.T, root string) {
+			ok(t, os.Remove(filepath.Join(root, "package.json")))
+			testfiles.Write(t, root, map[string]string{"config.json": `{"private":true,"main":"index.js"}`})
+			target := "config.json"
+			if _, err := os.Stat(filepath.Join(root, "CONFIG.json")); err == nil {
+				target = "CONFIG.json"
+			}
+			ok(t, os.Symlink(target, filepath.Join(root, "package.json")))
+		}},
 		{name: "registry off", command: "deploy", prefix: "registry.example/apps"},
 		{name: "unsupported recipe", command: "deploy", files: map[string]string{"bun.lock": ""}},
 		{name: "contract diagnostic", command: "deploy", session: true, contractRan: &runtimecontract.Ran{ExitCode: 2, Stderr: "server.js: the server raised ValueError\n"}, want: "server.js: the server raised ValueError"},
@@ -56,6 +77,9 @@ func TestRunPreparationFailures(t *testing.T) {
 				root := t.TempDir()
 				testfiles.Write(t, root, map[string]string{"package.json": cmp.Or(tc.pkg, sourcePackage), "server.js": `export const mcp = 1`})
 				testfiles.Write(t, root, tc.files)
+				if tc.setup != nil {
+					tc.setup(t, root)
+				}
 				h := newRunHarness(t)
 				builds := serveBuilds(t, h)
 				builds.failure, builds.contractRan, builds.checkRan = tc.failure, tc.contractRan, tc.checkRan
@@ -858,6 +882,39 @@ var app = holon.NewApp(holon.AppConfig{PageDir: "dist"})
 		}
 		if !hasClient(build.files, "generated/holon-ui", "lookup") {
 			t.Error("the page build lacks its typed client")
+		}
+	})
+}
+
+func TestDevPreflight(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root := t.TempDir()
+		testfiles.Write(t, root, map[string]string{"package.json": sourcePackage, "server.js": "export const mcp = 1"})
+		h := newRunHarness(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var created atomic.Int32
+		h.control.on(func(w http.ResponseWriter, _ *http.Request) {
+			created.Add(1)
+			cancel()
+			writeJSON(w, protocol.SessionResponse{Name: "s-1", UID: "uid-1", Revision: "1"})
+		}, protocol.ToolCreateSession)
+		h.start(t)
+		notADir := filepath.Join(t.TempDir(), "not-a-dir")
+		ok(t, os.WriteFile(notADir, nil, 0o600))
+		t.Setenv("TMPDIR", notADir)
+		if err := executeCommand(ctx, []string{"dev", "alpha=" + root}, nil, nil, h.run); err == nil || created.Load() != 0 {
+			t.Fatalf("unusable TMPDIR: err=%v created=%d", err, created.Load())
+		}
+		t.Setenv("TMPDIR", t.TempDir())
+		ok(t, os.Remove(filepath.Join(root, "package.json")))
+		testfiles.Write(t, root, map[string]string{
+			"frontend/.git/HEAD":    "ref: refs/heads/main\n",
+			"frontend/package.json": `{"private":true,"scripts":{"start":"node index.js"}}`,
+		})
+		ok(t, os.Symlink("frontend/package.json", filepath.Join(root, "package.json")))
+		if err := executeCommand(ctx, []string{"dev", "alpha=" + root}, nil, nil, h.run); created.Load() != 1 {
+			t.Fatalf("symlink into skipped checkout: err=%v created=%d", err, created.Load())
 		}
 	})
 }

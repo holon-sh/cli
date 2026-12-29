@@ -144,6 +144,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 		buildOptions: options, originFlag: config.Auth.Origin, apps: config.apps, watch: config.watch, manifest: resolved, started: time.Now(),
 		session: session, attached: devOpts.ttl == nil, bases: bases, sent: map[string]heldSource{},
 		dirty: map[string]bool{}, failed: map[string]bool{}, contracts: map[string]heldContract{},
+		digests: newDigestCache(),
 	}
 	if dev.unlock, err = lockSources(resolved); err != nil {
 		return err

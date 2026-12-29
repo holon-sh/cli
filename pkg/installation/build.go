@@ -436,19 +436,6 @@ type sourceBuild struct {
 	root, fingerprint string
 }
 
-func snapshotApp(app manifestApp, snapDir string) (root, fp string, err error) {
-	if clientutil.PathInside(snapDir, app.Path) {
-		return "", "", fmt.Errorf("%s: build metadata must be outside application source", app.Name)
-	}
-	root = filepath.Join(snapDir, "sources", app.Name)
-	if fp, err = snapshotSource(app, root); err == nil {
-		if _, err = hookartifact.Discover(os.DirFS(root)); err == nil {
-			err = checkSourceEntry(app, root)
-		}
-	}
-	return root, fp, err
-}
-
 func lockSources(manifest manifestSpec) (func(), error) {
 	var consumers []typegen.Consumer
 	for _, app := range manifest.Apps {
@@ -496,7 +483,9 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 			if _, err := pathAppConsumer(*app); err != nil {
 				return protocol.AppsRequest{}, err
 			}
-			if _, _, err := snapshotApp(*app, parent); err != nil {
+			if err := checkSource(*app, parent, func() (fs.FS, error) {
+				return typegen.ValidateSource(app.Name, app.Path)
+			}); err != nil {
 				return protocol.AppsRequest{}, err
 			}
 		}
@@ -565,8 +554,13 @@ func prepareContracts(ctx context.Context, apps []manifestApp, deployed []protoc
 		if options.manager.info.ImageRepositoryPrefix != "" {
 			return nil, fmt.Errorf("%s: holon deploy builds source apps in the installation's registry, which this installation turns off; ship it as an image: app", app.Name)
 		}
-		root, fp, err := snapshotApp(*app, bs.snapDir)
-		if err != nil {
+		root := filepath.Join(bs.snapDir, "sources", app.Name)
+		var fp string
+		if err := checkSource(*app, bs.snapDir, func() (fs.FS, error) {
+			var err error
+			fp, err = typegen.SnapshotSource(app.Name, app.Path, root)
+			return os.DirFS(root), err
+		}); err != nil {
 			return nil, err
 		}
 		bs.sources[app.Name] = &sourceBuild{app: app, root: root, fingerprint: fp}
@@ -1034,25 +1028,49 @@ func imageExpectations(ctx context.Context, image string, binding bool, options 
 	return pinned, expects, nil
 }
 
-func snapshotSource(app manifestApp, destination string) (string, error) {
+func checkSourceContext(app manifestApp, snapDir string) error {
+	if snapDir != "" && clientutil.PathInside(snapDir, app.Path) {
+		return fmt.Errorf("%s: build metadata must be outside application source", app.Name)
+	}
 	dir, err := clientConfigDir("")
 	if err != nil {
-		return "", err
+		return err
 	}
 	if clientutil.PathInside(filepath.Join(dir, "tls"), app.Path) {
-		return "", fmt.Errorf("build context for %s must not contain Holon's certificate authority directory", app.Name)
+		return fmt.Errorf("build context for %s must not contain Holon's certificate authority directory", app.Name)
+	}
+	return nil
+}
+
+func snapshotSource(app manifestApp, destination string) (string, error) {
+	if err := checkSourceContext(app, ""); err != nil {
+		return "", err
 	}
 	return typegen.SnapshotSource(app.Name, app.Path, destination)
 }
 
-func checkSourceEntry(app manifestApp, root string) error {
-	entry, err := typegen.SourceEntry(root)
+func checkSource(app manifestApp, snapDir string, open func() (fs.FS, error)) error {
+	if err := checkSourceContext(app, snapDir); err != nil {
+		return err
+	}
+	fsys, err := open()
+	if err == nil {
+		_, err = hookartifact.Discover(fsys)
+	}
+	if err == nil {
+		err = checkSourceEntry(app, fsys)
+	}
+	return err
+}
+
+func checkSourceEntry(app manifestApp, fsys fs.FS) error {
+	entry, err := typegen.SourceEntryFS(fsys)
 	if err != nil {
 		return err
 	}
 	refused := entry == "" || app.resolved.stdio
 	if ext := filepath.Ext(entry); !refused && (ext == ".ts" || ext == ".js") {
-		pkg, err := typegen.ReadPackageJSON(root)
+		pkg, err := typegen.ReadPackageJSONFS(fsys)
 		if err != nil {
 			return err
 		}
