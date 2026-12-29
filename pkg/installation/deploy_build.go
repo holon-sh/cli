@@ -142,14 +142,17 @@ func deploySources(ctx context.Context, apps []manifestApp, projectApps []string
 	for name, doc := range docs {
 		published[name] = doc.Metadata
 	}
-	return errors.Join(checkExpectations(apps, published), checkDependents(ctx, apps, projectApps, dependents, docs, upload.buildOptions))
+	if err := checkExpectations(apps, published); err != nil {
+		return err
+	}
+	return checkDependents(ctx, apps, projectApps, dependents, published, upload.buildOptions)
 }
 
-func checkDependents(ctx context.Context, apps []manifestApp, projectApps []string, dependents map[string][]string, docs map[string]*typegen.Document, options buildOptions) error {
+func checkDependents(ctx context.Context, apps []manifestApp, projectApps []string, dependents map[string][]string, published map[string]*typegen.Metadata, options buildOptions) error {
 	var unread, broken []error
 	for _, app := range apps {
-		deps, next := dependents[app.Name], docs[app.Name]
-		if len(deps) == 0 || next == nil || next.Schema == nil {
+		deps, next := dependents[app.Name], published[app.Name]
+		if len(deps) == 0 || next == nil {
 			continue
 		}
 		current, err := options.manager.appDocument(ctx, protocol.ProductionName, app.Name)
@@ -157,7 +160,7 @@ func checkDependents(ctx context.Context, apps []manifestApp, projectApps []stri
 			unread = append(unread, fmt.Errorf("%s: %w", app.Name, err))
 			continue
 		}
-		changes := typegen.BreakingChanges(current.Metadata, next.Metadata)
+		changes := typegen.BreakingChanges(current.Metadata, next)
 		if len(changes) == 0 {
 			continue
 		}
@@ -182,13 +185,22 @@ func checkDependents(ctx context.Context, apps []manifestApp, projectApps []stri
 		}
 		if len(local) > 0 {
 			broken = append(broken, fmt.Errorf("%s%s; deploy them together by passing %s to holon deploy",
-				msg, strings.Join(local, ", "), strings.Join(append([]string{cmp.Or(app.arg, app.Name)}, local...), " ")))
+				msg, strings.Join(local, ", "), strings.Join(append([]string{shellArg(cmp.Or(app.arg, app.Name))}, local...), " ")))
 		}
 	}
 	if err := errors.Join(unread...); err != nil {
 		options.output.problem("MCP contracts", err)
 	}
 	return errors.Join(broken...)
+}
+
+func shellArg(s string) string {
+	if s != "" && !strings.ContainsFunc(s, func(r rune) bool {
+		return !strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_@%+=:,./-", r)
+	}) {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, docs map[string]*typegen.Document, mu *sync.Mutex) error {

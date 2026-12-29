@@ -393,42 +393,53 @@ func schemaChanged(before, after json.RawMessage, breakingOnly, output bool) boo
 }
 
 func subsumes(sub, sup any, output bool) bool {
-	if reflect.DeepEqual(sub, sup) || sub == false || sup == true {
+	if sub == false || sup == true {
 		return true
 	}
 	subMap, ok1 := sub.(map[string]any)
 	supMap, ok2 := sup.(map[string]any)
-	if !ok1 || !ok2 || subMap["patternProperties"] != nil ||
-		!reflect.DeepEqual(stripObjectKeywords(subMap), stripObjectKeywords(supMap)) {
+	if !ok1 || !ok2 {
+		return reflect.DeepEqual(sub, sup)
+	}
+	if !reflect.DeepEqual(stripObjectKeywords(subMap), stripObjectKeywords(supMap)) {
 		return false
 	}
 	subReq, _ := subMap["required"].([]any)
 	if supReq, _ := supMap["required"].([]any); slices.ContainsFunc(supReq, func(r any) bool { return !slices.Contains(subReq, r) }) {
 		return false
 	}
-	subAdd, supAdd := fallbackSchema(subMap, false), fallbackSchema(supMap, output)
-	if !subsumes(subAdd, supAdd, output) {
-		return false
-	}
-	droppedSup := supAdd
-	if !output && supAdd == true {
-		droppedSup = false
-	}
-	subProps, _ := subMap["properties"].(map[string]any)
-	supProps, _ := supMap["properties"].(map[string]any)
-	for k, sv := range subProps {
-		tv, ok := supProps[k]
-		if !ok {
-			tv = droppedSup
-		}
-		if !subsumes(sv, tv, output) {
+	if subMap["patternProperties"] != nil || subMap["unevaluatedProperties"] != nil {
+		if !reflect.DeepEqual(subMap["properties"], supMap["properties"]) || !reflect.DeepEqual(subMap["additionalProperties"], supMap["additionalProperties"]) {
 			return false
 		}
-	}
-	for k, tv := range supProps {
-		if _, ok := subProps[k]; !ok && !subsumes(subAdd, tv, output) {
+	} else {
+		subAdd, supAdd := fallbackSchema(subMap, false), fallbackSchema(supMap, output)
+		if !subsumes(subAdd, supAdd, output) {
 			return false
 		}
+		droppedSup := supAdd
+		if !output && supAdd == true {
+			droppedSup = false
+		}
+		subProps, _ := subMap["properties"].(map[string]any)
+		supProps, _ := supMap["properties"].(map[string]any)
+		for k, sv := range subProps {
+			tv, ok := supProps[k]
+			if !ok {
+				tv = droppedSup
+			}
+			if !subsumes(sv, tv, output) {
+				return false
+			}
+		}
+		for k, tv := range supProps {
+			if _, ok := subProps[k]; !ok && !subsumes(subAdd, tv, output) {
+				return false
+			}
+		}
+	}
+	if subMap["unevaluatedItems"] != nil {
+		return reflect.DeepEqual(subMap["items"], supMap["items"])
 	}
 	return subsumes(subMap["items"], supMap["items"], output)
 }

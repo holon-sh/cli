@@ -1024,15 +1024,18 @@ func TestDeployChecksReverseDependents(t *testing.T) {
 		name, newContract, wantErr, wantWarn string
 		deployApps                           []string
 		localDependent, schemaLessImage      bool
+		emptyContract, spacePath             bool
 		prodStatus                           int
 	}{
-		{"additive", additiveTasks, "", "", []string{"tasks"}, true, false, 0},
-		{"breaking local", breakingTasks, wantLocalErr, "", []string{"tasks"}, true, false, 0},
-		{"breaking remote swap", breakingTasks, wantBreaking + "; deploy them together by passing tasks=https://new.example/mcp runs to holon deploy", "", []string{"tasks=https://new.example/mcp"}, true, false, 0},
-		{"breaking schema-less image", breakingTasks, wantLocalErr, "", []string{"tasks"}, true, true, 0},
-		{"breaking deployed together", breakingTasks, "", "", []string{"tasks", "runs"}, true, false, 0},
-		{"breaking external", breakingTasks, "", "warning: " + wantBreaking, []string{"tasks"}, false, false, 0},
-		{"unreadable prod contract", breakingTasks, "", "", []string{"tasks"}, true, false, http.StatusForbidden},
+		{"additive", additiveTasks, "", "", []string{"tasks"}, true, false, false, false, 0},
+		{"breaking local", breakingTasks, wantLocalErr, "", []string{"tasks"}, true, false, false, false, 0},
+		{"breaking remote swap", breakingTasks, wantBreaking + "; deploy them together by passing tasks=https://new.example/mcp runs to holon deploy", "", []string{"tasks=https://new.example/mcp"}, true, false, false, false, 0},
+		{"breaking path with space", breakingTasks, "", "", nil, true, false, false, true, 0},
+		{"breaking schema-less image", breakingTasks, wantLocalErr, "", []string{"tasks"}, true, true, false, false, 0},
+		{"source drops contract", "", "tasks has breaking contract changes (no published contract) required by deployed runs; deploy them together by passing tasks runs to holon deploy", "", []string{"tasks"}, true, false, true, false, 0},
+		{"breaking deployed together", breakingTasks, "", "", []string{"tasks", "runs"}, true, false, false, false, 0},
+		{"breaking external", breakingTasks, "", "warning: " + wantBreaking, []string{"tasks"}, false, false, false, false, 0},
+		{"unreadable prod contract", breakingTasks, "", "", []string{"tasks"}, true, false, false, false, http.StatusForbidden},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1040,11 +1043,17 @@ func TestDeployChecksReverseDependents(t *testing.T) {
 				root := t.TempDir()
 				h := newRunHarness(t)
 				manifest := "apps:\n"
+				deployApps, wantErr := tc.deployApps, tc.wantErr
 				switch {
+				case tc.spacePath:
+					dir := filepath.Join(root, "my tasks")
+					testfiles.Write(t, root, pythonApp("my tasks", "tasks", ""))
+					arg := "tasks=" + dir
+					deployApps, wantErr = []string{arg}, wantBreaking+"; deploy them together by passing '"+arg+"' runs to holon deploy"
 				case tc.schemaLessImage:
 					image := publishTypeMetadata(t, h.registry, testRegistry, "tasks", &typegen.Metadata{Identity: typegen.Identity{Name: "example.com/tasks", Version: "1.0.0"}})
 					manifest += "  - name: tasks\n    image: " + image + "\n"
-				case !strings.Contains(tc.deployApps[0], "="):
+				case !strings.Contains(deployApps[0], "="):
 					testfiles.Write(t, root, pythonApp("tasks", "tasks", ""))
 					manifest += "  - name: tasks\n    path: tasks\n"
 				}
@@ -1053,7 +1062,11 @@ func TestDeployChecksReverseDependents(t *testing.T) {
 					manifest += "  - name: runs\n    path: runs\n"
 				}
 				testfiles.Write(t, root, map[string]string{manifestFileName: manifest})
-				serveBuilds(t, h).resultByApp = map[string]*runtimecontract.BuildResult{"tasks": {Contract: contractDocJSON(t, "tasks", tc.newContract)}}
+				result := &runtimecontract.BuildResult{}
+				if !tc.emptyContract {
+					result.Contract = contractDocJSON(t, "tasks", tc.newContract)
+				}
+				serveBuilds(t, h).resultByApp = map[string]*runtimecontract.BuildResult{"tasks": result}
 				serveProduction(t, h, protocol.App{Name: "tasks", Image: "registry.example/tasks@sha256:" + strings.Repeat("a", 64), Port: 3000},
 					protocol.App{Name: "runs", Image: "registry.example/runs@sha256:" + strings.Repeat("b", 64), BuildRuntime: protocol.BuildRuntime{Port: 3000, Requires: []string{"tasks"}}})
 				h.control.onMatch(map[string]string{"session": inspectSessionName, "app": "tasks"}, func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, json.RawMessage(tc.newContract)) }, protocol.ToolGetAppContract)
@@ -1066,9 +1079,9 @@ func TestDeployChecksReverseDependents(t *testing.T) {
 				}, protocol.ToolGetAppContract)
 				h.start(t)
 				var stderr bytes.Buffer
-				err := executeCommand(t.Context(), append([]string{"deploy", "--file", filepath.Join(root, manifestFileName)}, tc.deployApps...), nil, &stderr, h.run)
-				if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) || tc.wantErr == "" && err != nil {
-					t.Fatalf("deploy err = %v, want %q", err, tc.wantErr)
+				err := executeCommand(t.Context(), append([]string{"deploy", "--file", filepath.Join(root, manifestFileName)}, deployApps...), nil, &stderr, h.run)
+				if wantErr != "" && (err == nil || !strings.Contains(err.Error(), wantErr)) || wantErr == "" && err != nil {
+					t.Fatalf("deploy err = %v, want %q", err, wantErr)
 				}
 				if tc.wantWarn != "" && !strings.Contains(stderr.String(), tc.wantWarn) || tc.wantWarn == "" && strings.Contains(stderr.String(), "warning:") {
 					t.Fatalf("stderr = %q, want %q", stderr.String(), tc.wantWarn)
