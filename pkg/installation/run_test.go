@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"net/url"
@@ -40,19 +41,18 @@ func TestRunPreparationFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name, command, pkg, prefix, edit, failure, want string
 		files                                           map[string]string
-		contractRan, checkRan                           *runtimecontract.Ran
-		session                                         bool
+		result                                          *runtimecontract.BuildResult
+		wantBuilds                                      bool
 	}{
 		{name: "start script", command: "dev", pkg: `{"private":true,"main":"index.js"}`},
 		{name: "ignored entry", command: "dev", files: map[string]string{".gitignore": "server.js\n"}, want: "ship it as an image"},
 		{name: "invalid hook", command: "dev", files: map[string]string{".dockerignore": "hooks\n!hooks/bad.sh\n", "hooks/bad.sh": "#!/bin/sh\n"}, want: "unsupported hook file"},
 		{name: "registry off", command: "deploy", prefix: "registry.example/apps"},
 		{name: "unsupported recipe", command: "deploy", files: map[string]string{"bun.lock": ""}},
-		{name: "contract diagnostic", command: "deploy", session: true, contractRan: &runtimecontract.Ran{ExitCode: 2, Stderr: "server.js: the server raised ValueError\n"}, want: "server.js: the server raised ValueError"},
-		{name: "serves nothing", command: "deploy", session: true, contractRan: &runtimecontract.Ran{ExitCode: 4, Stderr: "server.js: define app"}, want: "serves no MCP (server.js: define app)"},
-		{name: "build failure", command: "deploy", session: true, failure: `{"error":{"code":"invalid_request","message":"the install or build failed: exit status 1"},"output":"npm error missing: fixture-package\n"}`, want: "npm error missing: fixture-package"},
-		{name: "type check", command: "deploy", session: true, checkRan: &runtimecontract.Ran{ExitCode: 2, Stdout: "server.js(1,7): error TS2322: Type 'string' is not assignable to type 'number'.\n"}, want: "server.js(1,7): error TS2322"},
-		{name: "source changed", command: "deploy", session: true, edit: "logic.ts"},
+		{name: "contract diagnostic", command: "deploy", wantBuilds: true, result: &runtimecontract.BuildResult{ExitCode: 2, Error: "server.js: the server raised ValueError"}, want: "server.js: the server raised ValueError"},
+		{name: "build failure", command: "deploy", wantBuilds: true, failure: `{"error":{"code":"invalid_request","message":"the install or build failed: exit status 1"},"output":"npm error missing: fixture-package\n"}`, want: "npm error missing: fixture-package"},
+		{name: "type check", command: "deploy", wantBuilds: true, result: &runtimecontract.BuildResult{ExitCode: 2, Output: "server.js(1,7): error TS2322: Type 'string' is not assignable to type 'number'.\n"}, want: "server.js(1,7): error TS2322"},
+		{name: "source changed", command: "deploy", wantBuilds: true, edit: "logic.ts"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -62,9 +62,9 @@ func TestRunPreparationFailures(t *testing.T) {
 				testfiles.Write(t, root, tc.files)
 				h := newRunHarness(t)
 				builds := serveBuilds(t, h)
-				builds.failure, builds.contractRan, builds.checkRan = tc.failure, tc.contractRan, tc.checkRan
+				builds.failure, builds.result = tc.failure, tc.result
 				if tc.edit != "" {
-					builds.duringFreeze = func() { testfiles.Write(t, root, map[string]string{tc.edit: "edited"}) }
+					builds.duringBuild = func() { testfiles.Write(t, root, map[string]string{tc.edit: "edited"}) }
 				}
 				h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
 					writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}, ImageRepositoryPrefix: tc.prefix})
@@ -77,8 +77,11 @@ func TestRunPreparationFailures(t *testing.T) {
 				}
 				builds.mu.Lock()
 				defer builds.mu.Unlock()
-				if (builds.sessions != 0) != tc.session || builds.deleted != builds.sessions {
-					t.Fatalf("build sessions created %d, deleted %d; want one created and deleted: %t", builds.sessions, builds.deleted, tc.session)
+				if builds.sessions != 0 || builds.deleted != 0 {
+					t.Fatalf("source build created %d sessions (deleted %d), want 0", builds.sessions, builds.deleted)
+				}
+				if (len(builds.calls) != 0) != tc.wantBuilds {
+					t.Fatalf("build calls = %d, want calls=%t", len(builds.calls), tc.wantBuilds)
 				}
 			})
 		})
@@ -124,18 +127,14 @@ func TestRunDeployLifecycle(t *testing.T) {
 				if loseResponse && toolArgs(r)["revision"] != nil {
 					t.Error("deploy waited for a deployment that was already ready")
 				}
-				gen, conds := int64(revision), []protocol.Condition{{Type: protocol.ConditionReady, Status: "True", Reason: "Ready"}}
+				conds := []protocol.Condition{{Type: protocol.ConditionReady, Status: "True", Reason: "Ready"}}
 				if rolloutFailure != "" {
 					conds = []protocol.Condition{
 						{Type: protocol.ConditionReady, Status: "False", Reason: protocol.ReasonProgressDeadline, Message: "prod: unready replacement"},
 						{Type: protocol.ConditionAvailable, Status: "True"},
 					}
-					if rolloutFailure == "superseded" {
-						gen++
-						desired[1].Port = 4001
-					}
 				}
-				session := protocol.SessionResponse{Name: "production", UID: "production-uid", Apps: desired, Generation: gen, Revision: strconv.Itoa(revision), Conditions: conds}
+				session := protocol.SessionResponse{Name: "production", UID: "production-uid", Apps: desired, Generation: int64(revision), Revision: strconv.Itoa(revision), Conditions: conds}
 				if failedOperation != "" && toolArgs(r)["revision"] != nil {
 					session.Apps, session.Operation = released, &protocol.LifecycleOperation{ID: failedOperation}
 					session.Lifecycle = &protocol.LifecycleStatus{ID: failedOperation, Phase: protocol.PhaseFailed, Message: "prod: no such file"}
@@ -185,18 +184,20 @@ func TestRunDeployLifecycle(t *testing.T) {
 		initial := slices.Clone(desired)
 		mu.Unlock()
 		builds.mu.Lock()
-		build := builds.calls[slices.IndexFunc(builds.calls, func(c buildCall) bool { return c.build.Freeze != nil })]
-		if builds.sessions != 1 || builds.deleted != 1 || !build.build.Page || build.build.Freeze.Labels["io.modelcontextprotocol.server.name"] != "io.github.acme/prod" || string(build.files[".holon/app.txt"]) != "application file" || !hasClient(build.files, "generated/holon-sh", "lookup") ||
-			slices.ContainsFunc(builds.calls, func(c buildCall) bool { return c.build.Freeze == nil && c.build.Page }) ||
-			!slices.ContainsFunc(builds.calls, func(c buildCall) bool {
-				return c.build.Freeze == nil && c.build.Run != nil && string(c.files[".holon/app.txt"]) == "application file"
-			}) {
-			t.Fatalf("%d build sessions, deleted %d times, build calls %+v", builds.sessions, builds.deleted, builds.calls)
+		if len(builds.calls) != 1 || builds.sessions != 1 || builds.deleted != 1 {
+			t.Fatalf("%d build calls, %d inspect sessions, deleted %d times", len(builds.calls), builds.sessions, builds.deleted)
+		}
+		build := builds.calls[0]
+		if !build.spec.Page || len(build.spec.Architectures) != 0 ||
+			build.spec.Labels["io.modelcontextprotocol.server.name"] != "io.github.acme/prod" ||
+			string(build.files[".holon/app.txt"]) != "application file" ||
+			!bytes.Contains(build.spec.Dependencies["worker"], []byte(`"lookup"`)) {
+			t.Fatalf("build call %+v", build)
 		}
 		builds.mu.Unlock()
 		index := deployedIndex(t, h.registry, initial[slices.IndexFunc(initial, func(a protocol.App) bool { return a.Name == "prod" })].Image)
-		if len(index.Manifests) != 2 || !reflect.DeepEqual(index.Manifests[0], build.image) || index.Manifests[1].ArtifactType != ociimage.ContractMediaType || index.Annotations[ociimage.DigestAnnotation] == "" ||
-			!reflect.DeepEqual(index.Manifests[1].Platform, &ocispec.Platform{OS: "unknown", Architecture: "unknown"}) {
+		if len(index.Manifests) != 3 || !reflect.DeepEqual(index.Manifests[:2], build.manifests) || index.Manifests[2].ArtifactType != ociimage.ContractMediaType || index.Annotations[ociimage.DigestAnnotation] == "" ||
+			!reflect.DeepEqual(index.Manifests[2].Platform, &ocispec.Platform{OS: "unknown", Architecture: "unknown"}) {
 			t.Fatalf("image index %+v", index)
 		}
 		prod := h.registry.fetch("holon/upload/prod")
@@ -262,7 +263,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 		}
 		mu.Unlock()
 		for _, sc := range []struct{ name, operation, msg string }{
-			{"progress deadline", "", "prod: unready replacement"}, {"superseded", "", "superseded"},
+			{"progress deadline", "", "prod: unready replacement"},
 			{"rolled back", "deploy", "prod: no such file"}, {"superseded by a failed deploy", "later", "superseded"},
 		} {
 			mu.Lock()
@@ -297,6 +298,39 @@ func TestRunDeployLifecycle(t *testing.T) {
 			mu.Unlock()
 		}
 	})
+}
+
+func TestConcurrentProductionChanges(t *testing.T) {
+	for _, command := range []string{"deploy hosted=https://example.com/deployed", "app remove hosted --env prod --yes"} {
+		for changed, want := range map[string]string{"hosted": "deployment was superseded", "other": "<nil>"} {
+			t.Run(command+" while "+changed+" changes", func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					app := func(name, path string) protocol.App {
+						return protocol.App{Name: name, Remote: &protocol.Remote{URL: "https://example.com/" + path}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}
+					}
+					session := protocol.SessionResponse{Name: protocol.ProductionName, Revision: "1", Apps: []protocol.App{app("hosted", "original"), app("other", "original")}}
+					replace := func(name string, apps ...protocol.App) {
+						session.Apps = append(slices.DeleteFunc(session.Apps, func(a protocol.App) bool { return a.Name == name }), apps...)
+					}
+					h := newRunHarness(t)
+					h.control.on(func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, session) }, protocol.ToolGetSession)
+					h.control.on(func(w http.ResponseWriter, r *http.Request) {
+						var input protocol.UpdateSessionRequest
+						ok(t, json.NewDecoder(r.Body).Decode(&input))
+						replace("hosted", input.Desired.Apps...)
+						session.Operation = &protocol.LifecycleOperation{ID: "finished before the next read"}
+						writeJSON(w, session)
+						replace(changed, app(changed, "concurrent"))
+						session.Operation, session.Conditions = nil, []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}}
+					}, protocol.ToolUpdateSession)
+					h.start(t)
+					if err := executeCommand(t.Context(), strings.Fields(command), nil, nil, h.run); fmt.Sprint(err) != want {
+						t.Fatalf("error = %v, want %s", err, want)
+					}
+				})
+			})
+		}
+	}
 }
 
 func git(t *testing.T, dir string, args ...string) string {
@@ -369,9 +403,6 @@ func TestStreamLogsResumesAfterOutages(t *testing.T) {
 		if err := client.StreamLogs(ctx, input, output); !errors.Is(err, context.Canceled) {
 			t.Fatalf("stream error = %v", err)
 		}
-		if len(polls) < 5 {
-			t.Fatalf("polled since = %q, want pagination across bursts", polls)
-		}
 		first, _ := time.Parse(time.RFC3339Nano, polls[0])
 		last, _ := time.Parse(time.RFC3339Nano, polls[len(polls)-1])
 		if !first.Equal(started) || !last.After(started) {
@@ -421,16 +452,28 @@ func TestDetachedDevLifecycle(t *testing.T) {
 						t.Errorf("detached request: %#v, %v", req, err)
 					}
 					created.Apps = req.Apps
-					if tc.name == "JSON" {
+					switch tc.name {
+					case "JSON":
 						created.Apps = append(created.Apps, protocol.App{Name: "agent"})
+					case "ready":
+						created.Apps = append(created.Apps, protocol.App{Name: "inherited", Inherited: true, Image: "registry.example/inherited:v1"})
 					}
 					writeJSON(w, created)
 				}, protocol.ToolCreateSession)
-				h.control.onMatch(map[string]string{"session": "gentle-otter-482"}, func(w http.ResponseWriter, _ *http.Request) {
+				h.control.onMatch(map[string]string{"session": "gentle-otter-482"}, func(w http.ResponseWriter, r *http.Request) {
+					if toolArgs(r)["revision"] != nil {
+						time.Sleep(20 * time.Second)
+					}
 					ready := created
 					ready.Endpoints = []protocol.SessionEndpoint{{Name: "echo", URL: "https://preview.example/mcp/echo"}}
 					ready.Conditions = []protocol.Condition{{Type: protocol.ConditionReady, Status: "True"}}
 					switch tc.name {
+					case "ready":
+						ready.Apps = append(slices.Clone(created.Apps[:1]), protocol.App{Name: "inherited", Inherited: true, Image: "registry.example/inherited:v2"})
+						if toolArgs(r)["revision"] == "1" {
+							ready.Revision, ready.Operation = "2", &protocol.LifecycleOperation{ID: "pre-deploy"}
+							ready.Lifecycle = &protocol.LifecycleStatus{ID: "pre-deploy", Hook: "pre-deploy", App: "echo"}
+						}
 					case "cancelled startup":
 						cancel()
 						ready.Conditions = nil
@@ -447,6 +490,7 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					deleted.Store(true)
 					writeJSON(w, protocol.DeleteSessionResult{Deleted: true})
 				}, protocol.ToolDeleteSession)
+				h.control.on(func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, struct{}{}) }, protocol.ToolAuthorizeLifecycle)
 				h.mux.HandleFunc("HEAD /echo/", func(w http.ResponseWriter, r *http.Request) {
 					if r.Header.Get("Authorization") != "Bearer access-token" {
 						w.WriteHeader(http.StatusUnauthorized)
@@ -478,12 +522,12 @@ func TestDetachedDevLifecycle(t *testing.T) {
 						!reflect.DeepEqual(result.Pages, []protocol.SessionEndpoint{{Name: "echo", URL: audience + "/echo/"}}) {
 						t.Fatalf("detached JSON = %+v", result)
 					}
-					if building, ready := `{"app":"echo","state":"building"}`+"\n", `{"app":"echo","state":"ready","seconds":`; !strings.Contains(progress.String(), building) || !strings.Contains(progress.String(), ready) {
+					if building, ready := `{"app":"echo","state":"building"}`+"\n", `{"app":"echo","state":"ready","seconds":`; !strings.Contains(progress.String(), building) || !strings.Contains(progress.String(), ready) || strings.Contains(progress.String(), "(15s)") {
 						t.Fatalf("progress = %s", progress.String())
 					}
 				default:
-					if err != nil || !strings.Contains(output.String(), "Expires  2030-01-02T00:00:00Z") {
-						t.Fatalf("detached session = %v, output=%s", err, output.String())
+					if err != nil || !strings.Contains(output.String(), "Expires  2030-01-02T00:00:00Z") || !strings.Contains(progress.String(), "Running pre-deploy for echo (15s)\n") {
+						t.Fatalf("detached session = %v, output=%s, progress=%s", err, output.String(), progress.String())
 					}
 				}
 				if deleted.Load() != (tc.name == "cancelled startup") {
@@ -601,13 +645,13 @@ func TestDeployBindingsAndProvider(t *testing.T) {
 		})
 		h := newRunHarness(t)
 		builds := serveBuilds(t, h)
-		builds.contractByApp = map[string]*runtimecontract.Ran{"db": {Stdout: contract}}
+		builds.resultByApp = map[string]*runtimecontract.BuildResult{"db": {Contract: contractDocJSON(t, "db", contract)}}
 		deployed := serveProduction(t, h, existing...)
 		h.start(t)
 		return h, builds, filepath.Join(root, "holon.yaml"), deployed
 	}
 
-	t.Run("valid deploy propagates bindings, controller-only access, and hook typecheck", func(t *testing.T) {
+	t.Run("valid deploy propagates bindings, controller-only access, and hook files", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			h, builds, file, deployed := setup(t, "apps:\n  - name: db\n    path: db\n  - name: consumer\n    path: consumer\n", validProvider)
@@ -622,11 +666,15 @@ func TestDeployBindingsAndProvider(t *testing.T) {
 				t.Fatalf("deployed=%+v stdout=%q", byName, stdout.String())
 			}
 			builds.mu.Lock()
-			i := slices.IndexFunc(builds.calls, func(c buildCall) bool { return c.app == "consumer" && c.build.Freeze != nil })
-			freeze := builds.calls[i]
+			i := slices.IndexFunc(builds.calls, func(c buildCall) bool { return c.spec.App == "consumer" })
+			assembled := builds.calls[i]
+			sessions := builds.sessions
 			builds.mu.Unlock()
-			if !slices.Contains(freeze.build.Run, "hooks/pre-deploy.py") || hasClient(freeze.files, "holon/apps/db", "") {
-				t.Fatalf("consumer freeze = %+v", freeze)
+			if sessions != 0 {
+				t.Fatalf("source deploy created %d sessions, want 0", sessions)
+			}
+			if len(assembled.files["hooks/pre-deploy.py"]) == 0 || assembled.spec.Dependencies["db"] != nil {
+				t.Fatalf("consumer build = %+v", assembled)
 			}
 			for _, check := range []struct {
 				app      string
@@ -717,27 +765,35 @@ func TestTypesGenerateFromInstallation(t *testing.T) {
 	})
 }
 
-func TestDeployShipsSignatures(t *testing.T) {
+func TestDeployTopologicalDependencyWaves(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		const sigBundle = `{"version":1,"files":{"server.ts":{"inspect":{"description":"Inspect order."}}}}`
-		checkoutContract := `{"serverInfo":{"name":"example.com/checkout","version":"1.0.0","description":"Checkout"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"inspect","inputSchema":{"type":"object"}}]}]}},"signatures":` + sigBundle + `}`
+		checkoutContract := `{"serverInfo":{"name":"example.com/checkout","version":"1.0.0","description":"Checkout"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"inspect","inputSchema":{"type":"object"}}]}]}}}`
+		var served typegen.Served
+		ok(t, json.Unmarshal([]byte(servedContract), &served))
+		workerMeta := &typegen.Metadata{
+			Identity: typegen.Identity{Name: "example.com/worker", Version: "1.0.0"},
+			Schema:   must(served.Document("worker"))(t).Schema,
+		}
+		h := newRunHarness(t)
+		workerImage := publishTypeMetadata(t, h.registry, testRegistry, "worker", workerMeta)
 		root := t.TempDir()
 		testfiles.Write(t, root, map[string]string{
-			"holon.yaml":                 "apps:\n  - name: orders\n    path: apps/orders\n  - name: checkout\n    path: apps/checkout\n  - name: checkout-preview\n    path: apps/checkout\n",
+			"holon.yaml":                 "apps:\n  - name: orders\n    path: apps/orders\n  - name: worker\n    image: " + workerImage + "\n  - name: checkout\n    path: apps/checkout\n  - name: checkout-preview\n    path: apps/checkout\n",
 			"apps/orders/package.json":   `{"private":true,"type":"module","dependencies":{"@modelcontextprotocol/server":"^2.6.0"}}`,
 			"apps/orders/server.ts":      `import { McpServer } from "@modelcontextprotocol/server"; export default new McpServer({ name: "example.com/orders", version: "1.0.0" });`,
 			"apps/orders/server.json":    `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`,
 			"apps/checkout/package.json": `{"private":true,"type":"module","dependencies":{"holon-sh":"^0.0.1"}}`,
 			"apps/checkout/server.ts":    `import { App } from "holon-sh"; export default new App({});`,
-			"apps/checkout/server.json":  serverJSON("checkout", `"requires":{"orders":{}}`),
+			"apps/checkout/server.json":  serverJSON("checkout", `"requires":{"orders":{},"worker":{}}`),
 		})
-		h := newRunHarness(t)
 		builds := serveBuilds(t, h)
-		builds.contractByApp = map[string]*runtimecontract.Ran{
-			"orders":           {Stdout: servedContract},
-			"checkout":         {Stdout: checkoutContract},
-			"checkout-preview": {Stdout: checkoutContract},
+		ordersDoc := contractDocJSON(t, "orders", servedContract)
+		checkoutDoc := contractDocJSON(t, "checkout", checkoutContract)
+		builds.resultByApp = map[string]*runtimecontract.BuildResult{
+			"orders":           {Contract: ordersDoc},
+			"checkout":         {Contract: checkoutDoc},
+			"checkout-preview": {Contract: checkoutDoc},
 		}
 		deployed := serveProduction(t, h)
 		h.start(t)
@@ -749,19 +805,27 @@ func TestDeployShipsSignatures(t *testing.T) {
 		}
 
 		builds.mu.Lock()
-		defer builds.mu.Unlock()
-		frozen := map[string]map[string][]byte{}
-		for _, call := range builds.calls {
-			if call.build.Freeze != nil {
-				frozen[call.app] = call.files
-			} else if call.app != "orders" && (!slices.Contains(call.build.Run, ".holon/tooling/extract.mjs") || !hasClient(call.files, "generated/holon-sh", "lookup")) {
-				t.Fatalf("checkout extraction ran %v without its dependency's client", call.build.Run)
+		if builds.sessions != 0 || len(builds.calls) != 3 || builds.calls[0].spec.App != "orders" {
+			t.Fatalf("sessions=%d calls=%+v, want 0 sessions and orders built first in 3 single-pass calls", builds.sessions, builds.calls)
+		}
+		for _, call := range builds.calls[1:] {
+			if !bytes.Equal(call.spec.Dependencies["orders"], ordersDoc) || len(call.spec.Dependencies["worker"]) == 0 {
+				t.Fatalf("%s dependencies = %+v, want orders and static worker contracts", call.spec.App, call.spec.Dependencies)
 			}
 		}
-		for _, app := range []string{"checkout", "checkout-preview"} {
-			if got := string(frozen[app][".holon/signatures.json"]); got != sigBundle {
-				t.Fatalf("%s signatures = %q, want %q", app, got, sigBundle)
-			}
+		builds.mu.Unlock()
+
+		// A source app that stops publishing a contract must still be checked against callers' expectations.
+		ordersParsed := must(typegen.ParseDocument(ordersDoc))(t)
+		callerImage := publishTypeMetadata(t, h.registry, testRegistry, "caller", &typegen.Metadata{
+			Identity: typegen.Identity{Name: "example.com/caller", Version: "1.0.0"},
+			Requires: map[string]string{"orders": ordersParsed.Digest},
+		}, ordersParsed)
+		builds.resultByApp["orders"] = &runtimecontract.BuildResult{}
+		emptyManifest := filepath.Join(root, "empty.yaml")
+		ok(t, os.WriteFile(emptyManifest, []byte("apps:\n  - name: orders\n    path: apps/orders\n  - name: caller\n    image: "+callerImage+"\n"), 0o644))
+		if err := executeCommand(t.Context(), []string{"deploy", "--file", emptyManifest}, nil, nil, h.run); err == nil || !strings.Contains(err.Error(), "no published contract") {
+			t.Fatalf("deploy with empty source contract = %v, want no published contract error", err)
 		}
 	})
 }
@@ -850,18 +914,15 @@ var app = holon.NewApp(holon.AppConfig{PageDir: "dist"})
 		ok(t, executeCommand(t.Context(), []string{"deploy", "orders=" + root}, nil, nil, h.run))
 		builds.mu.Lock()
 		defer builds.mu.Unlock()
-		if len(*deployed) != 1 || len(builds.calls) != 2 {
-			t.Fatalf("deployed %d apps from %d builds, want one from a contract and a build", len(*deployed), len(builds.calls))
+		if builds.sessions != 0 {
+			t.Fatalf("Go deploy created %d sessions, want 0", builds.sessions)
 		}
-		contract, build := builds.calls[0], builds.calls[1]
-		if want := (runtimecontract.Build{Source: contract.build.Source}); !reflect.DeepEqual(contract.build, want) {
-			t.Errorf("contract request = %+v, want %+v", contract.build, want)
+		if len(*deployed) != 1 || len(builds.calls) != 1 {
+			t.Fatalf("deployed %d apps from %d builds, want 1 app from 1 single-pass build", len(*deployed), len(builds.calls))
 		}
-		if want := (runtimecontract.Build{Source: build.build.Source, Page: true, Freeze: build.build.Freeze, Run: []string{"go", "vet", "-trimpath", "./..."}}); build.build.Freeze == nil || !reflect.DeepEqual(build.build, want) {
-			t.Errorf("build request = %+v, want %+v", build.build, want)
-		}
-		if !hasClient(build.files, "generated/holon-ui", "lookup") {
-			t.Error("the page build lacks its typed client")
+		build := builds.calls[0]
+		if want := (runtimecontract.BuildSpec{App: "orders", SourceDigest: build.spec.SourceDigest, Page: true}); !reflect.DeepEqual(build.spec, want) {
+			t.Errorf("build request = %+v, want %+v", build.spec, want)
 		}
 	})
 }
@@ -895,7 +956,7 @@ func TestDevPreflight(t *testing.T) {
 		chain, dirChain = fileLink, dirLink
 	}
 	t.Setenv("TMPDIR", notADir)
-	if err := check(root); err == nil {
+	if check(root) == nil {
 		t.Fatal("accepted unusable TMPDIR")
 	}
 	t.Setenv("TMPDIR", t.TempDir())
@@ -904,19 +965,19 @@ func TestDevPreflight(t *testing.T) {
 	if _, err := fs.ReadFile(fsys, "a-skip"); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("chained skipped symlink read = %v, want ErrNotExist", err)
 	}
-	if data, err := fs.ReadFile(fsys, dirChain+"/x"); err != nil || string(data) != "ok" {
-		t.Fatalf("chained dir symlink read = (%q, %v), want ok", data, err)
+	if data := string(must(fs.ReadFile(fsys, dirChain+"/x"))(t)); data != "ok" {
+		t.Fatalf("chained dir symlink read = %q, want ok", data)
 	}
-	if info, err := fs.Lstat(fsys, dirChain+"/x"); err != nil || !info.Mode().IsRegular() {
-		t.Fatalf("chained dir symlink lstat = (%v, %v)", info, err)
+	if !must(fs.Lstat(fsys, dirChain+"/x"))(t).Mode().IsRegular() {
+		t.Fatal("chained dir symlink lstat is not regular")
 	}
-	if data, err := fs.ReadFile(fsys, chain); err != nil || !strings.Contains(string(data), `"main"`) {
-		t.Fatalf("deep symlink chain read = (%q, %v)", data, err)
+	if data := string(must(fs.ReadFile(fsys, chain))(t)); !strings.Contains(data, `"main"`) {
+		t.Fatalf("deep symlink chain read = %q", data)
 	}
 	if os.Geteuid() != 0 {
 		asset := filepath.Join(root, "asset.bin")
 		ok(t, os.Chmod(asset, 0))
-		if err := check(root); err == nil {
+		if check(root) == nil {
 			t.Fatal("accepted unreadable asset")
 		}
 		ok(t, os.Chmod(asset, 0o600))

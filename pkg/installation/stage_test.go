@@ -1,7 +1,7 @@
 package installation
 
 import (
-	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -26,53 +26,51 @@ import (
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
-func newDirectDevLoop(t *testing.T, dir string) (*devLoop, manifestApp, *[]sentSource, *imageRegistry) {
+func newDirectDevLoop(t *testing.T, dir string) (*devLoop, manifestApp, *[]sentSource) {
 	var reloads []sentSource
-	reg := &imageRegistry{items: map[string]registryItem{}}
-	rt := func(fn http.HandlerFunc) *http.Client {
-		return httpClient(func(r *http.Request) (*http.Response, error) {
-			rec := httptest.NewRecorder()
-			fn(rec, r)
-			return rec.Result(), nil
-		})
-	}
 	onSource := func(w http.ResponseWriter, r *http.Request) {
 		if t == nil {
 			_, _ = io.Copy(io.Discard, r.Body)
 		} else {
-			req := readSourceRequest[runtimecontract.ReloadRequest](t, r)
-			if req.Overlay != nil {
-				reg.add("holon/upload/alpha", "blobs", runtimecontract.OverlayMediaType, req.Overlay)
+			raw := must(io.ReadAll(r.Body))(t)
+			sent := sentSource{Digest: digest.FromBytes(raw).String(), files: map[string][]byte{}}
+			for _, e := range readOverlay(t, raw) {
+				name := strings.TrimSuffix(e.Name, "/")
+				if name == runtimecontract.SourcePlanPath {
+					ok(t, json.Unmarshal(e.held, &sent.plan))
+				} else {
+					sent.entries = append(sent.entries, e)
+					sent.files[name] = e.held
+				}
 			}
-			var base []overlayEntry
-			if req.Base != "" {
-				base = readOverlay(t, reg.blob(t, "alpha", req.Base))
-			}
-			reloads = append(reloads, sentSource{Reload: req.Reload, tree: layOver(t, base, readOverlay(t, reg.blob(t, "alpha", req.Source)))})
+			reloads = append(reloads, sent)
 		}
-		writeJSON(w, protocol.ReloadAppResult{})
+		writeJSON(w, runtimecontract.SyncReply{})
 	}
+	client := httpClient(func(r *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		onSource(rec, r)
+		return rec.Result(), nil
+	})
 	output, _ := newProgressOutput(io.Discard, io.Discard, false, false)
 	return &devLoop{
-		buildOptions: buildOptions{manager: &Client{baseURL: testOrigin, httpClient: rt(onSource), info: protocol.Info{ImageRepositoryPrefix: testRegistry + "/holon/upload"}}, host: protocol.DevHost, HTTPClient: rt(reg.ServeHTTP), output: output},
-		session:      protocol.SessionResponse{Name: "test-session", Apps: []protocol.App{{Name: "alpha", Source: true}}, MaxReloadOverlay: 45 << 10},
-		attached:     true, bases: map[string]baseOverlay{}, sent: map[string]heldSource{}, dirty: map[string]bool{}, failed: map[string]bool{}, contracts: map[string]heldContract{},
-	}, manifestApp{App: manifest.App{Name: "alpha", Path: dir}, resolved: resolvedApp{App: protocol.App{Name: "alpha", Source: true}}}, &reloads, reg
+		buildOptions: buildOptions{manager: &Client{baseURL: testOrigin, httpClient: client}, host: protocol.DevHost, output: output},
+		session:      protocol.SessionResponse{Name: "test-session", Apps: []protocol.App{{Name: "alpha", Source: true}}},
+		attached:     true, sent: map[string]heldSource{}, dirty: map[string]bool{}, failed: map[string]bool{}, contracts: map[string]heldContract{},
+	}, manifestApp{App: manifest.App{Name: "alpha", Path: dir}, resolved: resolvedApp{App: protocol.App{Name: "alpha", Source: true}}}, &reloads
 }
 
-func TestDevReloadOverlayContracts(t *testing.T) {
+func TestDevReloadStagingContracts(t *testing.T) {
 	dir, past := must(filepath.EvalSymlinks(t.TempDir()))(t), time.Now().Add(-time.Minute)
 	initial := map[string]string{"server.py": "import mcp\n", "pyproject.toml": alphaProject, "uv.lock": alphaLock, "tools.py": "aaaaa", "run.sh": "x"}
 	testfiles.Write(t, dir, initial)
 	for rel := range initial {
 		ok(t, os.Chtimes(filepath.Join(dir, rel), past, past))
 	}
-	loop, app, reloads, reg1 := newDirectDevLoop(t, dir)
-	loop2, app2, reloads2, reg2 := newDirectDevLoop(t, dir)
-	r1, e1 := loop.reloadApp(t.Context(), app, nil)
-	r2, e2 := loop2.reloadApp(t.Context(), app2, nil)
-	if !r1 || e1 != nil || !r2 || e2 != nil || (*reloads)[0].Source != (*reloads2)[0].Source || !bytes.Equal(reg1.blob(t, "alpha", (*reloads)[0].Source), reg2.blob(t, "alpha", (*reloads2)[0].Source)) {
-		t.Fatalf("determinism: (%t,%v) (%t,%v)", r1, e1, r2, e2)
+	loop, app, reloads := newDirectDevLoop(t, dir)
+	loop2, app2, reloads2 := newDirectDevLoop(t, dir)
+	if !must(loop.reloadApp(t.Context(), app, nil))(t) || !must(loop2.reloadApp(t.Context(), app2, nil))(t) || (*reloads)[0].Digest != (*reloads2)[0].Digest {
+		t.Fatalf("determinism: %q != %q", (*reloads)[0].Digest, (*reloads2)[0].Digest)
 	}
 
 	toolsPath := filepath.Join(dir, "tools.py")
@@ -106,12 +104,13 @@ func TestDevReloadOverlayContracts(t *testing.T) {
 	} {
 		before := len(*reloads)
 		step.mutate()
-		if restarted, err := loop.reloadApp(t.Context(), app, nil); err != nil || !restarted || len(*reloads) != before+1 {
-			t.Fatalf("reloadApp = (%t, %v), len=%d", restarted, err, len(*reloads))
+		if !must(loop.reloadApp(t.Context(), app, nil))(t) || len(*reloads) != before+1 {
+			t.Fatalf("reloadApp len=%d, want %d", len(*reloads), before+1)
 		}
 		got := (*reloads)[len(*reloads)-1]
-		if got.Base == "" || string(got.tree["tools.py"].held) != step.want || (step.wantMod != 0 && got.tree["run.sh"].Mode != step.wantMod) {
-			t.Fatalf("delta base=%q tools=%q mode=%o", got.Base, got.tree["tools.py"].held, got.tree["run.sh"].Mode)
+		runMode := got.entries[slices.IndexFunc(got.entries, func(e overlayEntry) bool { return e.Name == "run.sh" })].Mode
+		if string(got.files["tools.py"]) != step.want || (step.wantMod != 0 && runMode != step.wantMod) {
+			t.Fatalf("tools=%q mode=%o", got.files["tools.py"], runMode)
 		}
 	}
 
@@ -136,13 +135,13 @@ func TestDevReloadOverlayContracts(t *testing.T) {
 			if tc.link != "" {
 				ok(t, os.Symlink(tc.target, filepath.Join(d, tc.link)))
 			}
-			l, a, rs, _ := newDirectDevLoop(t, d)
+			l, a, rs := newDirectDevLoop(t, d)
 			if _, err := l.reloadApp(t.Context(), a, nil); tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("err = %v, want %q", err, tc.wantErr)
 				}
-			} else if ok(t, err); !slices.Equal(slices.Sorted(maps.Keys((*rs)[0].tree)), tc.wantFiles) {
-				t.Fatalf("files = %v, want %v", slices.Sorted(maps.Keys((*rs)[0].tree)), tc.wantFiles)
+			} else if ok(t, err); !slices.Equal(slices.Sorted(maps.Keys((*rs)[0].files)), tc.wantFiles) {
+				t.Fatalf("files = %v, want %v", slices.Sorted(maps.Keys((*rs)[0].files)), tc.wantFiles)
 			}
 		})
 	}
@@ -154,22 +153,25 @@ func TestDevReloadOverlayContracts(t *testing.T) {
 			"pyproject.toml":                 "[project]\nname = \"alpha\"\nversion = \"1\"\ndependencies = [\"holon-sh\"]\n",
 			"holon/apps/__pycache__/old.pyc": "stale",
 		})
-		a := manifestApp{App: manifest.App{Name: "alpha", Path: d}}
-		prep := must(typegen.Prepare(t.Context(), []typegen.Consumer{{Name: "alpha", Dir: d, Targets: []string{typegen.TargetPy}}}, typegen.Options{}))(t)
-		var cache digestCache
-		for _, writeLocal := range []bool{false, true} {
-			staged, _, _, err := stageDevSource(t.Context(), a, prep, writeLocal, &cache)
-			ok(t, err)
-			ov, err := packOverlay(t.Context(), staged)
-			ok(t, err)
-			ov.remove()
-			if _, leaked := staged["holon/apps/__pycache__/old.pyc"]; leaked || staged["holon/apps/__init__.py"].data == nil {
-				t.Fatalf("writeLocal=%t staged=%v", writeLocal, slices.Sorted(maps.Keys(staged)))
-			}
+		l, a, rs := newDirectDevLoop(t, d)
+		l.contracts["alpha"] = heldContract{served: new(typegen.Served)}
+		if !must(l.reloadApp(t.Context(), a, nil))(t) {
+			t.Fatal("writeLocal=false reloadApp did not restart")
 		}
+		if got := (*rs)[0]; got.files["holon/apps/__pycache__/old.pyc"] != nil || got.files["holon/apps/__init__.py"] == nil ||
+			!slices.Equal(got.plan.Generated, []string{"holon/apps/__init__.py"}) || typegen.IsFile(filepath.Join(d, "holon/apps/__init__.py")) {
+			t.Fatalf("writeLocal=false files=%v plan=%v", slices.Sorted(maps.Keys(got.files)), got.plan.Generated)
+		}
+		prep := must(typegen.Prepare(t.Context(), []typegen.Consumer{{Name: "alpha", Dir: d, Targets: []string{typegen.TargetPy}}}, typegen.Options{}))(t)
 		testfiles.Write(t, d, map[string]string{"holon/apps/mine.py": "x = 1\n"})
-		if _, _, _, err := stageDevSource(t.Context(), a, prep, false, &cache); err == nil || !strings.Contains(err.Error(), "no generated-code header") {
+		if _, _, _, err := stageDevSource(t.Context(), a, prep, false, &l.digests); err == nil || !strings.Contains(err.Error(), "no generated-code header") {
 			t.Fatalf("handwritten slot file err = %v", err)
+		}
+		ok(t, os.Remove(filepath.Join(d, "holon/apps/mine.py")))
+		delete(l.contracts, "alpha")
+		delete(l.sent, "alpha")
+		if !must(l.reloadApp(t.Context(), a, nil))(t) || !typegen.IsFile(filepath.Join(d, "holon/apps/__init__.py")) || (*rs)[1].files["holon/apps/__pycache__/old.pyc"] != nil {
+			t.Fatal("writeLocal=true did not write client or leaked stale pycache")
 		}
 	})
 
@@ -179,12 +181,13 @@ func TestDevReloadOverlayContracts(t *testing.T) {
 	files["tools.py"] = f
 	for _, mutate := range []func(){
 		func() { writeInPlace("zzzzz", time.Time{}) },
+		func() { ok(t, errors.Join(os.Remove(toolsPath), os.Symlink("run.sh", toolsPath))) },
 		func() { ok(t, errors.Join(os.Remove(toolsPath), syscall.Mkfifo(toolsPath, 0o600))) },
 	} {
 		mutate()
-		if ov, err := packOverlay(t.Context(), files); !errors.Is(err, errSourceChanged) {
-			ov.remove()
-			t.Fatalf("packOverlay err = %v, want %v", err, errSourceChanged)
+		if ar, err := packSourceArchive(t.Context(), files, true); !errors.Is(err, errSourceChanged) {
+			ar.remove()
+			t.Fatalf("packSourceArchive err = %v, want %v", err, errSourceChanged)
 		}
 	}
 }
@@ -207,7 +210,7 @@ func BenchmarkDevReload(b *testing.B) {
 		}
 		for _, mode := range []string{"cold_initial", "warm_delta"} {
 			b.Run(fmt.Sprintf("files=%d/%s", nFiles, mode), func(b *testing.B) {
-				loop, app, _, _ := newDirectDevLoop(nil, dir)
+				loop, app, _ := newDirectDevLoop(nil, dir)
 				if mode == "warm_delta" {
 					if _, err := loop.reloadApp(b.Context(), app, nil); err != nil {
 						b.Fatal(err)
@@ -217,7 +220,7 @@ func BenchmarkDevReload(b *testing.B) {
 				for i := 0; b.Loop(); i++ {
 					b.StopTimer()
 					if mode == "cold_initial" {
-						loop, app, _, _ = newDirectDevLoop(nil, dir)
+						loop, app, _ = newDirectDevLoop(nil, dir)
 					} else if err := os.WriteFile(filepath.Join(dir, "ui/index.html"), []byte("<html>"+strconv.Itoa(i)+"</html>"), 0o644); err != nil {
 						b.Fatal(err)
 					}

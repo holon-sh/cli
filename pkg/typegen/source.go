@@ -767,8 +767,7 @@ func WalkSource(name, dir string, visit func(p, rel string, item fs.DirEntry, li
 	if err != nil {
 		return nil, err
 	}
-	root, kept := rules.root, map[string]string{".": "."}
-	var rawLinks map[string]string
+	root, kept, rawLinks := rules.root, map[string]string{".": "."}, map[string]string{}
 	err = filepath.WalkDir(root, func(p string, item fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -810,9 +809,6 @@ func WalkSource(name, dir string, visit func(p, rel string, item fs.DirEntry, li
 		}
 		if slash := filepath.ToSlash(rel); slash != "." && slash != dockerignoreFile {
 			if link != "" {
-				if rawLinks == nil {
-					rawLinks = map[string]string{}
-				}
 				rawLinks[slash] = path.Join(path.Dir(slash), filepath.ToSlash(link))
 			} else {
 				kept[slash] = slash
