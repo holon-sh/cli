@@ -246,7 +246,13 @@ func (s slotFiles) write(name string, text *template.Template, data any) {
 }
 
 func parseTemplate(text string, literal func(any) string) *template.Template {
-	return template.Must(template.New("").Funcs(template.FuncMap{"literal": literal}).Parse(text))
+	return template.Must(template.New("").Funcs(template.FuncMap{"literal": literal, "interface": interfaceName}).Parse(text))
+}
+
+// interfaceName returns the name of an app's interface in TypeScript. No two aliases share one, because none has an
+// underscore.
+func interfaceName(alias string) string {
+	return strings.ToUpper(alias[:1]) + strings.ReplaceAll(alias[1:], "-", "_")
 }
 
 func toolAnnotations(contract *Contract) map[string]json.RawMessage {
@@ -458,10 +464,13 @@ export type { EndpointBinding{{if not .Page}}, ToolCall{{end}} };
 export type Contracts = {
 {{range .Apps}}  {{literal .Alias}}: { inputs: {{.Type "tools" "Inputs"}}; outputs: {{.Outputs}}; returns: {{literal .Returns}}; resources: {{.Type "resources" "Outputs"}}; subscriptions: {{.Type "events" "Inputs"}}; occurrences: {{.Type "events" "Outputs"}}{{with .Tasks}}; tasks: {{literal .}}{{end}}{{with .Reads}}; reads: {{literal .}}{{end}} };
 {{end}}};
-/** The contract of an app, by a name that the compiler prints in its errors instead of everything in it. */
-type Contract<A extends keyof Contracts> = { [K in keyof Contracts[A]]: Contracts[A][K] };
+type ContractOf<A extends keyof Contracts> = Contracts[A];
+// The compiler names an interface in its errors, and prints everything in any other type.
+declare namespace Apps {
+{{range .Apps}}  interface {{interface .Alias}} extends {{if .Prepared}}OwnApp{{else}}AppClient{{end}}<ContractOf<{{literal .Alias}}>> {}
+{{end}}}
 export type Apps = {
-{{range .Apps}}  readonly {{literal .Alias}}: {{if .Prepared}}OwnApp{{else}}AppClient{{end}}<Contract<{{literal .Alias}}>>;
+{{range .Apps}}  readonly {{literal .Alias}}: Apps.{{interface .Alias}};
 {{end}}};
 export type Inputs = { [A in keyof Contracts]: Contracts[A]["inputs"] };
 export type Outputs = { [A in keyof Contracts]: Returned<Contracts[A]["outputs"], Contracts[A]["returns"]> };
@@ -469,7 +478,10 @@ export type InputTypes = { {{range .Apps}}{{literal .Alias}}: {{.Type "tools" "I
 export type OutputTypes = { {{range .Apps}}{{literal .Alias}}: {{.Type "tools" "OutputTypes"}}; {{end}}};
 export type Resources = { [A in keyof Contracts]: Contracts[A]["resources"] };
 {{if not .Page}}export declare const apps: HolonApps<Apps>;
-{{else if .Own}}export declare const connect: Connect<Contract<{{literal .Own}}>>;
+{{else if .Own}}declare namespace Contracts {
+  interface {{interface .Own}} extends ContractOf<{{literal .Own}}> {}
+}
+export declare const connect: Connect<Contracts.{{interface .Own}}>;
 {{end}}export declare function createApps<K extends {{if or .Page (not .Own)}}keyof Apps{{else}}Exclude<keyof Apps, {{literal .Own}}>{{end}}>(bindings: { [A in K]: EndpointBinding }): Pick<Apps, K>;
 `, encoded)
 )

@@ -569,9 +569,9 @@ if (!view) console.log((await (await app.export_orders.start({ store: "sf" })).r
 		`(await connect()).app.export_order;`,
 	)
 	says(t, output,
-		`Property 'export_order' does not exist on type 'AppClient<Contract<"reports">>'. Did you mean 'export_orders'?`,
-		`Property 'export_order' does not exist on type 'OwnApp<Contract<"shop">>'. Did you mean 'export_orders'?`,
-		`Property 'export_order' does not exist on type 'AppClient<Contract<"shop">> | HostClient<Contract<"shop">>'.`,
+		`Property 'export_order' does not exist on type 'Reports'. Did you mean 'export_orders'?`,
+		`Property 'export_order' does not exist on type 'Shop'. Did you mean 'export_orders'?`,
+		`Property 'export_order' does not exist on type 'AppClient<Shop> | HostClient<Shop>'.`,
 	)
 }
 
