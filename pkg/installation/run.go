@@ -316,12 +316,12 @@ func runDeploy(ctx context.Context, stdout io.Writer, config commandConfig) erro
 		config.output.building(app.Name, "deploying")
 	}
 	accepted, err := replaceExecution(ctx, manager, protocol.ProductionName, current, desired)
-	if err != nil {
-		return err
+	var ready protocol.SessionResponse
+	if err == nil {
+		ready, err = waitSessionReady(ctx, manager, accepted, config.output, deployed...)
 	}
-	ready, err := waitUpdateReady(ctx, manager, accepted, config.output, deployed...)
 	if err != nil {
-		return err
+		return updateError(err)
 	}
 	config.output.finishApps(true)
 	return config.output.endpoints(stdout, "Ready", manager, ready.Name, resolved.Apps)
@@ -349,9 +349,9 @@ func sourceRevision(ctx context.Context, apps []manifestApp) (*protocol.Revision
 	out, err := exec.CommandContext(ctx, "git", slices.Concat([]string{"-C", checkout, "status", "--porcelain=v2", "--branch", "--untracked-files=normal", "--"}, paths)...).Output()
 	if err != nil {
 		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
-			return nil, fmt.Errorf("git status: %w: %s", err, bytes.TrimSpace(exitErr.Stderr))
+			err = fmt.Errorf("%w: %s", err, bytes.TrimSpace(exitErr.Stderr))
 		}
-		return nil, fmt.Errorf("git status: %w", err)
+		return nil, cmp.Or(ctx.Err(), fmt.Errorf("git status: %w", err))
 	}
 	var revision protocol.Revision
 	for line := range bytes.Lines(out) {
@@ -405,12 +405,6 @@ func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.Se
 		}
 		session, compute = next.SessionResponse, next.Compute
 	}
-}
-
-func waitUpdateReady(ctx context.Context, manager *Client, accepted protocol.SessionResponse, output *progressOutput, apps ...string) (protocol.SessionResponse, error) {
-	session, err := waitSessionReady(ctx, manager, accepted, output, apps...)
-	output.settled = true
-	return session, submittedError(session, err)
 }
 
 func reportSessionProgress(session protocol.SessionResponse, output *progressOutput, rollout bool) {
@@ -590,18 +584,11 @@ func writeLogs(out io.Writer, records []protocol.LogRecord, printed map[string]t
 	return newest, err
 }
 
-type interruptedError string
-
-func (e interruptedError) Error() string { return string(e) }
-
-func submittedError(session protocol.SessionResponse, err error) error {
-	switch {
-	case !errors.Is(err, context.Canceled):
-		return err
-	case lifecyclePending(session):
-		return interruptedError("deployment was submitted, but waiting was canceled while lifecycle hooks are pending")
+func updateError(err error) error {
+	if errors.Is(err, context.Canceled) && HTTPStatus(err)/100 != 4 {
+		return errors.New("canceled, but the update may still roll out")
 	}
-	return interruptedError("deployment was submitted and continues rolling out")
+	return err
 }
 
 func replaceExecution(ctx context.Context, manager *Client, name string,
@@ -613,21 +600,14 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 	for _, app := range desired.Apps {
 		named, used = append(named, app.Name), append(append(used, app.Name), app.Requires...)
 	}
-	update, abandon := context.WithCancel(context.WithoutCancel(ctx))
-	defer abandon()
-	defer context.AfterFunc(ctx, func() { time.AfterFunc(5*time.Second, abandon) })()
 	for range 3 {
-		if err := ctx.Err(); err != nil {
-			return protocol.SessionResponse{}, err
-		}
 		input := protocol.UpdateSessionRequest{
 			Session: name, ExpectedRevision: current.Revision, CreateOnly: current.Revision == "", Desired: desired, Remove: remove,
 		}
 		var accepted protocol.SessionResponse
-		err := manager.Call(update, ControlPlane(name), protocol.ToolUpdateSession, input, &accepted)
+		err := manager.Call(ctx, ControlPlane(name), protocol.ToolUpdateSession, input, &accepted)
 		if err == nil {
-			result, err := retryOperation(ctx, manager, accepted)
-			return result, submittedError(accepted, err)
+			return retryOperation(ctx, manager, accepted)
 		}
 		status := HTTPStatus(err)
 		conflict, unknown := status == http.StatusConflict, status == 0 || status >= 500
@@ -643,8 +623,6 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		concurrent := protocol.ChangedApps(scopedApps(used, baseline.Apps), scopedApps(used, latest.Apps))
 		requiredChanged := slices.ContainsFunc(concurrent, func(app string) bool { return !slices.Contains(named, app) })
 		switch {
-		case readErr != nil && unknown && ctx.Err() != nil:
-			return protocol.SessionResponse{}, interruptedError("update outcome is unknown; check the installation before retrying")
 		case readErr != nil:
 			return protocol.SessionResponse{}, errors.Join(err, readErr)
 		case current.UID != "" && latest.UID != current.UID:
@@ -652,8 +630,7 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		case conflict && (lifecycleFailed(latest) || latest.Revision == current.Revision):
 			return protocol.SessionResponse{}, err
 		case live && (unknown || !requiredChanged):
-			result, err := retryOperation(ctx, manager, latest)
-			return result, submittedError(latest, err)
+			return retryOperation(ctx, manager, latest)
 		case unknown:
 			return protocol.SessionResponse{}, errors.New("replacement outcome conflicts with current desired state")
 		case baseline.Revision == "":
@@ -786,7 +763,6 @@ type progressOutput struct {
 	tty          *os.File
 	verbose      bool
 	json         bool
-	settled      bool
 	frame, lines int
 	rows         map[string]progressRow
 	said         map[string]string
@@ -1063,7 +1039,7 @@ func (o *progressOutput) endpoints(stdout io.Writer, heading string, manager *Cl
 	return err
 }
 
-func (o *progressOutput) finish(ctx context.Context, err error, message string) {
+func (o *progressOutput) finish(err error, message string) {
 	close(o.stop)
 	o.spinner.Wait()
 	if o.tty == nil {
@@ -1071,14 +1047,8 @@ func (o *progressOutput) finish(ctx context.Context, err error, message string) 
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if !o.settled {
-		err = errors.Join(err, ctx.Err())
-	}
 	last := progressRow{message: message, state: ansi.ProgramStateDone}
-	if interrupted, ok := errors.AsType[interruptedError](err); ok {
-		last = progressRow{state: ansi.ProgramStateIdle}
-		message = interrupted.Error()
-	} else if errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) {
 		last = progressRow{message: "Canceled", state: ansi.ProgramStateIdle}
 	} else if err != nil {
 		// The command prints the error itself.
