@@ -235,7 +235,7 @@ func TestGoAppsInAFreshClone(t *testing.T) {
 		"shop/stock/holon.yaml":  "apps: {", // does not load
 		"shop/.gitignore":        "*.gen.go\n",
 		"solo/holon.yaml":        "apps:\n- {name: solo, path: .}\n",
-		"caller/holon.yaml":      "apps:\n- {name: caller, path: .}\n- {name: stock, path: wrong}\n",
+		"caller/holon.yaml":      "apps:\n- {name: caller, path: .}\n- {name: stock, path: wrong}\n- {name: orders, path: ../shop}\n",
 		"caller/staging.yaml":    "apps:\n- {name: caller, path: .}\n- {name: solo, path: ../solo}\n",
 		"caller/wrong/server.go": "package main\n\nfunc main() {}\n", "caller/caller.go": "package caller\n",
 	}
