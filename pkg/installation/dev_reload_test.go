@@ -240,9 +240,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 		w.Header().Set(headerSourceBase, running.Base)
 		if r.Header.Get("If-None-Match") == `"`+running.Source+`"` {
 			w.WriteHeader(http.StatusNotModified)
-			return
 		}
-		_, _ = w.Write(h.registry.blob(t, running.App, running.Source))
 	})
 	h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, r *http.Request) {
 		assertOrigin(t, r, "dev."+testHost)
@@ -832,7 +830,7 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 		{name: "a session updated on the server is reloaded", between: func(f *reloadFixture) { f.bumpGeneration = true }, reloads: 1},
 		{name: "an app changed by another client is reloaded", between: func(f *reloadFixture) {
 			other := f.running["alpha"]
-			other.Source = f.harness.registry.add("holon/upload/alpha", "blobs", runtimecontract.OverlayMediaType, []byte("other")).Digest.String()
+			other.Source = "sha256:other"
 			f.running["alpha"] = other
 		}, reloads: 1},
 		{name: "a mounted page on a full overlay restores its mount after a detached static update", files: pagedApp, between: func(f *reloadFixture) {
@@ -887,39 +885,29 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 
 	t.Run("even when the earlier run never shut down cleanly", func(t *testing.T) {
 		withReload(t, false, nil, func(t *testing.T, f *reloadFixture) {
-			snapshot := func() string {
+			crash := func() {
 				dst := t.TempDir()
 				ok(t, os.CopyFS(dst, os.DirFS(f.harness.run.Auth.ConfigDir)))
 				ok(t, filepath.WalkDir(dst, func(p string, d fs.DirEntry, err error) error {
 					return cmp.Or(err, os.Chmod(p, map[bool]fs.FileMode{true: 0o700, false: 0o600}[d.IsDir()]))
 				}))
-				return dst
+				ok(t, f.stop())
+				f.harness.run.Auth.ConfigDir = dst
 			}
 			f.await(time.Second, func() bool { return strings.Contains(f.stdout.String(), "Session") })
-			beforeReady := snapshot()
-			ok(t, f.stop())
-
-			f.harness.run.Auth.ConfigDir = beforeReady
+			crash()
 			f.update(func() { f.ready = true })
 			f.start()
 			f.watching()
 			f.save(map[string]string{"alpha/tools.py": "second"}, "alpha: ready")
-			afterSave := snapshot()
-			ok(t, f.stop())
-
-			f.harness.run.Auth.ConfigDir = afterSave
+			crash()
 			sent := len(f.reloadRequests())
 			f.start()
 			f.watching()
 			ok(t, f.stop())
-			if sources := len(f.reloadRequests()) - sent; sources != 0 {
-				t.Fatalf("sources sent after crash snapshot = %d, want 0", sources)
+			if sources := len(f.reloadRequests()) - sent; sources != 0 || f.creates != 1 {
+				t.Fatalf("sources = %d, creates = %d, want 0 and 1", sources, f.creates)
 			}
-			f.lock(func() {
-				if f.creates != 1 {
-					t.Fatalf("creates = %d, want 1", f.creates)
-				}
-			})
 		})
 	})
 }

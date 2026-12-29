@@ -271,7 +271,6 @@ type devLoop struct {
 	unapplied, rollout bool
 	bases              map[string]baseOverlay
 	sent               map[string]heldSource
-	cancelVerify       func()
 	dirty, failed      map[string]bool
 	contracts          map[string]heldContract
 	unlock             func()
@@ -354,7 +353,6 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 			}
 			if ready {
 				_ = d.start(ctx)
-				d.cancelVerify()
 				d.recordSession()
 				d.output.finishApps(true)
 				if len(d.failed) == 0 {
@@ -1110,11 +1108,17 @@ func (m *Client) postSource(ctx context.Context, session, app, route string, bod
 	return m.sendJSON(ctx, protocol.DevHost, path.Join(protocol.APIPathSessions, session, "apps", app, route), token, body, result)
 }
 
-func (d *devLoop) startSourceVerify(ctx context.Context, wg *sync.WaitGroup) map[string]heldSource {
+func (d *devLoop) startSourceVerify(ctx context.Context, stored, desired []protocol.App) (map[string]heldSource, func()) {
+	current := slices.DeleteFunc(slices.Clone(stored), func(a protocol.App) bool { return a.Inherited })
+	if len(protocol.ChangedApps(current, desired)) != 0 {
+		return nil, func() {}
+	}
 	token, err := d.manager.bearerToken(ctx, "")
 	if err != nil {
-		return nil
+		return nil, func() {}
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
 	verified := map[string]heldSource{}
 	sessionName := d.session.Name
 	for _, app := range d.manifest.Apps {
@@ -1133,12 +1137,11 @@ func (d *devLoop) startSourceVerify(ctx context.Context, wg *sync.WaitGroup) map
 		sent := *base.Sent
 		sent.verify = check
 		verified[app.Name] = sent
-		name, source := app.Name, sent.Source
 		wg.Go(func() {
-			check <- d.manager.sourceMatches(ctx, sessionName, name, token, source, baseDigest)
+			check <- d.manager.sourceMatches(ctx, sessionName, app.Name, token, sent.Source, baseDigest)
 		})
 	}
-	return verified
+	return verified, func() { cancel(); wg.Wait() }
 }
 
 // sourceMatches validates the session's recorded overlay against source and base via [RFC 9110 §13.1.2].

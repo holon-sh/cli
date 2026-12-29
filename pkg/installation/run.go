@@ -167,16 +167,11 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 		return err
 	}
 	request.Session, request.TTLSeconds = devOpts.session, devOpts.ttl
-	verifyCtx, cancelVerify := context.WithCancel(ctx)
-	var verifyWG sync.WaitGroup
-	defer func() { cancelVerify(); verifyWG.Wait() }()
-	dev.cancelVerify = cancelVerify
 	var verified map[string]heldSource
+	stopVerify := func() {}
 	if dev.session.Name != "" {
-		current := slices.DeleteFunc(slices.Clone(stored.Apps), func(a protocol.App) bool { return a.Inherited })
-		if len(protocol.ChangedApps(current, request.Apps)) == 0 {
-			verified = dev.startSourceVerify(verifyCtx, &verifyWG)
-		}
+		verified, stopVerify = dev.startSourceVerify(ctx, stored.Apps, request.Apps)
+		defer stopVerify()
 		err = dev.update(ctx, request)
 	} else if err = manager.Call(ctx, protocol.DevHost, protocol.ToolCreateSession, request, &dev.session); err == nil {
 		if dev.attached {
@@ -194,7 +189,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	if ready, _ := SessionReady(dev.session); ready && dev.session.UID == stored.UID && dev.session.Generation == stored.Generation {
 		maps.Copy(dev.sent, verified)
 	} else {
-		cancelVerify()
+		stopVerify()
 	}
 	if request.TTLSeconds != nil {
 		ready, err := waitSessionReady(ctx, manager, dev.session, config.output)
