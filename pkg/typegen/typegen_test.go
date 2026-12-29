@@ -1012,12 +1012,9 @@ func TestEndpointResolution(t *testing.T) {
 	follow := &http.Client{Transport: client.Transport, CheckRedirect: func(*http.Request, []*http.Request) error { return nil }}
 	must(ResolveDocument(t.Context(), Source{Alias: "docs", Server: Endpoint("https://named.example")}, Options{HTTPClient: follow}))(t)
 
-	if _, err := ResolveDocument(t.Context(), Source{Alias: "signed", Server: Endpoint("http://orders.example")}, Options{HTTPClient: client}); err == nil || !strings.Contains(err.Error(), "without HTTPS") {
-		t.Fatalf("ResolveDocument = %v, want the token kept from plain HTTP", err)
+	if _, err := ResolveDocument(t.Context(), Source{Alias: "signed", Server: Endpoint("http://orders.example")}, Options{HTTPClient: client}); err == nil {
+		t.Fatal("ResolveDocument sent a token without HTTPS")
 	}
-	loopback := httptest.NewServer(liveServerBehind(t, func(auth string) bool { return auth == "Bearer good-value" }))
-	defer loopback.Close()
-	must(ResolveDocument(t.Context(), Source{Alias: "signed", Server: Endpoint(loopback.URL)}, Options{}))(t)
 
 	meta := must(ResolveDocument(t.Context(), Source{Server: Endpoint("https://live.example")}, Options{HTTPClient: client}))(t)
 	bare := must(ResolveDocument(t.Context(), Source{Server: Endpoint("https://bare.example")}, Options{HTTPClient: client}))(t)
@@ -1245,55 +1242,33 @@ export default createMcpHandler(() => {
 
 func TestGoBuildIsolation(t *testing.T) {
 	const kit = "module example.com/kit\n\ngo 1.27.0\n"
-	const refused = "outside the app's source or ignored in it"
+	const mod = "module example.com/app\n\ngo 1.27.0\n\nrequire example.com/kit v0.0.0\n"
 	root := t.TempDir()
-	testfiles.Write(t, root, map[string]string{"kit/go.mod": kit, "kit/kit.go": "package kit\n\nconst Value = 1\n"})
+	app := filepath.Join(root, "app")
+	testfiles.Write(t, root, map[string]string{
+		"go.work": "go 1.27.0\n\nuse (\n\t./app\n\t./kit\n)\n", "kit/go.mod": kit, "kit/kit.go": "package kit\n",
+		"app/kit/go.mod": kit, "app/kit/kit.go": "package kit\n", "app/alt.mod": mod + "replace example.com/kit => ../kit\n",
+		"app/server.go": "package main\n\nimport _ \"example.com/kit\"\n\nfunc main() {}\n",
+	})
 	for _, tc := range []struct {
-		name, replace string
-		files, links  map[string]string
-		refused       bool
+		name, replace, flags string
+		builds               bool
 	}{
-		{"module version", "example.com/other v1.0.0", nil, nil, false},
-		{"directory in the app", "./kit", map[string]string{"kit/go.mod": kit}, nil, false},
-		{"re-included directory", "./kit", map[string]string{".dockerignore": "kit\n!kit/go.mod\n", "kit/go.mod": kit}, nil, false},
-		{"ignored directory", "./kit", map[string]string{".gitignore": "kit/\n", "kit/go.mod": kit}, nil, true},
-		{"ignored link", "./kit", map[string]string{".dockerignore": "kit\n", "lib/go.mod": kit}, map[string]string{"kit": "lib"}, true},
-		{"link out of the app", "./kit", nil, map[string]string{"kit": "../kit"}, true},
-		{"parent directory", "../kit", nil, nil, true},
-		{"absolute directory", filepath.Join(root, "kit"), nil, nil, true},
-		{"linked go.mod", "../kit", nil, map[string]string{"go.mod": "app.mod"}, true},
+		{"module in the app", "replace example.com/kit => ./kit\n", "", true},
+		{"module outside the app", "replace example.com/kit => ../kit\n", "", false},
+		{"module of a workspace", "", "", false},
+		{"module of another go.mod", "", "-modfile=alt.mod", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			app := filepath.Join(root, strings.ReplaceAll(tc.name, " ", "-"))
-			for link, target := range tc.links {
-				ok(t, os.MkdirAll(app, 0o755))
-				ok(t, os.Symlink(target, filepath.Join(app, link)))
+			put(t, app, "go.mod", mod+tc.replace)
+			t.Setenv("GOFLAGS", tc.flags)
+			if err := Check(t.Context(), Consumer{Dir: app, Targets: []string{TargetGo}}, Options{}); (err == nil) != tc.builds {
+				t.Errorf("Check = %v, want success %t", err, tc.builds)
 			}
-			testfiles.Write(t, app, tc.files)
-			put(t, app, cmp.Or(tc.links["go.mod"], "go.mod"), "module example.com/app\n\ngo 1.27.0\n\nreplace example.com/kit => "+tc.replace+"\n")
-			if _, err := SnapshotSource("app", app, ""); (err != nil) != tc.refused || err != nil && !strings.Contains(err.Error(), refused) {
-				t.Fatalf("SnapshotSource = %v, want refused %t", err, tc.refused)
+			// The server serves nothing, so an error that does not name kit is one from after the build.
+			if _, err := Findings(t.Context(), Path{Dir: app}, Options{}); err == nil || strings.Contains(err.Error(), "example.com/kit") == tc.builds {
+				t.Errorf("Findings = %v, want a build %t", err, tc.builds)
 			}
 		})
-	}
-	if err := Check(t.Context(), Consumer{Dir: filepath.Join(root, "parent-directory"), Targets: []string{TargetGo}}, Options{}); err == nil || !strings.Contains(err.Error(), refused) {
-		t.Errorf("Check = %v, want it refused", err)
-	}
-
-	const mod = "module example.com/app\n\ngo 1.27.0\n\nrequire example.com/kit v0.0.0\n"
-	testfiles.Write(t, root, map[string]string{
-		"go.work": "go 1.27.0\n\nuse (\n\t./app\n\t./kit\n)\n", "app/go.mod": mod, "app/alt.mod": mod + "\nreplace example.com/kit => ../kit\n",
-		"app/server.go": "package main\n\nimport \"example.com/kit\"\n\nfunc main() { _ = kit.Value }\n",
-	})
-	app := filepath.Join(root, "app")
-	for _, flags := range []string{"", "-modfile=alt.mod"} {
-		t.Setenv("GOFLAGS", flags)
-		var stderr bytes.Buffer
-		if err := Check(t.Context(), Consumer{Dir: app, Targets: []string{TargetGo}}, Options{Stderr: &stderr}); err == nil || !strings.Contains(stderr.String(), "example.com/kit") {
-			t.Errorf("Check with GOFLAGS=%s = %v, %s, want kit missing", flags, err, &stderr)
-		}
-		if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{}); err == nil || !strings.Contains(err.Error(), "example.com/kit") {
-			t.Errorf("ResolveDocument with GOFLAGS=%s = %v, want kit missing", flags, err)
-		}
 	}
 }

@@ -302,12 +302,8 @@ func appConsumer(name, dir string, paths map[string]typegen.Path, app, resolve b
 		return nil, nil, err
 	}
 	if desc != nil && c != nil && resolve {
-		for _, alias := range slices.Sorted(maps.Keys(desc.Requires)) {
-			source, err := typegen.RequiredSource(alias, desc.Requires[alias], paths[alias])
-			if err != nil {
-				return c, desc, fmt.Errorf("%s: %w", alias, err)
-			}
-			c.Sources = append(c.Sources, source)
+		if c.Sources, err = typegen.RequiredSources(desc.Requires, paths); err != nil {
+			return c, desc, err
 		}
 	}
 	if resolve && desc != nil && desc.Binding && (c == nil || c.Server.Dir == "") {
@@ -418,16 +414,9 @@ func newTypes(resolveApp appResolver) *cobra.Command {
 					return errors.New("--contract takes one SERVER and nothing else")
 				}
 				source, err := typegen.ParseSource(contract)
-				options, toImage := typegen.Options{Stderr: cmd.ErrOrStderr(), SiblingPaths: siblingPaths}, cmd.Flags().Changed("image")
-				if p, ok := source.Server.(typegen.Path); ok {
-					dir := p.Dir
-					if typegen.IsFile(dir) {
-						dir = filepath.Dir(dir)
-					}
-					appContract, closeClient := resolveApp(cmp.Or(ProjectFile(dir), EnclosingProject(dir).File))
-					defer closeClient()
-					options.AppContract = appContract
-				}
+				appContract, closeClient := resolveApp(EnclosingProject(contract).File)
+				defer closeClient()
+				options, toImage := typegen.Options{Stderr: cmd.ErrOrStderr(), AppContract: appContract, SiblingPaths: siblingPaths}, cmd.Flags().Changed("image")
 				if err == nil && toImage {
 					var published *mcpregistry.Descriptor
 					if published, err = typegen.Descriptor("."); published != nil {

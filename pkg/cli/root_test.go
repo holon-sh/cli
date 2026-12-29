@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -228,59 +227,47 @@ func TestContractOfAPathSource(t *testing.T) {
 	}
 }
 
-func TestTransitiveGoContractAndGenerate(t *testing.T) {
+func TestGoAppsInAFreshClone(t *testing.T) {
 	root := tempDir(t)
-	goSum := testfiles.Read(t, "../..", "go.sum")
-	mod := func(name string) string {
-		return strings.Replace(testfiles.Read(t, "../..", "go.mod"), "module github.com/holon-sh/cli\n", "module example.com/"+name+"\n", 1)
+	files := map[string]string{
+		"loop/holon.yaml":        "apps:\n- {name: a, path: a}\n- {name: b, path: b}\n",
+		"shop/holon.yaml":        "apps:\n- {name: orders, path: .}\n- {name: stock, path: stock}\n- {name: depot, path: depot}\n",
+		"shop/stock/holon.yaml":  "apps: {", // does not load
+		"caller/holon.yaml":      "apps:\n- {name: caller, path: .}\n- {name: stock, path: wrong}\n",
+		"caller/wrong/server.go": "package main\n\nfunc main() {}\n", "caller/caller.go": "package caller\n",
 	}
-	middle := func(pkg string) string {
-		return `package main
-import ("context"; "log"; holon "github.com/holon-sh/sdk-go"; "` + pkg + `/holon/leaf")
-var app = holon.NewApp(holon.AppConfig{Name: "example.com/middle", Version: "1.0.0", Description: "App"})
-var _ = app.Fn.Read("relay", "Relay.", func(ctx context.Context, _ struct{}) (string, error) { c, err := leaf.Connect(ctx); if err != nil { return "", err }; return c.Ping(ctx, leaf.PingInput{}) })
+	goMod := strings.Replace(testfiles.Read(t, "../..", "go.mod"), "modelcontextprotocol/go-sdk v1.9.1\n", "modelcontextprotocol/go-sdk v1.9.1 // indirect\n", 1)
+	for _, module := range []string{"loop", "shop", "caller"} {
+		files[module+"/go.mod"] = strings.Replace(goMod, "module github.com/holon-sh/cli\n", "module example.com/"+module+"\n", 1)
+		files[module+"/go.sum"] = testfiles.Read(t, "../..", "go.sum")
+	}
+	for _, app := range []struct{ dir, name, imports, requires string }{
+		{"loop/a", "a", "example.com/loop/holon/b", `"b":{}`}, {"loop/b", "b", "example.com/loop/holon/a", `"a":{}`},
+		{"shop", "orders", "example.com/shop/holon/stock", `"stock":{}`}, {"shop/stock", "stock", "example.com/shop/holon/depot", `"depot":{}`}, {"shop/depot", "depot", "os", ""},
+	} {
+		files[app.dir+"/server.json"] = descriptor(app.name, `"requires":{`+app.requires+`}`)
+		files[app.dir+"/server.go"] = strings.NewReplacer("NAME", app.name, "IMPORT", app.imports).Replace(`package main
+import ("context"; "log"; holon "github.com/holon-sh/sdk-go"; _ "IMPORT")
+var app = holon.NewApp(holon.AppConfig{Name: "example.com/NAME", Version: "1.0.0", Description: "App"})
+var _ = app.Fn.Read("NAME_status", "Status.", func(context.Context, struct{}) (string, error) { return "", nil })
 func main() { log.Fatal(app.Serve(context.Background())) }
-`
+`)
 	}
-	leaf, err := json.Marshal(typegen.Metadata{Identity: typegen.Identity{Name: "example.com/leaf", Version: "1.0.0"}, Schema: &typegen.Contract{Tools: []typegen.Tool{{
-		Name: "ping", Input: json.RawMessage(`{"type":"object"}`), Output: json.RawMessage(`{"type":"object","properties":{"result":{"type":"string"}},"required":["result"]}`), Returns: "value",
-	}}}})
-	testfiles.OK(t, err)
-	requires := descriptor("middle", `"requires":{"leaf":{}}`)
-	testfiles.Write(t, root, map[string]string{
-		"services/holon.yaml": "apps:\n- {name: middle, path: .}\n- {name: leaf, path: leaf}\n",
-		"services/go.mod":     strings.Replace(mod("middle"), "modelcontextprotocol/go-sdk v1.9.1\n", "modelcontextprotocol/go-sdk v1.9.1 // indirect\n", 1),
-		"services/go.sum":     goSum, "services/server.json": requires, "services/server.go": middle("example.com/middle"),
-		"services/leaf/server.json": descriptor("leaf", ""), "services/leaf/" + typegen.ContractFile: string(leaf),
-		// The app's own manifest does not load, and its module and workspace are those of the parent.
-		"mono/holon.yaml": "apps:\n- {name: middle, path: middle}\n- {name: leaf, path: leaf}\n", "mono/middle/holon.yaml": "apps: {",
-		"mono/go.mod": mod("mono"), "mono/go.sum": goSum, "mono/middle/server.json": requires, "mono/middle/server.go": middle("example.com/mono"),
-		"mono/leaf/server.json": descriptor("leaf", ""), "mono/leaf/" + typegen.ContractFile: string(leaf),
-		"caller/holon.yaml": "apps:\n- {name: caller, path: .}\n- {name: leaf, path: wrong}\n", "caller/wrong/server.go": "package main\nfunc main() {}\n",
-		"caller/go.mod": mod("caller"), "caller/go.sum": goSum, "caller/caller.go": "package caller\n",
-	})
-	source := os.DirFS(filepath.Join(root, "services"))
-	before, err := fs.ReadFile(source, "go.mod")
-	testfiles.OK(t, err)
-
+	testfiles.Write(t, root, files)
 	t.Chdir(root)
 	t.Setenv("GOFLAGS", "-mod=mod")
-	for _, target := range []string{"./services", "./mono/middle"} {
-		var meta typegen.Metadata
-		out := run(t, false, "types", "generate", "--contract", target)
-		testfiles.OK(t, json.Unmarshal([]byte(out), &meta))
-		if meta.Identity.Name != "example.com/middle" || meta.Schema == nil || len(meta.Schema.Tools) != 1 || meta.Schema.Tools[0].Name != "relay" {
-			t.Fatalf("--contract %s = %s", target, out)
+	for dir, tool := range map[string]string{"shop": `"orders_status"`, "shop/stock": `"stock_status"`} {
+		if contract := run(t, false, "types", "generate", "--contract", dir); !strings.Contains(contract, tool) {
+			t.Errorf("contract of %s = %s", dir, contract)
 		}
 	}
-	run(t, false, "types", "generate", "-s", "./services", "./caller")
-	if !typegen.IsFile(filepath.Join(root, "caller", "holon", "middle", "functions.go")) {
-		t.Fatal("caller has no generated Go client for middle")
+	runFails(t, "dependency cycle", "types", "generate", "--contract", "loop/a")
+	run(t, false, "types", "generate", "-s", "shop", "caller")
+	if client := testfiles.Read(t, "caller", "holon/orders/client.go"); !strings.Contains(client, `"orders_status"`) {
+		t.Errorf("client of orders = %s", client)
 	}
-	after, err := fs.ReadFile(source, "go.mod")
-	testfiles.OK(t, err)
-	if _, err := fs.Stat(source, "holon"); !os.IsNotExist(err) || !bytes.Equal(before, after) {
-		t.Fatalf("reading services changed it: holon %v, go.mod\n%s", err, after)
+	if _, err := os.Stat("shop/holon"); !os.IsNotExist(err) || testfiles.Read(t, "shop", "go.mod") != files["shop/go.mod"] {
+		t.Errorf("reading shop changed it: %v", err)
 	}
 }
 
