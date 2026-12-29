@@ -63,7 +63,7 @@ var (
 	statusByCode                = map[string]int{
 		"not_found": http.StatusNotFound, "forbidden": http.StatusForbidden,
 		"invalid_request": http.StatusBadRequest, "conflict": http.StatusConflict,
-		"baseline_unknown": http.StatusConflict, "precondition_failed": http.StatusPreconditionFailed,
+		"precondition_failed":   http.StatusPreconditionFailed,
 		"precondition_required": http.StatusPreconditionRequired,
 	}
 )
@@ -791,6 +791,18 @@ func httpFailure(req *http.Request, response *http.Response, data []byte, token 
 	if message != "" && json.Unmarshal(data, &printed) == nil && (token == "" || !strings.Contains(printed.Output, token)) {
 		failure.Output = printed.Output
 	}
+	if code == "" && response.StatusCode == http.StatusUnprocessableEntity {
+		var sync runtimecontract.SyncReply
+		if json.Unmarshal(data, &sync) == nil && (sync.Error != "" || sync.Output != "") {
+			if token != "" && strings.Contains(sync.Error, token) {
+				sync.Error = ""
+			}
+			if token != "" && strings.Contains(sync.Output, token) {
+				sync.Output = ""
+			}
+			failure.Code, failure.Message, failure.Output = "unprocessable", cmp.Or(sync.Error, "build failed"), sync.Output
+		}
+	}
 	if location, err := response.Location(); err == nil && location.Host != req.URL.Host &&
 		(response.StatusCode == http.StatusMovedPermanently || response.StatusCode == http.StatusPermanentRedirect) {
 		failure.MovedTo, _ = protocol.CanonicalOrigin("https://" + location.Host)
@@ -800,31 +812,38 @@ func httpFailure(req *http.Request, response *http.Response, data []byte, token 
 
 // sendJSON posts body as JSON, or sends a GET without one.
 func (m *Client) sendJSON(ctx context.Context, host protocol.Host, path, token string, body, result any) error {
-	client, method, timeout := *m.httpClient, http.MethodGet, defaultHTTPTimeout
-	var content io.Reader
-	if body != nil {
-		data, _ := json.Marshal(body)
-		content, method, timeout, client.Timeout = bytes.NewReader(data), http.MethodPost, 5*time.Minute, 0
+	if body == nil {
+		return m.send(ctx, host, http.MethodGet, path, token, "", nil, 0, defaultHTTPTimeout, maxHTTPBody, result)
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	data, _ := json.Marshal(body)
+	return m.send(ctx, host, http.MethodPost, path, token, protocol.MIMEApplicationJSON, bytes.NewReader(data), int64(len(data)), 5*time.Minute, maxHTTPBody, result)
+}
+
+func (m *Client) send(ctx context.Context, host protocol.Host, method, endpoint, token, contentType string, body io.Reader, contentLength int64, timeout time.Duration, maxBytes int64, result any) error {
+	client := *m.httpClient
+	if method == http.MethodPost {
+		client.Timeout = 0
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	origin, _ := protocol.HostOrigin(m.baseURL, host, "")
-	request, err := http.NewRequestWithContext(ctx, method, origin+path, content)
+	request, err := http.NewRequestWithContext(reqCtx, method, origin+endpoint, body)
 	if err != nil {
 		return err
 	}
-	if body != nil {
-		request.Header.Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
+	if contentType != "" {
+		request.Header.Set(protocol.HeaderContentType, contentType)
+		request.ContentLength = contentLength
 	}
 	if uid := m.info.Installation.UID; uid != "" {
 		request.Header.Set(protocol.HeaderInstallationUID, uid)
 	}
 	response, err := client.Do(clientutil.Bearer(request, origin, token))
 	if err != nil {
-		return cmp.Or(ctx.Err(), err)
+		return cmp.Or(ctx.Err(), reqCtx.Err(), err)
 	}
 	defer response.Body.Close()
-	data, err := clientutil.ReadLimited(response.Body, maxHTTPBody)
+	data, err := clientutil.ReadLimited(response.Body, maxBytes)
 	switch {
 	case errors.Is(err, clientutil.ErrContentTooLarge):
 		return err

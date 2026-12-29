@@ -120,15 +120,17 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	config.output.status("", deployingApps, ansi.ProgramStateWorking)
 	options := config.buildOptions(manager, protocol.DevHost)
 	var session, stored protocol.SessionResponse
-	bases := map[string]baseOverlay{}
+	var saved map[string]heldSource
 	if devOpts.ttl == nil {
 		record := manager.sessionRecordPath(config.manifest, config.apps)
-		data, _ := os.ReadFile(record + basesSuffix)
-		_ = json.Unmarshal(data, &bases)
 		var renewed protocol.SessionResponse
 		if name, err := clientutil.ReadRegularFile(record, "", maxStateBytes); err == nil &&
 			manager.Call(ctx, protocol.DevHost, protocol.ToolRenewSession, protocol.SessionRequest{Session: string(name)}, &renewed) == nil {
 			session, stored = renewed, renewed
+			var state sessionState
+			if data, err := clientutil.ReadRegularFile(record+sentSuffix, "", maxStateBytes); err == nil && json.Unmarshal(data, &state) == nil && state.Session == session.UID {
+				saved = state.Sent
+			}
 		}
 	} else if devOpts.session != "" {
 		if stored, err = manager.Session(ctx, devOpts.session); err != nil && HTTPStatus(err) != http.StatusNotFound {
@@ -141,7 +143,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	}
 	dev := &devLoop{
 		buildOptions: options, originFlag: config.Auth.Origin, apps: config.apps, watch: config.watch, manifest: resolved, started: time.Now(),
-		session: session, attached: devOpts.ttl == nil, bases: bases, sent: map[string]heldSource{},
+		session: session, attached: devOpts.ttl == nil, sent: map[string]heldSource{},
 		dirty: map[string]bool{}, failed: map[string]bool{}, contracts: map[string]heldContract{},
 	}
 	if dev.unlock, err = lockSources(resolved); err != nil {
@@ -169,7 +171,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	var verified map[string]heldSource
 	stopVerify := func() {}
 	if dev.session.Name != "" {
-		verified, stopVerify = dev.startSourceVerify(ctx, stored.Apps, request.Apps)
+		verified, stopVerify = dev.startSourceVerify(ctx, saved, stored.Apps, request.Apps)
 		defer stopVerify()
 		err = dev.update(ctx, request)
 	} else if err = manager.Call(ctx, protocol.DevHost, protocol.ToolCreateSession, request, &dev.session); err == nil {
@@ -318,13 +320,15 @@ func runDeploy(ctx context.Context, stdout io.Writer, config commandConfig) erro
 		return err
 	}
 	desired.Revision = revision
-	for _, app := range desired.Apps {
+	deployed := make([]string, len(desired.Apps))
+	for i, app := range desired.Apps {
+		deployed[i] = app.Name
 		config.output.building(app.Name, "deploying")
 	}
 	accepted, err := replaceExecution(ctx, manager, protocol.ProductionName, current, desired)
 	var ready protocol.SessionResponse
 	if err == nil {
-		ready, err = waitSessionReady(ctx, manager, accepted, config.output)
+		ready, err = waitSessionReady(ctx, manager, accepted, config.output, deployed...)
 	}
 	if err != nil {
 		return err
@@ -372,13 +376,27 @@ func sourceRevision(ctx context.Context, apps []manifestApp) (*protocol.Revision
 	return &revision, nil
 }
 
-func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.SessionResponse, output *progressOutput) (protocol.SessionResponse, error) {
+func ownApps(apps []protocol.App) []protocol.App {
+	return slices.DeleteFunc(slices.Clone(apps), func(a protocol.App) bool { return a.Inherited })
+}
+
+func scopedApps(names []string, apps []protocol.App) []protocol.App {
+	return slices.DeleteFunc(ownApps(apps), func(a protocol.App) bool { return !slices.Contains(names, a.Name) })
+}
+
+// waitSessionReady fails if another deploy replaces the named apps, or any of the session's own apps when none are named.
+func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.SessionResponse, output *progressOutput, apps ...string) (protocol.SessionResponse, error) {
 	defer output.measure(accepted.Name, "rollout")()
 	session, compute := accepted, sessionCompute{}
+	scope := ownApps
+	if len(apps) != 0 {
+		scope = func(all []protocol.App) []protocol.App { return scopedApps(apps, all) }
+	}
+	expected := scope(accepted.Apps)
 	for {
-		replaced := len(protocol.ChangedApps(session.Apps, accepted.Apps)) != 0
-		if accepted.Operation != nil {
-			replaced = session.Operation == nil || session.Operation.ID != accepted.Operation.ID
+		replaced := len(protocol.ChangedApps(scope(session.Apps), expected)) != 0
+		if accepted.Operation != nil && session.Operation != nil {
+			replaced = session.Operation.ID != accepted.Operation.ID
 		}
 		if session.UID != accepted.UID || session.Generation < accepted.Generation || replaced {
 			return session, errors.New("deployment was superseded")
@@ -567,9 +585,6 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 	for _, app := range desired.Apps {
 		named, used = append(named, app.Name), append(append(used, app.Name), app.Requires...)
 	}
-	only := func(names []string, apps []protocol.App) []protocol.App {
-		return slices.DeleteFunc(slices.Clone(apps), func(a protocol.App) bool { return a.Inherited || !slices.Contains(names, a.Name) })
-	}
 	for range 3 {
 		input := protocol.UpdateSessionRequest{
 			Session: name, ExpectedRevision: current.Revision, CreateOnly: current.Revision == "", Desired: desired, Remove: remove,
@@ -591,7 +606,7 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		if current.UID != "" && latest.UID != current.UID {
 			return protocol.SessionResponse{}, errors.New("execution identity changed")
 		}
-		if len(protocol.ChangedApps(only(named, latest.Apps), desired.Apps)) == 0 {
+		if len(protocol.ChangedApps(scopedApps(named, latest.Apps), desired.Apps)) == 0 {
 			return retryOperation(ctx, manager, latest)
 		}
 		if !precondition {
@@ -600,7 +615,7 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		if baseline.Revision == "" {
 			return protocol.SessionResponse{}, errors.New("execution was created concurrently")
 		}
-		if concurrent := protocol.ChangedApps(only(used, baseline.Apps), only(used, latest.Apps)); len(concurrent) != 0 {
+		if concurrent := protocol.ChangedApps(scopedApps(used, baseline.Apps), scopedApps(used, latest.Apps)); len(concurrent) != 0 {
 			return protocol.SessionResponse{}, errors.New("another deploy changed " + strings.Join(concurrent, ", ") + " while this one was in progress")
 		}
 		current = latest
@@ -703,14 +718,23 @@ func (m *Client) DeleteSession(ctx context.Context, name, uid string, skip bool)
 	return errors.New("execution kept changing during deletion")
 }
 
+const progressHeartbeat = 15 * time.Second
+
 // progressRow is the latest that a command says of an app, or of itself under the name "".
 type progressRow struct {
 	message string
 	state   ansi.ProgramState
-	started time.Time
+	started time.Time // of an app, when its work began; of the command, when its message did
 }
 
 func (r progressRow) working() bool { return r.state == ansi.ProgramStateWorking }
+
+func (r progressRow) text() string {
+	if elapsed := time.Since(r.started).Truncate(time.Second); r.working() && elapsed >= time.Second {
+		return fmt.Sprintf("%s (%s)", r.message, elapsed)
+	}
+	return r.message
+}
 
 // progressOutput shows what a command does. On a terminal its rows stay below all that is printed, and elsewhere each
 // change of a row is a line.
@@ -728,32 +752,63 @@ type progressOutput struct {
 }
 
 func newProgressOutput(stdout, stderr io.Writer, verbose, json bool) (*progressOutput, io.Writer) {
-	o := &progressOutput{stderr: stderr, verbose: verbose, json: json, rows: map[string]progressRow{}, said: map[string]string{}}
-	_, outTerm := terminalFile(stdout)
-	errFile, errTerm := terminalFile(stderr)
-	if json || !outTerm || !errTerm {
+	o := &progressOutput{stderr: stderr, verbose: verbose, json: json, rows: map[string]progressRow{}, said: map[string]string{}, stop: make(chan struct{})}
+	if json {
 		return o, stdout
 	}
-	o.tty, o.stop = errFile, make(chan struct{})
-	_, _ = io.WriteString(o.tty, ansi.HideCursor+ansi.ClearProgramStatusID("holon"))
+	_, outTerm := terminalFile(stdout)
+	errFile, errTerm := terminalFile(stderr)
+	ticker := time.NewTicker(progressHeartbeat)
+	o.stderr = heartbeatWriter{stderr, ticker}
+	var out io.Writer = heartbeatWriter{stdout, ticker}
+	if outTerm && errTerm {
+		o.tty, out = errFile, o
+		ticker.Reset(time.Second / 12)
+		_, _ = io.WriteString(o.tty, ansi.HideCursor+ansi.ClearProgramStatusID("holon"))
+	}
 	o.spinner.Go(func() {
-		ticker := time.NewTicker(time.Second / 12)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-o.stop:
 				return
 			case <-ticker.C:
-				o.mu.Lock()
-				if slices.ContainsFunc(slices.Collect(maps.Values(o.rows)), progressRow.working) {
-					o.frame = (o.frame + 1) % len(spinnerFrames)
-					o.render("", "")
-				}
-				o.mu.Unlock()
+				o.tick()
 			}
 		}
 	})
-	return o, o
+	return o, out
+}
+
+// heartbeatWriter puts off the next heartbeat whenever something is written.
+type heartbeatWriter struct {
+	io.Writer
+	ticker *time.Ticker
+}
+
+func (w heartbeatWriter) Write(data []byte) (int, error) {
+	w.ticker.Reset(progressHeartbeat)
+	return w.Writer.Write(data)
+}
+
+func (o *progressOutput) tick() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.tty != nil {
+		if slices.ContainsFunc(slices.Collect(maps.Values(o.rows)), progressRow.working) {
+			o.frame = (o.frame + 1) % len(spinnerFrames)
+			o.render("", "")
+		}
+		return
+	}
+	for _, name := range slices.Sorted(maps.Keys(o.rows)) {
+		if row := o.rows[name]; row.working() {
+			_, _ = io.WriteString(o.stderr, progressLine(name, row.text()))
+			if name == "" {
+				return
+			}
+		}
+	}
 }
 
 func terminalFile(stream any) (*os.File, bool) {
@@ -786,7 +841,7 @@ func (o *progressOutput) render(scrollback, osc string) {
 	var apps, command string
 	for _, name := range slices.Sorted(maps.Keys(o.rows)) {
 		row := o.rows[name]
-		line := cmp.Or(glyphs[row.state], " ") + " " + progressLine(name, row.message)
+		line := cmp.Or(glyphs[row.state], " ") + " " + progressLine(name, row.text())
 		if name != "" {
 			apps += "  " + line
 		} else if row.message != "" {
@@ -833,7 +888,7 @@ func (o *progressOutput) set(name, message string, state ansi.ProgramState, deta
 	defer o.mu.Unlock()
 	last, shown := o.rows[name]
 	row := progressRow{message, state, last.started}
-	if row.working() && !last.working() {
+	if row.working() && (!last.working() || name == "" && row.message != last.message) {
 		row.started = time.Now()
 	}
 	if shown && row == last && detail == "" {
@@ -966,11 +1021,11 @@ func (o *progressOutput) endpoints(stdout io.Writer, heading string, manager *Cl
 }
 
 func (o *progressOutput) finish(err error, message string) {
+	close(o.stop)
+	o.spinner.Wait()
 	if o.tty == nil {
 		return
 	}
-	close(o.stop)
-	o.spinner.Wait()
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	last := progressRow{message: message, state: ansi.ProgramStateDone}
