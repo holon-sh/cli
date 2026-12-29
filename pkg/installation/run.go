@@ -693,14 +693,23 @@ func (m *Client) DeleteSession(ctx context.Context, name, uid string, skip bool)
 	return errors.New("execution kept changing during deletion")
 }
 
+const progressHeartbeat = 15 * time.Second
+
 // progressRow is the latest that a command says of an app, or of itself under the name "".
 type progressRow struct {
 	message string
 	state   ansi.ProgramState
-	started time.Time
+	started time.Time // of an app, when its work began; of the command, when its message did
 }
 
 func (r progressRow) working() bool { return r.state == ansi.ProgramStateWorking }
+
+func (r progressRow) text() string {
+	if elapsed := time.Since(r.started).Truncate(time.Second); r.working() && elapsed >= time.Second {
+		return fmt.Sprintf("%s (%s)", r.message, elapsed)
+	}
+	return r.message
+}
 
 // progressOutput shows what a command does. On a terminal its rows stay below all that is printed, and elsewhere each
 // change of a row is a line.
@@ -718,32 +727,63 @@ type progressOutput struct {
 }
 
 func newProgressOutput(stdout, stderr io.Writer, verbose, json bool) (*progressOutput, io.Writer) {
-	o := &progressOutput{stderr: stderr, verbose: verbose, json: json, rows: map[string]progressRow{}, said: map[string]string{}}
-	_, outTerm := terminalFile(stdout)
-	errFile, errTerm := terminalFile(stderr)
-	if json || !outTerm || !errTerm {
+	o := &progressOutput{stderr: stderr, verbose: verbose, json: json, rows: map[string]progressRow{}, said: map[string]string{}, stop: make(chan struct{})}
+	if json {
 		return o, stdout
 	}
-	o.tty, o.stop = errFile, make(chan struct{})
-	_, _ = io.WriteString(o.tty, ansi.HideCursor+ansi.ClearProgramStatusID("holon"))
+	_, outTerm := terminalFile(stdout)
+	errFile, errTerm := terminalFile(stderr)
+	ticker := time.NewTicker(progressHeartbeat)
+	o.stderr = heartbeatWriter{stderr, ticker}
+	var out io.Writer = heartbeatWriter{stdout, ticker}
+	if outTerm && errTerm {
+		o.tty, out = errFile, o
+		ticker.Reset(time.Second / 12)
+		_, _ = io.WriteString(o.tty, ansi.HideCursor+ansi.ClearProgramStatusID("holon"))
+	}
 	o.spinner.Go(func() {
-		ticker := time.NewTicker(time.Second / 12)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-o.stop:
 				return
 			case <-ticker.C:
-				o.mu.Lock()
-				if slices.ContainsFunc(slices.Collect(maps.Values(o.rows)), progressRow.working) {
-					o.frame = (o.frame + 1) % len(spinnerFrames)
-					o.render("", "")
-				}
-				o.mu.Unlock()
+				o.tick()
 			}
 		}
 	})
-	return o, o
+	return o, out
+}
+
+// heartbeatWriter puts off the next heartbeat whenever something is written.
+type heartbeatWriter struct {
+	io.Writer
+	ticker *time.Ticker
+}
+
+func (w heartbeatWriter) Write(data []byte) (int, error) {
+	w.ticker.Reset(progressHeartbeat)
+	return w.Writer.Write(data)
+}
+
+func (o *progressOutput) tick() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.tty != nil {
+		if slices.ContainsFunc(slices.Collect(maps.Values(o.rows)), progressRow.working) {
+			o.frame = (o.frame + 1) % len(spinnerFrames)
+			o.render("", "")
+		}
+		return
+	}
+	for _, name := range slices.Sorted(maps.Keys(o.rows)) {
+		if row := o.rows[name]; row.working() {
+			_, _ = io.WriteString(o.stderr, progressLine(name, row.text()))
+			if name == "" {
+				return
+			}
+		}
+	}
 }
 
 func terminalFile(stream any) (*os.File, bool) {
@@ -776,7 +816,7 @@ func (o *progressOutput) render(scrollback, osc string) {
 	var apps, command string
 	for _, name := range slices.Sorted(maps.Keys(o.rows)) {
 		row := o.rows[name]
-		line := cmp.Or(glyphs[row.state], " ") + " " + progressLine(name, row.message)
+		line := cmp.Or(glyphs[row.state], " ") + " " + progressLine(name, row.text())
 		if name != "" {
 			apps += "  " + line
 		} else if row.message != "" {
@@ -823,7 +863,7 @@ func (o *progressOutput) set(name, message string, state ansi.ProgramState, deta
 	defer o.mu.Unlock()
 	last, shown := o.rows[name]
 	row := progressRow{message, state, last.started}
-	if row.working() && !last.working() {
+	if row.working() && (!last.working() || name == "" && row.message != last.message) {
 		row.started = time.Now()
 	}
 	if shown && row == last && detail == "" {
@@ -956,11 +996,11 @@ func (o *progressOutput) endpoints(stdout io.Writer, heading string, manager *Cl
 }
 
 func (o *progressOutput) finish(err error, message string) {
+	close(o.stop)
+	o.spinner.Wait()
 	if o.tty == nil {
 		return
 	}
-	close(o.stop)
-	o.spinner.Wait()
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	last := progressRow{message: message, state: ansi.ProgramStateDone}

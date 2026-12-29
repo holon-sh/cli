@@ -422,11 +422,19 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					}
 					writeJSON(w, created)
 				}, protocol.ToolCreateSession)
-				h.control.onMatch(map[string]string{"session": "gentle-otter-482"}, func(w http.ResponseWriter, _ *http.Request) {
+				h.control.onMatch(map[string]string{"session": "gentle-otter-482"}, func(w http.ResponseWriter, r *http.Request) {
+					if toolArgs(r)["revision"] != nil {
+						time.Sleep(20 * time.Second)
+					}
 					ready := created
 					ready.Endpoints = []protocol.SessionEndpoint{{Name: "echo", URL: "https://preview.example/mcp/echo"}}
 					ready.Conditions = []protocol.Condition{{Type: protocol.ConditionReady, Status: "True"}}
 					switch tc.name {
+					case "ready":
+						if toolArgs(r)["revision"] == "1" {
+							ready.Revision, ready.Operation = "2", &protocol.LifecycleOperation{ID: "pre-deploy"}
+							ready.Lifecycle = &protocol.LifecycleStatus{ID: "pre-deploy", Hook: "pre-deploy", App: "echo"}
+						}
 					case "cancelled startup":
 						cancel()
 						ready.Conditions = nil
@@ -443,6 +451,7 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					deleted.Store(true)
 					writeJSON(w, protocol.DeleteSessionResult{Deleted: true})
 				}, protocol.ToolDeleteSession)
+				h.control.on(func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, struct{}{}) }, protocol.ToolAuthorizeLifecycle)
 				h.mux.HandleFunc("HEAD /echo/", func(w http.ResponseWriter, r *http.Request) {
 					if r.Header.Get("Authorization") != "Bearer access-token" {
 						w.WriteHeader(http.StatusUnauthorized)
@@ -474,12 +483,12 @@ func TestDetachedDevLifecycle(t *testing.T) {
 						!reflect.DeepEqual(result.Pages, []protocol.SessionEndpoint{{Name: "echo", URL: audience + "/echo/"}}) {
 						t.Fatalf("detached JSON = %+v", result)
 					}
-					if building, ready := `{"app":"echo","state":"building"}`+"\n", `{"app":"echo","state":"ready","seconds":`; !strings.Contains(progress.String(), building) || !strings.Contains(progress.String(), ready) {
+					if building, ready := `{"app":"echo","state":"building"}`+"\n", `{"app":"echo","state":"ready","seconds":`; !strings.Contains(progress.String(), building) || !strings.Contains(progress.String(), ready) || strings.Contains(progress.String(), "(15s)") {
 						t.Fatalf("progress = %s", progress.String())
 					}
 				default:
-					if err != nil || !strings.Contains(output.String(), "Expires  2030-01-02T00:00:00Z") {
-						t.Fatalf("detached session = %v, output=%s", err, output.String())
+					if err != nil || !strings.Contains(output.String(), "Expires  2030-01-02T00:00:00Z") || !strings.Contains(progress.String(), "Running pre-deploy for echo (15s)\n") {
+						t.Fatalf("detached session = %v, output=%s, progress=%s", err, output.String(), progress.String())
 					}
 				}
 				if deleted.Load() != (tc.name == "cancelled startup") {
