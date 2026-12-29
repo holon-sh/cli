@@ -483,9 +483,7 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 			if _, err := pathAppConsumer(*app); err != nil {
 				return protocol.AppsRequest{}, err
 			}
-			if err := checkSource(*app, parent, func() (fs.FS, error) {
-				return typegen.ValidateSource(app.Name, app.Path)
-			}); err != nil {
+			if _, err := checkSource(*app, parent, ""); err != nil {
 				return protocol.AppsRequest{}, err
 			}
 		}
@@ -555,12 +553,8 @@ func prepareContracts(ctx context.Context, apps []manifestApp, deployed []protoc
 			return nil, fmt.Errorf("%s: holon deploy builds source apps in the installation's registry, which this installation turns off; ship it as an image: app", app.Name)
 		}
 		root := filepath.Join(bs.snapDir, "sources", app.Name)
-		var fp string
-		if err := checkSource(*app, bs.snapDir, func() (fs.FS, error) {
-			var err error
-			fp, err = typegen.SnapshotSource(app.Name, app.Path, root)
-			return os.DirFS(root), err
-		}); err != nil {
+		fp, err := checkSource(*app, bs.snapDir, root)
+		if err != nil {
 			return nil, err
 		}
 		bs.sources[app.Name] = &sourceBuild{app: app, root: root, fingerprint: fp}
@@ -1049,18 +1043,24 @@ func snapshotSource(app manifestApp, destination string) (string, error) {
 	return typegen.SnapshotSource(app.Name, app.Path, destination)
 }
 
-func checkSource(app manifestApp, snapDir string, open func() (fs.FS, error)) error {
-	if err := checkSourceContext(app, snapDir); err != nil {
-		return err
+func checkSource(app manifestApp, snapDir, destination string) (fp string, err error) {
+	if err = checkSourceContext(app, snapDir); err != nil {
+		return "", err
 	}
-	fsys, err := open()
+	var fsys fs.FS
+	if destination != "" {
+		fp, err = typegen.SnapshotSource(app.Name, app.Path, destination)
+		fsys = os.DirFS(destination)
+	} else {
+		fsys, err = typegen.ValidateSource(app.Name, app.Path)
+	}
 	if err == nil {
 		_, err = hookartifact.Discover(fsys)
 	}
 	if err == nil {
 		err = checkSourceEntry(app, fsys)
 	}
-	return err
+	return fp, err
 }
 
 func checkSourceEntry(app manifestApp, fsys fs.FS) error {

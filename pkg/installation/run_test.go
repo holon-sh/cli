@@ -45,18 +45,16 @@ func TestRunPreparationFailures(t *testing.T) {
 		{name: "start script", command: "dev", pkg: `{"private":true,"main":"index.js"}`},
 		{name: "ignored entry", command: "dev", files: map[string]string{".gitignore": "server.js\n"}, want: "ship it as an image"},
 		{name: "invalid hook", command: "dev", files: map[string]string{".dockerignore": "hooks\n!hooks/bad.sh\n", "hooks/bad.sh": "#!/bin/sh\n"}, want: "unsupported hook file"},
-		{name: "unreadable source", command: "dev", setup: func(t *testing.T, root string) {
+		{name: "unreadable source", command: "dev", files: map[string]string{"asset.bin": "secret"}, setup: func(t *testing.T, root string) {
 			if os.Geteuid() == 0 {
 				t.Skip("root ignores read permissions")
 			}
 			asset := filepath.Join(root, "asset.bin")
-			ok(t, os.WriteFile(asset, []byte("secret"), 0o600))
 			ok(t, os.Chmod(asset, 0))
 			t.Cleanup(func() { _ = os.Chmod(asset, 0o600) })
 		}},
-		{name: "symlinked package", command: "dev", want: "ship it as an image", setup: func(t *testing.T, root string) {
+		{name: "symlinked package", command: "dev", files: map[string]string{"config.json": `{"private":true,"main":"index.js"}`}, want: "ship it as an image", setup: func(t *testing.T, root string) {
 			ok(t, os.Remove(filepath.Join(root, "package.json")))
-			testfiles.Write(t, root, map[string]string{"config.json": `{"private":true,"main":"index.js"}`})
 			target := "config.json"
 			if _, err := os.Stat(filepath.Join(root, "CONFIG.json")); err == nil {
 				target = "CONFIG.json"
@@ -888,8 +886,18 @@ var app = holon.NewApp(holon.AppConfig{PageDir: "dist"})
 
 func TestDevPreflight(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		root := t.TempDir()
-		testfiles.Write(t, root, map[string]string{"package.json": sourcePackage, "server.js": "export const mcp = 1"})
+		root, notADir := t.TempDir(), filepath.Join(t.TempDir(), "not-a-dir")
+		ok(t, os.WriteFile(notADir, nil, 0o600))
+		testfiles.Write(t, root, map[string]string{
+			"server.js": "export const mcp = 1", ".dockerignore": "hooks/bad.sh\nhooks/POST-DEPLOY.PY\n",
+			"scripts/bad.sh": "#!/bin/sh\n", "hooks/post-deploy.py": "def run() -> None:\n    pass\n",
+			"frontend/.git/HEAD": "ref: refs/heads/main\n", "frontend/package.json": `{"private":true,"scripts":{"start":"node index.js"}}`,
+		})
+		ok(t, os.Link(filepath.Join(root, "scripts/bad.sh"), filepath.Join(root, "hooks/bad.sh")))
+		if err := os.Link(filepath.Join(root, "hooks/post-deploy.py"), filepath.Join(root, "hooks/POST-DEPLOY.PY")); err != nil && !errors.Is(err, os.ErrExist) {
+			t.Fatal(err)
+		}
+		ok(t, os.Symlink("frontend/package.json", filepath.Join(root, "package.json")))
 		h := newRunHarness(t)
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
@@ -900,28 +908,14 @@ func TestDevPreflight(t *testing.T) {
 			writeJSON(w, protocol.SessionResponse{Name: "s-1", UID: "uid-1", Revision: "1"})
 		}, protocol.ToolCreateSession)
 		h.start(t)
-		notADir := filepath.Join(t.TempDir(), "not-a-dir")
-		ok(t, os.WriteFile(notADir, nil, 0o600))
-		t.Setenv("TMPDIR", notADir)
-		if err := executeCommand(ctx, []string{"dev", "alpha=" + root}, nil, nil, h.run); err == nil || created.Load() != 0 {
-			t.Fatalf("unusable TMPDIR: err=%v created=%d", err, created.Load())
-		}
-		t.Setenv("TMPDIR", t.TempDir())
-		ok(t, os.Remove(filepath.Join(root, "package.json")))
-		testfiles.Write(t, root, map[string]string{
-			".dockerignore":         "hooks/bad.sh\nhooks/POST-DEPLOY.PY\n",
-			"scripts/bad.sh":        "#!/bin/sh\n",
-			"hooks/post-deploy.py":  "def run() -> None:\n    pass\n",
-			"frontend/.git/HEAD":    "ref: refs/heads/main\n",
-			"frontend/package.json": `{"private":true,"scripts":{"start":"node index.js"}}`,
-		})
-		ok(t, os.Link(filepath.Join(root, "scripts/bad.sh"), filepath.Join(root, "hooks/bad.sh")))
-		if err := os.Link(filepath.Join(root, "hooks/post-deploy.py"), filepath.Join(root, "hooks/POST-DEPLOY.PY")); err != nil && !errors.Is(err, os.ErrExist) {
-			t.Fatal(err)
-		}
-		ok(t, os.Symlink("frontend/package.json", filepath.Join(root, "package.json")))
-		if err := executeCommand(ctx, []string{"dev", "alpha=" + root}, nil, nil, h.run); created.Load() != 1 {
-			t.Fatalf("dev preflight with excluded links: err=%v created=%d", err, created.Load())
+		for _, tc := range []struct {
+			tmpDir string
+			want   int32
+		}{{notADir, 0}, {t.TempDir(), 1}} {
+			t.Setenv("TMPDIR", tc.tmpDir)
+			if err := executeCommand(ctx, []string{"dev", "alpha=" + root}, nil, nil, h.run); (tc.want == 0 && err == nil) || created.Load() != tc.want {
+				t.Fatalf("TMPDIR=%s: err=%v created=%d", tc.tmpDir, err, created.Load())
+			}
 		}
 	})
 }

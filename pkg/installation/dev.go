@@ -273,7 +273,7 @@ type devLoop struct {
 	dirty, failed      map[string]bool
 	contracts          map[string]heldContract
 	unlock             func()
-	digests            *digestCache
+	digests            digestCache
 }
 
 type heldContract struct {
@@ -311,7 +311,7 @@ func (d *devLoop) markBuilding(apps []protocol.App) {
 }
 
 func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
-	watcher, err := newDevWatcher(d.manifest, d.watch, d.output, d.digests)
+	watcher, err := newDevWatcher(d.manifest, d.watch, d.output, &d.digests)
 	if err != nil {
 		return err
 	}
@@ -377,7 +377,7 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 		case change := <-changes:
 			stopRead()
 			if d.rebuild(ctx, change) {
-				next, err := newDevWatcher(d.manifest, d.watch, d.output, d.digests)
+				next, err := newDevWatcher(d.manifest, d.watch, d.output, &d.digests)
 				if err != nil {
 					return err
 				}
@@ -760,12 +760,11 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	if err != nil {
 		return false, err
 	}
-	root := app.Path
-	staged, err := stageDevSource(ctx, app, prepared, own == d.contracts[app.Name].served, d.digests)
+	staged, err := stageDevSource(ctx, app, prepared, own == d.contracts[app.Name].served, &d.digests)
 	if err != nil {
 		return false, err
 	}
-	defer staged.cleanup()
+	defer staged.close()
 	if err := checkSourceEntry(app, staged.fsys); err != nil {
 		return false, err
 	}
@@ -800,7 +799,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	delete(d.sent, app.Name)
 	result, err := d.send(ctx, app.Name, files, &reload)
 	if err != nil {
-		if targets, _ := typegen.DeclaredTargets(root); own == d.contracts[app.Name].served && reload.Page && reload.Mount == "" && last.started != fp && slices.Contains(targets, typegen.TargetUI) {
+		if targets, _ := typegen.DeclaredTargets(app.Path); own == d.contracts[app.Name].served && reload.Page && reload.Mount == "" && last.started != fp && slices.Contains(targets, typegen.TargetUI) {
 			_, alone := d.reloadApp(ctx, app, nil)
 			err = cmp.Or(alone, err)
 		}
