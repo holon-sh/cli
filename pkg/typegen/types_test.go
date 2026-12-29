@@ -721,6 +721,9 @@ func main() { log.Fatal(run(context.Background())) }
 		server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 			return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 				res, err := next(ctx, method, req)
+				if asked, ok := req.(*mcp.ListToolsRequest); ok && (asked.ClientCapabilities().Extensions["io.modelcontextprotocol/tasks"] == nil || asked.ClientCapabilities().Elicitation == nil) {
+					return &mcp.ListToolsResult{Tools: []*mcp.Tool{{Name: "export", InputSchema: tagsInput, OutputSchema: tagsInput}}}, nil
+				}
 				if err == nil && method == "tools/call" {
 					return &taskResult{ResultType: "task", TaskID: "export:1:raw", Status: "working", CreatedAt: "2026-01-01T00:00:00Z", LastUpdatedAt: "2026-01-01T00:00:00Z"}, nil
 				}
