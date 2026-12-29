@@ -584,43 +584,38 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 			return retryOperation(ctx, manager, accepted)
 		}
 		status := HTTPStatus(err)
-		conflict := status == http.StatusConflict
-		retryable := conflict || status == http.StatusPreconditionFailed
-		if status != 0 && !retryable && status < 500 {
+		conflict, unknown := status == http.StatusConflict, status == 0 || status >= 500
+		if !conflict && !unknown && status != http.StatusPreconditionFailed {
 			return protocol.SessionResponse{}, err
 		}
-		latest, readErr := manager.Session(ctx, name)
-		if readErr != nil {
-			return protocol.SessionResponse{}, errors.Join(err, readErr)
-		}
+		var latest protocol.SessionResponse
 		for {
+			answer, readErr := manager.awaitSession(ctx, name, latest.Revision)
+			if readErr != nil {
+				return protocol.SessionResponse{}, errors.Join(err, readErr)
+			}
+			latest = answer.SessionResponse
 			if current.UID != "" && latest.UID != current.UID {
 				return protocol.SessionResponse{}, errors.New("execution identity changed")
 			}
 			if !conflict || !lifecyclePending(latest) || lifecycleFailed(latest) {
 				break
 			}
-			next, waitErr := manager.awaitSession(ctx, name, latest.Revision)
-			if waitErr != nil {
-				return protocol.SessionResponse{}, waitErr
-			}
-			latest = next.SessionResponse
 		}
 		if conflict && (lifecycleFailed(latest) || latest.Revision == current.Revision) {
 			return protocol.SessionResponse{}, err
 		}
+		live := len(protocol.ChangedApps(scopedApps(named, latest.Apps), desired.Apps)) == 0
 		concurrent := protocol.ChangedApps(scopedApps(used, baseline.Apps), scopedApps(used, latest.Apps))
-		requiredChanged := conflict && slices.ContainsFunc(concurrent, func(app string) bool { return !slices.Contains(named, app) })
-		if !requiredChanged && len(protocol.ChangedApps(scopedApps(named, latest.Apps), desired.Apps)) == 0 {
+		requiredChanged := slices.ContainsFunc(concurrent, func(app string) bool { return !slices.Contains(named, app) })
+		switch {
+		case live && (unknown || !requiredChanged):
 			return retryOperation(ctx, manager, latest)
-		}
-		if !retryable {
+		case unknown:
 			return protocol.SessionResponse{}, errors.New("replacement outcome conflicts with current desired state")
-		}
-		if baseline.Revision == "" {
+		case baseline.Revision == "":
 			return protocol.SessionResponse{}, errors.New("execution was created concurrently")
-		}
-		if len(concurrent) != 0 {
+		case len(concurrent) != 0:
 			return protocol.SessionResponse{}, errors.New("another deploy changed " + strings.Join(concurrent, ", ") + " while this one was in progress")
 		}
 		current = latest
