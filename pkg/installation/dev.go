@@ -310,8 +310,9 @@ func (s *heldSource) UnmarshalJSON(data []byte) error {
 }
 
 type sessionState struct {
-	Session string
-	Sent    map[string]heldSource
+	Session    string
+	Generation int64
+	Sent       map[string]heldSource
 }
 
 type sessionRead struct {
@@ -488,9 +489,12 @@ func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 
 func (d *devLoop) recordSession() {
 	record := d.manager.sessionRecordPath(d.manifest, d.apps)
-	sent := maps.Clone(d.sent)
-	maps.DeleteFunc(sent, func(_ string, s heldSource) bool { return s.source == "" || s.mount != "" })
-	state, _ := json.Marshal(sessionState{Session: d.session.UID, Sent: sent})
+	var sent map[string]heldSource
+	if !d.rollout {
+		sent = maps.Clone(d.sent)
+		maps.DeleteFunc(sent, func(_ string, s heldSource) bool { return s.source == "" || s.mount != "" })
+	}
+	state, _ := json.Marshal(sessionState{Session: d.session.UID, Generation: d.session.Generation, Sent: sent})
 	_ = writePrivateFile(record+sentSuffix, true, state)
 	_ = writePrivateFile(record, true, []byte(d.session.Name))
 }
@@ -1184,11 +1188,11 @@ func (m *Client) postSync(ctx context.Context, session, app string, archive pack
 	return reply, m.send(ctx, protocol.DevHost, http.MethodPost, endpoint, token, runtimecontract.SourceMediaType, body, archive.Size, 5*time.Minute, maxHTTPBody, &reply)
 }
 
-func (d *devLoop) startSourceVerify(ctx context.Context, stored, desired []protocol.App) (map[string]heldSource, func()) {
-	current := slices.DeleteFunc(slices.Clone(stored), func(a protocol.App) bool { return a.Inherited })
+func (d *devLoop) startSourceVerify(ctx context.Context, desired []protocol.App) (map[string]heldSource, func()) {
+	current := slices.DeleteFunc(slices.Clone(d.session.Apps), func(a protocol.App) bool { return a.Inherited })
 	data, _ := clientutil.ReadRegularFile(d.manager.sessionRecordPath(d.manifest, d.apps)+sentSuffix, "", maxHTTPBody)
 	var state sessionState
-	if len(protocol.ChangedApps(current, desired)) != 0 || json.Unmarshal(data, &state) != nil || state.Session != d.session.UID {
+	if len(protocol.ChangedApps(current, desired)) != 0 || json.Unmarshal(data, &state) != nil || state.Session != d.session.UID || state.Generation != d.session.Generation {
 		return nil, func() {}
 	}
 	token, err := d.manager.bearerToken(ctx, "")

@@ -170,14 +170,14 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	var verified map[string]heldSource
 	stopVerify := func() {}
 	if dev.session.Name != "" {
-		verified, stopVerify = dev.startSourceVerify(ctx, stored.Apps, request.Apps)
+		verified, stopVerify = dev.startSourceVerify(ctx, request.Apps)
 		defer stopVerify()
 		err = dev.update(ctx, request)
 	} else if err = manager.Call(ctx, protocol.DevHost, protocol.ToolCreateSession, request, &dev.session); err == nil {
+		dev.markBuilding(request.Apps)
 		if dev.attached {
 			dev.recordSession()
 		}
-		dev.markBuilding(request.Apps)
 		err = printSession(dev.session.Name)
 	} else if status := HTTPStatus(err); status < http.StatusBadRequest || status >= http.StatusInternalServerError {
 		console, _ := protocol.HostOrigin(manager.baseURL, protocol.ConsoleHost, "")

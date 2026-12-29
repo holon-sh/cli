@@ -729,6 +729,7 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 		{name: "a changed manifest is reloaded", between: func(f *reloadFixture) {
 			testfiles.Write(f.t, f.root, map[string]string{manifestFileName: alphaManifest + "  mount: /docs\n"})
 		}, reloads: 1, serving: "alpha/docs linear"},
+		{name: "a session updated while stopped is reloaded", between: func(f *reloadFixture) { f.generation++ }, reloads: 1},
 		{name: "a session updated on the server is reloaded", between: func(f *reloadFixture) { f.bumpGeneration = true }, reloads: 1},
 		{name: "an app changed by another client is reloaded", between: func(f *reloadFixture) {
 			other := f.running["alpha"]
@@ -748,10 +749,12 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withReload(t, !tc.unready, []map[string]string{tc.files}, func(t *testing.T, f *reloadFixture) {
-				if !tc.unready {
+				if tc.unready {
+					tc.between(f)
+				} else {
 					ok(t, f.stop())
+					f.update(func() { tc.between(f) })
 				}
-				tc.between(f)
 				var contractsBefore int
 				f.lock(func() { contractsBefore = f.contracts })
 				sent := len(f.reloadRequests())
