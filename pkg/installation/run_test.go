@@ -330,6 +330,64 @@ func TestConcurrentProductionChanges(t *testing.T) {
 	}
 }
 
+func TestUpdateConflictAwaitsAuthorization(t *testing.T) {
+	const waiting, running = "WaitingForAuthorization", "Running"
+	for _, tc := range []struct {
+		name, phase string
+		status      int
+		polls       int
+		want        string
+	}{
+		{"our own deploy", waiting, 200, -1, "<nil>"},
+		{"a deploy its owner authorizes", waiting, 403, 1, "<nil>"},
+		{"a long hook of another owner", running, 403, 3, "<nil>"},
+		{"a deploy its owner abandoned", waiting, 403, -1, "Conflict\nForbidden"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+				defer cancel()
+				production := protocol.SessionResponse{
+					Name: protocol.ProductionName, UID: "production-uid", Revision: "1",
+					Apps:      []protocol.App{{Name: "hosted", Remote: &protocol.Remote{URL: "https://example.com/mcp"}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{OAuth: &protocol.OAuthRequirement{}}}}},
+					Operation: &protocol.LifecycleOperation{ID: "op"}, Lifecycle: &protocol.LifecycleStatus{ID: "op", Hook: "pre-deploy", Phase: tc.phase},
+				}
+				finish := func() {
+					production.Revision, production.Lifecycle = "2", &protocol.LifecycleStatus{ID: "op", Phase: protocol.PhaseSucceeded}
+				}
+				polls := 0
+				h := newRunHarness(t)
+				h.control.on(func(w http.ResponseWriter, r *http.Request) {
+					if toolArgs(r)["revision"] == production.Revision {
+						time.Sleep(sessionWait)
+						if polls++; polls == tc.polls {
+							finish()
+						}
+					}
+					writeJSON(w, production)
+				}, protocol.ToolGetSession)
+				h.control.on(func(w http.ResponseWriter, _ *http.Request) {
+					if tc.status == http.StatusOK {
+						finish()
+					}
+					w.WriteHeader(tc.status)
+					writeJSON(w, struct{}{})
+				}, protocol.ToolAuthorizeLifecycle)
+				h.control.on(func(w http.ResponseWriter, _ *http.Request) {
+					if production.Revision == "1" {
+						w.WriteHeader(http.StatusConflict)
+					}
+					writeJSON(w, production)
+				}, protocol.ToolUpdateSession)
+				h.start(t)
+				if err := executeCommand(ctx, strings.Fields("access set hosted oauth v3 --env prod"), nil, nil, h.run); fmt.Sprint(err) != tc.want {
+					t.Fatalf("err = %v, want %s", err, tc.want)
+				}
+			})
+		})
+	}
+}
+
 func TestUpdateConflicts(t *testing.T) {
 	app := func(name, scope string, requires ...string) protocol.App {
 		return protocol.App{Name: name, Remote: &protocol.Remote{URL: "https://example.com/mcp"}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{OAuth: &protocol.OAuthRequirement{Scopes: []string{scope}}}}, Requires: requires}
