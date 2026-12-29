@@ -15,6 +15,7 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
+	"unicode"
 
 	"github.com/spf13/cobra"
 	"go.yaml.in/yaml/v4"
@@ -324,32 +325,31 @@ func newValuesCommand(config *commandConfig, kind, sample string, set *cobra.Com
 	list := withScope(&cobra.Command{
 		Use: "list [APP]", Short: "list " + kind + " values", Args: cobra.MaximumNArgs(1),
 		Example: scopedExample("List the "+kind+" values for development", "holon "+kind+" list"),
-	}, func(cmd *cobra.Command, _ []string, scope configurationScope) error {
-		app := cmd.Flags().Arg(0)
-		if app != "" && !protocol.ValidAppName(app) {
-			return fmt.Errorf("invalid app name %q", app)
+	}, func(cmd *cobra.Command, args []string, scope configurationScope) error {
+		if len(args) > 0 && !protocol.ValidAppName(args[0]) {
+			return fmt.Errorf("invalid app name %q", args[0])
 		}
 		return withClient(cmd, config, func(manager *Client) error {
 			var listed protocol.ConfigValues
 			if err := manager.Call(cmd.Context(), ControlPlane(string(scope)), protocol.ToolListValues, struct{}{}, &listed); err != nil {
 				return err
 			}
-			columns := func(val string, cols ...string) string {
-				if kind == "config" {
-					cols = slices.Insert(cols, 3, val)
+			row := func(cols ...string) string {
+				if kind != "config" {
+					cols = slices.Delete(cols, 3, 4)
+				}
+				for i, c := range cols {
+					if strings.ContainsFunc(c, unicode.IsControl) {
+						cols[i] = strconv.Quote(c)
+					}
 				}
 				return strings.Join(cols, "\t")
 			}
-			return writeTable(cmd.OutOrStdout(), columns("VALUE", "SCOPE", "APP", "VARIABLE", "UPDATED", "UPDATED BY"), func(table io.Writer) {
+			return writeTable(cmd.OutOrStdout(), row("SCOPE", "APP", "VARIABLE", "VALUE", "UPDATED", "UPDATED BY"), func(table io.Writer) {
 				for _, v := range listed.Values {
-					if v.Kind != kind || app != "" && !slices.Contains(v.Apps, app) || scope.session() != "" && v.Session != scope.session() {
-						continue
+					if v.Kind == kind && (len(args) == 0 || slices.Contains(v.Apps, args[0])) && (scope == "" || v.Session == scope.session()) {
+						_, _ = fmt.Fprintln(table, row(cmp.Or(v.Session, string(scope), "development"), cmp.Or(strings.Join(v.Apps, ","), "-"), v.Variable, *cmp.Or(v.Value, new("")), cmp.Or(v.UpdatedAt, "-"), cmp.Or(v.UpdatedBy, "-")))
 					}
-					val := ""
-					if v.Value != nil {
-						val = *v.Value
-					}
-					_, _ = fmt.Fprintln(table, columns(val, cmp.Or(v.Session, string(scope), "development"), cmp.Or(strings.Join(v.Apps, ","), "-"), v.Variable, cmp.Or(v.UpdatedAt, "-"), cmp.Or(v.UpdatedBy, "-")))
 				}
 			})
 		})
