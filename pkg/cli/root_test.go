@@ -376,13 +376,12 @@ func TestBindings(t *testing.T) {
 	t.Chdir(root)
 	writeCaller(t, filepath.Join(root, "consumer"), "consumer", `"requires":{"orders":{}},"bindings":["db","external-db"]`)
 	testfiles.Write(t, root, map[string]string{
-		"holon.yaml":                  "apps:\n- {name: db, path: db}\n- {name: orders, path: orders}\n- {name: binapp, path: binapp}\n- {name: consumer, path: consumer}\n",
-		"db/server.json":              bindingDesc,
-		"db/server.py":                bindingServer,
-		"orders/server.json":          ordersDescriptor,
-		"orders/server.py":            pythonServer,
-		"binapp/server":               "compiled-binary",
-		"consumer/server/server.json": consumerDesc(`"requires":{"orders":{}}`),
+		"holon.yaml":         "apps:\n- {name: db, path: db}\n- {name: orders, path: orders}\n- {name: binapp, path: binapp}\n- {name: consumer, path: consumer}\n",
+		"db/server.json":     bindingDesc,
+		"db/server.py":       bindingServer,
+		"orders/server.json": ordersDescriptor,
+		"orders/server.py":   pythonServer,
+		"binapp/server":      "compiled-binary",
 	})
 	run(t, false, "types", "generate")
 	if !clientFor(filepath.Join(root, "consumer"), "orders") {

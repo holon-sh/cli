@@ -152,16 +152,12 @@ func discoverChildren(dir string) ([]App, error) {
 	var apps []App
 	for _, entry := range entries {
 		name, sub := entry.Name(), filepath.Join(dir, entry.Name())
-		if entry.IsDir() && protocol.ValidAppName(name) && (hasFile(sub, "server.json") || typegen.RunsFromSource(sub)) {
+		if !entry.IsDir() || !protocol.ValidAppName(name) {
+			continue
+		}
+		if info, err := os.Lstat(filepath.Join(sub, "server.json")); err == nil && info.Mode().IsRegular() || typegen.RunsFromSource(sub) {
 			apps = append(apps, App{Name: name, Path: sub})
 		}
 	}
 	return apps, nil
-}
-
-func hasFile(dir string, names ...string) bool {
-	return slices.ContainsFunc(names, func(name string) bool {
-		info, err := os.Lstat(filepath.Join(dir, name))
-		return err == nil && info.Mode().IsRegular()
-	})
 }
