@@ -411,8 +411,9 @@ func TestDeployCancellationReporting(t *testing.T) {
 	const v1, v2 = "https://example.com/v1", "https://example.com/v2"
 	const rolling, canceled, idle = "deployment was submitted and continues rolling out", "context canceled", ansi.ProgramStateIdle
 	old, updated := session("1", v1, ""), session("2", v2, "Provisioning")
-	pending, ready, unchanged, replaced := updated, updated, session("1", v2, ""), updated
-	pending.Operation = &protocol.LifecycleOperation{ID: "deploy"}
+	pending, hookFailed, ready, unchanged, replaced := updated, updated, updated, session("1", v2, ""), updated
+	pending.Operation, hookFailed.Operation = &protocol.LifecycleOperation{ID: "deploy"}, &protocol.LifecycleOperation{ID: "deploy"}
+	hookFailed.Lifecycle = &protocol.LifecycleStatus{ID: "deploy", Phase: protocol.PhaseFailed}
 	ready.Conditions = []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}}
 	replaced.UID = "new"
 	var none protocol.SessionResponse
@@ -427,6 +428,7 @@ func TestDeployCancellationReporting(t *testing.T) {
 	}{
 		{"waiting", false, old, updated, 0, rolling, "", idle},
 		{"waiting for hooks", false, old, pending, 0, "deployment was submitted, but waiting was canceled while lifecycle hooks are pending", "", idle},
+		{"retrying hooks", false, old, hookFailed, 0, "deployment was submitted, but retrying its lifecycle hooks was canceled", "", idle},
 		{"committed", true, old, updated, 0, rolling, "", idle},
 		{"committed and ready", true, old, ready, 0, "<nil>", "Deployment ready", ansi.ProgramStateDone},
 		{"committed and failed", true, old, session("2", v2, protocol.ReasonProgressDeadline), 0, "session failed: ProgressDeadlineExceeded", "", ansi.ProgramStateError},
@@ -458,6 +460,7 @@ func TestDeployCancellationReporting(t *testing.T) {
 					production = tc.after
 					answer(w, r, tc.midUpdate)
 				}, protocol.ToolUpdateSession)
+				h.control.on(func(w http.ResponseWriter, r *http.Request) { answer(w, r, true) }, protocol.ToolRetryLifecycle)
 				h.start(t)
 				tty := must(os.CreateTemp(t.TempDir(), "tty"))(t)
 				defer tty.Close()
@@ -473,6 +476,31 @@ func TestDeployCancellationReporting(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestCanceledRemovalContinues(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		production := protocol.SessionResponse{Name: protocol.ProductionName, Revision: "1", Apps: []protocol.App{{Name: "hosted", Remote: &protocol.Remote{URL: "https://example.com/mcp"}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}}}
+		h := newRunHarness(t)
+		h.control.on(func(w http.ResponseWriter, r *http.Request) {
+			if toolArgs(r)["revision"] != nil {
+				cancel()
+				<-r.Context().Done()
+			}
+			writeJSON(w, production)
+		}, protocol.ToolGetSession)
+		h.control.on(func(w http.ResponseWriter, _ *http.Request) {
+			production.Revision, production.Apps = "2", nil
+			writeJSON(w, production)
+		}, protocol.ToolUpdateSession)
+		h.start(t)
+		err := executeCommand(ctx, strings.Fields("app remove hosted --env prod --yes"), nil, nil, h.run)
+		if fmt.Sprint(err) != "deployment was submitted and continues rolling out" {
+			t.Fatalf("error = %v, want that the removal continues", err)
+		}
+	})
 }
 
 func git(t *testing.T, dir string, args ...string) string {

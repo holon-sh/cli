@@ -315,14 +315,7 @@ func runDeploy(ctx context.Context, stdout io.Writer, config commandConfig) erro
 	if err != nil {
 		return err
 	}
-	ready, err := waitSessionReady(ctx, manager, accepted, config.output, deployed...)
-	if errors.Is(err, context.Canceled) {
-		if lifecyclePending(ready) {
-			return interruptedError("deployment was submitted, but waiting was canceled while lifecycle hooks are pending")
-		}
-		return interruptedError("deployment was submitted and continues rolling out")
-	}
-	config.output.settled = true
+	ready, err := waitUpdateReady(ctx, manager, accepted, config.output, deployed...)
 	if err != nil {
 		return err
 	}
@@ -408,6 +401,19 @@ func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.Se
 		}
 		session, compute = next.SessionResponse, next.Compute
 	}
+}
+
+// waitUpdateReady waits for an accepted update, and says what is left behind if that is canceled.
+func waitUpdateReady(ctx context.Context, manager *Client, accepted protocol.SessionResponse, output *progressOutput, apps ...string) (protocol.SessionResponse, error) {
+	session, err := waitSessionReady(ctx, manager, accepted, output, apps...)
+	if !errors.Is(err, context.Canceled) {
+		output.settled = true
+	} else if lifecyclePending(session) {
+		err = interruptedError("deployment was submitted, but waiting was canceled while lifecycle hooks are pending")
+	} else {
+		err = interruptedError("deployment was submitted and continues rolling out")
+	}
+	return session, err
 }
 
 func reportSessionProgress(session protocol.SessionResponse, output *progressOutput, rollout bool) {
@@ -699,6 +705,9 @@ func retryOperation(ctx context.Context, manager *Client, s protocol.SessionResp
 	err := manager.Call(ctx, ControlPlane(s.Name), protocol.ToolRetryLifecycle, protocol.RetryLifecycleRequest{
 		Session: s.Name, Operation: s.Operation.ID, ExpectedRevision: s.Revision,
 	}, &result)
+	if errors.Is(err, context.Canceled) {
+		err = interruptedError("deployment was submitted, but retrying its lifecycle hooks was canceled")
+	}
 	return result, err
 }
 

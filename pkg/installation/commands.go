@@ -436,7 +436,7 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 				}
 				accepted, err := target.replace(cmd.Context(), manager, []protocol.App{}, args...)
 				if err == nil {
-					_, err = waitSessionReady(cmd.Context(), manager, accepted, config.output, args[0])
+					_, err = waitUpdateReady(cmd.Context(), manager, accepted, config.output, args[0])
 				}
 				if err != nil {
 					return err
