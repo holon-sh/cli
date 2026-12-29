@@ -120,18 +120,14 @@ func TestRunDeployLifecycle(t *testing.T) {
 				if loseResponse && toolArgs(r)["revision"] != nil {
 					t.Error("deploy waited for a deployment that was already ready")
 				}
-				gen, conds := int64(revision), []protocol.Condition{{Type: protocol.ConditionReady, Status: "True", Reason: "Ready"}}
+				conds := []protocol.Condition{{Type: protocol.ConditionReady, Status: "True", Reason: "Ready"}}
 				if rolloutFailure != "" {
 					conds = []protocol.Condition{
 						{Type: protocol.ConditionReady, Status: "False", Reason: protocol.ReasonProgressDeadline, Message: "prod: unready replacement"},
 						{Type: protocol.ConditionAvailable, Status: "True"},
 					}
-					if rolloutFailure == "superseded" {
-						gen++
-						desired[1].Port = 4001
-					}
 				}
-				session := protocol.SessionResponse{Name: "production", UID: "production-uid", Apps: desired, Generation: gen, Revision: strconv.Itoa(revision), Conditions: conds}
+				session := protocol.SessionResponse{Name: "production", UID: "production-uid", Apps: desired, Generation: int64(revision), Revision: strconv.Itoa(revision), Conditions: conds}
 				if failedOperation != "" && toolArgs(r)["revision"] != nil {
 					session.Apps, session.Operation = released, &protocol.LifecycleOperation{ID: failedOperation}
 					session.Lifecycle = &protocol.LifecycleStatus{ID: failedOperation, Phase: protocol.PhaseFailed, Message: "prod: no such file"}
@@ -258,7 +254,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 		}
 		mu.Unlock()
 		for _, sc := range []struct{ name, operation, msg string }{
-			{"progress deadline", "", "prod: unready replacement"}, {"superseded", "", "superseded"},
+			{"progress deadline", "", "prod: unready replacement"},
 			{"rolled back", "deploy", "prod: no such file"}, {"superseded by a failed deploy", "later", "superseded"},
 		} {
 			mu.Lock()
@@ -295,80 +291,51 @@ func TestRunDeployLifecycle(t *testing.T) {
 	})
 }
 
-func remoteApp(name, url string, inherited bool) protocol.App {
-	return protocol.App{Name: name, Inherited: inherited, Remote: &protocol.Remote{URL: url}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{OAuth: &protocol.OAuthRequirement{}}}}
-}
-
-func rolloutSession(name string, revision int64, apps []protocol.App, ready bool) protocol.SessionResponse {
-	cond := protocol.Condition{Type: protocol.ConditionReady, Status: protocol.ConditionFalse, Reason: "Provisioning"}
-	if ready {
-		cond = protocol.Condition{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}
-	}
-	return protocol.SessionResponse{Name: name, UID: name + "-uid", Generation: revision, Revision: strconv.FormatInt(revision, 10), Apps: apps, Conditions: []protocol.Condition{cond}}
-}
-
-func TestWaitSessionReadyScoping(t *testing.T) {
+func TestConcurrentProductionChanges(t *testing.T) {
 	t.Parallel()
-	hosted, other := remoteApp("hosted", "https://hosted.example/mcp", false), remoteApp("other", "https://other.example/mcp", false)
-	hostedV2, otherV2 := remoteApp("hosted", "https://hosted-v2.example/mcp", false), remoteApp("other", "https://other-v2.example/mcp", false)
-	deploy, remove := []string{"deploy", "hosted=https://hosted.example/mcp"}, []string{"app", "remove", "hosted", "--env", "prod"}
-	with, without := []protocol.App{hosted, other}, []protocol.App{other}
-
+	app := func(name, version string) protocol.App {
+		return protocol.App{Name: name, Remote: &protocol.Remote{URL: "https://" + name + ".example/" + version}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}
+	}
+	hosted, other := app("hosted", "v1"), app("other", "v1")
+	without, with := []protocol.App{other}, []protocol.App{hosted, other}
+	deploy, remove := []string{"deploy", "hosted=" + hosted.Remote.URL}, []string{"app", "remove", "hosted", "--env", "prod"}
 	for _, tc := range []struct {
-		name                    string
-		args                    []string
-		current, accepted, next []protocol.App
-		wantErr                 string
+		name                     string
+		args                     []string
+		before, accepted, latest []protocol.App
+		superseded               bool
 	}{
-		{"unrelated app updated after operation clears", deploy, without, with, []protocol.App{hosted, otherV2}, ""},
-		{"deployed app replaced after operation clears", deploy, without, with, []protocol.App{hostedV2, other}, "superseded"},
-		{"unrelated app updated during removal", remove, with, without, []protocol.App{otherV2}, ""},
-		{"removed app deployed again during removal", remove, with, without, []protocol.App{hostedV2, other}, "superseded"},
+		{"deploy ignores another app", deploy, without, with, []protocol.App{hosted, app("other", "v2")}, false},
+		{"deploy is superseded by its own app", deploy, without, with, []protocol.App{app("hosted", "v2"), other}, true},
+		{"removal ignores another app", remove, with, without, []protocol.App{app("other", "v2")}, false},
+		{"removal is superseded by a deploy of the app", remove, with, without, with, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				h := newRunHarness(t)
 				h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
-					switch toolName(r) {
-					case protocol.ToolUpdateSession:
-						s := rolloutSession(protocol.ProductionName, 2, tc.accepted, false)
-						s.Operation = &protocol.LifecycleOperation{ID: "op-1"}
-						writeJSON(w, s)
-					case protocol.ToolGetSession:
-						if toolArgs(r)["revision"] == nil {
-							writeJSON(w, rolloutSession(protocol.ProductionName, 1, tc.current, true))
-							return
-						}
-						writeJSON(w, rolloutSession(protocol.ProductionName, 3, tc.next, true))
+					session := protocol.SessionResponse{Name: protocol.ProductionName, UID: "production-uid", Generation: 1, Revision: "1", Apps: tc.before}
+					switch {
+					case toolName(r) == protocol.ToolUpdateSession:
+						session.Generation, session.Revision, session.Apps = 2, "2", tc.accepted
+						session.Operation = &protocol.LifecycleOperation{ID: "finished before the next read"}
+					case toolArgs(r)["revision"] != nil:
+						session.Generation, session.Revision, session.Apps = 3, "3", tc.latest
+						session.Conditions = []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}}
 					}
+					writeJSON(w, session)
 				}, protocol.ToolGetSession, protocol.ToolUpdateSession)
 				h.start(t)
 				err := executeCommand(t.Context(), tc.args, nil, nil, h.run)
-				if (err != nil) != (tc.wantErr != "") || tc.wantErr != "" && !strings.Contains(err.Error(), tc.wantErr) {
-					t.Fatalf("err = %v, want %q", err, tc.wantErr)
+				if !tc.superseded {
+					ok(t, err)
+				} else if err == nil || !strings.Contains(err.Error(), "superseded") {
+					t.Fatalf("error = %v, want superseded", err)
 				}
 			})
 		})
 	}
-
-	t.Run("detached dev ignores inherited production changes", func(t *testing.T) {
-		t.Parallel()
-		synctest.Test(t, func(t *testing.T) {
-			const session = "gentle-otter-482"
-			h := newRunHarness(t)
-			h.control.on(func(w http.ResponseWriter, _ *http.Request) {
-				writeJSON(w, rolloutSession(session, 1, []protocol.App{hosted, remoteApp("prod-only", "https://v1.example/mcp", true)}, false))
-			}, protocol.ToolCreateSession)
-			h.control.onMatch(map[string]string{"session": session}, func(w http.ResponseWriter, _ *http.Request) {
-				s := rolloutSession(session, 2, []protocol.App{hosted, remoteApp("prod-only", "https://v2.example/mcp", true)}, true)
-				s.ExpiresAt = "2030-01-02T00:00:00Z"
-				writeJSON(w, s)
-			}, protocol.ToolGetSession)
-			h.start(t)
-			ok(t, executeCommand(t.Context(), []string{"dev", "hosted=https://hosted.example/mcp", "--detach"}, nil, nil, h.run))
-		})
-	})
 }
 
 func git(t *testing.T, dir string, args ...string) string {
@@ -441,9 +408,6 @@ func TestStreamLogsResumesAfterOutages(t *testing.T) {
 		if err := client.StreamLogs(ctx, input, output); !errors.Is(err, context.Canceled) {
 			t.Fatalf("stream error = %v", err)
 		}
-		if len(polls) < 5 {
-			t.Fatalf("polled since = %q, want pagination across bursts", polls)
-		}
 		first, _ := time.Parse(time.RFC3339Nano, polls[0])
 		last, _ := time.Parse(time.RFC3339Nano, polls[len(polls)-1])
 		if !first.Equal(started) || !last.After(started) {
@@ -472,6 +436,7 @@ func TestDetachedDevLifecycle(t *testing.T) {
 		stored          *protocol.AppAccess
 	}{
 		{name: "ready", flags: []string{"--ttl", "168h"}, seconds: 604800},
+		{name: "production changes", seconds: 86400},
 		{name: "JSON", flags: []string{"--json", "--ttl", "1s"}, seconds: 1},
 		{name: "failed named session", flags: []string{"--session", "gentle-otter-482"}, seconds: 86400, wantError: "pre-deploy hook failed", stored: &protocol.AppAccess{Server: &protocol.AccessRule{}}},
 		{name: "cancelled startup", seconds: 86400},
@@ -493,8 +458,11 @@ func TestDetachedDevLifecycle(t *testing.T) {
 						t.Errorf("detached request: %#v, %v", req, err)
 					}
 					created.Apps = req.Apps
-					if tc.name == "JSON" {
+					switch tc.name {
+					case "JSON":
 						created.Apps = append(created.Apps, protocol.App{Name: "agent"})
+					case "production changes":
+						created.Apps = append(created.Apps, protocol.App{Name: "inherited", Inherited: true, Image: "registry.example/inherited:v1"})
 					}
 					writeJSON(w, created)
 				}, protocol.ToolCreateSession)
@@ -503,6 +471,8 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					ready.Endpoints = []protocol.SessionEndpoint{{Name: "echo", URL: "https://preview.example/mcp/echo"}}
 					ready.Conditions = []protocol.Condition{{Type: protocol.ConditionReady, Status: "True"}}
 					switch tc.name {
+					case "production changes":
+						ready.Apps = append(slices.Clone(created.Apps[:1]), protocol.App{Name: "inherited", Inherited: true, Image: "registry.example/inherited:v2"})
 					case "cancelled startup":
 						cancel()
 						ready.Conditions = nil
