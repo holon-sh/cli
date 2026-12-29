@@ -101,6 +101,7 @@ type ClientConfig struct {
 	HTTPClient  *http.Client
 	file        string
 	noManifest  bool
+	host        protocol.Host
 }
 
 type authState struct {
@@ -130,15 +131,11 @@ type Client struct {
 }
 
 func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
-	return newClient(ctx, config, protocol.DevHost)
-}
-
-func newClient(ctx context.Context, config ClientConfig, host protocol.Host) (*Client, error) {
 	manager, err := newLocalAuthManager(config)
 	if err != nil {
 		return nil, err
 	}
-	if err := manager.connect(ctx, host); err != nil {
+	if err := manager.connect(ctx, cmp.Or(config.host, protocol.DevHost)); err != nil {
 		return nil, err
 	}
 	return manager, nil
@@ -669,8 +666,8 @@ func (config ClientConfig) AppContracts(manifestFile string) (typegen.AppContrac
 	lookup := func(ctx context.Context, app string) (*typegen.Document, error) {
 		once.Do(func() {
 			cfg := config
-			cfg.file, cfg.noManifest = manifestFile, manifestFile == ""
-			manager, initErr = newClient(ctx, cfg, protocol.AdminHost)
+			cfg.file, cfg.noManifest, cfg.host = manifestFile, manifestFile == "", protocol.AdminHost
+			manager, initErr = NewClient(ctx, cfg)
 		})
 		if initErr != nil {
 			return nil, fmt.Errorf("%w; make %s a path app in holon.yaml, name its source with -s, or give it a published version or url in server.json", initErr, app)
@@ -924,18 +921,13 @@ func responseError(data []byte, token string, status int) (string, string) {
 
 func (m *Client) fetchInfo(ctx context.Context, host protocol.Host) (protocol.Info, error) {
 	var info protocol.Info
-	err := m.sendJSON(ctx, host, protocol.APIPathInfo, "", nil, &info)
-	if failure, ok := errors.AsType[*httpError](err); ok && failure.MovedTo != "" {
-		if host != protocol.BaseHost {
-			err = m.sendJSON(ctx, protocol.BaseHost, protocol.APIPathInfo, "", nil, &info)
-			if baseFailure, ok := errors.AsType[*httpError](err); ok && baseFailure.MovedTo != "" {
-				failure = baseFailure
+	if err := m.sendJSON(ctx, host, protocol.APIPathInfo, "", nil, &info); err != nil {
+		if failure, ok := errors.AsType[*httpError](err); ok && failure.MovedTo != "" {
+			if host != protocol.BaseHost {
+				return m.fetchInfo(ctx, protocol.BaseHost)
 			}
-		}
-		if err != nil {
 			return protocol.Info{}, fmt.Errorf("this installation moved to %s; run holon login %s", failure.MovedTo, failure.MovedTo)
 		}
-	} else if err != nil {
 		return protocol.Info{}, err
 	}
 	if err := validateInfo(info); err != nil {
