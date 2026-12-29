@@ -948,17 +948,23 @@ def inspect() -> Outputs.get:
 
 func TestOnlyHolonDevManagesClients(t *testing.T) {
 	app := Consumer{Dir: t.TempDir()}
-	release, err := acquireLocks([]Consumer{app}, ".lock") // as Generate does
-	ok(t, err)
-	if Managed(app) {
-		t.Error("an app is managed while its clients are generated")
-	}
-	release()
-	release, err = AcquireLocks([]Consumer{app})
-	ok(t, err)
-	defer release()
-	if !Managed(app) {
-		t.Error("an app is not managed while holon dev holds its locks")
+	for _, tc := range []struct {
+		acquire func() (func(), error)
+		managed bool
+		want    string
+	}{
+		{func() (func(), error) { return acquireLocks([]Consumer{app}, ".lock") }, false, "another holon command"},
+		{func() (func(), error) { return AcquireLocks([]Consumer{app}) }, true, "holon dev"},
+	} {
+		release, err := tc.acquire()
+		ok(t, err)
+		if Managed(app) != tc.managed {
+			t.Errorf("Managed = %v, want %v", !tc.managed, tc.managed)
+		}
+		if err := Generate(t.Context(), []Consumer{app}, Options{}); err == nil || strings.Contains(err.Error(), "holon dev") != tc.managed || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("Generate under lock = %v, want %q (dev=%v)", err, tc.want, tc.managed)
+		}
+		release()
 	}
 }
 
