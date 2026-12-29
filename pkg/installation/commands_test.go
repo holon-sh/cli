@@ -54,9 +54,13 @@ func TestLogin(t *testing.T) {
 					h.onToken = func(w http.ResponseWriter, r *http.Request) {
 						if forApps.Load() {
 							refreshes = append(refreshes, r.FormValue("refresh_token")+"|"+r.FormValue("resource"))
+							expires := 3600
+							if len(refreshes) == 1 || strings.HasSuffix(r.FormValue("resource"), "/app-19") {
+								expires = 60
+							}
 							writeJSON(w, map[string]any{
 								"token_type": "Bearer", "access_token": r.FormValue("resource") + strings.Repeat("=", 4<<10),
-								"refresh_token": fmt.Sprintf("refresh-%d", len(refreshes)), "expires_in": 3600,
+								"refresh_token": fmt.Sprintf("refresh-%d", len(refreshes)), "expires_in": expires,
 							})
 							return
 						}
@@ -100,21 +104,34 @@ func TestLogin(t *testing.T) {
 					forApps.Store(true)
 					session := must(protocol.SessionAudience(testOrigin, protocol.ModeDevelopment, "calm-fox-42"))(t)
 					control := must(protocol.HostOrigin(testOrigin, protocol.DevHost, ""))(t)
-					endpoints := []string{"https://example.com/mcp/app", testOrigin + "/mcp/app", session + "/mcp", session + "/mcp", control + "/mcp"}
-					for i := range 20 {
-						endpoints = append(endpoints, fmt.Sprintf("%s/mcp/app-%d", session, i))
-					}
-					for i, ep := range endpoints {
-						want := ep
-						if i == 0 {
-							want = ""
-						}
+					checkToken := func(ep, want string) {
+						t.Helper()
 						if token, err := config.Auth.AppToken(t.Context(), ep); strings.TrimRight(token, "=") != want || err != nil {
 							t.Fatalf("%s: token=%.40q error=%v", ep, token, err)
 						}
 					}
+					originApp, sessionMCP, controlMCP := testOrigin+"/mcp/app", session+"/mcp", control+"/mcp"
+					checkToken("https://example.com/mcp/app", "")
+					for _, ep := range []string{originApp, sessionMCP, controlMCP, sessionMCP, controlMCP, originApp} {
+						checkToken(ep, ep)
+					}
+					ok(t, executeCommand(t.Context(), []string{"config", "delete", "chat", "REGION", "--env", "prod"}, nil, nil, config))
+					time.Sleep(40 * time.Second)
+					for _, ep := range []string{originApp, sessionMCP, controlMCP} {
+						checkToken(ep, ep)
+					}
+					wantRefreshes := []string{originApp, sessionMCP, controlMCP, originApp}
+					for i := range 20 {
+						time.Sleep(time.Second)
+						ep := fmt.Sprintf("%s/mcp/app-%d", session, i)
+						checkToken(ep, ep)
+						wantRefreshes = append(wantRefreshes, ep)
+					}
+					for _, ep := range []string{fmt.Sprintf("%s/mcp/app-18", session), fmt.Sprintf("%s/mcp/app-19", session), fmt.Sprintf("%s/mcp/app-18", session)} {
+						checkToken(ep, ep)
+					}
 					var want []string
-					for i, ep := range slices.Compact(endpoints[1:]) {
+					for i, ep := range wantRefreshes {
 						want = append(want, fmt.Sprintf("refresh-%d|%s", i, ep))
 					}
 					if !slices.Equal(refreshes, want) {

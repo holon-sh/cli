@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -218,7 +219,7 @@ func (m *Client) loginInteractive(ctx context.Context) error {
 		if saved, _ := m.readState(); saved.Version != before.Version {
 			return errCredentialChanged
 		}
-		if err := m.writeState(state); err != nil {
+		if err := m.writeState(state, ""); err != nil {
 			return err
 		}
 		m.state = state
@@ -265,8 +266,11 @@ func (m *Client) token(ctx context.Context, audience string) (*oauth2.Token, err
 		return nil, err
 	}
 	m.state.Refresh, tok.RefreshToken = tok.RefreshToken, ""
-	m.state.Access = map[string]*oauth2.Token{audience: tok}
-	return tok, m.writeState(m.state)
+	if m.state.Access == nil {
+		m.state.Access = map[string]*oauth2.Token{}
+	}
+	m.state.Access[audience] = tok
+	return tok, m.writeState(m.state, audience)
 }
 
 func (m *Client) readState() (authState, error) {
@@ -507,12 +511,26 @@ func withPrivateDir(path string, create bool, fn func(*os.Root, string) error) e
 	return fn(root, filepath.Base(path))
 }
 
-func (m *Client) writeState(state authState) error {
-	data, _ := json.Marshal(state)
-	if len(data) > maxCredentialBytes {
-		return errCredentialUnavailable
+func (m *Client) writeState(state authState, keep string) error {
+	maps.DeleteFunc(state.Access, func(_ string, tok *oauth2.Token) bool {
+		return time.Until(tok.Expiry) <= accessSafety
+	})
+	for {
+		data, _ := json.Marshal(state)
+		if len(data) <= maxCredentialBytes {
+			return writePrivateFile(m.statePath, false, data)
+		}
+		evict, found := "", false
+		for aud, tok := range state.Access {
+			if aud != keep && (!found || cmp.Or(tok.Expiry.Compare(state.Access[evict].Expiry), cmp.Compare(aud, evict)) < 0) {
+				evict, found = aud, true
+			}
+		}
+		if !found {
+			return errCredentialUnavailable
+		}
+		delete(state.Access, evict)
 	}
-	return writePrivateFile(m.statePath, false, data)
 }
 
 func (m *Client) deviceToken(ctx context.Context) (string, error) {
