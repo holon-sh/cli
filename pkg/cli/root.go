@@ -170,8 +170,8 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 				continue
 			}
 			binding := !slices.Contains(app.Requires, name)
-			if p, ok := project.siblings[name]; ok {
-				if d, err := typegen.Descriptor(p.Dir); err == nil && d != nil {
+			if p := project.siblings[name].Dir; p != "" {
+				if d, _ := typegen.Descriptor(p); d != nil {
 					binding = d.Binding
 				}
 			}
@@ -198,12 +198,19 @@ type EnclosingWorkspace struct {
 	siblings map[string]typegen.Path
 }
 
-func EnclosingProject(dir string) EnclosingWorkspace {
+func EnclosingProject(dir string) EnclosingWorkspace { return enclosingWorkspace(dir, false) }
+
+func enclosingWorkspace(dir string, self bool) EnclosingWorkspace {
 	dir, err := clientDir(dir)
 	if err != nil {
 		return EnclosingWorkspace{}
 	}
-	parent, roots := filepath.Dir(dir), ancestors(filepath.Dir(dir))
+	parent := filepath.Dir(dir)
+	start := parent
+	if self {
+		start = dir
+	}
+	roots := ancestors(start)
 	if working, err := clientDir("."); err == nil {
 		roots = append(roots, ancestors(working)...)
 	}
@@ -301,17 +308,19 @@ func appConsumer(name, dir string, paths map[string]typegen.Path, app, resolve b
 	if err != nil {
 		return nil, nil, err
 	}
-	if desc != nil && c != nil && resolve {
-		for _, alias := range slices.Sorted(maps.Keys(desc.Requires)) {
-			source, err := typegen.RequiredSource(alias, desc.Requires[alias], paths[alias])
-			if err != nil {
-				return c, desc, fmt.Errorf("%s: %w", alias, err)
+	if resolve && desc != nil {
+		if c != nil {
+			for _, alias := range slices.Sorted(maps.Keys(desc.Requires)) {
+				source, err := typegen.RequiredSource(alias, desc.Requires[alias], paths[alias])
+				if err != nil {
+					return c, desc, fmt.Errorf("%s: %w", alias, err)
+				}
+				c.Sources = append(c.Sources, source)
 			}
-			c.Sources = append(c.Sources, source)
 		}
-	}
-	if resolve && desc != nil && desc.Binding && (c == nil || c.Server.Dir == "") {
-		return nil, nil, typegen.ValidateBinding(nil)
+		if desc.Binding && (c == nil || c.Server.Dir == "") {
+			return nil, nil, typegen.ValidateBinding(nil)
+		}
 	}
 	return c, desc, nil
 }
@@ -346,6 +355,8 @@ func checkTools(cmd *cobra.Command, c typegen.Consumer) error {
 
 type appResolver func(manifestFile string) (typegen.AppContract, func())
 
+func siblingPaths(dir string) map[string]typegen.Path { return enclosingWorkspace(dir, true).siblings }
+
 func generateClients(cmd *cobra.Command, manifestFile string, servers []string, requireRuntime, keepManaged bool, resolveApp appResolver, progress io.Writer) ([]typegen.Consumer, error) {
 	consumers, project, err := selectConsumers(cmd, manifestFile, servers, requireRuntime)
 	if err != nil {
@@ -357,7 +368,7 @@ func generateClients(cmd *cobra.Command, manifestFile string, servers []string, 
 		// Only -s says which servers this app calls, so without it the app's clients stay as they are.
 		return len(c.Sources) == 0 && c.Server.Dir == "" && !typegen.IsFile(filepath.Join(c.Dir, "server.json")) || keepManaged && typegen.Managed(c)
 	})
-	return consumers, typegen.Generate(cmd.Context(), declared, typegen.Options{Stdout: progress, Stderr: cmd.ErrOrStderr(), AppContract: appContract})
+	return consumers, typegen.Generate(cmd.Context(), declared, typegen.Options{Stdout: progress, Stderr: cmd.ErrOrStderr(), AppContract: appContract, SiblingPaths: siblingPaths})
 }
 
 func newCheck(short, long, example string, requireRuntime bool, resolveApp appResolver, checks ...func(*cobra.Command, typegen.Consumer) error) *cobra.Command {
@@ -416,28 +427,40 @@ func newTypes(resolveApp appResolver) *cobra.Command {
 					return errors.New("--contract takes one SERVER and nothing else")
 				}
 				source, err := typegen.ParseSource(contract)
-				options, toImage := typegen.Options{Stderr: cmd.ErrOrStderr()}, cmd.Flags().Changed("image")
-				if err == nil && toImage {
-					var published *mcpregistry.Descriptor
-					if published, err = typegen.Descriptor("."); published != nil {
+				if err != nil {
+					return err
+				}
+				options, toImage := typegen.Options{Stderr: cmd.ErrOrStderr(), SiblingPaths: siblingPaths}, cmd.Flags().Changed("image")
+				if p, ok := source.Server.(typegen.Path); ok {
+					dir := p.Dir
+					if typegen.IsFile(dir) {
+						dir = filepath.Dir(dir)
+					}
+					appContract, closeClient := resolveApp(cmp.Or(ProjectFile(dir), EnclosingProject(dir).File))
+					defer closeClient()
+					options.AppContract = appContract
+				}
+				if toImage {
+					published, err := typegen.Descriptor(".")
+					if err != nil {
+						return err
+					}
+					if published != nil {
 						options.Identity = &typegen.Identity{Name: published.Name, Version: published.Version}
 					}
 				}
-				var document *typegen.Document
-				if err == nil {
-					document, err = typegen.ResolveDocument(cmd.Context(), source, options)
+				document, err := typegen.ResolveDocument(cmd.Context(), source, options)
+				if err != nil {
+					return err
 				}
-				if err == nil && toImage {
+				if toImage {
 					if image, err = typegen.AddDocument(cmd.Context(), image, document, nil); err == nil {
 						_, err = fmt.Fprintln(cmd.OutOrStdout(), image)
 					}
 					return err
 				}
 				var buf bytes.Buffer
-				if err == nil {
-					err = writeJSON(&buf, document.Metadata)
-				}
-				if err != nil {
+				if err := writeJSON(&buf, document.Metadata); err != nil {
 					return err
 				}
 				if output != "" {

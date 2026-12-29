@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -948,5 +949,60 @@ func TestGenerateGoesOnPastAFailedApp(t *testing.T) {
 	}
 	if !IsFile(filepath.Join(broken, "holon/apps/requires/__init__.py")) || !IsFile(filepath.Join(till, "holon/requires/client.go")) || IsFile(filepath.Join(shop, "holon/requires/client.go")) {
 		t.Error("want the clients of every app but shop")
+	}
+}
+
+func TestTransitiveGoClients(t *testing.T) {
+	t.Parallel()
+	orders := ordersServer(t)
+	desc := func(name, req string) string {
+		return `{"name":"example.com/` + name + `","version":"1.0.0","description":"` + name + `","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{` + req + `}}}}}`
+	}
+	goServer := func(name, req, dep, fn, call string) string {
+		dir := goApp(t, "example.com/"+name)
+		put(t, dir, "server.json", desc(name, req))
+		src := "package main\nfunc main() {}\n"
+		if dep != "" {
+			src = `package main
+import ("context"; "log"; holon "github.com/holon-sh/sdk-go"; "example.com/` + name + `/holon/` + dep + `")
+type query struct { ID string ` + "`json:\"id\"`" + ` }
+var app = holon.NewApp(holon.AppConfig{Name: "example.com/` + name + `", Version: "1.0.0", Description: "` + name + `"})
+var _ = app.Fn.Read("` + fn + `", "` + fn + `.", func(ctx context.Context, in query) (string, error) { ` + call + ` })
+func main() { log.Fatal(app.Serve(context.Background())) }
+`
+		}
+		put(t, dir, "server.go", src)
+		return dir
+	}
+
+	leaf := goServer("leaf", `"orders":{"url":"`+orders+`"}`, "orders", "fetch", `c, err := orders.Connect(ctx); if err != nil { return "", err }; got, err := c.GetOrder(ctx, orders.GetOrderInput{Id: in.ID}); return got.Caller, err`)
+	middle := goServer("middle", `"leaf":{}`, "leaf", "summarize", `c, err := leaf.Connect(ctx); if err != nil { return "", err }; return c.Fetch(ctx, leaf.FetchInput{Id: in.ID})`)
+
+	opts := Options{SiblingPaths: func(string) map[string]Path { return map[string]Path{"leaf": {Dir: leaf}} }}
+	doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: middle}}, opts)
+	ok(t, err)
+	if doc.Identity.Name != "example.com/middle" || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "summarize" || len(doc.Requires) != 0 {
+		t.Fatalf("ResolveDocument = %+v", doc.Metadata)
+	}
+	caller := goApp(t, "example.com/caller")
+	ok(t, Generate(t.Context(), []Consumer{{Name: "caller", Dir: caller, Targets: []string{TargetGo}, Sources: []Source{{Alias: "middle", Server: Path{Dir: middle}}}}}, opts))
+	if !strings.Contains(read(t, caller, "holon/middle/functions.go"), "Summarize(") {
+		t.Fatal("caller client missing Summarize")
+	}
+	for _, dir := range []string{leaf, middle} {
+		if _, err := os.Stat(filepath.Join(dir, "holon")); !os.IsNotExist(err) {
+			t.Fatalf("mutated non-consumer %s/holon: %v", dir, err)
+		}
+	}
+
+	ok(t, Generate(t.Context(), []Consumer{{Name: "leaf", Dir: leaf, Targets: []string{TargetGo}, Sources: []Source{{Alias: "orders", Server: Endpoint(orders)}}}}, Options{}))
+	put(t, leaf, "server.json", desc("leaf", `"orders":{}`))
+	if doc, err = ResolveDocument(t.Context(), Source{Server: Path{Dir: leaf}}, Options{}); err != nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "fetch" {
+		t.Fatalf("offline ResolveDocument = %+v, %v", doc, err)
+	}
+
+	a, b := goServer("a", `"b":{}`, "", "", ""), goServer("b", `"a":{}`, "", "", "")
+	if _, err = ResolveDocument(t.Context(), Source{Server: Path{Dir: a}}, Options{SiblingPaths: func(string) map[string]Path { return map[string]Path{"a": {Dir: a}, "b": {Dir: b}} }}); !errors.Is(err, errCycle) {
+		t.Fatalf("cycle ResolveDocument = %v, want errCycle", err)
 	}
 }

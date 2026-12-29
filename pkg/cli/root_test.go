@@ -227,6 +227,53 @@ func TestContractOfAPathSource(t *testing.T) {
 	}
 }
 
+func TestTransitiveGoContractAndGenerate(t *testing.T) {
+	root := tempDir(t)
+	goMod, goSum := testfiles.Read(t, "../..", "go.mod"), testfiles.Read(t, "../..", "go.sum")
+	mod := func(name string) string {
+		return strings.Replace(goMod, "module github.com/holon-sh/cli\n", "module example.com/"+name+"\n", 1)
+	}
+	goServer := func(name, imp, fn, body string) string {
+		return `package main
+import ("context"; "log"; holon "github.com/holon-sh/sdk-go"` + imp + `)
+var app = holon.NewApp(holon.AppConfig{Name: "example.com/` + name + `", Version: "1.0.0", Description: "` + name + `"})
+var _ = app.Fn.Read("` + fn + `", "` + fn + `.", func(ctx context.Context, _ struct{}) (string, error) { ` + body + ` })
+func main() { log.Fatal(app.Serve(context.Background())) }
+`
+	}
+	leafGo := goServer("leaf", "", "ping", `return "pong", nil`)
+	middleGo := func(pkg string) string {
+		return goServer("middle", `; "`+pkg+`/holon/leaf"`, "relay", `c, err := leaf.Connect(ctx); if err != nil { return "", err }; return c.Ping(ctx, leaf.PingInput{})`)
+	}
+	testfiles.Write(t, root, map[string]string{
+		"services/holon.yaml":  "apps:\n- {name: middle, path: .}\n- {name: leaf, path: leaf}\n",
+		"services/leaf/go.mod": mod("leaf"), "services/leaf/go.sum": goSum, "services/leaf/server.json": descriptor("leaf", ""), "services/leaf/server.go": leafGo,
+		"services/go.mod": mod("middle"), "services/go.sum": goSum, "services/server.json": descriptor("middle", `"requires":{"leaf":{}}`), "services/server.go": middleGo("example.com/middle"),
+		"mono/go.mod": mod("mono"), "mono/go.sum": goSum, "mono/holon.yaml": "apps:\n- {name: middle, path: middle}\n- {name: leaf, path: leaf}\n",
+		"mono/leaf/server.json": descriptor("leaf", ""), "mono/leaf/server.go": leafGo,
+		"mono/middle/server.json": descriptor("middle", `"requires":{"leaf":{}}`), "mono/middle/server.go": middleGo("example.com/mono"),
+		"caller/holon.yaml": "apps:\n- {name: caller, path: .}\n- {name: leaf, path: wrong}\n", "caller/wrong/server.go": "package main\nfunc main() {}\n",
+		"caller/go.mod": mod("caller"), "caller/go.sum": goSum, "caller/caller.go": "package caller\n",
+	})
+
+	t.Chdir(root)
+	for _, target := range []string{"./services", "./mono/middle"} {
+		var meta typegen.Metadata
+		out := run(t, false, "types", "generate", "--contract", target)
+		testfiles.OK(t, json.Unmarshal([]byte(out), &meta))
+		if meta.Identity.Name != "example.com/middle" || meta.Schema == nil || len(meta.Schema.Tools) != 1 || meta.Schema.Tools[0].Name != "relay" {
+			t.Fatalf("--contract %s = %s", target, out)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, "services", "holon")); !os.IsNotExist(err) {
+		t.Fatalf("--contract mutated services/holon: %v", err)
+	}
+	run(t, false, "types", "generate", "-s", "./services", "./caller")
+	if !typegen.IsFile(filepath.Join(root, "caller", "holon", "middle", "functions.go")) {
+		t.Fatal("caller has no generated Go client for middle")
+	}
+}
+
 func TestListAndCall(t *testing.T) {
 	server := mcp.NewServer(&mcp.Implementation{Name: "example.com/orders", Version: "1.2.0"}, &mcp.ServerOptions{Instructions: "Look orders up by id."})
 	schema := json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"},"count":{"type":"integer"}},"required":["id"]}`)
