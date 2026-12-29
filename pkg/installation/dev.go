@@ -835,7 +835,7 @@ func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]s
 				reload.Source = base.Digest.String()
 				return nil
 			}
-			overlay, err := packOverlayLimit(ctx, changes, d.session.MaxReloadOverlay)
+			overlay, err := packOverlay(ctx, changes)
 			if err != nil {
 				return err
 			}
@@ -846,7 +846,7 @@ func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]s
 			}
 		}
 	}
-	overlay, err := packOverlayLimit(ctx, files, d.session.MaxReloadOverlay)
+	overlay, err := packOverlay(ctx, files)
 	if err != nil {
 		return err
 	}
@@ -855,9 +855,9 @@ func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]s
 		return err
 	}
 	reload.Source, reload.Base = overlay.Digest.String(), ""
-	base := baseOverlay{Descriptor: overlay.Descriptor, Files: make(map[string]string, len(files))}
+	base := baseOverlay{Descriptor: overlay.Descriptor, Files: map[string]string{}}
 	for name, file := range files {
-		base.Files[name] = file.sourceEntry.key()
+		base.Files[name] = fmt.Sprint(file.sourceEntry)
 	}
 	d.bases[app] = base
 	return nil
@@ -867,10 +867,6 @@ func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]s
 // repository.
 func (d *devLoop) push(ctx context.Context, app string, overlay packedOverlay, reload *runtimecontract.ReloadRequest) (err error) {
 	if overlay.Size <= d.session.MaxReloadOverlay {
-		if overlay.data != nil {
-			reload.Overlay = overlay.data
-			return nil
-		}
 		reload.Overlay, err = os.ReadFile(overlay.file)
 		return err
 	}
@@ -885,7 +881,7 @@ func (b baseOverlay) changes(files map[string]sourceFile) (map[string]sourceFile
 	changes := map[string]sourceFile{}
 	reserved := func(name string) bool { return strings.Contains("/"+name, "/"+runtimecontract.WhiteoutPrefix) }
 	for name, file := range files {
-		if file.sourceEntry.key() == b.Files[name] {
+		if fmt.Sprint(file.sourceEntry) == b.Files[name] {
 			continue
 		}
 		if reserved(name) {
