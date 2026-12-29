@@ -186,6 +186,9 @@ func BenchmarkDevReload(b *testing.B) {
 			b.ReportAllocs()
 			for b.ResetTimer(); b.Loop(); {
 				b.StopTimer()
+				sourceDigests.mu.Lock()
+				clear(sourceDigests.entries)
+				sourceDigests.mu.Unlock()
 				loop, app, _ := newDirectDevLoop(dir, discard)
 				b.StartTimer()
 				if _, err := loop.reloadApp(context.Background(), app, nil); err != nil {
