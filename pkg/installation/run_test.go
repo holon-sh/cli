@@ -364,8 +364,8 @@ func TestLogsReadBackToSince(t *testing.T) {
 		if older := read("abcde", "--since", "1h"); older != "" {
 			t.Fatalf("complete logs named older ones: %s", older)
 		}
-		older := read("bcde", "--since", "1h", "--limit", "4")
-		read("a", strings.Fields(older)...)
+		older := read("cde", "--since", "1h", "--limit", "3")
+		read("abc", strings.Fields(older)...)
 	})
 }
 
@@ -398,7 +398,7 @@ func TestStreamLogsResumesAfterOutages(t *testing.T) {
 			polls = append(polls, toolArgs(r)["since"].(string))
 			page := newestLogs(t, r, records)
 			if len(polls) == 1 {
-				records = append(records, logAt(-2*time.Second, large+"burst a"), logAt(-2*time.Second, large+"burst b"), logAt(-time.Second, large+"resumed"))
+				records = append(slices.Insert(records, 2, logAt(-4*time.Second, "late")), logAt(-2*time.Second, large+"burst a"), logAt(-2*time.Second, large+"burst b"), logAt(-time.Second, large+"resumed"))
 			}
 			writeJSON(w, page)
 		}, protocol.ToolGetLogs)
@@ -429,7 +429,7 @@ func TestStreamLogsResumesAfterOutages(t *testing.T) {
 			t.Fatal("output included a log that --limit omitted")
 		}
 		prev := -1
-		for _, line := range []string{"started\n", "multi-line\n  continued\n", "burst a\n", "burst b\n", "resumed\n", "tied a\n", "tied b\n"} {
+		for _, line := range []string{"started\n", "multi-line\n  continued\n", "late\n", "burst a\n", "burst b\n", "resumed\n", "tied a\n", "tied b\n"} {
 			if idx := strings.Index(got, line); strings.Count(got, line) != 1 || idx <= prev {
 				t.Fatalf("output = %q, want %q once and in order", got, line)
 			} else {

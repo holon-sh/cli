@@ -476,19 +476,20 @@ func (m *Client) logs(ctx context.Context, request logsRequest, follow bool, std
 		request.Since = start.Format(time.RFC3339Nano)
 	}
 	printed := map[string]time.Time{}
-	unread := func(token string) (records []protocol.LogRecord, more bool, err error) {
+	unread := func(token string) (records []protocol.LogRecord, omitted time.Time, err error) {
 		for request := request; ; {
 			request.Limit = min(limit-len(records), maxLogPage-1) + 1
 			var logs protocol.SessionLogs
 			if err := m.callTool(ctx, token, ControlPlane(request.Session), protocol.ToolGetLogs, request, &logs); err != nil {
-				return nil, false, err
+				return nil, omitted, err
 			}
 			page, size := logs.Records, 0
 			for _, r := range page {
 				size += len(r.Body)
 			}
 			if extra := len(page) + len(records) - limit; extra > 0 {
-				return append(page[extra:], records...), true, nil
+				omitted, err := time.Parse(time.RFC3339Nano, page[extra-1].Time)
+				return append(page[extra:], records...), omitted, err
 			}
 			full := len(page) == request.Limit || size > maxLogPageBytes-utf8.UTFMax
 			if full {
@@ -501,16 +502,16 @@ func (m *Client) logs(ctx context.Context, request logsRequest, follow bool, std
 			}
 			records = append(page, records...)
 			if !full || slices.ContainsFunc(page, func(r protocol.LogRecord) bool { _, seen := printed[logKey(r)]; return seen }) {
-				return records, false, nil
+				return records, omitted, nil
 			}
 		}
 	}
 	for delay := logPoll; ; {
 		var records []protocol.LogRecord
-		var more bool
+		var omitted time.Time
 		token, err := m.bearerToken(ctx, "")
 		if err == nil {
-			records, more, err = unread(token)
+			records, omitted, err = unread(token)
 		} else if !errors.Is(err, errRefreshFailed) {
 			return err
 		}
@@ -520,11 +521,11 @@ func (m *Client) logs(ctx context.Context, request logsRequest, follow bool, std
 		delay = min(2*delay, 30*time.Second)
 		if err == nil {
 			at, err := writeLogs(stdout, records, printed)
-			if more {
-				first, _ := time.Parse(time.RFC3339Nano, records[0].Time)
-				start = first.Add(time.Nanosecond)
+			if !omitted.IsZero() {
+				start = omitted.Add(time.Nanosecond)
+				before := start.Format(time.RFC3339Nano)
 				_, _ = fmt.Fprintf(stderr, "Showing the newest %d logs; older logs exist before %s. Pass --since %s --before %s or increase --limit.\n",
-					len(records), records[0].Time, request.Since, records[0].Time)
+					len(records), before, request.Since, before)
 			}
 			if err != nil || !follow {
 				return err
