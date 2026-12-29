@@ -15,6 +15,7 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
+	"unicode"
 
 	"github.com/spf13/cobra"
 	"go.yaml.in/yaml/v4"
@@ -270,6 +271,13 @@ func withScope(cmd *cobra.Command, run func(*cobra.Command, []string, configurat
 	return cmd
 }
 
+func (scope configurationScope) session() string {
+	if scope == protocol.ProductionName {
+		return ""
+	}
+	return string(scope)
+}
+
 func (scope configurationScope) label() string {
 	switch scope {
 	case protocol.ProductionName:
@@ -291,11 +299,7 @@ func newValuesCommand(config *commandConfig, kind, sample string, set *cobra.Com
 			if !protocol.ValidEnvName(variable) {
 				return fmt.Errorf("invalid variable name %q", variable)
 			}
-			session := string(scope)
-			if scope == protocol.ProductionName {
-				session = ""
-			}
-			req := protocol.VariableRequest{Session: session, Apps: []string{app}, Kind: kind, Variable: variable}
+			req := protocol.VariableRequest{Session: scope.session(), Apps: []string{app}, Kind: kind, Variable: variable}
 			var input any = req
 			tool, verb := protocol.ToolDeleteValue, "Deleted"
 			if value != nil {
@@ -318,7 +322,40 @@ func newValuesCommand(config *commandConfig, kind, sample string, set *cobra.Com
 			})
 		})
 	}
+	list := withScope(&cobra.Command{
+		Use: "list [APP]", Short: "list " + kind + " values", Args: cobra.MaximumNArgs(1),
+		Example: scopedExample("List the "+kind+" values for development", "holon "+kind+" list"),
+	}, func(cmd *cobra.Command, args []string, scope configurationScope) error {
+		if len(args) > 0 && !protocol.ValidAppName(args[0]) {
+			return fmt.Errorf("invalid app name %q", args[0])
+		}
+		return withClient(cmd, config, func(manager *Client) error {
+			var listed protocol.ConfigValues
+			if err := manager.Call(cmd.Context(), ControlPlane(string(scope)), protocol.ToolListValues, struct{}{}, &listed); err != nil {
+				return err
+			}
+			row := func(cols ...string) string {
+				if kind != "config" {
+					cols = slices.Delete(cols, 3, 4)
+				}
+				for i, c := range cols {
+					if strings.ContainsFunc(c, unicode.IsControl) {
+						cols[i] = strconv.Quote(c)
+					}
+				}
+				return strings.Join(cols, "\t")
+			}
+			return writeTable(cmd.OutOrStdout(), row("SCOPE", "APP", "VARIABLE", "VALUE", "UPDATED", "UPDATED BY"), func(table io.Writer) {
+				for _, v := range listed.Values {
+					if v.Kind == kind && (len(args) == 0 || slices.Contains(v.Apps, args[0])) && (scope == "" || v.Session == scope.session()) {
+						_, _ = fmt.Fprintln(table, row(cmp.Or(v.Session, string(scope), "development"), cmp.Or(strings.Join(v.Apps, ","), "-"), v.Variable, *cmp.Or(v.Value, new("")), cmp.Or(v.UpdatedAt, "-"), cmp.Or(v.UpdatedBy, "-")))
+					}
+				}
+			})
+		})
+	})
 	return commandGroup(kind, "Manage the "+kind+" values each app receives",
+		list,
 		action(set, value),
 		action(&cobra.Command{
 			Use: "delete APP VARIABLE", Short: "delete a " + kind + " value of an app", Args: cobra.ExactArgs(2),

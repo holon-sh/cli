@@ -247,6 +247,8 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 		{args: []string{"config", "set", "--session", "production", "chat", "API_URL", "value"}},
 		{args: []string{"config", "set", "chat", "not-valid", "value"}},
 		{args: []string{"config", "set", "Chat", "API_URL", "value"}},
+		{args: []string{"config", "list", ""}},
+		{args: []string{"config", "list", "Invalid_App"}},
 		{args: []string{"session", "delete", "production"}},
 	} {
 		t.Run(fmt.Sprint(tc.args, tc.env, tc.saved), func(t *testing.T) {
@@ -405,6 +407,20 @@ func TestAppCommands(t *testing.T) {
 			_ = json.Unmarshal(body, &input)
 			writeJSON(w, protocol.EgressResponse{AppEgressPolicy: input.Policy, Revision: "1"})
 		}, protocol.ToolSetValue, protocol.ToolDeleteValue, protocol.ToolGetEgress, protocol.ToolSetEgress)
+		h.control.on(func(w http.ResponseWriter, r *http.Request) {
+			values := []protocol.ConfigValue{
+				{Apps: []string{"chat", "orders"}, Kind: "config", Variable: "REGION", Value: new("us-east1"), UpdatedAt: "2026-12-01T10:00:00Z", UpdatedBy: "dev@example.com"},
+				{Session: "s-one", Apps: []string{"chat"}, Kind: "config", Variable: "REGION", Value: new("us\teast1\x1b[31m"), UpdatedBy: "ops\tdev"},
+				{Apps: []string{"chat"}, Kind: "secret", Variable: "API_KEY", Value: new("never-print-secret"), UpdatedBy: "ops@example.com"},
+			}
+			if strings.HasPrefix(r.Host, "admin.") {
+				values = []protocol.ConfigValue{
+					{Apps: []string{"chat"}, Kind: "config", Variable: "REGION", Value: new("us-west2")},
+					{Apps: []string{"chat"}, Kind: "secret", Variable: "API_KEY", UpdatedBy: "admin@example.com"},
+				}
+			}
+			writeJSON(w, protocol.ConfigValues{Values: values})
+		}, protocol.ToolListValues)
 		h.control.onMatch(map[string]string{"session": "production"}, func(w http.ResponseWriter, _ *http.Request) {
 			writeJSON(w, map[string]any{"records": []map[string]string{{"time": "2026-11-09T10:00:00.2Z", "app": "alpha", "body": traceback, "traceId": "aaaa"}}})
 		}, protocol.ToolGetLogs)
@@ -508,6 +524,24 @@ func TestAppCommands(t *testing.T) {
 		}
 		if want := local + "  hf s-three\n"; followed.String() != want {
 			t.Fatalf("followed = %q, want %q", followed.String(), want)
+		}
+		const (
+			configHeader = "SCOPE APP VARIABLE VALUE UPDATED UPDATED BY\n"
+			secretHeader = "SCOPE APP VARIABLE UPDATED UPDATED BY\n"
+		)
+		for _, tc := range []struct{ args, want string }{
+			{"config list", configHeader + "development chat,orders REGION us-east1 2026-12-01T10:00:00Z dev@example.com\ns-one chat REGION \"us\\teast1\\x1b[31m\" - \"ops\\tdev\"\n"},
+			{"config list orders", configHeader + "development chat,orders REGION us-east1 2026-12-01T10:00:00Z dev@example.com\n"},
+			{"config list --session s-one", configHeader + "s-one chat REGION \"us\\teast1\\x1b[31m\" - \"ops\\tdev\"\n"},
+			{"config list --env prod", configHeader + "production chat REGION us-west2 - -\n"},
+			{"secret list", secretHeader + "development chat API_KEY - ops@example.com\n"},
+			{"secret list chat --env prod", secretHeader + "production chat API_KEY - admin@example.com\n"},
+		} {
+			var out bytes.Buffer
+			ok(t, executeCommand(t.Context(), strings.Fields(tc.args), &out, nil, h.run))
+			if got := columnGap.ReplaceAllString(out.String(), " "); got != tc.want {
+				t.Fatalf("holon %s: got %q, want %q", tc.args, got, tc.want)
+			}
 		}
 	})
 }
