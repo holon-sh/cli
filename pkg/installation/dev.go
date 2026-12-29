@@ -27,6 +27,7 @@ import (
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
+	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/manifest"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
@@ -35,9 +36,10 @@ import (
 )
 
 const (
-	devDebounce = 50 * time.Millisecond
-	watching    = "Watching for changes."
-	basesSuffix = ".bases" // of the file beside a session's record
+	devDebounce      = 50 * time.Millisecond
+	watching         = "Watching for changes."
+	basesSuffix      = ".bases" // of the file beside a session's record
+	headerSourceBase = "Holon-Source-Base"
 )
 
 type devChange struct {
@@ -269,9 +271,15 @@ type devLoop struct {
 	unapplied, rollout bool
 	bases              map[string]baseOverlay
 	sent               map[string]heldSource
+	cancelVerify       func()
 	dirty, failed      map[string]bool
 	contracts          map[string]heldContract
 	unlock             func()
+}
+
+type sourceCheck struct {
+	done    chan struct{}
+	matched bool
 }
 
 type heldContract struct {
@@ -280,20 +288,24 @@ type heldContract struct {
 	err      error
 }
 
-// heldSource is what an app's pod was last sent. It is empty for an app that an earlier run sent.
 type heldSource struct {
-	page  bool   // whether the pod was asked for the page
-	mount string // where the pod was asked to serve it
-	// files digests the source without what only the page is made from, which pageFiles digests.
-	files, pageFiles string
-	started          string
+	Page      bool   `json:"page,omitempty"`
+	Mount     string `json:"mount,omitempty"`
+	Files     string `json:"files,omitempty"`
+	PageFiles string `json:"pageFiles,omitempty"`
+	Started   string `json:"started,omitempty"`
+	Source    string `json:"source,omitempty"`
+	Base      string `json:"base,omitempty"`
+	verify    *sourceCheck
 }
 
 // baseOverlay is the last whole overlay that was sent for an app, which later saves can lie over, also those of later runs.
 type baseOverlay struct {
 	ocispec.Descriptor
-	Files  map[string]string // the sourceEntry at each path
-	Served *typegen.Served   `json:",omitempty"` // what the app last answered
+	Files   map[string]string // the sourceEntry at each path
+	Served  *typegen.Served   `json:",omitempty"` // what the app last answered
+	Session string            `json:"session,omitempty"`
+	Sent    *heldSource       `json:"sent,omitempty"`
 }
 
 type sessionRead struct {
@@ -349,6 +361,8 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 			}
 			if ready {
 				_ = d.start(ctx)
+				d.cancelVerify()
+				d.recordSession()
 				d.output.finishApps(true)
 				if len(d.failed) == 0 {
 					if err := d.output.endpoints(stdout, "Ready", d.manager, d.session.Name, d.manifest.Apps); err != nil {
@@ -460,6 +474,7 @@ func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 		d.dirty[app.Name] = d.dirty[app.Name] || change.contexts[app.Path]
 	}
 	_ = d.sync(ctx)
+	d.recordSession()
 	if !d.rollout {
 		d.output.finishApps(true)
 	}
@@ -471,6 +486,11 @@ func (d *devLoop) recordSession() {
 	_ = writePrivateFile(record, true, []byte(d.session.Name))
 	for name, base := range d.bases {
 		base.Served = cmp.Or(d.contracts[name].served, base.Served)
+		if sent, ok := d.sent[name]; ok && sent.Source != "" {
+			base.Session, base.Sent = d.session.UID, &sent
+		} else if base.Session == d.session.UID {
+			base.Session, base.Sent = "", nil
+		}
 		d.bases[name] = base
 	}
 	bases, _ := json.Marshal(d.bases)
@@ -799,31 +819,40 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 		return false, err
 	}
 	last := d.sent[app.Name]
-	next := heldSource{page: reload.Page, mount: reload.Mount, started: last.started}
-	if next.files, next.pageFiles, err = digestSource(files, steps.Page); err != nil {
+	next := heldSource{Page: reload.Page, Mount: reload.Mount, Started: last.Started, Source: last.Source, Base: last.Base}
+	if next.Files, next.PageFiles, err = digestSource(files, steps.Page); err != nil {
 		return false, err
 	}
+	if last.verify != nil && (last.Files == next.Files || last.Started == fp) {
+		<-last.verify.done
+		if !last.verify.matched {
+			last, next.Started = heldSource{}, ""
+		}
+	}
+	last.verify = nil
 	if next == last {
+		d.sent[app.Name] = next
 		return false, nil
 	}
 	// Neither the app's contract nor its hook depends on what only the page is made from.
-	last.pageFiles = next.pageFiles
+	last.PageFiles = next.PageFiles
 	page := next == last
 	status := "building"
 	if page {
 		status = "updating page"
 	}
-	reload.Hook, next.started = steps.Hook != nil && !page && last.started != fp, fp
+	reload.Hook, next.Started = steps.Hook != nil && !page && last.Started != fp, fp
 	d.output.building(app.Name, status)
 	delete(d.sent, app.Name)
 	result, err := d.send(ctx, app.Name, files, &reload)
 	if err != nil {
-		if targets, _ := typegen.DeclaredTargets(root); own == d.contracts[app.Name].served && reload.Page && reload.Mount == "" && last.started != fp && slices.Contains(targets, typegen.TargetUI) {
+		if targets, _ := typegen.DeclaredTargets(root); own == d.contracts[app.Name].served && reload.Page && reload.Mount == "" && last.Started != fp && slices.Contains(targets, typegen.TargetUI) {
 			_, alone := d.reloadApp(ctx, app, nil)
 			err = cmp.Or(alone, err)
 		}
 		return !page, err
 	}
+	next.Source, next.Base = reload.Source, reload.Base
 	d.sent[app.Name] = next
 	_, _ = io.WriteString(d.output.logs(), result.Output)
 	return !page, nil
@@ -856,7 +885,7 @@ func (d *devLoop) pushSource(ctx context.Context, app string, files map[string]s
 	if base, pushed := d.bases[app]; pushed && d.attached {
 		if changes, ok := base.changes(files); ok {
 			if len(changes) == 0 {
-				reload.Source = base.Digest.String()
+				reload.Source, reload.Base = base.Digest.String(), ""
 				return nil
 			}
 			overlay, err := packOverlay(ctx, changes)
@@ -1090,4 +1119,49 @@ func (m *Client) postSource(ctx context.Context, session, app, route string, bod
 		return err
 	}
 	return m.sendJSON(ctx, protocol.DevHost, path.Join(protocol.APIPathSessions, session, "apps", app, route), token, body, result)
+}
+
+func (d *devLoop) startSourceVerify(ctx context.Context, wg *sync.WaitGroup, token string) map[string]*sourceCheck {
+	verified := map[string]*sourceCheck{}
+	sessionName := d.session.Name
+	for _, app := range d.manifest.Apps {
+		if app.Path == "" || app.resolved.Binding {
+			continue
+		}
+		base := d.bases[app.Name]
+		if base.Session != d.session.UID || base.Sent == nil || base.Sent.Source == "" {
+			continue
+		}
+		check := &sourceCheck{done: make(chan struct{})}
+		verified[app.Name] = check
+		name, source, baseDigest := app.Name, base.Sent.Source, base.Sent.Base
+		wg.Go(func() {
+			defer close(check.done)
+			check.matched = d.manager.sourceMatches(ctx, sessionName, name, token, source, baseDigest)
+		})
+	}
+	return verified
+}
+
+// sourceMatches validates the session's recorded overlay against source and base via [RFC 9110 §13.1.2].
+//
+// [RFC 9110 §13.1.2]: https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.2
+func (m *Client) sourceMatches(ctx context.Context, session, app, token, source, base string) bool {
+	ctx, cancel := context.WithTimeout(ctx, defaultHTTPTimeout)
+	defer cancel()
+	origin, _ := protocol.HostOrigin(m.baseURL, protocol.DevHost, "")
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, origin+path.Join(protocol.APIPathSessions, session, "apps", app, "source"), nil)
+	if err != nil {
+		return false
+	}
+	request.Header.Set("If-None-Match", `"`+source+`"`)
+	if uid := m.info.Installation.UID; uid != "" {
+		request.Header.Set(protocol.HeaderInstallationUID, uid)
+	}
+	response, err := m.httpClient.Do(clientutil.Bearer(request, origin, token))
+	if err != nil {
+		return false
+	}
+	_ = response.Body.Close()
+	return response.StatusCode == http.StatusNotModified && response.Header.Get(headerSourceBase) == base
 }

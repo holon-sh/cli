@@ -58,6 +58,8 @@ type reloadFixture struct {
 	outage                     map[string]bool
 	outside                    string
 	updates, creates, revision int
+	generation                 int64
+	bumpGeneration             bool
 	served                     []protocol.App
 	changed                    chan struct{}
 	reads, contracts           int
@@ -162,7 +164,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 			condition = protocol.Condition{Type: protocol.ConditionReady, Status: "False", Reason: cmp.Or(f.unready, "Provisioning")}
 		}
 		return protocol.SessionResponse{
-			Name: "gentle-otter-482", UID: sessionUID, Apps: f.served, Revision: strconv.Itoa(f.revision),
+			Name: "gentle-otter-482", UID: sessionUID, Apps: f.served, Generation: f.generation, Revision: strconv.Itoa(f.revision),
 			Endpoints: []protocol.SessionEndpoint{{Name: "alpha"}}, Conditions: []protocol.Condition{condition}, MaxReloadOverlay: f.carries,
 		}
 	}
@@ -202,6 +204,10 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 			f.served = append(input.Desired.Apps, slices.DeleteFunc(f.served, func(a protocol.App) bool {
 				return slices.Contains(input.Remove, a.Name) || slices.ContainsFunc(input.Desired.Apps, func(d protocol.App) bool { return d.Name == a.Name })
 			})...)
+			if f.bumpGeneration {
+				f.bumpGeneration = false
+				f.generation++
+			}
 			f.updates++
 			f.moved()
 		case tool == protocol.ToolGetSession:
@@ -221,6 +227,23 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 	h.control.on(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, map[string]any{"records": []map[string]string{{"time": "2026-11-09T10:00:00.1Z", "app": "alpha", "body": "starting up"}}})
 	}, protocol.ToolGetLogs)
+	h.mux.HandleFunc("GET /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, r *http.Request) {
+		assertOrigin(t, r, "dev."+testHost)
+		f.mu.Lock()
+		running, ok := f.running[r.PathValue("app")]
+		f.mu.Unlock()
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("ETag", `"`+running.Source+`"`)
+		w.Header().Set("Holon-Source-Base", running.Base)
+		if r.Header.Get("If-None-Match") == `"`+running.Source+`"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		_, _ = w.Write(h.registry.blob(t, running.App, running.Source))
+	})
 	h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, r *http.Request) {
 		assertOrigin(t, r, "dev."+testHost)
 		request := readSourceRequest[runtimecontract.ReloadRequest](t, r)
@@ -695,26 +718,29 @@ func TestDevSendsSmallChangesWithTheReload(t *testing.T) {
 		restart := func() { ok(t, f.stop()); f.start(); f.watching() }
 		save := func(content string) { f.save(map[string]string{"alpha/tools.py": content}, "alpha: ready") }
 		for _, step := range []struct {
-			name  string
-			do    func()
-			asks  string
-			again bool // for what the pod runs already, which it answers at once
+			name string
+			do   func()
+			asks string
 		}{
-			{name: "a run after one without a save", do: restart, asks: "POST source 200", again: true},
+			{name: "a run after one without a save", do: restart, asks: ""},
 			{name: "a save", do: func() { save("second") }, asks: "POST source 200"},
-			{name: "a run after one with a save", do: restart, asks: "POST source 200", again: true},
+			{name: "a run after one with a save", do: restart, asks: ""},
+			{name: "a run after an edit", do: func() {
+				ok(t, f.stop())
+				testfiles.Write(t, f.root, map[string]string{"alpha/tools.py": "edited"})
+				f.start()
+				f.watching()
+			}, asks: "POST source 200"},
 			{name: "a save whose base is gone", do: func() { f.answers(lost); save("third") }, asks: "POST source 404, PUT alpha upload 201, POST source 200"},
 		} {
-			before := f.reloadRequests()
 			var asks []string
 			for _, r := range f.requested(step.do) {
 				if strings.HasPrefix(r.what, "PUT ") || strings.HasPrefix(r.what, "POST source") {
 					asks = append(asks, r.what)
 				}
 			}
-			again := f.reloadRequests()[len(before)].Reload == before[len(before)-1].Reload
-			if got := strings.Join(asks, ", "); got != step.asks || again != step.again {
-				t.Errorf("%s makes the requests %s, want %s; it asks for what runs already: %t", step.name, got, step.asks, again)
+			if got := strings.Join(asks, ", "); got != step.asks {
+				t.Errorf("%s makes the requests %s, want %s", step.name, got, step.asks)
 			}
 		}
 	})
@@ -793,29 +819,56 @@ func TestDevSavesCostLittle(t *testing.T) {
 func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
+		files   map[string]string
 		between func(*reloadFixture)
+		reloads int
+		serving string
 	}{
-		{name: "a reload that fails is not reported ready", between: func(f *reloadFixture) { f.reload = failInstall }},
-		{name: "an app that no longer runs is started", between: func(f *reloadFixture) { f.running = map[string]sentSource{} }},
+		{name: "an unchanged app is not reloaded", between: func(*reloadFixture) {}, reloads: 0},
+		{name: "an unchanged app with a pre-deploy hook is not reloaded", files: map[string]string{"alpha/hooks/pre-deploy.py": "def run():\n    pass\n"}, between: func(*reloadFixture) {}, reloads: 0},
+		{name: "a changed file is reloaded", between: func(f *reloadFixture) { testfiles.Write(f.t, f.root, map[string]string{"alpha/tools.py": "second"}) }, reloads: 1},
+		{name: "a changed manifest is reloaded", between: func(f *reloadFixture) {
+			testfiles.Write(f.t, f.root, map[string]string{manifestFileName: alphaManifest + "  mount: /docs\n"})
+		}, reloads: 1, serving: "alpha/docs linear"},
+		{name: "a session updated on the server is reloaded", between: func(f *reloadFixture) { f.bumpGeneration = true }, reloads: 1},
+		{name: "an app changed by another client is reloaded", between: func(f *reloadFixture) {
+			other := f.running["alpha"]
+			other.Source = f.harness.registry.add("holon/upload/alpha", "blobs", runtimecontract.OverlayMediaType, []byte("other")).Digest.String()
+			f.running["alpha"] = other
+		}, reloads: 1},
+		{name: "a reload that fails is not reported ready", between: func(f *reloadFixture) {
+			testfiles.Write(f.t, f.root, map[string]string{"alpha/tools.py": "second"})
+			f.reload = failInstall
+		}, reloads: 1},
+		{name: "an app that no longer runs is started", between: func(f *reloadFixture) { f.running = map[string]sentSource{} }, reloads: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			withReload(t, true, nil, func(t *testing.T, f *reloadFixture) {
+			var extra []map[string]string
+			if tc.files != nil {
+				extra = []map[string]string{tc.files}
+			}
+			withReload(t, true, extra, func(t *testing.T, f *reloadFixture) {
 				ok(t, f.stop())
 				f.update(func() { tc.between(f) })
+				var contractsBefore int
+				f.lock(func() { contractsBefore = f.contracts })
 				sent := len(f.reloadRequests())
 				f.start()
 				f.watching()
 				ok(t, f.stop())
-				if sources := len(f.reloadRequests()) - sent; sources != 1 {
-					t.Fatalf("sources sent = %d, want 1", sources)
+				if sources := len(f.reloadRequests()) - sent; sources != tc.reloads {
+					t.Fatalf("sources sent = %d, want %d", sources, tc.reloads)
 				}
 				f.lock(func() {
 					if f.creates != 1 {
 						t.Fatalf("creates = %d, want 1; stderr=%q", f.creates, f.stderr.String())
 					}
+					if tc.reloads == 0 && f.contracts-contractsBefore != 1 {
+						t.Fatalf("contract reads = %d, want 1", f.contracts-contractsBefore)
+					}
 				})
-				if apps := f.serving(); apps != "alpha linear" {
-					t.Fatalf("session apps = %s", apps)
+				if apps, want := f.serving(), cmp.Or(tc.serving, "alpha linear"); apps != want {
+					t.Fatalf("session apps = %s, want %s", apps, want)
 				}
 				failed := strings.Contains(f.stderr.String(), "alpha: failed")
 				if failed == strings.Contains(f.stderr.String(), "alpha: ready") || failed == strings.Contains(f.stdout.String(), "\nReady\n") {
@@ -824,6 +877,57 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 			})
 		})
 	}
+
+	t.Run("even when the earlier run never shut down cleanly", func(t *testing.T) {
+		snapshotDir := func(t *testing.T, src string) string {
+			t.Helper()
+			dst := t.TempDir()
+			ok(t, os.CopyFS(dst, os.DirFS(src)))
+			ok(t, filepath.WalkDir(dst, func(p string, d fs.DirEntry, err error) error {
+				if err != nil {
+					return err
+				}
+				mode := os.FileMode(0o600)
+				if d.IsDir() {
+					mode = 0o700
+				}
+				return os.Chmod(p, mode)
+			}))
+			return dst
+		}
+		synctest.Test(t, func(t *testing.T) {
+			f := newReloadFixture(t, false, map[string]string{
+				manifestFileName: alphaManifest, "alpha/server.py": "app = None", "alpha/tools.py": "first",
+				"alpha/pyproject.toml": alphaProject, "alpha/uv.lock": alphaLock,
+			})
+			f.start()
+			f.await(time.Second, func() bool { return strings.Contains(f.stdout.String(), "Session") })
+			beforeReady := snapshotDir(t, f.harness.run.Auth.ConfigDir)
+			ok(t, f.stop())
+
+			f.harness.run.Auth.ConfigDir = beforeReady
+			f.update(func() { f.ready = true })
+			f.start()
+			f.watching()
+			f.save(map[string]string{"alpha/tools.py": "second"}, "alpha: ready")
+			afterSave := snapshotDir(t, f.harness.run.Auth.ConfigDir)
+			ok(t, f.stop())
+
+			f.harness.run.Auth.ConfigDir = afterSave
+			sent := len(f.reloadRequests())
+			f.start()
+			f.watching()
+			ok(t, f.stop())
+			if sources := len(f.reloadRequests()) - sent; sources != 0 {
+				t.Fatalf("sources sent after crash snapshot = %d, want 0", sources)
+			}
+			f.lock(func() {
+				if f.creates != 1 {
+					t.Fatalf("creates = %d, want 1", f.creates)
+				}
+			})
+		})
+	})
 }
 
 func TestDevSessionBelongsToItsFolder(t *testing.T) {
@@ -859,8 +963,8 @@ func TestDevResumesTheAppsAnEarlierRunStarted(t *testing.T) {
 			return before, f.reloadRequests()[len(before):]
 		}
 		ok(t, os.Chmod(filepath.Join(f.root, "alpha", "tools.py"), 0o600))
-		if before, after := resume("first"); len(after) != 1 || fmt.Sprint(after[0].tree) != fmt.Sprint(before[len(before)-1].tree) {
-			t.Fatalf("a source changed only in its group's and others' permissions was sent %d times, not as it runs", len(after))
+		if _, after := resume("first"); len(after) != 0 {
+			t.Fatalf("a source changed only in its group's and others' permissions was sent %d times, want 0", len(after))
 		}
 		runs := func(tools string) {
 			t.Helper()

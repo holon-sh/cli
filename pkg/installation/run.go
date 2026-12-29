@@ -167,9 +167,22 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 		return err
 	}
 	request.Session, request.TTLSeconds = devOpts.session, devOpts.ttl
+	verifyCtx, cancelVerify := context.WithCancel(ctx)
+	var verifyWG sync.WaitGroup
+	defer func() { cancelVerify(); verifyWG.Wait() }()
+	dev.cancelVerify = cancelVerify
+	var verified map[string]*sourceCheck
+	if dev.session.Name != "" && dev.session.UID != "" && appsUnchanged(stored.Apps, request.Apps) {
+		if token, tokErr := manager.bearerToken(verifyCtx, ""); tokErr == nil {
+			verified = dev.startSourceVerify(verifyCtx, &verifyWG, token)
+		}
+	}
 	if dev.session.Name != "" {
 		err = dev.update(ctx, request)
 	} else if err = manager.Call(ctx, protocol.DevHost, protocol.ToolCreateSession, request, &dev.session); err == nil {
+		if dev.attached {
+			dev.recordSession()
+		}
 		dev.markBuilding(request.Apps)
 		err = printSession(dev.session.Name)
 	} else if status := HTTPStatus(err); status < http.StatusBadRequest || status >= http.StatusInternalServerError {
@@ -178,6 +191,16 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	}
 	if err != nil {
 		return err
+	}
+	if ready, readyErr := SessionReady(dev.session); readyErr == nil && ready && len(verified) != 0 &&
+		dev.session.UID == stored.UID && dev.session.Generation == stored.Generation {
+		for name, check := range verified {
+			sent := *dev.bases[name].Sent
+			sent.verify = check
+			dev.sent[name] = sent
+		}
+	} else {
+		cancelVerify()
 	}
 	if request.TTLSeconds != nil {
 		ready, err := waitSessionReady(ctx, manager, dev.session, config.output)
@@ -211,6 +234,11 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	err = dev.run(ctx, stdout)
 	dev.recordSession()
 	return err
+}
+
+func appsUnchanged(stored, desired []protocol.App) bool {
+	current := slices.DeleteFunc(slices.Clone(stored), func(a protocol.App) bool { return a.Inherited })
+	return len(protocol.ChangedApps(current, desired)) == 0
 }
 
 func deleteSessionWithTimeout(ctx context.Context, manager *Client, name, uid string, timeout time.Duration) error {
