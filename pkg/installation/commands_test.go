@@ -322,7 +322,7 @@ func TestAppCommands(t *testing.T) {
 		called.Access = &protocol.AppAccess{Server: &protocol.AccessRule{Callers: []string{"other"}}}
 		sessions := []protocol.SessionResponse{
 			{Name: "s-one", Revision: "1", Apps: []protocol.App{app("chat"), app("other")}, Endpoints: []protocol.SessionEndpoint{{Name: "chat", URL: "https://s-one.example/chat/mcp"}}},
-			{Name: "s-two", Revision: "1", Apps: []protocol.App{called, {Name: "draft", Source: true, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}, {Name: "hf", Inherited: true, Remote: &protocol.Remote{URL: "https://huggingface.co/mcp"}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}}},
+			{Name: "s-two", Revision: "1", Apps: []protocol.App{called, {Name: "draft", Source: true, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}, {Name: "hf", Inherited: true, Remote: &protocol.Remote{URL: "https://huggingface.co/mcp"}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}, {Name: "weather", Inherited: true, Image: app("weather").Image, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}}},
 			{Name: "s-three", Revision: "1", Apps: []protocol.App{app("other"), {Name: "hf", Remote: &protocol.Remote{URL: "https://huggingface.co/mcp"}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}, {Name: "storage", Remote: &protocol.Remote{URL: "https://{ACCOUNT}.blob.example/path?x=1"}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}}},
 			{Name: "s-empty", Revision: "1", Apps: []protocol.App{}},
 		}
@@ -366,7 +366,11 @@ func TestAppCommands(t *testing.T) {
 			}
 			for _, s := range append(sessions, production) {
 				if s.Name == input.Session {
-					writeJSON(w, s)
+					if s.Name == sessions[0].Name {
+						writeJSON(w, sessionAnswer{s, died})
+					} else {
+						writeJSON(w, s)
+					}
 					return
 				}
 			}
@@ -441,11 +445,18 @@ func TestAppCommands(t *testing.T) {
 			errContains        []string
 		}{
 			{args: []string{"app", "list"}, output: []string{"SESSION ENV EXPIRES APP URL SOURCE ACCESS EGRESS RESTRICTED\n", "s-one dev 8m chat https://s-one.example/chat/mcp image registry.example/chat@", "s-one dev 8m other - ", "s-two dev - chat", "s-two dev - draft - source", "s-three dev - hf - remote huggingface.co public huggingface.co:443", "s-three dev - storage - remote {ACCOUNT}.blob.example public {ACCOUNT}.blob.example:443", "s-empty dev 23h59m -\n\n" + exited + "\n Error: boom\n at main (/app/index.js:5:11)\n"}},
-			{args: []string{"access", "set", "chat", "oauth", "app:chat:read"}, updates: []string{`s-one remove= {"access":{"server":{"oauth":{"scopes":["app:chat:read"]}}},"name":"chat"}`, `s-two remove= {"access":{"server":{"oauth":{"scopes":["app:chat:read"]},"callers":["other"]}},"name":"chat"}`}},
-			{args: []string{"app", "remove", "chat"}, updates: []string{"s-one remove=chat", "s-two remove=chat"}},
+			{args: []string{"access", "set", "chat", "oauth", "app:chat:read"}, wantErr: true, errContains: []string{"choose a development session with --session: s-one, s-two"}},
+			{args: []string{"access", "set", "chat", "oauth", "app:chat:read", "--session", "s-one"}, updates: []string{`s-one remove= {"access":{"server":{"oauth":{"scopes":["app:chat:read"]}}},"name":"chat"}`}},
+			{args: []string{"access", "set", "chat", "oauth", "app:chat:read", "--session", "s-two"}, updates: []string{`s-two remove= {"access":{"server":{"oauth":{"scopes":["app:chat:read"]},"callers":["other"]}},"name":"chat"}`}},
+			{args: []string{"access", "set", "hf", "oauth"}, updates: []string{`s-three remove= {"access":{"server":{"oauth":{}}},"name":"hf","remote":{"url":"https://huggingface.co/mcp"}}`}},
+			{args: []string{"app", "remove", "chat"}, wantErr: true, errContains: []string{"choose a development session with --session: s-one, s-two"}},
+			{args: []string{"app", "remove", "hf"}, updates: []string{"s-three remove=hf"}},
+			{args: []string{"app", "remove", "weather"}, wantErr: true, errContains: []string{"app weather is not in any development session", "--env prod"}},
 			{args: []string{"app", "remove", "chat", "--session", "s-two"}, hookFailure: "BackoffLimitExceeded", updates: []string{"s-two remove=chat"}, wantErr: true, errContains: []string{"pre-delete: BackoffLimitExceeded"}},
-			{args: []string{"app", "get", "chat"}, output: []string{"# dev session s-one", "notices:\n - |-\n " + exited + "\n Error: boom\n at main (/app/index.js:5:11)\n", "# dev session s-two"}},
-			{args: []string{"access", "set", "chat", "public", "--callers", "finance,live"}, updates: []string{`s-one remove= {"access":{"server":{"callers":["finance","live"]}},"name":"chat"}`, `s-two remove= {"access":{"server":{"callers":["finance","live"]}},"name":"chat"}`}},
+			{args: []string{"app", "get", "chat"}, wantErr: true, errContains: []string{"choose a development session with --session: s-one, s-two"}},
+			{args: []string{"app", "get", "chat", "--session", "s-one"}, output: []string{"notices:\n - |-\n " + exited + "\n Error: boom\n at main (/app/index.js:5:11)\n"}},
+			{args: []string{"app", "get", "hf"}, output: []string{"name: hf\n", "url: https://huggingface.co/mcp\n"}},
+			{args: []string{"access", "set", "chat", "public", "--session", "s-one", "--callers", "finance,live"}, updates: []string{`s-one remove= {"access":{"server":{"callers":["finance","live"]}},"name":"chat"}`}},
 			{args: []string{"access", "set", "chat", "public", "--session", "s-two", "--callers", ""}, updates: []string{`s-two remove= {"access":{"server":{"callers":[]}},"name":"chat"}`}},
 			{args: []string{"access", "set", "chat", "oauth", "--session", "s-two", "--any-caller"}, updates: []string{`s-two remove= {"access":{"server":{"oauth":{}}},"name":"chat"}`}},
 			{args: []string{"access", "set", "db", "public", "--env", "prod"}, wantErr: true, errContains: []string{"db is a binding and admits only the platform controller"}},
