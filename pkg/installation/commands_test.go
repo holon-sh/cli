@@ -284,11 +284,11 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 						case tc.info != "":
 							_, _ = io.WriteString(rec, tc.info)
 						case tc.moved != "":
-							target := tc.moved
 							if strings.HasPrefix(r.URL.Host, "dev.") {
-								target = strings.Replace(tc.moved, "https://", "https://dev.", 1)
+								http.NotFound(rec, r)
+							} else {
+								http.Redirect(rec, r, tc.moved, http.StatusPermanentRedirect)
 							}
-							http.Redirect(rec, r, target, http.StatusPermanentRedirect)
 						default:
 							return nil, errors.New("unreachable")
 						}
@@ -310,7 +310,7 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 				default:
 					err = executeCommand(t.Context(), tc.args, nil, nil, config)
 				}
-				if contacted != tc.host || err == nil || tc.moved != "" && (!strings.Contains(err.Error(), strings.TrimSuffix(tc.moved, "/")) || strings.Contains(err.Error(), "https://dev.")) {
+				if contacted != tc.host || err == nil || tc.moved != "" && !strings.Contains(err.Error(), strings.TrimSuffix(tc.moved, "/")) {
 					t.Fatalf("contacted %q, err %v; want %q", contacted, err, tc.host)
 				}
 				if selection != none && testfiles.Read(t, config.Auth.ConfigDir, "config.json") != selection {

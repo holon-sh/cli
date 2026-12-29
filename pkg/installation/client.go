@@ -101,7 +101,6 @@ type ClientConfig struct {
 	HTTPClient  *http.Client
 	file        string
 	noManifest  bool
-	host        protocol.Host
 }
 
 type authState struct {
@@ -135,7 +134,7 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := manager.connect(ctx, cmp.Or(config.host, protocol.DevHost)); err != nil {
+	if err := manager.connect(ctx, protocol.DevHost); err != nil {
 		return nil, err
 	}
 	return manager, nil
@@ -152,13 +151,14 @@ func (m *Client) connect(ctx context.Context, host protocol.Host) error {
 			break
 		}
 		failure, ok := errors.AsType[*httpError](err)
-		if !ok || failure.MovedTo == "" {
-			return err
+		if ok && host != protocol.BaseHost {
+			host = protocol.BaseHost
+			continue
 		}
-		if host == protocol.BaseHost {
+		if ok && failure.MovedTo != "" {
 			return fmt.Errorf("this installation moved to %s; run holon login %s", failure.MovedTo, failure.MovedTo)
 		}
-		host = protocol.BaseHost
+		return err
 	}
 	if err := validateInfo(info); err != nil {
 		return err
@@ -685,8 +685,10 @@ func (config ClientConfig) AppContracts(manifestFile string) (typegen.AppContrac
 	lookup := func(ctx context.Context, app string) (*typegen.Document, error) {
 		once.Do(func() {
 			cfg := config
-			cfg.file, cfg.noManifest, cfg.host = manifestFile, manifestFile == "", protocol.AdminHost
-			manager, initErr = NewClient(ctx, cfg)
+			cfg.file, cfg.noManifest = manifestFile, manifestFile == ""
+			if manager, initErr = newLocalAuthManager(cfg); initErr == nil {
+				initErr = manager.connect(ctx, protocol.AdminHost)
+			}
 		})
 		if initErr != nil {
 			return nil, fmt.Errorf("%w; make %s a path app in holon.yaml, name its source with -s, or give it a published version or url in server.json", initErr, app)
