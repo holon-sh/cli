@@ -638,7 +638,7 @@ func TestMemory(t *testing.T) {
 			writeJSON(w, struct{}{})
 		}, "set_app_memory")
 		h.control.on(func(w http.ResponseWriter, _ *http.Request) {
-			writeJSON(w, map[string]any{"items": []protocol.SessionResponse{{Name: "dev-one", Apps: []protocol.App{{Name: "chat"}}}}})
+			writeJSON(w, map[string]any{"items": []protocol.SessionResponse{{Name: "dev-one", Apps: []protocol.App{{Name: "chat"}, {Name: "weather", Inherited: true}}}}})
 		}, protocol.ToolListSessions)
 		h.start(t)
 		for _, tc := range []struct {
@@ -648,7 +648,8 @@ func TestMemory(t *testing.T) {
 			{args: "set chat 1GiB", set: []any{"chat", "1Gi"}, out: "chat has 1GiB memory in every development session"},
 			{args: "delete gone", set: []any{"gone", nil}, out: "gone has default memory"},
 			{args: "set chat B", err: "the memory is empty"},
-			{args: "set chta 1GiB", err: "app chta is not in any development session"},
+			{args: "set chta 1GiB", err: "app chta is not in any development session; production takes its memory from the installation's Helm values, such as --set apps.memory.chta=2Gi"},
+			{args: "set weather 1GiB", err: "app weather is not in any development session; production takes its memory"},
 			{args: "set chat 3GiB --env prod", err: "--set apps.memory.chat=2Gi"},
 		} {
 			set = nil

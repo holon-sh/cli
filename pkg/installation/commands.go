@@ -211,7 +211,7 @@ func newLogsCommand(config *commandConfig) *cobra.Command {
 		return withClient(cmd, config, func(manager *Client) error {
 			input := protocol.SessionLogsRequest{Session: string(scope), App: cmd.Flags().Arg(0), Since: since}
 			if scope == "" {
-				target, err := sessionApp(cmd.Context(), manager, "", input.App, true)
+				target, err := sessionApp(cmd.Context(), manager, "", input.App)
 				if err != nil {
 					return err
 				}
@@ -504,8 +504,9 @@ func newMemoryCommand(config *commandConfig) *cobra.Command {
 			if len(args) == 2 && strings.TrimSuffix(memory, "B") == "" {
 				return errors.New("the memory is empty; holon memory delete returns an app to the default")
 			}
+			production := fmt.Sprintf("production takes its memory from the installation's Helm values, such as --set apps.memory.%s=2Gi", app)
 			if environment != "dev" {
-				return fmt.Errorf("production takes its memory from the installation's Helm values, such as --set apps.memory.%s=2Gi", app)
+				return errors.New(production)
 			}
 			if memory != "" && !protocol.ValidAppName(app) {
 				return fmt.Errorf("invalid app name %q", app)
@@ -513,8 +514,14 @@ func newMemoryCommand(config *commandConfig) *cobra.Command {
 			return withClient(cmd, config, func(manager *Client) error {
 				input := map[string]string{"app": app}
 				if memory != "" {
-					if _, err := sessionApp(cmd.Context(), manager, "", app, false); err != nil {
+					sessions, err := scopeSessions(cmd.Context(), manager, "")
+					if err != nil {
 						return err
+					}
+					if !slices.ContainsFunc(sessions, func(s sessionAnswer) bool {
+						return slices.ContainsFunc(s.Apps, func(a protocol.App) bool { return !a.Inherited && a.Name == app })
+					}) {
+						return fmt.Errorf("app %s is not in any development session; %s", app, production)
 					}
 					input["memory"] = strings.TrimSuffix(memory, "B")
 				}
@@ -738,7 +745,7 @@ func scopeSessions(ctx context.Context, manager *Client, scope configurationScop
 	return list.Items, err
 }
 
-func sessionApp(ctx context.Context, manager *Client, scope configurationScope, name string, unique bool) (sessionTarget, error) {
+func sessionApp(ctx context.Context, manager *Client, scope configurationScope, name string) (sessionTarget, error) {
 	sessions, err := scopeSessions(ctx, manager, scope)
 	if err != nil {
 		return sessionTarget{}, err
@@ -759,7 +766,7 @@ func sessionApp(ctx context.Context, manager *Client, scope configurationScope, 
 		return sessionTarget{}, fmt.Errorf("app %s is not in any development session; use --env prod for production", name)
 	case len(names) == 0:
 		return sessionTarget{}, fmt.Errorf("app %s is not in %s", name, scope.label())
-	case unique && len(names) > 1:
+	case len(names) > 1:
 		return sessionTarget{}, fmt.Errorf("choose a development session with --session: %s", strings.Join(names, ", "))
 	}
 	return match, nil
@@ -770,7 +777,7 @@ func withSessionApp(cmd *cobra.Command, config *commandConfig, scope configurati
 		return fmt.Errorf("invalid app name %q", name)
 	}
 	return withClient(cmd, config, func(manager *Client) error {
-		target, err := sessionApp(cmd.Context(), manager, scope, name, true)
+		target, err := sessionApp(cmd.Context(), manager, scope, name)
 		if err != nil {
 			return err
 		}
