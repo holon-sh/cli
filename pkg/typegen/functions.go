@@ -250,7 +250,6 @@ import (
 	"context"
 	"encoding/json"
 	{{if or .Reads .Events}}"iter"{{end}}
-	{{if or .Tasks .Reads .Events}}"reflect"{{end}}
 	"strings"
 
 	holon "`+GoRuntimeModule+`"
@@ -286,15 +285,18 @@ func connected(caller Caller) Caller {
 	return caller
 }
 {{if or .Tasks .Reads .Events}}
+type callerFunc func(*mcp.CallToolParams) *mcp.CallToolResult
+
+func (f callerFunc) CallTool(_ context.Context, params *mcp.CallToolParams) (*mcp.CallToolResult, error) {
+	return f(params), nil
+}
+
 func normalized(input any) any {
-	if _, err := json.Marshal(input); err != nil {
-		return input
-	}
-	value := reflect.ValueOf(input)
-	if input == nil || value.Kind() != reflect.Struct && value.IsZero() {
-		value = reflect.ValueOf(struct{}{})
-	}
-	return filled(value).Interface()
+	_, _ = call(context.Background(), callerFunc(func(params *mcp.CallToolParams) *mcp.CallToolResult {
+		input = params.Arguments
+		return new(mcp.CallToolResult)
+	}), "", input)
+	return input
 }
 {{end}}{{range .Unwrapped}}
 func (c Client) {{.Name}}(ctx context.Context, input {{.Input}}) {{if .Void}}error {
@@ -311,28 +313,23 @@ func voidCall[Input any](method func(Client, context.Context, Input) error) func
 	}
 }
 {{end}}{{if or .Tasks .Reads}}
-type resultCaller struct{ result *mcp.CallToolResult }
-
-func (r resultCaller) CallTool(context.Context, *mcp.CallToolParams) (*mcp.CallToolResult, error) {
-	return r.result, nil
-}
-
 func remote[Input, Output any](c Client, name string, method func(Client, context.Context, Input) (Output, error)) holon.Remote[Output] {
 	return holon.Remote[Output]{Caller: connected(c.Caller), Name: name, Decode: func(result *mcp.CallToolResult) (Output, error) {
-		return method(Client{Caller: resultCaller{result}}, context.Background(), *new(Input))
+		caller := callerFunc(func(*mcp.CallToolParams) *mcp.CallToolResult { return result })
+		return method(Client{Caller: caller}, context.Background(), *new(Input))
 	}}
 }
-{{end}}{{range .Tasks}}
+{{end}}{{define "remote"}}remote(c, {{literal .Wire}}, {{if .Void}}voidCall(Client.{{.Name}}){{else}}Client.{{.Name}}{{end}}){{end}}{{range .Tasks}}
 func (c Client) Start{{.Name}}(ctx context.Context, input {{.Input}}) (*holon.Task[{{.Output}}], error) {
-	return remote(c, {{literal .Wire}}, {{if .Void}}voidCall(Client.{{.Name}}){{else}}Client.{{.Name}}{{end}}).Start(ctx, normalized(input))
+	return {{template "remote" .}}.Start(ctx, normalized(input))
 }
 
 func (c Client) {{.Name}}Task(id string) *holon.Task[{{.Output}}] {
-	return remote(c, {{literal .Wire}}, {{if .Void}}voidCall(Client.{{.Name}}){{else}}Client.{{.Name}}{{end}}).Task(id)
+	return {{template "remote" .}}.Task(id)
 }
 {{end}}{{range .Reads}}
 func (c Client) Watch{{.Name}}(ctx context.Context, input {{.Input}}) iter.Seq2[{{.Output}}, error] {
-	return remote(c, {{literal .Wire}}, {{if .Void}}voidCall(Client.{{.Name}}){{else}}Client.{{.Name}}{{end}}).Watch(ctx, normalized(input))
+	return {{template "remote" .}}.Watch(ctx, normalized(input))
 }
 {{end}}{{range .Events}}
 func (c Client) {{.Name}}Now(ctx context.Context, input {{.Input}}) (string, error) {
