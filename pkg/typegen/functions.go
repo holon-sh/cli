@@ -118,7 +118,7 @@ func (m pythonMethod) Def(head, returns string) string {
 
 // Call writes __call__ so that mypy names m and the app's class in its errors, instead of __call__.
 func (m pythonMethod) Call(returns string) string {
-	out := "        if MYPY:\n            __call__ = _Named(_methods." + m.Name + ")\n        else:\n"
+	out := "        if _Named.MYPY:\n            __call__ = _Named(_methods." + m.Name + ")\n        else:\n"
 	for line := range strings.Lines(m.Def("async def __call__", returns)) {
 		out += "    " + line
 	}
@@ -174,10 +174,10 @@ class {{.Class}}:
 {{end}}{{if and .Methods (not .Own)}}
 # Only mypy takes MYPY as true. Its errors then name the method that _Named returns, but not every type checker takes a
 # descriptor for __call__.
-MYPY = False
 _F = _typing.TypeVar("_F")
 
 class _Named(_typing.Generic[_F]):
+    MYPY = False
     def __init__(self, method: _F) -> None: ...
     def __get__(self, instance: _builtins.object, owner: _builtins.type | None = None, /) -> _F: ...
 
