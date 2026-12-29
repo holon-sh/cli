@@ -351,7 +351,7 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 				_ = d.start(ctx)
 				d.output.finishApps(true)
 				if len(d.failed) == 0 {
-					if err := d.output.endpoints(stdout, "Ready", d.manager, d.session.Name, d.manifest.Apps, false); err != nil {
+					if err := d.output.endpoints(stdout, "Ready", d.manager, d.session.Name, d.manifest.Apps); err != nil {
 						return err
 					}
 				}
