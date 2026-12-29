@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -876,19 +877,42 @@ func TestDevPreflight(t *testing.T) {
 		"server.js": "export const mcp = 1", ".dockerignore": "hooks/bad.sh\nhooks/POST-DEPLOY.PY\n",
 		"scripts/bad.sh": "#!/bin/sh\n", "hooks/post-deploy.py": "def run() -> None:\n    pass\n",
 		"frontend/.git/HEAD": "ref: refs/heads/main\n", "frontend/package.json": `{"private":true,"scripts":{"start":"node index.js"}}`,
-		"config.json": `{"private":true,"main":"index.js"}`, "asset.bin": "secret",
+		"config.json": `{"private":true,"main":"index.js"}`, "asset.bin": "secret", "realdir/x": "ok",
 	})
 	ok(t, os.Link(filepath.Join(root, "scripts/bad.sh"), filepath.Join(root, "hooks/bad.sh")))
 	if err := os.Link(filepath.Join(root, "hooks/post-deploy.py"), filepath.Join(root, "hooks/POST-DEPLOY.PY")); err != nil && !errors.Is(err, os.ErrExist) {
 		t.Fatal(err)
 	}
-	ok(t, os.Symlink("frontend/package.json", filepath.Join(root, "package.json")))
+	ok(t, errors.Join(
+		os.Symlink("frontend/package.json", filepath.Join(root, "b-skip")),
+		os.Symlink("b-skip", filepath.Join(root, "a-skip")),
+		os.Symlink("a-skip", filepath.Join(root, "package.json")),
+		os.Symlink("realdir", filepath.Join(root, "c-dir")),
+		os.Symlink("c-dir", filepath.Join(root, "b-dir")),
+		os.Symlink("b-dir", filepath.Join(root, "a-dir")),
+	))
+	chain := "config.json"
+	for i := 41; i >= 0; i-- {
+		name := "l" + strconv.Itoa(i)
+		ok(t, os.Symlink(chain, filepath.Join(root, name)))
+		chain = name
+	}
 	t.Setenv("TMPDIR", notADir)
 	if err := check(root); err == nil {
 		t.Fatal("accepted unusable TMPDIR")
 	}
 	t.Setenv("TMPDIR", t.TempDir())
 	ok(t, check(root))
+	fsys := must(typegen.ValidateSource("alpha", root))(t)
+	if _, err := fs.ReadFile(fsys, "a-skip"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("chained skipped symlink read = %v, want ErrNotExist", err)
+	}
+	if data, err := fs.ReadFile(fsys, "a-dir/x"); err != nil || string(data) != "ok" {
+		t.Fatalf("chained dir symlink read = (%q, %v), want ok", data, err)
+	}
+	if data, err := fs.ReadFile(fsys, chain); err != nil || !strings.Contains(string(data), `"main"`) {
+		t.Fatalf("deep symlink chain read = (%q, %v)", data, err)
+	}
 	if os.Geteuid() != 0 {
 		asset := filepath.Join(root, "asset.bin")
 		ok(t, os.Chmod(asset, 0))

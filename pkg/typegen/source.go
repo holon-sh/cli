@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/url"
 	"os"
 	"path"
@@ -767,7 +768,7 @@ func walkSource(name, dir string, visit func(p, rel string, item fs.DirEntry, li
 		return nil, err
 	}
 	root, kept := rules.root, map[string]string{".": "."}
-	var symlinks []string
+	var rawLinks map[string]string
 	err = filepath.WalkDir(root, func(p string, item fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -809,8 +810,10 @@ func walkSource(name, dir string, visit func(p, rel string, item fs.DirEntry, li
 		}
 		if slash := filepath.ToSlash(rel); slash != "." && slash != dockerignoreFile {
 			if link != "" {
-				kept[slash] = path.Join(path.Dir(slash), filepath.ToSlash(link))
-				symlinks = append(symlinks, slash)
+				if rawLinks == nil {
+					rawLinks = map[string]string{}
+				}
+				rawLinks[slash] = path.Join(path.Dir(slash), filepath.ToSlash(link))
 			} else {
 				kept[slash] = slash
 			}
@@ -824,9 +827,10 @@ func walkSource(name, dir string, visit func(p, rel string, item fs.DirEntry, li
 		return nil, err
 	}
 	f := filteredFS{os.DirFS(root).(fs.ReadLinkFS), kept}
-	for _, src := range symlinks {
-		f.kept[src], _ = f.resolve(f.kept[src])
+	for src, dst := range rawLinks {
+		rawLinks[src], _ = f.resolve(dst)
 	}
+	maps.Copy(f.kept, rawLinks)
 	return f, nil
 }
 
