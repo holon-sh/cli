@@ -1,6 +1,7 @@
 package installation
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -189,6 +190,11 @@ func TestDevReloadStagingContracts(t *testing.T) {
 			ar.remove()
 			t.Fatalf("packSourceArchive err = %v, want %v", err, errSourceChanged)
 		}
+	}
+	canceled, stop := context.WithCancel(t.Context())
+	stop()
+	if _, _, _, err := stageDevSource(canceled, app, nil, false, &loop.digests); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled stageDevSource err = %v", err)
 	}
 }
 

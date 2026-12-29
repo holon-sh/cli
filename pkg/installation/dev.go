@@ -751,6 +751,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	if err != nil {
 		return false, err
 	}
+	userDir := app.Path
 	files, fp, fsys, err := stageDevSource(ctx, app, prepared, own == d.contracts[app.Name].served, &d.digests)
 	if err != nil {
 		return false, err
@@ -802,7 +803,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	delete(d.sent, app.Name)
 	reply, err := d.syncApp(ctx, app.Name, archive, opts)
 	if err != nil {
-		if pkg, _ := typegen.ReadPackageJSONFS(fsys); own == d.contracts[app.Name].served && opts.page && opts.mount == "" && last.started != fp && pkg.Declares(typegen.NodePackages[typegen.TargetUI]) {
+		if targets, _ := typegen.DeclaredTargets(userDir); own == d.contracts[app.Name].served && opts.page && opts.mount == "" && last.started != fp && slices.Contains(targets, typegen.TargetUI) {
 			_, alone := d.reloadApp(ctx, app, nil)
 			err = cmp.Or(alone, err)
 		}

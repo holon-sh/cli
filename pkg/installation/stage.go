@@ -166,7 +166,7 @@ func stageDevSource(ctx context.Context, app manifestApp, prepared *typegen.Prep
 			return nil
 		})
 	}
-	if err := g.Wait(); err != nil {
+	if err := cmp.Or(g.Wait(), ctx.Err()); err != nil {
 		return nil, "", nil, err
 	}
 	cache.mu.Lock()
