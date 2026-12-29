@@ -424,12 +424,15 @@ func TestLogsPagination(t *testing.T) {
 
 		for _, tc := range []struct {
 			omitted time.Duration
+			padding int
 			want    []string
 		}{
-			{-4 * time.Second, []string{"kept\n", "latest\n", "late\n", "live\n"}},
-			{-2 * time.Second, []string{"kept\n", "latest\n", "live\n"}},
+			{-4 * time.Second, 0, []string{"kept\n", "latest\n", "late\n", "live\n"}},
+			{-4 * time.Second, maxLogPageBytes * 5 / 8, []string{"kept\n", "latest\n", "late\n", "live\n"}},
+			{-2 * time.Second, 0, []string{"kept\n", "latest\n", "live\n"}},
 		} {
-			all = []protocol.LogRecord{rec(tc.omitted, "omitted"), rec(-2*time.Second, "kept"), rec(-1*time.Second, "latest")}
+			padding := strings.Repeat("x", tc.padding)
+			all = []protocol.LogRecord{rec(tc.omitted, "omitted"), rec(-2*time.Second, padding+"kept"), rec(-1*time.Second, padding+"latest")}
 			ctx, cancel := context.WithCancel(t.Context())
 			followed := &observedOutput{onWrite: func(text string) {
 				if strings.Contains(text, "live") {

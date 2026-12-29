@@ -509,6 +509,9 @@ func (m *Client) logs(ctx context.Context, req logsRequest, follow bool, stdout,
 				return records[cut:], true, records[cut-1].Time == records[cut].Time, nil
 			}
 			if len(printed) > 0 && slices.ContainsFunc(page, func(r protocol.LogRecord) bool { _, ok := printed[logKey(r)]; return ok }) {
+				if full && printedWhole(page[0], printed) {
+					page = page[1:]
+				}
 				return append(page, records...), false, false, nil
 			}
 			at, err := time.Parse(time.RFC3339Nano, page[0].Time)
@@ -614,6 +617,18 @@ func logLine(r protocol.LogRecord) string {
 }
 
 func logKey(r protocol.LogRecord) string { return logLine(r) + fmt.Sprint(r.Attributes) }
+
+// printedWhole reports whether r is the end of a printed log: a full page holds only the end of its oldest body.
+func printedWhole(r protocol.LogRecord, printed map[string]time.Time) bool {
+	head := r.Time + " " + r.Severity + " " + r.App + " "
+	tail := strings.TrimPrefix(logKey(r), head)
+	for key := range printed {
+		if strings.HasPrefix(key, head) && strings.HasSuffix(key, tail) {
+			return true
+		}
+	}
+	return false
+}
 
 func writeLogs(out io.Writer, records []protocol.LogRecord, printed map[string]time.Time) (time.Time, error) {
 	var newest time.Time
