@@ -340,28 +340,30 @@ func TestUpdateConflicts(t *testing.T) {
 			Apps: []protocol.App{app("hosted", hosted, "worker"), app("worker", worker), app("other", other)},
 		}
 		if phase != "" {
-			s.Operation, s.Lifecycle = &protocol.LifecycleOperation{ID: "op"}, &protocol.LifecycleStatus{ID: "op", Phase: phase}
+			s.Operation, s.Lifecycle = &protocol.LifecycleOperation{ID: "op"}, &protocol.LifecycleStatus{ID: "op", Phase: phase, Hook: "pre-deploy"}
 		}
 		return s
 	}
-	const running, succeeded, failed = "Running", protocol.PhaseSucceeded, protocol.PhaseFailed
-	var unread protocol.SessionResponse
+	const running, waiting, succeeded, failed = "Running", "WaitingForAuthorization", protocol.PhaseSucceeded, protocol.PhaseFailed
+	type states = []protocol.SessionResponse
 	replaced := session("3", running, "v1", "v1", "v1")
 	replaced.UID = "new"
 	for _, tc := range []struct {
-		name          string
-		status        int
-		during, after protocol.SessionResponse
-		want, writes  string
+		name         string
+		status       int
+		authorized   int
+		states       states
+		want, writes string
 	}{
-		{"another app changes", 409, session("2", running, "v1", "v1", "v2"), session("3", succeeded, "v1", "v1", "v2"), "<nil>", "13"},
-		{"the app changes", 409, session("2", running, "v2", "v1", "v1"), session("3", "", "v2", "v1", "v1"), "another deploy changed hosted while", "1"},
-		{"the update goes live", 409, session("2", running, "v3", "v1", "v1"), session("3", succeeded, "v3", "v1", "v1"), "<nil>", "1"},
-		{"the session is replaced", 409, session("2", running, "v1", "v1", "v1"), replaced, "execution identity changed", "1"},
-		{"another deploy fails and rolls back to the update", 409, session("2", failed, "v3", "v1", "v1"), unread, "Conflict", "1"},
-		{"nothing changed", 409, session("1", "", "v1", "v1", "v1"), unread, "Conflict", "1"},
-		{"a required app changes too, rejected", 412, session("2", succeeded, "v3", "v2", "v1"), unread, "another deploy changed hosted, worker while", "1"},
-		{"a required app changes too, lost response", 503, session("2", succeeded, "v3", "v2", "v1"), unread, "<nil>", "1"},
+		{"another app changes", 409, 403, states{session("2", waiting, "v1", "v1", "v2"), session("3", running, "v1", "v1", "v2"), session("3", running, "v1", "v1", "v2"), session("4", succeeded, "v1", "v1", "v2")}, "<nil>", "14"},
+		{"the app changes", 409, 200, states{session("2", running, "v2", "v1", "v1"), session("3", "", "v2", "v1", "v1")}, "another deploy changed hosted while", "1"},
+		{"the update goes live", 409, 200, states{session("2", running, "v3", "v1", "v1"), session("3", succeeded, "v3", "v1", "v1")}, "<nil>", "1"},
+		{"the session is replaced", 409, 403, states{session("2", running, "v1", "v1", "v1"), replaced}, "execution identity changed", "1"},
+		{"another deploy fails and rolls back to the update", 409, 403, states{session("2", failed, "v3", "v1", "v1")}, "Conflict", "1"},
+		{"another deploy never gets its authorization", 409, 403, states{session("2", waiting, "v1", "v1", "v1"), session("2", waiting, "v1", "v1", "v1")}, "Conflict\nForbidden", "1"},
+		{"nothing changed", 409, 403, states{session("1", "", "v1", "v1", "v1")}, "Conflict", "1"},
+		{"a required app changes too, rejected", 412, 403, states{session("2", succeeded, "v3", "v2", "v1")}, "another deploy changed hosted, worker while", "1"},
+		{"a required app changes too, lost response", 503, 403, states{session("2", succeeded, "v3", "v2", "v1")}, "<nil>", "1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -370,18 +372,22 @@ func TestUpdateConflicts(t *testing.T) {
 				h := newRunHarness(t)
 				h.control.on(func(w http.ResponseWriter, r *http.Request) {
 					if toolArgs(r)["revision"] != nil {
-						production = tc.after
+						production, tc.states = tc.states[0], tc.states[1:]
 					}
 					writeJSON(w, production)
 				}, protocol.ToolGetSession)
+				h.control.on(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(tc.authorized)
+					writeJSON(w, struct{}{})
+				}, protocol.ToolAuthorizeLifecycle)
 				h.control.on(func(w http.ResponseWriter, r *http.Request) {
 					var input protocol.UpdateSessionRequest
 					ok(t, json.NewDecoder(r.Body).Decode(&input))
-					if writes += input.ExpectedRevision; writes == "13" {
+					if writes += input.ExpectedRevision; len(tc.states) == 0 {
 						writeJSON(w, production)
 						return
 					}
-					production = tc.during
+					production, tc.states = tc.states[0], tc.states[1:]
 					w.WriteHeader(tc.status)
 				}, protocol.ToolUpdateSession)
 				h.start(t)
