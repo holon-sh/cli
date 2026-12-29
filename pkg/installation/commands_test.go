@@ -424,7 +424,7 @@ func TestAppCommands(t *testing.T) {
 			wantErr            bool
 			errContains        []string
 		}{
-			{args: []string{"app", "list"}, output: []string{"s-one 8m chat https://s-one.example/chat/mcp image registry.example/chat@", "s-one 8m other - ", "s-two - chat", "s-two - draft - source", "s-three - hf - remote huggingface.co public huggingface.co:443", "s-three - storage - remote {ACCOUNT}.blob.example public {ACCOUNT}.blob.example:443", "s-empty 23h59m -\n\n" + exited + "\n Error: boom\n at main (/app/index.js:5:11)\n"}},
+			{args: []string{"app", "list"}, output: []string{"SESSION ENV EXPIRES APP URL SOURCE ACCESS EGRESS RESTRICTED\n", "s-one dev 8m chat https://s-one.example/chat/mcp image registry.example/chat@", "s-one dev 8m other - ", "s-two dev - chat", "s-two dev - draft - source", "s-three dev - hf - remote huggingface.co public huggingface.co:443", "s-three dev - storage - remote {ACCOUNT}.blob.example public {ACCOUNT}.blob.example:443", "s-empty dev 23h59m -\n\n" + exited + "\n Error: boom\n at main (/app/index.js:5:11)\n"}},
 			{args: []string{"access", "set", "chat", "oauth", "app:chat:read"}, updates: []string{`s-one remove= {"access":{"server":{"oauth":{"scopes":["app:chat:read"]}}},"name":"chat"}`, `s-two remove= {"access":{"server":{"oauth":{"scopes":["app:chat:read"]},"callers":["other"]}},"name":"chat"}`}},
 			{args: []string{"app", "remove", "chat"}, updates: []string{"s-one remove=chat", "s-two remove=chat"}},
 			{args: []string{"app", "remove", "chat", "--session", "s-two"}, hookFailure: "BackoffLimitExceeded", updates: []string{"s-two remove=chat"}, wantErr: true, errContains: []string{"pre-delete: BackoffLimitExceeded"}},
@@ -474,6 +474,8 @@ func TestAppCommands(t *testing.T) {
 			{args: []string{"secret", "set", "alpha", "API_KEY"}, stdin: "sensitive\n\n", wantErr: true},
 			{args: []string{"logs", "alpha", "--env", "prod"}, output: []string{local + " alpha " + traceback + " trace_id=aaaa\n"}},
 			{args: []string{"logs"}, wantErr: true, errContains: []string{"s-one", "s-two"}},
+			{args: []string{"app", "list", "--session", "s-two"}, output: []string{"s-two dev - draft - source public", "s-two prod - hf - remote huggingface.co public huggingface.co:443"}},
+			{args: []string{"app", "list", "--env", "prod"}, output: []string{"production prod - weather - image registry.example/weather@"}},
 		} {
 			updates, hookFailure = nil, tc.hookFailure
 			var out bytes.Buffer
@@ -560,28 +562,22 @@ func TestServerJSONSchema(t *testing.T) {
 	}
 }
 
-func TestRemoteHost(t *testing.T) {
+func TestEgressSummary(t *testing.T) {
 	for _, tc := range []struct {
-		raw, host, egress string
+		raw, want string
 	}{
-		{"https://huggingface.co/mcp", "huggingface.co", "huggingface.co:443"},
-		{"https://{ACCOUNT}.blob.example/path?x=1", "{ACCOUNT}.blob.example", "{ACCOUNT}.blob.example:443"},
-		{"https://{ACCOUNT}.blob.example:8443/path?x=1#frag", "{ACCOUNT}.blob.example:8443", "{ACCOUNT}.blob.example:8443"},
-		{"https://{ACCOUNT}.example:{PORT}/mcp", "{ACCOUNT}.example:{PORT}", "{ACCOUNT}.example:{PORT}"},
-		{"{BASE_URL}/mcp?next=https://other.example", "{BASE_URL}", "{BASE_URL}:443"},
-		{"https://user:pass@{ACCOUNT}.example/mcp", "{ACCOUNT}.example", "{ACCOUNT}.example:443"},
-		{"https://[::1]/mcp", "[::1]", "[::1]:443"},
-		{"https://[::1]:8443/mcp", "[::1]:8443", "[::1]:8443"},
-		{"https://api.example:/mcp", "api.example:", "api.example:443"},
-		{"https://:/mcp", ":", ""},
-		{"", "", ""},
+		{"https://{ACCOUNT}.blob.example:8443/path?x=1#frag", "{ACCOUNT}.blob.example:8443"},
+		{"https://{ACCOUNT}.example:{PORT}/mcp", "{ACCOUNT}.example:{PORT}"},
+		{"{BASE_URL}/mcp?next=https://other.example", "{BASE_URL}:443"},
+		{"https://user:pass@{ACCOUNT}.example/mcp", "{ACCOUNT}.example:443"},
+		{"https://[::1]/mcp", "[::1]:443"},
+		{"https://[::1]:8443/mcp", "[::1]:8443"},
+		{"https://api.example:/mcp", "api.example:443"},
+		{"https://:/mcp", ""},
+		{"", ""},
 	} {
-		remote := protocol.Remote{URL: tc.raw}
-		if got := remoteHost(remote); got != tc.host {
-			t.Errorf("remoteHost(%q) = %q, want %q", tc.raw, got, tc.host)
-		}
-		if got := egressSummary(protocol.App{Remote: &remote}); got != tc.egress {
-			t.Errorf("egressSummary(%q) = %q, want %q", tc.raw, got, tc.egress)
+		if got := egressSummary(protocol.App{Remote: &protocol.Remote{URL: tc.raw}}); got != tc.want {
+			t.Errorf("egressSummary(%q) = %q, want %q", tc.raw, got, tc.want)
 		}
 	}
 }
