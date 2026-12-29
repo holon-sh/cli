@@ -236,9 +236,11 @@ func mountDeviceAuth(t *testing.T, mux *http.ServeMux, issuer string, check func
 	t.Helper()
 	base := strings.TrimSuffix(issuer, "/")
 	mux.HandleFunc(protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
-		check(r)
+		if _, _, ours := protocol.ParseHost(base, r.Host); !ours {
+			t.Errorf("discovery host = %q, want a host of %s", r.Host, base)
+		}
 		writeJSON(w, protocol.Info{
-			Installation: protocol.InstallationReference{Origin: "https://" + r.Host, UID: "test-installation"}, Version: "test",
+			Installation: protocol.InstallationReference{Origin: base, UID: "test-installation"}, Version: "test",
 			OAuth: &protocol.OAuthInfo{Issuer: issuer, AdminAudience: adminAudience(base), CLIClientID: "cli-test"},
 		})
 	})
