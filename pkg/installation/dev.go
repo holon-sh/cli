@@ -630,9 +630,9 @@ func (d *devLoop) sync(ctx context.Context) error {
 		seq      int
 		contract heldContract
 	}
-	turns, reading, latest := map[string]int{}, map[string]int{}, map[string]int{}
+	turns, reading, latest, recorded := map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}
 	running, deferred := map[string]bool{}, map[string]error{}
-	pending := func(name string) bool { return d.dirty[name] && turns[name] < 3 }
+	pending := func(name string) bool { return d.dirty[name] && turns[name] < 3 && d.local(name) != nil }
 	active := func(name string) bool { return running[name] || reading[name] > 0 || pending(name) }
 	builds, reads := make(chan buildEvent, len(d.manifest.Apps)), make(chan readEvent)
 	launch := func() {
@@ -653,8 +653,8 @@ func (d *devLoop) sync(ctx context.Context) error {
 			return v
 		}
 		overlaps := func(a string) bool {
-			return a != "" && slices.ContainsFunc(d.manifest.Apps, func(b manifestApp) bool {
-				return running[b.Name] && b.Path != "" && (clientutil.PathInside(a, b.Path) || clientutil.PathInside(b.Path, a))
+			return slices.ContainsFunc(d.manifest.Apps, func(b manifestApp) bool {
+				return running[b.Name] && (clientutil.PathInside(a, b.Path) || clientutil.PathInside(b.Path, a))
 			})
 		}
 		for _, app := range d.manifest.Apps {
@@ -664,7 +664,6 @@ func (d *devLoop) sync(ctx context.Context) error {
 			if err := deferred[app.Name]; err != nil {
 				delete(deferred, app.Name)
 				if !pending(app.Name) {
-					d.failed[app.Name] = true
 					reason, output := err.Error(), ""
 					if failure, ok := errors.AsType[*httpError](err); ok && failure.Message != "" {
 						reason, output = failure.Message, failure.Output
@@ -694,8 +693,24 @@ func (d *devLoop) sync(ctx context.Context) error {
 			if reading[ev.name]--; reading[ev.name] == 0 {
 				delete(reading, ev.name)
 			}
-			if ctx.Err() == nil && ev.seq == latest[ev.name] {
+			if ctx.Err() != nil {
+				continue
+			}
+			if ev.contract.err != nil {
+				if ev.seq == latest[ev.name] {
+					_ = d.recordContract(ev.name, ev.contract)
+				}
+				continue
+			}
+			if ev.seq > recorded[ev.name] {
+				recorded[ev.name] = ev.seq
+				prevErr := d.contracts[ev.name].err
 				_ = d.recordContract(ev.name, ev.contract)
+				if ev.seq < latest[ev.name] {
+					c := d.contracts[ev.name]
+					c.err = prevErr
+					d.contracts[ev.name] = c
+				}
 			}
 		case result := <-builds:
 			app, worker := result.app, result.worker
@@ -735,6 +750,7 @@ func (d *devLoop) sync(ctx context.Context) error {
 				}
 				continue
 			}
+			d.failed[app.Name] = true
 			deferred[app.Name] = result.err
 		}
 	}
