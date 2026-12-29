@@ -122,7 +122,7 @@ func (f *controlFixtures) onMatch(match map[string]string, handler http.HandlerF
 }
 
 var codeByStatus = map[int]string{
-	403: "forbidden", 404: "not_found", 412: "precondition_failed",
+	403: "forbidden", 404: "not_found", 409: "conflict", 412: "precondition_failed",
 }
 
 func (f *controlFixtures) find(name string, args map[string]any) http.HandlerFunc {
