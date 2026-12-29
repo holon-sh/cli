@@ -449,19 +449,6 @@ type sourceBuild struct {
 	root, fingerprint string
 }
 
-func snapshotApp(app manifestApp, snapDir string) (root, fp string, err error) {
-	if clientutil.PathInside(snapDir, app.Path) {
-		return "", "", fmt.Errorf("%s: build metadata must be outside application source", app.Name)
-	}
-	root = filepath.Join(snapDir, "sources", app.Name)
-	if fp, err = snapshotSource(app, root); err == nil {
-		if _, err = hookartifact.Discover(os.DirFS(root)); err == nil {
-			err = checkSourceEntry(app, root)
-		}
-	}
-	return root, fp, err
-}
-
 func lockSources(manifest manifestSpec) (func(), error) {
 	var consumers []typegen.Consumer
 	for _, app := range manifest.Apps {
@@ -490,12 +477,6 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 	if err := shipApps(ctx, apps, upload); err != nil {
 		return protocol.AppsRequest{}, err
 	}
-	parent, err := os.MkdirTemp("", "holon-types-")
-	if err != nil {
-		return protocol.AppsRequest{}, err
-	}
-	defer func() { _ = os.RemoveAll(parent) }()
-
 	if options.host == protocol.DevHost {
 		for i := range apps {
 			app := &apps[i]
@@ -509,12 +490,18 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 			if _, err := pathAppConsumer(*app); err != nil {
 				return protocol.AppsRequest{}, err
 			}
-			if _, _, err := snapshotApp(*app, parent); err != nil {
+			if err := validateSourceApp(*app); err != nil {
 				return protocol.AppsRequest{}, err
 			}
 		}
 		return protocol.AppsRequest{RequestID: strings.ToLower(rand.Text()), Apps: declarations(apps)}, nil
 	}
+
+	parent, err := os.MkdirTemp("", "holon-types-")
+	if err != nil {
+		return protocol.AppsRequest{}, err
+	}
+	defer func() { _ = os.RemoveAll(parent) }()
 
 	bs := &buildSession{upload: upload, snapDir: parent, sources: map[string]*sourceBuild{}}
 	defer func() { err = errors.Join(err, bs.close(ctx)) }()
@@ -578,7 +565,14 @@ func prepareContracts(ctx context.Context, apps []manifestApp, deployed []protoc
 		if options.manager.info.ImageRepositoryPrefix != "" {
 			return nil, fmt.Errorf("%s: holon deploy builds source apps in the installation's registry, which this installation turns off; ship it as an image: app", app.Name)
 		}
-		root, fp, err := snapshotApp(*app, bs.snapDir)
+		root := filepath.Join(bs.snapDir, "sources", app.Name)
+		fp, err := snapshotSource(*app, root)
+		if err == nil {
+			_, err = hookartifact.Discover(os.DirFS(root))
+		}
+		if err == nil {
+			err = checkSourceEntry(*app, root)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -1047,24 +1041,180 @@ func imageExpectations(ctx context.Context, image string, binding bool, options 
 	return pinned, expects, nil
 }
 
-func snapshotSource(app manifestApp, destination string) (string, error) {
+type sourceFS struct {
+	root string
+	kept map[string]string
+}
+
+func (f sourceFS) resolve(name string) (string, error) {
+	if !fs.ValidPath(name) {
+		return "", fs.ErrInvalid
+	}
+	cur := "."
+	if name == "." {
+		return cur, nil
+	}
+	for part := range strings.SplitSeq(name, "/") {
+		next := path.Join(cur, part)
+		target, ok := f.kept[next]
+		if !ok {
+			return "", fs.ErrNotExist
+		}
+		cur = cmp.Or(target, next)
+	}
+	return cur, nil
+}
+
+func (f *sourceFS) has(name string) bool {
+	if f == nil {
+		return true
+	}
+	_, err := f.resolve(name)
+	return err == nil
+}
+
+func (f sourceFS) Open(name string) (fs.File, error) {
+	rel, err := f.resolve(name)
+	if err != nil {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: err}
+	}
+	return os.Open(filepath.Join(f.root, filepath.FromSlash(rel)))
+}
+
+func (f sourceFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	rel, err := f.resolve(name)
+	if err != nil {
+		return nil, &fs.PathError{Op: "readdir", Path: name, Err: err}
+	}
+	entries, err := os.ReadDir(filepath.Join(f.root, filepath.FromSlash(rel)))
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(entries, func(e fs.DirEntry) bool {
+		_, ok := f.kept[path.Join(rel, e.Name())]
+		return !ok
+	}), nil
+}
+
+func checkSourceContext(app manifestApp) error {
+	if clientutil.PathInside(os.TempDir(), app.Path) {
+		return fmt.Errorf("%s: build metadata must be outside application source", app.Name)
+	}
 	dir, err := clientConfigDir("")
 	if err != nil {
-		return "", err
+		return err
 	}
 	if clientutil.PathInside(filepath.Join(dir, "tls"), app.Path) {
-		return "", fmt.Errorf("build context for %s must not contain Holon's certificate authority directory", app.Name)
+		return fmt.Errorf("build context for %s must not contain Holon's certificate authority directory", app.Name)
+	}
+	return nil
+}
+
+func validateSourceApp(app manifestApp) error {
+	if err := checkSourceContext(app); err != nil {
+		return err
+	}
+	info, err := os.Lstat(app.Path)
+	if err != nil {
+		return fmt.Errorf("build context for %s: %w", app.Name, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("build context for %s must be a real directory", app.Name)
+	}
+	root, err := filepath.EvalSymlinks(app.Path)
+	if err != nil {
+		return err
+	}
+	rules, err := typegen.ReadSourceRules(root)
+	if err != nil {
+		return err
+	}
+	kept := map[string]string{}
+	err = filepath.WalkDir(root, func(p string, item fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		ignored, below, err := rules.Ignored(p, item.IsDir())
+		if err != nil {
+			return err
+		}
+		if ignored {
+			if item.IsDir() && below {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, _ := filepath.Rel(root, p)
+		if rel == "." {
+			return nil
+		}
+		var target string
+		if mode := item.Type(); mode&os.ModeSymlink != 0 {
+			resolved, err := filepath.EvalSymlinks(p)
+			if err != nil {
+				return err
+			}
+			relTarget, err := filepath.Rel(root, resolved)
+			if err != nil || !filepath.IsLocal(relTarget) {
+				return fmt.Errorf("source symlink escapes application: %s", rel)
+			}
+			linked, err := os.Stat(resolved)
+			if err != nil {
+				return err
+			}
+			if excluded, _, err := rules.Ignored(resolved, linked.IsDir()); err != nil {
+				return err
+			} else if excluded {
+				return fmt.Errorf("source symlink targets an excluded file: %s", rel)
+			}
+			target = filepath.ToSlash(relTarget)
+		} else if !item.IsDir() && !mode.IsRegular() {
+			return fmt.Errorf("unsupported source entry: %s", rel)
+		}
+		if rel == ".dockerignore" {
+			return nil
+		}
+		slash := filepath.ToSlash(rel)
+		kept[slash] = target
+		for dir := path.Dir(slash); dir != "."; dir = path.Dir(dir) {
+			if _, ok := kept[dir]; ok {
+				break
+			}
+			kept[dir] = ""
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	fsys := sourceFS{root: root, kept: kept}
+	if _, err := hookartifact.Discover(fsys); err != nil {
+		return err
+	}
+	return checkFilteredSourceEntry(app, root, &fsys)
+}
+
+func snapshotSource(app manifestApp, destination string) (string, error) {
+	if err := checkSourceContext(app); err != nil {
+		return "", err
 	}
 	return typegen.SnapshotSource(app.Name, app.Path, destination)
 }
 
 func checkSourceEntry(app manifestApp, root string) error {
+	return checkFilteredSourceEntry(app, root, nil)
+}
+
+func checkFilteredSourceEntry(app manifestApp, root string, fsys *sourceFS) error {
 	entry, err := typegen.SourceEntry(root)
 	if err != nil {
 		return err
 	}
+	if !fsys.has(entry) {
+		entry = ""
+	}
 	refused := entry == "" || app.resolved.stdio
-	if ext := filepath.Ext(entry); !refused && (ext == ".ts" || ext == ".js") {
+	if ext := filepath.Ext(entry); !refused && (ext == ".ts" || ext == ".js") && fsys.has("package.json") {
 		pkg, err := typegen.ReadPackageJSON(root)
 		if err != nil {
 			return err
