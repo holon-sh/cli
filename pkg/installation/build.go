@@ -63,6 +63,7 @@ var (
 type manifestSpec struct {
 	Origin            string
 	Apps              []manifestApp
+	localProduction   []string
 	discovered        []manifest.App
 	file              string
 	baseDir           string
@@ -200,7 +201,13 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 	for i := 0; i < len(apps); i++ {
 		name := apps[i]
 		held := slices.IndexFunc(deployed, func(a protocol.App) bool { return !a.Inherited && a.Name == name })
-		if done[name] || i >= roots && held >= 0 && options.host == protocol.AdminHost {
+		if done[name] {
+			continue
+		}
+		if i >= roots && held >= 0 && options.host == protocol.AdminHost {
+			if _, err := manifest.app(name); err == nil {
+				resolved.localProduction = append(resolved.localProduction, name)
+			}
 			continue
 		}
 		app, err := manifest.app(name)
@@ -503,7 +510,7 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 		return protocol.AppsRequest{RequestID: strings.ToLower(rand.Text()), Apps: declarations(apps)}, nil
 	}
 
-	bs := &buildSession{upload: upload, snapDir: parent, sources: map[string]*sourceBuild{}}
+	bs := &buildSession{upload: upload, snapDir: parent, sources: map[string]*sourceBuild{}, localProduction: resolved.localProduction}
 	defer func() { err = errors.Join(err, bs.close(ctx)) }()
 	prepared, err := prepareContracts(ctx, apps, deployed, options, bs)
 	if err != nil {
@@ -605,6 +612,9 @@ func prepareContracts(ctx context.Context, apps []manifestApp, deployed []protoc
 		if HTTPStatus(err) == http.StatusNotFound {
 			return nil, fmt.Errorf("%s is neither an app in this project nor on the installation; declare it in holon.yaml or add it to the installation", name)
 		}
+		if err != nil {
+			bs.localProduction = slices.DeleteFunc(bs.localProduction, func(n string) bool { return n == name })
+		}
 		unread = append(unread, err)
 	}
 	options.output.problem("MCP contracts", errors.Join(unread...))
@@ -698,10 +708,21 @@ func shipApps(ctx context.Context, apps []manifestApp, upload *imageUpload) erro
 }
 
 type buildSession struct {
-	upload  *imageUpload
-	snapDir string
-	session protocol.SessionResponse
-	sources map[string]*sourceBuild
+	upload          *imageUpload
+	snapDir         string
+	session         protocol.SessionResponse
+	sources         map[string]*sourceBuild
+	localProduction []string
+}
+
+func (b *buildSession) productionHint(src *sourceBuild) string {
+	deps := slices.DeleteFunc(slices.Clone(src.app.resolved.Requires), func(req string) bool { return !slices.Contains(b.localProduction, req) })
+	if len(deps) == 0 {
+		return ""
+	}
+	slices.Sort(deps)
+	return fmt.Sprintf("\nhint: %s used production's contract for %s, not local source; deploy them together by passing %s to holon deploy",
+		src.app.Name, strings.Join(deps, ", "), strings.Join(append(deps, src.app.Name), " "))
 }
 
 func (b *buildSession) start(ctx context.Context, apps []*manifestApp, dependencies []protocol.App) error {
@@ -724,10 +745,9 @@ func (b *buildSession) start(ctx context.Context, apps []*manifestApp, dependenc
 	created := b.upload.output.measure("build session", "create")
 	err := b.upload.manager.Call(ctx, protocol.DevHost, protocol.ToolCreateSession, request, &b.session)
 	created()
-	if err != nil {
-		return err
+	if err == nil {
+		b.session, err = waitSessionReady(ctx, b.upload.manager, b.session, b.upload.output)
 	}
-	b.session, err = waitSessionReady(ctx, b.upload.manager, b.session, b.upload.output)
 	return err
 }
 
@@ -743,40 +763,44 @@ func (b *buildSession) extract(ctx context.Context, language, toolingDir, client
 	src := slices.MinFunc(sources, func(a, b *sourceBuild) int { return strings.Compare(a.app.Name, b.app.Name) })
 	defer b.upload.output.measure(src.app.Name, "contract")()
 	if language == "go" {
-		served, err := b.serve(ctx, src, clientsDir)
+		if err := b.post(ctx, src, "source", func(s string) any { return runtimecontract.Reload{Source: s} }, new(protocol.ReloadAppResult), clientsDir, src.root); err != nil {
+			return err
+		}
+		served, err := b.upload.manager.appContract(ctx, b.session.Name, src.app.Name)
 		if err != nil {
 			return err
 		}
 		return json.NewEncoder(stdout).Encode(served)
 	}
-	holon, err := os.MkdirTemp("", "holon-contract-")
-	if err != nil {
-		return err
+	holon, err := os.MkdirTemp(b.snapDir, "contract-")
+	if err == nil {
+		err = os.CopyFS(filepath.Join(holon, ".holon", "tooling"), os.DirFS(filepath.Join(toolingDir, language)))
 	}
-	defer func() { _ = os.RemoveAll(holon) }()
-	if err := os.CopyFS(filepath.Join(holon, ".holon", "tooling"), os.DirFS(filepath.Join(toolingDir, language))); err != nil {
+	if err != nil {
 		return err
 	}
 	command := slices.Concat([]string{contractRunners[language].program}, typegen.RunnerCommand(language, path.Join(".holon", "tooling"), "."), []string{"."}, args[1:])
-	reply, err := b.build(ctx, src.app.Name, runtimecontract.Build{Run: command}, holon, clientsDir, src.root)
-	if err != nil {
+	var reply runtimecontract.BuildReply
+	if err := b.post(ctx, src, "build", func(s string) any { return runtimecontract.Build{Source: s, Run: command} }, &reply, holon, clientsDir, src.root); err != nil {
 		return err
 	}
 	if reply.Ran.ExitCode != 0 {
-		return &typegen.RunnerError{Status: reply.Ran.ExitCode, Stderr: reply.Ran.Stderr}
+		stderr := reply.Ran.Stderr
+		if reply.Ran.ExitCode != 3 && reply.Ran.ExitCode != 4 {
+			stderr += b.productionHint(src)
+		}
+		return &typegen.RunnerError{Status: reply.Ran.ExitCode, Stderr: stderr}
 	}
-	if language == "typescript" {
-		var served typegen.Served
-		if json.Unmarshal([]byte(reply.Ran.Stdout), &served) == nil {
-			if err := served.CheckNodePackages(src.app.Name); err != nil {
-				return err
-			}
-			if served.Signatures != nil {
-				for _, s := range sources {
-					holon := filepath.Join(s.root, ".holon")
-					if err := errors.Join(os.MkdirAll(holon, 0o755), os.WriteFile(filepath.Join(holon, "signatures.json"), served.Signatures, 0o644)); err != nil {
-						return err
-					}
+	var served typegen.Served
+	if language == "typescript" && json.Unmarshal([]byte(reply.Ran.Stdout), &served) == nil {
+		if err := served.CheckNodePackages(src.app.Name); err != nil {
+			return err
+		}
+		if served.Signatures != nil {
+			for _, s := range sources {
+				holon := filepath.Join(s.root, ".holon")
+				if err := errors.Join(os.MkdirAll(holon, 0o755), os.WriteFile(filepath.Join(holon, "signatures.json"), served.Signatures, 0o644)); err != nil {
+					return err
 				}
 			}
 		}
@@ -785,31 +809,17 @@ func (b *buildSession) extract(ctx context.Context, language, toolingDir, client
 	return err
 }
 
-// serve reads the contract that a compiled app answers when it runs in the build session, before its page is built.
-func (b *buildSession) serve(ctx context.Context, src *sourceBuild, clientsDir string) (*typegen.Served, error) {
-	source, err := b.upload.overlay(ctx, src.app.Name, clientsDir, src.root)
-	if err == nil {
-		err = b.post(ctx, src.app.Name, "source", runtimecontract.Reload{Source: source}, new(protocol.ReloadAppResult))
+func (b *buildSession) post(ctx context.Context, src *sourceBuild, route string, body func(string) any, reply any, roots ...string) error {
+	source, err := b.upload.overlay(ctx, src.app.Name, roots...)
+	if err != nil {
+		return err
+	}
+	err = b.upload.manager.postSource(ctx, b.session.Name, src.app.Name, route, body(source), reply)
+	if failure, ok := errors.AsType[*httpError](err); ok && failure.Message != "" {
+		return fmt.Errorf("build %s: %s\n%s%s", src.app.Name, failure.Message, strings.TrimSpace(failure.Output), b.productionHint(src))
 	}
 	if err != nil {
-		return nil, err
-	}
-	return b.upload.manager.appContract(ctx, b.session.Name, src.app.Name)
-}
-
-func (b *buildSession) build(ctx context.Context, app string, build runtimecontract.Build, roots ...string) (reply runtimecontract.BuildReply, err error) {
-	if build.Source, err = b.upload.overlay(ctx, app, roots...); err == nil {
-		err = b.post(ctx, app, "build", build, &reply)
-	}
-	return reply, err
-}
-
-func (b *buildSession) post(ctx context.Context, app, route string, body, reply any) error {
-	err := b.upload.manager.postSource(ctx, b.session.Name, app, route, body, reply)
-	if failure, ok := errors.AsType[*httpError](err); ok && failure.Message != "" {
-		return fmt.Errorf("build %s: %s\n%s", app, failure.Message, strings.TrimSpace(failure.Output))
-	} else if err != nil {
-		return fmt.Errorf("build %s: %w", app, err)
+		return fmt.Errorf("build %s: %w", src.app.Name, err)
 	}
 	return nil
 }
@@ -833,14 +843,15 @@ func (b *buildSession) buildSource(ctx context.Context, src *sourceBuild, prepar
 			HasConfig: typegen.IsFile(filepath.Join(src.root, "tsconfig.json")),
 		}))
 	}
+	var reply runtimecontract.BuildReply
 	built := b.upload.output.measure(app.Name, "build")
-	reply, err := b.build(ctx, app.Name, build, src.root)
+	err := b.post(ctx, src, "build", func(s string) any { build.Source = s; return build }, &reply, src.root)
 	built()
 	if err != nil {
 		return "", err
 	}
 	if reply.Ran != nil && reply.Ran.ExitCode != 0 {
-		return "", fmt.Errorf("%s does not type-check against its typed contracts:\n%s", app.Name, strings.TrimSpace(reply.Ran.Stdout+reply.Ran.Stderr))
+		return "", fmt.Errorf("%s does not type-check against its typed contracts:\n%s%s", app.Name, strings.TrimSpace(reply.Ran.Stdout+reply.Ran.Stderr), b.productionHint(src))
 	}
 	return b.upload.push(ctx, app, func(repository *remote.Repository) (ocispec.Descriptor, error) {
 		manifest, err := repository.Resolve(ctx, reply.Image)
@@ -883,7 +894,7 @@ func (u *imageUpload) overlay(ctx context.Context, app string, roots ...string) 
 func (u *imageUpload) pushOverlay(ctx context.Context, app string, overlay packedOverlay) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	err := u.repository(ctx, app, func(repository *remote.Repository, _ protocol.UploadGrant) error {
+	if err := u.repository(ctx, app, func(repository *remote.Repository, _ protocol.UploadGrant) error {
 		// Each attempt opens the file, because a push closes what it sends.
 		file, err := os.Open(overlay.file)
 		if err != nil {
@@ -891,8 +902,7 @@ func (u *imageUpload) pushOverlay(ctx context.Context, app string, overlay packe
 		}
 		defer func() { _ = file.Close() }()
 		return repository.Blobs().Push(ctx, overlay.Descriptor, file)
-	})
-	if err != nil {
+	}); err != nil {
 		return fmt.Errorf("upload the source of %s: %w", app, err)
 	}
 	return nil
@@ -923,41 +933,30 @@ func (u *imageUpload) destination(ctx context.Context, app, rejected string) (*r
 	defer u.mu.Unlock()
 	if u.grant.Registry == "" || rejected != "" && rejected == u.grant.Grant && !u.renewed {
 		var grant protocol.UploadGrant
-		var err error
 		if prefix := u.manager.info.ImageRepositoryPrefix; prefix != "" {
 			registry, repository, _ := strings.Cut(prefix, "/")
-			repositories := make(map[string]string, len(u.apps))
+			grant = protocol.UploadGrant{Registry: registry, Repositories: make(map[string]string, len(u.apps))}
 			for _, name := range u.apps {
-				repositories[name] = repository + "/" + name
+				grant.Repositories[name] = repository + "/" + name
 			}
-			grant = protocol.UploadGrant{Registry: registry, Repositories: repositories}
-		} else {
-			err = u.manager.Call(ctx, u.host, protocol.ToolUploadGrant, protocol.UploadRequest{Apps: u.apps}, &grant)
-		}
-		if err == nil {
-			registry, parseErr := url.Parse("//" + grant.Registry)
-			switch {
-			case parseErr != nil || registry.Host != grant.Registry || registry.Hostname() == "" ||
-				len(grant.Registry) > 253 || strings.TrimSpace(grant.Registry) != grant.Registry:
-				err = errors.New("upload grant has an invalid registry")
-			case grant.Grant != "" && !validToken(grant.Grant):
-				err = errors.New("upload grant is invalid")
-			default:
-				if i := slices.IndexFunc(u.apps, func(name string) bool { return !protocol.ValidRepository(grant.Repositories[name]) }); i >= 0 {
-					err = fmt.Errorf("upload grant has an invalid repository for %s", u.apps[i])
-				}
-			}
-		}
-		if err != nil {
+		} else if err := u.manager.Call(ctx, u.host, protocol.ToolUploadGrant, protocol.UploadRequest{Apps: u.apps}, &grant); err != nil {
 			return nil, grant, err
 		}
-		if u.grant.Registry != "" {
-			if grant.Registry != u.grant.Registry || !maps.Equal(grant.Repositories, u.grant.Repositories) {
-				return nil, grant, errors.New("upload destination changed during renewal")
-			}
-			u.renewed = true
+		registry, parseErr := url.Parse("//" + grant.Registry)
+		switch {
+		case parseErr != nil || registry.Host != grant.Registry || registry.Hostname() == "" ||
+			len(grant.Registry) > 253 || strings.TrimSpace(grant.Registry) != grant.Registry:
+			return nil, grant, errors.New("upload grant has an invalid registry")
+		case grant.Grant != "" && !validToken(grant.Grant):
+			return nil, grant, errors.New("upload grant is invalid")
 		}
-		u.grant = grant
+		if i := slices.IndexFunc(u.apps, func(name string) bool { return !protocol.ValidRepository(grant.Repositories[name]) }); i >= 0 {
+			return nil, grant, fmt.Errorf("upload grant has an invalid repository for %s", u.apps[i])
+		}
+		if u.grant.Registry != "" && (grant.Registry != u.grant.Registry || !maps.Equal(grant.Repositories, u.grant.Repositories)) {
+			return nil, grant, errors.New("upload destination changed during renewal")
+		}
+		u.renewed, u.grant = u.grant.Registry != "", grant
 	}
 	var credential auth.CredentialFunc
 	if u.grant.Grant != "" {
