@@ -821,69 +821,93 @@ func walkSource(name, dir string, visit func(rel string, item fs.DirEntry, link 
 }
 
 type filteredFS struct {
-	fsys fs.ReadLinkFS
-	kept map[string]bool
+	fsys  fs.ReadLinkFS
+	kept  map[string]bool
+	links map[string]string
 }
 
-func (f filteredFS) lookup(name string) (exists, live bool) {
+func (f filteredFS) target(name string) (string, bool) {
+	canon, _, live := f.lookup(name)
+	return cmp.Or(f.links[canon], canon), live
+}
+
+func (f filteredFS) lookup(name string) (canon string, exists, live bool) {
 	if live, exists = f.kept[name]; exists {
-		return true, live
+		return name, true, live
 	}
 	info, err := f.fsys.Lstat(name)
 	if err != nil {
-		return false, false
+		return "", false, false
 	}
-	if _, dirLive := f.lookup(path.Dir(name)); !dirLive {
-		return false, false
+	dir, ok := f.target(path.Dir(name))
+	if !ok {
+		return "", false, false
 	}
-	for k, ok := range f.kept {
-		if strings.EqualFold(path.Base(k), path.Base(name)) {
-			if ki, err := f.fsys.Lstat(k); err == nil && os.SameFile(info, ki) {
-				return true, ok
-			}
+	base := path.Base(name)
+	cand := path.Join(dir, base)
+	if live, exists = f.kept[cand]; exists {
+		return cand, true, live
+	}
+	entries, err := fs.ReadDir(f.fsys, dir)
+	if err != nil {
+		return "", false, false
+	}
+	var match string
+	for _, e := range entries {
+		if e.Name() == base {
+			return "", false, false
+		}
+		if strings.EqualFold(e.Name(), base) {
+			match = path.Join(dir, e.Name())
 		}
 	}
-	return false, false
+	if live, ok := f.kept[match]; ok {
+		if ei, err := f.fsys.Lstat(match); err == nil && os.SameFile(info, ei) {
+			return match, true, live
+		}
+	}
+	return "", false, false
 }
 
 func (f filteredFS) Open(name string) (fs.File, error) {
-	if _, live := f.lookup(name); !live {
+	if _, _, live := f.lookup(name); !live {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
 	}
 	return f.fsys.Open(name)
 }
 
 func (f filteredFS) Lstat(name string) (fs.FileInfo, error) {
-	if exists, _ := f.lookup(name); !exists {
+	if _, exists, _ := f.lookup(name); !exists {
 		return nil, &fs.PathError{Op: "lstat", Path: name, Err: fs.ErrNotExist}
 	}
 	return f.fsys.Lstat(name)
 }
 
 func (f filteredFS) ReadLink(name string) (string, error) {
-	if exists, _ := f.lookup(name); !exists {
+	if _, exists, _ := f.lookup(name); !exists {
 		return "", &fs.PathError{Op: "readlink", Path: name, Err: fs.ErrNotExist}
 	}
 	return f.fsys.ReadLink(name)
 }
 
 func (f filteredFS) ReadDir(name string) ([]fs.DirEntry, error) {
-	if _, live := f.lookup(name); !live {
+	dir, ok := f.target(name)
+	if !ok {
 		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrNotExist}
 	}
-	entries, err := fs.ReadDir(f.fsys, name)
+	entries, err := fs.ReadDir(f.fsys, dir)
 	if err != nil {
 		return nil, err
 	}
 	return slices.DeleteFunc(entries, func(e fs.DirEntry) bool {
-		exists, _ := f.lookup(path.Join(name, e.Name()))
-		return !exists
+		_, ok := f.kept[path.Join(dir, e.Name())]
+		return !ok
 	}), nil
 }
 
 func ValidateSource(name, dir string) (fs.FS, error) {
 	kept := map[string]bool{".": true}
-	var links [][2]string
+	links := map[string]string{}
 	root, err := walkSource(name, dir, func(rel string, _ fs.DirEntry, link string, _ *os.File) error {
 		if rel == "." || rel == dockerignoreFile {
 			return nil
@@ -891,7 +915,7 @@ func ValidateSource(name, dir string) (fs.FS, error) {
 		slash := filepath.ToSlash(rel)
 		kept[slash] = true
 		if link != "" {
-			links = append(links, [2]string{slash, path.Join(path.Dir(slash), filepath.ToSlash(link))})
+			links[slash] = path.Join(path.Dir(slash), filepath.ToSlash(link))
 		}
 		for d := path.Dir(slash); !kept[d]; d = path.Dir(d) {
 			kept[d] = true
@@ -901,9 +925,13 @@ func ValidateSource(name, dir string) (fs.FS, error) {
 	if err != nil {
 		return nil, err
 	}
-	f := filteredFS{os.DirFS(root).(fs.ReadLinkFS), kept}
-	for _, link := range links {
-		_, kept[link[0]] = f.lookup(link[1])
+	f := filteredFS{os.DirFS(root).(fs.ReadLinkFS), kept, links}
+	for src, dst := range links {
+		if target, _, live := f.lookup(dst); live {
+			links[src] = target
+		} else {
+			kept[src] = false
+		}
 	}
 	return f, nil
 }
