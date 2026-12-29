@@ -235,23 +235,31 @@ func newLogsCommand(config *commandConfig) *cobra.Command {
 
 type configurationScope string
 
-func withScope(cmd *cobra.Command, run func(*cobra.Command, []string, configurationScope) error) *cobra.Command {
-	environment, session := "dev", ""
-	cmd.Flags().StringVar(&environment, "env", environment, "Target environment: dev or prod")
-	cmd.Flags().StringVar(&session, "session", "", "Target development session by name")
-	cmd.MarkFlagsMutuallyExclusive("env", "session")
+func withEnvironment(cmd *cobra.Command, run func(*cobra.Command, []string, configurationScope) error) *cobra.Command {
+	var environment string
+	cmd.Flags().StringVar(&environment, "env", "dev", "Target environment: dev or prod")
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		if environment != "dev" && environment != "prod" {
-			return errors.New("--env must be dev or prod")
+		switch environment {
+		case "dev":
+			return run(cmd, args, "")
+		case "prod":
+			return run(cmd, args, protocol.ProductionName)
 		}
+		return errors.New("--env must be dev or prod")
+	}
+	return cmd
+}
+
+func withScope(cmd *cobra.Command, run func(*cobra.Command, []string, configurationScope) error) *cobra.Command {
+	var session string
+	cmd = withEnvironment(cmd, func(cmd *cobra.Command, args []string, scope configurationScope) error {
 		if session != "" && !protocol.ValidSessionName(session) {
 			return errors.New("--session requires a development session name")
 		}
-		if environment == "prod" {
-			return run(cmd, args, protocol.ProductionName)
-		}
-		return run(cmd, args, configurationScope(session))
-	}
+		return run(cmd, args, cmp.Or(scope, configurationScope(session)))
+	})
+	cmd.Flags().StringVar(&session, "session", "", "Target development session by name")
+	cmd.MarkFlagsMutuallyExclusive("env", "session")
 	return cmd
 }
 
@@ -497,34 +505,22 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 }
 
 func newMemoryCommand(config *commandConfig) *cobra.Command {
-	action := func(use, short, example string, args cobra.PositionalArgs) *cobra.Command {
-		var environment string
-		cmd := subcmd(use, short, example, args, func(cmd *cobra.Command, args []string) error {
+	action := func(cmd *cobra.Command) *cobra.Command {
+		cmd.Long = cmd.Short + ". It applies to every development session, including ones that start later. " +
+			"Production takes its memory from the installation's Helm values."
+		return withEnvironment(cmd, func(cmd *cobra.Command, args []string, scope configurationScope) error {
 			app, memory := args[0], strings.Join(args[1:], "")
-			if len(args) == 2 && strings.TrimSuffix(memory, "B") == "" {
-				return errors.New("the memory is empty; holon memory delete returns an app to the default")
-			}
-			production := fmt.Sprintf("production takes its memory from the installation's Helm values, such as --set apps.memory.%s=2Gi", app)
-			if environment != "dev" {
-				return errors.New(production)
-			}
-			if memory != "" && !protocol.ValidAppName(app) {
+			if !protocol.ValidAppName(app) {
 				return fmt.Errorf("invalid app name %q", app)
 			}
+			if scope == protocol.ProductionName {
+				return fmt.Errorf("production takes its memory from the installation's Helm values, such as --set apps.memory.%s=2Gi", app)
+			}
+			input := map[string]string{"app": app, "memory": strings.TrimSuffix(memory, "B")}
+			if len(args) > 1 && input["memory"] == "" {
+				return errors.New("the memory is empty; holon memory delete returns an app to the default")
+			}
 			return withClient(cmd, config, func(manager *Client) error {
-				input := map[string]string{"app": app}
-				if memory != "" {
-					sessions, err := scopeSessions(cmd.Context(), manager, "")
-					if err != nil {
-						return err
-					}
-					if !slices.ContainsFunc(sessions, func(s sessionAnswer) bool {
-						return slices.ContainsFunc(s.Apps, func(a protocol.App) bool { return !a.Inherited && a.Name == app })
-					}) {
-						return fmt.Errorf("app %s is not in any development session; %s", app, production)
-					}
-					input["memory"] = strings.TrimSuffix(memory, "B")
-				}
 				if err := manager.Call(cmd.Context(), protocol.DevHost, "set_app_memory", input, &struct{}{}); err != nil {
 					return err
 				}
@@ -533,17 +529,16 @@ func newMemoryCommand(config *commandConfig) *cobra.Command {
 				return err
 			})
 		})
-		cmd.Long = short + ". It applies to every development session. Production takes its memory from the installation's Helm values."
-		cmd.Flags().StringVar(&environment, "env", "dev", "Target environment, only dev")
-		return cmd
 	}
 	return commandGroup("memory", "Manage how much memory each app has",
-		action("set APP SIZE", "Set the memory of an app",
-			"  # Give an app 1 GiB in every development session\n  holon memory set chat 1GiB",
-			cobra.ExactArgs(2)),
-		action("delete APP", "Return an app to the default memory",
-			"  # Return an app to the default in every development session\n  holon memory delete chat",
-			cobra.ExactArgs(1)),
+		action(&cobra.Command{
+			Use: "set APP SIZE", Short: "Set the memory of an app", Args: cobra.ExactArgs(2),
+			Example: "  # Give an app 1 GiB in every development session\n  holon memory set chat 1GiB",
+		}),
+		action(&cobra.Command{
+			Use: "delete APP", Short: "Return an app to the default memory", Args: cobra.ExactArgs(1),
+			Example: "  # Return an app to the default in every development session\n  holon memory delete chat",
+		}),
 	)
 }
 
