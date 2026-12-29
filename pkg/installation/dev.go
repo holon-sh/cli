@@ -747,6 +747,14 @@ func (d *devLoop) clients(ctx context.Context, app manifestApp, own *typegen.Ser
 func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.Served) (restarted bool, err error) {
 	defer d.output.measure(app.Name, "reload")()
 	restaged := false
+	retry := func(err error) bool {
+		if restaged || !errors.Is(err, errSourceChanged) {
+			return false
+		}
+		d.digests.invalidate("")
+		restaged = true
+		return true
+	}
 restage:
 	prepared, err := d.clients(ctx, app, own)
 	if err != nil {
@@ -755,9 +763,7 @@ restage:
 	userDir := app.Path
 	files, fp, steps, err := stageDevSource(ctx, app, prepared, own == d.contracts[app.Name].served, d.digests)
 	if err != nil {
-		if !restaged && errors.Is(err, errSourceChanged) {
-			d.digests.invalidate("")
-			restaged = true
+		if retry(err) {
 			goto restage
 		}
 		return false, err
@@ -794,9 +800,7 @@ restage:
 	next.started = fp
 	archive, err := packSourceArchive(ctx, files, true)
 	if err != nil {
-		if !restaged && errors.Is(err, errSourceChanged) {
-			d.digests.invalidate("")
-			restaged = true
+		if retry(err) {
 			goto restage
 		}
 		return false, err

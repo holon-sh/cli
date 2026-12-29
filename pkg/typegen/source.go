@@ -913,6 +913,8 @@ func (f filteredFS) resolve(name string) (canon, target string) {
 	return "", ""
 }
 
+func (f filteredFS) Resolve(name string) (string, string) { return f.resolve(name) }
+
 func (f filteredFS) Open(name string) (fs.File, error) {
 	_, target := f.resolve(name)
 	if target == "" {

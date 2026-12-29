@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -24,6 +25,7 @@ import (
 	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/protocol/recipe"
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
@@ -63,12 +65,15 @@ func newDirectDevLoop(t *testing.T, dir string) (*devLoop, manifestApp, *[]sentS
 
 func TestDevReloadStagingContracts(t *testing.T) {
 	dir, past := must(filepath.EvalSymlinks(t.TempDir()))(t), time.Now().Add(-time.Minute)
-	basePy := map[string]string{"server.py": "import mcp\n", "pyproject.toml": alphaProject, "uv.lock": alphaLock}
-	testfiles.Write(t, dir, basePy)
-	testfiles.Write(t, dir, map[string]string{"tools.py": "aaaaa", "run.sh": "x"})
-	for _, rel := range []string{"server.py", "pyproject.toml", "uv.lock", "tools.py", "run.sh"} {
-		ok(t, os.Chtimes(filepath.Join(dir, rel), past, past))
+	writeOld := func(d string, files map[string]string) {
+		testfiles.Write(t, d, files)
+		for rel := range files {
+			ok(t, os.Chtimes(filepath.Join(d, rel), past, past))
+		}
 	}
+	basePy := map[string]string{"server.py": "import mcp\n", "pyproject.toml": alphaProject, "uv.lock": alphaLock}
+	writeOld(dir, basePy)
+	writeOld(dir, map[string]string{"tools.py": "aaaaa", "run.sh": "x"})
 	loop, app, reloads := newDirectDevLoop(t, dir)
 	loop2, app2, reloads2 := newDirectDevLoop(t, dir)
 	if !must(loop.reloadApp(t.Context(), app, nil))(t) || !must(loop2.reloadApp(t.Context(), app2, nil))(t) || (*reloads)[0].Digest != (*reloads2)[0].Digest {
@@ -176,11 +181,8 @@ func TestDevReloadStagingContracts(t *testing.T) {
 
 	t.Run("restage on mid-reload edit", func(t *testing.T) {
 		d := must(filepath.EvalSymlinks(t.TempDir()))(t)
-		testfiles.Write(t, d, basePy)
-		testfiles.Write(t, d, map[string]string{"package.json": `{"private":true,"scripts":{"build":"vite build"}}`, "vite.config.ts": "export default {}"})
-		for _, rel := range []string{"server.py", "pyproject.toml", "uv.lock", "package.json", "vite.config.ts"} {
-			ok(t, os.Chtimes(filepath.Join(d, rel), past, past))
-		}
+		writeOld(d, basePy)
+		writeOld(d, map[string]string{"package.json": `{"private":true,"scripts":{"build":"vite build"}}`, "vite.config.ts": "export default {}"})
 		l, a, rs := newDirectDevLoop(t, d)
 		var own typegen.Served
 		ok(t, json.Unmarshal([]byte(servedContract), &own))
@@ -198,6 +200,28 @@ func TestDevReloadStagingContracts(t *testing.T) {
 		delete(l.sent, "alpha")
 		if !must(l.reloadApp(t.Context(), a, &own))(t) || string((*rs)[2].files["server.py"]) != "import sys\n" {
 			t.Fatalf("restaged server.py = %q", (*rs)[2].files["server.py"])
+		}
+		newView := func() *stagedFS {
+			staged, _, _, err := stageDevSource(t.Context(), a, nil, false, &digestCache{})
+			ok(t, err)
+			return &stagedFS{pathResolver: must(typegen.ValidateSource(a.Name, d))(t).(pathResolver), files: staged}
+		}
+		if _, err := os.Stat(filepath.Join(d, "PACKAGE.JSON")); err == nil {
+			ok(t, os.Rename(filepath.Join(d, "package.json"), filepath.Join(d, "Package.json")))
+			v := newView()
+			rep := filepath.Join(t.TempDir(), "Package.json")
+			ok(t, errors.Join(os.WriteFile(rep, []byte(`{"private":true,"scripts":{"build":"vite build --dev"}}`), 0o644), os.Rename(rep, filepath.Join(d, "Package.json"))))
+			if _, err := fs.ReadFile(v, "package.json"); !errors.Is(err, errSourceChanged) || !v.changed {
+				t.Fatalf("APFS rename Package.json err=%v changed=%t", err, v.changed)
+			}
+			ok(t, os.Rename(filepath.Join(d, "Package.json"), filepath.Join(d, "package.json")))
+		}
+		view := newView()
+		ok(t, errors.Join(os.Remove(filepath.Join(d, "vite.config.ts")), os.Remove(filepath.Join(d, "server.py"))))
+		ok(t, checkSourceEntry(a, view))
+		_, _ = recipe.Read(view, recipe.Development)
+		if _, err := view.Open("server.py"); !view.changed || !errors.Is(err, errSourceChanged) {
+			t.Fatalf("unlinked view changed=%t open=%v", view.changed, err)
 		}
 	})
 

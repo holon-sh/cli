@@ -95,62 +95,110 @@ func copyRegular(dst io.Writer, p string, buf []byte, expectSize int64) (fs.File
 	return fi, errors.Join(copyErr, f.Close())
 }
 
-type sourceView interface {
-	fs.ReadLinkFS
-	fs.ReadDirFS
+type pathResolver interface {
+	Resolve(name string) (canon, target string)
+}
+
+type stagedDirInfo string
+
+func (d stagedDirInfo) Name() string       { return string(d) }
+func (d stagedDirInfo) Size() int64        { return 0 }
+func (d stagedDirInfo) Mode() fs.FileMode  { return fs.ModeDir | 0o755 }
+func (d stagedDirInfo) ModTime() time.Time { return time.Time{} }
+func (d stagedDirInfo) IsDir() bool        { return true }
+func (d stagedDirInfo) Sys() any           { return nil }
+
+type stagedFile struct {
+	*bytes.Reader
+	info fs.FileInfo
+}
+
+func (f stagedFile) Stat() (fs.FileInfo, error) { return f.info, nil }
+func (stagedFile) Close() error                 { return nil }
+
+type stagedDir struct {
+	stagedDirInfo
+	entries []fs.DirEntry
+}
+
+func (d *stagedDir) Stat() (fs.FileInfo, error) { return d.stagedDirInfo, nil }
+func (*stagedDir) Read([]byte) (int, error)     { return 0, syscall.EISDIR }
+func (*stagedDir) Close() error                 { return nil }
+func (d *stagedDir) ReadDir(n int) ([]fs.DirEntry, error) {
+	if n <= 0 {
+		out := d.entries
+		d.entries = nil
+		return out, nil
+	}
+	if len(d.entries) == 0 {
+		return nil, io.EOF
+	}
+	k := min(n, len(d.entries))
+	out := d.entries[:k]
+	d.entries = d.entries[k:]
+	return out, nil
 }
 
 type stagedFS struct {
-	sourceView
+	pathResolver
 	files   map[string]sourceFile
 	changed bool
 }
 
-func (s *stagedFS) resolve(name string) (sourceFile, bool) {
-	if !fs.ValidPath(name) {
-		return sourceFile{}, false
+func (s *stagedFS) lookup(name string, follow bool) (string, sourceFile, bool) {
+	canon, target := s.Resolve(name)
+	if follow {
+		canon = target
 	}
-	cur := ""
-	for part := range strings.SplitSeq(name, "/") {
-		cur = path.Join(cur, part)
-		f, ok := s.files[cur]
-		if !ok {
-			return sourceFile{}, false
-		}
-		if f.mode&fs.ModeSymlink != 0 {
-			cur = path.Join(path.Dir(cur), f.held)
-		}
+	if canon == "." {
+		return ".", sourceFile{mode: fs.ModeDir | 0o755}, true
 	}
-	f, ok := s.files[cur]
-	return f, ok
+	f, ok := s.files[canon]
+	return canon, f, ok
 }
 
-func (s *stagedFS) Stat(name string) (fs.FileInfo, error) {
-	if f, ok := s.resolve(name); ok && f.info != nil {
-		return f.info, nil
+func (s *stagedFS) infoOf(rel string, f sourceFile) fs.FileInfo {
+	if f.info != nil {
+		return f.info
 	}
-	return fs.Stat(s.sourceView, name)
+	return stagedDirInfo(path.Base(rel))
 }
 
-func (s *stagedFS) ReadFile(name string) ([]byte, error) {
-	f, ok := s.resolve(name)
+func (s *stagedFS) stat(op, name string, follow bool) (fs.FileInfo, error) {
+	if key, f, ok := s.lookup(name, follow); ok {
+		return s.infoOf(key, f), nil
+	}
+	return nil, &fs.PathError{Op: op, Path: name, Err: fs.ErrNotExist}
+}
+
+func (s *stagedFS) Lstat(name string) (fs.FileInfo, error) { return s.stat("lstat", name, false) }
+func (s *stagedFS) Stat(name string) (fs.FileInfo, error)  { return s.stat("stat", name, true) }
+
+func (s *stagedFS) ReadLink(name string) (string, error) {
+	_, f, ok := s.lookup(name, false)
 	if !ok {
-		info, err := s.Lstat(name)
-		if err != nil {
-			return nil, err
-		}
-		for rel, cand := range s.files {
-			if cand.info != nil && os.SameFile(cand.info, info) {
-				f, ok = s.resolve(rel)
-				break
-			}
-		}
+		return "", &fs.PathError{Op: "readlink", Path: name, Err: fs.ErrNotExist}
 	}
+	if f.mode&fs.ModeSymlink == 0 {
+		return "", &fs.PathError{Op: "readlink", Path: name, Err: syscall.EINVAL}
+	}
+	return f.held, nil
+}
+
+func (s *stagedFS) Open(name string) (fs.File, error) {
+	key, f, ok := s.lookup(name, true)
 	if !ok {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
 	}
 	if f.mode.IsDir() {
-		return nil, &fs.PathError{Op: "read", Path: name, Err: syscall.EISDIR}
+		var entries []fs.DirEntry
+		for rel, entry := range s.files {
+			if path.Dir(rel) == key {
+				entries = append(entries, fs.FileInfoToDirEntry(s.infoOf(rel, entry)))
+			}
+		}
+		slices.SortFunc(entries, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+		return &stagedDir{stagedDirInfo: stagedDirInfo(path.Base(key)), entries: entries}, nil
 	}
 	var buf bytes.Buffer
 	h := sha256.New()
@@ -161,7 +209,7 @@ func (s *stagedFS) ReadFile(name string) ([]byte, error) {
 		s.changed = true
 		return nil, errSourceChanged
 	}
-	return buf.Bytes(), nil
+	return stagedFile{bytes.NewReader(buf.Bytes()), f.info}, nil
 }
 
 func stageDevSource(ctx context.Context, app manifestApp, prepared *typegen.Prepared, writeLocal bool, cache *digestCache) (map[string]sourceFile, string, recipe.Recipe, error) {
@@ -241,15 +289,16 @@ func stageDevSource(ctx context.Context, app manifestApp, prepared *typegen.Prep
 		return nil, "", recipe.Recipe{}, err
 	}
 	cache.mu.Lock()
+	if cache.entries == nil {
+		cache.entries = make(map[string]sourceFile, min(len(pending), digestCacheLimit))
+	}
 	for i := range pending {
 		f := pending[i].file
 		files[pending[i].rel] = f
 		if cache.gen != gen || !pending[i].cache {
 			continue
 		}
-		if cache.entries == nil {
-			cache.entries = make(map[string]sourceFile, min(len(pending), digestCacheLimit))
-		} else if len(cache.entries) >= digestCacheLimit {
+		if len(cache.entries) >= digestCacheLimit {
 			for k := range cache.entries {
 				delete(cache.entries, k)
 				break
@@ -266,7 +315,7 @@ func stageDevSource(ctx context.Context, app manifestApp, prepared *typegen.Prep
 	}
 	delete(files, dockerignoreName)
 	delete(files, runtimecontract.SourcePlanPath)
-	view := &stagedFS{sourceView: fsys.(sourceView), files: files}
+	view := &stagedFS{pathResolver: fsys.(pathResolver), files: files}
 	if err := checkSourceEntry(app, view); err != nil {
 		return nil, "", recipe.Recipe{}, err
 	}
