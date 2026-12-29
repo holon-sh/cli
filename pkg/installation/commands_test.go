@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"regexp"
 	"slices"
@@ -42,8 +43,8 @@ func TestLogin(t *testing.T) {
 				var revoked, refreshes []string
 				var down, forApps atomic.Bool
 				if tc.bearer == "" {
-					h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
-						writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: "https://" + r.Host, UID: "test-installation"}})
+					h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
+						writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}})
 					})
 				} else {
 					h.onAuth = func(r *http.Request) {
@@ -164,7 +165,7 @@ func TestMachineCredentials(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				mux := http.NewServeMux()
 				mux.HandleFunc(protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
-					assertOrigin(t, r, testHost)
+					assertOrigin(t, r, "dev."+testHost)
 					writeJSON(w, protocol.Info{
 						Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}, Version: "test",
 						OAuth: &protocol.OAuthInfo{Issuer: "https://identity.example/realm", AdminAudience: adminAudience(testOrigin), CLIClientID: "human-cli"},
@@ -208,7 +209,7 @@ func TestMachineCredentials(t *testing.T) {
 			if r.URL.Path != protocol.APIPathInfo {
 				t.Errorf("unexpected request %s on anonymous installation", r.URL.Path)
 			}
-			writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: "https://" + r.Host, UID: "test-installation"}})
+			writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}})
 		}))
 		if err := executeCommand(t.Context(), []string{"config", "delete", "chat", "REGION", "--env", "prod"}, nil, nil, config); err == nil {
 			t.Fatal("machine authentication succeeded on anonymous installation")
@@ -223,6 +224,7 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 	project := map[string]string{manifestFileName: "origin: project.example\n" + alphaManifest, "other.yaml": "origin: https://other.example/\n" + alphaManifest}
 	configDelete := []string{"config", "delete", "alpha", "REGION"}
 	session, _ := protocol.SessionAudience("https://project.example", protocol.ModeDevelopment, "s1")
+	devControl, _ := protocol.HostOrigin("https://project.example", protocol.DevHost, "")
 	const saved, none = `{"origin":"https://saved.example"}`, "none"
 	for _, tc := range []struct {
 		host, resource, saved, info, moved string
@@ -230,14 +232,16 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 		args                               []string
 		env                                map[string]string
 	}{
-		{args: configDelete, host: "saved.example", info: `{"installation":{"origin":"https://other.example","uid":"installation"},"oauth":null}`},
+		{args: configDelete, host: "dev.saved.example", info: `{"installation":{"origin":"https://other.example","uid":"installation"},"oauth":null}`},
 		{args: configDelete, host: "saved.example", moved: "https://moved.example/"},
-		{files: project, args: configDelete, host: "project.example"},
-		{files: project, args: []string{"deploy", "--file", "other.yaml"}, host: "other.example"},
-		{files: project, args: configDelete, env: map[string]string{"HOLON_ORIGIN": "https://env.example/"}, host: "env.example"},
-		{files: project, args: append(configDelete, "--origin", "flag.example"), env: map[string]string{"HOLON_ORIGIN": "env.example"}, host: "flag.example"},
+		{files: project, args: configDelete, host: "dev.project.example"},
+		{files: project, args: []string{"deploy", "--file", "other.yaml"}, host: "dev.other.example"},
+		{files: project, args: configDelete, env: map[string]string{"HOLON_ORIGIN": "https://env.example/"}, host: "dev.env.example"},
+		{files: project, args: append(configDelete, "--origin", "flag.example"), env: map[string]string{"HOLON_ORIGIN": "env.example"}, host: "dev.flag.example"},
 		{files: project, resource: session + "/mcp", host: "project.example"},
-		{files: project, args: configDelete, env: map[string]string{"ACTIONS_ID_TOKEN_REQUEST_URL": "https://github.example/token?v=1"}, host: "project.example"},
+		{files: project, resource: "https://project.example/mcp/alpha", host: "project.example"},
+		{files: project, resource: devControl + "/mcp", host: "dev.project.example"},
+		{files: project, args: configDelete, env: map[string]string{"ACTIONS_ID_TOKEN_REQUEST_URL": "https://github.example/token?v=1"}, host: "dev.project.example"},
 		{files: project, args: configDelete, env: map[string]string{"HOLON_CLIENT_ID": "ci", "HOLON_CLIENT_SECRET": "ci-secret"}},
 		{files: project, args: configDelete, env: map[string]string{"HOLON_ID_TOKEN": "e30.e30.c2ln"}},
 		{args: configDelete, env: map[string]string{"HOLON_CLIENT_ID": "ci-deployer"}},
@@ -282,7 +286,11 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 						case tc.info != "":
 							_, _ = io.WriteString(rec, tc.info)
 						case tc.moved != "":
-							http.Redirect(rec, r, tc.moved, http.StatusPermanentRedirect)
+							target := tc.moved
+							if strings.HasPrefix(r.URL.Host, "dev.") {
+								target = strings.Replace(tc.moved, "https://", "https://dev.", 1)
+							}
+							http.Redirect(rec, r, target, http.StatusPermanentRedirect)
 						default:
 							return nil, errors.New("unreachable")
 						}
@@ -299,7 +307,7 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 				} else {
 					err = executeCommand(t.Context(), tc.args, nil, nil, config)
 				}
-				if contacted != tc.host || err == nil || tc.moved != "" && !strings.Contains(err.Error(), strings.TrimSuffix(tc.moved, "/")) {
+				if contacted != tc.host || err == nil || tc.moved != "" && (!strings.Contains(err.Error(), strings.TrimSuffix(tc.moved, "/")) || strings.Contains(err.Error(), "https://dev.")) {
 					t.Fatalf("contacted %q, err %v; want %q", contacted, err, tc.host)
 				}
 				if selection != none && testfiles.Read(t, config.Auth.ConfigDir, "config.json") != selection {
@@ -587,5 +595,73 @@ func TestRemoteHost(t *testing.T) {
 		if got := egressSummary(protocol.App{Remote: &remote}); got != tc.egress {
 			t.Errorf("egressSummary(%q) = %q, want %q", tc.raw, got, tc.egress)
 		}
+	}
+}
+
+func TestClientReusesDiscoveryConnection(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		wantHost string
+		run      func(context.Context, ClientConfig) error
+	}{
+		{
+			name:     "dev control",
+			wantHost: "dev." + testHost,
+			run: func(ctx context.Context, cfg ClientConfig) error {
+				client, err := NewClient(ctx, cfg)
+				if err != nil {
+					return err
+				}
+				defer client.Close()
+				return client.Call(ctx, protocol.DevHost, protocol.ToolListSessions, struct{}{}, &protocol.Sessions{})
+			},
+		},
+		{
+			name:     "production app contracts",
+			wantHost: "admin." + testHost,
+			run: func(ctx context.Context, cfg ClientConfig) error {
+				lookup, closeClient := cfg.AppContracts("")
+				defer closeClient()
+				_, err := lookup(ctx, "alpha")
+				return err
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				mux := http.NewServeMux()
+				mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
+					assertOrigin(t, r, tc.wantHost)
+					writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}})
+				})
+				control := newControlFixtures(t, mux)
+				control.on(func(w http.ResponseWriter, r *http.Request) {
+					assertOrigin(t, r, tc.wantHost)
+					writeJSON(w, protocol.Sessions{})
+				}, protocol.ToolListSessions)
+				control.on(func(w http.ResponseWriter, r *http.Request) {
+					assertOrigin(t, r, tc.wantHost)
+					writeJSON(w, json.RawMessage(servedContract))
+				}, protocol.ToolGetAppContract)
+
+				server := httptest.NewTestServer(t, mux)
+				var dials, reused atomic.Int32
+				ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
+					GotConn: func(info httptrace.GotConnInfo) {
+						if info.Reused {
+							reused.Add(1)
+						} else {
+							dials.Add(1)
+						}
+					},
+				})
+				ok(t, tc.run(ctx, ClientConfig{Origin: testOrigin, ConfigDir: t.TempDir(), HTTPClient: server.Client()}))
+				if dials.Load() != 1 || reused.Load() < 1 {
+					t.Fatalf("connections dialed = %d, reused = %d; want 1 dialed and at least 1 reused", dials.Load(), reused.Load())
+				}
+			})
+		})
 	}
 }

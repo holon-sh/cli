@@ -130,22 +130,26 @@ type Client struct {
 }
 
 func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
+	return newClient(ctx, config, protocol.DevHost)
+}
+
+func newClient(ctx context.Context, config ClientConfig, host protocol.Host) (*Client, error) {
 	manager, err := newLocalAuthManager(config)
 	if err != nil {
 		return nil, err
 	}
-	if err := manager.connect(ctx); err != nil {
+	if err := manager.connect(ctx, host); err != nil {
 		return nil, err
 	}
 	return manager, nil
 }
 
-func (m *Client) connect(ctx context.Context) error {
+func (m *Client) connect(ctx context.Context, host protocol.Host) error {
 	if _, err := fmt.Fprintf(m.output, "Running against %s\n", m.baseURL); err != nil {
 		return err
 	}
 	var err error
-	if m.info, err = m.fetchInfo(ctx); err != nil {
+	if m.info, err = m.fetchInfo(ctx, host); err != nil {
 		return err
 	}
 	if m.machine != nil && m.assertion == nil && m.info.OAuth == nil {
@@ -644,10 +648,14 @@ func (config ClientConfig) AppToken(ctx context.Context, resource string) (strin
 	if err != nil {
 		return "", err
 	}
-	if _, _, ours := protocol.ParseHost(manager.baseURL, endpoint.Host); !ours || endpoint.Scheme != "https" {
+	host, _, ours := protocol.ParseHost(manager.baseURL, endpoint.Host)
+	if !ours || endpoint.Scheme != "https" {
 		return "", nil
 	}
-	if err := manager.connect(ctx); err != nil {
+	if host == protocol.SessionHost {
+		host = protocol.BaseHost
+	}
+	if err := manager.connect(ctx, host); err != nil {
 		return "", err
 	}
 	return manager.bearerToken(ctx, resource)
@@ -662,7 +670,7 @@ func (config ClientConfig) AppContracts(manifestFile string) (typegen.AppContrac
 		once.Do(func() {
 			cfg := config
 			cfg.file, cfg.noManifest = manifestFile, manifestFile == ""
-			manager, initErr = NewClient(ctx, cfg)
+			manager, initErr = newClient(ctx, cfg, protocol.AdminHost)
 		})
 		if initErr != nil {
 			return nil, fmt.Errorf("%w; make %s a path app in holon.yaml, name its source with -s, or give it a published version or url in server.json", initErr, app)
@@ -914,12 +922,20 @@ func responseError(data []byte, token string, status int) (string, string) {
 	return value.Error.Code, message
 }
 
-func (m *Client) fetchInfo(ctx context.Context) (protocol.Info, error) {
+func (m *Client) fetchInfo(ctx context.Context, host protocol.Host) (protocol.Info, error) {
 	var info protocol.Info
-	if err := m.sendJSON(ctx, protocol.BaseHost, protocol.APIPathInfo, "", nil, &info); err != nil {
-		if failure, ok := errors.AsType[*httpError](err); ok && failure.MovedTo != "" {
+	err := m.sendJSON(ctx, host, protocol.APIPathInfo, "", nil, &info)
+	if failure, ok := errors.AsType[*httpError](err); ok && failure.MovedTo != "" {
+		if host != protocol.BaseHost {
+			err = m.sendJSON(ctx, protocol.BaseHost, protocol.APIPathInfo, "", nil, &info)
+			if baseFailure, ok := errors.AsType[*httpError](err); ok && baseFailure.MovedTo != "" {
+				failure = baseFailure
+			}
+		}
+		if err != nil {
 			return protocol.Info{}, fmt.Errorf("this installation moved to %s; run holon login %s", failure.MovedTo, failure.MovedTo)
 		}
+	} else if err != nil {
 		return protocol.Info{}, err
 	}
 	if err := validateInfo(info); err != nil {
