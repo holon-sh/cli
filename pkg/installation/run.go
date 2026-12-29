@@ -309,13 +309,15 @@ func runDeploy(ctx context.Context, stdout io.Writer, config commandConfig) erro
 		return err
 	}
 	desired.Revision = revision
-	for _, app := range desired.Apps {
+	deployed := make([]string, len(desired.Apps))
+	for i, app := range desired.Apps {
+		deployed[i] = app.Name
 		config.output.building(app.Name, "deploying")
 	}
 	accepted, err := replaceExecution(ctx, manager, protocol.ProductionName, current, desired)
 	var ready protocol.SessionResponse
 	if err == nil {
-		ready, err = waitSessionReady(ctx, manager, accepted, config.output)
+		ready, err = waitSessionReady(ctx, manager, accepted, config.output, deployed...)
 	}
 	if err != nil {
 		return err
@@ -363,13 +365,20 @@ func sourceRevision(ctx context.Context, apps []manifestApp) (*protocol.Revision
 	return &revision, nil
 }
 
-func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.SessionResponse, output *progressOutput) (protocol.SessionResponse, error) {
+func scopedApps(names []string, apps []protocol.App) []protocol.App {
+	return slices.DeleteFunc(slices.Clone(apps), func(a protocol.App) bool {
+		return a.Inherited || len(names) > 0 && !slices.Contains(names, a.Name)
+	})
+}
+
+func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.SessionResponse, output *progressOutput, apps ...string) (protocol.SessionResponse, error) {
 	defer output.measure(accepted.Name, "rollout")()
 	session, compute := accepted, sessionCompute{}
+	expected := scopedApps(apps, accepted.Apps)
 	for {
-		replaced := len(protocol.ChangedApps(session.Apps, accepted.Apps)) != 0
-		if accepted.Operation != nil {
-			replaced = session.Operation == nil || session.Operation.ID != accepted.Operation.ID
+		replaced := len(protocol.ChangedApps(scopedApps(apps, session.Apps), expected)) != 0
+		if accepted.Operation != nil && session.Operation != nil {
+			replaced = session.Operation.ID != accepted.Operation.ID
 		}
 		if session.UID != accepted.UID || session.Generation < accepted.Generation || replaced {
 			return session, errors.New("deployment was superseded")
@@ -558,9 +567,6 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 	for _, app := range desired.Apps {
 		named, used = append(named, app.Name), append(append(used, app.Name), app.Requires...)
 	}
-	only := func(names []string, apps []protocol.App) []protocol.App {
-		return slices.DeleteFunc(slices.Clone(apps), func(a protocol.App) bool { return a.Inherited || !slices.Contains(names, a.Name) })
-	}
 	for range 3 {
 		input := protocol.UpdateSessionRequest{
 			Session: name, ExpectedRevision: current.Revision, CreateOnly: current.Revision == "", Desired: desired, Remove: remove,
@@ -582,7 +588,7 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		if current.UID != "" && latest.UID != current.UID {
 			return protocol.SessionResponse{}, errors.New("execution identity changed")
 		}
-		if len(protocol.ChangedApps(only(named, latest.Apps), desired.Apps)) == 0 {
+		if len(protocol.ChangedApps(scopedApps(named, latest.Apps), desired.Apps)) == 0 {
 			return retryOperation(ctx, manager, latest)
 		}
 		if !precondition {
@@ -591,7 +597,7 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		if baseline.Revision == "" {
 			return protocol.SessionResponse{}, errors.New("execution was created concurrently")
 		}
-		if concurrent := protocol.ChangedApps(only(used, baseline.Apps), only(used, latest.Apps)); len(concurrent) != 0 {
+		if concurrent := protocol.ChangedApps(scopedApps(used, baseline.Apps), scopedApps(used, latest.Apps)); len(concurrent) != 0 {
 			return protocol.SessionResponse{}, errors.New("another deploy changed " + strings.Join(concurrent, ", ") + " while this one was in progress")
 		}
 		current = latest
