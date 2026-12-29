@@ -113,7 +113,7 @@ func newestLogs(t *testing.T, r *http.Request, records []protocol.LogRecord) pro
 	before := must(time.Parse(time.RFC3339Nano, cmp.Or(request.Before, "9999-01-01T00:00:00Z")))(t)
 	page := slices.DeleteFunc(slices.Clone(records), func(r protocol.LogRecord) bool {
 		at := must(time.Parse(time.RFC3339Nano, r.Time))(t)
-		return at.Before(since) || !at.Before(before)
+		return at.Before(since) || !at.Before(before) || request.TraceID != "" && r.TraceID != request.TraceID || !strings.Contains(r.Body, request.Text)
 	})
 	page = page[max(0, len(page)-request.Limit):]
 	left := 64 << 10

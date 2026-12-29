@@ -345,6 +345,7 @@ func TestLogsReadBackToSince(t *testing.T) {
 			at := time.Now().UTC().Add(-minutes * time.Minute)
 			records = append(records, protocol.LogRecord{Time: at.Format(time.RFC3339Nano), Body: strings.Repeat("x", 30<<10) + string(rune('a'+i))})
 		}
+		records[1].TraceID, records[3].TraceID = "trace", "trace"
 		h := newRunHarness(t)
 		h.control.on(func(w http.ResponseWriter, r *http.Request) { writeJSON(w, newestLogs(t, r, records)) }, protocol.ToolGetLogs)
 		h.start(t)
@@ -366,6 +367,8 @@ func TestLogsReadBackToSince(t *testing.T) {
 		}
 		older := read("cde", "--since", "1h", "--limit", "3")
 		read("abc", strings.Fields(older)...)
+		read("bd", "--since", "1h", "--trace", "trace")
+		read("c", "--since", "1h", "--text", "xc")
 	})
 }
 
