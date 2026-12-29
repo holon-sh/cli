@@ -34,7 +34,7 @@ func newDirectDevLoop(t *testing.T, dir string) (*devLoop, manifestApp, *[]sentS
 			_, _ = io.Copy(io.Discard, r.Body)
 		} else {
 			raw := must(io.ReadAll(r.Body))(t)
-			sent := sentSource{Digest: digest.FromBytes(raw).String(), files: map[string][]byte{}}
+			sent := sentSource{Digest: digest.FromBytes(raw).String(), Mount: r.URL.Query().Get("mount"), files: map[string][]byte{}}
 			for _, e := range readOverlay(t, raw) {
 				name := strings.TrimSuffix(e.Name, "/")
 				if name == runtimecontract.SourcePlanPath {
@@ -63,9 +63,10 @@ func newDirectDevLoop(t *testing.T, dir string) (*devLoop, manifestApp, *[]sentS
 
 func TestDevReloadStagingContracts(t *testing.T) {
 	dir, past := must(filepath.EvalSymlinks(t.TempDir()))(t), time.Now().Add(-time.Minute)
-	initial := map[string]string{"server.py": "import mcp\n", "pyproject.toml": alphaProject, "uv.lock": alphaLock, "tools.py": "aaaaa", "run.sh": "x"}
-	testfiles.Write(t, dir, initial)
-	for rel := range initial {
+	basePy := map[string]string{"server.py": "import mcp\n", "pyproject.toml": alphaProject, "uv.lock": alphaLock}
+	testfiles.Write(t, dir, basePy)
+	testfiles.Write(t, dir, map[string]string{"tools.py": "aaaaa", "run.sh": "x"})
+	for _, rel := range []string{"server.py", "pyproject.toml", "uv.lock", "tools.py", "run.sh"} {
 		ok(t, os.Chtimes(filepath.Join(dir, rel), past, past))
 	}
 	loop, app, reloads := newDirectDevLoop(t, dir)
@@ -75,12 +76,12 @@ func TestDevReloadStagingContracts(t *testing.T) {
 	}
 
 	toolsPath := filepath.Join(dir, "tools.py")
-	writeInPlace := func(s string, mtime time.Time) {
-		f := must(os.OpenFile(toolsPath, os.O_WRONLY|os.O_TRUNC, 0))(t)
+	writeInPlace := func(p, s string, mtime time.Time) {
+		f := must(os.OpenFile(p, os.O_WRONLY|os.O_TRUNC, 0))(t)
 		_, err := io.WriteString(f, s)
 		ok(t, errors.Join(err, f.Close()))
 		if !mtime.IsZero() {
-			ok(t, os.Chtimes(toolsPath, mtime, mtime))
+			ok(t, os.Chtimes(p, mtime, mtime))
 		}
 	}
 	var freshMtime time.Time
@@ -93,14 +94,14 @@ func TestDevReloadStagingContracts(t *testing.T) {
 			rep := filepath.Join(t.TempDir(), "rep.py")
 			ok(t, errors.Join(os.WriteFile(rep, []byte("ddddd"), 0o644), os.Chtimes(rep, past, past), os.Rename(rep, toolsPath)))
 		}, "ddddd", 0},
-		{func() { writeInPlace("eeeee", past); loop.digests.invalidate(toolsPath) }, "eeeee", 0},
+		{func() { writeInPlace(toolsPath, "eeeee", past); loop.digests.invalidate(toolsPath) }, "eeeee", 0},
 		{func() {
-			writeInPlace("fffff", past)
+			writeInPlace(toolsPath, "fffff", past)
 			w := must(newDevWatcher(manifestSpec{Apps: []manifestApp{app}}, watchFiles, loop.output, loop.digests))(t)
 			ok(t, w.Close())
 		}, "fffff", 0},
-		{func() { writeInPlace("bbbbb", time.Time{}); freshMtime = must(os.Stat(toolsPath))(t).ModTime() }, "bbbbb", 0},
-		{func() { writeInPlace("ccccc", freshMtime) }, "ccccc", 0},
+		{func() { writeInPlace(toolsPath, "bbbbb", time.Time{}); freshMtime = must(os.Stat(toolsPath))(t).ModTime() }, "bbbbb", 0},
+		{func() { writeInPlace(toolsPath, "ccccc", freshMtime) }, "ccccc", 0},
 		{func() { ok(t, os.Chmod(filepath.Join(dir, "run.sh"), 0o755)) }, "ccccc", 0o755},
 	} {
 		before := len(*reloads)
@@ -115,7 +116,6 @@ func TestDevReloadStagingContracts(t *testing.T) {
 		}
 	}
 
-	basePy := map[string]string{"server.py": "import mcp\n", "pyproject.toml": alphaProject, "uv.lock": alphaLock}
 	for _, tc := range []struct {
 		name, wantErr, link, target string
 		files                       map[string]string
@@ -174,14 +174,42 @@ func TestDevReloadStagingContracts(t *testing.T) {
 		}
 	})
 
+	t.Run("restage on mid-reload edit", func(t *testing.T) {
+		d := must(filepath.EvalSymlinks(t.TempDir()))(t)
+		testfiles.Write(t, d, basePy)
+		testfiles.Write(t, d, map[string]string{"package.json": `{"private":true,"scripts":{"build":"vite build"}}`, "vite.config.ts": "export default {}"})
+		for _, rel := range []string{"server.py", "pyproject.toml", "uv.lock", "package.json", "vite.config.ts"} {
+			ok(t, os.Chtimes(filepath.Join(d, rel), past, past))
+		}
+		l, a, rs := newDirectDevLoop(t, d)
+		var own typegen.Served
+		ok(t, json.Unmarshal([]byte(servedContract), &own))
+		if !must(l.reloadApp(t.Context(), a, &own))(t) || (*rs)[0].Mount != "" {
+			t.Fatalf("initial mount = %q, want empty", (*rs)[0].Mount)
+		}
+		writeInPlace(filepath.Join(d, "vite.config.ts"), "// holon-ui/vite\n", past)
+		if _, _, _, err := stageDevSource(t.Context(), a, nil, false, l.digests); !errors.Is(err, errSourceChanged) {
+			t.Fatalf("stale vite.config.ts stageDevSource err = %v, want %v", err, errSourceChanged)
+		}
+		if !must(l.reloadApp(t.Context(), a, &own))(t) || (*rs)[1].Mount != "/alpha/" || string((*rs)[1].files["vite.config.ts"]) != "// holon-ui/vite\n" {
+			t.Fatalf("restaged vite.config.ts mount=%q content=%q", (*rs)[1].Mount, (*rs)[1].files["vite.config.ts"])
+		}
+		writeInPlace(filepath.Join(d, "server.py"), "import sys\n", past)
+		delete(l.sent, "alpha")
+		if !must(l.reloadApp(t.Context(), a, &own))(t) || string((*rs)[2].files["server.py"]) != "import sys\n" {
+			t.Fatalf("restaged server.py = %q", (*rs)[2].files["server.py"])
+		}
+	})
+
 	files := must(listSource(dir))(t)
 	f := files["tools.py"]
 	f.held = digest.FromString("ccccc").String()
 	files["tools.py"] = f
 	for _, mutate := range []func(){
-		func() { writeInPlace("zzzzz", time.Time{}) },
+		func() { writeInPlace(toolsPath, "zzzzz", time.Time{}) },
 		func() { ok(t, errors.Join(os.Remove(toolsPath), os.Symlink("run.sh", toolsPath))) },
 		func() { ok(t, errors.Join(os.Remove(toolsPath), syscall.Mkfifo(toolsPath, 0o600))) },
+		func() { ok(t, os.Remove(toolsPath)) },
 	} {
 		mutate()
 		if ar, err := packSourceArchive(t.Context(), files, true); !errors.Is(err, errSourceChanged) {

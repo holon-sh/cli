@@ -34,7 +34,6 @@ import (
 	"github.com/holon-sh/cli/internal/manifest"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
-	"github.com/holon-sh/protocol/recipe"
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
@@ -747,21 +746,21 @@ func (d *devLoop) clients(ctx context.Context, app manifestApp, own *typegen.Ser
 
 func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.Served) (restarted bool, err error) {
 	defer d.output.measure(app.Name, "reload")()
+	restaged := false
+restage:
 	prepared, err := d.clients(ctx, app, own)
 	if err != nil {
 		return false, err
 	}
 	userDir := app.Path
-	files, fp, fsys, err := stageDevSource(ctx, app, prepared, own == d.contracts[app.Name].served, d.digests)
+	files, fp, steps, err := stageDevSource(ctx, app, prepared, own == d.contracts[app.Name].served, d.digests)
 	if err != nil {
+		if !restaged && errors.Is(err, errSourceChanged) {
+			d.digests.invalidate("")
+			restaged = true
+			goto restage
+		}
 		return false, err
-	}
-	if err := checkSourceEntry(app, fsys); err != nil {
-		return false, err
-	}
-	steps, err := recipe.Read(fsys, recipe.Development)
-	if err != nil {
-		return false, fmt.Errorf("%s: %w", app.Name, err)
 	}
 	// The pod restarts the app for a page it is asked to build, so an app without a page does not ask. A mount asks it to
 	// serve the page instead, for as long as the page is being developed.
@@ -795,6 +794,11 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	next.started = fp
 	archive, err := packSourceArchive(ctx, files, true)
 	if err != nil {
+		if !restaged && errors.Is(err, errSourceChanged) {
+			d.digests.invalidate("")
+			restaged = true
+			goto restage
+		}
 		return false, err
 	}
 	defer archive.remove()
@@ -927,12 +931,16 @@ func digestSource(files map[string]sourceFile, page []string) (app, pageFiles st
 	digests := map[bool]digest.Digester{false: digest.SHA256.Digester(), true: digest.SHA256.Digester()}
 	for _, name := range slices.Sorted(maps.Keys(files)) {
 		file := files[name]
-		skip, sErr := typeOnlyMatcher.MatchesOrParentMatches(name)
+		var skip bool
+		var sErr error
+		if file.generated {
+			skip, sErr = typeOnlyMatcher.MatchesOrParentMatches(name)
+		}
 		inPage, mErr := pageMatcher.MatchesOrParentMatches(name)
 		if err = cmp.Or(sErr, mErr); err != nil {
 			return "", "", err
 		}
-		if !file.generated || !skip {
+		if !skip {
 			_, _ = fmt.Fprintf(digests[inPage].Hash(), "%q %v %q %t\n", name, file.mode, file.held, file.generated)
 		}
 	}

@@ -2,6 +2,7 @@ package installation
 
 import (
 	"archive/tar"
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -26,6 +27,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/holon-sh/cli/pkg/typegen"
+	"github.com/holon-sh/protocol/recipe"
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
@@ -76,7 +78,7 @@ func ensureDirs(files map[string]sourceFile, rel string) {
 
 func copyRegular(dst io.Writer, p string, buf []byte, expectSize int64) (fs.FileInfo, error) {
 	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
-	if errors.Is(err, syscall.ELOOP) {
+	if errors.Is(err, syscall.ELOOP) || errors.Is(err, fs.ErrNotExist) {
 		return nil, errSourceChanged
 	}
 	if err != nil {
@@ -93,9 +95,78 @@ func copyRegular(dst io.Writer, p string, buf []byte, expectSize int64) (fs.File
 	return fi, errors.Join(copyErr, f.Close())
 }
 
-func stageDevSource(ctx context.Context, app manifestApp, prepared *typegen.Prepared, writeLocal bool, cache *digestCache) (map[string]sourceFile, string, fs.FS, error) {
+type sourceView interface {
+	fs.ReadLinkFS
+	fs.ReadDirFS
+}
+
+type stagedFS struct {
+	sourceView
+	files   map[string]sourceFile
+	changed bool
+}
+
+func (s *stagedFS) resolve(name string) (sourceFile, bool) {
+	if !fs.ValidPath(name) {
+		return sourceFile{}, false
+	}
+	cur := ""
+	for part := range strings.SplitSeq(name, "/") {
+		cur = path.Join(cur, part)
+		f, ok := s.files[cur]
+		if !ok {
+			return sourceFile{}, false
+		}
+		if f.mode&fs.ModeSymlink != 0 {
+			cur = path.Join(path.Dir(cur), f.held)
+		}
+	}
+	f, ok := s.files[cur]
+	return f, ok
+}
+
+func (s *stagedFS) Stat(name string) (fs.FileInfo, error) {
+	if f, ok := s.resolve(name); ok && f.info != nil {
+		return f.info, nil
+	}
+	return fs.Stat(s.sourceView, name)
+}
+
+func (s *stagedFS) ReadFile(name string) ([]byte, error) {
+	f, ok := s.resolve(name)
+	if !ok {
+		info, err := s.Lstat(name)
+		if err != nil {
+			return nil, err
+		}
+		for rel, cand := range s.files {
+			if cand.info != nil && os.SameFile(cand.info, info) {
+				f, ok = s.resolve(rel)
+				break
+			}
+		}
+	}
+	if !ok {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
+	}
+	if f.mode.IsDir() {
+		return nil, &fs.PathError{Op: "read", Path: name, Err: syscall.EISDIR}
+	}
+	var buf bytes.Buffer
+	h := sha256.New()
+	copyBuf := copyBufPool.Get().(*[32 << 10]byte)
+	defer copyBufPool.Put(copyBuf)
+	if _, err := copyRegular(io.MultiWriter(&buf, h), f.path, copyBuf[:], f.size); err != nil ||
+		digest.NewDigest(digest.SHA256, h).String() != f.held {
+		s.changed = true
+		return nil, errSourceChanged
+	}
+	return buf.Bytes(), nil
+}
+
+func stageDevSource(ctx context.Context, app manifestApp, prepared *typegen.Prepared, writeLocal bool, cache *digestCache) (map[string]sourceFile, string, recipe.Recipe, error) {
 	if err := checkSourceContext(app, ""); err != nil {
-		return nil, "", nil, err
+		return nil, "", recipe.Recipe{}, err
 	}
 	type pendingItem struct {
 		rel   string
@@ -129,7 +200,7 @@ func stageDevSource(ctx context.Context, app manifestApp, prepared *typegen.Prep
 		return nil
 	})
 	if err != nil {
-		return nil, "", nil, err
+		return nil, "", recipe.Recipe{}, err
 	}
 	cutoff := time.Now().Add(-racyModWindow)
 	cache.mu.RLock()
@@ -167,7 +238,7 @@ func stageDevSource(ctx context.Context, app manifestApp, prepared *typegen.Prep
 		})
 	}
 	if err := cmp.Or(g.Wait(), ctx.Err()); err != nil {
-		return nil, "", nil, err
+		return nil, "", recipe.Recipe{}, err
 	}
 	cache.mu.Lock()
 	for i := range pending {
@@ -195,11 +266,22 @@ func stageDevSource(ctx context.Context, app manifestApp, prepared *typegen.Prep
 	}
 	delete(files, dockerignoreName)
 	delete(files, runtimecontract.SourcePlanPath)
+	view := &stagedFS{sourceView: fsys.(sourceView), files: files}
+	if err := checkSourceEntry(app, view); err != nil {
+		return nil, "", recipe.Recipe{}, err
+	}
+	steps, err := recipe.Read(view, recipe.Development)
+	if view.changed {
+		return nil, "", recipe.Recipe{}, errSourceChanged
+	}
+	if err != nil {
+		return nil, "", recipe.Recipe{}, fmt.Errorf("%s: %w", app.Name, err)
+	}
 	fp := hex.EncodeToString(fpHash.Sum(nil))
 	if prepared != nil {
 		slotDirs, clientFiles, err := prepared.ClientFiles(app.Name, writeLocal)
 		if err != nil {
-			return nil, "", nil, err
+			return nil, "", recipe.Recipe{}, err
 		}
 		maps.DeleteFunc(files, func(rel string, _ sourceFile) bool {
 			return slices.ContainsFunc(slotDirs, func(dir string) bool {
@@ -212,5 +294,5 @@ func stageDevSource(ctx context.Context, app manifestApp, prepared *typegen.Prep
 			files[rel] = sourceFile{mode: 0o644, size: int64(len(data)), held: digest.FromBytes(data).String(), data: data, generated: true}
 		}
 	}
-	return files, fp, fsys, nil
+	return files, fp, steps, nil
 }
