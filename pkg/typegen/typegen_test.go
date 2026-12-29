@@ -300,6 +300,7 @@ func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
 		want         []string
 	}{
 		{TargetTS, "index.mjs", []string{`"re-ports": { tools: tools0, events: events0, annotations: {"export_orders":{"readOnlyHint":false,"destructiveHint":false},`, `returns: {"orders":"value","pack":"void","summary":"value"}, tasks: {"export_orders":true,"look":true,"orders":true,"pack":true,"summary":true}, reads: {"look":true,"orders":true,"summary":true} },`}},
+		{TargetTS, "index.d.mts", []string{`interface Re_ports extends AppClient<`, `readonly "re-ports": Apps.Re_ports;`}},
 		{TargetUI, "index.mjs", []string{`"shop": { tools: tools1, events: events1,`, `reads: {"look":true,"orders":true,"summary":true} },`}},
 		{TargetPy, "__init__.py", []string{`"export_orders": {"destructiveHint": False, "readOnlyHint": False}`, `"orders": {"readOnlyHint": True}`, `"order_placed": {"name": "order_placed",`, "from . import re_ports as _re_ports\nfrom . import shop as _shop\n\n"}},
 	} {
@@ -328,7 +329,7 @@ func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
 		target, file, want string
 	}{
 		{TargetTS, "index.d.mts", `subscriptions: events0.Inputs; occurrences: events0.Outputs`},
-		{TargetPy, "events/__init__.pyi", `order_placed: _events._Event_order_placed`},
+		{TargetPy, "events/__init__.pyi", `order_placed: _events._Event.Events_order_placed`},
 	} {
 		files := must(c.clients(tc.target, evMeta, evDocs))(t)
 		if !strings.Contains(string(files[tc.file]), tc.want) {
@@ -347,10 +348,10 @@ func TestEventSourcesKeepTheirNamesApart(t *testing.T) {
 			"reports/functions.go": "func (c Client) SubscribeOutputOrder(ctx context.Context, input OutputOrderEventInput, since string) iter.Seq2[holon.Event[OutputOrderEventOutput], error]",
 		}},
 		{TargetPy, "list", "order_placed", map[string]string{
-			"reports/__init__.pyi": "order_placed: _events._Event_order_placed\n",
-			"reports/events/__init__.pyi": "class _Event_order_placed:\n    async def now(self, /, **arguments: Unpack[OrderPlacedInput]) -> _builtins.str: ...\n" +
-				"    @_typing.overload\n    def subscribe(self, _cursor: _builtins.str, /, **arguments: Unpack[OrderPlacedInput]) -> _Subscription[Outputs.order_placed]: ...\n" +
-				"    @_typing.overload\n    def subscribe(self, /, *, since: _builtins.str, **arguments: Unpack[OrderPlacedInput]) -> _Subscription[Outputs.order_placed]: ...",
+			"reports/__init__.pyi": "order_placed: _events._Event.Reports_order_placed\n",
+			"reports/events/__init__.pyi": "    class Reports_order_placed:\n        async def now(self, /, **arguments: Unpack[OrderPlacedInput]) -> _builtins.str: ...\n" +
+				"        @_typing.overload\n        def subscribe(self, _cursor: _builtins.str, /, **arguments: Unpack[OrderPlacedInput]) -> _Subscription[Outputs.order_placed]: ...\n" +
+				"        @_typing.overload\n        def subscribe(self, /, *, since: _builtins.str, **arguments: Unpack[OrderPlacedInput]) -> _Subscription[Outputs.order_placed]: ...",
 		}},
 	} {
 		defs := `"$defs":{"OrderRow":{"type":"object","properties":{"id":{"type":"string"}}}}`

@@ -63,7 +63,7 @@ export function createSandbox(root, vendor, clients, signatures) {
     path: inRoot(path),
     "path/posix": inRoot(path.posix),
     url: { fileURLToPath, pathToFileURL },
-    util: { getCallSites: wrapCallSites(() => JSON.stringify(callers())) },
+    util: { getCallSites: wrapCallSites(() => JSON.stringify(callers())), isDeepStrictEqual: util.isDeepStrictEqual },
   };
   const wrapCjs = loaded => typeof loaded?.createMcpHandler === "function" ? { ...loaded, createMcpHandler: wrapHandler(loaded.createMcpHandler) } : loaded;
   const modules = new Map(), commonjs = new Map(), builtins = new Map(), maps = new Map(), wrappers = new Map();

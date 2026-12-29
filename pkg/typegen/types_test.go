@@ -205,7 +205,7 @@ func accepts(t *testing.T, app string) {
 	}
 }
 
-func rejectsEachLine(t *testing.T, app, file, imports string, uses ...string) {
+func rejectsEachLine(t *testing.T, app, file, imports string, uses ...string) (output string) {
 	t.Helper()
 	put(t, app, file, imports+strings.Join(uses, "\n")+"\n")
 	output, err := check(t, app)
@@ -216,6 +216,16 @@ func rejectsEachLine(t *testing.T, app, file, imports string, uses ...string) {
 		line := strings.Count(imports, "\n") + 1 + i
 		if !regexp.MustCompile(fmt.Sprintf(`(?m)^%s[(:]%d[,:]`, regexp.QuoteMeta(file), line)).MatchString(output) {
 			t.Errorf("accepted %s\n%s", use, output)
+		}
+	}
+	return output
+}
+
+func says(t *testing.T, output string, messages ...string) {
+	t.Helper()
+	for _, message := range messages {
+		if !strings.Contains(output, message) {
+			t.Errorf("no error says %s\n%s", message, output)
 		}
 	}
 }
@@ -549,12 +559,19 @@ const { app, view } = await connect();
 if (!view) console.log((await (await app.export_orders.start({ store: "sf" })).result()).url);
 `)
 	accepts(t, app)
-	rejectsEachLine(t, app, "wrong.ts", "import { apps } from \"#holon-sh\";\n",
+	output := rejectsEachLine(t, app, "wrong.ts", "import { apps } from \"#holon-sh\";\nimport { connect } from \"#holon-ui\";\n",
 		`apps.reports.export_orders.start({ shop: "sf" });`,
 		`apps.reports.pack.watch({ id: "1" });`, `apps.reports.export_orders.watch({ store: "sf" });`,
 		`(await apps.reports.export_orders.task("1").status()).value.url;`, `(await (await apps.reports.export_orders.start({ store: "sf" })).result()).total;`,
 		`apps.reports.orders.now({ store: "sf" });`, `apps.reports.order_placed.subscribe({ store: "sf" }, {});`,
 		`apps.shop.export_orders.start({ store: "sf" });`,
+		`apps.reports.export_order({ store: "sf" });`, `apps.shop.export_order;`,
+		`(await connect()).app.export_order;`,
+	)
+	says(t, output,
+		`Property 'export_order' does not exist on type 'Reports'. Did you mean 'export_orders'?`,
+		`Property 'export_order' does not exist on type 'Shop'. Did you mean 'export_orders'?`,
+		`Property 'export_order' does not exist on type 'AppClient<Shop> | HostClient<Shop>'.`,
 	)
 }
 
@@ -569,6 +586,16 @@ func TestCallerHasNoClientOfItsOwn(t *testing.T) {
 	if index := read(t, app, "holon/apps/__init__.py"); !strings.Contains(index, "self.orders = Apps.orders(link, ") {
 		t.Fatalf("the clients of a project that serves nothing: %s", index)
 	}
+}
+
+func TestTypeScriptPageOfAnAppNamedWithADigit(t *testing.T) {
+	t.Parallel()
+	app := typeScriptApp(t)
+	put(t, app, "package.json", `{"type":"module","dependencies":{"holon-ui":"^0.0.1"},"imports":{"#holon-ui":"./generated/holon-ui/index.mjs"}}`)
+	metadata := &Metadata{Identity: Identity{"example.com/3d-viewer", "1.0.0"}, Schema: contractOf(t, functionsPage, functionsEvents)}
+	ok(t, writeSlot(app, TargetUI, must((&preparedConsumer{}).clients(TargetUI, metadata, nil))(t)))
+	put(t, app, "main.ts", "import { connect } from \"#holon-ui\";\nconsole.log((await connect()).app.export_orders);\n")
+	accepts(t, app)
 }
 
 func TestPythonFunctions(t *testing.T) {
@@ -601,13 +628,21 @@ async def main() -> None:
     print(apps.reports.export_orders.prepare(store="sf"), apps.shop.export_orders.prepare(store="sf"))
 `)
 	accepts(t, app)
-	rejectsEachLine(t, app, "wrong.py", "from holon.apps import apps\nasync def wrong() -> None:\n",
+	output := rejectsEachLine(t, app, "wrong.py", "from holon.apps import apps\nasync def wrong() -> None:\n",
 		`    apps.reports.export_orders(store="sf")`, `    apps.reports.orders(store="sf")`,
 		`    await apps.reports.export_orders.start(shop="sf")`,
 		`    apps.reports.pack.watch(id="1")`, `    apps.reports.export_orders.watch(store="sf")`,
 		`    (await (await apps.reports.export_orders.start(store="sf")).result())["total"]`,
 		`    await apps.reports.orders.now(store="sf")`, `    apps.reports.order_placed.subscribe(store="sf")`,
 		`    await apps.shop.export_orders.start(store="sf")`,
+		`    await apps.reports.export_orders(store=1)`, `    await apps.reports.orders()`,
+	)
+	says(t, output,
+		`Argument "store" to "export_orders" of "Reports" has incompatible type "int"; expected "str"`,
+		`Missing named argument "store" for "orders" of "Reports"`,
+		`Unexpected keyword argument "shop" for "start" of "Reports_export_orders"`,
+		`"Reports_export_orders" has no attribute "watch"`, `"Reports_pack" has no attribute "watch"`,
+		`"Reports_orders" has no attribute "now"`, `"Shop_export_orders" has no attribute "start"`,
 	)
 }
 
