@@ -640,19 +640,16 @@ func (d *devLoop) sync(ctx context.Context) error {
 			return
 		}
 		memo := map[string]bool{}
-		var blocked func(manifestApp) bool
-		blocked = func(app manifestApp) bool {
-			if v, ok := memo[app.Name]; ok {
+		var blocked func(string) bool
+		blocked = func(name string) bool {
+			if v, ok := memo[name]; ok {
 				return v
 			}
-			v := slices.ContainsFunc(app.uses(), func(dep string) bool {
-				if active(dep) {
-					return true
-				}
-				i := slices.IndexFunc(d.manifest.Apps, func(a manifestApp) bool { return a.Name == dep })
-				return i >= 0 && blocked(d.manifest.Apps[i])
+			i := slices.IndexFunc(d.manifest.Apps, func(a manifestApp) bool { return a.Name == name })
+			v := i >= 0 && slices.ContainsFunc(d.manifest.Apps[i].uses(), func(dep string) bool {
+				return active(dep) || blocked(dep)
 			})
-			memo[app.Name] = v
+			memo[name] = v
 			return v
 		}
 		overlaps := func(a string) bool {
@@ -661,7 +658,7 @@ func (d *devLoop) sync(ctx context.Context) error {
 			})
 		}
 		for _, app := range d.manifest.Apps {
-			if running[app.Name] || blocked(app) {
+			if running[app.Name] || blocked(app.Name) {
 				continue
 			}
 			if err := deferred[app.Name]; err != nil {

@@ -778,29 +778,24 @@ func TestDevFindsOutWhetherPodsTakeABase(t *testing.T) {
 }
 
 func TestDevSavesCostLittle(t *testing.T) {
-	t.Run("one page file", func(t *testing.T) {
-		withReload(t, true, []map[string]string{pagedApp, {"alpha/docs/image.png": noise(1024)}}, func(t *testing.T, f *reloadFixture) {
-			for _, content := range []string{"second", "third"} {
-				// The base is from before the page's client was generated, so each save sends that too. It waits for the debounce
-				// and then only for the reload, not for the end of the session read that it cuts short.
-				made := f.requested(func() { f.save(map[string]string{"alpha/ui/index.html": content}, "alpha: ready in 1.0 s") })
-				if len(made) != 1 || made[0].what != "POST source 200" || made[0].after != 50*time.Millisecond || made[0].size > 4<<10 {
-					t.Errorf("a save of one short file made the requests %+v", made)
-				}
+	withReload(t, true, []map[string]string{pagedApp, {"alpha/docs/image.png": noise(1024)}}, func(t *testing.T, f *reloadFixture) {
+		for _, content := range []string{"second", "third"} {
+			// The base is from before the page's client was generated, so each save sends that too. It waits for the debounce
+			// and then only for the reload, not for the end of the session read that it cuts short.
+			made := f.requested(func() { f.save(map[string]string{"alpha/ui/index.html": content}, "alpha: ready in 1.0 s") })
+			if len(made) != 1 || made[0].what != "POST source 200" || made[0].after != 50*time.Millisecond || made[0].size > 4<<10 {
+				t.Errorf("a save of one short file made the requests %+v", made)
 			}
-		})
+		}
 	})
 	t.Run("independent apps reload concurrently", func(t *testing.T) {
-		withReload(t, true, []map[string]string{
-			{
-				manifestFileName:     gammaManifest + "- name: beta\n  path: ./shared\n- name: delta\n  path: ./shared\n",
-				"alpha/server.json":  serverJSON("alpha", `"requires":{"linear":{}}`),
-				"gamma/server.json":  serverJSON("gamma", `"requires":{"beta":{}}`),
-				"gamma/server.ts":    "import { apps } from \"#holon-sh\";\nimport { McpServer } from \"@modelcontextprotocol/server\";\n",
-				"gamma/package.json": `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`,
-			},
-			pythonApp("shared", "beta", ""),
-		}, func(t *testing.T, f *reloadFixture) {
+		withReload(t, true, []map[string]string{{
+			manifestFileName:     gammaManifest + "- name: beta\n  path: ./shared\n- name: delta\n  path: ./shared\n",
+			"alpha/server.json":  serverJSON("alpha", `"requires":{"linear":{}}`),
+			"gamma/server.json":  serverJSON("gamma", `"requires":{"beta":{}}`),
+			"gamma/server.ts":    "import { apps } from \"#holon-sh\";\nimport { McpServer } from \"@modelcontextprotocol/server\";\n",
+			"gamma/package.json": `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`,
+		}, pythonApp("shared", "beta", "")}, func(t *testing.T, f *reloadFixture) {
 			made := f.requested(func() {
 				f.save(map[string]string{"alpha/tools.py": "second", "shared/tools.py": "second"}, "gamma: ready")
 			})
@@ -811,8 +806,7 @@ func TestDevSavesCostLittle(t *testing.T) {
 				}
 			}
 			slices.Sort(reloads)
-			want := []time.Duration{devDebounce, devDebounce, devDebounce + 2*roundTrip, devDebounce + 2*roundTrip}
-			if !slices.Equal(reloads, want) {
+			if want := []time.Duration{devDebounce, devDebounce, devDebounce + 2*roundTrip, devDebounce + 2*roundTrip}; !slices.Equal(reloads, want) {
 				t.Fatalf("reload start times = %v, want %v (requests=%+v)", reloads, want, made)
 			}
 			f.lock(func() {
