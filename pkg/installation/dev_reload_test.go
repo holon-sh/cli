@@ -1280,6 +1280,11 @@ func TestDevShowsReloadDetailsOnlyWhenVerbose(t *testing.T) {
 		}
 		f.update(func() { f.answers(failInstall, failInstall) })
 		f.save(map[string]string{"alpha/tools.py": "fourth"}, "alpha failed: npm install: exit status 1\n  npm error 404\n"+failureTail)
+		ok(t, f.stop())
+		f.update(func() { f.answers(failInstall) })
+		f.start("--detach", "--json", "--session", "gentle-otter-482", "alpha")
+		reported, _ := json.Marshal(appChange{App: "alpha", State: "failed", Reason: "npm install: exit status 1", Output: strings.TrimSpace(strings.ReplaceAll(failureTail, "\n  ", "\n"))})
+		f.await(time.Second, func() bool { return strings.Contains(f.stderr.String(), string(reported)+"\n") })
 	})
 }
 

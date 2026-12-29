@@ -193,7 +193,7 @@ func newDevCommand(config *commandConfig) *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&detached, "detach", false, "Exit after readiness and retain the session until its fixed expiry")
-	cmd.Flags().BoolVar(&opts.json, "json", false, "Write the ready API session, with the apps that serve a page, as JSON (requires --detach)")
+	cmd.Flags().BoolVar(&opts.json, "json", false, "Write the ready API session, with the apps that serve a page, as JSON, and each app's progress as lines of JSON on stderr (requires --detach)")
 	cmd.Flags().DurationVar(&ttl, "ttl", 24*time.Hour, "Detached session lifetime (whole seconds, at most 168h)")
 	cmd.Flags().StringVar(&opts.session, "session", "", "Name the detached session to create, or to update in place (requires --detach)")
 	return withProject(withProgress(cmd, config, "Done"), config)
@@ -373,10 +373,8 @@ func withProgress(cmd *cobra.Command, config *commandConfig, message string) *co
 	run := cmd.RunE
 	cmd.RunE = func(cmd *cobra.Command, args []string) (result error) {
 		stdout, stderr := cmd.OutOrStdout(), cmd.ErrOrStderr()
-		output, renderedOut := newProgressOutput(stdout, stderr, verbose)
-		if raw, _ := cmd.Flags().GetBool("json"); raw {
-			renderedOut = stdout
-		}
+		raw, _ := cmd.Flags().GetBool("json")
+		output, renderedOut := newProgressOutput(stdout, stderr, verbose, raw)
 		config.output, config.Auth.Output = output, output
 		cmd.SetOut(renderedOut)
 		cmd.SetErr(output)

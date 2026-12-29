@@ -449,8 +449,8 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					}
 				})
 				h.start(t)
-				var output bytes.Buffer
-				err := executeCommand(ctx, append([]string{"dev", "echo=https://upstream.example/mcp", "--detach"}, tc.flags...), &output, nil, h.run)
+				var output, progress bytes.Buffer
+				err := executeCommand(ctx, append([]string{"dev", "echo=https://upstream.example/mcp", "--detach"}, tc.flags...), &output, &progress, h.run)
 				switch {
 				case tc.name == "cancelled startup":
 					if !errors.Is(err, context.Canceled) {
@@ -473,6 +473,9 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					if len(result.Endpoints) != 1 || result.Endpoints[0].URL != "https://preview.example/mcp/echo" ||
 						!reflect.DeepEqual(result.Pages, []protocol.SessionEndpoint{{Name: "echo", URL: audience + "/echo/"}}) {
 						t.Fatalf("detached JSON = %+v", result)
+					}
+					if building, ready := `{"app":"echo","state":"building"}`+"\n", `{"app":"echo","state":"ready","seconds":`; !strings.Contains(progress.String(), building) || !strings.Contains(progress.String(), ready) {
+						t.Fatalf("progress = %s", progress.String())
 					}
 				default:
 					if err != nil || !strings.Contains(output.String(), "Expires  2030-01-02T00:00:00Z") {
