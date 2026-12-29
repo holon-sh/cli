@@ -458,25 +458,24 @@ func TestClientsAcceptNewOutputFields(t *testing.T) {
 
 func TestCheck(t *testing.T) {
 	const (
-		get       = `{"name":"get","inputSchema":{"type":"object"}}`
-		run       = `{"name":"run","inputSchema":{"type":"object"}}`
-		described = `"inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false}`
+		get = `{"name":"get","inputSchema":{"type":"object"}}`
+		run = `{"name":"run","inputSchema":{"type":"object"}}`
 	)
 	for _, tc := range []struct {
-		name                             string
-		pages, events                    []string
-		rules                            map[string]protocol.AccessRule
-		descriptor, serverInfo, wantTool string
-		refused                          bool
-		findings                         int
+		name                   string
+		pages, events          []string
+		rules                  map[string]protocol.AccessRule
+		descriptor, serverInfo string
+		refused                bool
+		findings               int
 	}{
-		{"rules for listed tools", []string{"[" + get + "]", "[" + run + "]", "null"}, nil, map[string]protocol.AccessRule{"get": {}, "run": {}}, "", "", "", false, -1},
-		{"rules for listed events", []string{"[" + get + "]"}, []string{`{"events":[{"name":"order_placed","inputSchema":{"type":"object"},"payloadSchema":{}}]}`}, map[string]protocol.AccessRule{"get": {}, "order_placed": {}}, "", "", "", false, -1},
-		{"rule for an unlisted tool", []string{"[" + get + "]"}, nil, map[string]protocol.AccessRule{"remove": {}}, "", "", "", true, -1},
-		{"listed twice", []string{"[" + get + "]", "[" + get + "]"}, nil, nil, "", "", "", true, -1},
-		{"matching server.json name", nil, nil, nil, "example.com/orders", `{"name":"example.com/orders"}`, "", false, 0},
-		{"names taken in a client", []string{`[{"name":"render_video","inputSchema":{"type":"object"}},{"name":"renderVideo","inputSchema":{"type":"object"}}]`}, nil, nil, "", "", "", false, 6},
-		{"mismatched server.json name", nil, nil, nil, "example.com/orders", `{"name":"orders"}`, "", false, 1},
+		{"rules for listed tools", []string{"[" + get + "]", "[" + run + "]", "null"}, nil, map[string]protocol.AccessRule{"get": {}, "run": {}}, "", "", false, -1},
+		{"rules for listed events", []string{"[" + get + "]"}, []string{`{"events":[{"name":"order_placed","inputSchema":{"type":"object"},"payloadSchema":{}}]}`}, map[string]protocol.AccessRule{"get": {}, "order_placed": {}}, "", "", false, -1},
+		{"rule for an unlisted tool", []string{"[" + get + "]"}, nil, map[string]protocol.AccessRule{"remove": {}}, "", "", true, -1},
+		{"listed twice", []string{"[" + get + "]", "[" + get + "]"}, nil, nil, "", "", true, -1},
+		{"matching server.json name", nil, nil, nil, "example.com/orders", `{"name":"example.com/orders"}`, false, 0},
+		{"names taken in a client", []string{`[{"name":"render_video","inputSchema":{"type":"object"}},{"name":"renderVideo","inputSchema":{"type":"object"}}]`}, nil, nil, "", "", false, 6},
+		{"mismatched server.json name", nil, nil, nil, "example.com/orders", `{"name":"orders"}`, false, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			served := &Served{ServerInfo: json.RawMessage(tc.serverInfo), Capabilities: &mcp.ServerCapabilities{}, Lists: map[string]ServedList{}}
@@ -504,8 +503,8 @@ func TestCheck(t *testing.T) {
 			if (err != nil) != tc.refused {
 				t.Fatalf("Check = %v, want refused %t", err, tc.refused)
 			}
-			if tc.findings >= 0 && len(findings) != tc.findings || tc.wantTool != "" && (len(findings) == 0 || findings[0].Tool != tc.wantTool) {
-				t.Fatalf("findings = %+v, want %d (%q)", findings, tc.findings, tc.wantTool)
+			if tc.findings >= 0 && len(findings) != tc.findings {
+				t.Fatalf("findings = %+v, want %d", findings, tc.findings)
 			}
 		})
 	}
