@@ -260,21 +260,25 @@ func main() { log.Fatal(app.Serve(context.Background())) }
 	testfiles.Write(t, root, files)
 	t.Chdir(root)
 	t.Setenv("GOFLAGS", "-mod=mod")
-	for dir, tool := range map[string]string{"shop": `"orders_status"`, "shop/stock": `"stock_status"`} {
-		if contract := run(t, false, "types", "generate", "--contract", dir); !strings.Contains(contract, tool) {
+	link(t, ".", "link")
+	for dir, tool := range map[string]string{"link/shop": `"orders_status"`, "shop/stock": `"stock_status"`} {
+		t.Chdir(filepath.Join(root, dir))
+		if contract := run(t, false, "types", "generate", "--contract", "."); !strings.Contains(contract, tool) {
 			t.Errorf("contract of %s = %s", dir, contract)
 		}
 	}
+	t.Chdir(root)
 	installation := func(manifestFile string) (typegen.AppContract, func()) {
 		return func(ctx context.Context, app string) (*typegen.Document, error) {
 			return typegen.ResolveDocument(ctx, typegen.Source{Server: typegen.Path{Dir: filepath.Join(filepath.Dir(manifestFile), "installed", app)}}, typegen.Options{})
 		}, func() {}
 	}
-	for _, server := range []string{"solo/server.go", "alias=solo"} {
+	for _, args := range [][]string{{"--contract", "solo/server.go"}, {"--contract", "alias=solo"}, {"-s", "solo", "caller"}} {
 		command := NewCommand("test", nil, installation)
-		command.SetArgs([]string{"types", "generate", "--contract", server, "--output", "contract.json"})
+		command.SetArgs(append([]string{"types", "generate"}, args...))
+		command.SetOut(io.Discard)
 		if err := command.ExecuteContext(t.Context()); err != nil {
-			t.Errorf("contract of %s with an installed app = %v", server, err)
+			t.Errorf("%v with an app on the installation of solo = %v", args, err)
 		}
 	}
 	runFails(t, "dependency cycle", "types", "generate", "--contract", "loop/a")

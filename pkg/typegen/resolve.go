@@ -59,6 +59,9 @@ type (
 	SignIn      func(ctx context.Context, resource string) (string, error)
 	AppContract func(ctx context.Context, app string) (*Document, error)
 	Elicit      func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
+	// Workspace returns the other apps in the project of the app in dir, and the lookup of the apps on its installation, which
+	// lasts until done is called.
+	Workspace func(dir string) (siblings map[string]Path, installed AppContract, done func())
 )
 
 // ErrServesNothing says that a server entry starts and serves no MCP. Its project only calls apps.
@@ -69,7 +72,7 @@ type Options struct {
 	Stdout, Stderr io.Writer
 	SignIn         SignIn
 	AppContract    AppContract
-	SiblingPaths   func(dir string) map[string]Path // the other apps in the workspace of the one in dir
+	Workspace      Workspace
 	Identity       *Identity
 	Elicit         Elicit
 	WriteDir       bool
@@ -80,8 +83,8 @@ type Options struct {
 func (o Options) defaults() Options {
 	o.HTTPClient = cmp.Or(o.HTTPClient, &http.Client{Timeout: 30 * time.Second})
 	o.Stdout, o.Stderr = cmp.Or(o.Stdout, io.Discard), cmp.Or(o.Stderr, io.Discard)
-	if o.SiblingPaths == nil {
-		o.SiblingPaths = func(string) map[string]Path { return nil }
+	if o.Workspace == nil {
+		o.Workspace = func(string) (map[string]Path, AppContract, func()) { return nil, o.AppContract, func() {} }
 	}
 	return o
 }
@@ -474,7 +477,7 @@ func runServer(ctx context.Context, toolingDir func() (string, error), s *prepar
 
 // hermetic runs local builds without the workspace and the flags of the user, which a remote build does not have. GOFLAGS has
 // a value because an empty one leaves those that go env -w saved.
-var hermetic = []string{"PYTHONDONTWRITEBYTECODE=1", "GOWORK=off", "GOFLAGS=-buildvcs=false"}
+var hermetic = []string{"PYTHONDONTWRITEBYTECODE=1", "GOWORK=off", "GOFLAGS=-buildvcs=false", "PWD="}
 
 func runGo(ctx context.Context, s *preparedSource, o Options) (*Served, error) {
 	if err := checkGoMod(s.origin); err != nil {
@@ -552,7 +555,10 @@ func clientOverlay(ctx context.Context, s *preparedSource, o Options, dir string
 		return "", fmt.Errorf("contract dependency cycle at %s", s.origin)
 	}
 	o.building = append(slices.Clone(o.building), s.origin)
-	sources, err := RequiredSources(s.server.Requires, o.SiblingPaths(s.origin))
+	siblings, installed, done := o.Workspace(s.origin)
+	defer done()
+	o.AppContract = installed
+	sources, err := RequiredSources(s.server.Requires, siblings)
 	if err != nil {
 		return "", err
 	}
