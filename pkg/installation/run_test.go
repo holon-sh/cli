@@ -887,15 +887,12 @@ func TestDevPreflight(t *testing.T) {
 		os.Symlink("frontend/package.json", filepath.Join(root, "b-skip")),
 		os.Symlink("b-skip", filepath.Join(root, "a-skip")),
 		os.Symlink("a-skip", filepath.Join(root, "package.json")),
-		os.Symlink("realdir", filepath.Join(root, "c-dir")),
-		os.Symlink("c-dir", filepath.Join(root, "b-dir")),
-		os.Symlink("b-dir", filepath.Join(root, "a-dir")),
 	))
-	chain := "config.json"
+	chain, dirChain := "config.json", "realdir"
 	for i := 41; i >= 0; i-- {
-		name := "l" + strconv.Itoa(i)
-		ok(t, os.Symlink(chain, filepath.Join(root, name)))
-		chain = name
+		fileLink, dirLink := "l"+strconv.Itoa(i), "d"+strconv.Itoa(i)
+		ok(t, errors.Join(os.Symlink(chain, filepath.Join(root, fileLink)), os.Symlink(dirChain, filepath.Join(root, dirLink))))
+		chain, dirChain = fileLink, dirLink
 	}
 	t.Setenv("TMPDIR", notADir)
 	if err := check(root); err == nil {
@@ -907,8 +904,11 @@ func TestDevPreflight(t *testing.T) {
 	if _, err := fs.ReadFile(fsys, "a-skip"); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("chained skipped symlink read = %v, want ErrNotExist", err)
 	}
-	if data, err := fs.ReadFile(fsys, "a-dir/x"); err != nil || string(data) != "ok" {
+	if data, err := fs.ReadFile(fsys, dirChain+"/x"); err != nil || string(data) != "ok" {
 		t.Fatalf("chained dir symlink read = (%q, %v), want ok", data, err)
+	}
+	if info, err := fs.Lstat(fsys, dirChain+"/x"); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("chained dir symlink lstat = (%v, %v)", info, err)
 	}
 	if data, err := fs.ReadFile(fsys, chain); err != nil || !strings.Contains(string(data), `"main"`) {
 		t.Fatalf("deep symlink chain read = (%q, %v)", data, err)
