@@ -145,15 +145,12 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		var c *typegen.Consumer
 		var d *mcpregistry.Descriptor
 		var err error
-		var validateDesc bool
 		if app.Path != "" {
 			c, d, err = appConsumer(app.Name, paths[app.Name].Dir, paths, true, true)
-			validateDesc = typegen.IsFile(filepath.Join(paths[app.Name].Dir, "server.json"))
 		} else if app.Descriptor != "" {
 			d, err = mcpregistry.ReadDescriptor(app.Descriptor)
-			validateDesc = true
 		}
-		if err == nil && d != nil && validateDesc {
+		if err == nil && d != nil {
 			err = d.ValidateLocal()
 		}
 		if err != nil {
