@@ -505,7 +505,11 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 		return protocol.AppsRequest{RequestID: strings.ToLower(rand.Text()), Apps: declarations(apps)}, nil
 	}
 
-	if err := deploySources(ctx, apps, resolved.localProduction, deployed, parent, upload); err != nil {
+	var implicitApp string
+	if resolved.implicitApps {
+		implicitApp = resolved.defaultApp
+	}
+	if err := deploySources(ctx, apps, resolved.localProduction, implicitApp, deployed, parent, upload); err != nil {
 		return protocol.AppsRequest{}, err
 	}
 	return protocol.AppsRequest{RequestID: strings.ToLower(rand.Text()), Apps: declarations(apps)}, nil

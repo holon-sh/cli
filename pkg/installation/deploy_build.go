@@ -26,7 +26,7 @@ import (
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
-func deploySources(ctx context.Context, apps []manifestApp, localProduction []string, deployed []protocol.App, snapDir string, upload *imageUpload) error {
+func deploySources(ctx context.Context, apps []manifestApp, localProduction []string, implicitApp string, deployed []protocol.App, snapDir string, upload *imageUpload) error {
 	sources, typed := map[string]*sourceBuild{}, map[string]bool{}
 	for i := range apps {
 		app := &apps[i]
@@ -107,7 +107,7 @@ func deploySources(ctx context.Context, apps []manifestApp, localProduction []st
 			src := sources[name]
 			group.Go(func() error {
 				defer upload.output.measure(name, "build and upload")()
-				return buildSourceApp(gctx, upload, src, docs, localProduction, &mu)
+				return buildSourceApp(gctx, upload, src, docs, localProduction, implicitApp, &mu)
 			})
 		}
 		if err := group.Wait(); err != nil {
@@ -135,7 +135,7 @@ func deploySources(ctx context.Context, apps []manifestApp, localProduction []st
 	return checkExpectations(apps, published)
 }
 
-func productionHint(app string, used map[string]json.RawMessage, localProduction []string) string {
+func productionHint(app string, used map[string]json.RawMessage, localProduction []string, implicitApp string) string {
 	var deps []string
 	for _, name := range localProduction {
 		if len(used[name]) > 0 {
@@ -146,11 +146,15 @@ func productionHint(app string, used map[string]json.RawMessage, localProduction
 		return ""
 	}
 	slices.Sort(deps)
+	names := strings.Join(deps, ", ")
+	if implicitApp != "" {
+		deps = append(deps, implicitApp)
+	}
 	return fmt.Sprintf("\nhint: %s used production's contract for %s, not the local definition; add %s to your holon deploy command to deploy them together",
-		app, strings.Join(deps, ", "), strings.Join(deps, " "))
+		app, names, strings.Join(deps, " "))
 }
 
-func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, docs map[string]*typegen.Document, localProduction []string, mu *sync.Mutex) error {
+func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, docs map[string]*typegen.Document, localProduction []string, implicitApp string, mu *sync.Mutex) error {
 	app := src.app
 	files, err := listSource(src.root, "")
 	if err != nil {
@@ -209,7 +213,7 @@ func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, 
 	}
 	buildDone()
 	if failure, ok := errors.AsType[*httpError](err); ok && failure.Message != "" {
-		return fmt.Errorf("build %s: %s\n%s%s", app.Name, failure.Message, strings.TrimSpace(failure.Output), productionHint(app.Name, spec.Dependencies, localProduction))
+		return fmt.Errorf("build %s: %s\n%s%s", app.Name, failure.Message, strings.TrimSpace(failure.Output), productionHint(app.Name, spec.Dependencies, localProduction, implicitApp))
 	}
 	if err != nil {
 		return fmt.Errorf("build %s: %w", app.Name, err)
@@ -220,7 +224,7 @@ func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, 
 		if res.Error != "" && out != "" {
 			detail = res.Error + "\n" + out
 		}
-		return fmt.Errorf("build %s: %s%s", app.Name, detail, productionHint(app.Name, spec.Dependencies, localProduction))
+		return fmt.Errorf("build %s: %s%s", app.Name, detail, productionHint(app.Name, spec.Dependencies, localProduction, implicitApp))
 	}
 	if res.Image == "" {
 		return fmt.Errorf("build %s: %w", app.Name, errMalformedResponse)
