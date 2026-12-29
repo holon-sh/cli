@@ -209,7 +209,7 @@ func (s slotFiles) pythonClient(pkg, alias string, contract *Contract, own bool)
 	for _, tool := range contract.Tools {
 		stub.Tools[names[tool.Name]], stub.Reads[names[tool.Name]] = true, tool.readOnly() && !own
 		if tool.Returns != "" {
-			wrapped[tool.Name] = map[string]json.RawMessage{"outputSchema": relaxSchema(tool.Output, TargetPy)}
+			wrapped[tool.Name] = map[string]json.RawMessage{"outputSchema": relaxSchema(tool.Output)}
 		}
 	}
 	if !own && len(contract.Events) > 0 {
@@ -223,7 +223,7 @@ func (s slotFiles) pythonClient(pkg, alias string, contract *Contract, own bool)
 		}
 		for _, event := range contract.Events {
 			if name := names[event.Name]; name != "" {
-				stub.Events[name] = pythonEvent{Name: event.Name, PayloadSchema: relaxSchema(event.Payload, TargetPy)}
+				stub.Events[name] = pythonEvent{Name: event.Name, PayloadSchema: relaxSchema(event.Payload)}
 			}
 		}
 		s.write(within+"/"+pythonModule+"i", pythonEvents, s.pythonStub(within))
@@ -246,7 +246,6 @@ type goFunction struct {
 var goFunctions = parseTemplate(`package {{.Package}}
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -254,11 +253,9 @@ import (
 	{{if or .Reads .Events}}"iter"{{end}}
 	{{if or .Tasks .Events}}"reflect"{{end}}
 	"strings"
-	"sync"
 
 	holon "`+GoRuntimeModule+`"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 var _ json.RawMessage // the type of a value may need the package
@@ -295,7 +292,7 @@ func normalized(input any) (any, error) {
 }
 {{end}}{{range .Unwrapped}}
 func (c Client) {{.Name}}(ctx context.Context, input {{.Input}}) {{if .Void}}error {
-	_, _, err := structured[struct{}](ctx, c.Caller, {{literal .Wire}}, input)
+	_, err := call(ctx, c.Caller, {{literal .Wire}}, input)
 	return err
 }{{else}}({{.Output}}, error) {
 	_, output, err := structured[{{.Struct}}](ctx, c.Caller, {{literal .Wire}}, input)
@@ -358,33 +355,32 @@ func (c Client) Subscribe{{.Name}}(ctx context.Context, input {{.Input}}, since 
 	return holon.SubscribeEvent[any, {{.Output}}](ctx, c.Caller, {{literal .Wire}}, args, since)
 }
 {{end}}
-// outputSchemas leaves out a schema that does not compile here, such as one that refers to another document.
-var outputSchemas = sync.OnceValue(func() map[string]*jsonschema.Schema {
-	schemas := map[string]*jsonschema.Schema{}
-	for _, tool := range Tools {
-		raw, _ := tool.OutputSchema.(json.RawMessage)
-		if schema, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw)); err == nil {
-			const location = "https://holon.invalid/output"
-			c := jsonschema.NewCompiler()
-			c.AssertFormat()
-			c.UseLoader(jsonschema.SchemeURLLoader{})
-			if c.AddResource(location, schema) == nil {
-				schemas[tool.Name], _ = c.Compile(location)
+// complete refuses data without a field that output always encodes, which decoding leaves at its zero value.
+func complete(tool string, data []byte, output any) error {
+	var got, want any
+	encoded, err := json.Marshal(output)
+	if err = cmp.Or(err, json.Unmarshal(data, &got), json.Unmarshal(encoded, &want)); err != nil {
+		return err
+	}
+	return lacks(tool, got, want)
+}
+
+func lacks(path string, got, want any) (err error) {
+	switch want := want.(type) {
+	case map[string]any:
+		fields, _ := got.(map[string]any)
+		for name, value := range want {
+			if field, ok := fields[name]; !ok || field == nil && value != nil {
+				return fmt.Errorf("structured output lacks %s.%s", path, name)
 			}
+			err = cmp.Or(err, lacks(path+"."+name, fields[name], value))
+		}
+	case []any:
+		for i, value := range want {
+			err = cmp.Or(err, lacks(path, got.([]any)[i], value))
 		}
 	}
-	return schemas
-})
-
-func validateOutput(name string, data []byte) error {
-	value, err := jsonschema.UnmarshalJSON(bytes.NewReader(data))
-	if schema := outputSchemas()[name]; schema != nil && err == nil {
-		err = schema.Validate(value)
-	}
-	if err != nil {
-		return fmt.Errorf("invalid structured output from %s.%s: %w", {{literal .Alias}}, name, err)
-	}
-	return nil
+	return err
 }
 `, encoded)
 
@@ -591,9 +587,8 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 			return fmt.Errorf("the tools of alias %s: %w", alias, err)
 		}
 	}
-	const decode = "\tif json.Unmarshal(data, &output) != nil {"
-	const validate = "\tif err := validateOutput(name, data); err != nil {\n\t\treturn nil, output, err\n\t}\n"
-	s.files[pkg+"/client.go"] = bytes.Replace(s.files[pkg+"/client.go"], []byte(decode), []byte(validate+decode), 1)
+	const decoded = "\treturn result, output, err\n"
+	s.files[pkg+"/client.go"] = bytes.Replace(s.files[pkg+"/client.go"], []byte(decoded), []byte("\tif err == nil {\n\t\terr = complete(name, data, output)\n\t}\n"+decoded), 1)
 
 	file := pkg + "/functions.go"
 	s.write(file, goFunctions, data)

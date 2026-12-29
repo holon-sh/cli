@@ -186,7 +186,7 @@ paths:
         '200': {description: ok, content: {text/event-stream: {schema: {type: object, properties: {data: {type: string}}}}}}
 components:
   schemas:
-    Pet: {type: object, required: [name], properties: {name: {type: string}}}
+    Pet: {type: object, required: [name], properties: {name: {type: string}, friends: {type: array, items: {$ref: '#/components/schemas/Pet'}}}}
 `
 
 func generateShop(t *testing.T, app, name, alias, orders string, others ...Source) {
@@ -471,12 +471,10 @@ import (
 	holon "github.com/holon-sh/sdk-go"
 	"github.com/holon-sh/sdk-go/files"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"example.com/shop/holon/labels"; "example.com/shop/holon/orders"; "example.com/shop/holon/petshop"
+	"example.com/shop/holon/orders"; "example.com/shop/holon/petshop"
 )
-type stub map[string]any
-func (s stub) CallTool(context.Context, *mcp.CallToolParams) (*mcp.CallToolResult, error) {
-	return &mcp.CallToolResult{StructuredContent: map[string]any(s)}, nil
-}
+type answer map[string]any
+func (a answer) CallTool(context.Context, *mcp.CallToolParams) (*mcp.CallToolResult, error) { return &mcp.CallToolResult{StructuredContent: a}, nil }
 func main() {
 	if len(os.Args) == 1 {
 		server := mcp.NewServer(&mcp.Implementation{Name: "example.com/shop", Version: "1.2.0"}, nil)
@@ -497,23 +495,17 @@ func main() {
 		if err := json.Unmarshal([]byte(answer), result); err != nil { log.Fatal(err) }
 		fmt.Println(errors.AsType[*holon.ToolError](error(&orders.Error{Tool: "sync", Result: result})))
 	}
-	_, missing := orders.Client{Caller: stub{"actor": "renamed"}}.GetOrder(context.Background(), orders.GetOrderInput{Id: "1"})
-	_, unwrapped := orders.Client{Caller: stub{"other": "1"}}.Ids(context.Background(), orders.IdsInput{})
-	void := orders.Client{Caller: stub{"result": "bad"}}.Sync(context.Background(), orders.SyncInput{})
-	_, relative := labels.Client{Caller: stub{"new": 1}}.Tag(context.Background(), labels.TagInput{})
-	_, foreign := labels.Client{Caller: stub{"new": 1}}.Import(context.Background(), labels.ImportInput{})
-	fmt.Println(missing != nil, unwrapped != nil, void != nil, relative != nil, foreign)
+	_, renamed := orders.Client{Caller: answer{"actor": "me"}}.GetOrder(context.Background(), orders.GetOrderInput{Id: "1"})
+	_, null := orders.Client{Caller: answer{"caller": nil}}.GetOrder(context.Background(), orders.GetOrderInput{Id: "1"})
+	_, list := orders.Client{Caller: answer{"ids": nil}}.Ids(context.Background(), orders.IdsInput{})
+	_, nested := petshop.Client{Caller: answer{"name": "Rex", "friends": []answer{{}}}}.GetPet(context.Background(), petshop.GetPetInput{Id: "1"})
+	fmt.Println(renamed != nil, null != nil, list != nil, nested != nil)
 }
 `)
-	put(t, app, "go.mod", regexp.MustCompile(`(?m)(santhosh-tekuri/jsonschema/v6 \S+)$`).ReplaceAllString(read(t, app, "go.mod"), "$1 // indirect"))
-	labels := must(NewDocument(&Metadata{Identity: Identity{"example.com/labels", "1.0.0"}, Schema: &Contract{Tools: []Tool{
-		{Name: "tag", Input: json.RawMessage(`{"type":"object"}`), Output: json.RawMessage(`{"type":"object","properties":{"label":{"$id":"label","type":"string"}},"required":["label"]}`)},
-		{Name: "import", Input: json.RawMessage(`{"type":"object"}`), Output: json.RawMessage(`{"type":"object","properties":{"label":{"$ref":"https://example.com/label.json"}},"required":["label"]}`)},
-	}}}))(t)
 	for range 2 {
-		generateShop(t, app, "shop", "", orders, Source{Alias: "labels", Server: labels})
+		generateShop(t, app, "shop", "", orders)
 	}
-	runs(t, app, orders, "true <nil> 1 paid <nil> [1] <nil> <nil>\nSign in first. true\nsync: input required: Connect your account. https://orders.example/connect true\ntrue true true true <nil>", "go", "run", "-mod=readonly", "./server", "call")
+	runs(t, app, orders, "true <nil> 1 paid <nil> [1] <nil> <nil>\nSign in first. true\nsync: input required: Connect your account. https://orders.example/connect true\ntrue true true true", "go", "run", "./server", "call")
 	server := Path{Dir: filepath.Join(app, "server")}
 	doc := must(ResolveDocument(t.Context(), Source{Server: server}, Options{}))(t)
 	if len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "sell" {
