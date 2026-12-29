@@ -308,7 +308,7 @@ func newValuesCommand(config *commandConfig, kind, sample string, set *cobra.Com
 				if err := manager.Call(cmd.Context(), ControlPlane(string(scope)), tool, input, &struct{}{}); err != nil {
 					return err
 				}
-				_, err := fmt.Fprintf(cmd.OutOrStdout(), "%s %s %s for %s in %s on %s. Deployments pick this up on their next deploy.\n",
+				_, err := fmt.Fprintf(cmd.OutOrStdout(), "%s %s %s for %s in %s on %s. Apps pick this up on their next deploy or the next time holon dev starts.\n",
 					verb, kind, variable, app, scope.label(), manager.baseURL)
 				return err
 			})
