@@ -712,7 +712,7 @@ func TestDevSavesCostLittle(t *testing.T) {
 func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 	for _, tc := range []struct {
 		name, serving, wantMount string
-		unready                  bool
+		unready, wantFail        bool
 		files                    map[string]string
 		between                  func(*reloadFixture)
 		reloads                  int
@@ -743,7 +743,7 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 		{name: "a reload that fails is not reported ready", between: func(f *reloadFixture) {
 			testfiles.Write(f.t, f.root, map[string]string{"alpha/tools.py": "second"})
 			f.reload = failInstall
-		}, reloads: 1},
+		}, reloads: 1, wantFail: true},
 		{name: "an app that no longer runs is started", between: func(f *reloadFixture) { f.running = map[string]sentSource{} }, reloads: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -776,7 +776,7 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 					t.Fatalf("session apps = %s, want %s", apps, want)
 				}
 				failed := strings.Contains(f.stderr.String(), "alpha: failed")
-				if failed == strings.Contains(f.stderr.String(), "alpha: ready") || failed == strings.Contains(f.stdout.String(), "\nReady\n") {
+				if failed != tc.wantFail || failed == strings.Contains(f.stderr.String(), "alpha: ready") || failed == strings.Contains(f.stdout.String(), "\nReady\n") {
 					t.Fatalf("stdout=%q stderr=%q", f.stdout.String(), f.stderr.String())
 				}
 			})

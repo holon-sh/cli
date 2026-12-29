@@ -825,12 +825,17 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	}
 	last := d.sent[app.Name]
 	next := heldSource{page: wantPage, mount: mount, files: appDigest, pageFiles: pageDigest, started: last.started, source: last.source}
-	if last.verify != nil && (last.files == next.files || last.started == fp) && !<-last.verify {
-		last, next.started = heldSource{}, ""
+	if last.verify != nil {
+		ok := (last.files == next.files || last.started == fp) && <-last.verify
+		last.verify = nil
+		if ok {
+			d.sent[app.Name] = last
+		} else {
+			last, next.started = heldSource{}, ""
+			delete(d.sent, app.Name)
+		}
 	}
-	last.verify = nil
 	if next == last {
-		d.sent[app.Name] = next
 		return false, nil
 	}
 	// Neither the app's contract nor its hook depends on what only the page is made from.

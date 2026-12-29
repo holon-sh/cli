@@ -127,7 +127,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 		if name, err := clientutil.ReadRegularFile(record, "", maxStateBytes); err == nil &&
 			manager.Call(ctx, protocol.DevHost, protocol.ToolRenewSession, protocol.SessionRequest{Session: string(name)}, &renewed) == nil {
 			session, stored = renewed, renewed
-			data, _ := clientutil.ReadRegularFile(record+sentSuffix, "", maxStateBytes)
+			data, _ := clientutil.ReadRegularFile(record+sentSuffix, "", maxHTTPBody)
 			var state sessionState
 			if json.Unmarshal(data, &state) == nil && state.Session == session.UID {
 				saved = state.Sent
