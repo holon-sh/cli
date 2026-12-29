@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/url"
@@ -1022,10 +1023,10 @@ func TestDevPreflight(t *testing.T) {
 	root, notADir := t.TempDir(), filepath.Join(t.TempDir(), "not-a-dir")
 	ok(t, os.WriteFile(notADir, nil, 0o600))
 	testfiles.Write(t, root, map[string]string{
-		"server.js": "export const mcp = 1", ".dockerignore": "hooks/bad.sh\nhooks/POST-DEPLOY.PY\n",
+		"server.js": "export const mcp = 1", ".dockerignore": "hooks/bad.sh\nhooks/POST-DEPLOY.PY\nrealdir/skip\n",
 		"scripts/bad.sh": "#!/bin/sh\n", "hooks/post-deploy.py": "def run() -> None:\n    pass\n",
 		"frontend/.git/HEAD": "ref: refs/heads/main\n", "frontend/package.json": `{"private":true,"scripts":{"start":"node index.js"}}`,
-		"config.json": `{"private":true,"main":"index.js"}`, "asset.bin": "secret", "realdir/x": "ok",
+		"config.json": `{"private":true,"main":"index.js"}`, "asset.bin": "secret", "realdir/x": "ok", "realdir/skip": "no",
 	})
 	ok(t, os.Link(filepath.Join(root, "scripts/bad.sh"), filepath.Join(root, "hooks/bad.sh")))
 	if err := os.Link(filepath.Join(root, "hooks/post-deploy.py"), filepath.Join(root, "hooks/POST-DEPLOY.PY")); err != nil && !errors.Is(err, os.ErrExist) {
@@ -1060,6 +1061,19 @@ func TestDevPreflight(t *testing.T) {
 	}
 	if data := string(must(fs.ReadFile(fsys, chain))(t)); !strings.Contains(data, `"main"`) {
 		t.Fatalf("deep symlink chain read = %q", data)
+	}
+	for _, tc := range []struct{ dir, want string }{{"hooks", "post-deploy.py"}, {dirChain, "x"}} {
+		dir := must(fsys.Open(tc.dir))(t).(fs.ReadDirFile)
+		if entries := must(dir.ReadDir(1))(t); len(entries) != 1 || entries[0].Name() != tc.want {
+			t.Fatalf("Open(%s).ReadDir(1) = %v, want [%s]", tc.dir, entries, tc.want)
+		}
+		if entries, err := dir.ReadDir(1); len(entries) != 0 || !errors.Is(err, io.EOF) {
+			t.Fatalf("Open(%s).ReadDir(1) at EOF = %v, %v, want io.EOF", tc.dir, entries, err)
+		}
+		if entries := must(dir.ReadDir(-1))(t); len(entries) != 0 {
+			t.Fatalf("Open(%s).ReadDir(-1) at EOF = %v, want empty", tc.dir, entries)
+		}
+		ok(t, dir.Close())
 	}
 	if os.Geteuid() != 0 {
 		asset := filepath.Join(root, "asset.bin")
