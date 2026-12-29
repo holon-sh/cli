@@ -135,23 +135,43 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := manager.connect(ctx); err != nil {
+	if err := manager.connect(ctx, protocol.DevHost); err != nil {
 		return nil, err
 	}
 	return manager, nil
 }
 
-func (m *Client) connect(ctx context.Context) error {
+func (m *Client) connect(ctx context.Context, host protocol.Host) error {
 	if _, err := fmt.Fprintf(m.output, "Running against %s\n", m.baseURL); err != nil {
 		return err
 	}
-	var err error
-	if m.info, err = m.fetchInfo(ctx); err != nil {
+	var info protocol.Info
+	for {
+		err := m.sendJSON(ctx, host, protocol.APIPathInfo, "", nil, &info)
+		if err == nil {
+			break
+		}
+		failure, ok := errors.AsType[*httpError](err)
+		if ok && host != protocol.BaseHost {
+			host = protocol.BaseHost
+			continue
+		}
+		if ok && failure.MovedTo != "" {
+			return fmt.Errorf("this installation moved to %s; run holon login %s", failure.MovedTo, failure.MovedTo)
+		}
 		return err
 	}
-	if m.machine != nil && m.assertion == nil && m.info.OAuth == nil {
+	if err := validateInfo(info); err != nil {
+		return err
+	}
+	expectedAdmin, _ := protocol.HostOrigin(m.baseURL, protocol.AdminHost, "")
+	if info.Installation.Origin != m.baseURL || info.Installation.Validate() != nil || info.OAuth != nil && info.OAuth.AdminAudience != expectedAdmin {
+		return errMalformedResponse
+	}
+	if m.machine != nil && m.assertion == nil && info.OAuth == nil {
 		return errors.New("service-account authentication requires an identity-enabled installation")
 	}
+	m.info = info
 	return nil
 }
 
@@ -662,10 +682,14 @@ func (config ClientConfig) AppToken(ctx context.Context, resource string) (strin
 	if err != nil {
 		return "", err
 	}
-	if _, _, ours := protocol.ParseHost(manager.baseURL, endpoint.Host); !ours || endpoint.Scheme != "https" {
+	host, _, ours := protocol.ParseHost(manager.baseURL, endpoint.Host)
+	if !ours || endpoint.Scheme != "https" {
 		return "", nil
 	}
-	if err := manager.connect(ctx); err != nil {
+	if host == protocol.SessionHost {
+		host = protocol.BaseHost
+	}
+	if err := manager.connect(ctx, host); err != nil {
 		return "", err
 	}
 	return manager.bearerToken(ctx, resource)
@@ -680,7 +704,9 @@ func (config ClientConfig) AppContracts(manifestFile string) (typegen.AppContrac
 		once.Do(func() {
 			cfg := config
 			cfg.file, cfg.noManifest = manifestFile, manifestFile == ""
-			manager, initErr = NewClient(ctx, cfg)
+			if manager, initErr = newLocalAuthManager(cfg); initErr == nil {
+				initErr = manager.connect(ctx, protocol.AdminHost)
+			}
 		})
 		if initErr != nil {
 			return nil, fmt.Errorf("%w; make %s a path app in holon.yaml, name its source with -s, or give it a published version or url in server.json", initErr, app)
@@ -930,24 +956,6 @@ func responseError(data []byte, token string, status int) (string, string) {
 		message = ""
 	}
 	return value.Error.Code, message
-}
-
-func (m *Client) fetchInfo(ctx context.Context) (protocol.Info, error) {
-	var info protocol.Info
-	if err := m.sendJSON(ctx, protocol.BaseHost, protocol.APIPathInfo, "", nil, &info); err != nil {
-		if failure, ok := errors.AsType[*httpError](err); ok && failure.MovedTo != "" {
-			return protocol.Info{}, fmt.Errorf("this installation moved to %s; run holon login %s", failure.MovedTo, failure.MovedTo)
-		}
-		return protocol.Info{}, err
-	}
-	if err := validateInfo(info); err != nil {
-		return protocol.Info{}, err
-	}
-	expectedAdmin, _ := protocol.HostOrigin(m.baseURL, protocol.AdminHost, "")
-	if info.Installation.Origin != m.baseURL || info.Installation.Validate() != nil || info.OAuth != nil && info.OAuth.AdminAudience != expectedAdmin {
-		return protocol.Info{}, errMalformedResponse
-	}
-	return info, nil
 }
 
 func validateInfo(info protocol.Info) error {

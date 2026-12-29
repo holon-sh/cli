@@ -43,8 +43,8 @@ func TestLogin(t *testing.T) {
 				var down atomic.Bool
 				rotates, validUntil := 0, map[string]time.Time{}
 				if tc.bearer == "" {
-					h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
-						writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: "https://" + r.Host, UID: "test-installation"}})
+					h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
+						writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}})
 					})
 				} else {
 					h.onAuth = func(r *http.Request) {
@@ -161,7 +161,7 @@ func TestMachineCredentials(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				mux := http.NewServeMux()
 				mux.HandleFunc(protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
-					assertOrigin(t, r, testHost)
+					assertOrigin(t, r, "dev."+testHost)
 					writeJSON(w, protocol.Info{
 						Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}, Version: "test",
 						OAuth: &protocol.OAuthInfo{Issuer: "https://identity.example/realm", AdminAudience: adminAudience(testOrigin), CLIClientID: "human-cli"},
@@ -205,7 +205,7 @@ func TestMachineCredentials(t *testing.T) {
 			if r.URL.Path != protocol.APIPathInfo {
 				t.Errorf("unexpected request %s on anonymous installation", r.URL.Path)
 			}
-			writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: "https://" + r.Host, UID: "test-installation"}})
+			writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}})
 		}))
 		if err := executeCommand(t.Context(), []string{"config", "delete", "chat", "REGION", "--env", "prod"}, nil, nil, config); err == nil {
 			t.Fatal("machine authentication succeeded on anonymous installation")
@@ -222,19 +222,21 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 	session, _ := protocol.SessionAudience("https://project.example", protocol.ModeDevelopment, "s1")
 	const saved, none = `{"origin":"https://saved.example"}`, "none"
 	for _, tc := range []struct {
-		host, resource, saved, info, moved string
-		files                              map[string]string
-		args                               []string
-		env                                map[string]string
+		host, resource, contract, saved, info, moved string
+		files                                        map[string]string
+		args                                         []string
+		env                                          map[string]string
 	}{
-		{args: configDelete, host: "saved.example", info: `{"installation":{"origin":"https://other.example","uid":"installation"},"oauth":null}`},
+		{args: configDelete, host: "dev.saved.example", info: `{"installation":{"origin":"https://other.example","uid":"installation"},"oauth":null}`},
 		{args: configDelete, host: "saved.example", moved: "https://moved.example/"},
-		{files: project, args: configDelete, host: "project.example"},
-		{files: project, args: []string{"deploy", "--file", "other.yaml"}, host: "other.example"},
-		{files: project, args: configDelete, env: map[string]string{"HOLON_ORIGIN": "https://env.example/"}, host: "env.example"},
-		{files: project, args: append(configDelete, "--origin", "flag.example"), env: map[string]string{"HOLON_ORIGIN": "env.example"}, host: "flag.example"},
+		{files: project, args: configDelete, host: "dev.project.example"},
+		{files: project, args: []string{"deploy", "--file", "other.yaml"}, host: "dev.other.example"},
+		{files: project, args: configDelete, env: map[string]string{"HOLON_ORIGIN": "https://env.example/"}, host: "dev.env.example"},
+		{files: project, args: append(configDelete, "--origin", "flag.example"), env: map[string]string{"HOLON_ORIGIN": "env.example"}, host: "dev.flag.example"},
 		{files: project, resource: session + "/mcp", host: "project.example"},
-		{files: project, args: configDelete, env: map[string]string{"ACTIONS_ID_TOKEN_REQUEST_URL": "https://github.example/token?v=1"}, host: "project.example"},
+		{files: project, resource: "https://dev.project.example/mcp", host: "dev.project.example"},
+		{contract: "alpha", host: "admin.saved.example"},
+		{files: project, args: configDelete, env: map[string]string{"ACTIONS_ID_TOKEN_REQUEST_URL": "https://github.example/token?v=1"}, host: "dev.project.example"},
 		{files: project, args: configDelete, env: map[string]string{"HOLON_CLIENT_ID": "ci", "HOLON_CLIENT_SECRET": "ci-secret"}},
 		{files: project, args: configDelete, env: map[string]string{"HOLON_ID_TOKEN": "e30.e30.c2ln"}},
 		{args: configDelete, env: map[string]string{"HOLON_CLIENT_ID": "ci-deployer"}},
@@ -279,7 +281,11 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 						case tc.info != "":
 							_, _ = io.WriteString(rec, tc.info)
 						case tc.moved != "":
-							http.Redirect(rec, r, tc.moved, http.StatusPermanentRedirect)
+							if strings.HasPrefix(r.URL.Host, "dev.") {
+								http.NotFound(rec, r)
+							} else {
+								http.Redirect(rec, r, tc.moved, http.StatusPermanentRedirect)
+							}
 						default:
 							return nil, errors.New("unreachable")
 						}
@@ -291,9 +297,14 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 					testfiles.Write(t, config.Auth.ConfigDir, map[string]string{"config.json": selection})
 				}
 				var err error
-				if tc.resource != "" {
+				switch {
+				case tc.resource != "":
 					_, err = config.Auth.AppToken(t.Context(), tc.resource)
-				} else {
+				case tc.contract != "":
+					lookup, closeClient := config.Auth.AppContracts("")
+					defer closeClient()
+					_, err = lookup(t.Context(), tc.contract)
+				default:
 					err = executeCommand(t.Context(), tc.args, nil, nil, config)
 				}
 				if contacted != tc.host || err == nil || tc.moved != "" && !strings.Contains(err.Error(), strings.TrimSuffix(tc.moved, "/")) {
