@@ -341,6 +341,8 @@ func TestUpdateConflicts(t *testing.T) {
 	}
 	const running, succeeded, failed = "Running", protocol.PhaseSucceeded, protocol.PhaseFailed
 	var unread protocol.SessionResponse
+	replaced := session("3", running, "v1", "v1", "v1")
+	replaced.UID = "new"
 	for _, tc := range []struct {
 		name          string
 		status        int
@@ -350,7 +352,7 @@ func TestUpdateConflicts(t *testing.T) {
 		{"another app changes", 409, session("2", running, "v1", "v1", "v2"), session("3", succeeded, "v1", "v1", "v2"), "<nil>", "13"},
 		{"the app changes", 409, session("2", running, "v2", "v1", "v1"), session("3", "", "v2", "v1", "v1"), "another deploy changed hosted while", "1"},
 		{"the update goes live", 409, session("2", running, "v3", "v1", "v1"), session("3", succeeded, "v3", "v1", "v1"), "<nil>", "1"},
-		{"the session is replaced", 409, session("2", running, "v1", "v1", "v1"), protocol.SessionResponse{UID: "new"}, "execution identity changed", "1"},
+		{"the session is replaced", 409, session("2", running, "v1", "v1", "v1"), replaced, "execution identity changed", "1"},
 		{"the lifecycle failed", 409, session("2", failed, "v1", "v1", "v1"), unread, "Conflict", "1"},
 		{"nothing changed", 409, session("1", "", "v1", "v1", "v1"), unread, "Conflict", "1"},
 		{"a required app changes too, 409", 409, session("2", succeeded, "v3", "v2", "v1"), unread, "another deploy changed hosted, worker while", "1"},
@@ -369,7 +371,12 @@ func TestUpdateConflicts(t *testing.T) {
 					writeJSON(w, production)
 				}, protocol.ToolGetSession)
 				h.control.on(func(w http.ResponseWriter, r *http.Request) {
-					if writes += toolArgs(r)["expectedRevision"].(string); writes == "1" {
+					var input protocol.UpdateSessionRequest
+					ok(t, json.NewDecoder(r.Body).Decode(&input))
+					if want := []protocol.App{app("hosted", "v3", "worker")}; !reflect.DeepEqual(input.Desired.Apps, want) {
+						t.Errorf("update sent %+v, want %+v", input.Desired.Apps, want)
+					}
+					if writes += input.ExpectedRevision; writes == "1" {
 						production = tc.during
 						w.WriteHeader(tc.status)
 						return

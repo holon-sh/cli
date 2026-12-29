@@ -589,7 +589,7 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 			return protocol.SessionResponse{}, err
 		}
 		answer, readErr := manager.awaitSession(ctx, name, "")
-		for readErr == nil && conflict && lifecyclePending(answer.SessionResponse) && !lifecycleFailed(answer.SessionResponse) {
+		for readErr == nil && conflict && cmp.Or(current.UID, answer.UID) == answer.UID && lifecyclePending(answer.SessionResponse) && !lifecycleFailed(answer.SessionResponse) {
 			answer, readErr = manager.awaitSession(ctx, name, answer.Revision)
 		}
 		if readErr != nil {
