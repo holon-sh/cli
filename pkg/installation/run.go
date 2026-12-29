@@ -616,15 +616,15 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		for readErr == nil && conflict && cmp.Or(current.UID, answer.UID) == answer.UID && lifecyclePending(answer.SessionResponse) && !lifecycleFailed(answer.SessionResponse) {
 			answer, readErr = manager.awaitSession(ctx, name, answer.Revision)
 		}
-		if ctx.Err() != nil {
+		if ctx.Err() != nil && unknown {
 			probe, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
 			latest, err := manager.Session(probe, name)
 			if err != nil && HTTPStatus(err) != http.StatusNotFound {
 				return latest, interruptedError("update outcome is unknown; check the installation before retrying")
 			}
-			// An unchanged revision is not a commit, even if its apps are the desired ones.
-			if latest.Revision == current.Revision || !live(latest) {
+			// Another session or an unchanged revision is not a commit, even if its apps are the desired ones.
+			if cmp.Or(current.UID, latest.UID) != latest.UID || latest.Revision == current.Revision || !live(latest) {
 				return latest, ctx.Err()
 			}
 			return latest, nil

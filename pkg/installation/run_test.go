@@ -369,17 +369,25 @@ func TestUpdateConflicts(t *testing.T) {
 		{"the session is replaced", 409, session("2", running, "v1", "v1", "v1"), replaced, "execution identity changed", "1"},
 		{"another deploy fails and rolls back to the update", 409, session("2", failed, "v3", "v1", "v1"), unread, "Conflict", "1"},
 		{"nothing changed", 409, session("1", "", "v1", "v1", "v1"), unread, "Conflict", "1"},
+		{"the wait is canceled", 409, session("2", running, "v3", "v1", "v1"), unread, "context canceled", "1"},
 		{"a required app changes too, rejected", 412, session("2", succeeded, "v3", "v2", "v1"), unread, "another deploy changed hosted, worker while", "1"},
 		{"a required app changes too, lost response", 503, session("2", succeeded, "v3", "v2", "v1"), unread, "<nil>", "1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
 				var writes string
 				production := session("1", "", "v1", "v1", "v1")
 				h := newRunHarness(t)
 				h.control.on(func(w http.ResponseWriter, r *http.Request) {
 					if toolArgs(r)["revision"] != nil {
-						production = tc.after
+						if tc.after.UID == "" {
+							cancel()
+							<-r.Context().Done()
+						} else {
+							production = tc.after
+						}
 					}
 					writeJSON(w, production)
 				}, protocol.ToolGetSession)
@@ -397,7 +405,7 @@ func TestUpdateConflicts(t *testing.T) {
 					w.WriteHeader(tc.status)
 				}, protocol.ToolUpdateSession)
 				h.start(t)
-				err := executeCommand(t.Context(), strings.Fields("access set hosted oauth v3 --env prod"), nil, nil, h.run)
+				err := executeCommand(ctx, strings.Fields("access set hosted oauth v3 --env prod"), nil, nil, h.run)
 				if !strings.Contains(fmt.Sprint(err), tc.want) || writes != tc.writes {
 					t.Fatalf("err = %v, writes = %s, want %s and %s", err, writes, tc.want, tc.writes)
 				}
@@ -418,7 +426,8 @@ func TestDeployCancellationReporting(t *testing.T) {
 	const v1, v2 = "https://example.com/v1", "https://example.com/v2"
 	const rolling, canceled, idle = "deployment was submitted and continues rolling out", "context canceled", ansi.ProgramStateIdle
 	old, updated := session("1", v1, ""), session("2", v2, "Provisioning")
-	hookFailed, ready, unchanged := updated, updated, session("1", v2, "")
+	hookFailed, ready, unchanged, replaced := updated, updated, session("1", v2, ""), updated
+	replaced.UID = "new"
 	hookFailed.Operation = &protocol.LifecycleOperation{ID: "deploy"}
 	hookFailed.Lifecycle = &protocol.LifecycleStatus{ID: "deploy", Phase: protocol.PhaseFailed}
 	ready.Conditions = []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}}
@@ -440,6 +449,7 @@ func TestDeployCancellationReporting(t *testing.T) {
 		{"not committed", true, old, session("2", v1, ""), 0, canceled, "Canceled", idle},
 		{"unchanged redeploy", true, unchanged, unchanged, 0, canceled, "Canceled", idle},
 		{"first deploy not committed", true, none, none, 404, canceled, "Canceled", idle},
+		{"replaced session", true, old, replaced, 0, canceled, "Canceled", idle},
 		{"unknown", true, old, none, 503, "update outcome is unknown; check the installation before retrying", "", idle},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
