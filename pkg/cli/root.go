@@ -342,10 +342,18 @@ func checkTools(cmd *cobra.Command, c typegen.Consumer) error {
 
 type appResolver func(manifestFile string) (typegen.AppContract, func())
 
-func (resolveApp appResolver) workspace(dir string) (map[string]typegen.Path, typegen.AppContract, func()) {
-	project := EnclosingProject(dir)
-	installed, done := resolveApp(project.File)
-	return project.siblings, installed, done
+func (resolveApp appResolver) workspace(selected string) typegen.Workspace {
+	return func(dir string) (map[string]typegen.Path, typegen.AppContract, func()) {
+		var project EnclosingWorkspace
+		if real, err := clientDir(dir); err == nil && selected != "" {
+			project = workspaceAt(selected, filepath.Dir(selected), real)
+		}
+		if project.App == "" {
+			project = EnclosingProject(dir)
+		}
+		installed, done := resolveApp(cmp.Or(project.File, selected))
+		return project.siblings, installed, done
+	}
 }
 
 func generateClients(cmd *cobra.Command, manifestFile string, servers []string, requireRuntime, keepManaged bool, resolveApp appResolver, progress io.Writer) ([]typegen.Consumer, error) {
@@ -359,7 +367,7 @@ func generateClients(cmd *cobra.Command, manifestFile string, servers []string, 
 		// Only -s says which servers this app calls, so without it the app's clients stay as they are.
 		return len(c.Sources) == 0 && c.Server.Dir == "" && !typegen.IsFile(filepath.Join(c.Dir, "server.json")) || keepManaged && typegen.Managed(c)
 	})
-	return consumers, typegen.Generate(cmd.Context(), declared, typegen.Options{Stdout: progress, Stderr: cmd.ErrOrStderr(), AppContract: appContract, Workspace: resolveApp.workspace})
+	return consumers, typegen.Generate(cmd.Context(), declared, typegen.Options{Stdout: progress, Stderr: cmd.ErrOrStderr(), AppContract: appContract, Workspace: resolveApp.workspace(project)})
 }
 
 func newCheck(short, long, example string, requireRuntime bool, resolveApp appResolver, checks ...func(*cobra.Command, typegen.Consumer) error) *cobra.Command {
@@ -418,7 +426,7 @@ func newTypes(resolveApp appResolver) *cobra.Command {
 					return errors.New("--contract takes one SERVER and nothing else")
 				}
 				source, err := typegen.ParseSource(contract)
-				options, toImage := typegen.Options{Stderr: cmd.ErrOrStderr(), Workspace: resolveApp.workspace}, cmd.Flags().Changed("image")
+				options, toImage := typegen.Options{Stderr: cmd.ErrOrStderr(), Workspace: resolveApp.workspace("")}, cmd.Flags().Changed("image")
 				if err == nil && toImage {
 					var published *mcpregistry.Descriptor
 					if published, err = typegen.Descriptor("."); published != nil {

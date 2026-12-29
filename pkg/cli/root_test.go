@@ -236,6 +236,7 @@ func TestGoAppsInAFreshClone(t *testing.T) {
 		"shop/.gitignore":        "*.gen.go\n",
 		"solo/holon.yaml":        "apps:\n- {name: solo, path: .}\n",
 		"caller/holon.yaml":      "apps:\n- {name: caller, path: .}\n- {name: stock, path: wrong}\n",
+		"caller/staging.yaml":    "apps:\n- {name: caller, path: .}\n- {name: solo, path: ../solo}\n",
 		"caller/wrong/server.go": "package main\n\nfunc main() {}\n", "caller/caller.go": "package caller\n",
 	}
 	goMod := strings.Replace(testfiles.Read(t, "../..", "go.mod"), "modelcontextprotocol/go-sdk v1.9.1\n", "modelcontextprotocol/go-sdk v1.9.1 // indirect\n", 1)
@@ -246,7 +247,7 @@ func TestGoAppsInAFreshClone(t *testing.T) {
 	for _, app := range []struct{ dir, name, imports, requires string }{
 		{"loop/a", "a", "example.com/loop/holon/b", `"b":{}`}, {"loop/b", "b", "example.com/loop/holon/a", `"a":{}`},
 		{"shop", "orders", "example.com/shop/holon/stock", `"stock":{}`}, {"shop/stock", "stock", "example.com/shop/holon/depot", `"depot":{}`}, {"shop/depot", "depot", "os", ""},
-		{"solo", "solo", "example.com/solo/holon/stock", `"stock":{}`}, {"solo/installed/stock", "stock", "os", ""},
+		{"solo", "solo", "example.com/solo/holon/stock", `"stock":{}`}, {"solo/unlisted", "unlisted", "example.com/solo/holon/stock", `"stock":{}`}, {"solo/installed", "stock", "os", ""},
 	} {
 		files[app.dir+"/server.json"] = descriptor(app.name, `"requires":{`+app.requires+`}`)
 		files[app.dir+"/server.go"] = strings.NewReplacer("NAME", app.name, "IMPORT", app.imports).Replace(`package main
@@ -268,17 +269,24 @@ func main() { log.Fatal(app.Serve(context.Background())) }
 		}
 	}
 	t.Chdir(root)
-	installation := func(manifestFile string) (typegen.AppContract, func()) {
-		return func(ctx context.Context, app string) (*typegen.Document, error) {
-			return typegen.ResolveDocument(ctx, typegen.Source{Server: typegen.Path{Dir: filepath.Join(filepath.Dir(manifestFile), "installed", app)}}, typegen.Options{})
-		}, func() {}
-	}
-	for _, args := range [][]string{{"--contract", "solo/server.go"}, {"--contract", "alias=solo"}, {"-s", "solo", "caller"}} {
-		command := NewCommand("test", nil, installation)
-		command.SetArgs(append([]string{"types", "generate"}, args...))
+	for _, tc := range []struct{ args, installation string }{
+		{"generate --contract solo/server.go", "solo/holon.yaml"},
+		{"generate --contract alias=solo", "solo/holon.yaml"},
+		{"generate -s solo caller", "solo/holon.yaml"},
+		{"generate -s solo/unlisted caller", "caller/holon.yaml"},
+		{"check -s solo -f caller/staging.yaml", "caller/staging.yaml"},
+	} {
+		var used string
+		command := NewCommand("test", nil, func(manifestFile string) (typegen.AppContract, func()) {
+			return func(ctx context.Context, _ string) (*typegen.Document, error) {
+				used = manifestFile
+				return typegen.ResolveDocument(ctx, typegen.Source{Server: typegen.Path{Dir: filepath.Join(root, "solo/installed")}}, typegen.Options{})
+			}, func() {}
+		})
+		command.SetArgs(append([]string{"types"}, strings.Fields(tc.args)...))
 		command.SetOut(io.Discard)
-		if err := command.ExecuteContext(t.Context()); err != nil {
-			t.Errorf("%v with an app on the installation of solo = %v", args, err)
+		if err := command.ExecuteContext(t.Context()); err != nil || used != filepath.Join(root, tc.installation) {
+			t.Errorf("%s used the installation of %q, %v; want %s", tc.args, used, err, tc.installation)
 		}
 	}
 	runFails(t, "dependency cycle", "types", "generate", "--contract", "loop/a")
