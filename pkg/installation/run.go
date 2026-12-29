@@ -589,21 +589,17 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		for readErr == nil && conflict && cmp.Or(current.UID, answer.UID) == answer.UID && lifecyclePending(answer.SessionResponse) && !lifecycleFailed(answer.SessionResponse) {
 			answer, readErr = manager.awaitSession(ctx, name, answer.Revision)
 		}
-		if readErr != nil {
-			return protocol.SessionResponse{}, errors.Join(err, readErr)
-		}
 		latest := answer.SessionResponse
-		if current.UID != "" && latest.UID != current.UID {
-			return protocol.SessionResponse{}, errors.New("execution identity changed")
-		}
-		// The apps of a failed lifecycle are those it rolled back to, not proof that this update is live.
-		if conflict && (lifecycleFailed(latest) || latest.Revision == current.Revision) {
-			return protocol.SessionResponse{}, err
-		}
 		live := len(protocol.ChangedApps(scopedApps(named, latest.Apps), desired.Apps)) == 0
 		concurrent := protocol.ChangedApps(scopedApps(used, baseline.Apps), scopedApps(used, latest.Apps))
 		requiredChanged := slices.ContainsFunc(concurrent, func(app string) bool { return !slices.Contains(named, app) })
 		switch {
+		case readErr != nil:
+			return protocol.SessionResponse{}, errors.Join(err, readErr)
+		case current.UID != "" && latest.UID != current.UID:
+			return protocol.SessionResponse{}, errors.New("execution identity changed")
+		case conflict && (lifecycleFailed(latest) || latest.Revision == current.Revision):
+			return protocol.SessionResponse{}, err
 		case live && (unknown || !requiredChanged):
 			return retryOperation(ctx, manager, latest)
 		case unknown:

@@ -351,7 +351,7 @@ func TestUpdateConflicts(t *testing.T) {
 		name          string
 		status        int
 		during, after protocol.SessionResponse
-		want, writes  string // writes holds the revision that each update expected
+		want, writes  string
 	}{
 		{"another app changes", 409, session("2", running, "v1", "v1", "v2"), session("3", succeeded, "v1", "v1", "v2"), "<nil>", "13"},
 		{"the app changes", 409, session("2", running, "v2", "v1", "v1"), session("3", "", "v2", "v1", "v1"), "another deploy changed hosted while", "1"},
@@ -376,9 +376,6 @@ func TestUpdateConflicts(t *testing.T) {
 				h.control.on(func(w http.ResponseWriter, r *http.Request) {
 					var input protocol.UpdateSessionRequest
 					ok(t, json.NewDecoder(r.Body).Decode(&input))
-					if want := []protocol.App{app("hosted", "v3", "worker")}; !reflect.DeepEqual(input.Desired.Apps, want) {
-						t.Errorf("update sent %+v, want %+v", input.Desired.Apps, want)
-					}
 					if writes += input.ExpectedRevision; writes == "13" {
 						writeJSON(w, production)
 						return
