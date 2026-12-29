@@ -146,8 +146,8 @@ func productionHint(app string, used map[string]json.RawMessage, localProduction
 		return ""
 	}
 	slices.Sort(deps)
-	return fmt.Sprintf("\nhint: %s used production's contract for %s, not local source; deploy them together by passing %s to holon deploy",
-		app, strings.Join(deps, ", "), strings.Join(append(deps, app), " "))
+	return fmt.Sprintf("\nhint: %s used production's contract for %s, not the local definition; add %s to your holon deploy command to deploy them together",
+		app, strings.Join(deps, ", "), strings.Join(deps, " "))
 }
 
 func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, docs map[string]*typegen.Document, localProduction []string, mu *sync.Mutex) error {
