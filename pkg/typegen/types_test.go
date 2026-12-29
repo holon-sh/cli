@@ -559,17 +559,19 @@ const { app, view } = await connect();
 if (!view) console.log((await (await app.export_orders.start({ store: "sf" })).result()).url);
 `)
 	accepts(t, app)
-	output := rejectsEachLine(t, app, "wrong.ts", "import { apps } from \"#holon-sh\";\n",
+	output := rejectsEachLine(t, app, "wrong.ts", "import { apps } from \"#holon-sh\";\nimport { connect } from \"#holon-ui\";\n",
 		`apps.reports.export_orders.start({ shop: "sf" });`,
 		`apps.reports.pack.watch({ id: "1" });`, `apps.reports.export_orders.watch({ store: "sf" });`,
 		`(await apps.reports.export_orders.task("1").status()).value.url;`, `(await (await apps.reports.export_orders.start({ store: "sf" })).result()).total;`,
 		`apps.reports.orders.now({ store: "sf" });`, `apps.reports.order_placed.subscribe({ store: "sf" }, {});`,
 		`apps.shop.export_orders.start({ store: "sf" });`,
 		`apps.reports.export_order({ store: "sf" });`, `apps.shop.export_order;`,
+		`(await connect()).app.export_order;`,
 	)
 	says(t, output,
 		`Property 'export_order' does not exist on type 'AppClient<"reports">'. Did you mean 'export_orders'?`,
 		`Property 'export_order' does not exist on type 'OwnApp<"shop">'. Did you mean 'export_orders'?`,
+		`Property 'export_order' does not exist on type 'AppClient<Contract<"shop">> | HostClient<Contract<"shop">>'.`,
 	)
 }
 

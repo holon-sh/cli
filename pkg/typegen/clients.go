@@ -461,6 +461,7 @@ export type Contracts = {
 // The compiler prints these names in its errors, and would otherwise print the whole contract.
 type AppClient<A extends keyof Contracts> = Client<Contracts[A]>;
 {{if not .Page}}type OwnApp<A extends keyof Contracts> = Own<Contracts[A]>;
+{{else if .Own}}type Contract<A extends keyof Contracts> = { [K in keyof Contracts[A]]: Contracts[A][K] };
 {{end}}export type Apps = {
 {{range .Apps}}  readonly {{literal .Alias}}: {{if .Prepared}}OwnApp{{else}}AppClient{{end}}<{{literal .Alias}}>;
 {{end}}};
@@ -470,7 +471,7 @@ export type InputTypes = { {{range .Apps}}{{literal .Alias}}: {{.Type "tools" "I
 export type OutputTypes = { {{range .Apps}}{{literal .Alias}}: {{.Type "tools" "OutputTypes"}}; {{end}}};
 export type Resources = { [A in keyof Contracts]: Contracts[A]["resources"] };
 {{if not .Page}}export declare const apps: HolonApps<Apps>;
-{{else if .Own}}export declare const connect: Connect<Contracts[{{literal .Own}}]>;
+{{else if .Own}}export declare const connect: Connect<Contract<{{literal .Own}}>>;
 {{end}}export declare function createApps<K extends {{if or .Page (not .Own)}}keyof Apps{{else}}Exclude<keyof Apps, {{literal .Own}}>{{end}}>(bindings: { [A in K]: EndpointBinding }): Pick<Apps, K>;
 `, encoded)
 )
