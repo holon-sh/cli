@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -905,17 +904,23 @@ def inspect() -> Outputs.get:
 
 func TestOnlyHolonDevManagesClients(t *testing.T) {
 	app := Consumer{Dir: t.TempDir()}
-	release, err := acquireLocks([]Consumer{app}, ".lock") // as Generate does
-	ok(t, err)
-	if Managed(app) {
-		t.Error("an app is managed while its clients are generated")
-	}
-	release()
-	release, err = AcquireLocks([]Consumer{app})
-	ok(t, err)
-	defer release()
-	if !Managed(app) {
-		t.Error("an app is not managed while holon dev holds its locks")
+	for _, tc := range []struct {
+		acquire func() (func(), error)
+		managed bool
+		want    string
+	}{
+		{func() (func(), error) { return acquireLocks([]Consumer{app}, ".lock") }, false, "another holon command"},
+		{func() (func(), error) { return AcquireLocks([]Consumer{app}) }, true, "holon dev"},
+	} {
+		release, err := tc.acquire()
+		ok(t, err)
+		if Managed(app) != tc.managed {
+			t.Errorf("Managed = %v, want %v", !tc.managed, tc.managed)
+		}
+		if err := Generate(t.Context(), []Consumer{app}, Options{}); err == nil || strings.Contains(err.Error(), "holon dev") != tc.managed || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("Generate under lock = %v, want %q (dev=%v)", err, tc.want, tc.managed)
+		}
+		release()
 	}
 }
 
@@ -954,55 +959,49 @@ func TestGenerateGoesOnPastAFailedApp(t *testing.T) {
 
 func TestTransitiveGoClients(t *testing.T) {
 	t.Parallel()
-	orders := ordersServer(t)
-	desc := func(name, req string) string {
-		return `{"name":"example.com/` + name + `","version":"1.0.0","description":"` + name + `","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{` + req + `}}}}}`
+	desc := func(name, requires string) string {
+		return `{"name":"example.com/` + name + `","version":"1.0.0","description":"App","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{` + requires + `}}}}}`
 	}
-	goServer := func(name, req, dep, fn, call string) string {
+	serves := func(name, requires, uses string) string {
 		dir := goApp(t, "example.com/"+name)
-		put(t, dir, "server.json", desc(name, req))
-		src := "package main\nfunc main() {}\n"
-		if dep != "" {
-			src = `package main
-import ("context"; "log"; holon "github.com/holon-sh/sdk-go"; "example.com/` + name + `/holon/` + dep + `")
-type query struct { ID string ` + "`json:\"id\"`" + ` }
-var app = holon.NewApp(holon.AppConfig{Name: "example.com/` + name + `", Version: "1.0.0", Description: "` + name + `"})
-var _ = app.Fn.Read("` + fn + `", "` + fn + `.", func(ctx context.Context, in query) (string, error) { ` + call + ` })
+		put(t, dir, "server.json", desc(name, requires))
+		put(t, dir, "server.go", `package main
+import ("context"; "log"; holon "github.com/holon-sh/sdk-go"; _ "example.com/`+name+`/holon/`+uses+`")
+var app = holon.NewApp(holon.AppConfig{Name: "example.com/`+name+`", Version: "1.0.0", Description: "App"})
+var _ = app.Fn.Read("`+name+`_status", "Status.", func(context.Context, struct{}) (string, error) { return "", nil })
 func main() { log.Fatal(app.Serve(context.Background())) }
-`
-		}
-		put(t, dir, "server.go", src)
+`)
 		return dir
 	}
-
-	leaf := goServer("leaf", `"orders":{"url":"`+orders+`"}`, "orders", "fetch", `c, err := orders.Connect(ctx); if err != nil { return "", err }; got, err := c.GetOrder(ctx, orders.GetOrderInput{Id: in.ID}); return got.Caller, err`)
-	middle := goServer("middle", `"leaf":{}`, "leaf", "summarize", `c, err := leaf.Connect(ctx); if err != nil { return "", err }; return c.Fetch(ctx, leaf.FetchInput{Id: in.ID})`)
-
-	opts := Options{SiblingPaths: func(string) map[string]Path { return map[string]Path{"leaf": {Dir: leaf}} }}
-	doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: middle}}, opts)
-	ok(t, err)
-	if doc.Identity.Name != "example.com/middle" || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "summarize" || len(doc.Requires) != 0 {
-		t.Fatalf("ResolveDocument = %+v", doc.Metadata)
-	}
-	caller := goApp(t, "example.com/caller")
-	ok(t, Generate(t.Context(), []Consumer{{Name: "caller", Dir: caller, Targets: []string{TargetGo}, Sources: []Source{{Alias: "middle", Server: Path{Dir: middle}}}}}, opts))
-	if !strings.Contains(read(t, caller, "holon/middle/functions.go"), "Summarize(") {
-		t.Fatal("caller client missing Summarize")
-	}
-	for _, dir := range []string{leaf, middle} {
-		if _, err := os.Stat(filepath.Join(dir, "holon")); !os.IsNotExist(err) {
-			t.Fatalf("mutated non-consumer %s/holon: %v", dir, err)
+	orders, siblings := ordersServer(t), map[string]Path{}
+	for name, uses := range map[string]string{"leaf": "orders", "middle": "leaf", "a": "b", "b": "a"} {
+		requires := `"` + uses + `":{}`
+		if name == "leaf" {
+			requires = `"orders":{"url":"` + orders + `"}`
 		}
+		siblings[name] = Path{Dir: serves(name, requires, uses)}
+	}
+	contract := func(name string, options Options) (*Document, error) {
+		return ResolveDocument(t.Context(), Source{Server: siblings[name]}, options)
+	}
+	workspace := Options{SiblingPaths: func(string) map[string]Path { return siblings }}
+
+	const stale = "// Code generated by holon types. DO NOT EDIT.\n\npackage leaf\n\nvar _ int = nil\n"
+	put(t, siblings["middle"].Dir, "holon/leaf/old.go", stale)
+	if doc, err := contract("middle", workspace); err != nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "middle_status" {
+		t.Fatalf("contract of middle = %+v, %v", doc, err)
+	}
+	if files := must(readSlot(siblings["middle"].Dir, TargetGo))(t); len(files) != 1 || string(files["leaf/old.go"]) != stale {
+		t.Errorf("reading middle changed its clients: %q", files)
+	}
+	if _, err := contract("a", workspace); err == nil || !strings.Contains(err.Error(), "dependency cycle") {
+		t.Errorf("contract of a = %v, want a cycle", err)
 	}
 
-	ok(t, Generate(t.Context(), []Consumer{{Name: "leaf", Dir: leaf, Targets: []string{TargetGo}, Sources: []Source{{Alias: "orders", Server: Endpoint(orders)}}}}, Options{}))
-	put(t, leaf, "server.json", desc("leaf", `"orders":{}`))
-	if doc, err = ResolveDocument(t.Context(), Source{Server: Path{Dir: leaf}}, Options{}); err != nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "fetch" {
-		t.Fatalf("offline ResolveDocument = %+v, %v", doc, err)
-	}
-
-	a, b := goServer("a", `"b":{}`, "", "", ""), goServer("b", `"a":{}`, "", "", "")
-	if _, err = ResolveDocument(t.Context(), Source{Server: Path{Dir: a}}, Options{SiblingPaths: func(string) map[string]Path { return map[string]Path{"a": {Dir: a}, "b": {Dir: b}} }}); !errors.Is(err, errCycle) {
-		t.Fatalf("cycle ResolveDocument = %v, want errCycle", err)
+	leaf := Consumer{Name: "leaf", Dir: siblings["leaf"].Dir, Targets: []string{TargetGo}, Sources: []Source{{Alias: "orders", Server: Endpoint(orders)}}}
+	ok(t, Generate(t.Context(), []Consumer{leaf}, Options{}))
+	put(t, leaf.Dir, "server.json", desc("leaf", `"orders":{}`))
+	if _, err := contract("leaf", Options{}); err != nil {
+		t.Errorf("contract of leaf with its clients and no way to find orders = %v", err)
 	}
 }
