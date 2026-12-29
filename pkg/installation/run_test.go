@@ -495,10 +495,11 @@ func TestProgressElapsedAndHeartbeat(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var out, jsonOut bytes.Buffer
 		text := &observedOutput{}
-		p, _ := newProgressOutput(&out, text, false, false)
+		p, stdout := newProgressOutput(&out, text, false, false)
+		defer p.finish(nil, "Done")
 		p.building("hosted", "deploying")
 		time.Sleep(10 * time.Second)
-		_, _ = p.Write([]byte("waiting\n"))
+		_, _ = stdout.Write([]byte("waiting\n"))
 		time.Sleep(5 * time.Second)
 		synctest.Wait()
 		if strings.Contains(text.String(), "(15s)") {
@@ -517,7 +518,6 @@ func TestProgressElapsedAndHeartbeat(t *testing.T) {
 		}, p, true)
 		time.Sleep(progressHeartbeat)
 		synctest.Wait()
-		p.finish(nil, "Done")
 		if !strings.Contains(text.String(), "Running pre-deploy for chat (15s)\n") {
 			t.Fatalf("headline reset heartbeat = %q", text.String())
 		}
