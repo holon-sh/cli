@@ -214,6 +214,8 @@ func TestChanges(t *testing.T) {
 		annotated = `{"$comment":"c","type":"object","required":["n","id"],"anyOf":[{"title":"c","const":{"title":"t"}}],"properties":{"n":{"maximum":1.0,"type":"number","title":"N"},"id":{"type":"string","description":"The id","examples":["1"]}}}`
 		named     = `{"type":"object","properties":{"id":{"type":"string"},"n":{"type":"number","maximum":1.0},"title":{}},"required":["id","n"],"anyOf":[{"const":{"title":"t"}}]}`
 		untitled  = `{"type":"object","properties":{"id":{"type":"string"},"n":{"type":"number","maximum":1.0}},"required":["id","n"],"anyOf":[{"const":{}}]}`
+		baseIn    = `{"type":"object","properties":{"id":{"type":"string"},"count":{"type":"integer","minimum":1},"status":{"type":"string","enum":["open","done"]}},"required":["id"],"additionalProperties":false}`
+		baseOut   = `{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"tags":{"type":"object","additionalProperties":{"type":"string"}}},"required":["id","title"],"additionalProperties":false}`
 	)
 	contract := func(tools []Tool, resource, input, payload string) *Metadata {
 		return &Metadata{Identity: Identity{"a", "1"}, Schema: &Contract{
@@ -224,10 +226,13 @@ func TestChanges(t *testing.T) {
 	get := func(in, out string) Tool {
 		return Tool{Name: "get", Input: json.RawMessage(in), Output: json.RawMessage(out)}
 	}
+	one := func(in, out string) *Metadata {
+		return &Metadata{Identity: Identity{"a", "1"}, Schema: &Contract{Tools: []Tool{get(in, out)}}}
+	}
 	list, told := Tool{Name: "list", Input: json.RawMessage(order)}, Tool{Name: "list", Input: json.RawMessage(order), Returns: "void"}
 	typed, added := Tool{Name: "list", Input: list.Input, Output: list.Input}, Tool{Name: "new", Input: list.Input, Output: list.Input}
 	tools := []Tool{get(order, order), list}
-	expected := contract(tools, order, order, order)
+	expected, baseOne := contract(tools, order, order, order), one(baseIn, baseOut)
 	tasks := contract(tools, order, order, order)
 	tasks.Schema.Tasks = true
 	declared := func(annotations string) *Metadata {
@@ -238,28 +243,47 @@ func TestChanges(t *testing.T) {
 	for _, tc := range []struct {
 		name                string
 		expected, published *Metadata
-		want                int
+		want, breaking      int
 	}{
-		{"annotations and order", expected, contract([]Tool{list, get(annotated, annotated)}, annotated, annotated, annotated), 0},
-		{"a tool more", expected, contract(append(tools, added), order, order, order), 0},
-		{"everything gone", expected, &Metadata{Identity: expected.Identity, Schema: &Contract{}}, 4},
-		{"a property named like an annotation", expected, contract([]Tool{get(order, named), list}, order, order, order), 1},
-		{"a value named like an annotation", expected, contract([]Tool{get(order, untitled), list}, order, order, order), 1},
-		{"a custom keyword's schema named like an annotation", contract(nil, `{"x":{"title":{}}}`, order, order), contract(nil, `{"x":{"title":{"type":"string"}}}`, order, order), 1},
-		{"an output more", expected, contract([]Tool{get(order, order), typed}, order, order, order), 1},
-		{"another kind of output", expected, contract([]Tool{get(order, order), told}, order, order, order), 1},
-		{"tasks no more", tasks, expected, 1},
-		{"tasks now", expected, tasks, 0},
-		{"a read-only tool made destructive", declared(`{"readOnlyHint":true}`), declared(`{"readOnlyHint":false,"destructiveHint":true}`), 1},
-		{"a resource's contents", expected, contract(tools, named, order, order), 1},
-		{"an event's arguments", expected, contract(tools, order, named, order), 1},
-		{"an event's data", expected, contract(tools, order, order, named), 1},
-		{"another version", expected, &Metadata{Identity: Identity{"a", "2"}, Schema: expected.Schema}, 0},
-		{"no contract", expected, &Metadata{Identity: expected.Identity}, 1},
-		{"no expected contract", &Metadata{Identity: expected.Identity}, expected, 1},
+		{"annotations and order", expected, contract([]Tool{list, get(annotated, annotated)}, annotated, annotated, annotated), 0, 0},
+		{"additive tool resource event tasks", expected, &Metadata{Identity: expected.Identity, Schema: &Contract{
+			Tools: append(slices.Clone(tools), added), Tasks: true,
+			Resources: append(slices.Clone(expected.Schema.Resources), Resource{URI: "orders://b", Output: json.RawMessage(order)}),
+			Events:    append(slices.Clone(expected.Schema.Events), Event{Name: "added", Input: json.RawMessage(order), Payload: json.RawMessage(order)}),
+		}}, 0, 0},
+		{"everything gone", expected, &Metadata{Identity: expected.Identity, Schema: &Contract{}}, 4, 4},
+		{"a property named like an annotation", expected, contract([]Tool{get(order, named), list}, order, order, order), 1, 0},
+		{"a value named like an annotation", expected, contract([]Tool{get(order, untitled), list}, order, order, order), 1, 1},
+		{"a custom keyword's schema named like an annotation", contract(nil, `{"x":{"title":{}}}`, order, order), contract(nil, `{"x":{"title":{"type":"string"}}}`, order, order), 1, 1},
+		{"an output more", expected, contract([]Tool{get(order, order), typed}, order, order, order), 1, 0},
+		{"another kind of output", expected, contract([]Tool{get(order, order), told}, order, order, order), 1, 1},
+		{"tasks no more", tasks, expected, 1, 1},
+		{"tasks now", expected, tasks, 0, 0},
+		{"a read-only tool made destructive", declared(`{"readOnlyHint":true}`), declared(`{"readOnlyHint":false,"destructiveHint":true}`), 1, 1},
+		{"a resource's contents", expected, contract(tools, named, order, order), 1, 0},
+		{"an event's arguments", expected, contract(tools, order, named, order), 1, 1},
+		{"an event's data", expected, contract(tools, order, order, named), 1, 0},
+		{"another version", expected, &Metadata{Identity: Identity{"a", "2"}, Schema: expected.Schema}, 0, 0},
+		{"no contract", expected, &Metadata{Identity: expected.Identity}, 1, 1},
+		{"no expected contract", &Metadata{Identity: expected.Identity}, expected, 1, 0},
+		{"add optional input and drop required", baseOne, one(`{"type":"object","properties":{"id":{"type":"string"},"count":{"type":"integer","minimum":1},"status":{"type":"string","enum":["open","done"]},"tag":{"type":"string"}},"additionalProperties":false}`, baseOut), 1, 0},
+		{"add output field and drop optional", baseOne, one(baseIn, `{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"name":{"type":"string"}},"required":["id","title","name"],"additionalProperties":false}`), 1, 0},
+		{"add required input", baseOne, one(`{"type":"object","properties":{"id":{"type":"string"},"count":{"type":"integer","minimum":1},"status":{"type":"string","enum":["open","done"]},"tenant":{"type":"string"}},"required":["id","tenant"],"additionalProperties":false}`, baseOut), 1, 1},
+		{"open input closed", one(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}`, baseOut), one(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}`, baseOut), 1, 1},
+		{"tighten input bound", baseOne, one(`{"type":"object","properties":{"id":{"type":"string"},"count":{"type":"integer","minimum":2},"status":{"type":"string","enum":["open","done"]}},"required":["id"],"additionalProperties":false}`, baseOut), 1, 1},
+		{"remove input enum", baseOne, one(`{"type":"object","properties":{"id":{"type":"string"},"count":{"type":"integer","minimum":1},"status":{"type":"string","enum":["open"]}},"required":["id"],"additionalProperties":false}`, baseOut), 1, 1},
+		{"rename required output", baseOne, one(baseIn, `{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"}},"required":["id","name"],"additionalProperties":false}`), 1, 1},
+		{"drop optional output on open object", baseOne, one(baseIn, `{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"}},"required":["id","title"]}`), 1, 1},
+		{"change map value type", baseOne, one(baseIn, `{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"tags":{"type":"object","additionalProperties":{"type":"integer"}}},"required":["id","title"],"additionalProperties":false}`), 1, 1},
+		{"add property to output map", one(baseIn, `{"type":"object","additionalProperties":{"type":"string"}}`), one(baseIn, `{"type":"object","properties":{"x":{"type":"integer"}},"additionalProperties":{"type":"string"}}`), 1, 1},
+		{"add constrained input schema", one("", baseOut), one(baseIn, baseOut), 1, 1},
+		{"remove output schema", baseOne, one(baseIn, ""), 1, 1},
 	} {
-		if changes := Changes(tc.expected, tc.published); len(changes) != tc.want {
-			t.Errorf("%s: %q (%d), want %d", tc.name, changes, len(changes), tc.want)
+		if got := Changes(tc.expected, tc.published); len(got) != tc.want {
+			t.Errorf("%s: Changes = %q (%d), want %d", tc.name, got, len(got), tc.want)
+		}
+		if got := BreakingChanges(tc.expected, tc.published); len(got) != tc.breaking {
+			t.Errorf("%s: BreakingChanges = %q (%d), want %d", tc.name, got, len(got), tc.breaking)
 		}
 	}
 }

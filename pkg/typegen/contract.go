@@ -251,8 +251,8 @@ func (s *Served) Document(name string) (*Document, error) {
 	return NewDocument(&Metadata{Identity: Identity{Name: name, Version: unversioned}, Schema: contract})
 }
 
-func normalized(schema json.RawMessage) string {
-	value, _ := jsonschema.UnmarshalJSON(bytes.NewReader(schema))
+func normalizeSchema(schema json.RawMessage) (any, error) {
+	value, err := jsonschema.UnmarshalJSON(bytes.NewReader(schema))
 	eachSchema(value, func(v map[string]any) {
 		for k, member := range v {
 			switch k {
@@ -268,7 +268,7 @@ func normalized(schema json.RawMessage) string {
 			}
 		}
 	})
-	return encoded(value)
+	return value, err
 }
 
 func eachSchema(v any, visit func(map[string]any)) {
@@ -297,10 +297,22 @@ func eachSchema(v any, visit func(map[string]any)) {
 func encoded(value any) string { data, _ := json.Marshal(value); return string(data) }
 
 func Changes(expected, published *Metadata) []string {
+	return contractDiff(expected, published, false)
+}
+
+// BreakingChanges reports contract changes from before to after that can break existing callers.
+func BreakingChanges(before, after *Metadata) []string {
+	if before == nil || before.Schema == nil {
+		return nil
+	}
+	return contractDiff(before, after, true)
+}
+
+func contractDiff(expected, published *Metadata, breakingOnly bool) []string {
 	switch {
 	case expected.Schema == nil:
 		return []string{"no expected contract"}
-	case published.Schema == nil:
+	case published == nil || published.Schema == nil:
 		return []string{"no published contract"}
 	}
 	var changes []string
@@ -314,9 +326,9 @@ func Changes(expected, published *Metadata) []string {
 			switch {
 			case now < 0:
 				change = " removed"
-			case normalized(was.Input) != normalized(lists[i][now].Input):
+			case schemaChanged(was.Input, lists[i][now].Input, breakingOnly, false):
 				change = " " + kind.input + " changed"
-			case was.Returns != lists[i][now].Returns, normalized(was.Output) != normalized(lists[i][now].Output):
+			case was.Returns != lists[i][now].Returns || schemaChanged(was.Output, lists[i][now].Output, breakingOnly, true):
 				change = " " + kind.output + " changed"
 			case was.readOnly() && !lists[i][now].readOnly():
 				change = " is no longer a read"
@@ -327,6 +339,81 @@ func Changes(expected, published *Metadata) []string {
 		}
 	}
 	return changes
+}
+
+// schemaChanged reports whether after differs from before (or, when breakingOnly, may break callers).
+// Breaking checks fail closed: only additive changes (dropping input requireds, adding optional closed-input
+// properties, or adding output properties/requireds, recursively through properties, items, and map
+// additionalProperties) pass; all other keyword changes are treated as breaking.
+func schemaChanged(before, after json.RawMessage, breakingOnly, output bool) bool {
+	if breakingOnly {
+		if len(before) == 0 {
+			return len(after) > 0 && !output
+		}
+		if len(after) == 0 {
+			return output
+		}
+	}
+	oldRoot, oldErr := normalizeSchema(before)
+	newRoot, newErr := normalizeSchema(after)
+	if !breakingOnly {
+		return encoded(oldRoot) != encoded(newRoot)
+	}
+	return oldErr != nil || newErr != nil || nodeBreaks(oldRoot, newRoot, output, 0)
+}
+
+func nodeBreaks(before, after any, output bool, depth int) bool {
+	if encoded(before) == encoded(after) {
+		return false
+	}
+	old, ok1 := before.(map[string]any)
+	next, ok2 := after.(map[string]any)
+	if depth > 8 || !ok1 || !ok2 {
+		return true
+	}
+	oldProps, _ := old["properties"].(map[string]any)
+	newProps, _ := next["properties"].(map[string]any)
+	oldReq, newReq := old["required"], next["required"]
+	oldAdd, oldHasAdd := old["additionalProperties"]
+	newAdd, newHasAdd := next["additionalProperties"]
+	oldItems, newItems := old["items"], next["items"]
+	for _, k := range []string{"properties", "required", "items", "additionalProperties"} {
+		delete(old, k)
+		delete(next, k)
+	}
+	if encoded(old) != encoded(next) {
+		return true
+	}
+	_, oldAddIsMap := oldAdd.(map[string]any)
+	switch {
+	case oldAddIsMap:
+		if nodeBreaks(oldAdd, newAdd, output, depth+1) {
+			return true
+		}
+	case (oldHasAdd != newHasAdd || encoded(oldAdd) != encoded(newAdd)) &&
+		(!output || oldHasAdd && oldAdd != false || newHasAdd && newAdd != false):
+		return true
+	}
+	if output {
+		oldReq, newReq = newReq, oldReq
+	}
+	subList, _ := oldReq.([]any)
+	if supList, _ := newReq.([]any); slices.ContainsFunc(supList, func(r any) bool { return !slices.Contains(subList, r) }) {
+		return true
+	}
+	for k, ov := range oldProps {
+		if nv, ok := newProps[k]; !ok && (!output || newAdd != false) || ok && nodeBreaks(ov, nv, output, depth+1) {
+			return true
+		}
+	}
+	if !output && oldAdd != false || output && oldAddIsMap {
+		for k := range newProps {
+			if _, ok := oldProps[k]; !ok {
+				return true
+			}
+		}
+	}
+	return nodeBreaks(oldItems, newItems, output, depth+1)
 }
 
 func ValidateBinding(contract *Contract) error {

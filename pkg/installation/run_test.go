@@ -861,3 +861,66 @@ var app = holon.NewApp(holon.AppConfig{PageDir: "dist"})
 		}
 	})
 }
+
+func TestDeployChecksReverseDependents(t *testing.T) {
+	t.Parallel()
+	const (
+		taskBase      = `{"serverInfo":{"name":"example.com/tasks","version":"1","description":"tasks"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[`
+		prodTasks     = taskBase + `{"name":"get_task","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"outputSchema":{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"}},"required":["id","title"],"additionalProperties":false}}]}]}}}`
+		additiveTasks = taskBase + `{"name":"get_task","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"include":{"type":"boolean"}},"required":["id"],"additionalProperties":false},"outputSchema":{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"name":{"type":"string"}},"required":["id","title","name"],"additionalProperties":false}},{"name":"list_tasks","inputSchema":{"type":"object"}}]}]}}}`
+		breakingTasks = taskBase + `{"name":"get_task","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"outputSchema":{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"}},"required":["id","name"],"additionalProperties":false}}]}]}}}`
+		wantBreaking  = "tasks has breaking contract changes (tool get_task output changed) required by deployed runs"
+		wantLocalErr  = wantBreaking + "; deploy them together by passing tasks runs to holon deploy"
+	)
+	for _, tc := range []struct {
+		name, newContract, wantErr, wantWarn string
+		deployApps                           []string
+		localDependent                       bool
+		prodStatus                           int
+	}{
+		{"additive", additiveTasks, "", "", []string{"tasks"}, true, 0},
+		{"breaking local", breakingTasks, wantLocalErr, "", []string{"tasks"}, true, 0},
+		{"breaking remote swap", breakingTasks, wantLocalErr, "", []string{"tasks=https://new.example/mcp"}, true, 0},
+		{"breaking deployed together", breakingTasks, "", "", []string{"tasks", "runs"}, true, 0},
+		{"breaking external", breakingTasks, "", "warning: " + wantBreaking, []string{"tasks"}, false, 0},
+		{"unreadable prod contract", breakingTasks, "", "", []string{"tasks"}, true, http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				root := t.TempDir()
+				manifest := "apps:\n"
+				if !strings.Contains(tc.deployApps[0], "=") {
+					testfiles.Write(t, root, pythonApp("tasks", "tasks", ""))
+					manifest += "  - name: tasks\n    path: tasks\n"
+				}
+				if tc.localDependent {
+					testfiles.Write(t, root, pythonApp("runs", "runs", `"requires":{"tasks":{}}`))
+					manifest += "  - name: runs\n    path: runs\n"
+				}
+				testfiles.Write(t, root, map[string]string{manifestFileName: manifest})
+				h := newRunHarness(t)
+				serveBuilds(t, h).contractByApp = map[string]*runtimecontract.Ran{"tasks": {Stdout: tc.newContract}}
+				serveProduction(t, h, protocol.App{Name: "tasks", Image: "registry.example/tasks@sha256:" + strings.Repeat("a", 64), Port: 3000},
+					protocol.App{Name: "runs", Image: "registry.example/runs@sha256:" + strings.Repeat("b", 64), BuildRuntime: protocol.BuildRuntime{Port: 3000, Requires: []string{"tasks"}}})
+				h.control.onMatch(map[string]string{"session": buildSessionName, "app": "tasks"}, func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, json.RawMessage(tc.newContract)) }, protocol.ToolGetAppContract)
+				h.control.onMatch(map[string]string{"session": protocol.ProductionName, "app": "tasks"}, func(w http.ResponseWriter, _ *http.Request) {
+					if tc.prodStatus != 0 {
+						w.WriteHeader(tc.prodStatus)
+						return
+					}
+					writeJSON(w, json.RawMessage(prodTasks))
+				}, protocol.ToolGetAppContract)
+				h.start(t)
+				var stderr bytes.Buffer
+				err := executeCommand(t.Context(), append([]string{"deploy", "--file", filepath.Join(root, manifestFileName)}, tc.deployApps...), nil, &stderr, h.run)
+				if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) || tc.wantErr == "" && err != nil {
+					t.Fatalf("deploy err = %v, want %q", err, tc.wantErr)
+				}
+				if tc.wantWarn != "" && !strings.Contains(stderr.String(), tc.wantWarn) || tc.wantWarn == "" && strings.Contains(stderr.String(), "warning:") {
+					t.Fatalf("stderr = %q, want %q", stderr.String(), tc.wantWarn)
+				}
+			})
+		})
+	}
+}
