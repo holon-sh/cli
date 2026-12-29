@@ -9,6 +9,9 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"maps"
+	"math/big"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -252,7 +255,11 @@ func (s *Served) Document(name string) (*Document, error) {
 }
 
 func normalizeSchema(schema json.RawMessage) (any, error) {
+	if len(schema) == 0 {
+		return true, nil
+	}
 	value, err := jsonschema.UnmarshalJSON(bytes.NewReader(schema))
+	value = canonicalizeNumbers(value)
 	eachSchema(value, func(v map[string]any) {
 		for k, member := range v {
 			switch k {
@@ -269,6 +276,38 @@ func normalizeSchema(schema json.RawMessage) (any, error) {
 		}
 	})
 	return value, err
+}
+
+func canonicalizeNumbers(v any) any {
+	switch v := v.(type) {
+	case json.Number:
+		return canonicalNumber(v)
+	case map[string]any:
+		for k, val := range v {
+			v[k] = canonicalizeNumbers(val)
+		}
+	case []any:
+		for i, val := range v {
+			v[i] = canonicalizeNumbers(val)
+		}
+	}
+	return v
+}
+
+func canonicalNumber(n json.Number) json.Number {
+	mant, expStr, _ := strings.Cut(strings.ToLower(strings.TrimPrefix(string(n), "-")), "e")
+	intPart, frac, _ := strings.Cut(mant, ".")
+	digits := strings.TrimLeft(intPart+frac, "0")
+	if digits == "" {
+		return "0"
+	}
+	trimmed := strings.TrimRight(digits, "0")
+	exp, _ := new(big.Int).SetString(cmp.Or(expStr, "0"), 10)
+	exp.Add(exp, big.NewInt(int64(len(digits)-len(trimmed)-len(frac))))
+	if n[0] == '-' {
+		trimmed = "-" + trimmed
+	}
+	return json.Number(trimmed + "e" + exp.String())
 }
 
 func eachSchema(v any, visit func(map[string]any)) {
@@ -341,79 +380,78 @@ func contractDiff(expected, published *Metadata, breakingOnly bool) []string {
 	return changes
 }
 
-// schemaChanged reports whether after differs from before (or, when breakingOnly, may break callers).
-// Breaking checks fail closed: only additive changes (dropping input requireds, adding optional closed-input
-// properties, or adding output properties/requireds, recursively through properties, items, and map
-// additionalProperties) pass; all other keyword changes are treated as breaking.
 func schemaChanged(before, after json.RawMessage, breakingOnly, output bool) bool {
-	if breakingOnly {
-		if len(before) == 0 {
-			return len(after) > 0 && !output
-		}
-		if len(after) == 0 {
-			return output
-		}
-	}
 	oldRoot, oldErr := normalizeSchema(before)
 	newRoot, newErr := normalizeSchema(after)
 	if !breakingOnly {
-		return encoded(oldRoot) != encoded(newRoot)
-	}
-	return oldErr != nil || newErr != nil || nodeBreaks(oldRoot, newRoot, output, 0)
-}
-
-func nodeBreaks(before, after any, output bool, depth int) bool {
-	if encoded(before) == encoded(after) {
-		return false
-	}
-	old, ok1 := before.(map[string]any)
-	next, ok2 := after.(map[string]any)
-	if depth > 8 || !ok1 || !ok2 {
-		return true
-	}
-	oldProps, _ := old["properties"].(map[string]any)
-	newProps, _ := next["properties"].(map[string]any)
-	oldReq, newReq := old["required"], next["required"]
-	oldAdd, oldHasAdd := old["additionalProperties"]
-	newAdd, newHasAdd := next["additionalProperties"]
-	oldItems, newItems := old["items"], next["items"]
-	for _, k := range []string{"properties", "required", "items", "additionalProperties"} {
-		delete(old, k)
-		delete(next, k)
-	}
-	if encoded(old) != encoded(next) {
-		return true
-	}
-	_, oldAddIsMap := oldAdd.(map[string]any)
-	switch {
-	case oldAddIsMap:
-		if nodeBreaks(oldAdd, newAdd, output, depth+1) {
-			return true
-		}
-	case (oldHasAdd != newHasAdd || encoded(oldAdd) != encoded(newAdd)) &&
-		(!output || oldHasAdd && oldAdd != false || newHasAdd && newAdd != false):
-		return true
+		return !reflect.DeepEqual(oldRoot, newRoot)
 	}
 	if output {
-		oldReq, newReq = newReq, oldReq
+		oldRoot, newRoot = newRoot, oldRoot
 	}
-	subList, _ := oldReq.([]any)
-	if supList, _ := newReq.([]any); slices.ContainsFunc(supList, func(r any) bool { return !slices.Contains(subList, r) }) {
+	return oldErr != nil || newErr != nil || !subsumes(oldRoot, newRoot, output)
+}
+
+func subsumes(sub, sup any, output bool) bool {
+	if reflect.DeepEqual(sub, sup) || sub == false || sup == true {
 		return true
 	}
-	for k, ov := range oldProps {
-		if nv, ok := newProps[k]; !ok && (!output || newAdd != false) || ok && nodeBreaks(ov, nv, output, depth+1) {
-			return true
+	subMap, ok1 := sub.(map[string]any)
+	supMap, ok2 := sup.(map[string]any)
+	if !ok1 || !ok2 || subMap["patternProperties"] != nil ||
+		!reflect.DeepEqual(stripObjectKeywords(subMap), stripObjectKeywords(supMap)) {
+		return false
+	}
+	subReq, _ := subMap["required"].([]any)
+	if supReq, _ := supMap["required"].([]any); slices.ContainsFunc(supReq, func(r any) bool { return !slices.Contains(subReq, r) }) {
+		return false
+	}
+	subAdd, supAdd := fallbackSchema(subMap, false), fallbackSchema(supMap, output)
+	if !subsumes(subAdd, supAdd, output) {
+		return false
+	}
+	droppedSup := supAdd
+	if !output && supAdd == true {
+		droppedSup = false
+	}
+	subProps, _ := subMap["properties"].(map[string]any)
+	supProps, _ := supMap["properties"].(map[string]any)
+	for k, sv := range subProps {
+		tv, ok := supProps[k]
+		if !ok {
+			tv = droppedSup
+		}
+		if !subsumes(sv, tv, output) {
+			return false
 		}
 	}
-	if !output && oldAdd != false || output && oldAddIsMap {
-		for k := range newProps {
-			if _, ok := oldProps[k]; !ok {
-				return true
-			}
+	for k, tv := range supProps {
+		if _, ok := subProps[k]; !ok && !subsumes(subAdd, tv, output) {
+			return false
 		}
 	}
-	return nodeBreaks(oldItems, newItems, output, depth+1)
+	return subsumes(subMap["items"], supMap["items"], output)
+}
+
+func stripObjectKeywords(m map[string]any) map[string]any {
+	out := maps.Clone(m)
+	if _, ok := out["properties"].(map[string]any); ok {
+		delete(out, "properties")
+	}
+	if _, ok := out["required"].([]any); ok {
+		delete(out, "required")
+	}
+	delete(out, "items")
+	delete(out, "additionalProperties")
+	return out
+}
+
+func fallbackSchema(schema map[string]any, relaxClosed bool) any {
+	v, ok := schema["additionalProperties"]
+	if m, isMap := v.(map[string]any); !ok || relaxClosed && v == false || isMap && len(m) == 0 {
+		return true
+	}
+	return v
 }
 
 func ValidateBinding(contract *Contract) error {

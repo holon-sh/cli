@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -229,6 +228,13 @@ func TestChanges(t *testing.T) {
 	one := func(in, out string) *Metadata {
 		return &Metadata{Identity: Identity{"a", "1"}, Schema: &Contract{Tools: []Tool{get(in, out)}}}
 	}
+	nest := func(depth int, leaf string) string {
+		s := leaf
+		for range depth {
+			s = `{"type":"object","properties":{"n":` + s + `},"required":["n"],"additionalProperties":false}`
+		}
+		return s
+	}
 	list, told := Tool{Name: "list", Input: json.RawMessage(order)}, Tool{Name: "list", Input: json.RawMessage(order), Returns: "void"}
 	typed, added := Tool{Name: "list", Input: list.Input, Output: list.Input}, Tool{Name: "new", Input: list.Input, Output: list.Input}
 	tools := []Tool{get(order, order), list}
@@ -270,12 +276,21 @@ func TestChanges(t *testing.T) {
 		{"add output field and drop optional", baseOne, one(baseIn, `{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"name":{"type":"string"}},"required":["id","title","name"],"additionalProperties":false}`), 1, 0},
 		{"add required input", baseOne, one(`{"type":"object","properties":{"id":{"type":"string"},"count":{"type":"integer","minimum":1},"status":{"type":"string","enum":["open","done"]},"tenant":{"type":"string"}},"required":["id","tenant"],"additionalProperties":false}`, baseOut), 1, 1},
 		{"open input closed", one(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}`, baseOut), one(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}`, baseOut), 1, 1},
+		{"drop input on open object", one(`{"type":"object","properties":{"id":{"type":"string"},"filter":{"type":"string"}},"required":["id"]}`, baseOut), one(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}`, baseOut), 1, 1},
+		{"equivalent numeric bounds", one(`{"type":"object","properties":{"n":{"type":"number","minimum":1,"maximum":100,"enum":[1,2.5]},"c":{"const":{"v":-0.0}}},"additionalProperties":false}`, baseOut), one(`{"type":"object","properties":{"n":{"type":"number","minimum":1.0,"maximum":1e2,"enum":[2.50,1e0]},"c":{"const":{"v":0}}},"additionalProperties":false}`, baseOut), 0, 0},
+		{"large integer bound", one(`{"type":"object","properties":{"n":{"type":"integer","minimum":9007199254740992}}}`, baseOut), one(`{"type":"object","properties":{"n":{"type":"integer","minimum":9007199254740993}}}`, baseOut), 1, 1},
 		{"tighten input bound", baseOne, one(`{"type":"object","properties":{"id":{"type":"string"},"count":{"type":"integer","minimum":2},"status":{"type":"string","enum":["open","done"]}},"required":["id"],"additionalProperties":false}`, baseOut), 1, 1},
 		{"remove input enum", baseOne, one(`{"type":"object","properties":{"id":{"type":"string"},"count":{"type":"integer","minimum":1},"status":{"type":"string","enum":["open"]}},"required":["id"],"additionalProperties":false}`, baseOut), 1, 1},
 		{"rename required output", baseOne, one(baseIn, `{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"}},"required":["id","name"],"additionalProperties":false}`), 1, 1},
 		{"drop optional output on open object", baseOne, one(baseIn, `{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"}},"required":["id","title"]}`), 1, 1},
 		{"change map value type", baseOne, one(baseIn, `{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"tags":{"type":"object","additionalProperties":{"type":"integer"}}},"required":["id","title"],"additionalProperties":false}`), 1, 1},
-		{"add property to output map", one(baseIn, `{"type":"object","additionalProperties":{"type":"string"}}`), one(baseIn, `{"type":"object","properties":{"x":{"type":"integer"}},"additionalProperties":{"type":"string"}}`), 1, 1},
+		{"add compatible key to output map", one(baseIn, `{"type":"object","additionalProperties":{"type":"string"}}`), one(baseIn, `{"type":"object","properties":{"region":{"type":"string"}},"required":["region"],"additionalProperties":{"type":"string"}}`), 1, 0},
+		{"add incompatible key to output map", one(baseIn, `{"type":"object","additionalProperties":{"type":"string"}}`), one(baseIn, `{"type":"object","properties":{"x":{"type":"integer"}},"additionalProperties":{"type":"string"}}`), 1, 1},
+		{"unlist optional key from output map", one(baseIn, `{"type":"object","properties":{"region":{"type":"string"}},"additionalProperties":{"type":"string"}}`), one(baseIn, `{"type":"object","additionalProperties":{"type":"string"}}`), 1, 0},
+		{"unlist required key from output map", one(baseIn, `{"type":"object","properties":{"region":{"type":"string"}},"required":["region"],"additionalProperties":{"type":"string"}}`), one(baseIn, `{"type":"object","additionalProperties":{"type":"string"}}`), 1, 1},
+		{"unlist incompatible key from output map", one(baseIn, `{"type":"object","properties":{"count":{"type":"integer"}},"additionalProperties":{"type":"string"}}`), one(baseIn, `{"type":"object","additionalProperties":{"type":"string"}}`), 1, 1},
+		{"deep additive output", one(baseIn, nest(10, `{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}`)), one(baseIn, nest(10, `{"type":"object","properties":{"id":{"type":"string"},"extra":{"type":"string"}},"required":["id"],"additionalProperties":false}`)), 1, 0},
+		{"deep breaking output", one(baseIn, nest(10, `{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}`)), one(baseIn, nest(10, `{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"],"additionalProperties":false}`)), 1, 1},
 		{"add constrained input schema", one("", baseOut), one(baseIn, baseOut), 1, 1},
 		{"remove output schema", baseOne, one(baseIn, ""), 1, 1},
 	} {
@@ -1258,37 +1273,5 @@ export default createMcpHandler(() => {
 	doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{})
 	if err != nil || doc.Schema == nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "read_linked" {
 		t.Fatalf("ResolveDocument with linked workspace package and NODE_OPTIONS = %+v, %v", doc, err)
-	}
-}
-
-func TestTypeScriptRunnerInsideTheApp(t *testing.T) {
-	need(t, "typescript")
-	app := t.TempDir()
-	put(t, app, "package.json", `{"type":"module"}`)
-	put(t, app, "server.json", `{"name":"example.com/app","version":"1.0.0","description":"App"}`)
-	put(t, app, "server.ts", `import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
-export default createMcpHandler(() => {
-  const server = new McpServer({ name: "example.com/app", version: "1.0.0" });
-  server.registerTool("read", {}, () => ({ content: [] }));
-  return server;
-});
-`)
-	// A deploy unpacks the runner into the app's source and runs it from there.
-	deploy := func(ctx context.Context, language, toolingDir, _ string, args []string, stdout io.Writer) error {
-		tooling := filepath.Join(".holon", "tooling")
-		if err := os.CopyFS(filepath.Join(args[0], tooling), os.DirFS(filepath.Join(toolingDir, language))); err != nil {
-			return err
-		}
-		var stderr bytes.Buffer
-		cmd := exec.CommandContext(ctx, "node", slices.Concat(RunnerCommand(language, tooling, "."), []string{"."}, args[1:])...)
-		cmd.Dir, cmd.Stdout, cmd.Stderr = args[0], stdout, &stderr
-		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("%w: %s", err, &stderr)
-		}
-		return nil
-	}
-	doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{Run: deploy})
-	if err != nil || doc.Schema == nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "read" {
-		t.Fatalf("ResolveDocument with the runner inside the app = %+v, %v", doc, err)
 	}
 }
