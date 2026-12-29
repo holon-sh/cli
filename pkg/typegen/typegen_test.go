@@ -1249,13 +1249,19 @@ func TestGoBuildIsolation(t *testing.T) {
 		"go.work": "go 1.27.0\n\nuse (\n\t./app\n\t./kit\n)\n", "kit/go.mod": kit, "kit/kit.go": "package kit\n",
 		"app/kit/go.mod": kit, "app/kit/kit.go": "package kit\n", "app/alt.mod": mod + "replace example.com/kit => ../kit\n",
 		"app/server.go": "package main\n\nimport _ \"example.com/kit\"\n\nfunc main() {}\n",
+		"py/pyproject.toml": "[project]\nname = \"orders_api\"\n[tool.uv]\ndev-dependencies = \"mistyped\"\n",
 	})
+	if got := ProjectName(filepath.Join(root, "py")); got != "orders-api" {
+		t.Fatalf("ProjectName = %q, want orders-api", got)
+	}
+	ok(t, os.Symlink("../kit", filepath.Join(app, "linked")))
 	for _, tc := range []struct {
 		name, replace, flags string
 		builds               bool
 	}{
 		{"module in the app", "replace example.com/kit => ./kit\n", "", true},
 		{"module outside the app", "replace example.com/kit => ../kit\n", "", false},
+		{"linked module outside the app", "replace example.com/kit => ./linked\n", "", false},
 		{"module of a workspace", "", "", false},
 		{"module of another go.mod", "", "-modfile=alt.mod", false},
 	} {
@@ -1265,8 +1271,7 @@ func TestGoBuildIsolation(t *testing.T) {
 			if err := Check(t.Context(), Consumer{Dir: app, Targets: []string{TargetGo}}, Options{}); (err == nil) != tc.builds {
 				t.Errorf("Check = %v, want success %t", err, tc.builds)
 			}
-			// The server serves nothing, so an error that does not name kit is one from after the build.
-			if _, err := Findings(t.Context(), Path{Dir: app}, Options{}); err == nil || strings.Contains(err.Error(), "example.com/kit") == tc.builds {
+			if _, err := Findings(t.Context(), Path{Dir: app}, Options{}); err == nil || strings.Contains(err.Error(), "the server exited before it listed its catalog") != tc.builds {
 				t.Errorf("Findings = %v, want a build %t", err, tc.builds)
 			}
 		})

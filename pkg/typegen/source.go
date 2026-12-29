@@ -490,7 +490,8 @@ func checkGoMod(dir string) error {
 		return err
 	}
 	for _, r := range file.Replace {
-		if modfile.IsDirectoryPath(r.New.Path) && !filepath.IsLocal(r.New.Path) {
+		target := filepath.Join(dir, r.New.Path)
+		if _, err := os.Stat(target); modfile.IsDirectoryPath(r.New.Path) && (!filepath.IsLocal(r.New.Path) || err == nil && !clientutil.PathInside(target, dir)) {
 			return fmt.Errorf("%s: replace %s => %s escapes the application directory", name, r.Old.Path, r.New.Path)
 		}
 	}
@@ -638,9 +639,11 @@ func manifestIdentity(dir string, targets []string) (Identity, error) {
 		var err error
 		switch target {
 		case TargetPy:
-			var py pyproject
+			var py struct {
+				Project Identity `toml:"project"`
+			}
 			err = readManifest(dir, target, toml.Unmarshal, &py)
-			identity = py.Project.Identity
+			identity = py.Project
 		case TargetGo:
 			var data []byte
 			data, err = readOptional(filepath.Join(dir, Manifests[target]))
