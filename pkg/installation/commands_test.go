@@ -629,7 +629,7 @@ func TestControlCall(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		var status int
-		var body, wantTool string
+		var body, contentType, wantTool string
 		var requests int
 		mux := http.NewServeMux()
 		mountDeviceAuth(t, mux, testOrigin, func(*http.Request) {}, func(w http.ResponseWriter, _ *http.Request) {
@@ -647,7 +647,7 @@ func TestControlCall(t *testing.T) {
 			if r.Header.Get(protocol.HeaderInstallationUID) != "test-installation" || r.Header.Get(protocol.HeaderAuthorization) != "Bearer bearer-secret" {
 				t.Errorf("missing auth or installation header: uid=%q auth=%q", r.Header.Get(protocol.HeaderInstallationUID), r.Header.Get(protocol.HeaderAuthorization))
 			}
-			w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
+			w.Header().Set(protocol.HeaderContentType, cmp.Or(contentType, protocol.MIMEApplicationJSON))
 			w.WriteHeader(cmp.Or(status, http.StatusOK))
 			_, _ = io.WriteString(w, body)
 		})
@@ -659,15 +659,22 @@ func TestControlCall(t *testing.T) {
 		wantTool = protocol.ToolGetSession
 
 		for _, tc := range []struct {
-			name       string
-			status     int
-			body       string
-			wantName   string
-			wantStatus int
-			wantErr    error
-			wantRPC    int64
+			name        string
+			status      int
+			contentType string
+			body        string
+			wantName    string
+			wantStatus  int
+			wantErr     error
+			wantRPC     int64
 		}{
 			{name: "direct tool call", body: `{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"name":"dev-one"}}}`, wantName: "dev-one"},
+			{
+				name: "sse tool call", contentType: "text/event-stream; charset=utf-8", wantName: "dev-sse",
+				body: ": keepalive\n\nid: 0\ndata:\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{}}\n\nevent: custom\ndata: ignored\n\ndata: {\"jsonrpc\":\"2.0\",\ndata: \"id\":1,\"result\":{\"structuredContent\":{\"name\":\"dev-sse\"}}}\n\n",
+			},
+			{name: "sse without response", contentType: "text/event-stream", body: "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{}}\n\n", wantErr: errMalformedResponse},
+			{name: "unsupported content type", contentType: "text/plain", body: `{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"name":"dev-one"}}}`, wantErr: errMalformedResponse},
 			{name: "tool error", body: `{"jsonrpc":"2.0","id":1,"result":{"isError":true,"structuredContent":{"error":{"code":"not_found","message":"missing"}}}}`, wantStatus: http.StatusNotFound},
 			{name: "jsonrpc error", body: `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"bad params"}}`, wantRPC: jsonrpc.CodeInvalidParams},
 			{name: "jsonrpc error with bearer token", body: `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"rejected bearer-secret"}}`, wantErr: errMalformedResponse},
@@ -676,7 +683,7 @@ func TestControlCall(t *testing.T) {
 			{name: "invalid json", body: `{`, wantErr: errMalformedResponse},
 			{name: "http error", status: http.StatusServiceUnavailable, body: `{"error":{"code":"unavailable","message":"busy"}}`, wantStatus: http.StatusServiceUnavailable},
 		} {
-			status, body, requests = tc.status, tc.body, 0
+			status, contentType, body, requests = tc.status, tc.contentType, tc.body, 0
 			var out protocol.SessionResponse
 			err := client.Call(t.Context(), protocol.DevHost, protocol.ToolGetSession, protocol.GetSessionRequest{Session: "dev-one"}, &out)
 			if requests != 1 {

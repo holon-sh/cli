@@ -1,6 +1,7 @@
 package installation
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"context"
@@ -11,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -892,20 +894,35 @@ func (m *Client) callTool(ctx context.Context, token string, host protocol.Host,
 		return cmp.Or(ctx.Err(), err)
 	}
 	defer response.Body.Close()
-	data, err := clientutil.ReadLimited(response.Body, 2*typegen.MaxContractBytes+maxHTTPBody)
-	if err != nil {
-		return cmp.Or(ctx.Err(), err)
-	}
+	const maxControlResponse = 2*typegen.MaxContractBytes + maxHTTPBody
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		data, err := clientutil.ReadLimited(response.Body, maxControlResponse)
+		if err != nil {
+			return cmp.Or(ctx.Err(), err)
+		}
 		return httpFailure(request, response, data, token)
 	}
-	msg, err := jsonrpc.DecodeMessage(data)
-	rpcResp, ok := msg.(*jsonrpc.Response)
-	if err != nil || !ok || rpcResp.ID != id {
+	var rpcResp *jsonrpc.Response
+	switch media, _, _ := mime.ParseMediaType(response.Header.Get(protocol.HeaderContentType)); media {
+	case protocol.MIMEApplicationJSON:
+		data, err := clientutil.ReadLimited(response.Body, maxControlResponse)
+		if err != nil {
+			return cmp.Or(ctx.Err(), err)
+		}
+		msg, err := jsonrpc.DecodeMessage(data)
+		var ok bool
+		if rpcResp, ok = msg.(*jsonrpc.Response); err != nil || !ok || rpcResp.ID != id {
+			return errMalformedResponse
+		}
+	case "text/event-stream":
+		if rpcResp, err = readSSEResponse(response.Body, maxControlResponse, id); err != nil {
+			return cmp.Or(ctx.Err(), err)
+		}
+	default:
 		return errMalformedResponse
 	}
 	if rpcResp.Error != nil {
-		if token != "" && strings.Contains(string(data), token) {
+		if wire, ok := errors.AsType[*jsonrpc.Error](rpcResp.Error); token != "" && (strings.Contains(rpcResp.Error.Error(), token) || ok && strings.Contains(string(wire.Data), token)) {
 			return errMalformedResponse
 		}
 		return rpcResp.Error
@@ -938,6 +955,43 @@ func (m *Client) callTool(ctx context.Context, token string, host protocol.Host,
 
 // Close releases any resources held by the client.
 func (m *Client) Close() {}
+
+func readSSEResponse(r io.Reader, limit int64, id jsonrpc.ID) (*jsonrpc.Response, error) {
+	limited := &io.LimitedReader{R: r, N: limit + 1}
+	lines := bufio.NewScanner(limited)
+	lines.Buffer(nil, int(limit)+1)
+	var data []byte
+	event := ""
+	for {
+		more := lines.Scan()
+		if limited.N == 0 {
+			return nil, clientutil.ErrContentTooLarge
+		}
+		line := lines.Bytes()
+		if !more || len(line) == 0 {
+			if data = bytes.TrimSuffix(data, []byte("\n")); len(data) > 0 && (event == "" || event == "message") {
+				if msg, err := jsonrpc.DecodeMessage(data); err == nil {
+					if resp, ok := msg.(*jsonrpc.Response); ok && resp.ID == id {
+						return resp, nil
+					}
+				}
+			}
+			if !more {
+				return nil, cmp.Or(lines.Err(), errMalformedResponse)
+			}
+			data, event = nil, ""
+			continue
+		}
+		field, value, _ := bytes.Cut(line, []byte(":"))
+		value = bytes.TrimPrefix(value, []byte(" "))
+		switch string(field) {
+		case "event":
+			event = string(value)
+		case "data":
+			data = append(append(data, value...), '\n')
+		}
+	}
+}
 
 func responseError(data []byte, token string, status int) (string, string) {
 	var value protocol.ErrorResponse
