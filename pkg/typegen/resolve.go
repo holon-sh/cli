@@ -491,19 +491,19 @@ func runGo(ctx context.Context, s *preparedSource, o Options) (*Served, error) {
 	defer os.RemoveAll(dir)
 	server := filepath.Join(dir, "server")
 	var stderr bytes.Buffer
-	build := func(source string) error {
+	build := func(overlay string) error {
 		stderr.Reset()
-		if err := commandenv.RunStreaming(ctx, source, program, []string{"build", "-buildmode=exe", "-o", server, "."}, append(os.Environ(), hermetic...), io.Discard, &stderr); err != nil {
+		if err := commandenv.RunStreaming(ctx, s.origin, program, []string{"build", "-buildmode=exe", "-overlay=" + overlay, "-o", server, "."}, append(os.Environ(), hermetic...), io.Discard, &stderr); err != nil {
 			return fmt.Errorf("%s: %w\n%s", s.origin, err, &stderr)
 		}
 		return nil
 	}
-	if err = build(s.origin); err != nil && s.server != nil && len(s.server.Requires) > 0 {
-		copied, copyErr := copyWithClients(ctx, s, o, filepath.Join(dir, "module"))
-		if copyErr != nil {
-			return nil, errors.Join(err, copyErr)
+	if err = build(""); err != nil && s.server != nil && len(s.server.Requires) > 0 {
+		overlay, overlayErr := clientOverlay(ctx, s, o, dir)
+		if overlayErr != nil {
+			return nil, errors.Join(err, overlayErr)
 		}
-		err = build(copied)
+		err = build(overlay)
 	}
 	if err != nil {
 		return nil, err
@@ -545,9 +545,9 @@ func runGo(ctx context.Context, s *preparedSource, o Options) (*Served, error) {
 	return nil, fmt.Errorf("%s: %w\n%s\n%s", s.origin, err, strings.TrimSpace(stderr.String()), readingHint)
 }
 
-// copyWithClients copies the module of s to dir with the clients that s requires, which a fresh clone does not have, and
-// returns where s is in it.
-func copyWithClients(ctx context.Context, s *preparedSource, o Options, dir string) (string, error) {
+// clientOverlay writes the clients that s requires to dir, since a fresh clone does not have them, and returns the file that
+// adds them to a build of s.
+func clientOverlay(ctx context.Context, s *preparedSource, o Options, dir string) (string, error) {
 	if slices.Contains(o.building, s.origin) {
 		return "", fmt.Errorf("contract dependency cycle at %s", s.origin)
 	}
@@ -560,11 +560,13 @@ func copyWithClients(ctx context.Context, s *preparedSource, o Options, dir stri
 	if err != nil {
 		return "", err
 	}
-	origin := evalPath(s.origin)
-	root := filepath.Dir(cmp.Or(findUp(origin, "go.mod"), filepath.Join(origin, "go.mod")))
-	rel, _ := filepath.Rel(root, origin)
-	_, err = SnapshotSource(s.origin, root, dir)
-	return filepath.Join(dir, rel), errors.Join(err, prepared.WriteClients(s.origin, dir))
+	module, replace := filepath.Dir(findUp(evalPath(s.origin), "go.mod")), map[string]string{}
+	for name := range prepared.consumer(s.origin).packages[TargetGo] {
+		replace[filepath.Join(slotDirectory(module, TargetGo), name)] = filepath.Join(slotDirectory(dir, TargetGo), name)
+	}
+	overlay := filepath.Join(dir, "overlay.json")
+	err = os.WriteFile(overlay, []byte(encoded(map[string]any{"Replace": replace})), 0o644)
+	return overlay, errors.Join(err, prepared.WriteClients(s.origin, dir))
 }
 
 // servesNothing reports whether the server at address answers an empty POST to /mcp as no MCP server does, which refuses it

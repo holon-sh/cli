@@ -233,25 +233,29 @@ func TestGoAppsInAFreshClone(t *testing.T) {
 		"loop/holon.yaml":        "apps:\n- {name: a, path: a}\n- {name: b, path: b}\n",
 		"shop/holon.yaml":        "apps:\n- {name: orders, path: .}\n- {name: stock, path: stock}\n- {name: depot, path: depot}\n",
 		"shop/stock/holon.yaml":  "apps: {", // does not load
+		"shop/.gitignore":        "*.gen.go\n",
+		"solo/holon.yaml":        "apps:\n- {name: solo, path: .}\n",
 		"caller/holon.yaml":      "apps:\n- {name: caller, path: .}\n- {name: stock, path: wrong}\n",
 		"caller/wrong/server.go": "package main\n\nfunc main() {}\n", "caller/caller.go": "package caller\n",
 	}
 	goMod := strings.Replace(testfiles.Read(t, "../..", "go.mod"), "modelcontextprotocol/go-sdk v1.9.1\n", "modelcontextprotocol/go-sdk v1.9.1 // indirect\n", 1)
-	for _, module := range []string{"loop", "shop", "caller"} {
+	for _, module := range []string{"loop", "shop", "solo", "caller"} {
 		files[module+"/go.mod"] = strings.Replace(goMod, "module github.com/holon-sh/cli\n", "module example.com/"+module+"\n", 1)
 		files[module+"/go.sum"] = testfiles.Read(t, "../..", "go.sum")
 	}
 	for _, app := range []struct{ dir, name, imports, requires string }{
 		{"loop/a", "a", "example.com/loop/holon/b", `"b":{}`}, {"loop/b", "b", "example.com/loop/holon/a", `"a":{}`},
 		{"shop", "orders", "example.com/shop/holon/stock", `"stock":{}`}, {"shop/stock", "stock", "example.com/shop/holon/depot", `"depot":{}`}, {"shop/depot", "depot", "os", ""},
+		{"solo", "solo", "example.com/solo/holon/stock", `"stock":{}`}, {"solo/installed/stock", "stock", "os", ""},
 	} {
 		files[app.dir+"/server.json"] = descriptor(app.name, `"requires":{`+app.requires+`}`)
 		files[app.dir+"/server.go"] = strings.NewReplacer("NAME", app.name, "IMPORT", app.imports).Replace(`package main
 import ("context"; "log"; holon "github.com/holon-sh/sdk-go"; _ "IMPORT")
 var app = holon.NewApp(holon.AppConfig{Name: "example.com/NAME", Version: "1.0.0", Description: "App"})
-var _ = app.Fn.Read("NAME_status", "Status.", func(context.Context, struct{}) (string, error) { return "", nil })
+var _ = app.Fn.Read("NAME_status", "Status.", func(context.Context, struct{}) (string, error) { return status, nil })
 func main() { log.Fatal(app.Serve(context.Background())) }
 `)
+		files[app.dir+"/status.gen.go"] = "package main\n\nconst status = \"ok\"\n"
 	}
 	testfiles.Write(t, root, files)
 	t.Chdir(root)
@@ -259,6 +263,18 @@ func main() { log.Fatal(app.Serve(context.Background())) }
 	for dir, tool := range map[string]string{"shop": `"orders_status"`, "shop/stock": `"stock_status"`} {
 		if contract := run(t, false, "types", "generate", "--contract", dir); !strings.Contains(contract, tool) {
 			t.Errorf("contract of %s = %s", dir, contract)
+		}
+	}
+	installation := func(manifestFile string) (typegen.AppContract, func()) {
+		return func(ctx context.Context, app string) (*typegen.Document, error) {
+			return typegen.ResolveDocument(ctx, typegen.Source{Server: typegen.Path{Dir: filepath.Join(filepath.Dir(manifestFile), "installed", app)}}, typegen.Options{})
+		}, func() {}
+	}
+	for _, server := range []string{"solo/server.go", "alias=solo"} {
+		command := NewCommand("test", nil, installation)
+		command.SetArgs([]string{"types", "generate", "--contract", server, "--output", "contract.json"})
+		if err := command.ExecuteContext(t.Context()); err != nil {
+			t.Errorf("contract of %s with an installed app = %v", server, err)
 		}
 	}
 	runFails(t, "dependency cycle", "types", "generate", "--contract", "loop/a")

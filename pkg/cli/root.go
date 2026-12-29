@@ -414,7 +414,11 @@ func newTypes(resolveApp appResolver) *cobra.Command {
 					return errors.New("--contract takes one SERVER and nothing else")
 				}
 				source, err := typegen.ParseSource(contract)
-				appContract, closeClient := resolveApp(EnclosingProject(contract).File)
+				path, _ := source.Server.(typegen.Path)
+				if typegen.IsFile(path.Dir) {
+					path.Dir = filepath.Dir(path.Dir)
+				}
+				appContract, closeClient := resolveApp(EnclosingProject(path.Dir).File)
 				defer closeClient()
 				options, toImage := typegen.Options{Stderr: cmd.ErrOrStderr(), AppContract: appContract, SiblingPaths: siblingPaths}, cmd.Flags().Changed("image")
 				if err == nil && toImage {
