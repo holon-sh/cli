@@ -593,9 +593,25 @@ func (d *devLoop) settle() {
 func (d *devLoop) start(ctx context.Context) error {
 	d.settle()
 	maps.DeleteFunc(d.contracts, func(name string, _ heldContract) bool { return d.local(name) == nil })
-	d.readOutside(ctx, d.manifest.Apps...)
+	var outside []string
 	for _, app := range d.manifest.Apps {
-		if _, sent := d.sent[app.Name]; sent && d.read(ctx, app.Name) != nil {
+		for _, name := range app.requires() {
+			if d.local(name) == nil && !slices.Contains(outside, name) {
+				outside = append(outside, name)
+			}
+		}
+	}
+	fetched := make([]heldContract, len(outside))
+	var wg sync.WaitGroup
+	for i, name := range outside {
+		wg.Go(func() { fetched[i] = d.read(ctx, name) })
+	}
+	wg.Wait()
+	for i, name := range outside {
+		_ = d.recordContract(name, fetched[i])
+	}
+	for _, app := range d.manifest.Apps {
+		if _, sent := d.sent[app.Name]; sent && d.recordContract(app.Name, d.read(ctx, app.Name)) != nil {
 			delete(d.sent, app.Name)
 		}
 	}
@@ -603,17 +619,22 @@ func (d *devLoop) start(ctx context.Context) error {
 }
 
 func (d *devLoop) sync(ctx context.Context) error {
-	type buildResult struct {
+	type buildEvent struct {
 		app       manifestApp
 		worker    devLoop
 		restarted bool
 		err       error
 	}
-	turns := map[string]int{}
-	running := map[string]string{}
+	type readEvent struct {
+		name     string
+		seq      int
+		contract heldContract
+	}
+	turns, reading, latest := map[string]int{}, map[string]int{}, map[string]int{}
+	running, deferred := map[string]bool{}, map[string]error{}
 	pending := func(name string) bool { return d.dirty[name] && turns[name] < 3 }
-	active := func(name string) bool { _, on := running[name]; return on || pending(name) }
-	done := make(chan buildResult, len(d.manifest.Apps))
+	active := func(name string) bool { return running[name] || reading[name] > 0 || pending(name) }
+	builds, reads := make(chan buildEvent, len(d.manifest.Apps)), make(chan readEvent)
 	launch := func() {
 		if ctx.Err() != nil {
 			return
@@ -635,73 +656,90 @@ func (d *devLoop) sync(ctx context.Context) error {
 			return v
 		}
 		overlaps := func(a string) bool {
-			if a == "" {
-				return false
-			}
-			for _, b := range running {
-				if b != "" && (clientutil.PathInside(a, b) || clientutil.PathInside(b, a)) {
-					return true
-				}
-			}
-			return false
+			return a != "" && slices.ContainsFunc(d.manifest.Apps, func(b manifestApp) bool {
+				return running[b.Name] && b.Path != "" && (clientutil.PathInside(a, b.Path) || clientutil.PathInside(b.Path, a))
+			})
 		}
 		for _, app := range d.manifest.Apps {
-			if _, on := running[app.Name]; on || !pending(app.Name) || blocked(app) || overlaps(app.Path) {
+			if running[app.Name] || blocked(app) {
+				continue
+			}
+			if err := deferred[app.Name]; err != nil {
+				delete(deferred, app.Name)
+				if !pending(app.Name) {
+					d.failed[app.Name] = true
+					reason, output := err.Error(), ""
+					if failure, ok := errors.AsType[*httpError](err); ok && failure.Message != "" {
+						reason, output = failure.Message, failure.Output
+					}
+					d.output.failed(app.Name, reason, output)
+				}
+			}
+			if !pending(app.Name) || overlaps(app.Path) {
 				continue
 			}
 			turns[app.Name]++
 			delete(d.dirty, app.Name)
 			delete(d.failed, app.Name)
-			running[app.Name] = app.Path
+			running[app.Name] = true
 			worker := *d
 			worker.bases, worker.sent, worker.contracts = maps.Clone(d.bases), maps.Clone(d.sent), maps.Clone(d.contracts)
 			worker.dirty, worker.failed = map[string]bool{}, nil
 			go func() {
 				restarted, err := worker.build(ctx, app)
-				done <- buildResult{app, worker, restarted, err}
+				builds <- buildEvent{app, worker, restarted, err}
 			}()
 		}
 	}
-	for launch(); len(running) > 0; launch() {
-		result := <-done
-		app, worker := result.app, result.worker
-		delete(running, app.Name)
-		if base, ok := worker.bases[app.Name]; ok {
-			d.bases[app.Name] = base
-		} else {
-			delete(d.bases, app.Name)
-		}
-		if sent, ok := worker.sent[app.Name]; ok {
-			d.sent[app.Name] = sent
-		} else {
-			delete(d.sent, app.Name)
-		}
-		if contract, ok := worker.contracts[app.Name]; ok {
-			_ = d.applyContract(app.Name, contract)
-		}
-		if result.restarted && ctx.Err() == nil {
-			d.readOutside(ctx, app)
-		}
-		if ctx.Err() != nil {
-			continue
-		}
-		if result.err == nil {
-			for _, user := range d.manifest.Apps {
-				if result.restarted && d.failed[user.Name] && slices.Contains(user.uses(), app.Name) {
-					d.dirty[user.Name] = true
+	for launch(); len(running) > 0 || len(reading) > 0; launch() {
+		select {
+		case ev := <-reads:
+			if reading[ev.name]--; reading[ev.name] == 0 {
+				delete(reading, ev.name)
+			}
+			if ctx.Err() == nil && ev.seq == latest[ev.name] {
+				_ = d.recordContract(ev.name, ev.contract)
+			}
+		case result := <-builds:
+			app, worker := result.app, result.worker
+			delete(running, app.Name)
+			if base, ok := worker.bases[app.Name]; ok {
+				d.bases[app.Name] = base
+			} else {
+				delete(d.bases, app.Name)
+			}
+			if sent, ok := worker.sent[app.Name]; ok {
+				d.sent[app.Name] = sent
+			} else {
+				delete(d.sent, app.Name)
+			}
+			if contract, ok := worker.contracts[app.Name]; ok {
+				_ = d.recordContract(app.Name, contract)
+			}
+			if ctx.Err() != nil {
+				continue
+			}
+			if result.restarted {
+				for _, name := range app.requires() {
+					if d.local(name) != nil {
+						continue
+					}
+					latest[name]++
+					seq := latest[name]
+					reading[name]++
+					go func() { reads <- readEvent{name, seq, d.read(ctx, name)} }()
 				}
 			}
-			continue
+			if result.err == nil {
+				for _, user := range d.manifest.Apps {
+					if result.restarted && d.failed[user.Name] && slices.Contains(user.uses(), app.Name) {
+						d.dirty[user.Name] = true
+					}
+				}
+				continue
+			}
+			deferred[app.Name] = result.err
 		}
-		if pending(app.Name) {
-			continue
-		}
-		d.failed[app.Name] = true
-		reason, output := result.err.Error(), ""
-		if failure, ok := errors.AsType[*httpError](result.err); ok && failure.Message != "" {
-			reason, output = failure.Message, failure.Output
-		}
-		d.output.failed(app.Name, reason, output)
 	}
 	clear(d.dirty)
 	if ctx.Err() != nil {
@@ -757,7 +795,7 @@ func (d *devLoop) build(ctx context.Context, app manifestApp) (restarted bool, e
 		restarted, err = restarted || again, alone
 	}
 	if _, runs := d.sent[app.Name]; restarted && runs && !app.resolved.Binding {
-		if unread := d.read(ctx, app.Name); unread != nil {
+		if unread := d.recordContract(app.Name, d.read(ctx, app.Name)); unread != nil {
 			delete(d.sent, app.Name)
 			err = cmp.Or(err, unread)
 		}
@@ -765,31 +803,7 @@ func (d *devLoop) build(ctx context.Context, app manifestApp) (restarted bool, e
 	return restarted, err
 }
 
-func (d *devLoop) readOutside(ctx context.Context, apps ...manifestApp) {
-	var names []string
-	for _, app := range apps {
-		for _, name := range app.requires() {
-			if d.local(name) == nil && !slices.Contains(names, name) {
-				names = append(names, name)
-			}
-		}
-	}
-	fetched := make([]heldContract, len(names))
-	var wg sync.WaitGroup
-	for i, name := range names {
-		wg.Go(func() { fetched[i] = d.fetchContract(ctx, name) })
-	}
-	wg.Wait()
-	for i, name := range names {
-		_ = d.applyContract(name, fetched[i])
-	}
-}
-
-func (d *devLoop) read(ctx context.Context, name string) error {
-	return d.applyContract(name, d.fetchContract(ctx, name))
-}
-
-func (d *devLoop) fetchContract(ctx context.Context, name string) (next heldContract) {
+func (d *devLoop) read(ctx context.Context, name string) (next heldContract) {
 	if next.served, next.err = d.manager.appContract(ctx, d.session.Name, name); next.err == nil {
 		next.document, next.err = next.served.Document(name)
 	}
@@ -799,7 +813,7 @@ func (d *devLoop) fetchContract(ctx context.Context, name string) (next heldCont
 	return next
 }
 
-func (d *devLoop) applyContract(name string, next heldContract) error {
+func (d *devLoop) recordContract(name string, next heldContract) error {
 	last := d.contracts[name]
 	if next.err != nil {
 		last.err = next.err

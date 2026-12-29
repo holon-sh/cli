@@ -20,7 +20,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -55,7 +54,6 @@ type reloadFixture struct {
 	ready, ambiguous, failSave bool
 	puts                       []http.HandlerFunc // answer the next uploads in the registry's place
 	reload                     http.HandlerFunc   // answers the next reload in the pod's place
-	onReload                   func(context.Context, sentSource)
 	runs                       func(sentSource) bool
 	outage                     map[string]bool
 	outside                    string
@@ -242,12 +240,6 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 		sent.files = map[string][]byte{}
 		for name, entry := range sent.tree {
 			sent.files[name] = entry.held
-		}
-		f.mu.Lock()
-		onReload := f.onReload
-		f.mu.Unlock()
-		if onReload != nil {
-			onReload(r.Context(), sent)
 		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -786,15 +778,49 @@ func TestDevFindsOutWhetherPodsTakeABase(t *testing.T) {
 }
 
 func TestDevSavesCostLittle(t *testing.T) {
-	withReload(t, true, []map[string]string{pagedApp, {"alpha/docs/image.png": noise(1024)}}, func(t *testing.T, f *reloadFixture) {
-		for _, content := range []string{"second", "third"} {
-			// The base is from before the page's client was generated, so each save sends that too. It waits for the debounce
-			// and then only for the reload, not for the end of the session read that it cuts short.
-			made := f.requested(func() { f.save(map[string]string{"alpha/ui/index.html": content}, "alpha: ready in 1.0 s") })
-			if len(made) != 1 || made[0].what != "POST source 200" || made[0].after != 50*time.Millisecond || made[0].size > 4<<10 {
-				t.Errorf("a save of one short file made the requests %+v", made)
+	t.Run("one page file", func(t *testing.T) {
+		withReload(t, true, []map[string]string{pagedApp, {"alpha/docs/image.png": noise(1024)}}, func(t *testing.T, f *reloadFixture) {
+			for _, content := range []string{"second", "third"} {
+				// The base is from before the page's client was generated, so each save sends that too. It waits for the debounce
+				// and then only for the reload, not for the end of the session read that it cuts short.
+				made := f.requested(func() { f.save(map[string]string{"alpha/ui/index.html": content}, "alpha: ready in 1.0 s") })
+				if len(made) != 1 || made[0].what != "POST source 200" || made[0].after != 50*time.Millisecond || made[0].size > 4<<10 {
+					t.Errorf("a save of one short file made the requests %+v", made)
+				}
 			}
-		}
+		})
+	})
+	t.Run("independent apps reload concurrently", func(t *testing.T) {
+		withReload(t, true, []map[string]string{
+			{
+				manifestFileName:     gammaManifest + "- name: beta\n  path: ./shared\n- name: delta\n  path: ./shared\n",
+				"alpha/server.json":  serverJSON("alpha", `"requires":{"linear":{}}`),
+				"gamma/server.json":  serverJSON("gamma", `"requires":{"beta":{}}`),
+				"gamma/server.ts":    "import { apps } from \"#holon-sh\";\nimport { McpServer } from \"@modelcontextprotocol/server\";\n",
+				"gamma/package.json": `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`,
+			},
+			pythonApp("shared", "beta", ""),
+		}, func(t *testing.T, f *reloadFixture) {
+			made := f.requested(func() {
+				f.save(map[string]string{"alpha/tools.py": "second", "shared/tools.py": "second"}, "gamma: ready")
+			})
+			var reloads []time.Duration
+			for _, r := range made {
+				if r.what == "POST source 200" {
+					reloads = append(reloads, r.after)
+				}
+			}
+			slices.Sort(reloads)
+			want := []time.Duration{devDebounce, devDebounce, devDebounce + 2*roundTrip, devDebounce + 2*roundTrip}
+			if !slices.Equal(reloads, want) {
+				t.Fatalf("reload start times = %v, want %v (requests=%+v)", reloads, want, made)
+			}
+			f.lock(func() {
+				if !hasClient(f.running["gamma"].files, "generated/holon-sh", "lookup_second") {
+					t.Fatalf("gamma lacked beta's generated client")
+				}
+			})
+		})
 	})
 }
 
@@ -1168,78 +1194,6 @@ func TestDevContractErrorDoesNotBlockIndependentApp(t *testing.T) {
 		}
 		if strings.Contains(f.stdout.String(), "\nReady\n") {
 			t.Fatalf("session printed Ready while catalog failed to start: stdout=%q", f.stdout.String())
-		}
-	})
-}
-
-func TestDevSyncsIndependentAppsConcurrently(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		tsApp := func(dir, holon string) map[string]string {
-			files := map[string]string{
-				dir + "/server.ts":    "import { apps } from \"#holon-sh\";\nimport { McpServer } from \"@modelcontextprotocol/server\";\n",
-				dir + "/package.json": `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`,
-				dir + "/tools.py":     "first",
-			}
-			if holon != "" {
-				files[dir+"/server.json"] = serverJSON(dir, holon)
-			}
-			return files
-		}
-		f := newReloadFixture(t, true, map[string]string{
-			manifestFileName:       gammaManifest + "- name: beta\n  path: ./shared\n- name: delta\n  path: ./shared\n",
-			"alpha/server.py":      "import mcp\nfrom holon.apps import apps\n",
-			"alpha/tools.py":       "first",
-			"alpha/pyproject.toml": alphaProject + "dependencies = [\"holon-sh\"]\n",
-			"alpha/uv.lock":        alphaLock,
-		}, tsApp("shared", ""), tsApp("gamma", `"requires":{"alpha":{}}`))
-		var sharedStarted, gammaStarted chan struct{}
-		var closeShared, closeGamma func()
-		var alphaSeen, sharedSeen, sharedInFlight atomic.Int32
-		var tool string
-		arm := func(want string) {
-			sharedStarted, gammaStarted, tool = make(chan struct{}), make(chan struct{}), want
-			closeShared, closeGamma = sync.OnceFunc(func() { close(sharedStarted) }), sync.OnceFunc(func() { close(gammaStarted) })
-			alphaSeen.Store(0)
-			sharedSeen.Store(0)
-		}
-		await := func(ctx context.Context, ch <-chan struct{}, msg string) {
-			select {
-			case <-ch:
-			case <-ctx.Done():
-			case <-time.After(10 * time.Second):
-				t.Error(msg)
-			}
-		}
-		arm("lookup_first")
-		f.onReload = func(ctx context.Context, s sentSource) {
-			switch s.App {
-			case "alpha":
-				if alphaSeen.Add(1) == 1 {
-					await(ctx, sharedStarted, "alpha did not overlap with independent app")
-				}
-			case "beta", "delta":
-				if sharedInFlight.Add(1) > 1 {
-					t.Error("apps sharing a source directory overlapped")
-				}
-				defer sharedInFlight.Add(-1)
-				if sharedSeen.Add(1) == 1 {
-					closeShared()
-					await(ctx, gammaStarted, "gamma did not start while unrelated app was in flight")
-				}
-			case "gamma":
-				if !hasClient(s.files, "generated/holon-sh", tool) {
-					t.Errorf("gamma lacked alpha's generated client for %s", tool)
-				}
-				closeGamma()
-			}
-		}
-		f.start()
-		defer func() { _ = f.stop() }()
-		f.watching()
-		arm("lookup_second")
-		f.save(map[string]string{"alpha/tools.py": "second", "shared/tools.py": "second"}, "gamma: ready")
-		if !strings.Contains(f.stdout.String(), "\nReady\n") || strings.Contains(f.stderr.String(), "failed") {
-			t.Fatalf("stdout=%q stderr=%q", f.stdout.String(), f.stderr.String())
 		}
 	})
 }
