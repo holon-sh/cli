@@ -483,17 +483,9 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 			if _, err := pathAppConsumer(*app); err != nil {
 				return protocol.AppsRequest{}, err
 			}
-			if err := checkSourceContext(*app, parent); err != nil {
-				return protocol.AppsRequest{}, err
-			}
-			fsys, err := typegen.ValidateSource(app.Name, app.Path)
-			if err == nil {
-				_, err = hookartifact.Discover(fsys)
-			}
-			if err == nil {
-				err = checkSourceEntryFS(*app, fsys)
-			}
-			if err != nil {
+			if err := checkSource(*app, parent, func() (fs.FS, error) {
+				return typegen.ValidateSource(app.Name, app.Path)
+			}); err != nil {
 				return protocol.AppsRequest{}, err
 			}
 		}
@@ -562,18 +554,13 @@ func prepareContracts(ctx context.Context, apps []manifestApp, deployed []protoc
 		if options.manager.info.ImageRepositoryPrefix != "" {
 			return nil, fmt.Errorf("%s: holon deploy builds source apps in the installation's registry, which this installation turns off; ship it as an image: app", app.Name)
 		}
-		if err := checkSourceContext(*app, bs.snapDir); err != nil {
-			return nil, err
-		}
 		root := filepath.Join(bs.snapDir, "sources", app.Name)
-		fp, err := typegen.SnapshotSource(app.Name, app.Path, root)
-		if err == nil {
-			_, err = hookartifact.Discover(os.DirFS(root))
-		}
-		if err == nil {
-			err = checkSourceEntry(*app, root)
-		}
-		if err != nil {
+		var fp string
+		if err := checkSource(*app, bs.snapDir, func() (fs.FS, error) {
+			var err error
+			fp, err = typegen.SnapshotSource(app.Name, app.Path, root)
+			return os.DirFS(root), err
+		}); err != nil {
 			return nil, err
 		}
 		bs.sources[app.Name] = &sourceBuild{app: app, root: root, fingerprint: fp}
@@ -1062,11 +1049,21 @@ func snapshotSource(app manifestApp, destination string) (string, error) {
 	return typegen.SnapshotSource(app.Name, app.Path, destination)
 }
 
-func checkSourceEntry(app manifestApp, root string) error {
-	return checkSourceEntryFS(app, os.DirFS(root))
+func checkSource(app manifestApp, snapDir string, open func() (fs.FS, error)) error {
+	if err := checkSourceContext(app, snapDir); err != nil {
+		return err
+	}
+	fsys, err := open()
+	if err == nil {
+		_, err = hookartifact.Discover(fsys)
+	}
+	if err == nil {
+		err = checkSourceEntry(app, fsys)
+	}
+	return err
 }
 
-func checkSourceEntryFS(app manifestApp, fsys fs.FS) error {
+func checkSourceEntry(app manifestApp, fsys fs.FS) error {
 	entry, err := typegen.SourceEntryFS(fsys)
 	if err != nil {
 		return err

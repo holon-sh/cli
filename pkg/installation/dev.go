@@ -778,7 +778,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 		}
 		fp += fmt.Sprint(prepared.Metadata()[app.Name].Requires)
 	}
-	if err := checkSourceEntry(app, root); err != nil {
+	if err := checkSourceEntry(app, os.DirFS(root)); err != nil {
 		return false, err
 	}
 	steps, err := recipe.Read(os.DirFS(root), recipe.Development)

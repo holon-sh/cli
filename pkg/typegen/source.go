@@ -757,7 +757,7 @@ func (s *SourceRules) Ignored(p string, dir bool) (ignored, below bool, err erro
 	return ignored, ignored && !s.docker.Exclusions(), err
 }
 
-func walkSource(name, dir string, visit func(p, rel string, item fs.DirEntry, link string, file *os.File) error) (string, error) {
+func walkSource(name, dir string, visit func(rel string, item fs.DirEntry, link string, file *os.File) error) (string, error) {
 	info, err := os.Lstat(dir)
 	if err != nil {
 		return "", fmt.Errorf("build context for %s: %w", name, err)
@@ -787,7 +787,7 @@ func walkSource(name, dir string, visit func(p, rel string, item fs.DirEntry, li
 		rel, _ := filepath.Rel(root, p)
 		switch mode := item.Type(); {
 		case item.IsDir():
-			return visit(p, rel, item, "", nil)
+			return visit(rel, item, "", nil)
 		case mode&os.ModeSymlink != 0:
 			resolved, err := filepath.EvalSymlinks(p)
 			if err != nil {
@@ -806,7 +806,7 @@ func walkSource(name, dir string, visit func(p, rel string, item fs.DirEntry, li
 				return fmt.Errorf("source symlink targets an excluded file: %s", rel)
 			}
 			link, _ := filepath.Rel(filepath.Dir(p), resolved)
-			return visit(p, rel, item, link, nil)
+			return visit(rel, item, link, nil)
 		case !mode.IsRegular():
 			return fmt.Errorf("unsupported source entry: %s", rel)
 		default:
@@ -815,77 +815,60 @@ func walkSource(name, dir string, visit func(p, rel string, item fs.DirEntry, li
 				return err
 			}
 			defer file.Close()
-			return visit(p, rel, item, "", file)
+			return visit(rel, item, "", file)
 		}
 	})
 }
 
 type filteredFS struct {
-	root string
 	fsys fs.ReadLinkFS
 	kept map[string]bool
 }
 
-func (f filteredFS) has(name string) bool {
-	if name == "." || f.kept[name] {
-		return true
+func (f filteredFS) lookup(name string) (exists, live bool) {
+	if live, exists = f.kept[name]; exists {
+		return true, live
 	}
 	info, err := f.fsys.Lstat(name)
 	if err != nil {
-		return false
+		return false, false
 	}
-	if dir := path.Dir(name); dir != "." && !f.has(dir) {
-		return false
+	if _, dirLive := f.lookup(path.Dir(name)); !dirLive {
+		return false, false
 	}
-	for k := range f.kept {
+	for k, ok := range f.kept {
 		if strings.EqualFold(path.Base(k), path.Base(name)) {
 			if ki, err := f.fsys.Lstat(k); err == nil && os.SameFile(info, ki) {
-				return true
+				return true, ok
 			}
 		}
 	}
-	return false
-}
-
-func (f filteredFS) resolved(name string) bool {
-	if !f.has(name) {
-		return false
-	}
-	info, err := f.fsys.Lstat(name)
-	if err != nil || info.Mode()&os.ModeSymlink == 0 {
-		return true
-	}
-	target, err := filepath.EvalSymlinks(filepath.Join(f.root, filepath.FromSlash(name)))
-	if err != nil {
-		return false
-	}
-	rel, err := filepath.Rel(f.root, target)
-	return err == nil && filepath.IsLocal(rel) && f.has(filepath.ToSlash(rel))
+	return false, false
 }
 
 func (f filteredFS) Open(name string) (fs.File, error) {
-	if !f.resolved(name) {
+	if _, live := f.lookup(name); !live {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
 	}
 	return f.fsys.Open(name)
 }
 
 func (f filteredFS) Lstat(name string) (fs.FileInfo, error) {
-	if !f.has(name) {
+	if exists, _ := f.lookup(name); !exists {
 		return nil, &fs.PathError{Op: "lstat", Path: name, Err: fs.ErrNotExist}
 	}
 	return f.fsys.Lstat(name)
 }
 
 func (f filteredFS) ReadLink(name string) (string, error) {
-	if !f.has(name) {
+	if exists, _ := f.lookup(name); !exists {
 		return "", &fs.PathError{Op: "readlink", Path: name, Err: fs.ErrNotExist}
 	}
 	return f.fsys.ReadLink(name)
 }
 
 func (f filteredFS) ReadDir(name string) ([]fs.DirEntry, error) {
-	if !f.resolved(name) {
+	if _, live := f.lookup(name); !live {
 		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrNotExist}
 	}
 	entries, err := fs.ReadDir(f.fsys, name)
@@ -893,19 +876,24 @@ func (f filteredFS) ReadDir(name string) ([]fs.DirEntry, error) {
 		return nil, err
 	}
 	return slices.DeleteFunc(entries, func(e fs.DirEntry) bool {
-		return !f.has(path.Join(name, e.Name()))
+		exists, _ := f.lookup(path.Join(name, e.Name()))
+		return !exists
 	}), nil
 }
 
 func ValidateSource(name, dir string) (fs.FS, error) {
-	kept := map[string]bool{}
-	root, err := walkSource(name, dir, func(_, rel string, _ fs.DirEntry, _ string, _ *os.File) error {
+	kept := map[string]bool{".": true}
+	var links [][2]string
+	root, err := walkSource(name, dir, func(rel string, _ fs.DirEntry, link string, _ *os.File) error {
 		if rel == "." || rel == dockerignoreFile {
 			return nil
 		}
 		slash := filepath.ToSlash(rel)
 		kept[slash] = true
-		for d := path.Dir(slash); d != "." && !kept[d]; d = path.Dir(d) {
+		if link != "" {
+			links = append(links, [2]string{slash, path.Join(path.Dir(slash), filepath.ToSlash(link))})
+		}
+		for d := path.Dir(slash); !kept[d]; d = path.Dir(d) {
 			kept[d] = true
 		}
 		return nil
@@ -913,12 +901,16 @@ func ValidateSource(name, dir string) (fs.FS, error) {
 	if err != nil {
 		return nil, err
 	}
-	return filteredFS{root, os.DirFS(root).(fs.ReadLinkFS), kept}, nil
+	f := filteredFS{os.DirFS(root).(fs.ReadLinkFS), kept}
+	for _, link := range links {
+		_, kept[link[0]] = f.lookup(link[1])
+	}
+	return f, nil
 }
 
 func SnapshotSource(name, dir, destination string) (string, error) {
 	hash := sha256.New()
-	_, err := walkSource(name, dir, func(_, rel string, item fs.DirEntry, link string, input *os.File) error {
+	_, err := walkSource(name, dir, func(rel string, item fs.DirEntry, link string, input *os.File) error {
 		target, write := filepath.Join(destination, rel), destination != "" && rel != dockerignoreFile
 		info, err := item.Info()
 		if err != nil {
