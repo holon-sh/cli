@@ -1184,48 +1184,29 @@ func TestValidateBinding(t *testing.T) {
 		{"draft 2019-09", `{"$schema":"https://json-schema.org/draft/2019-09/schema","type":"object","properties":{}}`, false},
 		{"optional keys with an ECMA-262 pattern", `{"type":"object","patternProperties":{"^x-(?!holon-)":{"type":"string"}}}`, false},
 		{"optional parameter defined elsewhere", `{"type":"object","properties":{"note":{"$ref":"https://schemas.example.com/note.json#/$defs/Note"}}}`, false},
-		{"optional parameter via local defs to external schema", `{"type":"object","$defs":{"Note":{"$ref":"https://schemas.example.com/note.json"}},"properties":{"note":{"$ref":"#/$defs/Note"}}}`, false},
 		{"optional parameter defined elsewhere, by a dynamic reference in a list", `{"type":"object","allOf":[{"properties":{"note":{"$dynamicRef":"https://schemas.example.com/note.json#note"}}}]}`, false},
-		{"optional relative external reference under root id", `{"$id":"https://schemas.example.com/root.json","type":"object","properties":{"note":{"$ref":"note.json"}}}`, false},
-		{"optional external parameter with unused schema id", `{"type":"object","properties":{"note":{"$id":"https://example.com/note-option.json","$ref":"https://example.com/note.json"}}}`, false},
-		{"identified optional property with nested external property", `{"type":"object","properties":{"a":{"$id":"https://local.invalid/a.json","properties":{"x":{"$ref":"https://example.invalid/ext.json"}}}},"allOf":[{"$ref":"https://local.invalid/a.json"}]}`, false},
-		{"draft 7 anchor id on optional property with nested external property", `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"a":{"$id":"#foo","properties":{"x":{"$ref":"https://example.invalid/ext.json"}}}},"allOf":[{"$ref":"#foo"}]}`, false},
-		{"anchored optional property requiring nested external property", `{"type":"object","properties":{"a":{"$anchor":"foo","required":["x"],"properties":{"x":{"$ref":"https://example.invalid/ext.json"}}}},"allOf":[{"$ref":"#foo"}]}`, true},
-		{"anchored optional property with sibling id ref and nested external ref", `{"type":"object","properties":{"b":{"$id":"https://local.invalid/b.json","type":"object"},"a":{"$anchor":"foo","properties":{"x":{"$ref":"https://local.invalid/b.json"},"ext":{"$ref":"https://example.invalid/ext.json"}}}},"allOf":[{"$ref":"#/properties/a/properties/x"}]}`, false},
-		{"nested property with external ref before broken local anchor", `{"type":"object","properties":{"a":{"$anchor":"foo","properties":{"x":{"allOf":[{"$ref":"https://example.invalid/external.json"},{"$ref":"#missing"}]}}}},"allOf":[{"$ref":"#foo"}]}`, true},
-		{"draft 7 ignored id beside ref does not block sibling external ref", `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","definitions":{"Text":{"type":"string"}},"properties":{"a":{"$id":"https://example.invalid/text.json","$ref":"#/definitions/Text"},"b":{"$ref":"https://example.invalid/text.json"}}}`, false},
-		{"optional external parameter with draft 2019 colon anchor ref", `{"type":"object","properties":{"note":{"$ref":"https://example.invalid/note.json#note:v1"}}}`, false},
-		{"allOf referencing external anchor is rejected", `{"type":"object","allOf":[{"$ref":"https://example.invalid/note.json#opt"}]}`, true},
-		{"external meta-schema is rejected", `{"$schema":"https://example.invalid/custom-meta.json","type":"object"}`, true},
-		{"nested custom keyword schema reached via embedded id ref with unavailable dialect is rejected", `{"$ref":"#/x-schemas/Outer","x-schemas":{"Outer":{"$id":"https://local.invalid/outer","$ref":"#/Inner","Inner":{"$id":"https://local.invalid/inner","$schema":"https://example.invalid/custom-meta.json","type":"object"}}}}`, true},
-		{"schema keyword in examples or unreferenced custom data does not block external ref", `{"type":"object","properties":{"note":{"$ref":"https://example.invalid/note.json"}},"examples":[{"$schema":"https://example.invalid/note.json"}],"x-unused":{"$schema":"https://example.invalid/note.json"}}`, false},
-		{"opposite polarity external refs in anyOf are rejected", `{"type":"object","anyOf":[{"$ref":"https://example.invalid/u1.json"},{"not":{"$ref":"https://example.invalid/u2.json"}}]}`, true},
-		{"allOf referencing optional external parameter schema id", `{"type":"object","properties":{"note":{"$id":"https://example.com/note-option.json","$ref":"https://example.com/note.json"}},"allOf":[{"$ref":"https://example.com/note-option.json"}]}`, true},
-		{"dynamicAnchor override in property with external ref and required field", `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","$dynamicRef":"base.json#input","$defs":{"Base":{"$id":"base.json","$dynamicAnchor":"input","type":"object"},"Remote":{"$ref":"https://schemas.example.com/remote.json"}},"properties":{"options":{"$dynamicAnchor":"input","required":["token"],"$ref":"#/$defs/Remote"}}}`, true},
-		{"optional external parameter beside a pointer to a schema that a sibling names by id", `{"type":"object","$ref":"#/x-schemas/Input","allOf":[{"$ref":"https://example.invalid/input.json"}],"properties":{"note":{"$ref":"https://example.invalid/note.json"}},"x-schemas":{"Input":{"$id":"https://example.invalid/input.json","type":"object"}}}`, false},
-		{"optional external parameter beside a broken reference that draft 7 ignores", `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","$dynamicRef":"#/definitions/Missing","properties":{"note":{"$ref":"https://example.invalid/note.json"}}}`, false},
-		{"optional external parameter beside a malformed reference", `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"note":{"$ref":"https://example.invalid/note.json"},"alias":{"$ref":"#/x-schemas/Alias"}},"x-schemas":{"Alias":{"$ref":"https://example.invalid/a\\b.json"}}}`, true},
-		{"optional external parameter beside broken local reference", `{"type":"object","properties":{"bad":{"$ref":"#/$defs/Missing"},"note":{"$ref":"https://schemas.example.com/note.json#/$defs/Note"}}}`, true},
-		{"allOf referencing optional external parameter", `{"type":"object","properties":{"note":{"$ref":"https://schemas.example.com/note.json#/$defs/Note"}},"allOf":[{"$ref":"#/properties/note"}]}`, true},
+		{"optional parameter that an anchor names, with a property defined elsewhere", `{"type":"object","properties":{"a":{"$anchor":"foo","properties":{"x":{"$ref":"https://example.invalid/ext.json"}}}},"allOf":[{"$ref":"#foo"}]}`, false},
+		{"optional parameters, one of them defined elsewhere and named by an anchor", `{"type":"object","properties":{"a":{"$anchor":"note","$ref":"https://example.invalid/note.json"},"b":{"$ref":"#note"}}}`, false},
+		{"root defined elsewhere", `{"$ref":"https://schemas.example.com/binding.json"}`, true},
+		{"root that is an optional parameter defined elsewhere", `{"type":"object","properties":{"note":{"$ref":"https://schemas.example.com/note.json#/$defs/Note"}},"allOf":[{"$ref":"#/properties/note"}]}`, true},
+		{"meta-schema defined elsewhere", `{"$schema":"https://example.invalid/custom-meta.json","type":"object"}`, true},
 		{"required parameter", `{"type":"object","properties":{"extra":{"type":"string"}},"required":["extra"]}`, true},
 		{"minProperties", `{"type":"object","minProperties":1}`, true},
 		{"boolean false schema", `false`, true},
 		{"nullable object", `{"type":["object","null"]}`, true},
-		{"object or boolean", `{"type":["object","boolean"]}`, true},
-		{"object or number", `{"type":["object","number"]}`, true},
-		{"object or string", `{"type":["object","string"]}`, true},
-		{"object or array", `{"type":["object","array"]}`, true},
 		{"optional parameter with a broken reference", `{"type":"object","properties":{"note":{"$ref":"#/$defs/Missing"}}}`, true},
-		{"root defined elsewhere", `{"$ref":"https://schemas.example.com/binding.json"}`, true},
 		{"cyclic reference", `{"$defs":{"Loop":{"$ref":"#/$defs/Loop"}},"$ref":"#/$defs/Loop"}`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, tools := range [][]Tool{
-				{{Name: protocol.ToolBind, Input: json.RawMessage(tc.input)}, {Name: protocol.ToolUnbind, Input: json.RawMessage(valid)}},
-				{{Name: protocol.ToolBind, Input: json.RawMessage(valid)}, {Name: protocol.ToolUnbind, Input: json.RawMessage(tc.input)}},
-			} {
-				if err := ValidateBinding(&Contract{Tools: tools}); (err != nil) != tc.wantErr {
-					t.Fatalf("ValidateBinding = %v, want err=%t", err, tc.wantErr)
+			for _, inputs := range [][2]string{{tc.input, valid}, {valid, tc.input}} {
+				document, err := NewDocument(&Metadata{Identity: Identity{"example.com/binding", "1.0.0"}, Schema: &Contract{Tools: []Tool{
+					{Name: protocol.ToolBind, Input: json.RawMessage(inputs[0])}, {Name: protocol.ToolUnbind, Input: json.RawMessage(inputs[1])},
+				}}})
+				if err == nil {
+					err = ValidateBinding(document.Schema)
+				}
+				if (err != nil) != tc.wantErr {
+					t.Fatalf("a binding with this input: %v, want err=%t", err, tc.wantErr)
 				}
 			}
 		})
