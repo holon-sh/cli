@@ -1012,8 +1012,8 @@ func TestEndpointResolution(t *testing.T) {
 	follow := &http.Client{Transport: client.Transport, CheckRedirect: func(*http.Request, []*http.Request) error { return nil }}
 	must(ResolveDocument(t.Context(), Source{Alias: "docs", Server: Endpoint("https://named.example")}, Options{HTTPClient: follow}))(t)
 
-	if _, err := ResolveDocument(t.Context(), Source{Alias: "signed", Server: Endpoint("http://orders.example")}, Options{HTTPClient: client}); err == nil {
-		t.Fatal("ResolveDocument sent a token without HTTPS")
+	if _, err := ResolveDocument(t.Context(), Source{Alias: "signed", Server: Endpoint("http://other.example")}, Options{HTTPClient: client}); err == nil {
+		t.Fatal("ResolveDocument used an endpoint without HTTPS for a token")
 	}
 
 	meta := must(ResolveDocument(t.Context(), Source{Server: Endpoint("https://live.example")}, Options{HTTPClient: client}))(t)
