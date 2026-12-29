@@ -612,7 +612,7 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 			seen, denied := answer, manager.authorizeOperation(ctx, answer.SessionResponse)
 			answer, readErr = manager.awaitSession(ctx, name, seen.Revision)
 			if denied != nil && seen.Lifecycle.Phase == "WaitingForAuthorization" && answer.Revision == seen.Revision {
-				readErr = denied
+				readErr = cmp.Or(readErr, denied)
 			}
 		}
 		latest := answer.SessionResponse

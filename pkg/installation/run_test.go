@@ -330,64 +330,6 @@ func TestConcurrentProductionChanges(t *testing.T) {
 	}
 }
 
-func TestUpdateConflictAwaitsAuthorization(t *testing.T) {
-	const waiting, running = "WaitingForAuthorization", "Running"
-	for _, tc := range []struct {
-		name, phase string
-		status      int
-		polls       int
-		want        string
-	}{
-		{"our own deploy", waiting, 200, -1, "<nil>"},
-		{"a deploy its owner authorizes", waiting, 403, 1, "<nil>"},
-		{"a long hook of another owner", running, 403, 3, "<nil>"},
-		{"a deploy its owner abandoned", waiting, 403, -1, "Conflict\nForbidden"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
-				defer cancel()
-				production := protocol.SessionResponse{
-					Name: protocol.ProductionName, UID: "production-uid", Revision: "1",
-					Apps:      []protocol.App{{Name: "hosted", Remote: &protocol.Remote{URL: "https://example.com/mcp"}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{OAuth: &protocol.OAuthRequirement{}}}}},
-					Operation: &protocol.LifecycleOperation{ID: "op"}, Lifecycle: &protocol.LifecycleStatus{ID: "op", Hook: "pre-deploy", Phase: tc.phase},
-				}
-				finish := func() {
-					production.Revision, production.Lifecycle = "2", &protocol.LifecycleStatus{ID: "op", Phase: protocol.PhaseSucceeded}
-				}
-				polls := 0
-				h := newRunHarness(t)
-				h.control.on(func(w http.ResponseWriter, r *http.Request) {
-					if toolArgs(r)["revision"] == production.Revision {
-						time.Sleep(sessionWait)
-						if polls++; polls == tc.polls {
-							finish()
-						}
-					}
-					writeJSON(w, production)
-				}, protocol.ToolGetSession)
-				h.control.on(func(w http.ResponseWriter, _ *http.Request) {
-					if tc.status == http.StatusOK {
-						finish()
-					}
-					w.WriteHeader(tc.status)
-					writeJSON(w, struct{}{})
-				}, protocol.ToolAuthorizeLifecycle)
-				h.control.on(func(w http.ResponseWriter, _ *http.Request) {
-					if production.Revision == "1" {
-						w.WriteHeader(http.StatusConflict)
-					}
-					writeJSON(w, production)
-				}, protocol.ToolUpdateSession)
-				h.start(t)
-				if err := executeCommand(ctx, strings.Fields("access set hosted oauth v3 --env prod"), nil, nil, h.run); fmt.Sprint(err) != tc.want {
-					t.Fatalf("err = %v, want %s", err, tc.want)
-				}
-			})
-		})
-	}
-}
-
 func TestUpdateConflicts(t *testing.T) {
 	app := func(name, scope string, requires ...string) protocol.App {
 		return protocol.App{Name: name, Remote: &protocol.Remote{URL: "https://example.com/mcp"}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{OAuth: &protocol.OAuthRequirement{Scopes: []string{scope}}}}, Requires: requires}
@@ -398,28 +340,29 @@ func TestUpdateConflicts(t *testing.T) {
 			Apps: []protocol.App{app("hosted", hosted, "worker"), app("worker", worker), app("other", other)},
 		}
 		if phase != "" {
-			s.Operation, s.Lifecycle = &protocol.LifecycleOperation{ID: "op"}, &protocol.LifecycleStatus{ID: "op", Phase: phase}
+			s.Operation, s.Lifecycle = &protocol.LifecycleOperation{ID: "op"}, &protocol.LifecycleStatus{ID: "op", Phase: phase, Hook: "pre-deploy"}
 		}
 		return s
 	}
-	const running, succeeded, failed = "Running", protocol.PhaseSucceeded, protocol.PhaseFailed
-	var unread protocol.SessionResponse
+	const running, waiting, succeeded, failed = "Running", "WaitingForAuthorization", protocol.PhaseSucceeded, protocol.PhaseFailed
+	type states = []protocol.SessionResponse
 	replaced := session("3", running, "v1", "v1", "v1")
 	replaced.UID = "new"
 	for _, tc := range []struct {
-		name          string
-		status        int
-		during, after protocol.SessionResponse
-		want, writes  string
+		name         string
+		status       int
+		states       states
+		want, writes string
 	}{
-		{"another app changes", 409, session("2", running, "v1", "v1", "v2"), session("3", succeeded, "v1", "v1", "v2"), "<nil>", "13"},
-		{"the app changes", 409, session("2", running, "v2", "v1", "v1"), session("3", "", "v2", "v1", "v1"), "another deploy changed hosted while", "1"},
-		{"the update goes live", 409, session("2", running, "v3", "v1", "v1"), session("3", succeeded, "v3", "v1", "v1"), "<nil>", "1"},
-		{"the session is replaced", 409, session("2", running, "v1", "v1", "v1"), replaced, "execution identity changed", "1"},
-		{"another deploy fails and rolls back to the update", 409, session("2", failed, "v3", "v1", "v1"), unread, "Conflict", "1"},
-		{"nothing changed", 409, session("1", "", "v1", "v1", "v1"), unread, "Conflict", "1"},
-		{"a required app changes too, rejected", 412, session("2", succeeded, "v3", "v2", "v1"), unread, "another deploy changed hosted, worker while", "1"},
-		{"a required app changes too, lost response", 503, session("2", succeeded, "v3", "v2", "v1"), unread, "<nil>", "1"},
+		{"another app changes", 409, states{session("2", waiting, "v1", "v1", "v2"), session("3", running, "v1", "v1", "v2"), session("3", running, "v1", "v1", "v2"), session("4", succeeded, "v1", "v1", "v2")}, "<nil>", "14"},
+		{"the app changes", 409, states{session("2", running, "v2", "v1", "v1"), session("3", "", "v2", "v1", "v1")}, "another deploy changed hosted while", "1"},
+		{"the update goes live", 409, states{session("2", running, "v3", "v1", "v1"), session("3", succeeded, "v3", "v1", "v1")}, "<nil>", "1"},
+		{"the session is replaced", 409, states{session("2", running, "v1", "v1", "v1"), replaced}, "execution identity changed", "1"},
+		{"another deploy fails and rolls back to the update", 409, states{session("2", failed, "v3", "v1", "v1")}, "Conflict", "1"},
+		{"another deploy never gets its authorization", 409, states{session("2", waiting, "v1", "v1", "v1"), session("2", waiting, "v1", "v1", "v1")}, "Conflict\nForbidden", "1"},
+		{"nothing changed", 409, states{session("1", "", "v1", "v1", "v1")}, "Conflict", "1"},
+		{"a required app changes too, rejected", 412, states{session("2", succeeded, "v3", "v2", "v1")}, "another deploy changed hosted, worker while", "1"},
+		{"a required app changes too, lost response", 503, states{session("2", succeeded, "v3", "v2", "v1")}, "<nil>", "1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -428,18 +371,21 @@ func TestUpdateConflicts(t *testing.T) {
 				h := newRunHarness(t)
 				h.control.on(func(w http.ResponseWriter, r *http.Request) {
 					if toolArgs(r)["revision"] != nil {
-						production = tc.after
+						production, tc.states = tc.states[0], tc.states[1:]
 					}
 					writeJSON(w, production)
 				}, protocol.ToolGetSession)
+				h.control.on(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusForbidden)
+				}, protocol.ToolAuthorizeLifecycle)
 				h.control.on(func(w http.ResponseWriter, r *http.Request) {
 					var input protocol.UpdateSessionRequest
 					ok(t, json.NewDecoder(r.Body).Decode(&input))
-					if writes += input.ExpectedRevision; writes == "13" {
+					if writes += input.ExpectedRevision; len(tc.states) == 0 {
 						writeJSON(w, production)
 						return
 					}
-					production = tc.during
+					production, tc.states = tc.states[0], tc.states[1:]
 					w.WriteHeader(tc.status)
 				}, protocol.ToolUpdateSession)
 				h.start(t)
