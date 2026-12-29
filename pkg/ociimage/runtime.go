@@ -83,11 +83,13 @@ func AdaptRuntime(ctx context.Context, repository oras.Target, image *Image, opt
 	if image.Config == nil {
 		return errors.New("image has no runtime configuration")
 	}
-	if args := slices.Concat(image.Config.Entrypoint, image.Config.Cmd); len(args) == 0 || args[0] == "" {
+	entrypoint, cmd := stripTiniCommand(image.Config.Entrypoint, image.Config.Cmd)
+	if args := slices.Concat(entrypoint, cmd); len(args) == 0 || args[0] == "" {
 		return errors.New("stdio image has no executable entrypoint or command")
 	}
 	launcher := []string{BridgePath, "serve", "--listen", ":3000", "--protocol-version", mcpbridge.ProtocolVersion, "--allow-origin", options.Origin, "--"}
-	image.Config.Entrypoint = append(launcher, image.Config.Entrypoint...)
+	image.Config.Entrypoint = append(launcher, entrypoint...)
+	image.Config.Cmd = cmd
 	image.Config.StopSignal = "SIGTERM"
 	if image.Config.Labels == nil {
 		image.Config.Labels = map[string]string{}
@@ -105,6 +107,40 @@ func AdaptRuntime(ctx context.Context, repository oras.Target, image *Image, opt
 	}
 	image.AppendLayer(layer, payload.diffID, "holon stdio bridge")
 	return nil
+}
+
+// stripTiniCommand removes a leading tini or tini-static init wrapper and its
+// getopt options across Entrypoint and Cmd so /mcp-bridge runs the stdio server
+// directly as PID 1 without non-PID-1 tini warnings or leftover wrapper flags.
+func stripTiniCommand(entrypoint, cmd []string) ([]string, []string) {
+	if len(entrypoint) == 0 || !slices.Contains([]string{"tini", "tini-static"}, path.Base(entrypoint[0])) {
+		return entrypoint, cmd
+	}
+	combined := slices.Concat(entrypoint, cmd)
+	i := 1
+	for ; i < len(combined); i++ {
+		arg := combined[i]
+		if arg == "--" {
+			i++
+			break
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			break
+		}
+		if strings.HasPrefix(arg, "--") {
+			continue
+		}
+		if j := strings.IndexAny(arg[1:], "ep"); j >= 0 && j+2 == len(arg) {
+			i++
+		}
+	}
+	if i >= len(combined) {
+		return nil, nil
+	}
+	if i <= len(entrypoint) {
+		return entrypoint[i:], cmd
+	}
+	return nil, cmd[i-len(entrypoint):]
 }
 
 func checkLayer(ctx context.Context, repository oras.Target, checkedLayers *sync.Map, descriptor ocispec.Descriptor) error {

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -18,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/opencontainers/go-digest"
@@ -36,6 +38,8 @@ const (
 	sessionWait     = 30 * time.Second
 	logPoll         = time.Second
 	logOverlap      = 10 * time.Second
+	maxLogPage      = 1000
+	maxLogPageBytes = 64 << 10 // in total of the bodies, cut between UTF-8 characters
 	deployingApps   = "Deploying apps"
 	progressItemsID = "holon/items"
 )
@@ -120,11 +124,8 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	config.output.status("", deployingApps, ansi.ProgramStateWorking)
 	options := config.buildOptions(manager, protocol.DevHost)
 	var session, stored protocol.SessionResponse
-	bases := map[string]baseOverlay{}
 	if devOpts.ttl == nil {
 		record := manager.sessionRecordPath(config.manifest, config.apps)
-		data, _ := os.ReadFile(record + basesSuffix)
-		_ = json.Unmarshal(data, &bases)
 		if name, err := clientutil.ReadRegularFile(record, "", maxStateBytes); err == nil &&
 			manager.Call(ctx, protocol.DevHost, protocol.ToolRenewSession, protocol.SessionRequest{Session: string(name)}, &session) == nil {
 			stored = session
@@ -142,7 +143,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	}
 	dev := &devLoop{
 		buildOptions: options, originFlag: config.Auth.Origin, apps: config.apps, watch: config.watch, manifest: resolved, started: time.Now(),
-		session: session, attached: devOpts.ttl == nil, bases: bases, sent: map[string]heldSource{},
+		session: session, attached: devOpts.ttl == nil, sent: map[string]heldSource{},
 		dirty: map[string]bool{}, failed: map[string]bool{}, contracts: map[string]heldContract{},
 	}
 	if dev.unlock, err = lockSources(resolved); err != nil {
@@ -155,7 +156,8 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 		}
 	}
 	printSession := func(name string) error {
-		return config.output.endpoints(stdout, "Session  "+name, manager, name, resolved.Apps)
+		_, err := fmt.Fprintf(stdout, "Session  %s\n", name)
+		return err
 	}
 	if dev.session.Name != "" {
 		if err := printSession(dev.session.Name); err != nil {
@@ -193,7 +195,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 		}
 		config.output.finishApps(true)
 		if devOpts.json {
-			pages, err := manager.pages(ctx, dev.session)
+			pages, err := manager.pages(ctx, dev.session.Name, dev.session.Apps)
 			if err != nil {
 				return err
 			}
@@ -202,7 +204,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 				Pages []protocol.SessionEndpoint `json:"pages"`
 			}{dev.session, pages})
 		}
-		if err := config.output.endpoints(stdout, "Ready", manager, dev.session.Name, resolved.Apps); err != nil {
+		if err := config.output.endpoints(ctx, stdout, "Ready", manager, dev.session.Name, resolved.Apps); err != nil {
 			return err
 		}
 		_, err = fmt.Fprintf(stdout, "Expires  %s\n", dev.session.ExpiresAt)
@@ -309,19 +311,21 @@ func runDeploy(ctx context.Context, stdout io.Writer, config commandConfig) erro
 		return err
 	}
 	desired.Revision = revision
-	for _, app := range desired.Apps {
+	deployed := make([]string, len(desired.Apps))
+	for i, app := range desired.Apps {
+		deployed[i] = app.Name
 		config.output.building(app.Name, "deploying")
 	}
 	accepted, err := replaceExecution(ctx, manager, protocol.ProductionName, current, desired)
 	var ready protocol.SessionResponse
 	if err == nil {
-		ready, err = waitSessionReady(ctx, manager, accepted, config.output)
+		ready, err = waitSessionReady(ctx, manager, accepted, config.output, deployed...)
 	}
 	if err != nil {
 		return err
 	}
 	config.output.finishApps(true)
-	return config.output.endpoints(stdout, "Ready", manager, ready.Name, resolved.Apps)
+	return config.output.endpoints(ctx, stdout, "Ready", manager, ready.Name, resolved.Apps)
 }
 
 // sourceRevision reads the source apps' checkout from [git status porcelain v2].
@@ -363,13 +367,27 @@ func sourceRevision(ctx context.Context, apps []manifestApp) (*protocol.Revision
 	return &revision, nil
 }
 
-func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.SessionResponse, output *progressOutput) (protocol.SessionResponse, error) {
+func ownApps(apps []protocol.App) []protocol.App {
+	return slices.DeleteFunc(slices.Clone(apps), func(a protocol.App) bool { return a.Inherited })
+}
+
+func scopedApps(names []string, apps []protocol.App) []protocol.App {
+	return slices.DeleteFunc(ownApps(apps), func(a protocol.App) bool { return !slices.Contains(names, a.Name) })
+}
+
+// waitSessionReady fails if another deploy replaces the named apps, or any of the session's own apps when none are named.
+func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.SessionResponse, output *progressOutput, apps ...string) (protocol.SessionResponse, error) {
 	defer output.measure(accepted.Name, "rollout")()
 	session, compute := accepted, sessionCompute{}
+	scope := ownApps
+	if len(apps) != 0 {
+		scope = func(all []protocol.App) []protocol.App { return scopedApps(apps, all) }
+	}
+	expected := scope(accepted.Apps)
 	for {
-		replaced := len(protocol.ChangedApps(session.Apps, accepted.Apps)) != 0
-		if accepted.Operation != nil {
-			replaced = session.Operation == nil || session.Operation.ID != accepted.Operation.ID
+		replaced := len(protocol.ChangedApps(scope(session.Apps), expected)) != 0
+		if accepted.Operation != nil && session.Operation != nil {
+			replaced = session.Operation.ID != accepted.Operation.ID
 		}
 		if session.UID != accepted.UID || session.Generation < accepted.Generation || replaced {
 			return session, errors.New("deployment was superseded")
@@ -404,8 +422,8 @@ func browserURL(audience string, app protocol.App) string {
 	return audience + strings.TrimSuffix(protocol.AppBrowserMount(app), "/") + "/"
 }
 
-func (m *Client) pages(ctx context.Context, session protocol.SessionResponse) ([]protocol.SessionEndpoint, error) {
-	audience, err := m.sessionAudience(session.Name)
+func (m *Client) pages(ctx context.Context, name string, apps []protocol.App) ([]protocol.SessionEndpoint, error) {
+	audience, err := m.sessionAudience(name)
 	var token string
 	if err == nil {
 		token, err = m.bearerToken(ctx, "")
@@ -413,9 +431,9 @@ func (m *Client) pages(ctx context.Context, session protocol.SessionResponse) ([
 	if err != nil {
 		return nil, err
 	}
-	pages := make([]protocol.SessionEndpoint, len(session.Apps))
+	pages := make([]protocol.SessionEndpoint, len(apps))
 	var probes sync.WaitGroup
-	for i, app := range session.Apps {
+	for i, app := range apps {
 		if app.Binding {
 			continue
 		}
@@ -437,63 +455,83 @@ func (m *Client) pages(ctx context.Context, session protocol.SessionResponse) ([
 	return slices.DeleteFunc(pages, func(p protocol.SessionEndpoint) bool { return p.Name == "" }), nil
 }
 
+type logsRequest struct {
+	protocol.SessionLogsRequest
+	Before string `json:"before,omitempty"`
+	Limit  int    `json:"limit,omitempty"`
+}
+
 func (m *Client) StreamLogs(ctx context.Context, input protocol.SessionLogsRequest, stdout io.Writer) error {
-	request := struct {
-		protocol.SessionLogsRequest
-		Before string `json:"before,omitempty"`
-		Limit  int    `json:"limit"`
-	}{SessionLogsRequest: input, Limit: 1000}
+	return m.logs(ctx, logsRequest{SessionLogsRequest: input, Limit: maxLogPage}, true, stdout, io.Discard)
+}
+
+// logs prints the newest logs, up to the request's limit, and to follow also every later one.
+func (m *Client) logs(ctx context.Context, request logsRequest, follow bool, stdout, stderr io.Writer) error {
+	limit := request.Limit
 	var newest time.Time
-	start, _ := time.Parse(time.RFC3339, input.Since)
-	if age, err := time.ParseDuration(cmp.Or(input.Since, "15m")); err == nil {
+	start, _ := time.Parse(time.RFC3339, request.Since)
+	if age, err := time.ParseDuration(cmp.Or(request.Since, "15m")); err == nil {
 		start = time.Now().Add(-age)
 	}
 	if !start.IsZero() {
 		request.Since = start.Format(time.RFC3339Nano)
 	}
 	printed := map[string]time.Time{}
-	unread := func(token string) ([]protocol.LogRecord, error) {
-		var records []protocol.LogRecord
-		for request.Before = ""; ; {
+	unread := func(token string) (records []protocol.LogRecord, omitted time.Time, err error) {
+		for request := request; ; {
+			request.Limit = min(limit-len(records), maxLogPage-1) + 1
 			var logs protocol.SessionLogs
-			if err := m.callTool(ctx, token, ControlPlane(input.Session), protocol.ToolGetLogs, request, &logs); err != nil {
-				return nil, err
+			if err := m.callTool(ctx, token, ControlPlane(request.Session), protocol.ToolGetLogs, request, &logs); err != nil {
+				return nil, omitted, err
 			}
-			page := logs.Records
-			joined := newest.IsZero() || len(page) == 0 || slices.ContainsFunc(page, func(r protocol.LogRecord) bool {
-				_, seen := printed[logKey(r)]
-				return seen
-			})
-			if !joined {
-				at, err := time.Parse(time.RFC3339Nano, page[0].Time)
-				if reread := at.Add(time.Nanosecond).Format(time.RFC3339Nano); err == nil && len(page) > 1 && reread != request.Before {
-					request.Before, page = reread, page[1:]
-				} else {
-					request.Before = page[0].Time
+			page, size := logs.Records, 0
+			for _, r := range page {
+				size += len(r.Body)
+			}
+			if extra := len(page) + len(records) - limit; extra > 0 {
+				omitted, err := time.Parse(time.RFC3339Nano, page[extra-1].Time)
+				return append(page[extra:], records...), omitted, err
+			}
+			full := len(page) == request.Limit || size > maxLogPageBytes-utf8.UTFMax
+			if full {
+				// A full page can lack logs of its oldest time, or the start of one, so the next page reads that time again.
+				before, _ := time.Parse(time.RFC3339Nano, page[0].Time)
+				if i := slices.IndexFunc(page, func(r protocol.LogRecord) bool { return r.Time != page[0].Time }); i > 0 {
+					page, before = page[i:], before.Add(time.Nanosecond)
 				}
+				request.Before = before.Format(time.RFC3339Nano)
 			}
-			if records = append(page, records...); joined {
-				return records, nil
+			records = append(page, records...)
+			if !full || slices.ContainsFunc(page, func(r protocol.LogRecord) bool { _, seen := printed[logKey(r)]; return seen }) {
+				return records, omitted, nil
 			}
 		}
 	}
 	for delay := logPoll; ; {
 		var records []protocol.LogRecord
+		var omitted time.Time
 		token, err := m.bearerToken(ctx, "")
 		if err == nil {
-			records, err = unread(token)
+			records, omitted, err = unread(token)
 		} else if !errors.Is(err, errRefreshFailed) {
 			return err
 		}
-		if status := HTTPStatus(err); status != 0 && status < http.StatusInternalServerError || errors.Is(err, errMalformedResponse) || errors.Is(err, clientutil.ErrContentTooLarge) {
+		if status := HTTPStatus(err); err != nil && !follow || status != 0 && status < http.StatusInternalServerError || errors.Is(err, errMalformedResponse) || errors.Is(err, clientutil.ErrContentTooLarge) {
 			return err
 		}
 		delay = min(2*delay, 30*time.Second)
 		if err == nil {
 			at, err := writeLogs(stdout, records, printed)
-			if err != nil {
+			if !omitted.IsZero() {
+				start = omitted.Add(time.Nanosecond)
+				before := start.Format(time.RFC3339Nano)
+				_, _ = fmt.Fprintf(stderr, "Showing the newest %d logs; older logs exist before %s. Pass --since %s --before %s or increase --limit.\n",
+					len(records), before, request.Since, before)
+			}
+			if err != nil || !follow {
 				return err
 			}
+			limit = math.MaxInt
 			if delay = logPoll; at.After(newest) {
 				newest = at
 				since := newest.Add(-logOverlap)
@@ -537,9 +575,7 @@ func writeLogs(out io.Writer, records []protocol.LogRecord, printed map[string]t
 		if at.After(newest) {
 			newest = at
 		}
-		if printed != nil {
-			printed[key] = at
-		}
+		printed[key] = at
 		lines.WriteString(logLine(r))
 	}
 	if lines.Len() == 0 {
@@ -558,9 +594,6 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 	for _, app := range desired.Apps {
 		named, used = append(named, app.Name), append(append(used, app.Name), app.Requires...)
 	}
-	only := func(names []string, apps []protocol.App) []protocol.App {
-		return slices.DeleteFunc(slices.Clone(apps), func(a protocol.App) bool { return a.Inherited || !slices.Contains(names, a.Name) })
-	}
 	for range 3 {
 		input := protocol.UpdateSessionRequest{
 			Session: name, ExpectedRevision: current.Revision, CreateOnly: current.Revision == "", Desired: desired, Remove: remove,
@@ -571,27 +604,32 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 			return retryOperation(ctx, manager, accepted)
 		}
 		status := HTTPStatus(err)
-		precondition := status == http.StatusPreconditionFailed
-		if status != 0 && !precondition && status < 500 {
+		conflict, unknown := status == http.StatusConflict, status == 0 || status >= 500
+		if !conflict && !unknown && status != http.StatusPreconditionFailed {
 			return protocol.SessionResponse{}, err
 		}
-		latest, readErr := manager.Session(ctx, name)
-		if readErr != nil {
+		answer, readErr := manager.awaitSession(ctx, name, "")
+		for readErr == nil && conflict && cmp.Or(current.UID, answer.UID) == answer.UID && lifecyclePending(answer.SessionResponse) && !lifecycleFailed(answer.SessionResponse) {
+			answer, readErr = manager.awaitSession(ctx, name, answer.Revision)
+		}
+		latest := answer.SessionResponse
+		live := len(protocol.ChangedApps(scopedApps(named, latest.Apps), desired.Apps)) == 0
+		concurrent := protocol.ChangedApps(scopedApps(used, baseline.Apps), scopedApps(used, latest.Apps))
+		requiredChanged := slices.ContainsFunc(concurrent, func(app string) bool { return !slices.Contains(named, app) })
+		switch {
+		case readErr != nil:
 			return protocol.SessionResponse{}, errors.Join(err, readErr)
-		}
-		if current.UID != "" && latest.UID != current.UID {
+		case current.UID != "" && latest.UID != current.UID:
 			return protocol.SessionResponse{}, errors.New("execution identity changed")
-		}
-		if len(protocol.ChangedApps(only(named, latest.Apps), desired.Apps)) == 0 {
+		case conflict && (lifecycleFailed(latest) || latest.Revision == current.Revision):
+			return protocol.SessionResponse{}, err
+		case live && (unknown || !requiredChanged):
 			return retryOperation(ctx, manager, latest)
-		}
-		if !precondition {
+		case unknown:
 			return protocol.SessionResponse{}, errors.New("replacement outcome conflicts with current desired state")
-		}
-		if baseline.Revision == "" {
+		case baseline.Revision == "":
 			return protocol.SessionResponse{}, errors.New("execution was created concurrently")
-		}
-		if concurrent := protocol.ChangedApps(only(used, baseline.Apps), only(used, latest.Apps)); len(concurrent) != 0 {
+		case len(concurrent) != 0:
 			return protocol.SessionResponse{}, errors.New("another deploy changed " + strings.Join(concurrent, ", ") + " while this one was in progress")
 		}
 		current = latest
@@ -693,14 +731,23 @@ func (m *Client) DeleteSession(ctx context.Context, name, uid string, skip bool)
 	return errors.New("execution kept changing during deletion")
 }
 
+const progressHeartbeat = 15 * time.Second
+
 // progressRow is the latest that a command says of an app, or of itself under the name "".
 type progressRow struct {
 	message string
 	state   ansi.ProgramState
-	started time.Time
+	started time.Time // of an app, when its work began; of the command, when its message did
 }
 
 func (r progressRow) working() bool { return r.state == ansi.ProgramStateWorking }
+
+func (r progressRow) text() string {
+	if elapsed := time.Since(r.started).Truncate(time.Second); r.working() && elapsed >= time.Second {
+		return fmt.Sprintf("%s (%s)", r.message, elapsed)
+	}
+	return r.message
+}
 
 // progressOutput shows what a command does. On a terminal its rows stay below all that is printed, and elsewhere each
 // change of a row is a line.
@@ -718,32 +765,63 @@ type progressOutput struct {
 }
 
 func newProgressOutput(stdout, stderr io.Writer, verbose, json bool) (*progressOutput, io.Writer) {
-	o := &progressOutput{stderr: stderr, verbose: verbose, json: json, rows: map[string]progressRow{}, said: map[string]string{}}
-	_, outTerm := terminalFile(stdout)
-	errFile, errTerm := terminalFile(stderr)
-	if json || !outTerm || !errTerm {
+	o := &progressOutput{stderr: stderr, verbose: verbose, json: json, rows: map[string]progressRow{}, said: map[string]string{}, stop: make(chan struct{})}
+	if json {
 		return o, stdout
 	}
-	o.tty, o.stop = errFile, make(chan struct{})
-	_, _ = io.WriteString(o.tty, ansi.HideCursor+ansi.ClearProgramStatusID("holon"))
+	_, outTerm := terminalFile(stdout)
+	errFile, errTerm := terminalFile(stderr)
+	ticker := time.NewTicker(progressHeartbeat)
+	o.stderr = heartbeatWriter{stderr, ticker}
+	var out io.Writer = heartbeatWriter{stdout, ticker}
+	if outTerm && errTerm {
+		o.tty, out = errFile, o
+		ticker.Reset(time.Second / 12)
+		_, _ = io.WriteString(o.tty, ansi.HideCursor+ansi.ClearProgramStatusID("holon"))
+	}
 	o.spinner.Go(func() {
-		ticker := time.NewTicker(time.Second / 12)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-o.stop:
 				return
 			case <-ticker.C:
-				o.mu.Lock()
-				if slices.ContainsFunc(slices.Collect(maps.Values(o.rows)), progressRow.working) {
-					o.frame = (o.frame + 1) % len(spinnerFrames)
-					o.render("", "")
-				}
-				o.mu.Unlock()
+				o.tick()
 			}
 		}
 	})
-	return o, o
+	return o, out
+}
+
+// heartbeatWriter puts off the next heartbeat whenever something is written.
+type heartbeatWriter struct {
+	io.Writer
+	ticker *time.Ticker
+}
+
+func (w heartbeatWriter) Write(data []byte) (int, error) {
+	w.ticker.Reset(progressHeartbeat)
+	return w.Writer.Write(data)
+}
+
+func (o *progressOutput) tick() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.tty != nil {
+		if slices.ContainsFunc(slices.Collect(maps.Values(o.rows)), progressRow.working) {
+			o.frame = (o.frame + 1) % len(spinnerFrames)
+			o.render("", "")
+		}
+		return
+	}
+	for _, name := range slices.Sorted(maps.Keys(o.rows)) {
+		if row := o.rows[name]; row.working() {
+			_, _ = io.WriteString(o.stderr, progressLine(name, row.text()))
+			if name == "" {
+				return
+			}
+		}
+	}
 }
 
 func terminalFile(stream any) (*os.File, bool) {
@@ -776,7 +854,7 @@ func (o *progressOutput) render(scrollback, osc string) {
 	var apps, command string
 	for _, name := range slices.Sorted(maps.Keys(o.rows)) {
 		row := o.rows[name]
-		line := cmp.Or(glyphs[row.state], " ") + " " + progressLine(name, row.message)
+		line := cmp.Or(glyphs[row.state], " ") + " " + progressLine(name, row.text())
 		if name != "" {
 			apps += "  " + line
 		} else if row.message != "" {
@@ -823,7 +901,7 @@ func (o *progressOutput) set(name, message string, state ansi.ProgramState, deta
 	defer o.mu.Unlock()
 	last, shown := o.rows[name]
 	row := progressRow{message, state, last.started}
-	if row.working() && !last.working() {
+	if row.working() && (!last.working() || name == "" && row.message != last.message) {
 		row.started = time.Now()
 	}
 	if shown && row == last && detail == "" {
@@ -930,8 +1008,12 @@ func (o *progressOutput) notices(compute sessionCompute) {
 }
 
 // endpoints prints heading, and under it where the apps are, unless that has not changed since it was last printed.
-func (o *progressOutput) endpoints(stdout io.Writer, heading string, manager *Client, name string, apps []manifestApp) error {
+func (o *progressOutput) endpoints(ctx context.Context, stdout io.Writer, heading string, manager *Client, name string, apps []manifestApp) error {
 	audience, err := manager.sessionAudience(name)
+	var pages []protocol.SessionEndpoint
+	if err == nil {
+		pages, err = manager.pages(ctx, name, declarations(apps))
+	}
 	if err != nil {
 		return err
 	}
@@ -942,27 +1024,31 @@ func (o *progressOutput) endpoints(stdout io.Writer, heading string, manager *Cl
 			block = fmt.Appendf(block, "    Binding\n")
 			continue
 		}
-		if app.Path != "" && !app.resolved.stdio {
-			if pkg, err := typegen.ReadPackageJSON(app.Path); app.Mount != "" || err == nil && pkg.Scripts["build"] != "" {
-				block = fmt.Appendf(block, "    Browser  %s\n", browserURL(audience, app.resolved.App))
-			}
+		if i := slices.IndexFunc(pages, func(p protocol.SessionEndpoint) bool { return p.Name == app.Name }); i >= 0 {
+			block = fmt.Appendf(block, "    Browser  %s\n", pages[i].URL)
 		}
 		block = fmt.Appendf(block, "    MCP      %s\n", audience+protocol.AppPath(app.Name))
 	}
-	text := heading + "\n"
+	if heading != "" {
+		heading += "\n"
+	}
+	text := heading
 	if o.fresh("endpoints", string(block)) {
-		text = "\n" + text + string(block) + "\n"
+		text = "\n" + heading + string(block) + "\n"
+	}
+	if text == "" {
+		return nil
 	}
 	_, err = io.WriteString(stdout, text)
 	return err
 }
 
 func (o *progressOutput) finish(err error, message string) {
+	close(o.stop)
+	o.spinner.Wait()
 	if o.tty == nil {
 		return
 	}
-	close(o.stop)
-	o.spinner.Wait()
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	last := progressRow{message: message, state: ansi.ProgramStateDone}

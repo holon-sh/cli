@@ -11,18 +11,19 @@ type person struct {
 	Name string `json:"name" jsonschema:"Who to greet."`
 }
 
-func greet(_ context.Context, who person) (string, error) {
-	return "Hello, " + who.Name + "!", nil
-}
-
-func main() {
-	app := holon.NewApp(holon.AppConfig{
+var (
+	app = holon.NewApp(holon.AppConfig{
 		Name:        "{{.Name}}",
 		Version:     "0.1.0",
 		Description: "The {{.App}} app",
 		PageDir:     "dist",
 	})
-	app.Fn.Read("greet", "Greet someone by name.", greet).Page()
+	greet = app.Fn.Read("greet", "Greet someone by name.", func(_ context.Context, who person) (string, error) {
+		return "Hello, " + who.Name + "!", nil
+	}).Page()
+)
+
+func main() {
 	if err := app.Serve(context.Background()); err != nil {
 		log.Fatal(err)
 	}
