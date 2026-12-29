@@ -20,7 +20,7 @@ import (
 
 func check(t *testing.T, app string) (string, error) {
 	var output bytes.Buffer
-	c, _ := AppConsumer("app", app)
+	c, _ := AppConsumer("app", app, RunsFromSource(app))
 	err := Check(t.Context(), *c, Options{Stdout: &output, Stderr: &output})
 	return output.String(), err
 }
@@ -192,7 +192,7 @@ components:
 func generateShop(t *testing.T, app, name, alias, orders string, others ...Source) {
 	t.Helper()
 	put(t, app, "pets.yaml", pets)
-	c := must(AppConsumer(name, app))(t)
+	c := must(AppConsumer(name, app, RunsFromSource(app)))(t)
 	c.Alias = alias
 	c.Sources = append(others, Source{Alias: "orders", Server: Endpoint(orders)}, Source{Alias: "pet-shop", Server: OpenAPI(filepath.Join(app, "pets.yaml"))})
 	ok(t, Generate(t.Context(), []Consumer{*c}, Options{}))
@@ -571,6 +571,19 @@ if (!view) console.log((await (await app.export_orders.start({ store: "sf" })).r
 		`Property 'export_order' does not exist on type 'AppClient<"reports">'. Did you mean 'export_orders'?`,
 		`Property 'export_order' does not exist on type 'OwnApp<"shop">'. Did you mean 'export_orders'?`,
 	)
+}
+
+func TestCallerHasNoClientOfItsOwn(t *testing.T) {
+	t.Parallel()
+	app := pythonApp(t)
+	put(t, app, "server.py", "from holon.apps import apps\napp = object()\nasync def total() -> str:\n    return (await apps.orders.lookup(id='1'))['name']\n")
+	// It may even be named like an app that it calls.
+	c := must(AppConsumer("orders", app, true))(t)
+	c.Sources = []Source{{Alias: "orders", Server: must(NewDocument(ordersMetadata()))(t)}}
+	ok(t, Generate(t.Context(), []Consumer{*c}, Options{}))
+	if index := read(t, app, "holon/apps/__init__.py"); !strings.Contains(index, "self.orders = Apps.orders(link, ") {
+		t.Fatalf("the clients of a project that serves nothing: %s", index)
+	}
 }
 
 func TestPythonFunctions(t *testing.T) {

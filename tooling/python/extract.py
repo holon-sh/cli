@@ -109,6 +109,10 @@ class Loop(asyncio.SelectorEventLoop):
         return MONOTONIC()
 
 
+class ServesNothing(Exception):
+    """The entry starts, and defines no server under any name."""
+
+
 async def catalog(
     module: ModuleType, extensions: dict[str, Any], methods: list[str]
 ) -> dict[str, Any]:
@@ -120,14 +124,16 @@ async def catalog(
     from pydantic import BaseModel, ConfigDict
 
     held = getattr(getattr(module, "app", None), "server", None)
-    exposed = {"server": held, **vars(module)}
-    servers = {k: v for k, v in exposed.items() if isinstance(v, (MCPServer, Server))}
-    if "server" not in servers:
-        found = ", ".join(sorted(servers)) or "none"
-        raise LookupError(
-            f"define app, an App of holon, or server, an MCPServer or Server (found {found})"
+    server = {"server": held, **vars(module)}["server"]
+    served = (MCPServer, Server)
+    if not isinstance(server, served):
+        app = getattr(sys.modules.get("holon.app"), "App", ())
+        wanted = "define app, an App of holon, or server, an MCPServer or Server"
+        named = [k for k, v in vars(module).items() if isinstance(v, (*served, app))]
+        found = ", ".join(sorted(named))
+        raise (
+            LookupError(f"{wanted} (found {found})") if found else ServesNothing(wanted)
         )
-    server = servers["server"]
 
     # A lifespan is the server's startup, which an in-process Client enters before listing
     # (https://github.com/modelcontextprotocol/python-sdk/blob/v2.3.0/src/mcp/client/client.py#L118).
@@ -199,6 +205,9 @@ if __name__ == "__main__":
         result = loop.run_until_complete(
             catalog(module, json.loads(extensions_json), methods)
         )
+    except ServesNothing as error:
+        sys.stderr.write(f"{entry}: {error}")
+        sys.exit(4)
     except (Exception, SystemExit) as error:  # noqa: BLE001
         sys.stderr.write(f"{entry}: {diagnostic(error)}")
         if isinstance(error, ModuleNotFoundError) and error.name:

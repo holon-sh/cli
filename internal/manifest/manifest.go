@@ -156,13 +156,8 @@ func discoverChildren(dir string) ([]App, error) {
 			apps = append(apps, App{Name: name, Path: sub})
 		}
 	}
-	if len(apps) == 1 && apps[0].Name == "server" && hasFile(dir, projects...) && !hasFile(apps[0].Path, projects...) {
-		return nil, nil
-	}
 	return apps, nil
 }
-
-var projects = []string{"package.json", "pyproject.toml", "go.mod"}
 
 func hasFile(dir string, names ...string) bool {
 	return slices.ContainsFunc(names, func(name string) bool {

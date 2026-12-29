@@ -147,7 +147,7 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		var err error
 		var validateDesc bool
 		if app.Path != "" {
-			c, d, err = appConsumer(app.Name, paths[app.Name].Dir, paths, true)
+			c, d, err = appConsumer(app.Name, paths[app.Name].Dir, paths, true, true)
 			validateDesc = typegen.IsFile(filepath.Join(paths[app.Name].Dir, "server.json"))
 		} else if app.Descriptor != "" {
 			d, err = mcpregistry.ReadDescriptor(app.Descriptor)
@@ -269,8 +269,9 @@ func projectApps(file, dir string) (apps []manifest.App, found bool, err error) 
 }
 
 func consumer(name, dir string, paths map[string]typegen.Path, servers []string, requireRuntime bool) (typegen.Consumer, error) {
+	app := name != "" || typegen.RunsFromSource(dir)
 	name = cmp.Or(name, filepath.Base(dir))
-	c, _, err := appConsumer(name, dir, paths, len(servers) == 0)
+	c, _, err := appConsumer(name, dir, paths, app, len(servers) == 0)
 	switch {
 	case err != nil:
 		return typegen.Consumer{}, fmt.Errorf("%s: %w", name, err)
@@ -296,30 +297,18 @@ func consumer(name, dir string, paths map[string]typegen.Path, servers []string,
 	return *c, nil
 }
 
-func appConsumer(name, dir string, paths map[string]typegen.Path, resolve bool) (*typegen.Consumer, *mcpregistry.Descriptor, error) {
-	c, err := typegen.AppConsumer(name, dir)
+func appConsumer(name, dir string, paths map[string]typegen.Path, app, resolve bool) (*typegen.Consumer, *mcpregistry.Descriptor, error) {
+	c, err := typegen.AppConsumer(name, dir, app)
 	if err != nil {
 		return nil, nil, err
 	}
-	roots, server := []string{dir}, filepath.Join(dir, "server")
-	if info, err := os.Stat(server); err == nil && info.IsDir() && (c == nil || c.Server.Dir != dir) {
-		roots = append(roots, server)
+	desc, err := typegen.Descriptor(dir)
+	if err != nil {
+		return nil, nil, err
 	}
-	var desc *mcpregistry.Descriptor
-	for _, root := range roots {
-		d, err := typegen.Descriptor(root)
-		if err != nil {
-			return nil, nil, err
-		}
-		if d == nil {
-			continue
-		}
-		desc = cmp.Or(desc, d)
-		if c == nil || !resolve || root != dir && root != c.Server.Dir {
-			continue
-		}
-		for _, alias := range slices.Sorted(maps.Keys(d.Requires)) {
-			source, err := typegen.RequiredSource(alias, d.Requires[alias], paths[alias])
+	if desc != nil && c != nil && resolve {
+		for _, alias := range slices.Sorted(maps.Keys(desc.Requires)) {
+			source, err := typegen.RequiredSource(alias, desc.Requires[alias], paths[alias])
 			if err != nil {
 				return c, desc, fmt.Errorf("%s: %w", alias, err)
 			}
@@ -347,6 +336,10 @@ func checkTools(cmd *cobra.Command, c typegen.Consumer) error {
 		return nil
 	}
 	findings, err := typegen.Findings(cmd.Context(), c.Server, typegen.Options{Stderr: cmd.ErrOrStderr()})
+	if errors.Is(err, typegen.ErrServesNothing) {
+		fmt.Fprintf(cmd.ErrOrStderr(), "%s: %s\n", c.Name, err)
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("%s: %w", c.Name, err)
 	}

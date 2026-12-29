@@ -48,7 +48,7 @@ import (
 const (
 	ContractFile = "holon-contract.json"
 	unversioned  = "0.0.0"
-	readingHint  = "holon starts the app to read its functions, without its environment and secrets. Connect to other services when a function runs, not before."
+	readingHint  = "holon starts the app to read its functions, without its environment and secrets. Connect to other services when a function runs, not before. If the project only calls apps, give its entry another name than server."
 )
 
 //go:embed tsc.cjs
@@ -60,6 +60,9 @@ type (
 	AppContract func(ctx context.Context, app string) (*Document, error)
 	Elicit      func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
 )
+
+// ErrServesNothing says that a server entry starts and serves no MCP. Its project only calls apps.
+var ErrServesNothing = errors.New("serves no MCP")
 
 type Options struct {
 	HTTPClient     *http.Client
@@ -434,6 +437,8 @@ func runServer(ctx context.Context, toolingDir func() (string, error), s *prepar
 	if failed, ok := errors.AsType[*RunnerError](err); ok && failed.Status == 3 {
 		lines := strings.Split(strings.TrimRight(failed.Stderr, "\n"), "\n")
 		return nil, &missingPackage{language: language, name: lines[len(lines)-1], diagnostic: strings.Join(lines[:len(lines)-1], "\n")}
+	} else if ok && failed.Status == 4 {
+		return nil, fmt.Errorf("%s %w (%s)", s.origin, ErrServesNothing, strings.TrimSpace(failed.Stderr))
 	} else if ok && failed.Status == 2 {
 		return nil, fmt.Errorf("%s: %s\n%s", s.origin, strings.TrimSpace(failed.Stderr), readingHint)
 	} else if err != nil {
@@ -479,18 +484,38 @@ func runGo(ctx context.Context, s *preparedSource) (*Served, error) {
 		cancel()
 	}()
 	served, err := listServer(limited, address.String())
+	if err != nil && servesNothing(limited, address.String()) {
+		err = ErrServesNothing
+	}
 	ended := limited.Err()
 	cancel()
 	exit := <-exited
 	switch {
 	case err == nil:
 		return served, nil
+	case errors.Is(err, ErrServesNothing):
+		return nil, fmt.Errorf("%s %w (nothing answers at /mcp)", s.origin, err)
 	case errors.Is(ended, context.DeadlineExceeded) && ctx.Err() == nil:
 		err = fmt.Errorf("no catalog within %s", serverTimeout)
 	case ended != nil:
 		err = cmp.Or(exit, errors.New("the server exited before it listed its catalog"))
 	}
 	return nil, fmt.Errorf("%s: %w\n%s\n%s", s.origin, err, strings.TrimSpace(stderr.String()), readingHint)
+}
+
+// servesNothing reports whether the server at address answers an empty POST to /mcp as no MCP server does, which refuses it
+// as a bad request.
+func servesNothing(ctx context.Context, address string) bool {
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+address+"/mcp", nil)
+	if err != nil {
+		return false
+	}
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		return false
+	}
+	defer response.Body.Close()
+	return response.StatusCode < http.StatusBadRequest || response.StatusCode == http.StatusNotFound || response.StatusCode == http.StatusMethodNotAllowed
 }
 
 func listServer(ctx context.Context, address string) (*Served, error) {
@@ -756,6 +781,9 @@ func Findings(ctx context.Context, server Path, options Options) ([]Finding, err
 	toolingDir, remove := unpackedTooling()
 	defer remove()
 	served, err := runServer(ctx, toolingDir, source, options.defaults())
+	if errors.Is(err, ErrServesNothing) && descriptor != nil && descriptor.Binding {
+		return nil, ValidateBinding(nil)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1362,18 +1390,22 @@ func (p *preparer) prepareClients(c *preparedConsumer) (err error) {
 }
 
 func (p *preparer) readConsumer(c *preparedConsumer) (err error) {
+	unread := c.ServerUnread && c.server != nil
 	if s := c.server; s != nil {
 		s.clients = c.packages[s.target()]
-		if err := s.read(); err != nil {
+		if err := s.read(); p.generate && errors.Is(err, ErrServesNothing) && (s.server == nil || !s.server.Binding) {
+			c.server = nil
+		} else if err != nil {
 			return err
+		} else {
+			c.own.Identity, c.own.Schema = s.metadata.Identity, s.metadata.Schema
 		}
-		c.own.Identity, c.own.Schema = s.metadata.Identity, s.metadata.Schema
 	}
 	if c.document, err = NewDocument(c.own); err != nil {
 		return err
 	}
 	p.documents[c.document.Digest] = c.document
-	if c.ServerUnread && c.server != nil {
+	if unread {
 		c.ServerUnread = false
 		return p.prepareClients(c)
 	}
@@ -1381,21 +1413,22 @@ func (p *preparer) readConsumer(c *preparedConsumer) (err error) {
 }
 
 func (p *preparer) resolveSources(ctx context.Context, c *preparedConsumer) error {
-	identity := Identity{Name: c.Name, Version: unversioned}
+	identity, err := manifestIdentity(c.Dir, c.Targets)
+	if err != nil {
+		return err
+	}
+	identity = cmp.Or(identity, Identity{Name: c.Name, Version: unversioned})
+	if d, err := Descriptor(c.Dir); err != nil {
+		return err
+	} else if d != nil {
+		identity = Identity{Name: d.Name, Version: d.Version}
+	}
 	var schema *Contract
 	if c.server != nil {
 		if !lexicallyInside(c.server.origin, c.Dir) {
 			return fmt.Errorf("%s: own server %s is outside %s", c.Name, c.server.origin, c.Dir)
 		}
-		identity, schema = c.server.metadata.Identity, c.server.metadata.Schema
-	} else if d, err := Descriptor(c.Dir); err != nil {
-		return err
-	} else if d != nil {
-		identity = Identity{Name: d.Name, Version: d.Version}
-	} else if m, err := manifestIdentity(c.Dir, c.Targets); err != nil {
-		return err
-	} else if m.Name != "" {
-		identity = m
+		identity, schema = cmp.Or(c.server.metadata.Identity, identity), c.server.metadata.Schema
 	}
 	own := &Metadata{Identity: identity, Schema: schema, Requires: map[string]string{}}
 	aliases := map[string]Server{}

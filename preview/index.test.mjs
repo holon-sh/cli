@@ -35,8 +35,11 @@ const session = {
   expiresAt: "2026-12-24T18:03:00.000Z",
   pages: [{ name: "website", url: "https://preview.test/" }, { name: "docs", url: "https://preview.test/docs/" }],
 };
-const started = "website building\ndocs building\nagent building\ngithub building\n";
-const finished = "website ready in 38.2 s\ndocs ready in 40.0 s\nagent ready in 0.6 s\ngithub ready in 0.6 s\n";
+const lines = (...changes) => changes.map((change) => `${JSON.stringify(change)}\n`).join("");
+const builds = (...apps) => lines(...apps.map((app) => ({ app, state: "building" })));
+const readies = (seconds) => lines(...Object.entries(seconds).map(([app, seconds]) => ({ app, state: "ready", seconds })));
+const started = `Running against https://acme.test\n${builds("website", "docs", "agent", "github")}`;
+const finished = readies({ website: 38.2, docs: 40.04, agent: 0.6, github: 0.6 });
 const ready = {
   state: "ready", sha: "abc", kept: false, origin: "https://preview.test", expires: "2026-12-24T18:03:00.000Z",
   apps: [
@@ -100,14 +103,16 @@ test("opened reports each app as it builds, then its page, the MCP endpoint and 
 test("a ready preview reports only the apps this run built, and passes apps and a v tag to holon dev", async () => {
   const pages = [{ name: "app-0", url: "https://preview.test/app-0/" }, { name: "directory", url: "https://preview.test/directory/" }];
   write("session.json", { ...session, apps: [{ name: "app-0" }, { name: "directory" }], pages });
-  write("progress", [["directory building\ndirectory ready in 10.2 s\n", 0]]);
+  write("progress", [[builds("directory") + readies({ directory: 10.2 }), 0]]);
   assert.deepEqual(await act({ apps: " directory  docs ", ref: "v0.0.1-dev.104" }), [dev.replace("latest dev", "0.0.1-dev.104 dev directory docs")]);
   assert.deepEqual(cloud.reports.at(-1).apps, [{ name: "directory", state: "ready", seconds: 10, path: "/directory/" }]);
 });
 
 test("a failed push reports each app's state as it changes, a failed app's output and holon's reason, and fails the job", async () => {
   const long = ["x".repeat(1500), "y".repeat(1500)];
-  write("progress", [["website building\ndocs building\n", 2], [`docs failed: npm install: exit status 1\n  npm error 404\n  not found\nagent failed\n  ${long.join("\n  ")}\n`, 3]]);
+  write("progress", [[builds("website", "docs"), 2], [lines(
+    { app: "docs", state: "failed", reason: "npm install: exit status 1", output: "npm error 404\nnot found" }, { app: "agent", state: "failed", output: long.join("\n") },
+  ), 3]]);
   write("fail", "holon: an app did not start from its source\n");
   await act({ sha: "def", fail: true });
   const failed = [
