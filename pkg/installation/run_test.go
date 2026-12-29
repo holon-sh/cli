@@ -388,6 +388,28 @@ func TestReplaceExecutionWaitsOnActiveLifecycle(t *testing.T) {
 			})
 		})
 	}
+
+	t.Run("required app changed while desired state is live aborts", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			h := newRunHarness(t)
+			caller := hostedV1
+			caller.Requires = []string{"other"}
+			h.control.on(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusConflict)
+			}, protocol.ToolUpdateSession)
+			h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, sess(2, []protocol.App{caller, otherV2}, protocol.PhaseSucceeded))
+			}, protocol.ToolGetSession)
+			h.start(t)
+			client := must(NewClient(t.Context(), h.run.Auth))(t)
+			defer client.Close()
+			_, err := replaceExecution(t.Context(), client, protocol.ProductionName, sess(1, []protocol.App{caller, otherV1}, ""), protocol.AppsRequest{Apps: []protocol.App{caller}})
+			if err == nil || !strings.Contains(err.Error(), "another deploy changed other") {
+				t.Fatalf("err = %v, want a conflict on other", err)
+			}
+		})
+	})
 }
 
 func git(t *testing.T, dir string, args ...string) string {

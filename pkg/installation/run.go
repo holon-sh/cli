@@ -609,7 +609,9 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		if conflict && (lifecycleFailed(latest) || latest.Revision == current.Revision) {
 			return protocol.SessionResponse{}, err
 		}
-		if len(protocol.ChangedApps(scopedApps(named, latest.Apps), desired.Apps)) == 0 {
+		concurrent := protocol.ChangedApps(scopedApps(used, baseline.Apps), scopedApps(used, latest.Apps))
+		requiredChanged := conflict && slices.ContainsFunc(concurrent, func(app string) bool { return !slices.Contains(named, app) })
+		if !requiredChanged && len(protocol.ChangedApps(scopedApps(named, latest.Apps), desired.Apps)) == 0 {
 			return retryOperation(ctx, manager, latest)
 		}
 		if !retryable {
@@ -618,7 +620,7 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		if baseline.Revision == "" {
 			return protocol.SessionResponse{}, errors.New("execution was created concurrently")
 		}
-		if concurrent := protocol.ChangedApps(scopedApps(used, baseline.Apps), scopedApps(used, latest.Apps)); len(concurrent) != 0 {
+		if len(concurrent) != 0 {
 			return protocol.SessionResponse{}, errors.New("another deploy changed " + strings.Join(concurrent, ", ") + " while this one was in progress")
 		}
 		current = latest
