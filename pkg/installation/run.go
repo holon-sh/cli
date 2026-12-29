@@ -936,6 +936,12 @@ func (o *progressOutput) endpoints(stdout io.Writer, heading string, manager *Cl
 		return err
 	}
 	block := fmt.Appendf(nil, "  MCP tools (all apps)  %s\n", audience+protocol.MCPPath)
+	if name != protocol.ProductionName {
+		if called := installedApps(apps); len(called) > 0 {
+			slices.Sort(called)
+			block = fmt.Appendf(block, "  Calls production      %s\n", strings.Join(called, ", "))
+		}
+	}
 	for _, app := range apps {
 		block = fmt.Appendf(block, "\n  %s\n", app.Name)
 		if app.resolved.Binding {

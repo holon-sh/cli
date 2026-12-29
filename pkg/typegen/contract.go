@@ -124,8 +124,8 @@ func ParseDocument(data []byte) (*Document, error) {
 		return nil, errors.New("identity name and version must be nonempty")
 	}
 	for alias, ref := range m.Requires {
-		if alias == "" {
-			return nil, errors.New("dependency aliases must be nonempty")
+		if !protocol.ValidAppName(alias) {
+			return nil, fmt.Errorf("invalid dependency alias %q", alias)
 		}
 		if !protocol.ValidDigest(ref) {
 			return nil, fmt.Errorf("dependency %s requires a SHA-256 digest", alias)

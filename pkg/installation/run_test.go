@@ -580,6 +580,28 @@ func publishTypeMetadata(t *testing.T, fixture *imageRegistry, registry, reposit
 	return registry + "/" + repository + "@" + index.Digest.String()
 }
 
+func TestDevEndpointsCallsProduction(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		root := t.TempDir()
+		testfiles.Write(t, root, pythonApp("checkout", "checkout", `"requires":{"orders":{},"billing":{}}`))
+		h := newRunHarness(t)
+		h.control.on(func(w http.ResponseWriter, r *http.Request) {
+			var req protocol.AppsRequest
+			ok(t, json.NewDecoder(r.Body).Decode(&req))
+			writeJSON(w, protocol.SessionResponse{Name: "gentle-otter-482", UID: "dev-uid", Generation: 1, Revision: "1", Apps: req.Apps, Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}}, ExpiresAt: "2030-01-02T00:00:00Z"})
+		}, protocol.ToolCreateSession)
+		h.control.onMatch(map[string]string{"session": "gentle-otter-482"}, func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, json.RawMessage(servedContract)) }, protocol.ToolGetAppContract)
+		h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, protocol.ReloadAppResult{}) })
+		h.start(t)
+		var stdout bytes.Buffer
+		ok(t, executeCommand(t.Context(), []string{"dev", "checkout=" + filepath.Join(root, "checkout"), "--detach"}, &stdout, nil, h.run))
+		if !strings.Contains(stdout.String(), "  Calls production      billing, orders\n") {
+			t.Fatalf("dev stdout = %q", stdout.String())
+		}
+	})
+}
+
 func TestDeployBindingsAndProvider(t *testing.T) {
 	t.Parallel()
 	const (

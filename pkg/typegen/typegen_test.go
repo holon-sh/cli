@@ -385,6 +385,7 @@ func TestParseDocument(t *testing.T) {
 		{"no version", `{"identity":{"name":"a"}}`, false},
 		{"an unknown member", `{` + pinned + `,"extra":1}`, false},
 		{"an unnamed dependency", requires("", "sha256:"+strings.Repeat("a", 64)), false},
+		{"a dependency with control characters", requires(`orders\u001b[31m`, "sha256:"+strings.Repeat("a", 64)), false},
 		{"a dependency by tag", requires("orders", "orders:latest"), false},
 		{"a tool whose input is not an object", schema(`"tools":[{"name":"get","inputSchema":{"type":"string"}}]`), false},
 		{"a tool twice", schema(`"tools":[` + tool + `,` + tool + `]`), false},
