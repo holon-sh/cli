@@ -38,12 +38,31 @@ func TestRunPreparationFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name, command, pkg, prefix, edit, failure, want string
 		files                                           map[string]string
+		setup                                           func(*testing.T, string)
 		contractRan, checkRan                           *runtimecontract.Ran
 		session                                         bool
 	}{
 		{name: "start script", command: "dev", pkg: `{"private":true,"main":"index.js"}`},
 		{name: "ignored entry", command: "dev", files: map[string]string{".gitignore": "server.js\n"}, want: "ship it as an image"},
 		{name: "invalid hook", command: "dev", files: map[string]string{".dockerignore": "hooks\n!hooks/bad.sh\n", "hooks/bad.sh": "#!/bin/sh\n"}, want: "unsupported hook file"},
+		{name: "unreadable source", command: "dev", setup: func(t *testing.T, root string) {
+			if os.Geteuid() == 0 {
+				t.Skip("root ignores read permissions")
+			}
+			asset := filepath.Join(root, "asset.bin")
+			ok(t, os.WriteFile(asset, []byte("secret"), 0o600))
+			ok(t, os.Chmod(asset, 0))
+			t.Cleanup(func() { _ = os.Chmod(asset, 0o600) })
+		}},
+		{name: "symlinked package", command: "dev", want: "ship it as an image", setup: func(t *testing.T, root string) {
+			ok(t, os.Remove(filepath.Join(root, "package.json")))
+			testfiles.Write(t, root, map[string]string{"config.json": `{"private":true,"main":"index.js"}`})
+			target := "config.json"
+			if _, err := os.Stat(filepath.Join(root, "CONFIG.json")); err == nil {
+				target = "CONFIG.json"
+			}
+			ok(t, os.Symlink(target, filepath.Join(root, "package.json")))
+		}},
 		{name: "registry off", command: "deploy", prefix: "registry.example/apps"},
 		{name: "unsupported recipe", command: "deploy", files: map[string]string{"bun.lock": ""}},
 		{name: "contract diagnostic", command: "deploy", session: true, contractRan: &runtimecontract.Ran{ExitCode: 2, Stderr: "server.js: the server raised ValueError\n"}, want: "server.js: the server raised ValueError"},
@@ -58,6 +77,9 @@ func TestRunPreparationFailures(t *testing.T) {
 				root := t.TempDir()
 				testfiles.Write(t, root, map[string]string{"package.json": cmp.Or(tc.pkg, sourcePackage), "server.js": `export const mcp = 1`})
 				testfiles.Write(t, root, tc.files)
+				if tc.setup != nil {
+					tc.setup(t, root)
+				}
 				h := newRunHarness(t)
 				builds := serveBuilds(t, h)
 				builds.failure, builds.contractRan, builds.checkRan = tc.failure, tc.contractRan, tc.checkRan
@@ -864,44 +886,18 @@ var app = holon.NewApp(holon.AppConfig{PageDir: "dist"})
 	})
 }
 
-func TestDevResumedSessionPreflight(t *testing.T) {
+func TestDevPreflightTempDir(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		root := t.TempDir()
-		file := filepath.Join(root, manifestFileName)
-		testfiles.Write(t, root, map[string]string{
-			manifestFileName: "apps:\n  - name: alpha\n    path: .\n",
-			"package.json":   sourcePackage,
-			"server.js":      "export const mcp = 1",
-		})
+		testfiles.Write(t, root, map[string]string{"package.json": sourcePackage, "server.js": "export const mcp = 1"})
 		h := newRunHarness(t)
-		var renewed, updated atomic.Bool
-		h.control.on(func(w http.ResponseWriter, _ *http.Request) {
-			renewed.Store(true)
-			writeJSON(w, protocol.SessionResponse{Name: "s-1", UID: "uid-1", Revision: "1", Apps: []protocol.App{{Name: "web", Image: "registry.example/web@sha256:" + strings.Repeat("a", 64)}}})
-		}, protocol.ToolRenewSession)
-		h.control.on(func(w http.ResponseWriter, _ *http.Request) {
-			updated.Store(true)
-			writeJSON(w, protocol.SessionResponse{Name: "s-1", UID: "uid-1", Revision: "2"})
-		}, protocol.ToolUpdateSession)
+		builds := serveBuilds(t, h)
 		h.start(t)
-		client := must(NewClient(t.Context(), h.run.Auth))(t)
-		defer client.Close()
-		ok(t, os.WriteFile(client.sessionRecordPath(manifestSpec{file: canonicalFile(file)}, nil), []byte("s-1"), 0o600))
 		notADir := filepath.Join(t.TempDir(), "not-a-dir")
 		ok(t, os.WriteFile(notADir, nil, 0o600))
 		t.Setenv("TMPDIR", notADir)
-		if err := executeCommand(t.Context(), []string{"dev", "--file", file}, nil, nil, h.run); err == nil || !renewed.Load() || updated.Load() {
-			t.Fatalf("unusable TMPDIR: err=%v renewed=%t updated=%t", err, renewed.Load(), updated.Load())
-		}
-		if os.Geteuid() != 0 {
-			t.Setenv("TMPDIR", t.TempDir())
-			asset := filepath.Join(root, "asset.bin")
-			ok(t, os.WriteFile(asset, []byte("secret"), 0o600))
-			ok(t, os.Chmod(asset, 0))
-			defer os.Chmod(asset, 0o600)
-			if err := executeCommand(t.Context(), []string{"dev", "--file", file}, nil, nil, h.run); err == nil || updated.Load() {
-				t.Fatalf("unreadable source: err=%v updated=%t", err, updated.Load())
-			}
+		if err := executeCommand(t.Context(), []string{"dev", "alpha=" + root}, nil, nil, h.run); err == nil || builds.sessions != 0 {
+			t.Fatalf("err=%v sessions=%d", err, builds.sessions)
 		}
 	})
 }

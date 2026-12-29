@@ -14,12 +14,12 @@ import (
 	"io/fs"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
-	"testing/fstest"
 	"unicode"
 	"unicode/utf8"
 
@@ -820,59 +820,83 @@ func walkSource(name, dir string, visit func(p, rel string, item fs.DirEntry, li
 	})
 }
 
+type filteredFS struct {
+	fsys fs.ReadLinkFS
+	kept map[string]bool
+}
+
+func (f filteredFS) has(name string) bool {
+	if name == "." || f.kept[name] {
+		return true
+	}
+	info, err := f.fsys.Lstat(name)
+	if err != nil {
+		return false
+	}
+	if dir := path.Dir(name); dir != "." && !f.has(dir) {
+		return false
+	}
+	for k := range f.kept {
+		if strings.EqualFold(path.Base(k), path.Base(name)) {
+			if ki, err := f.fsys.Lstat(k); err == nil && os.SameFile(info, ki) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (f filteredFS) Open(name string) (fs.File, error) {
+	if !f.has(name) {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
+	}
+	return f.fsys.Open(name)
+}
+
+func (f filteredFS) Lstat(name string) (fs.FileInfo, error) {
+	if !f.has(name) {
+		return nil, &fs.PathError{Op: "lstat", Path: name, Err: fs.ErrNotExist}
+	}
+	return f.fsys.Lstat(name)
+}
+
+func (f filteredFS) ReadLink(name string) (string, error) {
+	if !f.has(name) {
+		return "", &fs.PathError{Op: "readlink", Path: name, Err: fs.ErrNotExist}
+	}
+	return f.fsys.ReadLink(name)
+}
+
+func (f filteredFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	if !f.has(name) {
+		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrNotExist}
+	}
+	entries, err := fs.ReadDir(f.fsys, name)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(entries, func(e fs.DirEntry) bool {
+		return !f.has(path.Join(name, e.Name()))
+	}), nil
+}
+
 func ValidateSource(name, dir string) (fs.FS, error) {
-	files := fstest.MapFS{}
-	root, err := walkSource(name, dir, func(_, rel string, item fs.DirEntry, link string, _ *os.File) error {
+	kept := map[string]bool{}
+	root, err := walkSource(name, dir, func(_, rel string, _ fs.DirEntry, _ string, _ *os.File) error {
 		if rel == "." || rel == dockerignoreFile {
 			return nil
 		}
 		slash := filepath.ToSlash(rel)
-		switch {
-		case item.IsDir():
-			files[slash] = &fstest.MapFile{Mode: fs.ModeDir | 0o755}
-		case link != "":
-			files[slash] = &fstest.MapFile{Mode: fs.ModeSymlink, Data: []byte(filepath.ToSlash(link))}
-		default:
-			files[slash] = &fstest.MapFile{Mode: 0o644}
+		kept[slash] = true
+		for d := path.Dir(slash); d != "." && !kept[d]; d = path.Dir(d) {
+			kept[d] = true
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	load := func(name string) error {
-		if info, err := fs.Stat(files, name); err != nil || !info.Mode().IsRegular() {
-			return nil
-		}
-		resolved, err := filepath.EvalSymlinks(filepath.Join(root, filepath.FromSlash(name)))
-		if err != nil {
-			return err
-		}
-		rel, _ := filepath.Rel(root, resolved)
-		f := files[filepath.ToSlash(rel)]
-		if f == nil {
-			return nil
-		}
-		info, err := os.Stat(resolved)
-		if err == nil {
-			f.Mode = info.Mode()
-			f.Data, err = os.ReadFile(resolved)
-		}
-		return err
-	}
-	if err := load("package.json"); err != nil {
-		return nil, err
-	}
-	if entries, err := fs.ReadDir(files, "hooks"); err == nil {
-		for _, e := range entries {
-			if e.Type().IsRegular() {
-				if err := load("hooks/" + e.Name()); err != nil {
-					return nil, err
-				}
-			}
-		}
-	}
-	return files, nil
+	return filteredFS{os.DirFS(root).(fs.ReadLinkFS), kept}, nil
 }
 
 func SnapshotSource(name, dir, destination string) (string, error) {
