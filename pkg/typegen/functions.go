@@ -252,9 +252,14 @@ import (
 	{{if or .Reads .Events}}"iter"{{end}}
 	{{if or .Tasks .Events}}"reflect"{{end}}
 	"strings"
+	{{if .Validate}}"bytes"
+	"fmt"
+	"regexp"
+	"sync"{{end}}
 
 	holon "`+GoRuntimeModule+`"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	{{if .Validate}}"github.com/santhosh-tekuri/jsonschema/v6"{{end}}
 )
 
 var _ json.RawMessage // the type of a value may need the package
@@ -291,7 +296,7 @@ func normalized(input any) (any, error) {
 }
 {{end}}{{range .Unwrapped}}
 func (c Client) {{.Name}}(ctx context.Context, input {{.Input}}) {{if .Void}}error {
-	_, err := call(ctx, c.Caller, {{literal .Wire}}, input)
+	_, _, err := structured[struct{}](ctx, c.Caller, {{literal .Wire}}, input)
 	return err
 }{{else}}({{.Output}}, error) {
 	_, output, err := structured[{{.Struct}}](ctx, c.Caller, {{literal .Wire}}, input)
@@ -352,6 +357,55 @@ func (c Client) Subscribe{{.Name}}(ctx context.Context, input {{.Input}}, since 
 		return func(yield func(holon.Event[{{.Output}}], error) bool) { yield(holon.Event[{{.Output}}]{}, err) }
 	}
 	return holon.SubscribeEvent[any, {{.Output}}](ctx, c.Caller, {{literal .Wire}}, args, since)
+}
+{{end}}{{if .Validate}}
+var outputSchemas sync.Map
+
+type anyRegexp string
+
+func (r anyRegexp) String() string          { return string(r) }
+func (r anyRegexp) MatchString(string) bool { return true }
+
+func validateOutput(name string, data []byte) error {
+	cached, ok := outputSchemas.Load(name)
+	if !ok {
+		var schema *jsonschema.Schema
+		for _, tool := range Tools {
+			if raw, ok := tool.OutputSchema.(json.RawMessage); tool.Name == name && ok && len(raw) > 0 {
+				doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
+				c := jsonschema.NewCompiler()
+				c.AssertFormat()
+				c.UseLoader(jsonschema.SchemeURLLoader{})
+				c.UseRegexpEngine(func(p string) (jsonschema.Regexp, error) {
+					if r, err := regexp.Compile(p); err == nil {
+						return r, nil
+					}
+					return anyRegexp(p), nil
+				})
+				if err == nil {
+					err = c.AddResource("urn:holon:output-schema", doc)
+				}
+				if err == nil {
+					schema, err = c.Compile("urn:holon:output-schema")
+				}
+				if err != nil {
+					return fmt.Errorf("invalid output schema for %s.%s: %w", {{literal .Alias}}, name, err)
+				}
+				break
+			}
+		}
+		cached, _ = outputSchemas.LoadOrStore(name, schema)
+	}
+	if schema, _ := cached.(*jsonschema.Schema); schema != nil {
+		val, err := jsonschema.UnmarshalJSON(bytes.NewReader(data))
+		if err == nil {
+			err = schema.Validate(val)
+		}
+		if err != nil {
+			return fmt.Errorf("invalid structured output from %s.%s: %w", {{literal .Alias}}, name, err)
+		}
+	}
+	return nil
 }
 {{end}}`, encoded)
 
@@ -507,7 +561,7 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 	moved := map[string]bool{}
 	data := struct {
 		Package, Alias                  string
-		NeedVoid                        bool
+		NeedVoid, Validate              bool
 		Unwrapped, Tasks, Reads, Events []goFunction
 	}{Package: client.Name.Name, Alias: alias}
 
@@ -557,6 +611,13 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 		if s.files[pkg+"/client.go"], err = client.without(moved, eventWire); err != nil {
 			return fmt.Errorf("the tools of alias %s: %w", alias, err)
 		}
+	}
+	const unmarshal = "\tif json.Unmarshal(data, &output) != nil {"
+	if before, after, ok := bytes.Cut(s.files[pkg+"/client.go"], []byte(unmarshal)); ok {
+		s.files[pkg+"/client.go"] = slices.Concat(before, []byte("\tif err := validateOutput(name, data); err != nil {\n\t\treturn nil, output, err\n\t}\n"+unmarshal), after)
+		data.Validate = true
+	} else if bytes.Contains(s.files[pkg+"/client.go"], []byte("func structured[")) {
+		return fmt.Errorf("the tools of alias %s: unexpected structured decoder in generated client", alias)
 	}
 
 	file := pkg + "/functions.go"

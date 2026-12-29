@@ -520,6 +520,50 @@ export const paid = createApps({ orders: { endpoint: "" } }).orders.attach({ rec
 		accepts(t, ui)
 		rejectsEachLine(t, ui, "wrong.ts", "", `import { connect } from "#holon-ui"; export const c = connect;`)
 	})
+	t.Run("validates outputs against relaxed schemas", func(t *testing.T) {
+		valApp := goApp(t, "example.com/val")
+		put(t, valApp, "go.mod", regexp.MustCompile(`(?m)(github\.com/(?:santhosh-tekuri/jsonschema/v6|modelcontextprotocol/go-sdk) \S+)$`).ReplaceAllString(read(t, valApp, "go.mod"), "$1 // indirect"))
+		patternDoc := must(NewDocument(&Metadata{Identity: Identity{"example.com/pat", "1.0.0"}, Schema: &Contract{Tools: []Tool{{
+			Name: "tag", Input: json.RawMessage(`{"type":"object"}`),
+			Output: json.RawMessage(`{"type":"object","properties":{"label":{"type":"string","pattern":"^(?!holon-)[a-z-]+$"}},"required":["label"],"additionalProperties":false}`),
+		}}}}))(t)
+		ok(t, Generate(t.Context(), []Consumer{{Name: "val", Dir: valApp, Targets: []string{TargetGo}, Sources: []Source{
+			{Alias: "orders", Server: Endpoint(orders)},
+			{Alias: "pat", Server: patternDoc},
+		}}}, Options{}))
+		put(t, valApp, "main.go", `package main
+import (
+	"context"; "fmt"; "log"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"example.com/val/holon/orders"; "example.com/val/holon/pat"
+)
+type stub map[string]any
+func (s stub) CallTool(context.Context, *mcp.CallToolParams) (*mcp.CallToolResult, error) {
+	return &mcp.CallToolResult{StructuredContent: map[string]any(s)}, nil
+}
+func main() {
+	ctx := context.Background()
+	order, err := orders.Client{Caller: stub{"caller": "ok", "added": "later"}}.GetOrder(ctx, orders.GetOrderInput{Id: "1"})
+	if err != nil || order.Caller != "ok" { log.Fatalf("additive: %+v, %v", order, err) }
+	if tag, err := (pat.Client{Caller: stub{"label": "ok", "extra": 1}}).Tag(ctx, pat.TagInput{}); err != nil || tag.Label != "ok" {
+		log.Fatalf("lookahead pattern: %+v, %v", tag, err)
+	}
+	for name, callErr := range map[string]error{
+		"missing required":  func() error { _, err := orders.Client{Caller: stub{"actor": "renamed"}}.GetOrder(ctx, orders.GetOrderInput{Id: "1"}); return err }(),
+		"wrong type":        func() error { _, err := orders.Client{Caller: stub{"caller": 42}}.GetOrder(ctx, orders.GetOrderInput{Id: "1"}); return err }(),
+		"unwrapped missing": func() error { _, err := orders.Client{Caller: stub{"other": []string{"1"}}}.Ids(ctx, orders.IdsInput{}); return err }(),
+		"void non-null":     orders.Client{Caller: stub{"result": "bad"}}.Sync(ctx, orders.SyncInput{}),
+	} {
+		if callErr == nil { log.Fatalf("%s was accepted", name) }
+	}
+	if err := (orders.Client{Caller: stub{"result": nil, "extra": 1}}).Sync(ctx, orders.SyncInput{}); err != nil {
+		log.Fatalf("valid void: %v", err)
+	}
+	fmt.Println("validated")
+}
+`)
+		runs(t, valApp, orders, "validated", "go", "run", "-mod=readonly", ".")
+	})
 }
 
 // generateReports gives app the clients of an app whose functions are tasks, reads and an event source, as reports and as

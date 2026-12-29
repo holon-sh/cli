@@ -182,11 +182,9 @@ func (s slotFiles) add(directory, name, list string, tools []Tool) error {
 		return fmt.Errorf("%s and %s both become %s/%s; write ALIAS= for one of them", other, list, slots[s.target].directory, directory)
 	}
 	slot := slots[s.target]
-	if s.target != TargetGo {
-		tools = slices.Clone(tools)
-		for i := range tools {
-			tools[i].Output = relaxSchema(tools[i].Output)
-		}
+	tools = slices.Clone(tools)
+	for i := range tools {
+		tools[i].Output = relaxSchema(tools[i].Output)
 	}
 	request := flong.GenerateRequest{Target: slot.language, Name: name, Tools: listed(tools), Structured: true, FileModule: slot.fileModule}
 	if s.target == TargetPy {
