@@ -376,8 +376,9 @@ func lacks(path string, got, want any) (err error) {
 			err = cmp.Or(err, lacks(path+"."+name, fields[name], value))
 		}
 	case []any:
-		for i, value := range want {
-			err = cmp.Or(err, lacks(path, got.([]any)[i], value))
+		items, _ := got.([]any)
+		for i := range min(len(items), len(want)) {
+			err = cmp.Or(err, lacks(path, items[i], want[i]))
 		}
 	}
 	return err
