@@ -32,8 +32,8 @@ const (
 		"Without APP arguments, every app in holon.yaml runs, or without apps in holon.yaml the app in this folder or every app in the folders in it. An app is a folder with a server.go, server.py, server.ts or server.js and a go.mod, pyproject.toml or package.json that depends on an MCP server SDK.\n\n" +
 		"An app keeps the access rule and registries its session already has. " +
 		"A new app requires sign-in, or is public on an installation without an identity provider; holon access set changes it."
-	everyDevelopmentSession = "Without --env or --session, it acts on the app in every development session that has it."
-	egressAllApps           = "*"
+	singleDevelopmentSession = "Without --env or --session, it targets the development session that runs the app."
+	egressAllApps            = "*"
 )
 
 var remoteURL = regexp.MustCompile(`^(?:[^/?#]*://)?(?:[^/?#]*@)?([^/?#]*)`)
@@ -205,33 +205,17 @@ func newLogsCommand(config *commandConfig) *cobra.Command {
 	var follow bool
 	cmd := withScope(&cobra.Command{
 		Use: "logs [APP]", Short: "Show what apps write to stdout and stderr, and each MCP call", Args: cobra.MaximumNArgs(1),
-		Long:    "Show what an app, or every app, writes to stdout and stderr, with Holon's record of each MCP call. Without --env or --session, it reads the development session that runs the app.",
+		Long:    "Show what an app, or every app, writes to stdout and stderr, with Holon's record of each MCP call. " + singleDevelopmentSession,
 		Example: "  # The development session's logs\n  holon logs chat\n\n  # Production, from the last hour on, then as they arrive\n  holon logs chat --env prod --since 1h -f\n\n  # Every app in one development session\n  holon logs --session my-session",
 	}, func(cmd *cobra.Command, _ []string, scope configurationScope) error {
 		return withClient(cmd, config, func(manager *Client) error {
 			input := protocol.SessionLogsRequest{Session: string(scope), App: cmd.Flags().Arg(0), Since: since}
 			if scope == "" {
-				sessions, err := scopeSessions(cmd.Context(), manager, "")
+				session, err := developmentSession(cmd.Context(), manager, input.App)
 				if err != nil {
 					return err
 				}
-				var names []string
-				for _, s := range sessions {
-					if input.App == "" || slices.ContainsFunc(s.Apps, func(a protocol.App) bool { return !a.Inherited && a.Name == input.App }) {
-						names = append(names, s.Name)
-					}
-				}
-				switch len(names) {
-				case 1:
-					input.Session = names[0]
-				case 0:
-					if input.App == "" {
-						return errors.New("no development session is running; use --env prod for production")
-					}
-					return fmt.Errorf("no development session runs app %s; use --env prod for production", input.App)
-				default:
-					return fmt.Errorf("choose a development session with --session: %s", strings.Join(names, ", "))
-				}
+				input.Session = session.Name
 			}
 			if follow {
 				return manager.StreamLogs(cmd.Context(), input, cmd.OutOrStdout())
@@ -251,23 +235,31 @@ func newLogsCommand(config *commandConfig) *cobra.Command {
 
 type configurationScope string
 
-func withScope(cmd *cobra.Command, run func(*cobra.Command, []string, configurationScope) error) *cobra.Command {
-	environment, session := "dev", ""
-	cmd.Flags().StringVar(&environment, "env", environment, "Target environment: dev or prod")
-	cmd.Flags().StringVar(&session, "session", "", "Target development session by name")
-	cmd.MarkFlagsMutuallyExclusive("env", "session")
+func withEnvironment(cmd *cobra.Command, run func(*cobra.Command, []string, configurationScope) error) *cobra.Command {
+	var environment string
+	cmd.Flags().StringVar(&environment, "env", "dev", "Target environment: dev or prod")
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		if environment != "dev" && environment != "prod" {
-			return errors.New("--env must be dev or prod")
+		switch environment {
+		case "dev":
+			return run(cmd, args, "")
+		case "prod":
+			return run(cmd, args, protocol.ProductionName)
 		}
+		return errors.New("--env must be dev or prod")
+	}
+	return cmd
+}
+
+func withScope(cmd *cobra.Command, run func(*cobra.Command, []string, configurationScope) error) *cobra.Command {
+	var session string
+	cmd = withEnvironment(cmd, func(cmd *cobra.Command, args []string, scope configurationScope) error {
 		if session != "" && !protocol.ValidSessionName(session) {
 			return errors.New("--session requires a development session name")
 		}
-		if environment == "prod" {
-			return run(cmd, args, protocol.ProductionName)
-		}
-		return run(cmd, args, configurationScope(session))
-	}
+		return run(cmd, args, cmp.Or(scope, configurationScope(session)))
+	})
+	cmd.Flags().StringVar(&session, "session", "", "Target development session by name")
+	cmd.MarkFlagsMutuallyExclusive("env", "session")
 	return cmd
 }
 
@@ -429,6 +421,31 @@ func writeTable(out io.Writer, header string, write func(io.Writer)) error {
 }
 
 func newAppCommand(config *commandConfig) *cobra.Command {
+	var yes bool
+	remove := withProgress(withScope(&cobra.Command{Use: "remove APP", Short: "Remove an app from a deployment", Args: cobra.ExactArgs(1),
+		Long:    "Remove an app. Removing from production requires --yes. " + singleDevelopmentSession,
+		Example: "  # Remove an app from its development session\n  holon app remove chat\n\n  # Remove an app from production\n  holon app remove chat --env prod --yes\n\n  # Remove an app from one development session\n  holon app remove chat --session my-session"},
+		func(cmd *cobra.Command, args []string, scope configurationScope) error {
+			return withSessionApp(cmd, config, scope, args[0], func(manager *Client, target sessionTarget) error {
+				if scope == protocol.ProductionName && !yes {
+					effect := "revokes its OAuth delegations"
+					if len(target.app.Bindings) > 0 {
+						effect = "unbinds " + strings.Join(target.app.Bindings, ", ") + " and " + effect
+					}
+					return fmt.Errorf("removing %s from production %s; pass --yes to confirm", args[0], effect)
+				}
+				accepted, err := target.replace(cmd.Context(), manager, []protocol.App{}, args...)
+				if err == nil {
+					_, err = waitSessionReady(cmd.Context(), manager, accepted, config.output, args[0])
+				}
+				if err != nil {
+					return err
+				}
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "Removed %s from %s.\n", args[0], target.label())
+				return err
+			})
+		}), config, "Done")
+	remove.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm removing an app from production")
 	return commandGroup("app", "Inspect and remove deployed apps",
 		withScope(&cobra.Command{Use: "list", Short: "List apps with their source, access and egress", Args: cobra.NoArgs,
 			Example: scopedExample("List the apps of every development session", "holon app list")},
@@ -474,93 +491,64 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 				})
 			}),
 		withScope(&cobra.Command{Use: "get APP", Short: "Print an app's declaration as YAML", Args: cobra.ExactArgs(1),
-			Long:    "Print an app's declaration. " + everyDevelopmentSession,
-			Example: scopedExample("Print an app's declaration from every development session", "holon app get chat")},
+			Long:    "Print an app's declaration. " + singleDevelopmentSession,
+			Example: scopedExample("Print an app's declaration from its development session", "holon app get chat")},
 			func(cmd *cobra.Command, args []string, scope configurationScope) error {
-				return withSessionApps(cmd, config, scope, args[0], func(_ *Client, targets []sessionTarget) error {
-					for _, target := range targets {
-						raw, _ := json.Marshal(struct {
-							protocol.App
-							EgressRestricted string   `json:"egressRestricted,omitempty"`
-							Notices          []string `json:"notices,omitempty"`
-						}{target.app, deniedEgress(target.session, args[0]), target.notices})
-						var doc any
-						_ = json.Unmarshal(raw, &doc)
-						data, err := yaml.Marshal(doc)
-						if err != nil {
-							return err
-						}
-						if len(targets) > 1 {
-							_, _ = fmt.Fprintf(cmd.OutOrStdout(), "---\n# %s\n", target.label())
-						}
-						if _, err := cmd.OutOrStdout().Write(data); err != nil {
-							return err
-						}
+				return withSessionApp(cmd, config, scope, args[0], func(_ *Client, target sessionTarget) error {
+					raw, _ := json.Marshal(struct {
+						protocol.App
+						EgressRestricted string   `json:"egressRestricted,omitempty"`
+						Notices          []string `json:"notices,omitempty"`
+					}{target.app, deniedEgress(target.session, args[0]), target.notices})
+					var doc any
+					_ = json.Unmarshal(raw, &doc)
+					data, err := yaml.Marshal(doc)
+					if err != nil {
+						return err
 					}
-					return nil
+					_, err = cmd.OutOrStdout().Write(data)
+					return err
 				})
 			}),
-		withProgress(withScope(&cobra.Command{Use: "remove APP", Short: "Remove an app from a deployment", Args: cobra.ExactArgs(1),
-			Long:    "Remove an app. " + everyDevelopmentSession,
-			Example: "  # Remove an app from every development session\n  holon app remove chat\n\n  # Remove an app from production\n  holon app remove chat --env prod\n\n  # Remove an app from one development session\n  holon app remove chat --session my-session"},
-			func(cmd *cobra.Command, args []string, scope configurationScope) error {
-				return withSessionApps(cmd, config, scope, args[0], func(manager *Client, targets []sessionTarget) error {
-					for _, target := range targets {
-						accepted, err := target.replace(cmd.Context(), manager, []protocol.App{}, args...)
-						if err == nil {
-							_, err = waitSessionReady(cmd.Context(), manager, accepted, config.output, args[0])
-						}
-						if err != nil {
-							return err
-						}
-						_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Removed %s from %s.\n", args[0], target.label())
-					}
-					return nil
-				})
-			}), config, "Done"),
+		remove,
 	)
 }
 
 func newMemoryCommand(config *commandConfig) *cobra.Command {
-	action := func(use, short, example string, args cobra.PositionalArgs) *cobra.Command {
-		var environment string
-		cmd := subcmd(use, short, example, args, func(cmd *cobra.Command, args []string) error {
-			app, memory := args[0], strings.Join(args[1:], "")
-			if len(args) == 2 && strings.TrimSuffix(memory, "B") == "" {
-				return errors.New("the memory is empty; holon memory delete returns an app to the default")
+	action := func(cmd *cobra.Command) *cobra.Command {
+		cmd.Long = cmd.Short + ". It applies to every development session, including ones that start later. " +
+			"Production takes its memory from the installation's Helm values."
+		return withEnvironment(cmd, func(cmd *cobra.Command, args []string, scope configurationScope) error {
+			app, memory := args[0], cmd.Flags().Arg(1)
+			if !protocol.ValidAppName(app) {
+				return fmt.Errorf("invalid app name %q", app)
 			}
-			if environment != "dev" {
+			if scope == protocol.ProductionName {
 				return fmt.Errorf("production takes its memory from the installation's Helm values, such as --set apps.memory.%s=2Gi", app)
 			}
-			apply := func(manager *Client, _ []sessionTarget) error {
-				input := map[string]string{"app": app}
-				if memory != "" {
-					input["memory"] = strings.TrimSuffix(memory, "B")
-				}
+			input := map[string]string{"app": app, "memory": strings.TrimSuffix(memory, "B")}
+			if len(args) > 1 && input["memory"] == "" {
+				return errors.New("the memory is empty; holon memory delete returns an app to the default")
+			}
+			return withClient(cmd, config, func(manager *Client) error {
 				if err := manager.Call(cmd.Context(), protocol.DevHost, "set_app_memory", input, &struct{}{}); err != nil {
 					return err
 				}
 				_, err := fmt.Fprintf(cmd.OutOrStdout(), "%s has %s memory in every development session on %s. Sessions that run it restart it.\n",
 					app, cmp.Or(memory, "default"), manager.baseURL)
 				return err
-			}
-			if memory == "" {
-				// A saved memory outlasts the sessions that ran the app.
-				return withClient(cmd, config, func(manager *Client) error { return apply(manager, nil) })
-			}
-			return withSessionApps(cmd, config, "", app, apply)
+			})
 		})
-		cmd.Long = short + ". It applies to every development session. Production takes its memory from the installation's Helm values."
-		cmd.Flags().StringVar(&environment, "env", "dev", "Target environment, only dev")
-		return cmd
 	}
 	return commandGroup("memory", "Manage how much memory each app has",
-		action("set APP SIZE", "Set the memory of an app",
-			"  # Give an app 1 GiB in every development session\n  holon memory set chat 1GiB",
-			cobra.ExactArgs(2)),
-		action("delete APP", "Return an app to the default memory",
-			"  # Return an app to the default in every development session\n  holon memory delete chat",
-			cobra.ExactArgs(1)),
+		action(&cobra.Command{
+			Use: "set APP SIZE", Short: "Set the memory of an app", Args: cobra.ExactArgs(2),
+			Example: "  # Give an app 1 GiB in every development session\n  holon memory set chat 1GiB",
+		}),
+		action(&cobra.Command{
+			Use: "delete APP", Short: "Return an app to the default memory", Args: cobra.ExactArgs(1),
+			Example: "  # Return an app to the default in every development session\n  holon memory delete chat",
+		}),
 	)
 }
 
@@ -570,8 +558,8 @@ func newAccessCommand(config *commandConfig) *cobra.Command {
 	set := withScope(&cobra.Command{
 		Use: "set APP[/TOOL] public|oauth [SCOPE...]", Short: "Replace an app's server rule, or one tool's rule", Args: cobra.MinimumNArgs(2),
 		Long: "Replace the server rule of APP, or the rule of APP/TOOL. A tool rule replaces the server rule for that tool. " +
-			"The rule keeps the apps that may call it unless --callers or --any-caller names them again. " + everyDevelopmentSession,
-		Example: "  # Require sign-in for an app in every development session, with or without scopes\n  holon access set chat oauth\n  holon access set chat oauth app:chat:read\n\n  # Let anyone call an app in production, without signing in\n  holon access set chat public --env prod\n\n  # Replace the rule of one tool\n  holon access set chat/send_message oauth app:chat:write\n\n  # Let only the finance app call agent; --callers '' lets no app call, --any-caller lets every app call\n  holon access set agent public --callers finance\n\n  # Production, or one development session\n  holon access set chat oauth --env prod\n  holon access set chat oauth --session my-session",
+			"The rule keeps the apps that may call it unless --callers or --any-caller names them again. " + singleDevelopmentSession,
+		Example: "  # Require sign-in for an app in its development session, with or without scopes\n  holon access set chat oauth\n  holon access set chat oauth app:chat:read\n\n  # Let anyone call an app in production, without signing in\n  holon access set chat public --env prod\n\n  # Replace the rule of one tool\n  holon access set chat/send_message oauth app:chat:write\n\n  # Let only the finance app call agent; --callers '' lets no app call, --any-caller lets every app call\n  holon access set agent public --callers finance\n\n  # Production, or one development session\n  holon access set chat oauth --env prod\n  holon access set chat oauth --session my-session",
 	}, func(cmd *cobra.Command, args []string, scope configurationScope) error {
 		rule := protocol.AccessRule{Callers: callers}
 		switch {
@@ -584,20 +572,19 @@ func newAccessCommand(config *commandConfig) *cobra.Command {
 		}
 		named := cmd.Flags().Changed("callers") || anyCaller
 		return updateAccess(cmd, config, scope, args[0], func(access *protocol.AppAccess, tool string) error {
-			replaced := rule
 			if tool == "" {
 				if !named {
-					replaced.Callers = access.Server.Callers
+					rule.Callers = access.Server.Callers
 				}
-				access.Server = &replaced
+				access.Server = &rule
 			} else {
 				if !named {
-					replaced.Callers = access.Tools[tool].Callers
+					rule.Callers = access.Tools[tool].Callers
 				}
 				if access.Tools == nil {
 					access.Tools = map[string]protocol.AccessRule{}
 				}
-				access.Tools[tool] = replaced
+				access.Tools[tool] = rule
 			}
 			return nil
 		})
@@ -608,7 +595,8 @@ func newAccessCommand(config *commandConfig) *cobra.Command {
 	return commandGroup("access", "Set the access rules of deployed apps", set,
 		withScope(&cobra.Command{
 			Use: "delete APP/TOOL", Short: "Delete a tool rule so the tool follows the server rule", Args: cobra.ExactArgs(1),
-			Example: scopedExample("Make a tool follow its app's rule again in every development session", "holon access delete chat/send_message"),
+			Long:    "Delete a tool rule so the tool follows the server rule. " + singleDevelopmentSession,
+			Example: scopedExample("Make a tool follow its app's rule again in its development session", "holon access delete chat/send_message"),
 		}, func(cmd *cobra.Command, args []string, scope configurationScope) error {
 			return updateAccess(cmd, config, scope, args[0], func(access *protocol.AppAccess, tool string) error {
 				if tool == "" {
@@ -626,24 +614,20 @@ func newAccessCommand(config *commandConfig) *cobra.Command {
 
 func updateAccess(cmd *cobra.Command, config *commandConfig, scope configurationScope, target string, change func(*protocol.AppAccess, string) error) error {
 	name, tool, _ := strings.Cut(target, "/")
-	return withSessionApps(cmd, config, scope, name, func(manager *Client, targets []sessionTarget) error {
-		for i, t := range targets {
-			if t.app.Binding {
-				return fmt.Errorf("%s is a binding and admits only the platform controller", name)
-			}
-			access := *t.app.Access
-			access.Tools = maps.Clone(access.Tools)
-			if err := change(&access, tool); err != nil {
-				return fmt.Errorf("%s: %w", t.label(), err)
-			}
-			targets[i].app.Access = &access
+	return withSessionApp(cmd, config, scope, name, func(manager *Client, t sessionTarget) error {
+		if t.app.Binding {
+			return fmt.Errorf("%s is a binding and admits only the platform controller", name)
 		}
-		for _, t := range targets {
-			if _, err := t.replace(cmd.Context(), manager, []protocol.App{t.app}); err != nil {
-				return err
-			}
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s access in %s: %s\n", name, t.label(), accessSummary(t.app.Access))
+		access := *t.app.Access
+		access.Tools = maps.Clone(access.Tools)
+		if err := change(&access, tool); err != nil {
+			return fmt.Errorf("%s: %w", t.label(), err)
 		}
+		t.app.Access = &access
+		if _, err := t.replace(cmd.Context(), manager, []protocol.App{t.app}); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s access in %s: %s\n", name, t.label(), accessSummary(t.app.Access))
 		return nil
 	})
 }
@@ -720,13 +704,12 @@ func runRegistries(cmd *cobra.Command, config *commandConfig, name string, updat
 	if err := protocol.ValidateRegistries(registries); err != nil {
 		return err
 	}
-	return withSessionApps(cmd, config, protocol.ProductionName, name, func(manager *Client, targets []sessionTarget) error {
-		session := targets[0].session
+	return withSessionApp(cmd, config, protocol.ProductionName, name, func(manager *Client, target sessionTarget) error {
+		session := target.session
 		if update {
-			app := targets[0].app
-			app.Registries = registries
+			target.app.Registries = registries
 			var err error
-			if session, err = targets[0].replace(cmd.Context(), manager, []protocol.App{app}); err != nil {
+			if session, err = target.replace(cmd.Context(), manager, []protocol.App{target.app}); err != nil {
 				return err
 			}
 		}
@@ -766,29 +749,50 @@ func scopeSessions(ctx context.Context, manager *Client, scope configurationScop
 	return list.Items, err
 }
 
-func withSessionApps(cmd *cobra.Command, config *commandConfig, scope configurationScope, name string, fn func(*Client, []sessionTarget) error) error {
+// developmentSession returns the one development session that runs app or, for an empty app, the only session.
+func developmentSession(ctx context.Context, manager *Client, app string) (sessionAnswer, error) {
+	sessions, err := scopeSessions(ctx, manager, "")
+	if err != nil {
+		return sessionAnswer{}, err
+	}
+	var match sessionAnswer
+	var names []string
+	for _, s := range sessions {
+		if app == "" || slices.ContainsFunc(s.Apps, func(a protocol.App) bool { return !a.Inherited && a.Name == app }) {
+			match, names = s, append(names, s.Name)
+		}
+	}
+	switch {
+	case len(names) == 1:
+		return match, nil
+	case len(names) > 1:
+		return sessionAnswer{}, fmt.Errorf("choose a development session with --session: %s", strings.Join(names, ", "))
+	case app == "":
+		return sessionAnswer{}, errors.New("no development session is running; use --env prod for production")
+	}
+	return sessionAnswer{}, fmt.Errorf("app %s is not in any development session; use --env prod for production", app)
+}
+
+func withSessionApp(cmd *cobra.Command, config *commandConfig, scope configurationScope, name string, fn func(*Client, sessionTarget) error) error {
 	if !protocol.ValidAppName(name) {
 		return fmt.Errorf("invalid app name %q", name)
 	}
 	return withClient(cmd, config, func(manager *Client) error {
-		sessions, err := scopeSessions(cmd.Context(), manager, scope)
+		var s sessionAnswer
+		var err error
+		if scope == "" {
+			s, err = developmentSession(cmd.Context(), manager, name)
+		} else {
+			s, err = manager.awaitSession(cmd.Context(), string(scope), "")
+		}
 		if err != nil {
 			return err
 		}
-		var targets []sessionTarget
-		for _, s := range sessions {
-			if i := slices.IndexFunc(s.Apps, func(a protocol.App) bool { return a.Name == name }); i >= 0 {
-				targets = append(targets, sessionTarget{s.SessionResponse, s.Apps[i], s.Compute.lines(name)})
-			}
+		i := slices.IndexFunc(s.Apps, func(a protocol.App) bool { return a.Name == name })
+		if i < 0 {
+			return fmt.Errorf("app %s is not in %s", name, scope.label())
 		}
-		if len(targets) == 0 {
-			where := "any development session"
-			if scope != "" {
-				where = scope.label()
-			}
-			return fmt.Errorf("app %s is not in %s", name, where)
-		}
-		return fn(manager, targets)
+		return fn(manager, sessionTarget{s.SessionResponse, s.Apps[i], s.Compute.lines(name)})
 	})
 }
 

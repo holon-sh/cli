@@ -120,11 +120,8 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	config.output.status("", deployingApps, ansi.ProgramStateWorking)
 	options := config.buildOptions(manager, protocol.DevHost)
 	var session, stored protocol.SessionResponse
-	bases := map[string]baseOverlay{}
 	if devOpts.ttl == nil {
 		record := manager.sessionRecordPath(config.manifest, config.apps)
-		data, _ := os.ReadFile(record + basesSuffix)
-		_ = json.Unmarshal(data, &bases)
 		if name, err := clientutil.ReadRegularFile(record, "", maxStateBytes); err == nil &&
 			manager.Call(ctx, protocol.DevHost, protocol.ToolRenewSession, protocol.SessionRequest{Session: string(name)}, &session) == nil {
 			stored = session
@@ -142,7 +139,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	}
 	dev := &devLoop{
 		buildOptions: options, originFlag: config.Auth.Origin, apps: config.apps, watch: config.watch, manifest: resolved, started: time.Now(),
-		session: session, attached: devOpts.ttl == nil, bases: bases, sent: map[string]heldSource{},
+		session: session, attached: devOpts.ttl == nil, sent: map[string]heldSource{},
 		dirty: map[string]bool{}, failed: map[string]bool{}, contracts: map[string]heldContract{},
 	}
 	if dev.unlock, err = lockSources(resolved); err != nil {
@@ -602,7 +599,7 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 			return protocol.SessionResponse{}, err
 		}
 		answer, readErr := manager.awaitSession(ctx, name, "")
-		for readErr == nil && conflict && lifecyclePending(answer.SessionResponse) && !lifecycleFailed(answer.SessionResponse) {
+		for readErr == nil && conflict && cmp.Or(current.UID, answer.UID) == answer.UID && lifecyclePending(answer.SessionResponse) && !lifecycleFailed(answer.SessionResponse) {
 			answer, readErr = manager.awaitSession(ctx, name, answer.Revision)
 		}
 		if ctx.Err() != nil && !conflict {
