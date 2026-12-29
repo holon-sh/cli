@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -340,6 +341,41 @@ func git(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(must(cmd.Output())(t)))
 }
 
+func TestLogsReadBackToSince(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var records []protocol.LogRecord
+		for i, minutes := range []time.Duration{50, 40, 40, 30, 10} {
+			at := time.Now().UTC().Add(-minutes * time.Minute)
+			records = append(records, protocol.LogRecord{Time: at.Format(time.RFC3339Nano), Body: strings.Repeat("x", 30<<10) + string(rune('a'+i))})
+		}
+		records[1].TraceID, records[3].TraceID = "trace", "trace"
+		h := newRunHarness(t)
+		h.control.on(func(w http.ResponseWriter, r *http.Request) { writeJSON(w, newestLogs(t, r, records)) }, protocol.ToolGetLogs)
+		h.start(t)
+		read := func(want string, args ...string) string {
+			t.Helper()
+			var stdout, stderr bytes.Buffer
+			ok(t, executeCommand(t.Context(), append([]string{"logs", "--env", "prod"}, args...), &stdout, &stderr, h.run))
+			got := ""
+			for line := range strings.Lines(stdout.String()) {
+				got += string(line[strings.LastIndex(line, "x")+1])
+			}
+			if got != want {
+				t.Fatalf("logs %v = %q, want %q", args, got, want)
+			}
+			return regexp.MustCompile(`--since \S+ --before \S+`).FindString(stderr.String())
+		}
+		if older := read("abcde", "--since", "1h"); older != "" {
+			t.Fatalf("complete logs named older ones: %s", older)
+		}
+		older := read("cde", "--since", "1h", "--limit", "3")
+		read("abc", strings.Fields(older)...)
+		read("bd", "--since", "1h", "--trace", "trace")
+		read("c", "--since", "1h", "--text", "xc")
+	})
+}
+
 func TestStreamLogsResumesAfterOutages(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -348,6 +384,7 @@ func TestStreamLogsResumesAfterOutages(t *testing.T) {
 		var refreshes int
 		var polls []string
 		var records []protocol.LogRecord
+		large := strings.Repeat("x", 30<<10)
 		var base time.Time
 		logAt := func(offset time.Duration, body string) protocol.LogRecord {
 			return protocol.LogRecord{Time: base.Add(offset).Format(time.RFC3339Nano), Severity: "INFO", App: "alpha", Body: body}
@@ -365,42 +402,28 @@ func TestStreamLogsResumesAfterOutages(t *testing.T) {
 			writeJSON(w, map[string]any{"token_type": "Bearer", "access_token": "access", "expires_in": 3600})
 		}
 		h.control.on(func(w http.ResponseWriter, r *http.Request) {
-			var req struct{ Since, Before string }
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			polls = append(polls, req.Since)
-			sinceTime, _ := time.Parse(time.RFC3339Nano, req.Since)
-			beforeTime, err := time.Parse(time.RFC3339Nano, req.Before)
-			var page []protocol.LogRecord
-			for _, rec := range records {
-				rt, _ := time.Parse(time.RFC3339Nano, rec.Time)
-				if !rt.Before(sinceTime) && (err != nil || rt.Before(beforeTime)) {
-					page = append(page, rec)
-				}
-			}
-			page = page[max(0, len(page)-2):]
+			polls = append(polls, toolArgs(r)["since"].(string))
+			page := newestLogs(t, r, records)
 			if len(polls) == 1 {
-				records = append(records, logAt(-2*time.Second, "burst a"), logAt(-2*time.Second, "burst b"), logAt(-time.Second, "resumed"))
+				records = append(slices.Insert(records, 2, logAt(-4*time.Second, "late")), logAt(-2*time.Second, large+"burst a"), logAt(-2*time.Second, large+"burst b"), logAt(-time.Second, large+"resumed"))
 			}
-			writeJSON(w, protocol.SessionLogs{Records: page})
+			writeJSON(w, page)
 		}, protocol.ToolGetLogs)
 		h.start(t)
 		loggedIn = true
 		time.Sleep(time.Hour)
 		base = time.Now().UTC().Truncate(time.Second)
-		records = []protocol.LogRecord{logAt(-10*time.Minute, "too old"), logAt(-4*time.Second, "started"), logAt(-3*time.Second, "multi-line\n  continued")}
-		client := must(NewClient(t.Context(), h.run.Auth))(t)
-		defer client.Close()
+		records = []protocol.LogRecord{logAt(-5*time.Second, "omitted"), logAt(-4*time.Second, "started"), logAt(-3*time.Second, "multi-line\n  continued")}
 		output := &observedOutput{onWrite: func(text string) {
 			if strings.Contains(text, "resumed") {
-				records = append(records, logAt(0, "tied a"), logAt(0, "tied b"))
+				records = append(records, logAt(0, large+"tied a"), logAt(0, large+"tied b"))
 			}
 			if strings.Contains(text, "tied b") {
 				cancel()
 			}
 		}}
-		input := protocol.SessionLogsRequest{Session: "alpha", Since: "5m"}
 		started := time.Now().Add(-5 * time.Minute)
-		if err := client.StreamLogs(ctx, input, output); !errors.Is(err, context.Canceled) {
+		if err := executeCommand(ctx, []string{"logs", "--session", "alpha", "--since", "5m", "--limit", "2", "-f"}, output, nil, h.run); !errors.Is(err, context.Canceled) {
 			t.Fatalf("stream error = %v", err)
 		}
 		first, _ := time.Parse(time.RFC3339Nano, polls[0])
@@ -409,11 +432,11 @@ func TestStreamLogsResumesAfterOutages(t *testing.T) {
 			t.Fatalf("polled since = %q, started = %s", polls, started.Format(time.RFC3339Nano))
 		}
 		got := output.String()
-		if strings.Contains(got, "too old") {
-			t.Fatalf("output included log before --since: %q", got)
+		if strings.Contains(got, "omitted") {
+			t.Fatal("output included a log that --limit omitted")
 		}
 		prev := -1
-		for _, line := range []string{"started\n", "multi-line\n  continued\n", "burst a\n", "burst b\n", "resumed\n", "tied a\n", "tied b\n"} {
+		for _, line := range []string{"started\n", "multi-line\n  continued\n", "late\n", "burst a\n", "burst b\n", "resumed\n", "tied a\n", "tied b\n"} {
 			if idx := strings.Index(got, line); strings.Count(got, line) != 1 || idx <= prev {
 				t.Fatalf("output = %q, want %q once and in order", got, line)
 			} else {
