@@ -531,7 +531,7 @@ func TestTypeScriptFunctions(t *testing.T) {
 	generateReports(t, app, TargetUI)
 	put(t, app, "main.ts", `import { apps } from "#holon-sh";
 import { connect } from "#holon-ui";
-import type { Task } from "holon-sh";
+import type { Task } from "holon-sh/runtime";
 const { signal } = new AbortController();
 const run: Task<{ url: string }> = await apps.reports.export_orders.start({ store: "sf" });
 const { url }: { url: string } = await run.result({ signal });
