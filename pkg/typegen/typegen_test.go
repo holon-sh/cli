@@ -380,6 +380,7 @@ func TestParseDocument(t *testing.T) {
 	}{
 		{"an identity alone", `{` + pinned + `}`, true},
 		{"a dependency", requires("orders", "sha256:"+strings.Repeat("a", 64)), true},
+		{"a dependency under a reserved app name", requires("auth", "sha256:"+strings.Repeat("a", 64)), true},
 		{"a tool, a resource and an event of one name", schema(`"tools":[` + tool + `],"resources":[{"uri":"get","outputSchema":{}}],"events":[{"name":"get","inputSchema":` + object + `,"payloadSchema":{}}]`), true},
 		{"no name", `{"identity":{"name":"","version":"1"}}`, false},
 		{"no version", `{"identity":{"name":"a"}}`, false},
