@@ -594,9 +594,6 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 	for _, app := range desired.Apps {
 		named, used = append(named, app.Name), append(append(used, app.Name), app.Requires...)
 	}
-	live := func(s protocol.SessionResponse) bool {
-		return len(protocol.ChangedApps(scopedApps(named, s.Apps), desired.Apps)) == 0
-	}
 	for range 3 {
 		input := protocol.UpdateSessionRequest{
 			Session: name, ExpectedRevision: current.Revision, CreateOnly: current.Revision == "", Desired: desired, Remove: remove,
@@ -616,34 +613,31 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		for readErr == nil && conflict && cmp.Or(current.UID, answer.UID) == answer.UID && lifecyclePending(answer.SessionResponse) && !lifecycleFailed(answer.SessionResponse) {
 			answer, readErr = manager.awaitSession(ctx, name, answer.Revision)
 		}
-		if ctx.Err() != nil && unknown {
+		canceled := unknown && ctx.Err() != nil
+		if canceled {
 			probe, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			defer cancel()
-			latest, err := manager.Session(probe, name)
-			if err != nil && HTTPStatus(err) != http.StatusNotFound {
-				return latest, interruptedError("update outcome is unknown; check the installation before retrying")
-			}
-			// Another session or an unchanged revision is not a commit, even if its apps are the desired ones.
-			if cmp.Or(current.UID, latest.UID) != latest.UID || latest.Revision == current.Revision || !live(latest) {
-				return latest, ctx.Err()
-			}
-			return latest, nil
-		}
-		if readErr != nil {
-			return protocol.SessionResponse{}, errors.Join(err, readErr)
+			answer, readErr = manager.awaitSession(probe, name, "")
+			cancel()
 		}
 		latest := answer.SessionResponse
-		if current.UID != "" && latest.UID != current.UID {
-			return protocol.SessionResponse{}, errors.New("execution identity changed")
-		}
-		// The apps of a failed lifecycle are those it rolled back to, not proof that this update is live.
-		if conflict && (lifecycleFailed(latest) || latest.Revision == current.Revision) {
-			return protocol.SessionResponse{}, err
-		}
+		live := len(protocol.ChangedApps(scopedApps(named, latest.Apps), desired.Apps)) == 0
+		replaced, unchanged := current.UID != "" && latest.UID != current.UID, latest.Revision == current.Revision
 		concurrent := protocol.ChangedApps(scopedApps(used, baseline.Apps), scopedApps(used, latest.Apps))
 		requiredChanged := slices.ContainsFunc(concurrent, func(app string) bool { return !slices.Contains(named, app) })
 		switch {
-		case live(latest) && (unknown || !requiredChanged):
+		case canceled && readErr != nil && HTTPStatus(readErr) != http.StatusNotFound:
+			return latest, interruptedError("update outcome is unknown; check the installation before retrying")
+		case canceled && live && !replaced && !unchanged:
+			return latest, nil
+		case canceled:
+			return latest, ctx.Err()
+		case readErr != nil:
+			return protocol.SessionResponse{}, errors.Join(err, readErr)
+		case replaced:
+			return protocol.SessionResponse{}, errors.New("execution identity changed")
+		case conflict && (lifecycleFailed(latest) || unchanged):
+			return protocol.SessionResponse{}, err
+		case live && (unknown || !requiredChanged):
 			result, err := retryOperation(ctx, manager, latest)
 			return result, submittedError(latest, err)
 		case unknown:
