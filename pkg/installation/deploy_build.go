@@ -56,10 +56,10 @@ func deploySources(ctx context.Context, apps []manifestApp, deployed []protocol.
 	docs, needed := map[string]*typegen.Document{}, maps.Clone(typed)
 	var started []protocol.App
 	for _, app := range apps {
-		if app.Path == "" && typed[app.Name] {
+		if app.Path == "" {
 			if app.resolved.document != nil && app.resolved.document.Schema != nil {
 				docs[app.Name] = app.resolved.document
-			} else {
+			} else if typed[app.Name] {
 				started = append(started, app.resolved.App)
 			}
 		}
@@ -125,7 +125,10 @@ func deploySources(ctx context.Context, apps []manifestApp, deployed []protocol.
 			return errors.New("application source changed during preparation; discarding the superseded update")
 		}
 	}
-	published := make(map[string]*typegen.Metadata, len(docs))
+	published := make(map[string]*typegen.Metadata, len(docs)+len(sources))
+	for name := range sources {
+		published[name] = &typegen.Metadata{}
+	}
 	for name, doc := range docs {
 		published[name] = doc.Metadata
 	}

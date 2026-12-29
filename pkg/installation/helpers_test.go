@@ -671,7 +671,8 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 			return
 		}
 		reply := runtimecontract.BuildResult{}
-		if custom := cmp.Or(f.resultByApp[spec.App], f.result); custom != nil {
+		custom := cmp.Or(f.resultByApp[spec.App], f.result)
+		if custom != nil {
 			reply = *custom
 		}
 		if reply.ExitCode == 0 && reply.Error == "" {
@@ -679,17 +680,20 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 			if len(archs) == 0 {
 				archs = []string{"amd64"}
 			}
-			if len(reply.Contract) == 0 {
+			if custom == nil {
 				reply.Contract = contractDocJSON(t, spec.App, servedContract)
 			}
 			repo := "holon/upload/" + spec.App
 			_, manifests := h.registry.addMultiArchImage(repo, ocispec.ImageConfig{Labels: spec.Labels}, appartifact.FrozenBy, archs)
-			docLayer := h.registry.add(repo, "blobs", ociimage.ContractMediaType, []byte(reply.Contract))
-			contractManifest := h.registry.addManifest(repo, ociimage.ContractMediaType, h.registry.add(repo, "blobs", ocispec.MediaTypeEmptyJSON, []byte("{}")), []ocispec.Descriptor{docLayer}, nil)
-			contractManifest.ArtifactType = ociimage.ContractMediaType
-			contractManifest.Platform = &ocispec.Platform{OS: "unknown", Architecture: "unknown"}
-			idx := h.registry.add(repo, "manifests", ocispec.MediaTypeImageIndex,
-				ociimage.IndexBytes("", append(slices.Clone(manifests), contractManifest), map[string]string{ociimage.DigestAnnotation: docLayer.Digest.String()}))
+			entries, ann := slices.Clone(manifests), map[string]string(nil)
+			if len(reply.Contract) > 0 {
+				docLayer := h.registry.add(repo, "blobs", ociimage.ContractMediaType, []byte(reply.Contract))
+				contractManifest := h.registry.addManifest(repo, ociimage.ContractMediaType, h.registry.add(repo, "blobs", ocispec.MediaTypeEmptyJSON, []byte("{}")), []ocispec.Descriptor{docLayer}, nil)
+				contractManifest.ArtifactType = ociimage.ContractMediaType
+				contractManifest.Platform = &ocispec.Platform{OS: "unknown", Architecture: "unknown"}
+				entries, ann = append(entries, contractManifest), map[string]string{ociimage.DigestAnnotation: docLayer.Digest.String()}
+			}
+			idx := h.registry.add(repo, "manifests", ocispec.MediaTypeImageIndex, ociimage.IndexBytes("", entries, ann))
 			f.mu.Lock()
 			f.calls[len(f.calls)-1].image, f.calls[len(f.calls)-1].manifests = idx, manifests
 			f.mu.Unlock()

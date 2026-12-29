@@ -761,7 +761,6 @@ func TestDeployTopologicalDependencyWaves(t *testing.T) {
 		}
 
 		builds.mu.Lock()
-		defer builds.mu.Unlock()
 		if builds.sessions != 0 || len(builds.calls) != 3 || builds.calls[0].spec.App != "orders" {
 			t.Fatalf("sessions=%d calls=%+v, want 0 sessions and orders built first in 3 single-pass calls", builds.sessions, builds.calls)
 		}
@@ -769,6 +768,20 @@ func TestDeployTopologicalDependencyWaves(t *testing.T) {
 			if !bytes.Equal(call.spec.Dependencies["orders"], ordersDoc) || len(call.spec.Dependencies["worker"]) == 0 {
 				t.Fatalf("%s dependencies = %+v, want orders and static worker contracts", call.spec.App, call.spec.Dependencies)
 			}
+		}
+		builds.mu.Unlock()
+
+		// A source app that stops publishing a contract must still be checked against callers' expectations.
+		ordersParsed := must(typegen.ParseDocument(ordersDoc))(t)
+		callerImage := publishTypeMetadata(t, h.registry, testRegistry, "caller", &typegen.Metadata{
+			Identity: typegen.Identity{Name: "example.com/caller", Version: "1.0.0"},
+			Requires: map[string]string{"orders": ordersParsed.Digest},
+		}, ordersParsed)
+		builds.resultByApp["orders"] = &runtimecontract.BuildResult{}
+		emptyManifest := filepath.Join(root, "empty.yaml")
+		ok(t, os.WriteFile(emptyManifest, []byte("apps:\n  - name: orders\n    path: apps/orders\n  - name: caller\n    image: "+callerImage+"\n"), 0o644))
+		if err := executeCommand(t.Context(), []string{"deploy", "--file", emptyManifest}, nil, nil, h.run); err == nil || !strings.Contains(err.Error(), "no published contract") {
+			t.Fatalf("deploy with empty source contract = %v, want no published contract error", err)
 		}
 	})
 }
