@@ -495,7 +495,8 @@ func (m *Client) logs(ctx context.Context, req logsRequest, follow bool, stdout,
 			if err := m.callTool(ctx, token, ControlPlane(pageReq.Session), protocol.ToolGetLogs, pageReq, &logs); err != nil {
 				return nil, false, false, err
 			}
-			full := fullLogPage(logs.Records, pageReq.Limit)
+			clipped := clippedLogPage(logs.Records)
+			full := clipped || len(logs.Records) >= pageReq.Limit
 			page := slices.DeleteFunc(logs.Records, func(r protocol.LogRecord) bool {
 				at, err := time.Parse(time.RFC3339Nano, r.Time)
 				return !prevBefore.IsZero() && err == nil && !at.Before(prevBefore)
@@ -509,7 +510,7 @@ func (m *Client) logs(ctx context.Context, req logsRequest, follow bool, stdout,
 				return records[cut:], true, records[cut-1].Time == records[cut].Time, nil
 			}
 			if len(printed) > 0 && slices.ContainsFunc(page, func(r protocol.LogRecord) bool { _, ok := printed[logKey(r)]; return ok }) {
-				if full && printedWhole(page[0], printed) {
+				if clipped && printedWhole(page[0], printed) {
 					page = page[1:]
 				}
 				return append(page, records...), false, false, nil
@@ -598,14 +599,14 @@ func (m *Client) logs(ctx context.Context, req logsRequest, follow bool, stdout,
 	}
 }
 
-// fullLogPage reports whether the server may have cut a page short, at the record limit or at 64 KiB of bodies. The
-// second cut falls between UTF-8 characters, up to 3 bytes early.
-func fullLogPage(page []protocol.LogRecord, limit int) bool {
+// clippedLogPage reports whether the server cut a page at 64 KiB of bodies, which leaves only the end of the oldest one.
+// The cut falls between UTF-8 characters, up to 3 bytes early.
+func clippedLogPage(page []protocol.LogRecord) bool {
 	size := 0
 	for _, r := range page {
 		size += len(r.Body)
 	}
-	return len(page) >= limit || size > maxLogPageBytes-utf8.UTFMax
+	return size > maxLogPageBytes-utf8.UTFMax
 }
 
 func logLine(r protocol.LogRecord) string {
@@ -618,7 +619,7 @@ func logLine(r protocol.LogRecord) string {
 
 func logKey(r protocol.LogRecord) string { return logLine(r) + fmt.Sprint(r.Attributes) }
 
-// printedWhole reports whether r is the end of a printed log: a full page holds only the end of its oldest body.
+// printedWhole reports whether r, the oldest log of a clipped page, is the end of a printed one.
 func printedWhole(r protocol.LogRecord, printed map[string]time.Time) bool {
 	head := r.Time + " " + r.Severity + " " + r.App + " "
 	tail := strings.TrimPrefix(logKey(r), head)

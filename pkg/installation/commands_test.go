@@ -422,31 +422,53 @@ func TestLogsPagination(t *testing.T) {
 			}
 		}
 
+		long := strings.Repeat("x", maxLogPageBytes*5/8)
+		late, live := rec(-2*time.Second, "late"), rec(0, "live")
+		burst := slices.Repeat([]protocol.LogRecord{rec(-1*time.Second, "burst")}, maxLogPage-3)
+		for i := range burst {
+			burst[i].Body += strconv.Itoa(i)
+		}
 		for _, tc := range []struct {
-			omitted time.Duration
-			padding int
-			want    []string
+			name           string
+			before, arrive []protocol.LogRecord
+			want           []string
 		}{
-			{-4 * time.Second, 0, []string{"kept\n", "latest\n", "late\n", "live\n"}},
-			{-4 * time.Second, maxLogPageBytes * 5 / 8, []string{"kept\n", "latest\n", "late\n", "live\n"}},
-			{-2 * time.Second, 0, []string{"kept\n", "latest\n", "live\n"}},
+			{
+				"a late log at the first printed time", []protocol.LogRecord{rec(-4*time.Second, "omitted"), rec(-2*time.Second, "kept"), rec(-1*time.Second, "latest")},
+				[]protocol.LogRecord{late, live},
+				[]string{" kept\n", " latest\n", " late\n", " live\n"},
+			},
+			{
+				"a printed log that comes back cut", []protocol.LogRecord{rec(-4*time.Second, "omitted"), rec(-2*time.Second, long+"kept"), rec(-1*time.Second, long+"latest")},
+				[]protocol.LogRecord{late, live},
+				[]string{"kept\n", "latest\n", " late\n", " live\n"},
+			},
+			{
+				"a late log that ends like a printed one", []protocol.LogRecord{rec(-4*time.Second, "omitted"), rec(-2*time.Second, "too late"), rec(-1*time.Second, "latest")},
+				append([]protocol.LogRecord{late, live}, burst...),
+				[]string{" too late\n", " latest\n", "chat late\n", " live\n"},
+			},
+			{
+				"a limit that splits one time", []protocol.LogRecord{rec(-2*time.Second, "omitted"), rec(-2*time.Second, "kept"), rec(-1*time.Second, "latest")},
+				[]protocol.LogRecord{live},
+				[]string{" kept\n", " latest\n", " live\n"},
+			},
 		} {
-			padding := strings.Repeat("x", tc.padding)
-			all = []protocol.LogRecord{rec(tc.omitted, "omitted"), rec(-2*time.Second, padding+"kept"), rec(-1*time.Second, padding+"latest")}
+			all = tc.before
 			ctx, cancel := context.WithCancel(t.Context())
 			followed := &observedOutput{onWrite: func(text string) {
 				if strings.Contains(text, "live") {
 					cancel()
-				} else if len(all) == 3 {
-					all = append(slices.Insert(all, 2, rec(-2*time.Second, "late")), rec(0, "live"))
+				} else if len(all) == len(tc.before) {
+					all = slices.SortedStableFunc(slices.Values(slices.Concat(tc.before, tc.arrive)), func(a, b protocol.LogRecord) int { return strings.Compare(a.Time, b.Time) })
 				}
 			}}
 			if err := executeCommand(ctx, []string{"logs", "chat", "--env", "prod", "--since", "60m", "--limit", "2", "-f"}, followed, nil, h.run); !errors.Is(err, context.Canceled) {
-				t.Fatalf("truncated follow = %v", err)
+				t.Fatalf("%s: follow = %v", tc.name, err)
 			}
 			wantOrder(followed.String(), tc.want...)
 			if strings.Contains(followed.String(), "omitted") {
-				t.Fatalf("truncated follow replayed omitted log: %q", followed.String())
+				t.Fatalf("%s: replayed omitted log: %q", tc.name, followed.String())
 			}
 		}
 
