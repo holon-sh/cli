@@ -378,7 +378,7 @@ func withProgress(cmd *cobra.Command, config *commandConfig, message string) *co
 		config.output, config.Auth.Output = output, output
 		cmd.SetOut(renderedOut)
 		cmd.SetErr(output)
-		defer func() { output.finish(errors.Join(result, cmd.Context().Err()), message) }()
+		defer func() { output.finish(cmd.Context(), result, message) }()
 		return run(cmd, args)
 	}
 	return cmd

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -21,6 +22,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
@@ -428,20 +430,28 @@ func TestReplaceExecutionWaitsOnActiveLifecycle(t *testing.T) {
 
 func TestDeployCancellationReporting(t *testing.T) {
 	t.Parallel()
-	hostedV1, hostedV2 := remoteApp("hosted", "https://v1.example/mcp", false), remoteApp("hosted", "https://v2.example/mcp", false)
+	v1 := []protocol.App{remoteApp("hosted", "https://v1.example/mcp", false)}
+	v2 := []protocol.App{remoteApp("hosted", "https://v2.example/mcp", false)}
+	rolling, pending, failed := prodSession("2", v2, false), prodSession("2", v2, false), prodSession("2", v2, false)
+	pending.Operation = &protocol.LifecycleOperation{ID: "deploy-op"}
+	failed.Conditions[0].Reason = protocol.ReasonProgressDeadline
 
 	for _, tc := range []struct {
-		name                                                    string
-		cancelDuringWrite, committed, probe, unchanged, pending bool
-		wantMsg                                                 string
-		wantCanceledTTY                                         bool
+		name             string
+		initial          []protocol.App
+		accepted, probed *protocol.SessionResponse // the answers to the update and to the check of a canceled one, if any
+		wantErr          string
+		wantState        ansi.ProgramState
+		wantShown        string // the error if empty
 	}{
-		{"canceled while waiting after commit", false, true, false, false, false, "continues rolling out", false},
-		{"canceled while waiting with pending lifecycle", false, true, false, false, true, "lifecycle hooks", false},
-		{"canceled mid-update when server committed", true, true, false, false, false, "continues rolling out", false},
-		{"canceled mid-update when server did not commit", true, false, false, false, false, "", true},
-		{"canceled mid-update on unchanged ready redeploy", true, false, false, true, false, "", true},
-		{"canceled mid-update when verification fails", true, false, true, false, false, "outcome is unknown", false},
+		{"waiting after commit", v1, &rolling, nil, "continues rolling out", ansi.ProgramStateIdle, ""},
+		{"waiting with pending lifecycle", v1, &pending, nil, "lifecycle hooks are pending", ansi.ProgramStateIdle, ""},
+		{"mid-update, committed", v1, nil, &rolling, "continues rolling out", ansi.ProgramStateIdle, ""},
+		{"mid-update, committed and ready", v1, nil, new(prodSession("2", v2, true)), "", ansi.ProgramStateDone, "Deployment ready"},
+		{"mid-update, committed and failed", v1, nil, &failed, "session failed", ansi.ProgramStateError, ""},
+		{"mid-update, not committed", v1, nil, new(prodSession("2", v1, false)), "context canceled", ansi.ProgramStateIdle, "Canceled"},
+		{"mid-update, unchanged ready redeploy", v2, nil, new(prodSession("1", v2, true)), "context canceled", ansi.ProgramStateIdle, "Canceled"},
+		{"mid-update, verification fails", v1, nil, nil, "outcome is unknown", ansi.ProgramStateIdle, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -449,57 +459,50 @@ func TestDeployCancellationReporting(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				h := newRunHarness(t)
-				var reads int
-				initial := hostedV1
-				if tc.unchanged {
-					initial = hostedV2
+				interrupt := func(w http.ResponseWriter, r *http.Request) {
+					cancel()
+					<-r.Context().Done()
+					writeJSON(w, struct{}{})
 				}
+				var reads int
 				h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
 					switch toolName(r) {
 					case protocol.ToolGetSession:
 						if reads++; reads == 1 {
-							writeJSON(w, prodSession("1", []protocol.App{initial}, true))
-						} else if !tc.cancelDuringWrite {
-							cancel()
-							<-r.Context().Done()
-							writeJSON(w, struct{}{})
-						} else if tc.probe {
-							w.WriteHeader(http.StatusServiceUnavailable)
-						} else if tc.unchanged {
-							writeJSON(w, prodSession("1", []protocol.App{hostedV2}, true))
+							writeJSON(w, prodSession("1", tc.initial, true))
+						} else if tc.accepted != nil {
+							interrupt(w, r)
+						} else if tc.probed != nil {
+							writeJSON(w, *tc.probed)
 						} else {
-							app := hostedV1
-							if tc.committed {
-								app = hostedV2
-							}
-							writeJSON(w, prodSession("2", []protocol.App{app}, false))
+							w.WriteHeader(http.StatusServiceUnavailable)
 						}
 					case protocol.ToolUpdateSession:
-						if tc.cancelDuringWrite {
-							cancel()
-							<-r.Context().Done()
-							writeJSON(w, struct{}{})
-							return
+						if tc.accepted != nil {
+							writeJSON(w, *tc.accepted)
+						} else {
+							interrupt(w, r)
 						}
-						resp := prodSession("2", []protocol.App{hostedV2}, false)
-						if tc.pending {
-							resp.Operation = &protocol.LifecycleOperation{ID: "deploy-op"}
-						}
-						writeJSON(w, resp)
 					}
 				}, protocol.ToolGetSession, protocol.ToolUpdateSession)
 				h.start(t)
-				err := executeCommand(ctx, []string{"deploy", "hosted=https://v2.example/mcp"}, nil, nil, h.run)
-				if !errors.Is(err, context.Canceled) || tc.wantMsg != "" && !strings.Contains(err.Error(), tc.wantMsg) || tc.wantMsg == "" && strings.Contains(err.Error(), "rolling out") {
-					t.Fatalf("err = %v, want %q", err, tc.wantMsg)
-				}
 				tty := must(os.CreateTemp(t.TempDir(), "tty"))(t)
 				defer tty.Close()
-				o := &progressOutput{stderr: tty, tty: tty, rows: map[string]progressRow{}, said: map[string]string{}, stop: make(chan struct{})}
-				o.building("hosted", "deploying")
-				o.finish(errors.Join(err, context.Canceled), "Deployment ready")
-				if strings.Contains(string(must(os.ReadFile(tty.Name()))(t)), "Canceled") != tc.wantCanceledTTY {
-					t.Fatalf("tty finish mismatch for wantCanceledTTY=%t", tc.wantCanceledTTY)
+				config := h.run
+				config.output, _ = newProgressOutput(io.Discard, tty, false, false)
+				config.output.tty, config.output.stop = tty, make(chan struct{})
+				config.apps = must(config.manifest.selectApps([]string{"hosted=https://v2.example/mcp"}))(t)
+				err := runDeploy(ctx, io.Discard, config)
+				if (err != nil) != (tc.wantErr != "") || err != nil && !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want %q", err, tc.wantErr)
+				}
+				config.output.finish(ctx, err, "Deployment ready")
+				if tc.wantShown == "" {
+					tc.wantShown = err.Error()
+				}
+				shown := string(must(os.ReadFile(tty.Name()))(t))
+				if !strings.Contains(shown, setProgramStatus("", tc.wantShown, tc.wantState)) {
+					t.Fatalf("terminal = %q, want %q", shown, tc.wantShown)
 				}
 			})
 		})
