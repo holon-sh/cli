@@ -250,9 +250,13 @@ func parseTemplate(text string, literal func(any) string) *template.Template {
 }
 
 // interfaceName returns the name of an app's interface in TypeScript. No two aliases share one, because none has an
-// underscore.
+// underscore. The alias of a page's own app comes from its server's name, which may start with a digit.
 func interfaceName(alias string) string {
-	return strings.ToUpper(alias[:1]) + strings.ReplaceAll(alias[1:], "-", "_")
+	name := strings.ToUpper(alias[:1]) + strings.ReplaceAll(alias[1:], "-", "_")
+	if name[0] <= '9' {
+		return "_" + name
+	}
+	return name
 }
 
 func toolAnnotations(contract *Contract) map[string]json.RawMessage {

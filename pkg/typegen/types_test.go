@@ -588,6 +588,16 @@ func TestCallerHasNoClientOfItsOwn(t *testing.T) {
 	}
 }
 
+func TestTypeScriptPageOfAnAppNamedWithADigit(t *testing.T) {
+	t.Parallel()
+	app := typeScriptApp(t)
+	put(t, app, "package.json", `{"type":"module","dependencies":{"holon-ui":"^0.0.1"},"imports":{"#holon-ui":"./generated/holon-ui/index.mjs"}}`)
+	metadata := &Metadata{Identity: Identity{"example.com/3d-viewer", "1.0.0"}, Schema: contractOf(t, functionsPage, functionsEvents)}
+	ok(t, writeSlot(app, TargetUI, must((&preparedConsumer{}).clients(TargetUI, metadata, nil))(t)))
+	put(t, app, "main.ts", "import { connect } from \"#holon-ui\";\nconsole.log((await connect()).app.export_orders);\n")
+	accepts(t, app)
+}
+
 func TestPythonFunctions(t *testing.T) {
 	t.Parallel()
 	app := pythonApp(t)
