@@ -41,10 +41,10 @@ github.com/holon-sh/mcp-bridge v0.0.20 h1:kYRSYvC1h8tWFPnxZGgGaQt6N2gRv+xQwDePRU
 github.com/holon-sh/mcp-bridge v0.0.20/go.mod h1:4Zj3W5TYQhZ4kENbZhXMZmspaqnXmQYYxaLw9GHIYVM=
 github.com/holon-sh/om v0.0.31 h1:tkum0H6g9slcn8KLr88D7wJMWz14tevFvwhUgMi3+Gg=
 github.com/holon-sh/om v0.0.31/go.mod h1:mjbmH91EyZtgimLyn5B6xpZ+Xxaw9OHPnhvxYyjE0OA=
-github.com/holon-sh/protocol v0.0.1-dev.26.0.20261228232334-6d0d16bee3f3 h1:APQi+uAWGmvz/Samg/fv80O28fjL1HExJBGkV84i2FY=
-github.com/holon-sh/protocol v0.0.1-dev.26.0.20261228232334-6d0d16bee3f3/go.mod h1:evk5shdLw43mGrC3s5hg1HLXc1CbieOYRccFy5NgRVI=
-github.com/holon-sh/sdk-go v0.0.1-dev.32.0.20261229154650-0829e3a6da51 h1:Op0T1j1fPYKzL3qO7rx7ZJPKdoeWbgTtvbv7KoCrj00=
-github.com/holon-sh/sdk-go v0.0.1-dev.32.0.20261229154650-0829e3a6da51/go.mod h1:efUvHSfZUpu5uyCaS333TT0q6LU3jSjUaFqcN72Grqc=
+github.com/holon-sh/protocol v0.0.1-dev.26.0.20261229172644-494fcacd0977 h1:/IOeP2A70eOIvjCUpcCmwEAkyw833oORMYNQKbdhsuA=
+github.com/holon-sh/protocol v0.0.1-dev.26.0.20261229172644-494fcacd0977/go.mod h1:evk5shdLw43mGrC3s5hg1HLXc1CbieOYRccFy5NgRVI=
+github.com/holon-sh/sdk-go v0.0.1-dev.32.0.20261229190842-5598c6eef8f9 h1:6XaofsJQJFnstA+gxrh633u9690jxtsIMGj3V1JCmwI=
+github.com/holon-sh/sdk-go v0.0.1-dev.32.0.20261229190842-5598c6eef8f9/go.mod h1:efUvHSfZUpu5uyCaS333TT0q6LU3jSjUaFqcN72Grqc=
 github.com/inconshreveable/mousetrap v1.1.0 h1:wN+x4NVGpMsO7ErUn/mUI3vEoE6Jt13X2s0bqwp9tc8=
 github.com/inconshreveable/mousetrap v1.1.0/go.mod h1:vpF70FUmC8bwa3OWnCshd2FqLfsEA9PFc4w1p2J65bw=
 github.com/jbenet/go-context v0.0.0-20150711004518-d14ea06fba99 h1:BQSFePA1RWJOlocH6Fxy8MmwDt+yVQYULKfN0RoTN8A=
