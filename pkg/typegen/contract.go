@@ -408,8 +408,11 @@ func subsumes(sub, sup any, output bool) bool {
 	if supReq, _ := supMap["required"].([]any); slices.ContainsFunc(supReq, func(r any) bool { return !slices.Contains(subReq, r) }) {
 		return false
 	}
-	if subMap["patternProperties"] != nil || subMap["unevaluatedProperties"] != nil {
-		if !reflect.DeepEqual(subMap["properties"], supMap["properties"]) || !reflect.DeepEqual(subMap["additionalProperties"], supMap["additionalProperties"]) {
+	subAddRaw, supAddRaw := subMap["additionalProperties"], supMap["additionalProperties"]
+	unevalProp := subMap["unevaluatedProperties"] != nil &&
+		(subAddRaw == nil || supAddRaw == nil || output && supAddRaw == false && subMap["unevaluatedProperties"] != false)
+	if subMap["patternProperties"] != nil || unevalProp {
+		if !reflect.DeepEqual(subMap["properties"], supMap["properties"]) || !reflect.DeepEqual(subAddRaw, supAddRaw) {
 			return false
 		}
 	} else {
@@ -438,7 +441,7 @@ func subsumes(sub, sup any, output bool) bool {
 			}
 		}
 	}
-	if subMap["unevaluatedItems"] != nil {
+	if subMap["unevaluatedItems"] != nil && (subMap["items"] == nil || supMap["items"] == nil) {
 		return reflect.DeepEqual(subMap["items"], supMap["items"])
 	}
 	return subsumes(subMap["items"], supMap["items"], output)
