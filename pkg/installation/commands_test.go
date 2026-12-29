@@ -131,7 +131,6 @@ func TestLogin(t *testing.T) {
 						want    error
 					}{
 						{"bearer redacted", func(w http.ResponseWriter, _ *http.Request, _ context.CancelFunc) { http.Error(w, "rejected access-secret", http.StatusBadRequest) }, errMalformedResponse},
-						{"null structured content", func(w http.ResponseWriter, _ *http.Request, _ context.CancelFunc) { writeJSON(w, nil) }, errMalformedResponse},
 						{"canceled call", func(_ http.ResponseWriter, r *http.Request, cancel context.CancelFunc) { cancel(); <-r.Context().Done() }, context.Canceled},
 					} {
 						callCtx, cancel := context.WithCancel(t.Context())

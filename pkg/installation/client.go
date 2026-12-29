@@ -801,11 +801,11 @@ func httpFailure(req *http.Request, response *http.Response, data []byte, token 
 
 // sendJSON posts body as JSON, or sends a GET without one.
 func (m *Client) sendJSON(ctx context.Context, host protocol.Host, path, token string, body, result any) error {
-	client, method, timeout := *m.httpClient, http.MethodGet, defaultHTTPTimeout
+	method, timeout := http.MethodGet, defaultHTTPTimeout
 	var content io.Reader
 	if body != nil {
 		data, _ := json.Marshal(body)
-		content, method, timeout, client.Timeout = bytes.NewReader(data), http.MethodPost, 5*time.Minute, 0
+		content, method, timeout = bytes.NewReader(data), http.MethodPost, 5*time.Minute
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -820,11 +820,11 @@ func (m *Client) sendJSON(ctx context.Context, host protocol.Host, path, token s
 	if uid := m.info.Installation.UID; uid != "" {
 		request.Header.Set(protocol.HeaderInstallationUID, uid)
 	}
-	response, err := client.Do(clientutil.Bearer(request, origin, token))
+	response, err := m.clientWithTimeout(0).Do(clientutil.Bearer(request, origin, token))
 	if err != nil {
 		return cmp.Or(ctx.Err(), err)
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 	data, err := clientutil.ReadLimited(response.Body, maxHTTPBody)
 	switch {
 	case errors.Is(err, clientutil.ErrContentTooLarge):
@@ -873,7 +873,7 @@ func (m *Client) callTool(ctx context.Context, token string, host protocol.Host,
 	result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: json.RawMessage(data)})
 	if err != nil {
 		if wire, ok := errors.AsType[*jsonrpc.Error](err); ok && token != "" &&
-			(strings.Contains(wire.Error(), token) || strings.Contains(string(wire.Data), token)) {
+			(strings.Contains(wire.Message, token) || strings.Contains(string(wire.Data), token)) {
 			return errMalformedResponse
 		}
 		return err
@@ -902,15 +902,12 @@ func (m *Client) control(ctx context.Context, host protocol.Host) (*mcp.ClientSe
 		return session.(*mcp.ClientSession), nil
 	}
 	origin, _ := protocol.HostOrigin(m.baseURL, host, "")
-	client := *m.httpClient
-	client.Timeout = 0
+	client := *m.clientWithTimeout(0)
 	const maxBody = 2*typegen.MaxContractBytes + maxHTTPBody
 	base := cmp.Or(client.Transport, http.DefaultTransport)
 	client.Transport = clientutil.RoundTripFunc(func(request *http.Request) (*http.Response, error) {
 		if request.Header.Get(bridgeproxy.HeaderMethod) == "notifications/cancelled" {
-			if request.Body != nil {
-				_ = request.Body.Close()
-			}
+			_ = request.Body.Close()
 			return &http.Response{StatusCode: http.StatusAccepted, Body: http.NoBody}, nil
 		}
 		token, _ := request.Context().Value(bearerKey{}).(string)
@@ -920,7 +917,7 @@ func (m *Client) control(ctx context.Context, host protocol.Host) (*mcp.ClientSe
 		if err != nil {
 			return nil, err
 		}
-		defer response.Body.Close()
+		defer func() { _ = response.Body.Close() }()
 		data, err := clientutil.ReadLimited(response.Body, maxBody)
 		if err != nil {
 			return nil, err

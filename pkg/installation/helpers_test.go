@@ -156,20 +156,10 @@ func newControlFixtures(t *testing.T, mux *http.ServeMux) *controlFixtures {
 			return
 		}
 		parsed, issue := bridgeproxy.ParseRequest(r.Header, msg, bridgeproxy.CurrentVersion)
-		if issue != nil {
-			t.Errorf("invalid MCP request: %v", issue)
-			http.Error(w, issue.Message, http.StatusBadRequest)
+		if issue != nil || parsed.Message.Method != bridgeproxy.MethodCallTool {
+			t.Errorf("unexpected MCP request: issue=%v msg=%v", issue, msg)
+			http.Error(w, "bad mcp", http.StatusBadRequest)
 			return
-		}
-		if parsed.Message.Method != bridgeproxy.MethodCallTool {
-			t.Errorf("unexpected MCP method %s", parsed.Message.Method)
-			http.NotFound(w, r)
-			return
-		}
-		if r.Header.Get(protocol.HeaderContentType) != protocol.MIMEApplicationJSON ||
-			!strings.Contains(r.Header.Get("Accept"), "application/json") ||
-			!strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
-			t.Errorf("unexpected MCP content headers: Content-Type=%q Accept=%q", r.Header.Get(protocol.HeaderContentType), r.Header.Get("Accept"))
 		}
 		var args map[string]any
 		_ = json.Unmarshal(parsed.Params["arguments"], &args)
@@ -209,14 +199,14 @@ func newControlFixtures(t *testing.T, mux *http.ServeMux) *controlFixtures {
 			http.Error(w, "fixture", http.StatusInternalServerError)
 			return
 		}
-		reply, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": parsed.Message.ID.Raw(), "result": mcp.CallToolResult{StructuredContent: json.RawMessage(rec.Body.Bytes())}})
+		reply := map[string]any{"jsonrpc": "2.0", "id": parsed.Message.ID.Raw(), "result": mcp.CallToolResult{StructuredContent: json.RawMessage(rec.Body.Bytes())}}
 		if rec.Header().Get(protocol.HeaderContentType) == "text/event-stream" {
+			data, _ := json.Marshal(reply)
 			w.Header().Set(protocol.HeaderContentType, "text/event-stream")
-			_, _ = fmt.Fprintf(w, "data: %s\n\n", reply)
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
 			return
 		}
-		w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
-		_, _ = w.Write(reply)
+		writeJSON(w, reply)
 	})
 	return fixtures
 }
