@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"os"
@@ -292,49 +293,35 @@ func TestRunDeployLifecycle(t *testing.T) {
 }
 
 func TestConcurrentProductionChanges(t *testing.T) {
-	t.Parallel()
-	app := func(name, version string) protocol.App {
-		return protocol.App{Name: name, Remote: &protocol.Remote{URL: "https://" + name + ".example/" + version}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}
-	}
-	hosted, other := app("hosted", "v1"), app("other", "v1")
-	without, with := []protocol.App{other}, []protocol.App{hosted, other}
-	deploy, remove := []string{"deploy", "hosted=" + hosted.Remote.URL}, []string{"app", "remove", "hosted", "--env", "prod"}
-	for _, tc := range []struct {
-		name                     string
-		args                     []string
-		before, accepted, latest []protocol.App
-		superseded               bool
-	}{
-		{"deploy ignores another app", deploy, without, with, []protocol.App{hosted, app("other", "v2")}, false},
-		{"deploy is superseded by its own app", deploy, without, with, []protocol.App{app("hosted", "v2"), other}, true},
-		{"removal ignores another app", remove, with, without, []protocol.App{app("other", "v2")}, false},
-		{"removal is superseded by a deploy of the app", remove, with, without, with, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			synctest.Test(t, func(t *testing.T) {
-				h := newRunHarness(t)
-				h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
-					session := protocol.SessionResponse{Name: protocol.ProductionName, UID: "production-uid", Generation: 1, Revision: "1", Apps: tc.before}
-					switch {
-					case toolName(r) == protocol.ToolUpdateSession:
-						session.Generation, session.Revision, session.Apps = 2, "2", tc.accepted
-						session.Operation = &protocol.LifecycleOperation{ID: "finished before the next read"}
-					case toolArgs(r)["revision"] != nil:
-						session.Generation, session.Revision, session.Apps = 3, "3", tc.latest
-						session.Conditions = []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}}
+	for _, command := range []string{"deploy hosted=https://example.com/deployed", "app remove hosted --env prod"} {
+		for changed, want := range map[string]string{"hosted": "deployment was superseded", "other": "<nil>"} {
+			t.Run(command+" while "+changed+" changes", func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					app := func(name, path string) protocol.App {
+						return protocol.App{Name: name, Remote: &protocol.Remote{URL: "https://example.com/" + path}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}
 					}
-					writeJSON(w, session)
-				}, protocol.ToolGetSession, protocol.ToolUpdateSession)
-				h.start(t)
-				err := executeCommand(t.Context(), tc.args, nil, nil, h.run)
-				if !tc.superseded {
-					ok(t, err)
-				} else if err == nil || !strings.Contains(err.Error(), "superseded") {
-					t.Fatalf("error = %v, want superseded", err)
-				}
+					session := protocol.SessionResponse{Name: protocol.ProductionName, Revision: "1", Apps: []protocol.App{app("hosted", "original"), app("other", "original")}}
+					replace := func(name string, apps ...protocol.App) {
+						session.Apps = append(slices.DeleteFunc(session.Apps, func(a protocol.App) bool { return a.Name == name }), apps...)
+					}
+					h := newRunHarness(t)
+					h.control.on(func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, session) }, protocol.ToolGetSession)
+					h.control.on(func(w http.ResponseWriter, r *http.Request) {
+						var input protocol.UpdateSessionRequest
+						ok(t, json.NewDecoder(r.Body).Decode(&input))
+						replace("hosted", input.Desired.Apps...)
+						session.Operation = &protocol.LifecycleOperation{ID: "finished before the next read"}
+						writeJSON(w, session)
+						replace(changed, app(changed, "concurrent"))
+						session.Operation, session.Conditions = nil, []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}}
+					}, protocol.ToolUpdateSession)
+					h.start(t)
+					if err := executeCommand(t.Context(), strings.Fields(command), nil, nil, h.run); fmt.Sprint(err) != want {
+						t.Fatalf("error = %v, want %s", err, want)
+					}
+				})
 			})
-		})
+		}
 	}
 }
 
