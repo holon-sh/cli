@@ -736,7 +736,6 @@ func TestDevSavesCostLittle(t *testing.T) {
 				}
 			})
 			f.save(map[string]string{"alpha/tools.py": "second", "gamma/tools.py": "second"}, "gamma: ready")
-			f.watching()
 			if strings.Contains(f.stderr.String(), "failed") {
 				t.Fatalf("transitive save reported failure: %q", f.stderr.String())
 			}
@@ -751,7 +750,6 @@ func TestDevSavesCostLittle(t *testing.T) {
 				writeJSON(w, json.RawMessage(strings.ReplaceAll(servedContract, `"lookup"`, `"`+tool+`"`)))
 			}, protocol.ToolGetAppContract)
 			f.save(map[string]string{"alpha/tools.py": "third", "delta/tools.py": "third"}, "alpha: ready")
-			f.watching()
 			f.lock(func() {
 				for _, name := range []string{"alpha", "delta"} {
 					if !hasClient(f.running[name].files, "holon/apps/linear", "lookup_v2") {

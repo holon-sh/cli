@@ -614,16 +614,13 @@ func (d *devLoop) sync(ctx context.Context) error {
 					return
 				}
 				_ = d.recordContract(name, contract)
-				if extReads[name] > 1 {
+				if extReads[name]--; extReads[name] > 0 {
 					startRead(name)
-				} else {
-					delete(extReads, name)
 				}
 			}
 		}()
 	}
 	pending := func(name string) bool { return d.dirty[name] && turns[name] < 3 && d.local(name) != nil }
-	active := func(name string) bool { return running[name] || extReads[name] > 0 || pending(name) }
 	launch := func() {
 		if ctx.Err() != nil {
 			return
@@ -636,7 +633,7 @@ func (d *devLoop) sync(ctx context.Context) error {
 			}
 			i := slices.IndexFunc(d.manifest.Apps, func(a manifestApp) bool { return a.Name == name })
 			v := i >= 0 && slices.ContainsFunc(d.manifest.Apps[i].uses(), func(dep string) bool {
-				return active(dep) || blocked(dep)
+				return running[dep] || extReads[dep] > 0 || pending(dep) || blocked(dep)
 			})
 			memo[name] = v
 			return v
