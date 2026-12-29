@@ -104,6 +104,28 @@ func toolArgs(r *http.Request) map[string]any {
 	return input
 }
 
+// newestLogs answers get_logs as the server does, with at most the request's limit of records and 64 KiB of bodies.
+func newestLogs(t *testing.T, r *http.Request, records []protocol.LogRecord) protocol.SessionLogs {
+	t.Helper()
+	var request logsRequest
+	ok(t, json.NewDecoder(r.Body).Decode(&request))
+	since := must(time.Parse(time.RFC3339Nano, request.Since))(t)
+	before := must(time.Parse(time.RFC3339Nano, cmp.Or(request.Before, "9999-01-01T00:00:00Z")))(t)
+	page := slices.DeleteFunc(slices.Clone(records), func(r protocol.LogRecord) bool {
+		at := must(time.Parse(time.RFC3339Nano, r.Time))(t)
+		return at.Before(since) || !at.Before(before)
+	})
+	page = page[max(0, len(page)-request.Limit):]
+	left := 64 << 10
+	for i, r := range slices.Backward(page) {
+		if left -= len(r.Body); left <= 0 {
+			page[i].Body = r.Body[-left:]
+			return protocol.SessionLogs{Records: page[i:]}
+		}
+	}
+	return protocol.SessionLogs{Records: page}
+}
+
 type controlFixture struct {
 	tools   []string
 	match   map[string]string
