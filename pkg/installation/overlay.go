@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -75,10 +76,11 @@ type cachedDigest struct {
 type digestCache struct {
 	mu      sync.RWMutex
 	entries map[string]cachedDigest
+	limit   int
 }
 
 func newDigestCache() *digestCache {
-	return &digestCache{entries: map[string]cachedDigest{}}
+	return &digestCache{entries: map[string]cachedDigest{}, limit: digestCacheLimit}
 }
 
 func (c *digestCache) delete(p string) {
@@ -114,6 +116,18 @@ type regularTarget struct {
 	cacheable bool
 }
 
+func openRegular(p string) (*os.File, fs.FileInfo, error) {
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		return nil, nil, errors.Join(cmp.Or(err, errSourceChanged), f.Close())
+	}
+	return f, fi, nil
+}
+
 func hashFile(cache *digestCache, t *regularTarget, cutoff time.Time) error {
 	key := statKey(t.info)
 	if cache != nil {
@@ -125,22 +139,18 @@ func hashFile(cache *digestCache, t *regularTarget, cutoff time.Time) error {
 			return nil
 		}
 	}
-	f, err := os.Open(t.path)
+	f, fi, err := openRegular(t.path)
 	if err != nil {
 		return err
 	}
 	bufPtr := copyBufPool.Get().(*[]byte)
 	defer copyBufPool.Put(bufPtr)
-	fi, statErr := f.Stat()
-	if statErr == nil {
-		h := sha256.New()
-		if _, statErr = io.CopyBuffer(h, struct{ io.Reader }{f}, *bufPtr); statErr == nil {
-			t.digest = digest.NewDigest(digest.SHA256, h).String()
-		}
-	}
-	if err := errors.Join(statErr, f.Close()); err != nil {
+	h := sha256.New()
+	_, copyErr := io.CopyBuffer(h, struct{ io.Reader }{f}, *bufPtr)
+	if err := errors.Join(copyErr, f.Close()); err != nil {
 		return err
 	}
+	t.digest = digest.NewDigest(digest.SHA256, h).String()
 	if cache != nil && statKey(fi) == key && os.SameFile(fi, t.info) && !fi.ModTime().After(cutoff) {
 		t.info, t.cacheable = fi, true
 	}
@@ -173,13 +183,19 @@ func resolveRegulars(ctx context.Context, cache *digestCache, items []regularTar
 	}
 	if cache != nil {
 		cache.mu.Lock()
-		if len(cache.entries) > digestCacheLimit {
-			clear(cache.entries)
-		}
+		limit := cmp.Or(cache.limit, digestCacheLimit)
 		for i := range items {
-			if items[i].cacheable {
-				cache.entries[items[i].path] = cachedDigest{info: items[i].info, digest: items[i].digest}
+			if !items[i].cacheable {
+				continue
 			}
+			p := items[i].path
+			if _, exists := cache.entries[p]; !exists && len(cache.entries) >= limit {
+				for k := range cache.entries {
+					delete(cache.entries, k)
+					break
+				}
+			}
+			cache.entries[p] = cachedDigest{info: items[i].info, digest: items[i].digest}
 		}
 		cache.mu.Unlock()
 	}
@@ -360,7 +376,7 @@ func writeStableTar(ctx context.Context, w io.Writer, files map[string]sourceFil
 			return err
 		}
 		if e.info != nil && e.mode.IsRegular() {
-			f, err := os.Open(e.path)
+			f, _, err := openRegular(e.path)
 			if err != nil {
 				return err
 			}

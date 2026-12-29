@@ -973,7 +973,7 @@ func SnapshotSource(name, dir, destination string) (string, error) {
 		if err != nil {
 			return err
 		}
-		defer input.Close()
+		defer func() { _ = input.Close() }()
 		if !write {
 			_, err := io.Copy(hash, input)
 			return err

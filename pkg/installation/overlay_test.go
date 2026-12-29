@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -90,6 +91,17 @@ func TestDevReloadOverlayContracts(t *testing.T) {
 	}
 	if s1, s2 := (*reloads)[0].Source, (*reloads2)[0].Source; s1 != s2 || !bytes.Equal(reg1.blob(t, "alpha", s1), reg2.blob(t, "alpha", s2)) {
 		t.Fatalf("nondeterministic overlay: %s != %s", s1, s2)
+	}
+	loop2.digests.limit = len(initial) - 1
+	if _, err := loop2.reloadApp(t.Context(), app2, nil); err != nil || len(loop2.digests.entries) != len(initial) {
+		t.Fatalf("zero-insert reload evicted warm cache: err=%v entries=%d", err, len(loop2.digests.entries))
+	}
+	bounded, bApp, _, _ := record(t, dir)
+	bounded.digests.limit = 3
+	for range 2 {
+		if _, err := bounded.reloadApp(t.Context(), bApp, nil); err != nil || len(bounded.digests.entries) != 3 {
+			t.Fatalf("bounded digest cache err=%v entries=%d, want 3", err, len(bounded.digests.entries))
+		}
 	}
 
 	writeInPlace := func(s string) {
@@ -169,6 +181,16 @@ func TestDevReloadOverlayContracts(t *testing.T) {
 	if ov, err := packOverlay(t.Context(), files); !errors.Is(err, errSourceChanged) {
 		ov.remove()
 		t.Fatalf("packOverlay err = %v, want %v", err, errSourceChanged)
+	}
+	toolsPath := filepath.Join(dir, "tools.py")
+	ok(t, os.Remove(toolsPath))
+	ok(t, syscall.Mkfifo(toolsPath, 0o600))
+	if err := hashFile(nil, &regularTarget{path: toolsPath, info: f.info}, time.Now()); !errors.Is(err, errSourceChanged) {
+		t.Fatalf("hashFile fifo err = %v, want %v", err, errSourceChanged)
+	}
+	if ov, err := packOverlay(t.Context(), files); !errors.Is(err, errSourceChanged) {
+		ov.remove()
+		t.Fatalf("packOverlay fifo err = %v, want %v", err, errSourceChanged)
 	}
 }
 
