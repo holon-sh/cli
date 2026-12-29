@@ -295,6 +295,74 @@ func TestRunDeployLifecycle(t *testing.T) {
 	})
 }
 
+func remoteApp(name, url string, inherited bool) protocol.App {
+	return protocol.App{Name: name, Inherited: inherited, Remote: &protocol.Remote{URL: url}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{OAuth: &protocol.OAuthRequirement{}}}}
+}
+
+func prodSession(rev string, apps []protocol.App, ready bool) protocol.SessionResponse {
+	cond := protocol.Condition{Type: protocol.ConditionReady, Status: protocol.ConditionFalse, Reason: "Provisioning"}
+	if ready {
+		cond = protocol.Condition{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}
+	}
+	gen, _ := strconv.ParseInt(rev, 10, 64)
+	return protocol.SessionResponse{Name: protocol.ProductionName, UID: "prod-uid", Generation: gen, Revision: rev, Apps: apps, Conditions: []protocol.Condition{cond}}
+}
+
+func TestWaitSessionReadyScoping(t *testing.T) {
+	t.Parallel()
+	hosted, other := remoteApp("hosted", "https://hosted.example/mcp", false), remoteApp("other", "https://other.example/mcp", false)
+
+	for _, tc := range []struct {
+		name    string
+		next    []protocol.App
+		wantErr string
+	}{
+		{"unrelated app updated after operation clears", []protocol.App{hosted, remoteApp("other", "https://other-v2.example/mcp", false)}, ""},
+		{"deployed app replaced after operation clears", []protocol.App{remoteApp("hosted", "https://hosted-v2.example/mcp", false), other}, "superseded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				h := newRunHarness(t)
+				h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
+					switch toolName(r) {
+					case protocol.ToolUpdateSession:
+						s := prodSession("2", []protocol.App{hosted, other}, false)
+						s.Operation = &protocol.LifecycleOperation{ID: "op-1"}
+						writeJSON(w, s)
+					case protocol.ToolGetSession:
+						if toolArgs(r)["revision"] == nil {
+							writeJSON(w, prodSession("1", []protocol.App{other}, true))
+							return
+						}
+						writeJSON(w, prodSession("3", tc.next, true))
+					}
+				}, protocol.ToolGetSession, protocol.ToolUpdateSession)
+				h.start(t)
+				err := executeCommand(t.Context(), []string{"deploy", "hosted=https://hosted.example/mcp"}, nil, nil, h.run)
+				if (err != nil) != (tc.wantErr != "") || tc.wantErr != "" && !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want %q", err, tc.wantErr)
+				}
+			})
+		})
+	}
+
+	t.Run("detached dev ignores inherited production changes", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			h := newRunHarness(t)
+			h.control.on(func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, protocol.SessionResponse{Name: "gentle-otter-482", UID: "dev-uid", Generation: 1, Revision: "1", Apps: []protocol.App{hosted, remoteApp("prod-only", "https://v1.example/mcp", true)}, Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionFalse, Reason: "Provisioning"}}})
+			}, protocol.ToolCreateSession)
+			h.control.onMatch(map[string]string{"session": "gentle-otter-482"}, func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, protocol.SessionResponse{Name: "gentle-otter-482", UID: "dev-uid", Generation: 2, Revision: "2", Apps: []protocol.App{hosted, remoteApp("prod-only", "https://v2.example/mcp", true)}, Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}}, ExpiresAt: "2030-01-02T00:00:00Z"})
+			}, protocol.ToolGetSession)
+			h.start(t)
+			ok(t, executeCommand(t.Context(), []string{"dev", "hosted=https://hosted.example/mcp", "--detach"}, nil, nil, h.run))
+		})
+	})
+}
+
 func git(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=test", "-c", "user.email=test@example.com"}, args...)...)
