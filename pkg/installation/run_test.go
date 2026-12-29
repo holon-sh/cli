@@ -325,9 +325,9 @@ func TestConcurrentProductionChanges(t *testing.T) {
 	}
 }
 
-func TestReplaceExecutionConflicts(t *testing.T) {
-	app := func(name, version string, requires ...string) protocol.App {
-		return protocol.App{Name: name, Remote: &protocol.Remote{URL: "https://example.com/" + version}, Requires: requires}
+func TestUpdateConflicts(t *testing.T) {
+	app := func(name, scope string, requires ...string) protocol.App {
+		return protocol.App{Name: name, Remote: &protocol.Remote{URL: "https://example.com/mcp"}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{OAuth: &protocol.OAuthRequirement{Scopes: []string{scope}}}}, Requires: requires}
 	}
 	session := func(revision, phase, hosted, worker, other string) protocol.SessionResponse {
 		s := protocol.SessionResponse{
@@ -360,25 +360,24 @@ func TestReplaceExecutionConflicts(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var writes string
+				production := session("1", "", "v1", "v1", "v1")
 				h := newRunHarness(t)
 				h.control.on(func(w http.ResponseWriter, r *http.Request) {
-					if toolArgs(r)["revision"] == "2" {
-						writeJSON(w, tc.after)
-					} else {
-						writeJSON(w, tc.during)
+					if toolArgs(r)["revision"] != nil {
+						production = tc.after
 					}
+					writeJSON(w, production)
 				}, protocol.ToolGetSession)
 				h.control.on(func(w http.ResponseWriter, r *http.Request) {
 					if writes += toolArgs(r)["expectedRevision"].(string); writes == "1" {
+						production = tc.during
 						w.WriteHeader(tc.status)
-					} else {
-						writeJSON(w, session("4", "", "v3", "v1", "v2"))
+						return
 					}
+					writeJSON(w, production)
 				}, protocol.ToolUpdateSession)
 				h.start(t)
-				client := must(NewClient(t.Context(), h.run.Auth))(t)
-				defer client.Close()
-				_, err := replaceExecution(t.Context(), client, protocol.ProductionName, session("1", "", "v1", "v1", "v1"), protocol.AppsRequest{Apps: []protocol.App{app("hosted", "v3", "worker")}})
+				err := executeCommand(t.Context(), strings.Fields("access set hosted oauth v3 --env prod"), nil, nil, h.run)
 				if !strings.Contains(fmt.Sprint(err), tc.want) || writes != tc.writes {
 					t.Fatalf("err = %v, writes = %s, want %s and %s", err, writes, tc.want, tc.writes)
 				}

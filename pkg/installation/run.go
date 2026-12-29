@@ -588,19 +588,16 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		if !conflict && !unknown && status != http.StatusPreconditionFailed {
 			return protocol.SessionResponse{}, err
 		}
-		var latest protocol.SessionResponse
-		for {
-			answer, readErr := manager.awaitSession(ctx, name, latest.Revision)
-			if readErr != nil {
-				return protocol.SessionResponse{}, errors.Join(err, readErr)
-			}
-			latest = answer.SessionResponse
-			if current.UID != "" && latest.UID != current.UID {
-				return protocol.SessionResponse{}, errors.New("execution identity changed")
-			}
-			if !conflict || !lifecyclePending(latest) || lifecycleFailed(latest) {
-				break
-			}
+		answer, readErr := manager.awaitSession(ctx, name, "")
+		for readErr == nil && conflict && lifecyclePending(answer.SessionResponse) && !lifecycleFailed(answer.SessionResponse) {
+			answer, readErr = manager.awaitSession(ctx, name, answer.Revision)
+		}
+		if readErr != nil {
+			return protocol.SessionResponse{}, errors.Join(err, readErr)
+		}
+		latest := answer.SessionResponse
+		if current.UID != "" && latest.UID != current.UID {
+			return protocol.SessionResponse{}, errors.New("execution identity changed")
 		}
 		if conflict && (lifecycleFailed(latest) || latest.Revision == current.Revision) {
 			return protocol.SessionResponse{}, err
