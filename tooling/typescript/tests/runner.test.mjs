@@ -174,3 +174,10 @@ test("signatures that cannot be derived fail only a server that needs them", t =
   const plain = extract(app, "server.ts", { signed: true });
   assert.equal(plain.tools?.[0].name, "read", plain.diagnostic);
 });
+
+test("the SDK compares schemas with node:util when it declares a task", t => {
+  const same = 'isDeepStrictEqual({ type: ["null"] }, { type: ["null"] }) && !isDeepStrictEqual({ type: 1 }, { type: "1" })';
+  const app = application(t, { "server.ts": mcpServer("orders", 'import { isDeepStrictEqual } from "node:util";', `if (${same}) server.registerTool("read", {}, () => ({ content: [] }));`) });
+  const served = extract(app, "server.ts");
+  assert.equal(served.tools?.[0]?.name, "read", served.diagnostic);
+});
