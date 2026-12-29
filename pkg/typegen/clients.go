@@ -49,7 +49,6 @@ var (
 		slots[TargetUI].directory + "/**/" + typeScriptDeclarations,
 	}
 	pythonTaken = []string{"act_as", "as_app", "using", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield"}
-	pythonClass = regexp.MustCompile(`(?m)^class (\w+):\n    def __init__\(self, caller: Caller\)`)
 )
 
 func findUp(dir string, rels ...string) string {
@@ -281,7 +280,7 @@ func (c *preparedConsumer) clients(target string, metadata *Metadata, documents 
 	case target == TargetUI && metadata.Schema != nil:
 		own = cmp.Or(c.Alias, ServerKey(metadata.Identity.Name), "app")
 	case served && (target == TargetTS || target == TargetPy):
-		if own = cmp.Or(c.Alias, c.Name); !appName.MatchString(own) {
+		if own = cmp.Or(c.Alias, c.Name); !validAlias(own) {
 			return nil, fmt.Errorf("cannot derive a client name for the own server from %q; write ALIAS=<own server>", own)
 		}
 	}
@@ -392,20 +391,15 @@ func pythonSlot(identity Identity, own string, unread bool, contracts map[string
 			index.Own = entry
 			continue
 		}
-		if err := slot.add(entry.Package, alias, "the tools of alias "+alias, contract.Tools); err != nil {
-			return nil, err
-		}
 		index.Packages = append(index.Packages, entry.Package)
-		entry.Class = string(pythonClass.FindSubmatch(slot.files[entry.Package+"/"+pythonModule])[1])
-		events, err := slot.pythonClient(entry.Package, alias, entry.Class, contract, alias == own)
-		if err != nil {
-			return nil, fmt.Errorf("the tools of alias %s: %w", alias, err)
+		var err error
+		if entry.Class, entry.Events, err = slot.pythonClient(entry.Package, alias, contract, alias == own); err != nil {
+			return nil, err
 		}
 		if alias == own {
 			index.Own = entry
 			continue
 		}
-		entry.Events = events
 		entry.Annotations = toolAnnotations(contract)
 		index.Apps = append(index.Apps, entry)
 	}
