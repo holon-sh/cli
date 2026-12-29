@@ -279,9 +279,9 @@ func (e *Error) Unwrap() error {
 	return &holon.ToolError{Message: cmp.Or(Text(e.Result), asks)}
 }
 
-func shared(caller Caller) Caller {
+func connected(caller Caller) Caller {
 	if caller == nil {
-		return holon.Shared({{literal .Alias}})
+		caller, _ = holon.Connect(context.Background(), {{literal .Alias}})
 	}
 	return caller
 }
@@ -334,15 +334,15 @@ func (c Client) Start{{.Name}}(ctx context.Context, input {{.Input}}) (*holon.Ta
 	if err != nil {
 		return nil, err
 	}
-	return holon.StartTask(ctx, shared(c.Caller), {{literal .Wire}}, args, decoder({{if .Void}}voidCall(Client.{{.Name}}){{else}}Client.{{.Name}}{{end}}))
+	return holon.StartTask(ctx, connected(c.Caller), {{literal .Wire}}, args, decoder({{if .Void}}voidCall(Client.{{.Name}}){{else}}Client.{{.Name}}{{end}}))
 }
 
 func (c Client) {{.Name}}Task(id string) *holon.Task[{{.Output}}] {
-	return holon.TaskOf(shared(c.Caller), {{literal .Wire}}, id, decoder({{if .Void}}voidCall(Client.{{.Name}}){{else}}Client.{{.Name}}{{end}}))
+	return holon.TaskOf(connected(c.Caller), {{literal .Wire}}, id, decoder({{if .Void}}voidCall(Client.{{.Name}}){{else}}Client.{{.Name}}{{end}}))
 }
 {{end}}{{end}}{{range .Reads}}
 func (c Client) Watch{{.Name}}(ctx context.Context, input {{.Input}}) iter.Seq2[{{.Output}}, error] {
-	return holon.Watch(ctx, shared(c.Caller), plain({{if .Void}}voidCall(Client.{{.Name}}){{else}}Client.{{.Name}}{{end}}), input)
+	return holon.Watch(ctx, connected(c.Caller), plain({{if .Void}}voidCall(Client.{{.Name}}){{else}}Client.{{.Name}}{{end}}), input)
 }
 {{end}}{{range .Events}}
 func (c Client) {{.Name}}Now(ctx context.Context, input {{.Input}}) (string, error) {
@@ -350,7 +350,7 @@ func (c Client) {{.Name}}Now(ctx context.Context, input {{.Input}}) (string, err
 	if err != nil {
 		return "", err
 	}
-	return holon.EventNow(ctx, shared(c.Caller), {{literal .Wire}}, args)
+	return holon.EventNow(ctx, connected(c.Caller), {{literal .Wire}}, args)
 }
 
 func (c Client) Subscribe{{.Name}}(ctx context.Context, input {{.Input}}, since string) iter.Seq2[holon.Event[{{.Output}}], error] {
@@ -358,7 +358,7 @@ func (c Client) Subscribe{{.Name}}(ctx context.Context, input {{.Input}}, since 
 	if err != nil {
 		return func(yield func(holon.Event[{{.Output}}], error) bool) { yield(holon.Event[{{.Output}}]{}, err) }
 	}
-	return holon.SubscribeEvent[any, {{.Output}}](ctx, shared(c.Caller), {{literal .Wire}}, args, since)
+	return holon.SubscribeEvent[any, {{.Output}}](ctx, connected(c.Caller), {{literal .Wire}}, args, since)
 }
 {{end}}`, encoded)
 
@@ -505,7 +505,7 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 	if err := s.add(pkg, alias, "the tools of alias "+alias, all); err != nil {
 		return err
 	}
-	s.files[pkg+"/client.go"] = bytes.Replace(s.files[pkg+"/client.go"], []byte("caller.CallTool("), []byte("shared(caller).CallTool("), 1)
+	s.files[pkg+"/client.go"] = bytes.Replace(s.files[pkg+"/client.go"], []byte("caller.CallTool("), []byte("connected(caller).CallTool("), 1)
 	client, clientErr := parsedGo(s.files[pkg+"/client.go"])
 	types, typesErr := parsedGo(s.files[pkg+"/types.go"])
 	if err := errors.Join(clientErr, typesErr); err != nil {
