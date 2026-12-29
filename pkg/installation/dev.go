@@ -294,28 +294,24 @@ type heldSource struct {
 }
 
 type savedSource struct {
-	Page      bool   `json:"page,omitempty"`
-	Mount     string `json:"mount,omitempty"`
-	Files     string `json:"files,omitempty"`
-	PageFiles string `json:"pageFiles,omitempty"`
-	Started   string `json:"started,omitempty"`
-	Source    string `json:"source,omitempty"`
+	Page                              bool
+	Files, PageFiles, Started, Source string
 }
 
 func (s heldSource) MarshalJSON() ([]byte, error) {
-	return json.Marshal(savedSource{s.page, s.mount, s.files, s.pageFiles, s.started, s.source})
+	return json.Marshal(savedSource{s.page, s.files, s.pageFiles, s.started, s.source})
 }
 
 func (s *heldSource) UnmarshalJSON(data []byte) error {
 	var v savedSource
 	err := json.Unmarshal(data, &v)
-	*s = heldSource{page: v.Page, mount: v.Mount, files: v.Files, pageFiles: v.PageFiles, started: v.Started, source: v.Source}
+	*s = heldSource{page: v.Page, files: v.Files, pageFiles: v.PageFiles, started: v.Started, source: v.Source}
 	return err
 }
 
 type sessionState struct {
-	Session string                `json:"session,omitempty"`
-	Sent    map[string]heldSource `json:"sent,omitempty"`
+	Session string
+	Sent    map[string]heldSource
 }
 
 type sessionRead struct {
@@ -493,7 +489,7 @@ func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 func (d *devLoop) recordSession() {
 	record := d.manager.sessionRecordPath(d.manifest, d.apps)
 	sent := maps.Clone(d.sent)
-	maps.DeleteFunc(sent, func(_ string, s heldSource) bool { return s.source == "" })
+	maps.DeleteFunc(sent, func(_ string, s heldSource) bool { return s.source == "" || s.mount != "" })
 	state, _ := json.Marshal(sessionState{Session: d.session.UID, Sent: sent})
 	_ = writePrivateFile(record+sentSuffix, true, state)
 	_ = writePrivateFile(record, true, []byte(d.session.Name))
@@ -1188,9 +1184,11 @@ func (m *Client) postSync(ctx context.Context, session, app string, archive pack
 	return reply, m.send(ctx, protocol.DevHost, http.MethodPost, endpoint, token, runtimecontract.SourceMediaType, body, archive.Size, 5*time.Minute, maxHTTPBody, &reply)
 }
 
-func (d *devLoop) startSourceVerify(ctx context.Context, saved map[string]heldSource, stored, desired []protocol.App) (map[string]heldSource, func()) {
+func (d *devLoop) startSourceVerify(ctx context.Context, stored, desired []protocol.App) (map[string]heldSource, func()) {
 	current := slices.DeleteFunc(slices.Clone(stored), func(a protocol.App) bool { return a.Inherited })
-	if len(saved) == 0 || len(protocol.ChangedApps(current, desired)) != 0 {
+	data, _ := clientutil.ReadRegularFile(d.manager.sessionRecordPath(d.manifest, d.apps)+sentSuffix, "", maxHTTPBody)
+	var state sessionState
+	if len(protocol.ChangedApps(current, desired)) != 0 || json.Unmarshal(data, &state) != nil || state.Session != d.session.UID {
 		return nil, func() {}
 	}
 	token, err := d.manager.bearerToken(ctx, "")
@@ -1202,8 +1200,8 @@ func (d *devLoop) startSourceVerify(ctx context.Context, saved map[string]heldSo
 	verified := map[string]heldSource{}
 	sessionName := d.session.Name
 	for _, app := range d.manifest.Apps {
-		sent := saved[app.Name]
-		if app.resolved.Binding || sent.source == "" || sent.mount != "" {
+		sent := state.Sent[app.Name]
+		if app.resolved.Binding || sent.source == "" {
 			continue
 		}
 		check := make(chan bool, 1)

@@ -124,18 +124,12 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	config.output.status("", deployingApps, ansi.ProgramStateWorking)
 	options := config.buildOptions(manager, protocol.DevHost)
 	var session, stored protocol.SessionResponse
-	var saved map[string]heldSource
 	if devOpts.ttl == nil {
 		record := manager.sessionRecordPath(config.manifest, config.apps)
 		var renewed protocol.SessionResponse
 		if name, err := clientutil.ReadRegularFile(record, "", maxStateBytes); err == nil &&
 			manager.Call(ctx, protocol.DevHost, protocol.ToolRenewSession, protocol.SessionRequest{Session: string(name)}, &renewed) == nil {
 			session, stored = renewed, renewed
-			data, _ := clientutil.ReadRegularFile(record+sentSuffix, "", maxHTTPBody)
-			var state sessionState
-			if json.Unmarshal(data, &state) == nil && state.Session == session.UID {
-				saved = state.Sent
-			}
 		}
 	} else if devOpts.session != "" {
 		if stored, err = manager.Session(ctx, devOpts.session); err != nil && HTTPStatus(err) != http.StatusNotFound {
@@ -176,7 +170,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	var verified map[string]heldSource
 	stopVerify := func() {}
 	if dev.session.Name != "" {
-		verified, stopVerify = dev.startSourceVerify(ctx, saved, stored.Apps, request.Apps)
+		verified, stopVerify = dev.startSourceVerify(ctx, stored.Apps, request.Apps)
 		defer stopVerify()
 		err = dev.update(ctx, request)
 	} else if err = manager.Call(ctx, protocol.DevHost, protocol.ToolCreateSession, request, &dev.session); err == nil {
