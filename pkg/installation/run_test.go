@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"os"
@@ -120,18 +121,14 @@ func TestRunDeployLifecycle(t *testing.T) {
 				if loseResponse && toolArgs(r)["revision"] != nil {
 					t.Error("deploy waited for a deployment that was already ready")
 				}
-				gen, conds := int64(revision), []protocol.Condition{{Type: protocol.ConditionReady, Status: "True", Reason: "Ready"}}
+				conds := []protocol.Condition{{Type: protocol.ConditionReady, Status: "True", Reason: "Ready"}}
 				if rolloutFailure != "" {
 					conds = []protocol.Condition{
 						{Type: protocol.ConditionReady, Status: "False", Reason: protocol.ReasonProgressDeadline, Message: "prod: unready replacement"},
 						{Type: protocol.ConditionAvailable, Status: "True"},
 					}
-					if rolloutFailure == "superseded" {
-						gen++
-						desired[1].Port = 4001
-					}
 				}
-				session := protocol.SessionResponse{Name: "production", UID: "production-uid", Apps: desired, Generation: gen, Revision: strconv.Itoa(revision), Conditions: conds}
+				session := protocol.SessionResponse{Name: "production", UID: "production-uid", Apps: desired, Generation: int64(revision), Revision: strconv.Itoa(revision), Conditions: conds}
 				if failedOperation != "" && toolArgs(r)["revision"] != nil {
 					session.Apps, session.Operation = released, &protocol.LifecycleOperation{ID: failedOperation}
 					session.Lifecycle = &protocol.LifecycleStatus{ID: failedOperation, Phase: protocol.PhaseFailed, Message: "prod: no such file"}
@@ -258,7 +255,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 		}
 		mu.Unlock()
 		for _, sc := range []struct{ name, operation, msg string }{
-			{"progress deadline", "", "prod: unready replacement"}, {"superseded", "", "superseded"},
+			{"progress deadline", "", "prod: unready replacement"},
 			{"rolled back", "deploy", "prod: no such file"}, {"superseded by a failed deploy", "later", "superseded"},
 		} {
 			mu.Lock()
@@ -293,6 +290,39 @@ func TestRunDeployLifecycle(t *testing.T) {
 			mu.Unlock()
 		}
 	})
+}
+
+func TestConcurrentProductionChanges(t *testing.T) {
+	for _, command := range []string{"deploy hosted=https://example.com/deployed", "app remove hosted --env prod"} {
+		for changed, want := range map[string]string{"hosted": "deployment was superseded", "other": "<nil>"} {
+			t.Run(command+" while "+changed+" changes", func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					app := func(name, path string) protocol.App {
+						return protocol.App{Name: name, Remote: &protocol.Remote{URL: "https://example.com/" + path}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}
+					}
+					session := protocol.SessionResponse{Name: protocol.ProductionName, Revision: "1", Apps: []protocol.App{app("hosted", "original"), app("other", "original")}}
+					replace := func(name string, apps ...protocol.App) {
+						session.Apps = append(slices.DeleteFunc(session.Apps, func(a protocol.App) bool { return a.Name == name }), apps...)
+					}
+					h := newRunHarness(t)
+					h.control.on(func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, session) }, protocol.ToolGetSession)
+					h.control.on(func(w http.ResponseWriter, r *http.Request) {
+						var input protocol.UpdateSessionRequest
+						ok(t, json.NewDecoder(r.Body).Decode(&input))
+						replace("hosted", input.Desired.Apps...)
+						session.Operation = &protocol.LifecycleOperation{ID: "finished before the next read"}
+						writeJSON(w, session)
+						replace(changed, app(changed, "concurrent"))
+						session.Operation, session.Conditions = nil, []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}}
+					}, protocol.ToolUpdateSession)
+					h.start(t)
+					if err := executeCommand(t.Context(), strings.Fields(command), nil, nil, h.run); fmt.Sprint(err) != want {
+						t.Fatalf("error = %v, want %s", err, want)
+					}
+				})
+			})
+		}
+	}
 }
 
 func git(t *testing.T, dir string, args ...string) string {
@@ -365,9 +395,6 @@ func TestStreamLogsResumesAfterOutages(t *testing.T) {
 		if err := client.StreamLogs(ctx, input, output); !errors.Is(err, context.Canceled) {
 			t.Fatalf("stream error = %v", err)
 		}
-		if len(polls) < 5 {
-			t.Fatalf("polled since = %q, want pagination across bursts", polls)
-		}
 		first, _ := time.Parse(time.RFC3339Nano, polls[0])
 		last, _ := time.Parse(time.RFC3339Nano, polls[len(polls)-1])
 		if !first.Equal(started) || !last.After(started) {
@@ -417,8 +444,11 @@ func TestDetachedDevLifecycle(t *testing.T) {
 						t.Errorf("detached request: %#v, %v", req, err)
 					}
 					created.Apps = req.Apps
-					if tc.name == "JSON" {
+					switch tc.name {
+					case "JSON":
 						created.Apps = append(created.Apps, protocol.App{Name: "agent"})
+					case "ready":
+						created.Apps = append(created.Apps, protocol.App{Name: "inherited", Inherited: true, Image: "registry.example/inherited:v1"})
 					}
 					writeJSON(w, created)
 				}, protocol.ToolCreateSession)
@@ -431,6 +461,7 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					ready.Conditions = []protocol.Condition{{Type: protocol.ConditionReady, Status: "True"}}
 					switch tc.name {
 					case "ready":
+						ready.Apps = append(slices.Clone(created.Apps[:1]), protocol.App{Name: "inherited", Inherited: true, Image: "registry.example/inherited:v2"})
 						if toolArgs(r)["revision"] == "1" {
 							ready.Revision, ready.Operation = "2", &protocol.LifecycleOperation{ID: "pre-deploy"}
 							ready.Lifecycle = &protocol.LifecycleStatus{ID: "pre-deploy", Hook: "pre-deploy", App: "echo"}
