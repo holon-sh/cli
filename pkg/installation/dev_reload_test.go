@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -812,6 +813,70 @@ func TestDevSavesCostLittle(t *testing.T) {
 			f.lock(func() {
 				if !hasClient(f.running["gamma"].files, "generated/holon-sh", "lookup_second") {
 					t.Fatalf("gamma lacked beta's generated client")
+				}
+			})
+		})
+	})
+	t.Run("transitive dependencies and shared external contracts stay ordered", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			pyClient := func(name, requires string) map[string]string {
+				m := pythonApp(name, name, requires)
+				m[name+"/server.py"] = "import mcp\n"
+				m[name+"/pyproject.toml"] += "dependencies = [\"holon-sh\"]\n"
+				return m
+			}
+			f := newReloadFixture(t, true,
+				pyClient("alpha", `"requires":{"linear":{}}`),
+				pyClient("beta", `"requires":{"alpha":{}}`),
+				pythonApp("gamma", "gamma", `"requires":{"beta":{}}`),
+				pyClient("delta", `"requires":{"linear":{}}`),
+				map[string]string{manifestFileName: gammaManifest + betaApp + "- name: delta\n  path: ./delta\n"},
+			)
+			var phase2 atomic.Bool
+			var linearReads, alphaStall, deltaDelay atomic.Int32
+			inner := f.harness.run.Auth.HTTPClient.Transport
+			f.harness.run.Auth.HTTPClient.Transport = clientutil.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if phase2.Load() && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/apps/delta/source") && deltaDelay.Add(1) == 1 {
+					time.Sleep(roundTrip / 2)
+				}
+				return inner.RoundTrip(r)
+			})
+			f.start()
+			defer func() { _ = f.stop() }()
+			f.watching()
+
+			f.update(func() {
+				f.runs = func(s sentSource) bool {
+					return s.App != "gamma" || hasClient(f.running["beta"].files, "holon/apps/alpha", "lookup_second")
+				}
+			})
+			f.save(map[string]string{"alpha/tools.py": "second", "gamma/tools.py": "second"}, "gamma: ready")
+			f.watching()
+			if strings.Contains(f.stderr.String(), "failed") {
+				t.Fatalf("transitive save reported failure: %q", f.stderr.String())
+			}
+
+			phase2.Store(true)
+			f.harness.control.onMatch(map[string]string{"app": "linear"}, func(w http.ResponseWriter, _ *http.Request) {
+				tool := "lookup_v2"
+				if linearReads.Add(1) == 1 {
+					tool = "lookup_v1"
+				}
+				writeJSON(w, json.RawMessage(strings.ReplaceAll(servedContract, `"lookup"`, `"`+tool+`"`)))
+			}, protocol.ToolGetAppContract)
+			f.harness.control.onMatch(map[string]string{"app": "alpha"}, func(w http.ResponseWriter, _ *http.Request) {
+				if alphaStall.Add(1) == 1 {
+					time.Sleep(4 * roundTrip)
+				}
+				writeJSON(w, json.RawMessage(strings.ReplaceAll(servedContract, `"lookup"`, `"lookup_third"`)))
+			}, protocol.ToolGetAppContract)
+			f.save(map[string]string{"alpha/tools.py": "third", "delta/tools.py": "third"}, "alpha: ready")
+			f.watching()
+			f.lock(func() {
+				for _, name := range []string{"alpha", "delta"} {
+					if !hasClient(f.running[name].files, "holon/apps/linear", "lookup_v2") {
+						t.Fatalf("%s deployed stale external client instead of lookup_v2", name)
+					}
 				}
 			})
 		})
