@@ -406,14 +406,8 @@ func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.Se
 // waitUpdateReady waits for an accepted update, and says what is left behind if that is canceled.
 func waitUpdateReady(ctx context.Context, manager *Client, accepted protocol.SessionResponse, output *progressOutput, apps ...string) (protocol.SessionResponse, error) {
 	session, err := waitSessionReady(ctx, manager, accepted, output, apps...)
-	if !errors.Is(err, context.Canceled) {
-		output.settled = true
-	} else if lifecyclePending(session) {
-		err = interruptedError("deployment was submitted, but waiting was canceled while lifecycle hooks are pending")
-	} else {
-		err = interruptedError("deployment was submitted and continues rolling out")
-	}
-	return session, err
+	output.settled = true
+	return session, submittedError(session, err)
 }
 
 func reportSessionProgress(session protocol.SessionResponse, output *progressOutput, rollout bool) {
@@ -581,6 +575,16 @@ type interruptedError string
 func (e interruptedError) Error() string { return string(e) }
 func (interruptedError) Unwrap() error   { return context.Canceled }
 
+func submittedError(session protocol.SessionResponse, err error) error {
+	switch {
+	case !errors.Is(err, context.Canceled):
+		return err
+	case lifecyclePending(session):
+		return interruptedError("deployment was submitted, but waiting was canceled while lifecycle hooks are pending")
+	}
+	return interruptedError("deployment was submitted and continues rolling out")
+}
+
 func replaceExecution(ctx context.Context, manager *Client, name string,
 	baseline protocol.SessionResponse, desired protocol.AppsRequest, remove ...string,
 ) (protocol.SessionResponse, error) {
@@ -590,6 +594,9 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 	for _, app := range desired.Apps {
 		named, used = append(named, app.Name), append(append(used, app.Name), app.Requires...)
 	}
+	live := func(s protocol.SessionResponse) bool {
+		return len(protocol.ChangedApps(scopedApps(named, s.Apps), desired.Apps)) == 0
+	}
 	for range 3 {
 		input := protocol.UpdateSessionRequest{
 			Session: name, ExpectedRevision: current.Revision, CreateOnly: current.Revision == "", Desired: desired, Remove: remove,
@@ -597,7 +604,8 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		var accepted protocol.SessionResponse
 		err := manager.Call(ctx, ControlPlane(name), protocol.ToolUpdateSession, input, &accepted)
 		if err == nil {
-			return retryUpdate(ctx, manager, accepted)
+			result, err := retryOperation(ctx, manager, accepted)
+			return result, submittedError(accepted, err)
 		}
 		status := HTTPStatus(err)
 		conflict, unknown := status == http.StatusConflict, status == 0 || status >= 500
@@ -608,8 +616,18 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		for readErr == nil && conflict && cmp.Or(current.UID, answer.UID) == answer.UID && lifecyclePending(answer.SessionResponse) && !lifecycleFailed(answer.SessionResponse) {
 			answer, readErr = manager.awaitSession(ctx, name, answer.Revision)
 		}
-		if ctx.Err() != nil && !conflict {
-			return canceledUpdate(ctx, manager, name, current, desired, named, err)
+		if ctx.Err() != nil {
+			probe, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			latest, err := manager.Session(probe, name)
+			if err != nil && HTTPStatus(err) != http.StatusNotFound {
+				return latest, interruptedError("update outcome is unknown; check the installation before retrying")
+			}
+			// An unchanged revision is not a commit, even if its apps are the desired ones.
+			if latest.Revision == current.Revision || !live(latest) {
+				return latest, ctx.Err()
+			}
+			return latest, nil
 		}
 		if readErr != nil {
 			return protocol.SessionResponse{}, errors.Join(err, readErr)
@@ -618,15 +636,15 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		if current.UID != "" && latest.UID != current.UID {
 			return protocol.SessionResponse{}, errors.New("execution identity changed")
 		}
-		if conflict && (lifecycleFailed(latest) || latest.Revision == current.Revision) {
+		if conflict && latest.Revision == current.Revision {
 			return protocol.SessionResponse{}, err
 		}
-		live := len(protocol.ChangedApps(scopedApps(named, latest.Apps), desired.Apps)) == 0
 		concurrent := protocol.ChangedApps(scopedApps(used, baseline.Apps), scopedApps(used, latest.Apps))
 		requiredChanged := slices.ContainsFunc(concurrent, func(app string) bool { return !slices.Contains(named, app) })
 		switch {
-		case live && (unknown || !requiredChanged):
-			return retryUpdate(ctx, manager, latest)
+		case live(latest) && (unknown || !requiredChanged):
+			result, err := retryOperation(ctx, manager, latest)
+			return result, submittedError(latest, err)
 		case unknown:
 			return protocol.SessionResponse{}, errors.New("replacement outcome conflicts with current desired state")
 		case baseline.Revision == "":
@@ -637,27 +655,6 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		current = latest
 	}
 	return protocol.SessionResponse{}, errors.New("execution kept changing after three write attempts")
-}
-
-// canceledUpdate returns the session if the update that ctx canceled was committed, and otherwise updateErr or that the
-// outcome is unknown. An unchanged revision is not a commit, even if its apps are the desired ones.
-func canceledUpdate(ctx context.Context, manager *Client, name string, current protocol.SessionResponse,
-	desired protocol.AppsRequest, named []string, updateErr error,
-) (protocol.SessionResponse, error) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	latest, err := manager.Session(ctx, name)
-	switch {
-	case current.Revision == "" && HTTPStatus(err) == http.StatusNotFound:
-		return protocol.SessionResponse{}, updateErr
-	case err != nil:
-		return protocol.SessionResponse{}, interruptedError("update outcome is unknown; check the installation before retrying")
-	case current.UID != "" && latest.UID != current.UID:
-		return protocol.SessionResponse{}, errors.New("execution identity changed")
-	case latest.Revision == current.Revision || len(protocol.ChangedApps(scopedApps(named, latest.Apps), desired.Apps)) != 0:
-		return protocol.SessionResponse{}, updateErr
-	}
-	return latest, nil
 }
 
 func lifecycleCurrent(s protocol.SessionResponse) bool {
@@ -705,15 +702,6 @@ func retryOperation(ctx context.Context, manager *Client, s protocol.SessionResp
 	err := manager.Call(ctx, ControlPlane(s.Name), protocol.ToolRetryLifecycle, protocol.RetryLifecycleRequest{
 		Session: s.Name, Operation: s.Operation.ID, ExpectedRevision: s.Revision,
 	}, &result)
-	return result, err
-}
-
-// retryUpdate retries the failed hooks of a submitted update.
-func retryUpdate(ctx context.Context, manager *Client, s protocol.SessionResponse) (protocol.SessionResponse, error) {
-	result, err := retryOperation(ctx, manager, s)
-	if errors.Is(err, context.Canceled) {
-		err = interruptedError("deployment was submitted, but retrying its lifecycle hooks was canceled")
-	}
 	return result, err
 }
 
