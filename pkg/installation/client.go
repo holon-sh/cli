@@ -23,6 +23,7 @@ import (
 
 	"github.com/gofrs/flock"
 	bridgeproxy "github.com/holon-sh/mcp-bridge/proxy"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/opencontainers/go-digest"
 	"golang.org/x/oauth2"
@@ -890,6 +891,10 @@ func (m *Client) callTool(ctx context.Context, token string, host protocol.Host,
 	}
 	result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: json.RawMessage(data)})
 	if err != nil {
+		if wire, ok := errors.AsType[*jsonrpc.Error](err); ok && token != "" &&
+			(strings.Contains(wire.Message, token) || strings.Contains(string(wire.Data), token)) {
+			return errMalformedResponse
+		}
 		return err
 	}
 	encoded, err := json.Marshal(result.StructuredContent)
@@ -916,9 +921,14 @@ func (m *Client) control(ctx context.Context, host protocol.Host) (*mcp.ClientSe
 		return session.(*mcp.ClientSession), nil
 	}
 	origin, _ := protocol.HostOrigin(m.baseURL, host, "")
-	client := *m.httpClient
+	client := *m.clientWithTimeout(0)
+	const maxBody = 2*typegen.MaxContractBytes + maxHTTPBody
 	base := cmp.Or(client.Transport, http.DefaultTransport)
 	client.Transport = clientutil.RoundTripFunc(func(request *http.Request) (*http.Response, error) {
+		if request.Header.Get(bridgeproxy.HeaderMethod) == "notifications/cancelled" {
+			_ = request.Body.Close()
+			return &http.Response{StatusCode: http.StatusAccepted, Body: http.NoBody}, nil
+		}
 		token, _ := request.Context().Value(bearerKey{}).(string)
 		request = clientutil.Bearer(request, origin, token)
 		request.Header.Set(protocol.HeaderInstallationUID, m.info.Installation.UID)
@@ -926,8 +936,8 @@ func (m *Client) control(ctx context.Context, host protocol.Host) (*mcp.ClientSe
 		if err != nil {
 			return nil, err
 		}
-		defer response.Body.Close()
-		data, err := clientutil.ReadLimited(response.Body, 2*typegen.MaxContractBytes+maxHTTPBody)
+		data, err := clientutil.ReadLimited(response.Body, maxBody)
+		_ = response.Body.Close()
 		if err != nil {
 			return nil, err
 		}
@@ -937,8 +947,23 @@ func (m *Client) control(ctx context.Context, host protocol.Host) (*mcp.ClientSe
 		response.Body = io.NopCloser(bytes.NewReader(data))
 		return response, nil
 	})
-	session, err := mcp.NewClient(&mcp.Implementation{Name: "holon", Version: "cli"}, nil).Connect(ctx,
-		&mcp.StreamableClientTransport{Endpoint: origin + protocol.MCPPath, HTTPClient: &client, DisableStandaloneSSE: true},
+	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "holon", Version: "cli"}, &mcp.ClientOptions{
+		Capabilities:   &mcp.ClientCapabilities{},
+		MultiRoundTrip: &mcp.MultiRoundTripOptions{Disabled: true},
+	})
+	mcpClient.AddSendingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
+			if method == bridgeproxy.MethodDiscover {
+				return &mcp.DiscoverResult{SupportedVersions: []string{bridgeproxy.CurrentVersion}}, nil
+			}
+			return next(ctx, method, request)
+		}
+	})
+	session, err := mcpClient.Connect(ctx,
+		&mcp.StreamableClientTransport{
+			Endpoint: origin + protocol.MCPPath, HTTPClient: &client,
+			DisableStandaloneSSE: true, MaxRetries: -1, MaxEventSize: maxBody,
+		},
 		&mcp.ClientSessionOptions{ProtocolVersion: bridgeproxy.CurrentVersion})
 	if err != nil {
 		return nil, err

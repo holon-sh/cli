@@ -612,27 +612,32 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 			return retryOperation(ctx, manager, accepted)
 		}
 		status := HTTPStatus(err)
-		precondition := status == http.StatusPreconditionFailed
-		if status != 0 && !precondition && status < 500 {
+		conflict, unknown := status == http.StatusConflict, status == 0 || status >= 500
+		if !conflict && !unknown && status != http.StatusPreconditionFailed {
 			return protocol.SessionResponse{}, err
 		}
-		latest, readErr := manager.Session(ctx, name)
-		if readErr != nil {
+		answer, readErr := manager.awaitSession(ctx, name, "")
+		for readErr == nil && conflict && cmp.Or(current.UID, answer.UID) == answer.UID && lifecyclePending(answer.SessionResponse) && !lifecycleFailed(answer.SessionResponse) {
+			answer, readErr = manager.awaitSession(ctx, name, answer.Revision)
+		}
+		latest := answer.SessionResponse
+		live := len(protocol.ChangedApps(scopedApps(named, latest.Apps), desired.Apps)) == 0
+		concurrent := protocol.ChangedApps(scopedApps(used, baseline.Apps), scopedApps(used, latest.Apps))
+		requiredChanged := slices.ContainsFunc(concurrent, func(app string) bool { return !slices.Contains(named, app) })
+		switch {
+		case readErr != nil:
 			return protocol.SessionResponse{}, errors.Join(err, readErr)
-		}
-		if current.UID != "" && latest.UID != current.UID {
+		case current.UID != "" && latest.UID != current.UID:
 			return protocol.SessionResponse{}, errors.New("execution identity changed")
-		}
-		if len(protocol.ChangedApps(scopedApps(named, latest.Apps), desired.Apps)) == 0 {
+		case conflict && (lifecycleFailed(latest) || latest.Revision == current.Revision):
+			return protocol.SessionResponse{}, err
+		case live && (unknown || !requiredChanged):
 			return retryOperation(ctx, manager, latest)
-		}
-		if !precondition {
+		case unknown:
 			return protocol.SessionResponse{}, errors.New("replacement outcome conflicts with current desired state")
-		}
-		if baseline.Revision == "" {
+		case baseline.Revision == "":
 			return protocol.SessionResponse{}, errors.New("execution was created concurrently")
-		}
-		if concurrent := protocol.ChangedApps(scopedApps(used, baseline.Apps), scopedApps(used, latest.Apps)); len(concurrent) != 0 {
+		case len(concurrent) != 0:
 			return protocol.SessionResponse{}, errors.New("another deploy changed " + strings.Join(concurrent, ", ") + " while this one was in progress")
 		}
 		current = latest

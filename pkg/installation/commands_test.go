@@ -78,7 +78,8 @@ func TestLogin(t *testing.T) {
 					writeJSON(w, struct{}{})
 				}, protocol.ToolDeleteValue)
 				h.control.on(func(w http.ResponseWriter, _ *http.Request) {
-					writeJSON(w, map[string]any{"identity": map[string]any{"profile": map[string]any{"email": "dev@example.com"}}})
+					w.Header().Set(protocol.HeaderContentType, "text/event-stream")
+					_ = json.NewEncoder(w).Encode(map[string]any{"identity": map[string]any{"profile": map[string]any{"email": "dev@example.com"}}})
 				}, protocol.ToolGetIdentity)
 				base := httptest.NewTestServer(t, h.mux).Client()
 				config := commandConfig{Auth: ClientConfig{ConfigDir: t.TempDir(), HTTPClient: httpClient(func(r *http.Request) (*http.Response, error) {
@@ -121,6 +122,26 @@ func TestLogin(t *testing.T) {
 					ok(t, executeCommand(t.Context(), deleteCmd, nil, nil, config))
 					checkApp(session+"/mcp/app-19", session+"/mcp/app-19")
 					ok(t, executeCommand(t.Context(), deleteCmd, nil, nil, config))
+
+					client := must(NewClient(t.Context(), config.Auth))(t)
+					defer client.Close()
+					for _, tc := range []struct {
+						name    string
+						handler func(http.ResponseWriter, *http.Request, context.CancelFunc)
+						want    error
+					}{
+						{"bearer redacted", func(w http.ResponseWriter, _ *http.Request, _ context.CancelFunc) { http.Error(w, "rejected access-secret", http.StatusBadRequest) }, errMalformedResponse},
+						{"canceled call", func(_ http.ResponseWriter, r *http.Request, cancel context.CancelFunc) { cancel(); <-r.Context().Done() }, context.Canceled},
+					} {
+						callCtx, cancel := context.WithCancel(t.Context())
+						h.control.on(func(w http.ResponseWriter, r *http.Request) { tc.handler(w, r, cancel) }, protocol.ToolGetSession)
+						err := client.Call(callCtx, protocol.DevHost, protocol.ToolGetSession, protocol.GetSessionRequest{Session: "dev-one"}, nil)
+						cancel()
+						synctest.Wait()
+						if !errors.Is(err, tc.want) || strings.Contains(fmt.Sprint(err), "access-secret") {
+							t.Fatalf("%s: err=%v, want %v", tc.name, err, tc.want)
+						}
+					}
 				}
 				down.Store(tc.down)
 				if err := executeCommand(t.Context(), []string{"logout"}, nil, nil, config); tc.down != (err != nil) {
