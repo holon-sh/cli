@@ -142,7 +142,7 @@ const since = await apps.shop.orderPlaced.now({ store: "sf" });
 for await (const { data } of apps.shop.orderPlaced.subscribe({ store: "sf" }, { since })) console.log(data.sku);
 
 await apps.shop.placeOrder.start({ sku: "mug" });
-// error TS2339: Property 'start' does not exist on type 'AppFunction<{ sku: string; }, { id: number; }>'.
+// error TS2339: Property 'start' does not exist on type 'Tool<{ sku: string; }, { id: number; }>'.
 ```
 
 </details>
