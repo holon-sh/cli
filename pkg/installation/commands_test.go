@@ -327,13 +327,14 @@ func TestAppCommands(t *testing.T) {
 			{Name: "s-three", Revision: "1", Apps: []protocol.App{app("other"), {Name: "hf", Remote: &protocol.Remote{URL: "https://huggingface.co/mcp"}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}, {Name: "storage", Remote: &protocol.Remote{URL: "https://{ACCOUNT}.blob.example/path?x=1"}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}}},
 			{Name: "s-empty", Revision: "1", Apps: []protocol.App{}},
 		}
-		demo, hosted, db := app("demo"), app("hosted"), app("db")
+		weather, demo, hosted, db := app("weather"), app("demo"), app("hosted"), app("db")
+		weather.Bindings = []string{"db"}
 		demo.Release, demo.Registries = &protocol.Release{Name: "com.example/demo", Version: "1.0.0"}, []string{acme}
 		hosted.Access.Server.OAuth, hosted.Registries = &protocol.OAuthRequirement{Scopes: []string{"app:hosted:read"}}, []string{}
 		db.Binding = true
 		db.Access = &protocol.AppAccess{Server: &protocol.AccessRule{Callers: []string{}}}
 		production := protocol.SessionResponse{
-			Name: protocol.ProductionName, Revision: "1", Apps: []protocol.App{app("weather"), demo, hosted, db},
+			Name: protocol.ProductionName, Revision: "1", Apps: []protocol.App{weather, demo, hosted, db},
 			Listings: []protocol.Listing{{App: "weather", Name: "com.example/weather", Version: "1.2.0", Registries: []string{official, acme}}},
 		}
 		h := newRunHarness(t)
@@ -449,6 +450,9 @@ func TestAppCommands(t *testing.T) {
 			{args: []string{"app", "remove", "chat"}, wantErr: true, errContains: []string{"choose a development session with --session: s-one, s-two"}},
 			{args: []string{"app", "remove", "hf"}, updates: []string{"s-three remove=hf"}},
 			{args: []string{"app", "remove", "weather"}, wantErr: true, errContains: []string{"app weather is not in any development session", "--env prod"}},
+			{args: []string{"app", "remove", "weather", "--env", "prod"}, wantErr: true, errContains: []string{"--yes", "db"}},
+			{args: []string{"app", "remove", "weather", "--env", "prod", "--yes"}, updates: []string{"production remove=weather"}, output: []string{"Removed weather from production."}},
+			{args: []string{"app", "remove", "hosted", "--env", "prod", "-y"}, updates: []string{"production remove=hosted"}},
 			{args: []string{"app", "remove", "chat", "--session", "s-two"}, hookFailure: "BackoffLimitExceeded", updates: []string{"s-two remove=chat"}, wantErr: true, errContains: []string{"pre-delete: BackoffLimitExceeded"}},
 			{args: []string{"app", "get", "chat"}, wantErr: true, errContains: []string{"choose a development session with --session: s-one, s-two"}},
 			{args: []string{"app", "get", "chat", "--session", "s-one"}, output: []string{"notices:\n - |-\n " + exited + "\n Error: boom\n at main (/app/index.js:5:11)\n"}},

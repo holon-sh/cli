@@ -293,7 +293,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 }
 
 func TestConcurrentProductionChanges(t *testing.T) {
-	for _, command := range []string{"deploy hosted=https://example.com/deployed", "app remove hosted --env prod"} {
+	for _, command := range []string{"deploy hosted=https://example.com/deployed", "app remove hosted --env prod --yes"} {
 		for changed, want := range map[string]string{"hosted": "deployment was superseded", "other": "<nil>"} {
 			t.Run(command+" while "+changed+" changes", func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
