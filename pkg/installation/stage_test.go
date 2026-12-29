@@ -57,7 +57,7 @@ func newDirectDevLoop(t *testing.T, dir string) (*devLoop, manifestApp, *[]sentS
 	return &devLoop{
 		buildOptions: buildOptions{manager: &Client{baseURL: testOrigin, httpClient: client}, host: protocol.DevHost, output: output},
 		session:      protocol.SessionResponse{Name: "test-session", Apps: []protocol.App{{Name: "alpha", Source: true}}},
-		attached:     true, sent: map[string]heldSource{}, dirty: map[string]bool{}, failed: map[string]bool{}, contracts: map[string]heldContract{},
+		attached:     true, sent: map[string]heldSource{}, dirty: map[string]bool{}, failed: map[string]bool{}, contracts: map[string]heldContract{}, digests: &digestCache{},
 	}, manifestApp{App: manifest.App{Name: "alpha", Path: dir}, resolved: resolvedApp{App: protocol.App{Name: "alpha", Source: true}}}, &reloads
 }
 
@@ -96,7 +96,7 @@ func TestDevReloadStagingContracts(t *testing.T) {
 		{func() { writeInPlace("eeeee", past); loop.digests.invalidate(toolsPath) }, "eeeee", 0},
 		{func() {
 			writeInPlace("fffff", past)
-			w := must(newDevWatcher(manifestSpec{Apps: []manifestApp{app}}, watchFiles, loop.output, &loop.digests))(t)
+			w := must(newDevWatcher(manifestSpec{Apps: []manifestApp{app}}, watchFiles, loop.output, loop.digests))(t)
 			ok(t, w.Close())
 		}, "fffff", 0},
 		{func() { writeInPlace("bbbbb", time.Time{}); freshMtime = must(os.Stat(toolsPath))(t).ModTime() }, "bbbbb", 0},
@@ -165,7 +165,7 @@ func TestDevReloadStagingContracts(t *testing.T) {
 		}
 		prep := must(typegen.Prepare(t.Context(), []typegen.Consumer{{Name: "alpha", Dir: d, Targets: []string{typegen.TargetPy}}}, typegen.Options{}))(t)
 		testfiles.Write(t, d, map[string]string{"holon/apps/mine.py": "x = 1\n"})
-		if _, _, _, err := stageDevSource(t.Context(), a, prep, false, &l.digests); err == nil || !strings.Contains(err.Error(), "no generated-code header") {
+		if _, _, _, err := stageDevSource(t.Context(), a, prep, false, l.digests); err == nil || !strings.Contains(err.Error(), "no generated-code header") {
 			t.Fatalf("handwritten slot file err = %v", err)
 		}
 		ok(t, os.Remove(filepath.Join(d, "holon/apps/mine.py")))
@@ -193,7 +193,7 @@ func TestDevReloadStagingContracts(t *testing.T) {
 	}
 	canceled, stop := context.WithCancel(t.Context())
 	stop()
-	if _, _, _, err := stageDevSource(canceled, app, nil, false, &loop.digests); !errors.Is(err, context.Canceled) {
+	if _, _, _, err := stageDevSource(canceled, app, nil, false, loop.digests); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled stageDevSource err = %v", err)
 	}
 }

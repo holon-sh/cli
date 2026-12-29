@@ -284,7 +284,7 @@ type devLoop struct {
 	dirty, failed      map[string]bool
 	contracts          map[string]heldContract
 	unlock             func()
-	digests            digestCache
+	digests            *digestCache
 }
 
 type heldContract struct {
@@ -313,7 +313,7 @@ func (d *devLoop) markBuilding(apps []protocol.App) {
 }
 
 func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
-	watcher, err := newDevWatcher(d.manifest, d.watch, d.output, &d.digests)
+	watcher, err := newDevWatcher(d.manifest, d.watch, d.output, d.digests)
 	if err != nil {
 		return err
 	}
@@ -379,7 +379,7 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 		case change := <-changes:
 			stopRead()
 			if d.rebuild(ctx, change) {
-				next, err := newDevWatcher(d.manifest, d.watch, d.output, &d.digests)
+				next, err := newDevWatcher(d.manifest, d.watch, d.output, d.digests)
 				if err != nil {
 					return err
 				}
@@ -752,7 +752,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 		return false, err
 	}
 	userDir := app.Path
-	files, fp, fsys, err := stageDevSource(ctx, app, prepared, own == d.contracts[app.Name].served, &d.digests)
+	files, fp, fsys, err := stageDevSource(ctx, app, prepared, own == d.contracts[app.Name].served, d.digests)
 	if err != nil {
 		return false, err
 	}
