@@ -740,21 +740,39 @@ func TestDevSavesCostLittle(t *testing.T) {
 				t.Fatalf("transitive save reported failure: %q", f.stderr.String())
 			}
 
-			var linearReads atomic.Int32
+			var linearReads, alphaTurns atomic.Int32
 			f.harness.control.onMatch(map[string]string{"app": "linear"}, func(w http.ResponseWriter, _ *http.Request) {
 				tool := "lookup_v2"
-				if linearReads.Add(1) == 1 {
+				if alphaTurns.Load() >= 3 {
+					tool = "lookup_v3"
+				} else if linearReads.Add(1) == 1 {
 					time.Sleep(4 * roundTrip)
 					tool = "lookup_v1"
 				}
 				writeJSON(w, json.RawMessage(strings.ReplaceAll(servedContract, `"lookup"`, `"`+tool+`"`)))
 			}, protocol.ToolGetAppContract)
+			before := len(f.reloadRequests())
 			f.save(map[string]string{"alpha/tools.py": "third", "delta/tools.py": "third"}, "alpha: ready")
+			for _, sent := range f.reloadRequests()[before:] {
+				if hasClient(sent.files, "holon/apps/linear", "lookup_v1") {
+					t.Fatalf("%s deployed stale lookup_v1", sent.App)
+				}
+			}
 			f.lock(func() {
 				for _, name := range []string{"alpha", "delta"} {
 					if !hasClient(f.running[name].files, "holon/apps/linear", "lookup_v2") {
 						t.Fatalf("%s deployed stale external client instead of lookup_v2", name)
 					}
+				}
+			})
+
+			f.harness.control.onMatch(map[string]string{"app": "alpha"}, func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, json.RawMessage(strings.ReplaceAll(servedContract, `"lookup"`, fmt.Sprintf(`"lookup_t%d"`, min(alphaTurns.Add(1), 3)))))
+			}, protocol.ToolGetAppContract)
+			f.save(map[string]string{"alpha/tools.py": "fourth"}, "alpha: ready")
+			f.lock(func() {
+				if !hasClient(f.running["alpha"].files, "holon/apps/linear", "lookup_v3") {
+					t.Fatalf("alpha missed external invalidation on 3rd turn")
 				}
 			})
 		})

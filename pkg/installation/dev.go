@@ -588,11 +588,12 @@ func (d *devLoop) start(ctx context.Context) error {
 		wg.Go(func() { fetched[i] = d.read(ctx, name) })
 	}
 	wg.Wait()
+	noop := func(string) {}
 	for i, name := range outside {
-		_ = d.recordContract(name, fetched[i])
+		_ = d.recordContract(name, fetched[i], noop)
 	}
 	for _, app := range d.manifest.Apps {
-		if _, sent := d.sent[app.Name]; sent && d.recordContract(app.Name, d.read(ctx, app.Name)) != nil {
+		if _, sent := d.sent[app.Name]; sent && d.recordContract(app.Name, d.read(ctx, app.Name), noop) != nil {
 			delete(d.sent, app.Name)
 		}
 	}
@@ -601,8 +602,13 @@ func (d *devLoop) start(ctx context.Context) error {
 
 func (d *devLoop) sync(ctx context.Context) error {
 	turns, extReads := map[string]int{}, map[string]int{}
-	running, deferred := map[string]bool{}, map[string]error{}
+	running, retried, deferred := map[string]bool{}, map[string]bool{}, map[string]error{}
 	inFlight, done := 0, make(chan func())
+	onDep := func(app string) {
+		if turns[app] == 3 && !retried[app] {
+			turns[app], retried[app] = 2, true
+		}
+	}
 	var startRead func(string)
 	startRead = func(name string) {
 		extReads[name] = 1
@@ -613,7 +619,7 @@ func (d *devLoop) sync(ctx context.Context) error {
 				if ctx.Err() != nil {
 					return
 				}
-				_ = d.recordContract(name, contract)
+				_ = d.recordContract(name, contract, onDep)
 				if extReads[name]--; extReads[name] > 0 {
 					startRead(name)
 				}
@@ -631,6 +637,7 @@ func (d *devLoop) sync(ctx context.Context) error {
 			if v, ok := memo[name]; ok {
 				return v
 			}
+			memo[name] = false
 			i := slices.IndexFunc(d.manifest.Apps, func(a manifestApp) bool { return a.Name == name })
 			v := i >= 0 && slices.ContainsFunc(d.manifest.Apps[i].uses(), func(dep string) bool {
 				return running[dep] || extReads[dep] > 0 || pending(dep) || blocked(dep)
@@ -677,7 +684,7 @@ func (d *devLoop) sync(ctx context.Context) error {
 						delete(d.sent, app.Name)
 					}
 					if contract != nil {
-						_ = d.recordContract(app.Name, *contract)
+						_ = d.recordContract(app.Name, *contract, onDep)
 					}
 					if ctx.Err() != nil {
 						return
@@ -696,6 +703,7 @@ func (d *devLoop) sync(ctx context.Context) error {
 						for _, user := range d.manifest.Apps {
 							if d.failed[user.Name] && slices.Contains(user.uses(), app.Name) {
 								d.dirty[user.Name] = true
+								onDep(user.Name)
 							}
 						}
 					}
@@ -784,7 +792,7 @@ func (d *devLoop) read(ctx context.Context, name string) (next heldContract) {
 	return next
 }
 
-func (d *devLoop) recordContract(name string, next heldContract) error {
+func (d *devLoop) recordContract(name string, next heldContract, onDep func(string)) error {
 	last := d.contracts[name]
 	if next.err != nil {
 		last.err = next.err
@@ -792,9 +800,15 @@ func (d *devLoop) recordContract(name string, next heldContract) error {
 		return next.err
 	}
 	d.contracts[name] = next
+	if reflect.DeepEqual(next.served, last.served) {
+		return nil
+	}
 	for _, app := range d.manifest.Apps {
-		if app.Name == name || slices.Contains(app.resolved.Requires, name) {
-			d.dirty[app.Name] = d.dirty[app.Name] || !reflect.DeepEqual(next.served, last.served)
+		if app.Name == name {
+			d.dirty[app.Name] = true
+		} else if slices.Contains(app.resolved.Requires, name) {
+			d.dirty[app.Name] = true
+			onDep(app.Name)
 		}
 	}
 	return nil
