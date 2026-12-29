@@ -66,6 +66,15 @@ func TestWriteScaffoldsAnAppInEachLanguage(t *testing.T) {
 			if server := testfiles.Read(t, dir, "server."+lang); slices.Contains(created, "server.json") || !strings.Contains(server, `"io.github.acme/orders"`) || !strings.Contains(server, `"The orders app"`) {
 				t.Fatalf("created %v with server:\n%s", created, server)
 			}
+			noPageDir := filepath.Join(t.TempDir(), "orders")
+			noPageCreated, _, notes, err := (Project{Dir: noPageDir, Language: lang, Name: "io.github.acme/orders", NoPage: true}).Write()
+			testfiles.OK(t, err)
+			if len(notes) != 0 || slices.Contains(noPageCreated, "vite.config.ts") || slices.Contains(noPageCreated, "ui/main.ts") {
+				t.Fatalf("no-page created=%v notes=%v", noPageCreated, notes)
+			}
+			if server := testfiles.Read(t, noPageDir, "server."+lang); strings.Contains(server, "PageDir") || strings.Contains(server, "page") {
+				t.Errorf("server.%s still references page:\n%s", lang, server)
+			}
 			switch lang {
 			case typegen.TargetGo:
 				testfiles.Write(t, dir, map[string]string{
@@ -84,9 +93,18 @@ func TestGreet(t *testing.T) {
 				if out, err := runCmd(dir, "go", []string{"GOWORK=off"}, []string{"test", "."}); err != nil {
 					t.Fatalf("go test scaffolded Go app: %v\n%s", err, out)
 				}
+				existing := t.TempDir()
+				testfiles.Write(t, existing, map[string]string{"go.mod": "module example.com/a\n", "vite.config.ts": "export default {};\n"})
+				testfiles.OK(t, (Project{Dir: existing, Language: lang, Name: "com.example/a", NoPage: true}).Check())
 			case typegen.TargetTS:
 				if pkg := testfiles.Read(t, dir, "package.json"); !strings.Contains(pkg, `"holon-sh"`) || !strings.Contains(pkg, `"@modelcontextprotocol/server"`) || strings.Contains(pkg, `"zod"`) {
 					t.Errorf("ts package.json:\n%s", pkg)
+				}
+				if pkg := testfiles.Read(t, noPageDir, "package.json"); strings.Contains(pkg, "holon-ui") || strings.Contains(pkg, "vite") || strings.Contains(pkg, `"build"`) || !strings.Contains(pkg, `"holon-sh"`) {
+					t.Errorf("ts --no-page package.json:\n%s", pkg)
+				}
+				if tsconfig := testfiles.Read(t, noPageDir, "tsconfig.json"); strings.Contains(tsconfig, "DOM") || strings.Contains(tsconfig, "ui/") {
+					t.Errorf("ts --no-page tsconfig.json:\n%s", tsconfig)
 				}
 				for _, remove := range []string{"server.ts", "vite.config.ts", "ui"} {
 					testfiles.OK(t, os.RemoveAll(filepath.Join(dir, remove)))
@@ -104,6 +122,9 @@ func TestGreet(t *testing.T) {
 				if out, err := runCmd(dir, "node", nil, tscArgs); err == nil {
 					t.Fatalf("tsc ignored type error under src/\n%s", out)
 				}
+			}
+			if lang != typegen.TargetTS && (slices.Contains(noPageCreated, "package.json") || slices.Contains(noPageCreated, "tsconfig.json")) {
+				t.Errorf("%s --no-page created Node files: %v", lang, noPageCreated)
 			}
 		})
 	}

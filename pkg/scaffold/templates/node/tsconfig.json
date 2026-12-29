@@ -1,7 +1,7 @@
 {
   "compilerOptions": {
     "target": "ES2023",
-    "lib": ["ES2023", "DOM"],
+    "lib": ["ES2023"{{if .Page}}, "DOM"{{end}}],
     "module": "ESNext",
     "moduleResolution": "Bundler",
     "noEmit": true,
@@ -11,5 +11,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["*.ts", "src/**/*.ts", "ui/**/*.ts"]
+  "include": ["*.ts", "src/**/*.ts"{{if .Page}}, "ui/**/*.ts"{{end}}]
 }

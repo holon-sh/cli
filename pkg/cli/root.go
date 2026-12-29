@@ -470,22 +470,23 @@ func newTypes(resolveApp appResolver) *cobra.Command {
 }
 
 func newInit() *cobra.Command {
-	var language, name string
+	var project scaffold.Project
 	cmd := &cobra.Command{
 		Use: "init [DIR]", Short: "Create an app: an MCP server and the view it serves",
 		Long:    "Create an app in DIR, or the working directory: an MCP server in Go, Python or TypeScript, and a\nview it serves as an MCP App and as a page. The app is named after DIR.\n\nIn an empty or absent DIR, holon init writes a new project.\n\nholon init installs the dependencies and generates the clients. If an existing holon.yaml declares an\napps list, holon init adds the app there.",
-		Example: "  # A Go app in ./orders\n  holon init orders --lang go\n\n  # A Python app in ./orders\n  holon init orders --lang py\n\n  # A TypeScript app in the working directory, with its MCP server name\n  holon init --lang ts --name io.github.acme/orders\n\n  # Add an app to the Python project in the working directory\n  holon init",
+		Example: "  # A Go app in ./orders\n  holon init orders --lang go\n\n  # A headless Go app in ./orders\n  holon init orders --lang go --no-page\n\n  # A Python app in ./orders\n  holon init orders --lang py\n\n  # A TypeScript app in the working directory, with its MCP server name\n  holon init --lang ts --name io.github.acme/orders\n\n  # Add an app to the Python project in the working directory\n  holon init",
 		Args:    cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runInit(cmd, cmp.Or(cmd.Flags().Arg(0), "."), language, name)
+			return runInit(cmd, cmp.Or(cmd.Flags().Arg(0), "."), project)
 		},
 	}
-	cmd.Flags().StringVar(&language, "lang", "", "The server's language: go, py or ts; detected in an existing project")
-	cmd.Flags().StringVar(&name, "name", "", "The MCP server name (default com.example/APP)")
+	cmd.Flags().StringVar(&project.Language, "lang", "", "The server's language: go, py or ts; detected in an existing project")
+	cmd.Flags().StringVar(&project.Name, "name", "", "The MCP server name (default com.example/APP)")
+	cmd.Flags().BoolVar(&project.NoPage, "no-page", false, "Create only the MCP server, without a browser view")
 	return cmd
 }
 
-func runInit(cmd *cobra.Command, dirArg, language, name string) error {
+func runInit(cmd *cobra.Command, dirArg string, project scaffold.Project) error {
 	dir, err := filepath.Abs(dirArg)
 	if err != nil {
 		return err
@@ -494,7 +495,7 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 	if !protocol.ValidAppName(app) {
 		return fmt.Errorf("%s cannot name an app: name the directory with a lowercase DNS label, such as orders", filepath.Base(dir))
 	}
-	languages, existing, err := scaffold.Detect(dir)
+	languages, _, err := scaffold.Detect(dir)
 	if err != nil {
 		return err
 	}
@@ -502,9 +503,6 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 	if in, ok := cmd.InOrStdin().(*os.File); ok && term.IsTerminal(int(in.Fd())) {
 		reader := bufio.NewReader(in)
 		ask = func(question, fallback string) (string, error) {
-			if fallback != "" {
-				question += " (" + fallback + ")"
-			}
 			fmt.Fprint(cmd.ErrOrStderr(), question+": ")
 			line, err := reader.ReadString('\n')
 			if err != nil && line == "" {
@@ -514,38 +512,38 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 		}
 	}
 	switch {
-	case language != "":
-	case existing && len(languages) == 0:
+	case project.Language != "":
+	case len(languages) == 0:
 		return fmt.Errorf("%s has no go.mod, pyproject.toml or package.json: holon init adds an app to a Go, Python or Node.js project, or creates one in an empty directory", dirArg)
-	case existing && len(languages) == 1:
-		language = languages[0]
+	case len(languages) == 1:
+		project.Language = languages[0]
 	case ask == nil:
 		return fmt.Errorf("--lang is required: %s", strings.Join(languages, " or "))
 	default:
-		if language, err = ask("Language ("+strings.Join(languages, ", ")+")", ""); err != nil {
+		if project.Language, err = ask("Language ("+strings.Join(languages, ", ")+")", ""); err != nil {
 			return err
 		}
 	}
-	if !slices.Contains(scaffold.Languages, language) {
-		return fmt.Errorf("--lang %q: use go, py or ts", language)
+	if !slices.Contains(scaffold.Languages, project.Language) {
+		return fmt.Errorf("--lang %q: use go, py or ts", project.Language)
 	}
-	if name == "" {
-		name = "com.example/" + app
+	if project.Name == "" {
+		project.Name = "com.example/" + app
 		if ask != nil {
-			if name, err = ask("MCP server name", name); err != nil {
+			if project.Name, err = ask("MCP server name ("+project.Name+")", project.Name); err != nil {
 				return err
 			}
 		}
 	}
-	if !typegen.ValidServerName(name) || typegen.ServerKey(name) == "" {
-		return fmt.Errorf("%s is not an MCP server name such as io.github.acme/%s", name, app)
+	if !typegen.ValidServerName(project.Name) || typegen.ServerKey(project.Name) == "" {
+		return fmt.Errorf("%s is not an MCP server name such as io.github.acme/%s", project.Name, app)
 	}
-	if tool := map[string]string{typegen.TargetGo: "go", typegen.TargetPy: "uv"}[language]; tool != "" {
+	if tool := map[string]string{typegen.TargetGo: "go", typegen.TargetPy: "uv"}[project.Language]; tool != "" {
 		if _, err := exec.LookPath(tool); err != nil {
-			return fmt.Errorf("a %s app needs %s; install it and run holon init again", language, tool)
+			return fmt.Errorf("a %s app needs %s; install it and run holon init again", project.Language, tool)
 		}
 	}
-	project := scaffold.Project{Dir: dir, Language: language, Name: name}
+	project.Dir = dir
 	if err := project.Check(); err != nil {
 		return err
 	}
@@ -553,14 +551,11 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 	if relative, file := scaffold.Relative(dir), ProjectFile("."); relative != dir && file != "" {
 		manifestPath, appPath = file, filepath.ToSlash(relative)
 	}
-	var manifestData []byte
-	if manifestPath != "" {
-		manifestData, err = addApp(manifestPath, app, appPath)
+	manifestData, err := addApp(manifestPath, app, appPath)
+	if err != nil {
+		return err
 	}
-	var created, changed, notes []string
-	if err == nil {
-		created, changed, notes, err = project.Write()
-	}
+	created, changed, notes, err := project.Write()
 	if err != nil {
 		return err
 	}
@@ -577,26 +572,25 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 		}
 		fmt.Fprintf(stderr, "%s: listed in %s\n", app, scaffold.Relative(manifestPath))
 	}
-	var commands [][]string
-	switch language {
-	case typegen.TargetGo:
-		commands = [][]string{{"go", "get", typegen.GoRuntimeModule + "@latest"}, {"go", "mod", "tidy"}}
-	case typegen.TargetPy:
-		commands = [][]string{
-			{"uv", "add", "--frozen", typegen.PythonRuntime + ">=0.0.1.dev156"},
-			{"uv", "add", "--frozen", "--dev", "holon-types"},
-			{"uv", "lock"},
-		}
+	commands := map[string][][]string{
+		typegen.TargetGo: {{"go", "get", typegen.GoRuntimeModule + "@latest"}, {"go", "mod", "tidy"}},
+		typegen.TargetPy: {{"uv", "add", "--frozen", typegen.PythonRuntime + ">=0.0.1.dev156"}, {"uv", "add", "--frozen", "--dev", "holon-types"}, {"uv", "lock"}},
+	}[project.Language]
+	if project.NoPage && project.Language == typegen.TargetPy {
+		commands = append(commands, []string{"uv", "sync", "--frozen"})
 	}
 	options := typegen.Options{Stdout: io.Discard, Stderr: stderr}
 	var c typegen.Consumer
-	if err = commandenv.RunEach(cmd.Context(), dir, app, commands, nil, stderr); err == nil {
+	if err = commandenv.RunEach(cmd.Context(), dir, app, commands, nil, stderr); err == nil && project.NeedsNode() {
 		err = typegen.Install(cmd.Context(), dir, options)
 	}
 	if err == nil {
 		c, err = consumer(app, dir, nil, nil, true)
 	}
 	if err == nil {
+		if project.NoPage {
+			c.Targets = []string{project.Language}
+		}
 		err = typegen.Generate(cmd.Context(), []typegen.Consumer{c}, options)
 	}
 	if err != nil {
@@ -623,7 +617,6 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 // addApp returns file's content with app listed in its apps, or nil if file declares no apps. An empty list beside an
 // origin stays empty: holon then runs the apps it finds in the folders, which a first entry would hide.
 func addApp(file, app, path string) ([]byte, error) {
-	item := manifest.App{Name: app, Path: path}
 	data, err := os.ReadFile(file)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -635,7 +628,7 @@ func addApp(file, app, path string) ([]byte, error) {
 	var project manifest.Spec
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	if err = dec.Decode(&doc); errors.Is(err, io.EOF) {
-		err = nil
+		return nil, nil
 	} else if err == nil {
 		err = doc.Decode(&project)
 	}
@@ -648,27 +641,28 @@ func addApp(file, app, path string) ([]byte, error) {
 		}
 		return nil, fmt.Errorf("%s already has an app named %s", file, app)
 	}
-	singleDoc := errors.Is(dec.Decode(&extra), io.EOF)
-	if singleDoc && len(project.Apps) == 0 && project.Origin != "" {
-		return nil, nil
-	}
-	if singleDoc && len(doc.Content) == 1 && doc.Content[0].Kind == yaml.MappingNode {
-		entries := doc.Content[0].Content
-		for i := 0; i+1 < len(entries); i += 2 {
-			apps := entries[i+1]
-			if entries[i].Value == "apps" && (apps.Kind == yaml.SequenceNode || apps.Tag == "!!null") {
-				if len(apps.Content) == 0 {
-					apps.Kind, apps.Tag, apps.Value, apps.Style = yaml.SequenceNode, "", "", 0
+	if errors.Is(dec.Decode(&extra), io.EOF) {
+		if len(project.Apps) == 0 && project.Origin != "" {
+			return nil, nil
+		}
+		if len(doc.Content) == 1 && doc.Content[0].Kind == yaml.MappingNode {
+			entries := doc.Content[0].Content
+			for i := 0; i+1 < len(entries); i += 2 {
+				apps := entries[i+1]
+				if entries[i].Value == "apps" && (apps.Kind == yaml.SequenceNode || apps.Tag == "!!null") {
+					if len(apps.Content) == 0 {
+						apps.Kind, apps.Tag, apps.Value, apps.Style = yaml.SequenceNode, "", "", 0
+					}
+					var node yaml.Node
+					_ = node.Encode(manifest.App{Name: app, Path: path})
+					apps.Content = append(apps.Content, &node)
+					return yaml.Dump(&doc, yaml.WithIndent(2), yaml.WithCompactSeqIndent(false))
 				}
-				var node yaml.Node
-				_ = node.Encode(item)
-				apps.Content = append(apps.Content, &node)
-				return yaml.Dump(&doc, yaml.WithIndent(2), yaml.WithCompactSeqIndent(false))
 			}
 		}
-	}
-	if singleDoc && len(project.Apps) == 0 {
-		return nil, nil
+		if len(project.Apps) == 0 {
+			return nil, nil
+		}
 	}
 	return nil, fmt.Errorf("could not add %s to the apps list in %s; add it there:\n  - name: %s\n    path: %q\n", app, file, app, path)
 }

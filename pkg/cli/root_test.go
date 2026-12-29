@@ -561,49 +561,61 @@ func TestCheckValidatesManifest(t *testing.T) {
 	run(t, true, "check", "-f", filepath.Join(root, "real.yaml"), root)
 }
 
-func TestInitGoScaffoldsSourceAppWithTypedPage(t *testing.T) {
+func TestInitScaffoldsApps(t *testing.T) {
 	goTool, err := exec.LookPath("go")
 	testfiles.OK(t, err)
 	repository, err := filepath.Abs("../..")
 	testfiles.OK(t, err)
-	programs(t, map[string]string{
-		"go": `#!/bin/sh
-case "$1" in
-get) sed 's|^module .*|module orders|' "` + repository + `/go.mod" > go.mod && cp "` + repository + `/go.sum" . ;;
-build) exec "` + goTool + `" "$@" ;;
-esac
-`,
-		"npm": npmInstall,
-	})
+	venv, err := filepath.Abs("../../tooling/python/.venv")
+	testfiles.OK(t, err)
+	goStub := "#!/bin/sh\ncase \"$1\" in\nget) sed 's|^module .*|module example.com/orders|' \"" + repository + "/go.mod\" > go.mod && cp \"" + repository + "/go.sum\" . ;;\nmod) exit 0 ;;\n*) exec \"" + goTool + "\" \"$@\" ;;\nesac\n"
+	uvStub := "#!/bin/sh\ncase \"$1\" in\nadd) sed 's|^dependencies = \\[\\]|dependencies = [\"holon-sh\"]|' pyproject.toml > pyproject.toml.tmp && mv pyproject.toml.tmp pyproject.toml ;;\nlock) printf 'version = 1\\n' > uv.lock ;;\nsync) ln -sfn \"" + venv + "\" .venv ;;\nesac\n"
+	noNPM := "#!/bin/sh\necho 'npm must not run' >&2\nexit 1\n"
 
 	workspace := tempDir(t)
-	testfiles.Write(t, workspace, map[string]string{
-		"holon.yaml": "apps:\n  - name: existing\n    path: existing\n",
-	})
+	testfiles.Write(t, workspace, map[string]string{"holon.yaml": "apps:\n  - name: existing\n    path: existing\n"})
 	t.Chdir(workspace)
-	out := run(t, false, "init", "orders", "--lang", "go", "--name", "io.github.acme/orders")
-	if !strings.Contains(out, "holon dev orders\n") {
+
+	programs(t, map[string]string{"go": goStub, "npm": npmInstall})
+	if out := run(t, false, "init", "orders", "--lang", "go", "--name", "io.github.acme/orders"); !strings.Contains(out, "holon dev orders\n") {
 		t.Errorf("workspace init output:\n%s", out)
 	}
 	if got := testfiles.Read(t, workspace, "holon.yaml"); !strings.Contains(got, "path: orders") {
 		t.Fatalf("Go init did not list orders in holon.yaml:\n%s", got)
 	}
-	run(t, false, "check", filepath.Join(workspace, "orders"))
-	run(t, false, "types", "check", filepath.Join(workspace, "orders"))
-	page := testfiles.Read(t, filepath.Join(workspace, "orders"), "ui/main.ts")
-	testfiles.Write(t, filepath.Join(workspace, "orders"), map[string]string{
-		"ui/main.ts": strings.Replace(page, "app.greet(", "app.great(", 1),
+	orders := filepath.Join(workspace, "orders")
+	run(t, false, "check", orders)
+	run(t, false, "types", "check", orders)
+	testfiles.Write(t, orders, map[string]string{
+		"ui/main.ts": strings.Replace(testfiles.Read(t, orders, "ui/main.ts"), "app.greet(", "app.great(", 1),
 	})
-	run(t, true, "types", "check", filepath.Join(workspace, "orders"))
+	run(t, true, "types", "check", orders)
+
+	run(t, false, "init", "tsapp", "--lang", "ts", "--no-page")
+	run(t, false, "check", filepath.Join(workspace, "tsapp"))
+	run(t, false, "types", "check", filepath.Join(workspace, "tsapp"))
+
+	programs(t, map[string]string{"go": goStub, "uv": uvStub, "npm": noNPM})
+	run(t, false, "init", "headless", "--lang", "go", "--no-page", "--name", "io.github.acme/headless")
+	headless := filepath.Join(workspace, "headless")
+	run(t, false, "types", "generate", headless)
+	run(t, false, "check", headless)
+	run(t, false, "types", "check", headless)
+
+	run(t, false, "init", "pyapp", "--lang", "py", "--no-page")
+	run(t, false, "check", filepath.Join(workspace, "pyapp"))
+	mixed := filepath.Join(workspace, "mixed")
+	testfiles.Write(t, mixed, map[string]string{
+		"pyproject.toml": "[project]\nname = \"mixed\"\nversion = \"0.1.0\"\ndependencies = []\n",
+		"package.json":   `{"name":"mixed","dependencies":{"holon-ui":"latest"}}`,
+		"vite.config.ts": "export default {};\n",
+	})
+	run(t, false, "init", mixed, "--lang", "py", "--no-page")
 }
 
 func TestInitBesideEachManifest(t *testing.T) {
 	programs(t, map[string]string{
-		"uv": `#!/bin/sh
-if [ "$1" = "lock" ]; then
-  printf 'version = 1\n' > uv.lock
-fi
-`,
+		"uv":  "#!/bin/sh\n[ \"$1\" = lock ] && printf 'version = 1\\n' > uv.lock || true\n",
 		"npm": npmInstall,
 	})
 	// As on macOS, the temporary directory is a symlink.
