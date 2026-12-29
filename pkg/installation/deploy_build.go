@@ -472,7 +472,12 @@ func hasConfiguredMypyPythonVersion(root string) bool {
 				continue
 			}
 			if strings.HasPrefix(line, "[") {
-				hdr := strings.Trim(line, "[] \t")
+				closeIdx := strings.IndexByte(line, ']')
+				if closeIdx < 0 {
+					inMypySection = false
+					continue
+				}
+				hdr := strings.Trim(strings.TrimSpace(line[1:closeIdx]), `"'`)
 				inMypySection = !file.needsMypy ||
 					hdr == "mypy" || strings.HasPrefix(hdr, "mypy-") || strings.HasPrefix(hdr, "mypy.") ||
 					hdr == "tool.mypy" || strings.HasPrefix(hdr, "tool.mypy.")
@@ -485,7 +490,7 @@ func hasConfiguredMypyPythonVersion(root string) bool {
 			if !ok {
 				key, _, ok = strings.Cut(line, ":")
 			}
-			if ok && strings.TrimSpace(key) == "python_version" {
+			if ok && strings.Trim(strings.TrimSpace(key), `"'`) == "python_version" {
 				return true
 			}
 		}
