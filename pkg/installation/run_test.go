@@ -367,7 +367,8 @@ func TestUpdateConflicts(t *testing.T) {
 		{"the app changes", 409, session("2", running, "v2", "v1", "v1"), session("3", "", "v2", "v1", "v1"), "another deploy changed hosted while", "1"},
 		{"the update goes live", 409, session("2", running, "v3", "v1", "v1"), session("3", succeeded, "v3", "v1", "v1"), "<nil>", "1"},
 		{"the session is replaced", 409, session("2", running, "v1", "v1", "v1"), replaced, "execution identity changed", "1"},
-		{"the lifecycle failed", 409, session("2", failed, "v1", "v1", "v1"), unread, "Conflict", "12"},
+		{"another deploy fails and rolls back to the update", 409, session("2", failed, "v3", "v1", "v1"), unread, "Conflict", "1"},
+		{"nothing changed", 409, session("1", "", "v1", "v1", "v1"), unread, "Conflict", "1"},
 		{"a required app changes too, rejected", 412, session("2", succeeded, "v3", "v2", "v1"), unread, "another deploy changed hosted, worker while", "1"},
 		{"a required app changes too, lost response", 503, session("2", succeeded, "v3", "v2", "v1"), unread, "<nil>", "1"},
 	} {

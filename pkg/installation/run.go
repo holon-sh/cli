@@ -636,7 +636,8 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		if current.UID != "" && latest.UID != current.UID {
 			return protocol.SessionResponse{}, errors.New("execution identity changed")
 		}
-		if conflict && latest.Revision == current.Revision {
+		// The apps of a failed lifecycle are those it rolled back to, not proof that this update is live.
+		if conflict && (lifecycleFailed(latest) || latest.Revision == current.Revision) {
 			return protocol.SessionResponse{}, err
 		}
 		concurrent := protocol.ChangedApps(scopedApps(used, baseline.Apps), scopedApps(used, latest.Apps))
