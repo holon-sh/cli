@@ -473,10 +473,7 @@ func lockSources(manifest manifestSpec) (func(), error) {
 }
 
 func pathAppConsumer(app manifestApp) (*typegen.Consumer, error) {
-	c, err := typegen.AppConsumer(app.Name, app.Path)
-	if err == nil && c != nil && c.Server.Dir != "" && c.Server.Dir != app.Path {
-		err = fmt.Errorf("holon dev and holon deploy run the server entry at an app's root, and this app keeps its MCP server in %s; ship it as an image: app", c.Server.Dir)
-	}
+	c, err := typegen.AppConsumer(app.Name, app.Path, true)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", app.Name, err)
 	}

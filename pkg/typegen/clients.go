@@ -284,7 +284,9 @@ func (c *preparedConsumer) clients(target string, metadata *Metadata, documents 
 			return nil, fmt.Errorf("cannot derive a client name for the own server from %q; write ALIAS=<own server>", own)
 		}
 	}
-	if _, taken := metadata.Requires[own]; taken {
+	if _, taken := metadata.Requires[own]; taken && c.ServerUnread && c.server != nil {
+		own = "" // the entry is read next, and may serve nothing
+	} else if taken {
 		return nil, fmt.Errorf("the own server and a dependency both become apps.%s; write ALIAS= for one of them", own)
 	}
 	apps := make(map[string]*Contract, len(metadata.Requires)+1)

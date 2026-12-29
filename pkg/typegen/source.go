@@ -10,7 +10,6 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
-	"go/build"
 	"io"
 	"io/fs"
 	"net/url"
@@ -56,18 +55,6 @@ var (
 	entryTargets      = map[string]string{".py": TargetPy, ".ts": TargetTS, ".js": TargetTS, ".go": TargetGo}
 	serverNamePattern = regexp.MustCompile(`^[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+$`)
 	notKey            = regexp.MustCompile(`[^a-z0-9-]+`)
-	serverMention     = regexp.MustCompile(`(?i)mcp|modelcontextprotocol`)
-	serverSource      = regexp.MustCompile(`(?m)["'](?:(?:npm:)?@modelcontextprotocol/(?:sdk/)?server\b[^"']*|fastmcp)["']|^\s*(?:from|import)\s+(?:mcp(?:\.|\s+import\s+)server|fastmcp)\b|\b(?:mcp\.NewServer|holon\.NewApp)\(|^\s*from\s+holon\.app\s+import\s+(?:\([^)]*\bApp\b[^)]*\)|[^\n#]*\bApp\b)`)
-	tsHolonImport     = regexp.MustCompile(`(?s)\bimport\s*\{([^}]*)\}\s*from\s*["']holon-sh["']`)
-	tsHolonRoot       = regexp.MustCompile(`["']holon-sh["']`)
-	tsNewApp          = regexp.MustCompile(`\bnew\s+(?:\w+\.)?App\(`)
-	pyImportHolon     = regexp.MustCompile(`(?m)^\s*(?:import\s+holon\.|from\s+holon\s+import\s+)app\b`)
-	pyCallApp         = regexp.MustCompile(`\bApp\(`)
-	goServerCtors     = map[string]string{GoRuntimeModule: "NewApp", "github.com/modelcontextprotocol/go-sdk/mcp": "NewServer"}
-	scriptImport      = regexp.MustCompile(`\b(?:from|import|require)\s*\(?\s*["'](\.[^"']+)["']`)
-	goImport          = regexp.MustCompile(`(?m)^\s*(?:import\s+)?(\w*)\s*"([^"]+)"`)
-	pythonImport      = regexp.MustCompile(`(?m)^\s*(?:from\s+(\.*)([\w.]*)\s+import\s*(?:\(([^)]*)\)|(.*))|import\s+(\w[\w.]*))`)
-	pythonName        = regexp.MustCompile(`(\w+)(?:\s+as\s+\w+)?`)
 )
 
 type Source struct {
@@ -285,129 +272,20 @@ func serverEntry(p string) (root, entry string, err error) {
 	return root, filepath.ToSlash(entry), nil
 }
 
-func importsTSApp(data []byte) bool {
-	for _, m := range tsHolonImport.FindAllSubmatch(data, -1) {
-		for spec := range strings.SplitSeq(string(m[1]), ",") {
-			if fields := strings.Fields(spec); len(fields) > 0 && fields[0] == "App" {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func isServerSource(data []byte) bool {
-	return serverSource.Match(data) ||
-		importsTSApp(data) ||
-		tsHolonRoot.Match(data) && tsNewApp.Match(data) ||
-		pyImportHolon.Match(data) && pyCallApp.Match(data) ||
-		slices.ContainsFunc(goImport.FindAllStringSubmatch(string(data), -1), func(found []string) bool {
-			ctor := goServerCtors[found[2]]
-			return found[1] != "" && ctor != "" && regexp.MustCompile(`\b`+found[1]+`\.`+ctor+`\(`).Match(data)
-		})
-}
-
-func makesServer(dir string) bool {
-	var files []string
-	for _, entry := range entryFiles {
-		files = append(files, filepath.Join(dir, entry))
-	}
-	for i := 0; i < len(files); i++ {
-		data, _ := os.ReadFile(files[i])
-		if len(data) == 0 {
-			continue
-		}
-		if isServerSource(data) {
-			return true
-		}
-		for _, file := range importedFiles(dir, files[i], string(data)) {
-			if !slices.Contains(files, file) {
-				files = append(files, file)
-			}
-		}
-	}
-	return false
-}
-
-func importedFiles(root, file, source string) (files []string) {
-	here := filepath.Dir(file)
-	switch filepath.Ext(file) {
-	case ".go":
-		files, _ = filepath.Glob(filepath.Join(here, "*.go"))
-		manifest := findUp(here, "go.mod")
-		data, _ := os.ReadFile(manifest)
-		for _, found := range goImport.FindAllStringSubmatch(source, -1) {
-			if folder, ok := strings.CutPrefix(found[2]+"/", modfile.ModulePath(data)+"/"); ok {
-				imported, _ := filepath.Glob(filepath.Join(filepath.Dir(manifest), folder, "*.go"))
-				files = append(files, imported...)
-			}
-		}
-		return slices.DeleteFunc(files, func(name string) bool {
-			built, _ := build.Default.MatchFile(filepath.Split(name))
-			return !built || strings.HasSuffix(name, "_test.go")
-		})
-	case ".py":
-		for _, found := range pythonImport.FindAllStringSubmatch(source, -1) {
-			module, from := strings.ReplaceAll(cmp.Or(found[2], found[5]), ".", "/"), []string{root, here}
-			if found[1] != "" {
-				from = []string{filepath.Join(here, strings.Repeat("../", len(found[1])-1))}
-			}
-			modules := []string{module}
-			for _, name := range pythonName.FindAllStringSubmatch(found[3]+found[4], -1) {
-				modules = append(modules, filepath.Join(module, name[1]))
-			}
-			for parent := filepath.Dir(module); parent != "."; parent = filepath.Dir(parent) {
-				modules = append(modules, parent)
-			}
-			for _, base := range from {
-				for _, module := range modules {
-					files = append(files, filepath.Join(base, module, "__init__.py"), filepath.Join(base, module)+".py")
-				}
-			}
-		}
-	default:
-		for _, found := range scriptImport.FindAllStringSubmatch(source, -1) {
-			script := filepath.Join(here, found[1])
-			files = append(files, script, strings.TrimSuffix(script, "js")+"ts")
-			for _, suffix := range []string{".ts", ".tsx", ".mts", ".js", ".mjs", "/index.ts", "/index.js"} {
-				files = append(files, script+suffix)
-			}
-		}
-	}
-	return files
-}
-
-func AppConsumer(name, dir string) (*Consumer, error) {
+// AppConsumer reads what the project in dir calls and, if it is an app, where its server is. Whether it is one is known from
+// the project's list of apps or from how holon dev finds them, so its source does not have to tell.
+func AppConsumer(name, dir string, app bool) (*Consumer, error) {
 	targets, err := DeclaredTargets(dir)
 	if err != nil {
 		return nil, err
 	}
-	var own Path
-	for _, root := range []string{dir, filepath.Join(dir, "server")} {
-		if info, err := os.Stat(root); err != nil || !info.IsDir() {
-			continue
-		}
-		entry, err := SourceEntry(root)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", root, err)
-		}
-		if entry == "" {
-			continue
-		}
-		if data, err := os.ReadFile(filepath.Join(root, entry)); err != nil {
-			return nil, err
-		} else if !serverMention.Match(data) && !isServerSource(data) {
-			continue
-		}
-		if own.Dir != "" {
-			return nil, fmt.Errorf("keep exactly one server entry (found them in %s and %s)", own, root)
-		}
-		own = Path{Dir: root}
+	entry, err := SourceEntry(dir)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", dir, err)
 	}
-	for _, root := range []string{dir, filepath.Join(dir, "server")} {
-		if own.Dir == "" && makesServer(root) {
-			own = Path{Dir: root}
-		}
+	var own Path
+	if entry != "" && app {
+		own = Path{Dir: dir}
 	}
 	if len(targets) == 0 && own.Dir == "" {
 		return nil, nil
