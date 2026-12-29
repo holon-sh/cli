@@ -497,15 +497,17 @@ func main() {
 	}
 	_, renamed := orders.Client{Caller: answer{"actor": "me"}}.GetOrder(context.Background(), orders.GetOrderInput{Id: "1"})
 	_, null := orders.Client{Caller: answer{"caller": nil}}.GetOrder(context.Background(), orders.GetOrderInput{Id: "1"})
-	_, list := orders.Client{Caller: answer{"ids": nil}}.Ids(context.Background(), orders.IdsInput{})
+	_, missingList := orders.Client{Caller: answer{"ids": nil}}.Ids(context.Background(), orders.IdsInput{})
+	_, nullItem := orders.Client{Caller: answer{"result": []any{nil}}}.Ids(context.Background(), orders.IdsInput{})
+	_, nullList := orders.Client{Caller: answer{"result": nil}}.Ids(context.Background(), orders.IdsInput{})
 	_, nested := petshop.Client{Caller: answer{"name": "Rex", "friends": []answer{{}}}}.GetPet(context.Background(), petshop.GetPetInput{Id: "1"})
-	fmt.Println(renamed != nil, null != nil, list != nil, nested != nil)
+	fmt.Println(renamed != nil, null != nil, strings.Contains(fmt.Sprint(missingList), "ids.result"), strings.Contains(fmt.Sprint(nullItem), "ids.result"), nullList == nil, nested != nil)
 }
 `)
 	for range 2 {
 		generateShop(t, app, "shop", "", orders)
 	}
-	runs(t, app, orders, "true <nil> 1 paid <nil> [1] <nil> <nil>\nSign in first. true\nsync: input required: Connect your account. https://orders.example/connect true\ntrue true true true", "go", "run", "./server", "call")
+	runs(t, app, orders, "true <nil> 1 paid <nil> [1] <nil> <nil>\nSign in first. true\nsync: input required: Connect your account. https://orders.example/connect true\ntrue true true true true true", "go", "run", "./server", "call")
 	server := Path{Dir: filepath.Join(app, "server")}
 	doc := must(ResolveDocument(t.Context(), Source{Server: server}, Options{}))(t)
 	if len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "sell" {

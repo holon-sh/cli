@@ -251,7 +251,9 @@ import (
 	"encoding/json"
 	"fmt"
 	{{if or .Reads .Events}}"iter"{{end}}
+	"maps"
 	{{if or .Tasks .Events}}"reflect"{{end}}
+	"slices"
 	"strings"
 
 	holon "`+GoRuntimeModule+`"
@@ -366,14 +368,17 @@ func complete(tool string, data []byte, output any) error {
 }
 
 func lacks(path string, got, want any) (err error) {
+	if got == nil && want != nil {
+		return fmt.Errorf("structured output lacks %s", path)
+	}
 	switch want := want.(type) {
 	case map[string]any:
 		fields, _ := got.(map[string]any)
-		for name, value := range want {
-			if field, ok := fields[name]; !ok || field == nil && value != nil {
+		for _, name := range slices.Sorted(maps.Keys(want)) {
+			if _, ok := fields[name]; !ok {
 				return fmt.Errorf("structured output lacks %s.%s", path, name)
 			}
-			err = cmp.Or(err, lacks(path+"."+name, fields[name], value))
+			err = cmp.Or(err, lacks(path+"."+name, fields[name], want[name]))
 		}
 	case []any:
 		items, _ := got.([]any)
