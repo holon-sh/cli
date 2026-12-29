@@ -5,14 +5,13 @@ go 1.27.0
 require (
 	github.com/charmbracelet/x/ansi v0.12.2
 	github.com/distribution/reference v0.6.0
-	github.com/dlclark/regexp2 v1.12.0
 	github.com/fsnotify/fsnotify v1.10.1
 	github.com/go-git/go-git/v5 v5.19.5
 	github.com/gofrs/flock v0.13.2
 	github.com/google/jsonschema-go v0.4.4
 	github.com/holon-sh/mcp-bridge v0.0.20
 	github.com/holon-sh/om v0.0.31
-	github.com/holon-sh/protocol v0.0.1-dev.26.0.20261228183303-007cba32f612
+	github.com/holon-sh/protocol v0.0.1-dev.26.0.20261228232334-6d0d16bee3f3
 	github.com/holon-sh/sdk-go v0.0.1-dev.31
 	github.com/klauspost/compress v1.21.0
 	github.com/moby/patternmatcher v0.6.1
@@ -34,6 +33,7 @@ require (
 	github.com/agnivade/levenshtein v1.2.2 // indirect
 	github.com/clipperhouse/displaywidth v0.11.0 // indirect
 	github.com/clipperhouse/uax29/v2 v2.7.0 // indirect
+	github.com/dlclark/regexp2 v1.12.0 // indirect
 	github.com/getkin/kin-openapi v0.154.0 // indirect
 	github.com/go-git/gcfg v1.5.1-0.20230307220236-3a3c6141e376 // indirect
 	github.com/go-git/go-billy/v5 v5.9.2 // indirect

@@ -63,9 +63,7 @@ func TestDiscoverApps(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), tc.dir)
 			testfiles.Write(t, dir, tc.files)
 			for name, target := range tc.links {
-				if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
-					t.Fatal(err)
-				}
+				testfiles.OK(t, os.Symlink(target, filepath.Join(dir, name)))
 			}
 			apps, err := DiscoverApps(dir)
 			if tc.wantErr != "" {

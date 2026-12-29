@@ -375,6 +375,7 @@ from holon.app import App, File, ToolCall
 from holon.apps import Apps, Inputs, InputTypes, Outputs, OutputTypes, apps, create_apps
 TYPES = (InputTypes.orders, OutputTypes.orders, Inputs.pet_shop.getPet, apps.class_.lookup)
 FIND: ToolCall[object] = apps.class_.find.prepare(order=1)
+WHATEVER: ToolCall[object | None] = apps.class_.whatever.prepare()
 reader = App("example.com/reader", version="1.0.0", description="Reads orders.")
 @reader.fn.read
 async def read_ok() -> str:
@@ -384,6 +385,8 @@ async def read_ok() -> str:
 async def read_bad() -> str:
     """Try to delete an order."""
     return (await apps.orders.delete_order(id="1"))["id"]
+async def cents() -> list[int]:
+    return [price["net"]["cents"] + price["tax"]["cents"] for price in await apps.class_.prices() or []]
 async def ask(orders: Apps.orders) -> Outputs.orders.get_order:
     return await orders.get_order(id="1")
 async def main() -> None:
@@ -422,6 +425,9 @@ asyncio.run(main())
 `)
 	class := ordersMetadata()
 	class.Schema.Tools = []Tool{lookupTool, statusTool, {Name: "find", Input: json.RawMessage(`{"oneOf":[{"type":"object","properties":{"email":{"type":"string"}},"required":["email"]},{"type":"object","properties":{"order":{"type":"integer"}},"required":["order"]}]}`)}}
+	class.Schema.Tools = append(class.Schema.Tools, Tool{Name: "prices", Input: json.RawMessage(`{"type":"object"}`), Returns: "value",
+		Output: json.RawMessage(`{"type":"object","properties":{"result":{"type":"array","items":{"type":"object","properties":{"net":{"type":"object","properties":{"cents":{"type":"integer"}},"required":["cents"]},"tax":{"$ref":"#/properties/result/items/properties/net"}},"required":["net","tax"]}}}}`)})
+	class.Schema.Tools = append(class.Schema.Tools, Tool{Name: "whatever", Input: json.RawMessage(`{"type":"object"}`), Returns: "value", Output: json.RawMessage(`{"type":"object","properties":{"result":true}}`)})
 	class.Schema.Tools[1].Name = "tasks"
 	class.Schema.Tools[0].Annotations, class.Schema.Tools[1].Annotations = json.RawMessage(`{"list":[true,null,42.5]}`), json.RawMessage(" null ")
 	for range 2 {
@@ -438,7 +444,7 @@ asyncio.run(main())
 		`    apps.orders.open_audit.subscribe(since="2026-12-01")`,
 		`    (await apps.pet_shop.getPet(id="1"))["nmae"]`, `    pets: Apps.pet_shop = apps.orders`,
 		`    apps.shop.tools`, `    await apps.shop.get_order(id="1")`, `    apps.shop.get_order.prepare(order="1")`,
-		`    await apps.class_.tasks()`, `    await apps.orders.get_order.start(id="1")`, `    apps.as_app().as_app()`, `    create_apps({}).as_app()`,
+		`    await apps.class_.tasks()`, `    (await apps.class_.prices() or [])[0]["tax"]["total"]`, `    (await apps.class_.prices())[0]`, `    await apps.orders.get_order.start(id="1")`, `    apps.as_app().as_app()`, `    create_apps({}).as_app()`,
 		`    order: Inputs.orders.get_order = {"order": "1"}`, `    await apps.orders.attach(receipt={"id": "1", "mimeType": "text/plain", "size": 4})`,
 	)
 	ok(t, must(Prepare(t.Context(), []Consumer{{Name: "till", Alias: "shop", Dir: app, Targets: []string{TargetPy}, ServerUnread: true}}, Options{}))(t).WriteClients("till", app))

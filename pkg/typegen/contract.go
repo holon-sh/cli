@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
@@ -12,9 +11,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
-	"github.com/dlclark/regexp2"
 	"github.com/holon-sh/cli/internal/flong"
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
@@ -337,140 +334,36 @@ func ValidateBinding(contract *Contract) error {
 		if i < 0 {
 			return fmt.Errorf("binding must expose tool %q", name)
 		}
-		if err := validateBindingInput(contract.Tools[i].Input); err != nil {
-			return fmt.Errorf("binding tool %q %w", name, err)
+		if !acceptsEmptyObject(contract.Tools[i].Input) {
+			return fmt.Errorf("binding tool %q must accept an empty object", name)
 		}
 	}
 	return nil
 }
 
-var (
-	bindingSamples = map[bool][]any{
-		true:  {map[string]any{}},
-		false: {nil, true, json.Number("1"), "x", []any{}},
-	}
-	refKeywords = []string{"$ref", "$recursiveRef", "$dynamicRef"}
-)
+// anyPattern stands for every pattern of a schema, because no pattern applies to an empty object.
+type anyPattern string
 
-type ecmaPattern struct {
-	*regexp2.Regexp
-	failed *error
-}
+func (p anyPattern) String() string          { return string(p) }
+func (p anyPattern) MatchString(string) bool { return true }
 
-func (p ecmaPattern) MatchString(s string) bool {
-	matched, err := p.Regexp.MatchString(s)
-	if err != nil {
-		*p.failed = err
-	}
-	return matched
-}
-
-type reachedExternal struct{ reached *bool }
-
-func (e reachedExternal) Validate(*jsonschema.ValidatorContext, any) { *e.reached = true }
-
-// withoutRefs copies v with every reference pointing at its own document. A schema that had one keeps the original
-// schema under key.
-func withoutRefs(v any, key string) any {
-	switch v := v.(type) {
-	case map[string]any:
-		schema := make(map[string]any, len(v)+1)
-		for name, member := range v {
-			schema[name] = withoutRefs(member, key)
-			if _, ok := member.(string); ok && slices.Contains(refKeywords, name) {
-				schema[name], schema[key] = "#", v
+// acceptsEmptyObject reports whether a schema accepts {}. It takes a schema of another document as one that does not.
+func acceptsEmptyObject(raw json.RawMessage) bool {
+	doc, _ := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
+	eachSchema(doc, func(schema map[string]any) {
+		for _, keyword := range []string{"$ref", "$recursiveRef", "$dynamicRef"} {
+			if ref, ok := schema[keyword].(string); ok && !strings.HasPrefix(ref, "#") {
+				delete(schema, keyword)
+				schema["not"] = map[string]any{}
 			}
 		}
-		return schema
-	case []any:
-		items := make([]any, len(v))
-		for i, item := range v {
-			items[i] = withoutRefs(item, key)
-		}
-		return items
+	})
+	compiler := jsonschema.NewCompiler()
+	compiler.UseLoader(jsonschema.SchemeURLLoader{})
+	compiler.UseRegexpEngine(func(pattern string) (jsonschema.Regexp, error) { return anyPattern(pattern), nil })
+	if err := compiler.AddResource("https://holon.invalid/input", doc); err != nil {
+		return false
 	}
-	return v
-}
-
-// validateBindingInput reports whether a schema accepts an empty object and nothing that is not an object. A reference
-// to another document is refused only where one of the samples reaches it.
-func validateBindingInput(raw json.RawMessage) error {
-	invalid := errors.New("must accept an empty object")
-	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
-	if err != nil {
-		return invalid
-	}
-	var failed error
-	var reached, replaced bool
-	location := "https://holon.invalid/" + rand.Text()
-	external := location + "/external"
-	compile := func(doc any, unavailable string) (*jsonschema.Schema, error) {
-		compiler := jsonschema.NewCompiler()
-		compiler.UseLoader(jsonschema.SchemeURLLoader{})
-		// https://json-schema.org/draft/2020-12/json-schema-core#section-6.4
-		compiler.UseRegexpEngine(func(pattern string) (jsonschema.Regexp, error) {
-			re, err := regexp2.Compile(pattern, regexp2.ECMAScript|regexp2.Unicode)
-			if err != nil {
-				return nil, err
-			}
-			re.MatchTimeout = time.Second
-			return ecmaPattern{re, &failed}, nil
-		})
-		compiler.RegisterVocabulary(&jsonschema.Vocabulary{URL: external, Compile: func(ctx *jsonschema.CompilerContext, schema map[string]any) (jsonschema.SchemaExt, error) {
-			if schema[external] == true {
-				return reachedExternal{&reached}, nil
-			}
-			original, _ := schema[external].(map[string]any)
-			// The compiler has applied the keywords that the schema's draft defines.
-			compiled := ctx.Enqueue(nil)
-			for i, applied := range []bool{compiled.Ref != nil, compiled.RecursiveRef != nil, compiled.DynamicRef != nil} {
-				if ref, ok := original[refKeywords[i]].(string); ok && applied {
-					_, err := ctx.EnqueueRef(ref)
-					if missing, ok := errors.AsType[*jsonschema.LoadURLError](err); ok && missing.URL == unavailable {
-						original[refKeywords[i]], replaced = external, true
-					}
-				}
-			}
-			return nil, nil
-		}})
-		if unavailable != "" {
-			compiler.AssertVocabs()
-		}
-		// A vocabulary applies to a draft-07 schema without a meta-schema that names it.
-		if err := cmp.Or(compiler.AddResource(location, doc), compiler.AddResource(external, map[string]any{"$schema": "http://json-schema.org/draft-07/schema#", external: true})); err != nil {
-			return nil, err
-		}
-		return compiler.Compile(location)
-	}
-	schema, err := compile(doc, "")
-	for {
-		missing, ok := errors.AsType[*jsonschema.LoadURLError](err)
-		if !ok {
-			break
-		}
-		// The error does not say which references name the missing document, so look each one up in a copy that compiles
-		// without them.
-		replaced = false
-		_, _ = compile(withoutRefs(doc, external), missing.URL)
-		if !replaced {
-			break
-		}
-		schema, err = compile(doc, "")
-	}
-	if err != nil {
-		return invalid
-	}
-	for accepted, samples := range bindingSamples {
-		for _, sample := range samples {
-			reached = false
-			valid := schema.Validate(sample) == nil
-			if failed != nil {
-				return fmt.Errorf("has a pattern that cannot be checked: %w", failed)
-			}
-			if reached || valid != accepted {
-				return invalid
-			}
-		}
-	}
-	return nil
+	schema, err := compiler.Compile("https://holon.invalid/input")
+	return err == nil && schema.Validate(map[string]any{}) == nil
 }

@@ -75,9 +75,7 @@ func execute(ctx context.Context, stdin io.Reader, args ...string) (stdout, stde
 func tempDir(t *testing.T) string {
 	t.Helper()
 	dir, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	testfiles.OK(t, err)
 	return dir
 }
 
@@ -86,18 +84,14 @@ func programs(t *testing.T, scripts map[string]string) {
 	t.Helper()
 	bin := t.TempDir()
 	for name, script := range scripts {
-		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		testfiles.OK(t, os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755))
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
 func link(t *testing.T, target, name string) {
 	t.Helper()
-	if err := os.Symlink(target, name); err != nil {
-		t.Fatal(err)
-	}
+	testfiles.OK(t, os.Symlink(target, name))
 }
 
 // clientFor reports whether holon types generate has written the app in dir a client for the server named name.
@@ -141,9 +135,7 @@ func TestProjectRunsForEachApp(t *testing.T) {
 	})
 	orders := filepath.Join(root, "orders")
 	release, err := typegen.AcquireLocks([]typegen.Consumer{{Dir: orders}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testfiles.OK(t, err)
 	defer release()
 	if output := run(t, false, "types", "check"); output != "pricing: typed contracts check passed.\n" {
 		t.Errorf("types check printed %q", output)
@@ -169,9 +161,7 @@ func TestCheckGeneratesFirst(t *testing.T) {
 	run(t, false, "types", "check")
 	// Beside a holon dev of orders alone, a check still generates shop's clients.
 	release, err := typegen.AcquireLocks([]typegen.Consumer{{Dir: filepath.Join(root, "orders")}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testfiles.OK(t, err)
 	defer release()
 	testfiles.Write(t, root, map[string]string{"orders/server.py": strings.Replace(pythonServer, "def read(", "def find(", 1)})
 	if output, _ := runCLI(t, true, "types", "check"); !strings.Contains(output, "Property 'read' does not exist") {
@@ -210,9 +200,7 @@ func TestContractOfAPathSource(t *testing.T) {
 	testfiles.Write(t, dir, map[string]string{"server.json": ordersDescriptor, "server.py": pythonServer})
 	output := run(t, false, "types", "generate", "--contract", filepath.Join(dir, "server.py"))
 	var metadata typegen.Metadata
-	if err := json.Unmarshal([]byte(output), &metadata); err != nil {
-		t.Fatal(err)
-	}
+	testfiles.OK(t, json.Unmarshal([]byte(output), &metadata))
 	if metadata.Identity.Name != "example.com/orders" || metadata.Schema == nil || len(metadata.Schema.Tools) != 1 || metadata.Schema.Tools[0].Name != "read" {
 		t.Fatalf("provider contract = %s", output)
 	}
@@ -418,9 +406,7 @@ func TestBindings(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, p := range tc.remove {
-				if err := os.Remove(filepath.Join(root, p)); err != nil {
-					t.Fatal(err)
-				}
+				testfiles.OK(t, os.Remove(filepath.Join(root, p)))
 			}
 			testfiles.Write(t, root, tc.files)
 			for _, args := range [][]string{{"check"}, {"types", "check"}, {"types", "generate"}} {
@@ -446,9 +432,7 @@ func TestCheckRejectsMissingMcpServerPackage(t *testing.T) {
 	})
 	run(t, false, "check", dir)
 	for _, name := range []string{"server.json", "server.ts"} {
-		if err := os.Remove(filepath.Join(dir, name)); err != nil {
-			t.Fatal(err)
-		}
+		testfiles.OK(t, os.Remove(filepath.Join(dir, name)))
 	}
 	testfiles.Write(t, dir, map[string]string{"holon.yaml": "origin: acme.holon.tools\n"})
 	runFails(t, "no apps found", "check", dir)
@@ -468,9 +452,7 @@ func TestCheckRejectsMissingMcpServerPackage(t *testing.T) {
 		"packages/api/server.ts":                sdkServer,
 	})
 	link(t, nodeModules, filepath.Join(ws, "node_modules"))
-	if err := os.MkdirAll(filepath.Join(ws, "packages", "api", "node_modules", "@acme"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testfiles.OK(t, os.MkdirAll(filepath.Join(ws, "packages", "api", "node_modules", "@acme"), 0o755))
 	link(t, filepath.Join(ws, "packages", "mcp-handler"), filepath.Join(ws, "packages", "api", "node_modules", "@acme", "mcp-handler"))
 	apiDir := filepath.Join(ws, "packages", "api")
 	run(t, true, "check", apiDir)
@@ -582,13 +564,9 @@ func TestCheckValidatesManifest(t *testing.T) {
 
 func TestInitGoScaffoldsSourceAppWithTypedPage(t *testing.T) {
 	goTool, err := exec.LookPath("go")
-	if err != nil {
-		t.Fatal(err)
-	}
+	testfiles.OK(t, err)
 	repository, err := filepath.Abs("../..")
-	if err != nil {
-		t.Fatal(err)
-	}
+	testfiles.OK(t, err)
 	programs(t, map[string]string{
 		"go": `#!/bin/sh
 case "$1" in
@@ -648,9 +626,7 @@ fi
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			project := filepath.Join(t.TempDir(), "project")
-			if err := os.Mkdir(project, 0o755); err != nil {
-				t.Fatal(err)
-			}
+			testfiles.OK(t, os.Mkdir(project, 0o755))
 			t.Chdir(project)
 			if tc.manifest != "" {
 				testfiles.Write(t, ".", map[string]string{"holon.yaml": tc.manifest})
@@ -693,9 +669,7 @@ func TestProjectWithoutAnAppsList(t *testing.T) {
 	run(t, false, "types", "generate", "site", "-s", "beta=./beta")
 	generatesBeta := func() {
 		t.Helper()
-		if err := os.RemoveAll(filepath.Join(alpha, "generated")); err != nil {
-			t.Fatal(err)
-		}
+		testfiles.OK(t, os.RemoveAll(filepath.Join(alpha, "generated")))
 		run(t, false, "types", "generate")
 		if !clientFor(alpha, "beta") {
 			t.Fatal("alpha has no client for beta")
