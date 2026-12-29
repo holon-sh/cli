@@ -915,10 +915,10 @@ func ValidateSource(name, dir string) (fs.FS, error) {
 			return nil
 		}
 		f, err := os.Open(p)
-		if err != nil {
-			return err
+		if err == nil {
+			err = f.Close()
 		}
-		return f.Close()
+		return err
 	})
 }
 
