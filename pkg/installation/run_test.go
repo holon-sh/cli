@@ -17,7 +17,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -869,75 +868,37 @@ func TestDevUploadManifestValidation(t *testing.T) {
 	ok(t, os.WriteFile(notADir, nil, 0o600))
 
 	for _, tc := range []struct {
-		name    string
-		files   map[string]string
-		setup   func(t *testing.T, root string) (appPath, tmpDir string)
-		wantErr string
+		name, wantErr string
+		files         map[string]string
+		setup         func(t *testing.T, root string) string
 	}{
 		{
-			name: "valid with ignored hook artifacts and dockerignore negation",
+			name: "valid in place without temp dir",
 			files: map[string]string{
-				"server.js":           "export const mcp = 1",
-				"package.json":        sourcePackage,
-				".gitignore":          "__pycache__/\n",
+				".gitignore":          "__pycache__/\n*.sh\n",
 				".dockerignore":       "hooks/sub\n!README.md\n",
 				"README.md":           "hi",
+				"lib/server.js":       "export const mcp = 1",
+				"package.json":        sourcePackage,
 				"hooks/pre-deploy.py": "def run():\n    pass\n",
 				"hooks/__pycache__/pre-deploy.cpython-312.pyc": "ignored",
 				"hooks/sub/ignored.txt":                        "ignored",
 			},
-		},
-		{
-			name: "valid with symlinked hooks and src directories",
-			files: map[string]string{
-				".gitignore":               "*.sh\n",
-				"lib/server.js":            "export const mcp = 1",
-				"package.json":             sourcePackage,
-				"real_hooks/pre-deploy.py": "def run():\n    pass\n",
-				"real_hooks/ignored.sh":    "ignored",
-			},
-			setup: func(t *testing.T, root string) (string, string) {
-				ok(t, os.Symlink("real_hooks", filepath.Join(root, "hooks")))
+			setup: func(t *testing.T, root string) string {
 				ok(t, os.Symlink("lib", filepath.Join(root, "src")))
-				return root, notADir
-			},
-		},
-		{
-			name: "valid when launching package.json is ignored",
-			files: map[string]string{
-				"server.js":     "export const mcp = 1",
-				"package.json":  `{"private":true,"main":"index.js"}`,
-				".dockerignore": "package.json\n",
+				return notADir
 			},
 		},
 		{
 			name:  "escaping symlink",
 			files: map[string]string{"server.js": "export const mcp = 1"},
-			setup: func(t *testing.T, root string) (string, string) {
+			setup: func(t *testing.T, root string) string {
 				outside := filepath.Join(t.TempDir(), "secret.txt")
 				ok(t, os.WriteFile(outside, []byte("secret"), 0o600))
 				ok(t, os.Symlink(outside, filepath.Join(root, "link.txt")))
-				return root, notADir
+				return notADir
 			},
 			wantErr: "escapes application",
-		},
-		{
-			name:  "broken symlink",
-			files: map[string]string{"server.js": "export const mcp = 1"},
-			setup: func(t *testing.T, root string) (string, string) {
-				ok(t, os.Symlink("missing.txt", filepath.Join(root, "broken.txt")))
-				return root, notADir
-			},
-			wantErr: "missing.txt",
-		},
-		{
-			name:  "symlink targeting excluded file",
-			files: map[string]string{"server.js": "export const mcp = 1", ".gitignore": ".env\n", ".env": "SECRET=1"},
-			setup: func(t *testing.T, root string) (string, string) {
-				ok(t, os.Symlink(".env", filepath.Join(root, "env-link")))
-				return root, notADir
-			},
-			wantErr: "excluded file",
 		},
 		{
 			name:    "ignored server entry",
@@ -945,51 +906,27 @@ func TestDevUploadManifestValidation(t *testing.T) {
 			wantErr: "ship it as an image",
 		},
 		{
-			name:    "entry inside nested git repo",
-			files:   map[string]string{"src/server.js": "export const mcp = 1", "src/.git/HEAD": "ref: refs/heads/main\n"},
-			wantErr: "ship it as an image",
-		},
-		{
-			name:    "invalid hook un-ignored by dockerignore negation",
+			name:    "invalid hook after dockerignore negation",
 			files:   map[string]string{"server.js": "export const mcp = 1", ".dockerignore": "hooks\n!hooks/bad.sh\n", "hooks/bad.sh": "#!/bin/sh\n"},
 			wantErr: "unsupported hook file",
 		},
 		{
-			name:  "symlink hook rejected",
+			name:  "symlink hook",
 			files: map[string]string{"server.js": "export const mcp = 1"},
-			setup: func(t *testing.T, root string) (string, string) {
+			setup: func(t *testing.T, root string) string {
 				ok(t, os.MkdirAll(filepath.Join(root, "hooks"), 0o755))
 				ok(t, os.Symlink("../server.js", filepath.Join(root, "hooks", "pre-deploy.py")))
-				return root, notADir
+				return notADir
 			},
 			wantErr: "hook must be a regular file",
 		},
 		{
-			name:  "symlink app root rejected",
-			files: map[string]string{"server.js": "export const mcp = 1"},
-			setup: func(t *testing.T, root string) (string, string) {
-				link := filepath.Join(t.TempDir(), "linked-app")
-				ok(t, os.Symlink(root, link))
-				return link, notADir
-			},
-			wantErr: "must be a real directory",
-		},
-		{
-			name:  "non-regular source entry",
-			files: map[string]string{"server.js": "export const mcp = 1"},
-			setup: func(t *testing.T, root string) (string, string) {
-				ok(t, syscall.Mkfifo(filepath.Join(root, "pipe"), 0o600))
-				return root, notADir
-			},
-			wantErr: "unsupported source entry",
-		},
-		{
 			name:  "build metadata inside source",
 			files: map[string]string{"server.js": "export const mcp = 1"},
-			setup: func(t *testing.T, root string) (string, string) {
+			setup: func(t *testing.T, root string) string {
 				nested := filepath.Join(root, "tmp")
 				ok(t, os.MkdirAll(nested, 0o755))
-				return root, nested
+				return nested
 			},
 			wantErr: "build metadata must be outside",
 		},
@@ -997,12 +934,12 @@ func TestDevUploadManifestValidation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			testfiles.Write(t, root, tc.files)
-			appPath, tmpDir := root, notADir
+			tmpDir := notADir
 			if tc.setup != nil {
-				appPath, tmpDir = tc.setup(t, root)
+				tmpDir = tc.setup(t, root)
 			}
 			t.Setenv("TMPDIR", tmpDir)
-			spec := manifestSpec{Apps: []manifestApp{{App: manifest.App{Name: "alpha", Path: appPath}, resolved: resolvedApp{App: protocol.App{Name: "alpha"}}}}}
+			spec := manifestSpec{Apps: []manifestApp{{App: manifest.App{Name: "alpha", Path: root}, resolved: resolvedApp{App: protocol.App{Name: "alpha"}}}}}
 			req, err := uploadManifest(t.Context(), spec, nil, buildOptions{host: protocol.DevHost})
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {

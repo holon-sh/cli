@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -222,11 +223,12 @@ func Descriptor(dir string) (*mcpregistry.Descriptor, error) {
 	return d, nil
 }
 
-func SourceEntry(root string) (string, error) {
+func SourceEntry(root string) (string, error) { return SourceEntryFS(os.DirFS(root)) }
+
+func SourceEntryFS(fsys fs.FS) (string, error) {
 	var entry string
 	for _, name := range entryFiles {
-		p := filepath.Join(root, name)
-		info, err := os.Lstat(p)
+		info, err := fs.Lstat(fsys, name)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
@@ -234,7 +236,7 @@ func SourceEntry(root string) (string, error) {
 			return "", err
 		}
 		if !info.Mode().IsRegular() {
-			return "", fmt.Errorf("server entry must be a regular file: %s", p)
+			return "", fmt.Errorf("server entry must be a regular file: %s", name)
 		}
 		if entry != "" {
 			return "", fmt.Errorf("keep exactly one server entry (found %s and %s)", entry, name)
@@ -480,9 +482,14 @@ func goRequires(dir string, modules ...string) (bool, error) {
 }
 
 // ReadPackageJSON reads dir's package.json, and returns an empty one if dir has none.
-func ReadPackageJSON(dir string) (manifest PackageJSON, err error) {
-	data, err := readOptional(filepath.Join(dir, "package.json"))
-	if err == nil && data != nil {
+func ReadPackageJSON(dir string) (PackageJSON, error) { return ReadPackageJSONFS(os.DirFS(dir)) }
+
+func ReadPackageJSONFS(fsys fs.FS) (manifest PackageJSON, err error) {
+	data, err := fs.ReadFile(fsys, "package.json")
+	if errors.Is(err, fs.ErrNotExist) {
+		return manifest, nil
+	}
+	if err == nil {
 		err = json.Unmarshal(data, &manifest)
 	}
 	return manifest, err
@@ -750,7 +757,77 @@ func (s *SourceRules) Ignored(p string, dir bool) (ignored, below bool, err erro
 	return ignored, ignored && !s.docker.Exclusions(), err
 }
 
-func SnapshotSource(name, dir, destination string) (string, error) {
+type keptFS struct {
+	root string
+	kept map[string]string
+}
+
+func (f keptFS) path(op, name string, follow bool) (abs, rel string, err error) {
+	if !fs.ValidPath(name) {
+		return "", "", &fs.PathError{Op: op, Path: name, Err: fs.ErrInvalid}
+	}
+	rel = "."
+	if name != "." {
+		for {
+			part, rest, more := strings.Cut(name, "/")
+			next := path.Join(rel, part)
+			target, ok := f.kept[next]
+			if !ok {
+				return "", "", &fs.PathError{Op: op, Path: name, Err: fs.ErrNotExist}
+			}
+			rel = next
+			if more || follow {
+				rel = cmp.Or(target, next)
+			}
+			if !more {
+				break
+			}
+			name = rest
+		}
+	}
+	return filepath.Join(f.root, filepath.FromSlash(rel)), rel, nil
+}
+
+func (f keptFS) Open(name string) (fs.File, error) {
+	p, _, err := f.path("open", name, true)
+	if err != nil {
+		return nil, err
+	}
+	return os.Open(p)
+}
+
+func (f keptFS) Lstat(name string) (fs.FileInfo, error) {
+	p, _, err := f.path("lstat", name, false)
+	if err != nil {
+		return nil, err
+	}
+	return os.Lstat(p)
+}
+
+func (f keptFS) ReadLink(name string) (string, error) {
+	p, _, err := f.path("readlink", name, false)
+	if err != nil {
+		return "", err
+	}
+	return os.Readlink(p)
+}
+
+func (f keptFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	p, rel, err := f.path("readdir", name, true)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(p)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(entries, func(e fs.DirEntry) bool {
+		_, ok := f.kept[path.Join(rel, e.Name())]
+		return !ok
+	}), nil
+}
+
+func walkSource(name, dir string, visit func(root, p, rel string, item fs.DirEntry, resolved string) error) (string, error) {
 	info, err := os.Lstat(dir)
 	if err != nil {
 		return "", fmt.Errorf("build context for %s: %w", name, err)
@@ -763,8 +840,7 @@ func SnapshotSource(name, dir, destination string) (string, error) {
 		return "", err
 	}
 	root := rules.root
-	hash := sha256.New()
-	err = filepath.WalkDir(root, func(p string, item fs.DirEntry, walkErr error) error {
+	return root, filepath.WalkDir(root, func(p string, item fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -779,6 +855,60 @@ func SnapshotSource(name, dir, destination string) (string, error) {
 			return nil
 		}
 		rel, _ := filepath.Rel(root, p)
+		var resolved string
+		if mode := item.Type(); mode&os.ModeSymlink != 0 {
+			if resolved, err = filepath.EvalSymlinks(p); err != nil {
+				return err
+			}
+			if !clientutil.PathInside(resolved, root) {
+				return fmt.Errorf("source symlink escapes application: %s", rel)
+			}
+			linked, err := os.Stat(resolved)
+			if err != nil {
+				return err
+			}
+			if excluded, _, err := rules.Ignored(resolved, linked.IsDir()); err != nil {
+				return err
+			} else if excluded {
+				return fmt.Errorf("source symlink targets an excluded file: %s", rel)
+			}
+		} else if !item.IsDir() && !mode.IsRegular() {
+			return fmt.Errorf("unsupported source entry: %s", rel)
+		}
+		return visit(root, p, rel, item, resolved)
+	})
+}
+
+func ValidateSource(name, dir string) (fs.FS, error) {
+	kept := map[string]string{}
+	root, err := walkSource(name, dir, func(root, _, rel string, _ fs.DirEntry, resolved string) error {
+		if rel == "." || rel == dockerignoreFile {
+			return nil
+		}
+		var target string
+		if resolved != "" {
+			relTarget, _ := filepath.Rel(root, resolved)
+			target = filepath.ToSlash(relTarget)
+		}
+		slash := filepath.ToSlash(rel)
+		kept[slash] = target
+		for d := path.Dir(slash); d != "."; d = path.Dir(d) {
+			if _, ok := kept[d]; ok {
+				break
+			}
+			kept[d] = ""
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return keptFS{root: root, kept: kept}, nil
+}
+
+func SnapshotSource(name, dir, destination string) (string, error) {
+	hash := sha256.New()
+	_, err := walkSource(name, dir, func(_, p, rel string, item fs.DirEntry, resolved string) error {
 		target, write := filepath.Join(destination, rel), destination != "" && rel != dockerignoreFile
 		info, err := item.Info()
 		if err != nil {
@@ -796,32 +926,13 @@ func SnapshotSource(name, dir, destination string) (string, error) {
 			}
 		}
 		_, _ = fmt.Fprintf(hash, "%s\x00%d\x00%d\x00", filepath.ToSlash(rel), info.Mode(), info.Size())
-		if info.Mode()&os.ModeSymlink != 0 {
-			resolved, err := filepath.EvalSymlinks(p)
-			if err != nil {
-				return err
-			}
-			if !clientutil.PathInside(resolved, root) {
-				return fmt.Errorf("source symlink escapes application: %s", rel)
-			}
-			linked, err := os.Stat(resolved)
-			if err != nil {
-				return err
-			}
-			if excluded, _, err := rules.Ignored(resolved, linked.IsDir()); err != nil {
-				return err
-			} else if excluded {
-				return fmt.Errorf("source symlink targets an excluded file: %s", rel)
-			}
+		if resolved != "" {
 			link, _ := filepath.Rel(filepath.Dir(p), resolved)
 			_, _ = io.WriteString(hash, link)
 			if !write {
 				return nil
 			}
 			return os.Symlink(link, target)
-		}
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("unsupported source entry: %s", rel)
 		}
 		input, err := os.Open(p)
 		if err != nil {

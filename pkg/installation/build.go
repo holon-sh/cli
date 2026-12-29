@@ -490,7 +490,17 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 			if _, err := pathAppConsumer(*app); err != nil {
 				return protocol.AppsRequest{}, err
 			}
-			if err := validateSourceApp(*app); err != nil {
+			if err := checkSourceContext(*app); err != nil {
+				return protocol.AppsRequest{}, err
+			}
+			fsys, err := typegen.ValidateSource(app.Name, app.Path)
+			if err == nil {
+				_, err = hookartifact.Discover(fsys)
+			}
+			if err == nil {
+				err = checkSourceEntryFS(*app, fsys)
+			}
+			if err != nil {
 				return protocol.AppsRequest{}, err
 			}
 		}
@@ -1041,61 +1051,6 @@ func imageExpectations(ctx context.Context, image string, binding bool, options 
 	return pinned, expects, nil
 }
 
-type sourceFS struct {
-	root string
-	kept map[string]string
-}
-
-func (f sourceFS) resolve(name string) (string, error) {
-	if !fs.ValidPath(name) {
-		return "", fs.ErrInvalid
-	}
-	cur := "."
-	if name == "." {
-		return cur, nil
-	}
-	for part := range strings.SplitSeq(name, "/") {
-		next := path.Join(cur, part)
-		target, ok := f.kept[next]
-		if !ok {
-			return "", fs.ErrNotExist
-		}
-		cur = cmp.Or(target, next)
-	}
-	return cur, nil
-}
-
-func (f *sourceFS) has(name string) bool {
-	if f == nil {
-		return true
-	}
-	_, err := f.resolve(name)
-	return err == nil
-}
-
-func (f sourceFS) Open(name string) (fs.File, error) {
-	rel, err := f.resolve(name)
-	if err != nil {
-		return nil, &fs.PathError{Op: "open", Path: name, Err: err}
-	}
-	return os.Open(filepath.Join(f.root, filepath.FromSlash(rel)))
-}
-
-func (f sourceFS) ReadDir(name string) ([]fs.DirEntry, error) {
-	rel, err := f.resolve(name)
-	if err != nil {
-		return nil, &fs.PathError{Op: "readdir", Path: name, Err: err}
-	}
-	entries, err := os.ReadDir(filepath.Join(f.root, filepath.FromSlash(rel)))
-	if err != nil {
-		return nil, err
-	}
-	return slices.DeleteFunc(entries, func(e fs.DirEntry) bool {
-		_, ok := f.kept[path.Join(rel, e.Name())]
-		return !ok
-	}), nil
-}
-
 func checkSourceContext(app manifestApp) error {
 	if clientutil.PathInside(os.TempDir(), app.Path) {
 		return fmt.Errorf("%s: build metadata must be outside application source", app.Name)
@@ -1110,90 +1065,6 @@ func checkSourceContext(app manifestApp) error {
 	return nil
 }
 
-func validateSourceApp(app manifestApp) error {
-	if err := checkSourceContext(app); err != nil {
-		return err
-	}
-	info, err := os.Lstat(app.Path)
-	if err != nil {
-		return fmt.Errorf("build context for %s: %w", app.Name, err)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("build context for %s must be a real directory", app.Name)
-	}
-	root, err := filepath.EvalSymlinks(app.Path)
-	if err != nil {
-		return err
-	}
-	rules, err := typegen.ReadSourceRules(root)
-	if err != nil {
-		return err
-	}
-	kept := map[string]string{}
-	err = filepath.WalkDir(root, func(p string, item fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		ignored, below, err := rules.Ignored(p, item.IsDir())
-		if err != nil {
-			return err
-		}
-		if ignored {
-			if item.IsDir() && below {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		rel, _ := filepath.Rel(root, p)
-		if rel == "." {
-			return nil
-		}
-		var target string
-		if mode := item.Type(); mode&os.ModeSymlink != 0 {
-			resolved, err := filepath.EvalSymlinks(p)
-			if err != nil {
-				return err
-			}
-			relTarget, err := filepath.Rel(root, resolved)
-			if err != nil || !filepath.IsLocal(relTarget) {
-				return fmt.Errorf("source symlink escapes application: %s", rel)
-			}
-			linked, err := os.Stat(resolved)
-			if err != nil {
-				return err
-			}
-			if excluded, _, err := rules.Ignored(resolved, linked.IsDir()); err != nil {
-				return err
-			} else if excluded {
-				return fmt.Errorf("source symlink targets an excluded file: %s", rel)
-			}
-			target = filepath.ToSlash(relTarget)
-		} else if !item.IsDir() && !mode.IsRegular() {
-			return fmt.Errorf("unsupported source entry: %s", rel)
-		}
-		if rel == ".dockerignore" {
-			return nil
-		}
-		slash := filepath.ToSlash(rel)
-		kept[slash] = target
-		for dir := path.Dir(slash); dir != "."; dir = path.Dir(dir) {
-			if _, ok := kept[dir]; ok {
-				break
-			}
-			kept[dir] = ""
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	fsys := sourceFS{root: root, kept: kept}
-	if _, err := hookartifact.Discover(fsys); err != nil {
-		return err
-	}
-	return checkFilteredSourceEntry(app, root, &fsys)
-}
-
 func snapshotSource(app manifestApp, destination string) (string, error) {
 	if err := checkSourceContext(app); err != nil {
 		return "", err
@@ -1202,20 +1073,17 @@ func snapshotSource(app manifestApp, destination string) (string, error) {
 }
 
 func checkSourceEntry(app manifestApp, root string) error {
-	return checkFilteredSourceEntry(app, root, nil)
+	return checkSourceEntryFS(app, os.DirFS(root))
 }
 
-func checkFilteredSourceEntry(app manifestApp, root string, fsys *sourceFS) error {
-	entry, err := typegen.SourceEntry(root)
+func checkSourceEntryFS(app manifestApp, fsys fs.FS) error {
+	entry, err := typegen.SourceEntryFS(fsys)
 	if err != nil {
 		return err
 	}
-	if !fsys.has(entry) {
-		entry = ""
-	}
 	refused := entry == "" || app.resolved.stdio
-	if ext := filepath.Ext(entry); !refused && (ext == ".ts" || ext == ".js") && fsys.has("package.json") {
-		pkg, err := typegen.ReadPackageJSON(root)
+	if ext := filepath.Ext(entry); !refused && (ext == ".ts" || ext == ".js") {
+		pkg, err := typegen.ReadPackageJSONFS(fsys)
 		if err != nil {
 			return err
 		}
