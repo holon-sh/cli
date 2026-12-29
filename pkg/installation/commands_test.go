@@ -247,6 +247,7 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 		{args: []string{"config", "set", "--session", "production", "chat", "API_URL", "value"}},
 		{args: []string{"config", "set", "chat", "not-valid", "value"}},
 		{args: []string{"config", "set", "Chat", "API_URL", "value"}},
+		{args: []string{"config", "list", "Invalid_App"}},
 		{args: []string{"session", "delete", "production"}},
 	} {
 		t.Run(fmt.Sprint(tc.args, tc.env, tc.saved), func(t *testing.T) {
@@ -405,6 +406,20 @@ func TestAppCommands(t *testing.T) {
 			_ = json.Unmarshal(body, &input)
 			writeJSON(w, protocol.EgressResponse{AppEgressPolicy: input.Policy, Revision: "1"})
 		}, protocol.ToolSetValue, protocol.ToolDeleteValue, protocol.ToolGetEgress, protocol.ToolSetEgress)
+		h.control.on(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.Host, "admin.") {
+				writeJSON(w, protocol.ConfigValues{Values: []protocol.ConfigValue{
+					{Apps: []string{"chat"}, Kind: "config", Variable: "REGION", Value: new("us-west2")},
+					{Apps: []string{"chat"}, Kind: "secret", Variable: "API_KEY", UpdatedBy: "admin@example.com"},
+				}})
+				return
+			}
+			writeJSON(w, protocol.ConfigValues{Values: []protocol.ConfigValue{
+				{Apps: []string{"chat", "orders"}, Kind: "config", Variable: "REGION", Value: new("us-east1"), UpdatedAt: "2026-12-01T10:00:00Z", UpdatedBy: "dev@example.com"},
+				{Session: "s-one", Apps: []string{"chat"}, Kind: "config", Variable: "REGION", Value: new("eu-west1")},
+				{Apps: []string{"chat"}, Kind: "secret", Variable: "API_KEY", Value: new("never-print-secret"), UpdatedBy: "ops@example.com"},
+			}})
+		}, protocol.ToolListValues)
 		h.control.onMatch(map[string]string{"session": "production"}, func(w http.ResponseWriter, _ *http.Request) {
 			writeJSON(w, map[string]any{"records": []map[string]string{{"time": "2026-11-09T10:00:00.2Z", "app": "alpha", "body": traceback, "traceId": "aaaa"}}})
 		}, protocol.ToolGetLogs)
@@ -506,6 +521,20 @@ func TestAppCommands(t *testing.T) {
 		}
 		if want := local + "  hf s-three\n"; followed.String() != want {
 			t.Fatalf("followed = %q, want %q", followed.String(), want)
+		}
+		for _, tc := range []struct{ args, want, exclude string }{
+			{"config list", "development chat,orders REGION us-east1 2026-12-01T10:00:00Z dev@example.com", "API_KEY"},
+			{"config list orders", "us-east1", "eu-west1"},
+			{"config list --session s-one", "s-one chat REGION eu-west1 - -", "us-east1"},
+			{"config list --env prod", "production chat REGION us-west2 - -", "us-east1"},
+			{"secret list", "development chat API_KEY - ops@example.com", "never-print-secret"},
+			{"secret list chat --env prod", "production chat API_KEY - admin@example.com", "VALUE"},
+		} {
+			var out bytes.Buffer
+			ok(t, executeCommand(t.Context(), strings.Fields(tc.args), &out, nil, h.run))
+			if got := columnGap.ReplaceAllString(out.String(), " "); !strings.Contains(got, tc.want) || strings.Contains(got, tc.exclude) {
+				t.Fatalf("holon %s: output=%q", tc.args, got)
+			}
 		}
 	})
 }
