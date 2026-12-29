@@ -510,12 +510,12 @@ func servesNothing(ctx context.Context, address string) bool {
 	if err != nil {
 		return false
 	}
-	response, err := http.DefaultTransport.RoundTrip(request) // a redirect may lead to an MCP server
+	response, err := http.DefaultClient.Do(request)
 	if err != nil {
 		return false
 	}
 	defer response.Body.Close()
-	return response.StatusCode < http.StatusMultipleChoices || response.StatusCode == http.StatusNotFound || response.StatusCode == http.StatusMethodNotAllowed
+	return response.StatusCode < http.StatusBadRequest || response.StatusCode == http.StatusNotFound || response.StatusCode == http.StatusMethodNotAllowed
 }
 
 func listServer(ctx context.Context, address string) (*Served, error) {
