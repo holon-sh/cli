@@ -593,21 +593,22 @@ func (d *devLoop) settle() {
 func (d *devLoop) start(ctx context.Context) error {
 	d.settle()
 	maps.DeleteFunc(d.contracts, func(name string, _ heldContract) bool { return d.local(name) == nil })
-	var outside []string
+	outside := map[string]struct{}{}
 	for _, app := range d.manifest.Apps {
 		for _, name := range app.requires() {
-			if d.local(name) == nil && !slices.Contains(outside, name) {
-				outside = append(outside, name)
+			if d.local(name) == nil {
+				outside[name] = struct{}{}
 			}
 		}
 	}
-	fetched := make([]heldContract, len(outside))
+	names := slices.Collect(maps.Keys(outside))
+	fetched := make([]heldContract, len(names))
 	var wg sync.WaitGroup
-	for i, name := range outside {
+	for i, name := range names {
 		wg.Go(func() { fetched[i] = d.read(ctx, name) })
 	}
 	wg.Wait()
-	for i, name := range outside {
+	for i, name := range names {
 		_ = d.recordContract(name, fetched[i])
 	}
 	for _, app := range d.manifest.Apps {
@@ -625,17 +626,6 @@ func (d *devLoop) sync(ctx context.Context) error {
 		running bool
 		err     error
 	}
-	type buildEvent struct {
-		s         *appState
-		worker    devLoop
-		restarted bool
-		contract  *heldContract
-		err       error
-	}
-	type readEvent struct {
-		name     string
-		contract heldContract
-	}
 	var local []*appState
 	states := map[string]*appState{}
 	for _, app := range d.manifest.Apps {
@@ -644,23 +634,25 @@ func (d *devLoop) sync(ctx context.Context) error {
 			local, states[app.Name] = append(local, s), s
 		}
 	}
-	extReads, inFlight := map[string]int{}, 0
-	builds, reads := make(chan buildEvent, len(local)), make(chan readEvent)
-	startRead := func(name string) {
+	extReads, inFlight, done := map[string]int{}, 0, make(chan func())
+	var startRead func(string)
+	startRead = func(name string) {
 		extReads[name] = 1
 		inFlight++
-		go func() { reads <- readEvent{name, d.read(ctx, name)} }()
-	}
-	active := func(name string) bool {
-		if s := states[name]; s != nil {
-			return s.running || (d.dirty[name] && s.turns < 3)
-		}
-		return extReads[name] > 0
-	}
-	overlaps := func(a string) bool {
-		return slices.ContainsFunc(local, func(s *appState) bool {
-			return s.running && (clientutil.PathInside(a, s.app.Path) || clientutil.PathInside(s.app.Path, a))
-		})
+		go func() {
+			contract := d.read(ctx, name)
+			done <- func() {
+				if ctx.Err() != nil {
+					return
+				}
+				_ = d.recordContract(name, contract)
+				if extReads[name] > 1 {
+					startRead(name)
+				} else {
+					delete(extReads, name)
+				}
+			}
+		}()
 	}
 	launch := func() {
 		if ctx.Err() != nil {
@@ -674,7 +666,8 @@ func (d *devLoop) sync(ctx context.Context) error {
 			}
 			i := slices.IndexFunc(d.manifest.Apps, func(a manifestApp) bool { return a.Name == name })
 			v := i >= 0 && slices.ContainsFunc(d.manifest.Apps[i].uses(), func(dep string) bool {
-				return active(dep) || blocked(dep)
+				s := states[dep]
+				return extReads[dep] > 0 || s != nil && (s.running || d.dirty[dep] && s.turns < 3) || blocked(dep)
 			})
 			memo[name] = v
 			return v
@@ -696,7 +689,9 @@ func (d *devLoop) sync(ctx context.Context) error {
 				continue
 			}
 			s.err = nil
-			if overlaps(app.Path) {
+			if slices.ContainsFunc(local, func(o *appState) bool {
+				return o.running && (clientutil.PathInside(app.Path, o.app.Path) || clientutil.PathInside(o.app.Path, app.Path))
+			}) {
 				continue
 			}
 			s.turns++
@@ -709,63 +704,42 @@ func (d *devLoop) sync(ctx context.Context) error {
 			worker.dirty, worker.failed = nil, nil
 			go func() {
 				restarted, contract, err := worker.build(ctx, app)
-				builds <- buildEvent{s, worker, restarted, contract, err}
+				done <- func() {
+					s.running = false
+					syncMapKey(d.bases, worker.bases, app.Name)
+					syncMapKey(d.sent, worker.sent, app.Name)
+					if contract != nil {
+						_ = d.recordContract(app.Name, *contract)
+					}
+					if ctx.Err() != nil {
+						return
+					}
+					if restarted {
+						for _, name := range app.requires() {
+							if states[name] == nil {
+								if extReads[name]++; extReads[name] == 1 {
+									startRead(name)
+								}
+							}
+						}
+					}
+					if err != nil {
+						d.failed[app.Name] = true
+						s.err = err
+					} else if restarted {
+						for _, user := range local {
+							if d.failed[user.app.Name] && slices.Contains(user.app.uses(), app.Name) {
+								d.dirty[user.app.Name] = true
+							}
+						}
+					}
+				}
 			}()
 		}
 	}
 	for launch(); inFlight > 0; launch() {
-		select {
-		case ev := <-reads:
-			inFlight--
-			if ctx.Err() != nil {
-				continue
-			}
-			_ = d.recordContract(ev.name, ev.contract)
-			if extReads[ev.name] > 1 {
-				startRead(ev.name)
-			} else {
-				delete(extReads, ev.name)
-			}
-		case result := <-builds:
-			s, app, worker := result.s, result.s.app, result.worker
-			inFlight--
-			s.running = false
-			if base, ok := worker.bases[app.Name]; ok {
-				d.bases[app.Name] = base
-			} else {
-				delete(d.bases, app.Name)
-			}
-			if sent, ok := worker.sent[app.Name]; ok {
-				d.sent[app.Name] = sent
-			} else {
-				delete(d.sent, app.Name)
-			}
-			if result.contract != nil {
-				_ = d.recordContract(app.Name, *result.contract)
-			}
-			if ctx.Err() != nil {
-				continue
-			}
-			if result.restarted {
-				for _, name := range app.requires() {
-					if states[name] == nil {
-						if extReads[name]++; extReads[name] == 1 {
-							startRead(name)
-						}
-					}
-				}
-			}
-			if result.err != nil {
-				d.failed[app.Name] = true
-				s.err = result.err
-			} else if result.restarted {
-				for _, user := range local {
-					if d.failed[user.app.Name] && slices.Contains(user.app.uses(), app.Name) {
-						d.dirty[user.app.Name] = true
-					}
-				}
-			}
-		}
+		inFlight--
+		(<-done)()
 	}
 	clear(d.dirty)
 	if ctx.Err() != nil {
@@ -787,6 +761,14 @@ func (d *devLoop) sync(ctx context.Context) error {
 		return errors.New("an app did not start from its source")
 	}
 	return err
+}
+
+func syncMapKey[K comparable, V any](dst, src map[K]V, key K) {
+	if value, ok := src[key]; ok {
+		dst[key] = value
+	} else {
+		delete(dst, key)
+	}
 }
 
 func (d *devLoop) local(name string) *manifestApp {
