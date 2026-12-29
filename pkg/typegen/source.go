@@ -828,7 +828,7 @@ func walkSource(name, dir string, visit func(p, rel string, item fs.DirEntry, li
 	}
 	f := filteredFS{os.DirFS(root).(fs.ReadLinkFS), kept}
 	for src, dst := range rawLinks {
-		rawLinks[src], _ = f.resolve(dst)
+		_, rawLinks[src] = f.resolve(dst)
 	}
 	maps.Copy(f.kept, rawLinks)
 	return f, nil
@@ -839,42 +839,46 @@ type filteredFS struct {
 	kept map[string]string
 }
 
-func (f filteredFS) resolve(name string) (target string, ok bool) {
-	if target, ok = f.kept[name]; ok {
-		return target, true
+func (f filteredFS) resolve(name string) (canon, target string) {
+	if target, ok := f.kept[name]; ok {
+		return name, target
 	}
-	info, err := f.fsys.Lstat(name)
-	if err != nil {
-		return "", false
+	if !fs.ValidPath(name) {
+		return "", ""
 	}
-	dir, _ := f.resolve(path.Dir(name))
+	_, dir := f.resolve(path.Dir(name))
 	if dir == "" {
-		return "", false
+		return "", ""
 	}
 	base := path.Base(name)
-	if target, ok = f.kept[path.Join(dir, base)]; ok {
-		return target, true
+	cand := path.Join(dir, base)
+	if target, ok := f.kept[cand]; ok {
+		return cand, target
+	}
+	info, err := f.fsys.Lstat(cand)
+	if err != nil {
+		return "", ""
 	}
 	entries, _ := fs.ReadDir(f.fsys, dir)
 	var match string
 	for _, e := range entries {
 		if e.Name() == base {
-			return "", false
+			return "", ""
 		}
 		if strings.EqualFold(e.Name(), base) {
 			match = path.Join(dir, e.Name())
 		}
 	}
-	if target, ok = f.kept[match]; ok {
+	if target, ok := f.kept[match]; ok {
 		if ei, err := f.fsys.Lstat(match); err == nil && os.SameFile(info, ei) {
-			return target, true
+			return match, target
 		}
 	}
-	return "", false
+	return "", ""
 }
 
 func (f filteredFS) Open(name string) (fs.File, error) {
-	target, _ := f.resolve(name)
+	_, target := f.resolve(name)
 	if target == "" {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
 	}
@@ -882,21 +886,23 @@ func (f filteredFS) Open(name string) (fs.File, error) {
 }
 
 func (f filteredFS) Lstat(name string) (fs.FileInfo, error) {
-	if _, ok := f.resolve(name); !ok {
+	canon, _ := f.resolve(name)
+	if canon == "" {
 		return nil, &fs.PathError{Op: "lstat", Path: name, Err: fs.ErrNotExist}
 	}
-	return f.fsys.Lstat(name)
+	return f.fsys.Lstat(canon)
 }
 
 func (f filteredFS) ReadLink(name string) (string, error) {
-	if _, ok := f.resolve(name); !ok {
+	canon, _ := f.resolve(name)
+	if canon == "" {
 		return "", &fs.PathError{Op: "readlink", Path: name, Err: fs.ErrNotExist}
 	}
-	return f.fsys.ReadLink(name)
+	return f.fsys.ReadLink(canon)
 }
 
 func (f filteredFS) ReadDir(name string) ([]fs.DirEntry, error) {
-	dir, _ := f.resolve(name)
+	_, dir := f.resolve(name)
 	if dir == "" {
 		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrNotExist}
 	}
