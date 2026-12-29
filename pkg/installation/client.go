@@ -1,7 +1,6 @@
 package installation
 
 import (
-	"bufio"
 	"bytes"
 	"cmp"
 	"context"
@@ -12,7 +11,6 @@ import (
 	"io"
 	"io/fs"
 	"maps"
-	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -125,6 +123,7 @@ type Client struct {
 	output      io.Writer
 	interactive bool
 	mu          sync.Mutex
+	sessions    sync.Map
 	state       authState
 	statePath   string
 	baseURL     string
@@ -840,6 +839,8 @@ func (m *Client) sendJSON(ctx context.Context, host protocol.Host, path, token s
 	return nil
 }
 
+type bearerKey struct{}
+
 func (m *Client) Call(ctx context.Context, host protocol.Host, tool string, input, output any) error {
 	token, err := m.bearerToken(ctx, "")
 	if err != nil {
@@ -849,11 +850,11 @@ func (m *Client) Call(ctx context.Context, host protocol.Host, tool string, inpu
 }
 
 func (m *Client) callTool(ctx context.Context, token string, host protocol.Host, tool string, input, output any) error {
-	args, err := json.Marshal(input)
+	data, err := json.Marshal(input)
 	if err != nil {
 		return err
 	}
-	if len(args) > maxRequestBody {
+	if len(data) > maxRequestBody {
 		return clientutil.ErrContentTooLarge
 	}
 	timeout := defaultHTTPTimeout
@@ -863,134 +864,107 @@ func (m *Client) callTool(ctx context.Context, token string, host protocol.Host,
 	if request, ok := input.(protocol.GetSessionRequest); ok && request.Revision != "" {
 		timeout = max(timeout, sessionWait+15*time.Second)
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := context.WithTimeout(context.WithValue(ctx, bearerKey{}, token), timeout)
 	defer cancel()
-	params, _ := json.Marshal(mcp.CallToolParamsRaw{
-		Meta: mcp.Meta{
-			mcp.MetaKeyProtocolVersion:    bridgeproxy.CurrentVersion,
-			mcp.MetaKeyClientInfo:         mcp.Implementation{Name: "holon", Version: "cli"},
-			mcp.MetaKeyClientCapabilities: map[string]any{},
-		},
-		Name:      tool,
-		Arguments: args,
-	})
-	id, _ := jsonrpc.MakeID(json.Number("1"))
-	body, _ := jsonrpc.EncodeMessage(&jsonrpc.Request{ID: id, Method: bridgeproxy.MethodCallTool, Params: params})
-	origin, _ := protocol.HostOrigin(m.baseURL, host, "")
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, origin+protocol.MCPPath, bytes.NewReader(body))
+	session, err := m.control(ctx, host)
 	if err != nil {
 		return err
 	}
-	request.Header.Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
-	request.Header.Set("Accept", "application/json, text/event-stream")
-	request.Header.Set(bridgeproxy.HeaderProtocolVersion, bridgeproxy.CurrentVersion)
-	request.Header.Set(bridgeproxy.HeaderMethod, bridgeproxy.MethodCallTool)
-	request.Header.Set(bridgeproxy.HeaderName, bridgeproxy.EncodeHeader(tool))
-	request.Header.Set(protocol.HeaderInstallationUID, m.info.Installation.UID)
-	client := *m.httpClient
-	client.Timeout = 0
-	response, err := client.Do(clientutil.Bearer(request, origin, token))
+	result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: json.RawMessage(data)})
 	if err != nil {
-		return cmp.Or(ctx.Err(), err)
-	}
-	defer response.Body.Close()
-	const maxControlResponse = 2*typegen.MaxContractBytes + maxHTTPBody
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		data, err := clientutil.ReadLimited(response.Body, maxControlResponse)
-		if err != nil {
-			return cmp.Or(ctx.Err(), err)
-		}
-		return httpFailure(request, response, data, token)
-	}
-	var rpcResp *jsonrpc.Response
-	switch media, _, _ := mime.ParseMediaType(response.Header.Get(protocol.HeaderContentType)); media {
-	case protocol.MIMEApplicationJSON:
-		data, err := clientutil.ReadLimited(response.Body, maxControlResponse)
-		if err != nil {
-			return cmp.Or(ctx.Err(), err)
-		}
-		msg, err := jsonrpc.DecodeMessage(data)
-		var ok bool
-		if rpcResp, ok = msg.(*jsonrpc.Response); err != nil || !ok || rpcResp.ID != id {
+		if wire, ok := errors.AsType[*jsonrpc.Error](err); ok && token != "" &&
+			(strings.Contains(wire.Error(), token) || strings.Contains(string(wire.Data), token)) {
 			return errMalformedResponse
 		}
-	case "text/event-stream":
-		if rpcResp, err = readSSEResponse(response.Body, maxControlResponse, id); err != nil {
-			return cmp.Or(ctx.Err(), err)
-		}
-	default:
-		return errMalformedResponse
+		return err
 	}
-	if rpcResp.Error != nil {
-		if wire, ok := errors.AsType[*jsonrpc.Error](rpcResp.Error); token != "" && (strings.Contains(rpcResp.Error.Error(), token) || ok && strings.Contains(string(wire.Data), token)) {
-			return errMalformedResponse
-		}
-		return rpcResp.Error
-	}
-	var result struct {
-		IsError           bool            `json:"isError"`
-		StructuredContent json.RawMessage `json:"structuredContent"`
-	}
-	if json.Unmarshal(rpcResp.Result, &result) != nil {
-		return errMalformedResponse
-	}
-	raw := bytes.TrimSpace(result.StructuredContent)
-	if len(raw) == 0 || string(raw) == "null" {
+	encoded, err := json.Marshal(result.StructuredContent)
+	if err != nil || string(encoded) == "null" {
 		return errMalformedResponse
 	}
 	if result.IsError {
-		code, message := responseError(raw, token, http.StatusBadRequest)
+		code, message := responseError(encoded, token, http.StatusBadRequest)
 		if code == "" {
 			return errors.New("control tool rejected the request")
 		}
 		return &protocol.Error{Code: code, Message: message}
 	}
 	if output != nil {
-		if err := json.Unmarshal(raw, output); err != nil {
+		if err := json.Unmarshal(encoded, output); err != nil {
 			return fmt.Errorf("%w: %w", errMalformedResponse, err)
 		}
 	}
 	return nil
 }
 
-// Close releases any resources held by the client.
-func (m *Client) Close() {}
-
-func readSSEResponse(r io.Reader, limit int64, id jsonrpc.ID) (*jsonrpc.Response, error) {
-	limited := &io.LimitedReader{R: r, N: limit + 1}
-	lines := bufio.NewScanner(limited)
-	lines.Buffer(nil, int(limit)+1)
-	var data []byte
-	event := ""
-	for {
-		more := lines.Scan()
-		if limited.N == 0 {
-			return nil, clientutil.ErrContentTooLarge
-		}
-		line := lines.Bytes()
-		if !more || len(line) == 0 {
-			if data = bytes.TrimSuffix(data, []byte("\n")); len(data) > 0 && (event == "" || event == "message") {
-				if msg, err := jsonrpc.DecodeMessage(data); err == nil {
-					if resp, ok := msg.(*jsonrpc.Response); ok && resp.ID == id {
-						return resp, nil
-					}
-				}
-			}
-			if !more {
-				return nil, cmp.Or(lines.Err(), errMalformedResponse)
-			}
-			data, event = nil, ""
-			continue
-		}
-		field, value, _ := bytes.Cut(line, []byte(":"))
-		value = bytes.TrimPrefix(value, []byte(" "))
-		switch string(field) {
-		case "event":
-			event = string(value)
-		case "data":
-			data = append(append(data, value...), '\n')
-		}
+func (m *Client) control(ctx context.Context, host protocol.Host) (*mcp.ClientSession, error) {
+	if session, ok := m.sessions.Load(host); ok {
+		return session.(*mcp.ClientSession), nil
 	}
+	origin, _ := protocol.HostOrigin(m.baseURL, host, "")
+	client := *m.httpClient
+	client.Timeout = 0
+	base := cmp.Or(client.Transport, http.DefaultTransport)
+	client.Transport = clientutil.RoundTripFunc(func(request *http.Request) (*http.Response, error) {
+		if request.Header.Get(bridgeproxy.HeaderMethod) == "notifications/cancelled" {
+			if request.Body != nil {
+				_ = request.Body.Close()
+			}
+			return &http.Response{StatusCode: http.StatusAccepted, Body: http.NoBody}, nil
+		}
+		token, _ := request.Context().Value(bearerKey{}).(string)
+		request = clientutil.Bearer(request, origin, token)
+		request.Header.Set(protocol.HeaderInstallationUID, m.info.Installation.UID)
+		response, err := base.RoundTrip(request)
+		if err != nil {
+			return nil, err
+		}
+		defer response.Body.Close()
+		data, err := clientutil.ReadLimited(response.Body, 2*typegen.MaxContractBytes+maxHTTPBody)
+		if err != nil {
+			return nil, err
+		}
+		if response.StatusCode < 200 || response.StatusCode >= 300 {
+			return nil, httpFailure(request, response, data, token)
+		}
+		response.Body = io.NopCloser(bytes.NewReader(data))
+		return response, nil
+	})
+	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "holon", Version: "cli"}, &mcp.ClientOptions{
+		Capabilities:   &mcp.ClientCapabilities{},
+		MultiRoundTrip: &mcp.MultiRoundTripOptions{Disabled: true},
+	})
+	mcpClient.AddSendingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
+			if method == bridgeproxy.MethodDiscover {
+				return &mcp.DiscoverResult{SupportedVersions: []string{bridgeproxy.CurrentVersion}}, nil
+			}
+			return next(ctx, method, request)
+		}
+	})
+	session, err := mcpClient.Connect(ctx,
+		&mcp.StreamableClientTransport{
+			Endpoint: origin + protocol.MCPPath, HTTPClient: &client,
+			DisableStandaloneSSE: true, MaxRetries: -1, MaxEventSize: 2*typegen.MaxContractBytes + maxHTTPBody,
+		},
+		&mcp.ClientSessionOptions{ProtocolVersion: bridgeproxy.CurrentVersion})
+	if err != nil {
+		return nil, err
+	}
+	shared, raced := m.sessions.LoadOrStore(host, session)
+	if raced {
+		_ = session.Close()
+	}
+	return shared.(*mcp.ClientSession), nil
+}
+
+// Close ends the client's MCP sessions; a later call opens a new one.
+func (m *Client) Close() {
+	m.sessions.Range(func(host, session any) bool {
+		m.sessions.Delete(host)
+		_ = session.(*mcp.ClientSession).Close()
+		return true
+	})
 }
 
 func responseError(data []byte, token string, status int) (string, string) {
