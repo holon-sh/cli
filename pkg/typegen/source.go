@@ -821,6 +821,7 @@ func walkSource(name, dir string, visit func(p, rel string, item fs.DirEntry, li
 }
 
 type filteredFS struct {
+	root string
 	fsys fs.ReadLinkFS
 	kept map[string]bool
 }
@@ -846,8 +847,24 @@ func (f filteredFS) has(name string) bool {
 	return false
 }
 
-func (f filteredFS) Open(name string) (fs.File, error) {
+func (f filteredFS) resolved(name string) bool {
 	if !f.has(name) {
+		return false
+	}
+	info, err := f.fsys.Lstat(name)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		return true
+	}
+	target, err := filepath.EvalSymlinks(filepath.Join(f.root, filepath.FromSlash(name)))
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(f.root, target)
+	return err == nil && filepath.IsLocal(rel) && f.has(filepath.ToSlash(rel))
+}
+
+func (f filteredFS) Open(name string) (fs.File, error) {
+	if !f.resolved(name) {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
 	}
 	return f.fsys.Open(name)
@@ -868,7 +885,7 @@ func (f filteredFS) ReadLink(name string) (string, error) {
 }
 
 func (f filteredFS) ReadDir(name string) ([]fs.DirEntry, error) {
-	if !f.has(name) {
+	if !f.resolved(name) {
 		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrNotExist}
 	}
 	entries, err := fs.ReadDir(f.fsys, name)
@@ -896,7 +913,7 @@ func ValidateSource(name, dir string) (fs.FS, error) {
 	if err != nil {
 		return nil, err
 	}
-	return filteredFS{os.DirFS(root).(fs.ReadLinkFS), kept}, nil
+	return filteredFS{root, os.DirFS(root).(fs.ReadLinkFS), kept}, nil
 }
 
 func SnapshotSource(name, dir, destination string) (string, error) {

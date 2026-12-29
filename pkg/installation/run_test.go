@@ -886,18 +886,35 @@ var app = holon.NewApp(holon.AppConfig{PageDir: "dist"})
 	})
 }
 
-func TestDevPreflightTempDir(t *testing.T) {
+func TestDevPreflight(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		root := t.TempDir()
 		testfiles.Write(t, root, map[string]string{"package.json": sourcePackage, "server.js": "export const mcp = 1"})
 		h := newRunHarness(t)
-		builds := serveBuilds(t, h)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var created atomic.Int32
+		h.control.on(func(w http.ResponseWriter, _ *http.Request) {
+			created.Add(1)
+			cancel()
+			writeJSON(w, protocol.SessionResponse{Name: "s-1", UID: "uid-1", Revision: "1"})
+		}, protocol.ToolCreateSession)
 		h.start(t)
 		notADir := filepath.Join(t.TempDir(), "not-a-dir")
 		ok(t, os.WriteFile(notADir, nil, 0o600))
 		t.Setenv("TMPDIR", notADir)
-		if err := executeCommand(t.Context(), []string{"dev", "alpha=" + root}, nil, nil, h.run); err == nil || builds.sessions != 0 {
-			t.Fatalf("err=%v sessions=%d", err, builds.sessions)
+		if err := executeCommand(ctx, []string{"dev", "alpha=" + root}, nil, nil, h.run); err == nil || created.Load() != 0 {
+			t.Fatalf("unusable TMPDIR: err=%v created=%d", err, created.Load())
+		}
+		t.Setenv("TMPDIR", t.TempDir())
+		ok(t, os.Remove(filepath.Join(root, "package.json")))
+		testfiles.Write(t, root, map[string]string{
+			"frontend/.git/HEAD":    "ref: refs/heads/main\n",
+			"frontend/package.json": `{"private":true,"scripts":{"start":"node index.js"}}`,
+		})
+		ok(t, os.Symlink("frontend/package.json", filepath.Join(root, "package.json")))
+		if err := executeCommand(ctx, []string{"dev", "alpha=" + root}, nil, nil, h.run); created.Load() != 1 {
+			t.Fatalf("symlink into skipped checkout: err=%v created=%d", err, created.Load())
 		}
 	})
 }
