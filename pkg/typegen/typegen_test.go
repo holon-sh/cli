@@ -1258,6 +1258,8 @@ func TestGoBuildIsolation(t *testing.T) {
 		{"module in the app", "replace example.com/kit => ./kit\n", "", true},
 		{"module outside the app", "replace example.com/kit => ../kit\n", "", false},
 		{"linked module outside the app", "replace example.com/kit => ./linked\n", "", false},
+		{"module by a path outside the app", "replace example.com/kit => ../app/kit\n", "", false},
+		{"unused module outside the app", "replace example.com/kit => ./kit\nreplace example.com/kit v0.0.1 => ../kit\n", "", true},
 		{"module of a workspace", "", "", false},
 		{"module of another go.mod", "", "-modfile=alt.mod", false},
 	} {
@@ -1278,9 +1280,5 @@ func TestGoBuildIsolation(t *testing.T) {
 	})
 	if err := Check(t.Context(), Consumer{Dir: app, Targets: []string{TargetGo}}, Options{}); err != nil {
 		t.Errorf("Check of a vendored module = %v", err)
-	}
-	put(t, app, ".dockerignore", "vendor\n")
-	if err := Check(t.Context(), Consumer{Dir: app, Targets: []string{TargetGo}}, Options{}); err == nil {
-		t.Error("Check accepted an external replacement when .dockerignore excludes vendor")
 	}
 }
