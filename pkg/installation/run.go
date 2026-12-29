@@ -171,10 +171,10 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	var verifyWG sync.WaitGroup
 	defer func() { cancelVerify(); verifyWG.Wait() }()
 	dev.cancelVerify = cancelVerify
-	var verified map[string]*sourceCheck
+	var verified map[string]heldSource
 	if dev.session.Name != "" {
 		current := slices.DeleteFunc(slices.Clone(stored.Apps), func(a protocol.App) bool { return a.Inherited })
-		if dev.session.UID != "" && len(protocol.ChangedApps(current, request.Apps)) == 0 {
+		if len(protocol.ChangedApps(current, request.Apps)) == 0 {
 			verified = dev.startSourceVerify(verifyCtx, &verifyWG)
 		}
 		err = dev.update(ctx, request)
@@ -192,11 +192,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 		return err
 	}
 	if ready, _ := SessionReady(dev.session); ready && dev.session.UID == stored.UID && dev.session.Generation == stored.Generation {
-		for name, check := range verified {
-			sent := *dev.bases[name].Sent
-			sent.verify = check
-			dev.sent[name] = sent
-		}
+		maps.Copy(dev.sent, verified)
 	} else {
 		cancelVerify()
 	}

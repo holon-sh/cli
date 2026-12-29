@@ -237,7 +237,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 			return
 		}
 		w.Header().Set("ETag", `"`+running.Source+`"`)
-		w.Header().Set("Holon-Source-Base", running.Base)
+		w.Header().Set(headerSourceBase, running.Base)
 		if r.Header.Get("If-None-Match") == `"`+running.Source+`"` {
 			w.WriteHeader(http.StatusNotModified)
 			return
@@ -854,9 +854,8 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 			withReload(t, true, []map[string]string{tc.files}, func(t *testing.T, f *reloadFixture) {
 				ok(t, f.stop())
 				tc.between(f)
-				f.update(func() {})
-				var contractsBefore, createsBefore int
-				f.lock(func() { contractsBefore, createsBefore = f.contracts, f.creates })
+				var contractsBefore int
+				f.lock(func() { contractsBefore = f.contracts })
 				sent := len(f.reloadRequests())
 				f.start()
 				f.watching()
@@ -865,8 +864,8 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 					t.Fatalf("sources sent = %d, want %d", sources, tc.reloads)
 				}
 				f.lock(func() {
-					if f.creates != createsBefore {
-						t.Fatalf("creates = %d, want %d; stderr=%q", f.creates, createsBefore, f.stderr.String())
+					if f.creates != 1 {
+						t.Fatalf("creates = %d, want 1; stderr=%q", f.creates, f.stderr.String())
 					}
 					if tc.reloads == 0 && f.contracts-contractsBefore != 1 {
 						t.Fatalf("contract reads = %d, want 1", f.contracts-contractsBefore)
@@ -948,17 +947,17 @@ func TestDevSessionBelongsToItsFolder(t *testing.T) {
 
 func TestDevResumesTheAppsAnEarlierRunStarted(t *testing.T) {
 	withReload(t, true, []map[string]string{{"alpha/server.py": "import mcp\n", "alpha/package.json": `{"private":true,"dependencies":{"holon-ui":"0.0.1"}}`}}, func(t *testing.T, f *reloadFixture) {
-		resume := func(tools string) (before, after []sentSource) {
+		resume := func(tools string) []sentSource {
 			t.Helper()
 			ok(t, f.stop())
-			before = f.reloadRequests()
+			before := f.reloadRequests()
 			testfiles.Write(t, f.root, map[string]string{"alpha/tools.py": tools})
 			f.start()
 			f.watching()
-			return before, f.reloadRequests()[len(before):]
+			return f.reloadRequests()[len(before):]
 		}
 		ok(t, os.Chmod(filepath.Join(f.root, "alpha", "tools.py"), 0o600))
-		if _, after := resume("first"); len(after) != 0 {
+		if after := resume("first"); len(after) != 0 {
 			t.Fatalf("a source changed only in its group's and others' permissions was sent %d times, want 0", len(after))
 		}
 		runs := func(tools string) {

@@ -277,11 +277,6 @@ type devLoop struct {
 	unlock             func()
 }
 
-type sourceCheck struct {
-	done    chan struct{}
-	matched bool
-}
-
 type heldContract struct {
 	served   *typegen.Served
 	document *typegen.Document
@@ -295,17 +290,15 @@ type heldSource struct {
 	PageFiles string `json:"pageFiles,omitempty"`
 	Started   string `json:"started,omitempty"`
 	Source    string `json:"source,omitempty"`
-	Base      string `json:"base,omitempty"`
-	verify    *sourceCheck
+	verify    <-chan bool
 }
 
 // baseOverlay is the last whole overlay that was sent for an app, which later saves can lie over, also those of later runs.
 type baseOverlay struct {
 	ocispec.Descriptor
-	Files   map[string]string // the sourceEntry at each path
-	Served  *typegen.Served   `json:",omitempty"` // what the app last answered
-	Session string            `json:"session,omitempty"`
-	Sent    *heldSource       `json:"sent,omitempty"`
+	Files  map[string]string // the sourceEntry at each path
+	Served *typegen.Served   `json:",omitempty"` // what the app last answered
+	Sent   *heldSource       `json:"sent,omitempty"`
 }
 
 type sessionRead struct {
@@ -483,18 +476,17 @@ func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 
 func (d *devLoop) recordSession() {
 	record := d.manager.sessionRecordPath(d.manifest, d.apps)
-	_ = writePrivateFile(record, true, []byte(d.session.Name))
 	for name, base := range d.bases {
 		base.Served = cmp.Or(d.contracts[name].served, base.Served)
+		base.Sent = nil
 		if sent := d.sent[name]; sent.Source != "" {
-			base.Session, base.Sent = d.session.UID, &sent
-		} else if base.Session == d.session.UID {
-			base.Session, base.Sent = "", nil
+			base.Sent = &sent
 		}
 		d.bases[name] = base
 	}
 	bases, _ := json.Marshal(d.bases)
 	_ = writePrivateFile(record+basesSuffix, true, bases)
+	_ = writePrivateFile(record, true, []byte(d.session.Name))
 }
 
 func (d *devLoop) checkOrigin(manifest manifestSpec) error {
@@ -819,15 +811,12 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 		return false, err
 	}
 	last := d.sent[app.Name]
-	next := heldSource{Page: reload.Page, Mount: reload.Mount, Started: last.Started, Source: last.Source, Base: last.Base}
+	next := heldSource{Page: reload.Page, Mount: reload.Mount, Started: last.Started, Source: last.Source}
 	if next.Files, next.PageFiles, err = digestSource(files, steps.Page); err != nil {
 		return false, err
 	}
-	if last.verify != nil && (last.Files == next.Files || last.Started == fp) {
-		<-last.verify.done
-		if !last.verify.matched {
-			last, next.Started = heldSource{}, ""
-		}
+	if last.verify != nil && (last.Files == next.Files || last.Started == fp) && !<-last.verify {
+		last, next.Started = heldSource{}, ""
 	}
 	last.verify = nil
 	if next == last {
@@ -852,7 +841,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 		}
 		return !page, err
 	}
-	next.Source, next.Base = reload.Source, reload.Base
+	next.Source = reload.Source
 	d.sent[app.Name] = next
 	_, _ = io.WriteString(d.output.logs(), result.Output)
 	return !page, nil
@@ -1121,24 +1110,32 @@ func (m *Client) postSource(ctx context.Context, session, app, route string, bod
 	return m.sendJSON(ctx, protocol.DevHost, path.Join(protocol.APIPathSessions, session, "apps", app, route), token, body, result)
 }
 
-func (d *devLoop) startSourceVerify(ctx context.Context, wg *sync.WaitGroup) map[string]*sourceCheck {
+func (d *devLoop) startSourceVerify(ctx context.Context, wg *sync.WaitGroup) map[string]heldSource {
 	token, err := d.manager.bearerToken(ctx, "")
 	if err != nil {
 		return nil
 	}
-	verified := map[string]*sourceCheck{}
+	verified := map[string]heldSource{}
 	sessionName := d.session.Name
 	for _, app := range d.manifest.Apps {
 		base := d.bases[app.Name]
-		if app.resolved.Binding || base.Session != d.session.UID || base.Sent == nil || base.Sent.Source == "" || base.Sent.Mount != "" && base.Sent.Base == "" {
+		if app.resolved.Binding || base.Sent == nil || base.Sent.Source == "" {
 			continue
 		}
-		check := &sourceCheck{done: make(chan struct{})}
-		verified[app.Name] = check
-		name, source, baseDigest := app.Name, base.Sent.Source, base.Sent.Base
+		baseDigest := base.Digest.String()
+		if base.Sent.Source == baseDigest {
+			baseDigest = ""
+		}
+		if base.Sent.Mount != "" && baseDigest == "" {
+			continue
+		}
+		check := make(chan bool, 1)
+		sent := *base.Sent
+		sent.verify = check
+		verified[app.Name] = sent
+		name, source := app.Name, sent.Source
 		wg.Go(func() {
-			defer close(check.done)
-			check.matched = d.manager.sourceMatches(ctx, sessionName, name, token, source, baseDigest)
+			check <- d.manager.sourceMatches(ctx, sessionName, name, token, source, baseDigest)
 		})
 	}
 	return verified
@@ -1156,9 +1153,7 @@ func (m *Client) sourceMatches(ctx context.Context, session, app, token, source,
 		return false
 	}
 	request.Header.Set("If-None-Match", `"`+source+`"`)
-	if uid := m.info.Installation.UID; uid != "" {
-		request.Header.Set(protocol.HeaderInstallationUID, uid)
-	}
+	request.Header.Set(protocol.HeaderInstallationUID, m.info.Installation.UID)
 	response, err := m.httpClient.Do(clientutil.Bearer(request, origin, token))
 	if err != nil {
 		return false
