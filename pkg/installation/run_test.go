@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"os"
@@ -292,49 +293,35 @@ func TestRunDeployLifecycle(t *testing.T) {
 }
 
 func TestConcurrentProductionChanges(t *testing.T) {
-	t.Parallel()
-	app := func(name, version string) protocol.App {
-		return protocol.App{Name: name, Remote: &protocol.Remote{URL: "https://" + name + ".example/" + version}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}
-	}
-	hosted, other := app("hosted", "v1"), app("other", "v1")
-	without, with := []protocol.App{other}, []protocol.App{hosted, other}
-	deploy, remove := []string{"deploy", "hosted=" + hosted.Remote.URL}, []string{"app", "remove", "hosted", "--env", "prod"}
-	for _, tc := range []struct {
-		name                     string
-		args                     []string
-		before, accepted, latest []protocol.App
-		superseded               bool
-	}{
-		{"deploy ignores another app", deploy, without, with, []protocol.App{hosted, app("other", "v2")}, false},
-		{"deploy is superseded by its own app", deploy, without, with, []protocol.App{app("hosted", "v2"), other}, true},
-		{"removal ignores another app", remove, with, without, []protocol.App{app("other", "v2")}, false},
-		{"removal is superseded by a deploy of the app", remove, with, without, with, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			synctest.Test(t, func(t *testing.T) {
-				h := newRunHarness(t)
-				h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
-					session := protocol.SessionResponse{Name: protocol.ProductionName, UID: "production-uid", Generation: 1, Revision: "1", Apps: tc.before}
-					switch {
-					case toolName(r) == protocol.ToolUpdateSession:
-						session.Generation, session.Revision, session.Apps = 2, "2", tc.accepted
-						session.Operation = &protocol.LifecycleOperation{ID: "finished before the next read"}
-					case toolArgs(r)["revision"] != nil:
-						session.Generation, session.Revision, session.Apps = 3, "3", tc.latest
-						session.Conditions = []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}}
+	for _, command := range []string{"deploy hosted=https://example.com/deployed", "app remove hosted --env prod"} {
+		for changed, want := range map[string]string{"hosted": "deployment was superseded", "other": "<nil>"} {
+			t.Run(command+" while "+changed+" changes", func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					app := func(name, path string) protocol.App {
+						return protocol.App{Name: name, Remote: &protocol.Remote{URL: "https://example.com/" + path}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}
 					}
-					writeJSON(w, session)
-				}, protocol.ToolGetSession, protocol.ToolUpdateSession)
-				h.start(t)
-				err := executeCommand(t.Context(), tc.args, nil, nil, h.run)
-				if !tc.superseded {
-					ok(t, err)
-				} else if err == nil || !strings.Contains(err.Error(), "superseded") {
-					t.Fatalf("error = %v, want superseded", err)
-				}
+					session := protocol.SessionResponse{Name: protocol.ProductionName, Revision: "1", Apps: []protocol.App{app("hosted", "original"), app("other", "original")}}
+					replace := func(name string, apps ...protocol.App) {
+						session.Apps = append(slices.DeleteFunc(session.Apps, func(a protocol.App) bool { return a.Name == name }), apps...)
+					}
+					h := newRunHarness(t)
+					h.control.on(func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, session) }, protocol.ToolGetSession)
+					h.control.on(func(w http.ResponseWriter, r *http.Request) {
+						var input protocol.UpdateSessionRequest
+						ok(t, json.NewDecoder(r.Body).Decode(&input))
+						replace("hosted", input.Desired.Apps...)
+						session.Operation = &protocol.LifecycleOperation{ID: "finished before the next read"}
+						writeJSON(w, session)
+						replace(changed, app(changed, "concurrent"))
+						session.Operation, session.Conditions = nil, []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}}
+					}, protocol.ToolUpdateSession)
+					h.start(t)
+					if err := executeCommand(t.Context(), strings.Fields(command), nil, nil, h.run); fmt.Sprint(err) != want {
+						t.Fatalf("error = %v, want %s", err, want)
+					}
+				})
 			})
-		})
+		}
 	}
 }
 
@@ -528,7 +515,6 @@ func TestDetachedDevLifecycle(t *testing.T) {
 		stored          *protocol.AppAccess
 	}{
 		{name: "ready", flags: []string{"--ttl", "168h"}, seconds: 604800},
-		{name: "production changes", seconds: 86400},
 		{name: "JSON", flags: []string{"--json", "--ttl", "1s"}, seconds: 1},
 		{name: "failed named session", flags: []string{"--session", "gentle-otter-482"}, seconds: 86400, wantError: "pre-deploy hook failed", stored: &protocol.AppAccess{Server: &protocol.AccessRule{}}},
 		{name: "cancelled startup", seconds: 86400},
@@ -553,18 +539,25 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					switch tc.name {
 					case "JSON":
 						created.Apps = append(created.Apps, protocol.App{Name: "agent"})
-					case "production changes":
+					case "ready":
 						created.Apps = append(created.Apps, protocol.App{Name: "inherited", Inherited: true, Image: "registry.example/inherited:v1"})
 					}
 					writeJSON(w, created)
 				}, protocol.ToolCreateSession)
-				h.control.onMatch(map[string]string{"session": "gentle-otter-482"}, func(w http.ResponseWriter, _ *http.Request) {
+				h.control.onMatch(map[string]string{"session": "gentle-otter-482"}, func(w http.ResponseWriter, r *http.Request) {
+					if toolArgs(r)["revision"] != nil {
+						time.Sleep(20 * time.Second)
+					}
 					ready := created
 					ready.Endpoints = []protocol.SessionEndpoint{{Name: "echo", URL: "https://preview.example/mcp/echo"}}
 					ready.Conditions = []protocol.Condition{{Type: protocol.ConditionReady, Status: "True"}}
 					switch tc.name {
-					case "production changes":
+					case "ready":
 						ready.Apps = append(slices.Clone(created.Apps[:1]), protocol.App{Name: "inherited", Inherited: true, Image: "registry.example/inherited:v2"})
+						if toolArgs(r)["revision"] == "1" {
+							ready.Revision, ready.Operation = "2", &protocol.LifecycleOperation{ID: "pre-deploy"}
+							ready.Lifecycle = &protocol.LifecycleStatus{ID: "pre-deploy", Hook: "pre-deploy", App: "echo"}
+						}
 					case "cancelled startup":
 						cancel()
 						ready.Conditions = nil
@@ -581,6 +574,7 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					deleted.Store(true)
 					writeJSON(w, protocol.DeleteSessionResult{Deleted: true})
 				}, protocol.ToolDeleteSession)
+				h.control.on(func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, struct{}{}) }, protocol.ToolAuthorizeLifecycle)
 				h.mux.HandleFunc("HEAD /echo/", func(w http.ResponseWriter, r *http.Request) {
 					if r.Header.Get("Authorization") != "Bearer access-token" {
 						w.WriteHeader(http.StatusUnauthorized)
@@ -612,12 +606,12 @@ func TestDetachedDevLifecycle(t *testing.T) {
 						!reflect.DeepEqual(result.Pages, []protocol.SessionEndpoint{{Name: "echo", URL: audience + "/echo/"}}) {
 						t.Fatalf("detached JSON = %+v", result)
 					}
-					if building, ready := `{"app":"echo","state":"building"}`+"\n", `{"app":"echo","state":"ready","seconds":`; !strings.Contains(progress.String(), building) || !strings.Contains(progress.String(), ready) {
+					if building, ready := `{"app":"echo","state":"building"}`+"\n", `{"app":"echo","state":"ready","seconds":`; !strings.Contains(progress.String(), building) || !strings.Contains(progress.String(), ready) || strings.Contains(progress.String(), "(15s)") {
 						t.Fatalf("progress = %s", progress.String())
 					}
 				default:
-					if err != nil || !strings.Contains(output.String(), "Expires  2030-01-02T00:00:00Z") {
-						t.Fatalf("detached session = %v, output=%s", err, output.String())
+					if err != nil || !strings.Contains(output.String(), "Expires  2030-01-02T00:00:00Z") || !strings.Contains(progress.String(), "Running pre-deploy for echo (15s)\n") {
+						t.Fatalf("detached session = %v, output=%s, progress=%s", err, output.String(), progress.String())
 					}
 				}
 				if deleted.Load() != (tc.name == "cancelled startup") {
