@@ -208,6 +208,21 @@ func relaxSchema(raw json.RawMessage) json.RawMessage {
 		return raw
 	}
 	value, _ := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
+	if !relaxSchemaTree(value) {
+		return raw
+	}
+	return json.RawMessage(encoded(value))
+}
+
+func canRelaxOutput(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	value, _ := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
+	return relaxSchemaTree(value)
+}
+
+func relaxSchemaTree(value any) bool {
 	keep := false
 	eachSchema(value, func(v map[string]any) {
 		delete(v, "id")
@@ -230,10 +245,7 @@ func relaxSchema(raw json.RawMessage) json.RawMessage {
 			}
 		}
 	})
-	if keep {
-		return raw
-	}
-	return json.RawMessage(encoded(value))
+	return !keep
 }
 
 func (s slotFiles) write(name string, text *template.Template, data any) {

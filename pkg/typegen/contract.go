@@ -395,7 +395,7 @@ func schemaChanged(before, after json.RawMessage, breakingOnly, output bool) boo
 	if oldRoot == false || newRoot == true || reflect.DeepEqual(oldRoot, newRoot) {
 		return false
 	}
-	return hasUnsafeRef(oldRoot) || hasUnsafeRef(newRoot) || !subsumes(oldRoot, newRoot, output)
+	return hasUnsafeRef(oldRoot) || hasUnsafeRef(newRoot) || !subsumes(oldRoot, newRoot, output, output && canRelaxOutput(before))
 }
 
 func hasUnsafeRef(root any) bool {
@@ -424,7 +424,7 @@ func hasUnsafeRef(root any) bool {
 	return badRef || hasRef && nestedID
 }
 
-func subsumes(sub, sup any, output bool) bool {
+func subsumes(sub, sup any, output, relaxClosed bool) bool {
 	if sub == false || sup == true {
 		return true
 	}
@@ -442,14 +442,14 @@ func subsumes(sub, sup any, output bool) bool {
 	}
 	subAddRaw, supAddRaw := subMap["additionalProperties"], supMap["additionalProperties"]
 	unevalProp := subMap["unevaluatedProperties"] != nil &&
-		(subAddRaw == nil || supAddRaw == nil || output && supAddRaw == false && subMap["unevaluatedProperties"] != false)
+		(subAddRaw == nil || supAddRaw == nil || relaxClosed && supAddRaw == false && subMap["unevaluatedProperties"] != false)
 	if subMap["patternProperties"] != nil || unevalProp {
 		if !reflect.DeepEqual(subMap["properties"], supMap["properties"]) || !reflect.DeepEqual(subAddRaw, supAddRaw) {
 			return false
 		}
 	} else {
-		subAdd, supAdd := fallbackSchema(subMap, false), fallbackSchema(supMap, output)
-		if !subsumes(subAdd, supAdd, output) {
+		subAdd, supAdd := fallbackSchema(subMap, false), fallbackSchema(supMap, relaxClosed)
+		if !subsumes(subAdd, supAdd, output, relaxClosed) {
 			return false
 		}
 		droppedSup := supAdd
@@ -463,12 +463,12 @@ func subsumes(sub, sup any, output bool) bool {
 			if !ok {
 				tv = droppedSup
 			}
-			if !subsumes(sv, tv, output) {
+			if !subsumes(sv, tv, output, relaxClosed) {
 				return false
 			}
 		}
 		for k, tv := range supProps {
-			if _, ok := subProps[k]; !ok && !subsumes(subAdd, tv, output) {
+			if _, ok := subProps[k]; !ok && !subsumes(subAdd, tv, output, relaxClosed) {
 				return false
 			}
 		}
@@ -476,7 +476,7 @@ func subsumes(sub, sup any, output bool) bool {
 	if subMap["unevaluatedItems"] != nil && (subMap["items"] == nil || supMap["items"] == nil) {
 		return reflect.DeepEqual(subMap["items"], supMap["items"])
 	}
-	return subsumes(subMap["items"], supMap["items"], output)
+	return subsumes(subMap["items"], supMap["items"], output, relaxClosed)
 }
 
 func stripObjectKeywords(m map[string]any) map[string]any {
