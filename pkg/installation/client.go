@@ -917,8 +917,8 @@ func (m *Client) control(ctx context.Context, host protocol.Host) (*mcp.ClientSe
 		if err != nil {
 			return nil, err
 		}
-		defer func() { _ = response.Body.Close() }()
 		data, err := clientutil.ReadLimited(response.Body, maxBody)
+		_ = response.Body.Close()
 		if err != nil {
 			return nil, err
 		}
