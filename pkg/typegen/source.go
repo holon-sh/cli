@@ -767,7 +767,7 @@ func WalkSource(name, dir string, visit func(p, rel string, item fs.DirEntry, li
 	if err != nil {
 		return nil, err
 	}
-	root, kept, rawLinks := rules.root, map[string]string{".": "."}, map[string]string{}
+	root, kept, dirs, rawLinks := rules.root, map[string]string{".": "."}, map[string]bool{".": true}, map[string]string{}
 	err = filepath.WalkDir(root, func(p string, item fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -783,9 +783,11 @@ func WalkSource(name, dir string, visit func(p, rel string, item fs.DirEntry, li
 			return nil
 		}
 		rel, _ := filepath.Rel(root, p)
+		slash := filepath.ToSlash(rel)
 		var link string
 		switch mode := item.Type(); {
 		case item.IsDir():
+			dirs[slash] = true
 		case mode&os.ModeSymlink != 0:
 			resolved, err := filepath.EvalSymlinks(p)
 			if err != nil {
@@ -807,14 +809,14 @@ func WalkSource(name, dir string, visit func(p, rel string, item fs.DirEntry, li
 		case !mode.IsRegular():
 			return fmt.Errorf("unsupported source entry: %s", rel)
 		}
-		if slash := filepath.ToSlash(rel); slash != "." && slash != dockerignoreFile {
+		if slash != "." && slash != dockerignoreFile {
 			if link != "" {
 				rawLinks[slash] = path.Join(path.Dir(slash), filepath.ToSlash(link))
 			} else {
 				kept[slash] = slash
 			}
 			for d := path.Dir(slash); kept[d] == ""; d = path.Dir(d) {
-				kept[d] = d
+				kept[d], dirs[d] = d, true
 			}
 		}
 		return visit(p, rel, item, link)
@@ -822,7 +824,7 @@ func WalkSource(name, dir string, visit func(p, rel string, item fs.DirEntry, li
 	if err != nil {
 		return nil, err
 	}
-	f := filteredFS{os.DirFS(root).(fs.ReadLinkFS), kept}
+	f := filteredFS{os.DirFS(root).(fs.ReadLinkFS), kept, dirs}
 	for src, dst := range rawLinks {
 		_, rawLinks[src] = f.resolve(dst)
 	}
@@ -833,6 +835,44 @@ func WalkSource(name, dir string, visit func(p, rel string, item fs.DirEntry, li
 type filteredFS struct {
 	fsys fs.ReadLinkFS
 	kept map[string]string
+	dirs map[string]bool
+}
+
+type filteredDir struct {
+	fs.ReadDirFile
+	fsys    filteredFS
+	target  string
+	loaded  bool
+	entries []fs.DirEntry
+}
+
+func (d *filteredDir) ReadDir(n int) ([]fs.DirEntry, error) {
+	if !d.loaded {
+		entries, err := d.ReadDirFile.ReadDir(-1)
+		if err != nil {
+			return nil, err
+		}
+		d.entries, d.loaded = d.fsys.filterDir(d.target, entries), true
+	}
+	if n <= 0 {
+		out := d.entries
+		d.entries = nil
+		return out, nil
+	}
+	if len(d.entries) == 0 {
+		return nil, io.EOF
+	}
+	k := min(n, len(d.entries))
+	out := d.entries[:k]
+	d.entries = d.entries[k:]
+	return out, nil
+}
+
+func (f filteredFS) filterDir(dir string, entries []fs.DirEntry) []fs.DirEntry {
+	return slices.DeleteFunc(entries, func(e fs.DirEntry) bool {
+		_, ok := f.kept[path.Join(dir, e.Name())]
+		return !ok
+	})
 }
 
 func (f filteredFS) resolve(name string) (canon, target string) {
@@ -878,7 +918,11 @@ func (f filteredFS) Open(name string) (fs.File, error) {
 	if target == "" {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
 	}
-	return f.fsys.Open(target)
+	file, err := f.fsys.Open(target)
+	if err == nil && f.dirs[target] {
+		return &filteredDir{ReadDirFile: file.(fs.ReadDirFile), fsys: f, target: target}, nil
+	}
+	return file, err
 }
 
 func (f filteredFS) Lstat(name string) (fs.FileInfo, error) {
@@ -903,10 +947,7 @@ func (f filteredFS) ReadDir(name string) ([]fs.DirEntry, error) {
 		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrNotExist}
 	}
 	entries, err := fs.ReadDir(f.fsys, dir)
-	return slices.DeleteFunc(entries, func(e fs.DirEntry) bool {
-		_, ok := f.kept[path.Join(dir, e.Name())]
-		return !ok
-	}), err
+	return f.filterDir(dir, entries), err
 }
 
 func ValidateSource(name, dir string) (fs.FS, error) {

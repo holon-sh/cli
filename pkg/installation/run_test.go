@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/url"
@@ -331,6 +332,70 @@ func TestConcurrentProductionChanges(t *testing.T) {
 				})
 			})
 		}
+	}
+}
+
+func TestUpdateConflicts(t *testing.T) {
+	app := func(name, scope string, requires ...string) protocol.App {
+		return protocol.App{Name: name, Remote: &protocol.Remote{URL: "https://example.com/mcp"}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{OAuth: &protocol.OAuthRequirement{Scopes: []string{scope}}}}, Requires: requires}
+	}
+	session := func(revision, phase, hosted, worker, other string) protocol.SessionResponse {
+		s := protocol.SessionResponse{
+			Name: protocol.ProductionName, UID: "production-uid", Revision: revision,
+			Apps: []protocol.App{app("hosted", hosted, "worker"), app("worker", worker), app("other", other)},
+		}
+		if phase != "" {
+			s.Operation, s.Lifecycle = &protocol.LifecycleOperation{ID: "op"}, &protocol.LifecycleStatus{ID: "op", Phase: phase}
+		}
+		return s
+	}
+	const running, succeeded, failed = "Running", protocol.PhaseSucceeded, protocol.PhaseFailed
+	var unread protocol.SessionResponse
+	replaced := session("3", running, "v1", "v1", "v1")
+	replaced.UID = "new"
+	for _, tc := range []struct {
+		name          string
+		status        int
+		during, after protocol.SessionResponse
+		want, writes  string
+	}{
+		{"another app changes", 409, session("2", running, "v1", "v1", "v2"), session("3", succeeded, "v1", "v1", "v2"), "<nil>", "13"},
+		{"the app changes", 409, session("2", running, "v2", "v1", "v1"), session("3", "", "v2", "v1", "v1"), "another deploy changed hosted while", "1"},
+		{"the update goes live", 409, session("2", running, "v3", "v1", "v1"), session("3", succeeded, "v3", "v1", "v1"), "<nil>", "1"},
+		{"the session is replaced", 409, session("2", running, "v1", "v1", "v1"), replaced, "execution identity changed", "1"},
+		{"another deploy fails and rolls back to the update", 409, session("2", failed, "v3", "v1", "v1"), unread, "Conflict", "1"},
+		{"nothing changed", 409, session("1", "", "v1", "v1", "v1"), unread, "Conflict", "1"},
+		{"a required app changes too, rejected", 412, session("2", succeeded, "v3", "v2", "v1"), unread, "another deploy changed hosted, worker while", "1"},
+		{"a required app changes too, lost response", 503, session("2", succeeded, "v3", "v2", "v1"), unread, "<nil>", "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var writes string
+				production := session("1", "", "v1", "v1", "v1")
+				h := newRunHarness(t)
+				h.control.on(func(w http.ResponseWriter, r *http.Request) {
+					if toolArgs(r)["revision"] != nil {
+						production = tc.after
+					}
+					writeJSON(w, production)
+				}, protocol.ToolGetSession)
+				h.control.on(func(w http.ResponseWriter, r *http.Request) {
+					var input protocol.UpdateSessionRequest
+					ok(t, json.NewDecoder(r.Body).Decode(&input))
+					if writes += input.ExpectedRevision; writes == "13" {
+						writeJSON(w, production)
+						return
+					}
+					production = tc.during
+					w.WriteHeader(tc.status)
+				}, protocol.ToolUpdateSession)
+				h.start(t)
+				err := executeCommand(t.Context(), strings.Fields("access set hosted oauth v3 --env prod"), nil, nil, h.run)
+				if !strings.Contains(fmt.Sprint(err), tc.want) || writes != tc.writes {
+					t.Fatalf("err = %v, writes = %s, want %s and %s", err, writes, tc.want, tc.writes)
+				}
+			})
+		})
 	}
 }
 
@@ -958,10 +1023,10 @@ func TestDevPreflight(t *testing.T) {
 	root, notADir := t.TempDir(), filepath.Join(t.TempDir(), "not-a-dir")
 	ok(t, os.WriteFile(notADir, nil, 0o600))
 	testfiles.Write(t, root, map[string]string{
-		"server.js": "export const mcp = 1", ".dockerignore": "hooks/bad.sh\nhooks/POST-DEPLOY.PY\n",
+		"server.js": "export const mcp = 1", ".dockerignore": "hooks/bad.sh\nhooks/POST-DEPLOY.PY\nrealdir/skip\n",
 		"scripts/bad.sh": "#!/bin/sh\n", "hooks/post-deploy.py": "def run() -> None:\n    pass\n",
 		"frontend/.git/HEAD": "ref: refs/heads/main\n", "frontend/package.json": `{"private":true,"scripts":{"start":"node index.js"}}`,
-		"config.json": `{"private":true,"main":"index.js"}`, "asset.bin": "secret", "realdir/x": "ok",
+		"config.json": `{"private":true,"main":"index.js"}`, "asset.bin": "secret", "realdir/x": "ok", "realdir/skip": "no",
 	})
 	ok(t, os.Link(filepath.Join(root, "scripts/bad.sh"), filepath.Join(root, "hooks/bad.sh")))
 	if err := os.Link(filepath.Join(root, "hooks/post-deploy.py"), filepath.Join(root, "hooks/POST-DEPLOY.PY")); err != nil && !errors.Is(err, os.ErrExist) {
@@ -996,6 +1061,19 @@ func TestDevPreflight(t *testing.T) {
 	}
 	if data := string(must(fs.ReadFile(fsys, chain))(t)); !strings.Contains(data, `"main"`) {
 		t.Fatalf("deep symlink chain read = %q", data)
+	}
+	for _, tc := range []struct{ dir, want string }{{"hooks", "post-deploy.py"}, {dirChain, "x"}} {
+		dir := must(fsys.Open(tc.dir))(t).(fs.ReadDirFile)
+		if entries := must(dir.ReadDir(1))(t); len(entries) != 1 || entries[0].Name() != tc.want {
+			t.Fatalf("Open(%s).ReadDir(1) = %v, want [%s]", tc.dir, entries, tc.want)
+		}
+		if entries, err := dir.ReadDir(1); len(entries) != 0 || !errors.Is(err, io.EOF) {
+			t.Fatalf("Open(%s).ReadDir(1) at EOF = %v, %v, want io.EOF", tc.dir, entries, err)
+		}
+		if entries := must(dir.ReadDir(-1))(t); len(entries) != 0 {
+			t.Fatalf("Open(%s).ReadDir(-1) at EOF = %v, want empty", tc.dir, entries)
+		}
+		ok(t, dir.Close())
 	}
 	if os.Geteuid() != 0 {
 		asset := filepath.Join(root, "asset.bin")

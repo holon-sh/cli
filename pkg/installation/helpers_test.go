@@ -25,6 +25,7 @@ import (
 	"github.com/fsnotify/fsnotify"
 	bridgeproxy "github.com/holon-sh/mcp-bridge/proxy"
 	"github.com/klauspost/compress/zstd"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -142,10 +143,6 @@ func (f *controlFixtures) onMatch(match map[string]string, handler http.HandlerF
 	f.entries = append(f.entries, controlFixture{tools, match, handler})
 }
 
-var codeByStatus = map[int]string{
-	403: "forbidden", 404: "not_found", 412: "precondition_failed",
-}
-
 func (f *controlFixtures) find(name string, args map[string]any) http.HandlerFunc {
 	for _, specific := range []bool{true, false} {
 		for _, fx := range slices.Backward(f.entries) {
@@ -168,54 +165,48 @@ func newControlFixtures(t *testing.T, mux *http.ServeMux) *controlFixtures {
 	t.Helper()
 	fixtures := &controlFixtures{}
 	mux.HandleFunc("POST /mcp", func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			ID     json.RawMessage `json:"id"`
-			Method string          `json:"method"`
-			Params struct {
-				Name      string          `json:"name"`
-				Arguments json.RawMessage `json:"arguments"`
-			} `json:"params"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		switch {
-		case req.Method == "server/discover":
-			writeJSON(w, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": mcp.DiscoverResult{
-				SupportedVersions: []string{bridgeproxy.CurrentVersion}, Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
-			}})
-			return
-		case req.Method == "notifications/cancelled" && len(req.ID) == 0:
-			w.WriteHeader(http.StatusAccepted)
-			return
-		case req.Method != "tools/call":
-			t.Errorf("unexpected MCP method %s", req.Method)
-			http.NotFound(w, r)
+		body, _ := io.ReadAll(r.Body)
+		msg, err := jsonrpc.DecodeMessage(body)
+		if err != nil {
+			t.Errorf("decode MCP request: %v", err)
+			http.Error(w, "bad jsonrpc", http.StatusBadRequest)
 			return
 		}
-		if r.Header.Get("Mcp-Name") != req.Params.Name || r.Header.Get("Mcp-Protocol-Version") != bridgeproxy.CurrentVersion {
-			t.Error("missing MCP routing metadata")
+		parsed, issue := bridgeproxy.ParseRequest(r.Header, msg, bridgeproxy.CurrentVersion)
+		if issue != nil || parsed.Message.Method != bridgeproxy.MethodCallTool {
+			t.Errorf("unexpected MCP request: issue=%v msg=%v", issue, msg)
+			http.Error(w, "bad mcp", http.StatusBadRequest)
+			return
 		}
 		var args map[string]any
-		_ = json.Unmarshal(req.Params.Arguments, &args)
-		handler := fixtures.find(req.Params.Name, args)
+		_ = json.Unmarshal(parsed.Params["arguments"], &args)
+		handler := fixtures.find(parsed.Name, args)
 		if handler == nil {
-			t.Errorf("unexpected tool %s: %s", req.Params.Name, req.Params.Arguments)
+			t.Errorf("unexpected tool %s: %s", parsed.Name, parsed.Params["arguments"])
 			http.NotFound(w, r)
 			return
 		}
-		r.Body = io.NopCloser(bytes.NewReader(req.Params.Arguments))
+		r.Body = io.NopCloser(bytes.NewReader(parsed.Params["arguments"]))
 		rec := httptest.NewRecorder()
 		handler(rec, r)
+		if r.Context().Err() != nil {
+			return
+		}
 		if rec.Code == 401 || rec.Code == 503 {
 			w.WriteHeader(rec.Code)
 			_, _ = w.Write(rec.Body.Bytes())
 			return
 		}
+		if rec.Code == http.StatusBadRequest {
+			writeJSON(w, map[string]any{"jsonrpc": "2.0", "id": parsed.Message.ID.Raw(), "error": map[string]any{"code": -32602, "message": rec.Body.String()}})
+			return
+		}
 		if rec.Code >= 400 {
-			code := codeByStatus[rec.Code]
-			if code == "" {
+			code := strings.ReplaceAll(strings.ToLower(http.StatusText(rec.Code)), " ", "_")
+			if statusByCode[code] != rec.Code {
 				t.Fatalf("unexpected fixture status %d", rec.Code)
 			}
-			writeJSON(w, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": mcp.CallToolResult{
+			writeJSON(w, map[string]any{"jsonrpc": "2.0", "id": parsed.Message.ID.Raw(), "result": mcp.CallToolResult{
 				IsError: true, StructuredContent: protocol.ErrorResponse{Error: protocol.Error{Code: code, Message: http.StatusText(rec.Code)}},
 			}})
 			return
@@ -225,7 +216,14 @@ func newControlFixtures(t *testing.T, mux *http.ServeMux) *controlFixtures {
 			http.Error(w, "fixture", http.StatusInternalServerError)
 			return
 		}
-		writeJSON(w, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": mcp.CallToolResult{StructuredContent: json.RawMessage(rec.Body.Bytes())}})
+		reply := map[string]any{"jsonrpc": "2.0", "id": parsed.Message.ID.Raw(), "result": mcp.CallToolResult{StructuredContent: json.RawMessage(rec.Body.Bytes())}}
+		if rec.Header().Get(protocol.HeaderContentType) == "text/event-stream" {
+			data, _ := json.Marshal(reply)
+			w.Header().Set(protocol.HeaderContentType, "text/event-stream")
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
+			return
+		}
+		writeJSON(w, reply)
 	})
 	return fixtures
 }
