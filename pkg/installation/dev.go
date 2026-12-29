@@ -590,10 +590,6 @@ func (d *devLoop) settle() {
 	}
 }
 
-func pathsOverlap(a, b string) bool {
-	return a != "" && b != "" && (clientutil.PathInside(a, b) || clientutil.PathInside(b, a))
-}
-
 func (d *devLoop) start(ctx context.Context) error {
 	d.settle()
 	maps.DeleteFunc(d.contracts, func(name string, _ heldContract) bool { return d.local(name) == nil })
@@ -617,24 +613,40 @@ func (d *devLoop) sync(ctx context.Context) error {
 	running := map[string]string{}
 	pending := func(name string) bool { return d.dirty[name] && turns[name] < 3 }
 	active := func(name string) bool { _, on := running[name]; return on || pending(name) }
-	var blocked func(manifestApp) bool
-	blocked = func(app manifestApp) bool {
-		return slices.ContainsFunc(app.uses(), func(dep string) bool {
-			if active(dep) {
-				return true
-			}
-			i := slices.IndexFunc(d.manifest.Apps, func(a manifestApp) bool { return a.Name == dep })
-			return i >= 0 && blocked(d.manifest.Apps[i])
-		})
-	}
 	done := make(chan buildResult, len(d.manifest.Apps))
 	launch := func() {
 		if ctx.Err() != nil {
 			return
 		}
+		memo := map[string]bool{}
+		var blocked func(manifestApp) bool
+		blocked = func(app manifestApp) bool {
+			if v, ok := memo[app.Name]; ok {
+				return v
+			}
+			v := slices.ContainsFunc(app.uses(), func(dep string) bool {
+				if active(dep) {
+					return true
+				}
+				i := slices.IndexFunc(d.manifest.Apps, func(a manifestApp) bool { return a.Name == dep })
+				return i >= 0 && blocked(d.manifest.Apps[i])
+			})
+			memo[app.Name] = v
+			return v
+		}
+		overlaps := func(a string) bool {
+			if a == "" {
+				return false
+			}
+			for _, b := range running {
+				if b != "" && (clientutil.PathInside(a, b) || clientutil.PathInside(b, a)) {
+					return true
+				}
+			}
+			return false
+		}
 		for _, app := range d.manifest.Apps {
-			if _, on := running[app.Name]; on || !pending(app.Name) || blocked(app) ||
-				slices.ContainsFunc(slices.Collect(maps.Values(running)), func(dir string) bool { return pathsOverlap(app.Path, dir) }) {
+			if _, on := running[app.Name]; on || !pending(app.Name) || blocked(app) || overlaps(app.Path) {
 				continue
 			}
 			turns[app.Name]++
@@ -664,14 +676,11 @@ func (d *devLoop) sync(ctx context.Context) error {
 		} else {
 			delete(d.sent, app.Name)
 		}
-		names := []string{app.Name}
-		if result.restarted {
-			names = append(names, app.requires()...)
+		if contract, ok := worker.contracts[app.Name]; ok {
+			_ = d.applyContract(app.Name, contract)
 		}
-		for _, name := range names {
-			if contract, ok := worker.contracts[name]; ok && (name == app.Name || d.local(name) == nil) {
-				_ = d.applyContract(name, contract)
-			}
+		if result.restarted && ctx.Err() == nil {
+			d.readOutside(ctx, app)
 		}
 		if ctx.Err() != nil {
 			continue
@@ -746,9 +755,6 @@ func (d *devLoop) build(ctx context.Context, app manifestApp) (restarted bool, e
 		// The app does not start with what it answered in an earlier session, so it goes without.
 		again, alone := d.reloadApp(ctx, app, nil)
 		restarted, err = restarted || again, alone
-	}
-	if restarted {
-		d.readOutside(ctx, app)
 	}
 	if _, runs := d.sent[app.Name]; restarted && runs && !app.resolved.Binding {
 		if unread := d.read(ctx, app.Name); unread != nil {
