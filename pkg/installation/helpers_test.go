@@ -42,13 +42,13 @@ import (
 )
 
 const (
-	manifestFileName = "holon.yaml"
-	sourcePackage    = `{"private":true,"engines":{"node":">=22.20.0 <23"}}`
+	manifestFileName   = "holon.yaml"
+	sourcePackage      = `{"private":true,"engines":{"node":">=22.20.0 <23"}}`
 	inspectSessionName = "inspect-session"
-	testHost         = "apps.example"
-	testOrigin       = "https://" + testHost
-	testRegistry     = "registry.example"
-	servedContract   = `{"serverInfo":{"name":"example.com/alpha","version":"1","description":"alpha"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"lookup","inputSchema":{"type":"object"}}]}]}}}`
+	testHost           = "apps.example"
+	testOrigin         = "https://" + testHost
+	testRegistry       = "registry.example"
+	servedContract     = `{"serverInfo":{"name":"example.com/alpha","version":"1","description":"alpha"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"lookup","inputSchema":{"type":"object"}}]}]}}}`
 )
 
 // TestMain clears the credentials and selections that GitHub Actions, a Git hook or a developer's shell can set.
