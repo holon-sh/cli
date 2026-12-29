@@ -131,6 +131,7 @@ func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), out
 		}
 	}
 	go w.run()
+	w.digests.invalidate("")
 	return w, nil
 }
 

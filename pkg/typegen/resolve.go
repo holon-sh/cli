@@ -1505,17 +1505,23 @@ func (p *Prepared) WriteClients(consumer, dir string) error {
 	return nil
 }
 
-func (p *Prepared) ClientFiles(consumer string) map[string][]byte {
-	files := map[string][]byte{}
-	if c := p.consumer(consumer); c != nil {
-		for target, pkg := range c.packages {
-			dir := slots[target].directory
-			for rel, data := range pkg {
-				files[path.Join(dir, rel)] = data
-			}
+func (p *Prepared) ClientFiles(consumer string) (dirs []string, files map[string][]byte, err error) {
+	files = map[string][]byte{}
+	c := p.consumer(consumer)
+	if c == nil {
+		return nil, files, nil
+	}
+	for _, target := range slices.Sorted(maps.Keys(c.packages)) {
+		if _, err := validateSlot(c.Dir, target); err != nil {
+			return nil, nil, fmt.Errorf("%s: %w", c.Name, err)
+		}
+		dir := slots[target].directory
+		dirs = append(dirs, dir)
+		for rel, data := range c.packages[target] {
+			files[path.Join(dir, rel)] = data
 		}
 	}
-	return files
+	return dirs, files, nil
 }
 
 func (c *preparedConsumer) write(dir string) error {

@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -175,10 +176,8 @@ func stageDevSource(ctx context.Context, app manifestApp, prepared *typegen.Prep
 			if err != nil {
 				return err
 			}
-			item.file.mode, item.file.held, item.file.info = normalizeFileMode(info.Mode()), digest.NewDigest(digest.SHA256, h).String(), info
-			if sameFileState(fi, info) && !fi.ModTime().After(cutoff) {
-				item.file.info, item.cache = fi, true
-			}
+			item.file.mode, item.file.held, item.file.info = normalizeFileMode(fi.Mode()), digest.NewDigest(digest.SHA256, h).String(), fi
+			item.cache = sameFileState(fi, info) && !fi.ModTime().After(cutoff)
 			return nil
 		})
 	}
@@ -213,13 +212,22 @@ func stageDevSource(ctx context.Context, app manifestApp, prepared *typegen.Prep
 	delete(files, dockerignoreName)
 	fp := hex.EncodeToString(fpHash.Sum(nil))
 	if prepared != nil {
+		slotDirs, clientFiles, err := prepared.ClientFiles(app.Name)
+		if err != nil {
+			return nil, "", nil, err
+		}
 		if writeLocal {
 			if err := prepared.Write(io.Discard); err != nil {
 				return nil, "", nil, err
 			}
 		}
+		for _, dir := range slotDirs {
+			maps.DeleteFunc(files, func(rel string, _ sourceFile) bool {
+				return rel == dir || strings.HasPrefix(rel, dir+"/")
+			})
+		}
 		fp += fmt.Sprint(prepared.Metadata()[app.Name].Requires)
-		for rel, data := range prepared.ClientFiles(app.Name) {
+		for rel, data := range clientFiles {
 			ensureDirs(files, rel)
 			files[rel] = sourceFile{mode: 0o644, held: digest.FromBytes(data).String(), data: data}
 		}

@@ -2,7 +2,6 @@ package installation
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -11,7 +10,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,14 +21,22 @@ import (
 
 	"github.com/holon-sh/cli/internal/manifest"
 	"github.com/holon-sh/cli/internal/testfiles"
+	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
 func newDirectDevLoop(t *testing.T, dir string) (*devLoop, manifestApp, *[]sentSource, *imageRegistry) {
 	var reloads []sentSource
-	reg, mux := &imageRegistry{items: map[string]registryItem{}}, http.NewServeMux()
-	mux.HandleFunc("POST /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, r *http.Request) {
+	reg := &imageRegistry{items: map[string]registryItem{}}
+	rt := func(fn http.HandlerFunc) *http.Client {
+		return httpClient(func(r *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			fn(rec, r)
+			return rec.Result(), nil
+		})
+	}
+	onSource := func(w http.ResponseWriter, r *http.Request) {
 		if t == nil {
 			_, _ = io.Copy(io.Discard, r.Body)
 		} else {
@@ -45,40 +51,28 @@ func newDirectDevLoop(t *testing.T, dir string) (*devLoop, manifestApp, *[]sentS
 			reloads = append(reloads, sentSource{Reload: req.Reload, tree: layOver(t, base, readOverlay(t, reg.blob(t, "alpha", req.Source)))})
 		}
 		writeJSON(w, protocol.ReloadAppResult{})
-	})
-	rt := func(h http.Handler) *http.Client {
-		return httpClient(func(r *http.Request) (*http.Response, error) {
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, r)
-			return rec.Result(), nil
-		})
 	}
 	output, _ := newProgressOutput(io.Discard, io.Discard, false, false)
-	loop := &devLoop{
-		buildOptions: buildOptions{manager: &Client{baseURL: testOrigin, httpClient: rt(mux), info: protocol.Info{ImageRepositoryPrefix: testRegistry + "/holon/upload"}}, host: protocol.DevHost, HTTPClient: rt(reg), output: output},
+	return &devLoop{
+		buildOptions: buildOptions{manager: &Client{baseURL: testOrigin, httpClient: rt(onSource), info: protocol.Info{ImageRepositoryPrefix: testRegistry + "/holon/upload"}}, host: protocol.DevHost, HTTPClient: rt(reg.ServeHTTP), output: output},
 		session:      protocol.SessionResponse{Name: "test-session", Apps: []protocol.App{{Name: "alpha", Source: true}}, MaxReloadOverlay: 45 << 10},
 		attached:     true, bases: map[string]baseOverlay{}, sent: map[string]heldSource{}, dirty: map[string]bool{}, failed: map[string]bool{}, contracts: map[string]heldContract{},
-	}
-	return loop, manifestApp{App: manifest.App{Name: "alpha", Path: dir}, resolved: resolvedApp{App: protocol.App{Name: "alpha", Source: true}}}, &reloads, reg
+	}, manifestApp{App: manifest.App{Name: "alpha", Path: dir}, resolved: resolvedApp{App: protocol.App{Name: "alpha", Source: true}}}, &reloads, reg
 }
 
 func TestDevReloadOverlayContracts(t *testing.T) {
-	dir := must(filepath.EvalSymlinks(t.TempDir()))(t)
+	dir, past := must(filepath.EvalSymlinks(t.TempDir()))(t), time.Now().Add(-time.Minute)
 	initial := map[string]string{"server.py": "import mcp\n", "pyproject.toml": alphaProject, "uv.lock": alphaLock, "tools.py": "aaaaa", "run.sh": "x"}
 	testfiles.Write(t, dir, initial)
-	past := time.Now().Add(-time.Minute)
 	for rel := range initial {
 		ok(t, os.Chtimes(filepath.Join(dir, rel), past, past))
 	}
 	loop, app, reloads, reg1 := newDirectDevLoop(t, dir)
 	loop2, app2, reloads2, reg2 := newDirectDevLoop(t, dir)
-	r1, err1 := loop.reloadApp(t.Context(), app, nil)
-	r2, err2 := loop2.reloadApp(t.Context(), app2, nil)
-	if !r1 || err1 != nil || !r2 || err2 != nil {
-		t.Fatalf("initial reloads = (%t,%v), (%t,%v)", r1, err1, r2, err2)
-	}
-	if s1, s2 := (*reloads)[0].Source, (*reloads2)[0].Source; s1 != s2 || !bytes.Equal(reg1.blob(t, "alpha", s1), reg2.blob(t, "alpha", s2)) {
-		t.Fatalf("nondeterministic overlay: %s != %s", s1, s2)
+	r1, e1 := loop.reloadApp(t.Context(), app, nil)
+	r2, e2 := loop2.reloadApp(t.Context(), app2, nil)
+	if !r1 || e1 != nil || !r2 || e2 != nil || (*reloads)[0].Source != (*reloads2)[0].Source || !bytes.Equal(reg1.blob(t, "alpha", (*reloads)[0].Source), reg2.blob(t, "alpha", (*reloads2)[0].Source)) {
+		t.Fatalf("determinism: (%t,%v) (%t,%v)", r1, e1, r2, e2)
 	}
 
 	toolsPath := filepath.Join(dir, "tools.py")
@@ -101,7 +95,11 @@ func TestDevReloadOverlayContracts(t *testing.T) {
 			ok(t, errors.Join(os.WriteFile(rep, []byte("ddddd"), 0o644), os.Chtimes(rep, past, past), os.Rename(rep, toolsPath)))
 		}, "ddddd", 0},
 		{func() { writeInPlace("eeeee", past); loop.digests.invalidate(toolsPath) }, "eeeee", 0},
-		{func() { writeInPlace("fffff", past); loop.digests.invalidate("") }, "fffff", 0},
+		{func() {
+			writeInPlace("fffff", past)
+			w := must(newDevWatcher(manifestSpec{Apps: []manifestApp{app}}, watchFiles, loop.output, &loop.digests))(t)
+			ok(t, w.Close())
+		}, "fffff", 0},
 		{func() { writeInPlace("bbbbb", time.Time{}); freshMtime = must(os.Stat(toolsPath))(t).ModTime() }, "bbbbb", 0},
 		{func() { writeInPlace("ccccc", freshMtime) }, "ccccc", 0},
 		{func() { ok(t, os.Chmod(filepath.Join(dir, "run.sh"), 0o755)) }, "ccccc", 0o755},
@@ -123,10 +121,10 @@ func TestDevReloadOverlayContracts(t *testing.T) {
 		files                               map[string]string
 		wantFiles                           []string
 	}{
-		{name: "dockerignore negation", files: map[string]string{".dockerignore": "*\n!server.py\n!pyproject.toml\n!uv.lock\n!a/b/c.py\n", "a/skip.py": "x", "a/b/c.py": "y"}, wantFiles: []string{"a", "a/b", "a/b/c.py", "pyproject.toml", "server.py", "uv.lock"}},
-		{name: "duplicate entry via linked src dir", wantErr: "found server.py and src/server.py", link: "src", target: "backend", files: map[string]string{"backend/server.py": "import mcp\n"}},
-		{name: "excluded symlink target", wantErr: "targets an excluded file", link: "bad", target: "ign", files: map[string]string{".gitignore": "ign\n", "ign": "x"}},
-		{name: "symlink server entry", wantErr: "must be a regular file", remove: "server.py", link: "server.py", target: "real.py", files: map[string]string{"real.py": "import mcp\n"}},
+		{"dockerignore negation", "", "", "", "", map[string]string{".dockerignore": "*\n!server.py\n!pyproject.toml\n!uv.lock\n!a/b/c.py\n", "a/skip.py": "x", "a/b/c.py": "y"}, []string{"a", "a/b", "a/b/c.py", "pyproject.toml", "server.py", "uv.lock"}},
+		{"duplicate entry via linked src dir", "found server.py and src/server.py", "", "src", "backend", map[string]string{"backend/server.py": "import mcp\n"}, nil},
+		{"excluded symlink target", "targets an excluded file", "", "bad", "ign", map[string]string{".gitignore": "ign\n", "ign": "x"}, nil},
+		{"symlink server entry", "must be a regular file", "server.py", "server.py", "real.py", map[string]string{"real.py": "import mcp\n"}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := must(filepath.EvalSymlinks(t.TempDir()))(t)
@@ -143,11 +141,37 @@ func TestDevReloadOverlayContracts(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("err = %v, want %q", err, tc.wantErr)
 				}
-			} else if ok(t, err); !reflect.DeepEqual(slices.Sorted(maps.Keys((*rs)[0].tree)), tc.wantFiles) {
+			} else if ok(t, err); !slices.Equal(slices.Sorted(maps.Keys((*rs)[0].tree)), tc.wantFiles) {
 				t.Fatalf("files = %v, want %v", slices.Sorted(maps.Keys((*rs)[0].tree)), tc.wantFiles)
 			}
 		})
 	}
+
+	t.Run("generated client slot pruning and validation", func(t *testing.T) {
+		d := must(filepath.EvalSymlinks(t.TempDir()))(t)
+		testfiles.Write(t, d, map[string]string{
+			"server.py": "import mcp\n", "uv.lock": alphaLock,
+			"pyproject.toml":                 "[project]\nname = \"alpha\"\nversion = \"1\"\ndependencies = [\"holon-sh\"]\n",
+			"holon/apps/__pycache__/old.pyc": "stale",
+		})
+		a := manifestApp{App: manifest.App{Name: "alpha", Path: d}}
+		prep := must(typegen.Prepare(t.Context(), []typegen.Consumer{{Name: "alpha", Dir: d, Targets: []string{typegen.TargetPy}}}, typegen.Options{}))(t)
+		var cache digestCache
+		for _, writeLocal := range []bool{false, true} {
+			staged, _, _, err := stageDevSource(t.Context(), a, prep, writeLocal, &cache)
+			ok(t, err)
+			ov, err := packOverlay(t.Context(), staged)
+			ok(t, err)
+			ov.remove()
+			if _, leaked := staged["holon/apps/__pycache__/old.pyc"]; leaked || staged["holon/apps/__init__.py"].data == nil {
+				t.Fatalf("writeLocal=%t staged=%v", writeLocal, slices.Sorted(maps.Keys(staged)))
+			}
+		}
+		testfiles.Write(t, d, map[string]string{"holon/apps/mine.py": "x = 1\n"})
+		if _, _, _, err := stageDevSource(t.Context(), a, prep, false, &cache); err == nil || !strings.Contains(err.Error(), "no generated-code header") {
+			t.Fatalf("handwritten slot file err = %v", err)
+		}
+	})
 
 	files := must(listSource(dir))(t)
 	f := files["tools.py"]
@@ -166,34 +190,28 @@ func TestDevReloadOverlayContracts(t *testing.T) {
 }
 
 func BenchmarkDevReload(b *testing.B) {
-	body := strings.Repeat("export const line = 'hello world from holon bench source file';\n", 60)
+	body, past := strings.Repeat("export const line = 'hello world from holon bench source file';\n", 60), time.Now().Add(-time.Minute)
 	for _, nFiles := range []int{10, 500, 1500} {
-		dir, past := b.TempDir(), time.Now().Add(-time.Minute)
-		if r, err := filepath.EvalSymlinks(dir); err == nil {
-			dir = r
-		}
-		write := func(rel string, data []byte) {
+		dir, _ := filepath.EvalSymlinks(b.TempDir())
+		write := func(rel, data string) {
 			p := filepath.Join(dir, rel)
-			if err := errors.Join(os.MkdirAll(filepath.Dir(p), 0o755), os.WriteFile(p, data, 0o644), os.Chtimes(p, past, past)); err != nil {
+			if err := errors.Join(os.MkdirAll(filepath.Dir(p), 0o755), os.WriteFile(p, []byte(data), 0o644), os.Chtimes(p, past, past)); err != nil {
 				b.Fatal(err)
 			}
 		}
-		for rel, content := range map[string]string{"server.py": "import mcp\n", "pyproject.toml": alphaProject, "uv.lock": alphaLock, ".gitignore": "node_modules/\n.venv/\n", "package.json": `{"private":true,"scripts":{"build":"vite build"}}`, "ui/index.html": "<html>hello</html>"} {
-			write(rel, []byte(content))
+		for rel, s := range map[string]string{"server.py": "import mcp\n", "pyproject.toml": alphaProject, "uv.lock": alphaLock, ".gitignore": "node_modules/\n.venv/\n", "package.json": `{"private":true,"scripts":{"build":"vite build"}}`, "ui/index.html": "<html>hello</html>"} {
+			write(rel, s)
 		}
 		for i := range nFiles {
-			write(fmt.Sprintf("src/pkg%02d/mod_%04d.py", i%20, i), fmt.Appendf(nil, "# file %d\n%s", i, body))
+			write(fmt.Sprintf("src/pkg%02d/mod_%04d.py", i%20, i), fmt.Sprintf("# file %d\n%s", i, body))
 		}
 		for _, mode := range []string{"cold_initial", "warm_delta"} {
 			b.Run(fmt.Sprintf("files=%d/%s", nFiles, mode), func(b *testing.B) {
 				loop, app, _, _ := newDirectDevLoop(nil, dir)
-				run := func() {
-					if _, err := loop.reloadApp(context.Background(), app, nil); err != nil {
+				if mode == "warm_delta" {
+					if _, err := loop.reloadApp(b.Context(), app, nil); err != nil {
 						b.Fatal(err)
 					}
-				}
-				if mode == "warm_delta" {
-					run()
 				}
 				b.ReportAllocs()
 				for i := 0; b.Loop(); i++ {
@@ -204,7 +222,9 @@ func BenchmarkDevReload(b *testing.B) {
 						b.Fatal(err)
 					}
 					b.StartTimer()
-					run()
+					if _, err := loop.reloadApp(b.Context(), app, nil); err != nil {
+						b.Fatal(err)
+					}
 				}
 			})
 		}
