@@ -626,8 +626,8 @@ async def main() -> None:
 		`    await apps.reports.export_orders(store=1)`, `    await apps.reports.orders()`,
 	)
 	says(t, output,
-		`Argument "store" to "__call__" of "reports_export_orders" has incompatible type "int"; expected "str"`,
-		`Missing named argument "store" for "__call__" of "reports_orders"`,
+		`Argument "store" to "export_orders" of "Reports" has incompatible type "int"; expected "str"`,
+		`Missing named argument "store" for "orders" of "Reports"`,
 		`Unexpected keyword argument "shop" for "start" of "reports_export_orders"`,
 		`"reports_export_orders" has no attribute "watch"`, `"reports_pack" has no attribute "watch"`,
 		`"reports_orders" has no attribute "now"`, `"shop_export_orders" has no attribute "start"`,

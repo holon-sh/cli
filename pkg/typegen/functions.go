@@ -116,6 +116,15 @@ func (m pythonMethod) Def(head, returns string) string {
 	return out.String()
 }
 
+// Call writes __call__ so that mypy names m and the app's class in its errors, instead of __call__.
+func (m pythonMethod) Call(returns string) string {
+	out := "        if MYPY:\n            __call__ = _Named(_methods." + m.Name + ")\n        else:\n"
+	for line := range strings.Lines(m.Def("async def __call__", returns)) {
+		out += "    " + line
+	}
+	return out
+}
+
 // Subscribe writes m with a cursor before its arguments. It also takes the cursor as since, unless that is an argument.
 func (s pythonStub) Subscribe(m pythonMethod) string {
 	var overloads []string
@@ -162,10 +171,24 @@ class {{.Class}}:
 {{end}}`, encoded)
 
 	pythonTools = parseTemplate(pythonStubHead+`{{if .Events}}from . import events as _events
+{{end}}{{if and .Methods (not .Own)}}
+# Only mypy takes MYPY as true. Its errors then name the method that _Named returns, but not every type checker takes a
+# descriptor for __call__.
+MYPY = False
+_F = _typing.TypeVar("_F")
+
+class _Named(_typing.Generic[_F]):
+    def __init__(self, method: _F) -> None: ...
+    def __get__(self, instance: _builtins.object, owner: _builtins.type | None = None, /) -> _F: ...
+
+class _Methods:
+    class {{.Class}}:
+{{range .Methods}}{{.Def (printf "async def %s" .Name) (printf "Outputs.%s" .Name)}}{{end}}
+_methods: _Methods.{{.Class}}
 {{end}}{{if .Methods}}
 class _Fn:{{end}}{{range .Methods}}{{$output := printf "Outputs.%s" .Name}}
     class {{$.App}}_{{.Name}}{{if (index $.Events .Name).Name}}(_events._Event.{{$.App}}_{{.Name}}){{end}}:
-{{if not $.Own}}{{.Def "async def __call__" $output}}{{end}}{{.Def "def prepare" (printf "_ToolCall[%s]" $output)}}
+{{if not $.Own}}{{.Call $output}}{{end}}{{.Def "def prepare" (printf "_ToolCall[%s]" $output)}}
 {{- if index $.Reads .Name}}{{.Def "def watch" (printf "_WatchStream[%s]" $output)}}{{end}}
 {{- if $.Tasks}}{{.Def "async def start" (printf "_Task[%s]" $output)}}        def task(self, id: _builtins.str, /) -> _Task[{{$output}}]: ...
 {{end}}{{end}}
