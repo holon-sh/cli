@@ -584,7 +584,8 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 			return retryOperation(ctx, manager, accepted)
 		}
 		status := HTTPStatus(err)
-		retryable := status == http.StatusPreconditionFailed || status == http.StatusConflict
+		conflict := status == http.StatusConflict
+		retryable := conflict || status == http.StatusPreconditionFailed
 		if status != 0 && !retryable && status < 500 {
 			return protocol.SessionResponse{}, err
 		}
@@ -592,21 +593,23 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		if readErr != nil {
 			return protocol.SessionResponse{}, errors.Join(err, readErr)
 		}
-		for status == http.StatusConflict && lifecyclePending(latest) && !lifecycleFailed(latest) && (current.UID == "" || latest.UID == current.UID) {
+		for {
+			if current.UID != "" && latest.UID != current.UID {
+				return protocol.SessionResponse{}, errors.New("execution identity changed")
+			}
+			if !conflict || !lifecyclePending(latest) || lifecycleFailed(latest) {
+				break
+			}
 			next, waitErr := manager.awaitSession(ctx, name, latest.Revision)
 			if waitErr != nil {
 				return protocol.SessionResponse{}, waitErr
 			}
 			latest = next.SessionResponse
 		}
-		if current.UID != "" && latest.UID != current.UID {
-			return protocol.SessionResponse{}, errors.New("execution identity changed")
+		if conflict && (lifecycleFailed(latest) || latest.Revision == current.Revision) {
+			return protocol.SessionResponse{}, err
 		}
-		if status == http.StatusConflict {
-			if lifecyclePending(latest) || latest.Revision == current.Revision {
-				return protocol.SessionResponse{}, err
-			}
-		} else if len(protocol.ChangedApps(scopedApps(named, latest.Apps), desired.Apps)) == 0 {
+		if len(protocol.ChangedApps(scopedApps(named, latest.Apps), desired.Apps)) == 0 {
 			return retryOperation(ctx, manager, latest)
 		}
 		if !retryable {
