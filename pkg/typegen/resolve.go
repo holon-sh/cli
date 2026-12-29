@@ -421,7 +421,7 @@ func runServer(ctx context.Context, toolingDir func() (string, error), s *prepar
 		files, _ := typeScriptSlot(target, Identity{"holon-contract", unversioned}, "", "", nil)
 		name, text = typeScriptModule, string(files[typeScriptModule])
 	}
-	args := append([]string{s.origin, s.entry, encoded(clientExtensions), encoded(map[string]string{path.Join(slots[target].directory, name): text})}, runtimecontract.CatalogMethods...)
+	args := append([]string{s.origin, s.entry, encoded(clientCapabilities.Extensions), encoded(map[string]string{path.Join(slots[target].directory, name): text})}, runtimecontract.CatalogMethods...)
 	var stdout bytes.Buffer
 	if o.Run != nil {
 		var clientsDir string
@@ -531,7 +531,7 @@ func listServer(ctx context.Context, address string) (*Served, error) {
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
-	session, err := dial(ctx, "http://"+address+"/mcp", http.DefaultClient, nil)
+	session, err := dial(ctx, "http://"+address+"/mcp", http.DefaultClient, clientCapabilities, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -892,14 +892,14 @@ func Connect(ctx context.Context, source Source, options Options) (*mcp.ClientSe
 		ctx, cancel = context.WithTimeout(ctx, client.Timeout)
 		defer cancel()
 	}
-	return dial(ctx, location, &session, o.Elicit)
+	return dial(ctx, location, &session, callCapabilities, o.Elicit)
 }
 
-func dial(ctx context.Context, location string, client *http.Client, elicit Elicit) (*mcp.ClientSession, error) {
+func dial(ctx context.Context, location string, client *http.Client, capabilities *mcp.ClientCapabilities, elicit Elicit) (*mcp.ClientSession, error) {
 	if err := mcpregistry.ValidateEndpoint(location); err != nil {
 		return nil, err
 	}
-	c := mcp.NewClient(&mcp.Implementation{Name: "holon", Version: "0.0.1"}, &mcp.ClientOptions{Capabilities: &mcp.ClientCapabilities{Extensions: clientExtensions}, ElicitationHandler: elicit})
+	c := mcp.NewClient(&mcp.Implementation{Name: "holon", Version: "0.0.1"}, &mcp.ClientOptions{Capabilities: capabilities, ElicitationHandler: elicit})
 	if err := mcp.AddSendingCustomMethod[*listEventsParams, *listEventsResult](c, "events/list"); err != nil {
 		return nil, err
 	}
@@ -1144,7 +1144,7 @@ func AddDocument(ctx context.Context, image string, document *Document, client *
 }
 
 func liveContract(ctx context.Context, location string, identity *Identity, client *http.Client) (*Document, error) {
-	session, err := dial(ctx, location, client, nil)
+	session, err := dial(ctx, location, client, clientCapabilities, nil)
 	if err != nil {
 		return nil, err
 	}

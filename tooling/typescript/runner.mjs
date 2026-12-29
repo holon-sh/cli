@@ -29,7 +29,7 @@ try {
     const { createMcpHandler } = await sandbox.import(sandbox.resolve("@modelcontextprotocol/server", file));
     handler = createMcpHandler(async () => (await exported.close(), exported));
   }
-  const client = new Client({ name: "holon-contract", version: "1" }, { capabilities: { extensions: JSON.parse(extensions) }, versionNegotiation: { mode: "auto" } });
+  const client = new Client({ name: "holon-contract", version: "1" }, { capabilities: { elicitation: { form: {}, url: {} }, extensions: JSON.parse(extensions) }, versionNegotiation: { mode: "auto" } });
   try {
     await client.connect(new StreamableHTTPClientTransport(new URL("http://holon-contract/mcp"), { fetch: (url, init) => handler.fetch(new Request(url, init)) }));
     const lists = {};
