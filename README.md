@@ -176,7 +176,7 @@ holon types check foo -s bar/server.py
 from holon.apps import apps
 
 greeting = await apps.bar.greet(name="world")
-greeting["result"]
+greeting.upper()
 
 await apps.bar.greet(name=1)
 # error: Argument "name" to "__call__" of "_Fn_greet" has incompatible type "int"; expected "str"  [arg-type]
@@ -184,8 +184,8 @@ await apps.bar.greet(name=1)
 await apps.bar.hello(name="world")
 # error: "bar" has no attribute "hello"  [attr-defined]
 
-greeting["text"]
-# error: Invalid index type "str" for "str"; expected type "SupportsIndex | slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None]"  [index]
+greeting.text
+# error: "str" has no attribute "text"  [attr-defined]
 ```
 
 </details>
@@ -197,7 +197,7 @@ greeting["text"]
 import { apps } from "#holon-sh";
 
 const greeting = await apps.bar.greet({ name: "world" });
-greeting.result;
+greeting.toUpperCase();
 
 await apps.bar.greet({ name: 1 });
 // error TS2322: Type 'number' is not assignable to type 'string'.
