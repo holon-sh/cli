@@ -497,7 +497,7 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 	eventKeys := make([]string, 0, len(contract.Events))
 	for _, e := range contract.Events {
 		key := e.Name
-		for eventWire[key] != "" || slices.ContainsFunc(contract.Tools, func(t Tool) bool { return t.Name == key }) {
+		for key == "close" || eventWire[key] != "" || slices.ContainsFunc(contract.Tools, func(t Tool) bool { return t.Name == key }) {
 			key += "_event"
 		}
 		eventWire[key] = e.Name

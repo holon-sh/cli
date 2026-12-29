@@ -347,6 +347,7 @@ func TestEventSourcesKeepTheirNamesApart(t *testing.T) {
 			"reports/types.go":     "type OutputOrderEventOutput = OutputOrderRow",
 			"reports/functions.go": "func (c Client) SubscribeOutputOrder(ctx context.Context, input OutputOrderEventInput, since string) iter.Seq2[holon.Event[OutputOrderEventOutput], error]",
 		}},
+		{TargetGo, "list", "close", map[string]string{"reports/functions.go": "func (c Client) SubscribeCloseEvent("}},
 		{TargetPy, "list", "order_placed", map[string]string{
 			"reports/__init__.pyi": "order_placed: _events._Event.Reports_order_placed\n",
 			"reports/events/__init__.pyi": "    class Reports_order_placed:\n        async def now(self, /, **arguments: Unpack[OrderPlacedInput]) -> _builtins.str: ...\n" +
