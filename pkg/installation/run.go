@@ -319,9 +319,10 @@ func runDeploy(ctx context.Context, stdout io.Writer, config commandConfig) erro
 	var ready protocol.SessionResponse
 	if err == nil {
 		ready, err = waitSessionReady(ctx, manager, accepted, config.output, deployed...)
+		err = updateError(err)
 	}
 	if err != nil {
-		return updateError(err)
+		return err
 	}
 	config.output.finishApps(true)
 	return config.output.endpoints(stdout, "Ready", manager, ready.Name, resolved.Apps)
@@ -601,13 +602,18 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		named, used = append(named, app.Name), append(append(used, app.Name), app.Requires...)
 	}
 	for range 3 {
+		token, err := manager.bearerToken(ctx, "")
+		if err = cmp.Or(ctx.Err(), err); err != nil {
+			return protocol.SessionResponse{}, err
+		}
 		input := protocol.UpdateSessionRequest{
 			Session: name, ExpectedRevision: current.Revision, CreateOnly: current.Revision == "", Desired: desired, Remove: remove,
 		}
 		var accepted protocol.SessionResponse
-		err := manager.Call(ctx, ControlPlane(name), protocol.ToolUpdateSession, input, &accepted)
+		err = manager.callTool(ctx, token, ControlPlane(name), protocol.ToolUpdateSession, input, &accepted)
 		if err == nil {
-			return retryOperation(ctx, manager, accepted)
+			result, err := retryOperation(ctx, manager, accepted)
+			return result, updateError(err)
 		}
 		status := HTTPStatus(err)
 		conflict, unknown := status == http.StatusConflict, status == 0 || status >= 500
@@ -624,13 +630,14 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		requiredChanged := slices.ContainsFunc(concurrent, func(app string) bool { return !slices.Contains(named, app) })
 		switch {
 		case readErr != nil:
-			return protocol.SessionResponse{}, errors.Join(err, readErr)
+			return protocol.SessionResponse{}, updateError(errors.Join(err, readErr))
 		case current.UID != "" && latest.UID != current.UID:
 			return protocol.SessionResponse{}, errors.New("execution identity changed")
 		case conflict && (lifecycleFailed(latest) || latest.Revision == current.Revision):
 			return protocol.SessionResponse{}, err
 		case live && (unknown || !requiredChanged):
-			return retryOperation(ctx, manager, latest)
+			result, err := retryOperation(ctx, manager, latest)
+			return result, updateError(err)
 		case unknown:
 			return protocol.SessionResponse{}, errors.New("replacement outcome conflicts with current desired state")
 		case baseline.Revision == "":

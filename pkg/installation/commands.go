@@ -437,9 +437,10 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 				accepted, err := target.replace(cmd.Context(), manager, []protocol.App{}, args...)
 				if err == nil {
 					_, err = waitSessionReady(cmd.Context(), manager, accepted, config.output, args[0])
+					err = updateError(err)
 				}
 				if err != nil {
-					return updateError(err)
+					return err
 				}
 				_, err = fmt.Fprintf(cmd.OutOrStdout(), "Removed %s from %s.\n", args[0], target.label())
 				return err
