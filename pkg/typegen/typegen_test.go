@@ -49,6 +49,7 @@ var (
 		Payload: json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}`),
 	}}}
 	read = testfiles.Read
+	ok   = testfiles.OK
 )
 
 // TestMain clears the colors and server tokens that CI or a developer's shell can set.
@@ -67,13 +68,6 @@ func setenv(t *testing.T, env map[string]string) {
 	t.Helper()
 	for name, value := range env {
 		t.Setenv(name, value)
-	}
-}
-
-func ok(t *testing.T, err error) {
-	t.Helper()
-	if err != nil {
-		t.Fatal(err)
 	}
 }
 

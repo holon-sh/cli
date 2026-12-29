@@ -68,12 +68,7 @@ func TestMain(m *testing.M) {
 	m.Run()
 }
 
-func ok(t *testing.T, err error) {
-	t.Helper()
-	if err != nil {
-		t.Fatal(err)
-	}
-}
+var ok = testfiles.OK
 
 func must[T any](v T, err error) func(*testing.T) T {
 	return func(t *testing.T) T { t.Helper(); ok(t, err); return v }

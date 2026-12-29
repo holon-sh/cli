@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/protocol"
 )
 
@@ -67,9 +68,7 @@ func TestSelectPackage(t *testing.T) {
 func descriptorPackage(t *testing.T, fields string) Package {
 	t.Helper()
 	var pkg Package
-	if err := json.Unmarshal([]byte(`{"registryType":"oci","identifier":"example","transport":{"type":"stdio"},`+fields+`}`), &pkg); err != nil {
-		t.Fatal(err)
-	}
+	testfiles.OK(t, json.Unmarshal([]byte(`{"registryType":"oci","identifier":"example","transport":{"type":"stdio"},`+fields+`}`), &pkg))
 	return pkg
 }
 
@@ -90,9 +89,7 @@ func TestPackageInputs(t *testing.T) {
 		t.Fatalf("port = %d, %v", port, err)
 	}
 	app, err := pkg.App()
-	if err != nil {
-		t.Fatal(err)
-	}
+	testfiles.OK(t, err)
 	want := protocol.App{
 		Env: map[string]protocol.Input{
 			"TOKEN": {IsSecret: true}, "REGION": {IsRequired: true}, "HOST": {Default: new("0.0.0.0")}, "KEY_FILE": {},
