@@ -610,22 +610,27 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		for readErr == nil && conflict && cmp.Or(current.UID, answer.UID) == answer.UID && lifecyclePending(answer.SessionResponse) && !lifecycleFailed(answer.SessionResponse) {
 			answer, readErr = manager.awaitSession(ctx, name, answer.Revision)
 		}
-		canceled := unknown && ctx.Err() != nil
+		canceled, unread := unknown && ctx.Err() != nil, false
 		if canceled {
 			probe, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			answer, readErr = manager.awaitSession(probe, name, "")
+			fresh, err := manager.awaitSession(probe, name, "")
 			cancel()
+			if unread = err != nil && HTTPStatus(err) != http.StatusNotFound; !unread {
+				answer = fresh
+			}
 		}
 		latest := answer.SessionResponse
 		live := len(protocol.ChangedApps(scopedApps(named, latest.Apps), desired.Apps)) == 0
+		alreadyLive := current.Revision != "" && len(protocol.ChangedApps(scopedApps(named, current.Apps), desired.Apps)) == 0
 		replaced, unchanged := current.UID != "" && latest.UID != current.UID, latest.Revision == current.Revision
+		committed := live && !replaced && !unchanged
 		concurrent := protocol.ChangedApps(scopedApps(used, baseline.Apps), scopedApps(used, latest.Apps))
 		requiredChanged := slices.ContainsFunc(concurrent, func(app string) bool { return !slices.Contains(named, app) })
 		switch {
-		case canceled && readErr != nil && HTTPStatus(readErr) != http.StatusNotFound:
-			return latest, interruptedError("update outcome is unknown; check the installation before retrying")
-		case canceled && live && !replaced && !unchanged:
+		case canceled && committed && !alreadyLive:
 			return latest, nil
+		case canceled && (unread || committed):
+			return latest, interruptedError("update outcome is unknown; check the installation before retrying")
 		case canceled:
 			return latest, ctx.Err()
 		case readErr != nil:
