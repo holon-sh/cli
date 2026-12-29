@@ -103,23 +103,23 @@ func TestLogin(t *testing.T) {
 				if tc.bearer != "" && !tc.down {
 					session := must(protocol.SessionAudience(testOrigin, protocol.ModeDevelopment, "calm-fox-42"))(t)
 					control := must(protocol.HostOrigin(testOrigin, protocol.DevHost, ""))(t)
-					if tok := must(config.Auth.AppToken(t.Context(), "https://example.com/mcp/app"))(t); tok != "" {
-						t.Fatalf("external token = %q", tok)
-					}
-					endpoints := []string{testOrigin + "/mcp/app", session + "/mcp", control + "/mcp", session + "/mcp", control + "/mcp", testOrigin + "/mcp/app"}
-					for i := range 20 {
-						endpoints = append(endpoints, fmt.Sprintf("%s/mcp/app-%02d", session, i))
-					}
-					for _, ep := range endpoints {
-						if tok := must(config.Auth.AppToken(t.Context(), ep))(t); strings.TrimRight(tok, "=") != ep {
-							t.Fatalf("%s: token=%.40q", ep, tok)
+					checkApp := func(ep, want string) {
+						t.Helper()
+						if tok := must(config.Auth.AppToken(t.Context(), ep))(t); strings.TrimRight(tok, "=") != want {
+							t.Fatalf("%s: token=%.40q, want %q", ep, tok, want)
 						}
+					}
+					checkApp("https://example.com/mcp/app", "")
+					for _, ep := range []string{testOrigin + "/mcp/app", session + "/mcp", control + "/mcp", session + "/mcp", control + "/mcp", testOrigin + "/mcp/app"} {
+						checkApp(ep, ep)
+					}
+					for i := range 20 {
+						ep := fmt.Sprintf("%s/mcp/app-%02d", session, i)
+						checkApp(ep, ep)
 					}
 					time.Sleep(100 * time.Second)
 					ok(t, executeCommand(t.Context(), deleteCmd, nil, nil, config))
-					if last := endpoints[len(endpoints)-1]; strings.TrimRight(must(config.Auth.AppToken(t.Context(), last))(t), "=") != last {
-						t.Fatalf("cached endpoint %s lost after control refresh", last)
-					}
+					checkApp(session+"/mcp/app-19", session+"/mcp/app-19")
 					ok(t, executeCommand(t.Context(), deleteCmd, nil, nil, config))
 				}
 				down.Store(tc.down)
@@ -144,9 +144,6 @@ func TestMachineCredentials(t *testing.T) {
 	t.Setenv("HOLON_CLIENT_ID", "ci-deployer")
 	t.Setenv("HOLON_CLIENT_SECRET", "ci-secret")
 	t.Setenv("ACTIONS_ID_TOKEN_REQUEST_URL", "https://github.example/token?v=1")
-	cfg := func(t *testing.T, h http.Handler) commandConfig {
-		return commandConfig{Auth: ClientConfig{Origin: testOrigin, HTTPClient: httptest.NewTestServer(t, h).Client(), ConfigDir: t.TempDir()}}
-	}
 	for _, tc := range []struct {
 		name    string
 		status  int
@@ -156,16 +153,18 @@ func TestMachineCredentials(t *testing.T) {
 		{"valid", 200, `{"access_token":"machine-token","token_type":"Bearer"}`, false},
 		{"invalid secret", 401, `{"error":"invalid_client","error_description":"ci-secret"}`, true},
 		{"invalid token", 200, `{"access_token":"invalid token ci-secret","token_type":"Bearer"}`, true},
+		{"anonymous", 0, "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				mux := http.NewServeMux()
 				mux.HandleFunc(protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
 					assertOrigin(t, r, "dev."+testHost)
-					writeJSON(w, protocol.Info{
-						Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}, Version: "test",
-						OAuth: &protocol.OAuthInfo{Issuer: "https://identity.example/realm", AdminAudience: adminAudience(testOrigin), CLIClientID: "human-cli"},
-					})
+					info := protocol.Info{Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}, Version: "test"}
+					if tc.status != 0 {
+						info.OAuth = &protocol.OAuthInfo{Issuer: "https://identity.example/realm", AdminAudience: adminAudience(testOrigin), CLIClientID: "human-cli"}
+					}
+					writeJSON(w, info)
 				})
 				mux.HandleFunc("/realm/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
 					assertOrigin(t, r, "identity.example")
@@ -188,11 +187,14 @@ func TestMachineCredentials(t *testing.T) {
 					}
 					writeJSON(w, struct{}{})
 				}, protocol.ToolDeleteValue)
-				config := cfg(t, mux)
+				config := commandConfig{Auth: ClientConfig{Origin: testOrigin, HTTPClient: httptest.NewTestServer(t, mux).Client(), ConfigDir: t.TempDir()}}
 				var output strings.Builder
 				err := executeCommand(t.Context(), []string{"config", "delete", "chat", "REGION", "--env", "prod"}, &output, &output, config)
 				if (err != nil) != tc.wantErr || called == tc.wantErr || strings.Contains(fmt.Sprint(err)+output.String(), "ci-secret") || strings.Contains(output.String(), "machine-token") {
 					t.Fatalf("error = %v, called = %t, output = %q", err, called, output.String())
+				}
+				if executeCommand(t.Context(), []string{"logout"}, nil, nil, config) == nil {
+					t.Fatal("machine logout succeeded")
 				}
 				if files, err := os.ReadDir(config.Auth.ConfigDir); err != nil || len(files) != 0 {
 					t.Fatalf("machine authentication wrote local credentials: files=%v error=%v", files, err)
@@ -200,20 +202,6 @@ func TestMachineCredentials(t *testing.T) {
 			})
 		})
 	}
-	synctest.Test(t, func(t *testing.T) {
-		config := cfg(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != protocol.APIPathInfo {
-				t.Errorf("unexpected request %s on anonymous installation", r.URL.Path)
-			}
-			writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}})
-		}))
-		if err := executeCommand(t.Context(), []string{"config", "delete", "chat", "REGION", "--env", "prod"}, nil, nil, config); err == nil {
-			t.Fatal("machine authentication succeeded on anonymous installation")
-		}
-		if err := executeCommand(t.Context(), []string{"logout"}, nil, nil, config); err == nil {
-			t.Fatal("machine logout succeeded")
-		}
-	})
 }
 
 func TestCommandsSelectAnInstallation(t *testing.T) {

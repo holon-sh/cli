@@ -535,22 +535,18 @@ func (m *Client) writeState(state authState, keep string) error {
 	maps.DeleteFunc(state.Access, func(_ string, tok *oauth2.Token) bool {
 		return time.Until(tok.Expiry) <= accessSafety
 	})
-	for {
-		data, _ := json.Marshal(state)
-		if len(data) <= maxCredentialBytes {
-			return writePrivateFile(m.statePath, false, data)
-		}
-		evict, found := "", false
-		for aud, tok := range state.Access {
-			if aud != keep && (!found || cmp.Or(tok.Expiry.Compare(state.Access[evict].Expiry), cmp.Compare(aud, evict)) < 0) {
-				evict, found = aud, true
-			}
-		}
-		if !found {
+	data, _ := json.Marshal(state)
+	for len(data) > maxCredentialBytes {
+		evictable := slices.DeleteFunc(slices.Collect(maps.Keys(state.Access)), func(aud string) bool { return aud == keep })
+		if len(evictable) == 0 {
 			return errCredentialUnavailable
 		}
-		delete(state.Access, evict)
+		delete(state.Access, slices.MinFunc(evictable, func(a, b string) int {
+			return cmp.Or(state.Access[a].Expiry.Compare(state.Access[b].Expiry), cmp.Compare(a, b))
+		}))
+		data, _ = json.Marshal(state)
 	}
+	return writePrivateFile(m.statePath, false, data)
 }
 
 func (m *Client) deviceToken(ctx context.Context) (string, error) {
