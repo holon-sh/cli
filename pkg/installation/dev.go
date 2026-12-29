@@ -474,12 +474,8 @@ func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 
 func (d *devLoop) recordSession() {
 	record := d.manager.sessionRecordPath(d.manifest, d.apps)
-	sent := map[string]heldSource{}
-	for name, s := range d.sent {
-		if s.Source != "" {
-			sent[name] = s
-		}
-	}
+	sent := maps.Clone(d.sent)
+	maps.DeleteFunc(sent, func(_ string, s heldSource) bool { return s.Source == "" })
 	state, _ := json.Marshal(sessionState{Session: d.session.UID, Sent: sent})
 	_ = writePrivateFile(record+sentSuffix, true, state)
 	_ = writePrivateFile(record, true, []byte(d.session.Name))
