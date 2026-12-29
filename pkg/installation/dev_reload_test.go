@@ -830,7 +830,9 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 		}, reloads: 1, serving: "alpha/docs linear"},
 		{name: "a session updated on the server is reloaded", between: func(f *reloadFixture) { f.bumpGeneration = true }, reloads: 1},
 		{name: "an app changed by another client is reloaded", between: func(f *reloadFixture) {
-			f.running["alpha"] = sentSource{Source: "sha256:other"}
+			other := f.running["alpha"]
+			other.Source = "sha256:other"
+			f.running["alpha"] = other
 		}, reloads: 1},
 		{name: "a mounted page on a full overlay restores its mount after a detached static update", files: pagedApp, between: func(f *reloadFixture) {
 			f.save(map[string]string{"alpha/big": noise(60)}, "alpha: ready")
