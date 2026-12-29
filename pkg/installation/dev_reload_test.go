@@ -818,15 +818,14 @@ func TestDevSavesCostLittle(t *testing.T) {
 
 func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		files   map[string]string
-		between func(*reloadFixture)
-		reloads int
-		serving string
+		name      string
+		files     map[string]string
+		between   func(*reloadFixture)
+		reloads   int
+		serving   string
+		wantMount string
 	}{
-		{name: "an unchanged app is not reloaded", between: func(*reloadFixture) {}, reloads: 0},
-		{name: "an unchanged app with a pre-deploy hook is not reloaded", files: map[string]string{"alpha/hooks/pre-deploy.py": "def run():\n    pass\n"}, between: func(*reloadFixture) {}, reloads: 0},
-		{name: "a changed file is reloaded", between: func(f *reloadFixture) { testfiles.Write(f.t, f.root, map[string]string{"alpha/tools.py": "second"}) }, reloads: 1},
+		{name: "an unchanged app with a pre-deploy hook is not reloaded", files: map[string]string{"alpha/hooks/pre-deploy.py": "def run():\n    pass\n"}, between: func(*reloadFixture) {}},
 		{name: "a changed manifest is reloaded", between: func(f *reloadFixture) {
 			testfiles.Write(f.t, f.root, map[string]string{manifestFileName: alphaManifest + "  mount: /docs\n"})
 		}, reloads: 1, serving: "alpha/docs linear"},
@@ -836,6 +835,15 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 			other.Source = f.harness.registry.add("holon/upload/alpha", "blobs", runtimecontract.OverlayMediaType, []byte("other")).Digest.String()
 			f.running["alpha"] = other
 		}, reloads: 1},
+		{name: "a mounted page on a full overlay restores its mount after a detached static update", files: pagedApp, between: func(f *reloadFixture) {
+			f.start()
+			f.watching()
+			f.save(map[string]string{"alpha/big": noise(60)}, "alpha: ready")
+			ok(t, f.stop())
+			static := f.running["alpha"]
+			static.Mount = ""
+			f.running["alpha"] = static
+		}, reloads: 1, wantMount: "/alpha/"},
 		{name: "a reload that fails is not reported ready", between: func(f *reloadFixture) {
 			testfiles.Write(f.t, f.root, map[string]string{"alpha/tools.py": "second"})
 			f.reload = failInstall
@@ -843,15 +851,12 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 		{name: "an app that no longer runs is started", between: func(f *reloadFixture) { f.running = map[string]sentSource{} }, reloads: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var extra []map[string]string
-			if tc.files != nil {
-				extra = []map[string]string{tc.files}
-			}
-			withReload(t, true, extra, func(t *testing.T, f *reloadFixture) {
+			withReload(t, true, []map[string]string{tc.files}, func(t *testing.T, f *reloadFixture) {
 				ok(t, f.stop())
-				f.update(func() { tc.between(f) })
-				var contractsBefore int
-				f.lock(func() { contractsBefore = f.contracts })
+				tc.between(f)
+				f.update(func() {})
+				var contractsBefore, createsBefore int
+				f.lock(func() { contractsBefore, createsBefore = f.contracts, f.creates })
 				sent := len(f.reloadRequests())
 				f.start()
 				f.watching()
@@ -860,11 +865,14 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 					t.Fatalf("sources sent = %d, want %d", sources, tc.reloads)
 				}
 				f.lock(func() {
-					if f.creates != 1 {
-						t.Fatalf("creates = %d, want 1; stderr=%q", f.creates, f.stderr.String())
+					if f.creates != createsBefore {
+						t.Fatalf("creates = %d, want %d; stderr=%q", f.creates, createsBefore, f.stderr.String())
 					}
 					if tc.reloads == 0 && f.contracts-contractsBefore != 1 {
 						t.Fatalf("contract reads = %d, want 1", f.contracts-contractsBefore)
+					}
+					if tc.wantMount != "" && f.running["alpha"].Mount != tc.wantMount {
+						t.Fatalf("running mount = %q, want %q", f.running["alpha"].Mount, tc.wantMount)
 					}
 				})
 				if apps, want := f.serving(), cmp.Or(tc.serving, "alpha linear"); apps != want {
@@ -879,30 +887,17 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 	}
 
 	t.Run("even when the earlier run never shut down cleanly", func(t *testing.T) {
-		snapshotDir := func(t *testing.T, src string) string {
-			t.Helper()
-			dst := t.TempDir()
-			ok(t, os.CopyFS(dst, os.DirFS(src)))
-			ok(t, filepath.WalkDir(dst, func(p string, d fs.DirEntry, err error) error {
-				if err != nil {
-					return err
-				}
-				mode := os.FileMode(0o600)
-				if d.IsDir() {
-					mode = 0o700
-				}
-				return os.Chmod(p, mode)
-			}))
-			return dst
-		}
-		synctest.Test(t, func(t *testing.T) {
-			f := newReloadFixture(t, false, map[string]string{
-				manifestFileName: alphaManifest, "alpha/server.py": "app = None", "alpha/tools.py": "first",
-				"alpha/pyproject.toml": alphaProject, "alpha/uv.lock": alphaLock,
-			})
-			f.start()
+		withReload(t, false, nil, func(t *testing.T, f *reloadFixture) {
+			snapshot := func() string {
+				dst := t.TempDir()
+				ok(t, os.CopyFS(dst, os.DirFS(f.harness.run.Auth.ConfigDir)))
+				ok(t, filepath.WalkDir(dst, func(p string, d fs.DirEntry, err error) error {
+					return cmp.Or(err, os.Chmod(p, map[bool]fs.FileMode{true: 0o700, false: 0o600}[d.IsDir()]))
+				}))
+				return dst
+			}
 			f.await(time.Second, func() bool { return strings.Contains(f.stdout.String(), "Session") })
-			beforeReady := snapshotDir(t, f.harness.run.Auth.ConfigDir)
+			beforeReady := snapshot()
 			ok(t, f.stop())
 
 			f.harness.run.Auth.ConfigDir = beforeReady
@@ -910,7 +905,7 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 			f.start()
 			f.watching()
 			f.save(map[string]string{"alpha/tools.py": "second"}, "alpha: ready")
-			afterSave := snapshotDir(t, f.harness.run.Auth.ConfigDir)
+			afterSave := snapshot()
 			ok(t, f.stop())
 
 			f.harness.run.Auth.ConfigDir = afterSave

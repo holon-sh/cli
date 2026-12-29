@@ -486,7 +486,7 @@ func (d *devLoop) recordSession() {
 	_ = writePrivateFile(record, true, []byte(d.session.Name))
 	for name, base := range d.bases {
 		base.Served = cmp.Or(d.contracts[name].served, base.Served)
-		if sent, ok := d.sent[name]; ok && sent.Source != "" {
+		if sent := d.sent[name]; sent.Source != "" {
 			base.Session, base.Sent = d.session.UID, &sent
 		} else if base.Session == d.session.UID {
 			base.Session, base.Sent = "", nil
@@ -1121,15 +1121,16 @@ func (m *Client) postSource(ctx context.Context, session, app, route string, bod
 	return m.sendJSON(ctx, protocol.DevHost, path.Join(protocol.APIPathSessions, session, "apps", app, route), token, body, result)
 }
 
-func (d *devLoop) startSourceVerify(ctx context.Context, wg *sync.WaitGroup, token string) map[string]*sourceCheck {
+func (d *devLoop) startSourceVerify(ctx context.Context, wg *sync.WaitGroup) map[string]*sourceCheck {
+	token, err := d.manager.bearerToken(ctx, "")
+	if err != nil {
+		return nil
+	}
 	verified := map[string]*sourceCheck{}
 	sessionName := d.session.Name
 	for _, app := range d.manifest.Apps {
-		if app.Path == "" || app.resolved.Binding {
-			continue
-		}
 		base := d.bases[app.Name]
-		if base.Session != d.session.UID || base.Sent == nil || base.Sent.Source == "" {
+		if app.resolved.Binding || base.Session != d.session.UID || base.Sent == nil || base.Sent.Source == "" || base.Sent.Mount != "" && base.Sent.Base == "" {
 			continue
 		}
 		check := &sourceCheck{done: make(chan struct{})}
