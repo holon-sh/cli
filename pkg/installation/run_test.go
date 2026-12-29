@@ -409,7 +409,7 @@ func TestUpdateConflicts(t *testing.T) {
 	}
 }
 
-func TestDeployCancellationReporting(t *testing.T) {
+func TestDeployCanceledDuringUpdate(t *testing.T) {
 	session := func(revision, url, reason string) protocol.SessionResponse {
 		return protocol.SessionResponse{
 			Name: protocol.ProductionName, UID: "production-uid", Revision: revision,
@@ -417,57 +417,39 @@ func TestDeployCancellationReporting(t *testing.T) {
 			Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionFalse, Reason: reason}},
 		}
 	}
-	const v1, v2 = "https://example.com/v1", "https://example.com/v2"
-	const canceled, idle = "context canceled", ansi.ProgramStateIdle
-	old, updated := session("1", v1, ""), session("2", v2, "Provisioning")
-	hookFailed, ready, unchanged, replaced := updated, updated, session("1", v2, ""), updated
-	replaced.UID = "new"
+	const v2, idle = "https://example.com/v2", ansi.ProgramStateIdle
+	updated := session("2", v2, "Provisioning")
+	hookFailed, ready := updated, updated
 	hookFailed.Operation = &protocol.LifecycleOperation{ID: "deploy"}
 	hookFailed.Lifecycle = &protocol.LifecycleStatus{ID: "deploy", Phase: protocol.PhaseFailed}
 	ready.Conditions = []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}}
-	var none protocol.SessionResponse
 	for _, tc := range []struct {
-		name          string
-		before, after protocol.SessionResponse
-		readStatus    int
-		want          string
-		shown         string
-		state         ansi.ProgramState
+		name        string
+		after       time.Duration
+		status      int
+		answer      protocol.SessionResponse
+		want, shown string
+		state       ansi.ProgramState
 	}{
-		{"retrying hooks", old, hookFailed, 0, "deployment was submitted, but waiting was canceled while lifecycle hooks are pending", "", idle},
-		{"committed", old, updated, 0, "deployment was submitted and continues rolling out", "", idle},
-		{"committed and ready", old, ready, 0, "<nil>", "Deployment ready", ansi.ProgramStateDone},
-		{"committed and failed", old, session("2", v2, protocol.ReasonProgressDeadline), 0, "session failed: ProgressDeadlineExceeded", "", ansi.ProgramStateError},
-		{"not committed", old, session("2", v1, ""), 0, canceled, "Canceled", idle},
-		{"unchanged redeploy", unchanged, unchanged, 0, canceled, "Canceled", idle},
-		{"unchanged redeploy with concurrent update", unchanged, updated, 0, "update outcome is unknown; check the installation before retrying", "", idle},
-		{"first deploy not committed", none, none, 404, canceled, "Canceled", idle},
-		{"replaced session", old, replaced, 0, canceled, "Canceled", idle},
-		{"unknown", old, none, 503, "update outcome is unknown; check the installation before retrying", "", idle},
+		{"rolling out", time.Second, 200, updated, "deployment was submitted and continues rolling out", "", idle},
+		{"hooks failed", time.Second, 200, hookFailed, "deployment was submitted, but waiting was canceled while lifecycle hooks are pending", "", idle},
+		{"ready", time.Second, 200, ready, "<nil>", "Deployment ready", ansi.ProgramStateDone},
+		{"failed", time.Second, 200, session("2", v2, protocol.ReasonProgressDeadline), "session failed: ProgressDeadlineExceeded", "", ansi.ProgramStateError},
+		{"rejected", time.Second, 403, protocol.SessionResponse{}, "Forbidden", "Canceled", idle},
+		{"slow", time.Minute, 200, updated, "update outcome is unknown; check the installation before retrying", "", idle},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				production := tc.before
-				answer := func(w http.ResponseWriter, r *http.Request, interrupt bool) {
-					if interrupt {
-						cancel()
-						<-r.Context().Done()
-					}
-					if production.Revision == "" {
-						w.WriteHeader(tc.readStatus)
-					} else {
-						writeJSON(w, production)
-					}
-				}
 				h := newRunHarness(t)
-				h.control.on(func(w http.ResponseWriter, r *http.Request) { answer(w, r, false) }, protocol.ToolGetSession)
-				h.control.on(func(w http.ResponseWriter, r *http.Request) {
-					production = tc.after
-					answer(w, r, production.Operation == nil)
+				h.control.on(func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, session("1", "https://example.com/v1", "")) }, protocol.ToolGetSession)
+				h.control.on(func(w http.ResponseWriter, _ *http.Request) {
+					cancel()
+					time.Sleep(tc.after)
+					w.WriteHeader(tc.status)
+					writeJSON(w, tc.answer)
 				}, protocol.ToolUpdateSession)
-				h.control.on(func(w http.ResponseWriter, r *http.Request) { answer(w, r, true) }, protocol.ToolRetryLifecycle)
 				h.start(t)
 				tty := must(os.CreateTemp(t.TempDir(), "tty"))(t)
 				defer tty.Close()
@@ -475,7 +457,11 @@ func TestDeployCancellationReporting(t *testing.T) {
 				config.output, _ = newProgressOutput(io.Discard, io.Discard, false, false)
 				config.output.tty = tty
 				config.apps = must(config.manifest.selectApps([]string{"hosted=" + v2}))(t)
+				start := time.Now()
 				err := runDeploy(ctx, io.Discard, config)
+				if waited := time.Since(start); waited > 5*time.Second {
+					t.Errorf("deploy took %s to stop", waited)
+				}
 				config.output.finish(ctx, err, "Deployment ready")
 				if shown := testfiles.Read(t, "", tty.Name()); fmt.Sprint(err) != tc.want || !strings.Contains(shown, setProgramStatus("", cmp.Or(tc.shown, tc.want), tc.state)) {
 					t.Fatalf("err = %v, terminal = %q, want %q and %q", err, shown, tc.want, cmp.Or(tc.shown, tc.want))
@@ -483,6 +469,24 @@ func TestDeployCancellationReporting(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestDeployCanceledBeforeUpdate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		h := newRunHarness(t)
+		h.control.on(func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, protocol.SessionResponse{Revision: "1"}) }, protocol.ToolGetSession)
+		h.start(t)
+		stderr := &observedOutput{onWrite: func(text string) {
+			if strings.Contains(text, "hosted: deploying") {
+				cancel()
+			}
+		}}
+		if err := executeCommand(ctx, []string{"deploy", "hosted=https://example.com/mcp"}, nil, stderr, h.run); !errors.Is(err, context.Canceled) {
+			t.Fatalf("error = %v, want %v", err, context.Canceled)
+		}
+	})
 }
 
 func git(t *testing.T, dir string, args ...string) string {
