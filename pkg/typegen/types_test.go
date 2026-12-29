@@ -556,10 +556,11 @@ func TestCallerHasNoClientOfItsOwn(t *testing.T) {
 	t.Parallel()
 	app := pythonApp(t)
 	put(t, app, "server.py", "from holon.apps import apps\napp = object()\nasync def total() -> str:\n    return (await apps.orders.lookup(id='1'))['name']\n")
-	c := must(AppConsumer("web", app, true))(t)
+	// It may even be named like an app that it calls.
+	c := must(AppConsumer("orders", app, true))(t)
 	c.Sources = []Source{{Alias: "orders", Server: must(NewDocument(ordersMetadata()))(t)}}
 	ok(t, Generate(t.Context(), []Consumer{*c}, Options{}))
-	if index := read(t, app, "holon/apps/__init__.py"); !strings.Contains(index, "self.orders = ") || strings.Contains(index, "self.web = ") {
+	if index := read(t, app, "holon/apps/__init__.py"); !strings.Contains(index, "self.orders = Apps.orders(link, ") {
 		t.Fatalf("the clients of a project that serves nothing: %s", index)
 	}
 }

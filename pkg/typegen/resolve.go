@@ -503,7 +503,8 @@ func runGo(ctx context.Context, s *preparedSource) (*Served, error) {
 	return nil, fmt.Errorf("%s: %w\n%s\n%s", s.origin, err, strings.TrimSpace(stderr.String()), readingHint)
 }
 
-// servesNothing reports whether a server that answers has nothing at /mcp.
+// servesNothing reports whether the server at address answers an empty POST to /mcp as no MCP server does, which refuses it
+// as a bad request.
 func servesNothing(ctx context.Context, address string) bool {
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+address+"/mcp", nil)
 	if err != nil {
@@ -514,7 +515,7 @@ func servesNothing(ctx context.Context, address string) bool {
 		return false
 	}
 	defer response.Body.Close()
-	return response.StatusCode == http.StatusNotFound
+	return response.StatusCode < http.StatusBadRequest || response.StatusCode == http.StatusNotFound || response.StatusCode == http.StatusMethodNotAllowed
 }
 
 func listServer(ctx context.Context, address string) (*Served, error) {
@@ -780,6 +781,9 @@ func Findings(ctx context.Context, server Path, options Options) ([]Finding, err
 	toolingDir, remove := unpackedTooling()
 	defer remove()
 	served, err := runServer(ctx, toolingDir, source, options.defaults())
+	if errors.Is(err, ErrServesNothing) && descriptor != nil && descriptor.Binding {
+		return nil, ValidateBinding(nil)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1389,7 +1393,7 @@ func (p *preparer) readConsumer(c *preparedConsumer) (err error) {
 	unread := c.ServerUnread && c.server != nil
 	if s := c.server; s != nil {
 		s.clients = c.packages[s.target()]
-		if err := s.read(); p.generate && errors.Is(err, ErrServesNothing) {
+		if err := s.read(); p.generate && errors.Is(err, ErrServesNothing) && (s.server == nil || !s.server.Binding) {
 			c.server = nil
 		} else if err != nil {
 			return err

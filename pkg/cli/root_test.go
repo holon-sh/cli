@@ -379,7 +379,7 @@ func TestBindings(t *testing.T) {
 	standalone := t.TempDir()
 	testfiles.Write(t, standalone, map[string]string{"server.json": bindingDesc})
 	withoutUnbind, _, _ := strings.Cut(bindingServer, "@server.tool()\ndef unbind")
-	for server, wantErr := range map[string]bool{bindingServer: false, withoutUnbind: true} {
+	for server, wantErr := range map[string]bool{bindingServer: false, withoutUnbind: true, "value = 1\n": true} {
 		testfiles.Write(t, standalone, map[string]string{"server.py": server})
 		run(t, wantErr, "check", standalone)
 	}
@@ -492,13 +492,17 @@ func TestCheckRejectsMissingMcpServerPackage(t *testing.T) {
 func TestCheckOfAServerEntry(t *testing.T) {
 	goMod, goSum := testfiles.Read(t, "../..", "go.mod"), testfiles.Read(t, "../..", "go.sum")
 	python := "[project]\ndependencies = [\"mcp>=2.4\"]\n"
-	const listen = "package main\n\nimport (\n\t\"net/http\"\n\t\"os\"\n)\n\nfunc main() {\n\thttp.HandleFunc(\"/{$}\", func(http.ResponseWriter, *http.Request) {})\n\t_ = http.ListenAndServe(\"127.0.0.1:\"+os.Getenv(\"PORT\"), nil)\n}\n"
+	listen := func(pattern string) string {
+		return "package main\n\nimport (\n\t\"net/http\"\n\t\"os\"\n)\n\nfunc main() {\n\thttp.HandleFunc(\"" + pattern + "\", func(http.ResponseWriter, *http.Request) {})\n\t_ = http.ListenAndServe(\"127.0.0.1:\"+os.Getenv(\"PORT\"), nil)\n}\n"
+	}
 	for _, tc := range []struct {
 		name, prints, wantErr string
 		files                 map[string]string
 	}{
 		{name: "a Python web server that only calls apps", prints: "serves no MCP", files: map[string]string{"pyproject.toml": python, "server.py": "from mcp import Client\n\nclass Web:\n    @property\n    def server(self) -> object:\n        raise RuntimeError('no request')\n\nrequest = Web()\n"}},
-		{name: "a Go web server that only calls apps", prints: "serves no MCP", files: map[string]string{"go.mod": goMod, "go.sum": goSum, "server.go": listen}},
+		{name: "a Go web server with one page", prints: "serves no MCP", files: map[string]string{"go.mod": goMod, "go.sum": goSum, "server.go": listen("/{$}")}},
+		{name: "a Go web server that answers a GET of any path", prints: "serves no MCP", files: map[string]string{"go.mod": goMod, "go.sum": goSum, "server.go": listen("GET /")}},
+		{name: "a Go web server that answers everything", prints: "serves no MCP", files: map[string]string{"go.mod": goMod, "go.sum": goSum, "server.go": listen("/")}},
 		{name: "a server under a name that nothing runs", wantErr: "found orders", files: map[string]string{"pyproject.toml": python, "server.py": "from mcp.server import MCPServer\norders = MCPServer('orders')\n"}},
 		{name: "an app whose entry only imports it", files: map[string]string{"pyproject.toml": python, "server.py": "from shop.orders import server\n", "shop/orders.py": pythonServer}},
 		{name: "a web server under another name", wantErr: "declares no runtime", files: map[string]string{"pyproject.toml": python, "web.py": "raise RuntimeError('started')\n"}},
