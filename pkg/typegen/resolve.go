@@ -1408,7 +1408,7 @@ func (p *preparer) resolveSources(ctx context.Context, c *preparedConsumer) erro
 			return fmt.Errorf("%s: %s has no contract", c.Name, source.Server)
 		}
 		alias := cmp.Or(source.Alias, ServerKey(meta.Identity.Name))
-		if !appName.MatchString(alias) {
+		if !validAlias(alias) {
 			return fmt.Errorf("%s: cannot derive a client name from %q; write ALIAS=%s", c.Name, meta.Identity.Name, source.Server)
 		}
 		if prior, taken := aliases[alias]; taken {

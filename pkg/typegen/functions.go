@@ -10,10 +10,11 @@ import (
 	"go/parser"
 	"go/token"
 	"maps"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 func (t Tool) readOnly() bool {
@@ -32,276 +33,191 @@ func (c *Contract) functions(has func(Tool) bool) map[string]bool {
 	return names
 }
 
-var (
-	pythonMethods    = regexp.MustCompile(`(?m)^_METHODS: .* = (\{.*\})$`)
-	pythonDefSig     = regexp.MustCompile(`(?m)^    async def (\w+)\(self, /, ([^)]*)\) -> ([^:\n]+):`)
-	pythonImports    = regexp.MustCompile(`(?m)^(?:import|from) `)
-	pythonUnpackType = regexp.MustCompile(`(?:_typing\.)?Unpack\[(\w+)\]`)
-	pythonDocstring  = regexp.MustCompile(`(?ms)^    """.*?"""$`)
-)
-
 // pythonNames returns the method that flong wrote for each tool of a package. A tool whose name is taken has none.
 func (s slotFiles) pythonNames(pkg string) (methods map[string]string, err error) {
-	found := pythonMethods.FindSubmatch(s.files[pkg+"/"+pythonModule])
-	if found == nil {
-		return nil, fmt.Errorf("%s has no table of its methods", pkg)
+	_, table, _ := strings.Cut(string(s.files[pkg+"/"+pythonModule]), "\n_METHODS: ")
+	_, table, _ = strings.Cut(table, " = ")
+	if err := json.NewDecoder(strings.NewReader(table)).Decode(&methods); err != nil {
+		return nil, fmt.Errorf("%s has no table of its methods: %w", pkg, err)
 	}
-	return methods, json.Unmarshal(found[1], &methods)
+	return methods, nil
 }
 
-type pythonMethodSig struct {
-	name   string
-	params []string
-	ret    string
-}
-
-func parsePythonClass(stub, className string) (preamble string, sigs []pythonMethodSig, err error) {
-	preamble, body, ok := strings.Cut(stub, "\nclass "+className+":\n")
-	if !ok {
-		return "", nil, fmt.Errorf("class %s not found in stub", className)
-	}
-	byName := map[string]int{}
-	for _, m := range pythonDefSig.FindAllStringSubmatch(body, -1) {
-		name, params, ret := m[1], m[2], strings.TrimSpace(m[3])
-		if idx, exists := byName[name]; exists {
-			sigs[idx].params = append(sigs[idx].params, params)
-		} else {
-			byName[name] = len(sigs)
-			sigs = append(sigs, pythonMethodSig{name: name, params: []string{params}, ret: ret})
-		}
-	}
-	return preamble + "\n", sigs, nil
-}
-
-func pythonTypedDictField(preamble, className, field string) (string, bool) {
-	for range 8 {
-		alias := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(className) + `: (?:_typing\.)?TypeAlias = (\w+)\n`).FindStringSubmatch(preamble)
-		if alias == nil {
-			break
-		}
-		className = alias[1]
-	}
-	var found []string
-	if class := regexp.MustCompile(`(?m)^class ` + regexp.QuoteMeta(className) + `\([^)\n]*TypedDict[^)\n]*\):\n((?:(?:    .*)?\n)*)`).FindStringSubmatch(preamble); class != nil {
-		found = regexp.MustCompile(`(?m)^    ` + regexp.QuoteMeta(field) + `: (.+)$`).FindStringSubmatch(pythonDocstring.ReplaceAllString(class[1], ""))
-	} else {
-		found = regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(className) + ` = (?:_typing\.)?TypedDict\("` + regexp.QuoteMeta(className) + `", \{[^}\n]*"` + regexp.QuoteMeta(field) + `": ([^,}\n]+)`).FindStringSubmatch(preamble)
-	}
-	if found == nil {
-		return "", false
-	}
-	return strings.TrimSpace(found[1]), true
-}
-
-func prependPythonImports(source string, lines []string) string {
-	var add []string
-	for _, line := range lines {
-		if !strings.Contains(source, line) && !slices.Contains(add, line) {
-			add = append(add, line)
-		}
-	}
-	if len(add) == 0 {
-		return source
-	}
-	block := strings.Join(add, "\n") + "\n"
-	if at := pythonImports.FindStringIndex(source); at != nil {
-		return source[:at[0]] + block + source[at[0]:]
-	}
-	return block + source
-}
-
-func replacePythonOutputs(source string, replacements map[string]string) string {
-	before, after, ok := strings.Cut(source, "\nclass Outputs:\n")
-	if !ok {
-		return source
-	}
-	body, tail, hasTail := strings.Cut(after, "\nclass ")
-	for method, typ := range replacements {
-		re := regexp.MustCompile(`(?m)^(    ` + regexp.QuoteMeta(method) + `: (?:_typing\.)?TypeAlias = ).+$`)
-		body = re.ReplaceAllString(body, "${1}"+typ)
-	}
-	if hasTail {
-		tail = "\nclass " + tail
-	}
-	return before + "\nclass Outputs:\n" + body + tail
-}
-
-func writePythonOverloads(buf *strings.Builder, prefix, ret string, params []string) {
-	for _, p := range params {
-		if len(params) > 1 {
-			buf.WriteString("    @_typing.overload\n")
-		}
-		fmt.Fprintf(buf, "    %s(self, /, %s) -> %s: ...\n", prefix, p, ret)
-	}
-}
-
-// pythonClient rewrites a flong-generated Python package's stubs (and Outputs aliases) to expose unwrapped return types,
-// callable tool descriptors (.prepare, .watch, .start/.task), and standalone events from contract.Events.
-func (s slotFiles) pythonClient(pkg, alias, className string, contract *Contract, own bool) (map[string]pythonEvent, error) {
-	methods, err := s.pythonNames(pkg)
-	if err != nil {
-		return nil, err
-	}
-	byMethod := map[string]Tool{}
-	for _, t := range contract.Tools {
-		if m := methods[t.Name]; m != "" {
-			byMethod[m] = t
-		}
-	}
-	stubPath := pkg + "/" + pythonModule + "i"
-	preamble, toolSigs, err := parsePythonClass(string(s.files[stubPath]), className)
-	if err != nil {
-		return nil, err
-	}
-
-	var (
-		holonImports           = map[string]bool{}
-		stubOutputs, pyOutputs = map[string]string{}, map[string]string{}
-		valueAliases, attrs    []string
-		fromDot                []string
-		body                   strings.Builder
-		taken                  = map[string]bool{}
-		emittedEvents          = map[string]pythonEvent{}
-	)
-	for _, sig := range toolSigs {
-		taken[sig.name] = true
-	}
-	if !own && len(contract.Events) > 0 {
-		if err := s.add(pkg+"/events", alias, "the events of alias "+alias, contract.lists()[eventKind]); err != nil {
-			return nil, err
-		}
-		eventsClass := string(pythonClass.FindSubmatch(s.files[pkg+"/events/"+pythonModule])[1])
-		evMethods, err := s.pythonNames(pkg + "/events")
-		if err != nil {
-			return nil, err
-		}
-		eventByMethod := map[string]Event{}
-		for _, e := range contract.Events {
-			if m := evMethods[e.Name]; m != "" {
-				eventByMethod[m] = e
-			}
-		}
-		eventsPreamble, eventSigs, err := parsePythonClass(string(s.files[pkg+"/events/"+pythonModule+"i"]), eventsClass)
-		if err != nil {
-			return nil, err
-		}
-		for _, sig := range eventSigs {
-			ev := eventByMethod[sig.name]
-			emittedEvents[sig.name] = pythonEvent{Name: ev.Name, PayloadSchema: relaxSchema(ev.Payload)}
-			holonImports["Subscription as _Subscription"] = true
-			params := make([]string, len(sig.params))
-			variantHasSince := make([]bool, len(sig.params))
-			for i, p := range sig.params {
-				if m := pythonUnpackType.FindStringSubmatch(p); m != nil {
-					_, variantHasSince[i] = pythonTypedDictField(eventsPreamble, m[1], "since")
-				} else if strings.Contains(p, "**") {
-					variantHasSince[i] = true
-				}
-				p = pythonUnpackType.ReplaceAllString(p, "_typing.Unpack[_events.$1]")
-				params[i] = strings.ReplaceAll(p, "**arguments: object", "**arguments: _builtins.object")
-			}
-			fmt.Fprintf(&body, "\nclass _Event_%s:\n", sig.name)
-			writePythonOverloads(&body, "async def now", "_builtins.str", params)
-			overloaded := len(params) > 1 || slices.Contains(variantHasSince, false)
-			subRet := "_Subscription[_events.Outputs." + sig.name + "]"
-			for i, p := range params {
-				if overloaded {
-					body.WriteString("    @_typing.overload\n")
-				}
-				if variantHasSince[i] {
-					fmt.Fprintf(&body, "    def subscribe(self, _cursor: _builtins.str, /, %s) -> %s: ...\n", p, subRet)
-				} else {
-					fmt.Fprintf(&body, "    def subscribe(self, since: _builtins.str, /, %s) -> %s: ...\n", p, subRet)
-					body.WriteString("    @_typing.overload\n")
-					fmt.Fprintf(&body, "    def subscribe(self, /, *, since: _builtins.str, %s) -> %s: ...\n", p, subRet)
-				}
-			}
-			if !taken[sig.name] {
-				attrs = append(attrs, fmt.Sprintf("    %s: _Event_%s\n", sig.name, sig.name))
-			}
-		}
-		if len(emittedEvents) == 0 {
-			maps.DeleteFunc(s.files, func(path string, _ []byte) bool { return strings.HasPrefix(path, pkg+"/events/") })
-		}
-	}
-	for _, sig := range toolSigs {
-		tool := byMethod[sig.name]
-		out, stubOut := sig.ret, ""
-		switch tool.Returns {
-		case "void":
-			out, stubOut = "None", "None"
-		case "value":
-			valType, ok := pythonTypedDictField(preamble, sig.ret, "result")
-			if !ok {
-				return nil, fmt.Errorf("%s has no result field", sig.ret)
-			}
-			out, stubOut = valType, "_Out_"+sig.name
-			valueAliases = append(valueAliases, fmt.Sprintf("%s: _typing.TypeAlias = %s\n", stubOut, valType))
-			fromDot = append(fromDot, stubOut)
-		}
-		if stubOut != "" {
-			stubOutputs[sig.name], pyOutputs[sig.name] = stubOut, out
-		}
-		holonImports["ToolCall as _ToolCall"] = true
-		if own {
-			fmt.Fprintf(&body, "\nclass _Own_%s:\n", sig.name)
-			writePythonOverloads(&body, "def prepare", "_ToolCall["+out+"]", sig.params)
-			attrs = append(attrs, fmt.Sprintf("    %s: _Own_%s\n", sig.name, sig.name))
+// returned replaces each output that a server wraps in result with what a call returns.
+func returned(tools []Tool) []Tool {
+	tools = slices.Clone(tools)
+	for i, tool := range tools {
+		if tool.Returns == "" {
 			continue
 		}
-		if _, alsoEvent := emittedEvents[sig.name]; alsoEvent {
-			fmt.Fprintf(&body, "\nclass _Fn_%s(_Event_%s):\n", sig.name, sig.name)
+		value, _ := jsonschema.UnmarshalJSON(bytes.NewReader(tool.Output))
+		output, _ := value.(map[string]any)
+		properties, _ := output["properties"].(map[string]any)
+		result, _ := properties["result"].(map[string]any)
+		required, _ := output["required"].([]any)
+		maps.DeleteFunc(output, func(keyword string, _ any) bool { return keyword != "$defs" && keyword != "definitions" })
+		root := "#"
+		if slices.Contains(required, any("result")) {
+			maps.Copy(output, result)
 		} else {
-			fmt.Fprintf(&body, "\nclass _Fn_%s:\n", sig.name)
+			// The runtime returns None for a result that the server left out.
+			root, output["anyOf"] = "#/anyOf/0", []any{properties["result"], map[string]any{"type": "null"}}
 		}
-		writePythonOverloads(&body, "async def __call__", out, sig.params)
-		writePythonOverloads(&body, "def prepare", "_ToolCall["+out+"]", sig.params)
-		if tool.readOnly() {
-			holonImports["WatchStream as _WatchStream"] = true
-			writePythonOverloads(&body, "def watch", "_WatchStream["+out+"]", sig.params)
-		}
-		if contract.Tasks {
-			holonImports["Task as _Task"] = true
-			writePythonOverloads(&body, "async def start", "_Task["+out+"]", sig.params)
-			fmt.Fprintf(&body, "    def task(self, id: _builtins.str, /) -> _Task[%s]: ...\n", out)
-		}
-		attrs = append(attrs, fmt.Sprintf("    %s: _Fn_%s\n", sig.name, sig.name))
+		eachSchema(output, func(schema map[string]any) {
+			if ref, _ := schema["$ref"].(string); strings.HasPrefix(ref, "#/properties/result") {
+				schema["$ref"] = root + strings.TrimPrefix(ref, "#/properties/result")
+			}
+		})
+		tools[i].Output = json.RawMessage(encoded(output))
 	}
+	return tools
+}
 
-	stubImports := []string{"import builtins as _builtins", "import typing as _typing"}
-	if len(holonImports) > 0 {
-		stubImports = append(stubImports, "from holon.app import "+strings.Join(slices.Sorted(maps.Keys(holonImports)), ", "))
-	}
-	if len(emittedEvents) > 0 {
-		stubImports = append(stubImports, "from . import events as _events")
-	}
+// pythonStub is a stub that flong wrote: the types before its client class, and the class's methods.
+type pythonStub struct {
+	Types, Class string
+	Methods      []pythonMethod
+}
 
-	var outStub strings.Builder
-	outStub.WriteString(prependPythonImports(preamble, stubImports))
-	if len(valueAliases) > 0 {
-		outStub.WriteString("\n" + strings.Join(valueAliases, ""))
-	}
-	outStub.WriteString(body.String())
-	fmt.Fprintf(&outStub, "\nclass %s:\n", className)
-	if !own {
-		outStub.WriteString("    def __init__(self, caller: Caller) -> None: ...\n")
-	}
-	if len(attrs) == 0 && own {
-		outStub.WriteString("    pass\n")
-	}
-	outStub.WriteString(strings.Join(attrs, ""))
-	s.files[stubPath] = []byte(outStub.String())
+// pythonMethod holds the parameters of each overload of a method.
+type pythonMethod struct {
+	Name      string
+	Overloads []string
+}
 
-	if len(stubOutputs) > 0 {
-		var clientImports []string
-		if len(fromDot) > 0 {
-			clientImports = []string{"from . import " + strings.Join(fromDot, ", ")}
+func (s slotFiles) pythonStub(pkg string) (stub pythonStub) {
+	types, client, _ := strings.Cut(string(s.files[pkg+"/"+pythonModule+"i"]), ":\n    def __init__(self, caller: Caller) -> None: ...\n")
+	at := strings.LastIndex(types, "class ")
+	stub.Types, stub.Class = strings.TrimPrefix(types[:at], "# "+flongHeader+"\n\n"), strings.TrimPrefix(types[at:], "class ")
+	for line := range strings.Lines(client) {
+		if signature, ok := strings.CutPrefix(line, "    async def "); ok {
+			name, parameters, _ := strings.Cut(signature, "(self, ")
+			parameters, _, _ = strings.Cut(parameters, ")")
+			i := slices.IndexFunc(stub.Methods, func(m pythonMethod) bool { return m.Name == name })
+			if i < 0 {
+				i, stub.Methods = len(stub.Methods), append(stub.Methods, pythonMethod{Name: name})
+			}
+			stub.Methods[i].Overloads = append(stub.Methods[i].Overloads, parameters)
 		}
-		clientPath, pyPath := pkg+"/client.pyi", pkg+"/"+pythonModule
-		s.files[clientPath] = []byte(replacePythonOutputs(prependPythonImports(string(s.files[clientPath]), clientImports), stubOutputs))
-		s.files[pyPath] = []byte(replacePythonOutputs(string(s.files[pyPath]), pyOutputs))
 	}
-	return emittedEvents, nil
+	return stub
+}
+
+// Def writes a method that takes what m takes.
+func (m pythonMethod) Def(head, returns string) string {
+	var out strings.Builder
+	for _, parameters := range m.Overloads {
+		if len(m.Overloads) > 1 {
+			out.WriteString("    @_typing.overload\n")
+		}
+		fmt.Fprintf(&out, "    %s(self, %s) -> %s: ...\n", head, parameters, returns)
+	}
+	return out.String()
+}
+
+// Subscribe writes m with a cursor before its arguments. It also takes the cursor as since, unless that is an argument.
+func (s pythonStub) Subscribe(m pythonMethod) string {
+	var overloads []string
+	for _, parameters := range m.Overloads {
+		overloads = append(overloads, "_cursor: _builtins.str, "+parameters)
+		if _, unpacked, named := strings.Cut(parameters, "Unpack["); named && !s.declares(strings.TrimSuffix(unpacked, "]"), "since") {
+			overloads = append(overloads, strings.Replace(parameters, "/, ", "/, *, since: _builtins.str, ", 1))
+		}
+	}
+	return pythonMethod{Overloads: overloads}.Def("def subscribe", "_Subscription[Outputs."+m.Name+"]")
+}
+
+// declares reports whether the TypedDict called name has a field, in either of the forms that flong writes one in.
+func (s pythonStub) declares(name, field string) bool {
+	_, call, _ := strings.Cut(s.Types, "\n"+name+" = ")
+	call, _, _ = strings.Cut(call, "\n")
+	_, class, _ := strings.Cut(s.Types, "\nclass "+name+"(")
+	_, class, _ = strings.Cut(class, "\n")
+	for line := range strings.Lines(class) {
+		if strings.HasPrefix(line, "    "+field+": ") {
+			return true
+		}
+		if line != "\n" && !strings.HasPrefix(line, " ") {
+			break
+		}
+	}
+	return strings.Contains(call, strconv.Quote(field)+": ")
+}
+
+const pythonStubHead = `{{.Types}}import builtins as _builtins
+import typing as _typing
+from holon.app import Subscription as _Subscription, Task as _Task, ToolCall as _ToolCall, WatchStream as _WatchStream
+`
+
+var (
+	pythonEvents = parseTemplate(pythonStubHead+`{{range .Methods}}
+class _Event_{{.Name}}:
+{{.Def "async def now" "_builtins.str"}}{{$.Subscribe .}}{{end}}
+class {{.Class}}:
+    def __init__(self, caller: Caller) -> None: ...
+{{range .Methods}}    {{.Name}}: _Event_{{.Name}}
+{{end}}`, encoded)
+
+	pythonTools = parseTemplate(pythonStubHead+`{{if .Events}}from . import events as _events
+{{end}}{{range .Methods}}{{$output := printf "Outputs.%s" .Name}}
+class _Fn_{{.Name}}{{if (index $.Events .Name).Name}}(_events._Event_{{.Name}}){{end}}:
+{{if not $.Own}}{{.Def "async def __call__" $output}}{{end}}{{.Def "def prepare" (printf "_ToolCall[%s]" $output)}}
+{{- if index $.Reads .Name}}{{.Def "def watch" (printf "_WatchStream[%s]" $output)}}{{end}}
+{{- if $.Tasks}}{{.Def "async def start" (printf "_Task[%s]" $output)}}    def task(self, id: _builtins.str, /) -> _Task[{{$output}}]: ...
+{{end}}{{end}}
+class {{.Class}}:
+    def __init__(self, caller: Caller) -> None: ...
+{{range .Methods}}    {{.Name}}: _Fn_{{.Name}}
+{{end}}{{range $name, $event := .Events}}{{if not (index $.Tools $name)}}    {{$name}}: _events._Event_{{$name}}
+{{end}}{{end}}`, encoded)
+)
+
+// pythonClient generates the package of an app's tools, which are objects to call, prepare, watch or start, and that of
+// its events. It returns the events by the names they have there.
+func (s slotFiles) pythonClient(pkg, alias string, contract *Contract, own bool) (class string, events map[string]pythonEvent, err error) {
+	if err := s.add(pkg, alias, "the tools of alias "+alias, returned(contract.Tools)); err != nil {
+		return "", nil, err
+	}
+	names, err := s.pythonNames(pkg)
+	if err != nil {
+		return "", nil, err
+	}
+	stub := struct {
+		pythonStub
+		Own, Tasks   bool
+		Tools, Reads map[string]bool
+		Events       map[string]pythonEvent
+	}{s.pythonStub(pkg), own, contract.Tasks && !own, map[string]bool{}, map[string]bool{}, map[string]pythonEvent{}}
+	wrapped := map[string]map[string]json.RawMessage{}
+	for _, tool := range contract.Tools {
+		stub.Tools[names[tool.Name]], stub.Reads[names[tool.Name]] = true, tool.readOnly() && !own
+		if tool.Returns != "" {
+			wrapped[tool.Name] = map[string]json.RawMessage{"outputSchema": relaxSchema(tool.Output)}
+		}
+	}
+	if !own && len(contract.Events) > 0 {
+		within := pkg + "/events"
+		if err := s.add(within, alias, "the events of alias "+alias, contract.lists()[eventKind]); err != nil {
+			return "", nil, err
+		}
+		names, err := s.pythonNames(within)
+		if err != nil {
+			return "", nil, err
+		}
+		for _, event := range contract.Events {
+			if name := names[event.Name]; name != "" {
+				stub.Events[name] = pythonEvent{Name: event.Name, PayloadSchema: relaxSchema(event.Payload)}
+			}
+		}
+		s.write(within+"/"+pythonModule+"i", pythonEvents, s.pythonStub(within))
+	}
+	s.write(pkg+"/"+pythonModule+"i", pythonTools, stub)
+	if len(wrapped) > 0 {
+		// The runtime checks what a server sends, which holds the returned value in result.
+		module := pkg + "/" + pythonModule
+		s.files[module] = fmt.Appendf(s.files[module], "\n_WRAPPED = _json.loads(%s)\nTOOLS = [{**tool, **_WRAPPED.get(tool[\"name\"], {})} for tool in TOOLS]\n", encoded(encoded(wrapped)))
+	}
+	return stub.Class, stub.Events, nil
 }
 
 // goFunction is a method of a generated Client. Struct is the output of flong's method if Output is its Result alone.
@@ -315,7 +231,7 @@ var goFunctions = parseTemplate(`package {{.Package}}
 import (
 	"cmp"
 	"context"
-	{{if or .JSON .Tasks .Events}}"encoding/json"{{end}}
+	"encoding/json"
 	{{if or .Reads .Events}}"iter"{{end}}
 	{{if or .Tasks .Events}}"reflect"{{end}}
 	"strings"
@@ -323,6 +239,8 @@ import (
 	holon "`+GoRuntimeModule+`"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+var _ json.RawMessage // the type of a value may need the package
 
 // Connect opens a Client for the {{.Alias}} dependency.
 func Connect(ctx context.Context, opts ...holon.ConnectOption) (*Client, error) {
@@ -572,7 +490,7 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 	moved := map[string]bool{}
 	data := struct {
 		Package, Alias                  string
-		JSON, NeedVoid                  bool
+		NeedVoid                        bool
 		Unwrapped, Tasks, Reads, Events []goFunction
 	}{Package: client.Name.Name, Alias: alias}
 
@@ -616,10 +534,6 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 		}
 		method.Wire = wire
 		data.Events = append(data.Events, method)
-	}
-	for _, m := range data.Unwrapped {
-		// The tags of a struct may name anything.
-		data.JSON = data.JSON || strings.Contains(jsonToken.ReplaceAllString(m.Output, ""), "json.")
 	}
 	if len(moved) > 0 {
 		var err error
