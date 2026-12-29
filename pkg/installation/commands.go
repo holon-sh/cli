@@ -15,6 +15,7 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
+	"unicode"
 
 	"github.com/spf13/cobra"
 	"go.yaml.in/yaml/v4"
@@ -270,6 +271,13 @@ func withScope(cmd *cobra.Command, run func(*cobra.Command, []string, configurat
 	return cmd
 }
 
+func (scope configurationScope) session() string {
+	if scope == protocol.ProductionName {
+		return ""
+	}
+	return string(scope)
+}
+
 func (scope configurationScope) label() string {
 	switch scope {
 	case protocol.ProductionName:
@@ -291,11 +299,7 @@ func newValuesCommand(config *commandConfig, kind, sample string, set *cobra.Com
 			if !protocol.ValidEnvName(variable) {
 				return fmt.Errorf("invalid variable name %q", variable)
 			}
-			session := string(scope)
-			if scope == protocol.ProductionName {
-				session = ""
-			}
-			req := protocol.VariableRequest{Session: session, Apps: []string{app}, Kind: kind, Variable: variable}
+			req := protocol.VariableRequest{Session: scope.session(), Apps: []string{app}, Kind: kind, Variable: variable}
 			var input any = req
 			tool, verb := protocol.ToolDeleteValue, "Deleted"
 			if value != nil {
@@ -318,7 +322,40 @@ func newValuesCommand(config *commandConfig, kind, sample string, set *cobra.Com
 			})
 		})
 	}
+	list := withScope(&cobra.Command{
+		Use: "list [APP]", Short: "list " + kind + " values", Args: cobra.MaximumNArgs(1),
+		Example: scopedExample("List the "+kind+" values for development", "holon "+kind+" list"),
+	}, func(cmd *cobra.Command, args []string, scope configurationScope) error {
+		if len(args) > 0 && !protocol.ValidAppName(args[0]) {
+			return fmt.Errorf("invalid app name %q", args[0])
+		}
+		return withClient(cmd, config, func(manager *Client) error {
+			var listed protocol.ConfigValues
+			if err := manager.Call(cmd.Context(), ControlPlane(string(scope)), protocol.ToolListValues, struct{}{}, &listed); err != nil {
+				return err
+			}
+			row := func(cols ...string) string {
+				if kind != "config" {
+					cols = slices.Delete(cols, 3, 4)
+				}
+				for i, c := range cols {
+					if strings.ContainsFunc(c, unicode.IsControl) {
+						cols[i] = strconv.Quote(c)
+					}
+				}
+				return strings.Join(cols, "\t")
+			}
+			return writeTable(cmd.OutOrStdout(), row("SCOPE", "APP", "VARIABLE", "VALUE", "UPDATED", "UPDATED BY"), func(table io.Writer) {
+				for _, v := range listed.Values {
+					if v.Kind == kind && (len(args) == 0 || slices.Contains(v.Apps, args[0])) && (scope == "" || v.Session == scope.session()) {
+						_, _ = fmt.Fprintln(table, row(cmp.Or(v.Session, string(scope), "development"), cmp.Or(strings.Join(v.Apps, ","), "-"), v.Variable, *cmp.Or(v.Value, new("")), cmp.Or(v.UpdatedAt, "-"), cmp.Or(v.UpdatedBy, "-")))
+					}
+				}
+			})
+		})
+	})
 	return commandGroup(kind, "Manage the "+kind+" values each app receives",
+		list,
 		action(set, value),
 		action(&cobra.Command{
 			Use: "delete APP VARIABLE", Short: "delete a " + kind + " value of an app", Args: cobra.ExactArgs(2),
@@ -403,7 +440,13 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 					}
 					now := time.Now()
 					var notices []string
-					err = writeTable(cmd.OutOrStdout(), "SESSION\tEXPIRES\tAPP\tURL\tSOURCE\tACCESS\tEGRESS\tRESTRICTED", func(table io.Writer) {
+					env := func(prod bool) string {
+						if prod {
+							return "prod"
+						}
+						return "dev"
+					}
+					err = writeTable(cmd.OutOrStdout(), "SESSION\tENV\tEXPIRES\tAPP\tURL\tSOURCE\tACCESS\tEGRESS\tRESTRICTED", func(table io.Writer) {
 						for _, s := range sessions {
 							notices = append(notices, s.Compute.lines("")...)
 							expires := "-"
@@ -411,7 +454,7 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 								expires = strings.TrimSuffix(max(expiry.Sub(now), time.Minute).Round(time.Minute).String(), "0s")
 							}
 							if len(s.Apps) == 0 {
-								_, _ = fmt.Fprintf(table, "%s\t%s\t-\n", s.Name, expires)
+								_, _ = fmt.Fprintf(table, "%s\t%s\t%s\t-\n", s.Name, env(s.Name == protocol.ProductionName), expires)
 								continue
 							}
 							for _, app := range s.Apps {
@@ -419,7 +462,7 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 								if i := slices.IndexFunc(s.Endpoints, func(e protocol.SessionEndpoint) bool { return e.Name == app.Name }); i >= 0 {
 									url = s.Endpoints[i].URL
 								}
-								_, _ = fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", s.Name, expires, app.Name, url,
+								_, _ = fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", s.Name, env(s.Name == protocol.ProductionName || app.Inherited), expires, app.Name, url,
 									appSource(app), accessSummary(app.Access), egressSummary(app), deniedEgress(s.SessionResponse, app.Name))
 							}
 						}
