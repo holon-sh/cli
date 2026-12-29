@@ -201,35 +201,35 @@ func newDevCommand(config *commandConfig) *cobra.Command {
 }
 
 func newLogsCommand(config *commandConfig) *cobra.Command {
-	var since string
+	var request logsRequest
 	var follow bool
 	cmd := withScope(&cobra.Command{
 		Use: "logs [APP]", Short: "Show what apps write to stdout and stderr, and each MCP call", Args: cobra.MaximumNArgs(1),
 		Long:    "Show what an app, or every app, writes to stdout and stderr, with Holon's record of each MCP call. " + singleDevelopmentSession,
-		Example: "  # The development session's logs\n  holon logs chat\n\n  # Production, from the last hour on, then as they arrive\n  holon logs chat --env prod --since 1h -f\n\n  # Every app in one development session\n  holon logs --session my-session",
+		Example: "  # The development session's logs\n  holon logs chat\n\n  # Production, from the last hour on, then as they arrive\n  holon logs chat --env prod --since 1h -f\n\n  # Filter by trace ID or substring\n  holon logs chat --trace 0123456789abcdef0123456789abcdef --text timeout\n\n  # Every app in one development session\n  holon logs --session my-session",
 	}, func(cmd *cobra.Command, _ []string, scope configurationScope) error {
+		if request.Limit < 1 {
+			return errors.New("--limit must be at least 1")
+		}
 		return withClient(cmd, config, func(manager *Client) error {
-			input := protocol.SessionLogsRequest{Session: string(scope), App: cmd.Flags().Arg(0), Since: since}
+			request.Session, request.App = string(scope), cmd.Flags().Arg(0)
 			if scope == "" {
-				session, err := developmentSession(cmd.Context(), manager, input.App)
+				session, err := developmentSession(cmd.Context(), manager, request.App)
 				if err != nil {
 					return err
 				}
-				input.Session = session.Name
+				request.Session = session.Name
 			}
-			if follow {
-				return manager.StreamLogs(cmd.Context(), input, cmd.OutOrStdout())
-			}
-			var logs protocol.SessionLogs
-			if err := manager.Call(cmd.Context(), ControlPlane(input.Session), protocol.ToolGetLogs, input, &logs); err != nil {
-				return err
-			}
-			_, err := writeLogs(cmd.OutOrStdout(), logs.Records, nil)
-			return err
+			return manager.logs(cmd.Context(), request, follow, cmd.OutOrStdout(), cmd.ErrOrStderr())
 		})
 	})
-	cmd.Flags().StringVar(&since, "since", "", "Start this duration ago or at this RFC 3339 time (default 15m)")
+	cmd.Flags().StringVar(&request.Since, "since", "", "Start this duration ago or at this RFC 3339 time (default 15m)")
+	cmd.Flags().StringVar(&request.Before, "before", "", "Read records strictly before this RFC 3339 time")
+	cmd.Flags().IntVar(&request.Limit, "limit", maxLogPage, "Maximum number of log records to return")
+	cmd.Flags().StringVar(&request.TraceID, "trace", "", "Show only records for this trace ID")
+	cmd.Flags().StringVar(&request.Text, "text", "", "Show only records whose body contains this text")
 	cmd.Flags().BoolVarP(&follow, "follow", "f", false, "Keep showing logs as they arrive")
+	cmd.MarkFlagsMutuallyExclusive("follow", "before")
 	return cmd
 }
 

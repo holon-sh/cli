@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -18,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/opencontainers/go-digest"
@@ -36,6 +38,8 @@ const (
 	sessionWait     = 30 * time.Second
 	logPoll         = time.Second
 	logOverlap      = 10 * time.Second
+	maxLogPage      = 1000
+	maxLogPageBytes = 64 << 10 // in total of the bodies, cut between UTF-8 characters
 	deployingApps   = "Deploying apps"
 	progressItemsID = "holon/items"
 )
@@ -456,63 +460,83 @@ func (m *Client) pages(ctx context.Context, session protocol.SessionResponse) ([
 	return slices.DeleteFunc(pages, func(p protocol.SessionEndpoint) bool { return p.Name == "" }), nil
 }
 
+type logsRequest struct {
+	protocol.SessionLogsRequest
+	Before string `json:"before,omitempty"`
+	Limit  int    `json:"limit,omitempty"`
+}
+
 func (m *Client) StreamLogs(ctx context.Context, input protocol.SessionLogsRequest, stdout io.Writer) error {
-	request := struct {
-		protocol.SessionLogsRequest
-		Before string `json:"before,omitempty"`
-		Limit  int    `json:"limit"`
-	}{SessionLogsRequest: input, Limit: 1000}
+	return m.logs(ctx, logsRequest{SessionLogsRequest: input, Limit: maxLogPage}, true, stdout, io.Discard)
+}
+
+// logs prints the newest logs, up to the request's limit, and to follow also every later one.
+func (m *Client) logs(ctx context.Context, request logsRequest, follow bool, stdout, stderr io.Writer) error {
+	limit := request.Limit
 	var newest time.Time
-	start, _ := time.Parse(time.RFC3339, input.Since)
-	if age, err := time.ParseDuration(cmp.Or(input.Since, "15m")); err == nil {
+	start, _ := time.Parse(time.RFC3339, request.Since)
+	if age, err := time.ParseDuration(cmp.Or(request.Since, "15m")); err == nil {
 		start = time.Now().Add(-age)
 	}
 	if !start.IsZero() {
 		request.Since = start.Format(time.RFC3339Nano)
 	}
 	printed := map[string]time.Time{}
-	unread := func(token string) ([]protocol.LogRecord, error) {
-		var records []protocol.LogRecord
-		for request.Before = ""; ; {
+	unread := func(token string) (records []protocol.LogRecord, omitted time.Time, err error) {
+		for request := request; ; {
+			request.Limit = min(limit-len(records), maxLogPage-1) + 1
 			var logs protocol.SessionLogs
-			if err := m.callTool(ctx, token, ControlPlane(input.Session), protocol.ToolGetLogs, request, &logs); err != nil {
-				return nil, err
+			if err := m.callTool(ctx, token, ControlPlane(request.Session), protocol.ToolGetLogs, request, &logs); err != nil {
+				return nil, omitted, err
 			}
-			page := logs.Records
-			joined := newest.IsZero() || len(page) == 0 || slices.ContainsFunc(page, func(r protocol.LogRecord) bool {
-				_, seen := printed[logKey(r)]
-				return seen
-			})
-			if !joined {
-				at, err := time.Parse(time.RFC3339Nano, page[0].Time)
-				if reread := at.Add(time.Nanosecond).Format(time.RFC3339Nano); err == nil && len(page) > 1 && reread != request.Before {
-					request.Before, page = reread, page[1:]
-				} else {
-					request.Before = page[0].Time
+			page, size := logs.Records, 0
+			for _, r := range page {
+				size += len(r.Body)
+			}
+			if extra := len(page) + len(records) - limit; extra > 0 {
+				omitted, err := time.Parse(time.RFC3339Nano, page[extra-1].Time)
+				return append(page[extra:], records...), omitted, err
+			}
+			full := len(page) == request.Limit || size > maxLogPageBytes-utf8.UTFMax
+			if full {
+				// A full page can lack logs of its oldest time, or the start of one, so the next page reads that time again.
+				before, _ := time.Parse(time.RFC3339Nano, page[0].Time)
+				if i := slices.IndexFunc(page, func(r protocol.LogRecord) bool { return r.Time != page[0].Time }); i > 0 {
+					page, before = page[i:], before.Add(time.Nanosecond)
 				}
+				request.Before = before.Format(time.RFC3339Nano)
 			}
-			if records = append(page, records...); joined {
-				return records, nil
+			records = append(page, records...)
+			if !full || slices.ContainsFunc(page, func(r protocol.LogRecord) bool { _, seen := printed[logKey(r)]; return seen }) {
+				return records, omitted, nil
 			}
 		}
 	}
 	for delay := logPoll; ; {
 		var records []protocol.LogRecord
+		var omitted time.Time
 		token, err := m.bearerToken(ctx, "")
 		if err == nil {
-			records, err = unread(token)
+			records, omitted, err = unread(token)
 		} else if !errors.Is(err, errRefreshFailed) {
 			return err
 		}
-		if status := HTTPStatus(err); status != 0 && status < http.StatusInternalServerError || errors.Is(err, errMalformedResponse) || errors.Is(err, clientutil.ErrContentTooLarge) {
+		if status := HTTPStatus(err); err != nil && !follow || status != 0 && status < http.StatusInternalServerError || errors.Is(err, errMalformedResponse) || errors.Is(err, clientutil.ErrContentTooLarge) {
 			return err
 		}
 		delay = min(2*delay, 30*time.Second)
 		if err == nil {
 			at, err := writeLogs(stdout, records, printed)
-			if err != nil {
+			if !omitted.IsZero() {
+				start = omitted.Add(time.Nanosecond)
+				before := start.Format(time.RFC3339Nano)
+				_, _ = fmt.Fprintf(stderr, "Showing the newest %d logs; older logs exist before %s. Pass --since %s --before %s or increase --limit.\n",
+					len(records), before, request.Since, before)
+			}
+			if err != nil || !follow {
 				return err
 			}
+			limit = math.MaxInt
 			if delay = logPoll; at.After(newest) {
 				newest = at
 				since := newest.Add(-logOverlap)
@@ -556,9 +580,7 @@ func writeLogs(out io.Writer, records []protocol.LogRecord, printed map[string]t
 		if at.After(newest) {
 			newest = at
 		}
-		if printed != nil {
-			printed[key] = at
-		}
+		printed[key] = at
 		lines.WriteString(logLine(r))
 	}
 	if lines.Len() == 0 {

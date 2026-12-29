@@ -502,6 +502,7 @@ func TestAppCommands(t *testing.T) {
 			{args: []string{"secret", "set", "alpha", "API_KEY"}, stdin: "sensitive\n\n", wantErr: true},
 			{args: []string{"logs", "alpha", "--env", "prod"}, output: []string{local + " alpha " + traceback + " trace_id=aaaa\n"}},
 			{args: []string{"logs"}, wantErr: true, errContains: []string{"s-one", "s-two"}},
+			{args: []string{"logs", "--limit", "0"}, wantErr: true, errContains: []string{"--limit must be at least 1"}},
 			{args: []string{"app", "list", "--session", "s-two"}, output: []string{"s-two dev - draft - source public", "s-two prod - hf - remote huggingface.co public huggingface.co:443"}},
 			{args: []string{"app", "list", "--env", "prod"}, output: []string{"production prod - weather - image registry.example/weather@"}},
 		} {
