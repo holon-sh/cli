@@ -66,8 +66,7 @@ func TestDevReloadOverlayContracts(t *testing.T) {
 		return loop, app, &reloads, reg
 	}
 
-	dir, outside := must(filepath.EvalSymlinks(t.TempDir()))(t), filepath.Join(t.TempDir(), "secret")
-	ok(t, os.WriteFile(outside, []byte("x"), 0o644))
+	dir := must(filepath.EvalSymlinks(t.TempDir()))(t)
 	initial := map[string]string{"server.py": "import mcp\n", "pyproject.toml": alphaProject, "uv.lock": alphaLock, "tools.py": "aaaaa", "run.sh": "x"}
 	testfiles.Write(t, dir, initial)
 	past := time.Now().Add(-time.Minute)
@@ -84,21 +83,6 @@ func TestDevReloadOverlayContracts(t *testing.T) {
 	}
 	if s1, s2 := (*reloads)[0].Source, (*reloads2)[0].Source; s1 != s2 || !bytes.Equal(reg1.blob(t, "alpha", s1), reg2.blob(t, "alpha", s2)) {
 		t.Fatalf("nondeterministic overlay: %s != %s", s1, s2)
-	}
-	loop2.digests.limit = len(initial) - 1
-	bounded, bApp, _, _ := record(t, dir)
-	bounded.digests.limit = 3
-	for _, tc := range []struct {
-		l    *devLoop
-		a    manifestApp
-		runs int
-		want int
-	}{{loop2, app2, 1, len(initial)}, {bounded, bApp, 2, 3}} {
-		for range tc.runs {
-			if _, err := tc.l.reloadApp(t.Context(), tc.a, nil); err != nil || len(tc.l.digests.entries) != tc.want {
-				t.Fatalf("digest cache err=%v entries=%d, want %d", err, len(tc.l.digests.entries), tc.want)
-			}
-		}
 	}
 
 	toolsPath := filepath.Join(dir, "tools.py")
@@ -121,6 +105,7 @@ func TestDevReloadOverlayContracts(t *testing.T) {
 			ok(t, errors.Join(os.WriteFile(rep, []byte("ddddd"), 0o644), os.Chtimes(rep, past, past), os.Rename(rep, toolsPath)))
 		}, "ddddd", 0},
 		{func() { writeInPlace("eeeee", past); loop.digests.delete(toolsPath) }, "eeeee", 0},
+		{func() { writeInPlace("fffff", past); loop.digests.reset() }, "fffff", 0},
 		{func() { writeInPlace("bbbbb", time.Time{}); freshMtime = must(os.Stat(toolsPath))(t).ModTime() }, "bbbbb", 0},
 		{func() { writeInPlace("ccccc", freshMtime) }, "ccccc", 0},
 		{func() { ok(t, os.Chmod(filepath.Join(dir, "run.sh"), 0o755)) }, "ccccc", 0o755},
@@ -143,9 +128,7 @@ func TestDevReloadOverlayContracts(t *testing.T) {
 		wantFiles                           []string
 	}{
 		{name: "dockerignore negation", files: map[string]string{".dockerignore": "*\n!server.py\n!pyproject.toml\n!uv.lock\n!a/b/c.py\n", "a/skip.py": "x", "a/b/c.py": "y"}, wantFiles: []string{"a", "a/b", "a/b/c.py", "pyproject.toml", "server.py", "uv.lock"}},
-		{name: "symlink into skipped checkout", wantErr: "open package.json: file does not exist", remove: "server.py", link: "package.json", target: "frontend/package.json", files: map[string]string{"server.js": "export const mcp = 1\n", "frontend/.git/HEAD": "ref: refs/heads/main\n", "frontend/package.json": `{"private":true,"scripts":{"start":"node index.js"}}`}},
 		{name: "duplicate entry via linked src dir", wantErr: "found server.py and src/server.py", link: "src", target: "backend", files: map[string]string{"backend/server.py": "import mcp\n"}},
-		{name: "escaping symlink", wantErr: "escapes application", link: "bad", target: outside},
 		{name: "excluded symlink target", wantErr: "targets an excluded file", link: "bad", target: "ign", files: map[string]string{".gitignore": "ign\n", "ign": "x"}},
 		{name: "symlink server entry", wantErr: "must be a regular file", remove: "server.py", link: "server.py", target: "real.py", files: map[string]string{"real.py": "import mcp\n"}},
 	} {

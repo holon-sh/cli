@@ -69,13 +69,19 @@ type digestCache struct {
 	mu      sync.RWMutex
 	entries map[string]cachedDigest
 	gen     uint64
-	limit   int
 }
 
 func (c *digestCache) delete(p string) {
 	c.mu.Lock()
 	c.gen++
 	delete(c.entries, p)
+	c.mu.Unlock()
+}
+
+func (c *digestCache) reset() {
+	c.mu.Lock()
+	c.gen++
+	clear(c.entries)
 	c.mu.Unlock()
 }
 
@@ -176,16 +182,15 @@ func resolveRegulars(ctx context.Context, cache *digestCache, items []pendingFil
 	if cache.gen != gen {
 		return nil
 	}
-	limit := cmp.Or(cache.limit, digestCacheLimit)
+	if cache.entries == nil {
+		cache.entries = make(map[string]cachedDigest, min(len(items), digestCacheLimit))
+	}
 	for i := range items {
 		if !items[i].cacheable {
 			continue
 		}
-		if cache.entries == nil {
-			cache.entries = make(map[string]cachedDigest, min(len(items), limit))
-		}
 		p := items[i].path
-		if _, exists := cache.entries[p]; !exists && len(cache.entries) >= limit {
+		if _, exists := cache.entries[p]; !exists && len(cache.entries) >= digestCacheLimit {
 			for k := range cache.entries {
 				delete(cache.entries, k)
 				break

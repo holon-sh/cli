@@ -195,18 +195,19 @@ func (w *devWatcher) run() {
 	events, errs := w.watcher.events()
 	// Editor backups, vim's write test and swap files, Emacs locks/auto-saves, and JetBrains temp copies are ignored.
 	editorPatterns := []string{"*~", "4913", ".*.sw?", ".#*", "#*#", "*___jb_*"}
+	const changeOps = fsnotify.Write | fsnotify.Create | fsnotify.Remove | fsnotify.Rename
 	for {
 		select {
 		case event, ok := <-events:
 			if !ok {
 				return
 			}
-			if !event.Has(fsnotify.Write | fsnotify.Create | fsnotify.Remove | fsnotify.Rename | fsnotify.Chmod) {
+			if !event.Has(changeOps | fsnotify.Chmod) {
 				continue
 			}
 			p := canonicalFile(filepath.Clean(event.Name))
 			w.digests.delete(p)
-			if !event.Has(fsnotify.Write | fsnotify.Create | fsnotify.Remove | fsnotify.Rename) {
+			if !event.Has(changeOps) {
 				continue
 			}
 			if slices.ContainsFunc(editorPatterns, func(pat string) bool { m, _ := filepath.Match(pat, filepath.Base(p)); return m }) {
@@ -250,6 +251,9 @@ func (w *devWatcher) run() {
 		case err, ok := <-errs:
 			if !ok {
 				return
+			}
+			if errors.Is(err, fsnotify.ErrEventOverflow) {
+				w.digests.reset()
 			}
 			w.output.problem("file watcher", err)
 		}
@@ -760,6 +764,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	if err != nil {
 		return false, err
 	}
+	root := app.Path
 	staged, err := stageDevSource(ctx, app, prepared, own == d.contracts[app.Name].served, &d.digests)
 	if err != nil {
 		return false, err
@@ -799,7 +804,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	delete(d.sent, app.Name)
 	result, err := d.send(ctx, app.Name, files, &reload)
 	if err != nil {
-		if targets, _ := typegen.DeclaredTargets(app.Path); own == d.contracts[app.Name].served && reload.Page && reload.Mount == "" && last.started != fp && slices.Contains(targets, typegen.TargetUI) {
+		if targets, _ := typegen.DeclaredTargets(root); own == d.contracts[app.Name].served && reload.Page && reload.Mount == "" && last.started != fp && slices.Contains(targets, typegen.TargetUI) {
 			_, alone := d.reloadApp(ctx, app, nil)
 			err = cmp.Or(alone, err)
 		}
