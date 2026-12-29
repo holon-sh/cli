@@ -463,10 +463,17 @@ func runServer(ctx context.Context, toolingDir func() (string, error), s *prepar
 	return result, nil
 }
 
+// hermetic runs local builds without the workspace and the flags of the user, which a remote build does not have. GOFLAGS has
+// a value because an empty one leaves those that go env -w saved.
+var hermetic = []string{"PYTHONDONTWRITEBYTECODE=1", "GOWORK=off", "GOFLAGS=-buildvcs=false"}
+
 func runGo(ctx context.Context, s *preparedSource) (*Served, error) {
 	program, err := exec.LookPath("go")
 	if err != nil {
 		return nil, &missingPackage{language: "go", name: "go", diagnostic: err.Error()}
+	}
+	if err := checkGoMod(ctx, program, s.origin); err != nil {
+		return nil, err
 	}
 	dir, err := os.MkdirTemp(os.Getenv("GOTMPDIR"), "holon-types-")
 	if err != nil {
@@ -475,7 +482,7 @@ func runGo(ctx context.Context, s *preparedSource) (*Served, error) {
 	defer os.RemoveAll(dir)
 	server := filepath.Join(dir, "server")
 	var stderr bytes.Buffer
-	if err := commandenv.RunStreaming(ctx, s.origin, program, []string{"build", "-buildvcs=false", "-buildmode=exe", "-o", server, "."}, os.Environ(), io.Discard, &stderr); err != nil {
+	if err := commandenv.RunStreaming(ctx, s.origin, program, []string{"build", "-buildmode=exe", "-o", server, "."}, append(os.Environ(), hermetic...), io.Discard, &stderr); err != nil {
 		return nil, fmt.Errorf("%s: %w\n%s", s.origin, err, &stderr)
 	}
 	stderr.Reset()
@@ -653,6 +660,9 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 		switch language {
 		case "go":
 			program = "go"
+			if err := checkGoMod(ctx, program, dir); err != nil {
+				return err
+			}
 		case "typescript":
 			if findUp(dir, "tsconfig.json") == "" {
 				return fmt.Errorf("%s: no tsconfig.json here or in a parent directory; checking a project needs one", dir)
@@ -668,7 +678,7 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 			}
 			program = found.program
 		}
-		if err := commandenv.RunStreaming(ctx, dir, program, CheckArgs(CheckSpec{Language: language, Extra: extra, HasConfig: true}), append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1"), o.Stdout, o.Stderr); err != nil {
+		if err := commandenv.RunStreaming(ctx, dir, program, CheckArgs(CheckSpec{Language: language, Extra: extra, HasConfig: true}), append(os.Environ(), hermetic...), o.Stdout, o.Stderr); err != nil {
 			return fmt.Errorf("%s does not type-check against its typed contracts: %w", filepath.Base(dir), err)
 		}
 	}
