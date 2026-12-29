@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/go-git/go-git/v5/plumbing/format/config"
@@ -47,31 +48,26 @@ const (
 )
 
 var (
-	ErrNoRuntime             = errors.New("declares no runtime: depend on holon-sh or holon-ui in package.json, on holon-sh in pyproject.toml, or on " + GoRuntimeModule + " in go.mod")
-	ErrNoServer              = errors.New("has no server to read outside holon dev and holon deploy, which read it from the installation: make it a path app in holon.yaml, name its source with -s, or give it a published version or url in server.json")
-	NodePackages             = map[string]string{TargetTS: "holon-sh", TargetUI: "holon-ui"}
-	Manifests                = map[string]string{TargetTS: "package.json", TargetUI: "package.json", TargetPy: "pyproject.toml", TargetGo: "go.mod"}
-	entryFiles               = []string{"server.py", "src/server.py", "server.ts", "src/server.ts", "server.js", "src/server.js", "server.go"}
-	entryTargets             = map[string]string{".py": TargetPy, ".ts": TargetTS, ".js": TargetTS, ".go": TargetGo}
-	appName                  = regexp.MustCompile(`^[a-z]([-a-z0-9]*[a-z0-9])?$`)
-	registryPath             = regexp.MustCompile(`^/v0(?:\.1)?/servers/([^/]+)/versions/([^/]+)$`)
-	serverNamePattern        = regexp.MustCompile(`^[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+$`)
-	wildcardVersion          = regexp.MustCompile(`(^|\.)[xX](\.|$)`)
-	notKey                   = regexp.MustCompile(`[^a-z0-9-]+`)
-	serverMention            = regexp.MustCompile(`(?i)mcp|modelcontextprotocol`)
-	serverSource             = regexp.MustCompile(`(?m)["'](?:(?:npm:)?@modelcontextprotocol/(?:sdk/)?server\b[^"']*|fastmcp)["']|^\s*(?:from|import)\s+(?:mcp(?:\.|\s+import\s+)server|fastmcp)\b|\b(?:mcp\.NewServer|holon\.NewApp)\(|^\s*from\s+holon\.app\s+import\s+(?:\([^)]*\bApp\b[^)]*\)|[^\n#]*\bApp\b)`)
-	tsHolonImport            = regexp.MustCompile(`(?s)\bimport\s*\{([^}]*)\}\s*from\s*["']holon-sh["']`)
-	tsHolonRoot              = regexp.MustCompile(`["']holon-sh["']`)
-	tsNewApp                 = regexp.MustCompile(`\bnew\s+(?:\w+\.)?App\(`)
-	pyImportHolon            = regexp.MustCompile(`(?m)^\s*(?:import\s+holon\.|from\s+holon\s+import\s+)app\b`)
-	pyCallApp                = regexp.MustCompile(`\bApp\(`)
-	goServerCtors            = map[string]string{GoRuntimeModule: "NewApp", "github.com/modelcontextprotocol/go-sdk/mcp": "NewServer"}
-	scriptImport             = regexp.MustCompile(`\b(?:from|import|require)\s*\(?\s*["'](\.[^"']+)["']`)
-	goImport                 = regexp.MustCompile(`(?m)^\s*(?:import\s+)?(\w*)\s*"([^"]+)"`)
-	pythonImport             = regexp.MustCompile(`(?m)^\s*(?:from\s+(\.*)([\w.]*)\s+import\s*(?:\(([^)]*)\)|(.*))|import\s+(\w[\w.]*))`)
-	pythonName               = regexp.MustCompile(`(\w+)(?:\s+as\s+\w+)?`)
-	pythonRuntimeRequirement = regexp.MustCompile(`(?i)^\s*holon[-_.]+sh(?:$|[^A-Za-z0-9._-])`)
-	pythonServerRequirement  = regexp.MustCompile(`(?i)^\s*(?:holon[-_.]+sh|mcp)(?:$|[^A-Za-z0-9._-])`)
+	ErrNoRuntime      = errors.New("declares no runtime: depend on holon-sh or holon-ui in package.json, on holon-sh in pyproject.toml, or on " + GoRuntimeModule + " in go.mod")
+	ErrNoServer       = errors.New("has no server to read outside holon dev and holon deploy, which read it from the installation: make it a path app in holon.yaml, name its source with -s, or give it a published version or url in server.json")
+	NodePackages      = map[string]string{TargetTS: "holon-sh", TargetUI: "holon-ui"}
+	Manifests         = map[string]string{TargetTS: "package.json", TargetUI: "package.json", TargetPy: "pyproject.toml", TargetGo: "go.mod"}
+	entryFiles        = []string{"server.py", "src/server.py", "server.ts", "src/server.ts", "server.js", "src/server.js", "server.go"}
+	entryTargets      = map[string]string{".py": TargetPy, ".ts": TargetTS, ".js": TargetTS, ".go": TargetGo}
+	serverNamePattern = regexp.MustCompile(`^[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+$`)
+	notKey            = regexp.MustCompile(`[^a-z0-9-]+`)
+	serverMention     = regexp.MustCompile(`(?i)mcp|modelcontextprotocol`)
+	serverSource      = regexp.MustCompile(`(?m)["'](?:(?:npm:)?@modelcontextprotocol/(?:sdk/)?server\b[^"']*|fastmcp)["']|^\s*(?:from|import)\s+(?:mcp(?:\.|\s+import\s+)server|fastmcp)\b|\b(?:mcp\.NewServer|holon\.NewApp)\(|^\s*from\s+holon\.app\s+import\s+(?:\([^)]*\bApp\b[^)]*\)|[^\n#]*\bApp\b)`)
+	tsHolonImport     = regexp.MustCompile(`(?s)\bimport\s*\{([^}]*)\}\s*from\s*["']holon-sh["']`)
+	tsHolonRoot       = regexp.MustCompile(`["']holon-sh["']`)
+	tsNewApp          = regexp.MustCompile(`\bnew\s+(?:\w+\.)?App\(`)
+	pyImportHolon     = regexp.MustCompile(`(?m)^\s*(?:import\s+holon\.|from\s+holon\s+import\s+)app\b`)
+	pyCallApp         = regexp.MustCompile(`\bApp\(`)
+	goServerCtors     = map[string]string{GoRuntimeModule: "NewApp", "github.com/modelcontextprotocol/go-sdk/mcp": "NewServer"}
+	scriptImport      = regexp.MustCompile(`\b(?:from|import|require)\s*\(?\s*["'](\.[^"']+)["']`)
+	goImport          = regexp.MustCompile(`(?m)^\s*(?:import\s+)?(\w*)\s*"([^"]+)"`)
+	pythonImport      = regexp.MustCompile(`(?m)^\s*(?:from\s+(\.*)([\w.]*)\s+import\s*(?:\(([^)]*)\)|(.*))|import\s+(\w[\w.]*))`)
+	pythonName        = regexp.MustCompile(`(\w+)(?:\s+as\s+\w+)?`)
 )
 
 type Source struct {
@@ -144,9 +140,14 @@ func ValidServerName(name string) bool {
 	return len(name) <= 200 && serverNamePattern.MatchString(name)
 }
 
+// validAlias reports whether alias can name an app in every language: a DNS label that starts with a letter.
+func validAlias(alias string) bool {
+	return protocol.ValidDNSLabel(alias) && unicode.IsLetter(rune(alias[0]))
+}
+
 func ParseSource(arg string) (Source, error) {
 	var source Source
-	if alias, rest, ok := strings.Cut(arg, "="); ok && appName.MatchString(alias) {
+	if alias, rest, ok := strings.Cut(arg, "="); ok && validAlias(alias) {
 		source.Alias, arg = alias, rest
 	}
 	if arg == "" {
@@ -160,9 +161,10 @@ func ParseSource(arg string) (Source, error) {
 		source.Server = Path{Dir: p}
 	}
 	if u, parseErr := url.Parse(arg); parseErr == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		if m := registryPath.FindStringSubmatch(u.EscapedPath()); m != nil {
-			name, _ := url.PathUnescape(m[1])
-			version, _ := url.PathUnescape(m[2])
+		parts := strings.Split(strings.TrimPrefix(u.EscapedPath(), "/"), "/")
+		if len(parts) == 5 && (parts[0] == "v0" || parts[0] == "v0.1") && parts[1] == "servers" && parts[2] != "" && parts[3] == "versions" && parts[4] != "" {
+			name, _ := url.PathUnescape(parts[2])
+			version, _ := url.PathUnescape(parts[4])
 			ref := protocol.RegistryRef{Name: name, Version: version, Registry: u.Scheme + "://" + u.Host}
 			source.Server, err = Registry(ref), validRegistryRef(ref)
 		} else {
@@ -189,7 +191,7 @@ func validRegistryRef(r protocol.RegistryRef) error {
 	if !ValidServerName(r.Name) {
 		return errors.New("server name must have the form namespace/name")
 	}
-	if len(r.Version) > 255 || strings.ContainsAny(r.Version, "^~<>=*| \t\r\n") || wildcardVersion.MatchString(r.Version) {
+	if len(r.Version) > 255 || strings.ContainsAny(r.Version, "^~<>=*| \t\r\n") || slices.Contains(strings.Split(strings.ToLower(r.Version), "."), "x") {
 		return errors.New("server version must be exact; ranges and latest are unsupported")
 	}
 	return r.Validate()
@@ -415,7 +417,7 @@ func AppConsumer(name, dir string) (*Consumer, error) {
 
 func RequiredSource(alias string, r mcpregistry.Requirement, p Path) (Source, error) {
 	source, err := Source{Alias: alias}, error(nil)
-	if !appName.MatchString(alias) || len(alias) > 49 {
+	if !validAlias(alias) || len(alias) > 49 {
 		return source, fmt.Errorf("alias %q must be a DNS label of at most 49 characters", alias)
 	}
 	switch {
@@ -571,7 +573,7 @@ func RunsFromSource(dir string) bool {
 		}
 		switch filepath.Ext(entry) {
 		case ".py":
-			found, err := pythonRequires(dir, pythonServerRequirement)
+			found, err := pythonRequires(dir, PythonRuntime, "mcp")
 			return found || err != nil
 		case ".ts", ".js":
 			manifest, err := ReadPackageJSON(dir)
@@ -619,7 +621,7 @@ func DeclaredTargets(dir string) ([]string, error) {
 			targets = append(targets, target)
 		}
 	}
-	if hasPython, err := pythonRequires(dir, pythonRuntimeRequirement); err != nil {
+	if hasPython, err := pythonRequires(dir, PythonRuntime); err != nil {
 		return nil, err
 	} else if hasPython {
 		targets = append(targets, TargetPy)
@@ -632,9 +634,26 @@ func DeclaredTargets(dir string) ([]string, error) {
 	return targets, nil
 }
 
-func pythonRequires(dir string, requirement *regexp.Regexp) (bool, error) {
+// requirementName returns the name that a requirement starts with, normalized as [PyPI compares names].
+//
+// [PyPI compares names]: https://packaging.python.org/en/latest/specifications/name-normalization/
+func requirementName(requirement string) string {
+	separator := func(r rune) bool { return strings.ContainsRune("-_.", r) }
+	name := strings.ToLower(strings.TrimSpace(requirement))
+	if end := strings.IndexFunc(name, func(r rune) bool { return !separator(r) && !unicode.IsLetter(r) && !unicode.IsDigit(r) }); end >= 0 {
+		name = name[:end]
+	}
+	if strings.IndexFunc(name, separator) == 0 {
+		return "" // a path, such as ./plugins
+	}
+	return strings.Join(strings.FieldsFunc(name, separator), "-")
+}
+
+func pythonRequires(dir string, names ...string) (bool, error) {
 	found := false
-	check := func(reqs ...string) { found = found || slices.ContainsFunc(reqs, requirement.MatchString) }
+	check := func(reqs ...string) {
+		found = found || slices.ContainsFunc(reqs, func(req string) bool { return slices.Contains(names, requirementName(req)) })
+	}
 	for _, name := range []string{"requirements.txt", "requirements.in"} {
 		if data, err := os.ReadFile(filepath.Join(dir, name)); err == nil {
 			for line := range strings.Lines(string(data)) {

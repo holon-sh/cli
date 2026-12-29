@@ -10,10 +10,10 @@ import (
 	"io"
 	"iter"
 	"maps"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/typegen"
@@ -121,7 +121,15 @@ func newCall(signIn typegen.SignIn) *cobra.Command {
 	return cmd
 }
 
-var controlCharacters = regexp.MustCompile(`[\x00-\x09\x0B-\x1F\x7F-\x9F]`)
+// printable drops the control characters of a server's text, but for its line ends.
+func printable(text string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) && r != '\n' {
+			return -1
+		}
+		return r
+	}, text)
+}
 
 func ask(ctx context.Context, in io.Reader, out io.Writer) typegen.Elicit {
 	var asking sync.Mutex
@@ -142,7 +150,7 @@ func ask(ctx context.Context, in io.Reader, out io.Writer) typegen.Elicit {
 		if !supported {
 			return nil, fmt.Errorf("holon can answer only yes or one text, and was asked: %s", strings.TrimSpace(request.Params.Message+" "+request.Params.URL))
 		}
-		if _, err := io.WriteString(out, controlCharacters.ReplaceAllString(prompt, "")); err != nil {
+		if _, err := io.WriteString(out, printable(prompt)); err != nil {
 			return nil, err
 		}
 		answered := make(chan string, 1)
