@@ -407,7 +407,7 @@ func withProgress(cmd *cobra.Command, config *commandConfig, message string) *co
 		config.output, config.Auth.Output = output, output
 		cmd.SetOut(renderedOut)
 		cmd.SetErr(output)
-		defer func() { output.finish(cmd.Context(), result, message) }()
+		defer func() { output.finish(cmp.Or(result, cmd.Context().Err()), message) }()
 		return run(cmd, args)
 	}
 	return cmd
@@ -436,10 +436,10 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 				}
 				accepted, err := target.replace(cmd.Context(), manager, []protocol.App{}, args...)
 				if err == nil {
-					_, err = waitUpdateReady(cmd.Context(), manager, accepted, config.output, args[0])
+					_, err = waitSessionReady(cmd.Context(), manager, accepted, config.output, args[0])
 				}
 				if err != nil {
-					return err
+					return updateError(err)
 				}
 				_, err = fmt.Fprintf(cmd.OutOrStdout(), "Removed %s from %s.\n", args[0], target.label())
 				return err
