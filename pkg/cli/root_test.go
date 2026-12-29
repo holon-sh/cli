@@ -569,7 +569,7 @@ func TestInitScaffoldsApps(t *testing.T) {
 	venv, err := filepath.Abs("../../tooling/python/.venv")
 	testfiles.OK(t, err)
 	goStub := "#!/bin/sh\ncase \"$1\" in\nget) sed 's|^module .*|module example.com/orders|' \"" + repository + "/go.mod\" > go.mod && cp \"" + repository + "/go.sum\" . ;;\nmod) exit 0 ;;\n*) exec \"" + goTool + "\" \"$@\" ;;\nesac\n"
-	uvStub := "#!/bin/sh\ncase \"$1\" in\nadd) sed 's|^dependencies = \\[\\]|dependencies = [\"holon-sh\"]|' pyproject.toml > pyproject.toml.tmp && mv pyproject.toml.tmp pyproject.toml ;;\nlock) printf 'version = 1\\n' > uv.lock ;;\nsync) ln -sfn \"" + venv + "\" .venv ;;\nesac\n"
+	uvStub := "#!/bin/sh\ncase \"$1\" in\nadd) sed 's|^dependencies = \\[\\]|dependencies = [\"holon-sh\"]|' pyproject.toml > pyproject.toml.tmp && mv pyproject.toml.tmp pyproject.toml ;;\nlock) printf 'version = 1\\n' > uv.lock ;;\nsync) [ \"$2\" = --frozen ] || exit 1; ln -sfn \"" + venv + "\" .venv ;;\nesac\n"
 	noNPM := "#!/bin/sh\necho 'npm must not run' >&2\nexit 1\n"
 
 	workspace := tempDir(t)
@@ -592,8 +592,26 @@ func TestInitScaffoldsApps(t *testing.T) {
 	run(t, true, "types", "check", orders)
 
 	run(t, false, "init", "tsapp", "--lang", "ts", "--no-page")
-	run(t, false, "check", filepath.Join(workspace, "tsapp"))
-	run(t, false, "types", "check", filepath.Join(workspace, "tsapp"))
+	tsapp := filepath.Join(workspace, "tsapp")
+	if pkg := testfiles.Read(t, tsapp, "package.json"); strings.Contains(pkg, `"#holon-ui"`) {
+		t.Fatalf("ts --no-page mapped #holon-ui:\n%s", pkg)
+	}
+	run(t, false, "check", tsapp)
+	run(t, false, "types", "check", tsapp)
+
+	tsUI := filepath.Join(workspace, "tsui")
+	testfiles.Write(t, tsUI, map[string]string{
+		"package.json":   `{"name":"tsui","type":"module","dependencies":{"holon-ui":"latest"}}`,
+		"vite.config.ts": "export default {};\n",
+		"ui/main.ts":     "import { apps } from \"#holon-ui\";\nexport const check = apps;\n",
+	})
+	run(t, false, "init", tsUI, "--lang", "ts", "--no-page")
+	if pkg := testfiles.Read(t, tsUI, "package.json"); !strings.Contains(pkg, `"#holon-ui"`) || !strings.Contains(pkg, `"#holon-sh"`) {
+		t.Fatalf("ts --no-page beside holon-ui package.json:\n%s", pkg)
+	}
+	if !typegen.IsFile(filepath.Join(tsUI, "generated", "holon-ui", "index.mjs")) {
+		t.Fatal("ts --no-page beside holon-ui did not generate the UI client")
+	}
 
 	programs(t, map[string]string{"go": goStub, "uv": uvStub, "npm": noNPM})
 	run(t, false, "init", "headless", "--lang", "go", "--no-page", "--name", "io.github.acme/headless")

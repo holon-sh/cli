@@ -32,8 +32,6 @@ var Languages = []string{typegen.TargetGo, typegen.TargetPy, typegen.TargetTS}
 
 func AppName(dir string) string { return typegen.ServerKey(filepath.Base(dir)) }
 
-func (p Project) NeedsNode() bool { return !p.NoPage || p.Language == typegen.TargetTS }
-
 func Relative(p string) string {
 	if working, err := os.Getwd(); err == nil {
 		if rel, err := filepath.Rel(working, p); err == nil && filepath.IsLocal(rel) {
@@ -49,7 +47,7 @@ func Detect(dir string) (languages []string, existing bool, err error) {
 		return nil, false, err
 	}
 	if !slices.ContainsFunc(entries, func(entry fs.DirEntry) bool {
-		return entry.IsDir() || !slices.Contains([]string{"holon.yaml", "holon.yml"}, entry.Name())
+		return entry.IsDir() || entry.Name() != "holon.yaml" && entry.Name() != "holon.yml"
 	}) {
 		return Languages, false, nil
 	}
@@ -78,24 +76,27 @@ func (p Project) Check() error {
 			}
 		}
 	case typegen.TargetTS:
-		if pkg, err := typegen.ReadPackageJSON(p.Dir); err != nil {
+		pkg, err := typegen.ReadPackageJSON(p.Dir)
+		if err != nil {
 			return err
-		} else if pkg.Launches() {
+		}
+		if pkg.Launches() {
 			return fmt.Errorf("%s's package.json has main or a start script, which Holon would run instead of server.ts; create the app in its own directory instead, such as holon init %s", base, beside)
 		}
+	}
+	entries, err := os.ReadDir(p.Dir)
+	if err != nil {
+		return err
 	}
 	var conflicts []string
 	if entry, err := typegen.SourceEntry(p.Dir); err != nil || entry != "" {
 		conflicts = append(conflicts, cmp.Or(entry, "server entries"))
 	}
-	patterns := map[string][]string{typegen.TargetGo: {"*.go"}, typegen.TargetPy: {"server.py"}, typegen.TargetTS: {"server.ts"}}[p.Language]
-	if !p.NoPage {
-		patterns = append(patterns, "vite.config.*", "ui")
-	}
-	for _, pattern := range patterns {
-		matches, _ := filepath.Glob(filepath.Join(p.Dir, pattern))
-		for _, match := range matches {
-			conflicts = append(conflicts, filepath.Base(match))
+	for _, entry := range entries {
+		name := entry.Name()
+		if p.Language == typegen.TargetGo && strings.HasSuffix(name, ".go") ||
+			!p.NoPage && (name == "ui" || strings.HasPrefix(name, "vite.config.")) {
+			conflicts = append(conflicts, name)
 		}
 	}
 	slices.Sort(conflicts)
@@ -139,11 +140,13 @@ func (p Project) Write() (created, changed, notes []string, err error) {
 			if present {
 				data = current
 			}
-			var added []string
-			if data, added, err = p.addPackages(data); err != nil {
+			var note string
+			if data, note, err = p.addPackages(data); err != nil {
 				return created, changed, notes, fmt.Errorf("%s: %w", target, err)
 			}
-			notes = append(notes, added...)
+			if note != "" {
+				notes = append(notes, note)
+			}
 		}
 		switch {
 		case !present:
@@ -163,7 +166,7 @@ func (p Project) Write() (created, changed, notes []string, err error) {
 
 func (p Project) templates() map[string][]string {
 	roots := []string{"templates/" + p.Language}
-	if p.NeedsNode() {
+	if !p.NoPage || p.Language == typegen.TargetTS {
 		roots = append(roots, "templates/node")
 	}
 	if !p.NoPage {
@@ -171,12 +174,9 @@ func (p Project) templates() map[string][]string {
 	}
 	files := map[string][]string{}
 	for _, root := range roots {
-		_ = fs.WalkDir(templates, root, func(name string, entry fs.DirEntry, err error) error {
-			if err != nil {
-				panic(err)
-			}
-			if entry.IsDir() {
-				return nil
+		if err := fs.WalkDir(templates, root, func(name string, entry fs.DirEntry, err error) error {
+			if err != nil || entry.IsDir() {
+				return err
 			}
 			relative := strings.TrimSuffix(strings.TrimPrefix(name, root+"/"), ".tmpl")
 			if base, ok := strings.CutPrefix(relative, "_"); ok {
@@ -184,50 +184,59 @@ func (p Project) templates() map[string][]string {
 			}
 			files[relative] = append(files[relative], name)
 			return nil
-		})
+		}); err != nil {
+			panic(err)
+		}
 	}
 	return files
 }
 
-func (p Project) addPackages(data []byte) ([]byte, []string, error) {
+func (p Project) addPackages(data []byte) ([]byte, string, error) {
 	var pkg typegen.PackageJSON
 	if err := json.Unmarshal(data, &pkg); err != nil {
-		return nil, nil, err
+		return nil, "", err
 	}
-	var err error
-	add := func(section, name, value string) {
-		if err == nil {
-			var updated []byte
-			if updated, err = typegen.AddPackageMember(data, section, name, value); updated != nil {
-				data = updated
+	dependencies := map[string]string{}
+	dev := map[string]string{"@types/node": "^26.6.12", "typescript": "^7.1.2"}
+	if !p.NoPage {
+		dependencies["@modelcontextprotocol/ext-apps"], dependencies[typegen.NodePackages[typegen.TargetUI]] = "^2.2.0", "latest"
+		dev["vite"] = "^8.4.6"
+	}
+	if p.Language == typegen.TargetTS {
+		dependencies["@modelcontextprotocol/server"], dependencies[typegen.NodePackages[typegen.TargetTS]] = "^2.6.0", "latest"
+		dev["holon-types"] = "latest"
+	}
+	add := func(section, name, value string) error {
+		updated, err := typegen.AddPackageMember(data, section, name, value)
+		if updated != nil {
+			data = updated
+		}
+		return err
+	}
+	for _, section := range []struct {
+		name     string
+		packages map[string]string
+	}{{"dependencies", dependencies}, {"devDependencies", dev}} {
+		for _, name := range slices.Sorted(maps.Keys(section.packages)) {
+			if !pkg.Declares(name) {
+				if err := add(section.name, name, section.packages[name]); err != nil {
+					return nil, "", err
+				}
 			}
 		}
 	}
-	addDep := func(section, name, value string) {
-		if !pkg.Declares(name) {
-			add(section, name, value)
-		}
+	if p.NoPage {
+		return data, "", nil
 	}
-	var notes []string
-	if !p.NoPage {
-		addDep("dependencies", "@modelcontextprotocol/ext-apps", "^2.2.0")
-		addDep("dependencies", typegen.NodePackages[typegen.TargetUI], "latest")
-		addDep("devDependencies", "vite", "^8.4.6")
-		switch current, ok := pkg.Scripts["build"]; {
-		case !ok:
-			add("scripts", "build", build)
-		case current != build:
-			notes = []string{"kept package.json's build script: Holon builds the view with it, so it must also run " + build}
-		}
+	switch current, ok := pkg.Scripts["build"]; {
+	case !ok:
+		err := add("scripts", "build", build)
+		return data, "", err
+	case current == build:
+		return data, "", nil
+	default:
+		return data, "kept package.json's build script: Holon builds the view with it, so it must also run " + build, nil
 	}
-	if p.Language == typegen.TargetTS {
-		addDep("dependencies", "@modelcontextprotocol/server", "^2.6.0")
-		addDep("dependencies", typegen.NodePackages[typegen.TargetTS], "latest")
-		addDep("devDependencies", "holon-types", "latest")
-	}
-	addDep("devDependencies", "@types/node", "^26.6.12")
-	addDep("devDependencies", "typescript", "^7.1.2")
-	return data, notes, err
 }
 
 func appendLines(current, more []byte) []byte {

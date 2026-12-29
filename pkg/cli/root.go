@@ -572,6 +572,7 @@ func runInit(cmd *cobra.Command, dirArg string, project scaffold.Project) error 
 		}
 		fmt.Fprintf(stderr, "%s: listed in %s\n", app, scaffold.Relative(manifestPath))
 	}
+	node := !project.NoPage || project.Language == typegen.TargetTS
 	commands := map[string][][]string{
 		typegen.TargetGo: {{"go", "get", typegen.GoRuntimeModule + "@latest"}, {"go", "mod", "tidy"}},
 		typegen.TargetPy: {{"uv", "add", "--frozen", typegen.PythonRuntime + ">=0.0.1.dev156"}, {"uv", "add", "--frozen", "--dev", "holon-types"}, {"uv", "lock"}},
@@ -581,14 +582,14 @@ func runInit(cmd *cobra.Command, dirArg string, project scaffold.Project) error 
 	}
 	options := typegen.Options{Stdout: io.Discard, Stderr: stderr}
 	var c typegen.Consumer
-	if err = commandenv.RunEach(cmd.Context(), dir, app, commands, nil, stderr); err == nil && project.NeedsNode() {
+	if err = commandenv.RunEach(cmd.Context(), dir, app, commands, nil, stderr); err == nil && node {
 		err = typegen.Install(cmd.Context(), dir, options)
 	}
 	if err == nil {
 		c, err = consumer(app, dir, nil, nil, true)
 	}
 	if err == nil {
-		if project.NoPage {
+		if !node {
 			c.Targets = []string{project.Language}
 		}
 		err = typegen.Generate(cmd.Context(), []typegen.Consumer{c}, options)

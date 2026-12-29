@@ -34,18 +34,23 @@ func TestWriteBesideAProject(t *testing.T) {
 func TestCheckRefusesWhatHolonWouldNotRun(t *testing.T) {
 	for _, tc := range []struct {
 		name, language string
+		noPage, wantOK bool
 		files          map[string]string
 	}{
-		{"start script", "ts", map[string]string{"package.json": `{"scripts": {"start": "node app.js"}}`}},
-		{"poetry", "py", map[string]string{"pyproject.toml": "", "poetry.lock": ""}},
-		{"server entry", "py", map[string]string{"pyproject.toml": "", "src/server.py": "import mcp"}},
-		{"no manifest", "py", map[string]string{"package.json": "{}"}},
-		{"go package", "go", map[string]string{"go.mod": "module m\n", "main.go": "package main"}},
+		{"start script", "ts", false, false, map[string]string{"package.json": `{"scripts": {"start": "node app.js"}}`}},
+		{"poetry", "py", false, false, map[string]string{"pyproject.toml": "", "poetry.lock": ""}},
+		{"server entry", "py", false, false, map[string]string{"pyproject.toml": "", "src/server.py": "import mcp"}},
+		{"no manifest", "py", false, false, map[string]string{"package.json": "{}"}},
+		{"go package", "go", false, false, map[string]string{"go.mod": "module m\n", "main.go": "package main"}},
+		{"existing page ui", "ts", false, false, map[string]string{"package.json": "{}", "ui/main.ts": "keep"}},
+		{"existing vite config", "go", false, false, map[string]string{"go.mod": "module m\n", "vite.config.ts": "export default {};\n"}},
+		{"no-page beside existing ui", "go", true, true, map[string]string{"go.mod": "module m\n", "vite.config.ts": "export default {};\n", "ui/main.ts": "keep"}},
 	} {
-		dir := t.TempDir()
+		dir := filepath.Join(t.TempDir(), "work[2026]", "orders")
 		testfiles.Write(t, dir, tc.files)
-		if err := (Project{Dir: dir, Language: tc.language, Name: "com.example/a"}).Check(); err == nil {
-			t.Errorf("%s: Check accepted the project", tc.name)
+		err := (Project{Dir: dir, Language: tc.language, Name: "com.example/a", NoPage: tc.noPage}).Check()
+		if (err == nil) != tc.wantOK {
+			t.Errorf("%s: Check() = %v, wantOK = %t", tc.name, err, tc.wantOK)
 		}
 	}
 }
@@ -75,6 +80,12 @@ func TestWriteScaffoldsAnAppInEachLanguage(t *testing.T) {
 			if server := testfiles.Read(t, noPageDir, "server."+lang); strings.Contains(server, "PageDir") || strings.Contains(server, "page") {
 				t.Errorf("server.%s still references page:\n%s", lang, server)
 			}
+			if ignore := testfiles.Read(t, dir, ".gitignore"); strings.Count(ignore, ".env") != 1 {
+				t.Errorf("%s .gitignore:\n%s", lang, ignore)
+			}
+			if ignore := testfiles.Read(t, noPageDir, ".gitignore"); strings.Count(ignore, ".env") != 1 || strings.Contains(ignore, "dist/") {
+				t.Errorf("%s --no-page .gitignore:\n%s", lang, ignore)
+			}
 			switch lang {
 			case typegen.TargetGo:
 				testfiles.Write(t, dir, map[string]string{
@@ -93,9 +104,6 @@ func TestGreet(t *testing.T) {
 				if out, err := runCmd(dir, "go", []string{"GOWORK=off"}, []string{"test", "."}); err != nil {
 					t.Fatalf("go test scaffolded Go app: %v\n%s", err, out)
 				}
-				existing := t.TempDir()
-				testfiles.Write(t, existing, map[string]string{"go.mod": "module example.com/a\n", "vite.config.ts": "export default {};\n"})
-				testfiles.OK(t, (Project{Dir: existing, Language: lang, Name: "com.example/a", NoPage: true}).Check())
 			case typegen.TargetTS:
 				if pkg := testfiles.Read(t, dir, "package.json"); !strings.Contains(pkg, `"holon-sh"`) || !strings.Contains(pkg, `"@modelcontextprotocol/server"`) || strings.Contains(pkg, `"zod"`) {
 					t.Errorf("ts package.json:\n%s", pkg)
