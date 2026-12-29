@@ -451,19 +451,17 @@ const requires = {
 {{else if .Own}}export const connect = options => open({ identity, own: {{literal .Own}}, contract: requires[{{literal .Own}}], endpoint: {{literal .Endpoint}} }, options);
 {{end}}export const createApps = bindings => bindApps(identity, requires, bindings);
 `, encoded)
-	typeScriptTypes = parseTemplate(`import type { AppClient as Client, {{if .Page}}Connect{{else}}HolonApps, OwnApp as Own, ToolCall{{end}}, EndpointBinding, Returned } from "{{.Runtime}}";
+	typeScriptTypes = parseTemplate(`import type { AppClient, {{if .Page}}Connect{{else}}HolonApps, OwnApp, ToolCall{{end}}, EndpointBinding, Returned } from "{{.Runtime}}";
 {{range $app := .Apps}}{{range .Kinds}}import type * as {{.}}{{$app.Index}} from "./{{.}}/{{$app.Alias}}/index.mjs";
 {{end}}{{end}}export { ToolCallError } from "{{.Runtime}}";
 export type { EndpointBinding{{if not .Page}}, ToolCall{{end}} };
 export type Contracts = {
 {{range .Apps}}  {{literal .Alias}}: { inputs: {{.Type "tools" "Inputs"}}; outputs: {{.Outputs}}; returns: {{literal .Returns}}; resources: {{.Type "resources" "Outputs"}}; subscriptions: {{.Type "events" "Inputs"}}; occurrences: {{.Type "events" "Outputs"}}{{with .Tasks}}; tasks: {{literal .}}{{end}}{{with .Reads}}; reads: {{literal .}}{{end}} };
 {{end}}};
-// The compiler prints these names in its errors, and would otherwise print the whole contract.
-type AppClient<A extends keyof Contracts> = Client<Contracts[A]>;
-{{if not .Page}}type OwnApp<A extends keyof Contracts> = Own<Contracts[A]>;
-{{else if .Own}}type Contract<A extends keyof Contracts> = { [K in keyof Contracts[A]]: Contracts[A][K] };
-{{end}}export type Apps = {
-{{range .Apps}}  readonly {{literal .Alias}}: {{if .Prepared}}OwnApp{{else}}AppClient{{end}}<{{literal .Alias}}>;
+/** The contract of an app, by a name that the compiler prints in its errors instead of everything in it. */
+type Contract<A extends keyof Contracts> = { [K in keyof Contracts[A]]: Contracts[A][K] };
+export type Apps = {
+{{range .Apps}}  readonly {{literal .Alias}}: {{if .Prepared}}OwnApp{{else}}AppClient{{end}}<Contract<{{literal .Alias}}>>;
 {{end}}};
 export type Inputs = { [A in keyof Contracts]: Contracts[A]["inputs"] };
 export type Outputs = { [A in keyof Contracts]: Returned<Contracts[A]["outputs"], Contracts[A]["returns"]> };

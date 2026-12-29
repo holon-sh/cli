@@ -569,8 +569,8 @@ if (!view) console.log((await (await app.export_orders.start({ store: "sf" })).r
 		`(await connect()).app.export_order;`,
 	)
 	says(t, output,
-		`Property 'export_order' does not exist on type 'AppClient<"reports">'. Did you mean 'export_orders'?`,
-		`Property 'export_order' does not exist on type 'OwnApp<"shop">'. Did you mean 'export_orders'?`,
+		`Property 'export_order' does not exist on type 'AppClient<Contract<"reports">>'. Did you mean 'export_orders'?`,
+		`Property 'export_order' does not exist on type 'OwnApp<Contract<"shop">>'. Did you mean 'export_orders'?`,
 		`Property 'export_order' does not exist on type 'AppClient<Contract<"shop">> | HostClient<Contract<"shop">>'.`,
 	)
 }
@@ -630,9 +630,9 @@ async def main() -> None:
 	says(t, output,
 		`Argument "store" to "export_orders" of "Reports" has incompatible type "int"; expected "str"`,
 		`Missing named argument "store" for "orders" of "Reports"`,
-		`Unexpected keyword argument "shop" for "start" of "reports_export_orders"`,
-		`"reports_export_orders" has no attribute "watch"`, `"reports_pack" has no attribute "watch"`,
-		`"reports_orders" has no attribute "now"`, `"shop_export_orders" has no attribute "start"`,
+		`Unexpected keyword argument "shop" for "start" of "Reports_export_orders"`,
+		`"Reports_export_orders" has no attribute "watch"`, `"Reports_pack" has no attribute "watch"`,
+		`"Reports_orders" has no attribute "now"`, `"Shop_export_orders" has no attribute "start"`,
 	)
 }
 

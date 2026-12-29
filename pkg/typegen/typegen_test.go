@@ -328,7 +328,7 @@ func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
 		target, file, want string
 	}{
 		{TargetTS, "index.d.mts", `subscriptions: events0.Inputs; occurrences: events0.Outputs`},
-		{TargetPy, "events/__init__.pyi", `order_placed: _events._Event.events_order_placed`},
+		{TargetPy, "events/__init__.pyi", `order_placed: _events._Event.Events_order_placed`},
 	} {
 		files := must(c.clients(tc.target, evMeta, evDocs))(t)
 		if !strings.Contains(string(files[tc.file]), tc.want) {
@@ -347,8 +347,8 @@ func TestEventSourcesKeepTheirNamesApart(t *testing.T) {
 			"reports/functions.go": "func (c Client) SubscribeOutputOrder(ctx context.Context, input OutputOrderEventInput, since string) iter.Seq2[holon.Event[OutputOrderEventOutput], error]",
 		}},
 		{TargetPy, "list", "order_placed", map[string]string{
-			"reports/__init__.pyi": "order_placed: _events._Event.reports_order_placed\n",
-			"reports/events/__init__.pyi": "    class reports_order_placed:\n        async def now(self, /, **arguments: Unpack[OrderPlacedInput]) -> _builtins.str: ...\n" +
+			"reports/__init__.pyi": "order_placed: _events._Event.Reports_order_placed\n",
+			"reports/events/__init__.pyi": "    class Reports_order_placed:\n        async def now(self, /, **arguments: Unpack[OrderPlacedInput]) -> _builtins.str: ...\n" +
 				"        @_typing.overload\n        def subscribe(self, _cursor: _builtins.str, /, **arguments: Unpack[OrderPlacedInput]) -> _Subscription[Outputs.order_placed]: ...\n" +
 				"        @_typing.overload\n        def subscribe(self, /, *, since: _builtins.str, **arguments: Unpack[OrderPlacedInput]) -> _Subscription[Outputs.order_placed]: ...",
 		}},

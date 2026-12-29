@@ -73,10 +73,10 @@ func returned(tools []Tool) []Tool {
 	return tools
 }
 
-// pythonStub is a stub that flong wrote for an app: the types before its client class, and the class's methods.
+// pythonStub is a stub that flong wrote: the types before its client class, and the class's methods.
 type pythonStub struct {
-	App, Types, Class string
-	Methods           []pythonMethod
+	Types, Class string
+	Methods      []pythonMethod
 }
 
 // pythonMethod holds the parameters of each overload of a method.
@@ -88,7 +88,6 @@ type pythonMethod struct {
 func (s slotFiles) pythonStub(pkg string) (stub pythonStub) {
 	types, client, _ := strings.Cut(string(s.files[pkg+"/"+pythonModule+"i"]), ":\n    def __init__(self, caller: Caller) -> None: ...\n")
 	at := strings.LastIndex(types, "class ")
-	stub.App, _, _ = strings.Cut(pkg, "/")
 	stub.Types, stub.Class = strings.TrimPrefix(types[:at], "# "+flongHeader+"\n\n"), strings.TrimPrefix(types[at:], "class ")
 	for line := range strings.Lines(client) {
 		if signature, ok := strings.CutPrefix(line, "    async def "); ok {
@@ -114,15 +113,6 @@ func (m pythonMethod) Def(head, returns string) string {
 		fmt.Fprintf(&out, "        %s(self, %s) -> %s: ...\n", head, parameters, returns)
 	}
 	return out.String()
-}
-
-// Call writes __call__ so that mypy names m and the app's class in its errors, instead of __call__.
-func (m pythonMethod) Call(returns string) string {
-	out := "        if _Named.MYPY:\n            __call__ = _Named(_methods." + m.Name + ")\n        else:\n"
-	for line := range strings.Lines(m.Def("async def __call__", returns)) {
-		out += "    " + line
-	}
-	return out
 }
 
 // Subscribe writes m with a cursor before its arguments. It also takes the cursor as since, unless that is an argument.
@@ -159,43 +149,43 @@ import typing as _typing
 from holon.app import Subscription as _Subscription, Task as _Task, ToolCall as _ToolCall, WatchStream as _WatchStream
 `
 
-// A type checker names the class of an object in its errors, so each is named after its app and itself.
 var (
-	pythonEvents = parseTemplate(pythonStubHead+`{{if .Methods}}
-class _Event:{{end}}{{range .Methods}}
-    class {{$.App}}_{{.Name}}:
+	pythonEvents = parseTemplate(pythonStubHead+`
+class _Event:
+    """The events as objects. A type checker names the class of an object in its errors."""
+{{range .Methods}}
+    class {{$.Class}}_{{.Name}}:
 {{.Def "async def now" "_builtins.str"}}{{$.Subscribe .}}{{end}}
 class {{.Class}}:
     def __init__(self, caller: Caller) -> None: ...
-{{range .Methods}}    {{.Name}}: _Event.{{$.App}}_{{.Name}}
+{{range .Methods}}    {{.Name}}: _Event.{{$.Class}}_{{.Name}}
 {{end}}`, encoded)
 
 	pythonTools = parseTemplate(pythonStubHead+`{{if .Events}}from . import events as _events
-{{end}}{{if and .Methods (not .Own)}}
-# Only mypy takes MYPY as true. Its errors then name the method that _Named returns, but not every type checker takes a
-# descriptor for __call__.
-_F = _typing.TypeVar("_F")
+{{end}}
+_Call = _typing.TypeVar("_Call")
 
-class _Named(_typing.Generic[_F]):
-    MYPY = False
-    def __init__(self, method: _F) -> None: ...
-    def __get__(self, instance: _builtins.object, owner: _builtins.type | None = None, /) -> _F: ...
+class _Callable(_typing.Generic[_Call]):
+    __call__: _Call
+    def __init__(self, call: _Call) -> None: ...
 
 class _Methods:
     class {{.Class}}:
+        """The functions as methods. A type checker names a method and its class in its errors."""
 {{range .Methods}}{{.Def (printf "async def %s" .Name) (printf "Outputs.%s" .Name)}}{{end}}
-_methods: _Methods.{{.Class}}
-{{end}}{{if .Methods}}
-class _Fn:{{end}}{{range .Methods}}{{$output := printf "Outputs.%s" .Name}}
-    class {{$.App}}_{{.Name}}{{if (index $.Events .Name).Name}}(_events._Event.{{$.App}}_{{.Name}}){{end}}:
-{{if not $.Own}}{{.Call $output}}{{end}}{{.Def "def prepare" (printf "_ToolCall[%s]" $output)}}
+class _Fn:
+    """The functions as objects. A type checker names the class of an object in its errors."""
+{{range .Methods}}{{$output := printf "Outputs.%s" .Name}}
+    class {{$.Class}}_{{.Name}}{{if (index $.Events .Name).Name}}(_events._Event.{{$.Class}}_{{.Name}}){{end}}:
+{{if not $.Own}}        __call__ = _Callable(_Methods.{{$.Class}}().{{.Name}})
+{{end}}{{.Def "def prepare" (printf "_ToolCall[%s]" $output)}}
 {{- if index $.Reads .Name}}{{.Def "def watch" (printf "_WatchStream[%s]" $output)}}{{end}}
 {{- if $.Tasks}}{{.Def "async def start" (printf "_Task[%s]" $output)}}        def task(self, id: _builtins.str, /) -> _Task[{{$output}}]: ...
 {{end}}{{end}}
 class {{.Class}}:
     def __init__(self, caller: Caller) -> None: ...
-{{range .Methods}}    {{.Name}}: _Fn.{{$.App}}_{{.Name}}
-{{end}}{{range $name, $event := .Events}}{{if not (index $.Tools $name)}}    {{$name}}: _events._Event.{{$.App}}_{{$name}}
+{{range .Methods}}    {{.Name}}: _Fn.{{$.Class}}_{{.Name}}
+{{end}}{{range $name, $event := .Events}}{{if not (index $.Tools $name)}}    {{$name}}: _events._Event.{{$.Class}}_{{$name}}
 {{end}}{{end}}`, encoded)
 )
 

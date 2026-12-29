@@ -97,7 +97,7 @@ await apps.huggingface.hub_repo_details({});
 // error TS2741: Property 'repo_ids' is missing in type '{}' but required in type '{ config?: string | undefined; limit?: number | undefined; offset?: number | undefined; operations?: ("dataset_preview" | "dataset_structure" | "overview")[] | undefined; repo_ids: ...; repo_type?: "dataset" | ... 2 more ... | undefined; split?: string | undefined; }'.
 
 await apps.huggingface.hub_search({ query: "llama" });
-// error TS2339: Property 'hub_search' does not exist on type 'AppClient<"huggingface">'.
+// error TS2339: Property 'hub_search' does not exist on type 'AppClient<Contract<"huggingface">>'.
 ```
 
 </details>
@@ -203,7 +203,7 @@ await apps.bar.greet({ name: 1 });
 // error TS2322: Type 'number' is not assignable to type 'string'.
 
 await apps.bar.hello({ name: "world" });
-// error TS2339: Property 'hello' does not exist on type 'AppClient<"bar">'.
+// error TS2339: Property 'hello' does not exist on type 'AppClient<Contract<"bar">>'.
 
 greeting.text;
 // error TS2339: Property 'text' does not exist on type 'string'.
