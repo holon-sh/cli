@@ -190,8 +190,7 @@ func stageDevSource(ctx context.Context, app manifestApp, prepared *typegen.Prep
 	if err := checkSourceContext(app, ""); err != nil {
 		return stagedSource{}, err
 	}
-	files, kept := map[string]sourceFile{}, map[string]bool{".": true}
-	var links [][2]string
+	files, kept, links := map[string]sourceFile{}, map[string]bool{".": true}, map[string]string{}
 	var pending []regularTarget
 	root, err := typegen.WalkSource(app.Name, app.Path, func(p, rel string, item fs.DirEntry, link string) error {
 		if ctx.Err() != nil {
@@ -211,7 +210,7 @@ func stageDevSource(ctx context.Context, app manifestApp, prepared *typegen.Prep
 			}
 			files[slash] = sourceFile{sourceEntry{mode: fs.ModeSymlink | 0o755, held: link}, p, fi}
 			if slash != dockerignoreName {
-				links = append(links, [2]string{slash, path.Join(path.Dir(slash), filepath.ToSlash(link))})
+				links[slash] = path.Join(path.Dir(slash), filepath.ToSlash(link))
 			}
 		default:
 			pending = append(pending, regularTarget{rel: slash, path: p, entry: item})

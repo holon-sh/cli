@@ -909,12 +909,19 @@ func TestDevPreflight(t *testing.T) {
 		t.Setenv("TMPDIR", t.TempDir())
 		ok(t, os.Remove(filepath.Join(root, "package.json")))
 		testfiles.Write(t, root, map[string]string{
+			".dockerignore":         "hooks/bad.sh\nhooks/POST-DEPLOY.PY\n",
+			"scripts/bad.sh":        "#!/bin/sh\n",
+			"hooks/post-deploy.py":  "def run() -> None:\n    pass\n",
 			"frontend/.git/HEAD":    "ref: refs/heads/main\n",
 			"frontend/package.json": `{"private":true,"scripts":{"start":"node index.js"}}`,
 		})
+		ok(t, os.Link(filepath.Join(root, "scripts/bad.sh"), filepath.Join(root, "hooks/bad.sh")))
+		if err := os.Link(filepath.Join(root, "hooks/post-deploy.py"), filepath.Join(root, "hooks/POST-DEPLOY.PY")); err != nil && !errors.Is(err, os.ErrExist) {
+			t.Fatal(err)
+		}
 		ok(t, os.Symlink("frontend/package.json", filepath.Join(root, "package.json")))
 		if err := executeCommand(ctx, []string{"dev", "alpha=" + root}, nil, nil, h.run); created.Load() != 1 {
-			t.Fatalf("symlink into skipped checkout: err=%v created=%d", err, created.Load())
+			t.Fatalf("dev preflight with excluded links: err=%v created=%d", err, created.Load())
 		}
 	})
 }
