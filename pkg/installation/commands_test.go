@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
+	bridgeproxy "github.com/holon-sh/mcp-bridge/proxy"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 
 	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/protocol"
@@ -618,6 +620,86 @@ func TestMemory(t *testing.T) {
 			}
 			if !slices.Equal(set, tc.set) || !strings.Contains(out.String(), tc.out) {
 				t.Errorf("memory %s: set %v, out %q", tc.args, set, out.String())
+			}
+		}
+	})
+}
+
+func TestControlCall(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var status int
+		var body, wantTool string
+		var requests int
+		mux := http.NewServeMux()
+		mountDeviceAuth(t, mux, testOrigin, func(*http.Request) {}, func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, map[string]any{"token_type": "Bearer", "access_token": "bearer-secret", "refresh_token": "refresh-secret", "expires_in": 3600})
+		})
+		mux.HandleFunc("POST /mcp", func(w http.ResponseWriter, r *http.Request) {
+			requests++
+			raw, _ := io.ReadAll(r.Body)
+			msg, err := jsonrpc.DecodeMessage(raw)
+			if err != nil {
+				t.Errorf("decode MCP request: %v", err)
+			} else if parsed, issue := bridgeproxy.ParseRequest(r.Header, msg, bridgeproxy.CurrentVersion); issue != nil || parsed.Message.Method != bridgeproxy.MethodCallTool || parsed.Name != wantTool {
+				t.Errorf("unexpected MCP request: method=%v name=%q want=%q issue=%v", msg, parsed.Name, wantTool, issue)
+			}
+			if r.Header.Get(protocol.HeaderInstallationUID) != "test-installation" || r.Header.Get(protocol.HeaderAuthorization) != "Bearer bearer-secret" {
+				t.Errorf("missing auth or installation header: uid=%q auth=%q", r.Header.Get(protocol.HeaderInstallationUID), r.Header.Get(protocol.HeaderAuthorization))
+			}
+			w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
+			w.WriteHeader(cmp.Or(status, http.StatusOK))
+			_, _ = io.WriteString(w, body)
+		})
+		config := commandConfig{Auth: ClientConfig{Origin: testOrigin, ConfigDir: t.TempDir(), HTTPClient: httptest.NewTestServer(t, mux).Client()}}
+		wantTool, body = protocol.ToolGetIdentity, `{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{}}}`
+		ok(t, executeCommand(t.Context(), []string{"login"}, nil, nil, config))
+		client := must(NewClient(t.Context(), config.Auth))(t)
+		defer client.Close()
+		wantTool = protocol.ToolGetSession
+
+		for _, tc := range []struct {
+			name       string
+			status     int
+			body       string
+			wantName   string
+			wantStatus int
+			wantErr    error
+			wantRPC    int64
+		}{
+			{name: "direct tool call", body: `{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"name":"dev-one"}}}`, wantName: "dev-one"},
+			{name: "tool error", body: `{"jsonrpc":"2.0","id":1,"result":{"isError":true,"structuredContent":{"error":{"code":"not_found","message":"missing"}}}}`, wantStatus: http.StatusNotFound},
+			{name: "jsonrpc error", body: `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"bad params"}}`, wantRPC: jsonrpc.CodeInvalidParams},
+			{name: "jsonrpc error with bearer token", body: `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"rejected bearer-secret"}}`, wantErr: errMalformedResponse},
+			{name: "wrong response id", body: `{"jsonrpc":"2.0","id":2,"result":{"structuredContent":{"name":"dev-one"}}}`, wantErr: errMalformedResponse},
+			{name: "null structured content", body: `{"jsonrpc":"2.0","id":1,"result":{"structuredContent":null}}`, wantErr: errMalformedResponse},
+			{name: "invalid json", body: `{`, wantErr: errMalformedResponse},
+			{name: "http error", status: http.StatusServiceUnavailable, body: `{"error":{"code":"unavailable","message":"busy"}}`, wantStatus: http.StatusServiceUnavailable},
+		} {
+			status, body, requests = tc.status, tc.body, 0
+			var out protocol.SessionResponse
+			err := client.Call(t.Context(), protocol.DevHost, protocol.ToolGetSession, protocol.GetSessionRequest{Session: "dev-one"}, &out)
+			if requests != 1 {
+				t.Fatalf("%s: MCP requests = %d, want 1", tc.name, requests)
+			}
+			if strings.Contains(fmt.Sprint(err), "bearer-secret") {
+				t.Fatalf("%s: error leaked bearer token: %v", tc.name, err)
+			}
+			switch {
+			case tc.wantName != "":
+				if err != nil || out.Name != tc.wantName {
+					t.Fatalf("%s: out = %+v, err = %v", tc.name, out, err)
+				}
+			case tc.wantStatus != 0:
+				if HTTPStatus(err) != tc.wantStatus {
+					t.Fatalf("%s: HTTPStatus(%v) = %d, want %d", tc.name, err, HTTPStatus(err), tc.wantStatus)
+				}
+			case tc.wantRPC != 0:
+				if wire, ok := errors.AsType[*jsonrpc.Error](err); !ok || wire.Code != tc.wantRPC {
+					t.Fatalf("%s: err = %v, want jsonrpc code %d", tc.name, err, tc.wantRPC)
+				}
+			case !errors.Is(err, tc.wantErr):
+				t.Fatalf("%s: err = %v, want %v", tc.name, err, tc.wantErr)
 			}
 		}
 	})

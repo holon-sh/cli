@@ -27,6 +27,7 @@ import (
 	"github.com/fsnotify/fsnotify"
 	bridgeproxy "github.com/holon-sh/mcp-bridge/proxy"
 	"github.com/klauspost/compress/zstd"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -147,41 +148,38 @@ func newControlFixtures(t *testing.T, mux *http.ServeMux) *controlFixtures {
 	t.Helper()
 	fixtures := &controlFixtures{}
 	mux.HandleFunc("POST /mcp", func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			ID     json.RawMessage `json:"id"`
-			Method string          `json:"method"`
-			Params struct {
-				Name      string          `json:"name"`
-				Arguments json.RawMessage `json:"arguments"`
-			} `json:"params"`
+		body, _ := io.ReadAll(r.Body)
+		msg, err := jsonrpc.DecodeMessage(body)
+		if err != nil {
+			t.Errorf("decode MCP request: %v", err)
+			http.Error(w, "bad jsonrpc", http.StatusBadRequest)
+			return
 		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		switch {
-		case req.Method == "server/discover":
-			writeJSON(w, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": mcp.DiscoverResult{
-				SupportedVersions: []string{bridgeproxy.CurrentVersion}, Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
-			}})
+		parsed, issue := bridgeproxy.ParseRequest(r.Header, msg, bridgeproxy.CurrentVersion)
+		if issue != nil {
+			t.Errorf("invalid MCP request: %v", issue)
+			http.Error(w, issue.Message, http.StatusBadRequest)
 			return
-		case req.Method == "notifications/cancelled" && len(req.ID) == 0:
-			w.WriteHeader(http.StatusAccepted)
-			return
-		case req.Method != "tools/call":
-			t.Errorf("unexpected MCP method %s", req.Method)
+		}
+		if parsed.Message.Method != bridgeproxy.MethodCallTool {
+			t.Errorf("unexpected MCP method %s", parsed.Message.Method)
 			http.NotFound(w, r)
 			return
 		}
-		if r.Header.Get("Mcp-Name") != req.Params.Name || r.Header.Get("Mcp-Protocol-Version") != bridgeproxy.CurrentVersion {
-			t.Error("missing MCP routing metadata")
+		if r.Header.Get(protocol.HeaderContentType) != protocol.MIMEApplicationJSON ||
+			!strings.Contains(r.Header.Get("Accept"), "application/json") ||
+			!strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+			t.Errorf("unexpected MCP content headers: Content-Type=%q Accept=%q", r.Header.Get(protocol.HeaderContentType), r.Header.Get("Accept"))
 		}
 		var args map[string]any
-		_ = json.Unmarshal(req.Params.Arguments, &args)
-		handler := fixtures.find(req.Params.Name, args)
+		_ = json.Unmarshal(parsed.Params["arguments"], &args)
+		handler := fixtures.find(parsed.Name, args)
 		if handler == nil {
-			t.Errorf("unexpected tool %s: %s", req.Params.Name, req.Params.Arguments)
+			t.Errorf("unexpected tool %s: %s", parsed.Name, parsed.Params["arguments"])
 			http.NotFound(w, r)
 			return
 		}
-		r.Body = io.NopCloser(bytes.NewReader(req.Params.Arguments))
+		r.Body = io.NopCloser(bytes.NewReader(parsed.Params["arguments"]))
 		rec := httptest.NewRecorder()
 		handler(rec, r)
 		if rec.Code == 401 || rec.Code == 503 {
@@ -194,7 +192,7 @@ func newControlFixtures(t *testing.T, mux *http.ServeMux) *controlFixtures {
 			if code == "" {
 				t.Fatalf("unexpected fixture status %d", rec.Code)
 			}
-			writeJSON(w, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": mcp.CallToolResult{
+			writeJSON(w, map[string]any{"jsonrpc": "2.0", "id": parsed.Message.ID.Raw(), "result": mcp.CallToolResult{
 				IsError: true, StructuredContent: protocol.ErrorResponse{Error: protocol.Error{Code: code, Message: http.StatusText(rec.Code)}},
 			}})
 			return
@@ -204,7 +202,7 @@ func newControlFixtures(t *testing.T, mux *http.ServeMux) *controlFixtures {
 			http.Error(w, "fixture", http.StatusInternalServerError)
 			return
 		}
-		writeJSON(w, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": mcp.CallToolResult{StructuredContent: json.RawMessage(rec.Body.Bytes())}})
+		writeJSON(w, map[string]any{"jsonrpc": "2.0", "id": parsed.Message.ID.Raw(), "result": mcp.CallToolResult{StructuredContent: json.RawMessage(rec.Body.Bytes())}})
 	})
 	return fixtures
 }

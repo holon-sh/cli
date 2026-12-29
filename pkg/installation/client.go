@@ -23,6 +23,7 @@ import (
 
 	"github.com/gofrs/flock"
 	bridgeproxy "github.com/holon-sh/mcp-bridge/proxy"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/opencontainers/go-digest"
 	"golang.org/x/oauth2"
@@ -122,7 +123,6 @@ type Client struct {
 	output      io.Writer
 	interactive bool
 	mu          sync.Mutex
-	sessions    sync.Map
 	state       authState
 	statePath   string
 	baseURL     string
@@ -838,8 +838,6 @@ func (m *Client) sendJSON(ctx context.Context, host protocol.Host, path, token s
 	return nil
 }
 
-type bearerKey struct{}
-
 func (m *Client) Call(ctx context.Context, host protocol.Host, tool string, input, output any) error {
 	token, err := m.bearerToken(ctx, "")
 	if err != nil {
@@ -849,11 +847,11 @@ func (m *Client) Call(ctx context.Context, host protocol.Host, tool string, inpu
 }
 
 func (m *Client) callTool(ctx context.Context, token string, host protocol.Host, tool string, input, output any) error {
-	data, err := json.Marshal(input)
+	args, err := json.Marshal(input)
 	if err != nil {
 		return err
 	}
-	if len(data) > maxRequestBody {
+	if len(args) > maxRequestBody {
 		return clientutil.ErrContentTooLarge
 	}
 	timeout := defaultHTTPTimeout
@@ -863,82 +861,83 @@ func (m *Client) callTool(ctx context.Context, token string, host protocol.Host,
 	if request, ok := input.(protocol.GetSessionRequest); ok && request.Revision != "" {
 		timeout = max(timeout, sessionWait+15*time.Second)
 	}
-	ctx, cancel := context.WithTimeout(context.WithValue(ctx, bearerKey{}, token), timeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	session, err := m.control(ctx, host)
+	params, _ := json.Marshal(mcp.CallToolParamsRaw{
+		Meta: mcp.Meta{
+			mcp.MetaKeyProtocolVersion:    bridgeproxy.CurrentVersion,
+			mcp.MetaKeyClientInfo:         mcp.Implementation{Name: "holon", Version: "cli"},
+			mcp.MetaKeyClientCapabilities: map[string]any{},
+		},
+		Name:      tool,
+		Arguments: args,
+	})
+	id, _ := jsonrpc.MakeID(json.Number("1"))
+	body, _ := jsonrpc.EncodeMessage(&jsonrpc.Request{ID: id, Method: bridgeproxy.MethodCallTool, Params: params})
+	origin, _ := protocol.HostOrigin(m.baseURL, host, "")
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, origin+protocol.MCPPath, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
-	result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: json.RawMessage(data)})
+	request.Header.Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
+	request.Header.Set("Accept", "application/json, text/event-stream")
+	request.Header.Set(bridgeproxy.HeaderProtocolVersion, bridgeproxy.CurrentVersion)
+	request.Header.Set(bridgeproxy.HeaderMethod, bridgeproxy.MethodCallTool)
+	request.Header.Set(bridgeproxy.HeaderName, bridgeproxy.EncodeHeader(tool))
+	request.Header.Set(protocol.HeaderInstallationUID, m.info.Installation.UID)
+	client := *m.httpClient
+	client.Timeout = 0
+	response, err := client.Do(clientutil.Bearer(request, origin, token))
 	if err != nil {
-		return err
+		return cmp.Or(ctx.Err(), err)
 	}
-	encoded, err := json.Marshal(result.StructuredContent)
-	if err != nil || string(encoded) == "null" {
+	defer response.Body.Close()
+	data, err := clientutil.ReadLimited(response.Body, 2*typegen.MaxContractBytes+maxHTTPBody)
+	if err != nil {
+		return cmp.Or(ctx.Err(), err)
+	}
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		return httpFailure(request, response, data, token)
+	}
+	msg, err := jsonrpc.DecodeMessage(data)
+	rpcResp, ok := msg.(*jsonrpc.Response)
+	if err != nil || !ok || rpcResp.ID != id {
+		return errMalformedResponse
+	}
+	if rpcResp.Error != nil {
+		if token != "" && strings.Contains(string(data), token) {
+			return errMalformedResponse
+		}
+		return rpcResp.Error
+	}
+	var result struct {
+		IsError           bool            `json:"isError"`
+		StructuredContent json.RawMessage `json:"structuredContent"`
+	}
+	if json.Unmarshal(rpcResp.Result, &result) != nil {
+		return errMalformedResponse
+	}
+	raw := bytes.TrimSpace(result.StructuredContent)
+	if len(raw) == 0 || string(raw) == "null" {
 		return errMalformedResponse
 	}
 	if result.IsError {
-		code, message := responseError(encoded, token, http.StatusBadRequest)
+		code, message := responseError(raw, token, http.StatusBadRequest)
 		if code == "" {
 			return errors.New("control tool rejected the request")
 		}
 		return &protocol.Error{Code: code, Message: message}
 	}
 	if output != nil {
-		if err := json.Unmarshal(encoded, output); err != nil {
+		if err := json.Unmarshal(raw, output); err != nil {
 			return fmt.Errorf("%w: %w", errMalformedResponse, err)
 		}
 	}
 	return nil
 }
 
-func (m *Client) control(ctx context.Context, host protocol.Host) (*mcp.ClientSession, error) {
-	if session, ok := m.sessions.Load(host); ok {
-		return session.(*mcp.ClientSession), nil
-	}
-	origin, _ := protocol.HostOrigin(m.baseURL, host, "")
-	client := *m.httpClient
-	base := cmp.Or(client.Transport, http.DefaultTransport)
-	client.Transport = clientutil.RoundTripFunc(func(request *http.Request) (*http.Response, error) {
-		token, _ := request.Context().Value(bearerKey{}).(string)
-		request = clientutil.Bearer(request, origin, token)
-		request.Header.Set(protocol.HeaderInstallationUID, m.info.Installation.UID)
-		response, err := base.RoundTrip(request)
-		if err != nil {
-			return nil, err
-		}
-		defer response.Body.Close()
-		data, err := clientutil.ReadLimited(response.Body, 2*typegen.MaxContractBytes+maxHTTPBody)
-		if err != nil {
-			return nil, err
-		}
-		if response.StatusCode < 200 || response.StatusCode >= 300 {
-			return nil, httpFailure(request, response, data, token)
-		}
-		response.Body = io.NopCloser(bytes.NewReader(data))
-		return response, nil
-	})
-	session, err := mcp.NewClient(&mcp.Implementation{Name: "holon", Version: "cli"}, nil).Connect(ctx,
-		&mcp.StreamableClientTransport{Endpoint: origin + protocol.MCPPath, HTTPClient: &client, DisableStandaloneSSE: true},
-		&mcp.ClientSessionOptions{ProtocolVersion: bridgeproxy.CurrentVersion})
-	if err != nil {
-		return nil, err
-	}
-	shared, raced := m.sessions.LoadOrStore(host, session)
-	if raced {
-		_ = session.Close()
-	}
-	return shared.(*mcp.ClientSession), nil
-}
-
-// Close ends the client's MCP sessions; a later call opens a new one.
-func (m *Client) Close() {
-	m.sessions.Range(func(host, session any) bool {
-		m.sessions.Delete(host)
-		_ = session.(*mcp.ClientSession).Close()
-		return true
-	})
-}
+// Close releases any resources held by the client.
+func (m *Client) Close() {}
 
 func responseError(data []byte, token string, status int) (string, string) {
 	var value protocol.ErrorResponse
