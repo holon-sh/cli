@@ -285,14 +285,32 @@ type heldContract struct {
 	err      error
 }
 
+// heldSource is what an app's pod was last sent. It is empty for an app that an earlier run sent.
 type heldSource struct {
+	page                              bool   // whether the pod was asked for the page
+	mount                             string // where the pod was asked to serve it
+	files, pageFiles, started, source string
+	verify                            <-chan bool
+}
+
+type savedSource struct {
 	Page      bool   `json:"page,omitempty"`
 	Mount     string `json:"mount,omitempty"`
 	Files     string `json:"files,omitempty"`
 	PageFiles string `json:"pageFiles,omitempty"`
 	Started   string `json:"started,omitempty"`
 	Source    string `json:"source,omitempty"`
-	verify    <-chan bool
+}
+
+func (s heldSource) MarshalJSON() ([]byte, error) {
+	return json.Marshal(savedSource{s.page, s.mount, s.files, s.pageFiles, s.started, s.source})
+}
+
+func (s *heldSource) UnmarshalJSON(data []byte) error {
+	var v savedSource
+	err := json.Unmarshal(data, &v)
+	*s = heldSource{page: v.Page, mount: v.Mount, files: v.Files, pageFiles: v.PageFiles, started: v.Started, source: v.Source}
+	return err
 }
 
 type sessionState struct {
@@ -475,7 +493,7 @@ func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 func (d *devLoop) recordSession() {
 	record := d.manager.sessionRecordPath(d.manifest, d.apps)
 	sent := maps.Clone(d.sent)
-	maps.DeleteFunc(sent, func(_ string, s heldSource) bool { return s.Source == "" })
+	maps.DeleteFunc(sent, func(_ string, s heldSource) bool { return s.source == "" })
 	state, _ := json.Marshal(sessionState{Session: d.session.UID, Sent: sent})
 	_ = writePrivateFile(record+sentSuffix, true, state)
 	_ = writePrivateFile(record, true, []byte(d.session.Name))
@@ -806,9 +824,9 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 		return false, err
 	}
 	last := d.sent[app.Name]
-	next := heldSource{Page: wantPage, Mount: mount, Files: appDigest, PageFiles: pageDigest, Started: last.Started, Source: last.Source}
-	if last.verify != nil && (last.Files == next.Files || last.Started == fp) && !<-last.verify {
-		last, next.Started = heldSource{}, ""
+	next := heldSource{page: wantPage, mount: mount, files: appDigest, pageFiles: pageDigest, started: last.started, source: last.source}
+	if last.verify != nil && (last.files == next.files || last.started == fp) && !<-last.verify {
+		last, next.started = heldSource{}, ""
 	}
 	last.verify = nil
 	if next == last {
@@ -816,7 +834,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 		return false, nil
 	}
 	// Neither the app's contract nor its hook depends on what only the page is made from.
-	last.PageFiles = next.PageFiles
+	last.pageFiles = next.pageFiles
 	pageOnly := next == last
 	status := "building"
 	if pageOnly {
@@ -825,10 +843,10 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	opts := syncOptions{
 		page:           wantPage,
 		mount:          mount,
-		hook:           len(steps.Hook) != 0 && !pageOnly && last.Started != fp,
+		hook:           len(steps.Hook) != 0 && !pageOnly && last.started != fp,
 		waitCheckpoint: !d.attached,
 	}
-	next.Started = fp
+	next.started = fp
 	archive, err := packSourceArchive(ctx, files, true)
 	if err != nil {
 		return false, err
@@ -839,13 +857,13 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	delete(d.sent, app.Name)
 	reply, err := d.syncApp(ctx, app.Name, archive, opts)
 	if err != nil {
-		if targets, _ := typegen.DeclaredTargets(userDir); own == d.contracts[app.Name].served && opts.page && opts.mount == "" && last.Started != fp && slices.Contains(targets, typegen.TargetUI) {
+		if targets, _ := typegen.DeclaredTargets(userDir); own == d.contracts[app.Name].served && opts.page && opts.mount == "" && last.started != fp && slices.Contains(targets, typegen.TargetUI) {
 			_, alone := d.reloadApp(ctx, app, nil)
 			err = cmp.Or(alone, err)
 		}
 		return !pageOnly, err
 	}
-	next.Source = archive.Digest.String()
+	next.source = archive.Digest.String()
 	d.sent[app.Name] = next
 	_, _ = io.WriteString(d.output.logs(), reply.Output)
 	return !pageOnly, nil
@@ -1180,14 +1198,14 @@ func (d *devLoop) startSourceVerify(ctx context.Context, saved map[string]heldSo
 	sessionName := d.session.Name
 	for _, app := range d.manifest.Apps {
 		sent := saved[app.Name]
-		if app.resolved.Binding || sent.Source == "" || sent.Mount != "" {
+		if app.resolved.Binding || sent.source == "" || sent.mount != "" {
 			continue
 		}
 		check := make(chan bool, 1)
 		sent.verify = check
 		verified[app.Name] = sent
 		wg.Go(func() {
-			check <- d.manager.sourceMatches(ctx, sessionName, app.Name, token, sent.Source)
+			check <- d.manager.sourceMatches(ctx, sessionName, app.Name, token, sent.source)
 		})
 	}
 	return verified, func() { cancel(); wg.Wait() }
