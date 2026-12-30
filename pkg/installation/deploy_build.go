@@ -75,10 +75,10 @@ func deploySources(ctx context.Context, apps []manifestApp, deployed []protocol.
 	}
 	maps.Copy(docs, inspected)
 	for _, name := range installedApps(apps) {
-		if !needed[name] && slices.ContainsFunc(deployed, func(a protocol.App) bool { return !a.Inherited && a.Name == name }) {
+		if !needed[name] && slices.ContainsFunc(deployed, func(a protocol.App) bool { return !a.Inherited && !a.Binding && a.Name == name }) {
 			continue
 		}
-		doc, err := upload.manager.appDocument(ctx, protocol.ProductionName, name)
+		doc, err := upload.manager.installedDocument(ctx, deployed, name, upload.HTTPClient)
 		if HTTPStatus(err) == http.StatusNotFound {
 			return fmt.Errorf("%s is neither an app in this project nor on the installation; declare it in holon.yaml or add it to the installation", name)
 		}
@@ -177,8 +177,8 @@ func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, 
 		}
 	}
 	mu.Lock()
-	for _, req := range app.resolved.Requires {
-		if doc := docs[req]; doc != nil {
+	for _, req := range slices.Concat(app.resolved.Requires, app.packages()) {
+		if doc := docs[req]; doc != nil && (len(doc.Package) > 0 || slices.Contains(app.resolved.Requires, req)) {
 			if spec.Dependencies == nil {
 				spec.Dependencies = map[string]json.RawMessage{}
 			}
