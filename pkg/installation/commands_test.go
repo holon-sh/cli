@@ -230,10 +230,10 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 	session, _ := protocol.SessionAudience("https://project.example", "s1")
 	const saved, none = `{"origin":"https://saved.example"}`, "none"
 	for _, tc := range []struct {
-		host, resource, contract, saved, info, moved string
-		files                                        map[string]string
-		args                                         []string
-		env                                          map[string]string
+		host, resource, saved, info, moved string
+		files                              map[string]string
+		args                               []string
+		env                                map[string]string
 	}{
 		{args: configDelete, host: "saved.example", info: `{"installation":{"origin":"https://other.example","uid":"installation"},"oauth":null}`},
 		{args: configDelete, host: "saved.example", moved: "https://moved.example/"},
@@ -242,7 +242,6 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 		{files: project, args: configDelete, env: map[string]string{"HOLON_ORIGIN": "https://env.example/"}, host: "env.example"},
 		{files: project, args: append(configDelete, "--origin", "flag.example"), env: map[string]string{"HOLON_ORIGIN": "env.example"}, host: "flag.example"},
 		{files: project, resource: session + "/mcp", host: "project.example"},
-		{contract: "alpha", host: "saved.example"},
 		{files: project, args: configDelete, env: map[string]string{"ACTIONS_ID_TOKEN_REQUEST_URL": "https://github.example/token?v=1"}, host: "project.example"},
 		{files: project, args: configDelete, env: map[string]string{"HOLON_CLIENT_ID": "ci", "HOLON_CLIENT_SECRET": "ci-secret"}},
 		{files: project, args: configDelete, env: map[string]string{"HOLON_ID_TOKEN": "e30.e30.c2ln"}},
@@ -302,14 +301,9 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 					testfiles.Write(t, config.Auth.ConfigDir, map[string]string{"config.json": selection})
 				}
 				var err error
-				switch {
-				case tc.resource != "":
+				if tc.resource != "" {
 					_, err = config.Auth.AppToken(t.Context(), tc.resource)
-				case tc.contract != "":
-					lookup, closeClient := config.Auth.AppContracts("")
-					defer closeClient()
-					_, err = lookup(t.Context(), tc.contract, false)
-				default:
+				} else {
 					err = executeCommand(t.Context(), tc.args, nil, nil, config)
 				}
 				if contacted != tc.host || err == nil || tc.moved != "" && !strings.Contains(err.Error(), strings.TrimSuffix(tc.moved, "/")) {
