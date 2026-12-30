@@ -216,7 +216,7 @@ func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, 
 	switch {
 	case err != nil:
 		failure, ok := errors.AsType[*httpError](err)
-		if !ok || failure.Message == "" {
+		if !ok || failure.Message == "" || strings.TrimSpace(failure.Output) == "" {
 			return fmt.Errorf("build %s: %w", app.Name, err)
 		}
 		detail = failure.Message + "\n" + strings.TrimSpace(failure.Output)
