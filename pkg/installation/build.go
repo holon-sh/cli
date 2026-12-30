@@ -688,10 +688,7 @@ func imageExpectations(ctx context.Context, image string, binding bool, options 
 	return pinned, own, expects, nil
 }
 
-func checkSourceContext(app manifestApp, snapDir string) error {
-	if snapDir != "" && clientutil.PathInside(snapDir, app.Path) {
-		return fmt.Errorf("%s: build metadata must be outside application source", app.Name)
-	}
+func checkSourceContext(app manifestApp) error {
 	dir, err := clientConfigDir("")
 	if err != nil {
 		return err
@@ -703,14 +700,17 @@ func checkSourceContext(app manifestApp, snapDir string) error {
 }
 
 func snapshotSource(app manifestApp, destination string) (string, error) {
-	if err := checkSourceContext(app, ""); err != nil {
+	if err := checkSourceContext(app); err != nil {
 		return "", err
 	}
 	return typegen.SnapshotSource(app.Name, app.Path, destination)
 }
 
 func checkSource(app manifestApp, snapDir, destination string) (fp string, err error) {
-	if err = checkSourceContext(app, snapDir); err != nil {
+	if clientutil.PathInside(snapDir, app.Path) {
+		return "", fmt.Errorf("%s: build metadata must be outside application source", app.Name)
+	}
+	if err = checkSourceContext(app); err != nil {
 		return "", err
 	}
 	var fsys fs.FS

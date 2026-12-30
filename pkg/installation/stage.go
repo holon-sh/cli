@@ -213,7 +213,7 @@ func (s *stagedFS) Open(name string) (fs.File, error) {
 }
 
 func stageDevSource(ctx context.Context, app manifestApp, prepared *typegen.Prepared, writeLocal bool, cache *digestCache) (map[string]sourceFile, string, recipe.Recipe, error) {
-	if err := checkSourceContext(app, ""); err != nil {
+	if err := checkSourceContext(app); err != nil {
 		return nil, "", recipe.Recipe{}, err
 	}
 	type pendingItem struct {
