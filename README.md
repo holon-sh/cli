@@ -71,10 +71,10 @@ from holon.apps import apps
 await apps.huggingface.hub_repo_details(repo_ids=["openai/gpt-oss-120b"])
 
 await apps.huggingface.hub_repo_details(repo_ids="openai/gpt-oss-120b")
-# error: Argument "repo_ids" to "hub_repo_details" of "Huggingface" has incompatible type "str"; expected "list[str]"  [arg-type]
+# error: Argument "repo_ids" to "__call__" of "Huggingface_hub_repo_details" has incompatible type "str"; expected "list[str]"  [arg-type]
 
 await apps.huggingface.hub_repo_details()
-# error: Missing named argument "repo_ids" for "hub_repo_details" of "Huggingface"  [call-arg]
+# error: Missing named argument "repo_ids" for "__call__" of "Huggingface_hub_repo_details"  [call-arg]
 
 await apps.huggingface.hub_search(query="llama")
 # error: "huggingface" has no attribute "hub_search"  [attr-defined]
@@ -179,7 +179,7 @@ greeting = await apps.bar.greet(name="world")
 greeting.upper()
 
 await apps.bar.greet(name=1)
-# error: Argument "name" to "greet" of "Bar" has incompatible type "int"; expected "str"  [arg-type]
+# error: Argument "name" to "__call__" of "Bar_greet" has incompatible type "int"; expected "str"  [arg-type]
 
 await apps.bar.hello(name="world")
 # error: "bar" has no attribute "hello"  [attr-defined]
