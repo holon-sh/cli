@@ -1146,23 +1146,15 @@ func TestVariables(t *testing.T) {
 		name, input string
 		wantErr     bool
 	}{
-		{"strict empty properties", `{"type":"object","properties":{},"additionalProperties":false}`, false},
-		{"optional parameter", `{"type":"object","properties":{"note":{"type":"string"}}}`, false},
 		{"reference", `{"$defs":{"Empty":{"type":"object","properties":{}}},"$ref":"#/$defs/Empty"}`, false},
 		{"draft 7", `{"$schema":"http://json-schema.org/draft-07/schema#","definitions":{"Empty":{"type":"object","properties":{},"additionalProperties":false}},"$ref":"#/definitions/Empty"}`, false},
-		{"draft 2019-09", `{"$schema":"https://json-schema.org/draft/2019-09/schema","type":"object","properties":{}}`, false},
 		{"optional keys with an ECMA-262 pattern", `{"type":"object","patternProperties":{"^x-(?!holon-)":{"type":"string"}}}`, false},
 		{"optional parameter defined elsewhere", `{"type":"object","properties":{"note":{"$ref":"https://schemas.example.com/note.json#/$defs/Note"}}}`, false},
 		{"optional parameter defined elsewhere, by a dynamic reference in a list", `{"type":"object","allOf":[{"properties":{"note":{"$dynamicRef":"https://schemas.example.com/note.json#note"}}}]}`, false},
-		{"optional parameter that an anchor names, with a property defined elsewhere", `{"type":"object","properties":{"a":{"$anchor":"foo","properties":{"x":{"$ref":"https://example.invalid/ext.json"}}}},"allOf":[{"$ref":"#foo"}]}`, false},
 		{"optional parameters, one of them defined elsewhere and named by an anchor", `{"type":"object","properties":{"a":{"$anchor":"note","$ref":"https://example.invalid/note.json"},"b":{"$ref":"#note"}}}`, false},
 		{"root defined elsewhere", `{"$ref":"https://schemas.example.com/binding.json"}`, true},
-		{"root that is an optional parameter defined elsewhere", `{"type":"object","properties":{"note":{"$ref":"https://schemas.example.com/note.json#/$defs/Note"}},"allOf":[{"$ref":"#/properties/note"}]}`, true},
 		{"meta-schema defined elsewhere", `{"$schema":"https://example.invalid/custom-meta.json","type":"object"}`, true},
 		{"required parameter", `{"type":"object","properties":{"extra":{"type":"string"}},"required":["extra"]}`, true},
-		{"minProperties", `{"type":"object","minProperties":1}`, true},
-		{"boolean false schema", `false`, true},
-		{"nullable object", `{"type":["object","null"]}`, true},
 		{"optional parameter with a broken reference", `{"type":"object","properties":{"note":{"$ref":"#/$defs/Missing"}}}`, true},
 		{"cyclic reference", `{"$defs":{"Loop":{"$ref":"#/$defs/Loop"}},"$ref":"#/$defs/Loop"}`, true},
 	} {

@@ -261,7 +261,13 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 	if err := cmp.Or(protocol.ValidateAppMounts(declared), protocol.AccessPolicy(declared, identity)); err != nil {
 		return manifestSpec{}, err
 	}
-	declared = append(declared, externalApps(resolved.Apps, deployed)...)
+	for _, name := range installedApps(resolved.Apps) {
+		outside := protocol.App{Name: name}
+		if i := slices.IndexFunc(deployed, func(d protocol.App) bool { return d.Name == name }); i >= 0 {
+			outside.Remote = deployed[i].Remote
+		}
+		declared = append(declared, outside)
+	}
 	if problems := protocol.Dependencies(declared); len(problems) != 0 {
 		return manifestSpec{}, errors.New(strings.Join(problems, "; "))
 	}
@@ -274,27 +280,6 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 		}
 	}
 	return resolved, nil
-}
-
-func externalApps(apps []manifestApp, deployed []protocol.App) (external []protocol.App) {
-	seen := make(map[string]bool, len(apps))
-	for _, app := range apps {
-		seen[app.Name] = true
-	}
-	for _, app := range apps {
-		for _, name := range app.uses() {
-			if seen[name] {
-				continue
-			}
-			seen[name] = true
-			outside := protocol.App{Name: name}
-			if i := slices.IndexFunc(deployed, func(d protocol.App) bool { return d.Name == name }); i >= 0 {
-				outside.Remote = deployed[i].Remote
-			}
-			external = append(external, outside)
-		}
-	}
-	return external
 }
 
 func (app manifestApp) declared() []string {
