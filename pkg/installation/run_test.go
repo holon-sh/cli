@@ -305,6 +305,7 @@ func TestConcurrentProductionChanges(t *testing.T) {
 		}{
 			{"hosted", "deployment was superseded", 200},
 			{"other", "<nil>", 200},
+			{"other, after this one failed", "deployment was superseded", 200},
 			{"canceled", "canceled, but the update may still roll out", 200},
 			{"canceled", "canceled, but the update may still roll out", 503},
 			{"canceled", "Conflict\ncontext canceled", 409},
@@ -319,6 +320,14 @@ func TestConcurrentProductionChanges(t *testing.T) {
 					replace := func(name string, apps ...protocol.App) {
 						session.Apps = append(slices.DeleteFunc(session.Apps, func(a protocol.App) bool { return a.Name == name }), apps...)
 					}
+					install := func() {
+						hosted := protocol.InstalledRelease{Name: "hosted"}
+						if i := slices.IndexFunc(session.Apps, func(a protocol.App) bool { return a.Name == "hosted" }); i >= 0 {
+							hosted.Installed = new(session.Apps[i])
+						}
+						session.Releases = []protocol.InstalledRelease{hosted}
+					}
+					install()
 					ctx, cancel := context.WithCancel(t.Context())
 					defer cancel()
 					var fetched atomic.Bool
@@ -353,6 +362,9 @@ func TestConcurrentProductionChanges(t *testing.T) {
 						w.WriteHeader(tc.status)
 						writeJSON(w, session)
 						replace(tc.changed, app(tc.changed, "concurrent"))
+						if tc.changed != "other, after this one failed" {
+							install()
+						}
 						session.Operation, session.Lifecycle = &protocol.LifecycleOperation{ID: "concurrent"}, &protocol.LifecycleStatus{ID: "concurrent", Phase: protocol.PhaseFailed}
 						session.Conditions = []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}}
 					}, protocol.ToolUpdateSession)
