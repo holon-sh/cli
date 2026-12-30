@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -458,7 +457,7 @@ asyncio.run(main())
 		`    await apps.class_.tasks()`, `    (await apps.class_.prices() or [])[0]["tax"]["total"]`, `    (await apps.class_.prices())[0]`, `    await apps.orders.get_order.start(id="1")`, `    apps.as_app().as_app()`, `    create_apps({}).as_app()`,
 		`    order: Inputs.orders.get_order = {"order": "1"}`, `    await apps.orders.attach(receipt={"id": "1", "mimeType": "text/plain", "size": 4})`,
 	)
-	ok(t, must(Prepare(t.Context(), []Consumer{{Name: "till", Alias: "shop", Dir: app, Targets: []string{TargetPy}, ServerUnread: true}}, Options{}))(t).Write(io.Discard))
+	ok(t, must(Prepare(t.Context(), []Consumer{{Name: "till", Alias: "shop", Dir: app, Targets: []string{TargetPy}, ServerUnread: true}}, Options{}))(t).WriteClients("till", app))
 	must(ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{}))(t)
 }
 

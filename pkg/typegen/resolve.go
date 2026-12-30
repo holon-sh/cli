@@ -1404,7 +1404,7 @@ func (p *preparer) prepareClients(c *preparedConsumer) (err error) {
 		}
 	}
 	if p.writeDir {
-		return c.write()
+		return c.write(c.Dir)
 	}
 	return nil
 }
@@ -1508,12 +1508,19 @@ func (p *Prepared) Write(stdout io.Writer) error {
 		if c.err != nil {
 			continue
 		}
-		if err := c.write(); err != nil {
+		if err := c.write(c.Dir); err != nil {
 			return err
 		}
 		for _, target := range c.Targets {
 			fmt.Fprintf(stdout, "%s: generated %s types\n", c.Name, target)
 		}
+	}
+	return nil
+}
+
+func (p *Prepared) WriteClients(consumer, dir string) error {
+	if c := p.consumer(consumer); c != nil {
+		return c.write(dir)
 	}
 	return nil
 }
@@ -1542,9 +1549,9 @@ func (p *Prepared) ClientFiles(consumer string, write bool) (dirs []string, file
 	return dirs, files, nil
 }
 
-func (c *preparedConsumer) write() error {
+func (c *preparedConsumer) write(dir string) error {
 	for _, target := range slices.Sorted(maps.Keys(c.packages)) {
-		if err := writeSlot(c.Dir, target, c.packages[target]); err != nil {
+		if err := writeSlot(dir, target, c.packages[target]); err != nil {
 			return fmt.Errorf("%s: %w", c.Name, err)
 		}
 	}
