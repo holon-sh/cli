@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -684,6 +685,44 @@ func TestDevSavesCostLittle(t *testing.T) {
 			}
 		}
 	})
+	t.Run("independent apps reload concurrently", func(t *testing.T) {
+		withReload(t, true, []map[string]string{{
+			manifestFileName: gammaManifest + "- name: beta\n  path: ./shared\n- name: delta\n  path: ./shared\n",
+		}, pythonApp("shared", "beta", ""), callerApp("gamma", "beta")}, func(t *testing.T, f *reloadFixture) {
+			made := f.requested(func() {
+				f.save(map[string]string{"alpha/tools.py": "second", "shared/tools.py": "second"}, "gamma: ready")
+			})
+			var reloads []time.Duration
+			for _, r := range made {
+				if r.what == "POST source 200" {
+					reloads = append(reloads, r.after)
+				}
+			}
+			slices.Sort(reloads)
+			if want := []time.Duration{devDebounce, devDebounce, devDebounce + 2*roundTrip, devDebounce + 2*roundTrip}; !slices.Equal(reloads, want) {
+				t.Fatalf("reload start times = %v, want %v (requests=%+v)", reloads, want, made)
+			}
+		})
+	})
+	t.Run("apps that call an app outside the project never run against a superseded read of it", func(t *testing.T) {
+		withReload(t, true, []map[string]string{{manifestFileName: gammaManifest}, callerApp("alpha", "linear"), callerApp("gamma", "linear")}, func(t *testing.T, f *reloadFixture) {
+			var reads atomic.Int32
+			f.harness.control.onMatch(map[string]string{"app": "linear"}, func(w http.ResponseWriter, _ *http.Request) {
+				tool := "lookup_v2"
+				if reads.Add(1) == 1 {
+					time.Sleep(roundTrip)
+					tool = "lookup_v1"
+				}
+				writeJSON(w, json.RawMessage(strings.ReplaceAll(servedContract, `"lookup"`, `"`+tool+`"`)))
+			}, protocol.ToolGetAppContract)
+			f.save(map[string]string{"alpha/tools.py": "second", "gamma/tools.py": "second"}, "gamma: ready")
+			for _, sent := range f.reloadRequests() {
+				if !hasClient(sent.files, "holon/apps/linear", "lookup") || hasClient(sent.files, "holon/apps/linear", "lookup_v1") {
+					t.Fatalf("%s was sent without a client, or with the superseded one", sent.App)
+				}
+			}
+		})
+	})
 }
 
 func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
@@ -829,6 +868,23 @@ func TestDevLeavesInstalledDependenciesOut(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestDevStopsAppsThatWaitWhenCanceled(t *testing.T) {
+	withReload(t, true, []map[string]string{{manifestFileName: gammaManifest}, callerApp("gamma", "alpha")}, func(t *testing.T, f *reloadFixture) {
+		client := filepath.Join(f.root, "gamma/holon/apps/alpha")
+		ok(t, os.RemoveAll(client))
+		f.lock(func() { f.intercept = stalled })
+		f.harness.files.save(t, f.root, map[string]string{"alpha/tools.py": "second", "gamma/tools.py": "second"})
+		f.await(time.Second, func() (sending bool) { f.lock(func() { sending = f.intercept == nil }); return sending })
+		ok(t, f.stop())
+		if stderr := f.stderr.String(); !strings.HasSuffix(stderr, "alpha: failed: context canceled\ngamma: failed: context canceled\n") {
+			t.Fatalf("stderr=%q", stderr)
+		}
+		if _, err := os.Stat(client); !os.IsNotExist(err) {
+			t.Fatalf("gamma got a client after the cancel: %v", err)
+		}
+	})
 }
 
 func TestDevSessionLifecycle(t *testing.T) {
@@ -1053,6 +1109,19 @@ func TestDevBuildsWhatASaveCallsFor(t *testing.T) {
 			saves: []save{{map[string]string{"alpha/tools.py": "second", "beta/tools.py": "second"}, "alpha: ready"}}, want: "beta[] alpha[] alpha[]",
 		},
 		{
+			name: "an app after the ones that the app it calls depends on", files: map[string]string{manifestFileName: gammaManifest + betaApp, "alpha/server.json": serverJSON("alpha", `"requires":{"beta":{}}`), "gamma/server.json": serverJSON("gamma", `"requires":{"alpha":{}}`)},
+			runs:  needs("alpha", "holon/apps/beta", "lookup_second"),
+			saves: []save{{map[string]string{"beta/tools.py": "second", "gamma/tools.py": "second"}, "gamma: ready"}}, want: "beta[] alpha[] gamma[]",
+		},
+		{
+			name: "an app only once more than its own changes allow while an app outside the project keeps changing", files: map[string]string{"alpha/server.json": serverJSON("alpha", `"requires":{"linear":{}}`)},
+			runs: func(f *reloadFixture, _ sentSource) bool {
+				f.outside = strings.ReplaceAll(servedContract, `"lookup"`, fmt.Sprintf(`"lookup_%d"`, len(f.reloads)))
+				return true
+			},
+			saves: []save{{map[string]string{"alpha/tools.py": "second"}, "alpha: ready"}}, want: "alpha[] alpha[] alpha[] alpha[]",
+		},
+		{
 			name:  "an app again with the new types of an app outside the project, and its page with the app's own",
 			files: map[string]string{"alpha/server.json": serverJSON("alpha", `"requires":{"linear":{}}`), "alpha/package.json": `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-ui":"0.0.1"}}`},
 			runs: func(f *reloadFixture, s sentSource) bool {
@@ -1094,7 +1163,7 @@ func TestDevBuildsWhatASaveCallsFor(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			withReload(t, true, []map[string]string{pythonApp("beta", "beta", ""), pythonApp("db", "db", `"binding":true`), {
+			withReload(t, true, []map[string]string{pythonApp("beta", "beta", ""), pythonApp("gamma", "gamma", ""), pythonApp("db", "db", `"binding":true`), {
 				manifestFileName: alphaManifest + betaApp, "alpha/server.py": "import mcp\n", "alpha/pyproject.toml": alphaProject + "dependencies = [\"holon-sh\"]\n",
 			}, tc.files}, func(t *testing.T, f *reloadFixture) {
 				f.update(func() {
@@ -1118,6 +1187,34 @@ func TestDevBuildsWhatASaveCallsFor(t *testing.T) {
 				}
 				if failed := strings.Contains(f.stderr.String(), "failed"); failed != strings.Contains(tc.saves[0].line, "failed") {
 					t.Errorf("a failure is reported = %t; stderr=%q", failed, f.stderr.String())
+				}
+			})
+		})
+	}
+}
+
+func TestDevRetriesAnAppThatFailsWhileOneItUsesRestarts(t *testing.T) {
+	for _, slow := range []string{"alpha", "gamma"} {
+		t.Run("with a slow "+slow, func(t *testing.T) {
+			withReload(t, true, []map[string]string{callerApp("beta", "linear"), callerApp("gamma", "linear"), {
+				manifestFileName: gammaManifest + betaApp, "alpha/server.json": serverJSON("alpha", `"requires":{"beta":{}}`),
+			}}, func(t *testing.T, f *reloadFixture) {
+				f.update(func() {
+					f.outside = strings.ReplaceAll(servedContract, `"lookup"`, `"lookup_outside"`)
+					f.runs = func(s sentSource) bool {
+						starts := s.App != "alpha" || hasClient(f.running["beta"].files, "holon/apps/linear", "lookup_outside")
+						if s.App == slow {
+							f.mu.Unlock()
+							time.Sleep(5 * time.Second)
+							f.mu.Lock()
+						}
+						return starts
+					}
+				})
+				f.save(map[string]string{"alpha/tools.py": "second", "gamma/tools.py": "second"}, "alpha: ready")
+				f.watching()
+				if stderr := f.stderr.String(); strings.Contains(stderr, "failed") {
+					t.Fatalf("stderr=%q", stderr)
 				}
 			})
 		})

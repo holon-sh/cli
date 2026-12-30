@@ -767,6 +767,12 @@ func pythonApp(dir, name, holon string) map[string]string {
 	}
 }
 
+func callerApp(name, requires string) map[string]string {
+	files := pythonApp(name, name, `"requires":{"`+requires+`":{}}`)
+	files[filepath.Join(name, "pyproject.toml")] += "dependencies = [\"holon-sh\"]\n"
+	return files
+}
+
 type overlayEntry struct {
 	*tar.Header
 	held []byte // a file's bytes, or a link's target
