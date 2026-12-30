@@ -252,7 +252,7 @@ func mountDeviceAuth(t *testing.T, mux *http.ServeMux, issuer string, check func
 	t.Helper()
 	base := strings.TrimSuffix(issuer, "/")
 	mux.HandleFunc(protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
-		assertOrigin(t, r, testConsole)
+		assertOrigin(t, r, testHost)
 		writeJSON(w, protocol.Info{
 			Installation: protocol.InstallationReference{Origin: base, UID: "test-installation"}, Version: "test",
 			OAuth: &protocol.OAuthInfo{Issuer: issuer, CLIClientID: "cli-test"},

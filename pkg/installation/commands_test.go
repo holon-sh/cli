@@ -101,8 +101,8 @@ func TestLogin(t *testing.T) {
 					}
 				}
 				if tc.bearer != "" && !tc.down {
-					session := must(protocol.SessionAudience(testOrigin, protocol.ModeDevelopment, "calm-fox-42"))(t)
-					control := must(protocol.HostOrigin(testOrigin, protocol.ConsoleHost, ""))(t)
+					session := must(protocol.SessionAudience(testOrigin, "calm-fox-42"))(t)
+					control := protocol.ConsoleOrigin(testOrigin)
 					checkApp := func(ep, want string) {
 						t.Helper()
 						if tok := must(config.Auth.AppToken(t.Context(), ep))(t); strings.TrimRight(tok, "=") != want {
@@ -179,7 +179,7 @@ func TestMachineCredentials(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				mux := http.NewServeMux()
 				mux.HandleFunc(protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
-					assertOrigin(t, r, testConsole)
+					assertOrigin(t, r, testHost)
 					info := protocol.Info{Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}, Version: "test"}
 					if tc.status != 0 {
 						info.OAuth = &protocol.OAuthInfo{Issuer: "https://identity.example/realm", CLIClientID: "human-cli"}
@@ -227,7 +227,7 @@ func TestMachineCredentials(t *testing.T) {
 func TestCommandsSelectAnInstallation(t *testing.T) {
 	project := map[string]string{manifestFileName: "origin: project.example\n" + alphaManifest, "other.yaml": "origin: https://other.example/\n" + alphaManifest}
 	configDelete := []string{"config", "delete", "alpha", "REGION"}
-	session, _ := protocol.SessionAudience("https://project.example", protocol.ModeDevelopment, "s1")
+	session, _ := protocol.SessionAudience("https://project.example", "s1")
 	const saved, none = `{"origin":"https://saved.example"}`, "none"
 	for _, tc := range []struct {
 		host, resource, contract, saved, info, moved string
@@ -235,15 +235,15 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 		args                                         []string
 		env                                          map[string]string
 	}{
-		{args: configDelete, host: "console.saved.example", info: `{"installation":{"origin":"https://other.example","uid":"installation"},"oauth":null}`},
+		{args: configDelete, host: "saved.example", info: `{"installation":{"origin":"https://other.example","uid":"installation"},"oauth":null}`},
 		{args: configDelete, host: "saved.example", moved: "https://moved.example/"},
-		{files: project, args: configDelete, host: "console.project.example"},
-		{files: project, args: []string{"deploy", "--file", "other.yaml"}, host: "console.other.example"},
-		{files: project, args: configDelete, env: map[string]string{"HOLON_ORIGIN": "https://env.example/"}, host: "console.env.example"},
-		{files: project, args: append(configDelete, "--origin", "flag.example"), env: map[string]string{"HOLON_ORIGIN": "env.example"}, host: "console.flag.example"},
-		{files: project, resource: session + "/mcp", host: "console.project.example"},
-		{contract: "alpha", host: "console.saved.example"},
-		{files: project, args: configDelete, env: map[string]string{"ACTIONS_ID_TOKEN_REQUEST_URL": "https://github.example/token?v=1"}, host: "console.project.example"},
+		{files: project, args: configDelete, host: "project.example"},
+		{files: project, args: []string{"deploy", "--file", "other.yaml"}, host: "other.example"},
+		{files: project, args: configDelete, env: map[string]string{"HOLON_ORIGIN": "https://env.example/"}, host: "env.example"},
+		{files: project, args: append(configDelete, "--origin", "flag.example"), env: map[string]string{"HOLON_ORIGIN": "env.example"}, host: "flag.example"},
+		{files: project, resource: session + "/mcp", host: "project.example"},
+		{contract: "alpha", host: "saved.example"},
+		{files: project, args: configDelete, env: map[string]string{"ACTIONS_ID_TOKEN_REQUEST_URL": "https://github.example/token?v=1"}, host: "project.example"},
 		{files: project, args: configDelete, env: map[string]string{"HOLON_CLIENT_ID": "ci", "HOLON_CLIENT_SECRET": "ci-secret"}},
 		{files: project, args: configDelete, env: map[string]string{"HOLON_ID_TOKEN": "e30.e30.c2ln"}},
 		{args: configDelete, env: map[string]string{"HOLON_CLIENT_ID": "ci-deployer"}},
@@ -290,11 +290,7 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 						case tc.info != "":
 							_, _ = io.WriteString(rec, tc.info)
 						case tc.moved != "":
-							if strings.HasPrefix(r.URL.Host, "console.") {
-								http.NotFound(rec, r)
-							} else {
-								http.Redirect(rec, r, tc.moved, http.StatusPermanentRedirect)
-							}
+							http.Redirect(rec, r, tc.moved, http.StatusPermanentRedirect)
 						default:
 							return nil, errors.New("unreachable")
 						}
@@ -365,7 +361,7 @@ func TestAppCommands(t *testing.T) {
 		}}}}
 		h.control.on(func(w http.ResponseWriter, _ *http.Request) {
 			items := []any{sessionAnswer{sessions[0], died}}
-			for _, s := range sessions[1:] {
+			for _, s := range append(sessions, production)[1:] {
 				items = append(items, s)
 			}
 			writeJSON(w, map[string]any{"items": items})

@@ -145,13 +145,7 @@ func (m *Client) connect(ctx context.Context) error {
 		return err
 	}
 	var info protocol.Info
-	read := func(origin string) error {
-		return m.send(ctx, http.MethodGet, origin+protocol.APIPathInfo, "", "", nil, 0, defaultHTTPTimeout, maxHTTPBody, &info)
-	}
-	err := read(m.console)
-	if _, ok := errors.AsType[*httpError](err); ok {
-		err = read(m.baseURL)
-	}
+	err := m.send(ctx, http.MethodGet, m.baseURL+protocol.APIPathInfo, "", "", nil, 0, defaultHTTPTimeout, maxHTTPBody, &info)
 	if failure, ok := errors.AsType[*httpError](err); ok && failure.MovedTo != "" {
 		return fmt.Errorf("this installation moved to %s; run holon login %s", failure.MovedTo, failure.MovedTo)
 	}
@@ -209,8 +203,7 @@ func newLocalAuthManager(config ClientConfig) (*Client, error) {
 	}
 	client := *cmp.Or(config.HTTPClient, http.DefaultClient)
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	manager.baseURL, manager.httpClient = origin, &client
-	manager.console, _ = protocol.HostOrigin(origin, protocol.ConsoleHost, "")
+	manager.baseURL, manager.console, manager.httpClient = origin, protocol.ConsoleOrigin(origin), &client
 	manager.statePath = filepath.Join(dir, "remotes", digest.FromBytes([]byte(origin)).Encoded()+".tokens.json")
 	return manager, nil
 }
@@ -577,7 +570,7 @@ func (m *Client) bearerToken(ctx context.Context, audience string) (string, erro
 	if m.info.OAuth == nil {
 		return "", nil
 	}
-	token, err := m.resourceToken(ctx, cmp.Or(audience, m.console))
+	token, err := m.resourceToken(ctx, audience)
 	if err != nil {
 		return "", err
 	}
@@ -859,7 +852,7 @@ func (m *Client) send(ctx context.Context, method, endpoint, token, contentType 
 type bearerKey struct{}
 
 func (m *Client) Call(ctx context.Context, tool string, input, output any) error {
-	token, err := m.bearerToken(ctx, "")
+	token, err := m.bearerToken(ctx, m.console)
 	if err != nil {
 		return err
 	}

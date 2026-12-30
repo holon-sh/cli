@@ -173,7 +173,7 @@ func (p manifestSpec) app(name string) (manifestApp, error) {
 }
 
 func resolveManifest(ctx context.Context, options buildOptions, manifest manifestSpec, deployed []protocol.App, apps ...string) (manifestSpec, error) {
-	if _, err := options.manager.bearerToken(ctx, ""); err != nil {
+	if _, err := options.manager.bearerToken(ctx, options.manager.console); err != nil {
 		return manifestSpec{}, err
 	}
 	if len(apps) == 0 {
@@ -586,7 +586,7 @@ func (u *imageUpload) push(ctx context.Context, app manifestApp, image func(*rem
 		if u.production && grant.Grant != "" {
 			ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 			defer cancel()
-			if _, err = appartifact.Publish(ctx, repository, pushed, mcpregistry.BuildRecord(app.resolved.App, app.resolved.descriptor), true); err != nil {
+			if _, err = appartifact.Publish(ctx, repository, pushed, mcpregistry.BuildRecord(app.resolved.App, app.resolved.descriptor)); err != nil {
 				return err
 			}
 		}

@@ -174,7 +174,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 		dev.markBuilding(request.Apps)
 		err = printSession(dev.session.Name)
 	} else if status := HTTPStatus(err); status < http.StatusBadRequest || status >= http.StatusInternalServerError {
-		err = fmt.Errorf("session creation outcome is unknown; inspect sessions at %s/?environment=%s before retrying: %w", manager.console, protocol.ModeDevelopment, err)
+		err = fmt.Errorf("session creation outcome is unknown; inspect sessions at %s/#/apps?environment=%s before retrying: %w", manager.console, protocol.ModeDevelopment, err)
 	}
 	if err != nil {
 		return err
@@ -230,14 +230,6 @@ func (m *Client) sessionRecordPath(manifest manifestSpec, selection []string) st
 	}
 	fields = append(fields, strings.Join(selection, "\x00"))
 	return filepath.Join(filepath.Dir(m.statePath), digest.FromString(strings.Join(fields, "\x00")).Encoded()+".dev-session")
-}
-
-func (m *Client) sessionAudience(name string) (string, error) {
-	mode := protocol.ModeDevelopment
-	if name == protocol.ProductionName {
-		mode = protocol.ModeProduction
-	}
-	return protocol.SessionAudience(m.baseURL, mode, name)
 }
 
 func (m *Client) Session(ctx context.Context, name string) (protocol.SessionResponse, error) {
@@ -412,7 +404,7 @@ func browserURL(audience string, app protocol.App) string {
 }
 
 func (m *Client) pages(ctx context.Context, session protocol.SessionResponse) ([]protocol.SessionEndpoint, error) {
-	audience, err := m.sessionAudience(session.Name)
+	audience, err := protocol.SessionAudience(m.baseURL, session.Name)
 	var token string
 	if err == nil {
 		token, err = m.bearerToken(ctx, audience)
@@ -499,7 +491,7 @@ func (m *Client) logs(ctx context.Context, request logsRequest, follow bool, std
 	for delay := logPoll; ; {
 		var records []protocol.LogRecord
 		var omitted time.Time
-		token, err := m.bearerToken(ctx, "")
+		token, err := m.bearerToken(ctx, m.console)
 		if err == nil {
 			records, omitted, err = unread(token)
 		} else if !errors.Is(err, errRefreshFailed) {
@@ -591,7 +583,7 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		named, used = append(named, app.Name), append(append(used, app.Name), app.Requires...)
 	}
 	for range 3 {
-		token, err := manager.bearerToken(ctx, "")
+		token, err := manager.bearerToken(ctx, manager.console)
 		if err = cmp.Or(ctx.Err(), err); err != nil {
 			return protocol.SessionResponse{}, err
 		}
@@ -986,7 +978,7 @@ func (o *progressOutput) notices(compute sessionCompute) {
 
 // endpoints prints heading, and under it where the apps are, unless that has not changed since it was last printed.
 func (o *progressOutput) endpoints(stdout io.Writer, heading string, manager *Client, name string, apps []manifestApp) error {
-	audience, err := manager.sessionAudience(name)
+	audience, err := protocol.SessionAudience(manager.baseURL, name)
 	if err != nil {
 		return err
 	}

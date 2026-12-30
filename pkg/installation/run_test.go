@@ -637,7 +637,7 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					if err := json.Unmarshal(output.Bytes(), &result); err != nil {
 						t.Fatalf("stdout must contain only JSON: %v, output=%s", err, output.String())
 					}
-					audience, _ := protocol.SessionAudience(testOrigin, protocol.ModeDevelopment, "gentle-otter-482")
+					audience, _ := protocol.SessionAudience(testOrigin, "gentle-otter-482")
 					if len(result.Endpoints) != 1 || result.Endpoints[0].URL != "https://preview.example/mcp/echo" ||
 						!reflect.DeepEqual(result.Pages, []protocol.SessionEndpoint{{Name: "echo", URL: audience + "/echo/"}}) {
 						t.Fatalf("detached JSON = %+v", result)

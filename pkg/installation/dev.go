@@ -1125,7 +1125,7 @@ func (d *devLoop) syncApp(ctx context.Context, app string, archive packedArchive
 }
 
 func (m *Client) postSync(ctx context.Context, session, app string, archive packedArchive, opts syncOptions) (runtimecontract.SyncReply, error) {
-	token, err := m.bearerToken(ctx, "")
+	token, err := m.bearerToken(ctx, m.console)
 	if err != nil {
 		return runtimecontract.SyncReply{}, err
 	}

@@ -740,7 +740,7 @@ func scopeSessions(ctx context.Context, manager *Client, scope configurationScop
 		Items []sessionAnswer `json:"items"`
 	}
 	err := manager.Call(ctx, protocol.ToolListSessions, struct{}{}, &list)
-	return list.Items, err
+	return slices.DeleteFunc(list.Items, func(s sessionAnswer) bool { return s.Name == protocol.ProductionName }), err
 }
 
 // developmentSession returns the one development session that runs app or, for an empty app, the only session.

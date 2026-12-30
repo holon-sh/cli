@@ -186,7 +186,7 @@ func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, 
 	mu.Unlock()
 
 	buildDone := upload.output.measure(app.Name, "build")
-	token, err := upload.manager.bearerToken(ctx, "")
+	token, err := upload.manager.bearerToken(ctx, upload.manager.console)
 	var res runtimecontract.BuildResult
 	if err == nil {
 		body, _ := json.Marshal(spec)
