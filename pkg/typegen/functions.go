@@ -163,11 +163,23 @@ class {{.Class}}:
 
 	pythonTools = parseTemplate(pythonStubHead+`{{if .Events}}from . import events as _events
 {{end}}
+_Call = _typing.TypeVar("_Call")
+
+class _Callable(_typing.Generic[_Call]):
+    __call__: _Call
+    def __init__(self, call: _Call) -> None: ...
+    def __get__(self, instance: _builtins.object, owner: _builtins.object = None, /) -> _Call: ...
+
+class _Methods:
+    class {{.Class}}:
+        """The functions as methods. A type checker names a method and its class in its errors."""
+{{range .Methods}}{{.Def (printf "async def %s" .Name) (printf "Outputs.%s" .Name)}}{{end}}
 class _Fn:
     """The functions as objects. A type checker names the class of an object in its errors."""
 {{range .Methods}}{{$output := printf "Outputs.%s" .Name}}
     class {{$.Class}}_{{.Name}}{{if (index $.Events .Name).Name}}(_events._Event.{{$.Class}}_{{.Name}}){{end}}:
-{{if not $.Own}}{{.Def "async def __call__" $output}}{{end}}{{.Def "def prepare" (printf "_ToolCall[%s]" $output)}}
+{{if not $.Own}}        __call__ = _Callable(_Methods.{{$.Class}}().{{.Name}})
+{{end}}{{.Def "def prepare" (printf "_ToolCall[%s]" $output)}}
 {{- if index $.Reads .Name}}{{.Def "def watch" (printf "_WatchStream[%s]" $output)}}{{end}}
 {{- if $.Tasks}}{{.Def "async def start" (printf "_Task[%s]" $output)}}        def task(self, id: _builtins.str, /) -> _Task[{{$output}}]: ...
 {{end}}{{end}}

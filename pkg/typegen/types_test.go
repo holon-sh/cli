@@ -661,8 +661,8 @@ async def main() -> None:
 		`    functools.partial(apps.reports.export_orders, store=1)`, `    functools.partial(apps.shop.export_orders, store="sf")`,
 	)
 	says(t, output,
-		`Argument "store" to "__call__" of "Reports_export_orders" has incompatible type "int"; expected "str"`,
-		`Missing named argument "store" for "__call__" of "Reports_orders"`,
+		`Argument "store" to "export_orders" of "Reports" has incompatible type "int"; expected "str"`,
+		`Missing named argument "store" for "orders" of "Reports"`,
 		`Unexpected keyword argument "shop" for "start" of "Reports_export_orders"`,
 		`"Reports_export_orders" has no attribute "watch"`, `"Reports_pack" has no attribute "watch"`,
 		`"Reports_orders" has no attribute "now"`, `"Shop_export_orders" has no attribute "start"`,
