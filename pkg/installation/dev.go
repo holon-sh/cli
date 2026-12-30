@@ -290,18 +290,19 @@ type heldSource struct {
 	page                              bool   // whether the pod was asked for the page
 	mount                             string // where the pod was asked to serve it
 	files, pageFiles, started, source string
+	readySince                        protocol.Time
 	verify                            <-chan bool
 }
 
 type savedSource struct {
 	Page                              bool
 	Files, PageFiles, Started, Source string
+	ReadySince                        protocol.Time
 }
 
 type sessionState struct {
-	Session    string
-	Generation int64
-	Sent       map[string]savedSource
+	Session string
+	Sent    map[string]savedSource
 }
 
 type sessionRead struct {
@@ -482,10 +483,10 @@ func (d *devLoop) recordSession() {
 }
 
 func (d *devLoop) recordSent() {
-	state := sessionState{Session: d.session.UID, Generation: d.session.Generation, Sent: map[string]savedSource{}}
+	state := sessionState{Session: d.session.UID, Sent: map[string]savedSource{}}
 	for name, s := range d.sent {
-		if !d.rollout && s.source != "" && s.mount == "" {
-			state.Sent[name] = savedSource{s.page, s.files, s.pageFiles, s.started, s.source}
+		if s.readySince != (protocol.Time{}) && s.mount == "" {
+			state.Sent[name] = savedSource{s.page, s.files, s.pageFiles, s.started, s.source, s.readySince}
 		}
 	}
 	data, _ := json.Marshal(state)
@@ -818,13 +819,13 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	}
 	last := d.sent[app.Name]
 	if last.verify != nil {
-		if !<-last.verify {
+		if !<-last.verify || last.readySince != readySince(d.session) {
 			last = heldSource{}
 		}
 		last.verify = nil
 		d.sent[app.Name] = last
 	}
-	next := heldSource{page: wantPage, mount: mount, files: appDigest, pageFiles: pageDigest, started: last.started, source: last.source}
+	next := heldSource{page: wantPage, mount: mount, files: appDigest, pageFiles: pageDigest, started: last.started, source: last.source, readySince: last.readySince}
 	if next == last {
 		return false, nil
 	}
@@ -858,7 +859,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 		}
 		return !pageOnly, err
 	}
-	next.source = archive.Digest.String()
+	next.source, next.readySince = archive.Digest.String(), readySince(d.session)
 	d.sent[app.Name] = next
 	_, _ = io.WriteString(d.output.logs(), reply.Output)
 	return !pageOnly, nil
@@ -1187,14 +1188,21 @@ func (d *devLoop) resume(ctx context.Context, desired protocol.AppsRequest) (fun
 	sent, session := map[string]heldSource{}, d.session.Name
 	for name, s := range state.Sent {
 		check := make(chan bool, 1)
-		sent[name] = heldSource{page: s.Page, files: s.Files, pageFiles: s.PageFiles, started: s.Started, source: s.Source, verify: check}
+		sent[name] = heldSource{page: s.Page, files: s.Files, pageFiles: s.PageFiles, started: s.Started, source: s.Source, readySince: s.ReadySince, verify: check}
 		wg.Go(func() { check <- d.manager.sourceMatches(verifyCtx, session, name, s.Source) })
 	}
-	err := d.update(ctx, desired)
-	if ready, _ := SessionReady(d.session); ready && d.session.UID == state.Session && d.session.Generation == state.Generation {
+	if d.session.UID == state.Session {
 		maps.Copy(d.sent, sent)
 	}
-	return func() { cancel(); wg.Wait() }, err
+	return func() { cancel(); wg.Wait() }, d.update(ctx, desired)
+}
+
+func readySince(session protocol.SessionResponse) protocol.Time {
+	condition := session.Condition(protocol.ConditionReady)
+	if condition.Status != protocol.ConditionTrue {
+		return protocol.Time{}
+	}
+	return condition.LastTransitionTime
 }
 
 // sourceMatches validates the session's recorded checkpoint against source via [RFC 9110 §13.1.2].

@@ -60,7 +60,8 @@ type reloadFixture struct {
 	outage                     map[string]bool
 	outside                    string
 	updates, creates, revision int
-	generation                 int64
+	generation, observed       int64
+	readySince, renewed        time.Time
 	served                     []protocol.App
 	changed                    chan struct{}
 	reads, contracts           int
@@ -90,6 +91,14 @@ type sentSource struct {
 func (f *reloadFixture) lock(fn func())       { f.mu.Lock(); defer f.mu.Unlock(); fn() }
 func (f *reloadFixture) update(change func()) { f.lock(func() { change(); f.moved() }) }
 func (f *reloadFixture) moved()               { f.revision++; close(f.changed); f.changed = make(chan struct{}) }
+func (f *reloadFixture) respec(replacesPods bool) {
+	if replacesPods {
+		f.readySince = time.Now()
+	}
+	f.generation++
+	f.moved()
+	time.AfterFunc(time.Second, func() { f.update(func() { f.observed = f.generation }) })
+}
 func (f *reloadFixture) reloadRequests() []sentSource {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -118,7 +127,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 	h.grantHost = "dev." + testHost
 	f := &reloadFixture{
 		t: t, root: must(filepath.EvalSymlinks(t.TempDir()))(t), harness: h, ready: ready,
-		changed: make(chan struct{}), outside: servedContract,
+		changed: make(chan struct{}), outside: servedContract, readySince: time.Now(), renewed: time.Now(),
 	}
 	for _, some := range files {
 		testfiles.Write(t, f.root, some)
@@ -149,13 +158,17 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 		writeJSON(w, json.RawMessage(strings.NewReplacer(`"lookup"`, `"lookup_`+tools+`"`, `"description":"alpha"`, `"description":"`+tools+`"`).Replace(servedContract)))
 	}, protocol.ToolGetAppContract)
 	session := func() protocol.SessionResponse {
-		condition := protocol.Condition{Type: protocol.ConditionReady, Status: "True", Reason: "Ready"}
+		condition := protocol.Condition{Type: protocol.ConditionReady, Status: "True", Reason: "Ready", LastTransitionTime: protocol.Time(f.readySince)}
 		if !f.ready {
 			condition = protocol.Condition{Type: protocol.ConditionReady, Status: "False", Reason: cmp.Or(f.unready, "Provisioning")}
 		}
+		var conditions []protocol.Condition
+		if f.observed == f.generation {
+			conditions = append(conditions, condition)
+		}
 		return protocol.SessionResponse{
 			Name: "gentle-otter-482", UID: sessionUID, Apps: f.served, Generation: f.generation, Revision: strconv.Itoa(f.revision),
-			Endpoints: []protocol.SessionEndpoint{{Name: "alpha"}}, Conditions: []protocol.Condition{condition},
+			Endpoints: []protocol.SessionEndpoint{{Name: "alpha"}}, Conditions: conditions,
 		}
 	}
 	h.control.on(func(w http.ResponseWriter, r *http.Request) {
@@ -195,11 +208,16 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 				return slices.Contains(input.Remove, a.Name) || slices.ContainsFunc(input.Desired.Apps, func(d protocol.App) bool { return d.Name == a.Name })
 			})...)
 			if len(protocol.ChangedApps(f.served, served)) != 0 {
-				f.generation++
+				f.respec(true)
 			}
 			f.served = served
 			f.updates++
 			f.moved()
+		case tool == protocol.ToolRenewSession:
+			if time.Since(f.renewed) >= 5*time.Minute {
+				f.renewed = time.Now()
+				f.respec(false)
+			}
 		case tool == protocol.ToolGetSession:
 			f.reads, f.lastRead = f.reads+1, input.Revision
 			for input.Revision == strconv.Itoa(f.revision) && r.Context().Err() == nil {
@@ -712,15 +730,19 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 	for _, tc := range []struct {
 		name, serving, mount string
 		files                map[string]string
-		between              func(*reloadFixture)
+		during, between      func(*reloadFixture)
 		reloads              int
 		wantFail             bool
 	}{
-		{name: "an unchanged app with a pre-deploy hook is not reloaded", files: map[string]string{"alpha/hooks/pre-deploy.py": "def run():\n    pass\n"}, between: func(*reloadFixture) {}},
+		{name: "an unchanged app with a pre-deploy hook is not reloaded, however often its lease was renewed", files: map[string]string{"alpha/hooks/pre-deploy.py": "def run():\n    pass\n"}, between: func(*reloadFixture) {}},
 		{name: "a changed manifest is reloaded", between: func(f *reloadFixture) {
 			testfiles.Write(f.t, f.root, map[string]string{manifestFileName: alphaManifest + "  mount: /docs\n"})
 		}, reloads: 1, serving: "alpha/docs linear"},
-		{name: "a session updated while stopped is reloaded", between: func(f *reloadFixture) { f.generation++ }, reloads: 1},
+		{name: "a pod replaced while stopped is reloaded", between: func(f *reloadFixture) { f.respec(true) }, reloads: 1},
+		{name: "a pod replaced while the earlier run went on is reloaded", during: func(f *reloadFixture) {
+			f.update(func() { f.respec(true) })
+			f.save(map[string]string{manifestFileName: alphaManifest + "# the same apps\n"}, "")
+		}, between: func(*reloadFixture) {}, reloads: 1},
 		{name: "an app changed by another client is reloaded", between: func(f *reloadFixture) {
 			other := f.running["alpha"]
 			other.Digest = "sha256:other"
@@ -745,7 +767,12 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 				f.start()
 				f.watching()
 				f.save(map[string]string{"alpha/tools.py": "second"}, "alpha: ready")
+				if tc.during != nil {
+					tc.during(f)
+				}
+				time.Sleep(6 * time.Minute)
 				ok(t, f.stop())
+				time.Sleep(6 * time.Minute)
 				f.update(func() { tc.between(f); f.contracts = 0 })
 				sent := len(f.reloadRequests())
 				f.start()
