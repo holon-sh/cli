@@ -255,15 +255,114 @@ func (s *Served) Document(name string) (*Document, error) {
 	return NewDocument(&Metadata{Identity: Identity{Name: name, Version: unversioned}, Schema: contract})
 }
 
-type exactNumber struct{ rat string }
-
-func normalizeSchema(schema json.RawMessage) (any, error) {
-	if len(schema) == 0 {
-		return true, nil
+type (
+	exactNumber  struct{ rat string }
+	schemaMode   uint8
+	schemaNode   interface{ schemaNode() }
+	boolSchema   bool
+	otherSchema  struct{ raw any }
+	objectSchema struct {
+		Properties map[string]schemaNode `json:"properties"`
+		Required   []string              `json:"required"`
+		Additional schemaNode            `json:"additionalProperties"`
+		Items      schemaNode            `json:"items"`
+		Rest       map[string]any        `json:",embed"`
 	}
-	value, err := jsonschema.UnmarshalJSON(bytes.NewReader(schema))
-	value = canonicalizeNumbers(value)
-	eachSchema(value, func(v map[string]any) {
+	parsedSchema struct {
+		root      schemaNode
+		unsafeRef bool
+	}
+)
+
+const (
+	exactSchema schemaMode = iota
+	inputSchema
+	relaxedOutputSchema
+	strictOutputSchema
+)
+
+func (boolSchema) schemaNode()    {}
+func (otherSchema) schemaNode()   {}
+func (*objectSchema) schemaNode() {}
+
+func (o *objectSchema) effectiveAdditional(relaxClosed bool) schemaNode {
+	if o.Additional == nil || relaxClosed && o.Additional == boolSchema(false) || reflect.DeepEqual(o.Additional, &objectSchema{}) {
+		return boolSchema(true)
+	}
+	return o.Additional
+}
+
+func triviallySubsumed(sub, sup schemaNode) bool {
+	_, other := sub.(otherSchema)
+	return sub == boolSchema(false) || !other && sup == boolSchema(true)
+}
+
+var schemaOpts jsonv2.Options
+
+func init() {
+	schemaOpts = jsonv2.JoinOptions(
+		jsontext.AllowInvalidUTF8(true),
+		jsonv2.WithUnmarshalers(jsonv2.JoinUnmarshalers(
+			jsonv2.UnmarshalFromFunc(func(dec *jsontext.Decoder, dst *any) error {
+				if dec.PeekKind() != '0' {
+					return errors.ErrUnsupported
+				}
+				tok, err := dec.ReadToken()
+				if err != nil {
+					return err
+				}
+				if r, ok := new(big.Rat).SetString(tok.String()); ok {
+					*dst = exactNumber{r.RatString()}
+				} else {
+					*dst = json.Number(tok.String())
+				}
+				return nil
+			}),
+			jsonv2.UnmarshalFromFunc(func(dec *jsontext.Decoder, dst *schemaNode) error {
+				switch dec.PeekKind() {
+				case 't', 'f':
+					var b bool
+					err := jsonv2.UnmarshalDecode(dec, &b)
+					*dst = boolSchema(b)
+					return err
+				case '{':
+					obj := new(objectSchema)
+					err := jsonv2.UnmarshalDecode(dec, obj, schemaOpts)
+					*dst = obj
+					return err
+				default:
+					var v any
+					err := jsonv2.UnmarshalDecode(dec, &v, schemaOpts)
+					*dst = otherSchema{v}
+					return err
+				}
+			}),
+		)),
+	)
+}
+
+func parseSchema(raw json.RawMessage) (parsedSchema, error) {
+	if len(raw) == 0 {
+		return parsedSchema{root: boolSchema(true)}, nil
+	}
+	var root schemaNode
+	if err := jsonv2.Unmarshal(raw, &root, schemaOpts); err != nil {
+		return parsedSchema{}, err
+	}
+	atRoot := true
+	var hasRef, nestedID, badRef bool
+	visit := func(v map[string]any) {
+		if !atRoot && (v["$id"] != nil || v["id"] != nil) {
+			nestedID = true
+		}
+		atRoot = false
+		if v["$dynamicRef"] != nil || v["$recursiveRef"] != nil {
+			badRef = true
+		}
+		if ref, ok := v["$ref"]; ok {
+			hasRef = true
+			badRef = badRef || !isRootDefRef(ref)
+		}
 		for k, member := range v {
 			switch k {
 			case "description", "title", "$comment", "examples":
@@ -277,26 +376,28 @@ func normalizeSchema(schema json.RawMessage) (any, error) {
 				}
 			}
 		}
-	})
-	return value, err
-}
-
-func canonicalizeNumbers(v any) any {
-	switch v := v.(type) {
-	case json.Number:
-		if r, ok := new(big.Rat).SetString(string(v)); ok {
-			return exactNumber{r.RatString()}
-		}
-	case map[string]any:
-		for k, val := range v {
-			v[k] = canonicalizeNumbers(val)
-		}
-	case []any:
-		for i, val := range v {
-			v[i] = canonicalizeNumbers(val)
+	}
+	var walk func(schemaNode)
+	walk = func(n schemaNode) {
+		switch n := n.(type) {
+		case *objectSchema:
+			slices.Sort(n.Required)
+			eachSchema(n.Rest, visit)
+			if len(n.Rest) == 0 {
+				n.Rest = nil
+			}
+			for _, prop := range n.Properties {
+				walk(prop)
+			}
+			walk(n.Additional)
+			walk(n.Items)
+		case otherSchema:
+			atRoot = false
+			eachSchema(n.raw, visit)
 		}
 	}
-	return v
+	walk(root)
+	return parsedSchema{root: root, unsafeRef: badRef || hasRef && nestedID}, nil
 }
 
 func eachSchema(v any, visit func(map[string]any)) {
@@ -325,7 +426,7 @@ func eachSchema(v any, visit func(map[string]any)) {
 func encoded(value any) string { data, _ := json.Marshal(value); return string(data) }
 
 func Changes(expected, published *Metadata) []string {
-	return contractDiff(expected, published, false)
+	return contractDiff(expected, published, exactSchema, exactSchema)
 }
 
 // BreakingChanges reports contract changes from before to after that can break existing callers.
@@ -333,10 +434,10 @@ func BreakingChanges(before, after *Metadata) []string {
 	if before == nil || before.Schema == nil {
 		return nil
 	}
-	return contractDiff(before, after, true)
+	return contractDiff(before, after, inputSchema, relaxedOutputSchema)
 }
 
-func contractDiff(expected, published *Metadata, breakingOnly bool) []string {
+func contractDiff(expected, published *Metadata, inMode, outMode schemaMode) []string {
 	switch {
 	case expected.Schema == nil:
 		return []string{"no expected contract"}
@@ -354,9 +455,9 @@ func contractDiff(expected, published *Metadata, breakingOnly bool) []string {
 			switch {
 			case now < 0:
 				change = " removed"
-			case schemaChanged(was.Input, lists[i][now].Input, breakingOnly, false):
+			case schemaChanged(was.Input, lists[i][now].Input, inMode):
 				change = " " + kind.input + " changed"
-			case was.Returns != lists[i][now].Returns || schemaChanged(was.Output, lists[i][now].Output, breakingOnly, true):
+			case was.Returns != lists[i][now].Returns || schemaChanged(was.Output, lists[i][now].Output, outMode):
 				change = " " + kind.output + " changed"
 			case was.readOnly() && !lists[i][now].readOnly():
 				change = " is no longer a read"
@@ -369,48 +470,31 @@ func contractDiff(expected, published *Metadata, breakingOnly bool) []string {
 	return changes
 }
 
-func schemaChanged(before, after json.RawMessage, breakingOnly, output bool) bool {
-	oldRoot, oldErr := normalizeSchema(before)
-	newRoot, newErr := normalizeSchema(after)
-	if !breakingOnly {
-		return !reflect.DeepEqual(oldRoot, newRoot)
-	}
+func schemaChanged(before, after json.RawMessage, mode schemaMode) bool {
+	oldSchema, oldErr := parseSchema(before)
+	newSchema, newErr := parseSchema(after)
 	if oldErr != nil || newErr != nil {
 		return true
 	}
-	if output {
-		oldRoot, newRoot = newRoot, oldRoot
+	if mode == exactSchema {
+		return !reflect.DeepEqual(oldSchema.root, newSchema.root)
 	}
-	if oldRoot == false || newRoot == true || reflect.DeepEqual(oldRoot, newRoot) {
+	sub, sup := oldSchema.root, newSchema.root
+	if mode == relaxedOutputSchema {
+		sub, sup = newSchema.root, oldSchema.root
+	}
+	if reflect.DeepEqual(sub, sup) || triviallySubsumed(sub, sup) {
 		return false
 	}
-	return hasUnsafeRef(oldRoot) || hasUnsafeRef(newRoot) || !subsumes(oldRoot, newRoot, output, output && canRelaxOutput(before))
-}
-
-func hasUnsafeRef(root any) bool {
-	atRoot := true
-	var hasRef, nestedID, badRef bool
-	eachSchema(root, func(v map[string]any) {
-		isRoot := atRoot
-		atRoot = false
-		if badRef {
-			return
+	if oldSchema.unsafeRef || newSchema.unsafeRef {
+		return true
+	}
+	if mode == relaxedOutputSchema {
+		if _, relaxed := relaxOutput(before); !relaxed {
+			mode = strictOutputSchema
 		}
-		if !isRoot && (v["$id"] != nil || v["id"] != nil) {
-			nestedID = true
-		}
-		if v["$dynamicRef"] != nil || v["$recursiveRef"] != nil {
-			badRef = true
-			return
-		}
-		if ref, ok := v["$ref"]; ok {
-			hasRef = true
-			if !isRootDefRef(ref) {
-				badRef = true
-			}
-		}
-	})
-	return badRef || hasRef && nestedID
+	}
+	return !subsumes(sub, sup, mode)
 }
 
 // isRootDefRef reports whether ref is an RFC 3986 fragment-only RFC 6901 JSON Pointer
@@ -432,80 +516,53 @@ func isRootDefRef(ref any) bool {
 	return hasTarget && (head == "$defs" || head == "definitions")
 }
 
-func subsumes(sub, sup any, output, relaxClosed bool) bool {
-	if sub == false || sup == true {
+func subsumes(sub, sup schemaNode, mode schemaMode) bool {
+	if triviallySubsumed(sub, sup) {
 		return true
 	}
-	subMap, ok1 := sub.(map[string]any)
-	supMap, ok2 := sup.(map[string]any)
+	subObj, ok1 := sub.(*objectSchema)
+	supObj, ok2 := sup.(*objectSchema)
 	if !ok1 || !ok2 {
 		return reflect.DeepEqual(sub, sup)
 	}
-	if !reflect.DeepEqual(stripObjectKeywords(subMap), stripObjectKeywords(supMap)) {
+	if !reflect.DeepEqual(subObj.Rest, supObj.Rest) {
 		return false
 	}
-	subReq, _ := subMap["required"].([]any)
-	if supReq, _ := supMap["required"].([]any); slices.ContainsFunc(supReq, func(r any) bool { return !slices.Contains(subReq, r) }) {
+	if slices.ContainsFunc(supObj.Required, func(r string) bool { return !slices.Contains(subObj.Required, r) }) {
 		return false
 	}
-	subAddRaw, supAddRaw := subMap["additionalProperties"], supMap["additionalProperties"]
-	unevalProp := subMap["unevaluatedProperties"] != nil &&
-		(subAddRaw == nil || supAddRaw == nil || relaxClosed && supAddRaw == false && subMap["unevaluatedProperties"] != false)
-	if subMap["patternProperties"] != nil || unevalProp {
-		if !reflect.DeepEqual(subMap["properties"], supMap["properties"]) || !reflect.DeepEqual(subAddRaw, supAddRaw) {
+	relaxClosed := mode == relaxedOutputSchema
+	unevalProp := subObj.Rest["unevaluatedProperties"] != nil &&
+		(subObj.Additional == nil || supObj.Additional == nil || relaxClosed && supObj.Additional == boolSchema(false) && subObj.Rest["unevaluatedProperties"] != false)
+	if subObj.Rest["patternProperties"] != nil || unevalProp {
+		if !maps.EqualFunc(subObj.Properties, supObj.Properties, func(a, b schemaNode) bool { return reflect.DeepEqual(a, b) }) ||
+			!reflect.DeepEqual(subObj.Additional, supObj.Additional) {
 			return false
 		}
 	} else {
-		subAdd, supAdd := fallbackSchema(subMap, false), fallbackSchema(supMap, relaxClosed)
-		if !subsumes(subAdd, supAdd, output, relaxClosed) {
+		subAdd, supAdd := subObj.effectiveAdditional(false), supObj.effectiveAdditional(relaxClosed)
+		if !subsumes(subAdd, supAdd, mode) {
 			return false
 		}
 		droppedSup := supAdd
-		if !output && supAdd == true {
-			droppedSup = false
+		if mode == inputSchema && supAdd == boolSchema(true) {
+			droppedSup = boolSchema(false)
 		}
-		subProps, _ := subMap["properties"].(map[string]any)
-		supProps, _ := supMap["properties"].(map[string]any)
-		for k, sv := range subProps {
-			tv, ok := supProps[k]
-			if !ok {
-				tv = droppedSup
-			}
-			if !subsumes(sv, tv, output, relaxClosed) {
+		for k, sv := range subObj.Properties {
+			if !subsumes(sv, cmp.Or(supObj.Properties[k], droppedSup), mode) {
 				return false
 			}
 		}
-		for k, tv := range supProps {
-			if _, ok := subProps[k]; !ok && !subsumes(subAdd, tv, output, relaxClosed) {
+		for k, tv := range supObj.Properties {
+			if subObj.Properties[k] == nil && !subsumes(subAdd, tv, mode) {
 				return false
 			}
 		}
 	}
-	if subMap["unevaluatedItems"] != nil && (subMap["items"] == nil || supMap["items"] == nil) {
-		return reflect.DeepEqual(subMap["items"], supMap["items"])
+	if subObj.Items == nil || supObj.Items == nil {
+		return subObj.Items == nil && supObj.Items == nil
 	}
-	return subsumes(subMap["items"], supMap["items"], output, relaxClosed)
-}
-
-func stripObjectKeywords(m map[string]any) map[string]any {
-	out := maps.Clone(m)
-	if _, ok := out["properties"].(map[string]any); ok {
-		delete(out, "properties")
-	}
-	if _, ok := out["required"].([]any); ok {
-		delete(out, "required")
-	}
-	delete(out, "items")
-	delete(out, "additionalProperties")
-	return out
-}
-
-func fallbackSchema(schema map[string]any, relaxClosed bool) any {
-	v, ok := schema["additionalProperties"]
-	if m, isMap := v.(map[string]any); !ok || relaxClosed && v == false || isMap && len(m) == 0 {
-		return true
-	}
-	return v
+	return subsumes(subObj.Items, supObj.Items, mode)
 }
 
 func ValidateBinding(contract *Contract) error {

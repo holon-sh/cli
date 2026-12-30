@@ -281,24 +281,24 @@ func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, 
 	if res.Image == "" {
 		return fmt.Errorf("build %s: %w", app.Name, errMalformedResponse)
 	}
+	var schema *typegen.Contract
 	if len(res.Contract) > 0 {
 		doc, err := typegen.ParseDocument(res.Contract)
 		if err != nil {
 			return fmt.Errorf("%s: invalid build contract: %w", app.Name, err)
 		}
-		if app.resolved.Binding {
-			if err := typegen.ValidateBinding(doc.Schema); err != nil {
-				return fmt.Errorf("%s: %w", app.Name, err)
-			}
-		}
+		schema = doc.Schema
 		if app.resolved.descriptor == nil && doc.Identity.Name != "" {
 			app.resolved.descriptor = &mcpregistry.Descriptor{Name: doc.Identity.Name, Version: doc.Identity.Version}
 		}
 		mu.Lock()
 		docs[app.Name] = doc
 		mu.Unlock()
-	} else if app.resolved.Binding {
-		return fmt.Errorf("%s: %w", app.Name, typegen.ValidateBinding(nil))
+	}
+	if app.resolved.Binding {
+		if err := typegen.ValidateBinding(schema); err != nil {
+			return fmt.Errorf("%s: %w", app.Name, err)
+		}
 	}
 
 	app.resolved.Image, err = upload.push(ctx, *app, func(repository *remote.Repository) (ocispec.Descriptor, error) {

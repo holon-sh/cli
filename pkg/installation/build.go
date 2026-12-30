@@ -163,11 +163,15 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 	return names, nil
 }
 
+func (p manifestSpec) allApps() []manifestApp {
+	return slices.Concat(p.Apps, p.sources, manifestApps(p.discovered))
+}
+
 func (p manifestSpec) app(name string) (manifestApp, error) {
 	if !protocol.ValidAppName(name) {
 		return manifestApp{}, fmt.Errorf("invalid app name %q", name)
 	}
-	apps := slices.Concat(p.Apps, p.sources, manifestApps(p.discovered))
+	apps := p.allApps()
 	if i := slices.IndexFunc(apps, func(app manifestApp) bool { return app.Name == name }); i >= 0 {
 		return apps[i], nil
 	}
@@ -179,7 +183,7 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 		return manifestSpec{}, err
 	}
 	var projectApps []string
-	for _, app := range slices.Concat(manifest.Apps, manifestApps(manifest.discovered), manifest.sources) {
+	for _, app := range manifest.allApps() {
 		projectApps = append(projectApps, app.Name)
 	}
 	if len(apps) == 0 {
@@ -481,14 +485,15 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 				continue
 			}
 			app.resolved.Port, app.resolved.Source = 0, true
+			idx := slices.IndexFunc(deployed, func(d protocol.App) bool { return d.Name == app.Name && d.Source })
 			if steps, err := recipe.Read(os.DirFS(app.Path), recipe.Development); err == nil {
 				app.resolved.Toolchain = steps.Toolchain
-			} else if idx := slices.IndexFunc(deployed, func(d protocol.App) bool { return d.Name == app.Name && d.Source }); idx >= 0 && deployed[idx].Toolchain != "" {
+			} else if idx >= 0 && deployed[idx].Toolchain != "" {
 				app.resolved.Toolchain = deployed[idx].Toolchain
 			} else {
 				app.resolved.Toolchain = protocol.ToolchainPyNode
 			}
-			if slices.ContainsFunc(deployed, func(d protocol.App) bool { return d.Name == app.Name && d.Source }) {
+			if idx >= 0 {
 				continue
 			}
 			if _, err := pathAppConsumer(*app); err != nil {
@@ -498,10 +503,7 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 				return protocol.AppsRequest{}, err
 			}
 		}
-		return protocol.AppsRequest{RequestID: strings.ToLower(rand.Text()), Apps: declarations(apps)}, nil
-	}
-
-	if err := deploySources(ctx, apps, resolved.projectApps, deployed, parent, upload); err != nil {
+	} else if err := deploySources(ctx, apps, resolved.projectApps, deployed, parent, upload); err != nil {
 		return protocol.AppsRequest{}, err
 	}
 	return protocol.AppsRequest{RequestID: strings.ToLower(rand.Text()), Apps: declarations(apps)}, nil

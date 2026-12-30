@@ -1059,22 +1059,29 @@ func TestDeployChecksReverseDependents(t *testing.T) {
 		wantBreaking  = "tasks has breaking contract changes (tool get_task output changed) required by deployed runs"
 		wantLocalErr  = wantBreaking + "; deploy them together by passing tasks runs to holon deploy"
 	)
+	type tasksKind uint8
+	const (
+		localTasks tasksKind = iota
+		spacePathTasks
+		schemaLessImageTasks
+		remoteTasks
+	)
 	for _, tc := range []struct {
 		name, newContract, wantErr, wantWarn string
+		kind                                 tasksKind
 		deployApps                           []string
-		localDependent, schemaLessImage      bool
-		emptyContract, spacePath             bool
+		external                             bool
 		prodStatus                           int
 	}{
-		{"additive", additiveTasks, "", "", []string{"tasks"}, true, false, false, false, 0},
-		{"breaking local", breakingTasks, wantLocalErr, "", []string{"tasks"}, true, false, false, false, 0},
-		{"breaking remote swap", breakingTasks, wantBreaking + "; deploy them together by passing tasks=https://new.example/mcp runs to holon deploy", "", []string{"tasks=https://new.example/mcp"}, true, false, false, false, 0},
-		{"breaking path with space", breakingTasks, "", "", nil, true, false, false, true, 0},
-		{"breaking schema-less image", breakingTasks, wantLocalErr, "", []string{"tasks"}, true, true, false, false, 0},
-		{"source drops contract", "", "tasks has breaking contract changes (no published contract) required by deployed runs; deploy them together by passing tasks runs to holon deploy", "", []string{"tasks"}, true, false, true, false, 0},
-		{"breaking deployed together", breakingTasks, "", "", []string{"tasks", "runs"}, true, false, false, false, 0},
-		{"breaking external", breakingTasks, "", "warning: " + wantBreaking, []string{"tasks"}, false, false, false, false, 0},
-		{"unreadable prod contract", breakingTasks, "", "", []string{"tasks"}, true, false, false, false, http.StatusForbidden},
+		{name: "additive", newContract: additiveTasks},
+		{name: "breaking local", newContract: breakingTasks, wantErr: wantLocalErr},
+		{name: "breaking remote swap", kind: remoteTasks, newContract: breakingTasks, wantErr: wantBreaking + "; deploy them together by passing tasks=https://new.example/mcp runs to holon deploy"},
+		{name: "breaking path with space", kind: spacePathTasks, newContract: breakingTasks},
+		{name: "breaking schema-less image", kind: schemaLessImageTasks, newContract: breakingTasks, wantErr: wantLocalErr},
+		{name: "source drops contract", wantErr: "tasks has breaking contract changes (no published contract) required by deployed runs; deploy them together by passing tasks runs to holon deploy"},
+		{name: "breaking deployed together", newContract: breakingTasks, deployApps: []string{"tasks", "runs"}},
+		{name: "breaking external", newContract: breakingTasks, external: true, wantWarn: "warning: " + wantBreaking},
+		{name: "unreadable prod contract", newContract: breakingTasks, prodStatus: http.StatusForbidden},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1083,26 +1090,31 @@ func TestDeployChecksReverseDependents(t *testing.T) {
 				h := newRunHarness(t)
 				manifest := "apps:\n"
 				deployApps, wantErr := tc.deployApps, tc.wantErr
-				switch {
-				case tc.spacePath:
+				if len(deployApps) == 0 {
+					deployApps = []string{"tasks"}
+				}
+				switch tc.kind {
+				case spacePathTasks:
 					dir := filepath.Join(root, "my tasks")
 					testfiles.Write(t, root, pythonApp("my tasks", "tasks", ""))
 					arg := "tasks=" + dir
 					deployApps, wantErr = []string{arg}, wantBreaking+"; deploy them together by passing '"+arg+"' runs to holon deploy"
-				case tc.schemaLessImage:
+				case schemaLessImageTasks:
 					image := publishTypeMetadata(t, h.registry, testRegistry, "tasks", &typegen.Metadata{Identity: typegen.Identity{Name: "example.com/tasks", Version: "1.0.0"}})
 					manifest += "  - name: tasks\n    image: " + image + "\n"
-				case !strings.Contains(deployApps[0], "="):
+				case remoteTasks:
+					deployApps = []string{"tasks=https://new.example/mcp"}
+				default:
 					testfiles.Write(t, root, pythonApp("tasks", "tasks", ""))
 					manifest += "  - name: tasks\n    path: tasks\n"
 				}
-				if tc.localDependent {
+				if !tc.external {
 					testfiles.Write(t, root, pythonApp("runs", "runs", `"requires":{"tasks":{}}`))
 					manifest += "  - name: runs\n    path: runs\n"
 				}
 				testfiles.Write(t, root, map[string]string{manifestFileName: manifest})
 				result := &runtimecontract.BuildResult{}
-				if !tc.emptyContract {
+				if tc.newContract != "" {
 					result.Contract = contractDocJSON(t, "tasks", tc.newContract)
 				}
 				serveBuilds(t, h).resultByApp = map[string]*runtimecontract.BuildResult{"tasks": result}

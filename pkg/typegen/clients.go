@@ -204,25 +204,15 @@ func (s slotFiles) add(directory, name, list string, tools []Tool) error {
 }
 
 func relaxSchema(raw json.RawMessage) json.RawMessage {
-	if len(raw) == 0 {
-		return raw
-	}
-	value, _ := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
-	if !relaxSchemaTree(value) {
-		return raw
-	}
-	return json.RawMessage(encoded(value))
+	relaxed, _ := relaxOutput(raw)
+	return relaxed
 }
 
-func canRelaxOutput(raw json.RawMessage) bool {
+func relaxOutput(raw json.RawMessage) (json.RawMessage, bool) {
 	if len(raw) == 0 {
-		return false
+		return raw, false
 	}
 	value, _ := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
-	return relaxSchemaTree(value)
-}
-
-func relaxSchemaTree(value any) bool {
 	keep := false
 	eachSchema(value, func(v map[string]any) {
 		delete(v, "id")
@@ -245,7 +235,10 @@ func relaxSchemaTree(value any) bool {
 			}
 		}
 	})
-	return !keep
+	if keep {
+		return raw, false
+	}
+	return json.RawMessage(encoded(value)), true
 }
 
 func (s slotFiles) write(name string, text *template.Template, data any) {
