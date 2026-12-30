@@ -246,7 +246,7 @@ func (s slotFiles) write(name string, text *template.Template, data any) {
 }
 
 func parseTemplate(text string, literal func(any) string) *template.Template {
-	return template.Must(template.New("").Funcs(template.FuncMap{"literal": literal, "interface": interfaceName}).Parse(text))
+	return template.Must(template.New("").Funcs(template.FuncMap{"literal": literal, "interface": interfaceName, "python": pythonName}).Parse(text))
 }
 
 // interfaceName returns the name of an app's interface in TypeScript. No two aliases share one, because none has an
@@ -255,6 +255,14 @@ func interfaceName(alias string) string {
 	name := strings.ToUpper(alias[:1]) + strings.ReplaceAll(alias[1:], "-", "_")
 	if name[0] <= '9' {
 		return "_" + name
+	}
+	return name
+}
+
+func pythonName(alias string) string {
+	name := strings.ReplaceAll(alias, "-", "_")
+	if slices.Contains(pythonTaken, name) {
+		name += "_"
 	}
 	return name
 }
@@ -315,16 +323,39 @@ func (c *preparedConsumer) clients(target string, metadata *Metadata, documents 
 				return nil, err
 			}
 		}
+		for _, alias := range slices.Sorted(maps.Keys(c.bindings)) {
+			pkg := strings.ReplaceAll(alias, "-", "")
+			if apps[alias] == nil {
+				if err := slot.add(pkg, alias, "the values of alias "+alias, nil); err != nil {
+					return nil, err
+				}
+				maps.DeleteFunc(slot.files, func(file string, _ []byte) bool { return strings.HasPrefix(file, pkg+"/") })
+			}
+			slot.write(pkg+"/bindings.go", goBinding, map[string]any{"Package": pkg, "Variables": c.bindings[alias]})
+		}
 		return slot.files, nil
 	case TargetPy:
-		return pythonSlot(metadata.Identity, own, c.ServerUnread, apps)
+		return pythonSlot(metadata.Identity, own, c.ServerUnread, apps, c.bindings)
 	}
-	files, err := typeScriptSlot(target, metadata.Identity, c.Name, own, apps)
+	files, err := typeScriptSlot(target, metadata.Identity, c.Name, own, apps, c.bindings)
 	if err == nil && target == TargetUI && c.server != nil && c.server.declared != nil {
 		slotFiles{target: target, files: files}.write(typeScriptServer, typeScriptDeclared, c.server.declared)
 	}
 	return files, err
 }
+
+var goBinding = parseTemplate(`package {{.Package}}
+
+import "os"
+{{range .Variables}}
+func {{.}}() string {
+	value, set := os.LookupEnv("{{.}}")
+	if !set {
+		panic("{{.}} is not set")
+	}
+	return value
+}
+{{end}}`, encoded)
 
 const pythonEmpty = `from holon._client import Unread
 
@@ -381,6 +412,7 @@ apps = _HolonApps(_LINK)
 
 def create_apps(bindings: _Mapping[str, _Binding]) -> _Apps:
     return _Apps(_Link(_LINK.identity, bindings))
+
 {{range $types := .Types}}
 
 class {{$types}}:
@@ -388,7 +420,31 @@ class {{$types}}:
 {{else}}    pass
 {{end}}{{end}}`, pythonLiteral)
 
-func pythonSlot(identity Identity, own string, unread bool, contracts map[string]*Contract) (map[string][]byte, error) {
+var (
+	pythonBinding = parseTemplate(`from os import environ as _environ
+
+
+def __getattr__(name):
+    if name in ({{range .}}"{{.}}",{{end}}):
+        return _environ[name]
+    raise AttributeError(name)
+`, pythonLiteral)
+	pythonVariables = parseTemplate("{{range .}}{{.}}: str\n{{end}}", pythonLiteral)
+)
+
+// pythonBindings adds the variables of each bound app to its package, which also holds its tools if the app calls it.
+func (s slotFiles) pythonBindings(bindings map[string][]string) {
+	for alias, variables := range bindings {
+		for file, text := range map[string]*template.Template{pythonModule: pythonBinding, pythonModule + "i": pythonVariables} {
+			name := pythonName(alias) + "/" + file
+			tools := s.files[name]
+			s.write(name, text, variables)
+			s.files[name] = append(tools, s.files[name]...)
+		}
+	}
+}
+
+func pythonSlot(identity Identity, own string, unread bool, contracts map[string]*Contract, bindings map[string][]string) (map[string][]byte, error) {
 	slot := slotFiles{TargetPy, map[string][]byte{}, map[string]string{}}
 	index := struct {
 		Identity        Identity
@@ -397,11 +453,7 @@ func pythonSlot(identity Identity, own string, unread bool, contracts map[string
 		Packages, Types []string
 	}{Identity: identity, Types: []string{"Inputs", "Outputs", "InputTypes", "OutputTypes"}}
 	for _, alias := range slices.Sorted(maps.Keys(contracts)) {
-		pkg := strings.ReplaceAll(alias, "-", "_")
-		if slices.Contains(pythonTaken, pkg) {
-			pkg += "_"
-		}
-		entry, contract := pythonEntry{Package: pkg, Alias: alias}, contracts[alias]
+		entry, contract := pythonEntry{Package: pythonName(alias), Alias: alias}, contracts[alias]
 		if alias == own && unread {
 			index.Own = entry
 			continue
@@ -420,6 +472,7 @@ func pythonSlot(identity Identity, own string, unread bool, contracts map[string
 	}
 	slices.Sort(index.Packages)
 	slot.write(pythonModule, pythonIndex, index)
+	slot.pythonBindings(bindings)
 	return slot.files, nil
 }
 
@@ -461,7 +514,14 @@ const requires = {
 {{range $app := .Apps}}{{if not .Prepared}}  {{literal .Alias}}: { {{range $i, $kind := .Kinds}}{{if $i}}, {{end}}{{$kind}}: {{$kind}}{{$app.Index}}{{end}}{{with .Annotations}}, annotations: {{literal .}}{{end}}{{with .Returns}}, returns: {{literal .}}{{end}}{{with .Tasks}}, tasks: {{literal .}}{{end}}{{with .Reads}}, reads: {{literal .}}{{end}} },
 {{end}}{{end}}};
 {{if not .Page}}export const apps = create(identity, requires{{with .Own}}, {{literal .}}{{end}});
-{{else if .Own}}export const connect = options => open({ identity, own: {{literal .Own}}, contract: requires[{{literal .Own}}], endpoint: {{literal .Endpoint}} }, options);
+{{range $alias, $variables := .Bindings}}const binding{{interface $alias}} = {{if $variables}}{
+{{range $variables}}  get {{.}}() {
+    if (!("{{.}}" in process.env)) throw new Error("{{.}} is not set");
+    return process.env.{{.}};
+  },
+{{end}}}{{else}}new Proxy({}, { get(_, name) { throw new Error(String(name) + " is not set"); } }){{end}};
+export { binding{{interface $alias}} as {{literal $alias}} };
+{{end}}{{else if .Own}}export const connect = options => open({ identity, own: {{literal .Own}}, contract: requires[{{literal .Own}}], endpoint: {{literal .Endpoint}} }, options);
 {{end}}export const createApps = bindings => bindApps(identity, requires, bindings);
 `, encoded)
 	typeScriptTypes = parseTemplate(`import type { AppClient, {{if .Page}}Connect{{else}}HolonApps, OwnApp, ToolCall{{end}}, EndpointBinding, Returned } from "{{.Runtime}}";
@@ -485,7 +545,9 @@ export type InputTypes = { {{range .Apps}}{{literal .Alias}}: {{.Type "tools" "I
 export type OutputTypes = { {{range .Apps}}{{literal .Alias}}: {{.Type "tools" "OutputTypes"}}; {{end}}};
 export type Resources = { [A in keyof Contracts]: Contracts[A]["resources"] };
 {{if not .Page}}export declare const apps: HolonApps<Apps>;
-{{else if .Own}}declare namespace Contracts {
+{{range $alias, $variables := .Bindings}}declare const binding{{interface $alias}}: { {{range $variables}}readonly {{.}}: string; {{end}}};
+export { binding{{interface $alias}} as {{literal $alias}} };
+{{end}}{{else if .Own}}declare namespace Contracts {
   interface {{interface .Own}} extends ContractOf<{{literal .Own}}> {}
 }
 export declare const connect: Connect<Contracts.{{interface .Own}}>;
@@ -493,7 +555,7 @@ export declare const connect: Connect<Contracts.{{interface .Own}}>;
 `, encoded)
 )
 
-func typeScriptSlot(target string, identity Identity, app, own string, contracts map[string]*Contract) (map[string][]byte, error) {
+func typeScriptSlot(target string, identity Identity, app, own string, contracts map[string]*Contract, bindings map[string][]string) (map[string][]byte, error) {
 	slot := slotFiles{target, map[string][]byte{}, map[string]string{}}
 	var apps []typeScriptEntry
 	for i, alias := range slices.Sorted(maps.Keys(contracts)) {
@@ -530,12 +592,13 @@ func typeScriptSlot(target string, identity Identity, app, own string, contracts
 		Runtime, Own, Endpoint string
 		Identity               Identity
 		Apps                   []typeScriptEntry
-	}{target == TargetUI, NodePackages[target] + "/runtime", own, protocol.AppPath(app), identity, apps}
+		Bindings               map[string][]string
+	}{target == TargetUI, NodePackages[target] + "/runtime", own, protocol.AppPath(app), identity, apps, bindings}
 	slot.write(typeScriptModule, typeScriptIndex, index)
 	slot.write(typeScriptDeclarations, typeScriptTypes, index)
 	return slot.files, nil
 }
 
 func PageClients(identity Identity, app, own string, contracts map[string]*Contract) (map[string][]byte, error) {
-	return typeScriptSlot(TargetUI, identity, app, own, contracts)
+	return typeScriptSlot(TargetUI, identity, app, own, contracts, nil)
 }

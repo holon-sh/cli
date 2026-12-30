@@ -768,7 +768,6 @@ func publishTypeMetadata(t *testing.T, fixture *imageRegistry, registry, reposit
 
 func TestDeployBindings(t *testing.T) {
 	t.Parallel()
-	const contract = `{"serverInfo":{"name":"example.com/db","version":"1","description":"db"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"bind","inputSchema":{"type":"object","properties":{}},"outputSchema":{"type":"object","properties":{"env":{"type":"object"},"egress":{"type":"array"}}}},{"name":"unbind","inputSchema":{"type":"object","properties":{}}}]}]}}}`
 	setup := func(t *testing.T, manifest string, existing ...protocol.App) (*runHarness, *buildFixture, string, *[]protocol.App) {
 		t.Helper()
 		root := t.TempDir()
@@ -780,14 +779,19 @@ func TestDeployBindings(t *testing.T) {
 		})
 		h := newRunHarness(t)
 		builds := serveBuilds(t, h)
-		builds.resultByApp = map[string]*runtimecontract.BuildResult{"db": {Contract: contractDocJSON(t, "db", contract)}}
 		deployed := serveProduction(t, h, existing...)
-		h.control.on(func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) }, protocol.ToolGetAppContract)
+		h.control.onMatch(map[string]string{"session": protocol.ProductionName, "app": "db"}, func(w http.ResponseWriter, r *http.Request) {
+			if len(*deployed) == 0 {
+				http.NotFound(w, r)
+				return
+			}
+			writeJSON(w, json.RawMessage(servedContract))
+		}, protocol.ToolGetAppContract)
 		h.start(t)
 		return h, builds, filepath.Join(root, "holon.yaml"), deployed
 	}
 
-	t.Run("valid deploy propagates bindings and hook files", func(t *testing.T) {
+	t.Run("valid deploy propagates bindings, their contracts and hook files", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			h, builds, file, deployed := setup(t, "apps:\n  - name: db\n    path: db\n  - name: consumer\n    path: consumer\n")
@@ -808,7 +812,7 @@ func TestDeployBindings(t *testing.T) {
 			if sessions != 0 {
 				t.Fatalf("source deploy created %d sessions, want 0", sessions)
 			}
-			if len(assembled.files["hooks/pre-deploy.py"]) == 0 || assembled.spec.Dependencies["db"] != nil {
+			if len(assembled.files["hooks/pre-deploy.py"]) == 0 || !bytes.Contains(assembled.spec.Dependencies["db"], []byte("STORE_URL")) {
 				t.Fatalf("consumer build = %+v", assembled)
 			}
 			for _, check := range []struct {
@@ -859,11 +863,12 @@ func TestTypesGenerateFromInstallation(t *testing.T) {
 			testfiles.Write(t, filepath.Join(dir, "node_modules", "holon-sh"), map[string]string{"package.json": `{"name":"holon-sh","version":"0.0.1"}`})
 		}
 		h := newRunHarness(t)
-		h.control.onMatch(map[string]string{"session": protocol.ProductionName, "app": "hosted"}, func(w http.ResponseWriter, _ *http.Request) {
+		h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
+			if toolArgs(r)["app"] == "missing" {
+				http.NotFound(w, r)
+				return
+			}
 			writeJSON(w, json.RawMessage(servedContract))
-		}, protocol.ToolGetAppContract)
-		h.control.onMatch(map[string]string{"session": protocol.ProductionName, "app": "missing"}, func(w http.ResponseWriter, _ *http.Request) {
-			http.NotFound(w, nil)
 		}, protocol.ToolGetAppContract)
 		h.start(t)
 
@@ -874,6 +879,9 @@ func TestTypesGenerateFromInstallation(t *testing.T) {
 		ok(t, executeCommand(t.Context(), []string{"types", "generate", standalone}, nil, nil, h.run))
 		if data := testfiles.Read(t, standalone, "generated/holon-sh/tools/hosted/index.mjs"); !strings.Contains(data, "lookup") {
 			t.Fatalf("standalone client missing lookup: %s", data)
+		}
+		if types := testfiles.Read(t, standalone, "generated/holon-sh/index.d.mts"); !strings.Contains(types, "STORE_URL") {
+			t.Fatalf("standalone values missing STORE_URL: %s", types)
 		}
 
 		workspace := t.TempDir()

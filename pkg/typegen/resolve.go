@@ -429,6 +429,29 @@ func extractSource(ctx context.Context, toolingDir func() (string, error), s *pr
 	return err
 }
 
+// unread returns the clients that s imports until its own are generated, by their path. They have no functions or values.
+func (s *preparedSource) unread() map[string]string {
+	bindings := map[string][]string{}
+	if s.server != nil {
+		for _, alias := range s.server.Bindings {
+			bindings[alias] = nil
+		}
+	}
+	files := map[string][]byte{pythonModule: []byte(pythonEmpty)}
+	if s.target() == TargetTS {
+		files, _ = typeScriptSlot(TargetTS, Identity{"holon-contract", unversioned}, "", "", nil, bindings)
+	} else {
+		slotFiles{target: TargetPy, files: files}.pythonBindings(bindings)
+	}
+	clients := map[string]string{}
+	for name, text := range files {
+		if file := path.Base(name); file == pythonModule || file == typeScriptModule {
+			clients[path.Join(slots[s.target()].directory, name)] = string(text)
+		}
+	}
+	return clients
+}
+
 func runServer(ctx context.Context, toolingDir func() (string, error), s *preparedSource, o Options) (*Served, error) {
 	if s.language() == "go" && o.Run == nil {
 		return runGo(ctx, s, o)
@@ -437,12 +460,8 @@ func runServer(ctx context.Context, toolingDir func() (string, error), s *prepar
 	if err != nil {
 		return nil, err
 	}
-	language, target, name, text := s.language(), s.target(), pythonModule, pythonEmpty
-	if language == "typescript" {
-		files, _ := typeScriptSlot(target, Identity{"holon-contract", unversioned}, "", "", nil)
-		name, text = typeScriptModule, string(files[typeScriptModule])
-	}
-	args := append([]string{s.origin, s.entry, encoded(clientCapabilities.Extensions), encoded(map[string]string{path.Join(slots[target].directory, name): text})}, runtimecontract.CatalogMethods...)
+	language, target := s.language(), s.target()
+	args := append([]string{s.origin, s.entry, encoded(clientCapabilities.Extensions), encoded(s.unread())}, runtimecontract.CatalogMethods...)
 	var stdout bytes.Buffer
 	if o.Run != nil {
 		var clientsDir string
@@ -501,7 +520,7 @@ func runGo(ctx context.Context, s *preparedSource, o Options) (*Served, error) {
 		}
 		return nil
 	}
-	if err = build(""); err != nil && s.server != nil && len(s.server.Requires) > 0 {
+	if err = build(""); err != nil && s.server != nil && len(s.server.Requires)+len(s.server.Bindings) > 0 {
 		overlay, overlayErr := clientOverlay(ctx, s, o, dir)
 		if overlayErr != nil {
 			return nil, errors.Join(err, overlayErr)
@@ -558,7 +577,7 @@ func clientOverlay(ctx context.Context, s *preparedSource, o Options, dir string
 	siblings, installed, done := o.Workspace(s.origin)
 	defer done()
 	o.AppContract = installed
-	sources, err := RequiredSources(s.server.Requires, siblings)
+	sources, err := RequiredSources(s.server, siblings)
 	if err != nil {
 		return "", err
 	}
@@ -1226,6 +1245,7 @@ type preparedConsumer struct {
 	Consumer
 	server   *preparedSource
 	packages map[string]map[string][]byte
+	bindings map[string][]string
 	own      *Metadata // the app's identity and requirements, and its functions once they are read
 	document *Document
 	err      error
@@ -1370,7 +1390,7 @@ func prepare(ctx context.Context, consumers []Consumer, options Options, generat
 				}
 			}
 		}
-		p.consumers = append(p.consumers, &preparedConsumer{Consumer: c, server: p.paths[c.Server.Dir], packages: map[string]map[string][]byte{}, err: failed})
+		p.consumers = append(p.consumers, &preparedConsumer{Consumer: c, server: p.paths[c.Server.Dir], packages: map[string]map[string][]byte{}, bindings: map[string][]string{}, err: failed})
 	}
 	var reading sync.WaitGroup
 	for _, s := range p.paths {
@@ -1475,11 +1495,13 @@ func (p *preparer) resolveSources(ctx context.Context, c *preparedConsumer) erro
 		return err
 	}
 	identity = cmp.Or(identity, Identity{Name: c.Name, Version: unversioned})
-	if d, err := Descriptor(c.Dir); err != nil {
+	d, err := Descriptor(c.Dir)
+	if err != nil {
 		return err
 	} else if d != nil {
 		identity = Identity{Name: d.Name, Version: d.Version}
 	}
+	d = cmp.Or(d, &mcpregistry.Descriptor{})
 	var schema *Contract
 	if c.server != nil {
 		if !lexicallyInside(c.server.origin, c.Dir) {
@@ -1505,6 +1527,17 @@ func (p *preparer) resolveSources(ctx context.Context, c *preparedConsumer) erro
 			return fmt.Errorf("%s: %s and %s both become apps.%s; write ALIAS= for one of them", c.Name, prior, source.Server, alias)
 		}
 		aliases[alias], own.Requires[alias], p.documents[meta.Digest] = source.Server, meta.Digest, meta
+		if slices.Contains(d.Bindings, alias) {
+			names, err := meta.Schema.variables(alias)
+			if err != nil {
+				return fmt.Errorf("%s: %w", c.Name, err)
+			} else if len(names) > 0 {
+				c.bindings[alias] = names
+			}
+			if _, required := d.Requires[alias]; !required {
+				delete(own.Requires, alias)
+			}
+		}
 	}
 	c.own, c.ServerUnread = own, c.ServerUnread || c.server != nil && schema == nil
 	return nil

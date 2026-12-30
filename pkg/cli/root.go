@@ -28,7 +28,7 @@ import (
 	"golang.org/x/term"
 )
 
-const dependencyHelp = "Leverages sh.holon.requires in the publisher-provided metadata field (https://modelcontextprotocol.io/registry/faq#can-i-add-custom-metadata-when-publishing) to resolve dependencies, or the -s list for explicit dependencies.\n\n" +
+const dependencyHelp = "Leverages sh.holon.requires and sh.holon.bindings in the publisher-provided metadata field (https://modelcontextprotocol.io/registry/faq#can-i-add-custom-metadata-when-publishing) to resolve dependencies, or the -s list for explicit dependencies.\n\n" +
 	"In a project, runs for each app that holon dev finds, as holon dev does once they start; a dependency named after another app in the project uses that app."
 
 const generateExamples = `  # Generate for the current project
@@ -295,7 +295,7 @@ func appConsumer(name, dir string, paths map[string]typegen.Path, app, resolve b
 		return nil, nil, err
 	}
 	if desc != nil && c != nil && resolve {
-		if c.Sources, err = typegen.RequiredSources(desc.Requires, paths); err != nil {
+		if c.Sources, err = typegen.RequiredSources(desc, paths); err != nil {
 			return c, desc, err
 		}
 	}

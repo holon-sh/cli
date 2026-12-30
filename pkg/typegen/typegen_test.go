@@ -657,7 +657,7 @@ func TestPrepareRejectsWhatItCannotResolve(t *testing.T) {
 	}
 	testfiles.Write(t, root, map[string]string{
 		"odd/server.json":    `{"name":"example.com/---","version":"1.0.0","description":"Odd"}`,
-		"nameless/server.py": pythonProvider, "go/server.go": "package main\n",
+		"nameless/server.py": pythonProvider, "go/server.go": "package main\n", "app/server.json": strings.Replace(bindsStores, `"bindings":[`, `"bindings":["apps","create-apps",`, 1),
 	})
 	results := map[string]any{
 		"example.com/orders": listing(lookupTool), "example.com/broken": &RunnerError{Status: 2, Stderr: "tools are registered dynamically"},
@@ -682,6 +682,10 @@ func TestPrepareRejectsWhatItCannotResolve(t *testing.T) {
 		{name: "duplicate alias", sources: []Source{orders, source("orders-copy")}},
 		{name: "own server outside the consumer", server: orders.Server.(Path)},
 		{name: "two aliases in one Go package", target: TargetGo, unread: true, sources: []Source{eventSource("my-orders"), eventSource("myorders")}},
+		{name: "a binding and a dependency in one Go package", target: TargetGo, want: "both become holon/datastore", sources: []Source{store(t, "data-store", `{"$ref":"#/$defs/Env"}`), eventSource("datastore")}},
+		{name: "a binding whose Go package nothing can import", target: TargetGo, want: "the Go package name type, which nothing can import", sources: []Source{store(t, "type", `{"$ref":"#/$defs/Env"}`)}},
+		{name: "a binding under the name that calls apps", target: TargetPy, want: "an app called apps", sources: []Source{store(t, "apps", `{"$ref":"#/$defs/Env"}`)}},
+		{name: "a binding under the name that makes clients", target: TargetPy, want: "an app called create-apps", sources: []Source{store(t, "create-apps", `{"$ref":"#/$defs/Env"}`)}},
 		{name: "a dependency under the own server's name", target: TargetTS, unread: true, sources: []Source{eventSource("app")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1136,7 +1140,7 @@ func TestAddDocument(t *testing.T) {
 	}
 }
 
-func TestValidateBinding(t *testing.T) {
+func TestVariables(t *testing.T) {
 	const valid = `{"type":"object","properties":{}}`
 	for _, tc := range []struct {
 		name, input string
@@ -1168,7 +1172,7 @@ func TestValidateBinding(t *testing.T) {
 					{Name: protocol.ToolBind, Input: json.RawMessage(inputs[0])}, {Name: protocol.ToolUnbind, Input: json.RawMessage(inputs[1])},
 				}}})
 				if err == nil {
-					err = ValidateBinding(document.Schema)
+					_, err = document.Schema.variables("store")
 				}
 				if (err != nil) != tc.wantErr {
 					t.Fatalf("a binding with this input: %v, want err=%t", err, tc.wantErr)
@@ -1176,6 +1180,36 @@ func TestValidateBinding(t *testing.T) {
 			}
 		})
 	}
+	for _, tc := range []struct{ name, env, want string }{
+		{"no variables", `{"type":"object","additionalProperties":{"type":"string"}}`, ""},
+		{"variables", `{"properties":{"STORE_URL":{},"STORE_2":{}}}`, "STORE_2 STORE_URL"},
+		{"variables defined under a name", `{"$ref":"#/$defs/Env"}`, "STORE_URL"},
+		{"optional variables defined under a name", `{"anyOf":[{"$ref":"#/$defs/Env"},{"type":"null"}]}`, "STORE_URL"},
+		{"a variable with a small letter", `{"properties":{"STORE_URl":{}}}`, "error"},
+		{"a variable that starts with an underscore", `{"properties":{"_STORE":{}}}`, "error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			names, err := store(t, "store", tc.env).Server.(*Document).Schema.variables("store")
+			if got := strings.Join(names, " "); (err != nil) != (tc.want == "error") || err == nil && got != tc.want {
+				t.Fatalf("variables = %q, %v; want %s", got, err, tc.want)
+			}
+		})
+	}
+}
+
+const bindsStores = `{"name":"example.com/shop","version":"1.2.0","description":"Shop","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"global":{}},"bindings":["data-store","global","type","unnamed"]}}}}`
+
+func store(t *testing.T, alias, env string) Source {
+	t.Helper()
+	return Source{Alias: alias, Server: must(NewDocument(&Metadata{Identity: Identity{alias, "1"}, Schema: &Contract{Tools: []Tool{
+		{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object"}`), Output: json.RawMessage(`{"type":"object","properties":{"env":` + env + `},"$defs":{"Env":{"type":"object","properties":{"STORE_URL":{"type":"string"}}}}}`)},
+		{Name: protocol.ToolUnbind, Input: json.RawMessage(`{"type":"object"}`)},
+	}}}))(t)}
+}
+
+func stores(t *testing.T) []Source {
+	t.Helper()
+	return []Source{store(t, "data-store", `{"$ref":"#/$defs/Env"}`), store(t, "global", `{"type":"object","properties":{"GLOBAL_URL":{"type":"string"}}}`), store(t, "unnamed", `{"type":"object"}`)}
 }
 
 func TestInstalledSourceResolution(t *testing.T) {

@@ -36,7 +36,7 @@ func deploySources(ctx context.Context, apps []manifestApp, deployed []protocol.
 		if consumer, err := pathAppConsumer(*app); err != nil {
 			return err
 		} else if consumer != nil {
-			for _, name := range app.resolved.Requires {
+			for _, name := range app.uses() {
 				typed[name] = true
 			}
 		}
@@ -93,7 +93,7 @@ func deploySources(ctx context.Context, apps []manifestApp, deployed []protocol.
 	for remaining := slices.Sorted(maps.Keys(sources)); len(remaining) > 0; {
 		var wave, next []string
 		for _, name := range remaining {
-			if slices.ContainsFunc(sources[name].app.resolved.Requires, func(req string) bool { return sources[req] != nil && !built[req] }) {
+			if slices.ContainsFunc(sources[name].app.uses(), func(req string) bool { return sources[req] != nil && !built[req] }) {
 				next = append(next, name)
 			} else {
 				wave = append(wave, name)
@@ -175,7 +175,7 @@ func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, 
 		}
 	}
 	mu.Lock()
-	for _, req := range app.resolved.Requires {
+	for _, req := range app.uses() {
 		if doc := docs[req]; doc != nil {
 			if spec.Dependencies == nil {
 				spec.Dependencies = map[string]json.RawMessage{}

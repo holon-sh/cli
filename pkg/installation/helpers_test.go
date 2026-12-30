@@ -50,7 +50,7 @@ const (
 	testOrigin         = "https://" + testHost
 	testConsole        = "console." + testHost
 	testRegistry       = "registry.example"
-	servedContract     = `{"serverInfo":{"name":"example.com/alpha","version":"1","description":"alpha"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"lookup","inputSchema":{"type":"object"}}]}]}}}`
+	servedContract     = `{"serverInfo":{"name":"example.com/alpha","version":"1","description":"alpha"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"lookup","inputSchema":{"type":"object"}},{"name":"bind","inputSchema":{"type":"object"},"outputSchema":{"type":"object","properties":{"env":{"type":"object","properties":{"STORE_URL":{"type":"string"}}}}}},{"name":"unbind","inputSchema":{"type":"object"}}]}]}}}`
 )
 
 // TestMain clears the credentials and selections that GitHub Actions, a Git hook or a developer's shell can set.

@@ -112,6 +112,10 @@ func withReload(t *testing.T, ready bool, files []map[string]string, fn func(*te
 	})
 }
 
+func contractWith(tools string) string {
+	return strings.NewReplacer(`"lookup"`, `"lookup_`+tools+`"`, "STORE_URL", "STORE_"+strings.ToUpper(tools), `"description":"alpha"`, `"description":"`+tools+`"`).Replace(servedContract)
+}
+
 func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *reloadFixture {
 	t.Helper()
 	h := newRunHarness(t)
@@ -137,8 +141,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		tools := string(running.files["tools.py"])
-		writeJSON(w, json.RawMessage(strings.NewReplacer(`"lookup"`, `"lookup_`+tools+`"`, `"description":"alpha"`, `"description":"`+tools+`"`).Replace(servedContract)))
+		writeJSON(w, json.RawMessage(contractWith(string(running.files["tools.py"]))))
 	}, protocol.ToolGetAppContract)
 	session := func() protocol.SessionResponse {
 		condition := protocol.Condition{Type: protocol.ConditionReady, Status: "True", Reason: "Ready"}
@@ -1018,7 +1021,7 @@ func TestDevSendsOwnClientOnFirstStart(t *testing.T) {
 func TestDevReloadsChangedSourcePathBeforeCheckingImageExpects(t *testing.T) {
 	contractDoc := func(tools string) *typegen.Document {
 		var served typegen.Served
-		raw := strings.NewReplacer(`"lookup"`, `"lookup_`+tools+`"`, `"description":"alpha"`, `"description":"`+tools+`"`).Replace(servedContract)
+		raw := contractWith(tools)
 		ok(t, json.Unmarshal([]byte(raw), &served))
 		doc := must(served.Document("alpha"))(t)
 		return must(typegen.NewDocument(&typegen.Metadata{
@@ -1136,15 +1139,16 @@ func TestDevBuildsWhatASaveCallsFor(t *testing.T) {
 			saves: []save{{map[string]string{"alpha/tools.py": "second"}, "alpha: failed"}, {map[string]string{"beta/tools.py": "second"}, "beta: ready"}}, want: "alpha[page/alpha/] beta[]",
 		},
 		{
-			name: "a failed app again after one it uses, not after another", files: map[string]string{"alpha/server.json": serverJSON("alpha", `"bindings":["db"]`), manifestFileName: alphaManifest + betaApp + "- name: db\n  path: ./db\n", "alpha/package.json": `{"private":true,"scripts":{"build":"vite build"}}`},
+			name: "a failed app again after one it uses, not after another, and with its new values", files: map[string]string{"alpha/server.json": serverJSON("alpha", `"bindings":["db"]`), manifestFileName: alphaManifest + betaApp + "- name: db\n  path: ./db\n", "alpha/package.json": `{"private":true,"scripts":{"build":"vite build"}}`, "alpha/hooks/pre-deploy.py": "def run():\n    pass\n"},
 			runs: func(f *reloadFixture, s sentSource) bool {
-				return s.App != "alpha" || string(f.running["db"].files["tools.py"]) == "second"
+				db := string(f.running["db"].files["tools.py"])
+				return s.App != "alpha" || db != "first" && hasClient(s.files, "holon/apps", "STORE_"+strings.ToUpper(db))
 			},
 			saves: []save{
 				{map[string]string{"alpha/tools.py": "second"}, "alpha: failed"}, {map[string]string{"beta/tools.py": "second"}, "beta: ready"},
-				{map[string]string{"db/tools.py": "second"}, "alpha: ready"},
+				{map[string]string{"db/tools.py": "second"}, "alpha: ready"}, {map[string]string{"db/tools.py": "third"}, "alpha: ready"},
 			},
-			want: "alpha[page] beta[] db[] alpha[page] alpha[page]",
+			want: "alpha[hook page] beta[] db[] alpha[hook page] alpha[page] db[] alpha[hook page]",
 		},
 		{
 			name: "an app whose tools differ at each start only when it is saved",
