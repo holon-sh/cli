@@ -297,15 +297,19 @@ func externalApps(apps []manifestApp, deployed []protocol.App) (external []proto
 	return external
 }
 
-func (app manifestApp) requires() []string {
-	names := slices.AppendSeq(slices.Clone(app.resolved.Requires), maps.Keys(app.resolved.expects))
+func (app manifestApp) declared() []string {
+	return slices.Concat(app.resolved.Requires, app.resolved.Bindings)
+}
+
+func (app manifestApp) uses() []string {
+	names := slices.AppendSeq(app.declared(), maps.Keys(app.resolved.expects))
 	slices.Sort(names)
 	return slices.Compact(names)
 }
 
 func installedApps(apps []manifestApp) (names []string) {
 	for _, app := range apps {
-		for _, name := range slices.Concat(app.requires(), app.resolved.Bindings) {
+		for _, name := range app.uses() {
 			if !slices.Contains(names, name) && !slices.ContainsFunc(apps, func(a manifestApp) bool { return a.Name == name }) {
 				names = append(names, name)
 			}

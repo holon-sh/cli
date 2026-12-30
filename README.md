@@ -52,7 +52,7 @@ Declare dependencies under `sh.holon.requires` in a [`server.json`](https://mode
 holon types check
 ```
 
-Or name the servers yourself. Any `-s` replaces the whole `requires` list, so `server.json` is not needed.
+Or name a server yourself, which needs no `server.json`. If `server.json` declares an app with that name, `-s` takes its place.
 
 ```sh
 holon types check -s huggingface=https://huggingface.co/mcp

@@ -603,7 +603,7 @@ func (d *devLoop) sync(ctx context.Context) error {
 	record := func(name string, contract heldContract) (changed bool) {
 		changed = d.recordContract(name, contract)
 		for _, user := range d.manifest.Apps {
-			if changed && slices.Contains(user.resolved.Requires, name) {
+			if changed && slices.Contains(user.uses(), name) {
 				again(user.Name, allTurns)
 			}
 		}
@@ -708,16 +708,12 @@ func (d *devLoop) local(name string) *manifestApp {
 	return &d.manifest.Apps[i]
 }
 
-func (app manifestApp) uses() []string {
-	return slices.Concat(app.resolved.Requires, app.resolved.Bindings)
-}
-
 func (d *devLoop) needs(app manifestApp) []string {
-	names := app.uses()
+	names := app.declared()
 	for i := 0; i < len(names); i++ {
 		for _, used := range d.manifest.Apps {
 			if used.Name == names[i] {
-				names = append(names, slices.DeleteFunc(used.uses(), func(name string) bool { return slices.Contains(names, name) })...)
+				names = append(names, slices.DeleteFunc(used.declared(), func(name string) bool { return slices.Contains(names, name) })...)
 			}
 		}
 	}
@@ -731,7 +727,7 @@ func (d *devLoop) build(ctx context.Context, app manifestApp) (restarted bool, e
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	for _, name := range app.resolved.Requires {
+	for _, name := range app.uses() {
 		if d.local(name) != nil && d.contracts[name].served == nil {
 			return false, fmt.Errorf("not updated, because %s failed", name)
 		}
@@ -753,7 +749,7 @@ func (d *devLoop) build(ctx context.Context, app manifestApp) (restarted bool, e
 
 func (d *devLoop) outside(apps ...manifestApp) (names []string) {
 	for _, app := range apps {
-		names = append(names, app.requires()...)
+		names = append(names, app.uses()...)
 	}
 	slices.Sort(names)
 	return slices.DeleteFunc(slices.Compact(names), func(name string) bool { return d.local(name) != nil })
@@ -795,7 +791,7 @@ func (d *devLoop) clients(ctx context.Context, app manifestApp, own *typegen.Ser
 	if consumer.Server.Served = own; own == nil {
 		consumer.Server, consumer.ServerUnread = typegen.Path{}, consumer.Server.Dir != ""
 	}
-	for _, name := range app.resolved.Requires {
+	for _, name := range app.uses() {
 		if document := d.contracts[name].document; document != nil {
 			consumer.Sources = append(consumer.Sources, typegen.Source{Alias: name, Server: document})
 		}
@@ -837,7 +833,9 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 				return false, err
 			}
 		}
-		fp += fmt.Sprint(prepared.Metadata()[app.Name].Requires)
+		for _, name := range app.uses() {
+			fp += name + cmp.Or(d.contracts[name].document, &typegen.Document{}).Digest
+		}
 	}
 	if err := checkSourceEntry(app, userDir); err != nil {
 		return false, err

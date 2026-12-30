@@ -55,12 +55,14 @@ var (
 	entryFiles        = []string{"server.py", "src/server.py", "server.ts", "src/server.ts", "server.js", "src/server.js", "server.go"}
 	entryTargets      = map[string]string{".py": TargetPy, ".ts": TargetTS, ".js": TargetTS, ".go": TargetGo}
 	serverNamePattern = regexp.MustCompile(`^[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+$`)
+	variableName      = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
 	notKey            = regexp.MustCompile(`[^a-z0-9-]+`)
 )
 
 type Source struct {
-	Alias  string
-	Server Server
+	Alias    string
+	Server   Server
+	Declared bool
 }
 
 type Server interface{ server() }
@@ -294,14 +296,17 @@ func AppConsumer(name, dir string, app bool) (*Consumer, error) {
 	return &Consumer{Name: name, Dir: dir, Targets: targets, Server: own}, nil
 }
 
-// RequiredSources returns the source of every requirement of an app, given the other apps in its workspace.
-func RequiredSources(requires map[string]mcpregistry.Requirement, paths map[string]Path) ([]Source, error) {
+// RequiredSources returns the source of every requirement and binding of an app, given the other apps in its workspace.
+func RequiredSources(app *mcpregistry.Descriptor, paths map[string]Path) ([]Source, error) {
 	var sources []Source
-	for _, alias := range slices.Sorted(maps.Keys(requires)) {
-		source, err := RequiredSource(alias, requires[alias], paths[alias])
+	aliases := slices.AppendSeq(slices.Clone(app.Bindings), maps.Keys(app.Requires))
+	slices.Sort(aliases)
+	for _, alias := range slices.Compact(aliases) {
+		source, err := RequiredSource(alias, app.Requires[alias], paths[alias])
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", alias, err)
 		}
+		source.Declared = true
 		sources = append(sources, source)
 	}
 	return sources, nil
