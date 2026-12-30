@@ -149,6 +149,9 @@ func (m *Client) connect(ctx context.Context) error {
 	if failure, ok := errors.AsType[*httpError](err); ok && failure.MovedTo != "" {
 		return fmt.Errorf("this installation moved to %s; run holon login %s", failure.MovedTo, failure.MovedTo)
 	}
+	if errors.Is(err, errMalformedResponse) {
+		return fmt.Errorf("this CLI does not support the version of Holon at %s; upgrade the installation, or run holon update if the CLI is older", m.baseURL)
+	}
 	if err = cmp.Or(err, validateInfo(info)); err != nil {
 		return err
 	}
