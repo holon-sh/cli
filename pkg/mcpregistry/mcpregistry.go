@@ -55,10 +55,13 @@ type HolonMetadata struct {
 	WellKnown []string               `json:"wellKnown,omitempty" jsonschema:"Well-known URIs that an app mounted at / answers itself, by name: oauth-protected-resource is /.well-known/oauth-protected-resource. The installation answers the rest."`
 }
 
+const controlApp = "control"
+
 type Requirement struct {
 	wire.RegistryRef
 	URL    string `json:"url,omitempty"`
 	MayAct bool   `json:"mayAct,omitempty"`
+	Users  bool   `json:"users,omitempty"`
 }
 
 func (r Requirement) Validate() error {
@@ -119,7 +122,7 @@ func (d *Descriptor) StreamableRemote() string {
 
 func (d *Descriptor) Declare(runtime *wire.BuildRuntime) {
 	runtime.Icons, runtime.Egress, runtime.Reach, runtime.MayAct = d.Icons, d.Egress, d.Reach, nil
-	runtime.Requires = slices.Sorted(maps.Keys(d.Requires))
+	runtime.Requires, runtime.Users = slices.Sorted(maps.Keys(d.Requires)), d.Requires[controlApp].Users
 	for _, name := range runtime.Requires {
 		if d.Requires[name].MayAct {
 			runtime.MayAct = append(runtime.MayAct, name)
@@ -199,6 +202,9 @@ func parseDescriptor(data []byte, strict bool) (*Descriptor, error) {
 		}
 		if err := ref.Validate(); err != nil {
 			return d, fmt.Errorf("dependency %s: %w", name, err)
+		}
+		if ref.Users && name != controlApp {
+			return d, fmt.Errorf("dependency %s: only %s lists users", name, controlApp)
 		}
 	}
 	if len(d.Bindings) > 64 {

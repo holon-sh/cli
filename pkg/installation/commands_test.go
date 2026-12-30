@@ -595,6 +595,7 @@ func TestServerJSONSchema(t *testing.T) {
 		{`"requires":{"orders":{"name":"io.github.acme/orders"}}`, false},
 		{`"requires":{"orders":{"url":"https://orders.example/mcp"}}`, true},
 		{`"requires":{"orders":{"mayAct":true}}`, true}, {`"requires":{"orders":{}}`, true},
+		{`"requires":{"control":{"users":true}}`, true}, {`"requires":{"control":{"users":"all"}}`, false},
 		{`"requires":null`, true}, {`"requires":{},"egress":null`, false}, {`"requires":{},"unknown":true`, false},
 		{`"requires":{},"reach":"person"`, true}, {`"requires":{},"reach":"everyone"`, false},
 		{`"requires":{},"wellKnown":["oauth-protected-resource"]`, true}, {`"requires":{},"wellKnown":["oauth-protected-resource/mcp"]`, false},

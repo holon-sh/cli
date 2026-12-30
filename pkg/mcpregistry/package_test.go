@@ -171,3 +171,21 @@ func TestDescriptorBindingsAndProvider(t *testing.T) {
 		})
 	}
 }
+
+func TestDescriptorListsUsersThroughControl(t *testing.T) {
+	for _, tc := range []struct {
+		requires       string
+		users, refused bool
+	}{
+		{`"control":{"users":true}`, true, false}, {`"control":{}`, false, false}, {`"control":{},"orders":{"users":true}`, false, true},
+	} {
+		d, err := ParseLocalDescriptor([]byte(`{"name":"com.example/app","version":"1.0.0","_meta":{"` + PublisherMetadata + `":{"sh.holon":{"requires":{` + tc.requires + `}}}}}`))
+		var rt protocol.BuildRuntime
+		if err == nil {
+			d.Declare(&rt)
+		}
+		if (err != nil) != tc.refused || rt.Users != tc.users {
+			t.Errorf("%s: users=%t err=%v", tc.requires, rt.Users, err)
+		}
+	}
+}

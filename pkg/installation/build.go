@@ -356,6 +356,10 @@ func ServerJSONSchema() ([]byte, error) {
 		delegation struct {
 			MayAct bool `json:"mayAct,omitempty" jsonschema:"Whether the required app may act for this server: a call it makes as this server counts as this server's own, for a person who lets this server act for them."`
 		}
+		installedRequirement struct {
+			delegation
+			Users bool `json:"users,omitempty" jsonschema:"For control only: whether this server may list the names and email addresses of the installation's active users, with its list_users tool."`
+		}
 		registryRequirement struct {
 			Name     string `json:"name" jsonschema:"MCP Registry server identity in namespace/name form."`
 			Version  string `json:"version" jsonschema:"Exact server version; ranges and latest are unsupported."`
@@ -378,11 +382,11 @@ func ServerJSONSchema() ([]byte, error) {
 			} `json:"_meta,omitempty"`
 		}
 	)
-	del, delErr := jsonschema.For[delegation](nil)
+	installed, installedErr := jsonschema.For[installedRequirement](nil)
 	reg, regErr := jsonschema.For[registryRequirement](nil)
 	ep, epErr := jsonschema.For[endpointRequirement](nil)
 	dest, destErr := jsonschema.For[egressDestination](nil)
-	if err := cmp.Or(delErr, regErr, epErr, destErr); err != nil {
+	if err := cmp.Or(installedErr, regErr, epErr, destErr); err != nil {
 		return nil, err
 	}
 	ep.Properties["url"].Format = "uri"
@@ -390,7 +394,7 @@ func ServerJSONSchema() ([]byte, error) {
 	ports.Type, ports.Types, ports.MinItems = "array", nil, new(1)
 	ports.Items.Minimum, ports.Items.Maximum = new(1.0), new(65535.0)
 	s, err := jsonschema.For[document](&jsonschema.ForOptions{TypeSchemas: map[reflect.Type]*jsonschema.Schema{
-		reflect.TypeFor[mcpregistry.Requirement](): {OneOf: []*jsonschema.Schema{del, reg, ep}},
+		reflect.TypeFor[mcpregistry.Requirement](): {OneOf: []*jsonschema.Schema{installed, reg, ep}},
 		reflect.TypeFor[protocol.Reach]():          {Type: "string", Enum: []any{protocol.ReachPerson}},
 		reflect.TypeFor[protocol.Egress]():         {Type: "array", Items: dest},
 	}})
