@@ -900,7 +900,7 @@ func TestEndpointsOmitBrowserWithoutPage(t *testing.T) {
 						var input protocol.UpdateSessionRequest
 						ok(t, json.NewDecoder(r.Body).Decode(&input))
 						updated.Store(true)
-						time.Sleep(35 * time.Second)
+						time.Sleep(accessSafety + 5*time.Second)
 						writeJSON(w, protocol.SessionResponse{
 							Name: protocol.ProductionName, UID: "production-uid", Apps: input.Desired.Apps, Generation: 1, Revision: "1",
 							Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}},

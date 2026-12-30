@@ -1016,8 +1016,12 @@ func (o *progressOutput) endpoints(ctx context.Context, stdout io.Writer, headin
 	var pages []protocol.SessionEndpoint
 	if probe {
 		probeCtx, cancel := context.WithTimeout(ctx, pageProbeTimeout)
-		pages, _ = manager.pages(probeCtx, name, declarations(apps))
+		var pageErr error
+		pages, pageErr = manager.pages(probeCtx, name, declarations(apps))
 		cancel()
+		if pageErr != nil && heading == "" {
+			return nil
+		}
 	}
 	block := fmt.Appendf(nil, "  MCP tools (all apps)  %s\n", audience+protocol.MCPPath)
 	for _, app := range apps {
