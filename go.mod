@@ -11,7 +11,7 @@ require (
 	github.com/google/jsonschema-go v0.4.4
 	github.com/holon-sh/mcp-bridge v0.0.20
 	github.com/holon-sh/om v0.0.31
-	github.com/holon-sh/protocol v0.0.1-dev.26.0.20261230062949-16ae5da4684c
+	github.com/holon-sh/protocol v0.0.1-dev.26.0.20261230144124-704b1c10880a
 	github.com/holon-sh/sdk-go v0.0.1-dev.32
 	github.com/klauspost/compress v1.21.0
 	github.com/moby/patternmatcher v0.6.1
