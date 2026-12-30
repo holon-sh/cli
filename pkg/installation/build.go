@@ -187,15 +187,8 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 	done, roots := make(map[string]bool, len(apps)), len(apps)
 	for i := 0; i < len(apps); i++ {
 		name := apps[i]
-		if done[name] {
-			continue
-		}
 		held := slices.IndexFunc(deployed, func(a protocol.App) bool { return !a.Inherited && a.Name == name })
-		if i >= roots && held >= 0 && options.host == protocol.AdminHost {
-			done[name] = true
-			if _, err := manifest.app(name); err == nil {
-				resolved.localProduction = append(resolved.localProduction, name)
-			}
+		if done[name] || i >= roots && held >= 0 && options.host == protocol.AdminHost {
 			continue
 		}
 		app, err := manifest.app(name)
@@ -275,6 +268,13 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 	declared = append(declared, externalApps(resolved.Apps, deployed, options.host == protocol.AdminHost)...)
 	if problems := protocol.Dependencies(declared); len(problems) != 0 {
 		return manifestSpec{}, errors.New(strings.Join(problems, "; "))
+	}
+	if options.host == protocol.AdminHost {
+		for _, name := range installedApps(resolved.Apps) {
+			if _, err := manifest.app(name); err == nil {
+				resolved.localProduction = append(resolved.localProduction, name)
+			}
+		}
 	}
 	for i := range resolved.Apps {
 		if app := &resolved.Apps[i]; app.resolved.Image != "" {
@@ -505,11 +505,7 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 		return protocol.AppsRequest{RequestID: strings.ToLower(rand.Text()), Apps: declarations(apps)}, nil
 	}
 
-	var implicitApp string
-	if resolved.implicitApps {
-		implicitApp = resolved.defaultApp
-	}
-	if err := deploySources(ctx, apps, resolved.localProduction, implicitApp, deployed, parent, upload); err != nil {
+	if err := deploySources(ctx, apps, deployed, parent, upload, resolved.productionHint); err != nil {
 		return protocol.AppsRequest{}, err
 	}
 	return protocol.AppsRequest{RequestID: strings.ToLower(rand.Text()), Apps: declarations(apps)}, nil

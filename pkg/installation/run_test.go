@@ -45,22 +45,21 @@ func TestRunPreparationFailures(t *testing.T) {
 		files                                                     map[string]string
 		apps                                                      []string
 		result                                                    *runtimecontract.BuildResult
-		wantBuilds, localTasks                                    bool
+		wantBuilds, localTasks, bare, explicitSource              bool
 	}{
 		{name: "start script", command: "dev", pkg: `{"private":true,"main":"index.js"}`},
 		{name: "registry off", command: "deploy", prefix: "registry.example/apps"},
 		{name: "unsupported recipe", command: "deploy", files: map[string]string{"bun.lock": ""}},
 		{name: "contract diagnostic", command: "deploy", wantBuilds: true, apps: []string{"alpha"}, localTasks: true, wantHint: explicitHint, result: &runtimecontract.BuildResult{ExitCode: 2, Error: "server.js: the server raised ValueError"}, want: "server.js: the server raised ValueError"},
 		{name: "build failure", command: "deploy", wantBuilds: true, apps: []string{"alpha"}, localTasks: true, wantHint: explicitHint, failure: `{"error":{"code":"invalid_request","message":"the install or build failed: exit status 1"},"output":"npm error missing: fixture-package\n"}`, want: "npm error missing: fixture-package"},
-		{name: "type check", command: "deploy", wantBuilds: true, apps: []string{"alpha=alpha"}, localTasks: true, wantHint: explicitHint, result: &runtimecontract.BuildResult{ExitCode: 2, Output: "server.js(1,7): error TS2322: Type 'string' is not assignable to type 'number'.\n"}, want: "server.js(1,7): error TS2322"},
-		{name: "bare from app dir", command: "deploy", wantBuilds: true, apps: []string{}, localTasks: true, wantHint: bareHint, result: &runtimecontract.BuildResult{ExitCode: 2, Output: "error\n"}, want: "build alpha: error"},
+		{name: "type check", command: "deploy", wantBuilds: true, explicitSource: true, localTasks: true, wantHint: explicitHint, result: &runtimecontract.BuildResult{ExitCode: 2, Output: "server.js(1,7): error TS2322: Type 'string' is not assignable to type 'number'.\n"}, want: "server.js(1,7): error TS2322"},
+		{name: "bare from app dir", command: "deploy", wantBuilds: true, bare: true, localTasks: true, wantHint: bareHint, result: &runtimecontract.BuildResult{ExitCode: 2, Output: "error\n"}, want: "build alpha: error"},
 		{name: "deployed together", command: "deploy", wantBuilds: true, apps: []string{"tasks", "alpha"}, localTasks: true, result: &runtimecontract.BuildResult{ExitCode: 2, Output: "error\n"}, want: "build alpha: error"},
 		{name: "external dependency", command: "deploy", wantBuilds: true, apps: []string{"alpha"}, result: &runtimecontract.BuildResult{ExitCode: 2, Output: "error\n"}, want: "build alpha: error"},
 		{name: "source changed", command: "deploy", wantBuilds: true, edit: "logic.ts"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bare := tc.apps != nil && len(tc.apps) == 0
-			if !bare {
+			if !tc.bare {
 				t.Parallel()
 			}
 			synctest.Test(t, func(t *testing.T) {
@@ -72,10 +71,10 @@ func TestRunPreparationFailures(t *testing.T) {
 				if tc.result != nil {
 					builds.resultByApp = map[string]*runtimecontract.BuildResult{"alpha": tc.result}
 				}
-				if tc.apps != nil {
+				if len(tc.apps) != 0 || tc.bare || tc.explicitSource {
 					appDir = filepath.Join(root, "alpha")
 					manifest := "apps:\n"
-					if bare || slices.Contains(tc.apps, "alpha") {
+					if !tc.explicitSource {
 						manifest += "  - name: alpha\n    path: alpha\n"
 					}
 					if tc.localTasks {
@@ -87,16 +86,13 @@ func TestRunPreparationFailures(t *testing.T) {
 					h.control.onMatch(map[string]string{"session": protocol.ProductionName, "app": "tasks"}, func(w http.ResponseWriter, _ *http.Request) {
 						writeJSON(w, json.RawMessage(servedContract))
 					}, protocol.ToolGetAppContract)
-					if bare {
+					switch {
+					case tc.bare:
 						args = []string{"deploy"}
-					} else {
-						args = []string{"deploy", "--file", filepath.Join(root, manifestFileName)}
-						for _, app := range tc.apps {
-							if app == "alpha=alpha" {
-								app = "alpha=" + appDir
-							}
-							args = append(args, app)
-						}
+					case tc.explicitSource:
+						args = []string{"deploy", "--file", filepath.Join(root, manifestFileName), "alpha=" + appDir}
+					default:
+						args = append([]string{"deploy", "--file", filepath.Join(root, manifestFileName)}, tc.apps...)
 					}
 				} else {
 					h.control.on(func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, protocol.SessionResponse{}) }, protocol.ToolGetSession)
@@ -112,7 +108,7 @@ func TestRunPreparationFailures(t *testing.T) {
 					})
 				}
 				h.start(t)
-				if bare {
+				if tc.bare {
 					t.Chdir(appDir)
 				}
 				var stderr bytes.Buffer
