@@ -356,9 +356,9 @@ func ServerJSONSchema() ([]byte, error) {
 		delegation struct {
 			MayAct bool `json:"mayAct,omitempty" jsonschema:"Whether the required app may act for this server: a call it makes as this server counts as this server's own, for a person who lets this server act for them."`
 		}
-		installedRequirement struct {
+		controlRequirement struct {
 			delegation
-			Users bool `json:"users,omitempty" jsonschema:"For control only: whether this server may list the names and email addresses of the installation's active users, with its list_users tool."`
+			Users bool `json:"users,omitempty" jsonschema:"Whether this server may list the names and email addresses of the installation's active users, with its list_users tool."`
 		}
 		registryRequirement struct {
 			Name     string `json:"name" jsonschema:"MCP Registry server identity in namespace/name form."`
@@ -382,11 +382,12 @@ func ServerJSONSchema() ([]byte, error) {
 			} `json:"_meta,omitempty"`
 		}
 	)
-	installed, installedErr := jsonschema.For[installedRequirement](nil)
+	del, delErr := jsonschema.For[delegation](nil)
+	control, controlErr := jsonschema.For[controlRequirement](nil)
 	reg, regErr := jsonschema.For[registryRequirement](nil)
 	ep, epErr := jsonschema.For[endpointRequirement](nil)
 	dest, destErr := jsonschema.For[egressDestination](nil)
-	if err := cmp.Or(installedErr, regErr, epErr, destErr); err != nil {
+	if err := cmp.Or(delErr, controlErr, regErr, epErr, destErr); err != nil {
 		return nil, err
 	}
 	ep.Properties["url"].Format = "uri"
@@ -394,7 +395,7 @@ func ServerJSONSchema() ([]byte, error) {
 	ports.Type, ports.Types, ports.MinItems = "array", nil, new(1)
 	ports.Items.Minimum, ports.Items.Maximum = new(1.0), new(65535.0)
 	s, err := jsonschema.For[document](&jsonschema.ForOptions{TypeSchemas: map[reflect.Type]*jsonschema.Schema{
-		reflect.TypeFor[mcpregistry.Requirement](): {OneOf: []*jsonschema.Schema{installed, reg, ep}},
+		reflect.TypeFor[mcpregistry.Requirement](): {OneOf: []*jsonschema.Schema{del, reg, ep}},
 		reflect.TypeFor[protocol.Reach]():          {Type: "string", Enum: []any{protocol.ReachPerson}},
 		reflect.TypeFor[protocol.Egress]():         {Type: "array", Items: dest},
 	}})
@@ -405,7 +406,9 @@ func ServerJSONSchema() ([]byte, error) {
 	pub := meta.Properties[mcpregistry.PublisherMetadata]
 	s.AdditionalProperties, meta.AdditionalProperties, pub.AdditionalProperties = nil, nil, nil
 	holon := pub.Properties["sh.holon"]
-	holon.Properties["requires"].Type, holon.Properties["requires"].Types = "", []string{"object", "null"}
+	requires := holon.Properties["requires"]
+	requires.Type, requires.Types = "", []string{"object", "null"}
+	requires.Properties = map[string]*jsonschema.Schema{mcpregistry.ControlApp: control}
 	for _, item := range []struct {
 		field            string
 		maxItems, maxLen int
