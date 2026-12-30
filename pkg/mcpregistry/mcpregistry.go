@@ -48,8 +48,7 @@ type Descriptor struct {
 
 type HolonMetadata struct {
 	Requires  map[string]Requirement `json:"requires,omitempty" jsonschema:"Dependencies keyed by app name. In a project each is the project's app of that name, and {} is enough; {} also names an app the project does not declare that holon dev and holon deploy find on the installation. Outside a project, a published name and version or a url names the server."`
-	Bindings  []string               `json:"bindings,omitempty" jsonschema:"Binding provider apps this server receives runtime credentials and egress from, by app name."`
-	Binding   bool                   `json:"binding,omitempty" jsonschema:"Whether this server provisions runtime bindings for other apps through bind and unbind tools."`
+	Bindings  []string               `json:"bindings,omitempty" jsonschema:"Apps this server receives runtime credentials and egress from through their bind and unbind tools, by app name."`
 	Egress    wire.Egress            `json:"egress,omitzero" jsonschema:"Outbound TCP destinations: DNS names or IP addresses; {NAME} is a non-secret input."`
 	Reach     wire.Reach             `json:"reach,omitempty" jsonschema:"How far the calls this server makes for a person go: without it, the apps it requires; person asks each person to let it act as them on any app they can use."`
 	WellKnown []string               `json:"wellKnown,omitempty" jsonschema:"Well-known URIs that an app mounted at / answers itself, by name: oauth-protected-resource is /.well-known/oauth-protected-resource. The installation answers the rest."`
@@ -127,7 +126,6 @@ func (d *Descriptor) Declare(runtime *wire.BuildRuntime) {
 	}
 	runtime.Bindings = slices.Clone(d.Bindings)
 	slices.Sort(runtime.Bindings)
-	runtime.Binding = d.Binding
 }
 
 func (d *Descriptor) ResolvePackage(runtime *wire.BuildRuntime, fromRegistry bool) (Package, error) {
@@ -210,20 +208,6 @@ func parseDescriptor(data []byte, strict bool) (*Descriptor, error) {
 		}
 		if slices.Contains(d.Bindings[:i], name) {
 			return d, fmt.Errorf("binding %s is listed twice", name)
-		}
-		if _, overlap := d.Requires[name]; overlap {
-			return d, fmt.Errorf("app %s cannot be listed in both requires and bindings", name)
-		}
-	}
-	if d.Binding {
-		if len(d.WellKnown) > 0 {
-			return d, errors.New("sh.holon metadata: binding providers cannot declare wellKnown")
-		}
-		hasPackage := slices.ContainsFunc(d.Packages, func(p Package) bool {
-			return slices.Contains([]string{"oci", "npm", "pypi"}, p.RegistryType)
-		})
-		if len(d.Remotes) > 0 && !hasPackage {
-			return d, errors.New("sh.holon metadata: binding providers cannot be remote-only")
 		}
 	}
 	return d, nil

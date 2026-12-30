@@ -52,8 +52,8 @@ func validate(r protocol.BuildRecord) error {
 	if remote == nil {
 		return nil
 	}
-	if r.Runtime.Binding || r.Runtime.Port != 0 || r.Runtime.Args != nil || r.Runtime.EnvTemplates != nil {
-		return errors.New("a remote app build cannot be a binding or declare port, args or environment templates")
+	if r.Runtime.Port != 0 || r.Runtime.Args != nil || r.Runtime.EnvTemplates != nil {
+		return errors.New("a remote app build cannot declare port, args or environment templates")
 	}
 	return remote.Validate(r.Runtime.Env)
 }

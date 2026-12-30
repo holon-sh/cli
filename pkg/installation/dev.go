@@ -583,9 +583,6 @@ func (d *devLoop) start(ctx context.Context) error {
 		d.dirty[name] = true
 	}
 	for _, app := range d.manifest.Apps {
-		if app.resolved.Binding {
-			d.contracts[app.Name] = heldContract{document: cmp.Or(app.resolved.document, &typegen.Document{Metadata: &typegen.Metadata{}})}
-		}
 		if _, sent := d.sent[app.Name]; sent {
 			own := d.read(ctx, app.Name)
 			d.recordContract(app.Name, own)
@@ -632,10 +629,8 @@ func (d *devLoop) sync(ctx context.Context) error {
 				if sent, ok := worker.sent[app.Name]; ok {
 					d.sent[app.Name] = sent
 				}
-				for name, contract := range worker.contracts {
-					if _, read := d.contracts[name]; (!read || name == app.Name) && record(name, contract) {
-						again(name, ownTurns)
-					}
+				if contract, read := worker.contracts[app.Name]; read && record(app.Name, contract) {
+					again(app.Name, ownTurns)
 				}
 				if err != nil {
 					d.failed[app.Name] = err
@@ -744,18 +739,9 @@ func (d *devLoop) build(ctx context.Context, app manifestApp) (restarted bool, e
 	if !slices.ContainsFunc(d.session.Apps, func(c protocol.App) bool { return c.Name == app.Name }) {
 		return false, errors.New("application removed from the session")
 	}
-	for _, name := range app.packages() {
-		if _, read := d.contracts[name]; !read {
-			document, err := d.manager.installedDocument(ctx, d.session.Apps, name, d.HTTPClient)
-			if err != nil {
-				return false, fmt.Errorf("%s: %w", name, err)
-			}
-			d.contracts[name] = heldContract{document: document}
-		}
-	}
 	own := d.contracts[app.Name].served
 	restarted, err = d.reloadApp(ctx, app, own)
-	if _, runs := d.sent[app.Name]; restarted && runs && !app.resolved.Binding {
+	if _, runs := d.sent[app.Name]; restarted && runs {
 		d.contracts[app.Name] = d.read(ctx, app.Name)
 		if unread := d.contracts[app.Name].err; unread != nil {
 			delete(d.sent, app.Name)
@@ -809,7 +795,7 @@ func (d *devLoop) clients(ctx context.Context, app manifestApp, own *typegen.Ser
 	if consumer.Server.Served = own; own == nil {
 		consumer.Server, consumer.ServerUnread = typegen.Path{}, consumer.Server.Dir != ""
 	}
-	for _, name := range slices.Concat(app.resolved.Requires, app.packages()) {
+	for _, name := range app.resolved.Requires {
 		if document := d.contracts[name].document; document != nil {
 			consumer.Sources = append(consumer.Sources, typegen.Source{Alias: name, Server: document})
 		}
@@ -826,14 +812,6 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	prepared, err := d.clients(ctx, app, own)
 	if err != nil {
 		return false, err
-	}
-	if prepared != nil && own == d.contracts[app.Name].served {
-		if err := prepared.Write(io.Discard); err != nil {
-			return false, err
-		}
-		if err := prepared.GetModules(ctx, app.Name); err != nil {
-			return false, err
-		}
 	}
 	userDir, err := os.MkdirTemp("", "holon-source-")
 	if err != nil {
@@ -853,6 +831,11 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 		defer func() { _ = os.RemoveAll(genDir) }()
 		if err := prepared.WriteClients(app.Name, genDir); err != nil {
 			return false, err
+		}
+		if own == d.contracts[app.Name].served {
+			if err := prepared.Write(io.Discard); err != nil {
+				return false, err
+			}
 		}
 		fp += fmt.Sprint(prepared.Metadata()[app.Name].Requires)
 	}

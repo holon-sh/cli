@@ -18,7 +18,6 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -58,7 +57,7 @@ var tscScript string
 type (
 	Finding     = flong.Finding
 	SignIn      func(ctx context.Context, resource string) (string, error)
-	AppContract func(ctx context.Context, app string, binding bool) (*Document, error)
+	AppContract func(ctx context.Context, app string) (*Document, error)
 	Elicit      func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
 	// Workspace returns the other apps in the project of the app in dir, and the lookup of the apps on its installation, which
 	// lasts until done is called.
@@ -502,7 +501,7 @@ func runGo(ctx context.Context, s *preparedSource, o Options) (*Served, error) {
 		}
 		return nil
 	}
-	if err = build(""); err != nil && s.server != nil && len(s.server.Requires)+len(s.server.Bindings) > 0 {
+	if err = build(""); err != nil && s.server != nil && len(s.server.Requires) > 0 {
 		overlay, overlayErr := clientOverlay(ctx, s, o, dir)
 		if overlayErr != nil {
 			return nil, errors.Join(err, overlayErr)
@@ -559,7 +558,7 @@ func clientOverlay(ctx context.Context, s *preparedSource, o Options, dir string
 	siblings, installed, done := o.Workspace(s.origin)
 	defer done()
 	o.AppContract = installed
-	sources, err := RequiredSources(s.server, []string{TargetGo}, siblings)
+	sources, err := RequiredSources(s.server.Requires, siblings)
 	if err != nil {
 		return "", err
 	}
@@ -842,28 +841,15 @@ func Findings(ctx context.Context, server Path, options Options) ([]Finding, err
 	if err != nil {
 		return nil, err
 	}
-	binding := descriptor != nil && descriptor.Binding
 	toolingDir, remove := unpackedTooling()
 	defer remove()
 	served, err := runServer(ctx, toolingDir, source, options.defaults())
-	if errors.Is(err, ErrServesNothing) && binding {
-		return nil, ValidateBinding(nil)
-	}
 	if err != nil {
 		return nil, err
 	}
 	findings, err := served.Check(descriptor, nil)
 	if err != nil {
 		return nil, err
-	}
-	if binding {
-		contract, err := listCatalog(&mcp.ServerCapabilities{Tools: cmp.Or(served.Capabilities, &mcp.ServerCapabilities{}).Tools}, served.pages)
-		if err == nil {
-			err = ValidateBinding(contract)
-		}
-		if err != nil {
-			return nil, err
-		}
 	}
 	return findings, served.CheckNodePackages(origin)
 }
@@ -924,7 +910,7 @@ func ResolveDocument(ctx context.Context, source Source, options Options) (*Docu
 		if o.AppContract == nil {
 			return nil, fmt.Errorf("dependency %s %w", server, ErrNoServer)
 		}
-		return o.AppContract(ctx, string(server), source.Binding)
+		return o.AppContract(ctx, string(server))
 	}
 	return source.Server.(*Document), nil
 }
@@ -1200,7 +1186,7 @@ func AddDocument(ctx context.Context, image string, document *Document, client *
 		index.Manifests = []ocispec.Descriptor{descriptor}
 	}
 	if err == nil {
-		descriptor, err = WriteDocument(ctx, repository, index, &Metadata{Identity: document.Identity, Schema: document.Schema, Package: document.Package}, nil)
+		descriptor, err = WriteDocument(ctx, repository, index, &Metadata{Identity: document.Identity, Schema: document.Schema}, nil)
 	}
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", image, err)
@@ -1240,7 +1226,6 @@ type preparedConsumer struct {
 	Consumer
 	server   *preparedSource
 	packages map[string]map[string][]byte
-	bindings map[string]map[string]string
 	own      *Metadata // the app's identity and requirements, and its functions once they are read
 	document *Document
 	err      error
@@ -1249,7 +1234,6 @@ type preparedConsumer struct {
 type Prepared struct {
 	consumers []*preparedConsumer
 	documents map[string]*Document
-	stderr    io.Writer
 }
 
 func (p *Prepared) consumer(name string) *preparedConsumer {
@@ -1350,7 +1334,7 @@ type preparer struct {
 func prepare(ctx context.Context, consumers []Consumer, options Options, generate bool) (*Prepared, error) {
 	o := options.defaults()
 	p := &preparer{
-		Prepared: &Prepared{consumers: make([]*preparedConsumer, 0, len(consumers)), documents: map[string]*Document{}, stderr: o.Stderr},
+		Prepared: &Prepared{consumers: make([]*preparedConsumer, 0, len(consumers)), documents: map[string]*Document{}},
 		paths:    map[string]*preparedSource{}, fetched: map[string]func() (*Document, error){}, visiting: map[*preparedConsumer]bool{},
 		generate: generate, writeDir: generate || options.WriteDir,
 	}
@@ -1386,7 +1370,7 @@ func prepare(ctx context.Context, consumers []Consumer, options Options, generat
 				}
 			}
 		}
-		p.consumers = append(p.consumers, &preparedConsumer{Consumer: c, server: p.paths[c.Server.Dir], packages: map[string]map[string][]byte{}, bindings: map[string]map[string]string{}, err: failed})
+		p.consumers = append(p.consumers, &preparedConsumer{Consumer: c, server: p.paths[c.Server.Dir], packages: map[string]map[string][]byte{}, err: failed})
 	}
 	var reading sync.WaitGroup
 	for _, s := range p.paths {
@@ -1442,9 +1426,6 @@ func (p *preparer) prepareConsumer(ctx context.Context, c *preparedConsumer, rea
 		if c.err = p.resolveSources(ctx, c); c.err == nil {
 			c.err = p.prepareClients(c)
 		}
-		if c.err == nil && p.generate {
-			c.err = p.GetModules(ctx, c.Name)
-		}
 		p.visiting[c] = false
 	}
 	if read && c.document == nil && c.err == nil {
@@ -1469,7 +1450,7 @@ func (p *preparer) readConsumer(c *preparedConsumer) (err error) {
 	unread := c.ServerUnread && c.server != nil
 	if s := c.server; s != nil {
 		s.clients = c.packages[s.target()]
-		if err := s.read(); p.generate && errors.Is(err, ErrServesNothing) && (s.server == nil || !s.server.Binding) {
+		if err := s.read(); p.generate && errors.Is(err, ErrServesNothing) {
 			c.server = nil
 		} else if err != nil {
 			return err
@@ -1494,11 +1475,10 @@ func (p *preparer) resolveSources(ctx context.Context, c *preparedConsumer) erro
 		return err
 	}
 	identity = cmp.Or(identity, Identity{Name: c.Name, Version: unversioned})
-	var bindings []string
 	if d, err := Descriptor(c.Dir); err != nil {
 		return err
 	} else if d != nil {
-		identity, bindings = Identity{Name: d.Name, Version: d.Version}, d.Bindings
+		identity = Identity{Name: d.Name, Version: d.Version}
 	}
 	var schema *Contract
 	if c.server != nil {
@@ -1514,23 +1494,17 @@ func (p *preparer) resolveSources(ctx context.Context, c *preparedConsumer) erro
 		if err != nil {
 			return fmt.Errorf("%s: %w", c.Name, err)
 		}
-		alias := cmp.Or(source.Alias, ServerKey(meta.Identity.Name))
-		binding := slices.Contains(bindings, alias) && slices.Contains(c.Targets, TargetGo)
-		if meta.Schema == nil && !binding {
+		if meta.Schema == nil {
 			return fmt.Errorf("%s: %s has no contract", c.Name, source.Server)
 		}
+		alias := cmp.Or(source.Alias, ServerKey(meta.Identity.Name))
 		if !validAlias(alias) {
 			return fmt.Errorf("%s: cannot derive a client name from %q; write ALIAS=%s", c.Name, meta.Identity.Name, source.Server)
 		}
 		if prior, taken := aliases[alias]; taken {
 			return fmt.Errorf("%s: %s and %s both become apps.%s; write ALIAS= for one of them", c.Name, prior, source.Server, alias)
 		}
-		aliases[alias] = source.Server
-		if !binding {
-			own.Requires[alias], p.documents[meta.Digest] = meta.Digest, meta
-		} else if len(meta.Package) > 0 {
-			c.bindings[alias] = meta.Package
-		}
+		aliases[alias], own.Requires[alias], p.documents[meta.Digest] = source.Server, meta.Digest, meta
 	}
 	c.own, c.ServerUnread = own, c.ServerUnread || c.server != nil && schema == nil
 	return nil
@@ -1586,21 +1560,6 @@ func (p *Prepared) WriteClients(consumer, dir string) error {
 		return c.write(dir)
 	}
 	return nil
-}
-
-// GetModules has go get add the modules that the consumer lacks to build the written packages of its bindings on this machine and on Linux, where Holon builds apps.
-func (p *Prepared) GetModules(ctx context.Context, consumer string) error {
-	c, env, commands := p.consumer(consumer), append(os.Environ(), hermetic...), [][]string{}
-	for _, alias := range slices.Sorted(maps.Keys(c.bindings)) {
-		dir := "./holon/" + goPackage(alias)
-		lacks := func(goos string) bool {
-			return commandenv.RunStreaming(ctx, c.Dir, "go", []string{"list", "-deps", dir}, append(env, "GOOS="+goos), io.Discard, io.Discard) != nil
-		}
-		if lacks(runtime.GOOS) || lacks("linux") {
-			commands = append(commands, []string{"go", "get", dir})
-		}
-	}
-	return commandenv.RunEach(ctx, c.Dir, c.Name, commands, env, p.stderr)
 }
 
 func (c *preparedConsumer) write(dir string) error {

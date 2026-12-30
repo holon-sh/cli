@@ -609,9 +609,6 @@ func newAccessCommand(config *commandConfig) *cobra.Command {
 func updateAccess(cmd *cobra.Command, config *commandConfig, scope configurationScope, target string, change func(*protocol.AppAccess, string) error) error {
 	name, tool, _ := strings.Cut(target, "/")
 	return withSessionApp(cmd, config, scope, name, func(manager *Client, t sessionTarget) error {
-		if t.app.Binding {
-			return fmt.Errorf("%s is a binding and admits only the platform controller", name)
-		}
 		access := *t.app.Access
 		access.Tools = maps.Clone(access.Tools)
 		if err := change(&access, tool); err != nil {

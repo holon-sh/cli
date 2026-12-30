@@ -766,36 +766,13 @@ func publishTypeMetadata(t *testing.T, fixture *imageRegistry, registry, reposit
 	return registry + "/" + repository + "@" + index.Digest.String()
 }
 
-// publishBinding publishes a release of the binding db that has a Go package, and returns the app that runs it and its contract.
-func publishBinding(t *testing.T, fixture *imageRegistry) (protocol.App, json.RawMessage) {
-	t.Helper()
-	metadata := &typegen.Metadata{Identity: typegen.Identity{Name: "example.com/db", Version: "1.0.0"}, Package: map[string]string{"db.go": "package db\n\nimport _ \"example.com/driver\"\n"}}
-	image := publishTypeMetadata(t, fixture, testRegistry, "db", metadata)
-	fixture.items[dbRelease] = registryItem{protocol.MIMEApplicationJSON, fmt.Appendf(nil, `{"server":{"name":"example.com/db","version":"1.0.0","description":"DB","packages":[{"registryType":"oci","identifier":%q,"transport":{"type":"streamable-http","url":"http://localhost:3000/mcp"}}]}}`, image)}
-	return protocol.App{Name: "db", Binding: true, Release: &protocol.Release{Name: "example.com/db", Version: "1.0.0"}}, must(typegen.NewDocument(metadata))(t).Data
-}
-
-const dbRelease = "/v0.1/servers/example.com/db/versions/1.0.0"
-
-// goBinder is the app orders in Go, which binds the given apps and finds every module in its own directory.
-func goBinder(bindings string) map[string]string {
-	return map[string]string{
-		"orders/server.json": serverJSON("orders", `"bindings":[`+bindings+`]`), "orders/server.go": "package main\n",
-		"orders/go.mod":     "module example.com/orders\n\ngo 1.27.0\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n\nreplace (\n\texample.com/driver => ./driver\n\tgithub.com/holon-sh/sdk-go => ./sdk\n)\n",
-		"orders/sdk/go.mod": "module github.com/holon-sh/sdk-go\n", "orders/driver/go.mod": "module example.com/driver\n", "orders/driver/driver.go": "package driver\n",
-	}
-}
-
-func TestDeployBindingsAndProvider(t *testing.T) {
+func TestDeployBindings(t *testing.T) {
 	t.Parallel()
-	const (
-		validProvider   = `{"serverInfo":{"name":"example.com/db","version":"1","description":"db"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"bind","inputSchema":{"type":"object","properties":{}},"outputSchema":{"type":"object","properties":{"env":{"type":"object"},"egress":{"type":"array"}}}},{"name":"unbind","inputSchema":{"type":"object","properties":{}}}]}]}}}`
-		invalidProvider = `{"serverInfo":{"name":"example.com/db","version":"1","description":"db"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"bind","inputSchema":{"type":"object","properties":{}}}]}]}}}`
-	)
-	setup := func(t *testing.T, manifest, contract string, existing ...protocol.App) (*runHarness, *buildFixture, string, *[]protocol.App) {
+	const contract = `{"serverInfo":{"name":"example.com/db","version":"1","description":"db"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"bind","inputSchema":{"type":"object","properties":{}},"outputSchema":{"type":"object","properties":{"env":{"type":"object"},"egress":{"type":"array"}}}},{"name":"unbind","inputSchema":{"type":"object","properties":{}}}]}]}}}`
+	setup := func(t *testing.T, manifest string, existing ...protocol.App) (*runHarness, *buildFixture, string, *[]protocol.App) {
 		t.Helper()
 		root := t.TempDir()
-		testfiles.Write(t, root, pythonApp("db", "db", `"binding":true`))
+		testfiles.Write(t, root, pythonApp("db", "db", ""))
 		testfiles.Write(t, root, pythonApp("consumer", "consumer", `"bindings":["db"]`))
 		testfiles.Write(t, root, map[string]string{
 			"holon.yaml": manifest, "consumer/hooks/pre-deploy.py": "def run() -> None:\n    pass\n",
@@ -805,22 +782,22 @@ func TestDeployBindingsAndProvider(t *testing.T) {
 		builds := serveBuilds(t, h)
 		builds.resultByApp = map[string]*runtimecontract.BuildResult{"db": {Contract: contractDocJSON(t, "db", contract)}}
 		deployed := serveProduction(t, h, existing...)
+		h.control.on(func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) }, protocol.ToolGetAppContract)
 		h.start(t)
 		return h, builds, filepath.Join(root, "holon.yaml"), deployed
 	}
 
-	t.Run("valid deploy propagates bindings, controller-only access, and hook files", func(t *testing.T) {
+	t.Run("valid deploy propagates bindings and hook files", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
-			h, builds, file, deployed := setup(t, "apps:\n  - name: db\n    path: db\n  - name: consumer\n    path: consumer\n", validProvider)
+			h, builds, file, deployed := setup(t, "apps:\n  - name: db\n    path: db\n  - name: consumer\n    path: consumer\n")
 			var stdout bytes.Buffer
 			ok(t, executeCommand(t.Context(), []string{"deploy", "--file", file, "consumer"}, &stdout, nil, h.run))
 			byName := map[string]protocol.App{}
 			for _, a := range *deployed {
 				byName[a.Name] = a
 			}
-			if !byName["db"].Binding || !reflect.DeepEqual(byName["db"].Access, &protocol.AppAccess{Server: &protocol.AccessRule{Callers: []string{}}}) ||
-				!slices.Equal(byName["consumer"].Bindings, []string{"db"}) || !strings.Contains(stdout.String(), "Binding") || strings.Contains(stdout.String(), "/db/") {
+			if byName["db"].Access == nil || !reflect.DeepEqual(byName["db"].Access, byName["consumer"].Access) || !slices.Equal(byName["consumer"].Bindings, []string{"db"}) || !strings.Contains(stdout.String(), "/db/") {
 				t.Fatalf("deployed=%+v stdout=%q", byName, stdout.String())
 			}
 			builds.mu.Lock()
@@ -836,11 +813,10 @@ func TestDeployBindingsAndProvider(t *testing.T) {
 			}
 			for _, check := range []struct {
 				app      string
-				provider bool
 				bindings []string
-			}{{"db", true, nil}, {"consumer", false, []string{"db"}}} {
+			}{{"db", nil}, {"consumer", []string{"db"}}} {
 				rec, _, err := appartifact.Read(t.Context(), h.registry.fetch("holon/upload/"+check.app), h.registry.release(t, check.app))
-				if err != nil || rec.Runtime.Binding != check.provider || !slices.Equal(rec.Runtime.Bindings, check.bindings) {
+				if err != nil || !slices.Equal(rec.Runtime.Bindings, check.bindings) {
 					t.Fatalf("%s record = %+v, %v", check.app, rec.Runtime, err)
 				}
 			}
@@ -852,19 +828,21 @@ func TestDeployBindingsAndProvider(t *testing.T) {
 	})
 
 	for _, tc := range []struct {
-		name, manifest, contract, wantErr string
-		existing                          []protocol.App
+		name, wantErr string
+		existing      []protocol.App
 	}{
-		{"invalid binding tools", "apps:\n  - name: db\n    path: db\n", invalidProvider, `tool "unbind"`, nil},
-		{"non-binding in bindings", "apps:\n  - name: consumer\n    path: consumer\n", validProvider, "is not a binding", []protocol.App{{Name: "db", Image: "registry.example/db@sha256:" + strings.Repeat("a", 64), Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}}},
-		{"missing binding in production", "apps:\n  - name: consumer\n    path: consumer\n", validProvider, "has no runtime", nil},
+		{"a remote app cannot be bound", "binding consumer.db is a remote app", []protocol.App{{Name: "db", Remote: &protocol.Remote{URL: "https://db.example/mcp"}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}}},
+		{"an app that is nowhere cannot be bound", "db is neither an app in this project nor on the installation", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
-				h, _, file, _ := setup(t, tc.manifest, tc.contract, tc.existing...)
+				h, builds, file, _ := setup(t, "apps:\n  - name: consumer\n    path: consumer\n", tc.existing...)
 				if err := executeCommand(t.Context(), []string{"deploy", "--file", file}, nil, nil, h.run); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-					t.Fatalf("deploy err = %v, want %q", err, tc.wantErr)
+					t.Fatalf("deploy err = %v, want %s", err, tc.wantErr)
+				}
+				if len(builds.calls) != 0 {
+					t.Fatalf("a refused deploy built %+v", builds.calls)
 				}
 			})
 		})
@@ -899,13 +877,6 @@ func TestTypesGenerateFromInstallation(t *testing.T) {
 		}
 
 		workspace := t.TempDir()
-		db, _ := publishBinding(t, h.registry)
-		h.mux.Handle("registry.modelcontextprotocol.io/", h.registry)
-		h.mux.Handle(testRegistry+"/", h.registry)
-		serveProduction(t, h, db)
-		testfiles.Write(t, workspace, goBinder(`"db"`))
-		ok(t, executeCommand(t.Context(), []string{"types", "generate", filepath.Join(workspace, "orders")}, nil, nil, h.run))
-		testfiles.Read(t, workspace, "orders/holon/db/db.go")
 		project, sibling := filepath.Join(workspace, "project"), filepath.Join(workspace, "sibling")
 		testfiles.Write(t, project, map[string]string{"holon.yaml": "origin: " + testOrigin + "\napps:\n  - name: consumer\n    path: consumer\n  - name: sibling\n    path: ../sibling\n"})
 		writeApp(t, filepath.Join(project, "consumer"), "hosted")
@@ -1063,7 +1034,6 @@ func TestDeployGoSourceApp(t *testing.T) {
 		testfiles.Write(t, root, map[string]string{
 			"go.mod":       "module example.com/orders\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n",
 			"package.json": `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-ui":"^0.0.1"}}`,
-			"server.json":  serverJSON("orders", `"bindings":["cache","db"]`),
 			"server.go": `package main
 
 import holon "github.com/holon-sh/sdk-go"
@@ -1073,8 +1043,7 @@ var app = holon.NewApp(holon.AppConfig{PageDir: "dist"})
 		})
 		h := newRunHarness(t)
 		builds := serveBuilds(t, h)
-		db, document := publishBinding(t, h.registry)
-		deployed := serveProduction(t, h, db, protocol.App{Name: "cache", Binding: true})
+		deployed := serveProduction(t, h)
 		h.start(t)
 
 		ok(t, executeCommand(t.Context(), []string{"deploy", "orders=" + root}, nil, nil, h.run))
@@ -1087,7 +1056,7 @@ var app = holon.NewApp(holon.AppConfig{PageDir: "dist"})
 			t.Fatalf("deployed %d apps from %d builds, want 1 app from 1 single-pass build", len(*deployed), len(builds.calls))
 		}
 		build := builds.calls[0]
-		if want := (runtimecontract.BuildSpec{App: "orders", SourceDigest: build.spec.SourceDigest, Page: true, Labels: build.spec.Labels, Dependencies: map[string]json.RawMessage{"db": document}}); !reflect.DeepEqual(build.spec, want) {
+		if want := (runtimecontract.BuildSpec{App: "orders", SourceDigest: build.spec.SourceDigest, Page: true}); !reflect.DeepEqual(build.spec, want) {
 			t.Errorf("build request = %+v, want %+v", build.spec, want)
 		}
 	})

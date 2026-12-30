@@ -56,13 +56,11 @@ var (
 	entryTargets      = map[string]string{".py": TargetPy, ".ts": TargetTS, ".js": TargetTS, ".go": TargetGo}
 	serverNamePattern = regexp.MustCompile(`^[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+$`)
 	notKey            = regexp.MustCompile(`[^a-z0-9-]+`)
-	goFileName        = regexp.MustCompile(`^[\w.-]+\.go$`)
 )
 
 type Source struct {
-	Alias   string
-	Server  Server
-	Binding bool
+	Alias  string
+	Server Server
 }
 
 type Server interface{ server() }
@@ -212,24 +210,6 @@ func readOptional(p string) ([]byte, error) {
 	return data, err
 }
 
-// WithPackage returns the document with the Go files in dir, except its tests, as the package.
-func (d *Document) WithPackage(dir string) (*Document, error) {
-	metadata := *d.Metadata
-	metadata.Package = map[string]string{}
-	names, _ := fs.Glob(os.DirFS(dir), "*.go")
-	for _, name := range slices.DeleteFunc(names, func(name string) bool { return strings.HasSuffix(name, "_test.go") }) {
-		source, err := os.ReadFile(filepath.Join(dir, name))
-		if err != nil {
-			return nil, err
-		}
-		metadata.Package[name] = string(source)
-	}
-	if len(metadata.Package) == 0 {
-		return nil, fmt.Errorf("%s has no Go files", dir)
-	}
-	return NewDocument(&metadata)
-}
-
 func Descriptor(dir string) (*mcpregistry.Descriptor, error) {
 	p := filepath.Join(dir, "server.json")
 	data, err := readOptional(p)
@@ -314,20 +294,15 @@ func AppConsumer(name, dir string, app bool) (*Consumer, error) {
 	return &Consumer{Name: name, Dir: dir, Targets: targets, Server: own}, nil
 }
 
-// RequiredSources returns the source of every requirement of an app, and with TargetGo of its bindings, given the other apps in its workspace.
-func RequiredSources(app *mcpregistry.Descriptor, targets []string, paths map[string]Path) ([]Source, error) {
+// RequiredSources returns the source of every requirement of an app, given the other apps in its workspace.
+func RequiredSources(requires map[string]mcpregistry.Requirement, paths map[string]Path) ([]Source, error) {
 	var sources []Source
-	for _, alias := range slices.Sorted(maps.Keys(app.Requires)) {
-		source, err := RequiredSource(alias, app.Requires[alias], paths[alias])
+	for _, alias := range slices.Sorted(maps.Keys(requires)) {
+		source, err := RequiredSource(alias, requires[alias], paths[alias])
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", alias, err)
 		}
 		sources = append(sources, source)
-	}
-	for _, name := range app.Bindings {
-		if slices.Contains(targets, TargetGo) && paths[name].Dir == "" {
-			sources = append(sources, Source{Alias: name, Server: Installed(name), Binding: true})
-		}
 	}
 	return sources, nil
 }
