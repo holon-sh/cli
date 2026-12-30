@@ -4,6 +4,9 @@ inputs:
   apps:
     description: Apps to preview, separated by spaces. Every app in holon.yaml by default.
     default: ""
+  install:
+    description: Bash command that installs the dependencies of the apps, such as npm ci. Python and TypeScript apps need one.
+    default: ""
   cloud:
     description: Holon Cloud, which posts the comment, deployment and status as Holon[bot].
     default: https://holon.tools

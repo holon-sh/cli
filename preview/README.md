@@ -28,8 +28,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
       - uses: holon-sh/cli/preview@main
+        with:
+          install: npm ci
 ```
+
+`holon dev` starts each app in the job, without its settings, to read what it declares. So the job needs the toolchains and the installed dependencies of the apps. The workflow above is for a TypeScript app that installs with npm. Before the Action, set up the versions that your apps use:
+
+- Go: [`actions/setup-go`](https://github.com/actions/setup-go). A Go app needs no `install`.
+- Python: [`astral-sh/setup-uv`](https://github.com/astral-sh/setup-uv), with `install: uv sync --locked`.
+- TypeScript: [`actions/setup-node`](https://github.com/actions/setup-node) with Node.js 22 or later, and pnpm if the app uses it.
+
+`install` is a Bash command that runs at the root of the repository. For apps in several folders, give it several lines, such as `npm ci --prefix web` and `uv sync --locked --project api`. The Action runs it only when it builds a preview, and if it fails, the comment shows its output.
 
 The job signs in with the token GitHub gives it, so the workflow stores no secret. The same token tells Holon Cloud which repository and pull request the job is for, and Holon Cloud posts the comment, deployment and status as Holon[bot]. The daily run takes the links out of the comments of previews that expired. Without Holon[bot] on the repository, the preview is still built, the job's summary shows the comment instead, and closing the pull request always deletes the preview. Until the repository is connected to the project, the job fails with a link that connects it; an owner of the project follows it and re-runs the job.
 
