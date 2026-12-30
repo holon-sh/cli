@@ -923,15 +923,16 @@ func listSource(root string) (map[string]sourceFile, error) {
 }
 
 func digestSource(files map[string]sourceFile, page []string) (app, pageFiles string, err error) {
-	pageMatcher, err := patternmatcher.New(page)
-	if err != nil {
+	pageMatcher, pErr := patternmatcher.New(page)
+	typeMatcher, tErr := patternmatcher.New(typegen.TypeOnly)
+	if err = cmp.Or(pErr, tErr); err != nil {
 		return "", "", err
 	}
 	digests := map[bool]digest.Digester{false: digest.SHA256.Digester(), true: digest.SHA256.Digester()}
 	for _, name := range slices.Sorted(maps.Keys(files)) {
 		file := files[name]
 		if file.generated {
-			if typeOnly, _ := typeOnlyMatcher.MatchesOrParentMatches(name); typeOnly {
+			if typeOnly, _ := typeMatcher.MatchesOrParentMatches(name); typeOnly {
 				continue
 			}
 		}

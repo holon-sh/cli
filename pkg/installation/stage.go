@@ -22,7 +22,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/moby/patternmatcher"
 	"github.com/opencontainers/go-digest"
 	"golang.org/x/sync/errgroup"
 
@@ -37,10 +36,7 @@ const (
 	racyModWindow    = 2 * time.Second
 )
 
-var (
-	errSourceChanged   = errors.New("application source changed while staging")
-	typeOnlyMatcher, _ = patternmatcher.New(typegen.TypeOnly)
-)
+var errSourceChanged = errors.New("application source changed while staging")
 
 type digestCache struct {
 	mu      sync.RWMutex
