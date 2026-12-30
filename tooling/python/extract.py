@@ -39,7 +39,7 @@ class Clients(importlib.abc.MetaPathFinder, importlib.abc.Loader):
         if name in self.clients:
             spec = importlib.machinery.PathFinder.find_spec(name, path, target)
             if spec is None or spec.origin is None:
-                return importlib.machinery.ModuleSpec(name, self)
+                return importlib.machinery.ModuleSpec(name, self, is_package=True)
         return None
 
     def exec_module(self, module: ModuleType) -> None:

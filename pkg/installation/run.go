@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -18,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/opencontainers/go-digest"
@@ -36,6 +38,8 @@ const (
 	sessionWait     = 30 * time.Second
 	logPoll         = time.Second
 	logOverlap      = 10 * time.Second
+	maxLogPage      = 1000
+	maxLogPageBytes = 64 << 10 // in total of the bodies, cut between UTF-8 characters
 	deployingApps   = "Deploying apps"
 	progressItemsID = "holon/items"
 )
@@ -57,8 +61,8 @@ type devOptions struct {
 	json    bool
 }
 
-func (c commandConfig) buildOptions(manager *Client, host protocol.Host) buildOptions {
-	return buildOptions{manager: manager, host: host, HTTPClient: c.RegistryHTTPClient, output: c.output}
+func (c commandConfig) buildOptions(manager *Client, production bool) buildOptions {
+	return buildOptions{manager: manager, production: production, HTTPClient: c.RegistryHTTPClient, output: c.output}
 }
 
 func canonicalDir(dir string) string {
@@ -118,12 +122,12 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	}
 	defer manager.Close()
 	config.output.status("", deployingApps, ansi.ProgramStateWorking)
-	options := config.buildOptions(manager, protocol.DevHost)
+	options := config.buildOptions(manager, false)
 	var session, stored protocol.SessionResponse
 	if devOpts.ttl == nil {
 		record := manager.sessionRecordPath(config.manifest, config.apps)
 		if name, err := clientutil.ReadRegularFile(record, "", maxStateBytes); err == nil &&
-			manager.Call(ctx, protocol.DevHost, protocol.ToolRenewSession, protocol.SessionRequest{Session: string(name)}, &session) == nil {
+			manager.Call(ctx, protocol.ToolRenewSession, protocol.SessionRequest{Session: string(name)}, &session) == nil {
 			stored = session
 		} else {
 			session = protocol.SessionResponse{}
@@ -140,7 +144,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	dev := &devLoop{
 		buildOptions: options, originFlag: config.Auth.Origin, apps: config.apps, watch: config.watch, manifest: resolved, started: time.Now(),
 		session: session, attached: devOpts.ttl == nil, sent: map[string]heldSource{},
-		dirty: map[string]bool{}, failed: map[string]bool{}, contracts: map[string]heldContract{},
+		dirty: map[string]bool{}, failed: map[string]error{}, contracts: map[string]heldContract{},
 	}
 	if dev.unlock, err = lockSources(resolved); err != nil {
 		return err
@@ -166,18 +170,17 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	request.Session, request.TTLSeconds = devOpts.session, devOpts.ttl
 	if dev.session.Name != "" {
 		err = dev.update(ctx, request)
-	} else if err = manager.Call(ctx, protocol.DevHost, protocol.ToolCreateSession, request, &dev.session); err == nil {
+	} else if err = manager.Call(ctx, protocol.ToolCreateSession, request, &dev.session); err == nil {
 		dev.markBuilding(request.Apps)
 		err = printSession(dev.session.Name)
 	} else if status := HTTPStatus(err); status < http.StatusBadRequest || status >= http.StatusInternalServerError {
-		console, _ := protocol.HostOrigin(manager.baseURL, protocol.ConsoleHost, "")
-		err = fmt.Errorf("session creation outcome is unknown; inspect sessions at %s/?environment=%s before retrying: %w", console, protocol.ModeDevelopment, err)
+		err = fmt.Errorf("session creation outcome is unknown; inspect sessions at %s/#/apps?environment=%s before retrying: %w", manager.console, protocol.ModeDevelopment, err)
 	}
 	if err != nil {
 		return err
 	}
 	if request.TTLSeconds != nil {
-		ready, err := waitSessionReady(ctx, manager, dev.session, config.output)
+		ready, err := waitSessionReady(ctx, manager, dev.session, config.output, request.Apps)
 		if err == nil {
 			dev.session = ready
 			err = dev.start(ctx)
@@ -229,21 +232,6 @@ func (m *Client) sessionRecordPath(manifest manifestSpec, selection []string) st
 	return filepath.Join(filepath.Dir(m.statePath), digest.FromString(strings.Join(fields, "\x00")).Encoded()+".dev-session")
 }
 
-func (m *Client) sessionAudience(name string) (string, error) {
-	mode := protocol.ModeDevelopment
-	if name == protocol.ProductionName {
-		mode = protocol.ModeProduction
-	}
-	return protocol.SessionAudience(m.baseURL, mode, name)
-}
-
-func ControlPlane(name string) protocol.Host {
-	if name == protocol.ProductionName {
-		return protocol.AdminHost
-	}
-	return protocol.DevHost
-}
-
 func (m *Client) Session(ctx context.Context, name string) (protocol.SessionResponse, error) {
 	session, err := m.awaitSession(ctx, name, "")
 	return session.SessionResponse, err
@@ -252,7 +240,7 @@ func (m *Client) Session(ctx context.Context, name string) (protocol.SessionResp
 func (m *Client) awaitSession(ctx context.Context, name, revision string) (sessionAnswer, error) {
 	var session sessionAnswer
 	request := protocol.GetSessionRequest{Session: name, Revision: revision}
-	err := m.Call(ctx, ControlPlane(name), protocol.ToolGetSession, request, &session)
+	err := m.Call(ctx, protocol.ToolGetSession, request, &session)
 	return session, err
 }
 
@@ -292,7 +280,7 @@ func runDeploy(ctx context.Context, stdout io.Writer, config commandConfig) erro
 	if err != nil && HTTPStatus(err) != http.StatusNotFound {
 		return err
 	}
-	options := config.buildOptions(manager, protocol.AdminHost)
+	options := config.buildOptions(manager, true)
 	resolved, err := resolveManifest(ctx, options, config.manifest, current.Apps, config.apps...)
 	var revision *protocol.Revision
 	if err == nil {
@@ -306,15 +294,14 @@ func runDeploy(ctx context.Context, stdout io.Writer, config commandConfig) erro
 		return err
 	}
 	desired.Revision = revision
-	deployed := make([]string, len(desired.Apps))
-	for i, app := range desired.Apps {
-		deployed[i] = app.Name
+	for _, app := range desired.Apps {
 		config.output.building(app.Name, "deploying")
 	}
 	accepted, err := replaceExecution(ctx, manager, protocol.ProductionName, current, desired)
 	var ready protocol.SessionResponse
 	if err == nil {
-		ready, err = waitSessionReady(ctx, manager, accepted, config.output, deployed...)
+		ready, err = waitSessionReady(ctx, manager, accepted, config.output, desired.Apps)
+		err = updateError(err)
 	}
 	if err != nil {
 		return err
@@ -345,9 +332,9 @@ func sourceRevision(ctx context.Context, apps []manifestApp) (*protocol.Revision
 	out, err := exec.CommandContext(ctx, "git", slices.Concat([]string{"-C", checkout, "status", "--porcelain=v2", "--branch", "--untracked-files=normal", "--"}, paths)...).Output()
 	if err != nil {
 		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
-			return nil, fmt.Errorf("git status: %w: %s", err, bytes.TrimSpace(exitErr.Stderr))
+			err = fmt.Errorf("%w: %s", err, bytes.TrimSpace(exitErr.Stderr))
 		}
-		return nil, fmt.Errorf("git status: %w", err)
+		return nil, cmp.Or(ctx.Err(), fmt.Errorf("git status: %w", err))
 	}
 	var revision protocol.Revision
 	for line := range bytes.Lines(out) {
@@ -370,29 +357,35 @@ func scopedApps(names []string, apps []protocol.App) []protocol.App {
 	return slices.DeleteFunc(ownApps(apps), func(a protocol.App) bool { return !slices.Contains(names, a.Name) })
 }
 
-// waitSessionReady fails if another deploy replaces the named apps, or any of the session's own apps when none are named.
-func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.SessionResponse, output *progressOutput, apps ...string) (protocol.SessionResponse, error) {
+func runningApps(session protocol.SessionResponse) (installed []protocol.App) {
+	for _, release := range session.Releases {
+		i := slices.IndexFunc(session.Apps, func(app protocol.App) bool { return app.Name == release.Name })
+		if app := release.Installed; app != nil && (i < 0 || !session.Apps[i].Inherited && slices.ContainsFunc(session.Endpoints, func(e protocol.SessionEndpoint) bool { return e.Name == app.Name })) {
+			installed = append(installed, *app)
+		}
+	}
+	return installed
+}
+
+func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.SessionResponse, output *progressOutput, apps []protocol.App) (protocol.SessionResponse, error) {
 	defer output.measure(accepted.Name, "rollout")()
 	session, compute := accepted, sessionCompute{}
-	scope := ownApps
-	if len(apps) != 0 {
-		scope = func(all []protocol.App) []protocol.App { return scopedApps(apps, all) }
+	expected := ownApps(accepted.Apps)
+	mine := func(names ...string) bool {
+		return slices.ContainsFunc(apps, func(app protocol.App) bool { return slices.Contains(names, app.Name) })
 	}
-	expected := scope(accepted.Apps)
 	for {
-		replaced := len(protocol.ChangedApps(scope(session.Apps), expected)) != 0
-		if accepted.Operation != nil && session.Operation != nil {
-			replaced = session.Operation.ID != accepted.Operation.ID
+		ready, err := SessionReady(session)
+		busy := lifecyclePending(session) && session.Lifecycle != nil && mine(session.Lifecycle.App)
+		if !busy && session.Condition(protocol.ConditionReady).Type != "" && !mine(protocol.ChangedApps(expected, runningApps(session))...) {
+			ready, err = true, nil
 		}
-		if session.UID != accepted.UID || session.Generation < accepted.Generation || replaced {
+		if session.UID != accepted.UID || session.Generation < accepted.Generation || err == nil && mine(protocol.ChangedApps(expected, ownApps(session.Apps))...) {
 			return session, errors.New("deployment was superseded")
 		}
 		reportSessionProgress(session, output, true)
-		if err := manager.authorizeOperation(ctx, session); err != nil {
-			return session, err
-		}
 		output.notices(compute)
-		if ready, err := SessionReady(session); ready || err != nil {
+		if ready || err != nil {
 			return session, err
 		}
 		next, err := manager.awaitSession(ctx, accepted.Name, session.Revision)
@@ -418,10 +411,10 @@ func browserURL(audience string, app protocol.App) string {
 }
 
 func (m *Client) pages(ctx context.Context, session protocol.SessionResponse) ([]protocol.SessionEndpoint, error) {
-	audience, err := m.sessionAudience(session.Name)
+	audience, err := protocol.SessionAudience(m.baseURL, session.Name)
 	var token string
 	if err == nil {
-		token, err = m.bearerToken(ctx, "")
+		token, err = m.bearerToken(ctx, audience)
 	}
 	if err != nil {
 		return nil, err
@@ -429,9 +422,6 @@ func (m *Client) pages(ctx context.Context, session protocol.SessionResponse) ([
 	pages := make([]protocol.SessionEndpoint, len(session.Apps))
 	var probes sync.WaitGroup
 	for i, app := range session.Apps {
-		if app.Binding {
-			continue
-		}
 		endpoint := protocol.SessionEndpoint{Name: app.Name, URL: browserURL(audience, app)}
 		probes.Go(func() {
 			pCtx, cancel := context.WithTimeout(ctx, defaultHTTPTimeout)
@@ -450,63 +440,83 @@ func (m *Client) pages(ctx context.Context, session protocol.SessionResponse) ([
 	return slices.DeleteFunc(pages, func(p protocol.SessionEndpoint) bool { return p.Name == "" }), nil
 }
 
+type logsRequest struct {
+	protocol.SessionLogsRequest
+	Before string `json:"before,omitempty"`
+	Limit  int    `json:"limit,omitempty"`
+}
+
 func (m *Client) StreamLogs(ctx context.Context, input protocol.SessionLogsRequest, stdout io.Writer) error {
-	request := struct {
-		protocol.SessionLogsRequest
-		Before string `json:"before,omitempty"`
-		Limit  int    `json:"limit"`
-	}{SessionLogsRequest: input, Limit: 1000}
+	return m.logs(ctx, logsRequest{SessionLogsRequest: input, Limit: maxLogPage}, true, stdout, io.Discard)
+}
+
+// logs prints the newest logs, up to the request's limit, and to follow also every later one.
+func (m *Client) logs(ctx context.Context, request logsRequest, follow bool, stdout, stderr io.Writer) error {
+	limit := request.Limit
 	var newest time.Time
-	start, _ := time.Parse(time.RFC3339, input.Since)
-	if age, err := time.ParseDuration(cmp.Or(input.Since, "15m")); err == nil {
+	start, _ := time.Parse(time.RFC3339, request.Since)
+	if age, err := time.ParseDuration(cmp.Or(request.Since, "15m")); err == nil {
 		start = time.Now().Add(-age)
 	}
 	if !start.IsZero() {
 		request.Since = start.Format(time.RFC3339Nano)
 	}
 	printed := map[string]time.Time{}
-	unread := func(token string) ([]protocol.LogRecord, error) {
-		var records []protocol.LogRecord
-		for request.Before = ""; ; {
+	unread := func(token string) (records []protocol.LogRecord, omitted time.Time, err error) {
+		for request := request; ; {
+			request.Limit = min(limit-len(records), maxLogPage-1) + 1
 			var logs protocol.SessionLogs
-			if err := m.callTool(ctx, token, ControlPlane(input.Session), protocol.ToolGetLogs, request, &logs); err != nil {
-				return nil, err
+			if err := m.callTool(ctx, token, protocol.ToolGetLogs, request, &logs); err != nil {
+				return nil, omitted, err
 			}
-			page := logs.Records
-			joined := newest.IsZero() || len(page) == 0 || slices.ContainsFunc(page, func(r protocol.LogRecord) bool {
-				_, seen := printed[logKey(r)]
-				return seen
-			})
-			if !joined {
-				at, err := time.Parse(time.RFC3339Nano, page[0].Time)
-				if reread := at.Add(time.Nanosecond).Format(time.RFC3339Nano); err == nil && len(page) > 1 && reread != request.Before {
-					request.Before, page = reread, page[1:]
-				} else {
-					request.Before = page[0].Time
+			page, size := logs.Records, 0
+			for _, r := range page {
+				size += len(r.Body)
+			}
+			if extra := len(page) + len(records) - limit; extra > 0 {
+				omitted, err := time.Parse(time.RFC3339Nano, page[extra-1].Time)
+				return append(page[extra:], records...), omitted, err
+			}
+			full := len(page) == request.Limit || size > maxLogPageBytes-utf8.UTFMax
+			if full {
+				// A full page can lack logs of its oldest time, or the start of one, so the next page reads that time again.
+				before, _ := time.Parse(time.RFC3339Nano, page[0].Time)
+				if i := slices.IndexFunc(page, func(r protocol.LogRecord) bool { return r.Time != page[0].Time }); i > 0 {
+					page, before = page[i:], before.Add(time.Nanosecond)
 				}
+				request.Before = before.Format(time.RFC3339Nano)
 			}
-			if records = append(page, records...); joined {
-				return records, nil
+			records = append(page, records...)
+			if !full || slices.ContainsFunc(page, func(r protocol.LogRecord) bool { _, seen := printed[logKey(r)]; return seen }) {
+				return records, omitted, nil
 			}
 		}
 	}
 	for delay := logPoll; ; {
 		var records []protocol.LogRecord
-		token, err := m.bearerToken(ctx, "")
+		var omitted time.Time
+		token, err := m.bearerToken(ctx, m.console)
 		if err == nil {
-			records, err = unread(token)
+			records, omitted, err = unread(token)
 		} else if !errors.Is(err, errRefreshFailed) {
 			return err
 		}
-		if status := HTTPStatus(err); status != 0 && status < http.StatusInternalServerError || errors.Is(err, errMalformedResponse) || errors.Is(err, clientutil.ErrContentTooLarge) {
+		if status := HTTPStatus(err); err != nil && !follow || status != 0 && status < http.StatusInternalServerError || errors.Is(err, errMalformedResponse) || errors.Is(err, clientutil.ErrContentTooLarge) {
 			return err
 		}
 		delay = min(2*delay, 30*time.Second)
 		if err == nil {
 			at, err := writeLogs(stdout, records, printed)
-			if err != nil {
+			if !omitted.IsZero() {
+				start = omitted.Add(time.Nanosecond)
+				before := start.Format(time.RFC3339Nano)
+				_, _ = fmt.Fprintf(stderr, "Showing the newest %d logs; older logs exist before %s. Pass --since %s --before %s or increase --limit.\n",
+					len(records), before, request.Since, before)
+			}
+			if err != nil || !follow {
 				return err
 			}
+			limit = math.MaxInt
 			if delay = logPoll; at.After(newest) {
 				newest = at
 				since := newest.Add(-logOverlap)
@@ -550,9 +560,7 @@ func writeLogs(out io.Writer, records []protocol.LogRecord, printed map[string]t
 		if at.After(newest) {
 			newest = at
 		}
-		if printed != nil {
-			printed[key] = at
-		}
+		printed[key] = at
 		lines.WriteString(logLine(r))
 	}
 	if lines.Len() == 0 {
@@ -560,6 +568,13 @@ func writeLogs(out io.Writer, records []protocol.LogRecord, printed map[string]t
 	}
 	_, err := io.WriteString(out, lines.String())
 	return newest, err
+}
+
+func updateError(err error) error {
+	if errors.Is(err, context.Canceled) && HTTPStatus(err)/100 != 4 {
+		return errors.New("canceled, but the update may still roll out")
+	}
+	return err
 }
 
 func replaceExecution(ctx context.Context, manager *Client, name string,
@@ -572,36 +587,47 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		named, used = append(named, app.Name), append(append(used, app.Name), app.Requires...)
 	}
 	for range 3 {
+		token, err := manager.bearerToken(ctx, manager.console)
+		if err = cmp.Or(ctx.Err(), err); err != nil {
+			return protocol.SessionResponse{}, err
+		}
 		input := protocol.UpdateSessionRequest{
 			Session: name, ExpectedRevision: current.Revision, CreateOnly: current.Revision == "", Desired: desired, Remove: remove,
 		}
 		var accepted protocol.SessionResponse
-		err := manager.Call(ctx, ControlPlane(name), protocol.ToolUpdateSession, input, &accepted)
+		err = manager.callTool(ctx, token, protocol.ToolUpdateSession, input, &accepted)
 		if err == nil {
-			return retryOperation(ctx, manager, accepted)
+			result, err := retryOperation(ctx, manager, accepted)
+			return result, updateError(err)
 		}
 		status := HTTPStatus(err)
-		precondition := status == http.StatusPreconditionFailed
-		if status != 0 && !precondition && status < 500 {
+		conflict, unknown := status == http.StatusConflict, status == 0 || status >= 500
+		if !conflict && !unknown && status != http.StatusPreconditionFailed {
 			return protocol.SessionResponse{}, err
 		}
-		latest, readErr := manager.Session(ctx, name)
-		if readErr != nil {
-			return protocol.SessionResponse{}, errors.Join(err, readErr)
+		answer, readErr := manager.awaitSession(ctx, name, "")
+		for readErr == nil && conflict && cmp.Or(current.UID, answer.UID) == answer.UID && lifecyclePending(answer.SessionResponse) && !lifecycleFailed(answer.SessionResponse) {
+			answer, readErr = manager.awaitSession(ctx, name, answer.Revision)
 		}
-		if current.UID != "" && latest.UID != current.UID {
+		latest := answer.SessionResponse
+		live := len(protocol.ChangedApps(scopedApps(named, latest.Apps), desired.Apps)) == 0
+		concurrent := protocol.ChangedApps(scopedApps(used, baseline.Apps), scopedApps(used, latest.Apps))
+		requiredChanged := slices.ContainsFunc(concurrent, func(app string) bool { return !slices.Contains(named, app) })
+		switch {
+		case readErr != nil:
+			return protocol.SessionResponse{}, updateError(errors.Join(err, readErr))
+		case current.UID != "" && latest.UID != current.UID:
 			return protocol.SessionResponse{}, errors.New("execution identity changed")
-		}
-		if len(protocol.ChangedApps(scopedApps(named, latest.Apps), desired.Apps)) == 0 {
-			return retryOperation(ctx, manager, latest)
-		}
-		if !precondition {
+		case conflict && (lifecycleFailed(latest) || latest.Revision == current.Revision):
+			return protocol.SessionResponse{}, err
+		case live && (unknown || !requiredChanged):
+			result, err := retryOperation(ctx, manager, latest)
+			return result, updateError(err)
+		case unknown:
 			return protocol.SessionResponse{}, errors.New("replacement outcome conflicts with current desired state")
-		}
-		if baseline.Revision == "" {
+		case baseline.Revision == "":
 			return protocol.SessionResponse{}, errors.New("execution was created concurrently")
-		}
-		if concurrent := protocol.ChangedApps(scopedApps(used, baseline.Apps), scopedApps(used, latest.Apps)); len(concurrent) != 0 {
+		case len(concurrent) != 0:
 			return protocol.SessionResponse{}, errors.New("another deploy changed " + strings.Join(concurrent, ", ") + " while this one was in progress")
 		}
 		current = latest
@@ -621,37 +647,12 @@ func lifecycleFailed(s protocol.SessionResponse) bool {
 	return lifecycleCurrent(s) && s.Lifecycle.Phase == protocol.PhaseFailed && s.Lifecycle.Retry == s.Operation.Retry
 }
 
-func (m *Client) authorizeOperation(ctx context.Context, s protocol.SessionResponse) error {
-	if !lifecyclePending(s) || m.info.OAuth == nil || !lifecycleCurrent(s) || s.Lifecycle.Hook == "" || s.Lifecycle.Phase == protocol.PhaseFailed {
-		return nil
-	}
-	key := s.UID + "/" + s.Operation.ID
-	if m.hookSent[key].After(time.Now()) {
-		return nil
-	}
-	audience, err := m.sessionAudience(s.Name)
-	if err != nil {
-		return err
-	}
-	token, err := m.resourceToken(ctx, audience)
-	if err != nil {
-		return fmt.Errorf("authorize lifecycle: %w", err)
-	}
-	err = m.Call(ctx, ControlPlane(s.Name), protocol.ToolAuthorizeLifecycle, protocol.AuthorizeLifecycleRequest{
-		Session: s.Name, Operation: s.Operation.ID, AccessToken: token.AccessToken,
-	}, nil)
-	if err == nil {
-		m.hookSent[key] = time.Now().Add(min(time.Minute, time.Until(token.Expiry.Add(-accessSafety))))
-	}
-	return err
-}
-
 func retryOperation(ctx context.Context, manager *Client, s protocol.SessionResponse) (protocol.SessionResponse, error) {
 	if !lifecycleFailed(s) {
 		return s, nil
 	}
 	var result protocol.SessionResponse
-	err := manager.Call(ctx, ControlPlane(s.Name), protocol.ToolRetryLifecycle, protocol.RetryLifecycleRequest{
+	err := manager.Call(ctx, protocol.ToolRetryLifecycle, protocol.RetryLifecycleRequest{
 		Session: s.Name, Operation: s.Operation.ID, ExpectedRevision: s.Revision,
 	}, &result)
 	return result, err
@@ -671,7 +672,7 @@ func (m *Client) DeleteSession(ctx context.Context, name, uid string, skip bool)
 			return errors.New("execution identity changed; refusing deletion")
 		}
 		var result protocol.DeleteSessionResult
-		err = m.Call(ctx, ControlPlane(name), protocol.ToolDeleteSession, protocol.DeleteSessionRequest{
+		err = m.Call(ctx, protocol.ToolDeleteSession, protocol.DeleteSessionRequest{
 			Session: name, ExpectedRevision: current.Revision, SkipHooks: skip,
 		}, &result)
 		if HTTPStatus(err) == http.StatusPreconditionFailed {
@@ -697,7 +698,7 @@ func (m *Client) DeleteSession(ctx context.Context, name, uid string, skip bool)
 			if lifecycleFailed(s) {
 				return false, errors.New("session failed: " + s.Lifecycle.Message)
 			}
-			return false, m.authorizeOperation(ctx, s)
+			return false, nil
 		})
 	}
 	return errors.New("execution kept changing during deletion")
@@ -981,17 +982,13 @@ func (o *progressOutput) notices(compute sessionCompute) {
 
 // endpoints prints heading, and under it where the apps are, unless that has not changed since it was last printed.
 func (o *progressOutput) endpoints(stdout io.Writer, heading string, manager *Client, name string, apps []manifestApp) error {
-	audience, err := manager.sessionAudience(name)
+	audience, err := protocol.SessionAudience(manager.baseURL, name)
 	if err != nil {
 		return err
 	}
 	block := fmt.Appendf(nil, "  MCP tools (all apps)  %s\n", audience+protocol.MCPPath)
 	for _, app := range apps {
 		block = fmt.Appendf(block, "\n  %s\n", app.Name)
-		if app.resolved.Binding {
-			block = fmt.Appendf(block, "    Binding\n")
-			continue
-		}
 		if app.Path != "" && !app.resolved.stdio {
 			block = fmt.Appendf(block, "    Browser  %s\n", browserURL(audience, app.resolved.App))
 		}

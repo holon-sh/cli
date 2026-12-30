@@ -4,7 +4,6 @@ import (
 	"archive/tar"
 	"bytes"
 	"cmp"
-	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
@@ -16,6 +15,7 @@ import (
 	"sync"
 
 	mcpbridge "github.com/holon-sh/mcp-bridge/http"
+	"github.com/klauspost/compress/gzip"
 	"github.com/klauspost/compress/zstd"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -116,27 +116,18 @@ func stripTiniCommand(entrypoint, cmd []string) ([]string, []string) {
 	if len(entrypoint) == 0 || !slices.Contains([]string{"tini", "tini-static"}, path.Base(entrypoint[0])) {
 		return entrypoint, cmd
 	}
-	combined := slices.Concat(entrypoint, cmd)
-	i := 1
-	for ; i < len(combined); i++ {
+	combined, i := slices.Concat(entrypoint, cmd), 1
+	for i < len(combined) && len(combined[i]) > 1 && combined[i][0] == '-' {
 		arg := combined[i]
+		i++
 		if arg == "--" {
-			i++
 			break
 		}
-		if !strings.HasPrefix(arg, "-") || arg == "-" {
-			break
-		}
-		if strings.HasPrefix(arg, "--") {
-			continue
-		}
-		if j := strings.IndexAny(arg[1:], "ep"); j >= 0 && j+2 == len(arg) {
+		if arg[1] != '-' && strings.IndexAny(arg, "ep") == len(arg)-1 {
 			i++
 		}
 	}
-	if i >= len(combined) {
-		return nil, nil
-	}
+	i = min(i, len(combined))
 	if i <= len(entrypoint) {
 		return entrypoint[i:], cmd
 	}

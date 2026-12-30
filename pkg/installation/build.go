@@ -173,7 +173,7 @@ func (p manifestSpec) app(name string) (manifestApp, error) {
 }
 
 func resolveManifest(ctx context.Context, options buildOptions, manifest manifestSpec, deployed []protocol.App, apps ...string) (manifestSpec, error) {
-	if _, err := options.manager.bearerToken(ctx, ""); err != nil {
+	if _, err := options.manager.bearerToken(ctx, options.manager.console); err != nil {
 		return manifestSpec{}, err
 	}
 	if len(apps) == 0 {
@@ -187,7 +187,7 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 	for i := 0; i < len(apps); i++ {
 		name := apps[i]
 		held := slices.IndexFunc(deployed, func(a protocol.App) bool { return !a.Inherited && a.Name == name })
-		if done[name] || i >= roots && held >= 0 && options.host == protocol.AdminHost {
+		if done[name] || i >= roots && held >= 0 && options.production {
 			continue
 		}
 		app, err := manifest.app(name)
@@ -233,9 +233,6 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 			d.Declare(&app.resolved.BuildRuntime)
 			app.resolved.WellKnown = d.WellKnown
 		}
-		if app.resolved.Binding {
-			app.resolved.Access = &protocol.AppAccess{Server: &protocol.AccessRule{Callers: []string{}}}
-		}
 		switch {
 		case app.resolved.Remote != nil:
 			err = app.resolved.Remote.Validate(nil)
@@ -257,21 +254,21 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 		if err != nil {
 			return manifestSpec{}, fmt.Errorf("%s: %w", name, err)
 		}
-		resolved.Apps, done[name], apps = append(resolved.Apps, app), true, slices.Concat(apps, app.resolved.Requires, app.resolved.Bindings)
+		resolved.Apps, done[name], apps = append(resolved.Apps, app), true, slices.Concat(apps, app.uses())
 	}
 	slices.SortFunc(resolved.Apps, func(a, b manifestApp) int { return strings.Compare(a.Name, b.Name) })
 	declared := declarations(resolved.Apps)
 	if err := cmp.Or(protocol.ValidateAppMounts(declared), protocol.AccessPolicy(declared, identity)); err != nil {
 		return manifestSpec{}, err
 	}
-	declared = append(declared, externalApps(resolved.Apps, deployed, options.host == protocol.AdminHost)...)
+	declared = append(declared, externalApps(resolved.Apps, deployed)...)
 	if problems := protocol.Dependencies(declared); len(problems) != 0 {
 		return manifestSpec{}, errors.New(strings.Join(problems, "; "))
 	}
 	for i := range resolved.Apps {
 		if app := &resolved.Apps[i]; app.resolved.Image != "" {
 			var err error
-			if app.resolved.Image, app.resolved.document, app.resolved.expects, err = imageExpectations(ctx, app.resolved.Image, app.resolved.Binding, options); err != nil {
+			if app.resolved.Image, app.resolved.document, app.resolved.expects, err = imageExpectations(ctx, app.resolved.Image, options); err != nil {
 				return manifestSpec{}, err
 			}
 		}
@@ -279,38 +276,40 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 	return resolved, nil
 }
 
-func externalApps(apps []manifestApp, deployed []protocol.App, production bool) (external []protocol.App) {
+func externalApps(apps []manifestApp, deployed []protocol.App) (external []protocol.App) {
 	seen := make(map[string]bool, len(apps))
 	for _, app := range apps {
 		seen[app.Name] = true
 	}
 	for _, app := range apps {
-		for _, name := range slices.Concat(app.resolved.Requires, app.resolved.Bindings) {
+		for _, name := range app.uses() {
 			if seen[name] {
 				continue
 			}
 			seen[name] = true
-			binding := slices.Contains(app.resolved.Bindings, name)
+			outside := protocol.App{Name: name}
 			if i := slices.IndexFunc(deployed, func(d protocol.App) bool { return d.Name == name }); i >= 0 {
-				binding = deployed[i].Binding
-			} else if binding && production {
-				continue
+				outside.Remote = deployed[i].Remote
 			}
-			external = append(external, protocol.App{Name: name, Binding: binding})
+			external = append(external, outside)
 		}
 	}
 	return external
 }
 
-func (app manifestApp) requires() []string {
-	names := slices.AppendSeq(slices.Clone(app.resolved.Requires), maps.Keys(app.resolved.expects))
+func (app manifestApp) declared() []string {
+	return slices.Concat(app.resolved.Requires, app.resolved.Bindings)
+}
+
+func (app manifestApp) uses() []string {
+	names := slices.AppendSeq(app.declared(), maps.Keys(app.resolved.expects))
 	slices.Sort(names)
 	return slices.Compact(names)
 }
 
 func installedApps(apps []manifestApp) (names []string) {
 	for _, app := range apps {
-		for _, name := range app.requires() {
+		for _, name := range app.uses() {
 			if !slices.Contains(names, name) && !slices.ContainsFunc(apps, func(a manifestApp) bool { return a.Name == name }) {
 				names = append(names, name)
 			}
@@ -413,7 +412,7 @@ func ServerJSONSchema() ([]byte, error) {
 
 type buildOptions struct {
 	manager    *Client
-	host       protocol.Host
+	production bool
 	HTTPClient *http.Client
 	output     *progressOutput
 }
@@ -470,7 +469,7 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 	}
 	defer func() { _ = os.RemoveAll(parent) }()
 
-	if options.host == protocol.DevHost {
+	if !options.production {
 		for i := range apps {
 			app := &apps[i]
 			if app.Path == "" {
@@ -527,7 +526,7 @@ func shipApps(ctx context.Context, apps []manifestApp, upload *imageUpload) erro
 		group.Go(func() error {
 			defer upload.output.measure(app.Name, "build and upload")()
 			if app.resolved.pkg != nil {
-				build, err := importRegistryBuild(ctx, upload.manager, upload.host, *app)
+				build, err := importRegistryBuild(ctx, upload.manager, *app)
 				app.resolved.Image, app.resolved.Port = build.Image, build.Runtime.Port
 				return err
 			}
@@ -576,10 +575,10 @@ func (u *imageUpload) push(ctx context.Context, app manifestApp, image func(*rem
 		if err != nil {
 			return err
 		}
-		if u.host == protocol.AdminHost && grant.Grant != "" {
+		if u.production && grant.Grant != "" {
 			ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 			defer cancel()
-			if _, err = appartifact.Publish(ctx, repository, pushed, mcpregistry.BuildRecord(app.resolved.App, app.resolved.descriptor), u.host); err != nil {
+			if _, err = appartifact.Publish(ctx, repository, pushed, mcpregistry.BuildRecord(app.resolved.App, app.resolved.descriptor)); err != nil {
 				return err
 			}
 		}
@@ -603,7 +602,7 @@ func (u *imageUpload) destination(ctx context.Context, app, rejected string) (*r
 			}
 			grant = protocol.UploadGrant{Registry: registry, Repositories: repositories}
 		} else {
-			err = u.manager.Call(ctx, u.host, protocol.ToolUploadGrant, protocol.UploadRequest{Apps: u.apps}, &grant)
+			err = u.manager.Call(ctx, protocol.ToolUploadGrant, protocol.UploadRequest{Apps: u.apps}, &grant)
 		}
 		if err == nil {
 			registry, parseErr := url.Parse("//" + grant.Registry)
@@ -653,13 +652,13 @@ func (u *imageUpload) repository(ctx context.Context, app string, operation func
 	return err
 }
 
-func importRegistryBuild(ctx context.Context, manager *Client, host protocol.Host, app manifestApp) (protocol.ResolvedAppBuild, error) {
+func importRegistryBuild(ctx context.Context, manager *Client, app manifestApp) (protocol.ResolvedAppBuild, error) {
 	var build protocol.ResolvedAppBuild
 	var imported protocol.Import
-	err := manager.Call(ctx, host, protocol.ToolImportRegistryPackage, protocol.ImportRegistryPackageRequest{App: app.Name, Registry: *app.resolved.pkg}, &imported)
+	err := manager.Call(ctx, protocol.ToolImportRegistryPackage, protocol.ImportRegistryPackageRequest{App: app.Name, Registry: *app.resolved.pkg}, &imported)
 	if err == nil {
 		err = poll(ctx, workflowPoll, func(ctx context.Context) (bool, error) {
-			if err := manager.Call(ctx, host, protocol.ToolGetImport, protocol.GetImportRequest{ID: imported.ID}, &imported); err != nil {
+			if err := manager.Call(ctx, protocol.ToolGetImport, protocol.GetImportRequest{ID: imported.ID}, &imported); err != nil {
 				return false, err
 			}
 			if imported.Phase == protocol.PhaseFailed {
@@ -671,7 +670,7 @@ func importRegistryBuild(ctx context.Context, manager *Client, host protocol.Hos
 	if err != nil {
 		return build, fmt.Errorf("import %s: %w", app.Name, err)
 	}
-	if err := manager.Call(ctx, host, protocol.ToolResolveAppBuild, *imported.Build, &build); err != nil {
+	if err := manager.Call(ctx, protocol.ToolResolveAppBuild, *imported.Build, &build); err != nil {
 		return build, err
 	}
 	if len(build.UnsupportedReasons) != 0 {
@@ -680,7 +679,7 @@ func importRegistryBuild(ctx context.Context, manager *Client, host protocol.Hos
 	return build, nil
 }
 
-func imageExpectations(ctx context.Context, image string, binding bool, options buildOptions) (string, *typegen.Document, map[string]*typegen.Metadata, error) {
+func imageExpectations(ctx context.Context, image string, options buildOptions) (string, *typegen.Document, map[string]*typegen.Metadata, error) {
 	repository, descriptor, own, err := typegen.ImageDocument(ctx, image, options.HTTPClient)
 	if err != nil {
 		return "", nil, nil, err
@@ -688,11 +687,6 @@ func imageExpectations(ctx context.Context, image string, binding bool, options 
 	pinned := repository.Reference.String() + "@" + descriptor.Digest.String()
 	if own == nil {
 		return pinned, nil, nil, nil
-	}
-	if binding && own.Schema != nil {
-		if err := typegen.ValidateBinding(own.Schema); err != nil {
-			return "", nil, nil, fmt.Errorf("%s: %w", image, err)
-		}
 	}
 	expects := map[string]*typegen.Metadata{}
 	for alias, reference := range own.Requires {

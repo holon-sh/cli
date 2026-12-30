@@ -657,7 +657,7 @@ func TestPrepareRejectsWhatItCannotResolve(t *testing.T) {
 	}
 	testfiles.Write(t, root, map[string]string{
 		"odd/server.json":    `{"name":"example.com/---","version":"1.0.0","description":"Odd"}`,
-		"nameless/server.py": pythonProvider, "go/server.go": "package main\n",
+		"nameless/server.py": pythonProvider, "go/server.go": "package main\n", "app/server.json": strings.Replace(bindsStores, `"bindings":[`, `"bindings":["apps","create-apps",`, 1),
 	})
 	results := map[string]any{
 		"example.com/orders": listing(lookupTool), "example.com/broken": &RunnerError{Status: 2, Stderr: "tools are registered dynamically"},
@@ -682,6 +682,10 @@ func TestPrepareRejectsWhatItCannotResolve(t *testing.T) {
 		{name: "duplicate alias", sources: []Source{orders, source("orders-copy")}},
 		{name: "own server outside the consumer", server: orders.Server.(Path)},
 		{name: "two aliases in one Go package", target: TargetGo, unread: true, sources: []Source{eventSource("my-orders"), eventSource("myorders")}},
+		{name: "a binding and a dependency in one Go package", target: TargetGo, want: "both become holon/datastore", sources: []Source{store(t, "data-store", `{"$ref":"#/$defs/Env"}`), eventSource("datastore")}},
+		{name: "a binding whose Go package nothing can import", target: TargetGo, want: "the Go package name type, which nothing can import", sources: []Source{store(t, "type", `{"$ref":"#/$defs/Env"}`)}},
+		{name: "a binding under the name that calls apps", target: TargetPy, want: "an app called apps", sources: []Source{store(t, "apps", `{"$ref":"#/$defs/Env"}`)}},
+		{name: "a binding under the name that makes clients", target: TargetPy, want: "an app called create-apps", sources: []Source{store(t, "create-apps", `{"$ref":"#/$defs/Env"}`)}},
 		{name: "a dependency under the own server's name", target: TargetTS, unread: true, sources: []Source{eventSource("app")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1012,6 +1016,10 @@ func TestEndpointResolution(t *testing.T) {
 	follow := &http.Client{Transport: client.Transport, CheckRedirect: func(*http.Request, []*http.Request) error { return nil }}
 	must(ResolveDocument(t.Context(), Source{Alias: "docs", Server: Endpoint("https://named.example")}, Options{HTTPClient: follow}))(t)
 
+	if _, err := ResolveDocument(t.Context(), Source{Alias: "signed", Server: Endpoint("http://other.example")}, Options{HTTPClient: client}); err == nil {
+		t.Fatal("ResolveDocument used an endpoint without HTTPS for a token")
+	}
+
 	meta := must(ResolveDocument(t.Context(), Source{Server: Endpoint("https://live.example")}, Options{HTTPClient: client}))(t)
 	bare := must(ResolveDocument(t.Context(), Source{Server: Endpoint("https://bare.example")}, Options{HTTPClient: client}))(t)
 	named := must(ResolveDocument(t.Context(), Source{Server: Endpoint("https://live.example")}, Options{HTTPClient: client, Identity: &Identity{"example.com/orders", "1.0.0"}}))(t)
@@ -1132,7 +1140,7 @@ func TestAddDocument(t *testing.T) {
 	}
 }
 
-func TestValidateBinding(t *testing.T) {
+func TestVariables(t *testing.T) {
 	const valid = `{"type":"object","properties":{}}`
 	for _, tc := range []struct {
 		name, input string
@@ -1164,7 +1172,7 @@ func TestValidateBinding(t *testing.T) {
 					{Name: protocol.ToolBind, Input: json.RawMessage(inputs[0])}, {Name: protocol.ToolUnbind, Input: json.RawMessage(inputs[1])},
 				}}})
 				if err == nil {
-					err = ValidateBinding(document.Schema)
+					_, err = document.Schema.variables("store")
 				}
 				if (err != nil) != tc.wantErr {
 					t.Fatalf("a binding with this input: %v, want err=%t", err, tc.wantErr)
@@ -1172,6 +1180,36 @@ func TestValidateBinding(t *testing.T) {
 			}
 		})
 	}
+	for _, tc := range []struct{ name, env, want string }{
+		{"no variables", `{"type":"object","additionalProperties":{"type":"string"}}`, ""},
+		{"variables", `{"properties":{"STORE_URL":{},"STORE_2":{}}}`, "STORE_2 STORE_URL"},
+		{"variables defined under a name", `{"$ref":"#/$defs/Env"}`, "STORE_URL"},
+		{"optional variables defined under a name", `{"anyOf":[{"$ref":"#/$defs/Env"},{"type":"null"}]}`, "STORE_URL"},
+		{"a variable with a small letter", `{"properties":{"STORE_URl":{}}}`, "error"},
+		{"a variable that starts with an underscore", `{"properties":{"_STORE":{}}}`, "error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			names, err := store(t, "store", tc.env).Server.(*Document).Schema.variables("store")
+			if got := strings.Join(names, " "); (err != nil) != (tc.want == "error") || err == nil && got != tc.want {
+				t.Fatalf("variables = %q, %v; want %s", got, err, tc.want)
+			}
+		})
+	}
+}
+
+const bindsStores = `{"name":"example.com/shop","version":"1.2.0","description":"Shop","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"global":{}},"bindings":["data-store","global","type","unnamed"]}}}}`
+
+func store(t *testing.T, alias, env string) Source {
+	t.Helper()
+	return Source{Alias: alias, Server: must(NewDocument(&Metadata{Identity: Identity{alias, "1"}, Schema: &Contract{Tools: []Tool{
+		{Name: protocol.ToolBind, Input: json.RawMessage(`{"type":"object"}`), Output: json.RawMessage(`{"type":"object","properties":{"env":` + env + `},"$defs":{"Env":{"type":"object","properties":{"STORE_URL":{"type":"string"}}}}}`)},
+		{Name: protocol.ToolUnbind, Input: json.RawMessage(`{"type":"object"}`)},
+	}}}))(t)}
+}
+
+func stores(t *testing.T) []Source {
+	t.Helper()
+	return []Source{store(t, "data-store", `{"$ref":"#/$defs/Env"}`), store(t, "global", `{"type":"object","properties":{"GLOBAL_URL":{"type":"string"}}}`), store(t, "unnamed", `{"type":"object"}`)}
 }
 
 func TestInstalledSourceResolution(t *testing.T) {
@@ -1233,5 +1271,57 @@ export default createMcpHandler(() => {
 	doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{})
 	if err != nil || doc.Schema == nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "read_linked" {
 		t.Fatalf("ResolveDocument with linked workspace package and NODE_OPTIONS = %+v, %v", doc, err)
+	}
+}
+
+func TestGoBuildIsolation(t *testing.T) {
+	const kit = "module example.com/kit\n\ngo 1.27.0\n"
+	const mod = "module example.com/app\n\ngo 1.27.0\n\nrequire example.com/kit v0.0.0\n"
+	root := t.TempDir()
+	app := filepath.Join(root, "app")
+	testfiles.Write(t, root, map[string]string{
+		"go.work": "go 1.27.0\n\nuse (\n\t./app\n\t./kit\n)\n", "kit/go.mod": kit, "kit/kit.go": "package kit\n",
+		"app/kit/go.mod": kit, "app/kit/kit.go": "package kit\n", "app/alt.mod": mod + "replace example.com/kit => ../kit\n",
+		"app/server.go":        "package main\n\nimport _ \"example.com/kit\"\n\nfunc main() {}\n",
+		"app/nested/server.go": "package main\n\nimport _ \"example.com/kit\"\n\nfunc main() {}\n",
+		"py/pyproject.toml":    "[project]\nname = \"orders_api\"\n[tool.uv]\ndev-dependencies = \"mistyped\"\n",
+	})
+	if got := ProjectName(filepath.Join(root, "py")); got != "orders-api" {
+		t.Fatalf("ProjectName = %q, want orders-api", got)
+	}
+	ok(t, os.Symlink("../kit", filepath.Join(app, "linked")))
+	for _, tc := range []struct {
+		name, replace, flags string
+		builds               bool
+	}{
+		{"module in the app", "replace example.com/kit => ./kit\n", "", true},
+		{"module outside the app", "replace example.com/kit => ../kit\n", "", false},
+		{"linked module outside the app", "replace example.com/kit => ./linked\n", "", false},
+		{"module by a path outside the app", "replace example.com/kit => ../app/kit\n", "", false},
+		{"unused module outside the app", "replace example.com/kit => ./kit\nreplace example.com/kit v0.0.1 => ../kit\n", "", true},
+		{"module of a workspace", "", "", false},
+		{"module of another go.mod", "", "-modfile=alt.mod", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			put(t, app, "go.mod", mod+tc.replace)
+			t.Setenv("GOFLAGS", tc.flags)
+			if err := Check(t.Context(), Consumer{Dir: app, Targets: []string{TargetGo}}, Options{}); (err == nil) != tc.builds {
+				t.Errorf("Check = %v, want success %t", err, tc.builds)
+			}
+			if _, err := Findings(t.Context(), Path{Dir: app}, Options{}); err == nil || strings.Contains(err.Error(), "the server exited before it listed its catalog") != tc.builds {
+				t.Errorf("Findings = %v, want a build %t", err, tc.builds)
+			}
+		})
+	}
+	put(t, app, "go.mod", mod+"replace example.com/kit => ./kit\n")
+	if _, err := Findings(t.Context(), Path{Dir: filepath.Join(app, "nested")}, Options{}); err == nil || !strings.Contains(err.Error(), "the server exited before it listed its catalog") {
+		t.Errorf("Findings of an app nested in a module = %v, want a build", err)
+	}
+	testfiles.Write(t, app, map[string]string{
+		"go.mod": mod + "replace example.com/kit => ../kit\n", "vendor/example.com/kit/kit.go": "package kit\n",
+		"vendor/modules.txt": "# example.com/kit v0.0.0 => ../kit\n## explicit; go 1.27.0\nexample.com/kit\n# example.com/kit => ../kit\n",
+	})
+	if err := Check(t.Context(), Consumer{Dir: app, Targets: []string{TargetGo}}, Options{}); err != nil {
+		t.Errorf("Check of a vendored module = %v", err)
 	}
 }

@@ -168,6 +168,7 @@ _Call = _typing.TypeVar("_Call")
 class _Callable(_typing.Generic[_Call]):
     __call__: _Call
     def __init__(self, call: _Call) -> None: ...
+    def __get__(self, instance: _builtins.object, owner: _builtins.object = None, /) -> _Call: ...
 
 class _Methods:
     class {{.Class}}:
@@ -246,11 +247,15 @@ type goFunction struct {
 var goFunctions = parseTemplate(`package {{.Package}}
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
 	{{if or .Reads .Events}}"iter"{{end}}
+	"maps"
 	{{if or .Tasks .Events}}"reflect"{{end}}
+	"slices"
 	"strings"
 
 	holon "`+GoRuntimeModule+`"
@@ -360,7 +365,41 @@ func (c Client) Subscribe{{.Name}}(ctx context.Context, input {{.Input}}, since 
 	}
 	return holon.SubscribeEvent[any, {{.Output}}](ctx, connected(c.Caller), {{literal .Wire}}, args, since)
 }
-{{end}}`, encoded)
+{{end}}
+// complete refuses data without a field that output always encodes, which decoding leaves at its zero value.
+func complete(tool string, data []byte, output any) error {
+	var got, want any
+	raw := json.NewDecoder(bytes.NewReader(data))
+	raw.UseNumber()
+	encoded, err := json.Marshal(output)
+	if err = cmp.Or(err, raw.Decode(&got), json.Unmarshal(encoded, &want)); err != nil {
+		return err
+	}
+	return lacks(tool, got, want)
+}
+
+func lacks(path string, got, want any) (err error) {
+	if got == nil && want != nil {
+		return fmt.Errorf("structured output lacks %s", path)
+	}
+	switch want := want.(type) {
+	case map[string]any:
+		fields, _ := got.(map[string]any)
+		for _, name := range slices.Sorted(maps.Keys(want)) {
+			if _, ok := fields[name]; !ok {
+				return fmt.Errorf("structured output lacks %s.%s", path, name)
+			}
+			err = cmp.Or(err, lacks(path+"."+name, fields[name], want[name]))
+		}
+	case []any:
+		items, _ := got.([]any)
+		for i := range min(len(items), len(want)) {
+			err = cmp.Or(err, lacks(path, items[i], want[i]))
+		}
+	}
+	return err
+}
+`, encoded)
 
 type goFile struct {
 	*ast.File
@@ -566,6 +605,8 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 			return fmt.Errorf("the tools of alias %s: %w", alias, err)
 		}
 	}
+	const decoded = "\treturn result, output, err\n"
+	s.files[pkg+"/client.go"] = bytes.Replace(s.files[pkg+"/client.go"], []byte(decoded), []byte("\tif err == nil {\n\t\terr = complete(name, data, output)\n\t}\n"+decoded), 1)
 
 	file := pkg + "/functions.go"
 	s.write(file, goFunctions, data)

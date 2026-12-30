@@ -25,6 +25,7 @@ import (
 	"github.com/fsnotify/fsnotify"
 	bridgeproxy "github.com/holon-sh/mcp-bridge/proxy"
 	"github.com/klauspost/compress/zstd"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -47,8 +48,9 @@ const (
 	inspectSessionName = "inspect-session"
 	testHost           = "apps.example"
 	testOrigin         = "https://" + testHost
+	testConsole        = "console." + testHost
 	testRegistry       = "registry.example"
-	servedContract     = `{"serverInfo":{"name":"example.com/alpha","version":"1","description":"alpha"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"lookup","inputSchema":{"type":"object"}}]}]}}}`
+	servedContract     = `{"serverInfo":{"name":"example.com/alpha","version":"1","description":"alpha"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"lookup","inputSchema":{"type":"object"}},{"name":"bind","inputSchema":{"type":"object"},"outputSchema":{"type":"object","properties":{"env":{"type":"object","properties":{"STORE_URL":{"type":"string"}}}}}},{"name":"unbind","inputSchema":{"type":"object"}}]}]}}}`
 )
 
 // TestMain clears the credentials and selections that GitHub Actions, a Git hook or a developer's shell can set.
@@ -89,11 +91,6 @@ func assertOrigin(t *testing.T, r *http.Request, want string) {
 	}
 }
 
-func adminAudience(origin string) string {
-	a, _ := protocol.HostOrigin(origin, protocol.AdminHost, "")
-	return a
-}
-
 func toolName(r *http.Request) string { return r.Header.Get("Mcp-Name") }
 
 func toolArgs(r *http.Request) map[string]any {
@@ -102,6 +99,28 @@ func toolArgs(r *http.Request) map[string]any {
 	var input map[string]any
 	_ = json.Unmarshal(data, &input)
 	return input
+}
+
+// newestLogs answers get_logs as the server does, with at most the request's limit of records and 64 KiB of bodies.
+func newestLogs(t *testing.T, r *http.Request, records []protocol.LogRecord) protocol.SessionLogs {
+	t.Helper()
+	var request logsRequest
+	ok(t, json.NewDecoder(r.Body).Decode(&request))
+	since := must(time.Parse(time.RFC3339Nano, request.Since))(t)
+	before := must(time.Parse(time.RFC3339Nano, cmp.Or(request.Before, "9999-01-01T00:00:00Z")))(t)
+	page := slices.DeleteFunc(slices.Clone(records), func(r protocol.LogRecord) bool {
+		at := must(time.Parse(time.RFC3339Nano, r.Time))(t)
+		return at.Before(since) || !at.Before(before) || request.TraceID != "" && r.TraceID != request.TraceID || !strings.Contains(r.Body, request.Text)
+	})
+	page = page[max(0, len(page)-request.Limit):]
+	left := 64 << 10
+	for i, r := range slices.Backward(page) {
+		if left -= len(r.Body); left <= 0 {
+			page[i].Body = r.Body[-left:]
+			return protocol.SessionLogs{Records: page[i:]}
+		}
+	}
+	return protocol.SessionLogs{Records: page}
 }
 
 type controlFixture struct {
@@ -118,10 +137,6 @@ func (f *controlFixtures) on(handler http.HandlerFunc, tools ...string) {
 
 func (f *controlFixtures) onMatch(match map[string]string, handler http.HandlerFunc, tools ...string) {
 	f.entries = append(f.entries, controlFixture{tools, match, handler})
-}
-
-var codeByStatus = map[int]string{
-	403: "forbidden", 404: "not_found", 412: "precondition_failed",
 }
 
 func (f *controlFixtures) find(name string, args map[string]any) http.HandlerFunc {
@@ -146,54 +161,49 @@ func newControlFixtures(t *testing.T, mux *http.ServeMux) *controlFixtures {
 	t.Helper()
 	fixtures := &controlFixtures{}
 	mux.HandleFunc("POST /mcp", func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			ID     json.RawMessage `json:"id"`
-			Method string          `json:"method"`
-			Params struct {
-				Name      string          `json:"name"`
-				Arguments json.RawMessage `json:"arguments"`
-			} `json:"params"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		switch {
-		case req.Method == "server/discover":
-			writeJSON(w, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": mcp.DiscoverResult{
-				SupportedVersions: []string{bridgeproxy.CurrentVersion}, Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
-			}})
-			return
-		case req.Method == "notifications/cancelled" && len(req.ID) == 0:
-			w.WriteHeader(http.StatusAccepted)
-			return
-		case req.Method != "tools/call":
-			t.Errorf("unexpected MCP method %s", req.Method)
-			http.NotFound(w, r)
+		assertOrigin(t, r, testConsole)
+		body, _ := io.ReadAll(r.Body)
+		msg, err := jsonrpc.DecodeMessage(body)
+		if err != nil {
+			t.Errorf("decode MCP request: %v", err)
+			http.Error(w, "bad jsonrpc", http.StatusBadRequest)
 			return
 		}
-		if r.Header.Get("Mcp-Name") != req.Params.Name || r.Header.Get("Mcp-Protocol-Version") != bridgeproxy.CurrentVersion {
-			t.Error("missing MCP routing metadata")
+		parsed, issue := bridgeproxy.ParseRequest(r.Header, msg, bridgeproxy.CurrentVersion)
+		if issue != nil || parsed.Message.Method != bridgeproxy.MethodCallTool {
+			t.Errorf("unexpected MCP request: issue=%v msg=%v", issue, msg)
+			http.Error(w, "bad mcp", http.StatusBadRequest)
+			return
 		}
 		var args map[string]any
-		_ = json.Unmarshal(req.Params.Arguments, &args)
-		handler := fixtures.find(req.Params.Name, args)
+		_ = json.Unmarshal(parsed.Params["arguments"], &args)
+		handler := fixtures.find(parsed.Name, args)
 		if handler == nil {
-			t.Errorf("unexpected tool %s: %s", req.Params.Name, req.Params.Arguments)
+			t.Errorf("unexpected tool %s: %s", parsed.Name, parsed.Params["arguments"])
 			http.NotFound(w, r)
 			return
 		}
-		r.Body = io.NopCloser(bytes.NewReader(req.Params.Arguments))
+		r.Body = io.NopCloser(bytes.NewReader(parsed.Params["arguments"]))
 		rec := httptest.NewRecorder()
 		handler(rec, r)
+		if r.Context().Err() != nil {
+			return
+		}
 		if rec.Code == 401 || rec.Code == 503 {
 			w.WriteHeader(rec.Code)
 			_, _ = w.Write(rec.Body.Bytes())
 			return
 		}
+		if rec.Code == http.StatusBadRequest {
+			writeJSON(w, map[string]any{"jsonrpc": "2.0", "id": parsed.Message.ID.Raw(), "error": map[string]any{"code": -32602, "message": rec.Body.String()}})
+			return
+		}
 		if rec.Code >= 400 {
-			code := codeByStatus[rec.Code]
-			if code == "" {
+			code := strings.ReplaceAll(strings.ToLower(http.StatusText(rec.Code)), " ", "_")
+			if statusByCode[code] != rec.Code {
 				t.Fatalf("unexpected fixture status %d", rec.Code)
 			}
-			writeJSON(w, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": mcp.CallToolResult{
+			writeJSON(w, map[string]any{"jsonrpc": "2.0", "id": parsed.Message.ID.Raw(), "result": mcp.CallToolResult{
 				IsError: true, StructuredContent: protocol.ErrorResponse{Error: protocol.Error{Code: code, Message: http.StatusText(rec.Code)}},
 			}})
 			return
@@ -203,7 +213,14 @@ func newControlFixtures(t *testing.T, mux *http.ServeMux) *controlFixtures {
 			http.Error(w, "fixture", http.StatusInternalServerError)
 			return
 		}
-		writeJSON(w, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": mcp.CallToolResult{StructuredContent: json.RawMessage(rec.Body.Bytes())}})
+		reply := map[string]any{"jsonrpc": "2.0", "id": parsed.Message.ID.Raw(), "result": mcp.CallToolResult{StructuredContent: json.RawMessage(rec.Body.Bytes())}}
+		if rec.Header().Get(protocol.HeaderContentType) == "text/event-stream" {
+			data, _ := json.Marshal(reply)
+			w.Header().Set(protocol.HeaderContentType, "text/event-stream")
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
+			return
+		}
+		writeJSON(w, reply)
 	})
 	return fixtures
 }
@@ -235,12 +252,10 @@ func mountDeviceAuth(t *testing.T, mux *http.ServeMux, issuer string, check func
 	t.Helper()
 	base := strings.TrimSuffix(issuer, "/")
 	mux.HandleFunc(protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
-		if _, _, ours := protocol.ParseHost(base, r.Host); !ours {
-			t.Errorf("discovery host = %q, want a host of %s", r.Host, base)
-		}
+		assertOrigin(t, r, testHost)
 		writeJSON(w, protocol.Info{
 			Installation: protocol.InstallationReference{Origin: base, UID: "test-installation"}, Version: "test",
-			OAuth: &protocol.OAuthInfo{Issuer: issuer, AdminAudience: adminAudience(base), CLIClientID: "cli-test"},
+			OAuth: &protocol.OAuthInfo{Issuer: issuer, CLIClientID: "cli-test"},
 		})
 	})
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
@@ -354,14 +369,13 @@ func (f *fakeFiles) save(t *testing.T, root string, files map[string]string, rem
 }
 
 type runHarness struct {
-	mux       *http.ServeMux
-	control   *controlFixtures
-	registry  *imageRegistry
-	grantHost string
-	onAuth    func(*http.Request)
-	onToken   http.HandlerFunc
-	files     fakeFiles
-	run       commandConfig
+	mux      *http.ServeMux
+	control  *controlFixtures
+	registry *imageRegistry
+	onAuth   func(*http.Request)
+	onToken  http.HandlerFunc
+	files    fakeFiles
+	run      commandConfig
 }
 
 func newRunHarness(t *testing.T) *runHarness {
@@ -372,9 +386,6 @@ func newRunHarness(t *testing.T) *runHarness {
 		writeJSON(w, map[string]any{"identity": map[string]any{"issuer": "https://identity.example", "subject": "user-1"}})
 	}, protocol.ToolGetIdentity)
 	h.control.on(func(w http.ResponseWriter, r *http.Request) {
-		if h.grantHost != "" {
-			assertOrigin(t, r, h.grantHost)
-		}
 		var input protocol.UploadRequest
 		if err := json.NewDecoder(r.Body).Decode(&input); err != nil || len(input.Apps) == 0 {
 			t.Errorf("upload grant request = %#v, %v", input, err)
@@ -398,7 +409,7 @@ func newRunHarness(t *testing.T) *runHarness {
 			h.onToken(w, r)
 			return
 		}
-		writeJSON(w, map[string]any{"token_type": "Bearer", "access_token": "access-token", "refresh_token": "refresh-token", "expires_in": 3600})
+		writeJSON(w, map[string]any{"token_type": "Bearer", "access_token": cmp.Or(r.FormValue("resource"), "access-token"), "refresh_token": "refresh-token", "expires_in": 3600})
 	})
 	return h
 }
@@ -611,7 +622,6 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 		Name: inspectSessionName, UID: "inspect-uid", Revision: "1", Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: "True"}},
 	}
 	h.control.on(func(w http.ResponseWriter, r *http.Request) {
-		assertOrigin(t, r, "dev."+testHost)
 		var req protocol.AppsRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Error(err)
@@ -648,6 +658,7 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 		writeJSON(w, protocol.DeleteSessionResult{Deleted: true})
 	}, protocol.ToolGetSession, protocol.ToolDeleteSession)
 	h.mux.HandleFunc("POST "+runtimecontract.BuildsPath, func(w http.ResponseWriter, r *http.Request) {
+		assertOrigin(t, r, testConsole)
 		if kind := r.Header.Get(protocol.HeaderContentType); kind != protocol.MIMEApplicationJSON {
 			t.Errorf("build request has %q body", kind)
 		}
@@ -707,7 +718,6 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 // serveProduction holds the production session deployments write, which starts with the given apps.
 func serveProduction(t *testing.T, h *runHarness, deployed ...protocol.App) *[]protocol.App {
 	t.Helper()
-	h.grantHost = "admin." + testHost
 	h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
 		if toolName(r) == protocol.ToolUpdateSession {
 			var input protocol.UpdateSessionRequest
@@ -755,6 +765,12 @@ func pythonApp(dir, name, holon string) map[string]string {
 		filepath.Join(dir, "server.json"): serverJSON(name, holon), filepath.Join(dir, "server.py"): "from mcp.server import MCPServer\n", filepath.Join(dir, "tools.py"): "first",
 		filepath.Join(dir, "pyproject.toml"): strings.ReplaceAll(alphaProject, "alpha", name), filepath.Join(dir, "uv.lock"): strings.ReplaceAll(alphaLock, "alpha", name),
 	}
+}
+
+func callerApp(name, requires string) map[string]string {
+	files := pythonApp(name, name, `"requires":{"`+requires+`":{}}`)
+	files[filepath.Join(name, "pyproject.toml")] += "dependencies = [\"holon-sh\"]\n"
+	return files
 }
 
 type overlayEntry struct {
