@@ -308,7 +308,7 @@ func newValuesCommand(config *commandConfig, kind, sample string, set *cobra.Com
 				if err := manager.Call(cmd.Context(), ControlPlane(string(scope)), tool, input, &struct{}{}); err != nil {
 					return err
 				}
-				_, err := fmt.Fprintf(cmd.OutOrStdout(), "%s %s %s for %s in %s on %s. Deployments pick this up on their next deploy.\n",
+				_, err := fmt.Fprintf(cmd.OutOrStdout(), "%s %s %s for %s in %s on %s. Apps pick this up on their next deploy or the next time holon dev starts.\n",
 					verb, kind, variable, app, scope.label(), manager.baseURL)
 				return err
 			})
@@ -407,7 +407,7 @@ func withProgress(cmd *cobra.Command, config *commandConfig, message string) *co
 		config.output, config.Auth.Output = output, output
 		cmd.SetOut(renderedOut)
 		cmd.SetErr(output)
-		defer func() { output.finish(errors.Join(result, cmd.Context().Err()), message) }()
+		defer func() { output.finish(cmp.Or(result, cmd.Context().Err()), message) }()
 		return run(cmd, args)
 	}
 	return cmd
@@ -437,6 +437,7 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 				accepted, err := target.replace(cmd.Context(), manager, []protocol.App{}, args...)
 				if err == nil {
 					_, err = waitSessionReady(cmd.Context(), manager, accepted, config.output, args[0])
+					err = updateError(err)
 				}
 				if err != nil {
 					return err

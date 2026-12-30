@@ -1012,6 +1012,10 @@ func TestEndpointResolution(t *testing.T) {
 	follow := &http.Client{Transport: client.Transport, CheckRedirect: func(*http.Request, []*http.Request) error { return nil }}
 	must(ResolveDocument(t.Context(), Source{Alias: "docs", Server: Endpoint("https://named.example")}, Options{HTTPClient: follow}))(t)
 
+	if _, err := ResolveDocument(t.Context(), Source{Alias: "signed", Server: Endpoint("http://other.example")}, Options{HTTPClient: client}); err == nil {
+		t.Fatal("ResolveDocument used an endpoint without HTTPS for a token")
+	}
+
 	meta := must(ResolveDocument(t.Context(), Source{Server: Endpoint("https://live.example")}, Options{HTTPClient: client}))(t)
 	bare := must(ResolveDocument(t.Context(), Source{Server: Endpoint("https://bare.example")}, Options{HTTPClient: client}))(t)
 	named := must(ResolveDocument(t.Context(), Source{Server: Endpoint("https://live.example")}, Options{HTTPClient: client, Identity: &Identity{"example.com/orders", "1.0.0"}}))(t)
@@ -1233,5 +1237,57 @@ export default createMcpHandler(() => {
 	doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{})
 	if err != nil || doc.Schema == nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "read_linked" {
 		t.Fatalf("ResolveDocument with linked workspace package and NODE_OPTIONS = %+v, %v", doc, err)
+	}
+}
+
+func TestGoBuildIsolation(t *testing.T) {
+	const kit = "module example.com/kit\n\ngo 1.27.0\n"
+	const mod = "module example.com/app\n\ngo 1.27.0\n\nrequire example.com/kit v0.0.0\n"
+	root := t.TempDir()
+	app := filepath.Join(root, "app")
+	testfiles.Write(t, root, map[string]string{
+		"go.work": "go 1.27.0\n\nuse (\n\t./app\n\t./kit\n)\n", "kit/go.mod": kit, "kit/kit.go": "package kit\n",
+		"app/kit/go.mod": kit, "app/kit/kit.go": "package kit\n", "app/alt.mod": mod + "replace example.com/kit => ../kit\n",
+		"app/server.go":        "package main\n\nimport _ \"example.com/kit\"\n\nfunc main() {}\n",
+		"app/nested/server.go": "package main\n\nimport _ \"example.com/kit\"\n\nfunc main() {}\n",
+		"py/pyproject.toml":    "[project]\nname = \"orders_api\"\n[tool.uv]\ndev-dependencies = \"mistyped\"\n",
+	})
+	if got := ProjectName(filepath.Join(root, "py")); got != "orders-api" {
+		t.Fatalf("ProjectName = %q, want orders-api", got)
+	}
+	ok(t, os.Symlink("../kit", filepath.Join(app, "linked")))
+	for _, tc := range []struct {
+		name, replace, flags string
+		builds               bool
+	}{
+		{"module in the app", "replace example.com/kit => ./kit\n", "", true},
+		{"module outside the app", "replace example.com/kit => ../kit\n", "", false},
+		{"linked module outside the app", "replace example.com/kit => ./linked\n", "", false},
+		{"module by a path outside the app", "replace example.com/kit => ../app/kit\n", "", false},
+		{"unused module outside the app", "replace example.com/kit => ./kit\nreplace example.com/kit v0.0.1 => ../kit\n", "", true},
+		{"module of a workspace", "", "", false},
+		{"module of another go.mod", "", "-modfile=alt.mod", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			put(t, app, "go.mod", mod+tc.replace)
+			t.Setenv("GOFLAGS", tc.flags)
+			if err := Check(t.Context(), Consumer{Dir: app, Targets: []string{TargetGo}}, Options{}); (err == nil) != tc.builds {
+				t.Errorf("Check = %v, want success %t", err, tc.builds)
+			}
+			if _, err := Findings(t.Context(), Path{Dir: app}, Options{}); err == nil || strings.Contains(err.Error(), "the server exited before it listed its catalog") != tc.builds {
+				t.Errorf("Findings = %v, want a build %t", err, tc.builds)
+			}
+		})
+	}
+	put(t, app, "go.mod", mod+"replace example.com/kit => ./kit\n")
+	if _, err := Findings(t.Context(), Path{Dir: filepath.Join(app, "nested")}, Options{}); err == nil || !strings.Contains(err.Error(), "the server exited before it listed its catalog") {
+		t.Errorf("Findings of an app nested in a module = %v, want a build", err)
+	}
+	testfiles.Write(t, app, map[string]string{
+		"go.mod": mod + "replace example.com/kit => ../kit\n", "vendor/example.com/kit/kit.go": "package kit\n",
+		"vendor/modules.txt": "# example.com/kit v0.0.0 => ../kit\n## explicit; go 1.27.0\nexample.com/kit\n# example.com/kit => ../kit\n",
+	})
+	if err := Check(t.Context(), Consumer{Dir: app, Targets: []string{TargetGo}}, Options{}); err != nil {
+		t.Errorf("Check of a vendored module = %v", err)
 	}
 }
