@@ -48,7 +48,7 @@ var (
 		slots[TargetTS].directory + "/**/" + typeScriptDeclarations,
 		slots[TargetUI].directory + "/**/" + typeScriptDeclarations,
 	}
-	pythonTaken = []string{"act_as", "as_app", "using", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield"}
+	pythonTaken = []string{"with_subject", "using", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield"}
 )
 
 func findUp(dir string, rels ...string) string {
@@ -354,6 +354,7 @@ type pythonEvent struct {
 
 var pythonIndex = parseTemplate(`from collections.abc import Mapping as _Mapping
 from typing import TypeAlias as _TypeAlias
+from typing import overload as _Overload
 
 from holon._client import App as _App, Apps as _Base, Binding as _Binding, Link as _Link, Own as _Own, Unread as _Unread
 
@@ -375,11 +376,12 @@ class _Apps(_Base):
 {{end}}{{end}}
 
 class _HolonApps(_Apps):
-    def act_as(self, subject: str, *, actor: str | None = None) -> _Apps:
-        return _Apps(self._link.act_as(subject, actor))
-
-    def as_app(self) -> _Apps:
-        return _Apps(self._link.as_app())
+    @_Overload
+    def with_subject(self) -> _Apps: ...
+    @_Overload
+    def with_subject(self, subject: str, /, *, actor: str | None = None) -> _Apps: ...
+    def with_subject(self, *subject: str, actor: str | None = None) -> _Apps:
+        return _Apps(self._link.with_subject(*subject, actor=actor))
 
 
 _LINK = _Link({{literal .Identity}})
