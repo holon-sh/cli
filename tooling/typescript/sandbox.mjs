@@ -15,20 +15,27 @@ const extensions = [".ts", ".tsx", ".mts", ".js", ".mjs", ".cjs", ".json", "/ind
 
 export class MissingPackage extends Error {}
 
-export function createSandbox(root, vendor, clients, signatures) {
+// createSandbox runs the application in root. With declaring set, it only says what it declares, and gets stand-ins for its
+// clients, also for written ones, which may lack what it now requires.
+export function createSandbox(root, vendor, clients, declaring, signatures) {
   vendor = realpath(vendor);
   const context = vm.createContext(Object.create(null), { codeGeneration: { strings: false } });
   for (const name of ["URL", "URLSearchParams", "Headers", "Request", "Response", "ReadableStream", "TextEncoder", "TextDecoder", "AbortController", "AbortSignal", "Event", "EventTarget", "TransformStream"]) context[name] = globalThis[name];
   let factoryError, fallbackError;
   const onFactoryError = error => { factoryError ??= error; };
   const onHandlerError = error => { if (error?.name !== "UnsupportedProtocolVersionError") fallbackError ??= error; };
-  const [stub, parse, makeRecord, wrapHandler, wrapCallSites] = vm.runInContext(`(cwd, node, write, onFactory, onHandler) => {
+  const [stub, anything, standInSignatures, parse, makeRecord, wrapHandler, wrapCallSites] = vm.runInContext(`(cwd, node, write, onFactory, onHandler) => {
     delete WebAssembly.compileStreaming;
     delete WebAssembly.instantiateStreaming;
     const stub = (name, capability) => {
       const fail = () => { throw new Error(name + " is unavailable: contract evaluation has no " + capability); };
       return new Proxy(function () {}, { apply: fail, construct: fail, get: (_, key) => key === "then" || typeof key === "symbol" ? undefined : fail() });
     };
+    const anything = new Proxy(function () {}, { apply: () => anything, construct: () => anything, get: (target, key) => key === "prototype" ? target.prototype : key === "then" || typeof key === "symbol" ? undefined : anything });
+    // The SDK takes these signatures for the functions of any file, as the types of its clients may not exist yet.
+    const signature = { description: "", inputSchema: { type: "object", properties: { id: {} } }, outputSchema: { type: "object", properties: {} } }, signed = new Map();
+    const signs = () => Object.fromEntries(Array.from({ length: 1000 }, (_, i) => ["stand_in_" + signed.size + "_" + i, signature]));
+    const standInSignatures = { files: new Proxy({}, { get: (_, file) => signed.get(file) ?? signed.set(file, signs()).get(file) }) };
     const emit = (...args) => { try { write(args.map(String).join(" ")); } catch {} };
     globalThis.console = Object.freeze({ log: emit, info: emit, warn: emit, error: emit, debug: emit });
     const instant = 315532800000;
@@ -53,9 +60,10 @@ export function createSandbox(root, vendor, clients, signatures) {
       { ...options, onerror(error) { onHandler(error); options?.onerror?.(error); } },
     ) : orig;
     const wrapCallSites = read => () => JSON.parse(read());
-    return [stub, JSON.parse, () => ({ exports: {} }), wrapHandler, wrapCallSites];
+    return [stub, anything, standInSignatures, JSON.parse, () => ({ exports: {} }), wrapHandler, wrapCallSites];
   }`, context, { filename: "holon:stub" })(root, process.versions.node, line => { process.stderr.write(`${line}\n`); }, onFactoryError, onHandlerError);
   if (signatures) context[Symbol.for("holon.signatures")] = parse(signatures);
+  else if (declaring) context[Symbol.for("holon.signatures")] = standInSignatures;
   const callers = () => util.getCallSites(20).map(({ scriptName }) => ({ scriptName })).filter(({ scriptName }) => scriptName !== import.meta.url && scriptName !== "holon:stub");
   const inRoot = path => ({ ...path, resolve: (...parts) => path.resolve(root, ...parts) });
   const provided = {
@@ -70,8 +78,8 @@ export function createSandbox(root, vendor, clients, signatures) {
   const audit = packageAudit(root);
   const paths = tsconfigPaths(root);
   // clientSource is the clients module the runner was given for a path where the application has none yet.
-  const clientSource = target => inNodeModules(target) || candidate(target) ? undefined : Object.entries(clients).find(([path]) => target.endsWith(sep + join(path)))?.[1];
-  const localFile = target => candidate(target) ?? (clientSource(target) === undefined ? undefined : target);
+  const clientSource = target => inNodeModules(target) || (!declaring && candidate(target)) ? undefined : Object.entries(clients).find(([path]) => target.endsWith(sep + join(path)))?.[1];
+  const localFile = target => (clientSource(target) === undefined ? candidate(target) : target);
 
   function resolveSpecifier(specifier, referrer, conditions, track = true) {
     const resolved = classifySpecifier(specifier, referrer, paths, conditions, localFile);
@@ -140,13 +148,22 @@ export function createSandbox(root, vendor, clients, signatures) {
     return record.exports;
   }
 
+  function standIn(specifier, referrer) {
+    const { statements } = ts.createSourceFile(referrer, readFileSync(referrer, "utf8"), ts.ScriptTarget.Latest);
+    const named = statements.filter(({ moduleSpecifier }) => moduleSpecifier?.text === specifier)
+      .flatMap(({ importClause, exportClause }) => (importClause?.namedBindings ?? exportClause)?.elements ?? [])
+      .map(({ propertyName, name }) => (propertyName ?? name).text);
+    return synthetic(`${pathToFileURL(referrer).href}#${specifier}`, Object.fromEntries(["apps", "createApps", "ToolCallError", ...named].map(name => [name, anything])));
+  }
+
   async function linker(specifier, referencing, { attributes } = {}) {
     if (wrappers.has(referencing.identifier)) {
       return specifier === "holon:mcp-server"
         ? load(wrappers.get(referencing.identifier))
         : memo(modules, specifier, () => synthetic(specifier, { wrap: wrapHandler }));
     }
-    const target = resolveSpecifier(specifier, fileURLToPath(referencing.identifier), ["import", "node"]);
+    const referrer = fileURLToPath(referencing.identifier);
+    const target = resolveSpecifier(specifier, referrer, ["import", "node"]);
     if (target.builtin) return memo(modules, `node:${target.builtin}`, () => synthetic(`node:${target.builtin}`, stubs(target.builtin)));
     if (attributes?.type === "json" && formatOf(target.file) !== "json") throw new Error(`${specifier} is not JSON`);
     if (specifier === mcpServerPackage) {
@@ -160,7 +177,7 @@ export function createSandbox(root, vendor, clients, signatures) {
         );
       });
     }
-    return load(target.file);
+    return declaring && clientSource(target.file) !== undefined ? standIn(specifier, referrer) : load(target.file);
   }
 
   async function evaluate(created) {
