@@ -167,12 +167,10 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 		return err
 	}
 	request.Session, request.TTLSeconds = devOpts.session, devOpts.ttl
-	var verified map[string]heldSource
-	stopVerify := func() {}
 	if dev.session.Name != "" {
-		verified, stopVerify = dev.startSourceVerify(ctx, request.Apps)
+		var stopVerify func()
+		stopVerify, err = dev.resume(ctx, request)
 		defer stopVerify()
-		err = dev.update(ctx, request)
 	} else if err = manager.Call(ctx, protocol.DevHost, protocol.ToolCreateSession, request, &dev.session); err == nil {
 		dev.markBuilding(request.Apps)
 		if dev.attached {
@@ -185,11 +183,6 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 	}
 	if err != nil {
 		return err
-	}
-	if ready, _ := SessionReady(dev.session); ready && dev.session.UID == stored.UID && dev.session.Generation == stored.Generation {
-		maps.Copy(dev.sent, verified)
-	} else {
-		stopVerify()
 	}
 	if request.TTLSeconds != nil {
 		ready, err := waitSessionReady(ctx, manager, dev.session, config.output)
@@ -658,8 +651,7 @@ func lifecycleFailed(s protocol.SessionResponse) bool {
 }
 
 func (m *Client) authorizeOperation(ctx context.Context, s protocol.SessionResponse) error {
-	if m.info.OAuth == nil || !lifecycleCurrent(s) || s.Lifecycle.Hook == "" ||
-		slices.Contains([]string{protocol.PhaseSucceeded, protocol.PhaseFailed}, s.Lifecycle.Phase) {
+	if !lifecyclePending(s) || m.info.OAuth == nil || !lifecycleCurrent(s) || s.Lifecycle.Hook == "" || s.Lifecycle.Phase == protocol.PhaseFailed {
 		return nil
 	}
 	key := s.UID + "/" + s.Operation.ID

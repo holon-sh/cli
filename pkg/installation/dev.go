@@ -285,7 +285,7 @@ type heldContract struct {
 	err      error
 }
 
-// heldSource is what an app's pod was last sent. It is empty for an app that an earlier run sent.
+// heldSource is what an app's pod was last sent. It is empty for an app that an earlier run sent, unless resume took up its record.
 type heldSource struct {
 	page                              bool   // whether the pod was asked for the page
 	mount                             string // where the pod was asked to serve it
@@ -298,21 +298,10 @@ type savedSource struct {
 	Files, PageFiles, Started, Source string
 }
 
-func (s heldSource) MarshalJSON() ([]byte, error) {
-	return json.Marshal(savedSource{s.page, s.files, s.pageFiles, s.started, s.source})
-}
-
-func (s *heldSource) UnmarshalJSON(data []byte) error {
-	var v savedSource
-	err := json.Unmarshal(data, &v)
-	*s = heldSource{page: v.Page, files: v.Files, pageFiles: v.PageFiles, started: v.Started, source: v.Source}
-	return err
-}
-
 type sessionState struct {
 	Session    string
 	Generation int64
-	Sent       map[string]heldSource
+	Sent       map[string]savedSource
 }
 
 type sessionRead struct {
@@ -368,7 +357,7 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 			}
 			if ready {
 				_ = d.start(ctx)
-				d.recordSession()
+				d.recordSent()
 				d.output.finishApps(true)
 				if len(d.failed) == 0 {
 					if err := d.output.endpoints(stdout, "Ready", d.manager, d.session.Name, d.manifest.Apps); err != nil {
@@ -480,7 +469,7 @@ func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 		d.dirty[app.Name] = d.dirty[app.Name] || change.contexts[app.Path]
 	}
 	_ = d.sync(ctx)
-	d.recordSession()
+	d.recordSent()
 	if !d.rollout {
 		d.output.finishApps(true)
 	}
@@ -489,14 +478,18 @@ func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 
 func (d *devLoop) recordSession() {
 	record := d.manager.sessionRecordPath(d.manifest, d.apps)
-	var sent map[string]heldSource
-	if !d.rollout {
-		sent = maps.Clone(d.sent)
-		maps.DeleteFunc(sent, func(_ string, s heldSource) bool { return s.source == "" || s.mount != "" })
-	}
-	state, _ := json.Marshal(sessionState{Session: d.session.UID, Generation: d.session.Generation, Sent: sent})
-	_ = writePrivateFile(record+sentSuffix, true, state)
 	_ = writePrivateFile(record, true, []byte(d.session.Name))
+}
+
+func (d *devLoop) recordSent() {
+	state := sessionState{Session: d.session.UID, Generation: d.session.Generation, Sent: map[string]savedSource{}}
+	for name, s := range d.sent {
+		if !d.rollout && s.source != "" && s.mount == "" {
+			state.Sent[name] = savedSource{s.page, s.files, s.pageFiles, s.started, s.source}
+		}
+	}
+	data, _ := json.Marshal(state)
+	_ = writePrivateFile(d.manager.sessionRecordPath(d.manifest, d.apps)+sentSuffix, true, data)
 }
 
 func (d *devLoop) checkOrigin(manifest manifestSpec) error {
@@ -824,17 +817,14 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 		return false, err
 	}
 	last := d.sent[app.Name]
-	next := heldSource{page: wantPage, mount: mount, files: appDigest, pageFiles: pageDigest, started: last.started, source: last.source}
 	if last.verify != nil {
-		ok := (last.files == next.files || last.started == fp) && <-last.verify
-		last.verify = nil
-		if ok {
-			d.sent[app.Name] = last
-		} else {
-			last, next.started = heldSource{}, ""
-			delete(d.sent, app.Name)
+		if !<-last.verify {
+			last = heldSource{}
 		}
+		last.verify = nil
+		d.sent[app.Name] = last
 	}
+	next := heldSource{page: wantPage, mount: mount, files: appDigest, pageFiles: pageDigest, started: last.started, source: last.source}
 	if next == last {
 		return false, nil
 	}
@@ -1188,40 +1178,33 @@ func (m *Client) postSync(ctx context.Context, session, app string, archive pack
 	return reply, m.send(ctx, protocol.DevHost, http.MethodPost, endpoint, token, runtimecontract.SourceMediaType, body, archive.Size, 5*time.Minute, maxHTTPBody, &reply)
 }
 
-func (d *devLoop) startSourceVerify(ctx context.Context, desired []protocol.App) (map[string]heldSource, func()) {
-	current := slices.DeleteFunc(slices.Clone(d.session.Apps), func(a protocol.App) bool { return a.Inherited })
-	data, _ := clientutil.ReadRegularFile(d.manager.sessionRecordPath(d.manifest, d.apps)+sentSuffix, "", maxHTTPBody)
+func (d *devLoop) resume(ctx context.Context, desired protocol.AppsRequest) (func(), error) {
 	var state sessionState
-	if len(protocol.ChangedApps(current, desired)) != 0 || json.Unmarshal(data, &state) != nil || state.Session != d.session.UID || state.Generation != d.session.Generation {
-		return nil, func() {}
-	}
-	token, err := d.manager.bearerToken(ctx, "")
-	if err != nil {
-		return nil, func() {}
-	}
-	ctx, cancel := context.WithCancel(ctx)
+	data, _ := clientutil.ReadRegularFile(d.manager.sessionRecordPath(d.manifest, d.apps)+sentSuffix, "", maxHTTPBody)
+	_ = json.Unmarshal(data, &state)
+	verifyCtx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
-	verified := map[string]heldSource{}
-	sessionName := d.session.Name
-	for _, app := range d.manifest.Apps {
-		sent := state.Sent[app.Name]
-		if app.resolved.Binding || sent.source == "" {
-			continue
-		}
+	sent, session := map[string]heldSource{}, d.session.Name
+	for name, s := range state.Sent {
 		check := make(chan bool, 1)
-		sent.verify = check
-		verified[app.Name] = sent
-		wg.Go(func() {
-			check <- d.manager.sourceMatches(ctx, sessionName, app.Name, token, sent.source)
-		})
+		sent[name] = heldSource{page: s.Page, files: s.Files, pageFiles: s.PageFiles, started: s.Started, source: s.Source, verify: check}
+		wg.Go(func() { check <- d.manager.sourceMatches(verifyCtx, session, name, s.Source) })
 	}
-	return verified, func() { cancel(); wg.Wait() }
+	err := d.update(ctx, desired)
+	if ready, _ := SessionReady(d.session); ready && d.session.UID == state.Session && d.session.Generation == state.Generation {
+		maps.Copy(d.sent, sent)
+	}
+	return func() { cancel(); wg.Wait() }, err
 }
 
 // sourceMatches validates the session's recorded checkpoint against source via [RFC 9110 §13.1.2].
 //
 // [RFC 9110 §13.1.2]: https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.2
-func (m *Client) sourceMatches(ctx context.Context, session, app, token, source string) bool {
+func (m *Client) sourceMatches(ctx context.Context, session, app, source string) bool {
+	token, err := m.bearerToken(ctx, "")
+	if err != nil {
+		return false
+	}
 	ctx, cancel := context.WithTimeout(ctx, defaultHTTPTimeout)
 	defer cancel()
 	origin, _ := protocol.HostOrigin(m.baseURL, protocol.DevHost, "")

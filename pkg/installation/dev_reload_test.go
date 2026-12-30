@@ -61,7 +61,6 @@ type reloadFixture struct {
 	outside                    string
 	updates, creates, revision int
 	generation                 int64
-	bumpGeneration             bool
 	served                     []protocol.App
 	changed                    chan struct{}
 	reads, contracts           int
@@ -192,13 +191,13 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
-			f.served = append(input.Desired.Apps, slices.DeleteFunc(f.served, func(a protocol.App) bool {
+			served := append(input.Desired.Apps, slices.DeleteFunc(slices.Clone(f.served), func(a protocol.App) bool {
 				return slices.Contains(input.Remove, a.Name) || slices.ContainsFunc(input.Desired.Apps, func(d protocol.App) bool { return d.Name == a.Name })
 			})...)
-			if f.bumpGeneration {
-				f.bumpGeneration = false
+			if len(protocol.ChangedApps(f.served, served)) != 0 {
 				f.generation++
 			}
+			f.served = served
 			f.updates++
 			f.moved()
 		case tool == protocol.ToolGetSession:
@@ -711,26 +710,17 @@ func TestDevSavesCostLittle(t *testing.T) {
 
 func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 	for _, tc := range []struct {
-		name, serving, wantMount string
-		unready, wantFail        bool
-		files                    map[string]string
-		between                  func(*reloadFixture)
-		reloads                  int
+		name, serving, mount string
+		files                map[string]string
+		between              func(*reloadFixture)
+		reloads              int
+		wantFail             bool
 	}{
-		{name: "an unchanged app with a pre-deploy hook is not reloaded even after unready start and save", unready: true, files: map[string]string{"alpha/hooks/pre-deploy.py": "def run():\n    pass\n"}, between: func(f *reloadFixture) {
-			f.await(time.Second, func() bool { return strings.Contains(f.stdout.String(), "Session") })
-			ok(t, f.stop())
-			f.update(func() { f.ready = true })
-			f.start()
-			f.watching()
-			f.save(map[string]string{"alpha/tools.py": "second"}, "alpha: ready")
-			ok(t, f.stop())
-		}},
+		{name: "an unchanged app with a pre-deploy hook is not reloaded", files: map[string]string{"alpha/hooks/pre-deploy.py": "def run():\n    pass\n"}, between: func(*reloadFixture) {}},
 		{name: "a changed manifest is reloaded", between: func(f *reloadFixture) {
 			testfiles.Write(f.t, f.root, map[string]string{manifestFileName: alphaManifest + "  mount: /docs\n"})
 		}, reloads: 1, serving: "alpha/docs linear"},
 		{name: "a session updated while stopped is reloaded", between: func(f *reloadFixture) { f.generation++ }, reloads: 1},
-		{name: "a session updated on the server is reloaded", between: func(f *reloadFixture) { f.bumpGeneration = true }, reloads: 1},
 		{name: "an app changed by another client is reloaded", between: func(f *reloadFixture) {
 			other := f.running["alpha"]
 			other.Digest = "sha256:other"
@@ -740,23 +730,23 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 			static := f.running["alpha"]
 			static.Mount = ""
 			f.running["alpha"] = static
-		}, reloads: 1, wantMount: "/alpha/"},
+		}, reloads: 1, mount: "/alpha/"},
 		{name: "a reload that fails is not reported ready", between: func(f *reloadFixture) {
-			testfiles.Write(f.t, f.root, map[string]string{"alpha/tools.py": "second"})
+			testfiles.Write(f.t, f.root, map[string]string{"alpha/tools.py": "third"})
 			f.reload = failInstall
 		}, reloads: 1, wantFail: true},
 		{name: "an app that no longer runs is started", between: func(f *reloadFixture) { f.running = map[string]sentSource{} }, reloads: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			withReload(t, !tc.unready, []map[string]string{tc.files}, func(t *testing.T, f *reloadFixture) {
-				if tc.unready {
-					tc.between(f)
-				} else {
-					ok(t, f.stop())
-					f.update(func() { tc.between(f) })
-				}
-				var contractsBefore int
-				f.lock(func() { contractsBefore = f.contracts })
+			withReload(t, false, []map[string]string{tc.files}, func(t *testing.T, f *reloadFixture) {
+				f.await(time.Second, func() bool { return strings.Contains(f.stdout.String(), "Session") })
+				ok(t, f.stop())
+				f.update(func() { f.ready = true })
+				f.start()
+				f.watching()
+				f.save(map[string]string{"alpha/tools.py": "second"}, "alpha: ready")
+				ok(t, f.stop())
+				f.update(func() { tc.between(f); f.contracts = 0 })
 				sent := len(f.reloadRequests())
 				f.start()
 				f.watching()
@@ -768,11 +758,11 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 					if f.creates != 1 {
 						t.Fatalf("creates = %d, want 1; stderr=%q", f.creates, f.stderr.String())
 					}
-					if tc.reloads == 0 && f.contracts-contractsBefore != 1 {
-						t.Fatalf("contract reads = %d, want 1", f.contracts-contractsBefore)
+					if tc.reloads == 0 && f.contracts != 1 {
+						t.Fatalf("contract reads = %d, want 1", f.contracts)
 					}
-					if tc.wantMount != "" && f.running["alpha"].Mount != tc.wantMount {
-						t.Fatalf("running mount = %q, want %q", f.running["alpha"].Mount, tc.wantMount)
+					if mount := f.running["alpha"].Mount; mount != tc.mount {
+						t.Fatalf("running mount = %q, want %q", mount, tc.mount)
 					}
 				})
 				if apps, want := f.serving(), cmp.Or(tc.serving, "alpha linear"); apps != want {
@@ -823,6 +813,7 @@ func TestDevResumesTheAppsAnEarlierRunStarted(t *testing.T) {
 		if after := resume("first"); len(after) != 0 {
 			t.Fatalf("a source changed only in its group's and others' permissions was sent %d times, want 0", len(after))
 		}
+		f.save(map[string]string{"alpha/tools.py": "saved"}, "alpha: ready")
 		runs := func(tools string) {
 			t.Helper()
 			resume(tools)
