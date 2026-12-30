@@ -1587,13 +1587,16 @@ func (p *Prepared) WriteClients(consumer, dir string) error {
 	return nil
 }
 
-// GetModules has go get add to the consumer's go.mod the modules that the written packages of its bindings import.
+// GetModules has go get add the modules that the consumer lacks for the written packages of its bindings.
 func (p *Prepared) GetModules(ctx context.Context, consumer string) error {
-	c, commands := p.consumer(consumer), [][]string{}
+	c, env, commands := p.consumer(consumer), append(os.Environ(), hermetic...), [][]string{}
 	for _, alias := range slices.Sorted(maps.Keys(c.bindings)) {
-		commands = append(commands, []string{"go", "get", "./holon/" + goPackage(alias)})
+		dir := "./holon/" + goPackage(alias)
+		if commandenv.RunStreaming(ctx, c.Dir, "go", []string{"list", "-deps", dir}, env, io.Discard, io.Discard) != nil {
+			commands = append(commands, []string{"go", "get", dir})
+		}
 	}
-	return commandenv.RunEach(ctx, c.Dir, c.Name, commands, append(os.Environ(), hermetic...), p.stderr)
+	return commandenv.RunEach(ctx, c.Dir, c.Name, commands, env, p.stderr)
 }
 
 func (c *preparedConsumer) write(dir string) error {

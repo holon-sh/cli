@@ -273,7 +273,6 @@ type devLoop struct {
 	unapplied, rollout bool
 	sent               map[string]heldSource
 	dirty, failed      map[string]bool
-	needModules        map[string]bool
 	contracts          map[string]heldContract
 	unlock             func()
 }
@@ -580,7 +579,6 @@ func (d *devLoop) settle() {
 
 func (d *devLoop) start(ctx context.Context) error {
 	d.settle()
-	d.needModules = maps.Clone(d.dirty)
 	maps.DeleteFunc(d.contracts, func(name string, _ heldContract) bool { return d.local(name) == nil })
 	for _, app := range d.manifest.Apps {
 		d.readOutside(ctx, app)
@@ -756,13 +754,12 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 		return false, err
 	}
 	if prepared != nil && own == d.contracts[app.Name].served {
-		if err = prepared.Write(io.Discard); err == nil && d.needModules[app.Name] {
-			err = prepared.GetModules(ctx, app.Name)
-		}
-		if err != nil {
+		if err := prepared.Write(io.Discard); err != nil {
 			return false, err
 		}
-		delete(d.needModules, app.Name)
+		if err := prepared.GetModules(ctx, app.Name); err != nil {
+			return false, err
+		}
 	}
 	userDir, err := os.MkdirTemp("", "holon-source-")
 	if err != nil {

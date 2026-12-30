@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1221,9 +1222,13 @@ func TestPackageOfABinding(t *testing.T) {
 	}
 	ok(t, Generate(t.Context(), []Consumer{consumer}, Options{}))
 	complete := testfiles.Read(t, app, "go.mod")
+	vendor := exec.CommandContext(t.Context(), "go", "mod", "vendor")
+	vendor.Dir = app
+	ok(t, vendor.Run())
+	ok(t, errors.Join(os.RemoveAll(filepath.Join(app, "dep")), os.RemoveAll(filepath.Join(app, "driver"))))
 	ok(t, Generate(t.Context(), []Consumer{consumer}, Options{}))
 	if got := testfiles.Read(t, app, "go.mod"); got != complete || !strings.Contains(got, "example.com/dep v1.2.0\n") {
-		t.Fatalf("go.mod = %s\nand after generating again %s", complete, got)
+		t.Fatalf("go.mod = %s\nand after generating from vendor %s", complete, got)
 	}
 	ok(t, Check(t.Context(), consumer, Options{}))
 }

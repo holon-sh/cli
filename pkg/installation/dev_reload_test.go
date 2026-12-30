@@ -1279,7 +1279,8 @@ var app = holon.NewApp(holon.AppConfig{PageDir: "dist"})
 
 func TestDevPackageOfABinding(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		f := newReloadFixture(t, true, goBinder(`"cache","db","queue"`), pythonApp("report", "report", `"bindings":["db"]`), map[string]string{"cache.json": serverJSON("cache", `"binding":true`)})
+		binder := goBinder(`"cache","db","queue"`)
+		f := newReloadFixture(t, true, binder, pythonApp("report", "report", `"bindings":["db"]`), map[string]string{"cache.json": serverJSON("cache", `"binding":true`)})
 		registry := f.harness.registry
 		cache := publishTypeMetadata(t, registry, testRegistry, "cache", &typegen.Metadata{Identity: typegen.Identity{Name: "cache", Version: "1"}, Package: map[string]string{"cache.go": "package cache\n"}})
 		testfiles.Write(t, f.root, map[string]string{manifestFileName: "apps:\n- {name: orders, path: orders}\n- {name: report, path: report}\n- {name: cache, image: \"" + cache + "\", descriptor: cache.json}\n"})
@@ -1297,9 +1298,9 @@ func TestDevPackageOfABinding(t *testing.T) {
 			t.Fatalf("without the release of db, orders/holon: %v, and %s", unwritten, f.stderr)
 		}
 		registry.items[dbRelease] = release
-		for i, step := range []struct{ path, want string }{{"", "orders: failed"}, {path, "orders: ready"}, {"", "orders: ready"}} {
+		for i, step := range []struct{ path, want string }{{"", "orders: failed"}, {path, "orders: ready"}, {path, "orders: ready"}} {
 			t.Setenv("PATH", step.path)
-			f.save(map[string]string{"orders/server.go": fmt.Sprintf("package main // %d\n", i)}, step.want)
+			f.save(map[string]string{"orders/server.go": fmt.Sprintf("package main // %d\n", i), "orders/go.mod": binder["orders/go.mod"]}, step.want)
 			registry.items[dbRelease] = registryItem{}
 		}
 	})
