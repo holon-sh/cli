@@ -564,9 +564,9 @@ func TestDetachedDevLifecycle(t *testing.T) {
 		stored          *protocol.AppAccess
 	}{
 		{name: "ready", flags: []string{"--ttl", "168h"}, seconds: 604800},
-		{name: "JSON", flags: []string{"--json", "--ttl", "1s", "--session", "gentle-otter-482"}, seconds: 1},
+		{name: "JSON", flags: []string{"--json", "--ttl", "1s"}, seconds: 1},
 		{name: "failed named session", flags: []string{"--session", "gentle-otter-482"}, seconds: 86400, wantError: "pre-deploy hook failed", stored: &protocol.AppAccess{Server: &protocol.AccessRule{}}},
-		{name: "another app cannot start", flags: []string{"--session", "gentle-otter-482"}, seconds: 86400},
+		{name: "another app cannot start", seconds: 86400},
 		{name: "cancelled startup", seconds: 86400},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -589,9 +589,6 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					switch tc.name {
 					case "JSON", "another app cannot start":
 						created.Apps = append(created.Apps, protocol.App{Name: "agent"})
-						created.Releases, created.Endpoints = []protocol.InstalledRelease{{Name: "echo", Installed: &req.Apps[0]}}, []protocol.SessionEndpoint{{Name: "echo"}}
-					case "failed named session":
-						created.Releases = []protocol.InstalledRelease{{Name: "echo", Installed: &protocol.App{Name: "echo"}}}
 					case "ready":
 						created.Apps, created.Operation = append(created.Apps, protocol.App{Name: "other", Image: "registry.example/other:v1"}), &protocol.LifecycleOperation{ID: "pre-deploy"}
 					}
@@ -603,21 +600,22 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					}
 					ready := created
 					ready.Endpoints = []protocol.SessionEndpoint{{Name: "echo", URL: "https://preview.example/mcp/echo"}}
+					ready.Releases = []protocol.InstalledRelease{{Name: "echo", Installed: &created.Apps[0]}}
 					ready.Conditions = []protocol.Condition{{Type: protocol.ConditionReady, Status: "True"}}
 					switch tc.name {
 					case "ready":
 						ready.Apps = append(slices.Clone(created.Apps[:1]), protocol.App{Name: "other", Image: "registry.example/other:v2"})
-						ready.Releases = []protocol.InstalledRelease{{Name: "echo", Installed: &created.Apps[0]}}
 						ready.Lifecycle = &protocol.LifecycleStatus{ID: "pre-deploy", Phase: protocol.PhaseSucceeded}
 						if toolArgs(r)["revision"] == "1" {
-							ready.Revision, ready.Lifecycle = "2", &protocol.LifecycleStatus{ID: "pre-deploy", Hook: "pre-deploy", App: "echo"}
+							ready.Revision, ready.Releases, ready.Lifecycle = "2", nil, &protocol.LifecycleStatus{ID: "pre-deploy", Hook: "pre-deploy", App: "echo"}
 						}
 					case "cancelled startup":
 						cancel()
-						ready.Conditions = nil
+						ready.Conditions, ready.Releases = nil, nil
 					case "another app cannot start":
 						ready.Conditions = []protocol.Condition{{Type: protocol.ConditionReady, Status: "False", Reason: protocol.ReasonProgressDeadline}}
 					case "failed named session":
+						ready.Releases[0].Installed = &protocol.App{Name: "echo"}
 						ready.Operation = &protocol.LifecycleOperation{ID: "pre-deploy"}
 						ready.Lifecycle = &protocol.LifecycleStatus{ID: "pre-deploy", Phase: "Failed", Message: "pre-deploy hook failed"}
 					}
