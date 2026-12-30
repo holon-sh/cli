@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -1207,30 +1208,34 @@ const bindsDataStore = `{"name":"example.com/app","version":"1.0.0","description
 func TestPackageOfABinding(t *testing.T) {
 	t.Setenv("GOPROXY", "off")
 	const goMod = "module example.com/app\n\ngo 1.27.0\n\nreplace (\n\texample.com/dep v1.2.0 => ./dep\n\texample.com/dep v1.3.0 => ./dep\n\texample.com/dep/driver => ./driver\n)\n\nrequire example.com/dep v1.2.0\n"
-	files := map[string]string{"store.go": "package store\n\nimport _ \"example.com/dep\"\n", "store_linux.go": "package store\n\nimport _ \"example.com/dep/driver\"\n"}
-	app := t.TempDir()
-	testfiles.Write(t, app, map[string]string{
-		"go.mod": goMod, "server.json": bindsDataStore, "app.go": "package app\n\nimport _ \"example.com/app/holon/datastore\"\n",
-		"dep/go.mod": "module example.com/dep\n", "dep/dep.go": "package dep\n", "driver/go.mod": "module example.com/dep/driver\n", "driver/driver.go": "package driver\n",
-	})
-	store := must(NewDocument(&Metadata{Identity: Identity{"store", "1"}, Package: files}))(t)
-	consumer := Consumer{Name: "app", Dir: app, Targets: []string{TargetGo}, Sources: []Source{{Alias: "data-store", Server: store}}}
+	for _, goos := range []string{runtime.GOOS, "linux"} {
+		t.Run(goos, func(t *testing.T) {
+			files := map[string]string{"store.go": "package store\n\nimport _ \"example.com/dep\"\n", "store_" + goos + ".go": "package store\n\nimport _ \"example.com/dep/driver\"\n"}
+			app := t.TempDir()
+			testfiles.Write(t, app, map[string]string{
+				"go.mod": goMod, "server.json": bindsDataStore, "app.go": "package app\n\nimport _ \"example.com/app/holon/datastore\"\n",
+				"dep/go.mod": "module example.com/dep\n", "dep/dep.go": "package dep\n", "driver/go.mod": "module example.com/dep/driver\n", "driver/driver.go": "package driver\n",
+			})
+			store := must(NewDocument(&Metadata{Identity: Identity{"store", "1"}, Package: files}))(t)
+			consumer := Consumer{Name: "app", Dir: app, Targets: []string{TargetGo}, Sources: []Source{{Alias: "data-store", Server: store}}}
 
-	prepared := must(Prepare(t.Context(), []Consumer{consumer}, Options{WriteDir: true}))(t)
-	if own := prepared.Metadata()["app"]; len(own.Requires) != 0 || own.Package != nil || testfiles.Read(t, app, "go.mod") != goMod {
-		t.Fatalf("a remote build has the contract %+v and go.mod %s", own, testfiles.Read(t, app, "go.mod"))
+			prepared := must(Prepare(t.Context(), []Consumer{consumer}, Options{WriteDir: true}))(t)
+			if own := prepared.Metadata()["app"]; len(own.Requires) != 0 || own.Package != nil || testfiles.Read(t, app, "go.mod") != goMod {
+				t.Fatalf("a remote build has the contract %+v and go.mod %s", own, testfiles.Read(t, app, "go.mod"))
+			}
+			ok(t, Generate(t.Context(), []Consumer{consumer}, Options{}))
+			complete := testfiles.Read(t, app, "go.mod")
+			vendor := exec.CommandContext(t.Context(), "go", "mod", "vendor")
+			vendor.Dir = app
+			ok(t, vendor.Run())
+			ok(t, errors.Join(os.RemoveAll(filepath.Join(app, "dep")), os.RemoveAll(filepath.Join(app, "driver"))))
+			ok(t, Generate(t.Context(), []Consumer{consumer}, Options{}))
+			if got := testfiles.Read(t, app, "go.mod"); got != complete || !strings.Contains(got, "example.com/dep v1.2.0\n") {
+				t.Fatalf("go.mod = %s\nand after generating from vendor %s", complete, got)
+			}
+			ok(t, Check(t.Context(), consumer, Options{}))
+		})
 	}
-	ok(t, Generate(t.Context(), []Consumer{consumer}, Options{}))
-	complete := testfiles.Read(t, app, "go.mod")
-	vendor := exec.CommandContext(t.Context(), "go", "mod", "vendor")
-	vendor.Dir = app
-	ok(t, vendor.Run())
-	ok(t, errors.Join(os.RemoveAll(filepath.Join(app, "dep")), os.RemoveAll(filepath.Join(app, "driver"))))
-	ok(t, Generate(t.Context(), []Consumer{consumer}, Options{}))
-	if got := testfiles.Read(t, app, "go.mod"); got != complete || !strings.Contains(got, "example.com/dep v1.2.0\n") {
-		t.Fatalf("go.mod = %s\nand after generating from vendor %s", complete, got)
-	}
-	ok(t, Check(t.Context(), consumer, Options{}))
 }
 
 func TestTypeScriptSandbox(t *testing.T) {

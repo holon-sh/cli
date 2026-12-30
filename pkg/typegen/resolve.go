@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -1587,12 +1588,15 @@ func (p *Prepared) WriteClients(consumer, dir string) error {
 	return nil
 }
 
-// GetModules has go get add the modules that the consumer lacks to build the written packages of its bindings on Linux, as Holon does.
+// GetModules has go get add the modules that the consumer lacks to build the written packages of its bindings on this machine and on Linux, where Holon builds apps.
 func (p *Prepared) GetModules(ctx context.Context, consumer string) error {
 	c, env, commands := p.consumer(consumer), append(os.Environ(), hermetic...), [][]string{}
 	for _, alias := range slices.Sorted(maps.Keys(c.bindings)) {
 		dir := "./holon/" + goPackage(alias)
-		if commandenv.RunStreaming(ctx, c.Dir, "go", []string{"list", "-deps", dir}, append(env, "GOOS=linux"), io.Discard, io.Discard) != nil {
+		lacks := func(goos string) bool {
+			return commandenv.RunStreaming(ctx, c.Dir, "go", []string{"list", "-deps", dir}, append(env, "GOOS="+goos), io.Discard, io.Discard) != nil
+		}
+		if lacks(runtime.GOOS) || lacks("linux") {
 			commands = append(commands, []string{"go", "get", dir})
 		}
 	}
