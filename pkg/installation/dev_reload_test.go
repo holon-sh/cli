@@ -741,6 +741,7 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 		{name: "a pod replaced while stopped is reloaded", between: func(f *reloadFixture) { f.respec(true) }, reloads: 1},
 		{name: "a pod replaced while the earlier run went on is reloaded", during: func(f *reloadFixture) {
 			f.update(func() { f.respec(true) })
+			time.Sleep(2 * time.Second)
 			f.save(map[string]string{manifestFileName: alphaManifest + "# the same apps\n"}, "")
 		}, between: func(*reloadFixture) {}, reloads: 1},
 		{name: "an app changed by another client is reloaded", between: func(f *reloadFixture) {
