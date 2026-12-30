@@ -368,7 +368,6 @@ func ServerJSONSchema() ([]byte, error) {
 	ports.Items.Minimum, ports.Items.Maximum = new(1.0), new(65535.0)
 	s, err := jsonschema.For[document](&jsonschema.ForOptions{TypeSchemas: map[reflect.Type]*jsonschema.Schema{
 		reflect.TypeFor[mcpregistry.Requirement](): {OneOf: []*jsonschema.Schema{del, reg, ep}},
-		reflect.TypeFor[protocol.Reach]():          {Type: "string", Enum: []any{protocol.ReachPerson}},
 		reflect.TypeFor[protocol.Egress]():         {Type: "array", Items: dest},
 	}})
 	if err != nil {
