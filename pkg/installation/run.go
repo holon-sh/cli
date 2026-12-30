@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -33,15 +34,16 @@ import (
 )
 
 const (
-	workflowPoll    = time.Second
-	renewalInterval = time.Minute
-	sessionWait     = 30 * time.Second
-	logPoll         = time.Second
-	logOverlap      = 10 * time.Second
-	maxLogPage      = 1000
-	maxLogPageBytes = 64 << 10 // in total of the bodies, cut between UTF-8 characters
-	deployingApps   = "Deploying apps"
-	progressItemsID = "holon/items"
+	workflowPoll     = time.Second
+	renewalInterval  = time.Minute
+	sessionWait      = 30 * time.Second
+	pageProbeTimeout = 3 * time.Second
+	logPoll          = time.Second
+	logOverlap       = 10 * time.Second
+	maxLogPage       = 1000
+	maxLogPageBytes  = 64 << 10 // in total of the bodies, cut between UTF-8 characters
+	deployingApps    = "Deploying apps"
+	progressItemsID  = "holon/items"
 )
 
 var spinnerFrames = [...]string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
@@ -156,7 +158,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 		}
 	}
 	printSession := func(name string) error {
-		return config.output.endpoints(stdout, "Session  "+name, manager, name, resolved.Apps)
+		return config.output.endpoints(ctx, stdout, "Session  "+name, manager, name, resolved.Apps, false)
 	}
 	if dev.session.Name != "" {
 		if err := printSession(dev.session.Name); err != nil {
@@ -194,7 +196,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 		}
 		config.output.finishApps(true)
 		if devOpts.json {
-			pages, err := manager.pages(ctx, dev.session)
+			pages, _, err := manager.pages(ctx, dev.session.Name, dev.session.Apps)
 			if err != nil {
 				return err
 			}
@@ -203,7 +205,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 				Pages []protocol.SessionEndpoint `json:"pages"`
 			}{dev.session, pages})
 		}
-		if err := config.output.endpoints(stdout, "Ready", manager, dev.session.Name, resolved.Apps); err != nil {
+		if err := config.output.endpoints(ctx, stdout, "Ready", manager, dev.session.Name, resolved.Apps, true); err != nil {
 			return err
 		}
 		_, err = fmt.Fprintf(stdout, "Expires  %s\n", dev.session.ExpiresAt)
@@ -325,7 +327,7 @@ func runDeploy(ctx context.Context, stdout io.Writer, config commandConfig) erro
 		return err
 	}
 	config.output.finishApps(true)
-	return config.output.endpoints(stdout, "Ready", manager, ready.Name, resolved.Apps)
+	return config.output.endpoints(ctx, stdout, "Ready", manager, ready.Name, resolved.Apps, true)
 }
 
 // sourceRevision reads the source apps' checkout from [git status porcelain v2].
@@ -422,18 +424,19 @@ func browserURL(audience string, app protocol.App) string {
 	return audience + strings.TrimSuffix(protocol.AppBrowserMount(app), "/") + "/"
 }
 
-func (m *Client) pages(ctx context.Context, session protocol.SessionResponse) ([]protocol.SessionEndpoint, error) {
-	audience, err := m.sessionAudience(session.Name)
+func (m *Client) pages(ctx context.Context, name string, apps []protocol.App) ([]protocol.SessionEndpoint, bool, error) {
+	audience, err := m.sessionAudience(name)
 	var token string
 	if err == nil {
 		token, err = m.bearerToken(ctx, "")
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	pages := make([]protocol.SessionEndpoint, len(session.Apps))
+	pages := make([]protocol.SessionEndpoint, len(apps))
+	var inconclusive atomic.Bool
 	var probes sync.WaitGroup
-	for i, app := range session.Apps {
+	for i, app := range apps {
 		if app.Binding {
 			continue
 		}
@@ -441,18 +444,27 @@ func (m *Client) pages(ctx context.Context, session protocol.SessionResponse) ([
 		probes.Go(func() {
 			pCtx, cancel := context.WithTimeout(ctx, defaultHTTPTimeout)
 			defer cancel()
-			if req, err := http.NewRequestWithContext(pCtx, http.MethodHead, endpoint.URL, nil); err == nil {
-				if resp, err := m.httpClient.Do(clientutil.Bearer(req, audience, token)); err == nil {
-					resp.Body.Close()
-					if resp.StatusCode < http.StatusBadRequest {
-						pages[i] = endpoint
-					}
-				}
+			req, err := http.NewRequestWithContext(pCtx, http.MethodHead, endpoint.URL, nil)
+			if err != nil {
+				inconclusive.Store(true)
+				return
+			}
+			resp, err := m.httpClient.Do(clientutil.Bearer(req, audience, token))
+			if err != nil {
+				inconclusive.Store(true)
+				return
+			}
+			resp.Body.Close()
+			switch {
+			case resp.StatusCode < http.StatusBadRequest:
+				pages[i] = endpoint
+			case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode >= http.StatusInternalServerError:
+				inconclusive.Store(true)
 			}
 		})
 	}
 	probes.Wait()
-	return slices.DeleteFunc(pages, func(p protocol.SessionEndpoint) bool { return p.Name == "" }), nil
+	return slices.DeleteFunc(pages, func(p protocol.SessionEndpoint) bool { return p.Name == "" }), !inconclusive.Load(), nil
 }
 
 type logsRequest struct {
@@ -1025,10 +1037,21 @@ func (o *progressOutput) notices(compute sessionCompute) {
 }
 
 // endpoints prints heading, and under it where the apps are, unless that has not changed since it was last printed.
-func (o *progressOutput) endpoints(stdout io.Writer, heading string, manager *Client, name string, apps []manifestApp) error {
+func (o *progressOutput) endpoints(ctx context.Context, stdout io.Writer, heading string, manager *Client, name string, apps []manifestApp, probe bool) error {
 	audience, err := manager.sessionAudience(name)
 	if err != nil {
 		return err
+	}
+	var pages []protocol.SessionEndpoint
+	if probe {
+		probeCtx, cancel := context.WithTimeout(ctx, pageProbeTimeout)
+		var complete bool
+		var pageErr error
+		pages, complete, pageErr = manager.pages(probeCtx, name, declarations(apps))
+		cancel()
+		if (pageErr != nil || !complete) && heading == "" {
+			return nil
+		}
 	}
 	block := fmt.Appendf(nil, "  MCP tools (all apps)  %s\n", audience+protocol.MCPPath)
 	for _, app := range apps {
@@ -1037,14 +1060,20 @@ func (o *progressOutput) endpoints(stdout io.Writer, heading string, manager *Cl
 			block = fmt.Appendf(block, "    Binding\n")
 			continue
 		}
-		if app.Path != "" && !app.resolved.stdio {
-			block = fmt.Appendf(block, "    Browser  %s\n", browserURL(audience, app.resolved.App))
+		if i := slices.IndexFunc(pages, func(p protocol.SessionEndpoint) bool { return p.Name == app.Name }); i >= 0 {
+			block = fmt.Appendf(block, "    Browser  %s\n", pages[i].URL)
 		}
 		block = fmt.Appendf(block, "    MCP      %s\n", audience+protocol.AppPath(app.Name))
 	}
-	text := heading + "\n"
+	if heading != "" {
+		heading += "\n"
+	}
+	text := heading
 	if o.fresh("endpoints", string(block)) {
-		text = "\n" + text + string(block) + "\n"
+		text = "\n" + heading + string(block) + "\n"
+	}
+	if text == "" {
+		return nil
 	}
 	_, err = io.WriteString(stdout, text)
 	return err

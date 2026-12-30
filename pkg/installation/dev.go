@@ -345,7 +345,7 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 				_ = d.start(ctx)
 				d.output.finishApps(true)
 				if len(d.failed) == 0 {
-					if err := d.output.endpoints(stdout, "Ready", d.manager, d.session.Name, d.manifest.Apps); err != nil {
+					if err := d.output.endpoints(ctx, stdout, "Ready", d.manager, d.session.Name, d.manifest.Apps, true); err != nil {
 						return err
 					}
 				}
@@ -368,7 +368,7 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 			}
 		case change := <-changes:
 			stopRead()
-			if d.rebuild(ctx, change) {
+			if d.rebuild(ctx, stdout, change) {
 				next, err := newDevWatcher(d.manifest, d.watch, d.output)
 				if err != nil {
 					return err
@@ -436,7 +436,7 @@ func (d *devLoop) poll(current protocol.SessionResponse, err error) error {
 	return nil
 }
 
-func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
+func (d *devLoop) rebuild(ctx context.Context, stdout io.Writer, change devChange) bool {
 	rewatch := false
 	if change.manifest || d.unapplied {
 		redeployed, watchChanged, err := d.apply(ctx)
@@ -453,9 +453,12 @@ func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 	for _, app := range d.manifest.Apps {
 		d.dirty[app.Name] = d.dirty[app.Name] || change.contexts[app.Path]
 	}
-	_ = d.sync(ctx)
+	restarted, _ := d.sync(ctx)
 	if !d.rollout {
 		d.output.finishApps(true)
+		if restarted && len(d.failed) == 0 {
+			_ = d.output.endpoints(ctx, stdout, "", d.manager, d.session.Name, d.manifest.Apps, true)
+		}
 	}
 	return rewatch
 }
@@ -586,21 +589,24 @@ func (d *devLoop) start(ctx context.Context) error {
 			delete(d.sent, app.Name)
 		}
 	}
-	return d.sync(ctx)
+	_, err := d.sync(ctx)
+	return err
 }
 
-func (d *devLoop) sync(ctx context.Context) error {
+func (d *devLoop) sync(ctx context.Context) (bool, error) {
 	turns := map[string]int{}
 	pending := func(name string) bool { return d.dirty[name] && turns[name] < 3 }
 	next := func(app manifestApp) bool {
 		return pending(app.Name) && !slices.ContainsFunc(app.uses(), pending)
 	}
+	var anyRestarted bool
 	for i := slices.IndexFunc(d.manifest.Apps, next); i >= 0; i = slices.IndexFunc(d.manifest.Apps, next) {
 		app := d.manifest.Apps[i]
 		turns[app.Name]++
 		delete(d.dirty, app.Name)
 		delete(d.failed, app.Name)
 		restarted, err := d.build(ctx, app)
+		anyRestarted = anyRestarted || restarted
 		if err == nil {
 			for _, user := range d.manifest.Apps {
 				if restarted && d.failed[user.Name] && slices.Contains(user.uses(), app.Name) {
@@ -633,9 +639,9 @@ func (d *devLoop) sync(ctx context.Context) error {
 	err := checkExpectations(d.manifest.Apps, published)
 	d.output.problem("MCP types", err)
 	if len(d.failed) != 0 {
-		return errors.New("an app did not start from its source")
+		return anyRestarted, errors.New("an app did not start from its source")
 	}
-	return err
+	return anyRestarted, err
 }
 
 func (d *devLoop) local(name string) *manifestApp {

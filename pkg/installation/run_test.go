@@ -111,6 +111,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 		manifestPath := filepath.Join(root, "holon.yaml")
 		ok(t, os.WriteFile(manifestPath, []byte("apps:\n  - name: prod\n    mount: /\n    path: .\n  - name: worker\n    image: registry.example/source@"+worker.Digest.String()+"\n"), 0o644))
 		builds := serveBuilds(t, h)
+		h.mux.HandleFunc("HEAD /{$}", func(http.ResponseWriter, *http.Request) {})
 		h.control.onMatch(map[string]string{"session": "production"}, func(w http.ResponseWriter, r *http.Request) {
 			assertOrigin(t, r, "admin."+testHost)
 			mu.Lock()
@@ -892,6 +893,84 @@ func TestTypesGenerateFromInstallation(t *testing.T) {
 			t.Fatalf("missing app err = %v", err)
 		}
 	})
+}
+
+func TestEndpointsOmitBrowserWithoutPage(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, mode string
+	}{
+		{name: "ready pages"},
+		{name: "slow probe", mode: "slow"},
+		{name: "token refresh failure", mode: "refresh-fail"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				root := t.TempDir()
+				testfiles.Write(t, root, pythonApp("headless", "headless", ""))
+				testfiles.Write(t, root, pythonApp("mounted", "mounted", ""))
+				testfiles.Write(t, root, map[string]string{
+					"holon.yaml":              "apps:\n  - name: headless\n    path: headless\n  - name: bundled\n    path: bundled\n  - name: mounted\n    path: mounted\n    mount: /docs\n  - name: ui\n    path: ui\n",
+					"bundled/go.mod":          "module example.com/bundled\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n",
+					"bundled/server.go":       "package main\n\nimport holon \"github.com/holon-sh/sdk-go\"\n\nvar app = holon.NewApp(holon.AppConfig{PageDir: \"site\"})\n",
+					"bundled/site/index.html": "<h1>docs</h1>\n",
+					"ui/package.json":         `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-sh":"^0.0.1"}}`,
+					"ui/server.ts":            `import { App } from "holon-sh"; export default new App({});`,
+				})
+				h := newRunHarness(t)
+				serveBuilds(t, h)
+				serveProduction(t, h)
+				for _, page := range []string{"/bundled/", "/docs/", "/ui/"} {
+					h.mux.HandleFunc("HEAD "+page, func(w http.ResponseWriter, r *http.Request) {
+						if r.Header.Get("Authorization") != "Bearer access-token" {
+							w.WriteHeader(http.StatusUnauthorized)
+						}
+					})
+				}
+				switch tc.mode {
+				case "slow":
+					h.mux.HandleFunc("HEAD /headless/", func(_ http.ResponseWriter, r *http.Request) {
+						<-r.Context().Done()
+					})
+				case "refresh-fail":
+					var updated atomic.Bool
+					h.onToken = func(w http.ResponseWriter, r *http.Request) {
+						if updated.Load() {
+							w.WriteHeader(http.StatusInternalServerError)
+							return
+						}
+						writeJSON(w, map[string]any{"token_type": "Bearer", "access_token": "access-token", "refresh_token": "refresh-token", "expires_in": 60})
+					}
+					h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
+						var input protocol.UpdateSessionRequest
+						ok(t, json.NewDecoder(r.Body).Decode(&input))
+						updated.Store(true)
+						time.Sleep(accessSafety + 5*time.Second)
+						writeJSON(w, protocol.SessionResponse{
+							Name: protocol.ProductionName, UID: "production-uid", Apps: input.Desired.Apps, Generation: 1, Revision: "1",
+							Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}},
+						})
+					}, protocol.ToolUpdateSession)
+				}
+				h.start(t)
+				started := time.Now()
+				var stdout bytes.Buffer
+				ok(t, executeCommand(t.Context(), []string{"deploy", "--file", filepath.Join(root, "holon.yaml")}, &stdout, nil, h.run))
+				out := stdout.String()
+				if tc.mode == "slow" && time.Since(started) >= defaultHTTPTimeout {
+					t.Fatalf("slow probe waited %s, want < %s", time.Since(started), defaultHTTPTimeout)
+				}
+				wantBrowser := tc.mode != "refresh-fail"
+				if strings.Contains(out, "/headless/") || !strings.Contains(out, "MCP      "+testOrigin+"/mcp/headless\n") ||
+					strings.Contains(out, "Browser  "+testOrigin+"/bundled/\n") != wantBrowser ||
+					strings.Contains(out, "Browser  "+testOrigin+"/docs/\n") != wantBrowser ||
+					strings.Contains(out, "Browser  "+testOrigin+"/ui/\n") != wantBrowser {
+					t.Fatalf("stdout = %s", out)
+				}
+			})
+		})
+	}
 }
 
 func TestDeployTopologicalDependencyWaves(t *testing.T) {

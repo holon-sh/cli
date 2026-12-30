@@ -47,28 +47,28 @@ const (
 )
 
 type reloadFixture struct {
-	t                          *testing.T
-	root                       string
-	harness                    *runHarness
-	stdout, stderr             *observedOutput
-	stop                       func() error
-	mu                         sync.Mutex
-	ready, ambiguous, failSave bool
-	intercept                  http.HandlerFunc // runs before decoding the next sync request
-	reload                     http.HandlerFunc // answers the next sync request after decoding
-	runs                       func(sentSource) bool
-	outage                     map[string]bool
-	outside                    string
-	updates, creates, revision int
-	served                     []protocol.App
-	changed                    chan struct{}
-	reads, contracts           int
-	lastRead, unready          string
-	reloads                    []sentSource
-	running                    map[string]sentSource
-	requests                   []request
-	saved                      time.Time     // when save last changed files
-	link                       time.Duration // the round trip that each request takes
+	t                                    *testing.T
+	root                                 string
+	harness                              *runHarness
+	stdout, stderr                       *observedOutput
+	stop                                 func() error
+	mu                                   sync.Mutex
+	ready, ambiguous, failSave, hangHead bool
+	intercept                            http.HandlerFunc // runs before decoding the next sync request
+	reload                               http.HandlerFunc // answers the next sync request after decoding
+	runs                                 func(sentSource) bool
+	outage, pages                        map[string]bool
+	outside                              string
+	updates, creates, revision           int
+	served                               []protocol.App
+	changed                              chan struct{}
+	reads, contracts                     int
+	lastRead, unready                    string
+	reloads                              []sentSource
+	running                              map[string]sentSource
+	requests                             []request
+	saved                                time.Time     // when save last changed files
+	link                                 time.Duration // the round trip that each request takes
 }
 
 // request is one that holon dev made of the installation or its registry, so long after a save.
@@ -212,6 +212,29 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 	h.control.on(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, map[string]any{"records": []map[string]string{{"time": "2026-11-09T10:00:00.1Z", "app": "alpha", "body": "starting up"}}})
 	}, protocol.ToolGetLogs)
+	h.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodHead {
+			http.NotFound(w, r)
+			return
+		}
+		f.mu.Lock()
+		hang := f.hangHead
+		var found bool
+		for _, app := range f.served {
+			if !app.Binding && r.URL.Path == browserURL("", app) && (f.running[app.Name].Page || f.pages[app.Name]) {
+				found = true
+				break
+			}
+		}
+		f.mu.Unlock()
+		if hang {
+			<-r.Context().Done()
+			return
+		}
+		if !found {
+			http.NotFound(w, r)
+		}
+	})
 	h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, r *http.Request) {
 		assertOrigin(t, r, "dev."+testHost)
 		f.mu.Lock()
@@ -538,6 +561,26 @@ func TestDevHasThePodServeThePage(t *testing.T) {
 			})
 		})
 	}
+	t.Run("when a headless app adds one", func(t *testing.T) {
+		withReload(t, true, nil, func(t *testing.T, f *reloadFixture) {
+			browser := "Browser  https://gentle-otter-482." + testHost + "/alpha/\n"
+			if strings.Contains(f.stdout.String(), browser) {
+				t.Fatalf("headless startup printed browser URL: %q", f.stdout.String())
+			}
+			f.save(map[string]string{"alpha/package.json": pagedApp["alpha/package.json"], "alpha/ui/index.html": "first"}, "alpha: ready")
+			f.await(time.Second, func() bool { return strings.Contains(f.stdout.String(), browser) })
+			f.lock(func() { f.hangHead = true })
+			f.save(map[string]string{"alpha/tools.py": "second"}, "alpha: ready")
+			time.Sleep(pageProbeTimeout + time.Second)
+			synctest.Wait()
+			f.lock(func() { f.hangHead = false })
+			f.save(map[string]string{"alpha/tools.py": "third"}, "alpha: ready")
+			synctest.Wait()
+			if out := f.stdout.String(); strings.Count(out, browser) != 1 || strings.Count(out, "/mcp/alpha\n") != 2 {
+				t.Fatalf("stdout = %q", out)
+			}
+		})
+	})
 }
 
 func TestDevLeavesTheAppAloneWhenOnlyItsPageChanges(t *testing.T) {
@@ -1027,8 +1070,8 @@ func TestDevContractErrorDoesNotBlockIndependentApp(t *testing.T) {
 		if !slices.ContainsFunc(f.reloadRequests(), func(s sentSource) bool { return s.App == "alpha" }) {
 			t.Fatalf("independent app alpha was not uploaded: reloads=%+v", f.reloadRequests())
 		}
-		if strings.Contains(f.stdout.String(), "\nReady\n") {
-			t.Fatalf("session printed Ready while catalog failed to start: stdout=%q", f.stdout.String())
+		if out := f.stdout.String(); !strings.Contains(out, "/mcp/alpha") || strings.Contains(out, "Browser") || strings.Contains(out, "\nReady\n") {
+			t.Fatalf("stdout=%q", out)
 		}
 	})
 }
@@ -1161,7 +1204,7 @@ func TestDevStartupInstallsNothingOnThisMachine(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	withReload(t, false, []map[string]string{{manifestFileName: alphaManifest + "  mount: /docs\n"}}, func(t *testing.T, f *reloadFixture) {
 		f.await(time.Second, func() bool { return strings.Contains(f.stdout.String(), "Session") })
-		f.update(func() { f.ready = true })
+		f.update(func() { f.pages = map[string]bool{"alpha": true}; f.ready = true })
 		f.watching()
 		if stderr := f.stderr.String(); !strings.Contains(stderr, "alpha: building\n") || strings.Index(stderr, "alpha: ready in ") < strings.Index(stderr, "alpha: building\n") {
 			t.Fatalf("stderr = %q", stderr)
