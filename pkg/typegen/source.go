@@ -835,25 +835,6 @@ type FilteredFS struct {
 	kept map[string]string
 }
 
-type filteredFile struct {
-	fs.ReadDirFile
-	fsys FilteredFS
-	name string
-}
-
-func (f filteredFile) ReadDir(n int) ([]fs.DirEntry, error) {
-	for {
-		entries, err := f.ReadDirFile.ReadDir(n)
-		entries = slices.DeleteFunc(entries, func(e fs.DirEntry) bool {
-			_, ok := f.fsys.kept[path.Join(f.name, e.Name())]
-			return !ok
-		})
-		if n <= 0 || err != nil || len(entries) != 0 {
-			return entries, err
-		}
-	}
-}
-
 func (f FilteredFS) Resolve(name string) (canon, target string) {
 	if target, ok := f.kept[name]; ok {
 		return name, target
@@ -901,7 +882,19 @@ func (f FilteredFS) Open(name string) (fs.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return filteredFile{file.(fs.ReadDirFile), f, target}, nil
+	return struct{ fs.File }{file}, nil
+}
+
+func (f FilteredFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	_, target := f.Resolve(name)
+	if target == "" {
+		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrNotExist}
+	}
+	entries, err := fs.ReadDir(f.fsys, target)
+	return slices.DeleteFunc(entries, func(e fs.DirEntry) bool {
+		_, ok := f.kept[path.Join(target, e.Name())]
+		return !ok
+	}), err
 }
 
 func (f FilteredFS) Lstat(name string) (fs.FileInfo, error) {
