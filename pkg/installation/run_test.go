@@ -1059,27 +1059,19 @@ func TestDeployChecksReverseDependents(t *testing.T) {
 		wantBreaking  = "tasks has breaking contract changes (tool get_task output changed) required by deployed runs"
 		wantLocalErr  = wantBreaking + "; deploy them together by passing tasks runs to holon deploy"
 	)
-	type tasksKind uint8
-	const (
-		localTasks tasksKind = iota
-		spacePathTasks
-		schemaLessImageTasks
-		remoteTasks
-	)
 	for _, tc := range []struct {
-		name, newContract, wantErr, wantWarn string
-		kind                                 tasksKind
-		deployApps                           []string
-		external                             bool
-		prodStatus                           int
+		name, source, newContract, wantErr, wantWarn string
+		deploy                                       []string
+		external                                     bool
+		prodStatus                                   int
 	}{
 		{name: "additive", newContract: additiveTasks},
 		{name: "breaking local", newContract: breakingTasks, wantErr: wantLocalErr},
-		{name: "breaking remote swap", kind: remoteTasks, newContract: breakingTasks, wantErr: wantBreaking + "; deploy them together by passing tasks=https://new.example/mcp runs to holon deploy"},
-		{name: "breaking path with space", kind: spacePathTasks, newContract: breakingTasks},
-		{name: "breaking schema-less image", kind: schemaLessImageTasks, newContract: breakingTasks, wantErr: wantLocalErr},
+		{name: "breaking remote swap", source: "tasks=https://new.example/mcp", newContract: breakingTasks, wantErr: wantBreaking + "; deploy them together by passing tasks=https://new.example/mcp runs to holon deploy"},
+		{name: "breaking path with space", source: "space", newContract: breakingTasks},
+		{name: "breaking schema-less image", source: "image", newContract: breakingTasks, wantErr: wantLocalErr},
 		{name: "source drops contract", wantErr: "tasks has breaking contract changes (no published contract) required by deployed runs; deploy them together by passing tasks runs to holon deploy"},
-		{name: "breaking deployed together", newContract: breakingTasks, deployApps: []string{"tasks", "runs"}},
+		{name: "breaking deployed together", newContract: breakingTasks, deploy: []string{"tasks", "runs"}},
 		{name: "breaking external", newContract: breakingTasks, external: true, wantWarn: "warning: " + wantBreaking},
 		{name: "unreadable prod contract", newContract: breakingTasks, prodStatus: http.StatusForbidden},
 	} {
@@ -1089,24 +1081,24 @@ func TestDeployChecksReverseDependents(t *testing.T) {
 				root := t.TempDir()
 				h := newRunHarness(t)
 				manifest := "apps:\n"
-				deployApps, wantErr := tc.deployApps, tc.wantErr
-				if len(deployApps) == 0 {
-					deployApps = []string{"tasks"}
-				}
-				switch tc.kind {
-				case spacePathTasks:
+				deploy, wantErr := tc.deploy, tc.wantErr
+				switch tc.source {
+				case "space":
 					dir := filepath.Join(root, "my tasks")
 					testfiles.Write(t, root, pythonApp("my tasks", "tasks", ""))
 					arg := "tasks=" + dir
-					deployApps, wantErr = []string{arg}, wantBreaking+"; deploy them together by passing '"+arg+"' runs to holon deploy"
-				case schemaLessImageTasks:
+					deploy, wantErr = []string{arg}, wantBreaking+"; deploy them together by passing '"+arg+"' runs to holon deploy"
+				case "image":
 					image := publishTypeMetadata(t, h.registry, testRegistry, "tasks", &typegen.Metadata{Identity: typegen.Identity{Name: "example.com/tasks", Version: "1.0.0"}})
 					manifest += "  - name: tasks\n    image: " + image + "\n"
-				case remoteTasks:
-					deployApps = []string{"tasks=https://new.example/mcp"}
-				default:
+				case "":
 					testfiles.Write(t, root, pythonApp("tasks", "tasks", ""))
 					manifest += "  - name: tasks\n    path: tasks\n"
+				default:
+					deploy = []string{tc.source}
+				}
+				if len(deploy) == 0 {
+					deploy = []string{"tasks"}
 				}
 				if !tc.external {
 					testfiles.Write(t, root, pythonApp("runs", "runs", `"requires":{"tasks":{}}`))
@@ -1130,7 +1122,7 @@ func TestDeployChecksReverseDependents(t *testing.T) {
 				}, protocol.ToolGetAppContract)
 				h.start(t)
 				var stderr bytes.Buffer
-				err := executeCommand(t.Context(), append([]string{"deploy", "--file", filepath.Join(root, manifestFileName)}, deployApps...), nil, &stderr, h.run)
+				err := executeCommand(t.Context(), append([]string{"deploy", "--file", filepath.Join(root, manifestFileName)}, deploy...), nil, &stderr, h.run)
 				if wantErr != "" && (err == nil || !strings.Contains(err.Error(), wantErr)) || wantErr == "" && err != nil {
 					t.Fatalf("deploy err = %v, want %q", err, wantErr)
 				}
