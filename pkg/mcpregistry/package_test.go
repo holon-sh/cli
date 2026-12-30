@@ -19,13 +19,14 @@ func TestFetch(t *testing.T) {
 	for _, test := range []struct {
 		name, body string
 		status     int
-		valid      bool
+		wantErr    string
 	}{
-		{"metadata from a newer Holon", record, 200, true},
-		{"wrong identity", strings.ReplaceAll(record, "1.0.0", "2.0.0"), 200, false},
-		{"oversized descriptor", record + strings.Repeat(" ", MaxDescriptorBytes), 200, false},
-		{"unavailable", record, 503, false},
-		{"redirect off a valid registry", record, 302, false},
+		{"metadata from a newer Holon", record, 200, ""},
+		{"removed setting", strings.ReplaceAll(record, `"future":true`, `"reach":"person"`), 200, "reach"},
+		{"wrong identity", strings.ReplaceAll(record, "1.0.0", "2.0.0"), 200, "different server"},
+		{"oversized descriptor", record + strings.Repeat(" ", MaxDescriptorBytes), 200, "size limit"},
+		{"unavailable", record, 503, "503"},
+		{"redirect off a valid registry", record, 302, "must be an HTTPS URL"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -36,8 +37,12 @@ func TestFetch(t *testing.T) {
 				_, _ = w.Write([]byte(test.body))
 			}))
 			descriptor, err := Fetch(t.Context(), server.Client(), protocol.RegistryRef{Name: "com.example/analytics", Version: "1.0.0", Registry: "https://registry.example"})
-			if (err == nil) != test.valid || test.valid && descriptor.Requires["search"].Name != "com.example/search" {
-				t.Fatalf("Fetch = %+v, %v; valid=%t", descriptor, err, test.valid)
+			if test.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+					t.Fatalf("Fetch = %v, want an error containing %q", err, test.wantErr)
+				}
+			} else if err != nil || descriptor.Requires["search"].Name != "com.example/search" {
+				t.Fatalf("Fetch = %+v, %v", descriptor, err)
 			}
 		})
 	}
@@ -129,7 +134,7 @@ func TestPackageInputRejections(t *testing.T) {
 	}
 }
 
-func TestDescriptorBindings(t *testing.T) {
+func TestParseLocalDescriptor(t *testing.T) {
 	doc := func(holon string) []byte {
 		return []byte(`{"name":"com.example/app","version":"1.0.0","description":"App","_meta":{"` + PublisherMetadata + `":{"sh.holon":{` + holon + `}}}}`)
 	}
@@ -140,21 +145,23 @@ func TestDescriptorBindings(t *testing.T) {
 	for _, tc := range []struct {
 		name, holon  string
 		wantBindings []string
-		wantErr      bool
+		wantErr      string
 	}{
-		{"sorted bindings", `"requires":{"redis":{}},"bindings":["redis","postgres"]`, []string{"postgres", "redis"}, false},
-		{"invalid binding name", `"bindings":["Bad_Name"]`, nil, true},
-		{"duplicate binding", `"bindings":["db","db"]`, nil, true},
-		{"too many bindings", `"bindings":[` + strings.Join(tooMany, ",") + `]`, nil, true},
+		{"sorted bindings", `"requires":{"redis":{}},"bindings":["redis","postgres"]`, []string{"postgres", "redis"}, ""},
+		{"invalid binding name", `"bindings":["Bad_Name"]`, nil, "bindings"},
+		{"duplicate binding", `"bindings":["db","db"]`, nil, "bindings"},
+		{"too many bindings", `"bindings":[` + strings.Join(tooMany, ",") + `]`, nil, "bindings"},
+		{"removed setting", `"reach":"person"`, nil, "reach"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d, err := ParseLocalDescriptor(doc(tc.holon))
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("ParseLocalDescriptor = %v, want err=%t", err, tc.wantErr)
-			}
-			if tc.wantErr {
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("ParseLocalDescriptor = %v, want an error containing %q", err, tc.wantErr)
+				}
 				return
 			}
+			testfiles.OK(t, err)
 			var rt protocol.BuildRuntime
 			d.Declare(&rt)
 			if !slices.Equal(rt.Bindings, tc.wantBindings) {

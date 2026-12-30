@@ -50,7 +50,6 @@ type HolonMetadata struct {
 	Requires  map[string]Requirement `json:"requires,omitempty" jsonschema:"Dependencies keyed by app name. In a project each is the project's app of that name, and {} is enough; {} also names an app the project does not declare that holon dev and holon deploy find on the installation. Outside a project, a published name and version or a url names the server."`
 	Bindings  []string               `json:"bindings,omitempty" jsonschema:"Apps this server receives runtime credentials and egress from through their bind and unbind tools, by app name."`
 	Egress    wire.Egress            `json:"egress,omitzero" jsonschema:"Outbound TCP destinations: DNS names or IP addresses; {NAME} is a non-secret input."`
-	Reach     wire.Reach             `json:"reach,omitempty" jsonschema:"How far the calls this server makes for a person go: without it, the apps it requires; person asks each person to let it act as them on any app they can use."`
 	WellKnown []string               `json:"wellKnown,omitempty" jsonschema:"Well-known URIs that an app mounted at / answers itself, by name: oauth-protected-resource is /.well-known/oauth-protected-resource. The installation answers the rest."`
 }
 
@@ -117,7 +116,7 @@ func (d *Descriptor) StreamableRemote() string {
 }
 
 func (d *Descriptor) Declare(runtime *wire.BuildRuntime) {
-	runtime.Icons, runtime.Egress, runtime.Reach, runtime.MayAct = d.Icons, d.Egress, d.Reach, nil
+	runtime.Icons, runtime.Egress, runtime.MayAct = d.Icons, d.Egress, nil
 	runtime.Requires = slices.Sorted(maps.Keys(d.Requires))
 	for _, name := range runtime.Requires {
 		if d.Requires[name].MayAct {
@@ -183,11 +182,12 @@ func parseDescriptor(data []byte, strict bool) (*Descriptor, error) {
 		return d, err
 	}
 	if ext := raw.Meta.Publisher.Holon; ext != nil {
-		if err := jsonv2.Unmarshal(ext, &d.HolonMetadata, jsonv2.RejectUnknownMembers(strict)); err != nil {
+		var members map[string]json.RawMessage
+		if err := cmp.Or(jsonv2.Unmarshal(ext, &d.HolonMetadata, jsonv2.RejectUnknownMembers(strict)), jsonv2.Unmarshal(ext, &members)); err != nil {
 			return d, fmt.Errorf("sh.holon metadata: %w", err)
 		}
-		if d.Reach != "" && d.Reach != wire.ReachPerson {
-			return d, fmt.Errorf("sh.holon metadata: reach %q is not %q", d.Reach, wire.ReachPerson)
+		if members["reach"] != nil {
+			return d, errors.New("sh.holon metadata: reach is not supported")
 		}
 	}
 	for name, ref := range d.Requires {
