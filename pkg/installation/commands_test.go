@@ -312,7 +312,7 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 				case tc.contract != "":
 					lookup, closeClient := config.Auth.AppContracts("")
 					defer closeClient()
-					_, err = lookup(t.Context(), tc.contract)
+					_, err = lookup(t.Context(), tc.contract, false)
 				default:
 					err = executeCommand(t.Context(), tc.args, nil, nil, config)
 				}
