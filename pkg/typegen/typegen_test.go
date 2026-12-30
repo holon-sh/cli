@@ -87,7 +87,7 @@ func ordersMetadata() *Metadata {
 
 func writeProvider(t *testing.T, root, name string) {
 	t.Helper()
-	put(t, root, "server.py", strings.Replace(pythonProvider, `"provider"`, fmt.Sprintf(`"example.com/%s", version="1.0.0", description=%[1]q`, name), 1))
+	put(t, root, "app.py", strings.Replace(pythonProvider, `"provider"`, fmt.Sprintf(`"example.com/%s", version="1.0.0", description=%[1]q`, name), 1))
 }
 
 // declares returns what an app declares whose extension is declared.
@@ -512,13 +512,15 @@ func TestResolveDocumentFindsServerSources(t *testing.T) {
 	writeProvider(t, filepath.Join(root, "nested/src"), "orders")
 	writeProvider(t, filepath.Join(root, "both"), "both")
 	testfiles.Write(t, root, map[string]string{
-		"nested/src/main.py": pythonProvider, "both/server.ts": "export default {};\n", "none/package.json": "{}",
+		"nested/src/main.py": pythonProvider, "both/server.py": pythonProvider, "none/package.json": "{}",
 	})
-	for _, p := range []string{"nested/src/server.py", "both", "none", "nested/src/main.py", "missing"} {
+	for p, want := range map[string]string{
+		"nested/src/app.py": "", "both": "found app.py and server.py", "none": "no server entry", "nested/src/main.py": "not a server entry", "missing": "no such file",
+	} {
 		doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: filepath.Join(root, p)}}, Options{})
-		if p != "nested/src/server.py" {
-			if err == nil {
-				t.Errorf("%s: resolved a path without exactly one server entry", p)
+		if want != "" {
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: err = %v, want %q", p, err, want)
 			}
 		} else if err != nil || doc.Schema == nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "read" {
 			t.Errorf("%s: contract = %+v, %v", p, doc, err)

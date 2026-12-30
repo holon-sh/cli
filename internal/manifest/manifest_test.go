@@ -14,7 +14,7 @@ func TestDiscoverApps(t *testing.T) {
 		return "module example.com/" + name + "\n\ngo 1.27.0\n\nrequire github.com/" + sdk + "\n"
 	}
 	project := func(name string) map[string]string {
-		return map[string]string{"package.json": `{"name":"` + name + `","dependencies":{"@modelcontextprotocol/server":"^2.6.0"}}`, "src/server.ts": ""}
+		return map[string]string{"package.json": `{"name":"` + name + `","dependencies":{"@modelcontextprotocol/server":"^2.6.0"}}`, "src/app.ts": ""}
 	}
 	python := "[project]\ndependencies = [\"holon-sh==0.0.1\"]\n"
 	for _, tc := range []struct {
@@ -31,7 +31,7 @@ func TestDiscoverApps(t *testing.T) {
 		{
 			name: "only folders that are apps", dir: "project", want: "beta:beta delta:delta gamma:gamma",
 			files: map[string]string{
-				"beta/server.py":              "",
+				"beta/app.py":                 "",
 				"beta/server.go":              "",
 				"beta/pyproject.toml":         python,
 				"dist/server.js":              "import { McpServer } from \"@modelcontextprotocol/server\";\n",
@@ -41,7 +41,7 @@ func TestDiscoverApps(t *testing.T) {
 				"tool/package.json":           `{"dependencies":{"@modelcontextprotocol/server":"^2.6.0"}}`,
 				"plain/server.go":             "package main\n",
 				"plain/go.mod":                "module example.com/plain\n\ngo 1.27.0\n",
-				"gamma/server.go":             "package main\n",
+				"gamma/app.go":                "package main\n",
 				"gamma/go.mod":                goMod("gamma", "holon-sh/sdk-go v0.0.1"),
 				"delta/server.go":             "package main\n",
 				"delta/go.mod":                goMod("delta", "modelcontextprotocol/go-sdk v1.9.1"),

@@ -49,7 +49,7 @@ import (
 const (
 	ContractFile = "holon-contract.json"
 	unversioned  = "0.0.0"
-	readingHint  = "holon starts the app to read what it declares, without its environment and secrets. Connect to other services when a function runs, not before. If the project only calls apps, give its entry another name than server."
+	readingHint  = "holon starts the app to read what it declares, without its environment and secrets. Connect to other services when a function runs, not before. If the project only calls apps, give its entry another name than app or server."
 )
 
 //go:embed tsc.cjs

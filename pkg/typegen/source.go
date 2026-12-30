@@ -51,7 +51,6 @@ var (
 	ErrNoServer       = errors.New("has no server to read outside holon dev and holon deploy, which read it from the installation: make it a path app in holon.yaml, name its source with -s, or require it by its url or published version")
 	NodePackages      = map[string]string{TargetTS: "holon-sh", TargetUI: "holon-ui"}
 	Manifests         = map[string]string{TargetTS: "package.json", TargetUI: "package.json", TargetPy: "pyproject.toml", TargetGo: "go.mod"}
-	entryFiles        = []string{"server.py", "src/server.py", "server.ts", "src/server.ts", "server.js", "src/server.js", "server.go"}
 	entryTargets      = map[string]string{".py": TargetPy, ".ts": TargetTS, ".js": TargetTS, ".go": TargetGo}
 	serverNamePattern = regexp.MustCompile(`^[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+$`)
 	variableName      = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
@@ -197,7 +196,7 @@ func readOptional(p string) ([]byte, error) {
 
 func SourceEntry(root string) (string, error) {
 	var entry string
-	for _, name := range entryFiles {
+	for _, name := range recipe.Entries {
 		p := filepath.Join(root, name)
 		info, err := os.Lstat(p)
 		if errors.Is(err, fs.ErrNotExist) {
@@ -228,7 +227,7 @@ func serverEntry(p string) (root, entry string, err error) {
 			return "", "", fmt.Errorf("%s: %w", p, err)
 		}
 		if entry == "" {
-			return "", "", fmt.Errorf("%s has no server entry: expected one of %s", p, strings.Join(entryFiles, ", "))
+			return "", "", fmt.Errorf("%s has no server entry: expected one of %s", p, strings.Join(recipe.Entries, ", "))
 		}
 	} else {
 		if !info.Mode().IsRegular() {
@@ -238,8 +237,8 @@ func serverEntry(p string) (root, entry string, err error) {
 		if filepath.Base(root) == "src" {
 			root, entry = filepath.Dir(root), "src/"+entry
 		}
-		if !slices.Contains(entryFiles, entry) {
-			return "", "", fmt.Errorf("%s is not a server entry: expected one of %s", p, strings.Join(entryFiles, ", "))
+		if !slices.Contains(recipe.Entries, entry) {
+			return "", "", fmt.Errorf("%s is not a server entry: expected one of %s", p, strings.Join(recipe.Entries, ", "))
 		}
 	}
 	return root, filepath.ToSlash(entry), nil
@@ -434,7 +433,7 @@ func AddPackageMember(data []byte, object, name, value string) ([]byte, error) {
 
 // RunsFromSource reports whether Holon runs dir's server entry: its project depends on an MCP server SDK, or can't be read.
 func RunsFromSource(dir string) bool {
-	return slices.ContainsFunc(entryFiles, func(entry string) bool {
+	return slices.ContainsFunc(recipe.Entries, func(entry string) bool {
 		if _, err := os.Lstat(filepath.Join(dir, entry)); err != nil {
 			return false
 		}

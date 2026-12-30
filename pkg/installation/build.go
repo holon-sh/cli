@@ -768,7 +768,7 @@ func checkSourceEntry(app manifestApp, root string) error {
 		refused = pkg.Launches()
 	}
 	if refused {
-		return fmt.Errorf("%s: holon dev and holon deploy run an app from a server.go, server.py, server.ts or server.js entry; ship it as an image: app", app.Name)
+		return fmt.Errorf("%s: holon dev and holon deploy run an app from its entry file (%s); ship it as an image: app", app.Name, strings.Join(recipe.Entries, ", "))
 	}
 	return nil
 }
