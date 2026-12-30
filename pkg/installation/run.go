@@ -360,7 +360,7 @@ func scopedApps(names []string, apps []protocol.App) []protocol.App {
 func runningApps(session protocol.SessionResponse) (installed []protocol.App) {
 	for _, release := range session.Releases {
 		i := slices.IndexFunc(session.Apps, func(app protocol.App) bool { return app.Name == release.Name })
-		if app := release.Installed; app != nil && (i < 0 || !session.Apps[i].Inherited && (app.Binding || slices.ContainsFunc(session.Endpoints, func(e protocol.SessionEndpoint) bool { return e.Name == app.Name }))) {
+		if app := release.Installed; app != nil && (i < 0 || !session.Apps[i].Inherited && slices.ContainsFunc(session.Endpoints, func(e protocol.SessionEndpoint) bool { return e.Name == app.Name })) {
 			installed = append(installed, *app)
 		}
 	}
@@ -422,9 +422,6 @@ func (m *Client) pages(ctx context.Context, session protocol.SessionResponse) ([
 	pages := make([]protocol.SessionEndpoint, len(session.Apps))
 	var probes sync.WaitGroup
 	for i, app := range session.Apps {
-		if app.Binding {
-			continue
-		}
 		endpoint := protocol.SessionEndpoint{Name: app.Name, URL: browserURL(audience, app)}
 		probes.Go(func() {
 			pCtx, cancel := context.WithTimeout(ctx, defaultHTTPTimeout)
@@ -992,10 +989,6 @@ func (o *progressOutput) endpoints(stdout io.Writer, heading string, manager *Cl
 	block := fmt.Appendf(nil, "  MCP tools (all apps)  %s\n", audience+protocol.MCPPath)
 	for _, app := range apps {
 		block = fmt.Appendf(block, "\n  %s\n", app.Name)
-		if app.resolved.Binding {
-			block = fmt.Appendf(block, "    Binding\n")
-			continue
-		}
 		if app.Path != "" && !app.resolved.stdio {
 			block = fmt.Appendf(block, "    Browser  %s\n", browserURL(audience, app.resolved.App))
 		}

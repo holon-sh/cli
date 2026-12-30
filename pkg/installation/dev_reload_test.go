@@ -61,7 +61,7 @@ type reloadFixture struct {
 	outage                     map[string]bool
 	outside                    string
 	updates, creates, revision int
-	served, inherited          []protocol.App
+	served                     []protocol.App
 	changed                    chan struct{}
 	reads, contracts           int
 	lastRead, unready          string
@@ -127,14 +127,8 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 		f.mu.Lock()
 		f.contracts++
 		running, runningOK := f.running[app]
-		binding := slices.ContainsFunc(f.served, func(s protocol.App) bool { return s.Name == app && s.Binding })
 		inherited, outside := slices.ContainsFunc(f.served, func(s protocol.App) bool { return s.Name == app && s.Inherited }), f.outside
 		f.mu.Unlock()
-		if binding {
-			w.WriteHeader(http.StatusForbidden)
-			_, _ = io.WriteString(w, `{"error":{"code":"forbidden","message":"`+app+` is a binding provider and admits only the platform controller"}}`)
-			return
-		}
 		if inherited {
 			writeJSON(w, json.RawMessage(outside))
 			return
@@ -177,7 +171,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 			return
 		case tool == protocol.ToolCreateSession:
 			f.creates++
-			f.served = slices.Concat(input.Apps, []protocol.App{{Name: "linear", Inherited: true, Remote: &protocol.Remote{URL: "https://linear.example/mcp"}}}, f.inherited)
+			f.served = append(input.Apps, protocol.App{Name: "linear", Inherited: true, Remote: &protocol.Remote{URL: "https://linear.example/mcp"}})
 			f.running = map[string]sentSource{}
 			if f.ambiguous {
 				panic(http.ErrAbortHandler)
@@ -1163,7 +1157,7 @@ func TestDevBuildsWhatASaveCallsFor(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			withReload(t, true, []map[string]string{pythonApp("beta", "beta", ""), pythonApp("gamma", "gamma", ""), pythonApp("db", "db", `"binding":true`), {
+			withReload(t, true, []map[string]string{pythonApp("beta", "beta", ""), pythonApp("gamma", "gamma", ""), pythonApp("db", "db", ""), {
 				manifestFileName: alphaManifest + betaApp, "alpha/server.py": "import mcp\n", "alpha/pyproject.toml": alphaProject + "dependencies = [\"holon-sh\"]\n",
 			}, tc.files}, func(t *testing.T, f *reloadFixture) {
 				f.update(func() {
@@ -1293,17 +1287,16 @@ func TestDevPreDeployHookAndBindings(t *testing.T) {
 		"gamma/package.json":        `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`,
 		"gamma/hooks/pre-deploy.ts": "export function run() {}\n",
 	}
-	withReload(t, true, []map[string]string{files, pythonApp("db", "db", `"binding":true`)}, func(t *testing.T, f *reloadFixture) {
+	withReload(t, true, []map[string]string{files, pythonApp("db", "db", "")}, func(t *testing.T, f *reloadFixture) {
 		f.mu.Lock()
 		alpha := f.served[slices.IndexFunc(f.served, func(a protocol.App) bool { return a.Name == "alpha" })]
-		db := f.served[slices.IndexFunc(f.served, func(a protocol.App) bool { return a.Name == "db" })]
 		f.mu.Unlock()
-		if !slices.Equal(alpha.Bindings, []string{"db"}) || !db.Binding {
-			t.Fatalf("session alpha bindings = %v, db binding = %t", alpha.Bindings, db.Binding)
+		if !slices.Equal(alpha.Bindings, []string{"db"}) {
+			t.Fatalf("session alpha bindings = %v", alpha.Bindings)
 		}
 		startup := f.reloadRequests()
 		if startup[0].App != "db" {
-			t.Fatalf("binding provider db did not start before the app it provides for: reloads=%+v", startup)
+			t.Fatalf("db did not start before the app it binds: reloads=%+v", startup)
 		}
 		if got := asks(startup, "alpha"); got != "[hook] [page]" {
 			t.Fatalf("alpha startup options = %s", got)
@@ -1318,15 +1311,6 @@ func TestDevPreDeployHookAndBindings(t *testing.T) {
 		}
 		if got := asks(after, "gamma"); got != "[hook]" {
 			t.Fatalf("gamma peer-reload options = %s", got)
-		}
-		f.save(map[string]string{"db/tools.py": "second"}, "db: ready")
-		if strings.Contains(f.stderr.String(), "MCP types") || strings.Contains(f.stderr.String(), "forbidden") {
-			t.Fatalf("binding provider failed contract generation: stderr=%q", f.stderr.String())
-		}
-		started := len(f.reloadRequests())
-		f.save(map[string]string{manifestFileName: strings.Replace(files[manifestFileName], "./alpha\n", "./alpha\n  mount: /docs\n", 1)}, "db: ready")
-		if got := asks(f.reloadRequests()[started:], "db"); got != "[]" {
-			t.Fatalf("db reload options after its pod may have changed = %s", got)
 		}
 	})
 }
@@ -1367,35 +1351,6 @@ var app = holon.NewApp(holon.AppConfig{PageDir: "dist"})
 		}
 		if !client {
 			t.Error("the page build lacks its typed client")
-		}
-	})
-}
-
-func TestDevPackageOfABinding(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		binder := goBinder(`"cache","db","queue"`)
-		f := newReloadFixture(t, true, binder, pythonApp("report", "report", `"bindings":["db"]`), map[string]string{"cache.json": serverJSON("cache", `"binding":true`)})
-		registry := f.harness.registry
-		cache := publishTypeMetadata(t, registry, testRegistry, "cache", &typegen.Metadata{Identity: typegen.Identity{Name: "cache", Version: "1"}, Package: map[string]string{"cache.go": "package cache\n"}})
-		testfiles.Write(t, f.root, map[string]string{manifestFileName: "apps:\n- {name: orders, path: orders}\n- {name: report, path: report}\n- {name: cache, image: \"" + cache + "\", descriptor: cache.json}\n"})
-		db, _ := publishBinding(t, registry)
-		db.Inherited, f.inherited = true, []protocol.App{db, {Name: "queue", Binding: true, Inherited: true, Release: &protocol.Release{Name: "example.com/queue", Version: "1.0.0"}}}
-		f.runs = func(sent sentSource) bool {
-			return sent.App != "orders" || strings.Contains(string(sent.files["go.mod"]), "example.com/driver v") && sent.files["holon/db/db.go"] != nil && sent.files["holon/cache/cache.go"] != nil
-		}
-		release, path := registry.items[dbRelease], os.Getenv("PATH")
-		registry.items[dbRelease] = registryItem{}
-		f.start()
-		defer func() { _ = f.stop() }()
-		f.watching()
-		if _, unwritten := os.Stat(filepath.Join(f.root, "orders/holon")); unwritten == nil || !strings.Contains(f.stderr.String(), "orders: failed: db: ") || !strings.Contains(f.stderr.String(), "report: ready") {
-			t.Fatalf("without the release of db, orders/holon: %v, and %s", unwritten, f.stderr)
-		}
-		registry.items[dbRelease] = release
-		for i, step := range []struct{ path, want string }{{"", "orders: failed"}, {path, "orders: ready"}, {path, "orders: ready"}} {
-			t.Setenv("PATH", step.path)
-			f.save(map[string]string{"orders/server.go": fmt.Sprintf("package main // %d\n", i), "orders/go.mod": binder["orders/go.mod"]}, step.want)
-			registry.items[dbRelease] = registryItem{}
 		}
 	})
 }

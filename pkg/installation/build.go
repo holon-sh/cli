@@ -233,9 +233,6 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 			d.Declare(&app.resolved.BuildRuntime)
 			app.resolved.WellKnown = d.WellKnown
 		}
-		if app.resolved.Binding {
-			app.resolved.Access = &protocol.AppAccess{Server: &protocol.AccessRule{Callers: []string{}}}
-		}
 		switch {
 		case app.resolved.Remote != nil:
 			err = app.resolved.Remote.Validate(nil)
@@ -257,21 +254,21 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 		if err != nil {
 			return manifestSpec{}, fmt.Errorf("%s: %w", name, err)
 		}
-		resolved.Apps, done[name], apps = append(resolved.Apps, app), true, slices.Concat(apps, app.resolved.Requires, app.resolved.Bindings)
+		resolved.Apps, done[name], apps = append(resolved.Apps, app), true, slices.Concat(apps, app.uses())
 	}
 	slices.SortFunc(resolved.Apps, func(a, b manifestApp) int { return strings.Compare(a.Name, b.Name) })
 	declared := declarations(resolved.Apps)
 	if err := cmp.Or(protocol.ValidateAppMounts(declared), protocol.AccessPolicy(declared, identity)); err != nil {
 		return manifestSpec{}, err
 	}
-	declared = append(declared, externalApps(resolved.Apps, deployed, options.production)...)
+	declared = append(declared, externalApps(resolved.Apps, deployed)...)
 	if problems := protocol.Dependencies(declared); len(problems) != 0 {
 		return manifestSpec{}, errors.New(strings.Join(problems, "; "))
 	}
 	for i := range resolved.Apps {
 		if app := &resolved.Apps[i]; app.resolved.Image != "" {
 			var err error
-			if app.resolved.Image, app.resolved.document, app.resolved.expects, err = imageExpectations(ctx, app.resolved.Image, app.resolved.Binding, options); err != nil {
+			if app.resolved.Image, app.resolved.document, app.resolved.expects, err = imageExpectations(ctx, app.resolved.Image, options); err != nil {
 				return manifestSpec{}, err
 			}
 		}
@@ -279,24 +276,22 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 	return resolved, nil
 }
 
-func externalApps(apps []manifestApp, deployed []protocol.App, production bool) (external []protocol.App) {
+func externalApps(apps []manifestApp, deployed []protocol.App) (external []protocol.App) {
 	seen := make(map[string]bool, len(apps))
 	for _, app := range apps {
 		seen[app.Name] = true
 	}
 	for _, app := range apps {
-		for _, name := range slices.Concat(app.resolved.Requires, app.resolved.Bindings) {
+		for _, name := range app.uses() {
 			if seen[name] {
 				continue
 			}
 			seen[name] = true
-			binding := slices.Contains(app.resolved.Bindings, name)
+			outside := protocol.App{Name: name}
 			if i := slices.IndexFunc(deployed, func(d protocol.App) bool { return d.Name == name }); i >= 0 {
-				binding = deployed[i].Binding
-			} else if binding && production {
-				continue
+				outside.Remote = deployed[i].Remote
 			}
-			external = append(external, protocol.App{Name: name, Binding: binding})
+			external = append(external, outside)
 		}
 	}
 	return external
@@ -308,16 +303,9 @@ func (app manifestApp) requires() []string {
 	return slices.Compact(names)
 }
 
-func (app manifestApp) packages() []string {
-	if targets, _ := typegen.DeclaredTargets(app.Path); app.Path == "" || !slices.Contains(targets, typegen.TargetGo) {
-		return nil
-	}
-	return app.resolved.Bindings
-}
-
 func installedApps(apps []manifestApp) (names []string) {
 	for _, app := range apps {
-		for _, name := range slices.Concat(app.requires(), app.packages()) {
+		for _, name := range slices.Concat(app.requires(), app.resolved.Bindings) {
 			if !slices.Contains(names, name) && !slices.ContainsFunc(apps, func(a manifestApp) bool { return a.Name == name }) {
 				names = append(names, name)
 			}
@@ -687,7 +675,7 @@ func importRegistryBuild(ctx context.Context, manager *Client, app manifestApp) 
 	return build, nil
 }
 
-func imageExpectations(ctx context.Context, image string, binding bool, options buildOptions) (string, *typegen.Document, map[string]*typegen.Metadata, error) {
+func imageExpectations(ctx context.Context, image string, options buildOptions) (string, *typegen.Document, map[string]*typegen.Metadata, error) {
 	repository, descriptor, own, err := typegen.ImageDocument(ctx, image, options.HTTPClient)
 	if err != nil {
 		return "", nil, nil, err
@@ -695,11 +683,6 @@ func imageExpectations(ctx context.Context, image string, binding bool, options 
 	pinned := repository.Reference.String() + "@" + descriptor.Digest.String()
 	if own == nil {
 		return pinned, nil, nil, nil
-	}
-	if binding && own.Schema != nil {
-		if err := typegen.ValidateBinding(own.Schema); err != nil {
-			return "", nil, nil, fmt.Errorf("%s: %w", image, err)
-		}
 	}
 	expects := map[string]*typegen.Metadata{}
 	for alias, reference := range own.Requires {

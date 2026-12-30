@@ -73,10 +73,10 @@ func deploySources(ctx context.Context, apps []manifestApp, deployed []protocol.
 	}
 	maps.Copy(docs, inspected)
 	for _, name := range installedApps(apps) {
-		if !needed[name] && slices.ContainsFunc(deployed, func(a protocol.App) bool { return !a.Inherited && !a.Binding && a.Name == name }) {
+		if !needed[name] && slices.ContainsFunc(deployed, func(a protocol.App) bool { return !a.Inherited && a.Name == name }) {
 			continue
 		}
-		doc, err := upload.manager.installedDocument(ctx, deployed, name, upload.HTTPClient)
+		doc, err := upload.manager.appDocument(ctx, protocol.ProductionName, name)
 		if HTTPStatus(err) == http.StatusNotFound {
 			return fmt.Errorf("%s is neither an app in this project nor on the installation; declare it in holon.yaml or add it to the installation", name)
 		}
@@ -175,8 +175,8 @@ func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, 
 		}
 	}
 	mu.Lock()
-	for _, req := range slices.Concat(app.resolved.Requires, app.packages()) {
-		if doc := docs[req]; doc != nil && (len(doc.Package) > 0 || slices.Contains(app.resolved.Requires, req)) {
+	for _, req := range app.resolved.Requires {
+		if doc := docs[req]; doc != nil {
 			if spec.Dependencies == nil {
 				spec.Dependencies = map[string]json.RawMessage{}
 			}
@@ -215,19 +215,12 @@ func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, 
 		if err != nil {
 			return fmt.Errorf("%s: invalid build contract: %w", app.Name, err)
 		}
-		if app.resolved.Binding {
-			if err := typegen.ValidateBinding(doc.Schema); err != nil {
-				return fmt.Errorf("%s: %w", app.Name, err)
-			}
-		}
 		if app.resolved.descriptor == nil && doc.Identity.Name != "" {
 			app.resolved.descriptor = &mcpregistry.Descriptor{Name: doc.Identity.Name, Version: doc.Identity.Version}
 		}
 		mu.Lock()
 		docs[app.Name] = doc
 		mu.Unlock()
-	} else if app.resolved.Binding {
-		return fmt.Errorf("%s: %w", app.Name, typegen.ValidateBinding(nil))
 	}
 
 	app.resolved.Image, err = upload.push(ctx, *app, func(repository *remote.Repository) (ocispec.Descriptor, error) {
