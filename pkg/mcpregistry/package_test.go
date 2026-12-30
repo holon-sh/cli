@@ -129,34 +129,26 @@ func TestPackageInputRejections(t *testing.T) {
 	}
 }
 
-func TestDescriptorBindingsAndProvider(t *testing.T) {
-	doc := func(extra, holon string) []byte {
-		return []byte(`{"name":"com.example/app","version":"1.0.0","description":"App"` + extra + `,"_meta":{"` + PublisherMetadata + `":{"sh.holon":{` + holon + `}}}}`)
+func TestDescriptorBindings(t *testing.T) {
+	doc := func(holon string) []byte {
+		return []byte(`{"name":"com.example/app","version":"1.0.0","description":"App","_meta":{"` + PublisherMetadata + `":{"sh.holon":{` + holon + `}}}}`)
 	}
 	var tooMany []string
 	for i := range 65 {
 		tooMany = append(tooMany, fmt.Sprintf(`"db-%d"`, i))
 	}
-	oci := `,"packages":[{"registryType":"oci","identifier":"ghcr.io/acme/db:1.0.0","transport":{"type":"streamable-http","url":"http://localhost:3000/mcp"}}]`
-	remote := `,"remotes":[{"type":"streamable-http","url":"https://db.example/mcp"}]`
 	for _, tc := range []struct {
-		name, extra, holon string
-		wantBindings       []string
-		wantProvider       bool
-		wantErr            bool
+		name, holon  string
+		wantBindings []string
+		wantErr      bool
 	}{
-		{"sorted bindings", "", `"bindings":["redis","postgres"]`, []string{"postgres", "redis"}, false, false},
-		{"source binding", "", `"binding":true`, nil, true, false},
-		{"remote with oci binding", remote + oci, `"binding":true`, nil, true, false},
-		{"invalid binding name", "", `"bindings":["Bad_Name"]`, nil, false, true},
-		{"duplicate binding", "", `"bindings":["db","db"]`, nil, false, true},
-		{"too many bindings", "", `"bindings":[` + strings.Join(tooMany, ",") + `]`, nil, false, true},
-		{"requires and bindings overlap", "", `"requires":{"db":{}},"bindings":["db"]`, nil, false, true},
-		{"binding with wellKnown", "", `"binding":true,"wellKnown":["oauth-protected-resource"]`, nil, false, true},
-		{"remote-only binding", remote, `"binding":true`, nil, false, true},
+		{"sorted bindings", `"requires":{"redis":{}},"bindings":["redis","postgres"]`, []string{"postgres", "redis"}, false},
+		{"invalid binding name", `"bindings":["Bad_Name"]`, nil, true},
+		{"duplicate binding", `"bindings":["db","db"]`, nil, true},
+		{"too many bindings", `"bindings":[` + strings.Join(tooMany, ",") + `]`, nil, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			d, err := ParseLocalDescriptor(doc(tc.extra, tc.holon))
+			d, err := ParseLocalDescriptor(doc(tc.holon))
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("ParseLocalDescriptor = %v, want err=%t", err, tc.wantErr)
 			}
@@ -165,8 +157,8 @@ func TestDescriptorBindingsAndProvider(t *testing.T) {
 			}
 			var rt protocol.BuildRuntime
 			d.Declare(&rt)
-			if !slices.Equal(rt.Bindings, tc.wantBindings) || rt.Binding != tc.wantProvider {
-				t.Fatalf("Declare = %v/%t, want %v/%t", rt.Bindings, rt.Binding, tc.wantBindings, tc.wantProvider)
+			if !slices.Equal(rt.Bindings, tc.wantBindings) {
+				t.Fatalf("Declare = %v, want %v", rt.Bindings, tc.wantBindings)
 			}
 		})
 	}

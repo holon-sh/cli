@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -22,7 +23,7 @@ import (
 
 const (
 	ordersDescriptor = `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`
-	bindingServer    = "from mcp.server import MCPServer\nserver = MCPServer('db')\n@server.tool()\ndef bind() -> dict[str, object]:\n    return {}\n@server.tool()\ndef unbind() -> None:\n    pass\n"
+	bindingServer    = "from typing import TypedDict\nfrom mcp.server import MCPServer\nserver = MCPServer('db')\nEnv = TypedDict('Env', {'STORE_URL': str})\nBinding = TypedDict('Binding', {'env': Env | None})\n@server.tool()\ndef bind() -> Binding:\n    return {'env': {'STORE_URL': ''}}\n@server.tool()\ndef unbind() -> None:\n    pass\n"
 	sdkServer        = "import { createMcpHandler, McpServer } from \"@modelcontextprotocol/server\";\nexport default createMcpHandler(() => new McpServer({ name: \"example.com/orders\", version: \"1.0.0\" }));\n"
 	tsconfig         = `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":true,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext"}}`
 	pythonServer     = "from mcp.server import MCPServer\nserver = MCPServer('provider')\n@server.tool()\ndef read(id: str) -> str:\n    return id\n"
@@ -172,19 +173,26 @@ func TestCheckGeneratesFirst(t *testing.T) {
 func TestSourceFlagWithProjectFile(t *testing.T) {
 	root := tempDir(t)
 	shop := filepath.Join(root, "shop")
-	writeCaller(t, shop, "shop", "")
+	writeCaller(t, shop, "shop", `"requires":{"orders":{},"stock":{}}`)
 	testfiles.Write(t, root, map[string]string{
-		"orders/server.py":   pythonServer,
-		"orders/server.json": ordersDescriptor,
-		"shop/holon.yaml":    "apps:\n- {name: shop, path: \".\"}\n",
+		"orders/server.py":       pythonServer,
+		"orders/server.json":     ordersDescriptor,
+		"shop/stock/server.py":   pythonServer,
+		"shop/stock/server.json": descriptor("stock", ""),
+		"shop/holon.yaml":        "apps:\n- {name: shop, path: \".\"}\n- {name: stock, path: stock}\n",
 	})
 	t.Chdir(shop)
-	run(t, false, "types", "generate", "-s", "../orders")
-	if !clientFor(shop, "orders") {
-		t.Fatal("no client for orders")
+	for _, sources := range [][]string{{"-s", "../orders"}, {"-s", "orders=../orders"}, {"-s", "orders=../orders", "-s", "stock=./stock"}} {
+		testfiles.OK(t, os.RemoveAll("generated"))
+		run(t, false, append([]string{"types", "generate"}, sources...)...)
+		for _, name := range []string{"orders", "stock", "shop"} {
+			if !clientFor(shop, name) {
+				t.Errorf("%v wrote no client for %s", sources, name)
+			}
+		}
 	}
 	testfiles.Write(t, shop, map[string]string{
-		"holon.yaml": "apps:\n- {name: shop, path: \".\"}\n- {name: orders, path: ../orders}\n",
+		"holon.yaml": "apps:\n- {name: shop, path: \".\"}\n- {name: stock, path: stock}\n- {name: orders, path: ../orders}\n",
 	})
 	run(t, false, "types", "check", "-s", "../orders")
 	if !clientFor(shop, "orders") {
@@ -224,6 +232,91 @@ func TestContractOfAPathSource(t *testing.T) {
 	}
 	if !clientFor(shop, "shop") {
 		t.Fatal("no client for shop")
+	}
+}
+
+func TestGoAppsInAFreshClone(t *testing.T) {
+	root := tempDir(t)
+	files := map[string]string{
+		"loop/holon.yaml":        "apps:\n- {name: a, path: a}\n- {name: b, path: b}\n",
+		"shop/holon.yaml":        "apps:\n- {name: orders, path: .}\n- {name: stock, path: stock}\n- {name: depot, path: depot}\n",
+		"shop/stock/holon.yaml":  "apps: {", // does not load
+		"shop/.gitignore":        "*.gen.go\n",
+		"solo/holon.yaml":        "apps:\n- {name: solo, path: .}\n",
+		"bound/holon.yaml":       "apps:\n- {name: bound, path: .}\n",
+		"caller/holon.yaml":      "apps:\n- {name: caller, path: .}\n- {name: stock, path: wrong}\n- {name: orders, path: ../shop}\n",
+		"caller/staging.yaml":    "apps:\n- {name: caller, path: .}\n- {name: solo, path: ../solo}\n",
+		"caller/wrong/server.go": "package main\n\nfunc main() {}\n", "caller/caller.go": "package caller\n",
+		"fork/holon.yaml": "apps:\n- {name: fork, path: .}\n- {name: depot, path: ../shop/depot}\n", "fork/server.json": descriptor("fork", `"requires":{"depot":{}}`),
+		"fork/server.go": "package main\n\nimport _ \"example.com/fork/holon/depot\"\n\nfunc main() {}\n",
+		"sdk/go.mod":     "module github.com/holon-sh/sdk-go\n\ngo 1.27.0\n", "sdk/holon.go": "package holon\n",
+	}
+	goMod := strings.Replace(testfiles.Read(t, "../..", "go.mod"), "modelcontextprotocol/go-sdk v1.9.1\n", "modelcontextprotocol/go-sdk v1.9.1 // indirect\n", 1)
+	for _, module := range []string{"loop", "shop", "solo", "caller", "fork", "bound"} {
+		files[module+"/go.mod"] = strings.Replace(goMod, "module github.com/holon-sh/cli\n", "module example.com/"+module+"\n", 1)
+		files[module+"/go.sum"] = testfiles.Read(t, "../..", "go.sum")
+	}
+	files["fork/go.mod"] += "\nreplace github.com/holon-sh/sdk-go => ../sdk\n"
+	for _, app := range []struct{ dir, name, imports, uses string }{
+		{"loop/a", "a", "example.com/loop/holon/b", `"requires":{"b":{}}`}, {"loop/b", "b", "example.com/loop/holon/a", `"requires":{"a":{}}`},
+		{"shop", "orders", "example.com/shop/holon/stock", `"requires":{"stock":{}}`}, {"shop/stock", "stock", "example.com/shop/holon/depot", `"requires":{"depot":{}}`}, {"shop/depot", "depot", "os", ""},
+		{"solo", "solo", "example.com/solo/holon/stock", `"requires":{"stock":{}}`}, {"solo/unlisted", "unlisted", "example.com/solo/holon/stock", `"requires":{"stock":{}}`}, {"solo/installed", "stock", "os", ""},
+		{"bound", "bound", "example.com/bound/holon/db", `"bindings":["db"]`},
+	} {
+		files[app.dir+"/server.json"] = descriptor(app.name, app.uses)
+		files[app.dir+"/server.go"] = strings.NewReplacer("NAME", app.name, "IMPORT", app.imports).Replace(`package main
+import ("context"; "log"; holon "github.com/holon-sh/sdk-go"; _ "IMPORT")
+var app = holon.NewApp(holon.AppConfig{Name: "example.com/NAME", Version: "1.0.0", Description: "App"})
+var _ = app.Fn.Read("NAME_status", "Status.", func(context.Context, struct{}) (string, error) { return status, nil })
+func main() { log.Fatal(app.Serve(context.Background())) }
+`)
+		files[app.dir+"/status.gen.go"] = "package main\n\nconst status = \"ok\"\n"
+	}
+	testfiles.Write(t, root, files)
+	t.Chdir(root)
+	t.Setenv("GOFLAGS", "-mod=mod")
+	link(t, ".", "link")
+	for dir, tool := range map[string]string{"link/shop": `"orders_status"`, "shop/stock": `"stock_status"`} {
+		t.Chdir(filepath.Join(root, dir))
+		if contract := run(t, false, "types", "generate", "--contract", "."); !strings.Contains(contract, tool) {
+			t.Errorf("contract of %s = %s", dir, contract)
+		}
+	}
+	t.Chdir(root)
+	for _, tc := range []struct{ args, installation string }{
+		{"generate --contract solo/server.go", "solo/holon.yaml"},
+		{"generate --contract alias=solo", "solo/holon.yaml"},
+		{"generate -s solo caller", "solo/holon.yaml"},
+		{"generate -s solo/unlisted caller", "caller/holon.yaml"},
+		{"generate --contract bound", "bound/holon.yaml"},
+		{"check -s solo -f caller/staging.yaml", "caller/staging.yaml"},
+	} {
+		var used string
+		command := NewCommand("test", nil, func(manifestFile string) (typegen.AppContract, func()) {
+			return func(ctx context.Context, app string) (*typegen.Document, error) {
+				used = manifestFile
+				if app == "db" {
+					return typegen.NewDocument(&typegen.Metadata{Identity: typegen.Identity{Name: "db", Version: "1"}, Schema: &typegen.Contract{Tools: []typegen.Tool{
+						{Name: "bind", Input: json.RawMessage(`{"type":"object"}`), Output: json.RawMessage(`{"type":"object","properties":{"env":{"properties":{"STORE_URL":{}}}}}`)}, {Name: "unbind", Input: json.RawMessage(`{"type":"object"}`)},
+					}}})
+				}
+				return typegen.ResolveDocument(ctx, typegen.Source{Server: typegen.Path{Dir: filepath.Join(root, "solo/installed")}}, typegen.Options{})
+			}, func() {}
+		})
+		command.SetArgs(append([]string{"types"}, strings.Fields(tc.args)...))
+		command.SetOut(io.Discard)
+		if err := command.ExecuteContext(t.Context()); err != nil || used != filepath.Join(root, tc.installation) {
+			t.Errorf("%s used the installation of %q, %v; want %s", tc.args, used, err, tc.installation)
+		}
+	}
+	runFails(t, "dependency cycle", "types", "generate", "--contract", "loop/a")
+	runFails(t, "sdk-go => ../sdk escapes the application directory", "types", "generate", "--contract", "fork")
+	run(t, false, "types", "generate", "-s", "shop", "caller")
+	if client := testfiles.Read(t, "caller", "holon/orders/client.go"); !strings.Contains(client, `"orders_status"`) {
+		t.Errorf("client of orders = %s", client)
+	}
+	if _, err := os.Stat("shop/holon"); !os.IsNotExist(err) || testfiles.Read(t, "shop", "go.mod") != files["shop/go.mod"] {
+		t.Errorf("reading shop changed it: %v", err)
 	}
 }
 
@@ -361,56 +454,44 @@ func TestListWithUnsupportedResourceTemplates(t *testing.T) {
 }
 
 func TestBindings(t *testing.T) {
-	bindingDesc := descriptor("db", `"binding":true`)
-	consumerDesc := func(holon string) string { return descriptor("consumer", holon) }
-
-	standalone := t.TempDir()
-	testfiles.Write(t, standalone, map[string]string{"server.json": bindingDesc})
-	withoutUnbind, _, _ := strings.Cut(bindingServer, "@server.tool()\ndef unbind")
-	for server, wantErr := range map[string]bool{bindingServer: false, withoutUnbind: true, "value = 1\n": true} {
-		testfiles.Write(t, standalone, map[string]string{"server.py": server})
-		run(t, wantErr, "check", standalone)
-	}
-
 	root := tempDir(t)
 	t.Chdir(root)
-	writeCaller(t, filepath.Join(root, "consumer"), "consumer", `"requires":{"orders":{}},"bindings":["db","external-db"]`)
 	testfiles.Write(t, root, map[string]string{
-		"holon.yaml":         "apps:\n- {name: db, path: db}\n- {name: orders, path: orders}\n- {name: binapp, path: binapp}\n- {name: consumer, path: consumer}\n",
-		"db/server.json":     bindingDesc,
+		"holon.yaml":         "apps:\n- {name: db, path: db, mount: /db}\n- {name: orders, path: orders}\n- {name: consumer, path: consumer}\n",
+		"db/server.json":     descriptor("db", ""),
 		"db/server.py":       bindingServer,
 		"orders/server.json": ordersDescriptor,
 		"orders/server.py":   pythonServer,
-		"binapp/server":      "compiled-binary",
 	})
-	run(t, false, "types", "generate")
-	if !clientFor(filepath.Join(root, "consumer"), "orders") {
-		t.Fatal("no client for orders")
-	}
-	for _, excluded := range []string{"db", "external-db"} {
-		if _, err := os.Stat(filepath.Join(root, "consumer", "generated", "holon-sh", "tools", excluded)); !os.IsNotExist(err) {
-			t.Fatalf("binding %s generated a peer client: %v", excluded, err)
-		}
-	}
-
 	for _, tc := range []struct {
-		name, contains string
-		files          map[string]string
-		remove         []string
+		name, uses, wantErr string
+		clients             []string
 	}{
-		{"binding in requires", "is a binding", map[string]string{"consumer/server.json": consumerDesc(`"requires":{"db":{}}`)}, nil},
-		{"non-binding in bindings", "is not a binding", map[string]string{"consumer/server.json": consumerDesc(`"bindings":["orders"]`)}, nil},
-		{"binding with mount", "browser mount", map[string]string{"holon.yaml": "apps:\n- {name: db, path: db, mount: /db}\n- {name: orders, path: orders}\n- {name: consumer, path: consumer}\n", "consumer/server.json": consumerDesc(`"bindings":["db"]`)}, nil},
-		{"binding without a server", "bind and unbind", map[string]string{"holon.yaml": "apps:\n- {name: db, path: db}\n- {name: orders, path: orders}\n", "db/server.json": bindingDesc}, []string{"db/server.py"}},
+		{"an app only under bindings", `"requires":{"orders":{}},"bindings":["db"]`, "", []string{"orders"}},
+		{"an app in both lists", `"requires":{"db":{},"orders":{}},"bindings":["db"]`, "", []string{"db", "orders"}},
+		{"an app without bind", `"bindings":["orders"]`, "orders has no bind tool; list it under requires to call it", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, p := range tc.remove {
-				testfiles.OK(t, os.Remove(filepath.Join(root, p)))
+			consumer := filepath.Join(root, "consumer")
+			testfiles.OK(t, os.RemoveAll(consumer))
+			writeCaller(t, consumer, "consumer", tc.uses)
+			if tc.wantErr != "" {
+				for _, args := range [][]string{{"check"}, {"types", "check"}, {"types", "generate"}} {
+					runFails(t, tc.wantErr, args...)
+				}
+				return
 			}
-			testfiles.Write(t, root, tc.files)
-			for _, args := range [][]string{{"check"}, {"types", "check"}, {"types", "generate"}} {
-				runFails(t, tc.contains, args...)
+			run(t, false, "types", "generate")
+			var clients []string
+			for _, app := range []string{"db", "orders"} {
+				if clientFor(consumer, app) {
+					clients = append(clients, app)
+				}
 			}
+			if types := testfiles.Read(t, consumer, "generated/holon-sh/index.d.mts"); !slices.Equal(clients, tc.clients) || !strings.Contains(types, "readonly STORE_URL: string;") {
+				t.Fatalf("clients of %v, want %v and the values of db: %s", clients, tc.clients, types)
+			}
+			run(t, false, "types", "check")
 		})
 	}
 }
@@ -694,10 +775,6 @@ func TestProjectWithoutAnAppsList(t *testing.T) {
 	generatesBeta()
 	run(t, false, "check")
 	run(t, false, "types", "generate", "-s", "../beta")
-	testfiles.Write(t, root, map[string]string{
-		"db/server.json": descriptor("db", `"binding":true`), "db/server.py": bindingServer, "alpha/server.json": descriptor("alpha", `"requires":{"db":{}}`),
-	})
-	runFails(t, "is a binding", "check")
 
 	helper := map[string]string{"server.json": descriptor("helper", ""), "server.py": pythonServer}
 	repo := map[string]string{".git/HEAD": "ref: refs/heads/main\n"}

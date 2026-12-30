@@ -23,6 +23,7 @@ import (
 
 	"github.com/gofrs/flock"
 	bridgeproxy "github.com/holon-sh/mcp-bridge/proxy"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/opencontainers/go-digest"
 	"golang.org/x/oauth2"
@@ -112,20 +113,21 @@ type authState struct {
 }
 
 func credentialTarget(info *protocol.OAuthInfo) protocol.OAuthInfo {
-	return protocol.OAuthInfo{Issuer: info.Issuer, AdminAudience: info.AdminAudience, CLIClientID: info.CLIClientID}
+	return protocol.OAuthInfo{Issuer: info.Issuer, CLIClientID: info.CLIClientID}
 }
 
 type Client struct {
-	hookSent    map[string]time.Time
 	machine     *clientcredentials.Config
 	assertion   func(context.Context) (string, error)
 	output      io.Writer
 	interactive bool
 	mu          sync.Mutex
-	sessions    sync.Map
+	controlMu   sync.Mutex
+	session     *mcp.ClientSession
 	state       authState
 	statePath   string
 	baseURL     string
+	console     string
 	httpClient  *http.Client
 	info        protocol.Info
 }
@@ -135,37 +137,25 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := manager.connect(ctx, protocol.DevHost); err != nil {
-		return nil, err
-	}
-	return manager, nil
+	return manager, manager.connect(ctx)
 }
 
-func (m *Client) connect(ctx context.Context, host protocol.Host) error {
+func (m *Client) connect(ctx context.Context) error {
 	if _, err := fmt.Fprintf(m.output, "Running against %s\n", m.baseURL); err != nil {
 		return err
 	}
 	var info protocol.Info
-	for {
-		err := m.sendJSON(ctx, host, protocol.APIPathInfo, "", nil, &info)
-		if err == nil {
-			break
-		}
-		failure, ok := errors.AsType[*httpError](err)
-		if ok && host != protocol.BaseHost {
-			host = protocol.BaseHost
-			continue
-		}
-		if ok && failure.MovedTo != "" {
-			return fmt.Errorf("this installation moved to %s; run holon login %s", failure.MovedTo, failure.MovedTo)
-		}
+	err := m.send(ctx, http.MethodGet, m.baseURL+protocol.APIPathInfo, "", "", nil, 0, defaultHTTPTimeout, maxHTTPBody, &info)
+	if failure, ok := errors.AsType[*httpError](err); ok && failure.MovedTo != "" {
+		return fmt.Errorf("this installation moved to %s; run holon login %s", failure.MovedTo, failure.MovedTo)
+	}
+	if errors.Is(err, errMalformedResponse) {
+		return fmt.Errorf("this CLI does not support the version of Holon at %s; upgrade the installation, or run holon update if the CLI is older", m.baseURL)
+	}
+	if err = cmp.Or(err, validateInfo(info)); err != nil {
 		return err
 	}
-	if err := validateInfo(info); err != nil {
-		return err
-	}
-	expectedAdmin, _ := protocol.HostOrigin(m.baseURL, protocol.AdminHost, "")
-	if info.Installation.Origin != m.baseURL || info.Installation.Validate() != nil || info.OAuth != nil && info.OAuth.AdminAudience != expectedAdmin {
+	if info.Installation.Origin != m.baseURL || info.Installation.Validate() != nil {
 		return errMalformedResponse
 	}
 	if m.machine != nil && m.assertion == nil && info.OAuth == nil {
@@ -188,7 +178,7 @@ func (m *Client) oauthCtx(ctx context.Context) context.Context {
 func newLocalAuthManager(config ClientConfig) (*Client, error) {
 	manager := &Client{
 		state: authState{Access: map[string]*oauth2.Token{}}, output: cmp.Or(config.Output, io.Discard),
-		interactive: config.Interactive, hookSent: map[string]time.Time{},
+		interactive: config.Interactive,
 	}
 	id, hasID := os.LookupEnv("HOLON_CLIENT_ID")
 	secret, hasSecret := os.LookupEnv("HOLON_CLIENT_SECRET")
@@ -216,7 +206,7 @@ func newLocalAuthManager(config ClientConfig) (*Client, error) {
 	}
 	client := *cmp.Or(config.HTTPClient, http.DefaultClient)
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	manager.baseURL, manager.httpClient = origin, &client
+	manager.baseURL, manager.console, manager.httpClient = origin, protocol.ConsoleOrigin(origin), &client
 	manager.statePath = filepath.Join(dir, "remotes", digest.FromBytes([]byte(origin)).Encoded()+".tokens.json")
 	return manager, nil
 }
@@ -320,7 +310,7 @@ func (m *Client) readState() (authState, error) {
 		return authState{}, err
 	}
 	var state authState
-	if err := protocol.DecodeJSONFields(data, &state, "oauth"); err != nil {
+	if err := json.Unmarshal(data, &state); err != nil {
 		return authState{}, errReauthenticationRequired
 	}
 	if state.Version == "" {
@@ -583,7 +573,7 @@ func (m *Client) bearerToken(ctx context.Context, audience string) (string, erro
 	if m.info.OAuth == nil {
 		return "", nil
 	}
-	token, err := m.resourceToken(ctx, cmp.Or(audience, m.info.OAuth.AdminAudience))
+	token, err := m.resourceToken(ctx, audience)
 	if err != nil {
 		return "", err
 	}
@@ -678,14 +668,10 @@ func (config ClientConfig) AppToken(ctx context.Context, resource string) (strin
 	if err != nil {
 		return "", err
 	}
-	host, _, ours := protocol.ParseHost(manager.baseURL, endpoint.Host)
-	if !ours || endpoint.Scheme != "https" {
+	if _, _, ours := protocol.ParseHost(manager.baseURL, endpoint.Host); !ours || endpoint.Scheme != "https" {
 		return "", nil
 	}
-	if host == protocol.SessionHost {
-		host = protocol.BaseHost
-	}
-	if err := manager.connect(ctx, host); err != nil {
+	if err := manager.connect(ctx); err != nil {
 		return "", err
 	}
 	return manager.bearerToken(ctx, resource)
@@ -700,9 +686,7 @@ func (config ClientConfig) AppContracts(manifestFile string) (typegen.AppContrac
 		once.Do(func() {
 			cfg := config
 			cfg.file, cfg.noManifest = manifestFile, manifestFile == ""
-			if manager, initErr = newLocalAuthManager(cfg); initErr == nil {
-				initErr = manager.connect(ctx, protocol.AdminHost)
-			}
+			manager, initErr = NewClient(ctx, cfg)
 		})
 		if initErr != nil {
 			return nil, fmt.Errorf("%w; make %s a path app in holon.yaml, name its source with -s, or give it a published version or url in server.json", initErr, app)
@@ -810,24 +794,14 @@ func httpFailure(req *http.Request, response *http.Response, data []byte, token 
 	return failure
 }
 
-// sendJSON posts body as JSON, or sends a GET without one.
-func (m *Client) sendJSON(ctx context.Context, host protocol.Host, path, token string, body, result any) error {
-	if body == nil {
-		return m.send(ctx, host, http.MethodGet, path, token, "", nil, 0, defaultHTTPTimeout, maxHTTPBody, result)
-	}
-	data, _ := json.Marshal(body)
-	return m.send(ctx, host, http.MethodPost, path, token, protocol.MIMEApplicationJSON, bytes.NewReader(data), int64(len(data)), 5*time.Minute, maxHTTPBody, result)
-}
-
-func (m *Client) send(ctx context.Context, host protocol.Host, method, endpoint, token, contentType string, body io.Reader, contentLength int64, timeout time.Duration, maxBytes int64, result any) error {
+func (m *Client) send(ctx context.Context, method, endpoint, token, contentType string, body io.Reader, contentLength int64, timeout time.Duration, maxBytes int64, result any) error {
 	client := *m.httpClient
 	if method == http.MethodPost {
 		client.Timeout = 0
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	origin, _ := protocol.HostOrigin(m.baseURL, host, "")
-	request, err := http.NewRequestWithContext(reqCtx, method, origin+endpoint, body)
+	request, err := http.NewRequestWithContext(reqCtx, method, endpoint, body)
 	if err != nil {
 		return err
 	}
@@ -838,7 +812,7 @@ func (m *Client) send(ctx context.Context, host protocol.Host, method, endpoint,
 	if uid := m.info.Installation.UID; uid != "" {
 		request.Header.Set(protocol.HeaderInstallationUID, uid)
 	}
-	response, err := client.Do(clientutil.Bearer(request, origin, token))
+	response, err := client.Do(clientutil.Bearer(request, m.console, token))
 	if err != nil {
 		return cmp.Or(ctx.Err(), reqCtx.Err(), err)
 	}
@@ -859,15 +833,15 @@ func (m *Client) send(ctx context.Context, host protocol.Host, method, endpoint,
 
 type bearerKey struct{}
 
-func (m *Client) Call(ctx context.Context, host protocol.Host, tool string, input, output any) error {
-	token, err := m.bearerToken(ctx, "")
+func (m *Client) Call(ctx context.Context, tool string, input, output any) error {
+	token, err := m.bearerToken(ctx, m.console)
 	if err != nil {
 		return err
 	}
-	return m.callTool(ctx, token, host, tool, input, output)
+	return m.callTool(ctx, token, tool, input, output)
 }
 
-func (m *Client) callTool(ctx context.Context, token string, host protocol.Host, tool string, input, output any) error {
+func (m *Client) callTool(ctx context.Context, token, tool string, input, output any) error {
 	data, err := json.Marshal(input)
 	if err != nil {
 		return err
@@ -884,12 +858,16 @@ func (m *Client) callTool(ctx context.Context, token string, host protocol.Host,
 	}
 	ctx, cancel := context.WithTimeout(context.WithValue(ctx, bearerKey{}, token), timeout)
 	defer cancel()
-	session, err := m.control(ctx, host)
+	session, err := m.control(ctx)
 	if err != nil {
 		return err
 	}
 	result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: json.RawMessage(data)})
 	if err != nil {
+		if wire, ok := errors.AsType[*jsonrpc.Error](err); ok && token != "" &&
+			(strings.Contains(wire.Message, token) || strings.Contains(string(wire.Data), token)) {
+			return errMalformedResponse
+		}
 		return err
 	}
 	encoded, err := json.Marshal(result.StructuredContent)
@@ -911,23 +889,29 @@ func (m *Client) callTool(ctx context.Context, token string, host protocol.Host,
 	return nil
 }
 
-func (m *Client) control(ctx context.Context, host protocol.Host) (*mcp.ClientSession, error) {
-	if session, ok := m.sessions.Load(host); ok {
-		return session.(*mcp.ClientSession), nil
+func (m *Client) control(ctx context.Context) (_ *mcp.ClientSession, err error) {
+	m.controlMu.Lock()
+	defer m.controlMu.Unlock()
+	if m.session != nil {
+		return m.session, nil
 	}
-	origin, _ := protocol.HostOrigin(m.baseURL, host, "")
-	client := *m.httpClient
+	client := *m.clientWithTimeout(0)
+	const maxBody = 2*typegen.MaxContractBytes + maxHTTPBody
 	base := cmp.Or(client.Transport, http.DefaultTransport)
 	client.Transport = clientutil.RoundTripFunc(func(request *http.Request) (*http.Response, error) {
+		if request.Header.Get(bridgeproxy.HeaderMethod) == "notifications/cancelled" {
+			_ = request.Body.Close()
+			return &http.Response{StatusCode: http.StatusAccepted, Body: http.NoBody}, nil
+		}
 		token, _ := request.Context().Value(bearerKey{}).(string)
-		request = clientutil.Bearer(request, origin, token)
+		request = clientutil.Bearer(request, m.console, token)
 		request.Header.Set(protocol.HeaderInstallationUID, m.info.Installation.UID)
 		response, err := base.RoundTrip(request)
 		if err != nil {
 			return nil, err
 		}
-		defer response.Body.Close()
-		data, err := clientutil.ReadLimited(response.Body, 2*typegen.MaxContractBytes+maxHTTPBody)
+		data, err := clientutil.ReadLimited(response.Body, maxBody)
+		_ = response.Body.Close()
 		if err != nil {
 			return nil, err
 		}
@@ -937,26 +921,35 @@ func (m *Client) control(ctx context.Context, host protocol.Host) (*mcp.ClientSe
 		response.Body = io.NopCloser(bytes.NewReader(data))
 		return response, nil
 	})
-	session, err := mcp.NewClient(&mcp.Implementation{Name: "holon", Version: "cli"}, nil).Connect(ctx,
-		&mcp.StreamableClientTransport{Endpoint: origin + protocol.MCPPath, HTTPClient: &client, DisableStandaloneSSE: true},
+	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "holon", Version: "cli"}, &mcp.ClientOptions{
+		Capabilities:   &mcp.ClientCapabilities{},
+		MultiRoundTrip: &mcp.MultiRoundTripOptions{Disabled: true},
+	})
+	mcpClient.AddSendingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
+			if method == bridgeproxy.MethodDiscover {
+				return &mcp.DiscoverResult{SupportedVersions: []string{bridgeproxy.CurrentVersion}}, nil
+			}
+			return next(ctx, method, request)
+		}
+	})
+	m.session, err = mcpClient.Connect(ctx,
+		&mcp.StreamableClientTransport{
+			Endpoint: m.console + protocol.MCPPath, HTTPClient: &client,
+			DisableStandaloneSSE: true, MaxRetries: -1, MaxEventSize: maxBody,
+		},
 		&mcp.ClientSessionOptions{ProtocolVersion: bridgeproxy.CurrentVersion})
-	if err != nil {
-		return nil, err
-	}
-	shared, raced := m.sessions.LoadOrStore(host, session)
-	if raced {
-		_ = session.Close()
-	}
-	return shared.(*mcp.ClientSession), nil
+	return m.session, err
 }
 
-// Close ends the client's MCP sessions; a later call opens a new one.
+// Close ends the client's MCP session; a later call opens a new one.
 func (m *Client) Close() {
-	m.sessions.Range(func(host, session any) bool {
-		m.sessions.Delete(host)
-		_ = session.(*mcp.ClientSession).Close()
-		return true
-	})
+	m.controlMu.Lock()
+	defer m.controlMu.Unlock()
+	if m.session != nil {
+		_ = m.session.Close()
+		m.session = nil
+	}
 }
 
 func responseError(data []byte, token string, status int) (string, string) {

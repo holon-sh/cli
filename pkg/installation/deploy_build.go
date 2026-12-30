@@ -36,7 +36,7 @@ func deploySources(ctx context.Context, apps []manifestApp, deployed []protocol.
 		if consumer, err := pathAppConsumer(*app); err != nil {
 			return err
 		} else if consumer != nil {
-			for _, name := range app.resolved.Requires {
+			for _, name := range app.uses() {
 				typed[name] = true
 			}
 		}
@@ -93,7 +93,7 @@ func deploySources(ctx context.Context, apps []manifestApp, deployed []protocol.
 	for remaining := slices.Sorted(maps.Keys(sources)); len(remaining) > 0; {
 		var wave, next []string
 		for _, name := range remaining {
-			if slices.ContainsFunc(sources[name].app.resolved.Requires, func(req string) bool { return sources[req] != nil && !built[req] }) {
+			if slices.ContainsFunc(sources[name].app.uses(), func(req string) bool { return sources[req] != nil && !built[req] }) {
 				next = append(next, name)
 			} else {
 				wave = append(wave, name)
@@ -175,7 +175,7 @@ func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, 
 		}
 	}
 	mu.Lock()
-	for _, req := range app.resolved.Requires {
+	for _, req := range app.uses() {
 		if doc := docs[req]; doc != nil {
 			if spec.Dependencies == nil {
 				spec.Dependencies = map[string]json.RawMessage{}
@@ -186,11 +186,11 @@ func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, 
 	mu.Unlock()
 
 	buildDone := upload.output.measure(app.Name, "build")
-	token, err := upload.manager.bearerToken(ctx, "")
+	token, err := upload.manager.bearerToken(ctx, upload.manager.console)
 	var res runtimecontract.BuildResult
 	if err == nil {
 		body, _ := json.Marshal(spec)
-		err = upload.manager.send(ctx, upload.host, http.MethodPost, runtimecontract.BuildsPath, token, protocol.MIMEApplicationJSON, bytes.NewReader(body), int64(len(body)), 15*time.Minute, int64(3*typegen.MaxContractBytes+maxHTTPBody), &res)
+		err = upload.manager.send(ctx, http.MethodPost, upload.manager.console+runtimecontract.BuildsPath, token, protocol.MIMEApplicationJSON, bytes.NewReader(body), int64(len(body)), 15*time.Minute, int64(3*typegen.MaxContractBytes+maxHTTPBody), &res)
 	}
 	buildDone()
 	if failure, ok := errors.AsType[*httpError](err); ok && failure.Message != "" {
@@ -215,19 +215,12 @@ func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, 
 		if err != nil {
 			return fmt.Errorf("%s: invalid build contract: %w", app.Name, err)
 		}
-		if app.resolved.Binding {
-			if err := typegen.ValidateBinding(doc.Schema); err != nil {
-				return fmt.Errorf("%s: %w", app.Name, err)
-			}
-		}
 		if app.resolved.descriptor == nil && doc.Identity.Name != "" {
 			app.resolved.descriptor = &mcpregistry.Descriptor{Name: doc.Identity.Name, Version: doc.Identity.Version}
 		}
 		mu.Lock()
 		docs[app.Name] = doc
 		mu.Unlock()
-	} else if app.resolved.Binding {
-		return fmt.Errorf("%s: %w", app.Name, typegen.ValidateBinding(nil))
 	}
 
 	app.resolved.Image, err = upload.push(ctx, *app, func(repository *remote.Repository) (ocispec.Descriptor, error) {
@@ -251,7 +244,7 @@ func inspectExternalDependencies(ctx context.Context, options buildOptions, depe
 	}
 	var session protocol.SessionResponse
 	created := options.output.measure("dependency inspection", "create")
-	err = options.manager.Call(ctx, protocol.DevHost, protocol.ToolCreateSession, request, &session)
+	err = options.manager.Call(ctx, protocol.ToolCreateSession, request, &session)
 	created()
 	if err != nil {
 		return nil, nil, err
@@ -259,7 +252,7 @@ func inspectExternalDependencies(ctx context.Context, options buildOptions, depe
 	defer func() {
 		err = errors.Join(err, deleteSessionWithTimeout(ctx, options.manager, session.Name, session.UID, time.Minute))
 	}()
-	if session, err = waitSessionReady(ctx, options.manager, session, options.output); err != nil {
+	if session, err = waitSessionReady(ctx, options.manager, session, options.output, request.Apps); err != nil {
 		return nil, nil, err
 	}
 	docs := make(map[string]*typegen.Document, len(dependencies))

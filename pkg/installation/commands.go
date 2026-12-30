@@ -79,7 +79,7 @@ func newCommands(config commandConfig) []*cobra.Command {
 					}
 					if manager.info.OAuth != nil {
 						var caller protocol.Caller
-						if err := manager.Call(cmd.Context(), protocol.DevHost, protocol.ToolGetIdentity, struct{}{}, &caller); err != nil {
+						if err := manager.Call(cmd.Context(), protocol.ToolGetIdentity, struct{}{}, &caller); err != nil {
 							return err
 						}
 						var who string
@@ -201,35 +201,35 @@ func newDevCommand(config *commandConfig) *cobra.Command {
 }
 
 func newLogsCommand(config *commandConfig) *cobra.Command {
-	var since string
+	var request logsRequest
 	var follow bool
 	cmd := withScope(&cobra.Command{
 		Use: "logs [APP]", Short: "Show what apps write to stdout and stderr, and each MCP call", Args: cobra.MaximumNArgs(1),
 		Long:    "Show what an app, or every app, writes to stdout and stderr, with Holon's record of each MCP call. " + singleDevelopmentSession,
-		Example: "  # The development session's logs\n  holon logs chat\n\n  # Production, from the last hour on, then as they arrive\n  holon logs chat --env prod --since 1h -f\n\n  # Every app in one development session\n  holon logs --session my-session",
+		Example: "  # The development session's logs\n  holon logs chat\n\n  # Production, from the last hour on, then as they arrive\n  holon logs chat --env prod --since 1h -f\n\n  # Filter by trace ID or substring\n  holon logs chat --trace 0123456789abcdef0123456789abcdef --text timeout\n\n  # Every app in one development session\n  holon logs --session my-session",
 	}, func(cmd *cobra.Command, _ []string, scope configurationScope) error {
+		if request.Limit < 1 {
+			return errors.New("--limit must be at least 1")
+		}
 		return withClient(cmd, config, func(manager *Client) error {
-			input := protocol.SessionLogsRequest{Session: string(scope), App: cmd.Flags().Arg(0), Since: since}
+			request.Session, request.App = string(scope), cmd.Flags().Arg(0)
 			if scope == "" {
-				session, err := developmentSession(cmd.Context(), manager, input.App)
+				session, err := developmentSession(cmd.Context(), manager, request.App)
 				if err != nil {
 					return err
 				}
-				input.Session = session.Name
+				request.Session = session.Name
 			}
-			if follow {
-				return manager.StreamLogs(cmd.Context(), input, cmd.OutOrStdout())
-			}
-			var logs protocol.SessionLogs
-			if err := manager.Call(cmd.Context(), ControlPlane(input.Session), protocol.ToolGetLogs, input, &logs); err != nil {
-				return err
-			}
-			_, err := writeLogs(cmd.OutOrStdout(), logs.Records, nil)
-			return err
+			return manager.logs(cmd.Context(), request, follow, cmd.OutOrStdout(), cmd.ErrOrStderr())
 		})
 	})
-	cmd.Flags().StringVar(&since, "since", "", "Start this duration ago or at this RFC 3339 time (default 15m)")
+	cmd.Flags().StringVar(&request.Since, "since", "", "Start this duration ago or at this RFC 3339 time (default 15m)")
+	cmd.Flags().StringVar(&request.Before, "before", "", "Read records strictly before this RFC 3339 time")
+	cmd.Flags().IntVar(&request.Limit, "limit", maxLogPage, "Maximum number of log records to return")
+	cmd.Flags().StringVar(&request.TraceID, "trace", "", "Show only records for this trace ID")
+	cmd.Flags().StringVar(&request.Text, "text", "", "Show only records whose body contains this text")
 	cmd.Flags().BoolVarP(&follow, "follow", "f", false, "Keep showing logs as they arrive")
+	cmd.MarkFlagsMutuallyExclusive("follow", "before")
 	return cmd
 }
 
@@ -263,13 +263,6 @@ func withScope(cmd *cobra.Command, run func(*cobra.Command, []string, configurat
 	return cmd
 }
 
-func (scope configurationScope) session() string {
-	if scope == protocol.ProductionName {
-		return ""
-	}
-	return string(scope)
-}
-
 func (scope configurationScope) label() string {
 	switch scope {
 	case protocol.ProductionName:
@@ -291,7 +284,7 @@ func newValuesCommand(config *commandConfig, kind, sample string, set *cobra.Com
 			if !protocol.ValidEnvName(variable) {
 				return fmt.Errorf("invalid variable name %q", variable)
 			}
-			req := protocol.VariableRequest{Session: scope.session(), Apps: []string{app}, Kind: kind, Variable: variable}
+			req := protocol.VariableRequest{Session: string(scope), Apps: []string{app}, Kind: kind, Variable: variable}
 			var input any = req
 			tool, verb := protocol.ToolDeleteValue, "Deleted"
 			if value != nil {
@@ -305,10 +298,10 @@ func newValuesCommand(config *commandConfig, kind, sample string, set *cobra.Com
 				input, tool, verb = protocol.SetValueRequest{VariableRequest: req, Value: &v}, protocol.ToolSetValue, "Stored"
 			}
 			return withClient(cmd, config, func(manager *Client) error {
-				if err := manager.Call(cmd.Context(), ControlPlane(string(scope)), tool, input, &struct{}{}); err != nil {
+				if err := manager.Call(cmd.Context(), tool, input, &struct{}{}); err != nil {
 					return err
 				}
-				_, err := fmt.Fprintf(cmd.OutOrStdout(), "%s %s %s for %s in %s on %s. Deployments pick this up on their next deploy.\n",
+				_, err := fmt.Fprintf(cmd.OutOrStdout(), "%s %s %s for %s in %s on %s. Apps pick this up on their next deploy or the next time holon dev starts.\n",
 					verb, kind, variable, app, scope.label(), manager.baseURL)
 				return err
 			})
@@ -323,7 +316,7 @@ func newValuesCommand(config *commandConfig, kind, sample string, set *cobra.Com
 		}
 		return withClient(cmd, config, func(manager *Client) error {
 			var listed protocol.ConfigValues
-			if err := manager.Call(cmd.Context(), ControlPlane(string(scope)), protocol.ToolListValues, struct{}{}, &listed); err != nil {
+			if err := manager.Call(cmd.Context(), protocol.ToolListValues, protocol.SessionRequest{Session: string(scope)}, &listed); err != nil {
 				return err
 			}
 			row := func(cols ...string) string {
@@ -339,8 +332,8 @@ func newValuesCommand(config *commandConfig, kind, sample string, set *cobra.Com
 			}
 			return writeTable(cmd.OutOrStdout(), row("SCOPE", "APP", "VARIABLE", "VALUE", "UPDATED", "UPDATED BY"), func(table io.Writer) {
 				for _, v := range listed.Values {
-					if v.Kind == kind && (len(args) == 0 || slices.Contains(v.Apps, args[0])) && (scope == "" || v.Session == scope.session()) {
-						_, _ = fmt.Fprintln(table, row(cmp.Or(v.Session, string(scope), "development"), cmp.Or(strings.Join(v.Apps, ","), "-"), v.Variable, *cmp.Or(v.Value, new("")), cmp.Or(v.UpdatedAt, "-"), cmp.Or(v.UpdatedBy, "-")))
+					if v.Kind == kind && (len(args) == 0 || slices.Contains(v.Apps, args[0])) {
+						_, _ = fmt.Fprintln(table, row(cmp.Or(v.Session, "development"), cmp.Or(strings.Join(v.Apps, ","), "-"), v.Variable, *cmp.Or(v.Value, new("")), cmp.Or(v.UpdatedAt, "-"), cmp.Or(v.UpdatedBy, "-")))
 					}
 				}
 			})
@@ -407,7 +400,7 @@ func withProgress(cmd *cobra.Command, config *commandConfig, message string) *co
 		config.output, config.Auth.Output = output, output
 		cmd.SetOut(renderedOut)
 		cmd.SetErr(output)
-		defer func() { output.finish(errors.Join(result, cmd.Context().Err()), message) }()
+		defer func() { output.finish(cmp.Or(result, cmd.Context().Err()), message) }()
 		return run(cmd, args)
 	}
 	return cmd
@@ -436,7 +429,8 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 				}
 				accepted, err := target.replace(cmd.Context(), manager, []protocol.App{}, args...)
 				if err == nil {
-					_, err = waitSessionReady(cmd.Context(), manager, accepted, config.output, args[0])
+					_, err = waitSessionReady(cmd.Context(), manager, accepted, config.output, []protocol.App{target.app})
+					err = updateError(err)
 				}
 				if err != nil {
 					return err
@@ -531,7 +525,7 @@ func newMemoryCommand(config *commandConfig) *cobra.Command {
 				return errors.New("the memory is empty; holon memory delete returns an app to the default")
 			}
 			return withClient(cmd, config, func(manager *Client) error {
-				if err := manager.Call(cmd.Context(), protocol.DevHost, "set_app_memory", input, &struct{}{}); err != nil {
+				if err := manager.Call(cmd.Context(), "set_app_memory", input, &struct{}{}); err != nil {
 					return err
 				}
 				_, err := fmt.Fprintf(cmd.OutOrStdout(), "%s has %s memory in every development session on %s. Sessions that run it restart it.\n",
@@ -615,9 +609,6 @@ func newAccessCommand(config *commandConfig) *cobra.Command {
 func updateAccess(cmd *cobra.Command, config *commandConfig, scope configurationScope, target string, change func(*protocol.AppAccess, string) error) error {
 	name, tool, _ := strings.Cut(target, "/")
 	return withSessionApp(cmd, config, scope, name, func(manager *Client, t sessionTarget) error {
-		if t.app.Binding {
-			return fmt.Errorf("%s is a binding and admits only the platform controller", name)
-		}
 		access := *t.app.Access
 		access.Tools = maps.Clone(access.Tools)
 		if err := change(&access, tool); err != nil {
@@ -672,13 +663,13 @@ func runEgress(cmd *cobra.Command, config *commandConfig, app string, policy *pr
 	}
 	return withClient(cmd, config, func(client *Client) error {
 		var result protocol.EgressResponse
-		err := client.Call(cmd.Context(), protocol.AdminHost, protocol.ToolGetEgress, protocol.EgressRequest{App: app}, &result)
+		err := client.Call(cmd.Context(), protocol.ToolGetEgress, protocol.EgressRequest{App: app}, &result)
 		if err == nil && policy != nil {
 			input := protocol.SetEgressRequest{
 				App: app, Policy: *policy, ExpectedRevision: result.Revision, CreateOnly: result.Revision == "",
 			}
 			result = protocol.EgressResponse{}
-			err = client.Call(cmd.Context(), protocol.AdminHost, protocol.ToolSetEgress, input, &result)
+			err = client.Call(cmd.Context(), protocol.ToolSetEgress, input, &result)
 		}
 		if err != nil {
 			return err
@@ -745,8 +736,8 @@ func scopeSessions(ctx context.Context, manager *Client, scope configurationScop
 	var list struct {
 		Items []sessionAnswer `json:"items"`
 	}
-	err := manager.Call(ctx, protocol.DevHost, protocol.ToolListSessions, struct{}{}, &list)
-	return list.Items, err
+	err := manager.Call(ctx, protocol.ToolListSessions, struct{}{}, &list)
+	return slices.DeleteFunc(list.Items, func(s sessionAnswer) bool { return s.Name == protocol.ProductionName }), err
 }
 
 // developmentSession returns the one development session that runs app or, for an empty app, the only session.

@@ -18,7 +18,6 @@ import (
 const (
 	mediaType       = "application/vnd.holon.app-build.v1+json"
 	indexType       = "application/vnd.holon.app-build.v1"
-	DevelopmentTag  = "holon-dev"
 	ReleasePrefix   = "holon-release-"
 	MaxDocumentSize = 1 << 20
 	FrozenBy        = "holon deploy"
@@ -53,13 +52,13 @@ func validate(r protocol.BuildRecord) error {
 	if remote == nil {
 		return nil
 	}
-	if r.Runtime.Binding || r.Runtime.Port != 0 || r.Runtime.Args != nil || r.Runtime.EnvTemplates != nil {
-		return errors.New("a remote app build cannot be a binding or declare port, args or environment templates")
+	if r.Runtime.Port != 0 || r.Runtime.Args != nil || r.Runtime.EnvTemplates != nil {
+		return errors.New("a remote app build cannot declare port, args or environment templates")
 	}
 	return remote.Validate(r.Runtime.Env)
 }
 
-func Publish(ctx context.Context, repository oras.Target, image ocispec.Descriptor, record protocol.BuildRecord, host protocol.Host) (ocispec.Descriptor, error) {
+func Publish(ctx context.Context, repository oras.Target, image ocispec.Descriptor, record protocol.BuildRecord) (ocispec.Descriptor, error) {
 	if err := validate(record); err != nil {
 		return ocispec.Descriptor{}, err
 	}
@@ -78,10 +77,8 @@ func Publish(ctx context.Context, repository oras.Target, image ocispec.Descript
 		return ocispec.Descriptor{}, err
 	}
 	index := ociimage.IndexBytes(indexType, []ocispec.Descriptor{image, metadata}, nil)
-	descriptor, tag := content.NewDescriptorFromBytes(ocispec.MediaTypeImageIndex, index), DevelopmentTag
-	if host == protocol.AdminHost {
-		tag = ReleaseTag(descriptor.Digest)
-	}
+	descriptor := content.NewDescriptorFromBytes(ocispec.MediaTypeImageIndex, index)
+	tag := ReleaseTag(descriptor.Digest)
 	if _, err := oras.TagBytes(ctx, repository, ocispec.MediaTypeImageIndex, index, tag); err == nil {
 		return descriptor, nil
 	}

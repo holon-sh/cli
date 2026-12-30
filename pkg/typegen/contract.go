@@ -9,6 +9,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -329,20 +330,29 @@ func Changes(expected, published *Metadata) []string {
 	return changes
 }
 
-func ValidateBinding(contract *Contract) error {
-	if contract == nil {
-		return errors.New("binding must expose bind and unbind tools")
+func (c *Contract) variables(app string) (names []string, err error) {
+	if app == "apps" || app == "create-apps" {
+		return nil, fmt.Errorf("an app called %s can't be under bindings, because the generated code already has that name", app)
 	}
 	for _, name := range []string{protocol.ToolBind, protocol.ToolUnbind} {
-		i := slices.IndexFunc(contract.Tools, func(t Tool) bool { return t.Name == name })
+		i := slices.IndexFunc(c.Tools, func(t Tool) bool { return t.Name == name })
 		if i < 0 {
-			return fmt.Errorf("binding must expose tool %q", name)
+			return nil, fmt.Errorf("%s has no %s tool; list it under requires to call it", app, name)
 		}
-		if !acceptsEmptyObject(contract.Tools[i].Input) {
-			return fmt.Errorf("binding tool %q must accept an empty object", name)
+		if compiled(c.Tools[i].Input).Validate(map[string]any{}) != nil {
+			return nil, fmt.Errorf("the %s tool of %s must accept an empty object", name, app)
+		}
+		if env := compiled(c.Tools[i].Output).Properties["env"]; name == protocol.ToolBind && env != nil {
+			for _, schema := range append(env.AnyOf, env) {
+				names = slices.AppendSeq(names, maps.Keys(cmp.Or(schema.Ref, schema).Properties))
+			}
 		}
 	}
-	return nil
+	slices.Sort(names)
+	if i := slices.IndexFunc(names, func(name string) bool { return !variableName.MatchString(name) }); i >= 0 {
+		return nil, fmt.Errorf("the bind tool of %s returns the variable %q; a name starts with a capital letter and has only capitals, digits and underscores, such as DATABASE_URL", app, names[i])
+	}
+	return slices.Compact(names), nil
 }
 
 // anyPattern stands for every pattern of a schema, because no pattern applies to an empty object.
@@ -351,8 +361,8 @@ type anyPattern string
 func (p anyPattern) String() string          { return string(p) }
 func (p anyPattern) MatchString(string) bool { return true }
 
-// acceptsEmptyObject reports whether a schema accepts {}. It takes a schema of another document as one that does not.
-func acceptsEmptyObject(raw json.RawMessage) bool {
+// compiled returns a schema that ignores patterns, and accepts nothing where it refers to another document.
+func compiled(raw json.RawMessage) *jsonschema.Schema {
 	doc, _ := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
 	eachSchema(doc, func(schema map[string]any) {
 		for _, keyword := range []string{"$ref", "$recursiveRef", "$dynamicRef"} {
@@ -365,9 +375,7 @@ func acceptsEmptyObject(raw json.RawMessage) bool {
 	compiler := jsonschema.NewCompiler()
 	compiler.UseLoader(jsonschema.SchemeURLLoader{})
 	compiler.UseRegexpEngine(func(pattern string) (jsonschema.Regexp, error) { return anyPattern(pattern), nil })
-	if err := compiler.AddResource("https://holon.invalid/input", doc); err != nil {
-		return false
-	}
-	schema, err := compiler.Compile("https://holon.invalid/input")
-	return err == nil && schema.Validate(map[string]any{}) == nil
+	_ = compiler.AddResource("https://holon.invalid/schema", doc)
+	schema, _ := compiler.Compile("https://holon.invalid/schema")
+	return cmp.Or(schema, &jsonschema.Schema{Bool: new(false)})
 }
