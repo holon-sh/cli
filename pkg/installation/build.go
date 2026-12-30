@@ -579,7 +579,7 @@ func (u *imageUpload) push(ctx context.Context, app manifestApp, image func(*rem
 		if u.production && grant.Grant != "" {
 			ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 			defer cancel()
-			if _, err = appartifact.Publish(ctx, repository, pushed, mcpregistry.BuildRecord(app.resolved.App, app.resolved.descriptor), protocol.AdminHost); err != nil {
+			if _, err = appartifact.Publish(ctx, repository, pushed, mcpregistry.BuildRecord(app.resolved.App, app.resolved.descriptor), true); err != nil {
 				return err
 			}
 		}

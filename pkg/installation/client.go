@@ -112,6 +112,10 @@ type authState struct {
 	Access  map[string]*oauth2.Token `json:"access,omitempty"`
 }
 
+func credentialTarget(info *protocol.OAuthInfo) protocol.OAuthInfo {
+	return protocol.OAuthInfo{Issuer: info.Issuer, CLIClientID: info.CLIClientID}
+}
+
 type Client struct {
 	hookSent    map[string]time.Time
 	machine     *clientcredentials.Config
@@ -225,10 +229,7 @@ func (m *Client) loginInteractive(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	oauth := m.info.OAuth
-	state := authState{Version: rand.Text(), Refresh: refresh, OAuth: protocol.OAuthInfo{
-		Issuer: oauth.Issuer, AdminAudience: oauth.AdminAudience, CLIClientID: oauth.CLIClientID,
-	}}
+	state := authState{OAuth: credentialTarget(m.info.OAuth), Version: rand.Text(), Refresh: refresh}
 	return m.withLock(ctx, func() error {
 		if saved, _ := m.readState(); saved.Version != before.Version {
 			return errCredentialChanged
@@ -260,7 +261,7 @@ func (m *Client) token(ctx context.Context, audience string) (*oauth2.Token, err
 	switch {
 	case m.state.Version != "" && m.state.Version != state.Version:
 		return nil, errCredentialChanged
-	case state.OAuth.Issuer != m.info.OAuth.Issuer || state.OAuth.CLIClientID != m.info.OAuth.CLIClientID:
+	case state.OAuth != credentialTarget(m.info.OAuth):
 		return nil, errEndpointChanged
 	case !validToken(state.Refresh):
 		return nil, errReauthenticationRequired
@@ -871,9 +872,6 @@ func (m *Client) callTool(ctx context.Context, token, tool string, input, output
 		if wire, ok := errors.AsType[*jsonrpc.Error](err); ok && token != "" &&
 			(strings.Contains(wire.Message, token) || strings.Contains(string(wire.Data), token)) {
 			return errMalformedResponse
-		}
-		if failure, ok := errors.AsType[*httpError](err); ok && failure.StatusCode == http.StatusBadRequest && failure.Code == "" {
-			return &protocol.Error{Code: "invalid_request", Message: fmt.Sprintf("%s does not serve %s; upgrade the installation", m.baseURL, tool)}
 		}
 		return err
 	}

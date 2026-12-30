@@ -42,16 +42,10 @@ func TestLogin(t *testing.T) {
 				var revoked []string
 				var down atomic.Bool
 				rotates, validUntil := 0, map[string]time.Time{}
-				const admin = "https://admin." + testHost
 				info := protocol.Info{Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}}
-				h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
-					writeJSON(w, info)
-					if info.OAuth != nil {
-						info.OAuth.AdminAudience = strings.TrimPrefix(admin, info.OAuth.AdminAudience)
-					}
-				})
+				h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, info) })
 				if tc.bearer != "" {
-					info.OAuth = &protocol.OAuthInfo{Issuer: testOrigin + "/", AdminAudience: admin, CLIClientID: "cli-test"}
+					info.OAuth = &protocol.OAuthInfo{Issuer: testOrigin + "/", CLIClientID: "cli-test"}
 					h.onAuth = func(r *http.Request) {
 						if r.URL.Path == "/revoke" {
 							revoked = append(revoked, r.FormValue("token"))

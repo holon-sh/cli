@@ -59,7 +59,7 @@ func validate(r protocol.BuildRecord) error {
 	return remote.Validate(r.Runtime.Env)
 }
 
-func Publish(ctx context.Context, repository oras.Target, image ocispec.Descriptor, record protocol.BuildRecord, host protocol.Host) (ocispec.Descriptor, error) {
+func Publish(ctx context.Context, repository oras.Target, image ocispec.Descriptor, record protocol.BuildRecord, release bool) (ocispec.Descriptor, error) {
 	if err := validate(record); err != nil {
 		return ocispec.Descriptor{}, err
 	}
@@ -79,7 +79,7 @@ func Publish(ctx context.Context, repository oras.Target, image ocispec.Descript
 	}
 	index := ociimage.IndexBytes(indexType, []ocispec.Descriptor{image, metadata}, nil)
 	descriptor, tag := content.NewDescriptorFromBytes(ocispec.MediaTypeImageIndex, index), DevelopmentTag
-	if host == protocol.AdminHost {
+	if release {
 		tag = ReleaseTag(descriptor.Digest)
 	}
 	if _, err := oras.TagBytes(ctx, repository, ocispec.MediaTypeImageIndex, index, tag); err == nil {
