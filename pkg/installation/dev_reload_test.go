@@ -1033,6 +1033,7 @@ func TestDevReloadsChangedSourcePathBeforeCheckingImageExpects(t *testing.T) {
 	withReload(t, true, []map[string]string{{
 		"alpha/server.py":         "import mcp\n",
 		"alpha-v2/server.py":      "import mcp\n",
+		"alpha-v2/server.json":    serverJSON("alpha", `"requires":{"caller":{}}`),
 		"alpha-v2/tools.py":       "second",
 		"alpha-v2/pyproject.toml": alphaProject,
 		"alpha-v2/uv.lock":        alphaLock,

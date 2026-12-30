@@ -297,8 +297,12 @@ func externalApps(apps []manifestApp, deployed []protocol.App) (external []proto
 	return external
 }
 
+func (app manifestApp) declared() []string {
+	return slices.Concat(app.resolved.Requires, app.resolved.Bindings)
+}
+
 func (app manifestApp) uses() []string {
-	names := slices.AppendSeq(slices.Concat(app.resolved.Requires, app.resolved.Bindings), maps.Keys(app.resolved.expects))
+	names := slices.AppendSeq(app.declared(), maps.Keys(app.resolved.expects))
 	slices.Sort(names)
 	return slices.Compact(names)
 }

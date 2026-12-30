@@ -709,11 +709,11 @@ func (d *devLoop) local(name string) *manifestApp {
 }
 
 func (d *devLoop) needs(app manifestApp) []string {
-	names := app.uses()
+	names := app.declared()
 	for i := 0; i < len(names); i++ {
 		for _, used := range d.manifest.Apps {
 			if used.Name == names[i] {
-				names = append(names, slices.DeleteFunc(used.uses(), func(name string) bool { return slices.Contains(names, name) })...)
+				names = append(names, slices.DeleteFunc(used.declared(), func(name string) bool { return slices.Contains(names, name) })...)
 			}
 		}
 	}
