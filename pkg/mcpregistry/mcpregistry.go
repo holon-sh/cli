@@ -124,8 +124,7 @@ func (d *Descriptor) Declare(runtime *wire.BuildRuntime) {
 			runtime.MayAct = append(runtime.MayAct, name)
 		}
 	}
-	runtime.Bindings = slices.Clone(d.Bindings)
-	slices.Sort(runtime.Bindings)
+	runtime.Bindings = slices.Sorted(slices.Values(d.Bindings))
 }
 
 func (d *Descriptor) ResolvePackage(runtime *wire.BuildRuntime, fromRegistry bool) (Package, error) {
@@ -199,16 +198,8 @@ func parseDescriptor(data []byte, strict bool) (*Descriptor, error) {
 			return d, fmt.Errorf("dependency %s: %w", name, err)
 		}
 	}
-	if len(d.Bindings) > 64 {
-		return d, errors.New("sh.holon metadata: bindings must contain at most 64 entries")
-	}
-	for i, name := range d.Bindings {
-		if !wire.ValidAppName(name) {
-			return d, fmt.Errorf("binding name %q must be a valid app name", name)
-		}
-		if slices.Contains(d.Bindings[:i], name) {
-			return d, fmt.Errorf("binding %s is listed twice", name)
-		}
+	if len(d.Bindings) > 64 || !wire.ValidAppNames(d.Bindings) {
+		return d, fmt.Errorf("sh.holon metadata: bindings %q must be at most 64 different, valid app names", d.Bindings)
 	}
 	return d, nil
 }
