@@ -181,13 +181,15 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 		return err
 	}
 	if request.TTLSeconds != nil {
-		names := make([]string, len(request.Apps))
-		for i, app := range request.Apps {
-			names[i] = app.Name
-		}
 		ready := dev.session
-		if settled, _ := SessionReady(stored); settled || !rolledOut(ready, ready.Apps, names) {
-			ready, err = waitSessionReady(ctx, manager, ready, config.output, names...)
+		wait, _ := SessionReady(stored)
+		for _, app := range request.Apps {
+			wait = wait || !slices.ContainsFunc(ready.Releases, func(release protocol.InstalledRelease) bool {
+				return release.Installed != nil && len(protocol.ChangedApps([]protocol.App{app}, []protocol.App{*release.Installed})) == 0
+			})
+		}
+		if wait {
+			ready, err = waitSessionReady(ctx, manager, ready, config.output, request.Apps)
 		}
 		if err == nil {
 			dev.session = ready
@@ -317,15 +319,13 @@ func runDeploy(ctx context.Context, stdout io.Writer, config commandConfig) erro
 		return err
 	}
 	desired.Revision = revision
-	deployed := make([]string, len(desired.Apps))
-	for i, app := range desired.Apps {
-		deployed[i] = app.Name
+	for _, app := range desired.Apps {
 		config.output.building(app.Name, "deploying")
 	}
 	accepted, err := replaceExecution(ctx, manager, protocol.ProductionName, current, desired)
 	var ready protocol.SessionResponse
 	if err == nil {
-		ready, err = waitSessionReady(ctx, manager, accepted, config.output, deployed...)
+		ready, err = waitSessionReady(ctx, manager, accepted, config.output, desired.Apps)
 		err = updateError(err)
 	}
 	if err != nil {
@@ -382,37 +382,19 @@ func scopedApps(names []string, apps []protocol.App) []protocol.App {
 	return slices.DeleteFunc(ownApps(apps), func(a protocol.App) bool { return !slices.Contains(names, a.Name) })
 }
 
-func rolledOut(session protocol.SessionResponse, wanted []protocol.App, names []string) bool {
-	var installed []protocol.App
-	for _, release := range session.Releases {
-		if release.Installed != nil {
-			installed = append(installed, *release.Installed)
-		}
-	}
-	return len(protocol.ChangedApps(scopedApps(names, installed), scopedApps(names, wanted))) == 0
-}
-
-// waitSessionReady fails if another deploy replaces the named apps, or any of the session's own apps when none are named.
-func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.SessionResponse, output *progressOutput, apps ...string) (protocol.SessionResponse, error) {
+func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.SessionResponse, output *progressOutput, apps []protocol.App) (protocol.SessionResponse, error) {
 	defer output.measure(accepted.Name, "rollout")()
 	session, compute := accepted, sessionCompute{}
-	scope := ownApps
-	if len(apps) != 0 {
-		scope = func(all []protocol.App) []protocol.App { return scopedApps(apps, all) }
-	}
-	expected := scope(accepted.Apps)
 	for {
-		replaced := accepted.Operation == nil && len(protocol.ChangedApps(scope(session.Apps), expected)) != 0
-		ended := accepted.Operation != nil && (session.Operation == nil || session.Operation.ID != accepted.Operation.ID)
-		if session.UID != accepted.UID || session.Generation < accepted.Generation || replaced || ended && !rolledOut(session, accepted.Apps, apps) {
+		ready, err := SessionReady(session)
+		changed := protocol.ChangedApps(ownApps(accepted.Apps), ownApps(session.Apps))
+		replaced := slices.ContainsFunc(apps, func(app protocol.App) bool { return slices.Contains(changed, app.Name) })
+		if session.UID != accepted.UID || session.Generation < accepted.Generation || replaced && err == nil {
 			return session, errors.New("deployment was superseded")
-		}
-		if ended {
-			return session, nil
 		}
 		reportSessionProgress(session, output, true)
 		output.notices(compute)
-		if ready, err := SessionReady(session); ready || err != nil {
+		if ready || err != nil {
 			return session, err
 		}
 		next, err := manager.awaitSession(ctx, accepted.Name, session.Revision)

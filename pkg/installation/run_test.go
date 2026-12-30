@@ -261,13 +261,13 @@ func TestRunDeployLifecycle(t *testing.T) {
 		mu.Unlock()
 		for _, sc := range []struct{ name, operation, msg string }{
 			{"progress deadline", "", "prod: unready replacement"},
-			{"rolled back", "deploy", "prod: no such file"}, {"superseded by a failed deploy", "later", "superseded"},
+			{"rolled back", "deploy", "prod: no such file"},
 		} {
 			mu.Lock()
 			rolloutFailure, failedOperation = sc.name, sc.operation
 			mu.Unlock()
 			output.Reset()
-			if err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath, "hosted=https://mcp.example/" + sc.operation, "prod"}, &output, nil, h.run); err == nil || !strings.Contains(err.Error(), sc.msg) {
+			if err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, h.run); err == nil || !strings.Contains(err.Error(), sc.msg) {
 				t.Fatalf("%s: rollout result: %v", sc.name, err)
 			}
 			if output.Len() != 0 {
@@ -305,7 +305,6 @@ func TestConcurrentProductionChanges(t *testing.T) {
 		}{
 			{"hosted", "deployment was superseded", 200},
 			{"other", "<nil>", 200},
-			{"other, after this one failed", "deployment was superseded", 200},
 			{"canceled", "canceled, but the update may still roll out", 200},
 			{"canceled", "canceled, but the update may still roll out", 503},
 			{"canceled", "Conflict\ncontext canceled", 409},
@@ -320,14 +319,6 @@ func TestConcurrentProductionChanges(t *testing.T) {
 					replace := func(name string, apps ...protocol.App) {
 						session.Apps = append(slices.DeleteFunc(session.Apps, func(a protocol.App) bool { return a.Name == name }), apps...)
 					}
-					install := func() {
-						hosted := protocol.InstalledRelease{Name: "hosted"}
-						if i := slices.IndexFunc(session.Apps, func(a protocol.App) bool { return a.Name == "hosted" }); i >= 0 {
-							hosted.Installed = new(session.Apps[i])
-						}
-						session.Releases = []protocol.InstalledRelease{hosted}
-					}
-					install()
 					ctx, cancel := context.WithCancel(t.Context())
 					defer cancel()
 					var fetched atomic.Bool
@@ -362,10 +353,7 @@ func TestConcurrentProductionChanges(t *testing.T) {
 						w.WriteHeader(tc.status)
 						writeJSON(w, session)
 						replace(tc.changed, app(tc.changed, "concurrent"))
-						if tc.changed != "other, after this one failed" {
-							install()
-						}
-						session.Operation, session.Lifecycle = &protocol.LifecycleOperation{ID: "concurrent"}, &protocol.LifecycleStatus{ID: "concurrent", Phase: protocol.PhaseFailed}
+						session.Operation, session.Lifecycle = &protocol.LifecycleOperation{ID: "concurrent"}, &protocol.LifecycleStatus{ID: "concurrent", Phase: protocol.PhaseSucceeded}
 						session.Conditions = []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}}
 					}, protocol.ToolUpdateSession)
 					h.start(t)
@@ -567,8 +555,9 @@ func TestDetachedDevLifecycle(t *testing.T) {
 		stored          *protocol.AppAccess
 	}{
 		{name: "ready", flags: []string{"--ttl", "168h"}, seconds: 604800},
-		{name: "JSON", flags: []string{"--json", "--ttl", "1s"}, seconds: 1},
+		{name: "JSON", flags: []string{"--json", "--ttl", "1s", "--session", "gentle-otter-482"}, seconds: 1},
 		{name: "failed named session", flags: []string{"--session", "gentle-otter-482"}, seconds: 86400, wantError: "pre-deploy hook failed", stored: &protocol.AppAccess{Server: &protocol.AccessRule{}}},
+		{name: "another app cannot start", flags: []string{"--session", "gentle-otter-482"}, seconds: 86400},
 		{name: "cancelled startup", seconds: 86400},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -589,10 +578,11 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					}
 					created.Apps = req.Apps
 					switch tc.name {
-					case "JSON":
+					case "JSON", "another app cannot start":
 						created.Apps = append(created.Apps, protocol.App{Name: "agent"})
+						created.Releases = []protocol.InstalledRelease{{Name: "echo", Installed: &req.Apps[0]}}
 					case "ready":
-						created.Apps = append(created.Apps, protocol.App{Name: "other"}, protocol.App{Name: "inherited", Inherited: true, Image: "registry.example/inherited:v1"})
+						created.Apps = append(created.Apps, protocol.App{Name: "other", Image: "registry.example/other:v1"})
 					}
 					writeJSON(w, created)
 				}, protocol.ToolCreateSession)
@@ -605,7 +595,7 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					ready.Conditions = []protocol.Condition{{Type: protocol.ConditionReady, Status: "True"}}
 					switch tc.name {
 					case "ready":
-						ready.Apps = append(slices.Clone(created.Apps[:1]), protocol.App{Name: "other", Mount: "/changed"}, protocol.App{Name: "inherited", Inherited: true, Image: "registry.example/inherited:v2"})
+						ready.Apps = append(slices.Clone(created.Apps[:1]), protocol.App{Name: "other", Image: "registry.example/other:v2"})
 						if toolArgs(r)["revision"] == "1" {
 							ready.Revision, ready.Operation = "2", &protocol.LifecycleOperation{ID: "pre-deploy"}
 							ready.Lifecycle = &protocol.LifecycleStatus{ID: "pre-deploy", Hook: "pre-deploy", App: "echo"}
@@ -613,6 +603,8 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					case "cancelled startup":
 						cancel()
 						ready.Conditions = nil
+					case "another app cannot start":
+						ready.Conditions = []protocol.Condition{{Type: protocol.ConditionReady, Status: "False", Reason: protocol.ReasonProgressDeadline}}
 					case "failed named session":
 						ready.Operation = &protocol.LifecycleOperation{ID: "pre-deploy"}
 						ready.Lifecycle = &protocol.LifecycleStatus{ID: "pre-deploy", Phase: "Failed", Message: "pre-deploy hook failed"}
@@ -661,7 +653,7 @@ func TestDetachedDevLifecycle(t *testing.T) {
 						t.Fatalf("progress = %s", progress.String())
 					}
 				default:
-					if err != nil || !strings.Contains(output.String(), "Expires  2030-01-02T00:00:00Z") || !strings.Contains(progress.String(), "Running pre-deploy for echo (15s)\n") {
+					if err != nil || !strings.Contains(output.String(), "Expires  2030-01-02T00:00:00Z") || strings.Contains(progress.String(), "Running pre-deploy for echo (15s)\n") != (tc.name == "ready") {
 						t.Fatalf("detached session = %v, output=%s, progress=%s", err, output.String(), progress.String())
 					}
 				}

@@ -259,7 +259,7 @@ func inspectExternalDependencies(ctx context.Context, options buildOptions, depe
 	defer func() {
 		err = errors.Join(err, deleteSessionWithTimeout(ctx, options.manager, session.Name, session.UID, time.Minute))
 	}()
-	if session, err = waitSessionReady(ctx, options.manager, session, options.output); err != nil {
+	if session, err = waitSessionReady(ctx, options.manager, session, options.output, request.Apps); err != nil {
 		return nil, nil, err
 	}
 	docs := make(map[string]*typegen.Document, len(dependencies))
