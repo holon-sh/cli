@@ -668,10 +668,19 @@ func TestInitScaffoldsApps(t *testing.T) {
 	})
 	run(t, true, "types", "check", orders)
 
+	imports := func(dir string) map[string]string {
+		t.Helper()
+		var pkg struct {
+			Imports map[string]string `json:"imports"`
+		}
+		testfiles.OK(t, json.Unmarshal([]byte(testfiles.Read(t, dir, "package.json")), &pkg))
+		return pkg.Imports
+	}
+
 	run(t, false, "init", "tsapp", "--lang", "ts", "--no-page")
 	tsapp := filepath.Join(workspace, "tsapp")
-	if pkg := testfiles.Read(t, tsapp, "package.json"); strings.Contains(pkg, `"#holon-ui"`) {
-		t.Fatalf("ts --no-page mapped #holon-ui:\n%s", pkg)
+	if got := imports(tsapp); got["#holon-ui"] != "" || got["#holon-sh"] == "" {
+		t.Fatalf("ts --no-page imports = %v", got)
 	}
 	run(t, false, "check", tsapp)
 	run(t, false, "types", "check", tsapp)
@@ -683,8 +692,8 @@ func TestInitScaffoldsApps(t *testing.T) {
 		"ui/main.ts":     "import { apps } from \"#holon-ui\";\nexport const check = apps;\n",
 	})
 	run(t, false, "init", tsUI, "--lang", "ts", "--no-page")
-	if pkg := testfiles.Read(t, tsUI, "package.json"); !strings.Contains(pkg, `"#holon-ui"`) || !strings.Contains(pkg, `"#holon-sh"`) {
-		t.Fatalf("ts --no-page beside holon-ui package.json:\n%s", pkg)
+	if got := imports(tsUI); got["#holon-ui"] == "" || got["#holon-sh"] == "" {
+		t.Fatalf("ts --no-page beside holon-ui imports = %v", got)
 	}
 	if !typegen.IsFile(filepath.Join(tsUI, "generated", "holon-ui", "index.mjs")) {
 		t.Fatal("ts --no-page beside holon-ui did not generate the UI client")
@@ -706,6 +715,9 @@ func TestInitScaffoldsApps(t *testing.T) {
 		"vite.config.ts": "export default {};\n",
 	})
 	run(t, false, "init", mixed, "--lang", "py", "--no-page")
+	if got := imports(mixed); len(got) != 0 {
+		t.Fatalf("py --no-page beside holon-ui mutated package.json imports = %v", got)
+	}
 }
 
 func TestInitBesideEachManifest(t *testing.T) {

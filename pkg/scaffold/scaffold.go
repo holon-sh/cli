@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -28,7 +29,10 @@ type Project struct {
 
 const build = "vite build"
 
-var Languages = []string{typegen.TargetGo, typegen.TargetPy, typegen.TargetTS}
+var (
+	Languages = []string{typegen.TargetGo, typegen.TargetPy, typegen.TargetTS}
+	shared    = []string{"package.json", ".gitignore", "tsconfig.json", "pyproject.toml", "go.mod", ".python-version"}
+)
 
 func AppName(dir string) string { return typegen.ServerKey(filepath.Base(dir)) }
 
@@ -95,8 +99,15 @@ func (p Project) Check() error {
 	for _, entry := range entries {
 		name := entry.Name()
 		if p.Language == typegen.TargetGo && strings.HasSuffix(name, ".go") ||
-			!p.NoPage && (name == "ui" || strings.HasPrefix(name, "vite.config.")) {
+			!p.NoPage && strings.HasPrefix(name, "vite.config.") {
 			conflicts = append(conflicts, name)
+		}
+	}
+	for name := range p.templates() {
+		if top, _, _ := strings.Cut(name, "/"); !slices.Contains(shared, name) {
+			if _, err := os.Lstat(filepath.Join(p.Dir, top)); err == nil {
+				conflicts = append(conflicts, top)
+			}
 		}
 	}
 	slices.Sort(conflicts)
@@ -179,8 +190,8 @@ func (p Project) templates() map[string][]string {
 				return err
 			}
 			relative := strings.TrimSuffix(strings.TrimPrefix(name, root+"/"), ".tmpl")
-			if base, ok := strings.CutPrefix(relative, "_"); ok {
-				relative = "." + base
+			if base, ok := strings.CutPrefix(path.Base(relative), "_"); ok {
+				relative = path.Join(path.Dir(relative), "."+base)
 			}
 			files[relative] = append(files[relative], name)
 			return nil

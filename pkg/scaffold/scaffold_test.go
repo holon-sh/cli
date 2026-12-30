@@ -1,6 +1,7 @@
 package scaffold
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,7 +44,7 @@ func TestCheckRefusesWhatHolonWouldNotRun(t *testing.T) {
 		{"no manifest", "py", false, false, map[string]string{"package.json": "{}"}},
 		{"go package", "go", false, false, map[string]string{"go.mod": "module m\n", "main.go": "package main"}},
 		{"existing page ui", "ts", false, false, map[string]string{"package.json": "{}", "ui/main.ts": "keep"}},
-		{"existing vite config", "go", false, false, map[string]string{"go.mod": "module m\n", "vite.config.ts": "export default {};\n"}},
+		{"existing vite config", "go", false, false, map[string]string{"go.mod": "module m\n", "vite.config.js": "export default {};\n"}},
 		{"no-page beside existing ui", "go", true, true, map[string]string{"go.mod": "module m\n", "vite.config.ts": "export default {};\n", "ui/main.ts": "keep"}},
 	} {
 		dir := filepath.Join(t.TempDir(), "work[2026]", "orders")
@@ -63,6 +64,14 @@ func TestWriteScaffoldsAnAppInEachLanguage(t *testing.T) {
 		cmd.Dir, cmd.Env = dir, append(os.Environ(), env...)
 		return cmd.CombinedOutput()
 	}
+	countIgnoreLine := func(dir, want string) (n int) {
+		for line := range strings.Lines(testfiles.Read(t, dir, ".gitignore")) {
+			if strings.TrimSpace(line) == want {
+				n++
+			}
+		}
+		return n
+	}
 	for _, lang := range Languages {
 		t.Run(lang, func(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "orders")
@@ -77,14 +86,19 @@ func TestWriteScaffoldsAnAppInEachLanguage(t *testing.T) {
 			if len(notes) != 0 || slices.Contains(noPageCreated, "vite.config.ts") || slices.Contains(noPageCreated, "ui/main.ts") {
 				t.Fatalf("no-page created=%v notes=%v", noPageCreated, notes)
 			}
-			if server := testfiles.Read(t, noPageDir, "server."+lang); strings.Contains(server, "PageDir") || strings.Contains(server, "page") {
+			if server := testfiles.Read(t, noPageDir, "server."+lang); strings.Contains(strings.ToLower(server), "page") {
 				t.Errorf("server.%s still references page:\n%s", lang, server)
 			}
-			if ignore := testfiles.Read(t, dir, ".gitignore"); strings.Count(ignore, ".env") != 1 {
-				t.Errorf("%s .gitignore:\n%s", lang, ignore)
+			if countIgnoreLine(dir, ".env") != 1 {
+				t.Errorf("%s .gitignore:\n%s", lang, testfiles.Read(t, dir, ".gitignore"))
 			}
-			if ignore := testfiles.Read(t, noPageDir, ".gitignore"); strings.Count(ignore, ".env") != 1 || strings.Contains(ignore, "dist/") {
-				t.Errorf("%s --no-page .gitignore:\n%s", lang, ignore)
+			if countIgnoreLine(noPageDir, ".env") != 1 || countIgnoreLine(noPageDir, "dist/") != 0 {
+				t.Errorf("%s --no-page .gitignore:\n%s", lang, testfiles.Read(t, noPageDir, ".gitignore"))
+			}
+			rules, err := typegen.ReadSourceRules(noPageDir)
+			testfiles.OK(t, err)
+			if ignored, _, err := rules.Ignored(filepath.Join(noPageDir, ".env"), false); err != nil || !ignored {
+				t.Errorf("%s --no-page .env ignored = (%t, %v), want (true, nil)", lang, ignored, err)
 			}
 			switch lang {
 			case typegen.TargetGo:
@@ -105,14 +119,25 @@ func TestGreet(t *testing.T) {
 					t.Fatalf("go test scaffolded Go app: %v\n%s", err, out)
 				}
 			case typegen.TargetTS:
-				if pkg := testfiles.Read(t, dir, "package.json"); !strings.Contains(pkg, `"holon-sh"`) || !strings.Contains(pkg, `"@modelcontextprotocol/server"`) || strings.Contains(pkg, `"zod"`) {
-					t.Errorf("ts package.json:\n%s", pkg)
+				pkg, err := typegen.ReadPackageJSON(dir)
+				testfiles.OK(t, err)
+				if !pkg.Declares("holon-sh") || !pkg.Declares("@modelcontextprotocol/server") || pkg.Declares("zod") {
+					t.Errorf("ts package.json = %+v", pkg)
 				}
-				if pkg := testfiles.Read(t, noPageDir, "package.json"); strings.Contains(pkg, "holon-ui") || strings.Contains(pkg, "vite") || strings.Contains(pkg, `"build"`) || !strings.Contains(pkg, `"holon-sh"`) {
-					t.Errorf("ts --no-page package.json:\n%s", pkg)
+				noPagePkg, err := typegen.ReadPackageJSON(noPageDir)
+				testfiles.OK(t, err)
+				if noPagePkg.Declares("holon-ui") || noPagePkg.Declares("vite") || noPagePkg.Scripts["build"] != "" || !noPagePkg.Declares("holon-sh") {
+					t.Errorf("ts --no-page package.json = %+v", noPagePkg)
 				}
-				if tsconfig := testfiles.Read(t, noPageDir, "tsconfig.json"); strings.Contains(tsconfig, "DOM") || strings.Contains(tsconfig, "ui/") {
-					t.Errorf("ts --no-page tsconfig.json:\n%s", tsconfig)
+				var tsconfig struct {
+					CompilerOptions struct {
+						Lib []string `json:"lib"`
+					} `json:"compilerOptions"`
+					Include []string `json:"include"`
+				}
+				testfiles.OK(t, json.Unmarshal([]byte(testfiles.Read(t, noPageDir, "tsconfig.json")), &tsconfig))
+				if slices.Contains(tsconfig.CompilerOptions.Lib, "DOM") || slices.ContainsFunc(tsconfig.Include, func(s string) bool { return strings.HasPrefix(s, "ui/") }) {
+					t.Errorf("ts --no-page tsconfig.json = %+v", tsconfig)
 				}
 				for _, remove := range []string{"server.ts", "vite.config.ts", "ui"} {
 					testfiles.OK(t, os.RemoveAll(filepath.Join(dir, remove)))
