@@ -182,12 +182,8 @@ func parseDescriptor(data []byte, strict bool) (*Descriptor, error) {
 		return d, err
 	}
 	if ext := raw.Meta.Publisher.Holon; ext != nil {
-		var members map[string]json.RawMessage
-		if err := cmp.Or(jsonv2.Unmarshal(ext, &d.HolonMetadata, jsonv2.RejectUnknownMembers(strict)), jsonv2.Unmarshal(ext, &members)); err != nil {
+		if err := jsonv2.Unmarshal(ext, &d.HolonMetadata, jsonv2.RejectUnknownMembers(strict)); err != nil {
 			return d, fmt.Errorf("sh.holon metadata: %w", err)
-		}
-		if members["reach"] != nil {
-			return d, errors.New("sh.holon metadata: reach is not supported")
 		}
 	}
 	for name, ref := range d.Requires {

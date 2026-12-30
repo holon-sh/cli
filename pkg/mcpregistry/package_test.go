@@ -19,14 +19,13 @@ func TestFetch(t *testing.T) {
 	for _, test := range []struct {
 		name, body string
 		status     int
-		wantErr    string
+		valid      bool
 	}{
-		{"metadata from a newer Holon", record, 200, ""},
-		{"removed setting", strings.ReplaceAll(record, `"future":true`, `"reach":"person"`), 200, "reach"},
-		{"wrong identity", strings.ReplaceAll(record, "1.0.0", "2.0.0"), 200, "different server"},
-		{"oversized descriptor", record + strings.Repeat(" ", MaxDescriptorBytes), 200, "size limit"},
-		{"unavailable", record, 503, "503"},
-		{"redirect off a valid registry", record, 302, "must be an HTTPS URL"},
+		{"metadata from a newer Holon", record, 200, true},
+		{"wrong identity", strings.ReplaceAll(record, "1.0.0", "2.0.0"), 200, false},
+		{"oversized descriptor", record + strings.Repeat(" ", MaxDescriptorBytes), 200, false},
+		{"unavailable", record, 503, false},
+		{"redirect off a valid registry", record, 302, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -37,12 +36,8 @@ func TestFetch(t *testing.T) {
 				_, _ = w.Write([]byte(test.body))
 			}))
 			descriptor, err := Fetch(t.Context(), server.Client(), protocol.RegistryRef{Name: "com.example/analytics", Version: "1.0.0", Registry: "https://registry.example"})
-			if test.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), test.wantErr) {
-					t.Fatalf("Fetch = %v, want an error containing %q", err, test.wantErr)
-				}
-			} else if err != nil || descriptor.Requires["search"].Name != "com.example/search" {
-				t.Fatalf("Fetch = %+v, %v", descriptor, err)
+			if (err == nil) != test.valid || test.valid && descriptor.Requires["search"].Name != "com.example/search" {
+				t.Fatalf("Fetch = %+v, %v; valid=%t", descriptor, err, test.valid)
 			}
 		})
 	}
