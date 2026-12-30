@@ -173,19 +173,26 @@ func TestCheckGeneratesFirst(t *testing.T) {
 func TestSourceFlagWithProjectFile(t *testing.T) {
 	root := tempDir(t)
 	shop := filepath.Join(root, "shop")
-	writeCaller(t, shop, "shop", "")
+	writeCaller(t, shop, "shop", `"requires":{"orders":{},"stock":{}}`)
 	testfiles.Write(t, root, map[string]string{
-		"orders/server.py":   pythonServer,
-		"orders/server.json": ordersDescriptor,
-		"shop/holon.yaml":    "apps:\n- {name: shop, path: \".\"}\n",
+		"orders/server.py":       pythonServer,
+		"orders/server.json":     ordersDescriptor,
+		"shop/stock/server.py":   pythonServer,
+		"shop/stock/server.json": descriptor("stock", ""),
+		"shop/holon.yaml":        "apps:\n- {name: shop, path: \".\"}\n- {name: stock, path: stock}\n",
 	})
 	t.Chdir(shop)
-	run(t, false, "types", "generate", "-s", "../orders")
-	if !clientFor(shop, "orders") {
-		t.Fatal("no client for orders")
+	for _, sources := range [][]string{{"-s", "../orders"}, {"-s", "orders=../orders"}, {"-s", "orders=../orders", "-s", "stock=./stock"}} {
+		testfiles.OK(t, os.RemoveAll("generated"))
+		run(t, false, append([]string{"types", "generate"}, sources...)...)
+		for _, name := range []string{"orders", "stock", "shop"} {
+			if !clientFor(shop, name) {
+				t.Errorf("%v wrote no client for %s", sources, name)
+			}
+		}
 	}
 	testfiles.Write(t, shop, map[string]string{
-		"holon.yaml": "apps:\n- {name: shop, path: \".\"}\n- {name: orders, path: ../orders}\n",
+		"holon.yaml": "apps:\n- {name: shop, path: \".\"}\n- {name: stock, path: stock}\n- {name: orders, path: ../orders}\n",
 	})
 	run(t, false, "types", "check", "-s", "../orders")
 	if !clientFor(shop, "orders") {

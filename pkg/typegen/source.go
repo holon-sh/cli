@@ -60,8 +60,9 @@ var (
 )
 
 type Source struct {
-	Alias  string
-	Server Server
+	Alias    string
+	Server   Server
+	Declared bool
 }
 
 type Server interface{ server() }
@@ -305,6 +306,7 @@ func RequiredSources(app *mcpregistry.Descriptor, paths map[string]Path) ([]Sour
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", alias, err)
 		}
+		source.Declared = true
 		sources = append(sources, source)
 	}
 	return sources, nil

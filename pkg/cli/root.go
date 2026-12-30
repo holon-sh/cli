@@ -28,7 +28,7 @@ import (
 	"golang.org/x/term"
 )
 
-const dependencyHelp = "Leverages sh.holon.requires and sh.holon.bindings in the publisher-provided metadata field (https://modelcontextprotocol.io/registry/faq#can-i-add-custom-metadata-when-publishing) to resolve dependencies, or the -s list for explicit dependencies.\n\n" +
+const dependencyHelp = "Leverages sh.holon.requires and sh.holon.bindings in the publisher-provided metadata field (https://modelcontextprotocol.io/registry/faq#can-i-add-custom-metadata-when-publishing) to resolve dependencies. -s NAME=SOURCE takes the place of the one with that name, or adds one.\n\n" +
 	"In a project, runs for each app that holon dev finds, as holon dev does once they start; a dependency named after another app in the project uses that app."
 
 const generateExamples = `  # Generate for the current project
@@ -40,7 +40,7 @@ const generateExamples = `  # Generate for the current project
   # Name the project's own server to call it from outside the browser too, as apps.orders
   holon types generate -s orders=./server
 
-  # Explicit dependencies: a server directory, a server entry, an MCP registry server, a remote MCP server named docs
+  # Name a dependency's source: a server directory, a server entry, an MCP registry server, a remote MCP server named docs
   holon types generate -s ../orders
   holon types generate -s ../orders/server.py
   holon types generate -s https://registry.modelcontextprotocol.io/v0.1/servers/io.github.upstash%2Fcontext7/versions/4.4.4
@@ -92,21 +92,22 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		return nil, "", err
 	}
 	apps, found, err := projectApps(file, dir)
-	if err != nil && len(servers) == 0 {
+	if err != nil {
 		return nil, "", err
 	}
 	project := newWorkspace(file, "", dir, apps, nil)
 	if file == "" && (len(servers) > 0 || len(apps) == 0 || project.App != "") {
-		name := project.App
-		if project = EnclosingProject(dir); project.Err != nil && len(servers) == 0 {
+		inner := project
+		if project = EnclosingProject(dir); project.Err != nil {
 			return nil, "", project.Err
 		}
-		project.App = cmp.Or(project.App, name)
+		maps.Copy(inner.siblings, project.siblings)
+		project.App, project.siblings = cmp.Or(project.App, inner.App), inner.siblings
 	}
 	var consumers []typegen.Consumer
 	switch {
 	case len(servers) > 0:
-		c, err := consumer(project.App, dir, nil, servers, requireRuntime)
+		c, err := consumer(project.App, dir, project.siblings, servers, requireRuntime)
 		if errors.Is(err, typegen.ErrNoRuntime) {
 			err = fmt.Errorf("%w; -s names one app's dependencies, so pass that app's DIR", err)
 		}
@@ -146,7 +147,7 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		var d *mcpregistry.Descriptor
 		var err error
 		if app.Path != "" {
-			c, d, err = appConsumer(app.Name, paths[app.Name].Dir, paths, true, true)
+			c, d, err = appConsumer(app.Name, paths[app.Name].Dir, paths, true)
 		} else if app.Descriptor != "" {
 			d, err = mcpregistry.ReadDescriptor(app.Descriptor)
 		}
@@ -259,21 +260,25 @@ func projectApps(file, dir string) (apps []manifest.App, found bool, err error) 
 func consumer(name, dir string, paths map[string]typegen.Path, servers []string, requireRuntime bool) (typegen.Consumer, error) {
 	app := name != "" || typegen.RunsFromSource(dir)
 	name = cmp.Or(name, filepath.Base(dir))
-	c, _, err := appConsumer(name, dir, paths, app, len(servers) == 0)
+	c, _, err := appConsumer(name, dir, paths, app)
 	switch {
 	case err != nil:
 		return typegen.Consumer{}, fmt.Errorf("%s: %w", name, err)
 	case c == nil, requireRuntime && len(c.Targets) == 0:
 		return typegen.Consumer{}, fmt.Errorf("%s %w", dir, typegen.ErrNoRuntime)
 	}
-	named := false
+	named, declared := false, c.Sources
+	c.Sources = nil
 	for _, arg := range servers {
 		source, err := typegen.ParseSource(arg)
 		path, isPath := source.Server.(typegen.Path)
-		own := isPath && clientutil.PathInside(path.Dir, dir) && !typegen.ContractOnly(path.Dir)
+		replaced := slices.IndexFunc(declared, func(d typegen.Source) bool { return d.Declared && d.Alias == source.Alias })
+		own := replaced < 0 && isPath && clientutil.PathInside(path.Dir, dir) && !typegen.ContractOnly(path.Dir)
 		switch {
 		case err != nil:
 			return typegen.Consumer{}, fmt.Errorf("%s: %w", arg, err)
+		case replaced >= 0:
+			declared[replaced] = source
 		case !own:
 			c.Sources = append(c.Sources, source)
 		case named:
@@ -282,10 +287,11 @@ func consumer(name, dir string, paths map[string]typegen.Path, servers []string,
 			c.Server, c.Alias, named = path, source.Alias, true
 		}
 	}
+	c.Sources = append(c.Sources, declared...)
 	return *c, nil
 }
 
-func appConsumer(name, dir string, paths map[string]typegen.Path, app, resolve bool) (*typegen.Consumer, *mcpregistry.Descriptor, error) {
+func appConsumer(name, dir string, paths map[string]typegen.Path, app bool) (*typegen.Consumer, *mcpregistry.Descriptor, error) {
 	c, err := typegen.AppConsumer(name, dir, app)
 	if err != nil {
 		return nil, nil, err
@@ -294,7 +300,7 @@ func appConsumer(name, dir string, paths map[string]typegen.Path, app, resolve b
 	if err != nil {
 		return nil, nil, err
 	}
-	if desc != nil && c != nil && resolve {
+	if desc != nil && c != nil {
 		if c.Sources, err = typegen.RequiredSources(desc, paths); err != nil {
 			return c, desc, err
 		}

@@ -1512,6 +1512,9 @@ func (p *preparer) resolveSources(ctx context.Context, c *preparedConsumer) erro
 	own := &Metadata{Identity: identity, Schema: schema, Requires: map[string]string{}}
 	aliases := map[string]Server{}
 	for _, source := range c.Sources {
+		if source.Declared && aliases[source.Alias] != nil {
+			continue
+		}
 		meta, err := p.resolve(ctx, source)
 		if err != nil {
 			return fmt.Errorf("%s: %w", c.Name, err)
