@@ -378,30 +378,28 @@ func TestUpdateConflicts(t *testing.T) {
 			Apps: []protocol.App{app("hosted", hosted, "worker"), app("worker", worker), app("other", other)},
 		}
 		if phase != "" {
-			s.Operation, s.Lifecycle = &protocol.LifecycleOperation{ID: "op"}, &protocol.LifecycleStatus{ID: "op", Phase: phase, Hook: "pre-deploy"}
+			s.Operation, s.Lifecycle = &protocol.LifecycleOperation{ID: "op"}, &protocol.LifecycleStatus{ID: "op", Phase: phase}
 		}
 		return s
 	}
-	const running, waiting, succeeded, failed = "Running", "WaitingForAuthorization", protocol.PhaseSucceeded, protocol.PhaseFailed
+	const running, succeeded, failed = "Running", protocol.PhaseSucceeded, protocol.PhaseFailed
 	type states = []protocol.SessionResponse
 	replaced := session("3", running, "v1", "v1", "v1")
 	replaced.UID = "new"
 	for _, tc := range []struct {
 		name         string
 		status       int
-		authorized   int
 		states       states
 		want, writes string
 	}{
-		{"another app changes", 409, 403, states{session("2", waiting, "v1", "v1", "v2"), session("3", running, "v1", "v1", "v2"), session("3", running, "v1", "v1", "v2"), session("4", succeeded, "v1", "v1", "v2")}, "<nil>", "14"},
-		{"the app changes", 409, 200, states{session("2", running, "v2", "v1", "v1"), session("3", "", "v2", "v1", "v1")}, "another deploy changed hosted while", "1"},
-		{"the update goes live", 409, 200, states{session("2", running, "v3", "v1", "v1"), session("3", succeeded, "v3", "v1", "v1")}, "<nil>", "1"},
-		{"the session is replaced", 409, 403, states{session("2", running, "v1", "v1", "v1"), replaced}, "execution identity changed", "1"},
-		{"another deploy fails and rolls back to the update", 409, 403, states{session("2", failed, "v3", "v1", "v1")}, "Conflict", "1"},
-		{"another deploy never gets its authorization", 409, 403, states{session("2", waiting, "v1", "v1", "v1"), session("2", waiting, "v1", "v1", "v1")}, "Conflict\nForbidden", "1"},
-		{"nothing changed", 409, 403, states{session("1", "", "v1", "v1", "v1")}, "Conflict", "1"},
-		{"a required app changes too, rejected", 412, 403, states{session("2", succeeded, "v3", "v2", "v1")}, "another deploy changed hosted, worker while", "1"},
-		{"a required app changes too, lost response", 503, 403, states{session("2", succeeded, "v3", "v2", "v1")}, "<nil>", "1"},
+		{"another app changes", 409, states{session("2", running, "v1", "v1", "v2"), session("3", running, "v1", "v1", "v2"), session("4", succeeded, "v1", "v1", "v2")}, "<nil>", "14"},
+		{"the app changes", 409, states{session("2", running, "v2", "v1", "v1"), session("3", "", "v2", "v1", "v1")}, "another deploy changed hosted while", "1"},
+		{"the update goes live", 409, states{session("2", running, "v3", "v1", "v1"), session("3", succeeded, "v3", "v1", "v1")}, "<nil>", "1"},
+		{"the session is replaced", 409, states{session("2", running, "v1", "v1", "v1"), replaced}, "execution identity changed", "1"},
+		{"another deploy fails and rolls back to the update", 409, states{session("2", failed, "v3", "v1", "v1")}, "Conflict", "1"},
+		{"nothing changed", 409, states{session("1", "", "v1", "v1", "v1")}, "Conflict", "1"},
+		{"a required app changes too, rejected", 412, states{session("2", succeeded, "v3", "v2", "v1")}, "another deploy changed hosted, worker while", "1"},
+		{"a required app changes too, lost response", 503, states{session("2", succeeded, "v3", "v2", "v1")}, "<nil>", "1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -414,10 +412,6 @@ func TestUpdateConflicts(t *testing.T) {
 					}
 					writeJSON(w, production)
 				}, protocol.ToolGetSession)
-				h.control.on(func(w http.ResponseWriter, _ *http.Request) {
-					w.WriteHeader(tc.authorized)
-					writeJSON(w, struct{}{})
-				}, protocol.ToolAuthorizeLifecycle)
 				h.control.on(func(w http.ResponseWriter, r *http.Request) {
 					var input protocol.UpdateSessionRequest
 					ok(t, json.NewDecoder(r.Body).Decode(&input))
@@ -617,7 +611,6 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					deleted.Store(true)
 					writeJSON(w, protocol.DeleteSessionResult{Deleted: true})
 				}, protocol.ToolDeleteSession)
-				h.control.on(func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, struct{}{}) }, protocol.ToolAuthorizeLifecycle)
 				h.mux.HandleFunc("HEAD /echo/", func(w http.ResponseWriter, r *http.Request) {
 					if r.Header.Get("Authorization") != "Bearer https://"+r.Host {
 						w.WriteHeader(http.StatusUnauthorized)
@@ -755,6 +748,26 @@ func publishTypeMetadata(t *testing.T, fixture *imageRegistry, registry, reposit
 	return registry + "/" + repository + "@" + index.Digest.String()
 }
 
+// publishBinding publishes a release of the binding db that has a Go package, and returns the app that runs it and its contract.
+func publishBinding(t *testing.T, fixture *imageRegistry) (protocol.App, json.RawMessage) {
+	t.Helper()
+	metadata := &typegen.Metadata{Identity: typegen.Identity{Name: "example.com/db", Version: "1.0.0"}, Package: map[string]string{"db.go": "package db\n\nimport _ \"example.com/driver\"\n"}}
+	image := publishTypeMetadata(t, fixture, testRegistry, "db", metadata)
+	fixture.items[dbRelease] = registryItem{protocol.MIMEApplicationJSON, fmt.Appendf(nil, `{"server":{"name":"example.com/db","version":"1.0.0","description":"DB","packages":[{"registryType":"oci","identifier":%q,"transport":{"type":"streamable-http","url":"http://localhost:3000/mcp"}}]}}`, image)}
+	return protocol.App{Name: "db", Binding: true, Release: &protocol.Release{Name: "example.com/db", Version: "1.0.0"}}, must(typegen.NewDocument(metadata))(t).Data
+}
+
+const dbRelease = "/v0.1/servers/example.com/db/versions/1.0.0"
+
+// goBinder is the app orders in Go, which binds the given apps and finds every module in its own directory.
+func goBinder(bindings string) map[string]string {
+	return map[string]string{
+		"orders/server.json": serverJSON("orders", `"bindings":[`+bindings+`]`), "orders/server.go": "package main\n",
+		"orders/go.mod":     "module example.com/orders\n\ngo 1.27.0\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n\nreplace (\n\texample.com/driver => ./driver\n\tgithub.com/holon-sh/sdk-go => ./sdk\n)\n",
+		"orders/sdk/go.mod": "module github.com/holon-sh/sdk-go\n", "orders/driver/go.mod": "module example.com/driver\n", "orders/driver/driver.go": "package driver\n",
+	}
+}
+
 func TestDeployBindingsAndProvider(t *testing.T) {
 	t.Parallel()
 	const (
@@ -868,6 +881,13 @@ func TestTypesGenerateFromInstallation(t *testing.T) {
 		}
 
 		workspace := t.TempDir()
+		db, _ := publishBinding(t, h.registry)
+		h.mux.Handle("registry.modelcontextprotocol.io/", h.registry)
+		h.mux.Handle(testRegistry+"/", h.registry)
+		serveProduction(t, h, db)
+		testfiles.Write(t, workspace, goBinder(`"db"`))
+		ok(t, executeCommand(t.Context(), []string{"types", "generate", filepath.Join(workspace, "orders")}, nil, nil, h.run))
+		testfiles.Read(t, workspace, "orders/holon/db/db.go")
 		project, sibling := filepath.Join(workspace, "project"), filepath.Join(workspace, "sibling")
 		testfiles.Write(t, project, map[string]string{"holon.yaml": "origin: " + testOrigin + "\napps:\n  - name: consumer\n    path: consumer\n  - name: sibling\n    path: ../sibling\n"})
 		writeApp(t, filepath.Join(project, "consumer"), "hosted")
@@ -1025,6 +1045,7 @@ func TestDeployGoSourceApp(t *testing.T) {
 		testfiles.Write(t, root, map[string]string{
 			"go.mod":       "module example.com/orders\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n",
 			"package.json": `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-ui":"^0.0.1"}}`,
+			"server.json":  serverJSON("orders", `"bindings":["cache","db"]`),
 			"server.go": `package main
 
 import holon "github.com/holon-sh/sdk-go"
@@ -1034,7 +1055,8 @@ var app = holon.NewApp(holon.AppConfig{PageDir: "dist"})
 		})
 		h := newRunHarness(t)
 		builds := serveBuilds(t, h)
-		deployed := serveProduction(t, h)
+		db, document := publishBinding(t, h.registry)
+		deployed := serveProduction(t, h, db, protocol.App{Name: "cache", Binding: true})
 		h.start(t)
 
 		ok(t, executeCommand(t.Context(), []string{"deploy", "orders=" + root}, nil, nil, h.run))
@@ -1047,7 +1069,7 @@ var app = holon.NewApp(holon.AppConfig{PageDir: "dist"})
 			t.Fatalf("deployed %d apps from %d builds, want 1 app from 1 single-pass build", len(*deployed), len(builds.calls))
 		}
 		build := builds.calls[0]
-		if want := (runtimecontract.BuildSpec{App: "orders", SourceDigest: build.spec.SourceDigest, Page: true}); !reflect.DeepEqual(build.spec, want) {
+		if want := (runtimecontract.BuildSpec{App: "orders", SourceDigest: build.spec.SourceDigest, Page: true, Labels: build.spec.Labels, Dependencies: map[string]json.RawMessage{"db": document}}); !reflect.DeepEqual(build.spec, want) {
 			t.Errorf("build request = %+v, want %+v", build.spec, want)
 		}
 	})

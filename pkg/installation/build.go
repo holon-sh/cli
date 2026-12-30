@@ -308,9 +308,16 @@ func (app manifestApp) requires() []string {
 	return slices.Compact(names)
 }
 
+func (app manifestApp) packages() []string {
+	if targets, _ := typegen.DeclaredTargets(app.Path); app.Path == "" || !slices.Contains(targets, typegen.TargetGo) {
+		return nil
+	}
+	return app.resolved.Bindings
+}
+
 func installedApps(apps []manifestApp) (names []string) {
 	for _, app := range apps {
-		for _, name := range app.requires() {
+		for _, name := range slices.Concat(app.requires(), app.packages()) {
 			if !slices.Contains(names, name) && !slices.ContainsFunc(apps, func(a manifestApp) bool { return a.Name == name }) {
 				names = append(names, name)
 			}

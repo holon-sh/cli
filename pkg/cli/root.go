@@ -302,7 +302,7 @@ func appConsumer(name, dir string, paths map[string]typegen.Path, app, resolve b
 		return nil, nil, err
 	}
 	if desc != nil && c != nil && resolve {
-		if c.Sources, err = typegen.RequiredSources(desc.Requires, paths); err != nil {
+		if c.Sources, err = typegen.RequiredSources(desc, c.Targets, paths); err != nil {
 			return c, desc, err
 		}
 	}
@@ -415,7 +415,7 @@ func NewCommand(version string, signIn typegen.SignIn, resolveApp appResolver) *
 func newTypes(resolveApp appResolver) *cobra.Command {
 	types := &cobra.Command{Use: "types", Short: "Generate and check typed MCP clients and print MCP contracts", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() }}
 	var verbose bool
-	var contract, output, image string
+	var contract, output, image, pkg string
 	var servers []string
 	generate := &cobra.Command{
 		Use: "generate [DIR]", Short: "Generate typed clients for MCP servers", Long: "Generate typed clients for MCP servers.\n\n" + dependencyHelp,
@@ -437,6 +437,9 @@ func newTypes(resolveApp appResolver) *cobra.Command {
 				if err == nil {
 					document, err = typegen.ResolveDocument(cmd.Context(), source, options)
 				}
+				if err == nil && pkg != "" {
+					document, err = document.WithPackage(pkg)
+				}
 				if err == nil && toImage {
 					if image, err = typegen.AddDocument(cmd.Context(), image, document, nil); err == nil {
 						_, err = fmt.Fprintln(cmd.OutOrStdout(), image)
@@ -456,8 +459,8 @@ func newTypes(resolveApp appResolver) *cobra.Command {
 				_, err = cmd.OutOrStdout().Write(buf.Bytes())
 				return err
 			}
-			if output != "" || image != "" {
-				return errors.New("--output and --image take a --contract document")
+			if output != "" || image != "" || pkg != "" {
+				return errors.New("--output, --image and --package take a --contract document")
 			}
 			progress := io.Discard
 			if verbose {
@@ -470,6 +473,7 @@ func newTypes(resolveApp appResolver) *cobra.Command {
 	generate.Flags().StringVar(&contract, "contract", "", "Print one server's MCP contract instead of generating")
 	generate.Flags().StringVarP(&output, "output", "o", "", "Write the --contract document to FILE, such as holon-contract.json")
 	generate.Flags().StringVar(&image, "image", "", "Give IMAGE, which docker built and pushed, the --contract document, and print the image that has it")
+	generate.Flags().StringVar(&pkg, "package", "", "Put the Go package in DIR in the --contract document, for the Go apps that bind the server")
 	generate.MarkFlagsMutuallyExclusive("output", "image")
 	serverFlag(generate, &servers)
 	generate.Flags().BoolVarP(&verbose, "verbose", "v", false, "Show generation details")
