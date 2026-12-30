@@ -373,31 +373,29 @@ func scopedApps(names []string, apps []protocol.App) []protocol.App {
 	return slices.DeleteFunc(ownApps(apps), func(a protocol.App) bool { return !slices.Contains(names, a.Name) })
 }
 
-func anyChanged(apps, before, after []protocol.App) bool {
-	changed := protocol.ChangedApps(ownApps(before), ownApps(after))
-	return slices.ContainsFunc(apps, func(app protocol.App) bool { return slices.Contains(changed, app.Name) })
-}
-
-func rolledOut(session protocol.SessionResponse, apps []protocol.App) bool {
-	var installed []protocol.App
+func runningApps(session protocol.SessionResponse) (installed []protocol.App) {
 	for _, release := range session.Releases {
 		if app := release.Installed; app != nil && (app.Binding || slices.ContainsFunc(session.Endpoints, func(e protocol.SessionEndpoint) bool { return e.Name == app.Name })) {
 			installed = append(installed, *app)
 		}
 	}
-	return !anyChanged(apps, session.Apps, installed)
+	return installed
 }
 
 func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.SessionResponse, output *progressOutput, apps []protocol.App) (protocol.SessionResponse, error) {
 	defer output.measure(accepted.Name, "rollout")()
 	session, compute := accepted, sessionCompute{}
+	expected := ownApps(accepted.Apps)
+	mine := func(names ...string) bool {
+		return slices.ContainsFunc(apps, func(app protocol.App) bool { return slices.Contains(names, app.Name) })
+	}
 	for {
 		ready, err := SessionReady(session)
-		own := accepted.Operation != nil && lifecyclePending(session) && session.Operation.ID == accepted.Operation.ID
-		if !own && rolledOut(session, apps) {
+		busy := lifecyclePending(session) && session.Lifecycle != nil && mine(session.Lifecycle.App)
+		if !busy && session.Condition(protocol.ConditionReady).Type != "" && !mine(protocol.ChangedApps(expected, runningApps(session))...) {
 			ready, err = true, nil
 		}
-		if session.UID != accepted.UID || session.Generation < accepted.Generation || err == nil && anyChanged(apps, accepted.Apps, session.Apps) {
+		if session.UID != accepted.UID || session.Generation < accepted.Generation || err == nil && mine(protocol.ChangedApps(expected, ownApps(session.Apps))...) {
 			return session, errors.New("deployment was superseded")
 		}
 		reportSessionProgress(session, output, true)

@@ -382,7 +382,7 @@ func TestAppCommands(t *testing.T) {
 				removed := protocol.SessionResponse{Name: input.Session, Revision: "3", Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}}}
 				if hookFailure != "" {
 					removed.Operation = &protocol.LifecycleOperation{ID: "remove"}
-					removed.Lifecycle = &protocol.LifecycleStatus{ID: "remove", Phase: protocol.PhaseFailed, Hook: "pre-delete", Message: hookFailure}
+					removed.Lifecycle = &protocol.LifecycleStatus{ID: "remove", App: "chat", Phase: protocol.PhaseFailed, Hook: "pre-delete", Message: hookFailure}
 				}
 				writeJSON(w, sessionAnswer{removed, died})
 				return
@@ -408,7 +408,7 @@ func TestAppCommands(t *testing.T) {
 			if err := json.NewDecoder(r.Body).Decode(&input); err != nil || input.ExpectedRevision != "1" {
 				t.Errorf("update = %+v, %v", input, err)
 			}
-			resp, update := protocol.SessionResponse{Name: input.Session, Revision: "2", Operation: &protocol.LifecycleOperation{ID: "remove"}}, input.Session+" remove="+strings.Join(input.Remove, ",")
+			resp, update := protocol.SessionResponse{Name: input.Session, Revision: "2"}, input.Session+" remove="+strings.Join(input.Remove, ",")
 			for _, app := range input.Desired.Apps {
 				if app["image"] == nil && app["remote"] == nil {
 					t.Errorf("updated app without its image: %s", app)

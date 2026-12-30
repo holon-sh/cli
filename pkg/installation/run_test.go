@@ -358,7 +358,7 @@ func TestConcurrentProductionChanges(t *testing.T) {
 						w.WriteHeader(tc.status)
 						writeJSON(w, session)
 						replace(tc.changed, app(tc.changed, "concurrent"))
-						session.Operation, session.Lifecycle = &protocol.LifecycleOperation{ID: "concurrent"}, &protocol.LifecycleStatus{ID: "concurrent", Phase: map[string]string{"failing": protocol.PhaseFailed}[tc.changed]}
+						session.Operation, session.Lifecycle = &protocol.LifecycleOperation{ID: "concurrent"}, &protocol.LifecycleStatus{ID: "concurrent", App: tc.changed, Phase: map[string]string{"failing": protocol.PhaseFailed}[tc.changed]}
 						session.Releases = nil
 						for _, deployed := range input.Desired.Apps {
 							session.Releases = append(session.Releases, protocol.InstalledRelease{Name: deployed.Name, Installed: &deployed})
@@ -587,10 +587,13 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					}
 					created.Apps = req.Apps
 					switch tc.name {
-					case "JSON", "another app cannot start":
+					case "JSON":
 						created.Apps = append(created.Apps, protocol.App{Name: "agent"})
+						created.Releases, created.Endpoints = []protocol.InstalledRelease{{Name: "echo", Installed: &req.Apps[0]}}, []protocol.SessionEndpoint{{Name: "echo"}}
+					case "another app cannot start":
+						created.Apps, created.Operation = append(created.Apps, protocol.App{Name: "agent"}), &protocol.LifecycleOperation{ID: "agent"}
 					case "ready":
-						created.Apps, created.Operation = append(created.Apps, protocol.App{Name: "other", Image: "registry.example/other:v1"}), &protocol.LifecycleOperation{ID: "pre-deploy"}
+						created.Apps, created.Operation = append(created.Apps, protocol.App{Name: "other", Image: "registry.example/other:v1"}), &protocol.LifecycleOperation{ID: "deploy"}
 					}
 					writeJSON(w, created)
 				}, protocol.ToolCreateSession)
@@ -605,15 +608,15 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					switch tc.name {
 					case "ready":
 						ready.Apps = append(slices.Clone(created.Apps[:1]), protocol.App{Name: "other", Image: "registry.example/other:v2"})
-						ready.Lifecycle = &protocol.LifecycleStatus{ID: "pre-deploy", Phase: protocol.PhaseSucceeded}
+						ready.Lifecycle = &protocol.LifecycleStatus{ID: "deploy", Phase: protocol.PhaseSucceeded}
 						if toolArgs(r)["revision"] == "1" {
-							ready.Revision, ready.Releases, ready.Lifecycle = "2", nil, &protocol.LifecycleStatus{ID: "pre-deploy", Hook: "pre-deploy", App: "echo"}
+							ready.Revision, ready.Lifecycle = "2", &protocol.LifecycleStatus{ID: "deploy", Hook: "post-deploy", App: "echo"}
 						}
 					case "cancelled startup":
 						cancel()
 						ready.Conditions, ready.Releases = nil, nil
 					case "another app cannot start":
-						ready.Conditions = []protocol.Condition{{Type: protocol.ConditionReady, Status: "False", Reason: protocol.ReasonProgressDeadline}}
+						ready.Lifecycle = &protocol.LifecycleStatus{ID: "agent", App: "agent", Phase: protocol.PhaseFailed}
 					case "failed named session":
 						ready.Releases[0].Installed = &protocol.App{Name: "echo"}
 						ready.Operation = &protocol.LifecycleOperation{ID: "pre-deploy"}
@@ -663,7 +666,7 @@ func TestDetachedDevLifecycle(t *testing.T) {
 						t.Fatalf("progress = %s", progress.String())
 					}
 				default:
-					if err != nil || !strings.Contains(output.String(), "Expires  2030-01-02T00:00:00Z") || strings.Contains(progress.String(), "Running pre-deploy for echo (15s)\n") != (tc.name == "ready") {
+					if err != nil || !strings.Contains(output.String(), "Expires  2030-01-02T00:00:00Z") || strings.Contains(progress.String(), "Running post-deploy for echo (15s)\n") != (tc.name == "ready") {
 						t.Fatalf("detached session = %v, output=%s, progress=%s", err, output.String(), progress.String())
 					}
 				}
