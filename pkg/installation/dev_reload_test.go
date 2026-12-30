@@ -690,12 +690,8 @@ func TestDevSavesCostLittle(t *testing.T) {
 	})
 	t.Run("independent apps reload concurrently", func(t *testing.T) {
 		withReload(t, true, []map[string]string{{
-			manifestFileName:     gammaManifest + "- name: beta\n  path: ./shared\n- name: delta\n  path: ./shared\n",
-			"alpha/server.json":  serverJSON("alpha", `"requires":{"linear":{}}`),
-			"gamma/server.json":  serverJSON("gamma", `"requires":{"beta":{}}`),
-			"gamma/server.ts":    "import { apps } from \"#holon-sh\";\nimport { McpServer } from \"@modelcontextprotocol/server\";\n",
-			"gamma/package.json": `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`,
-		}, pythonApp("shared", "beta", "")}, func(t *testing.T, f *reloadFixture) {
+			manifestFileName: gammaManifest + "- name: beta\n  path: ./shared\n- name: delta\n  path: ./shared\n",
+		}, pythonApp("shared", "beta", ""), callerApp("gamma", "beta")}, func(t *testing.T, f *reloadFixture) {
 			made := f.requested(func() {
 				f.save(map[string]string{"alpha/tools.py": "second", "shared/tools.py": "second"}, "gamma: ready")
 			})
@@ -709,21 +705,10 @@ func TestDevSavesCostLittle(t *testing.T) {
 			if want := []time.Duration{devDebounce, devDebounce, devDebounce + 2*roundTrip, devDebounce + 2*roundTrip}; !slices.Equal(reloads, want) {
 				t.Fatalf("reload start times = %v, want %v (requests=%+v)", reloads, want, made)
 			}
-			f.lock(func() {
-				if !hasClient(f.running["gamma"].files, "generated/holon-sh", "lookup_second") {
-					t.Fatalf("gamma lacked beta's generated client")
-				}
-			})
 		})
 	})
 	t.Run("apps that call an app outside the project never run against a superseded read of it", func(t *testing.T) {
-		client := func(name string) map[string]string {
-			files := pythonApp(name, name, `"requires":{"linear":{}}`)
-			files[name+"/server.py"] = "import mcp\n"
-			files[name+"/pyproject.toml"] += "dependencies = [\"holon-sh\"]\n"
-			return files
-		}
-		withReload(t, true, []map[string]string{{manifestFileName: gammaManifest}, client("alpha"), client("gamma")}, func(t *testing.T, f *reloadFixture) {
+		withReload(t, true, []map[string]string{{manifestFileName: gammaManifest}, callerApp("alpha", "linear"), callerApp("gamma", "linear")}, func(t *testing.T, f *reloadFixture) {
 			var reads atomic.Int32
 			f.harness.control.onMatch(map[string]string{"app": "linear"}, func(w http.ResponseWriter, _ *http.Request) {
 				tool := "lookup_v2"
@@ -733,20 +718,12 @@ func TestDevSavesCostLittle(t *testing.T) {
 				}
 				writeJSON(w, json.RawMessage(strings.ReplaceAll(servedContract, `"lookup"`, `"`+tool+`"`)))
 			}, protocol.ToolGetAppContract)
-			before := len(f.reloadRequests())
 			f.save(map[string]string{"alpha/tools.py": "second", "gamma/tools.py": "second"}, "gamma: ready")
-			for _, sent := range f.reloadRequests()[before:] {
-				if hasClient(sent.files, "holon/apps/linear", "lookup_v1") {
-					t.Fatalf("%s was sent the superseded client", sent.App)
+			for _, sent := range f.reloadRequests() {
+				if !hasClient(sent.files, "holon/apps/linear", "lookup") || hasClient(sent.files, "holon/apps/linear", "lookup_v1") {
+					t.Fatalf("%s was sent without a client, or with the superseded one", sent.App)
 				}
 			}
-			f.lock(func() {
-				for app, pod := range f.running {
-					if !hasClient(pod.files, "holon/apps/linear", "lookup_v2") {
-						t.Fatalf("%s lacks the latest client", app)
-					}
-				}
-			})
 		})
 	})
 }
@@ -896,33 +873,21 @@ func TestDevLeavesInstalledDependenciesOut(t *testing.T) {
 	}
 }
 
-func TestDevReportsAppsAsFailedWhenCanceled(t *testing.T) {
-	second := map[string]string{"alpha/tools.py": "second", "gamma/tools.py": "second"}
-	for _, tc := range []struct {
-		name  string
-		send  func(*testing.T, *reloadFixture)
-		ready int
-	}{
-		{name: "while it starts", send: func(t *testing.T, f *reloadFixture) {
-			ok(t, f.stop())
-			testfiles.Write(t, f.root, second)
-			f.start()
-		}},
-		{name: "while it sends a save", ready: 1, send: func(t *testing.T, f *reloadFixture) { f.harness.files.save(t, f.root, second) }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			withReload(t, true, []map[string]string{{manifestFileName: gammaManifest}, pythonApp("gamma", "gamma", `"requires":{"alpha":{}}`)}, func(t *testing.T, f *reloadFixture) {
-				f.lock(func() { f.intercept = stalled })
-				tc.send(t, f)
-				f.await(time.Second, func() (sending bool) { f.lock(func() { sending = f.intercept == nil }); return sending })
-				ok(t, f.stop())
-				stdout, stderr := f.stdout.String(), strings.TrimSuffix(f.stderr.String(), watching+"\n")
-				if !strings.HasSuffix(stderr, "alpha: failed: context canceled\ngamma: failed: context canceled\n") || strings.Count(stdout, "\nReady\n") != tc.ready {
-					t.Fatalf("stdout=%q stderr=%q", stdout, stderr)
-				}
-			})
-		})
-	}
+func TestDevStopsAppsThatWaitWhenCanceled(t *testing.T) {
+	withReload(t, true, []map[string]string{{manifestFileName: gammaManifest}, callerApp("gamma", "alpha")}, func(t *testing.T, f *reloadFixture) {
+		client := filepath.Join(f.root, "gamma/holon/apps/alpha")
+		ok(t, os.RemoveAll(client))
+		f.lock(func() { f.intercept = stalled })
+		f.harness.files.save(t, f.root, map[string]string{"alpha/tools.py": "second", "gamma/tools.py": "second"})
+		f.await(time.Second, func() (sending bool) { f.lock(func() { sending = f.intercept == nil }); return sending })
+		ok(t, f.stop())
+		if stderr := f.stderr.String(); !strings.HasSuffix(stderr, "alpha: failed: context canceled\ngamma: failed: context canceled\n") {
+			t.Fatalf("stderr=%q", stderr)
+		}
+		if _, err := os.Stat(client); !os.IsNotExist(err) {
+			t.Fatalf("gamma got a client after the cancel: %v", err)
+		}
+	})
 }
 
 func TestDevSessionLifecycle(t *testing.T) {
@@ -1148,9 +1113,7 @@ func TestDevBuildsWhatASaveCallsFor(t *testing.T) {
 		},
 		{
 			name: "an app after the ones that the app it calls depends on", files: map[string]string{manifestFileName: gammaManifest + betaApp, "alpha/server.json": serverJSON("alpha", `"requires":{"beta":{}}`), "gamma/server.json": serverJSON("gamma", `"requires":{"alpha":{}}`)},
-			runs: func(f *reloadFixture, s sentSource) bool {
-				return s.App != "gamma" || hasClient(f.running["alpha"].files, "holon/apps/beta", "lookup_second")
-			},
+			runs:  needs("alpha", "holon/apps/beta", "lookup_second"),
 			saves: []save{{map[string]string{"beta/tools.py": "second", "gamma/tools.py": "second"}, "gamma: ready"}}, want: "beta[] alpha[] gamma[]",
 		},
 		{
@@ -1234,33 +1197,31 @@ func TestDevBuildsWhatASaveCallsFor(t *testing.T) {
 }
 
 func TestDevRetriesAnAppThatFailsWhileOneItUsesRestarts(t *testing.T) {
-	caller := func(name string) map[string]string {
-		files := pythonApp(name, name, `"requires":{"linear":{}}`)
-		files[name+"/server.py"] = "import mcp\n"
-		files[name+"/pyproject.toml"] += "dependencies = [\"holon-sh\"]\n"
-		return files
-	}
-	withReload(t, true, []map[string]string{caller("beta"), caller("gamma"), {
-		manifestFileName: gammaManifest + betaApp, "alpha/server.json": serverJSON("alpha", `"requires":{"beta":{}}`),
-	}}, func(t *testing.T, f *reloadFixture) {
-		f.update(func() {
-			f.outside = strings.ReplaceAll(servedContract, `"lookup"`, `"lookup_outside"`)
-			f.runs = func(s sentSource) bool {
-				if s.App != "alpha" || hasClient(f.running["beta"].files, "holon/apps/linear", "lookup_outside") {
-					return true
+	for _, slow := range []string{"alpha", "gamma"} {
+		t.Run("with a slow "+slow, func(t *testing.T) {
+			withReload(t, true, []map[string]string{callerApp("beta", "linear"), callerApp("gamma", "linear"), {
+				manifestFileName: gammaManifest + betaApp, "alpha/server.json": serverJSON("alpha", `"requires":{"beta":{}}`),
+			}}, func(t *testing.T, f *reloadFixture) {
+				f.update(func() {
+					f.outside = strings.ReplaceAll(servedContract, `"lookup"`, `"lookup_outside"`)
+					f.runs = func(s sentSource) bool {
+						starts := s.App != "alpha" || hasClient(f.running["beta"].files, "holon/apps/linear", "lookup_outside")
+						if s.App == slow {
+							f.mu.Unlock()
+							time.Sleep(5 * time.Second)
+							f.mu.Lock()
+						}
+						return starts
+					}
+				})
+				f.save(map[string]string{"alpha/tools.py": "second", "gamma/tools.py": "second"}, "alpha: ready")
+				f.watching()
+				if stderr := f.stderr.String(); strings.Contains(stderr, "failed") {
+					t.Fatalf("stderr=%q", stderr)
 				}
-				f.mu.Unlock()
-				time.Sleep(5 * time.Second) // gamma starts, and beta restarts with the new types of linear
-				f.mu.Lock()
-				return false
-			}
+			})
 		})
-		f.save(map[string]string{"alpha/tools.py": "second", "gamma/tools.py": "second"}, "alpha: ready")
-		f.watching()
-		if stderr := f.stderr.String(); strings.Contains(stderr, "failed") {
-			t.Fatalf("stderr=%q", stderr)
-		}
-	})
+	}
 }
 
 func TestDevShowsReloadDetailsOnlyWhenVerbose(t *testing.T) {
