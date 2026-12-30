@@ -375,7 +375,7 @@ func scopedApps(names []string, apps []protocol.App) []protocol.App {
 
 func runningApps(session protocol.SessionResponse) (installed []protocol.App) {
 	for _, release := range session.Releases {
-		if app := release.Installed; app != nil && (app.Binding || slices.ContainsFunc(session.Endpoints, func(e protocol.SessionEndpoint) bool { return e.Name == app.Name })) {
+		if app := release.Installed; app != nil && (app.Binding || len(scopedApps([]string{app.Name}, session.Apps)) == 0 || slices.ContainsFunc(session.Endpoints, func(e protocol.SessionEndpoint) bool { return e.Name == app.Name })) {
 			installed = append(installed, *app)
 		}
 	}
