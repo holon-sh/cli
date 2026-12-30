@@ -897,15 +897,18 @@ func TestDevLeavesInstalledDependenciesOut(t *testing.T) {
 }
 
 func TestDevReportsAppsAsFailedWhenCanceled(t *testing.T) {
+	second := map[string]string{"alpha/tools.py": "second", "gamma/tools.py": "second"}
 	for _, tc := range []struct {
 		name  string
 		send  func(*testing.T, *reloadFixture)
 		ready int
 	}{
-		{name: "while it starts", send: func(t *testing.T, f *reloadFixture) { ok(t, f.stop()); f.start() }},
-		{name: "while it sends a save", ready: 1, send: func(t *testing.T, f *reloadFixture) {
-			f.harness.files.save(t, f.root, map[string]string{"alpha/tools.py": "second", "gamma/tools.py": "second"})
+		{name: "while it starts", send: func(t *testing.T, f *reloadFixture) {
+			ok(t, f.stop())
+			testfiles.Write(t, f.root, second)
+			f.start()
 		}},
+		{name: "while it sends a save", ready: 1, send: func(t *testing.T, f *reloadFixture) { f.harness.files.save(t, f.root, second) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withReload(t, true, []map[string]string{{manifestFileName: gammaManifest}, pythonApp("gamma", "gamma", `"requires":{"alpha":{}}`)}, func(t *testing.T, f *reloadFixture) {
