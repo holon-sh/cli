@@ -305,6 +305,7 @@ func TestConcurrentProductionChanges(t *testing.T) {
 		}{
 			{"hosted", "deployment was superseded", 200},
 			{"other", "<nil>", 200},
+			{"failing", "<nil>", 200},
 			{"canceled", "canceled, but the update may still roll out", 200},
 			{"canceled", "canceled, but the update may still roll out", 503},
 			{"canceled", "Conflict\ncontext canceled", 409},
@@ -315,7 +316,8 @@ func TestConcurrentProductionChanges(t *testing.T) {
 					app := func(name, path string) protocol.App {
 						return protocol.App{Name: name, Remote: &protocol.Remote{URL: "https://example.com/" + path}, Access: &protocol.AppAccess{Server: &protocol.AccessRule{}}}
 					}
-					session := protocol.SessionResponse{Name: protocol.ProductionName, Revision: "1", Apps: []protocol.App{app("hosted", "original"), app("other", "original")}}
+					session := protocol.SessionResponse{Name: protocol.ProductionName, Revision: "1", Apps: []protocol.App{app("hosted", "original"), app("other", "original")}, Endpoints: []protocol.SessionEndpoint{{Name: "hosted"}}}
+					session.Releases = []protocol.InstalledRelease{{Name: "hosted", Installed: new(app("hosted", "original"))}}
 					replace := func(name string, apps ...protocol.App) {
 						session.Apps = append(slices.DeleteFunc(session.Apps, func(a protocol.App) bool { return a.Name == name }), apps...)
 					}
@@ -339,6 +341,9 @@ func TestConcurrentProductionChanges(t *testing.T) {
 						}
 						fetched.Store(true)
 						writeJSON(w, session)
+						if session.Lifecycle != nil {
+							session.Lifecycle.Phase = protocol.PhaseFailed
+						}
 					}, protocol.ToolGetSession)
 					h.control.on(func(w http.ResponseWriter, r *http.Request) {
 						if tc.status == 0 {
@@ -353,7 +358,11 @@ func TestConcurrentProductionChanges(t *testing.T) {
 						w.WriteHeader(tc.status)
 						writeJSON(w, session)
 						replace(tc.changed, app(tc.changed, "concurrent"))
-						session.Operation, session.Lifecycle = &protocol.LifecycleOperation{ID: "concurrent"}, &protocol.LifecycleStatus{ID: "concurrent", Phase: protocol.PhaseSucceeded}
+						session.Operation, session.Lifecycle = &protocol.LifecycleOperation{ID: "concurrent"}, &protocol.LifecycleStatus{ID: "concurrent", Phase: map[string]string{"failing": protocol.PhaseFailed}[tc.changed]}
+						session.Releases = nil
+						for _, deployed := range input.Desired.Apps {
+							session.Releases = append(session.Releases, protocol.InstalledRelease{Name: deployed.Name, Installed: &deployed})
+						}
 						session.Conditions = []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}}
 					}, protocol.ToolUpdateSession)
 					h.start(t)
@@ -580,11 +589,11 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					switch tc.name {
 					case "JSON", "another app cannot start":
 						created.Apps = append(created.Apps, protocol.App{Name: "agent"})
-						created.Releases = []protocol.InstalledRelease{{Name: "echo", Installed: &req.Apps[0]}}
+						created.Releases, created.Endpoints = []protocol.InstalledRelease{{Name: "echo", Installed: &req.Apps[0]}}, []protocol.SessionEndpoint{{Name: "echo"}}
 					case "failed named session":
 						created.Releases = []protocol.InstalledRelease{{Name: "echo", Installed: &protocol.App{Name: "echo"}}}
 					case "ready":
-						created.Apps = append(created.Apps, protocol.App{Name: "other", Image: "registry.example/other:v1"})
+						created.Apps, created.Operation = append(created.Apps, protocol.App{Name: "other", Image: "registry.example/other:v1"}), &protocol.LifecycleOperation{ID: "pre-deploy"}
 					}
 					writeJSON(w, created)
 				}, protocol.ToolCreateSession)
@@ -598,9 +607,10 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					switch tc.name {
 					case "ready":
 						ready.Apps = append(slices.Clone(created.Apps[:1]), protocol.App{Name: "other", Image: "registry.example/other:v2"})
+						ready.Releases = []protocol.InstalledRelease{{Name: "echo", Installed: &created.Apps[0]}}
+						ready.Lifecycle = &protocol.LifecycleStatus{ID: "pre-deploy", Phase: protocol.PhaseSucceeded}
 						if toolArgs(r)["revision"] == "1" {
-							ready.Revision, ready.Operation = "2", &protocol.LifecycleOperation{ID: "pre-deploy"}
-							ready.Lifecycle = &protocol.LifecycleStatus{ID: "pre-deploy", Hook: "pre-deploy", App: "echo"}
+							ready.Revision, ready.Lifecycle = "2", &protocol.LifecycleStatus{ID: "pre-deploy", Hook: "pre-deploy", App: "echo"}
 						}
 					case "cancelled startup":
 						cancel()
