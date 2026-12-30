@@ -653,7 +653,7 @@ func (d *devLoop) build(ctx context.Context, app manifestApp) (restarted bool, e
 	}
 	for _, name := range app.resolved.Requires {
 		if d.local(name) != nil && d.contracts[name].served == nil {
-			return false, fmt.Errorf("it requires %s, which has not started", name)
+			return false, fmt.Errorf("not updated, because %s failed", name)
 		}
 	}
 	if !slices.ContainsFunc(d.session.Apps, func(c protocol.App) bool { return c.Name == app.Name }) {
