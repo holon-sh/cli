@@ -44,7 +44,7 @@ const generateExamples = `  # Generate for the current project
 
   # Name a dependency's source: a server directory, a server entry, an MCP registry server, a remote MCP server named docs
   holon types generate -s ../orders
-  holon types generate -s ../orders/server.py
+  holon types generate -s ../orders/app.py
   holon types generate -s https://registry.modelcontextprotocol.io/v0.1/servers/io.github.upstash%2Fcontext7/versions/4.4.4
   holon types generate -s hf=https://huggingface.co/mcp
 
