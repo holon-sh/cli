@@ -27,7 +27,6 @@ func TestDiscoverApps(t *testing.T) {
 		{name: "a folder names an app whose project cannot", dir: "my-app", files: project("@acme/auth"), want: "my-app:."},
 		{name: "a reserved name", dir: "auth", files: project("@acme/auth"), wantErr: "cannot derive a valid app name"},
 		{name: "an app in a folder of an app", dir: "orders", files: map[string]string{"other/server.py": "", "other/pyproject.toml": python, "server.py": "", "pyproject.toml": python}, wantErr: "list the ones to run"},
-		{name: "a server.json without a server", dir: "orders", files: map[string]string{"server.json": `{"name":"io.github.acme/orders","version":"1.0.0"}`}, want: ""},
 		{
 			name: "only folders that are apps", dir: "project", want: "beta:beta delta:delta gamma:gamma",
 			files: map[string]string{

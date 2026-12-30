@@ -63,7 +63,7 @@ func TestWriteScaffoldsAnAppInEachLanguage(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "orders")
 			created, _, _, err := (Project{Dir: dir, Language: lang, Name: "io.github.acme/orders"}).Write()
 			testfiles.OK(t, err)
-			if server := testfiles.Read(t, dir, "app."+lang); slices.Contains(created, "server.json") || !strings.Contains(server, `"io.github.acme/orders"`) || !strings.Contains(server, `"The orders app"`) {
+			if server := testfiles.Read(t, dir, "app."+lang); !strings.Contains(server, `"io.github.acme/orders"`) || !strings.Contains(server, `"The orders app"`) {
 				t.Fatalf("created %v with server:\n%s", created, server)
 			}
 			switch lang {

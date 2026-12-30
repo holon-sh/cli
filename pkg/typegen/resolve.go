@@ -1349,16 +1349,6 @@ func (p *Prepared) Metadata() map[string]*Metadata {
 	return result
 }
 
-func (p *Prepared) Servers() map[string]*mcpregistry.Descriptor {
-	result := map[string]*mcpregistry.Descriptor{}
-	for _, c := range p.consumers {
-		if c.server != nil {
-			result[c.Name] = c.server.server
-		}
-	}
-	return result
-}
-
 func (p *Prepared) Signatures(consumer string) json.RawMessage {
 	if c := p.consumer(consumer); c != nil && c.server != nil {
 		return slices.Clone(c.server.signatures)
