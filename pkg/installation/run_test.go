@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"net/http"
 	"net/url"
@@ -1056,12 +1055,12 @@ func TestDevPreflight(t *testing.T) {
 		t.Fatalf("deep symlink chain read = %q", data)
 	}
 	for _, tc := range []struct{ dir, want string }{{"hooks", "post-deploy.py"}, {dirChain, "x"}} {
-		dir := must(fsys.Open(tc.dir))(t).(fs.ReadDirFile)
-		if entries := must(dir.ReadDir(1))(t); len(entries) != 1 || entries[0].Name() != tc.want {
-			t.Fatalf("Open(%s).ReadDir(1) = %v, want [%s]", tc.dir, entries, tc.want)
+		if entries := must(fs.ReadDir(fsys, tc.dir))(t); len(entries) != 1 || entries[0].Name() != tc.want {
+			t.Fatalf("ReadDir(%s) = %v, want [%s]", tc.dir, entries, tc.want)
 		}
-		if entries, err := dir.ReadDir(1); len(entries) != 0 || !errors.Is(err, io.EOF) {
-			t.Fatalf("Open(%s).ReadDir(1) at EOF = %v, %v, want io.EOF", tc.dir, entries, err)
+		dir := must(fsys.Open(tc.dir))(t)
+		if _, lists := dir.(fs.ReadDirFile); lists {
+			t.Fatalf("Open(%s) lists entries unfiltered", tc.dir)
 		}
 		ok(t, dir.Close())
 	}
