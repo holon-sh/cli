@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -35,7 +36,6 @@ import (
 	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/appartifact"
 	sharedcli "github.com/holon-sh/cli/pkg/cli"
-	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
@@ -420,7 +420,7 @@ func (h *runHarness) start(t *testing.T) {
 	auth := ClientConfig{ConfigDir: t.TempDir(), HTTPClient: httptest.NewTestServer(t, h.mux).Client()}
 	ok(t, executeCommand(t.Context(), []string{"login", testOrigin}, nil, nil, commandConfig{Auth: auth}))
 	time.Sleep(defaultHTTPTimeout)
-	h.run = commandConfig{RegistryHTTPClient: httptest.NewTestServer(t, h.registry).Client(), Auth: auth, watch: h.files.watch}
+	h.run = commandConfig{RegistryHTTPClient: httptest.NewTestServer(t, h.registry).Client(), Auth: auth, watch: h.files.watch, run: runEntry}
 }
 
 type registryItem struct {
@@ -755,21 +755,39 @@ func descriptorDocument(name string) map[string]any {
 	}
 }
 
-// serverJSON is the descriptor of an app whose sh.holon extension holds the given fields.
-func serverJSON(name, holon string) string {
-	return `{"name":"io.github.acme/` + name + `","version":"1.0.0","description":"App","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{` + holon + `}}}}`
+// answering is a comment's text for which runEntry has a source app answer that it is name, with the members holon of its
+// extension.
+func answering(name, holon string) string {
+	return `{"serverInfo":{"name":"io.github.acme/` + name + `","version":"1.0.0","description":"App"},"capabilities":{"extensions":{"sh.holon/app":{` + holon + `}}}}`
+}
+
+var answer = regexp.MustCompile(`(?m)^(?:#|//) (\{.*\})$`)
+
+// runEntry answers for a source app what a comment in its entry says, or else that it has its folder's name.
+func runEntry(_ context.Context, _, _, _ string, args []string, stdout io.Writer) error {
+	entry, err := os.ReadFile(filepath.Join(args[0], args[1]))
+	if err != nil {
+		return err
+	}
+	said := []byte(answering(filepath.Base(args[0]), ""))
+	if comment := answer.FindSubmatch(entry); comment != nil {
+		said = comment[1]
+	}
+	_, err = stdout.Write(said)
+	return err
 }
 
 func pythonApp(dir, name, holon string) map[string]string {
 	return map[string]string{
-		filepath.Join(dir, "server.json"): serverJSON(name, holon), filepath.Join(dir, "server.py"): "from mcp.server import MCPServer\n", filepath.Join(dir, "tools.py"): "first",
-		filepath.Join(dir, "pyproject.toml"): strings.ReplaceAll(alphaProject, "alpha", name), filepath.Join(dir, "uv.lock"): strings.ReplaceAll(alphaLock, "alpha", name),
+		filepath.Join(dir, "server.py"): "from mcp.server import MCPServer\n# " + answering(name, holon) + "\n", filepath.Join(dir, "tools.py"): "first",
+		filepath.Join(dir, "pyproject.toml"): strings.ReplaceAll(alphaProject, "alpha", name) + "dependencies = [\"mcp\"]\n", filepath.Join(dir, "uv.lock"): strings.ReplaceAll(alphaLock, "alpha", name),
 	}
 }
 
 func callerApp(name, requires string) map[string]string {
 	files := pythonApp(name, name, `"requires":{"`+requires+`":{}}`)
-	files[filepath.Join(name, "pyproject.toml")] += "dependencies = [\"holon-sh\"]\n"
+	project := filepath.Join(name, "pyproject.toml")
+	files[project] = strings.Replace(files[project], "mcp", "holon-sh", 1)
 	return files
 }
 

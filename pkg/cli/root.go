@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -25,10 +26,11 @@ import (
 	"github.com/holon-sh/protocol/hookartifact"
 	"github.com/spf13/cobra"
 	"go.yaml.in/yaml/v4"
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/term"
 )
 
-const dependencyHelp = "Leverages sh.holon.requires and sh.holon.bindings in the publisher-provided metadata field (https://modelcontextprotocol.io/registry/faq#can-i-add-custom-metadata-when-publishing) to resolve dependencies. -s NAME=SOURCE takes the place of the one with that name, or adds one.\n\n" +
+const dependencyHelp = "Starts each app to read what it requires and binds, as its MCP constructor declares. -s NAME=SOURCE takes the place of the one with that name, or adds one.\n\n" +
 	"In a project, runs for each app that holon dev finds, as holon dev does once they start; a dependency named after another app in the project uses that app."
 
 const generateExamples = `  # Generate for the current project
@@ -75,7 +77,7 @@ func clientDir(path string) (string, error) {
 	return filepath.EvalSymlinks(dir)
 }
 
-func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, requireRuntime bool) ([]typegen.Consumer, string, error) {
+func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, requireRuntime bool, resolveApp appResolver) ([]typegen.Consumer, string, error) {
 	var dir, file string
 	var err error
 	if manifestFile != "" {
@@ -104,10 +106,11 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		maps.Copy(inner.siblings, project.siblings)
 		project.App, project.siblings = cmp.Or(project.App, inner.App), inner.siblings
 	}
+	options := typegen.Options{Stderr: cmd.ErrOrStderr(), Workspace: resolveApp.workspace(project.File, manifestFile != "")}
 	var consumers []typegen.Consumer
 	switch {
 	case len(servers) > 0:
-		c, err := consumer(project.App, dir, project.siblings, servers, requireRuntime)
+		c, err := consumer(cmd.Context(), project.App, dir, project.siblings, servers, requireRuntime, options)
 		if errors.Is(err, typegen.ErrNoRuntime) {
 			err = fmt.Errorf("%w; -s names one app's dependencies, so pass that app's DIR", err)
 		}
@@ -116,7 +119,7 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 	case project.App != "" && len(apps) == 1:
 		apps[0].Name = project.App
 	default:
-		c, err := consumer(project.App, dir, project.siblings, nil, requireRuntime || len(apps) > 0)
+		c, err := consumer(cmd.Context(), project.App, dir, project.siblings, nil, requireRuntime || len(apps) > 0, options)
 		switch {
 		case err == nil && len(apps) == 0:
 			return []typegen.Consumer{c}, project.File, nil
@@ -141,13 +144,28 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 			paths[app.Name] = typegen.Path{Dir: p}
 		}
 	}
+	group, reading := errgroup.WithContext(cmd.Context())
+	read := make([]*typegen.Consumer, len(apps))
+	for i, app := range apps {
+		if app.Path != "" {
+			group.Go(func() (err error) {
+				if read[i], err = appConsumer(reading, app.Name, paths[app.Name].Dir, paths, true, options); err != nil {
+					err = fmt.Errorf("%s: %w", app.Name, err)
+				}
+				return err
+			})
+		}
+	}
+	if err := group.Wait(); err != nil {
+		return nil, "", err
+	}
 	declared, seen := make([]protocol.App, 0, len(apps)), make(map[string]bool, len(apps))
-	for _, app := range apps {
-		var c *typegen.Consumer
+	for i, app := range apps {
+		c := read[i]
 		var d *mcpregistry.Descriptor
 		var err error
-		if app.Path != "" {
-			c, d, err = appConsumer(app.Name, paths[app.Name].Dir, paths, true)
+		if c != nil {
+			d = c.Descriptor
 		} else if app.Descriptor != "" {
 			d, err = mcpregistry.ReadDescriptor(app.Descriptor)
 		}
@@ -257,10 +275,15 @@ func projectApps(file, dir string) (apps []manifest.App, found bool, err error) 
 	return apps, true, err
 }
 
-func consumer(name, dir string, paths map[string]typegen.Path, servers []string, requireRuntime bool) (typegen.Consumer, error) {
+func consumer(ctx context.Context, name, dir string, paths map[string]typegen.Path, servers []string, requireRuntime bool, options typegen.Options) (typegen.Consumer, error) {
 	app := name != "" || typegen.RunsFromSource(dir)
 	name = cmp.Or(name, filepath.Base(dir))
-	c, _, err := appConsumer(name, dir, paths, app)
+	for _, arg := range servers {
+		if source, err := typegen.ParseSource(arg); err == nil {
+			options.Sources = append(options.Sources, source)
+		}
+	}
+	c, err := appConsumer(ctx, name, dir, paths, app, options)
 	switch {
 	case err != nil:
 		return typegen.Consumer{}, fmt.Errorf("%s: %w", name, err)
@@ -291,21 +314,21 @@ func consumer(name, dir string, paths map[string]typegen.Path, servers []string,
 	return *c, nil
 }
 
-func appConsumer(name, dir string, paths map[string]typegen.Path, app bool) (*typegen.Consumer, *mcpregistry.Descriptor, error) {
+func appConsumer(ctx context.Context, name, dir string, paths map[string]typegen.Path, app bool, options typegen.Options) (*typegen.Consumer, error) {
 	c, err := typegen.AppConsumer(name, dir, app)
-	if err != nil {
-		return nil, nil, err
+	if err != nil || c == nil || c.Server.Dir == "" {
+		return c, err
 	}
-	desc, err := typegen.Descriptor(dir)
-	if err != nil {
-		return nil, nil, err
+	if err = typegen.InstallRuntimes(ctx, *c, options); err == nil {
+		c.Descriptor, err = typegen.Descriptor(ctx, dir, options)
 	}
-	if desc != nil && c != nil {
-		if c.Sources, err = typegen.RequiredSources(desc, paths); err != nil {
-			return c, desc, err
-		}
+	if errors.Is(err, typegen.ErrServesNothing) {
+		return c, nil
 	}
-	return c, desc, nil
+	if err == nil {
+		c.Sources, err = typegen.RequiredSources(c.Descriptor, paths)
+	}
+	return c, err
 }
 
 func checkTypes(cmd *cobra.Command, c typegen.Consumer) error {
@@ -353,7 +376,7 @@ func (resolveApp appResolver) workspace(selected string, explicit bool) typegen.
 }
 
 func generateClients(cmd *cobra.Command, manifestFile string, servers []string, requireRuntime, keepManaged bool, resolveApp appResolver, progress io.Writer) ([]typegen.Consumer, error) {
-	consumers, project, err := selectConsumers(cmd, manifestFile, servers, requireRuntime)
+	consumers, project, err := selectConsumers(cmd, manifestFile, servers, requireRuntime, resolveApp)
 	if err != nil {
 		return nil, err
 	}
@@ -361,7 +384,7 @@ func generateClients(cmd *cobra.Command, manifestFile string, servers []string, 
 	defer closeClient()
 	declared := slices.DeleteFunc(slices.Clone(consumers), func(c typegen.Consumer) bool {
 		// Only -s says which servers this app calls, so without it the app's clients stay as they are.
-		return len(c.Sources) == 0 && c.Server.Dir == "" && !typegen.IsFile(filepath.Join(c.Dir, "server.json")) || keepManaged && typegen.Managed(c)
+		return len(c.Sources) == 0 && c.Server.Dir == "" || keepManaged && typegen.Managed(c)
 	})
 	return consumers, typegen.Generate(cmd.Context(), declared, typegen.Options{Stdout: progress, Stderr: cmd.ErrOrStderr(), AppContract: appContract, Workspace: resolveApp.workspace(project, manifestFile != "")})
 }
@@ -423,12 +446,6 @@ func newTypes(resolveApp appResolver) *cobra.Command {
 				}
 				source, err := typegen.ParseSource(contract)
 				options, toImage := typegen.Options{Stderr: cmd.ErrOrStderr(), Workspace: resolveApp.workspace("", false)}, cmd.Flags().Changed("image")
-				if err == nil && toImage {
-					var published *mcpregistry.Descriptor
-					if published, err = typegen.Descriptor("."); published != nil {
-						options.Identity = &typegen.Identity{Name: published.Name, Version: published.Version}
-					}
-				}
 				var document *typegen.Document
 				if err == nil {
 					document, err = typegen.ResolveDocument(cmd.Context(), source, options)
@@ -600,7 +617,7 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 		err = typegen.Install(cmd.Context(), dir, options)
 	}
 	if err == nil {
-		c, err = consumer(app, dir, nil, nil, true)
+		c, err = consumer(cmd.Context(), app, dir, nil, nil, true, options)
 	}
 	if err == nil {
 		err = typegen.Generate(cmd.Context(), []typegen.Consumer{c}, options)

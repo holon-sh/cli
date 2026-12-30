@@ -19,7 +19,6 @@ import (
 	"golang.org/x/sync/errgroup"
 	"oras.land/oras-go/v2/registry/remote"
 
-	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/recipe"
@@ -166,14 +165,11 @@ func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, 
 		return fmt.Errorf("upload the source of %s: %w", app.Name, err)
 	}
 
-	spec := runtimecontract.BuildSpec{App: app.Name, SourceDigest: archive.Digest.String(), Page: true}
-	if d := app.resolved.descriptor; d != nil {
-		spec.Labels = map[string]string{
-			"io.modelcontextprotocol.server.name": d.Name, ocispec.AnnotationTitle: cmp.Or(d.Title, d.Name),
-			ocispec.AnnotationVersion: d.Version, ocispec.AnnotationDescription: d.Description,
-			ocispec.AnnotationURL: d.WebsiteURL, ocispec.AnnotationSource: d.Repository.URL,
-		}
-	}
+	d := app.resolved.descriptor
+	spec := runtimecontract.BuildSpec{App: app.Name, SourceDigest: archive.Digest.String(), Page: true, Labels: map[string]string{
+		"io.modelcontextprotocol.server.name": d.Name, ocispec.AnnotationTitle: cmp.Or(d.Title, d.Name),
+		ocispec.AnnotationVersion: d.Version, ocispec.AnnotationDescription: d.Description, ocispec.AnnotationURL: d.WebsiteURL,
+	}}
 	mu.Lock()
 	for _, req := range app.uses() {
 		if doc := docs[req]; doc != nil {
@@ -214,9 +210,6 @@ func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, 
 		doc, err := typegen.ParseDocument(res.Contract)
 		if err != nil {
 			return fmt.Errorf("%s: invalid build contract: %w", app.Name, err)
-		}
-		if app.resolved.descriptor == nil && doc.Identity.Name != "" {
-			app.resolved.descriptor = &mcpregistry.Descriptor{Name: doc.Identity.Name, Version: doc.Identity.Version}
 		}
 		mu.Lock()
 		docs[app.Name] = doc

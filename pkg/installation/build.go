@@ -165,11 +165,38 @@ func (p manifestSpec) app(name string) (manifestApp, error) {
 	if !protocol.ValidAppName(name) {
 		return manifestApp{}, fmt.Errorf("invalid app name %q", name)
 	}
-	apps := slices.Concat(p.Apps, p.sources, manifestApps(p.discovered))
+	apps := p.all()
 	if i := slices.IndexFunc(apps, func(app manifestApp) bool { return app.Name == name }); i >= 0 {
 		return apps[i], nil
 	}
 	return manifestApp{}, fmt.Errorf("unknown app %q", name)
+}
+
+// all lists the apps of the project. The first with a name is the one that has it.
+func (p manifestSpec) all() []manifestApp {
+	return slices.Concat(p.Apps, p.sources, manifestApps(p.discovered))
+}
+
+// describe starts app from its source to read what it declares.
+func (o buildOptions) describe(ctx context.Context, manifest manifestSpec, app manifestApp) (*mcpregistry.Descriptor, error) {
+	return typegen.Descriptor(ctx, app.Path, typegen.Options{
+		HTTPClient: o.HTTPClient, Stderr: o.output.logs(), Run: o.run,
+		Workspace: func(string) (map[string]typegen.Path, typegen.AppContract, func()) {
+			siblings := map[string]typegen.Path{}
+			for _, other := range slices.Backward(manifest.all()) {
+				if delete(siblings, other.Name); other.Path != "" {
+					siblings[other.Name] = typegen.Path{Dir: other.Path}
+				}
+			}
+			return siblings, func(ctx context.Context, name string) (*typegen.Document, error) {
+				document, err := o.manager.appDocument(ctx, protocol.ProductionName, name)
+				if HTTPStatus(err) == http.StatusNotFound {
+					err = fmt.Errorf("neither this project nor the installation has the app; if its name has a dash, or %s requires it by its url or published version, first run holon types generate -s NAME=SOURCE", app.Name)
+				}
+				return document, err
+			}, func() {}
+		},
+	})
 }
 
 func resolveManifest(ctx context.Context, options buildOptions, manifest manifestSpec, deployed []protocol.App, apps ...string) (manifestSpec, error) {
@@ -177,8 +204,23 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 		return manifestSpec{}, err
 	}
 	if len(apps) == 0 {
-		for _, app := range slices.Concat(manifest.Apps, manifestApps(manifest.discovered), manifest.sources) {
+		for _, app := range manifest.all() {
 			apps = append(apps, app.Name)
+		}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	var reading sync.WaitGroup
+	defer reading.Wait()
+	defer cancel()
+	descriptors := map[string]func() (*mcpregistry.Descriptor, error){}
+	for _, app := range manifest.all() {
+		if app.Path != "" && descriptors[app.Name] == nil {
+			descriptors[app.Name] = sync.OnceValues(func() (*mcpregistry.Descriptor, error) { return options.describe(ctx, manifest, app) })
+		}
+	}
+	for _, name := range apps {
+		if read := descriptors[name]; read != nil {
+			reading.Go(func() { _, _ = read() })
 		}
 	}
 	resolved, identity := manifest, options.manager.info.OAuth != nil
@@ -218,16 +260,17 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 			} else if !info.IsDir() {
 				return manifestSpec{}, fmt.Errorf("%s path must be a directory", app.Name)
 			}
-			if app.resolved.descriptor, err = mcpregistry.ReadDescriptor(filepath.Join(app.Path, "server.json")); errors.Is(err, os.ErrNotExist) {
-				err = nil
+			if err := checkSourceEntry(app, app.Path); err != nil {
+				return manifestSpec{}, err
 			}
+			app.resolved.descriptor, err = descriptors[name]()
 		case app.Descriptor != "":
 			app.resolved.descriptor, err = mcpregistry.ReadDescriptor(app.Descriptor)
 		case app.registry != nil:
 			app.resolved.descriptor, err = mcpregistry.Fetch(ctx, options.HTTPClient, *app.registry)
 		}
 		if err != nil {
-			return manifestSpec{}, fmt.Errorf("%s descriptor: %w", app.Name, err)
+			return manifestSpec{}, fmt.Errorf("%s: %w", app.Name, err)
 		}
 		if d := app.resolved.descriptor; d != nil {
 			d.Declare(&app.resolved.BuildRuntime)
@@ -415,6 +458,7 @@ type buildOptions struct {
 	production bool
 	HTTPClient *http.Client
 	output     *progressOutput
+	run        sourceRunner
 }
 
 type sourceBuild struct {
@@ -715,7 +759,7 @@ func checkSourceEntry(app manifestApp, root string) error {
 	if err != nil {
 		return err
 	}
-	refused := entry == "" || app.resolved.stdio
+	refused := entry == ""
 	if ext := filepath.Ext(entry); !refused && (ext == ".ts" || ext == ".js") {
 		pkg, err := typegen.ReadPackageJSON(root)
 		if err != nil {

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -194,6 +195,9 @@ func generateShop(t *testing.T, app, name, alias, orders string, others ...Sourc
 	put(t, app, "pets.yaml", pets)
 	c := must(AppConsumer(name, app, RunsFromSource(app)))(t)
 	c.Alias = alias
+	if len(others) > 0 {
+		c.Descriptor = must(declares(bindsStores))(t)
+	}
 	c.Sources = append(others, Source{Alias: "orders", Server: Endpoint(orders)}, Source{Alias: "pet-shop", Server: OpenAPI(filepath.Join(app, "pets.yaml"))})
 	ok(t, Generate(t.Context(), []Consumer{*c}, Options{}))
 }
@@ -286,26 +290,24 @@ console.log(await ask(app), await ask(bound.shop));
 await close();
 `)
 	served := read(t, app, "server.ts")
-	put(t, app, "server.json", bindsStores)
+	bound := strings.Replace(served, `description: "Shop" }`, `description: "Shop" }, { capabilities: { extensions: { "sh.holon/app": `+bindsStores+` } } }`, 1)
 	refusesEarlyRead := func() {
 		t.Helper()
-		put(t, app, "server.ts", "import { \"data-store\" as store } from \"./generated/holon-sh/index.mjs\";\nexport default store.STORE_URL;\n")
+		put(t, app, "server.ts", "import { \"data-store\" as store } from \"./generated/holon-sh/index.mjs\";\nexport const url = store.STORE_URL;\n"+bound)
 		if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{}); err == nil || !strings.Contains(err.Error(), "STORE_URL is not set") {
 			t.Fatalf("a server that reads a missing variable = %v, want its name", err)
 		}
 	}
 	refusesEarlyRead()
-	put(t, app, "server.ts", "import { \"data-store\" as store } from \"./generated/holon-sh/index.mjs\";\nexport const url = () => store.STORE_URL;\n"+served)
+	put(t, app, "server.ts", "import { \"data-store\" as store } from \"./generated/holon-sh/index.mjs\";\nexport const url = () => store.STORE_URL;\n"+bound)
 	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{}); err != nil || IsFile(filepath.Join(app, "generated/holon-sh/index.mjs")) {
 		t.Fatalf("listing the server before its clients exist: %v", err)
 	}
-	ok(t, os.Remove(filepath.Join(app, "server.json")))
 	put(t, app, "server.ts", served)
 	for range 2 {
 		generateShop(t, app, "shop", "", orders)
 	}
 	runs(t, app, orders, "example.com/shop 1.2.0 Shop", "node", "--input-type=module", "-e", `import server from "./generated/holon-ui/server.mjs"; console.log(server.name, server.version, server.description);`)
-	put(t, app, "server.json", bindsStores)
 	generateShop(t, app, "shop", "", orders, stores(t)...)
 	accepts(t, app)
 	savedPkg, savedServer := read(t, app, "package.json"), read(t, app, "server.ts")
@@ -391,15 +393,15 @@ await close();
 func TestPythonClients(t *testing.T) {
 	t.Parallel()
 	app, orders := pythonApp(t), ordersServer(t)
-	put(t, app, "server.json", bindsStores)
-	put(t, app, "server.py", "from holon.apps import data_store\nurl = data_store.STORE_URL\n")
+	const declared = "from mcp.server.extension import Extension\nclass Declared(Extension):\n    identifier = \"sh.holon/app\"\n    def settings(self) -> dict[str, object]:\n        return " + bindsStores + "\n"
+	put(t, app, "server.py", declared+"from mcp.server import MCPServer\nfrom holon.apps import data_store\nurl = data_store.STORE_URL\nserver = MCPServer(\"example.com/shop\", version=\"1.2.0\", description=\"Shop\", extensions=[Declared()])\n")
 	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{}); err == nil || !strings.Contains(err.Error(), "data_store.STORE_URL") {
 		t.Fatalf("a server that reads a variable before its clients exist = %v, want an error", err)
 	}
-	put(t, app, "server.py", `from mcp.server import MCPServer
+	put(t, app, "server.py", declared+`from mcp.server import MCPServer
 from holon.apps import Apps, Inputs, InputTypes, Outputs, OutputTypes, apps, create_apps, data_store, global_
 CALL = apps.shop.get_order.prepare(id="1")
-server = MCPServer("example.com/shop", version="1.2.0", description="Shop")
+server = MCPServer("example.com/shop", version="1.2.0", description="Shop", extensions=[Declared()])
 @server.tool()
 async def get_order(id: str) -> str:
     return (await apps.orders.get_order(id=id))["caller"]
@@ -496,7 +498,6 @@ asyncio.run(main())
 func TestGoClients(t *testing.T) {
 	t.Parallel()
 	app, orders := goApp(t, "example.com/shop"), ordersServer(t)
-	put(t, app, "server/server.json", `{"name":"example.com/shop","version":"1.2.0","description":"Shop"}`)
 	put(t, app, "server/server.go", `package main
 import (
 	"context"; "encoding/json"; "errors"; "fmt"; "log"; "os"; "strings"
@@ -509,7 +510,7 @@ type answer map[string]any
 func (a answer) CallTool(context.Context, *mcp.CallToolParams) (*mcp.CallToolResult, error) { return &mcp.CallToolResult{StructuredContent: a}, nil }
 func main() {
 	if len(os.Args) == 1 {
-		server := mcp.NewServer(&mcp.Implementation{Name: "example.com/shop", Version: "1.2.0"}, nil)
+		server := mcp.NewServer(&mcp.Implementation{Name: "example.com/shop", Version: "1.2.0", Description: "Shop"}, nil)
 		mcp.AddTool(server, &mcp.Tool{Name: "sell" + os.Getenv("SECRET")}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) { return nil, nil, nil })
 		log.Fatal(holon.Serve(context.Background(), server))
 	}
@@ -540,7 +541,6 @@ func main() {
 	fmt.Println(datastore.STORE_URL(), global.GLOBAL_URL(), bound)
 }
 `)
-	put(t, app, "server.json", bindsStores)
 	for range 2 {
 		generateShop(t, app, "shop", "", orders, stores(t)...)
 	}
@@ -560,7 +560,6 @@ func main() {
 	t.Run("page without server contract", func(t *testing.T) {
 		ui := typeScriptApp(t)
 		put(t, ui, "package.json", `{"type":"module","dependencies":{"holon-ui":"^0.0.1"}}`)
-		put(t, ui, "server.json", `{"name":"example.com/shop","version":"1.2.0","description":"Shop"}`)
 		generateShop(t, ui, "shop", "", orders)
 		runs(t, ui, orders, "false true", "node", "--input-type=module", "-e", `import * as ui from "#holon-ui"; console.log("connect" in ui, "createApps" in ui);`)
 		ok(t, os.Remove(filepath.Join(ui, "node_modules", "holon-sh")))
@@ -873,7 +872,6 @@ func TestTypeScriptSignaturesFollowDependencies(t *testing.T) {
 	app, orders := typeScriptApp(t), t.TempDir()
 	ok(t, os.Remove(filepath.Join(app, "node_modules", "holon-sh")))
 	put(t, app, "package.json", `{"type":"module","imports":{"#holon-sh":"./generated/holon-sh/index.mjs"},"dependencies":{"holon-sh":"^0.0.1","@modelcontextprotocol/server":"^2.6.0"}}`)
-	put(t, app, "server.json", `{"name":"example.com/checkout","version":"1.0.0","description":"Checkout"}`)
 	put(t, app, "server.ts", `import type { Outputs } from "#holon-sh";
 import { App } from "holon-sh";
 export type Order = Outputs["orders"]["get"];
@@ -899,7 +897,7 @@ export function deriveAll(dir) {
 export class App {
   constructor() {
     return createMcpHandler(() => {
-      const server = new McpServer({ name: "example.com/checkout", version: "1.0.0" });
+      const server = new McpServer({ name: "example.com/checkout", version: "1.0.0", description: "Checkout" });
       for (const [name, signature] of Object.entries(globalThis[Symbol.for("holon.signatures")].files["server.ts"])) server.registerTool(name, signature, () => ({ content: [] }));
       return server;
     });
@@ -911,7 +909,7 @@ export class App {
 			Name: "get", Input: json.RawMessage(`{"type":"object"}`), Output: json.RawMessage(`{"type":"object","properties":{"` + field + `":{"type":"number"}}}`),
 		}}}})
 		return Generate(t.Context(), []Consumer{{
-			Name: "checkout", Dir: app, Server: Path{Dir: app}, Targets: []string{TargetTS}, Sources: []Source{{Alias: "orders", Server: Path{Dir: orders}}},
+			Name: "checkout", Dir: app, Server: Path{Dir: app}, Targets: []string{TargetTS}, Descriptor: must(declares(""))(t), Sources: []Source{{Alias: "orders", Server: Path{Dir: orders}}},
 		}}, Options{})
 	}
 	generated := func() string {
@@ -942,10 +940,9 @@ export class App {
 func TestPythonServerFollowsDependencies(t *testing.T) {
 	t.Parallel()
 	app, orders := pythonApp(t), t.TempDir()
-	put(t, app, "server.json", `{"name":"example.com/checkout","version":"1.0.0","description":"Checkout"}`)
 	put(t, app, "server.py", `from mcp.server import MCPServer
 from holon.apps.orders import Outputs
-server = MCPServer("checkout")
+server = MCPServer("example.com/checkout", version="1.0.0", description="Checkout")
 @server.tool()
 def inspect() -> Outputs.get:
     return {}
@@ -964,6 +961,87 @@ def inspect() -> Outputs.get:
 	sdk := must(filepath.Glob(filepath.Join(app, ".venv/lib/*/site-packages/holon/_client.py")))(t)
 	put(t, app, "holon/_client.py", strings.Replace(read(t, "", sdk[0]), "def with_subject", "def act_as", 1))
 	accepts(t, app)
+}
+
+// An app says what it requires before it has clients for that, or while it has only those of what it required before.
+func TestDeclarationsDoNotNeedClients(t *testing.T) {
+	t.Parallel()
+	const declared = `{"requires":{"orders":{}},"bindings":["data-store"]}`
+	contracts := t.TempDir()
+	committedContract(t, filepath.Join(contracts, "orders"), ordersMetadata())
+	committedContract(t, filepath.Join(contracts, "data-store"), store(t, "data-store", `{"$ref":"#/$defs/Env"}`).Server.(*Document).Metadata)
+	siblings := map[string]Path{"orders": {Dir: filepath.Join(contracts, "orders")}, "data-store": {Dir: filepath.Join(contracts, "data-store")}}
+	options := Options{Workspace: func(string) (map[string]Path, AppContract, func()) { return siblings, nil, func() {} }}
+	for _, tc := range []struct {
+		name, app, entry, client, stale string
+		source                          string
+	}{
+		{name: "Python", app: pythonApp(t), entry: "server.py", client: "holon/apps/__init__.py", stale: "# " + header + "\napps = None\n", source: `from holon.app import App
+from holon.apps import Inputs, Outputs, apps, data_store
+from holon.apps.orders import Outputs as Orders
+from mcp.server import MCPServer
+from mcp.server.extension import Extension
+class Declared(Extension):
+    identifier = "sh.holon/app"
+    def settings(self):
+        return ` + declared + `
+CALL = apps.orders.lookup.prepare(id=data_store.STORE_URL)
+reader = App("example.com/reader", version="1.0.0", description="Reads orders.")
+@reader.fn.read
+async def total(order: Inputs.orders.lookup) -> list[Outputs.orders.lookup]:
+    """Read totals."""
+    return [await apps.orders.lookup(**order)]
+server = MCPServer("example.com/shop", version="1.2.0", description="Shop", extensions=[Declared()])
+@server.tool()
+async def read(id: str) -> Orders.lookup:
+    return await apps.orders.lookup(id=id)
+`},
+		{name: "TypeScript", app: typeScriptApp(t), entry: "server.ts", client: "generated/holon-sh/index.mjs", stale: "// " + header + "\nexport const apps = undefined;\n", source: `import { App } from "holon-sh";
+import { apps, "data-store" as store, ToolCallError, type Outputs } from "#holon-sh";
+export class Unpaid extends ToolCallError {}
+export const call = apps.orders.lookup.prepare({ id: store.STORE_URL });
+const app = new App({ name: "example.com/shop", version: "1.2.0", description: "Shop", capabilities: { extensions: { "sh.holon/app": ` + declared + ` } } });
+export default app;
+/** Reads an order. */
+export const read = app.fn.read(async ({ id }: { id: string }): Promise<Outputs["orders"]["lookup"]> => apps.orders.lookup({ id }));
+/** Orders that changed. */
+export const changed = app.event({ now: async () => "0", poll: async (since: string | null): Promise<Outputs["orders"]["changes"]> => apps.orders.changes({ since }) });
+`},
+		{name: "Go", app: goApp(t, "example.com/shop"), entry: "server.go", client: "holon/orders/client.go", stale: "// " + header + "\npackage orders\n", source: `package main
+import (
+	"context"; "log"
+	holon "github.com/holon-sh/sdk-go"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"example.com/shop/holon/datastore"; "example.com/shop/holon/orders"
+)
+func total(ctx context.Context, _ *mcp.CallToolRequest, in orders.LookupInput) (*mcp.CallToolResult, any, error) {
+	order, err := orders.Client{}.Lookup(ctx, orders.LookupInput{Id: datastore.STORE_URL()})
+	return nil, order, err
+}
+func main() {
+	capabilities := &mcp.ServerCapabilities{}
+	capabilities.AddExtension("sh.holon/app", map[string]any{"requires": map[string]any{"orders": map[string]any{}}, "bindings": []string{"data-store"}})
+	server := mcp.NewServer(&mcp.Implementation{Name: "example.com/shop", Version: "1.2.0", Description: "Shop"}, &mcp.ServerOptions{Capabilities: capabilities})
+	mcp.AddTool(server, &mcp.Tool{Name: "total"}, total)
+	log.Fatal(holon.Serve(context.Background(), server))
+}
+`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			put(t, tc.app, tc.entry, tc.source)
+			if tc.name == "TypeScript" {
+				put(t, tc.app, "package.json", `{"type":"module","imports":{"#holon-sh":"./generated/holon-sh/index.mjs"},"dependencies":{"holon-sh":"^0.0.1"}}`)
+			}
+			want := must(declares(declared))(t)
+			for _, clients := range []string{"no clients", "stale clients"} {
+				if got, err := Descriptor(t.Context(), tc.app, options); err != nil || !reflect.DeepEqual(got, want) {
+					t.Fatalf("with %s: %+v, %v", clients, got, err)
+				}
+				put(t, tc.app, tc.client, tc.stale)
+			}
+		})
+	}
 }
 
 func TestOnlyHolonDevManagesClients(t *testing.T) {
@@ -991,7 +1069,6 @@ func TestOnlyHolonDevManagesClients(t *testing.T) {
 func TestGenerateGoesOnPastAFailedApp(t *testing.T) {
 	t.Parallel()
 	stock, broken, shop, till := Endpoint(ordersServer(t)), pythonApp(t), t.TempDir(), t.TempDir()
-	put(t, broken, "server.json", `{"name":"example.com/broken","version":"1.0.0","description":"Broken"}`)
 	put(t, broken, "server.py", "import os\nos.environ['DATABASE_URL']\n")
 	for _, app := range []string{shop, till} {
 		put(t, app, "go.mod", "module example.com/app\n")

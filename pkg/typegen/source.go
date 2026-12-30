@@ -21,7 +21,6 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/go-git/go-git/v5/plumbing/format/config"
 	"github.com/go-git/go-git/v5/plumbing/format/gitignore"
@@ -49,7 +48,7 @@ const (
 
 var (
 	ErrNoRuntime      = errors.New("declares no runtime: depend on holon-sh or holon-ui in package.json, on holon-sh in pyproject.toml, or on " + GoRuntimeModule + " in go.mod")
-	ErrNoServer       = errors.New("has no server to read outside holon dev and holon deploy, which read it from the installation: make it a path app in holon.yaml, name its source with -s, or give it a published version or url in server.json")
+	ErrNoServer       = errors.New("has no server to read outside holon dev and holon deploy, which read it from the installation: make it a path app in holon.yaml, name its source with -s, or require it by its url or published version")
 	NodePackages      = map[string]string{TargetTS: "holon-sh", TargetUI: "holon-ui"}
 	Manifests         = map[string]string{TargetTS: "package.json", TargetUI: "package.json", TargetPy: "pyproject.toml", TargetGo: "go.mod"}
 	entryFiles        = []string{"server.py", "src/server.py", "server.ts", "src/server.ts", "server.js", "src/server.js", "server.go"}
@@ -96,6 +95,7 @@ type Consumer struct {
 	Alias        string
 	ServerUnread bool
 	Targets      []string
+	Descriptor   *mcpregistry.Descriptor // what its server declares, if it has one
 	Sources      []Source
 }
 
@@ -187,42 +187,12 @@ func validRegistryRef(r protocol.RegistryRef) error {
 	return r.Validate()
 }
 
-func parseDescriptor(data []byte) (*mcpregistry.Descriptor, error) {
-	if len(data) > mcpregistry.MaxDescriptorBytes {
-		return nil, errors.New("server descriptor exceeds 1 MiB")
-	}
-	d, err := mcpregistry.ParseLocalDescriptor(data)
-	if err != nil {
-		return nil, err
-	}
-	if err := validRegistryRef(protocol.RegistryRef{Name: d.Name, Version: d.Version}); err != nil {
-		return nil, err
-	}
-	if n := utf8.RuneCountInString(d.Description); n < 1 || n > 100 {
-		return nil, errors.New("server description must contain 1 to 100 characters")
-	}
-	return d, nil
-}
-
 func readOptional(p string) ([]byte, error) {
 	data, err := os.ReadFile(p)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
 	return data, err
-}
-
-func Descriptor(dir string) (*mcpregistry.Descriptor, error) {
-	p := filepath.Join(dir, "server.json")
-	data, err := readOptional(p)
-	if err != nil || data == nil {
-		return nil, err
-	}
-	d, err := parseDescriptor(data)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", p, err)
-	}
-	return d, nil
 }
 
 func SourceEntry(root string) (string, error) {

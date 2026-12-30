@@ -148,9 +148,9 @@ func TestDescriptorBindings(t *testing.T) {
 		{"too many bindings", `"bindings":[` + strings.Join(tooMany, ",") + `]`, nil, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			d, err := ParseLocalDescriptor(doc(tc.holon))
+			d, err := parseDescriptor(doc(tc.holon), true)
 			if (err != nil) != tc.wantErr {
-				t.Fatalf("ParseLocalDescriptor = %v, want err=%t", err, tc.wantErr)
+				t.Fatalf("parseDescriptor = %v, want err=%t", err, tc.wantErr)
 			}
 			if tc.wantErr {
 				return

@@ -155,8 +155,7 @@ func (d *Descriptor) ResolvePackage(runtime *wire.BuildRuntime, fromRegistry boo
 	return pkg, nil
 }
 
-func ParseDescriptor(data []byte) (*Descriptor, error)      { return parseDescriptor(data, false) }
-func ParseLocalDescriptor(data []byte) (*Descriptor, error) { return parseDescriptor(data, true) }
+func ParseDescriptor(data []byte) (*Descriptor, error) { return parseDescriptor(data, false) }
 
 // ReadDescriptor reads the server.json at file, which must be a regular file.
 func ReadDescriptor(file string) (*Descriptor, error) {
@@ -164,7 +163,7 @@ func ReadDescriptor(file string) (*Descriptor, error) {
 	if err != nil {
 		return nil, err
 	}
-	return ParseLocalDescriptor(data)
+	return parseDescriptor(data, true)
 }
 
 func parseDescriptor(data []byte, strict bool) (*Descriptor, error) {
@@ -180,16 +179,21 @@ func parseDescriptor(data []byte, strict bool) (*Descriptor, error) {
 		return nil, fmt.Errorf("decode server.json: %w", err)
 	}
 	d := &raw.Descriptor
-	if err := (wire.RegistryRef{Name: d.Name, Version: d.Version}).Validate(); err != nil {
-		return d, err
-	}
 	if ext := raw.Meta.Publisher.Holon; ext != nil {
 		if err := jsonv2.Unmarshal(ext, &d.HolonMetadata, jsonv2.RejectUnknownMembers(strict)); err != nil {
 			return d, fmt.Errorf("sh.holon metadata: %w", err)
 		}
-		if d.Reach != "" && d.Reach != wire.ReachPerson {
-			return d, fmt.Errorf("sh.holon metadata: reach %q is not %q", d.Reach, wire.ReachPerson)
-		}
+	}
+	return d.Valid()
+}
+
+// Valid returns d, and an error if what it declares to Holon is invalid.
+func (d *Descriptor) Valid() (*Descriptor, error) {
+	if err := (wire.RegistryRef{Name: d.Name, Version: d.Version}).Validate(); err != nil {
+		return d, err
+	}
+	if d.Reach != "" && d.Reach != wire.ReachPerson {
+		return d, fmt.Errorf("sh.holon metadata: reach %q is not %q", d.Reach, wire.ReachPerson)
 	}
 	for name, ref := range d.Requires {
 		if !wire.ValidAppName(name) {

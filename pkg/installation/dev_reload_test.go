@@ -44,6 +44,7 @@ const (
 	installFailure = `{"error":"npm install: exit status 1","output":"npm error 404\n\n1\n2\n3\n4\n5\n6\n7\n8\n9\nnot found\n"}`
 	failureTail    = "  1\n  2\n  3\n  4\n  5\n  6\n  7\n  8\n  9\n  not found\n"
 	sessionUID     = "5b0c2f1e-7d4a-4c8e-9a61-2f3b8e0d4c71"
+	callingServer  = "import { apps } from \"#holon-sh\";\nimport { McpServer } from \"@modelcontextprotocol/server\";\n"
 	roundTrip      = time.Second // of each request while requested looks on
 )
 
@@ -113,7 +114,7 @@ func withReload(t *testing.T, ready bool, files []map[string]string, fn func(*te
 }
 
 func contractWith(tools string) string {
-	return strings.NewReplacer(`"lookup"`, `"lookup_`+tools+`"`, "STORE_URL", "STORE_"+strings.ToUpper(tools), `"description":"alpha"`, `"description":"`+tools+`"`).Replace(servedContract)
+	return strings.NewReplacer(`"lookup"`, `"lookup_`+tools+`"`, "STORE_URL", "STORE_"+strings.ToUpper(tools), `"description":"alpha"`, `"description":"With `+tools+`"`).Replace(servedContract)
 }
 
 func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *reloadFixture {
@@ -141,7 +142,8 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		writeJSON(w, json.RawMessage(contractWith(string(running.files["tools.py"]))))
+		contract := contractWith(string(running.files["tools.py"]))
+		writeJSON(w, json.RawMessage(strings.Replace(contract, `"name":"example.com/alpha","version":"1"`, `"name":"io.github.acme/`+app+`","version":"1.0.0"`, 1)))
 	}, protocol.ToolGetAppContract)
 	session := func() protocol.SessionResponse {
 		condition := protocol.Condition{Type: protocol.ConditionReady, Status: "True", Reason: "Ready"}
@@ -820,7 +822,7 @@ func TestDevAppliesProjectChanges(t *testing.T) {
 			{files: map[string]string{manifestFileName: alphaManifest + betaApp}, fail: true, line: "manifest: ", served: "alpha linear"},
 			{files: map[string]string{"alpha/tools.py": "second"}, line: "beta: ready", served: "alpha beta linear"},
 			{files: map[string]string{manifestFileName: alphaManifest, "beta/hooks/pre-deploy.py": "def run():\n    pass\n"}, line: "beta: removed", served: "alpha linear"},
-			{files: map[string]string{"alpha/server.ts": "import { McpServer } from \"@modelcontextprotocol/server\";\n"}, line: "alpha: failed", served: "alpha linear"},
+			{files: map[string]string{"alpha/hooks/pre-deploy.sh": "exit 0\n"}, line: "alpha: failed", served: "alpha linear"},
 			{files: map[string]string{manifestFileName: alphaManifest + betaApp}, line: "beta: ready", served: "alpha beta linear"},
 		} {
 			f.update(func() { f.failSave = step.fail })
@@ -941,18 +943,15 @@ func TestDevSendsClientsAndPagesOnFirstStart(t *testing.T) {
 		{
 			name: "a dependency chain starts each server with the clients of the apps it requires, its session's own among them", app: "gamma", slot: "generated/holon-sh",
 			files: map[string]string{
-				manifestFileName: gammaManifest + betaApp, "beta/server.json": serverJSON("beta", `"requires":{"alpha":{}}`),
-				"beta/server.ts": "import { apps } from \"#holon-sh\";\nimport { McpServer } from \"@modelcontextprotocol/server\";\n", "beta/package.json": `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`,
-				"gamma/server.json": serverJSON("gamma", `"requires":{"beta":{},"linear":{}}`),
-				"gamma/server.ts":   "import { apps } from \"#holon-sh\";\nimport { McpServer } from \"@modelcontextprotocol/server\";\n", "gamma/package.json": `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-sh":"0.0.1","holon-ui":"0.0.1"}}`,
+				manifestFileName: gammaManifest + betaApp, "beta/server.ts": callingServer + "// " + answering("beta", `"requires":{"alpha":{}}`) + "\n", "beta/package.json": `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`,
+				"gamma/server.ts": callingServer + "// " + answering("gamma", `"requires":{"beta":{},"linear":{}}`) + "\n", "gamma/package.json": `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-sh":"0.0.1","holon-ui":"0.0.1"}}`,
 			},
 			want: send{clients: true, page: true},
 		},
 		{
 			name: "a server starts and detaches with the clients it can read when a required app's contract cannot be read", app: "gamma", slot: "generated/holon-sh",
 			files: map[string]string{
-				manifestFileName: gammaManifest, "gamma/server.json": serverJSON("gamma", `"requires":{"alpha":{},"delta":{}}`),
-				"gamma/server.ts": "import { apps } from \"#holon-sh\";\nimport { McpServer } from \"@modelcontextprotocol/server\";\n", "gamma/package.json": `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`,
+				manifestFileName: gammaManifest, "gamma/server.ts": callingServer + "// " + answering("gamma", `"requires":{"alpha":{},"delta":{}}`) + "\n", "gamma/package.json": `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`,
 			},
 			want: send{clients: true}, detach: true,
 		},
@@ -992,7 +991,7 @@ func TestDevSendsOwnClientOnFirstStart(t *testing.T) {
 		manifestFileName:       alphaManifest + betaApp,
 		"alpha/server.py":      "import mcp\nfrom holon.apps import apps\n",
 		"alpha/pyproject.toml": alphaProject + "dependencies = [\"holon-sh\"]\n",
-		"beta/server.ts":       "import { apps } from \"#holon-sh\";\nimport { McpServer } from \"@modelcontextprotocol/server\";\n",
+		"beta/server.ts":       callingServer,
 		"beta/package.json":    `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`,
 		"beta/tools.py":        "first",
 	}
@@ -1032,8 +1031,7 @@ func TestDevReloadsChangedSourcePathBeforeCheckingImageExpects(t *testing.T) {
 	v1Doc, v2Doc := contractDoc("first"), contractDoc("second")
 	withReload(t, true, []map[string]string{{
 		"alpha/server.py":         "import mcp\n",
-		"alpha-v2/server.py":      "import mcp\n",
-		"alpha-v2/server.json":    serverJSON("alpha", `"requires":{"caller":{}}`),
+		"alpha-v2/server.py":      "import mcp\n# " + answering("alpha", `"requires":{"caller":{}}`) + "\n",
 		"alpha-v2/tools.py":       "second",
 		"alpha-v2/pyproject.toml": alphaProject,
 		"alpha-v2/uv.lock":        alphaLock,
@@ -1067,9 +1065,9 @@ func TestDevContractErrorDoesNotBlockIndependentApp(t *testing.T) {
 		manifestFileName:         gammaManifest + "- name: catalog\n  path: ./catalog\n",
 		"alpha/server.py":        "import mcp\n",
 		"catalog/server.py":      "import mcp\n",
+		"catalog/tools.py":       strings.Repeat("a", 100), // which makes the description that its pod answers too long
 		"catalog/pyproject.toml": alphaProject,
 		"catalog/uv.lock":        alphaLock,
-		"catalog/server.json":    `{"name":"example.com/catalog","version":"1.0.0"}`,
 	}, pythonApp("gamma", "gamma", `"requires":{"catalog":{}}`)}, func(t *testing.T, f *reloadFixture) {
 		f.await(time.Second, func() bool {
 			return strings.Contains(f.stderr.String(), "alpha: ready") && strings.Contains(f.stderr.String(), "catalog: failed") && strings.Contains(f.stderr.String(), "gamma: failed: not updated, because catalog failed\n")
@@ -1102,17 +1100,17 @@ func TestDevBuildsWhatASaveCallsFor(t *testing.T) {
 		client string
 	}{
 		{
-			name: "an app after the one it calls", files: map[string]string{"alpha/server.json": serverJSON("alpha", `"requires":{"beta":{}}`)},
+			name: "an app after the one it calls", files: map[string]string{"alpha/server.py": "import mcp\n# " + answering("alpha", `"requires":{"beta":{}}`) + "\n"},
 			runs:  needs("alpha", "holon/apps/beta", "lookup_second"),
 			saves: []save{{map[string]string{"alpha/tools.py": "second", "beta/tools.py": "second"}, "alpha: ready"}}, want: "beta[] alpha[] alpha[]",
 		},
 		{
-			name: "an app after the ones that the app it calls depends on", files: map[string]string{manifestFileName: gammaManifest + betaApp, "alpha/server.json": serverJSON("alpha", `"requires":{"beta":{}}`), "gamma/server.json": serverJSON("gamma", `"requires":{"alpha":{}}`)},
+			name: "an app after the ones that the app it calls depends on", files: map[string]string{manifestFileName: gammaManifest + betaApp, "alpha/server.py": "import mcp\n# " + answering("alpha", `"requires":{"beta":{}}`) + "\n", "gamma/server.py": "import mcp\n# " + answering("gamma", `"requires":{"alpha":{}}`) + "\n"},
 			runs:  needs("alpha", "holon/apps/beta", "lookup_second"),
 			saves: []save{{map[string]string{"beta/tools.py": "second", "gamma/tools.py": "second"}, "gamma: ready"}}, want: "beta[] alpha[] gamma[]",
 		},
 		{
-			name: "an app only once more than its own changes allow while an app outside the project keeps changing", files: map[string]string{"alpha/server.json": serverJSON("alpha", `"requires":{"linear":{}}`)},
+			name: "an app only once more than its own changes allow while an app outside the project keeps changing", files: map[string]string{"alpha/server.py": "import mcp\n# " + answering("alpha", `"requires":{"linear":{}}`) + "\n"},
 			runs: func(f *reloadFixture, _ sentSource) bool {
 				f.outside = strings.ReplaceAll(servedContract, `"lookup"`, fmt.Sprintf(`"lookup_%d"`, len(f.reloads)))
 				return true
@@ -1121,7 +1119,7 @@ func TestDevBuildsWhatASaveCallsFor(t *testing.T) {
 		},
 		{
 			name:  "an app again with the new types of an app outside the project, and its page with the app's own",
-			files: map[string]string{"alpha/server.json": serverJSON("alpha", `"requires":{"linear":{}}`), "alpha/package.json": `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-ui":"0.0.1"}}`},
+			files: map[string]string{"alpha/server.py": "import mcp\n# " + answering("alpha", `"requires":{"linear":{}}`) + "\n", "alpha/package.json": `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-ui":"0.0.1"}}`},
 			runs: func(f *reloadFixture, s sentSource) bool {
 				return needs("alpha", "holon/apps/linear", "lookup_outside")(f, s) && (!s.Page || hasClient(s.files, "generated/holon-ui", "lookup_second"))
 			},
@@ -1135,12 +1133,12 @@ func TestDevBuildsWhatASaveCallsFor(t *testing.T) {
 			want:  "alpha[hook page] alpha[hook] alpha[page] alpha[hook page] alpha[hook]", client: "lookup_second",
 		},
 		{
-			name: "a caller of an app that no longer builds", files: map[string]string{"beta/server.json": serverJSON("beta", `"requires":{"alpha":{}}`), "alpha/package.json": pagedApp["alpha/package.json"], "alpha/vite.config.ts": pagedApp["alpha/vite.config.ts"]},
+			name: "a caller of an app that no longer builds", files: map[string]string{"beta/server.py": "import mcp\n# " + answering("beta", `"requires":{"alpha":{}}`) + "\n", "alpha/package.json": pagedApp["alpha/package.json"], "alpha/vite.config.ts": pagedApp["alpha/vite.config.ts"]},
 			runs:  func(_ *reloadFixture, s sentSource) bool { return s.App != "alpha" },
 			saves: []save{{map[string]string{"alpha/tools.py": "second"}, "alpha: failed"}, {map[string]string{"beta/tools.py": "second"}, "beta: ready"}}, want: "alpha[page/alpha/] beta[]",
 		},
 		{
-			name: "a failed app again after one it uses, not after another, and with its new values", files: map[string]string{"alpha/server.json": serverJSON("alpha", `"bindings":["db"]`), manifestFileName: alphaManifest + betaApp + "- name: db\n  path: ./db\n", "alpha/package.json": `{"private":true,"scripts":{"build":"vite build"}}`, "alpha/hooks/pre-deploy.py": "def run():\n    pass\n"},
+			name: "a failed app again after one it uses, not after another, and with its new values", files: map[string]string{"alpha/server.py": "import mcp\n# " + answering("alpha", `"bindings":["db"]`) + "\n", manifestFileName: alphaManifest + betaApp + "- name: db\n  path: ./db\n", "alpha/package.json": `{"private":true,"scripts":{"build":"vite build"}}`, "alpha/hooks/pre-deploy.py": "def run():\n    pass\n"},
 			runs: func(f *reloadFixture, s sentSource) bool {
 				db := string(f.running["db"].files["tools.py"])
 				return s.App != "alpha" || db != "first" && hasClient(s.files, "holon/apps", "STORE_"+strings.ToUpper(db))
@@ -1196,7 +1194,7 @@ func TestDevRetriesAnAppThatFailsWhileOneItUsesRestarts(t *testing.T) {
 	for _, slow := range []string{"alpha", "gamma"} {
 		t.Run("with a slow "+slow, func(t *testing.T) {
 			withReload(t, true, []map[string]string{callerApp("beta", "linear"), callerApp("gamma", "linear"), {
-				manifestFileName: gammaManifest + betaApp, "alpha/server.json": serverJSON("alpha", `"requires":{"beta":{}}`),
+				manifestFileName: gammaManifest + betaApp, "alpha/server.py": "import mcp\n# " + answering("alpha", `"requires":{"beta":{}}`) + "\n",
 			}}, func(t *testing.T, f *reloadFixture) {
 				f.update(func() {
 					f.outside = strings.ReplaceAll(servedContract, `"lookup"`, `"lookup_outside"`)
@@ -1283,12 +1281,10 @@ func TestDevStartsASessionThatRecovers(t *testing.T) {
 func TestDevPreDeployHookAndBindings(t *testing.T) {
 	files := map[string]string{
 		manifestFileName:            gammaManifest + "- name: db\n  path: ./db\n",
-		"alpha/server.py":           "import mcp\n",
-		"alpha/server.json":         serverJSON("alpha", `"bindings":["db"]`),
+		"alpha/server.py":           "import mcp\n# " + answering("alpha", `"bindings":["db"]`) + "\n",
 		"alpha/package.json":        `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-ui":"0.0.1"}}`,
 		"alpha/hooks/pre-deploy.py": "def run():\n    pass\n",
-		"gamma/server.json":         serverJSON("gamma", `"requires":{"alpha":{}}`),
-		"gamma/server.ts":           "import { apps } from \"#holon-sh\";\nimport { McpServer } from \"@modelcontextprotocol/server\";\n",
+		"gamma/server.ts":           callingServer + "// " + answering("gamma", `"requires":{"alpha":{}}`) + "\n",
 		"gamma/package.json":        `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`,
 		"gamma/hooks/pre-deploy.ts": "export function run() {}\n",
 	}
@@ -1325,7 +1321,6 @@ func TestDevGoSourceApp(t *testing.T) {
 	withReload(t, true, []map[string]string{{
 		manifestFileName:      "apps:\n- name: orders\n  path: ./orders\n- name: plain\n  path: ./plain\n",
 		"orders/go.mod":       goMod,
-		"orders/server.json":  `{"name":"io.github.acme/orders","version":"0.1.0","description":"Orders"}`,
 		"orders/package.json": `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-ui":"^0.0.1"}}`,
 		"orders/server.go": `package main
 
@@ -1333,9 +1328,8 @@ import holon "github.com/holon-sh/sdk-go"
 
 var app = holon.NewApp(holon.AppConfig{PageDir: "dist"})
 `,
-		"plain/go.mod":      goMod,
-		"plain/server.json": `{"name":"io.github.acme/plain","version":"0.1.0","description":"Plain"}`,
-		"plain/server.go":   "package main\n\nimport holon \"github.com/holon-sh/sdk-go\"\n\nvar app = holon.NewApp(holon.AppConfig{})\n",
+		"plain/go.mod":    goMod,
+		"plain/server.go": "package main\n\nimport holon \"github.com/holon-sh/sdk-go\"\n\nvar app = holon.NewApp(holon.AppConfig{})\n",
 	}}, func(t *testing.T, f *reloadFixture) {
 		f.mu.Lock()
 		for _, app := range f.served {
@@ -1378,13 +1372,17 @@ func TestDevReloadWithoutManifest(t *testing.T) {
 		exported, restart  bool
 	}{
 		{
-			name: "an edited descriptor is applied", dir: "checkout-123", files: []map[string]string{pythonApp("checkout-123", "orders", "")}, serving: "linear orders",
-			steps: []step{{files: map[string]string{"checkout-123/server.json": serverJSON("orders", `"egress":[{"host":"api.example.com","ports":[443]}]`)}, serving: "linear orders>api.example.com"}},
+			name: "an edited declaration is applied, and one that cannot be read is not", dir: "checkout-123", files: []map[string]string{pythonApp("checkout-123", "orders", "")}, serving: "linear orders",
+			steps: []step{
+				{files: pythonApp("checkout-123", "orders", `"egress":[{"host":"api.example.com","ports":[443]}]`), serving: "linear orders>api.example.com"},
+				{files: pythonApp("checkout-123", "orders", `"egres":[]`), line: "manifest: orders: ", serving: "linear orders>api.example.com"},
+				{files: pythonApp("checkout-123", "orders", `"egress":[]`), serving: "linear orders"},
+			},
 		},
 		{
 			name: "a sibling the app comes to require is added", args: []string{"alpha"}, serving: "alpha linear",
 			files: []map[string]string{{manifestFileName: originOnly}, pythonApp("alpha", "alpha", ""), pythonApp("beta", "beta", "")},
-			steps: []step{{files: map[string]string{"alpha/server.json": serverJSON("alpha", `"requires":{"beta":{}}`)}, serving: "alpha beta linear"}},
+			steps: []step{{files: map[string]string{"alpha/server.py": "import mcp\n# " + answering("alpha", `"requires":{"beta":{}}`) + "\n"}, serving: "alpha beta linear"}},
 		},
 		{
 			name: "a folder that becomes an app is added", files: []map[string]string{{manifestFileName: originOnly, "web/README": ""}, pythonApp("alpha", "alpha", "")}, serving: "alpha linear",
@@ -1398,7 +1396,7 @@ func TestDevReloadWithoutManifest(t *testing.T) {
 			name: "an app moved into a folder is found", files: []map[string]string{pythonApp("", "orders", ""), {"notes": "hello", "web/src/README": ""}}, serving: "linear orders",
 			steps: []step{
 				{removed: []string{"notes"}, serving: "linear orders"},
-				{files: pythonApp("web", "web", ""), removed: []string{"server.json", "server.py"}, serving: "linear web"},
+				{files: pythonApp("web", "web", ""), removed: []string{"server.py"}, serving: "linear web"},
 			},
 		},
 		{

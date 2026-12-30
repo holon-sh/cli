@@ -31,6 +31,7 @@ import (
 	"github.com/moby/patternmatcher"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/manifest"
@@ -118,7 +119,6 @@ func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), out
 			continue
 		}
 		canonPath := canonicalDir(app.Path)
-		w.metadata[filepath.Join(canonPath, "server.json")] = true
 		w.contexts[app.Path] = canonPath
 		rules, rErr := typegen.ReadSourceRules(canonPath)
 		if rErr == nil {
@@ -436,8 +436,11 @@ func (d *devLoop) poll(current protocol.SessionResponse, err error) error {
 }
 
 func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
-	rewatch := false
-	if change.manifest || d.unapplied {
+	rewatch, redeclared := false, make(chan bool, 1)
+	if !change.manifest && !d.unapplied {
+		go func() { redeclared <- d.redeclared(ctx, change.contexts) }()
+	} else {
+		redeclared <- false
 		redeployed, watchChanged, err := d.apply(ctx)
 		if ctx.Err() != nil {
 			return false
@@ -456,7 +459,25 @@ func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 	if !d.rollout {
 		d.output.finishApps(true)
 	}
-	return rewatch
+	return <-redeclared && d.rebuild(ctx, devChange{manifest: true}) || rewatch
+}
+
+// redeclared reports whether an app in changed, by its path, declares something else than it did, or cannot be read. The
+// save does not wait for it, since starting an app takes a second or two and few saves change what one declares.
+func (d *devLoop) redeclared(ctx context.Context, changed map[string]bool) bool {
+	var group errgroup.Group
+	for _, app := range d.manifest.Apps {
+		if changed[app.Path] {
+			group.Go(func() error {
+				descriptor, err := d.describe(ctx, d.manifest, app)
+				if err == nil && !reflect.DeepEqual(descriptor, app.resolved.descriptor) {
+					err = errors.New("redeclared")
+				}
+				return err
+			})
+		}
+	}
+	return group.Wait() != nil
 }
 
 func (d *devLoop) recordSession() {
@@ -775,7 +796,7 @@ func (d *devLoop) recordContract(name string, next heldContract) (changed bool) 
 }
 
 func (d *devLoop) check(ctx context.Context, app manifestApp, served *typegen.Served) error {
-	findings, err := served.Check(app.resolved.descriptor, app.resolved.Access.Tools)
+	findings, err := served.Check(app.resolved.Access.Tools)
 	if err == nil {
 		d.output.findings(app.Name, findings)
 		_, err = d.clients(ctx, app, served)
@@ -788,6 +809,7 @@ func (d *devLoop) clients(ctx context.Context, app manifestApp, own *typegen.Ser
 	if err != nil || consumer == nil {
 		return nil, err
 	}
+	consumer.Descriptor = app.resolved.descriptor
 	if consumer.Server.Served = own; own == nil {
 		consumer.Server, consumer.ServerUnread = typegen.Path{}, consumer.Server.Dir != ""
 	}

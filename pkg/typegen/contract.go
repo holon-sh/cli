@@ -12,8 +12,10 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/holon-sh/cli/internal/flong"
+	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -27,6 +29,7 @@ const (
 	MaxContractBytes = 16 << 20
 	eventsExtension  = "io.modelcontextprotocol/events"
 	tasksExtension   = "io.modelcontextprotocol/tasks"
+	appExtension     = "sh.holon/app"
 	toolKind         = iota
 	resourceKind
 	eventKind
@@ -250,6 +253,38 @@ func (s *Served) Document(name string) (*Document, error) {
 		return nil, err
 	}
 	return NewDocument(&Metadata{Identity: Identity{Name: name, Version: unversioned}, Schema: contract})
+}
+
+// Descriptor returns what the app declares: who it is in its server information, and the rest in its extension.
+func (s *Served) Descriptor() (*mcpregistry.Descriptor, error) {
+	d := &mcpregistry.Descriptor{}
+	err := json.Unmarshal(s.ServerInfo, d)
+	if err == nil {
+		err = validRegistryRef(protocol.RegistryRef{Name: d.Name, Version: d.Version})
+	}
+	if n := utf8.RuneCountInString(d.Description); err == nil && (n < 1 || n > 100) {
+		err = errors.New("server description must contain 1 to 100 characters")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w; declare the server's name, version and description in its MCP constructor", err)
+	}
+	d.Packages = []mcpregistry.Package{{RegistryType: "oci", Transport: mcpregistry.Transport{Type: "streamable-http", URL: "http://localhost:3000/mcp"}}}
+	if declared, ok := cmp.Or(s.Capabilities, &mcp.ServerCapabilities{}).Extensions[appExtension]; ok {
+		app := struct {
+			Settings *[]mcpregistry.DescriptorInput `json:"settings"`
+			*mcpregistry.HolonMetadata
+		}{&d.Packages[0].Environment, &d.HolonMetadata}
+		if err := protocol.DecodeJSONNonNull([]byte(encoded(declared)), &app); err != nil {
+			return nil, fmt.Errorf("extension %s: %w", appExtension, err)
+		}
+	}
+	if d, err = d.Valid(); err == nil {
+		_, err = d.ResolvePackage(&protocol.BuildRuntime{}, false)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return d, nil
 }
 
 func normalized(schema json.RawMessage) string {
