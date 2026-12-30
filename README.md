@@ -25,24 +25,24 @@ holon init foo --lang ts  # typescript
 
 ### Dependencies
 
-Declare dependencies under `sh.holon.requires` in a [`server.json`](https://modelcontextprotocol.io/registry/quickstart#step-4-create-server-json) beside the server ([publisher-provided metadata](https://modelcontextprotocol.io/registry/faq#can-i-add-custom-metadata-when-publishing)). This example uses the public [Hugging Face](https://huggingface.co/docs/hub/en/hf-mcp-server) MCP server.
+An app names the apps it calls where it is made. This example uses the public [Hugging Face](https://huggingface.co/docs/hub/en/hf-mcp-server) MCP server.
 
-```json
-{
-  "name": "com.example/foo",
-  "version": "0.1.0",
-  "description": "Example Foo",
-  "_meta": {
-    "io.modelcontextprotocol.registry/publisher-provided": {
-      "sh.holon": {
-        "requires": {
-          "huggingface": { "url": "https://huggingface.co/mcp" }
-        }
-      }
-    }
-  }
-}
+```python
+app = App("com.example/foo", version="0.1.0", description="Example Foo", requires={"huggingface": {"url": "https://huggingface.co/mcp"}})
 ```
+
+```ts
+const app = new App({ name: "com.example/foo", version: "0.1.0", description: "Example Foo", requires: { huggingface: { url: "https://huggingface.co/mcp" } } });
+```
+
+```go
+app := holon.NewApp(holon.AppConfig{
+	Name: "com.example/foo", Version: "0.1.0", Description: "Example Foo",
+	Requires: map[string]holon.Requirement{"huggingface": {URL: "https://huggingface.co/mcp"}},
+})
+```
+
+Its settings, egress and icons go there too. An app made with another MCP SDK declares the same in the capability extension `sh.holon/app`.
 
 ### Types
 
@@ -52,13 +52,13 @@ Declare dependencies under `sh.holon.requires` in a [`server.json`](https://mode
 holon types check
 ```
 
-Or name a server yourself, which needs no `server.json`. If `server.json` declares an app with that name, `-s` takes its place.
+Or name a server yourself. If the app requires one with that name, `-s` takes its place.
 
 ```sh
 holon types check -s huggingface=https://huggingface.co/mcp
 ```
 
-To read an app's functions, Holon starts the app without its environment and secrets. So connect to other services when a function runs, not before.
+To read what an app declares, `holon types`, `holon check`, `holon dev` and `holon deploy` start it on your machine, without its environment and secrets. So install its dependencies first, and connect to other services when a function runs, not before.
 
 Call the server. A wrong tool name or argument is a type error.
 
