@@ -91,6 +91,7 @@ type sentSource struct {
 func (f *reloadFixture) lock(fn func())       { f.mu.Lock(); defer f.mu.Unlock(); fn() }
 func (f *reloadFixture) update(change func()) { f.lock(func() { change(); f.moved() }) }
 func (f *reloadFixture) moved()               { f.revision++; close(f.changed); f.changed = make(chan struct{}) }
+
 func (f *reloadFixture) respec(replacesPods bool) {
 	if replacesPods {
 		f.readySince = time.Now()
@@ -99,6 +100,15 @@ func (f *reloadFixture) respec(replacesPods bool) {
 	f.moved()
 	time.AfterFunc(time.Second, func() { f.update(func() { f.observed = f.generation }) })
 }
+
+func unmounted(apps []protocol.App) []protocol.App {
+	apps = slices.Clone(apps)
+	for i := range apps {
+		apps[i].Mount = ""
+	}
+	return apps
+}
+
 func (f *reloadFixture) reloadRequests() []sentSource {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -208,7 +218,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 				return slices.Contains(input.Remove, a.Name) || slices.ContainsFunc(input.Desired.Apps, func(d protocol.App) bool { return d.Name == a.Name })
 			})...)
 			if len(protocol.ChangedApps(f.served, served)) != 0 {
-				f.respec(true)
+				f.respec(len(protocol.ChangedApps(unmounted(f.served), unmounted(served))) != 0)
 			}
 			f.served = served
 			f.updates++
@@ -728,9 +738,9 @@ func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 		wantFail             bool
 	}{
 		{name: "an unchanged app with a pre-deploy hook is not reloaded, however often its lease was renewed", files: map[string]string{"alpha/hooks/pre-deploy.py": "def run():\n    pass\n"}, between: func(*reloadFixture) {}},
-		{name: "a changed manifest is reloaded", between: func(f *reloadFixture) {
+		{name: "a changed mount, which leaves the pod alone, is served without a reload", between: func(f *reloadFixture) {
 			testfiles.Write(f.t, f.root, map[string]string{manifestFileName: alphaManifest + "  mount: /docs\n"})
-		}, reloads: 1, serving: "alpha/docs linear"},
+		}, serving: "alpha/docs linear"},
 		{name: "a pod replaced while stopped is reloaded", between: func(f *reloadFixture) { f.respec(true) }, reloads: 1},
 		{name: "a pod replaced while the earlier run went on is reloaded", during: func(f *reloadFixture) {
 			f.update(func() { f.respec(true) })
