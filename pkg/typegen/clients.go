@@ -48,7 +48,7 @@ var (
 		slots[TargetTS].directory + "/**/" + typeScriptDeclarations,
 		slots[TargetUI].directory + "/**/" + typeScriptDeclarations,
 	}
-	pythonTaken = []string{"for_person", "for_nobody", "using", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield"}
+	pythonTaken = []string{"on_behalf_of", "on_own_behalf", "using", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield"}
 )
 
 func findUp(dir string, rels ...string) string {
@@ -375,11 +375,11 @@ class _Apps(_Base):
 {{end}}{{end}}
 
 class _HolonApps(_Apps):
-    def for_person(self, subject: str, *, actor: str | None = None) -> _Apps:
-        return _Apps(self._link.for_person(subject, actor))
+    def on_behalf_of(self, subject: str, *, actor: str | None = None) -> _Apps:
+        return _Apps(self._link.on_behalf_of(subject, actor))
 
-    def for_nobody(self) -> _Apps:
-        return _Apps(self._link.for_nobody())
+    def on_own_behalf(self) -> _Apps:
+        return _Apps(self._link.on_own_behalf())
 
 
 _LINK = _Link({{literal .Identity}})
