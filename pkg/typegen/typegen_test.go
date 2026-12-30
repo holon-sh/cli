@@ -14,7 +14,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -380,6 +382,8 @@ func TestParseDocument(t *testing.T) {
 		{"an identity alone", `{` + pinned + `}`, true},
 		{"a dependency", requires("orders", "sha256:"+strings.Repeat("a", 64)), true},
 		{"a tool, a resource and an event of one name", schema(`"tools":[` + tool + `],"resources":[{"uri":"get","outputSchema":{}}],"events":[{"name":"get","inputSchema":` + object + `,"payloadSchema":{}}]`), true},
+		{"a package with a directory", `{` + pinned + `,"package":{"sql/store.go":"package store"}}`, false},
+		{"a package with another file", `{` + pinned + `,"package":{"go.mod":"module store"}}`, false},
 		{"no name", `{"identity":{"name":"","version":"1"}}`, false},
 		{"no version", `{"identity":{"name":"a"}}`, false},
 		{"an unknown member", `{` + pinned + `,"extra":1}`, false},
@@ -658,6 +662,7 @@ func TestPrepareRejectsWhatItCannotResolve(t *testing.T) {
 	testfiles.Write(t, root, map[string]string{
 		"odd/server.json":    `{"name":"example.com/---","version":"1.0.0","description":"Odd"}`,
 		"nameless/server.py": pythonProvider, "go/server.go": "package main\n",
+		"app/server.json": bindsDataStore,
 	})
 	results := map[string]any{
 		"example.com/orders": listing(lookupTool), "example.com/broken": &RunnerError{Status: 2, Stderr: "tools are registered dynamically"},
@@ -682,6 +687,7 @@ func TestPrepareRejectsWhatItCannotResolve(t *testing.T) {
 		{name: "duplicate alias", sources: []Source{orders, source("orders-copy")}},
 		{name: "own server outside the consumer", server: orders.Server.(Path)},
 		{name: "two aliases in one Go package", target: TargetGo, unread: true, sources: []Source{eventSource("my-orders"), eventSource("myorders")}},
+		{name: "a binding and a dependency in one Go package", target: TargetGo, want: "both become holon/datastore", sources: []Source{{Alias: "data-store", Server: must(NewDocument(&Metadata{Identity: Identity{"store", "1"}, Package: map[string]string{"store.go": "package store\n"}}))(t)}, eventSource("datastore")}},
 		{name: "a dependency under the own server's name", target: TargetTS, unread: true, sources: []Source{eventSource("app")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1012,6 +1018,10 @@ func TestEndpointResolution(t *testing.T) {
 	follow := &http.Client{Transport: client.Transport, CheckRedirect: func(*http.Request, []*http.Request) error { return nil }}
 	must(ResolveDocument(t.Context(), Source{Alias: "docs", Server: Endpoint("https://named.example")}, Options{HTTPClient: follow}))(t)
 
+	if _, err := ResolveDocument(t.Context(), Source{Alias: "signed", Server: Endpoint("http://other.example")}, Options{HTTPClient: client}); err == nil {
+		t.Fatal("ResolveDocument used an endpoint without HTTPS for a token")
+	}
+
 	meta := must(ResolveDocument(t.Context(), Source{Server: Endpoint("https://live.example")}, Options{HTTPClient: client}))(t)
 	bare := must(ResolveDocument(t.Context(), Source{Server: Endpoint("https://bare.example")}, Options{HTTPClient: client}))(t)
 	named := must(ResolveDocument(t.Context(), Source{Server: Endpoint("https://live.example")}, Options{HTTPClient: client, Identity: &Identity{"example.com/orders", "1.0.0"}}))(t)
@@ -1114,7 +1124,8 @@ func TestAddDocument(t *testing.T) {
 	image := push(ocispec.MediaTypeImageManifest, ocispec.Manifest{Config: push(ocispec.MediaTypeImageConfig, ocispec.Image{Platform: platform})})
 	image.Platform = &platform
 	index := push(ocispec.MediaTypeImageIndex, ocispec.Index{Manifests: []ocispec.Descriptor{image}})
-	stale, document := must(NewDocument(&Metadata{Identity: Identity{"stale", unversioned}}))(t), must(NewDocument(ordersMetadata()))(t)
+	stale := must(NewDocument(&Metadata{Identity: Identity{"stale", unversioned}}))(t)
+	document := must(NewDocument(&Metadata{Identity: Identity{"orders", "1"}, Schema: &Contract{Tools: []Tool{lookupTool}}, Package: map[string]string{"orders.go": "package orders\n"}}))(t)
 	for name, built := range map[string]ocispec.Descriptor{"an index": index, "one manifest": image} {
 		t.Run(name, func(t *testing.T) {
 			pinned := must(AddDocument(t.Context(), "images.example/orders@"+built.Digest.String(), stale, client))(t)
@@ -1177,7 +1188,7 @@ func TestValidateBinding(t *testing.T) {
 func TestInstalledSourceResolution(t *testing.T) {
 	doc := must(NewDocument(ordersMetadata()))(t)
 	var calls int
-	resolve := func(_ context.Context, app string) (*Document, error) {
+	resolve := func(context.Context, string, bool) (*Document, error) {
 		calls++
 		return doc, nil
 	}
@@ -1189,6 +1200,41 @@ func TestInstalledSourceResolution(t *testing.T) {
 	}
 	if _, err := Prepare(t.Context(), []Consumer{c1}, Options{}); !errors.Is(err, ErrNoServer) {
 		t.Fatalf("without AppContract: err = %v, want ErrNoServer", err)
+	}
+}
+
+const bindsDataStore = `{"name":"example.com/app","version":"1.0.0","description":"App","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"bindings":["data-store"]}}}}`
+
+func TestPackageOfABinding(t *testing.T) {
+	t.Setenv("GOPROXY", "off")
+	const goMod = "module example.com/app\n\ngo 1.27.0\n\nreplace (\n\texample.com/dep v1.2.0 => ./dep\n\texample.com/dep v1.3.0 => ./dep\n\texample.com/dep/driver => ./driver\n)\n\nrequire example.com/dep v1.2.0\n"
+	for _, goos := range []string{runtime.GOOS, "linux"} {
+		t.Run(goos, func(t *testing.T) {
+			files := map[string]string{"store.go": "package store\n\nimport _ \"example.com/dep\"\n", "store_" + goos + ".go": "package store\n\nimport _ \"example.com/dep/driver\"\n"}
+			app := t.TempDir()
+			testfiles.Write(t, app, map[string]string{
+				"go.mod": goMod, "server.json": bindsDataStore, "app.go": "package app\n\nimport _ \"example.com/app/holon/datastore\"\n",
+				"dep/go.mod": "module example.com/dep\n", "dep/dep.go": "package dep\n", "driver/go.mod": "module example.com/dep/driver\n", "driver/driver.go": "package driver\n",
+			})
+			store := must(NewDocument(&Metadata{Identity: Identity{"store", "1"}, Package: files}))(t)
+			consumer := Consumer{Name: "app", Dir: app, Targets: []string{TargetGo}, Sources: []Source{{Alias: "data-store", Server: store}}}
+
+			prepared := must(Prepare(t.Context(), []Consumer{consumer}, Options{WriteDir: true}))(t)
+			if own := prepared.Metadata()["app"]; len(own.Requires) != 0 || own.Package != nil || testfiles.Read(t, app, "go.mod") != goMod {
+				t.Fatalf("a remote build has the contract %+v and go.mod %s", own, testfiles.Read(t, app, "go.mod"))
+			}
+			ok(t, Generate(t.Context(), []Consumer{consumer}, Options{}))
+			complete := testfiles.Read(t, app, "go.mod")
+			vendor := exec.CommandContext(t.Context(), "go", "mod", "vendor")
+			vendor.Dir = app
+			ok(t, vendor.Run())
+			ok(t, errors.Join(os.RemoveAll(filepath.Join(app, "dep")), os.RemoveAll(filepath.Join(app, "driver"))))
+			ok(t, Generate(t.Context(), []Consumer{consumer}, Options{}))
+			if got := testfiles.Read(t, app, "go.mod"); got != complete || !strings.Contains(got, "example.com/dep v1.2.0\n") {
+				t.Fatalf("go.mod = %s\nand after generating from vendor %s", complete, got)
+			}
+			ok(t, Check(t.Context(), consumer, Options{}))
+		})
 	}
 }
 
@@ -1233,5 +1279,57 @@ export default createMcpHandler(() => {
 	doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{})
 	if err != nil || doc.Schema == nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "read_linked" {
 		t.Fatalf("ResolveDocument with linked workspace package and NODE_OPTIONS = %+v, %v", doc, err)
+	}
+}
+
+func TestGoBuildIsolation(t *testing.T) {
+	const kit = "module example.com/kit\n\ngo 1.27.0\n"
+	const mod = "module example.com/app\n\ngo 1.27.0\n\nrequire example.com/kit v0.0.0\n"
+	root := t.TempDir()
+	app := filepath.Join(root, "app")
+	testfiles.Write(t, root, map[string]string{
+		"go.work": "go 1.27.0\n\nuse (\n\t./app\n\t./kit\n)\n", "kit/go.mod": kit, "kit/kit.go": "package kit\n",
+		"app/kit/go.mod": kit, "app/kit/kit.go": "package kit\n", "app/alt.mod": mod + "replace example.com/kit => ../kit\n",
+		"app/server.go":        "package main\n\nimport _ \"example.com/kit\"\n\nfunc main() {}\n",
+		"app/nested/server.go": "package main\n\nimport _ \"example.com/kit\"\n\nfunc main() {}\n",
+		"py/pyproject.toml":    "[project]\nname = \"orders_api\"\n[tool.uv]\ndev-dependencies = \"mistyped\"\n",
+	})
+	if got := ProjectName(filepath.Join(root, "py")); got != "orders-api" {
+		t.Fatalf("ProjectName = %q, want orders-api", got)
+	}
+	ok(t, os.Symlink("../kit", filepath.Join(app, "linked")))
+	for _, tc := range []struct {
+		name, replace, flags string
+		builds               bool
+	}{
+		{"module in the app", "replace example.com/kit => ./kit\n", "", true},
+		{"module outside the app", "replace example.com/kit => ../kit\n", "", false},
+		{"linked module outside the app", "replace example.com/kit => ./linked\n", "", false},
+		{"module by a path outside the app", "replace example.com/kit => ../app/kit\n", "", false},
+		{"unused module outside the app", "replace example.com/kit => ./kit\nreplace example.com/kit v0.0.1 => ../kit\n", "", true},
+		{"module of a workspace", "", "", false},
+		{"module of another go.mod", "", "-modfile=alt.mod", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			put(t, app, "go.mod", mod+tc.replace)
+			t.Setenv("GOFLAGS", tc.flags)
+			if err := Check(t.Context(), Consumer{Dir: app, Targets: []string{TargetGo}}, Options{}); (err == nil) != tc.builds {
+				t.Errorf("Check = %v, want success %t", err, tc.builds)
+			}
+			if _, err := Findings(t.Context(), Path{Dir: app}, Options{}); err == nil || strings.Contains(err.Error(), "the server exited before it listed its catalog") != tc.builds {
+				t.Errorf("Findings = %v, want a build %t", err, tc.builds)
+			}
+		})
+	}
+	put(t, app, "go.mod", mod+"replace example.com/kit => ./kit\n")
+	if _, err := Findings(t.Context(), Path{Dir: filepath.Join(app, "nested")}, Options{}); err == nil || !strings.Contains(err.Error(), "the server exited before it listed its catalog") {
+		t.Errorf("Findings of an app nested in a module = %v, want a build", err)
+	}
+	testfiles.Write(t, app, map[string]string{
+		"go.mod": mod + "replace example.com/kit => ../kit\n", "vendor/example.com/kit/kit.go": "package kit\n",
+		"vendor/modules.txt": "# example.com/kit v0.0.0 => ../kit\n## explicit; go 1.27.0\nexample.com/kit\n# example.com/kit => ../kit\n",
+	})
+	if err := Check(t.Context(), Consumer{Dir: app, Targets: []string{TargetGo}}, Options{}); err != nil {
+		t.Errorf("Check of a vendored module = %v", err)
 	}
 }

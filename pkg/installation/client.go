@@ -117,7 +117,6 @@ func credentialTarget(info *protocol.OAuthInfo) protocol.OAuthInfo {
 }
 
 type Client struct {
-	hookSent    map[string]time.Time
 	machine     *clientcredentials.Config
 	assertion   func(context.Context) (string, error)
 	output      io.Writer
@@ -189,7 +188,7 @@ func (m *Client) oauthCtx(ctx context.Context) context.Context {
 func newLocalAuthManager(config ClientConfig) (*Client, error) {
 	manager := &Client{
 		state: authState{Access: map[string]*oauth2.Token{}}, output: cmp.Or(config.Output, io.Discard),
-		interactive: config.Interactive, hookSent: map[string]time.Time{},
+		interactive: config.Interactive,
 	}
 	id, hasID := os.LookupEnv("HOLON_CLIENT_ID")
 	secret, hasSecret := os.LookupEnv("HOLON_CLIENT_SECRET")
@@ -697,7 +696,7 @@ func (config ClientConfig) AppContracts(manifestFile string) (typegen.AppContrac
 	var once sync.Once
 	var manager *Client
 	var initErr error
-	lookup := func(ctx context.Context, app string) (*typegen.Document, error) {
+	lookup := func(ctx context.Context, app string, binding bool) (doc *typegen.Document, err error) {
 		once.Do(func() {
 			cfg := config
 			cfg.file, cfg.noManifest = manifestFile, manifestFile == ""
@@ -708,7 +707,13 @@ func (config ClientConfig) AppContracts(manifestFile string) (typegen.AppContrac
 		if initErr != nil {
 			return nil, fmt.Errorf("%w; make %s a path app in holon.yaml, name its source with -s, or give it a published version or url in server.json", initErr, app)
 		}
-		doc, err := manager.appDocument(ctx, protocol.ProductionName, app)
+		var production protocol.SessionResponse
+		if binding {
+			production, err = manager.Session(ctx, protocol.ProductionName)
+		}
+		if err == nil {
+			doc, err = manager.installedDocument(ctx, production.Apps, app, config.HTTPClient)
+		}
 		switch {
 		case HTTPStatus(err) == http.StatusNotFound:
 			return nil, fmt.Errorf("%s is neither an app in this project nor on the installation (%s); declare it in holon.yaml, name its source with -s, or deploy it to the installation", app, manager.baseURL)
@@ -722,6 +727,21 @@ func (config ClientConfig) AppContracts(manifestFile string) (typegen.AppContrac
 			manager.Close()
 		}
 	}
+}
+
+func (m *Client) installedDocument(ctx context.Context, apps []protocol.App, name string, registry *http.Client) (*typegen.Document, error) {
+	i := slices.IndexFunc(apps, func(app protocol.App) bool { return app.Name == name && app.Binding })
+	if i < 0 {
+		return m.appDocument(ctx, protocol.ProductionName, name)
+	}
+	if release := apps[i].Release; release != nil && release.Name != "" {
+		source := typegen.Source{Server: typegen.Registry{Name: release.Name, Version: release.Version}}
+		document, err := typegen.ResolveDocument(ctx, source, typegen.Options{HTTPClient: registry})
+		if !errors.Is(err, clientutil.StatusError(http.StatusNotFound)) {
+			return document, err
+		}
+	}
+	return &typegen.Document{Metadata: &typegen.Metadata{}}, nil
 }
 
 func clientConfigDir(override string) (string, error) {

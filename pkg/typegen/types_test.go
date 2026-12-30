@@ -186,7 +186,7 @@ paths:
         '200': {description: ok, content: {text/event-stream: {schema: {type: object, properties: {data: {type: string}}}}}}
 components:
   schemas:
-    Pet: {type: object, required: [name], properties: {name: {type: string}}}
+    Pet: {type: object, required: [name], properties: {name: {type: string}, friends: {type: array, items: {$ref: '#/components/schemas/Pet'}}}}
 `
 
 func generateShop(t *testing.T, app, name, alias, orders string, others ...Source) {
@@ -380,11 +380,12 @@ server = MCPServer("example.com/shop", version="1.2.0", description="Shop")
 async def get_order(id: str) -> str:
     return (await apps.orders.get_order(id=id))["caller"]
 `)
-	put(t, app, "main.py", `import asyncio, os
+	put(t, app, "main.py", `import asyncio, functools, os
 from holon.app import App, File, ToolCall
 from holon.apps import Apps, Inputs, InputTypes, Outputs, OutputTypes, apps, create_apps
 TYPES = (InputTypes.orders, OutputTypes.orders, Inputs.pet_shop.getPet, apps.class_.lookup)
 FIND: ToolCall[object] = apps.class_.find.prepare(order=1)
+FIND_CALL = functools.partial(apps.class_.find, email="a@b.c")
 WHATEVER: ToolCall[object | None] = apps.class_.whatever.prepare()
 reader = App("example.com/reader", version="1.0.0", description="Reads orders.")
 @reader.fn.read
@@ -473,6 +474,8 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"example.com/shop/holon/orders"; "example.com/shop/holon/petshop"
 )
+type answer map[string]any
+func (a answer) CallTool(context.Context, *mcp.CallToolParams) (*mcp.CallToolResult, error) { return &mcp.CallToolResult{StructuredContent: a}, nil }
 func main() {
 	if len(os.Args) == 1 {
 		server := mcp.NewServer(&mcp.Implementation{Name: "example.com/shop", Version: "1.2.0"}, nil)
@@ -493,12 +496,20 @@ func main() {
 		if err := json.Unmarshal([]byte(answer), result); err != nil { log.Fatal(err) }
 		fmt.Println(errors.AsType[*holon.ToolError](error(&orders.Error{Tool: "sync", Result: result})))
 	}
+	_, renamed := orders.Client{Caller: answer{"actor": "me"}}.GetOrder(context.Background(), orders.GetOrderInput{Id: "1"})
+	_, extraNum := orders.Client{Caller: answer{"caller": "me", "added": json.Number("1e400")}}.GetOrder(context.Background(), orders.GetOrderInput{Id: "1"})
+	_, null := orders.Client{Caller: answer{"caller": nil}}.GetOrder(context.Background(), orders.GetOrderInput{Id: "1"})
+	_, missingList := orders.Client{Caller: answer{"ids": nil}}.Ids(context.Background(), orders.IdsInput{})
+	_, nullItem := orders.Client{Caller: answer{"result": []any{nil}}}.Ids(context.Background(), orders.IdsInput{})
+	_, nullList := orders.Client{Caller: answer{"result": nil}}.Ids(context.Background(), orders.IdsInput{})
+	_, nested := petshop.Client{Caller: answer{"name": "Rex", "friends": []answer{{}}}}.GetPet(context.Background(), petshop.GetPetInput{Id: "1"})
+	fmt.Println(renamed != nil, extraNum == nil, null != nil, strings.Contains(fmt.Sprint(missingList), "ids.result"), strings.Contains(fmt.Sprint(nullItem), "ids.result"), nullList == nil, nested != nil)
 }
 `)
 	for range 2 {
 		generateShop(t, app, "shop", "", orders)
 	}
-	runs(t, app, orders, "true <nil> 1 paid <nil> [1] <nil> <nil>\nSign in first. true\nsync: input required: Connect your account. https://orders.example/connect true", "go", "run", "./server", "call")
+	runs(t, app, orders, "true <nil> 1 paid <nil> [1] <nil> <nil>\nSign in first. true\nsync: input required: Connect your account. https://orders.example/connect true\ntrue true true true true true true", "go", "run", "./server", "call")
 	server := Path{Dir: filepath.Join(app, "server")}
 	doc := must(ResolveDocument(t.Context(), Source{Server: server}, Options{}))(t)
 	if len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "sell" {
@@ -601,11 +612,22 @@ func TestTypeScriptPageOfAnAppNamedWithADigit(t *testing.T) {
 func TestPythonFunctions(t *testing.T) {
 	t.Parallel()
 	app := pythonApp(t)
+	put(t, app, "pyproject.toml", read(t, app, "pyproject.toml")+"\n[tool.mypy]\nstrict = true\n")
 	generateReports(t, app, TargetPy)
-	put(t, app, "main.py", `from holon.app import Completed, Task, Working
+	put(t, app, "main.py", `import functools
+from collections.abc import Awaitable, Callable
+import anyio
+from holon.app import Completed, Task, Working
 from holon.apps import Outputs, apps
+def bridged() -> tuple[str, str]:
+    summary: str = anyio.from_thread.run(apps.as_app().reports.summary)
+    export = anyio.from_thread.run(functools.partial(apps.as_app().reports.export_orders, store="sf"))
+    return summary, export["url"]
 async def main() -> None:
     held: str = (await apps.reports.export_orders(store="sf"))["url"]
+    call: Callable[..., Awaitable[Outputs.reports.export_orders]] = apps.reports.export_orders
+    export_sf = functools.partial(apps.reports.export_orders, store="sf")
+    print((await export_sf())["url"].strip(), call, bridged)
     run: Task[Outputs.reports.export_orders] = await apps.reports.export_orders.start(store="sf")
     match await apps.as_app().reports.export_orders.task(run.id).status():
         case Completed(value=export):
@@ -628,7 +650,7 @@ async def main() -> None:
     print(apps.reports.export_orders.prepare(store="sf"), apps.shop.export_orders.prepare(store="sf"))
 `)
 	accepts(t, app)
-	output := rejectsEachLine(t, app, "wrong.py", "from holon.apps import apps\nasync def wrong() -> None:\n",
+	output := rejectsEachLine(t, app, "wrong.py", "import functools\nfrom holon.apps import apps\nasync def wrong() -> None:\n",
 		`    apps.reports.export_orders(store="sf")`, `    apps.reports.orders(store="sf")`,
 		`    await apps.reports.export_orders.start(shop="sf")`,
 		`    apps.reports.pack.watch(id="1")`, `    apps.reports.export_orders.watch(store="sf")`,
@@ -636,6 +658,7 @@ async def main() -> None:
 		`    await apps.reports.orders.now(store="sf")`, `    apps.reports.order_placed.subscribe(store="sf")`,
 		`    await apps.shop.export_orders.start(store="sf")`,
 		`    await apps.reports.export_orders(store=1)`, `    await apps.reports.orders()`,
+		`    functools.partial(apps.reports.export_orders, store=1)`, `    functools.partial(apps.shop.export_orders, store="sf")`,
 	)
 	says(t, output,
 		`Argument "store" to "export_orders" of "Reports" has incompatible type "int"; expected "str"`,
@@ -643,6 +666,7 @@ async def main() -> None:
 		`Unexpected keyword argument "shop" for "start" of "Reports_export_orders"`,
 		`"Reports_export_orders" has no attribute "watch"`, `"Reports_pack" has no attribute "watch"`,
 		`"Reports_orders" has no attribute "now"`, `"Shop_export_orders" has no attribute "start"`,
+		`"Shop_export_orders" not callable`,
 	)
 }
 

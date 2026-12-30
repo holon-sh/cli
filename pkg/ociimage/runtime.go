@@ -116,27 +116,18 @@ func stripTiniCommand(entrypoint, cmd []string) ([]string, []string) {
 	if len(entrypoint) == 0 || !slices.Contains([]string{"tini", "tini-static"}, path.Base(entrypoint[0])) {
 		return entrypoint, cmd
 	}
-	combined := slices.Concat(entrypoint, cmd)
-	i := 1
-	for ; i < len(combined); i++ {
+	combined, i := slices.Concat(entrypoint, cmd), 1
+	for i < len(combined) && len(combined[i]) > 1 && combined[i][0] == '-' {
 		arg := combined[i]
+		i++
 		if arg == "--" {
-			i++
 			break
 		}
-		if !strings.HasPrefix(arg, "-") || arg == "-" {
-			break
-		}
-		if strings.HasPrefix(arg, "--") {
-			continue
-		}
-		if j := strings.IndexAny(arg[1:], "ep"); j >= 0 && j+2 == len(arg) {
+		if arg[1] != '-' && strings.IndexAny(arg, "ep") == len(arg)-1 {
 			i++
 		}
 	}
-	if i >= len(combined) {
-		return nil, nil
-	}
+	i = min(i, len(combined))
 	if i <= len(entrypoint) {
 		return entrypoint[i:], cmd
 	}
