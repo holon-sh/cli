@@ -22,6 +22,7 @@ import (
 )
 
 const (
+	Schema             = "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json"
 	PublisherMetadata  = "io.modelcontextprotocol.registry/publisher-provided"
 	MaxDescriptorBytes = 1 << 20
 )
@@ -264,6 +265,40 @@ func Fetch(ctx context.Context, httpClient *http.Client, ref wire.RegistryRef) (
 		return nil, errors.New("MCP registry returned a different server name or version")
 	}
 	return d, nil
+}
+
+// Publish adds d to registry, signed in as the GitHub Actions job that this runs in.
+func Publish(ctx context.Context, registry string, d *Descriptor) error {
+	if err := wire.ValidateRegistry(registry); err != nil {
+		return err
+	}
+	var document struct {
+		Schema string `json:"$schema"`
+		*Descriptor
+		Meta struct {
+			Publisher struct {
+				Holon HolonMetadata `json:"sh.holon"`
+			} `json:"io.modelcontextprotocol.registry/publisher-provided"`
+		} `json:"_meta"`
+	}
+	document.Schema, document.Descriptor, document.Meta.Publisher.Holon = Schema, d, d.HolonMetadata
+	server, err := jsonv2.Marshal(document, jsonv2.OmitZeroStructFields(true))
+	if err != nil {
+		return err
+	}
+	origin, _ := url.Parse(registry)
+	identity, err := clientutil.GitHubToken(ctx, http.DefaultClient, origin.Scheme+"://"+origin.Host)
+	if err != nil {
+		return err
+	}
+	login, _ := json.Marshal(map[string]string{"oidc_token": identity})
+	var session struct {
+		Token string `json:"registry_token"`
+	}
+	if err := clientutil.SendJSON(ctx, http.DefaultClient, http.MethodPost, origin.JoinPath("v0/auth/github-oidc").String(), "", login, &session); err != nil {
+		return err
+	}
+	return clientutil.SendJSON(ctx, http.DefaultClient, http.MethodPost, origin.JoinPath("v0/publish").String(), session.Token, server, &struct{}{})
 }
 
 func BuildRecord(app wire.App, d *Descriptor) wire.BuildRecord {
