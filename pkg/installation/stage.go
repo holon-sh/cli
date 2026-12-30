@@ -70,13 +70,18 @@ func regularPerm(m fs.FileMode) fs.FileMode {
 	return 0o644
 }
 
+func dirFile(rel string) sourceFile {
+	hdr := &tar.Header{Name: rel, Typeflag: tar.TypeDir, Mode: 0o755}
+	return sourceFile{mode: fs.ModeDir | 0o755, info: hdr.FileInfo()}
+}
+
 func ensureDirs(files map[string]sourceFile, rel string) {
 	for d := path.Dir(rel); d != "." && !files[d].mode.IsDir(); d = path.Dir(d) {
-		files[d] = sourceFile{mode: fs.ModeDir | 0o755}
+		files[d] = dirFile(d)
 	}
 }
 
-func copyRegular(dst io.Writer, p string, buf []byte, expectSize int64) (fs.FileInfo, error) {
+func copyRegular(dst io.Writer, p string, buf []byte) (fs.FileInfo, error) {
 	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 	if errors.Is(err, syscall.ELOOP) || errors.Is(err, fs.ErrNotExist) {
 		return nil, errSourceChanged
@@ -85,7 +90,7 @@ func copyRegular(dst io.Writer, p string, buf []byte, expectSize int64) (fs.File
 		return nil, err
 	}
 	fi, err := f.Stat()
-	if err != nil || !fi.Mode().IsRegular() || (expectSize >= 0 && fi.Size() != expectSize) {
+	if err != nil || !fi.Mode().IsRegular() {
 		return nil, errors.Join(cmp.Or(err, errSourceChanged), f.Close())
 	}
 	n, copyErr := io.CopyBuffer(dst, struct{ io.Reader }{f}, buf)
@@ -95,19 +100,6 @@ func copyRegular(dst io.Writer, p string, buf []byte, expectSize int64) (fs.File
 	return fi, errors.Join(copyErr, f.Close())
 }
 
-type pathResolver interface {
-	Resolve(name string) (canon, target string)
-}
-
-type stagedDirInfo string
-
-func (d stagedDirInfo) Name() string       { return string(d) }
-func (d stagedDirInfo) Size() int64        { return 0 }
-func (d stagedDirInfo) Mode() fs.FileMode  { return fs.ModeDir | 0o755 }
-func (d stagedDirInfo) ModTime() time.Time { return time.Time{} }
-func (d stagedDirInfo) IsDir() bool        { return true }
-func (d stagedDirInfo) Sys() any           { return nil }
-
 type stagedFile struct {
 	*bytes.Reader
 	info fs.FileInfo
@@ -116,100 +108,76 @@ type stagedFile struct {
 func (f stagedFile) Stat() (fs.FileInfo, error) { return f.info, nil }
 func (stagedFile) Close() error                 { return nil }
 
-type stagedDir struct {
-	stagedDirInfo
-	entries []fs.DirEntry
-}
-
-func (d *stagedDir) Stat() (fs.FileInfo, error) { return d.stagedDirInfo, nil }
-func (*stagedDir) Read([]byte) (int, error)     { return 0, syscall.EISDIR }
-func (*stagedDir) Close() error                 { return nil }
-func (d *stagedDir) ReadDir(n int) ([]fs.DirEntry, error) {
-	if n <= 0 {
-		out := d.entries
-		d.entries = nil
-		return out, nil
-	}
-	if len(d.entries) == 0 {
-		return nil, io.EOF
-	}
-	k := min(n, len(d.entries))
-	out := d.entries[:k]
-	d.entries = d.entries[k:]
-	return out, nil
-}
-
 type stagedFS struct {
-	pathResolver
+	resolve func(name string) (canon, target string)
 	files   map[string]sourceFile
 	changed bool
 }
 
-func (s *stagedFS) lookup(name string, follow bool) (string, sourceFile, bool) {
-	canon, target := s.Resolve(name)
+func (s *stagedFS) lookup(op, name string, follow bool) (string, sourceFile, error) {
+	key, target := s.resolve(name)
 	if follow {
-		canon = target
+		key = target
 	}
-	if canon == "." {
-		return ".", sourceFile{mode: fs.ModeDir | 0o755}, true
+	if key == "." {
+		return key, dirFile(key), nil
 	}
-	f, ok := s.files[canon]
-	return canon, f, ok
+	if f, ok := s.files[key]; ok {
+		return key, f, nil
+	}
+	return "", sourceFile{}, &fs.PathError{Op: op, Path: name, Err: fs.ErrNotExist}
 }
 
-func (s *stagedFS) infoOf(rel string, f sourceFile) fs.FileInfo {
-	if f.info != nil {
-		return f.info
-	}
-	return stagedDirInfo(path.Base(rel))
+func (s *stagedFS) Lstat(name string) (fs.FileInfo, error) {
+	_, f, err := s.lookup("lstat", name, false)
+	return f.info, err
 }
 
-func (s *stagedFS) stat(op, name string, follow bool) (fs.FileInfo, error) {
-	if key, f, ok := s.lookup(name, follow); ok {
-		return s.infoOf(key, f), nil
-	}
-	return nil, &fs.PathError{Op: op, Path: name, Err: fs.ErrNotExist}
+func (s *stagedFS) Stat(name string) (fs.FileInfo, error) {
+	_, f, err := s.lookup("stat", name, true)
+	return f.info, err
 }
-
-func (s *stagedFS) Lstat(name string) (fs.FileInfo, error) { return s.stat("lstat", name, false) }
-func (s *stagedFS) Stat(name string) (fs.FileInfo, error)  { return s.stat("stat", name, true) }
 
 func (s *stagedFS) ReadLink(name string) (string, error) {
-	_, f, ok := s.lookup(name, false)
-	if !ok {
-		return "", &fs.PathError{Op: "readlink", Path: name, Err: fs.ErrNotExist}
-	}
-	if f.mode&fs.ModeSymlink == 0 {
+	_, f, err := s.lookup("readlink", name, false)
+	if err == nil && f.mode&fs.ModeSymlink == 0 {
 		return "", &fs.PathError{Op: "readlink", Path: name, Err: syscall.EINVAL}
 	}
-	return f.held, nil
+	return f.held, err
+}
+
+func (s *stagedFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	dir, f, err := s.lookup("readdir", name, true)
+	if err == nil && !f.mode.IsDir() {
+		err = &fs.PathError{Op: "readdir", Path: name, Err: syscall.ENOTDIR}
+	}
+	if err != nil {
+		return nil, err
+	}
+	var entries []fs.DirEntry
+	for rel, entry := range s.files {
+		if path.Dir(rel) == dir {
+			entries = append(entries, fs.FileInfoToDirEntry(entry.info))
+		}
+	}
+	slices.SortFunc(entries, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	return entries, nil
 }
 
 func (s *stagedFS) Open(name string) (fs.File, error) {
-	key, f, ok := s.lookup(name, true)
-	if !ok {
-		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
+	_, f, err := s.lookup("open", name, true)
+	if err == nil && f.mode.IsDir() {
+		err = &fs.PathError{Op: "open", Path: name, Err: syscall.EISDIR}
 	}
-	if f.mode.IsDir() {
-		var entries []fs.DirEntry
-		for rel, entry := range s.files {
-			if path.Dir(rel) == key {
-				entries = append(entries, fs.FileInfoToDirEntry(s.infoOf(rel, entry)))
-			}
-		}
-		slices.SortFunc(entries, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
-		return &stagedDir{stagedDirInfo: stagedDirInfo(path.Base(key)), entries: entries}, nil
+	if err != nil {
+		return nil, err
 	}
-	var buf bytes.Buffer
-	h := sha256.New()
-	copyBuf := copyBufPool.Get().(*[32 << 10]byte)
-	defer copyBufPool.Put(copyBuf)
-	if _, err := copyRegular(io.MultiWriter(&buf, h), f.path, copyBuf[:], f.size); err != nil ||
-		digest.NewDigest(digest.SHA256, h).String() != f.held {
+	var data bytes.Buffer
+	if _, err := copyRegular(&data, f.path, nil); err != nil || digest.FromBytes(data.Bytes()).String() != f.held {
 		s.changed = true
 		return nil, errSourceChanged
 	}
-	return stagedFile{bytes.NewReader(buf.Bytes()), f.info}, nil
+	return stagedFile{bytes.NewReader(data.Bytes()), f.info}, nil
 }
 
 func stageDevSource(ctx context.Context, app manifestApp, prepared *typegen.Prepared, writeLocal bool, cache *digestCache) (map[string]sourceFile, string, recipe.Recipe, error) {
@@ -224,7 +192,7 @@ func stageDevSource(ctx context.Context, app manifestApp, prepared *typegen.Prep
 	}
 	files := map[string]sourceFile{}
 	var pending []pendingItem
-	fsys, err := typegen.WalkSource(app.Name, app.Path, func(p, rel string, item fs.DirEntry, link string) error {
+	source, err := typegen.WalkSource(app.Name, app.Path, func(p, rel string, item fs.DirEntry, link string) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -234,7 +202,7 @@ func stageDevSource(ctx context.Context, app manifestApp, prepared *typegen.Prep
 		}
 		switch {
 		case item.IsDir():
-			files[slash] = sourceFile{mode: fs.ModeDir | 0o755}
+			files[slash] = dirFile(slash)
 		case link != "":
 			fi, err := item.Info()
 			if err != nil {
@@ -255,13 +223,13 @@ func stageDevSource(ctx context.Context, app manifestApp, prepared *typegen.Prep
 	gen := cache.gen
 	cache.mu.RUnlock()
 	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(max(1, runtime.GOMAXPROCS(0)))
+	g.SetLimit(runtime.GOMAXPROCS(0))
 	for i := range pending {
-		if gctx.Err() != nil {
-			break
-		}
 		item := &pending[i]
 		g.Go(func() error {
+			if err := gctx.Err(); err != nil {
+				return err
+			}
 			info, err := item.entry.Info()
 			if err != nil || !info.Mode().IsRegular() {
 				return cmp.Or(err, errSourceChanged)
@@ -276,7 +244,7 @@ func stageDevSource(ctx context.Context, app manifestApp, prepared *typegen.Prep
 			buf := copyBufPool.Get().(*[32 << 10]byte)
 			defer copyBufPool.Put(buf)
 			h := sha256.New()
-			fi, err := copyRegular(h, item.file.path, buf[:], -1)
+			fi, err := copyRegular(h, item.file.path, buf[:])
 			if err != nil {
 				return err
 			}
@@ -285,7 +253,7 @@ func stageDevSource(ctx context.Context, app manifestApp, prepared *typegen.Prep
 			return nil
 		})
 	}
-	if err := cmp.Or(g.Wait(), ctx.Err()); err != nil {
+	if err := g.Wait(); err != nil {
 		return nil, "", recipe.Recipe{}, err
 	}
 	cache.mu.Lock()
@@ -315,7 +283,7 @@ func stageDevSource(ctx context.Context, app manifestApp, prepared *typegen.Prep
 	}
 	delete(files, dockerignoreName)
 	delete(files, runtimecontract.SourcePlanPath)
-	view := &stagedFS{pathResolver: fsys.(pathResolver), files: files}
+	view := &stagedFS{resolve: source.Resolve, files: files}
 	if err := checkSourceEntry(app, view); err != nil {
 		return nil, "", recipe.Recipe{}, err
 	}

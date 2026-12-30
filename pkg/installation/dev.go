@@ -202,19 +202,15 @@ func (w *devWatcher) run() {
 	events, errs := w.watcher.events()
 	// Editor backups, vim's write test and swap files, Emacs locks/auto-saves, and JetBrains temp copies are ignored.
 	editorPatterns := []string{"*~", "4913", ".*.sw?", ".#*", "#*#", "*___jb_*"}
-	const changeOps = fsnotify.Write | fsnotify.Create | fsnotify.Remove | fsnotify.Rename
 	for {
 		select {
 		case event, ok := <-events:
 			if !ok {
 				return
 			}
-			if !event.Has(changeOps | fsnotify.Chmod) {
-				continue
-			}
 			p := canonicalFile(filepath.Clean(event.Name))
 			w.digests.invalidate(p)
-			if !event.Has(changeOps) {
+			if !event.Has(fsnotify.Write | fsnotify.Create | fsnotify.Remove | fsnotify.Rename) {
 				continue
 			}
 			if slices.ContainsFunc(editorPatterns, func(pat string) bool { m, _ := filepath.Match(pat, filepath.Base(p)); return m }) {
@@ -760,7 +756,6 @@ restage:
 	if err != nil {
 		return false, err
 	}
-	userDir := app.Path
 	files, fp, steps, err := stageDevSource(ctx, app, prepared, own == d.contracts[app.Name].served, d.digests)
 	if err != nil {
 		if retry(err) {
@@ -811,7 +806,7 @@ restage:
 	delete(d.sent, app.Name)
 	reply, err := d.syncApp(ctx, app.Name, archive, opts)
 	if err != nil {
-		if targets, _ := typegen.DeclaredTargets(userDir); own == d.contracts[app.Name].served && opts.page && opts.mount == "" && last.started != fp && slices.Contains(targets, typegen.TargetUI) {
+		if targets, _ := typegen.DeclaredTargets(app.Path); own == d.contracts[app.Name].served && opts.page && opts.mount == "" && last.started != fp && slices.Contains(targets, typegen.TargetUI) {
 			_, alone := d.reloadApp(ctx, app, nil)
 			err = cmp.Or(alone, err)
 		}
@@ -825,7 +820,7 @@ restage:
 type sourceFile struct {
 	mode      fs.FileMode
 	path      string
-	held      string // symlink target, or sha256 digest after digestSource
+	held      string // symlink target, or sha256 digest of a staged file
 	size      int64
 	generated bool
 	info      fs.FileInfo
@@ -935,18 +930,16 @@ func digestSource(files map[string]sourceFile, page []string) (app, pageFiles st
 	digests := map[bool]digest.Digester{false: digest.SHA256.Digester(), true: digest.SHA256.Digester()}
 	for _, name := range slices.Sorted(maps.Keys(files)) {
 		file := files[name]
-		var skip bool
-		var sErr error
 		if file.generated {
-			skip, sErr = typeOnlyMatcher.MatchesOrParentMatches(name)
+			if typeOnly, _ := typeOnlyMatcher.MatchesOrParentMatches(name); typeOnly {
+				continue
+			}
 		}
-		inPage, mErr := pageMatcher.MatchesOrParentMatches(name)
-		if err = cmp.Or(sErr, mErr); err != nil {
+		inPage, err := pageMatcher.MatchesOrParentMatches(name)
+		if err != nil {
 			return "", "", err
 		}
-		if !skip {
-			_, _ = fmt.Fprintf(digests[inPage].Hash(), "%q %v %q %t\n", name, file.mode, file.held, file.generated)
-		}
+		_, _ = fmt.Fprintf(digests[inPage].Hash(), "%q %v %q %t\n", name, file.mode, file.held, file.generated)
 	}
 	return digests[false].Digest().String(), digests[true].Digest().String(), nil
 }
@@ -1014,11 +1007,12 @@ func packSourceArchive(ctx context.Context, files map[string]sourceFile, include
 		if err = tw.WriteHeader(hdr); err != nil {
 			break
 		}
-		if f.data != nil {
+		if f.path == "" {
 			_, err = tw.Write(f.data)
-		} else if f.path != "" {
+		} else {
+			var info fs.FileInfo
 			verifyHash.Reset()
-			if _, err = copyRegular(verified, f.path, buf[:], f.size); err == nil && f.held != "" && digest.NewDigest(digest.SHA256, verifyHash).String() != f.held {
+			if info, err = copyRegular(verified, f.path, buf[:]); err == nil && (info.Size() != f.size || f.held != "" && digest.NewDigest(digest.SHA256, verifyHash).String() != f.held) {
 				err = errSourceChanged
 			}
 		}

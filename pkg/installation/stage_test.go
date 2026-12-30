@@ -25,7 +25,6 @@ import (
 	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
-	"github.com/holon-sh/protocol/recipe"
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
@@ -105,7 +104,10 @@ func TestDevReloadStagingContracts(t *testing.T) {
 			w := must(newDevWatcher(manifestSpec{Apps: []manifestApp{app}}, watchFiles, loop.output, loop.digests))(t)
 			ok(t, w.Close())
 		}, "fffff", 0},
-		{func() { writeInPlace(toolsPath, "bbbbb", time.Time{}); freshMtime = must(os.Stat(toolsPath))(t).ModTime() }, "bbbbb", 0},
+		{func() {
+			writeInPlace(toolsPath, "bbbbb", time.Time{})
+			freshMtime = must(os.Stat(toolsPath))(t).ModTime()
+		}, "bbbbb", 0},
 		{func() { writeInPlace(toolsPath, "ccccc", freshMtime) }, "ccccc", 0},
 		{func() { ok(t, os.Chmod(filepath.Join(dir, "run.sh"), 0o755)) }, "ccccc", 0o755},
 	} {
@@ -204,7 +206,7 @@ func TestDevReloadStagingContracts(t *testing.T) {
 		newView := func() *stagedFS {
 			staged, _, _, err := stageDevSource(t.Context(), a, nil, false, &digestCache{})
 			ok(t, err)
-			return &stagedFS{pathResolver: must(typegen.ValidateSource(a.Name, d))(t).(pathResolver), files: staged}
+			return &stagedFS{resolve: must(typegen.ValidateSource(a.Name, d))(t).Resolve, files: staged}
 		}
 		if _, err := os.Stat(filepath.Join(d, "PACKAGE.JSON")); err == nil {
 			ok(t, os.Rename(filepath.Join(d, "package.json"), filepath.Join(d, "Package.json")))
@@ -219,9 +221,8 @@ func TestDevReloadStagingContracts(t *testing.T) {
 		view := newView()
 		ok(t, errors.Join(os.Remove(filepath.Join(d, "vite.config.ts")), os.Remove(filepath.Join(d, "server.py"))))
 		ok(t, checkSourceEntry(a, view))
-		_, _ = recipe.Read(view, recipe.Development)
-		if _, err := view.Open("server.py"); !view.changed || !errors.Is(err, errSourceChanged) {
-			t.Fatalf("unlinked view changed=%t open=%v", view.changed, err)
+		if _, err := view.Open("server.py"); !errors.Is(err, errSourceChanged) {
+			t.Fatalf("unlinked view open = %v, want %v", err, errSourceChanged)
 		}
 	})
 
