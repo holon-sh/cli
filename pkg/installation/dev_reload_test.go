@@ -924,6 +924,32 @@ func TestDevLeavesInstalledDependenciesOut(t *testing.T) {
 	}
 }
 
+func TestDevReportsAppsAsFailedWhenCanceled(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		send  func(*testing.T, *reloadFixture)
+		ready int
+	}{
+		{name: "while it starts", send: func(t *testing.T, f *reloadFixture) { ok(t, f.stop()); f.start() }},
+		{name: "while it sends a save", ready: 1, send: func(t *testing.T, f *reloadFixture) {
+			f.harness.files.save(t, f.root, map[string]string{"alpha/tools.py": "second", "gamma/tools.py": "second"})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withReload(t, true, []map[string]string{{manifestFileName: gammaManifest}, pythonApp("gamma", "gamma", `"requires":{"alpha":{}}`)}, func(t *testing.T, f *reloadFixture) {
+				f.lock(func() { f.intercept = stalled })
+				tc.send(t, f)
+				f.await(time.Second, func() (sending bool) { f.lock(func() { sending = f.intercept == nil }); return sending })
+				ok(t, f.stop())
+				stdout, stderr := f.stdout.String(), strings.TrimSuffix(f.stderr.String(), watching+"\n")
+				if !strings.HasSuffix(stderr, "alpha: failed: context canceled\ngamma: failed: context canceled\n") || strings.Count(stdout, "\nReady\n") != tc.ready {
+					t.Fatalf("stdout=%q stderr=%q", stdout, stderr)
+				}
+			})
+		})
+	}
+}
+
 func TestDevSessionLifecycle(t *testing.T) {
 	withReload(t, true, []map[string]string{pythonApp("beta", "beta", ""), {manifestFileName: alphaManifest + betaApp}}, func(t *testing.T, f *reloadFixture) {
 		f.mu.Lock()

@@ -647,9 +647,6 @@ func (d *devLoop) sync(ctx context.Context) error {
 		return d.dirty[name] && turns[name] < 3+extra[name] && d.local(name) != nil
 	}
 	launch := func() {
-		if ctx.Err() != nil {
-			return
-		}
 		memo := map[string]bool{}
 		var blocked func(string) bool
 		blocked = func(name string) bool {
@@ -703,9 +700,6 @@ func (d *devLoop) sync(ctx context.Context) error {
 					}
 					if contract, ok := worker.contracts[app.Name]; ok {
 						record(app.Name, contract)
-					}
-					if ctx.Err() != nil {
-						return
 					}
 					if restarted {
 						for _, name := range d.outside(app) {
