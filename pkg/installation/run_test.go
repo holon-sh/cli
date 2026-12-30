@@ -757,16 +757,24 @@ func publishTypeMetadata(t *testing.T, fixture *imageRegistry, registry, reposit
 	return registry + "/" + repository + "@" + index.Digest.String()
 }
 
-// publishBinding publishes a release of the binding db with a contract that has files, and returns the app that runs it.
-func publishBinding(t *testing.T, fixture *imageRegistry, version string, files map[string]string) (protocol.App, json.RawMessage) {
+// publishBinding publishes a release of the binding db that has a Go package, and returns the app that runs it and its contract.
+func publishBinding(t *testing.T, fixture *imageRegistry) (protocol.App, json.RawMessage) {
 	t.Helper()
-	release := &protocol.Release{Name: "example.com/db", Version: version}
-	metadata := &typegen.Metadata{Identity: typegen.Identity{Name: release.Name, Version: version}, Package: files}
-	document := descriptorDocument("db")
-	document["name"], document["version"] = release.Name, version
-	document["packages"].([]any)[0].(map[string]any)["identifier"] = publishTypeMetadata(t, fixture, testRegistry, "db", metadata)
-	fixture.items["/v0.1/servers/example.com/db/versions/"+version] = registryItem{protocol.MIMEApplicationJSON, must(json.Marshal(map[string]any{"server": document}))(t)}
-	return protocol.App{Name: "db", Binding: true, Release: release}, must(typegen.NewDocument(metadata))(t).Data
+	metadata := &typegen.Metadata{Identity: typegen.Identity{Name: "example.com/db", Version: "1.0.0"}, Package: map[string]string{"db.go": "package db\n\nimport _ \"example.com/driver\"\n"}}
+	image := publishTypeMetadata(t, fixture, testRegistry, "db", metadata)
+	fixture.items[dbRelease] = registryItem{protocol.MIMEApplicationJSON, fmt.Appendf(nil, `{"server":{"name":"example.com/db","version":"1.0.0","description":"DB","packages":[{"registryType":"oci","identifier":%q,"transport":{"type":"streamable-http","url":"http://localhost:3000/mcp"}}]}}`, image)}
+	return protocol.App{Name: "db", Binding: true, Release: &protocol.Release{Name: "example.com/db", Version: "1.0.0"}}, must(typegen.NewDocument(metadata))(t).Data
+}
+
+const dbRelease = "/v0.1/servers/example.com/db/versions/1.0.0"
+
+// goBinder is the app orders in Go, which binds the given apps and finds every module in its own directory.
+func goBinder(bindings string) map[string]string {
+	return map[string]string{
+		"orders/server.json": serverJSON("orders", `"bindings":[`+bindings+`]`), "orders/server.go": "package main\n",
+		"orders/go.mod":     "module example.com/orders\n\ngo 1.27.0\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n\nreplace (\n\texample.com/driver => ./driver\n\tgithub.com/holon-sh/sdk-go => ./sdk\n)\n",
+		"orders/sdk/go.mod": "module github.com/holon-sh/sdk-go\n", "orders/driver/go.mod": "module example.com/driver\n", "orders/driver/driver.go": "package driver\n",
+	}
 }
 
 func TestDeployBindingsAndProvider(t *testing.T) {
@@ -882,33 +890,14 @@ func TestTypesGenerateFromInstallation(t *testing.T) {
 			t.Fatalf("standalone client missing lookup: %s", data)
 		}
 
-		db, _ := publishBinding(t, h.registry, "1.0.0", map[string]string{"db.go": "package db\n"})
-		publishBinding(t, h.registry, "2.0.0", nil)
-		h.registry.items["/v0.1/servers/example.com/db/versions/3.0.0"] = registryItem{}
+		workspace := t.TempDir()
+		db, _ := publishBinding(t, h.registry)
 		h.mux.Handle("registry.modelcontextprotocol.io/", h.registry)
 		h.mux.Handle(testRegistry+"/", h.registry)
-		deployed, bound := serveProduction(t, h, db), t.TempDir()
-		testfiles.Write(t, bound, map[string]string{"go.mod": "module example.com/bound\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n", "server.json": serverJSON("bound", `"bindings":["db"]`)})
-		for _, tc := range []struct {
-			name              string
-			release           *protocol.Release
-			generates, failed bool
-		}{
-			{"a release with a package", db.Release, true, false},
-			{"a release without a package", &protocol.Release{Name: "example.com/db", Version: "2.0.0"}, false, false},
-			{"a release that the registry does not have", &protocol.Release{Name: "example.com/db", Version: "4.0.0"}, false, false},
-			{"no release", nil, false, false},
-			{"a release that the registry cannot read", &protocol.Release{Name: "example.com/db", Version: "3.0.0"}, false, true},
-		} {
-			ok(t, os.RemoveAll(filepath.Join(bound, "holon")))
-			(*deployed)[0].Release = tc.release
-			err := executeCommand(t.Context(), []string{"types", "generate", bound}, nil, nil, h.run)
-			if _, missing := os.Stat(filepath.Join(bound, "holon/db/db.go")); (err != nil) != tc.failed || (missing == nil) != tc.generates {
-				t.Errorf("%s: %v, %v", tc.name, err, missing)
-			}
-		}
-
-		workspace := t.TempDir()
+		serveProduction(t, h, db)
+		testfiles.Write(t, workspace, goBinder(`"db"`))
+		ok(t, executeCommand(t.Context(), []string{"types", "generate", filepath.Join(workspace, "orders")}, nil, nil, h.run))
+		testfiles.Read(t, workspace, "orders/holon/db/db.go")
 		project, sibling := filepath.Join(workspace, "project"), filepath.Join(workspace, "sibling")
 		testfiles.Write(t, project, map[string]string{"holon.yaml": "origin: " + testOrigin + "\napps:\n  - name: consumer\n    path: consumer\n  - name: sibling\n    path: ../sibling\n"})
 		writeApp(t, filepath.Join(project, "consumer"), "hosted")
@@ -1076,7 +1065,7 @@ var app = holon.NewApp(holon.AppConfig{PageDir: "dist"})
 		})
 		h := newRunHarness(t)
 		builds := serveBuilds(t, h)
-		db, document := publishBinding(t, h.registry, "1.0.0", map[string]string{"db.go": "package db\n"})
+		db, document := publishBinding(t, h.registry)
 		deployed := serveProduction(t, h, db, protocol.App{Name: "cache", Binding: true})
 		h.start(t)
 

@@ -9,8 +9,6 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
-	"io/fs"
-	"os"
 	"slices"
 	"strings"
 
@@ -135,8 +133,8 @@ func ParseDocument(data []byte) (*Document, error) {
 		}
 	}
 	for name := range m.Package {
-		if strings.ContainsAny(name, `/\`) || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
-			return nil, fmt.Errorf("package file %q must be a Go file that is not a test, without its directory", name)
+		if !goFileName.MatchString(name) {
+			return nil, fmt.Errorf("package file %q must be the name of a Go file, without its directory", name)
 		}
 	}
 	if m.Schema != nil {
@@ -158,22 +156,6 @@ func ParseDocument(data []byte) (*Document, error) {
 		}
 	}
 	return &Document{Metadata: m, Data: bytes.Clone(data), Digest: digest.FromBytes(data).String()}, nil
-}
-
-// ReadPackage reads the Go files in dir that are not tests.
-func ReadPackage(dir string) (map[string]string, error) {
-	files, root := map[string]string{}, os.DirFS(dir)
-	names, err := fs.Glob(root, "*.go")
-	for _, name := range names {
-		if !strings.HasSuffix(name, "_test.go") {
-			source, readErr := fs.ReadFile(root, name)
-			files[name], err = string(source), cmp.Or(err, readErr)
-		}
-	}
-	if err == nil && len(files) == 0 {
-		err = fmt.Errorf("%s has no Go files", dir)
-	}
-	return files, err
 }
 
 func NewDocument(metadata *Metadata) (*Document, error) {

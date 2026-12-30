@@ -212,12 +212,12 @@ func TestContractOfAPathSource(t *testing.T) {
 		t.Fatalf("committed contract = %s, %v", data, err)
 	}
 	run(t, true, "types", "generate", "--contract", dir, "-s", dir)
-	testfiles.Write(t, dir, map[string]string{"client/orders.go": "package orders\n", "client/orders_test.go": "package orders\n", "client/go.mod": "module orders\n"})
-	metadata = typegen.Metadata{}
-	testfiles.OK(t, json.Unmarshal([]byte(run(t, false, "types", "generate", "--contract", dir, "--package", filepath.Join(dir, "client"))), &metadata))
-	if len(metadata.Package) != 1 || metadata.Package["orders.go"] != "package orders\n" {
-		t.Fatalf("package = %q, want orders.go alone", metadata.Package)
+	testfiles.Write(t, dir, map[string]string{"client/orders.go": "package orders\n", "client/orders_test.go": "package orders\n", "client/go.mod": "module orders\n", "misnamed/my orders.go": "package orders\n"})
+	packaged, err := typegen.ParseDocument([]byte(run(t, false, "types", "generate", "--contract", dir, "--package", filepath.Join(dir, "client"))))
+	if err != nil || len(packaged.Package) != 1 || packaged.Package["orders.go"] != "package orders\n" {
+		t.Fatalf("contract with the package = %+v, %v", packaged, err)
 	}
+	runFails(t, "must be the name of a Go file", "types", "generate", "--contract", dir, "--package", filepath.Join(dir, "misnamed"))
 	runFails(t, "has no Go files", "types", "generate", "--contract", dir, "--package", dir)
 	runFails(t, "take a --contract document", "types", "generate", "--package", filepath.Join(dir, "client"), dir)
 

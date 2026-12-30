@@ -558,12 +558,11 @@ func clientOverlay(ctx context.Context, s *preparedSource, o Options, dir string
 	siblings, installed, done := o.Workspace(s.origin)
 	defer done()
 	o.AppContract = installed
-	targets := []string{TargetGo}
-	sources, err := RequiredSources(s.server, targets, siblings)
+	sources, err := RequiredSources(s.server, []string{TargetGo}, siblings)
 	if err != nil {
 		return "", err
 	}
-	prepared, err := Prepare(ctx, []Consumer{{Name: s.origin, Dir: s.origin, Targets: targets, Sources: sources}}, o)
+	prepared, err := Prepare(ctx, []Consumer{{Name: s.origin, Dir: s.origin, Targets: []string{TargetGo}, Sources: sources}}, o)
 	if err != nil {
 		return "", err
 	}
@@ -1249,6 +1248,7 @@ type preparedConsumer struct {
 type Prepared struct {
 	consumers []*preparedConsumer
 	documents map[string]*Document
+	stderr    io.Writer
 }
 
 func (p *Prepared) consumer(name string) *preparedConsumer {
@@ -1342,7 +1342,6 @@ type preparer struct {
 	visiting map[*preparedConsumer]bool
 	generate bool
 	writeDir bool
-	stderr   io.Writer
 }
 
 // prepare prepares every consumer that it can, and returns the errors of the others too. With generate it reads only
@@ -1350,9 +1349,9 @@ type preparer struct {
 func prepare(ctx context.Context, consumers []Consumer, options Options, generate bool) (*Prepared, error) {
 	o := options.defaults()
 	p := &preparer{
-		Prepared: &Prepared{consumers: make([]*preparedConsumer, 0, len(consumers)), documents: map[string]*Document{}},
+		Prepared: &Prepared{consumers: make([]*preparedConsumer, 0, len(consumers)), documents: map[string]*Document{}, stderr: o.Stderr},
 		paths:    map[string]*preparedSource{}, fetched: map[string]func() (*Document, error){}, visiting: map[*preparedConsumer]bool{},
-		generate: generate, writeDir: generate || options.WriteDir, stderr: o.Stderr,
+		generate: generate, writeDir: generate || options.WriteDir,
 	}
 	toolingDir, remove := unpackedTooling()
 	defer remove()
@@ -1443,7 +1442,7 @@ func (p *preparer) prepareConsumer(ctx context.Context, c *preparedConsumer, rea
 			c.err = p.prepareClients(c)
 		}
 		if c.err == nil && p.generate {
-			c.err = p.GetModules(ctx, c.Name, p.stderr)
+			c.err = p.GetModules(ctx, c.Name)
 		}
 		p.visiting[c] = false
 	}
@@ -1494,12 +1493,11 @@ func (p *preparer) resolveSources(ctx context.Context, c *preparedConsumer) erro
 		return err
 	}
 	identity = cmp.Or(identity, Identity{Name: c.Name, Version: unversioned})
-	d, err := Descriptor(c.Dir)
-	if err != nil {
+	var bindings []string
+	if d, err := Descriptor(c.Dir); err != nil {
 		return err
-	}
-	if d != nil {
-		identity = Identity{Name: d.Name, Version: d.Version}
+	} else if d != nil {
+		identity, bindings = Identity{Name: d.Name, Version: d.Version}, d.Bindings
 	}
 	var schema *Contract
 	if c.server != nil {
@@ -1516,7 +1514,7 @@ func (p *preparer) resolveSources(ctx context.Context, c *preparedConsumer) erro
 			return fmt.Errorf("%s: %w", c.Name, err)
 		}
 		alias := cmp.Or(source.Alias, ServerKey(meta.Identity.Name))
-		binding := d != nil && slices.Contains(d.Bindings, alias) && slices.Contains(c.Targets, TargetGo)
+		binding := slices.Contains(bindings, alias) && slices.Contains(c.Targets, TargetGo)
 		if meta.Schema == nil && !binding {
 			return fmt.Errorf("%s: %s has no contract", c.Name, source.Server)
 		}
@@ -1527,11 +1525,11 @@ func (p *preparer) resolveSources(ctx context.Context, c *preparedConsumer) erro
 			return fmt.Errorf("%s: %s and %s both become apps.%s; write ALIAS= for one of them", c.Name, prior, source.Server, alias)
 		}
 		aliases[alias] = source.Server
-		if binding {
+		if !binding {
+			own.Requires[alias], p.documents[meta.Digest] = meta.Digest, meta
+		} else if len(meta.Package) > 0 {
 			c.bindings[alias] = meta.Package
-			continue
 		}
-		own.Requires[alias], p.documents[meta.Digest] = meta.Digest, meta
 	}
 	c.own, c.ServerUnread = own, c.ServerUnread || c.server != nil && schema == nil
 	return nil
@@ -1589,29 +1587,13 @@ func (p *Prepared) WriteClients(consumer, dir string) error {
 	return nil
 }
 
-// GetModules has go get add the modules that the written packages of the consumer's bindings import and its go.mod lacks.
-func (p *Prepared) GetModules(ctx context.Context, consumer string, stderr io.Writer) error {
-	c := p.consumer(consumer)
-	for alias, files := range c.bindings {
-		for _, source := range files {
-			file, err := parsedGo([]byte(source))
-			if err != nil {
-				return fmt.Errorf("the package of %s: %w", alias, err)
-			}
-			for _, spec := range file.Imports {
-				name := strings.Trim(spec.Path.Value, "\"`")
-				host, _, _ := strings.Cut(name, "/")
-				found, err := goRequires(c.Dir, name)
-				if err == nil && !found && strings.Contains(host, ".") {
-					err = commandenv.RunEach(ctx, c.Dir, c.Name, [][]string{{"go", "get", "./holon/" + strings.ReplaceAll(alias, "-", "")}}, append(os.Environ(), hermetic...), stderr)
-				}
-				if err != nil {
-					return err
-				}
-			}
-		}
+// GetModules has go get add to the consumer's go.mod the modules that the written packages of its bindings import.
+func (p *Prepared) GetModules(ctx context.Context, consumer string) error {
+	c, commands := p.consumer(consumer), [][]string{}
+	for _, alias := range slices.Sorted(maps.Keys(c.bindings)) {
+		commands = append(commands, []string{"go", "get", "./holon/" + goPackage(alias)})
 	}
-	return nil
+	return commandenv.RunEach(ctx, c.Dir, c.Name, commands, append(os.Environ(), hermetic...), p.stderr)
 }
 
 func (c *preparedConsumer) write(dir string) error {

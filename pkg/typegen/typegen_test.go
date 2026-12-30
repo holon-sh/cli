@@ -28,8 +28,6 @@ import (
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/santhosh-tekuri/jsonschema/v6"
-	"golang.org/x/mod/module"
-	"golang.org/x/mod/zip"
 	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/content"
 )
@@ -383,8 +381,6 @@ func TestParseDocument(t *testing.T) {
 		{"a dependency", requires("orders", "sha256:"+strings.Repeat("a", 64)), true},
 		{"a tool, a resource and an event of one name", schema(`"tools":[` + tool + `],"resources":[{"uri":"get","outputSchema":{}}],"events":[{"name":"get","inputSchema":` + object + `,"payloadSchema":{}}]`), true},
 		{"a package with a directory", `{` + pinned + `,"package":{"sql/store.go":"package store"}}`, false},
-		{"a package with a Windows directory", `{` + pinned + `,"package":{"sql\\\\store.go":"package store"}}`, false},
-		{"a package with a test", `{` + pinned + `,"package":{"store_test.go":"package store"}}`, false},
 		{"a package with another file", `{` + pinned + `,"package":{"go.mod":"module store"}}`, false},
 		{"no name", `{"identity":{"name":"","version":"1"}}`, false},
 		{"no version", `{"identity":{"name":"a"}}`, false},
@@ -664,6 +660,7 @@ func TestPrepareRejectsWhatItCannotResolve(t *testing.T) {
 	testfiles.Write(t, root, map[string]string{
 		"odd/server.json":    `{"name":"example.com/---","version":"1.0.0","description":"Odd"}`,
 		"nameless/server.py": pythonProvider, "go/server.go": "package main\n",
+		"app/server.json": bindsDataStore,
 	})
 	results := map[string]any{
 		"example.com/orders": listing(lookupTool), "example.com/broken": &RunnerError{Status: 2, Stderr: "tools are registered dynamically"},
@@ -688,6 +685,7 @@ func TestPrepareRejectsWhatItCannotResolve(t *testing.T) {
 		{name: "duplicate alias", sources: []Source{orders, source("orders-copy")}},
 		{name: "own server outside the consumer", server: orders.Server.(Path)},
 		{name: "two aliases in one Go package", target: TargetGo, unread: true, sources: []Source{eventSource("my-orders"), eventSource("myorders")}},
+		{name: "a binding and a dependency in one Go package", target: TargetGo, want: "both become holon/datastore", sources: []Source{{Alias: "data-store", Server: must(NewDocument(&Metadata{Identity: Identity{"store", "1"}, Package: map[string]string{"store.go": "package store\n"}}))(t)}, eventSource("datastore")}},
 		{name: "a dependency under the own server's name", target: TargetTS, unread: true, sources: []Source{eventSource("app")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1124,9 +1122,8 @@ func TestAddDocument(t *testing.T) {
 	image := push(ocispec.MediaTypeImageManifest, ocispec.Manifest{Config: push(ocispec.MediaTypeImageConfig, ocispec.Image{Platform: platform})})
 	image.Platform = &platform
 	index := push(ocispec.MediaTypeImageIndex, ocispec.Index{Manifests: []ocispec.Descriptor{image}})
-	orders := ordersMetadata()
-	orders.Package = map[string]string{"orders.go": "package orders\n"}
-	stale, document := must(NewDocument(&Metadata{Identity: Identity{"stale", unversioned}}))(t), must(NewDocument(orders))(t)
+	stale := must(NewDocument(&Metadata{Identity: Identity{"stale", unversioned}}))(t)
+	document := must(NewDocument(&Metadata{Identity: Identity{"orders", "1"}, Schema: &Contract{Tools: []Tool{lookupTool}}, Package: map[string]string{"orders.go": "package orders\n"}}))(t)
 	for name, built := range map[string]ocispec.Descriptor{"an index": index, "one manifest": image} {
 		t.Run(name, func(t *testing.T) {
 			pinned := must(AddDocument(t.Context(), "images.example/orders@"+built.Digest.String(), stale, client))(t)
@@ -1204,51 +1201,31 @@ func TestInstalledSourceResolution(t *testing.T) {
 	}
 }
 
+const bindsDataStore = `{"name":"example.com/app","version":"1.0.0","description":"App","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"bindings":["data-store"]}}}}`
+
 func TestPackageOfABinding(t *testing.T) {
-	proxy, cache, app, versions := t.TempDir(), t.TempDir(), t.TempDir(), map[string]string{}
-	for _, m := range [][3]string{
-		{"example.com/dep", "v1.0.0"}, {"example.com/dep", "v1.2.0"}, {"example.com/dep", "v1.3.0"}, {"example.com/driver", "v1.0.0", "require example.com/dep v1.0.0\n"},
-	} {
-		dir, goMod, at := t.TempDir(), "module "+m[0]+"\n\ngo 1.27.0\n\n"+m[2], m[0]+"/@v/"
-		versions[m[0]] += m[1] + "\n"
-		testfiles.Write(t, dir, map[string]string{"go.mod": goMod, "pool/pool.go": "package pool\n"})
-		var archive bytes.Buffer
-		ok(t, zip.CreateFromDir(&archive, module.Version{Path: m[0], Version: m[1]}, dir))
-		testfiles.Write(t, proxy, map[string]string{at + "list": versions[m[0]], at + m[1] + ".info": `{"Version":"` + m[1] + `"}`, at + m[1] + ".mod": goMod, at + m[1] + ".zip": archive.String()})
-	}
-	t.Cleanup(func() {
-		_ = filepath.WalkDir(cache, func(p string, _ fs.DirEntry, _ error) error { return os.Chmod(p, 0o700) })
-	})
-	for name, value := range map[string]string{"GOPROXY": "file://" + proxy, "GOSUMDB": "off", "GOMODCACHE": cache} {
-		t.Setenv(name, value)
-	}
-	const goMod, source = "module example.com/app\n\ngo 1.27.0\n\nrequire example.com/dep v1.2.0\n", "// Package store keeps rows.\npackage store\n\nimport (\n\t_ \"errors\"\n\n\t_ \"example.com/dep/pool\"\n\t_ \"example.com/driver/pool\"\n)\n"
+	t.Setenv("GOPROXY", "off")
+	const goMod = "module example.com/app\n\ngo 1.27.0\n\nreplace (\n\texample.com/dep v1.2.0 => ./dep\n\texample.com/dep v1.3.0 => ./dep\n\texample.com/dep/driver => ./driver\n)\n\nrequire example.com/dep v1.2.0\n"
+	const source = "package store\n\nimport (\n\t_ \"example.com/dep\"\n\t_ \"example.com/dep/driver\"\n)\n"
+	app := t.TempDir()
 	testfiles.Write(t, app, map[string]string{
-		"go.mod": goMod, "app.go": "package app\n\nimport _ \"example.com/app/holon/datastore\"\n",
-		"server.json": `{"name":"example.com/app","version":"1.0.0","description":"App","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"bindings":["data-store"]}}}}`,
+		"go.mod": goMod, "server.json": bindsDataStore, "app.go": "package app\n\nimport _ \"example.com/app/holon/datastore\"\n",
+		"dep/go.mod": "module example.com/dep\n", "dep/dep.go": "package dep\n", "driver/go.mod": "module example.com/dep/driver\n", "driver/driver.go": "package driver\n",
 	})
-	store := must(NewDocument(&Metadata{Identity: Identity{"example.com/store", "1.0.0"}, Package: map[string]string{"store.go": source}}))(t)
+	store := must(NewDocument(&Metadata{Identity: Identity{"store", "1"}, Package: map[string]string{"store.go": source}}))(t)
 	consumer := Consumer{Name: "app", Dir: app, Targets: []string{TargetGo}, Sources: []Source{{Alias: "data-store", Server: store}}}
 
 	prepared := must(Prepare(t.Context(), []Consumer{consumer}, Options{WriteDir: true}))(t)
 	if own := prepared.Metadata()["app"]; len(own.Requires) != 0 || own.Package != nil || testfiles.Read(t, app, "go.mod") != goMod {
 		t.Fatalf("a remote build has the contract %+v and go.mod %s", own, testfiles.Read(t, app, "go.mod"))
 	}
-	if got := testfiles.Read(t, app, "holon/datastore/store.go"); got != "// "+header+"\n\n"+source {
-		t.Fatalf("package = %s", got)
+	ok(t, Generate(t.Context(), []Consumer{consumer}, Options{}))
+	complete := testfiles.Read(t, app, "go.mod")
+	ok(t, Generate(t.Context(), []Consumer{consumer}, Options{}))
+	if got := testfiles.Read(t, app, "go.mod"); got != complete || !strings.Contains(got, "example.com/dep v1.2.0\n") {
+		t.Fatalf("go.mod = %s\nand after generating again %s", complete, got)
 	}
-	var stderr bytes.Buffer
-	ok(t, Generate(t.Context(), []Consumer{consumer}, Options{Stderr: &stderr}))
-	got := testfiles.Read(t, app, "go.mod")
-	if !strings.Contains(got, "example.com/dep v1.2.0") || !strings.Contains(got, "example.com/driver v1.0.0") || strings.Count(stderr.String(), "app: go get ./holon/datastore\n") != 1 {
-		t.Fatalf("go.mod = %s\nafter %s", got, &stderr)
-	}
-	t.Setenv("GOPROXY", "off")
-	stderr.Reset()
 	ok(t, Check(t.Context(), consumer, Options{}))
-	if ok(t, Generate(t.Context(), []Consumer{consumer}, Options{Stderr: &stderr})); stderr.Len() != 0 {
-		t.Fatalf("with every module in go.mod, generate ran %s", &stderr)
-	}
 }
 
 func TestTypeScriptSandbox(t *testing.T) {

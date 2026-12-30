@@ -735,16 +735,14 @@ func (m *Client) installedDocument(ctx context.Context, apps []protocol.App, nam
 	if i < 0 {
 		return m.appDocument(ctx, protocol.ProductionName, name)
 	}
-	unpublished, release := &typegen.Document{Metadata: &typegen.Metadata{}}, apps[i].Release
-	if release == nil || release.Name == "" {
-		return unpublished, nil
+	if release := apps[i].Release; release != nil && release.Name != "" {
+		source := typegen.Source{Server: typegen.Registry{Name: release.Name, Version: release.Version}}
+		document, err := typegen.ResolveDocument(ctx, source, typegen.Options{HTTPClient: registry})
+		if !errors.Is(err, clientutil.StatusError(http.StatusNotFound)) {
+			return document, err
+		}
 	}
-	source := typegen.Source{Server: typegen.Registry{Name: release.Name, Version: release.Version}}
-	document, err := typegen.ResolveDocument(ctx, source, typegen.Options{HTTPClient: registry})
-	if errors.Is(err, clientutil.StatusError(http.StatusNotFound)) {
-		return unpublished, nil
-	}
-	return document, err
+	return &typegen.Document{Metadata: &typegen.Metadata{}}, nil
 }
 
 func clientConfigDir(override string) (string, error) {

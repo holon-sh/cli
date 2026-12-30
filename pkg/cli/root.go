@@ -438,7 +438,7 @@ func newTypes(resolveApp appResolver) *cobra.Command {
 					document, err = typegen.ResolveDocument(cmd.Context(), source, options)
 				}
 				if err == nil && pkg != "" {
-					document.Package, err = typegen.ReadPackage(pkg)
+					document, err = document.WithPackage(pkg)
 				}
 				if err == nil && toImage {
 					if image, err = typegen.AddDocument(cmd.Context(), image, document, nil); err == nil {

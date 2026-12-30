@@ -273,6 +273,7 @@ type devLoop struct {
 	unapplied, rollout bool
 	sent               map[string]heldSource
 	dirty, failed      map[string]bool
+	needModules        map[string]bool
 	contracts          map[string]heldContract
 	unlock             func()
 }
@@ -579,14 +580,12 @@ func (d *devLoop) settle() {
 
 func (d *devLoop) start(ctx context.Context) error {
 	d.settle()
+	d.needModules = maps.Clone(d.dirty)
 	maps.DeleteFunc(d.contracts, func(name string, _ heldContract) bool { return d.local(name) == nil })
 	for _, app := range d.manifest.Apps {
 		d.readOutside(ctx, app)
-		for _, name := range app.packages() {
-			if _, read := d.contracts[name]; !read && d.local(name) == nil {
-				document, err := d.manager.installedDocument(ctx, d.session.Apps, name, d.HTTPClient)
-				d.contracts[name] = heldContract{document: document, err: err}
-			}
+		if app.resolved.Binding {
+			d.contracts[app.Name] = heldContract{document: cmp.Or(app.resolved.document, &typegen.Document{Metadata: &typegen.Metadata{}})}
 		}
 		if _, sent := d.sent[app.Name]; sent && d.read(ctx, app.Name) != nil {
 			delete(d.sent, app.Name)
@@ -668,6 +667,15 @@ func (d *devLoop) build(ctx context.Context, app manifestApp) (restarted bool, e
 	if !slices.ContainsFunc(d.session.Apps, func(c protocol.App) bool { return c.Name == app.Name }) {
 		return false, errors.New("application removed from the session")
 	}
+	for _, name := range app.packages() {
+		if _, read := d.contracts[name]; !read {
+			document, err := d.manager.installedDocument(ctx, d.session.Apps, name, d.HTTPClient)
+			if err != nil {
+				return false, fmt.Errorf("%s: %w", name, err)
+			}
+			d.contracts[name] = heldContract{document: document}
+		}
+	}
 	own := d.contracts[app.Name].served
 	restarted, err = d.reloadApp(ctx, app, own)
 	if restarted {
@@ -748,12 +756,13 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 		return false, err
 	}
 	if prepared != nil && own == d.contracts[app.Name].served {
-		if err = prepared.Write(io.Discard); err == nil {
-			err = prepared.GetModules(ctx, app.Name, d.output.logs())
+		if err = prepared.Write(io.Discard); err == nil && d.needModules[app.Name] {
+			err = prepared.GetModules(ctx, app.Name)
 		}
 		if err != nil {
 			return false, err
 		}
+		delete(d.needModules, app.Name)
 	}
 	userDir, err := os.MkdirTemp("", "holon-source-")
 	if err != nil {

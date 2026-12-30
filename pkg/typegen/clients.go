@@ -177,10 +177,20 @@ type slotFiles struct {
 	lists  map[string]string
 }
 
-func (s slotFiles) add(directory, name, list string, tools []Tool) error {
+func goPackage(alias string) string { return strings.ReplaceAll(alias, "-", "") }
+
+func (s slotFiles) put(directory, list, banner string, files map[string]string) error {
 	if other, taken := s.lists[directory]; taken {
 		return fmt.Errorf("%s and %s both become %s/%s; write ALIAS= for one of them", other, list, slots[s.target].directory, directory)
 	}
+	s.lists[directory] = list
+	for file, text := range files {
+		s.files[directory+"/"+file] = []byte(banner + text)
+	}
+	return nil
+}
+
+func (s slotFiles) add(directory, name, list string, tools []Tool) error {
 	slot := slots[s.target]
 	if s.target != TargetGo {
 		tools = slices.Clone(tools)
@@ -196,11 +206,7 @@ func (s slotFiles) add(directory, name, list string, tools []Tool) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", list, err)
 	}
-	s.lists[directory] = list
-	for file, text := range generated {
-		s.files[directory+"/"+file] = []byte(text)
-	}
-	return nil
+	return s.put(directory, list, "", generated)
 }
 
 func relaxSchema(raw json.RawMessage) json.RawMessage {
@@ -310,14 +316,13 @@ func (c *preparedConsumer) clients(target string, metadata *Metadata, documents 
 	case TargetGo:
 		slot := slotFiles{TargetGo, map[string][]byte{}, map[string]string{}}
 		for _, alias := range slices.Sorted(maps.Keys(apps)) {
-			pkg := strings.ReplaceAll(alias, "-", "")
-			if err := slot.goClient(pkg, alias, apps[alias]); err != nil {
+			if err := slot.goClient(goPackage(alias), alias, apps[alias]); err != nil {
 				return nil, err
 			}
 		}
-		for alias, files := range c.bindings {
-			for name, source := range files {
-				slot.files[strings.ReplaceAll(alias, "-", "")+"/"+name] = []byte("// " + header + "\n\n" + source)
+		for _, alias := range slices.Sorted(maps.Keys(c.bindings)) {
+			if err := slot.put(goPackage(alias), "the package of "+alias, "// "+header+"\n\n", c.bindings[alias]); err != nil {
+				return nil, err
 			}
 		}
 		return slot.files, nil

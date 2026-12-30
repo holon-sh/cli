@@ -1279,28 +1279,28 @@ var app = holon.NewApp(holon.AppConfig{PageDir: "dist"})
 
 func TestDevPackageOfABinding(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		f := newReloadFixture(t, true, pythonApp("report", "report", `"bindings":["db"]`), map[string]string{
-			manifestFileName: "apps:\n- {name: orders, path: orders}\n- {name: stock, path: stock}\n- {name: report, path: report}\n",
-			"orders/go.mod":  "module example.com/orders\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n", "orders/server.json": serverJSON("orders", `"bindings":["db"]`), "orders/server.go": "package main\n",
-			"stock/go.mod": "module example.com/stock\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n", "stock/server.json": serverJSON("stock", `"bindings":["db"]`), "stock/server.go": "package main\n",
-			"bin/go": "#!/bin/sh\n[ -f holon/db/db.go ] && echo \"require example.com/dep v1.0.0 // $*\" >> go.mod\n",
-		})
-		ok(t, os.Chmod(filepath.Join(f.root, "bin/go"), 0o755))
-		t.Setenv("PATH", filepath.Join(f.root, "bin"))
-		db, _ := publishBinding(t, f.harness.registry, "1.0.0", map[string]string{"db.go": "package db\n\nimport _ \"example.com/dep\"\n"})
-		db.Inherited = true
-		f.inherited = []protocol.App{db}
+		f := newReloadFixture(t, true, goBinder(`"cache","db","queue"`), pythonApp("report", "report", `"bindings":["db"]`), map[string]string{"cache.json": serverJSON("cache", `"binding":true`)})
+		registry := f.harness.registry
+		cache := publishTypeMetadata(t, registry, testRegistry, "cache", &typegen.Metadata{Identity: typegen.Identity{Name: "cache", Version: "1"}, Package: map[string]string{"cache.go": "package cache\n"}})
+		testfiles.Write(t, f.root, map[string]string{manifestFileName: "apps:\n- {name: orders, path: orders}\n- {name: report, path: report}\n- {name: cache, image: \"" + cache + "\", descriptor: cache.json}\n"})
+		db, _ := publishBinding(t, registry)
+		db.Inherited, f.inherited = true, []protocol.App{db, {Name: "queue", Binding: true, Inherited: true, Release: &protocol.Release{Name: "example.com/queue", Version: "1.0.0"}}}
+		f.runs = func(sent sentSource) bool {
+			return sent.App != "orders" || strings.Contains(string(sent.files["go.mod"]), "example.com/driver v") && sent.files["holon/db/db.go"] != nil && sent.files["holon/cache/cache.go"] != nil
+		}
+		release, path := registry.items[dbRelease], os.Getenv("PATH")
+		registry.items[dbRelease] = registryItem{}
 		f.start()
 		defer func() { _ = f.stop() }()
 		f.watching()
-		f.save(map[string]string{"orders/server.go": "package main // changed\n"}, "orders: ready")
-		for _, sent := range f.reloadRequests() {
-			if sent.App != "report" && strings.Count(string(sent.files["go.mod"]), "// get ./holon/db\n") != 1 || (sent.App == "report") != (len(sent.files["holon/db/db.go"]) == 0) {
-				t.Errorf("%s was sent go.mod %s and the package %s", sent.App, sent.files["go.mod"], sent.files["holon/db/db.go"])
-			}
+		if _, unwritten := os.Stat(filepath.Join(f.root, "orders/holon")); unwritten == nil || !strings.Contains(f.stderr.String(), "orders: failed: db: ") || !strings.Contains(f.stderr.String(), "report: ready") {
+			t.Fatalf("without the release of db, orders/holon: %v, and %s", unwritten, f.stderr)
 		}
-		if read := slices.DeleteFunc(slices.Clone(f.requests), func(r request) bool { return r.what != "GET 1.0.0 200" }); len(read) != 1 || len(f.reloadRequests()) != 4 {
-			t.Errorf("read the release of the binding %d times for %d reloads, want once for the start of three apps and a save", len(read), len(f.reloadRequests()))
+		registry.items[dbRelease] = release
+		for i, step := range []struct{ path, want string }{{"", "orders: failed"}, {path, "orders: ready"}, {"", "orders: ready"}} {
+			t.Setenv("PATH", step.path)
+			f.save(map[string]string{"orders/server.go": fmt.Sprintf("package main // %d\n", i)}, step.want)
+			registry.items[dbRelease] = registryItem{}
 		}
 	})
 }

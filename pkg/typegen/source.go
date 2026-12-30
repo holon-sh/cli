@@ -56,6 +56,7 @@ var (
 	entryTargets      = map[string]string{".py": TargetPy, ".ts": TargetTS, ".js": TargetTS, ".go": TargetGo}
 	serverNamePattern = regexp.MustCompile(`^[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+$`)
 	notKey            = regexp.MustCompile(`[^a-z0-9-]+`)
+	goFileName        = regexp.MustCompile(`^[\w.-]+\.go$`)
 )
 
 type Source struct {
@@ -211,6 +212,24 @@ func readOptional(p string) ([]byte, error) {
 	return data, err
 }
 
+// WithPackage returns the document with the Go files in dir, except its tests, as the package.
+func (d *Document) WithPackage(dir string) (*Document, error) {
+	metadata := *d.Metadata
+	metadata.Package = map[string]string{}
+	names, _ := fs.Glob(os.DirFS(dir), "*.go")
+	for _, name := range slices.DeleteFunc(names, func(name string) bool { return strings.HasSuffix(name, "_test.go") }) {
+		source, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			return nil, err
+		}
+		metadata.Package[name] = string(source)
+	}
+	if len(metadata.Package) == 0 {
+		return nil, fmt.Errorf("%s has no Go files", dir)
+	}
+	return NewDocument(&metadata)
+}
+
 func Descriptor(dir string) (*mcpregistry.Descriptor, error) {
 	p := filepath.Join(dir, "server.json")
 	data, err := readOptional(p)
@@ -295,8 +314,7 @@ func AppConsumer(name, dir string, app bool) (*Consumer, error) {
 	return &Consumer{Name: name, Dir: dir, Targets: targets, Server: own}, nil
 }
 
-// RequiredSources returns the source of every requirement of an app, and with TargetGo of every binding, given the other
-// apps in its workspace.
+// RequiredSources returns the source of every requirement of an app, and with TargetGo of its bindings, given the other apps in its workspace.
 func RequiredSources(app *mcpregistry.Descriptor, targets []string, paths map[string]Path) ([]Source, error) {
 	var sources []Source
 	for _, alias := range slices.Sorted(maps.Keys(app.Requires)) {
@@ -505,7 +523,7 @@ func checkGoMod(ctx context.Context, program, dir, overlay string) error {
 	return nil
 }
 
-func goRequires(dir string, packages ...string) (bool, error) {
+func goRequires(dir string, modules ...string) (bool, error) {
 	p := filepath.Join(dir, "go.mod")
 	data, err := readOptional(p)
 	if err != nil || data == nil {
@@ -516,7 +534,7 @@ func goRequires(dir string, packages ...string) (bool, error) {
 		return false, err
 	}
 	return slices.ContainsFunc(file.Require, func(r *modfile.Require) bool {
-		return slices.ContainsFunc(packages, func(name string) bool { return strings.HasPrefix(name+"/", r.Mod.Path+"/") })
+		return slices.Contains(modules, r.Mod.Path)
 	}), nil
 }
 
