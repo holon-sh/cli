@@ -104,6 +104,7 @@ type Metadata struct {
 	Identity Identity          `json:"identity"`
 	Schema   *Contract         `json:"schema,omitempty"`
 	Requires map[string]string `json:"requires,omitempty"`
+	Package  map[string]string `json:"package,omitempty"`
 }
 
 type Document struct {
@@ -129,6 +130,11 @@ func ParseDocument(data []byte) (*Document, error) {
 		}
 		if !protocol.ValidDigest(ref) {
 			return nil, fmt.Errorf("dependency %s requires a SHA-256 digest", alias)
+		}
+	}
+	for name := range m.Package {
+		if !goFileName.MatchString(name) {
+			return nil, fmt.Errorf("package file %q must be the name of a Go file, without its directory", name)
 		}
 	}
 	if m.Schema != nil {

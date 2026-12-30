@@ -176,7 +176,7 @@ func (s *stagedFS) Open(name string) (fs.File, error) {
 	return stagedFile{bytes.NewReader(data.Bytes()), f.info}, nil
 }
 
-func stageDevSource(ctx context.Context, app manifestApp, prepared *typegen.Prepared, writeLocal bool, cache *digestCache) (map[string]sourceFile, string, recipe.Recipe, error) {
+func stageDevSource(ctx context.Context, app manifestApp, prepared *typegen.Prepared, cache *digestCache) (map[string]sourceFile, string, recipe.Recipe, error) {
 	if err := checkSourceContext(app); err != nil {
 		return nil, "", recipe.Recipe{}, err
 	}
@@ -292,7 +292,7 @@ func stageDevSource(ctx context.Context, app manifestApp, prepared *typegen.Prep
 	}
 	fp := hex.EncodeToString(fpHash.Sum(nil))
 	if prepared != nil {
-		slotDirs, clientFiles, err := prepared.ClientFiles(app.Name, writeLocal)
+		slotDirs, clientFiles, err := prepared.ClientFiles(app.Name)
 		if err != nil {
 			return nil, "", recipe.Recipe{}, err
 		}

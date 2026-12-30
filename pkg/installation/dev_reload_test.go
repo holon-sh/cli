@@ -60,7 +60,7 @@ type reloadFixture struct {
 	outage                     map[string]bool
 	outside                    string
 	updates, creates, revision int
-	served                     []protocol.App
+	served, inherited          []protocol.App
 	changed                    chan struct{}
 	reads, contracts           int
 	lastRead, unready          string
@@ -179,7 +179,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 			return
 		case tool == protocol.ToolCreateSession:
 			f.creates++
-			f.served = append(input.Apps, protocol.App{Name: "linear", Inherited: true, Remote: &protocol.Remote{URL: "https://linear.example/mcp"}})
+			f.served = slices.Concat(input.Apps, []protocol.App{{Name: "linear", Inherited: true, Remote: &protocol.Remote{URL: "https://linear.example/mcp"}}}, f.inherited)
 			f.running = map[string]sentSource{}
 			if f.ambiguous {
 				panic(http.ErrAbortHandler)
@@ -1021,7 +1021,7 @@ func TestDevContractErrorDoesNotBlockIndependentApp(t *testing.T) {
 		"catalog/server.json":    `{"name":"example.com/catalog","version":"1.0.0"}`,
 	}, pythonApp("gamma", "gamma", `"requires":{"catalog":{}}`)}, func(t *testing.T, f *reloadFixture) {
 		f.await(time.Second, func() bool {
-			return strings.Contains(f.stderr.String(), "alpha: ready") && strings.Contains(f.stderr.String(), "catalog: failed") && strings.Contains(f.stderr.String(), "gamma: failed: it requires catalog")
+			return strings.Contains(f.stderr.String(), "alpha: ready") && strings.Contains(f.stderr.String(), "catalog: failed") && strings.Contains(f.stderr.String(), "gamma: failed: not updated, because catalog failed\n")
 		})
 		ok(t, f.stop())
 		if !slices.ContainsFunc(f.reloadRequests(), func(s sentSource) bool { return s.App == "alpha" }) {
@@ -1273,6 +1273,35 @@ var app = holon.NewApp(holon.AppConfig{PageDir: "dist"})
 		}
 		if !client {
 			t.Error("the page build lacks its typed client")
+		}
+	})
+}
+
+func TestDevPackageOfABinding(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		binder := goBinder(`"cache","db","queue"`)
+		f := newReloadFixture(t, true, binder, pythonApp("report", "report", `"bindings":["db"]`), map[string]string{"cache.json": serverJSON("cache", `"binding":true`)})
+		registry := f.harness.registry
+		cache := publishTypeMetadata(t, registry, testRegistry, "cache", &typegen.Metadata{Identity: typegen.Identity{Name: "cache", Version: "1"}, Package: map[string]string{"cache.go": "package cache\n"}})
+		testfiles.Write(t, f.root, map[string]string{manifestFileName: "apps:\n- {name: orders, path: orders}\n- {name: report, path: report}\n- {name: cache, image: \"" + cache + "\", descriptor: cache.json}\n"})
+		db, _ := publishBinding(t, registry)
+		db.Inherited, f.inherited = true, []protocol.App{db, {Name: "queue", Binding: true, Inherited: true, Release: &protocol.Release{Name: "example.com/queue", Version: "1.0.0"}}}
+		f.runs = func(sent sentSource) bool {
+			return sent.App != "orders" || strings.Contains(string(sent.files["go.mod"]), "example.com/driver v") && sent.files["holon/db/db.go"] != nil && sent.files["holon/cache/cache.go"] != nil
+		}
+		release, path := registry.items[dbRelease], os.Getenv("PATH")
+		registry.items[dbRelease] = registryItem{}
+		f.start()
+		defer func() { _ = f.stop() }()
+		f.watching()
+		if _, unwritten := os.Stat(filepath.Join(f.root, "orders/holon")); unwritten == nil || !strings.Contains(f.stderr.String(), "orders: failed: db: ") || !strings.Contains(f.stderr.String(), "report: ready") {
+			t.Fatalf("without the release of db, orders/holon: %v, and %s", unwritten, f.stderr)
+		}
+		registry.items[dbRelease] = release
+		for i, step := range []struct{ path, want string }{{"", "orders: failed"}, {path, "orders: ready"}, {path, "orders: ready"}} {
+			t.Setenv("PATH", step.path)
+			f.save(map[string]string{"orders/server.go": fmt.Sprintf("package main // %d\n", i), "orders/go.mod": binder["orders/go.mod"]}, step.want)
+			registry.items[dbRelease] = registryItem{}
 		}
 	})
 }

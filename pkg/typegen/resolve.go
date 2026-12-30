@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -57,8 +58,11 @@ var tscScript string
 type (
 	Finding     = flong.Finding
 	SignIn      func(ctx context.Context, resource string) (string, error)
-	AppContract func(ctx context.Context, app string) (*Document, error)
+	AppContract func(ctx context.Context, app string, binding bool) (*Document, error)
 	Elicit      func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
+	// Workspace returns the other apps in the project of the app in dir, and the lookup of the apps on its installation, which
+	// lasts until done is called.
+	Workspace func(dir string) (siblings map[string]Path, installed AppContract, done func())
 )
 
 // ErrServesNothing says that a server entry starts and serves no MCP. Its project only calls apps.
@@ -69,15 +73,20 @@ type Options struct {
 	Stdout, Stderr io.Writer
 	SignIn         SignIn
 	AppContract    AppContract
+	Workspace      Workspace
 	Identity       *Identity
 	Elicit         Elicit
 	WriteDir       bool
 	Run            func(ctx context.Context, language, toolingDir, clientsDir string, args []string, stdout io.Writer) error
+	building       []string // the Go servers that wait for the clients of this one
 }
 
 func (o Options) defaults() Options {
 	o.HTTPClient = cmp.Or(o.HTTPClient, &http.Client{Timeout: 30 * time.Second})
 	o.Stdout, o.Stderr = cmp.Or(o.Stdout, io.Discard), cmp.Or(o.Stderr, io.Discard)
+	if o.Workspace == nil {
+		o.Workspace = func(string) (map[string]Path, AppContract, func()) { return nil, o.AppContract, func() {} }
+	}
 	return o
 }
 
@@ -249,8 +258,9 @@ func HookFiles(dir, language string) []string {
 		return nil
 	}
 	var files []string
+	runtime := map[string]string{"python": "python", "typescript": "node"}[language]
 	for _, h := range hooks {
-		if language == "python" && h.Runtime == "python" || language == "typescript" && h.Runtime == "node" {
+		if h.Runtime == runtime {
 			files = append(files, h.Path)
 		}
 	}
@@ -422,7 +432,7 @@ func extractSource(ctx context.Context, toolingDir func() (string, error), s *pr
 
 func runServer(ctx context.Context, toolingDir func() (string, error), s *preparedSource, o Options) (*Served, error) {
 	if s.language() == "go" && o.Run == nil {
-		return runGo(ctx, s)
+		return runGo(ctx, s, o)
 	}
 	dir, err := toolingDir()
 	if err != nil {
@@ -446,14 +456,17 @@ func runServer(ctx context.Context, toolingDir func() (string, error), s *prepar
 	} else {
 		err = runLocal(ctx, dir, language, args, &stdout, language == "typescript" && installedRuntime(s.origin, NodePackages[TargetTS]) == nil)
 	}
-	if failed, ok := errors.AsType[*RunnerError](err); ok && failed.Status == 3 {
+	failed, _ := errors.AsType[*RunnerError](err)
+	switch cmp.Or(failed, &RunnerError{}).Status {
+	case 3:
 		lines := strings.Split(strings.TrimRight(failed.Stderr, "\n"), "\n")
 		return nil, &missingPackage{language: language, name: lines[len(lines)-1], diagnostic: strings.Join(lines[:len(lines)-1], "\n")}
-	} else if ok && failed.Status == 4 {
+	case 4:
 		return nil, fmt.Errorf("%s %w (%s)", s.origin, ErrServesNothing, strings.TrimSpace(failed.Stderr))
-	} else if ok && failed.Status == 2 {
+	case 2:
 		return nil, fmt.Errorf("%s: %s\n%s", s.origin, strings.TrimSpace(failed.Stderr), readingHint)
-	} else if err != nil {
+	}
+	if err != nil {
 		return nil, fmt.Errorf("%s: %w", s.origin, err)
 	}
 	result := &Served{}
@@ -463,7 +476,11 @@ func runServer(ctx context.Context, toolingDir func() (string, error), s *prepar
 	return result, nil
 }
 
-func runGo(ctx context.Context, s *preparedSource) (*Served, error) {
+// hermetic runs local builds without the workspace and the flags of the user, which a remote build does not have. GOFLAGS has
+// a value because an empty one leaves those that go env -w saved.
+var hermetic = []string{"PYTHONDONTWRITEBYTECODE=1", "GOWORK=off", "GOFLAGS=-buildvcs=false", "PWD="}
+
+func runGo(ctx context.Context, s *preparedSource, o Options) (*Served, error) {
 	program, err := exec.LookPath("go")
 	if err != nil {
 		return nil, &missingPackage{language: "go", name: "go", diagnostic: err.Error()}
@@ -475,8 +492,25 @@ func runGo(ctx context.Context, s *preparedSource) (*Served, error) {
 	defer os.RemoveAll(dir)
 	server := filepath.Join(dir, "server")
 	var stderr bytes.Buffer
-	if err := commandenv.RunStreaming(ctx, s.origin, program, []string{"build", "-buildvcs=false", "-buildmode=exe", "-o", server, "."}, os.Environ(), io.Discard, &stderr); err != nil {
-		return nil, fmt.Errorf("%s: %w\n%s", s.origin, err, &stderr)
+	build := func(overlay string) error {
+		if err := checkGoMod(ctx, program, s.origin, overlay); err != nil {
+			return err
+		}
+		stderr.Reset()
+		if err := commandenv.RunStreaming(ctx, s.origin, program, []string{"build", "-buildmode=exe", "-overlay=" + overlay, "-o", server, "."}, append(os.Environ(), hermetic...), io.Discard, &stderr); err != nil {
+			return fmt.Errorf("%s: %w\n%s", s.origin, err, &stderr)
+		}
+		return nil
+	}
+	if err = build(""); err != nil && s.server != nil && len(s.server.Requires)+len(s.server.Bindings) > 0 {
+		overlay, overlayErr := clientOverlay(ctx, s, o, dir)
+		if overlayErr != nil {
+			return nil, errors.Join(err, overlayErr)
+		}
+		err = build(overlay)
+	}
+	if err != nil {
+		return nil, err
 	}
 	stderr.Reset()
 
@@ -513,6 +547,33 @@ func runGo(ctx context.Context, s *preparedSource) (*Served, error) {
 		err = cmp.Or(exit, errors.New("the server exited before it listed its catalog"))
 	}
 	return nil, fmt.Errorf("%s: %w\n%s\n%s", s.origin, err, strings.TrimSpace(stderr.String()), readingHint)
+}
+
+// clientOverlay writes the clients that s requires to dir, since a fresh clone does not have them, and returns the file that
+// adds them to a build of s.
+func clientOverlay(ctx context.Context, s *preparedSource, o Options, dir string) (string, error) {
+	if slices.Contains(o.building, s.origin) {
+		return "", fmt.Errorf("contract dependency cycle at %s", s.origin)
+	}
+	o.building = append(slices.Clone(o.building), s.origin)
+	siblings, installed, done := o.Workspace(s.origin)
+	defer done()
+	o.AppContract = installed
+	sources, err := RequiredSources(s.server, []string{TargetGo}, siblings)
+	if err != nil {
+		return "", err
+	}
+	prepared, err := Prepare(ctx, []Consumer{{Name: s.origin, Dir: s.origin, Targets: []string{TargetGo}, Sources: sources}}, o)
+	if err != nil {
+		return "", err
+	}
+	module, replace := filepath.Dir(findUp(evalPath(s.origin), "go.mod")), map[string]string{}
+	for name := range prepared.consumer(s.origin).packages[TargetGo] {
+		replace[filepath.Join(slotDirectory(module, TargetGo), name)] = filepath.Join(slotDirectory(dir, TargetGo), name)
+	}
+	overlay := filepath.Join(dir, "overlay.json")
+	err = os.WriteFile(overlay, []byte(encoded(map[string]any{"Replace": replace})), 0o644)
+	return overlay, errors.Join(err, prepared.WriteClients(s.origin, dir))
 }
 
 // servesNothing reports whether the server at address answers an empty POST to /mcp as no MCP server does, which refuses it
@@ -653,6 +714,9 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 		switch language {
 		case "go":
 			program = "go"
+			if err := checkGoMod(ctx, program, dir, ""); err != nil {
+				return err
+			}
 		case "typescript":
 			if findUp(dir, "tsconfig.json") == "" {
 				return fmt.Errorf("%s: no tsconfig.json here or in a parent directory; checking a project needs one", dir)
@@ -668,7 +732,7 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 			}
 			program = found.program
 		}
-		if err := commandenv.RunStreaming(ctx, dir, program, CheckArgs(CheckSpec{Language: language, Extra: extra, HasConfig: true}), append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1"), o.Stdout, o.Stderr); err != nil {
+		if err := commandenv.RunStreaming(ctx, dir, program, CheckArgs(CheckSpec{Language: language, Extra: extra, HasConfig: true}), append(os.Environ(), hermetic...), o.Stdout, o.Stderr); err != nil {
 			return fmt.Errorf("%s does not type-check against its typed contracts: %w", filepath.Base(dir), err)
 		}
 	}
@@ -749,21 +813,9 @@ func (s *Served) Check(descriptor *mcpregistry.Descriptor, rules map[string]prot
 			findings = append(findings, found...)
 		}
 	}
-	listedEvents := map[string]bool{}
-	if _, hasEvents := cmp.Or(s.Capabilities, &mcp.ServerCapabilities{}).Extensions[eventsExtension]; hasEvents {
-		pages, err := s.pages("events/list")
-		if err != nil {
-			return nil, err
-		}
-		for _, data := range pages {
-			var page struct{ Events []Event }
-			if err := json.Unmarshal(data, &page); err != nil {
-				return nil, fmt.Errorf("events/list: %w", err)
-			}
-			for _, e := range page.Events {
-				listedEvents[e.Name] = true
-			}
-		}
+	events, err := listCatalog(&mcp.ServerCapabilities{Extensions: cmp.Or(s.Capabilities, &mcp.ServerCapabilities{}).Extensions}, s.pages)
+	if err != nil {
+		return nil, err
 	}
 	lost, err := withoutMethod(slices.Sorted(maps.Keys(listed)))
 	if err != nil {
@@ -773,7 +825,7 @@ func (s *Served) Check(descriptor *mcpregistry.Descriptor, rules map[string]prot
 		findings = append(findings, Finding{Rule: "client-name", Tool: name, Message: name + " has no method in a generated client, since another tool or the client itself takes its name"})
 	}
 	for _, name := range slices.Sorted(maps.Keys(rules)) {
-		if !listed[name] && !listedEvents[name] {
+		if !listed[name] && !slices.ContainsFunc(events.Events, func(e Event) bool { return e.Name == name }) {
 			return nil, fmt.Errorf("access.tools[%s] names a tool the app does not list", name)
 		}
 	}
@@ -790,10 +842,11 @@ func Findings(ctx context.Context, server Path, options Options) ([]Finding, err
 	if err != nil {
 		return nil, err
 	}
+	binding := descriptor != nil && descriptor.Binding
 	toolingDir, remove := unpackedTooling()
 	defer remove()
 	served, err := runServer(ctx, toolingDir, source, options.defaults())
-	if errors.Is(err, ErrServesNothing) && descriptor != nil && descriptor.Binding {
+	if errors.Is(err, ErrServesNothing) && binding {
 		return nil, ValidateBinding(nil)
 	}
 	if err != nil {
@@ -803,7 +856,7 @@ func Findings(ctx context.Context, server Path, options Options) ([]Finding, err
 	if err != nil {
 		return nil, err
 	}
-	if descriptor != nil && descriptor.Binding {
+	if binding {
 		contract, err := listCatalog(&mcp.ServerCapabilities{Tools: cmp.Or(served.Capabilities, &mcp.ServerCapabilities{}).Tools}, served.pages)
 		if err == nil {
 			err = ValidateBinding(contract)
@@ -812,10 +865,7 @@ func Findings(ctx context.Context, server Path, options Options) ([]Finding, err
 			return nil, err
 		}
 	}
-	if err := served.CheckNodePackages(origin); err != nil {
-		return nil, err
-	}
-	return findings, nil
+	return findings, served.CheckNodePackages(origin)
 }
 
 func (s *Served) CheckNodePackages(label string) error {
@@ -874,7 +924,7 @@ func ResolveDocument(ctx context.Context, source Source, options Options) (*Docu
 		if o.AppContract == nil {
 			return nil, fmt.Errorf("dependency %s %w", server, ErrNoServer)
 		}
-		return o.AppContract(ctx, string(server))
+		return o.AppContract(ctx, string(server), source.Binding)
 	}
 	return source.Server.(*Document), nil
 }
@@ -957,6 +1007,9 @@ func endpointClient(alias string, location Endpoint, o Options) *http.Client {
 	if alias != "" {
 		transport.variable = strings.TrimSuffix(protocol.DependencyEnvName(alias), "_URL") + "_TOKEN"
 		transport.token = os.Getenv(transport.variable)
+		if host := endpoint.Hostname(); transport.token != "" && endpoint.Scheme == "http" && host != "localhost" && !net.ParseIP(host).IsLoopback() {
+			transport.refusal = fmt.Errorf("refusing to send %s to %s without HTTPS", transport.variable, transport.origin)
+		}
 	}
 	client := *o.HTTPClient
 	client.Transport = transport
@@ -1147,7 +1200,7 @@ func AddDocument(ctx context.Context, image string, document *Document, client *
 		index.Manifests = []ocispec.Descriptor{descriptor}
 	}
 	if err == nil {
-		descriptor, err = WriteDocument(ctx, repository, index, &Metadata{Identity: document.Identity, Schema: document.Schema}, nil)
+		descriptor, err = WriteDocument(ctx, repository, index, &Metadata{Identity: document.Identity, Schema: document.Schema, Package: document.Package}, nil)
 	}
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", image, err)
@@ -1187,6 +1240,7 @@ type preparedConsumer struct {
 	Consumer
 	server   *preparedSource
 	packages map[string]map[string][]byte
+	bindings map[string]map[string]string
 	own      *Metadata // the app's identity and requirements, and its functions once they are read
 	document *Document
 	err      error
@@ -1195,6 +1249,7 @@ type preparedConsumer struct {
 type Prepared struct {
 	consumers []*preparedConsumer
 	documents map[string]*Document
+	stderr    io.Writer
 }
 
 func (p *Prepared) consumer(name string) *preparedConsumer {
@@ -1247,12 +1302,10 @@ func ContractOnly(dir string) bool {
 
 func prepareSource(p Path, snapshot bool) (*preparedSource, error) {
 	origin, entry, err := serverEntry(p.Dir)
-	if err != nil {
-		if !ContractOnly(p.Dir) {
-			return nil, err
-		}
-		origin = p.Dir
+	if err != nil && !ContractOnly(p.Dir) {
+		return nil, err
 	}
+	origin = cmp.Or(origin, p.Dir)
 	s := &preparedSource{origin: origin, entry: entry, metadata: &Metadata{}}
 	descriptor, err := Descriptor(origin)
 	switch {
@@ -1297,7 +1350,7 @@ type preparer struct {
 func prepare(ctx context.Context, consumers []Consumer, options Options, generate bool) (*Prepared, error) {
 	o := options.defaults()
 	p := &preparer{
-		Prepared: &Prepared{consumers: make([]*preparedConsumer, 0, len(consumers)), documents: map[string]*Document{}},
+		Prepared: &Prepared{consumers: make([]*preparedConsumer, 0, len(consumers)), documents: map[string]*Document{}, stderr: o.Stderr},
 		paths:    map[string]*preparedSource{}, fetched: map[string]func() (*Document, error){}, visiting: map[*preparedConsumer]bool{},
 		generate: generate, writeDir: generate || options.WriteDir,
 	}
@@ -1333,7 +1386,7 @@ func prepare(ctx context.Context, consumers []Consumer, options Options, generat
 				}
 			}
 		}
-		p.consumers = append(p.consumers, &preparedConsumer{Consumer: c, server: p.paths[c.Server.Dir], packages: map[string]map[string][]byte{}, err: failed})
+		p.consumers = append(p.consumers, &preparedConsumer{Consumer: c, server: p.paths[c.Server.Dir], packages: map[string]map[string][]byte{}, bindings: map[string]map[string]string{}, err: failed})
 	}
 	var reading sync.WaitGroup
 	for _, s := range p.paths {
@@ -1389,6 +1442,9 @@ func (p *preparer) prepareConsumer(ctx context.Context, c *preparedConsumer, rea
 		if c.err = p.resolveSources(ctx, c); c.err == nil {
 			c.err = p.prepareClients(c)
 		}
+		if c.err == nil && p.generate {
+			c.err = p.GetModules(ctx, c.Name)
+		}
 		p.visiting[c] = false
 	}
 	if read && c.document == nil && c.err == nil {
@@ -1438,10 +1494,11 @@ func (p *preparer) resolveSources(ctx context.Context, c *preparedConsumer) erro
 		return err
 	}
 	identity = cmp.Or(identity, Identity{Name: c.Name, Version: unversioned})
+	var bindings []string
 	if d, err := Descriptor(c.Dir); err != nil {
 		return err
 	} else if d != nil {
-		identity = Identity{Name: d.Name, Version: d.Version}
+		identity, bindings = Identity{Name: d.Name, Version: d.Version}, d.Bindings
 	}
 	var schema *Contract
 	if c.server != nil {
@@ -1457,17 +1514,23 @@ func (p *preparer) resolveSources(ctx context.Context, c *preparedConsumer) erro
 		if err != nil {
 			return fmt.Errorf("%s: %w", c.Name, err)
 		}
-		if meta.Schema == nil {
+		alias := cmp.Or(source.Alias, ServerKey(meta.Identity.Name))
+		binding := slices.Contains(bindings, alias) && slices.Contains(c.Targets, TargetGo)
+		if meta.Schema == nil && !binding {
 			return fmt.Errorf("%s: %s has no contract", c.Name, source.Server)
 		}
-		alias := cmp.Or(source.Alias, ServerKey(meta.Identity.Name))
 		if !validAlias(alias) {
 			return fmt.Errorf("%s: cannot derive a client name from %q; write ALIAS=%s", c.Name, meta.Identity.Name, source.Server)
 		}
 		if prior, taken := aliases[alias]; taken {
 			return fmt.Errorf("%s: %s and %s both become apps.%s; write ALIAS= for one of them", c.Name, prior, source.Server, alias)
 		}
-		aliases[alias], own.Requires[alias], p.documents[meta.Digest] = source.Server, meta.Digest, meta
+		aliases[alias] = source.Server
+		if !binding {
+			own.Requires[alias], p.documents[meta.Digest] = meta.Digest, meta
+		} else if len(meta.Package) > 0 {
+			c.bindings[alias] = meta.Package
+		}
 	}
 	c.own, c.ServerUnread = own, c.ServerUnread || c.server != nil && schema == nil
 	return nil
@@ -1525,19 +1588,14 @@ func (p *Prepared) WriteClients(consumer, dir string) error {
 	return nil
 }
 
-func (p *Prepared) ClientFiles(consumer string, write bool) (dirs []string, files map[string][]byte, err error) {
+func (p *Prepared) ClientFiles(consumer string) (dirs []string, files map[string][]byte, err error) {
 	c := p.consumer(consumer)
 	if c == nil {
 		return nil, nil, nil
 	}
 	files = map[string][]byte{}
 	for _, target := range slices.Sorted(maps.Keys(c.packages)) {
-		if write {
-			err = writeSlot(c.Dir, target, c.packages[target])
-		} else {
-			_, err = validateSlot(c.Dir, target)
-		}
-		if err != nil {
+		if _, err := validateSlot(c.Dir, target); err != nil {
 			return nil, nil, fmt.Errorf("%s: %w", c.Name, err)
 		}
 		dir := slots[target].directory
@@ -1547,6 +1605,21 @@ func (p *Prepared) ClientFiles(consumer string, write bool) (dirs []string, file
 		}
 	}
 	return dirs, files, nil
+}
+
+// GetModules has go get add the modules that the consumer lacks to build the written packages of its bindings on this machine and on Linux, where Holon builds apps.
+func (p *Prepared) GetModules(ctx context.Context, consumer string) error {
+	c, env, commands := p.consumer(consumer), append(os.Environ(), hermetic...), [][]string{}
+	for _, alias := range slices.Sorted(maps.Keys(c.bindings)) {
+		dir := "./holon/" + goPackage(alias)
+		lacks := func(goos string) bool {
+			return commandenv.RunStreaming(ctx, c.Dir, "go", []string{"list", "-deps", dir}, append(env, "GOOS="+goos), io.Discard, io.Discard) != nil
+		}
+		if lacks(runtime.GOOS) || lacks("linux") {
+			commands = append(commands, []string{"go", "get", dir})
+		}
+	}
+	return commandenv.RunEach(ctx, c.Dir, c.Name, commands, env, p.stderr)
 }
 
 func (c *preparedConsumer) write(dir string) error {

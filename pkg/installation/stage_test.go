@@ -176,7 +176,7 @@ func TestDevReloadStagingContracts(t *testing.T) {
 		}
 		prep := must(typegen.Prepare(t.Context(), []typegen.Consumer{{Name: "alpha", Dir: d, Targets: []string{typegen.TargetPy}}}, typegen.Options{}))(t)
 		testfiles.Write(t, d, map[string]string{"holon/apps/mine.py": "x = 1\n"})
-		if _, _, _, err := stageDevSource(t.Context(), a, prep, false, l.digests); err == nil || !strings.Contains(err.Error(), "no generated-code header") {
+		if _, _, _, err := stageDevSource(t.Context(), a, prep, l.digests); err == nil || !strings.Contains(err.Error(), "no generated-code header") {
 			t.Fatalf("handwritten slot file err = %v", err)
 		}
 	})
@@ -192,7 +192,7 @@ func TestDevReloadStagingContracts(t *testing.T) {
 			t.Fatalf("initial mount = %q, want empty", (*rs)[0].Mount)
 		}
 		writeInPlace(filepath.Join(d, "vite.config.ts"), "// holon-ui/vite\n", past)
-		if _, _, _, err := stageDevSource(t.Context(), a, nil, false, l.digests); !errors.Is(err, errSourceChanged) {
+		if _, _, _, err := stageDevSource(t.Context(), a, nil, l.digests); !errors.Is(err, errSourceChanged) {
 			t.Fatalf("stale vite.config.ts stageDevSource err = %v, want %v", err, errSourceChanged)
 		}
 		if !must(l.reloadApp(t.Context(), a, &own))(t) || (*rs)[1].Mount != "/alpha/" || string((*rs)[1].files["vite.config.ts"]) != "// holon-ui/vite\n" {
@@ -204,7 +204,7 @@ func TestDevReloadStagingContracts(t *testing.T) {
 			t.Fatalf("restaged server.py = %q", (*rs)[2].files["server.py"])
 		}
 		newView := func() *stagedFS {
-			staged, _, _, err := stageDevSource(t.Context(), a, nil, false, &digestCache{})
+			staged, _, _, err := stageDevSource(t.Context(), a, nil, &digestCache{})
 			ok(t, err)
 			return &stagedFS{resolve: must(typegen.ValidateSource(a.Name, d))(t).Resolve, files: staged}
 		}
@@ -244,7 +244,7 @@ func TestDevReloadStagingContracts(t *testing.T) {
 	}
 	canceled, stop := context.WithCancel(t.Context())
 	stop()
-	if _, _, _, err := stageDevSource(canceled, app, nil, false, loop.digests); !errors.Is(err, context.Canceled) {
+	if _, _, _, err := stageDevSource(canceled, app, nil, loop.digests); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled stageDevSource err = %v", err)
 	}
 }

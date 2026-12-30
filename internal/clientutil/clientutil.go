@@ -12,6 +12,10 @@ import (
 
 var ErrContentTooLarge = errors.New("content exceeds the size limit")
 
+type StatusError int
+
+func (s StatusError) Error() string { return fmt.Sprintf("HTTP %d", int(s)) }
+
 type RoundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f RoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
@@ -37,7 +41,7 @@ func Get(ctx context.Context, client *http.Client, location string, limit int64)
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GET %s: HTTP %d", location, response.StatusCode)
+		return nil, fmt.Errorf("GET %s: %w", location, StatusError(response.StatusCode))
 	}
 	data, err := ReadLimited(response.Body, limit)
 	if err != nil {

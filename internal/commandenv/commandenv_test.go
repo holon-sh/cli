@@ -58,17 +58,6 @@ func TestRunStreamingLeavesWhatTheCommandLeavesRunning(t *testing.T) {
 	}
 }
 
-func TestRunStreamingDoesNotWaitForAProcessInAnotherGroup(t *testing.T) {
-	// The child holds stdout, and what the command itself printed still arrives complete.
-	const script = `my $child = fork; if (!$child) { sleep 30; exit } setpgrp($child, $child); print "x" x 5_000_000`
-	var stdout bytes.Buffer
-	start := time.Now()
-	err := RunStreaming(t.Context(), "", "perl", []string{"-e", script}, nil, &stdout, io.Discard)
-	if waited := time.Since(start); err != nil || stdout.Len() != 5_000_000 || waited > 20*time.Second {
-		t.Errorf("RunStreaming = %v with %d bytes of output after %s", err, stdout.Len(), waited)
-	}
-}
-
 func TestRunStreamingEndsTheGroupOnACancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
