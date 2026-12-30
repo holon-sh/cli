@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -173,13 +174,11 @@ func checkDependents(ctx context.Context, apps []manifestApp, projectApps []stri
 				external = append(external, dep)
 			}
 		}
-		msg := fmt.Sprintf("%s has breaking contract changes (%s) required by deployed ", app.Name,
-			strings.Map(func(r rune) rune {
-				if unicode.IsControl(r) {
-					return ' '
-				}
-				return r
-			}, strings.Join(changes, ", ")))
+		summary := strings.Join(changes, ", ")
+		if strings.ContainsFunc(summary, unicode.IsControl) {
+			summary = strconv.Quote(summary)
+		}
+		msg := fmt.Sprintf("%s has breaking contract changes (%s) required by deployed ", app.Name, summary)
 		if len(external) > 0 {
 			_, _ = fmt.Fprintf(options.output, "warning: %s%s\n", msg, strings.Join(external, ", "))
 		}
@@ -195,12 +194,16 @@ func checkDependents(ctx context.Context, apps []manifestApp, projectApps []stri
 }
 
 func shellArg(s string) string {
-	if s != "" && !strings.ContainsFunc(s, func(r rune) bool {
-		return !strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_@%+=:,./-", r)
-	}) {
+	switch {
+	case strings.ContainsFunc(s, unicode.IsControl):
+		return strconv.Quote(s)
+	case s != "" && !strings.ContainsFunc(s, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !strings.ContainsRune("_@%+=:,./-", r)
+	}):
 		return s
+	default:
+		return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, docs map[string]*typegen.Document, mu *sync.Mutex) error {

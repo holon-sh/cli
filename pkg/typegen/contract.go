@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"maps"
 	"math/big"
+	"net/url"
 	"reflect"
 	"slices"
 	"strings"
@@ -254,6 +255,8 @@ func (s *Served) Document(name string) (*Document, error) {
 	return NewDocument(&Metadata{Identity: Identity{Name: name, Version: unversioned}, Schema: contract})
 }
 
+type exactNumber struct{ rat string }
+
 func normalizeSchema(schema json.RawMessage) (any, error) {
 	if len(schema) == 0 {
 		return true, nil
@@ -270,7 +273,7 @@ func normalizeSchema(schema json.RawMessage) (any, error) {
 				}
 			case "required", "enum", "type":
 				if items, ok := member.([]any); ok {
-					slices.SortFunc(items, func(a, b any) int { return strings.Compare(encoded(a), encoded(b)) })
+					slices.SortFunc(items, func(a, b any) int { return strings.Compare(fmt.Sprintf("%#v", a), fmt.Sprintf("%#v", b)) })
 				}
 			}
 		}
@@ -281,7 +284,9 @@ func normalizeSchema(schema json.RawMessage) (any, error) {
 func canonicalizeNumbers(v any) any {
 	switch v := v.(type) {
 	case json.Number:
-		return canonicalNumber(v)
+		if r, ok := new(big.Rat).SetString(string(v)); ok {
+			return exactNumber{r.RatString()}
+		}
 	case map[string]any:
 		for k, val := range v {
 			v[k] = canonicalizeNumbers(val)
@@ -292,22 +297,6 @@ func canonicalizeNumbers(v any) any {
 		}
 	}
 	return v
-}
-
-func canonicalNumber(n json.Number) json.Number {
-	mant, expStr, _ := strings.Cut(strings.ToLower(strings.TrimPrefix(string(n), "-")), "e")
-	intPart, frac, _ := strings.Cut(mant, ".")
-	digits := strings.TrimLeft(intPart+frac, "0")
-	if digits == "" {
-		return "0"
-	}
-	trimmed := strings.TrimRight(digits, "0")
-	exp, _ := new(big.Int).SetString(cmp.Or(expStr, "0"), 10)
-	exp.Add(exp, big.NewInt(int64(len(digits)-len(trimmed)-len(frac))))
-	if n[0] == '-' {
-		trimmed = "-" + trimmed
-	}
-	return json.Number(trimmed + "e" + exp.String())
 }
 
 func eachSchema(v any, visit func(map[string]any)) {
@@ -416,12 +405,31 @@ func hasUnsafeRef(root any) bool {
 		}
 		if ref, ok := v["$ref"]; ok {
 			hasRef = true
-			if s, ok := ref.(string); !ok || !strings.HasPrefix(s, "#/$defs/") && !strings.HasPrefix(s, "#/definitions/") {
+			if !isRootDefRef(ref) {
 				badRef = true
 			}
 		}
 	})
 	return badRef || hasRef && nestedID
+}
+
+// isRootDefRef reports whether ref is an RFC 3986 fragment-only RFC 6901 JSON Pointer
+// addressing a member inside root $defs or definitions.
+func isRootDefRef(ref any) bool {
+	s, ok := ref.(string)
+	if !ok || !strings.HasPrefix(s, "#") {
+		return false
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return false
+	}
+	rest, ok := strings.CutPrefix(u.Fragment, "/")
+	if !ok {
+		return false
+	}
+	head, _, hasTarget := strings.Cut(rest, "/")
+	return hasTarget && (head == "$defs" || head == "definitions")
 }
 
 func subsumes(sub, sup any, output, relaxClosed bool) bool {
