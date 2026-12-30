@@ -168,6 +168,7 @@ _Call = _typing.TypeVar("_Call")
 class _Callable(_typing.Generic[_Call]):
     __call__: _Call
     def __init__(self, call: _Call) -> None: ...
+    def __get__(self, instance: _builtins.object, owner: _builtins.object = None, /) -> _Call: ...
 
 class _Methods:
     class {{.Class}}:
