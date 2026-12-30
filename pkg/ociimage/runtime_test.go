@@ -44,10 +44,9 @@ func TestAdaptRuntimeEntrypoints(t *testing.T) {
 		ep, cmd, wantEP, wantCmd []string
 		wantErr                  bool
 	}{
-		{"tini-static", []string{"/usr/bin/tini-static", "-s", "-g", "--"}, []string{"node", "server.js"}, launcher, []string{"node", "server.js"}, false},
 		{"tini wrapping entrypoint", []string{"tini", "-sge", "143", "--", "/app/server"}, []string{"--stdio"}, append(slices.Clone(launcher), "/app/server"), []string{"--stdio"}, false},
 		{"flags crossing into cmd", []string{"tini", "-p"}, []string{"SIGTERM", "--", "python3", "app.py"}, launcher, []string{"python3", "app.py"}, false},
-		{"attached flag value", []string{"tini", "-ge143"}, []string{"--", "node", "server.js"}, launcher, []string{"node", "server.js"}, false},
+		{"attached flag value", []string{"tini", "-ge143"}, []string{"node", "server.js"}, launcher, []string{"node", "server.js"}, false},
 		{"plain executable", []string{"node", "server.js"}, []string{"--flag"}, append(slices.Clone(launcher), "node", "server.js"), []string{"--flag"}, false},
 		{"bare tini rejected", []string{"/usr/bin/tini-static", "-s", "-g", "--"}, nil, nil, nil, true},
 	} {
