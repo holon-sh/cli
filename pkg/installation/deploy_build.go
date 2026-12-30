@@ -121,7 +121,7 @@ func deploySources(ctx context.Context, apps []manifestApp, deployed []protocol.
 		remaining = next
 	}
 	for _, src := range sources {
-		if fp, err := snapshotSource(*src.app, ""); err != nil {
+		if fp, err := typegen.SnapshotSource(src.app.Name, src.app.Path, ""); err != nil {
 			return err
 		} else if fp != src.fingerprint {
 			return errors.New("application source changed during preparation; discarding the superseded update")

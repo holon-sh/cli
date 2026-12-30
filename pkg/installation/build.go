@@ -699,13 +699,6 @@ func checkSourceContext(app manifestApp) error {
 	return nil
 }
 
-func snapshotSource(app manifestApp, destination string) (string, error) {
-	if err := checkSourceContext(app); err != nil {
-		return "", err
-	}
-	return typegen.SnapshotSource(app.Name, app.Path, destination)
-}
-
 func checkSource(app manifestApp, snapDir, destination string) (fp string, err error) {
 	if clientutil.PathInside(snapDir, app.Path) {
 		return "", fmt.Errorf("%s: build metadata must be outside application source", app.Name)

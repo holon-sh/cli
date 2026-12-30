@@ -742,25 +742,21 @@ func (d *devLoop) clients(ctx context.Context, app manifestApp, own *typegen.Ser
 
 func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.Served) (restarted bool, err error) {
 	defer d.output.measure(app.Name, "reload")()
-	restaged := false
-	retry := func(err error) bool {
-		if restaged || !errors.Is(err, errSourceChanged) {
-			return false
-		}
+	restarted, err = d.reloadOnce(ctx, app, own)
+	if errors.Is(err, errSourceChanged) {
 		d.digests.invalidate("")
-		restaged = true
-		return true
+		return d.reloadOnce(ctx, app, own)
 	}
-restage:
+	return restarted, err
+}
+
+func (d *devLoop) reloadOnce(ctx context.Context, app manifestApp, own *typegen.Served) (restarted bool, err error) {
 	prepared, err := d.clients(ctx, app, own)
 	if err != nil {
 		return false, err
 	}
 	files, fp, steps, err := stageDevSource(ctx, app, prepared, own == d.contracts[app.Name].served, d.digests)
 	if err != nil {
-		if retry(err) {
-			goto restage
-		}
 		return false, err
 	}
 	// The pod restarts the app for a page it is asked to build, so an app without a page does not ask. A mount asks it to
@@ -795,9 +791,6 @@ restage:
 	next.started = fp
 	archive, err := packSourceArchive(ctx, files, true)
 	if err != nil {
-		if retry(err) {
-			goto restage
-		}
 		return false, err
 	}
 	defer archive.remove()
