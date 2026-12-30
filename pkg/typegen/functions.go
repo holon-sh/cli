@@ -254,7 +254,6 @@ import (
 	"fmt"
 	{{if or .Reads .Events}}"iter"{{end}}
 	"maps"
-	{{if or .Tasks .Events}}"reflect"{{end}}
 	"slices"
 	"strings"
 
@@ -283,16 +282,26 @@ func (e *Error) Unwrap() error {
 	}
 	return &holon.ToolError{Message: cmp.Or(Text(e.Result), asks)}
 }
-{{if or .Tasks .Events}}
-func normalized(input any) (any, error) {
-	if _, err := json.Marshal(input); err != nil {
-		return nil, err
+
+func connected(caller Caller) Caller {
+	if caller == nil {
+		caller, _ = holon.Connect(context.Background(), {{literal .Alias}})
 	}
-	value := reflect.ValueOf(input)
-	if input == nil || value.Kind() != reflect.Struct && value.IsZero() {
-		value = reflect.ValueOf(struct{}{})
-	}
-	return filled(value).Interface(), nil
+	return caller
+}
+{{if or .Tasks .Reads .Events}}
+type callerFunc func(*mcp.CallToolParams) *mcp.CallToolResult
+
+func (f callerFunc) CallTool(_ context.Context, params *mcp.CallToolParams) (*mcp.CallToolResult, error) {
+	return f(params), nil
+}
+
+func normalized(input any) any {
+	_, _ = call(context.Background(), callerFunc(func(params *mcp.CallToolParams) *mcp.CallToolResult {
+		input = params.Arguments
+		return new(mcp.CallToolResult)
+	}), "", input)
+	return input
 }
 {{end}}{{range .Unwrapped}}
 func (c Client) {{.Name}}(ctx context.Context, input {{.Input}}) {{if .Void}}error {
@@ -302,61 +311,38 @@ func (c Client) {{.Name}}(ctx context.Context, input {{.Input}}) {{if .Void}}err
 	_, output, err := structured[{{.Struct}}](ctx, c.Caller, {{literal .Wire}}, input)
 	return output.Result, err
 }{{end}}
-{{end}}{{if .Reads}}
-func plain[Input, Output any](method func(Client, context.Context, Input) (Output, error)) func(context.Context, holon.ToolCaller, Input) (Output, error) {
-	return func(ctx context.Context, caller holon.ToolCaller, input Input) (Output, error) {
-		return method(Client{Caller: caller}, ctx, input)
-	}
-}
 {{end}}{{if .NeedVoid}}
 func voidCall[Input any](method func(Client, context.Context, Input) error) func(Client, context.Context, Input) (struct{}, error) {
 	return func(c Client, ctx context.Context, input Input) (struct{}, error) {
 		return struct{}{}, method(c, ctx, input)
 	}
 }
-{{end}}{{if .Tasks}}
-type resultCaller struct{ result *mcp.CallToolResult }
-
-func (r resultCaller) CallTool(context.Context, *mcp.CallToolParams) (*mcp.CallToolResult, error) {
-	return r.result, nil
+{{end}}{{if or .Tasks .Reads}}
+func remote[Input, Output any](c Client, name string, method func(Client, context.Context, Input) (Output, error)) holon.Remote[Output] {
+	return holon.Remote[Output]{Caller: connected(c.Caller), Name: name, Decode: func(result *mcp.CallToolResult) (Output, error) {
+		caller := callerFunc(func(*mcp.CallToolParams) *mcp.CallToolResult { return result })
+		return method(Client{Caller: caller}, context.Background(), *new(Input))
+	}}
 }
-
-func decoder[Input, Output any](method func(Client, context.Context, Input) (Output, error)) func(*mcp.CallToolResult) (Output, error) {
-	return func(result *mcp.CallToolResult) (Output, error) {
-		return method(Client{Caller: resultCaller{result}}, context.Background(), *new(Input))
-	}
-}
-{{range .Tasks}}
+{{end}}{{define "remote"}}remote(c, {{literal .Wire}}, {{if .Void}}voidCall(Client.{{.Name}}){{else}}Client.{{.Name}}{{end}}){{end}}{{range .Tasks}}
 func (c Client) Start{{.Name}}(ctx context.Context, input {{.Input}}) (*holon.Task[{{.Output}}], error) {
-	args, err := normalized(input)
-	if err != nil {
-		return nil, err
-	}
-	return holon.StartTask(ctx, c.Caller, {{literal .Wire}}, args, decoder({{if .Void}}voidCall(Client.{{.Name}}){{else}}Client.{{.Name}}{{end}}))
+	return {{template "remote" .}}.Start(ctx, normalized(input))
 }
 
 func (c Client) {{.Name}}Task(id string) *holon.Task[{{.Output}}] {
-	return holon.TaskOf(c.Caller, {{literal .Wire}}, id, decoder({{if .Void}}voidCall(Client.{{.Name}}){{else}}Client.{{.Name}}{{end}}))
+	return {{template "remote" .}}.Task(id)
 }
-{{end}}{{end}}{{range .Reads}}
+{{end}}{{range .Reads}}
 func (c Client) Watch{{.Name}}(ctx context.Context, input {{.Input}}) iter.Seq2[{{.Output}}, error] {
-	return holon.Watch(ctx, c.Caller, plain({{if .Void}}voidCall(Client.{{.Name}}){{else}}Client.{{.Name}}{{end}}), input)
+	return {{template "remote" .}}.Watch(ctx, normalized(input))
 }
 {{end}}{{range .Events}}
 func (c Client) {{.Name}}Now(ctx context.Context, input {{.Input}}) (string, error) {
-	args, err := normalized(input)
-	if err != nil {
-		return "", err
-	}
-	return holon.EventNow(ctx, c.Caller, {{literal .Wire}}, args)
+	return holon.Remote[{{.Output}}]{Caller: connected(c.Caller), Name: {{literal .Wire}}}.Now(ctx, normalized(input))
 }
 
 func (c Client) Subscribe{{.Name}}(ctx context.Context, input {{.Input}}, since string) iter.Seq2[holon.Event[{{.Output}}], error] {
-	args, err := normalized(input)
-	if err != nil {
-		return func(yield func(holon.Event[{{.Output}}], error) bool) { yield(holon.Event[{{.Output}}]{}, err) }
-	}
-	return holon.SubscribeEvent[any, {{.Output}}](ctx, c.Caller, {{literal .Wire}}, args, since)
+	return holon.Remote[{{.Output}}]{Caller: connected(c.Caller), Name: {{literal .Wire}}}.Subscribe(ctx, normalized(input), since)
 }
 {{end}}
 // complete refuses data without a field that output always encodes, which decoding leaves at its zero value.
@@ -537,6 +523,7 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 	if err := s.add(pkg, alias, "the tools of alias "+alias, all); err != nil {
 		return err
 	}
+	s.files[pkg+"/client.go"] = bytes.Replace(s.files[pkg+"/client.go"], []byte("caller.CallTool("), []byte("connected(caller).CallTool("), 1)
 	client, clientErr := parsedGo(s.files[pkg+"/client.go"])
 	types, typesErr := parsedGo(s.files[pkg+"/types.go"])
 	if err := errors.Join(clientErr, typesErr); err != nil {

@@ -518,8 +518,8 @@ func main() {
 	order, err := client.GetOrder(context.Background(), orders.GetOrderInput{Id: "1"})
 	attach := orders.AttachInput{Receipt: files.Reader("", "text/plain", 4, strings.NewReader("paid"))}
 	var _ files.File = attach.Receipt
-	paid, failed := client.Attach(context.Background(), attach)
-	ids, idsErr := client.Ids(context.Background(), orders.IdsInput{})
+	paid, failed := orders.Client{}.Attach(context.Background(), attach)
+	ids, idsErr := orders.Client{}.Ids(context.Background(), orders.IdsInput{})
 	syncErr := client.Sync(context.Background(), orders.SyncInput{})
 	fmt.Println(order.Caller != "", err, len(petshop.Tools), paid.Id, failed, ids, idsErr, syncErr)
 	for _, answer := range []string{`+"`"+`{"isError":true,"content":[{"type":"text","text":"Sign in first."}]}`+"`"+`, `+"`"+`{"resultType":"input_required","inputRequests":{"connect":{"method":"elicitation/create","params":{"mode":"url","message":"Connect your account.","url":"https://orders.example/connect","elicitationId":"1"}}}}`+"`"+`} {
@@ -834,8 +834,7 @@ import (
 )
 func main() {
 	ctx := context.Background()
-	c, err := orders.Connect(ctx)
-	if err != nil { log.Fatal(err) }
+	var c orders.Client
 	started, err := c.StartExport(ctx, orders.ExportInput{})
 	if err != nil { log.Fatal(err) }
 	res, err := started.Result(ctx)
