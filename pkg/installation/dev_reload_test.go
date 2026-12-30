@@ -840,6 +840,28 @@ func TestDevAppliesProjectChanges(t *testing.T) {
 	})
 }
 
+func TestDevStartsTheNamedEntry(t *testing.T) {
+	named := func(path string) map[string]string {
+		return map[string]string{manifestFileName: "apps:\n- name: alpha\n  path: ./" + path + "\n"}
+	}
+	withReload(t, true, []map[string]string{named("alpha/server.py"), {"alpha/app.py": "helper = 1"}}, func(t *testing.T, f *reloadFixture) {
+		for _, step := range []struct{ path, line, entry string }{
+			{"alpha/app.py", "alpha: ready", "app.py"},
+			{"alpha", "manifest: keep exactly one server entry (found app.py and server.py): rename the helper", "app.py"},
+			{"alpha/server.py", "alpha: ready", "server.py"},
+		} {
+			f.save(named(step.path), step.line)
+			sent := f.reloadRequests()
+			if last := sent[len(sent)-1]; last.plan.Entry != step.entry || last.files["app.py"] == nil || last.files["server.py"] == nil {
+				t.Errorf("%s: the pod was told to start %q of %v", step.path, last.plan.Entry, last.entries)
+			}
+		}
+		if first := f.reloadRequests()[0].plan.Entry; first != "server.py" {
+			t.Errorf("the pod was first told to start %q", first)
+		}
+	})
+}
+
 func TestDevLeavesInstalledDependenciesOut(t *testing.T) {
 	installed := func(version string) map[string]string {
 		return map[string]string{"alpha/.venv/lib/mcp.py": version, "alpha/node_modules/left-pad/index.js": version, "alpha/web/node_modules/left-pad/index.js": version}

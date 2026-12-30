@@ -137,7 +137,7 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 		app := manifestApp{Name: source.Alias}
 		switch server := source.Server.(type) {
 		case typegen.Path:
-			app.Path = server.Dir
+			app.Path, app.Entry = typegen.SplitSource(server.Dir)
 		case typegen.Registry:
 			app.registry = new(protocol.RegistryRef(server))
 		case typegen.Endpoint:
@@ -179,13 +179,13 @@ func (p manifestSpec) all() []manifestApp {
 
 // describe starts app from its source to read what it declares.
 func (o buildOptions) describe(ctx context.Context, manifest manifestSpec, app manifestApp) (*mcpregistry.Descriptor, error) {
-	return typegen.Descriptor(ctx, app.Path, typegen.Options{
+	return typegen.Descriptor(ctx, app.Source(), typegen.Options{
 		HTTPClient: o.HTTPClient, Stderr: o.output.logs(), Run: o.run,
 		Workspace: func(string) (map[string]typegen.Path, typegen.AppContract, func()) {
 			siblings := map[string]typegen.Path{}
 			for _, other := range slices.Backward(manifest.all()) {
 				if delete(siblings, other.Name); other.Path != "" {
-					siblings[other.Name] = typegen.Path{Dir: other.Path}
+					siblings[other.Name] = typegen.Path{Dir: other.Source()}
 				}
 			}
 			return siblings, func(ctx context.Context, name string) (*typegen.Document, error) {
@@ -490,7 +490,7 @@ func lockSources(manifest manifestSpec) (func(), error) {
 }
 
 func pathAppConsumer(app manifestApp) (*typegen.Consumer, error) {
-	c, err := typegen.AppConsumer(app.Name, app.Path, true)
+	c, err := typegen.AppConsumer(app.Name, app.Source(), true)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", app.Name, err)
 	}
@@ -520,7 +520,7 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 				continue
 			}
 			app.resolved.Port, app.resolved.Source = 0, true
-			if steps, err := recipe.Read(os.DirFS(app.Path), recipe.Development); err == nil {
+			if steps, err := recipe.Read(os.DirFS(app.Path), app.Entry, recipe.Development); err == nil {
 				app.resolved.Toolchain = steps.Toolchain
 			} else if idx := slices.IndexFunc(deployed, func(d protocol.App) bool { return d.Name == app.Name && d.Source }); idx >= 0 && deployed[idx].Toolchain != "" {
 				app.resolved.Toolchain = deployed[idx].Toolchain
@@ -755,9 +755,11 @@ func snapshotSource(app manifestApp, destination string) (string, error) {
 }
 
 func checkSourceEntry(app manifestApp, root string) error {
-	entry, err := typegen.SourceEntry(root)
-	if err != nil {
-		return err
+	entry, err := app.Entry, error(nil)
+	if entry == "" {
+		if entry, err = typegen.SourceEntry(root); err != nil {
+			return err
+		}
 	}
 	refused := entry == ""
 	if ext := filepath.Ext(entry); !refused && (ext == ".ts" || ext == ".js") {

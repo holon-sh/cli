@@ -575,6 +575,31 @@ func TestCheckOfAServerEntry(t *testing.T) {
 	}
 }
 
+func TestAnAppNamesOneOfTwoEntries(t *testing.T) {
+	root := tempDir(t)
+	orders, shop := filepath.Join(root, "orders"), filepath.Join(root, "shop")
+	writeCaller(t, shop, "shop", `"requires":{"orders":{}}`)
+	testfiles.Write(t, root, map[string]string{
+		"holon.yaml":            "apps:\n- {name: orders, path: orders}\n- {name: shop, path: shop}\n",
+		"orders/pyproject.toml": pythonProject, "orders/app.py": "name = 'example.com/orders'\n",
+		"orders/server.py": "from app import name\n" + strings.Replace(pythonServer, "'example.com/orders'", "name", 1),
+	})
+	for _, dir := range []string{root, orders, shop} {
+		runFails(t, "(found app.py and server.py): rename the helper, or name the entry in the app's path, as in path: ./server.py in holon.yaml", "check", dir)
+	}
+	testfiles.Write(t, root, map[string]string{"holon.yaml": "apps:\n- {name: orders, path: orders/server.py}\n- {name: shop, path: shop}\n"})
+	for _, dir := range []string{root, orders, shop} {
+		run(t, false, "check", dir)
+	}
+	if !clientFor(shop, "orders") {
+		t.Error("no client for orders")
+	}
+	t.Chdir(orders)
+	runFails(t, "the app here requires (none)", "list", "stock")
+	testfiles.Write(t, root, map[string]string{"holon.yaml": "apps:\n- {name: orders, path: orders/pyproject.toml}\n"})
+	runFails(t, "pyproject.toml is not a server entry", "check", root)
+}
+
 func TestCheckRejectsInvalidHooks(t *testing.T) {
 	dir := t.TempDir()
 	testfiles.Write(t, dir, map[string]string{"pyproject.toml": pythonProject, "server.py": pythonServer, "hooks/pre-deploy.sh": "exit 0\n"})

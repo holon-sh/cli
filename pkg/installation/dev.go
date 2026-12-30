@@ -287,6 +287,7 @@ type heldContract struct {
 
 // heldSource is what an app's pod was last sent. It is empty for an app that an earlier run sent.
 type heldSource struct {
+	entry                     string // the entry that its path named
 	page                      bool   // whether the pod was asked for the page
 	mount                     string // where the pod was asked to serve it
 	files, pageFiles, started string
@@ -862,7 +863,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	if err := checkSourceEntry(app, userDir); err != nil {
 		return false, err
 	}
-	steps, err := recipe.Read(os.DirFS(userDir), recipe.Development)
+	steps, err := recipe.Read(os.DirFS(userDir), app.Entry, recipe.Development)
 	if err != nil {
 		return false, fmt.Errorf("%s: %w", app.Name, err)
 	}
@@ -882,7 +883,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 		return false, err
 	}
 	last := d.sent[app.Name]
-	next := heldSource{page: wantPage, mount: mount, files: appDigest, pageFiles: pageDigest, started: last.started}
+	next := heldSource{entry: app.Entry, page: wantPage, mount: mount, files: appDigest, pageFiles: pageDigest, started: last.started}
 	if next == last {
 		return false, nil
 	}
@@ -900,7 +901,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 		waitCheckpoint: !d.attached,
 	}
 	next.started = fp
-	archive, err := packSourceArchive(ctx, files, true)
+	archive, err := packSourceArchive(ctx, files, &runtimecontract.SourcePlan{Entry: app.Entry})
 	if err != nil {
 		return false, err
 	}
@@ -1090,7 +1091,7 @@ func digestSource(ctx context.Context, files map[string]sourceFile, page []strin
 	return digests[false].Digest().String(), digests[true].Digest().String(), nil
 }
 
-func packSourceArchive(ctx context.Context, files map[string]sourceFile, includePlan bool) (archive packedArchive, err error) {
+func packSourceArchive(ctx context.Context, files map[string]sourceFile, plan *runtimecontract.SourcePlan) (archive packedArchive, err error) {
 	sw := &spillWriter{hash: sha256.New()}
 	defer func() {
 		if sw.file != nil {
@@ -1116,9 +1117,10 @@ func packSourceArchive(ctx context.Context, files map[string]sourceFile, include
 		}
 	}
 	var planBytes []byte
-	if includePlan {
+	if plan != nil {
 		slices.Sort(generated)
-		if planBytes, err = json.Marshal(runtimecontract.SourcePlan{Generated: generated}); err != nil {
+		plan.Generated = generated
+		if planBytes, err = json.Marshal(plan); err != nil {
 			enc.Reset(nil)
 			zstdEncoderPool.Put(enc)
 			return archive, err

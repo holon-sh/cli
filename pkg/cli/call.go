@@ -176,7 +176,7 @@ func connect(cmd *cobra.Command, arg string, options typegen.Options) (*mcp.Clie
 	source, err := typegen.ParseSource(arg)
 	if _, path := source.Server.(typegen.Path); err == nil && path {
 		const hint = "for a server's source, pass the MCP URL it runs at, such as the one holon dev prints"
-		app, err := typegen.Descriptor(cmd.Context(), ".", options)
+		app, err := typegen.Descriptor(cmd.Context(), cmp.Or(EnclosingProject(".").Entry, "."), options)
 		if err != nil {
 			return nil, fmt.Errorf("%s is not a URL, and what the app here requires is not known; %s: %w", arg, hint, err)
 		}

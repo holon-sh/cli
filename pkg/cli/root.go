@@ -110,16 +110,16 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 	var consumers []typegen.Consumer
 	switch {
 	case len(servers) > 0:
-		c, err := consumer(cmd.Context(), project.App, dir, project.siblings, servers, requireRuntime, options)
+		c, err := consumer(cmd.Context(), project.App, filepath.Join(dir, project.Entry), project.siblings, servers, requireRuntime, options)
 		if errors.Is(err, typegen.ErrNoRuntime) {
 			err = fmt.Errorf("%w; -s names one app's dependencies, so pass that app's DIR", err)
 		}
 		return []typegen.Consumer{c}, project.File, err
 	case !found:
 	case project.App != "" && len(apps) == 1:
-		apps[0].Name = project.App
+		apps[0].Name, apps[0].Entry = project.App, project.Entry
 	default:
-		c, err := consumer(cmd.Context(), project.App, dir, project.siblings, nil, requireRuntime || len(apps) > 0, options)
+		c, err := consumer(cmd.Context(), project.App, filepath.Join(dir, project.Entry), project.siblings, nil, requireRuntime || len(apps) > 0, options)
 		switch {
 		case err == nil && len(apps) == 0:
 			return []typegen.Consumer{c}, project.File, nil
@@ -141,7 +141,7 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 			if err != nil {
 				return nil, "", fmt.Errorf("%s: %s: %w", label, app.Name, err)
 			}
-			paths[app.Name] = typegen.Path{Dir: p}
+			paths[app.Name] = typegen.Path{Dir: filepath.Join(p, app.Entry)}
 		}
 	}
 	group, reading := errgroup.WithContext(cmd.Context())
@@ -206,6 +206,7 @@ type EnclosingWorkspace struct {
 	File     string
 	Dir      string
 	App      string
+	Entry    string // the entry of App, if its path names one
 	Err      error
 	siblings map[string]typegen.Path
 }
@@ -250,10 +251,10 @@ func newWorkspace(file, root, dir string, apps []manifest.App, err error) Enclos
 		}
 		if p, err := clientDir(app.Path); err != nil {
 			continue
-		} else if p == dir {
-			ws.App = cmp.Or(ws.App, app.Name)
-		} else {
-			ws.siblings[app.Name] = typegen.Path{Dir: p}
+		} else if p != dir {
+			ws.siblings[app.Name] = typegen.Path{Dir: filepath.Join(p, app.Entry)}
+		} else if ws.App == "" {
+			ws.App, ws.Entry = app.Name, app.Entry
 		}
 	}
 	return ws
@@ -296,7 +297,7 @@ func consumer(ctx context.Context, name, dir string, paths map[string]typegen.Pa
 		source, err := typegen.ParseSource(arg)
 		path, isPath := source.Server.(typegen.Path)
 		replaced := slices.IndexFunc(declared, func(d typegen.Source) bool { return d.Declared && d.Alias == source.Alias })
-		own := replaced < 0 && isPath && clientutil.PathInside(path.Dir, dir) && !typegen.ContractOnly(path.Dir)
+		own := replaced < 0 && isPath && clientutil.PathInside(path.Dir, c.Dir) && !typegen.ContractOnly(path.Dir)
 		switch {
 		case err != nil:
 			return typegen.Consumer{}, fmt.Errorf("%s: %w", arg, err)

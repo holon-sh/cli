@@ -52,6 +52,8 @@ func TestRunPreparationFailures(t *testing.T) {
 		{name: "source changed", command: "deploy", wantBuilds: true, edit: "logic.ts"},
 		{name: "an app that does not start", command: "deploy", starts: true, files: map[string]string{"server.js": "throw new Error(\"no database\");\n"}, want: "no database"},
 		{name: "an app that does not start in dev", command: "dev", starts: true, files: map[string]string{"server.js": "throw new Error(\"no database\");\n"}, want: "no database"},
+		{name: "two entries", command: "deploy", files: map[string]string{"app.js": ""}, want: "rename the helper, or name the entry"},
+		{name: "two entries in dev", command: "dev", files: map[string]string{"app.js": ""}, want: "rename the helper, or name the entry"},
 		{name: "a server.json", command: "deploy", files: map[string]string{"server.json": "{}"}, want: "server.json is no longer read"},
 		{name: "a server.json in dev", command: "dev", files: map[string]string{"server.json": "{}"}, want: "server.json is no longer read"},
 		{name: "a member that Holon does not know", command: "deploy", files: map[string]string{"server.js": "// " + answering("alpha", `"egres":[]`) + "\n"}, want: "egres"},
@@ -1113,6 +1115,29 @@ func main() {
 	if _, requires := declared.Requires["data-store"]; !requires || declared.Egress == nil || len(declared.Egress) != 0 {
 		t.Fatalf("declared %+v", declared)
 	}
+}
+
+func TestDeployBuildsTheNamedEntry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root := t.TempDir()
+		testfiles.Write(t, root, pythonApp("orders", "orders", ""))
+		testfiles.Write(t, root, map[string]string{manifestFileName: "apps:\n- name: orders\n  path: orders/server.py\n", "orders/app.py": "helper = 1\n"})
+		h := newRunHarness(t)
+		builds := serveBuilds(t, h)
+		serveProduction(t, h)
+		h.start(t)
+		for _, args := range [][]string{{"--file", filepath.Join(root, manifestFileName)}, {"orders=" + filepath.Join(root, "orders/server.py")}} {
+			ok(t, executeCommand(t.Context(), append([]string{"deploy"}, args...), nil, nil, h.run))
+		}
+		if len(builds.calls) != 2 {
+			t.Fatalf("%d builds, want 2", len(builds.calls))
+		}
+		for _, build := range builds.calls {
+			if build.spec.Entry != "server.py" || build.files["app.py"] == nil {
+				t.Errorf("built %q of %d files", build.spec.Entry, len(build.files))
+			}
+		}
+	})
 }
 
 func TestDeployGoSourceApp(t *testing.T) {

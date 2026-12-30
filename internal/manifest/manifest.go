@@ -29,8 +29,12 @@ type App struct {
 	Name       string `json:"name" yaml:"name" jsonschema:"Unique app DNS label."`
 	Image      string `json:"image,omitempty" yaml:"image,omitempty" jsonschema:"SHA-256-pinned OCI image."`
 	Descriptor string `json:"descriptor,omitempty" yaml:"descriptor,omitempty" jsonschema:"Image apps only: relative path of the image's server.json, which declares its inputs, egress and the apps it requires."`
-	Path       string `json:"path,omitempty" yaml:"path,omitempty" jsonschema:"Relative source directory."`
+	Path       string `json:"path,omitempty" yaml:"path,omitempty" jsonschema:"Relative source directory, or the app's entry file in it."`
+	Entry      string `json:"-" yaml:"-"` // the entry file that Path named, relative to it
 }
+
+// Source is the app's entry file if its path named that, or else its folder.
+func (a App) Source() string { return filepath.Join(a.Path, a.Entry) }
 
 func CanonicalOrigin(raw string) (string, error) {
 	origin := strings.TrimSuffix(raw, "/")
@@ -91,13 +95,14 @@ func Read(file string) (Spec, error) {
 		for _, f := range []struct {
 			v   *string
 			msg string
-		}{{&a.Path, "path must be a relative directory"}, {&a.Descriptor, "descriptor must be a relative path"}} {
+		}{{&a.Path, "path must be relative"}, {&a.Descriptor, "descriptor must be a relative path"}} {
 			if filepath.IsAbs(*f.v) {
 				errs = append(errs, label+"."+f.msg)
 			} else if *f.v != "" {
 				*f.v = filepath.Join(filepath.Dir(file), *f.v)
 			}
 		}
+		a.Path, a.Entry = typegen.SplitSource(a.Path)
 	}
 	if len(errs) > 0 {
 		slices.Sort(errs)

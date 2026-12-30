@@ -209,11 +209,23 @@ func SourceEntry(root string) (string, error) {
 			return "", fmt.Errorf("server entry must be a regular file: %s", p)
 		}
 		if entry != "" {
-			return "", fmt.Errorf("keep exactly one server entry (found %s and %s)", entry, name)
+			return "", fmt.Errorf("keep exactly one server entry (found %s and %s): rename the helper, or name the entry in the app's path, as in path: ./%[2]s in holon.yaml", entry, name)
 		}
 		entry = name
 	}
 	return entry, nil
+}
+
+// SplitSource returns the folder of the app at p, and its entry if p names that file instead of the folder.
+func SplitSource(p string) (root, entry string) {
+	if !IsFile(p) {
+		return p, ""
+	}
+	root, entry = filepath.Dir(p), filepath.Base(p)
+	if filepath.Base(root) == "src" {
+		root, entry = filepath.Dir(root), "src/"+entry
+	}
+	return root, entry
 }
 
 func serverEntry(p string) (root, entry string, err error) {
@@ -233,10 +245,7 @@ func serverEntry(p string) (root, entry string, err error) {
 		if !info.Mode().IsRegular() {
 			return "", "", fmt.Errorf("server entry must be a regular file: %s", p)
 		}
-		root, entry = filepath.Dir(p), filepath.Base(p)
-		if filepath.Base(root) == "src" {
-			root, entry = filepath.Dir(root), "src/"+entry
-		}
+		root, entry = SplitSource(p)
 		if !slices.Contains(recipe.Entries, entry) {
 			return "", "", fmt.Errorf("%s is not a server entry: expected one of %s", p, strings.Join(recipe.Entries, ", "))
 		}
@@ -247,20 +256,22 @@ func serverEntry(p string) (root, entry string, err error) {
 	return root, filepath.ToSlash(entry), nil
 }
 
-// AppConsumer reads what the project in dir calls and, if it is an app, where its server is. Whether it is one is known from
-// the project's list of apps or from how holon dev finds them, so its source does not have to tell.
-func AppConsumer(name, dir string, app bool) (*Consumer, error) {
+// AppConsumer reads what the project at source calls and, if it is an app, where its server is. Whether it is one is known
+// from the project's list of apps or from how holon dev finds them, so its source does not have to tell.
+func AppConsumer(name, source string, app bool) (*Consumer, error) {
+	dir, entry := SplitSource(source)
 	targets, err := DeclaredTargets(dir)
 	if err != nil {
 		return nil, err
 	}
-	entry, err := SourceEntry(dir)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", dir, err)
+	if entry == "" {
+		if entry, err = SourceEntry(dir); err != nil {
+			return nil, fmt.Errorf("%s: %w", dir, err)
+		}
 	}
 	var own Path
 	if entry != "" && app {
-		own = Path{Dir: dir}
+		own = Path{Dir: source}
 	}
 	if len(targets) == 0 && own.Dir == "" {
 		return nil, nil

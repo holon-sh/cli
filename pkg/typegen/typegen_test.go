@@ -515,7 +515,7 @@ func TestResolveDocumentFindsServerSources(t *testing.T) {
 		"nested/src/main.py": pythonProvider, "both/server.py": pythonProvider, "none/package.json": "{}",
 	})
 	for p, want := range map[string]string{
-		"nested/src/app.py": "", "both": "found app.py and server.py", "none": "no server entry", "nested/src/main.py": "not a server entry", "missing": "no such file",
+		"nested/src/app.py": "", "both/app.py": "", "both": "(found app.py and server.py): rename the helper, or name the entry in the app's path, as in path: ./server.py in holon.yaml", "none": "no server entry", "nested/src/main.py": "not a server entry", "missing": "no such file",
 	} {
 		doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: filepath.Join(root, p)}}, Options{})
 		if want != "" {
