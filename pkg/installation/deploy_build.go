@@ -26,7 +26,7 @@ import (
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
-func deploySources(ctx context.Context, apps []manifestApp, deployed []protocol.App, snapDir string, upload *imageUpload) error {
+func deploySources(ctx context.Context, apps []manifestApp, deployed []protocol.App, snapDir string, upload *imageUpload, hint func(string, map[string]json.RawMessage) string) error {
 	sources, typed := map[string]*sourceBuild{}, map[string]bool{}
 	for i := range apps {
 		app := &apps[i]
@@ -107,7 +107,7 @@ func deploySources(ctx context.Context, apps []manifestApp, deployed []protocol.
 			src := sources[name]
 			group.Go(func() error {
 				defer upload.output.measure(name, "build and upload")()
-				return buildSourceApp(gctx, upload, src, docs, &mu)
+				return buildSourceApp(gctx, upload, src, docs, &mu, hint)
 			})
 		}
 		if err := group.Wait(); err != nil {
@@ -135,7 +135,26 @@ func deploySources(ctx context.Context, apps []manifestApp, deployed []protocol.
 	return checkExpectations(apps, published)
 }
 
-func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, docs map[string]*typegen.Document, mu *sync.Mutex) error {
+func (p manifestSpec) productionHint(app string, used map[string]json.RawMessage) string {
+	var deps []string
+	for _, name := range p.localProduction {
+		if len(used[name]) > 0 {
+			deps = append(deps, name)
+		}
+	}
+	if len(deps) == 0 {
+		return ""
+	}
+	slices.Sort(deps)
+	names := strings.Join(deps, ", ")
+	if p.implicitApps && p.defaultApp != "" {
+		deps = append(deps, p.defaultApp)
+	}
+	return fmt.Sprintf("\nhint: %s used production's contract for %s, not the local definition; add %s to your holon deploy command to deploy them together",
+		app, names, strings.Join(deps, " "))
+}
+
+func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, docs map[string]*typegen.Document, mu *sync.Mutex, hint func(string, map[string]json.RawMessage) string) error {
 	app := src.app
 	files, err := listSource(src.root, "")
 	if err != nil {
@@ -193,19 +212,23 @@ func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, 
 		err = upload.manager.send(ctx, upload.host, http.MethodPost, runtimecontract.BuildsPath, token, protocol.MIMEApplicationJSON, bytes.NewReader(body), int64(len(body)), 15*time.Minute, int64(3*typegen.MaxContractBytes+maxHTTPBody), &res)
 	}
 	buildDone()
-	if failure, ok := errors.AsType[*httpError](err); ok && failure.Message != "" {
-		return fmt.Errorf("build %s: %s\n%s", app.Name, failure.Message, strings.TrimSpace(failure.Output))
-	}
-	if err != nil {
-		return fmt.Errorf("build %s: %w", app.Name, err)
-	}
-	if res.ExitCode != 0 || res.Error != "" {
+	var detail string
+	switch {
+	case err != nil:
+		failure, ok := errors.AsType[*httpError](err)
+		if !ok || failure.Message == "" || strings.TrimSpace(failure.Output) == "" {
+			return fmt.Errorf("build %s: %w", app.Name, err)
+		}
+		detail = failure.Message + "\n" + strings.TrimSpace(failure.Output)
+	case res.ExitCode != 0 || res.Error != "":
 		out := strings.TrimSpace(res.Output)
-		detail := cmp.Or(res.Error, out, fmt.Sprintf("exit status %d", res.ExitCode))
+		detail = cmp.Or(res.Error, out, fmt.Sprintf("exit status %d", res.ExitCode))
 		if res.Error != "" && out != "" {
 			detail = res.Error + "\n" + out
 		}
-		return fmt.Errorf("build %s: %s", app.Name, detail)
+	}
+	if detail != "" {
+		return fmt.Errorf("build %s: %s%s", app.Name, detail, hint(app.Name, spec.Dependencies))
 	}
 	if res.Image == "" {
 		return fmt.Errorf("build %s: %w", app.Name, errMalformedResponse)

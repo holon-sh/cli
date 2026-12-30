@@ -49,6 +49,7 @@ var (
 type manifestSpec struct {
 	Origin            string
 	Apps              []manifestApp
+	localProduction   []string
 	discovered        []manifest.App
 	file              string
 	baseDir           string
@@ -267,6 +268,13 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 	declared = append(declared, externalApps(resolved.Apps, deployed, options.host == protocol.AdminHost)...)
 	if problems := protocol.Dependencies(declared); len(problems) != 0 {
 		return manifestSpec{}, errors.New(strings.Join(problems, "; "))
+	}
+	if options.host == protocol.AdminHost {
+		for _, name := range installedApps(resolved.Apps) {
+			if _, err := manifest.app(name); err == nil {
+				resolved.localProduction = append(resolved.localProduction, name)
+			}
+		}
 	}
 	for i := range resolved.Apps {
 		if app := &resolved.Apps[i]; app.resolved.Image != "" {
@@ -497,7 +505,7 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 		return protocol.AppsRequest{RequestID: strings.ToLower(rand.Text()), Apps: declarations(apps)}, nil
 	}
 
-	if err := deploySources(ctx, apps, deployed, parent, upload); err != nil {
+	if err := deploySources(ctx, apps, deployed, parent, upload, resolved.productionHint); err != nil {
 		return protocol.AppsRequest{}, err
 	}
 	return protocol.AppsRequest{RequestID: strings.ToLower(rand.Text()), Apps: declarations(apps)}, nil
@@ -594,41 +602,30 @@ func (u *imageUpload) destination(ctx context.Context, app, rejected string) (*r
 	defer u.mu.Unlock()
 	if u.grant.Registry == "" || rejected != "" && rejected == u.grant.Grant && !u.renewed {
 		var grant protocol.UploadGrant
-		var err error
 		if prefix := u.manager.info.ImageRepositoryPrefix; prefix != "" {
 			registry, repository, _ := strings.Cut(prefix, "/")
-			repositories := make(map[string]string, len(u.apps))
+			grant = protocol.UploadGrant{Registry: registry, Repositories: make(map[string]string, len(u.apps))}
 			for _, name := range u.apps {
-				repositories[name] = repository + "/" + name
+				grant.Repositories[name] = repository + "/" + name
 			}
-			grant = protocol.UploadGrant{Registry: registry, Repositories: repositories}
-		} else {
-			err = u.manager.Call(ctx, u.host, protocol.ToolUploadGrant, protocol.UploadRequest{Apps: u.apps}, &grant)
-		}
-		if err == nil {
-			registry, parseErr := url.Parse("//" + grant.Registry)
-			switch {
-			case parseErr != nil || registry.Host != grant.Registry || registry.Hostname() == "" ||
-				len(grant.Registry) > 253 || strings.TrimSpace(grant.Registry) != grant.Registry:
-				err = errors.New("upload grant has an invalid registry")
-			case grant.Grant != "" && !validToken(grant.Grant):
-				err = errors.New("upload grant is invalid")
-			default:
-				if i := slices.IndexFunc(u.apps, func(name string) bool { return !protocol.ValidRepository(grant.Repositories[name]) }); i >= 0 {
-					err = fmt.Errorf("upload grant has an invalid repository for %s", u.apps[i])
-				}
-			}
-		}
-		if err != nil {
+		} else if err := u.manager.Call(ctx, u.host, protocol.ToolUploadGrant, protocol.UploadRequest{Apps: u.apps}, &grant); err != nil {
 			return nil, grant, err
 		}
-		if u.grant.Registry != "" {
-			if grant.Registry != u.grant.Registry || !maps.Equal(grant.Repositories, u.grant.Repositories) {
-				return nil, grant, errors.New("upload destination changed during renewal")
-			}
-			u.renewed = true
+		registry, parseErr := url.Parse("//" + grant.Registry)
+		switch {
+		case parseErr != nil || registry.Host != grant.Registry || registry.Hostname() == "" ||
+			len(grant.Registry) > 253 || strings.TrimSpace(grant.Registry) != grant.Registry:
+			return nil, grant, errors.New("upload grant has an invalid registry")
+		case grant.Grant != "" && !validToken(grant.Grant):
+			return nil, grant, errors.New("upload grant is invalid")
 		}
-		u.grant = grant
+		if i := slices.IndexFunc(u.apps, func(name string) bool { return !protocol.ValidRepository(grant.Repositories[name]) }); i >= 0 {
+			return nil, grant, fmt.Errorf("upload grant has an invalid repository for %s", u.apps[i])
+		}
+		if u.grant.Registry != "" && (grant.Registry != u.grant.Registry || !maps.Equal(grant.Repositories, u.grant.Repositories)) {
+			return nil, grant, errors.New("upload destination changed during renewal")
+		}
+		u.renewed, u.grant = u.grant.Registry != "", grant
 	}
 	var credential auth.CredentialFunc
 	if u.grant.Grant != "" {

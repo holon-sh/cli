@@ -36,41 +36,88 @@ import (
 )
 
 func TestRunPreparationFailures(t *testing.T) {
-	t.Parallel()
+	const (
+		explicitHint = "alpha used production's contract for tasks, not the local definition; add tasks to your holon deploy command to deploy them together"
+		bareHint     = "alpha used production's contract for tasks, not the local definition; add tasks alpha to your holon deploy command to deploy them together"
+	)
 	for _, tc := range []struct {
-		name, command, pkg, prefix, edit, failure, want string
-		files                                           map[string]string
-		result                                          *runtimecontract.BuildResult
-		wantBuilds                                      bool
+		name, command, pkg, prefix, edit, failure, want, wantHint string
+		files                                                     map[string]string
+		apps                                                      []string
+		result                                                    *runtimecontract.BuildResult
+		wantBuilds, localTasks, bare, explicitSource              bool
 	}{
 		{name: "start script", command: "dev", pkg: `{"private":true,"main":"index.js"}`},
 		{name: "registry off", command: "deploy", prefix: "registry.example/apps"},
 		{name: "unsupported recipe", command: "deploy", files: map[string]string{"bun.lock": ""}},
-		{name: "contract diagnostic", command: "deploy", wantBuilds: true, result: &runtimecontract.BuildResult{ExitCode: 2, Error: "server.js: the server raised ValueError"}, want: "server.js: the server raised ValueError"},
-		{name: "build failure", command: "deploy", wantBuilds: true, failure: `{"error":{"code":"invalid_request","message":"the install or build failed: exit status 1"},"output":"npm error missing: fixture-package\n"}`, want: "npm error missing: fixture-package"},
-		{name: "type check", command: "deploy", wantBuilds: true, result: &runtimecontract.BuildResult{ExitCode: 2, Output: "server.js(1,7): error TS2322: Type 'string' is not assignable to type 'number'.\n"}, want: "server.js(1,7): error TS2322"},
+		{name: "contract diagnostic", command: "deploy", wantBuilds: true, apps: []string{"alpha"}, localTasks: true, wantHint: explicitHint, result: &runtimecontract.BuildResult{ExitCode: 2, Error: "server.js: the server raised ValueError"}, want: "server.js: the server raised ValueError"},
+		{name: "build failure", command: "deploy", wantBuilds: true, apps: []string{"alpha"}, localTasks: true, wantHint: explicitHint, failure: `{"error":{"code":"invalid_request","message":"the install or build failed: exit status 1"},"output":"npm error missing: fixture-package\n"}`, want: "npm error missing: fixture-package"},
+		{name: "build rejected", command: "deploy", wantBuilds: true, apps: []string{"alpha"}, localTasks: true, failure: `{"error":{"code":"forbidden","message":"permission denied"}}`, want: "permission denied"},
+		{name: "type check", command: "deploy", wantBuilds: true, explicitSource: true, localTasks: true, wantHint: explicitHint, result: &runtimecontract.BuildResult{ExitCode: 2, Output: "server.js(1,7): error TS2322: Type 'string' is not assignable to type 'number'.\n"}, want: "server.js(1,7): error TS2322"},
+		{name: "bare from app dir", command: "deploy", wantBuilds: true, bare: true, localTasks: true, wantHint: bareHint, result: &runtimecontract.BuildResult{ExitCode: 2, Output: "error\n"}, want: "build alpha: error"},
+		{name: "deployed together", command: "deploy", wantBuilds: true, apps: []string{"tasks", "alpha"}, localTasks: true, result: &runtimecontract.BuildResult{ExitCode: 2, Output: "error\n"}, want: "build alpha: error"},
+		{name: "external dependency", command: "deploy", wantBuilds: true, apps: []string{"alpha"}, result: &runtimecontract.BuildResult{ExitCode: 2, Output: "error\n"}, want: "build alpha: error"},
 		{name: "source changed", command: "deploy", wantBuilds: true, edit: "logic.ts"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+			if !tc.bare {
+				t.Parallel()
+			}
 			synctest.Test(t, func(t *testing.T) {
-				root := t.TempDir()
-				testfiles.Write(t, root, map[string]string{"package.json": cmp.Or(tc.pkg, sourcePackage), "server.js": `export const mcp = 1`})
-				testfiles.Write(t, root, tc.files)
+				root := must(filepath.EvalSymlinks(t.TempDir()))(t)
+				appDir, args := root, []string{tc.command, "alpha=" + root}
 				h := newRunHarness(t)
 				builds := serveBuilds(t, h)
-				builds.failure, builds.result = tc.failure, tc.result
-				if tc.edit != "" {
-					builds.duringBuild = func() { testfiles.Write(t, root, map[string]string{tc.edit: "edited"}) }
+				builds.failure = tc.failure
+				if tc.result != nil {
+					builds.resultByApp = map[string]*runtimecontract.BuildResult{"alpha": tc.result}
 				}
-				h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
-					writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}, ImageRepositoryPrefix: tc.prefix})
-				})
-				h.control.on(func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, protocol.SessionResponse{}) }, protocol.ToolGetSession)
+				if len(tc.apps) != 0 || tc.bare || tc.explicitSource {
+					appDir = filepath.Join(root, "alpha")
+					manifest := "apps:\n"
+					if !tc.explicitSource {
+						manifest += "  - name: alpha\n    path: alpha\n"
+					}
+					if tc.localTasks {
+						testfiles.Write(t, root, pythonApp("tasks", "tasks", ""))
+						manifest += "  - name: tasks\n    path: tasks\n"
+					}
+					testfiles.Write(t, root, map[string]string{manifestFileName: manifest, "alpha/server.json": serverJSON("alpha", `"requires":{"tasks":{}}`)})
+					serveProduction(t, h, protocol.App{Name: "tasks", Image: "registry.example/tasks@sha256:" + strings.Repeat("a", 64), Port: 3000})
+					h.control.onMatch(map[string]string{"session": protocol.ProductionName, "app": "tasks"}, func(w http.ResponseWriter, _ *http.Request) {
+						writeJSON(w, json.RawMessage(servedContract))
+					}, protocol.ToolGetAppContract)
+					switch {
+					case tc.bare:
+						args = []string{"deploy"}
+					case tc.explicitSource:
+						args = []string{"deploy", "--file", filepath.Join(root, manifestFileName), "alpha=" + appDir}
+					default:
+						args = append([]string{"deploy", "--file", filepath.Join(root, manifestFileName)}, tc.apps...)
+					}
+				} else {
+					h.control.on(func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, protocol.SessionResponse{}) }, protocol.ToolGetSession)
+				}
+				testfiles.Write(t, appDir, map[string]string{"package.json": cmp.Or(tc.pkg, sourcePackage), "server.js": `export const mcp = 1`})
+				testfiles.Write(t, appDir, tc.files)
+				if tc.edit != "" {
+					builds.duringBuild = func() { testfiles.Write(t, appDir, map[string]string{tc.edit: "edited"}) }
+				}
+				if tc.prefix != "" {
+					h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
+						writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}, ImageRepositoryPrefix: tc.prefix})
+					})
+				}
 				h.start(t)
+				if tc.bare {
+					t.Chdir(appDir)
+				}
 				var stderr bytes.Buffer
-				if err := executeCommand(t.Context(), []string{tc.command, "alpha=" + root}, nil, &stderr, h.run); err == nil || tc.want != "" && !strings.Contains(err.Error(), tc.want) {
-					t.Fatalf("error=%v stderr=%q, want %q", err, stderr.String(), tc.want)
+				err := executeCommand(t.Context(), args, nil, &stderr, h.run)
+				if err == nil || tc.want != "" && !strings.Contains(err.Error(), tc.want) ||
+					tc.wantHint != "" && !strings.Contains(err.Error(), tc.wantHint) ||
+					tc.wantHint == "" && strings.Contains(err.Error(), "\nhint:") {
+					t.Fatalf("error=%v stderr=%q, want %q hint=%q", err, stderr.String(), tc.want, tc.wantHint)
 				}
 				builds.mu.Lock()
 				defer builds.mu.Unlock()
