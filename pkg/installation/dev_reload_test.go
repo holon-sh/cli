@@ -1230,6 +1230,36 @@ func TestDevBuildsWhatASaveCallsFor(t *testing.T) {
 	}
 }
 
+func TestDevRetriesAnAppThatFailsWhileOneItUsesRestarts(t *testing.T) {
+	caller := func(name string) map[string]string {
+		files := pythonApp(name, name, `"requires":{"linear":{}}`)
+		files[name+"/server.py"] = "import mcp\n"
+		files[name+"/pyproject.toml"] += "dependencies = [\"holon-sh\"]\n"
+		return files
+	}
+	withReload(t, true, []map[string]string{caller("beta"), caller("gamma"), {
+		manifestFileName: gammaManifest + betaApp, "alpha/server.json": serverJSON("alpha", `"requires":{"beta":{}}`),
+	}}, func(t *testing.T, f *reloadFixture) {
+		f.update(func() {
+			f.outside = strings.ReplaceAll(servedContract, `"lookup"`, `"lookup_outside"`)
+			f.runs = func(s sentSource) bool {
+				if s.App != "alpha" || hasClient(f.running["beta"].files, "holon/apps/linear", "lookup_outside") {
+					return true
+				}
+				f.mu.Unlock()
+				time.Sleep(5 * time.Second) // gamma starts, and beta restarts with the new types of linear
+				f.mu.Lock()
+				return false
+			}
+		})
+		f.save(map[string]string{"alpha/tools.py": "second", "gamma/tools.py": "second"}, "alpha: ready")
+		f.watching()
+		if stderr := f.stderr.String(); strings.Contains(stderr, "failed") {
+			t.Fatalf("stderr=%q", stderr)
+		}
+	})
+}
+
 func TestDevShowsReloadDetailsOnlyWhenVerbose(t *testing.T) {
 	withReload(t, true, nil, func(t *testing.T, f *reloadFixture) {
 		f.save(map[string]string{"alpha/tools.py": "second"}, "alpha: ready")

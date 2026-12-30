@@ -711,7 +711,8 @@ func (d *devLoop) sync(ctx context.Context) error {
 						deferred[app.Name] = err
 					} else if restarted {
 						for _, user := range d.manifest.Apps {
-							if d.failed[user.Name] && slices.Contains(user.uses(), app.Name) {
+							// A busy app may yet fail because of what ran before this restart.
+							if (d.failed[user.Name] || busy[user.Name]) && slices.Contains(user.uses(), app.Name) {
 								invalidate(user.Name)
 							}
 						}
