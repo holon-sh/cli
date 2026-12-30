@@ -352,7 +352,8 @@ type pythonEvent struct {
 	PayloadSchema json.RawMessage `json:"payloadSchema"`
 }
 
-var pythonIndex = parseTemplate(`from collections.abc import Mapping as _Mapping
+var pythonIndex = parseTemplate(`# mypy: disable-error-code=attr-defined
+from collections.abc import Mapping as _Mapping
 from typing import TypeAlias as _TypeAlias
 from typing import overload as _Overload
 
