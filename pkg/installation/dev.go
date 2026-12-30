@@ -333,9 +333,6 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 	}
 	defer func() { cancel(); background.Wait() }()
 	for ctx.Err() == nil {
-		if err := d.manager.authorizeOperation(ctx, d.session); err != nil {
-			return err
-		}
 		if d.rollout {
 			ready, err := SessionReady(d.session)
 			if err != nil {
