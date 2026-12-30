@@ -367,10 +367,12 @@ func TestAppCommands(t *testing.T) {
 				return
 			}
 			if input.Revision != "" {
-				removed := protocol.SessionResponse{Name: input.Session, Revision: "3", Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}}}
+				removed := protocol.SessionResponse{Name: input.Session, Revision: "3", Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionFalse, Reason: protocol.ReasonProgressDeadline}}}
+				removed.Apps, removed.Releases = []protocol.App{{Name: "hf", Inherited: true}}, []protocol.InstalledRelease{{Name: "hf", Installed: &protocol.App{Name: "hf"}}}
 				if hookFailure != "" {
 					removed.Operation = &protocol.LifecycleOperation{ID: "remove"}
 					removed.Lifecycle = &protocol.LifecycleStatus{ID: "remove", Phase: protocol.PhaseFailed, Hook: "pre-delete", Message: hookFailure}
+					removed.Releases = []protocol.InstalledRelease{{Name: "chat", Installed: &protocol.App{Name: "chat"}}}
 				}
 				writeJSON(w, sessionAnswer{removed, died})
 				return
