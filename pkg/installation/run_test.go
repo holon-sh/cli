@@ -52,6 +52,8 @@ func TestRunPreparationFailures(t *testing.T) {
 		{name: "source changed", command: "deploy", wantBuilds: true, edit: "logic.ts"},
 		{name: "an app that does not start", command: "deploy", starts: true, files: map[string]string{"server.js": "throw new Error(\"no database\");\n"}, want: "no database"},
 		{name: "an app that does not start in dev", command: "dev", starts: true, files: map[string]string{"server.js": "throw new Error(\"no database\");\n"}, want: "no database"},
+		{name: "a server.json", command: "deploy", files: map[string]string{"server.json": "{}"}, want: "server.json is no longer read"},
+		{name: "a server.json in dev", command: "dev", files: map[string]string{"server.json": "{}"}, want: "server.json is no longer read"},
 		{name: "a member that Holon does not know", command: "deploy", files: map[string]string{"server.js": "// " + answering("alpha", `"egres":[]`) + "\n"}, want: "egres"},
 		{name: "a member of the wrong type", command: "dev", files: map[string]string{"server.js": "// " + answering("alpha", `"egress":{}`) + "\n"}, want: "egress"},
 		{name: "egress to a setting that is not declared", command: "deploy", files: map[string]string{"server.js": "// " + answering("alpha", `"egress":[{"host":"{HOST}","ports":[443]}]`) + "\n"}, want: "egress hosts may name only declared, non-secret inputs"},

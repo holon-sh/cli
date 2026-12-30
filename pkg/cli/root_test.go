@@ -124,10 +124,6 @@ func serverOf(name, holon string) string {
 		strings.Replace(pythonServer, "'example.com/orders', version='1.0.0', description='Orders'", "'example.com/"+name+"', version='1.0.0', description='App', extensions=[Declared()]", 1)
 }
 
-func descriptor(name, holon string) string {
-	return `{"name":"example.com/` + name + `","version":"1.0.0","description":"App","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{` + holon + `}}}}`
-}
-
 func TestProjectRunsForEachApp(t *testing.T) {
 	root := tempDir(t)
 	goMod, goSum := testfiles.Read(t, "../..", "go.mod"), testfiles.Read(t, "../..", "go.sum")
@@ -459,11 +455,9 @@ func TestBindings(t *testing.T) {
 	root := tempDir(t)
 	t.Chdir(root)
 	testfiles.Write(t, root, map[string]string{
-		"holon.yaml":         "apps:\n- {name: db, path: db, mount: /db}\n- {name: orders, path: orders}\n- {name: consumer, path: consumer}\n",
-		"db/server.json":     descriptor("db", ""),
-		"db/server.py":       bindingServer,
-		"orders/server.json": ordersDescriptor,
-		"orders/server.py":   pythonServer,
+		"holon.yaml":       "apps:\n- {name: db, path: db, mount: /db}\n- {name: orders, path: orders}\n- {name: consumer, path: consumer}\n",
+		"db/server.py":     bindingServer,
+		"orders/server.py": pythonServer,
 	})
 	for _, tc := range []struct {
 		name, uses, wantErr string
@@ -601,7 +595,8 @@ func TestCheckValidatesManifest(t *testing.T) {
 		{"duplicate app names", "holon.yaml", "apps:\n- name: orders\n  path: orders\n- name: orders\n  path: orders\n  mount: /other\n", ".name", false},
 		{"invalid mount", "holon.yaml", "apps:\n- name: orders\n  path: orders\n  mount: bad\n", "mount", false},
 		{"empty manifest", "holon.yaml", "{}\n", "origin or at least one app", false},
-		{"custom -f valid path manifest", "custom.yaml", "apps:\n- name: orders\n  path: orders\n", "", true},
+		{"custom -f valid path manifest", "custom.yaml", "apps:\n- name: orders\n  path: source\n", "", true},
+		{"a server.json beside a source app", "holon.yaml", "apps:\n- name: orders\n  path: orders\n", "server.json is no longer read", false},
 		{"valid image-only manifest", "holon.yaml", "apps:\n- name: orders\n  image: " + validDigest + "\n  descriptor: orders/server.json\n", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -610,6 +605,7 @@ func TestCheckValidatesManifest(t *testing.T) {
 				tc.file:              tc.manifest,
 				"orders/server.py":   pythonServer,
 				"orders/server.json": ordersDescriptor,
+				"source/server.py":   pythonServer,
 			})
 			args := []string{"check", root}
 			if tc.flagFile {

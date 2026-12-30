@@ -241,6 +241,9 @@ func serverEntry(p string) (root, entry string, err error) {
 			return "", "", fmt.Errorf("%s is not a server entry: expected one of %s", p, strings.Join(recipe.Entries, ", "))
 		}
 	}
+	if file := filepath.Join(root, "server.json"); IsFile(file) {
+		return "", "", fmt.Errorf("%s is no longer read: move what it declares into the app's constructor and delete the file", file)
+	}
 	return root, filepath.ToSlash(entry), nil
 }
 

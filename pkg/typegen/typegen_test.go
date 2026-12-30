@@ -528,6 +528,30 @@ func TestResolveDocumentFindsServerSources(t *testing.T) {
 	}
 }
 
+// The egress in a server.json that nothing reads would not limit the app.
+func TestSourceAppsWithAServerJSONDoNotStart(t *testing.T) {
+	root := t.TempDir()
+	options := Options{Run: func(context.Context, string, string, string, []string, io.Writer) error {
+		t.Error("the app was started")
+		return nil
+	}}
+	for app, entry := range map[string]string{"python": "app.py", "typescript": "src/app.ts", "go": "app.go"} {
+		dir := filepath.Join(root, app)
+		testfiles.Write(t, dir, map[string]string{entry: "", "server.json": "{}"})
+		want := filepath.Join(dir, "server.json") + " is no longer read: move what it declares into the app's constructor and delete the file"
+		for _, p := range []string{dir, filepath.Join(dir, entry)} {
+			_, declared := Descriptor(t.Context(), p, options)
+			_, resolved := ResolveDocument(t.Context(), Source{Server: Path{Dir: p}}, options)
+			_, checked := Findings(t.Context(), Path{Dir: p}, options)
+			for _, err := range []error{declared, resolved, checked} {
+				if err == nil || err.Error() != want {
+					t.Errorf("%s: err = %v, want %q", p, err, want)
+				}
+			}
+		}
+	}
+}
+
 func TestDeclaredTargetsAndImports(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -812,6 +836,7 @@ func TestResolveDocumentReadsCommittedContracts(t *testing.T) {
 		{name: "a Go server without go installed", source: "server.go", files: map[string]string{"server.go": "package main\n", ContractFile: contract}, noGo: true, want: "lookup"},
 		{name: "a contract beside two servers", source: ".", files: map[string]string{"server.py": pythonProvider, "server.ts": "export default {};\n", ContractFile: contract}, want: "exactly one server entry"},
 		{name: "a directory with only a contract", source: ".", files: map[string]string{ContractFile: contract}, want: "lookup"},
+		{name: "a contract beside the server.json of an image", source: ".", files: map[string]string{ContractFile: contract, "server.json": "{}"}, want: "lookup"},
 		{name: "a contract file", source: "custom.json", files: map[string]string{"custom.json": contract}, want: "lookup"},
 		{name: "a contract file without a contract", source: "custom.json", files: map[string]string{"custom.json": `{"identity":{"name":"example.com/broken","version":"1.0.0"}}`}, want: "has no contract"},
 		{name: "an OpenAPI document named like a contract", source: ContractFile, files: map[string]string{ContractFile: openAPI}, want: "getPet"},
