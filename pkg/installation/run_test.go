@@ -267,7 +267,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 			rolloutFailure, failedOperation = sc.name, sc.operation
 			mu.Unlock()
 			output.Reset()
-			if err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath}, &output, nil, h.run); err == nil || !strings.Contains(err.Error(), sc.msg) {
+			if err := executeCommand(t.Context(), []string{"deploy", "--file", manifestPath, "hosted=https://mcp.example/" + sc.operation, "prod"}, &output, nil, h.run); err == nil || !strings.Contains(err.Error(), sc.msg) {
 				t.Fatalf("%s: rollout result: %v", sc.name, err)
 			}
 			if output.Len() != 0 {
@@ -353,7 +353,8 @@ func TestConcurrentProductionChanges(t *testing.T) {
 						w.WriteHeader(tc.status)
 						writeJSON(w, session)
 						replace(tc.changed, app(tc.changed, "concurrent"))
-						session.Operation, session.Conditions = nil, []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}}
+						session.Operation, session.Lifecycle = &protocol.LifecycleOperation{ID: "concurrent"}, &protocol.LifecycleStatus{ID: "concurrent", Phase: protocol.PhaseFailed}
+						session.Conditions = []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}}
 					}, protocol.ToolUpdateSession)
 					h.start(t)
 					stderr := &observedOutput{onWrite: func(text string) {
@@ -585,7 +586,7 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					case "JSON":
 						created.Apps = append(created.Apps, protocol.App{Name: "agent"})
 					case "ready":
-						created.Apps = append(created.Apps, protocol.App{Name: "inherited", Inherited: true, Image: "registry.example/inherited:v1"})
+						created.Apps = append(created.Apps, protocol.App{Name: "other"}, protocol.App{Name: "inherited", Inherited: true, Image: "registry.example/inherited:v1"})
 					}
 					writeJSON(w, created)
 				}, protocol.ToolCreateSession)
@@ -598,7 +599,7 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					ready.Conditions = []protocol.Condition{{Type: protocol.ConditionReady, Status: "True"}}
 					switch tc.name {
 					case "ready":
-						ready.Apps = append(slices.Clone(created.Apps[:1]), protocol.App{Name: "inherited", Inherited: true, Image: "registry.example/inherited:v2"})
+						ready.Apps = append(slices.Clone(created.Apps[:1]), protocol.App{Name: "other", Mount: "/changed"}, protocol.App{Name: "inherited", Inherited: true, Image: "registry.example/inherited:v2"})
 						if toolArgs(r)["revision"] == "1" {
 							ready.Revision, ready.Operation = "2", &protocol.LifecycleOperation{ID: "pre-deploy"}
 							ready.Lifecycle = &protocol.LifecycleStatus{ID: "pre-deploy", Hook: "pre-deploy", App: "echo"}

@@ -54,13 +54,14 @@ type reloadFixture struct {
 	stop                       func() error
 	mu                         sync.Mutex
 	ready, ambiguous, failSave bool
+	replacesPods               bool
 	intercept                  http.HandlerFunc // runs before decoding the next sync request
 	reload                     http.HandlerFunc // answers the next sync request after decoding
 	runs                       func(sentSource) bool
 	outage                     map[string]bool
 	outside                    string
 	updates, creates, revision int
-	served                     []protocol.App
+	served, rolledOut          []protocol.App
 	changed                    chan struct{}
 	reads, contracts           int
 	lastRead, unready          string
@@ -149,11 +150,17 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 	}, protocol.ToolGetAppContract)
 	session := func() protocol.SessionResponse {
 		condition := protocol.Condition{Type: protocol.ConditionReady, Status: "True", Reason: "Ready"}
-		if !f.ready {
+		if f.ready {
+			f.rolledOut = f.served
+		} else {
 			condition = protocol.Condition{Type: protocol.ConditionReady, Status: "False", Reason: cmp.Or(f.unready, "Provisioning")}
 		}
+		releases := make([]protocol.InstalledRelease, len(f.rolledOut))
+		for i, app := range f.rolledOut {
+			releases[i] = protocol.InstalledRelease{Name: app.Name, Installed: &app}
+		}
 		return protocol.SessionResponse{
-			Name: "gentle-otter-482", UID: sessionUID, Apps: f.served, Revision: strconv.Itoa(f.revision),
+			Name: "gentle-otter-482", UID: sessionUID, Apps: f.served, Releases: releases, Revision: strconv.Itoa(f.revision),
 			Endpoints: []protocol.SessionEndpoint{{Name: "alpha"}}, Conditions: []protocol.Condition{condition},
 		}
 	}
@@ -180,7 +187,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 		case tool == protocol.ToolCreateSession:
 			f.creates++
 			f.served = append(input.Apps, protocol.App{Name: "linear", Inherited: true, Remote: &protocol.Remote{URL: "https://linear.example/mcp"}})
-			f.running = map[string]sentSource{}
+			f.running, f.ready = map[string]sentSource{}, f.ready && !f.replacesPods
 			if f.ambiguous {
 				panic(http.ErrAbortHandler)
 			}
@@ -1185,6 +1192,34 @@ func TestDevStartsASessionThatRecovers(t *testing.T) {
 		f.update(func() { f.ready = true })
 		f.await(time.Second, func() bool { return strings.Contains(f.stdout.String(), "\nReady\n") })
 	})
+}
+
+func TestDetachedDevUpdatesASession(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		change     func(*reloadFixture)
+		sent       int
+	}{
+		{"where another app can't start", "<nil>", func(f *reloadFixture) { f.ready, f.unready = false, protocol.ReasonProgressDeadline }, 1},
+		{"where its own app can't start", "session failed: ProgressDeadlineExceeded", func(f *reloadFixture) {
+			f.ready, f.unready, f.rolledOut = false, protocol.ReasonProgressDeadline, nil
+		}, 0},
+		{"that replaces the pod of its own app", "context canceled", func(f *reloadFixture) { f.replacesPods = true }, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withReload(t, true, nil, func(t *testing.T, f *reloadFixture) {
+				ok(t, f.stop())
+				before := len(f.reloadRequests())
+				f.update(func() { tc.change(f) })
+				f.start("--detach", "--session", "gentle-otter-482")
+				time.Sleep(10 * time.Second)
+				synctest.Wait()
+				if err, sent := f.stop(), len(f.reloadRequests())-before; fmt.Sprint(err) != tc.want || sent != tc.sent {
+					t.Fatalf("sources sent = %d, error = %v; want %d, %s", sent, err, tc.sent, tc.want)
+				}
+			})
+		})
+	}
 }
 
 func TestDevPreDeployHookAndBindings(t *testing.T) {

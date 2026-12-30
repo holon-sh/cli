@@ -181,7 +181,14 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 		return err
 	}
 	if request.TTLSeconds != nil {
-		ready, err := waitSessionReady(ctx, manager, dev.session, config.output)
+		names := make([]string, len(request.Apps))
+		for i, app := range request.Apps {
+			names[i] = app.Name
+		}
+		ready := dev.session
+		if settled, _ := SessionReady(stored); settled || !rolledOut(ready, names) {
+			ready, err = waitSessionReady(ctx, manager, ready, config.output, names...)
+		}
 		if err == nil {
 			dev.session = ready
 			err = dev.start(ctx)
@@ -375,6 +382,16 @@ func scopedApps(names []string, apps []protocol.App) []protocol.App {
 	return slices.DeleteFunc(ownApps(apps), func(a protocol.App) bool { return !slices.Contains(names, a.Name) })
 }
 
+func rolledOut(session protocol.SessionResponse, names []string) bool {
+	var installed []protocol.App
+	for _, release := range session.Releases {
+		if release.Installed != nil {
+			installed = append(installed, *release.Installed)
+		}
+	}
+	return len(protocol.ChangedApps(scopedApps(names, installed), scopedApps(names, session.Apps))) == 0
+}
+
 // waitSessionReady fails if another deploy replaces the named apps, or any of the session's own apps when none are named.
 func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.SessionResponse, output *progressOutput, apps ...string) (protocol.SessionResponse, error) {
 	defer output.measure(accepted.Name, "rollout")()
@@ -385,12 +402,13 @@ func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.Se
 	}
 	expected := scope(accepted.Apps)
 	for {
-		replaced := len(protocol.ChangedApps(scope(session.Apps), expected)) != 0
-		if accepted.Operation != nil && session.Operation != nil {
-			replaced = session.Operation.ID != accepted.Operation.ID
-		}
+		ours := accepted.Operation != nil && session.Operation != nil && session.Operation.ID == accepted.Operation.ID
+		replaced := !ours && len(protocol.ChangedApps(scope(session.Apps), expected)) != 0
 		if session.UID != accepted.UID || session.Generation < accepted.Generation || replaced {
 			return session, errors.New("deployment was superseded")
+		}
+		if accepted.Operation != nil && !ours {
+			return session, nil
 		}
 		reportSessionProgress(session, output, true)
 		if err := manager.authorizeOperation(ctx, session); err != nil {
