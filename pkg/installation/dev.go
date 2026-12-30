@@ -518,7 +518,7 @@ func (d *devLoop) apply(ctx context.Context) (bool, bool, error) {
 		d.unlock = func() {}
 		return false, false, err
 	}
-	request, err := uploadManifest(ctx, resolved, d.session.Apps, d.buildOptions)
+	request, err := uploadManifest(ctx, resolved, d.session, d.buildOptions)
 	if err == nil {
 		err = d.update(ctx, request)
 	}
@@ -664,7 +664,7 @@ func (d *devLoop) build(ctx context.Context, app manifestApp) (restarted bool, e
 	}
 	for _, name := range app.packages() {
 		if _, read := d.contracts[name]; !read {
-			document, err := d.manager.installedDocument(ctx, d.session.Apps, name, d.HTTPClient)
+			document, err := d.manager.installedDocument(ctx, d.session, name, d.HTTPClient)
 			if err != nil {
 				return false, fmt.Errorf("%s: %w", name, err)
 			}

@@ -738,11 +738,19 @@ func serveProduction(t *testing.T, h *runHarness, deployed ...protocol.App) *[]p
 			return
 		}
 		writeJSON(w, protocol.SessionResponse{
-			Name: protocol.ProductionName, UID: "production-uid", Apps: deployed, Generation: 1, Revision: "1",
+			Name: protocol.ProductionName, UID: "production-uid", Apps: protocol.WritableApps(deployed), Releases: releasesOf(deployed), Generation: 1, Revision: "1",
 			Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: protocol.ConditionTrue}},
 		})
 	}, protocol.ToolGetSession, protocol.ToolUpdateSession)
 	return &deployed
+}
+
+// releasesOf is the releases that Holon reports beside a session's apps, which come without their Release.
+func releasesOf(apps []protocol.App) (releases []protocol.InstalledRelease) {
+	for _, app := range apps {
+		releases = append(releases, protocol.InstalledRelease{Name: app.Name, Installed: &app})
+	}
+	return releases
 }
 
 // deployedIndex reads the index that image, an app's image in the registry, names.

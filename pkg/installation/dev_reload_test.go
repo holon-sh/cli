@@ -153,7 +153,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 			condition = protocol.Condition{Type: protocol.ConditionReady, Status: "False", Reason: cmp.Or(f.unready, "Provisioning")}
 		}
 		return protocol.SessionResponse{
-			Name: "gentle-otter-482", UID: sessionUID, Apps: f.served, Revision: strconv.Itoa(f.revision),
+			Name: "gentle-otter-482", UID: sessionUID, Apps: protocol.WritableApps(f.served), Releases: releasesOf(f.served), Revision: strconv.Itoa(f.revision),
 			Endpoints: []protocol.SessionEndpoint{{Name: "alpha"}}, Conditions: []protocol.Condition{condition},
 		}
 	}

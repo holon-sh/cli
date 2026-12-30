@@ -461,7 +461,8 @@ func pathAppConsumer(app manifestApp) (*typegen.Consumer, error) {
 	return c, nil
 }
 
-func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []protocol.App, options buildOptions) (_ protocol.AppsRequest, err error) {
+func uploadManifest(ctx context.Context, resolved manifestSpec, session protocol.SessionResponse, options buildOptions) (_ protocol.AppsRequest, err error) {
+	deployed := session.Apps
 	apps := slices.Clone(resolved.Apps)
 	names := make([]string, len(apps))
 	for i, app := range apps {
@@ -504,7 +505,7 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 		return protocol.AppsRequest{RequestID: strings.ToLower(rand.Text()), Apps: declarations(apps)}, nil
 	}
 
-	if err := deploySources(ctx, apps, deployed, parent, upload); err != nil {
+	if err := deploySources(ctx, apps, session, parent, upload); err != nil {
 		return protocol.AppsRequest{}, err
 	}
 	return protocol.AppsRequest{RequestID: strings.ToLower(rand.Text()), Apps: declarations(apps)}, nil

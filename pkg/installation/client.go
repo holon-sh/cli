@@ -712,7 +712,7 @@ func (config ClientConfig) AppContracts(manifestFile string) (typegen.AppContrac
 			production, err = manager.Session(ctx, protocol.ProductionName)
 		}
 		if err == nil {
-			doc, err = manager.installedDocument(ctx, production.Apps, app, config.HTTPClient)
+			doc, err = manager.installedDocument(ctx, production, app, config.HTTPClient)
 		}
 		switch {
 		case HTTPStatus(err) == http.StatusNotFound:
@@ -729,12 +729,15 @@ func (config ClientConfig) AppContracts(manifestFile string) (typegen.AppContrac
 	}
 }
 
-func (m *Client) installedDocument(ctx context.Context, apps []protocol.App, name string, registry *http.Client) (*typegen.Document, error) {
-	i := slices.IndexFunc(apps, func(app protocol.App) bool { return app.Name == name && app.Binding })
-	if i < 0 {
+func (m *Client) installedDocument(ctx context.Context, session protocol.SessionResponse, name string, registry *http.Client) (*typegen.Document, error) {
+	if !slices.ContainsFunc(session.Apps, func(app protocol.App) bool { return app.Name == name && app.Binding }) {
 		return m.appDocument(ctx, protocol.ProductionName, name)
 	}
-	if release := apps[i].Release; release != nil && release.Name != "" {
+	i := slices.IndexFunc(session.Releases, func(r protocol.InstalledRelease) bool {
+		return r.Name == name && r.Installed != nil && r.Installed.Release != nil && r.Installed.Release.Name != ""
+	})
+	if i >= 0 {
+		release := session.Releases[i].Installed.Release
 		source := typegen.Source{Server: typegen.Registry{Name: release.Name, Version: release.Version}}
 		document, err := typegen.ResolveDocument(ctx, source, typegen.Options{HTTPClient: registry})
 		if !errors.Is(err, clientutil.StatusError(http.StatusNotFound)) {

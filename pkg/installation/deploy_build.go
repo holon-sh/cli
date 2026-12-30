@@ -26,7 +26,7 @@ import (
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
-func deploySources(ctx context.Context, apps []manifestApp, deployed []protocol.App, snapDir string, upload *imageUpload) error {
+func deploySources(ctx context.Context, apps []manifestApp, session protocol.SessionResponse, snapDir string, upload *imageUpload) error {
 	sources, typed := map[string]*sourceBuild{}, map[string]bool{}
 	for i := range apps {
 		app := &apps[i]
@@ -73,10 +73,10 @@ func deploySources(ctx context.Context, apps []manifestApp, deployed []protocol.
 	}
 	maps.Copy(docs, inspected)
 	for _, name := range installedApps(apps) {
-		if !needed[name] && slices.ContainsFunc(deployed, func(a protocol.App) bool { return !a.Inherited && !a.Binding && a.Name == name }) {
+		if !needed[name] && slices.ContainsFunc(session.Apps, func(a protocol.App) bool { return !a.Inherited && !a.Binding && a.Name == name }) {
 			continue
 		}
-		doc, err := upload.manager.installedDocument(ctx, deployed, name, upload.HTTPClient)
+		doc, err := upload.manager.installedDocument(ctx, session, name, upload.HTTPClient)
 		if HTTPStatus(err) == http.StatusNotFound {
 			return fmt.Errorf("%s is neither an app in this project nor on the installation; declare it in holon.yaml or add it to the installation", name)
 		}

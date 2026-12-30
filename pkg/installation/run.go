@@ -163,7 +163,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 			return err
 		}
 	}
-	request, err := uploadManifest(ctx, resolved, stored.Apps, options)
+	request, err := uploadManifest(ctx, resolved, stored, options)
 	if err != nil {
 		return err
 	}
@@ -305,7 +305,7 @@ func runDeploy(ctx context.Context, stdout io.Writer, config commandConfig) erro
 	if err != nil {
 		return err
 	}
-	desired, err := uploadManifest(ctx, resolved, current.Apps, options)
+	desired, err := uploadManifest(ctx, resolved, current, options)
 	if err != nil {
 		return err
 	}
