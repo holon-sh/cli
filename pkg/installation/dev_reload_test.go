@@ -716,63 +716,35 @@ func TestDevSavesCostLittle(t *testing.T) {
 			})
 		})
 	})
-	t.Run("transitive dependencies and shared external contracts stay ordered", func(t *testing.T) {
-		pyClient := func(name, requires string) map[string]string {
-			m := pythonApp(name, name, requires)
-			m[name+"/server.py"] = "import mcp\n"
-			m[name+"/pyproject.toml"] += "dependencies = [\"holon-sh\"]\n"
-			return m
+	t.Run("apps that call an app outside the project never run against a superseded read of it", func(t *testing.T) {
+		client := func(name string) map[string]string {
+			files := pythonApp(name, name, `"requires":{"linear":{}}`)
+			files[name+"/server.py"] = "import mcp\n"
+			files[name+"/pyproject.toml"] += "dependencies = [\"holon-sh\"]\n"
+			return files
 		}
-		withReload(t, true, []map[string]string{
-			pyClient("alpha", `"requires":{"linear":{}}`),
-			pyClient("beta", `"requires":{"alpha":{}}`),
-			pythonApp("gamma", "gamma", `"requires":{"beta":{}}`),
-			pyClient("delta", `"requires":{"linear":{}}`),
-			{manifestFileName: gammaManifest + betaApp + "- name: delta\n  path: ./delta\n"},
-		}, func(t *testing.T, f *reloadFixture) {
-			f.update(func() {
-				f.runs = func(s sentSource) bool {
-					return s.App != "gamma" || hasClient(f.running["beta"].files, "holon/apps/alpha", "lookup_second")
-				}
-			})
-			f.save(map[string]string{"alpha/tools.py": "second", "gamma/tools.py": "second"}, "gamma: ready")
-			if strings.Contains(f.stderr.String(), "failed") {
-				t.Fatalf("transitive save reported failure: %q", f.stderr.String())
-			}
-
-			var linearReads, alphaTurns atomic.Int32
+		withReload(t, true, []map[string]string{{manifestFileName: gammaManifest}, client("alpha"), client("gamma")}, func(t *testing.T, f *reloadFixture) {
+			var reads atomic.Int32
 			f.harness.control.onMatch(map[string]string{"app": "linear"}, func(w http.ResponseWriter, _ *http.Request) {
 				tool := "lookup_v2"
-				if alphaTurns.Load() >= 3 {
-					tool = "lookup_v3"
-				} else if linearReads.Add(1) == 1 {
-					time.Sleep(4 * roundTrip)
+				if reads.Add(1) == 1 {
+					time.Sleep(roundTrip)
 					tool = "lookup_v1"
 				}
 				writeJSON(w, json.RawMessage(strings.ReplaceAll(servedContract, `"lookup"`, `"`+tool+`"`)))
 			}, protocol.ToolGetAppContract)
 			before := len(f.reloadRequests())
-			f.save(map[string]string{"alpha/tools.py": "third", "delta/tools.py": "third"}, "alpha: ready")
+			f.save(map[string]string{"alpha/tools.py": "second", "gamma/tools.py": "second"}, "gamma: ready")
 			for _, sent := range f.reloadRequests()[before:] {
 				if hasClient(sent.files, "holon/apps/linear", "lookup_v1") {
-					t.Fatalf("%s deployed stale lookup_v1", sent.App)
+					t.Fatalf("%s was sent the superseded client", sent.App)
 				}
 			}
 			f.lock(func() {
-				for _, name := range []string{"alpha", "delta"} {
-					if !hasClient(f.running[name].files, "holon/apps/linear", "lookup_v2") {
-						t.Fatalf("%s deployed stale external client instead of lookup_v2", name)
+				for app, pod := range f.running {
+					if !hasClient(pod.files, "holon/apps/linear", "lookup_v2") {
+						t.Fatalf("%s lacks the latest client", app)
 					}
-				}
-			})
-
-			f.harness.control.onMatch(map[string]string{"app": "alpha"}, func(w http.ResponseWriter, _ *http.Request) {
-				writeJSON(w, json.RawMessage(strings.ReplaceAll(servedContract, `"lookup"`, fmt.Sprintf(`"lookup_t%d"`, min(alphaTurns.Add(1), 3)))))
-			}, protocol.ToolGetAppContract)
-			f.save(map[string]string{"alpha/tools.py": "fourth"}, "alpha: ready")
-			f.lock(func() {
-				if !hasClient(f.running["alpha"].files, "holon/apps/linear", "lookup_v3") {
-					t.Fatalf("alpha missed external invalidation on 3rd turn")
 				}
 			})
 		})
@@ -1172,6 +1144,21 @@ func TestDevBuildsWhatASaveCallsFor(t *testing.T) {
 			saves: []save{{map[string]string{"alpha/tools.py": "second", "beta/tools.py": "second"}, "alpha: ready"}}, want: "beta[] alpha[] alpha[]",
 		},
 		{
+			name: "an app after the ones that the app it calls depends on", files: map[string]string{manifestFileName: gammaManifest + betaApp, "alpha/server.json": serverJSON("alpha", `"requires":{"beta":{}}`), "gamma/server.json": serverJSON("gamma", `"requires":{"alpha":{}}`)},
+			runs: func(f *reloadFixture, s sentSource) bool {
+				return s.App != "gamma" || hasClient(f.running["alpha"].files, "holon/apps/beta", "lookup_second")
+			},
+			saves: []save{{map[string]string{"beta/tools.py": "second", "gamma/tools.py": "second"}, "gamma: ready"}}, want: "beta[] alpha[] gamma[]",
+		},
+		{
+			name: "an app only once more than its own changes allow while an app outside the project keeps changing", files: map[string]string{"alpha/server.json": serverJSON("alpha", `"requires":{"linear":{}}`)},
+			runs: func(f *reloadFixture, _ sentSource) bool {
+				f.outside = strings.ReplaceAll(servedContract, `"lookup"`, fmt.Sprintf(`"lookup_%d"`, len(f.reloads)))
+				return true
+			},
+			saves: []save{{map[string]string{"alpha/tools.py": "second"}, "alpha: ready"}}, want: "alpha[] alpha[] alpha[] alpha[]",
+		},
+		{
 			name:  "an app again with the new types of an app outside the project, and its page with the app's own",
 			files: map[string]string{"alpha/server.json": serverJSON("alpha", `"requires":{"linear":{}}`), "alpha/package.json": `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-ui":"0.0.1"}}`},
 			runs: func(f *reloadFixture, s sentSource) bool {
@@ -1213,7 +1200,7 @@ func TestDevBuildsWhatASaveCallsFor(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			withReload(t, true, []map[string]string{pythonApp("beta", "beta", ""), pythonApp("db", "db", `"binding":true`), {
+			withReload(t, true, []map[string]string{pythonApp("beta", "beta", ""), pythonApp("gamma", "gamma", ""), pythonApp("db", "db", `"binding":true`), {
 				manifestFileName: alphaManifest + betaApp, "alpha/server.py": "import mcp\n", "alpha/pyproject.toml": alphaProject + "dependencies = [\"holon-sh\"]\n",
 			}, tc.files}, func(t *testing.T, f *reloadFixture) {
 				f.update(func() {
