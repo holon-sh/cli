@@ -101,7 +101,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 		})
 		var mu sync.Mutex
 		var existing, loseResponse bool
-		var desired, written, released []protocol.App
+		var desired, written []protocol.App
 		var sent *protocol.Revision
 		var conflict, rolloutFailure, failedOperation string
 		revision := 7
@@ -133,7 +133,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 				}
 				session := protocol.SessionResponse{Name: "production", UID: "production-uid", Apps: desired, Generation: int64(revision), Revision: strconv.Itoa(revision), Conditions: conds}
 				if failedOperation != "" && toolArgs(r)["revision"] != nil {
-					session.Apps, session.Operation = released, &protocol.LifecycleOperation{ID: failedOperation}
+					session.Apps, session.Operation = nil, &protocol.LifecycleOperation{ID: failedOperation}
 					session.Lifecycle = &protocol.LifecycleStatus{ID: failedOperation, Phase: protocol.PhaseFailed, Message: "prod: no such file"}
 				}
 				writeJSON(w, session)
@@ -153,7 +153,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 					w.WriteHeader(http.StatusPreconditionFailed)
 					return
 				}
-				written, released = input.Desired.Apps, slices.Clone(desired)
+				written = input.Desired.Apps
 				desired = append(slices.DeleteFunc(desired, func(a protocol.App) bool {
 					return slices.ContainsFunc(written, func(u protocol.App) bool { return u.Name == a.Name })
 				}), written...)
@@ -581,6 +581,8 @@ func TestDetachedDevLifecycle(t *testing.T) {
 					case "JSON", "another app cannot start":
 						created.Apps = append(created.Apps, protocol.App{Name: "agent"})
 						created.Releases = []protocol.InstalledRelease{{Name: "echo", Installed: &req.Apps[0]}}
+					case "failed named session":
+						created.Releases = []protocol.InstalledRelease{{Name: "echo", Installed: &protocol.App{Name: "echo"}}}
 					case "ready":
 						created.Apps = append(created.Apps, protocol.App{Name: "other", Image: "registry.example/other:v1"})
 					}
