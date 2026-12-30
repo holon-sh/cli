@@ -733,11 +733,11 @@ func (m *Client) installedDocument(ctx context.Context, session protocol.Session
 	if !slices.ContainsFunc(session.Apps, func(app protocol.App) bool { return app.Name == name && app.Binding }) {
 		return m.appDocument(ctx, protocol.ProductionName, name)
 	}
-	i := slices.IndexFunc(session.Releases, func(r protocol.InstalledRelease) bool {
-		return r.Name == name && r.Installed != nil && r.Installed.Release != nil && r.Installed.Release.Name != ""
-	})
-	if i >= 0 {
-		release := session.Releases[i].Installed.Release
+	i := slices.IndexFunc(session.Releases, func(r protocol.InstalledRelease) bool { return r.Name == name && r.Installed != nil })
+	if i < 0 {
+		return nil, errors.New("not running on the installation yet")
+	}
+	if release := session.Releases[i].Installed.Release; release != nil && release.Name != "" {
 		source := typegen.Source{Server: typegen.Registry{Name: release.Name, Version: release.Version}}
 		document, err := typegen.ResolveDocument(ctx, source, typegen.Options{HTTPClient: registry})
 		if !errors.Is(err, clientutil.StatusError(http.StatusNotFound)) {

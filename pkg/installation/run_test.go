@@ -887,9 +887,16 @@ func TestTypesGenerateFromInstallation(t *testing.T) {
 		db, _ := publishBinding(t, h.registry)
 		h.mux.Handle("registry.modelcontextprotocol.io/", h.registry)
 		h.mux.Handle(testRegistry+"/", h.registry)
-		serveProduction(t, h, db)
+		h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, protocol.SessionResponse{Name: protocol.ProductionName, Apps: []protocol.App{{Name: "db", Binding: true}}, Releases: []protocol.InstalledRelease{{Name: "db"}}})
+		}, protocol.ToolGetSession)
 		testfiles.Write(t, workspace, goBinder(`"db"`))
-		ok(t, executeCommand(t.Context(), []string{"types", "generate", filepath.Join(workspace, "orders")}, nil, nil, h.run))
+		orders := []string{"types", "generate", filepath.Join(workspace, "orders")}
+		if err := executeCommand(t.Context(), orders, nil, nil, h.run); err == nil || !strings.Contains(err.Error(), "db: not running on the installation yet") {
+			t.Fatalf("types of a binding that never ran: %v", err)
+		}
+		serveProduction(t, h, db)
+		ok(t, executeCommand(t.Context(), orders, nil, nil, h.run))
 		testfiles.Read(t, workspace, "orders/holon/db/db.go")
 		project, sibling := filepath.Join(workspace, "project"), filepath.Join(workspace, "sibling")
 		testfiles.Write(t, project, map[string]string{"holon.yaml": "origin: " + testOrigin + "\napps:\n  - name: consumer\n    path: consumer\n  - name: sibling\n    path: ../sibling\n"})
