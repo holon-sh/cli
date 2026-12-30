@@ -333,9 +333,6 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 	}
 	defer func() { cancel(); background.Wait() }()
 	for ctx.Err() == nil {
-		if err := d.manager.authorizeOperation(ctx, d.session); err != nil {
-			return err
-		}
 		if d.rollout {
 			ready, err := SessionReady(d.session)
 			if err != nil {
@@ -656,7 +653,7 @@ func (d *devLoop) build(ctx context.Context, app manifestApp) (restarted bool, e
 	}
 	for _, name := range app.resolved.Requires {
 		if d.local(name) != nil && d.contracts[name].served == nil {
-			return false, fmt.Errorf("it requires %s, which has not started", name)
+			return false, fmt.Errorf("not updated, because %s failed", name)
 		}
 	}
 	if !slices.ContainsFunc(d.session.Apps, func(c protocol.App) bool { return c.Name == app.Name }) {

@@ -393,9 +393,6 @@ func waitSessionReady(ctx context.Context, manager *Client, accepted protocol.Se
 			return session, errors.New("deployment was superseded")
 		}
 		reportSessionProgress(session, output, true)
-		if err := manager.authorizeOperation(ctx, session); err != nil {
-			return session, err
-		}
 		output.notices(compute)
 		if ready, err := SessionReady(session); ready || err != nil {
 			return session, err
@@ -622,11 +619,7 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		}
 		answer, readErr := manager.awaitSession(ctx, name, "")
 		for readErr == nil && conflict && cmp.Or(current.UID, answer.UID) == answer.UID && lifecyclePending(answer.SessionResponse) && !lifecycleFailed(answer.SessionResponse) {
-			seen, denied := answer, manager.authorizeOperation(ctx, answer.SessionResponse)
-			answer, readErr = manager.awaitSession(ctx, name, seen.Revision)
-			if denied != nil && seen.Lifecycle.Phase == "WaitingForAuthorization" && answer.Revision == seen.Revision {
-				readErr = cmp.Or(readErr, denied)
-			}
+			answer, readErr = manager.awaitSession(ctx, name, answer.Revision)
 		}
 		latest := answer.SessionResponse
 		live := len(protocol.ChangedApps(scopedApps(named, latest.Apps), desired.Apps)) == 0
@@ -664,31 +657,6 @@ func lifecyclePending(s protocol.SessionResponse) bool {
 
 func lifecycleFailed(s protocol.SessionResponse) bool {
 	return lifecycleCurrent(s) && s.Lifecycle.Phase == protocol.PhaseFailed && s.Lifecycle.Retry == s.Operation.Retry
-}
-
-func (m *Client) authorizeOperation(ctx context.Context, s protocol.SessionResponse) error {
-	if !lifecyclePending(s) || m.info.OAuth == nil || !lifecycleCurrent(s) || s.Lifecycle.Hook == "" || s.Lifecycle.Phase == protocol.PhaseFailed {
-		return nil
-	}
-	key := s.UID + "/" + s.Operation.ID
-	if m.hookSent[key].After(time.Now()) {
-		return nil
-	}
-	audience, err := m.sessionAudience(s.Name)
-	if err != nil {
-		return err
-	}
-	token, err := m.resourceToken(ctx, audience)
-	if err != nil {
-		return fmt.Errorf("authorize lifecycle: %w", err)
-	}
-	err = m.Call(ctx, ControlPlane(s.Name), protocol.ToolAuthorizeLifecycle, protocol.AuthorizeLifecycleRequest{
-		Session: s.Name, Operation: s.Operation.ID, AccessToken: token.AccessToken,
-	}, nil)
-	if err == nil {
-		m.hookSent[key] = time.Now().Add(min(time.Minute, time.Until(token.Expiry.Add(-accessSafety))))
-	}
-	return err
 }
 
 func retryOperation(ctx context.Context, manager *Client, s protocol.SessionResponse) (protocol.SessionResponse, error) {
@@ -742,7 +710,7 @@ func (m *Client) DeleteSession(ctx context.Context, name, uid string, skip bool)
 			if lifecycleFailed(s) {
 				return false, errors.New("session failed: " + s.Lifecycle.Message)
 			}
-			return false, m.authorizeOperation(ctx, s)
+			return false, nil
 		})
 	}
 	return errors.New("execution kept changing during deletion")
