@@ -238,16 +238,9 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 	h.mux.HandleFunc("GET /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, r *http.Request) {
 		assertOrigin(t, r, "dev."+testHost)
 		f.mu.Lock()
-		running, ok := f.running[r.PathValue("app")]
+		w.Header().Set("ETag", `"`+f.running[r.PathValue("app")].Digest+`"`)
 		f.mu.Unlock()
-		if !ok {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		w.Header().Set("ETag", `"`+running.Digest+`"`)
-		if r.Header.Get("If-None-Match") == `"`+running.Digest+`"` {
-			w.WriteHeader(http.StatusNotModified)
-		}
+		http.ServeContent(w, r, "", time.Time{}, strings.NewReader(""))
 	})
 	h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, r *http.Request) {
 		assertOrigin(t, r, "dev."+testHost)

@@ -173,9 +173,6 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 		defer stopVerify()
 	} else if err = manager.Call(ctx, protocol.DevHost, protocol.ToolCreateSession, request, &dev.session); err == nil {
 		dev.markBuilding(request.Apps)
-		if dev.attached {
-			dev.recordSession()
-		}
 		err = printSession(dev.session.Name)
 	} else if status := HTTPStatus(err); status < http.StatusBadRequest || status >= http.StatusInternalServerError {
 		console, _ := protocol.HostOrigin(manager.baseURL, protocol.ConsoleHost, "")
@@ -213,6 +210,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 		_, err = fmt.Fprintf(stdout, "Expires  %s\n", dev.session.ExpiresAt)
 		return err
 	}
+	dev.recordSession()
 	return dev.run(ctx, stdout)
 }
 

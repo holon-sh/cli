@@ -300,11 +300,6 @@ type savedSource struct {
 	ReadySince                        protocol.Time
 }
 
-type sessionState struct {
-	Session string
-	Sent    map[string]savedSource
-}
-
 type sessionRead struct {
 	session protocol.SessionResponse
 	err     error
@@ -483,13 +478,13 @@ func (d *devLoop) recordSession() {
 }
 
 func (d *devLoop) recordSent() {
-	state := sessionState{Session: d.session.UID, Sent: map[string]savedSource{}}
+	saved := map[string]savedSource{}
 	for name, s := range d.sent {
 		if s.readySince != (protocol.Time{}) && s.mount == "" {
-			state.Sent[name] = savedSource{s.page, s.files, s.pageFiles, s.started, s.source, s.readySince}
+			saved[name] = savedSource{s.page, s.files, s.pageFiles, s.started, s.source, s.readySince}
 		}
 	}
-	data, _ := json.Marshal(state)
+	data, _ := json.Marshal(saved)
 	_ = writePrivateFile(d.manager.sessionRecordPath(d.manifest, d.apps)+sentSuffix, true, data)
 }
 
@@ -1180,19 +1175,16 @@ func (m *Client) postSync(ctx context.Context, session, app string, archive pack
 }
 
 func (d *devLoop) resume(ctx context.Context, desired protocol.AppsRequest) (func(), error) {
-	var state sessionState
+	var saved map[string]savedSource
 	data, _ := clientutil.ReadRegularFile(d.manager.sessionRecordPath(d.manifest, d.apps)+sentSuffix, "", maxHTTPBody)
-	_ = json.Unmarshal(data, &state)
+	_ = json.Unmarshal(data, &saved)
 	verifyCtx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
-	sent, session := map[string]heldSource{}, d.session.Name
-	for name, s := range state.Sent {
+	session := d.session.Name
+	for name, s := range saved {
 		check := make(chan bool, 1)
-		sent[name] = heldSource{page: s.Page, files: s.Files, pageFiles: s.PageFiles, started: s.Started, source: s.Source, readySince: s.ReadySince, verify: check}
+		d.sent[name] = heldSource{page: s.Page, files: s.Files, pageFiles: s.PageFiles, started: s.Started, source: s.Source, readySince: s.ReadySince, verify: check}
 		wg.Go(func() { check <- d.manager.sourceMatches(verifyCtx, session, name, s.Source) })
-	}
-	if d.session.UID == state.Session {
-		maps.Copy(d.sent, sent)
 	}
 	return func() { cancel(); wg.Wait() }, d.update(ctx, desired)
 }
@@ -1213,8 +1205,6 @@ func (m *Client) sourceMatches(ctx context.Context, session, app, source string)
 	if err != nil {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(ctx, defaultHTTPTimeout)
-	defer cancel()
 	origin, _ := protocol.HostOrigin(m.baseURL, protocol.DevHost, "")
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, origin+path.Join(protocol.APIPathSessions, session, "apps", app, "source"), nil)
 	if err != nil {
@@ -1222,7 +1212,7 @@ func (m *Client) sourceMatches(ctx context.Context, session, app, source string)
 	}
 	request.Header.Set("If-None-Match", `"`+source+`"`)
 	request.Header.Set(protocol.HeaderInstallationUID, m.info.Installation.UID)
-	response, err := m.httpClient.Do(clientutil.Bearer(request, origin, token))
+	response, err := m.clientWithTimeout(defaultHTTPTimeout).Do(clientutil.Bearer(request, origin, token))
 	if err != nil {
 		return false
 	}
