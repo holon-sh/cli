@@ -114,7 +114,6 @@ func withReload(t *testing.T, ready bool, files []map[string]string, fn func(*te
 func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *reloadFixture {
 	t.Helper()
 	h := newRunHarness(t)
-	h.grantHost = "dev." + testHost
 	f := &reloadFixture{
 		t: t, root: must(filepath.EvalSymlinks(t.TempDir()))(t), harness: h, ready: ready,
 		changed: make(chan struct{}), outside: servedContract,
@@ -123,7 +122,6 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 		testfiles.Write(t, f.root, some)
 	}
 	h.control.on(func(w http.ResponseWriter, r *http.Request) {
-		assertOrigin(t, r, "dev."+testHost)
 		app := toolArgs(r)["app"].(string)
 		f.mu.Lock()
 		f.contracts++
@@ -158,7 +156,6 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 		}
 	}
 	h.control.on(func(w http.ResponseWriter, r *http.Request) {
-		assertOrigin(t, r, "dev."+testHost)
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		var input struct {
@@ -213,7 +210,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 		writeJSON(w, map[string]any{"records": []map[string]string{{"time": "2026-11-09T10:00:00.1Z", "app": "alpha", "body": "starting up"}}})
 	}, protocol.ToolGetLogs)
 	h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, r *http.Request) {
-		assertOrigin(t, r, "dev."+testHost)
+		assertOrigin(t, r, testConsole)
 		f.mu.Lock()
 		intercept := f.intercept
 		f.intercept = nil

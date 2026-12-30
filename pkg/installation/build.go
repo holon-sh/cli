@@ -173,7 +173,7 @@ func (p manifestSpec) app(name string) (manifestApp, error) {
 }
 
 func resolveManifest(ctx context.Context, options buildOptions, manifest manifestSpec, deployed []protocol.App, apps ...string) (manifestSpec, error) {
-	if _, err := options.manager.bearerToken(ctx, ""); err != nil {
+	if _, err := options.manager.bearerToken(ctx, options.manager.console); err != nil {
 		return manifestSpec{}, err
 	}
 	if len(apps) == 0 {
@@ -187,7 +187,7 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 	for i := 0; i < len(apps); i++ {
 		name := apps[i]
 		held := slices.IndexFunc(deployed, func(a protocol.App) bool { return !a.Inherited && a.Name == name })
-		if done[name] || i >= roots && held >= 0 && options.host == protocol.AdminHost {
+		if done[name] || i >= roots && held >= 0 && options.production {
 			continue
 		}
 		app, err := manifest.app(name)
@@ -264,7 +264,7 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 	if err := cmp.Or(protocol.ValidateAppMounts(declared), protocol.AccessPolicy(declared, identity)); err != nil {
 		return manifestSpec{}, err
 	}
-	declared = append(declared, externalApps(resolved.Apps, deployed, options.host == protocol.AdminHost)...)
+	declared = append(declared, externalApps(resolved.Apps, deployed, options.production)...)
 	if problems := protocol.Dependencies(declared); len(problems) != 0 {
 		return manifestSpec{}, errors.New(strings.Join(problems, "; "))
 	}
@@ -420,7 +420,7 @@ func ServerJSONSchema() ([]byte, error) {
 
 type buildOptions struct {
 	manager    *Client
-	host       protocol.Host
+	production bool
 	HTTPClient *http.Client
 	output     *progressOutput
 }
@@ -477,7 +477,7 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 	}
 	defer func() { _ = os.RemoveAll(parent) }()
 
-	if options.host == protocol.DevHost {
+	if !options.production {
 		for i := range apps {
 			app := &apps[i]
 			if app.Path == "" {
@@ -534,7 +534,7 @@ func shipApps(ctx context.Context, apps []manifestApp, upload *imageUpload) erro
 		group.Go(func() error {
 			defer upload.output.measure(app.Name, "build and upload")()
 			if app.resolved.pkg != nil {
-				build, err := importRegistryBuild(ctx, upload.manager, upload.host, *app)
+				build, err := importRegistryBuild(ctx, upload.manager, *app)
 				app.resolved.Image, app.resolved.Port = build.Image, build.Runtime.Port
 				return err
 			}
@@ -583,10 +583,10 @@ func (u *imageUpload) push(ctx context.Context, app manifestApp, image func(*rem
 		if err != nil {
 			return err
 		}
-		if u.host == protocol.AdminHost && grant.Grant != "" {
+		if u.production && grant.Grant != "" {
 			ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 			defer cancel()
-			if _, err = appartifact.Publish(ctx, repository, pushed, mcpregistry.BuildRecord(app.resolved.App, app.resolved.descriptor), u.host); err != nil {
+			if _, err = appartifact.Publish(ctx, repository, pushed, mcpregistry.BuildRecord(app.resolved.App, app.resolved.descriptor)); err != nil {
 				return err
 			}
 		}
@@ -610,7 +610,7 @@ func (u *imageUpload) destination(ctx context.Context, app, rejected string) (*r
 			}
 			grant = protocol.UploadGrant{Registry: registry, Repositories: repositories}
 		} else {
-			err = u.manager.Call(ctx, u.host, protocol.ToolUploadGrant, protocol.UploadRequest{Apps: u.apps}, &grant)
+			err = u.manager.Call(ctx, protocol.ToolUploadGrant, protocol.UploadRequest{Apps: u.apps}, &grant)
 		}
 		if err == nil {
 			registry, parseErr := url.Parse("//" + grant.Registry)
@@ -660,13 +660,13 @@ func (u *imageUpload) repository(ctx context.Context, app string, operation func
 	return err
 }
 
-func importRegistryBuild(ctx context.Context, manager *Client, host protocol.Host, app manifestApp) (protocol.ResolvedAppBuild, error) {
+func importRegistryBuild(ctx context.Context, manager *Client, app manifestApp) (protocol.ResolvedAppBuild, error) {
 	var build protocol.ResolvedAppBuild
 	var imported protocol.Import
-	err := manager.Call(ctx, host, protocol.ToolImportRegistryPackage, protocol.ImportRegistryPackageRequest{App: app.Name, Registry: *app.resolved.pkg}, &imported)
+	err := manager.Call(ctx, protocol.ToolImportRegistryPackage, protocol.ImportRegistryPackageRequest{App: app.Name, Registry: *app.resolved.pkg}, &imported)
 	if err == nil {
 		err = poll(ctx, workflowPoll, func(ctx context.Context) (bool, error) {
-			if err := manager.Call(ctx, host, protocol.ToolGetImport, protocol.GetImportRequest{ID: imported.ID}, &imported); err != nil {
+			if err := manager.Call(ctx, protocol.ToolGetImport, protocol.GetImportRequest{ID: imported.ID}, &imported); err != nil {
 				return false, err
 			}
 			if imported.Phase == protocol.PhaseFailed {
@@ -678,7 +678,7 @@ func importRegistryBuild(ctx context.Context, manager *Client, host protocol.Hos
 	if err != nil {
 		return build, fmt.Errorf("import %s: %w", app.Name, err)
 	}
-	if err := manager.Call(ctx, host, protocol.ToolResolveAppBuild, *imported.Build, &build); err != nil {
+	if err := manager.Call(ctx, protocol.ToolResolveAppBuild, *imported.Build, &build); err != nil {
 		return build, err
 	}
 	if len(build.UnsupportedReasons) != 0 {

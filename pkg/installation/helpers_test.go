@@ -48,6 +48,7 @@ const (
 	inspectSessionName = "inspect-session"
 	testHost           = "apps.example"
 	testOrigin         = "https://" + testHost
+	testConsole        = "console." + testHost
 	testRegistry       = "registry.example"
 	servedContract     = `{"serverInfo":{"name":"example.com/alpha","version":"1","description":"alpha"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"lookup","inputSchema":{"type":"object"}}]}]}}}`
 )
@@ -88,11 +89,6 @@ func assertOrigin(t *testing.T, r *http.Request, want string) {
 	if r.Host != want {
 		t.Errorf("request host = %q, want %q", r.Host, want)
 	}
-}
-
-func adminAudience(origin string) string {
-	a, _ := protocol.HostOrigin(origin, protocol.AdminHost, "")
-	return a
 }
 
 func toolName(r *http.Request) string { return r.Header.Get("Mcp-Name") }
@@ -165,6 +161,7 @@ func newControlFixtures(t *testing.T, mux *http.ServeMux) *controlFixtures {
 	t.Helper()
 	fixtures := &controlFixtures{}
 	mux.HandleFunc("POST /mcp", func(w http.ResponseWriter, r *http.Request) {
+		assertOrigin(t, r, testConsole)
 		body, _ := io.ReadAll(r.Body)
 		msg, err := jsonrpc.DecodeMessage(body)
 		if err != nil {
@@ -255,12 +252,10 @@ func mountDeviceAuth(t *testing.T, mux *http.ServeMux, issuer string, check func
 	t.Helper()
 	base := strings.TrimSuffix(issuer, "/")
 	mux.HandleFunc(protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
-		if _, _, ours := protocol.ParseHost(base, r.Host); !ours {
-			t.Errorf("discovery host = %q, want a host of %s", r.Host, base)
-		}
+		assertOrigin(t, r, testHost)
 		writeJSON(w, protocol.Info{
 			Installation: protocol.InstallationReference{Origin: base, UID: "test-installation"}, Version: "test",
-			OAuth: &protocol.OAuthInfo{Issuer: issuer, AdminAudience: adminAudience(base), CLIClientID: "cli-test"},
+			OAuth: &protocol.OAuthInfo{Issuer: issuer, CLIClientID: "cli-test"},
 		})
 	})
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
@@ -374,14 +369,13 @@ func (f *fakeFiles) save(t *testing.T, root string, files map[string]string, rem
 }
 
 type runHarness struct {
-	mux       *http.ServeMux
-	control   *controlFixtures
-	registry  *imageRegistry
-	grantHost string
-	onAuth    func(*http.Request)
-	onToken   http.HandlerFunc
-	files     fakeFiles
-	run       commandConfig
+	mux      *http.ServeMux
+	control  *controlFixtures
+	registry *imageRegistry
+	onAuth   func(*http.Request)
+	onToken  http.HandlerFunc
+	files    fakeFiles
+	run      commandConfig
 }
 
 func newRunHarness(t *testing.T) *runHarness {
@@ -392,9 +386,6 @@ func newRunHarness(t *testing.T) *runHarness {
 		writeJSON(w, map[string]any{"identity": map[string]any{"issuer": "https://identity.example", "subject": "user-1"}})
 	}, protocol.ToolGetIdentity)
 	h.control.on(func(w http.ResponseWriter, r *http.Request) {
-		if h.grantHost != "" {
-			assertOrigin(t, r, h.grantHost)
-		}
 		var input protocol.UploadRequest
 		if err := json.NewDecoder(r.Body).Decode(&input); err != nil || len(input.Apps) == 0 {
 			t.Errorf("upload grant request = %#v, %v", input, err)
@@ -418,7 +409,7 @@ func newRunHarness(t *testing.T) *runHarness {
 			h.onToken(w, r)
 			return
 		}
-		writeJSON(w, map[string]any{"token_type": "Bearer", "access_token": "access-token", "refresh_token": "refresh-token", "expires_in": 3600})
+		writeJSON(w, map[string]any{"token_type": "Bearer", "access_token": cmp.Or(r.FormValue("resource"), "access-token"), "refresh_token": "refresh-token", "expires_in": 3600})
 	})
 	return h
 }
@@ -631,7 +622,6 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 		Name: inspectSessionName, UID: "inspect-uid", Revision: "1", Conditions: []protocol.Condition{{Type: protocol.ConditionReady, Status: "True"}},
 	}
 	h.control.on(func(w http.ResponseWriter, r *http.Request) {
-		assertOrigin(t, r, "dev."+testHost)
 		var req protocol.AppsRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Error(err)
@@ -668,6 +658,7 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 		writeJSON(w, protocol.DeleteSessionResult{Deleted: true})
 	}, protocol.ToolGetSession, protocol.ToolDeleteSession)
 	h.mux.HandleFunc("POST "+runtimecontract.BuildsPath, func(w http.ResponseWriter, r *http.Request) {
+		assertOrigin(t, r, testConsole)
 		if kind := r.Header.Get(protocol.HeaderContentType); kind != protocol.MIMEApplicationJSON {
 			t.Errorf("build request has %q body", kind)
 		}
@@ -727,7 +718,6 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 // serveProduction holds the production session deployments write, which starts with the given apps.
 func serveProduction(t *testing.T, h *runHarness, deployed ...protocol.App) *[]protocol.App {
 	t.Helper()
-	h.grantHost = "admin." + testHost
 	h.control.onMatch(map[string]string{"session": protocol.ProductionName}, func(w http.ResponseWriter, r *http.Request) {
 		if toolName(r) == protocol.ToolUpdateSession {
 			var input protocol.UpdateSessionRequest

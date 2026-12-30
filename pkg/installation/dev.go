@@ -319,7 +319,7 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				_ = d.manager.Call(ctx, protocol.DevHost, protocol.ToolRenewSession, protocol.SessionRequest{Session: session}, nil)
+				_ = d.manager.Call(ctx, protocol.ToolRenewSession, protocol.SessionRequest{Session: session}, nil)
 			}
 		}
 	})
@@ -553,7 +553,7 @@ func (d *devLoop) update(ctx context.Context, desired protocol.AppsRequest) erro
 
 func (m *Client) appContract(ctx context.Context, session, app string) (*typegen.Served, error) {
 	answer := &typegen.Served{}
-	return answer, m.Call(ctx, ControlPlane(session), protocol.ToolGetAppContract,
+	return answer, m.Call(ctx, protocol.ToolGetAppContract,
 		protocol.AppRequest{Session: session, App: app}, answer)
 }
 
@@ -1125,7 +1125,7 @@ func (d *devLoop) syncApp(ctx context.Context, app string, archive packedArchive
 }
 
 func (m *Client) postSync(ctx context.Context, session, app string, archive packedArchive, opts syncOptions) (runtimecontract.SyncReply, error) {
-	token, err := m.bearerToken(ctx, "")
+	token, err := m.bearerToken(ctx, m.console)
 	if err != nil {
 		return runtimecontract.SyncReply{}, err
 	}
@@ -1147,10 +1147,10 @@ func (m *Client) postSync(ctx context.Context, session, app string, archive pack
 	if opts.waitCheckpoint {
 		q.Set("waitCheckpoint", "1")
 	}
-	endpoint := path.Join(protocol.APIPathSessions, session, "apps", app, "source")
+	endpoint := m.console + path.Join(protocol.APIPathSessions, session, "apps", app, "source")
 	if encoded := q.Encode(); encoded != "" {
 		endpoint += "?" + encoded
 	}
 	var reply runtimecontract.SyncReply
-	return reply, m.send(ctx, protocol.DevHost, http.MethodPost, endpoint, token, runtimecontract.SourceMediaType, body, archive.Size, 5*time.Minute, maxHTTPBody, &reply)
+	return reply, m.send(ctx, http.MethodPost, endpoint, token, runtimecontract.SourceMediaType, body, archive.Size, 5*time.Minute, maxHTTPBody, &reply)
 }

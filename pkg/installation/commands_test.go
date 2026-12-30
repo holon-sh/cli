@@ -42,11 +42,10 @@ func TestLogin(t *testing.T) {
 				var revoked []string
 				var down atomic.Bool
 				rotates, validUntil := 0, map[string]time.Time{}
-				if tc.bearer == "" {
-					h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
-						writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}})
-					})
-				} else {
+				info := protocol.Info{Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}}
+				h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, info) })
+				if tc.bearer != "" {
+					info.OAuth = &protocol.OAuthInfo{Issuer: testOrigin + "/", CLIClientID: "cli-test"}
 					h.onAuth = func(r *http.Request) {
 						if r.URL.Path == "/revoke" {
 							revoked = append(revoked, r.FormValue("token"))
@@ -61,7 +60,7 @@ func TestLogin(t *testing.T) {
 								t.Errorf("unexpected refresh for %s with %q (want refresh-%d)", res, r.FormValue("refresh_token"), rotates)
 							}
 							rotates++
-							if res != adminAudience(testOrigin) {
+							if res != "https://"+testConsole {
 								access, expires = res+strings.Repeat("=", 4<<10), 3600
 							}
 							validUntil[res] = time.Now().Add(time.Duration(expires) * time.Second)
@@ -102,8 +101,8 @@ func TestLogin(t *testing.T) {
 					}
 				}
 				if tc.bearer != "" && !tc.down {
-					session := must(protocol.SessionAudience(testOrigin, protocol.ModeDevelopment, "calm-fox-42"))(t)
-					control := must(protocol.HostOrigin(testOrigin, protocol.DevHost, ""))(t)
+					session := must(protocol.SessionAudience(testOrigin, "calm-fox-42"))(t)
+					control := protocol.ConsoleOrigin(testOrigin)
 					checkApp := func(ep, want string) {
 						t.Helper()
 						if tok := must(config.Auth.AppToken(t.Context(), ep))(t); strings.TrimRight(tok, "=") != want {
@@ -135,7 +134,7 @@ func TestLogin(t *testing.T) {
 					} {
 						callCtx, cancel := context.WithCancel(t.Context())
 						h.control.on(func(w http.ResponseWriter, r *http.Request) { tc.handler(w, r, cancel) }, protocol.ToolGetSession)
-						err := client.Call(callCtx, protocol.DevHost, protocol.ToolGetSession, protocol.GetSessionRequest{Session: "dev-one"}, nil)
+						err := client.Call(callCtx, protocol.ToolGetSession, protocol.GetSessionRequest{Session: "dev-one"}, nil)
 						cancel()
 						synctest.Wait()
 						if !errors.Is(err, tc.want) || strings.Contains(fmt.Sprint(err), "access-secret") {
@@ -180,10 +179,10 @@ func TestMachineCredentials(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				mux := http.NewServeMux()
 				mux.HandleFunc(protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
-					assertOrigin(t, r, "dev."+testHost)
+					assertOrigin(t, r, testHost)
 					info := protocol.Info{Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}, Version: "test"}
 					if tc.status != 0 {
-						info.OAuth = &protocol.OAuthInfo{Issuer: "https://identity.example/realm", AdminAudience: adminAudience(testOrigin), CLIClientID: "human-cli"}
+						info.OAuth = &protocol.OAuthInfo{Issuer: "https://identity.example/realm", CLIClientID: "human-cli"}
 					}
 					writeJSON(w, info)
 				})
@@ -193,7 +192,7 @@ func TestMachineCredentials(t *testing.T) {
 				})
 				mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
 					assertOrigin(t, r, "identity.example")
-					if id, secret, _ := r.BasicAuth(); id != "ci-deployer" || secret != "ci-secret" || r.PostFormValue("client_assertion") != "" || r.PostFormValue("scope") != "" {
+					if id, secret, _ := r.BasicAuth(); id != "ci-deployer" || secret != "ci-secret" || r.PostFormValue("client_assertion") != "" || r.PostFormValue("scope") != "" || r.PostFormValue("resource") != "https://"+testConsole {
 						t.Error("incorrect machine token request")
 					}
 					w.Header().Set(protocol.HeaderContentType, protocol.MIMEApplicationJSON)
@@ -228,24 +227,22 @@ func TestMachineCredentials(t *testing.T) {
 func TestCommandsSelectAnInstallation(t *testing.T) {
 	project := map[string]string{manifestFileName: "origin: project.example\n" + alphaManifest, "other.yaml": "origin: https://other.example/\n" + alphaManifest}
 	configDelete := []string{"config", "delete", "alpha", "REGION"}
-	session, _ := protocol.SessionAudience("https://project.example", protocol.ModeDevelopment, "s1")
+	session, _ := protocol.SessionAudience("https://project.example", "s1")
 	const saved, none = `{"origin":"https://saved.example"}`, "none"
 	for _, tc := range []struct {
-		host, resource, contract, saved, info, moved string
-		files                                        map[string]string
-		args                                         []string
-		env                                          map[string]string
+		host, resource, saved, info, moved string
+		files                              map[string]string
+		args                               []string
+		env                                map[string]string
 	}{
-		{args: configDelete, host: "dev.saved.example", info: `{"installation":{"origin":"https://other.example","uid":"installation"},"oauth":null}`},
+		{args: configDelete, host: "saved.example", info: `{"installation":{"origin":"https://other.example","uid":"installation"},"oauth":null}`},
 		{args: configDelete, host: "saved.example", moved: "https://moved.example/"},
-		{files: project, args: configDelete, host: "dev.project.example"},
-		{files: project, args: []string{"deploy", "--file", "other.yaml"}, host: "dev.other.example"},
-		{files: project, args: configDelete, env: map[string]string{"HOLON_ORIGIN": "https://env.example/"}, host: "dev.env.example"},
-		{files: project, args: append(configDelete, "--origin", "flag.example"), env: map[string]string{"HOLON_ORIGIN": "env.example"}, host: "dev.flag.example"},
+		{files: project, args: configDelete, host: "project.example"},
+		{files: project, args: []string{"deploy", "--file", "other.yaml"}, host: "other.example"},
+		{files: project, args: configDelete, env: map[string]string{"HOLON_ORIGIN": "https://env.example/"}, host: "env.example"},
+		{files: project, args: append(configDelete, "--origin", "flag.example"), env: map[string]string{"HOLON_ORIGIN": "env.example"}, host: "flag.example"},
 		{files: project, resource: session + "/mcp", host: "project.example"},
-		{files: project, resource: "https://dev.project.example/mcp", host: "dev.project.example"},
-		{contract: "alpha", host: "admin.saved.example"},
-		{files: project, args: configDelete, env: map[string]string{"ACTIONS_ID_TOKEN_REQUEST_URL": "https://github.example/token?v=1"}, host: "dev.project.example"},
+		{files: project, args: configDelete, env: map[string]string{"ACTIONS_ID_TOKEN_REQUEST_URL": "https://github.example/token?v=1"}, host: "project.example"},
 		{files: project, args: configDelete, env: map[string]string{"HOLON_CLIENT_ID": "ci", "HOLON_CLIENT_SECRET": "ci-secret"}},
 		{files: project, args: configDelete, env: map[string]string{"HOLON_ID_TOKEN": "e30.e30.c2ln"}},
 		{args: configDelete, env: map[string]string{"HOLON_CLIENT_ID": "ci-deployer"}},
@@ -292,11 +289,7 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 						case tc.info != "":
 							_, _ = io.WriteString(rec, tc.info)
 						case tc.moved != "":
-							if strings.HasPrefix(r.URL.Host, "dev.") {
-								http.NotFound(rec, r)
-							} else {
-								http.Redirect(rec, r, tc.moved, http.StatusPermanentRedirect)
-							}
+							http.Redirect(rec, r, tc.moved, http.StatusPermanentRedirect)
 						default:
 							return nil, errors.New("unreachable")
 						}
@@ -308,14 +301,9 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 					testfiles.Write(t, config.Auth.ConfigDir, map[string]string{"config.json": selection})
 				}
 				var err error
-				switch {
-				case tc.resource != "":
+				if tc.resource != "" {
 					_, err = config.Auth.AppToken(t.Context(), tc.resource)
-				case tc.contract != "":
-					lookup, closeClient := config.Auth.AppContracts("")
-					defer closeClient()
-					_, err = lookup(t.Context(), tc.contract, false)
-				default:
+				} else {
 					err = executeCommand(t.Context(), tc.args, nil, nil, config)
 				}
 				if contacted != tc.host || err == nil || tc.moved != "" && !strings.Contains(err.Error(), strings.TrimSuffix(tc.moved, "/")) {
@@ -367,7 +355,7 @@ func TestAppCommands(t *testing.T) {
 		}}}}
 		h.control.on(func(w http.ResponseWriter, _ *http.Request) {
 			items := []any{sessionAnswer{sessions[0], died}}
-			for _, s := range sessions[1:] {
+			for _, s := range append(sessions, production)[1:] {
 				items = append(items, s)
 			}
 			writeJSON(w, map[string]any{"items": items})
@@ -425,24 +413,23 @@ func TestAppCommands(t *testing.T) {
 		}, protocol.ToolUpdateSession)
 		h.control.on(func(w http.ResponseWriter, r *http.Request) {
 			body, _ := io.ReadAll(r.Body)
-			updates = append(updates, strings.TrimSuffix(r.Host, testHost)+" "+toolName(r)+" "+string(body))
+			updates = append(updates, toolName(r)+" "+string(body))
 			var input protocol.SetEgressRequest
 			_ = json.Unmarshal(body, &input)
 			writeJSON(w, protocol.EgressResponse{AppEgressPolicy: input.Policy, Revision: "1"})
 		}, protocol.ToolSetValue, protocol.ToolDeleteValue, protocol.ToolGetEgress, protocol.ToolSetEgress)
 		h.control.on(func(w http.ResponseWriter, r *http.Request) {
+			session := toolArgs(r)["session"]
 			values := []protocol.ConfigValue{
 				{Apps: []string{"chat", "orders"}, Kind: "config", Variable: "REGION", Value: new("us-east1"), UpdatedAt: "2026-12-01T10:00:00Z", UpdatedBy: "dev@example.com"},
 				{Session: "s-one", Apps: []string{"chat"}, Kind: "config", Variable: "REGION", Value: new("us\teast1\x1b[31m"), UpdatedBy: "ops\tdev"},
 				{Apps: []string{"chat"}, Kind: "secret", Variable: "API_KEY", Value: new("never-print-secret"), UpdatedBy: "ops@example.com"},
+				{Session: "production", Apps: []string{"chat"}, Kind: "config", Variable: "REGION", Value: new("us-west2")},
+				{Session: "production", Apps: []string{"chat"}, Kind: "secret", Variable: "API_KEY", UpdatedBy: "admin@example.com"},
 			}
-			if strings.HasPrefix(r.Host, "admin.") {
-				values = []protocol.ConfigValue{
-					{Apps: []string{"chat"}, Kind: "config", Variable: "REGION", Value: new("us-west2")},
-					{Apps: []string{"chat"}, Kind: "secret", Variable: "API_KEY", UpdatedBy: "admin@example.com"},
-				}
-			}
-			writeJSON(w, protocol.ConfigValues{Values: values})
+			writeJSON(w, protocol.ConfigValues{Values: slices.DeleteFunc(values, func(v protocol.ConfigValue) bool {
+				return session == "" && v.Session == "production" || session != "" && v.Session != session
+			})})
 		}, protocol.ToolListValues)
 		h.control.onMatch(map[string]string{"session": "production"}, func(w http.ResponseWriter, _ *http.Request) {
 			writeJSON(w, map[string]any{"records": []map[string]string{{"time": "2026-11-09T10:00:00.2Z", "app": "alpha", "body": traceback, "traceId": "aaaa"}}})
@@ -495,29 +482,29 @@ func TestAppCommands(t *testing.T) {
 			{args: []string{"deploy", "hosted=https://mcp.example/mcp", "fresh=https://mcp.example/mcp"}, updates: []string{`production remove= {"access":{"server":{"oauth":{}}},"name":"fresh","remote":{"url":"https://mcp.example/mcp"}} {"access":{"server":{"oauth":{"scopes":["app:hosted:read"]}}},"name":"hosted","registries":[],"remote":{"url":"https://mcp.example/mcp"}}`}},
 			{
 				args:    []string{"config", "set", "alpha", "API_URL", "https://example.test"},
-				updates: []string{`dev. set_value {"apps":["alpha"],"kind":"config","variable":"API_URL","value":"https://example.test"}`},
+				updates: []string{`set_value {"apps":["alpha"],"kind":"config","variable":"API_URL","value":"https://example.test"}`},
 			},
 			{
 				args:    []string{"config", "delete", "alpha", "API_URL", "--env", "prod"},
-				updates: []string{`admin. delete_value {"apps":["alpha"],"kind":"config","variable":"API_URL"}`},
+				updates: []string{`delete_value {"session":"production","apps":["alpha"],"kind":"config","variable":"API_URL"}`},
 			},
 			{
 				args:    []string{"egress", "set", "alpha", "api.example.com:443"},
-				updates: []string{`admin. get_egress {"app":"alpha"}`, `admin. set_egress {"app":"alpha","expectedRevision":"1","policy":{"allow":[{"host":"api.example.com","ports":[443]}]}}`},
+				updates: []string{`get_egress {"app":"alpha"}`, `set_egress {"app":"alpha","expectedRevision":"1","policy":{"allow":[{"host":"api.example.com","ports":[443]}]}}`},
 			},
 			{
 				args:    []string{"egress", "set", "alpha"},
-				updates: []string{`admin. get_egress {"app":"alpha"}`, `admin. set_egress {"app":"alpha","expectedRevision":"1","policy":{"allow":[]}}`},
+				updates: []string{`get_egress {"app":"alpha"}`, `set_egress {"app":"alpha","expectedRevision":"1","policy":{"allow":[]}}`},
 				output:  []string{"no egress"},
 			},
 			{
 				args:    []string{"egress", "delete", "*"},
-				updates: []string{`admin. get_egress {"app":"*"}`, `admin. set_egress {"app":"*","expectedRevision":"1","policy":{}}`},
+				updates: []string{`get_egress {"app":"*"}`, `set_egress {"app":"*","expectedRevision":"1","policy":{}}`},
 				output:  []string{"none set"},
 			},
 			{
 				args: []string{"secret", "set", "alpha", "API_KEY", "--session", "s-one"}, stdin: "piped-secret\n",
-				updates: []string{`dev. set_value {"session":"s-one","apps":["alpha"],"kind":"secret","variable":"API_KEY","value":"piped-secret"}`},
+				updates: []string{`set_value {"session":"s-one","apps":["alpha"],"kind":"secret","variable":"API_KEY","value":"piped-secret"}`},
 			},
 			{args: []string{"secret", "set", "alpha", "API_KEY"}, stdin: "\n", wantErr: true},
 			{args: []string{"secret", "set", "alpha", "API_KEY"}, stdin: "sensitive\n\n", wantErr: true},
@@ -656,7 +643,6 @@ func TestMemory(t *testing.T) {
 		var set []any
 		h := newRunHarness(t)
 		h.control.on(func(w http.ResponseWriter, r *http.Request) {
-			assertOrigin(t, r, "dev."+testHost)
 			set = append(set, toolArgs(r)["app"], toolArgs(r)["memory"])
 			writeJSON(w, struct{}{})
 		}, "set_app_memory")

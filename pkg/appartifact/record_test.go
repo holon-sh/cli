@@ -34,7 +34,7 @@ func TestPublishValidatesTheRecord(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			record := protocol.BuildRecord{SchemaVersion: 1, AppName: "app", Runtime: tc.runtime}
-			_, err := appartifact.Publish(t.Context(), memory.New(), ocispec.DescriptorEmptyJSON, record, protocol.DevHost)
+			_, err := appartifact.Publish(t.Context(), memory.New(), ocispec.DescriptorEmptyJSON, record)
 			if (err == nil) != tc.valid {
 				t.Errorf("Publish() = %v, want valid=%t", err, tc.valid)
 			}
