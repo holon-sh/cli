@@ -264,7 +264,7 @@ export const adopted = async () => { const since = await apps["pet-shop"].watchA
 const called: { app: string; name: string } = apps.shop.get_order.prepare(input);
 export const filed = apps.orders.attach.prepare({ receipt: { id: "1", mimeType: "text/plain", size: 4, data: "cGFpZA==" } });
 export type Types = [InputTypes["orders"], OutputTypes["orders"], Inputs["shop"]["get_order"], Inputs["pet-shop"]["getPet"]];
-const clients: Apps["orders"][] = [bound.orders, apps.onOwnBehalf().orders, apps.onBehalfOf("user", { actor: "scheduler" }).orders];
+const clients: Apps["orders"][] = [bound.orders, apps.withSubject().orders, apps.withSubject("user", { actor: "scheduler" }).orders];
 const ask = async (orders: Tools<Contracts["orders"]>) => (await orders.get_order(input)).caller;
 const callers = await Promise.all(clients.map(ask));
 if (read.payment && "reason" in read.payment) console.log(read.payment.reason.trim());
@@ -330,7 +330,7 @@ await close();
 		`apps.orders["order.paid"].subscribe({ order: "1" }, { since: "1" });`, `(await apps["pet-shop"].getPet({ id: "1" })).nmae;`, `apps["pet-shop"].watchAdoptions.subscribe({}, { since: "1" });`,
 		`apps["pet-shop"].resources["orders://summary"];`, `apps.shop.get_order({ id: "1" });`,
 		`apps.shop.get_order.prepare({ order: "1" });`, `createApps({ shop: { endpoint: "" } });`,
-		`apps.orders.get_order.start({ id: "1" });`, `apps.onOwnBehalf().onOwnBehalf();`, `createApps({ orders: { endpoint: "" } }).onOwnBehalf();`,
+		`apps.orders.get_order.start({ id: "1" });`, `apps.withSubject().withSubject();`, `createApps({ orders: { endpoint: "" } }).withSubject();`,
 		`export const input: Inputs["orders"]["get_order"] = { order: "1" };`, `export const read: Resources["orders"]["orders://summary"] = { total: 1 };`,
 		`app.get_order({ order: "1" });`, `bind({ billing: { endpoint: "" } });`,
 	)
@@ -405,7 +405,7 @@ async def main() -> None:
     answer = await apps.orders.get_order(**order)
     receipt = File(b"paid", mime_type="text/plain")
     bound = create_apps({"orders": {"endpoint": os.environ["ORDERS_MCP_URL"]}})
-    clients = [bound.orders, apps.using(timeout=30).orders, apps.on_own_behalf().orders, apps.on_behalf_of("user", actor="scheduler").orders]
+    clients = [bound.orders, apps.using(timeout=30).orders, apps.with_subject().orders, apps.with_subject("user", actor="scheduler").orders]
     blocked = False
     try:
         await read_bad()
@@ -455,7 +455,7 @@ asyncio.run(main())
 		`    apps.orders.open_audit.subscribe(since="2026-12-01")`,
 		`    (await apps.pet_shop.getPet(id="1"))["nmae"]`, `    pets: Apps.pet_shop = apps.orders`,
 		`    apps.shop.tools`, `    await apps.shop.get_order(id="1")`, `    apps.shop.get_order.prepare(order="1")`,
-		`    await apps.class_.tasks()`, `    (await apps.class_.prices() or [])[0]["tax"]["total"]`, `    (await apps.class_.prices())[0]`, `    await apps.orders.get_order.start(id="1")`, `    apps.on_own_behalf().on_own_behalf()`, `    create_apps({}).on_own_behalf()`,
+		`    await apps.class_.tasks()`, `    (await apps.class_.prices() or [])[0]["tax"]["total"]`, `    (await apps.class_.prices())[0]`, `    await apps.orders.get_order.start(id="1")`, `    apps.with_subject().with_subject()`, `    create_apps({}).with_subject()`,
 		`    order: Inputs.orders.get_order = {"order": "1"}`, `    await apps.orders.attach(receipt={"id": "1", "mimeType": "text/plain", "size": 4})`,
 	)
 	ok(t, must(Prepare(t.Context(), []Consumer{{Name: "till", Alias: "shop", Dir: app, Targets: []string{TargetPy}, ServerUnread: true}}, Options{}))(t).WriteClients("till", app))
@@ -556,7 +556,7 @@ import type { Task } from "holon-sh/runtime";
 const { signal } = new AbortController();
 const run: Task<{ url: string }> = await apps.reports.export_orders.start({ store: "sf" });
 const { url }: { url: string } = await run.result({ signal });
-const state = await apps.onOwnBehalf().reports.export_orders.task(run.id).status();
+const state = await apps.withSubject().reports.export_orders.task(run.id).status();
 console.log(url, state.status === "completed" ? state.value.url : state.status === "working" ? state.message?.trim() : state.status);
 const summary: string = await (await apps.reports.summary.start()).result();
 for await (const ids of apps.reports.orders.watch({ store: "sf" }, { signal })) console.log(ids.map(id => id.trim()), summary);
@@ -620,8 +620,8 @@ import anyio
 from holon.app import Completed, Task, Working
 from holon.apps import Outputs, apps
 def bridged() -> tuple[str, str]:
-    summary: str = anyio.from_thread.run(apps.on_own_behalf().reports.summary)
-    export = anyio.from_thread.run(functools.partial(apps.on_own_behalf().reports.export_orders, store="sf"))
+    summary: str = anyio.from_thread.run(apps.with_subject().reports.summary)
+    export = anyio.from_thread.run(functools.partial(apps.with_subject().reports.export_orders, store="sf"))
     return summary, export["url"]
 async def main() -> None:
     held: str = (await apps.reports.export_orders(store="sf"))["url"]
@@ -629,7 +629,7 @@ async def main() -> None:
     export_sf = functools.partial(apps.reports.export_orders, store="sf")
     print((await export_sf())["url"].strip(), call, bridged)
     run: Task[Outputs.reports.export_orders] = await apps.reports.export_orders.start(store="sf")
-    match await apps.on_own_behalf().reports.export_orders.task(run.id).status():
+    match await apps.with_subject().reports.export_orders.task(run.id).status():
         case Completed(value=export):
             print(export["url"].strip(), held)
         case Working(message=message):
