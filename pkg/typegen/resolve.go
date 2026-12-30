@@ -1587,12 +1587,12 @@ func (p *Prepared) WriteClients(consumer, dir string) error {
 	return nil
 }
 
-// GetModules has go get add the modules that the consumer lacks for the written packages of its bindings.
+// GetModules has go get add the modules that the consumer lacks to build the written packages of its bindings on Linux, as Holon does.
 func (p *Prepared) GetModules(ctx context.Context, consumer string) error {
 	c, env, commands := p.consumer(consumer), append(os.Environ(), hermetic...), [][]string{}
 	for _, alias := range slices.Sorted(maps.Keys(c.bindings)) {
 		dir := "./holon/" + goPackage(alias)
-		if commandenv.RunStreaming(ctx, c.Dir, "go", []string{"list", "-deps", dir}, env, io.Discard, io.Discard) != nil {
+		if commandenv.RunStreaming(ctx, c.Dir, "go", []string{"list", "-deps", dir}, append(env, "GOOS=linux"), io.Discard, io.Discard) != nil {
 			commands = append(commands, []string{"go", "get", dir})
 		}
 	}

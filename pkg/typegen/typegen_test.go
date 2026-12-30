@@ -1207,13 +1207,13 @@ const bindsDataStore = `{"name":"example.com/app","version":"1.0.0","description
 func TestPackageOfABinding(t *testing.T) {
 	t.Setenv("GOPROXY", "off")
 	const goMod = "module example.com/app\n\ngo 1.27.0\n\nreplace (\n\texample.com/dep v1.2.0 => ./dep\n\texample.com/dep v1.3.0 => ./dep\n\texample.com/dep/driver => ./driver\n)\n\nrequire example.com/dep v1.2.0\n"
-	const source = "package store\n\nimport (\n\t_ \"example.com/dep\"\n\t_ \"example.com/dep/driver\"\n)\n"
+	files := map[string]string{"store.go": "package store\n\nimport _ \"example.com/dep\"\n", "store_linux.go": "package store\n\nimport _ \"example.com/dep/driver\"\n"}
 	app := t.TempDir()
 	testfiles.Write(t, app, map[string]string{
 		"go.mod": goMod, "server.json": bindsDataStore, "app.go": "package app\n\nimport _ \"example.com/app/holon/datastore\"\n",
 		"dep/go.mod": "module example.com/dep\n", "dep/dep.go": "package dep\n", "driver/go.mod": "module example.com/dep/driver\n", "driver/driver.go": "package driver\n",
 	})
-	store := must(NewDocument(&Metadata{Identity: Identity{"store", "1"}, Package: map[string]string{"store.go": source}}))(t)
+	store := must(NewDocument(&Metadata{Identity: Identity{"store", "1"}, Package: files}))(t)
 	consumer := Consumer{Name: "app", Dir: app, Targets: []string{TargetGo}, Sources: []Source{{Alias: "data-store", Server: store}}}
 
 	prepared := must(Prepare(t.Context(), []Consumer{consumer}, Options{WriteDir: true}))(t)
