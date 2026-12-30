@@ -47,28 +47,28 @@ const (
 )
 
 type reloadFixture struct {
-	t                          *testing.T
-	root                       string
-	harness                    *runHarness
-	stdout, stderr             *observedOutput
-	stop                       func() error
-	mu                         sync.Mutex
-	ready, ambiguous, failSave bool
-	intercept                  http.HandlerFunc // runs before decoding the next sync request
-	reload                     http.HandlerFunc // answers the next sync request after decoding
-	runs                       func(sentSource) bool
-	outage, pages              map[string]bool
-	outside                    string
-	updates, creates, revision int
-	served                     []protocol.App
-	changed                    chan struct{}
-	reads, contracts           int
-	lastRead, unready          string
-	reloads                    []sentSource
-	running                    map[string]sentSource
-	requests                   []request
-	saved                      time.Time     // when save last changed files
-	link                       time.Duration // the round trip that each request takes
+	t                                    *testing.T
+	root                                 string
+	harness                              *runHarness
+	stdout, stderr                       *observedOutput
+	stop                                 func() error
+	mu                                   sync.Mutex
+	ready, ambiguous, failSave, hangHead bool
+	intercept                            http.HandlerFunc // runs before decoding the next sync request
+	reload                               http.HandlerFunc // answers the next sync request after decoding
+	runs                                 func(sentSource) bool
+	outage, pages                        map[string]bool
+	outside                              string
+	updates, creates, revision           int
+	served                               []protocol.App
+	changed                              chan struct{}
+	reads, contracts                     int
+	lastRead, unready                    string
+	reloads                              []sentSource
+	running                              map[string]sentSource
+	requests                             []request
+	saved                                time.Time     // when save last changed files
+	link                                 time.Duration // the round trip that each request takes
 }
 
 // request is one that holon dev made of the installation or its registry, so long after a save.
@@ -218,13 +218,22 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 			return
 		}
 		f.mu.Lock()
-		defer f.mu.Unlock()
+		hang := f.hangHead
+		var found bool
 		for _, app := range f.served {
 			if !app.Binding && r.URL.Path == browserURL("", app) && (f.running[app.Name].Page || f.pages[app.Name]) {
-				return
+				found = true
+				break
 			}
 		}
-		http.NotFound(w, r)
+		f.mu.Unlock()
+		if hang {
+			<-r.Context().Done()
+			return
+		}
+		if !found {
+			http.NotFound(w, r)
+		}
 	})
 	h.mux.HandleFunc("POST /sessions/{id}/apps/{app}/source", func(w http.ResponseWriter, r *http.Request) {
 		assertOrigin(t, r, "dev."+testHost)
@@ -560,9 +569,15 @@ func TestDevHasThePodServeThePage(t *testing.T) {
 			}
 			f.save(map[string]string{"alpha/package.json": pagedApp["alpha/package.json"], "alpha/ui/index.html": "first"}, "alpha: ready")
 			f.await(time.Second, func() bool { return strings.Contains(f.stdout.String(), browser) })
+			f.lock(func() { f.hangHead = true })
 			f.save(map[string]string{"alpha/tools.py": "second"}, "alpha: ready")
-			if strings.Count(f.stdout.String(), browser) != 1 {
-				t.Fatalf("stdout = %q", f.stdout.String())
+			time.Sleep(pageProbeTimeout + time.Second)
+			synctest.Wait()
+			f.lock(func() { f.hangHead = false })
+			f.save(map[string]string{"alpha/tools.py": "third"}, "alpha: ready")
+			synctest.Wait()
+			if out := f.stdout.String(); strings.Count(out, browser) != 1 || strings.Count(out, "/mcp/alpha\n") != 2 {
+				t.Fatalf("stdout = %q", out)
 			}
 		})
 	})

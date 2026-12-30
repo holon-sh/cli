@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -195,7 +196,7 @@ func runDev(ctx context.Context, stdout, stderr io.Writer, config commandConfig,
 		}
 		config.output.finishApps(true)
 		if devOpts.json {
-			pages, err := manager.pages(ctx, dev.session.Name, dev.session.Apps)
+			pages, _, err := manager.pages(ctx, dev.session.Name, dev.session.Apps)
 			if err != nil {
 				return err
 			}
@@ -422,16 +423,17 @@ func browserURL(audience string, app protocol.App) string {
 	return audience + strings.TrimSuffix(protocol.AppBrowserMount(app), "/") + "/"
 }
 
-func (m *Client) pages(ctx context.Context, name string, apps []protocol.App) ([]protocol.SessionEndpoint, error) {
+func (m *Client) pages(ctx context.Context, name string, apps []protocol.App) ([]protocol.SessionEndpoint, bool, error) {
 	audience, err := m.sessionAudience(name)
 	var token string
 	if err == nil {
 		token, err = m.bearerToken(ctx, "")
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	pages := make([]protocol.SessionEndpoint, len(apps))
+	var inconclusive atomic.Bool
 	var probes sync.WaitGroup
 	for i, app := range apps {
 		if app.Binding {
@@ -441,18 +443,27 @@ func (m *Client) pages(ctx context.Context, name string, apps []protocol.App) ([
 		probes.Go(func() {
 			pCtx, cancel := context.WithTimeout(ctx, defaultHTTPTimeout)
 			defer cancel()
-			if req, err := http.NewRequestWithContext(pCtx, http.MethodHead, endpoint.URL, nil); err == nil {
-				if resp, err := m.httpClient.Do(clientutil.Bearer(req, audience, token)); err == nil {
-					resp.Body.Close()
-					if resp.StatusCode < http.StatusBadRequest {
-						pages[i] = endpoint
-					}
-				}
+			req, err := http.NewRequestWithContext(pCtx, http.MethodHead, endpoint.URL, nil)
+			if err != nil {
+				inconclusive.Store(true)
+				return
+			}
+			resp, err := m.httpClient.Do(clientutil.Bearer(req, audience, token))
+			if err != nil {
+				inconclusive.Store(true)
+				return
+			}
+			resp.Body.Close()
+			switch {
+			case resp.StatusCode < http.StatusBadRequest:
+				pages[i] = endpoint
+			case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode >= http.StatusInternalServerError:
+				inconclusive.Store(true)
 			}
 		})
 	}
 	probes.Wait()
-	return slices.DeleteFunc(pages, func(p protocol.SessionEndpoint) bool { return p.Name == "" }), nil
+	return slices.DeleteFunc(pages, func(p protocol.SessionEndpoint) bool { return p.Name == "" }), !inconclusive.Load(), nil
 }
 
 type logsRequest struct {
@@ -1016,10 +1027,11 @@ func (o *progressOutput) endpoints(ctx context.Context, stdout io.Writer, headin
 	var pages []protocol.SessionEndpoint
 	if probe {
 		probeCtx, cancel := context.WithTimeout(ctx, pageProbeTimeout)
+		var complete bool
 		var pageErr error
-		pages, pageErr = manager.pages(probeCtx, name, declarations(apps))
+		pages, complete, pageErr = manager.pages(probeCtx, name, declarations(apps))
 		cancel()
-		if pageErr != nil && heading == "" {
+		if (pageErr != nil || !complete) && heading == "" {
 			return nil
 		}
 	}
