@@ -129,8 +129,13 @@ func TestLogin(t *testing.T) {
 						handler func(http.ResponseWriter, *http.Request, context.CancelFunc)
 						want    error
 					}{
-						{"bearer redacted", func(w http.ResponseWriter, _ *http.Request, _ context.CancelFunc) { http.Error(w, "rejected access-secret", http.StatusBadRequest) }, errMalformedResponse},
-						{"canceled call", func(_ http.ResponseWriter, r *http.Request, cancel context.CancelFunc) { cancel(); <-r.Context().Done() }, context.Canceled},
+						{"bearer redacted", func(w http.ResponseWriter, _ *http.Request, _ context.CancelFunc) {
+							http.Error(w, "rejected access-secret", http.StatusBadRequest)
+						}, errMalformedResponse},
+						{"canceled call", func(_ http.ResponseWriter, r *http.Request, cancel context.CancelFunc) {
+							cancel()
+							<-r.Context().Done()
+						}, context.Canceled},
 					} {
 						callCtx, cancel := context.WithCancel(t.Context())
 						h.control.on(func(w http.ResponseWriter, r *http.Request) { tc.handler(w, r, cancel) }, protocol.ToolGetSession)
