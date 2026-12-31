@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/protocol/recipe"
@@ -76,14 +77,32 @@ func TestRunKeepsNothingOfTheAppInItsCache(t *testing.T) {
 	testfiles.OK(t, check(current, uses, helper))
 	testfiles.OK(t, check(current, "x = 1\n", "def ("))
 	testfiles.OK(t, check("3.13", uses, helper))
+
+	stub := filepath.Join(dir, "helper.pyi")
+	testfiles.OK(t, os.Remove(filepath.Join(dir, "helper.py")))
+	for _, tc := range []struct{ returns, want string }{{"int", ""}, {"str", "mypy found errors"}} {
+		testfiles.Write(t, dir, map[string]string{"helper.pyi": "def helper() -> " + tc.returns + ": ...\n"})
+		testfiles.OK(t, os.Chtimes(stub, time.Unix(1, 0), time.Unix(1, 0)))
+		err := Run(t.Context(), dir, python, Spec{Language: "python", Entry: "server.py", PythonExecutable: python, PythonVersion: "3.13", Cache: cache}, nil, io.Discard, io.Discard)
+		if (err == nil) != (tc.want == "") || err != nil && err.Error() != tc.want {
+			t.Fatalf("a stub that returns %s: %v, want %q", tc.returns, err, tc.want)
+		}
+	}
 }
 
 func TestRunTellsAKilledCheckerFromARefusal(t *testing.T) {
-	bin := t.TempDir()
+	bin, app := t.TempDir(), t.TempDir()
 	testfiles.Write(t, bin, map[string]string{"go": "#!/bin/sh\nkill -9 $$\n"})
 	testfiles.OK(t, os.Chmod(filepath.Join(bin, "go"), 0o755))
-	err := Run(t.Context(), t.TempDir(), filepath.Join(bin, "go"), Spec{Language: "go"}, nil, io.Discard, io.Discard)
-	if _, refused := errors.AsType[Refusal](err); err == nil || refused {
-		t.Fatalf("check = %v, want an error that is no refusal", err)
+	testfiles.Write(t, app, map[string]string{
+		"package.json":                         "{}",
+		"node_modules/typescript/package.json": `{"name":"typescript","bin":{"tsc":"tsc.js"}}`,
+		"node_modules/typescript/tsc.js":       `process.kill(process.pid, "SIGKILL"); setTimeout(() => {}, 1e4);`,
+	})
+	for language, program := range map[string]string{"go": filepath.Join(bin, "go"), "typescript": "node"} {
+		err := Run(t.Context(), app, program, Spec{Language: language}, nil, io.Discard, io.Discard)
+		if _, refused := errors.AsType[Refusal](err); err == nil || refused {
+			t.Errorf("%s: check = %v, want an error that is no refusal", language, err)
+		}
 	}
 }

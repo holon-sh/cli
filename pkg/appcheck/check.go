@@ -124,7 +124,7 @@ func forget(dir, cache string) error {
 			return fs.SkipDir
 		}
 		// A module's name has no directories above its root, such as src.
-		module, python := strings.CutSuffix(strings.TrimPrefix(name, dir+"/"), ".py")
+		module, python := strings.CutSuffix(strings.TrimSuffix(strings.TrimPrefix(name, dir+"/"), "i"), ".py") // or .pyi
 		for python && module != "" {
 			for _, kind := range []string{".meta.ff", ".meta.json", ".refs.json"} {
 				if err := os.Remove(filepath.Join(cache, module+kind)); err != nil && !errors.Is(err, fs.ErrNotExist) {

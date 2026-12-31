@@ -6,9 +6,10 @@ const outsideRootDir = 6059;
 
 function compile(flags) {
   const manifest = resolve("typescript/package.json"), { bin } = require(manifest);
-  const { error, status } = cp.spawnSync(process.execPath, [p.join(p.dirname(manifest), typeof bin === "string" ? bin : bin.tsc), ...flags], { stdio: "inherit" });
+  const { error, status, signal } = cp.spawnSync(process.execPath, [p.join(p.dirname(manifest), typeof bin === "string" ? bin : bin.tsc), ...flags], { stdio: "inherit" });
   if (error) throw error;
-  process.exitCode = status ?? 1;
+  if (signal) process.kill(process.pid, signal);
+  process.exitCode = status;
 }
 
 async function checkHooks(config) {
