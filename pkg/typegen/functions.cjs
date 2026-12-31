@@ -3,6 +3,7 @@
 const fs = require("node:fs"), p = require("node:path"), { pathToFileURL } = require("node:url");
 const { resolve } = require("node:module").createRequire(p.join(process.cwd(), "package.json"));
 const EFFECTS = { read: { readOnlyHint: true }, write: { destructiveHint: false }, destructive: { destructiveHint: true } };
+const STORES = ["EqualsToken", "BarBarEqualsToken", "QuestionQuestionEqualsToken", "AmpersandAmpersandEqualsToken"];
 const HOOKS = ["confirm", "content"], GENERATED = /^(.*\/generated\/holon-sh)\/tools\/([^/]+)\/index\.d\.mts$/;
 
 async function functions(config) {
@@ -43,10 +44,11 @@ async function functions(config) {
     }
 
     function readSource(file) {
-      const names = [], declared = [], types = [];
+      const names = [], declared = [], returned = [], types = [];
       (function visit(node, inside) {
         if (isName(node)) names.push(node);
         if (!inside && isDeclared(node)) declared.push(node);
+        if (inside && node.name && ast.isObjectLiteralExpression(node.parent)) returned.push(node);
         if (node.name && (ast.isClassDeclaration(node) || ast.isInterfaceDeclaration(node) || (ast.isTypeAliasDeclaration(node) && ast.isTypeLiteralNode(node.type)))) types.push(node);
         node.forEachChild(child => visit(child, inside || ast.isFunctionLike(node)));
       })(file, false);
@@ -82,7 +84,7 @@ async function functions(config) {
               const call = ast.isCallExpression(node.parent) && !named(node, "cancel", "update") ? node.parent.arguments[0] : undefined;
               toolsOf(expression.expression, call && checker.getTypeOfPropertyOfType(checker.getTypeAtLocation(call), "name")).forEach(each => use(each, node));
             }
-            if (ast.isElementAccessExpression(node) && !ast.isStringLiteral(node.argumentExpression) && ast.isCallExpression(node.parent)) toolsOf(expression, checker.getTypeAtLocation(node.argumentExpression)).forEach(each => use(each, node));
+            if (ast.isElementAccessExpression(node) && !ast.isStringLiteral(node.argumentExpression) && (ast.isCallExpression(node.parent) || named(node.parent, "start"))) toolsOf(expression, checker.getTypeAtLocation(node.argumentExpression)).forEach(each => use(each, node));
             if (runs && ast.isCallExpression(expression) && named(expression.expression, "task")) use(id(last(expression.expression.expression)), node);
             if (isName(name) && !runs && !(symbols.get(name)?.flags & SymbolFlags.Accessor)) skipped.add(name);
           }
@@ -116,13 +118,13 @@ async function functions(config) {
       const visitHolds = (owner, root, left, hold) => {
         const keep = (place, value) => place && visitKept(value, (id, node, of) => hold({ in: place, id, at: at(node), of }));
         const kept = target => id(last(ast.isElementAccessExpression(target) && !isName(target.argumentExpression) ? target.expression : target));
-        (function visit(node) {
+        (function visit(node, depth) {
           if (left(node) || isType(node)) return;
           if (ast.isVariableDeclaration(node) && node.initializer && !declared.includes(node)) keep(id(node.name), node.initializer);
           if (ast.isFunctionDeclaration(node) && node.name && node !== root) visitNames(node, () => false, (each, name) => hold({ in: id(node.name), id: each, at: at(name) }));
-          if (ast.isReturnStatement(node) && node.expression) keep(`result ${owner}`, node.expression);
-          if (ast.isArrowFunction(node) && !ast.isBlock(node.body)) keep(`result ${owner}`, node.body);
-          if (ast.isBinaryExpression(node) && node.operatorToken.kind === ast.SyntaxKind.EqualsToken) keep(kept(node.left), node.right);
+          if (ast.isReturnStatement(node) && node.expression && depth === 1) keep(`result ${owner}`, node.expression);
+          if (ast.isArrowFunction(node) && !ast.isBlock(node.body) && depth === 0) keep(`result ${owner}`, node.body);
+          if (ast.isBinaryExpression(node) && STORES.some(kind => node.operatorToken.kind === ast.SyntaxKind[kind])) keep(kept(node.left), node.right);
           if (ast.isForOfStatement(node) && ast.isVariableDeclarationList(node.initializer)) keep(id(node.initializer.declarations[0].name), node.expression);
           if (ast.isCallExpression(node) || ast.isNewExpression(node)) node.arguments?.forEach((argument, i) => {
             const called = id(last(node.expression));
@@ -137,8 +139,8 @@ async function functions(config) {
               if (place && own && place !== own) hold({ in: place, id: own, at: at(name) });
             }
           }
-          node.forEachChild(visit);
-        })(root);
+          node.forEachChild(child => visit(child, ast.isFunctionLike(node) ? depth + 1 : depth));
+        })(root, 0);
       };
 
       const add = (id, name, hints, root, left = () => false) => {
@@ -147,6 +149,7 @@ async function functions(config) {
         visitHolds(id, root, left, hold => each.holds.push(hold));
         found.set(id, each);
       };
+      const values = [];
       for (const node of declared) {
         const own = idOf(symbols.get(node.name)), name = node.name.text, hooks = [];
         if (!own) continue;
@@ -160,15 +163,20 @@ async function functions(config) {
           else if (ast.isObjectLiteralExpression(given)) hooks.push(...given.properties.filter(each => HOOKS.includes(each.name?.text)));
         })(node.initializer);
         const { initializer } = node;
-        if (initializer && !hints && !ast.isBindingElement(node) && !ast.isFunctionLike(initializer)) {
-          const uses = [];
-          visitKept(initializer, (id, name, of) => uses.push({ id, at: at(name), of }));
-          found.set(own, { id: own, name, uses, isValue: true });
-        } else add(own, name, hints, node, each => left.includes(each) || hooks.includes(each));
+        if (initializer && !hints && !ast.isBindingElement(node) && !ast.isFunctionLike(initializer)) values.push(node);
+        else add(own, name, hints, node, each => left.includes(each) || hooks.includes(each));
         for (const hook of hooks) add(at(hook), `${name}'s ${hook.name.text}`, EFFECTS.read, hook);
         const run = node.members?.find(ast.isConstructorDeclaration) ?? (ast.isFunctionLike(node) ? node : node.initializer);
         run?.parameters?.forEach(({ name }, i) => passed.push({ in: id(name), id: `given ${own} ${i}`, at: "" }));
       }
+      const addValue = (own, node, value) => {
+        const uses = [];
+        visitKept(value, (id, name, of) => uses.push({ id, at: at(name), of }));
+        found.set(own, { id: own, name: node.name.text, uses, isValue: true });
+      };
+      for (const node of values) addValue(idOf(symbols.get(node.name)), node, node.initializer);
+      // The members of an object that a function makes, which use the variables of that function.
+      for (const node of returned) if (symbols.has(node.name)) addValue(idOf(symbols.get(node.name)), node, node.initializer ?? node);
       for (const node of types) {
         const own = id(node.name), members = node.members ?? node.type.members;
         const taken = members.find(ast.isConstructorDeclaration)?.parameters.filter(each => each.modifiers?.length) ?? [];

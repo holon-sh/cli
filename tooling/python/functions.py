@@ -55,6 +55,13 @@ def defined(id: str) -> str:
     return id
 
 
+def fields_of(id: str) -> list[str]:
+    """Returns the fields of a class in the order that a dataclass takes them, with those of its bases first."""
+    of = functions.get(id, {})
+    inherited = [each for base in of.get("bases", ()) for each in fields_of(base)]
+    return [*dict.fromkeys([*inherited, *of.get("fields", ())])]
+
+
 def resolved(id: str) -> str:
     """Returns an id as the others have it, or nothing if it leads nowhere."""
     match id.split(" "):
@@ -69,7 +76,7 @@ def resolved(id: str) -> str:
             # A class hands an argument to its __init__, or keeps it in a field.
             if (init := defined(f"{called}.__init__")) in functions:
                 return f"given {init} {key}"
-            fields = functions[called]["fields"]
+            fields = fields_of(called)
             if key.isdigit():
                 key = fields[int(key)] if int(key) < len(fields) else ""
             return defined(f"{called}.{key}")
@@ -172,6 +179,8 @@ class Module:
             yield from ({"id": id, "at": self.at(node)} for id in ids if id)
 
     def places(self, scope: str, target: ast.AST) -> list[str]:
+        if isinstance(target, ast.Tuple | ast.List):
+            return [id for each in target.elts for id in self.places(scope, each)]
         while isinstance(target, ast.Subscript | ast.Starred):
             target = target.value
         local = [f"held {scope}.{target.id}"] if isinstance(target, ast.Name) else []
@@ -214,14 +223,21 @@ class Module:
             for use in self.kept(scope, *values):
                 yield from ({"in": place, **use} for place in places)
 
+        inner: set[ast.AST] = set()
         for node in nodes:
             for each in ast.walk(node):
                 match each:
+                    case ast.Assign(
+                        targets=[ast.Tuple(elts=targets)], value=ast.Tuple(elts=values)
+                    ) if len(targets) == len(values):
+                        for target, value in zip(targets, values, strict=True):
+                            yield from keep(self.places(scope, target), value)
                     case ast.Assign(targets=targets, value=value):
                         for target in targets:
                             yield from keep(self.places(scope, target), value)
                     case (
                         ast.AnnAssign(target=target, value=ast.expr() as value)
+                        | ast.NamedExpr(target=target, value=value)
                         | ast.For(target=target, iter=value)
                         | ast.AsyncFor(target=target, iter=value)
                         | ast.withitem(
@@ -232,9 +248,12 @@ class Module:
                     case (
                         ast.Return(value=ast.expr() as value)
                         | ast.Yield(value=ast.expr() as value)
-                    ):
+                        | ast.YieldFrom(value=value)
+                    ) if each not in inner:
                         yield from keep([f"result {scope}"], value)
                     case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name):
+                        # What it returns is not what the function around it does.
+                        inner.update(ast.walk(each))
                         yield from keep([f"held {scope}.{name}"], each)
                     case ast.Call(func=func):
                         # What a library's method takes, what it is called on may keep.
