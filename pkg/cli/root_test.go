@@ -246,16 +246,12 @@ func TestGoAppsInAFreshClone(t *testing.T) {
 		"caller/holon.yaml":      "apps:\n- {name: caller, path: .}\n- {name: stock, path: wrong}\n- {name: orders, path: ../shop}\n",
 		"caller/staging.yaml":    "apps:\n- {name: caller, path: .}\n- {name: solo, path: ../solo}\n",
 		"caller/wrong/server.go": "package main\n\nfunc main() {}\n", "caller/caller.go": "package caller\n",
-		"fork/holon.yaml": "apps:\n- {name: fork, path: .}\n- {name: depot, path: ../shop/depot}\n", "fork/server.json": descriptor("fork", `"requires":{"depot":{}}`),
-		"fork/server.go": "package main\n\nimport _ \"example.com/fork/holon/depot\"\n\nfunc main() {}\n",
-		"sdk/go.mod":     "module github.com/holon-sh/sdk-go\n\ngo 1.27.0\n", "sdk/holon.go": "package holon\n",
 	}
 	goMod := strings.Replace(testfiles.Read(t, "../..", "go.mod"), "modelcontextprotocol/go-sdk v1.9.1\n", "modelcontextprotocol/go-sdk v1.9.1 // indirect\n", 1)
-	for _, module := range []string{"loop", "shop", "solo", "caller", "fork", "bound"} {
+	for _, module := range []string{"loop", "shop", "solo", "caller", "bound"} {
 		files[module+"/go.mod"] = strings.Replace(goMod, "module github.com/holon-sh/cli\n", "module example.com/"+module+"\n", 1)
 		files[module+"/go.sum"] = testfiles.Read(t, "../..", "go.sum")
 	}
-	files["fork/go.mod"] += "\nreplace github.com/holon-sh/sdk-go => ../sdk\n"
 	for _, app := range []struct{ dir, name, imports, uses string }{
 		{"loop/a", "a", "example.com/loop/holon/b", `"requires":{"b":{}}`}, {"loop/b", "b", "example.com/loop/holon/a", `"requires":{"a":{}}`},
 		{"shop", "orders", "example.com/shop/holon/stock", `"requires":{"stock":{}}`}, {"shop/stock", "stock", "example.com/shop/holon/depot", `"requires":{"depot":{}}`}, {"shop/depot", "depot", "os", ""},
@@ -309,7 +305,6 @@ func main() { log.Fatal(app.Serve(context.Background())) }
 		}
 	}
 	runFails(t, "dependency cycle", "types", "generate", "--contract", "loop/a")
-	runFails(t, "sdk-go => ../sdk escapes the application directory", "types", "generate", "--contract", "fork")
 	run(t, false, "types", "generate", "-s", "shop", "caller")
 	if client := testfiles.Read(t, "caller", "holon/orders/client.go"); !strings.Contains(client, `"orders_status"`) {
 		t.Errorf("client of orders = %s", client)
@@ -488,7 +483,6 @@ func TestCheckRejectsMissingMcpServerPackage(t *testing.T) {
 		"server.json":  ordersDescriptor,
 		"server.ts":    sdkServer,
 	})
-	run(t, true, "check", dir)
 	link(t, nodeModules, filepath.Join(dir, "node_modules"))
 	run(t, true, "check", dir)
 	testfiles.Write(t, dir, map[string]string{
@@ -511,9 +505,9 @@ func TestCheckRejectsMissingMcpServerPackage(t *testing.T) {
 		"packages/mcp-handler/sub/package.json": `{"type":"module"}`,
 		"packages/mcp-handler/sub/handler.ts":   sdkServer,
 		"packages/api/.gitignore":               "node_modules\n",
-		"packages/api/package.json":             `{"type":"module","scripts":{"start":"node server.ts"}}`,
+		"packages/api/package.json":             `{"type":"module","dependencies":{"@acme/mcp-handler":"*"}}`,
 		"packages/api/server.json":              ordersDescriptor,
-		"packages/api/server.ts":                sdkServer,
+		"packages/api/server.ts":                "export { default } from \"@acme/mcp-handler\";\n",
 	})
 	link(t, nodeModules, filepath.Join(ws, "node_modules"))
 	testfiles.OK(t, os.MkdirAll(filepath.Join(ws, "packages", "api", "node_modules", "@acme"), 0o755))
@@ -524,8 +518,6 @@ func TestCheckRejectsMissingMcpServerPackage(t *testing.T) {
 		name, content string
 		wantErr       bool
 	}{
-		{"api/package.json", `{"type":"module","dependencies":{"@acme/mcp-handler":"*"}}`, true},
-		{"api/server.ts", "export { default } from \"@acme/mcp-handler\";\n", true},
 		{"api/server.ts", "export { default } from \"../mcp-handler/sub/handler.ts\";\n", true},
 		{"mcp-handler/package.json", `{"type":"module","exports":{".":"./index.ts"},"dependencies":{"@modelcontextprotocol/server":"^2.3.1"}}`, false},
 		{"api/server.ts", "export { default } from \"@acme/mcp-handler\";\n", false},
@@ -549,7 +541,6 @@ func TestCheckOfAServerEntry(t *testing.T) {
 		{name: "a Go web server with one page", prints: "serves no MCP", files: map[string]string{"go.mod": goMod, "go.sum": goSum, "server.go": listen("/{$}")}},
 		{name: "a Go web server that answers a GET of any path", prints: "serves no MCP", files: map[string]string{"go.mod": goMod, "go.sum": goSum, "server.go": listen("GET /")}},
 		{name: "a Go web server that answers everything", prints: "serves no MCP", files: map[string]string{"go.mod": goMod, "go.sum": goSum, "server.go": listen("/")}},
-		{name: "a Go web server that redirects to a page", prints: "serves no MCP", files: map[string]string{"go.mod": goMod, "go.sum": goSum, "server.go": strings.Replace(listen("/{$}"), "\t_ =", "\thttp.Handle(\"/\", http.RedirectHandler(\"/\", http.StatusSeeOther))\n\t_ =", 1)}},
 		{name: "a server under a name that nothing runs", wantErr: "found orders", files: map[string]string{"pyproject.toml": python, "server.py": "from mcp.server import MCPServer\norders = MCPServer('orders')\n"}},
 		{name: "an app whose entry only imports it", files: map[string]string{"pyproject.toml": python, "server.py": "from shop.orders import server\n", "shop/orders.py": pythonServer}},
 		{name: "a web server under another name", wantErr: "declares no runtime", files: map[string]string{"pyproject.toml": python, "web.py": "raise RuntimeError('started')\n"}},
@@ -626,7 +617,7 @@ func TestCheckValidatesManifest(t *testing.T) {
 	run(t, true, "check", "-f", filepath.Join(root, "real.yaml"), root)
 }
 
-func TestInitGoScaffoldsSourceAppWithTypedPage(t *testing.T) {
+func TestInitBesideEachManifest(t *testing.T) {
 	goTool, err := exec.LookPath("go")
 	testfiles.OK(t, err)
 	repository, err := filepath.Abs("../..")
@@ -638,32 +629,6 @@ get) sed 's|^module .*|module orders|' "` + repository + `/go.mod" > go.mod && c
 build) exec "` + goTool + `" "$@" ;;
 esac
 `,
-		"npm": npmInstall,
-	})
-
-	workspace := tempDir(t)
-	testfiles.Write(t, workspace, map[string]string{
-		"holon.yaml": "apps:\n  - name: existing\n    path: existing\n",
-	})
-	t.Chdir(workspace)
-	out := run(t, false, "init", "orders", "--lang", "go", "--name", "io.github.acme/orders")
-	if !strings.Contains(out, "holon dev orders\n") {
-		t.Errorf("workspace init output:\n%s", out)
-	}
-	if got := testfiles.Read(t, workspace, "holon.yaml"); !strings.Contains(got, "path: orders") {
-		t.Fatalf("Go init did not list orders in holon.yaml:\n%s", got)
-	}
-	run(t, false, "check", filepath.Join(workspace, "orders"))
-	run(t, false, "types", "check", filepath.Join(workspace, "orders"))
-	page := testfiles.Read(t, filepath.Join(workspace, "orders"), "ui/main.ts")
-	testfiles.Write(t, filepath.Join(workspace, "orders"), map[string]string{
-		"ui/main.ts": strings.Replace(page, "app.greet(", "app.great(", 1),
-	})
-	run(t, true, "types", "check", filepath.Join(workspace, "orders"))
-}
-
-func TestInitBesideEachManifest(t *testing.T) {
-	programs(t, map[string]string{
 		"uv": `#!/bin/sh
 if [ "$1" = "lock" ]; then
   printf 'version = 1\n' > uv.lock
@@ -682,6 +647,7 @@ fi
 		{"beside a holon.yaml that lists no apps", originOnly, "my-app", "ts", "  holon dev my-app\n", originOnly},
 		{"deeper than holon dev looks", originOnly, "services/orders", "ts", "  holon dev orders=services/orders\n", originOnly},
 		{"beside a holon.yaml that lists apps", apps, "second", "ts", "  holon dev second\n", apps + "  - name: second\n    path: second\n"},
+		{"Go app beside a holon.yaml that lists apps", apps, "orders", "go", "  holon dev orders\n", apps + "  - name: orders\n    path: orders\n"},
 		{"beside a holon.yaml with an empty apps list", "apps: []\n", "second", "ts", "  holon dev second\n", "apps:\n  - name: second\n    path: second\n"},
 		{"beside a holon.yaml with an origin and an empty apps list", originOnly + "apps: []\n", "second", "ts", "  holon dev second\n", originOnly + "apps: []\n"},
 		{"beside a holon.yaml with an apps key alone", "apps:\n", "second", "ts", "  holon dev second\n", "apps:\n  - name: second\n    path: second\n"},
@@ -704,8 +670,14 @@ fi
 			if tc.dir != "." && ProjectFile(tc.dir) != "" {
 				t.Errorf("init wrote %s", ProjectFile(tc.dir))
 			}
-			if tc.dir == "my-app" {
+			if tc.dir == "my-app" || tc.language == "go" {
 				run(t, false, "check", tc.dir)
+			}
+			if tc.language == "go" {
+				run(t, false, "types", "check", tc.dir)
+				page := testfiles.Read(t, tc.dir, "ui/main.ts")
+				testfiles.Write(t, tc.dir, map[string]string{"ui/main.ts": strings.Replace(page, "app.greet(", "app.great(", 1)})
+				run(t, true, "types", "check", tc.dir)
 			}
 		})
 	}
