@@ -416,7 +416,7 @@ func TestLocalDependencyDocumentsAreComplete(t *testing.T) {
 	prepared := must(Prepare(t.Context(), []Consumer{checkout, orders}, Options{Run: extract}))(t)
 	requires := prepared.Metadata()["checkout"].Requires
 	ref := requires["orders"]
-	if doc := prepared.Documents()[ref]; len(requires) != 1 || doc == nil || len(doc.Requires) != 1 || doc.Requires["inventory"] == "" {
+	if doc := prepared.documents[ref]; len(requires) != 1 || doc == nil || len(doc.Requires) != 1 || doc.Requires["inventory"] == "" {
 		t.Fatalf("provider's own dependencies lost: %+v", doc)
 	}
 	if own := must(NewDocument(prepared.Metadata()["orders"]))(t); own.Digest != ref {
@@ -1078,7 +1078,7 @@ func TestEndpointResolution(t *testing.T) {
 	}
 	c := Consumer{Name: "app", Dir: t.TempDir(), Targets: []string{TargetPy}, Sources: []Source{{Server: Endpoint("https://live.example")}}}
 	prepared := must(Prepare(t.Context(), []Consumer{c}, Options{HTTPClient: client}))(t)
-	if ref := prepared.Metadata()["app"].Requires["orders-live"]; prepared.Documents()[ref] == nil {
+	if ref := prepared.Metadata()["app"].Requires["orders-live"]; prepared.documents[ref] == nil {
 		t.Fatalf("alias not derived from serverInfo: %+v", prepared.Metadata()["app"].Requires)
 	}
 }
@@ -1145,7 +1145,7 @@ func TestRegistrySourceResolution(t *testing.T) {
 			}
 			ok(t, err)
 			digestRef := prepared.Metadata()["caller"].Requires["orders"]
-			doc := prepared.Documents()[digestRef]
+			doc := prepared.documents[digestRef]
 			if doc == nil || doc.Identity != identity || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != tc.tool {
 				t.Fatalf("Prepare pinned %s as %+v", digestRef, doc)
 			}

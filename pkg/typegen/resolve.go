@@ -1412,8 +1412,6 @@ func (p *Prepared) consumer(name string) *preparedConsumer {
 	return nil
 }
 
-func (p *Prepared) Documents() map[string]*Document { return maps.Clone(p.documents) }
-
 func (p *Prepared) Metadata() map[string]*Metadata {
 	result := map[string]*Metadata{}
 	for _, c := range p.consumers {
