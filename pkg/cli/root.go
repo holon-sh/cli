@@ -197,17 +197,23 @@ func EnclosingProject(dir string) EnclosingWorkspace {
 	if err != nil {
 		return EnclosingWorkspace{}
 	}
-	parent, roots := filepath.Dir(dir), ancestors(dir)
+	own := ancestors(dir)
+	roots := own
 	if working, err := clientDir("."); err == nil {
-		roots = append(roots, ancestors(working)...)
+		for _, root := range ancestors(working) {
+			if !slices.Contains(own, root) {
+				roots = append(roots, root)
+			}
+		}
 	}
-	for _, root := range roots {
+	for i, root := range roots {
 		if file := ProjectFile(root); file != "" {
-			if ws := workspaceAt(file, root, dir); ws.App != "" || ws.Err != nil && root != dir && clientutil.PathInside(dir, root) {
+			if ws := workspaceAt(file, root, dir); ws.App != "" || ws.Err != nil && i > 0 && i < len(own) {
 				return ws
 			}
 		}
 	}
+	parent := filepath.Dir(dir)
 	if root := typegen.CheckoutRoot(dir); ProjectFile(parent) == "" && root != "" && root == typegen.CheckoutRoot(parent) {
 		if ws := workspaceAt("", parent, dir); ws.App != "" {
 			return ws
