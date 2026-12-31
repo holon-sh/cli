@@ -252,20 +252,39 @@ func (s *Served) Document(name string) (*Document, error) {
 	return NewDocument(&Metadata{Identity: Identity{Name: name, Version: unversioned}, Schema: contract})
 }
 
-func normalized(schema json.RawMessage) string {
+// normalized returns schema without annotations, and without the properties that the schema known does not have. A caller
+// built with known neither sends those nor reads them, but an input that requires one still says so.
+func normalized(schema, known json.RawMessage, output bool) string {
 	value, _ := jsonschema.UnmarshalJSON(bytes.NewReader(schema))
-	eachSchema(value, func(v map[string]any) {
-		for k, member := range v {
-			switch k {
-			case "description", "title", "$comment", "examples":
-				switch member.(type) {
-				case string, []any:
-					delete(v, k)
+	other, _ := jsonschema.UnmarshalJSON(bytes.NewReader(known))
+	eachPair(value, other, func(v, known map[string]any) {
+		for _, k := range []string{"description", "title", "$comment", "examples"} {
+			switch v[k].(type) {
+			case string, []any:
+				delete(v, k)
+			}
+		}
+		for _, k := range []string{"properties", "$defs", "definitions"} {
+			members, _ := v[k].(map[string]any)
+			before, _ := known[k].(map[string]any)
+			for name := range members {
+				if _, held := before[name]; held {
+					continue
 				}
-			case "required", "enum", "type":
-				if items, ok := member.([]any); ok {
-					slices.SortFunc(items, func(a, b any) int { return strings.Compare(encoded(a), encoded(b)) })
+				delete(members, name)
+				if required, ok := v["required"].([]any); ok && output && k == "properties" {
+					v["required"] = slices.DeleteFunc(required, func(r any) bool { return r == name })
 				}
+			}
+			if len(members) == 0 {
+				delete(v, k)
+			}
+		}
+		for _, k := range []string{"required", "enum", "type"} {
+			if items, ok := v[k].([]any); ok && len(items) == 0 {
+				delete(v, k)
+			} else if ok {
+				slices.SortFunc(items, func(a, b any) int { return strings.Compare(encoded(a), encoded(b)) })
 			}
 		}
 	})
@@ -273,30 +292,43 @@ func normalized(schema json.RawMessage) string {
 }
 
 func eachSchema(v any, visit func(map[string]any)) {
+	eachPair(v, nil, func(schema, _ map[string]any) { visit(schema) })
+}
+
+// eachPair visits every schema in v with the one at the same place in other, which is nil where other has none.
+func eachPair(v, other any, visit func(v, other map[string]any)) {
 	switch v := v.(type) {
 	case map[string]any:
-		visit(v)
+		other, _ := other.(map[string]any)
+		visit(v, other)
 		for k, member := range v {
 			switch k {
 			case "const", "enum", "default", "examples", "dependentRequired":
 			case "properties", "$defs", "definitions", "patternProperties", "dependentSchemas", "dependencies":
 				named, _ := member.(map[string]any)
-				for _, s := range named {
-					eachSchema(s, visit)
+				others, _ := other[k].(map[string]any)
+				for name, s := range named {
+					eachPair(s, others[name], visit)
 				}
 			default:
-				eachSchema(member, visit)
+				eachPair(member, other[k], visit)
 			}
 		}
 	case []any:
-		for _, item := range v {
-			eachSchema(item, visit)
+		others, _ := other.([]any)
+		for i, item := range v {
+			var twin any
+			if i < len(others) {
+				twin = others[i]
+			}
+			eachPair(item, twin, visit)
 		}
 	}
 }
 
 func encoded(value any) string { data, _ := json.Marshal(value); return string(data) }
 
+// Changes returns what published no longer keeps of the contract that a caller expects. What published adds is no change.
 func Changes(expected, published *Metadata) []string {
 	switch {
 	case expected.Schema == nil:
@@ -315,9 +347,9 @@ func Changes(expected, published *Metadata) []string {
 			switch {
 			case now < 0:
 				change = " removed"
-			case normalized(was.Input) != normalized(lists[i][now].Input):
+			case normalized(was.Input, was.Input, false) != normalized(lists[i][now].Input, was.Input, false):
 				change = " " + kind.input + " changed"
-			case was.Returns != lists[i][now].Returns, normalized(was.Output) != normalized(lists[i][now].Output):
+			case was.Returns != lists[i][now].Returns, normalized(was.Output, was.Output, true) != normalized(lists[i][now].Output, was.Output, true):
 				change = " " + kind.output + " changed"
 			case was.readOnly() && !lists[i][now].readOnly():
 				change = " is no longer a read"
