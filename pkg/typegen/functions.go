@@ -270,9 +270,9 @@ func Connect(ctx context.Context, opts ...holon.ConnectOption) (*Client, error) 
 	return &Client{Caller: session}, nil
 }
 
-// Unwrap makes a function that returns e refuse its own caller with what the app said, or with what it asks.
+// Unwrap returns the call error for e, preserving its message and structured data.
 func (e *Error) Unwrap() error {
-	return &holon.ToolError{Message: cmp.Or(Text(e.Result), e.Error())}
+	return holon.NewCallError({{literal .Alias}}, e.Tool, e.Result)
 }
 
 func connected(caller Caller) Caller {
