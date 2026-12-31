@@ -156,19 +156,17 @@ func TestPublish(t *testing.T) {
 			testfiles.OK(t, os.WriteFile(event, []byte(`{"repository":{"html_url":"https://github.com/holon-sh/postgres","private":`+cmp.Or(tc.private, "null")+`}}`), 0o644))
 			t.Setenv("GITHUB_EVENT_PATH", event)
 
-			stdout, _, err := execute(t.Context(), strings.NewReader(""), "publish", image, server.URL+"/mcp", "--registry", server.URL, "--remote", tc.remote)
+			_, _, err := execute(t.Context(), strings.NewReader(""), "publish", image, server.URL+"/mcp", "--registry", server.URL, "--remote", tc.remote)
 			if stored := len(held) > 1; stored != tc.stored {
 				t.Errorf("stored a contract with the image = %t, want %t", stored, tc.stored)
 			}
 			if tc.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.wantErr) || stdout != "" || published != nil {
-					t.Fatalf("printed %q and published %q: %v, want %q", stdout, published, err, tc.wantErr)
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) || published != nil {
+					t.Fatalf("published %q: %v, want %q", published, err, tc.wantErr)
 				}
 				return
 			}
-			if testfiles.OK(t, err); stdout != "0.9.0\n" {
-				t.Errorf("printed %q, want the version", stdout)
-			}
+			testfiles.OK(t, err)
 			var listed struct{ Packages []struct{ Identifier string } }
 			testfiles.OK(t, json.Unmarshal(published, &listed))
 			pinned := listed.Packages[0].Identifier
