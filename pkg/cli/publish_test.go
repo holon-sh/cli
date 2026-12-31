@@ -37,6 +37,7 @@ const (
 		"title": "Postgres",
 		"description": "Give each Holon app its own Postgres database.",
 		"version": "0.9.0",
+		"repository": {"url": "https://github.com/holon-sh/postgres", "source": "github"},
 		"_meta": {"io.modelcontextprotocol.registry/publisher-provided": {"sh.holon": {"egress": ` + postgresEgress + `}}},
 		"packages": [{
 			"registryType": "oci",
@@ -94,10 +95,12 @@ func imageRegistry(t *testing.T) (image string, held map[string]stored) {
 
 func TestPublish(t *testing.T) {
 	for _, tc := range []struct {
-		name, declared, refusal, wantErr string
-		outside, stored                  bool
+		name, declared, remote, refusal, wantErr string
+		outside, stored                          bool
 	}{
 		{name: "an app", declared: `{"settings": ` + postgresSettings + `, "egress": ` + postgresEgress + `}`, stored: true},
+		{name: "an app that is deployed", declared: `{"settings": ` + postgresSettings + `, "egress": ` + postgresEgress + `}`, remote: "https://postgres.example/mcp/postgres", stored: true},
+		{name: "a remote that is not public", declared: `{}`, remote: "http://127.0.0.1:3000/mcp", wantErr: "must be an HTTPS URL"},
 		{name: "a member that Holon does not know", declared: `{"egres": []}`, wantErr: "egres"},
 		{name: "a version that the registry has", declared: `{}`, refusal: "cannot publish duplicate version", stored: true, wantErr: "HTTP 400: cannot publish duplicate version"},
 		{name: "outside GitHub Actions", declared: `{}`, outside: true, stored: true, wantErr: "id-token: write"},
@@ -132,8 +135,10 @@ func TestPublish(t *testing.T) {
 			mux.Handle("/mcp", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return app }, nil))
 			t.Setenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "runner")
 			t.Setenv("ACTIONS_ID_TOKEN_REQUEST_URL", map[bool]string{false: server.URL + "/github?v=1"}[tc.outside])
+			t.Setenv("GITHUB_SERVER_URL", "https://github.com")
+			t.Setenv("GITHUB_REPOSITORY", "holon-sh/postgres")
 
-			stdout, _, err := execute(t.Context(), strings.NewReader(""), "publish", image, server.URL+"/mcp", "--registry", server.URL)
+			stdout, _, err := execute(t.Context(), strings.NewReader(""), "publish", image, server.URL+"/mcp", "--registry", server.URL, "--remote", tc.remote)
 			if stored := len(held) > 1; stored != tc.stored {
 				t.Errorf("stored a contract with the image = %t, want %t", stored, tc.stored)
 			}
@@ -153,11 +158,14 @@ func TestPublish(t *testing.T) {
 			if testfiles.OK(t, err); contract == nil || contract.Identity.String() != "io.github.holon-sh/postgres@0.9.0" || contract.Schema.Tools[0].Name != "bind" {
 				t.Errorf("%s has the contract %+v", pinned, contract)
 			}
-			var got, want any
+			var got, want map[string]any
 			testfiles.OK(t, json.Unmarshal(published, &got))
 			testfiles.OK(t, json.Unmarshal([]byte(strings.Replace(postgresServer, "IMAGE", pinned, 1)), &want))
+			if tc.remote != "" {
+				want["remotes"] = []any{map[string]any{"type": "streamable-http", "url": tc.remote}}
+			}
 			if !reflect.DeepEqual(got, want) {
-				t.Errorf("published %s, want %s", published, postgresServer)
+				t.Errorf("published %v, want %v", got, want)
 			}
 		})
 	}

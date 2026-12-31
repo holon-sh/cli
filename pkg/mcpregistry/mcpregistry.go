@@ -40,7 +40,8 @@ type Descriptor struct {
 	Description string      `json:"description"`
 	WebsiteURL  string      `json:"websiteUrl"`
 	Repository  struct {
-		URL string `json:"url"`
+		URL    string `json:"url"`
+		Source string `json:"source"`
 	} `json:"repository"`
 	Remotes       []Transport `json:"remotes"`
 	Packages      []Package   `json:"packages"`
