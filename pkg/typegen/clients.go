@@ -556,11 +556,20 @@ func typeScriptSlot(target string, identity Identity, app, own string, contracts
 	slot := slotFiles{target, map[string][]byte{}, map[string]string{}}
 	var apps []typeScriptEntry
 	for i, alias := range slices.Sorted(maps.Keys(contracts)) {
-		entry := typeScriptEntry{Index: i, Alias: alias, Prepared: target == TargetTS && alias == own, Annotations: toolAnnotations(contracts[alias]), Returns: map[string]string{}}
+		contract := contracts[alias]
+		entry := typeScriptEntry{Index: i, Alias: alias, Prepared: target == TargetTS && alias == own, Returns: map[string]string{}}
 		if !entry.Prepared {
-			entry.Tasks, entry.Reads = contracts[alias].functions(func(Tool) bool { return contracts[alias].Tasks }), contracts[alias].functions(Tool.readOnly)
+			entry.Annotations, entry.Tasks, entry.Reads = toolAnnotations(contract), map[string]bool{}, map[string]bool{}
 		}
-		for _, tool := range contracts[alias].Tools {
+		for _, tool := range contract.Tools {
+			if !entry.Prepared {
+				if contract.Tasks {
+					entry.Tasks[tool.Name] = true
+				}
+				if tool.readOnly() {
+					entry.Reads[tool.Name] = true
+				}
+			}
 			if tool.Returns != "" {
 				entry.Returns[tool.Name] = tool.Returns
 			}
@@ -568,7 +577,7 @@ func typeScriptSlot(target string, identity Identity, app, own string, contracts
 				entry.Schemaless = append(entry.Schemaless, encoded(tool.Name))
 			}
 		}
-		for j, tools := range contracts[alias].lists() {
+		for j, tools := range contract.lists() {
 			if j != toolKind && (len(tools) == 0 || entry.Prepared) {
 				continue
 			}
