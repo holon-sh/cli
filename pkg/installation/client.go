@@ -125,6 +125,7 @@ type Client struct {
 	controlMu   sync.Mutex
 	session     *mcp.ClientSession
 	state       authState
+	refused     string // a saved token that its server no longer takes
 	statePath   string
 	baseURL     string
 	console     string
@@ -241,7 +242,7 @@ func (m *Client) cachedOrDiscover(ctx context.Context, audience string) (*oauth2
 	// A response may omit expires_in per [RFC 6749 §5.1]. Its zero Expiry fails this check, so the token is renewed.
 	//
 	// [RFC 6749 §5.1]: https://www.rfc-editor.org/rfc/rfc6749.html#section-5.1
-	if cached := m.state.Access[audience]; cached != nil && time.Until(cached.Expiry) > accessSafety {
+	if cached := m.state.Access[audience]; cached != nil && cached.AccessToken != m.refused && time.Until(cached.Expiry) > accessSafety {
 		return cached, nil, nil
 	}
 	config, _, err := m.discover(ctx, *m.info.OAuth)
@@ -573,32 +574,27 @@ func (m *Client) bearerToken(ctx context.Context, audience string) (string, erro
 	if m.info.OAuth == nil {
 		return "", nil
 	}
-	token, err := m.resourceToken(ctx, audience)
-	if err != nil {
+	var token *oauth2.Token
+	get := func() error {
+		return m.withLock(ctx, func() (err error) { token, err = m.token(ctx, audience); return err })
+	}
+	if m.machine != nil {
+		get = func() (err error) { token, err = m.machineToken(ctx, audience); return err }
+	}
+	err := get()
+	if signedOut(err) && m.interactive {
+		if err := m.loginInteractive(ctx); err != nil {
+			return "", err
+		}
+		err = get()
+	}
+	switch {
+	case signedOut(err):
+		return "", fmt.Errorf("%w; run holon login %s", err, m.baseURL)
+	case err != nil:
 		return "", err
 	}
 	return token.AccessToken, nil
-}
-
-func (m *Client) resourceToken(ctx context.Context, audience string) (*oauth2.Token, error) {
-	if m.machine != nil {
-		return m.machineToken(ctx, audience)
-	}
-	var result *oauth2.Token
-	token := func() error {
-		return m.withLock(ctx, func() (err error) { result, err = m.token(ctx, audience); return err })
-	}
-	err := token()
-	if signedOut(err) && m.interactive {
-		if err := m.loginInteractive(ctx); err != nil {
-			return nil, err
-		}
-		err = token()
-	}
-	if signedOut(err) {
-		return nil, fmt.Errorf("%w; run holon login %s", err, m.baseURL)
-	}
-	return result, err
 }
 
 func (m *Client) machineToken(ctx context.Context, audience string) (*oauth2.Token, error) {
@@ -659,11 +655,12 @@ func (m *Client) githubAssertion(ctx context.Context, requestURL, runner string)
 	return issued.Value, nil
 }
 
-func (config ClientConfig) AppToken(ctx context.Context, resource string) (string, error) {
+func (config ClientConfig) AppToken(ctx context.Context, resource, refused string) (string, error) {
 	manager, err := newLocalAuthManager(config)
 	if err != nil {
 		return "", err
 	}
+	manager.refused = refused
 	endpoint, err := url.Parse(resource)
 	if err != nil {
 		return "", err
