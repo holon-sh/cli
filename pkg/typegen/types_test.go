@@ -98,7 +98,7 @@ func ordersServer(t *testing.T) string {
 	caps.AddExtension("io.modelcontextprotocol/files", map[string]any{"maxInlineBytes": 8})
 	server := mcp.NewServer(&mcp.Implementation{Name: "example.com/orders", Version: "1.0.0"}, &mcp.ServerOptions{Capabilities: caps})
 	id := json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}`)
-	caller := json.RawMessage(`{"type":"object","properties":{"caller":{"type":"string"},"payment":{"$ref":"#/$defs/Payment"}},"required":["caller"],"additionalProperties":false,"$defs":{
+	caller := json.RawMessage(`{"type":"object","properties":{"caller":{"type":"string"},"status":{"enum":["paid","refunded"]},"payment":{"$ref":"#/$defs/Payment"}},"required":["caller"],"additionalProperties":false,"$defs":{
 		"Payment":{"id":"Payment","oneOf":[{"$ref":"#/$defs/Declined"},{"type":"object","properties":{"paid":{"type":"boolean"}},"additionalProperties":false}]},
 		"Declined":{"id":"Declined","type":"object","properties":{"reason":{"type":"string"}},"required":["reason"],"additionalProperties":false}}}`)
 	server.AddTool(&mcp.Tool{Name: "get_order", InputSchema: id, OutputSchema: caller, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}, func(_ context.Context, r *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -339,7 +339,7 @@ await close();
 	runs(t, app, orders, `example.com/shop@1.2.0 {"caller":"anyone","payment":{"added":"later"}}`+strings.Repeat(" example.com/shop@1.2.0", 3)+" as user via scheduler shop function\n[ 1 ] undefined paid\npostgres://shop postgres://shop function", "node", "main.ts")
 	runs(t, app, orders, "example.com/shop@1.2.0 example.com/shop@1.2.0", "node", "page.ts")
 	rejectsEachLine(t, app, "wrong.ts", "import { apps, createApps, \"data-store\" as store, type Inputs, type Resources } from \"#holon-sh\";\nimport { connect, createApps as bind } from \"#holon-ui\";\nconst { app } = await connect();\n",
-		`apps.orders.get_order({ order: "1" });`, `(await apps.orders.get_order({ id: "1" })).total;`,
+		`apps.orders.get_order({ order: "1" });`, `(await apps.orders.get_order({ id: "1" })).total;`, `(await apps.orders.get_order({ id: "1" })).status === "sold";`,
 		`(await apps.orders.ids()).result;`,
 		`apps.orders.attach({ receipt: { id: "1", mimeType: "text/plain", size: 4 } });`, `apps.orders.attach({ receipt: { type: "text/plain", size: 4, stream: "paid" } });`,
 		`apps.orders.attach.prepare({ receipt: new File(["paid"], "r.txt") });`,
@@ -479,7 +479,7 @@ asyncio.run(main())
 	ok(t, os.Remove(filepath.Join(app, "mypy.py")))
 	runs(t, app, orders, "{'added': 'later', 'caller': 'example.com/shop@1.2.0'}"+strings.Repeat(" example.com/shop@1.2.0", 4)+" as user via scheduler {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}} paid example.com/shop@1.2.0 True ['1'] 2026-12-01 123 ('2026-12-01', 1)\n'STORE_URL' postgres://shop postgres://shop", filepath.Join(app, ".venv", "bin", "python"), "main.py")
 	rejectsEachLine(t, app, "wrong.py", "from holon.apps import Apps, Inputs, apps, create_apps, data_store\nasync def wrong() -> None:\n",
-		`    await apps.orders.get_order(order="1")`, `    (await apps.orders.get_order(id="1"))["total"]`,
+		`    await apps.orders.get_order(order="1")`, `    (await apps.orders.get_order(id="1"))["total"]`, `    (await apps.orders.get_order(id="1")).get("status") == "sold"`,
 		`    (await apps.orders.ids())["result"]`, `    synced = await apps.orders.sync()`,
 		`    apps.orders.audit.subscribe(since="2026-12-01")`, `    apps.orders.audit.subscribe(order_id="123")`,
 		`    apps.orders.open_audit.subscribe(since="2026-12-01")`,

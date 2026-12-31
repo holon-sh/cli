@@ -278,7 +278,7 @@ func CheckArgs(spec CheckSpec) []string {
 		if spec.PythonExecutable != "" {
 			args = append(args, "--python-executable", spec.PythonExecutable)
 		}
-		args = append(args, "--no-incremental", "--cache-dir", os.DevNull, "--check-untyped-defs", "--explicit-package-bases", "--exclude", `/(\.venv|venv|node_modules)/`, cmp.Or(spec.Entry, "."))
+		args = append(args, "--no-incremental", "--cache-dir", os.DevNull, "--check-untyped-defs", "--strict-equality", "--explicit-package-bases", "--exclude", `/(\.venv|venv|node_modules)/`, cmp.Or(spec.Entry, "."))
 		return append(args, spec.Extra...)
 	}
 	if spec.HasConfig && len(spec.Extra) > 0 {
