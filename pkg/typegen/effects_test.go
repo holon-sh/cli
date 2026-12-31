@@ -399,11 +399,15 @@ type (
 	}
 )
 
-// unlike has the method of a tidier for another type, and refunder is what the app needs of a generated client.
+// unlike has only one method of a tidier, and unlikely has another Tidy. refunder is what the app needs of a generated client.
 type (
-	tidier   interface{ Tidy(context.Context, wish) error }
+	tidier interface {
+		Look()
+		Tidy(context.Context, wish) error
+	}
 	wish     struct{}
 	unlike   struct{}
+	unlikely struct{}
 	refunder interface {
 		RefundAll(context.Context, ledger.RefundAllInput) (ledger.RefundAllOutput, error)
 	}
@@ -419,19 +423,28 @@ type (
 	closing struct{}
 	id      = string
 	wiper   interface {
-		Wipe(context.Context, []id) error
+		Wipe(context.Context, []id, func(n int)) error
 	}
+	saver       interface{ Save(context.Context, wish) error }
+	box[T any]  struct{}
+	embedded    struct{ box[wish] }
 )
 
-var wipes wiper = closing{}
+var (
+	wipes wiper = closing{}
+	saves saver = embedded{}
+)
 
-func (closing) Wipe(ctx context.Context, _ []string) error { return real{}.Clear(ctx) }
+func (closing) Wipe(ctx context.Context, _ []string, _ func(int)) error { return real{}.Clear(ctx) }
+func (box[T]) Save(ctx context.Context, _ T) error                      { return real{}.Clear(ctx) }
 
 func (closing) Close(ctx context.Context, _ string) error { return real{}.Clear(ctx) }
 
 var (
 	closes closer[string] = closing{}
 	queue                 = make(chan undo, 1)
+	sent                  = make(chan undo, 1)
+	nested                = map[string]map[string]undo{"a": {}}
 )
 
 // rows are functions in a table, which has no names of its fields, and order is what a call that refunds returns.
@@ -452,10 +465,13 @@ func refunded(ctx context.Context) order {
 	return order{}
 }
 
-func (unlike) Tidy(ctx context.Context, _ none) error { return real{}.Clear(ctx) }
+func (unlike) Tidy(ctx context.Context, _ wish) error { return real{}.Clear(ctx) }
+func (unlikely) Tidy(ctx context.Context) error       { return real{}.Clear(ctx) }
+func (unlikely) Look()                                {}
 func (fake) Tidy(context.Context, wish) error         { return nil }
+func (fake) Look()                                    {}
 
-var tidy, _ = tidier(fake{}), unlike{}
+var tidy tidier = fake{}
 
 func (real) Clear(ctx context.Context) error {
 	_, err := ledger.Client{}.RefundAll(ctx, ledger.RefundAllInput{ID: "1"})
@@ -473,6 +489,9 @@ func retry(ctx context.Context, do undo) error {
 var kept = &saga{store: real{}}
 
 func setUp(ctx context.Context) {
+	nested["a"]["b"] = real{}.Clear
+	_, _ = context.Cause(ctx).(interface{ Timeout() bool })
+	sent <- real{}.Clear
 	kept.steps = append(kept.steps, real{}.Clear)
 	kept.made = making(real{})
 	kept.said = retry(ctx, real{}.Clear)
@@ -499,7 +518,13 @@ func main() {
 	queue <- real{}.Clear
 	app.Fn.Read("badQueue", "", holon.Void(func(ctx context.Context, _ none) error { return (<-queue)(ctx) }))
 	app.Fn.Read("badGeneric", "", holon.Void(func(ctx context.Context, _ none) error { return closes.Close(ctx, "") }))
-	app.Fn.Read("badAliased", "", holon.Void(func(ctx context.Context, _ none) error { return wipes.Wipe(ctx, nil) }))
+	app.Fn.Read("badAliased", "", holon.Void(func(ctx context.Context, _ none) error { return wipes.Wipe(ctx, nil, nil) }))
+	app.Fn.Read("badBox", "", holon.Void(func(ctx context.Context, _ none) error { return saves.Save(ctx, wish{}) }))
+	app.Fn.Read("badNested", "", holon.Void(func(ctx context.Context, _ none) error { return nested["a"]["b"](ctx) }))
+	close(sent)
+	for each := range sent {
+		app.Fn.Read("badSent", "", holon.Void(func(ctx context.Context, _ none) error { return each(ctx) }))
+	}
 	app.Fn.Read("badReceiver", "", holon.Void(func(ctx context.Context, _ none) error { return refunded(ctx).show() }))
 	app.Fn.Read("badTarget", "", func(ctx context.Context, _ none) (int, error) {
 		totals[refunded(ctx).total] = 1

@@ -7,6 +7,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"maps"
 	"slices"
 	"strings"
 )
@@ -33,7 +34,7 @@ type goValue struct {
 func (m goModule) functions() []*function {
 	r := &goReader{goModule: m, byID: map[string]*function{}, declared: map[*ast.CallExpr]*function{}, values: map[string]goValue{}}
 	// A declaration names functions of any package, and is changed by calls in any other.
-	for _, read := range []func(*goPackage, goSource){r.tools, r.read, r.declare, r.modify} {
+	for _, read := range []func(*goPackage, goSource){r.types, r.tools, r.read, r.declare, r.modify} {
 		for _, p := range m.all() {
 			for _, source := range p.sources {
 				source.files = slices.DeleteFunc(slices.Clone(source.files), func(file *ast.File) bool {
@@ -55,51 +56,45 @@ func (r *goReader) add(id, name string, hints *hints, uses []use) *function {
 // id is the same each time that a package is checked.
 func (r *goReader) id(pos token.Pos) string { return r.Position(pos).String() }
 
-// shape returns what a method of an interface and those that fit it have in common: the name and the types. Each method is a
-// type of its own here, with that as the name of its only member.
-func shape(method *types.Func) string {
-	shape := method.Name()
-	for _, tuple := range []*types.Tuple{method.Signature().Params(), method.Signature().Results()} {
-		shape += ";"
-		for v := range tuple.Variables() {
-			shape += typeName(v.Type()) + ","
-		}
+// types adds the types that have methods. How much a method takes and returns is part of its name here. The types of that are
+// not, because each package that is checked has its own of the same type.
+func (r *goReader) types(_ *goPackage, source goSource) {
+	for _, file := range source.files {
+		ast.Inspect(file, func(n ast.Node) bool {
+			var t types.Type
+			switch n := n.(type) {
+			case *ast.InterfaceType:
+				t = source.info.TypeOf(n)
+			case *ast.TypeSpec:
+				if declared := source.info.Defs[n.Name]; declared != nil {
+					t = types.NewPointer(declared.Type())
+				}
+			}
+			if t == nil { // also in code around a library, which has no types here
+				return true
+			}
+			found := r.add("type "+r.id(n.Pos()), "", nil, nil)
+			found.Members = map[string]string{}
+			for method := range types.NewMethodSet(t).Methods() {
+				signature := method.Type().(*types.Signature)
+				name := fmt.Sprintf("%s;%d;%d", method.Obj().Name(), signature.Params().Len(), signature.Results().Len())
+				found.Members[name] = r.id(method.Obj().Pos())
+			}
+			if _, ok := n.(*ast.InterfaceType); ok {
+				found.Requires = slices.Collect(maps.Keys(found.Members))
+			}
+			return true
+		})
 	}
-	return shape
 }
 
-// typeName returns the name of t, or of what a pointer to it, or a list or a map of it, has, without aliases.
-func typeName(t types.Type) string {
-	t = types.Unalias(t)
-	if of, ok := t.(interface{ Elem() types.Type }); ok {
-		return fmt.Sprintf("%T of %s", t, typeName(of.Elem()))
-	}
-	return t.String()
-}
-
-// addMethod adds a method, or a function that is none.
-func (r *goReader) addMethod(info *types.Info, name *ast.Ident, called string, hints *hints, uses []use) {
-	f := r.add(r.id(name.Pos()), called, hints, uses)
-	if method, ok := info.Defs[name].(*types.Func); ok && method.Signature().Recv() != nil {
-		f.Members = map[string]string{shape(method): f.ID}
-	}
-}
-
-// named returns the use of name, or nothing if that is of a library. A method of an interface has no code here, and its own
-// ID: a generic one has other types wherever it is used.
+// named returns the use of name, or nothing if that is of a library.
 func (r *goReader) named(p *goPackage, info *types.Info, name *ast.Ident) []use {
 	used := info.Uses[name]
 	if used == nil || !used.Pos().IsValid() {
 		return nil
 	}
-	id := r.id(used.Pos())
-	if method, ok := used.(*types.Func); ok && method.Signature().Recv() != nil && types.IsInterface(method.Signature().Recv().Type()) {
-		if id = shape(method); r.byID["interface "+id] == nil {
-			f := r.add("interface "+id, method.Name(), nil, nil)
-			f.Members, f.Requires = map[string]string{id: id}, []string{id}
-		}
-	}
-	return []use{{ID: id, At: r.at(p, name.Pos())}}
+	return []use{{ID: r.id(used.Pos()), At: r.at(p, name.Pos())}}
 }
 
 // names returns what node names. As the value of a variable, it leaves out what a call returns that may fail: that has run.
@@ -201,7 +196,7 @@ func (r *goReader) read(p *goPackage, source goSource) {
 		variable.Uses = append(variable.Uses, r.names(p, info, value, true)...)
 	}
 	assign := func(target, value ast.Expr) {
-		if element, ok := target.(*ast.IndexExpr); ok {
+		for element, ok := target.(*ast.IndexExpr); ok; element, ok = target.(*ast.IndexExpr) {
 			target = element.X
 		}
 		if selector, ok := target.(*ast.SelectorExpr); ok {
@@ -219,7 +214,7 @@ func (r *goReader) read(p *goPackage, source goSource) {
 			switch n := n.(type) {
 			case *ast.FuncDecl:
 				if n.Body != nil {
-					r.addMethod(info, n.Name, n.Name.Name, nil, r.names(p, info, n.Body, false))
+					r.add(r.id(n.Name.Pos()), n.Name.Name, nil, r.names(p, info, n.Body, false))
 				}
 			case *ast.AssignStmt:
 				for i, target := range n.Lhs {
@@ -232,7 +227,15 @@ func (r *goReader) read(p *goPackage, source goSource) {
 					}
 				}
 			case *ast.RangeStmt:
-				assign(n.Value, n.X)
+				for _, target := range []ast.Expr{n.Key, n.Value} {
+					t := info.TypeOf(target)
+					if t == nil {
+						continue
+					}
+					if _, plain := t.Underlying().(*types.Basic); !plain {
+						assign(target, n.X)
+					}
+				}
 			case *ast.SendStmt:
 				assign(n.Chan, n.Value)
 			case *ast.CompositeLit:
@@ -276,7 +279,7 @@ func (r *goReader) tools(p *goPackage, source goSource) {
 		plain := slices.MinFunc(names, func(a, b *ast.Ident) int { return len(a.Name) - len(b.Name) })
 		for _, method := range names {
 			if hints := annotations[tool]; hints != nil && (method == plain || method.Name == "Start"+plain.Name) {
-				r.addMethod(source.info, method, alias+"."+tool, hints, nil)
+				r.add(r.id(method.Pos()), alias+"."+tool, hints, nil)
 			}
 		}
 	}
