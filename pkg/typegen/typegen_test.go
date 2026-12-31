@@ -512,10 +512,12 @@ func TestResolveDocumentFindsServerSources(t *testing.T) {
 	writeProvider(t, filepath.Join(root, "nested/src"), "orders")
 	writeProvider(t, filepath.Join(root, "both"), "both")
 	testfiles.Write(t, root, map[string]string{
-		"nested/src/main.py": pythonProvider, "both/server.py": pythonProvider, "none/package.json": "{}",
+		"nested/pyproject.toml": "", "nested/src/main.py": "from src.app import server\n", "nested/notes.txt": "", "nested/v1.0/main.py": "",
+		"both/server.py": pythonProvider, "none/package.json": "{}",
 	})
 	for p, want := range map[string]string{
-		"nested/src/app.py": "", "both/app.py": "", "both": "(found app.py and server.py): rename the helper, or name the entry in the app's path, as in path: ./server.py in holon.yaml", "none": "no server entry", "nested/src/main.py": "not a server entry", "missing": "no such file",
+		"nested/src/app.py": "", "both/app.py": "", "both": "(found app.py and server.py): rename the helper, or name the entry in the app's path, as in path: ./server.py in holon.yaml", "none": "no server entry", "missing": "no such file",
+		"nested/src/main.py": "", "nested/notes.txt": "name a .py, .ts, .js or .go file", "nested/v1.0/main.py": "Python imports v1.0/main.py as a module",
 	} {
 		doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: filepath.Join(root, p)}}, Options{})
 		if want != "" {
@@ -535,18 +537,22 @@ func TestSourceAppsWithAServerJSONDoNotStart(t *testing.T) {
 		t.Error("the app was started")
 		return nil
 	}}
-	for app, entry := range map[string]string{"python": "app.py", "typescript": "src/app.ts", "go": "app.go"} {
-		dir := filepath.Join(root, app)
-		testfiles.Write(t, dir, map[string]string{entry: "", "server.json": "{}"})
-		want := filepath.Join(dir, "server.json") + " is no longer read: move what it declares into the app's constructor and delete the file"
-		for _, p := range []string{dir, filepath.Join(dir, entry)} {
-			_, declared := Descriptor(t.Context(), p, options)
-			_, resolved := ResolveDocument(t.Context(), Source{Server: Path{Dir: p}}, options)
-			_, checked := Findings(t.Context(), Path{Dir: p}, options)
-			for _, err := range []error{declared, resolved, checked} {
-				if err == nil || err.Error() != want {
-					t.Errorf("%s: err = %v, want %q", p, err, want)
-				}
+	testfiles.Write(t, root, map[string]string{
+		"python/app.py": "", "python/server.json": "{}", "go/app.go": "", "go/server.json": "{}",
+		"typescript/src/app.ts": "", "typescript/server.json": "{}", "typescript/package.json": "{}",
+		"module/go.mod": "", "module/gateway/main.go": "", "module/gateway/server.json": "{}",
+	})
+	for p, file := range map[string]string{
+		"python": "python", "python/app.py": "python", "typescript": "typescript", "typescript/src/app.ts": "typescript", "go": "go", "go/app.go": "go",
+		"module/gateway/main.go": "module/gateway",
+	} {
+		p, want := filepath.Join(root, p), filepath.Join(root, file, "server.json")+" is no longer read: move what it declares into the app's constructor and delete the file"
+		_, declared := Descriptor(t.Context(), p, options)
+		_, resolved := ResolveDocument(t.Context(), Source{Server: Path{Dir: p}}, options)
+		_, checked := Findings(t.Context(), Path{Dir: p}, options)
+		for _, err := range []error{declared, resolved, checked} {
+			if err == nil || err.Error() != want {
+				t.Errorf("%s: err = %v, want %q", p, err, want)
 			}
 		}
 	}

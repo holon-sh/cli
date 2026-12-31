@@ -1121,21 +1121,32 @@ func TestDeployBuildsTheNamedEntry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		root := t.TempDir()
 		testfiles.Write(t, root, pythonApp("orders", "orders", ""))
-		testfiles.Write(t, root, map[string]string{manifestFileName: "apps:\n- name: orders\n  path: orders/server.py\n", "orders/app.py": "helper = 1\n"})
+		testfiles.Write(t, root, map[string]string{
+			"orders/app.py": "helper = 1\n", "orders/tools/main.py": "", "orders/.gitignore": "dist\n", "orders/dist/index.js": "",
+			"orders/package.json": `{"main":"dist/index.js"}`, "orders/src/index.ts": "", "orders/go.mod": "module example.com/orders\n", "orders/cmd/gateway/main.go": "package main\n",
+		})
 		h := newRunHarness(t)
 		builds := serveBuilds(t, h)
 		serveProduction(t, h)
 		h.start(t)
-		for _, args := range [][]string{{"--file", filepath.Join(root, manifestFileName)}, {"orders=" + filepath.Join(root, "orders/server.py")}} {
-			ok(t, executeCommand(t.Context(), append([]string{"deploy"}, args...), nil, nil, h.run))
-		}
-		if len(builds.calls) != 2 {
-			t.Fatalf("%d builds, want 2", len(builds.calls))
-		}
-		for _, build := range builds.calls {
-			if build.spec.Entry != "server.py" || build.files["app.py"] == nil {
-				t.Errorf("built %q of %d files", build.spec.Entry, len(build.files))
+		var built []string
+		for _, entry := range []string{"server.py", "tools/main.py", "src/index.ts", "cmd/gateway/main.go"} {
+			testfiles.Write(t, root, map[string]string{manifestFileName: "apps:\n- name: orders\n  path: orders/" + entry + "\n"})
+			for _, args := range [][]string{{"--file", filepath.Join(root, manifestFileName)}, {"orders=" + filepath.Join(root, "orders", entry)}} {
+				ok(t, executeCommand(t.Context(), append([]string{"deploy"}, args...), nil, nil, h.run))
+				built = append(built, entry)
 			}
+		}
+		for i, build := range builds.calls {
+			if build.spec.Entry != built[i] || build.files["app.py"] == nil || build.files[built[i]] == nil {
+				t.Errorf("built %q of %d files, want %s", build.spec.Entry, len(build.files), built[i])
+			}
+		}
+		if len(builds.calls) != len(built) {
+			t.Errorf("%d builds, want %d", len(builds.calls), len(built))
+		}
+		if err := executeCommand(t.Context(), []string{"deploy", "orders=" + filepath.Join(root, "orders/dist/index.js")}, nil, nil, h.run); err == nil || !strings.Contains(err.Error(), "source has no dist/index.js, which .gitignore") {
+			t.Errorf("deploy of an ignored entry = %v", err)
 		}
 	})
 }

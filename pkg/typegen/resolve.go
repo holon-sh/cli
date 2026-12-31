@@ -520,21 +520,21 @@ func runGo(ctx context.Context, s *preparedSource, o Options, methods []string) 
 		return nil, err
 	}
 	defer os.RemoveAll(dir)
-	server := filepath.Join(dir, "server")
+	server, main := filepath.Join(dir, "server"), filepath.Join(s.origin, filepath.Dir(s.entry))
 	var stderr bytes.Buffer
 	build := func(overlay string) error {
 		if err := checkGoMod(ctx, program, s.origin, overlay); err != nil {
 			return err
 		}
 		stderr.Reset()
-		if err := commandenv.RunStreaming(ctx, s.origin, program, []string{"build", "-buildmode=exe", "-overlay=" + overlay, "-o", server, "."}, append(os.Environ(), hermetic...), io.Discard, &stderr); err != nil {
+		if err := commandenv.RunStreaming(ctx, main, program, []string{"build", "-buildmode=exe", "-overlay=" + overlay, "-o", server, "."}, append(os.Environ(), hermetic...), io.Discard, &stderr); err != nil {
 			return fmt.Errorf("%s: %w\n%s", s.origin, err, &stderr)
 		}
 		return nil
 	}
 	if err = build(""); err != nil {
 		module := findUp(evalPath(s.origin), "go.mod")
-		packages := importedClients(ctx, program, module, s.origin)
+		packages := importedClients(ctx, program, module, main)
 		if len(packages) == 0 {
 			return nil, err
 		}

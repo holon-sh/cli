@@ -216,16 +216,18 @@ func SourceEntry(root string) (string, error) {
 	return entry, nil
 }
 
-// SplitSource returns the folder of the app at p, and its entry if p names that file instead of the folder.
+// SplitSource returns the folder of the app at p, and its entry if p names that file instead of the folder. The folder is then
+// the nearest one with a manifest of the entry's language, or else the one that holds the entry.
 func SplitSource(p string) (root, entry string) {
 	if !IsFile(p) {
 		return p, ""
 	}
-	root, entry = filepath.Dir(p), filepath.Base(p)
-	if filepath.Base(root) == "src" {
-		root, entry = filepath.Dir(root), "src/"+entry
+	root = filepath.Dir(p)
+	if manifest := findUp(root, Manifests[entryTargets[filepath.Ext(p)]]); manifest != "" {
+		root = filepath.Dir(manifest)
 	}
-	return root, entry
+	entry, _ = filepath.Rel(root, p)
+	return root, filepath.ToSlash(entry)
 }
 
 func serverEntry(p string) (root, entry string, err error) {
@@ -239,21 +241,27 @@ func serverEntry(p string) (root, entry string, err error) {
 			return "", "", fmt.Errorf("%s: %w", p, err)
 		}
 		if entry == "" {
-			return "", "", fmt.Errorf("%s has no server entry: expected one of %s", p, strings.Join(recipe.Entries, ", "))
+			return "", "", fmt.Errorf("%s has no server entry: expected one of %s, or the entry named in the app's path", p, strings.Join(recipe.Entries, ", "))
 		}
 	} else {
 		if !info.Mode().IsRegular() {
 			return "", "", fmt.Errorf("server entry must be a regular file: %s", p)
 		}
 		root, entry = SplitSource(p)
-		if !slices.Contains(recipe.Entries, entry) {
-			return "", "", fmt.Errorf("%s is not a server entry: expected one of %s", p, strings.Join(recipe.Entries, ", "))
+		target := entryTargets[filepath.Ext(entry)]
+		if target == "" {
+			return "", "", fmt.Errorf("%s cannot be an app's entry: name a .py, .ts, .js or .go file", p)
+		}
+		if target == TargetPy && strings.Contains(strings.TrimSuffix(entry, ".py"), ".") {
+			return "", "", fmt.Errorf("%s cannot be an app's entry: Python imports %s as a module, whose name has no dots", p, entry)
 		}
 	}
-	if file := filepath.Join(root, "server.json"); IsFile(file) {
-		return "", "", fmt.Errorf("%s is no longer read: move what it declares into the app's constructor and delete the file", file)
+	for _, dir := range []string{root, filepath.Join(root, filepath.Dir(entry))} {
+		if file := filepath.Join(dir, "server.json"); IsFile(file) {
+			return "", "", fmt.Errorf("%s is no longer read: move what it declares into the app's constructor and delete the file", file)
+		}
 	}
-	return root, filepath.ToSlash(entry), nil
+	return root, entry, nil
 }
 
 // AppConsumer reads what the project at source calls and, if it is an app, where its server is. Whether it is one is known
@@ -474,7 +482,7 @@ func checkGoMod(ctx context.Context, program, dir, overlay string) error {
 		return err
 	}
 	var stdout, stderr bytes.Buffer
-	if err := commandenv.RunStreaming(ctx, dir, program, []string{"list", "-e", "-deps", "-overlay=" + overlay, "-f", replaced, "."}, append(os.Environ(), hermetic...), &stdout, &stderr); err != nil {
+	if err := commandenv.RunStreaming(ctx, dir, program, []string{"list", "-e", "-deps", "-overlay=" + overlay, "-f", replaced, "./..."}, append(os.Environ(), hermetic...), &stdout, &stderr); err != nil {
 		return fmt.Errorf("%s: %w\n%s", dir, err, &stderr)
 	}
 	for line := range strings.Lines(stdout.String()) {

@@ -755,11 +755,12 @@ func snapshotSource(app manifestApp, destination string) (string, error) {
 }
 
 func checkSourceEntry(app manifestApp, root string) error {
-	entry, err := app.Entry, error(nil)
-	if entry == "" {
-		if entry, err = typegen.SourceEntry(root); err != nil {
-			return err
-		}
+	if app.Entry != "" {
+		return nil
+	}
+	entry, err := typegen.SourceEntry(root)
+	if err != nil {
+		return err
 	}
 	refused := entry == ""
 	if ext := filepath.Ext(entry); !refused && (ext == ".ts" || ext == ".js") {
@@ -770,7 +771,7 @@ func checkSourceEntry(app manifestApp, root string) error {
 		refused = pkg.Launches()
 	}
 	if refused {
-		return fmt.Errorf("%s: holon dev and holon deploy run an app from its entry file (%s); ship it as an image: app", app.Name, strings.Join(recipe.Entries, ", "))
+		return fmt.Errorf("%s: holon dev and holon deploy run an app from its entry file (%s); name it in the app's path, or ship it as an image: app", app.Name, strings.Join(recipe.Entries, ", "))
 	}
 	return nil
 }

@@ -29,7 +29,7 @@ type App struct {
 	Name       string `json:"name" yaml:"name" jsonschema:"Unique app DNS label."`
 	Image      string `json:"image,omitempty" yaml:"image,omitempty" jsonschema:"SHA-256-pinned OCI image."`
 	Descriptor string `json:"descriptor,omitempty" yaml:"descriptor,omitempty" jsonschema:"Image apps only: relative path of the image's server.json, which declares its inputs, egress and the apps it requires."`
-	Path       string `json:"path,omitempty" yaml:"path,omitempty" jsonschema:"Relative source directory, or the app's entry file in it."`
+	Path       string `json:"path,omitempty" yaml:"path,omitempty" jsonschema:"Relative source directory, or the app's entry file."`
 	Entry      string `json:"-" yaml:"-"` // the entry file that Path named, relative to it
 }
 
