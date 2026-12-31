@@ -103,7 +103,6 @@ type ClientConfig struct {
 	HTTPClient  *http.Client
 	file        string
 	noManifest  bool
-	confirm     bool
 }
 
 type authState struct {
@@ -122,7 +121,6 @@ type Client struct {
 	assertion   func(context.Context) (string, error)
 	output      io.Writer
 	interactive bool
-	confirm     bool
 	mu          sync.Mutex
 	controlMu   sync.Mutex
 	session     *mcp.ClientSession
@@ -181,7 +179,7 @@ func (m *Client) oauthCtx(ctx context.Context) context.Context {
 func newLocalAuthManager(config ClientConfig) (*Client, error) {
 	manager := &Client{
 		state: authState{Access: map[string]*oauth2.Token{}}, output: cmp.Or(config.Output, io.Discard),
-		interactive: config.Interactive, confirm: config.confirm,
+		interactive: config.Interactive,
 	}
 	id, hasID := os.LookupEnv("HOLON_CLIENT_ID")
 	secret, hasSecret := os.LookupEnv("HOLON_CLIENT_SECRET")

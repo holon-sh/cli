@@ -296,7 +296,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 }
 
 func TestConcurrentProductionChanges(t *testing.T) {
-	for _, command := range []string{"deploy hosted=https://example.com/deployed", "app remove hosted --env prod --yes"} {
+	for _, command := range []string{"deploy hosted=https://example.com/deployed", "app remove hosted --env prod"} {
 		for _, tc := range []struct {
 			changed, want string
 			status        int
