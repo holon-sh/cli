@@ -546,10 +546,7 @@ func goRequires(dir string, modules ...string) (bool, error) {
 
 // ReadPackageJSON reads dir's package.json, and returns an empty one if dir has none.
 func ReadPackageJSON(dir string) (manifest PackageJSON, err error) {
-	data, err := readOptional(filepath.Join(dir, "package.json"))
-	if err == nil && data != nil {
-		err = json.Unmarshal(data, &manifest)
-	}
+	err = readManifest(dir, TargetTS, json.Unmarshal, &manifest)
 	return manifest, err
 }
 
@@ -594,7 +591,6 @@ func requirementName(requirement string) string {
 
 type pyproject struct {
 	Project struct {
-		Identity
 		Dependencies         []string            `toml:"dependencies"`
 		OptionalDependencies map[string][]string `toml:"optional-dependencies"`
 	} `toml:"project"`

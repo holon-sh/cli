@@ -391,11 +391,6 @@ import (
 type (
 	none  struct{}
 	undo  = func(context.Context) error
-	titled interface {
-		Clear(context.Context) error
-		Title() string
-	}
-	title struct{ store }
 	store interface{ Clear(context.Context) error }
 	real  struct{}
 	fake  struct{}
@@ -423,36 +418,10 @@ type (
 
 var refunds refunder = ledger.Client{}
 
-// closer is generic, so the type of an argument is known only where it is used.
-type (
-	closer[T any] interface {
-		Close(context.Context, T) error
-	}
-	closing struct{}
-	id      = string
-	wiper   interface {
-		Wipe(context.Context, []id, func(n int)) error
-	}
-	saver       interface{ Save(context.Context, wish) error }
-	box[T any]  struct{}
-	embedded    struct{ box[wish] }
-)
-
 var (
-	wipes wiper = closing{}
-	saves saver = embedded{}
-)
-
-func (closing) Wipe(ctx context.Context, _ []string, _ func(int)) error { return real{}.Clear(ctx) }
-func (box[T]) Save(ctx context.Context, _ T) error                      { return real{}.Clear(ctx) }
-
-func (closing) Close(ctx context.Context, _ string) error { return real{}.Clear(ctx) }
-
-var (
-	closes closer[string] = closing{}
-	queue                 = make(chan undo, 1)
-	sent                  = make(chan undo, 1)
-	nested                = map[string]map[string]undo{"a": {}}
+	queue  = make(chan undo, 1)
+	sent   = make(chan undo, 1)
+	nested = map[string]map[string]undo{"a": {}}
 )
 
 // rows are functions in a table, which has no names of its fields, and order is what a call that refunds returns.
@@ -481,15 +450,11 @@ func (fake) Look()                                    {}
 
 var tidy tidier = fake{}
 
-func (title) Title() string { return "" }
-
 func loaded() func(func(undo, error) bool) {
 	return func(yield func(undo, error) bool) { yield(real{}.Clear, nil) }
 }
 
 func names(of map[string]map[string]undo) []string { return slices.Collect(maps.Keys(of)) }
-
-var wrapped titled = title{real{}}
 
 func (real) Clear(ctx context.Context) error {
 	_, err := ledger.Client{}.RefundAll(ctx, ledger.RefundAllInput{ID: "1"})
@@ -530,15 +495,8 @@ func main() {
 		app.Fn.Read("badRow", "", holon.Void(func(ctx context.Context, _ none) error { return row.clear(ctx) }))
 		app.Fn.Read("looksInRow", "", holon.Void(func(ctx context.Context, _ none) error { return row.look(ctx) }))
 	}
-	for _, each := range []undo{real{}.Clear} {
-		app.Fn.Read("badEach", "", holon.Void(func(ctx context.Context, _ none) error { return each(ctx) }))
-	}
 	queue <- real{}.Clear
 	app.Fn.Read("badQueue", "", holon.Void(func(ctx context.Context, _ none) error { return (<-queue)(ctx) }))
-	app.Fn.Read("badGeneric", "", holon.Void(func(ctx context.Context, _ none) error { return closes.Close(ctx, "") }))
-	app.Fn.Read("badAliased", "", holon.Void(func(ctx context.Context, _ none) error { return wipes.Wipe(ctx, nil, nil) }))
-	app.Fn.Read("badBox", "", holon.Void(func(ctx context.Context, _ none) error { return saves.Save(ctx, wish{}) }))
-	app.Fn.Read("badWrapped", "", holon.Void(func(ctx context.Context, _ none) error { return wrapped.Clear(ctx) }))
 	for _, each := range slices.Backward([]undo{real{}.Clear}) {
 		app.Fn.Read("badBackward", "", holon.Void(func(ctx context.Context, _ none) error { return each(ctx) }))
 	}

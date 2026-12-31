@@ -237,6 +237,54 @@ func (m *Client) Session(ctx context.Context, name string) (protocol.SessionResp
 	return session.SessionResponse, err
 }
 
+type (
+	// sessionAnswer is a session's answer with what the installation worked out about its apps when it was read, which
+	// protocol.SessionResponse does not carry yet.
+	sessionAnswer struct {
+		protocol.SessionResponse
+
+		Compute sessionCompute `json:"compute"`
+	}
+	sessionCompute struct {
+		Apps []appCompute `json:"apps"`
+	}
+	appCompute struct {
+		App     string   `json:"app"`
+		Notices []notice `json:"notices"`
+	}
+	// notice is one thing that happened to an app, in the installation's own sentence. Output is what the app last wrote
+	// before an exit that nothing explains.
+	notice struct {
+		Reason  string `json:"reason"`
+		Phase   string `json:"phase"`
+		LastAt  string `json:"lastAt"`
+		Message string `json:"message"`
+		Output  string `json:"output"`
+	}
+)
+
+// lines are the notices of app, or of every app when app is empty, each with its output under it.
+func (c sessionCompute) lines(app string) []string {
+	var lines []string
+	for _, a := range c.Apps {
+		if app != "" && app != a.App {
+			continue
+		}
+		for _, n := range a.Notices {
+			lines = append(lines, n.text())
+		}
+	}
+	return lines
+}
+
+// text is the notice as the installation wrote it, with its output indented under it.
+func (n notice) text() string {
+	if n.Output == "" {
+		return n.Message
+	}
+	return n.Message + "\n  " + strings.ReplaceAll(n.Output, "\n", "\n  ")
+}
+
 func (m *Client) awaitSession(ctx context.Context, name, revision string) (sessionAnswer, error) {
 	var session sessionAnswer
 	request := protocol.GetSessionRequest{Session: name, Revision: revision}

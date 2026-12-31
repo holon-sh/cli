@@ -42,9 +42,9 @@ const (
 )
 
 // effect returns the most that a tool with the hints does. Without hints it returns the least, so that nothing is refused.
-func (h *hints) effect() int {
+func (h hints) effect() int {
 	switch {
-	case h == nil || h.ReadOnlyHint == nil && h.DestructiveHint == nil, h.ReadOnlyHint != nil && *h.ReadOnlyHint:
+	case h.ReadOnlyHint == nil && h.DestructiveHint == nil, h.ReadOnlyHint != nil && *h.ReadOnlyHint:
 		return reads
 	case h.DestructiveHint != nil && !*h.DestructiveHint:
 		return adds
