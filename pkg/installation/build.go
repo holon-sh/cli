@@ -510,14 +510,6 @@ func lockSources(manifest manifestSpec) (func(), error) {
 	return typegen.AcquireLocks(consumers)
 }
 
-func pathAppConsumer(app manifestApp) (*typegen.Consumer, error) {
-	c, err := typegen.AppConsumer(app.Name, app.Source(), true)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", app.Name, err)
-	}
-	return c, nil
-}
-
 func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []protocol.App, options buildOptions) (_ protocol.AppsRequest, err error) {
 	apps := slices.Clone(resolved.Apps)
 	names := make([]string, len(apps))

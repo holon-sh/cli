@@ -271,21 +271,17 @@ func serverEntry(p string) (root, entry string, err error) {
 // AppConsumer reads what the project at source calls and, if it is an app, where its server is. Whether it is one is known
 // from the project's list of apps or from how holon dev finds them, so its source does not have to tell.
 func AppConsumer(name, source string, app bool) (*Consumer, error) {
-	dir, entry := SplitSource(source)
+	dir, _ := SplitSource(source)
 	targets, err := DeclaredTargets(dir)
+	var own Path
+	if err == nil && app {
+		own.Dir = source
+		_, _, err = serverEntry(source)
+	}
 	if err != nil {
 		return nil, err
 	}
-	if entry == "" {
-		if entry, err = SourceEntry(dir); err != nil {
-			return nil, fmt.Errorf("%s: %w", dir, err)
-		}
-	}
-	var own Path
-	if entry != "" && app {
-		own = Path{Dir: source}
-	}
-	if len(targets) == 0 && own.Dir == "" {
+	if len(targets) == 0 && !app {
 		return nil, nil
 	}
 	return &Consumer{Name: name, Dir: dir, Targets: targets, Server: own}, nil

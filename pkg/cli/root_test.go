@@ -129,12 +129,14 @@ func TestProjectRunsForEachApp(t *testing.T) {
 	goMod, goSum := testfiles.Read(t, "../..", "go.mod"), testfiles.Read(t, "../..", "go.sum")
 	t.Chdir(root)
 	testfiles.Write(t, root, map[string]string{
-		"holon.yaml":         "apps:\n- {name: pricing, path: pricing}\n- {name: orders, path: orders}\n- {name: site, path: site}\n",
-		"pricing/go.mod":     strings.Replace(goMod, "module github.com/holon-sh/cli\n", "module example.com/pricing\n", 1),
-		"pricing/go.sum":     goSum,
-		"pricing/pricing.go": "package pricing\n",
-		"orders/server.py":   pythonServer,
-		"site/index.html":    "<p>no runtime and no MCP server</p>",
+		"holon.yaml":     "apps:\n- {name: pricing, path: pricing}\n- {name: orders, path: orders}\n",
+		"pricing/go.mod": strings.Replace(goMod, "module github.com/holon-sh/cli\n", "module example.com/pricing\n", 1),
+		"pricing/go.sum": goSum,
+		"pricing/server.go": `package main
+import ("context"; "log"; holon "github.com/holon-sh/sdk-go")
+func main() { log.Fatal(holon.NewApp(holon.AppConfig{Name: "example.com/pricing", Version: "1.0.0", Description: "Pricing"}).Serve(context.Background())) }
+`,
+		"orders/server.py": pythonServer,
 	})
 	orders := filepath.Join(root, "orders")
 	release, err := typegen.AcquireLocks([]typegen.Consumer{{Dir: orders}})
@@ -147,6 +149,8 @@ func TestProjectRunsForEachApp(t *testing.T) {
 	run(t, true, "types", "generate")
 	release()
 	run(t, false, "types", "generate")
+	testfiles.OK(t, os.Rename("pricing/server.go", "pricing/main.go"))
+	runFails(t, "pricing has no server entry", "check")
 }
 
 func TestCheckGeneratesFirst(t *testing.T) {
@@ -246,10 +250,10 @@ func TestGoAppsInAFreshClone(t *testing.T) {
 		"pair/holon.yaml":        "apps:\n- {name: gate, path: cmd/gate/server.go}\n- {name: worker, path: cmd/worker/server.go}\n- {name: stock, path: ../solo/installed}\n",
 		"caller/holon.yaml":      "apps:\n- {name: caller, path: .}\n- {name: stock, path: wrong}\n- {name: orders, path: ../shop}\n",
 		"caller/staging.yaml":    "apps:\n- {name: caller, path: .}\n- {name: solo, path: ../solo}\n",
-		"caller/wrong/server.go": "package main\n\nfunc main() {}\n", "caller/caller.go": "package caller\n",
+		"caller/wrong/server.go": "package main\n\nfunc main() {}\n", "sdk/holon.go": "package holon\n",
 		"fork/holon.yaml":         "apps:\n- {name: fork, path: cmd/fork/server.go}\n- {name: depot, path: ../shop/depot}\n",
 		"fork/cmd/fork/server.go": "package main\n\nimport _ \"example.com/fork/holon/depot\"\n\ntype AppConfig struct{ Requires map[string]struct{} }\n\nvar _ = AppConfig{Requires: map[string]struct{}{\"depot\": {}}}\n\nfunc main() {}\n",
-		"sdk/go.mod":              "module github.com/holon-sh/sdk-go\n\ngo 1.27.0\n", "sdk/holon.go": "package holon\n",
+		"sdk/go.mod":              "module github.com/holon-sh/sdk-go\n\ngo 1.27.0\n",
 	}
 	goMod := strings.Replace(testfiles.Read(t, "../..", "go.mod"), "modelcontextprotocol/go-sdk v1.9.1\n", "modelcontextprotocol/go-sdk v1.9.1 // indirect\n", 1)
 	for _, module := range []string{"loop", "shop", "solo", "caller", "fork", "bound", "deep", "pair"} {
@@ -260,7 +264,7 @@ func TestGoAppsInAFreshClone(t *testing.T) {
 	for _, app := range []struct{ dir, name, imports, uses string }{
 		{"loop/a", "a", "example.com/loop/holon/b", `Requires: Apps{"b": {}}`}, {"loop/b", "b", "example.com/loop/holon/a", `Requires: Apps{"a": {}}`},
 		{"shop", "orders", "example.com/shop/holon/stock", `Requires: Apps{"stock": {}}`}, {"shop/stock", "stock", "example.com/shop/holon/depot", `Requires: Apps{"depot": {}}`}, {"shop/depot", "depot", "os", ""},
-		{"solo", "solo", "example.com/solo/holon/stock", `Requires: Apps{"stock": {}}`}, {"solo/unlisted", "unlisted", "example.com/solo/holon/stock", `Requires: Apps{"stock": {}}`}, {"solo/installed", "stock", "os", ""},
+		{"caller", "caller", "os", ""}, {"solo", "solo", "example.com/solo/holon/stock", `Requires: Apps{"stock": {}}`}, {"solo/unlisted", "unlisted", "example.com/solo/holon/stock", `Requires: Apps{"stock": {}}`}, {"solo/installed", "stock", "os", ""},
 		{"bound", "bound", "example.com/bound/holon/db", `Bindings: []string{"db"}`}, {"deep/cmd/deep", "deep", "example.com/deep/holon/stock", `Requires: Apps{"stock": {}}`},
 		{"pair/cmd/gate", "gate", "example.com/pair/holon/worker", `Requires: Apps{"worker": {}}`}, {"pair/cmd/worker", "worker", "example.com/pair/holon/stock", `Requires: Apps{"stock": {}}`},
 	} {

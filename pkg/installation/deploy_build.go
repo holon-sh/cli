@@ -32,12 +32,8 @@ func deploySources(ctx context.Context, apps []manifestApp, read map[string]stri
 		if app.Path == "" {
 			continue
 		}
-		if consumer, err := pathAppConsumer(*app); err != nil {
-			return err
-		} else if consumer != nil {
-			for _, name := range app.uses() {
-				typed[name] = true
-			}
+		for _, name := range app.uses() {
+			typed[name] = true
 		}
 		sources[app.Name] = app
 	}

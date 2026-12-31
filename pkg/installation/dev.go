@@ -839,9 +839,9 @@ func (d *devLoop) check(ctx context.Context, app manifestApp, served *typegen.Se
 }
 
 func (d *devLoop) clients(ctx context.Context, app manifestApp, own *typegen.Served) (*typegen.Prepared, error) {
-	consumer, err := pathAppConsumer(app)
-	if err != nil || consumer == nil {
-		return nil, err
+	consumer, err := typegen.AppConsumer(app.Name, app.Source(), true)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", app.Name, err)
 	}
 	consumer.Descriptor = app.resolved.descriptor
 	if consumer.Server.Served = own; own == nil {
@@ -874,24 +874,21 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	if err != nil {
 		return false, err
 	}
-	var genDir string
-	if prepared != nil {
-		genDir, err = os.MkdirTemp("", "holon-generated-")
-		if err != nil {
+	genDir, err := os.MkdirTemp("", "holon-generated-")
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = os.RemoveAll(genDir) }()
+	if err := prepared.WriteClients(app.Name, genDir); err != nil {
+		return false, err
+	}
+	if own == d.contracts[app.Name].served {
+		if err := prepared.Write(io.Discard); err != nil {
 			return false, err
 		}
-		defer func() { _ = os.RemoveAll(genDir) }()
-		if err := prepared.WriteClients(app.Name, genDir); err != nil {
-			return false, err
-		}
-		if own == d.contracts[app.Name].served {
-			if err := prepared.Write(io.Discard); err != nil {
-				return false, err
-			}
-		}
-		for _, name := range app.uses() {
-			fp += name + cmp.Or(d.contracts[name].document, &typegen.Document{}).Digest
-		}
+	}
+	for _, name := range app.uses() {
+		fp += name + cmp.Or(d.contracts[name].document, &typegen.Document{}).Digest
 	}
 	if err := checkSourceEntry(app, userDir); err != nil {
 		return false, err
