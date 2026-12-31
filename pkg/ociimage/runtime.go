@@ -23,40 +23,29 @@ import (
 	"oras.land/oras-go/v2/content"
 )
 
-type bridgeDigests struct{ diffID, binary digest.Digest }
-
 var cachedBridges sync.Map
 
 type AdaptOptions struct {
-	Origin, Source string
-	CheckedLayers  *sync.Map
-	Bridges        fs.FS
+	Origin        string
+	CheckedLayers *sync.Map
+	Bridges       fs.FS
 }
 
-func bridgeLayerDigests(layer digest.Digest, data []byte) (bridgeDigests, error) {
+func bridgeDiffID(layer digest.Digest, data []byte) (digest.Digest, error) {
 	if cached, ok := cachedBridges.Load(layer); ok {
-		return cached.(bridgeDigests), nil
+		return cached.(digest.Digest), nil
 	}
 	zipper, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
-		return bridgeDigests{}, err
+		return "", err
 	}
 	defer zipper.Close()
-	diffID, binary := digest.Canonical.Digester(), digest.Canonical.Digester()
-	tee := io.TeeReader(zipper, diffID.Hash())
-	archive := tar.NewReader(tee)
-	if _, err := archive.Next(); err != nil {
-		return bridgeDigests{}, err
+	diffID, err := digest.Canonical.FromReader(zipper)
+	if err != nil {
+		return "", err
 	}
-	if _, err := io.Copy(binary.Hash(), archive); err != nil {
-		return bridgeDigests{}, err
-	}
-	if _, err := io.Copy(io.Discard, tee); err != nil {
-		return bridgeDigests{}, err
-	}
-	digests := bridgeDigests{diffID: diffID.Digest(), binary: binary.Digest()}
-	cachedBridges.Store(layer, digests)
-	return digests, nil
+	cachedBridges.Store(layer, diffID)
+	return diffID, nil
 }
 
 func AdaptRuntime(ctx context.Context, repository oras.Target, image *Image, options AdaptOptions) error {
@@ -68,9 +57,9 @@ func AdaptRuntime(ctx context.Context, repository oras.Target, image *Image, opt
 		return fmt.Errorf("unsupported bridge architecture %q", image.Architecture)
 	}
 	layer := content.NewDescriptorFromBytes(image.layerMediaType, data)
-	var payload bridgeDigests
+	var diffID digest.Digest
 	if err == nil {
-		payload, err = bridgeLayerDigests(layer.Digest, data)
+		diffID, err = bridgeDiffID(layer.Digest, data)
 	}
 	if err != nil {
 		return err
@@ -91,10 +80,6 @@ func AdaptRuntime(ctx context.Context, repository oras.Target, image *Image, opt
 	image.Config.Entrypoint = append(launcher, entrypoint...)
 	image.Config.Cmd = cmd
 	image.Config.StopSignal = "SIGTERM"
-	if image.Config.Labels == nil {
-		image.Config.Labels = map[string]string{}
-	}
-	image.Config.Labels["sh.holon.bridge.runtime"], image.Config.Labels["sh.holon.bridge.source"] = payload.binary.String(), options.Source
 	exists, err := repository.Exists(ctx, layer)
 	if err == nil && !exists {
 		err = repository.Push(ctx, layer, bytes.NewReader(data))
@@ -105,7 +90,7 @@ func AdaptRuntime(ctx context.Context, repository oras.Target, image *Image, opt
 	if image.RootFS.Type != "layers" || len(image.RootFS.DiffIDs) != len(image.Layers) {
 		return errors.New("image rootfs does not match its layers")
 	}
-	image.AppendLayer(layer, payload.diffID, "holon stdio bridge")
+	image.AppendLayer(layer, diffID, "holon stdio bridge")
 	return nil
 }
 

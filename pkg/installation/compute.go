@@ -8,7 +8,7 @@ import (
 
 type (
 	// sessionAnswer is a session's answer with what the installation worked out about its apps when it was read, which
-	// protocol.SessionResponse does not carry yet. An older installation sends no compute.
+	// protocol.SessionResponse does not carry yet.
 	sessionAnswer struct {
 		protocol.SessionResponse
 
