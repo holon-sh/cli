@@ -91,7 +91,7 @@ func resolveManifestFile(file, workDir string) (manifestSpec, error) {
 			if ws.Err != nil {
 				return manifestSpec{}, ws.Err
 			}
-			file, spec.defaultApp, spec.baseDir = ws.File, ws.App, cmp.Or(ws.Dir, startDir)
+			file, spec.defaultApp, spec.baseDir = ws.File, ws.App.Name, cmp.Or(ws.Dir, startDir)
 		}
 		if file == "" {
 			return spec, nil
