@@ -255,13 +255,17 @@ import (
 	{{if or .Reads .Events}}"iter"{{end}}
 	"maps"
 	"slices"
-	"strings"
+	"time"
 
 	holon "`+GoRuntimeModule+`"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
+	{{if or .Tasks .Reads .Events}}"github.com/modelcontextprotocol/go-sdk/mcp"{{end}}
 )
 
-var _ json.RawMessage // the type of a value may need the package
+// The type of a value may need these packages.
+var (
+	_ json.RawMessage
+	_ time.Time
+)
 
 // `+goAnnotations+` is what the app says that its tools do. holon check reads it.
 var `+goAnnotations+` = {{literal .Annotations}}
@@ -277,13 +281,7 @@ func Connect(ctx context.Context, opts ...holon.ConnectOption) (*Client, error) 
 
 // Unwrap makes a function that returns e refuse its own caller with what the app said, or with what it asks.
 func (e *Error) Unwrap() error {
-	asks := e.Error()
-	for _, asked := range e.Result.InputRequests {
-		if question, ok := asked.(*mcp.ElicitParams); ok {
-			asks += strings.TrimRight(": "+question.Message+" "+question.URL, " ")
-		}
-	}
-	return &holon.ToolError{Message: cmp.Or(Text(e.Result), asks)}
+	return &holon.ToolError{Message: cmp.Or(Text(e.Result), e.Error())}
 }
 
 func connected(caller Caller) Caller {
