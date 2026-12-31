@@ -28,13 +28,12 @@ import (
 	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/commandenv"
 	"github.com/holon-sh/cli/internal/flong"
+	"github.com/holon-sh/cli/pkg/appcheck"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/cli/pkg/tooling"
-	"github.com/holon-sh/cli/tooling/python"
 	"github.com/holon-sh/om"
 	"github.com/holon-sh/protocol"
-	"github.com/holon-sh/protocol/hookartifact"
 	"github.com/holon-sh/protocol/runtimecontract"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/opencontainers/go-digest"
@@ -50,13 +49,6 @@ const (
 	ContractFile = "holon-contract.json"
 	unversioned  = "0.0.0"
 	readingHint  = "holon starts the app to read its functions, without its environment and secrets. Connect to other services when a function runs, not before. If the project only calls apps, give its entry another name than server."
-)
-
-var (
-	//go:embed tsc.cjs
-	tscScript string
-	//go:embed functions.cjs
-	functionsScript string
 )
 
 type (
@@ -246,91 +238,6 @@ func sandboxReadRoots(origin string) []string {
 	}
 	walkNodeModules(origin, scope)
 	return roots
-}
-
-type CheckSpec struct {
-	Language         string
-	Entry            string
-	Extra            []string
-	HasConfig        bool
-	PythonExecutable string
-	PythonVersion    string
-}
-
-func HookFiles(dir, language string) []string {
-	hooks, err := hookartifact.Discover(os.DirFS(dir))
-	if err != nil {
-		return nil
-	}
-	var files []string
-	runtime := map[string]string{"python": "python", "typescript": "node"}[language]
-	for _, h := range hooks {
-		if h.Runtime == runtime {
-			files = append(files, h.Path)
-		}
-	}
-	return files
-}
-
-// checkArgs returns the arguments of the type checker, which may write to the directory cache.
-func checkArgs(spec CheckSpec, cache string) []string {
-	if spec.Language == "go" {
-		return []string{"vet", "-trimpath", "./..."}
-	}
-	if spec.Language == "python" {
-		args := []string{"-P", "-m", "mypy"}
-		if spec.PythonVersion != "" {
-			args = append(args, "--python-version", spec.PythonVersion)
-		}
-		if spec.PythonExecutable != "" {
-			args = append(args, "--python-executable", spec.PythonExecutable)
-		}
-		args = append(args, "--no-incremental", "--export-ref-info", "--no-sqlite-cache", "--cache-dir", cache, "--check-untyped-defs", "--strict-equality", "--explicit-package-bases", "--exclude", `/(\.venv|venv|node_modules)/`, cmp.Or(spec.Entry, "."))
-		return append(args, spec.Extra...)
-	}
-	if spec.HasConfig && len(spec.Extra) > 0 {
-		return slices.Concat([]string{"-e", tscScript, "--", "hooks"}, spec.Extra)
-	}
-	args := []string{"-e", tscScript, "--", "tsc", "--noEmit"}
-	if !spec.HasConfig {
-		args = append(args, "--strict", "--skipLibCheck", "--allowJs", "--target", "ES2023", "--module", "NodeNext", "--moduleResolution", "NodeNext", "--allowImportingTsExtensions", spec.Entry)
-		args = append(args, spec.Extra...)
-	}
-	return args
-}
-
-// RunCheck checks the app in dir with program, which runs the type checker of its language: first its types, and then that
-// no function calls what does more than it declares.
-func RunCheck(ctx context.Context, dir, program string, spec CheckSpec, env []string, stdout, stderr io.Writer) error {
-	cache, err := os.MkdirTemp("", "holon-check-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(cache)
-	if err := commandenv.RunStreaming(ctx, dir, program, checkArgs(spec, cache), env, stdout, stderr); err != nil {
-		return err
-	}
-	if spec.Language == "go" {
-		module, err := loadGoModule(ctx, dir, program, env, stderr)
-		if err != nil {
-			return err
-		}
-		return errors.Join(module.checkArguments(stdout), checkEffects(module.functions(), stdout))
-	}
-	reader := []string{"-e", functionsScript}
-	if spec.Language == "python" {
-		// The type checker may run on an older Python, which can't parse the app.
-		program, reader = cmp.Or(spec.PythonExecutable, program), []string{"-P", "-c", python.Functions, cache}
-	}
-	var printed bytes.Buffer
-	if err := commandenv.RunStreaming(ctx, dir, program, reader, env, &printed, stderr); err != nil {
-		return err
-	}
-	var functions []*function
-	if err := json.Unmarshal(printed.Bytes(), &functions); err != nil {
-		return err
-	}
-	return checkEffects(functions, stdout)
 }
 
 type interpreter struct{ program, permFlag string }
@@ -768,30 +675,29 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 	}
 	slices.Sort(languages)
 	for _, language := range slices.Compact(languages) {
-		var program string
-		var extra []string
+		var spec appcheck.Spec
 		switch language {
 		case "go":
-			program = "go"
-			if err := checkGoMod(ctx, program, dir, ""); err != nil {
+			spec = appcheck.Spec{Checker: appcheck.GoVet, Program: "go"}
+			if err := checkGoMod(ctx, spec.Program, dir, ""); err != nil {
 				return err
 			}
 		case "typescript":
+			spec.Checker = appcheck.TSC
 			if findUp(dir, "tsconfig.json") == "" {
 				return fmt.Errorf("%s: no tsconfig.json here or in a parent directory; checking a project needs one", dir)
 			}
-			extra = HookFiles(dir, language)
 		case "python":
-			program = pythonEnvironment(dir)
+			spec = appcheck.Spec{Checker: appcheck.Mypy, Program: pythonEnvironment(dir)}
 		}
-		if program == "" {
+		if spec.Program == "" {
 			found, err := typeLanguages[language].localProgram(ctx)
 			if err != nil {
 				return err
 			}
-			program = found.program
+			spec.Program = found.program
 		}
-		if err := RunCheck(ctx, dir, program, CheckSpec{Language: language, Extra: extra, HasConfig: true}, append(os.Environ(), hermetic...), o.Stdout, o.Stderr); err != nil {
+		if err := appcheck.Run(ctx, dir, spec, append(os.Environ(), hermetic...), o.Stdout, o.Stderr); err != nil {
 			return fmt.Errorf("%s does not type-check against its typed contracts: %w", filepath.Base(dir), err)
 		}
 	}
@@ -1301,8 +1207,6 @@ func (p *Prepared) consumer(name string) *preparedConsumer {
 	return nil
 }
 
-func (p *Prepared) Documents() map[string]*Document { return maps.Clone(p.documents) }
-
 func (p *Prepared) Metadata() map[string]*Metadata {
 	result := map[string]*Metadata{}
 	for _, c := range p.consumers {
@@ -1326,15 +1230,6 @@ func (p *Prepared) Signatures(consumer string) json.RawMessage {
 		return slices.Clone(c.server.signatures)
 	}
 	return nil
-}
-
-func (p *Prepared) CheckEntry(consumer string) (entry, language string, ok bool) {
-	c := p.consumer(consumer)
-	if c == nil || c.server == nil {
-		return "", "", false
-	}
-	entry, _ = filepath.Rel(c.Dir, filepath.Join(c.server.origin, c.server.entry))
-	return filepath.ToSlash(entry), c.server.language(), true
 }
 
 func ContractOnly(dir string) bool {
