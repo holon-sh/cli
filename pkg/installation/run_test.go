@@ -992,6 +992,8 @@ func TestDeployFindsApps(t *testing.T) {
 	project := func(files ...map[string]string) []map[string]string { return files }
 	manifest := func(text string) map[string]string { return map[string]string{manifestFileName: text} }
 	web, orders := pythonApp("web", "orders", `"requires":{"orders":{}}`), pythonApp("orders", "orders", "")
+	shared := pythonApp("shared", "alpha", "")
+	shared["shared/worker.py"] = shared["shared/server.py"]
 	for _, tc := range []struct {
 		name    string
 		files   []map[string]string
@@ -1003,6 +1005,7 @@ func TestDeployFindsApps(t *testing.T) {
 		{"holon.yaml need only name the installation", project(manifest(originOnly), web, orders), false, map[string]string{".": "orders web", "orders": "orders", "web": "orders web"}},
 		{"an app in a checkout is named by its folder and brings the siblings it requires", project(web, orders), true, map[string]string{"web": "orders web"}},
 		{"holon.yaml that lists apps deploys no other", project(manifest("apps:\n  - name: web\n    path: web\n"), web, orders, pythonApp("web/orders", "nested-orders", "")), false, map[string]string{".": "web", "web": "web"}},
+		{"a folder of several apps deploys each of them", project(manifest("apps:\n  - {name: alpha, path: shared/server.py}\n  - {name: beta, path: shared/worker.py}\n  - {name: web, path: web}\n"), shared, web), false, map[string]string{"shared": "alpha beta", "shared beta": "beta"}},
 		{"a source is deployed from anywhere", project(orders, map[string]string{"empty/README": ""}), false, map[string]string{"empty orders=../orders": "orders"}},
 		{"a broken holon.yaml above the app is reported", project(manifest("origin: [invalid\n"), orders), false, map[string]string{"orders": ""}},
 	} {
