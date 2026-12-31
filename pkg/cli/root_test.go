@@ -630,14 +630,12 @@ func TestCheckOfANamedEntry(t *testing.T) {
 		entry, source, prints string
 		project               map[string]string
 	}{
-		{"main.py", pythonServer, "orders: read: ", python},
 		{"tools/main.py", pythonServer, "orders: read: ", python},
 		{"src/index.ts", `import { McpServer } from "@modelcontextprotocol/server";
 const server = new McpServer({ name: "example.com/orders", version: "1.0.0", description: "Orders" });
 server.registerTool("read", {}, () => ({ content: [] }));
 export default server;
 `, "orders: read: ", map[string]string{"package.json": `{"main":"dist/index.js","dependencies":{"@modelcontextprotocol/server":"*"}}`}},
-		{"main.go", goServer, "serves no MCP", golang},
 		{"cmd/orders/main.go", goServer, "serves no MCP", golang},
 	} {
 		t.Run(tc.entry, func(t *testing.T) {

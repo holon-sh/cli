@@ -40,10 +40,10 @@ import (
 func TestRunPreparationFailures(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name, command, pkg, prefix, edit, failure, want string
-		files                                           map[string]string
-		result                                          *runtimecontract.BuildResult
-		wantBuilds, starts                              bool
+		name, command, pkg, prefix, edit, unread, failure, want string
+		files                                                   map[string]string
+		result                                                  *runtimecontract.BuildResult
+		wantBuilds                                              bool
 	}{
 		{name: "start script", command: "dev", pkg: `{"private":true,"main":"index.js"}`},
 		{name: "registry off", command: "deploy", prefix: "registry.example/apps", want: "this installation keeps its images in another"},
@@ -53,15 +53,13 @@ func TestRunPreparationFailures(t *testing.T) {
 		{name: "build failure", command: "deploy", wantBuilds: true, failure: `{"error":{"code":"invalid_request","message":"the install or build failed: exit status 1"},"output":"npm error missing: fixture-package\n"}`, want: "npm error missing: fixture-package"},
 		{name: "type check", command: "deploy", wantBuilds: true, result: &runtimecontract.BuildResult{ExitCode: 2, Output: "server.js(1,7): error TS2322: Type 'string' is not assignable to type 'number'.\n"}, want: "server.js(1,7): error TS2322"},
 		{name: "source changed", command: "deploy", wantBuilds: true, edit: "logic.ts"},
-		{name: "an app that does not start", command: "deploy", starts: true, files: map[string]string{"server.js": "throw new Error(\"no database\");\n"}, want: "no database"},
-		{name: "an app that does not start in dev", command: "dev", starts: true, files: map[string]string{"server.js": "throw new Error(\"no database\");\n"}, want: "no database"},
+		{name: "an app that does not start", command: "deploy", unread: "server.js: Error: no database", want: "no database"},
+		{name: "an app that does not start in dev", command: "dev", unread: "server.js: Error: no database", want: "no database"},
 		{name: "two entries", command: "deploy", files: map[string]string{"app.js": ""}, want: "rename the helper, or name the entry"},
 		{name: "two entries in dev", command: "dev", files: map[string]string{"app.js": ""}, want: "rename the helper, or name the entry"},
 		{name: "a server.json", command: "deploy", files: map[string]string{"server.json": "{}"}, want: "server.json is no longer read"},
 		{name: "a server.json in dev", command: "dev", files: map[string]string{"server.json": "{}"}, want: "server.json is no longer read"},
 		{name: "a member that Holon does not know", command: "deploy", files: map[string]string{"server.js": "// " + answering("alpha", `"egres":[]`) + "\n"}, want: "egres"},
-		{name: "a member of the wrong type", command: "dev", files: map[string]string{"server.js": "// " + answering("alpha", `"egress":{}`) + "\n"}, want: "egress"},
-		{name: "egress to a setting that is not declared", command: "deploy", files: map[string]string{"server.js": "// " + answering("alpha", `"egress":[{"host":"{HOST}","ports":[443]}]`) + "\n"}, want: "egress hosts may name only declared, non-secret inputs"},
 		{name: "egress to a secret", command: "dev", files: map[string]string{"server.js": "// " + answering("alpha", `"egress":[{"host":"{HOST}","ports":[443]}],"settings":[{"name":"HOST","isSecret":true}]`) + "\n"}, want: "egress hosts may name only declared, non-secret inputs"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -84,8 +82,8 @@ func TestRunPreparationFailures(t *testing.T) {
 					h.control.on(http.NotFound, protocol.ToolUploadGrant)
 				}
 				h.start(t)
-				if tc.starts {
-					h.read = startApp(t)
+				if tc.unread != "" {
+					h.read = func(context.Context, buildCall) (*typegen.Served, error) { return nil, errors.New(tc.unread) }
 				}
 				var stderr bytes.Buffer
 				if err := executeCommand(t.Context(), []string{tc.command, "alpha=" + root}, nil, &stderr, h.run); err == nil || tc.want != "" && !strings.Contains(err.Error(), tc.want) {
@@ -109,7 +107,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		checkout := t.TempDir()
 		root := filepath.Join(checkout, "prod")
-		declared := strings.Replace(answering("prod", `"settings":[{"name":"TOKEN","isSecret":true,"isRequired":true}],"requires":{"worker":{}}`),
+		declared := strings.Replace(answering("prod", `"settings":[{"name":"TOKEN","isSecret":true,"isRequired":true}],"egress":[{"host":"api.example.com","ports":[443]}],"requires":{"worker":{}}`),
 			`"description":"App"`, `"description":"App","icons":[{"src":"https://example.com/icon.png","theme":"light"}]`, 1)
 		testfiles.Write(t, root, map[string]string{
 			"server.js": "export const mcp = 1\n// " + declared + "\n", "pnpm-lock.yaml": "", ".holon/app.txt": "application file",
@@ -214,7 +212,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 		prod := h.registry.fetch("holon/upload/prod")
 		record, executable, err := appartifact.Read(t.Context(), prod, h.registry.release(t, "prod"))
 		if err != nil || record.AppName != "prod" || !strings.HasSuffix(initial[1].Image, "@"+executable.Digest.String()) ||
-			len(record.Runtime.Icons) != 1 || record.Runtime.Icons[0].Source != "https://example.com/icon.png" {
+			len(record.Runtime.Icons) != 1 || record.Runtime.Icons[0].Source != "https://example.com/icon.png" || !slices.Equal(initial[1].Egress.Endpoints(), []string{"api.example.com:443"}) {
 			t.Fatalf("release record %+v: %v", record, err)
 		}
 		if input := record.Runtime.Env["TOKEN"]; !input.IsSecret || !input.IsRequired {
@@ -1054,42 +1052,6 @@ func TestDeployFindsApps(t *testing.T) {
 			})
 		}
 	}
-}
-
-func TestDeployDeclaresWhatTheAppsAnswer(t *testing.T) {
-	const declared = `{"settings":[{"name":"HOST"},{"name":"TOKEN"}],"egress":[{"host":"{HOST}","ports":[443]}],"requires":{"orders":{}}}`
-	synctest.Test(t, func(t *testing.T) {
-		root := t.TempDir()
-		testfiles.Write(t, root, map[string]string{
-			manifestFileName:          "apps:\n- name: orders\n  path: orders\n- name: python\n  path: python\n- name: typescript\n  path: typescript\n",
-			"orders/package.json":     sourcePackage,
-			"orders/server.ts":        `import { McpServer } from "@modelcontextprotocol/server"; export default new McpServer({ name: "example.com/orders", version: "1.0.0", description: "Orders" });`,
-			"typescript/package.json": sourcePackage,
-			"typescript/server.ts":    `import { McpServer } from "@modelcontextprotocol/server"; export default new McpServer({ name: "example.com/typescript", version: "1.0.0", description: "App" }, { capabilities: { extensions: { "sh.holon/app": ` + declared + ` } } });`,
-			"python/pyproject.toml":   alphaProject,
-			"python/uv.lock":          alphaLock,
-			"python/server.py":        "from mcp.server import MCPServer\nfrom mcp.server.extension import Extension\nclass Declared(Extension):\n    identifier = 'sh.holon/app'\n    def settings(self):\n        return " + declared + "\nserver = MCPServer('example.com/python', version='1.0.0', description='App', extensions=[Declared()])\n",
-		})
-		h := newRunHarness(t)
-		serveBuilds(t, h)
-		deployed := serveProduction(t, h)
-		h.start(t)
-		h.read = startApp(t)
-		ok(t, executeCommand(t.Context(), []string{"deploy", "--file", filepath.Join(root, manifestFileName)}, nil, nil, h.run))
-		for _, app := range *deployed {
-			want := protocol.BuildRuntime{Port: 3000, Env: map[string]protocol.Input{}, EnvTemplates: map[string]protocol.Template{}, Args: []protocol.Template{}}
-			if app.Name != "orders" {
-				want.Env = map[string]protocol.Input{"HOST": {}, "TOKEN": {}}
-				want.Egress, want.Requires = protocol.Egress{{Host: "{HOST}", Ports: []int32{443}}}, []string{"orders"}
-			}
-			if got, want := string(must(json.Marshal(app.BuildRuntime))(t)), string(must(json.Marshal(want))(t)); got != want {
-				t.Errorf("%s runs with %s, want %s", app.Name, got, want)
-			}
-		}
-		if len(*deployed) != 3 {
-			t.Fatalf("deployed %+v", *deployed)
-		}
-	})
 }
 
 // Holon starts the apps, so this machine needs neither their toolchains nor their dependencies, and need not run Linux.

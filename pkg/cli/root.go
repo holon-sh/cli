@@ -98,7 +98,7 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		return nil, "", err
 	}
 	project := newWorkspace(file, "", dir, apps, nil)
-	if file == "" && (len(servers) > 0 || len(apps) == 0 || project.App != "") {
+	if file == "" && (len(servers) > 0 || len(apps) == 0 || project.App.Name != "") {
 		inner := project
 		if project = EnclosingProject(dir); project.Err != nil {
 			return nil, "", project.Err
@@ -113,16 +113,16 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 	var consumers []typegen.Consumer
 	switch {
 	case len(servers) > 0:
-		c, err := consumer(cmd.Context(), project.App, filepath.Join(dir, project.Entry), project.siblings, servers, requireRuntime, options)
+		c, err := consumer(cmd.Context(), project.App.Name, filepath.Join(dir, project.App.Entry), project.siblings, servers, requireRuntime, options)
 		if errors.Is(err, typegen.ErrNoRuntime) {
 			err = fmt.Errorf("%w; -s names one app's dependencies, so pass that app's DIR", err)
 		}
 		return []typegen.Consumer{c}, project.File, err
 	case !found:
-	case project.App != "" && len(apps) == 1:
-		apps[0].Name, apps[0].Entry = project.App, project.Entry
+	case project.App.Name != "" && len(apps) == 1:
+		apps[0].Name, apps[0].Entry = project.App.Name, project.App.Entry
 	default:
-		c, err := consumer(cmd.Context(), project.App, filepath.Join(dir, project.Entry), project.siblings, nil, requireRuntime || len(apps) > 0, options)
+		c, err := consumer(cmd.Context(), project.App.Name, filepath.Join(dir, project.App.Entry), project.siblings, nil, requireRuntime || len(apps) > 0, options)
 		switch {
 		case err == nil && len(apps) == 0:
 			return []typegen.Consumer{c}, project.File, nil
@@ -208,10 +208,9 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 type EnclosingWorkspace struct {
 	File     string
 	Dir      string
-	App      string
-	Entry    string // the entry of App, if its path names one
+	App      manifest.App // the first of apps
 	Err      error
-	apps     []manifest.App // those of the project in the folder, of which App is the first
+	apps     []manifest.App // those of the project in the folder
 	siblings map[string]typegen.Path
 }
 
@@ -226,13 +225,13 @@ func EnclosingProject(dir string) EnclosingWorkspace {
 	}
 	for _, root := range roots {
 		if file := ProjectFile(root); file != "" {
-			if ws := workspaceAt(file, root, dir); ws.App != "" || ws.Err != nil && root != dir && clientutil.PathInside(dir, root) {
+			if ws := workspaceAt(file, root, dir); ws.App.Name != "" || ws.Err != nil && root != dir && clientutil.PathInside(dir, root) {
 				return ws
 			}
 		}
 	}
 	if root := typegen.CheckoutRoot(dir); ProjectFile(parent) == "" && root != "" && root == typegen.CheckoutRoot(parent) {
-		if ws := workspaceAt("", parent, dir); ws.App != "" {
+		if ws := workspaceAt("", parent, dir); ws.App.Name != "" {
 			return ws
 		}
 	}
@@ -263,10 +262,10 @@ func newWorkspace(file, root, dir string, apps []manifest.App, err error) Enclos
 		}
 	}
 	if len(ws.apps) > 0 {
-		ws.App, ws.Entry = ws.apps[0].Name, ws.apps[0].Entry
+		ws.App = ws.apps[0]
 	}
 	if len(ws.apps) == 1 {
-		delete(ws.siblings, ws.App)
+		delete(ws.siblings, ws.App.Name)
 	}
 	return ws
 }
@@ -291,9 +290,11 @@ func consumer(ctx context.Context, name, dir string, paths map[string]typegen.Pa
 	app := name != "" || typegen.RunsFromSource(dir)
 	name = cmp.Or(name, filepath.Base(dir))
 	for _, arg := range servers {
-		if source, err := typegen.ParseSource(arg); err == nil {
-			options.Sources = append(options.Sources, source)
+		source, err := typegen.ParseSource(arg)
+		if err != nil {
+			return typegen.Consumer{}, fmt.Errorf("%s: %w", arg, err)
 		}
+		options.Sources = append(options.Sources, source)
 	}
 	c, err := appConsumer(ctx, name, dir, paths, app, options)
 	switch {
@@ -304,18 +305,15 @@ func consumer(ctx context.Context, name, dir string, paths map[string]typegen.Pa
 	}
 	named, declared := false, c.Sources
 	c.Sources = nil
-	for _, arg := range servers {
-		source, err := typegen.ParseSource(arg)
+	for i, source := range options.Sources {
 		path, isPath := source.Server.(typegen.Path)
 		replaces := func(d typegen.Source) bool { return d.Alias == source.Alias }
 		own := isPath && clientutil.PathInside(path.Dir, c.Dir) && !typegen.ContractOnly(path.Dir) && !slices.ContainsFunc(declared, replaces)
 		switch {
-		case err != nil:
-			return typegen.Consumer{}, fmt.Errorf("%s: %w", arg, err)
 		case !own:
 			c.Sources, declared = append(c.Sources, source), slices.DeleteFunc(declared, replaces)
 		case named:
-			return typegen.Consumer{}, fmt.Errorf("%s: a project has one own server", arg)
+			return typegen.Consumer{}, fmt.Errorf("%s: a project has one own server", servers[i])
 		default:
 			c.Server, c.Alias, named = path, source.Alias, true
 		}
@@ -377,7 +375,7 @@ func (resolveApp appResolver) workspace(selected string, explicit bool) typegen.
 		if real, err := clientDir(dir); err == nil && explicit {
 			project = workspaceAt(selected, filepath.Dir(selected), real)
 		}
-		if project.App == "" {
+		if project.App.Name == "" {
 			project = EnclosingProject(dir)
 		}
 		installed, done := resolveApp(cmp.Or(project.File, selected))
@@ -657,7 +655,7 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 			fmt.Fprintf(out, "  cd %s\n", dirArg)
 		}
 		fmt.Fprintln(out, "  holon dev")
-	} else if resolved, _ := clientDir(dir); manifestData != nil || workspaceAt("", ".", resolved).App == app {
+	} else if resolved, _ := clientDir(dir); manifestData != nil || workspaceAt("", ".", resolved).App.Name == app {
 		fmt.Fprintf(out, "  holon dev %s\n", app)
 	} else {
 		fmt.Fprintf(out, "  holon dev %s=%s\n", app, appPath)
