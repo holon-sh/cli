@@ -171,6 +171,12 @@ func calls(source goSource, visit func(call *ast.CallExpr, name string, on ast.E
 	}
 }
 
+// isText reports whether expression is a string, or may be one because another module declares it.
+func (s goSource) isText(expression ast.Expr) bool {
+	basic, ok := s.info.TypeOf(expression).(*types.Basic)
+	return ok && (basic.Info()&types.IsString != 0 || basic.Kind() == types.Invalid)
+}
+
 // text returns the string that expression always is.
 func (s goSource) text(expression ast.Expr) string {
 	if value := s.info.Types[expression].Value; value != nil && value.Kind() == constant.String {
@@ -179,20 +185,24 @@ func (s goSource) text(expression ast.Expr) string {
 	return types.ExprString(expression)
 }
 
-// declare adds what app.Fn.Read, app.Fn.Write and app.Event declare.
+// declare adds what app.Fn.Read, app.Fn.Write and app.Event declare. Each takes a name and a description first, by which it
+// knows them where app or app.Fn has another name.
 func (r *goReader) declare(p *goPackage, source goSource) {
 	if p.client() {
 		return
 	}
-	calls(source, func(call *ast.CallExpr, name string, on ast.Expr) {
+	calls(source, func(call *ast.CallExpr, name string, _ ast.Expr) {
 		does := &hints{ReadOnlyHint: new(name != "Write"), DestructiveHint: new(name == "Write")}
 		declared := func(handlers ...ast.Node) *function {
 			return r.add(r.id(call.Pos())+name, source.text(call.Args[0]), does, r.uses(p, source.info, handlers...))
 		}
-		switch fn, _ := on.(*ast.SelectorExpr); {
+		if len(call.Args) < 3 || !source.isText(call.Args[0]) || !source.isText(call.Args[1]) {
+			return
+		}
+		switch {
 		case name == "Event" && len(call.Args) == 4:
 			declared(call.Args[2], call.Args[3])
-		case (name == "Read" || name == "Write") && len(call.Args) == 3 && fn != nil && fn.Sel.Name == "Fn":
+		case (name == "Read" || name == "Write") && len(call.Args) == 3:
 			handler := call.Args[2]
 			r.declared[call] = declared(handler)
 			if void, ok := handler.(*ast.CallExpr); ok {

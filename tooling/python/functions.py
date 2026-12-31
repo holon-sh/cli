@@ -38,13 +38,11 @@ class Module:
         self.path = path
         source = path.read_bytes()
         self.tree, self.lines = ast.parse(source), source.splitlines()
-        self.imported = {
-            each.asname: each.name
-            for node in ast.walk(self.tree)
-            if isinstance(node, ast.ImportFrom)
-            for each in node.names
-            if each.asname
-        }
+        self.imported = defaultdict(set)
+        for node in ast.walk(self.tree):
+            if isinstance(node, ast.ImportFrom):
+                for each in node.names:
+                    self.imported[each.asname or each.name].add(each.name)
         self.refs = defaultdict(list)
         for ref in json.loads(refs.read_text()):
             target, line = ref["target"], ref["line"]
@@ -60,14 +58,13 @@ class Module:
         """Returns what a name or an attribute is, by the full names that mypy has for it."""
         match node:
             case ast.Name(id=name):
-                name = self.imported.get(name, name)
+                names = {name, *self.imported.get(name, ())}
             case ast.Attribute(attr=name):
-                pass
+                names = {name}
             case _:
                 return []
-        return self.refs.get(
-            (node.lineno, self.column(node.lineno, node.col_offset), name), []
-        )
+        line, column = node.lineno, self.column(node.lineno, node.col_offset)
+        return [id for each in names for id in self.refs.get((line, column, each), [])]
 
     def uses(self, *nodes: ast.AST) -> Iterator[dict[str, str]]:
         """Yields what the nodes name. In a.b that is b alone, unless b starts the task that the tool a makes."""
@@ -89,8 +86,10 @@ class Module:
         return f"{self.path}:{node.lineno}:{node.col_offset + 1}"
 
     def add(self, id: str, name: str, *nodes: ast.AST) -> dict[str, Any]:
-        functions[id] = {"id": id, "name": name, "uses": [*self.uses(*nodes)]}
-        return functions[id]
+        # The getter and the setter of a property have one id.
+        function = functions.setdefault(id, {"id": id, "name": name, "uses": []})
+        function["uses"] += self.uses(*nodes)
+        return function
 
     def declare(self, function: dict[str, Any], by: ast.expr) -> bool:
         """Adds to a function what the decorator of the SDK declares of it."""

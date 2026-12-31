@@ -58,7 +58,7 @@ async function functions(config) {
           // In a.b that is b alone, unless b starts the task that the tool a makes.
           if (ast.isPropertyAccessExpression(node) || ast.isElementAccessExpression(node)) {
             const { expression } = node, last = expression.name ?? expression.argumentExpression ?? expression;
-            const starts = node.name?.text === "start" && found.get(idOf(symbols.get(last)))?.hints;
+            const starts = (node.name ?? node.argumentExpression).text === "start" && found.get(idOf(symbols.get(last)))?.hints;
             if (isName(last) && !starts) skipped.add(last);
           }
           use(node);

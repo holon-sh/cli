@@ -3,7 +3,7 @@ package typegen
 import (
 	"encoding/json"
 	"path/filepath"
-	"strings"
+	"regexp"
 	"testing"
 )
 
@@ -123,7 +123,8 @@ func main() {
 	app.Fn.Read("show", "Show.", show)
 	gently := app.Fn.Write("tidy", "Tidy.", holon.Void(tidy))
 	gently.NonDestructive()
-	app.Fn.Read("peek", "Peek.", peek)
+	fn := app.Fn
+	fn.Read("peek", "Peek.", peek)
 	get := app.Fn.Read("get", "Get.", func(context.Context, in) (*job, error) { return nil, nil })
 	app.Task(app.Fn.Write("start", "Start.", start).NonDestructive(), get).
 		Cancel("stop", "Stop.", func(ctx context.Context, _ job) error {
@@ -138,7 +139,7 @@ func main() {
 server.go:33:28: start is declared non-destructive and calls the-ledger.refund-all, which may be destructive
 server.go:56:9: tidy is declared non-destructive and calls wipe, which may be destructive
 server.go:60:28: peek is declared read and calls the-ledger.charge, which is not read-only
-server.go:82:15: rows is declared read and calls tidy, which is not read-only
+server.go:83:15: rows is declared read and calls tidy, which is not read-only
 undo/undo.go:16:28: wipe's confirm is declared read and calls the-ledger.refund-all, which may be destructive (through ask, Refund)
 undo/undo.go:16:28: stop is declared non-destructive and calls the-ledger.refund-all, which may be destructive (through Refund)
 `},
@@ -224,6 +225,9 @@ async def peek(id: str) -> str:
 @app.fn.read
 def get(id: TaskId) -> Job:
     """Get."""
+    from holon.app import Failed as roll_back
+
+    print(roll_back)
     return {"id": id, "state": Working()}
 
 
@@ -255,9 +259,9 @@ async def rows(since: str | None) -> list[Job]:
 undo.py:9:15: place is declared non-destructive and calls the-ledger.refund-all, which may be destructive (through back)
 server.py:49:11: tidy is declared non-destructive and calls wipe, which may be destructive
 server.py:55:32: peek is declared read and calls the-ledger.charge, which is not read-only
-server.py:68:11: start is declared non-destructive and calls the-ledger.refund-all, which may be destructive
+server.py:71:11: start is declared non-destructive and calls the-ledger.refund-all, which may be destructive
 undo.py:17:11: stop is declared non-destructive and calls the-ledger.refund-all, which may be destructive (through refund)
-server.py:79:11: rows's now is declared read and calls tidy, which is not read-only (through now)
+server.py:82:11: rows's now is declared read and calls tidy, which is not read-only (through now)
 `},
 		{TargetTS, typeScriptApp, map[string]string{
 			"package.json": `{"type":"module","dependencies":{"holon-sh":"^0.0.1"},"imports":{"#holon-sh":"./generated/holon-sh/index.mjs"}}`,
@@ -318,7 +322,7 @@ export const peek = app.fn.read(async ({ id }: { id: string }): Promise<string> 
 export const get = app.fn.read((_: { id: TaskId }): Job | null => null);
 /** Start. */
 export const start = app.task(app.fn(async (): Promise<Job> => {
-  await ledger["refund-all"].start({ id: "1" });
+  await ledger["refund-all"]["start"]({ id: "1" });
   return { id: newTaskId(), state: { status: "working" } };
 }, { destructive: false }), { get });
 /** Stop. */
@@ -351,8 +355,7 @@ server.ts:52:11: rows is declared read and calls tidy, which is not read-only
 				put(t, app, filepath.FromSlash(name), content)
 			}
 			output, err := check(t, app)
-			_, said, _ := strings.Cut("\n"+output, "\n"+strings.SplitAfter(tc.want, ":")[0])
-			if got := strings.SplitAfter(tc.want, ":")[0] + said; err == nil || got != tc.want {
+			if got := regexp.MustCompile(`(?m)^Success: .*\n`).ReplaceAllString(output, ""); err == nil || got != tc.want {
 				t.Errorf("check: %v\n%s", err, output)
 			}
 		})
