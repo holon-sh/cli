@@ -612,6 +612,8 @@ func TestAppsOfOneFolder(t *testing.T) {
 	if client := testfiles.Read(t, shop, "generated/holon-sh/tools/worker/index.d.mts"); !strings.Contains(client, "work:") {
 		t.Errorf("client of worker = %s", client)
 	}
+	testfiles.Write(t, both, map[string]string{"again.yaml": "apps:\n- {name: east, path: ../shop}\n- {name: west, path: ../shop}\n- {name: worker, path: worker.py}\n"})
+	run(t, false, "check", "-f", filepath.Join(both, "again.yaml"))
 	for _, calls := range []string{`"requires":{"gate":{}}`, `"bindings":["gate"]`} {
 		testfiles.Write(t, both, map[string]string{"worker.py": serverOf("worker", calls)})
 		for _, dir := range []string{root, both} {

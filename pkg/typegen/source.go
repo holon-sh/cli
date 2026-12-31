@@ -98,8 +98,10 @@ type Consumer struct {
 	Sources      []Source
 }
 
-func (c Consumer) calls() bool {
-	return c.Descriptor != nil && len(c.Descriptor.Requires)+len(c.Descriptor.Bindings) > 0
+// callsAs reports whether c calls and binds the same apps as other, as two apps do that run one source.
+func (c Consumer) callsAs(other Consumer) bool {
+	own, others := cmp.Or(c.Descriptor, &mcpregistry.Descriptor{}), cmp.Or(other.Descriptor, &mcpregistry.Descriptor{})
+	return maps.Equal(own.Requires, others.Requires) && slices.Equal(own.Bindings, others.Bindings)
 }
 
 type PackageJSON struct {
