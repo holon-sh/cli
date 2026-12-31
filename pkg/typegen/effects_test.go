@@ -449,7 +449,7 @@ func main() {
 	app.Fn.Read("badList", "", holon.Void(func(ctx context.Context, _ none) error { return kept.steps[0](ctx) }))
 	app.Fn.Read("badResult", "", holon.Void(func(ctx context.Context, _ none) error { return kept.made(ctx) }))
 	app.Fn.Read("badClient", "", holon.Void(func(ctx context.Context, _ none) error {
-		_, err := refunds.RefundAll(ctx, ledger.RefundAllInput{Id: "1"})
+		_, err := refunds.RefundAll(ctx, ledger.RefundAllInput{ID: "1"})
 		return err
 	}))
 	app.Fn.Read("retries", "", holon.Void(func(ctx context.Context, _ none) error { return retry(ctx, fake{}.Clear) }))
