@@ -635,6 +635,30 @@ func TestCheckValidatesManifest(t *testing.T) {
 	run(t, true, "check", "-f", filepath.Join(root, "real.yaml"), root)
 }
 
+func TestCallersWithAServerJSON(t *testing.T) {
+	root := tempDir(t)
+	t.Chdir(root)
+	caller := map[string]string{"package.json": `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`, "server.json": ordersDescriptor}
+	testfiles.Write(t, root, caller)
+	testfiles.Write(t, root, map[string]string{"orders/server.py": pythonServer, "orders/pyproject.toml": pythonProject})
+	site := filepath.Join(root, "site")
+	testfiles.Write(t, site, caller)
+	testfiles.Write(t, site, map[string]string{"tsconfig.json": tsconfig})
+	link(t, nodeModules, filepath.Join(root, "node_modules"))
+	commands := [][]string{{"types", "generate", "site"}, {"types", "generate", "site", "-s", "orders=./orders"}, {"check", "site"}}
+	for _, args := range commands {
+		runFails(t, filepath.Join(site, "server.json")+" is no longer read: name the apps it requires with -s NAME=SOURCE and delete the file", args...)
+	}
+	// Without a tsconfig.json, the folder of a project's apps gets no clients.
+	run(t, false, "types", "generate")
+
+	image := "apps:\n- {name: orders, image: 'ghcr.io/example/orders@sha256:" + strings.Repeat("a", 64) + "', descriptor: "
+	testfiles.Write(t, root, map[string]string{"holon.yaml": image + "site/server.json}\n", "root.yaml": image + "server.json}\n", "tsconfig.json": tsconfig})
+	for _, args := range append(commands, []string{"check", "-f", "root.yaml", "-s", "orders=./orders"}) {
+		run(t, false, args...)
+	}
+}
+
 func TestInitGoScaffoldsSourceAppWithTypedPage(t *testing.T) {
 	goTool, err := exec.LookPath("go")
 	testfiles.OK(t, err)

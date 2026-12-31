@@ -380,6 +380,11 @@ func generateClients(cmd *cobra.Command, manifestFile string, servers []string, 
 	if err != nil {
 		return nil, err
 	}
+	for _, c := range consumers {
+		if file := filepath.Join(c.Dir, "server.json"); typegen.IsFile(file) && !describesImage(project, file) {
+			return nil, fmt.Errorf("%s is no longer read: name the apps it requires with -s NAME=SOURCE and delete the file", file)
+		}
+	}
 	appContract, closeClient := resolveApp(project)
 	defer closeClient()
 	declared := slices.DeleteFunc(slices.Clone(consumers), func(c typegen.Consumer) bool {
@@ -387,6 +392,22 @@ func generateClients(cmd *cobra.Command, manifestFile string, servers []string, 
 		return len(c.Sources) == 0 && c.Server.Dir == "" || keepManaged && typegen.Managed(c)
 	})
 	return consumers, typegen.Generate(cmd.Context(), declared, typegen.Options{Stdout: progress, Stderr: cmd.ErrOrStderr(), AppContract: appContract, Workspace: resolveApp.workspace(project, manifestFile != "")})
+}
+
+// describesImage reports whether file is the descriptor of an image app in project or in a project of a folder above file.
+func describesImage(project, file string) bool {
+	manifests := []string{project}
+	for _, dir := range ancestors(filepath.Dir(file)) {
+		manifests = append(manifests, ProjectFile(dir))
+	}
+	found, _ := os.Stat(file)
+	return slices.ContainsFunc(manifests, func(p string) bool {
+		declared, _ := manifest.Read(p)
+		return slices.ContainsFunc(declared.Apps, func(app manifest.App) bool {
+			described, _ := os.Stat(app.Descriptor)
+			return os.SameFile(found, described)
+		})
+	})
 }
 
 func newCheck(short, long, example string, requireRuntime bool, resolveApp appResolver, checks ...func(*cobra.Command, typegen.Consumer) error) *cobra.Command {
