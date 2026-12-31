@@ -11,6 +11,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -26,6 +27,8 @@ var (
 	tscScript string
 	//go:embed functions.cjs
 	functionsScript string
+
+	checkers = map[string]string{"go": "go vet", "python": "mypy", "typescript": "tsc"}
 )
 
 // Spec says how to check an app, or without an Entry, the whole project in the directory.
@@ -74,6 +77,9 @@ func Run(ctx context.Context, dir, program string, spec Spec, env []string, stdo
 		defer os.RemoveAll(cache)
 	}
 	if err := commandenv.RunStreaming(ctx, dir, program, arguments(dir, spec, cache), env, stdout, stderr); err != nil {
+		if _, ran := errors.AsType[*exec.ExitError](err); ran {
+			return errors.New(checkers[spec.Language] + " found errors")
+		}
 		return err
 	}
 	if spec.Language == "go" {
