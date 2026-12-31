@@ -689,14 +689,14 @@ func (config ClientConfig) AppContracts(manifestFile string) (typegen.AppContrac
 			manager, initErr = NewClient(ctx, cfg)
 		})
 		if initErr != nil {
-			return nil, fmt.Errorf("%w; make %s a path app in holon.yaml, name its source with -s, or require it by its url or published version", initErr, app)
+			return nil, fmt.Errorf("%w; make %s a path app in holon.yaml, name its source with -s NAME=SOURCE, or require it by its url or published version", initErr, app)
 		}
 		doc, err := manager.appDocument(ctx, protocol.ProductionName, app)
 		switch {
 		case HTTPStatus(err) == http.StatusNotFound:
-			return nil, fmt.Errorf("%s is neither an app in this project nor on the installation (%s); declare it in holon.yaml, name its source with -s, or deploy it to the installation", app, manager.baseURL)
+			return nil, fmt.Errorf("%s is neither an app in this project nor on the installation (%s); declare it in holon.yaml, name its source with -s NAME=SOURCE, or deploy it to the installation", app, manager.baseURL)
 		case signedOut(err):
-			return nil, fmt.Errorf("%w; or make %s a path app in holon.yaml, name its source with -s, or require it by its url or published version", err, app)
+			return nil, fmt.Errorf("%w; or make %s a path app in holon.yaml, name its source with -s NAME=SOURCE, or require it by its url or published version", err, app)
 		}
 		return doc, err
 	}
