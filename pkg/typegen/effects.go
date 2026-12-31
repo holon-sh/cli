@@ -42,8 +42,8 @@ func (h *hints) effect() int {
 }
 
 // checkEffects refuses a declared function that can reach a function or tool that does more than it declares. It follows
-// the app's own functions by name. It does not see what is called through an interface or by a tool's name in a string,
-// which the SDKs refuse when it is called.
+// the app's own functions by name. It does not see what is called through an interface or by a tool's name in a string.
+// This is the only place that has the rule: the SDKs run every call.
 func checkEffects(functions []*function, stdout io.Writer) error {
 	byID := map[string]*function{}
 	for _, f := range functions {

@@ -48,7 +48,7 @@ Declare dependencies under `sh.holon.requires` in a [`server.json`](https://mode
 
 `holon types check` generates the typed clients and type-checks the calls to them. `holon types generate` only generates, for your editor. While `holon dev` runs, it keeps the clients current instead.
 
-It also refuses a function that can reach a call that does more than the function declares, in the project or in another app: a read calls only reads, and a function that is not destructive calls none that may be. It follows the project's own functions by name, through as many as there are, and counts one that is handed on as one that is called. It can't follow a call through an interface, by a tool's name in a string, through a task that already runs, or in a library. The SDKs refuse such a call to another app when it runs. A tool that has no annotations isn't checked.
+It also refuses a function that can reach a call that does more than the function declares, in the project or in another app: a read calls only reads, and a function that is not destructive calls none that may be. It follows the project's own functions by name, through as many as there are, and counts one that is handed on as one that is called. It can't follow a call through an interface, by a tool's name in a string, through a task that already runs, or in a library, and it skips tools without annotations. Nothing else enforces this: the SDKs don't stop such a call when it runs.
 
 ```sh
 holon types check
