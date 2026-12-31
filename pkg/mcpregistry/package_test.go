@@ -1,14 +1,18 @@
 package mcpregistry
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/protocol"
@@ -39,6 +43,28 @@ func TestFetch(t *testing.T) {
 			if (err == nil) != test.valid || test.valid && descriptor.Requires["search"].Name != "com.example/search" {
 				t.Fatalf("Fetch = %+v, %v; valid=%t", descriptor, err, test.valid)
 			}
+		})
+	}
+}
+
+func TestPublishGivesUpOnAServerThatNeverAnswers(t *testing.T) {
+	t.Setenv("ACTIONS_ID_TOKEN_REQUEST_URL", "https://github.example/token?v=1")
+	network := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = network })
+	for _, silent := range []string{"/token", "/v0/auth/github-oidc", "/v0/publish"} {
+		t.Run(silent, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				http.DefaultTransport = httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.Copy(io.Discard, r.Body)
+					if r.URL.Path == silent {
+						<-r.Context().Done()
+					}
+					_, _ = io.WriteString(w, `{"value":"job","registry_token":"publisher"}`)
+				})).Client().Transport
+				if err := Publish(t.Context(), "https://registry.example", &Descriptor{}); !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), silent) {
+					t.Fatalf("Publish = %v, want it to give up on %s", err, silent)
+				}
+			})
 		})
 	}
 }
