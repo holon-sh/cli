@@ -739,11 +739,7 @@ func listServer(ctx context.Context, address string, methods []string) (*Served,
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
-	return listEndpoint(ctx, "http://"+address+"/mcp", methods)
-}
-
-func listEndpoint(ctx context.Context, location string, methods []string) (*Served, error) {
-	session, err := dial(ctx, location, http.DefaultClient, clientCapabilities, nil)
+	session, err := dial(ctx, "http://"+address+"/mcp", http.DefaultClient, clientCapabilities, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -983,22 +979,6 @@ func Read(ctx context.Context, source string, options Options, methods ...string
 	toolingDir, remove := unpackedTooling()
 	defer remove()
 	return runServer(ctx, toolingDir, &preparedSource{source: source, origin: origin, entry: entry}, options.defaults(), methods...)
-}
-
-// Running returns what the app that answers at location declares, and its contract.
-func Running(ctx context.Context, location string) (*mcpregistry.Descriptor, *Document, error) {
-	limited, cancel := context.WithTimeout(ctx, serverTimeout)
-	defer cancel()
-	source := &preparedSource{origin: location, metadata: &Metadata{}}
-	served, err := listEndpoint(limited, location, runtimecontract.CatalogMethods)
-	if err == nil {
-		err = source.extract(served)
-	}
-	if err != nil {
-		return nil, nil, err
-	}
-	document, err := NewDocument(source.metadata)
-	return source.server, document, err
 }
 
 func Findings(ctx context.Context, c Consumer, options Options) ([]Finding, error) {
