@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
+	"go/build"
 	"go/constant"
 	"go/parser"
 	"go/token"
@@ -44,6 +45,7 @@ import (
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"golang.org/x/mod/modfile"
+	"golang.org/x/sync/errgroup"
 	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/registry/remote"
 	"oras.land/oras-go/v2/registry/remote/auth"
@@ -539,12 +541,11 @@ func runGo(ctx context.Context, s *preparedSource, o Options, methods []string) 
 		return nil
 	}
 	if err = build(""); err != nil {
-		module := findUp(evalPath(s.origin), "go.mod")
-		packages, sources := ownPackages(ctx, program, module, main)
-		if len(packages) == 0 {
-			return nil, err
+		c, clientsErr := goConsumer(ctx, s, o)
+		if clientsErr != nil || len(c.Sources) == 0 {
+			return nil, errors.Join(err, clientsErr)
 		}
-		overlay, overlayErr := clientOverlay(ctx, s, o, filepath.Dir(module), packages, sources, dir)
+		overlay, overlayErr := clientOverlay(ctx, c, o, dir)
 		if overlayErr != nil {
 			return nil, errors.Join(err, overlayErr)
 		}
@@ -589,19 +590,23 @@ func runGo(ctx context.Context, s *preparedSource, o Options, methods []string) 
 	return nil, fmt.Errorf("%s: %w\n%s\n%s", s.origin, err, strings.TrimSpace(stderr.String()), readingHint)
 }
 
-// clientOverlay writes the clients in packages to dir, since a fresh clone of module does not have them, and returns the file
-// that adds them to a build of s. The app that each one calls is the one that sources, the files of s, require or bind.
-func clientOverlay(ctx context.Context, s *preparedSource, o Options, module string, packages []string, sources [][]string, dir string) (string, error) {
+// goConsumer returns s, a Go app, with the contracts of the apps whose clients it imports. A fresh clone does not have the
+// clients, and s does not compile without them. The app that each one calls is the one that the code of s requires or binds.
+func goConsumer(ctx context.Context, s *preparedSource, o Options) (Consumer, error) {
+	packages, sources := ownPackages(findUp(evalPath(s.origin), "go.mod"), filepath.Dir(s.file()))
+	c := Consumer{Name: s.origin, Dir: s.origin, Targets: []string{TargetGo}, Descriptor: writtenConfig(sources)}
+	if len(packages) == 0 {
+		return c, nil
+	}
 	if slices.Contains(o.building, s.file()) {
-		return "", fmt.Errorf("contract dependency cycle at %s", s.file())
+		return c, fmt.Errorf("contract dependency cycle at %s", s.file())
 	}
 	o.building = append(slices.Clone(o.building), s.file())
 	siblings, installed, done := o.Workspace(s.origin)
 	defer done()
-	c := Consumer{Name: s.origin, Dir: s.origin, Targets: []string{TargetGo}, Descriptor: writtenConfig(sources)}
 	required, err := RequiredSources(c.Descriptor, siblings)
 	if err != nil {
-		return "", err
+		return c, err
 	}
 	named := map[string]Source{}
 	for _, source := range append(required, o.Sources...) {
@@ -611,38 +616,60 @@ func clientOverlay(ctx context.Context, s *preparedSource, o Options, module str
 	for _, name := range packages {
 		source, known := named[name]
 		if !known {
-			return "", fmt.Errorf("%s is not in Requires or Bindings of the app's AppConfig, where holon reads it before the app compiles; write it there with constants, or first run holon types generate -s NAME=SOURCE", name)
+			return c, fmt.Errorf("%s is not in Requires or Bindings of the app's AppConfig, where holon reads it before the app compiles; write it there with constants", name)
 		}
 		c.Sources = append(c.Sources, source)
 	}
+	group, ctx := errgroup.WithContext(ctx)
+	for i, source := range c.Sources {
+		group.Go(func() error {
+			document, err := ResolveDocument(ctx, source, o)
+			if err != nil {
+				return fmt.Errorf("%s: %w", source.Alias, err)
+			}
+			c.Sources[i].Server = document
+			return nil
+		})
+	}
+	return c, group.Wait()
+}
+
+// clientOverlay writes the clients of c to dir, and returns the file that adds them to a build of it.
+func clientOverlay(ctx context.Context, c Consumer, o Options, dir string) (string, error) {
 	prepared, err := Prepare(ctx, []Consumer{c}, o)
 	if err != nil {
 		return "", err
 	}
-	replace := map[string]string{}
-	for name := range prepared.consumer(s.origin).packages[TargetGo] {
+	module, replace := filepath.Dir(findUp(evalPath(c.Dir), "go.mod")), map[string]string{}
+	for name := range prepared.consumer(c.Name).packages[TargetGo] {
 		replace[filepath.Join(slotDirectory(module, TargetGo), name)] = filepath.Join(slotDirectory(dir, TargetGo), name)
 	}
 	overlay := filepath.Join(dir, "overlay.json")
 	err = os.WriteFile(overlay, []byte(encoded(map[string]any{"Replace": replace})), 0o644)
-	return overlay, errors.Join(err, prepared.WriteClients(s.origin, dir))
+	return overlay, errors.Join(err, prepared.WriteClients(c.Name, dir))
 }
 
-// ownPackages lists the packages of module, a go.mod file, in the program in dir: the generated clients by name, and the files
-// of each other one. It finds none if Go can't load the program, which its build reports.
-func ownPackages(ctx context.Context, program, module, dir string) (clients []string, sources [][]string) {
-	var listed bytes.Buffer
-	data, err := os.ReadFile(module)
-	if err == nil {
-		err = commandenv.RunStreaming(ctx, dir, program, []string{"list", "-e", "-deps", "-f", `{{.ImportPath}}{{range .GoFiles}}{{"\t"}}{{$.Dir}}/{{.}}{{end}}`, "."}, append(os.Environ(), hermetic...), &listed, io.Discard)
-	}
-	own := modfile.ModulePath(data) + "/"
-	for line := range strings.Lines(listed.String()) {
-		files := strings.Split(strings.TrimSpace(line), "\t")
-		if name, ok := strings.CutPrefix(files[0], own+slots[TargetGo].directory+"/"); ok && err == nil {
-			clients = append(clients, name)
-		} else if strings.HasPrefix(files[0]+"/", own) {
-			sources = append(sources, files[1:])
+// ownPackages follows the imports of the program in dir to the packages of module, a go.mod file: the generated clients by
+// name, and the files of each other one. What it can't read, the build of the program reports.
+func ownPackages(module, dir string) (clients []string, sources [][]string) {
+	data, _ := os.ReadFile(module)
+	own, dirs := modfile.ModulePath(data)+"/", []string{dir}
+	for i := 0; i < len(dirs); i++ {
+		read, _ := build.ImportDir(dirs[i], 0)
+		var files []string
+		for _, name := range read.GoFiles {
+			files = append(files, filepath.Join(dirs[i], name))
+		}
+		sources = append(sources, files)
+		for _, imported := range read.Imports {
+			name, inside := strings.CutPrefix(imported, own)
+			found, next := &dirs, filepath.Join(filepath.Dir(module), filepath.FromSlash(name))
+			if client, generated := strings.CutPrefix(name, slots[TargetGo].directory+"/"); generated {
+				found, next = &clients, client
+			}
+			if inside && !slices.Contains(*found, next) {
+				*found = append(*found, next)
+			}
 		}
 	}
 	return clients, sources
