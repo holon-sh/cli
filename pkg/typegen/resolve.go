@@ -607,7 +607,7 @@ func goConsumer(ctx context.Context, s *preparedSource, o Options) (Consumer, er
 	for _, name := range packages {
 		source, known := named[name]
 		if !known {
-			return c, fmt.Errorf("%s is not in Requires or Bindings of the app's AppConfig, where holon reads it before the app compiles; write it there with constants", name)
+			return c, fmt.Errorf("%s is not in Requires or Bindings of the app's AppConfig, where holon reads it before the app compiles; write it there with literals, or with constants of the same package", name)
 		}
 		c.Sources = append(c.Sources, source)
 	}
@@ -668,8 +668,8 @@ func ownPackages(module, dir string) (clients []string, sources [][]string) {
 	return clients, sources
 }
 
-// writtenConfig returns the Requires and Bindings of the AppConfig in the packages of a Go app, where a value that is not
-// constant is its own source text, which names no app and no server.
+// writtenConfig returns the Requires and Bindings of the AppConfig in the packages of a Go app, where a value that is
+// neither a literal nor a constant of its package is its own source text, which names no app and no server.
 func writtenConfig(packages [][]string) *mcpregistry.Descriptor {
 	var written struct {
 		Requires map[string]mcpregistry.Requirement

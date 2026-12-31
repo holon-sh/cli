@@ -310,7 +310,7 @@ func RequiredSources(app *mcpregistry.Descriptor, paths map[string]Path) ([]Sour
 func RequiredSource(alias string, r mcpregistry.Requirement, p Path) (Source, error) {
 	source, err := Source{Alias: alias}, error(nil)
 	if !validAlias(alias) {
-		return source, fmt.Errorf("alias %q must start with a letter", alias)
+		return source, fmt.Errorf("alias %q must be a DNS label that starts with a letter", alias)
 	}
 	switch {
 	case p.Dir != "":
