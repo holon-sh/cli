@@ -50,6 +50,10 @@ Write `Requires` and `Bindings` of a Go app with literals, or with constants of 
 
 `holon types check` generates the typed clients and type-checks the calls to them. `holon types generate` only generates, for your editor. While `holon dev` runs, it keeps the clients current instead.
 
+It also refuses a function that can reach a call that does more than the function declares: a read calls only reads, and a function that is not destructive calls none that may be, in the project or in another app. A function counts as doing what its code names, through the project's own functions, variables and fields. A variable or a field counts as all that the project assigns to it, except what an awaited call returned (in Go, a call that returns an error). A method of an interface of the project counts as those of each type that fits it, and one of a class as those that override it.
+
+The check doesn't see a function that an object or a closure got to run later, a tool that is called by its name in a string, or the cancelling of a task. It skips tools without annotations. The SDKs don't stop such a call either.
+
 ```sh
 holon types check
 ```
