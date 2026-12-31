@@ -983,7 +983,7 @@ func TestDeclarationsDoNotNeedClients(t *testing.T) {
 	}{
 		{name: "Python", app: pythonApp(t), entry: "server.py", client: "holon/apps/__init__.py", stale: "# " + header + "\napps = None\n", source: `from holon.app import App
 from holon.apps import Inputs, Outputs, apps, data_store
-from holon.apps.orders import Outputs as Orders
+from holon.apps.orders import TOOLS, Outputs as Orders
 from mcp.server import MCPServer
 from mcp.server.extension import Extension
 class Declared(Extension):
@@ -991,6 +991,7 @@ class Declared(Extension):
     def settings(self):
         return ` + declared + `
 CALL = apps.orders.lookup.prepare(id=data_store.STORE_URL)
+CONTRACTS = {tool["name"]: tool for tool in TOOLS}
 reader = App("example.com/reader", version="1.0.0", description="Reads orders.")
 @reader.fn.read
 async def total(order: Inputs.orders.lookup) -> list[Outputs.orders.lookup]:
@@ -1003,6 +1004,8 @@ async def read(id: str) -> Orders.lookup:
 `},
 		{name: "TypeScript", app: typeScriptApp(t), entry: "server.ts", client: "generated/holon-sh/index.mjs", stale: "// " + header + "\nexport const apps = undefined;\n", source: `import { App } from "holon-sh";
 import { apps, "data-store" as store, ToolCallError, type Outputs } from "#holon-sh";
+import { tools } from "./generated/holon-sh/tools/orders/index.mjs";
+export const contracts = new Map([...tools].map(tool => [tool.name, tool]));
 export class Unpaid extends ToolCallError {}
 export const call = apps.orders.lookup.prepare({ id: store.STORE_URL });
 const app = new App({ name: "example.com/shop", version: "1.2.0", description: "Shop", capabilities: { extensions: { "sh.holon/app": ` + declared + ` } } });

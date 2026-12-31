@@ -13,7 +13,7 @@ import sys
 import sysconfig
 import time
 import traceback
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from types import ModuleType
 from typing import Any, NoReturn, Self
@@ -55,6 +55,9 @@ class Answering(type):
 
     def __getitem__(cls, key: object) -> Any:
         return cls
+
+    def __iter__(cls) -> Iterator[Any]:
+        return iter(())
 
     def __call__(cls, *arguments: object, **named: object) -> Any:
         return cls
