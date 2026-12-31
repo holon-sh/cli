@@ -18,6 +18,7 @@ import (
 	"github.com/holon-sh/cli/pkg/scaffold"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/protocol/recipe"
 )
 
 type Spec struct {
@@ -30,8 +31,12 @@ type App struct {
 	Name       string `json:"name" yaml:"name" jsonschema:"Unique app DNS label."`
 	Image      string `json:"image,omitempty" yaml:"image,omitempty" jsonschema:"SHA-256-pinned OCI image."`
 	Descriptor string `json:"descriptor,omitempty" yaml:"descriptor,omitempty" jsonschema:"Image apps only: relative path of the image's server.json, which declares its inputs, egress and the apps it requires."`
-	Path       string `json:"path,omitempty" yaml:"path,omitempty" jsonschema:"Relative source directory."`
+	Path       string `json:"path,omitempty" yaml:"path,omitempty" jsonschema:"Relative source directory, or the app's entry file."`
+	Entry      string `json:"-" yaml:"-"` // the entry file that Path named, relative to it
 }
+
+// Source is the app's entry file if its path named that, or else its folder.
+func (a App) Source() string { return filepath.Join(a.Path, a.Entry) }
 
 func CanonicalOrigin(raw string) (string, error) {
 	origin := strings.TrimSuffix(raw, "/")
@@ -92,13 +97,14 @@ func Read(file string) (Spec, error) {
 		for _, f := range []struct {
 			v   *string
 			msg string
-		}{{&a.Path, "path must be a relative directory"}, {&a.Descriptor, "descriptor must be a relative path"}} {
+		}{{&a.Path, "path must be relative"}, {&a.Descriptor, "descriptor must be a relative path"}} {
 			if filepath.IsAbs(*f.v) {
 				errs = append(errs, label+"."+f.msg)
 			} else if *f.v != "" {
 				*f.v = filepath.Join(filepath.Dir(file), *f.v)
 			}
 		}
+		a.Path, a.Entry = typegen.SplitSource(a.Path)
 	}
 	if len(errs) > 0 {
 		slices.Sort(errs)
@@ -108,11 +114,10 @@ func Read(file string) (Spec, error) {
 }
 
 // ErrNoApps says what makes a folder an app.
-var ErrNoApps = errors.New("no apps found: declare them in holon.yaml, or give this folder or one in it a server.go, server.py, server.ts or server.js and a go.mod, pyproject.toml or package.json that depends on an MCP server SDK")
+var ErrNoApps = errors.New("no apps found: declare them in holon.yaml, or give this folder or one in it an entry file (" + strings.Join(recipe.Entries, ", ") + ") and a go.mod, pyproject.toml or package.json that depends on an MCP server SDK")
 
 // DiscoverApps finds the app in dir or, when dir is not an app, those in the folders in it. An app is a folder with a
-// server.json, or with a server.go, server.py, server.ts or server.js and a go.mod, pyproject.toml or package.json that
-// depends on an MCP server SDK.
+// server.json, or with one of recipe.Entries and a go.mod, pyproject.toml or package.json that depends on an MCP server SDK.
 func DiscoverApps(dir string) ([]App, error) {
 	absDir, err := filepath.Abs(dir)
 	if err != nil {

@@ -88,7 +88,7 @@ func ordersMetadata() *Metadata {
 func writeProvider(t *testing.T, root, name string) {
 	t.Helper()
 	testfiles.Write(t, root, map[string]string{
-		"server.py":   pythonProvider,
+		"app.py":      pythonProvider,
 		"server.json": string(mustJSON(t, map[string]any{"name": "example.com/" + name, "version": "1.0.0", "description": name})),
 	})
 }
@@ -509,17 +509,20 @@ func TestResolveDocumentFindsServerSources(t *testing.T) {
 	need(t, "python")
 	root := t.TempDir()
 	testfiles.Write(t, root, map[string]string{
-		"nested/src/server.py": pythonProvider, "nested/src/main.py": pythonProvider,
+		"nested/src/app.py": pythonProvider, "nested/src/main.py": "from src.app import server\n", "nested/notes.txt": "", "nested/v1.0/main.py": "",
 		"nested/server.json": `{"name":"example.com/orders","version":"1.0.0","description":"orders"}`,
-		"both/server.py":     pythonProvider, "both/server.ts": "export default {};\n",
+		"both/app.py":        pythonProvider, "both/server.py": pythonProvider,
 		"both/server.json":  `{"name":"example.com/both","version":"1.0.0","description":"both"}`,
 		"none/package.json": "{}",
 	})
-	for _, p := range []string{"nested/src/server.py", "both", "none", "nested/src/main.py", "missing"} {
+	for p, want := range map[string]string{
+		"nested/src/app.py": "", "both/app.py": "", "both": "(found app.py and server.py): rename the helper, or name the entry in the app's path in holon.yaml", "none": "no server entry", "missing": "no such file",
+		"nested/src/main.py": "", "nested/notes.txt": "name a .py, .ts, .js or .go file", "nested/v1.0/main.py": "Python imports v1.0/main.py as a module",
+	} {
 		doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: filepath.Join(root, p)}}, Options{})
-		if p != "nested/src/server.py" {
-			if err == nil {
-				t.Errorf("%s: resolved a path without exactly one server entry", p)
+		if want != "" {
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: err = %v, want %q", p, err, want)
 			}
 		} else if err != nil || doc.Schema == nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "read" {
 			t.Errorf("%s: contract = %+v, %v", p, doc, err)

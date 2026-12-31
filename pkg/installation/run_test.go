@@ -50,6 +50,8 @@ func TestRunPreparationFailures(t *testing.T) {
 		{name: "build failure", command: "deploy", wantBuilds: true, failure: `{"error":{"code":"invalid_request","message":"the install or build failed: exit status 1"},"output":"npm error missing: fixture-package\n"}`, want: "npm error missing: fixture-package"},
 		{name: "type check", command: "deploy", wantBuilds: true, result: &runtimecontract.BuildResult{ExitCode: 2, Output: "server.js(1,7): error TS2322: Type 'string' is not assignable to type 'number'.\n"}, want: "server.js(1,7): error TS2322"},
 		{name: "source changed", command: "deploy", wantBuilds: true, edit: "logic.ts"},
+		{name: "two entries", command: "deploy", files: map[string]string{"app.js": ""}, want: "rename the helper, or name the entry"},
+		{name: "two entries in dev", command: "dev", files: map[string]string{"app.js": ""}, want: "rename the helper, or name the entry"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1033,6 +1035,40 @@ func TestDeployFindsApps(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestDeployBuildsTheNamedEntry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root := t.TempDir()
+		testfiles.Write(t, root, pythonApp("orders", "orders", ""))
+		testfiles.Write(t, root, map[string]string{
+			"orders/app.py": "helper = 1\n", "orders/tools/main.py": "", "orders/.gitignore": "dist\n", "orders/dist/index.js": "",
+			"orders/package.json": `{"main":"dist/index.js"}`, "orders/src/index.ts": "", "orders/go.mod": "module example.com/orders\n", "orders/cmd/gateway/main.go": "package main\n",
+		})
+		h := newRunHarness(t)
+		builds := serveBuilds(t, h)
+		serveProduction(t, h)
+		h.start(t)
+		var built []string
+		for _, entry := range []string{"server.py", "tools/main.py", "src/index.ts", "cmd/gateway/main.go"} {
+			testfiles.Write(t, root, map[string]string{manifestFileName: "apps:\n- name: orders\n  path: orders/" + entry + "\n"})
+			for _, args := range [][]string{{"--file", filepath.Join(root, manifestFileName)}, {"orders=" + filepath.Join(root, "orders", entry)}} {
+				ok(t, executeCommand(t.Context(), append([]string{"deploy"}, args...), nil, nil, h.run))
+				built = append(built, entry)
+			}
+		}
+		for i, build := range builds.calls {
+			if build.spec.Entry != built[i] || build.files["app.py"] == nil || build.files[built[i]] == nil {
+				t.Errorf("built %q of %d files, want %s", build.spec.Entry, len(build.files), built[i])
+			}
+		}
+		if len(builds.calls) != len(built) {
+			t.Errorf("%d builds, want %d", len(builds.calls), len(built))
+		}
+		if err := executeCommand(t.Context(), []string{"deploy", "orders=" + filepath.Join(root, "orders/dist/index.js")}, nil, nil, h.run); err == nil || !strings.Contains(err.Error(), "source has no dist/index.js, which .gitignore") {
+			t.Errorf("deploy of an ignored entry = %v", err)
+		}
+	})
 }
 
 func TestDeployGoSourceApp(t *testing.T) {

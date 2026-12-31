@@ -42,7 +42,7 @@ const generateExamples = `  # Generate for the current project
 
   # Name a dependency's source: a server directory, a server entry, an MCP registry server, a remote MCP server named docs
   holon types generate -s ../orders
-  holon types generate -s ../orders/server.py
+  holon types generate -s ../orders/app.py
   holon types generate -s https://registry.modelcontextprotocol.io/v0.1/servers/io.github.upstash%2Fcontext7/versions/4.4.4
   holon types generate -s hf=https://huggingface.co/mcp
 
@@ -103,20 +103,23 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		}
 		maps.Copy(inner.siblings, project.siblings)
 		project.App, project.siblings = cmp.Or(project.App, inner.App), inner.siblings
+		if len(project.apps) > 1 {
+			apps, found = project.apps, false
+		}
 	}
 	var consumers []typegen.Consumer
 	switch {
 	case len(servers) > 0:
-		c, err := consumer(project.App, dir, project.siblings, servers, requireRuntime)
+		c, err := consumer(project.App, filepath.Join(dir, project.Entry), project.siblings, servers, requireRuntime)
 		if errors.Is(err, typegen.ErrNoRuntime) {
 			err = fmt.Errorf("%w; -s names one app's dependencies, so pass that app's DIR", err)
 		}
 		return []typegen.Consumer{c}, project.File, err
 	case !found:
 	case project.App != "" && len(apps) == 1:
-		apps[0].Name = project.App
+		apps[0].Name, apps[0].Entry = project.App, project.Entry
 	default:
-		c, err := consumer(project.App, dir, project.siblings, nil, requireRuntime || len(apps) > 0)
+		c, err := consumer(project.App, filepath.Join(dir, project.Entry), project.siblings, nil, requireRuntime || len(apps) > 0)
 		switch {
 		case err == nil && len(apps) == 0:
 			return []typegen.Consumer{c}, project.File, nil
@@ -138,7 +141,7 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 			if err != nil {
 				return nil, "", fmt.Errorf("%s: %s: %w", label, app.Name, err)
 			}
-			paths[app.Name] = typegen.Path{Dir: p}
+			paths[app.Name] = typegen.Path{Dir: filepath.Join(p, app.Entry)}
 		}
 	}
 	declared, seen := make([]protocol.App, 0, len(apps)), make(map[string]bool, len(apps))
@@ -188,7 +191,9 @@ type EnclosingWorkspace struct {
 	File     string
 	Dir      string
 	App      string
+	Entry    string // the entry of App, if its path names one
 	Err      error
+	apps     []manifest.App // those of the project in the folder, of which App is the first
 	siblings map[string]typegen.Path
 }
 
@@ -230,13 +235,20 @@ func newWorkspace(file, root, dir string, apps []manifest.App, err error) Enclos
 		if app.Path == "" {
 			continue
 		}
-		if p, err := clientDir(app.Path); err != nil {
+		p, err := clientDir(app.Path)
+		if err != nil {
 			continue
-		} else if p == dir {
-			ws.App = cmp.Or(ws.App, app.Name)
-		} else {
-			ws.siblings[app.Name] = typegen.Path{Dir: p}
 		}
+		ws.siblings[app.Name] = typegen.Path{Dir: filepath.Join(p, app.Entry)}
+		if p == dir {
+			ws.apps = append(ws.apps, app)
+		}
+	}
+	if len(ws.apps) > 0 {
+		ws.App, ws.Entry = ws.apps[0].Name, ws.apps[0].Entry
+	}
+	if len(ws.apps) == 1 {
+		delete(ws.siblings, ws.App)
 	}
 	return ws
 }
@@ -273,7 +285,7 @@ func consumer(name, dir string, paths map[string]typegen.Path, servers []string,
 		source, err := typegen.ParseSource(arg)
 		path, isPath := source.Server.(typegen.Path)
 		replaces := func(d typegen.Source) bool { return d.Alias == source.Alias }
-		own := isPath && clientutil.PathInside(path.Dir, dir) && !typegen.ContractOnly(path.Dir) && !slices.ContainsFunc(declared, replaces)
+		own := isPath && clientutil.PathInside(path.Dir, c.Dir) && !typegen.ContractOnly(path.Dir) && !slices.ContainsFunc(declared, replaces)
 		switch {
 		case err != nil:
 			return typegen.Consumer{}, fmt.Errorf("%s: %w", arg, err)

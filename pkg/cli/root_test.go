@@ -24,6 +24,7 @@ const (
 	ordersDescriptor = `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`
 	bindingServer    = "from typing import TypedDict\nfrom mcp.server import MCPServer\nserver = MCPServer('db')\nEnv = TypedDict('Env', {'STORE_URL': str})\nBinding = TypedDict('Binding', {'env': Env | None})\n@server.tool()\ndef bind() -> Binding:\n    return {'env': {'STORE_URL': ''}}\n@server.tool()\ndef unbind() -> None:\n    pass\n"
 	sdkServer        = "import { createMcpHandler, McpServer } from \"@modelcontextprotocol/server\";\nexport default createMcpHandler(() => new McpServer({ name: \"example.com/orders\", version: \"1.0.0\" }));\n"
+	pythonProject    = "[project]\ndependencies = [\"mcp>=2.4\"]\n"
 	tsconfig         = `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":true,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext"}}`
 	pythonServer     = "from mcp.server import MCPServer\nserver = MCPServer('provider')\n@server.tool()\ndef read(id: str) -> str:\n    return id\n"
 )
@@ -243,15 +244,16 @@ func TestGoAppsInAFreshClone(t *testing.T) {
 		"shop/.gitignore":        "*.gen.go\n",
 		"solo/holon.yaml":        "apps:\n- {name: solo, path: .}\n",
 		"bound/holon.yaml":       "apps:\n- {name: bound, path: .}\n",
+		"deep/holon.yaml":        "apps:\n- {name: deep, path: cmd/deep/server.go}\n",
 		"caller/holon.yaml":      "apps:\n- {name: caller, path: .}\n- {name: stock, path: wrong}\n- {name: orders, path: ../shop}\n",
 		"caller/staging.yaml":    "apps:\n- {name: caller, path: .}\n- {name: solo, path: ../solo}\n",
 		"caller/wrong/server.go": "package main\n\nfunc main() {}\n", "caller/caller.go": "package caller\n",
-		"fork/holon.yaml": "apps:\n- {name: fork, path: .}\n- {name: depot, path: ../shop/depot}\n", "fork/server.json": descriptor("fork", `"requires":{"depot":{}}`),
-		"fork/server.go": "package main\n\nimport _ \"example.com/fork/holon/depot\"\n\nfunc main() {}\n",
-		"sdk/go.mod":     "module github.com/holon-sh/sdk-go\n\ngo 1.27.0\n", "sdk/holon.go": "package holon\n",
+		"fork/holon.yaml": "apps:\n- {name: fork, path: cmd/fork/server.go}\n- {name: depot, path: ../shop/depot}\n", "fork/server.json": descriptor("fork", `"requires":{"depot":{}}`),
+		"fork/cmd/fork/server.go": "package main\n\nimport _ \"example.com/fork/holon/depot\"\n\nfunc main() {}\n",
+		"sdk/go.mod":              "module github.com/holon-sh/sdk-go\n\ngo 1.27.0\n", "sdk/holon.go": "package holon\n",
 	}
 	goMod := strings.Replace(testfiles.Read(t, "../..", "go.mod"), "modelcontextprotocol/go-sdk v1.9.1\n", "modelcontextprotocol/go-sdk v1.9.1 // indirect\n", 1)
-	for _, module := range []string{"loop", "shop", "solo", "caller", "fork", "bound"} {
+	for _, module := range []string{"loop", "shop", "solo", "caller", "fork", "bound", "deep"} {
 		files[module+"/go.mod"] = strings.Replace(goMod, "module github.com/holon-sh/cli\n", "module example.com/"+module+"\n", 1)
 		files[module+"/go.sum"] = testfiles.Read(t, "../..", "go.sum")
 	}
@@ -260,9 +262,9 @@ func TestGoAppsInAFreshClone(t *testing.T) {
 		{"loop/a", "a", "example.com/loop/holon/b", `"requires":{"b":{}}`}, {"loop/b", "b", "example.com/loop/holon/a", `"requires":{"a":{}}`},
 		{"shop", "orders", "example.com/shop/holon/stock", `"requires":{"stock":{}}`}, {"shop/stock", "stock", "example.com/shop/holon/depot", `"requires":{"depot":{}}`}, {"shop/depot", "depot", "os", ""},
 		{"solo", "solo", "example.com/solo/holon/stock", `"requires":{"stock":{}}`}, {"solo/unlisted", "unlisted", "example.com/solo/holon/stock", `"requires":{"stock":{}}`}, {"solo/installed", "stock", "os", ""},
-		{"bound", "bound", "example.com/bound/holon/db", `"bindings":["db"]`},
+		{"bound", "bound", "example.com/bound/holon/db", `"bindings":["db"]`}, {"deep/cmd/deep", "deep", "example.com/deep/holon/stock", `"requires":{"stock":{}}`},
 	} {
-		files[app.dir+"/server.json"] = descriptor(app.name, app.uses)
+		files[strings.TrimSuffix(app.dir, "/cmd/"+app.name)+"/server.json"] = descriptor(app.name, app.uses)
 		files[app.dir+"/server.go"] = strings.NewReplacer("NAME", app.name, "IMPORT", app.imports).Replace(`package main
 import ("context"; "log"; holon "github.com/holon-sh/sdk-go"; _ "IMPORT")
 var app = holon.NewApp(holon.AppConfig{Name: "example.com/NAME", Version: "1.0.0", Description: "App"})
@@ -288,6 +290,7 @@ func main() { log.Fatal(app.Serve(context.Background())) }
 		{"generate -s solo caller", "solo/holon.yaml"},
 		{"generate -s solo/unlisted caller", "caller/holon.yaml"},
 		{"generate --contract bound", "bound/holon.yaml"},
+		{"generate --contract deep/cmd/deep/server.go", "deep/holon.yaml"},
 		{"check -s solo -f caller/staging.yaml", "caller/staging.yaml"},
 	} {
 		var used string
@@ -309,7 +312,7 @@ func main() { log.Fatal(app.Serve(context.Background())) }
 		}
 	}
 	runFails(t, "dependency cycle", "types", "generate", "--contract", "loop/a")
-	runFails(t, "sdk-go => ../sdk escapes the application directory", "types", "generate", "--contract", "fork")
+	runFails(t, "sdk-go => ../sdk escapes the application directory", "types", "generate", "--contract", "fork/cmd/fork/server.go")
 	run(t, false, "types", "generate", "-s", "shop", "caller")
 	if client := testfiles.Read(t, "caller", "holon/orders/client.go"); !strings.Contains(client, `"orders_status"`) {
 		t.Errorf("client of orders = %s", client)
@@ -537,7 +540,6 @@ func TestCheckRejectsMissingMcpServerPackage(t *testing.T) {
 
 func TestCheckOfAServerEntry(t *testing.T) {
 	goMod, goSum := testfiles.Read(t, "../..", "go.mod"), testfiles.Read(t, "../..", "go.sum")
-	python := "[project]\ndependencies = [\"mcp>=2.4\"]\n"
 	listen := func(pattern string) string {
 		return "package main\n\nimport (\n\t\"net/http\"\n\t\"os\"\n)\n\nfunc main() {\n\thttp.HandleFunc(\"" + pattern + "\", func(http.ResponseWriter, *http.Request) {})\n\t_ = http.ListenAndServe(\"127.0.0.1:\"+os.Getenv(\"PORT\"), nil)\n}\n"
 	}
@@ -545,14 +547,14 @@ func TestCheckOfAServerEntry(t *testing.T) {
 		name, prints, wantErr string
 		files                 map[string]string
 	}{
-		{name: "a Python web server that only calls apps", prints: "serves no MCP", files: map[string]string{"pyproject.toml": python, "server.py": "from mcp import Client\n\nclass Web:\n    @property\n    def server(self) -> object:\n        raise RuntimeError('no request')\n\nrequest = Web()\n"}},
+		{name: "a Python web server that only calls apps", prints: "serves no MCP", files: map[string]string{"pyproject.toml": pythonProject, "server.py": "from mcp import Client\n\nclass Web:\n    @property\n    def server(self) -> object:\n        raise RuntimeError('no request')\n\nrequest = Web()\n"}},
 		{name: "a Go web server with one page", prints: "serves no MCP", files: map[string]string{"go.mod": goMod, "go.sum": goSum, "server.go": listen("/{$}")}},
 		{name: "a Go web server that answers a GET of any path", prints: "serves no MCP", files: map[string]string{"go.mod": goMod, "go.sum": goSum, "server.go": listen("GET /")}},
 		{name: "a Go web server that answers everything", prints: "serves no MCP", files: map[string]string{"go.mod": goMod, "go.sum": goSum, "server.go": listen("/")}},
 		{name: "a Go web server that redirects to a page", prints: "serves no MCP", files: map[string]string{"go.mod": goMod, "go.sum": goSum, "server.go": strings.Replace(listen("/{$}"), "\t_ =", "\thttp.Handle(\"/\", http.RedirectHandler(\"/\", http.StatusSeeOther))\n\t_ =", 1)}},
-		{name: "a server under a name that nothing runs", wantErr: "found orders", files: map[string]string{"pyproject.toml": python, "server.py": "from mcp.server import MCPServer\norders = MCPServer('orders')\n"}},
-		{name: "an app whose entry only imports it", files: map[string]string{"pyproject.toml": python, "server.py": "from shop.orders import server\n", "shop/orders.py": pythonServer}},
-		{name: "a web server under another name", wantErr: "declares no runtime", files: map[string]string{"pyproject.toml": python, "web.py": "raise RuntimeError('started')\n"}},
+		{name: "a server under a name that nothing runs", wantErr: "found orders", files: map[string]string{"pyproject.toml": pythonProject, "server.py": "from mcp.server import MCPServer\norders = MCPServer('orders')\n"}},
+		{name: "an app whose entry only imports it", files: map[string]string{"pyproject.toml": pythonProject, "server.py": "from shop.orders import server\n", "shop/orders.py": pythonServer}},
+		{name: "a web server under another name", wantErr: "declares no runtime", files: map[string]string{"pyproject.toml": pythonProject, "web.py": "raise RuntimeError('started')\n"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := tempDir(t)
@@ -566,6 +568,83 @@ func TestCheckOfAServerEntry(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAnAppNamesOneOfTwoEntries(t *testing.T) {
+	root := tempDir(t)
+	orders, shop := filepath.Join(root, "orders"), filepath.Join(root, "shop")
+	writeCaller(t, shop, "shop", `"requires":{"orders":{}}`)
+	testfiles.Write(t, root, map[string]string{
+		"holon.yaml":            "apps:\n- {name: orders, path: orders}\n- {name: shop, path: shop}\n",
+		"orders/pyproject.toml": pythonProject, "orders/app.py": "name = 'example.com/orders'\n",
+		"orders/server.py": "from app import name\n" + strings.Replace(pythonServer, "'provider'", "name", 1), "orders/server.json": ordersDescriptor,
+	})
+	for _, dir := range []string{root, orders, shop} {
+		runFails(t, "(found app.py and server.py): rename the helper, or name the entry in the app's path in holon.yaml", "check", dir)
+	}
+	testfiles.Write(t, root, map[string]string{"holon.yaml": "apps:\n- {name: orders, path: orders/server.py}\n- {name: shop, path: shop}\n"})
+	for _, dir := range []string{root, orders, shop} {
+		run(t, false, "check", dir)
+	}
+	if !clientFor(shop, "orders") {
+		t.Error("no client for orders")
+	}
+}
+
+func TestAppsOfOneFolder(t *testing.T) {
+	root := tempDir(t)
+	serverOf := func(name string) string {
+		return strings.Replace(pythonServer, "'provider'", "'example.com/"+name+"', version='1.0.0', description='App'", 1)
+	}
+	both, shop := filepath.Join(root, "both"), filepath.Join(root, "shop")
+	writeCaller(t, shop, "shop", `"requires":{"worker":{}}`)
+	testfiles.Write(t, root, map[string]string{
+		"holon.yaml":          "apps:\n- {name: gate, path: both/gate.py}\n- {name: worker, path: both/worker.py}\n- {name: shop, path: shop}\n",
+		"both/pyproject.toml": pythonProject, "both/gate.py": serverOf("gate"), "both/worker.py": strings.Replace(serverOf("worker"), "read", "work", 1),
+	})
+	for _, dir := range []string{root, both} {
+		if out := run(t, false, "check", dir); !strings.Contains(out, "gate: read: ") || !strings.Contains(out, "worker: work: ") {
+			t.Errorf("check of %s printed %q", dir, out)
+		}
+	}
+	if client := testfiles.Read(t, shop, "generated/holon-sh/tools/worker/index.d.mts"); !strings.Contains(client, "work:") {
+		t.Errorf("client of worker = %s", client)
+	}
+}
+
+func TestCheckOfANamedEntry(t *testing.T) {
+	python := map[string]string{"pyproject.toml": pythonProject, "server.json": ordersDescriptor}
+	golang := map[string]string{"go.mod": testfiles.Read(t, "../..", "go.mod"), "go.sum": testfiles.Read(t, "../..", "go.sum")}
+	const goServer = "package main\n\nimport (\n\t\"net/http\"\n\t\"os\"\n)\n\nfunc main() { _ = http.ListenAndServe(\"127.0.0.1:\"+os.Getenv(\"PORT\"), nil) }\n"
+	for _, tc := range []struct {
+		entry, source, prints string
+		project               map[string]string
+	}{
+		{"main.py", pythonServer, "orders: read: ", python},
+		{"tools/main.py", pythonServer, "orders: server.json names example.com/orders", python},
+		{"src/index.ts", `import { McpServer } from "@modelcontextprotocol/server";
+const server = new McpServer({ name: "example.com/orders", version: "1.0.0", description: "Orders" });
+server.registerTool("read", {}, () => ({ content: [] }));
+export default server;
+`, "orders: read: ", map[string]string{"package.json": `{"main":"dist/index.js","dependencies":{"@modelcontextprotocol/server":"*"}}`}},
+		{"main.go", goServer, "serves no MCP", golang},
+		{"cmd/orders/main.go", goServer, "serves no MCP", golang},
+	} {
+		t.Run(tc.entry, func(t *testing.T) {
+			dir := tempDir(t)
+			testfiles.Write(t, dir, tc.project)
+			testfiles.Write(t, dir, map[string]string{tc.entry: tc.source, "holon.yaml": "apps:\n- {name: orders, path: " + tc.entry + "}\n"})
+			if tc.project["package.json"] != "" {
+				link(t, nodeModules, filepath.Join(dir, "node_modules"))
+			}
+			if out, printed, err := execute(t.Context(), strings.NewReader(""), "check", dir); err != nil || !strings.Contains(out+printed, tc.prints) {
+				t.Fatalf("check = %v, printed %q", err, out+printed)
+			}
+		})
+	}
+	dir := tempDir(t)
+	testfiles.Write(t, dir, map[string]string{"notes.txt": "", "holon.yaml": "apps:\n- {name: orders, path: notes.txt}\n"})
+	runFails(t, "notes.txt cannot be an app's entry: name a .py, .ts, .js or .go file", "check", dir)
 }
 
 func TestCheckRejectsInvalidHooks(t *testing.T) {
