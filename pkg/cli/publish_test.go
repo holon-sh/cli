@@ -1,12 +1,15 @@
 package cli
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -31,13 +34,13 @@ const (
 		{"host": "{DATABASE_HOST}", "ports": [5432, 6432]},
 		{"host": "{DEVELOPMENT_DATABASE_HOST}", "ports": [5432, 6432]}
 	]`
-	postgresServer = `{
+	postgresDeclared = `{"settings": ` + postgresSettings + `, "egress": ` + postgresEgress + `}`
+	postgresServer   = `{
 		"$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
 		"name": "io.github.holon-sh/postgres",
 		"title": "Postgres",
 		"description": "Give each Holon app its own Postgres database.",
 		"version": "0.9.0",
-		"repository": {"url": "https://github.com/holon-sh/postgres", "source": "github"},
 		"_meta": {"io.modelcontextprotocol.registry/publisher-provided": {"sh.holon": {"egress": ` + postgresEgress + `}}},
 		"packages": [{
 			"registryType": "oci",
@@ -95,11 +98,12 @@ func imageRegistry(t *testing.T) (image string, held map[string]stored) {
 
 func TestPublish(t *testing.T) {
 	for _, tc := range []struct {
-		name, declared, remote, refusal, wantErr string
-		outside, stored                          bool
+		name, declared, private, remote, refusal, wantErr string
+		outside, stored                                   bool
 	}{
-		{name: "an app", declared: `{"settings": ` + postgresSettings + `, "egress": ` + postgresEgress + `}`, stored: true},
-		{name: "an app that is deployed", declared: `{"settings": ` + postgresSettings + `, "egress": ` + postgresEgress + `}`, remote: "https://postgres.example/mcp/postgres", stored: true},
+		{name: "an app in a public repository", declared: postgresDeclared, private: "false", stored: true},
+		{name: "an app in a private repository", declared: postgresDeclared, private: "true", stored: true},
+		{name: "an app that is deployed, in a repository that may be private", declared: postgresDeclared, remote: "https://postgres.example/mcp/postgres", stored: true},
 		{name: "a remote that is not public", declared: `{}`, remote: "http://127.0.0.1:3000/mcp", wantErr: "must be an HTTPS URL"},
 		{name: "a member that Holon does not know", declared: `{"egres": []}`, wantErr: "egres"},
 		{name: "a version that the registry has", declared: `{}`, refusal: "cannot publish duplicate version", stored: true, wantErr: "HTTP 400: cannot publish duplicate version"},
@@ -135,8 +139,9 @@ func TestPublish(t *testing.T) {
 			mux.Handle("/mcp", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return app }, nil))
 			t.Setenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "runner")
 			t.Setenv("ACTIONS_ID_TOKEN_REQUEST_URL", map[bool]string{false: server.URL + "/github?v=1"}[tc.outside])
-			t.Setenv("GITHUB_SERVER_URL", "https://github.com")
-			t.Setenv("GITHUB_REPOSITORY", "holon-sh/postgres")
+			event := filepath.Join(t.TempDir(), "event.json")
+			testfiles.OK(t, os.WriteFile(event, []byte(`{"repository":{"html_url":"https://github.com/holon-sh/postgres","private":`+cmp.Or(tc.private, "null")+`}}`), 0o644))
+			t.Setenv("GITHUB_EVENT_PATH", event)
 
 			stdout, _, err := execute(t.Context(), strings.NewReader(""), "publish", image, server.URL+"/mcp", "--registry", server.URL, "--remote", tc.remote)
 			if stored := len(held) > 1; stored != tc.stored {
@@ -161,6 +166,9 @@ func TestPublish(t *testing.T) {
 			var got, want map[string]any
 			testfiles.OK(t, json.Unmarshal(published, &got))
 			testfiles.OK(t, json.Unmarshal([]byte(strings.Replace(postgresServer, "IMAGE", pinned, 1)), &want))
+			if tc.private == "false" {
+				want["repository"] = map[string]any{"url": "https://github.com/holon-sh/postgres", "source": "github"}
+			}
 			if tc.remote != "" {
 				want["remotes"] = []any{map[string]any{"type": "streamable-http", "url": tc.remote}}
 			}
