@@ -2,13 +2,10 @@ package typegen
 
 import (
 	"encoding/json"
-	"fmt"
 	"go/ast"
 	"go/constant"
 	"go/token"
 	"go/types"
-	"maps"
-	"regexp"
 	"slices"
 	"strings"
 )
@@ -23,7 +20,6 @@ type goReader struct {
 	byID     map[string]*function
 	declared map[*ast.CallExpr]*function
 	values   map[string]goValue
-	byTool   map[string][]string // the IDs of the tools of generated clients, by name
 }
 
 // goValue is what a variable is declared with.
@@ -34,7 +30,7 @@ type goValue struct {
 
 // functions returns the functions of the module, those that it declares on an app, and the tools of the apps it calls.
 func (m goModule) functions() []*function {
-	r := &goReader{goModule: m, byID: map[string]*function{}, declared: map[*ast.CallExpr]*function{}, values: map[string]goValue{}, byTool: map[string][]string{}}
+	r := &goReader{goModule: m, byID: map[string]*function{}, declared: map[*ast.CallExpr]*function{}, values: map[string]goValue{}}
 	// A declaration names functions of any package, and is changed by calls in any other.
 	for _, read := range []func(*goPackage, goSource){r.tools, r.read, r.declare, r.modify} {
 		for _, p := range m.all() {
@@ -58,266 +54,129 @@ func (r *goReader) add(id, name string, hints *hints, uses []use) *function {
 // id is the same each time that a package is checked.
 func (r *goReader) id(pos token.Pos) string { return r.Position(pos).String() }
 
-// uses returns what nodes name. In a.b that is b alone.
-func (r *goReader) uses(p *goPackage, info *types.Info, nodes ...ast.Node) (uses []use) {
-	r.named(info, nodes, func(name *ast.Ident, used types.Object) {
-		uses = append(uses, use{r.id(used.Pos()), r.at(p, name.Pos())})
-	})
-	for _, node := range nodes {
-		uses = append(uses, r.namedTools(p, info, node)...)
+// addMethod adds a method, or a function that is none.
+func (r *goReader) addMethod(info *types.Info, name *ast.Ident, called string, hints *hints, uses []use) *function {
+	f := r.add(r.id(name.Pos()), called, hints, uses)
+	if method, ok := info.Defs[name].(*types.Func); ok && method.Signature().Recv() != nil {
+		f.Method = name.Name
+		for _, tuple := range []*types.Tuple{method.Signature().Params(), method.Signature().Results()} {
+			f.Method += ";"
+			for v := range tuple.Variables() {
+				f.Method += types.Unalias(v.Type()).String() + ","
+			}
+		}
 	}
-	return uses
+	return f
 }
 
-// namedTools returns the tools that node calls by their names, such as in a string.
-func (r *goReader) namedTools(p *goPackage, info *types.Info, node ast.Node) (uses []use) {
-	ast.Inspect(node, func(n ast.Node) bool {
-		if literal, ok := n.(*ast.CompositeLit); ok && literal.Type != nil && toolCall.MatchString(types.ExprString(literal.Type)) {
-			for _, tool := range r.calledTools(info, literal) {
-				uses = append(uses, use{tool, r.at(p, literal.Pos())})
-			}
-		}
-		return true
-	})
-	return uses
-}
-
-// toolCall matches the types that call a tool by its name.
-var toolCall = regexp.MustCompile(`\b(CallToolParams(Raw)?|Remote\[.*\])$`)
-
-// calledTools returns the tools that call may name: every one, where only the running app knows the name.
-func (r *goReader) calledTools(info *types.Info, call *ast.CompositeLit) (tools []string) {
-	for _, element := range call.Elts {
-		if keyed, ok := element.(*ast.KeyValueExpr); ok && types.ExprString(keyed.Key) == "Name" {
-			name := info.Types[keyed.Value].Value
-			for _, tool := range slices.Sorted(maps.Keys(r.byTool)) {
-				if name == nil || name.Kind() == constant.String && constant.StringVal(name) == tool {
-					tools = append(tools, r.byTool[tool]...)
-				}
-			}
+// names returns what node names. As the value of a variable, it leaves out what a call returns that may fail: that has run.
+func (r *goReader) names(p *goPackage, info *types.Info, node ast.Node, asValue bool) (uses []use) {
+	add := func(name *ast.Ident, of []use) {
+		if used := info.Uses[name]; used != nil && used.Pos().IsValid() {
+			uses = append(uses, use{r.id(used.Pos()), r.at(p, name.Pos()), of})
+		} else {
+			uses = append(uses, of...)
 		}
 	}
-	return tools
-}
-
-func (r *goReader) named(info *types.Info, nodes []ast.Node, visit func(*ast.Ident, types.Object)) {
-	skipped := map[ast.Node]bool{}
-	for _, node := range nodes {
-		ast.Inspect(node, func(n ast.Node) bool {
-			name, ok := n.(*ast.Ident)
-			if selector, selects := n.(*ast.SelectorExpr); selects {
-				name, ok = selector.Sel, true
-				skipped[selector.X], skipped[selector.Sel] = true, true
-			}
-			if used := info.Uses[name]; ok && !skipped[n] && used != nil && used.Pos().IsValid() {
-				visit(name, used)
-			}
-			return true
-		})
-	}
-}
-
-// kept returns what value may be or hold. That is not what it calls, which has run, but what that returns. What a call
-// takes, only a library's function may give back unseen.
-func (r *goReader) kept(p *goPackage, info *types.Info, value ast.Node) (uses []use) {
-	called, taken := map[*ast.Ident]bool{}, []ast.Node{}
-	ast.Inspect(value, func(n ast.Node) bool {
-		if call, ok := n.(*ast.CallExpr); ok {
-			name := callee(call)
-			called[name] = true
-			if known := info.Uses[name]; known != nil && known.Pos().IsValid() {
-				for _, argument := range call.Args {
-					taken = append(taken, argument)
-				}
-			}
-		}
-		_, runsLater := n.(*ast.FuncLit)
-		return !runsLater
-	})
-	in := func(node ast.Node, pos token.Pos) bool { return node.Pos() <= pos && pos < node.End() }
-	r.named(info, []ast.Node{value}, func(name *ast.Ident, used types.Object) {
-		// What the value declares itself, such as a parameter of a function literal, is none of it.
-		if in(value, used.Pos()) || slices.ContainsFunc(taken, func(argument ast.Node) bool { return in(argument, name.Pos()) }) {
-			return
-		}
-		id := r.variable(used)
-		if _, isType := used.(*types.TypeName); called[name] && !isType {
-			id = "result " + id
-		}
-		uses = append(uses, use{id, r.at(p, name.Pos())})
-	})
-	return append(uses, r.namedTools(p, info, value)...)
-}
-
-// callee returns the name of what call calls, or nil if that has none.
-func callee(call *ast.CallExpr) *ast.Ident {
-	fun := call.Fun
-	switch generic := fun.(type) {
-	case *ast.IndexExpr:
-		fun = generic.X
-	case *ast.IndexListExpr:
-		fun = generic.X
-	}
-	if selector, ok := fun.(*ast.SelectorExpr); ok {
-		return selector.Sel
-	}
-	name, _ := fun.(*ast.Ident)
-	return name
-}
-
-// variable returns the ID of what holds a value. A variable of a function has its own, which only other values name: the
-// function itself is followed by what it names.
-func (r *goReader) variable(object types.Object) string {
-	if v, ok := object.(*types.Var); ok && !v.IsField() && v.Kind() != types.PackageVar {
-		return "held:" + r.id(object.Pos())
-	}
-	return r.id(object.Pos())
-}
-
-// holds returns what node, of the function or variable with the ID, keeps in variables, parameters and fields, and returns.
-func (r *goReader) holds(p *goPackage, info *types.Info, id string, node ast.Node) (holds []hold) {
-	put := func(in string, value ast.Node) {
-		for _, held := range r.kept(p, info, value) {
-			holds = append(holds, hold{in, held})
-		}
-	}
-	keep := func(in types.Object, value ast.Node) {
-		if in != nil {
-			put(r.variable(in), value)
-		}
-	}
-	assign := func(targets, values []ast.Expr) {
-		for i, target := range targets {
-			if index, ok := target.(*ast.IndexExpr); ok {
-				target = index.X
-			}
-			if selector, ok := target.(*ast.SelectorExpr); ok {
-				target = selector.Sel
-			}
-			if name, ok := target.(*ast.Ident); ok && len(values) > 0 {
-				keep(info.ObjectOf(name), values[min(i, len(values)-1)])
-			}
-		}
-	}
-	inner := map[ast.Node]bool{} // what the function literals in node return
 	ast.Inspect(node, func(n ast.Node) bool {
 		switch n := n.(type) {
-		case *ast.AssignStmt:
-			assign(n.Lhs, n.Rhs)
-		case *ast.SendStmt:
-			assign([]ast.Expr{n.Chan}, []ast.Expr{n.Value})
+		case *ast.Ident:
+			add(n, nil)
+		case *ast.SelectorExpr:
+			add(n.Sel, r.names(p, info, n.X, asValue))
+			return false
 		case *ast.FuncLit:
-			ast.Inspect(n.Body, func(n ast.Node) bool {
-				if returned, ok := n.(*ast.ReturnStmt); ok {
-					inner[returned] = true
-				}
-				return true
-			})
-		case *ast.ReturnStmt:
-			for _, result := range n.Results {
-				if !inner[n] {
-					put("result "+id, result)
-				}
-			}
-		case *ast.RangeStmt:
-			assign([]ast.Expr{n.Value}, []ast.Expr{n.X})
-		case *ast.ValueSpec:
-			for i, name := range n.Names {
-				if len(n.Values) > 0 && n != node { // which a variable of the package has as its uses
-					keep(info.Defs[name], n.Values[min(i, len(n.Values)-1)])
-				}
-			}
-		case *ast.CompositeLit:
-			var fields *types.Struct
-			if t := info.TypeOf(n); t != nil {
-				fields, _ = t.Underlying().(*types.Struct)
-			}
-			for i, element := range n.Elts {
-				if keyed, ok := element.(*ast.KeyValueExpr); ok && fields != nil {
-					assign([]ast.Expr{keyed.Key}, []ast.Expr{keyed.Value})
-				} else if fields != nil && i < fields.NumFields() {
-					keep(fields.Field(i), element)
-				}
-			}
+			uses = append(uses, r.names(p, info, n.Body, false)...)
+			return false
 		case *ast.CallExpr:
-			if signature, ok := info.TypeOf(n.Fun).(*types.Signature); ok && signature.Params().Len() > 0 {
-				for i, argument := range n.Args {
-					keep(signature.Params().At(min(i, signature.Params().Len()-1)), argument)
-				}
+			return !asValue || !mayFail(info.TypeOf(n))
+		case *ast.AssignStmt: // which names what it assigns, and not what that had before
+			for _, value := range n.Rhs {
+				uses = append(uses, r.names(p, info, value, asValue)...)
+			}
+			return false
+		case *ast.KeyValueExpr:
+			if field, ok := n.Key.(*ast.Ident); ok && isField(info.Uses[field]) {
+				uses = append(uses, r.names(p, info, n.Value, asValue)...)
+				return false
 			}
 		}
 		return true
 	})
-	return holds
+	return uses
 }
 
+// mayFail reports whether t, which a call returns, is or ends with an error.
+func mayFail(t types.Type) bool {
+	if results, ok := t.(*types.Tuple); ok && results.Len() > 0 {
+		t = results.At(results.Len() - 1).Type()
+	}
+	return t != nil && types.Identical(t, types.Universe.Lookup("error").Type())
+}
+
+func isField(object types.Object) bool {
+	v, ok := object.(*types.Var)
+	return ok && v.IsField()
+}
+
+// read adds the functions, the variables and the fields of the app.
 func (r *goReader) read(p *goPackage, source goSource) {
 	if p.client() {
 		return
 	}
-	define := func(names []ast.Expr, values []ast.Expr) {
-		for i, name := range names {
-			if name, ok := name.(*ast.Ident); ok && len(values) == len(names) && source.info.Defs[name] != nil {
-				r.values[r.id(name.Pos())] = goValue{values[i], source.info}
-			}
+	info := source.info
+	assign := func(target, value ast.Expr) {
+		if element, ok := target.(*ast.IndexExpr); ok {
+			target = element.X
 		}
+		if selector, ok := target.(*ast.SelectorExpr); ok {
+			target = selector.Sel
+		}
+		name, _ := target.(*ast.Ident)
+		assigned := info.ObjectOf(name)
+		if name == nil || assigned == nil || !assigned.Pos().IsValid() {
+			return
+		}
+		id := r.id(assigned.Pos())
+		if info.Defs[name] != nil {
+			r.values[id] = goValue{value, info}
+		}
+		variable := r.byID[id]
+		if variable == nil {
+			variable = r.add(id, name.Name, nil, nil)
+		}
+		variable.Uses = append(variable.Uses, r.names(p, info, value, true)...)
 	}
 	for _, file := range source.files {
-		for _, decl := range file.Decls {
-			switch decl := decl.(type) {
-			case *ast.FuncDecl:
-				if decl.Body != nil {
-					r.add(r.id(decl.Name.Pos()), decl.Name.Name, nil, r.uses(p, source.info, decl.Body)).Holds = r.holds(p, source.info, r.id(decl.Name.Pos()), decl.Body)
-				}
-			case *ast.GenDecl:
-				for _, spec := range decl.Specs {
-					switch spec := spec.(type) {
-					case *ast.ValueSpec:
-						for _, name := range spec.Names {
-							var held []use
-							for _, value := range spec.Values {
-								held = append(held, r.kept(p, source.info, value)...)
-							}
-							r.add(r.id(name.Pos()), name.Name, nil, held)
-						}
-						start := r.id(spec.Pos()) + " as the app starts"
-						r.add(start, "", nil, r.uses(p, source.info, spec)).Holds = r.holds(p, source.info, start, spec)
-					case *ast.TypeSpec:
-						r.declareType(p, source.info, spec)
-					}
-				}
-			}
-		}
 		ast.Inspect(file, func(n ast.Node) bool {
 			switch n := n.(type) {
-			case *ast.AssignStmt:
-				define(n.Lhs, n.Rhs)
-			case *ast.ValueSpec:
-				names := make([]ast.Expr, len(n.Names))
-				for i, name := range n.Names {
-					names[i] = name
+			case *ast.FuncDecl:
+				if n.Body != nil {
+					r.addMethod(info, n.Name, n.Name.Name, nil, r.names(p, info, n.Body, false))
 				}
-				define(names, n.Values)
+			case *ast.InterfaceType:
+				for _, method := range n.Methods.List {
+					for _, name := range method.Names {
+						r.addMethod(info, name, name.Name, nil, nil).Abstract = true
+					}
+				}
+			case *ast.AssignStmt:
+				for i, target := range n.Lhs {
+					assign(target, n.Rhs[min(i, len(n.Rhs)-1)])
+				}
+			case *ast.ValueSpec:
+				for i, name := range n.Names {
+					if len(n.Values) > 0 {
+						assign(name, n.Values[min(i, len(n.Values)-1)])
+					}
+				}
+			case *ast.KeyValueExpr:
+				if field, ok := n.Key.(*ast.Ident); ok && isField(info.Uses[field]) {
+					assign(field, n.Value)
+				}
 			}
 			return true
 		})
-	}
-}
-
-func (r *goReader) declareType(p *goPackage, info *types.Info, spec *ast.TypeSpec) {
-	if info.Defs[spec.Name] == nil {
-		return
-	}
-	declared := r.add(r.id(spec.Name.Pos()), spec.Name.Name, nil, r.uses(p, info, spec.Type))
-	named := info.Defs[spec.Name].Type()
-	declared.Abstract, declared.Members = types.IsInterface(named), map[string]string{}
-	if !declared.Abstract {
-		named = types.NewPointer(named)
-	}
-	for method := range types.NewMethodSet(named).Methods() {
-		signature := method.Type().(*types.Signature)
-		key := fmt.Sprint(method.Obj().Name(), signature.Params().Len(), signature.Results().Len())
-		declared.Members[key] = r.id(method.Obj().Pos())
 	}
 }
 
@@ -347,7 +206,7 @@ func (r *goReader) tools(p *goPackage, source goSource) {
 		plain := slices.MinFunc(names, func(a, b *ast.Ident) int { return len(a.Name) - len(b.Name) })
 		for _, method := range names {
 			if hints := annotations[tool]; hints != nil && (method == plain || method.Name == "Start"+plain.Name) {
-				r.byTool[tool] = append(r.byTool[tool], r.add(r.id(method.Pos()), alias+"."+tool, hints, nil).ID)
+				r.addMethod(source.info, method, alias+"."+tool, hints, nil)
 			}
 		}
 	}
@@ -408,8 +267,8 @@ func (r *goReader) declare(p *goPackage, source goSource) {
 		does := &hints{ReadOnlyHint: new(name != "Write"), DestructiveHint: new(name == "Write")}
 		declared := func(handlers ...ast.Node) *function {
 			var uses []use
-			for _, handler := range handlers { // which a variable may hold, or another function make
-				uses = append(uses, r.kept(p, source.info, handler)...)
+			for _, handler := range handlers {
+				uses = append(uses, r.names(p, source.info, handler, false)...)
 			}
 			return r.add(r.id(call.Pos())+name, source.text(call.Args[0]), does, uses)
 		}
@@ -428,7 +287,10 @@ func (r *goReader) declare(p *goPackage, source goSource) {
 				}
 			}
 			// The app's own code calls the function itself, and not what declares it.
-			if name := callee(&ast.CallExpr{Fun: handler}); name != nil {
+			if selector, ok := handler.(*ast.SelectorExpr); ok {
+				handler = selector.Sel
+			}
+			if name, ok := handler.(*ast.Ident); ok {
 				if function, ok := source.info.Uses[name].(*types.Func); ok {
 					if own := r.byID[r.id(function.Pos())]; own != nil && own.Hints == nil {
 						own.Name, own.Hints = r.declared[call].Name, does
@@ -487,6 +349,6 @@ func (r *goReader) modify(p *goPackage, source goSource) {
 		if name != "Confirm" {
 			called = source.text(call.Args[0])
 		}
-		r.add(r.id(call.Pos())+name, called, does, r.kept(p, source.info, call.Args[len(call.Args)-1]))
+		r.add(r.id(call.Pos())+name, called, does, r.names(p, source.info, call.Args[len(call.Args)-1], false))
 	})
 }

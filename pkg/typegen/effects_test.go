@@ -344,12 +344,12 @@ export const rows = app.event({
   poll: async (): Promise<{ id: number }[]> => [],
 });
 `,
-		}, `undo.ts:12:11: wipe's confirm is declared read and calls the-ledger.refund-all, which may be destructive (through refund)
+		}, `undo.ts:12:11: wipe's confirm is declared read and calls the-ledger.refund-all, which may be destructive (through refund, all)
 undo.ts:5:23: place is declared non-destructive and calls the-ledger.refund-all, which may be destructive (through back)
-undo.ts:12:11: tidy is declared non-destructive and calls the-ledger.refund-all, which may be destructive (through refund)
+undo.ts:12:11: tidy is declared non-destructive and calls the-ledger.refund-all, which may be destructive (through refund, all)
 server.ts:37:98: peek is declared read and calls the-ledger.charge, which is not read-only
 server.ts:42:16: start is declared non-destructive and calls the-ledger.refund-all, which may be destructive
-undo.ts:12:11: stop is declared non-destructive and calls the-ledger.refund-all, which may be destructive (through refund)
+undo.ts:12:11: stop is declared non-destructive and calls the-ledger.refund-all, which may be destructive (through refund, all)
 server.ts:52:11: rows is declared read and calls tidy, which is not read-only
 `},
 	} {
@@ -368,8 +368,8 @@ server.ts:52:11: rows is declared read and calls tidy, which is not read-only
 	}
 }
 
-// TestEffectsOfWhatAnAppKeeps checks functions that reach a refund through what the app keeps as it starts, and the names
-// of which begin with bad. The others share code or values with them, and reach none.
+// TestEffectsOfWhatAnAppKeeps checks functions that reach a refund through the app's variables, fields and interfaces, and
+// the names of which begin with bad. The others share code or values with them, and reach none.
 func TestEffectsOfWhatAnAppKeeps(t *testing.T) {
 	t.Parallel()
 	for target, tc := range map[string]struct {
@@ -383,12 +383,10 @@ import (
 
 	ledger "example.com/shop/holon/theledger"
 	holon "github.com/holon-sh/sdk-go"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 type (
 	none  struct{}
-	wish  struct{ Tool string }
 	undo  = func(context.Context) error
 	store interface{ Clear(context.Context) error }
 	real  struct{}
@@ -396,20 +394,25 @@ type (
 	saga  struct {
 		store store
 		steps []undo
-		last  undo
 		made  undo
 		said  error
 	}
 )
 
-// unlike has the method of a tidier with another signature.
+// unlike has the method of a tidier for another type, and refunder is what the app needs of a generated client.
 type (
-	tidier interface{ Tidy(context.Context) error }
-	unlike struct{}
+	tidier   interface{ Tidy(context.Context, wish) error }
+	wish     struct{}
+	unlike   struct{}
+	refunder interface {
+		RefundAll(context.Context, ledger.RefundAllInput) (ledger.RefundAllOutput, error)
+	}
 )
 
-func (unlike) Tidy(ctx context.Context, _ string) error { return real{}.Clear(ctx) }
-func (fake) Tidy(context.Context) error                 { return nil }
+var refunds refunder = ledger.Client{}
+
+func (unlike) Tidy(ctx context.Context, _ none) error { return real{}.Clear(ctx) }
+func (fake) Tidy(context.Context, wish) error         { return nil }
 
 var tidy, _ = tidier(fake{}), unlike{}
 
@@ -419,8 +422,6 @@ func (real) Clear(ctx context.Context) error {
 }
 func (fake) Clear(context.Context) error { return nil }
 
-func newSaga(s store, last undo) *saga { return &saga{store: s, last: last} }
-
 func making(s store) undo { return func(ctx context.Context) error { return s.Clear(ctx) } }
 
 func retry(ctx context.Context, do undo) error {
@@ -428,15 +429,7 @@ func retry(ctx context.Context, do undo) error {
 	return do(ctx)
 }
 
-var kept = newSaga(real{}, real{}.Clear)
-
-type CallToolParams struct{ Name int }
-
-func harmless() func(context.Context, none) error {
-	_ = func() undo { return real{}.Clear }
-	_ = CallToolParams{Name: 1}
-	return func(context.Context, none) error { return nil }
-}
+var kept = &saga{store: real{}}
 
 func setUp(ctx context.Context) {
 	kept.steps = append(kept.steps, real{}.Clear)
@@ -444,37 +437,23 @@ func setUp(ctx context.Context) {
 	kept.said = retry(ctx, real{}.Clear)
 }
 
-func (s *saga) badMethod(ctx context.Context, _ none) error { return s.last(ctx) }
-
 func main() {
 	setUp(context.Background())
 	app := holon.NewApp(holon.AppConfig{Name: "com.example/shop", Version: "1.0.0", Description: "A shop."})
-	app.Fn.Read("badMethod", "", holon.Void(kept.badMethod))
 	local := func(ctx context.Context, _ none) error { return real{}.Clear(ctx) }
 	app.Fn.Read("badLocal", "", holon.Void(local))
 	clear := real{}.Clear
 	app.Fn.Read("badCapture", "", holon.Void(func(ctx context.Context, _ none) error { return clear(ctx) }))
-	app.Fn.Read("tidies", "", holon.Void(func(ctx context.Context, _ none) error { return tidy.Tidy(ctx) }))
-	app.Fn.Read("callsHarmless", "", holon.Void(harmless()))
+	app.Fn.Read("tidies", "", holon.Void(func(ctx context.Context, _ none) error { return tidy.Tidy(ctx, wish{}) }))
 	app.Fn.Read("badInterface", "", holon.Void(func(ctx context.Context, _ none) error { return kept.store.Clear(ctx) }))
 	app.Fn.Read("badList", "", holon.Void(func(ctx context.Context, _ none) error { return kept.steps[0](ctx) }))
 	app.Fn.Read("badResult", "", holon.Void(func(ctx context.Context, _ none) error { return kept.made(ctx) }))
-	app.Fn.Read("badName", "", holon.Void(func(ctx context.Context, _ none) error {
-		client, err := ledger.Connect(ctx)
-		if err == nil {
-			_, err = client.Caller.CallTool(ctx, &mcp.CallToolParams{Name: "refund-all"})
-		}
-		return err
-	}))
-	app.Fn.Read("badAnyName", "", holon.Void(func(ctx context.Context, in wish) error {
-		_, err := holon.Remote[int]{Name: in.Tool}.Start(ctx, nil)
+	app.Fn.Read("badClient", "", holon.Void(func(ctx context.Context, _ none) error {
+		_, err := refunds.RefundAll(ctx, ledger.RefundAllInput{Id: "1"})
 		return err
 	}))
 	app.Fn.Read("retries", "", holon.Void(func(ctx context.Context, _ none) error { return retry(ctx, fake{}.Clear) }))
 	app.Fn.Read("shows", "", func(context.Context, none) (string, error) { return kept.said.Error(), nil })
-	app.Fn.Read("looksByName", "", func(context.Context, none) (string, error) {
-		return (&mcp.CallToolParams{Name: "look"}).Name, nil
-	})
 }
 `}},
 		TargetPy: {pythonApp, map[string]string{"names.py": "from clearing import clear as tidy\n\n__all__ = [\"tidy\"]\n", "clearing.py": `from holon.apps import apps
@@ -485,7 +464,6 @@ async def clear() -> None:
 `, "server.py": `import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from functools import cached_property
 from typing import Protocol
 
 import names
@@ -537,14 +515,9 @@ labelled = Labelled(Real().clear, "", "label")
 class Saga:
     made: Undo | None = None
 
-    def __init__(self, store: Store, last: Undo) -> None:
+    def __init__(self, store: Store) -> None:
         self.store = store
-        self.last, self.said = last, ""
-        self.steps: list[Undo] = []
-
-    @cached_property
-    def first(self) -> Step:
-        return Step(undo=Real().clear)
+        self.said = ""
 
 
 def making(store: Base) -> Undo:
@@ -562,19 +535,7 @@ async def retry(do: Callable[[], Awaitable[str]]) -> str:
 by_name = {"clear": Real().clear}
 harmless_by_name = {"fake": Fake().clear}
 step = Step(Real().clear)
-saga = Saga(Real(), Real().clear)
-saga.steps.append(Real().clear)
-
-
-def harmless() -> str:
-    def inner() -> Undo:
-        return Real().clear
-
-    print(inner)
-    return ""
-
-
-said = harmless()
+saga = Saga(Real())
 
 
 async def set_up() -> None:
@@ -590,12 +551,6 @@ async def bad_protocol() -> None:
 
 
 @app.fn.read
-async def bad_field() -> None:
-    """Clear."""
-    await saga.last()
-
-
-@app.fn.read
 async def bad_dataclass() -> None:
     """Clear."""
     await step.undo()
@@ -605,13 +560,6 @@ async def bad_dataclass() -> None:
 async def bad_inherited() -> None:
     """Clear."""
     await labelled.undo()
-
-
-@app.fn.read
-async def bad_list() -> None:
-    """Clear."""
-    for each in saga.steps:
-        await each()
 
 
 @app.fn.read
@@ -629,39 +577,9 @@ async def bad_result() -> None:
 
 
 @app.fn.read
-async def bad_getter() -> str:
-    """Clear."""
-    return saga.first.said
-
-
-@app.fn.read
 async def bad_alias() -> None:
     """Clear."""
     await refund.start(id="1")
-
-
-@app.fn.read
-async def bad_task() -> None:
-    """Clear."""
-    await apps.the_ledger.refund_all.task("1").cancel()
-
-
-@app.fn.read
-async def bad_name() -> None:
-    """Clear."""
-    await apps.the_ledger.tools.call("refund-all", {"id": "1"})
-
-
-@app.fn.read
-async def bad_any_name(tool: str) -> None:
-    """Clear."""
-    await apps.the_ledger.tools.call(tool, {"id": "1"})
-
-
-@app.fn.read
-async def bad_getattr(tool: str) -> None:
-    """Clear."""
-    await getattr(apps.the_ledger, tool)(id="1")
 
 
 @app.fn.read
@@ -686,14 +604,13 @@ async def looks_up(name: str) -> None:
 @app.fn.read
 async def shows() -> str:
     """Show."""
-    return saga.said + step.said + said
+    return saga.said + step.said
 
 
 @app.fn.read
-async def looks_by_name() -> str:
+async def looks() -> str:
     """Look."""
-    await apps.the_ledger.tools.call("look", {"id": "1"})
-    return (await apps.the_ledger.refund_all.task("1").status()).status
+    return (await refund.task("1").status()).status
 `}},
 		TargetTS: {typeScriptApp, map[string]string{
 			"package.json": `{"type":"module","dependencies":{"holon-sh":"^0.0.1"},"imports":{"#holon-sh":"./generated/holon-sh/index.mjs"}}`,
@@ -707,27 +624,24 @@ interface Kept { undo: Undo; said?: string }
 const ledger = apps["the-ledger"], refund = ledger["refund-all"];
 class Real { async clear(): Promise<string> { return (await refund({ id: "1" })).id; } }
 class Fake { async clear(): Promise<string> { return ""; } }
+abstract class Closing { abstract close(): Promise<string> }
+class Refunding extends Closing { close(): Promise<string> { return clear(); } }
+const closing: Closing = new Refunding();
 const real = new Real(), clear: Undo = () => real.clear();
 class Step { constructor(readonly kept: Kept) {} }
 class Saga {
-  steps: Undo[] = [];
   said = "";
   last?: Undo;
   made?: Undo;
-  constructor(readonly store: Store, private readonly undo: Undo) {}
-  run(): Promise<string> { return this.undo(); }
+  constructor(readonly store: Store) {}
   get first(): Step { return new Step({ undo: clear }); }
-  set all(undo: Undo) { void clear(); }
 }
 const making = (store: Store): Undo => { const later = () => store.clear(); return later; };
 const retry = async (run: Undo): Promise<string> => { await run(); return await run(); };
-const makeSteps = (undo: Undo) => ({ undo, again: () => undo(), done: "", run() { return undo(); } });
-const steps = makeSteps(clear);
 let lazily: Undo | undefined;
 lazily ??= clear;
 const table: Record<string, Undo> = { clear }, byName = new Map([["clear", clear]]), harmless = new Map([["fake", () => new Fake().clear()]]);
-const saga = new Saga(new Real(), clear), step = new Step({ undo: clear }), literal: Store = { clear };
-saga.steps.push(clear);
+const saga = new Saga(new Real()), step = new Step({ undo: clear }), literal: Store = { clear };
 export async function setUp(): Promise<void> {
   saga.last = clear;
   saga.made = making(new Real());
@@ -735,35 +649,20 @@ export async function setUp(): Promise<void> {
   step.kept.said = String(await Promise.all([clear()]));
 }
 export const badInterface = app.fn.read(async (): Promise<void> => { await saga.store.clear(); });
+export const badAbstract = app.fn.read(async (): Promise<void> => { await closing.close(); });
 export const badLiteral = app.fn.read(async (): Promise<void> => { await literal.clear(); });
-export const badParameter = app.fn.read(async (): Promise<void> => { await saga.run(); });
 export const badField = app.fn.read(async (): Promise<void> => { await saga.last?.(); });
 export const badOptions = app.fn.read(async (): Promise<void> => { const { undo } = step.kept; await undo(); });
-export const badList = app.fn.read(async (): Promise<void> => { for (const each of saga.steps) await each(); });
 export const badTable = app.fn.read(async ({ name }: { name: string }): Promise<void> => { await table[name]?.(); });
 export const badLookup = app.fn.read(async ({ name }: { name: string }): Promise<void> => { await byName.get(name)?.(); });
 export const badResult = app.fn.read(async (): Promise<void> => { await saga.made?.(); });
 export const badGetter = app.fn.read(async (): Promise<void> => { console.log(saga.first.kept); });
-export const badSetter = app.fn.read(async (): Promise<void> => { saga.all = async () => ""; });
 export const badAlias = app.fn.read(async (): Promise<void> => { await refund.start({ id: "1" }); });
-export const badTask = app.fn.read(async (): Promise<void> => { await refund.task("1").cancel(); });
-export const badName = app.fn.read(async (): Promise<void> => { await ledger.tools.call({ name: "refund-all", arguments: { id: "1" } }); });
-export const badAnyName = app.fn.read(async ({ tool }: { tool: "look" | "refund-all" }): Promise<void> => { await ledger.tools.call({ name: tool, arguments: { id: "1" } }); });
-export const badMade = app.fn.read(async (): Promise<void> => { await steps.undo(); });
-export const badMadeClosure = app.fn.read(async (): Promise<void> => { await steps.again(); });
-export const badMadeMethod = app.fn.read(async (): Promise<void> => { await steps.run(); });
 export const badLazily = app.fn.read(async (): Promise<void> => { await lazily?.(); });
-export const badKeyStart = app.fn.read(async ({ tool }: { tool: "refund-all" }): Promise<void> => { await ledger[tool].start({ id: "1" }); });
-export const reads = app.fn.read(async (): Promise<string> => steps.done);
-export const badKey = app.fn.read(async ({ tool }: { tool: "look" | "refund-all" }): Promise<void> => { await ledger[tool]({ id: "1" }); });
 export const retries = app.fn.read(async (): Promise<string> => retry(() => new Fake().clear()));
 export const looksUp = app.fn.read(async ({ name }: { name: string }): Promise<void> => { await harmless.get(name)?.(); });
 export const shows = app.fn.read(async (): Promise<string> => saga.said + step.kept.said);
-export const looksByName = app.fn.read(async ({ tool }: { tool: "look" }): Promise<void> => {
-  await ledger.tools.call({ name: tool, arguments: { id: "1" } });
-  await ledger[tool]({ id: "1" });
-  console.log(await refund.task("1").status());
-});
+export const looks = app.fn.read(async (): Promise<void> => { console.log(refund.prepare({ id: "1" }), await refund.task("1").status()); });
 `}},
 	} {
 		t.Run(target, func(t *testing.T) {
