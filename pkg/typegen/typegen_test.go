@@ -634,14 +634,14 @@ func TestParseAndRequiredSources(t *testing.T) {
 
 func TestDeclarations(t *testing.T) {
 	d := must(declares(`{"settings":[{"name":"DATABASE_HOST","isRequired":true},{"name":"DATABASE_URL","description":"The login.","isSecret":true},{"name":"LIMIT","default":"30"}],
-		"egress":[{"host":"{DATABASE_HOST}","ports":[5432]}],"reach":"person","requires":{"audit":{"mayAct":true},"orders":{}},"bindings":["postgres"],"wellKnown":["oauth-protected-resource"]}`))(t)
+		"egress":[{"host":"{DATABASE_HOST}","ports":[5432]}],"requires":{"audit":{"mayAct":true},"orders":{}},"bindings":["postgres"],"wellKnown":["oauth-protected-resource"]}`))(t)
 	runtime := protocol.BuildRuntime{}
 	d.Declare(&runtime)
 	must(d.ResolvePackage(&runtime, false))(t)
 	want := protocol.BuildRuntime{
 		Port: 3000, Args: []protocol.Template{}, EnvTemplates: map[string]protocol.Template{},
-		Env:    map[string]protocol.Input{"DATABASE_HOST": {IsRequired: true}, "DATABASE_URL": {IsSecret: true}, "LIMIT": {Default: new("30")}},
-		Egress: protocol.Egress{{Host: "{DATABASE_HOST}", Ports: []int32{5432}}}, Reach: protocol.ReachPerson,
+		Env:      map[string]protocol.Input{"DATABASE_HOST": {IsRequired: true}, "DATABASE_URL": {IsSecret: true}, "LIMIT": {Default: new("30")}},
+		Egress:   protocol.Egress{{Host: "{DATABASE_HOST}", Ports: []int32{5432}}},
 		Requires: []string{"audit", "orders"}, MayAct: []string{"audit"}, Bindings: []string{"postgres"},
 	}
 	if d.Name != "example.com/shop" || !slices.Equal(d.WellKnown, []string{"oauth-protected-resource"}) || !reflect.DeepEqual(runtime, want) {
@@ -654,7 +654,7 @@ func TestDeclarations(t *testing.T) {
 		`null`, `[]`, `true`, `{"egres":[]}`, `{"egress":null}`, `{"egress":{}}`, `{"egress":["api.example.com"]}`, `{"egress":[{"host":"api.example.com"}]}`,
 		`{"egress":[{"host":"{HOST}","ports":[443]}]}`, `{"egress":[{"host":"{HOST}","ports":[443]}],"settings":[{"name":"HOST","isSecret":true}]}`,
 		`{"settings":{"HOST":{}}}`, `{"settings":[{"name":"HOST","isrequired":true}]}`, `{"settings":[{"name":"HOST","default":1}]}`, `{"settings":[{"name":"not a name"}]}`,
-		`{"reach":"everyone"}`, `{"requires":["orders"]}`, `{"requires":{"Orders":{}}}`, `{"requires":{"docs":{"url":"https://mcp.example/mcp","header":[]}}}`,
+		`{"requires":["orders"]}`, `{"requires":{"Orders":{}}}`, `{"requires":{"docs":{"url":"https://mcp.example/mcp","header":[]}}}`,
 		`{"requires":{"docs":{"url":"https://mcp.example/mcp","version":"1.0.0"}}}`, `{"bindings":["db","db"]}`,
 	} {
 		if d, err := declares(declared); err == nil {

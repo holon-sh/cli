@@ -1055,7 +1055,7 @@ func TestDeployFindsApps(t *testing.T) {
 }
 
 func TestDeployDeclaresWhatTheAppsAnswer(t *testing.T) {
-	const declared = `{"settings":[{"name":"HOST"},{"name":"TOKEN"}],"egress":[{"host":"{HOST}","ports":[443]}],"reach":"person","requires":{"orders":{}}}`
+	const declared = `{"settings":[{"name":"HOST"},{"name":"TOKEN"}],"egress":[{"host":"{HOST}","ports":[443]}],"requires":{"orders":{}}}`
 	synctest.Test(t, func(t *testing.T) {
 		root := t.TempDir()
 		testfiles.Write(t, root, map[string]string{
@@ -1078,7 +1078,7 @@ func TestDeployDeclaresWhatTheAppsAnswer(t *testing.T) {
 			want := protocol.BuildRuntime{Port: 3000, Env: map[string]protocol.Input{}, EnvTemplates: map[string]protocol.Template{}, Args: []protocol.Template{}}
 			if app.Name != "orders" {
 				want.Env = map[string]protocol.Input{"HOST": {}, "TOKEN": {}}
-				want.Egress, want.Reach, want.Requires = protocol.Egress{{Host: "{HOST}", Ports: []int32{443}}}, protocol.ReachPerson, []string{"orders"}
+				want.Egress, want.Requires = protocol.Egress{{Host: "{HOST}", Ports: []int32{443}}}, []string{"orders"}
 			}
 			if got, want := string(must(json.Marshal(app.BuildRuntime))(t)), string(must(json.Marshal(want))(t)); got != want {
 				t.Errorf("%s runs with %s, want %s", app.Name, got, want)

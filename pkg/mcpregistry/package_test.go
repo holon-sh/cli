@@ -146,7 +146,7 @@ func TestParseDescriptor(t *testing.T) {
 		{"invalid binding name", `"bindings":["Bad_Name"]`, nil, "bindings"},
 		{"duplicate binding", `"bindings":["db","db"]`, nil, "bindings"},
 		{"too many bindings", `"bindings":[` + strings.Join(tooMany, ",") + `]`, nil, "bindings"},
-		{"removed setting", `"reach":"person"`, nil, "reach"},
+		{"unknown setting", `"unknown":true`, nil, "unknown"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d, err := parseDescriptor(doc(tc.holon), true)
