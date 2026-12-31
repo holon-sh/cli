@@ -330,18 +330,12 @@ func ServerJSONSchema() ([]byte, error) {
 			MayAct bool `json:"mayAct,omitempty" jsonschema:"Whether the required app may act for this server: a call it makes as this server counts as this server's own, for a person who lets this server act for them."`
 		}
 		registryRequirement struct {
-			Name     string `json:"name" jsonschema:"MCP Registry server identity in namespace/name form."`
-			Version  string `json:"version" jsonschema:"Exact server version; ranges and latest are unsupported."`
-			Registry string `json:"registry,omitempty" jsonschema:"Registry URL; defaults to https://registry.modelcontextprotocol.io."`
+			protocol.RegistryRef
 			delegation
 		}
 		endpointRequirement struct {
 			URL string `json:"url" jsonschema:"URL of a running MCP server."`
 			delegation
-		}
-		egressDestination struct {
-			Host  string  `json:"host" jsonschema:"Exact DNS hostname or public IP address; {NAME} stands for a non-secret input."`
-			Ports []int32 `json:"ports" jsonschema:"Nonempty list of TCP ports from 1 to 65535."`
 		}
 		document struct {
 			Meta struct {
@@ -354,7 +348,7 @@ func ServerJSONSchema() ([]byte, error) {
 	del, delErr := jsonschema.For[delegation](nil)
 	reg, regErr := jsonschema.For[registryRequirement](nil)
 	ep, epErr := jsonschema.For[endpointRequirement](nil)
-	dest, destErr := jsonschema.For[egressDestination](nil)
+	dest, destErr := jsonschema.For[protocol.EgressDestination](nil)
 	if err := cmp.Or(delErr, regErr, epErr, destErr); err != nil {
 		return nil, err
 	}
