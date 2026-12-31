@@ -19,6 +19,7 @@ import (
 	"text/template"
 
 	"github.com/holon-sh/cli/internal/flong"
+	"github.com/holon-sh/cli/pkg/appcheck"
 	"github.com/holon-sh/protocol"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
@@ -42,11 +43,7 @@ var (
 		TargetTS: {"generated/holon-sh", "//", flong.TargetTypeScript, "holon-sh"},
 		TargetUI: {"generated/holon-ui", "//", flong.TargetTypeScript, "holon-ui/files"},
 		TargetPy: {"holon/apps", "#", flong.TargetPython, "holon.app"},
-		TargetGo: {"holon", "//", flong.TargetGo, GoRuntimeModule + "/files"},
-	}
-	TypeOnly = []string{
-		slots[TargetTS].directory + "/**/" + typeScriptDeclarations,
-		slots[TargetUI].directory + "/**/" + typeScriptDeclarations,
+		TargetGo: {appcheck.GoClients, "//", flong.TargetGo, GoRuntimeModule + "/files"},
 	}
 	pythonTaken = []string{"with_subject", "using", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield"}
 )

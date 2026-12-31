@@ -1,4 +1,4 @@
-package typegen
+package appcheck
 
 import (
 	"encoding/json"
@@ -9,11 +9,16 @@ import (
 	"go/types"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 )
 
-// goAnnotations is the variable of a generated client that holds the annotations of its tools, as JSON.
-const goAnnotations = "annotations"
+const (
+	// GoClients is the directory of a module that holds its generated clients.
+	GoClients = "holon"
+	// GoAnnotations is the variable of a generated client that holds the annotations of its tools, as JSON.
+	GoAnnotations = "annotations"
+)
 
 // goReader reads the functions of a module. The SDK's packages have no types here, so it knows their methods by name.
 type goReader struct {
@@ -283,14 +288,14 @@ func (r *goReader) tools(p *goPackage, source goSource) {
 		for _, decl := range file.Decls {
 			switch decl := decl.(type) {
 			case *ast.FuncDecl:
-				if tool := firstString(decl); decl.Recv != nil {
+				if tool := FirstString(decl); decl.Recv != nil {
 					methods[tool] = append(methods[tool], decl.Name)
 				} else if decl.Name.Name == "Connect" {
 					alias = tool
 				}
 			case *ast.GenDecl:
-				if spec, ok := decl.Specs[0].(*ast.ValueSpec); ok && spec.Names[0].Name == goAnnotations {
-					_ = json.Unmarshal([]byte(firstString(spec)), &annotations)
+				if spec, ok := decl.Specs[0].(*ast.ValueSpec); ok && spec.Names[0].Name == GoAnnotations {
+					_ = json.Unmarshal([]byte(FirstString(spec)), &annotations)
 				}
 			}
 		}
@@ -444,4 +449,16 @@ func (r *goReader) modify(p *goPackage, source goSource) {
 		}
 		r.add(r.id(call.Pos())+name, called, does, r.names(p, source.info, call.Args[len(call.Args)-1], false))
 	})
+}
+
+// FirstString returns the first string literal in node. In flong's client it names the tool of a method or of an entry in
+// Tools.
+func FirstString(node ast.Node) (text string) {
+	ast.Inspect(node, func(n ast.Node) bool {
+		if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING && text == "" {
+			text, _ = strconv.Unquote(lit.Value)
+		}
+		return text == ""
+	})
+	return text
 }
