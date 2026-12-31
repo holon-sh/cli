@@ -46,6 +46,8 @@ const (
 	watching    = "Watching for changes."
 )
 
+var errRedeclared = errors.New("an app declares something else than it did")
+
 type devChange struct {
 	contexts map[string]bool
 	manifest bool
@@ -335,6 +337,8 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 		})
 	}
 	defer func() { cancel(); background.Wait() }()
+	var redeclared <-chan error // answers for the apps in saved, by path
+	saved, stopReading := map[string]bool{}, func() {}
 	for ctx.Err() == nil {
 		if d.rollout {
 			ready, err := SessionReady(d.session)
@@ -352,9 +356,9 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 			}
 		}
 		reportSessionProgress(d.session, d.output, d.rollout)
-		changes := watcher.changes
+		changes, declared, rewatch := watcher.changes, redeclared, false
 		if lifecyclePending(d.session) {
-			changes = nil
+			changes, declared = nil, nil
 		}
 		read, stopRead := d.readSession(ctx)
 		select {
@@ -368,14 +372,32 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 			}
 		case change := <-changes:
 			stopRead()
-			if d.rebuild(ctx, change) {
-				next, err := newDevWatcher(d.manifest, d.watch, d.output)
-				if err != nil {
-					return err
-				}
-				_ = watcher.Close()
-				watcher = next
+			stopReading()
+			maps.Copy(saved, change.contexts)
+			if redeclared = nil; !change.manifest {
+				reading, stop := context.WithCancel(ctx)
+				read, now, paths := make(chan error, 1), *d, maps.Clone(saved)
+				background.Go(func() { read <- now.redeclared(reading, paths) })
+				redeclared, stopReading = read, stop
 			}
+			rewatch = d.rebuild(ctx, change)
+		case err := <-declared:
+			stopRead()
+			clear(saved)
+			if errors.Is(err, errRedeclared) {
+				rewatch = d.rebuild(ctx, devChange{manifest: true})
+			} else if err != nil {
+				d.unapplied = true
+				d.output.problem("manifest", err)
+			}
+		}
+		if rewatch {
+			next, err := newDevWatcher(d.manifest, d.watch, d.output)
+			if err != nil {
+				return err
+			}
+			_ = watcher.Close()
+			watcher = next
 		}
 	}
 	return nil
@@ -437,11 +459,8 @@ func (d *devLoop) poll(current protocol.SessionResponse, err error) error {
 }
 
 func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
-	rewatch, redeclared := false, make(chan bool, 1)
-	if !change.manifest && !d.unapplied {
-		go func() { redeclared <- d.redeclared(ctx, change.contexts) }()
-	} else {
-		redeclared <- false
+	rewatch := false
+	if change.manifest {
 		redeployed, watchChanged, err := d.apply(ctx)
 		if ctx.Err() != nil {
 			return false
@@ -460,25 +479,33 @@ func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 	if !d.rollout {
 		d.output.finishApps(true)
 	}
-	return <-redeclared && d.rebuild(ctx, devChange{manifest: true}) || rewatch
+	return rewatch
 }
 
-// redeclared reports whether an app in changed, by its path, declares something else than it did, or cannot be read. The
-// save does not wait for it, since starting an app takes a second or two and few saves change what one declares.
-func (d *devLoop) redeclared(ctx context.Context, changed map[string]bool) bool {
-	var group errgroup.Group
+// redeclared returns errRedeclared if an app in saved, by its path, declares something else than it did. Saves do not wait for
+// it, since Holon first installs the app, and few saves change what one declares. Then apply has nothing left to wait for.
+func (d *devLoop) redeclared(ctx context.Context, saved map[string]bool) error {
+	if d.unapplied {
+		_, _, err := d.resolve(ctx)
+		return cmp.Or(err, errRedeclared)
+	}
+	describe := d.describe(d.manifest)
+	group, ctx := errgroup.WithContext(ctx)
 	for _, app := range d.manifest.Apps {
-		if changed[app.Path] {
+		if saved[app.Path] {
 			group.Go(func() error {
-				descriptor, err := d.describe(ctx, d.manifest, app)
-				if err == nil && !reflect.DeepEqual(descriptor, app.resolved.descriptor) {
-					err = errors.New("redeclared")
+				declared, err := describe(ctx, app)
+				if err != nil {
+					return fmt.Errorf("%s: %w", app.Name, err)
 				}
-				return err
+				if !reflect.DeepEqual(declared.Descriptor, app.resolved.descriptor) {
+					return errRedeclared
+				}
+				return nil
 			})
 		}
 	}
-	return group.Wait() != nil
+	return group.Wait()
 }
 
 func (d *devLoop) recordSession() {
@@ -497,17 +524,18 @@ func (d *devLoop) checkOrigin(manifest manifestSpec) error {
 	return nil
 }
 
-func (d *devLoop) apply(ctx context.Context) (bool, bool, error) {
+// resolve reads the project as it is now.
+func (d *devLoop) resolve(ctx context.Context) (manifestSpec, []string, error) {
 	file := ""
 	if d.manifest.startDir == "" {
 		file = d.manifest.file
 	}
 	manifest, err := resolveManifestFile(file, d.manifest.startDir)
 	if err != nil {
-		return false, false, err
+		return manifest, nil, err
 	}
 	if err := d.checkOrigin(manifest); err != nil {
-		return false, false, err
+		return manifest, nil, err
 	}
 	manifest.sources = d.manifest.sources
 	manifest.watchManifestDirs = d.manifest.watchManifestDirs
@@ -521,9 +549,14 @@ func (d *devLoop) apply(ctx context.Context) (bool, bool, error) {
 		err = manifest.discover(apps)
 	}
 	if err != nil {
-		return false, false, err
+		return manifest, nil, err
 	}
 	resolved, err := resolveManifest(ctx, d.buildOptions, manifest, d.session.Apps, apps...)
+	return resolved, apps, err
+}
+
+func (d *devLoop) apply(ctx context.Context) (bool, bool, error) {
+	resolved, apps, err := d.resolve(ctx)
 	if err != nil {
 		return false, false, err
 	}

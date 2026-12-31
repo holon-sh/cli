@@ -44,7 +44,7 @@ app := holon.NewApp(holon.AppConfig{
 
 Its settings, egress and icons go there too. An app made with another MCP SDK declares the same in the capability extension `sh.holon/app`.
 
-Write `Requires` and `Bindings` of a Go app with constants. The app does not compile without the clients of those apps, so until they exist, `holon` reads the two from its source.
+Write `Requires` and `Bindings` of a Go app with constants. The app does not compile without the clients of those apps, so `holon` first reads the two from its source.
 
 ### Types
 
@@ -60,7 +60,7 @@ Or name a server yourself. If the app requires one with that name, `-s` takes it
 holon types check -s huggingface=https://huggingface.co/mcp
 ```
 
-To read what an app declares, `holon types`, `holon check`, `holon dev` and `holon deploy` start it on your machine, without its environment and secrets. So install its dependencies first, and connect to other services when a function runs, not before.
+To read what an app declares, `holon` starts it without its environment and secrets. So connect to other services when a function runs, not before. `holon types` and `holon check` start it on your machine, with the dependencies that you installed. `holon dev` and `holon deploy` have the installation start it, so they need only the CLI.
 
 Call the server. A wrong tool name or argument is a type error.
 

@@ -290,7 +290,8 @@ func (f *reloadFixture) record(client *http.Client) {
 	client.Transport = clientutil.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		var after, link time.Duration
 		f.lock(func() { after, link = time.Since(f.saved), f.link })
-		if link != 0 {
+		// The bubble's clock stands still while an app waits for the lock under which another asks for the upload grant.
+		if link != 0 && toolName(r) != protocol.ToolUploadGrant {
 			select {
 			case <-time.After(link):
 			case <-r.Context().Done():
@@ -476,7 +477,7 @@ func TestDevSaves(t *testing.T) {
 // pagedApp is what the app alpha has beside its server when holon-ui builds a page for it: the page, and a hook.
 var pagedApp = map[string]string{
 	"alpha/server.py": "import mcp\n", "alpha/hooks/pre-deploy.py": "def run():\n    pass\n", "alpha/ui/index.html": "first", "alpha/ui/old.ts": "first",
-	"alpha/package.json":   `{"private":true,"scripts":{"build":"vite build"},"dependencies":{"holon-ui":"0.0.1"}}`,
+	"alpha/package.json":   `{"private":true,"imports":{"#holon-ui":"./generated/holon-ui/index.mjs"},"scripts":{"build":"vite build"},"dependencies":{"holon-ui":"0.0.1"}}`,
 	"alpha/vite.config.ts": "import { holon } from \"holon-ui/vite\";\n",
 }
 
@@ -676,7 +677,7 @@ func TestDevSyncsSourceArchiveAndSeparatesGenerated(t *testing.T) {
 }
 
 func TestDevSavesCostLittle(t *testing.T) {
-	withReload(t, true, []map[string]string{pagedApp}, func(t *testing.T, f *reloadFixture) {
+	withReload(t, true, []map[string]string{pagedApp, {"alpha/generated/.gitignore": "*\n"}}, func(t *testing.T, f *reloadFixture) {
 		for _, content := range []string{"second", "third"} {
 			made := f.requested(func() { f.save(map[string]string{"alpha/ui/index.html": content}, "alpha: ready in 1.0 s") })
 			if len(made) != 1 || made[0].what != "POST source 200" || made[0].after != 50*time.Millisecond || made[0].size > 4<<10 {
@@ -721,6 +722,43 @@ func TestDevSavesCostLittle(t *testing.T) {
 				}
 			}
 		})
+	})
+}
+
+func TestDevSavesDoNotWaitForWhatTheyDeclare(t *testing.T) {
+	withReload(t, true, nil, func(t *testing.T, f *reloadFixture) {
+		release := make(chan struct{})
+		var superseded atomic.Int32
+		reads := func() int {
+			f.harness.mu.Lock()
+			defer f.harness.mu.Unlock()
+			return len(f.harness.reads)
+		}
+		f.harness.mu.Lock()
+		f.harness.read = func(ctx context.Context, call buildCall) (*typegen.Served, error) {
+			select {
+			case <-ctx.Done():
+				superseded.Add(1)
+				return nil, ctx.Err()
+			case <-release:
+				return entryAnswer(ctx, call)
+			}
+		}
+		f.harness.mu.Unlock()
+		started := reads()
+		f.save(map[string]string{"alpha/server.py": "# " + answering("alpha", `"egress":[{"host":"api.example.com","ports":[443]}]`) + "\n"}, "alpha: ready")
+		f.await(time.Second, func() bool { return reads() == started+1 })
+		f.save(map[string]string{"alpha/tools.py": "second"}, "alpha: ready")
+		f.await(time.Second, func() bool { return reads() == started+2 && superseded.Load() == 1 })
+		if apps := f.serving(); apps != "alpha linear" {
+			t.Fatalf("before Holon read the saves, the session has %s", apps)
+		}
+		close(release)
+		f.await(time.Second, func() bool { return f.serving() == "alpha>api.example.com linear" })
+		f.save(map[string]string{"alpha/tools.py": "second", manifestFileName: alphaManifest + "# comment\n"}, "")
+		if made := reads() - started; made != 2 {
+			t.Errorf("Holon was asked %d times to read 2 sources", made)
+		}
 	})
 }
 
@@ -816,6 +854,7 @@ func TestDevAppliesProjectChanges(t *testing.T) {
 	withReload(t, true, []map[string]string{pythonApp("beta", "beta", "")}, func(t *testing.T, f *reloadFixture) {
 		for _, step := range []struct {
 			files        map[string]string
+			removed      string
 			fail         bool
 			line, served string
 		}{
@@ -823,10 +862,10 @@ func TestDevAppliesProjectChanges(t *testing.T) {
 			{files: map[string]string{"alpha/tools.py": "second"}, line: "beta: ready", served: "alpha beta linear"},
 			{files: map[string]string{manifestFileName: alphaManifest, "beta/hooks/pre-deploy.py": "def run():\n    pass\n"}, line: "beta: removed", served: "alpha linear"},
 			{files: map[string]string{"alpha/hooks/pre-deploy.sh": "exit 0\n"}, line: "alpha: failed", served: "alpha linear"},
-			{files: map[string]string{manifestFileName: alphaManifest + betaApp}, line: "beta: ready", served: "alpha beta linear"},
+			{files: map[string]string{manifestFileName: alphaManifest + betaApp}, removed: "alpha/hooks/pre-deploy.sh", line: "beta: ready", served: "alpha beta linear"},
 		} {
 			f.update(func() { f.failSave = step.fail })
-			f.save(step.files, step.line)
+			f.save(step.files, step.line, strings.Fields(step.removed)...)
 			if apps := f.serving(); apps != step.served {
 				t.Fatalf("session apps = %s, want %s", apps, step.served)
 			}
@@ -836,6 +875,21 @@ func TestDevAppliesProjectChanges(t *testing.T) {
 		f.save(map[string]string{"alpha/tools.py": "third"}, "alpha: failed")
 		if !strings.Contains(f.stdout.String(), "/mcp/beta") || len(f.reloadRequests()) != sent {
 			t.Fatalf("sources sent to an app removed from the session = %d; stdout=%q", len(f.reloadRequests())-sent, f.stdout.String())
+		}
+	})
+}
+
+func TestDevReadsSourcesInTheInstallationsOwnRegistry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newReloadFixture(t, true, pythonApp("orders", "orders", ""), map[string]string{manifestFileName: "apps:\n- name: orders\n  path: orders\n"})
+		f.harness.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}, ImageRepositoryPrefix: "images.example/apps"})
+		})
+		f.start()
+		f.watching()
+		ok(t, f.stop())
+		if apps := f.serving(); apps != "linear orders" {
+			t.Errorf("the session has %s; stderr=%q", apps, f.stderr.String())
 		}
 	})
 }

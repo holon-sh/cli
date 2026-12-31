@@ -12,9 +12,12 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/protocol"
 	_ "github.com/holon-sh/sdk-go"
@@ -1113,6 +1116,52 @@ type (
 		} else if err != nil || !reflect.DeepEqual(got.Requires, want) {
 			t.Errorf("%s: %+v, %v", tc.name, got, err)
 		}
+	}
+}
+
+// Where Run starts the servers, this machine needs no Go to tell whose clients a Go app is built with.
+func TestGoAppIsReadElsewhereWithTheContractsItsCodeNames(t *testing.T) {
+	t.Setenv("PATH", "")
+	root := t.TempDir()
+	calls := func(imports, config string) string {
+		return "package main\nimport (" + imports + ")\ntype AppConfig struct { Requires map[string]struct{}; Bindings []string }\nvar _ = AppConfig{" + config + "}\nfunc main() {}\n"
+	}
+	testfiles.Write(t, root, map[string]string{
+		"shop/go.mod": "module example.com/shop\n", "gateway/go.mod": "module example.com/gateway\n", "data-store/server.py": "",
+		"shop/cmd/shop/main.go": calls(`"example.com/shop/stock"; "example.com/shop/holon/gateway"`, `Requires: map[string]struct{}{"gateway": {}}, Bindings: []string{"data-store"}`),
+		"shop/stock/stock.go":   "package stock\nimport \"example.com/shop/holon/datastore\"\nvar _ = datastore.STORE_URL\n",
+		"gateway/server.go":     calls(`"example.com/gateway/holon/datastore"`, `Requires: map[string]struct{}{"data-store": {}}`),
+	})
+	siblings := map[string]Path{"shop": {Dir: filepath.Join(root, "shop/cmd/shop/main.go")}, "gateway": {Dir: filepath.Join(root, "gateway")}, "data-store": {Dir: filepath.Join(root, "data-store")}}
+	var mu sync.Mutex
+	var started []string
+	options := Options{
+		Workspace: func(string) (map[string]Path, AppContract, func()) { return siblings, nil, func() {} },
+		Run: func(_ context.Context, source string, clients []Source, methods []string) (*Served, error) {
+			name, _ := filepath.Rel(root, source)
+			start := fmt.Sprintf("%s lists %d", name, len(methods))
+			for _, client := range clients {
+				start += " with " + client.Alias + "'s " + client.Server.(*Document).Schema.Tools[0].Name
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			started = append(started, start)
+			answer := listing(lookupTool)
+			answer.ServerInfo = json.RawMessage(`{"name":"example.com/app","version":"1.0.0","description":"App"}`)
+			return &answer, nil
+		},
+	}
+	must(Descriptor(t.Context(), siblings["shop"].Dir, options))(t)
+	slices.Sort(started)
+	if want := []string{
+		"data-store lists 3", "data-store lists 3", "gateway lists 3 with data-store's lookup",
+		"shop/cmd/shop/main.go lists 0 with gateway's lookup with data-store's lookup",
+	}; !slices.Equal(started, want) {
+		t.Errorf("started %q, want %q", started, want)
+	}
+	put(t, root, "gateway/server.go", calls(`"example.com/gateway/holon/shop"`, `Requires: map[string]struct{}{"shop": {}}`))
+	if _, err := Descriptor(t.Context(), siblings["shop"].Dir, options); err == nil || !strings.Contains(err.Error(), "contract dependency cycle") {
+		t.Errorf("Descriptor of an app that calls one that calls it = %v", err)
 	}
 }
 

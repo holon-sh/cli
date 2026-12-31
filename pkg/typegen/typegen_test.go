@@ -116,26 +116,30 @@ func listing(tools ...Tool) Served {
 }
 
 // fakeRun answers for the server whose name its entry has, as results say.
-func fakeRun(results map[string]any) func(context.Context, string, string, string, []string, io.Writer) error {
-	return func(_ context.Context, _, _, _ string, args []string, stdout io.Writer) error {
-		if !strings.Contains(args[2], `"io.modelcontextprotocol/files"`) || len(args) > 4 && !slices.Equal(args[4:], []string{"tools/list", "resources/list", "events/list"}) {
-			return fmt.Errorf("runner asked %q", args[2:])
+func fakeRun(results map[string]any) Run {
+	return func(_ context.Context, source string, _ []Source, methods []string) (*Served, error) {
+		if !slices.Equal(methods, []string{"tools/list", "resources/list", "events/list"}) {
+			return nil, fmt.Errorf("the server was asked %q", methods)
 		}
-		entry, err := os.ReadFile(filepath.Join(args[0], args[1]))
+		dir, entry, err := serverEntry(source)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		name := regexp.MustCompile(`example\.com/[\w-]+`).FindString(string(entry))
+		text, err := os.ReadFile(filepath.Join(dir, entry))
+		if err != nil {
+			return nil, err
+		}
+		name := regexp.MustCompile(`example\.com/[\w-]+`).FindString(string(text))
 		switch r := results[name].(type) {
 		case Served:
 			if r.ServerInfo == nil {
 				r.ServerInfo = json.RawMessage(`{"name":"` + name + `","version":"1.0.0","description":"App"}`)
 			}
-			return json.NewEncoder(stdout).Encode(r)
+			return &r, nil
 		case error:
-			return r
+			return nil, r
 		default:
-			return fmt.Errorf("no fake result for %s", name)
+			return nil, fmt.Errorf("no fake result for %s", name)
 		}
 	}
 }
@@ -202,7 +206,7 @@ func imageTransport(t *testing.T, metadata *Metadata, auth, corrupt bool) http.R
 	})
 }
 
-func checkoutConsumer(t *testing.T, targets ...string) (Consumer, func(context.Context, string, string, string, []string, io.Writer) error) {
+func checkoutConsumer(t *testing.T, targets ...string) (Consumer, Run) {
 	t.Helper()
 	root := t.TempDir()
 	checkout, orders := filepath.Join(root, "checkout"), filepath.Join(root, "orders")
@@ -533,9 +537,9 @@ func TestResolveDocumentFindsServerSources(t *testing.T) {
 // The egress in a server.json that nothing reads would not limit the app.
 func TestSourceAppsWithAServerJSONDoNotStart(t *testing.T) {
 	root := t.TempDir()
-	options := Options{Run: func(context.Context, string, string, string, []string, io.Writer) error {
+	options := Options{Run: func(context.Context, string, []Source, []string) (*Served, error) {
 		t.Error("the app was started")
-		return nil
+		return &Served{}, nil
 	}}
 	testfiles.Write(t, root, map[string]string{
 		"python/app.py": "", "python/server.json": "{}", "go/app.go": "", "go/server.json": "{}",
@@ -549,7 +553,7 @@ func TestSourceAppsWithAServerJSONDoNotStart(t *testing.T) {
 		p, want := filepath.Join(root, p), filepath.Join(root, file, "server.json")+" is no longer read: move what it declares into the app's constructor and delete the file"
 		_, declared := Descriptor(t.Context(), p, options)
 		_, resolved := ResolveDocument(t.Context(), Source{Server: Path{Dir: p}}, options)
-		_, checked := Findings(t.Context(), Path{Dir: p}, options)
+		_, checked := Findings(t.Context(), Consumer{Server: Path{Dir: p}}, options)
 		for _, err := range []error{declared, resolved, checked} {
 			if err == nil || err.Error() != want {
 				t.Errorf("%s: err = %v, want %q", p, err, want)
@@ -701,7 +705,7 @@ func TestPrepareRejectsWhatItCannotResolve(t *testing.T) {
 	put(t, root, "nameless/server.py", pythonProvider)
 	declared := must(declares(strings.Replace(bindsStores, `"bindings":[`, `"bindings":["apps","create-apps",`, 1)))(t)
 	results := map[string]any{
-		"example.com/orders": listing(lookupTool), "example.com/broken": &RunnerError{Status: 2, Stderr: "tools are registered dynamically"},
+		"example.com/orders": listing(lookupTool), "example.com/broken": &runnerError{Status: 2, Stderr: "tools are registered dynamically"},
 		"example.com/---": listing(lookupTool), "": Served{ServerInfo: json.RawMessage(`{"name":"provider"}`)},
 	}
 	event := &Contract{Events: []Event{{Name: "order.shipped", Input: json.RawMessage(`{"type":"object"}`), Payload: json.RawMessage(`{}`)}}}
@@ -876,7 +880,7 @@ func TestServerAnswersMakeTheContract(t *testing.T) {
 	resolve := func(server Path, options Options) (*Document, error) {
 		return ResolveDocument(t.Context(), Source{Server: server}, options)
 	}
-	if _, err := resolve(Path{Dir: orders}, run(&RunnerError{Status: 3, Stderr: "ModuleNotFoundError: No module named 'holon'\nholon\n"})); err == nil || !strings.Contains(err.Error(), "holon-sh") {
+	if _, err := resolve(Path{Dir: orders}, run(&missingPackage{language: "python", name: "holon"})); err == nil || !strings.Contains(err.Error(), "holon-sh") {
 		t.Fatalf("missing holon error = %v, want it to name holon-sh", err)
 	}
 
@@ -1302,7 +1306,7 @@ export default createMcpHandler(() => {
 	ok(t, os.MkdirAll(filepath.Join(app, "node_modules", "@acme"), 0o755))
 	ok(t, os.Symlink(filepath.Join(shared, "packages", "schemas"), filepath.Join(app, "node_modules", "@acme", "schemas")))
 	err := Check(t.Context(), Consumer{Server: Path{Dir: app}}, Options{})
-	if _, crashed := errors.AsType[*RunnerError](err); err == nil || crashed {
+	if _, crashed := errors.AsType[*runnerError](err); err == nil || crashed {
 		t.Fatalf("Check with linked workspace package = %v", err)
 	}
 	doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{})
@@ -1345,13 +1349,13 @@ func TestGoBuildIsolation(t *testing.T) {
 			if err := Check(t.Context(), Consumer{Dir: app, Targets: []string{TargetGo}}, Options{}); (err == nil) != tc.builds {
 				t.Errorf("Check = %v, want success %t", err, tc.builds)
 			}
-			if _, err := Findings(t.Context(), Path{Dir: app}, Options{}); err == nil || strings.Contains(err.Error(), "the server exited before it listed its catalog") != tc.builds {
+			if _, err := Findings(t.Context(), Consumer{Server: Path{Dir: app}}, Options{}); err == nil || strings.Contains(err.Error(), "the server exited before it listed its catalog") != tc.builds {
 				t.Errorf("Findings = %v, want a build %t", err, tc.builds)
 			}
 		})
 	}
 	put(t, app, "go.mod", mod+"replace example.com/kit => ./kit\n")
-	if _, err := Findings(t.Context(), Path{Dir: filepath.Join(app, "nested")}, Options{}); err == nil || !strings.Contains(err.Error(), "the server exited before it listed its catalog") {
+	if _, err := Findings(t.Context(), Consumer{Server: Path{Dir: filepath.Join(app, "nested")}}, Options{}); err == nil || !strings.Contains(err.Error(), "the server exited before it listed its catalog") {
 		t.Errorf("Findings of an app nested in a module = %v, want a build", err)
 	}
 	testfiles.Write(t, app, map[string]string{

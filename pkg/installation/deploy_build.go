@@ -25,8 +25,8 @@ import (
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
-func deploySources(ctx context.Context, apps []manifestApp, deployed []protocol.App, snapDir string, upload *imageUpload) error {
-	sources, typed := map[string]*sourceBuild{}, map[string]bool{}
+func deploySources(ctx context.Context, apps []manifestApp, read map[string]string, deployed []protocol.App, upload *imageUpload) error {
+	sources, typed := map[string]*manifestApp{}, map[string]bool{}
 	for i := range apps {
 		app := &apps[i]
 		if app.Path == "" {
@@ -39,17 +39,7 @@ func deploySources(ctx context.Context, apps []manifestApp, deployed []protocol.
 				typed[name] = true
 			}
 		}
-		if upload.manager.info.ImageRepositoryPrefix != "" {
-			return fmt.Errorf("%s: holon deploy builds source apps in the installation's registry, which this installation turns off; ship it as an image: app", app.Name)
-		}
-		root, fp, err := snapshotApp(*app, snapDir)
-		if err != nil {
-			return err
-		}
-		if _, err := recipe.Read(os.DirFS(root), app.Entry, recipe.Deployment); err != nil {
-			return fmt.Errorf("%s: %w; ship it as an image: app", app.Name, err)
-		}
-		sources[app.Name] = &sourceBuild{app: app, root: root, fingerprint: fp}
+		sources[app.Name] = app
 	}
 
 	docs, needed := map[string]*typegen.Document{}, maps.Clone(typed)
@@ -92,7 +82,7 @@ func deploySources(ctx context.Context, apps []manifestApp, deployed []protocol.
 	for remaining := slices.Sorted(maps.Keys(sources)); len(remaining) > 0; {
 		var wave, next []string
 		for _, name := range remaining {
-			if slices.ContainsFunc(sources[name].app.uses(), func(req string) bool { return sources[req] != nil && !built[req] }) {
+			if slices.ContainsFunc(sources[name].uses(), func(req string) bool { return sources[req] != nil && !built[req] }) {
 				next = append(next, name)
 			} else {
 				wave = append(wave, name)
@@ -103,10 +93,9 @@ func deploySources(ctx context.Context, apps []manifestApp, deployed []protocol.
 		}
 		group, gctx := errgroup.WithContext(ctx)
 		for _, name := range wave {
-			src := sources[name]
 			group.Go(func() error {
 				defer upload.output.measure(name, "build and upload")()
-				return buildSourceApp(gctx, upload, src, docs, &mu)
+				return buildSourceApp(gctx, upload, sources[name], read[name], docs, &mu)
 			})
 		}
 		if err := group.Wait(); err != nil {
@@ -117,10 +106,13 @@ func deploySources(ctx context.Context, apps []manifestApp, deployed []protocol.
 		}
 		remaining = next
 	}
-	for _, src := range sources {
-		if fp, err := snapshotSource(*src.app, ""); err != nil {
+	for name, app := range sources {
+		archive, _, err := packApp(ctx, *app)
+		archive.remove()
+		if err != nil {
 			return err
-		} else if fp != src.fingerprint {
+		}
+		if archive.Digest.String() != read[name] {
 			return errors.New("application source changed during preparation; discarding the superseded update")
 		}
 	}
@@ -134,22 +126,43 @@ func deploySources(ctx context.Context, apps []manifestApp, deployed []protocol.
 	return checkExpectations(apps, published)
 }
 
-func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, docs map[string]*typegen.Document, mu *sync.Mutex) error {
-	app := src.app
-	files, err := listSource(src.root, "")
+// packApp packs the source of app. The digest logic leaves out what only its page is made from, on which neither its contract
+// nor its declaration depends.
+func packApp(ctx context.Context, app manifestApp) (archive packedArchive, logic string, err error) {
+	dir, err := os.MkdirTemp("", "holon-source-")
 	if err != nil {
-		return err
+		return archive, "", err
 	}
-	archive, err := packSourceArchive(ctx, files, nil)
+	defer func() { _ = os.RemoveAll(dir) }()
+	root, err := snapshotApp(app, dir)
 	if err != nil {
-		return err
+		return archive, "", err
 	}
-	defer archive.remove()
+	steps, err := recipe.Read(os.DirFS(root), app.Entry, recipe.Development)
+	if err != nil {
+		return archive, "", fmt.Errorf("%w; ship it as an image: app", err)
+	}
+	files, err := listSource(root, "")
+	if err == nil {
+		logic, _, err = digestSource(ctx, files, steps.Page)
+	}
+	if err == nil {
+		archive, err = packSourceArchive(ctx, files, nil)
+	}
+	return archive, logic, err
+}
 
-	uploadDone := upload.output.measure(app.Name, "source upload")
-	pushCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	err = upload.repository(pushCtx, app.Name, func(repository *remote.Repository, _ protocol.UploadGrant) error {
-		if exists, err := repository.Blobs().Exists(pushCtx, archive.Descriptor); err == nil && exists {
+// source uploads the source of app, which Holon reads and builds.
+func (u *imageUpload) source(ctx context.Context, app string, archive packedArchive) error {
+	elsewhere := u.manager.info.ImageRepositoryPrefix != ""
+	if elsewhere && u.production {
+		return errors.New("holon deploy builds source apps in the installation's registry, and this installation keeps its images in another; ship it as an image: app")
+	}
+	defer u.output.measure(app, "source upload")()
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	err := u.repository(ctx, app, func(repository *remote.Repository, _ protocol.UploadGrant) error {
+		if exists, err := repository.Blobs().Exists(ctx, archive.Descriptor); err == nil && exists {
 			return nil
 		}
 		body, err := archive.open()
@@ -157,16 +170,77 @@ func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, 
 			return err
 		}
 		defer func() { _ = body.Close() }()
-		return repository.Blobs().Push(pushCtx, archive.Descriptor, body)
+		return repository.Blobs().Push(ctx, archive.Descriptor, body)
 	})
-	cancel()
-	uploadDone()
-	if err != nil {
-		return fmt.Errorf("upload the source of %s: %w", app.Name, err)
+	if err != nil && elsewhere {
+		err = fmt.Errorf("%w; an installation without its own registry runs only image: apps", err)
 	}
+	return err
+}
 
+// build has Holon build or read an app, and returns an error that says why if it cannot.
+func (m *Client) build(ctx context.Context, spec runtimecontract.BuildSpec) (res runtimecontract.BuildResult, err error) {
+	token, err := m.bearerToken(ctx, m.console)
+	if err == nil {
+		body, _ := json.Marshal(spec)
+		err = m.send(ctx, http.MethodPost, m.console+runtimecontract.BuildsPath, token, protocol.MIMEApplicationJSON, bytes.NewReader(body), int64(len(body)), 15*time.Minute, int64(3*typegen.MaxContractBytes+maxHTTPBody), &res)
+	}
+	if failure, ok := errors.AsType[*httpError](err); ok && failure.Message != "" {
+		return res, fmt.Errorf("%s\n%s", failure.Message, strings.TrimSpace(failure.Output))
+	}
+	if err == nil && (res.ExitCode != 0 || res.Error != "") {
+		out := strings.TrimSpace(res.Output)
+		detail := cmp.Or(res.Error, out, fmt.Sprintf("exit status %d", res.ExitCode))
+		if res.Error != "" && out != "" {
+			detail = res.Error + "\n" + out
+		}
+		err = errors.New(detail)
+	}
+	return res, err
+}
+
+// sourceRead is what Holon read from a source, which digest names.
+type sourceRead struct {
+	served *typegen.Served
+	digest string
+}
+
+// read has Holon start app from its source, in the pod that builds it, to read what it declares and what methods list. It asks
+// only once until the logic of the source changes.
+func (u *imageUpload) read(ctx context.Context, app manifestApp, clients []typegen.Source, methods []string) (sourceRead, error) {
+	defer u.output.measure(app.Name, "read")()
+	archive, logic, err := packApp(ctx, app)
+	if err != nil {
+		return sourceRead{}, err
+	}
+	defer archive.remove()
+	spec := runtimecontract.BuildSpec{App: app.Name, SourceDigest: logic, Entry: app.Entry, Read: append([]string{}, methods...), Dependencies: map[string]json.RawMessage{}}
+	for _, client := range clients {
+		spec.Dependencies[client.Alias] = client.Server.(*typegen.Document).Data
+	}
+	asked, _ := json.Marshal(spec)
+	if held, ok := u.reads.Load(string(asked)); ok {
+		return held.(sourceRead), nil
+	}
+	if err := u.source(ctx, app.Name, archive); err != nil {
+		return sourceRead{}, err
+	}
+	spec.SourceDigest = archive.Digest.String()
+	res, err := u.manager.build(ctx, spec)
+	if err != nil {
+		return sourceRead{}, err
+	}
+	read := sourceRead{&typegen.Served{}, spec.SourceDigest}
+	if json.Unmarshal(res.Served, read.served) != nil {
+		return sourceRead{}, errMalformedResponse
+	}
+	u.reads.Store(string(asked), read)
+	return read, nil
+}
+
+func buildSourceApp(ctx context.Context, upload *imageUpload, app *manifestApp, source string, docs map[string]*typegen.Document, mu *sync.Mutex) error {
 	d := app.resolved.descriptor
-	spec := runtimecontract.BuildSpec{App: app.Name, SourceDigest: archive.Digest.String(), Entry: app.Entry, Page: true, Labels: map[string]string{
+	spec := runtimecontract.BuildSpec{App: app.Name, SourceDigest: source, Entry: app.Entry, Page: true, Labels: map[string]string{
 		"io.modelcontextprotocol.server.name": d.Name, ocispec.AnnotationTitle: cmp.Or(d.Title, d.Name),
 		ocispec.AnnotationVersion: d.Version, ocispec.AnnotationDescription: d.Description, ocispec.AnnotationURL: d.WebsiteURL,
 	}}
@@ -182,29 +256,13 @@ func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, 
 	mu.Unlock()
 
 	buildDone := upload.output.measure(app.Name, "build")
-	token, err := upload.manager.bearerToken(ctx, upload.manager.console)
-	var res runtimecontract.BuildResult
-	if err == nil {
-		body, _ := json.Marshal(spec)
-		err = upload.manager.send(ctx, http.MethodPost, upload.manager.console+runtimecontract.BuildsPath, token, protocol.MIMEApplicationJSON, bytes.NewReader(body), int64(len(body)), 15*time.Minute, int64(3*typegen.MaxContractBytes+maxHTTPBody), &res)
-	}
+	res, err := upload.manager.build(ctx, spec)
 	buildDone()
-	if failure, ok := errors.AsType[*httpError](err); ok && failure.Message != "" {
-		return fmt.Errorf("build %s: %s\n%s", app.Name, failure.Message, strings.TrimSpace(failure.Output))
+	if err == nil && res.Image == "" {
+		err = errMalformedResponse
 	}
 	if err != nil {
 		return fmt.Errorf("build %s: %w", app.Name, err)
-	}
-	if res.ExitCode != 0 || res.Error != "" {
-		out := strings.TrimSpace(res.Output)
-		detail := cmp.Or(res.Error, out, fmt.Sprintf("exit status %d", res.ExitCode))
-		if res.Error != "" && out != "" {
-			detail = res.Error + "\n" + out
-		}
-		return fmt.Errorf("build %s: %s", app.Name, detail)
-	}
-	if res.Image == "" {
-		return fmt.Errorf("build %s: %w", app.Name, errMalformedResponse)
 	}
 	if len(res.Contract) > 0 {
 		doc, err := typegen.ParseDocument(res.Contract)

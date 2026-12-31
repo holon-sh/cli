@@ -52,12 +52,8 @@ type commandConfig struct {
 	RegistryHTTPClient *http.Client
 	Auth               ClientConfig
 	watch              func() (fileWatcher, error)
-	run                sourceRunner
 	output             *progressOutput
 }
-
-// A sourceRunner starts a source app in place of the interpreter on this machine.
-type sourceRunner = func(ctx context.Context, language, toolingDir, clientsDir string, args []string, stdout io.Writer) error
 
 type devOptions struct {
 	ttl     *int64
@@ -66,7 +62,7 @@ type devOptions struct {
 }
 
 func (c commandConfig) buildOptions(manager *Client, production bool) buildOptions {
-	return buildOptions{manager: manager, production: production, HTTPClient: c.RegistryHTTPClient, output: c.output, run: c.run}
+	return buildOptions{manager: manager, production: production, HTTPClient: c.RegistryHTTPClient, output: c.output, reads: &sync.Map{}}
 }
 
 func canonicalDir(dir string) string {

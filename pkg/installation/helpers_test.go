@@ -39,6 +39,7 @@ import (
 	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/protocol/recipe"
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
@@ -376,11 +377,15 @@ type runHarness struct {
 	onToken  http.HandlerFunc
 	files    fakeFiles
 	run      commandConfig
+	read     func(context.Context, buildCall) (*typegen.Served, error)
+	build    func(http.ResponseWriter, buildCall)
+	mu       sync.Mutex
+	reads    []runtimecontract.BuildSpec
 }
 
 func newRunHarness(t *testing.T) *runHarness {
 	t.Helper()
-	h := &runHarness{mux: http.NewServeMux(), registry: &imageRegistry{items: map[string]registryItem{}}}
+	h := &runHarness{mux: http.NewServeMux(), registry: &imageRegistry{items: map[string]registryItem{}}, read: entryAnswer}
 	h.control = newControlFixtures(t, h.mux)
 	h.control.on(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, map[string]any{"identity": map[string]any{"issuer": "https://identity.example", "subject": "user-1"}})
@@ -411,6 +416,35 @@ func newRunHarness(t *testing.T) *runHarness {
 		}
 		writeJSON(w, map[string]any{"token_type": "Bearer", "access_token": cmp.Or(r.FormValue("resource"), "access-token"), "refresh_token": "refresh-token", "expires_in": 3600})
 	})
+	h.mux.HandleFunc("POST "+runtimecontract.BuildsPath, func(w http.ResponseWriter, r *http.Request) {
+		assertOrigin(t, r, testConsole)
+		if kind := r.Header.Get(protocol.HeaderContentType); kind != protocol.MIMEApplicationJSON {
+			t.Errorf("build request has %q body", kind)
+		}
+		var spec runtimecontract.BuildSpec
+		if data, err := io.ReadAll(r.Body); cmp.Or(err, protocol.DecodeJSONStrict(data, &spec)) != nil {
+			t.Errorf("build request: %v", cmp.Or(err, protocol.DecodeJSONStrict(data, &spec)))
+		}
+		call := buildCall{spec: spec, files: h.registry.overlay(t, spec.App, spec.SourceDigest)}
+		if _, hasPlan := call.files[runtimecontract.SourcePlanPath]; hasPlan {
+			t.Errorf("the archive for %s should not carry %s", spec.App, runtimecontract.SourcePlanPath)
+		}
+		if spec.Read == nil {
+			h.build(w, call)
+			return
+		}
+		h.mu.Lock()
+		h.reads = append(h.reads, spec)
+		read := h.read
+		h.mu.Unlock()
+		var reply runtimecontract.BuildResult
+		if served, err := read(r.Context(), call); err != nil {
+			reply.ExitCode, reply.Error = 1, err.Error()
+		} else {
+			reply.Served = must(json.Marshal(served))(t)
+		}
+		writeJSON(w, reply)
+	})
 	return h
 }
 
@@ -420,7 +454,7 @@ func (h *runHarness) start(t *testing.T) {
 	auth := ClientConfig{ConfigDir: t.TempDir(), HTTPClient: httptest.NewTestServer(t, h.mux).Client()}
 	ok(t, executeCommand(t.Context(), []string{"login", testOrigin}, nil, nil, commandConfig{Auth: auth}))
 	time.Sleep(defaultHTTPTimeout)
-	h.run = commandConfig{RegistryHTTPClient: httptest.NewTestServer(t, h.registry).Client(), Auth: auth, watch: h.files.watch, run: runEntry}
+	h.run = commandConfig{RegistryHTTPClient: httptest.NewTestServer(t, h.registry).Client(), Auth: auth, watch: h.files.watch}
 }
 
 type registryItem struct {
@@ -657,19 +691,8 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 		f.mu.Unlock()
 		writeJSON(w, protocol.DeleteSessionResult{Deleted: true})
 	}, protocol.ToolGetSession, protocol.ToolDeleteSession)
-	h.mux.HandleFunc("POST "+runtimecontract.BuildsPath, func(w http.ResponseWriter, r *http.Request) {
-		assertOrigin(t, r, testConsole)
-		if kind := r.Header.Get(protocol.HeaderContentType); kind != protocol.MIMEApplicationJSON {
-			t.Errorf("build request has %q body", kind)
-		}
-		var spec runtimecontract.BuildSpec
-		if data, err := io.ReadAll(r.Body); cmp.Or(err, protocol.DecodeJSONStrict(data, &spec)) != nil {
-			t.Errorf("build request: %v", cmp.Or(err, protocol.DecodeJSONStrict(data, &spec)))
-		}
-		call := buildCall{spec: spec, files: h.registry.overlay(t, spec.App, spec.SourceDigest)}
-		if _, hasPlan := call.files[runtimecontract.SourcePlanPath]; hasPlan {
-			t.Errorf("deploy archive for %s should not carry %s", spec.App, runtimecontract.SourcePlanPath)
-		}
+	h.build = func(w http.ResponseWriter, call buildCall) {
+		spec := call.spec
 		f.mu.Lock()
 		f.calls = append(f.calls, call)
 		f.mu.Unlock()
@@ -711,7 +734,7 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 			reply.Image = idx.Digest.String()
 		}
 		writeJSON(w, reply)
-	})
+	}
 	return f
 }
 
@@ -755,7 +778,7 @@ func descriptorDocument(name string) map[string]any {
 	}
 }
 
-// answering is a comment's text for which runEntry has a source app answer that it is name, with the members holon of its
+// answering is a comment's text for which entryAnswer has a source app answer that it is name, with the members holon of its
 // extension.
 func answering(name, holon string) string {
 	return `{"serverInfo":{"name":"io.github.acme/` + name + `","version":"1.0.0","description":"App"},"capabilities":{"extensions":{"sh.holon/app":{` + holon + `}}}}`
@@ -763,18 +786,30 @@ func answering(name, holon string) string {
 
 var answer = regexp.MustCompile(`(?m)^(?:#|//) (\{.*\})$`)
 
-// runEntry answers for a source app what a comment in its entry says, or else that it has its folder's name.
-func runEntry(_ context.Context, _, _, _ string, args []string, stdout io.Writer) error {
-	entry, err := os.ReadFile(filepath.Join(args[0], args[1]))
-	if err != nil {
-		return err
-	}
-	said := []byte(answering(filepath.Base(args[0]), ""))
-	if comment := answer.FindSubmatch(entry); comment != nil {
+// entryAnswer answers for a source app what a comment in its entry says, or else that it has the app's name.
+func entryAnswer(_ context.Context, call buildCall) (*typegen.Served, error) {
+	entries := slices.DeleteFunc(append([]string{call.spec.Entry}, recipe.Entries...), func(name string) bool { return call.files[name] == nil })
+	said, served := []byte(answering(call.spec.App, "")), &typegen.Served{}
+	if comment := answer.FindSubmatch(call.files[entries[0]]); comment != nil {
 		said = comment[1]
 	}
-	_, err = stdout.Write(said)
-	return err
+	return served, json.Unmarshal(said, served)
+}
+
+// startApp starts a source app as the pod that builds it does.
+func startApp(t *testing.T) func(context.Context, buildCall) (*typegen.Served, error) {
+	return func(ctx context.Context, call buildCall) (*typegen.Served, error) {
+		dir, options := t.TempDir(), typegen.Options{}
+		for name, data := range call.files {
+			if !strings.HasSuffix(name, "/") {
+				testfiles.Write(t, dir, map[string]string{name: string(data)})
+			}
+		}
+		for alias, data := range call.spec.Dependencies {
+			options.Sources = append(options.Sources, typegen.Source{Alias: alias, Server: must(typegen.ParseDocument(data))(t)})
+		}
+		return typegen.Read(ctx, filepath.Join(dir, call.spec.Entry), options, call.spec.Read...)
+	}
 }
 
 func pythonApp(dir, name, holon string) map[string]string {

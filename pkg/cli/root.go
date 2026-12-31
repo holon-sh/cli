@@ -357,7 +357,7 @@ func checkTools(cmd *cobra.Command, c typegen.Consumer) error {
 	if c.Server.Dir == "" {
 		return nil
 	}
-	findings, err := typegen.Findings(cmd.Context(), c.Server, typegen.Options{Stderr: cmd.ErrOrStderr()})
+	findings, err := typegen.Findings(cmd.Context(), c, typegen.Options{Stderr: cmd.ErrOrStderr()})
 	if errors.Is(err, typegen.ErrServesNothing) {
 		fmt.Fprintf(cmd.ErrOrStderr(), "%s: %s\n", c.Name, err)
 		return nil

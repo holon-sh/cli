@@ -81,12 +81,15 @@ type Options struct {
 	SignIn         SignIn
 	AppContract    AppContract
 	Workspace      Workspace
-	Sources        []Source // of the clients that [Descriptor] builds a Go server with, over those that Workspace has
+	Sources        []Source // of the clients that [Read] builds a Go server with, over those that Workspace has
 	Elicit         Elicit
 	WriteDir       bool
-	Run            func(ctx context.Context, language, toolingDir, clientsDir string, args []string, stdout io.Writer) error
+	Run            Run      // starts the apps, in place of this machine
 	building       []string // the Go servers that wait for the clients of this one
 }
+
+// Run reads the app at source as [Read] does. If it is a Go app, clients are the contracts of the apps whose clients it imports.
+type Run func(ctx context.Context, source string, clients []Source, methods []string) (*Served, error)
 
 func (o Options) defaults() Options {
 	o.HTTPClient = cmp.Or(o.HTTPClient, &http.Client{Timeout: 30 * time.Second})
@@ -119,12 +122,12 @@ func (s *Served) pages(method string) ([]json.RawMessage, error) {
 	return list.Pages, nil
 }
 
-type RunnerError struct {
+type runnerError struct {
 	Status int
 	Stderr string
 }
 
-func (e *RunnerError) Error() string {
+func (e *runnerError) Error() string {
 	return fmt.Sprintf("contract runner exited with status %d: %s", e.Status, strings.TrimSpace(e.Stderr))
 }
 
@@ -339,13 +342,12 @@ func unpackedTooling() (dir func() (string, error), remove func()) {
 }
 
 type preparedSource struct {
-	origin, entry string
-	metadata      *Metadata
-	server        *mcpregistry.Descriptor
-	declared      json.RawMessage
-	signatures    json.RawMessage
-	clients       map[string][]byte
-	read          func() error // reads its functions, once
+	source, origin, entry string
+	metadata              *Metadata
+	server                *mcpregistry.Descriptor
+	declared              json.RawMessage
+	signatures            json.RawMessage
+	read                  func() error // reads its functions, once
 }
 
 func (s *preparedSource) file() string     { return filepath.Join(s.origin, s.entry) }
@@ -402,14 +404,7 @@ func extractSource(ctx context.Context, toolingDir func() (string, error), s *pr
 	if drift && invalid != nil {
 		return invalid
 	}
-	var err error
-	if s.server == nil && s.language() != "go" {
-		err = s.declare(ctx, toolingDir, o)
-	}
-	var served *Served
-	if err == nil {
-		served, err = runServer(ctx, toolingDir, s, o, runtimecontract.CatalogMethods...)
-	}
+	served, err := runServer(ctx, toolingDir, s, o, runtimecontract.CatalogMethods...)
 	if missing, ok := errors.AsType[*missingPackage](err); ok {
 		if invalid != nil {
 			return invalid
@@ -458,44 +453,40 @@ func (s *preparedSource) unread() map[string]string {
 	return clients
 }
 
-// declare starts s to read what it declares.
-func (s *preparedSource) declare(ctx context.Context, toolingDir func() (string, error), o Options) error {
-	served, err := runServer(ctx, toolingDir, s, o)
-	if err != nil {
-		return err
-	}
-	if s.server, err = served.Descriptor(); err != nil {
-		return fmt.Errorf("%s: %w", s.origin, err)
-	}
-	return nil
-}
-
 // runServer starts s and lists what methods do. Without methods it reads only what s declares: unless it is a Go server, s
 // then runs with stand-ins for its clients, because which ones it needs is part of what it declares.
 func runServer(ctx context.Context, toolingDir func() (string, error), s *preparedSource, o Options, methods ...string) (*Served, error) {
-	if s.language() == "go" && o.Run == nil {
+	switch {
+	case o.Run != nil:
+		var c Consumer
+		if s.language() == "go" {
+			var err error
+			if c, err = goConsumer(ctx, s, o); err != nil {
+				return nil, err
+			}
+		}
+		return o.Run(ctx, s.source, c.Sources, methods)
+	case s.language() == "go":
 		return runGo(ctx, s, o, methods)
+	case len(methods) > 0 && s.server == nil:
+		declared, err := runServer(ctx, toolingDir, s, o)
+		if err != nil {
+			return nil, err
+		}
+		if s.server, err = declared.Descriptor(); err != nil {
+			return nil, fmt.Errorf("%s: %w", s.origin, err)
+		}
 	}
 	dir, err := toolingDir()
 	if err != nil {
 		return nil, err
 	}
-	language, target := s.language(), s.target()
+	language := s.language()
 	args := append([]string{s.origin, s.entry, encoded(clientCapabilities.Extensions), encoded(s.unread())}, methods...)
 	var stdout bytes.Buffer
-	if o.Run != nil {
-		var clientsDir string
-		if clientsDir, err = os.MkdirTemp(dir, "clients-"); err == nil && s.clients != nil {
-			err = writeSlot(clientsDir, target, s.clients)
-		}
-		if err == nil {
-			err = o.Run(ctx, language, dir, clientsDir, args, &stdout)
-		}
-	} else {
-		err = runLocal(ctx, dir, language, args, &stdout, language == "typescript" && len(methods) > 0 && installedRuntime(s.origin, NodePackages[TargetTS]) == nil)
-	}
-	failed, _ := errors.AsType[*RunnerError](err)
-	switch cmp.Or(failed, &RunnerError{}).Status {
+	err = runLocal(ctx, dir, language, args, &stdout, language == "typescript" && len(methods) > 0 && installedRuntime(s.origin, NodePackages[TargetTS]) == nil)
+	failed, _ := errors.AsType[*runnerError](err)
+	switch cmp.Or(failed, &runnerError{}).Status {
 	case 3:
 		lines := strings.Split(strings.TrimRight(failed.Stderr, "\n"), "\n")
 		return nil, &missingPackage{language: language, name: lines[len(lines)-1], diagnostic: strings.Join(lines[:len(lines)-1], "\n")}
@@ -820,14 +811,14 @@ func runLocal(ctx context.Context, toolingDir, language string, args []string, s
 			return fmt.Errorf("%s: no catalog within %s", args[1], serverTimeout)
 		}
 		if exit, ok := errors.AsType[*exec.ExitError](err); ok {
-			return &RunnerError{Status: exit.ExitCode(), Stderr: stderr.String()}
+			return &runnerError{Status: exit.ExitCode(), Stderr: stderr.String()}
 		}
 		return err
 	}
 	if language == "python" {
 		if own := pythonEnvironment(args[0]); own != "" && exec.CommandContext(ctx, own, l.probe...).Run() == nil {
 			err := run(interpreter{program: own})
-			if failed, ok := errors.AsType[*RunnerError](err); !ok || failed.Status != 3 ||
+			if failed, ok := errors.AsType[*runnerError](err); !ok || failed.Status != 3 ||
 				!strings.HasSuffix(failed.Stderr, "\nmcp\n") && !strings.HasSuffix(failed.Stderr, "\npydantic\n") {
 				return err
 			}
@@ -974,17 +965,24 @@ func (s *Served) Check(rules map[string]protocol.AccessRule) ([]Finding, error) 
 	return findings, nil
 }
 
-// Descriptor starts the app in dir and returns what it declares.
-func Descriptor(ctx context.Context, dir string, options Options) (*mcpregistry.Descriptor, error) {
-	origin, entry, err := serverEntry(dir)
-	source := &preparedSource{origin: origin, entry: entry}
+// Descriptor starts the app at source and returns what it declares.
+func Descriptor(ctx context.Context, source string, options Options) (*mcpregistry.Descriptor, error) {
+	served, err := Read(ctx, source, options)
+	if err != nil {
+		return nil, err
+	}
+	return served.Descriptor()
+}
+
+// Read starts the app at source, and returns what it declares and what methods list.
+func Read(ctx context.Context, source string, options Options, methods ...string) (*Served, error) {
+	origin, entry, err := serverEntry(source)
 	if err != nil {
 		return nil, err
 	}
 	toolingDir, remove := unpackedTooling()
 	defer remove()
-	err = source.declare(ctx, toolingDir, options.defaults())
-	return source.server, err
+	return runServer(ctx, toolingDir, &preparedSource{source: source, origin: origin, entry: entry}, options.defaults(), methods...)
 }
 
 // Running returns what the app that answers at location declares, and its contract.
@@ -1003,9 +1001,9 @@ func Running(ctx context.Context, location string) (*mcpregistry.Descriptor, *Do
 	return source.server, document, err
 }
 
-func Findings(ctx context.Context, server Path, options Options) ([]Finding, error) {
-	origin, entry, err := serverEntry(server.Dir)
-	source := &preparedSource{origin: origin, entry: entry}
+func Findings(ctx context.Context, c Consumer, options Options) ([]Finding, error) {
+	origin, entry, err := serverEntry(c.Server.Dir)
+	source := &preparedSource{source: c.Server.Dir, origin: origin, entry: entry, server: c.Descriptor}
 	if err != nil {
 		return nil, err
 	}
@@ -1449,7 +1447,7 @@ func prepareSource(p Path, snapshot bool) (*preparedSource, error) {
 		return nil, err
 	}
 	origin = cmp.Or(origin, p.Dir)
-	s := &preparedSource{origin: origin, entry: entry, metadata: &Metadata{}}
+	s := &preparedSource{source: p.Dir, origin: origin, entry: entry, metadata: &Metadata{}}
 	switch {
 	case entry == "":
 		var doc *Document
@@ -1607,7 +1605,6 @@ func (p *preparer) prepareClients(c *preparedConsumer) (err error) {
 func (p *preparer) readConsumer(c *preparedConsumer) (err error) {
 	unread := c.ServerUnread && c.server != nil
 	if s := c.server; s != nil {
-		s.clients = c.packages[s.target()]
 		if err := s.read(); p.generate && errors.Is(err, ErrServesNothing) {
 			c.server = nil
 		} else if err != nil {
