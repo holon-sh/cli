@@ -857,7 +857,7 @@ func (d *devLoop) clients(ctx context.Context, app manifestApp, own *typegen.Ser
 	}
 	consumer.Descriptor = app.resolved.descriptor
 	if consumer.Server.Served = own; own == nil {
-		consumer.Server, consumer.ServerUnread = typegen.Path{}, consumer.Server.Dir != ""
+		consumer.Server, consumer.ServerUnread = typegen.Path{}, true
 	}
 	for _, name := range app.uses() {
 		if document := d.contracts[name].document; document != nil {
