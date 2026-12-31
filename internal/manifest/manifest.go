@@ -121,11 +121,21 @@ func DiscoverApps(dir string) ([]App, error) {
 	if err != nil {
 		return nil, err
 	}
-	apps, err := discoverChildren(absDir)
-	if err != nil || !typegen.RunsFromSource(absDir) {
-		return apps, err
+	folders, err := os.ReadDir(absDir)
+	if err != nil {
+		return nil, err
 	}
-	if len(apps) > 0 {
+	var apps []App
+	for _, folder := range folders {
+		app := App{Name: folder.Name(), Path: filepath.Join(absDir, folder.Name())}
+		if folder.IsDir() && protocol.ValidAppName(app.Name) && typegen.RunsFromSource(app.Path) {
+			apps = append(apps, app)
+		}
+	}
+	switch {
+	case !typegen.RunsFromSource(absDir):
+		return apps, nil
+	case len(apps) > 0:
 		return nil, fmt.Errorf("both %s and %s look like apps: list the ones to run under apps in holon.yaml", scaffold.Relative(absDir), scaffold.Relative(apps[0].Path))
 	}
 	project := typegen.ProjectName(absDir)
@@ -135,22 +145,4 @@ func DiscoverApps(dir string) ([]App, error) {
 		}
 	}
 	return nil, fmt.Errorf("%s: cannot derive a valid app name from %q or the directory's name", scaffold.Relative(absDir), project)
-}
-
-func discoverChildren(dir string) ([]App, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, err
-	}
-	var apps []App
-	for _, entry := range entries {
-		name, sub := entry.Name(), filepath.Join(dir, entry.Name())
-		if !entry.IsDir() || !protocol.ValidAppName(name) {
-			continue
-		}
-		if typegen.RunsFromSource(sub) {
-			apps = append(apps, App{Name: name, Path: sub})
-		}
-	}
-	return apps, nil
 }
