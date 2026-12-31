@@ -602,7 +602,7 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 		}
 		status := HTTPStatus(err)
 		if status == http.StatusPreconditionRequired {
-			return protocol.SessionResponse{}, fmt.Errorf("%w; pass --yes to confirm", err)
+			return protocol.SessionResponse{}, fmt.Errorf("%w with --yes", err)
 		}
 		conflict, unknown := status == http.StatusConflict, status == 0 || status >= 500
 		if !conflict && !unknown && status != http.StatusPreconditionFailed {
