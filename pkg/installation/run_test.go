@@ -1157,6 +1157,63 @@ var app = holon.NewApp(holon.AppConfig{Requires: map[string]holon.Requirement{"o
 	})
 }
 
+// A Go app compiles only with the contracts of the apps that it calls, and those of a new project are not on the installation.
+func TestGoAppCallsAnImageOfItsProject(t *testing.T) {
+	var served typegen.Served
+	ok(t, json.Unmarshal([]byte(servedContract), &served))
+	stored := must(served.Document("worker"))(t)
+	project := func(t *testing.T, root string, h *runHarness, contract bool) {
+		image := testRegistry + "/bare@" + h.registry.addImage("bare", ocispec.ImageConfig{}, "original image").Digest.String()
+		if contract {
+			image = publishTypeMetadata(t, h.registry, testRegistry, "worker", stored.Metadata)
+		}
+		testfiles.Write(t, root, map[string]string{
+			manifestFileName: "apps:\n- name: shop\n  path: shop\n- name: worker\n  image: " + image + "\n",
+			"shop/go.mod":    "module example.com/shop\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n",
+			"shop/app.go": "package main\n// " + answering("shop", `"requires":{"worker":{}}`) + `
+import (
+	_ "example.com/shop/holon/worker"
+	holon "github.com/holon-sh/sdk-go"
+)
+var app = holon.NewApp(holon.AppConfig{Requires: map[string]holon.Requirement{"worker": {}}})
+`,
+		})
+	}
+	check := func(t *testing.T, h *runHarness) {
+		t.Helper()
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if len(h.reads) != 1 || !bytes.Contains(h.reads[0].Dependencies["worker"], []byte(`"lookup"`)) {
+			t.Errorf("Holon was asked to read %+v", h.reads)
+		}
+	}
+	for name, sessions := range map[string]int{"with its contract": 0, "without a contract": 1} {
+		t.Run("deploy an image "+name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h, root := newRunHarness(t), t.TempDir()
+				project(t, root, h, sessions == 0)
+				builds, deployed := serveBuilds(t, h), serveProduction(t, h)
+				h.start(t)
+				ok(t, executeCommand(t.Context(), []string{"deploy", "--file", filepath.Join(root, manifestFileName)}, nil, nil, h.run))
+				check(t, h)
+				if len(*deployed) != 2 || builds.sessions != sessions || builds.deleted != sessions {
+					t.Errorf("deployed %d apps, and started %d sessions and deleted %d to read worker, want %d", len(*deployed), builds.sessions, builds.deleted, sessions)
+				}
+			})
+		})
+	}
+	t.Run("dev", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newReloadFixture(t, true)
+			project(t, f.root, f.harness, true)
+			f.start()
+			f.watching()
+			ok(t, f.stop())
+			check(t, f.harness)
+		})
+	})
+}
+
 func TestDeployBuildsTheNamedEntry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		root := t.TempDir()

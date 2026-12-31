@@ -194,7 +194,10 @@ func (o buildOptions) describe(manifest manifestSpec) func(context.Context, mani
 		}
 	}
 	upload := &imageUpload{buildOptions: o, apps: slices.Sorted(maps.Keys(siblings)), sources: true}
-	installed := func(ctx context.Context, name string) (*typegen.Document, error) {
+	contract := func(ctx context.Context, name string) (*typegen.Document, error) {
+		if app, err := manifest.app(name); err == nil {
+			return o.contract(ctx, app)
+		}
 		document, err := o.manager.appDocument(ctx, protocol.ProductionName, name)
 		if HTTPStatus(err) == http.StatusNotFound {
 			err = errors.New("neither this project nor the installation has the app")
@@ -204,7 +207,7 @@ func (o buildOptions) describe(manifest manifestSpec) func(context.Context, mani
 	options := typegen.Options{
 		HTTPClient: o.HTTPClient, Stderr: o.output.logs(),
 		Workspace: func(string) (map[string]typegen.Path, typegen.AppContract, func()) {
-			return siblings, installed, func() {}
+			return siblings, contract, func() {}
 		},
 	}
 	return func(ctx context.Context, app manifestApp) (declared declaration, err error) {
@@ -221,6 +224,29 @@ func (o buildOptions) describe(manifest manifestSpec) func(context.Context, mani
 		declared.Descriptor, err = typegen.Descriptor(ctx, app.Source(), options)
 		return declared, err
 	}
+}
+
+// contract returns the contract of an app of the project that has no source. It is stored with the app's image, or else the app
+// starts in a session of its own to be read.
+func (o buildOptions) contract(ctx context.Context, app manifestApp) (*typegen.Document, error) {
+	o.production = false
+	alone, err := resolveManifest(ctx, o, manifestSpec{Apps: []manifestApp{app}}, nil, app.Name)
+	if err != nil {
+		return nil, err
+	}
+	resolved := alone.Apps[0].resolved
+	if resolved.document != nil && resolved.document.Schema != nil {
+		return resolved.document, nil
+	}
+	if err := shipApps(ctx, alone.Apps, &imageUpload{buildOptions: o, apps: []string{app.Name}}); err != nil {
+		return nil, err
+	}
+	documents, unread, err := inspectExternalDependencies(ctx, o, declarations(alone.Apps))
+	if err = cmp.Or(err, errors.Join(unread...)); err != nil {
+		return nil, err
+	}
+	o.reads.Store(resolved.Image, documents[app.Name])
+	return documents[app.Name], nil
 }
 
 func resolveManifest(ctx context.Context, options buildOptions, manifest manifestSpec, deployed []protocol.App, apps ...string) (manifestSpec, error) {
@@ -346,6 +372,9 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 			if app.resolved.Image, app.resolved.document, app.resolved.expects, err = imageExpectations(ctx, app.resolved.Image, options); err != nil {
 				return manifestSpec{}, err
 			}
+			if read, ok := options.reads.Load(app.resolved.Image); ok {
+				app.resolved.document = read.(*typegen.Document)
+			}
 		}
 	}
 	return resolved, nil
@@ -468,7 +497,7 @@ type buildOptions struct {
 	production bool
 	HTTPClient *http.Client
 	output     *progressOutput
-	reads      *sync.Map // what Holon read from each source, by the request for it
+	reads      *sync.Map // what Holon read from each source, by the request for it, and from each image
 }
 
 func snapshotApp(app manifestApp, snapDir string) (root string, err error) {
