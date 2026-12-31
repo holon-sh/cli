@@ -796,22 +796,6 @@ func entryAnswer(_ context.Context, call buildCall) (*typegen.Served, error) {
 	return served, json.Unmarshal(said, served)
 }
 
-// startApp starts a source app as the pod that builds it does.
-func startApp(t *testing.T) func(context.Context, buildCall) (*typegen.Served, error) {
-	return func(ctx context.Context, call buildCall) (*typegen.Served, error) {
-		dir, options := t.TempDir(), typegen.Options{}
-		for name, data := range call.files {
-			if !strings.HasSuffix(name, "/") {
-				testfiles.Write(t, dir, map[string]string{name: string(data)})
-			}
-		}
-		for alias, data := range call.spec.Dependencies {
-			options.Sources = append(options.Sources, typegen.Source{Alias: alias, Server: must(typegen.ParseDocument(data))(t)})
-		}
-		return typegen.Read(ctx, filepath.Join(dir, call.spec.Entry), options, call.spec.Read...)
-	}
-}
-
 func pythonApp(dir, name, holon string) map[string]string {
 	return map[string]string{
 		filepath.Join(dir, "server.py"): "from mcp.server import MCPServer\n# " + answering(name, holon) + "\n", filepath.Join(dir, "tools.py"): "first",

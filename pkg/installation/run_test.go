@@ -40,10 +40,10 @@ import (
 func TestRunPreparationFailures(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name, command, pkg, prefix, edit, failure, want string
-		files                                           map[string]string
-		result                                          *runtimecontract.BuildResult
-		wantBuilds, starts                              bool
+		name, command, pkg, prefix, edit, unread, failure, want string
+		files                                                   map[string]string
+		result                                                  *runtimecontract.BuildResult
+		wantBuilds                                              bool
 	}{
 		{name: "start script", command: "dev", pkg: `{"private":true,"main":"index.js"}`},
 		{name: "registry off", command: "deploy", prefix: "registry.example/apps", want: "this installation keeps its images in another"},
@@ -53,8 +53,8 @@ func TestRunPreparationFailures(t *testing.T) {
 		{name: "build failure", command: "deploy", wantBuilds: true, failure: `{"error":{"code":"invalid_request","message":"the install or build failed: exit status 1"},"output":"npm error missing: fixture-package\n"}`, want: "npm error missing: fixture-package"},
 		{name: "type check", command: "deploy", wantBuilds: true, result: &runtimecontract.BuildResult{ExitCode: 2, Output: "server.js(1,7): error TS2322: Type 'string' is not assignable to type 'number'.\n"}, want: "server.js(1,7): error TS2322"},
 		{name: "source changed", command: "deploy", wantBuilds: true, edit: "logic.ts"},
-		{name: "an app that does not start", command: "deploy", starts: true, files: map[string]string{"server.js": "throw new Error(\"no database\");\n"}, want: "no database"},
-		{name: "an app that does not start in dev", command: "dev", starts: true, files: map[string]string{"server.js": "throw new Error(\"no database\");\n"}, want: "no database"},
+		{name: "an app that does not start", command: "deploy", unread: "server.js: Error: no database", want: "no database"},
+		{name: "an app that does not start in dev", command: "dev", unread: "server.js: Error: no database", want: "no database"},
 		{name: "two entries", command: "deploy", files: map[string]string{"app.js": ""}, want: "rename the helper, or name the entry"},
 		{name: "two entries in dev", command: "dev", files: map[string]string{"app.js": ""}, want: "rename the helper, or name the entry"},
 		{name: "a server.json", command: "deploy", files: map[string]string{"server.json": "{}"}, want: "server.json is no longer read"},
@@ -82,8 +82,8 @@ func TestRunPreparationFailures(t *testing.T) {
 					h.control.on(http.NotFound, protocol.ToolUploadGrant)
 				}
 				h.start(t)
-				if tc.starts {
-					h.read = startApp(t)
+				if tc.unread != "" {
+					h.read = func(context.Context, buildCall) (*typegen.Served, error) { return nil, errors.New(tc.unread) }
 				}
 				var stderr bytes.Buffer
 				if err := executeCommand(t.Context(), []string{tc.command, "alpha=" + root}, nil, &stderr, h.run); err == nil || tc.want != "" && !strings.Contains(err.Error(), tc.want) {
