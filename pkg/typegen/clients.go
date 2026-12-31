@@ -19,6 +19,7 @@ import (
 	"text/template"
 
 	"github.com/holon-sh/cli/internal/flong"
+	"github.com/holon-sh/cli/pkg/appcheck"
 	"github.com/holon-sh/protocol"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
@@ -42,11 +43,7 @@ var (
 		TargetTS: {"generated/holon-sh", "//", flong.TargetTypeScript, "holon-sh"},
 		TargetUI: {"generated/holon-ui", "//", flong.TargetTypeScript, "holon-ui/files"},
 		TargetPy: {"holon/apps", "#", flong.TargetPython, "holon.app"},
-		TargetGo: {"holon", "//", flong.TargetGo, GoRuntimeModule + "/files"},
-	}
-	TypeOnly = []string{
-		slots[TargetTS].directory + "/**/" + typeScriptDeclarations,
-		slots[TargetUI].directory + "/**/" + typeScriptDeclarations,
+		TargetGo: {appcheck.GoClients, "//", flong.TargetGo, GoRuntimeModule + "/files"},
 	}
 	pythonTaken = []string{"with_subject", "using", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield"}
 )
@@ -177,6 +174,40 @@ type slotFiles struct {
 	lists  map[string]string
 }
 
+func cutBetween(s, start, end string) string {
+	before, after, _ := strings.Cut(s, start)
+	if _, tail, ok := strings.Cut(after, end); ok {
+		return before + end + tail
+	}
+	return s
+}
+
+func stripFlongClient(file, text string) string {
+	switch file {
+	case typeScriptModule:
+		if before, _, ok := strings.Cut(text, "\nconst noSuchTool = "); ok {
+			return before + "\n"
+		}
+	case typeScriptDeclarations:
+		return strings.Replace(text, "// client(caller).<tool>(Inputs[tool]) resolves to Outputs[tool] and throws ToolError if the tool fails. Full docs: client.d.mts.\n", "// Full docs: client.d.mts.\n", 1)
+	case "client.d.mts":
+		text = cutBetween(text, "\nexport interface Caller ", "\nexport type Client = ")
+		return cutBetween(text, "\nexport declare function client(", "\nexport interface InputTypes {")
+	case pythonModule:
+		text = cutBetween(text, "\n\nclass ToolError(Exception):\n", "\n\ndef text(")
+		text = cutBetween(text, "\n\ndef _complete(", "\n\n_METHODS: ")
+		if before, _, ok := strings.Cut(text, ":\n    def __init__(self, caller: Caller) -> None:\n"); ok {
+			return before + ":\n    pass\n"
+		}
+	case pythonModule + "i":
+		text = strings.Replace(text, "# Each method raises ToolError if its tool fails. Full docs: client.pyi.", "# Each method raises holon.apps.CallError if its tool fails. Full docs: client.pyi.", 1)
+		return strings.Replace(text, ", ToolError as ToolError", "", 1)
+	case "client.pyi":
+		return cutBetween(text, "\n\nclass ToolError(Exception):\n", "\n\ndef text(")
+	}
+	return text
+}
+
 func (s slotFiles) add(directory, name, list string, tools []Tool) error {
 	if other, taken := s.lists[directory]; taken {
 		return fmt.Errorf("%s and %s both become %s/%s; write ALIAS= for one of them", other, list, slots[s.target].directory, directory)
@@ -198,7 +229,7 @@ func (s slotFiles) add(directory, name, list string, tools []Tool) error {
 	}
 	s.lists[directory] = list
 	for file, text := range generated {
-		s.files[directory+"/"+file] = []byte(text)
+		s.files[directory+"/"+file] = []byte(stripFlongClient(file, text))
 	}
 	return nil
 }
@@ -358,6 +389,7 @@ func {{.}}() string {
 {{end}}`, encoded)
 
 const pythonEmpty = `from holon._client import Unread
+from holon.app import CallError as CallError
 
 apps = create_apps = Apps = Inputs = Outputs = InputTypes = OutputTypes = Unread()
 `
@@ -379,6 +411,7 @@ from typing import TypeAlias as _TypeAlias
 from typing import overload as _Overload
 
 from holon._client import App as _App, Apps as _Base, Binding as _Binding, Link as _Link, Own as _Own, Unread as _Unread
+from holon.app import CallError as CallError
 
 {{range .Packages}}from . import {{.}} as _{{.}}
 {{end}}
@@ -508,7 +541,7 @@ var (
 	typeScriptIndex    = parseTemplate(`import { bindApps
 {{- if not .Page}}, createApps as create{{else if .Own}}, connect as open{{end}} } from "{{.Runtime}}";
 {{range $app := .Apps}}{{if not .Prepared}}{{range .Kinds}}import { tools as {{.}}{{$app.Index}} } from "./{{.}}/{{$app.Alias}}/index.mjs";
-{{end}}{{end}}{{end}}export { ToolCallError } from "{{.Runtime}}";
+{{end}}{{end}}{{end}}export { CallError } from "{{.Runtime}}";
 const identity = {{literal .Identity}};
 const requires = {
 {{range $app := .Apps}}{{if not .Prepared}}  {{literal .Alias}}: { {{range $i, $kind := .Kinds}}{{if $i}}, {{end}}{{$kind}}: {{$kind}}{{$app.Index}}{{end}}{{with .Annotations}}, annotations: {{literal .}}{{end}}{{with .Returns}}, returns: {{literal .}}{{end}}{{with .Tasks}}, tasks: {{literal .}}{{end}}{{with .Reads}}, reads: {{literal .}}{{end}} },
@@ -526,7 +559,7 @@ export { binding{{interface $alias}} as {{literal $alias}} };
 `, encoded)
 	typeScriptTypes = parseTemplate(`import type { AppClient, {{if .Page}}Connect{{else}}HolonApps, OwnApp, ToolCall{{end}}, EndpointBinding, Returned } from "{{.Runtime}}";
 {{range $app := .Apps}}{{range .Kinds}}import type * as {{.}}{{$app.Index}} from "./{{.}}/{{$app.Alias}}/index.mjs";
-{{end}}{{end}}export { ToolCallError } from "{{.Runtime}}";
+{{end}}{{end}}export { CallError } from "{{.Runtime}}";
 export type { EndpointBinding{{if not .Page}}, ToolCall{{end}} };
 export type Contracts = {
 {{range .Apps}}  {{literal .Alias}}: { inputs: {{.Type "tools" "Inputs"}}; outputs: {{.Outputs}}; returns: {{literal .Returns}}; resources: {{.Type "resources" "Outputs"}}; subscriptions: {{.Type "events" "Inputs"}}; occurrences: {{.Type "events" "Outputs"}}{{with .Tasks}}; tasks: {{literal .}}{{end}}{{with .Reads}}; reads: {{literal .}}{{end}} };
@@ -559,11 +592,20 @@ func typeScriptSlot(target string, identity Identity, app, own string, contracts
 	slot := slotFiles{target, map[string][]byte{}, map[string]string{}}
 	var apps []typeScriptEntry
 	for i, alias := range slices.Sorted(maps.Keys(contracts)) {
-		entry := typeScriptEntry{Index: i, Alias: alias, Prepared: target == TargetTS && alias == own, Annotations: toolAnnotations(contracts[alias]), Returns: map[string]string{}}
+		contract := contracts[alias]
+		entry := typeScriptEntry{Index: i, Alias: alias, Prepared: target == TargetTS && alias == own, Returns: map[string]string{}}
 		if !entry.Prepared {
-			entry.Tasks, entry.Reads = contracts[alias].functions(func(Tool) bool { return contracts[alias].Tasks }), contracts[alias].functions(Tool.readOnly)
+			entry.Annotations, entry.Tasks, entry.Reads = toolAnnotations(contract), map[string]bool{}, map[string]bool{}
 		}
-		for _, tool := range contracts[alias].Tools {
+		for _, tool := range contract.Tools {
+			if !entry.Prepared {
+				if contract.Tasks {
+					entry.Tasks[tool.Name] = true
+				}
+				if tool.readOnly() {
+					entry.Reads[tool.Name] = true
+				}
+			}
 			if tool.Returns != "" {
 				entry.Returns[tool.Name] = tool.Returns
 			}
@@ -571,7 +613,7 @@ func typeScriptSlot(target string, identity Identity, app, own string, contracts
 				entry.Schemaless = append(entry.Schemaless, encoded(tool.Name))
 			}
 		}
-		for j, tools := range contracts[alias].lists() {
+		for j, tools := range contract.lists() {
 			if j != toolKind && (len(tools) == 0 || entry.Prepared) {
 				continue
 			}

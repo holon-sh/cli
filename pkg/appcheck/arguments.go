@@ -1,4 +1,4 @@
-package typegen
+package appcheck
 
 import (
 	"bytes"
@@ -26,6 +26,7 @@ type goPackage struct {
 	GoFiles, TestGoFiles, XTestGoFiles []string
 	Module                             struct{ Dir string }
 	types                              *types.Package
+	own                                goSource
 	sources                            []goSource // with its tests, once [loadGoModule] has read them
 }
 
@@ -48,7 +49,7 @@ func (m goModule) Import(path string) (*types.Package, error) {
 		return nil, errors.New("not in this module")
 	}
 	if p.types == nil {
-		p.types, _ = m.check(p, p.GoFiles)
+		p.types, p.own = m.check(p, p.GoFiles)
 	}
 	return p.types, nil
 }
@@ -68,7 +69,7 @@ func (m goModule) check(p *goPackage, names []string) (*types.Package, goSource)
 
 // client reports whether p is a generated client.
 func (p *goPackage) client() bool {
-	return filepath.Dir(p.Dir) == slotDirectory(p.Module.Dir, TargetGo)
+	return filepath.Dir(p.Dir) == filepath.Join(p.Module.Dir, GoClients)
 }
 
 // all returns the packages in the order of their paths.
@@ -114,9 +115,16 @@ func loadGoModule(ctx context.Context, dir, program string, env []string, stderr
 		module.packages[p.ImportPath] = p
 	}
 	for _, p := range module.packages {
-		_, own := module.check(p, slices.Concat(p.GoFiles, p.TestGoFiles))
-		_, tests := module.check(p, p.XTestGoFiles)
-		p.sources = []goSource{own, tests}
+		_, _ = module.Import(p.ImportPath)
+		own := p.own
+		if len(p.TestGoFiles) > 0 {
+			_, own = module.check(p, slices.Concat(p.GoFiles, p.TestGoFiles))
+		}
+		p.sources = []goSource{own}
+		if len(p.XTestGoFiles) > 0 {
+			_, tests := module.check(p, p.XTestGoFiles)
+			p.sources = append(p.sources, tests)
+		}
 	}
 	return module, nil
 }
@@ -141,15 +149,16 @@ func (m goModule) checkArguments(stdout io.Writer) error {
 	var refused error
 	for _, p := range m.all() {
 		for _, source := range p.sources {
-			for _, expression := range slices.SortedFunc(maps.Keys(source.info.Types), func(a, b ast.Expr) int { return cmp.Compare(a.Pos(), b.Pos()) }) {
-				literal, ok := expression.(*ast.CompositeLit)
-				if !ok {
-					continue
-				}
-				for _, field := range leftOut(literal, source.info.TypeOf(literal), inputs) {
-					fmt.Fprintf(stdout, "%s: missing argument %s, which %s requires\n", m.at(p, literal.Pos()), field.Name(), field.Pkg().Name())
-					refused = errors.New("missing arguments")
-				}
+			for _, file := range source.files {
+				ast.Inspect(file, func(n ast.Node) bool {
+					if literal, ok := n.(*ast.CompositeLit); ok {
+						for _, field := range leftOut(literal, source.info.TypeOf(literal), inputs) {
+							fmt.Fprintf(stdout, "%s: missing argument %s, which %s requires\n", m.at(p, literal.Pos()), field.Name(), field.Pkg().Name())
+							refused = errors.New("missing arguments")
+						}
+					}
+					return true
+				})
 			}
 		}
 	}

@@ -627,7 +627,8 @@ func (d *devLoop) sync(ctx context.Context) error {
 			restarted, err := worker.build(ctx, app)
 			return func() {
 				delete(d.sent, app.Name)
-				if sent, ok := worker.sent[app.Name]; ok {
+				sent, runs := worker.sent[app.Name]
+				if runs {
 					d.sent[app.Name] = sent
 				}
 				if contract, read := worker.contracts[app.Name]; read && record(app.Name, contract) {
@@ -643,7 +644,7 @@ func (d *devLoop) sync(ctx context.Context) error {
 					d.dirty[name] = true
 				}
 				for _, user := range d.manifest.Apps {
-					if err == nil && (d.failed[user.Name] != nil || busy[user.Name]) && slices.Contains(user.uses(), app.Name) {
+					if runs && (d.failed[user.Name] != nil || busy[user.Name]) && slices.Contains(user.uses(), app.Name) {
 						again(user.Name, allTurns)
 					}
 				}
@@ -691,7 +692,7 @@ func (d *devLoop) sync(ctx context.Context) error {
 	}
 	d.output.problem("MCP contracts", errors.Join(unread...))
 	if len(d.failed) != 0 {
-		return errors.New("an app did not start from its source")
+		return errors.New("an app failed")
 	}
 	return nil
 }
@@ -755,9 +756,16 @@ func (d *devLoop) read(ctx context.Context, name string) (next heldContract) {
 	if next.served, next.err = d.manager.appContract(ctx, d.session.Name, name); next.err == nil {
 		next.document, next.err = next.served.Document(name)
 	}
-	if app := d.local(name); app != nil && next.err == nil {
-		next.err = d.check(ctx, *app, next.served)
+	app := d.local(name)
+	if app == nil || next.err != nil {
+		return next
 	}
+	findings, err := next.served.Check(app.resolved.descriptor, app.resolved.Access.Tools)
+	if err == nil {
+		d.output.findings(app.Name, findings)
+		_, err = d.clients(ctx, *app, next.served)
+	}
+	next.err = err
 	return next
 }
 
@@ -768,15 +776,6 @@ func (d *devLoop) recordContract(name string, next heldContract) (changed bool) 
 	}
 	d.contracts[name] = next
 	return !reflect.DeepEqual(next.served, last.served)
-}
-
-func (d *devLoop) check(ctx context.Context, app manifestApp, served *typegen.Served) error {
-	findings, err := served.Check(app.resolved.descriptor, app.resolved.Access.Tools)
-	if err == nil {
-		d.output.findings(app.Name, findings)
-		_, err = d.clients(ctx, app, served)
-	}
-	return err
 }
 
 func (d *devLoop) clients(ctx context.Context, app manifestApp, own *typegen.Served) (*typegen.Prepared, error) {
@@ -867,11 +866,16 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	if pageOnly {
 		status = "updating page"
 	}
-	opts := syncOptions{
-		page:           wantPage,
-		mount:          mount,
-		hook:           len(steps.Hook) != 0 && !pageOnly && last.started != fp,
-		waitCheckpoint: !d.attached,
+	query := url.Values{}
+	if mount != "" {
+		query.Set("mount", mount)
+	}
+	for option, wanted := range map[string]bool{
+		"page": wantPage, "hook": len(steps.Hook) != 0 && !pageOnly && last.started != fp, "waitCheckpoint": !d.attached,
+	} {
+		if wanted {
+			query.Set(option, "1")
+		}
 	}
 	next.started = fp
 	archive, err := packSourceArchive(ctx, files, &runtimecontract.SourcePlan{Entry: app.Entry})
@@ -882,23 +886,29 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 
 	d.output.building(app.Name, status)
 	delete(d.sent, app.Name)
-	reply, err := d.syncApp(ctx, app.Name, archive, opts)
+	reply, err := d.syncApp(ctx, app.Name, archive, query)
 	if err != nil {
-		if targets, _ := typegen.DeclaredTargets(userDir); own == d.contracts[app.Name].served && opts.page && opts.mount == "" && last.started != fp && slices.Contains(targets, typegen.TargetUI) {
+		if targets, _ := typegen.DeclaredTargets(userDir); own == d.contracts[app.Name].served && wantPage && mount == "" && last.started != fp && slices.Contains(targets, typegen.TargetUI) {
 			_, alone := d.reloadApp(ctx, app, nil)
-			err = cmp.Or(alone, err)
+			if _, runs := d.sent[app.Name]; !runs {
+				err = alone
+			}
 		}
 		return !pageOnly, err
 	}
+	if reply.Error != "" {
+		next.pageFiles = "" // The app runs. The next build sends it again, as if only its page had changed, to have it checked.
+		err = &httpError{Message: reply.Error, Output: reply.Output}
+	}
 	d.sent[app.Name] = next
 	_, _ = io.WriteString(d.output.logs(), reply.Output)
-	return !pageOnly, nil
+	return !pageOnly, err
 }
 
 type sourceFile struct {
 	mode      fs.FileMode
 	path      string
-	held      string // symlink target, or sha256 digest after digestSource
+	link      string // symlink target
 	size      int64
 	generated bool
 }
@@ -986,13 +996,13 @@ func listSource(userRoot, genRoot string) (map[string]sourceFile, error) {
 			}
 			switch info.Mode().Type() {
 			case fs.ModeDir:
-				files[rel] = sourceFile{mode: fs.ModeDir | 0o755, path: p}
+				files[rel] = sourceFile{mode: fs.ModeDir | 0o755}
 			case fs.ModeSymlink:
 				target, err := os.Readlink(p)
 				if err != nil {
 					return err
 				}
-				files[rel] = sourceFile{mode: fs.ModeSymlink | 0o644, path: p, held: filepath.ToSlash(target), generated: generated}
+				files[rel] = sourceFile{mode: fs.ModeSymlink | 0o644, link: filepath.ToSlash(target), generated: generated}
 			case 0:
 				perm := fs.FileMode(0o644)
 				if info.Mode().Perm()&0o100 != 0 {
@@ -1019,9 +1029,8 @@ func listSource(userRoot, genRoot string) (map[string]sourceFile, error) {
 }
 
 func digestSource(ctx context.Context, files map[string]sourceFile, page []string) (app, pageFiles string, err error) {
-	pageMatcher, pErr := patternmatcher.New(page)
-	typeMatcher, tErr := patternmatcher.New(typegen.TypeOnly)
-	if err = cmp.Or(pErr, tErr); err != nil {
+	pageMatcher, err := patternmatcher.New(page)
+	if err != nil {
 		return "", "", err
 	}
 	buf := copyBufPool.Get().(*[32 << 10]byte)
@@ -1034,6 +1043,7 @@ func digestSource(ctx context.Context, files map[string]sourceFile, page []strin
 			return "", "", err
 		}
 		file := files[name]
+		content := file.link
 		if file.mode.IsRegular() {
 			f, err := os.Open(file.path)
 			if err != nil {
@@ -1044,22 +1054,13 @@ func digestSource(ctx context.Context, files map[string]sourceFile, page []strin
 			if err := errors.Join(copyErr, f.Close()); err != nil {
 				return "", "", err
 			}
-			file.held = "sha256:" + hex.EncodeToString(fileHash.Sum(sum[:0]))
-			files[name] = file
-		}
-		if file.generated {
-			if skip, err := typeMatcher.MatchesOrParentMatches(name); err != nil || skip {
-				if err != nil {
-					return "", "", err
-				}
-				continue
-			}
+			content = "sha256:" + hex.EncodeToString(fileHash.Sum(sum[:0]))
 		}
 		inPage, err := pageMatcher.MatchesOrParentMatches(name)
 		if err != nil {
 			return "", "", err
 		}
-		_, _ = fmt.Fprintf(digests[inPage].Hash(), "%q %v %q %t\n", name, file.mode, file.held, file.generated)
+		_, _ = fmt.Fprintf(digests[inPage].Hash(), "%q %v %q %t\n", name, file.mode, content, file.generated)
 	}
 	return digests[false].Digest().String(), digests[true].Digest().String(), nil
 }
@@ -1074,12 +1075,6 @@ func packSourceArchive(ctx context.Context, files map[string]sourceFile, plan *r
 			}
 		}
 	}()
-
-	enc := zstdEncoderPool.Get().(*zstd.Encoder)
-	enc.Reset(sw)
-	tw := tar.NewWriter(enc)
-	buf := copyBufPool.Get().(*[32 << 10]byte)
-	defer copyBufPool.Put(buf)
 
 	paths := make([]string, 0, len(files)+1)
 	var generated []string
@@ -1106,6 +1101,13 @@ func packSourceArchive(ctx context.Context, files map[string]sourceFile, plan *r
 		}
 		return strings.Compare(ka, kb)
 	})
+
+	enc := zstdEncoderPool.Get().(*zstd.Encoder)
+	enc.Reset(sw)
+	tw := tar.NewWriter(enc)
+	buf := copyBufPool.Get().(*[32 << 10]byte)
+	defer copyBufPool.Put(buf)
+
 	epoch := time.Unix(0, 0).UTC()
 	for _, p := range paths {
 		if err = ctx.Err(); err != nil {
@@ -1123,7 +1125,7 @@ func packSourceArchive(ctx context.Context, files map[string]sourceFile, plan *r
 				hdr.Typeflag, hdr.Name = tar.TypeDir, p+"/"
 				err = tw.WriteHeader(hdr)
 			case fs.ModeSymlink:
-				hdr.Typeflag, hdr.Linkname = tar.TypeSymlink, f.held
+				hdr.Typeflag, hdr.Linkname = tar.TypeSymlink, f.link
 				err = tw.WriteHeader(hdr)
 			default:
 				hdr.Typeflag, hdr.Size = tar.TypeReg, f.size
@@ -1159,49 +1161,27 @@ func packSourceArchive(ctx context.Context, files map[string]sourceFile, plan *r
 	return archive, nil
 }
 
-type syncOptions struct {
-	page, hook, waitCheckpoint bool
-	mount                      string
-}
-
-func (d *devLoop) syncApp(ctx context.Context, app string, archive packedArchive, opts syncOptions) (runtimecontract.SyncReply, error) {
+func (d *devLoop) syncApp(ctx context.Context, app string, archive packedArchive, query url.Values) (runtimecontract.SyncReply, error) {
 	defer d.output.measure(app, "sync")()
-	reply, err := d.manager.postSync(ctx, d.session.Name, app, archive, opts)
+	endpoint := d.manager.console + path.Join(protocol.APIPathSessions, d.session.Name, "apps", app, "source") + "?" + query.Encode()
+	post := func() (runtimecontract.SyncReply, error) {
+		token, err := d.manager.bearerToken(ctx, d.manager.console)
+		if err != nil {
+			return runtimecontract.SyncReply{}, err
+		}
+		body, err := archive.open()
+		if err != nil {
+			return runtimecontract.SyncReply{}, err
+		}
+		defer func() { _ = body.Close() }()
+		var reply runtimecontract.SyncReply
+		return reply, d.manager.send(ctx, http.MethodPost, endpoint, token, runtimecontract.SourceMediaType, body, archive.Size, 5*time.Minute, maxHTTPBody, &reply)
+	}
+	reply, err := post()
 	if failure, ok := errors.AsType[*httpError](err); ok &&
 		failure.StatusCode == http.StatusServiceUnavailable &&
 		failure.Code != "storage_exhausted" {
-		return d.manager.postSync(ctx, d.session.Name, app, archive, opts)
+		return post()
 	}
 	return reply, err
-}
-
-func (m *Client) postSync(ctx context.Context, session, app string, archive packedArchive, opts syncOptions) (runtimecontract.SyncReply, error) {
-	token, err := m.bearerToken(ctx, m.console)
-	if err != nil {
-		return runtimecontract.SyncReply{}, err
-	}
-	body, err := archive.open()
-	if err != nil {
-		return runtimecontract.SyncReply{}, err
-	}
-	defer func() { _ = body.Close() }()
-	q := url.Values{}
-	if opts.page {
-		q.Set("page", "1")
-	}
-	if opts.mount != "" {
-		q.Set("mount", opts.mount)
-	}
-	if opts.hook {
-		q.Set("hook", "1")
-	}
-	if opts.waitCheckpoint {
-		q.Set("waitCheckpoint", "1")
-	}
-	endpoint := m.console + path.Join(protocol.APIPathSessions, session, "apps", app, "source")
-	if encoded := q.Encode(); encoded != "" {
-		endpoint += "?" + encoded
-	}
-	var reply runtimecontract.SyncReply
-	return reply, m.send(ctx, http.MethodPost, endpoint, token, runtimecontract.SourceMediaType, body, archive.Size, 5*time.Minute, maxHTTPBody, &reply)
 }

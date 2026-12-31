@@ -19,6 +19,7 @@ Function = dict[str, Any]
 FunctionDef = ast.FunctionDef | ast.AsyncFunctionDef
 
 functions: dict[str, Function] = {}
+methods: set[str] = set()
 members: defaultdict[str, dict[str, str]] = defaultdict(dict)
 """The ids of what a class, or a module, has itself, by their names."""
 imported: defaultdict[str, set[str]] = defaultdict(set)
@@ -44,12 +45,7 @@ def settle(uses: list[Function]) -> None:
         use["id"] = members_of(owner).get(member, use["id"])
         settle(use["of"])
     # A method that is not called on the way to a member, or to an assignment, is a property, which runs.
-    ran = [
-        each
-        for use in uses
-        for each in use["of"]
-        if functions.get(each["id"], {}).get("method")
-    ]
+    ran = [each for use in uses for each in use["of"] if each["id"] in methods]
     uses[:] = [use for use in uses if use["id"]] + ran
 
 
@@ -68,7 +64,8 @@ class Module:
         for node in ast.walk(self.tree):
             if isinstance(node, ast.ImportFrom):
                 for each in node.names:
-                    imported[each.asname or each.name].add(each.name)
+                    if each.asname:
+                        imported[each.asname].add(each.name)
         self.refs = defaultdict(list)
         for ref in json.loads(refs.read_text()):
             target, line = ref["target"], ref["line"]
@@ -169,14 +166,13 @@ class Module:
         match node:
             case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name):
                 scope = f"{scope}.{name}"
-                declared: Function = {
-                    "name": name,
-                    "method": isinstance(within, ast.ClassDef),
-                }
+                declared: Function = {"name": name}
                 others = [
                     by for by in node.decorator_list if not self.declare(declared, by)
                 ]
                 if not nested or len(others) < len(node.decorator_list):
+                    if isinstance(within, ast.ClassDef):
+                        methods.add(scope)
                     uses = self.names(node.args, *node.body, *others)
                     add(scope, name, uses).update(declared)
                 within = node
@@ -298,12 +294,11 @@ def main(cache: Path) -> None:
             function["members"] = members_of(function["id"])
         if any(last(base) == "Protocol" for base in function.get("bases", ())):
             function["requires"] = [*function["members"]]
-            own = [
-                functions[id]
+            described |= {
+                id
                 for id in members[function["id"]].values()
-                if id in functions
-            ]
-            described |= {each["id"] for each in own if not each["uses"]}
+                if id in functions and not functions[id]["uses"]
+            }
     json.dump([f for id, f in functions.items() if id not in described], sys.stdout)
 
 
