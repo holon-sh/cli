@@ -54,19 +54,41 @@ func (r *goReader) add(id, name string, hints *hints, uses []use) *function {
 // id is the same each time that a package is checked.
 func (r *goReader) id(pos token.Pos) string { return r.Position(pos).String() }
 
-// addMethod adds a method, or a function that is none.
-func (r *goReader) addMethod(info *types.Info, name *ast.Ident, called string, hints *hints, uses []use) *function {
-	f := r.add(r.id(name.Pos()), called, hints, uses)
-	if method, ok := info.Defs[name].(*types.Func); ok && method.Signature().Recv() != nil {
-		f.Method = name.Name
-		for _, tuple := range []*types.Tuple{method.Signature().Params(), method.Signature().Results()} {
-			f.Method += ";"
-			for v := range tuple.Variables() {
-				f.Method += types.Unalias(v.Type()).String() + ","
-			}
+// shape returns what a method of an interface and those that fit it have in common: the name and the types.
+func shape(method *types.Func) string {
+	shape := method.Name()
+	for _, tuple := range []*types.Tuple{method.Signature().Params(), method.Signature().Results()} {
+		shape += ";"
+		for v := range tuple.Variables() {
+			shape += types.Unalias(v.Type()).String() + ","
 		}
 	}
-	return f
+	return shape
+}
+
+// addMethod adds a method, or a function that is none.
+func (r *goReader) addMethod(info *types.Info, name *ast.Ident, called string, hints *hints, uses []use) {
+	f := r.add(r.id(name.Pos()), called, hints, uses)
+	if method, ok := info.Defs[name].(*types.Func); ok && method.Signature().Recv() != nil {
+		f.Method = shape(method)
+	}
+}
+
+// named returns the use of name, or nothing if that is of a library. A method of an interface has no code here, and its own
+// ID: a generic one has other types wherever it is used.
+func (r *goReader) named(p *goPackage, info *types.Info, name *ast.Ident) []use {
+	used := info.Uses[name]
+	if used == nil || !used.Pos().IsValid() {
+		return nil
+	}
+	id := r.id(used.Pos())
+	if method, ok := used.(*types.Func); ok && method.Signature().Recv() != nil && types.IsInterface(method.Signature().Recv().Type()) {
+		if id = shape(method); r.byID[id] == nil {
+			f := r.add(id, method.Name(), nil, nil)
+			f.Method, f.Abstract = id, true
+		}
+	}
+	return []use{{ID: id, At: r.at(p, name.Pos())}}
 }
 
 // names returns what node names. As the value of a variable, it leaves out what a call returns that may fail: that has run.
@@ -104,17 +126,14 @@ func (r *goReader) names(p *goPackage, info *types.Info, node ast.Node, asValue 
 
 // place returns what expression names, if it is a variable, a field, or an element of one, and what runs to get there.
 func (r *goReader) place(p *goPackage, info *types.Info, expression ast.Expr, asValue bool) (ran, named []use) {
-	name := func(name *ast.Ident) {
-		if used := info.Uses[name]; used != nil && used.Pos().IsValid() {
-			named = []use{{r.id(used.Pos()), r.at(p, name.Pos()), named}}
-		}
-	}
 	switch e := expression.(type) {
 	case *ast.Ident:
-		name(e)
+		named = r.named(p, info, e)
 	case *ast.SelectorExpr:
 		ran, named = r.place(p, info, e.X, asValue)
-		name(e.Sel)
+		if member := r.named(p, info, e.Sel); member != nil {
+			member[0].Of, named = named, member
+		}
 	case *ast.IndexExpr:
 		ran, named = r.place(p, info, e.X, asValue)
 		ran = append(ran, r.names(p, info, e.Index, asValue)...)
@@ -191,12 +210,6 @@ func (r *goReader) read(p *goPackage, source goSource) {
 				if n.Body != nil {
 					r.addMethod(info, n.Name, n.Name.Name, nil, r.names(p, info, n.Body, false))
 				}
-			case *ast.InterfaceType:
-				for _, method := range n.Methods.List {
-					for _, name := range method.Names {
-						r.addMethod(info, name, name.Name, nil, nil).Abstract = true
-					}
-				}
 			case *ast.AssignStmt:
 				for i, target := range n.Lhs {
 					assign(target, n.Rhs[min(i, len(n.Rhs)-1)])
@@ -209,6 +222,8 @@ func (r *goReader) read(p *goPackage, source goSource) {
 				}
 			case *ast.RangeStmt:
 				assign(n.Value, n.X)
+			case *ast.SendStmt:
+				assign(n.Chan, n.Value)
 			case *ast.CompositeLit:
 				fields := structOf(info.TypeOf(n))
 				for i, element := range n.Elts {

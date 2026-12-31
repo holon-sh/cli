@@ -70,8 +70,11 @@ func checkEffects(functions []*function, stdout io.Writer) error {
 		follow = func(uses []use, at string, through []string) {
 			for _, use := range uses {
 				at, named := cmp.Or(use.At, at), byID[use.ID]
+				if named != nil && named.Abstract {
+					follow(methods[named.Method], at, append(slices.Clip(through), named.Name))
+				}
 				switch {
-				case named == nil, named.Abstract && methods[named.Method] == nil:
+				case named == nil, named.Abstract && named.Uses == nil && methods[named.Method] == nil:
 					follow(use.Of, at, through)
 				case seen[named.ID]:
 				case named.Hints != nil:
@@ -87,11 +90,7 @@ func checkEffects(functions []*function, stdout io.Writer) error {
 					}
 				default:
 					seen[named.ID] = true
-					uses, through := named.Uses, append(slices.Clip(through), named.Name)
-					if named.Abstract {
-						uses = methods[named.Method]
-					}
-					follow(uses, at, slices.Compact(through))
+					follow(named.Uses, at, slices.Compact(append(slices.Clip(through), named.Name)))
 				}
 			}
 		}

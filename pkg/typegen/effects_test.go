@@ -411,6 +411,21 @@ type (
 
 var refunds refunder = ledger.Client{}
 
+// closer is generic, so the type of an argument is known only where it is used.
+type (
+	closer[T any] interface {
+		Close(context.Context, T) error
+	}
+	closing struct{}
+)
+
+func (closing) Close(ctx context.Context, _ string) error { return real{}.Clear(ctx) }
+
+var (
+	closes closer[string] = closing{}
+	queue                 = make(chan undo, 1)
+)
+
 // rows are functions in a table, which has no names of its fields, and order is what a call that refunds returns.
 type (
 	row   struct{ clear, look undo }
@@ -473,6 +488,9 @@ func main() {
 	for _, each := range []undo{real{}.Clear} {
 		app.Fn.Read("badEach", "", holon.Void(func(ctx context.Context, _ none) error { return each(ctx) }))
 	}
+	queue <- real{}.Clear
+	app.Fn.Read("badQueue", "", holon.Void(func(ctx context.Context, _ none) error { return (<-queue)(ctx) }))
+	app.Fn.Read("badGeneric", "", holon.Void(func(ctx context.Context, _ none) error { return closes.Close(ctx, "") }))
 	app.Fn.Read("badReceiver", "", holon.Void(func(ctx context.Context, _ none) error { return refunded(ctx).show() }))
 	app.Fn.Read("badTarget", "", func(ctx context.Context, _ none) (int, error) {
 		totals[refunded(ctx).total] = 1
@@ -521,6 +539,21 @@ class Base:
 
 class Real(Base):
     pass
+
+
+class Refunds(Protocol):
+    async def refund_all(self, *, id: str) -> object: ...
+
+
+class Closing(Protocol):
+    async def close(self) -> object:
+        return await refund(id="1")
+
+
+class Door(Closing): ...
+
+
+refunds: Refunds = apps.the_ledger
 
 
 class Fake:
@@ -604,6 +637,18 @@ async def set_up() -> None:
 async def bad_protocol() -> None:
     """Clear."""
     await saga.store.clear()
+
+
+@app.fn.read
+async def bad_client() -> None:
+    """Clear."""
+    await refunds.refund_all(id="1")
+
+
+@app.fn.read
+async def bad_default() -> None:
+    """Clear."""
+    await Door().close()
 
 
 @app.fn.read
@@ -711,6 +756,10 @@ const real = new Real(), clear: Undo = () => real.clear();
 class Order { total = 1; show(): string { return ""; } }
 const refunded = async (): Promise<Order> => { await clear(); return new Order(); };
 class Refunded { value = clear(); }
+class Hidden { #clear(): Promise<string> { return clear(); } run(): Promise<string> { return this.#clear(); } }
+class Outer { get order(): Order { void clear(); return new Order(); } }
+interface Refunds { "refund-all"(input: { id: string }): Promise<unknown> }
+const refunds: Refunds = ledger;
 interface Named { get action(): Undo }
 class Acting { get action(): Undo { return clear; } }
 const named: Named = new Acting(), totals: number[] = [];
@@ -739,6 +788,9 @@ export async function setUp(): Promise<void> {
 export const badInterface = app.fn.read(async (): Promise<void> => { await saga.store.clear(); });
 export const badAbstract = app.fn.read(async (): Promise<void> => { await closing.close(); });
 export const badReceiver = app.fn.read(async (): Promise<string> => (await refunded()).show());
+export const badPrivate = app.fn.read(async (): Promise<void> => { await new Hidden().run(); });
+export const badThroughGetter = app.fn.read(async (): Promise<string> => new Outer().order.show());
+export const badClient = app.fn.read(async (): Promise<void> => { await refunds["refund-all"]({ id: "1" }); });
 export const badTarget = app.fn.read(async (): Promise<void> => { totals[(await refunded()).total] = 1; });
 export const badConstructed = app.fn.read(async (): Promise<void> => { new Refunded(); });
 export const badAccessor = app.fn.read(async (): Promise<void> => { await named.action(); });

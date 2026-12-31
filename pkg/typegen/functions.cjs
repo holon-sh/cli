@@ -14,7 +14,7 @@ async function functions(config) {
   const isDeclared = node => node.name && (isOfType(node) || [ast.isFunctionDeclaration, ast.isVariableDeclaration, ast.isBindingElement, ast.isClassDeclaration].some(is => is(node)));
   // Such a name is also that of a property: the one it is taken from, or the one it is given to.
   const isShorthand = node => ast.isBindingElement(node) || ast.isShorthandPropertyAssignment(node);
-  const isName = node => ast.isIdentifier(node) || (ast.isStringLiteral(node) && (ast.isElementAccessExpression(node.parent) || [node.parent.name, node.parent.propertyName].includes(node)));
+  const isName = node => ast.isIdentifier(node) || ast.isPrivateIdentifier(node) || (ast.isStringLiteral(node) && (ast.isElementAccessExpression(node.parent) || [node.parent.name, node.parent.propertyName].includes(node)));
   const isMember = node => ast.isPropertyAccessExpression(node) || (ast.isElementAccessExpression(node) && ast.isStringLiteral(node.argumentExpression));
   const isStore = node => ast.isBinaryExpression(node) && STORES.some(kind => node.operatorToken.kind === ast.SyntaxKind[kind]);
   const isType = node => ast.isTypeNode(node) && !ast.isExpressionWithTypeArguments(node);
@@ -41,7 +41,7 @@ async function functions(config) {
       })(api.createSourceFile(index, fs.readFileSync(index, "utf8")).sourceFile);
       checker.getSymbolAtLocation(tools).forEach((symbol, i) => {
         const id = idOf(symbol);
-        found.set(id, { id, name: `${alias}.${tools[i].text}`, hints: annotations[tools[i].text], uses: [] });
+        found.set(id, { id, name: `${alias}.${tools[i].text}`, hints: annotations[tools[i].text], uses: [], method: tools[i].text });
       });
     }
 
@@ -81,7 +81,8 @@ async function functions(config) {
         const name = last(node), id = idOf(symbolOf(name, symbols.get(name)));
         // Of the SDK's own methods, only start runs what it is called on.
         const isIdle = /\/holon-sh\//.test(id?.replace(/\/generated\/holon-sh\//, "/")) && name.text !== "start";
-        return [ran, [{ id, at: at(name), of: isIdle ? [] : of }]];
+        const use = { id, at: at(name), of: isIdle ? [] : of };
+        return symbols.get(name)?.flags & SymbolFlags.Accessor ? [[...ran, use], []] : [ran, [use]];
       };
       const add = (id, name, uses, rest) => {
         const each = found.get(id) ?? { id, name, uses: [] };

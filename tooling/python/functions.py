@@ -57,7 +57,14 @@ def is_described(
         last(ast.unparse(each).partition("[")[0])
         for each in [*of.bases, *node.decorator_list]
     }
-    return not given.isdisjoint({"Protocol", "abstractmethod"})
+    return "abstractmethod" in given or (
+        "Protocol" in given
+        and all(
+            isinstance(each, ast.Pass)
+            or isinstance(getattr(each, "value", None), ast.Constant)
+            for each in node.body
+        )
+    )
 
 
 class Module:
@@ -260,7 +267,9 @@ def tools(clients: dict[str, ast.Module]) -> None:
                 for tool, hints in ast.literal_eval(annotations).items():
                     if method := methods.get(package[1:], {}).get(tool):
                         id = f"holon.apps.Apps.{app}.{method}"
-                        add(id, f"{alias}.{tool}", []).update(hints=hints)
+                        add(id, f"{alias}.{tool}", []).update(
+                            hints=hints, method=method
+                        )
 
 
 def main(cache: Path) -> None:
