@@ -52,7 +52,6 @@ type HolonMetadata struct {
 	Requires  map[string]Requirement `json:"requires,omitempty" jsonschema:"Dependencies keyed by app name. In a project each is the project's app of that name, and {} is enough; {} also names an app the project does not declare that holon dev and holon deploy find on the installation. Outside a project, a published name and version or a url names the server."`
 	Bindings  []string               `json:"bindings,omitempty" jsonschema:"Apps this server receives runtime credentials and egress from through their bind and unbind tools, by app name."`
 	Egress    wire.Egress            `json:"egress,omitzero" jsonschema:"Outbound TCP destinations: DNS names or IP addresses; {NAME} is a non-secret input."`
-	Reach     wire.Reach             `json:"reach,omitempty" jsonschema:"How far the calls this server makes for a person go: without it, the apps it requires; person asks each person to let it act as them on any app they can use."`
 	WellKnown []string               `json:"wellKnown,omitempty" jsonschema:"Well-known URIs that an app mounted at / answers itself, by name: oauth-protected-resource is /.well-known/oauth-protected-resource. The installation answers the rest."`
 }
 
@@ -119,15 +118,14 @@ func (d *Descriptor) StreamableRemote() string {
 }
 
 func (d *Descriptor) Declare(runtime *wire.BuildRuntime) {
-	runtime.Icons, runtime.Egress, runtime.Reach, runtime.MayAct = d.Icons, d.Egress, d.Reach, nil
+	runtime.Icons, runtime.Egress, runtime.MayAct = d.Icons, d.Egress, nil
 	runtime.Requires = slices.Sorted(maps.Keys(d.Requires))
 	for _, name := range runtime.Requires {
 		if d.Requires[name].MayAct {
 			runtime.MayAct = append(runtime.MayAct, name)
 		}
 	}
-	runtime.Bindings = slices.Clone(d.Bindings)
-	slices.Sort(runtime.Bindings)
+	runtime.Bindings = slices.Sorted(slices.Values(d.Bindings))
 }
 
 func (d *Descriptor) ResolvePackage(runtime *wire.BuildRuntime, fromRegistry bool) (Package, error) {
@@ -194,9 +192,6 @@ func (d *Descriptor) Valid() (*Descriptor, error) {
 	if err := (wire.RegistryRef{Name: d.Name, Version: d.Version}).Validate(); err != nil {
 		return d, err
 	}
-	if d.Reach != "" && d.Reach != wire.ReachPerson {
-		return d, fmt.Errorf("sh.holon metadata: reach %q is not %q", d.Reach, wire.ReachPerson)
-	}
 	for name, ref := range d.Requires {
 		if !wire.ValidAppName(name) {
 			return d, fmt.Errorf("dependency name %q must produce a valid endpoint environment variable", name)
@@ -205,16 +200,8 @@ func (d *Descriptor) Valid() (*Descriptor, error) {
 			return d, fmt.Errorf("dependency %s: %w", name, err)
 		}
 	}
-	if len(d.Bindings) > 64 {
-		return d, errors.New("sh.holon metadata: bindings must contain at most 64 entries")
-	}
-	for i, name := range d.Bindings {
-		if !wire.ValidAppName(name) {
-			return d, fmt.Errorf("binding name %q must be a valid app name", name)
-		}
-		if slices.Contains(d.Bindings[:i], name) {
-			return d, fmt.Errorf("binding %s is listed twice", name)
-		}
+	if len(d.Bindings) > 64 || !wire.ValidAppNames(d.Bindings) {
+		return d, fmt.Errorf("sh.holon metadata: bindings %q must be at most 64 different, valid app names", d.Bindings)
 	}
 	return d, nil
 }

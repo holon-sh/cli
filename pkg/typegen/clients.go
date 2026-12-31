@@ -246,7 +246,7 @@ func (s slotFiles) write(name string, text *template.Template, data any) {
 }
 
 func parseTemplate(text string, literal func(any) string) *template.Template {
-	return template.Must(template.New("").Funcs(template.FuncMap{"literal": literal, "interface": interfaceName, "python": pythonName}).Parse(text))
+	return template.Must(template.New("").Funcs(template.FuncMap{"literal": literal, "interface": interfaceName}).Parse(text))
 }
 
 // interfaceName returns the name of an app's interface in TypeScript. No two aliases share one, because none has an

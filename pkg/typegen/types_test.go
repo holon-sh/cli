@@ -1084,7 +1084,7 @@ func main() {
 		sources               []Source
 	}{
 		{name: "constants", config: "var Shop = AppConfig{Requires: " + requires + "}"},
-		{name: "a computed URL", config: "var Shop = AppConfig{Requires: map[string]Requirement{hub: {URL: url()}}}\nfunc url() string { return host }", refused: "hugging-face: MCP URL must be"},
+		{name: "a computed URL", config: "var Shop = AppConfig{Requires: " + strings.Replace(requires, `"http://" + host`, "url()", 1) + "}\nfunc url() string { return host }", refused: "hugging-face: MCP URL must be"},
 		{name: "computed", config: computed, refused: "billing is not in Requires or Bindings"},
 		{name: "computed, with sources", config: computed, sources: []Source{
 			{Alias: "billing", Server: Endpoint(orders)}, {Alias: "hugging-face", Server: Endpoint(orders)}, {Alias: "incident-io", Server: Installed("incident-io")},

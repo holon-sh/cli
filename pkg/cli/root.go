@@ -307,15 +307,13 @@ func consumer(ctx context.Context, name, dir string, paths map[string]typegen.Pa
 	for _, arg := range servers {
 		source, err := typegen.ParseSource(arg)
 		path, isPath := source.Server.(typegen.Path)
-		replaced := slices.IndexFunc(declared, func(d typegen.Source) bool { return d.Declared && d.Alias == source.Alias })
-		own := replaced < 0 && isPath && clientutil.PathInside(path.Dir, c.Dir) && !typegen.ContractOnly(path.Dir)
+		replaces := func(d typegen.Source) bool { return d.Alias == source.Alias }
+		own := isPath && clientutil.PathInside(path.Dir, c.Dir) && !typegen.ContractOnly(path.Dir) && !slices.ContainsFunc(declared, replaces)
 		switch {
 		case err != nil:
 			return typegen.Consumer{}, fmt.Errorf("%s: %w", arg, err)
-		case replaced >= 0:
-			declared[replaced] = source
 		case !own:
-			c.Sources = append(c.Sources, source)
+			c.Sources, declared = append(c.Sources, source), slices.DeleteFunc(declared, replaces)
 		case named:
 			return typegen.Consumer{}, fmt.Errorf("%s: a project has one own server", arg)
 		default:

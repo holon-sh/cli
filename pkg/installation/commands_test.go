@@ -581,10 +581,9 @@ func TestServerJSONSchema(t *testing.T) {
 		{`"requires":{"orders":{"url":"https://orders.example/mcp"}}`, true},
 		{`"requires":{"orders":{"mayAct":true}}`, true}, {`"requires":{"orders":{}}`, true},
 		{`"requires":null`, true}, {`"requires":{},"egress":null`, false}, {`"requires":{},"unknown":true`, false},
-		{`"requires":{},"reach":"person"`, true}, {`"requires":{},"reach":"everyone"`, false},
 		{`"requires":{},"wellKnown":["oauth-protected-resource"]`, true}, {`"requires":{},"wellKnown":["oauth-protected-resource/mcp"]`, false},
 		{`"requires":{},"bindings":["postgres"]`, true}, {`"requires":{},"bindings":["Bad_Name"]`, false},
-		{`"requires":{},"bindings":["db","db"]`, false}, {`"binding":true`, false},
+		{`"requires":{},"bindings":["db","db"]`, false},
 	} {
 		var value any
 		ok(t, json.Unmarshal([]byte(`{"name":"io.github.acme/app","version":"1.0.0","packages":[],"_meta":{"other.publisher":{"custom":true},`+

@@ -129,7 +129,7 @@ func TestPackageInputRejections(t *testing.T) {
 	}
 }
 
-func TestDescriptorBindings(t *testing.T) {
+func TestParseDescriptor(t *testing.T) {
 	doc := func(holon string) []byte {
 		return []byte(`{"name":"com.example/app","version":"1.0.0","description":"App","_meta":{"` + PublisherMetadata + `":{"sh.holon":{` + holon + `}}}}`)
 	}
@@ -140,21 +140,23 @@ func TestDescriptorBindings(t *testing.T) {
 	for _, tc := range []struct {
 		name, holon  string
 		wantBindings []string
-		wantErr      bool
+		wantErr      string
 	}{
-		{"sorted bindings", `"requires":{"redis":{}},"bindings":["redis","postgres"]`, []string{"postgres", "redis"}, false},
-		{"invalid binding name", `"bindings":["Bad_Name"]`, nil, true},
-		{"duplicate binding", `"bindings":["db","db"]`, nil, true},
-		{"too many bindings", `"bindings":[` + strings.Join(tooMany, ",") + `]`, nil, true},
+		{"sorted bindings", `"requires":{"redis":{}},"bindings":["redis","postgres"]`, []string{"postgres", "redis"}, ""},
+		{"invalid binding name", `"bindings":["Bad_Name"]`, nil, "bindings"},
+		{"duplicate binding", `"bindings":["db","db"]`, nil, "bindings"},
+		{"too many bindings", `"bindings":[` + strings.Join(tooMany, ",") + `]`, nil, "bindings"},
+		{"removed setting", `"reach":"person"`, nil, "reach"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d, err := parseDescriptor(doc(tc.holon), true)
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("parseDescriptor = %v, want err=%t", err, tc.wantErr)
-			}
-			if tc.wantErr {
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("parseDescriptor = %v, want an error containing %q", err, tc.wantErr)
+				}
 				return
 			}
+			testfiles.OK(t, err)
 			var rt protocol.BuildRuntime
 			d.Declare(&rt)
 			if !slices.Equal(rt.Bindings, tc.wantBindings) {

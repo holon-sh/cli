@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
@@ -467,41 +466,25 @@ func TestBindings(t *testing.T) {
 	root := tempDir(t)
 	t.Chdir(root)
 	testfiles.Write(t, root, map[string]string{
-		"holon.yaml":       "apps:\n- {name: db, path: db, mount: /db}\n- {name: orders, path: orders}\n- {name: consumer, path: consumer}\n",
+		"holon.yaml":       "apps:\n- {name: db, path: db, mount: /db}\n- {name: cache, path: cache}\n- {name: orders, path: orders}\n- {name: consumer, path: consumer}\n",
 		"db/server.py":     bindingServer,
+		"cache/server.py":  bindingServer,
 		"orders/server.py": pythonServer,
 	})
-	for _, tc := range []struct {
-		name, uses, wantErr string
-		clients             []string
-	}{
-		{"an app only under bindings", `"requires":{"orders":{}},"bindings":["db"]`, "", []string{"orders"}},
-		{"an app in both lists", `"requires":{"db":{},"orders":{}},"bindings":["db"]`, "", []string{"db", "orders"}},
-		{"an app without bind", `"bindings":["orders"]`, "orders has no bind tool; list it under requires to call it", nil},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			consumer := filepath.Join(root, "consumer")
-			testfiles.OK(t, os.RemoveAll(consumer))
-			writeCaller(t, consumer, "consumer", tc.uses)
-			if tc.wantErr != "" {
-				for _, args := range [][]string{{"check"}, {"types", "check"}, {"types", "generate"}} {
-					runFails(t, tc.wantErr, args...)
-				}
-				return
-			}
-			run(t, false, "types", "generate")
-			var clients []string
-			for _, app := range []string{"db", "orders"} {
-				if clientFor(consumer, app) {
-					clients = append(clients, app)
-				}
-			}
-			if types := testfiles.Read(t, consumer, "generated/holon-sh/index.d.mts"); !slices.Equal(clients, tc.clients) || !strings.Contains(types, "readonly STORE_URL: string;") {
-				t.Fatalf("clients of %v, want %v and the values of db: %s", clients, tc.clients, types)
-			}
-			run(t, false, "types", "check")
-		})
+	consumer := filepath.Join(root, "consumer")
+	writeCaller(t, consumer, "consumer", `"bindings":["orders"]`)
+	for _, args := range [][]string{{"check"}, {"types", "check"}, {"types", "generate"}} {
+		runFails(t, "orders has no bind tool; list it under requires to call it", args...)
 	}
+	testfiles.Write(t, consumer, map[string]string{"server.py": serverOf("consumer", `"requires":{"db":{},"orders":{}},"bindings":["cache","db"]`)})
+	run(t, false, "types", "generate")
+	if clientFor(consumer, "cache") || !clientFor(consumer, "db") || !clientFor(consumer, "orders") {
+		t.Error("want clients of only the apps under requires")
+	}
+	if types := testfiles.Read(t, consumer, "generated/holon-sh/index.d.mts"); strings.Count(types, "readonly STORE_URL: string;") != 2 {
+		t.Errorf("want the values of both bindings: %s", types)
+	}
+	run(t, false, "types", "check")
 }
 
 func TestCheckRejectsMissingMcpServerPackage(t *testing.T) {
