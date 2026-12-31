@@ -489,7 +489,7 @@ asyncio.run(main())
 		`    order: Inputs.orders.get_order = {"order": "1"}`, `    await apps.orders.attach(receipt={"id": "1", "mimeType": "text/plain", "size": 4})`,
 		`    data_store.GLOBAL_URL`, `    from holon.apps import unnamed`,
 	)
-	says(t, output, "[comparison-overlap]")
+	says(t, output, `left operand type: "Literal['paid', 'refunded']`)
 	ok(t, must(Prepare(t.Context(), []Consumer{{Name: "till", Alias: "shop", Dir: app, Targets: []string{TargetPy}, ServerUnread: true}}, Options{}))(t).WriteClients("till", app))
 	must(ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{}))(t)
 }
