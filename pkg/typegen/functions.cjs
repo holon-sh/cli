@@ -44,7 +44,7 @@ async function functions(config) {
       })(api.createSourceFile(index, fs.readFileSync(index, "utf8")).sourceFile);
       checker.getSymbolAtLocation(tools).forEach((symbol, i) => {
         const id = idOf(symbol);
-        found.set(id, { id, name: `${alias}.${tools[i].text}`, hints: annotations[tools[i].text], uses: [], });
+        found.set(id, { id, name: `${alias}.${tools[i].text}`, hints: annotations[tools[i].text], uses: [] });
         members[tools[i].text] = id;
       });
       found.set(slot, { id: slot, name: alias, uses: [], members });
