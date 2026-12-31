@@ -779,10 +779,10 @@ func TestResolveDocumentReadsCommittedContracts(t *testing.T) {
 		want                  string
 	}{
 		{name: "a nested Python server entry", source: "nested/src/server.py", runtime: "python", files: map[string]string{"nested/src/server.py": pythonProvider, "nested/server.json": descriptor}, want: "read"},
-		{name: "a named Python entry", source: "nested/src/main.py", runtime: "python", files: map[string]string{"nested/src/main.py": "from src.app import server\n", "nested/src/app.py": pythonProvider, "nested/server.json": descriptor}, want: "read"},
-		{name: "one of two servers", source: "app.py", runtime: "python", files: map[string]string{"app.py": pythonProvider, "server.py": pythonProvider, "server.json": descriptor}, want: "read"},
-		{name: "a file that is not code", source: "notes.txt", files: map[string]string{"notes.txt": ""}, want: "name a .py, .ts, .js or .go file"},
-		{name: "a Python entry in a folder with a dot", source: "v1.0/main.py", files: map[string]string{"v1.0/main.py": "", "server.json": descriptor}, want: "Python imports v1.0/main.py as a module"},
+		{name: "a named entry that imports the server", source: "nested/src/main.py", runtime: "python", files: map[string]string{"nested/src/app.py": pythonProvider, "nested/src/main.py": "from src.app import server\n", "nested/server.json": descriptor}, want: "read"},
+		{name: "a named entry beside another", source: "app.py", runtime: "python", files: map[string]string{"app.py": pythonProvider, "server.py": pythonProvider, "server.json": descriptor}, want: "read"},
+		{name: "a file that cannot be an entry", source: "notes.txt", files: map[string]string{"notes.txt": "", "server.json": descriptor}, want: "name a .py, .ts, .js or .go file"},
+		{name: "a Python entry that no import can name", source: "v1.0/main.py", files: map[string]string{"v1.0/main.py": "", "server.json": descriptor}, want: "Python imports v1.0/main.py as a module"},
 		{name: "a folder with a requirements.txt", source: "orders", runtime: "python", files: map[string]string{"orders/requirements.txt": "mcp\n", "orders/src/server.py": "from src.helper import server\n", "orders/src/helper.py": helper}, want: "read"},
 		{name: "the entry of a folder with a requirements.txt", source: "orders/src/server.py", runtime: "python", files: map[string]string{"orders/requirements.txt": "mcp\n", "orders/src/server.py": "from src.helper import server\n", "orders/src/helper.py": helper}, want: "read"},
 		{name: "the entry of a folder with a requirements.txt below a pyproject.toml", source: "orders/src/server.py", runtime: "python", files: map[string]string{"pyproject.toml": "", "orders/requirements.txt": "mcp\n", "orders/src/server.py": "from src.helper import server\n", "orders/src/helper.py": helper}, want: "read"},
