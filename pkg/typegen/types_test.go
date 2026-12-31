@@ -1096,7 +1096,7 @@ import (
 type AppConfig struct { Requires map[string]struct{}; Bindings []string }
 var config = AppConfig{Requires: map[string]struct{}{"orders": {}}, Bindings: []string{"data-store"}}
 func total(ctx context.Context, _ *mcp.CallToolRequest, in orders.LookupInput) (*mcp.CallToolResult, any, error) {
-	order, err := orders.Client{}.Lookup(ctx, orders.LookupInput{Id: datastore.STORE_URL()})
+	order, err := orders.Client{}.Lookup(ctx, orders.LookupInput{ID: datastore.STORE_URL()})
 	return nil, order, err
 }
 func main() {
