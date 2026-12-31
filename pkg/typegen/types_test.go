@@ -515,26 +515,27 @@ func main() {
 	}
 	client, err := orders.Connect(context.Background())
 	if err != nil { log.Fatal(err) }
-	order, err := client.GetOrder(context.Background(), orders.GetOrderInput{Id: "1"})
+	order, err := client.GetOrder(context.Background(), orders.GetOrderInput{ID: "1"})
 	attach := orders.AttachInput{Receipt: files.Reader("", "text/plain", 4, strings.NewReader("paid"))}
 	var _ files.File = attach.Receipt
 	paid, failed := orders.Client{}.Attach(context.Background(), attach)
-	ids, idsErr := orders.Client{}.Ids(context.Background(), orders.IdsInput{})
+	ids, idsErr := orders.Client{}.IDs(context.Background(), orders.IDsInput{})
 	syncErr := client.Sync(context.Background(), orders.SyncInput{})
-	fmt.Println(order.Caller != "", err, len(petshop.Tools), paid.Id, failed, ids, idsErr, syncErr)
+	fmt.Println(order.Caller != "", err, len(petshop.Tools), paid.ID, failed, ids, idsErr, syncErr)
 	for _, answer := range []string{`+"`"+`{"isError":true,"content":[{"type":"text","text":"Sign in first."}]}`+"`"+`, `+"`"+`{"resultType":"input_required","inputRequests":{"connect":{"method":"elicitation/create","params":{"mode":"url","message":"Connect your account.","url":"https://orders.example/connect","elicitationId":"1"}}}}`+"`"+`} {
 		result := new(mcp.CallToolResult)
 		if err := json.Unmarshal([]byte(answer), result); err != nil { log.Fatal(err) }
 		fmt.Println(errors.AsType[*holon.ToolError](error(&orders.Error{Tool: "sync", Result: result})))
 	}
-	_, renamed := orders.Client{Caller: answer{"actor": "me"}}.GetOrder(context.Background(), orders.GetOrderInput{Id: "1"})
-	_, extraNum := orders.Client{Caller: answer{"caller": "me", "added": json.Number("1e400")}}.GetOrder(context.Background(), orders.GetOrderInput{Id: "1"})
-	_, null := orders.Client{Caller: answer{"caller": nil}}.GetOrder(context.Background(), orders.GetOrderInput{Id: "1"})
-	_, missingList := orders.Client{Caller: answer{"ids": nil}}.Ids(context.Background(), orders.IdsInput{})
-	_, nullItem := orders.Client{Caller: answer{"result": []any{nil}}}.Ids(context.Background(), orders.IdsInput{})
-	_, nullList := orders.Client{Caller: answer{"result": nil}}.Ids(context.Background(), orders.IdsInput{})
-	_, nested := petshop.Client{Caller: answer{"name": "Rex", "friends": []answer{{}}}}.GetPet(context.Background(), petshop.GetPetInput{Id: "1"})
-	fmt.Println(renamed != nil, extraNum == nil, null != nil, strings.Contains(fmt.Sprint(missingList), "ids.result"), strings.Contains(fmt.Sprint(nullItem), "ids.result"), nullList == nil, nested != nil)
+	_, renamed := orders.Client{Caller: answer{"actor": "me"}}.GetOrder(context.Background(), orders.GetOrderInput{ID: "1"})
+	_, extraNum := orders.Client{Caller: answer{"caller": "me", "added": json.Number("1e400")}}.GetOrder(context.Background(), orders.GetOrderInput{ID: "1"})
+	_, unlisted := orders.Client{Caller: answer{"caller": "me", "status": "sold"}}.GetOrder(context.Background(), orders.GetOrderInput{ID: "1"})
+	_, null := orders.Client{Caller: answer{"caller": nil}}.GetOrder(context.Background(), orders.GetOrderInput{ID: "1"})
+	_, missingList := orders.Client{Caller: answer{"ids": nil}}.IDs(context.Background(), orders.IDsInput{})
+	_, nullItem := orders.Client{Caller: answer{"result": []any{nil}}}.IDs(context.Background(), orders.IDsInput{})
+	_, nullList := orders.Client{Caller: answer{"result": nil}}.IDs(context.Background(), orders.IDsInput{})
+	_, nested := petshop.Client{Caller: answer{"name": "Rex", "friends": []answer{{}}}}.GetPet(context.Background(), petshop.GetPetInput{ID: "1"})
+	fmt.Println(renamed != nil, unlisted != nil, extraNum == nil, null != nil, strings.Contains(fmt.Sprint(missingList), "ids.result"), strings.Contains(fmt.Sprint(nullItem), "ids.result"), nullList == nil, nested != nil)
 	if err := errors.Join(os.Setenv("STORE_URL", "postgres://shop"), os.Setenv("GLOBAL_URL", "postgres://global")); err != nil { log.Fatal(err) }
 	_, bound := global.Client{Caller: answer{"env": answer{}}}.Bind(context.Background(), global.BindInput{})
 	fmt.Println(datastore.STORE_URL(), global.GLOBAL_URL(), bound)
@@ -547,7 +548,7 @@ func main() {
 	if IsFile(filepath.Join(app, "holon/datastore/client.go")) {
 		t.Fatal("an app that is only bound has a client")
 	}
-	runs(t, app, orders, "true <nil> 1 paid <nil> [1] <nil> <nil>\nSign in first. true\nsync: input required: Connect your account. https://orders.example/connect true\ntrue true true true true true true\npostgres://shop postgres://global <nil>", "go", "run", "./server", "call")
+	runs(t, app, orders, "true <nil> 1 paid <nil> [1] <nil> <nil>\nSign in first. true\nsync: input required: Connect your account. https://orders.example/connect true\ntrue true true true true true true true\npostgres://shop postgres://global <nil>", "go", "run", "./server", "call")
 	server := Path{Dir: filepath.Join(app, "server")}
 	doc := must(ResolveDocument(t.Context(), Source{Server: server}, Options{}))(t)
 	if len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "sell" {
@@ -782,6 +783,9 @@ func TestGoFunctions(t *testing.T) {
 	namedLikePackages := must(NewDocument(&Metadata{Identity: Identity{"example.com/sizes", "1.0.0"}, Schema: &Contract{Tools: []Tool{{
 		Name: "sizes", Input: json.RawMessage(`{"type":"object"}`), Returns: "value",
 		Output: json.RawMessage(`{"type":"object","properties":{"result":{"type":"object","properties":{"files.total":{"type":"integer"},"json.total":{"type":"integer"}}}},"required":["result"]}`),
+	}, {
+		Name: "now", Input: json.RawMessage(`{"type":"object"}`), Returns: "value",
+		Output: json.RawMessage(`{"type":"object","properties":{"result":{"type":"string","format":"date-time"}},"required":["result"]}`),
 	}}}}))(t)
 	extra := &preparedConsumer{Name: "shop"}
 	extraMeta := &Metadata{Identity: Identity{"example.com/shop", "1.0.0"}, Requires: map[string]string{"eventsonly": eventOnly.Digest, "sizes": namedLikePackages.Digest}}
@@ -802,12 +806,12 @@ func run(ctx context.Context) error {
 	if err != nil { return err }
 	export, err := started.Result(ctx)
 	state, err := rep.ExportOrdersTask(started.ID()).Status(ctx)
-	fmt.Println(export.Url, state.Status == holon.TaskWorking, err, started.Cancel(ctx))
+	fmt.Println(export.URL, state.Status == holon.TaskWorking, err, started.Cancel(ctx))
 	for orders, err := range rep.WatchOrders(ctx, reports.OrdersInput{Store: "sf"}) {
 		var ids []string = orders
 		fmt.Println(ids, err)
 	}
-	if err := rep.Pack(ctx, reports.PackInput{Id: "1"}); err != nil { return err }
+	if err := rep.Pack(ctx, reports.PackInput{ID: "1"}); err != nil { return err }
 	packSince, err := rep.PackNow(ctx, reports.PackEventInput{})
 	if err != nil { return err }
 	for ev, err := range rep.SubscribePack(ctx, reports.PackEventInput{}, packSince) {
