@@ -290,7 +290,6 @@ type heldSource struct {
 	page                      bool   // whether the pod was asked for the page
 	mount                     string // where the pod was asked to serve it
 	files, pageFiles, started string
-	refused                   bool // whether the pod runs it and yet says what is wrong with it, or that it was not checked
 }
 
 type sessionRead struct {
@@ -756,9 +755,16 @@ func (d *devLoop) read(ctx context.Context, name string) (next heldContract) {
 	if next.served, next.err = d.manager.appContract(ctx, d.session.Name, name); next.err == nil {
 		next.document, next.err = next.served.Document(name)
 	}
-	if app := d.local(name); app != nil && next.err == nil {
-		next.err = d.check(ctx, *app, next.served)
+	app := d.local(name)
+	if app == nil || next.err != nil {
+		return next
 	}
+	findings, err := next.served.Check(app.resolved.descriptor, app.resolved.Access.Tools)
+	if err == nil {
+		d.output.findings(app.Name, findings)
+		_, err = d.clients(ctx, *app, next.served)
+	}
+	next.err = err
 	return next
 }
 
@@ -769,15 +775,6 @@ func (d *devLoop) recordContract(name string, next heldContract) (changed bool) 
 	}
 	d.contracts[name] = next
 	return !reflect.DeepEqual(next.served, last.served)
-}
-
-func (d *devLoop) check(ctx context.Context, app manifestApp, served *typegen.Served) error {
-	findings, err := served.Check(app.resolved.descriptor, app.resolved.Access.Tools)
-	if err == nil {
-		d.output.findings(app.Name, findings)
-		_, err = d.clients(ctx, app, served)
-	}
-	return err
 }
 
 func (d *devLoop) clients(ctx context.Context, app manifestApp, own *typegen.Served) (*typegen.Prepared, error) {
@@ -857,8 +854,8 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 		return false, err
 	}
 	last := d.sent[app.Name]
-	next := heldSource{page: wantPage, mount: mount, files: appDigest, pageFiles: pageDigest, started: last.started, refused: last.refused}
-	if next == last && !last.refused {
+	next := heldSource{page: wantPage, mount: mount, files: appDigest, pageFiles: pageDigest, started: last.started}
+	if next == last {
 		return false, nil
 	}
 	// Neither the app's contract nor its hook depends on what only the page is made from.
@@ -868,11 +865,16 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	if pageOnly {
 		status = "updating page"
 	}
-	opts := syncOptions{
-		page:           wantPage,
-		mount:          mount,
-		hook:           len(steps.Hook) != 0 && !pageOnly && last.started != fp,
-		waitCheckpoint: !d.attached,
+	query := url.Values{}
+	if mount != "" {
+		query.Set("mount", mount)
+	}
+	for option, wanted := range map[string]bool{
+		"page": wantPage, "hook": len(steps.Hook) != 0 && !pageOnly && last.started != fp, "waitCheckpoint": !d.attached,
+	} {
+		if wanted {
+			query.Set(option, "1")
+		}
 	}
 	next.started = fp
 	archive, err := packSourceArchive(ctx, files, true)
@@ -883,9 +885,9 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 
 	d.output.building(app.Name, status)
 	delete(d.sent, app.Name)
-	reply, err := d.syncApp(ctx, app.Name, archive, opts)
+	reply, err := d.syncApp(ctx, app.Name, archive, query)
 	if err != nil {
-		if targets, _ := typegen.DeclaredTargets(userDir); own == d.contracts[app.Name].served && opts.page && opts.mount == "" && last.started != fp && slices.Contains(targets, typegen.TargetUI) {
+		if targets, _ := typegen.DeclaredTargets(userDir); own == d.contracts[app.Name].served && wantPage && mount == "" && last.started != fp && slices.Contains(targets, typegen.TargetUI) {
 			_, alone := d.reloadApp(ctx, app, nil)
 			if _, runs := d.sent[app.Name]; !runs {
 				err = alone
@@ -893,13 +895,13 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 		}
 		return !pageOnly, err
 	}
-	next.refused = reply.Error != ""
-	d.sent[app.Name] = next
-	if next.refused {
-		return !pageOnly, &httpError{Message: reply.Error, Output: reply.Output}
+	if reply.Error != "" {
+		next.pageFiles = "" // The app runs. The next build sends it again, as if only its page had changed, to have it checked.
+		err = &httpError{Message: reply.Error, Output: reply.Output}
 	}
+	d.sent[app.Name] = next
 	_, _ = io.WriteString(d.output.logs(), reply.Output)
-	return !pageOnly, nil
+	return !pageOnly, err
 }
 
 type sourceFile struct {
@@ -1160,23 +1162,18 @@ func packSourceArchive(ctx context.Context, files map[string]sourceFile, include
 	return archive, nil
 }
 
-type syncOptions struct {
-	page, hook, waitCheckpoint bool
-	mount                      string
-}
-
-func (d *devLoop) syncApp(ctx context.Context, app string, archive packedArchive, opts syncOptions) (runtimecontract.SyncReply, error) {
+func (d *devLoop) syncApp(ctx context.Context, app string, archive packedArchive, query url.Values) (runtimecontract.SyncReply, error) {
 	defer d.output.measure(app, "sync")()
-	reply, err := d.manager.postSync(ctx, d.session.Name, app, archive, opts)
+	reply, err := d.manager.postSync(ctx, d.session.Name, app, archive, query)
 	if failure, ok := errors.AsType[*httpError](err); ok &&
 		failure.StatusCode == http.StatusServiceUnavailable &&
 		failure.Code != "storage_exhausted" {
-		return d.manager.postSync(ctx, d.session.Name, app, archive, opts)
+		return d.manager.postSync(ctx, d.session.Name, app, archive, query)
 	}
 	return reply, err
 }
 
-func (m *Client) postSync(ctx context.Context, session, app string, archive packedArchive, opts syncOptions) (runtimecontract.SyncReply, error) {
+func (m *Client) postSync(ctx context.Context, session, app string, archive packedArchive, query url.Values) (runtimecontract.SyncReply, error) {
 	token, err := m.bearerToken(ctx, m.console)
 	if err != nil {
 		return runtimecontract.SyncReply{}, err
@@ -1186,23 +1183,7 @@ func (m *Client) postSync(ctx context.Context, session, app string, archive pack
 		return runtimecontract.SyncReply{}, err
 	}
 	defer func() { _ = body.Close() }()
-	q := url.Values{}
-	if opts.page {
-		q.Set("page", "1")
-	}
-	if opts.mount != "" {
-		q.Set("mount", opts.mount)
-	}
-	if opts.hook {
-		q.Set("hook", "1")
-	}
-	if opts.waitCheckpoint {
-		q.Set("waitCheckpoint", "1")
-	}
-	endpoint := m.console + path.Join(protocol.APIPathSessions, session, "apps", app, "source")
-	if encoded := q.Encode(); encoded != "" {
-		endpoint += "?" + encoded
-	}
+	endpoint := m.console + path.Join(protocol.APIPathSessions, session, "apps", app, "source") + "?" + query.Encode()
 	var reply runtimecontract.SyncReply
 	return reply, m.send(ctx, http.MethodPost, endpoint, token, runtimecontract.SourceMediaType, body, archive.Size, 5*time.Minute, maxHTTPBody, &reply)
 }

@@ -382,7 +382,7 @@ await close();
 			put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"module":"NodeNext","rootDir":"src","outDir":"dist"},`+tc.project+`}`)
 			put(t, app, "hooks/pre-deploy.ts", tc.hook)
 			var out bytes.Buffer
-			if err := appcheck.Run(t.Context(), app, "node", appcheck.Spec{Language: "typescript"}, nil, &out, &out); !strings.HasPrefix(out.String(), tc.want) || (err == nil) != (tc.want == "") {
+			if err := appcheck.Run(t.Context(), app, appcheck.Spec{Checker: appcheck.TSC, Program: "node"}, nil, &out, &out); !strings.HasPrefix(out.String(), tc.want) || (err == nil) != (tc.want == "") {
 				t.Errorf("%s under %s = %v\n%s", tc.hook, tc.project, err, &out)
 			}
 		}

@@ -2,12 +2,10 @@ package appcheck
 
 import (
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -17,19 +15,23 @@ import (
 )
 
 func TestInImage(t *testing.T) {
-	const python = "/opt/holon/tools/mypy/bin/python"
+	project := func(files ...string) map[string]string {
+		of := map[string]string{"package.json": "{}"}
+		for _, name := range files {
+			of[name] = "{}"
+		}
+		return of
+	}
 	for _, tc := range []struct {
-		name    string
-		files   map[string]string
-		program string
-		want    []string // arguments in a row
-		not     string
+		name  string
+		files map[string]string
+		want  string // the end of the command, which has what depends on the app
 	}{
-		{"Python in an environment that is a link", map[string]string{"pyproject.toml": "[project]\nname = \"a\"\n", "uv.lock": "version = 1\n", "src/server.py": "", "hooks/pre-deploy.py": ""}, python, []string{"src/server.py", "hooks/pre-deploy.py"}, ""},
-		{"TypeScript as its project says", map[string]string{"package.json": "{}", "server.ts": "", "tsconfig.json": "{}"}, "node", []string{"--", "tsc", "--noEmit"}, "server.ts"},
-		{"TypeScript with its hooks", map[string]string{"package.json": "{}", "server.ts": "", "tsconfig.json": "{}", "hooks/pre-deploy.ts": ""}, "node", []string{"--", "hooks", "hooks/pre-deploy.ts"}, "server.ts"},
-		{"TypeScript without a project", map[string]string{"package.json": "{}", "server.ts": "", "hooks/pre-deploy.ts": ""}, "node", []string{"server.ts", "hooks/pre-deploy.ts"}, "hooks"},
-		{"Go", map[string]string{"go.mod": "module a\n", "server.go": "package main\n"}, "go", []string{"vet", "-trimpath", "./..."}, ""},
+		{"Python in an environment that is a link", map[string]string{"pyproject.toml": "[project]\nname = \"a\"\n", "uv.lock": "version = 1\n", "src/server.py": "", "hooks/pre-deploy.py": ""}, " src/server.py hooks/pre-deploy.py"},
+		{"TypeScript as its project says", project("server.ts", "tsconfig.json"), " -- hooks"},
+		{"TypeScript with its hooks", project("server.ts", "tsconfig.json", "hooks/pre-deploy.ts"), " -- hooks hooks/pre-deploy.ts"},
+		{"TypeScript without a project", project("server.ts", "hooks/pre-deploy.ts"), " --allowImportingTsExtensions server.ts hooks/pre-deploy.ts"},
+		{"Go", map[string]string{"go.mod": "module a\n", "server.go": "package main\n"}, "go vet -trimpath ./..."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir, environment := t.TempDir(), t.TempDir()
@@ -38,13 +40,10 @@ func TestInImage(t *testing.T) {
 			testfiles.OK(t, os.Symlink(environment, filepath.Join(dir, ".venv")))
 			r, err := recipe.Read(os.DirFS(dir), recipe.Development)
 			testfiles.OK(t, err)
-			program, spec := inImage(dir, r)
-			args := arguments(dir, spec, "cache")
-			if program != tc.program || !strings.Contains(strings.Join(args, "\n")+"\n", strings.Join(tc.want, "\n")+"\n") || tc.not != "" && slices.Contains(args, tc.not) {
-				t.Fatalf("%s %q, want %s with %q and without %q", program, args, tc.program, tc.want, tc.not)
-			}
-			if version := slices.Index(args, "--python-version"); program == python && (version < 0 || args[version+1] != "3.13") {
-				t.Fatalf("%q, want the Python version of the app's environment", args)
+			spec := inImage(dir, r)
+			command := strings.Join(append([]string{spec.Program}, arguments(dir, spec, "cache")...), " ")
+			if !strings.HasSuffix(command, tc.want) || spec.Checker == Mypy && !strings.Contains(command, " --python-version 3.13 ") {
+				t.Fatalf("%s, want %s", command, tc.want)
 			}
 		})
 	}
@@ -55,54 +54,46 @@ func TestRunKeepsNothingOfTheAppInItsCache(t *testing.T) {
 	if err != nil || exec.Command(python, "-m", "mypy", "--version").Run() != nil {
 		t.Skip("mypy is not installed")
 	}
-	version, err := exec.Command(python, "-c", "import sys; print('%d.%d' % sys.version_info[:2])").Output()
-	testfiles.OK(t, err)
 	dir, cache := t.TempDir(), t.TempDir()
-	check := func(version, server, helper string) error {
-		testfiles.Write(t, dir, map[string]string{"server.py": server, "helper.py": helper})
-		var out strings.Builder
-		spec := Spec{Language: "python", Entry: "server.py", PythonExecutable: python, PythonVersion: version, Cache: cache}
-		err := Run(t.Context(), dir, python, spec, nil, &out, &out)
-		if err != nil {
-			err = fmt.Errorf("%w: %s", err, &out)
+	const uses, helper, stub = "from helper import helper\n\nx: int = helper()\n", "def helper() -> int:\n    a = 1\n    return a\n", "def helper() -> int: ...\n"
+	for _, tc := range []struct {
+		name, version, server, helper, stub string
+		refused                             bool
+	}{
+		{"right", "3.14", uses, helper, "", false},
+		{"wrong, and as long", "3.14", uses, strings.ReplaceAll(helper, "int", "str"), "", true},
+		{"right again", "3.14", uses, helper, "", false},
+		{"a file that it no longer imports", "3.14", "x = 1\n", "def (", "", false},
+		{"another version", "3.13", uses, helper, "", false},
+		{"a stub", "3.13", uses, "", stub, false},
+		{"a wrong stub, as long", "3.13", uses, "", strings.ReplaceAll(stub, "int", "str"), true},
+	} {
+		for name, text := range map[string]string{"server.py": tc.server, "helper.py": tc.helper, "helper.pyi": tc.stub} {
+			_ = os.Remove(filepath.Join(dir, name))
+			if text != "" {
+				testfiles.Write(t, dir, map[string]string{name: text})
+				testfiles.OK(t, os.Chtimes(filepath.Join(dir, name), time.Unix(1, 0), time.Unix(1, 0)))
+			}
 		}
-		return err
-	}
-	current := strings.TrimSpace(string(version))
-	const uses, helper = "from helper import helper\n\nx: int = helper()\n", "def helper() -> int:\n    a = 1\n    return a\n"
-	testfiles.OK(t, check(current, uses, helper))
-	if err, refused := check(current, uses, strings.ReplaceAll(helper, "int", "str")), Refusal(""); !errors.As(err, &refused) || refused != "mypy found errors" {
-		t.Fatalf("check = %v, want a refusal", err)
-	}
-	testfiles.OK(t, check(current, uses, helper))
-	testfiles.OK(t, check(current, "x = 1\n", "def ("))
-	testfiles.OK(t, check("3.13", uses, helper))
-
-	stub := filepath.Join(dir, "helper.pyi")
-	testfiles.OK(t, os.Remove(filepath.Join(dir, "helper.py")))
-	for _, tc := range []struct{ returns, want string }{{"int", ""}, {"str", "mypy found errors"}} {
-		testfiles.Write(t, dir, map[string]string{"helper.pyi": "def helper() -> " + tc.returns + ": ...\n"})
-		testfiles.OK(t, os.Chtimes(stub, time.Unix(1, 0), time.Unix(1, 0)))
-		err := Run(t.Context(), dir, python, Spec{Language: "python", Entry: "server.py", PythonExecutable: python, PythonVersion: "3.13", Cache: cache}, nil, io.Discard, io.Discard)
-		if (err == nil) != (tc.want == "") || err != nil && err.Error() != tc.want {
-			t.Fatalf("a stub that returns %s: %v, want %q", tc.returns, err, tc.want)
+		var out strings.Builder
+		err := Run(t.Context(), dir, Spec{Checker: Mypy, Program: python, PythonVersion: tc.version, Entry: "server.py", Cache: cache}, nil, &out, &out)
+		if _, refused := errors.AsType[Refusal](err); refused != tc.refused || !refused && err != nil {
+			t.Errorf("%s: %v\n%s", tc.name, err, &out)
 		}
 	}
 }
 
 func TestRunTellsAKilledCheckerFromARefusal(t *testing.T) {
-	bin, app := t.TempDir(), t.TempDir()
-	testfiles.Write(t, bin, map[string]string{"go": "#!/bin/sh\nkill -9 $$\n"})
-	testfiles.OK(t, os.Chmod(filepath.Join(bin, "go"), 0o755))
+	app := t.TempDir()
 	testfiles.Write(t, app, map[string]string{
-		"package.json":                         "{}",
-		"node_modules/typescript/package.json": `{"name":"typescript","bin":{"tsc":"tsc.js"}}`,
-		"node_modules/typescript/tsc.js":       `process.kill(process.pid, "SIGKILL"); setTimeout(() => {}, 1e4);`,
+		"go": "#!/bin/sh\nkill -9 $$\n", "package.json": "{}", "node_modules/typescript/package.json": `{"name":"typescript","bin":{"tsc":"tsc.js"}}`,
+		"node_modules/typescript/tsc.js": `process.kill(process.pid, "SIGKILL"); setTimeout(() => {}, 1e4);`,
 	})
-	for language, program := range map[string]string{"go": filepath.Join(bin, "go"), "typescript": "node"} {
-		err := Run(t.Context(), app, program, Spec{Language: language}, nil, io.Discard, io.Discard)
+	testfiles.OK(t, os.Chmod(filepath.Join(app, "go"), 0o755))
+	for _, spec := range []Spec{{Checker: GoVet, Program: filepath.Join(app, "go")}, {Checker: TSC, Program: "node"}} {
+		err := Run(t.Context(), app, spec, nil, io.Discard, io.Discard)
 		if _, refused := errors.AsType[Refusal](err); err == nil || refused {
-			t.Errorf("%s: check = %v, want an error that is no refusal", language, err)
+			t.Errorf("%s: check = %v, want an error that is no refusal", spec.Checker, err)
 		}
 	}
 }

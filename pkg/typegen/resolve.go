@@ -674,28 +674,29 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 	}
 	slices.Sort(languages)
 	for _, language := range slices.Compact(languages) {
-		var program string
+		var spec appcheck.Spec
 		switch language {
 		case "go":
-			program = "go"
-			if err := checkGoMod(ctx, program, dir, ""); err != nil {
+			spec = appcheck.Spec{Checker: appcheck.GoVet, Program: "go"}
+			if err := checkGoMod(ctx, spec.Program, dir, ""); err != nil {
 				return err
 			}
 		case "typescript":
+			spec.Checker = appcheck.TSC
 			if findUp(dir, "tsconfig.json") == "" {
 				return fmt.Errorf("%s: no tsconfig.json here or in a parent directory; checking a project needs one", dir)
 			}
 		case "python":
-			program = pythonEnvironment(dir)
+			spec = appcheck.Spec{Checker: appcheck.Mypy, Program: pythonEnvironment(dir)}
 		}
-		if program == "" {
+		if spec.Program == "" {
 			found, err := typeLanguages[language].localProgram(ctx)
 			if err != nil {
 				return err
 			}
-			program = found.program
+			spec.Program = found.program
 		}
-		if err := appcheck.Run(ctx, dir, program, appcheck.Spec{Language: language}, append(os.Environ(), hermetic...), o.Stdout, o.Stderr); err != nil {
+		if err := appcheck.Run(ctx, dir, spec, append(os.Environ(), hermetic...), o.Stdout, o.Stderr); err != nil {
 			return fmt.Errorf("%s does not type-check against its typed contracts: %w", filepath.Base(dir), err)
 		}
 	}
@@ -1207,8 +1208,6 @@ func (p *Prepared) consumer(name string) *preparedConsumer {
 	}
 	return nil
 }
-
-func (p *Prepared) Documents() map[string]*Document { return maps.Clone(p.documents) }
 
 func (p *Prepared) Metadata() map[string]*Metadata {
 	result := map[string]*Metadata{}

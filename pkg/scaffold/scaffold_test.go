@@ -100,7 +100,7 @@ func TestGreet(t *testing.T) {
 				})
 				tsc := func() (string, error) {
 					var out bytes.Buffer
-					err := appcheck.Run(t.Context(), dir, "node", appcheck.Spec{Language: "typescript"}, nil, &out, &out)
+					err := appcheck.Run(t.Context(), dir, appcheck.Spec{Checker: appcheck.TSC, Program: "node"}, nil, &out, &out)
 					return out.String(), err
 				}
 				if out, err := tsc(); err != nil {
