@@ -57,6 +57,7 @@ type reloadFixture struct {
 	intercept                  http.HandlerFunc // runs before decoding the next sync request
 	reload                     http.HandlerFunc // answers the next sync request after decoding
 	runs                       func(sentSource) bool
+	refuses                    func(sentSource) bool // whether the pod says that holon deploy would refuse what it runs
 	outage                     map[string]bool
 	outside                    string
 	updates, creates, revision int
@@ -262,7 +263,11 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 			return
 		}
 		f.running[sent.App] = sent
-		writeJSON(w, runtimecontract.SyncReply{Digest: sent.Digest, Output: installed})
+		reply := runtimecontract.SyncReply{Digest: sent.Digest, Output: installed}
+		if f.refuses != nil && f.refuses(sent) {
+			reply.Error, reply.Output = "type check: missing arguments", "server.py:3:1: missing argument cabin\n"
+		}
+		writeJSON(w, reply)
 	})
 	h.start(t)
 	f.record(h.run.Auth.HTTPClient)
@@ -1190,6 +1195,36 @@ func TestDevRetriesAnAppThatFailsWhileOneItUsesRestarts(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestDevReportsWhatDeployWouldRefuse(t *testing.T) {
+	const refused = "alpha: failed: runs, but holon deploy would refuse it: type check: missing arguments\n  server.py:3:1: missing argument cabin\n"
+	t.Run("after only an app that it calls changes", func(t *testing.T) {
+		withReload(t, true, []map[string]string{callerApp("alpha", "beta"), pythonApp("beta", "beta", ""), {manifestFileName: alphaManifest + betaApp, "beta/tools.py": "first"}}, func(t *testing.T, f *reloadFixture) {
+			f.update(func() {
+				f.refuses = func(s sentSource) bool { return s.App == "alpha" && hasClient(s.files, "holon/apps/beta", "lookup_second") }
+			})
+			f.save(map[string]string{"beta/tools.py": "second"}, refused)
+			before := len(f.reloadRequests())
+			f.save(map[string]string{"beta/tools.py": "third"}, "alpha: ready")
+			if sent := f.reloadRequests()[before:]; len(sent) != 2 || strings.Count(f.stderr.String(), refused) != 1 {
+				t.Fatalf("the fix sent %d sources, want beta and alpha: %q", len(sent), f.stderr.String())
+			}
+		})
+	})
+	t.Run("but not what its own new client settles", func(t *testing.T) {
+		withReload(t, true, []map[string]string{{"alpha/server.py": "import mcp\nfrom holon.apps import apps\n", "alpha/pyproject.toml": alphaProject + "dependencies = [\"holon-sh\"]\n"}}, func(t *testing.T, f *reloadFixture) {
+			f.update(func() {
+				f.refuses = func(s sentSource) bool { return !hasClient(s.files, "holon/apps", "lookup_"+string(s.files["tools.py"])) }
+			})
+			before := len(f.reloadRequests())
+			f.save(map[string]string{"alpha/tools.py": "second"}, "alpha: ready")
+			f.watching()
+			if sent := f.reloadRequests()[before:]; len(sent) != 2 || !f.refuses(sent[0]) || strings.Contains(f.stderr.String(), "failed") {
+				t.Fatalf("a new tool sent %d sources: %q", len(sent), f.stderr.String())
+			}
+		})
+	})
 }
 
 func TestDevShowsReloadDetailsOnlyWhenVerbose(t *testing.T) {

@@ -1,4 +1,4 @@
-package typegen
+package appcheck
 
 import (
 	"bytes"
@@ -68,7 +68,7 @@ func (m goModule) check(p *goPackage, names []string) (*types.Package, goSource)
 
 // client reports whether p is a generated client.
 func (p *goPackage) client() bool {
-	return filepath.Dir(p.Dir) == slotDirectory(p.Module.Dir, TargetGo)
+	return filepath.Dir(p.Dir) == filepath.Join(p.Module.Dir, GoClients)
 }
 
 // all returns the packages in the order of their paths.

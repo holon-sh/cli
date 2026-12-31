@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/holon-sh/cli/internal/testfiles"
+	"github.com/holon-sh/cli/pkg/appcheck"
 	"github.com/holon-sh/cli/pkg/typegen"
 )
 
@@ -99,7 +100,7 @@ func TestGreet(t *testing.T) {
 				})
 				tsc := func() (string, error) {
 					var out bytes.Buffer
-					err := typegen.RunCheck(t.Context(), dir, "node", typegen.CheckSpec{Language: "typescript", HasConfig: true}, nil, &out, &out)
+					err := appcheck.Run(t.Context(), dir, "node", appcheck.Spec{Language: "typescript"}, nil, &out, &out)
 					return out.String(), err
 				}
 				if out, err := tsc(); err != nil {

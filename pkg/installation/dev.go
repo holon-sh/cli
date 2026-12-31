@@ -290,6 +290,7 @@ type heldSource struct {
 	page                      bool   // whether the pod was asked for the page
 	mount                     string // where the pod was asked to serve it
 	files, pageFiles, started string
+	refused                   error // why holon deploy would refuse what the pod runs
 }
 
 type sessionRead struct {
@@ -690,7 +691,7 @@ func (d *devLoop) sync(ctx context.Context) error {
 	}
 	d.output.problem("MCP contracts", errors.Join(unread...))
 	if len(d.failed) != 0 {
-		return errors.New("an app did not start from its source")
+		return errors.New("an app failed")
 	}
 	return nil
 }
@@ -855,9 +856,9 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 		return false, err
 	}
 	last := d.sent[app.Name]
-	next := heldSource{page: wantPage, mount: mount, files: appDigest, pageFiles: pageDigest, started: last.started}
+	next := heldSource{page: wantPage, mount: mount, files: appDigest, pageFiles: pageDigest, started: last.started, refused: last.refused}
 	if next == last {
-		return false, nil
+		return false, last.refused
 	}
 	// Neither the app's contract nor its hook depends on what only the page is made from.
 	last.pageFiles = next.pageFiles
@@ -889,9 +890,13 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 		}
 		return !pageOnly, err
 	}
+	next.refused = nil
+	if reply.Error != "" {
+		next.refused = &httpError{Message: "runs, but holon deploy would refuse it: " + reply.Error, Output: reply.Output}
+	}
 	d.sent[app.Name] = next
 	_, _ = io.WriteString(d.output.logs(), reply.Output)
-	return !pageOnly, nil
+	return !pageOnly, next.refused
 }
 
 type sourceFile struct {
