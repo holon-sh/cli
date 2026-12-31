@@ -274,8 +274,10 @@ func Publish(ctx context.Context, registry string, d *Descriptor) error {
 	if err != nil {
 		return err
 	}
+	client := *http.DefaultClient
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	origin, _ := url.Parse(registry)
-	identity, err := clientutil.GitHubToken(ctx, http.DefaultClient, origin.Scheme+"://"+origin.Host)
+	identity, err := clientutil.GitHubToken(ctx, &client, origin.Scheme+"://"+origin.Host)
 	if err != nil {
 		return err
 	}
@@ -283,10 +285,10 @@ func Publish(ctx context.Context, registry string, d *Descriptor) error {
 	var session struct {
 		Token string `json:"registry_token"`
 	}
-	if err := clientutil.SendJSON(ctx, http.DefaultClient, http.MethodPost, origin.JoinPath("v0/auth/github-oidc").String(), "", login, &session); err != nil {
+	if err := clientutil.SendJSON(ctx, &client, http.MethodPost, origin.JoinPath("v0/auth/github-oidc").String(), "", login, &session); err != nil {
 		return err
 	}
-	return clientutil.SendJSON(ctx, http.DefaultClient, http.MethodPost, origin.JoinPath("v0/publish").String(), session.Token, server, &struct{}{})
+	return clientutil.SendJSON(ctx, &client, http.MethodPost, origin.JoinPath("v0/publish").String(), session.Token, server, &struct{}{})
 }
 
 func BuildRecord(app wire.App, d *Descriptor) wire.BuildRecord {

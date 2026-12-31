@@ -98,8 +98,8 @@ func imageRegistry(t *testing.T) (image string, held map[string]stored) {
 
 func TestPublish(t *testing.T) {
 	for _, tc := range []struct {
-		name, declared, private, remote, refusal, wantErr string
-		outside, stored                                   bool
+		name, declared, private, remote, refusal, moved, wantErr string
+		outside, stored                                          bool
 	}{
 		{name: "an app in a public repository", declared: postgresDeclared, private: "false", stored: true},
 		{name: "an app in a private repository", declared: postgresDeclared, private: "true", stored: true},
@@ -107,13 +107,26 @@ func TestPublish(t *testing.T) {
 		{name: "a remote that is not public", declared: `{}`, remote: "http://127.0.0.1:3000/mcp", wantErr: "must be an HTTPS URL"},
 		{name: "a member that Holon does not know", declared: `{"egres": []}`, wantErr: "egres"},
 		{name: "a version that the registry has", declared: `{}`, refusal: "cannot publish duplicate version", stored: true, wantErr: "HTTP 400: cannot publish duplicate version"},
+		{name: "a registry that sends the sign-in elsewhere", declared: `{}`, moved: "/v0/auth/github-oidc", stored: true, wantErr: "HTTP 307"},
+		{name: "a registry that sends the server.json elsewhere", declared: `{}`, moved: "/v0/publish", stored: true, wantErr: "HTTP 307"},
 		{name: "outside GitHub Actions", declared: `{}`, outside: true, stored: true, wantErr: "id-token: write"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			image, held := imageRegistry(t)
 			var published []byte
 			mux := http.NewServeMux()
-			server := httptest.NewServer(mux)
+			elsewhere := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				t.Errorf("another server got %q with the token %q", body, r.Header.Get("Authorization"))
+			}))
+			t.Cleanup(elsewhere.Close)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == tc.moved {
+					http.Redirect(w, r, elsewhere.URL, http.StatusTemporaryRedirect)
+					return
+				}
+				mux.ServeHTTP(w, r)
+			}))
 			t.Cleanup(server.Close)
 			mux.HandleFunc("GET /github", func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("Authorization") == "Bearer runner" {
