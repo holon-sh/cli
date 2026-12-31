@@ -266,7 +266,7 @@ func HookFiles(dir, language string) []string {
 	return files
 }
 
-func CheckArgs(spec CheckSpec) []string {
+func checkArgs(spec CheckSpec) []string {
 	if spec.Language == "go" {
 		return []string{"vet", "-trimpath", "./..."}
 	}
@@ -278,7 +278,7 @@ func CheckArgs(spec CheckSpec) []string {
 		if spec.PythonExecutable != "" {
 			args = append(args, "--python-executable", spec.PythonExecutable)
 		}
-		args = append(args, "--no-incremental", "--cache-dir", os.DevNull, "--check-untyped-defs", "--explicit-package-bases", "--exclude", `/(\.venv|venv|node_modules)/`, cmp.Or(spec.Entry, "."))
+		args = append(args, "--no-incremental", "--cache-dir", os.DevNull, "--check-untyped-defs", "--strict-equality", "--explicit-package-bases", "--exclude", `/(\.venv|venv|node_modules)/`, cmp.Or(spec.Entry, "."))
 		return append(args, spec.Extra...)
 	}
 	if spec.HasConfig && len(spec.Extra) > 0 {
@@ -290,6 +290,14 @@ func CheckArgs(spec CheckSpec) []string {
 		args = append(args, spec.Extra...)
 	}
 	return args
+}
+
+// RunCheck type-checks the app in dir with program, which runs the checker of its language.
+func RunCheck(ctx context.Context, dir, program string, spec CheckSpec, env []string, stdout, stderr io.Writer) error {
+	if err := commandenv.RunStreaming(ctx, dir, program, checkArgs(spec), env, stdout, stderr); err != nil || spec.Language != "go" {
+		return err
+	}
+	return checkArguments(ctx, dir, program, env, stdout, stderr)
 }
 
 type interpreter struct{ program, permFlag string }
@@ -750,7 +758,7 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 			}
 			program = found.program
 		}
-		if err := commandenv.RunStreaming(ctx, dir, program, CheckArgs(CheckSpec{Language: language, Extra: extra, HasConfig: true}), append(os.Environ(), hermetic...), o.Stdout, o.Stderr); err != nil {
+		if err := RunCheck(ctx, dir, program, CheckSpec{Language: language, Extra: extra, HasConfig: true}, append(os.Environ(), hermetic...), o.Stdout, o.Stderr); err != nil {
 			return fmt.Errorf("%s does not type-check against its typed contracts: %w", filepath.Base(dir), err)
 		}
 	}

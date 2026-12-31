@@ -98,7 +98,7 @@ func ordersServer(t *testing.T) string {
 	caps.AddExtension("io.modelcontextprotocol/files", map[string]any{"maxInlineBytes": 8})
 	server := mcp.NewServer(&mcp.Implementation{Name: "example.com/orders", Version: "1.0.0"}, &mcp.ServerOptions{Capabilities: caps})
 	id := json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}`)
-	caller := json.RawMessage(`{"type":"object","properties":{"caller":{"type":"string"},"payment":{"$ref":"#/$defs/Payment"}},"required":["caller"],"additionalProperties":false,"$defs":{
+	caller := json.RawMessage(`{"type":"object","properties":{"caller":{"type":"string"},"status":{"enum":["paid","refunded"]},"payment":{"$ref":"#/$defs/Payment"}},"required":["caller"],"additionalProperties":false,"$defs":{
 		"Payment":{"id":"Payment","oneOf":[{"$ref":"#/$defs/Declined"},{"type":"object","properties":{"paid":{"type":"boolean"}},"additionalProperties":false}]},
 		"Declined":{"id":"Declined","type":"object","properties":{"reason":{"type":"string"}},"required":["reason"],"additionalProperties":false}}}`)
 	server.AddTool(&mcp.Tool{Name: "get_order", InputSchema: id, OutputSchema: caller, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}, func(_ context.Context, r *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -379,10 +379,9 @@ await close();
 			{`"include":["src/*.ts"],"references":[{"path":"./lib"}]]`, "hooks/pre-deploy.ts", "tsconfig.json(1,"},
 		} {
 			put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"module":"NodeNext","rootDir":"src","outDir":"dist"},`+tc.project+`}`)
-			cmd := exec.CommandContext(t.Context(), "node", CheckArgs(CheckSpec{Language: "typescript", Extra: []string{tc.hook}, HasConfig: true})...)
-			cmd.Dir = app
-			if out, err := cmd.CombinedOutput(); !strings.HasPrefix(string(out), tc.want) || (err == nil) != (tc.want == "") {
-				t.Errorf("%s under %s = %v\n%s", tc.hook, tc.project, err, out)
+			var out bytes.Buffer
+			if err := RunCheck(t.Context(), app, "node", CheckSpec{Language: "typescript", Extra: []string{tc.hook}, HasConfig: true}, nil, &out, &out); !strings.HasPrefix(out.String(), tc.want) || (err == nil) != (tc.want == "") {
+				t.Errorf("%s under %s = %v\n%s", tc.hook, tc.project, err, &out)
 			}
 		}
 	})
@@ -478,8 +477,8 @@ asyncio.run(main())
 	accepts(t, app)
 	ok(t, os.Remove(filepath.Join(app, "mypy.py")))
 	runs(t, app, orders, "{'added': 'later', 'caller': 'example.com/shop@1.2.0'}"+strings.Repeat(" example.com/shop@1.2.0", 4)+" as user via scheduler {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}} paid example.com/shop@1.2.0 True ['1'] 2026-12-01 123 ('2026-12-01', 1)\n'STORE_URL' postgres://shop postgres://shop", filepath.Join(app, ".venv", "bin", "python"), "main.py")
-	rejectsEachLine(t, app, "wrong.py", "from holon.apps import Apps, Inputs, apps, create_apps, data_store\nasync def wrong() -> None:\n",
-		`    await apps.orders.get_order(order="1")`, `    (await apps.orders.get_order(id="1"))["total"]`,
+	output := rejectsEachLine(t, app, "wrong.py", "from holon.apps import Apps, Inputs, apps, create_apps, data_store\nasync def wrong() -> None:\n",
+		`    await apps.orders.get_order(order="1")`, `    (await apps.orders.get_order(id="1"))["total"]`, `    (await apps.orders.get_order(id="1")).get("status") == "sold"`,
 		`    (await apps.orders.ids())["result"]`, `    synced = await apps.orders.sync()`,
 		`    apps.orders.audit.subscribe(since="2026-12-01")`, `    apps.orders.audit.subscribe(order_id="123")`,
 		`    apps.orders.open_audit.subscribe(since="2026-12-01")`,
@@ -489,6 +488,7 @@ asyncio.run(main())
 		`    order: Inputs.orders.get_order = {"order": "1"}`, `    await apps.orders.attach(receipt={"id": "1", "mimeType": "text/plain", "size": 4})`,
 		`    data_store.GLOBAL_URL`, `    from holon.apps import unnamed`,
 	)
+	says(t, output, `left operand type: "Literal['paid', 'refunded']`)
 	ok(t, must(Prepare(t.Context(), []Consumer{{Name: "till", Alias: "shop", Dir: app, Targets: []string{TargetPy}, ServerUnread: true}}, Options{}))(t).WriteClients("till", app))
 	must(ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{}))(t)
 }
@@ -580,6 +580,72 @@ func generateReports(t *testing.T, app string, target string) {
 	doc := must(NewDocument(&Metadata{Identity: Identity{"example.com/reports", "1.0.0"}, Schema: contract}))(t)
 	metadata := &Metadata{Identity: Identity{"example.com/shop", "1.0.0"}, Requires: map[string]string{"reports": doc.Digest}, Schema: contract}
 	ok(t, writeSlot(app, target, must(c.clients(target, metadata, map[string]*Document{doc.Digest: doc}))(t)))
+}
+
+func TestGoArguments(t *testing.T) {
+	t.Parallel()
+	app := goApp(t, "example.com/shop")
+	line := `"$defs":{"Line":{"type":"object","properties":{"count":{"type":"integer"},"sku":{"type":"string"}},"required":["count","sku"]},"Tree":{"type":"array","items":{"$ref":"#/$defs/Tree"}}}`
+	orders := must(NewDocument(&Metadata{Identity: Identity{"example.com/orders", "1.0.0"}, Schema: &Contract{
+		Tools: []Tool{{
+			Name:   "place",
+			Input:  json.RawMessage(`{"type":"object","properties":{"customer":{"type":"string"},"gifts":{"type":"array","items":{"anyOf":[{"$ref":"#/$defs/Line"},{"type":"null"}]}},"lines":{"type":"array","items":{"$ref":"#/$defs/Line"}},"note":{"type":"string"},"tree":{"$ref":"#/$defs/Tree"}},"required":["customer","lines"],` + line + `}`),
+			Output: json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}`),
+		}},
+		Events: []Event{{Name: "shipped", Input: json.RawMessage(`{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]}`), Payload: json.RawMessage(`{}`)}},
+	}}))(t)
+	metadata := &Metadata{Identity: Identity{"example.com/shop", "1.0.0"}, Requires: map[string]string{"orders": orders.Digest}}
+	ok(t, writeSlot(app, TargetGo, must((&preparedConsumer{Name: "shop"}).clients(TargetGo, metadata, map[string]*Document{orders.Digest: orders}))(t)))
+	put(t, app, "shop.go", `package shop
+import (
+	"context"
+	holon "github.com/holon-sh/sdk-go"
+	"example.com/shop/holon/orders"
+)
+type settings struct { Region string `+"`json:\"region\"`"+` }
+var _ = settings{}
+func Declare(app *holon.App) {
+	app.Fn.Write("buy", "Buy a mug.", func(ctx context.Context, _ struct{}) (orders.PlaceOutput, error) {
+		placed, err := orders.Client{}.Place(ctx, orders.PlaceInput{Customer: "", Lines: []orders.InputLine{{0, "mug"}, {Count: 1, Sku: "lid"}}})
+		if err != nil { return orders.PlaceOutput{}, err }
+		return placed, nil
+	})
+}
+`)
+	accepts(t, app)
+	for _, tc := range []struct {
+		file, imports string
+		uses, missing []string
+	}{
+		{"cmd/buy/main.go", `package main
+import ("context"; holon "github.com/holon-sh/sdk-go"; "example.com/shop/holon/orders")
+var ctx, client = context.Background(), orders.Client{}
+func main() { holon.NewApp(holon.AppConfig{}).Fn.Write("buy", "Buy a mug.", func(context.Context, struct{}) (string, error) {
+`, []string{
+			`client.Place(ctx, orders.PlaceInput{Lines: nil})`,
+			`_ = &orders.PlaceInput{Customer: "a", Lines: []orders.InputLine{{Sku: "mug"}}}`,
+			`_ = orders.PlaceInput{Customer: "a", Lines: nil, Gifts: &[]*orders.InputLine{{Count: 1}}}`,
+			`client.ShippedNow(ctx, orders.ShippedInput{})`,
+			`return "", nil }) }`,
+		}, []string{"Customer", "Count", "Sku", "Store"}},
+		{"shop_test.go", "package shop_test\nimport \"example.com/shop/holon/orders\"\n", []string{`var _ = orders.PlaceInput{Customer: "a"}`}, []string{"Lines"}},
+	} {
+		put(t, app, tc.file, tc.imports+strings.Join(tc.uses, "\n")+"\n")
+		output, err := check(t, app)
+		if err == nil {
+			t.Fatalf("accepted %s", tc.file)
+		}
+		first := strings.Count(tc.imports, "\n") + 1
+		for i, name := range tc.missing {
+			if !regexp.MustCompile(fmt.Sprintf(`(?m)^%s:%d:\d+: missing argument %s, which orders requires$`, regexp.QuoteMeta(tc.file), first+i, name)).MatchString(output) {
+				t.Errorf("accepted %s\n%s", tc.uses[i], output)
+			}
+		}
+		if got := strings.Count(output, "missing argument"); got != len(tc.missing) {
+			t.Errorf("%s has %d missing arguments, want %d\n%s", tc.file, got, len(tc.missing), output)
+		}
+		ok(t, os.Remove(filepath.Join(app, tc.file)))
+	}
 }
 
 func TestTypeScriptFunctions(t *testing.T) {

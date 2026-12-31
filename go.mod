@@ -9,10 +9,10 @@ require (
 	github.com/go-git/go-git/v5 v5.19.5
 	github.com/gofrs/flock v0.13.2
 	github.com/google/jsonschema-go v0.4.4
-	github.com/holon-sh/mcp-bridge v0.0.20
+	github.com/holon-sh/mcp-bridge v0.0.21
 	github.com/holon-sh/om v0.0.31
-	github.com/holon-sh/protocol v0.0.1-dev.26.0.20261231004005-ec4de400b727
-	github.com/holon-sh/sdk-go v0.0.1-dev.34
+	github.com/holon-sh/protocol v0.0.1-dev.26.0.20261231075638-510e7ab07a1d
+	github.com/holon-sh/sdk-go v0.0.1-dev.35
 	github.com/klauspost/compress v1.21.0
 	github.com/moby/patternmatcher v0.6.1
 	github.com/modelcontextprotocol/go-sdk v1.9.1
