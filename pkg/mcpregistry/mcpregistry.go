@@ -166,15 +166,19 @@ func ReadDescriptor(file string) (*Descriptor, error) {
 	return parseDescriptor(data, true)
 }
 
+// document is a server.json, whose publisher metadata has what the server declares to Holon.
+type document[Declared any] struct {
+	Schema string `json:"$schema"`
+	Descriptor
+	Meta struct {
+		Publisher struct {
+			Holon Declared `json:"sh.holon"`
+		} `json:"io.modelcontextprotocol.registry/publisher-provided"`
+	} `json:"_meta"`
+}
+
 func parseDescriptor(data []byte, strict bool) (*Descriptor, error) {
-	var raw struct {
-		Descriptor
-		Meta struct {
-			Publisher struct {
-				Holon json.RawMessage `json:"sh.holon"`
-			} `json:"io.modelcontextprotocol.registry/publisher-provided"`
-		} `json:"_meta"`
-	}
+	var raw document[json.RawMessage]
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, fmt.Errorf("decode server.json: %w", err)
 	}
@@ -260,17 +264,9 @@ func Publish(ctx context.Context, registry string, d *Descriptor) error {
 	if err := wire.ValidateRegistry(registry); err != nil {
 		return err
 	}
-	var document struct {
-		Schema string `json:"$schema"`
-		*Descriptor
-		Meta struct {
-			Publisher struct {
-				Holon HolonMetadata `json:"sh.holon"`
-			} `json:"io.modelcontextprotocol.registry/publisher-provided"`
-		} `json:"_meta"`
-	}
-	document.Schema, document.Descriptor, document.Meta.Publisher.Holon = Schema, d, d.HolonMetadata
-	server, err := jsonv2.Marshal(document, jsonv2.OmitZeroStructFields(true))
+	published := document[HolonMetadata]{Schema: Schema, Descriptor: *d}
+	published.Meta.Publisher.Holon = d.HolonMetadata
+	server, err := jsonv2.Marshal(published, jsonv2.OmitZeroStructFields(true))
 	if err != nil {
 		return err
 	}
