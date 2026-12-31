@@ -762,6 +762,37 @@ func TestDevSavesDoNotWaitForWhatTheyDeclare(t *testing.T) {
 	})
 }
 
+func TestDevAppliesADeclarationSavedDuringAnUpdate(t *testing.T) {
+	reaching := func(host string) map[string]string {
+		return map[string]string{"alpha/server.py": "# " + answering("alpha", `"egress":[{"host":"`+host+`","ports":[443]}]`) + "\n"}
+	}
+	for tool, saved := range map[string]bool{protocol.ToolCreateSession: false, protocol.ToolUpdateSession: true} {
+		t.Run(tool, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newReloadFixture(t, true, pythonApp("alpha", "alpha", ""), map[string]string{manifestFileName: alphaManifest})
+				answer, first := f.harness.control.find(tool, nil), sync.Once{}
+				f.harness.control.on(func(w http.ResponseWriter, r *http.Request) {
+					first.Do(func() {
+						if saved {
+							f.harness.files.save(t, f.root, reaching("second.example.com"))
+						} else {
+							testfiles.Write(t, f.root, reaching("second.example.com"))
+						}
+					})
+					answer(w, r)
+				}, tool)
+				f.start()
+				defer func() { _ = f.stop() }()
+				if saved {
+					f.watching()
+					f.harness.files.save(t, f.root, reaching("first.example.com"))
+				}
+				f.await(time.Second, func() bool { return f.serving() == "alpha>second.example.com linear" })
+			})
+		})
+	}
+}
+
 func TestDevPicksUpTheSessionAnEarlierRunLeft(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

@@ -13,6 +13,7 @@ import (
 	"hash"
 	"io"
 	"io/fs"
+	"iter"
 	"maps"
 	"net/http"
 	"net/url"
@@ -339,6 +340,18 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 	defer func() { cancel(); background.Wait() }()
 	var redeclared <-chan error // answers for the apps in saved, by path
 	saved, stopReading := map[string]bool{}, func() {}
+	compare := func(changed iter.Seq[string]) {
+		stopReading()
+		for path := range changed {
+			saved[path] = true
+		}
+		reading, stop := context.WithCancel(ctx)
+		read, now, paths := make(chan error, 1), *d, maps.Clone(saved)
+		background.Go(func() { read <- now.redeclared(reading, paths) })
+		redeclared, stopReading = read, stop
+	}
+	// A new watcher has not heard of what was saved after its apps were read.
+	compare(maps.Keys(watcher.contexts))
 	for ctx.Err() == nil {
 		if d.rollout {
 			ready, err := SessionReady(d.session)
@@ -372,13 +385,11 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 			}
 		case change := <-changes:
 			stopRead()
-			stopReading()
-			maps.Copy(saved, change.contexts)
-			if redeclared = nil; !change.manifest {
-				reading, stop := context.WithCancel(ctx)
-				read, now, paths := make(chan error, 1), *d, maps.Clone(saved)
-				background.Go(func() { read <- now.redeclared(reading, paths) })
-				redeclared, stopReading = read, stop
+			if change.manifest {
+				stopReading()
+				redeclared = nil
+			} else {
+				compare(maps.Keys(change.contexts))
 			}
 			rewatch = d.rebuild(ctx, change)
 		case err := <-declared:
@@ -398,6 +409,7 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 			}
 			_ = watcher.Close()
 			watcher = next
+			compare(maps.Keys(watcher.contexts))
 		}
 	}
 	return nil
