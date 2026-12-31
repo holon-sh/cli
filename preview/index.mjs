@@ -8,9 +8,8 @@ const { pull_request: pull, repository } = JSON.parse(readFileSync(process.env.G
 const version = /^v(\d.*)$/.exec(process.env.GITHUB_ACTION_REF)?.[1] ?? "latest";
 let last;
 
-const holon = (args, progress) => run("npx", ["--yes", `holon-types@${version}`, ...args], progress);
-function run(program, args, progress = console.error) {
-  const command = promisify(execFile)(program, args, { maxBuffer: Infinity });
+function holon(args, progress = console.error) {
+  const command = promisify(execFile)("npx", ["--yes", `holon-types@${version}`, ...args], { maxBuffer: Infinity });
   command.child.stdin.end();
   createInterface({ input: command.child.stderr }).on("line", progress);
   return command.then(({ stdout }) => stdout);
@@ -64,12 +63,11 @@ async function main() {
   if ((await update({ state: "building" }))?.delivery === "stale") return console.log(changed);
   let dev;
   try {
-    await run("bash", ["-ec", `exec >&2\n${process.env.INPUT_INSTALL}`]);
     const [target, hours] = kept ? [named(`${pr}-merged`), 24] : [session, 168];
     dev = JSON.parse(await holon(["dev", ...process.env.INPUT_APPS.split(/\s+/).filter(Boolean), "--detach", "--json", "--session", target, "--ttl", `${hours}h`], progress).finally(() => ((done = true), edits)));
   } catch (error) {
     const lines = (error.stderr || error.message).trim().split("\n");
-    const reason = lines.slice(Math.max(0, lines.findLastIndex((line) => line.startsWith("holon: ")))).join("\n");
+    const reason = lines.slice(lines.findLastIndex((line) => line.startsWith("holon: "))).join("\n");
     await update({ state: "failed", error: reason.slice(-4000) || "holon dev failed" });
     process.exitCode = 1;
     return;

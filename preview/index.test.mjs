@@ -74,8 +74,8 @@ globalThis.fetch = async (url, { headers, body } = {}) => {
   return Response.json({ result: { structuredContent: { delivery, body: `${preview.state} body` } } });
 };
 
-async function act({ state = "open", sha = "abc", fork = "acme/website", ref = "main", apps = "", install = "", event = "pull_request", fail = false } = {}) {
-  Object.assign(process.env, { GITHUB_ACTION_REF: ref, INPUT_APPS: apps, INPUT_INSTALL: install });
+async function act({ state = "open", sha = "abc", fork = "acme/website", ref = "main", apps = "", event = "pull_request", fail = false } = {}) {
+  Object.assign(process.env, { GITHUB_ACTION_REF: ref, INPUT_APPS: apps });
   const pull = { number: 7, id: 123, state, head: { sha, repo: { full_name: fork } } };
   write("event.json", event === "pull_request" ? { repository: { name: "website" }, pull_request: pull } : { schedule: "0 6 * * *" });
   write("calls", "");
@@ -127,14 +127,6 @@ test("a failed push reports each app's state as it changes, a failed app's outpu
   write("progress", "[]"); write("fail", `${refusal}\n`);
   await act({ fail: true });
   assert.deepEqual(cloud.reports.at(-1), { state: "failed", sha: "abc", kept: false, apps: [], error: refusal });
-});
-
-test("a preview starts from installed dependencies, and a failed install fails it with its output", async () => {
-  const install = `echo installed >> ${join(dir, "calls")}`;
-  assert.deepEqual(await act({ install }), ["installed", dev]);
-  assert.deepEqual(await act({ install, state: "closed" }), [remove]);
-  assert.deepEqual(await act({ install: "echo outdated lockfile\necho run install >&2\nfalse\ntrue", fail: true }), []);
-  assert.deepEqual(cloud.reports.at(-1), { state: "failed", sha: "abc", kept: false, apps: [], error: "outdated lockfile\nrun install" });
 });
 
 test("closing deletes the preview after Holon Cloud records it", async () => {
