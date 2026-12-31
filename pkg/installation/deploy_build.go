@@ -53,7 +53,7 @@ func deploySources(ctx context.Context, apps []manifestApp, deployed []protocol.
 		sources[app.Name] = &sourceBuild{app: app, root: root, fingerprint: fp}
 	}
 
-	docs, needed := map[string]*typegen.Document{}, maps.Clone(typed)
+	docs := map[string]*typegen.Document{}
 	var started []protocol.App
 	for _, app := range apps {
 		if app.Path == "" {
@@ -63,9 +63,6 @@ func deploySources(ctx context.Context, apps []manifestApp, deployed []protocol.
 				started = append(started, app.resolved.App)
 			}
 		}
-		for name := range app.resolved.expects {
-			needed[name] = true
-		}
 	}
 	inspected, unread, err := inspectExternalDependencies(ctx, upload.buildOptions, started)
 	if err != nil {
@@ -73,7 +70,7 @@ func deploySources(ctx context.Context, apps []manifestApp, deployed []protocol.
 	}
 	maps.Copy(docs, inspected)
 	for _, name := range installedApps(apps) {
-		if !needed[name] && slices.ContainsFunc(deployed, func(a protocol.App) bool { return !a.Inherited && a.Name == name }) {
+		if !typed[name] && slices.ContainsFunc(deployed, func(a protocol.App) bool { return !a.Inherited && a.Name == name }) {
 			continue
 		}
 		doc, err := upload.manager.appDocument(ctx, protocol.ProductionName, name)
@@ -125,14 +122,7 @@ func deploySources(ctx context.Context, apps []manifestApp, deployed []protocol.
 			return errors.New("application source changed during preparation; discarding the superseded update")
 		}
 	}
-	published := make(map[string]*typegen.Metadata, len(docs)+len(sources))
-	for name := range sources {
-		published[name] = &typegen.Metadata{}
-	}
-	for name, doc := range docs {
-		published[name] = doc.Metadata
-	}
-	return checkExpectations(apps, published)
+	return nil
 }
 
 func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, docs map[string]*typegen.Document, mu *sync.Mutex) error {

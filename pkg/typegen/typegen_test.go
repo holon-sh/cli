@@ -209,11 +209,13 @@ func checkoutConsumer(t *testing.T, targets ...string) (Consumer, func(context.C
 
 func TestChanges(t *testing.T) {
 	const (
-		order     = `{"type":"object","properties":{"id":{"type":"string"},"n":{"type":"number","maximum":1.0}},"required":["id","n"],"anyOf":[{"const":{"title":"t"}}]}`
-		annotated = `{"$comment":"c","type":"object","required":["n","id"],"anyOf":[{"title":"c","const":{"title":"t"}}],"properties":{"n":{"maximum":1.0,"type":"number","title":"N"},"id":{"type":"string","description":"The id","examples":["1"]}}}`
-		named     = `{"type":"object","properties":{"id":{"type":"string"},"n":{"type":"number","maximum":1.0},"title":{}},"required":["id","n"],"anyOf":[{"const":{"title":"t"}}]}`
-		untitled  = `{"type":"object","properties":{"id":{"type":"string"},"n":{"type":"number","maximum":1.0}},"required":["id","n"],"anyOf":[{"const":{}}]}`
+		order     = `{"type":"object","properties":{"id":{"type":"string"},"n":{"type":"number","maximum":1.0,"anyOf":[{"const":{"title":"t"}}]}},"required":["id","n"]}`
+		annotated = `{"$comment":"c","type":"object","required":["n","id"],"properties":{"n":{"maximum":1.0,"type":"number","title":"N","anyOf":[{"title":"c","const":{"title":"t"}}]},"id":{"type":"string","description":"The id","examples":["1"]}}}`
+		named     = `{"type":"object","properties":{"id":{"type":"string"},"n":{"type":"number","maximum":1.0,"anyOf":[{"const":{"title":"t"}}]},"title":{"$ref":"#/$defs/T"}},"required":["id","n"],"$defs":{"T":{}}}`
+		needed    = `{"type":"object","properties":{"id":{"type":"string"},"n":{"type":"number","maximum":1.0,"anyOf":[{"const":{"title":"t"}}]},"title":{}},"required":["id","n","title"]}`
+		untitled  = `{"type":"object","properties":{"id":{"type":"string"},"n":{"type":"number","maximum":1.0,"anyOf":[{"const":{}}]}},"required":["id","n"]}`
 	)
+	held := func(schema string) string { return `{"type":"object","properties":{"order":` + schema + `}}` }
 	contract := func(tools []Tool, resource, input, payload string) *Metadata {
 		return &Metadata{Identity: Identity{"a", "1"}, Schema: &Contract{
 			Tools: tools, Resources: []Resource{{URI: "orders://a", Output: json.RawMessage(resource)}},
@@ -242,7 +244,7 @@ func TestChanges(t *testing.T) {
 		{"annotations and order", expected, contract([]Tool{list, get(annotated, annotated)}, annotated, annotated, annotated), 0},
 		{"a tool more", expected, contract(append(tools, added), order, order, order), 0},
 		{"everything gone", expected, &Metadata{Identity: expected.Identity, Schema: &Contract{}}, 4},
-		{"a property named like an annotation", expected, contract([]Tool{get(order, named), list}, order, order, order), 1},
+		{"a property named like an annotation", contract([]Tool{get(order, named)}, order, order, order), expected, 1},
 		{"a value named like an annotation", expected, contract([]Tool{get(order, untitled), list}, order, order, order), 1},
 		{"a custom keyword's schema named like an annotation", contract(nil, `{"x":{"title":{}}}`, order, order), contract(nil, `{"x":{"title":{"type":"string"}}}`, order, order), 1},
 		{"an output more", expected, contract([]Tool{get(order, order), typed}, order, order, order), 1},
@@ -250,15 +252,32 @@ func TestChanges(t *testing.T) {
 		{"tasks no more", tasks, expected, 1},
 		{"tasks now", expected, tasks, 0},
 		{"a read-only tool made destructive", declared(`{"readOnlyHint":true}`), declared(`{"readOnlyHint":false,"destructiveHint":true}`), 1},
-		{"a resource's contents", expected, contract(tools, named, order, order), 1},
-		{"an event's arguments", expected, contract(tools, order, named, order), 1},
-		{"an event's data", expected, contract(tools, order, order, named), 1},
+		{"a resource's contents", expected, contract(tools, untitled, order, order), 1},
+		{"an event's arguments", expected, contract(tools, order, untitled, order), 1},
+		{"an event's data", expected, contract(tools, order, order, untitled), 1},
+		{"an optional argument and a result field more", expected, contract([]Tool{get(named, needed), list}, named, named, needed), 0},
+		{"a required argument more", expected, contract([]Tool{get(needed, order), list}, order, order, order), 1},
+		{"a first argument", contract([]Tool{get(`{"type":"object"}`, order)}, order, order, order), contract([]Tool{get(`{"type":"object","properties":{"id":{}}}`, order)}, order, order, order), 0},
+		{"a field more in what a field holds", contract([]Tool{get(order, held(order))}, order, order, order), contract([]Tool{get(order, held(named))}, order, order, order), 1},
 		{"another version", expected, &Metadata{Identity: Identity{"a", "2"}, Schema: expected.Schema}, 0},
-		{"no contract", expected, &Metadata{Identity: expected.Identity}, 1},
-		{"no expected contract", &Metadata{Identity: expected.Identity}, expected, 1},
+		{"a contract that was not read", expected, &Metadata{Identity: expected.Identity}, 0},
 	} {
 		if changes := Changes(tc.expected, tc.published); len(changes) != tc.want {
 			t.Errorf("%s: %q (%d), want %d", tc.name, changes, len(changes), tc.want)
+		}
+	}
+	// An old call may already send n where these accept more than the properties they name.
+	for keywords, want := range map[string]int{
+		`"additionalProperties":false`:              0,
+		`"additionalProperties":{"type":"string"}`:  1,
+		`"patternProperties":{"^n":{}}`:             1,
+		`"allOf":[{"properties":{"n":{}}}]`:         1,
+		`"$ref":"#/$defs/N","$defs":{"N":{}}`:       1,
+		`"unevaluatedProperties":{"type":"string"}`: 1,
+	} {
+		was, now := `{"type":"object",`+keywords+`}`, `{"type":"object","properties":{"n":{"type":"number"}},`+keywords+`}`
+		if changes := Changes(contract([]Tool{get(was, order)}, order, order, order), contract([]Tool{get(now, order)}, order, order, order)); len(changes) != want {
+			t.Errorf("an argument more beside %s: %q, want %d", keywords, changes, want)
 		}
 	}
 }

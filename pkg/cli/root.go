@@ -410,7 +410,7 @@ func NewCommand(version string, signIn typegen.SignIn, resolveApp appResolver) *
 	root.CompletionOptions.DisableDefaultCmd = true
 	root.SetVersionTemplate("holon {{.Version}}\n")
 	check := newCheck("Check the project's MCP tools and its calls to MCP servers",
-		"Check the tools the project's own MCP server lists with flong, print flong's findings in them, and type-check the project's calls "+
+		"Check the tools the project's own MCP server lists with flong, print flong's findings in them, and check the project's calls "+
 			"to the MCP servers it requires, as holon types check does. holon dev does the same on every change.",
 		"  # Check the current project\n  holon check", false, resolveApp, checkTools, checkTypes)
 	root.AddCommand(newInit(), newTypes(resolveApp), check, newList(signIn), newCall(signIn))
@@ -479,7 +479,7 @@ func newTypes(resolveApp appResolver) *cobra.Command {
 	serverFlag(generate, &servers)
 	generate.Flags().BoolVarP(&verbose, "verbose", "v", false, "Show generation details")
 	types.AddCommand(generate, newCheck("Type-check the project's calls to MCP servers",
-		"Type-check the project's calls to the MCP servers it requires, using their generated clients.",
+		"Type-check the project's calls to the MCP servers it requires, using their generated clients, and check that no function of the project calls one that does more than it declares: a read calls only reads, and a function that is not destructive calls none that may be.",
 		"  # Type-check the current project\n  holon types check", true, resolveApp, checkTypes))
 	return types
 }

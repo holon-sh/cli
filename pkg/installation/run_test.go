@@ -683,18 +683,16 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 	var built typegen.Served
 	ok(t, json.Unmarshal([]byte(servedContract), &built))
 	pinned := must(built.Document("pokeapi"))(t)
+	long := strings.Replace(servedContract, `"name":"lookup"`, `"name":"lookup","description":"`+strings.Repeat("a", 1<<20)+`"`, 1)
 	for _, tc := range []struct {
-		name, contract                       string
-		status                               int
-		untyped, deployed, declared, wantErr bool
-		image                                bool
+		name                                string
+		status                              int
+		source, deployed, declared, wantErr bool
 	}{
-		{name: "an app the deployment runs is read however long its catalog", contract: strings.Replace(servedContract, `"name":"lookup"`, `"name":"lookup","description":"`+strings.Repeat("a", 1<<20)+`"`, 1), deployed: true},
-		{name: "a contract that changed on the installation stops the deployment", contract: strings.Replace(servedContract, `"lookup"`, `"search"`, 1), deployed: true, wantErr: true},
-		{name: "an app in neither place stops the deployment of a caller that types no calls to it", status: http.StatusNotFound, untyped: true, wantErr: true},
-		{name: "or of an image without a descriptor that was built against it", status: http.StatusNotFound, image: true, wantErr: true},
-		{name: "an app the deployment runs is not read when the caller types no calls to it", status: http.StatusNotFound, untyped: true, deployed: true},
-		{name: "a contract the deployer cannot read does not stop the deployment", status: http.StatusForbidden, deployed: true},
+		{name: "an app the deployment runs is read for a source however long its catalog", source: true, deployed: true},
+		{name: "a contract the deployer cannot read does not stop the deployment of a source", status: http.StatusForbidden, source: true, deployed: true},
+		{name: "an app in neither place stops the deployment", status: http.StatusNotFound, wantErr: true},
+		{name: "an app the deployment runs is not read for an image that was built against it", status: http.StatusNotFound, deployed: true},
 		{name: "a remote the deployment names never stops the deployment of a caller built against it", declared: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -703,15 +701,11 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 				h := newRunHarness(t)
 				doc := descriptorDocument("checkout")
 				meta := &typegen.Metadata{Identity: typegen.Identity{Name: doc["name"].(string), Version: doc["version"].(string)}, Requires: map[string]string{"pokeapi": pinned.Digest}}
-				docs := []*typegen.Document{pinned}
-				if tc.untyped {
-					meta.Requires, docs = nil, nil
-				}
 				var production []protocol.App
 				if tc.deployed {
 					production = []protocol.App{{Name: "pokeapi", Remote: &protocol.Remote{URL: "https://pokeapi.example/mcp"}}}
 				}
-				image := publishTypeMetadata(t, h.registry, testRegistry, "checkout", meta, docs...)
+				image := publishTypeMetadata(t, h.registry, testRegistry, "checkout", meta, pinned)
 				doc["packages"].([]any)[0].(map[string]any)["identifier"] = image
 				doc["_meta"] = map[string]any{mcpregistry.PublisherMetadata: map[string]any{"sh.holon": map[string]any{"requires": map[string]any{"pokeapi": map[string]any{"url": "https://pokeapi.example/mcp"}}}}}
 				h.registry.onRequest = func(w http.ResponseWriter, r *http.Request) bool {
@@ -722,10 +716,10 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 					return catalog
 				}
 				args := []string{"deploy", "checkout=https://catalog.example/v0.1/servers/" + url.PathEscape(doc["name"].(string)) + "/versions/" + doc["version"].(string)}
-				if tc.image {
-					file := filepath.Join(t.TempDir(), "holon.yaml")
-					ok(t, os.WriteFile(file, []byte("apps:\n- name: checkout\n  image: "+image+"\n"), 0o600))
-					args = []string{"deploy", "--file", file}
+				if tc.source {
+					root := t.TempDir()
+					testfiles.Write(t, root, pythonApp("checkout", "checkout", `"requires":{"pokeapi":{}}`))
+					args = []string{"deploy", "checkout=" + filepath.Join(root, "checkout")}
 				}
 				if tc.declared {
 					args = append(args, "pokeapi=https://pokeapi.example/mcp")
@@ -738,9 +732,9 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 						w.WriteHeader(tc.status)
 						return
 					}
-					writeJSON(w, json.RawMessage(tc.contract))
+					writeJSON(w, json.RawMessage(long))
 				}, protocol.ToolGetAppContract)
-				deployed := serveProduction(t, h, production...)
+				builds, deployed := serveBuilds(t, h), serveProduction(t, h, production...)
 				h.start(t)
 				err := executeCommand(t.Context(), args, nil, nil, h.run)
 				if updated := !reflect.DeepEqual(*deployed, production); (err != nil) != tc.wantErr || updated == tc.wantErr {
@@ -748,6 +742,9 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 				}
 				if apps := *deployed; !tc.declared && !tc.wantErr && (len(apps) != 1 || apps[0].Name != "checkout" || apps[0].Access.Server.OAuth != nil) {
 					t.Errorf("updated apps = %+v, want only checkout, public without an identity provider", apps)
+				}
+				if tc.source && (len(builds.calls) != 1 || (len(builds.calls[0].spec.Dependencies["pokeapi"]) == 0) != (tc.status != 0)) {
+					t.Errorf("builds = %+v, want one with the contract of pokeapi if it could be read", builds.calls)
 				}
 			})
 		})
@@ -960,18 +957,16 @@ func TestDeployTopologicalDependencyWaves(t *testing.T) {
 		}
 		builds.mu.Unlock()
 
-		// A source app that stops publishing a contract must still be checked against callers' expectations.
+		// orders no longer keeps the contract that the image was built with, which may not matter to it.
 		ordersParsed := must(typegen.ParseDocument(ordersDoc))(t)
 		callerImage := publishTypeMetadata(t, h.registry, testRegistry, "caller", &typegen.Metadata{
 			Identity: typegen.Identity{Name: "example.com/caller", Version: "1.0.0"},
 			Requires: map[string]string{"orders": ordersParsed.Digest},
 		}, ordersParsed)
-		builds.resultByApp["orders"] = &runtimecontract.BuildResult{}
-		emptyManifest := filepath.Join(root, "empty.yaml")
-		ok(t, os.WriteFile(emptyManifest, []byte("apps:\n  - name: orders\n    path: apps/orders\n  - name: caller\n    image: "+callerImage+"\n"), 0o644))
-		if err := executeCommand(t.Context(), []string{"deploy", "--file", emptyManifest}, nil, nil, h.run); err == nil || !strings.Contains(err.Error(), "no published contract") {
-			t.Fatalf("deploy with empty source contract = %v, want no published contract error", err)
-		}
+		builds.resultByApp["orders"] = &runtimecontract.BuildResult{Contract: checkoutDoc}
+		changed := filepath.Join(root, "changed.yaml")
+		ok(t, os.WriteFile(changed, []byte("apps:\n  - name: orders\n    path: apps/orders\n  - name: caller\n    image: "+callerImage+"\n"), 0o644))
+		ok(t, executeCommand(t.Context(), []string{"deploy", "--file", changed}, nil, nil, h.run))
 	})
 }
 

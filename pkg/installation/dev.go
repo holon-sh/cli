@@ -684,21 +684,16 @@ func (d *devLoop) sync(ctx context.Context) error {
 		return ctx.Err()
 	}
 	var unread []error
-	published := map[string]*typegen.Metadata{}
 	for _, name := range slices.Sorted(maps.Keys(d.contracts)) {
-		if contract := d.contracts[name]; contract.err == nil {
-			published[name] = contract.document.Metadata
-		} else if d.local(name) == nil {
+		if contract := d.contracts[name]; contract.err != nil && d.local(name) == nil {
 			unread = append(unread, fmt.Errorf("%s: %w", name, contract.err))
 		}
 	}
 	d.output.problem("MCP contracts", errors.Join(unread...))
-	err := checkExpectations(d.manifest.Apps, published)
-	d.output.problem("MCP types", err)
 	if len(d.failed) != 0 {
 		return errors.New("an app did not start from its source")
 	}
-	return err
+	return nil
 }
 
 func (d *devLoop) local(name string) *manifestApp {
@@ -710,11 +705,11 @@ func (d *devLoop) local(name string) *manifestApp {
 }
 
 func (d *devLoop) needs(app manifestApp) []string {
-	names := app.declared()
+	names := app.uses()
 	for i := 0; i < len(names); i++ {
 		for _, used := range d.manifest.Apps {
 			if used.Name == names[i] {
-				names = append(names, slices.DeleteFunc(used.declared(), func(name string) bool { return slices.Contains(names, name) })...)
+				names = append(names, slices.DeleteFunc(used.uses(), func(name string) bool { return slices.Contains(names, name) })...)
 			}
 		}
 	}

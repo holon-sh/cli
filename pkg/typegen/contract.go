@@ -252,7 +252,7 @@ func (s *Served) Document(name string) (*Document, error) {
 	return NewDocument(&Metadata{Identity: Identity{Name: name, Version: unversioned}, Schema: contract})
 }
 
-func normalized(schema json.RawMessage) string {
+func normalized(schema json.RawMessage) any {
 	value, _ := jsonschema.UnmarshalJSON(bytes.NewReader(schema))
 	eachSchema(value, func(v map[string]any) {
 		for k, member := range v {
@@ -262,14 +262,42 @@ func normalized(schema json.RawMessage) string {
 				case string, []any:
 					delete(v, k)
 				}
-			case "required", "enum", "type":
+			case "enum", "type":
 				if items, ok := member.([]any); ok {
 					slices.SortFunc(items, func(a, b any) int { return strings.Compare(encoded(a), encoded(b)) })
 				}
+			case "required":
+				names, _ := member.([]any)
+				set := map[string]any{}
+				for _, name := range names {
+					set[encoded(name)] = true
+				}
+				v[k] = set
 			}
 		}
 	})
-	return encoded(value)
+	return value
+}
+
+// changed reports whether a client generated from was may not fit now. If was is a plain object, the client sends and
+// reads only the properties that it names, so now may have more of them and of the types they use, and an output may
+// promise more of them. A keyword that is false only closes the object.
+func changed(was, now json.RawMessage, output bool) bool {
+	expected, published := normalized(was), normalized(now)
+	before, plain := expected.(map[string]any)
+	after, _ := published.(map[string]any)
+	for keyword, value := range before {
+		plain = plain && (value == false || slices.Contains([]string{"$schema", "$defs", "type", "properties", "required"}, keyword))
+	}
+	for _, keyword := range []string{"$defs", "properties", "required"} {
+		if all, ok := after[keyword].(map[string]any); ok && plain && (output || keyword != "required") {
+			known, _ := before[keyword].(map[string]any)
+			grown := maps.Clone(all)
+			maps.Copy(grown, known)
+			before[keyword] = grown
+		}
+	}
+	return encoded(expected) != encoded(published)
 }
 
 func eachSchema(v any, visit func(map[string]any)) {
@@ -297,12 +325,11 @@ func eachSchema(v any, visit func(map[string]any)) {
 
 func encoded(value any) string { data, _ := json.Marshal(value); return string(data) }
 
+// Changes returns what published no longer keeps of the contract that a caller expects. It leaves out the tools that
+// published adds, and the optional arguments and result fields that its tools gain. A contract that was not read has none.
 func Changes(expected, published *Metadata) []string {
-	switch {
-	case expected.Schema == nil:
-		return []string{"no expected contract"}
-	case published.Schema == nil:
-		return []string{"no published contract"}
+	if expected.Schema == nil || published.Schema == nil {
+		return nil
 	}
 	var changes []string
 	if expected.Schema.Tasks && !published.Schema.Tasks {
@@ -315,9 +342,9 @@ func Changes(expected, published *Metadata) []string {
 			switch {
 			case now < 0:
 				change = " removed"
-			case normalized(was.Input) != normalized(lists[i][now].Input):
+			case changed(was.Input, lists[i][now].Input, false):
 				change = " " + kind.input + " changed"
-			case was.Returns != lists[i][now].Returns, normalized(was.Output) != normalized(lists[i][now].Output):
+			case was.Returns != lists[i][now].Returns, changed(was.Output, lists[i][now].Output, true):
 				change = " " + kind.output + " changed"
 			case was.readOnly() && !lists[i][now].readOnly():
 				change = " is no longer a read"

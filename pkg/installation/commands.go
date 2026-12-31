@@ -114,14 +114,14 @@ func newCommands(config commandConfig) []*cobra.Command {
 				}
 				return withClient(cmd, &config, func(m *Client) error { return m.DeleteSession(cmd.Context(), args[0], "", false) })
 			})),
-		withProject(withProgress(&cobra.Command{
+		withConfirmation(withProject(withProgress(&cobra.Command{
 			Use: "deploy [APP[=SOURCE]...]", Short: "Deploy apps to production",
-			Long:    "Deploy every app, or the named apps, to production, with any app they require that is not there yet. Production apps this deploy does not name keep running; holon app remove removes one.\n\n" + appsHelp,
+			Long:    "Deploy every app, or the named apps, to production, with any app they require that is not there yet. Production apps this deploy does not name keep running; holon app remove removes one. Removing a binding from an app requires --yes.\n\n" + appsHelp,
 			Example: "  # Deploy every app in holon.yaml\n  holon deploy\n\n  # Deploy one app\n  holon deploy chat\n\n  # Deploy an app from a directory, then let anyone call it\n  holon deploy notes=../notes\n  holon access set notes public --env prod",
 			RunE: func(cmd *cobra.Command, _ []string) error {
 				return runDeploy(cmd.Context(), cmd.OutOrStdout(), config)
 			},
-		}, &config, "Deployment ready"), &config),
+		}, &config, "Deployment ready"), &config), &config),
 		newLogsCommand(&config),
 		newValuesCommand(&config, "secret", "API_KEY", &cobra.Command{
 			Use: "set APP VARIABLE", Args: cobra.ExactArgs(2),
@@ -391,6 +391,11 @@ func withProject(cmd *cobra.Command, config *commandConfig) *cobra.Command {
 	return cmd
 }
 
+func withConfirmation(cmd *cobra.Command, config *commandConfig) *cobra.Command {
+	cmd.Flags().BoolVarP(&config.Auth.confirm, "yes", "y", false, "Confirm removing an app or a binding from production")
+	return cmd
+}
+
 func withProgress(cmd *cobra.Command, config *commandConfig, message string) *cobra.Command {
 	var verbose bool
 	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "Show verbose output")
@@ -416,19 +421,11 @@ func writeTable(out io.Writer, header string, write func(io.Writer)) error {
 }
 
 func newAppCommand(config *commandConfig) *cobra.Command {
-	var yes bool
-	remove := withProgress(withScope(&cobra.Command{Use: "remove APP", Short: "Remove an app from a deployment", Args: cobra.ExactArgs(1),
+	remove := withConfirmation(withProgress(withScope(&cobra.Command{Use: "remove APP", Short: "Remove an app from a deployment", Args: cobra.ExactArgs(1),
 		Long:    "Remove an app. Removing from production requires --yes. " + singleDevelopmentSession,
 		Example: "  # Remove an app from its development session\n  holon app remove chat\n\n  # Remove an app from production\n  holon app remove chat --env prod --yes\n\n  # Remove an app from one development session\n  holon app remove chat --session my-session"},
 		func(cmd *cobra.Command, args []string, scope configurationScope) error {
 			return withSessionApp(cmd, config, scope, args[0], func(manager *Client, target sessionTarget) error {
-				if scope == protocol.ProductionName && !yes {
-					effect := "revokes its OAuth delegations"
-					if len(target.app.Bindings) > 0 {
-						effect = "unbinds " + strings.Join(target.app.Bindings, ", ") + " and " + effect
-					}
-					return fmt.Errorf("removing %s from production %s; pass --yes to confirm", args[0], effect)
-				}
 				accepted, err := target.replace(cmd.Context(), manager, []protocol.App{}, args...)
 				if err == nil {
 					_, err = waitSessionReady(cmd.Context(), manager, accepted, config.output, []protocol.App{target.app})
@@ -440,8 +437,7 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 				_, err = fmt.Fprintf(cmd.OutOrStdout(), "Removed %s from %s.\n", args[0], target.label())
 				return err
 			})
-		}), config, "Done")
-	remove.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm removing an app from production")
+		}), config, "Done"), config)
 	return commandGroup("app", "Inspect and remove deployed apps",
 		withScope(&cobra.Command{Use: "list", Short: "List apps with their source, access and egress", Args: cobra.NoArgs,
 			Example: scopedExample("List the apps of every development session", "holon app list")},
