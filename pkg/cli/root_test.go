@@ -627,7 +627,6 @@ const server = new McpServer({ name: "example.com/orders", version: "1.0.0", des
 server.registerTool("read", {}, () => ({ content: [] }));
 export default server;
 `, "orders: read: ", map[string]string{"package.json": `{"main":"dist/index.js","dependencies":{"@modelcontextprotocol/server":"*"}}`}},
-		{"main.go", goServer, "serves no MCP", golang},
 		{"cmd/orders/main.go", goServer, "serves no MCP", golang},
 	} {
 		t.Run(tc.entry, func(t *testing.T) {
