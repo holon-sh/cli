@@ -189,9 +189,10 @@ func newLocalAuthManager(config ClientConfig) (*Client, error) {
 		manager.machine = &clientcredentials.Config{ClientID: id, ClientSecret: secret, AuthStyle: oauth2.AuthStyleInHeader}
 	} else if token := os.Getenv("HOLON_ID_TOKEN"); token != "" {
 		manager.assertion = func(context.Context) (string, error) { return token, nil }
-	} else if request := os.Getenv("ACTIONS_ID_TOKEN_REQUEST_URL"); request != "" {
-		runner := os.Getenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
-		manager.assertion = func(ctx context.Context) (string, error) { return manager.githubAssertion(ctx, request, runner) }
+	} else if os.Getenv("ACTIONS_ID_TOKEN_REQUEST_URL") != "" {
+		manager.assertion = func(ctx context.Context) (string, error) {
+			return clientutil.GitHubToken(ctx, manager.clientWithTimeout(discoveryTimeout), manager.info.OAuth.Issuer)
+		}
 	}
 	if manager.assertion != nil {
 		manager.machine = &clientcredentials.Config{AuthStyle: oauth2.AuthStyleInParams}
@@ -642,21 +643,6 @@ func (m *Client) machineToken(ctx context.Context, audience string) (*oauth2.Tok
 	}
 	m.state.Access[audience] = token
 	return token, nil
-}
-
-func (m *Client) githubAssertion(ctx context.Context, requestURL, runner string) (string, error) {
-	var status int
-	var body []byte
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL+"&audience="+url.QueryEscape(m.info.OAuth.Issuer), nil)
-	if err == nil {
-		request.Header.Set(protocol.HeaderAuthorization, "Bearer "+runner)
-		status, body, err = m.identityRequest(request)
-	}
-	var issued struct{ Value string }
-	if err != nil || status != http.StatusOK || json.Unmarshal(body, &issued) != nil || issued.Value == "" {
-		return "", fmt.Errorf("GitHub Actions issued no identity token: %w", cmp.Or(ctx.Err(), err, fmt.Errorf("HTTP %d", status)))
-	}
-	return issued.Value, nil
 }
 
 func (config ClientConfig) AppToken(ctx context.Context, resource string) (string, error) {
