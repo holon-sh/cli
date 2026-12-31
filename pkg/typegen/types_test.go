@@ -15,6 +15,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/holon-sh/cli/pkg/mcpregistry"
+	"github.com/holon-sh/protocol"
 	_ "github.com/holon-sh/sdk-go"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -1014,13 +1016,15 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"example.com/shop/holon/datastore"; "example.com/shop/holon/orders"
 )
+type AppConfig struct { Requires map[string]struct{}; Bindings []string }
+var config = AppConfig{Requires: map[string]struct{}{"orders": {}}, Bindings: []string{"data-store"}}
 func total(ctx context.Context, _ *mcp.CallToolRequest, in orders.LookupInput) (*mcp.CallToolResult, any, error) {
 	order, err := orders.Client{}.Lookup(ctx, orders.LookupInput{Id: datastore.STORE_URL()})
 	return nil, order, err
 }
 func main() {
 	capabilities := &mcp.ServerCapabilities{}
-	capabilities.AddExtension("sh.holon/app", map[string]any{"requires": map[string]any{"orders": map[string]any{}}, "bindings": []string{"data-store"}})
+	capabilities.AddExtension("sh.holon/app", map[string]any{"requires": config.Requires, "bindings": config.Bindings})
 	server := mcp.NewServer(&mcp.Implementation{Name: "example.com/shop", Version: "1.2.0", Description: "Shop"}, &mcp.ServerOptions{Capabilities: capabilities})
 	mcp.AddTool(server, &mcp.Tool{Name: "total"}, total)
 	log.Fatal(holon.Serve(context.Background(), server))
@@ -1041,6 +1045,74 @@ func main() {
 				put(t, tc.app, tc.client, tc.stale)
 			}
 		})
+	}
+}
+
+// Go can't compile an app before its clients exist, and an import says neither an app's dashes nor its URL or version.
+func TestGoClientsComeFromConstantsOrSources(t *testing.T) {
+	t.Parallel()
+	app, orders := goApp(t, "example.com/shop"), ordersServer(t)
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"server":{"name":"example.com/billing","version":"1.2.0","description":"Billing","remotes":[{"type":"streamable-http","url":%q}]}}`, orders)
+	}))
+	t.Cleanup(registry.Close)
+	put(t, app, "server.go", `package main
+import (
+	"context"; "log"
+	holon "github.com/holon-sh/sdk-go"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"example.com/shop/config"; "example.com/shop/holon/billing"; "example.com/shop/holon/huggingface"; "example.com/shop/holon/incidentio"
+)
+var _, _, _ = billing.Client{}.GetOrder, huggingface.Client{}.GetOrder, incidentio.Client{}.Lookup
+func main() {
+	capabilities := &mcp.ServerCapabilities{}
+	capabilities.AddExtension("sh.holon/app", map[string]any{"requires": config.Shop.Requires})
+	log.Fatal(holon.Serve(context.Background(), mcp.NewServer(&mcp.Implementation{Name: "example.com/shop", Version: "1.2.0", Description: "Shop"}, &mcp.ServerOptions{Capabilities: capabilities})))
+}
+`)
+	want := map[string]mcpregistry.Requirement{
+		"billing":      {RegistryRef: protocol.RegistryRef{Name: "example.com/billing", Version: "1.2.0", Registry: registry.URL}},
+		"hugging-face": {URL: orders}, "incident-io": {},
+	}
+	requires := fmt.Sprintf(`map[string]Requirement{"billing": {Name: "example.com/billing", Version: "1.2.0", Registry: %q}, hub: {URL: "http://" + host}, "incident-io": {}}`, registry.URL)
+	computed := "var Shop = AppConfig{Requires: requires()}\nfunc requires() map[string]Requirement { return " + requires + " }"
+	for _, tc := range []struct {
+		name, config, refused string
+		sources               []Source
+	}{
+		{name: "constants", config: "var Shop = AppConfig{Requires: " + requires + "}"},
+		{name: "a computed URL", config: "var Shop = AppConfig{Requires: map[string]Requirement{hub: {URL: url()}}}\nfunc url() string { return host }", refused: "hugging-face: MCP URL must be"},
+		{name: "computed", config: computed, refused: "billing is not in Requires or Bindings"},
+		{name: "computed, with sources", config: computed, sources: []Source{
+			{Alias: "billing", Server: Endpoint(orders)}, {Alias: "hugging-face", Server: Endpoint(orders)}, {Alias: "incident-io", Server: Installed("incident-io")},
+		}},
+	} {
+		put(t, app, "config/config.go", fmt.Sprintf(`package config
+const hub, host = "hugging-face", %q
+type (
+	Requirement struct {
+		URL string "json:\"url,omitempty\""
+		Name string "json:\"name,omitempty\""
+		Version string "json:\"version,omitempty\""
+		Registry string "json:\"registry,omitempty\""
+	}
+	AppConfig struct { Requires map[string]Requirement }
+)
+%s
+`, strings.TrimPrefix(orders, "http://"), tc.config))
+		got, err := Descriptor(t.Context(), app, Options{Sources: tc.sources, AppContract: func(_ context.Context, name string) (*Document, error) {
+			if name != "incident-io" {
+				return nil, fmt.Errorf("%s is not installed", name)
+			}
+			return NewDocument(ordersMetadata())
+		}})
+		if tc.refused != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.refused) {
+				t.Errorf("%s: %v, want %s", tc.name, err, tc.refused)
+			}
+		} else if err != nil || !reflect.DeepEqual(got.Requires, want) {
+			t.Errorf("%s: %+v, %v", tc.name, got, err)
+		}
 	}
 }
 

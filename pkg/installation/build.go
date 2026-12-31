@@ -191,7 +191,7 @@ func (o buildOptions) describe(ctx context.Context, manifest manifestSpec, app m
 			return siblings, func(ctx context.Context, name string) (*typegen.Document, error) {
 				document, err := o.manager.appDocument(ctx, protocol.ProductionName, name)
 				if HTTPStatus(err) == http.StatusNotFound {
-					err = fmt.Errorf("neither this project nor the installation has the app; if its name has a dash, or %s requires it by its url or published version, first run holon types generate -s NAME=SOURCE", app.Name)
+					err = errors.New("neither this project nor the installation has the app")
 				}
 				return document, err
 			}, func() {}

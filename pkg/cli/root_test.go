@@ -247,7 +247,7 @@ func TestGoAppsInAFreshClone(t *testing.T) {
 		"caller/staging.yaml":    "apps:\n- {name: caller, path: .}\n- {name: solo, path: ../solo}\n",
 		"caller/wrong/server.go": "package main\n\nfunc main() {}\n", "caller/caller.go": "package caller\n",
 		"fork/holon.yaml":         "apps:\n- {name: fork, path: cmd/fork/server.go}\n- {name: depot, path: ../shop/depot}\n",
-		"fork/cmd/fork/server.go": "package main\n\nimport _ \"example.com/fork/holon/depot\"\n\nfunc main() {}\n",
+		"fork/cmd/fork/server.go": "package main\n\nimport _ \"example.com/fork/holon/depot\"\n\ntype AppConfig struct{ Requires map[string]struct{} }\n\nvar _ = AppConfig{Requires: map[string]struct{}{\"depot\": {}}}\n\nfunc main() {}\n",
 		"sdk/go.mod":              "module github.com/holon-sh/sdk-go\n\ngo 1.27.0\n", "sdk/holon.go": "package holon\n",
 	}
 	goMod := strings.Replace(testfiles.Read(t, "../..", "go.mod"), "modelcontextprotocol/go-sdk v1.9.1\n", "modelcontextprotocol/go-sdk v1.9.1 // indirect\n", 1)
@@ -256,14 +256,17 @@ func TestGoAppsInAFreshClone(t *testing.T) {
 		files[module+"/go.sum"] = testfiles.Read(t, "../..", "go.sum")
 	}
 	files["fork/go.mod"] += "\nreplace github.com/holon-sh/sdk-go => ../sdk\n"
-	for _, app := range []struct{ dir, name, imports string }{
-		{"loop/a", "a", "example.com/loop/holon/b"}, {"loop/b", "b", "example.com/loop/holon/a"},
-		{"shop", "orders", "example.com/shop/holon/stock"}, {"shop/stock", "stock", "example.com/shop/holon/depot"}, {"shop/depot", "depot", "os"},
-		{"solo", "solo", "example.com/solo/holon/stock"}, {"solo/unlisted", "unlisted", "example.com/solo/holon/stock"}, {"solo/installed", "stock", "os"},
-		{"bound", "bound", "example.com/bound/holon/db"}, {"deep/cmd/deep", "deep", "example.com/deep/holon/stock"},
+	for _, app := range []struct{ dir, name, imports, uses string }{
+		{"loop/a", "a", "example.com/loop/holon/b", `Requires: Apps{"b": {}}`}, {"loop/b", "b", "example.com/loop/holon/a", `Requires: Apps{"a": {}}`},
+		{"shop", "orders", "example.com/shop/holon/stock", `Requires: Apps{"stock": {}}`}, {"shop/stock", "stock", "example.com/shop/holon/depot", `Requires: Apps{"depot": {}}`}, {"shop/depot", "depot", "os", ""},
+		{"solo", "solo", "example.com/solo/holon/stock", `Requires: Apps{"stock": {}}`}, {"solo/unlisted", "unlisted", "example.com/solo/holon/stock", `Requires: Apps{"stock": {}}`}, {"solo/installed", "stock", "os", ""},
+		{"bound", "bound", "example.com/bound/holon/db", `Bindings: []string{"db"}`}, {"deep/cmd/deep", "deep", "example.com/deep/holon/stock", `Requires: Apps{"stock": {}}`},
 	} {
-		files[app.dir+"/server.go"] = strings.NewReplacer("NAME", app.name, "IMPORT", app.imports).Replace(`package main
+		files[app.dir+"/server.go"] = strings.NewReplacer("NAME", app.name, "IMPORT", app.imports, "USES", app.uses).Replace(`package main
 import ("context"; "log"; holon "github.com/holon-sh/sdk-go"; _ "IMPORT")
+type Apps map[string]struct{}
+type AppConfig struct { Requires Apps; Bindings []string }
+var _ = AppConfig{USES}
 var app = holon.NewApp(holon.AppConfig{Name: "example.com/NAME", Version: "1.0.0", Description: "App"})
 var _ = app.Fn.Read("NAME_status", "Status.", func(context.Context, struct{}) (string, error) { return status, nil })
 func main() { log.Fatal(app.Serve(context.Background())) }

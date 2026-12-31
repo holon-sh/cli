@@ -8,6 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/constant"
+	"go/parser"
+	"go/token"
+	"go/types"
 	"io"
 	"maps"
 	"net"
@@ -534,11 +539,11 @@ func runGo(ctx context.Context, s *preparedSource, o Options, methods []string) 
 	}
 	if err = build(""); err != nil {
 		module := findUp(evalPath(s.origin), "go.mod")
-		packages := importedClients(ctx, program, module, main)
+		packages, sources := ownPackages(ctx, program, module, main)
 		if len(packages) == 0 {
 			return nil, err
 		}
-		overlay, overlayErr := clientOverlay(ctx, s, o, filepath.Dir(module), packages, dir)
+		overlay, overlayErr := clientOverlay(ctx, s, o, filepath.Dir(module), packages, sources, dir)
 		if overlayErr != nil {
 			return nil, errors.Join(err, overlayErr)
 		}
@@ -584,38 +589,30 @@ func runGo(ctx context.Context, s *preparedSource, o Options, methods []string) 
 }
 
 // clientOverlay writes the clients in packages to dir, since a fresh clone of module does not have them, and returns the file
-// that adds them to a build of s.
-func clientOverlay(ctx context.Context, s *preparedSource, o Options, module string, packages []string, dir string) (string, error) {
+// that adds them to a build of s. The app that each one calls is the one that sources, the files of s, require or bind.
+func clientOverlay(ctx context.Context, s *preparedSource, o Options, module string, packages []string, sources [][]string, dir string) (string, error) {
 	if slices.Contains(o.building, s.origin) {
 		return "", fmt.Errorf("contract dependency cycle at %s", s.origin)
 	}
 	o.building = append(slices.Clone(o.building), s.origin)
 	siblings, installed, done := o.Workspace(s.origin)
 	defer done()
-	named := map[string]Source{}
-	for name, sibling := range siblings {
-		named[strings.ReplaceAll(name, "-", "")] = Source{Alias: name, Server: sibling}
+	c := Consumer{Name: s.origin, Dir: s.origin, Targets: []string{TargetGo}, Descriptor: writtenConfig(sources)}
+	required, err := RequiredSources(c.Descriptor, siblings)
+	if err != nil {
+		return "", err
 	}
-	for _, source := range o.Sources {
+	named := map[string]Source{}
+	for _, source := range append(required, o.Sources...) {
 		named[strings.ReplaceAll(source.Alias, "-", "")] = source
 	}
 	o.AppContract, o.Sources = installed, nil
-	uses := &mcpregistry.Descriptor{HolonMetadata: mcpregistry.HolonMetadata{Requires: map[string]mcpregistry.Requirement{}}}
-	c := Consumer{Name: s.origin, Dir: s.origin, Targets: []string{TargetGo}, Descriptor: uses}
 	for _, name := range packages {
 		source, known := named[name]
 		if !known {
-			source = Source{Alias: name, Server: Installed(name)}
+			return "", fmt.Errorf("%s is not in Requires or Bindings of the app's AppConfig, where holon reads it before the app compiles; write it there with constants, or first run holon types generate -s NAME=SOURCE", name)
 		}
-		document, err := ResolveDocument(ctx, source, o)
-		if err != nil {
-			return "", fmt.Errorf("%s: %w", source.Alias, err)
-		}
-		uses.Requires[source.Alias] = mcpregistry.Requirement{}
-		if _, err := document.Schema.variables(source.Alias); err == nil {
-			uses.Bindings = append(uses.Bindings, source.Alias)
-		}
-		c.Sources = append(c.Sources, Source{Alias: source.Alias, Server: document})
+		c.Sources = append(c.Sources, source)
 	}
 	prepared, err := Prepare(ctx, []Consumer{c}, o)
 	if err != nil {
@@ -630,21 +627,69 @@ func clientOverlay(ctx context.Context, s *preparedSource, o Options, module str
 	return overlay, errors.Join(err, prepared.WriteClients(s.origin, dir))
 }
 
-// importedClients returns the packages that the program in dir imports among the generated clients of module, a go.mod file.
-// It finds none if Go can't load the program, which its build reports.
-func importedClients(ctx context.Context, program, module, dir string) (packages []string) {
-	var imports bytes.Buffer
+// ownPackages lists the packages of module, a go.mod file, in the program in dir: the generated clients by name, and the files
+// of each other one. It finds none if Go can't load the program, which its build reports.
+func ownPackages(ctx context.Context, program, module, dir string) (clients []string, sources [][]string) {
+	var listed bytes.Buffer
 	data, err := os.ReadFile(module)
 	if err == nil {
-		err = commandenv.RunStreaming(ctx, dir, program, []string{"list", "-e", "-deps", "."}, append(os.Environ(), hermetic...), &imports, io.Discard)
+		err = commandenv.RunStreaming(ctx, dir, program, []string{"list", "-e", "-deps", "-f", `{{.ImportPath}}{{range .GoFiles}}{{"\t"}}{{$.Dir}}/{{.}}{{end}}`, "."}, append(os.Environ(), hermetic...), &listed, io.Discard)
 	}
-	clients := modfile.ModulePath(data) + "/" + slots[TargetGo].directory + "/"
-	for line := range strings.Lines(imports.String()) {
-		if name, ok := strings.CutPrefix(strings.TrimSpace(line), clients); ok && err == nil {
-			packages = append(packages, name)
+	own := modfile.ModulePath(data) + "/"
+	for line := range strings.Lines(listed.String()) {
+		files := strings.Split(strings.TrimSpace(line), "\t")
+		if name, ok := strings.CutPrefix(files[0], own+slots[TargetGo].directory+"/"); ok && err == nil {
+			clients = append(clients, name)
+		} else if strings.HasPrefix(files[0]+"/", own) {
+			sources = append(sources, files[1:])
 		}
 	}
-	return packages
+	return clients, sources
+}
+
+// writtenConfig returns the Requires and Bindings of the AppConfig in the packages of a Go app, where a value that is not
+// constant is its own source text, which names no app and no server.
+func writtenConfig(packages [][]string) *mcpregistry.Descriptor {
+	var written struct {
+		Requires map[string]mcpregistry.Requirement
+		Bindings []string
+	}
+	for _, names := range packages {
+		positions, files := token.NewFileSet(), []*ast.File{}
+		for _, name := range names {
+			file, _ := parser.ParseFile(positions, name, nil, parser.SkipObjectResolution)
+			files = append(files, file)
+		}
+		constants := types.Info{Types: map[ast.Expr]types.TypeAndValue{}}
+		_, _ = (&types.Config{Error: func(error) {}}).Check("", positions, files, &constants)
+		var value func(ast.Expr) any
+		value = func(e ast.Expr) any {
+			literal, ok := e.(*ast.CompositeLit)
+			if !ok {
+				return cmp.Or(constant.Val(constants.Types[e].Value), any(types.ExprString(e)))
+			}
+			members, elements := map[string]any{}, []any(nil)
+			for _, element := range literal.Elts {
+				if member, ok := element.(*ast.KeyValueExpr); ok {
+					members[fmt.Sprint(value(member.Key))] = value(member.Value)
+				} else {
+					elements = append(elements, value(element))
+				}
+			}
+			if len(members) > 0 {
+				return members
+			}
+			return elements
+		}
+		for _, file := range files {
+			for node := range ast.Preorder(file) {
+				if config, ok := node.(*ast.CompositeLit); ok && strings.HasSuffix(types.ExprString(config.Type), "AppConfig") {
+					_ = json.Unmarshal([]byte(encoded(value(config))), &written)
+				}
+			}
+		}
+	}
+	return &mcpregistry.Descriptor{HolonMetadata: mcpregistry.HolonMetadata{Requires: written.Requires, Bindings: written.Bindings}}
 }
 
 // servesNothing reports whether the server at address answers an empty POST to /mcp as no MCP server does, which refuses it

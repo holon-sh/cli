@@ -44,6 +44,8 @@ app := holon.NewApp(holon.AppConfig{
 
 Its settings, egress and icons go there too. An app made with another MCP SDK declares the same in the capability extension `sh.holon/app`.
 
+Write `Requires` and `Bindings` of a Go app with constants. The app does not compile without the clients of those apps, so until they exist, `holon` reads the two from its source.
+
 ### Types
 
 `holon types check` generates the typed clients and type-checks the calls to them. `holon types generate` only generates, for your editor. While `holon dev` runs, it keeps the clients current instead.

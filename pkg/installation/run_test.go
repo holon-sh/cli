@@ -1101,10 +1101,14 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"example.com/shop/holon/datastore"
 )
-var Find = datastore.Client{}.Lookup
+type AppConfig struct { Requires map[string]struct{} }
+var (
+	config = AppConfig{Requires: map[string]struct{}{"data-store": {}}}
+	Find = datastore.Client{}.Lookup
+)
 func main() {
 	capabilities := &mcp.ServerCapabilities{}
-	capabilities.AddExtension("sh.holon/app", map[string]any{"egress": []any{}, "requires": map[string]any{"data-store": map[string]any{}}})
+	capabilities.AddExtension("sh.holon/app", map[string]any{"egress": []any{}, "requires": config.Requires})
 	log.Fatal(holon.Serve(context.Background(), mcp.NewServer(&mcp.Implementation{Name: "example.com/shop", Version: "1.0.0", Description: "Shop"}, &mcp.ServerOptions{Capabilities: capabilities})))
 }
 `,
