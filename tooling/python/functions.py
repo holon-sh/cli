@@ -231,14 +231,16 @@ def modules(cache: Path) -> Iterator[tuple[str, Path, Path]]:
         inside[:] = [each for each in inside if each[0] != "." and each not in skipped]
         paths += [Path(directory, each) for each in files if each.endswith(".py")]
     found = set()
-    for path in sorted(paths, key=lambda path: (-len(path.parts), path)):
+    for path in sorted(paths, key=lambda path: (-len(bytes(path)), path)):
         for start in range(len(path.parts)):
             module = Path(*path.parts[start:]).with_suffix("")
             refs = cache / f"{module}.refs.json"
-            # What mypy writes of a module names its file. That can be another one of the same name.
+            # What mypy writes of a module names its file, as it is or in JSON. That can be another one of the same name.
+            written = bytes(path), json.dumps(str(path))[1:-1].encode()
             if refs not in found and any(
-                bytes(path) in each.read_bytes()
+                name in each.read_bytes()
                 for each in cache.glob(f"{module}.meta.*")
+                for name in written
             ):
                 found.add(refs)
                 parts = module.parts[:-1] if module.name == "__init__" else module.parts
@@ -275,13 +277,14 @@ def tools(clients: dict[str, ast.Module]) -> None:
 
 
 def main(cache: Path) -> None:
-    clients = {}
+    clients, sources = {}, {}
     for name, path, refs in modules(cache):
         if name.startswith("holon.apps"):
             clients[name] = ast.parse(path.read_bytes())
         elif not path.with_suffix(".pyi").exists():  # which mypy reads instead
-            module = Module(path, refs)
-            module.read(module.tree, name, module.tree)
+            sources[name] = Module(path, refs)
+    for name, module in sources.items():
+        module.read(module.tree, name, module.tree)
     tools(clients)
     described: set[str] = set()
     for function in functions.values():
