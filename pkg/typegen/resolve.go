@@ -346,6 +346,7 @@ type preparedSource struct {
 	read          func() error // reads its functions, once
 }
 
+func (s *preparedSource) file() string     { return filepath.Join(s.origin, s.entry) }
 func (s *preparedSource) target() string   { return entryTargets[filepath.Ext(s.entry)] }
 func (s *preparedSource) language() string { return string(slots[s.target()].language) }
 
@@ -525,7 +526,7 @@ func runGo(ctx context.Context, s *preparedSource, o Options, methods []string) 
 		return nil, err
 	}
 	defer os.RemoveAll(dir)
-	server, main := filepath.Join(dir, "server"), filepath.Join(s.origin, filepath.Dir(s.entry))
+	server, main := filepath.Join(dir, "server"), filepath.Dir(s.file())
 	var stderr bytes.Buffer
 	build := func(overlay string) error {
 		if err := checkGoMod(ctx, program, s.origin, overlay); err != nil {
@@ -591,10 +592,10 @@ func runGo(ctx context.Context, s *preparedSource, o Options, methods []string) 
 // clientOverlay writes the clients in packages to dir, since a fresh clone of module does not have them, and returns the file
 // that adds them to a build of s. The app that each one calls is the one that sources, the files of s, require or bind.
 func clientOverlay(ctx context.Context, s *preparedSource, o Options, module string, packages []string, sources [][]string, dir string) (string, error) {
-	if slices.Contains(o.building, s.origin) {
-		return "", fmt.Errorf("contract dependency cycle at %s", s.origin)
+	if slices.Contains(o.building, s.file()) {
+		return "", fmt.Errorf("contract dependency cycle at %s", s.file())
 	}
-	o.building = append(slices.Clone(o.building), s.origin)
+	o.building = append(slices.Clone(o.building), s.file())
 	siblings, installed, done := o.Workspace(s.origin)
 	defer done()
 	c := Consumer{Name: s.origin, Dir: s.origin, Targets: []string{TargetGo}, Descriptor: writtenConfig(sources)}
@@ -1406,7 +1407,7 @@ func (p *Prepared) CheckEntry(consumer string) (entry, language string, ok bool)
 	if c == nil || c.server == nil {
 		return "", "", false
 	}
-	entry, _ = filepath.Rel(c.Dir, filepath.Join(c.server.origin, c.server.entry))
+	entry, _ = filepath.Rel(c.Dir, c.server.file())
 	return filepath.ToSlash(entry), c.server.language(), true
 }
 
@@ -1525,7 +1526,7 @@ func (p *preparer) resolve(ctx context.Context, source Source) (*Document, error
 	switch server := source.Server.(type) {
 	case Path:
 		dep := p.paths[server.Dir]
-		if i := slices.IndexFunc(p.consumers, func(c *preparedConsumer) bool { return c.server != nil && c.server.origin == dep.origin }); i >= 0 {
+		if i := slices.IndexFunc(p.consumers, func(c *preparedConsumer) bool { return c.server != nil && c.server.file() == dep.file() }); i >= 0 {
 			c := p.consumers[i]
 			if p.visiting[c] {
 				return nil, fmt.Errorf("contract dependency cycle at %s", c.Name)

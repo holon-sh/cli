@@ -105,6 +105,9 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		}
 		maps.Copy(inner.siblings, project.siblings)
 		project.App, project.siblings = cmp.Or(project.App, inner.App), inner.siblings
+		if len(project.apps) > 1 {
+			apps, found = project.apps, false
+		}
 	}
 	options := typegen.Options{Stderr: cmd.ErrOrStderr(), Workspace: resolveApp.workspace(project.File, manifestFile != "")}
 	var consumers []typegen.Consumer
@@ -208,6 +211,7 @@ type EnclosingWorkspace struct {
 	App      string
 	Entry    string // the entry of App, if its path names one
 	Err      error
+	apps     []manifest.App // those of the project in the folder, of which App is the first
 	siblings map[string]typegen.Path
 }
 
@@ -249,13 +253,20 @@ func newWorkspace(file, root, dir string, apps []manifest.App, err error) Enclos
 		if app.Path == "" {
 			continue
 		}
-		if p, err := clientDir(app.Path); err != nil {
+		p, err := clientDir(app.Path)
+		if err != nil {
 			continue
-		} else if p != dir {
-			ws.siblings[app.Name] = typegen.Path{Dir: filepath.Join(p, app.Entry)}
-		} else if ws.App == "" {
-			ws.App, ws.Entry = app.Name, app.Entry
 		}
+		ws.siblings[app.Name] = typegen.Path{Dir: filepath.Join(p, app.Entry)}
+		if p == dir {
+			ws.apps = append(ws.apps, app)
+		}
+	}
+	if len(ws.apps) > 0 {
+		ws.App, ws.Entry = ws.apps[0].Name, ws.apps[0].Entry
+	}
+	if len(ws.apps) == 1 {
+		delete(ws.siblings, ws.App)
 	}
 	return ws
 }

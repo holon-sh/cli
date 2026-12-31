@@ -243,6 +243,7 @@ func TestGoAppsInAFreshClone(t *testing.T) {
 		"solo/holon.yaml":        "apps:\n- {name: solo, path: .}\n",
 		"bound/holon.yaml":       "apps:\n- {name: bound, path: .}\n",
 		"deep/holon.yaml":        "apps:\n- {name: deep, path: cmd/deep/server.go}\n",
+		"pair/holon.yaml":        "apps:\n- {name: gate, path: cmd/gate/server.go}\n- {name: worker, path: cmd/worker/server.go}\n- {name: stock, path: ../solo/installed}\n",
 		"caller/holon.yaml":      "apps:\n- {name: caller, path: .}\n- {name: stock, path: wrong}\n- {name: orders, path: ../shop}\n",
 		"caller/staging.yaml":    "apps:\n- {name: caller, path: .}\n- {name: solo, path: ../solo}\n",
 		"caller/wrong/server.go": "package main\n\nfunc main() {}\n", "caller/caller.go": "package caller\n",
@@ -251,7 +252,7 @@ func TestGoAppsInAFreshClone(t *testing.T) {
 		"sdk/go.mod":              "module github.com/holon-sh/sdk-go\n\ngo 1.27.0\n", "sdk/holon.go": "package holon\n",
 	}
 	goMod := strings.Replace(testfiles.Read(t, "../..", "go.mod"), "modelcontextprotocol/go-sdk v1.9.1\n", "modelcontextprotocol/go-sdk v1.9.1 // indirect\n", 1)
-	for _, module := range []string{"loop", "shop", "solo", "caller", "fork", "bound", "deep"} {
+	for _, module := range []string{"loop", "shop", "solo", "caller", "fork", "bound", "deep", "pair"} {
 		files[module+"/go.mod"] = strings.Replace(goMod, "module github.com/holon-sh/cli\n", "module example.com/"+module+"\n", 1)
 		files[module+"/go.sum"] = testfiles.Read(t, "../..", "go.sum")
 	}
@@ -261,6 +262,7 @@ func TestGoAppsInAFreshClone(t *testing.T) {
 		{"shop", "orders", "example.com/shop/holon/stock", `Requires: Apps{"stock": {}}`}, {"shop/stock", "stock", "example.com/shop/holon/depot", `Requires: Apps{"depot": {}}`}, {"shop/depot", "depot", "os", ""},
 		{"solo", "solo", "example.com/solo/holon/stock", `Requires: Apps{"stock": {}}`}, {"solo/unlisted", "unlisted", "example.com/solo/holon/stock", `Requires: Apps{"stock": {}}`}, {"solo/installed", "stock", "os", ""},
 		{"bound", "bound", "example.com/bound/holon/db", `Bindings: []string{"db"}`}, {"deep/cmd/deep", "deep", "example.com/deep/holon/stock", `Requires: Apps{"stock": {}}`},
+		{"pair/cmd/gate", "gate", "example.com/pair/holon/worker", `Requires: Apps{"worker": {}}`}, {"pair/cmd/worker", "worker", "example.com/pair/holon/stock", `Requires: Apps{"stock": {}}`},
 	} {
 		files[app.dir+"/server.go"] = strings.NewReplacer("NAME", app.name, "IMPORT", app.imports, "USES", app.uses).Replace(`package main
 import ("context"; "log"; holon "github.com/holon-sh/sdk-go"; _ "IMPORT")
@@ -312,6 +314,7 @@ func main() { log.Fatal(app.Serve(context.Background())) }
 		}
 	}
 	run(t, false, "types", "generate", "-s", "stock=shop/stock", "solo")
+	run(t, false, "types", "generate", "--contract", "pair/cmd/gate/server.go")
 	runFails(t, "dependency cycle", "types", "generate", "--contract", "loop/a")
 	runFails(t, "sdk-go => ../sdk escapes the application directory", "types", "generate", "--contract", "fork/cmd/fork/server.go")
 	run(t, false, "types", "generate", "-s", "shop", "caller")
@@ -601,6 +604,24 @@ func TestAnAppNamesOneOfTwoEntries(t *testing.T) {
 	}
 	t.Chdir(orders)
 	runFails(t, "the app here requires (none)", "list", "stock")
+}
+
+func TestAppsOfOneFolder(t *testing.T) {
+	root := tempDir(t)
+	both, shop := filepath.Join(root, "both"), filepath.Join(root, "shop")
+	writeCaller(t, shop, "shop", `"requires":{"worker":{}}`)
+	testfiles.Write(t, root, map[string]string{
+		"holon.yaml":          "apps:\n- {name: gate, path: both/gate.py}\n- {name: worker, path: both/worker.py}\n- {name: shop, path: shop}\n",
+		"both/pyproject.toml": pythonProject, "both/gate.py": serverOf("gate", ""), "both/worker.py": strings.Replace(serverOf("worker", ""), "read", "work", 1),
+	})
+	for _, dir := range []string{root, both} {
+		if out := run(t, false, "check", dir); !strings.Contains(out, "gate: read: ") || !strings.Contains(out, "worker: work: ") {
+			t.Errorf("check of %s printed %q", dir, out)
+		}
+	}
+	if client := testfiles.Read(t, shop, "generated/holon-sh/tools/worker/index.d.mts"); !strings.Contains(client, "work:") {
+		t.Errorf("client of worker = %s", client)
+	}
 }
 
 func TestCheckOfANamedEntry(t *testing.T) {
