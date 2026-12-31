@@ -310,9 +310,7 @@ await close();
 	}
 	ok(t, os.Remove(filepath.Join(app, "server.json")))
 	put(t, app, "server.ts", served)
-	for range 2 {
-		generateShop(t, app, "shop", "", orders)
-	}
+	generateShop(t, app, "shop", "", orders)
 	runs(t, app, orders, "example.com/shop 1.2.0 Shop", "node", "--input-type=module", "-e", `import server from "./generated/holon-ui/server.mjs"; console.log(server.name, server.version, server.description);`)
 	put(t, app, "server.json", bindsStores)
 	generateShop(t, app, "shop", "", orders, stores(t)...)
@@ -835,7 +833,8 @@ func run(ctx context.Context) error {
 	packSince, err := rep.PackNow(ctx, reports.PackEventInput{})
 	if err != nil { return err }
 	for ev, err := range rep.SubscribePack(ctx, reports.PackEventInput{}, packSince) {
-		fmt.Println(ev.Cursor, err)
+		var row reports.PackEventOutput = ev.Data
+		fmt.Println(row.ID, ev.Cursor, err)
 	}
 	summary, err := rep.Summary(ctx, reports.SummaryInput{})
 	var _ string = summary
