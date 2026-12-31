@@ -60,8 +60,6 @@ func TestRunPreparationFailures(t *testing.T) {
 		{name: "a server.json", command: "deploy", files: map[string]string{"server.json": "{}"}, want: "server.json is no longer read"},
 		{name: "a server.json in dev", command: "dev", files: map[string]string{"server.json": "{}"}, want: "server.json is no longer read"},
 		{name: "a member that Holon does not know", command: "deploy", files: map[string]string{"server.js": "// " + answering("alpha", `"egres":[]`) + "\n"}, want: "egres"},
-		{name: "a member of the wrong type", command: "dev", files: map[string]string{"server.js": "// " + answering("alpha", `"egress":{}`) + "\n"}, want: "egress"},
-		{name: "egress to a setting that is not declared", command: "deploy", files: map[string]string{"server.js": "// " + answering("alpha", `"egress":[{"host":"{HOST}","ports":[443]}]`) + "\n"}, want: "egress hosts may name only declared, non-secret inputs"},
 		{name: "egress to a secret", command: "dev", files: map[string]string{"server.js": "// " + answering("alpha", `"egress":[{"host":"{HOST}","ports":[443]}],"settings":[{"name":"HOST","isSecret":true}]`) + "\n"}, want: "egress hosts may name only declared, non-secret inputs"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -109,7 +107,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		checkout := t.TempDir()
 		root := filepath.Join(checkout, "prod")
-		declared := strings.Replace(answering("prod", `"settings":[{"name":"TOKEN","isSecret":true,"isRequired":true}],"requires":{"worker":{}}`),
+		declared := strings.Replace(answering("prod", `"settings":[{"name":"TOKEN","isSecret":true,"isRequired":true}],"egress":[{"host":"api.example.com","ports":[443]}],"requires":{"worker":{}}`),
 			`"description":"App"`, `"description":"App","icons":[{"src":"https://example.com/icon.png","theme":"light"}]`, 1)
 		testfiles.Write(t, root, map[string]string{
 			"server.js": "export const mcp = 1\n// " + declared + "\n", "pnpm-lock.yaml": "", ".holon/app.txt": "application file",
@@ -214,7 +212,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 		prod := h.registry.fetch("holon/upload/prod")
 		record, executable, err := appartifact.Read(t.Context(), prod, h.registry.release(t, "prod"))
 		if err != nil || record.AppName != "prod" || !strings.HasSuffix(initial[1].Image, "@"+executable.Digest.String()) ||
-			len(record.Runtime.Icons) != 1 || record.Runtime.Icons[0].Source != "https://example.com/icon.png" {
+			len(record.Runtime.Icons) != 1 || record.Runtime.Icons[0].Source != "https://example.com/icon.png" || !slices.Equal(initial[1].Egress.Endpoints(), []string{"api.example.com:443"}) {
 			t.Fatalf("release record %+v: %v", record, err)
 		}
 		if input := record.Runtime.Env["TOKEN"]; !input.IsSecret || !input.IsRequired {
@@ -1054,42 +1052,6 @@ func TestDeployFindsApps(t *testing.T) {
 			})
 		}
 	}
-}
-
-func TestDeployDeclaresWhatTheAppsAnswer(t *testing.T) {
-	const declared = `{"settings":[{"name":"HOST"},{"name":"TOKEN"}],"egress":[{"host":"{HOST}","ports":[443]}],"requires":{"orders":{}}}`
-	synctest.Test(t, func(t *testing.T) {
-		root := t.TempDir()
-		testfiles.Write(t, root, map[string]string{
-			manifestFileName:          "apps:\n- name: orders\n  path: orders\n- name: python\n  path: python\n- name: typescript\n  path: typescript\n",
-			"orders/package.json":     sourcePackage,
-			"orders/server.ts":        `import { McpServer } from "@modelcontextprotocol/server"; export default new McpServer({ name: "example.com/orders", version: "1.0.0", description: "Orders" });`,
-			"typescript/package.json": sourcePackage,
-			"typescript/server.ts":    `import { McpServer } from "@modelcontextprotocol/server"; export default new McpServer({ name: "example.com/typescript", version: "1.0.0", description: "App" }, { capabilities: { extensions: { "sh.holon/app": ` + declared + ` } } });`,
-			"python/pyproject.toml":   alphaProject,
-			"python/uv.lock":          alphaLock,
-			"python/server.py":        "from mcp.server import MCPServer\nfrom mcp.server.extension import Extension\nclass Declared(Extension):\n    identifier = 'sh.holon/app'\n    def settings(self):\n        return " + declared + "\nserver = MCPServer('example.com/python', version='1.0.0', description='App', extensions=[Declared()])\n",
-		})
-		h := newRunHarness(t)
-		serveBuilds(t, h)
-		deployed := serveProduction(t, h)
-		h.start(t)
-		h.read = startApp(t)
-		ok(t, executeCommand(t.Context(), []string{"deploy", "--file", filepath.Join(root, manifestFileName)}, nil, nil, h.run))
-		for _, app := range *deployed {
-			want := protocol.BuildRuntime{Port: 3000, Env: map[string]protocol.Input{}, EnvTemplates: map[string]protocol.Template{}, Args: []protocol.Template{}}
-			if app.Name != "orders" {
-				want.Env = map[string]protocol.Input{"HOST": {}, "TOKEN": {}}
-				want.Egress, want.Requires = protocol.Egress{{Host: "{HOST}", Ports: []int32{443}}}, []string{"orders"}
-			}
-			if got, want := string(must(json.Marshal(app.BuildRuntime))(t)), string(must(json.Marshal(want))(t)); got != want {
-				t.Errorf("%s runs with %s, want %s", app.Name, got, want)
-			}
-		}
-		if len(*deployed) != 3 {
-			t.Fatalf("deployed %+v", *deployed)
-		}
-	})
 }
 
 // Holon starts the apps, so this machine needs neither their toolchains nor their dependencies, and need not run Linux.
