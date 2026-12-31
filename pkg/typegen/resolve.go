@@ -1049,14 +1049,18 @@ func compileOpenAPI(ctx context.Context, p OpenAPI) (*Document, error) {
 
 func endpointClient(alias string, location Endpoint, o Options) *http.Client {
 	endpoint, _ := url.Parse(string(location))
-	transport := &endpointTransport{RoundTripper: cmp.Or(o.HTTPClient.Transport, http.DefaultTransport), origin: endpoint.Scheme + "://" + endpoint.Host, resource: string(location), signIn: o.SignIn}
+	transport := &endpointTransport{
+		RoundTripper: cmp.Or(o.HTTPClient.Transport, http.DefaultTransport), origin: endpoint.Scheme + "://" + endpoint.Host, resource: string(location),
+		signIn: o.SignIn, source: "signing in", missing: "write ALIAS=URL and set ALIAS_MCP_TOKEN",
+	}
 	if alias != "" {
-		transport.variable = strings.TrimSuffix(protocol.DependencyEnvName(alias), "_URL") + "_TOKEN"
-		if transport.token = os.Getenv(transport.variable); transport.token != "" {
-			transport.signIn = nil
-		}
-		if host := endpoint.Hostname(); transport.token != "" && endpoint.Scheme == "http" && host != "localhost" && !net.ParseIP(host).IsLoopback() {
-			transport.refusal = fmt.Errorf("refusing to send %s to %s without HTTPS", transport.variable, transport.origin)
+		variable := strings.TrimSuffix(protocol.DependencyEnvName(alias), "_URL") + "_TOKEN"
+		transport.missing = "set " + variable
+		if transport.token = os.Getenv(variable); transport.token != "" {
+			transport.signIn, transport.source = nil, variable
+			if host := endpoint.Hostname(); endpoint.Scheme == "http" && host != "localhost" && !net.ParseIP(host).IsLoopback() {
+				transport.refusal = fmt.Errorf("refusing to send %s to %s without HTTPS", variable, transport.origin)
+			}
 		}
 	}
 	client := *o.HTTPClient
@@ -1066,11 +1070,12 @@ func endpointClient(alias string, location Endpoint, o Options) *http.Client {
 
 type endpointTransport struct {
 	http.RoundTripper
-	origin, resource, variable string
-	signIn                     SignIn
-	mu                         sync.Mutex
-	token                      string
-	refusal                    error
+	origin, resource string
+	signIn           SignIn
+	source, missing  string // where a token comes from, and how to give one
+	mu               sync.Mutex
+	token            string
+	refusal          error
 }
 
 func (t *endpointTransport) RoundTrip(request *http.Request) (*http.Response, error) {
@@ -1101,14 +1106,9 @@ func (t *endpointTransport) RoundTrip(request *http.Request) (*http.Response, er
 			}
 		}
 		if next == "" {
-			hint := "if it needs a token, write ALIAS=URL and set ALIAS_MCP_TOKEN"
-			switch {
-			case token != "" && t.signIn != nil:
-				hint = "the token came from signing in"
-			case token != "":
-				hint = "the token came from " + t.variable
-			case t.variable != "":
-				hint = "if it needs a token, set " + t.variable
+			hint := "if it needs a token, " + t.missing
+			if token != "" {
+				hint = "the token came from " + t.source
 			}
 			return nil, refuse(fmt.Errorf("server refused the request with HTTP %d; %s%s", response.StatusCode, reason, hint))
 		}

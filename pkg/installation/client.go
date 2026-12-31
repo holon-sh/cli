@@ -576,32 +576,27 @@ func (m *Client) bearerToken(ctx context.Context, audience string) (string, erro
 	if m.info.OAuth == nil {
 		return "", nil
 	}
-	token, err := m.resourceToken(ctx, audience)
-	if err != nil {
+	var token *oauth2.Token
+	get := func() error {
+		return m.withLock(ctx, func() (err error) { token, err = m.token(ctx, audience); return err })
+	}
+	if m.machine != nil {
+		get = func() (err error) { token, err = m.machineToken(ctx, audience); return err }
+	}
+	err := get()
+	if signedOut(err) && m.interactive {
+		if err := m.loginInteractive(ctx); err != nil {
+			return "", err
+		}
+		err = get()
+	}
+	switch {
+	case signedOut(err):
+		return "", fmt.Errorf("%w; run holon login %s", err, m.baseURL)
+	case err != nil:
 		return "", err
 	}
 	return token.AccessToken, nil
-}
-
-func (m *Client) resourceToken(ctx context.Context, audience string) (*oauth2.Token, error) {
-	if m.machine != nil {
-		return m.machineToken(ctx, audience)
-	}
-	var result *oauth2.Token
-	token := func() error {
-		return m.withLock(ctx, func() (err error) { result, err = m.token(ctx, audience); return err })
-	}
-	err := token()
-	if signedOut(err) && m.interactive {
-		if err := m.loginInteractive(ctx); err != nil {
-			return nil, err
-		}
-		err = token()
-	}
-	if signedOut(err) {
-		return nil, fmt.Errorf("%w; run holon login %s", err, m.baseURL)
-	}
-	return result, err
 }
 
 func (m *Client) machineToken(ctx context.Context, audience string) (*oauth2.Token, error) {
