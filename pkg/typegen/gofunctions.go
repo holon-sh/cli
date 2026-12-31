@@ -173,6 +173,32 @@ func structOf(t types.Type) *types.Struct {
 	return made
 }
 
+// elements returns the variables of a loop that get what is in the thing that it goes through, and not only a key or an index.
+func elements(info *types.Info, loop *ast.RangeStmt) []ast.Expr {
+	variables := []ast.Expr{loop.Key, loop.Value}
+	var through types.Type
+	if t := info.TypeOf(loop.X); t != nil {
+		through = t.Underlying()
+	}
+	switch through.(type) {
+	case *types.Chan, *types.Signature:
+	case *types.Map, *types.Slice, *types.Array, *types.Pointer:
+		variables = variables[1:]
+	default: // an iterator of a library, which has no types here
+		if loop.Value != nil {
+			variables = variables[1:]
+		}
+	}
+	return slices.DeleteFunc(variables, func(variable ast.Expr) bool {
+		t := info.TypeOf(variable)
+		if t == nil {
+			return true
+		}
+		plain, ok := t.Underlying().(*types.Basic)
+		return ok && plain.Kind() != types.Invalid
+	})
+}
+
 func isField(object types.Object) bool {
 	v, ok := object.(*types.Var)
 	return ok && v.IsField()
@@ -227,15 +253,9 @@ func (r *goReader) read(p *goPackage, source goSource) {
 					}
 				}
 			case *ast.RangeStmt:
-				element := n.Value
-				if t := info.TypeOf(n.X); element == nil && t != nil {
-					switch t.Underlying().(type) {
-					case *types.Map, *types.Slice, *types.Array, *types.Pointer: // which give a key or an index
-					default:
-						element = n.Key
-					}
+				for _, element := range elements(info, n) {
+					assign(element, n.X)
 				}
-				assign(element, n.X)
 			case *ast.SendStmt:
 				assign(n.Chan, n.Value)
 			case *ast.CompositeLit:

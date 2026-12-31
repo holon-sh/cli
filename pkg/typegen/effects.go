@@ -63,7 +63,7 @@ func standIn(functions []*function, byID map[string]*function) {
 				continue
 			}
 			for name, member := range other.Members {
-				if own := t.Members[name]; own != member {
+				if own := t.Members[name]; own != "" && own != member {
 					name, _, _ = strings.Cut(name, ";")
 					countsFor[own] = append(countsFor[own], &function{ID: member, Name: name})
 				}

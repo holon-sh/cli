@@ -380,6 +380,8 @@ func TestEffectsOfWhatAnAppKeeps(t *testing.T) {
 
 import (
 	"context"
+	"errors"
+	"maps"
 	"slices"
 
 	ledger "example.com/shop/holon/theledger"
@@ -481,6 +483,12 @@ var tidy tidier = fake{}
 
 func (title) Title() string { return "" }
 
+func loaded() func(func(undo, error) bool) {
+	return func(yield func(undo, error) bool) { yield(real{}.Clear, nil) }
+}
+
+func names(of map[string]map[string]undo) []string { return slices.Collect(maps.Keys(of)) }
+
 var wrapped titled = title{real{}}
 
 func (real) Clear(ctx context.Context) error {
@@ -533,6 +541,18 @@ func main() {
 	app.Fn.Read("badWrapped", "", holon.Void(func(ctx context.Context, _ none) error { return wrapped.Clear(ctx) }))
 	for _, each := range slices.Backward([]undo{real{}.Clear}) {
 		app.Fn.Read("badBackward", "", holon.Void(func(ctx context.Context, _ none) error { return each(ctx) }))
+	}
+	for each := range maps.Values(map[string]undo{"a": real{}.Clear}) {
+		app.Fn.Read("badValues", "", holon.Void(func(ctx context.Context, _ none) error { return each(ctx) }))
+	}
+	for each, err := range loaded() {
+		app.Fn.Read("badLoaded", "", holon.Void(func(ctx context.Context, _ none) error { return errors.Join(err, each(ctx)) }))
+	}
+	for i := range len(rows) {
+		app.Fn.Read("counts", "", func(context.Context, none) (int, error) { return i, nil })
+	}
+	for _, name := range names(nested) {
+		app.Fn.Read("names", "", func(context.Context, none) (string, error) { return name, nil })
 	}
 	for key := range map[wish]undo{{}: real{}.Clear} {
 		app.Fn.Read("keys", "", func(context.Context, none) (wish, error) { return key, nil })
