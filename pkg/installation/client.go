@@ -391,11 +391,15 @@ func (m *Client) revokeRefreshTokens(ctx context.Context) error {
 	// The response body is ignored per [RFC 7009 §2.2], and could echo the token.
 	//
 	// [RFC 7009 §2.2]: https://www.rfc-editor.org/rfc/rfc7009.html#section-2.2
-	status, _, err := m.identityRequest(request)
-	if err == nil && status != http.StatusOK {
-		err = fmt.Errorf("%w: HTTP %d", errOAuthFailed, status)
+	response, err := m.clientWithTimeout(discoveryTimeout).Do(request)
+	if err != nil {
+		return err
 	}
-	return err
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return fmt.Errorf("%w: HTTP %d", errOAuthFailed, response.StatusCode)
+	}
+	return nil
 }
 
 // discover reads the issuer's metadata at the [OIDC Discovery §4] path, which differs from RFC 8414 for path issuers,
@@ -420,16 +424,6 @@ func (m *Client) discover(ctx context.Context, oauth protocol.OAuthInfo) (*oauth
 		ClientID: oauth.CLIClientID, Scopes: []string{"openid", "offline_access"},
 		Endpoint: oauth2.Endpoint{TokenURL: metadata.Token, DeviceAuthURL: metadata.Device, AuthStyle: oauth2.AuthStyleInParams},
 	}, metadata.Revocation, nil
-}
-
-func (m *Client) identityRequest(request *http.Request) (int, []byte, error) {
-	response, err := m.clientWithTimeout(discoveryTimeout).Do(request)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer func() { _ = response.Body.Close() }()
-	data, err := clientutil.ReadLimited(response.Body, maxDiscoveryBytes)
-	return response.StatusCode, data, err
 }
 
 // validOAuthToken checks the parameters of a successful response per [RFC 6749 §5.1]: access_token and a
