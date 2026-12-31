@@ -77,8 +77,9 @@ export function createSandbox(root, vendor, clients, declaring, signatures) {
   const modules = new Map(), commonjs = new Map(), builtins = new Map(), maps = new Map(), wrappers = new Map();
   const audit = packageAudit(root);
   const paths = tsconfigPaths(root);
-  // clientSource is the clients module the runner was given for a path where the application has none yet.
-  const clientSource = target => inNodeModules(target) || (!declaring && candidate(target)) ? undefined : Object.entries(clients).find(([path]) => target.endsWith(sep + join(path)))?.[1];
+  // clientSource is the clients module the runner was given for a path where the application has none yet. While declaring, every
+  // path in the directory of the clients has one.
+  const clientSource = target => inNodeModules(target) || (!declaring && candidate(target)) ? undefined : Object.entries(clients).find(([path]) => declaring ? target.includes(sep + join(dirname(path), sep)) : target.endsWith(sep + join(path)))?.[1];
   const localFile = target => (clientSource(target) === undefined ? candidate(target) : target);
 
   function resolveSpecifier(specifier, referrer, conditions, track = true) {
@@ -153,7 +154,7 @@ export function createSandbox(root, vendor, clients, declaring, signatures) {
     const named = statements.filter(({ moduleSpecifier }) => moduleSpecifier?.text === specifier)
       .flatMap(({ importClause, exportClause }) => (importClause?.namedBindings ?? exportClause)?.elements ?? [])
       .map(({ propertyName, name }) => (propertyName ?? name).text);
-    return synthetic(`${pathToFileURL(referrer).href}#${specifier}`, Object.fromEntries(["apps", "createApps", "ToolCallError", ...named].map(name => [name, anything])));
+    return synthetic(`${pathToFileURL(referrer).href}#${specifier}`, Object.fromEntries(["apps", "createApps", "ToolCallError", "tools", ...named].map(name => [name, anything])));
   }
 
   async function linker(specifier, referencing, { attributes } = {}) {
