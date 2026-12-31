@@ -498,10 +498,15 @@ refund = apps.the_ledger.refund_all
 
 
 class Store(Protocol):
+    label: str
+
     async def clear(self) -> str: ...
 
 
 class Base:
+    def __init__(self) -> None:
+        self.label = ""
+
     async def clear(self) -> str:
         return (await refund(id="1"))["id"]
 
@@ -554,6 +559,8 @@ async def retry(do: Callable[[], Awaitable[str]]) -> str:
     return await do()
 
 
+by_name = {"clear": Real().clear}
+harmless_by_name = {"fake": Fake().clear}
 step = Step(Real().clear)
 saga = Saga(Real(), Real().clear)
 saga.steps.append(Real().clear)
@@ -605,6 +612,13 @@ async def bad_list() -> None:
     """Clear."""
     for each in saga.steps:
         await each()
+
+
+@app.fn.read
+async def bad_lookup(name: str) -> None:
+    """Clear."""
+    if undo := by_name.get(name):
+        await undo()
 
 
 @app.fn.read
@@ -663,6 +677,13 @@ async def retries() -> str:
 
 
 @app.fn.read
+async def looks_up(name: str) -> None:
+    """Look."""
+    if undo := harmless_by_name.get(name):
+        await undo()
+
+
+@app.fn.read
 async def shows() -> str:
     """Show."""
     return saga.said + step.said + said
@@ -681,10 +702,10 @@ import { App } from "holon-sh";
 const app = new App({ name: "com.example/shop", version: "1.0.0", description: "A shop." });
 export default app;
 type Undo = () => Promise<string>;
-interface Store { clear(): Promise<string> }
+interface Store { clear(): Promise<string>; label?: string }
 interface Kept { undo: Undo; said?: string }
 const ledger = apps["the-ledger"], refund = ledger["refund-all"];
-class Real implements Store { async clear(): Promise<string> { return (await refund({ id: "1" })).id; } }
+class Real { async clear(): Promise<string> { return (await refund({ id: "1" })).id; } }
 class Fake { async clear(): Promise<string> { return ""; } }
 const real = new Real(), clear: Undo = () => real.clear();
 class Step { constructor(readonly kept: Kept) {} }
@@ -704,6 +725,7 @@ const makeSteps = (undo: Undo) => ({ undo, again: () => undo(), done: "", run() 
 const steps = makeSteps(clear);
 let lazily: Undo | undefined;
 lazily ??= clear;
+const table: Record<string, Undo> = { clear }, byName = new Map([["clear", clear]]), harmless = new Map([["fake", () => new Fake().clear()]]);
 const saga = new Saga(new Real(), clear), step = new Step({ undo: clear }), literal: Store = { clear };
 saga.steps.push(clear);
 export async function setUp(): Promise<void> {
@@ -718,6 +740,8 @@ export const badParameter = app.fn.read(async (): Promise<void> => { await saga.
 export const badField = app.fn.read(async (): Promise<void> => { await saga.last?.(); });
 export const badOptions = app.fn.read(async (): Promise<void> => { const { undo } = step.kept; await undo(); });
 export const badList = app.fn.read(async (): Promise<void> => { for (const each of saga.steps) await each(); });
+export const badTable = app.fn.read(async ({ name }: { name: string }): Promise<void> => { await table[name]?.(); });
+export const badLookup = app.fn.read(async ({ name }: { name: string }): Promise<void> => { await byName.get(name)?.(); });
 export const badResult = app.fn.read(async (): Promise<void> => { await saga.made?.(); });
 export const badGetter = app.fn.read(async (): Promise<void> => { console.log(saga.first.kept); });
 export const badSetter = app.fn.read(async (): Promise<void> => { saga.all = async () => ""; });
@@ -733,6 +757,7 @@ export const badKeyStart = app.fn.read(async ({ tool }: { tool: "refund-all" }):
 export const reads = app.fn.read(async (): Promise<string> => steps.done);
 export const badKey = app.fn.read(async ({ tool }: { tool: "look" | "refund-all" }): Promise<void> => { await ledger[tool]({ id: "1" }); });
 export const retries = app.fn.read(async (): Promise<string> => retry(() => new Fake().clear()));
+export const looksUp = app.fn.read(async ({ name }: { name: string }): Promise<void> => { await harmless.get(name)?.(); });
 export const shows = app.fn.read(async (): Promise<string> => saga.said + step.kept.said);
 export const looksByName = app.fn.read(async ({ tool }: { tool: "look" }): Promise<void> => {
   await ledger.tools.call({ name: tool, arguments: { id: "1" } });

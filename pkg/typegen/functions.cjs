@@ -15,9 +15,12 @@ async function functions(config) {
   const isShorthand = node => ast.isBindingElement(node) || ast.isShorthandPropertyAssignment(node);
   const isName = node => ast.isIdentifier(node) || (ast.isStringLiteral(node) && (ast.isElementAccessExpression(node.parent) || [node.parent.name, node.parent.propertyName].includes(node)));
   const isMember = node => ast.isPropertyAccessExpression(node) || ast.isElementAccessExpression(node);
-  const last = node => node.name ?? node.argumentExpression ?? node;
+  // The name that says what a node is: b in a.b, and a in a[b], where only the running app knows b.
+  const last = node => node.name ?? (!ast.isElementAccessExpression(node) ? node : ast.isStringLiteral(node.argumentExpression) ? node.argumentExpression : last(node.expression));
   const named = (node, ...names) => node && isMember(node) && names.includes(last(node).text);
   const isType = node => ast.isTypeNode(node) && !ast.isExpressionWithTypeArguments(node);
+  // A library is no place of the app's own: what one part of the app gives it, another part does not get.
+  const isPlace = id => id && !/\/node_modules\/|\.d\.[cm]?ts#/.test(id);
 
   function readProject({ program, checker }) {
     const idOf = symbol => {
@@ -72,7 +75,11 @@ async function functions(config) {
         return (known ? texts.map(({ value }) => checker.getPropertyOfType(type, value)) : checker.getPropertiesOfType(type)).map(idOf).filter(each => found.get(each)?.hints);
       };
 
-      // Calls use for what a node names. In a.b that is b alone, unless b is of the SDK and runs a, or a is a getter.
+      // Whether a call of b in a.b is one of a library, which may run a or give back what that holds. A tool is none.
+      const isGiven = node => ast.isCallExpression(node.parent) && node.parent.expression === node && id(last(node)) && !isPlace(id(last(node))) && !found.has(id(last(node))) && !ofSDK(last(node));
+
+      // Calls use for what a node names. In a.b that is b alone, unless b runs a or gives back what that holds, or a is a
+      // getter.
       const visitNames = (root, left, use) => {
         const skipped = new Set();
         (function visit(node) {
@@ -86,7 +93,7 @@ async function functions(config) {
             }
             if (ast.isElementAccessExpression(node) && !ast.isStringLiteral(node.argumentExpression) && (ast.isCallExpression(node.parent) || named(node.parent, "start"))) toolsOf(expression, checker.getTypeAtLocation(node.argumentExpression)).forEach(each => use(each, node));
             if (runs && ast.isCallExpression(expression) && named(expression.expression, "task")) use(id(last(expression.expression.expression)), node);
-            if (isName(name) && !runs && !(symbols.get(name)?.flags & SymbolFlags.Accessor)) skipped.add(name);
+            if (isName(name) && !runs && !isGiven(node) && last(node) !== name && !(symbols.get(name)?.flags & SymbolFlags.Accessor)) skipped.add(name);
           }
           if (symbols.has(node)) use(id(node), node);
           node.forEachChild(visit);
@@ -117,20 +124,19 @@ async function functions(config) {
       // Calls hold for what a node keeps in variables, parameters and properties, and what it returns, as the function owner.
       const visitHolds = (owner, root, left, hold) => {
         const keep = (place, value) => place && visitKept(value, (id, node, of) => hold({ in: place, id, at: at(node), of }));
-        const kept = target => id(last(ast.isElementAccessExpression(target) && !isName(target.argumentExpression) ? target.expression : target));
         (function visit(node, depth) {
           if (left(node) || isType(node)) return;
           if (ast.isVariableDeclaration(node) && node.initializer && !declared.includes(node)) keep(id(node.name), node.initializer);
           if (ast.isFunctionDeclaration(node) && node.name && node !== root) visitNames(node, () => false, (each, name) => hold({ in: id(node.name), id: each, at: at(name) }));
           if (ast.isReturnStatement(node) && node.expression && depth === 1) keep(`result ${owner}`, node.expression);
           if (ast.isArrowFunction(node) && !ast.isBlock(node.body) && depth === 0) keep(`result ${owner}`, node.body);
-          if (ast.isBinaryExpression(node) && STORES.some(kind => node.operatorToken.kind === ast.SyntaxKind[kind])) keep(kept(node.left), node.right);
+          if (ast.isBinaryExpression(node) && STORES.some(kind => node.operatorToken.kind === ast.SyntaxKind[kind])) keep(id(last(node.left)), node.right);
           if (ast.isForOfStatement(node) && ast.isVariableDeclarationList(node.initializer)) keep(id(node.initializer.declarations[0].name), node.expression);
           if (ast.isCallExpression(node) || ast.isNewExpression(node)) node.arguments?.forEach((argument, i) => {
             const called = id(last(node.expression));
             keep(called && `given ${called} ${i}`, argument);
             // What a library's method takes, what it is called on may keep.
-            if (isMember(node.expression)) keep(kept(node.expression.expression), argument);
+            if (isMember(node.expression)) keep(id(last(node.expression.expression)), argument);
           });
           if (ast.isObjectLiteralExpression(node)) {
             const type = node.properties.some(each => each.name && !ast.isLiteralExpression(each.initializer ?? each)) && checker.getContextualType(node);
@@ -182,7 +188,8 @@ async function functions(config) {
         const taken = members.find(ast.isConstructorDeclaration)?.parameters.filter(each => each.modifiers?.length) ?? [];
         found.set(own, {
           uses: [], holds: [], ...found.get(own), id: own, name: node.name.text, abstract: !ast.isClassDeclaration(node),
-          members: Object.fromEntries([...members, ...taken].filter(each => each.name?.text && !each.questionToken).map(({ name }) => [name.text, idOf(symbols.get(name))])),
+          members: Object.fromEntries([...members, ...taken].filter(each => each.name?.text).map(({ name }) => [name.text, idOf(symbols.get(name))])),
+          optional: members.filter(each => each.postfixToken?.kind === ast.SyntaxKind.QuestionToken).map(({ name }) => name?.text),
           bases: (node.heritageClauses ?? []).flatMap(({ types }) => types.map(({ expression, typeName }) => id(last(expression ?? typeName)))),
         });
       }
@@ -207,8 +214,6 @@ async function functions(config) {
   found.set("parameters", { id: "parameters", name: "", uses: [], holds: passed });
   // A variable of a function has an id of its own, which only other values name: the function is followed by what it names.
   const own = id => (variables.has(id) && !found.has(id) ? `held ${id}` : id);
-  // A library is no place of the app's own: what one part of the app gives it, another part does not get.
-  const isPlace = id => id && !/\/node_modules\/|\.d\.[cm]?ts#/.test(id);
   const resolved = id => {
     const called = /^result (.*)$/.exec(id)?.[1], of = called && found.get(called);
     return !called ? own(id) : of?.members ? called : of?.hints || !isPlace(called) ? undefined : id;

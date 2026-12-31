@@ -21,6 +21,7 @@ type function struct {
 	Abstract bool              // for an interface: every type with members of the same names stands for it
 	Bases    []string          // the types that a type extends
 	Members  map[string]string // the IDs of a type's own members, by name
+	Optional []string          // the names of the members that a type fits an interface without
 }
 
 // hints are the [ToolAnnotations] that say what a tool does. One with neither says nothing.
@@ -120,13 +121,13 @@ func standIn(functions []*function) {
 	}
 	for _, t := range types {
 		for _, other := range types {
-			fits := other.Abstract && len(other.Members) > 0
+			fits := other.Abstract
 			for name := range other.Members {
-				fits = fits && t.Members[name] != ""
+				fits = fits && (t.Members[name] != "" || slices.Contains(other.Optional, name))
 			}
 			for name, member := range other.Members {
-				if (fits || slices.Contains(t.Bases, other.ID)) && t.Members[name] != member {
-					t.Holds = append(t.Holds, hold{member, use{ID: t.Members[name]}})
+				if own := t.Members[name]; (fits || slices.Contains(t.Bases, other.ID)) && own != "" && own != member {
+					t.Holds = append(t.Holds, hold{member, use{ID: own}})
 				}
 			}
 		}

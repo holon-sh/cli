@@ -65,8 +65,10 @@ def fields_of(id: str) -> list[str]:
 def resolved(id: str) -> str:
     """Returns an id as the others have it, or nothing if it leads nowhere."""
     match id.split(" "):
-        case ["get", read]:
-            return defined(read) if defined(read) in properties else ""
+        case ["get", read, by]:
+            # What a library's method is called on, it may run or give back.
+            by_library = by and not by.startswith("holon.") and not is_place(by)
+            return defined(read) if by_library or defined(read) in properties else ""
         case ["result", called]:
             called = defined(called)
             if "members" in functions.get(called, {}):
@@ -169,7 +171,11 @@ class Module:
                         ):
                             yield value, self.targets(value)
                         else:
-                            yield value, [f"get {id}" for id in self.targets(value)]
+                            of = "".join(self.targets(each)[:1])
+                            yield (
+                                value,
+                                [f"get {id} {of}" for id in self.targets(value)],
+                            )
                 if isinstance(each, ast.Name | ast.Attribute) and each not in skipped:
                     yield each, self.targets(each) or [""]
 
@@ -347,6 +353,7 @@ class Module:
                 ]
                 self.add(scope, name, *node.bases, *node.decorator_list, *own).update(
                     fields=fields,
+                    optional=fields,
                     members={
                         each: f"{scope}.{each}"
                         for each in [*fields, *(method.name for method in methods)]
