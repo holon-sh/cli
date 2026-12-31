@@ -214,10 +214,9 @@ func TestChanges(t *testing.T) {
 		named     = `{"type":"object","properties":{"id":{"type":"string"},"n":{"type":"number","maximum":1.0},"title":{}},"required":["id","n"],"anyOf":[{"const":{"title":"t"}}]}`
 		untitled  = `{"type":"object","properties":{"id":{"type":"string"},"n":{"type":"number","maximum":1.0}},"required":["id","n"],"anyOf":[{"const":{}}]}`
 		needed    = `{"type":"object","properties":{"id":{"type":"string"},"n":{"type":"number","maximum":1.0},"title":{}},"required":["id","n","title"],"anyOf":[{"const":{"title":"t"}}]}`
-		optional  = `{"type":"object","properties":{"id":{"type":"string"}}}`
-		orders    = `{"type":"array","items":{"$ref":"#/$defs/order"},"$defs":{"order":` + optional + `}}`
-		dated     = `{"type":"array","items":{"$ref":"#/$defs/order"},"$defs":{"date":{"type":"string"},"order":{"type":"object","properties":{"at":{"$ref":"#/$defs/date"},"id":{"type":"string"}},"required":["at"]}}}`
+		keyed     = `{"type":"object","additionalProperties":{"type":"string"}}`
 	)
+	held := func(schema string) string { return `{"type":"object","properties":{"order":` + schema + `}}` }
 	contract := func(tools []Tool, resource, input, payload string) *Metadata {
 		return &Metadata{Identity: Identity{"a", "1"}, Schema: &Contract{
 			Tools: tools, Resources: []Resource{{URI: "orders://a", Output: json.RawMessage(resource)}},
@@ -257,10 +256,11 @@ func TestChanges(t *testing.T) {
 		{"a resource's contents", expected, contract(tools, untitled, order, order), 1},
 		{"an event's arguments", expected, contract(tools, order, untitled, order), 1},
 		{"an event's data", expected, contract(tools, order, order, untitled), 1},
-		{"properties more", expected, contract([]Tool{get(named, needed), list}, named, named, needed), 0},
-		{"a property more that an input requires", expected, contract([]Tool{get(needed, order), list}, order, needed, order), 2},
-		{"properties more in what a property holds", contract([]Tool{get(order, orders)}, order, order, order), contract([]Tool{get(order, dated)}, order, order, order), 0},
-		{"the first property of an input", contract([]Tool{get(`{"type":"object"}`, order)}, order, order, order), contract([]Tool{get(optional, order)}, order, order, order), 0},
+		{"an optional argument and a result field more", expected, contract([]Tool{get(named, needed), list}, named, named, needed), 0},
+		{"a required argument more", expected, contract([]Tool{get(needed, order), list}, order, order, order), 1},
+		{"a first argument", contract([]Tool{get(`{"type":"object"}`, order)}, order, order, order), contract([]Tool{get(`{"type":"object","properties":{"id":{}}}`, order)}, order, order, order), 0},
+		{"a field more in what a field holds", contract([]Tool{get(order, held(order))}, order, order, order), contract([]Tool{get(order, held(named))}, order, order, order), 1},
+		{"an argument where any key has a type", contract([]Tool{get(keyed, order)}, order, order, order), contract([]Tool{get(keyed[:len(keyed)-1]+`,"properties":{"n":{"type":"number"}}}`, order)}, order, order, order), 1},
 		{"another version", expected, &Metadata{Identity: Identity{"a", "2"}, Schema: expected.Schema}, 0},
 		{"no contract", expected, &Metadata{Identity: expected.Identity}, 1},
 		{"no expected contract", &Metadata{Identity: expected.Identity}, expected, 1},
