@@ -60,8 +60,9 @@ var (
 )
 
 type (
-	Finding     = flong.Finding
-	SignIn      func(ctx context.Context, resource string) (string, error)
+	Finding = flong.Finding
+	// SignIn returns a token for resource other than refused, or none.
+	SignIn      func(ctx context.Context, resource, refused string) (string, error)
 	AppContract func(ctx context.Context, app string) (*Document, error)
 	Elicit      func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
 	// Workspace returns the other apps in the project of the app in dir, and the lookup of the apps on its installation, which
@@ -1051,7 +1052,9 @@ func endpointClient(alias string, location Endpoint, o Options) *http.Client {
 	transport := &endpointTransport{RoundTripper: cmp.Or(o.HTTPClient.Transport, http.DefaultTransport), origin: endpoint.Scheme + "://" + endpoint.Host, resource: string(location), signIn: o.SignIn}
 	if alias != "" {
 		transport.variable = strings.TrimSuffix(protocol.DependencyEnvName(alias), "_URL") + "_TOKEN"
-		transport.token = os.Getenv(transport.variable)
+		if transport.token = os.Getenv(transport.variable); transport.token != "" {
+			transport.signIn = nil
+		}
 		if host := endpoint.Hostname(); transport.token != "" && endpoint.Scheme == "http" && host != "localhost" && !net.ParseIP(host).IsLoopback() {
 			transport.refusal = fmt.Errorf("refusing to send %s to %s without HTTPS", transport.variable, transport.origin)
 		}
@@ -1078,52 +1081,47 @@ func (t *endpointTransport) RoundTrip(request *http.Request) (*http.Response, er
 		return nil, refusal
 	}
 	refuse := func(err error) error { t.mu.Lock(); defer t.mu.Unlock(); t.refusal = err; return err }
-	reason := "" // what the server's JSON-RPC error says and "; ", when a refusal carries one
-	send := func(req *http.Request, tok string) (*http.Response, bool, error) {
-		resp, err := t.RoundTripper.RoundTrip(clientutil.Bearer(req, t.origin, tok))
-		denied := err == nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden)
-		if denied {
-			var said struct{ Error struct{ Message string } }
-			_ = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&said)
-			if _, reason = resp.Body.Close(), ""; said.Error.Message != "" && !strings.ContainsFunc(said.Error.Message, unicode.IsControl) {
-				reason = said.Error.Message + "; "
+	// A request goes out at most three times: with no token, with a saved one, and with a new one.
+	for sent := 1; ; sent++ {
+		response, err := t.RoundTripper.RoundTrip(clientutil.Bearer(request, t.origin, token))
+		if err != nil || response.StatusCode != http.StatusUnauthorized && response.StatusCode != http.StatusForbidden {
+			return response, err
+		}
+		var said struct{ Error struct{ Message string } }
+		_ = json.NewDecoder(io.LimitReader(response.Body, 64<<10)).Decode(&said)
+		_ = response.Body.Close()
+		reason := "" // what the server's JSON-RPC error says and "; ", when a refusal carries one
+		if said.Error.Message != "" && !strings.ContainsFunc(said.Error.Message, unicode.IsControl) {
+			reason = said.Error.Message + "; "
+		}
+		next := ""
+		if t.signIn != nil && sent < 3 && (token == "" || response.StatusCode == http.StatusUnauthorized) {
+			if next, err = t.signIn(request.Context(), t.resource, token); err != nil {
+				return nil, refuse(fmt.Errorf("%s%w", reason, err))
 			}
 		}
-		return resp, denied, err
-	}
-	response, denied, err := send(request, token)
-	if !denied {
-		return response, err
-	}
-	from := cmp.Or(t.variable, "signing in")
-	if token == "" && t.signIn != nil {
-		if token, err = t.signIn(request.Context(), t.resource); err != nil {
-			return nil, refuse(fmt.Errorf("%s%w", reason, err))
-		}
-		if token != "" {
-			from = "signing in"
-			t.mu.Lock()
-			t.token = token
-			t.mu.Unlock()
-			retry := request.Clone(request.Context())
-			if request.GetBody != nil {
-				if retry.Body, err = request.GetBody(); err != nil {
-					return nil, err
-				}
+		if next == "" {
+			hint := "if it needs a token, write ALIAS=URL and set ALIAS_MCP_TOKEN"
+			switch {
+			case token != "" && t.signIn != nil:
+				hint = "the token came from signing in"
+			case token != "":
+				hint = "the token came from " + t.variable
+			case t.variable != "":
+				hint = "if it needs a token, set " + t.variable
 			}
-			if response, denied, err = send(retry, token); !denied {
-				return response, err
+			return nil, refuse(fmt.Errorf("server refused the request with HTTP %d; %s%s", response.StatusCode, reason, hint))
+		}
+		token = next
+		t.mu.Lock()
+		t.token = token
+		t.mu.Unlock()
+		if request = request.Clone(request.Context()); request.GetBody != nil {
+			if request.Body, err = request.GetBody(); err != nil {
+				return nil, err
 			}
 		}
 	}
-	hint := "if it needs a token, write ALIAS=URL and set ALIAS_MCP_TOKEN"
-	switch {
-	case token != "":
-		hint = "the token came from " + from
-	case t.variable != "":
-		hint = "if it needs a token, set " + t.variable
-	}
-	return nil, refuse(fmt.Errorf("server refused the request with HTTP %d; %s%s", response.StatusCode, reason, hint))
 }
 
 func resolveRegistry(ctx context.Context, ref Registry, o Options) (doc *Document, err error) {

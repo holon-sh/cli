@@ -127,6 +127,7 @@ type Client struct {
 	controlMu   sync.Mutex
 	session     *mcp.ClientSession
 	state       authState
+	refused     string // a saved token that its server no longer takes
 	statePath   string
 	baseURL     string
 	console     string
@@ -243,7 +244,7 @@ func (m *Client) cachedOrDiscover(ctx context.Context, audience string) (*oauth2
 	// A response may omit expires_in per [RFC 6749 §5.1]. Its zero Expiry fails this check, so the token is renewed.
 	//
 	// [RFC 6749 §5.1]: https://www.rfc-editor.org/rfc/rfc6749.html#section-5.1
-	if cached := m.state.Access[audience]; cached != nil && time.Until(cached.Expiry) > accessSafety {
+	if cached := m.state.Access[audience]; cached != nil && cached.AccessToken != m.refused && time.Until(cached.Expiry) > accessSafety {
 		return cached, nil, nil
 	}
 	config, _, err := m.discover(ctx, *m.info.OAuth)
@@ -661,11 +662,12 @@ func (m *Client) githubAssertion(ctx context.Context, requestURL, runner string)
 	return issued.Value, nil
 }
 
-func (config ClientConfig) AppToken(ctx context.Context, resource string) (string, error) {
+func (config ClientConfig) AppToken(ctx context.Context, resource, refused string) (string, error) {
 	manager, err := newLocalAuthManager(config)
 	if err != nil {
 		return "", err
 	}
+	manager.refused = refused
 	endpoint, err := url.Parse(resource)
 	if err != nil {
 		return "", err

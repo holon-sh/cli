@@ -63,7 +63,7 @@ func runCLI(t *testing.T, wantErr bool, args ...string) (string, error) {
 
 func execute(ctx context.Context, stdin io.Reader, args ...string) (stdout, stderr string, err error) {
 	var out, errs bytes.Buffer
-	command := NewCommand("test", func(context.Context, string) (string, error) { return "signed-in", nil }, func(string) (typegen.AppContract, func()) { return nil, func() {} })
+	command := NewCommand("test", func(context.Context, string, string) (string, error) { return "signed-in", nil }, func(string) (typegen.AppContract, func()) { return nil, func() {} })
 	command.SetArgs(args)
 	command.SetIn(stdin)
 	command.SetOut(&out)
