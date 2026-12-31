@@ -304,10 +304,8 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 		}
 		switch {
 		case app.Path != "":
-			if info, statErr := os.Stat(app.Path); statErr != nil {
-				return manifestSpec{}, fmt.Errorf("%s path: %w", app.Name, statErr)
-			} else if !info.IsDir() {
-				return manifestSpec{}, fmt.Errorf("%s path must be a directory", app.Name)
+			if _, err := os.Stat(app.Path); err != nil {
+				return manifestSpec{}, fmt.Errorf("%s path: %w", app.Name, err)
 			}
 			if err := checkSourceEntry(app, app.Path); err != nil {
 				return manifestSpec{}, err
