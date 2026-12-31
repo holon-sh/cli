@@ -43,13 +43,14 @@ def settle(uses: list[Function]) -> None:
         owner, _, member = use["id"].rpartition(".")
         use["id"] = members_of(owner).get(member, use["id"])
         settle(use["of"])
-    # A method that is not called on the way to a member is a property, which runs.
-    uses += [
+    # A method that is not called on the way to a member, or to an assignment, is a property, which runs.
+    ran = [
         each
         for use in uses
         for each in use["of"]
         if functions.get(each["id"], {}).get("method")
     ]
+    uses[:] = [use for use in uses if use["id"]] + ran
 
 
 def add(id: str, name: str, uses: list[Function]) -> Function:
@@ -97,8 +98,10 @@ class Module:
                     pass
                 case ast.Name() | ast.Attribute() | ast.Subscript():
                     ran, named = self.place(node, as_value=as_value)
-                    # An assignment does not use what the variable had before.
-                    uses += ran if isinstance(node.ctx, ast.Store) else ran + named
+                    # An assignment does not use what the variable had before, but it goes through a property.
+                    if isinstance(node.ctx, ast.Store):
+                        named = [{"id": "", "at": "", "of": named}]
+                    uses += ran + named
                 case _:
                     later = isinstance(node, ast.Lambda | FunctionDef)
                     uses += self.names(

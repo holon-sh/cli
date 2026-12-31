@@ -699,6 +699,14 @@ class Till:
         asyncio.ensure_future(Real().clear())
         return Order()
 
+    @property
+    def paid(self) -> bool:
+        return False
+
+    @paid.setter
+    def paid(self, paid: bool) -> None:
+        asyncio.ensure_future(Real().clear())
+
 
 @contextmanager
 def lending() -> Iterator[Undo]:
@@ -772,6 +780,12 @@ async def bad_receiver() -> str:
 async def bad_property() -> str:
     """Clear."""
     return Till().order.show()
+
+
+@app.fn.read
+async def bad_setter() -> None:
+    """Clear."""
+    Till().paid = True
 
 
 @app.fn.read
