@@ -1298,31 +1298,36 @@ func TestGoBuildIsolation(t *testing.T) {
 		"app/kit/go.mod": kit, "app/kit/kit.go": "package kit\n", "app/alt.mod": mod + "replace example.com/kit => ../kit\n",
 		"app/server.go":        "package main\n\nimport _ \"example.com/kit\"\n\nfunc main() {}\n",
 		"app/nested/server.go": "package main\n\nimport _ \"example.com/kit\"\n\nfunc main() {}\n",
-		"py/pyproject.toml":    "[project]\nname = \"orders_api\"\n[tool.uv]\ndev-dependencies = \"mistyped\"\n",
+		"app/cmd/main.go":      "package main\n\nimport _ \"example.com/app/lib\"\n\nfunc main() {}\n", "app/lib/lib.go": "package lib\n\nimport _ \"example.com/kit\"\n",
+		"app/tools/main.go": "package main\n\nfunc main() {}\n",
+		"py/pyproject.toml": "[project]\nname = \"orders_api\"\n[tool.uv]\ndev-dependencies = \"mistyped\"\n",
 	})
 	if got := ProjectName(filepath.Join(root, "py")); got != "orders-api" {
 		t.Fatalf("ProjectName = %q, want orders-api", got)
 	}
 	ok(t, os.Symlink("../kit", filepath.Join(app, "linked")))
 	for _, tc := range []struct {
-		name, replace, flags string
-		builds               bool
+		name, replace, flags, entry string
+		builds                      bool
 	}{
-		{"module in the app", "replace example.com/kit => ./kit\n", "", true},
-		{"module outside the app", "replace example.com/kit => ../kit\n", "", false},
-		{"linked module outside the app", "replace example.com/kit => ./linked\n", "", false},
-		{"module by a path outside the app", "replace example.com/kit => ../app/kit\n", "", false},
-		{"unused module outside the app", "replace example.com/kit => ./kit\nreplace example.com/kit v0.0.1 => ../kit\n", "", true},
-		{"module of a workspace", "", "", false},
-		{"module of another go.mod", "", "-modfile=alt.mod", false},
+		{"module in the app", "replace example.com/kit => ./kit\n", "", "", true},
+		{"module outside the app", "replace example.com/kit => ../kit\n", "", "", false},
+		{"module outside the app that the named entry reaches", "replace example.com/kit => ../kit\n", "", "cmd/main.go", false},
+		{"module outside the app that only another package imports", "replace example.com/kit => ../kit\n", "", "tools/main.go", true},
+		{"linked module outside the app", "replace example.com/kit => ./linked\n", "", "", false},
+		{"module by a path outside the app", "replace example.com/kit => ../app/kit\n", "", "", false},
+		{"unused module outside the app", "replace example.com/kit => ./kit\nreplace example.com/kit v0.0.1 => ../kit\n", "", "", true},
+		{"module of a workspace", "", "", "", false},
+		{"module of another go.mod", "", "-modfile=alt.mod", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			put(t, app, "go.mod", mod+tc.replace)
 			t.Setenv("GOFLAGS", tc.flags)
-			if err := Check(t.Context(), Consumer{Dir: app, Targets: []string{TargetGo}}, Options{}); (err == nil) != tc.builds {
+			source := Path{Dir: filepath.Join(app, tc.entry)}
+			if err := Check(t.Context(), Consumer{Dir: app, Targets: []string{TargetGo}, Server: source}, Options{}); (err == nil) != tc.builds {
 				t.Errorf("Check = %v, want success %t", err, tc.builds)
 			}
-			if _, err := Findings(t.Context(), Path{Dir: app}, Options{}); err == nil || strings.Contains(err.Error(), "the server exited before it listed its catalog") != tc.builds {
+			if _, err := Findings(t.Context(), source, Options{}); err == nil || strings.Contains(err.Error(), "the server exited before it listed its catalog") != tc.builds {
 				t.Errorf("Findings = %v, want a build %t", err, tc.builds)
 			}
 		})
