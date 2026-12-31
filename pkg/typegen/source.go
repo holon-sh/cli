@@ -249,13 +249,18 @@ func SourceEntry(root string) (string, error) {
 }
 
 // SplitSource returns the folder of the app at p, and its entry if p names that file instead of the folder. The folder is then
-// the nearest one with a server.json or a manifest of the entry's language, or else the one that holds the entry.
+// the one that holds the entry, or that holds src for an entry in recipe.Entries. If Holon does not run that one from source,
+// it is the nearest one with a server.json or a manifest of the entry's language, if any.
 func SplitSource(p string) (root, entry string) {
 	if !IsFile(p) {
 		return p, ""
 	}
 	root = filepath.Dir(p)
-	if manifest := findUp(root, "server.json", Manifests[entryTargets[filepath.Ext(p)]]); manifest != "" {
+	manifest := findUp(root, "server.json", Manifests[entryTargets[filepath.Ext(p)]])
+	if filepath.Base(root) == "src" && slices.Contains(recipe.Entries, "src/"+filepath.Base(p)) {
+		root = filepath.Dir(root)
+	}
+	if manifest != "" && !RunsFromSource(root) {
 		root = filepath.Dir(manifest)
 	}
 	entry, _ = filepath.Rel(root, p)

@@ -527,16 +527,21 @@ func TestCheck(t *testing.T) {
 func TestResolveDocumentFindsServerSources(t *testing.T) {
 	need(t, "python")
 	root := t.TempDir()
+	const imports = "from src.helper import server\n"
+	helper := strings.Replace(pythonProvider, `"provider"`, `"example.com/orders", version="1.0.0", description="orders"`, 1)
 	testfiles.Write(t, root, map[string]string{
 		"nested/src/app.py": pythonProvider, "nested/src/main.py": "from src.app import server\n", "nested/notes.txt": "", "nested/v1.0/main.py": "",
 		"nested/server.json": `{"name":"example.com/orders","version":"1.0.0","description":"orders"}`,
 		"both/app.py":        pythonProvider, "both/server.py": pythonProvider,
 		"both/server.json":  `{"name":"example.com/both","version":"1.0.0","description":"both"}`,
 		"none/package.json": "{}",
+		"req/src/server.py": imports, "req/src/helper.py": helper, "req/requirements.txt": "mcp\n",
+		"up/pyproject.toml": "", "up/req/src/server.py": imports, "up/req/src/helper.py": helper, "up/req/requirements.txt": "mcp\n",
 	})
 	for p, want := range map[string]string{
 		"nested/src/app.py": "", "both/app.py": "", "both": "(found app.py and server.py): rename the helper, or name the entry in the app's path in holon.yaml", "none": "no server entry", "missing": "no such file",
 		"nested/src/main.py": "", "nested/notes.txt": "name a .py, .ts, .js or .go file", "nested/v1.0/main.py": "Python imports v1.0/main.py as a module",
+		"req": "", "req/src/server.py": "", "up/req": "", "up/req/src/server.py": "",
 	} {
 		doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: filepath.Join(root, p)}}, Options{})
 		if want != "" {
