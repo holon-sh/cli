@@ -314,17 +314,38 @@ func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
 	doc := must(NewDocument(&Metadata{Identity: Identity{"example.com/reports", "1"}, Schema: contractOf(t, functionsPage, functionsEvents)}))(t)
 	metadata := &Metadata{Identity: Identity{"example.com/shop", "1"}, Requires: map[string]string{"re-ports": doc.Digest}, Schema: doc.Schema}
 	for _, tc := range []struct {
-		target, file string
-		want         []string
+		target string
+		want   map[string][]string
 	}{
-		{TargetTS, "index.mjs", []string{`"re-ports": { tools: tools0, events: events0, annotations: {"export_orders":{"readOnlyHint":false,"destructiveHint":false},`, `returns: {"orders":"value","pack":"void","summary":"value"}, tasks: {"export_orders":true,"look":true,"orders":true,"pack":true,"summary":true}, reads: {"look":true,"orders":true,"summary":true} },`}},
-		{TargetUI, "index.mjs", []string{`"shop": { tools: tools1, events: events1,`, `reads: {"look":true,"orders":true,"summary":true} },`}},
+		{TargetTS, map[string][]string{
+			"index.mjs":   {`export { CallError } from "holon-sh/runtime";`, `"re-ports": { tools: tools0, events: events0, annotations: {"export_orders":{"readOnlyHint":false,"destructiveHint":false},`, `returns: {"orders":"value","pack":"void","summary":"value"}, tasks: {"export_orders":true,"look":true,"orders":true,"pack":true,"summary":true}, reads: {"look":true,"orders":true,"summary":true} },`},
+			"index.d.mts": {`export { CallError } from "holon-sh/runtime";`},
+		}},
+		{TargetUI, map[string][]string{
+			"index.mjs":   {`export { CallError } from "holon-ui/runtime";`, `"shop": { tools: tools1, events: events1,`, `reads: {"look":true,"orders":true,"summary":true} },`},
+			"index.d.mts": {`export { CallError } from "holon-ui/runtime";`},
+		}},
+		{TargetPy, map[string][]string{
+			"__init__.py":           {`from holon.app import CallError as CallError`},
+			"re_ports/__init__.pyi": {`# Each method raises holon.apps.CallError if its tool fails. Full docs: client.pyi.`},
+		}},
+		{TargetGo, map[string][]string{
+			"reports/functions.go": {`holon.NewCallError("re-ports", e.Tool, e.Result)`},
+		}},
 	} {
 		c := &preparedConsumer{Name: "shop", Alias: "shop", server: &preparedSource{}}
-		got := string(must(c.clients(tc.target, metadata, map[string]*Document{doc.Digest: doc}))(t)[tc.file])
-		for _, line := range tc.want {
-			if !strings.Contains(got, line) {
-				t.Errorf("%s %s has no %s\n%s", tc.target, tc.file, line, got)
+		files := must(c.clients(tc.target, metadata, map[string]*Document{doc.Digest: doc}))(t)
+		for file, lines := range tc.want {
+			got := string(files[file])
+			for _, line := range lines {
+				if !strings.Contains(got, line) {
+					t.Errorf("%s %s has no %s\n%s", tc.target, file, line, got)
+				}
+			}
+		}
+		for name, content := range files {
+			if strings.Contains(string(content), "ToolError") || strings.Contains(string(content), "ToolCallError") {
+				t.Errorf("%s %s still mentions legacy ToolError/ToolCallError\n%s", tc.target, name, content)
 			}
 		}
 	}

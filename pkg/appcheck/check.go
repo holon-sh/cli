@@ -70,15 +70,18 @@ func inImage(dir string, r recipe.Recipe) Spec {
 
 // Run checks the app in dir: first its types, and then that no function calls what does more than it declares.
 func Run(ctx context.Context, dir string, spec Spec, env []string, stdout, stderr io.Writer) error {
-	cache := filepath.Join(spec.Cache, spec.PythonVersion) // the reader takes one version's
-	if spec.Cache == "" {
-		var err error
-		if cache, err = os.MkdirTemp("", "holon-check-"); err != nil {
+	var cache string
+	if spec.Checker == Mypy {
+		cache = filepath.Join(spec.Cache, spec.PythonVersion) // the reader takes one version's
+		if spec.Cache == "" {
+			var err error
+			if cache, err = os.MkdirTemp("", "holon-check-"); err != nil {
+				return err
+			}
+			defer os.RemoveAll(cache)
+		} else if err := forget(dir, filepath.Join(cache, spec.PythonVersion)); err != nil {
 			return err
 		}
-		defer os.RemoveAll(cache)
-	} else if err := forget(dir, filepath.Join(cache, spec.PythonVersion)); err != nil {
-		return err
 	}
 	if err := commandenv.RunStreaming(ctx, dir, spec.Program, arguments(dir, spec, cache), env, stdout, stderr); err != nil {
 		if exit, ok := errors.AsType[*exec.ExitError](err); ok {

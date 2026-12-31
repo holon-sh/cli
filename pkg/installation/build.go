@@ -330,18 +330,12 @@ func ServerJSONSchema() ([]byte, error) {
 			MayAct bool `json:"mayAct,omitempty" jsonschema:"Whether the required app may act for this server: a call it makes as this server counts as this server's own, for a person who lets this server act for them."`
 		}
 		registryRequirement struct {
-			Name     string `json:"name" jsonschema:"MCP Registry server identity in namespace/name form."`
-			Version  string `json:"version" jsonschema:"Exact server version; ranges and latest are unsupported."`
-			Registry string `json:"registry,omitempty" jsonschema:"Registry URL; defaults to https://registry.modelcontextprotocol.io."`
+			protocol.RegistryRef
 			delegation
 		}
 		endpointRequirement struct {
 			URL string `json:"url" jsonschema:"URL of a running MCP server."`
 			delegation
-		}
-		egressDestination struct {
-			Host  string  `json:"host" jsonschema:"Exact DNS hostname or public IP address; {NAME} stands for a non-secret input."`
-			Ports []int32 `json:"ports" jsonschema:"Nonempty list of TCP ports from 1 to 65535."`
 		}
 		document struct {
 			Meta struct {
@@ -354,7 +348,7 @@ func ServerJSONSchema() ([]byte, error) {
 	del, delErr := jsonschema.For[delegation](nil)
 	reg, regErr := jsonschema.For[registryRequirement](nil)
 	ep, epErr := jsonschema.For[endpointRequirement](nil)
-	dest, destErr := jsonschema.For[egressDestination](nil)
+	dest, destErr := jsonschema.For[protocol.EgressDestination](nil)
 	if err := cmp.Or(delErr, regErr, epErr, destErr); err != nil {
 		return nil, err
 	}
@@ -456,14 +450,14 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 				continue
 			}
 			app.resolved.Port, app.resolved.Source = 0, true
-			if steps, err := recipe.Read(os.DirFS(app.Path), recipe.Development); err == nil {
-				app.resolved.Toolchain = steps.Toolchain
-			} else if idx := slices.IndexFunc(deployed, func(d protocol.App) bool { return d.Name == app.Name && d.Source }); idx >= 0 && deployed[idx].Toolchain != "" {
-				app.resolved.Toolchain = deployed[idx].Toolchain
-			} else {
-				app.resolved.Toolchain = protocol.ToolchainPyNode
+			steps, _ := recipe.Read(os.DirFS(app.Path), recipe.Development)
+			idx := slices.IndexFunc(deployed, func(d protocol.App) bool { return d.Name == app.Name && d.Source })
+			var prev string
+			if idx >= 0 {
+				prev = deployed[idx].Toolchain
 			}
-			if slices.ContainsFunc(deployed, func(d protocol.App) bool { return d.Name == app.Name && d.Source }) {
+			app.resolved.Toolchain = cmp.Or(steps.Toolchain, prev, protocol.ToolchainPyNode)
+			if idx >= 0 {
 				continue
 			}
 			if _, err := pathAppConsumer(*app); err != nil {
@@ -473,10 +467,7 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 				return protocol.AppsRequest{}, err
 			}
 		}
-		return protocol.AppsRequest{RequestID: strings.ToLower(rand.Text()), Apps: declarations(apps)}, nil
-	}
-
-	if err := deploySources(ctx, apps, deployed, parent, upload); err != nil {
+	} else if err := deploySources(ctx, apps, deployed, parent, upload); err != nil {
 		return protocol.AppsRequest{}, err
 	}
 	return protocol.AppsRequest{RequestID: strings.ToLower(rand.Text()), Apps: declarations(apps)}, nil

@@ -132,20 +132,6 @@ var (
 	}
 )
 
-func runnerCommand(language, dir, permFlag string, signed bool, readRoots ...string) []string {
-	var args []string
-	if signed {
-		args = append(args, filepath.Join(dir, "extract.mjs"))
-	}
-	if language == "typescript" {
-		args = append(args, permFlag, "--disallow-code-generation-from-strings")
-		for _, root := range outermostRoots(append([]string{dir}, readRoots...)) {
-			args = append(args, "--allow-fs-read="+root)
-		}
-	}
-	return append(append(args, typeLanguages[language].flags...), filepath.Join(dir, typeLanguages[language].runner))
-}
-
 // outermostRoots drops the roots inside another root: Node.js denies reading a directory granted after one it contains.
 func outermostRoots(roots []string) []string {
 	var outermost []string
@@ -621,7 +607,7 @@ func runLocal(ctx context.Context, toolingDir, language string, args []string, s
 		defer cancel()
 		var stderr bytes.Buffer
 		dir, runArgs, runEnv := filepath.Join(toolingDir, language), args, os.Environ()
-		var readRoots []string
+		var command []string
 		if language == "typescript" {
 			if with.permFlag == "" {
 				return fmt.Errorf("%s does not support Node.js --permission; install Node 22 or newer", with.program)
@@ -629,10 +615,16 @@ func runLocal(ctx context.Context, toolingDir, language string, args []string, s
 			dir = cmp.Or(evalPath(dir), dir)
 			runArgs = slices.Clone(args)
 			runArgs[0] = cmp.Or(evalPath(args[0]), args[0])
-			readRoots = sandboxReadRoots(runArgs[0])
+			if signed {
+				command = append(command, filepath.Join(dir, "extract.mjs"))
+			}
+			command = append(command, with.permFlag, "--disallow-code-generation-from-strings")
+			for _, root := range outermostRoots(append([]string{dir}, sandboxReadRoots(runArgs[0])...)) {
+				command = append(command, "--allow-fs-read="+root)
+			}
 			runEnv = []string{"TZ=UTC"}
 		}
-		command := append(runnerCommand(language, dir, with.permFlag, signed, readRoots...), runArgs...)
+		command = slices.Concat(command, l.flags, []string{filepath.Join(dir, l.runner)}, runArgs)
 		err := commandenv.RunStreaming(limited, "", with.program, command, runEnv, stdout, &stderr)
 		if errors.Is(limited.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 			return fmt.Errorf("%s: no catalog within %s", args[1], serverTimeout)

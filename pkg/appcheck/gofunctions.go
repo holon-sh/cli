@@ -10,7 +10,6 @@ import (
 	"maps"
 	"slices"
 	"strconv"
-	"strings"
 )
 
 const (
@@ -41,12 +40,7 @@ func (m goModule) functions() []*function {
 	// A declaration names functions of any package, and is changed by calls in any other.
 	for _, read := range []func(*goPackage, goSource){r.types, r.tools, r.read, r.declare, r.modify} {
 		for _, p := range m.all() {
-			for _, source := range p.sources {
-				source.files = slices.DeleteFunc(slices.Clone(source.files), func(file *ast.File) bool {
-					return strings.HasSuffix(m.Position(file.Pos()).Filename, "_test.go")
-				})
-				read(p, source)
-			}
+			read(p, p.own)
 		}
 	}
 	return r.found
@@ -78,9 +72,13 @@ func (r *goReader) types(_ *goPackage, source goSource) {
 			if t == nil { // also in code around a library, which has no types here
 				return true
 			}
+			mset := types.NewMethodSet(t)
+			if mset.Len() == 0 {
+				return true
+			}
 			found := r.add("type "+r.id(n.Pos()), "", nil, nil)
 			found.Members = map[string]string{}
-			for method := range types.NewMethodSet(t).Methods() {
+			for method := range mset.Methods() {
 				signature := method.Type().(*types.Signature)
 				name := fmt.Sprintf("%s;%d;%d", method.Obj().Name(), signature.Params().Len(), signature.Results().Len())
 				found.Members[name] = r.id(method.Obj().Pos())

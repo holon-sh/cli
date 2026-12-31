@@ -110,8 +110,14 @@ func ordersServer(t *testing.T) string {
 		return &mcp.CallToolResult{StructuredContent: map[string]string{"caller": caller, "added": "later"}}, nil
 	})
 	server.AddTool(&mcp.Tool{Name: "delete_order", InputSchema: id, OutputSchema: id, Annotations: &mcp.ToolAnnotations{DestructiveHint: new(true), Title: "Delete \"order\" & <log>\n🔥"}}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		t.Error("destructive tool was called from a read function")
 		return &mcp.CallToolResult{StructuredContent: map[string]string{"id": "1"}}, nil
+	})
+	server.AddTool(&mcp.Tool{Name: "refuse", InputSchema: id, OutputSchema: id}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{
+			IsError:           true,
+			Content:           []mcp.Content{&mcp.TextContent{Text: "Out of stock."}},
+			StructuredContent: map[string]any{"sku": "tea"},
+		}, nil
 	})
 	for name, returned := range map[string]struct {
 		schema json.RawMessage
@@ -248,14 +254,14 @@ func TestTypeScriptClients(t *testing.T) {
 	put(t, app, "package.json", `{"name":"shop","version":"1.0.0","type":"module","dependencies":{"@modelcontextprotocol/server":"^2.3.1","holon-sh":"^0.0.1","holon-ui":"^0.0.1"}}`)
 	put(t, app, "server.ts", `import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { apps, createApps, ToolCallError } from "./generated/holon-sh/index.mjs";
-export const used = [createApps, ToolCallError];
+import { apps, createApps, CallError } from "./generated/holon-sh/index.mjs";
+export const used = [createApps, CallError];
 const server = new McpServer({ name: "example.com/shop", version: "1.2.0", description: "Shop" });
 server.registerTool("get_order", { inputSchema: z.object({ id: z.string() }), outputSchema: z.object({ caller: z.string() }) }, async input => ({ content: [], structuredContent: await apps.orders.get_order(input) }));
 export default server;
 `)
 	put(t, app, "main.ts", `import type { Tools } from "holon-sh/runtime";
-import { apps, createApps, "data-store" as store, global, type Apps, type Contracts, type Inputs, type InputTypes, type Outputs, type OutputTypes, type Resources } from "#holon-sh";
+import { apps, CallError, createApps, "data-store" as store, global, type Apps, type Contracts, type Inputs, type InputTypes, type Outputs, type OutputTypes, type Resources } from "#holon-sh";
 const input: Inputs["orders"]["get_order"] = { id: "1" };
 const { caller }: Outputs["orders"]["get_order"] = await apps.orders.get_order(input);
 const read: Resources["orders"]["orders://summary"] = await apps.orders.resources["orders://summary"].read();
@@ -273,17 +279,19 @@ console.log(caller, JSON.stringify(read), ...callers, called.app, typeof paid);
 const ids: Outputs["orders"]["ids"] = await apps.orders.ids();
 const attached: Inputs["orders"]["attach"] = { receipt: new File(["paid"], "receipt.txt", { type: "text/plain" }) };
 console.log(ids.map(id => id.length), await apps.orders.sync(), (await apps.orders.attach(attached)).id);
+const refused = await apps.orders.refuse({ id: "1" }).catch(e => e instanceof CallError ? [e.app + "." + e.tool, e.message, JSON.stringify(e.data)].join(":") : "");
 process.env.STORE_URL = process.env.GLOBAL_URL = "postgres://shop";
-console.log(store.STORE_URL, global.GLOBAL_URL, typeof apps.global.bind);
+console.log(store.STORE_URL, global.GLOBAL_URL, typeof apps.global.bind, refused);
 `)
 	put(t, app, "page.ts", `import type { Tools } from "holon-ui/runtime";
-import { connect, createApps, type Contracts } from "#holon-ui";
+import { CallError, connect, createApps, type Contracts } from "#holon-ui";
 Object.assign(globalThis, { location: { origin: process.env.ORDERS_MCP_URL } });
 const { app, close } = await connect();
 const ask = async (shop: Tools<Contracts["shop"]>) => (await shop.get_order({ id: "1" })).caller;
 const endpoint = process.env.ORDERS_MCP_URL!;
 const bound = createApps({ shop: { endpoint }, orders: { endpoint } });
-console.log(await ask(app), await ask(bound.shop));
+const refused = await bound.orders.refuse({ id: "1" }).catch(e => e instanceof CallError ? [e.app + "." + e.tool, e.message, JSON.stringify(e.data)].join(":") : "");
+console.log(await ask(app), await ask(bound.shop), refused);
 await close();
 `)
 	served := read(t, app, "server.ts")
@@ -335,8 +343,8 @@ await close();
 	rejectsEachLine(t, app, "hooks/pre-deploy.ts", "import { apps } from \"#holon-sh\";\n", `export const bad = () => apps.orders.get_order({ order: "1" });`)
 	ok(t, os.RemoveAll(filepath.Join(app, "hooks")))
 	put(t, app, "tsconfig.json", `{"compilerOptions":{"strict":true,"noEmit":true,"skipLibCheck":false,"allowJs":true,"target":"ES2023","module":"NodeNext","moduleResolution":"NodeNext","types":["node"],"allowImportingTsExtensions":true}}`)
-	runs(t, app, orders, `example.com/shop@1.2.0 {"caller":"anyone","payment":{"added":"later"}}`+strings.Repeat(" example.com/shop@1.2.0", 3)+" as user via scheduler shop function\n[ 1 ] undefined paid\npostgres://shop postgres://shop function", "node", "main.ts")
-	runs(t, app, orders, "example.com/shop@1.2.0 example.com/shop@1.2.0", "node", "page.ts")
+	runs(t, app, orders, `example.com/shop@1.2.0 {"caller":"anyone","payment":{"added":"later"}}`+strings.Repeat(" example.com/shop@1.2.0", 3)+" as user via scheduler shop function\n[ 1 ] undefined paid\npostgres://shop postgres://shop function orders.refuse:Out of stock.:{\"sku\":\"tea\"}", "node", "main.ts")
+	runs(t, app, orders, "example.com/shop@1.2.0 example.com/shop@1.2.0 orders.refuse:Out of stock.:{\"sku\":\"tea\"}", "node", "page.ts")
 	rejectsEachLine(t, app, "wrong.ts", "import { apps, createApps, \"data-store\" as store, type Inputs, type Resources } from \"#holon-sh\";\nimport { connect, createApps as bind } from \"#holon-ui\";\nconst { app } = await connect();\n",
 		`apps.orders.get_order({ order: "1" });`, `(await apps.orders.get_order({ id: "1" })).total;`,
 		`(await apps.orders.ids()).result;`,
@@ -350,6 +358,9 @@ await close();
 		`export const input: Inputs["orders"]["get_order"] = { order: "1" };`, `export const read: Resources["orders"]["orders://summary"] = { total: 1 };`,
 		`app.get_order({ order: "1" });`, `bind({ billing: { endpoint: "" } });`,
 		`store.GLOBAL_URL;`, `(await import("#holon-sh")).unnamed.STORE_URL;`, `(await import("#holon-ui")).global;`,
+		`(await import("#holon-sh")).ToolCallError;`, `(await import("#holon-ui")).ToolCallError;`,
+		`(await import("./generated/holon-sh/tools/orders/index.mjs")).ToolError;`,
+		`(await import("./generated/holon-sh/tools/orders/index.mjs")).client;`,
 	)
 	refusesEarlyRead()
 	t.Run("hooks outside the project", func(t *testing.T) {
@@ -396,44 +407,44 @@ func TestPythonClients(t *testing.T) {
 		t.Fatalf("a server that reads a variable before its clients exist = %v, want an error", err)
 	}
 	put(t, app, "server.py", `from mcp.server import MCPServer
-from holon.apps import Apps, Inputs, InputTypes, Outputs, OutputTypes, apps, create_apps, data_store, global_
+from holon.apps import Apps, CallError, Inputs, InputTypes, Outputs, OutputTypes, apps, create_apps, data_store, global_
+assert issubclass(CallError, Exception)
 CALL = apps.shop.get_order.prepare(id="1")
 server = MCPServer("example.com/shop", version="1.2.0", description="Shop")
 @server.tool()
 async def get_order(id: str) -> str:
     return (await apps.orders.get_order(id=id))["caller"]
 `)
+	if _, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{}); err != nil || IsFile(filepath.Join(app, "holon/apps/__init__.py")) {
+		t.Fatalf("listing the Python server before its clients exist: %v", err)
+	}
 	put(t, app, "main.py", `import asyncio, functools, os
-from holon.app import App, File, ToolCall
-from holon.apps import Apps, Inputs, InputTypes, Outputs, OutputTypes, apps, create_apps, data_store, global_
+import holon.apps.orders as orders_mod
+import holon.apps.orders.events as orders_events
+from holon.app import CallError as AppCallError, File, ToolCall
+from holon.apps import Apps, CallError, Inputs, InputTypes, Outputs, OutputTypes, apps, create_apps, data_store, global_
 TYPES = (InputTypes.orders, OutputTypes.orders, Inputs.pet_shop.getPet, apps.class_.lookup, apps.global_.bind)
 FIND: ToolCall[object] = apps.class_.find.prepare(order=1)
 FIND_CALL = functools.partial(apps.class_.find, email="a@b.c")
 WHATEVER: ToolCall[object | None] = apps.class_.whatever.prepare()
-reader = App("example.com/reader", version="1.0.0", description="Reads orders.")
-@reader.fn.read
-async def read_ok() -> str:
-    """Read an order."""
-    return (await apps.orders.get_order(id="1"))["caller"]
-@reader.fn.read
-async def read_bad() -> str:
-    """Try to delete an order."""
-    return (await apps.orders.delete_order(id="1"))["id"]
 async def cents() -> list[int]:
     return [price["net"]["cents"] + price["tax"]["cents"] for price in await apps.class_.prices() or []]
 async def ask(orders: Apps.orders) -> Outputs.orders.get_order:
     return await orders.get_order(id="1")
 async def main() -> None:
+    assert CallError is AppCallError
+    assert not hasattr(orders_mod, "ToolError")
+    assert not hasattr(orders_events, "ToolError")
     order: Inputs.orders.get_order = {"id": "1"}
     answer = await apps.orders.get_order(**order)
     receipt = File(b"paid", mime_type="text/plain")
     bound = create_apps({"orders": {"endpoint": os.environ["ORDERS_MCP_URL"]}})
     clients = [bound.orders, apps.using(timeout=30).orders, apps.with_subject().orders, apps.with_subject("user", actor="scheduler").orders]
-    blocked = False
+    refused = ""
     try:
-        await read_bad()
-    except RuntimeError as exc:
-        blocked = "orders.delete_order, which may be destructive" in str(exc)
+        await apps.orders.refuse(id="1")
+    except CallError as exc:
+        refused = f"{exc.app}.{exc.tool}:{exc}:{exc.data}"
     ids: list[str] = await apps.orders.ids()
     await apps.orders.sync()
     structured = await apps.orders.tools.call(apps.orders.get_order.prepare(id="1"))
@@ -454,7 +465,7 @@ async def main() -> None:
     async for open_ev in apps.orders.open_audit.subscribe(open_cursor, since="2026-12-01", extra=1):
         open_got = (open_ev.data.get("since", ""), open_ev.data.get("extra", 0))
         break
-    print(answer, *[(await ask(client))["caller"] for client in clients], apps.shop.get_order.prepare(id="1"), (await apps.orders.attach(receipt=receipt))["id"], await read_ok(), blocked, ids, audit_since, audit_order, open_got)
+    print(answer, *[(await ask(client))["caller"] for client in clients], apps.shop.get_order.prepare(id="1"), (await apps.orders.attach(receipt=receipt))["id"], refused, ids, audit_since, audit_order, open_got)
     os.environ.pop("STORE_URL", None)
     try:
         print(data_store.STORE_URL)
@@ -476,7 +487,7 @@ asyncio.run(main())
 	put(t, app, "mypy.py", "raise RuntimeError('local mypy executed')\n")
 	accepts(t, app)
 	ok(t, os.Remove(filepath.Join(app, "mypy.py")))
-	runs(t, app, orders, "{'added': 'later', 'caller': 'example.com/shop@1.2.0'}"+strings.Repeat(" example.com/shop@1.2.0", 4)+" as user via scheduler {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}} paid example.com/shop@1.2.0 True ['1'] 2026-12-01 123 ('2026-12-01', 1)\n'STORE_URL' postgres://shop postgres://shop", filepath.Join(app, ".venv", "bin", "python"), "main.py")
+	runs(t, app, orders, "{'added': 'later', 'caller': 'example.com/shop@1.2.0'}"+strings.Repeat(" example.com/shop@1.2.0", 4)+" as user via scheduler {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}} paid orders.refuse:Out of stock.:{'sku': 'tea'} ['1'] 2026-12-01 123 ('2026-12-01', 1)\n'STORE_URL' postgres://shop postgres://shop", filepath.Join(app, ".venv", "bin", "python"), "main.py")
 	output := rejectsEachLine(t, app, "wrong.py", "from holon.apps import Apps, Inputs, apps, create_apps, data_store\nasync def wrong() -> None:\n",
 		`    await apps.orders.get_order(order="1")`, `    (await apps.orders.get_order(id="1"))["total"]`, `    (await apps.orders.get_order(id="1")).get("status") == "sold"`,
 		`    (await apps.orders.ids())["result"]`, `    synced = await apps.orders.sync()`,
@@ -487,6 +498,7 @@ asyncio.run(main())
 		`    await apps.class_.tasks()`, `    (await apps.class_.prices() or [])[0]["tax"]["total"]`, `    (await apps.class_.prices())[0]`, `    await apps.orders.get_order.start(id="1")`, `    apps.with_subject().with_subject()`, `    create_apps({}).with_subject()`,
 		`    order: Inputs.orders.get_order = {"order": "1"}`, `    await apps.orders.attach(receipt={"id": "1", "mimeType": "text/plain", "size": 4})`,
 		`    data_store.GLOBAL_URL`, `    from holon.apps import unnamed`,
+		`    from holon.apps.orders import ToolError`, `    from holon.apps.orders.events import ToolError`,
 	)
 	says(t, output, `left operand type: "Literal['paid', 'refunded']`)
 	ok(t, must(Prepare(t.Context(), []Consumer{{Name: "till", Alias: "shop", Dir: app, Targets: []string{TargetPy}, ServerUnread: true}}, Options{}))(t).WriteClients("till", app))
@@ -522,11 +534,16 @@ func main() {
 	ids, idsErr := orders.Client{}.IDs(context.Background(), orders.IDsInput{})
 	syncErr := client.Sync(context.Background(), orders.SyncInput{})
 	fmt.Println(order.Caller != "", err, len(petshop.Tools), paid.ID, failed, ids, idsErr, syncErr)
-	for _, answer := range []string{`+"`"+`{"isError":true,"content":[{"type":"text","text":"Sign in first."}]}`+"`"+`, `+"`"+`{"resultType":"input_required","inputRequests":{"connect":{"method":"elicitation/create","params":{"mode":"url","message":"Connect your account.","url":"https://orders.example/connect","elicitationId":"1"}}}}`+"`"+`} {
-		result := new(mcp.CallToolResult)
-		if err := json.Unmarshal([]byte(answer), result); err != nil { log.Fatal(err) }
-		fmt.Println(errors.AsType[*holon.ToolError](error(&orders.Error{Tool: "sync", Result: result})))
-	}
+	_, refuseErr := client.Refuse(context.Background(), orders.RefuseInput{ID: "1"})
+	ce, isCall := errors.AsType[*holon.CallError](refuseErr)
+	_, isFn := errors.AsType[*holon.FnError](refuseErr)
+	fmt.Println(isCall, isFn, ce.App, ce.Tool, ce.Message, ce.Data, ce.Result != nil)
+	petRefusal, petOK := errors.AsType[*holon.CallError](error(&petshop.Error{Tool: "getPet", Result: &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "Missing."}}}}))
+	fmt.Println(petRefusal.App, petRefusal.Tool, petRefusal.Message, petOK)
+	inputRequired := new(mcp.CallToolResult)
+	if err := json.Unmarshal([]byte(`+"`"+`{"resultType":"input_required","inputRequests":{"connect":{"method":"elicitation/create","params":{"mode":"url","message":"Connect your account.","url":"https://orders.example/connect","elicitationId":"1"}}}}`+"`"+`), inputRequired); err != nil { log.Fatal(err) }
+	asked, askedOK := errors.AsType[*holon.CallError](error(&orders.Error{Tool: "sync", Result: inputRequired}))
+	fmt.Println(asked.App, asked.Tool, asked.Message, askedOK)
 	_, renamed := orders.Client{Caller: answer{"actor": "me"}}.GetOrder(context.Background(), orders.GetOrderInput{ID: "1"})
 	_, extraNum := orders.Client{Caller: answer{"caller": "me", "added": json.Number("1e400")}}.GetOrder(context.Background(), orders.GetOrderInput{ID: "1"})
 	_, unlisted := orders.Client{Caller: answer{"caller": "me", "status": "sold"}}.GetOrder(context.Background(), orders.GetOrderInput{ID: "1"})
@@ -548,7 +565,7 @@ func main() {
 	if IsFile(filepath.Join(app, "holon/datastore/client.go")) {
 		t.Fatal("an app that is only bound has a client")
 	}
-	runs(t, app, orders, "true <nil> 1 paid <nil> [1] <nil> <nil>\nSign in first. true\nsync: input required: Connect your account. https://orders.example/connect true\ntrue true true true true true true true\npostgres://shop postgres://global <nil>", "go", "run", "./server", "call")
+	runs(t, app, orders, "true <nil> 1 paid <nil> [1] <nil> <nil>\ntrue false orders refuse Out of stock. map[sku:tea] true\npet-shop getPet Missing. true\norders sync orders.sync: additional input required: Connect your account. (https://orders.example/connect) true\ntrue true true true true true true true\npostgres://shop postgres://global <nil>", "go", "run", "./server", "call")
 	server := Path{Dir: filepath.Join(app, "server")}
 	doc := must(ResolveDocument(t.Context(), Source{Server: server}, Options{}))(t)
 	if len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "sell" {
@@ -723,7 +740,8 @@ func TestPythonFunctions(t *testing.T) {
 from collections.abc import Awaitable, Callable
 import anyio
 from holon.app import Completed, Task, Working
-from holon.apps import Outputs, apps
+from holon.apps import CallError, Outputs, apps
+ERROR_TYPE: type[Exception] = CallError
 def bridged() -> tuple[str, str]:
     summary: str = anyio.from_thread.run(apps.with_subject().reports.summary)
     export = anyio.from_thread.run(functools.partial(apps.with_subject().reports.export_orders, store="sf"))

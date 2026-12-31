@@ -24,16 +24,6 @@ func (t Tool) readOnly() bool {
 	return hints.ReadOnlyHint
 }
 
-func (c *Contract) functions(has func(Tool) bool) map[string]bool {
-	names := map[string]bool{}
-	for _, t := range c.Tools {
-		if has(t) {
-			names[t.Name] = true
-		}
-	}
-	return names
-}
-
 // pythonNames returns the method that flong wrote for each tool of a package. A tool whose name is taken has none.
 func (s slotFiles) pythonNames(pkg string) (methods map[string]string, err error) {
 	_, table, _ := strings.Cut(string(s.files[pkg+"/"+pythonModule]), "\n_METHODS: ")
@@ -280,9 +270,9 @@ func Connect(ctx context.Context, opts ...holon.ConnectOption) (*Client, error) 
 	return &Client{Caller: session}, nil
 }
 
-// Unwrap makes a function that returns e refuse its own caller with what the app said, or with what it asks.
+// Unwrap returns the call error for e, preserving its message and structured data.
 func (e *Error) Unwrap() error {
-	return &holon.ToolError{Message: cmp.Or(Text(e.Result), e.Error())}
+	return holon.NewCallError({{literal .Alias}}, e.Tool, e.Result)
 }
 
 func connected(caller Caller) Caller {
@@ -478,6 +468,9 @@ func (client goFile) without(moved map[string]bool, events map[string]string) ([
 
 // withoutMethod returns the tools that callers in Go or Python cannot name, because their name is taken there.
 func withoutMethod(tools []string) ([]string, error) {
+	if len(tools) == 0 {
+		return nil, nil
+	}
 	goClient, python := slotFiles{TargetGo, map[string][]byte{}, map[string]string{}}, slotFiles{TargetPy, map[string][]byte{}, map[string]string{}}
 	declared := make([]Tool, len(tools))
 	for i, name := range tools {

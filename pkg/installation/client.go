@@ -153,7 +153,13 @@ func (m *Client) connect(ctx context.Context) error {
 	if errors.Is(err, errMalformedResponse) {
 		return fmt.Errorf("this CLI does not support the version of Holon at %s; upgrade the installation, or run holon update if the CLI is older", m.baseURL)
 	}
-	if err = cmp.Or(err, validateInfo(info)); err != nil {
+	if err != nil {
+		return err
+	}
+	if !protocol.ValidImageRepositoryPrefix(info.ImageRepositoryPrefix) {
+		return errMalformedResponse
+	}
+	if err := validateOAuth(info.OAuth); err != nil {
 		return err
 	}
 	if info.Installation.Origin != m.baseURL || info.Installation.Validate() != nil {
@@ -317,7 +323,7 @@ func (m *Client) readState() (authState, error) {
 	if state.Version == "" {
 		return authState{}, errCredentialUnavailable
 	}
-	if validateInfo(protocol.Info{OAuth: &state.OAuth}) != nil {
+	if validateOAuth(&state.OAuth) != nil {
 		return authState{}, errReauthenticationRequired
 	}
 	return state, nil
@@ -413,7 +419,7 @@ func (m *Client) discover(ctx context.Context, oauth protocol.OAuthInfo) (*oauth
 	if err != nil || json.Unmarshal(body, &metadata) != nil || metadata.Issuer != oauth.Issuer {
 		return nil, "", cmp.Or(ctx.Err(), fmt.Errorf("OIDC discovery: %w", errOAuthFailed))
 	}
-	if !httpsURL(metadata.Token) || metadata.Device != "" && !httpsURL(metadata.Device) || metadata.Revocation != "" && !httpsURL(metadata.Revocation) {
+	if parseHTTPS(metadata.Token) == nil || metadata.Device != "" && parseHTTPS(metadata.Device) == nil || metadata.Revocation != "" && parseHTTPS(metadata.Revocation) == nil {
 		return nil, "", errMalformedResponse
 	}
 	return &oauth2.Config{
@@ -553,7 +559,7 @@ func (m *Client) deviceToken(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("device authorization: %w", oauthFailure(ctx, err))
 	}
-	if !httpsURL(device.VerificationURI) || !validPrintable(device.UserCode, 512) || !validToken(device.DeviceCode) ||
+	if parseHTTPS(device.VerificationURI) == nil || !validPrintable(device.UserCode, 512) || !validToken(device.DeviceCode) ||
 		device.Interval < 0 || device.Interval > maxPollIntervalSeconds {
 		return "", errMalformedResponse
 	}
@@ -619,8 +625,7 @@ func (m *Client) machineToken(ctx context.Context, audience string) (*oauth2.Tok
 		var claims struct{ Iss, Sub string }
 		_ = runtimecontract.DecodeContextClaims(assertion, &claims)
 		host, next := strings.TrimPrefix(m.baseURL, protocol.HTTPSPrefix), "the installation's administrator must trust it"
-		if trust := m.info.OAuth.TrustURL; httpsURL(trust) {
-			link, _ := url.Parse(trust)
+		if link := parseHTTPS(m.info.OAuth.TrustURL); link != nil {
 			q := link.Query()
 			q.Set("connect", host)
 			q.Set("issuer", claims.Iss)
@@ -963,25 +968,24 @@ func responseError(data []byte, token string, status int) (string, string) {
 	return value.Error.Code, message
 }
 
-func validateInfo(info protocol.Info) error {
-	if !protocol.ValidImageRepositoryPrefix(info.ImageRepositoryPrefix) {
-		return errMalformedResponse
-	}
-	if info.OAuth == nil {
+func validateOAuth(oauth *protocol.OAuthInfo) error {
+	if oauth == nil {
 		return nil
 	}
-	oauth := info.OAuth
 	if !validPrintable(oauth.CLIClientID, 1024) || strings.TrimSpace(oauth.CLIClientID) == "" {
 		return errMalformedResponse
 	}
-	issuer, _ := url.Parse(oauth.Issuer)
-	if !httpsURL(oauth.Issuer) || strings.TrimSpace(oauth.Issuer) != oauth.Issuer || issuer.RawQuery != "" || issuer.RawPath != "" {
+	issuer := parseHTTPS(oauth.Issuer)
+	if issuer == nil || strings.TrimSpace(oauth.Issuer) != oauth.Issuer || issuer.RawQuery != "" || issuer.RawPath != "" {
 		return errors.New("invalid issuer")
 	}
 	return nil
 }
 
-func httpsURL(raw string) bool {
+func parseHTTPS(raw string) *url.URL {
 	u, err := url.Parse(raw)
-	return err == nil && u.Scheme == "https" && u.Host != "" && u.User == nil && u.Fragment == ""
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Fragment != "" {
+		return nil
+	}
+	return u
 }
