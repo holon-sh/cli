@@ -592,7 +592,7 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 			return protocol.SessionResponse{}, err
 		}
 		input := protocol.UpdateSessionRequest{
-			Session: name, ExpectedRevision: current.Revision, CreateOnly: current.Revision == "", Desired: desired, Remove: remove,
+			Session: name, ExpectedRevision: current.Revision, CreateOnly: current.Revision == "", Desired: desired, Remove: remove, Confirm: manager.confirm,
 		}
 		var accepted protocol.SessionResponse
 		err = manager.callTool(ctx, token, protocol.ToolUpdateSession, input, &accepted)
@@ -601,6 +601,9 @@ func replaceExecution(ctx context.Context, manager *Client, name string,
 			return result, updateError(err)
 		}
 		status := HTTPStatus(err)
+		if status == http.StatusPreconditionRequired {
+			return protocol.SessionResponse{}, fmt.Errorf("%w; pass --yes to confirm", err)
+		}
 		conflict, unknown := status == http.StatusConflict, status == 0 || status >= 500
 		if !conflict && !unknown && status != http.StatusPreconditionFailed {
 			return protocol.SessionResponse{}, err

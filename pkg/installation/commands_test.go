@@ -391,12 +391,20 @@ func TestAppCommands(t *testing.T) {
 			var input struct {
 				Session, ExpectedRevision string
 				Remove                    []string
+				Confirm                   bool
 				Desired                   struct{ Apps []map[string]json.RawMessage }
 			}
 			if err := json.NewDecoder(r.Body).Decode(&input); err != nil || input.ExpectedRevision != "1" {
 				t.Errorf("update = %+v, %v", input, err)
 			}
+			if input.Session == protocol.ProductionName && len(input.Remove) > 0 && !input.Confirm {
+				http.Error(w, "", http.StatusPreconditionRequired)
+				return
+			}
 			resp, update := protocol.SessionResponse{Name: input.Session, Revision: "2"}, input.Session+" remove="+strings.Join(input.Remove, ",")
+			if input.Confirm {
+				update += " confirmed"
+			}
 			for _, app := range input.Desired.Apps {
 				if app["image"] == nil && app["remote"] == nil {
 					t.Errorf("updated app without its image: %s", app)
@@ -458,9 +466,9 @@ func TestAppCommands(t *testing.T) {
 			{args: []string{"app", "remove", "chat"}, wantErr: true, errContains: []string{"choose a development session with --session: s-one, s-two"}},
 			{args: []string{"app", "remove", "hf"}, updates: []string{"s-three remove=hf"}},
 			{args: []string{"app", "remove", "weather"}, wantErr: true, errContains: []string{"app weather is not in any development session", "--env prod"}},
-			{args: []string{"app", "remove", "weather", "--env", "prod"}, wantErr: true, errContains: []string{"--yes", "db"}},
-			{args: []string{"app", "remove", "weather", "--env", "prod", "--yes"}, updates: []string{"production remove=weather"}, output: []string{"Removed weather from production."}},
-			{args: []string{"app", "remove", "hosted", "--env", "prod", "-y"}, updates: []string{"production remove=hosted"}},
+			{args: []string{"app", "remove", "weather", "--env", "prod"}, wantErr: true, errContains: []string{"--yes"}},
+			{args: []string{"app", "remove", "weather", "--env", "prod", "--yes"}, updates: []string{"production remove=weather confirmed"}, output: []string{"Removed weather from production."}},
+			{args: []string{"app", "remove", "hosted", "--env", "prod", "-y"}, updates: []string{"production remove=hosted confirmed"}},
 			{args: []string{"app", "remove", "chat", "--session", "s-two"}, hookFailure: "BackoffLimitExceeded", updates: []string{"s-two remove=chat"}, wantErr: true, errContains: []string{"pre-delete: BackoffLimitExceeded"}},
 			{args: []string{"app", "get", "chat"}, wantErr: true, errContains: []string{"choose a development session with --session: s-one, s-two"}},
 			{args: []string{"app", "get", "chat", "--session", "s-one"}, output: []string{"notices:\n - |-\n " + exited + "\n Error: boom\n at main (/app/index.js:5:11)\n"}},
@@ -478,6 +486,7 @@ func TestAppCommands(t *testing.T) {
 			{args: []string{"registries", "delete", "demo"}, updates: []string{`production remove= {"access":{"server":{}},"name":"demo"}`}, output: []string{"demo com.example/demo 1.0.0 " + official + "\n"}},
 			{args: []string{"registries", "set", "demo", "http://registry.acme.example"}, wantErr: true},
 			{args: []string{"deploy", "hosted=https://mcp.example/mcp", "fresh=https://mcp.example/mcp"}, updates: []string{`production remove= {"access":{"server":{"oauth":{}}},"name":"fresh","remote":{"url":"https://mcp.example/mcp"}} {"access":{"server":{"oauth":{"scopes":["app:hosted:read"]}}},"name":"hosted","registries":[],"remote":{"url":"https://mcp.example/mcp"}}`}},
+			{args: []string{"deploy", "hosted=https://mcp.example/mcp", "--yes"}, updates: []string{`production remove= confirmed {"access":{"server":{"oauth":{"scopes":["app:hosted:read"]}}},"name":"hosted","registries":[],"remote":{"url":"https://mcp.example/mcp"}}`}},
 			{
 				args:    []string{"config", "set", "alpha", "API_URL", "https://example.test"},
 				updates: []string{`set_value {"apps":["alpha"],"kind":"config","variable":"API_URL","value":"https://example.test"}`},
