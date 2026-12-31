@@ -570,7 +570,8 @@ async def retry(do: Callable[[], Awaitable[str]]) -> str:
     return await do()
 
 
-by_name = {"clear": Real().clear}
+by_name: dict[str, Undo] = {}
+by_name |= {"clear": Real().clear}
 harmless_by_name = {"fake": Fake().clear}
 step = Step(Real().clear)
 saga = Saga(Real())

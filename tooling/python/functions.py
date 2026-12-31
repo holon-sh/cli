@@ -195,6 +195,7 @@ class Module:
                 )
             case (
                 ast.Assign(value=value)
+                | ast.AugAssign(value=value)
                 | ast.AnnAssign(value=ast.expr() as value)
                 | ast.NamedExpr(value=value)
                 | ast.For(iter=value)
