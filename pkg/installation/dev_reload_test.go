@@ -538,7 +538,7 @@ func TestDevHasThePodServeThePage(t *testing.T) {
 func TestDevLeavesTheAppAloneWhenOnlyItsPageChanges(t *testing.T) {
 	const updating, building = "alpha: updating page\nalpha: ready ", "alpha: building\n"
 	client := func(f *reloadFixture) string {
-		data, _ := os.ReadFile(filepath.Join(f.root, "alpha/generated/holon-ui/index.mjs"))
+		data, _ := os.ReadFile(filepath.Join(f.root, "alpha/generated/holon-ui/tools/alpha/index.mjs"))
 		return string(data)
 	}
 	withBeta := []map[string]string{{manifestFileName: alphaManifest + betaApp}, pagedApp, pythonApp("beta", "beta", "")}
@@ -1181,7 +1181,7 @@ func TestDevBuildsWhatASaveCallsFor(t *testing.T) {
 				if got := strings.Join(sent, " "); got != tc.want {
 					t.Errorf("sent %s, want %s; stderr=%q", got, tc.want, f.stderr.String())
 				}
-				if client, _ := os.ReadFile(filepath.Join(f.root, "alpha/generated/holon-ui/index.mjs")); !strings.Contains(string(client), tc.client) {
+				if client, _ := os.ReadFile(filepath.Join(f.root, "alpha/generated/holon-ui/tools/alpha/index.mjs")); !strings.Contains(string(client), tc.client) {
 					t.Errorf("the project's client lacks %s: %s", tc.client, client)
 				}
 				if failed := strings.Contains(f.stderr.String(), "failed"); failed != strings.Contains(tc.saves[0].line, "failed") {

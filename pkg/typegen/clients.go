@@ -477,15 +477,14 @@ func pythonSlot(identity Identity, own string, unread bool, contracts map[string
 }
 
 type typeScriptEntry struct {
-	Index       int
-	Alias       string
-	Prepared    bool
-	Kinds       []string
-	Schemaless  []string
-	Annotations map[string]json.RawMessage
-	Returns     map[string]string
-	Tasks       map[string]bool
-	Reads       map[string]bool
+	Index      int
+	Alias      string
+	Prepared   bool
+	Kinds      []string
+	Schemaless []string
+	Returns    map[string]string
+	Tasks      map[string]bool
+	Reads      map[string]bool
 }
 
 func (e typeScriptEntry) Type(kind, name string) string {
@@ -511,7 +510,7 @@ var (
 {{end}}{{end}}{{end}}export { ToolCallError } from "{{.Runtime}}";
 const identity = {{literal .Identity}};
 const requires = {
-{{range $app := .Apps}}{{if not .Prepared}}  {{literal .Alias}}: { {{range $i, $kind := .Kinds}}{{if $i}}, {{end}}{{$kind}}: {{$kind}}{{$app.Index}}{{end}}{{with .Annotations}}, annotations: {{literal .}}{{end}}{{with .Returns}}, returns: {{literal .}}{{end}}{{with .Tasks}}, tasks: {{literal .}}{{end}}{{with .Reads}}, reads: {{literal .}}{{end}} },
+{{range $app := .Apps}}{{if not .Prepared}}  {{literal .Alias}}: { {{range $i, $kind := .Kinds}}{{if $i}}, {{end}}{{$kind}}: {{$kind}}{{$app.Index}}{{end}}{{with .Returns}}, returns: {{literal .}}{{end}}{{with .Tasks}}, tasks: {{literal .}}{{end}}{{with .Reads}}, reads: {{literal .}}{{end}} },
 {{end}}{{end}}};
 {{if not .Page}}export const apps = create(identity, requires{{with .Own}}, {{literal .}}{{end}});
 {{range $alias, $variables := .Bindings}}const binding{{interface $alias}} = {{if $variables}}{
@@ -559,7 +558,7 @@ func typeScriptSlot(target string, identity Identity, app, own string, contracts
 	slot := slotFiles{target, map[string][]byte{}, map[string]string{}}
 	var apps []typeScriptEntry
 	for i, alias := range slices.Sorted(maps.Keys(contracts)) {
-		entry := typeScriptEntry{Index: i, Alias: alias, Prepared: target == TargetTS && alias == own, Annotations: toolAnnotations(contracts[alias]), Returns: map[string]string{}}
+		entry := typeScriptEntry{Index: i, Alias: alias, Prepared: target == TargetTS && alias == own, Returns: map[string]string{}}
 		if !entry.Prepared {
 			entry.Tasks, entry.Reads = contracts[alias].functions(func(Tool) bool { return contracts[alias].Tasks }), contracts[alias].functions(Tool.readOnly)
 		}
