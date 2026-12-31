@@ -196,7 +196,7 @@ func newDevCommand(config *commandConfig) *cobra.Command {
 	cmd.Flags().BoolVar(&detached, "detach", false, "Exit after readiness and retain the session until its fixed expiry")
 	cmd.Flags().BoolVar(&opts.json, "json", false, "Write the ready API session, with the apps that serve a page, as JSON, and each app's progress as lines of JSON on stderr (requires --detach)")
 	cmd.Flags().DurationVar(&ttl, "ttl", 24*time.Hour, "Detached session lifetime (whole seconds, at most 168h)")
-	cmd.Flags().StringVar(&opts.session, "session", "", "Name the detached session to create, or to update in place (requires --detach)")
+	cmd.Flags().StringVar(&opts.session, "session", "", "Name the detached session to create, or to update in place with its apps that call the updated ones (requires --detach)")
 	return withProject(withProgress(cmd, config, "Done"), config)
 }
 

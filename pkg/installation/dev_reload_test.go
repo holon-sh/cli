@@ -157,6 +157,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		var input struct {
+			Session string         `json:"session"`
 			Apps    []protocol.App `json:"apps"`
 			Desired struct {
 				Apps []protocol.App `json:"apps"`
@@ -172,6 +173,10 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 			f.outage[tool] = true
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
+		case tool == protocol.ToolCreateSession && f.creates != 0 && input.Session != "":
+			f.served = append(input.Apps, slices.DeleteFunc(f.served, func(a protocol.App) bool {
+				return slices.ContainsFunc(input.Apps, func(d protocol.App) bool { return d.Name == a.Name })
+			})...)
 		case tool == protocol.ToolCreateSession:
 			f.creates++
 			f.served = append(input.Apps, protocol.App{Name: "linear", Inherited: true, Remote: &protocol.Remote{URL: "https://linear.example/mcp"}})
@@ -1058,6 +1063,28 @@ func TestDevReloadsChangedSourcePathBeforeCheckingImageExpects(t *testing.T) {
 		}
 		if strings.Contains(f.stderr.String(), "MCP types") || strings.Contains(f.stderr.String(), "has changed the typed contract") {
 			t.Fatalf("unexpected contract mismatch on compatible update: stderr=%q", f.stderr.String())
+		}
+	})
+}
+
+func TestDevUpdatesTheCallersThatANamedSessionRuns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newReloadFixture(t, true, map[string]string{
+			manifestFileName: gammaManifest + betaApp, "alpha/server.py": "app = None", "alpha/tools.py": "first", "alpha/pyproject.toml": alphaProject, "alpha/uv.lock": alphaLock,
+		}, callerApp("beta", "alpha"), pythonApp("gamma", "gamma", ""))
+		update := func(apps ...string) {
+			ok(t, executeCommand(t.Context(), append([]string{"dev", "--file", filepath.Join(f.root, manifestFileName), "--detach", "--session", "gentle-otter-482"}, apps...), nil, nil, f.harness.run))
+		}
+		update("gamma", "beta")
+		testfiles.Write(t, f.root, map[string]string{"alpha/tools.py": "second"})
+		from := len(f.reloadRequests())
+		update("alpha")
+		sent := map[string]map[string][]byte{}
+		for _, s := range f.reloadRequests()[from:] {
+			sent[s.App] = s.files
+		}
+		if len(sent) != 2 || !hasClient(sent["beta"], "holon/apps/alpha", "lookup_second") {
+			t.Fatalf("an update of alpha sent %v, want alpha, and beta with a client for its new contract", slices.Sorted(maps.Keys(sent)))
 		}
 	})
 }

@@ -255,6 +255,11 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 			return manifestSpec{}, fmt.Errorf("%s: %w", name, err)
 		}
 		resolved.Apps, done[name], apps = append(resolved.Apps, app), true, slices.Concat(apps, app.uses())
+		for _, user := range deployed { // what a session runs from source keeps up with the apps that it calls
+			if user.Source && slices.Contains(slices.Concat(user.Requires, user.Bindings), name) {
+				apps = append(apps, user.Name)
+			}
+		}
 	}
 	slices.SortFunc(resolved.Apps, func(a, b manifestApp) int { return strings.Compare(a.Name, b.Name) })
 	declared := declarations(resolved.Apps)
