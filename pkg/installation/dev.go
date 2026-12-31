@@ -1098,11 +1098,7 @@ func packSourceArchive(ctx context.Context, files map[string]sourceFile, plan *r
 	if plan != nil {
 		slices.Sort(generated)
 		plan.Generated = generated
-		if planBytes, err = json.Marshal(plan); err != nil {
-			enc.Reset(nil)
-			zstdEncoderPool.Put(enc)
-			return archive, err
-		}
+		planBytes, _ = json.Marshal(plan)
 		paths = append(paths, runtimecontract.SourcePlanPath)
 	}
 	slices.SortFunc(paths, func(a, b string) int {
