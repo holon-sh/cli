@@ -1364,6 +1364,8 @@ func TestDevReloadWithoutManifest(t *testing.T) {
 	const originOnly, teamB = "origin: " + testOrigin + "\n", "origin: team-b.holon.tools\n"
 	apps := func(name, rest string) string { return "apps:\n  - name: " + name + "\n    path: " + rest + "\n" }
 	mounted := map[string]string{manifestFileName: apps("orders", "apps/orders\n    mount: /custom")}
+	shared := pythonApp("shared", "alpha", "")
+	shared["shared/worker.py"] = shared["shared/server.py"]
 	for _, tc := range []struct {
 		name, dir, serving string
 		args               []string
@@ -1402,6 +1404,10 @@ func TestDevReloadWithoutManifest(t *testing.T) {
 		{
 			name: "an app's own folder follows its new name", dir: "alpha", files: []map[string]string{{manifestFileName: apps("alpha", "alpha")}, pythonApp("alpha", "alpha", "")}, serving: "alpha linear",
 			steps: []step{{files: map[string]string{manifestFileName: apps("renamed", "alpha")}, serving: "linear renamed"}},
+		},
+		{
+			name: "a folder of several apps runs each of them", dir: "shared", files: []map[string]string{{manifestFileName: apps("alpha", "shared/server.py")}, shared}, serving: "alpha linear",
+			steps: []step{{files: map[string]string{manifestFileName: apps("alpha", "shared/server.py") + "  - name: beta\n    path: shared/worker.py\n"}, serving: "alpha beta linear"}}, restart: true,
 		},
 		{
 			name: "an app named on the command line and then renamed is not found by its folder", args: []string{"alpha"}, files: []map[string]string{{manifestFileName: apps("alpha", "alpha")}, pythonApp("alpha", "alpha", "")}, serving: "alpha linear",

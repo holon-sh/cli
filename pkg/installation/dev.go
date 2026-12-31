@@ -508,7 +508,7 @@ func (d *devLoop) apply(ctx context.Context) (bool, bool, error) {
 	}
 	if reflect.DeepEqual(resolved.Apps, d.manifest.Apps) {
 		rewatch := resolved.file != d.manifest.file || resolved.baseDir != d.manifest.baseDir || resolved.discovers != d.manifest.discovers
-		if rewatch || resolved.defaultApp != d.manifest.defaultApp || resolved.Origin != d.manifest.Origin || !slices.Equal(apps, d.apps) {
+		if rewatch || resolved.Origin != d.manifest.Origin || !slices.Equal(apps, d.apps) {
 			d.manifest = resolved
 			d.apps = apps
 			d.recordSession()
