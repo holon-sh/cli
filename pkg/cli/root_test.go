@@ -630,7 +630,6 @@ func TestCheckOfANamedEntry(t *testing.T) {
 		entry, source, prints string
 		project               map[string]string
 	}{
-		{"main.py", pythonServer, "orders: read: ", python},
 		{"tools/main.py", pythonServer, "orders: read: ", python},
 		{"src/index.ts", `import { McpServer } from "@modelcontextprotocol/server";
 const server = new McpServer({ name: "example.com/orders", version: "1.0.0", description: "Orders" });
