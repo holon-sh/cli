@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/build"
 	"net/http"
 	"net/url"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1090,15 +1092,17 @@ func TestDeployDeclaresWhatTheAppsAnswer(t *testing.T) {
 	})
 }
 
-// Holon starts the apps, so this machine needs neither their toolchains nor their dependencies.
+// Holon starts the apps, so this machine needs neither their toolchains nor their dependencies, and need not run Linux.
 func TestDevAndDeployStartNoAppOnThisMachine(t *testing.T) {
 	t.Setenv("PATH", "")
+	t.Cleanup(func() { build.Default.GOOS = runtime.GOOS })
+	build.Default.GOOS = "darwin"
 	files := []map[string]string{pythonApp("orders", "orders", ""), {
-		manifestFileName:    "apps:\n- name: orders\n  path: orders\n- name: shop\n  path: shop\n- name: web\n  path: web\n",
-		"web/package.json":  sourcePackage,
-		"web/server.ts":     callingServer + "// " + answering("web", `"requires":{"orders":{}}`) + "\n",
-		"shop/go.mod":       "module example.com/shop\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n",
-		"shop/cmd/calls.go": "package cmd\n\nimport _ \"example.com/shop/holon/orders\"\n",
+		manifestFileName:          "apps:\n- name: orders\n  path: orders\n- name: shop\n  path: shop\n- name: web\n  path: web\n",
+		"web/package.json":        sourcePackage,
+		"web/server.ts":           callingServer + "// " + answering("web", `"requires":{"orders":{}}`) + "\n",
+		"shop/go.mod":             "module example.com/shop\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n",
+		"shop/cmd/calls_linux.go": "package cmd\n\nimport _ \"example.com/shop/holon/orders\"\n",
 		"shop/server.go": "package main\n// " + answering("shop", `"requires":{"orders":{}}`) + `
 import (
 	_ "example.com/shop/cmd"
