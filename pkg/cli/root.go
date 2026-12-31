@@ -91,21 +91,17 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 	if err != nil {
 		return nil, "", err
 	}
-	apps, found, err := projectApps(file, dir)
+	var project EnclosingWorkspace
+	if file == "" {
+		project = EnclosingProject(dir)
+	}
+	apps, found, err := project.Apps, false, project.Err
+	if err == nil && len(apps) == 0 {
+		apps, found, err = projectApps(file, dir)
+		project = newWorkspace(file, "", dir, apps, nil)
+	}
 	if err != nil {
 		return nil, "", err
-	}
-	project := newWorkspace(file, "", dir, apps, nil)
-	if file == "" && (len(servers) > 0 || len(apps) == 0 || project.App.Name != "") {
-		inner := project
-		if project = EnclosingProject(dir); project.Err != nil {
-			return nil, "", project.Err
-		}
-		maps.Copy(inner.siblings, project.siblings)
-		project.App, project.siblings = cmp.Or(project.App, inner.App), inner.siblings
-		if len(project.Apps) > 1 {
-			apps, found = project.Apps, false
-		}
 	}
 	var consumers []typegen.Consumer
 	switch {
@@ -115,11 +111,8 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 			err = fmt.Errorf("%w; -s names one app's dependencies, so pass that app's DIR", err)
 		}
 		return []typegen.Consumer{c}, project.File, err
-	case !found:
-	case project.App.Name != "" && len(apps) == 1:
-		apps[0].Name, apps[0].Entry = project.App.Name, project.App.Entry
-	default:
-		c, err := consumer(project.App.Name, filepath.Join(dir, project.App.Entry), project.siblings, nil, requireRuntime || len(apps) > 0)
+	case found && project.App.Name == "":
+		c, err := consumer("", dir, project.siblings, nil, requireRuntime || len(apps) > 0)
 		switch {
 		case err == nil && len(apps) == 0:
 			return []typegen.Consumer{c}, project.File, nil
