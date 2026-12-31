@@ -380,6 +380,7 @@ func TestEffectsOfWhatAnAppKeeps(t *testing.T) {
 
 import (
 	"context"
+	"slices"
 
 	ledger "example.com/shop/holon/theledger"
 	holon "github.com/holon-sh/sdk-go"
@@ -388,6 +389,11 @@ import (
 type (
 	none  struct{}
 	undo  = func(context.Context) error
+	titled interface {
+		Clear(context.Context) error
+		Title() string
+	}
+	title struct{ store }
 	store interface{ Clear(context.Context) error }
 	real  struct{}
 	fake  struct{}
@@ -473,6 +479,10 @@ func (fake) Look()                                    {}
 
 var tidy tidier = fake{}
 
+func (title) Title() string { return "" }
+
+var wrapped titled = title{real{}}
+
 func (real) Clear(ctx context.Context) error {
 	_, err := ledger.Client{}.RefundAll(ctx, ledger.RefundAllInput{ID: "1"})
 	return err
@@ -520,6 +530,13 @@ func main() {
 	app.Fn.Read("badGeneric", "", holon.Void(func(ctx context.Context, _ none) error { return closes.Close(ctx, "") }))
 	app.Fn.Read("badAliased", "", holon.Void(func(ctx context.Context, _ none) error { return wipes.Wipe(ctx, nil, nil) }))
 	app.Fn.Read("badBox", "", holon.Void(func(ctx context.Context, _ none) error { return saves.Save(ctx, wish{}) }))
+	app.Fn.Read("badWrapped", "", holon.Void(func(ctx context.Context, _ none) error { return wrapped.Clear(ctx) }))
+	for _, each := range slices.Backward([]undo{real{}.Clear}) {
+		app.Fn.Read("badBackward", "", holon.Void(func(ctx context.Context, _ none) error { return each(ctx) }))
+	}
+	for key := range map[wish]undo{{}: real{}.Clear} {
+		app.Fn.Read("keys", "", func(context.Context, none) (wish, error) { return key, nil })
+	}
 	app.Fn.Read("badNested", "", holon.Void(func(ctx context.Context, _ none) error { return nested["a"]["b"](ctx) }))
 	close(sent)
 	for each := range sent {

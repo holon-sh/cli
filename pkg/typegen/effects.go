@@ -55,6 +55,7 @@ func (h *hints) effect() int {
 // standIn makes the members of a type count for those of each type that it extends, and of each interface that it fits.
 func standIn(functions []*function, byID map[string]*function) {
 	types := slices.DeleteFunc(slices.Clone(functions), func(f *function) bool { return f.Members == nil })
+	countsFor := map[string][]*function{}
 	for _, other := range types {
 		for _, t := range types {
 			lacks := func(name string) bool { return t.Members[name] == "" }
@@ -62,16 +63,21 @@ func standIn(functions []*function, byID map[string]*function) {
 				continue
 			}
 			for name, member := range other.Members {
-				own := byID[t.Members[name]]
-				if own == nil || own.ID == member {
-					continue
-				}
-				if byID[member] == nil {
+				if own := t.Members[name]; own != member {
 					name, _, _ = strings.Cut(name, ";")
-					byID[member] = &function{ID: member, Name: name}
+					countsFor[own] = append(countsFor[own], &function{ID: member, Name: name})
 				}
-				byID[member].Uses = append(byID[member].Uses, use{ID: own.ID})
 			}
+		}
+	}
+	// A member that is only described is known once one that counts for it is. That can be described itself.
+	for known := slices.Clone(functions); len(known) > 0; known = known[1:] {
+		for _, member := range countsFor[known[0].ID] {
+			if byID[member.ID] == nil {
+				byID[member.ID] = member
+				known = append(known, member)
+			}
+			byID[member.ID].Uses = append(byID[member.ID].Uses, use{ID: known[0].ID})
 		}
 	}
 }

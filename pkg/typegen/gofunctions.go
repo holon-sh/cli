@@ -227,15 +227,15 @@ func (r *goReader) read(p *goPackage, source goSource) {
 					}
 				}
 			case *ast.RangeStmt:
-				for _, target := range []ast.Expr{n.Key, n.Value} {
-					t := info.TypeOf(target)
-					if t == nil {
-						continue
-					}
-					if _, plain := t.Underlying().(*types.Basic); !plain {
-						assign(target, n.X)
+				element := n.Value
+				if t := info.TypeOf(n.X); element == nil && t != nil {
+					switch t.Underlying().(type) {
+					case *types.Map, *types.Slice, *types.Array, *types.Pointer: // which give a key or an index
+					default:
+						element = n.Key
 					}
 				}
+				assign(element, n.X)
 			case *ast.SendStmt:
 				assign(n.Chan, n.Value)
 			case *ast.CompositeLit:
