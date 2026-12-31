@@ -545,10 +545,13 @@ func TestSourceAppsWithAServerJSONDoNotStart(t *testing.T) {
 		"python/app.py": "", "python/server.json": "{}", "go/app.go": "", "go/server.json": "{}",
 		"typescript/src/app.ts": "", "typescript/server.json": "{}", "typescript/package.json": "{}",
 		"module/go.mod": "", "module/gateway/main.go": "", "module/gateway/server.json": "{}",
+		"between/go.mod": "", "between/pyproject.toml": "", "between/package.json": "{}", "between/orders/server.json": "{}",
+		"between/orders/cmd/main.go": "", "between/orders/src/main.py": "", "between/orders/src/main.ts": "",
 	})
 	for p, file := range map[string]string{
 		"python": "python", "python/app.py": "python", "typescript": "typescript", "typescript/src/app.ts": "typescript", "go": "go", "go/app.go": "go",
-		"module/gateway/main.go": "module/gateway",
+		"module/gateway/main.go": "module/gateway", "between/orders/cmd/main.go": "between/orders",
+		"between/orders/src/main.py": "between/orders", "between/orders/src/main.ts": "between/orders",
 	} {
 		p, want := filepath.Join(root, p), filepath.Join(root, file, "server.json")+" is no longer read: move what it declares into the app's constructor and delete the file"
 		_, declared := Descriptor(t.Context(), p, options)
