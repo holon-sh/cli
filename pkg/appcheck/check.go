@@ -9,6 +9,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -67,11 +68,6 @@ func inImage(dir string, r recipe.Recipe) Spec {
 	return Spec{Checker: GoVet, Program: "go"}
 }
 
-// Refusal says what is wrong with the app. Any other error is one of the check itself, such as a type checker that was killed.
-type Refusal string
-
-func (r Refusal) Error() string { return string(r) }
-
 // Run checks the app in dir: first its types, and then that no function calls what does more than it declares.
 func Run(ctx context.Context, dir string, spec Spec, env []string, stdout, stderr io.Writer) error {
 	cache := filepath.Join(spec.Cache, spec.PythonVersion) // the reader takes one version's
@@ -85,8 +81,8 @@ func Run(ctx context.Context, dir string, spec Spec, env []string, stdout, stder
 		return err
 	}
 	if err := commandenv.RunStreaming(ctx, dir, spec.Program, arguments(dir, spec, cache), env, stdout, stderr); err != nil {
-		if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.Exited() {
-			return Refusal(spec.Checker + " found errors")
+		if exit, ok := errors.AsType[*exec.ExitError](err); ok {
+			return fmt.Errorf("%s: %w", spec.Checker, exit)
 		}
 		return err
 	}

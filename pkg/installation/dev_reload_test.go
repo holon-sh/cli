@@ -269,7 +269,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 		f.running[sent.App] = sent
 		reply := runtimecontract.SyncReply{Digest: sent.Digest, Output: installed}
 		if f.refuses != nil && f.refuses(sent) {
-			reply.Error, reply.Output = "runs, but holon deploy would refuse it", "server.py:3:1: missing argument cabin\n"
+			reply.Error, reply.Output = "runs, but fails the type check of holon deploy: missing arguments", "server.py:3:1: missing argument cabin\n"
 		}
 		writeJSON(w, reply)
 	})
@@ -1202,7 +1202,7 @@ func TestDevRetriesAnAppThatFailsWhileOneItUsesRestarts(t *testing.T) {
 }
 
 func TestDevReportsWhatDeployWouldRefuse(t *testing.T) {
-	const refused = "alpha: failed: runs, but holon deploy would refuse it\n  server.py:3:1: missing argument cabin\n"
+	const refused = "alpha: failed: runs, but fails the type check of holon deploy: missing arguments\n  server.py:3:1: missing argument cabin\n"
 	t.Run("after only an app that it calls changes", func(t *testing.T) {
 		withReload(t, true, []map[string]string{callerApp("alpha", "beta"), pythonApp("beta", "beta", ""), {manifestFileName: alphaManifest + betaApp, "beta/tools.py": "first"}}, func(t *testing.T, f *reloadFixture) {
 			f.update(func() {

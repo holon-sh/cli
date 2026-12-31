@@ -1,8 +1,7 @@
 package appcheck
 
 import (
-	"errors"
-	"io"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -58,7 +57,7 @@ func TestRunKeepsNothingOfTheAppInItsCache(t *testing.T) {
 	const uses, helper, stub = "from helper import helper\n\nx: int = helper()\n", "def helper() -> int:\n    a = 1\n    return a\n", "def helper() -> int: ...\n"
 	for _, tc := range []struct {
 		name, version, server, helper, stub string
-		refused                             bool
+		wrong                               bool
 	}{
 		{"right", "3.14", uses, helper, "", false},
 		{"wrong, and as long", "3.14", uses, strings.ReplaceAll(helper, "int", "str"), "", true},
@@ -77,23 +76,8 @@ func TestRunKeepsNothingOfTheAppInItsCache(t *testing.T) {
 		}
 		var out strings.Builder
 		err := Run(t.Context(), dir, Spec{Checker: Mypy, Program: python, PythonVersion: tc.version, Entry: "server.py", Cache: cache}, nil, &out, &out)
-		if _, refused := errors.AsType[Refusal](err); refused != tc.refused || !refused && err != nil {
-			t.Errorf("%s: %v\n%s", tc.name, err, &out)
-		}
-	}
-}
-
-func TestRunTellsAKilledCheckerFromARefusal(t *testing.T) {
-	app := t.TempDir()
-	testfiles.Write(t, app, map[string]string{
-		"go": "#!/bin/sh\nkill -9 $$\n", "package.json": "{}", "node_modules/typescript/package.json": `{"name":"typescript","bin":{"tsc":"tsc.js"}}`,
-		"node_modules/typescript/tsc.js": `process.kill(process.pid, "SIGKILL"); setTimeout(() => {}, 1e4);`,
-	})
-	testfiles.OK(t, os.Chmod(filepath.Join(app, "go"), 0o755))
-	for _, spec := range []Spec{{Checker: GoVet, Program: filepath.Join(app, "go")}, {Checker: TSC, Program: "node"}} {
-		err := Run(t.Context(), app, spec, nil, io.Discard, io.Discard)
-		if _, refused := errors.AsType[Refusal](err); err == nil || refused {
-			t.Errorf("%s: check = %v, want an error that is no refusal", spec.Checker, err)
+		if want := map[bool]string{false: "<nil>", true: "mypy: exit status 1"}[tc.wrong]; fmt.Sprint(err) != want {
+			t.Errorf("%s: %v, want %s\n%s", tc.name, err, want, &out)
 		}
 	}
 }

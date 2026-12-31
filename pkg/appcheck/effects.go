@@ -2,6 +2,7 @@ package appcheck
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -112,7 +113,7 @@ func checkEffects(functions []*function, stdout io.Writer) error {
 						}
 						fmt.Fprintf(stdout, "%s: %s is declared %s and calls %s, which %s%s\n", at, declared.Name,
 							[]string{"read", "non-destructive"}[allowed], named.Name, []string{adds: "is not read-only", destroys: "may be destructive"}[does], path)
-						refused = Refusal("calls that do more than their function declares")
+						refused = errors.New("calls that do more than their function declares")
 					}
 				default:
 					seen[named.ID] = true
