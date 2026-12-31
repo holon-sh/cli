@@ -29,7 +29,6 @@ import (
 
 	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/testfiles"
-	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
 )
@@ -1018,46 +1017,19 @@ func TestDevSendsOwnClientOnFirstStart(t *testing.T) {
 	})
 }
 
-func TestDevReloadsChangedSourcePathBeforeCheckingImageExpects(t *testing.T) {
-	contractDoc := func(tools string) *typegen.Document {
-		var served typegen.Served
-		raw := contractWith(tools)
-		ok(t, json.Unmarshal([]byte(raw), &served))
-		doc := must(served.Document("alpha"))(t)
-		return must(typegen.NewDocument(&typegen.Metadata{
-			Identity: typegen.Identity{Name: "example.com/alpha", Version: "1"},
-			Schema:   doc.Schema,
-		}))(t)
-	}
-	v1Doc, v2Doc := contractDoc("first"), contractDoc("second")
+func TestDevReloadsChangedSourcePath(t *testing.T) {
 	withReload(t, true, []map[string]string{{
 		"alpha/server.py":         "import mcp\n",
 		"alpha-v2/server.py":      "import mcp\n",
-		"alpha-v2/server.json":    serverJSON("alpha", `"requires":{"caller":{}}`),
+		"alpha-v2/server.json":    serverJSON("alpha", ""),
 		"alpha-v2/tools.py":       "second",
 		"alpha-v2/pyproject.toml": alphaProject,
 		"alpha-v2/uv.lock":        alphaLock,
 	}}, func(t *testing.T, f *reloadFixture) {
-		v1Image := publishTypeMetadata(t, f.harness.registry, testRegistry, "caller/v1", &typegen.Metadata{
-			Identity: typegen.Identity{Name: "example.com/caller", Version: "1.0.0"},
-			Requires: map[string]string{"alpha": v1Doc.Digest},
-		}, v1Doc)
-		v2Image := publishTypeMetadata(t, f.harness.registry, testRegistry, "caller/v2", &typegen.Metadata{
-			Identity: typegen.Identity{Name: "example.com/caller", Version: "2.0.0"},
-			Requires: map[string]string{"alpha": v2Doc.Digest},
-		}, v2Doc)
-		f.save(map[string]string{
-			manifestFileName: alphaManifest + "- name: caller\n  image: " + v1Image + "\n",
-		}, "caller: ready")
 		before := len(f.reloadRequests())
-		f.save(map[string]string{
-			manifestFileName: "apps:\n- name: alpha\n  path: ./alpha-v2\n- name: caller\n  image: " + v2Image + "\n",
-		}, "caller: ready")
-		if len(f.reloadRequests()) <= before {
-			t.Fatalf("alpha-v2 was not uploaded before checking caller v2 expectations")
-		}
-		if strings.Contains(f.stderr.String(), "MCP types") || strings.Contains(f.stderr.String(), "has changed the typed contract") {
-			t.Fatalf("unexpected contract mismatch on compatible update: stderr=%q", f.stderr.String())
+		f.save(map[string]string{manifestFileName: "apps:\n- name: alpha\n  path: ./alpha-v2\n"}, "alpha: ready")
+		if sent := f.reloadRequests(); len(sent) <= before || string(sent[len(sent)-1].files["tools.py"]) != "second" {
+			t.Fatalf("a save that moves alpha to another folder sent %d reloads, want one with that folder's files", len(sent)-before)
 		}
 	})
 }

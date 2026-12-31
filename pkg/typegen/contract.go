@@ -252,7 +252,7 @@ func (s *Served) Document(name string) (*Document, error) {
 	return NewDocument(&Metadata{Identity: Identity{Name: name, Version: unversioned}, Schema: contract})
 }
 
-func normalized(schema json.RawMessage) string {
+func normalized(schema json.RawMessage) any {
 	value, _ := jsonschema.UnmarshalJSON(bytes.NewReader(schema))
 	eachSchema(value, func(v map[string]any) {
 		for k, member := range v {
@@ -269,7 +269,28 @@ func normalized(schema json.RawMessage) string {
 			}
 		}
 	})
-	return encoded(value)
+	return value
+}
+
+// changed reports whether now differs from was by more than the properties it adds. A caller built with was neither sends
+// nor reads those, but an input may not require them, and none may be added where was gives a schema for any other key.
+func changed(was, now json.RawMessage, output bool) bool {
+	expected, published := normalized(was), normalized(now)
+	before, _ := expected.(map[string]any)
+	after, _ := published.(map[string]any)
+	known, _ := before["properties"].(map[string]any)
+	all, _ := after["properties"].(map[string]any)
+	if _, keyed := before["additionalProperties"].(map[string]any); before != nil && !keyed && len(all) != 0 {
+		grown := maps.Clone(all)
+		maps.Copy(grown, known)
+		before["properties"] = grown
+		needed, _ := before["required"].([]any)
+		promised, _ := after["required"].([]any)
+		if output && len(promised) != 0 && !slices.ContainsFunc(needed, func(name any) bool { return !slices.Contains(promised, name) }) {
+			before["required"] = promised
+		}
+	}
+	return encoded(expected) != encoded(published)
 }
 
 func eachSchema(v any, visit func(map[string]any)) {
@@ -297,6 +318,8 @@ func eachSchema(v any, visit func(map[string]any)) {
 
 func encoded(value any) string { data, _ := json.Marshal(value); return string(data) }
 
+// Changes returns what published no longer keeps of the contract that a caller expects. It leaves out the tools that
+// published adds, and the optional arguments and result fields that its tools gain.
 func Changes(expected, published *Metadata) []string {
 	switch {
 	case expected.Schema == nil:
@@ -315,9 +338,9 @@ func Changes(expected, published *Metadata) []string {
 			switch {
 			case now < 0:
 				change = " removed"
-			case normalized(was.Input) != normalized(lists[i][now].Input):
+			case changed(was.Input, lists[i][now].Input, false):
 				change = " " + kind.input + " changed"
-			case was.Returns != lists[i][now].Returns, normalized(was.Output) != normalized(lists[i][now].Output):
+			case was.Returns != lists[i][now].Returns, changed(was.Output, lists[i][now].Output, true):
 				change = " " + kind.output + " changed"
 			case was.readOnly() && !lists[i][now].readOnly():
 				change = " is no longer a read"
