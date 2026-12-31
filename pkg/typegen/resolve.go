@@ -132,7 +132,6 @@ func (e *runnerError) Error() string {
 }
 
 type typeLanguage struct {
-	flags           []string
 	runner          string
 	programs, probe []string
 }
@@ -140,24 +139,10 @@ type typeLanguage struct {
 var (
 	serverTimeout = 30 * time.Second
 	typeLanguages = map[string]typeLanguage{
-		"typescript": {[]string{"--experimental-vm-modules", "--no-warnings"}, "runner.mjs", []string{"node"}, []string{"-e", "if (Number(process.versions.node.split('.')[0]) < 22) process.exit(1); process.stdout.write(['--permission', '--experimental-permission'].find(flag => process.allowedNodeEnvironmentFlags.has(flag)) ?? '')"}},
-		"python":     {nil, "extract.py", []string{"python3", "python3.15", "python3.14", "python3.13", "python3.12", "python3.11"}, []string{"-I", "-c", "import sys; sys.exit(sys.version_info < (3, 11))"}},
+		"typescript": {"runner.mjs", []string{"node"}, []string{"-e", "if (Number(process.versions.node.split('.')[0]) < 22) process.exit(1); process.stdout.write(['--permission', '--experimental-permission'].find(flag => process.allowedNodeEnvironmentFlags.has(flag)) ?? '')"}},
+		"python":     {"extract.py", []string{"python3", "python3.15", "python3.14", "python3.13", "python3.12", "python3.11"}, []string{"-I", "-c", "import sys; sys.exit(sys.version_info < (3, 11))"}},
 	}
 )
-
-func runnerCommand(language, dir, permFlag string, signed bool, readRoots ...string) []string {
-	var args []string
-	if signed {
-		args = append(args, filepath.Join(dir, "extract.mjs"))
-	}
-	if language == "typescript" {
-		args = append(args, permFlag, "--disallow-code-generation-from-strings")
-		for _, root := range outermostRoots(append([]string{dir}, readRoots...)) {
-			args = append(args, "--allow-fs-read="+root)
-		}
-	}
-	return append(append(args, typeLanguages[language].flags...), filepath.Join(dir, typeLanguages[language].runner))
-}
 
 // outermostRoots drops the roots inside another root: Node.js denies reading a directory granted after one it contains.
 func outermostRoots(roots []string) []string {
@@ -795,19 +780,24 @@ func runLocal(ctx context.Context, toolingDir, language string, args []string, s
 		limited, cancel := context.WithTimeout(ctx, serverTimeout)
 		defer cancel()
 		var stderr bytes.Buffer
-		dir, runArgs, runEnv := filepath.Join(toolingDir, language), args, os.Environ()
-		var readRoots []string
+		dir, runEnv := filepath.Join(toolingDir, language), os.Environ()
+		var command []string
+		origin := args[0]
 		if language == "typescript" {
 			if with.permFlag == "" {
 				return fmt.Errorf("%s does not support Node.js --permission; install Node 22 or newer", with.program)
 			}
-			dir = cmp.Or(evalPath(dir), dir)
-			runArgs = slices.Clone(args)
-			runArgs[0] = cmp.Or(evalPath(args[0]), args[0])
-			readRoots = sandboxReadRoots(runArgs[0])
+			dir, origin = cmp.Or(evalPath(dir), dir), cmp.Or(evalPath(origin), origin)
+			if signed {
+				command = append(command, filepath.Join(dir, "extract.mjs"))
+			}
+			command = append(command, with.permFlag, "--disallow-code-generation-from-strings", "--experimental-vm-modules", "--no-warnings")
+			for _, root := range outermostRoots(append(sandboxReadRoots(origin), dir)) {
+				command = append(command, "--allow-fs-read="+root)
+			}
 			runEnv = []string{"TZ=UTC"}
 		}
-		command := append(runnerCommand(language, dir, with.permFlag, signed, readRoots...), runArgs...)
+		command = append(append(command, filepath.Join(dir, l.runner), origin), args[1:]...)
 		err := commandenv.RunStreaming(limited, "", with.program, command, runEnv, stdout, &stderr)
 		if errors.Is(limited.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 			return fmt.Errorf("%s: no catalog within %s", args[1], serverTimeout)
