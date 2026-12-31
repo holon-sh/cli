@@ -38,10 +38,10 @@ import (
 func TestRunPreparationFailures(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name, command, pkg, prefix, edit, failure, want string
-		files                                           map[string]string
-		result                                          *runtimecontract.BuildResult
-		wantBuilds                                      bool
+		name, command, entry, pkg, prefix, edit, failure, want string
+		files                                                  map[string]string
+		result                                                 *runtimecontract.BuildResult
+		wantBuilds                                             bool
 	}{
 		{name: "start script", command: "dev", pkg: `{"private":true,"main":"index.js"}`},
 		{name: "registry off", command: "deploy", prefix: "registry.example/apps"},
@@ -52,6 +52,7 @@ func TestRunPreparationFailures(t *testing.T) {
 		{name: "source changed", command: "deploy", wantBuilds: true, edit: "logic.ts"},
 		{name: "two entries", command: "deploy", files: map[string]string{"app.js": ""}, want: "rename the helper, or name the entry"},
 		{name: "two entries in dev", command: "dev", files: map[string]string{"app.js": ""}, want: "rename the helper, or name the entry"},
+		{name: "ignored named entry in dev", command: "dev --detach", entry: "server.js", files: map[string]string{".gitignore": "server.js\n"}, want: "source has no server.js, which .gitignore"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -71,7 +72,7 @@ func TestRunPreparationFailures(t *testing.T) {
 				h.control.on(func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, protocol.SessionResponse{}) }, protocol.ToolGetSession)
 				h.start(t)
 				var stderr bytes.Buffer
-				if err := executeCommand(t.Context(), []string{tc.command, "alpha=" + root}, nil, &stderr, h.run); err == nil || tc.want != "" && !strings.Contains(err.Error(), tc.want) {
+				if err := executeCommand(t.Context(), append(strings.Fields(tc.command), "alpha="+filepath.Join(root, tc.entry)), nil, &stderr, h.run); err == nil || tc.want != "" && !strings.Contains(err.Error(), tc.want) {
 					t.Fatalf("error=%v stderr=%q, want %q", err, stderr.String(), tc.want)
 				}
 				builds.mu.Lock()

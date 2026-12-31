@@ -655,7 +655,11 @@ func snapshotSource(app manifestApp, destination string) (string, error) {
 
 func checkSourceEntry(app manifestApp, root string) error {
 	if app.Entry != "" && !app.resolved.stdio {
-		return nil
+		if typegen.IsFile(filepath.Join(root, app.Entry)) {
+			return nil
+		}
+		_, err := recipe.Read(os.DirFS(root), app.Entry, recipe.Development)
+		return fmt.Errorf("%s: %w", app.Name, err)
 	}
 	entry, err := typegen.SourceEntry(root)
 	if err != nil {
