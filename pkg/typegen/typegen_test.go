@@ -744,8 +744,6 @@ func committedContract(t *testing.T, dir string, m *Metadata) {
 }
 
 func TestResolveDocumentReadsCommittedContracts(t *testing.T) {
-	need(t, "typescript")
-	need(t, "python")
 	const (
 		descriptor  = `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`
 		uninstalled = "import { McpServer, createMcpHandler } from \"@modelcontextprotocol/server\";\nimport Database from \"better-sqlite3\";\nexport const driver = Database;\nexport default createMcpHandler(() => new McpServer({ name: \"orders\", version: \"1\" }));"
@@ -753,16 +751,16 @@ func TestResolveDocumentReadsCommittedContracts(t *testing.T) {
 	)
 	contract := string(mustJSON(t, ordersMetadata()))
 	for _, tc := range []struct {
-		name, source string
-		files        map[string]string
-		noGo         bool
-		want         string
+		name, source, runtime string
+		files                 map[string]string
+		noGo                  bool
+		want                  string
 	}{
-		{name: "a nested Python server entry", source: "nested/src/server.py", files: map[string]string{"nested/src/server.py": pythonProvider, "nested/server.json": descriptor}, want: "read"},
+		{name: "a nested Python server entry", source: "nested/src/server.py", runtime: "python", files: map[string]string{"nested/src/server.py": pythonProvider, "nested/server.json": descriptor}, want: "read"},
 		{name: "a non-server Python file", source: "nested/src/main.py", files: map[string]string{"nested/src/main.py": pythonProvider, "nested/server.json": descriptor}, want: "server"},
 		{name: "a directory without a server entry", source: "none", files: map[string]string{"none/package.json": "{}"}, want: "no server entry"},
 		{name: "a missing path", source: "missing", want: "no such file"},
-		{name: "a server whose package is missing", source: "server.ts", files: map[string]string{"server.ts": uninstalled, "server.json": descriptor}, want: "better-sqlite3 is not installed"},
+		{name: "a server whose package is missing", source: "server.ts", runtime: "typescript", files: map[string]string{"server.ts": uninstalled, "server.json": descriptor}, want: "better-sqlite3 is not installed"},
 		{name: "its committed contract", source: "server.ts", files: map[string]string{"server.ts": uninstalled, "server.json": descriptor, ContractFile: contract}, want: "lookup"},
 		{name: "its committed contract beside a holon-sh without signatures", source: "server.ts", files: map[string]string{"server.ts": uninstalled, "server.json": descriptor, ContractFile: contract, "node_modules/holon-sh/package.json": `{"name":"holon-sh","exports":{}}`}, want: "lookup"},
 		{name: "a contract of another version", source: "server.ts", files: map[string]string{"server.ts": uninstalled, "server.json": descriptor, ContractFile: strings.Replace(contract, "1.0.0", "2.0.0", 1)}, want: "describes example.com/orders"},
@@ -775,6 +773,9 @@ func TestResolveDocumentReadsCommittedContracts(t *testing.T) {
 		{name: "an OpenAPI document named like a contract", source: ContractFile, files: map[string]string{ContractFile: openAPI}, want: "getPet"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.runtime != "" {
+				need(t, tc.runtime)
+			}
 			dir := t.TempDir()
 			testfiles.Write(t, dir, tc.files)
 			if tc.noGo {
