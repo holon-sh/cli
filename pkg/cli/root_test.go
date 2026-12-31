@@ -318,6 +318,9 @@ func main() { log.Fatal(app.Serve(context.Background())) }
 	}
 	run(t, false, "types", "generate", "-s", "stock=shop/stock", "solo")
 	run(t, false, "types", "generate", "--contract", "pair/cmd/gate/server.go")
+	t.Chdir("shop")
+	runFails(t, "the app here requires (none)", "list", "docs")
+	t.Chdir(root)
 	runFails(t, "dependency cycle", "types", "generate", "--contract", "loop/a")
 	runFails(t, "sdk-go => ../sdk escapes the application directory", "types", "generate", "--contract", "fork/cmd/fork/server.go")
 	run(t, false, "types", "generate", "-s", "shop", "caller")
