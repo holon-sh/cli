@@ -290,7 +290,7 @@ type heldSource struct {
 	page                      bool   // whether the pod was asked for the page
 	mount                     string // where the pod was asked to serve it
 	files, pageFiles, started string
-	refused                   error // what the pod says is wrong with it, though it runs
+	refused                   bool // whether the pod runs it and yet says what is wrong with it, or that it was not checked
 }
 
 type sessionRead struct {
@@ -858,8 +858,8 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	}
 	last := d.sent[app.Name]
 	next := heldSource{page: wantPage, mount: mount, files: appDigest, pageFiles: pageDigest, started: last.started, refused: last.refused}
-	if next == last {
-		return false, last.refused
+	if next == last && !last.refused {
+		return false, nil
 	}
 	// Neither the app's contract nor its hook depends on what only the page is made from.
 	last.pageFiles = next.pageFiles
@@ -893,13 +893,13 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 		}
 		return !pageOnly, err
 	}
-	next.refused = nil
-	if reply.Error != "" {
-		next.refused = &httpError{Message: reply.Error, Output: reply.Output}
-	}
+	next.refused = reply.Error != ""
 	d.sent[app.Name] = next
+	if next.refused {
+		return !pageOnly, &httpError{Message: reply.Error, Output: reply.Output}
+	}
 	_, _ = io.WriteString(d.output.logs(), reply.Output)
-	return !pageOnly, next.refused
+	return !pageOnly, nil
 }
 
 type sourceFile struct {
