@@ -478,7 +478,7 @@ asyncio.run(main())
 	accepts(t, app)
 	ok(t, os.Remove(filepath.Join(app, "mypy.py")))
 	runs(t, app, orders, "{'added': 'later', 'caller': 'example.com/shop@1.2.0'}"+strings.Repeat(" example.com/shop@1.2.0", 4)+" as user via scheduler {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}} paid example.com/shop@1.2.0 True ['1'] 2026-12-01 123 ('2026-12-01', 1)\n'STORE_URL' postgres://shop postgres://shop", filepath.Join(app, ".venv", "bin", "python"), "main.py")
-	rejectsEachLine(t, app, "wrong.py", "from holon.apps import Apps, Inputs, apps, create_apps, data_store\nasync def wrong() -> None:\n",
+	output := rejectsEachLine(t, app, "wrong.py", "from holon.apps import Apps, Inputs, apps, create_apps, data_store\nasync def wrong() -> None:\n",
 		`    await apps.orders.get_order(order="1")`, `    (await apps.orders.get_order(id="1"))["total"]`, `    (await apps.orders.get_order(id="1")).get("status") == "sold"`,
 		`    (await apps.orders.ids())["result"]`, `    synced = await apps.orders.sync()`,
 		`    apps.orders.audit.subscribe(since="2026-12-01")`, `    apps.orders.audit.subscribe(order_id="123")`,
@@ -489,6 +489,7 @@ asyncio.run(main())
 		`    order: Inputs.orders.get_order = {"order": "1"}`, `    await apps.orders.attach(receipt={"id": "1", "mimeType": "text/plain", "size": 4})`,
 		`    data_store.GLOBAL_URL`, `    from holon.apps import unnamed`,
 	)
+	says(t, output, "[comparison-overlap]")
 	ok(t, must(Prepare(t.Context(), []Consumer{{Name: "till", Alias: "shop", Dir: app, Targets: []string{TargetPy}, ServerUnread: true}}, Options{}))(t).WriteClients("till", app))
 	must(ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{}))(t)
 }
