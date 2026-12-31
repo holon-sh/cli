@@ -907,7 +907,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 type sourceFile struct {
 	mode      fs.FileMode
 	path      string
-	held      string // symlink target, or sha256 digest after digestSource
+	link      string // symlink target
 	size      int64
 	generated bool
 }
@@ -995,13 +995,13 @@ func listSource(userRoot, genRoot string) (map[string]sourceFile, error) {
 			}
 			switch info.Mode().Type() {
 			case fs.ModeDir:
-				files[rel] = sourceFile{mode: fs.ModeDir | 0o755, path: p}
+				files[rel] = sourceFile{mode: fs.ModeDir | 0o755}
 			case fs.ModeSymlink:
 				target, err := os.Readlink(p)
 				if err != nil {
 					return err
 				}
-				files[rel] = sourceFile{mode: fs.ModeSymlink | 0o644, path: p, held: filepath.ToSlash(target), generated: generated}
+				files[rel] = sourceFile{mode: fs.ModeSymlink | 0o644, link: filepath.ToSlash(target), generated: generated}
 			case 0:
 				perm := fs.FileMode(0o644)
 				if info.Mode().Perm()&0o100 != 0 {
@@ -1042,6 +1042,7 @@ func digestSource(ctx context.Context, files map[string]sourceFile, page []strin
 			return "", "", err
 		}
 		file := files[name]
+		content := file.link
 		if file.mode.IsRegular() {
 			f, err := os.Open(file.path)
 			if err != nil {
@@ -1052,14 +1053,13 @@ func digestSource(ctx context.Context, files map[string]sourceFile, page []strin
 			if err := errors.Join(copyErr, f.Close()); err != nil {
 				return "", "", err
 			}
-			file.held = "sha256:" + hex.EncodeToString(fileHash.Sum(sum[:0]))
-			files[name] = file
+			content = "sha256:" + hex.EncodeToString(fileHash.Sum(sum[:0]))
 		}
 		inPage, err := pageMatcher.MatchesOrParentMatches(name)
 		if err != nil {
 			return "", "", err
 		}
-		_, _ = fmt.Fprintf(digests[inPage].Hash(), "%q %v %q %t\n", name, file.mode, file.held, file.generated)
+		_, _ = fmt.Fprintf(digests[inPage].Hash(), "%q %v %q %t\n", name, file.mode, content, file.generated)
 	}
 	return digests[false].Digest().String(), digests[true].Digest().String(), nil
 }
@@ -1075,12 +1075,6 @@ func packSourceArchive(ctx context.Context, files map[string]sourceFile, include
 		}
 	}()
 
-	enc := zstdEncoderPool.Get().(*zstd.Encoder)
-	enc.Reset(sw)
-	tw := tar.NewWriter(enc)
-	buf := copyBufPool.Get().(*[32 << 10]byte)
-	defer copyBufPool.Put(buf)
-
 	paths := make([]string, 0, len(files)+1)
 	var generated []string
 	for p, f := range files {
@@ -1092,11 +1086,7 @@ func packSourceArchive(ctx context.Context, files map[string]sourceFile, include
 	var planBytes []byte
 	if includePlan {
 		slices.Sort(generated)
-		if planBytes, err = json.Marshal(runtimecontract.SourcePlan{Generated: generated}); err != nil {
-			enc.Reset(nil)
-			zstdEncoderPool.Put(enc)
-			return archive, err
-		}
+		planBytes, _ = json.Marshal(runtimecontract.SourcePlan{Generated: generated})
 		paths = append(paths, runtimecontract.SourcePlanPath)
 	}
 	slices.SortFunc(paths, func(a, b string) int {
@@ -1109,6 +1099,13 @@ func packSourceArchive(ctx context.Context, files map[string]sourceFile, include
 		}
 		return strings.Compare(ka, kb)
 	})
+
+	enc := zstdEncoderPool.Get().(*zstd.Encoder)
+	enc.Reset(sw)
+	tw := tar.NewWriter(enc)
+	buf := copyBufPool.Get().(*[32 << 10]byte)
+	defer copyBufPool.Put(buf)
+
 	epoch := time.Unix(0, 0).UTC()
 	for _, p := range paths {
 		if err = ctx.Err(); err != nil {
@@ -1126,7 +1123,7 @@ func packSourceArchive(ctx context.Context, files map[string]sourceFile, include
 				hdr.Typeflag, hdr.Name = tar.TypeDir, p+"/"
 				err = tw.WriteHeader(hdr)
 			case fs.ModeSymlink:
-				hdr.Typeflag, hdr.Linkname = tar.TypeSymlink, f.held
+				hdr.Typeflag, hdr.Linkname = tar.TypeSymlink, f.link
 				err = tw.WriteHeader(hdr)
 			default:
 				hdr.Typeflag, hdr.Size = tar.TypeReg, f.size
@@ -1164,26 +1161,25 @@ func packSourceArchive(ctx context.Context, files map[string]sourceFile, include
 
 func (d *devLoop) syncApp(ctx context.Context, app string, archive packedArchive, query url.Values) (runtimecontract.SyncReply, error) {
 	defer d.output.measure(app, "sync")()
-	reply, err := d.manager.postSync(ctx, d.session.Name, app, archive, query)
+	endpoint := d.manager.console + path.Join(protocol.APIPathSessions, d.session.Name, "apps", app, "source") + "?" + query.Encode()
+	post := func() (runtimecontract.SyncReply, error) {
+		token, err := d.manager.bearerToken(ctx, d.manager.console)
+		if err != nil {
+			return runtimecontract.SyncReply{}, err
+		}
+		body, err := archive.open()
+		if err != nil {
+			return runtimecontract.SyncReply{}, err
+		}
+		defer func() { _ = body.Close() }()
+		var reply runtimecontract.SyncReply
+		return reply, d.manager.send(ctx, http.MethodPost, endpoint, token, runtimecontract.SourceMediaType, body, archive.Size, 5*time.Minute, maxHTTPBody, &reply)
+	}
+	reply, err := post()
 	if failure, ok := errors.AsType[*httpError](err); ok &&
 		failure.StatusCode == http.StatusServiceUnavailable &&
 		failure.Code != "storage_exhausted" {
-		return d.manager.postSync(ctx, d.session.Name, app, archive, query)
+		return post()
 	}
 	return reply, err
-}
-
-func (m *Client) postSync(ctx context.Context, session, app string, archive packedArchive, query url.Values) (runtimecontract.SyncReply, error) {
-	token, err := m.bearerToken(ctx, m.console)
-	if err != nil {
-		return runtimecontract.SyncReply{}, err
-	}
-	body, err := archive.open()
-	if err != nil {
-		return runtimecontract.SyncReply{}, err
-	}
-	defer func() { _ = body.Close() }()
-	endpoint := m.console + path.Join(protocol.APIPathSessions, session, "apps", app, "source") + "?" + query.Encode()
-	var reply runtimecontract.SyncReply
-	return reply, m.send(ctx, http.MethodPost, endpoint, token, runtimecontract.SourceMediaType, body, archive.Size, 5*time.Minute, maxHTTPBody, &reply)
 }
