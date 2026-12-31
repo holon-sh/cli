@@ -1,6 +1,7 @@
 package scaffold
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,18 +35,23 @@ func TestWriteBesideAProject(t *testing.T) {
 func TestCheckRefusesWhatHolonWouldNotRun(t *testing.T) {
 	for _, tc := range []struct {
 		name, language string
+		noPage, wantOK bool
 		files          map[string]string
 	}{
-		{"start script", "ts", map[string]string{"package.json": `{"scripts": {"start": "node app.js"}}`}},
-		{"poetry", "py", map[string]string{"pyproject.toml": "", "poetry.lock": ""}},
-		{"server entry", "py", map[string]string{"pyproject.toml": "", "src/server.py": "import mcp"}},
-		{"no manifest", "py", map[string]string{"package.json": "{}"}},
-		{"go package", "go", map[string]string{"go.mod": "module m\n", "main.go": "package main"}},
+		{"start script", "ts", false, false, map[string]string{"package.json": `{"scripts": {"start": "node app.js"}}`}},
+		{"poetry", "py", false, false, map[string]string{"pyproject.toml": "", "poetry.lock": ""}},
+		{"server entry", "py", false, false, map[string]string{"pyproject.toml": "", "src/server.py": "import mcp"}},
+		{"no manifest", "py", false, false, map[string]string{"package.json": "{}"}},
+		{"go package", "go", false, false, map[string]string{"go.mod": "module m\n", "main.go": "package main"}},
+		{"existing page ui", "ts", false, false, map[string]string{"package.json": "{}", "ui/main.ts": "keep"}},
+		{"existing vite config", "go", false, false, map[string]string{"go.mod": "module m\n", "vite.config.js": "export default {};\n"}},
+		{"no-page beside existing ui", "go", true, true, map[string]string{"go.mod": "module m\n", "vite.config.ts": "export default {};\n", "ui/main.ts": "keep"}},
 	} {
-		dir := t.TempDir()
+		dir := filepath.Join(t.TempDir(), "work[2026]", "orders")
 		testfiles.Write(t, dir, tc.files)
-		if err := (Project{Dir: dir, Language: tc.language, Name: "com.example/a"}).Check(); err == nil {
-			t.Errorf("%s: Check accepted the project", tc.name)
+		err := (Project{Dir: dir, Language: tc.language, Name: "com.example/a", NoPage: tc.noPage}).Check()
+		if (err == nil) != tc.wantOK {
+			t.Errorf("%s: Check() = %v, wantOK = %t", tc.name, err, tc.wantOK)
 		}
 	}
 }
@@ -58,6 +64,14 @@ func TestWriteScaffoldsAnAppInEachLanguage(t *testing.T) {
 		cmd.Dir, cmd.Env = dir, append(os.Environ(), env...)
 		return cmd.CombinedOutput()
 	}
+	countIgnoreLine := func(dir, want string) (n int) {
+		for line := range strings.Lines(testfiles.Read(t, dir, ".gitignore")) {
+			if strings.TrimSpace(line) == want {
+				n++
+			}
+		}
+		return n
+	}
 	for _, lang := range Languages {
 		t.Run(lang, func(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "orders")
@@ -65,6 +79,26 @@ func TestWriteScaffoldsAnAppInEachLanguage(t *testing.T) {
 			testfiles.OK(t, err)
 			if server := testfiles.Read(t, dir, "server."+lang); slices.Contains(created, "server.json") || !strings.Contains(server, `"io.github.acme/orders"`) || !strings.Contains(server, `"The orders app"`) {
 				t.Fatalf("created %v with server:\n%s", created, server)
+			}
+			noPageDir := filepath.Join(t.TempDir(), "orders")
+			noPageCreated, _, notes, err := (Project{Dir: noPageDir, Language: lang, Name: "io.github.acme/orders", NoPage: true}).Write()
+			testfiles.OK(t, err)
+			if len(notes) != 0 || slices.Contains(noPageCreated, "vite.config.ts") || slices.Contains(noPageCreated, "ui/main.ts") {
+				t.Fatalf("no-page created=%v notes=%v", noPageCreated, notes)
+			}
+			if server := testfiles.Read(t, noPageDir, "server."+lang); strings.Contains(strings.ToLower(server), "page") {
+				t.Errorf("server.%s still references page:\n%s", lang, server)
+			}
+			if countIgnoreLine(dir, ".env") != 1 {
+				t.Errorf("%s .gitignore:\n%s", lang, testfiles.Read(t, dir, ".gitignore"))
+			}
+			if countIgnoreLine(noPageDir, ".env") != 1 || countIgnoreLine(noPageDir, "dist/") != 0 {
+				t.Errorf("%s --no-page .gitignore:\n%s", lang, testfiles.Read(t, noPageDir, ".gitignore"))
+			}
+			rules, err := typegen.ReadSourceRules(noPageDir)
+			testfiles.OK(t, err)
+			if ignored, _, err := rules.Ignored(filepath.Join(noPageDir, ".env"), false); err != nil || !ignored {
+				t.Errorf("%s --no-page .env ignored = (%t, %v), want (true, nil)", lang, ignored, err)
 			}
 			switch lang {
 			case typegen.TargetGo:
@@ -85,8 +119,25 @@ func TestGreet(t *testing.T) {
 					t.Fatalf("go test scaffolded Go app: %v\n%s", err, out)
 				}
 			case typegen.TargetTS:
-				if pkg := testfiles.Read(t, dir, "package.json"); !strings.Contains(pkg, `"holon-sh"`) || !strings.Contains(pkg, `"@modelcontextprotocol/server"`) || strings.Contains(pkg, `"zod"`) {
-					t.Errorf("ts package.json:\n%s", pkg)
+				pkg, err := typegen.ReadPackageJSON(dir)
+				testfiles.OK(t, err)
+				if !pkg.Declares("holon-sh") || !pkg.Declares("@modelcontextprotocol/server") || pkg.Declares("zod") {
+					t.Errorf("ts package.json = %+v", pkg)
+				}
+				noPagePkg, err := typegen.ReadPackageJSON(noPageDir)
+				testfiles.OK(t, err)
+				if noPagePkg.Declares("holon-ui") || noPagePkg.Declares("vite") || noPagePkg.Scripts["build"] != "" || !noPagePkg.Declares("holon-sh") {
+					t.Errorf("ts --no-page package.json = %+v", noPagePkg)
+				}
+				var tsconfig struct {
+					CompilerOptions struct {
+						Lib []string `json:"lib"`
+					} `json:"compilerOptions"`
+					Include []string `json:"include"`
+				}
+				testfiles.OK(t, json.Unmarshal([]byte(testfiles.Read(t, noPageDir, "tsconfig.json")), &tsconfig))
+				if slices.Contains(tsconfig.CompilerOptions.Lib, "DOM") || slices.ContainsFunc(tsconfig.Include, func(s string) bool { return strings.HasPrefix(s, "ui/") }) {
+					t.Errorf("ts --no-page tsconfig.json = %+v", tsconfig)
 				}
 				for _, remove := range []string{"server.ts", "vite.config.ts", "ui"} {
 					testfiles.OK(t, os.RemoveAll(filepath.Join(dir, remove)))
@@ -104,6 +155,9 @@ func TestGreet(t *testing.T) {
 				if out, err := runCmd(dir, "node", nil, tscArgs); err == nil {
 					t.Fatalf("tsc ignored type error under src/\n%s", out)
 				}
+			}
+			if lang != typegen.TargetTS && (slices.Contains(noPageCreated, "package.json") || slices.Contains(noPageCreated, "tsconfig.json")) {
+				t.Errorf("%s --no-page created Node files: %v", lang, noPageCreated)
 			}
 		})
 	}

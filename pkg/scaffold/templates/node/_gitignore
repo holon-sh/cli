@@ -1,0 +1,4 @@
+node_modules/
+{{if .Page}}dist/
+{{end}}generated/
+.env

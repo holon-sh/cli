@@ -16,11 +16,13 @@ var (
 		Name:        "{{.Name}}",
 		Version:     "0.1.0",
 		Description: "The {{.App}} app",
+{{- if .Page}}
 		PageDir:     "dist",
+{{- end}}
 	})
 	greet = app.Fn.Read("greet", "Greet someone by name.", func(_ context.Context, who person) (string, error) {
 		return "Hello, " + who.Name + "!", nil
-	}).Page()
+	}){{if .Page}}.Page(){{end}}
 )
 
 func main() {
