@@ -61,7 +61,7 @@ func TestLogin(t *testing.T) {
 							}
 							rotates++
 							if res != "https://"+testConsole {
-								access, expires = res+strings.Repeat("=", 4<<10), 3600
+								access, expires = res+strings.Repeat("=", 4<<10+rotates), 3600
 							}
 							validUntil[res] = time.Now().Add(time.Duration(expires) * time.Second)
 						}
@@ -105,13 +105,19 @@ func TestLogin(t *testing.T) {
 					control := protocol.ConsoleOrigin(testOrigin)
 					checkApp := func(ep, want string) {
 						t.Helper()
-						if tok := must(config.Auth.AppToken(t.Context(), ep))(t); strings.TrimRight(tok, "=") != want {
+						if tok := must(config.Auth.AppToken(t.Context(), ep, ""))(t); strings.TrimRight(tok, "=") != want {
 							t.Fatalf("%s: token=%.40q, want %q", ep, tok, want)
 						}
 					}
 					checkApp("https://example.com/mcp/app", "")
 					for _, ep := range []string{testOrigin + "/mcp/app", session + "/mcp", control + "/mcp", session + "/mcp", control + "/mcp", testOrigin + "/mcp/app"} {
 						checkApp(ep, ep)
+					}
+					saved := must(config.Auth.AppToken(t.Context(), session+"/mcp", ""))(t)
+					delete(validUntil, session+"/mcp")
+					renewed := must(config.Auth.AppToken(t.Context(), session+"/mcp", saved))(t)
+					if again := must(config.Auth.AppToken(t.Context(), session+"/mcp", ""))(t); renewed == saved || again != renewed {
+						t.Fatal("a refused token was offered again")
 					}
 					for i := range 20 {
 						ep := fmt.Sprintf("%s/mcp/app-%02d", session, i)
@@ -302,7 +308,7 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 				}
 				var err error
 				if tc.resource != "" {
-					_, err = config.Auth.AppToken(t.Context(), tc.resource)
+					_, err = config.Auth.AppToken(t.Context(), tc.resource, "")
 				} else {
 					err = executeCommand(t.Context(), tc.args, nil, nil, config)
 				}

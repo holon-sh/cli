@@ -981,6 +981,14 @@ func TestEndpointResolution(t *testing.T) {
 	})
 	mux.Handle("live.example/", liveServer(t, "Orders Live", "99", true))
 	mux.Handle("bare.example/", liveServer(t, "bare", "", false))
+	recreated := liveServer(t, "recreated", "", false)
+	mux.HandleFunc("recreated.example/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer good-value" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		recreated.ServeHTTP(w, r)
+	})
 	mux.HandleFunc("rude.example/", func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, `{"error":{"message":"\u001b[2Jcleared"}}`, http.StatusForbidden)
 	})
@@ -1003,7 +1011,7 @@ func TestEndpointResolution(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			setenv(t, tc.env)
 			signedIn := false
-			signIn := func(_ context.Context, resource string) (string, error) {
+			signIn := func(_ context.Context, resource, _ string) (string, error) {
 				if signedIn || resource != endpoint {
 					t.Errorf("signed in again, or for %s rather than %s", resource, endpoint)
 				}
@@ -1018,6 +1026,30 @@ func TestEndpointResolution(t *testing.T) {
 				}
 			} else if err != nil || len(doc.Schema.Tools) != 1 {
 				t.Fatalf("ResolveDocument = %+v, %v", doc, err)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name   string
+		tokens []string
+		want   string
+	}{
+		{"a new token replaces a saved one", []string{"saved", "good-value"}, ""},
+		{"two tokens are enough", []string{"saved", "new"}, "HTTP 401; the token came from signing in"},
+		{"no other token", []string{"saved", ""}, "HTTP 401; the token came from signing in"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			refused := ""
+			signIn := func(_ context.Context, _, given string) (string, error) {
+				if given != refused || len(tc.tokens) == 0 {
+					t.Fatalf("asked for a token other than %q after %q was refused", given, refused)
+				}
+				refused, tc.tokens = tc.tokens[0], tc.tokens[1:]
+				return refused, nil
+			}
+			_, err := ResolveDocument(t.Context(), Source{Server: Endpoint("https://recreated.example")}, Options{HTTPClient: client, SignIn: signIn})
+			if len(tc.tokens) != 0 || (err == nil) != (tc.want == "") || err != nil && !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("ResolveDocument = %v with %d tokens left, want %q", err, len(tc.tokens), tc.want)
 			}
 		})
 	}
