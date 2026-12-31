@@ -7,3 +7,8 @@ import "embed"
 //
 //go:embed extract.py
 var Files embed.FS
+
+// Functions is the program that prints an application's functions for holon check.
+//
+//go:embed functions.py
+var Functions string

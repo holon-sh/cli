@@ -66,7 +66,6 @@ type resolvedApp struct {
 	descriptor *mcpregistry.Descriptor
 	stdio      bool
 	document   *typegen.Document
-	expects    map[string]*typegen.Metadata
 }
 
 type manifestApp struct {
@@ -273,21 +272,18 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 	}
 	for i := range resolved.Apps {
 		if app := &resolved.Apps[i]; app.resolved.Image != "" {
-			var err error
-			if app.resolved.Image, app.resolved.document, app.resolved.expects, err = imageExpectations(ctx, app.resolved.Image, options); err != nil {
+			repository, descriptor, own, err := typegen.ImageDocument(ctx, app.resolved.Image, options.HTTPClient)
+			if err != nil {
 				return manifestSpec{}, err
 			}
+			app.resolved.Image, app.resolved.document = repository.Reference.String()+"@"+descriptor.Digest.String(), own
 		}
 	}
 	return resolved, nil
 }
 
-func (app manifestApp) declared() []string {
-	return slices.Concat(app.resolved.Requires, app.resolved.Bindings)
-}
-
 func (app manifestApp) uses() []string {
-	names := slices.AppendSeq(app.declared(), maps.Keys(app.resolved.expects))
+	names := slices.Concat(app.resolved.Requires, app.resolved.Bindings)
 	slices.Sort(names)
 	return slices.Compact(names)
 }
@@ -486,20 +482,6 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 	return protocol.AppsRequest{RequestID: strings.ToLower(rand.Text()), Apps: declarations(apps)}, nil
 }
 
-func checkExpectations(apps []manifestApp, published map[string]*typegen.Metadata) error {
-	for _, app := range apps {
-		for _, name := range slices.Sorted(maps.Keys(app.resolved.expects)) {
-			if published[name] == nil {
-				continue
-			}
-			if changes := typegen.Changes(app.resolved.expects[name], published[name]); len(changes) != 0 {
-				return fmt.Errorf("%s has changed the typed contract expected by %s (%s); rebuild and publish the caller", name, app.Name, strings.Join(changes, ", "))
-			}
-		}
-	}
-	return nil
-}
-
 func shipApps(ctx context.Context, apps []manifestApp, upload *imageUpload) error {
 	group, ctx := errgroup.WithContext(ctx)
 	for i := range apps {
@@ -658,26 +640,6 @@ func importRegistryBuild(ctx context.Context, manager *Client, app manifestApp) 
 		return build, errors.New(strings.Join(build.UnsupportedReasons, "; "))
 	}
 	return build, nil
-}
-
-func imageExpectations(ctx context.Context, image string, options buildOptions) (string, *typegen.Document, map[string]*typegen.Metadata, error) {
-	repository, descriptor, own, err := typegen.ImageDocument(ctx, image, options.HTTPClient)
-	if err != nil {
-		return "", nil, nil, err
-	}
-	pinned := repository.Reference.String() + "@" + descriptor.Digest.String()
-	if own == nil {
-		return pinned, nil, nil, nil
-	}
-	expects := map[string]*typegen.Metadata{}
-	for alias, reference := range own.Requires {
-		expected, err := typegen.FetchDocument(ctx, repository.Blobs(), reference)
-		if err != nil {
-			return "", nil, nil, fmt.Errorf("%s: fetch expected %s contract %s: %w", image, alias, reference, err)
-		}
-		expects[alias] = expected.Metadata
-	}
-	return pinned, own, expects, nil
 }
 
 func snapshotSource(app manifestApp, destination string) (string, error) {

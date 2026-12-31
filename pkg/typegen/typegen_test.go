@@ -213,7 +213,10 @@ func TestChanges(t *testing.T) {
 		annotated = `{"$comment":"c","type":"object","required":["n","id"],"anyOf":[{"title":"c","const":{"title":"t"}}],"properties":{"n":{"maximum":1.0,"type":"number","title":"N"},"id":{"type":"string","description":"The id","examples":["1"]}}}`
 		named     = `{"type":"object","properties":{"id":{"type":"string"},"n":{"type":"number","maximum":1.0},"title":{}},"required":["id","n"],"anyOf":[{"const":{"title":"t"}}]}`
 		untitled  = `{"type":"object","properties":{"id":{"type":"string"},"n":{"type":"number","maximum":1.0}},"required":["id","n"],"anyOf":[{"const":{}}]}`
+		needed    = `{"type":"object","properties":{"id":{"type":"string"},"n":{"type":"number","maximum":1.0},"title":{}},"required":["id","n","title"],"anyOf":[{"const":{"title":"t"}}]}`
+		keyed     = `{"type":"object","additionalProperties":{"type":"string"}}`
 	)
+	held := func(schema string) string { return `{"type":"object","properties":{"order":` + schema + `}}` }
 	contract := func(tools []Tool, resource, input, payload string) *Metadata {
 		return &Metadata{Identity: Identity{"a", "1"}, Schema: &Contract{
 			Tools: tools, Resources: []Resource{{URI: "orders://a", Output: json.RawMessage(resource)}},
@@ -242,7 +245,7 @@ func TestChanges(t *testing.T) {
 		{"annotations and order", expected, contract([]Tool{list, get(annotated, annotated)}, annotated, annotated, annotated), 0},
 		{"a tool more", expected, contract(append(tools, added), order, order, order), 0},
 		{"everything gone", expected, &Metadata{Identity: expected.Identity, Schema: &Contract{}}, 4},
-		{"a property named like an annotation", expected, contract([]Tool{get(order, named), list}, order, order, order), 1},
+		{"a property named like an annotation", contract([]Tool{get(order, named)}, order, order, order), expected, 1},
 		{"a value named like an annotation", expected, contract([]Tool{get(order, untitled), list}, order, order, order), 1},
 		{"a custom keyword's schema named like an annotation", contract(nil, `{"x":{"title":{}}}`, order, order), contract(nil, `{"x":{"title":{"type":"string"}}}`, order, order), 1},
 		{"an output more", expected, contract([]Tool{get(order, order), typed}, order, order, order), 1},
@@ -250,9 +253,14 @@ func TestChanges(t *testing.T) {
 		{"tasks no more", tasks, expected, 1},
 		{"tasks now", expected, tasks, 0},
 		{"a read-only tool made destructive", declared(`{"readOnlyHint":true}`), declared(`{"readOnlyHint":false,"destructiveHint":true}`), 1},
-		{"a resource's contents", expected, contract(tools, named, order, order), 1},
-		{"an event's arguments", expected, contract(tools, order, named, order), 1},
-		{"an event's data", expected, contract(tools, order, order, named), 1},
+		{"a resource's contents", expected, contract(tools, untitled, order, order), 1},
+		{"an event's arguments", expected, contract(tools, order, untitled, order), 1},
+		{"an event's data", expected, contract(tools, order, order, untitled), 1},
+		{"an optional argument and a result field more", expected, contract([]Tool{get(named, needed), list}, named, named, needed), 0},
+		{"a required argument more", expected, contract([]Tool{get(needed, order), list}, order, order, order), 1},
+		{"a first argument", contract([]Tool{get(`{"type":"object"}`, order)}, order, order, order), contract([]Tool{get(`{"type":"object","properties":{"id":{}}}`, order)}, order, order, order), 0},
+		{"a field more in what a field holds", contract([]Tool{get(order, held(order))}, order, order, order), contract([]Tool{get(order, held(named))}, order, order, order), 1},
+		{"an argument where any key has a type", contract([]Tool{get(keyed, order)}, order, order, order), contract([]Tool{get(keyed[:len(keyed)-1]+`,"properties":{"n":{"type":"number"}}}`, order)}, order, order, order), 1},
 		{"another version", expected, &Metadata{Identity: Identity{"a", "2"}, Schema: expected.Schema}, 0},
 		{"no contract", expected, &Metadata{Identity: expected.Identity}, 1},
 		{"no expected contract", &Metadata{Identity: expected.Identity}, expected, 1},
