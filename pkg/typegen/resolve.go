@@ -562,7 +562,7 @@ func runGo(ctx context.Context, s *preparedSource, o Options, methods []string) 
 	server, main := filepath.Join(dir, "server"), filepath.Dir(s.file())
 	var stderr bytes.Buffer
 	build := func(overlay string) error {
-		if err := checkGoMod(ctx, program, s.origin, overlay); err != nil {
+		if err := checkGoMod(ctx, program, s.origin, s.entry, overlay); err != nil {
 			return err
 		}
 		stderr.Reset()
@@ -891,7 +891,8 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 		switch language {
 		case "go":
 			program = "go"
-			if err := checkGoMod(ctx, program, dir, ""); err != nil {
+			_, entry := SplitSource(c.Server.Dir)
+			if err := checkGoMod(ctx, program, dir, entry, ""); err != nil {
 				return err
 			}
 		case "typescript":

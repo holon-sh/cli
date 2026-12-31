@@ -40,10 +40,10 @@ import (
 func TestRunPreparationFailures(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name, command, pkg, prefix, edit, unread, failure, want string
-		files                                                   map[string]string
-		result                                                  *runtimecontract.BuildResult
-		wantBuilds                                              bool
+		name, command, entry, pkg, prefix, edit, unread, failure, want string
+		files                                                          map[string]string
+		result                                                         *runtimecontract.BuildResult
+		wantBuilds                                                     bool
 	}{
 		{name: "start script", command: "dev", pkg: `{"private":true,"main":"index.js"}`},
 		{name: "registry off", command: "deploy", prefix: "registry.example/apps", want: "this installation keeps its images in another"},
@@ -61,6 +61,7 @@ func TestRunPreparationFailures(t *testing.T) {
 		{name: "a server.json in dev", command: "dev", files: map[string]string{"server.json": "{}"}, want: "server.json is no longer read"},
 		{name: "a member that Holon does not know", command: "deploy", files: map[string]string{"server.js": "// " + answering("alpha", `"egres":[]`) + "\n"}, want: "egres"},
 		{name: "egress to a secret", command: "dev", files: map[string]string{"server.js": "// " + answering("alpha", `"egress":[{"host":"{HOST}","ports":[443]}],"settings":[{"name":"HOST","isSecret":true}]`) + "\n"}, want: "egress hosts may name only declared, non-secret inputs"},
+		{name: "ignored named entry in dev", command: "dev --detach", entry: "server.js", files: map[string]string{".gitignore": "server.js\n"}, want: "source has no server.js, which .gitignore"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -86,7 +87,7 @@ func TestRunPreparationFailures(t *testing.T) {
 					h.read = func(context.Context, buildCall) (*typegen.Served, error) { return nil, errors.New(tc.unread) }
 				}
 				var stderr bytes.Buffer
-				if err := executeCommand(t.Context(), []string{tc.command, "alpha=" + root}, nil, &stderr, h.run); err == nil || tc.want != "" && !strings.Contains(err.Error(), tc.want) {
+				if err := executeCommand(t.Context(), append(strings.Fields(tc.command), "alpha="+filepath.Join(root, tc.entry)), nil, &stderr, h.run); err == nil || tc.want != "" && !strings.Contains(err.Error(), tc.want) {
 					t.Fatalf("error=%v stderr=%q, want %q", err, stderr.String(), tc.want)
 				}
 				builds.mu.Lock()
@@ -310,7 +311,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 }
 
 func TestConcurrentProductionChanges(t *testing.T) {
-	for _, command := range []string{"deploy hosted=https://example.com/deployed", "app remove hosted --env prod --yes"} {
+	for _, command := range []string{"deploy hosted=https://example.com/deployed", "app remove hosted --env prod"} {
 		for _, tc := range []struct {
 			changed, want string
 			status        int

@@ -721,7 +721,11 @@ func snapshot(app manifestApp, dir string) (fingerprint string, steps recipe.Rec
 
 func checkSourceEntry(app manifestApp, root string) error {
 	if app.Entry != "" {
-		return nil
+		if typegen.IsFile(filepath.Join(root, app.Entry)) {
+			return nil
+		}
+		_, err := recipe.Read(os.DirFS(root), app.Entry, recipe.Development)
+		return err
 	}
 	entry, err := typegen.SourceEntry(root)
 	if err != nil {
