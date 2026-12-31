@@ -114,7 +114,7 @@ func newCommands(config commandConfig) []*cobra.Command {
 			})),
 		withConfirmation(withProject(withProgress(&cobra.Command{
 			Use: "deploy [APP[=SOURCE]...]", Short: "Deploy apps to production",
-			Long:    "Deploy every app, or the named apps, to production, with any app they require that is not there yet. Production apps this deploy does not name keep running; holon app remove removes one. Taking a binding from an app deletes what it holds, such as a database, and requires --yes.\n\n" + appsHelp,
+			Long:    "Deploy every app, or the named apps, to production, with any app they require that is not there yet. Production apps this deploy does not name keep running; holon app remove removes one. Removing a binding from an app requires --yes.\n\n" + appsHelp,
 			Example: "  # Deploy every app in holon.yaml\n  holon deploy\n\n  # Deploy one app\n  holon deploy chat\n\n  # Deploy an app from a directory, then let anyone call it\n  holon deploy notes=../notes\n  holon access set notes public --env prod",
 			RunE: func(cmd *cobra.Command, _ []string) error {
 				return runDeploy(cmd.Context(), cmd.OutOrStdout(), config)
@@ -390,7 +390,7 @@ func withProject(cmd *cobra.Command, config *commandConfig) *cobra.Command {
 }
 
 func withConfirmation(cmd *cobra.Command, config *commandConfig) *cobra.Command {
-	cmd.Flags().BoolVarP(&config.Auth.confirm, "yes", "y", false, "Confirm removing an app, or a binding and its data, from production")
+	cmd.Flags().BoolVarP(&config.Auth.confirm, "yes", "y", false, "Confirm removing an app or a binding from production")
 	return cmd
 }
 
@@ -420,7 +420,7 @@ func writeTable(out io.Writer, header string, write func(io.Writer)) error {
 
 func newAppCommand(config *commandConfig) *cobra.Command {
 	remove := withConfirmation(withProgress(withScope(&cobra.Command{Use: "remove APP", Short: "Remove an app from a deployment", Args: cobra.ExactArgs(1),
-		Long:    "Remove an app, and delete what its bindings hold for it, such as its database. Removing from production requires --yes. " + singleDevelopmentSession,
+		Long:    "Remove an app. Removing from production requires --yes. " + singleDevelopmentSession,
 		Example: "  # Remove an app from its development session\n  holon app remove chat\n\n  # Remove an app from production\n  holon app remove chat --env prod --yes\n\n  # Remove an app from one development session\n  holon app remove chat --session my-session"},
 		func(cmd *cobra.Command, args []string, scope configurationScope) error {
 			return withSessionApp(cmd, config, scope, args[0], func(manager *Client, target sessionTarget) error {
