@@ -48,7 +48,7 @@ const (
 
 var (
 	ErrNoRuntime      = errors.New("declares no runtime: depend on holon-sh or holon-ui in package.json, on holon-sh in pyproject.toml, or on " + GoRuntimeModule + " in go.mod")
-	ErrNoServer       = errors.New("has no server to read outside holon dev and holon deploy, which read it from the installation: make it a path app in holon.yaml, name its source with -s, or require it by its url or published version")
+	ErrNoServer       = errors.New("has no server to read outside holon dev and holon deploy, which read it from the installation: make it a path app in holon.yaml, name its source with -s NAME=SOURCE, or require it by its url or published version")
 	NodePackages      = map[string]string{TargetTS: "holon-sh", TargetUI: "holon-ui"}
 	Manifests         = map[string]string{TargetTS: "package.json", TargetUI: "package.json", TargetPy: "pyproject.toml", TargetGo: "go.mod"}
 	entryTargets      = map[string]string{".py": TargetPy, ".ts": TargetTS, ".js": TargetTS, ".go": TargetGo}
@@ -98,8 +98,10 @@ type Consumer struct {
 	Sources      []Source
 }
 
-func (c Consumer) calls() bool {
-	return c.Descriptor != nil && len(c.Descriptor.Requires)+len(c.Descriptor.Bindings) > 0
+// callsAs reports whether c calls and binds the same apps as other, as two apps do that run one source.
+func (c Consumer) callsAs(other Consumer) bool {
+	own, others := cmp.Or(c.Descriptor, &mcpregistry.Descriptor{}), cmp.Or(other.Descriptor, &mcpregistry.Descriptor{})
+	return maps.Equal(own.Requires, others.Requires) && slices.Equal(own.Bindings, others.Bindings)
 }
 
 type PackageJSON struct {

@@ -641,12 +641,14 @@ func clientOverlay(ctx context.Context, c Consumer, o Options, dir string) (stri
 }
 
 // ownPackages follows the imports of the program in dir to the packages of module, a go.mod file: the generated clients by
-// name, and the files of each other one. What it can't read, the build of the program reports.
+// name, and the files of each other one, for any platform since Holon builds the program on another than this machine's. What it
+// can't read, the build of the program reports.
 func ownPackages(module, dir string) (clients []string, sources [][]string) {
 	data, _ := os.ReadFile(module)
-	own, dirs := modfile.ModulePath(data)+"/", []string{dir}
+	own, dirs, anywhere := modfile.ModulePath(data)+"/", []string{dir}, build.Default
+	anywhere.UseAllFiles = true
 	for i := 0; i < len(dirs); i++ {
-		read, _ := build.ImportDir(dirs[i], 0)
+		read, _ := anywhere.ImportDir(dirs[i], 0)
 		var files []string
 		for _, name := range read.GoFiles {
 			files = append(files, filepath.Join(dirs[i], name))
@@ -1773,7 +1775,7 @@ func acquireLocks(consumers []Consumer, suffixes ...string) (func(), error) {
 		if err != nil {
 			return nil, err
 		}
-		if other, taken := paths[real]; taken && (other.calls() || c.calls()) {
+		if other, taken := paths[real]; taken && !c.callsAs(other) {
 			return nil, fmt.Errorf("%s and %s are both in %s, which keeps the clients of one app: give each app its own folder", other.Name, c.Name, real)
 		}
 		paths[real] = c

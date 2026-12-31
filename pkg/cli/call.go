@@ -23,7 +23,7 @@ import (
 
 const targetHelp = "TARGET is an MCP server's URL, [ALIAS=]URL to send <ALIAS>_MCP_TOKEN as its bearer token, an MCP registry version URL (its streamable-http remote is used), or the name of an app that the app in the working directory requires."
 
-func newList(signIn typegen.SignIn) *cobra.Command {
+func newList(signIn typegen.SignIn, resolveApp appResolver) *cobra.Command {
 	var asJSON bool
 	cmd := &cobra.Command{
 		Use: "list TARGET", Short: "List an MCP server's tools, prompts and resources",
@@ -41,7 +41,7 @@ func newList(signIn typegen.SignIn) *cobra.Command {
   holon list huggingface --json`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			session, err := connect(cmd, args[0], typegen.Options{SignIn: signIn})
+			session, err := connect(cmd, args[0], typegen.Options{SignIn: signIn, Workspace: resolveApp.workspace("", false)})
 			if err != nil {
 				return err
 			}
@@ -61,7 +61,7 @@ func newList(signIn typegen.SignIn) *cobra.Command {
 	return cmd
 }
 
-func newCall(signIn typegen.SignIn) *cobra.Command {
+func newCall(signIn typegen.SignIn, resolveApp appResolver) *cobra.Command {
 	var asJSON bool
 	var raw string
 	cmd := &cobra.Command{
@@ -81,7 +81,7 @@ func newCall(signIn typegen.SignIn) *cobra.Command {
   holon call huggingface hub_repo_details repo_ids='["openai/gpt-oss-120b"]' --json`,
 		Args: cobra.MinimumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			session, err := connect(cmd, args[0], typegen.Options{SignIn: signIn, Elicit: ask(cmd.Context(), cmd.InOrStdin(), cmd.ErrOrStderr())})
+			session, err := connect(cmd, args[0], typegen.Options{SignIn: signIn, Workspace: resolveApp.workspace("", false), Elicit: ask(cmd.Context(), cmd.InOrStdin(), cmd.ErrOrStderr())})
 			if err != nil {
 				return err
 			}

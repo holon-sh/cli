@@ -458,7 +458,7 @@ func NewCommand(version string, signIn typegen.SignIn, resolveApp appResolver) *
 		"Check the tools the project's own MCP server lists with flong, print flong's findings in them, and type-check the project's calls "+
 			"to the MCP servers it requires, as holon types check does. holon dev does the same on every change.",
 		"  # Check the current project\n  holon check", false, resolveApp, checkTools, checkTypes)
-	root.AddCommand(newInit(), newTypes(resolveApp), check, newList(signIn), newCall(signIn), newPublish())
+	root.AddCommand(newInit(), newTypes(resolveApp), check, newList(signIn, resolveApp), newCall(signIn, resolveApp), newPublish())
 	return root
 }
 
