@@ -49,13 +49,15 @@ def add(id: str, name: str, uses: list[Function]) -> Function:
     return function
 
 
-def is_described(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    """Whether a method has no code of its own, as those of a protocol and abstract ones."""
-    return all(
-        isinstance(each, ast.Pass | ast.Raise)
-        or (isinstance(each, ast.Expr) and isinstance(each.value, ast.Constant))
-        for each in node.body
-    )
+def is_described(
+    node: ast.FunctionDef | ast.AsyncFunctionDef, of: ast.ClassDef
+) -> bool:
+    """Whether another class has the code of a method."""
+    given = {
+        last(ast.unparse(each).partition("[")[0])
+        for each in [*of.bases, *node.decorator_list]
+    }
+    return not given.isdisjoint({"Protocol", "abstractmethod"})
 
 
 class Module:
@@ -94,24 +96,38 @@ class Module:
             match node:
                 case ast.Await(value=ast.Call()) if as_value:
                     pass
-                case ast.Name(ctx=ast.Store()) | ast.Attribute(ctx=ast.Store()):
-                    pass
-                case ast.Name() | ast.Attribute():
-                    ids, of = self.targets(node), list[Function]()
-                    # Of the SDK's own methods, only start runs what it is called on.
-                    idle = any(id.startswith("holon.") for id in ids)
-                    if isinstance(node, ast.Attribute) and (
-                        node.attr == "start" or not idle
-                    ):
-                        of = self.names(node.value, as_value=as_value)
-                    at = self.at(node)
-                    uses += [{"id": id, "at": at, "of": of} for id in ids] or of
+                case ast.Name() | ast.Attribute() | ast.Subscript():
+                    ran, named = self.place(node, as_value=as_value)
+                    # An assignment does not use what the variable had before.
+                    uses += ran if isinstance(node.ctx, ast.Store) else ran + named
                 case _:
                     later = isinstance(node, ast.Lambda | FunctionDef)
                     uses += self.names(
                         *ast.iter_child_nodes(node), as_value=as_value and not later
                     )
         return uses
+
+    def place(
+        self, node: ast.AST, *, as_value: bool
+    ) -> tuple[list[Function], list[Function]]:
+        """Returns what runs to get to a variable, an attribute or an element of one, and what a node that is one names."""
+        match node:
+            case ast.Subscript():
+                ran, named = self.place(node.value, as_value=as_value)
+                return ran + self.names(node.slice, as_value=as_value), named
+            case ast.Name() | ast.Attribute():
+                ran, named = [], []
+                if isinstance(node, ast.Attribute):
+                    ran, named = self.place(node.value, as_value=as_value)
+                ids, at = self.targets(node), self.at(node)
+                # Of the SDK's own methods, only start runs what it is called on.
+                if last(ast.unparse(node)) != "start" and any(
+                    id.startswith("holon.") for id in ids
+                ):
+                    named = []
+                return ran, [{"id": id, "at": at, "of": named} for id in ids] or named
+            case _:
+                return self.names(node, as_value=as_value), []
 
     def at(self, node: Any) -> str:
         return f"{self.path}:{node.lineno}:{node.col_offset + 1}"
@@ -150,13 +166,14 @@ class Module:
         nested = isinstance(within, FunctionDef)
         match node:
             case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name):
-                scope, method = f"{scope}.{name}", isinstance(within, ast.ClassDef)
+                scope = f"{scope}.{name}"
                 declared: Function = {"name": name}
                 others = [
                     by for by in node.decorator_list if not self.declare(declared, by)
                 ]
-                if method:
-                    declared |= {"method": name, "abstract": is_described(node)}
+                if isinstance(within, ast.ClassDef):
+                    abstract = is_described(node, within)
+                    declared |= {"method": name, "abstract": abstract}
                 if not nested or len(others) < len(node.decorator_list):
                     uses = self.names(node.args, *node.body, *others)
                     add(scope, name, uses).update(declared)
@@ -180,8 +197,13 @@ class Module:
                 ast.Assign(value=value)
                 | ast.AnnAssign(value=ast.expr() as value)
                 | ast.NamedExpr(value=value)
+                | ast.For(iter=value)
+                | ast.AsyncFor(iter=value)
             ):
-                for target in ast.walk(node):
+                targets = (
+                    node.targets if isinstance(node, ast.Assign) else [node.target]
+                )
+                for target in (each for one in targets for each in ast.walk(one)):
                     if isinstance(getattr(target, "ctx", None), ast.Store):
                         while isinstance(target, ast.Subscript):
                             target = target.value

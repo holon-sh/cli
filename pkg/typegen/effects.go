@@ -26,8 +26,8 @@ type function struct {
 // [ToolAnnotations]: https://modelcontextprotocol.io/specification/2026-07-28/schema#toolannotations
 type hints struct{ ReadOnlyHint, DestructiveHint *bool }
 
-// use is where a function names another, to call it or to hand it on. In a.b that is b, and Of is what a names, which counts
-// where the app has no b of its own, such as for a method of a library.
+// use is where a function names another, to call it or to hand it on. In a.b that is b, and Of is a, which counts where the
+// app has no b of its own, such as for a method of a library. If a is no name but a call, that is a use for itself.
 type use struct {
 	ID, At string
 	Of     []use

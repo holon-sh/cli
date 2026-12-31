@@ -411,6 +411,24 @@ type (
 
 var refunds refunder = ledger.Client{}
 
+// rows are functions in a table, which has no names of its fields, and order is what a call that refunds returns.
+type (
+	row   struct{ clear, look undo }
+	order struct{ total int }
+)
+
+var (
+	rows   = []row{{real{}.Clear, fake{}.Clear}}
+	totals [1]int
+)
+
+func (order) show() error { return nil }
+
+func refunded(ctx context.Context) order {
+	_ = real{}.Clear(ctx)
+	return order{}
+}
+
 func (unlike) Tidy(ctx context.Context, _ none) error { return real{}.Clear(ctx) }
 func (fake) Tidy(context.Context, wish) error         { return nil }
 
@@ -448,6 +466,18 @@ func main() {
 	app.Fn.Read("badInterface", "", holon.Void(func(ctx context.Context, _ none) error { return kept.store.Clear(ctx) }))
 	app.Fn.Read("badList", "", holon.Void(func(ctx context.Context, _ none) error { return kept.steps[0](ctx) }))
 	app.Fn.Read("badResult", "", holon.Void(func(ctx context.Context, _ none) error { return kept.made(ctx) }))
+	for _, row := range rows {
+		app.Fn.Read("badRow", "", holon.Void(func(ctx context.Context, _ none) error { return row.clear(ctx) }))
+		app.Fn.Read("looksInRow", "", holon.Void(func(ctx context.Context, _ none) error { return row.look(ctx) }))
+	}
+	for _, each := range []undo{real{}.Clear} {
+		app.Fn.Read("badEach", "", holon.Void(func(ctx context.Context, _ none) error { return each(ctx) }))
+	}
+	app.Fn.Read("badReceiver", "", holon.Void(func(ctx context.Context, _ none) error { return refunded(ctx).show() }))
+	app.Fn.Read("badTarget", "", func(ctx context.Context, _ none) (int, error) {
+		totals[refunded(ctx).total] = 1
+		return totals[0], nil
+	})
 	app.Fn.Read("badClient", "", holon.Void(func(ctx context.Context, _ none) error {
 		_, err := refunds.RefundAll(ctx, ledger.RefundAllInput{ID: "1"})
 		return err
@@ -497,6 +527,14 @@ class Fake:
     async def clear(self) -> str:
         return ""
 
+    async def tidy(self) -> None:
+        pass
+
+
+class Tidying:
+    async def tidy(self) -> None:
+        await refund(id="1")
+
 
 @dataclass
 class Step:
@@ -538,6 +576,23 @@ step = Step(Real().clear)
 saga = Saga(Real())
 
 
+class Order:
+    total = 1
+
+    def show(self) -> str:
+        return ""
+
+
+async def refunded() -> Order:
+    await Real().clear()
+    return Order()
+
+
+looped: Undo = Fake().clear
+for looped in [Real().clear]:
+    pass
+
+
 async def set_up() -> None:
     saga.made = making(Real())
     saga.said = await retry(Real().clear)
@@ -548,6 +603,24 @@ async def set_up() -> None:
 async def bad_protocol() -> None:
     """Clear."""
     await saga.store.clear()
+
+
+@app.fn.read
+async def bad_receiver() -> str:
+    """Clear."""
+    return (await refunded()).show()
+
+
+@app.fn.read
+async def bad_target() -> None:
+    """Clear."""
+    (await refunded()).total = 2
+
+
+@app.fn.read
+async def bad_loop() -> None:
+    """Clear."""
+    await looped()
 
 
 @app.fn.read
@@ -586,6 +659,12 @@ async def bad_alias() -> None:
 async def bad_renamed() -> None:
     """Clear."""
     await names.tidy()
+
+
+@app.fn.read
+async def tidies() -> None:
+    """Tidy."""
+    await Fake().tidy()
 
 
 @app.fn.read
@@ -628,6 +707,14 @@ abstract class Closing { abstract close(): Promise<string> }
 class Refunding extends Closing { close(): Promise<string> { return clear(); } }
 const closing: Closing = new Refunding();
 const real = new Real(), clear: Undo = () => real.clear();
+class Order { total = 1; show(): string { return ""; } }
+const refunded = async (): Promise<Order> => { await clear(); return new Order(); };
+class Refunded { value = clear(); }
+interface Named { get action(): Undo }
+class Acting { get action(): Undo { return clear; } }
+const named: Named = new Acting(), totals: number[] = [];
+let looped: Undo = () => new Fake().clear();
+for (const [, each] of Object.entries({ clear })) looped = each;
 class Step { constructor(readonly kept: Kept) {} }
 class Saga {
   said = "";
@@ -650,6 +737,11 @@ export async function setUp(): Promise<void> {
 }
 export const badInterface = app.fn.read(async (): Promise<void> => { await saga.store.clear(); });
 export const badAbstract = app.fn.read(async (): Promise<void> => { await closing.close(); });
+export const badReceiver = app.fn.read(async (): Promise<string> => (await refunded()).show());
+export const badTarget = app.fn.read(async (): Promise<void> => { totals[(await refunded()).total] = 1; });
+export const badConstructed = app.fn.read(async (): Promise<void> => { new Refunded(); });
+export const badAccessor = app.fn.read(async (): Promise<void> => { await named.action(); });
+export const badLoop = app.fn.read(async (): Promise<void> => { await looped(); });
 export const badLiteral = app.fn.read(async (): Promise<void> => { await literal.clear(); });
 export const badField = app.fn.read(async (): Promise<void> => { await saga.last?.(); });
 export const badOptions = app.fn.read(async (): Promise<void> => { const { undo } = step.kept; await undo(); });
@@ -672,7 +764,7 @@ export const looks = app.fn.read(async (): Promise<void> => { console.log(refund
 			want := map[string]bool{}
 			for name, content := range tc.files {
 				put(t, app, name, content)
-				for _, found := range regexp.MustCompile(`(?m)^(?:async def |export const |\tapp\.Fn\.Read\(")(bad\w+)`).FindAllStringSubmatch(content, -1) {
+				for _, found := range regexp.MustCompile(`(?m)^(?:async def |export const |\t+app\.Fn\.Read\(")(bad\w+)`).FindAllStringSubmatch(content, -1) {
 					want[found[1]] = true
 				}
 			}

@@ -9,7 +9,7 @@ const HOOKS = ["confirm", "content"], GENERATED = /^(.*\/generated\/holon-sh)\/t
 async function functions(config) {
   const [{ API, SymbolFlags }, ast] = await Promise.all(["sync", "ast"].map(name => import(pathToFileURL(resolve(`typescript/${name}`)))));
   const api = new API({ cwd: process.cwd() }), found = new Map(), configs = new Set([config]);
-  const isDescribed = node => ast.isPropertySignatureDeclaration(node) || ast.isMethodSignatureDeclaration(node) || (ast.isMethodDeclaration(node) && !node.body);
+  const isDescribed = node => ast.isPropertySignatureDeclaration(node) || ast.isMethodSignatureDeclaration(node) || ([ast.isMethodDeclaration, ast.isGetAccessorDeclaration, ast.isSetAccessorDeclaration].some(is => is(node)) && !node.body);
   const isOfType = node => [ast.isMethodDeclaration, ast.isPropertyDeclaration, ast.isPropertyAssignment, ast.isShorthandPropertyAssignment, ast.isGetAccessorDeclaration, ast.isSetAccessorDeclaration, isDescribed].some(is => is(node));
   const isDeclared = node => node.name && (isOfType(node) || [ast.isFunctionDeclaration, ast.isVariableDeclaration, ast.isBindingElement, ast.isClassDeclaration].some(is => is(node)));
   // Such a name is also that of a property: the one it is taken from, or the one it is given to.
@@ -18,6 +18,7 @@ async function functions(config) {
   const isMember = node => ast.isPropertyAccessExpression(node) || (ast.isElementAccessExpression(node) && ast.isStringLiteral(node.argumentExpression));
   const isStore = node => ast.isBinaryExpression(node) && STORES.some(kind => node.operatorToken.kind === ast.SyntaxKind[kind]);
   const isType = node => ast.isTypeNode(node) && !ast.isExpressionWithTypeArguments(node);
+  const isWrapped = node => [ast.isParenthesizedExpression, ast.isNonNullExpression, ast.isAsExpression, ast.isSatisfiesExpression].some(is => is(node));
   const last = node => (isMember(node) ? (node.name ?? node.argumentExpression) : ast.isElementAccessExpression(node) ? last(node.expression) : node);
 
   function readProject({ program, checker }) {
@@ -61,18 +62,26 @@ async function functions(config) {
       // What a node names. As the value of a variable, it leaves out what an awaited call returns: that has run.
       const namesIn = (node, asValue, left = () => false) => {
         if (left(node) || isType(node) || (asValue && ast.isAwaitExpression(node) && ast.isCallExpression(node.expression))) return [];
-        if (isMember(node) || symbols.has(node)) {
-          const name = last(node), id = idOf(symbolOf(name, symbols.get(name)));
-          // Of the SDK's own methods, only start runs what it is called on.
-          const isIdle = /\/holon-sh\//.test(id?.replace(/\/generated\/holon-sh\//, "/")) && name.text !== "start";
-          return [{ id, at: at(name), of: isMember(node) && !isIdle ? namesIn(node.expression, asValue, left) : [] }];
-        }
+        if (symbols.has(node) || ast.isPropertyAccessExpression(node) || ast.isElementAccessExpression(node)) return placeOf(node, asValue, left).flat();
+        // This does not use what the variable had before.
+        if (isStore(node)) return [...placeOf(node.left, asValue, left)[0], ...namesIn(node.right, asValue, left)];
         const uses = [];
         node.forEachChild(child => {
-          if (isStore(node) && child === node.left) return;
           if (child !== node.name || !isDeclared(node) || isShorthand(node)) uses.push(...namesIn(child, asValue && !ast.isFunctionLike(child), left));
         });
         return uses;
+      };
+      // What runs to get to a variable, a field or an element of one, and what a node that is one names.
+      const placeOf = (node, asValue, left) => {
+        if (isWrapped(node)) return placeOf(node.expression, asValue, left);
+        const isElement = ast.isElementAccessExpression(node) && !isMember(node);
+        if (!isElement && !isMember(node) && !symbols.has(node)) return [namesIn(node, asValue, left), []];
+        const [ran, of] = isElement || isMember(node) ? placeOf(node.expression, asValue, left) : [[], []];
+        if (isElement) return [[...ran, ...namesIn(node.argumentExpression, asValue, left)], of];
+        const name = last(node), id = idOf(symbolOf(name, symbols.get(name)));
+        // Of the SDK's own methods, only start runs what it is called on.
+        const isIdle = /\/holon-sh\//.test(id?.replace(/\/generated\/holon-sh\//, "/")) && name.text !== "start";
+        return [ran, [{ id, at: at(name), of: isIdle ? [] : of }]];
       };
       const add = (id, name, uses, rest) => {
         const each = found.get(id) ?? { id, name, uses: [] };
@@ -81,7 +90,10 @@ async function functions(config) {
       };
 
       for (const node of declared) {
-        const own = idOf(symbols.get(node.name)), name = node.name.text, { initializer } = node;
+        const own = idOf(symbols.get(node.name)), name = node.name.text;
+        // A name in a pattern is assigned a part of what the pattern is, and one of a loop an element of what that goes through.
+        const isPart = ast.isBindingElement(node) && ast.isArrayBindingPattern(node.parent), whole = isPart ? node.parent.parent : node, loop = whole.parent?.parent;
+        const initializer = whole.initializer ?? (loop && ast.isForOfStatement(loop) && loop.initializer === whole.parent ? loop.expression : undefined);
         if (!own) continue;
         const method = isOfType(node) && { method: name, abstract: isDescribed(node) };
         const made = ast.isVariableDeclaration(node) && initializer && ast.isCallExpression(initializer) && checker.getTypeAtLocation(node.name);
@@ -94,8 +106,8 @@ async function functions(config) {
         })(initializer);
         for (const hook of hooks) add(at(hook), `${name}'s ${hook.name.text}`, namesIn(hook), { hints: EFFECTS.read });
         // Naming a class makes one of it, and its methods are named by themselves.
-        const isApart = each => hooks.includes(each) || (each.parent === node && node.members && !ast.isConstructorDeclaration(each) && !ast.isHeritageClause(each));
-        add(own, name, isShorthand(node) || !initializer ? namesIn(node, false, isApart) : namesIn(initializer, !hints && !ast.isFunctionLike(initializer), isApart), { ...method, ...(hints && { hints }) });
+        const isApart = each => hooks.includes(each) || (each.parent === node && isOfType(each) && (ast.isFunctionLike(each) || (each.initializer && ast.isFunctionLike(each.initializer))));
+        add(own, name, (isShorthand(node) && !isPart) || !initializer ? namesIn(node, false, isApart) : namesIn(initializer, !hints && !ast.isFunctionLike(initializer), isApart), { ...method, ...(hints && { hints }) });
       }
       for (const { left, right } of assigned) {
         const name = last(left), id = idOf(symbols.get(name));

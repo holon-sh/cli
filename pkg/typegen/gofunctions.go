@@ -71,26 +71,22 @@ func (r *goReader) addMethod(info *types.Info, name *ast.Ident, called string, h
 
 // names returns what node names. As the value of a variable, it leaves out what a call returns that may fail: that has run.
 func (r *goReader) names(p *goPackage, info *types.Info, node ast.Node, asValue bool) (uses []use) {
-	add := func(name *ast.Ident, of []use) {
-		if used := info.Uses[name]; used != nil && used.Pos().IsValid() {
-			uses = append(uses, use{r.id(used.Pos()), r.at(p, name.Pos()), of})
-		} else {
-			uses = append(uses, of...)
-		}
-	}
 	ast.Inspect(node, func(n ast.Node) bool {
 		switch n := n.(type) {
-		case *ast.Ident:
-			add(n, nil)
-		case *ast.SelectorExpr:
-			add(n.Sel, r.names(p, info, n.X, asValue))
+		case *ast.Ident, *ast.SelectorExpr, *ast.IndexExpr:
+			ran, named := r.place(p, info, n.(ast.Expr), asValue)
+			uses = slices.Concat(uses, ran, named)
 			return false
 		case *ast.FuncLit:
 			uses = append(uses, r.names(p, info, n.Body, false)...)
 			return false
 		case *ast.CallExpr:
 			return !asValue || !mayFail(info.TypeOf(n))
-		case *ast.AssignStmt: // which names what it assigns, and not what that had before
+		case *ast.AssignStmt: // which does not use what the variable had before
+			for _, target := range n.Lhs {
+				ran, _ := r.place(p, info, target, asValue)
+				uses = append(uses, ran...)
+			}
 			for _, value := range n.Rhs {
 				uses = append(uses, r.names(p, info, value, asValue)...)
 			}
@@ -106,12 +102,50 @@ func (r *goReader) names(p *goPackage, info *types.Info, node ast.Node, asValue 
 	return uses
 }
 
+// place returns what expression names, if it is a variable, a field, or an element of one, and what runs to get there.
+func (r *goReader) place(p *goPackage, info *types.Info, expression ast.Expr, asValue bool) (ran, named []use) {
+	name := func(name *ast.Ident) {
+		if used := info.Uses[name]; used != nil && used.Pos().IsValid() {
+			named = []use{{r.id(used.Pos()), r.at(p, name.Pos()), named}}
+		}
+	}
+	switch e := expression.(type) {
+	case *ast.Ident:
+		name(e)
+	case *ast.SelectorExpr:
+		ran, named = r.place(p, info, e.X, asValue)
+		name(e.Sel)
+	case *ast.IndexExpr:
+		ran, named = r.place(p, info, e.X, asValue)
+		ran = append(ran, r.names(p, info, e.Index, asValue)...)
+	case *ast.ParenExpr:
+		return r.place(p, info, e.X, asValue)
+	case *ast.StarExpr:
+		return r.place(p, info, e.X, asValue)
+	default:
+		ran = r.names(p, info, e, asValue)
+	}
+	return ran, named
+}
+
 // mayFail reports whether t, which a call returns, is or ends with an error.
 func mayFail(t types.Type) bool {
 	if results, ok := t.(*types.Tuple); ok && results.Len() > 0 {
 		t = results.At(results.Len() - 1).Type()
 	}
 	return t != nil && types.Identical(t, types.Universe.Lookup("error").Type())
+}
+
+// structOf returns the struct that a literal of type t makes, or nil if it makes none.
+func structOf(t types.Type) *types.Struct {
+	if t == nil {
+		return nil
+	}
+	if pointer, ok := t.Underlying().(*types.Pointer); ok {
+		t = pointer.Elem() // an element written as {…} in a list of pointers
+	}
+	made, _ := t.Underlying().(*types.Struct)
+	return made
 }
 
 func isField(object types.Object) bool {
@@ -125,6 +159,17 @@ func (r *goReader) read(p *goPackage, source goSource) {
 		return
 	}
 	info := source.info
+	keep := func(assigned types.Object, value ast.Expr) {
+		if assigned == nil || !assigned.Pos().IsValid() {
+			return
+		}
+		id := r.id(assigned.Pos())
+		variable := r.byID[id]
+		if variable == nil {
+			variable = r.add(id, assigned.Name(), nil, nil)
+		}
+		variable.Uses = append(variable.Uses, r.names(p, info, value, true)...)
+	}
 	assign := func(target, value ast.Expr) {
 		if element, ok := target.(*ast.IndexExpr); ok {
 			target = element.X
@@ -132,20 +177,12 @@ func (r *goReader) read(p *goPackage, source goSource) {
 		if selector, ok := target.(*ast.SelectorExpr); ok {
 			target = selector.Sel
 		}
-		name, _ := target.(*ast.Ident)
-		assigned := info.ObjectOf(name)
-		if name == nil || assigned == nil || !assigned.Pos().IsValid() {
-			return
+		if name, ok := target.(*ast.Ident); ok {
+			if defined := info.Defs[name]; defined != nil {
+				r.values[r.id(defined.Pos())] = goValue{value, info}
+			}
+			keep(info.ObjectOf(name), value)
 		}
-		id := r.id(assigned.Pos())
-		if info.Defs[name] != nil {
-			r.values[id] = goValue{value, info}
-		}
-		variable := r.byID[id]
-		if variable == nil {
-			variable = r.add(id, name.Name, nil, nil)
-		}
-		variable.Uses = append(variable.Uses, r.names(p, info, value, true)...)
 	}
 	for _, file := range source.files {
 		ast.Inspect(file, func(n ast.Node) bool {
@@ -170,9 +207,16 @@ func (r *goReader) read(p *goPackage, source goSource) {
 						assign(name, n.Values[min(i, len(n.Values)-1)])
 					}
 				}
-			case *ast.KeyValueExpr:
-				if field, ok := n.Key.(*ast.Ident); ok && isField(info.Uses[field]) {
-					assign(field, n.Value)
+			case *ast.RangeStmt:
+				assign(n.Value, n.X)
+			case *ast.CompositeLit:
+				fields := structOf(info.TypeOf(n))
+				for i, element := range n.Elts {
+					if keyed, ok := element.(*ast.KeyValueExpr); ok && fields != nil {
+						assign(keyed.Key, keyed.Value)
+					} else if fields != nil && i < fields.NumFields() {
+						keep(fields.Field(i), element)
+					}
 				}
 			}
 			return true
