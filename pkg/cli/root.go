@@ -627,7 +627,6 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 // addApp returns file's content with app listed in its apps, or nil if file declares no apps. An empty list beside an
 // origin stays empty: holon then runs the apps it finds in the folders, which a first entry would hide.
 func addApp(file, app, path string) ([]byte, error) {
-	item := manifest.App{Name: app, Path: path}
 	data, err := os.ReadFile(file)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -635,16 +634,16 @@ func addApp(file, app, path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	var doc, extra yaml.Node
+	var docs []yaml.Node
 	var project manifest.Spec
-	dec := yaml.NewDecoder(bytes.NewReader(data))
-	if err = dec.Decode(&doc); errors.Is(err, io.EOF) {
-		err = nil
-	} else if err == nil {
-		err = doc.Decode(&project)
+	if err = yaml.Load(data, &docs, yaml.WithAllDocuments()); err == nil && len(docs) > 0 {
+		err = docs[0].Decode(&project)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", file, err)
+	}
+	if len(docs) == 0 {
+		return nil, nil
 	}
 	if i := slices.IndexFunc(project.Apps, func(a manifest.App) bool { return a.Name == app }); i >= 0 {
 		if declared := project.Apps[i].Path; declared != "" && filepath.Clean(declared) == filepath.Clean(path) {
@@ -652,27 +651,28 @@ func addApp(file, app, path string) ([]byte, error) {
 		}
 		return nil, fmt.Errorf("%s already has an app named %s", file, app)
 	}
-	singleDoc := errors.Is(dec.Decode(&extra), io.EOF)
-	if singleDoc && len(project.Apps) == 0 && project.Origin != "" {
-		return nil, nil
-	}
-	if singleDoc && len(doc.Content) == 1 && doc.Content[0].Kind == yaml.MappingNode {
-		entries := doc.Content[0].Content
-		for i := 0; i+1 < len(entries); i += 2 {
-			apps := entries[i+1]
-			if entries[i].Value == "apps" && (apps.Kind == yaml.SequenceNode || apps.Tag == "!!null") {
-				if len(apps.Content) == 0 {
-					apps.Kind, apps.Tag, apps.Value, apps.Style = yaml.SequenceNode, "", "", 0
+	if len(docs) == 1 {
+		if len(project.Apps) == 0 && project.Origin != "" {
+			return nil, nil
+		}
+		if len(docs[0].Content) == 1 && docs[0].Content[0].Kind == yaml.MappingNode {
+			entries := docs[0].Content[0].Content
+			for i := 0; i+1 < len(entries); i += 2 {
+				apps := entries[i+1]
+				if entries[i].Value == "apps" && (apps.Kind == yaml.SequenceNode || apps.Tag == "!!null") {
+					if len(apps.Content) == 0 {
+						apps.Kind, apps.Tag, apps.Value, apps.Style = yaml.SequenceNode, "", "", 0
+					}
+					var node yaml.Node
+					_ = node.Encode(manifest.App{Name: app, Path: path})
+					apps.Content = append(apps.Content, &node)
+					return yaml.Dump(&docs[0], yaml.WithIndent(2), yaml.WithCompactSeqIndent(false))
 				}
-				var node yaml.Node
-				_ = node.Encode(item)
-				apps.Content = append(apps.Content, &node)
-				return yaml.Dump(&doc, yaml.WithIndent(2), yaml.WithCompactSeqIndent(false))
 			}
 		}
-	}
-	if singleDoc && len(project.Apps) == 0 {
-		return nil, nil
+		if len(project.Apps) == 0 {
+			return nil, nil
+		}
 	}
 	return nil, fmt.Errorf("could not add %s to the apps list in %s; add it there:\n  - name: %s\n    path: %q\n", app, file, app, path)
 }
