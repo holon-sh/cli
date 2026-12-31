@@ -32,10 +32,11 @@ export function createSandbox(root, vendor, clients, declaring, signatures) {
       return new Proxy(function () {}, { apply: fail, construct: fail, get: (_, key) => key === "then" || typeof key === "symbol" ? undefined : fail() });
     };
     const anything = new Proxy(function () {}, { apply: () => anything, construct: () => anything, get: (target, key) => key === "prototype" ? target.prototype : key === Symbol.iterator ? function* () {} : key === "then" || typeof key === "symbol" ? undefined : anything });
-    // The SDK takes these signatures for the functions of any file, as the types of its clients may not exist yet.
-    const signature = { description: "", inputSchema: { type: "object", properties: { id: {} } }, outputSchema: { type: "object", properties: {} } }, signed = new Map();
-    const signs = () => Object.fromEntries(Array.from({ length: 1000 }, (_, i) => ["stand_in_" + signed.size + "_" + i, signature]));
-    const standInSignatures = { files: new Proxy({}, { get: (_, file) => signed.get(file) ?? signed.set(file, signs()).get(file) }) };
+    // The SDK looks up the signatures of a file for each function that it declares, and finds one more each time, as the types of
+    // its clients may not exist yet.
+    const signature = { description: "", inputSchema: { type: "object", properties: { id: {} } }, outputSchema: { type: "object", properties: {} } }, signed = {};
+    let functions = 0;
+    const standInSignatures = { files: new Proxy(signed, { get: (_, file) => Object.assign(signed[file] ??= {}, { ["stand_in_" + functions++]: signature }) }) };
     const emit = (...args) => { try { write(args.map(String).join(" ")); } catch {} };
     globalThis.console = Object.freeze({ log: emit, info: emit, warn: emit, error: emit, debug: emit });
     const instant = 315532800000;

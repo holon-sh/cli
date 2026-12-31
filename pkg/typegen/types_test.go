@@ -1014,7 +1014,7 @@ export default app;
 export const read = app.fn.read(async ({ id }: { id: string }): Promise<Outputs["orders"]["lookup"]> => apps.orders.lookup({ id }));
 /** Orders that changed. */
 export const changed = app.event({ now: async () => "0", poll: async (since: string | null): Promise<Outputs["orders"]["changes"]> => apps.orders.changes({ since }) });
-`},
+` + strings.Repeat("app.fn.read(async () => \"\");\n", 1000)},
 		{name: "Go", app: goApp(t, "example.com/shop"), entry: "server.go", client: "holon/orders/client.go", stale: "// " + header + "\npackage orders\n", source: `package main
 import (
 	"context"; "log"
