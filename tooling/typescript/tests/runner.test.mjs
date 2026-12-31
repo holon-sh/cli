@@ -18,13 +18,13 @@ const tooling = realpathSync(mkdtempSync(join(tmpdir(), "holon-tooling-")));
 after(() => rmSync(tooling, { recursive: true, force: true }));
 writeFiles(tooling, unzipSync(readFileSync(new URL("../../../pkg/tooling/cli-tooling-ts.zip", import.meta.url))));
 const runner = (...read) => ["--permission", "--disallow-code-generation-from-strings", ...[tooling, ...read].map(dir => `--allow-fs-read=${dir}`), "--experimental-vm-modules", "--no-warnings", join(tooling, "runner.mjs")];
-const extract = (path, entry, { clients = {}, env = process.env, read = [path], signed = false, methods = ["tools/list"] } = {}) => {
-  const { status, stdout, stderr } = spawnSync(process.execPath, [...(signed ? [join(tooling, "extract.mjs")] : []), ...runner(...read), path, entry, "{}", JSON.stringify(clients), ...methods], { encoding: "utf8", env });
+const extract = (path, entry, { clients = {}, env = process.env, read = [path], signed = false } = {}) => {
+  const { status, stdout, stderr } = spawnSync(process.execPath, [...(signed ? [join(tooling, "extract.mjs")] : []), ...runner(...read), path, entry, "{}", JSON.stringify(clients), "tools/list"], { encoding: "utf8", env });
   assert.ok([0, 2, 3].includes(status), stderr);
   if (status !== 0) return { status, diagnostic: stderr };
   const parsed = JSON.parse(stdout);
-  const { pages, error } = parsed.lists["tools/list"] ?? {};
-  return { tools: pages?.flatMap(page => page.tools) ?? [], diagnostic: error, vendored: parsed.vendored, signatures: parsed.signatures, capabilities: parsed.capabilities };
+  const { pages, error } = parsed.lists["tools/list"];
+  return { tools: pages?.flatMap(page => page.tools) ?? [], diagnostic: error, vendored: parsed.vendored, signatures: parsed.signatures };
 };
 const mcpServer = (name, imports, body, opts = "") =>
   `import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";\n${imports}\nexport default createMcpHandler(() => {\n  const server = new McpServer({ name: "${name}", version: "1" });\n  ${body}\n  return server;\n}${opts});`;
@@ -85,17 +85,6 @@ test("a server that imports its generated clients extracts before holon has writ
   const clients = { "generated/holon-sh/index.mjs": 'export { ToolCallError } from "holon-sh/runtime"; export const apps = {}; export const createApps = () => ({});' };
   const caller = extract(app, "src/server.ts", { clients });
   assert.deepEqual(caller.tools?.map(tool => tool.name), ["relay"], caller.diagnostic);
-});
-
-test("an app that imports a module of its generated clients says what it requires before holon has written them", t => {
-  const declared = { "sh.holon/app": { requires: { orders: {} } } };
-  const app = application(t, {
-    "package.json": '{"type":"module"}',
-    "src/orders.ts": 'import { tools } from "../generated/holon-sh/tools/orders/index.mjs";\nimport * as orders from "../generated/holon-sh/tools/orders/index.mjs";\nexport const schemas = [tools, orders.tools].map(contracts => contracts.find(({ name }) => name === "read")!.inputSchema);',
-    "server.ts": mcpServer("caller", 'import { schemas } from "./src/orders.ts";', `if (schemas.every(Boolean)) server.server.registerCapabilities({ extensions: ${JSON.stringify(declared)} });`),
-  });
-  const caller = extract(app, "server.ts", { clients: { "generated/holon-sh/index.mjs": "" }, methods: [] });
-  assert.deepEqual(caller.capabilities?.extensions, declared, caller.diagnostic);
 });
 
 test("module-scope reads of the environment, clock and randomness give one contract", t => {

@@ -1005,7 +1005,8 @@ async def read(id: str) -> Orders.lookup:
 		{name: "TypeScript", app: typeScriptApp(t), entry: "server.ts", client: "generated/holon-sh/index.mjs", stale: "// " + header + "\nexport const apps = undefined;\n", source: `import { App } from "holon-sh";
 import { apps, "data-store" as store, ToolCallError, type Outputs } from "#holon-sh";
 import { tools } from "./generated/holon-sh/tools/orders/index.mjs";
-export const contracts = new Map([...tools].map(tool => [tool.name, tool]));
+import * as orders from "./generated/holon-sh/tools/orders/index.mjs";
+export const contracts = new Map([...tools, ...orders.tools].map(tool => [tool.name, tool]));
 export class Unpaid extends ToolCallError {}
 export const call = apps.orders.lookup.prepare({ id: store.STORE_URL });
 const app = new App({ name: "example.com/shop", version: "1.2.0", description: "Shop", capabilities: { extensions: { "sh.holon/app": ` + declared + ` } } });
