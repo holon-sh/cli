@@ -21,7 +21,6 @@ import (
 
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
-	"github.com/holon-sh/protocol/recipe"
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
@@ -130,15 +129,11 @@ func packApp(ctx context.Context, app manifestApp) (archive packedArchive, logic
 		return archive, "", err
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
-	root, err := snapshotApp(app, dir)
+	_, steps, err := snapshot(app, dir)
 	if err != nil {
 		return archive, "", err
 	}
-	steps, err := recipe.Read(os.DirFS(root), app.Entry, recipe.Development)
-	if err != nil {
-		return archive, "", fmt.Errorf("%w; ship it as an image: app", err)
-	}
-	files, err := listSource(root, "")
+	files, err := listSource(dir, "")
 	if err == nil {
 		logic, _, err = digestSource(ctx, files, steps.Page)
 	}

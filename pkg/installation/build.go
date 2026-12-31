@@ -34,7 +34,6 @@ import (
 	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
-	"github.com/holon-sh/protocol/hookartifact"
 	"github.com/holon-sh/protocol/recipe"
 )
 
@@ -500,19 +499,6 @@ type buildOptions struct {
 	reads      *sync.Map // what Holon read from each source, by the request for it, and from each image
 }
 
-func snapshotApp(app manifestApp, snapDir string) (root string, err error) {
-	if clientutil.PathInside(snapDir, app.Path) {
-		return "", fmt.Errorf("%s: build metadata must be outside application source", app.Name)
-	}
-	root = filepath.Join(snapDir, "source")
-	if _, err = snapshotSource(app, root); err == nil {
-		if _, err = hookartifact.Discover(os.DirFS(root)); err == nil {
-			err = checkSourceEntry(app, root)
-		}
-	}
-	return root, err
-}
-
 func lockSources(manifest manifestSpec) (func(), error) {
 	var consumers []typegen.Consumer
 	for _, app := range manifest.Apps {
@@ -748,15 +734,27 @@ func imageExpectations(ctx context.Context, image string, options buildOptions) 
 	return pinned, own, expects, nil
 }
 
-func snapshotSource(app manifestApp, destination string) (string, error) {
-	dir, err := clientConfigDir("")
+// snapshot copies the source of app to dir, and returns its fingerprint and its recipe.
+func snapshot(app manifestApp, dir string) (fingerprint string, steps recipe.Recipe, err error) {
+	config, err := clientConfigDir("")
+	switch {
+	case err != nil:
+		return "", steps, err
+	case clientutil.PathInside(dir, app.Path):
+		return "", steps, fmt.Errorf("%s: build metadata must be outside application source", app.Name)
+	case clientutil.PathInside(filepath.Join(config, "tls"), app.Path):
+		return "", steps, fmt.Errorf("build context for %s must not contain Holon's certificate authority directory", app.Name)
+	}
+	if fingerprint, err = typegen.SnapshotSource(app.Name, app.Path, dir); err == nil {
+		err = checkSourceEntry(app, dir)
+	}
 	if err != nil {
-		return "", err
+		return "", steps, err
 	}
-	if clientutil.PathInside(filepath.Join(dir, "tls"), app.Path) {
-		return "", fmt.Errorf("build context for %s must not contain Holon's certificate authority directory", app.Name)
+	if steps, err = recipe.Read(os.DirFS(dir), app.Entry, recipe.Development); err != nil {
+		err = fmt.Errorf("%w; ship it as an image: app", err)
 	}
-	return typegen.SnapshotSource(app.Name, app.Path, destination)
+	return fingerprint, steps, err
 }
 
 func checkSourceEntry(app manifestApp, root string) error {

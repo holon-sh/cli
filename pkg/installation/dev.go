@@ -38,7 +38,6 @@ import (
 	"github.com/holon-sh/cli/internal/manifest"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
-	"github.com/holon-sh/protocol/recipe"
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
@@ -877,15 +876,6 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	if err != nil {
 		return false, err
 	}
-	userDir, err := os.MkdirTemp("", "holon-source-")
-	if err != nil {
-		return false, err
-	}
-	defer func() { _ = os.RemoveAll(userDir) }()
-	fp, err := snapshotSource(app, userDir)
-	if err != nil {
-		return false, err
-	}
 	genDir, err := os.MkdirTemp("", "holon-generated-")
 	if err != nil {
 		return false, err
@@ -899,15 +889,17 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 			return false, err
 		}
 	}
-	for _, name := range app.uses() {
-		fp += name + cmp.Or(d.contracts[name].document, &typegen.Document{}).Digest
-	}
-	if err := checkSourceEntry(app, userDir); err != nil {
+	userDir, err := os.MkdirTemp("", "holon-source-")
+	if err != nil {
 		return false, err
 	}
-	steps, err := recipe.Read(os.DirFS(userDir), app.Entry, recipe.Development)
+	defer func() { _ = os.RemoveAll(userDir) }()
+	fp, steps, err := snapshot(app, userDir)
 	if err != nil {
-		return false, fmt.Errorf("%s: %w", app.Name, err)
+		return false, err
+	}
+	for _, name := range app.uses() {
+		fp += name + cmp.Or(d.contracts[name].document, &typegen.Document{}).Digest
 	}
 	// The pod restarts the app for a page it is asked to build, so an app without a page does not ask. A mount asks it to
 	// serve the page instead, for as long as the page is being developed.
