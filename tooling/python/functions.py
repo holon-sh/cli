@@ -43,6 +43,13 @@ def settle(uses: list[Function]) -> None:
         owner, _, member = use["id"].rpartition(".")
         use["id"] = members_of(owner).get(member, use["id"])
         settle(use["of"])
+    # A method that is not called on the way to a member is a property, which runs.
+    uses += [
+        each
+        for use in uses
+        for each in use["of"]
+        if functions.get(each["id"], {}).get("method")
+    ]
 
 
 def add(id: str, name: str, uses: list[Function]) -> Function:
@@ -159,7 +166,10 @@ class Module:
         match node:
             case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name):
                 scope = f"{scope}.{name}"
-                declared: Function = {"name": name}
+                declared: Function = {
+                    "name": name,
+                    "method": isinstance(within, ast.ClassDef),
+                }
                 others = [
                     by for by in node.decorator_list if not self.declare(declared, by)
                 ]
@@ -191,17 +201,16 @@ class Module:
                     ]
                 )
             case (
-                ast.Assign(value=value)
-                | ast.AugAssign(value=value)
-                | ast.AnnAssign(value=ast.expr() as value)
-                | ast.NamedExpr(value=value)
-                | ast.For(iter=value)
-                | ast.AsyncFor(iter=value)
+                ast.Assign(targets=targets, value=value)
+                | ast.AugAssign(target=targets, value=value)
+                | ast.AnnAssign(target=targets, value=ast.expr() as value)
+                | ast.NamedExpr(target=targets, value=value)
+                | ast.For(target=targets, iter=value)
+                | ast.AsyncFor(target=targets, iter=value)
+                | ast.withitem(optional_vars=ast.expr() as targets, context_expr=value)
             ):
-                targets = (
-                    node.targets if isinstance(node, ast.Assign) else [node.target]
-                )
-                for target in (each for one in targets for each in ast.walk(one)):
+                every = targets if isinstance(targets, list) else [targets]
+                for target in (each for one in every for each in ast.walk(one)):
                     if isinstance(getattr(target, "ctx", None), ast.Store):
                         while isinstance(target, ast.Subscript):
                             target = target.value
@@ -222,11 +231,15 @@ def modules(cache: Path) -> Iterator[tuple[str, Path, Path]]:
         inside[:] = [each for each in inside if each[0] != "." and each not in skipped]
         paths += [Path(directory, each) for each in files if each.endswith(".py")]
     found = set()
-    for path in sorted(paths, key=lambda path: (len(path.parts), path)):
+    for path in sorted(paths, key=lambda path: (-len(path.parts), path)):
         for start in range(len(path.parts)):
             module = Path(*path.parts[start:]).with_suffix("")
             refs = cache / f"{module}.refs.json"
-            if refs not in found and refs.exists():
+            # What mypy writes of a module names its file. That can be another one of the same name.
+            if refs not in found and any(
+                bytes(path) in each.read_bytes()
+                for each in cache.glob(f"{module}.meta.*")
+            ):
                 found.add(refs)
                 parts = module.parts[:-1] if module.name == "__init__" else module.parts
                 yield ".".join(parts), path, refs

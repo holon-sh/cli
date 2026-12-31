@@ -417,7 +417,15 @@ type (
 		Close(context.Context, T) error
 	}
 	closing struct{}
+	id      = string
+	wiper   interface {
+		Wipe(context.Context, []id) error
+	}
 )
+
+var wipes wiper = closing{}
+
+func (closing) Wipe(ctx context.Context, _ []string) error { return real{}.Clear(ctx) }
 
 func (closing) Close(ctx context.Context, _ string) error { return real{}.Clear(ctx) }
 
@@ -491,6 +499,7 @@ func main() {
 	queue <- real{}.Clear
 	app.Fn.Read("badQueue", "", holon.Void(func(ctx context.Context, _ none) error { return (<-queue)(ctx) }))
 	app.Fn.Read("badGeneric", "", holon.Void(func(ctx context.Context, _ none) error { return closes.Close(ctx, "") }))
+	app.Fn.Read("badAliased", "", holon.Void(func(ctx context.Context, _ none) error { return wipes.Wipe(ctx, nil) }))
 	app.Fn.Read("badReceiver", "", holon.Void(func(ctx context.Context, _ none) error { return refunded(ctx).show() }))
 	app.Fn.Read("badTarget", "", func(ctx context.Context, _ none) (int, error) {
 		totals[refunded(ctx).total] = 1
@@ -510,7 +519,8 @@ func main() {
 async def clear() -> None:
     await apps.the_ledger.refund_all(id="1")
 `, "server.py": `import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -658,6 +668,22 @@ class Order:
         return ""
 
 
+class Till:
+    @property
+    def order(self) -> Order:
+        asyncio.ensure_future(Real().clear())
+        return Order()
+
+
+@contextmanager
+def lending() -> Iterator[Undo]:
+    yield Real().clear
+
+
+with lending() as lent:
+    pass
+
+
 async def refunded() -> Order:
     await Real().clear()
     return Order()
@@ -715,6 +741,18 @@ async def bad_factory() -> None:
 async def bad_receiver() -> str:
     """Clear."""
     return (await refunded()).show()
+
+
+@app.fn.read
+async def bad_property() -> str:
+    """Clear."""
+    return Till().order.show()
+
+
+@app.fn.read
+async def bad_lent() -> None:
+    """Clear."""
+    await lent()
 
 
 @app.fn.read

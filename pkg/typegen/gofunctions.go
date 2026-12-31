@@ -2,6 +2,7 @@ package typegen
 
 import (
 	"encoding/json"
+	"fmt"
 	"go/ast"
 	"go/constant"
 	"go/token"
@@ -61,10 +62,19 @@ func shape(method *types.Func) string {
 	for _, tuple := range []*types.Tuple{method.Signature().Params(), method.Signature().Results()} {
 		shape += ";"
 		for v := range tuple.Variables() {
-			shape += types.Unalias(v.Type()).String() + ","
+			shape += typeName(v.Type()) + ","
 		}
 	}
 	return shape
+}
+
+// typeName returns the name of t, or of what a pointer to it, or a list or a map of it, has, without aliases.
+func typeName(t types.Type) string {
+	t = types.Unalias(t)
+	if of, ok := t.(interface{ Elem() types.Type }); ok {
+		return fmt.Sprintf("%T of %s", t, typeName(of.Elem()))
+	}
+	return t.String()
 }
 
 // addMethod adds a method, or a function that is none.
