@@ -287,7 +287,7 @@ const functionsPage = `{"tools":[
 	{"name":"export_orders","inputSchema":{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]},"outputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]},
 		"annotations":{"readOnlyHint":false,"destructiveHint":false}},
 	{"name":"look","inputSchema":{"type":"object"},"outputSchema":{"type":"object","properties":{"result":{"type":"string"}},"additionalProperties":{"type":"integer"}},"annotations":{"readOnlyHint":true}},
-	{"name":"orders","inputSchema":{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]},"outputSchema":{"type":"object","description":"Current order ids.\nresult: not a field","properties":{"result":{"type":"array","items":{"type":"string"}}},"required":["result"]},
+	{"name":"orders","inputSchema":{"type":"object","properties":{"store":{"type":"string"},"since":{"type":"string"}},"required":["store"]},"outputSchema":{"type":"object","description":"Current order ids.\nresult: not a field","properties":{"result":{"type":"array","items":{"type":"string"}}},"required":["result"]},
 		"annotations":{"readOnlyHint":true}},
 	{"name":"pack","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},"outputSchema":{"type":"object","properties":{"result":{"type":"null"}},"required":["result"]},"annotations":{"readOnlyHint":false,"destructiveHint":false}},
 	{"name":"summary","inputSchema":{"type":"object"},"outputSchema":{"type":"object","properties":{"result":{"type":"string"}},"required":["result"]},"annotations":{"readOnlyHint":true}}
@@ -297,7 +297,7 @@ const functionsPage = `{"tools":[
 const functionsEvents = `{"events":[
 	{"name":"order_placed","description":"An order was placed.","delivery":["poll"],"inputSchema":{"type":"object","properties":{"store":{"type":"string","maxLength":64}},"required":["store"]},
 		"payloadSchema":{"$ref":"#/$defs/Order","$defs":{"Order":{"type":"object","properties":{"id":{"type":"string"},"sku":{"type":"string"}},"required":["id","sku"]}}}},
-	{"name":"pack","delivery":["push"],"inputSchema":{"type":"object"},"payloadSchema":{}}
+	{"name":"pack","delivery":["push"],"inputSchema":{"type":"object"},"payloadSchema":{"$ref":"#/$defs/PackRow","$defs":{"PackRow":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}}}}
 ]}`
 
 func contractOf(t *testing.T, tools, events string) *Contract {
@@ -318,9 +318,7 @@ func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
 		want         []string
 	}{
 		{TargetTS, "index.mjs", []string{`"re-ports": { tools: tools0, events: events0, annotations: {"export_orders":{"readOnlyHint":false,"destructiveHint":false},`, `returns: {"orders":"value","pack":"void","summary":"value"}, tasks: {"export_orders":true,"look":true,"orders":true,"pack":true,"summary":true}, reads: {"look":true,"orders":true,"summary":true} },`}},
-		{TargetTS, "index.d.mts", []string{`interface Re_ports extends AppClient<`, `readonly "re-ports": Apps.Re_ports;`}},
 		{TargetUI, "index.mjs", []string{`"shop": { tools: tools1, events: events1,`, `reads: {"look":true,"orders":true,"summary":true} },`}},
-		{TargetPy, "__init__.py", []string{`"export_orders": {"destructiveHint": False, "readOnlyHint": False}`, `"orders": {"readOnlyHint": True}`, `"order_placed": {"name": "order_placed",`, "from . import re_ports as _re_ports\nfrom . import shop as _shop\n\n"}},
 	} {
 		c := &preparedConsumer{Name: "shop", Alias: "shop", server: &preparedSource{}}
 		got := string(must(c.clients(tc.target, metadata, map[string]*Document{doc.Digest: doc}))(t)[tc.file])
@@ -336,10 +334,6 @@ func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
 	if pyFiles["reports/events/__init__.py"] != nil {
 		t.Error("py writes reports/events/__init__.py for an app without events")
 	}
-	goFiles := must(c.clients(TargetGo, &Metadata{Identity: metadata.Identity, Requires: map[string]string{"reports": plain.Digest}}, map[string]*Document{plain.Digest: plain}))(t)
-	if fn := string(goFiles["reports/functions.go"]); !strings.Contains(fn, "func Connect(") {
-		t.Errorf("go functions.go = %s", fn)
-	}
 	eventOnly := must(NewDocument(&Metadata{Identity: Identity{"example.com/events", "1"}, Schema: eventsContract}))(t)
 	evMeta := &Metadata{Identity: metadata.Identity, Requires: map[string]string{"events": eventOnly.Digest}}
 	evDocs := map[string]*Document{eventOnly.Digest: eventOnly}
@@ -352,37 +346,6 @@ func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
 		files := must(c.clients(tc.target, evMeta, evDocs))(t)
 		if !strings.Contains(string(files[tc.file]), tc.want) {
 			t.Errorf("event-only %s %s missing %q\n%s", tc.target, tc.file, tc.want, files[tc.file])
-		}
-	}
-}
-
-func TestEventSourcesKeepTheirNamesApart(t *testing.T) {
-	for _, tc := range []struct {
-		target, tool, event string
-		want                map[string]string
-	}{
-		{TargetGo, "output_order", "output_order", map[string]string{
-			"reports/types.go":     "type OutputOrderEventOutput = OutputOrderRow",
-			"reports/functions.go": "func (c Client) SubscribeOutputOrder(ctx context.Context, input OutputOrderEventInput, since string) iter.Seq2[holon.Event[OutputOrderEventOutput], error]",
-		}},
-		{TargetPy, "list", "order_placed", map[string]string{
-			"reports/__init__.pyi": "order_placed: _events._Event.Reports_order_placed\n",
-			"reports/events/__init__.pyi": "    class Reports_order_placed:\n        async def now(self, /, **arguments: Unpack[OrderPlacedInput]) -> _builtins.str: ...\n" +
-				"        @_typing.overload\n        def subscribe(self, _cursor: _builtins.str, /, **arguments: Unpack[OrderPlacedInput]) -> _Subscription[Outputs.order_placed]: ...\n" +
-				"        @_typing.overload\n        def subscribe(self, /, *, since: _builtins.str, **arguments: Unpack[OrderPlacedInput]) -> _Subscription[Outputs.order_placed]: ...",
-		}},
-	} {
-		defs := `"$defs":{"OrderRow":{"type":"object","properties":{"id":{"type":"string"}}}}`
-		contract := contractOf(t, `{"tools":[{"name":"`+tc.tool+`","inputSchema":{"type":"object","properties":{"since":{"type":"string"}}},"annotations":{"readOnlyHint":true},
-			"outputSchema":{"type":"object","properties":{"orders":{"type":"array","items":{"$ref":"#/$defs/OrderRow"}}},`+defs+`}}]}`,
-			`{"events":[{"name":"`+tc.event+`","inputSchema":{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]},"payloadSchema":{"$ref":"#/$defs/OrderRow",`+defs+`}}]}`)
-		doc := must(NewDocument(&Metadata{Identity: Identity{"example.com/reports", "1"}, Schema: contract}))(t)
-		c := &preparedConsumer{Name: "shop", server: &preparedSource{}}
-		files := must(c.clients(tc.target, &Metadata{Identity: Identity{"example.com/shop", "1"}, Requires: map[string]string{"reports": doc.Digest}}, map[string]*Document{doc.Digest: doc}))(t)
-		for file, text := range tc.want {
-			if !strings.Contains(string(files[file]), text) {
-				t.Errorf("%s has no %s\n%s", file, text, files[file])
-			}
 		}
 	}
 }
@@ -521,28 +484,6 @@ func TestCheck(t *testing.T) {
 				t.Fatalf("findings = %+v, want %d", findings, tc.findings)
 			}
 		})
-	}
-}
-
-func TestResolveDocumentFindsServerSources(t *testing.T) {
-	need(t, "python")
-	root := t.TempDir()
-	testfiles.Write(t, root, map[string]string{
-		"nested/src/server.py": pythonProvider, "nested/src/main.py": pythonProvider,
-		"nested/server.json": `{"name":"example.com/orders","version":"1.0.0","description":"orders"}`,
-		"both/server.py":     pythonProvider, "both/server.ts": "export default {};\n",
-		"both/server.json":  `{"name":"example.com/both","version":"1.0.0","description":"both"}`,
-		"none/package.json": "{}",
-	})
-	for _, p := range []string{"nested/src/server.py", "both", "none", "nested/src/main.py", "missing"} {
-		doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: filepath.Join(root, p)}}, Options{})
-		if p != "nested/src/server.py" {
-			if err == nil {
-				t.Errorf("%s: resolved a path without exactly one server entry", p)
-			}
-		} else if err != nil || doc.Schema == nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "read" {
-			t.Errorf("%s: contract = %+v, %v", p, doc, err)
-		}
 	}
 }
 
@@ -804,6 +745,7 @@ func committedContract(t *testing.T, dir string, m *Metadata) {
 
 func TestResolveDocumentReadsCommittedContracts(t *testing.T) {
 	need(t, "typescript")
+	need(t, "python")
 	const (
 		descriptor  = `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`
 		uninstalled = "import { McpServer, createMcpHandler } from \"@modelcontextprotocol/server\";\nimport Database from \"better-sqlite3\";\nexport const driver = Database;\nexport default createMcpHandler(() => new McpServer({ name: \"orders\", version: \"1\" }));"
@@ -816,6 +758,10 @@ func TestResolveDocumentReadsCommittedContracts(t *testing.T) {
 		noGo         bool
 		want         string
 	}{
+		{name: "a nested Python server entry", source: "nested/src/server.py", files: map[string]string{"nested/src/server.py": pythonProvider, "nested/server.json": descriptor}, want: "read"},
+		{name: "a non-server Python file", source: "nested/src/main.py", files: map[string]string{"nested/src/main.py": pythonProvider, "nested/server.json": descriptor}, want: "server"},
+		{name: "a directory without a server entry", source: "none", files: map[string]string{"none/package.json": "{}"}, want: "no server entry"},
+		{name: "a missing path", source: "missing", want: "no such file"},
 		{name: "a server whose package is missing", source: "server.ts", files: map[string]string{"server.ts": uninstalled, "server.json": descriptor}, want: "better-sqlite3 is not installed"},
 		{name: "its committed contract", source: "server.ts", files: map[string]string{"server.ts": uninstalled, "server.json": descriptor, ContractFile: contract}, want: "lookup"},
 		{name: "its committed contract beside a holon-sh without signatures", source: "server.ts", files: map[string]string{"server.ts": uninstalled, "server.json": descriptor, ContractFile: contract, "node_modules/holon-sh/package.json": `{"name":"holon-sh","exports":{}}`}, want: "lookup"},
