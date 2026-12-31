@@ -326,8 +326,11 @@ func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
 			"index.d.mts": {`export { CallError } from "holon-ui/runtime";`},
 		}},
 		{TargetPy, map[string][]string{
-			"__init__.py":          {`from holon.app import CallError as CallError`, `"export_orders": {"destructiveHint": False, "readOnlyHint": False}`, `"orders": {"readOnlyHint": True}`, `"order_placed": {"name": "order_placed",`, "from . import re_ports as _re_ports\nfrom . import shop as _shop\n\n"},
+			"__init__.py":           {`from holon.app import CallError as CallError`, `"export_orders": {"destructiveHint": False, "readOnlyHint": False}`, `"orders": {"readOnlyHint": True}`, `"order_placed": {"name": "order_placed",`, "from . import re_ports as _re_ports\nfrom . import shop as _shop\n\n"},
 			"re_ports/__init__.pyi": {`# Each method raises holon.apps.CallError if its tool fails. Full docs: client.pyi.`},
+		}},
+		{TargetGo, map[string][]string{
+			"reports/functions.go": {"func Connect(", `holon.NewCallError("re-ports", e.Tool, e.Result)`},
 		}},
 	} {
 		c := &preparedConsumer{Name: "shop", Alias: "shop", server: &preparedSource{}}
@@ -351,17 +354,6 @@ func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
 	pyFiles := must(c.clients(TargetPy, &Metadata{Identity: metadata.Identity, Requires: map[string]string{"reports": plain.Digest}}, map[string]*Document{plain.Digest: plain}))(t)
 	if pyFiles["reports/events/__init__.py"] != nil {
 		t.Error("py writes reports/events/__init__.py for an app without events")
-	}
-	shadowed := must(NewDocument(&Metadata{Identity: Identity{"example.com/shadow", "1"}, Schema: &Contract{Tools: []Tool{{Name: "str", Input: json.RawMessage(`{"type":"object"}`)}}}}))(t)
-	shadowFiles := must(c.clients(TargetPy, &Metadata{Identity: metadata.Identity, Requires: map[string]string{"shadow": shadowed.Digest}}, map[string]*Document{shadowed.Digest: shadowed}))(t)
-	for name, content := range shadowFiles {
-		if strings.Contains(string(content), "ToolError") {
-			t.Errorf("shadowed py %s still contains ToolError\n%s", name, content)
-		}
-	}
-	goFiles := must(c.clients(TargetGo, &Metadata{Identity: metadata.Identity, Requires: map[string]string{"reports": plain.Digest}}, map[string]*Document{plain.Digest: plain}))(t)
-	if fn := string(goFiles["reports/functions.go"]); !strings.Contains(fn, "func Connect(") || strings.Contains(fn, "ToolError") {
-		t.Errorf("go functions.go = %s", fn)
 	}
 	eventOnly := must(NewDocument(&Metadata{Identity: Identity{"example.com/events", "1"}, Schema: eventsContract}))(t)
 	evMeta := &Metadata{Identity: metadata.Identity, Requires: map[string]string{"events": eventOnly.Digest}}

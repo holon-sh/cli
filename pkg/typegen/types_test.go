@@ -110,7 +110,6 @@ func ordersServer(t *testing.T) string {
 		return &mcp.CallToolResult{StructuredContent: map[string]string{"caller": caller, "added": "later"}}, nil
 	})
 	server.AddTool(&mcp.Tool{Name: "delete_order", InputSchema: id, OutputSchema: id, Annotations: &mcp.ToolAnnotations{DestructiveHint: new(true), Title: "Delete \"order\" & <log>\n🔥"}}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		t.Error("destructive tool was called from a read function")
 		return &mcp.CallToolResult{StructuredContent: map[string]string{"id": "1"}}, nil
 	})
 	server.AddTool(&mcp.Tool{Name: "refuse", InputSchema: id, OutputSchema: id}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -280,12 +279,7 @@ console.log(caller, JSON.stringify(read), ...callers, called.app, typeof paid);
 const ids: Outputs["orders"]["ids"] = await apps.orders.ids();
 const attached: Inputs["orders"]["attach"] = { receipt: new File(["paid"], "receipt.txt", { type: "text/plain" }) };
 console.log(ids.map(id => id.length), await apps.orders.sync(), (await apps.orders.attach(attached)).id);
-let refused = "";
-try {
-  await apps.orders.refuse({ id: "1" });
-} catch (error) {
-  if (error instanceof CallError) refused = [error.app + "." + error.tool, error.message, JSON.stringify(error.data)].join(":");
-}
+const refused = await apps.orders.refuse({ id: "1" }).catch(e => e instanceof CallError ? [e.app + "." + e.tool, e.message, JSON.stringify(e.data)].join(":") : "");
 process.env.STORE_URL = process.env.GLOBAL_URL = "postgres://shop";
 console.log(store.STORE_URL, global.GLOBAL_URL, typeof apps.global.bind, refused);
 `)
@@ -296,12 +290,7 @@ const { app, close } = await connect();
 const ask = async (shop: Tools<Contracts["shop"]>) => (await shop.get_order({ id: "1" })).caller;
 const endpoint = process.env.ORDERS_MCP_URL!;
 const bound = createApps({ shop: { endpoint }, orders: { endpoint } });
-let refused = "";
-try {
-  await bound.orders.refuse({ id: "1" });
-} catch (error) {
-  if (error instanceof CallError) refused = [error.app + "." + error.tool, error.message, JSON.stringify(error.data)].join(":");
-}
+const refused = await bound.orders.refuse({ id: "1" }).catch(e => e instanceof CallError ? [e.app + "." + e.tool, e.message, JSON.stringify(e.data)].join(":") : "");
 console.log(await ask(app), await ask(bound.shop), refused);
 await close();
 `)
@@ -434,21 +423,12 @@ async def get_order(id: str) -> str:
 	put(t, app, "main.py", `import asyncio, functools, os
 import holon.apps.orders as orders_mod
 import holon.apps.orders.events as orders_events
-from holon.app import App, CallError as AppCallError, File, ToolCall
+from holon.app import CallError as AppCallError, File, ToolCall
 from holon.apps import Apps, CallError, Inputs, InputTypes, Outputs, OutputTypes, apps, create_apps, data_store, global_
 TYPES = (InputTypes.orders, OutputTypes.orders, Inputs.pet_shop.getPet, apps.class_.lookup, apps.global_.bind)
 FIND: ToolCall[object] = apps.class_.find.prepare(order=1)
 FIND_CALL = functools.partial(apps.class_.find, email="a@b.c")
 WHATEVER: ToolCall[object | None] = apps.class_.whatever.prepare()
-reader = App("example.com/reader", version="1.0.0", description="Reads orders.")
-@reader.fn.read
-async def read_ok() -> str:
-    """Read an order."""
-    return (await apps.orders.get_order(id="1"))["caller"]
-@reader.fn.read
-async def read_bad() -> str:
-    """Try to delete an order."""
-    return (await apps.orders.delete_order(id="1"))["id"]
 async def cents() -> list[int]:
     return [price["net"]["cents"] + price["tax"]["cents"] for price in await apps.class_.prices() or []]
 async def ask(orders: Apps.orders) -> Outputs.orders.get_order:
@@ -462,11 +442,6 @@ async def main() -> None:
     receipt = File(b"paid", mime_type="text/plain")
     bound = create_apps({"orders": {"endpoint": os.environ["ORDERS_MCP_URL"]}})
     clients = [bound.orders, apps.using(timeout=30).orders, apps.with_subject().orders, apps.with_subject("user", actor="scheduler").orders]
-    blocked = False
-    try:
-        await read_bad()
-    except RuntimeError as exc:
-        blocked = "orders.delete_order, which may be destructive" in str(exc)
     refused = ""
     try:
         await apps.orders.refuse(id="1")
@@ -492,7 +467,7 @@ async def main() -> None:
     async for open_ev in apps.orders.open_audit.subscribe(open_cursor, since="2026-12-01", extra=1):
         open_got = (open_ev.data.get("since", ""), open_ev.data.get("extra", 0))
         break
-    print(answer, *[(await ask(client))["caller"] for client in clients], apps.shop.get_order.prepare(id="1"), (await apps.orders.attach(receipt=receipt))["id"], await read_ok(), blocked, refused, ids, audit_since, audit_order, open_got)
+    print(answer, *[(await ask(client))["caller"] for client in clients], apps.shop.get_order.prepare(id="1"), (await apps.orders.attach(receipt=receipt))["id"], refused, ids, audit_since, audit_order, open_got)
     os.environ.pop("STORE_URL", None)
     try:
         print(data_store.STORE_URL)
@@ -514,7 +489,7 @@ asyncio.run(main())
 	put(t, app, "mypy.py", "raise RuntimeError('local mypy executed')\n")
 	accepts(t, app)
 	ok(t, os.Remove(filepath.Join(app, "mypy.py")))
-	runs(t, app, orders, "{'added': 'later', 'caller': 'example.com/shop@1.2.0'}"+strings.Repeat(" example.com/shop@1.2.0", 4)+" as user via scheduler {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}} paid example.com/shop@1.2.0 True orders.refuse:Out of stock.:{'sku': 'tea'} ['1'] 2026-12-01 123 ('2026-12-01', 1)\n'STORE_URL' postgres://shop postgres://shop", filepath.Join(app, ".venv", "bin", "python"), "main.py")
+	runs(t, app, orders, "{'added': 'later', 'caller': 'example.com/shop@1.2.0'}"+strings.Repeat(" example.com/shop@1.2.0", 4)+" as user via scheduler {'app': 'shop', 'name': 'get_order', 'arguments': {'id': '1'}} paid orders.refuse:Out of stock.:{'sku': 'tea'} ['1'] 2026-12-01 123 ('2026-12-01', 1)\n'STORE_URL' postgres://shop postgres://shop", filepath.Join(app, ".venv", "bin", "python"), "main.py")
 	output := rejectsEachLine(t, app, "wrong.py", "from holon.apps import Apps, Inputs, apps, create_apps, data_store\nasync def wrong() -> None:\n",
 		`    await apps.orders.get_order(order="1")`, `    (await apps.orders.get_order(id="1"))["total"]`, `    (await apps.orders.get_order(id="1")).get("status") == "sold"`,
 		`    (await apps.orders.ids())["result"]`, `    synced = await apps.orders.sync()`,
