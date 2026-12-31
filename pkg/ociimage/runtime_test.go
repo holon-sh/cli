@@ -63,7 +63,7 @@ func TestAdaptRuntimeEntrypoints(t *testing.T) {
 				layerMediaType: ocispec.MediaTypeImageLayerGzip,
 			}
 			var checked sync.Map
-			err := AdaptRuntime(t.Context(), store, img, AdaptOptions{Origin: origin, Source: "registry.example/app@" + layerDesc.Digest.String(), CheckedLayers: &checked, Bridges: bridges})
+			err := AdaptRuntime(t.Context(), store, img, AdaptOptions{Origin: origin, CheckedLayers: &checked, Bridges: bridges})
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("AdaptRuntime err = %v, wantErr = %t", err, tc.wantErr)
 			}

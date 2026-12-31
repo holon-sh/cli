@@ -525,10 +525,7 @@ func shipApps(ctx context.Context, apps []manifestApp, upload *imageUpload) erro
 					return image, fmt.Errorf("import %s: %w", app.Name, err)
 				}
 				if app.resolved.stdio {
-					opts := ociimage.AdaptOptions{
-						Origin: upload.manager.baseURL, Source: repository.Reference.String() + "@" + image.Digest.String(),
-						CheckedLayers: &checkedLayers, Bridges: bridges,
-					}
+					opts := ociimage.AdaptOptions{Origin: upload.manager.baseURL, CheckedLayers: &checkedLayers, Bridges: bridges}
 					image, err = ociimage.Rewrite(ctx, repository, image, func(c *ociimage.Image) error {
 						return ociimage.AdaptRuntime(ctx, repository, c, opts)
 					})
