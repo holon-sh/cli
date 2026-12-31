@@ -54,7 +54,7 @@ type manifestSpec struct {
 	discovers         bool
 	startDir          string // where the search for file began; empty if a file was named
 	watchManifestDirs []string
-	defaultApp        string
+	defaultApps       []manifest.App
 	implicitApps      bool
 	sources           []manifestApp
 	read              map[string]string // the digest of the source that each app declared itself from
@@ -149,8 +149,10 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 	if err := p.discover(names); err != nil {
 		return nil, err
 	}
-	if p.implicitApps = len(args) == 0; p.implicitApps && p.defaultApp != "" {
-		names = []string{p.defaultApp}
+	if p.implicitApps = len(args) == 0; p.implicitApps {
+		for _, app := range p.defaultApps {
+			names = append(names, app.Name)
+		}
 	}
 	for _, name := range names {
 		if _, err := p.app(name); err != nil {
