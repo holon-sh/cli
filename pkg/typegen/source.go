@@ -98,6 +98,10 @@ type Consumer struct {
 	Sources      []Source
 }
 
+func (c Consumer) calls() bool {
+	return c.Descriptor != nil && len(c.Descriptor.Requires)+len(c.Descriptor.Bindings) > 0
+}
+
 type PackageJSON struct {
 	Name, Version, Main                                                   string
 	Scripts                                                               map[string]string

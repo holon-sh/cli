@@ -1743,13 +1743,16 @@ func acquireLocks(consumers []Consumer, suffixes ...string) (func(), error) {
 	if err = os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	paths := map[string]bool{}
+	paths := map[string]Consumer{}
 	for _, c := range consumers {
 		real, err := filepath.EvalSymlinks(c.Dir)
 		if err != nil {
 			return nil, err
 		}
-		paths[real] = true
+		if other, taken := paths[real]; taken && (other.calls() || c.calls()) {
+			return nil, fmt.Errorf("%s and %s are both in %s, which keeps the clients of one app: give each app its own folder", other.Name, c.Name, real)
+		}
+		paths[real] = c
 	}
 	var locks []*flock.Flock
 	release := func() {

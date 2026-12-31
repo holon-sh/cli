@@ -483,7 +483,7 @@ func lockSources(manifest manifestSpec) (func(), error) {
 	var consumers []typegen.Consumer
 	for _, app := range manifest.Apps {
 		if app.Path != "" {
-			consumers = append(consumers, typegen.Consumer{Name: app.Name, Dir: app.Path})
+			consumers = append(consumers, typegen.Consumer{Name: app.Name, Dir: app.Path, Descriptor: app.resolved.descriptor})
 		}
 	}
 	return typegen.AcquireLocks(consumers)

@@ -862,6 +862,13 @@ func TestDevStartsTheNamedEntry(t *testing.T) {
 	})
 }
 
+func TestDevRefusesACallerThatSharesItsFolder(t *testing.T) {
+	withReload(t, true, nil, func(t *testing.T, f *reloadFixture) {
+		f.save(map[string]string{manifestFileName: alphaManifest + "- name: beta\n  path: ./alpha/beta.py\n", "alpha/beta.py": ""}, "beta: ready")
+		f.save(map[string]string{"alpha/beta.py": "# " + answering("beta", `"requires":{"linear":{}}`) + "\n"}, "manifest: alpha and beta are both in "+filepath.Join(f.root, "alpha"))
+	})
+}
+
 func TestDevLeavesInstalledDependenciesOut(t *testing.T) {
 	installed := func(version string) map[string]string {
 		return map[string]string{"alpha/.venv/lib/mcp.py": version, "alpha/node_modules/left-pad/index.js": version, "alpha/web/node_modules/left-pad/index.js": version}

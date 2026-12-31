@@ -622,6 +622,12 @@ func TestAppsOfOneFolder(t *testing.T) {
 	if client := testfiles.Read(t, shop, "generated/holon-sh/tools/worker/index.d.mts"); !strings.Contains(client, "work:") {
 		t.Errorf("client of worker = %s", client)
 	}
+	for _, calls := range []string{`"requires":{"gate":{}}`, `"bindings":["gate"]`} {
+		testfiles.Write(t, both, map[string]string{"worker.py": serverOf("worker", calls)})
+		for _, dir := range []string{root, both} {
+			runFails(t, "gate and worker are both in "+both+", which keeps the clients of one app: give each app its own folder", "check", dir)
+		}
+	}
 }
 
 func TestCheckOfANamedEntry(t *testing.T) {
