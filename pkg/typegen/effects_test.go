@@ -51,7 +51,7 @@ func (s Saga) Back(ctx context.Context) error {
 }
 
 func Refund(ctx context.Context) error {
-	_, err := ledger.Client{}.RefundAll(ctx, ledger.RefundAllInput{Id: "1"})
+	_, err := ledger.Client{}.RefundAll(ctx, ledger.RefundAllInput{ID: "1"})
 	return err
 }
 `,
@@ -79,15 +79,15 @@ var app = holon.NewApp(holon.AppConfig{Name: "com.example/shop", Version: "1.0.0
 var client ledger.Client
 
 func place(ctx context.Context, _ in) error {
-	if _, err := (ledger.Client{}).Charge(ctx, ledger.ChargeInput{Id: "1"}); err != nil {
+	if _, err := (ledger.Client{}).Charge(ctx, ledger.ChargeInput{ID: "1"}); err != nil {
 		return undo.Saga{}.Back(ctx)
 	}
-	_, err := ledger.Client{}.Unknown(ctx, ledger.UnknownInput{Id: "1"})
+	_, err := ledger.Client{}.Unknown(ctx, ledger.UnknownInput{ID: "1"})
 	return err
 }
 
 func start(ctx context.Context, _ in) (job, error) {
-	_, err := ledger.Client{}.StartRefundAll(ctx, ledger.RefundAllInput{Id: "1"})
+	_, err := ledger.Client{}.StartRefundAll(ctx, ledger.RefundAllInput{ID: "1"})
 	return job{}, err
 }
 
@@ -98,13 +98,13 @@ func show(ctx context.Context, _ in) (string, error) {
 }
 
 func look(ctx context.Context, client ledger.Client) error {
-	_, err := client.Look(ctx, ledger.LookInput{Id: "1"})
+	_, err := client.Look(ctx, ledger.LookInput{ID: "1"})
 	return err
 }
 
 func resetWith(client ledger.Client) func(context.Context, in) (string, error) {
 	return func(ctx context.Context, _ in) (string, error) {
-		_, err := client.RefundAll(ctx, ledger.RefundAllInput{Id: "1"})
+		_, err := client.RefundAll(ctx, ledger.RefundAllInput{ID: "1"})
 		return "", err
 	}
 }
@@ -114,7 +114,7 @@ func tidy(ctx context.Context, of in) error {
 }
 
 func peek(ctx context.Context, of in) (string, error) {
-	_, err := ledger.Client{}.Charge(ctx, ledger.ChargeInput{Id: "1"})
+	_, err := ledger.Client{}.Charge(ctx, ledger.ChargeInput{ID: "1"})
 	return "", err
 }
 
@@ -417,7 +417,7 @@ func (fake) Tidy(context.Context, wish) error         { return nil }
 var tidy, _ = tidier(fake{}), unlike{}
 
 func (real) Clear(ctx context.Context) error {
-	_, err := ledger.Client{}.RefundAll(ctx, ledger.RefundAllInput{Id: "1"})
+	_, err := ledger.Client{}.RefundAll(ctx, ledger.RefundAllInput{ID: "1"})
 	return err
 }
 func (fake) Clear(context.Context) error { return nil }
