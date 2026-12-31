@@ -37,6 +37,7 @@ import (
 	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/cli/pkg/tooling"
+	"github.com/holon-sh/cli/tooling/python"
 	"github.com/holon-sh/om"
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/hookartifact"
@@ -59,8 +60,12 @@ const (
 	readingHint  = "holon starts the app to read what it declares, without its environment and secrets. Connect to other services when a function runs, not before. If the project only calls apps, give its entry another name than app or server."
 )
 
-//go:embed tsc.cjs
-var tscScript string
+var (
+	//go:embed tsc.cjs
+	tscScript string
+	//go:embed functions.cjs
+	functionsScript string
+)
 
 type (
 	Finding     = flong.Finding
@@ -277,7 +282,8 @@ func HookFiles(dir, language string) []string {
 	return files
 }
 
-func CheckArgs(spec CheckSpec) []string {
+// checkArgs returns the arguments of the type checker, which may write to the directory cache.
+func checkArgs(spec CheckSpec, cache string) []string {
 	if spec.Language == "go" {
 		return []string{"vet", "-trimpath", "./..."}
 	}
@@ -289,7 +295,7 @@ func CheckArgs(spec CheckSpec) []string {
 		if spec.PythonExecutable != "" {
 			args = append(args, "--python-executable", spec.PythonExecutable)
 		}
-		args = append(args, "--no-incremental", "--cache-dir", os.DevNull, "--check-untyped-defs", "--explicit-package-bases", "--exclude", `/(\.venv|venv|node_modules)/`, cmp.Or(spec.Entry, "."))
+		args = append(args, "--no-incremental", "--export-ref-info", "--no-sqlite-cache", "--cache-dir", cache, "--check-untyped-defs", "--strict-equality", "--explicit-package-bases", "--exclude", `/(\.venv|venv|node_modules)/`, cmp.Or(spec.Entry, "."))
 		return append(args, spec.Extra...)
 	}
 	if spec.HasConfig && len(spec.Extra) > 0 {
@@ -301,6 +307,40 @@ func CheckArgs(spec CheckSpec) []string {
 		args = append(args, spec.Extra...)
 	}
 	return args
+}
+
+// RunCheck checks the app in dir with program, which runs the type checker of its language: first its types, and then that
+// no function calls what does more than it declares.
+func RunCheck(ctx context.Context, dir, program string, spec CheckSpec, env []string, stdout, stderr io.Writer) error {
+	cache, err := os.MkdirTemp("", "holon-check-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(cache)
+	if err := commandenv.RunStreaming(ctx, dir, program, checkArgs(spec, cache), env, stdout, stderr); err != nil {
+		return err
+	}
+	if spec.Language == "go" {
+		module, err := loadGoModule(ctx, dir, program, env, stderr)
+		if err != nil {
+			return err
+		}
+		return errors.Join(module.checkArguments(stdout), checkEffects(module.functions(), stdout))
+	}
+	reader := []string{"-e", functionsScript}
+	if spec.Language == "python" {
+		// The type checker may run on an older Python, which can't parse the app.
+		program, reader = cmp.Or(spec.PythonExecutable, program), []string{"-P", "-c", python.Functions, cache}
+	}
+	var printed bytes.Buffer
+	if err := commandenv.RunStreaming(ctx, dir, program, reader, env, &printed, stderr); err != nil {
+		return err
+	}
+	var functions []*function
+	if err := json.Unmarshal(printed.Bytes(), &functions); err != nil {
+		return err
+	}
+	return checkEffects(functions, stdout)
 }
 
 type interpreter struct{ program, permFlag string }
@@ -869,7 +909,7 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 			}
 			program = found.program
 		}
-		if err := commandenv.RunStreaming(ctx, dir, program, CheckArgs(CheckSpec{Language: language, Extra: extra, HasConfig: true}), append(os.Environ(), hermetic...), o.Stdout, o.Stderr); err != nil {
+		if err := RunCheck(ctx, dir, program, CheckSpec{Language: language, Extra: extra, HasConfig: true}, append(os.Environ(), hermetic...), o.Stdout, o.Stderr); err != nil {
 			return fmt.Errorf("%s does not type-check against its typed contracts: %w", filepath.Base(dir), err)
 		}
 	}
