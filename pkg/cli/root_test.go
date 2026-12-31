@@ -620,6 +620,11 @@ func TestAppsOfOneFolder(t *testing.T) {
 			runFails(t, "gate and worker are both in "+both+", which keeps the clients of one app: give each app its own folder", "check", dir)
 		}
 	}
+	testfiles.Write(t, root, map[string]string{
+		"holon.yaml":   "apps:\n- {name: cache, path: store}\n- {name: db, path: store}\n- {name: gate, path: both/gate.py}\n- {name: worker, path: both/worker.py}\n",
+		"both/gate.py": serverOf("gate", `"bindings":["cache","db"]`), "both/worker.py": serverOf("worker", `"bindings":["db","cache"]`), "store/server.py": bindingServer,
+	})
+	run(t, false, "check", root)
 }
 
 func TestCheckOfANamedEntry(t *testing.T) {
