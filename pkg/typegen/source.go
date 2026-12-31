@@ -213,7 +213,7 @@ func SourceEntry(root string) (string, error) {
 			return "", fmt.Errorf("server entry must be a regular file: %s", p)
 		}
 		if entry != "" {
-			return "", fmt.Errorf("keep exactly one server entry (found %s and %s): rename the helper, or name the entry in the app's path, as in path: ./%[2]s in holon.yaml", entry, name)
+			return "", fmt.Errorf("keep exactly one server entry (found %s and %s): rename the helper, or name the entry in the app's path in holon.yaml", entry, name)
 		}
 		entry = name
 	}

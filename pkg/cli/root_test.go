@@ -593,7 +593,7 @@ func TestAnAppNamesOneOfTwoEntries(t *testing.T) {
 		"orders/server.py": "from app import name\n" + strings.Replace(pythonServer, "'example.com/orders'", "name", 1),
 	})
 	for _, dir := range []string{root, orders, shop} {
-		runFails(t, "(found app.py and server.py): rename the helper, or name the entry in the app's path, as in path: ./server.py in holon.yaml", "check", dir)
+		runFails(t, "(found app.py and server.py): rename the helper, or name the entry in the app's path in holon.yaml", "check", dir)
 	}
 	testfiles.Write(t, root, map[string]string{"holon.yaml": "apps:\n- {name: orders, path: orders/server.py}\n- {name: shop, path: shop}\n"})
 	for _, dir := range []string{root, orders, shop} {
