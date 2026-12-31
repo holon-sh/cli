@@ -263,6 +263,9 @@ import (
 
 var _ json.RawMessage // the type of a value may need the package
 
+// `+goAnnotations+` is what the app says that its tools do. holon check reads it.
+var `+goAnnotations+` = {{literal .Annotations}}
+
 // Connect opens a Client for the {{.Alias}} dependency.
 func Connect(ctx context.Context, opts ...holon.ConnectOption) (*Client, error) {
 	session, err := holon.Connect(ctx, {{literal .Alias}}, opts...)
@@ -535,7 +538,8 @@ func (s slotFiles) goClient(pkg, alias string, contract *Contract) error {
 		Package, Alias                  string
 		NeedVoid                        bool
 		Unwrapped, Tasks, Reads, Events []goFunction
-	}{Package: client.Name.Name, Alias: alias}
+		Annotations                     string
+	}{Package: client.Name.Name, Alias: alias, Annotations: encoded(toolAnnotations(contract))}
 
 	toolMethodNames := map[string]bool{}
 	for _, t := range contract.Tools {
