@@ -42,7 +42,7 @@ app := holon.NewApp(holon.AppConfig{
 })
 ```
 
-Its settings, egress and icons go there too. An app made with another MCP SDK declares the same in the capability extension `sh.holon/app`.
+Its settings, egress and icons go there too. An app made with another MCP SDK declares the same in the capability extension `sh.holon/app`, except for its icons, which are in MCP's `serverInfo`.
 
 Write `Requires` and `Bindings` of a Go app with constants. The app does not compile without the clients of those apps, so `holon` first reads the two from its source.
 
