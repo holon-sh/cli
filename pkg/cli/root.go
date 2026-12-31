@@ -291,9 +291,11 @@ func consumer(ctx context.Context, name, dir string, paths map[string]typegen.Pa
 	app := name != "" || typegen.RunsFromSource(dir)
 	name = cmp.Or(name, filepath.Base(dir))
 	for _, arg := range servers {
-		if source, err := typegen.ParseSource(arg); err == nil {
-			options.Sources = append(options.Sources, source)
+		source, err := typegen.ParseSource(arg)
+		if err != nil {
+			return typegen.Consumer{}, fmt.Errorf("%s: %w", arg, err)
 		}
+		options.Sources = append(options.Sources, source)
 	}
 	c, err := appConsumer(ctx, name, dir, paths, app, options)
 	switch {
@@ -304,18 +306,15 @@ func consumer(ctx context.Context, name, dir string, paths map[string]typegen.Pa
 	}
 	named, declared := false, c.Sources
 	c.Sources = nil
-	for _, arg := range servers {
-		source, err := typegen.ParseSource(arg)
+	for i, source := range options.Sources {
 		path, isPath := source.Server.(typegen.Path)
 		replaces := func(d typegen.Source) bool { return d.Alias == source.Alias }
 		own := isPath && clientutil.PathInside(path.Dir, c.Dir) && !typegen.ContractOnly(path.Dir) && !slices.ContainsFunc(declared, replaces)
 		switch {
-		case err != nil:
-			return typegen.Consumer{}, fmt.Errorf("%s: %w", arg, err)
 		case !own:
 			c.Sources, declared = append(c.Sources, source), slices.DeleteFunc(declared, replaces)
 		case named:
-			return typegen.Consumer{}, fmt.Errorf("%s: a project has one own server", arg)
+			return typegen.Consumer{}, fmt.Errorf("%s: a project has one own server", servers[i])
 		default:
 			c.Server, c.Alias, named = path, source.Alias, true
 		}
