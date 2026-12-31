@@ -627,6 +627,24 @@ func TestAppsOfOneFolder(t *testing.T) {
 	run(t, false, "check", root)
 }
 
+func TestAnAppWithAppsInItsFolder(t *testing.T) {
+	for entry, path := range map[string]string{"main.py": "orders/main.py", "server.py": "orders"} {
+		t.Run(entry, func(t *testing.T) {
+			root := tempDir(t)
+			testfiles.Write(t, root, map[string]string{
+				"holon.yaml":            "apps:\n- {name: orders, path: " + path + "}\n",
+				"orders/pyproject.toml": pythonProject, "orders/" + entry: pythonServer,
+				"orders/child/pyproject.toml": pythonProject, "orders/child/server.py": pythonServer,
+			})
+			for _, dir := range []string{root, filepath.Join(root, "orders")} {
+				if out := run(t, false, "check", dir); !strings.Contains(out, "orders: read: ") || strings.Contains(out, "child: ") {
+					t.Errorf("check of %s printed %q", dir, out)
+				}
+			}
+		})
+	}
+}
+
 func TestCheckOfANamedEntry(t *testing.T) {
 	python := map[string]string{"pyproject.toml": pythonProject}
 	golang := map[string]string{"go.mod": testfiles.Read(t, "../..", "go.mod"), "go.sum": testfiles.Read(t, "../..", "go.sum")}
