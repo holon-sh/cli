@@ -1,7 +1,11 @@
 package appcheck
 
 import (
+	"errors"
+	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -42,5 +46,44 @@ func TestInImage(t *testing.T) {
 				t.Fatalf("%q, want the Python version of the app's environment", args)
 			}
 		})
+	}
+}
+
+func TestRunKeepsNothingOfTheAppInItsCache(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil || exec.Command(python, "-m", "mypy", "--version").Run() != nil {
+		t.Skip("mypy is not installed")
+	}
+	version, err := exec.Command(python, "-c", "import sys; print('%d.%d' % sys.version_info[:2])").Output()
+	testfiles.OK(t, err)
+	dir, cache := t.TempDir(), t.TempDir()
+	check := func(version, server, helper string) error {
+		testfiles.Write(t, dir, map[string]string{"server.py": server, "helper.py": helper})
+		var out strings.Builder
+		spec := Spec{Language: "python", Entry: "server.py", PythonExecutable: python, PythonVersion: version, Cache: cache}
+		err := Run(t.Context(), dir, python, spec, nil, &out, &out)
+		if err != nil {
+			err = fmt.Errorf("%w: %s", err, &out)
+		}
+		return err
+	}
+	current := strings.TrimSpace(string(version))
+	const uses, helper = "from helper import helper\n\nx: int = helper()\n", "def helper() -> int:\n    a = 1\n    return a\n"
+	testfiles.OK(t, check(current, uses, helper))
+	if err, refused := check(current, uses, strings.ReplaceAll(helper, "int", "str")), Refusal(""); !errors.As(err, &refused) || refused != "mypy found errors" {
+		t.Fatalf("check = %v, want a refusal", err)
+	}
+	testfiles.OK(t, check(current, uses, helper))
+	testfiles.OK(t, check(current, "x = 1\n", "def ("))
+	testfiles.OK(t, check("3.13", uses, helper))
+}
+
+func TestRunTellsAKilledCheckerFromARefusal(t *testing.T) {
+	bin := t.TempDir()
+	testfiles.Write(t, bin, map[string]string{"go": "#!/bin/sh\nkill -9 $$\n"})
+	testfiles.OK(t, os.Chmod(filepath.Join(bin, "go"), 0o755))
+	err := Run(t.Context(), t.TempDir(), filepath.Join(bin, "go"), Spec{Language: "go"}, nil, io.Discard, io.Discard)
+	if _, refused := errors.AsType[Refusal](err); err == nil || refused {
+		t.Fatalf("check = %v, want an error that is no refusal", err)
 	}
 }

@@ -148,7 +148,7 @@ func (m goModule) checkArguments(stdout io.Writer) error {
 				}
 				for _, field := range leftOut(literal, source.info.TypeOf(literal), inputs) {
 					fmt.Fprintf(stdout, "%s: missing argument %s, which %s requires\n", m.at(p, literal.Pos()), field.Name(), field.Pkg().Name())
-					refused = errors.New("missing arguments")
+					refused = Refusal("missing arguments")
 				}
 			}
 		}

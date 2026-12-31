@@ -290,7 +290,7 @@ type heldSource struct {
 	page                      bool   // whether the pod was asked for the page
 	mount                     string // where the pod was asked to serve it
 	files, pageFiles, started string
-	refused                   error // why holon deploy would refuse what the pod runs
+	refused                   error // what the pod says is wrong with it, though it runs
 }
 
 type sessionRead struct {
@@ -627,7 +627,8 @@ func (d *devLoop) sync(ctx context.Context) error {
 			restarted, err := worker.build(ctx, app)
 			return func() {
 				delete(d.sent, app.Name)
-				if sent, ok := worker.sent[app.Name]; ok {
+				sent, runs := worker.sent[app.Name]
+				if runs {
 					d.sent[app.Name] = sent
 				}
 				if contract, read := worker.contracts[app.Name]; read && record(app.Name, contract) {
@@ -643,7 +644,7 @@ func (d *devLoop) sync(ctx context.Context) error {
 					d.dirty[name] = true
 				}
 				for _, user := range d.manifest.Apps {
-					if err == nil && (d.failed[user.Name] != nil || busy[user.Name]) && slices.Contains(user.uses(), app.Name) {
+					if runs && (d.failed[user.Name] != nil || busy[user.Name]) && slices.Contains(user.uses(), app.Name) {
 						again(user.Name, allTurns)
 					}
 				}
@@ -886,13 +887,15 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	if err != nil {
 		if targets, _ := typegen.DeclaredTargets(userDir); own == d.contracts[app.Name].served && opts.page && opts.mount == "" && last.started != fp && slices.Contains(targets, typegen.TargetUI) {
 			_, alone := d.reloadApp(ctx, app, nil)
-			err = cmp.Or(alone, err)
+			if _, runs := d.sent[app.Name]; !runs {
+				err = alone
+			}
 		}
 		return !pageOnly, err
 	}
 	next.refused = nil
 	if reply.Error != "" {
-		next.refused = &httpError{Message: "runs, but holon deploy would refuse it: " + reply.Error, Output: reply.Output}
+		next.refused = &httpError{Message: reply.Error, Output: reply.Output}
 	}
 	d.sent[app.Name] = next
 	_, _ = io.WriteString(d.output.logs(), reply.Output)
@@ -1023,9 +1026,8 @@ func listSource(userRoot, genRoot string) (map[string]sourceFile, error) {
 }
 
 func digestSource(ctx context.Context, files map[string]sourceFile, page []string) (app, pageFiles string, err error) {
-	pageMatcher, pErr := patternmatcher.New(page)
-	typeMatcher, tErr := patternmatcher.New(typegen.TypeOnly)
-	if err = cmp.Or(pErr, tErr); err != nil {
+	pageMatcher, err := patternmatcher.New(page)
+	if err != nil {
 		return "", "", err
 	}
 	buf := copyBufPool.Get().(*[32 << 10]byte)
@@ -1050,14 +1052,6 @@ func digestSource(ctx context.Context, files map[string]sourceFile, page []strin
 			}
 			file.held = "sha256:" + hex.EncodeToString(fileHash.Sum(sum[:0]))
 			files[name] = file
-		}
-		if file.generated {
-			if skip, err := typeMatcher.MatchesOrParentMatches(name); err != nil || skip {
-				if err != nil {
-					return "", "", err
-				}
-				continue
-			}
 		}
 		inPage, err := pageMatcher.MatchesOrParentMatches(name)
 		if err != nil {

@@ -141,7 +141,11 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		writeJSON(w, json.RawMessage(contractWith(string(running.files["tools.py"]))))
+		contract := contractWith(string(running.files["tools.py"]))
+		if field := running.files["field.txt"]; field != nil {
+			contract = strings.Replace(contract, `{"type":"object"}`, `{"type":"object","properties":{"`+string(field)+`":{"type":"string"}}}`, 1)
+		}
+		writeJSON(w, json.RawMessage(contract))
 	}, protocol.ToolGetAppContract)
 	session := func() protocol.SessionResponse {
 		condition := protocol.Condition{Type: protocol.ConditionReady, Status: "True", Reason: "Ready"}
@@ -265,7 +269,7 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 		f.running[sent.App] = sent
 		reply := runtimecontract.SyncReply{Digest: sent.Digest, Output: installed}
 		if f.refuses != nil && f.refuses(sent) {
-			reply.Error, reply.Output = "type check: missing arguments", "server.py:3:1: missing argument cabin\n"
+			reply.Error, reply.Output = "runs, but holon deploy would refuse it", "server.py:3:1: missing argument cabin\n"
 		}
 		writeJSON(w, reply)
 	})
@@ -1198,7 +1202,7 @@ func TestDevRetriesAnAppThatFailsWhileOneItUsesRestarts(t *testing.T) {
 }
 
 func TestDevReportsWhatDeployWouldRefuse(t *testing.T) {
-	const refused = "alpha: failed: runs, but holon deploy would refuse it: type check: missing arguments\n  server.py:3:1: missing argument cabin\n"
+	const refused = "alpha: failed: runs, but holon deploy would refuse it\n  server.py:3:1: missing argument cabin\n"
 	t.Run("after only an app that it calls changes", func(t *testing.T) {
 		withReload(t, true, []map[string]string{callerApp("alpha", "beta"), pythonApp("beta", "beta", ""), {manifestFileName: alphaManifest + betaApp, "beta/tools.py": "first"}}, func(t *testing.T, f *reloadFixture) {
 			f.update(func() {
@@ -1224,6 +1228,37 @@ func TestDevReportsWhatDeployWouldRefuse(t *testing.T) {
 				t.Fatalf("a new tool sent %d sources: %q", len(sent), f.stderr.String())
 			}
 		})
+	})
+}
+
+func TestDevRetriesTheCallersOfAnAppThatDeployWouldRefuse(t *testing.T) {
+	withReload(t, true, []map[string]string{callerApp("alpha", "beta"), pythonApp("beta", "beta", ""), {manifestFileName: alphaManifest + betaApp}}, func(t *testing.T, f *reloadFixture) {
+		works := false
+		f.update(func() {
+			f.runs = func(s sentSource) bool { works = works || s.App == "beta" && s.files["fixed.py"] != nil; return works }
+			f.refuses = func(s sentSource) bool { return s.App == "beta" }
+		})
+		f.save(map[string]string{"alpha/tools.py": "second"}, "alpha: failed")
+		f.save(map[string]string{"beta/fixed.py": ""}, "alpha: ready")
+	})
+}
+
+func TestDevChecksAgainWhenOnlyDeclarationsChange(t *testing.T) {
+	withReload(t, true, []map[string]string{callerApp("alpha", "linear"), {
+		"beta/server.ts": "import { apps } from \"#holon-sh\";\nimport { McpServer } from \"@modelcontextprotocol/server\";\n", "beta/field.txt": "seat", "beta/tools.py": "first",
+		"beta/package.json": `{"private":true,"dependencies":{"holon-sh":"0.0.1"}}`, manifestFileName: alphaManifest + betaApp,
+	}}, func(t *testing.T, f *reloadFixture) {
+		declares := func(s sentSource, what string) bool {
+			return bytes.Contains(s.files["generated/holon-sh/tools/beta/index.d.mts"], []byte(what))
+		}
+		f.update(func() {
+			f.refuses = func(s sentSource) bool { return s.App == "beta" && !declares(s, "cabin") }
+		})
+		f.save(map[string]string{"beta/field.txt": "cabin"}, "beta: ready")
+		f.watching()
+		if strings.Contains(f.stderr.String(), "failed") {
+			t.Fatalf("stderr=%q", f.stderr.String())
+		}
 	})
 }
 
@@ -1313,7 +1348,7 @@ func TestDevPreDeployHookAndBindings(t *testing.T) {
 		if got := asks(startup, "alpha"); got != "[hook] [page]" {
 			t.Fatalf("alpha startup options = %s", got)
 		}
-		if got := asks(startup, "gamma"); got != "[hook]" {
+		if got := asks(startup, "gamma"); got != "[hook] []" { // the second has the types of its own client
 			t.Fatalf("gamma startup options = %s", got)
 		}
 		f.save(map[string]string{"alpha/tools.py": "second"}, "gamma: ready")

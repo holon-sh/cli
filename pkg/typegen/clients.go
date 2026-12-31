@@ -45,10 +45,6 @@ var (
 		TargetPy: {"holon/apps", "#", flong.TargetPython, "holon.app"},
 		TargetGo: {appcheck.GoClients, "//", flong.TargetGo, GoRuntimeModule + "/files"},
 	}
-	TypeOnly = []string{
-		slots[TargetTS].directory + "/**/" + typeScriptDeclarations,
-		slots[TargetUI].directory + "/**/" + typeScriptDeclarations,
-	}
 	pythonTaken = []string{"with_subject", "using", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield"}
 )
 
