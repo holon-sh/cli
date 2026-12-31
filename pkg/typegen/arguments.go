@@ -158,11 +158,8 @@ func (m goModule) checkArguments(stdout io.Writer) error {
 
 // leftOut names the required fields that literal does not set, if inputs has its type t.
 func leftOut(literal *ast.CompositeLit, t types.Type, inputs map[types.Type]bool) (fields []*types.Var) {
-	if pointer, ok := t.Underlying().(*types.Pointer); ok {
-		t = pointer.Elem() // an element written as {…} in a list of pointers
-	}
-	input, ok := t.Underlying().(*types.Struct)
-	if !ok || !inputs[input] {
+	input := structOf(t)
+	if input == nil || !inputs[input] {
 		return nil
 	}
 	given := map[string]bool{}

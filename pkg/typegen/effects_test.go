@@ -344,12 +344,12 @@ export const rows = app.event({
   poll: async (): Promise<{ id: number }[]> => [],
 });
 `,
-		}, `undo.ts:12:11: wipe's confirm is declared read and calls the-ledger.refund-all, which may be destructive (through refund)
+		}, `undo.ts:12:11: wipe's confirm is declared read and calls the-ledger.refund-all, which may be destructive (through refund, all)
 undo.ts:5:23: place is declared non-destructive and calls the-ledger.refund-all, which may be destructive (through back)
-undo.ts:12:11: tidy is declared non-destructive and calls the-ledger.refund-all, which may be destructive (through refund)
+undo.ts:12:11: tidy is declared non-destructive and calls the-ledger.refund-all, which may be destructive (through refund, all)
 server.ts:37:98: peek is declared read and calls the-ledger.charge, which is not read-only
 server.ts:42:16: start is declared non-destructive and calls the-ledger.refund-all, which may be destructive
-undo.ts:12:11: stop is declared non-destructive and calls the-ledger.refund-all, which may be destructive (through refund)
+undo.ts:12:11: stop is declared non-destructive and calls the-ledger.refund-all, which may be destructive (through refund, all)
 server.ts:52:11: rows is declared read and calls tidy, which is not read-only
 `},
 	} {
@@ -368,8 +368,8 @@ server.ts:52:11: rows is declared read and calls tidy, which is not read-only
 	}
 }
 
-// TestEffectsOfWhatAnAppKeeps checks functions that reach a refund through what the app keeps as it starts, and the names
-// of which begin with bad. The others share code or values with them, and reach none.
+// TestEffectsOfWhatAnAppKeeps checks functions that reach a refund through the app's variables, fields and interfaces, and
+// the names of which begin with bad. The others share code or values with them, and reach none.
 func TestEffectsOfWhatAnAppKeeps(t *testing.T) {
 	t.Parallel()
 	for target, tc := range map[string]struct {
@@ -380,46 +380,122 @@ func TestEffectsOfWhatAnAppKeeps(t *testing.T) {
 
 import (
 	"context"
+	"errors"
+	"maps"
+	"slices"
 
 	ledger "example.com/shop/holon/theledger"
 	holon "github.com/holon-sh/sdk-go"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 type (
 	none  struct{}
-	wish  struct{ Tool string }
 	undo  = func(context.Context) error
+	titled interface {
+		Clear(context.Context) error
+		Title() string
+	}
+	title struct{ store }
 	store interface{ Clear(context.Context) error }
 	real  struct{}
 	fake  struct{}
 	saga  struct {
 		store store
 		steps []undo
-		last  undo
 		made  undo
 		said  error
 	}
 )
 
-// unlike has the method of a tidier with another signature.
+// unlike has only one method of a tidier, and unlikely has another Tidy. refunder is what the app needs of a generated client.
 type (
-	tidier interface{ Tidy(context.Context) error }
-	unlike struct{}
+	tidier interface {
+		Look()
+		Tidy(context.Context, wish) error
+	}
+	wish     struct{}
+	unlike   struct{}
+	unlikely struct{}
+	refunder interface {
+		RefundAll(context.Context, ledger.RefundAllInput) (ledger.RefundAllOutput, error)
+	}
 )
 
-func (unlike) Tidy(ctx context.Context, _ string) error { return real{}.Clear(ctx) }
-func (fake) Tidy(context.Context) error                 { return nil }
+var refunds refunder = ledger.Client{}
 
-var tidy, _ = tidier(fake{}), unlike{}
+// closer is generic, so the type of an argument is known only where it is used.
+type (
+	closer[T any] interface {
+		Close(context.Context, T) error
+	}
+	closing struct{}
+	id      = string
+	wiper   interface {
+		Wipe(context.Context, []id, func(n int)) error
+	}
+	saver       interface{ Save(context.Context, wish) error }
+	box[T any]  struct{}
+	embedded    struct{ box[wish] }
+)
+
+var (
+	wipes wiper = closing{}
+	saves saver = embedded{}
+)
+
+func (closing) Wipe(ctx context.Context, _ []string, _ func(int)) error { return real{}.Clear(ctx) }
+func (box[T]) Save(ctx context.Context, _ T) error                      { return real{}.Clear(ctx) }
+
+func (closing) Close(ctx context.Context, _ string) error { return real{}.Clear(ctx) }
+
+var (
+	closes closer[string] = closing{}
+	queue                 = make(chan undo, 1)
+	sent                  = make(chan undo, 1)
+	nested                = map[string]map[string]undo{"a": {}}
+)
+
+// rows are functions in a table, which has no names of its fields, and order is what a call that refunds returns.
+type (
+	row   struct{ clear, look undo }
+	order struct{ total int }
+)
+
+var (
+	rows   = []row{{real{}.Clear, fake{}.Clear}}
+	totals [1]int
+)
+
+func (order) show() error { return nil }
+
+func refunded(ctx context.Context) order {
+	_ = real{}.Clear(ctx)
+	return order{}
+}
+
+func (unlike) Tidy(ctx context.Context, _ wish) error { return real{}.Clear(ctx) }
+func (unlikely) Tidy(ctx context.Context) error       { return real{}.Clear(ctx) }
+func (unlikely) Look()                                {}
+func (fake) Tidy(context.Context, wish) error         { return nil }
+func (fake) Look()                                    {}
+
+var tidy tidier = fake{}
+
+func (title) Title() string { return "" }
+
+func loaded() func(func(undo, error) bool) {
+	return func(yield func(undo, error) bool) { yield(real{}.Clear, nil) }
+}
+
+func names(of map[string]map[string]undo) []string { return slices.Collect(maps.Keys(of)) }
+
+var wrapped titled = title{real{}}
 
 func (real) Clear(ctx context.Context) error {
 	_, err := ledger.Client{}.RefundAll(ctx, ledger.RefundAllInput{ID: "1"})
 	return err
 }
 func (fake) Clear(context.Context) error { return nil }
-
-func newSaga(s store, last undo) *saga { return &saga{store: s, last: last} }
 
 func making(s store) undo { return func(ctx context.Context) error { return s.Clear(ctx) } }
 
@@ -428,53 +504,75 @@ func retry(ctx context.Context, do undo) error {
 	return do(ctx)
 }
 
-var kept = newSaga(real{}, real{}.Clear)
-
-type CallToolParams struct{ Name int }
-
-func harmless() func(context.Context, none) error {
-	_ = func() undo { return real{}.Clear }
-	_ = CallToolParams{Name: 1}
-	return func(context.Context, none) error { return nil }
-}
+var kept = &saga{store: real{}}
 
 func setUp(ctx context.Context) {
+	nested["a"]["b"] = real{}.Clear
+	_, _ = context.Cause(ctx).(interface{ Timeout() bool })
+	sent <- real{}.Clear
 	kept.steps = append(kept.steps, real{}.Clear)
 	kept.made = making(real{})
 	kept.said = retry(ctx, real{}.Clear)
 }
 
-func (s *saga) badMethod(ctx context.Context, _ none) error { return s.last(ctx) }
-
 func main() {
 	setUp(context.Background())
 	app := holon.NewApp(holon.AppConfig{Name: "com.example/shop", Version: "1.0.0", Description: "A shop."})
-	app.Fn.Read("badMethod", "", holon.Void(kept.badMethod))
 	local := func(ctx context.Context, _ none) error { return real{}.Clear(ctx) }
 	app.Fn.Read("badLocal", "", holon.Void(local))
 	clear := real{}.Clear
 	app.Fn.Read("badCapture", "", holon.Void(func(ctx context.Context, _ none) error { return clear(ctx) }))
-	app.Fn.Read("tidies", "", holon.Void(func(ctx context.Context, _ none) error { return tidy.Tidy(ctx) }))
-	app.Fn.Read("callsHarmless", "", holon.Void(harmless()))
+	app.Fn.Read("tidies", "", holon.Void(func(ctx context.Context, _ none) error { return tidy.Tidy(ctx, wish{}) }))
 	app.Fn.Read("badInterface", "", holon.Void(func(ctx context.Context, _ none) error { return kept.store.Clear(ctx) }))
 	app.Fn.Read("badList", "", holon.Void(func(ctx context.Context, _ none) error { return kept.steps[0](ctx) }))
 	app.Fn.Read("badResult", "", holon.Void(func(ctx context.Context, _ none) error { return kept.made(ctx) }))
-	app.Fn.Read("badName", "", holon.Void(func(ctx context.Context, _ none) error {
-		client, err := ledger.Connect(ctx)
-		if err == nil {
-			_, err = client.Caller.CallTool(ctx, &mcp.CallToolParams{Name: "refund-all"})
-		}
-		return err
-	}))
-	app.Fn.Read("badAnyName", "", holon.Void(func(ctx context.Context, in wish) error {
-		_, err := holon.Remote[int]{Name: in.Tool}.Start(ctx, nil)
+	for _, row := range rows {
+		app.Fn.Read("badRow", "", holon.Void(func(ctx context.Context, _ none) error { return row.clear(ctx) }))
+		app.Fn.Read("looksInRow", "", holon.Void(func(ctx context.Context, _ none) error { return row.look(ctx) }))
+	}
+	for _, each := range []undo{real{}.Clear} {
+		app.Fn.Read("badEach", "", holon.Void(func(ctx context.Context, _ none) error { return each(ctx) }))
+	}
+	queue <- real{}.Clear
+	app.Fn.Read("badQueue", "", holon.Void(func(ctx context.Context, _ none) error { return (<-queue)(ctx) }))
+	app.Fn.Read("badGeneric", "", holon.Void(func(ctx context.Context, _ none) error { return closes.Close(ctx, "") }))
+	app.Fn.Read("badAliased", "", holon.Void(func(ctx context.Context, _ none) error { return wipes.Wipe(ctx, nil, nil) }))
+	app.Fn.Read("badBox", "", holon.Void(func(ctx context.Context, _ none) error { return saves.Save(ctx, wish{}) }))
+	app.Fn.Read("badWrapped", "", holon.Void(func(ctx context.Context, _ none) error { return wrapped.Clear(ctx) }))
+	for _, each := range slices.Backward([]undo{real{}.Clear}) {
+		app.Fn.Read("badBackward", "", holon.Void(func(ctx context.Context, _ none) error { return each(ctx) }))
+	}
+	for each := range maps.Values(map[string]undo{"a": real{}.Clear}) {
+		app.Fn.Read("badValues", "", holon.Void(func(ctx context.Context, _ none) error { return each(ctx) }))
+	}
+	for each, err := range loaded() {
+		app.Fn.Read("badLoaded", "", holon.Void(func(ctx context.Context, _ none) error { return errors.Join(err, each(ctx)) }))
+	}
+	for i := range len(rows) {
+		app.Fn.Read("counts", "", func(context.Context, none) (int, error) { return i, nil })
+	}
+	for _, name := range names(nested) {
+		app.Fn.Read("names", "", func(context.Context, none) (string, error) { return name, nil })
+	}
+	for key := range map[wish]undo{{}: real{}.Clear} {
+		app.Fn.Read("keys", "", func(context.Context, none) (wish, error) { return key, nil })
+	}
+	app.Fn.Read("badNested", "", holon.Void(func(ctx context.Context, _ none) error { return nested["a"]["b"](ctx) }))
+	close(sent)
+	for each := range sent {
+		app.Fn.Read("badSent", "", holon.Void(func(ctx context.Context, _ none) error { return each(ctx) }))
+	}
+	app.Fn.Read("badReceiver", "", holon.Void(func(ctx context.Context, _ none) error { return refunded(ctx).show() }))
+	app.Fn.Read("badTarget", "", func(ctx context.Context, _ none) (int, error) {
+		totals[refunded(ctx).total] = 1
+		return totals[0], nil
+	})
+	app.Fn.Read("badClient", "", holon.Void(func(ctx context.Context, _ none) error {
+		_, err := refunds.RefundAll(ctx, ledger.RefundAllInput{ID: "1"})
 		return err
 	}))
 	app.Fn.Read("retries", "", holon.Void(func(ctx context.Context, _ none) error { return retry(ctx, fake{}.Clear) }))
 	app.Fn.Read("shows", "", func(context.Context, none) (string, error) { return kept.said.Error(), nil })
-	app.Fn.Read("looksByName", "", func(context.Context, none) (string, error) {
-		return (&mcp.CallToolParams{Name: "look"}).Name, nil
-	})
 }
 `}},
 		TargetPy: {pythonApp, map[string]string{"names.py": "from clearing import clear as tidy\n\n__all__ = [\"tidy\"]\n", "clearing.py": `from holon.apps import apps
@@ -483,9 +581,9 @@ func main() {
 async def clear() -> None:
     await apps.the_ledger.refund_all(id="1")
 `, "server.py": `import asyncio
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
-from functools import cached_property
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import Protocol
 
 import names
@@ -515,9 +613,73 @@ class Real(Base):
     pass
 
 
+class Refunds(Protocol):
+    async def refund_all(self, *, id: str) -> object: ...
+
+
+class Closing(Protocol):
+    async def close(self) -> object:
+        return await refund(id="1")
+
+
+class Door(Closing): ...
+
+
+class Quiet:
+    async def quit(self) -> str:
+        return ""
+
+
+class Loud(Quiet):
+    async def quit(self) -> str:
+        return await Real().clear()
+
+
+class Keeping(Protocol):
+    kept: Undo
+
+
+class Kept:
+    kept: Undo
+
+
+@dataclass
+class Made:
+    value: object = field(default_factory=lambda: refund(id="1"))
+
+
+class Cache(Protocol):
+    def get(self, name: str) -> str: ...
+
+    async def clear(self) -> str: ...
+
+
+class Memory:
+    def get(self, name: str) -> str:
+        return name
+
+    async def clear(self) -> str:
+        return ""
+
+
+refunds: Refunds = apps.the_ledger
+quiet: Quiet = Loud()
+kept = Kept()
+keeping: Keeping = kept
+cache: Cache = Memory()
+
+
 class Fake:
     async def clear(self) -> str:
         return ""
+
+    async def tidy(self) -> None:
+        pass
+
+
+class Tidying:
+    async def tidy(self) -> None:
+        await refund(id="1")
 
 
 @dataclass
@@ -537,14 +699,9 @@ labelled = Labelled(Real().clear, "", "label")
 class Saga:
     made: Undo | None = None
 
-    def __init__(self, store: Store, last: Undo) -> None:
+    def __init__(self, store: Store) -> None:
         self.store = store
-        self.last, self.said = last, ""
-        self.steps: list[Undo] = []
-
-    @cached_property
-    def first(self) -> Step:
-        return Step(undo=Real().clear)
+        self.said = ""
 
 
 def making(store: Base) -> Undo:
@@ -559,25 +716,56 @@ async def retry(do: Callable[[], Awaitable[str]]) -> str:
     return await do()
 
 
-by_name = {"clear": Real().clear}
+by_name: dict[str, Undo] = {}
+by_name |= {"clear": Real().clear}
 harmless_by_name = {"fake": Fake().clear}
 step = Step(Real().clear)
-saga = Saga(Real(), Real().clear)
-saga.steps.append(Real().clear)
+saga = Saga(Real())
 
 
-def harmless() -> str:
-    def inner() -> Undo:
-        return Real().clear
+class Order:
+    total = 1
 
-    print(inner)
-    return ""
+    def show(self) -> str:
+        return ""
 
 
-said = harmless()
+class Till:
+    @property
+    def order(self) -> Order:
+        asyncio.ensure_future(Real().clear())
+        return Order()
+
+    @property
+    def paid(self) -> bool:
+        return False
+
+    @paid.setter
+    def paid(self, paid: bool) -> None:
+        asyncio.ensure_future(Real().clear())
+
+
+@contextmanager
+def lending() -> Iterator[Undo]:
+    yield Real().clear
+
+
+with lending() as lent:
+    pass
+
+
+async def refunded() -> Order:
+    await Real().clear()
+    return Order()
+
+
+looped: Undo = Fake().clear
+for looped in [Real().clear]:
+    pass
 
 
 async def set_up() -> None:
+    kept.kept = Real().clear
     saga.made = making(Real())
     saga.said = await retry(Real().clear)
     step.said = await asyncio.wait_for(Real().clear(), 1)
@@ -590,9 +778,69 @@ async def bad_protocol() -> None:
 
 
 @app.fn.read
+async def bad_client() -> None:
+    """Clear."""
+    await refunds.refund_all(id="1")
+
+
+@app.fn.read
+async def bad_default() -> None:
+    """Clear."""
+    await Door().close()
+
+
+@app.fn.read
+async def bad_overridden() -> None:
+    """Clear."""
+    await quiet.quit()
+
+
+@app.fn.read
 async def bad_field() -> None:
     """Clear."""
-    await saga.last()
+    await keeping.kept()
+
+
+@app.fn.read
+async def bad_factory() -> None:
+    """Clear."""
+    Made()
+
+
+@app.fn.read
+async def bad_receiver() -> str:
+    """Clear."""
+    return (await refunded()).show()
+
+
+@app.fn.read
+async def bad_property() -> str:
+    """Clear."""
+    return Till().order.show()
+
+
+@app.fn.read
+async def bad_setter() -> None:
+    """Clear."""
+    Till().paid = True
+
+
+@app.fn.read
+async def bad_lent() -> None:
+    """Clear."""
+    await lent()
+
+
+@app.fn.read
+async def bad_target() -> None:
+    """Clear."""
+    (await refunded()).total = 2
+
+
+@app.fn.read
+async def bad_loop() -> None:
+    """Clear."""
+    await looped()
 
 
 @app.fn.read
@@ -605,13 +853,6 @@ async def bad_dataclass() -> None:
 async def bad_inherited() -> None:
     """Clear."""
     await labelled.undo()
-
-
-@app.fn.read
-async def bad_list() -> None:
-    """Clear."""
-    for each in saga.steps:
-        await each()
 
 
 @app.fn.read
@@ -629,45 +870,27 @@ async def bad_result() -> None:
 
 
 @app.fn.read
-async def bad_getter() -> str:
-    """Clear."""
-    return saga.first.said
-
-
-@app.fn.read
 async def bad_alias() -> None:
     """Clear."""
     await refund.start(id="1")
 
 
 @app.fn.read
-async def bad_task() -> None:
-    """Clear."""
-    await apps.the_ledger.refund_all.task("1").cancel()
-
-
-@app.fn.read
-async def bad_name() -> None:
-    """Clear."""
-    await apps.the_ledger.tools.call("refund-all", {"id": "1"})
-
-
-@app.fn.read
-async def bad_any_name(tool: str) -> None:
-    """Clear."""
-    await apps.the_ledger.tools.call(tool, {"id": "1"})
-
-
-@app.fn.read
-async def bad_getattr(tool: str) -> None:
-    """Clear."""
-    await getattr(apps.the_ledger, tool)(id="1")
-
-
-@app.fn.read
 async def bad_renamed() -> None:
     """Clear."""
     await names.tidy()
+
+
+@app.fn.read
+async def tidies() -> None:
+    """Tidy."""
+    await Fake().tidy()
+
+
+@app.fn.read
+async def clears() -> None:
+    """Clear."""
+    await cache.clear()
 
 
 @app.fn.read
@@ -686,14 +909,13 @@ async def looks_up(name: str) -> None:
 @app.fn.read
 async def shows() -> str:
     """Show."""
-    return saga.said + step.said + said
+    return saga.said + step.said
 
 
 @app.fn.read
-async def looks_by_name() -> str:
+async def looks() -> str:
     """Look."""
-    await apps.the_ledger.tools.call("look", {"id": "1"})
-    return (await apps.the_ledger.refund_all.task("1").status()).status
+    return (await refund.task("1").status()).status
 `}},
 		TargetTS: {typeScriptApp, map[string]string{
 			"package.json": `{"type":"module","dependencies":{"holon-sh":"^0.0.1"},"imports":{"#holon-sh":"./generated/holon-sh/index.mjs"}}`,
@@ -707,27 +929,44 @@ interface Kept { undo: Undo; said?: string }
 const ledger = apps["the-ledger"], refund = ledger["refund-all"];
 class Real { async clear(): Promise<string> { return (await refund({ id: "1" })).id; } }
 class Fake { async clear(): Promise<string> { return ""; } }
+abstract class Closing { abstract close(): Promise<string> }
+class Refunding extends Closing { close(): Promise<string> { return clear(); } }
+const closing: Closing = new Refunding();
 const real = new Real(), clear: Undo = () => real.clear();
+class Order { total = 1; show(): string { return ""; } }
+const refunded = async (): Promise<Order> => { await clear(); return new Order(); };
+class Refunded { value = clear(); }
+class Hidden { #clear(): Promise<string> { return clear(); } run(): Promise<string> { return this.#clear(); } }
+class Outer { get order(): Order { void clear(); return new Order(); } }
+interface Refunds { "refund-all"(input: { id: string }): Promise<unknown> }
+const refunds: Refunds = ledger;
+class Quiet { quit(): Promise<string> { return new Fake().clear(); } }
+class Loud extends Quiet { override quit(): Promise<string> { return clear(); } }
+const quiet: Quiet = new Loud();
+interface Reads { get(name: string): string }
+interface Cache extends Reads { clear(): Promise<string> }
+const cache: Cache = { get: name => name, clear: () => new Fake().clear() };
+interface Invoice { "refund-all"?: string }
+const invoice: Invoice = {};
+interface Named { get action(): Undo }
+class Acting { get action(): Undo { return clear; } }
+const named: Named = new Acting(), totals: number[] = [];
+let looped: Undo = () => new Fake().clear();
+for (const [, each] of Object.entries({ clear })) looped = each;
 class Step { constructor(readonly kept: Kept) {} }
 class Saga {
-  steps: Undo[] = [];
   said = "";
   last?: Undo;
   made?: Undo;
-  constructor(readonly store: Store, private readonly undo: Undo) {}
-  run(): Promise<string> { return this.undo(); }
+  constructor(readonly store: Store) {}
   get first(): Step { return new Step({ undo: clear }); }
-  set all(undo: Undo) { void clear(); }
 }
 const making = (store: Store): Undo => { const later = () => store.clear(); return later; };
 const retry = async (run: Undo): Promise<string> => { await run(); return await run(); };
-const makeSteps = (undo: Undo) => ({ undo, again: () => undo(), done: "", run() { return undo(); } });
-const steps = makeSteps(clear);
 let lazily: Undo | undefined;
 lazily ??= clear;
 const table: Record<string, Undo> = { clear }, byName = new Map([["clear", clear]]), harmless = new Map([["fake", () => new Fake().clear()]]);
-const saga = new Saga(new Real(), clear), step = new Step({ undo: clear }), literal: Store = { clear };
-saga.steps.push(clear);
+const saga = new Saga(new Real()), step = new Step({ undo: clear }), literal: Store = { clear };
 export async function setUp(): Promise<void> {
   saga.last = clear;
   saga.made = making(new Real());
@@ -735,35 +974,30 @@ export async function setUp(): Promise<void> {
   step.kept.said = String(await Promise.all([clear()]));
 }
 export const badInterface = app.fn.read(async (): Promise<void> => { await saga.store.clear(); });
+export const badAbstract = app.fn.read(async (): Promise<void> => { await closing.close(); });
+export const badReceiver = app.fn.read(async (): Promise<string> => (await refunded()).show());
+export const badPrivate = app.fn.read(async (): Promise<void> => { await new Hidden().run(); });
+export const badThroughGetter = app.fn.read(async (): Promise<string> => new Outer().order.show());
+export const badClient = app.fn.read(async (): Promise<void> => { await refunds["refund-all"]({ id: "1" }); });
+export const badOverridden = app.fn.read(async (): Promise<void> => { await quiet.quit(); });
+export const badTarget = app.fn.read(async (): Promise<void> => { totals[(await refunded()).total] = 1; });
+export const badConstructed = app.fn.read(async (): Promise<void> => { new Refunded(); });
+export const badAccessor = app.fn.read(async (): Promise<void> => { await named.action(); });
+export const badLoop = app.fn.read(async (): Promise<void> => { await looped(); });
 export const badLiteral = app.fn.read(async (): Promise<void> => { await literal.clear(); });
-export const badParameter = app.fn.read(async (): Promise<void> => { await saga.run(); });
 export const badField = app.fn.read(async (): Promise<void> => { await saga.last?.(); });
 export const badOptions = app.fn.read(async (): Promise<void> => { const { undo } = step.kept; await undo(); });
-export const badList = app.fn.read(async (): Promise<void> => { for (const each of saga.steps) await each(); });
 export const badTable = app.fn.read(async ({ name }: { name: string }): Promise<void> => { await table[name]?.(); });
 export const badLookup = app.fn.read(async ({ name }: { name: string }): Promise<void> => { await byName.get(name)?.(); });
 export const badResult = app.fn.read(async (): Promise<void> => { await saga.made?.(); });
 export const badGetter = app.fn.read(async (): Promise<void> => { console.log(saga.first.kept); });
-export const badSetter = app.fn.read(async (): Promise<void> => { saga.all = async () => ""; });
 export const badAlias = app.fn.read(async (): Promise<void> => { await refund.start({ id: "1" }); });
-export const badTask = app.fn.read(async (): Promise<void> => { await refund.task("1").cancel(); });
-export const badName = app.fn.read(async (): Promise<void> => { await ledger.tools.call({ name: "refund-all", arguments: { id: "1" } }); });
-export const badAnyName = app.fn.read(async ({ tool }: { tool: "look" | "refund-all" }): Promise<void> => { await ledger.tools.call({ name: tool, arguments: { id: "1" } }); });
-export const badMade = app.fn.read(async (): Promise<void> => { await steps.undo(); });
-export const badMadeClosure = app.fn.read(async (): Promise<void> => { await steps.again(); });
-export const badMadeMethod = app.fn.read(async (): Promise<void> => { await steps.run(); });
 export const badLazily = app.fn.read(async (): Promise<void> => { await lazily?.(); });
-export const badKeyStart = app.fn.read(async ({ tool }: { tool: "refund-all" }): Promise<void> => { await ledger[tool].start({ id: "1" }); });
-export const reads = app.fn.read(async (): Promise<string> => steps.done);
-export const badKey = app.fn.read(async ({ tool }: { tool: "look" | "refund-all" }): Promise<void> => { await ledger[tool]({ id: "1" }); });
 export const retries = app.fn.read(async (): Promise<string> => retry(() => new Fake().clear()));
+export const clears = app.fn.read(async (): Promise<string> => (await cache.clear()) + (invoice["refund-all"] ?? ""));
 export const looksUp = app.fn.read(async ({ name }: { name: string }): Promise<void> => { await harmless.get(name)?.(); });
 export const shows = app.fn.read(async (): Promise<string> => saga.said + step.kept.said);
-export const looksByName = app.fn.read(async ({ tool }: { tool: "look" }): Promise<void> => {
-  await ledger.tools.call({ name: tool, arguments: { id: "1" } });
-  await ledger[tool]({ id: "1" });
-  console.log(await refund.task("1").status());
-});
+export const looks = app.fn.read(async (): Promise<void> => { console.log(refund.prepare({ id: "1" }), await refund.task("1").status()); });
 `}},
 	} {
 		t.Run(target, func(t *testing.T) {
@@ -773,7 +1007,7 @@ export const looksByName = app.fn.read(async ({ tool }: { tool: "look" }): Promi
 			want := map[string]bool{}
 			for name, content := range tc.files {
 				put(t, app, name, content)
-				for _, found := range regexp.MustCompile(`(?m)^(?:async def |export const |\tapp\.Fn\.Read\(")(bad\w+)`).FindAllStringSubmatch(content, -1) {
+				for _, found := range regexp.MustCompile(`(?m)^(?:async def |export const |\t+app\.Fn\.Read\(")(bad\w+)`).FindAllStringSubmatch(content, -1) {
 					want[found[1]] = true
 				}
 			}
