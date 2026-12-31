@@ -209,12 +209,11 @@ func checkoutConsumer(t *testing.T, targets ...string) (Consumer, func(context.C
 
 func TestChanges(t *testing.T) {
 	const (
-		order     = `{"type":"object","properties":{"id":{"type":"string"},"n":{"type":"number","maximum":1.0}},"required":["id","n"],"anyOf":[{"const":{"title":"t"}}]}`
-		annotated = `{"$comment":"c","type":"object","required":["n","id"],"anyOf":[{"title":"c","const":{"title":"t"}}],"properties":{"n":{"maximum":1.0,"type":"number","title":"N"},"id":{"type":"string","description":"The id","examples":["1"]}}}`
-		named     = `{"type":"object","properties":{"id":{"type":"string"},"n":{"type":"number","maximum":1.0},"title":{}},"required":["id","n"],"anyOf":[{"const":{"title":"t"}}]}`
-		untitled  = `{"type":"object","properties":{"id":{"type":"string"},"n":{"type":"number","maximum":1.0}},"required":["id","n"],"anyOf":[{"const":{}}]}`
-		needed    = `{"type":"object","properties":{"id":{"type":"string"},"n":{"type":"number","maximum":1.0},"title":{}},"required":["id","n","title"],"anyOf":[{"const":{"title":"t"}}]}`
-		keyed     = `{"type":"object","additionalProperties":{"type":"string"}}`
+		order     = `{"type":"object","properties":{"id":{"type":"string"},"n":{"type":"number","maximum":1.0,"anyOf":[{"const":{"title":"t"}}]}},"required":["id","n"]}`
+		annotated = `{"$comment":"c","type":"object","required":["n","id"],"properties":{"n":{"maximum":1.0,"type":"number","title":"N","anyOf":[{"title":"c","const":{"title":"t"}}]},"id":{"type":"string","description":"The id","examples":["1"]}}}`
+		named     = `{"type":"object","properties":{"id":{"type":"string"},"n":{"type":"number","maximum":1.0,"anyOf":[{"const":{"title":"t"}}]},"title":{"$ref":"#/$defs/T"}},"required":["id","n"],"$defs":{"T":{}}}`
+		needed    = `{"type":"object","properties":{"id":{"type":"string"},"n":{"type":"number","maximum":1.0,"anyOf":[{"const":{"title":"t"}}]},"title":{}},"required":["id","n","title"]}`
+		untitled  = `{"type":"object","properties":{"id":{"type":"string"},"n":{"type":"number","maximum":1.0,"anyOf":[{"const":{}}]}},"required":["id","n"]}`
 	)
 	held := func(schema string) string { return `{"type":"object","properties":{"order":` + schema + `}}` }
 	contract := func(tools []Tool, resource, input, payload string) *Metadata {
@@ -260,13 +259,25 @@ func TestChanges(t *testing.T) {
 		{"a required argument more", expected, contract([]Tool{get(needed, order), list}, order, order, order), 1},
 		{"a first argument", contract([]Tool{get(`{"type":"object"}`, order)}, order, order, order), contract([]Tool{get(`{"type":"object","properties":{"id":{}}}`, order)}, order, order, order), 0},
 		{"a field more in what a field holds", contract([]Tool{get(order, held(order))}, order, order, order), contract([]Tool{get(order, held(named))}, order, order, order), 1},
-		{"an argument where any key has a type", contract([]Tool{get(keyed, order)}, order, order, order), contract([]Tool{get(keyed[:len(keyed)-1]+`,"properties":{"n":{"type":"number"}}}`, order)}, order, order, order), 1},
 		{"another version", expected, &Metadata{Identity: Identity{"a", "2"}, Schema: expected.Schema}, 0},
-		{"no contract", expected, &Metadata{Identity: expected.Identity}, 1},
-		{"no expected contract", &Metadata{Identity: expected.Identity}, expected, 1},
+		{"a contract that was not read", expected, &Metadata{Identity: expected.Identity}, 0},
 	} {
 		if changes := Changes(tc.expected, tc.published); len(changes) != tc.want {
 			t.Errorf("%s: %q (%d), want %d", tc.name, changes, len(changes), tc.want)
+		}
+	}
+	// An old call may already send n where these accept more than the properties they name.
+	for keywords, want := range map[string]int{
+		`"additionalProperties":false`:              0,
+		`"additionalProperties":{"type":"string"}`:  1,
+		`"patternProperties":{"^n":{}}`:             1,
+		`"allOf":[{"properties":{"n":{}}}]`:         1,
+		`"$ref":"#/$defs/N","$defs":{"N":{}}`:       1,
+		`"unevaluatedProperties":{"type":"string"}`: 1,
+	} {
+		was, now := `{"type":"object",`+keywords+`}`, `{"type":"object","properties":{"n":{"type":"number"}},`+keywords+`}`
+		if changes := Changes(contract([]Tool{get(was, order)}, order, order, order), contract([]Tool{get(now, order)}, order, order, order)); len(changes) != want {
+			t.Errorf("an argument more beside %s: %q, want %d", keywords, changes, want)
 		}
 	}
 }
