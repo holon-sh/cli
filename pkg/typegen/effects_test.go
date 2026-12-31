@@ -511,7 +511,7 @@ async def clear() -> None:
     await apps.the_ledger.refund_all(id="1")
 `, "server.py": `import asyncio
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 import names
@@ -553,7 +553,48 @@ class Closing(Protocol):
 class Door(Closing): ...
 
 
+class Quiet:
+    async def quit(self) -> str:
+        return ""
+
+
+class Loud(Quiet):
+    async def quit(self) -> str:
+        return await Real().clear()
+
+
+class Keeping(Protocol):
+    kept: Undo
+
+
+class Kept:
+    kept: Undo
+
+
+@dataclass
+class Made:
+    value: object = field(default_factory=lambda: refund(id="1"))
+
+
+class Cache(Protocol):
+    def get(self, name: str) -> str: ...
+
+    async def clear(self) -> str: ...
+
+
+class Memory:
+    def get(self, name: str) -> str:
+        return name
+
+    async def clear(self) -> str:
+        return ""
+
+
 refunds: Refunds = apps.the_ledger
+quiet: Quiet = Loud()
+kept = Kept()
+keeping: Keeping = kept
+cache: Cache = Memory()
 
 
 class Fake:
@@ -628,6 +669,7 @@ for looped in [Real().clear]:
 
 
 async def set_up() -> None:
+    kept.kept = Real().clear
     saga.made = making(Real())
     saga.said = await retry(Real().clear)
     step.said = await asyncio.wait_for(Real().clear(), 1)
@@ -649,6 +691,24 @@ async def bad_client() -> None:
 async def bad_default() -> None:
     """Clear."""
     await Door().close()
+
+
+@app.fn.read
+async def bad_overridden() -> None:
+    """Clear."""
+    await quiet.quit()
+
+
+@app.fn.read
+async def bad_field() -> None:
+    """Clear."""
+    await keeping.kept()
+
+
+@app.fn.read
+async def bad_factory() -> None:
+    """Clear."""
+    Made()
 
 
 @app.fn.read
@@ -714,6 +774,12 @@ async def tidies() -> None:
 
 
 @app.fn.read
+async def clears() -> None:
+    """Clear."""
+    await cache.clear()
+
+
+@app.fn.read
 async def retries() -> str:
     """Retry."""
     return await retry(Fake().clear)
@@ -760,6 +826,14 @@ class Hidden { #clear(): Promise<string> { return clear(); } run(): Promise<stri
 class Outer { get order(): Order { void clear(); return new Order(); } }
 interface Refunds { "refund-all"(input: { id: string }): Promise<unknown> }
 const refunds: Refunds = ledger;
+class Quiet { quit(): Promise<string> { return new Fake().clear(); } }
+class Loud extends Quiet { override quit(): Promise<string> { return clear(); } }
+const quiet: Quiet = new Loud();
+interface Reads { get(name: string): string }
+interface Cache extends Reads { clear(): Promise<string> }
+const cache: Cache = { get: name => name, clear: () => new Fake().clear() };
+interface Invoice { "refund-all"?: string }
+const invoice: Invoice = {};
 interface Named { get action(): Undo }
 class Acting { get action(): Undo { return clear; } }
 const named: Named = new Acting(), totals: number[] = [];
@@ -791,6 +865,7 @@ export const badReceiver = app.fn.read(async (): Promise<string> => (await refun
 export const badPrivate = app.fn.read(async (): Promise<void> => { await new Hidden().run(); });
 export const badThroughGetter = app.fn.read(async (): Promise<string> => new Outer().order.show());
 export const badClient = app.fn.read(async (): Promise<void> => { await refunds["refund-all"]({ id: "1" }); });
+export const badOverridden = app.fn.read(async (): Promise<void> => { await quiet.quit(); });
 export const badTarget = app.fn.read(async (): Promise<void> => { totals[(await refunded()).total] = 1; });
 export const badConstructed = app.fn.read(async (): Promise<void> => { new Refunded(); });
 export const badAccessor = app.fn.read(async (): Promise<void> => { await named.action(); });
@@ -805,6 +880,7 @@ export const badGetter = app.fn.read(async (): Promise<void> => { console.log(sa
 export const badAlias = app.fn.read(async (): Promise<void> => { await refund.start({ id: "1" }); });
 export const badLazily = app.fn.read(async (): Promise<void> => { await lazily?.(); });
 export const retries = app.fn.read(async (): Promise<string> => retry(() => new Fake().clear()));
+export const clears = app.fn.read(async (): Promise<string> => (await cache.clear()) + (invoice["refund-all"] ?? ""));
 export const looksUp = app.fn.read(async ({ name }: { name: string }): Promise<void> => { await harmless.get(name)?.(); });
 export const shows = app.fn.read(async (): Promise<string> => saga.said + step.kept.said);
 export const looks = app.fn.read(async (): Promise<void> => { console.log(refund.prepare({ id: "1" }), await refund.task("1").status()); });

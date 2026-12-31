@@ -54,7 +54,8 @@ func (r *goReader) add(id, name string, hints *hints, uses []use) *function {
 // id is the same each time that a package is checked.
 func (r *goReader) id(pos token.Pos) string { return r.Position(pos).String() }
 
-// shape returns what a method of an interface and those that fit it have in common: the name and the types.
+// shape returns what a method of an interface and those that fit it have in common: the name and the types. Each method is a
+// type of its own here, with that as the name of its only member.
 func shape(method *types.Func) string {
 	shape := method.Name()
 	for _, tuple := range []*types.Tuple{method.Signature().Params(), method.Signature().Results()} {
@@ -70,7 +71,7 @@ func shape(method *types.Func) string {
 func (r *goReader) addMethod(info *types.Info, name *ast.Ident, called string, hints *hints, uses []use) {
 	f := r.add(r.id(name.Pos()), called, hints, uses)
 	if method, ok := info.Defs[name].(*types.Func); ok && method.Signature().Recv() != nil {
-		f.Method = shape(method)
+		f.Members = map[string]string{shape(method): f.ID}
 	}
 }
 
@@ -83,9 +84,9 @@ func (r *goReader) named(p *goPackage, info *types.Info, name *ast.Ident) []use 
 	}
 	id := r.id(used.Pos())
 	if method, ok := used.(*types.Func); ok && method.Signature().Recv() != nil && types.IsInterface(method.Signature().Recv().Type()) {
-		if id = shape(method); r.byID[id] == nil {
-			f := r.add(id, method.Name(), nil, nil)
-			f.Method, f.Abstract = id, true
+		if id = shape(method); r.byID["interface "+id] == nil {
+			f := r.add("interface "+id, method.Name(), nil, nil)
+			f.Members, f.Requires = map[string]string{id: id}, []string{id}
 		}
 	}
 	return []use{{ID: id, At: r.at(p, name.Pos())}}

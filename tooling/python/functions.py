@@ -19,6 +19,8 @@ Function = dict[str, Any]
 FunctionDef = ast.FunctionDef | ast.AsyncFunctionDef
 
 functions: dict[str, Function] = {}
+members: defaultdict[str, dict[str, str]] = defaultdict(dict)
+"""The ids of what a class, or a module, has itself, by their names."""
 imported: defaultdict[str, set[str]] = defaultdict(set)
 """The names that an import, in any module, gives another."""
 
@@ -27,44 +29,27 @@ def last(target: str) -> str:
     return target.rpartition(".")[2]
 
 
-def defined(id: str) -> str:
-    """Returns the id of a member where its class has it from. mypy names it by the class it is called on."""
-    owner, _, member = id.rpartition(".")
-    if id not in functions:
-        for base in functions.get(owner, {}).get("bases", ()):
-            if (found := defined(f"{base}.{member}")) in functions:
-                return found
-    return id
+def members_of(id: str) -> dict[str, str]:
+    """Returns the ids of the members of a class by their names, each from the class that has it."""
+    found: dict[str, str] = {}
+    for base in reversed(functions.get(id, {}).get("bases", ())):
+        found |= members_of(base)
+    return found | members.get(id, {})
 
 
 def settle(uses: list[Function]) -> None:
+    """Names each member by the class that has it. mypy names it by the class it is called on."""
     for use in uses:
-        use["id"] = defined(use["id"])
+        owner, _, member = use["id"].rpartition(".")
+        use["id"] = members_of(owner).get(member, use["id"])
         settle(use["of"])
 
 
 def add(id: str, name: str, uses: list[Function]) -> Function:
     function = functions.setdefault(id, {"id": id, "name": name, "uses": []})
     function["uses"] += uses
+    members[id.rpartition(".")[0]][last(id)] = id
     return function
-
-
-def is_described(
-    node: ast.FunctionDef | ast.AsyncFunctionDef, of: ast.ClassDef
-) -> bool:
-    """Whether another class has the code of a method."""
-    given = {
-        last(ast.unparse(each).partition("[")[0])
-        for each in [*of.bases, *node.decorator_list]
-    }
-    return "abstractmethod" in given or (
-        "Protocol" in given
-        and all(
-            isinstance(each, ast.Pass)
-            or isinstance(getattr(each, "value", None), ast.Constant)
-            for each in node.body
-        )
-    )
 
 
 class Module:
@@ -178,27 +163,32 @@ class Module:
                 others = [
                     by for by in node.decorator_list if not self.declare(declared, by)
                 ]
-                if isinstance(within, ast.ClassDef):
-                    abstract = is_described(node, within)
-                    declared |= {"method": name, "abstract": abstract}
                 if not nested or len(others) < len(node.decorator_list):
                     uses = self.names(node.args, *node.body, *others)
                     add(scope, name, uses).update(declared)
                 within = node
             case ast.ClassDef(name=name) if not nested:
                 scope, within = f"{scope}.{name}", node
-                # Python itself calls the methods with names such as __init__.
-                own = [
-                    each
-                    for each in node.body
-                    if isinstance(each, FunctionDef) and each.name.startswith("__")
-                ]
+                # To make one runs its fields, and Python calls the methods with names such as __init__.
+                own: list[ast.AST] = []
+                for each in node.body:
+                    if isinstance(each, FunctionDef) and each.name.startswith("__"):
+                        own.append(each)
+                    elif isinstance(each, ast.Assign | ast.AnnAssign) and each.value:
+                        own.append(each.value)
+                    if isinstance(each, ast.AnnAssign):
+                        field = ast.unparse(each.target)
+                        members[scope][field] = f"{scope}.{field}"
                 bases = [
                     each.value if isinstance(each, ast.Subscript) else each
                     for each in node.bases
                 ]
                 add(scope, name, self.names(*bases, *node.decorator_list, *own)).update(
-                    bases=[id for each in bases for id in self.targets(each)]
+                    bases=[
+                        id
+                        for each in bases
+                        for id in self.targets(each) or [ast.unparse(each)]
+                    ]
                 )
             case (
                 ast.Assign(value=value)
@@ -267,9 +257,8 @@ def tools(clients: dict[str, ast.Module]) -> None:
                 for tool, hints in ast.literal_eval(annotations).items():
                     if method := methods.get(package[1:], {}).get(tool):
                         id = f"holon.apps.Apps.{app}.{method}"
-                        add(id, f"{alias}.{tool}", []).update(
-                            hints=hints, method=method
-                        )
+                        add(id, f"{alias}.{tool}", []).update(hints=hints)
+                        add(id.rpartition(".")[0], alias, []).update(bases=[])
 
 
 def main(cache: Path) -> None:
@@ -281,11 +270,22 @@ def main(cache: Path) -> None:
             module = Module(path, refs)
             module.read(module.tree, name, module.tree)
     tools(clients)
+    described: set[str] = set()
     for function in functions.values():
         if start := function.pop("follows", ""):
             function["hints"] = functions.get(start, {}).get("hints")
         settle(function["uses"])
-    json.dump([*functions.values()], sys.stdout)
+        if "bases" in function:
+            function["members"] = members_of(function["id"])
+        if any(last(base) == "Protocol" for base in function.get("bases", ())):
+            function["requires"] = [*function["members"]]
+            own = [
+                functions[id]
+                for id in members[function["id"]].values()
+                if id in functions
+            ]
+            described |= {each["id"] for each in own if not each["uses"]}
+    json.dump([f for id, f in functions.items() if id not in described], sys.stdout)
 
 
 main(*Path(sys.argv[1]).glob("[0-9]*"))

@@ -17,8 +17,10 @@ type function struct {
 	Hints *hints // of a declared function or a tool
 	Uses  []use
 
-	Method   string // what methods and fields that can stand for each other have in common
-	Abstract bool   // for one that the app only describes, as an interface does: each other with the same Method stands for it
+	// A type, such as a class, an interface or an object, has these too.
+	Members  map[string]string // the IDs of its members and of those it inherits, by their names
+	Bases    []string          // the types that it extends
+	Requires []string          // for an interface: the names of the members that a type needs to fit it
 }
 
 // hints are the [ToolAnnotations] that say what a tool does. One with neither says nothing.
@@ -50,16 +52,38 @@ func (h *hints) effect() int {
 	return destroys
 }
 
+// standIn makes the members of a type count for those of each type that it extends, and of each interface that it fits.
+func standIn(functions []*function, byID map[string]*function) {
+	types := slices.DeleteFunc(slices.Clone(functions), func(f *function) bool { return f.Members == nil })
+	for _, other := range types {
+		for _, t := range types {
+			lacks := func(name string) bool { return t.Members[name] == "" }
+			if !slices.Contains(t.Bases, other.ID) && (other.Requires == nil || slices.ContainsFunc(other.Requires, lacks)) {
+				continue
+			}
+			for name, member := range other.Members {
+				own := byID[t.Members[name]]
+				if own == nil || own.ID == member {
+					continue
+				}
+				if byID[member] == nil {
+					name, _, _ = strings.Cut(name, ";")
+					byID[member] = &function{ID: member, Name: name}
+				}
+				byID[member].Uses = append(byID[member].Uses, use{ID: own.ID})
+			}
+		}
+	}
+}
+
 // checkEffects refuses a declared function that names, itself or through the app's other functions, variables and fields, a
 // function or tool that does more than it declares. This is the only place that has the rule: the SDKs run every call.
 func checkEffects(functions []*function, stdout io.Writer) error {
-	byID, methods := map[string]*function{}, map[string][]use{}
+	byID := map[string]*function{}
 	for _, f := range functions {
 		byID[f.ID] = f
-		if f.Method != "" && !f.Abstract {
-			methods[f.Method] = append(methods[f.Method], use{ID: f.ID})
-		}
 	}
+	standIn(functions, byID)
 	var refused error
 	for _, declared := range functions {
 		if declared.Hints == nil {
@@ -70,11 +94,8 @@ func checkEffects(functions []*function, stdout io.Writer) error {
 		follow = func(uses []use, at string, through []string) {
 			for _, use := range uses {
 				at, named := cmp.Or(use.At, at), byID[use.ID]
-				if named != nil && named.Abstract {
-					follow(methods[named.Method], at, append(slices.Clip(through), named.Name))
-				}
 				switch {
-				case named == nil, named.Abstract && named.Uses == nil && methods[named.Method] == nil:
+				case named == nil:
 					follow(use.Of, at, through)
 				case seen[named.ID]:
 				case named.Hints != nil:

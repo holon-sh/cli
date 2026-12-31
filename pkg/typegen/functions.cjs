@@ -7,7 +7,7 @@ const STORES = ["EqualsToken", "BarBarEqualsToken", "QuestionQuestionEqualsToken
 const HOOKS = ["confirm", "content"], GENERATED = /^(.*\/generated\/holon-sh)\/tools\/([^/]+)\/index\.d\.mts$/;
 
 async function functions(config) {
-  const [{ API, SymbolFlags }, ast] = await Promise.all(["sync", "ast"].map(name => import(pathToFileURL(resolve(`typescript/${name}`)))));
+  const [{ API, SymbolFlags, TypeFlags }, ast] = await Promise.all(["sync", "ast"].map(name => import(pathToFileURL(resolve(`typescript/${name}`)))));
   const api = new API({ cwd: process.cwd() }), found = new Map(), configs = new Set([config]);
   const isDescribed = node => ast.isPropertySignatureDeclaration(node) || ast.isMethodSignatureDeclaration(node) || ([ast.isMethodDeclaration, ast.isGetAccessorDeclaration, ast.isSetAccessorDeclaration].some(is => is(node)) && !node.body);
   const isOfType = node => [ast.isMethodDeclaration, ast.isPropertyDeclaration, ast.isPropertyAssignment, ast.isShorthandPropertyAssignment, ast.isGetAccessorDeclaration, ast.isSetAccessorDeclaration, isDescribed].some(is => is(node));
@@ -17,8 +17,11 @@ async function functions(config) {
   const isName = node => ast.isIdentifier(node) || ast.isPrivateIdentifier(node) || (ast.isStringLiteral(node) && (ast.isElementAccessExpression(node.parent) || [node.parent.name, node.parent.propertyName].includes(node)));
   const isMember = node => ast.isPropertyAccessExpression(node) || (ast.isElementAccessExpression(node) && ast.isStringLiteral(node.argumentExpression));
   const isStore = node => ast.isBinaryExpression(node) && STORES.some(kind => node.operatorToken.kind === ast.SyntaxKind[kind]);
+  const isInterface = node => ast.isInterfaceDeclaration(node) || ast.isTypeLiteralNode(node);
   const isType = node => ast.isTypeNode(node) && !ast.isExpressionWithTypeArguments(node);
   const isWrapped = node => [ast.isParenthesizedExpression, ast.isNonNullExpression, ast.isAsExpression, ast.isSatisfiesExpression].some(is => is(node));
+  // Text or a number can't stand for a function that has its name.
+  const isPlain = type => Boolean(type.flags & TypeFlags.Primitive) || (Boolean(type.flags & TypeFlags.Union) && type.getTypes().every(isPlain));
   const last = node => (isMember(node) ? (node.name ?? node.argumentExpression) : ast.isElementAccessExpression(node) ? last(node.expression) : node);
 
   function readProject({ program, checker }) {
@@ -34,23 +37,26 @@ async function functions(config) {
 
     function readClient(file, [, slot, alias]) {
       const tools = file.statements.find(each => ast.isInterfaceDeclaration(each) && each.name.text === "Inputs").members.map(({ name }) => name);
-      const index = p.join(slot, "index.mjs"), annotations = {};
+      const index = p.join(slot, "index.mjs"), annotations = {}, members = {};
       (function visit(node) {
         if (ast.isPropertyAssignment(node) && node.name.text === "annotations" && node.parent.parent.name?.text === alias) Object.assign(annotations, JSON.parse(node.initializer.getText()));
         node.forEachChild(visit);
       })(api.createSourceFile(index, fs.readFileSync(index, "utf8")).sourceFile);
       checker.getSymbolAtLocation(tools).forEach((symbol, i) => {
         const id = idOf(symbol);
-        found.set(id, { id, name: `${alias}.${tools[i].text}`, hints: annotations[tools[i].text], uses: [], method: tools[i].text });
+        found.set(id, { id, name: `${alias}.${tools[i].text}`, hints: annotations[tools[i].text], uses: [], });
+        members[tools[i].text] = id;
       });
+      found.set(slot, { id: slot, name: alias, uses: [], members });
     }
 
     function readSource(file) {
-      const names = [], declared = [], assigned = [];
+      const names = [], declared = [], assigned = [], types = [];
       (function visit(node) {
         if (isName(node)) names.push(node);
         if (isDeclared(node)) declared.push(node);
         if (isStore(node)) assigned.push(node);
+        if ([isInterface, ast.isClassDeclaration, ast.isClassExpression, ast.isObjectLiteralExpression].some(is => is(node))) types.push(node);
         node.forEachChild(visit);
       })(file);
       const symbols = new Map(checker.getSymbolAtLocation(names).map((symbol, i) => [names[i], symbol]));
@@ -95,8 +101,7 @@ async function functions(config) {
         // A name in a pattern is assigned a part of what the pattern is, and one of a loop an element of what that goes through.
         const isPart = ast.isBindingElement(node) && ast.isArrayBindingPattern(node.parent), whole = isPart ? node.parent.parent : node, loop = whole.parent?.parent;
         const initializer = whole.initializer ?? (loop && ast.isForOfStatement(loop) && loop.initializer === whole.parent ? loop.expression : undefined);
-        if (!own) continue;
-        const method = isOfType(node) && { method: name, abstract: isDescribed(node) };
+        if (!own || isDescribed(node)) continue;
         const made = ast.isVariableDeclaration(node) && initializer && ast.isCallExpression(initializer) && checker.getTypeAtLocation(node.name);
         const brand = made && checker.getTypeOfPropertyOfType(made, "~holon.fn");
         const hints = brand ? EFFECTS[checker.getTypeOfPropertyOfType(brand, "effect").value] : made && checker.getPropertyOfType(made, "~holon.event") ? EFFECTS.read : undefined;
@@ -108,12 +113,20 @@ async function functions(config) {
         for (const hook of hooks) add(at(hook), `${name}'s ${hook.name.text}`, namesIn(hook), { hints: EFFECTS.read });
         // Naming a class makes one of it, and its methods are named by themselves.
         const isApart = each => hooks.includes(each) || (each.parent === node && isOfType(each) && (ast.isFunctionLike(each) || (each.initializer && ast.isFunctionLike(each.initializer))));
-        add(own, name, (isShorthand(node) && !isPart) || !initializer ? namesIn(node, false, isApart) : namesIn(initializer, !hints && !ast.isFunctionLike(initializer), isApart), { ...method, ...(hints && { hints }) });
+        add(own, name, (isShorthand(node) && !isPart) || !initializer ? namesIn(node, false, isApart) : namesIn(initializer, !hints && !ast.isFunctionLike(initializer), isApart), hints && { hints });
       }
       for (const { left, right } of assigned) {
         const name = last(left), id = idOf(symbols.get(name));
         if (id) add(id, name.text, namesIn(right, !ast.isFunctionLike(right)));
       }
+      checker.getTypeAtLocation(types).forEach((type, i) => {
+        const { name, heritageClauses = [] } = types[i], members = checker.getPropertiesOfType(type), kinds = isInterface(types[i]) ? checker.getTypeOfSymbol(members) : [];
+        add(name ? idOf(symbols.get(name)) : at(types[i]), name?.text, [], {
+          members: Object.fromEntries(members.filter((_, i) => !kinds[i] || !isPlain(kinds[i])).map(each => [each.name, idOf(each)])),
+          bases: heritageClauses.flatMap(({ types }) => types.map(({ expression, typeName }) => idOf(symbols.get(last(expression ?? typeName))))),
+          requires: isInterface(types[i]) ? members.filter(({ flags }) => !(flags & SymbolFlags.Optional)).map(({ name }) => name) : undefined,
+        });
+      });
     }
 
     const files = program.getSourceFileNames().filter(name => !name.includes("/node_modules/"));
