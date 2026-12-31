@@ -1,6 +1,7 @@
 package scaffold
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -96,12 +97,16 @@ func TestGreet(t *testing.T) {
 					"src/helper.ts": "export const answer: number = 42;\n",
 					"main.ts":       "import { answer } from \"./src/helper.ts\";\nexport const n: number = answer;\n",
 				})
-				tscArgs := typegen.CheckArgs(typegen.CheckSpec{Language: "typescript", HasConfig: true})
-				if out, err := runCmd(dir, "node", nil, tscArgs); err != nil {
+				tsc := func() (string, error) {
+					var out bytes.Buffer
+					err := typegen.RunCheck(t.Context(), dir, "node", typegen.CheckSpec{Language: "typescript", HasConfig: true}, nil, &out, &out)
+					return out.String(), err
+				}
+				if out, err := tsc(); err != nil {
 					t.Fatalf("tsc rejected valid .ts import: %v\n%s", err, out)
 				}
 				testfiles.Write(t, dir, map[string]string{"src/helper.ts": "export const answer: number = \"wrong\";\n"})
-				if out, err := runCmd(dir, "node", nil, tscArgs); err == nil {
+				if out, err := tsc(); err == nil {
 					t.Fatalf("tsc ignored type error under src/\n%s", out)
 				}
 			}
