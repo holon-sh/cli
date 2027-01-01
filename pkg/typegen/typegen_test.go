@@ -659,9 +659,12 @@ func TestDeclarations(t *testing.T) {
 		`{"requires":["orders"]}`, `{"requires":{"Orders":{}}}`, `{"requires":{"docs":{"url":"https://mcp.example/mcp","header":[]}}}`,
 		`{"requires":{"docs":{"url":"https://mcp.example/mcp","version":"1.0.0"}}}`, `{"bindings":["db","db"]}`,
 	} {
-		if d, err := declares(declared); err == nil {
-			t.Errorf("%s = %+v, want an error", declared, d)
+		if d, err := declares(declared); err == nil || !strings.HasPrefix(err.Error(), "extension sh.holon/app: ") || strings.Contains(err.Error(), " Go ") {
+			t.Errorf("%s = %+v, %v, want an error about the extension without Go types", declared, d, err)
 		}
+	}
+	if _, err := declares(`{"settings":[{"name":"HOST","default":1}]}`); err == nil || !strings.Contains(err.Error(), "/settings/0/default") {
+		t.Errorf("err = %v, want it to name the member", err)
 	}
 	for _, info := range []string{"", `{"name":"shop","version":"1.0.0","description":"Shop"}`, `{"name":"example.com/shop","version":"latest","description":"Shop"}`, `{"name":"example.com/shop","version":"1.0.0"}`} {
 		served := &Served{ServerInfo: json.RawMessage(info)}

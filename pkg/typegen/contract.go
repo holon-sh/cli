@@ -281,14 +281,18 @@ func (s *Served) Descriptor(dir string) (*mcpregistry.Descriptor, error) {
 		Settings *[]mcpregistry.DescriptorInput `json:"settings"`
 		*mcpregistry.HolonMetadata
 	}{&d.Packages[0].Environment, &d.HolonMetadata}
-	if err := protocol.DecodeJSONNonNull([]byte(encoded(declared)), &app); err != nil {
-		return nil, fmt.Errorf("extension %s: %w", appExtension, err)
+	err = protocol.DecodeJSONNonNull([]byte(encoded(declared)), &app)
+	if wrong, ok := errors.AsType[*jsonv2.SemanticError](err); ok {
+		wrong.GoType = nil // The app's author does not know this CLI's types.
 	}
-	if d, err = d.Valid(); err == nil {
+	if err == nil {
+		_, err = d.Valid()
+	}
+	if err == nil {
 		_, err = d.ResolvePackage(&protocol.BuildRuntime{}, false)
 	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("extension %s: %w", appExtension, err)
 	}
 	return d, nil
 }
