@@ -305,12 +305,6 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 		}
 		switch {
 		case app.Path != "":
-			if _, err := os.Stat(app.Path); err != nil {
-				return manifestSpec{}, fmt.Errorf("%s path: %w", app.Name, err)
-			}
-			if err := checkSourceEntry(app, app.Path); err != nil {
-				return manifestSpec{}, err
-			}
 			var read declaration
 			read, err = reads[name]()
 			app.resolved.descriptor, resolved.read[name] = read.Descriptor, read.digest
@@ -704,40 +698,16 @@ func snapshot(app manifestApp, dir string) (fingerprint string, steps recipe.Rec
 	case clientutil.PathInside(filepath.Join(config, "tls"), app.Path):
 		return "", steps, fmt.Errorf("build context for %s must not contain Holon's certificate authority directory", app.Name)
 	}
-	if fingerprint, err = typegen.SnapshotSource(app.Name, app.Path, dir); err == nil {
-		err = checkSourceEntry(app, dir)
-	}
-	if err != nil {
+	if fingerprint, err = typegen.SnapshotSource(app.Name, app.Path, dir); err != nil {
 		return "", steps, err
 	}
 	if steps, err = recipe.Read(os.DirFS(dir), app.Entry, recipe.Development); err != nil {
-		err = fmt.Errorf("%w; ship it as an image: app", err)
+		return "", steps, fmt.Errorf("%w; ship it as an image: app", err)
 	}
-	return fingerprint, steps, err
-}
-
-func checkSourceEntry(app manifestApp, root string) error {
-	if app.Entry != "" {
-		if typegen.IsFile(filepath.Join(root, app.Entry)) {
-			return nil
+	if app.Entry == "" && steps.Language == recipe.LanguageNode {
+		if pkg, err := typegen.ReadPackageJSON(dir); err != nil || pkg.Launches() {
+			return "", steps, cmp.Or(err, fmt.Errorf("holon dev and holon deploy run an app from its entry file (%s); name it in the app's path, or ship it as an image: app", strings.Join(recipe.Entries, ", ")))
 		}
-		_, err := recipe.Read(os.DirFS(root), app.Entry, recipe.Development)
-		return err
 	}
-	entry, err := typegen.SourceEntry(root)
-	if err != nil {
-		return err
-	}
-	refused := entry == ""
-	if ext := filepath.Ext(entry); !refused && (ext == ".ts" || ext == ".js") {
-		pkg, err := typegen.ReadPackageJSON(root)
-		if err != nil {
-			return err
-		}
-		refused = pkg.Launches()
-	}
-	if refused {
-		return fmt.Errorf("%s: holon dev and holon deploy run an app from its entry file (%s); name it in the app's path, or ship it as an image: app", app.Name, strings.Join(recipe.Entries, ", "))
-	}
-	return nil
+	return fingerprint, steps, nil
 }

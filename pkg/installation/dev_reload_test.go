@@ -921,7 +921,7 @@ func TestDevStartsTheNamedEntry(t *testing.T) {
 	withReload(t, true, []map[string]string{named("alpha/server.py"), {"alpha/app.py": "helper = 1"}}, func(t *testing.T, f *reloadFixture) {
 		for _, step := range []struct{ path, line, entry string }{
 			{"alpha/app.py", "alpha: ready", "app.py"},
-			{"alpha", "manifest: keep exactly one server entry (found app.py and server.py): rename the helper", "app.py"},
+			{"alpha", "keep exactly one server entry (found app.py and server.py): rename the helper", "app.py"},
 			{"alpha/server.py", "alpha: ready", "server.py"},
 		} {
 			f.save(named(step.path), step.line)
