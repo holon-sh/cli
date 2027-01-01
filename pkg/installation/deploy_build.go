@@ -74,14 +74,12 @@ func deploySources(ctx context.Context, apps []manifestApp, read map[string]stri
 	builds := make(map[string]func() error, len(sources))
 	for name, app := range sources {
 		builds[name] = sync.OnceValue(func() error {
-			var used errgroup.Group
 			for _, name := range app.uses() {
 				if build := builds[name]; build != nil {
-					used.Go(build)
+					if err := build(); err != nil {
+						return err
+					}
 				}
-			}
-			if err := used.Wait(); err != nil {
-				return err
 			}
 			defer upload.output.measure(name, "build and upload")()
 			return buildSourceApp(gctx, upload, app, read[name], docs, &mu)
