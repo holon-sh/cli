@@ -699,15 +699,21 @@ func TestCheckRejectsInvalidHooks(t *testing.T) {
 
 func TestCheckSuppliesMypy(t *testing.T) {
 	t.Setenv("VIRTUAL_ENV", "")
-	for name, environment := range map[string][]string{"environment without mypy": {"uv", "venv"}, "no environment": {"true"}} {
-		t.Run(name, func(t *testing.T) {
+	const project = "[project]\nname = \"client\"\nversion = \"1\"\nrequires-python = \">=3.11\"\ndependencies = [\"holon-sh\"]\n"
+	for _, tc := range []struct {
+		name, checked string
+		files         map[string]string
+	}{
+		{"fresh clone of an app", "app.py", map[string]string{"app.py": "from holon.app import App\napp = App('com.example/client', version='1.0.0', description='App')\n"}},
+		{"root without an environment", "main.py", map[string]string{"main.py": "", "tsconfig.json": tsconfig, "orders/pyproject.toml": pythonProject, "orders/server.py": pythonServer}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			dir := tempDir(t)
-			testfiles.Write(t, dir, map[string]string{"pyproject.toml": "[project]\nname = \"client\"\ndependencies = [\"holon-sh\"]\n", "main.py": "x: int = 1\n"})
-			create := exec.CommandContext(t.Context(), environment[0], environment[1:]...)
-			create.Dir = dir
-			testfiles.OK(t, create.Run())
+			testfiles.Write(t, dir, tc.files)
+			testfiles.Write(t, dir, map[string]string{"pyproject.toml": project})
+			testfiles.OK(t, exec.CommandContext(t.Context(), "uv", "lock", "--directory", dir).Run())
 			run(t, false, "types", "check", dir)
-			testfiles.Write(t, dir, map[string]string{"main.py": "x: int = \"\"\n"})
+			testfiles.Write(t, dir, map[string]string{tc.checked: tc.files[tc.checked] + "x: int = \"\"\n"})
 			runFails(t, "does not type-check", "types", "check", dir)
 		})
 	}
