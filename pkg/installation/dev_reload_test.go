@@ -466,13 +466,10 @@ var pagedApp = map[string]string{
 	"alpha/vite.config.ts": "import { holon } from \"holon-ui/vite\";\n",
 }
 
-// asks lists what each of reloads (for app, or all apps when empty) asks of a pod: to run the hook, and to build the page or serve it at a mount.
-func asks(reloads []sentSource, app string) string {
+// asks lists what each of reloads asks of a pod: to run the hook, and to build the page or serve it at a mount.
+func asks(reloads []sentSource) string {
 	var all []string
 	for _, r := range reloads {
-		if app != "" && r.App != app {
-			continue
-		}
 		var steps []string
 		if r.Hook {
 			steps = append(steps, "hook")
@@ -502,7 +499,7 @@ func TestDevHasThePodServeThePage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			withReload(t, true, []map[string]string{pagedApp, tc.files}, func(t *testing.T, f *reloadFixture) {
 				started := f.reloadRequests()
-				if got := asks(started, ""); got != tc.start || !strings.Contains(f.stdout.String(), "\nReady\n") || slices.ContainsFunc(started, func(r sentSource) bool { return r.WaitCheckpoint }) {
+				if got := asks(started); got != tc.start || !strings.Contains(f.stdout.String(), "\nReady\n") || slices.ContainsFunc(started, func(r sentSource) bool { return r.WaitCheckpoint }) {
 					t.Fatalf("the start asked for %s (waitCheckpoint=%t), want %s; stdout=%q", got, slices.ContainsFunc(started, func(r sentSource) bool { return r.WaitCheckpoint }), tc.start, f.stdout.String())
 				}
 				if tc.save == nil {
@@ -510,7 +507,7 @@ func TestDevHasThePodServeThePage(t *testing.T) {
 				}
 				f.save(tc.save, "alpha: ready")
 				sent := f.reloadRequests()[len(started):]
-				if got := asks(sent, ""); got != tc.asks {
+				if got := asks(sent); got != tc.asks {
 					t.Fatalf("a save of %v asked for %s, want %s; stderr=%q", tc.save, got, tc.asks, f.stderr.String())
 				}
 				f.lock(func() {
@@ -547,7 +544,7 @@ func TestDevLeavesTheAppAloneWhenOnlyItsPageChanges(t *testing.T) {
 				f.lock(func() { contracts = f.contracts })
 				sent, printed := len(f.reloadRequests()), len(f.stderr.String())
 				f.save(step.files, "alpha: ready", step.removed...)
-				if got, output := asks(f.reloadRequests()[sent:], ""), f.stderr.String()[printed:]; got != step.asks || !strings.HasPrefix(output, step.prints) {
+				if got, output := asks(f.reloadRequests()[sent:]), f.stderr.String()[printed:]; got != step.asks || !strings.HasPrefix(output, step.prints) {
 					t.Fatalf("a save of %v asked for %s, want %s, and printed %q", step.files, got, step.asks, output)
 				}
 				f.lock(func() {
@@ -1245,7 +1242,7 @@ func TestDevBuildsWhatASaveCallsFor(t *testing.T) {
 				f.watching()
 				var sent []string
 				for _, s := range f.reloadRequests()[started:] {
-					sent = append(sent, s.App+asks([]sentSource{s}, ""))
+					sent = append(sent, s.App+asks([]sentSource{s}))
 				}
 				if got := strings.Join(sent, " "); got != tc.want {
 					t.Errorf("sent %s, want %s; stderr=%q", got, tc.want, f.stderr.String())

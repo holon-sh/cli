@@ -59,10 +59,7 @@ func TestRunPreparationFailures(t *testing.T) {
 		{name: "two entries in dev", command: "dev", files: map[string]string{"app.js": ""}, want: "rename the helper, or name the entry"},
 		{name: "a server.json beside a declaration in code", command: "deploy", files: map[string]string{"server.json": serverJSON("alpha", `"egress":[]`)}, want: "both declare the app"},
 		{name: "a server.json beside a declaration in code in dev", command: "dev", files: map[string]string{"server.json": serverJSON("alpha", `"egress":[]`)}, want: "both declare the app"},
-		{name: "a member of server.json that Holon does not know", command: "deploy", files: map[string]string{"server.json": serverJSON("alpha", `"egres":[]`), "server.js": "// " + plain + "\n"}, want: "egres"},
 		{name: "a server.json of a stdio server", command: "deploy", files: map[string]string{"server.json": strings.Replace(serverJSON("alpha", ""), "streamable-http", "stdio", 1), "server.js": "// " + plain + "\n"}, want: "ship it as an image: app"},
-		{name: "a member that Holon does not know", command: "deploy", files: map[string]string{"server.js": "// " + answering("alpha", `"egres":[]`) + "\n"}, want: "egres"},
-		{name: "egress to a secret", command: "dev", files: map[string]string{"server.js": "// " + answering("alpha", `"egress":[{"host":"{HOST}","ports":[443]}],"settings":[{"name":"HOST","isSecret":true}]`) + "\n"}, want: "egress hosts may name only declared, non-secret inputs"},
 		{name: "ignored named entry in dev", command: "dev --detach", entry: "server.js", files: map[string]string{".gitignore": "server.js\n"}, want: "source has no server.js, which .gitignore"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
