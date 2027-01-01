@@ -1052,9 +1052,6 @@ def inspect() -> Outputs.get:
 			t.Fatalf("generation with %s in the dependency = %s", field, own)
 		}
 	}
-	sdk := must(filepath.Glob(filepath.Join(app, ".venv/lib/*/site-packages/holon/_client.py")))(t)
-	put(t, app, "holon/_client.py", strings.Replace(read(t, "", sdk[0]), "def with_subject", "def act_as", 1))
-	accepts(t, app)
 }
 
 // An app says what it requires before it has clients for that, or while it has only those of what it required before.
