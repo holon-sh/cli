@@ -56,6 +56,7 @@ jobs:
           path: artifacts
       - name: Stop when the wheels do not fit on PyPI
         if: github.event_name == 'schedule' || inputs.pypi
+        shell: bash
         run: |
           used=$(curl -fsS https://pypi.org/pypi/holon-types/json | jq '[.releases[][].size] | add')
           new=$(cat artifacts/*/holon_types-*.whl | wc -c)
