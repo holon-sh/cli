@@ -690,6 +690,13 @@ func TestCheckRejectsInvalidHooks(t *testing.T) {
 	runFails(t, "unsupported hook file", "check", dir)
 }
 
+func TestCheckPythonClientWithoutAnEnvironment(t *testing.T) {
+	t.Setenv("VIRTUAL_ENV", "")
+	dir := tempDir(t)
+	testfiles.Write(t, dir, map[string]string{"pyproject.toml": "[project]\nname = \"client\"\ndependencies = [\"holon-sh\"]\n", "main.py": "x: int = 1\n"})
+	run(t, false, "types", "check", dir)
+}
+
 func TestCheckValidatesManifest(t *testing.T) {
 	validDigest := "ghcr.io/example/orders@sha256:" + strings.Repeat("a", 64)
 	for _, tc := range []struct {
@@ -766,9 +773,9 @@ sync) mkdir -p .venv/bin && cat > .venv/bin/python <<'END' && chmod +x .venv/bin
 case " $* " in *" -m mypy "*) echo "No module named mypy" >&2; exit 1 ;; esac
 exec python3 "$@"
 END
+run) until [ "$1" = python ]; do shift; done && shift && exec python3 "$@" ;;
 esac
 `,
-		"uvx": "#!/bin/sh\nshift 2\nexec python3 -m mypy \"$@\"\n",
 		"npm": npmInstall,
 	})
 	// As on macOS, the temporary directory is a symlink.

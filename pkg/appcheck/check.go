@@ -38,8 +38,8 @@ const (
 // Spec says how to check an app, or without an Entry, the whole project in the directory.
 type Spec struct {
 	Checker
-	Program       string   // that runs the checker: go, node, or what runs mypy
-	Args          []string // that have the Program run mypy
+	Program       string   // that runs the checker: go, node, or a Python with mypy
+	Args          []string // that have the Program run a Python with mypy, if it is none
 	Python        string   // of the app, which mypy checks it for
 	PythonVersion string
 	Entry         string
@@ -59,7 +59,7 @@ func inImage(dir string, r recipe.Recipe) Spec {
 	case recipe.LanguageNode:
 		return Spec{Checker: TSC, Program: "node", Entry: entry}
 	case recipe.LanguagePython:
-		spec := Spec{Checker: Mypy, Program: "/opt/holon/tools/mypy/bin/python", Args: []string{"-P", "-m", "mypy"}, Python: ".venv/bin/python", Entry: entry}
+		spec := Spec{Checker: Mypy, Program: "/opt/holon/tools/mypy/bin/python", Python: ".venv/bin/python", Entry: entry}
 		if installed, _ := filepath.Glob(filepath.Join(dir, ".venv/lib/python3.*")); len(installed) == 1 {
 			spec.PythonVersion = strings.TrimPrefix(filepath.Base(installed[0]), "python")
 		}
@@ -142,7 +142,7 @@ func arguments(dir string, spec Spec, cache string) []string {
 	case GoVet:
 		return []string{"vet", "-trimpath", "./..."}
 	case Mypy:
-		args := append(slices.Clone(spec.Args), "--python-executable", spec.Python)
+		args := append(slices.Clone(spec.Args), "-P", "-m", "mypy", "--python-executable", spec.Python)
 		if spec.PythonVersion != "" {
 			args = append(args, "--python-version", spec.PythonVersion)
 		}
