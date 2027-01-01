@@ -20,7 +20,6 @@ const cause = (error, fallback) => {
   const captured = sandbox.handlerError(), text = captured !== undefined && sandbox.diagnostic(captured);
   return text ? { error: captured, text } : { error, text: sandbox.diagnostic(error) || fallback };
 };
-let result;
 try {
   const file = join(root, entry), exported = (await sandbox.import(file)).default;
   let handler = exported;
@@ -30,6 +29,7 @@ try {
     handler = createMcpHandler(async () => (await exported.close(), exported));
   }
   const client = new Client({ name: "holon-contract", version: "1" }, { capabilities: { elicitation: { form: {}, url: {} }, extensions: JSON.parse(extensions) }, versionNegotiation: { mode: "auto" } });
+  let result;
   try {
     await client.connect(new StreamableHTTPClientTransport(new URL("http://holon-contract/mcp"), { fetch: (url, init) => handler.fetch(new Request(url, init)) }));
     const lists = {};
@@ -53,9 +53,9 @@ try {
     await client.close();
     await handler.close?.();
   }
+  await exit(process.stdout, JSON.stringify(result), 0);
 } catch (error) {
   const { error: reported, text } = cause(error, "Contract extraction failed");
-  result = { diagnostic: `${entry}: ${text}`, ...(reported instanceof MissingPackage && { missing: reported.cause }) };
+  const missing = reported instanceof MissingPackage ? reported.cause : "";
+  await exit(process.stderr, `${entry}: ${text}\n${missing ? `${missing}\n` : ""}`, missing ? 3 : 2);
 }
-if (result.diagnostic) await exit(process.stderr, `${result.diagnostic}\n${result.missing ? `${result.missing}\n` : ""}`, result.missing ? 3 : 2);
-await exit(process.stdout, JSON.stringify(result), 0);

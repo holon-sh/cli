@@ -375,9 +375,9 @@ func Changes(expected, published *Metadata) []string {
 	if expected.Schema.Tasks && !published.Schema.Tasks {
 		changes = append(changes, "tasks removed")
 	}
-	lists := published.Schema.lists()
+	expectedLists, lists := expected.Schema.lists(), published.Schema.lists()
 	for i, kind := range kinds {
-		for _, was := range slices.SortedFunc(slices.Values(expected.Schema.lists()[i]), byName) {
+		for _, was := range slices.SortedFunc(slices.Values(expectedLists[i]), byName) {
 			change, now := "", slices.IndexFunc(lists[i], func(t Tool) bool { return t.Name == was.Name })
 			switch {
 			case now < 0:
@@ -409,9 +409,11 @@ func (c *Contract) variables(app string) (names []string, err error) {
 		if compiled(c.Tools[i].Input).Validate(map[string]any{}) != nil {
 			return nil, fmt.Errorf("the %s tool of %s must accept an empty object", name, app)
 		}
-		if env := compiled(c.Tools[i].Output).Properties["env"]; name == protocol.ToolBind && env != nil {
-			for _, schema := range append(env.AnyOf, env) {
-				names = slices.AppendSeq(names, maps.Keys(cmp.Or(schema.Ref, schema).Properties))
+		if name == protocol.ToolBind {
+			if env := compiled(c.Tools[i].Output).Properties["env"]; env != nil {
+				for _, schema := range append(env.AnyOf, env) {
+					names = slices.AppendSeq(names, maps.Keys(cmp.Or(schema.Ref, schema).Properties))
+				}
 			}
 		}
 	}

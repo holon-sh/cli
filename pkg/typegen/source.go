@@ -251,13 +251,18 @@ func SourceEntry(root string) (string, error) {
 }
 
 // SplitSource returns the folder of the app at p, and its entry if p names that file instead of the folder. The folder is then
-// the nearest one with a server.json or a manifest of the entry's language, or else the one that holds the entry.
+// the one that holds the entry, or that holds src for an entry in recipe.Entries. If Holon does not run that one from source,
+// it is the nearest one with a server.json or a manifest of the entry's language, if any.
 func SplitSource(p string) (root, entry string) {
 	if !IsFile(p) {
 		return p, ""
 	}
 	root = filepath.Dir(p)
-	if manifest := findUp(root, "server.json", Manifests[entryTargets[filepath.Ext(p)]]); manifest != "" {
+	manifest := findUp(root, "server.json", Manifests[entryTargets[filepath.Ext(p)]])
+	if filepath.Base(root) == "src" && slices.Contains(recipe.Entries, "src/"+filepath.Base(p)) {
+		root = filepath.Dir(root)
+	}
+	if manifest != "" && !RunsFromSource(root) {
 		root = filepath.Dir(manifest)
 	}
 	entry, _ = filepath.Rel(root, p)
@@ -545,10 +550,7 @@ func goRequires(dir string, modules ...string) (bool, error) {
 
 // ReadPackageJSON reads dir's package.json, and returns an empty one if dir has none.
 func ReadPackageJSON(dir string) (manifest PackageJSON, err error) {
-	data, err := readOptional(filepath.Join(dir, "package.json"))
-	if err == nil && data != nil {
-		err = json.Unmarshal(data, &manifest)
-	}
+	err = readManifest(dir, TargetTS, json.Unmarshal, &manifest)
 	return manifest, err
 }
 
@@ -593,7 +595,6 @@ func requirementName(requirement string) string {
 
 type pyproject struct {
 	Project struct {
-		Identity
 		Dependencies         []string            `toml:"dependencies"`
 		OptionalDependencies map[string][]string `toml:"optional-dependencies"`
 	} `toml:"project"`

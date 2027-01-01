@@ -250,51 +250,6 @@ func (w *observedOutput) String() string {
 	return w.buffer.String()
 }
 
-func mountDeviceAuth(t *testing.T, mux *http.ServeMux, issuer string, check func(*http.Request), tokenHandler http.HandlerFunc) {
-	t.Helper()
-	base := strings.TrimSuffix(issuer, "/")
-	mux.HandleFunc(protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
-		assertOrigin(t, r, testHost)
-		writeJSON(w, protocol.Info{
-			Installation: protocol.InstallationReference{Origin: base, UID: "test-installation"}, Version: "test",
-			OAuth: &protocol.OAuthInfo{Issuer: issuer, CLIClientID: "cli-test"},
-		})
-	})
-	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, map[string]any{
-			"issuer": issuer, "token_endpoint": base + "/token-exchange",
-			"device_authorization_endpoint": base + "/device-authorization", "revocation_endpoint": base + "/revoke",
-		})
-	})
-	mux.HandleFunc("/revoke", func(_ http.ResponseWriter, r *http.Request) {
-		check(r)
-		if r.FormValue("client_id") != "cli-test" || r.FormValue("token_type_hint") != "refresh_token" || r.FormValue("token") == "" {
-			t.Errorf("unexpected revocation form: %s", r.Form.Encode())
-		}
-	})
-	mux.HandleFunc("/device-authorization", func(w http.ResponseWriter, r *http.Request) {
-		check(r)
-		if r.FormValue("client_id") != "cli-test" || r.Form.Has("resource") || r.FormValue("audience") != "" {
-			t.Errorf("unexpected device request form: %s", r.Form.Encode())
-		}
-		writeJSON(w, map[string]any{
-			"device_code": "device-secret", "user_code": "ABCD-EFGH",
-			"verification_uri": issuer + "/activate", "expires_in": 3600, "interval": 1,
-		})
-	})
-	mux.HandleFunc("/token-exchange", func(w http.ResponseWriter, r *http.Request) {
-		check(r)
-		valid := !r.Form.Has("resource")
-		if r.FormValue("grant_type") == "refresh_token" {
-			valid = len(r.Form["resource"]) == 1
-		}
-		if !valid || r.FormValue("audience") != "" {
-			t.Errorf("unexpected token request target: %s", r.Form.Encode())
-		}
-		tokenHandler(w, r)
-	})
-}
-
 func executeCommand(ctx context.Context, args []string, stdout, stderr io.Writer, config commandConfig) error {
 	return executeCommandWithInput(ctx, args, nil, stdout, stderr, config)
 }
@@ -405,12 +360,51 @@ func newRunHarness(t *testing.T) *runHarness {
 			ExpiresAt: time.Now().Add(time.Hour).Format(time.RFC3339),
 		})
 	}, protocol.ToolUploadGrant)
-	mountDeviceAuth(t, h.mux, testOrigin+"/", func(r *http.Request) {
+	const issuer = testOrigin + "/"
+	checkAuth := func(r *http.Request) {
 		assertOrigin(t, r, testHost)
 		if h.onAuth != nil {
 			h.onAuth(r)
 		}
-	}, func(w http.ResponseWriter, r *http.Request) {
+	}
+	h.mux.HandleFunc(protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
+		assertOrigin(t, r, testHost)
+		writeJSON(w, protocol.Info{
+			Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}, Version: "test",
+			OAuth: &protocol.OAuthInfo{Issuer: issuer, CLIClientID: "cli-test"},
+		})
+	})
+	h.mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, map[string]any{
+			"issuer": issuer, "token_endpoint": testOrigin + "/token-exchange",
+			"device_authorization_endpoint": testOrigin + "/device-authorization", "revocation_endpoint": testOrigin + "/revoke",
+		})
+	})
+	h.mux.HandleFunc("/revoke", func(_ http.ResponseWriter, r *http.Request) {
+		checkAuth(r)
+		if r.FormValue("client_id") != "cli-test" || r.FormValue("token_type_hint") != "refresh_token" || r.FormValue("token") == "" {
+			t.Errorf("unexpected revocation form: %s", r.Form.Encode())
+		}
+	})
+	h.mux.HandleFunc("/device-authorization", func(w http.ResponseWriter, r *http.Request) {
+		checkAuth(r)
+		if r.FormValue("client_id") != "cli-test" || r.Form.Has("resource") || r.FormValue("audience") != "" {
+			t.Errorf("unexpected device request form: %s", r.Form.Encode())
+		}
+		writeJSON(w, map[string]any{
+			"device_code": "device-secret", "user_code": "ABCD-EFGH",
+			"verification_uri": issuer + "/activate", "expires_in": 3600, "interval": 1,
+		})
+	})
+	h.mux.HandleFunc("/token-exchange", func(w http.ResponseWriter, r *http.Request) {
+		checkAuth(r)
+		valid := !r.Form.Has("resource")
+		if r.FormValue("grant_type") == "refresh_token" {
+			valid = len(r.Form["resource"]) == 1
+		}
+		if !valid || r.FormValue("audience") != "" {
+			t.Errorf("unexpected token request target: %s", r.Form.Encode())
+		}
 		if h.onToken != nil {
 			h.onToken(w, r)
 			return
@@ -563,15 +557,6 @@ func (r *imageRegistry) addImage(repo string, config ocispec.ImageConfig, create
 	return r.addImageForArch(repo, "amd64", config, createdBy)
 }
 
-func (r *imageRegistry) addMultiArchImage(repo string, config ocispec.ImageConfig, createdBy string, archs []string) (ocispec.Descriptor, []ocispec.Descriptor) {
-	manifests := make([]ocispec.Descriptor, 0, len(archs))
-	for _, arch := range archs {
-		manifests = append(manifests, r.addImageForArch(repo, arch, config, createdBy))
-	}
-	idx := r.add(repo, "manifests", ocispec.MediaTypeImageIndex, ociimage.IndexBytes("", manifests, nil))
-	return idx, manifests
-}
-
 func (r *imageRegistry) fetch(repo string) content.Fetcher {
 	return content.FetcherFunc(func(_ context.Context, target ocispec.Descriptor) (io.ReadCloser, error) {
 		r.mu.Lock()
@@ -585,23 +570,17 @@ func (r *imageRegistry) fetch(repo string) content.Fetcher {
 	})
 }
 
-// blob returns the overlay that a request names in app's repository.
-func (r *imageRegistry) blob(t *testing.T, app, source string) []byte {
-	t.Helper()
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	overlay, held := r.items["holon/upload/"+app+"/blobs/"+source]
-	if !held {
-		t.Errorf("a request names %s, which %s's repository does not hold", source, app)
-	}
-	return overlay.data
-}
-
 // overlay reads the files of the overlay that a request names in app's repository.
 func (r *imageRegistry) overlay(t *testing.T, app, source string) map[string][]byte {
 	t.Helper()
+	r.mu.Lock()
+	overlay, held := r.items["holon/upload/"+app+"/blobs/"+source]
+	r.mu.Unlock()
+	if !held {
+		t.Errorf("a request names %s, which %s's repository does not hold", source, app)
+	}
 	files := map[string][]byte{}
-	for _, entry := range readOverlay(t, r.blob(t, app, source)) {
+	for _, entry := range readOverlay(t, overlay.data) {
 		files[entry.Name] = entry.held
 	}
 	return files
@@ -719,7 +698,10 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 				reply.Contract = contractDocJSON(t, spec.App, servedContract)
 			}
 			repo := "holon/upload/" + spec.App
-			_, manifests := h.registry.addMultiArchImage(repo, ocispec.ImageConfig{Labels: spec.Labels}, appartifact.FrozenBy, archs)
+			manifests := make([]ocispec.Descriptor, 0, len(archs))
+			for _, arch := range archs {
+				manifests = append(manifests, h.registry.addImageForArch(repo, arch, ocispec.ImageConfig{Labels: spec.Labels}, appartifact.FrozenBy))
+			}
 			entries, ann := slices.Clone(manifests), map[string]string(nil)
 			if len(reply.Contract) > 0 {
 				docLayer := h.registry.add(repo, "blobs", ociimage.ContractMediaType, []byte(reply.Contract))

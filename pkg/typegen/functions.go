@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/holon-sh/cli/pkg/appcheck"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
@@ -21,16 +22,6 @@ func (t Tool) readOnly() bool {
 	var hints struct{ ReadOnlyHint bool }
 	_ = json.Unmarshal(t.Annotations, &hints)
 	return hints.ReadOnlyHint
-}
-
-func (c *Contract) functions(has func(Tool) bool) map[string]bool {
-	names := map[string]bool{}
-	for _, t := range c.Tools {
-		if has(t) {
-			names[t.Name] = true
-		}
-	}
-	return names
 }
 
 // pythonNames returns the method that flong wrote for each tool of a package. A tool whose name is taken has none.
@@ -267,8 +258,8 @@ var (
 	_ time.Time
 )
 
-// `+goAnnotations+` is what the app says that its tools do. holon check reads it.
-var `+goAnnotations+` = {{literal .Annotations}}
+// `+appcheck.GoAnnotations+` is what the app says that its tools do. holon check reads it.
+var `+appcheck.GoAnnotations+` = {{literal .Annotations}}
 
 // Connect opens a Client for the {{.Alias}} dependency.
 func Connect(ctx context.Context, opts ...holon.ConnectOption) (*Client, error) {
@@ -279,9 +270,9 @@ func Connect(ctx context.Context, opts ...holon.ConnectOption) (*Client, error) 
 	return &Client{Caller: session}, nil
 }
 
-// Unwrap makes a function that returns e refuse its own caller with what the app said, or with what it asks.
+// Unwrap returns the call error for e, preserving its message and structured data.
 func (e *Error) Unwrap() error {
-	return &holon.ToolError{Message: cmp.Or(Text(e.Result), e.Error())}
+	return holon.NewCallError({{literal .Alias}}, e.Tool, e.Result)
 }
 
 func connected(caller Caller) Caller {
@@ -398,18 +389,6 @@ func (f goFile) text(node ast.Node) string {
 	return text.String()
 }
 
-// firstString returns the first string literal in node. In flong's client it names the tool of a method or of an entry in
-// Tools.
-func firstString(node ast.Node) (text string) {
-	ast.Inspect(node, func(n ast.Node) bool {
-		if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING && text == "" {
-			text, _ = strconv.Unquote(lit.Value)
-		}
-		return text == ""
-	})
-	return text
-}
-
 // methods returns the Client method that flong wrote for each tool of a package.
 func (client goFile) methods() map[string]goFunction {
 	methods := map[string]goFunction{}
@@ -418,7 +397,7 @@ func (client goFile) methods() map[string]goFunction {
 		if !ok || f.Recv == nil || client.text(f.Recv.List[0].Type) != "Client" {
 			continue
 		}
-		if tool := firstString(f.Body); tool != "" {
+		if tool := appcheck.FirstString(f.Body); tool != "" {
 			methods[tool] = goFunction{
 				Name:   f.Name.Name,
 				Wire:   tool,
@@ -472,11 +451,11 @@ func (client goFile) without(moved map[string]bool, events map[string]string) ([
 	client.Decls = slices.DeleteFunc(client.Decls, func(decl ast.Decl) bool {
 		switch d := decl.(type) {
 		case *ast.FuncDecl:
-			return d.Recv != nil && client.text(d.Recv.List[0].Type) == "Client" && moved[firstString(d.Body)]
+			return d.Recv != nil && client.text(d.Recv.List[0].Type) == "Client" && moved[appcheck.FirstString(d.Body)]
 		case *ast.GenDecl:
 			if v, ok := d.Specs[0].(*ast.ValueSpec); ok && v.Names[0].Name == "Tools" {
 				tools := v.Values[0].(*ast.CompositeLit)
-				tools.Elts = slices.DeleteFunc(tools.Elts, func(tool ast.Expr) bool { return events[firstString(tool)] != "" })
+				tools.Elts = slices.DeleteFunc(tools.Elts, func(tool ast.Expr) bool { return events[appcheck.FirstString(tool)] != "" })
 			}
 		}
 		return false
@@ -489,6 +468,9 @@ func (client goFile) without(moved map[string]bool, events map[string]string) ([
 
 // withoutMethod returns the tools that callers in Go or Python cannot name, because their name is taken there.
 func withoutMethod(tools []string) ([]string, error) {
+	if len(tools) == 0 {
+		return nil, nil
+	}
 	goClient, python := slotFiles{TargetGo, map[string][]byte{}, map[string]string{}}, slotFiles{TargetPy, map[string][]byte{}, map[string]string{}}
 	declared := make([]Tool, len(tools))
 	for i, name := range tools {
