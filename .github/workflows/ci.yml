@@ -105,7 +105,6 @@ jobs:
           uv venv .venv
           uv pip install --python .venv dist/holon_types-*.whl
           .venv/bin/python -c "from mcp.server.mcpserver.tools import Tool; from pydantic import TypeAdapter"
-          .venv/bin/python -m mypy --version
           .venv/bin/holon --version | grep -F "$VERSION"
           .venv/bin/holon dev -f missing.yaml 2>&1 | grep -F "read manifest"
           npm install --prefix smoke "$PWD"/dist/*.tgz "$PWD"/launcher/*.tgz

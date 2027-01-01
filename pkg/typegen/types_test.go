@@ -738,7 +738,7 @@ func TestTypeScriptPageOfAnAppNamedWithADigit(t *testing.T) {
 func TestPythonFunctions(t *testing.T) {
 	t.Parallel()
 	app := pythonApp(t)
-	put(t, app, "pyproject.toml", read(t, app, "pyproject.toml")+"\n[tool.mypy]\nstrict = true\n")
+	put(t, app, "pyproject.toml", read(t, app, "pyproject.toml")+"\n[tool.mypy]\nstrict = true\nplugins = [\"pydantic.mypy\"]\n")
 	generateReports(t, app, TargetPy)
 	put(t, app, "main.py", `import functools
 from collections.abc import Awaitable, Callable

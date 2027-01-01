@@ -75,7 +75,7 @@ func TestRunKeepsNothingOfTheAppInItsCache(t *testing.T) {
 			}
 		}
 		var out strings.Builder
-		err := Run(t.Context(), dir, Spec{Checker: Mypy, Program: python, PythonVersion: tc.version, Entry: "server.py", Cache: cache}, nil, &out, &out)
+		err := Run(t.Context(), dir, Spec{Checker: Mypy, Program: python, Python: python, PythonVersion: tc.version, Entry: "server.py", Cache: cache}, nil, &out, &out)
 		if want := map[bool]string{false: "<nil>", true: "mypy: exit status 1"}[tc.wrong]; fmt.Sprint(err) != want {
 			t.Errorf("%s: %v, want %s\n%s", tc.name, err, want, &out)
 		}
