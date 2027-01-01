@@ -1,11 +1,9 @@
 # Releases main as 0.0.1-dev.<run number>: nightly unless PyPI's newest version is already that
 # commit, and whenever run by hand. install.sh and holon update take the GitHub release marked
-# latest; the same version goes to npm under latest. Never on every merge, and to PyPI only
-# nightly or when a run by hand ticks "Also publish to PyPI": each release adds about 77 MB of
-# holon-types wheels there, where a project holds 10 GiB, about 138 releases. This workflow can
-# only upload there, so a maintainer deletes old releases by hand with pypi-cleanup, keeping
-# every version that another repository pins. When the wheels of a release bound for PyPI no
-# longer fit, the release job stops before anything is published anywhere.
+# latest; the same version goes to npm under latest. PyPI gets the nightly, and a run by hand only
+# on request: each release adds about 77 MB of holon-types wheels, a project there holds 10 GiB,
+# and only a maintainer can delete old releases. A release bound for PyPI that would not fit
+# publishes nothing anywhere.
 name: Release
 on:
   schedule:
@@ -15,7 +13,6 @@ on:
       pypi:
         description: Also publish to PyPI
         type: boolean
-        default: false
 permissions:
   contents: read
 concurrency:
@@ -34,11 +31,8 @@ jobs:
           echo "version=0.0.1-dev.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
           new=true
           if [ "$GITHUB_EVENT_NAME" = schedule ]; then
-            # A release run by hand may have skipped PyPI, so a tag on this commit is not enough.
-            tag=$(curl -fsS --retry 3 https://pypi.org/pypi/holon-types/json | jq -r '"v" + (.info.version | sub("\\.dev"; "-dev."))')
-            if git ls-remote --tags "https://github.com/$GITHUB_REPOSITORY" "$tag" | cut -f1 | grep -qx "$GITHUB_SHA"; then
-              new=false
-            fi
+            tag=$(curl -fsS https://pypi.org/pypi/holon-types/json | jq -r '.info.version | sub("\\.dev"; "-dev.")')
+            git ls-remote --tags "https://github.com/$GITHUB_REPOSITORY" "v$tag" | grep -q "^$GITHUB_SHA" && new=false
           fi
           echo "new=$new" >> "$GITHUB_OUTPUT"
   build:
@@ -60,21 +54,14 @@ jobs:
         with:
           pattern: holon-types-*
           path: artifacts
-      - name: Stop when PyPI has no room for the wheels
+      - name: Stop when the wheels do not fit on PyPI
         if: github.event_name == 'schedule' || inputs.pypi
-        env:
-          # PyPI's default for a project. Raise it only when PyPI has raised it for holon-types.
-          LIMIT: 10737418240
         run: |
-          used=$(curl -fsS --retry 3 https://pypi.org/pypi/holon-types/json | jq '[.releases[][].size] | add // 0')
-          wheels=$(cat artifacts/*/holon_types-*.whl | wc -c)
-          fit=$(( (LIMIT - used) / wheels ))
-          echo "holon-types on PyPI holds $used of $LIMIT bytes and these wheels add $wheels, so $fit such releases fit."
-          if [ "$fit" -lt 1 ]; then
-            echo "::error::PyPI has no room for holon-types $VERSION, so nothing was published. Delete old releases with pypi-cleanup, then run this workflow again."
+          used=$(curl -fsS https://pypi.org/pypi/holon-types/json | jq '[.releases[][].size] | add')
+          new=$(cat artifacts/*/holon_types-*.whl | wc -c)
+          if [ $((used + new)) -gt 10737418240 ]; then
+            echo "::error::holon-types $VERSION does not fit in the 10 GiB of its PyPI project, so nothing was published. Delete old releases with pypi-cleanup, then release again."
             exit 1
-          elif [ "$fit" -le 20 ]; then
-            echo "::warning::holon-types releases that still fit on PyPI, this one included: $fit. Delete old releases with pypi-cleanup."
           fi
       - name: Collect the binaries
         run: |
