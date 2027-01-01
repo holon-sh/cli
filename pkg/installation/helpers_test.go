@@ -36,6 +36,7 @@ import (
 	"github.com/holon-sh/cli/internal/testfiles"
 	"github.com/holon-sh/cli/pkg/appartifact"
 	sharedcli "github.com/holon-sh/cli/pkg/cli"
+	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
@@ -777,6 +778,15 @@ func descriptorDocument(name string) map[string]any {
 		}},
 	}
 }
+
+// serverJSON is the server.json of an app that has the setting TOKEN, and the members holon of its sh.holon object.
+func serverJSON(name, holon string) string {
+	return `{"name":"io.github.acme/` + name + `","version":"1.0.0","description":"App","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{` + holon + `}}},"packages":[
+		{"registryType":"oci","transport":{"type":"streamable-http","url":"http://localhost:3000/mcp"},"environmentVariables":[{"name":"TOKEN","isSecret":true}]}]}`
+}
+
+// plain is a comment's text for which entryAnswer has a source app answer as one does that declares nothing itself.
+const plain = `{"serverInfo":{"name":"server"}}`
 
 // answering is a comment's text for which entryAnswer has a source app answer that it is name, with the members holon of its
 // extension.

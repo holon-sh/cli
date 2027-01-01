@@ -10,9 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/holon-sh/cli/internal/flong"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
@@ -255,21 +255,26 @@ func (s *Served) Document(name string) (*Document, error) {
 	return NewDocument(&Metadata{Identity: Identity{Name: name, Version: unversioned}, Schema: contract})
 }
 
-// Descriptor returns what the app declares: who it is in its server information, and the rest in its extension.
-func (s *Served) Descriptor() (*mcpregistry.Descriptor, error) {
-	d := &mcpregistry.Descriptor{}
-	err := json.Unmarshal(s.ServerInfo, d)
-	if err == nil {
-		err = validRegistryRef(protocol.RegistryRef{Name: d.Name, Version: d.Version})
+// Descriptor returns what the app in dir declares: in its server.json, or else in what it serves, which says who it is in its
+// server information and the rest in its extension.
+func (s *Served) Descriptor(dir string) (*mcpregistry.Descriptor, error) {
+	declared, serves := cmp.Or(s.Capabilities, &mcp.ServerCapabilities{}).Extensions[appExtension]
+	d, err := serverJSON(dir)
+	switch {
+	case d != nil && serves:
+		return nil, fmt.Errorf("%s and the app's own code, which serves the extension %s, both declare the app: keep only one of them", filepath.Join(dir, "server.json"), appExtension)
+	case err != nil || d != nil:
+		return d, err
 	}
-	if n := utf8.RuneCountInString(d.Description); err == nil && (n < 1 || n > 100) {
-		err = errors.New("server description must contain 1 to 100 characters")
+	d = &mcpregistry.Descriptor{}
+	if err = json.Unmarshal(s.ServerInfo, d); err == nil {
+		err = validIdentity(d)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%w; declare the server's name, version and description in its MCP constructor", err)
+		return nil, fmt.Errorf("%w; declare the server's name, version and description in its MCP constructor, or add a server.json", err)
 	}
 	d.Packages = []mcpregistry.Package{{RegistryType: "oci", Transport: mcpregistry.Transport{Type: "streamable-http", URL: "http://localhost:3000/mcp"}}}
-	if declared, ok := cmp.Or(s.Capabilities, &mcp.ServerCapabilities{}).Extensions[appExtension]; ok {
+	if serves {
 		app := struct {
 			Settings *[]mcpregistry.DescriptorInput `json:"settings"`
 			*mcpregistry.HolonMetadata

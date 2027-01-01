@@ -30,7 +30,7 @@ import (
 	"golang.org/x/term"
 )
 
-const dependencyHelp = "Starts each app to read what it requires and binds, as its MCP constructor declares. -s NAME=SOURCE takes the place of the one with that name, or adds one.\n\n" +
+const dependencyHelp = "Starts each app to read what it requires and binds. An app made with Holon's SDK declares both in its constructor. Any other MCP app declares them in the server.json in its folder, or in the extension sh.holon/app that it serves. -s NAME=SOURCE takes the place of the one with that name, or adds one.\n\n" +
 	"In a project, runs for each app that holon dev finds, as holon dev does once they start; a dependency named after another app in the project uses that app."
 
 const generateExamples = `  # Generate for the current project
@@ -382,8 +382,8 @@ func generateClients(cmd *cobra.Command, manifestFile string, servers []string, 
 		return nil, err
 	}
 	for _, c := range consumers {
-		if file := filepath.Join(c.Dir, "server.json"); typegen.IsFile(file) && !describesImage(project, file) {
-			return nil, fmt.Errorf("%s is no longer read: name the apps it requires with -s NAME=SOURCE and delete the file", file)
+		if file := filepath.Join(c.Dir, "server.json"); c.Descriptor == nil && typegen.IsFile(file) && !describesImage(project, file) {
+			return nil, fmt.Errorf("%s is no longer read: name the apps it requires with -s NAME=SOURCE and delete the file. If it declares an app, name the app's entry file in its path in holon.yaml", file)
 		}
 	}
 	appContract, closeClient := resolveApp(project)

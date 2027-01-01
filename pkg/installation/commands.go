@@ -34,8 +34,8 @@ const (
 
 var appsHelp = "APP is an app in holon.yaml (or -f FILE), else the app in this folder or in ./APP. " +
 	"APP=SOURCE names an app's source: a directory or the entry file in it, an MCP Registry server version URL, or an https MCP endpoint. " +
-	"Without APP arguments, every app in holon.yaml runs, or without apps in holon.yaml the app in this folder or every app in the folders in it. An app is a folder with an entry file (" + strings.Join(recipe.Entries, ", ") + ") and a go.mod, pyproject.toml or package.json that depends on an MCP server SDK.\n\n" +
-	"Holon first starts an app from a directory without its settings, to read what it declares.\n\n" +
+	"Without APP arguments, every app in holon.yaml runs, or without apps in holon.yaml the app in this folder or every app in the folders in it. An app is a folder with an entry file (" + strings.Join(recipe.Entries, ", ") + "), and a server.json or a go.mod, pyproject.toml or package.json that depends on an MCP server SDK.\n\n" +
+	"Holon first starts an app from a directory without its settings, to read what it declares. An app declares itself in its MCP constructor or in the server.json in its folder, and not in both.\n\n" +
 	"An app keeps the access rule and registries its session already has. " +
 	"A new app requires sign-in, or is public on an installation without an identity provider; holon access set changes it."
 

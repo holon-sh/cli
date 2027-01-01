@@ -57,8 +57,10 @@ func TestRunPreparationFailures(t *testing.T) {
 		{name: "an app that does not start in dev", command: "dev", unread: "server.js: Error: no database", want: "no database"},
 		{name: "two entries", command: "deploy", files: map[string]string{"app.js": ""}, want: "rename the helper, or name the entry"},
 		{name: "two entries in dev", command: "dev", files: map[string]string{"app.js": ""}, want: "rename the helper, or name the entry"},
-		{name: "a server.json", command: "deploy", files: map[string]string{"server.json": "{}"}, want: "server.json is no longer read"},
-		{name: "a server.json in dev", command: "dev", files: map[string]string{"server.json": "{}"}, want: "server.json is no longer read"},
+		{name: "a server.json beside a declaration in code", command: "deploy", files: map[string]string{"server.json": serverJSON("alpha", `"egress":[]`)}, want: "both declare the app"},
+		{name: "a server.json beside a declaration in code in dev", command: "dev", files: map[string]string{"server.json": serverJSON("alpha", `"egress":[]`)}, want: "both declare the app"},
+		{name: "a member of server.json that Holon does not know", command: "deploy", files: map[string]string{"server.json": serverJSON("alpha", `"egres":[]`), "server.js": "// " + plain + "\n"}, want: "egres"},
+		{name: "a server.json of a stdio server", command: "deploy", files: map[string]string{"server.json": strings.Replace(serverJSON("alpha", ""), "streamable-http", "stdio", 1), "server.js": "// " + plain + "\n"}, want: "ship it as an image: app"},
 		{name: "a member that Holon does not know", command: "deploy", files: map[string]string{"server.js": "// " + answering("alpha", `"egres":[]`) + "\n"}, want: "egres"},
 		{name: "egress to a secret", command: "dev", files: map[string]string{"server.js": "// " + answering("alpha", `"egress":[{"host":"{HOST}","ports":[443]}],"settings":[{"name":"HOST","isSecret":true}]`) + "\n"}, want: "egress hosts may name only declared, non-secret inputs"},
 		{name: "ignored named entry in dev", command: "dev --detach", entry: "server.js", files: map[string]string{".gitignore": "server.js\n"}, want: "source has no server.js, which .gitignore"},
@@ -1061,7 +1063,8 @@ func TestDevAndDeployStartNoAppOnThisMachine(t *testing.T) {
 	files := []map[string]string{pythonApp("orders", "orders", ""), {
 		manifestFileName:          "apps:\n- name: orders\n  path: orders\n- name: shop\n  path: shop\n- name: web\n  path: web\n",
 		"web/package.json":        sourcePackage,
-		"web/server.ts":           callingServer + "// " + answering("web", `"requires":{"orders":{}}`) + "\n",
+		"web/server.ts":           callingServer + "// " + plain + "\n",
+		"web/server.json":         serverJSON("web", `"requires":{"orders":{}},"egress":[{"host":"api.example.com","ports":[443]}]`),
 		"shop/go.mod":             "module example.com/shop\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n",
 		"shop/cmd/calls_linux.go": "package cmd\n\nimport _ \"example.com/shop/holon/orders\"\n",
 		"shop/server.go": "package main\n// " + answering("shop", `"requires":{"orders":{}}`) + `
@@ -1084,8 +1087,9 @@ var app = holon.NewApp(holon.AppConfig{Requires: map[string]holon.Requirement{"o
 		if want := []string{"orders lists 0 with 0 contracts", "orders lists 3 with 0 contracts", "shop lists 0 with 1 contracts", "web lists 0 with 0 contracts"}; !slices.Equal(reads, want) {
 			t.Errorf("Holon was asked for %q, want %q", reads, want)
 		}
-		for _, name := range []string{"shop", "web"} {
-			if app := apps[slices.IndexFunc(apps, func(a protocol.App) bool { return a.Name == name })]; !slices.Equal(app.Requires, []string{"orders"}) {
+		for name, limited := range map[string]bool{"shop": false, "web": true} {
+			app := apps[slices.IndexFunc(apps, func(a protocol.App) bool { return a.Name == name })]
+			if !slices.Equal(app.Requires, []string{"orders"}) || slices.Equal(app.Egress.Endpoints(), []string{"api.example.com:443"}) != limited || app.Env["TOKEN"].IsSecret != limited {
 				t.Errorf("%s runs as %+v", name, app)
 			}
 		}
@@ -1242,7 +1246,7 @@ var app = holon.NewApp(holon.AppConfig{PageDir: "dist"})
 			t.Fatalf("deployed %d apps from %d builds, want 1 app from 1 single-pass build", len(*deployed), len(builds.calls))
 		}
 		build := builds.calls[0]
-		labels := map[string]string{"io.modelcontextprotocol.server.name": "io.github.acme/orders", ocispec.AnnotationTitle: "io.github.acme/orders", ocispec.AnnotationVersion: "1.0.0", ocispec.AnnotationDescription: "App", ocispec.AnnotationURL: ""}
+		labels := map[string]string{"io.modelcontextprotocol.server.name": "io.github.acme/orders", ocispec.AnnotationTitle: "io.github.acme/orders", ocispec.AnnotationVersion: "1.0.0", ocispec.AnnotationDescription: "App", ocispec.AnnotationURL: "", ocispec.AnnotationSource: ""}
 		if want := (runtimecontract.BuildSpec{App: "orders", SourceDigest: build.spec.SourceDigest, Page: true, Labels: labels}); !reflect.DeepEqual(build.spec, want) {
 			t.Errorf("build request = %+v, want %+v", build.spec, want)
 		}

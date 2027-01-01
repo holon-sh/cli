@@ -370,7 +370,6 @@ type preparedSource struct {
 	source, origin, entry string
 	metadata              *Metadata
 	server                *mcpregistry.Descriptor
-	declared              json.RawMessage
 	signatures            json.RawMessage
 	read                  func() error // reads its functions, once
 }
@@ -382,13 +381,13 @@ func (s *preparedSource) language() string { return string(slots[s.target()].lan
 func (s *preparedSource) extract(result *Served) error {
 	contract, err := listCatalog(result.Capabilities, result.pages)
 	if err == nil {
-		s.server, err = result.Descriptor()
+		s.server, err = result.Descriptor(s.origin)
 	}
 	if err != nil {
 		return fmt.Errorf("%s: %w", s.origin, err)
 	}
 	s.metadata.Identity, s.metadata.Schema = Identity{Name: s.server.Name, Version: s.server.Version}, contract
-	s.declared, s.signatures = result.ServerInfo, result.Signatures
+	s.signatures = result.Signatures
 	return nil
 }
 
@@ -498,7 +497,7 @@ func runServer(ctx context.Context, toolingDir func() (string, error), s *prepar
 		if err != nil {
 			return nil, err
 		}
-		if s.server, err = declared.Descriptor(); err != nil {
+		if s.server, err = declared.Descriptor(s.origin); err != nil {
 			return nil, fmt.Errorf("%s: %w", s.origin, err)
 		}
 	}
@@ -607,12 +606,14 @@ func runGo(ctx context.Context, s *preparedSource, o Options, methods []string) 
 }
 
 // goConsumer returns s, a Go app, with the contracts of the apps whose clients it imports. A fresh clone does not have the
-// clients, and s does not compile without them. The app that each one calls is the one that the code of s requires or binds.
+// clients, and s does not compile without them. The app that each one calls is the one that s requires or binds, in its
+// server.json or else in its code.
 func goConsumer(ctx context.Context, s *preparedSource, o Options) (Consumer, error) {
 	packages, sources := ownPackages(findUp(evalPath(s.origin), "go.mod"), filepath.Dir(s.file()))
-	c := Consumer{Name: s.origin, Dir: s.origin, Targets: []string{TargetGo}, Descriptor: writtenConfig(sources)}
-	if len(packages) == 0 {
-		return c, nil
+	written, err := serverJSON(s.origin)
+	c := Consumer{Name: s.origin, Dir: s.origin, Targets: []string{TargetGo}, Descriptor: cmp.Or(written, writtenConfig(sources))}
+	if err != nil || len(packages) == 0 {
+		return c, err
 	}
 	if slices.Contains(o.building, s.file()) {
 		return c, fmt.Errorf("contract dependency cycle at %s", s.file())
@@ -632,7 +633,7 @@ func goConsumer(ctx context.Context, s *preparedSource, o Options) (Consumer, er
 	for _, name := range packages {
 		source, known := named[name]
 		if !known {
-			return c, fmt.Errorf("%s is not in Requires or Bindings of the app's AppConfig, where holon reads it before the app compiles; write it there with literals, or with constants of the same package", name)
+			return c, fmt.Errorf("%s is not in Requires or Bindings of the app's AppConfig, or of its server.json if it has one, where holon reads it before the app compiles; write it there with literals, or with constants of the same package", name)
 		}
 		c.Sources = append(c.Sources, source)
 	}
@@ -960,8 +961,17 @@ func (l ListedTools) check(page []json.RawMessage) ([]*mcp.Tool, []Finding, erro
 	return decoded, findings, nil
 }
 
-func (s *Served) Check(rules map[string]protocol.AccessRule) ([]Finding, error) {
+// Check checks what the app in dir lists, and rules for it.
+func (s *Served) Check(dir string, rules map[string]protocol.AccessRule) ([]Finding, error) {
 	listed, findings := ListedTools{}, []Finding{}
+	if descriptor, err := serverJSON(dir); err != nil {
+		return nil, err
+	} else if descriptor != nil {
+		var info struct{ Name string }
+		if json.Unmarshal(s.ServerInfo, &info) == nil && info.Name != "" && info.Name != descriptor.Name {
+			findings = append(findings, Finding{Message: fmt.Sprintf("server.json names %s, but the server names itself %s", descriptor.Name, info.Name)})
+		}
+	}
 	if s.Capabilities == nil || s.Capabilities.Tools != nil {
 		pages, err := s.pages("tools/list")
 		if err != nil {
@@ -1004,7 +1014,8 @@ func Descriptor(ctx context.Context, source string, options Options) (*mcpregist
 	if err != nil {
 		return nil, err
 	}
-	return served.Descriptor()
+	dir, _ := SplitSource(source)
+	return served.Descriptor(dir)
 }
 
 // Read starts the app at source, and returns what it declares and what methods list.
@@ -1046,7 +1057,7 @@ func Findings(ctx context.Context, c Consumer, options Options) ([]Finding, erro
 	if err != nil {
 		return nil, err
 	}
-	findings, err := served.Check(nil)
+	findings, err := served.Check(origin, nil)
 	if err != nil {
 		return nil, err
 	}

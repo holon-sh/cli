@@ -10,6 +10,7 @@ import (
 )
 
 func TestDiscoverApps(t *testing.T) {
+	descriptor := func(name string) string { return `{"name":"` + name + `","version":"1.0.0"}` }
 	goMod := func(name, sdk string) string {
 		return "module example.com/" + name + "\n\ngo 1.27.0\n\nrequire github.com/" + sdk + "\n"
 	}
@@ -25,11 +26,16 @@ func TestDiscoverApps(t *testing.T) {
 		{name: "a project names its app over its folder", dir: "checkout-123", files: project("@acme/orders_api"), want: "orders-api:."},
 		{name: "a Go module names its app", dir: "checkout-456", files: map[string]string{"go.mod": goMod("orders_api", "holon-sh/sdk-go v0.0.1"), "package.json": `{"name":"web","private":true}`, "server.go": "package main\n"}, want: "orders-api:."},
 		{name: "a folder names an app whose project cannot", dir: "my-app", files: project("@acme/auth"), want: "my-app:."},
+		{name: "a descriptor names the app over its project, and over the apps in its folder", dir: "checkout-123", files: map[string]string{"server.json": descriptor("io.github.acme/orders"), "package.json": `{"name":"web"}`, "server.js": "", "other/server.py": "", "other/pyproject.toml": python}, want: "orders:."},
+		{name: "a descriptor beside no entry", dir: "orders", files: map[string]string{"server.json": descriptor("io.github.acme/orders")}},
+		{name: "a symlinked descriptor", dir: "orders", files: map[string]string{"real.json": descriptor("io.github.acme/orders"), "server.py": ""}, links: map[string]string{"server.json": "real.json"}, wantErr: "regular file"},
 		{name: "a reserved name", dir: "auth", files: project("@acme/auth"), wantErr: "cannot derive a valid app name"},
 		{name: "an app in a folder of an app", dir: "orders", files: map[string]string{"other/server.py": "", "other/pyproject.toml": python, "server.py": "", "pyproject.toml": python}, wantErr: "list the ones to run"},
 		{
-			name: "only folders that are apps", dir: "project", want: "beta:beta delta:delta gamma:gamma",
+			name: "only folders that are apps", dir: "project", want: "alpha:alpha beta:beta delta:delta gamma:gamma",
 			files: map[string]string{
+				"alpha/server.py":             "",
+				"alpha/server.json":           descriptor("io.github.acme/alpha"),
 				"beta/app.py":                 "",
 				"beta/server.go":              "",
 				"beta/pyproject.toml":         python,

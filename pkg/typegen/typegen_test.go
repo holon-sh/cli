@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -96,7 +97,7 @@ func declares(declared string) (*mcpregistry.Descriptor, error) {
 	if declared != "" {
 		served.Capabilities.Extensions = map[string]any{appExtension: json.RawMessage(declared)}
 	}
-	return served.Descriptor()
+	return served.Descriptor("")
 }
 
 func need(t *testing.T, language string) {
@@ -491,17 +492,20 @@ func TestCheck(t *testing.T) {
 		name          string
 		pages, events []string
 		rules         map[string]protocol.AccessRule
+		serverInfo    string
 		refused       bool
 		findings      int
 	}{
-		{"rules for listed tools", []string{"[" + get + "]", "[" + run + "]", "null"}, nil, map[string]protocol.AccessRule{"get": {}, "run": {}}, false, -1},
-		{"rules for listed events", []string{"[" + get + "]"}, []string{`{"events":[{"name":"order_placed","inputSchema":{"type":"object"},"payloadSchema":{}}]}`}, map[string]protocol.AccessRule{"get": {}, "order_placed": {}}, false, -1},
-		{"rule for an unlisted tool", []string{"[" + get + "]"}, nil, map[string]protocol.AccessRule{"remove": {}}, true, -1},
-		{"listed twice", []string{"[" + get + "]", "[" + get + "]"}, nil, nil, true, -1},
-		{"names taken in a client", []string{`[{"name":"render_video","inputSchema":{"type":"object"}},{"name":"renderVideo","inputSchema":{"type":"object"}}]`}, nil, nil, false, 6},
+		{"rules for listed tools", []string{"[" + get + "]", "[" + run + "]", "null"}, nil, map[string]protocol.AccessRule{"get": {}, "run": {}}, "", false, -1},
+		{"rules for listed events", []string{"[" + get + "]"}, []string{`{"events":[{"name":"order_placed","inputSchema":{"type":"object"},"payloadSchema":{}}]}`}, map[string]protocol.AccessRule{"get": {}, "order_placed": {}}, "", false, -1},
+		{"rule for an unlisted tool", []string{"[" + get + "]"}, nil, map[string]protocol.AccessRule{"remove": {}}, "", true, -1},
+		{"listed twice", []string{"[" + get + "]", "[" + get + "]"}, nil, nil, "", true, -1},
+		{"matching server.json name", nil, nil, nil, `{"name":"example.com/orders"}`, false, 0},
+		{"names taken in a client", []string{`[{"name":"render_video","inputSchema":{"type":"object"}},{"name":"renderVideo","inputSchema":{"type":"object"}}]`}, nil, nil, "", false, 6},
+		{"mismatched server.json name", nil, nil, nil, `{"name":"orders"}`, false, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			served := &Served{Capabilities: &mcp.ServerCapabilities{}, Lists: map[string]ServedList{}}
+			served := &Served{ServerInfo: json.RawMessage(tc.serverInfo), Capabilities: &mcp.ServerCapabilities{}, Lists: map[string]ServedList{}}
 			if tc.pages != nil {
 				var pages []json.RawMessage
 				for _, page := range tc.pages {
@@ -518,7 +522,9 @@ func TestCheck(t *testing.T) {
 				served.Capabilities.AddExtension(eventsExtension, nil)
 				served.Lists["events/list"] = ServedList{Pages: pages}
 			}
-			findings, err := served.Check(tc.rules)
+			dir := t.TempDir()
+			put(t, dir, "server.json", `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`)
+			findings, err := served.Check(dir, tc.rules)
 			if (err != nil) != tc.refused {
 				t.Fatalf("Check = %v, want refused %t", err, tc.refused)
 			}
@@ -553,34 +559,48 @@ func TestResolveDocumentFindsServerSources(t *testing.T) {
 	}
 }
 
-// The egress in a server.json that nothing reads would not limit the app.
-func TestSourceAppsWithAServerJSONDoNotStart(t *testing.T) {
+func TestAServerJSONDeclaresTheAppInItsFolder(t *testing.T) {
 	root := t.TempDir()
-	options := Options{Run: func(context.Context, string, []Source, []string) (*Served, error) {
-		t.Error("the app was started")
-		return &Served{}, nil
-	}}
 	testfiles.Write(t, root, map[string]string{
-		"python/app.py": "", "python/server.json": "{}", "go/app.go": "", "go/server.json": "{}",
-		"typescript/src/app.ts": "", "typescript/server.json": "{}", "typescript/package.json": "{}",
-		"module/go.mod": "", "module/gateway/main.go": "", "module/gateway/server.json": "{}",
-		"between/go.mod": "", "between/pyproject.toml": "", "between/package.json": "{}", "between/orders/server.json": "{}",
+		"python/app.py": "", "typescript/src/app.ts": "", "typescript/package.json": "{}", "go/app.go": "",
+		"module/go.mod": "", "module/gateway/main.go": "", "between/go.mod": "", "between/pyproject.toml": "", "between/package.json": "{}",
 		"between/orders/cmd/main.go": "", "between/orders/src/main.py": "", "between/orders/src/main.ts": "",
 	})
-	for p, file := range map[string]string{
+	const declared = `{"name":"example.com/%s","version":"1.0.0","description":"App","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"stock":{}},"egress":[{"host":"{HOST}","ports":[443]}]}}},
+		"packages":[{"registryType":"oci","transport":{"type":"streamable-http","url":"http://localhost:8080/mcp"},"environmentVariables":[{"name":"HOST"}]}]}`
+	answers := func(extensions map[string]any) Options {
+		return Options{Run: func(context.Context, string, []Source, []string) (*Served, error) {
+			return &Served{ServerInfo: json.RawMessage(`{"name":"server"}`), Capabilities: &mcp.ServerCapabilities{Extensions: extensions}}, nil
+		}}
+	}
+	for source, dir := range map[string]string{
 		"python": "python", "python/app.py": "python", "typescript": "typescript", "typescript/src/app.ts": "typescript", "go": "go", "go/app.go": "go",
 		"module/gateway/main.go": "module/gateway", "between/orders/cmd/main.go": "between/orders",
 		"between/orders/src/main.py": "between/orders", "between/orders/src/main.ts": "between/orders",
 	} {
-		p, want := filepath.Join(root, p), filepath.Join(root, file, "server.json")+" is no longer read: move what it declares into the app's constructor and delete the file"
-		_, declared := Descriptor(t.Context(), p, options)
-		_, resolved := ResolveDocument(t.Context(), Source{Server: Path{Dir: p}}, options)
-		_, checked := Findings(t.Context(), Consumer{Server: Path{Dir: p}}, options)
-		for _, err := range []error{declared, resolved, checked} {
-			if err == nil || err.Error() != want {
-				t.Errorf("%s: err = %v, want %q", p, err, want)
+		file, source := filepath.Join(root, dir, "server.json"), filepath.Join(root, source)
+		put(t, root, dir+"/server.json", fmt.Sprintf(declared, path.Base(dir)))
+		d := must(Descriptor(t.Context(), source, answers(nil)))(t)
+		var runtime protocol.BuildRuntime
+		d.Declare(&runtime)
+		must(d.ResolvePackage(&runtime, false))(t)
+		if d.Name != "example.com/"+path.Base(dir) || !slices.Equal(runtime.Requires, []string{"stock"}) || len(runtime.Egress) != 1 || len(runtime.Env) != 1 || runtime.Port != 8080 {
+			t.Errorf("%s declares %s with %+v", source, d.Name, runtime)
+		}
+		if d, err := Descriptor(t.Context(), source, answers(map[string]any{appExtension: map[string]any{}})); err == nil || !strings.HasPrefix(err.Error(), file+" and the app's own code, which serves the extension sh.holon/app, both declare the app: keep only one of them") {
+			t.Errorf("%s = %+v, %v, want an error that names both places", source, d, err)
+		}
+		for _, invalid := range []string{`{"name":"orders","version":"1.0.0","description":"App"}`, `{"name":"example.com/orders","version":"1.0.0"}`, strings.Replace(fmt.Sprintf(declared, "orders"), "egress", "egres", 1)} {
+			put(t, root, dir+"/server.json", invalid)
+			if d, err := Descriptor(t.Context(), source, answers(nil)); err == nil || !strings.HasPrefix(err.Error(), file+": ") {
+				t.Errorf("%s with %s = %+v, %v, want an error", source, invalid, d, err)
 			}
 		}
+	}
+	unread := filepath.Join(root, "typescript/src/server.json")
+	put(t, root, "typescript/src/server.json", fmt.Sprintf(declared, "src"))
+	if _, err := Descriptor(t.Context(), filepath.Join(root, "typescript"), Options{}); err == nil || !strings.HasPrefix(err.Error(), unread+" is not read") {
+		t.Errorf("err = %v, want it to refuse %s", err, unread)
 	}
 }
 
@@ -684,7 +704,7 @@ func TestDeclarations(t *testing.T) {
 		}
 	}
 	for _, info := range []string{"", `{"name":"shop","version":"1.0.0","description":"Shop"}`, `{"name":"example.com/shop","version":"latest","description":"Shop"}`, `{"name":"example.com/shop","version":"1.0.0"}`} {
-		if d, err := (&Served{ServerInfo: json.RawMessage(info)}).Descriptor(); err == nil {
+		if d, err := (&Served{ServerInfo: json.RawMessage(info)}).Descriptor(""); err == nil {
 			t.Errorf("%s = %+v, want an error", info, d)
 		}
 	}
