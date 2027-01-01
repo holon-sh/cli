@@ -196,9 +196,10 @@ func newLocalAuthManager(config ClientConfig) (*Client, error) {
 		manager.machine = &clientcredentials.Config{ClientID: id, ClientSecret: secret, AuthStyle: oauth2.AuthStyleInHeader}
 	} else if token := os.Getenv("HOLON_ID_TOKEN"); token != "" {
 		manager.assertion = func(context.Context) (string, error) { return token, nil }
-	} else if request := os.Getenv("ACTIONS_ID_TOKEN_REQUEST_URL"); request != "" {
-		runner := os.Getenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
-		manager.assertion = func(ctx context.Context) (string, error) { return manager.githubAssertion(ctx, request, runner) }
+	} else if os.Getenv("ACTIONS_ID_TOKEN_REQUEST_URL") != "" {
+		manager.assertion = func(ctx context.Context) (string, error) {
+			return clientutil.GitHubToken(ctx, manager.clientWithTimeout(discoveryTimeout), manager.info.OAuth.Issuer)
+		}
 	}
 	if manager.assertion != nil {
 		manager.machine = &clientcredentials.Config{AuthStyle: oauth2.AuthStyleInParams}
@@ -397,11 +398,15 @@ func (m *Client) revokeRefreshTokens(ctx context.Context) error {
 	// The response body is ignored per [RFC 7009 §2.2], and could echo the token.
 	//
 	// [RFC 7009 §2.2]: https://www.rfc-editor.org/rfc/rfc7009.html#section-2.2
-	status, _, err := m.identityRequest(request)
-	if err == nil && status != http.StatusOK {
-		err = fmt.Errorf("%w: HTTP %d", errOAuthFailed, status)
+	response, err := m.clientWithTimeout(discoveryTimeout).Do(request)
+	if err != nil {
+		return err
 	}
-	return err
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return fmt.Errorf("%w: HTTP %d", errOAuthFailed, response.StatusCode)
+	}
+	return nil
 }
 
 // discover reads the issuer's metadata at the [OIDC Discovery §4] path, which differs from RFC 8414 for path issuers,
@@ -426,16 +431,6 @@ func (m *Client) discover(ctx context.Context, oauth protocol.OAuthInfo) (*oauth
 		ClientID: oauth.CLIClientID, Scopes: []string{"openid", "offline_access"},
 		Endpoint: oauth2.Endpoint{TokenURL: metadata.Token, DeviceAuthURL: metadata.Device, AuthStyle: oauth2.AuthStyleInParams},
 	}, metadata.Revocation, nil
-}
-
-func (m *Client) identityRequest(request *http.Request) (int, []byte, error) {
-	response, err := m.clientWithTimeout(discoveryTimeout).Do(request)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer func() { _ = response.Body.Close() }()
-	data, err := clientutil.ReadLimited(response.Body, maxDiscoveryBytes)
-	return response.StatusCode, data, err
 }
 
 // validOAuthToken checks the parameters of a successful response per [RFC 6749 §5.1]: access_token and a
@@ -643,21 +638,6 @@ func (m *Client) machineToken(ctx context.Context, audience string) (*oauth2.Tok
 	}
 	m.state.Access[audience] = token
 	return token, nil
-}
-
-func (m *Client) githubAssertion(ctx context.Context, requestURL, runner string) (string, error) {
-	var status int
-	var body []byte
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL+"&audience="+url.QueryEscape(m.info.OAuth.Issuer), nil)
-	if err == nil {
-		request.Header.Set(protocol.HeaderAuthorization, "Bearer "+runner)
-		status, body, err = m.identityRequest(request)
-	}
-	var issued struct{ Value string }
-	if err != nil || status != http.StatusOK || json.Unmarshal(body, &issued) != nil || issued.Value == "" {
-		return "", fmt.Errorf("GitHub Actions issued no identity token: %w", cmp.Or(ctx.Err(), err, fmt.Errorf("HTTP %d", status)))
-	}
-	return issued.Value, nil
 }
 
 func (config ClientConfig) AppToken(ctx context.Context, resource, refused string) (string, error) {

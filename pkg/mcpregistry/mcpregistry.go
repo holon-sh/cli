@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -40,7 +41,8 @@ type Descriptor struct {
 	Description string      `json:"description"`
 	WebsiteURL  string      `json:"websiteUrl"`
 	Repository  struct {
-		URL string `json:"url"`
+		URL    string `json:"url"`
+		Source string `json:"source"`
 	} `json:"repository"`
 	Remotes       []Transport `json:"remotes"`
 	Packages      []Package   `json:"packages"`
@@ -165,15 +167,19 @@ func ReadDescriptor(file string) (*Descriptor, error) {
 	return parseDescriptor(data, true)
 }
 
+// document is a server.json, whose publisher metadata has what the server declares to Holon.
+type document[Declared any] struct {
+	Schema string `json:"$schema"`
+	Descriptor
+	Meta struct {
+		Publisher struct {
+			Holon Declared `json:"sh.holon"`
+		} `json:"io.modelcontextprotocol.registry/publisher-provided"`
+	} `json:"_meta"`
+}
+
 func parseDescriptor(data []byte, strict bool) (*Descriptor, error) {
-	var raw struct {
-		Descriptor
-		Meta struct {
-			Publisher struct {
-				Holon json.RawMessage `json:"sh.holon"`
-			} `json:"io.modelcontextprotocol.registry/publisher-provided"`
-		} `json:"_meta"`
-	}
+	var raw document[json.RawMessage]
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, fmt.Errorf("decode server.json: %w", err)
 	}
@@ -252,6 +258,58 @@ func Fetch(ctx context.Context, httpClient *http.Client, ref wire.RegistryRef) (
 		return nil, errors.New("MCP registry returned a different server name or version")
 	}
 	return d, nil
+}
+
+// Document returns the server.json that declares d.
+func (d *Descriptor) Document() ([]byte, error) {
+	declared := document[HolonMetadata]{Schema: Schema, Descriptor: *d}
+	declared.Meta.Publisher.Holon = d.HolonMetadata
+	return jsonv2.Marshal(declared, jsonv2.OmitZeroStructFields(true))
+}
+
+// Publish adds server, a server.json, with image as its OCI package to registry, signed in as the GitHub Actions job that this
+// runs in.
+func Publish(ctx context.Context, registry string, server []byte, image string) error {
+	if err := wire.ValidateRegistry(registry); err != nil {
+		return err
+	}
+	var published struct {
+		Packages []struct {
+			RegistryType string         `json:"registryType"`
+			Identifier   string         `json:"identifier"`
+			Rest         jsontext.Value `json:",embed"`
+		} `json:"packages"`
+		Rest jsontext.Value `json:",embed"`
+	}
+	if err := jsonv2.Unmarshal(server, &published); err != nil {
+		return err
+	}
+	for i := range published.Packages {
+		if p := &published.Packages[i]; p.RegistryType == "oci" {
+			p.Identifier = image
+		}
+	}
+	server, err := jsonv2.Marshal(published)
+	if err != nil {
+		return err
+	}
+	client := &http.Client{Timeout: time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	origin, _ := url.Parse(registry)
+	identity, err := clientutil.GitHubToken(ctx, client, origin.Scheme+"://"+origin.Host)
+	if err != nil {
+		return err
+	}
+	login, _ := json.Marshal(map[string]string{"oidc_token": identity})
+	var session struct {
+		Token string `json:"registry_token"`
+	}
+	if err := clientutil.SendJSON(ctx, client, http.MethodPost, origin.JoinPath("v0/auth/github-oidc").String(), "", login, &session); err != nil {
+		return err
+	}
+	if session.Token == "" {
+		return fmt.Errorf("%s answered the sign-in without a registry_token", registry)
+	}
+	return clientutil.SendJSON(ctx, client, http.MethodPost, origin.JoinPath("v0/publish").String(), session.Token, server, &struct{}{})
 }
 
 func BuildRecord(app wire.App, d *Descriptor) wire.BuildRecord {

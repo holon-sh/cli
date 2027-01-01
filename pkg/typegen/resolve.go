@@ -79,7 +79,6 @@ type Options struct {
 	SignIn         SignIn
 	AppContract    AppContract
 	Workspace      Workspace
-	Identity       *Identity
 	Sources        []Source // of the clients that [Read] builds a Go server with, over those that Workspace has
 	Elicit         Elicit
 	WriteDir       bool
@@ -675,7 +674,11 @@ func listServer(ctx context.Context, address string, methods []string) (*Served,
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
-	session, err := dial(ctx, "http://"+address+"/mcp", http.DefaultClient, clientCapabilities, nil)
+	return listEndpoint(ctx, "http://"+address+"/mcp", methods)
+}
+
+func listEndpoint(ctx context.Context, location string, methods []string) (*Served, error) {
+	session, err := dial(ctx, location, http.DefaultClient, clientCapabilities, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -933,6 +936,30 @@ func Read(ctx context.Context, source string, options Options, methods ...string
 	return runServer(ctx, toolingDir, &preparedSource{source: source, origin: origin, entry: entry}, options.defaults(), methods...)
 }
 
+// Running returns what the app in dir declares, which answers at location, and its contract.
+func Running(ctx context.Context, dir, location string) (*mcpregistry.Descriptor, *Document, error) {
+	limited, cancel := context.WithTimeout(ctx, serverTimeout)
+	defer cancel()
+	served, err := listEndpoint(limited, location, runtimecontract.CatalogMethods)
+	if err != nil {
+		return nil, nil, err
+	}
+	contract, err := listCatalog(served.Capabilities, served.pages)
+	var app *mcpregistry.Descriptor
+	if err == nil {
+		app, err = served.Descriptor(dir)
+	}
+	var identity Identity
+	if err == nil {
+		identity, err = identityOf(app)
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("%s: %w", location, err)
+	}
+	document, err := NewDocument(&Metadata{Identity: identity, Schema: contract})
+	return app, document, err
+}
+
 func Findings(ctx context.Context, c Consumer, options Options) ([]Finding, error) {
 	origin, entry, err := serverEntry(c.Server.Dir)
 	source := &preparedSource{source: c.Server.Dir, origin: origin, entry: entry, server: c.Descriptor}
@@ -1001,7 +1028,7 @@ func ResolveDocument(ctx context.Context, source Source, options Options) (*Docu
 	case Registry:
 		return resolveRegistry(ctx, server, o)
 	case Endpoint:
-		return liveContract(ctx, string(server), o.Identity, endpointClient(source.Alias, server, o))
+		return liveContract(ctx, string(server), nil, endpointClient(source.Alias, server, o))
 	case OpenAPI:
 		return compileOpenAPI(ctx, server)
 	case Installed:

@@ -916,7 +916,7 @@ server = MCPServer("io.github.acme/consumer", version="1.0.0", description="App"
 	})
 }
 
-func TestDeployTopologicalDependencyWaves(t *testing.T) {
+func TestDeployBuildsAnAppAfterThoseItCalls(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		checkoutContract := `{"serverInfo":{"name":"example.com/checkout","version":"1.0.0","description":"Checkout"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"inspect","inputSchema":{"type":"object"}}]}]}}}`

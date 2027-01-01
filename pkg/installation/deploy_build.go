@@ -70,33 +70,26 @@ func deploySources(ctx context.Context, apps []manifestApp, read map[string]stri
 	upload.output.problem("MCP contracts", errors.Join(unread...))
 
 	var mu sync.Mutex
-	built := map[string]bool{}
-	for remaining := slices.Sorted(maps.Keys(sources)); len(remaining) > 0; {
-		var wave, next []string
-		for _, name := range remaining {
-			if slices.ContainsFunc(sources[name].uses(), func(req string) bool { return sources[req] != nil && !built[req] }) {
-				next = append(next, name)
-			} else {
-				wave = append(wave, name)
+	group, gctx := errgroup.WithContext(ctx)
+	builds := make(map[string]func() error, len(sources))
+	for name, app := range sources {
+		builds[name] = sync.OnceValue(func() error {
+			for _, name := range app.uses() {
+				if build := builds[name]; build != nil {
+					if err := build(); err != nil {
+						return err
+					}
+				}
 			}
-		}
-		if len(wave) == 0 {
-			return fmt.Errorf("dependency cycle among %s", strings.Join(remaining, ", "))
-		}
-		group, gctx := errgroup.WithContext(ctx)
-		for _, name := range wave {
-			group.Go(func() error {
-				defer upload.output.measure(name, "build and upload")()
-				return buildSourceApp(gctx, upload, sources[name], read[name], docs, &mu)
-			})
-		}
-		if err := group.Wait(); err != nil {
-			return err
-		}
-		for _, name := range wave {
-			built[name] = true
-		}
-		remaining = next
+			defer upload.output.measure(name, "build and upload")()
+			return buildSourceApp(gctx, upload, app, read[name], docs, &mu)
+		})
+	}
+	for _, build := range builds {
+		group.Go(build)
+	}
+	if err := group.Wait(); err != nil {
+		return err
 	}
 	for name, app := range sources {
 		archive, _, err := packApp(ctx, *app)

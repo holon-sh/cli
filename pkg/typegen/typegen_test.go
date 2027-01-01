@@ -1119,9 +1119,8 @@ func TestEndpointResolution(t *testing.T) {
 
 	meta := must(ResolveDocument(t.Context(), Source{Server: Endpoint("https://live.example")}, Options{HTTPClient: client}))(t)
 	bare := must(ResolveDocument(t.Context(), Source{Server: Endpoint("https://bare.example")}, Options{HTTPClient: client}))(t)
-	named := must(ResolveDocument(t.Context(), Source{Server: Endpoint("https://live.example")}, Options{HTTPClient: client, Identity: &Identity{"example.com/orders", "1.0.0"}}))(t)
-	if meta.Identity != (Identity{"Orders Live", "99"}) || bare.Identity != (Identity{"bare", "0.0.0"}) || named.Identity != (Identity{"example.com/orders", "1.0.0"}) {
-		t.Fatalf("identities: %+v, %+v, %+v", meta.Identity, bare.Identity, named.Identity)
+	if meta.Identity != (Identity{"Orders Live", "99"}) || bare.Identity != (Identity{"bare", "0.0.0"}) {
+		t.Fatalf("identities: %+v, %+v", meta.Identity, bare.Identity)
 	}
 	if resources := string(mustJSON(t, meta.Schema.Resources)); resources != `[{"uri":"orders://typed","outputSchema":{"type":"string"}},{"uri":"orders://untyped","outputSchema":{}}]` {
 		t.Fatalf("resource schemas: %s", resources)
