@@ -778,13 +778,11 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 	if err := checkTypeScriptServerPackage(ctx, cmp.Or(c.Server.Dir, dir)); err != nil {
 		return err
 	}
+	if err := InstallRuntimes(ctx, c, o); err != nil {
+		return err
+	}
 	var languages []string
 	for _, target := range c.Targets {
-		if pkg, ok := NodePackages[target]; ok {
-			if err := installedRuntime(dir, pkg); err != nil {
-				return err
-			}
-		}
 		languages = append(languages, string(slots[target].language))
 	}
 	slices.Sort(languages)
@@ -807,7 +805,7 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 			}
 			spec = appcheck.Spec{Checker: appcheck.TSC, Program: node.program}
 		case "python":
-			python := cmp.Or(pythonEnvironment(dir), "python3")
+			python := pythonEnvironment(dir)
 			spec = appcheck.Spec{Checker: appcheck.Mypy, Program: "uv", Args: []string{"run", "--quiet", "--no-project", "--python", python, "--with", "mypy==2.5.0", "python"}, Python: python}
 		}
 		if err := appcheck.Run(ctx, dir, spec, append(os.Environ(), hermetic...), o.Stdout, o.Stderr); err != nil {

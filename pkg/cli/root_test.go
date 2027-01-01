@@ -705,7 +705,7 @@ func TestCheckSuppliesMypy(t *testing.T) {
 		files         map[string]string
 	}{
 		{"fresh clone of an app", "app.py", map[string]string{"app.py": "from holon.app import App\napp = App('com.example/client', version='1.0.0', description='App')\n"}},
-		{"root without an environment", "main.py", map[string]string{"main.py": "", "tsconfig.json": tsconfig, "orders/pyproject.toml": pythonProject, "orders/server.py": pythonServer}},
+		{"root beside an app", "main.py", map[string]string{"main.py": "from holon.app import App\n", "tsconfig.json": tsconfig, "orders/pyproject.toml": pythonProject, "orders/server.py": pythonServer}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := tempDir(t)
@@ -791,6 +791,7 @@ esac
 		"uv": `#!/bin/sh
 case "$1" in
 lock) printf 'version = 1\n' > uv.lock ;;
+sync) ln -s "` + repository + `/tooling/python/.venv" .venv ;;
 run) exec "` + uvTool + `" "$@" ;;
 esac
 `,
