@@ -561,6 +561,7 @@ func TestCheckOfAServerEntry(t *testing.T) {
 		{name: "a Go web server that answers a GET of any path", prints: "serves no MCP", files: map[string]string{"go.mod": goMod, "go.sum": goSum, "server.go": listen("GET /")}},
 		{name: "a Go web server that answers everything", prints: "serves no MCP", files: map[string]string{"go.mod": goMod, "go.sum": goSum, "server.go": listen("/")}},
 		{name: "a server under a name that nothing runs", wantErr: "found orders", files: map[string]string{"pyproject.toml": pythonProject, "server.py": "from mcp.server import MCPServer\norders = MCPServer('orders')\n"}},
+		{name: "a server that says only its name", files: map[string]string{"pyproject.toml": pythonProject, "server.py": "from mcp.server import MCPServer\nserver = MCPServer('weather')\n"}},
 		{name: "an app whose entry only imports it", files: map[string]string{"pyproject.toml": pythonProject, "server.py": "from shop.orders import server\n", "shop/orders.py": pythonServer}},
 		{name: "a web server under another name", wantErr: "declares no runtime", files: map[string]string{"pyproject.toml": pythonProject, "web.py": "raise RuntimeError('started')\n"}},
 	} {

@@ -292,11 +292,13 @@ func (s *preparedSource) extract(result *Served) error {
 	if err == nil {
 		s.server, err = result.Descriptor(s.origin)
 	}
+	if err == nil {
+		s.metadata.Identity, err = identityOf(s.server)
+	}
 	if err != nil {
 		return fmt.Errorf("%s: %w", s.origin, err)
 	}
-	s.metadata.Identity, s.metadata.Schema = Identity{Name: s.server.Name, Version: s.server.Version}, contract
-	s.signatures = result.Signatures
+	s.metadata.Schema, s.signatures = contract, result.Signatures
 	return nil
 }
 
@@ -1569,7 +1571,8 @@ func (p *preparer) resolveSources(ctx context.Context, c *preparedConsumer) erro
 		return err
 	}
 	d := cmp.Or(c.Descriptor, &mcpregistry.Descriptor{})
-	identity = cmp.Or(Identity{Name: d.Name, Version: d.Version}, identity, Identity{Name: c.Name, Version: unversioned})
+	declared, _ := identityOf(d)
+	identity = cmp.Or(declared, identity, Identity{Name: c.Name, Version: unversioned})
 	var schema *Contract
 	if c.server != nil {
 		if !lexicallyInside(c.server.origin, c.Dir) {
