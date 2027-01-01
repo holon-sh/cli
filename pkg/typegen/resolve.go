@@ -949,10 +949,14 @@ func Running(ctx context.Context, dir, location string) (*mcpregistry.Descriptor
 	if err == nil {
 		app, err = served.Descriptor(dir)
 	}
+	var identity Identity
+	if err == nil {
+		identity, err = identityOf(app)
+	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s: %w", location, err)
 	}
-	document, err := NewDocument(&Metadata{Identity: Identity{Name: app.Name, Version: app.Version}, Schema: contract})
+	document, err := NewDocument(&Metadata{Identity: identity, Schema: contract})
 	return app, document, err
 }
 

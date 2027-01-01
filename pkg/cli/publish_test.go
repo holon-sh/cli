@@ -102,8 +102,8 @@ func imageRegistry(t *testing.T) (image string, held map[string]stored) {
 
 func TestPublish(t *testing.T) {
 	for _, tc := range []struct {
-		name, declared, serverJSON, private, remote, refusal, moved, token, wantErr string
-		outside, stored                                                             bool
+		name, declared, serverJSON, private, remote, refusal, moved, token, server, wantErr string
+		outside, stored                                                                     bool
 	}{
 		{name: "an app in a public repository", declared: postgresDeclared, private: "false", stored: true},
 		{name: "an app in a private repository", declared: postgresDeclared, private: "true", stored: true},
@@ -118,6 +118,7 @@ func TestPublish(t *testing.T) {
 		{name: "a registry that sends the sign-in elsewhere", declared: `{}`, moved: "/v0/auth/github-oidc", stored: true, wantErr: "HTTP 307"},
 		{name: "a registry that sends the server.json elsewhere", declared: `{}`, moved: "/v0/publish", stored: true, wantErr: "HTTP 307"},
 		{name: "a registry that signs in without a token", declared: `{}`, token: `{}`, stored: true, wantErr: "answered the sign-in without a registry_token"},
+		{name: "a server whose name has no namespace", server: "postgres", wantErr: "declare the server's name, version and description"},
 		{name: "outside GitHub Actions", declared: `{}`, outside: true, stored: true, wantErr: "id-token: write"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -156,7 +157,7 @@ func TestPublish(t *testing.T) {
 				_, _ = w.Write(published)
 			})
 			t.Chdir(t.TempDir())
-			info, capabilities, listed := &mcp.Implementation{Name: "io.github.holon-sh/postgres", Title: "Postgres", Description: "Give each Holon app its own Postgres database.", Version: "0.9.0"}, &mcp.ServerCapabilities{}, postgresServer
+			info, capabilities, listed := &mcp.Implementation{Name: cmp.Or(tc.server, "io.github.holon-sh/postgres"), Title: "Postgres", Description: "Give each Holon app its own Postgres database.", Version: "0.9.0"}, &mcp.ServerCapabilities{}, postgresServer
 			if tc.serverJSON != "" {
 				testfiles.Write(t, ".", map[string]string{"server.json": tc.serverJSON})
 				info, listed = &mcp.Implementation{Name: "postgres", Version: "1"}, described
