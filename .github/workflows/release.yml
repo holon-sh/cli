@@ -1,15 +1,21 @@
-# Releases main as 0.0.1-dev.<run number>: nightly when main moved since the last release, and
-# whenever run by hand. install.sh and holon update take the GitHub release marked latest; the
-# same version goes to PyPI and to npm under latest. Not on every merge: each release adds about
-# 77 MB of holon-types wheels to PyPI, where a project holds 10 GiB, about 138 releases. This
-# workflow can only upload there, so a maintainer deletes old releases by hand with pypi-cleanup,
-# keeping every version that another repository pins. When the wheels of a release no longer fit,
-# the release job stops before anything is published anywhere.
+# Releases main as 0.0.1-dev.<run number>: nightly unless PyPI's newest version is already that
+# commit, and whenever run by hand. install.sh and holon update take the GitHub release marked
+# latest; the same version goes to npm under latest. Never on every merge, and to PyPI only
+# nightly or when a run by hand ticks "Also publish to PyPI": each release adds about 77 MB of
+# holon-types wheels there, where a project holds 10 GiB, about 138 releases. This workflow can
+# only upload there, so a maintainer deletes old releases by hand with pypi-cleanup, keeping
+# every version that another repository pins. When the wheels of a release bound for PyPI no
+# longer fit, the release job stops before anything is published anywhere.
 name: Release
 on:
   schedule:
     - cron: '0 10 * * *'
   workflow_dispatch:
+    inputs:
+      pypi:
+        description: Also publish to PyPI
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -26,12 +32,15 @@ jobs:
       - id: version
         run: |
           echo "version=0.0.1-dev.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
-          released=$(git ls-remote --tags "https://github.com/$GITHUB_REPOSITORY" 'v*' | cut -f1 | grep -cx "$GITHUB_SHA" || true)
-          if [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$released" -gt 0 ]; then
-            echo "new=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "new=true" >> "$GITHUB_OUTPUT"
+          new=true
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            # A release run by hand may have skipped PyPI, so a tag on this commit is not enough.
+            tag=$(curl -fsS --retry 3 https://pypi.org/pypi/holon-types/json | jq -r '"v" + (.info.version | sub("\\.dev"; "-dev."))')
+            if git ls-remote --tags "https://github.com/$GITHUB_REPOSITORY" "$tag" | cut -f1 | grep -qx "$GITHUB_SHA"; then
+              new=false
+            fi
           fi
+          echo "new=$new" >> "$GITHUB_OUTPUT"
   build:
     needs: version
     if: needs.version.outputs.new == 'true'
@@ -52,6 +61,7 @@ jobs:
           pattern: holon-types-*
           path: artifacts
       - name: Stop when PyPI has no room for the wheels
+        if: github.event_name == 'schedule' || inputs.pypi
         env:
           # PyPI's default for a project. Raise it only when PyPI has raised it for holon-types.
           LIMIT: 10737418240
@@ -83,6 +93,7 @@ jobs:
             release/holon_*.tar.gz release/SHA256SUMS
   publish-pypi:
     needs: [version, release]
+    if: github.event_name == 'schedule' || inputs.pypi
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: pypi
