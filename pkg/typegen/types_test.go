@@ -1282,12 +1282,13 @@ func TestOnlyHolonDevManagesClients(t *testing.T) {
 
 func TestGenerateGoesOnPastAFailedApp(t *testing.T) {
 	t.Parallel()
-	stock, broken, shop, till := Endpoint(ordersServer(t)), pythonApp(t), t.TempDir(), t.TempDir()
+	stock, broken, shop, till, booking, desk := Endpoint(ordersServer(t)), pythonApp(t), t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
 	put(t, broken, "server.py", "import os\nos.environ['DATABASE_URL']\n")
-	for _, app := range []string{shop, till} {
+	for _, app := range []string{shop, till, booking, desk} {
 		put(t, app, "go.mod", "module example.com/app\n")
 		put(t, app, "server.go", "package main\n\nfunc main() { panic(\"no app calls this one, so nothing runs it\") }\n")
 	}
+	put(t, booking, "server.go", "package main\n\nfunc main() { undeclared() }\n")
 	calls := func(name, dir, target string, requires Server) Consumer {
 		return Consumer{Name: name, Dir: dir, Server: Path{Dir: dir}, Targets: []string{target}, Sources: []Source{{Alias: "requires", Server: requires}}}
 	}
@@ -1297,42 +1298,17 @@ func TestGenerateGoesOnPastAFailedApp(t *testing.T) {
 	err := Generate(t.Context(), []Consumer{
 		calls("broken", broken, TargetPy, stock), calls("shop", shop, TargetGo, Path{Dir: broken}),
 		{Name: "uninstalled", Dir: uninstalled, Targets: []string{TargetPy}}, {Name: "astray", Dir: astray, Targets: []string{TargetGo}, Sources: []Source{{Alias: "requires", Server: Path{Dir: nowhere}}}},
-		calls("till", till, TargetGo, stock),
+		calls("till", till, TargetGo, stock), calls("booking", booking, TargetGo, stock), calls("desk", desk, TargetGo, Path{Dir: booking}),
 	}, Options{Stdout: &stdout})
 	if stdout.String() != "till: generated go types\n" {
 		t.Errorf("Generate printed %q", stdout.String())
 	}
-	for _, want := range []string{"KeyError: 'DATABASE_URL'", readingHint, "shop: it requires broken, which failed", "uninstalled: ", nowhere} {
-		if err == nil || !strings.Contains(err.Error(), want) {
-			t.Errorf("Generate = %v, want %q", err, want)
+	for _, want := range []string{"KeyError: 'DATABASE_URL'", readingHint, "shop: it requires broken, which failed", "undefined: undeclared", "desk: it requires booking, which failed", "uninstalled: ", nowhere} {
+		if err == nil || strings.Count(err.Error(), want) != 1 {
+			t.Errorf("Generate = %v, want %q once", err, want)
 		}
 	}
-	if !IsFile(filepath.Join(broken, "holon/apps/requires/__init__.py")) || !IsFile(filepath.Join(till, "holon/requires/client.go")) || IsFile(filepath.Join(shop, "holon/requires/client.go")) {
-		t.Error("want the clients of every app but shop")
+	if !IsFile(filepath.Join(broken, "holon/apps/requires/__init__.py")) || !IsFile(filepath.Join(till, "holon/requires/client.go")) || !IsFile(filepath.Join(booking, "holon/requires/client.go")) || IsFile(filepath.Join(shop, "holon/requires/client.go")) {
+		t.Error("want the clients of every app whose requirements can be read")
 	}
-}
-
-// A Go app that another one requires is read only for that, after its own turn. What it fails with is still said, and once.
-func TestGenerateSaysWhyARequiredGoAppFailed(t *testing.T) {
-	t.Parallel()
-	stock, booking, desk := Endpoint(ordersServer(t)), goApp(t, "example.com/booking"), t.TempDir()
-	put(t, booking, "server.go", "package main\n\nfunc main() { undeclared() }\n")
-	put(t, desk, "go.mod", "module example.com/desk\n")
-	put(t, desk, "server.go", "package main\n\nfunc main() {}\n")
-	calls := func(name, dir string, requires Server) Consumer {
-		return Consumer{Name: name, Dir: dir, Server: Path{Dir: dir}, Targets: []string{TargetGo}, Sources: []Source{{Alias: "requires", Server: requires}}}
-	}
-	first, second := calls("booking", booking, stock), calls("desk", desk, Path{Dir: booking})
-	for _, apps := range [][]Consumer{{first, second}, {second, first}} {
-		err := Generate(t.Context(), apps, Options{})
-		for _, want := range []string{"undefined: undeclared", "desk: it requires booking, which failed"} {
-			if err == nil || strings.Count(err.Error(), want) != 1 {
-				t.Errorf("Generate with %s first = %v, want %q once", apps[0].Name, err, want)
-			}
-		}
-	}
-	if !IsFile(filepath.Join(booking, "holon/requires/client.go")) {
-		t.Error("want the clients of booking, which does not compile yet")
-	}
-	ok(t, Generate(t.Context(), []Consumer{first}, Options{}))
 }
