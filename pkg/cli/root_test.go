@@ -690,11 +690,20 @@ func TestCheckRejectsInvalidHooks(t *testing.T) {
 	runFails(t, "unsupported hook file", "check", dir)
 }
 
-func TestCheckPythonClientWithoutAnEnvironment(t *testing.T) {
+func TestCheckSuppliesMypy(t *testing.T) {
 	t.Setenv("VIRTUAL_ENV", "")
-	dir := tempDir(t)
-	testfiles.Write(t, dir, map[string]string{"pyproject.toml": "[project]\nname = \"client\"\ndependencies = [\"holon-sh\"]\n", "main.py": "x: int = 1\n"})
-	run(t, false, "types", "check", dir)
+	for name, environment := range map[string][]string{"environment without mypy": {"uv", "venv"}, "no environment": {"true"}} {
+		t.Run(name, func(t *testing.T) {
+			dir := tempDir(t)
+			testfiles.Write(t, dir, map[string]string{"pyproject.toml": "[project]\nname = \"client\"\ndependencies = [\"holon-sh\"]\n", "main.py": "x: int = 1\n"})
+			create := exec.CommandContext(t.Context(), environment[0], environment[1:]...)
+			create.Dir = dir
+			testfiles.OK(t, create.Run())
+			run(t, false, "types", "check", dir)
+			testfiles.Write(t, dir, map[string]string{"main.py": "x: int = \"\"\n"})
+			runFails(t, "does not type-check", "types", "check", dir)
+		})
+	}
 }
 
 func TestCheckValidatesManifest(t *testing.T) {
@@ -765,16 +774,9 @@ build) exec "` + goTool + `" "$@" ;;
 esac
 `,
 		"uv": `#!/bin/sh
-case "$1" in
-add) sed 's/^dependencies = .*/dependencies = ["holon-sh"]/' pyproject.toml > added && mv added pyproject.toml ;;
-lock) printf 'version = 1\n' > uv.lock ;;
-sync) mkdir -p .venv/bin && cat > .venv/bin/python <<'END' && chmod +x .venv/bin/python ;;
-#!/bin/sh
-case " $* " in *" -m mypy "*) echo "No module named mypy" >&2; exit 1 ;; esac
-exec python3 "$@"
-END
-run) until [ "$1" = python ]; do shift; done && shift && exec python3 "$@" ;;
-esac
+if [ "$1" = "lock" ]; then
+  printf 'version = 1\n' > uv.lock
+fi
 `,
 		"npm": npmInstall,
 	})
@@ -813,9 +815,6 @@ esac
 				t.Errorf("init wrote %s", ProjectFile(tc.dir))
 			}
 			if tc.dir == "my-app" || tc.language == "go" {
-				run(t, false, "check", tc.dir)
-				// As in a fresh clone.
-				testfiles.OK(t, os.RemoveAll(filepath.Join(tc.dir, ".venv")))
 				run(t, false, "check", tc.dir)
 			}
 			if tc.language == "go" {
