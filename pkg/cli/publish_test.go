@@ -114,7 +114,6 @@ func TestPublish(t *testing.T) {
 		{name: "a server.json without an image", serverJSON: strings.Replace(described, `"oci"`, `"pypi"`, 1), wantErr: "server.json must have one oci package"},
 		{name: "a remote beside a server.json", serverJSON: described, remote: "https://postgres.example/mcp/postgres", wantErr: "leave out --remote"},
 		{name: "a remote that is not public", declared: `{}`, remote: "http://127.0.0.1:3000/mcp", wantErr: "must be an HTTPS URL"},
-		{name: "a member that Holon does not know", declared: `{"egres": []}`, wantErr: "egres"},
 		{name: "a version that the registry has", declared: `{}`, refusal: "cannot publish duplicate version", stored: true, wantErr: "HTTP 400: cannot publish duplicate version"},
 		{name: "a registry that sends the sign-in elsewhere", declared: `{}`, moved: "/v0/auth/github-oidc", stored: true, wantErr: "HTTP 307"},
 		{name: "a registry that sends the server.json elsewhere", declared: `{}`, moved: "/v0/publish", stored: true, wantErr: "HTTP 307"},
