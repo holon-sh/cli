@@ -34,7 +34,6 @@ import (
 	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
-	"github.com/holon-sh/protocol/hookartifact"
 	"github.com/holon-sh/protocol/recipe"
 )
 
@@ -58,6 +57,7 @@ type manifestSpec struct {
 	defaultApps       []manifest.App
 	implicitApps      bool
 	sources           []manifestApp
+	read              map[string]string // the digest of the source that each app declared itself from
 }
 
 type resolvedApp struct {
@@ -166,11 +166,87 @@ func (p manifestSpec) app(name string) (manifestApp, error) {
 	if !protocol.ValidAppName(name) {
 		return manifestApp{}, fmt.Errorf("invalid app name %q", name)
 	}
-	apps := slices.Concat(p.Apps, p.sources, manifestApps(p.discovered))
+	apps := p.all()
 	if i := slices.IndexFunc(apps, func(app manifestApp) bool { return app.Name == name }); i >= 0 {
 		return apps[i], nil
 	}
 	return manifestApp{}, fmt.Errorf("unknown app %q", name)
+}
+
+// all lists the apps of the project. The first with a name is the one that has it.
+func (p manifestSpec) all() []manifestApp {
+	return slices.Concat(p.Apps, p.sources, manifestApps(p.discovered))
+}
+
+// declaration is what an app declares from the source that digest names.
+type declaration struct {
+	*mcpregistry.Descriptor
+	digest string
+}
+
+// describe returns what reads the declaration of a source app of manifest. Holon starts the app, in the pod that builds it, so
+// that this machine needs neither its toolchain nor its dependencies.
+func (o buildOptions) describe(manifest manifestSpec) func(context.Context, manifestApp) (declaration, error) {
+	siblings, sources := map[string]typegen.Path{}, map[string]manifestApp{}
+	for _, app := range slices.Backward(manifest.all()) {
+		if delete(siblings, app.Name); app.Path != "" {
+			siblings[app.Name], sources[app.Source()] = typegen.Path{Dir: app.Source()}, app
+		}
+	}
+	upload := &imageUpload{buildOptions: o, apps: slices.Sorted(maps.Keys(siblings)), sources: true}
+	contract := func(ctx context.Context, name string) (*typegen.Document, error) {
+		if app, err := manifest.app(name); err == nil {
+			return o.contract(ctx, app)
+		}
+		document, err := o.manager.appDocument(ctx, protocol.ProductionName, name)
+		if HTTPStatus(err) == http.StatusNotFound {
+			err = errors.New("neither this project nor the installation has the app")
+		}
+		return document, err
+	}
+	options := typegen.Options{
+		HTTPClient: o.HTTPClient, Stderr: o.output.logs(),
+		Workspace: func(string) (map[string]typegen.Path, typegen.AppContract, func()) {
+			return siblings, contract, func() {}
+		},
+	}
+	return func(ctx context.Context, app manifestApp) (declared declaration, err error) {
+		options := options
+		options.Run = func(ctx context.Context, source string, clients []typegen.Source, methods []string) (*typegen.Served, error) {
+			if source != app.Source() {
+				read, err := upload.read(ctx, sources[source], clients, methods)
+				return read.served, err
+			}
+			read, err := upload.read(ctx, app, clients, methods)
+			declared.digest = read.digest
+			return read.served, err
+		}
+		declared.Descriptor, err = typegen.Descriptor(ctx, app.Source(), options)
+		return declared, err
+	}
+}
+
+// contract returns the contract of an app of the project that has no source. It is stored with the app's image, or else the app
+// starts in a session of its own to be read.
+func (o buildOptions) contract(ctx context.Context, app manifestApp) (*typegen.Document, error) {
+	o.production = false
+	alone, err := resolveManifest(ctx, o, manifestSpec{Apps: []manifestApp{app}}, nil, app.Name)
+	if err != nil {
+		return nil, err
+	}
+	resolved := alone.Apps[0].resolved
+	if resolved.document != nil && resolved.document.Schema != nil {
+		return resolved.document, nil
+	}
+	if err := shipApps(ctx, alone.Apps, &imageUpload{buildOptions: o, apps: []string{app.Name}}); err != nil {
+		return nil, err
+	}
+	documents, unread, err := inspectExternalDependencies(ctx, o, declarations(alone.Apps))
+	if err = cmp.Or(err, errors.Join(unread...)); err != nil {
+		return nil, err
+	}
+	o.reads.Store(resolved.Image, documents[app.Name])
+	return documents[app.Name], nil
 }
 
 func resolveManifest(ctx context.Context, options buildOptions, manifest manifestSpec, deployed []protocol.App, apps ...string) (manifestSpec, error) {
@@ -178,12 +254,27 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 		return manifestSpec{}, err
 	}
 	if len(apps) == 0 {
-		for _, app := range slices.Concat(manifest.Apps, manifestApps(manifest.discovered), manifest.sources) {
+		for _, app := range manifest.all() {
 			apps = append(apps, app.Name)
 		}
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	var reading sync.WaitGroup
+	defer reading.Wait()
+	defer cancel()
+	describe, reads := options.describe(manifest), map[string]func() (declaration, error){}
+	for _, app := range manifest.all() {
+		if app.Path != "" && reads[app.Name] == nil {
+			reads[app.Name] = sync.OnceValues(func() (declaration, error) { return describe(ctx, app) })
+		}
+	}
+	for _, name := range apps {
+		if read := reads[name]; read != nil {
+			reading.Go(func() { _, _ = read() })
+		}
+	}
 	resolved, identity := manifest, options.manager.info.OAuth != nil
-	resolved.Apps = nil
+	resolved.Apps, resolved.read = nil, map[string]string{}
 	done, roots := make(map[string]bool, len(apps)), len(apps)
 	for i := 0; i < len(apps); i++ {
 		name := apps[i]
@@ -214,19 +305,16 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 		}
 		switch {
 		case app.Path != "":
-			if _, err := os.Stat(app.Path); err != nil {
-				return manifestSpec{}, fmt.Errorf("%s path: %w", app.Name, err)
-			}
-			if app.resolved.descriptor, err = mcpregistry.ReadDescriptor(filepath.Join(app.Path, "server.json")); errors.Is(err, os.ErrNotExist) {
-				err = nil
-			}
+			var read declaration
+			read, err = reads[name]()
+			app.resolved.descriptor, resolved.read[name] = read.Descriptor, read.digest
 		case app.Descriptor != "":
 			app.resolved.descriptor, err = mcpregistry.ReadDescriptor(app.Descriptor)
 		case app.registry != nil:
 			app.resolved.descriptor, err = mcpregistry.Fetch(ctx, options.HTTPClient, *app.registry)
 		}
 		if err != nil {
-			return manifestSpec{}, fmt.Errorf("%s descriptor: %w", app.Name, err)
+			return manifestSpec{}, fmt.Errorf("%s: %w", app.Name, err)
 		}
 		if d := app.resolved.descriptor; d != nil {
 			d.Declare(&app.resolved.BuildRuntime)
@@ -241,6 +329,9 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 			var pkg mcpregistry.Package
 			if pkg, err = app.resolved.descriptor.ResolvePackage(&app.resolved.BuildRuntime, app.registry != nil); err == nil {
 				app.resolved.stdio = pkg.Transport.Type == "stdio"
+				if app.resolved.stdio && app.Path != "" {
+					err = errors.New("its server.json declares a stdio server, and holon dev and holon deploy run an app's source over HTTP; ship it as an image: app")
+				}
 				if app.registry != nil {
 					if pkg.RegistryType == "oci" {
 						app.resolved.Image = pkg.Identifier
@@ -277,6 +368,9 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 				return manifestSpec{}, err
 			}
 			app.resolved.Image, app.resolved.document = repository.Reference.String()+"@"+descriptor.Digest.String(), own
+			if read, ok := options.reads.Load(app.resolved.Image); ok {
+				app.resolved.document = read.(*typegen.Document)
+			}
 		}
 	}
 	return resolved, nil
@@ -389,42 +483,17 @@ type buildOptions struct {
 	production bool
 	HTTPClient *http.Client
 	output     *progressOutput
-}
-
-type sourceBuild struct {
-	app               *manifestApp
-	root, fingerprint string
-}
-
-func snapshotApp(app manifestApp, snapDir string) (root, fp string, err error) {
-	if clientutil.PathInside(snapDir, app.Path) {
-		return "", "", fmt.Errorf("%s: build metadata must be outside application source", app.Name)
-	}
-	root = filepath.Join(snapDir, "sources", app.Name)
-	if fp, err = snapshotSource(app, root); err == nil {
-		if _, err = hookartifact.Discover(os.DirFS(root)); err == nil {
-			err = checkSourceEntry(app, root)
-		}
-	}
-	return root, fp, err
+	reads      *sync.Map // what Holon read from each source, by the request for it, and from each image
 }
 
 func lockSources(manifest manifestSpec) (func(), error) {
 	var consumers []typegen.Consumer
 	for _, app := range manifest.Apps {
 		if app.Path != "" {
-			consumers = append(consumers, typegen.Consumer{Name: app.Name, Dir: app.Path})
+			consumers = append(consumers, typegen.Consumer{Name: app.Name, Dir: app.Path, Descriptor: app.resolved.descriptor})
 		}
 	}
 	return typegen.AcquireLocks(consumers)
-}
-
-func pathAppConsumer(app manifestApp) (*typegen.Consumer, error) {
-	c, err := typegen.AppConsumer(app.Name, app.Source(), true)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", app.Name, err)
-	}
-	return c, nil
 }
 
 func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []protocol.App, options buildOptions) (_ protocol.AppsRequest, err error) {
@@ -437,38 +506,22 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 	if err := shipApps(ctx, apps, upload); err != nil {
 		return protocol.AppsRequest{}, err
 	}
-	parent, err := os.MkdirTemp("", "holon-types-")
-	if err != nil {
-		return protocol.AppsRequest{}, err
-	}
-	defer func() { _ = os.RemoveAll(parent) }()
-
-	if !options.production {
+	if options.production {
+		if err := deploySources(ctx, apps, resolved.read, deployed, upload); err != nil {
+			return protocol.AppsRequest{}, err
+		}
+	} else {
 		for i := range apps {
 			app := &apps[i]
 			if app.Path == "" {
 				continue
 			}
-			app.resolved.Port, app.resolved.Source = 0, true
-			steps, _ := recipe.Read(os.DirFS(app.Path), app.Entry, recipe.Development)
-			idx := slices.IndexFunc(deployed, func(d protocol.App) bool { return d.Name == app.Name && d.Source })
-			var prev string
-			if idx >= 0 {
-				prev = deployed[idx].Toolchain
+			steps, err := recipe.Read(os.DirFS(app.Path), app.Entry, recipe.Development)
+			if err != nil {
+				return protocol.AppsRequest{}, fmt.Errorf("%s: %w", app.Name, err)
 			}
-			app.resolved.Toolchain = cmp.Or(steps.Toolchain, prev, protocol.ToolchainPyNode)
-			if idx >= 0 {
-				continue
-			}
-			if _, err := pathAppConsumer(*app); err != nil {
-				return protocol.AppsRequest{}, err
-			}
-			if _, _, err := snapshotApp(*app, parent); err != nil {
-				return protocol.AppsRequest{}, err
-			}
+			app.resolved.Port, app.resolved.Source, app.resolved.Toolchain = 0, true, steps.Toolchain
 		}
-	} else if err := deploySources(ctx, apps, deployed, parent, upload); err != nil {
-		return protocol.AppsRequest{}, err
 	}
 	return protocol.AppsRequest{RequestID: strings.ToLower(rand.Text()), Apps: declarations(apps)}, nil
 }
@@ -517,6 +570,7 @@ func shipApps(ctx context.Context, apps []manifestApp, upload *imageUpload) erro
 type imageUpload struct {
 	buildOptions
 	apps    []string
+	sources bool // to the installation's own registry, even if its images go to another
 	mu      sync.Mutex
 	grant   protocol.UploadGrant
 	renewed bool
@@ -548,7 +602,7 @@ func (u *imageUpload) destination(ctx context.Context, app, rejected string) (*r
 	if u.grant.Registry == "" || rejected != "" && rejected == u.grant.Grant && !u.renewed {
 		var grant protocol.UploadGrant
 		var err error
-		if prefix := u.manager.info.ImageRepositoryPrefix; prefix != "" {
+		if prefix := u.manager.info.ImageRepositoryPrefix; prefix != "" && !u.sources {
 			registry, repository, _ := strings.Cut(prefix, "/")
 			repositories := make(map[string]string, len(u.apps))
 			for _, name := range u.apps {
@@ -633,39 +687,27 @@ func importRegistryBuild(ctx context.Context, manager *Client, app manifestApp) 
 	return build, nil
 }
 
-func snapshotSource(app manifestApp, destination string) (string, error) {
-	dir, err := clientConfigDir("")
-	if err != nil {
-		return "", err
+// snapshot copies the source of app to dir, and returns its fingerprint and its recipe.
+func snapshot(app manifestApp, dir string) (fingerprint string, steps recipe.Recipe, err error) {
+	config, err := clientConfigDir("")
+	switch {
+	case err != nil:
+		return "", steps, err
+	case clientutil.PathInside(dir, app.Path):
+		return "", steps, fmt.Errorf("%s: build metadata must be outside application source", app.Name)
+	case clientutil.PathInside(filepath.Join(config, "tls"), app.Path):
+		return "", steps, fmt.Errorf("build context for %s must not contain Holon's certificate authority directory", app.Name)
 	}
-	if clientutil.PathInside(filepath.Join(dir, "tls"), app.Path) {
-		return "", fmt.Errorf("build context for %s must not contain Holon's certificate authority directory", app.Name)
+	if fingerprint, err = typegen.SnapshotSource(app.Name, app.Path, dir); err != nil {
+		return "", steps, err
 	}
-	return typegen.SnapshotSource(app.Name, app.Path, destination)
-}
-
-func checkSourceEntry(app manifestApp, root string) error {
-	if app.Entry != "" && !app.resolved.stdio {
-		if typegen.IsFile(filepath.Join(root, app.Entry)) {
-			return nil
+	if steps, err = recipe.Read(os.DirFS(dir), app.Entry, recipe.Development); err != nil {
+		return "", steps, fmt.Errorf("%w; ship it as an image: app", err)
+	}
+	if app.Entry == "" && steps.Language == recipe.LanguageNode {
+		if pkg, err := typegen.ReadPackageJSON(dir); err != nil || pkg.Launches() {
+			return "", steps, cmp.Or(err, fmt.Errorf("holon dev and holon deploy run an app from its entry file (%s); name it in the app's path, or ship it as an image: app", strings.Join(recipe.Entries, ", ")))
 		}
-		_, err := recipe.Read(os.DirFS(root), app.Entry, recipe.Development)
-		return fmt.Errorf("%s: %w", app.Name, err)
 	}
-	entry, err := typegen.SourceEntry(root)
-	if err != nil {
-		return err
-	}
-	refused := entry == "" || app.resolved.stdio
-	if ext := filepath.Ext(entry); !refused && (ext == ".ts" || ext == ".js") {
-		pkg, err := typegen.ReadPackageJSON(root)
-		if err != nil {
-			return err
-		}
-		refused = pkg.Launches()
-	}
-	if refused {
-		return fmt.Errorf("%s: holon dev and holon deploy run an app from its entry file (%s); name it in the app's path, or ship it as an image: app", app.Name, strings.Join(recipe.Entries, ", "))
-	}
-	return nil
+	return fingerprint, steps, nil
 }

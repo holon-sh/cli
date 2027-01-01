@@ -15,16 +15,15 @@ import (
 	"sync"
 	"unicode"
 
-	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/spf13/cobra"
 )
 
-const targetHelp = "TARGET is an MCP server's URL, [ALIAS=]URL to send <ALIAS>_MCP_TOKEN as its bearer token, an MCP registry version URL (its streamable-http remote is used), or a dependency the server.json in the working directory declares under sh.holon.requires."
+const targetHelp = "TARGET is an MCP server's URL, [ALIAS=]URL to send <ALIAS>_MCP_TOKEN as its bearer token, an MCP registry version URL (its streamable-http remote is used), or the name of an app that the app in the working directory requires."
 
-func newList(signIn typegen.SignIn) *cobra.Command {
+func newList(signIn typegen.SignIn, resolveApp appResolver) *cobra.Command {
 	var asJSON bool
 	cmd := &cobra.Command{
 		Use: "list TARGET", Short: "List an MCP server's tools, prompts and resources",
@@ -32,7 +31,7 @@ func newList(signIn typegen.SignIn) *cobra.Command {
 		Example: `  # A remote server
   holon list https://huggingface.co/mcp
 
-  # A dependency the server.json here declares
+  # An app that the app here requires
   holon list huggingface
 
   # A server that requires a token: DOCS_MCP_TOKEN is sent to it as a bearer token
@@ -42,7 +41,7 @@ func newList(signIn typegen.SignIn) *cobra.Command {
   holon list huggingface --json`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			session, err := connect(cmd, args[0], typegen.Options{SignIn: signIn})
+			session, err := connect(cmd, args[0], typegen.Options{SignIn: signIn, Workspace: resolveApp.workspace("", false)})
 			if err != nil {
 				return err
 			}
@@ -62,7 +61,7 @@ func newList(signIn typegen.SignIn) *cobra.Command {
 	return cmd
 }
 
-func newCall(signIn typegen.SignIn) *cobra.Command {
+func newCall(signIn typegen.SignIn, resolveApp appResolver) *cobra.Command {
 	var asJSON bool
 	var raw string
 	cmd := &cobra.Command{
@@ -72,7 +71,7 @@ func newCall(signIn typegen.SignIn) *cobra.Command {
 		Example: `  # Call a remote server's tool
   holon call https://huggingface.co/mcp hub_repo_details repo_ids='["openai/gpt-oss-120b"]'
 
-  # A dependency the server.json here declares
+  # An app that the app here requires
   holon call huggingface hub_repo_details repo_ids='["openai/gpt-oss-120b"]'
 
   # Arguments as a JSON object
@@ -82,7 +81,7 @@ func newCall(signIn typegen.SignIn) *cobra.Command {
   holon call huggingface hub_repo_details repo_ids='["openai/gpt-oss-120b"]' --json`,
 		Args: cobra.MinimumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			session, err := connect(cmd, args[0], typegen.Options{SignIn: signIn, Elicit: ask(cmd.Context(), cmd.InOrStdin(), cmd.ErrOrStderr())})
+			session, err := connect(cmd, args[0], typegen.Options{SignIn: signIn, Workspace: resolveApp.workspace("", false), Elicit: ask(cmd.Context(), cmd.InOrStdin(), cmd.ErrOrStderr())})
 			if err != nil {
 				return err
 			}
@@ -176,14 +175,17 @@ func ask(ctx context.Context, in io.Reader, out io.Writer) typegen.Elicit {
 func connect(cmd *cobra.Command, arg string, options typegen.Options) (*mcp.ClientSession, error) {
 	source, err := typegen.ParseSource(arg)
 	if _, path := source.Server.(typegen.Path); err == nil && path {
-		d, err := typegen.Descriptor(".")
-		if err != nil {
-			return nil, err
+		const hint = "for a server's source, pass the MCP URL it runs at, such as the one holon dev prints"
+		app, err := typegen.ServerJSON(".")
+		if app == nil && err == nil {
+			app, err = typegen.Descriptor(cmd.Context(), cmp.Or(EnclosingProject(".").App.Entry, "."), options)
 		}
-		requires := cmp.Or(d, &mcpregistry.Descriptor{}).Requires
-		requirement, ok := requires[arg]
+		if err != nil {
+			return nil, fmt.Errorf("%s is not a URL, and what the app here requires is not known; %s: %w", arg, hint, err)
+		}
+		requirement, ok := app.Requires[arg]
 		if !ok {
-			return nil, fmt.Errorf("%s is not a URL or a dependency the server.json here declares (%s); for a server's source, pass the MCP URL it runs at, such as the one holon dev prints", arg, cmp.Or(strings.Join(slices.Sorted(maps.Keys(requires)), ", "), "none"))
+			return nil, fmt.Errorf("%s is not a URL or an app that the app here requires (%s); %s", arg, cmp.Or(strings.Join(slices.Sorted(maps.Keys(app.Requires)), ", "), "none"), hint)
 		}
 		if source, err = typegen.RequiredSource(arg, requirement, typegen.Path{}); err != nil {
 			return nil, err

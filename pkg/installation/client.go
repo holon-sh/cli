@@ -150,7 +150,7 @@ func (m *Client) connect(ctx context.Context) error {
 	if failure, ok := errors.AsType[*httpError](err); ok && failure.MovedTo != "" {
 		return fmt.Errorf("this installation moved to %s; run holon login %s", failure.MovedTo, failure.MovedTo)
 	}
-	if errors.Is(err, errMalformedResponse) {
+	if errors.Is(err, errMalformedResponse) || err == nil && info.CLIProtocol != protocol.CLIProtocol {
 		return fmt.Errorf("this CLI does not support the version of Holon at %s; upgrade the installation, or run holon update if the CLI is older", m.baseURL)
 	}
 	if err != nil {
@@ -691,14 +691,14 @@ func (config ClientConfig) AppContracts(manifestFile string) (typegen.AppContrac
 			manager, initErr = NewClient(ctx, cfg)
 		})
 		if initErr != nil {
-			return nil, fmt.Errorf("%w; make %s a path app in holon.yaml, name its source with -s, or give it a published version or url in server.json", initErr, app)
+			return nil, fmt.Errorf("%w; make %s a path app in holon.yaml, name its source with -s NAME=SOURCE, or require it by its url or published version", initErr, app)
 		}
 		doc, err := manager.appDocument(ctx, protocol.ProductionName, app)
 		switch {
 		case HTTPStatus(err) == http.StatusNotFound:
-			return nil, fmt.Errorf("%s is neither an app in this project nor on the installation (%s); declare it in holon.yaml, name its source with -s, or deploy it to the installation", app, manager.baseURL)
+			return nil, fmt.Errorf("%s is neither an app in this project nor on the installation (%s); declare it in holon.yaml, name its source with -s NAME=SOURCE, or deploy it to the installation", app, manager.baseURL)
 		case signedOut(err):
-			return nil, fmt.Errorf("%w; or make %s a path app in holon.yaml, name its source with -s, or give it a published version or url in server.json", err, app)
+			return nil, fmt.Errorf("%w; or make %s a path app in holon.yaml, name its source with -s NAME=SOURCE, or require it by its url or published version", err, app)
 		}
 		return doc, err
 	}
@@ -813,6 +813,7 @@ func (m *Client) send(ctx context.Context, method, endpoint, token, contentType 
 	}
 	if uid := m.info.Installation.UID; uid != "" {
 		request.Header.Set(protocol.HeaderInstallationUID, uid)
+		request.Header.Set(protocol.HeaderCLIProtocol, protocol.CLIProtocol)
 	}
 	response, err := client.Do(clientutil.Bearer(request, m.console, token))
 	if err != nil {
@@ -908,6 +909,7 @@ func (m *Client) control(ctx context.Context) (_ *mcp.ClientSession, err error) 
 		token, _ := request.Context().Value(bearerKey{}).(string)
 		request = clientutil.Bearer(request, m.console, token)
 		request.Header.Set(protocol.HeaderInstallationUID, m.info.Installation.UID)
+		request.Header.Set(protocol.HeaderCLIProtocol, protocol.CLIProtocol)
 		response, err := base.RoundTrip(request)
 		if err != nil {
 			return nil, err

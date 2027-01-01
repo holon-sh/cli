@@ -13,6 +13,7 @@ import (
 	"hash"
 	"io"
 	"io/fs"
+	"iter"
 	"maps"
 	"net/http"
 	"net/url"
@@ -31,12 +32,12 @@ import (
 	"github.com/moby/patternmatcher"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/manifest"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
-	"github.com/holon-sh/protocol/recipe"
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
@@ -44,6 +45,8 @@ const (
 	devDebounce = 50 * time.Millisecond
 	watching    = "Watching for changes."
 )
+
+var errRedeclared = errors.New("an app declares something else than it did")
 
 type devChange struct {
 	contexts map[string]bool
@@ -118,7 +121,6 @@ func newDevWatcher(manifest manifestSpec, watch func() (fileWatcher, error), out
 			continue
 		}
 		canonPath := canonicalDir(app.Path)
-		w.metadata[filepath.Join(canonPath, "server.json")] = true
 		w.contexts[app.Path] = canonPath
 		rules, rErr := typegen.ReadSourceRules(canonPath)
 		if rErr == nil {
@@ -335,6 +337,20 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 		})
 	}
 	defer func() { cancel(); background.Wait() }()
+	var redeclared <-chan error // answers for the apps in saved, by path
+	saved, stopReading := map[string]bool{}, func() {}
+	compare := func(changed iter.Seq[string]) {
+		stopReading()
+		for path := range changed {
+			saved[path] = true
+		}
+		reading, stop := context.WithCancel(ctx)
+		read, now, paths := make(chan error, 1), *d, maps.Clone(saved)
+		background.Go(func() { read <- now.redeclared(reading, paths) })
+		redeclared, stopReading = read, stop
+	}
+	// A new watcher has not heard of what was saved after its apps were read.
+	compare(maps.Keys(watcher.contexts))
 	for ctx.Err() == nil {
 		if d.rollout {
 			ready, err := SessionReady(d.session)
@@ -352,9 +368,9 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 			}
 		}
 		reportSessionProgress(d.session, d.output, d.rollout)
-		changes := watcher.changes
+		changes, declared, rewatch := watcher.changes, redeclared, false
 		if lifecyclePending(d.session) {
-			changes = nil
+			changes, declared = nil, nil
 		}
 		read, stopRead := d.readSession(ctx)
 		select {
@@ -368,14 +384,31 @@ func (d *devLoop) run(ctx context.Context, stdout io.Writer) error {
 			}
 		case change := <-changes:
 			stopRead()
-			if d.rebuild(ctx, change) {
-				next, err := newDevWatcher(d.manifest, d.watch, d.output)
-				if err != nil {
-					return err
-				}
-				_ = watcher.Close()
-				watcher = next
+			if change.manifest {
+				stopReading()
+				redeclared = nil
+			} else {
+				compare(maps.Keys(change.contexts))
 			}
+			rewatch = d.rebuild(ctx, change)
+		case err := <-declared:
+			stopRead()
+			clear(saved)
+			if errors.Is(err, errRedeclared) {
+				rewatch = d.rebuild(ctx, devChange{manifest: true})
+			} else if err != nil {
+				d.unapplied = true
+				d.output.problem("manifest", err)
+			}
+		}
+		if rewatch {
+			next, err := newDevWatcher(d.manifest, d.watch, d.output)
+			if err != nil {
+				return err
+			}
+			_ = watcher.Close()
+			watcher = next
+			compare(maps.Keys(watcher.contexts))
 		}
 	}
 	return nil
@@ -438,7 +471,7 @@ func (d *devLoop) poll(current protocol.SessionResponse, err error) error {
 
 func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 	rewatch := false
-	if change.manifest || d.unapplied {
+	if change.manifest {
 		redeployed, watchChanged, err := d.apply(ctx)
 		if ctx.Err() != nil {
 			return false
@@ -460,6 +493,32 @@ func (d *devLoop) rebuild(ctx context.Context, change devChange) bool {
 	return rewatch
 }
 
+// redeclared returns errRedeclared if an app in saved, by its path, declares something else than it did. Saves do not wait for
+// it, since Holon first installs the app, and few saves change what one declares. Then apply has nothing left to wait for.
+func (d *devLoop) redeclared(ctx context.Context, saved map[string]bool) error {
+	if d.unapplied {
+		_, _, err := d.resolve(ctx)
+		return cmp.Or(err, errRedeclared)
+	}
+	describe := d.describe(d.manifest)
+	group, ctx := errgroup.WithContext(ctx)
+	for _, app := range d.manifest.Apps {
+		if saved[app.Path] {
+			group.Go(func() error {
+				declared, err := describe(ctx, app)
+				if err != nil {
+					return fmt.Errorf("%s: %w", app.Name, err)
+				}
+				if !reflect.DeepEqual(declared.Descriptor, app.resolved.descriptor) {
+					return errRedeclared
+				}
+				return nil
+			})
+		}
+	}
+	return group.Wait()
+}
+
 func (d *devLoop) recordSession() {
 	record := d.manager.sessionRecordPath(d.manifest, d.apps)
 	_ = writePrivateFile(record, true, []byte(d.session.Name))
@@ -476,17 +535,18 @@ func (d *devLoop) checkOrigin(manifest manifestSpec) error {
 	return nil
 }
 
-func (d *devLoop) apply(ctx context.Context) (bool, bool, error) {
+// resolve reads the project as it is now.
+func (d *devLoop) resolve(ctx context.Context) (manifestSpec, []string, error) {
 	file := ""
 	if d.manifest.startDir == "" {
 		file = d.manifest.file
 	}
 	manifest, err := resolveManifestFile(file, d.manifest.startDir)
 	if err != nil {
-		return false, false, err
+		return manifest, nil, err
 	}
 	if err := d.checkOrigin(manifest); err != nil {
-		return false, false, err
+		return manifest, nil, err
 	}
 	manifest.sources = d.manifest.sources
 	manifest.watchManifestDirs = d.manifest.watchManifestDirs
@@ -500,9 +560,14 @@ func (d *devLoop) apply(ctx context.Context) (bool, bool, error) {
 		err = manifest.discover(apps)
 	}
 	if err != nil {
-		return false, false, err
+		return manifest, nil, err
 	}
 	resolved, err := resolveManifest(ctx, d.buildOptions, manifest, d.session.Apps, apps...)
+	return resolved, apps, err
+}
+
+func (d *devLoop) apply(ctx context.Context) (bool, bool, error) {
+	resolved, apps, err := d.resolve(ctx)
 	if err != nil {
 		return false, false, err
 	}
@@ -760,7 +825,7 @@ func (d *devLoop) read(ctx context.Context, name string) (next heldContract) {
 	if app == nil || next.err != nil {
 		return next
 	}
-	findings, err := next.served.Check(app.resolved.descriptor, app.resolved.Access.Tools)
+	findings, err := next.served.Check(app.Path, app.resolved.Access.Tools)
 	if err == nil {
 		d.output.findings(app.Name, findings)
 		_, err = d.clients(ctx, *app, next.served)
@@ -779,12 +844,13 @@ func (d *devLoop) recordContract(name string, next heldContract) (changed bool) 
 }
 
 func (d *devLoop) clients(ctx context.Context, app manifestApp, own *typegen.Served) (*typegen.Prepared, error) {
-	consumer, err := pathAppConsumer(app)
-	if err != nil || consumer == nil {
-		return nil, err
+	consumer, err := typegen.AppConsumer(app.Name, app.Source(), true)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", app.Name, err)
 	}
+	consumer.Descriptor = app.resolved.descriptor
 	if consumer.Server.Served = own; own == nil {
-		consumer.Server, consumer.ServerUnread = typegen.Path{}, consumer.Server.Dir != ""
+		consumer.Server, consumer.ServerUnread = typegen.Path{}, true
 	}
 	for _, name := range app.uses() {
 		if document := d.contracts[name].document; document != nil {
@@ -804,40 +870,30 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 	if err != nil {
 		return false, err
 	}
+	genDir, err := os.MkdirTemp("", "holon-generated-")
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = os.RemoveAll(genDir) }()
+	if err := prepared.WriteClients(app.Name, genDir); err != nil {
+		return false, err
+	}
+	if own == d.contracts[app.Name].served {
+		if err := prepared.Write(io.Discard); err != nil {
+			return false, err
+		}
+	}
 	userDir, err := os.MkdirTemp("", "holon-source-")
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = os.RemoveAll(userDir) }()
-	fp, err := snapshotSource(app, userDir)
+	fp, steps, err := snapshot(app, userDir)
 	if err != nil {
 		return false, err
 	}
-	var genDir string
-	if prepared != nil {
-		genDir, err = os.MkdirTemp("", "holon-generated-")
-		if err != nil {
-			return false, err
-		}
-		defer func() { _ = os.RemoveAll(genDir) }()
-		if err := prepared.WriteClients(app.Name, genDir); err != nil {
-			return false, err
-		}
-		if own == d.contracts[app.Name].served {
-			if err := prepared.Write(io.Discard); err != nil {
-				return false, err
-			}
-		}
-		for _, name := range app.uses() {
-			fp += name + cmp.Or(d.contracts[name].document, &typegen.Document{}).Digest
-		}
-	}
-	if err := checkSourceEntry(app, userDir); err != nil {
-		return false, err
-	}
-	steps, err := recipe.Read(os.DirFS(userDir), app.Entry, recipe.Development)
-	if err != nil {
-		return false, fmt.Errorf("%s: %w", app.Name, err)
+	for _, name := range app.uses() {
+		fp += name + cmp.Or(d.contracts[name].document, &typegen.Document{}).Digest
 	}
 	// The pod restarts the app for a page it is asked to build, so an app without a page does not ask. A mount asks it to
 	// serve the page instead, for as long as the page is being developed.

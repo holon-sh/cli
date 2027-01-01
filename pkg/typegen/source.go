@@ -50,7 +50,7 @@ const (
 
 var (
 	ErrNoRuntime      = errors.New("declares no runtime: depend on holon-sh or holon-ui in package.json, on holon-sh in pyproject.toml, or on " + GoRuntimeModule + " in go.mod")
-	ErrNoServer       = errors.New("has no server to read outside holon dev and holon deploy, which read it from the installation: make it a path app in holon.yaml, name its source with -s, or give it a published version or url in server.json")
+	ErrNoServer       = errors.New("has no server to read outside holon dev and holon deploy, which read it from the installation: make it a path app in holon.yaml, name its source with -s NAME=SOURCE, or require it by its url or published version")
 	NodePackages      = map[string]string{TargetTS: "holon-sh", TargetUI: "holon-ui"}
 	Manifests         = map[string]string{TargetTS: "package.json", TargetUI: "package.json", TargetPy: "pyproject.toml", TargetGo: "go.mod"}
 	entryTargets      = map[string]string{".py": TargetPy, ".ts": TargetTS, ".js": TargetTS, ".go": TargetGo}
@@ -96,7 +96,14 @@ type Consumer struct {
 	Alias        string
 	ServerUnread bool
 	Targets      []string
+	Descriptor   *mcpregistry.Descriptor // what its server declares, if it has one
 	Sources      []Source
+}
+
+// callsAs reports whether c calls and binds the same apps as other, as two apps do that run one source.
+func (c Consumer) callsAs(other Consumer) bool {
+	own, others := cmp.Or(c.Descriptor, &mcpregistry.Descriptor{}), cmp.Or(other.Descriptor, &mcpregistry.Descriptor{})
+	return maps.Equal(own.Requires, others.Requires) && slices.Equal(slices.Sorted(slices.Values(own.Bindings)), slices.Sorted(slices.Values(others.Bindings)))
 }
 
 type PackageJSON struct {
@@ -187,21 +194,22 @@ func validRegistryRef(r protocol.RegistryRef) error {
 	return r.Validate()
 }
 
-func parseDescriptor(data []byte) (*mcpregistry.Descriptor, error) {
-	if len(data) > mcpregistry.MaxDescriptorBytes {
-		return nil, errors.New("server descriptor exceeds 1 MiB")
-	}
-	d, err := mcpregistry.ParseLocalDescriptor(data)
-	if err != nil {
-		return nil, err
-	}
+func validIdentity(d *mcpregistry.Descriptor) error {
 	if err := validRegistryRef(protocol.RegistryRef{Name: d.Name, Version: d.Version}); err != nil {
-		return nil, err
+		return err
 	}
 	if n := utf8.RuneCountInString(d.Description); n < 1 || n > 100 {
-		return nil, errors.New("server description must contain 1 to 100 characters")
+		return errors.New("server description must contain 1 to 100 characters")
 	}
-	return d, nil
+	return nil
+}
+
+// identityOf returns the identity for the contract of an app that declares d, and an error if d does not say who the app is.
+func identityOf(d *mcpregistry.Descriptor) (Identity, error) {
+	if err := validIdentity(d); err != nil {
+		return Identity{}, fmt.Errorf("%w; declare the server's name, version and description in its MCP constructor, or add a server.json", err)
+	}
+	return Identity{Name: d.Name, Version: d.Version}, nil
 }
 
 func readOptional(p string) ([]byte, error) {
@@ -212,14 +220,16 @@ func readOptional(p string) ([]byte, error) {
 	return data, err
 }
 
-func Descriptor(source string) (*mcpregistry.Descriptor, error) {
-	dir, _ := SplitSource(source)
+// ServerJSON returns what the server.json in dir declares, or nil if dir has none.
+func ServerJSON(dir string) (*mcpregistry.Descriptor, error) {
 	p := filepath.Join(dir, "server.json")
-	data, err := readOptional(p)
-	if err != nil || data == nil {
-		return nil, err
+	d, err := mcpregistry.ReadDescriptor(p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
 	}
-	d, err := parseDescriptor(data)
+	if err == nil {
+		err = validIdentity(d)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", p, err)
 	}
@@ -293,30 +303,28 @@ func serverEntry(p string) (root, entry string, err error) {
 			return "", "", fmt.Errorf("%s cannot be an app's entry: Python imports %s as a module, whose name has no dots", p, entry)
 		}
 	}
+	for dir := path.Dir(entry); dir != "."; dir = path.Dir(dir) {
+		if file := filepath.Join(root, dir, "server.json"); IsFile(file) {
+			return "", "", fmt.Errorf("%s is not read, because the app's folder is %s: move the file there or delete it", file, root)
+		}
+	}
 	return root, entry, nil
 }
 
 // AppConsumer reads what the project at source calls and, if it is an app, where its server is. Whether it is one is known
 // from the project's list of apps or from how holon dev finds them, so its source does not have to tell.
 func AppConsumer(name, source string, app bool) (*Consumer, error) {
-	dir, entry := SplitSource(source)
+	dir, _ := SplitSource(source)
 	targets, err := DeclaredTargets(dir)
+	var own Path
+	if err == nil && app {
+		own.Dir = source
+		_, _, err = serverEntry(source)
+	}
 	if err != nil {
 		return nil, err
 	}
-	if entry == "" {
-		if entry, err = SourceEntry(dir); err != nil {
-			return nil, fmt.Errorf("%s: %w", dir, err)
-		}
-	}
-	var own Path
-	if entry != "" && app {
-		own.Dir = source
-		if _, _, err = serverEntry(source); err != nil {
-			return nil, err
-		}
-	}
-	if len(targets) == 0 && own.Dir == "" {
+	if len(targets) == 0 && !app {
 		return nil, nil
 	}
 	return &Consumer{Name: name, Dir: dir, Targets: targets, Server: own}, nil
@@ -341,7 +349,7 @@ func RequiredSources(app *mcpregistry.Descriptor, paths map[string]Path) ([]Sour
 func RequiredSource(alias string, r mcpregistry.Requirement, p Path) (Source, error) {
 	source, err := Source{Alias: alias}, error(nil)
 	if !validAlias(alias) {
-		return source, fmt.Errorf("alias %q must start with a letter", alias)
+		return source, fmt.Errorf("alias %q must be a DNS label that starts with a letter", alias)
 	}
 	switch {
 	case p.Dir != "":
@@ -488,11 +496,15 @@ func AddPackageMember(data []byte, object, name, value string) ([]byte, error) {
 	return member(open, end, "", strconv.Quote(object)+": {"+newline+indent+indent+entry+newline+indent+"}"), nil
 }
 
-// RunsFromSource reports whether Holon runs dir's server entry: its project depends on an MCP server SDK, or can't be read.
+// RunsFromSource reports whether Holon runs dir's server entry: a server.json is beside it, or its project depends on an MCP
+// server SDK or can't be read.
 func RunsFromSource(dir string) bool {
 	return slices.ContainsFunc(recipe.Entries, func(entry string) bool {
 		if _, err := os.Lstat(filepath.Join(dir, entry)); err != nil {
 			return false
+		}
+		if IsFile(filepath.Join(dir, "server.json")) {
+			return true
 		}
 		switch filepath.Ext(entry) {
 		case ".py":

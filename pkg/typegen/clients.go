@@ -21,6 +21,7 @@ import (
 	"github.com/holon-sh/cli/internal/flong"
 	"github.com/holon-sh/cli/pkg/appcheck"
 	"github.com/holon-sh/protocol"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
@@ -369,8 +370,10 @@ func (c *preparedConsumer) clients(target string, metadata *Metadata, documents 
 		return pythonSlot(metadata.Identity, own, c.ServerUnread, apps, c.bindings)
 	}
 	files, err := typeScriptSlot(target, metadata.Identity, c.Name, own, apps, c.bindings)
-	if err == nil && target == TargetUI && c.server != nil && c.server.declared != nil {
-		slotFiles{target: target, files: files}.write(typeScriptServer, typeScriptDeclared, c.server.declared)
+	if err == nil && target == TargetUI && c.server != nil && c.server.server != nil {
+		var app mcp.Implementation
+		_ = json.Unmarshal([]byte(encoded(c.server.server)), &app)
+		slotFiles{target: target, files: files}.write(typeScriptServer, typeScriptDeclared, app)
 	}
 	return files, err
 }

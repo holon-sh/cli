@@ -9,12 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
-	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -87,10 +88,16 @@ func ordersMetadata() *Metadata {
 
 func writeProvider(t *testing.T, root, name string) {
 	t.Helper()
-	testfiles.Write(t, root, map[string]string{
-		"app.py":      pythonProvider,
-		"server.json": string(mustJSON(t, map[string]any{"name": "example.com/" + name, "version": "1.0.0", "description": name})),
-	})
+	put(t, root, "app.py", strings.Replace(pythonProvider, `"provider"`, fmt.Sprintf(`"example.com/%s", version="1.0.0", description=%[1]q`, name), 1))
+}
+
+// declares returns what an app declares whose extension is declared.
+func declares(declared string) (*mcpregistry.Descriptor, error) {
+	served := &Served{ServerInfo: json.RawMessage(`{"name":"example.com/shop","version":"1.2.0","description":"Shop"}`), Capabilities: &mcp.ServerCapabilities{}}
+	if declared != "" {
+		served.Capabilities.Extensions = map[string]any{appExtension: json.RawMessage(declared)}
+	}
+	return served.Descriptor("")
 }
 
 func need(t *testing.T, language string) {
@@ -109,24 +116,31 @@ func listing(tools ...Tool) Served {
 	return Served{Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}, Lists: map[string]ServedList{"tools/list": {Pages: pages}}}
 }
 
-func fakeRun(results map[string]any) func(context.Context, string, string, string, []string, io.Writer) error {
-	return func(_ context.Context, _, _, _ string, args []string, stdout io.Writer) error {
-		if !strings.Contains(args[2], `"io.modelcontextprotocol/files"`) || !slices.Equal(args[4:], []string{"tools/list", "resources/list", "events/list"}) {
-			return fmt.Errorf("runner asked %q", args[2:])
+// fakeRun answers for the server whose name its entry has, as results say.
+func fakeRun(results map[string]any) Run {
+	return func(_ context.Context, source string, _ []Source, methods []string) (*Served, error) {
+		if !slices.Equal(methods, []string{"tools/list", "resources/list", "events/list"}) {
+			return nil, fmt.Errorf("the server was asked %q", methods)
 		}
-		var d struct{ Name string }
-		if data, err := os.ReadFile(filepath.Join(args[0], "server.json")); err == nil {
-			_ = json.Unmarshal(data, &d)
-		} else if !errors.Is(err, fs.ErrNotExist) {
-			return err
+		dir, entry, err := serverEntry(source)
+		if err != nil {
+			return nil, err
 		}
-		switch r := results[d.Name].(type) {
+		text, err := os.ReadFile(filepath.Join(dir, entry))
+		if err != nil {
+			return nil, err
+		}
+		name := regexp.MustCompile(`example\.com/[\w-]+`).FindString(string(text))
+		switch r := results[name].(type) {
 		case Served:
-			return json.NewEncoder(stdout).Encode(r)
+			if r.ServerInfo == nil {
+				r.ServerInfo = json.RawMessage(`{"name":"` + name + `","version":"1.0.0","description":"App"}`)
+			}
+			return &r, nil
 		case error:
-			return r
+			return nil, r
 		default:
-			return fmt.Errorf("no fake result for %s", d.Name)
+			return nil, fmt.Errorf("no fake result for %s", name)
 		}
 	}
 }
@@ -193,15 +207,14 @@ func imageTransport(t *testing.T, metadata *Metadata, auth, corrupt bool) http.R
 	})
 }
 
-func checkoutConsumer(t *testing.T, targets ...string) (Consumer, func(context.Context, string, string, string, []string, io.Writer) error) {
+func checkoutConsumer(t *testing.T, targets ...string) (Consumer, Run) {
 	t.Helper()
 	root := t.TempDir()
 	checkout, orders := filepath.Join(root, "checkout"), filepath.Join(root, "orders")
 	writeProvider(t, orders, "orders")
 	testfiles.Write(t, checkout, map[string]string{
 		"package.json": `{"type":"module","dependencies":{"holon-sh":"^0.0.1"}}`,
-		"server.ts":    "export default {};\n",
-		"server.json":  string(mustJSON(t, map[string]any{"name": "example.com/checkout", "version": "1.0.0", "description": "Checkout"})),
+		"server.ts":    "export default {}; // example.com/checkout\n",
 	})
 	c := Consumer{Name: "checkout", Dir: checkout, Targets: targets, Server: Path{Dir: filepath.Join(checkout, "server.ts")}, Sources: []Source{{Server: Path{Dir: orders}}}}
 	return c, fakeRun(map[string]any{"example.com/checkout": listing(statusTool), "example.com/orders": listing(lookupTool)})
@@ -460,20 +473,20 @@ func TestCheck(t *testing.T) {
 		run = `{"name":"run","inputSchema":{"type":"object"}}`
 	)
 	for _, tc := range []struct {
-		name                   string
-		pages, events          []string
-		rules                  map[string]protocol.AccessRule
-		descriptor, serverInfo string
-		refused                bool
-		findings               int
+		name          string
+		pages, events []string
+		rules         map[string]protocol.AccessRule
+		serverInfo    string
+		refused       bool
+		findings      int
 	}{
-		{"rules for listed tools", []string{"[" + get + "]", "[" + run + "]", "null"}, nil, map[string]protocol.AccessRule{"get": {}, "run": {}}, "", "", false, -1},
-		{"rules for listed events", []string{"[" + get + "]"}, []string{`{"events":[{"name":"order_placed","inputSchema":{"type":"object"},"payloadSchema":{}}]}`}, map[string]protocol.AccessRule{"get": {}, "order_placed": {}}, "", "", false, -1},
-		{"rule for an unlisted tool", []string{"[" + get + "]"}, nil, map[string]protocol.AccessRule{"remove": {}}, "", "", true, -1},
-		{"listed twice", []string{"[" + get + "]", "[" + get + "]"}, nil, nil, "", "", true, -1},
-		{"matching server.json name", nil, nil, nil, "example.com/orders", `{"name":"example.com/orders"}`, false, 0},
-		{"names taken in a client", []string{`[{"name":"render_video","inputSchema":{"type":"object"}},{"name":"renderVideo","inputSchema":{"type":"object"}}]`}, nil, nil, "", "", false, 6},
-		{"mismatched server.json name", nil, nil, nil, "example.com/orders", `{"name":"orders"}`, false, 1},
+		{"rules for listed tools", []string{"[" + get + "]", "[" + run + "]", "null"}, nil, map[string]protocol.AccessRule{"get": {}, "run": {}}, "", false, -1},
+		{"rules for listed events", []string{"[" + get + "]"}, []string{`{"events":[{"name":"order_placed","inputSchema":{"type":"object"},"payloadSchema":{}}]}`}, map[string]protocol.AccessRule{"get": {}, "order_placed": {}}, "", false, -1},
+		{"rule for an unlisted tool", []string{"[" + get + "]"}, nil, map[string]protocol.AccessRule{"remove": {}}, "", true, -1},
+		{"listed twice", []string{"[" + get + "]", "[" + get + "]"}, nil, nil, "", true, -1},
+		{"matching server.json name", nil, nil, nil, `{"name":"example.com/orders"}`, false, 0},
+		{"names taken in a client", []string{`[{"name":"render_video","inputSchema":{"type":"object"}},{"name":"renderVideo","inputSchema":{"type":"object"}}]`}, nil, nil, "", false, 6},
+		{"mismatched server.json name", nil, nil, nil, `{"name":"orders"}`, false, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			served := &Served{ServerInfo: json.RawMessage(tc.serverInfo), Capabilities: &mcp.ServerCapabilities{}, Lists: map[string]ServedList{}}
@@ -493,11 +506,9 @@ func TestCheck(t *testing.T) {
 				served.Capabilities.AddExtension(eventsExtension, nil)
 				served.Lists["events/list"] = ServedList{Pages: pages}
 			}
-			var desc *mcpregistry.Descriptor
-			if tc.descriptor != "" {
-				desc = &mcpregistry.Descriptor{Name: tc.descriptor}
-			}
-			findings, err := served.Check(desc, tc.rules)
+			dir := t.TempDir()
+			put(t, dir, "server.json", `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`)
+			findings, err := served.Check(dir, tc.rules)
 			if (err != nil) != tc.refused {
 				t.Fatalf("Check = %v, want refused %t", err, tc.refused)
 			}
@@ -505,6 +516,51 @@ func TestCheck(t *testing.T) {
 				t.Fatalf("findings = %+v, want %d", findings, tc.findings)
 			}
 		})
+	}
+}
+
+func TestAServerJSONDeclaresTheAppInItsFolder(t *testing.T) {
+	root := t.TempDir()
+	testfiles.Write(t, root, map[string]string{
+		"python/app.py": "", "typescript/src/app.ts": "", "typescript/package.json": "{}", "go/app.go": "",
+		"module/go.mod": "", "module/gateway/main.go": "", "between/go.mod": "", "between/pyproject.toml": "", "between/package.json": "{}",
+		"between/orders/cmd/main.go": "", "between/orders/src/main.py": "", "between/orders/src/main.ts": "",
+	})
+	const declared = `{"name":"example.com/%s","version":"1.0.0","description":"App","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"stock":{}},"egress":[{"host":"{HOST}","ports":[443]}]}}},
+		"packages":[{"registryType":"oci","transport":{"type":"streamable-http","url":"http://localhost:8080/mcp"},"environmentVariables":[{"name":"HOST"}]}]}`
+	answers := func(extensions map[string]any) Options {
+		return Options{Run: func(context.Context, string, []Source, []string) (*Served, error) {
+			return &Served{ServerInfo: json.RawMessage(`{"name":"server"}`), Capabilities: &mcp.ServerCapabilities{Extensions: extensions}}, nil
+		}}
+	}
+	for source, dir := range map[string]string{
+		"python": "python", "python/app.py": "python", "typescript": "typescript", "typescript/src/app.ts": "typescript", "go": "go", "go/app.go": "go",
+		"module/gateway/main.go": "module/gateway", "between/orders/cmd/main.go": "between/orders",
+		"between/orders/src/main.py": "between/orders", "between/orders/src/main.ts": "between/orders",
+	} {
+		file, source := filepath.Join(root, dir, "server.json"), filepath.Join(root, source)
+		put(t, root, dir+"/server.json", fmt.Sprintf(declared, path.Base(dir)))
+		d := must(Descriptor(t.Context(), source, answers(nil)))(t)
+		var runtime protocol.BuildRuntime
+		d.Declare(&runtime)
+		must(d.ResolvePackage(&runtime, false))(t)
+		if d.Name != "example.com/"+path.Base(dir) || !slices.Equal(runtime.Requires, []string{"stock"}) || len(runtime.Egress) != 1 || len(runtime.Env) != 1 || runtime.Port != 8080 {
+			t.Errorf("%s declares %s with %+v", source, d.Name, runtime)
+		}
+		if d, err := Descriptor(t.Context(), source, answers(map[string]any{appExtension: map[string]any{}})); err == nil || !strings.HasPrefix(err.Error(), file+" and the app's own code, which serves the extension sh.holon/app, both declare the app: keep only one of them") {
+			t.Errorf("%s = %+v, %v, want an error that names both places", source, d, err)
+		}
+		for _, invalid := range []string{`{"name":"orders","version":"1.0.0","description":"App"}`, `{"name":"example.com/orders","version":"1.0.0"}`, strings.Replace(fmt.Sprintf(declared, "orders"), "egress", "egres", 1)} {
+			put(t, root, dir+"/server.json", invalid)
+			if d, err := Descriptor(t.Context(), source, answers(nil)); err == nil || !strings.HasPrefix(err.Error(), file+": ") {
+				t.Errorf("%s with %s = %+v, %v, want an error", source, invalid, d, err)
+			}
+		}
+	}
+	unread := filepath.Join(root, "typescript/src/server.json")
+	put(t, root, "typescript/src/server.json", fmt.Sprintf(declared, "src"))
+	if _, err := Descriptor(t.Context(), filepath.Join(root, "typescript"), Options{}); err == nil || !strings.HasPrefix(err.Error(), unread+" is not read") {
+		t.Errorf("err = %v, want it to refuse %s", err, unread)
 	}
 }
 
@@ -565,41 +621,58 @@ func TestParseAndRequiredSources(t *testing.T) {
 			t.Errorf("ParseSource(%q) = %+v, %v; want %+v", tc.arg, got, err, tc.want)
 		}
 	}
-	const prefix = `{"name":"example.com/checkout","version":"1.0.0","description":"Checkout","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":`
-	for _, tc := range []struct {
-		name, data string
-		want       map[string]Source
-	}{
-		{"registry references and urls", prefix + `{"requires":{"orders":{"name":"example.com/orders","version":"1.0.0"},"docs":{"name":"example.com/documentation","version":"4.4.4","registry":"https://registry.example"},"chat":{"url":"https://mcp.example/mcp"}}}}}}`,
-			map[string]Source{
-				"chat":   {Alias: "chat", Server: Endpoint("https://mcp.example/mcp")},
-				"docs":   {Alias: "docs", Server: Registry{Name: "example.com/documentation", Version: "4.4.4", Registry: "https://registry.example"}},
-				"orders": {Alias: "orders", Server: Registry{Name: "example.com/orders", Version: "1.0.0"}},
-			}},
-		{"invalid descriptor", `{"name":"checkout","version":"1.0.0","description":"Checkout"}`, nil},
-		{"invalid alias", prefix + `{"requires":{"Orders":{"name":"example.com/orders","version":"1.0.0"}}}}}}`, nil},
-		{"unknown requires member", prefix + `{"requires":{"docs":{"url":"https://mcp.example/mcp","header":[]}}}}}}`, nil},
-		{"a url with a version", prefix + `{"requires":{"docs":{"url":"https://mcp.example/mcp","version":"1.0.0"}}}}}}`, nil},
+	d := must(declares(`{"requires":{"orders":{"name":"example.com/orders","version":"1.0.0"},"docs":{"name":"example.com/documentation","version":"4.4.4","registry":"https://registry.example"},"chat":{"url":"https://mcp.example/mcp"},"stock":{}},"bindings":["db"]}`))(t)
+	want := []Source{
+		{Alias: "chat", Server: Endpoint("https://mcp.example/mcp"), Declared: true},
+		{Alias: "db", Server: Path{Dir: "/apps/db"}, Declared: true},
+		{Alias: "docs", Server: Registry{Name: "example.com/documentation", Version: "4.4.4", Registry: "https://registry.example"}, Declared: true},
+		{Alias: "orders", Server: Registry{Name: "example.com/orders", Version: "1.0.0"}, Declared: true},
+		{Alias: "stock", Server: Installed("stock"), Declared: true},
+	}
+	if got := must(RequiredSources(d, map[string]Path{"db": {Dir: "/apps/db"}}))(t); !slices.Equal(got, want) {
+		t.Fatalf("required sources = %#v; want %#v", got, want)
+	}
+}
+
+func TestDeclarations(t *testing.T) {
+	d := must(declares(`{"settings":[{"name":"DATABASE_HOST","isRequired":true},{"name":"DATABASE_URL","description":"The login.","isSecret":true},{"name":"LIMIT","default":"30"}],
+		"egress":[{"host":"{DATABASE_HOST}","ports":[5432]}],"requires":{"audit":{"mayAct":true},"orders":{}},"bindings":["postgres"],"wellKnown":["oauth-protected-resource"]}`))(t)
+	runtime := protocol.BuildRuntime{}
+	d.Declare(&runtime)
+	must(d.ResolvePackage(&runtime, false))(t)
+	want := protocol.BuildRuntime{
+		Port: 3000, Args: []protocol.Template{}, EnvTemplates: map[string]protocol.Template{},
+		Env:      map[string]protocol.Input{"DATABASE_HOST": {IsRequired: true}, "DATABASE_URL": {IsSecret: true}, "LIMIT": {Default: new("30")}},
+		Egress:   protocol.Egress{{Host: "{DATABASE_HOST}", Ports: []int32{5432}}},
+		Requires: []string{"audit", "orders"}, MayAct: []string{"audit"}, Bindings: []string{"postgres"},
+	}
+	if d.Name != "example.com/shop" || !slices.Equal(d.WellKnown, []string{"oauth-protected-resource"}) || !reflect.DeepEqual(runtime, want) {
+		t.Fatalf("declared %+v, want %+v", runtime, want)
+	}
+	if open, closed := must(declares(""))(t), must(declares(`{"egress":[]}`))(t); open.Egress != nil || closed.Egress == nil || len(closed.Egress) != 0 {
+		t.Fatalf("egress = %#v without the extension and %#v for an empty list", open.Egress, closed.Egress)
+	}
+	for _, declared := range []string{
+		`null`, `[]`, `true`, `{"egres":[]}`, `{"egress":null}`, `{"egress":{}}`, `{"egress":["api.example.com"]}`, `{"egress":[{"host":"api.example.com"}]}`,
+		`{"egress":[{"host":"{HOST}","ports":[443]}]}`, `{"egress":[{"host":"{HOST}","ports":[443]}],"settings":[{"name":"HOST","isSecret":true}]}`,
+		`{"settings":{"HOST":{}}}`, `{"settings":[{"name":"HOST","isrequired":true}]}`, `{"settings":[{"name":"HOST","default":1}]}`, `{"settings":[{"name":"not a name"}]}`,
+		`{"requires":["orders"]}`, `{"requires":{"Orders":{}}}`, `{"requires":{"docs":{"url":"https://mcp.example/mcp","header":[]}}}`,
+		`{"requires":{"docs":{"url":"https://mcp.example/mcp","version":"1.0.0"}}}`, `{"bindings":["db","db"]}`,
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			root := t.TempDir()
-			put(t, root, "server.json", tc.data)
-			d, err := Descriptor(root)
-			if tc.want == nil {
-				if err == nil {
-					t.Fatalf("Descriptor accepted %s", tc.data)
-				}
-				return
-			}
-			ok(t, err)
-			got := map[string]Source{}
-			for alias, req := range d.Requires {
-				got[alias] = must(RequiredSource(alias, req, Path{}))(t)
-			}
-			if !maps.Equal(got, tc.want) {
-				t.Fatalf("required sources = %#v; want %#v", got, tc.want)
-			}
-		})
+		if d, err := declares(declared); err == nil || !strings.HasPrefix(err.Error(), "extension sh.holon/app: ") || strings.Contains(err.Error(), " Go ") {
+			t.Errorf("%s = %+v, %v, want an error about the extension without Go types", declared, d, err)
+		}
+	}
+	if _, err := declares(`{"settings":[{"name":"HOST","default":1}]}`); err == nil || !strings.Contains(err.Error(), "/settings/0/default") {
+		t.Errorf("err = %v, want it to name the member", err)
+	}
+	for _, info := range []string{"", `{"name":"shop","version":"1.0.0","description":"Shop"}`, `{"name":"example.com/shop","version":"latest","description":"Shop"}`, `{"name":"example.com/shop","version":"1.0.0"}`} {
+		served := &Served{ServerInfo: json.RawMessage(info)}
+		must(served.Descriptor(""))(t)
+		served.Capabilities = &mcp.ServerCapabilities{Extensions: map[string]any{appExtension: map[string]any{}}}
+		if d, err := served.Descriptor(""); err == nil {
+			t.Errorf("%s with the extension = %+v, want an error", info, d)
+		}
 	}
 }
 
@@ -607,21 +680,23 @@ func TestConsumersAnnounceTheirManifestIdentity(t *testing.T) {
 	const node = `{"name":"@example/checkout","version":"1.2.3","dependencies":{"holon-sh":"*"}}`
 	const python = "[build-system]\nrequires = ['hatchling']\n\n[project]\nname = 'checkout'\nversion = \"2.0\"\ndependencies = [\"holon-sh\"]\n\n[project.urls]\nname = \"https://example.com\"\n"
 	for _, tc := range []struct {
-		name    string
-		files   map[string]string
-		targets []string
-		want    Identity
+		name     string
+		files    map[string]string
+		targets  []string
+		declared *mcpregistry.Descriptor
+		want     Identity
 	}{
-		{"package.json", map[string]string{"package.json": node}, []string{TargetTS}, Identity{"@example/checkout", "1.2.3"}},
-		{"go.mod", map[string]string{"go.mod": "module example.com/checkout\n\ngo 1.27\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n"}, []string{TargetGo}, Identity{"example.com/checkout", "0.0.0"}},
-		{"only manifests of declared slots", map[string]string{"package.json": `{"name":"frontend"}`, "pyproject.toml": python}, []string{TargetPy}, Identity{"checkout", "2.0"}},
-		{"server.json first", map[string]string{"package.json": node, "server.json": `{"name":"example.com/checkout","version":"3.0.0","description":"Checkout"}`}, []string{TargetTS}, Identity{"example.com/checkout", "3.0.0"}},
-		{"an unnamed project", map[string]string{"package.json": `{"private":true}`}, []string{TargetTS}, Identity{"app", "0.0.0"}},
+		{"package.json", map[string]string{"package.json": node}, []string{TargetTS}, nil, Identity{"@example/checkout", "1.2.3"}},
+		{"go.mod", map[string]string{"go.mod": "module example.com/checkout\n\ngo 1.27\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n"}, []string{TargetGo}, nil, Identity{"example.com/checkout", "0.0.0"}},
+		{"only manifests of declared slots", map[string]string{"package.json": `{"name":"frontend"}`, "pyproject.toml": python}, []string{TargetPy}, nil, Identity{"checkout", "2.0"}},
+		{"what its server declares first", map[string]string{"package.json": node}, []string{TargetTS}, &mcpregistry.Descriptor{Name: "example.com/checkout", Version: "3.0.0", Description: "Checkout"}, Identity{"example.com/checkout", "3.0.0"}},
+		{"a server that says only its name", map[string]string{"package.json": node}, []string{TargetTS}, &mcpregistry.Descriptor{Name: "checkout"}, Identity{"@example/checkout", "1.2.3"}},
+		{"an unnamed project", map[string]string{"package.json": `{"private":true}`}, []string{TargetTS}, nil, Identity{"app", "0.0.0"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			testfiles.Write(t, dir, tc.files)
-			c := Consumer{Name: "app", Dir: dir, Targets: tc.targets, Sources: []Source{{Server: must(NewDocument(ordersMetadata()))(t)}}}
+			c := Consumer{Name: "app", Dir: dir, Targets: tc.targets, Descriptor: tc.declared, Sources: []Source{{Server: must(NewDocument(ordersMetadata()))(t)}}}
 			if got := must(Prepare(t.Context(), []Consumer{c}, Options{}))(t).Metadata()["app"].Identity; got != tc.want {
 				t.Fatalf("identity = %+v, want %+v", got, tc.want)
 			}
@@ -633,15 +708,13 @@ func TestPrepareRejectsWhatItCannotResolve(t *testing.T) {
 	root := t.TempDir()
 	app := filepath.Join(root, "app")
 	put(t, app, "package.json", `{"type":"module","dependencies":{"holon-sh":"^0.0.1"}}`)
-	for _, name := range []string{"orders", "orders-copy", "broken", "odd"} {
-		writeProvider(t, filepath.Join(root, name), strings.TrimSuffix(name, "-copy"))
+	for name, server := range map[string]string{"orders": "orders", "orders-copy": "orders", "broken": "broken", "odd": "---"} {
+		writeProvider(t, filepath.Join(root, name), server)
 	}
-	testfiles.Write(t, root, map[string]string{
-		"odd/server.json":    `{"name":"example.com/---","version":"1.0.0","description":"Odd"}`,
-		"nameless/server.py": pythonProvider, "go/server.go": "package main\n", "app/server.json": strings.Replace(bindsStores, `"bindings":[`, `"bindings":["apps","create-apps",`, 1),
-	})
+	put(t, root, "nameless/server.py", pythonProvider)
+	declared := must(declares(strings.Replace(bindsStores, `"bindings":[`, `"bindings":["apps","create-apps",`, 1)))(t)
 	results := map[string]any{
-		"example.com/orders": listing(lookupTool), "example.com/broken": &RunnerError{Status: 2, Stderr: "tools are registered dynamically"},
+		"example.com/orders": listing(lookupTool), "example.com/broken": &runnerError{Status: 2, Stderr: "tools are registered dynamically"},
 		"example.com/---": listing(lookupTool), "": Served{ServerInfo: json.RawMessage(`{"name":"provider"}`)},
 	}
 	event := &Contract{Events: []Event{{Name: "order.shipped", Input: json.RawMessage(`{"type":"object"}`), Payload: json.RawMessage(`{}`)}}}
@@ -656,8 +729,7 @@ func TestPrepareRejectsWhatItCannotResolve(t *testing.T) {
 		unread             bool
 		sources            []Source
 	}{
-		{name: "unnamed server", sources: []Source{source("nameless")}},
-		{name: "go without server.json", sources: []Source{source("go")}},
+		{name: "a dependency whose server says only its name", sources: []Source{source("nameless")}, want: "declare the server's name, version and description"},
 		{name: "extraction diagnostic", sources: []Source{source("broken")}, want: "tools are registered dynamically"},
 		{name: "invalid derived alias", sources: []Source{source("odd")}},
 		{name: "duplicate alias", sources: []Source{orders, source("orders-copy")}},
@@ -670,7 +742,7 @@ func TestPrepareRejectsWhatItCannotResolve(t *testing.T) {
 		{name: "a dependency under the own server's name", target: TargetTS, unread: true, sources: []Source{eventSource("app")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := Consumer{Name: "app", Dir: app, Targets: []string{cmp.Or(tc.target, TargetTS)}, Server: tc.server, ServerUnread: tc.unread, Sources: tc.sources}
+			c := Consumer{Name: "app", Dir: app, Targets: []string{cmp.Or(tc.target, TargetTS)}, Server: tc.server, ServerUnread: tc.unread, Descriptor: declared, Sources: tc.sources}
 			if _, err := Prepare(t.Context(), []Consumer{c}, Options{Run: fakeRun(results)}); err == nil || (tc.want != "" && !strings.Contains(err.Error(), tc.want)) {
 				t.Fatalf("Prepare = %v, want %q", err, tc.want)
 			}
@@ -788,14 +860,13 @@ func TestResolveDocumentReadsCommittedContracts(t *testing.T) {
 		{name: "the entry of a folder with a requirements.txt below a pyproject.toml", source: "orders/src/server.py", runtime: "python", files: map[string]string{"pyproject.toml": "", "orders/requirements.txt": "mcp\n", "orders/src/server.py": "from src.helper import server\n", "orders/src/helper.py": helper}, want: "read"},
 		{name: "a directory without a server entry", source: "none", files: map[string]string{"none/package.json": "{}"}, want: "no server entry"},
 		{name: "a missing path", source: "missing", want: "no such file"},
-		{name: "a server whose package is missing", source: "server.ts", runtime: "typescript", files: map[string]string{"server.ts": uninstalled, "server.json": descriptor}, want: "better-sqlite3 is not installed"},
-		{name: "its committed contract", source: "server.ts", files: map[string]string{"server.ts": uninstalled, "server.json": descriptor, ContractFile: contract}, want: "lookup"},
-		{name: "its committed contract beside a holon-sh without signatures", source: "server.ts", files: map[string]string{"server.ts": uninstalled, "server.json": descriptor, ContractFile: contract, "node_modules/holon-sh/package.json": `{"name":"holon-sh","exports":{}}`}, want: "lookup"},
-		{name: "a contract of another version", source: "server.ts", files: map[string]string{"server.ts": uninstalled, "server.json": descriptor, ContractFile: strings.Replace(contract, "1.0.0", "2.0.0", 1)}, want: "describes example.com/orders"},
-		{name: "a Go server without go installed", source: "server.go", files: map[string]string{"server.go": "package main\n", "server.json": descriptor, ContractFile: contract}, noGo: true, want: "lookup"},
+		{name: "a server whose package is missing", source: "server.ts", runtime: "typescript", files: map[string]string{"server.ts": uninstalled}, want: "better-sqlite3 is not installed"},
+		{name: "its committed contract", source: "server.ts", files: map[string]string{"server.ts": uninstalled, ContractFile: contract}, want: "lookup"},
+		{name: "its committed contract beside a holon-sh without signatures", source: "server.ts", files: map[string]string{"server.ts": uninstalled, ContractFile: contract, "node_modules/holon-sh/package.json": `{"name":"holon-sh","exports":{}}`}, want: "lookup"},
+		{name: "a Go server without go installed", source: "server.go", files: map[string]string{"server.go": "package main\n", ContractFile: contract}, noGo: true, want: "lookup"},
 		{name: "a contract beside two servers", source: ".", files: map[string]string{"server.py": pythonProvider, "server.ts": "export default {};\n", ContractFile: contract}, want: "exactly one server entry"},
 		{name: "a directory with only a contract", source: ".", files: map[string]string{ContractFile: contract}, want: "lookup"},
-		{name: "a directory with only another server's contract", source: ".", files: map[string]string{ContractFile: contract, "server.json": strings.Replace(descriptor, "orders", "other", 1)}, want: "describes example.com/orders"},
+		{name: "a contract beside the server.json of an image", source: ".", files: map[string]string{ContractFile: contract, "server.json": "{}"}, want: "lookup"},
 		{name: "a contract file", source: "custom.json", files: map[string]string{"custom.json": contract}, want: "lookup"},
 		{name: "a contract file without a contract", source: "custom.json", files: map[string]string{"custom.json": `{"identity":{"name":"example.com/broken","version":"1.0.0"}}`}, want: "has no contract"},
 		{name: "an OpenAPI document named like a contract", source: ContractFile, files: map[string]string{ContractFile: openAPI}, want: "getPet"},
@@ -832,7 +903,7 @@ func TestServerAnswersMakeTheContract(t *testing.T) {
 	resolve := func(server Path, options Options) (*Document, error) {
 		return ResolveDocument(t.Context(), Source{Server: server}, options)
 	}
-	if _, err := resolve(Path{Dir: orders}, run(&RunnerError{Status: 3, Stderr: "ModuleNotFoundError: No module named 'holon'\nholon\n"})); err == nil || !strings.Contains(err.Error(), "holon-sh") {
+	if _, err := resolve(Path{Dir: orders}, run(&missingPackage{language: "python", name: "holon"})); err == nil || !strings.Contains(err.Error(), "holon-sh") {
 		t.Fatalf("missing holon error = %v, want it to name holon-sh", err)
 	}
 
@@ -865,7 +936,7 @@ func TestServerAnswersMakeTheContract(t *testing.T) {
 		want    Identity
 	}{
 		{Path{Dir: served, Served: &answers}, Options{}, Identity{"example.com/live", "99"}},
-		{Path{Dir: orders}, run(answers), Identity{"example.com/orders", "1.0.0"}},
+		{Path{Dir: orders}, run(answers), Identity{"example.com/live", "99"}},
 	} {
 		if doc, err := resolve(tc.server, tc.options); err != nil || doc.Identity != tc.want || len(doc.Schema.Tools) != 2 || doc.Schema.Tools[0].Name != "lookup" || doc.Schema.Resources != nil {
 			t.Fatalf("contract of %s = %+v, %v", tc.want, doc, err)
@@ -1215,7 +1286,8 @@ func TestVariables(t *testing.T) {
 	}
 }
 
-const bindsStores = `{"name":"example.com/shop","version":"1.2.0","description":"Shop","_meta":{"io.modelcontextprotocol.registry/publisher-provided":{"sh.holon":{"requires":{"global":{}},"bindings":["data-store","global","type","unnamed"]}}}}`
+// bindsStores is what an app declares that stores give their variables.
+const bindsStores = `{"requires":{"global":{}},"bindings":["data-store","global","type","unnamed"]}`
 
 func store(t *testing.T, alias, env string) Source {
 	t.Helper()
@@ -1271,11 +1343,10 @@ func TestTypeScriptSandbox(t *testing.T) {
 
 	put(t, app, ".gitignore", "node_modules\n")
 	put(t, app, "package.json", `{"type":"module"}`)
-	put(t, app, "server.json", `{"name":"example.com/app","version":"1.0.0","description":"App"}`)
 	put(t, app, "server.ts", `import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { toolName } from "@acme/schemas";
 export default createMcpHandler(() => {
-  const server = new McpServer({ name: "example.com/app", version: "1.0.0" });
+  const server = new McpServer({ name: "example.com/app", version: "1.0.0", description: "App" });
   server.registerTool(toolName, {}, () => ({ content: [] }));
   return server;
 });
@@ -1283,7 +1354,7 @@ export default createMcpHandler(() => {
 	ok(t, os.MkdirAll(filepath.Join(app, "node_modules", "@acme"), 0o755))
 	ok(t, os.Symlink(filepath.Join(shared, "packages", "schemas"), filepath.Join(app, "node_modules", "@acme", "schemas")))
 	err := Check(t.Context(), Consumer{Server: Path{Dir: app}}, Options{})
-	if _, crashed := errors.AsType[*RunnerError](err); err == nil || crashed {
+	if _, crashed := errors.AsType[*runnerError](err); err == nil || crashed {
 		t.Fatalf("Check with linked workspace package = %v", err)
 	}
 	doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: app}}, Options{})
@@ -1331,13 +1402,13 @@ func TestGoBuildIsolation(t *testing.T) {
 			if err := Check(t.Context(), Consumer{Dir: app, Targets: []string{TargetGo}, Server: source}, Options{}); (err == nil) != tc.builds {
 				t.Errorf("Check = %v, want success %t", err, tc.builds)
 			}
-			if _, err := Findings(t.Context(), source, Options{}); err == nil || strings.Contains(err.Error(), "the server exited before it listed its catalog") != tc.builds {
+			if _, err := Findings(t.Context(), Consumer{Server: source}, Options{}); err == nil || strings.Contains(err.Error(), "the server exited before it listed its catalog") != tc.builds {
 				t.Errorf("Findings = %v, want a build %t", err, tc.builds)
 			}
 		})
 	}
 	put(t, app, "go.mod", mod+"replace example.com/kit => ./kit\n")
-	if _, err := Findings(t.Context(), Path{Dir: filepath.Join(app, "nested")}, Options{}); err == nil || !strings.Contains(err.Error(), "the server exited before it listed its catalog") {
+	if _, err := Findings(t.Context(), Consumer{Server: Path{Dir: filepath.Join(app, "nested")}}, Options{}); err == nil || !strings.Contains(err.Error(), "the server exited before it listed its catalog") {
 		t.Errorf("Findings of an app nested in a module = %v, want a build", err)
 	}
 	testfiles.Write(t, app, map[string]string{

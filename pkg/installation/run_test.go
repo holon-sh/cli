@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/build"
 	"net/http"
 	"net/url"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -38,20 +40,26 @@ import (
 func TestRunPreparationFailures(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name, command, entry, pkg, prefix, edit, failure, want string
-		files                                                  map[string]string
-		result                                                 *runtimecontract.BuildResult
-		wantBuilds                                             bool
+		name, command, entry, pkg, prefix, edit, unread, failure, want string
+		files                                                          map[string]string
+		result                                                         *runtimecontract.BuildResult
+		wantBuilds                                                     bool
 	}{
 		{name: "start script", command: "dev", pkg: `{"private":true,"main":"index.js"}`},
-		{name: "registry off", command: "deploy", prefix: "registry.example/apps"},
-		{name: "unsupported recipe", command: "deploy", files: map[string]string{"bun.lock": ""}},
+		{name: "registry off", command: "deploy", prefix: "registry.example/apps", want: "this installation keeps its images in another"},
+		{name: "registry off in dev", command: "dev", prefix: "registry.example/apps", want: "runs only image: apps"},
+		{name: "unsupported recipe", command: "deploy", files: map[string]string{"bun.lock": ""}, want: "install with npm or pnpm; ship it as an image: app"},
 		{name: "contract diagnostic", command: "deploy", wantBuilds: true, result: &runtimecontract.BuildResult{ExitCode: 2, Error: "server.js: the server raised ValueError"}, want: "server.js: the server raised ValueError"},
 		{name: "build failure", command: "deploy", wantBuilds: true, failure: `{"error":{"code":"invalid_request","message":"the install or build failed: exit status 1"},"output":"npm error missing: fixture-package\n"}`, want: "npm error missing: fixture-package"},
 		{name: "type check", command: "deploy", wantBuilds: true, result: &runtimecontract.BuildResult{ExitCode: 2, Output: "server.js(1,7): error TS2322: Type 'string' is not assignable to type 'number'.\n"}, want: "server.js(1,7): error TS2322"},
 		{name: "source changed", command: "deploy", wantBuilds: true, edit: "logic.ts"},
+		{name: "an app that does not start", command: "deploy", unread: "server.js: Error: no database", want: "no database"},
+		{name: "an app that does not start in dev", command: "dev", unread: "server.js: Error: no database", want: "no database"},
 		{name: "two entries", command: "deploy", files: map[string]string{"app.js": ""}, want: "rename the helper, or name the entry"},
 		{name: "two entries in dev", command: "dev", files: map[string]string{"app.js": ""}, want: "rename the helper, or name the entry"},
+		{name: "a server.json beside a declaration in code", command: "deploy", files: map[string]string{"server.json": serverJSON("alpha", `"egress":[]`)}, want: "both declare the app"},
+		{name: "a server.json beside a declaration in code in dev", command: "dev", files: map[string]string{"server.json": serverJSON("alpha", `"egress":[]`)}, want: "both declare the app"},
+		{name: "a server.json of a stdio server", command: "deploy", files: map[string]string{"server.json": strings.Replace(serverJSON("alpha", ""), "streamable-http", "stdio", 1), "server.js": "// " + plain + "\n"}, want: "ship it as an image: app"},
 		{name: "ignored named entry in dev", command: "dev --detach", entry: "server.js", files: map[string]string{".gitignore": "server.js\n"}, want: "source has no server.js, which .gitignore"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -67,10 +75,18 @@ func TestRunPreparationFailures(t *testing.T) {
 					builds.duringBuild = func() { testfiles.Write(t, root, map[string]string{tc.edit: "edited"}) }
 				}
 				h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
-					writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}, ImageRepositoryPrefix: tc.prefix})
+					info := testInfo
+					info.ImageRepositoryPrefix = tc.prefix
+					writeJSON(w, info)
 				})
 				h.control.on(func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, protocol.SessionResponse{}) }, protocol.ToolGetSession)
+				if tc.prefix != "" {
+					h.control.on(http.NotFound, protocol.ToolUploadGrant)
+				}
 				h.start(t)
+				if tc.unread != "" {
+					h.read = func(context.Context, buildCall) (*typegen.Served, error) { return nil, errors.New(tc.unread) }
+				}
 				var stderr bytes.Buffer
 				if err := executeCommand(t.Context(), append(strings.Fields(tc.command), "alpha="+filepath.Join(root, tc.entry)), nil, &stderr, h.run); err == nil || tc.want != "" && !strings.Contains(err.Error(), tc.want) {
 					t.Fatalf("error=%v stderr=%q, want %q", err, stderr.String(), tc.want)
@@ -93,13 +109,10 @@ func TestRunDeployLifecycle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		checkout := t.TempDir()
 		root := filepath.Join(checkout, "prod")
-		document := descriptorDocument("prod")
-		document["icons"] = []any{map[string]any{"src": "https://example.com/icon.png", "theme": "light"}}
-		document["packages"].([]any)[0].(map[string]any)["environmentVariables"] = []any{map[string]any{"name": "TOKEN", "isSecret": true, "isRequired": true}}
-		document["_meta"] = map[string]any{mcpregistry.PublisherMetadata: map[string]any{"sh.holon": map[string]any{"requires": map[string]any{"worker": map[string]any{}}}}}
-		rawDoc, _ := json.Marshal(document)
+		declared := strings.Replace(answering("prod", `"settings":[{"name":"TOKEN","isSecret":true,"isRequired":true}],"egress":[{"host":"api.example.com","ports":[443]}],"requires":{"worker":{}}`),
+			`"description":"App"`, `"description":"App","icons":[{"src":"https://example.com/icon.png","theme":"light"}]`, 1)
 		testfiles.Write(t, root, map[string]string{
-			"server.json": string(rawDoc), "server.js": "export const mcp = 1", "pnpm-lock.yaml": "", ".holon/app.txt": "application file",
+			"server.js": "export const mcp = 1\n// " + declared + "\n", "pnpm-lock.yaml": "", ".holon/app.txt": "application file",
 			"package.json": `{"private":true,"packageManager":"pnpm@10.34.9","scripts":{"build":"vite build"},"dependencies":{"holon-sh":"^0.0.1"}}`,
 		})
 		var mu sync.Mutex
@@ -201,7 +214,7 @@ func TestRunDeployLifecycle(t *testing.T) {
 		prod := h.registry.fetch("holon/upload/prod")
 		record, executable, err := appartifact.Read(t.Context(), prod, h.registry.release(t, "prod"))
 		if err != nil || record.AppName != "prod" || !strings.HasSuffix(initial[1].Image, "@"+executable.Digest.String()) ||
-			len(record.Runtime.Icons) != 1 || record.Runtime.Icons[0].Source != "https://example.com/icon.png" {
+			len(record.Runtime.Icons) != 1 || record.Runtime.Icons[0].Source != "https://example.com/icon.png" || !slices.Equal(initial[1].Egress.Endpoints(), []string{"api.example.com:443"}) {
 			t.Fatalf("release record %+v: %v", record, err)
 		}
 		if input := record.Runtime.Env["TOKEN"]; !input.IsSecret || !input.IsRequired {
@@ -715,9 +728,7 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 				if tc.declared {
 					args = append(args, "pokeapi=https://pokeapi.example/mcp")
 				}
-				h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
-					writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}})
-				})
+				h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, testInfo) })
 				h.control.onMatch(map[string]string{"session": protocol.ProductionName, "app": "pokeapi"}, func(w http.ResponseWriter, _ *http.Request) {
 					if tc.status != 0 {
 						w.WriteHeader(tc.status)
@@ -847,8 +858,15 @@ func TestTypesGenerateFromInstallation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		writeApp := func(t *testing.T, dir, req string) {
 			testfiles.Write(t, dir, map[string]string{
-				"server.json":  serverJSON("consumer", `"requires":{"`+req+`":{}},"bindings":["db"]`),
-				"package.json": `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
+				"server.py": `from mcp.server import MCPServer
+from mcp.server.extension import Extension
+class Declared(Extension):
+    identifier = "sh.holon/app"
+    def settings(self):
+        return {"requires": {"` + req + `": {}}, "bindings": ["db"]}
+server = MCPServer("io.github.acme/consumer", version="1.0.0", description="App", extensions=[Declared()])
+`,
+				"pyproject.toml": "[project]\nname = \"consumer\"\ndependencies = [\"mcp\"]\n", "package.json": `{"private":true,"dependencies":{"holon-sh":"^0.0.1"}}`,
 			})
 			testfiles.Write(t, filepath.Join(dir, "node_modules", "holon-sh"), map[string]string{"package.json": `{"name":"holon-sh","version":"0.0.1"}`})
 		}
@@ -914,11 +932,9 @@ func TestDeployTopologicalDependencyWaves(t *testing.T) {
 		testfiles.Write(t, root, map[string]string{
 			"holon.yaml":                 "apps:\n  - name: orders\n    path: apps/orders\n  - name: worker\n    image: " + workerImage + "\n  - name: checkout\n    path: apps/checkout\n  - name: checkout-preview\n    path: apps/checkout\n",
 			"apps/orders/package.json":   `{"private":true,"type":"module","dependencies":{"@modelcontextprotocol/server":"^2.6.0"}}`,
-			"apps/orders/server.ts":      `import { McpServer } from "@modelcontextprotocol/server"; export default new McpServer({ name: "example.com/orders", version: "1.0.0" });`,
-			"apps/orders/server.json":    `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`,
+			"apps/orders/server.ts":      `import { McpServer } from "@modelcontextprotocol/server"; export default new McpServer({ name: "example.com/orders", version: "1.0.0", description: "Orders" });`,
 			"apps/checkout/package.json": `{"private":true,"type":"module","dependencies":{"holon-sh":"^0.0.1"}}`,
-			"apps/checkout/server.ts":    `import { App } from "holon-sh"; export default new App({});`,
-			"apps/checkout/server.json":  serverJSON("checkout", `"requires":{"orders":{},"worker":{}}`),
+			"apps/checkout/server.ts":    "import { App } from \"holon-sh\"; export default new App({});\n// " + answering("checkout", `"requires":{"orders":{},"worker":{}}`) + "\n",
 		})
 		builds := serveBuilds(t, h)
 		ordersDoc := contractDocJSON(t, "orders", servedContract)
@@ -1026,6 +1042,134 @@ func TestDeployFindsApps(t *testing.T) {
 	}
 }
 
+// Holon starts the apps, so this machine needs neither their toolchains nor their dependencies, and need not run Linux.
+func TestDevAndDeployStartNoAppOnThisMachine(t *testing.T) {
+	t.Setenv("PATH", "")
+	t.Cleanup(func() { build.Default.GOOS = runtime.GOOS })
+	build.Default.GOOS = "darwin"
+	files := []map[string]string{pythonApp("orders", "orders", ""), {
+		manifestFileName:          "apps:\n- name: orders\n  path: orders\n- name: shop\n  path: shop\n- name: web\n  path: web\n",
+		"web/package.json":        sourcePackage,
+		"web/server.ts":           callingServer + "// " + plain + "\n",
+		"web/server.json":         serverJSON("web", `"requires":{"orders":{}},"egress":[{"host":"api.example.com","ports":[443]}]`),
+		"shop/go.mod":             "module example.com/shop\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n",
+		"shop/cmd/calls_linux.go": "package cmd\n\nimport _ \"example.com/shop/holon/orders\"\n",
+		"shop/server.go": "package main\n// " + answering("shop", `"requires":{"orders":{}}`) + `
+import (
+	_ "example.com/shop/cmd"
+	holon "github.com/holon-sh/sdk-go"
+)
+var app = holon.NewApp(holon.AppConfig{Requires: map[string]holon.Requirement{"orders": {}}})
+`,
+	}}
+	check := func(t *testing.T, h *runHarness, apps []protocol.App) {
+		t.Helper()
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		var reads []string
+		for _, spec := range h.reads {
+			reads = append(reads, fmt.Sprintf("%s lists %d with %d contracts", spec.App, len(spec.Read), len(spec.Dependencies)))
+		}
+		slices.Sort(reads)
+		if want := []string{"orders lists 0 with 0 contracts", "orders lists 3 with 0 contracts", "shop lists 0 with 1 contracts", "web lists 0 with 0 contracts"}; !slices.Equal(reads, want) {
+			t.Errorf("Holon was asked for %q, want %q", reads, want)
+		}
+		for name, limited := range map[string]bool{"shop": false, "web": true} {
+			app := apps[slices.IndexFunc(apps, func(a protocol.App) bool { return a.Name == name })]
+			if !slices.Equal(app.Requires, []string{"orders"}) || slices.Equal(app.Egress.Endpoints(), []string{"api.example.com:443"}) != limited || app.Env["TOKEN"].IsSecret != limited {
+				t.Errorf("%s runs as %+v", name, app)
+			}
+		}
+	}
+	t.Run("deploy", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			root := t.TempDir()
+			for _, some := range files {
+				testfiles.Write(t, root, some)
+			}
+			h := newRunHarness(t)
+			builds := serveBuilds(t, h)
+			deployed := serveProduction(t, h)
+			h.start(t)
+			ok(t, executeCommand(t.Context(), []string{"deploy", "--file", filepath.Join(root, manifestFileName)}, nil, nil, h.run))
+			check(t, h, *deployed)
+			for _, build := range builds.calls {
+				if !slices.ContainsFunc(h.reads, func(read runtimecontract.BuildSpec) bool {
+					return read.App == build.spec.App && read.SourceDigest == build.spec.SourceDigest
+				}) {
+					t.Errorf("%s was built from another source than it was read from", build.spec.App)
+				}
+			}
+		})
+	})
+	t.Run("dev", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newReloadFixture(t, true, files...)
+			f.start()
+			f.watching()
+			ok(t, f.stop())
+			check(t, f.harness, f.served)
+		})
+	})
+}
+
+// A Go app compiles only with the contracts of the apps that it calls, and those of a new project are not on the installation.
+func TestGoAppCallsAnImageOfItsProject(t *testing.T) {
+	var served typegen.Served
+	ok(t, json.Unmarshal([]byte(servedContract), &served))
+	stored := must(served.Document("worker"))(t)
+	project := func(t *testing.T, root string, h *runHarness, contract bool) {
+		image := testRegistry + "/bare@" + h.registry.addImage("bare", ocispec.ImageConfig{}, "original image").Digest.String()
+		if contract {
+			image = publishTypeMetadata(t, h.registry, testRegistry, "worker", stored.Metadata)
+		}
+		testfiles.Write(t, root, map[string]string{
+			manifestFileName: "apps:\n- name: shop\n  path: shop\n- name: worker\n  image: " + image + "\n",
+			"shop/go.mod":    "module example.com/shop\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n",
+			"shop/app.go": "package main\n// " + answering("shop", `"requires":{"worker":{}}`) + `
+import (
+	_ "example.com/shop/holon/worker"
+	holon "github.com/holon-sh/sdk-go"
+)
+var app = holon.NewApp(holon.AppConfig{Requires: map[string]holon.Requirement{"worker": {}}})
+`,
+		})
+	}
+	check := func(t *testing.T, h *runHarness) {
+		t.Helper()
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if len(h.reads) != 1 || !bytes.Contains(h.reads[0].Dependencies["worker"], []byte(`"lookup"`)) {
+			t.Errorf("Holon was asked to read %+v", h.reads)
+		}
+	}
+	for name, sessions := range map[string]int{"with its contract": 0, "without a contract": 1} {
+		t.Run("deploy an image "+name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h, root := newRunHarness(t), t.TempDir()
+				project(t, root, h, sessions == 0)
+				builds, deployed := serveBuilds(t, h), serveProduction(t, h)
+				h.start(t)
+				ok(t, executeCommand(t.Context(), []string{"deploy", "--file", filepath.Join(root, manifestFileName)}, nil, nil, h.run))
+				check(t, h)
+				if len(*deployed) != 2 || builds.sessions != sessions || builds.deleted != sessions {
+					t.Errorf("deployed %d apps, and started %d sessions and deleted %d to read worker, want %d", len(*deployed), builds.sessions, builds.deleted, sessions)
+				}
+			})
+		})
+	}
+	t.Run("dev", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newReloadFixture(t, true)
+			project(t, f.root, f.harness, true)
+			f.start()
+			f.watching()
+			ok(t, f.stop())
+			check(t, f.harness)
+		})
+	})
+}
+
 func TestDeployBuildsTheNamedEntry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		root := t.TempDir()
@@ -1089,7 +1233,8 @@ var app = holon.NewApp(holon.AppConfig{PageDir: "dist"})
 			t.Fatalf("deployed %d apps from %d builds, want 1 app from 1 single-pass build", len(*deployed), len(builds.calls))
 		}
 		build := builds.calls[0]
-		if want := (runtimecontract.BuildSpec{App: "orders", SourceDigest: build.spec.SourceDigest, Page: true}); !reflect.DeepEqual(build.spec, want) {
+		labels := map[string]string{"io.modelcontextprotocol.server.name": "io.github.acme/orders", ocispec.AnnotationTitle: "io.github.acme/orders", ocispec.AnnotationVersion: "1.0.0", ocispec.AnnotationDescription: "App", ocispec.AnnotationURL: "", ocispec.AnnotationSource: ""}
+		if want := (runtimecontract.BuildSpec{App: "orders", SourceDigest: build.spec.SourceDigest, Page: true, Labels: labels}); !reflect.DeepEqual(build.spec, want) {
 			t.Errorf("build request = %+v, want %+v", build.spec, want)
 		}
 	})

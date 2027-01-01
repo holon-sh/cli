@@ -129,7 +129,7 @@ func TestPackageInputRejections(t *testing.T) {
 	}
 }
 
-func TestParseLocalDescriptor(t *testing.T) {
+func TestParseDescriptor(t *testing.T) {
 	doc := func(holon string) []byte {
 		return []byte(`{"name":"com.example/app","version":"1.0.0","description":"App","_meta":{"` + PublisherMetadata + `":{"sh.holon":{` + holon + `}}}}`)
 	}
@@ -146,13 +146,13 @@ func TestParseLocalDescriptor(t *testing.T) {
 		{"invalid binding name", `"bindings":["Bad_Name"]`, nil, "bindings"},
 		{"duplicate binding", `"bindings":["db","db"]`, nil, "bindings"},
 		{"too many bindings", `"bindings":[` + strings.Join(tooMany, ",") + `]`, nil, "bindings"},
-		{"removed setting", `"reach":"person"`, nil, "reach"},
+		{"unknown setting", `"unknown":true`, nil, "unknown"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			d, err := ParseLocalDescriptor(doc(tc.holon))
+			d, err := parseDescriptor(doc(tc.holon), true)
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-					t.Fatalf("ParseLocalDescriptor = %v, want an error containing %q", err, tc.wantErr)
+					t.Fatalf("parseDescriptor = %v, want an error containing %q", err, tc.wantErr)
 				}
 				return
 			}

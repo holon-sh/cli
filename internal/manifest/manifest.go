@@ -114,55 +114,42 @@ func Read(file string) (Spec, error) {
 }
 
 // ErrNoApps says what makes a folder an app.
-var ErrNoApps = errors.New("no apps found: declare them in holon.yaml, or give this folder or one in it an entry file (" + strings.Join(recipe.Entries, ", ") + ") and a go.mod, pyproject.toml or package.json that depends on an MCP server SDK")
+var ErrNoApps = errors.New("no apps found: declare them in holon.yaml, or give this folder or one in it an entry file (" + strings.Join(recipe.Entries, ", ") + "), and a server.json or a go.mod, pyproject.toml or package.json that depends on an MCP server SDK")
 
-// DiscoverApps finds the app in dir or, when dir is not an app, those in the folders in it. An app is a folder with a
-// server.json, or with one of recipe.Entries and a go.mod, pyproject.toml or package.json that depends on an MCP server SDK.
+// DiscoverApps finds the app in dir or, when dir is not an app, those in the folders in it. An app is a folder with one of
+// recipe.Entries, and a server.json or a go.mod, pyproject.toml or package.json that depends on an MCP server SDK.
 func DiscoverApps(dir string) ([]App, error) {
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
 	}
-	var declared struct{ Name string }
-	switch data, err := clientutil.ReadRegularFile(filepath.Join(absDir, "server.json"), "server descriptor", mcpregistry.MaxDescriptorBytes); {
-	case err == nil:
-		if err := json.Unmarshal(data, &declared); err != nil {
-			return nil, fmt.Errorf("%s: %w", scaffold.Relative(filepath.Join(absDir, "server.json")), err)
-		}
-	case !errors.Is(err, fs.ErrNotExist):
-		return nil, err
-	default:
-		apps, err := discoverChildren(absDir)
-		if err != nil || !typegen.RunsFromSource(absDir) {
-			return apps, err
-		}
-		if len(apps) > 0 {
-			return nil, fmt.Errorf("both %s and %s look like apps: list the ones to run under apps in holon.yaml", scaffold.Relative(absDir), scaffold.Relative(apps[0].Path))
-		}
-		declared.Name = typegen.ProjectName(absDir)
-	}
-	for _, name := range []string{path.Base(declared.Name), scaffold.AppName(absDir)} {
-		if protocol.ValidAppName(name) {
-			return []App{{Name: name, Path: absDir}}, nil
-		}
-	}
-	return nil, fmt.Errorf("%s: cannot derive a valid app name from %q or the directory's name", scaffold.Relative(absDir), declared.Name)
-}
-
-func discoverChildren(dir string) ([]App, error) {
-	entries, err := os.ReadDir(dir)
+	folders, err := os.ReadDir(absDir)
 	if err != nil {
 		return nil, err
 	}
 	var apps []App
-	for _, entry := range entries {
-		name, sub := entry.Name(), filepath.Join(dir, entry.Name())
-		if !entry.IsDir() || !protocol.ValidAppName(name) {
-			continue
-		}
-		if info, err := os.Lstat(filepath.Join(sub, "server.json")); err == nil && info.Mode().IsRegular() || typegen.RunsFromSource(sub) {
-			apps = append(apps, App{Name: name, Path: sub})
+	for _, folder := range folders {
+		app := App{Name: folder.Name(), Path: filepath.Join(absDir, folder.Name())}
+		if folder.IsDir() && protocol.ValidAppName(app.Name) && typegen.RunsFromSource(app.Path) {
+			apps = append(apps, app)
 		}
 	}
-	return apps, nil
+	if !typegen.RunsFromSource(absDir) {
+		return apps, nil
+	}
+	project := typegen.ProjectName(absDir)
+	switch declared, err := mcpregistry.ReadDescriptor(filepath.Join(absDir, "server.json")); {
+	case err == nil:
+		project = path.Base(declared.Name)
+	case !errors.Is(err, fs.ErrNotExist):
+		return nil, fmt.Errorf("%s: %w", scaffold.Relative(filepath.Join(absDir, "server.json")), err)
+	case len(apps) > 0:
+		return nil, fmt.Errorf("both %s and %s look like apps: list the ones to run under apps in holon.yaml", scaffold.Relative(absDir), scaffold.Relative(apps[0].Path))
+	}
+	for _, name := range []string{project, scaffold.AppName(absDir)} {
+		if protocol.ValidAppName(name) {
+			return []App{{Name: name, Path: absDir}}, nil
+		}
+	}
+	return nil, fmt.Errorf("%s: cannot derive a valid app name from %q or the directory's name", scaffold.Relative(absDir), project)
 }

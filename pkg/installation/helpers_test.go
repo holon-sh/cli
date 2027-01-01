@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -39,6 +40,7 @@ import (
 	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/cli/pkg/typegen"
 	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/protocol/recipe"
 	"github.com/holon-sh/protocol/runtimecontract"
 )
 
@@ -52,6 +54,10 @@ const (
 	testRegistry       = "registry.example"
 	servedContract     = `{"serverInfo":{"name":"example.com/alpha","version":"1","description":"alpha"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"lookup","inputSchema":{"type":"object"}},{"name":"bind","inputSchema":{"type":"object"},"outputSchema":{"type":"object","properties":{"env":{"type":"object","properties":{"STORE_URL":{"type":"string"}}}}}},{"name":"unbind","inputSchema":{"type":"object"}}]}]}}}`
 )
+
+var testInfo = protocol.Info{
+	Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}, Version: "test", CLIProtocol: protocol.CLIProtocol,
+}
 
 // TestMain clears the credentials and selections that GitHub Actions, a Git hook or a developer's shell can set.
 func TestMain(m *testing.M) {
@@ -88,6 +94,9 @@ func assertOrigin(t *testing.T, r *http.Request, want string) {
 	t.Helper()
 	if r.Host != want {
 		t.Errorf("request host = %q, want %q", r.Host, want)
+	}
+	if sent := r.Header.Get(protocol.HeaderCLIProtocol); want == testConsole && sent != protocol.CLIProtocol {
+		t.Errorf("%s %s was sent with protocol %q", r.Method, r.URL.Path, sent)
 	}
 }
 
@@ -331,11 +340,15 @@ type runHarness struct {
 	onToken  http.HandlerFunc
 	files    fakeFiles
 	run      commandConfig
+	read     func(context.Context, buildCall) (*typegen.Served, error)
+	build    func(http.ResponseWriter, buildCall)
+	mu       sync.Mutex
+	reads    []runtimecontract.BuildSpec
 }
 
 func newRunHarness(t *testing.T) *runHarness {
 	t.Helper()
-	h := &runHarness{mux: http.NewServeMux(), registry: &imageRegistry{items: map[string]registryItem{}}}
+	h := &runHarness{mux: http.NewServeMux(), registry: &imageRegistry{items: map[string]registryItem{}}, read: entryAnswer}
 	h.control = newControlFixtures(t, h.mux)
 	h.control.on(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, map[string]any{"identity": map[string]any{"issuer": "https://identity.example", "subject": "user-1"}})
@@ -363,10 +376,9 @@ func newRunHarness(t *testing.T) *runHarness {
 	}
 	h.mux.HandleFunc(protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
 		assertOrigin(t, r, testHost)
-		writeJSON(w, protocol.Info{
-			Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}, Version: "test",
-			OAuth: &protocol.OAuthInfo{Issuer: issuer, CLIClientID: "cli-test"},
-		})
+		info := testInfo
+		info.OAuth = &protocol.OAuthInfo{Issuer: issuer, CLIClientID: "cli-test"}
+		writeJSON(w, info)
 	})
 	h.mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, map[string]any{
@@ -404,6 +416,35 @@ func newRunHarness(t *testing.T) *runHarness {
 			return
 		}
 		writeJSON(w, map[string]any{"token_type": "Bearer", "access_token": cmp.Or(r.FormValue("resource"), "access-token"), "refresh_token": "refresh-token", "expires_in": 3600})
+	})
+	h.mux.HandleFunc("POST "+runtimecontract.BuildsPath, func(w http.ResponseWriter, r *http.Request) {
+		assertOrigin(t, r, testConsole)
+		if kind := r.Header.Get(protocol.HeaderContentType); kind != protocol.MIMEApplicationJSON {
+			t.Errorf("build request has %q body", kind)
+		}
+		var spec runtimecontract.BuildSpec
+		if data, err := io.ReadAll(r.Body); cmp.Or(err, protocol.DecodeJSONStrict(data, &spec)) != nil {
+			t.Errorf("build request: %v", cmp.Or(err, protocol.DecodeJSONStrict(data, &spec)))
+		}
+		call := buildCall{spec: spec, files: h.registry.overlay(t, spec.App, spec.SourceDigest)}
+		if _, hasPlan := call.files[runtimecontract.SourcePlanPath]; hasPlan {
+			t.Errorf("the archive for %s should not carry %s", spec.App, runtimecontract.SourcePlanPath)
+		}
+		if spec.Read == nil {
+			h.build(w, call)
+			return
+		}
+		h.mu.Lock()
+		h.reads = append(h.reads, spec)
+		read := h.read
+		h.mu.Unlock()
+		var reply runtimecontract.BuildResult
+		if served, err := read(r.Context(), call); err != nil {
+			reply.ExitCode, reply.Error = 1, err.Error()
+		} else {
+			reply.Served = must(json.Marshal(served))(t)
+		}
+		writeJSON(w, reply)
 	})
 	return h
 }
@@ -636,19 +677,8 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 		f.mu.Unlock()
 		writeJSON(w, protocol.DeleteSessionResult{Deleted: true})
 	}, protocol.ToolGetSession, protocol.ToolDeleteSession)
-	h.mux.HandleFunc("POST "+runtimecontract.BuildsPath, func(w http.ResponseWriter, r *http.Request) {
-		assertOrigin(t, r, testConsole)
-		if kind := r.Header.Get(protocol.HeaderContentType); kind != protocol.MIMEApplicationJSON {
-			t.Errorf("build request has %q body", kind)
-		}
-		var spec runtimecontract.BuildSpec
-		if data, err := io.ReadAll(r.Body); cmp.Or(err, protocol.DecodeJSONStrict(data, &spec)) != nil {
-			t.Errorf("build request: %v", cmp.Or(err, protocol.DecodeJSONStrict(data, &spec)))
-		}
-		call := buildCall{spec: spec, files: h.registry.overlay(t, spec.App, spec.SourceDigest)}
-		if _, hasPlan := call.files[runtimecontract.SourcePlanPath]; hasPlan {
-			t.Errorf("deploy archive for %s should not carry %s", spec.App, runtimecontract.SourcePlanPath)
-		}
+	h.build = func(w http.ResponseWriter, call buildCall) {
+		spec := call.spec
 		f.mu.Lock()
 		f.calls = append(f.calls, call)
 		f.mu.Unlock()
@@ -693,7 +723,7 @@ func serveBuilds(t *testing.T, h *runHarness) *buildFixture {
 			reply.Image = idx.Digest.String()
 		}
 		writeJSON(w, reply)
-	})
+	}
 	return f
 }
 
@@ -737,21 +767,44 @@ func descriptorDocument(name string) map[string]any {
 	}
 }
 
-// serverJSON is the descriptor of an app whose sh.holon extension holds the given fields.
+// serverJSON is the server.json of an app that has the setting TOKEN, and the members holon of its sh.holon object.
 func serverJSON(name, holon string) string {
-	return `{"name":"io.github.acme/` + name + `","version":"1.0.0","description":"App","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{` + holon + `}}}}`
+	return `{"name":"io.github.acme/` + name + `","version":"1.0.0","description":"App","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{` + holon + `}}},"packages":[
+		{"registryType":"oci","transport":{"type":"streamable-http","url":"http://localhost:3000/mcp"},"environmentVariables":[{"name":"TOKEN","isSecret":true}]}]}`
+}
+
+// plain is a comment's text for which entryAnswer has a source app answer as one does that declares nothing itself.
+const plain = `{"serverInfo":{"name":"server"}}`
+
+// answering is a comment's text for which entryAnswer has a source app answer that it is name, with the members holon of its
+// extension.
+func answering(name, holon string) string {
+	return `{"serverInfo":{"name":"io.github.acme/` + name + `","version":"1.0.0","description":"App"},"capabilities":{"extensions":{"sh.holon/app":{` + holon + `}}}}`
+}
+
+var answer = regexp.MustCompile(`(?m)^(?:#|//) (\{.*\})$`)
+
+// entryAnswer answers for a source app what a comment in its entry says, or else that it has the app's name.
+func entryAnswer(_ context.Context, call buildCall) (*typegen.Served, error) {
+	entries := slices.DeleteFunc(append([]string{call.spec.Entry}, recipe.Entries...), func(name string) bool { return call.files[name] == nil })
+	said, served := []byte(answering(call.spec.App, "")), &typegen.Served{}
+	if comment := answer.FindSubmatch(call.files[entries[0]]); comment != nil {
+		said = comment[1]
+	}
+	return served, json.Unmarshal(said, served)
 }
 
 func pythonApp(dir, name, holon string) map[string]string {
 	return map[string]string{
-		filepath.Join(dir, "server.json"): serverJSON(name, holon), filepath.Join(dir, "server.py"): "from mcp.server import MCPServer\n", filepath.Join(dir, "tools.py"): "first",
-		filepath.Join(dir, "pyproject.toml"): strings.ReplaceAll(alphaProject, "alpha", name), filepath.Join(dir, "uv.lock"): strings.ReplaceAll(alphaLock, "alpha", name),
+		filepath.Join(dir, "server.py"): "from mcp.server import MCPServer\n# " + answering(name, holon) + "\n", filepath.Join(dir, "tools.py"): "first",
+		filepath.Join(dir, "pyproject.toml"): strings.ReplaceAll(alphaProject, "alpha", name) + "dependencies = [\"mcp\"]\n", filepath.Join(dir, "uv.lock"): strings.ReplaceAll(alphaLock, "alpha", name),
 	}
 }
 
 func callerApp(name, requires string) map[string]string {
 	files := pythonApp(name, name, `"requires":{"`+requires+`":{}}`)
-	files[filepath.Join(name, "pyproject.toml")] += "dependencies = [\"holon-sh\"]\n"
+	project := filepath.Join(name, "pyproject.toml")
+	files[project] = strings.Replace(files[project], "mcp", "holon-sh", 1)
 	return files
 }
 

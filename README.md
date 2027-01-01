@@ -25,7 +25,28 @@ holon init foo --lang ts  # typescript
 
 ### Dependencies
 
-Declare dependencies under `sh.holon.requires` in a [`server.json`](https://modelcontextprotocol.io/registry/quickstart#step-4-create-server-json) beside the server ([publisher-provided metadata](https://modelcontextprotocol.io/registry/faq#can-i-add-custom-metadata-when-publishing)). This example uses the public [Hugging Face](https://huggingface.co/docs/hub/en/hf-mcp-server) MCP server.
+An app names the apps it calls where it is made. This example uses the public [Hugging Face](https://huggingface.co/docs/hub/en/hf-mcp-server) MCP server.
+
+```python
+app = App("com.example/foo", version="0.1.0", description="Example Foo", requires={"huggingface": {"url": "https://huggingface.co/mcp"}})
+```
+
+```ts
+const app = new App({ name: "com.example/foo", version: "0.1.0", description: "Example Foo", requires: { huggingface: { url: "https://huggingface.co/mcp" } } });
+```
+
+```go
+app := holon.NewApp(holon.AppConfig{
+	Name: "com.example/foo", Version: "0.1.0", Description: "Example Foo",
+	Requires: map[string]holon.Requirement{"huggingface": {URL: "https://huggingface.co/mcp"}},
+})
+```
+
+Its settings, egress and icons go there too.
+
+Write `Requires` and `Bindings` of a Go app with literals, or with constants of the same package. The app does not compile without the clients of those apps, so `holon` first reads the two from its source.
+
+An app made with another MCP SDK declares the same in a [`server.json`](https://modelcontextprotocol.io/registry/quickstart#step-4-create-server-json) in its folder: its settings as the `environmentVariables` of its package, and the rest under `sh.holon` in the [publisher-provided metadata](https://modelcontextprotocol.io/registry/faq#can-i-add-custom-metadata-when-publishing).
 
 ```json
 {
@@ -44,6 +65,8 @@ Declare dependencies under `sh.holon.requires` in a [`server.json`](https://mode
 }
 ```
 
+Or it serves all this itself: its settings and the members of `sh.holon` in the capability extension `sh.holon/app`, and the rest in MCP's `serverInfo`. An app that has a `server.json` and serves the extension too is refused, so that a limit in one of them is never lost.
+
 ### Types
 
 `holon types check` generates the typed clients and type-checks the calls to them. `holon types generate` only generates, for your editor. While `holon dev` runs, it keeps the clients current instead.
@@ -56,13 +79,13 @@ The check doesn't see a function that an object or a closure got to run later, a
 holon types check
 ```
 
-Or name a server yourself, which needs no `server.json`. If `server.json` declares an app with that name, `-s` takes its place.
+Or name a server yourself. If the app requires one with that name, `-s` takes its place.
 
 ```sh
 holon types check -s huggingface=https://huggingface.co/mcp
 ```
 
-To read an app's functions, Holon starts the app without its environment and secrets. So connect to other services when a function runs, not before.
+To read what an app declares, `holon` starts it without its environment and secrets. So connect to other services when a function runs, not before. `holon types` and `holon check` start it on your machine, with the dependencies that you installed. `holon dev` and `holon deploy` have the installation start it, so they need only the CLI.
 
 Call the server. A wrong tool name or argument is a type error.
 

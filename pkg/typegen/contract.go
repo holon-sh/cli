@@ -10,10 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/holon-sh/cli/internal/flong"
+	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -27,6 +29,7 @@ const (
 	MaxContractBytes = 16 << 20
 	eventsExtension  = "io.modelcontextprotocol/events"
 	tasksExtension   = "io.modelcontextprotocol/tasks"
+	appExtension     = "sh.holon/app"
 	toolKind         = iota
 	resourceKind
 	eventKind
@@ -250,6 +253,48 @@ func (s *Served) Document(name string) (*Document, error) {
 		return nil, err
 	}
 	return NewDocument(&Metadata{Identity: Identity{Name: name, Version: unversioned}, Schema: contract})
+}
+
+// Descriptor returns what the app in dir declares: in its server.json, or else in what it serves, which says who it is in its
+// server information and the rest in its extension. An app with neither may leave out who it is.
+func (s *Served) Descriptor(dir string) (*mcpregistry.Descriptor, error) {
+	declared, serves := cmp.Or(s.Capabilities, &mcp.ServerCapabilities{}).Extensions[appExtension]
+	d, err := ServerJSON(dir)
+	switch {
+	case d != nil && serves:
+		return nil, fmt.Errorf("%s and the app's own code, which serves the extension %s, both declare the app: keep only one of them", filepath.Join(dir, "server.json"), appExtension)
+	case err != nil || d != nil:
+		return d, err
+	}
+	d = &mcpregistry.Descriptor{}
+	if err = json.Unmarshal(s.ServerInfo, d); err == nil {
+		_, err = identityOf(d)
+	}
+	d.Packages = []mcpregistry.Package{{RegistryType: "oci", Transport: mcpregistry.Transport{Type: "streamable-http", URL: "http://localhost:3000/mcp"}}}
+	if !serves {
+		return d, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	app := struct {
+		Settings *[]mcpregistry.DescriptorInput `json:"settings"`
+		*mcpregistry.HolonMetadata
+	}{&d.Packages[0].Environment, &d.HolonMetadata}
+	err = protocol.DecodeJSONNonNull([]byte(encoded(declared)), &app)
+	if wrong, ok := errors.AsType[*jsonv2.SemanticError](err); ok {
+		wrong.GoType = nil // The app's author does not know this CLI's types.
+	}
+	if err == nil {
+		_, err = d.Valid()
+	}
+	if err == nil {
+		_, err = d.ResolvePackage(&protocol.BuildRuntime{}, false)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("extension %s: %w", appExtension, err)
+	}
+	return d, nil
 }
 
 func normalized(schema json.RawMessage) any {

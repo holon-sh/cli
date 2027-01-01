@@ -13,7 +13,7 @@ import sys
 import sysconfig
 import time
 import traceback
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from types import ModuleType
 from typing import Any, NoReturn, Self
@@ -45,6 +45,51 @@ class Clients(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     def exec_module(self, module: ModuleType) -> None:
         filename, source = self.clients[module.__name__]
         exec(compile(source, filename, "exec"), module.__dict__)  # noqa: S102
+
+
+class Answering(type):
+    def __getattr__(cls, name: str) -> Any:
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return cls
+
+    def __getitem__(cls, key: object) -> Any:
+        return cls
+
+    def __iter__(cls) -> Iterator[Any]:
+        return iter(())
+
+    def __call__(cls, *arguments: object, **named: object) -> Any:
+        return cls
+
+
+class Anything(metaclass=Answering):
+    """What an application gets of its clients while it only declares: a value and a type in one."""
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source: object, handler: object) -> Any:
+        from pydantic_core import core_schema
+
+        # An object with an id is the one type that the SDK takes wherever a function can have one of its clients' types.
+        member = core_schema.typed_dict_field(core_schema.str_schema())
+        return core_schema.typed_dict_schema({"id": member})
+
+
+class StandIns(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+    """Takes the place of the clients, also of written ones, which may lack what it now requires."""
+
+    def __init__(self, clients: dict[str, str]) -> None:
+        self.packages = {".".join(Path(p).parent.parts) + "." for p in clients}
+
+    def find_spec(
+        self, name: str, path: Sequence[str] | None, target: ModuleType | None = None
+    ) -> importlib.machinery.ModuleSpec | None:
+        if f"{name}.".startswith(tuple(self.packages)):
+            return importlib.machinery.ModuleSpec(name, self, is_package=True)
+        return None
+
+    def exec_module(self, module: ModuleType) -> None:
+        module.__dict__["__getattr__"] = lambda name: getattr(Anything, name)
 
 
 class FrozenDatetime(datetime.datetime):
@@ -201,8 +246,8 @@ if __name__ == "__main__":
     root = Path(root_arg).resolve()
     os.chdir(root)
     sys.path.insert(0, str(root))
-    if clients := json.loads(clients_json):
-        sys.meta_path.insert(0, Clients(root, clients))
+    clients = json.loads(clients_json)
+    sys.meta_path.insert(0, Clients(root, clients) if methods else StandIns(clients))
     loop = Loop()
     try:
         freeze(root)
