@@ -777,6 +777,8 @@ func TestCheckValidatesManifest(t *testing.T) {
 func TestInitBesideEachManifest(t *testing.T) {
 	goTool, err := exec.LookPath("go")
 	testfiles.OK(t, err)
+	uvTool, err := exec.LookPath("uv")
+	testfiles.OK(t, err)
 	repository, err := filepath.Abs("../..")
 	testfiles.OK(t, err)
 	programs(t, map[string]string{
@@ -787,9 +789,10 @@ build) exec "` + goTool + `" "$@" ;;
 esac
 `,
 		"uv": `#!/bin/sh
-if [ "$1" = "lock" ]; then
-  printf 'version = 1\n' > uv.lock
-fi
+case "$1" in
+lock) printf 'version = 1\n' > uv.lock ;;
+run) exec "` + uvTool + `" "$@" ;;
+esac
 `,
 		"npm": npmInstall,
 	})
