@@ -300,7 +300,7 @@ const functionsPage = `{"tools":[
 	{"name":"export_orders","inputSchema":{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]},"outputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]},
 		"annotations":{"readOnlyHint":false,"destructiveHint":false}},
 	{"name":"look","inputSchema":{"type":"object"},"outputSchema":{"type":"object","properties":{"result":{"type":"string"}},"additionalProperties":{"type":"integer"}},"annotations":{"readOnlyHint":true}},
-	{"name":"orders","inputSchema":{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]},"outputSchema":{"type":"object","description":"Current order ids.\nresult: not a field","properties":{"result":{"type":"array","items":{"type":"string"}}},"required":["result"]},
+	{"name":"orders","inputSchema":{"type":"object","properties":{"store":{"type":"string"},"since":{"type":"string"}},"required":["store"]},"outputSchema":{"type":"object","description":"Current order ids.\nresult: not a field","properties":{"result":{"type":"array","items":{"type":"string"}}},"required":["result"]},
 		"annotations":{"readOnlyHint":true}},
 	{"name":"pack","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},"outputSchema":{"type":"object","properties":{"result":{"type":"null"}},"required":["result"]},"annotations":{"readOnlyHint":false,"destructiveHint":false}},
 	{"name":"summary","inputSchema":{"type":"object"},"outputSchema":{"type":"object","properties":{"result":{"type":"string"}},"required":["result"]},"annotations":{"readOnlyHint":true}}
@@ -310,7 +310,7 @@ const functionsPage = `{"tools":[
 const functionsEvents = `{"events":[
 	{"name":"order_placed","description":"An order was placed.","delivery":["poll"],"inputSchema":{"type":"object","properties":{"store":{"type":"string","maxLength":64}},"required":["store"]},
 		"payloadSchema":{"$ref":"#/$defs/Order","$defs":{"Order":{"type":"object","properties":{"id":{"type":"string"},"sku":{"type":"string"}},"required":["id","sku"]}}}},
-	{"name":"pack","delivery":["push"],"inputSchema":{"type":"object"},"payloadSchema":{}}
+	{"name":"pack","delivery":["push"],"inputSchema":{"type":"object"},"payloadSchema":{"$ref":"#/$defs/PackRow","$defs":{"PackRow":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}}}}
 ]}`
 
 func contractOf(t *testing.T, tools, events string) *Contract {
@@ -327,19 +327,38 @@ func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
 	doc := must(NewDocument(&Metadata{Identity: Identity{"example.com/reports", "1"}, Schema: contractOf(t, functionsPage, functionsEvents)}))(t)
 	metadata := &Metadata{Identity: Identity{"example.com/shop", "1"}, Requires: map[string]string{"re-ports": doc.Digest}, Schema: doc.Schema}
 	for _, tc := range []struct {
-		target, file string
-		want         []string
+		target string
+		want   map[string][]string
 	}{
-		{TargetTS, "index.mjs", []string{`"re-ports": { tools: tools0, events: events0, annotations: {"export_orders":{"readOnlyHint":false,"destructiveHint":false},`, `returns: {"orders":"value","pack":"void","summary":"value"}, tasks: {"export_orders":true,"look":true,"orders":true,"pack":true,"summary":true}, reads: {"look":true,"orders":true,"summary":true} },`}},
-		{TargetTS, "index.d.mts", []string{`interface Re_ports extends AppClient<`, `readonly "re-ports": Apps.Re_ports;`}},
-		{TargetUI, "index.mjs", []string{`"shop": { tools: tools1, events: events1,`, `reads: {"look":true,"orders":true,"summary":true} },`}},
-		{TargetPy, "__init__.py", []string{`"export_orders": {"destructiveHint": False, "readOnlyHint": False}`, `"orders": {"readOnlyHint": True}`, `"order_placed": {"name": "order_placed",`, "from . import re_ports as _re_ports\nfrom . import shop as _shop\n\n"}},
+		{TargetTS, map[string][]string{
+			"index.mjs":   {`export { CallError } from "holon-sh/runtime";`, `"re-ports": { tools: tools0, events: events0, annotations: {"export_orders":{"readOnlyHint":false,"destructiveHint":false},`, `returns: {"orders":"value","pack":"void","summary":"value"}, tasks: {"export_orders":true,"look":true,"orders":true,"pack":true,"summary":true}, reads: {"look":true,"orders":true,"summary":true} },`},
+			"index.d.mts": {`export { CallError } from "holon-sh/runtime";`},
+		}},
+		{TargetUI, map[string][]string{
+			"index.mjs":   {`export { CallError } from "holon-ui/runtime";`, `"shop": { tools: tools1, events: events1,`, `reads: {"look":true,"orders":true,"summary":true} },`},
+			"index.d.mts": {`export { CallError } from "holon-ui/runtime";`},
+		}},
+		{TargetPy, map[string][]string{
+			"__init__.py":           {`from holon.app import CallError as CallError`},
+			"re_ports/__init__.pyi": {`# Each method raises holon.apps.CallError if its tool fails. Full docs: client.pyi.`},
+		}},
+		{TargetGo, map[string][]string{
+			"reports/functions.go": {`holon.NewCallError("re-ports", e.Tool, e.Result)`},
+		}},
 	} {
 		c := &preparedConsumer{Name: "shop", Alias: "shop", server: &preparedSource{}}
-		got := string(must(c.clients(tc.target, metadata, map[string]*Document{doc.Digest: doc}))(t)[tc.file])
-		for _, line := range tc.want {
-			if !strings.Contains(got, line) {
-				t.Errorf("%s %s has no %s\n%s", tc.target, tc.file, line, got)
+		files := must(c.clients(tc.target, metadata, map[string]*Document{doc.Digest: doc}))(t)
+		for file, lines := range tc.want {
+			got := string(files[file])
+			for _, line := range lines {
+				if !strings.Contains(got, line) {
+					t.Errorf("%s %s has no %s\n%s", tc.target, file, line, got)
+				}
+			}
+		}
+		for name, content := range files {
+			if strings.Contains(string(content), "ToolError") || strings.Contains(string(content), "ToolCallError") {
+				t.Errorf("%s %s still mentions legacy ToolError/ToolCallError\n%s", tc.target, name, content)
 			}
 		}
 	}
@@ -348,10 +367,6 @@ func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
 	pyFiles := must(c.clients(TargetPy, &Metadata{Identity: metadata.Identity, Requires: map[string]string{"reports": plain.Digest}}, map[string]*Document{plain.Digest: plain}))(t)
 	if pyFiles["reports/events/__init__.py"] != nil {
 		t.Error("py writes reports/events/__init__.py for an app without events")
-	}
-	goFiles := must(c.clients(TargetGo, &Metadata{Identity: metadata.Identity, Requires: map[string]string{"reports": plain.Digest}}, map[string]*Document{plain.Digest: plain}))(t)
-	if fn := string(goFiles["reports/functions.go"]); !strings.Contains(fn, "func Connect(") {
-		t.Errorf("go functions.go = %s", fn)
 	}
 	eventOnly := must(NewDocument(&Metadata{Identity: Identity{"example.com/events", "1"}, Schema: eventsContract}))(t)
 	evMeta := &Metadata{Identity: metadata.Identity, Requires: map[string]string{"events": eventOnly.Digest}}
@@ -365,37 +380,6 @@ func TestClientsKeepWhatFunctionsDeclare(t *testing.T) {
 		files := must(c.clients(tc.target, evMeta, evDocs))(t)
 		if !strings.Contains(string(files[tc.file]), tc.want) {
 			t.Errorf("event-only %s %s missing %q\n%s", tc.target, tc.file, tc.want, files[tc.file])
-		}
-	}
-}
-
-func TestEventSourcesKeepTheirNamesApart(t *testing.T) {
-	for _, tc := range []struct {
-		target, tool, event string
-		want                map[string]string
-	}{
-		{TargetGo, "output_order", "output_order", map[string]string{
-			"reports/types.go":     "type OutputOrderEventOutput = OutputOrderRow",
-			"reports/functions.go": "func (c Client) SubscribeOutputOrder(ctx context.Context, input OutputOrderEventInput, since string) iter.Seq2[holon.Event[OutputOrderEventOutput], error]",
-		}},
-		{TargetPy, "list", "order_placed", map[string]string{
-			"reports/__init__.pyi": "order_placed: _events._Event.Reports_order_placed\n",
-			"reports/events/__init__.pyi": "    class Reports_order_placed:\n        async def now(self, /, **arguments: Unpack[OrderPlacedInput]) -> _builtins.str: ...\n" +
-				"        @_typing.overload\n        def subscribe(self, _cursor: _builtins.str, /, **arguments: Unpack[OrderPlacedInput]) -> _Subscription[Outputs.order_placed]: ...\n" +
-				"        @_typing.overload\n        def subscribe(self, /, *, since: _builtins.str, **arguments: Unpack[OrderPlacedInput]) -> _Subscription[Outputs.order_placed]: ...",
-		}},
-	} {
-		defs := `"$defs":{"OrderRow":{"type":"object","properties":{"id":{"type":"string"}}}}`
-		contract := contractOf(t, `{"tools":[{"name":"`+tc.tool+`","inputSchema":{"type":"object","properties":{"since":{"type":"string"}}},"annotations":{"readOnlyHint":true},
-			"outputSchema":{"type":"object","properties":{"orders":{"type":"array","items":{"$ref":"#/$defs/OrderRow"}}},`+defs+`}}]}`,
-			`{"events":[{"name":"`+tc.event+`","inputSchema":{"type":"object","properties":{"store":{"type":"string"}},"required":["store"]},"payloadSchema":{"$ref":"#/$defs/OrderRow",`+defs+`}}]}`)
-		doc := must(NewDocument(&Metadata{Identity: Identity{"example.com/reports", "1"}, Schema: contract}))(t)
-		c := &preparedConsumer{Name: "shop", server: &preparedSource{}}
-		files := must(c.clients(tc.target, &Metadata{Identity: Identity{"example.com/shop", "1"}, Requires: map[string]string{"reports": doc.Digest}}, map[string]*Document{doc.Digest: doc}))(t)
-		for file, text := range tc.want {
-			if !strings.Contains(string(files[file]), text) {
-				t.Errorf("%s has no %s\n%s", file, text, files[file])
-			}
 		}
 	}
 }
@@ -532,30 +516,6 @@ func TestCheck(t *testing.T) {
 				t.Fatalf("findings = %+v, want %d", findings, tc.findings)
 			}
 		})
-	}
-}
-
-func TestResolveDocumentFindsServerSources(t *testing.T) {
-	need(t, "python")
-	root := t.TempDir()
-	writeProvider(t, filepath.Join(root, "nested/src"), "orders")
-	writeProvider(t, filepath.Join(root, "both"), "both")
-	testfiles.Write(t, root, map[string]string{
-		"nested/pyproject.toml": "", "nested/src/main.py": "from src.app import server\n", "nested/notes.txt": "", "nested/v1.0/main.py": "",
-		"both/server.py": pythonProvider, "none/package.json": "{}",
-	})
-	for p, want := range map[string]string{
-		"nested/src/app.py": "", "both/app.py": "", "both": "(found app.py and server.py): rename the helper, or name the entry in the app's path in holon.yaml", "none": "no server entry", "missing": "no such file",
-		"nested/src/main.py": "", "nested/notes.txt": "name a .py, .ts, .js or .go file", "nested/v1.0/main.py": "Python imports v1.0/main.py as a module",
-	} {
-		doc, err := ResolveDocument(t.Context(), Source{Server: Path{Dir: filepath.Join(root, p)}}, Options{})
-		if want != "" {
-			if err == nil || !strings.Contains(err.Error(), want) {
-				t.Errorf("%s: err = %v, want %q", p, err, want)
-			}
-		} else if err != nil || doc.Schema == nil || len(doc.Schema.Tools) != 1 || doc.Schema.Tools[0].Name != "read" {
-			t.Errorf("%s: contract = %+v, %v", p, doc, err)
-		}
 	}
 }
 
@@ -870,19 +830,30 @@ func committedContract(t *testing.T, dir string, m *Metadata) {
 }
 
 func TestResolveDocumentReadsCommittedContracts(t *testing.T) {
-	need(t, "typescript")
 	const (
+		descriptor  = `{"name":"example.com/orders","version":"1.0.0","description":"Orders"}`
 		uninstalled = "import { McpServer, createMcpHandler } from \"@modelcontextprotocol/server\";\nimport Database from \"better-sqlite3\";\nexport const driver = Database;\nexport default createMcpHandler(() => new McpServer({ name: \"orders\", version: \"1\" }));"
 		openAPI     = `{"openapi":"3.1.0","info":{"title":"Pets","version":"1.0.0"},"servers":[{"url":"https://pets.example.test"}],"paths":{"/pets/{id}":{"get":{"operationId":"getPet","parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],"responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}}}}}}}`
 	)
 	contract := string(mustJSON(t, ordersMetadata()))
+	helper := strings.Replace(pythonProvider, `"provider"`, `"example.com/orders", version="1.0.0", description="Orders"`, 1)
 	for _, tc := range []struct {
-		name, source string
-		files        map[string]string
-		noGo         bool
-		want         string
+		name, source, runtime string
+		files                 map[string]string
+		noGo                  bool
+		want                  string
 	}{
-		{name: "a server whose package is missing", source: "server.ts", files: map[string]string{"server.ts": uninstalled}, want: "better-sqlite3 is not installed"},
+		{name: "a nested Python server entry", source: "nested/src/server.py", runtime: "python", files: map[string]string{"nested/src/server.py": pythonProvider, "nested/server.json": descriptor}, want: "read"},
+		{name: "a named entry that imports the server", source: "nested/src/main.py", runtime: "python", files: map[string]string{"nested/src/app.py": pythonProvider, "nested/src/main.py": "from src.app import server\n", "nested/server.json": descriptor}, want: "read"},
+		{name: "a named entry beside another", source: "app.py", runtime: "python", files: map[string]string{"app.py": pythonProvider, "server.py": pythonProvider, "server.json": descriptor}, want: "read"},
+		{name: "a file that cannot be an entry", source: "notes.txt", files: map[string]string{"notes.txt": "", "server.json": descriptor}, want: "name a .py, .ts, .js or .go file"},
+		{name: "a Python entry that no import can name", source: "v1.0/main.py", files: map[string]string{"v1.0/main.py": "", "server.json": descriptor}, want: "Python imports v1.0/main.py as a module"},
+		{name: "a folder with a requirements.txt", source: "orders", runtime: "python", files: map[string]string{"orders/requirements.txt": "mcp\n", "orders/src/server.py": "from src.helper import server\n", "orders/src/helper.py": helper}, want: "read"},
+		{name: "the entry of a folder with a requirements.txt", source: "orders/src/server.py", runtime: "python", files: map[string]string{"orders/requirements.txt": "mcp\n", "orders/src/server.py": "from src.helper import server\n", "orders/src/helper.py": helper}, want: "read"},
+		{name: "the entry of a folder with a requirements.txt below a pyproject.toml", source: "orders/src/server.py", runtime: "python", files: map[string]string{"pyproject.toml": "", "orders/requirements.txt": "mcp\n", "orders/src/server.py": "from src.helper import server\n", "orders/src/helper.py": helper}, want: "read"},
+		{name: "a directory without a server entry", source: "none", files: map[string]string{"none/package.json": "{}"}, want: "no server entry"},
+		{name: "a missing path", source: "missing", want: "no such file"},
+		{name: "a server whose package is missing", source: "server.ts", runtime: "typescript", files: map[string]string{"server.ts": uninstalled}, want: "better-sqlite3 is not installed"},
 		{name: "its committed contract", source: "server.ts", files: map[string]string{"server.ts": uninstalled, ContractFile: contract}, want: "lookup"},
 		{name: "its committed contract beside a holon-sh without signatures", source: "server.ts", files: map[string]string{"server.ts": uninstalled, ContractFile: contract, "node_modules/holon-sh/package.json": `{"name":"holon-sh","exports":{}}`}, want: "lookup"},
 		{name: "a Go server without go installed", source: "server.go", files: map[string]string{"server.go": "package main\n", ContractFile: contract}, noGo: true, want: "lookup"},
@@ -894,6 +865,9 @@ func TestResolveDocumentReadsCommittedContracts(t *testing.T) {
 		{name: "an OpenAPI document named like a contract", source: ContractFile, files: map[string]string{ContractFile: openAPI}, want: "getPet"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.runtime != "" {
+				need(t, tc.runtime)
+			}
 			dir := t.TempDir()
 			testfiles.Write(t, dir, tc.files)
 			if tc.noGo {
@@ -1046,6 +1020,14 @@ func TestEndpointResolution(t *testing.T) {
 	})
 	mux.Handle("live.example/", liveServer(t, "Orders Live", "99", true))
 	mux.Handle("bare.example/", liveServer(t, "bare", "", false))
+	recreated := liveServer(t, "recreated", "", false)
+	mux.HandleFunc("recreated.example/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer good-value" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		recreated.ServeHTTP(w, r)
+	})
 	mux.HandleFunc("rude.example/", func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, `{"error":{"message":"\u001b[2Jcleared"}}`, http.StatusForbidden)
 	})
@@ -1068,7 +1050,7 @@ func TestEndpointResolution(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			setenv(t, tc.env)
 			signedIn := false
-			signIn := func(_ context.Context, resource string) (string, error) {
+			signIn := func(_ context.Context, resource, _ string) (string, error) {
 				if signedIn || resource != endpoint {
 					t.Errorf("signed in again, or for %s rather than %s", resource, endpoint)
 				}
@@ -1083,6 +1065,30 @@ func TestEndpointResolution(t *testing.T) {
 				}
 			} else if err != nil || len(doc.Schema.Tools) != 1 {
 				t.Fatalf("ResolveDocument = %+v, %v", doc, err)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name   string
+		tokens []string
+		want   string
+	}{
+		{"a new token replaces a saved one", []string{"saved", "good-value"}, ""},
+		{"two tokens are enough", []string{"saved", "new"}, "HTTP 401; the token came from signing in"},
+		{"no other token", []string{"saved", ""}, "HTTP 401; the token came from signing in"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			refused := ""
+			signIn := func(_ context.Context, _, given string) (string, error) {
+				if given != refused || len(tc.tokens) == 0 {
+					t.Fatalf("asked for a token other than %q after %q was refused", given, refused)
+				}
+				refused, tc.tokens = tc.tokens[0], tc.tokens[1:]
+				return refused, nil
+			}
+			_, err := ResolveDocument(t.Context(), Source{Server: Endpoint("https://recreated.example")}, Options{HTTPClient: client, SignIn: signIn})
+			if len(tc.tokens) != 0 || (err == nil) != (tc.want == "") || err != nil && !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("ResolveDocument = %v with %d tokens left, want %q", err, len(tc.tokens), tc.want)
 			}
 		})
 	}

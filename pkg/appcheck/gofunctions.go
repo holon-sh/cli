@@ -1,4 +1,4 @@
-package typegen
+package appcheck
 
 import (
 	"encoding/json"
@@ -9,11 +9,15 @@ import (
 	"go/types"
 	"maps"
 	"slices"
-	"strings"
+	"strconv"
 )
 
-// goAnnotations is the variable of a generated client that holds the annotations of its tools, as JSON.
-const goAnnotations = "annotations"
+const (
+	// GoClients is the directory of a module that holds its generated clients.
+	GoClients = "holon"
+	// GoAnnotations is the variable of a generated client that holds the annotations of its tools, as JSON.
+	GoAnnotations = "annotations"
+)
 
 // goReader reads the functions of a module. The SDK's packages have no types here, so it knows their methods by name.
 type goReader struct {
@@ -36,12 +40,7 @@ func (m goModule) functions() []*function {
 	// A declaration names functions of any package, and is changed by calls in any other.
 	for _, read := range []func(*goPackage, goSource){r.types, r.tools, r.read, r.declare, r.modify} {
 		for _, p := range m.all() {
-			for _, source := range p.sources {
-				source.files = slices.DeleteFunc(slices.Clone(source.files), func(file *ast.File) bool {
-					return strings.HasSuffix(m.Position(file.Pos()).Filename, "_test.go")
-				})
-				read(p, source)
-			}
+			read(p, p.own)
 		}
 	}
 	return r.found
@@ -73,9 +72,13 @@ func (r *goReader) types(_ *goPackage, source goSource) {
 			if t == nil { // also in code around a library, which has no types here
 				return true
 			}
+			mset := types.NewMethodSet(t)
+			if mset.Len() == 0 {
+				return true
+			}
 			found := r.add("type "+r.id(n.Pos()), "", nil, nil)
 			found.Members = map[string]string{}
-			for method := range types.NewMethodSet(t).Methods() {
+			for method := range mset.Methods() {
 				signature := method.Type().(*types.Signature)
 				name := fmt.Sprintf("%s;%d;%d", method.Obj().Name(), signature.Params().Len(), signature.Results().Len())
 				found.Members[name] = r.id(method.Obj().Pos())
@@ -283,14 +286,14 @@ func (r *goReader) tools(p *goPackage, source goSource) {
 		for _, decl := range file.Decls {
 			switch decl := decl.(type) {
 			case *ast.FuncDecl:
-				if tool := firstString(decl); decl.Recv != nil {
+				if tool := FirstString(decl); decl.Recv != nil {
 					methods[tool] = append(methods[tool], decl.Name)
 				} else if decl.Name.Name == "Connect" {
 					alias = tool
 				}
 			case *ast.GenDecl:
-				if spec, ok := decl.Specs[0].(*ast.ValueSpec); ok && spec.Names[0].Name == goAnnotations {
-					_ = json.Unmarshal([]byte(firstString(spec)), &annotations)
+				if spec, ok := decl.Specs[0].(*ast.ValueSpec); ok && spec.Names[0].Name == GoAnnotations {
+					_ = json.Unmarshal([]byte(FirstString(spec)), &annotations)
 				}
 			}
 		}
@@ -444,4 +447,16 @@ func (r *goReader) modify(p *goPackage, source goSource) {
 		}
 		r.add(r.id(call.Pos())+name, called, does, r.names(p, source.info, call.Args[len(call.Args)-1], false))
 	})
+}
+
+// FirstString returns the first string literal in node. In flong's client it names the tool of a method or of an entry in
+// Tools.
+func FirstString(node ast.Node) (text string) {
+	ast.Inspect(node, func(n ast.Node) bool {
+		if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING && text == "" {
+			text, _ = strconv.Unquote(lit.Value)
+		}
+		return text == ""
+	})
+	return text
 }

@@ -125,6 +125,7 @@ type Client struct {
 	controlMu   sync.Mutex
 	session     *mcp.ClientSession
 	state       authState
+	refused     string // a saved token that its server no longer takes
 	statePath   string
 	baseURL     string
 	console     string
@@ -152,7 +153,13 @@ func (m *Client) connect(ctx context.Context) error {
 	if errors.Is(err, errMalformedResponse) {
 		return fmt.Errorf("this CLI does not support the version of Holon at %s; upgrade the installation, or run holon update if the CLI is older", m.baseURL)
 	}
-	if err = cmp.Or(err, validateInfo(info)); err != nil {
+	if err != nil {
+		return err
+	}
+	if !protocol.ValidImageRepositoryPrefix(info.ImageRepositoryPrefix) {
+		return errMalformedResponse
+	}
+	if err := validateOAuth(info.OAuth); err != nil {
 		return err
 	}
 	if info.Installation.Origin != m.baseURL || info.Installation.Validate() != nil {
@@ -242,7 +249,7 @@ func (m *Client) cachedOrDiscover(ctx context.Context, audience string) (*oauth2
 	// A response may omit expires_in per [RFC 6749 §5.1]. Its zero Expiry fails this check, so the token is renewed.
 	//
 	// [RFC 6749 §5.1]: https://www.rfc-editor.org/rfc/rfc6749.html#section-5.1
-	if cached := m.state.Access[audience]; cached != nil && time.Until(cached.Expiry) > accessSafety {
+	if cached := m.state.Access[audience]; cached != nil && cached.AccessToken != m.refused && time.Until(cached.Expiry) > accessSafety {
 		return cached, nil, nil
 	}
 	config, _, err := m.discover(ctx, *m.info.OAuth)
@@ -317,7 +324,7 @@ func (m *Client) readState() (authState, error) {
 	if state.Version == "" {
 		return authState{}, errCredentialUnavailable
 	}
-	if validateInfo(protocol.Info{OAuth: &state.OAuth}) != nil {
+	if validateOAuth(&state.OAuth) != nil {
 		return authState{}, errReauthenticationRequired
 	}
 	return state, nil
@@ -417,7 +424,7 @@ func (m *Client) discover(ctx context.Context, oauth protocol.OAuthInfo) (*oauth
 	if err != nil || json.Unmarshal(body, &metadata) != nil || metadata.Issuer != oauth.Issuer {
 		return nil, "", cmp.Or(ctx.Err(), fmt.Errorf("OIDC discovery: %w", errOAuthFailed))
 	}
-	if !httpsURL(metadata.Token) || metadata.Device != "" && !httpsURL(metadata.Device) || metadata.Revocation != "" && !httpsURL(metadata.Revocation) {
+	if parseHTTPS(metadata.Token) == nil || metadata.Device != "" && parseHTTPS(metadata.Device) == nil || metadata.Revocation != "" && parseHTTPS(metadata.Revocation) == nil {
 		return nil, "", errMalformedResponse
 	}
 	return &oauth2.Config{
@@ -547,7 +554,7 @@ func (m *Client) deviceToken(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("device authorization: %w", oauthFailure(ctx, err))
 	}
-	if !httpsURL(device.VerificationURI) || !validPrintable(device.UserCode, 512) || !validToken(device.DeviceCode) ||
+	if parseHTTPS(device.VerificationURI) == nil || !validPrintable(device.UserCode, 512) || !validToken(device.DeviceCode) ||
 		device.Interval < 0 || device.Interval > maxPollIntervalSeconds {
 		return "", errMalformedResponse
 	}
@@ -568,32 +575,27 @@ func (m *Client) bearerToken(ctx context.Context, audience string) (string, erro
 	if m.info.OAuth == nil {
 		return "", nil
 	}
-	token, err := m.resourceToken(ctx, audience)
-	if err != nil {
+	var token *oauth2.Token
+	get := func() error {
+		return m.withLock(ctx, func() (err error) { token, err = m.token(ctx, audience); return err })
+	}
+	if m.machine != nil {
+		get = func() (err error) { token, err = m.machineToken(ctx, audience); return err }
+	}
+	err := get()
+	if signedOut(err) && m.interactive {
+		if err := m.loginInteractive(ctx); err != nil {
+			return "", err
+		}
+		err = get()
+	}
+	switch {
+	case signedOut(err):
+		return "", fmt.Errorf("%w; run holon login %s", err, m.baseURL)
+	case err != nil:
 		return "", err
 	}
 	return token.AccessToken, nil
-}
-
-func (m *Client) resourceToken(ctx context.Context, audience string) (*oauth2.Token, error) {
-	if m.machine != nil {
-		return m.machineToken(ctx, audience)
-	}
-	var result *oauth2.Token
-	token := func() error {
-		return m.withLock(ctx, func() (err error) { result, err = m.token(ctx, audience); return err })
-	}
-	err := token()
-	if signedOut(err) && m.interactive {
-		if err := m.loginInteractive(ctx); err != nil {
-			return nil, err
-		}
-		err = token()
-	}
-	if signedOut(err) {
-		return nil, fmt.Errorf("%w; run holon login %s", err, m.baseURL)
-	}
-	return result, err
 }
 
 func (m *Client) machineToken(ctx context.Context, audience string) (*oauth2.Token, error) {
@@ -618,8 +620,7 @@ func (m *Client) machineToken(ctx context.Context, audience string) (*oauth2.Tok
 		var claims struct{ Iss, Sub string }
 		_ = runtimecontract.DecodeContextClaims(assertion, &claims)
 		host, next := strings.TrimPrefix(m.baseURL, protocol.HTTPSPrefix), "the installation's administrator must trust it"
-		if trust := m.info.OAuth.TrustURL; httpsURL(trust) {
-			link, _ := url.Parse(trust)
+		if link := parseHTTPS(m.info.OAuth.TrustURL); link != nil {
 			q := link.Query()
 			q.Set("connect", host)
 			q.Set("issuer", claims.Iss)
@@ -639,11 +640,12 @@ func (m *Client) machineToken(ctx context.Context, audience string) (*oauth2.Tok
 	return token, nil
 }
 
-func (config ClientConfig) AppToken(ctx context.Context, resource string) (string, error) {
+func (config ClientConfig) AppToken(ctx context.Context, resource, refused string) (string, error) {
 	manager, err := newLocalAuthManager(config)
 	if err != nil {
 		return "", err
 	}
+	manager.refused = refused
 	endpoint, err := url.Parse(resource)
 	if err != nil {
 		return "", err
@@ -946,25 +948,24 @@ func responseError(data []byte, token string, status int) (string, string) {
 	return value.Error.Code, message
 }
 
-func validateInfo(info protocol.Info) error {
-	if !protocol.ValidImageRepositoryPrefix(info.ImageRepositoryPrefix) {
-		return errMalformedResponse
-	}
-	if info.OAuth == nil {
+func validateOAuth(oauth *protocol.OAuthInfo) error {
+	if oauth == nil {
 		return nil
 	}
-	oauth := info.OAuth
 	if !validPrintable(oauth.CLIClientID, 1024) || strings.TrimSpace(oauth.CLIClientID) == "" {
 		return errMalformedResponse
 	}
-	issuer, _ := url.Parse(oauth.Issuer)
-	if !httpsURL(oauth.Issuer) || strings.TrimSpace(oauth.Issuer) != oauth.Issuer || issuer.RawQuery != "" || issuer.RawPath != "" {
+	issuer := parseHTTPS(oauth.Issuer)
+	if issuer == nil || strings.TrimSpace(oauth.Issuer) != oauth.Issuer || issuer.RawQuery != "" || issuer.RawPath != "" {
 		return errors.New("invalid issuer")
 	}
 	return nil
 }
 
-func httpsURL(raw string) bool {
+func parseHTTPS(raw string) *url.URL {
 	u, err := url.Parse(raw)
-	return err == nil && u.Scheme == "https" && u.Host != "" && u.User == nil && u.Fragment == ""
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Fragment != "" {
+		return nil
+	}
+	return u
 }

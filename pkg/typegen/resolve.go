@@ -34,13 +34,12 @@ import (
 	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/commandenv"
 	"github.com/holon-sh/cli/internal/flong"
+	"github.com/holon-sh/cli/pkg/appcheck"
 	"github.com/holon-sh/cli/pkg/mcpregistry"
 	"github.com/holon-sh/cli/pkg/ociimage"
 	"github.com/holon-sh/cli/pkg/tooling"
-	"github.com/holon-sh/cli/tooling/python"
 	"github.com/holon-sh/om"
 	"github.com/holon-sh/protocol"
-	"github.com/holon-sh/protocol/hookartifact"
 	"github.com/holon-sh/protocol/runtimecontract"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/opencontainers/go-digest"
@@ -60,16 +59,10 @@ const (
 	readingHint  = "holon starts the app to read what it declares, without its environment and secrets. Connect to other services when a function runs, not before. If the project only calls apps, give its entry another name than app or server."
 )
 
-var (
-	//go:embed tsc.cjs
-	tscScript string
-	//go:embed functions.cjs
-	functionsScript string
-)
-
 type (
-	Finding     = flong.Finding
-	SignIn      func(ctx context.Context, resource string) (string, error)
+	Finding = flong.Finding
+	// SignIn returns a token for resource other than refused, or none.
+	SignIn      func(ctx context.Context, resource, refused string) (string, error)
 	AppContract func(ctx context.Context, app string) (*Document, error)
 	Elicit      func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
 	// Workspace returns the other apps in the project of the app in dir, and the lookup of the apps on its installation, which
@@ -137,6 +130,7 @@ func (e *runnerError) Error() string {
 }
 
 type typeLanguage struct {
+	flags           []string
 	runner          string
 	programs, probe []string
 }
@@ -144,8 +138,8 @@ type typeLanguage struct {
 var (
 	serverTimeout = 30 * time.Second
 	typeLanguages = map[string]typeLanguage{
-		"typescript": {"runner.mjs", []string{"node"}, []string{"-e", "if (Number(process.versions.node.split('.')[0]) < 22) process.exit(1); process.stdout.write(['--permission', '--experimental-permission'].find(flag => process.allowedNodeEnvironmentFlags.has(flag)) ?? '')"}},
-		"python":     {"extract.py", []string{"python3", "python3.15", "python3.14", "python3.13", "python3.12", "python3.11"}, []string{"-I", "-c", "import sys; sys.exit(sys.version_info < (3, 11))"}},
+		"typescript": {[]string{"--experimental-vm-modules", "--no-warnings"}, "runner.mjs", []string{"node"}, []string{"-e", "if (Number(process.versions.node.split('.')[0]) < 22) process.exit(1); process.stdout.write(['--permission', '--experimental-permission'].find(flag => process.allowedNodeEnvironmentFlags.has(flag)) ?? '')"}},
+		"python":     {nil, "extract.py", []string{"python3", "python3.15", "python3.14", "python3.13", "python3.12", "python3.11"}, []string{"-I", "-c", "import sys; sys.exit(sys.version_info < (3, 11))"}},
 	}
 )
 
@@ -241,91 +235,6 @@ func sandboxReadRoots(origin string) []string {
 	}
 	walkNodeModules(origin, scope)
 	return roots
-}
-
-type CheckSpec struct {
-	Language         string
-	Entry            string
-	Extra            []string
-	HasConfig        bool
-	PythonExecutable string
-	PythonVersion    string
-}
-
-func HookFiles(dir, language string) []string {
-	hooks, err := hookartifact.Discover(os.DirFS(dir))
-	if err != nil {
-		return nil
-	}
-	var files []string
-	runtime := map[string]string{"python": "python", "typescript": "node"}[language]
-	for _, h := range hooks {
-		if h.Runtime == runtime {
-			files = append(files, h.Path)
-		}
-	}
-	return files
-}
-
-// checkArgs returns the arguments of the type checker, which may write to the directory cache.
-func checkArgs(spec CheckSpec, cache string) []string {
-	if spec.Language == "go" {
-		return []string{"vet", "-trimpath", "./..."}
-	}
-	if spec.Language == "python" {
-		args := []string{"-P", "-m", "mypy"}
-		if spec.PythonVersion != "" {
-			args = append(args, "--python-version", spec.PythonVersion)
-		}
-		if spec.PythonExecutable != "" {
-			args = append(args, "--python-executable", spec.PythonExecutable)
-		}
-		args = append(args, "--no-incremental", "--export-ref-info", "--no-sqlite-cache", "--cache-dir", cache, "--check-untyped-defs", "--strict-equality", "--explicit-package-bases", "--exclude", `/(\.venv|venv|node_modules)/`, cmp.Or(spec.Entry, "."))
-		return append(args, spec.Extra...)
-	}
-	if spec.HasConfig && len(spec.Extra) > 0 {
-		return slices.Concat([]string{"-e", tscScript, "--", "hooks"}, spec.Extra)
-	}
-	args := []string{"-e", tscScript, "--", "tsc", "--noEmit"}
-	if !spec.HasConfig {
-		args = append(args, "--strict", "--skipLibCheck", "--allowJs", "--target", "ES2023", "--module", "NodeNext", "--moduleResolution", "NodeNext", "--allowImportingTsExtensions", spec.Entry)
-		args = append(args, spec.Extra...)
-	}
-	return args
-}
-
-// RunCheck checks the app in dir with program, which runs the type checker of its language: first its types, and then that
-// no function calls what does more than it declares.
-func RunCheck(ctx context.Context, dir, program string, spec CheckSpec, env []string, stdout, stderr io.Writer) error {
-	cache, err := os.MkdirTemp("", "holon-check-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(cache)
-	if err := commandenv.RunStreaming(ctx, dir, program, checkArgs(spec, cache), env, stdout, stderr); err != nil {
-		return err
-	}
-	if spec.Language == "go" {
-		module, err := loadGoModule(ctx, dir, program, env, stderr)
-		if err != nil {
-			return err
-		}
-		return errors.Join(module.checkArguments(stdout), checkEffects(module.functions(), stdout))
-	}
-	reader := []string{"-e", functionsScript}
-	if spec.Language == "python" {
-		// The type checker may run on an older Python, which can't parse the app.
-		program, reader = cmp.Or(spec.PythonExecutable, program), []string{"-P", "-c", python.Functions, cache}
-	}
-	var printed bytes.Buffer
-	if err := commandenv.RunStreaming(ctx, dir, program, reader, env, &printed, stderr); err != nil {
-		return err
-	}
-	var functions []*function
-	if err := json.Unmarshal(printed.Bytes(), &functions); err != nil {
-		return err
-	}
-	return checkEffects(functions, stdout)
 }
 
 type interpreter struct{ program, permFlag string }
@@ -610,7 +519,7 @@ func runGo(ctx context.Context, s *preparedSource, o Options, methods []string) 
 // server.json or else in its code.
 func goConsumer(ctx context.Context, s *preparedSource, o Options) (Consumer, error) {
 	packages, sources := ownPackages(findUp(evalPath(s.origin), "go.mod"), filepath.Dir(s.file()))
-	written, err := serverJSON(s.origin)
+	written, err := ServerJSON(s.origin)
 	c := Consumer{Name: s.origin, Dir: s.origin, Targets: []string{TargetGo}, Descriptor: cmp.Or(written, writtenConfig(sources))}
 	if err != nil || len(packages) == 0 {
 		return c, err
@@ -821,24 +730,25 @@ func runLocal(ctx context.Context, toolingDir, language string, args []string, s
 		limited, cancel := context.WithTimeout(ctx, serverTimeout)
 		defer cancel()
 		var stderr bytes.Buffer
-		dir, runEnv := filepath.Join(toolingDir, language), os.Environ()
+		dir, runArgs, runEnv := filepath.Join(toolingDir, language), args, os.Environ()
 		var command []string
-		origin := args[0]
 		if language == "typescript" {
 			if with.permFlag == "" {
 				return fmt.Errorf("%s does not support Node.js --permission; install Node 22 or newer", with.program)
 			}
-			dir, origin = cmp.Or(evalPath(dir), dir), cmp.Or(evalPath(origin), origin)
+			dir = cmp.Or(evalPath(dir), dir)
+			runArgs = slices.Clone(args)
+			runArgs[0] = cmp.Or(evalPath(args[0]), args[0])
 			if signed {
 				command = append(command, filepath.Join(dir, "extract.mjs"))
 			}
-			command = append(command, with.permFlag, "--disallow-code-generation-from-strings", "--experimental-vm-modules", "--no-warnings")
-			for _, root := range outermostRoots(append(sandboxReadRoots(origin), dir)) {
+			command = append(command, with.permFlag, "--disallow-code-generation-from-strings")
+			for _, root := range outermostRoots(append([]string{dir}, sandboxReadRoots(runArgs[0])...)) {
 				command = append(command, "--allow-fs-read="+root)
 			}
 			runEnv = []string{"TZ=UTC"}
 		}
-		command = append(append(command, filepath.Join(dir, l.runner), origin), args[1:]...)
+		command = slices.Concat(command, l.flags, []string{filepath.Join(dir, l.runner)}, runArgs)
 		err := commandenv.RunStreaming(limited, "", with.program, command, runEnv, stdout, &stderr)
 		if errors.Is(limited.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 			return fmt.Errorf("%s: no catalog within %s", args[1], serverTimeout)
@@ -881,31 +791,30 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 	}
 	slices.Sort(languages)
 	for _, language := range slices.Compact(languages) {
-		var program string
-		var extra []string
+		var spec appcheck.Spec
 		switch language {
 		case "go":
-			program = "go"
+			spec = appcheck.Spec{Checker: appcheck.GoVet, Program: "go"}
 			_, entry := SplitSource(c.Server.Dir)
-			if err := checkGoMod(ctx, program, dir, entry, ""); err != nil {
+			if err := checkGoMod(ctx, spec.Program, dir, entry, ""); err != nil {
 				return err
 			}
 		case "typescript":
+			spec.Checker = appcheck.TSC
 			if findUp(dir, "tsconfig.json") == "" {
 				return fmt.Errorf("%s: no tsconfig.json here or in a parent directory; checking a project needs one", dir)
 			}
-			extra = HookFiles(dir, language)
 		case "python":
-			program = pythonEnvironment(dir)
+			spec = appcheck.Spec{Checker: appcheck.Mypy, Program: pythonEnvironment(dir)}
 		}
-		if program == "" {
+		if spec.Program == "" {
 			found, err := typeLanguages[language].localProgram(ctx)
 			if err != nil {
 				return err
 			}
-			program = found.program
+			spec.Program = found.program
 		}
-		if err := RunCheck(ctx, dir, program, CheckSpec{Language: language, Extra: extra, HasConfig: true}, append(os.Environ(), hermetic...), o.Stdout, o.Stderr); err != nil {
+		if err := appcheck.Run(ctx, dir, spec, append(os.Environ(), hermetic...), o.Stdout, o.Stderr); err != nil {
 			return fmt.Errorf("%s does not type-check against its typed contracts: %w", filepath.Base(dir), err)
 		}
 	}
@@ -964,7 +873,7 @@ func (l ListedTools) check(page []json.RawMessage) ([]*mcp.Tool, []Finding, erro
 // Check checks what the app in dir lists, and rules for it.
 func (s *Served) Check(dir string, rules map[string]protocol.AccessRule) ([]Finding, error) {
 	listed, findings := ListedTools{}, []Finding{}
-	if descriptor, err := serverJSON(dir); err != nil {
+	if descriptor, err := ServerJSON(dir); err != nil {
 		return nil, err
 	} else if descriptor != nil {
 		var info struct{ Name string }
@@ -1203,12 +1112,18 @@ func compileOpenAPI(ctx context.Context, p OpenAPI) (*Document, error) {
 
 func endpointClient(alias string, location Endpoint, o Options) *http.Client {
 	endpoint, _ := url.Parse(string(location))
-	transport := &endpointTransport{RoundTripper: cmp.Or(o.HTTPClient.Transport, http.DefaultTransport), origin: endpoint.Scheme + "://" + endpoint.Host, resource: string(location), signIn: o.SignIn}
+	transport := &endpointTransport{
+		RoundTripper: cmp.Or(o.HTTPClient.Transport, http.DefaultTransport), origin: endpoint.Scheme + "://" + endpoint.Host, resource: string(location),
+		signIn: o.SignIn, source: "signing in", missing: "write ALIAS=URL and set ALIAS_MCP_TOKEN",
+	}
 	if alias != "" {
-		transport.variable = strings.TrimSuffix(protocol.DependencyEnvName(alias), "_URL") + "_TOKEN"
-		transport.token = os.Getenv(transport.variable)
-		if host := endpoint.Hostname(); transport.token != "" && endpoint.Scheme == "http" && host != "localhost" && !net.ParseIP(host).IsLoopback() {
-			transport.refusal = fmt.Errorf("refusing to send %s to %s without HTTPS", transport.variable, transport.origin)
+		variable := strings.TrimSuffix(protocol.DependencyEnvName(alias), "_URL") + "_TOKEN"
+		transport.missing = "set " + variable
+		if transport.token = os.Getenv(variable); transport.token != "" {
+			transport.signIn, transport.source = nil, variable
+			if host := endpoint.Hostname(); endpoint.Scheme == "http" && host != "localhost" && !net.ParseIP(host).IsLoopback() {
+				transport.refusal = fmt.Errorf("refusing to send %s to %s without HTTPS", variable, transport.origin)
+			}
 		}
 	}
 	client := *o.HTTPClient
@@ -1218,11 +1133,12 @@ func endpointClient(alias string, location Endpoint, o Options) *http.Client {
 
 type endpointTransport struct {
 	http.RoundTripper
-	origin, resource, variable string
-	signIn                     SignIn
-	mu                         sync.Mutex
-	token                      string
-	refusal                    error
+	origin, resource string
+	signIn           SignIn
+	source, missing  string // where a token comes from, and how to give one
+	mu               sync.Mutex
+	token            string
+	refusal          error
 }
 
 func (t *endpointTransport) RoundTrip(request *http.Request) (*http.Response, error) {
@@ -1233,52 +1149,42 @@ func (t *endpointTransport) RoundTrip(request *http.Request) (*http.Response, er
 		return nil, refusal
 	}
 	refuse := func(err error) error { t.mu.Lock(); defer t.mu.Unlock(); t.refusal = err; return err }
-	reason := "" // what the server's JSON-RPC error says and "; ", when a refusal carries one
-	send := func(req *http.Request, tok string) (*http.Response, bool, error) {
-		resp, err := t.RoundTripper.RoundTrip(clientutil.Bearer(req, t.origin, tok))
-		denied := err == nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden)
-		if denied {
-			var said struct{ Error struct{ Message string } }
-			_ = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&said)
-			if _, reason = resp.Body.Close(), ""; said.Error.Message != "" && !strings.ContainsFunc(said.Error.Message, unicode.IsControl) {
-				reason = said.Error.Message + "; "
+	// A request goes out at most three times: with no token, with a saved one, and with a new one.
+	for sent := 1; ; sent++ {
+		response, err := t.RoundTripper.RoundTrip(clientutil.Bearer(request, t.origin, token))
+		if err != nil || response.StatusCode != http.StatusUnauthorized && response.StatusCode != http.StatusForbidden {
+			return response, err
+		}
+		var said struct{ Error struct{ Message string } }
+		_ = json.NewDecoder(io.LimitReader(response.Body, 64<<10)).Decode(&said)
+		_ = response.Body.Close()
+		reason := "" // what the server's JSON-RPC error says and "; ", when a refusal carries one
+		if said.Error.Message != "" && !strings.ContainsFunc(said.Error.Message, unicode.IsControl) {
+			reason = said.Error.Message + "; "
+		}
+		next := ""
+		if t.signIn != nil && sent < 3 && (token == "" || response.StatusCode == http.StatusUnauthorized) {
+			if next, err = t.signIn(request.Context(), t.resource, token); err != nil {
+				return nil, refuse(fmt.Errorf("%s%w", reason, err))
 			}
 		}
-		return resp, denied, err
-	}
-	response, denied, err := send(request, token)
-	if !denied {
-		return response, err
-	}
-	from := cmp.Or(t.variable, "signing in")
-	if token == "" && t.signIn != nil {
-		if token, err = t.signIn(request.Context(), t.resource); err != nil {
-			return nil, refuse(fmt.Errorf("%s%w", reason, err))
-		}
-		if token != "" {
-			from = "signing in"
-			t.mu.Lock()
-			t.token = token
-			t.mu.Unlock()
-			retry := request.Clone(request.Context())
-			if request.GetBody != nil {
-				if retry.Body, err = request.GetBody(); err != nil {
-					return nil, err
-				}
+		if next == "" {
+			hint := "if it needs a token, " + t.missing
+			if token != "" {
+				hint = "the token came from " + t.source
 			}
-			if response, denied, err = send(retry, token); !denied {
-				return response, err
+			return nil, refuse(fmt.Errorf("server refused the request with HTTP %d; %s%s", response.StatusCode, reason, hint))
+		}
+		token = next
+		t.mu.Lock()
+		t.token = token
+		t.mu.Unlock()
+		if request = request.Clone(request.Context()); request.GetBody != nil {
+			if request.Body, err = request.GetBody(); err != nil {
+				return nil, err
 			}
 		}
 	}
-	hint := "if it needs a token, write ALIAS=URL and set ALIAS_MCP_TOKEN"
-	switch {
-	case token != "":
-		hint = "the token came from " + from
-	case t.variable != "":
-		hint = "if it needs a token, set " + t.variable
-	}
-	return nil, refuse(fmt.Errorf("server refused the request with HTTP %d; %s%s", response.StatusCode, reason, hint))
 }
 
 func resolveRegistry(ctx context.Context, ref Registry, o Options) (doc *Document, err error) {
@@ -1471,15 +1377,6 @@ func (p *Prepared) Signatures(consumer string) json.RawMessage {
 		return slices.Clone(c.server.signatures)
 	}
 	return nil
-}
-
-func (p *Prepared) CheckEntry(consumer string) (entry, language string, ok bool) {
-	c := p.consumer(consumer)
-	if c == nil || c.server == nil {
-		return "", "", false
-	}
-	entry, _ = filepath.Rel(c.Dir, c.server.file())
-	return filepath.ToSlash(entry), c.server.language(), true
 }
 
 func ContractOnly(dir string) bool {

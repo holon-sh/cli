@@ -155,7 +155,7 @@ export function createSandbox(root, vendor, clients, declaring, signatures) {
     const named = statements.filter(({ moduleSpecifier }) => moduleSpecifier?.text === specifier)
       .flatMap(({ importClause, exportClause }) => (importClause?.namedBindings ?? exportClause)?.elements ?? [])
       .map(({ propertyName, name }) => (propertyName ?? name).text);
-    return synthetic(`${pathToFileURL(referrer).href}#${specifier}`, Object.fromEntries(["apps", "createApps", "ToolCallError", "tools", ...named].map(name => [name, anything])));
+    return synthetic(`${pathToFileURL(referrer).href}#${specifier}`, Object.fromEntries(["apps", "createApps", "CallError", "tools", ...named].map(name => [name, anything])));
   }
 
   async function linker(specifier, referencing, { attributes } = {}) {
@@ -208,7 +208,13 @@ export function createSandbox(root, vendor, clients, declaring, signatures) {
 
 function packageAudit(root) {
   const boundaries = new Set([root]), vendored = new Set(), undeclared = new Set();
-  const checkUndeclared = (from, name) => { const problem = undeclaredIn(from, name, boundaries); if (problem) undeclared.add(problem); };
+  const checkUndeclared = (from, name) => {
+    const scope = manifestScope(from, boundaries);
+    if (!scope) undeclared.add(`${name} (no package.json)`);
+    else if (!["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"].some(k => manifestOf(scope)[k]?.[name])) {
+      undeclared.add(`${name} (${join(scope, "package.json")} does not declare it)`);
+    }
+  };
   const summary = () => ({ ...(vendored.size && { vendored: [...vendored].sort() }), ...(undeclared.size && { undeclared: [...undeclared].sort() }) });
   return { boundaries, vendored, checkUndeclared, summary };
 }
@@ -252,12 +258,7 @@ function collectSpecifiers(file, text) {
     }
   }
   const typeOnlyBindings = bindings => bindings && "elements" in bindings && bindings.elements.length > 0 && bindings.elements.every(e => e.isTypeOnly);
-  const visit = (node, consts) => {
-    if (ts.isBlock(node) || ts.isFunctionLike(node)) consts = Object.create(consts);
-    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer && ts.isStringLiteralLike(node.initializer)
-      && (ts.getCombinedNodeFlags(node) & ts.NodeFlags.Const)) {
-      consts[node.name.text] = node.initializer.text;
-    }
+  const visit = node => {
     if (ts.isImportDeclaration(node) && ts.isStringLiteralLike(node.moduleSpecifier)) {
       const clause = node.importClause;
       const typeOnly = clause && (clause.isTypeOnly || (!clause.name && typeOnlyBindings(clause.namedBindings)));
@@ -266,15 +267,15 @@ function collectSpecifiers(file, text) {
       if (!node.isTypeOnly && !typeOnlyBindings(node.exportClause)) found.push({ specifier: node.moduleSpecifier.text, conditions: ["import", "node"] });
     } else if (ts.isCallExpression(node) && node.arguments.length >= 1) {
       const arg = node.arguments[0];
-      const specifier = ts.isStringLiteralLike(arg) ? arg.text : ts.isIdentifier(arg) ? consts[arg.text] : undefined;
+      const specifier = ts.isStringLiteralLike(arg) ? arg.text : ts.isIdentifier(arg) ? top[arg.text] : undefined;
       if (specifier) {
         if (node.expression.kind === ts.SyntaxKind.ImportKeyword) found.push({ specifier, conditions: ["import", "node"] });
         else if (ts.isIdentifier(node.expression) && node.expression.text === "require") found.push({ specifier, conditions: ["require", "node"] });
       }
     }
-    ts.forEachChild(node, child => visit(child, consts));
+    ts.forEachChild(node, visit);
   };
-  visit(source, top);
+  visit(source);
   return found;
 }
 
@@ -311,34 +312,18 @@ function resolvePackage(from, name, subpath, conditions, extraDirs = []) {
   }
 }
 
-const formatMarker = manifest => {
-  const keys = manifest && typeof manifest === "object" && !Array.isArray(manifest) ? Object.keys(manifest) : [];
-  return keys.length > 0 && keys.every(k => k === "type");
-};
-const isWorkspaceRoot = (dir, manifest) => Boolean(manifest?.workspaces) || hasFile(join(dir, "pnpm-workspace.yaml"));
-
 function manifestScope(file, boundaries) {
   let first;
   for (const dir of ancestors(file)) {
     const boundary = boundaries.has(dir);
     if (!hasFile(join(dir, "package.json"))) continue;
     const manifest = manifestOf(dir);
-    if (!boundary && isWorkspaceRoot(dir, manifest)) return first;
+    if (!boundary && (Boolean(manifest?.workspaces) || hasFile(join(dir, "pnpm-workspace.yaml")))) return first;
     first ??= dir;
-    if (boundary || !formatMarker(manifest)) return dir;
+    const keys = Object.keys(Object(manifest));
+    if (boundary || !(keys.length === 1 && keys[0] === "type")) return dir;
   }
   return first;
-}
-
-const declares = (manifest, name) => Boolean(
-  manifest.dependencies?.[name] || manifest.devDependencies?.[name]
-  || manifest.peerDependencies?.[name] || manifest.optionalDependencies?.[name]
-);
-
-function undeclaredIn(referrer, name, boundaries) {
-  const scope = manifestScope(referrer, boundaries);
-  if (!scope) return `${name} (no package.json)`;
-  if (!declares(manifestOf(scope), name)) return `${name} (${join(scope, "package.json")} does not declare it)`;
 }
 
 const memo = (map, key, make) => map.has(key) ? map.get(key) : map.set(key, make()).get(key);

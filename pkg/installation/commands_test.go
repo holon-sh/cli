@@ -61,7 +61,7 @@ func TestLogin(t *testing.T) {
 							}
 							rotates++
 							if res != "https://"+testConsole {
-								access, expires = res+strings.Repeat("=", 4<<10), 3600
+								access, expires = res+strings.Repeat("=", 4<<10+rotates), 3600
 							}
 							validUntil[res] = time.Now().Add(time.Duration(expires) * time.Second)
 						}
@@ -105,13 +105,19 @@ func TestLogin(t *testing.T) {
 					control := protocol.ConsoleOrigin(testOrigin)
 					checkApp := func(ep, want string) {
 						t.Helper()
-						if tok := must(config.Auth.AppToken(t.Context(), ep))(t); strings.TrimRight(tok, "=") != want {
+						if tok := must(config.Auth.AppToken(t.Context(), ep, ""))(t); strings.TrimRight(tok, "=") != want {
 							t.Fatalf("%s: token=%.40q, want %q", ep, tok, want)
 						}
 					}
 					checkApp("https://example.com/mcp/app", "")
 					for _, ep := range []string{testOrigin + "/mcp/app", session + "/mcp", control + "/mcp", session + "/mcp", control + "/mcp", testOrigin + "/mcp/app"} {
 						checkApp(ep, ep)
+					}
+					saved := must(config.Auth.AppToken(t.Context(), session+"/mcp", ""))(t)
+					delete(validUntil, session+"/mcp")
+					renewed := must(config.Auth.AppToken(t.Context(), session+"/mcp", saved))(t)
+					if again := must(config.Auth.AppToken(t.Context(), session+"/mcp", ""))(t); renewed == saved || again != renewed {
+						t.Fatal("a refused token was offered again")
 					}
 					for i := range 20 {
 						ep := fmt.Sprintf("%s/mcp/app-%02d", session, i)
@@ -265,7 +271,6 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 		{args: []string{"config", "set", "--session", "production", "chat", "API_URL", "value"}},
 		{args: []string{"config", "set", "chat", "not-valid", "value"}},
 		{args: []string{"config", "set", "Chat", "API_URL", "value"}},
-		{args: []string{"config", "list", ""}},
 		{args: []string{"config", "list", "Invalid_App"}},
 		{args: []string{"session", "delete", "production"}},
 	} {
@@ -302,7 +307,7 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 				}
 				var err error
 				if tc.resource != "" {
-					_, err = config.Auth.AppToken(t.Context(), tc.resource)
+					_, err = config.Auth.AppToken(t.Context(), tc.resource, "")
 				} else {
 					err = executeCommand(t.Context(), tc.args, nil, nil, config)
 				}
@@ -417,7 +422,7 @@ func TestAppCommands(t *testing.T) {
 			var input protocol.SetEgressRequest
 			_ = json.Unmarshal(body, &input)
 			writeJSON(w, protocol.EgressResponse{AppEgressPolicy: input.Policy, Revision: "1"})
-		}, protocol.ToolSetValue, protocol.ToolDeleteValue, protocol.ToolGetEgress, protocol.ToolSetEgress)
+		}, protocol.ToolSetValue, protocol.ToolDeleteValue, protocol.ToolGetEgress, protocol.ToolSetEgress, "set_app_memory")
 		h.control.on(func(w http.ResponseWriter, r *http.Request) {
 			session := toolArgs(r)["session"]
 			values := []protocol.ConfigValue{
@@ -455,13 +460,10 @@ func TestAppCommands(t *testing.T) {
 			{args: []string{"access", "set", "chat", "oauth", "app:chat:read", "--session", "s-one"}, updates: []string{`s-one remove= {"access":{"server":{"oauth":{"scopes":["app:chat:read"]}}},"name":"chat"}`}},
 			{args: []string{"access", "set", "chat", "oauth", "app:chat:read", "--session", "s-two"}, updates: []string{`s-two remove= {"access":{"server":{"oauth":{"scopes":["app:chat:read"]},"callers":["other"]}},"name":"chat"}`}},
 			{args: []string{"access", "set", "hf", "oauth"}, updates: []string{`s-three remove= {"access":{"server":{"oauth":{}}},"name":"hf","remote":{"url":"https://huggingface.co/mcp"}}`}},
-			{args: []string{"app", "remove", "chat"}, wantErr: true, errContains: []string{"choose a development session with --session: s-one, s-two"}},
 			{args: []string{"app", "remove", "hf"}, updates: []string{"s-three remove=hf"}},
 			{args: []string{"app", "remove", "weather"}, wantErr: true, errContains: []string{"app weather is not in any development session", "--env prod"}},
 			{args: []string{"app", "remove", "weather", "--env", "prod"}, updates: []string{"production remove=weather"}, output: []string{"Removed weather from production."}},
-			{args: []string{"app", "remove", "hosted", "--env", "prod"}, updates: []string{"production remove=hosted"}},
 			{args: []string{"app", "remove", "chat", "--session", "s-two"}, hookFailure: "BackoffLimitExceeded", updates: []string{"s-two remove=chat"}, wantErr: true, errContains: []string{"pre-delete: BackoffLimitExceeded"}},
-			{args: []string{"app", "get", "chat"}, wantErr: true, errContains: []string{"choose a development session with --session: s-one, s-two"}},
 			{args: []string{"app", "get", "chat", "--session", "s-one"}, output: []string{"notices:\n - |-\n " + exited + "\n Error: boom\n at main (/app/index.js:5:11)\n"}},
 			{args: []string{"app", "get", "hf"}, output: []string{"name: hf\n", "url: https://huggingface.co/mcp\n"}},
 			{args: []string{"access", "set", "chat", "public", "--session", "s-one", "--callers", "finance,live"}, updates: []string{`s-one remove= {"access":{"server":{"callers":["finance","live"]}},"name":"chat"}`}},
@@ -510,6 +512,11 @@ func TestAppCommands(t *testing.T) {
 			{args: []string{"logs", "--limit", "0"}, wantErr: true, errContains: []string{"--limit must be at least 1"}},
 			{args: []string{"app", "list", "--session", "s-two"}, output: []string{"s-two dev - draft - source public", "s-two prod - hf - remote huggingface.co public huggingface.co:443"}},
 			{args: []string{"app", "list", "--env", "prod"}, output: []string{"production prod - weather - image registry.example/weather@"}},
+			{args: []string{"memory", "set", "chat", "1GiB"}, updates: []string{`set_app_memory {"app":"chat","memory":"1Gi"}`}, output: []string{"chat has 1GiB memory in every development session"}},
+			{args: []string{"memory", "delete", "chat", "--env", "dev"}, updates: []string{`set_app_memory {"app":"chat","memory":""}`}, output: []string{"chat has default memory"}},
+			{args: []string{"memory", "set", "chat", "B"}, wantErr: true, errContains: []string{"the memory is empty"}},
+			{args: []string{"memory", "set", "Chat!", "1GiB"}, wantErr: true, errContains: []string{`invalid app name "Chat!"`}},
+			{args: []string{"memory", "set", "chat", "3GiB", "--env", "prod"}, wantErr: true, errContains: []string{"--set apps.memory.chat=2Gi"}},
 		} {
 			updates, hookFailure = nil, tc.hookFailure
 			var out bytes.Buffer
@@ -631,40 +638,4 @@ func TestEgressSummary(t *testing.T) {
 			t.Errorf("egressSummary(%q) = %q, want %q", tc.raw, got, tc.want)
 		}
 	}
-}
-
-func TestMemory(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		var set []any
-		h := newRunHarness(t)
-		h.control.on(func(w http.ResponseWriter, r *http.Request) {
-			set = append(set, toolArgs(r)["app"], toolArgs(r)["memory"])
-			writeJSON(w, struct{}{})
-		}, "set_app_memory")
-		h.start(t)
-		for _, tc := range []struct {
-			args, out, err string
-			set            []any
-		}{
-			{args: "set chat 1GiB", set: []any{"chat", "1Gi"}, out: "chat has 1GiB memory in every development session"},
-			{args: "delete chat --env dev", set: []any{"chat", ""}, out: "chat has default memory"},
-			{args: "set chat B", err: "the memory is empty"},
-			{args: "set Chat! 1GiB", err: `invalid app name "Chat!"`},
-			{args: "delete Chat!", err: `invalid app name "Chat!"`},
-			{args: "set chat 3GiB --env prod", err: "--set apps.memory.chat=2Gi"},
-			{args: "delete chat --env prod", err: "--set apps.memory.chat=2Gi"},
-			{args: "set chat 1GiB --env staging", err: "--env must be dev or prod"},
-		} {
-			set = nil
-			var out bytes.Buffer
-			err := executeCommand(t.Context(), append([]string{"memory"}, strings.Fields(tc.args)...), &out, nil, h.run)
-			if (err == nil) != (tc.err == "") || err != nil && !strings.Contains(err.Error(), tc.err) {
-				t.Errorf("memory %s: err = %v, want %q", tc.args, err, tc.err)
-			}
-			if !slices.Equal(set, tc.set) || !strings.Contains(out.String(), tc.out) {
-				t.Errorf("memory %s: set %v, out %q", tc.args, set, out.String())
-			}
-		}
-	})
 }

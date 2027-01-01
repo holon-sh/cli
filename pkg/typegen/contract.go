@@ -259,7 +259,7 @@ func (s *Served) Document(name string) (*Document, error) {
 // server information and the rest in its extension.
 func (s *Served) Descriptor(dir string) (*mcpregistry.Descriptor, error) {
 	declared, serves := cmp.Or(s.Capabilities, &mcp.ServerCapabilities{}).Extensions[appExtension]
-	d, err := serverJSON(dir)
+	d, err := ServerJSON(dir)
 	switch {
 	case d != nil && serves:
 		return nil, fmt.Errorf("%s and the app's own code, which serves the extension %s, both declare the app: keep only one of them", filepath.Join(dir, "server.json"), appExtension)
@@ -375,9 +375,9 @@ func Changes(expected, published *Metadata) []string {
 	if expected.Schema.Tasks && !published.Schema.Tasks {
 		changes = append(changes, "tasks removed")
 	}
-	lists := published.Schema.lists()
+	expectedLists, lists := expected.Schema.lists(), published.Schema.lists()
 	for i, kind := range kinds {
-		for _, was := range slices.SortedFunc(slices.Values(expected.Schema.lists()[i]), byName) {
+		for _, was := range slices.SortedFunc(slices.Values(expectedLists[i]), byName) {
 			change, now := "", slices.IndexFunc(lists[i], func(t Tool) bool { return t.Name == was.Name })
 			switch {
 			case now < 0:
@@ -409,9 +409,11 @@ func (c *Contract) variables(app string) (names []string, err error) {
 		if compiled(c.Tools[i].Input).Validate(map[string]any{}) != nil {
 			return nil, fmt.Errorf("the %s tool of %s must accept an empty object", name, app)
 		}
-		if env := compiled(c.Tools[i].Output).Properties["env"]; name == protocol.ToolBind && env != nil {
-			for _, schema := range append(env.AnyOf, env) {
-				names = slices.AppendSeq(names, maps.Keys(cmp.Or(schema.Ref, schema).Properties))
+		if name == protocol.ToolBind {
+			if env := compiled(c.Tools[i].Output).Properties["env"]; env != nil {
+				for _, schema := range append(env.AnyOf, env) {
+					names = slices.AppendSeq(names, maps.Keys(cmp.Or(schema.Ref, schema).Properties))
+				}
 			}
 		}
 	}
