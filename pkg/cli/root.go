@@ -598,7 +598,6 @@ func runInit(cmd *cobra.Command, dirArg, language, name string) error {
 	case typegen.TargetPy:
 		commands = [][]string{
 			{"uv", "add", "--frozen", typegen.PythonRuntime + ">=0.0.1.dev175"},
-			{"uv", "add", "--frozen", "--dev", "holon-types"},
 			{"uv", "lock"},
 		}
 	}

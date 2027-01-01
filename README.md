@@ -85,7 +85,7 @@ Or name a server yourself. If the app requires one with that name, `-s` takes it
 holon types check -s huggingface=https://huggingface.co/mcp
 ```
 
-To read what an app declares, `holon` starts it without its environment and secrets. So connect to other services when a function runs, not before. `holon types` and `holon check` start it on your machine, with the dependencies that you installed. `holon dev` and `holon deploy` have the installation start it, so they need only the CLI.
+To read what an app declares, `holon` starts it without its environment and secrets. So connect to other services when a function runs, not before. `holon types` and `holon check` start it on your machine, with the dependencies that you installed. They check a Python app with mypy, which they run with [uv](https://docs.astral.sh/uv/). `holon dev` and `holon deploy` have the installation start it, so they need only the CLI.
 
 Call the server. A wrong tool name or argument is a type error.
 

@@ -758,10 +758,17 @@ build) exec "` + goTool + `" "$@" ;;
 esac
 `,
 		"uv": `#!/bin/sh
-if [ "$1" = "lock" ]; then
-  printf 'version = 1\n' > uv.lock
-fi
+case "$1" in
+add) sed 's/^dependencies = .*/dependencies = ["holon-sh"]/' pyproject.toml > added && mv added pyproject.toml ;;
+lock) printf 'version = 1\n' > uv.lock ;;
+sync) mkdir -p .venv/bin && cat > .venv/bin/python <<'END' && chmod +x .venv/bin/python ;;
+#!/bin/sh
+case " $* " in *" -m mypy "*) echo "No module named mypy" >&2; exit 1 ;; esac
+exec python3 "$@"
+END
+esac
 `,
+		"uvx": "#!/bin/sh\nshift\nexec python3 -m mypy \"$@\"\n",
 		"npm": npmInstall,
 	})
 	// As on macOS, the temporary directory is a symlink.
@@ -799,6 +806,9 @@ fi
 				t.Errorf("init wrote %s", ProjectFile(tc.dir))
 			}
 			if tc.dir == "my-app" || tc.language == "go" {
+				run(t, false, "check", tc.dir)
+				// As in a fresh clone.
+				testfiles.OK(t, os.RemoveAll(filepath.Join(tc.dir, ".venv")))
 				run(t, false, "check", tc.dir)
 			}
 			if tc.language == "go" {
