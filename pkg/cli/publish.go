@@ -63,7 +63,7 @@ func newPublish() *cobra.Command {
 func describe(app *mcpregistry.Descriptor, remote string) ([]byte, error) {
 	if remote != "" {
 		if _, err := protocol.RemoteURL(remote); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("--remote must be an HTTPS URL with a public domain name: %w", err)
 		}
 		app.Remotes = []mcpregistry.Transport{{Type: "streamable-http", URL: remote}}
 	}
