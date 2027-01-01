@@ -1,7 +1,10 @@
 # Releases main as 0.0.1-dev.<run number>: nightly when main moved since the last release, and
 # whenever run by hand. install.sh and holon update take the GitHub release marked latest; the
 # same version goes to PyPI and to npm under latest. Not on every merge: each release adds about
-# 90 MB of holon-types wheels to PyPI, whose 10 GB project limit that would fill within weeks.
+# 77 MB of holon-types wheels to PyPI, where a project holds 10 GiB, about 138 releases. This
+# workflow can only upload there, so a maintainer deletes old releases by hand with pypi-cleanup,
+# keeping every version that another repository pins. When the wheels of a release no longer fit,
+# the release job stops before anything is published anywhere.
 name: Release
 on:
   schedule:
@@ -48,6 +51,21 @@ jobs:
         with:
           pattern: holon-types-*
           path: artifacts
+      - name: Stop when PyPI has no room for the wheels
+        env:
+          # PyPI's default for a project. Raise it only when PyPI has raised it for holon-types.
+          LIMIT: 10737418240
+        run: |
+          used=$(curl -fsS --retry 3 https://pypi.org/pypi/holon-types/json | jq '[.releases[][].size] | add // 0')
+          wheels=$(cat artifacts/*/holon_types-*.whl | wc -c)
+          fit=$(( (LIMIT - used) / wheels ))
+          echo "holon-types on PyPI holds $used of $LIMIT bytes and these wheels add $wheels, so $fit such releases fit."
+          if [ "$fit" -lt 1 ]; then
+            echo "::error::PyPI has no room for holon-types $VERSION, so nothing was published. Delete old releases with pypi-cleanup, then run this workflow again."
+            exit 1
+          elif [ "$fit" -le 20 ]; then
+            echo "::warning::holon-types releases that still fit on PyPI, this one included: $fit. Delete old releases with pypi-cleanup."
+          fi
       - name: Collect the binaries
         run: |
           mkdir release
