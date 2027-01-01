@@ -772,10 +772,9 @@ build) exec "` + goTool + `" "$@" ;;
 esac
 `,
 		"uv": `#!/bin/sh
-case "$1" in
-add) sed 's/^dependencies = \[\]/dependencies = ["holon-sh"]/' pyproject.toml > pyproject.new && mv pyproject.new pyproject.toml ;;
-lock) printf 'version = 1\n' > uv.lock ;;
-esac
+if [ "$1" = "lock" ]; then
+  printf 'version = 1\n' > uv.lock
+fi
 `,
 		"npm": npmInstall,
 	})
@@ -812,6 +811,9 @@ esac
 			}
 			if tc.dir != "." && ProjectFile(tc.dir) != "" {
 				t.Errorf("init wrote %s", ProjectFile(tc.dir))
+			}
+			if tc.language == "py" { // the dependency that uv add writes
+				testfiles.Write(t, tc.dir, map[string]string{"pyproject.toml": strings.Replace(testfiles.Read(t, tc.dir, "pyproject.toml"), "dependencies = []", `dependencies = ["holon-sh"]`, 1)})
 			}
 			if tc.dir == "my-app" || tc.language == "go" {
 				run(t, false, "check", tc.dir)
