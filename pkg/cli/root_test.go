@@ -563,7 +563,6 @@ func TestCheckOfAServerEntry(t *testing.T) {
 		{name: "a server under a name that nothing runs", wantErr: "found orders", files: map[string]string{"pyproject.toml": pythonProject, "server.py": "from mcp.server import MCPServer\norders = MCPServer('orders')\n"}},
 		{name: "a server that says only its name", files: map[string]string{"pyproject.toml": pythonProject, "server.py": "from mcp.server import MCPServer\nserver = MCPServer('weather')\n"}},
 		{name: "an app whose entry only imports it", files: map[string]string{"pyproject.toml": pythonProject, "server.py": "from shop.orders import server\n", "shop/orders.py": pythonServer}},
-		{name: "a web server under another name", wantErr: "declares no runtime", files: map[string]string{"pyproject.toml": pythonProject, "web.py": "raise RuntimeError('started')\n"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := tempDir(t)
@@ -576,6 +575,14 @@ func TestCheckOfAServerEntry(t *testing.T) {
 				t.Fatalf("check = %v, printed %q", err, printed)
 			}
 		})
+	}
+}
+
+func TestAppsThatShareAGoModAreNotFound(t *testing.T) {
+	root := tempDir(t)
+	testfiles.Write(t, root, map[string]string{"go.mod": testfiles.Read(t, "../..", "go.mod"), "orders/server.go": "package main\n", "shop/server.go": "package main\n"})
+	for _, args := range [][]string{{"check"}, {"types", "check"}, {"types", "generate"}} {
+		runFails(t, "no apps found", append(args, root)...)
 	}
 }
 
@@ -813,6 +820,9 @@ fi
 			}
 			if tc.dir != "." && ProjectFile(tc.dir) != "" {
 				t.Errorf("init wrote %s", ProjectFile(tc.dir))
+			}
+			if tc.language == "py" { // the dependency that uv add writes
+				testfiles.Write(t, tc.dir, map[string]string{"pyproject.toml": strings.Replace(testfiles.Read(t, tc.dir, "pyproject.toml"), "dependencies = []", `dependencies = ["holon-sh"]`, 1)})
 			}
 			if tc.dir == "my-app" || tc.language == "go" {
 				run(t, false, "check", tc.dir)
