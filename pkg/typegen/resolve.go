@@ -1480,9 +1480,12 @@ func prepare(ctx context.Context, consumers []Consumer, options Options, generat
 		}
 	}
 	reading.Wait()
-	var failed []error
 	for _, c := range p.consumers {
-		failed = append(failed, p.prepareConsumer(ctx, c, p.reads(c)))
+		p.prepareConsumer(ctx, c, p.reads(c))
+	}
+	var failed []error // collected last, because an app can fail after its turn, when one that requires it has it read
+	for _, c := range p.consumers {
+		failed = append(failed, c.err)
 	}
 	return p.Prepared, errors.Join(failed...)
 }
@@ -1501,7 +1504,7 @@ func (p *preparer) resolve(ctx context.Context, source Source) (*Document, error
 			if p.visiting[c] {
 				return nil, fmt.Errorf("contract dependency cycle at %s", c.Name)
 			}
-			if p.prepareConsumer(ctx, c, true) != nil {
+			if p.prepareConsumer(ctx, c, true); c.err != nil {
 				return nil, fmt.Errorf("it requires %s, which failed", c.Name)
 			}
 			return c.document, nil
@@ -1521,18 +1524,15 @@ func (p *preparer) resolve(ctx context.Context, source Source) (*Document, error
 }
 
 // prepareConsumer prepares the clients that c needs to be read, and with read set then reads its functions.
-func (p *preparer) prepareConsumer(ctx context.Context, c *preparedConsumer, read bool) error {
+func (p *preparer) prepareConsumer(ctx context.Context, c *preparedConsumer, read bool) {
 	if c.own == nil && c.err == nil {
 		p.visiting[c] = true
-		if c.err = p.resolveSources(ctx, c); c.err == nil {
-			c.err = p.prepareClients(c)
-		}
+		c.err = p.resolveSources(ctx, c)
 		p.visiting[c] = false
 	}
 	if read && c.document == nil && c.err == nil {
 		c.err = p.readConsumer(c)
 	}
-	return c.err
 }
 
 func (p *preparer) prepareClients(c *preparedConsumer) (err error) {
@@ -1618,7 +1618,7 @@ func (p *preparer) resolveSources(ctx context.Context, c *preparedConsumer) erro
 		}
 	}
 	c.own, c.ServerUnread = own, c.ServerUnread || c.server != nil && schema == nil
-	return nil
+	return p.prepareClients(c)
 }
 
 // Generate writes the clients of every consumer that it can, and returns the errors of the others.
@@ -1632,7 +1632,18 @@ func Generate(ctx context.Context, consumers []Consumer, options Options) error 
 		return err
 	}
 	prepared, err := prepare(ctx, consumers, options, true)
-	return errors.Join(err, prepared.Write(options.defaults().Stdout))
+	for _, c := range prepared.consumers {
+		if c.err != nil {
+			continue
+		}
+		if failed := c.write(c.Dir); failed != nil {
+			return errors.Join(err, failed)
+		}
+		for _, target := range c.Targets {
+			fmt.Fprintf(options.defaults().Stdout, "%s: generated %s types\n", c.Name, target)
+		}
+	}
+	return err
 }
 
 // installing has one app at a time install its dependencies, since those of a workspace share a folder.
@@ -1652,21 +1663,6 @@ func InstallRuntimes(ctx context.Context, c Consumer, options Options) error {
 			if err != nil {
 				return err
 			}
-		}
-	}
-	return nil
-}
-
-func (p *Prepared) Write(stdout io.Writer) error {
-	for _, c := range p.consumers {
-		if c.err != nil {
-			continue
-		}
-		if err := c.write(c.Dir); err != nil {
-			return err
-		}
-		for _, target := range c.Targets {
-			fmt.Fprintf(stdout, "%s: generated %s types\n", c.Name, target)
 		}
 	}
 	return nil

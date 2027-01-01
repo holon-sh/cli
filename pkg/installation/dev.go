@@ -879,7 +879,7 @@ func (d *devLoop) reloadApp(ctx context.Context, app manifestApp, own *typegen.S
 		return false, err
 	}
 	if own == d.contracts[app.Name].served {
-		if err := prepared.Write(io.Discard); err != nil {
+		if err := prepared.WriteClients(app.Name, app.Path); err != nil {
 			return false, err
 		}
 	}
