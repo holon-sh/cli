@@ -1311,3 +1311,28 @@ func TestGenerateGoesOnPastAFailedApp(t *testing.T) {
 		t.Error("want the clients of every app but shop")
 	}
 }
+
+// A Go app that another one requires is read only for that, after its own turn. What it fails with is still said, and once.
+func TestGenerateSaysWhyARequiredGoAppFailed(t *testing.T) {
+	t.Parallel()
+	stock, booking, desk := Endpoint(ordersServer(t)), goApp(t, "example.com/booking"), t.TempDir()
+	put(t, booking, "server.go", "package main\n\nfunc main() { undeclared() }\n")
+	put(t, desk, "go.mod", "module example.com/desk\n")
+	put(t, desk, "server.go", "package main\n\nfunc main() {}\n")
+	calls := func(name, dir string, requires Server) Consumer {
+		return Consumer{Name: name, Dir: dir, Server: Path{Dir: dir}, Targets: []string{TargetGo}, Sources: []Source{{Alias: "requires", Server: requires}}}
+	}
+	first, second := calls("booking", booking, stock), calls("desk", desk, Path{Dir: booking})
+	for _, apps := range [][]Consumer{{first, second}, {second, first}} {
+		err := Generate(t.Context(), apps, Options{})
+		for _, want := range []string{"undefined: undeclared", "desk: it requires booking, which failed"} {
+			if err == nil || strings.Count(err.Error(), want) != 1 {
+				t.Errorf("Generate with %s first = %v, want %q once", apps[0].Name, err, want)
+			}
+		}
+	}
+	if !IsFile(filepath.Join(booking, "holon/requires/client.go")) {
+		t.Error("want the clients of booking, which does not compile yet")
+	}
+	ok(t, Generate(t.Context(), []Consumer{first}, Options{}))
+}
