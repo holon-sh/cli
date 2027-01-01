@@ -1469,6 +1469,15 @@ func TestDevReloadWithoutManifest(t *testing.T) {
 			},
 		},
 		{
+			name: "an edited server.json is applied, and one beside a declaration in code is not", dir: "checkout-123", serving: "linear orders",
+			files: []map[string]string{pythonApp("checkout-123", "orders", ""), {"checkout-123/server.py": "# " + plain + "\n", "checkout-123/server.json": serverJSON("orders", "")}},
+			steps: []step{
+				{files: map[string]string{"checkout-123/server.json": serverJSON("orders", `"egress":[{"host":"api.example.com","ports":[443]}]`)}, serving: "linear orders>api.example.com"},
+				{files: pythonApp("checkout-123", "orders", `"egress":[]`), line: "checkout-123/server.json and the app's own code", serving: "linear orders>api.example.com"},
+				{removed: []string{"checkout-123/server.json"}, serving: "linear orders"},
+			},
+		},
+		{
 			name: "a sibling the app comes to require is added", args: []string{"alpha"}, serving: "alpha linear",
 			files: []map[string]string{{manifestFileName: originOnly}, pythonApp("alpha", "alpha", ""), pythonApp("beta", "beta", "")},
 			steps: []step{{files: map[string]string{"alpha/server.py": "import mcp\n# " + answering("alpha", `"requires":{"beta":{}}`) + "\n"}, serving: "alpha beta linear"}},

@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -112,10 +114,10 @@ func Read(file string) (Spec, error) {
 }
 
 // ErrNoApps says what makes a folder an app.
-var ErrNoApps = errors.New("no apps found: declare them in holon.yaml, or give this folder or one in it an entry file (" + strings.Join(recipe.Entries, ", ") + ") and a go.mod, pyproject.toml or package.json that depends on an MCP server SDK")
+var ErrNoApps = errors.New("no apps found: declare them in holon.yaml, or give this folder or one in it an entry file (" + strings.Join(recipe.Entries, ", ") + "), and a server.json or a go.mod, pyproject.toml or package.json that depends on an MCP server SDK")
 
-// DiscoverApps finds the app in dir or, when dir is not an app, those in the folders in it. An app is a folder with
-// one of recipe.Entries and a go.mod, pyproject.toml or package.json that depends on an MCP server SDK.
+// DiscoverApps finds the app in dir or, when dir is not an app, those in the folders in it. An app is a folder with one of
+// recipe.Entries, and a server.json or a go.mod, pyproject.toml or package.json that depends on an MCP server SDK.
 func DiscoverApps(dir string) ([]App, error) {
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
@@ -132,13 +134,18 @@ func DiscoverApps(dir string) ([]App, error) {
 			apps = append(apps, app)
 		}
 	}
-	switch {
-	case !typegen.RunsFromSource(absDir):
+	if !typegen.RunsFromSource(absDir) {
 		return apps, nil
+	}
+	project := typegen.ProjectName(absDir)
+	switch declared, err := mcpregistry.ReadDescriptor(filepath.Join(absDir, "server.json")); {
+	case err == nil:
+		project = path.Base(declared.Name)
+	case !errors.Is(err, fs.ErrNotExist):
+		return nil, fmt.Errorf("%s: %w", scaffold.Relative(filepath.Join(absDir, "server.json")), err)
 	case len(apps) > 0:
 		return nil, fmt.Errorf("both %s and %s look like apps: list the ones to run under apps in holon.yaml", scaffold.Relative(absDir), scaffold.Relative(apps[0].Path))
 	}
-	project := typegen.ProjectName(absDir)
 	for _, name := range []string{project, scaffold.AppName(absDir)} {
 		if protocol.ValidAppName(name) {
 			return []App{{Name: name, Path: absDir}}, nil

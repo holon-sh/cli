@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/go-git/go-git/v5/plumbing/format/config"
 	"github.com/go-git/go-git/v5/plumbing/format/gitignore"
@@ -193,12 +194,38 @@ func validRegistryRef(r protocol.RegistryRef) error {
 	return r.Validate()
 }
 
+func validIdentity(d *mcpregistry.Descriptor) error {
+	if err := validRegistryRef(protocol.RegistryRef{Name: d.Name, Version: d.Version}); err != nil {
+		return err
+	}
+	if n := utf8.RuneCountInString(d.Description); n < 1 || n > 100 {
+		return errors.New("server description must contain 1 to 100 characters")
+	}
+	return nil
+}
+
 func readOptional(p string) ([]byte, error) {
 	data, err := os.ReadFile(p)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
 	return data, err
+}
+
+// serverJSON returns what the server.json in dir declares, or nil if dir has none.
+func serverJSON(dir string) (*mcpregistry.Descriptor, error) {
+	p := filepath.Join(dir, "server.json")
+	d, err := mcpregistry.ReadDescriptor(p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err == nil {
+		err = validIdentity(d)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", p, err)
+	}
+	return d, nil
 }
 
 func SourceEntry(root string) (string, error) {
@@ -224,13 +251,13 @@ func SourceEntry(root string) (string, error) {
 }
 
 // SplitSource returns the folder of the app at p, and its entry if p names that file instead of the folder. The folder is then
-// the nearest one with a manifest of the entry's language, or else the one that holds the entry.
+// the nearest one with a server.json or a manifest of the entry's language, or else the one that holds the entry.
 func SplitSource(p string) (root, entry string) {
 	if !IsFile(p) {
 		return p, ""
 	}
 	root = filepath.Dir(p)
-	if manifest := findUp(root, Manifests[entryTargets[filepath.Ext(p)]]); manifest != "" {
+	if manifest := findUp(root, "server.json", Manifests[entryTargets[filepath.Ext(p)]]); manifest != "" {
 		root = filepath.Dir(manifest)
 	}
 	entry, _ = filepath.Rel(root, p)
@@ -263,10 +290,9 @@ func serverEntry(p string) (root, entry string, err error) {
 			return "", "", fmt.Errorf("%s cannot be an app's entry: Python imports %s as a module, whose name has no dots", p, entry)
 		}
 	}
-	for dir := entry; dir != "."; {
-		dir = path.Dir(dir)
+	for dir := path.Dir(entry); dir != "."; dir = path.Dir(dir) {
 		if file := filepath.Join(root, dir, "server.json"); IsFile(file) {
-			return "", "", fmt.Errorf("%s is no longer read: move what it declares into the app's constructor and delete the file", file)
+			return "", "", fmt.Errorf("%s is not read, because the app's folder is %s: move the file there or delete it", file, root)
 		}
 	}
 	return root, entry, nil
@@ -457,11 +483,15 @@ func AddPackageMember(data []byte, object, name, value string) ([]byte, error) {
 	return member(open, end, "", strconv.Quote(object)+": {"+newline+indent+indent+entry+newline+indent+"}"), nil
 }
 
-// RunsFromSource reports whether Holon runs dir's server entry: its project depends on an MCP server SDK, or can't be read.
+// RunsFromSource reports whether Holon runs dir's server entry: a server.json is beside it, or its project depends on an MCP
+// server SDK or can't be read.
 func RunsFromSource(dir string) bool {
 	return slices.ContainsFunc(recipe.Entries, func(entry string) bool {
 		if _, err := os.Lstat(filepath.Join(dir, entry)); err != nil {
 			return false
+		}
+		if IsFile(filepath.Join(dir, "server.json")) {
+			return true
 		}
 		switch filepath.Ext(entry) {
 		case ".py":

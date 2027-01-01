@@ -836,7 +836,7 @@ func (d *devLoop) recordContract(name string, next heldContract) (changed bool) 
 }
 
 func (d *devLoop) check(ctx context.Context, app manifestApp, served *typegen.Served) error {
-	findings, err := served.Check(app.resolved.Access.Tools)
+	findings, err := served.Check(app.Path, app.resolved.Access.Tools)
 	if err == nil {
 		d.output.findings(app.Name, findings)
 		_, err = d.clients(ctx, app, served)

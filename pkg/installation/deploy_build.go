@@ -224,6 +224,7 @@ func buildSourceApp(ctx context.Context, upload *imageUpload, app *manifestApp, 
 	spec := runtimecontract.BuildSpec{App: app.Name, SourceDigest: source, Entry: app.Entry, Page: true, Labels: map[string]string{
 		"io.modelcontextprotocol.server.name": d.Name, ocispec.AnnotationTitle: cmp.Or(d.Title, d.Name),
 		ocispec.AnnotationVersion: d.Version, ocispec.AnnotationDescription: d.Description, ocispec.AnnotationURL: d.WebsiteURL,
+		ocispec.AnnotationSource: d.Repository.URL,
 	}}
 	mu.Lock()
 	for _, req := range app.uses() {

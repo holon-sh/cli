@@ -30,7 +30,7 @@ import (
 	"golang.org/x/term"
 )
 
-const dependencyHelp = "Starts each app to read what it requires and binds, as its MCP constructor declares. -s NAME=SOURCE takes the place of the one with that name, or adds one.\n\n" +
+const dependencyHelp = "Starts each app to read what it requires and binds. An app made with Holon's SDK declares both in its constructor. Any other MCP app declares them in the server.json in its folder, or in the extension sh.holon/app that it serves. -s NAME=SOURCE takes the place of the one with that name, or adds one.\n\n" +
 	"In a project, runs for each app that holon dev finds, as holon dev does once they start; a dependency named after another app in the project uses that app."
 
 const generateExamples = `  # Generate for the current project
@@ -382,8 +382,8 @@ func generateClients(cmd *cobra.Command, manifestFile string, servers []string, 
 		return nil, err
 	}
 	for _, c := range consumers {
-		if file := filepath.Join(c.Dir, "server.json"); typegen.IsFile(file) && !describesImage(project, file) {
-			return nil, fmt.Errorf("%s is no longer read: name the apps it requires with -s NAME=SOURCE and delete the file", file)
+		if file := filepath.Join(c.Dir, "server.json"); c.Descriptor == nil && typegen.IsFile(file) && !describesImage(project, file) {
+			return nil, fmt.Errorf("%s is no longer read: name the apps it requires with -s NAME=SOURCE and delete the file. If it declares an app, name the app's entry file in its path in holon.yaml", file)
 		}
 	}
 	appContract, closeClient := resolveApp(project)
@@ -467,11 +467,20 @@ func newTypes(resolveApp appResolver) *cobra.Command {
 					return errors.New("--contract takes one SERVER and nothing else")
 				}
 				source, err := typegen.ParseSource(contract)
+				options, toImage := typegen.Options{Stderr: cmd.ErrOrStderr(), Workspace: resolveApp.workspace("", false)}, cmd.Flags().Changed("image")
+				if err == nil && toImage {
+					var published *mcpregistry.Descriptor
+					if published, err = mcpregistry.ReadDescriptor("server.json"); err == nil {
+						options.Identity = &typegen.Identity{Name: published.Name, Version: published.Version}
+					} else if errors.Is(err, os.ErrNotExist) {
+						err = nil
+					}
+				}
 				var document *typegen.Document
 				if err == nil {
-					document, err = typegen.ResolveDocument(cmd.Context(), source, typegen.Options{Stderr: cmd.ErrOrStderr(), Workspace: resolveApp.workspace("", false)})
+					document, err = typegen.ResolveDocument(cmd.Context(), source, options)
 				}
-				if err == nil && cmd.Flags().Changed("image") {
+				if err == nil && toImage {
 					if image, err = typegen.AddDocument(cmd.Context(), image, document, nil); err == nil {
 						_, err = fmt.Fprintln(cmd.OutOrStdout(), image)
 					}

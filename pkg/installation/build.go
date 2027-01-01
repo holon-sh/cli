@@ -335,6 +335,9 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 			var pkg mcpregistry.Package
 			if pkg, err = app.resolved.descriptor.ResolvePackage(&app.resolved.BuildRuntime, app.registry != nil); err == nil {
 				app.resolved.stdio = pkg.Transport.Type == "stdio"
+				if app.resolved.stdio && app.Path != "" {
+					err = errors.New("its server.json declares a stdio server, and holon dev and holon deploy run an app's source over HTTP; ship it as an image: app")
+				}
 				if app.registry != nil {
 					if pkg.RegistryType == "oci" {
 						app.resolved.Image = pkg.Identifier

@@ -42,9 +42,30 @@ app := holon.NewApp(holon.AppConfig{
 })
 ```
 
-Its settings, egress and icons go there too. An app made with another MCP SDK declares the same in the capability extension `sh.holon/app`, except for its icons, which are in MCP's `serverInfo`.
+Its settings, egress and icons go there too.
 
 Write `Requires` and `Bindings` of a Go app with literals, or with constants of the same package. The app does not compile without the clients of those apps, so `holon` first reads the two from its source.
+
+An app made with another MCP SDK declares the same in a [`server.json`](https://modelcontextprotocol.io/registry/quickstart#step-4-create-server-json) in its folder: its settings as the `environmentVariables` of its package, and the rest under `sh.holon` in the [publisher-provided metadata](https://modelcontextprotocol.io/registry/faq#can-i-add-custom-metadata-when-publishing).
+
+```json
+{
+  "name": "com.example/foo",
+  "version": "0.1.0",
+  "description": "Example Foo",
+  "_meta": {
+    "io.modelcontextprotocol.registry/publisher-provided": {
+      "sh.holon": {
+        "requires": {
+          "huggingface": { "url": "https://huggingface.co/mcp" }
+        }
+      }
+    }
+  }
+}
+```
+
+Or it serves all this itself: its settings and the members of `sh.holon` in the capability extension `sh.holon/app`, and the rest in MCP's `serverInfo`. An app that has a `server.json` and serves the extension too is refused, so that a limit in one of them is never lost.
 
 ### Types
 
