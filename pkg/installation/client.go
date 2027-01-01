@@ -150,7 +150,7 @@ func (m *Client) connect(ctx context.Context) error {
 	if failure, ok := errors.AsType[*httpError](err); ok && failure.MovedTo != "" {
 		return fmt.Errorf("this installation moved to %s; run holon login %s", failure.MovedTo, failure.MovedTo)
 	}
-	if errors.Is(err, errMalformedResponse) {
+	if errors.Is(err, errMalformedResponse) || err == nil && info.CLIProtocol != protocol.CLIProtocol {
 		return fmt.Errorf("this CLI does not support the version of Holon at %s; upgrade the installation, or run holon update if the CLI is older", m.baseURL)
 	}
 	if err != nil {
@@ -813,6 +813,7 @@ func (m *Client) send(ctx context.Context, method, endpoint, token, contentType 
 	}
 	if uid := m.info.Installation.UID; uid != "" {
 		request.Header.Set(protocol.HeaderInstallationUID, uid)
+		request.Header.Set(protocol.HeaderCLIProtocol, protocol.CLIProtocol)
 	}
 	response, err := client.Do(clientutil.Bearer(request, m.console, token))
 	if err != nil {
@@ -908,6 +909,7 @@ func (m *Client) control(ctx context.Context) (_ *mcp.ClientSession, err error) 
 		token, _ := request.Context().Value(bearerKey{}).(string)
 		request = clientutil.Bearer(request, m.console, token)
 		request.Header.Set(protocol.HeaderInstallationUID, m.info.Installation.UID)
+		request.Header.Set(protocol.HeaderCLIProtocol, protocol.CLIProtocol)
 		response, err := base.RoundTrip(request)
 		if err != nil {
 			return nil, err

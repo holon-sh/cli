@@ -75,7 +75,9 @@ func TestRunPreparationFailures(t *testing.T) {
 					builds.duringBuild = func() { testfiles.Write(t, root, map[string]string{tc.edit: "edited"}) }
 				}
 				h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
-					writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}, ImageRepositoryPrefix: tc.prefix})
+					info := testInfo
+					info.ImageRepositoryPrefix = tc.prefix
+					writeJSON(w, info)
 				})
 				h.control.on(func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, protocol.SessionResponse{}) }, protocol.ToolGetSession)
 				if tc.prefix != "" {
@@ -726,9 +728,7 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 				if tc.declared {
 					args = append(args, "pokeapi=https://pokeapi.example/mcp")
 				}
-				h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
-					writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}})
-				})
+				h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, testInfo) })
 				h.control.onMatch(map[string]string{"session": protocol.ProductionName, "app": "pokeapi"}, func(w http.ResponseWriter, _ *http.Request) {
 					if tc.status != 0 {
 						w.WriteHeader(tc.status)
