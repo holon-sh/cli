@@ -1,13 +1,18 @@
-# Releases main as 0.0.1-dev.<run number>: nightly when main moved since the last release, and
-# whenever run by hand. install.sh and holon update take the GitHub release marked latest; the
-# same version goes to PyPI and to npm under latest. Not on every merge: each release adds about
-# 77 MB of holon-types wheels to PyPI, where a project holds 10 GiB and only a maintainer can
-# delete old releases. A release that would not fit publishes nothing anywhere.
+# Releases main as 0.0.1-dev.<run number>: nightly unless PyPI's newest version is already that
+# commit, and whenever run by hand. install.sh and holon update take the GitHub release marked
+# latest; the same version goes to npm under latest. PyPI gets the nightly, and a run by hand only
+# on request: each release adds about 77 MB of holon-types wheels, a project there holds 10 GiB,
+# and only a maintainer can delete old releases. A release bound for PyPI that would not fit
+# publishes nothing anywhere.
 name: Release
 on:
   schedule:
     - cron: '0 10 * * *'
   workflow_dispatch:
+    inputs:
+      pypi:
+        description: Also publish to PyPI
+        type: boolean
 permissions:
   contents: read
 concurrency:
@@ -22,14 +27,15 @@ jobs:
       new: ${{ steps.version.outputs.new }}
     steps:
       - id: version
+        shell: bash
         run: |
           echo "version=0.0.1-dev.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
-          released=$(git ls-remote --tags "https://github.com/$GITHUB_REPOSITORY" 'v*' | cut -f1 | grep -cx "$GITHUB_SHA" || true)
-          if [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$released" -gt 0 ]; then
-            echo "new=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "new=true" >> "$GITHUB_OUTPUT"
+          new=true
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            tag=$(curl -fsS https://pypi.org/pypi/holon-types/json | jq -r '.info.version | sub("\\.dev"; "-dev.")')
+            git ls-remote --tags "https://github.com/$GITHUB_REPOSITORY" "v$tag" | grep -q "^$GITHUB_SHA" && new=false
           fi
+          echo "new=$new" >> "$GITHUB_OUTPUT"
   build:
     needs: version
     if: needs.version.outputs.new == 'true'
@@ -50,6 +56,7 @@ jobs:
           pattern: holon-types-*
           path: artifacts
       - name: Stop when the wheels do not fit on PyPI
+        if: github.event_name == 'schedule' || inputs.pypi
         shell: bash
         run: |
           used=$(curl -fsS https://pypi.org/pypi/holon-types/json | jq '[.releases[][].size] | add')
@@ -75,6 +82,7 @@ jobs:
             release/holon_*.tar.gz release/SHA256SUMS
   publish-pypi:
     needs: [version, release]
+    if: github.event_name == 'schedule' || inputs.pypi
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: pypi
