@@ -102,8 +102,8 @@ func imageRegistry(t *testing.T) (image string, held map[string]stored) {
 
 func TestPublish(t *testing.T) {
 	for _, tc := range []struct {
-		name, declared, serverJSON, private, remote, refusal, moved, wantErr string
-		outside, stored                                                      bool
+		name, declared, serverJSON, private, remote, refusal, moved, token, wantErr string
+		outside, stored                                                             bool
 	}{
 		{name: "an app in a public repository", declared: postgresDeclared, private: "false", stored: true},
 		{name: "an app in a private repository", declared: postgresDeclared, private: "true", stored: true},
@@ -117,6 +117,7 @@ func TestPublish(t *testing.T) {
 		{name: "a version that the registry has", declared: `{}`, refusal: "cannot publish duplicate version", stored: true, wantErr: "HTTP 400: cannot publish duplicate version"},
 		{name: "a registry that sends the sign-in elsewhere", declared: `{}`, moved: "/v0/auth/github-oidc", stored: true, wantErr: "HTTP 307"},
 		{name: "a registry that sends the server.json elsewhere", declared: `{}`, moved: "/v0/publish", stored: true, wantErr: "HTTP 307"},
+		{name: "a registry that signs in without a token", declared: `{}`, token: `{}`, stored: true, wantErr: "answered the sign-in without a registry_token"},
 		{name: "outside GitHub Actions", declared: `{}`, outside: true, stored: true, wantErr: "id-token: write"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -143,7 +144,7 @@ func TestPublish(t *testing.T) {
 			})
 			mux.HandleFunc("POST /v0/auth/github-oidc", func(w http.ResponseWriter, r *http.Request) {
 				if body, _ := io.ReadAll(r.Body); string(body) == `{"oidc_token":"job for `+server.URL+`"}` {
-					_, _ = io.WriteString(w, `{"registry_token":"publisher"}`)
+					_, _ = io.WriteString(w, cmp.Or(tc.token, `{"registry_token":"publisher"}`))
 				}
 			})
 			mux.HandleFunc("POST /v0/publish", func(w http.ResponseWriter, r *http.Request) {
